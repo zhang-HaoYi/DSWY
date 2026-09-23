@@ -23,6 +23,7 @@
 #include <atomic>
 #include <glm/glm.hpp>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace rhi {
 
@@ -124,6 +125,7 @@ namespace rhi {
             batch_active_ = false;
             batch_recorder_.reset();
             batch_cmd_buffer_.reset();
+            dirty_buffers_.clear();
             on_pool_advance_ = nullptr;
             on_pool_retire_all_ = nullptr;
             on_pool_retire_batch_ = nullptr;
@@ -136,6 +138,13 @@ namespace rhi {
 
         // 调试日志开关（默认关：训练路径零日志；诊断排障时可打开）
         bool enable_debug_log = false;
+
+        // DX3：批内 UAV barrier 缩窄开关（默认开）。
+        // 开 = 策略1+3：仅对「批内已写脏 ∩ 本 dispatch 绑定」的去重 buffer
+        //              在 dispatch 前插 barrier；写过的集合进 dirty，批尾清。
+        // 关 = 旧行为：本 dispatch 全部 bound storage（去重后）在 dispatch 后插 barrier。
+        // 正确性优先：任一路径都不引入跨 dispatch 读写序错误；可运行时置 false 回退。
+        bool enable_batch_uav_barrier_narrowing = true;
 
         // ==================== 命令批处理（Task 10） ====================
         // 将 GL compute dispatch 从「每算子提交+同步」改为「批次录制 + 批尾统一同步」：
@@ -159,6 +168,9 @@ namespace rhi {
                 return;
             }
             batch_active_ = true;
+            // 新批起点：上一批（或批外单算子路径）已 submit_and_wait 全量同步，
+            // 批内写脏集合从空开始，避免跨批陈旧 dirty 导致误判「已写」
+            dirty_buffers_.clear();
             batch_recorder_.begin();
             batch_cmd_buffer_ = command_pool_->create_command_buffer();
             // DX12: 命令缓冲区必须 begin() 进入录制状态才能记录 Dispatch 等命令；
@@ -663,12 +675,25 @@ namespace rhi {
 
         // ==================== 命令批处理内部实现（Task 10） ====================
 
-        // 批内录制单次 dispatch：快照管线/布局/描述符集/推常量/调度维度/屏障标记，
+        // 批内录制单次 dispatch：快照管线/布局/描述符集/推常量/调度维度/屏障目标，
         // 以 command_recorder 的 custom 命令入队（lambda 持有资源快照，执行延迟到批尾）。
-        // 执行时与单算子路径 GL 调用序列一致（bind pipeline → bind set → 常量 → dispatch
-        // → barrier），仅少一次 submit_and_wait；批尾统一同步一次。
+        // 执行时与单算子路径一致（bind pipeline → bind set → 常量 → dispatch → barrier
+        // 或缩窄时 barrier 在 dispatch 前），仅少一次 submit_and_wait；批尾统一同步一次。
         // 注意：描述符集在录制时创建/复用（缓冲指针快照进 set），批尾执行时绑定——
         // 池化缓冲退役规则保证批内不复用未执行缓冲，set 内快照的 GL 句柄始终有效。
+        //
+        // DX3 缩窄（策略1 dirty + 策略3 去重，安全第一）：
+        //   · RHI 的 storage_buffer 绑定无 READ_ONLY/UAV 区分（descriptor_type 仅
+        //     storage_buffer / uniform_buffer；uniform 本就不进 bound 列表）⇒ 策略2
+        //     不可用：不能按 descriptor flags 只 barrier UAV 路径。
+        //   · 保守近似「凡 bound storage 皆可能写」⇒ 录制时维护 dirty_buffers_；
+        //     本步只对 dirty∩current（按 buffer* 去重）插 barrier——「批内已写、
+        //     本步又要读/写」才需要序同步。首用（批前仅 CPU 上传）无需批内 UAV
+        //     barrier（上传/上一批 end 已全量同步）。批尾 flush/end 后清 dirty。
+        //   · barrier 在 lambda 内 dispatch 之前：与旧「写后 barrier」等价——上一写者
+        //     的 barrier 从其 lambda 尾移到本读者 lambda 首，仍夹在写与读之间。
+        //   · 回退：enable_batch_uav_barrier_narrowing=false → 旧「全部 bound、
+        //     dispatch 后」语义（仍做同 buffer 去重，避免无意义的连续重复 barrier）。
         void record_batch_dispatch(compute_pipeline* pipeline_to_use,
                                    pipeline_layout* layout_to_use,
                                    const compute_dispatch_dims& dims) {
@@ -679,20 +704,52 @@ namespace rhi {
             // 必须在录制时快照 bound_storage_buffers_：lambda 执行时 this->bound_storage_buffers_
             // 已被后续 dispatch 的 set_buffer() 覆盖（set_buffer 先 clear 再 push_back），
             // 不快照会导致所有 dispatch 的 UAV 屏障都指向最后一个 dispatch 的 buffer。
-            const std::vector<buffer*> barrier_buffers_snapshot = bound_storage_buffers_;
+            // 录制序 = 批尾执行序；dirty 仅在录制线程更新，与 lambda 内快照一致。
+            const bool narrow = enable_batch_uav_barrier_narrowing;
+            std::vector<buffer*> barrier_buffers_snapshot;
+            {
+                // 同一 buffer* 可能因多 binding / 同 buffer 作 in-out 重复登记 → 先去重
+                std::unordered_set<buffer*> seen;
+                barrier_buffers_snapshot.reserve(bound_storage_buffers_.size());
+                for (auto* buf : bound_storage_buffers_) {
+                    if (!buf || !seen.insert(buf).second) continue;
+                    if (!narrow || dirty_buffers_.count(buf) > 0) {
+                        barrier_buffers_snapshot.push_back(buf);
+                    }
+                }
+            }
+            // 写脏登记：本 dispatch 绑定的 storage 皆可能写（RHI 无只读 storage 语义），
+            // 供后续 dispatch 的 dirty∩ 查询；begin_batch / 批尾 submit_and_wait / shutdown 清。
+            for (auto* buf : bound_storage_buffers_) {
+                if (buf) dirty_buffers_.insert(buf);
+            }
             // 强引用快照：批尾执行前调用方可能已释放缓冲对象（非池化路径尤甚），
-            // 捕获进 lambda 保活至本批执行结束，避免 uav_barrier 在悬垂对象上 dynamic_cast
+            // 捕获进 lambda 保活至本批执行结束，避免 uav_barrier 在悬垂对象上 dynamic_cast。
+            // barrier 目标 ⊆ 本步 bound ⇒ 本步 owners 覆盖 shared_ptr 绑定者。
             const std::vector<std::shared_ptr<buffer>> barrier_owners_snapshot =
                 bound_storage_buffer_owners_;
 
             batch_recorder_.record_custom(
                 shader_config_.name.empty() ? "compute_dispatch" : shader_config_.name,
                 [this, pipeline_to_use, layout_to_use, set_snapshot, pc_snapshot, dims,
-                 barrier_buffers_snapshot, barrier_owners_snapshot]() {
+                 barrier_buffers_snapshot, barrier_owners_snapshot, narrow]() {
                     // 仅作生命周期保活（见上），执行本身不使用
                     (void)barrier_owners_snapshot;
                     if (!batch_cmd_buffer_) return;
                     auto* cb = batch_cmd_buffer_.get();
+                    // DX12: uav_barrier 插入真实 D3D12_RESOURCE_BARRIER_TYPE_UAV 屏障。
+                    // GL: uav_barrier 是空操作（glMemoryBarrier ALL 在 end 时统一调用）。
+                    auto emit_barriers = [&]() {
+                        for (auto* buf : barrier_buffers_snapshot) {
+                            if (buf) {
+                                cb->uav_barrier(*buf);
+                                uav_barrier_count_.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    };
+                    // 缩窄：barrier 在本 dispatch 前（同步「批内先前写者 → 本读者」）；
+                    // 关闭：barrier 保持在 dispatch 后（旧行为，供回退对照）。
+                    if (narrow) emit_barriers();
                     cb->bind_compute_pipeline(pipeline_to_use, layout_to_use);
                     cb->bind_compute_descriptor_set(set_snapshot.get(), 0);
                     if (!pc_snapshot.empty()) {
@@ -700,15 +757,7 @@ namespace rhi {
                                                        pc_snapshot.data());
                     }
                     cb->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
-                    // UAV 屏障：对录制时快照的 storage buffer 插入 UAV barrier，
-                    // 确保后续 dispatch 能看到前一次的写入结果。
-                    // DX12: uav_barrier 插入真实 D3D12_RESOURCE_BARRIER_TYPE_UAV 屏障。
-                    // GL: uav_barrier 是空操作（glMemoryBarrier ALL 在 end 时统一调用）。
-                    if (!barrier_buffers_snapshot.empty()) {
-                        for (auto* buf : barrier_buffers_snapshot) {
-                            if (buf) cb->uav_barrier(*buf);
-                        }
-                    }
+                    if (!narrow) emit_barriers();
                 });
         }
 
@@ -725,6 +774,8 @@ namespace rhi {
                 // 注意：keep_recording（flush）场景必须重建 recorder，否则 is_recording_
                 // 停在 false，后续 record_custom 被丢弃（SPPF 连续多次 download 触发
                 // 多次 flush，第二次起即为空批次——若不复位，之后所有 dispatch 静默丢失）。
+                // DX3：空批无未执行写命令 ⇒ dirty 与批尾同步语义一并清空。
+                dirty_buffers_.clear();
                 if (!keep_recording) {
                     batch_active_ = false;
                 } else {
@@ -739,6 +790,8 @@ namespace rhi {
             batch.label = "compute_batch";
             if (!batch_queue_.submit(batch)) {
                 result.error_message = "批次提交失败";
+                // 提交失败未执行/未同步：命令已 extract，dirty 无后续读者语义可依赖 ⇒ 清
+                dirty_buffers_.clear();
                 if (!keep_recording) batch_active_ = false;
                 return result;
             }
@@ -777,6 +830,9 @@ namespace rhi {
             }
 
             result.success = executed;
+            // 本段已 submit_and_wait 全量同步：批内「可能写」对后续读皆已可见 ⇒ 清 dirty
+            // （含 flush keep_recording=true：下一段录制不依赖上一段的 dirty）
+            dirty_buffers_.clear();
             if (!keep_recording) {
                 batch_active_ = false;
                 batch_recorder_.reset();
@@ -928,6 +984,13 @@ namespace rhi {
         // uav_barrier 与描述符堆仍需其存活到批尾执行；快照进批 lambda 即可保活。
         // （经 unique_ptr 绑定者无共享所有权，调用方须自行保证批内生命周期）
         std::vector<std::shared_ptr<buffer>> bound_storage_buffer_owners_;
+        // DX3：批内「可能被 dispatch 写过」的 storage buffer（仅录制线程维护）。
+        // 缩窄时 barrier 目标 = dirty ∩ 本步 bound（去重）；begin_batch / 批尾
+        // submit_and_wait（含空批与 flush）/ shutdown 时清空。指针仅作集合键——
+        // 实际 barrier 时对象由本步 owners 或调用方批内存活保证。
+        std::unordered_set<buffer*> dirty_buffers_;
+        // DX3 观测：批内实际发射的 uav_barrier 次数（缩窄 A/B 对照）
+        std::atomic<unsigned long long> uav_barrier_count_{0};
 
         // 着色器管线缓存
         std::unordered_map<std::string, shader_cache_entry> shader_cache_;
@@ -972,6 +1035,15 @@ namespace rhi {
         // 【T-P2/P2-1 观测】批尾描述符缓存 clear / keep 次数
         size_t descriptor_cache_clear_count() const { return desc_cache_clear_count_; }
         size_t descriptor_cache_keep_count() const { return desc_cache_keep_count_; }
+
+        // 【DX3 观测】批内累计发射的 uav_barrier 次数（与 enable_batch_uav_barrier_narrowing
+        // 开/关 A/B 对照；含关闭时的旧路径）
+        unsigned long long uav_barrier_count() const {
+            return uav_barrier_count_.load(std::memory_order_relaxed);
+        }
+        void reset_uav_barrier_count() {
+            uav_barrier_count_.store(0, std::memory_order_relaxed);
+        }
     };
 
     // 内置计算着色器代码模板

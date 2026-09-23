@@ -184,6 +184,45 @@ private:
 // 批内 upload 的 site→次数分桶（仅 kind="upload"）
 std::map<std::string, uint64_t> gpu_batch_io_up_sites();
 
+// ==============================================================================
+// DX2：关批拆分观测（end_batch_for_cpu 实际关闭打开的批一次 = 一次拆批）
+// ==============================================================================
+
+// 一次「为 CPU 边界关批」的拆分（调用方已确认此前 is_batching；Prologue 防御关批不计）
+void note_batch_split();
+
+// 累计拆批次数（每训练步 = forward+backward 各次 end_batch_for_cpu 之和）
+uint64_t gpu_batch_split_count();
+
+// 批外多缓冲合并读回（Detect 三图等；与逐条 download 区分）
+void note_multi_download(uint64_t bytes);
+uint64_t gpu_multi_download_count();
+uint64_t gpu_multi_download_bytes();
+
+// ==============================================================================
+// DX1：Prologue 批量上传观测（次数/字节；仅在 prologue_upload_scope 内计）
+// ==============================================================================
+
+// RAII：标注随后 upload_to_gpu 属于 Prologue 批量窗口（线程局部；可嵌套）。
+// 仅观测：与 begin/end_upload_batch 控制流解耦；scope 内的上传在成功后计入
+// prologue_upload_count/bytes（含源输入 + 各算子 ensure_params_on_gpu）。
+class prologue_upload_scope {
+public:
+    prologue_upload_scope();
+    ~prologue_upload_scope();
+    prologue_upload_scope(const prologue_upload_scope&) = delete;
+    prologue_upload_scope& operator=(const prologue_upload_scope&) = delete;
+};
+
+// 当前线程是否处于 Prologue 上传窗口（upload_to_gpu 成功路径读取）
+bool in_prologue_upload();
+
+// 窗口内成功上传一次（bytes 计入 prologue_upload_bytes；同时已计入 bytes_up）
+void note_prologue_upload(uint64_t bytes);
+
+uint64_t gpu_prologue_upload_count();
+uint64_t gpu_prologue_upload_bytes();
+
 // 观测字段快照（benchmark 一次性读取打印）
 struct gpu_observation {
     uint64_t flush_count           = 0;
@@ -201,6 +240,13 @@ struct gpu_observation {
     std::map<std::string, uint64_t> batch_io_dl_sites;  ///< 批内 download 按 site 分桶
     // T-P2 上传站点
     std::map<std::string, uint64_t> batch_io_up_sites;  ///< 批内 upload 按 site 分桶
+    // DX1 Prologue 批量上传
+    uint64_t prologue_upload_count = 0;
+    uint64_t prologue_upload_bytes = 0;
+    // DX2 关批拆分 + 多缓冲合并读回
+    uint64_t batch_split_count     = 0;  ///< end_batch_for_cpu 拆批次数（目标相对改前下降）
+    uint64_t multi_download_count  = 0;  ///< 批外多缓冲合并读回次数
+    uint64_t multi_download_bytes  = 0;  ///< 合并读回累计字节
 };
 gpu_observation gpu_observation_snapshot();
 

@@ -4,6 +4,7 @@
 #include "descriptor_set.h"
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace rhi {
 
@@ -210,6 +211,15 @@ namespace rhi {
             size_t size
         ) = 0;
 
+        // DX1 · Prologue 批量上传窗口（可选优化，不影响单次语义）：
+        //   begin 与 end 之间的 upload_buffer_to_gpu 可被后端合并提交
+        //   （DX12：全部入队后三段各一次 fence wait，而非每次上传 3 次）。
+        //   end 返回前必须保证窗口内全部上传对后续计算可见（与逐次同步语义一致）。
+        //   默认 no-op（GL/WebUI/debug 等维持逐条同步上传，不劣化）。
+        //   非线程安全：与 device 其它接口一样，调用方串行使用。
+        virtual bool begin_upload_batch() { return true; }
+        virtual bool end_upload_batch() { return true; }
+
         // 从 GPU 读回数据（统一 download_from_gpu 逻辑）
         // OpenGL: map → memcpy → unmap
         // DX12:   map READBACK buffer → memcpy → unmap
@@ -218,6 +228,23 @@ namespace rhi {
             void* out_data,
             size_t size
         ) = 0;
+
+        // DX2 · 多缓冲合并读回（Detect 三图等）：
+        //   一次调用把多个 buffer 的 GPU→HOST 搬运合并提交。
+        //   DX12：全部「过渡→拷贝→回迁」三段各一次 fence wait（而非每缓冲 3 次）。
+        //   默认实现 = 逐条 download_buffer_from_gpu（GL 等后端不劣化）。
+        //   调用方须已关批（不在 Compute 段录制中调用）；全部成功才返回 true。
+        struct download_request {
+            buffer* staging = nullptr;
+            void*   out_data = nullptr;
+            size_t  size = 0;
+        };
+        virtual bool download_buffers_from_gpu(const std::vector<download_request>& reqs) {
+            for (const auto& r : reqs) {
+                if (!download_buffer_from_gpu(r.staging, r.out_data, r.size)) return false;
+            }
+            return true;
+        }
     };
 
 }

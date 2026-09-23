@@ -14,6 +14,8 @@
 #include <memory>
 #include <string>
 #include <mutex>
+#include <vector>
+#include <cstddef>
 
 namespace rhi {
 namespace directx12 {
@@ -423,7 +425,9 @@ namespace directx12 {
         //   2. COPY 队列仅 CopyBufferRegion（COPY 列表禁止 TRANSITION，见 dx12_staging_buffer.h）
         //   3. DIRECT 队列把 m_gpu_buffer 转回 UNORDERED_ACCESS
         // COPY 队列与计算派发（DIRECT/COMPUTE）分属不同硬件队列，具备与计算并行重叠机会。
-        // 本阶段每次传输仍独立 wait（正确性优先），异步 fence 变体留作后续优化。
+        // 单次上传：三阶段各一次 fence wait（正确性优先）。
+        // DX1 批量窗口（begin_upload_batch…end_upload_batch）：多次 upload 只入队，
+        // end 时按「全部过渡 → 全部拷贝 → 全部回迁」三段提交，fence wait 从 3N 降为 3。
         bool upload_buffer_to_gpu(
             buffer* staging,
             const void* data,
@@ -435,6 +439,11 @@ namespace directx12 {
 
             ensure_staging_pools();
             if (!m_upload_staging_pool) return false;
+
+            // DX1 批量窗口：只 memcpy 进暂存并挂起，不逐条 fence；由 end 统一提交
+            if (m_upload_batch_active_) {
+                return stage_upload_for_batch(dx12_staging, data, size);
+            }
 
             // 从独立有界上传池取一块 UPLOAD 暂存（常驻映射），用完归还
             auto* up = m_upload_staging_pool->acquire(size);
@@ -471,6 +480,7 @@ namespace directx12 {
             }
 
             // 阶段3：DIRECT 队列转回 UNORDERED_ACCESS
+            // 与改前一致：仅拷贝成功才回迁（拷贝失败维持 COPY_DEST，由调用方按失败处理）
             auto back_pool = create_command_pool();
             auto back_buf = back_pool->create_command_buffer();
             auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
@@ -484,6 +494,24 @@ namespace directx12 {
             }
 
             m_upload_staging_pool->release(up);
+            return ok;
+        }
+
+        // ===== DX1：Prologue 批量上传窗口 =====
+        // begin 后 upload 只入队；end 一次三段提交（各阶段各一次 fence wait）。
+        bool begin_upload_batch() override {
+            if (m_upload_batch_active_) {
+                // 嵌套 begin：先清空上一窗口的 pending，再开新窗口（保持「end=全部可见」契约）
+                if (!flush_pending_uploads()) return false;
+            }
+            m_upload_batch_active_ = true;
+            return true;
+        }
+
+        bool end_upload_batch() override {
+            if (!m_upload_batch_active_) return true;
+            const bool ok = flush_pending_uploads();
+            m_upload_batch_active_ = false;
             return ok;
         }
 
@@ -553,6 +581,113 @@ namespace directx12 {
             return ok;
         }
 
+        // ===== DX2：多缓冲合并读回 =====
+        // 与 DX1 批量上传对称：全部「过渡→拷贝→回迁」三段各一次 fence wait
+        // （单条路径为 3N 次）。N==1 退化为单条路径；N==0 直接成功。
+        // 调用方须已关批；全部成功才 true（失败路径仍回迁已过渡的缓冲并归还暂存）。
+        bool download_buffers_from_gpu(
+            const std::vector<download_request>& reqs
+        ) override {
+            if (reqs.empty()) return true;
+            if (reqs.size() == 1) {
+                return download_buffer_from_gpu(reqs[0].staging, reqs[0].out_data, reqs[0].size);
+            }
+            if (!m_context) return false;
+
+            ensure_staging_pools();
+            if (!m_readback_staging_pool) return false;
+
+            // 解析为 dx12 缓冲 + 取齐 READBACK 暂存
+            struct item {
+                dx12_staging_buffer* src = nullptr;
+                dx12_transfer_staging_pool::staging* rb = nullptr;
+                void* out = nullptr;
+                size_t size = 0;
+            };
+            std::vector<item> items;
+            items.reserve(reqs.size());
+            auto release_all = [&]() {
+                for (auto& it : items) {
+                    if (it.rb) m_readback_staging_pool->release(it.rb);
+                }
+            };
+            for (const auto& r : reqs) {
+                auto* dx = dynamic_cast<dx12_staging_buffer*>(r.staging);
+                if (!dx || !r.out_data || r.size == 0) { release_all(); return false; }
+                auto* rb = m_readback_staging_pool->acquire(r.size);
+                if (!rb) {
+                    print(MES::_err, "<DX12_Device> 批量读回暂存池无可用 READBACK ({}B)", r.size);
+                    release_all();
+                    return false;
+                }
+                items.push_back({dx, rb, r.out_data, r.size});
+            }
+
+            // 阶段1：全部 UAV → COPY_SOURCE（DIRECT 一条列表 + 一次 wait）
+            bool phase1_ok = false;
+            {
+                auto direct_pool = create_command_pool();
+                auto direct_buf = direct_pool->create_command_buffer();
+                auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
+                if (dx12_direct) {
+                    dx12_direct->begin();
+                    for (auto& it : items) {
+                        it.src->transition_readback(dx12_direct->get_command_list());
+                    }
+                    dx12_direct->end();
+                    ID3D12CommandList* lists[] = { dx12_direct->get_command_list() };
+                    m_context->get_command_queue()->ExecuteCommandLists(1, lists);
+                    phase1_ok = m_context->wait_for_gpu(5000);
+                }
+            }
+
+            // 阶段2：全部 CopyBufferRegion（COPY 一条列表 + 一次 wait；列表内禁 TRANSITION）
+            bool phase2_ok = false;
+            if (phase1_ok) {
+                dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context,
+                                            D3D12_COMMAND_LIST_TYPE_COPY);
+                auto copy_buf = copy_pool.create_command_buffer();
+                auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
+                if (dx12_copy) {
+                    dx12_copy->begin();
+                    for (auto& it : items) {
+                        it.src->copy_to_readback(dx12_copy->get_command_list(), it.rb->res.Get());
+                    }
+                    dx12_copy->end();
+                    ID3D12CommandList* lists[] = { dx12_copy->get_command_list() };
+                    m_context->get_copy_command_queue()->ExecuteCommandLists(1, lists);
+                    phase2_ok = m_context->wait_for_copy_gpu(5000);
+                }
+            }
+
+            // 阶段3：全部 COPY_SOURCE → UAV（阶段1 成功即回迁，避免状态卡在 COPY_SOURCE）
+            bool phase3_ok = false;
+            if (phase1_ok) {
+                auto back_pool = create_command_pool();
+                auto back_buf = back_pool->create_command_buffer();
+                auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
+                if (dx12_back) {
+                    dx12_back->begin();
+                    for (auto& it : items) {
+                        it.src->transition_back_uav_from_copy_source(dx12_back->get_command_list());
+                    }
+                    dx12_back->end();
+                    ID3D12CommandList* lists[] = { dx12_back->get_command_list() };
+                    m_context->get_command_queue()->ExecuteCommandLists(1, lists);
+                    phase3_ok = m_context->wait_for_gpu(5000);
+                }
+            }
+
+            const bool ok = phase1_ok && phase2_ok && phase3_ok;
+            if (ok) {
+                for (auto& it : items) {
+                    std::memcpy(it.out, it.rb->mapped, it.size);
+                }
+            }
+            release_all();
+            return ok;
+        }
+
         dx12_context* get_context() const {
             return m_context;
         }
@@ -585,10 +720,135 @@ namespace directx12 {
             });
         }
 
+        // ── DX1 批量上传：一条 pending = 目标 buffer + 已填好的 UPLOAD 暂存 ──
+        struct pending_upload_entry {
+            dx12_staging_buffer* dst = nullptr;
+            dx12_transfer_staging_pool::staging* up = nullptr;
+            size_t size = 0;
+        };
+
+        // 批内入队：memcpy 进常驻映射暂存后挂起；条数/字节越界则先提交再入队。
+        // 暂存 acquire 失败（在途占满）⇒ 先 flush 腾出再重试一次。
+        bool stage_upload_for_batch(dx12_staging_buffer* dst, const void* data, size_t size) {
+            if (!m_upload_staging_pool) return false;
+            if (!m_pending_uploads.empty() &&
+                (m_pending_uploads.size() >= k_max_pending_count ||
+                 m_pending_bytes_ + size > k_max_pending_bytes)) {
+                if (!flush_pending_uploads()) return false;
+            }
+            auto* up = m_upload_staging_pool->acquire(size);
+            if (!up) {
+                if (!flush_pending_uploads()) return false;
+                up = m_upload_staging_pool->acquire(size);
+                if (!up) {
+                    print(MES::_err,
+                          "<DX12_Device> 批量上传暂存池无可用 UPLOAD 暂存 ({}B), 上传失败", size);
+                    return false;
+                }
+            }
+            std::memcpy(up->mapped, data, size);
+            m_pending_uploads.push_back(pending_upload_entry{dst, up, size});
+            m_pending_bytes_ += size;
+            return true;
+        }
+
+        // 把全部 pending 按「过渡→拷贝→回迁」三段提交；每段各一次 fence wait。
+        // 阶段1 成功后无论阶段2成败都执行阶段3（避免状态停在 COPY_DEST）。
+        // 结束时无条件归还全部暂存并清空列表。
+        bool flush_pending_uploads() {
+            if (m_pending_uploads.empty()) return true;
+            if (!m_context) {
+                release_all_pending_uploads();
+                return false;
+            }
+
+            bool phase1_ok = false;
+            bool phase2_ok = false;
+            bool phase3_ok = false;
+
+            // 阶段1：全部 UAV → COPY_DEST（DIRECT 一条列表 + 一次 wait）
+            {
+                auto direct_pool = create_command_pool();
+                auto direct_buf = direct_pool->create_command_buffer();
+                auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
+                if (dx12_direct) {
+                    dx12_direct->begin();
+                    for (auto& p : m_pending_uploads) {
+                        if (p.dst) p.dst->transition_upload(dx12_direct->get_command_list());
+                    }
+                    dx12_direct->end();
+                    ID3D12CommandList* lists[] = { dx12_direct->get_command_list() };
+                    m_context->get_command_queue()->ExecuteCommandLists(1, lists);
+                    phase1_ok = m_context->wait_for_gpu(5000);
+                }
+            }
+
+            // 阶段2：全部 CopyBufferRegion（COPY 一条列表 + 一次 wait；列表内禁 TRANSITION）
+            if (phase1_ok) {
+                dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context,
+                                            D3D12_COMMAND_LIST_TYPE_COPY);
+                auto copy_buf = copy_pool.create_command_buffer();
+                auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
+                if (dx12_copy) {
+                    dx12_copy->begin();
+                    for (auto& p : m_pending_uploads) {
+                        if (p.dst && p.up) {
+                            p.dst->copy_from_upload(dx12_copy->get_command_list(), p.up->res.Get());
+                        }
+                    }
+                    dx12_copy->end();
+                    ID3D12CommandList* lists[] = { dx12_copy->get_command_list() };
+                    m_context->get_copy_command_queue()->ExecuteCommandLists(1, lists);
+                    phase2_ok = m_context->wait_for_copy_gpu(5000);
+                }
+            }
+
+            // 阶段3：全部 COPY_DEST → UAV
+            // 阶段1 成功即执行（即使阶段2失败也回迁，避免状态停在 COPY_DEST 供后继 UAV 误用）；
+            // 与单次路径的差异是有意的：批量窗口由本函数兜底恢复中间态。
+            if (phase1_ok) {
+                auto back_pool = create_command_pool();
+                auto back_buf = back_pool->create_command_buffer();
+                auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
+                if (dx12_back) {
+                    dx12_back->begin();
+                    for (auto& p : m_pending_uploads) {
+                        if (p.dst) {
+                            p.dst->transition_back_uav_from_copy_dest(dx12_back->get_command_list());
+                        }
+                    }
+                    dx12_back->end();
+                    ID3D12CommandList* lists[] = { dx12_back->get_command_list() };
+                    m_context->get_command_queue()->ExecuteCommandLists(1, lists);
+                    phase3_ok = m_context->wait_for_gpu(5000);
+                }
+            }
+
+            release_all_pending_uploads();
+            return phase1_ok && phase2_ok && phase3_ok;
+        }
+
+        void release_all_pending_uploads() {
+            if (m_upload_staging_pool) {
+                for (auto& p : m_pending_uploads) {
+                    m_upload_staging_pool->release(p.up);
+                }
+            }
+            m_pending_uploads.clear();
+            m_pending_bytes_ = 0;
+        }
+
+        // 批量窗口上限：越界则拆成多个「三段提交」（仍远优于逐 buffer 3N 次 wait）
+        static constexpr size_t k_max_pending_count = 512;
+        static constexpr size_t k_max_pending_bytes = 64ull * 1024 * 1024;
+
         dx12_context* m_context;
         std::unique_ptr<dx12_transfer_staging_pool> m_upload_staging_pool;
         std::unique_ptr<dx12_transfer_staging_pool> m_readback_staging_pool;
         std::once_flag m_staging_pool_once;
+        bool m_upload_batch_active_ = false;
+        std::vector<pending_upload_entry> m_pending_uploads;
+        size_t m_pending_bytes_ = 0;
     };
 
     inline std::unique_ptr<device> dx12_context::get_device() {

@@ -36,12 +36,21 @@ struct telemetry_state {
     uint64_t terminal_dl_mid_batch = 0;
     // T-P2：批内 upload 按 site 分桶
     std::map<std::string, uint64_t> batch_io_up_sites;
+    // DX1：Prologue 批量窗口内成功上传次数/字节
+    uint64_t prologue_upload_count = 0;
+    uint64_t prologue_upload_bytes = 0;
+    // DX2：关批拆分 + 多缓冲合并读回
+    uint64_t batch_split_count    = 0;
+    uint64_t multi_download_count = 0;
+    uint64_t multi_download_bytes = 0;
 };
 
 // 线程局部下载站点（download_site_scope 维护；无 scope ⇒ nullptr ⇒ 记 "unscoped"）
 thread_local const char* t_download_site = nullptr;
 // T-P2：线程局部上传站点（upload_site_scope 维护；无 scope ⇒ nullptr ⇒ 记 "unscoped"）
 thread_local const char* t_upload_site = nullptr;
+// DX1：线程局部 Prologue 上传窗口深度（prologue_upload_scope 维护；>0 ⇒ 在窗口内）
+thread_local int t_prologue_upload_depth = 0;
 
 telemetry_state& state() {
     static telemetry_state s;
@@ -354,7 +363,74 @@ gpu_observation gpu_observation_snapshot() {
     o.terminal_dl_mid_batch = state().terminal_dl_mid_batch;
     o.batch_io_dl_sites     = state().batch_io_dl_sites;
     o.batch_io_up_sites     = state().batch_io_up_sites;
+    o.prologue_upload_count = state().prologue_upload_count;
+    o.prologue_upload_bytes = state().prologue_upload_bytes;
+    o.batch_split_count     = state().batch_split_count;
+    o.multi_download_count  = state().multi_download_count;
+    o.multi_download_bytes  = state().multi_download_bytes;
     return o;
+}
+
+// ==============================================================================
+// DX1：Prologue 批量上传观测
+// ==============================================================================
+
+prologue_upload_scope::prologue_upload_scope() {
+    ++t_prologue_upload_depth;
+}
+
+prologue_upload_scope::~prologue_upload_scope() {
+    if (t_prologue_upload_depth > 0) --t_prologue_upload_depth;
+}
+
+bool in_prologue_upload() {
+    return t_prologue_upload_depth > 0;
+}
+
+void note_prologue_upload(uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    ++state().prologue_upload_count;
+    state().prologue_upload_bytes += bytes;
+}
+
+uint64_t gpu_prologue_upload_count() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().prologue_upload_count;
+}
+
+uint64_t gpu_prologue_upload_bytes() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().prologue_upload_bytes;
+}
+
+// ==============================================================================
+// DX2：关批拆分 + 多缓冲合并读回
+// ==============================================================================
+
+void note_batch_split() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    ++state().batch_split_count;
+}
+
+uint64_t gpu_batch_split_count() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().batch_split_count;
+}
+
+void note_multi_download(uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    ++state().multi_download_count;
+    state().multi_download_bytes += bytes;
+}
+
+uint64_t gpu_multi_download_count() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().multi_download_count;
+}
+
+uint64_t gpu_multi_download_bytes() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().multi_download_bytes;
 }
 
 // ==============================================================================
@@ -380,6 +456,11 @@ void reset_gpu_telemetry() {
     state().batch_io_up_sites.clear();
     state().terminal_dl_ok        = 0;
     state().terminal_dl_mid_batch = 0;
+    state().prologue_upload_count = 0;
+    state().prologue_upload_bytes = 0;
+    state().batch_split_count    = 0;
+    state().multi_download_count = 0;
+    state().multi_download_bytes = 0;
 }
 
 }  // namespace AI::neural_network::diagnostics

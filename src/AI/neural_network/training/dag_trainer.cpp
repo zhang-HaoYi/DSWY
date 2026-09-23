@@ -357,11 +357,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         // T-P1C：批段控制 —— 中间层 get_as_cpu / 可能 download 的 CPU 回退**必须**先关批，
         // 下载落在批外（不记 batch_io_dl/flush）；随后若还有 GPU 算子再开新批。
         // 终端预测 get_as_cpu(last_name) 仅允许在 end_batch_submit 之后（Epilogue 唯一 CPU 边界）。
+        // DX2 惰性开批：初始未开批；首个 GPU 算子在此 begin（关批后重开同理）。
         bool batch_ended_early = false;
         auto ensure_batch_for_gpu = [&]() {
-            if (!use_gpu || !batch_ended_early) return;
+            if (!use_gpu) return;
             auto& ctx = compute::compute_context::instance();
-            if (ctx.available() && ctx.dispatcher()) {
+            if (!ctx.available() || !ctx.dispatcher()) return;
+            if (!ctx.dispatcher()->is_batching()) {
                 ctx.dispatcher()->begin_batch();
                 batch_ended_early = false;
             }
@@ -371,6 +373,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             auto& ctx = compute::compute_context::instance();
             if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
                 ctx.dispatcher()->end_batch_submit();
+                // DX2：一次真实关批 = 一次拆批（Prologue 防御关批不经本 lambda，不计）
+                diagnostics::note_batch_split();
                 batch_ended_early = true;
             }
         };
@@ -410,44 +414,52 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 if (ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
                     ctx.dispatcher()->end_batch_submit();
                 }
-                // ① 源输入：存在 deps.empty() 且 supports_gpu 的 source 时，先把
-                //    input_4d 上传为 GPU 源（否则 source 的 from_cpu 会在批内 upload）。
-                bool source_will_gpu = false;
-                for (size_t oi = 0; oi < operators.size(); ++oi) {
-                    auto deps = runtime::DAGBuilder::get_dependencies(
-                        dag_state_->dag->operator_names[oi], dag_state_->connections);
-                    if (deps.empty() && operators[oi]->supports_gpu()) {
-                        source_will_gpu = true;
-                        break;
-                    }
-                }
-                if (source_will_gpu && input_4d.size() > 0) {
-                    if (ctx.allocate_gpu_tensor(input_gpu, input_4d.size(),
-                                                LayoutKind::image)) {
-                        input_gpu.set_host(input_4d.values(), LayoutKind::image);
-                        if (input_4d.ndim() > 0) {
-                            std::vector<size_t> shape(input_4d.shape().begin(),
-                                                      input_4d.shape().end());
-                            input_gpu.set_shape(shape);
+                // ① 源输入 + ② 权重预热：同处 **DX1 批量上传窗口**（RAII 内层作用域）——
+                //    DX12 上多次 upload 只入队，窗口关闭时「过渡→拷贝→回迁」三段各
+                //    一次 fence wait（此前每次 ensure 的 weight+bias 各 3 次 wait，
+                //    57+ 层 × 30ep 为 Prologue 固定成本大头）。GL 等后端 begin/end
+                //    为 no-op，逐条 map/memcpy 不变（不劣化）。C2：version 未变仍 0 字节。
+                //    ⚠ 作用域必须在 begin_batch **之前**结束：end_upload_batch 负责
+                //    flush pending，必须先于 Compute 段开批。
+                {
+                    compute::compute_context::upload_batch_scope batch_uploads(ctx);
+                    diagnostics::prologue_upload_scope prologue_scope;
+                    bool source_will_gpu = false;
+                    for (size_t oi = 0; oi < operators.size(); ++oi) {
+                        auto deps = runtime::DAGBuilder::get_dependencies(
+                            dag_state_->dag->operator_names[oi], dag_state_->connections);
+                        if (deps.empty() && operators[oi]->supports_gpu()) {
+                            source_will_gpu = true;
+                            break;
                         }
-                        // 批外上传：只记 bytes_up，不记 batch_io（Prologue 合法窗口）
-                        input_on_gpu = ctx.upload_to_gpu(input_gpu);
                     }
-                }
-
-                // ② 对将走 GPU 的带参算子预热权重驻留（version 未变 → 0 字节；
-                //    optimizer.step 后 version++ → 本步 Prologue 真传一次，仍在批外）。
-                for (size_t oi = 0; oi < operators.size(); ++oi) {
-                    if (!operators[oi]->supports_gpu()) continue;
-                    if (auto* gop = dynamic_cast<gpu::GpuOperator*>(operators[oi].get())) {
-                        gop->warm_prologue_params(operators[oi]->layout());
+                    if (source_will_gpu && input_4d.size() > 0) {
+                        if (ctx.allocate_gpu_tensor(input_gpu, input_4d.size(),
+                                                    LayoutKind::image)) {
+                            input_gpu.set_host(input_4d.values(), LayoutKind::image);
+                            if (input_4d.ndim() > 0) {
+                                std::vector<size_t> shape(input_4d.shape().begin(),
+                                                          input_4d.shape().end());
+                                input_gpu.set_shape(shape);
+                            }
+                            // 批外上传：只记 bytes_up，不记 batch_io（Prologue 合法窗口）
+                            input_on_gpu = ctx.upload_to_gpu(input_gpu);
+                        }
                     }
-                }
 
-                // Prologue 结束 → 进入 Compute 段
-                if (ctx.dispatcher()) {
-                    ctx.dispatcher()->begin_batch();
-                }
+                    // ② 对将走 GPU 的带参算子预热权重驻留（version 未变 → 0 字节；
+                    //    optimizer.step 后 version++ → 本步 Prologue 真传一次，仍在批外）。
+                    for (size_t oi = 0; oi < operators.size(); ++oi) {
+                        if (!operators[oi]->supports_gpu()) continue;
+                        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(operators[oi].get())) {
+                            gop->warm_prologue_params(operators[oi]->layout());
+                        }
+                    }
+                }  // ← end_upload_batch：pending 全部提交且可见
+
+                // DX2 惰性开批：Prologue **不** begin_batch —— 首个 GPU 算子经
+                // ensure_batch_for_gpu 再开。避免「开批后立刻被首个 CPU 边界关掉」
+                // 造成空拆批（batch_split 虚高）；上传窗口与 Compute 段边界不变。
             }
         }
 
@@ -524,8 +536,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     // T-P1C：非全 GPU 输入时 forward_multi_device 的 cpu_fallback 会批内
                     // download —— 先关批，下载落批外（违 C2 的「为安全无条件 get_as_cpu」改走
                     // 下方唯一 CPU 出口且批外执行）。
+                    // DX2：仅当确有 GPU 输入会被 fallback 下载时才关批（全 CPU 输入无下载）。
                     if (!all_dep_gpu) {
-                        end_batch_for_cpu();
+                        bool any_gpu_input = false;
+                        for (auto& ci : multi_ci) {
+                            if (ci.has_gpu()) { any_gpu_input = true; break; }
+                        }
+                        if (any_gpu_input) end_batch_for_cpu();
                     }
                     auto fwd_r = op->forward_multi_device(multi_ci);
                     if (fwd_r.ok()) {
@@ -546,15 +563,26 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 }
                 // T-P1C：中间层 CPU 读（含 GPU 失败回退）**必须**批外 —— 先 end_batch 再 get_as_cpu，
                 // 否则批内 download 会 flush 拆批并计入 batch_io_dl。
-                end_batch_for_cpu();
-                std::vector<Tensor> multi_inputs;
-                diagnostics::download_site_scope site("fwd_multi_cpu");
-                for (auto& d : deps) {
-                    if (!dag_state_->dag->router.has(d)) {
-                        result.message = "DAGTrainer::run: 前向路由缺失 '" + d + "'";
-                        return false;
+                // DX2：多输入合并读回 —— 仅当至少一个 dep 需要 GPU→CPU 下载才关批
+                //（全部已在 CPU ⇒ 无下载、不拆批）；需下载时一次 multi readback。
+                {
+                    bool any_dl = false;
+                    for (auto& d : deps) {
+                        if (dag_state_->dag->router.needs_gpu_download(d)) { any_dl = true; break; }
                     }
-                    multi_inputs.push_back(dag_state_->dag->router.get_as_cpu(d));
+                    if (any_dl) end_batch_for_cpu();
+                }
+                std::vector<Tensor> multi_inputs;
+                {
+                    diagnostics::download_site_scope site("fwd_multi_cpu");
+                    for (auto& d : deps) {
+                        if (!dag_state_->dag->router.has(d)) {
+                            result.message = "DAGTrainer::run: 前向路由缺失 '" + d + "'";
+                            return false;
+                        }
+                    }
+                    // DX2：≥2 张需下载时走合并读回（Detect 三图）；否则逐名取（语义等价）
+                    multi_inputs = dag_state_->dag->router.get_as_cpu_multi(deps);
                 }
                 auto r = op->forward_multi(multi_inputs);
                 if (!r.ok()) {
@@ -669,7 +697,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 // CPU 路径：获取 CPU 数据（如果前层是 GPU 则下载）—— T-P1C：**先关批**，
                 // 终端/中间层读均不得在 Compute 段内 download（upsample 等 !supports_gpu 层
                 // 是主要残余来源之一）。
-                end_batch_for_cpu();
+                // DX2：仅当本层输入真需要 GPU→CPU 下载才关批（已在 CPU ⇒ 不拆批）。
+                if (dag_state_->dag->router.needs_gpu_download(dep_name)) {
+                    end_batch_for_cpu();
+                }
                 Tensor fwd_input;
                 {
                     diagnostics::download_site_scope site("fwd_single_cpu");
@@ -711,11 +742,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     auto backward_once = [&](const std::string& last_name) -> bool {
         // T-P1C：与 forward_once 同构的批段控制 —— 中间层 get_as_cpu / run_gpu_backward
         // 的 dX 下载 / sync_cpu_backward_cache 一律先关批再取，下载落批外。
+        // DX2 惰性开批：与前向对称，初始未开批。
         bool batch_ended_early_b = false;
         auto ensure_batch_for_gpu_b = [&]() {
-            if (!use_gpu || !batch_ended_early_b) return;
+            if (!use_gpu) return;
             auto& ctx = compute::compute_context::instance();
-            if (ctx.available() && ctx.dispatcher()) {
+            if (!ctx.available() || !ctx.dispatcher()) return;
+            if (!ctx.dispatcher()->is_batching()) {
                 ctx.dispatcher()->begin_batch();
                 batch_ended_early_b = false;
             }
@@ -725,6 +758,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             auto& ctx = compute::compute_context::instance();
             if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
                 ctx.dispatcher()->end_batch_submit();
+                // DX2：与前向同口径记拆批
+                diagnostics::note_batch_split();
                 batch_ended_early_b = true;
             }
         };
@@ -766,6 +801,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 if (end_will_gpu && dag_state_->grad_router.has(last_name) &&
                     (!dag_state_->grad_router.has_compute(last_name) ||
                      !dag_state_->grad_router.get_compute(last_name).has_gpu())) {
+                    // DX1：终端梯度预传 + 权重再确认同处批量窗口（与前向 Prologue 对称）
+                    compute::compute_context::upload_batch_scope batch_uploads(ctx);
+                    diagnostics::prologue_upload_scope prologue_scope;
                     const Tensor& g_cpu = dag_state_->grad_router.get(last_name);
                     if (g_cpu.size() > 0 && g_cpu.ndim() > 0) {
                         gpu::GpuTensor g_gpu;
@@ -784,17 +822,26 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             }
                         }
                     }
-                }
-                // 权重再确认（forward Prologue 已热；此处幂等，version 未变 0 字节）
-                for (auto& op : operators) {
-                    if (!op->supports_gpu()) continue;
-                    if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
-                        gop->warm_prologue_params(op->layout());
+                    // 权重再确认（forward Prologue 已热；此处幂等，version 未变 0 字节）
+                    for (auto& op : operators) {
+                        if (!op->supports_gpu()) continue;
+                        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                            gop->warm_prologue_params(op->layout());
+                        }
+                    }
+                } else {
+                    // 无终端梯度预传：仍做幂等权重再确认；同处批量窗口（version 未变 0 字节）
+                    compute::compute_context::upload_batch_scope batch_uploads(ctx);
+                    diagnostics::prologue_upload_scope prologue_scope;
+                    for (auto& op : operators) {
+                        if (!op->supports_gpu()) continue;
+                        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                            gop->warm_prologue_params(op->layout());
+                        }
                     }
                 }
-                if (ctx.dispatcher()) {
-                    ctx.dispatcher()->begin_batch();
-                }
+                // DX2 惰性开批：Prologue 不 begin_batch —— 首个 GPU 反向经
+                // ensure_batch_for_gpu_b 再开（与前向对称，避免空拆批）。
             }
         }
 
@@ -907,7 +954,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             }
                             if (!accumulated && dag_state_->grad_router.has(upstream_name)) {
                                 // CPU 优先取值（get_as_cpu 第一步查 CPU map、缺失才从 GPU 取回一次）
-                                // T-P1C：可能触发 GPU→CPU 下载 —— 先关批，取回落批外。
+                                // T-P1C/DX2：get_as_cpu 可能 download、随后 upload_to_gpu 必须批外
+                                // —— 上传前必关批（仅 CPU 命中时也不得把 upload 留在 Compute 段）。
                                 end_batch_for_cpu_b();
                                 const Tensor up_cpu = [&]() {
                                     diagnostics::download_site_scope site("bwd_case2_accum");
@@ -974,7 +1022,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             // has 为真而 get 返回空张量（静默错值），故此处必须用 get_as_cpu。
             // T-P1C：dy 仅 GPU 时本读会批内 download —— 先关批（GPU 常驻路径失败后的
             // 中间层读/无 backward_gpu_tensor 算子的主要残余来源）。
-            end_batch_for_cpu_b();
+            // DX2：仅当梯度真需要 GPU→CPU 下载才关批（CPU 已权威 ⇒ 不拆批）。
+            if (dag_state_->grad_router.needs_gpu_download(op_name)) {
+                end_batch_for_cpu_b();
+            }
             const Tensor grad_in = [&]() {
                 diagnostics::download_site_scope site("bwd_grad_in");
                 return dag_state_->grad_router.get_as_cpu(op_name);
@@ -1075,6 +1126,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 if (dag_state_->grad_router.has(upstream_name)) {
                     // D2 契约：CPU 优先取值、CPU 侧无则从 GPU 取回一次
                     // T-P1C：已关批后取回（batch 外 download 不记 batch_io_dl）
+                    // DX2：仅当真需要下载才关批（CPU 已权威 ⇒ 与上层共用关批窗口、不重复拆）。
+                    if (dag_state_->grad_router.needs_gpu_download(upstream_name)) {
+                        end_batch_for_cpu_b();
+                    }
                     diagnostics::download_site_scope site("bwd_multi_upstream");
                     auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(multi_bwd.value()[pi]);
                     if (add_r.ok()) {

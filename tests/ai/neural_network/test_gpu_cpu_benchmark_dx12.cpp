@@ -120,6 +120,7 @@ static bool ensure_gpu() {
 // ==============================================================================
 struct TrainBench { bool ok = false; double ms = 0.0; float first = 0.0f, last = 0.0f; std::string msg;
                     unsigned long long dispatches_gpu = 0;  // 该端累计真实 GPU dispatch 数
+                    unsigned long long uav_barriers = 0;    // DX3：本段批内 uav_barrier 发射数
                     nn::diagnostics::gpu_observation obs; };  // T-P0 观测快照（GPU 端有效）
 
 static TrainBench run_train_bench(compute_device dev,
@@ -130,7 +131,12 @@ static TrainBench run_train_bench(compute_device dev,
     if (dev == compute_device::RHI && !ensure_gpu()) { r.msg = "DX12 不可用"; return r; }
 
     // T-P0：GPU 端开跑前清零观测，run 结束取本段增量（CPU 端不碰 telemetry）
-    if (dev == compute_device::RHI) nn::diagnostics::reset_gpu_telemetry();
+    if (dev == compute_device::RHI) {
+        nn::diagnostics::reset_gpu_telemetry();
+        // DX3：清零批内 barrier 计数，便于与缩窄开/关 A/B 对照
+        auto& gctx0 = nn::compute::compute_context::instance();
+        if (gctx0.available() && gctx0.dispatcher()) gctx0.dispatcher()->reset_uav_barrier_count();
+    }
 
     auto config = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8N_JSON);
     if (!config.ok()) { r.msg = "配置解析失败: " + config.message(); return r; }
@@ -171,7 +177,10 @@ static TrainBench run_train_bench(compute_device dev,
     r.ms = elapsed;
     // 记录该端累计 GPU dispatch 次数（验证 GPU 算子是否真实分发，非 CPU 回退）
     auto& ctx = nn::compute::compute_context::instance();
-    if (ctx.available() && ctx.dispatcher()) r.dispatches_gpu = ctx.dispatcher()->dispatch_count();
+    if (ctx.available() && ctx.dispatcher()) {
+        r.dispatches_gpu = ctx.dispatcher()->dispatch_count();
+        r.uav_barriers = ctx.dispatcher()->uav_barrier_count();
+    }
     // T-P0：取本段观测快照（flush/bytes/weight_reupload/batch_io）
     if (dev == compute_device::RHI) r.obs = nn::diagnostics::gpu_observation_snapshot();
     if (r.ok && r.msg.empty()) r.msg = "";
@@ -201,18 +210,25 @@ DEBUG_TEST_F(gpu_cpu_bench_dx12_fixture, train_30_epochs_cpu_vs_dx12) {
         print(MES::_inf, "  时间比 GPU/CPU = {:.2f}x", gpu.ms / cpu.ms);
     }
     print(MES::_inf, "  GPU 真实 dispatch 次数: {}", gpu.dispatches_gpu);
+    // DX3：批内 uav_barrier 发射数（缩窄后应显著低于「每 bound 每 dispatch」旧量级）
+    print(MES::_inf, "  GPU 批内 uav_barrier 次数: {}", gpu.uav_barriers);
     // T-P0/P1A 观测字段（固定输出：bs、时间旁已有、dispatch、flush、weight_reupload、bytes）
     // T-P1C：追加终端守卫（term_ok/term_mid）与批内 download 站点分桶
     print(MES::_inf,
           "  GPU 观测: bs={} flush={} bytes_up={}B bytes_down={}B "
           "weight_reupload={}({}B) batch_io={} "
           "batch_io_dl={} batch_io_wu={} batch_io_up={} "
-          "term_ok={} term_mid={}",
+          "term_ok={} term_mid={} "
+          "prologue_up={}({}B) "
+          "batch_split={} multi_dl={}({}B)",
           /*bs=*/1u, gpu.obs.flush_count, gpu.obs.bytes_up, gpu.obs.bytes_down,
           gpu.obs.weight_reupload_count, gpu.obs.weight_reupload_bytes,
           gpu.obs.batch_io_count, gpu.obs.batch_io_download,
           gpu.obs.batch_io_weight_upload, gpu.obs.batch_io_upload,
-          gpu.obs.terminal_dl_ok, gpu.obs.terminal_dl_mid_batch);
+          gpu.obs.terminal_dl_ok, gpu.obs.terminal_dl_mid_batch,
+          gpu.obs.prologue_upload_count, gpu.obs.prologue_upload_bytes,
+          gpu.obs.batch_split_count,
+          gpu.obs.multi_download_count, gpu.obs.multi_download_bytes);
     for (const auto& kv : gpu.obs.batch_io_dl_sites) {
         print(MES::_inf, "  批内 download 站点: site={} count={}", kv.first, kv.second);
     }

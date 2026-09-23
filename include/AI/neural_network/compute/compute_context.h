@@ -210,8 +210,41 @@ public:
         // T-P0 观测：上传字节累计（口径 = size_bytes = element_count*sizeof(float)）。
         // 批外（Prologue）上传只记 bytes_up，不记 batch_io。
         diagnostics::note_bytes_up(gt.size_bytes());
+        // DX1：Prologue 批量窗口内的上传计数（含源输入与权重；仅观测）
+        if (diagnostics::in_prologue_upload()) {
+            diagnostics::note_prologue_upload(gt.size_bytes());
+        }
         return true;
     }
+
+    // ── DX1：Prologue 批量上传窗口（透传 rhi::device；GL 等为 no-op）──
+    // begin 与 end 之间的 upload_to_gpu 在 DX12 上只入队，end 时一次三段提交
+    // （各阶段一次 fence wait）。end 返回后窗口内上传必须对后续计算可见。
+    bool begin_upload_batch() {
+        if (!device_) return false;
+        return device_->begin_upload_batch();
+    }
+    bool end_upload_batch() {
+        if (!device_) return false;
+        return device_->end_upload_batch();
+    }
+
+    // RAII：构造开批量上传窗口，析构必 end（保证 begin/end 配对，早退不泄漏 pending）。
+    class upload_batch_scope {
+    public:
+        explicit upload_batch_scope(compute_context& ctx)
+            : ctx_(ctx), active_(ctx.begin_upload_batch()) {}
+        ~upload_batch_scope() {
+            if (active_) (void)ctx_.end_upload_batch();
+        }
+        upload_batch_scope(const upload_batch_scope&) = delete;
+        upload_batch_scope& operator=(const upload_batch_scope&) = delete;
+        bool active() const { return active_; }
+
+    private:
+        compute_context& ctx_;
+        bool active_;
+    };
 
     // 读回 GPU buffer → host_data（下载后恢复 CPU 镜像）
     bool download_from_gpu(gpu::GpuTensor& gt) {
@@ -236,6 +269,54 @@ public:
         }
         // T-P0 观测：下载字节累计（成功才计；口径 = size_bytes）
         diagnostics::note_bytes_down(gt.size_bytes());
+        return true;
+    }
+
+    // DX2：多缓冲合并读回（Detect 三图等）。调用方须已关批（不在 Compute 段）。
+    // 语义 = 对每个 gt 依次 download_from_gpu（含 host 分配与 bytes 记账），
+    // 但底层走 device::download_buffers_from_gpu 一次三段提交（DX12 fence 3N→3）。
+    // 若任一张失败，返回 false（已成功的保持已下载状态）。
+    bool download_from_gpu_multi(std::vector<gpu::GpuTensor>& gts) {
+        if (gts.empty()) return true;
+        if (!device_) return false;
+
+        const bool was_batching = (dispatcher_ && dispatcher_->is_batching());
+        if (was_batching) {
+            // 与单张路径同门禁：批内读回先 flush（会记 flush + batch_io，目标仍应为 0）
+            dispatcher_->flush_batch_if_active();
+            diagnostics::note_batch_flush();
+        }
+
+        std::vector<rhi::device::download_request> reqs;
+        reqs.reserve(gts.size());
+        uint64_t total_bytes = 0;
+        for (auto& gt : gts) {
+            if (!gt.buffer_ptr()) return false;
+            if (!gt.has_host() && gt.element_count() > 0) {
+                gt.host_data().resize(gt.element_count(), 0.0f);
+            }
+            if (was_batching) {
+                diagnostics::note_batch_io("download", gt.size_bytes());
+            }
+            reqs.push_back({gt.buffer_ptr(), gt.host_data().data(), gt.size_bytes()});
+            total_bytes += gt.size_bytes();
+        }
+
+        if (gts.size() == 1) {
+            if (!device_->download_buffer_from_gpu(reqs[0].staging, reqs[0].out_data,
+                                                   reqs[0].size)) {
+                last_error_ = "从 GPU 下载数据失败";
+                return false;
+            }
+        } else {
+            if (!device_->download_buffers_from_gpu(reqs)) {
+                last_error_ = "从 GPU 批量下载数据失败";
+                return false;
+            }
+        }
+
+        diagnostics::note_bytes_down(total_bytes);
+        diagnostics::note_multi_download(total_bytes);
         return true;
     }
 

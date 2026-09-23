@@ -22,6 +22,15 @@ public:
     // 获取 CPU 版本：如果有 GPU 数据则下载，返回 CPU Tensor
     Tensor get_as_cpu(const std::string& name) const;
 
+    // DX2：是否会触发 GPU→CPU 下载（与 get_as_cpu 取数顺序一致：
+    // CPU map 命中 → false；仅 compute 侧有 GPU → true；否则 false）。
+    // 供 dag_trainer「仅当真要下载才关批」判断，避免空拆批。
+    bool needs_gpu_download(const std::string& name) const;
+
+    // DX2：多名字批量取 CPU —— 先分类，再对全部需下载的 GPU 张量做**一次**
+    // 多缓冲合并读回（Detect 三图等），最后按原顺序拼装。语义与逐个 get_as_cpu 等价。
+    std::vector<Tensor> get_as_cpu_multi(const std::vector<std::string>& names) const;
+
     // 使 CPU 侧副本失效（删 `tensors_` 条目，**不**动 compute 侧）。
     //
     // 用途（单一权威原则）：`get_as_cpu()` 的取数顺序是「先 CPU map（`size()>0` 即返回）、
