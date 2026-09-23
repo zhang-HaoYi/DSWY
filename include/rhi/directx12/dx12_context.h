@@ -731,6 +731,9 @@ namespace directx12 {
                 return false;
             }
 
+            // N3 观测：每次进入 fence 等待路径记一次（含快速路径；纯计数）
+            note_fence_wait();
+
             // 原子递增 fence 值，确保每个 Signal 调用使用唯一值（线程安全）
             const UINT64 fence_value_now = fence_value.fetch_add(1);
             HRESULT hr = queue->Signal(fence, fence_value_now);

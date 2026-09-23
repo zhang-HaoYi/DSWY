@@ -1,5 +1,5 @@
 // detect_head_operator.h - YOLOv8 检测头复合算子声明
-// 提供 DetectHeadOperator 类声明，继承 CompositeOperator 接口
+// 提供 DetectHeadOperator 类声明，继承 CompositeOperator + GpuOperator 接口
 //
 // 设计说明：
 // - 管理 3 个分类头（cls_heads）和 3 个回归头（reg_heads），均为 1x1 Conv2d
@@ -7,6 +7,14 @@
 // - 推理模式提供 dfl_decode 和 nms 静态方法（不在 forward 中调用）
 // - 通过 add_sub_operator 注册所有子算子，参数递归收集由基类处理
 // - 全程 mylib::result，不抛异常
+//
+// GPU 半头路径（N2 阶段 1）：
+// - supports_gpu() → true（DAG 多输入分流门）
+// - forward_multi_device：全 GPU 输入时 6 个 1x1 头经 forward_device 驻留前向 +
+//   detect_assemble shader 组装为与 CPU 同布局的 1D logits（store_compute 不下载）
+// - 非全 GPU / GPU 失败：唯一出口回退纯 CPU 多输入（C1）；调用方已关批时批外下载
+// - 反向仍走 CPU backward_multi（阶段 1）：sync 先补各头 CPU 反向缓存
+// - 不改 loss 公式 / TAA 切片；NMS/DFL 解码不在训练前向路径
 
 #pragma once
 
@@ -14,6 +22,8 @@
 #include "AI/neural_network/operators/conv2d_operator.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/basic/parameter.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
+#include "AI/neural_network/gpu/compute_io.h"
 
 #include <vector>
 #include <memory>
@@ -22,8 +32,8 @@
 
 namespace AI::neural_network::operators {
 
-// 检测头复合算子（YOLOv8-style）
-class DetectHeadOperator : public CompositeOperator {
+// 检测头复合算子（YOLOv8-style，含 GPU 阶段 1 半头路径）
+class DetectHeadOperator : public CompositeOperator, public gpu::GpuOperator {
 public:
     DetectHeadOperator() = default;
     ~DetectHeadOperator() override = default;
@@ -51,6 +61,33 @@ public:
     // 序列化/反序列化（复合算子不直接序列化，返回 failure）
     mylib::result<std::string> serialize() const override;
     mylib::result<void> deserialize(const std::string& data) override;
+
+    // ─── GPU 钩子（N2 阶段 1）───
+    // DAG 分流门：多输入算子 supports_gpu==true 才进 forward_multi_device 路由
+    // （反例实验开关：置 false 可回放改前 multi_dl/batch_split 行为；默认 true）
+    bool supports_gpu() const override { return gpu_enabled_for_test_; }
+    static void set_gpu_enabled_for_test(bool on) { gpu_enabled_for_test_ = on; }
+
+    // 设备感知多输入前向：全 GPU → 头卷积 + 组装 shader 驻留；否则纯 CPU 回退
+    mylib::result<gpu::ComputeOutput> forward_multi_device(
+        const std::vector<gpu::ComputeInput>& inputs) override;
+
+    // T-P1A Prologue：递归预热带参子算子（6 个 1x1 Conv 的权重驻留）
+    void warm_prologue_params(LayoutKind layout) override;
+
+    // T-P1B Epilogue：递归 flush 子算子 pending 参数梯度
+    //（阶段 1 头反向走 CPU 时子算子无 pending，本调用为 no-op，为阶段 2 预留）
+    void flush_param_grads_to_parameters() override;
+
+    // N3：递归收集/完结 pending 张量（阶段 1 恒空；阶段 2 预留）
+    void collect_pending_param_grads(std::vector<gpu::GpuTensor*>& out) override;
+    void finish_pending_param_grads(bool ok) override;
+
+    // T-P1B：递归丢弃子算子 pending 参数梯度
+    void clear_pending_param_grads() override;
+
+    // 回退 CPU backward 前按需补各头 CPU 反向缓存（阶段 1：sync 下载在批外）
+    bool sync_cpu_backward_cache_from_gpu() override;
 
     // ─── 推理辅助方法（不在 forward 中调用） ───
 
@@ -90,6 +127,12 @@ private:
     // 子算子指针（同时注册到 CompositeOperator 基类）
     std::vector<std::shared_ptr<Conv2dOperator>> cls_heads_;
     std::vector<std::shared_ptr<Conv2dOperator>> reg_heads_;
+
+    // GPU 前向是否成功（sync 阶段 1 判据：本轮走了 GPU 头前向才需补缓存）
+    bool gpu_forward_valid_ = false;
+
+    // 反例实验静态开关（默认开）：false 时 supports_gpu 回落 false ⇒ 多输入恒 CPU
+    static bool gpu_enabled_for_test_;
 };
 
 } // namespace AI::neural_network::operators

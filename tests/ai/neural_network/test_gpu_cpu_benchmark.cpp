@@ -133,6 +133,7 @@ static TrainBench run_train_bench(compute_device dev,
     // T-P0：GPU 端开跑前清零观测，run 结束取本段增量（CPU 端不碰 telemetry）
     if (dev == compute_device::RHI) {
         nn::diagnostics::reset_gpu_telemetry();
+        rhi::reset_fence_wait_count();
         // DX3：清零批内 barrier 计数，便于与缩窄开/关 A/B 对照
         auto& gctx0 = nn::compute::compute_context::instance();
         if (gctx0.available() && gctx0.dispatcher()) gctx0.dispatcher()->reset_uav_barrier_count();
@@ -182,7 +183,10 @@ static TrainBench run_train_bench(compute_device dev,
         r.uav_barriers = ctx.dispatcher()->uav_barrier_count();
     }
     // T-P0：取本段观测快照（flush/bytes/weight_reupload/batch_io）
-    if (dev == compute_device::RHI) r.obs = nn::diagnostics::gpu_observation_snapshot();
+    if (dev == compute_device::RHI) {
+        r.obs = nn::diagnostics::gpu_observation_snapshot();
+        r.obs.fence_wait_count = rhi::fence_wait_count();
+    }
     if (r.ok && r.msg.empty()) r.msg = "";
     return r;
 }
@@ -220,7 +224,7 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, train_30_epochs_cpu_vs_opengl) {
           "batch_io_dl={} batch_io_wu={} batch_io_up={} "
           "term_ok={} term_mid={} "
           "prologue_up={}({}B) "
-          "batch_split={} multi_dl={}({}B)",
+          "batch_split={} multi_dl={}({}B) fence_wait={}",
           /*bs=*/1u, gpu.obs.flush_count, gpu.obs.bytes_up, gpu.obs.bytes_down,
           gpu.obs.weight_reupload_count, gpu.obs.weight_reupload_bytes,
           gpu.obs.batch_io_count, gpu.obs.batch_io_download,
@@ -228,13 +232,18 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, train_30_epochs_cpu_vs_opengl) {
           gpu.obs.terminal_dl_ok, gpu.obs.terminal_dl_mid_batch,
           gpu.obs.prologue_upload_count, gpu.obs.prologue_upload_bytes,
           gpu.obs.batch_split_count,
-          gpu.obs.multi_download_count, gpu.obs.multi_download_bytes);
+          gpu.obs.multi_download_count, gpu.obs.multi_download_bytes,
+          gpu.obs.fence_wait_count);
     for (const auto& kv : gpu.obs.batch_io_dl_sites) {
         print(MES::_inf, "  批内 download 站点: site={} count={}", kv.first, kv.second);
     }
     // T-P2：批内 upload 站点分桶（batch_io_up 归零审计 top）
     for (const auto& kv : gpu.obs.batch_io_up_sites) {
         print(MES::_inf, "  批内 upload 站点: site={} count={}", kv.first, kv.second);
+    }
+    // N3：拆批 split_site 分桶（top 拆批源，先测后改）
+    for (const auto& kv : gpu.obs.batch_split_sites) {
+        print(MES::_inf, "  拆批站点: site={} count={}", kv.first, kv.second);
     }
     print(MES::_inf, "===========================================================");
 

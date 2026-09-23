@@ -381,6 +381,24 @@ void SPPFOperator::flush_param_grads_to_parameters() {
     }
 }
 
+// N3：递归收集 pending 指针（全网一次 multi 下载）
+void SPPFOperator::collect_pending_param_grads(std::vector<gpu::GpuTensor*>& out) {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->collect_pending_param_grads(out);
+        }
+    }
+}
+
+// N3：递归完结
+void SPPFOperator::finish_pending_param_grads(bool ok) {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->finish_pending_param_grads(ok);
+        }
+    }
+}
+
 // T-P1B：递归丢弃子算子 pending 参数梯度（GPU 反向失败回退 CPU 前调用）
 void SPPFOperator::clear_pending_param_grads() {
     for (auto& sub : sub_operators()) {

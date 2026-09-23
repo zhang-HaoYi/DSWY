@@ -531,4 +531,10 @@ namespace rhi {
         explicit rhi_error(const char* message) : std::runtime_error(message) {}
     };
 
+    // N3：fence wait 观测（进程级；DX12 wait_for_queue / GL submit_and_wait 埋点）
+    // 纯计数、不改控制流；reset 供 benchmark 在两段测量间清零。
+    void note_fence_wait();
+    uint64_t fence_wait_count();
+    void reset_fence_wait_count();
+
 }

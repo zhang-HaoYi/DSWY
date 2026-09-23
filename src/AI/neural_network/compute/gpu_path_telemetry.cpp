@@ -43,6 +43,9 @@ struct telemetry_state {
     uint64_t batch_split_count    = 0;
     uint64_t multi_download_count = 0;
     uint64_t multi_download_bytes = 0;
+    // N3：拆批 site 分桶 + fence wait 计数
+    std::map<std::string, uint64_t> batch_split_sites;
+    uint64_t fence_wait_count     = 0;
 };
 
 // 线程局部下载站点（download_site_scope 维护；无 scope ⇒ nullptr ⇒ 记 "unscoped"）
@@ -368,6 +371,8 @@ gpu_observation gpu_observation_snapshot() {
     o.batch_split_count     = state().batch_split_count;
     o.multi_download_count  = state().multi_download_count;
     o.multi_download_bytes  = state().multi_download_bytes;
+    o.batch_split_sites     = state().batch_split_sites;
+    o.fence_wait_count      = state().fence_wait_count;
     return o;
 }
 
@@ -407,14 +412,22 @@ uint64_t gpu_prologue_upload_bytes() {
 // DX2：关批拆分 + 多缓冲合并读回
 // ==============================================================================
 
-void note_batch_split() {
+void note_batch_split(const char* site) {
     std::lock_guard<std::mutex> lk(state().mtx);
     ++state().batch_split_count;
+    // N3：按调用点分桶（无 site ⇒ "unscoped"）
+    const std::string site_s = (site != nullptr) ? std::string(site) : std::string("unscoped");
+    ++state().batch_split_sites[site_s];
 }
 
 uint64_t gpu_batch_split_count() {
     std::lock_guard<std::mutex> lk(state().mtx);
     return state().batch_split_count;
+}
+
+std::map<std::string, uint64_t> gpu_batch_split_sites() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().batch_split_sites;
 }
 
 void note_multi_download(uint64_t bytes) {
@@ -461,6 +474,8 @@ void reset_gpu_telemetry() {
     state().batch_split_count    = 0;
     state().multi_download_count = 0;
     state().multi_download_bytes = 0;
+    state().batch_split_sites.clear();
+    state().fence_wait_count     = 0;
 }
 
 }  // namespace AI::neural_network::diagnostics

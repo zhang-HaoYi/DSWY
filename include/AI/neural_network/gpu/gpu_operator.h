@@ -125,6 +125,15 @@ public:
     // use_gpu==false 时训练器不调用 ⇒ 纯 CPU 路径零行为变化。
     virtual void flush_param_grads_to_parameters() {}
 
+    // ── N3 Epilogue 批量 readback：先收集 pending 张量指针，再由调用方一次 multi 下载 ──
+    // 相比逐算子 flush_param_grads_to_parameters（每张量一次三段 fence），
+    // 全网收集后走 download_from_gpu_multi 可把 fence 从 3N 降为 3（DX12）。
+    // collect：把本层（复合含子树）仍 pending 的 GPU 梯度张量指针追加到 out（稳定成员地址）。
+    // finish：multi 下载成功后累加进 Parameter 并清 pending；ok=false 时丢弃 pending
+    //（与逐算子 flush 失败路径「本步该层梯度丢弃」一致）。
+    virtual void collect_pending_param_grads(std::vector<GpuTensor*>& /*out*/) {}
+    virtual void finish_pending_param_grads(bool /*ok*/) {}
+
     // ── T-P1B：丢弃本层（复合算子含子树）尚未 readback 的 GPU 参数梯度 ──
     // 用途：GPU 反向中途失败、调用方回退纯 CPU backward 之前调用，
     // 避免「部分子算子已 pending + 随后 CPU 再累加」造成双重累加。

@@ -52,6 +52,10 @@ public:
     // T-P1B Epilogue：递归 flush 子算子 pending 参数梯度（批尾统一读回）
     void flush_param_grads_to_parameters() override;
 
+    // N3：递归收集/完结 pending 张量（全网一次 multi 下载）
+    void collect_pending_param_grads(std::vector<gpu::GpuTensor*>& out) override;
+    void finish_pending_param_grads(bool ok) override;
+
     // T-P1B：递归丢弃子算子 pending 参数梯度（GPU 反向失败回退 CPU 前调用）
     void clear_pending_param_grads() override;
 

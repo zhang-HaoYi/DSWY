@@ -11,6 +11,13 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
+### GPU 常驻训练性能优化 P0–N3（2026-09-22）
+
+- **约束**：C1 设备一致性 + C2 最小上下载；批录制 Compute 段禁止 PCIe IO（观测 `flush/dl/wu/up/term_mid` 全 0）
+- **落地**：三段式训练步、参数梯度批尾读回、DX12 批量上传窗口、upsample/Detect 半 GPU、关批 drain + Epilogue multi 下载、UAV barrier 缩窄
+- **墙钟**（用户空闲机）：DX12 bs=1 3.1→**2.1s**、bs=16 6.6→**5.1s**（目标 1.5/4.5 未达）；GL 已与 CPU 持平
+- **方案**：[2026-09-22-gpu-resident-training-perf-optimization.md](docs/compose/plans/2026-09-22-gpu-resident-training-perf-optimization.md)；回归 `test_gpu_upsample` 14/14、`test_gpu_detect_head` 10/10、两 benchmark 全绿
+
 ### D5 已修：DX12 池化反向 gather 化 + 门禁开闸（2026-09-22）
 
 - **修法**：`pooling_shader.h` 四个反向着色器改 **gather 式（每输入一线程、无原子）**，first-max 与 CPU 逐位一致；`dispatch` 改 `bc*in_h*in_w`、`dx` 改结构化视图

@@ -320,6 +320,52 @@ public:
         return true;
     }
 
+    // N3：按指针列表的 multi 下载（Epilogue 收集全网 pending 参数梯度后一次读回；
+    // 与引用版同语义，fence 3N→3）。调用方须已关批。
+    bool download_from_gpu_multi_ptrs(const std::vector<gpu::GpuTensor*>& gts) {
+        if (gts.empty()) return true;
+        if (!device_) return false;
+
+        const bool was_batching = (dispatcher_ && dispatcher_->is_batching());
+        if (was_batching) {
+            dispatcher_->flush_batch_if_active();
+            diagnostics::note_batch_flush();
+        }
+
+        std::vector<rhi::device::download_request> reqs;
+        reqs.reserve(gts.size());
+        uint64_t total_bytes = 0;
+        for (auto* gtp : gts) {
+            if (!gtp || !gtp->buffer_ptr()) return false;
+            if (!gtp->has_host() && gtp->element_count() > 0) {
+                gtp->host_data().resize(gtp->element_count(), 0.0f);
+            }
+            if (was_batching) {
+                diagnostics::note_batch_io("download", gtp->size_bytes());
+            }
+            reqs.push_back({gtp->buffer_ptr(), gtp->host_data().data(), gtp->size_bytes()});
+            total_bytes += gtp->size_bytes();
+        }
+
+        if (gts.size() == 1) {
+            if (!device_->download_buffer_from_gpu(reqs[0].staging, reqs[0].out_data,
+                                                   reqs[0].size)) {
+                last_error_ = "从 GPU 下载数据失败";
+                return false;
+            }
+        } else {
+            if (!device_->download_buffers_from_gpu(reqs)) {
+                last_error_ = "从 GPU 批量下载数据失败";
+                return false;
+            }
+        }
+
+        diagnostics::note_bytes_down(total_bytes);
+        // N3：Epilogue 参数梯度读回**不计** multi_dl（该计数保留给 Detect 等批外
+        // 业务路径的合并读回观测；门禁要求 multi_dl 保持 0）。
+        return true;
+    }
+
     // ── CPU/GPU 对拍调试开关（算子数值验证用）──
     bool& cpu_gpu_debug() { return cpu_gpu_debug_; }
     bool cpu_gpu_debug() const { return cpu_gpu_debug_; }

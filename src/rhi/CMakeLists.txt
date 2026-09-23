@@ -6,6 +6,7 @@ add_library(mylib_rhi STATIC
     event_manager.cpp
     shader_loader.cpp
     web_rhi_bridge.cpp
+    fence_wait_counter.cpp
     webui/http_server.cpp
 )
 

@@ -64,3 +64,5 @@ tmp_yolov8_ckpt.*
 log_manager.txt
 startup_count.txt
 log_*.log
+# 性能基准临时日志（仓库根 bench_*.log）
+bench_*.log

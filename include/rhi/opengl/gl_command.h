@@ -532,6 +532,8 @@ namespace opengl {
         }
 
         bool submit_and_wait() override {
+            // N3 观测：与 DX12 wait_for_queue 对称记一次 fence/同步等待（glFinish）
+            note_fence_wait();
             glFinish();
             return true;
         }

@@ -11,6 +11,15 @@
 
 ### ✨ Added
 
+- **GPU 常驻训练性能优化 P0–N3（批内禁 IO + 观测门 + 同步减负 + 算子 GPU 化）**（方案 `docs/compose/plans/2026-09-22-gpu-resident-training-perf-optimization.md`，还原点 `411d2410`；实现 `4fa2113b` + `c1cfe499` + N1–N3）：
+  - **硬约束 C1/C2**：设备一致性（算子假设前后与自身设备一致，CPU 回退认为自己是 CPU）+ 最小上下载（本侧缺默认数据才自行上下传）
+  - **P0–P2**：`gpu_path_telemetry` 观测（flush/bytes/weight_reupload/batch_io/term/站点分桶）；训练三段式 Prologue/Compute/Epilogue；参数梯度批尾 `flush_param_grads_to_parameters`；中间层关批再取；终端预测唯一批外下载守卫；Prologue 批量上传窗口（DX12 三段各 1 次 fence）；描述符条件 clear
+  - **N1–N3**：upsample GL/DX12 nearest 前向+反向（`test_gpu_upsample` 14/14）；Detect 阶段 1 半 GPU（头卷积+组装 shader 驻留前向，`multi_dl` 30→0，`test_gpu_detect_head` 10/10）；关批窗口 drain 预传 + Epilogue 全网一次 multi 下载（`batch_split` 300→150，`fence_wait` 23732→3092）
+  - **观测门（训练 30 轮）**：`flush/dl/wu/up/term_mid` 全 0；`multi_dl=0`；`dispatch` 不归零；`uav_barrier` 72240→23152（−68%）
+  - **墙钟基线（用户空闲机确认非噪声）**：优化前 DX12 bs=1 **3.1s** / bs=16 **6.6s**；P0–P3 后 **2.2s / 5.8s**；DX1–3 后 **2.1s / 5.1s**（方案目标 1.5/4.5 **未达**）；GL 已追平 CPU（bs=1 差 0.1s、bs=16 持平 ~9s）
+  - **诚实结论**：软件侧批内 IO/fence/拆批门已兑现，但 DX12 绝对秒数在 N1–N3 后**未再进一步**；剩余嫌疑转向 **RHI 基层同步/命令提交模型**（只读排查，本轮未改 RHI 语义）
+  - **回归**：`test_gpu_cpu_benchmark`/`_dx12` 各 2/2（或含反例 3/3）、`test_dag_trainer`、`test_optimizer`、`test_gpu_training_e2e`、`test_gpu_c2f` 22/22、`test_yolov8_loss` 16/16、`test_gpu_upsample` 14/14、`test_gpu_detect_head` 10/10 全绿
+
 - **TAA 预测框中心门控 + 可选 `min_iou` + 损失诊断字段**（单图 87% 废框排查）：
   - **中心门控**（`task_aligned_assigner.cpp`，`948a3e7d`）：在 anchor 网格中心 ∈ GT 之上，再要求 **DFL 解出的预测框中心** 也 ∈ GT 才可成为正样本；曾因工具并发展开插入约 15 份重复段，已清成单份
   - **`min_iou`**（`c9ac8072`，默认 `0`=关闭）：`center-in-GT && IoU≥min_iou` 才进 topk；经 `assigner_params["min_iou"]` / loss `assigner_keys` 透传

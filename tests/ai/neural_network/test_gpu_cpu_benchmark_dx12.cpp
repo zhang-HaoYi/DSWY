@@ -133,6 +133,7 @@ static TrainBench run_train_bench(compute_device dev,
     // T-P0：GPU 端开跑前清零观测，run 结束取本段增量（CPU 端不碰 telemetry）
     if (dev == compute_device::RHI) {
         nn::diagnostics::reset_gpu_telemetry();
+        rhi::reset_fence_wait_count();
         // DX3：清零批内 barrier 计数，便于与缩窄开/关 A/B 对照
         auto& gctx0 = nn::compute::compute_context::instance();
         if (gctx0.available() && gctx0.dispatcher()) gctx0.dispatcher()->reset_uav_barrier_count();
@@ -182,7 +183,10 @@ static TrainBench run_train_bench(compute_device dev,
         r.uav_barriers = ctx.dispatcher()->uav_barrier_count();
     }
     // T-P0：取本段观测快照（flush/bytes/weight_reupload/batch_io）
-    if (dev == compute_device::RHI) r.obs = nn::diagnostics::gpu_observation_snapshot();
+    if (dev == compute_device::RHI) {
+        r.obs = nn::diagnostics::gpu_observation_snapshot();
+        r.obs.fence_wait_count = rhi::fence_wait_count();
+    }
     if (r.ok && r.msg.empty()) r.msg = "";
     return r;
 }
@@ -220,7 +224,7 @@ DEBUG_TEST_F(gpu_cpu_bench_dx12_fixture, train_30_epochs_cpu_vs_dx12) {
           "batch_io_dl={} batch_io_wu={} batch_io_up={} "
           "term_ok={} term_mid={} "
           "prologue_up={}({}B) "
-          "batch_split={} multi_dl={}({}B)",
+          "batch_split={} multi_dl={}({}B) fence_wait={}",
           /*bs=*/1u, gpu.obs.flush_count, gpu.obs.bytes_up, gpu.obs.bytes_down,
           gpu.obs.weight_reupload_count, gpu.obs.weight_reupload_bytes,
           gpu.obs.batch_io_count, gpu.obs.batch_io_download,
@@ -228,13 +232,18 @@ DEBUG_TEST_F(gpu_cpu_bench_dx12_fixture, train_30_epochs_cpu_vs_dx12) {
           gpu.obs.terminal_dl_ok, gpu.obs.terminal_dl_mid_batch,
           gpu.obs.prologue_upload_count, gpu.obs.prologue_upload_bytes,
           gpu.obs.batch_split_count,
-          gpu.obs.multi_download_count, gpu.obs.multi_download_bytes);
+          gpu.obs.multi_download_count, gpu.obs.multi_download_bytes,
+          gpu.obs.fence_wait_count);
     for (const auto& kv : gpu.obs.batch_io_dl_sites) {
         print(MES::_inf, "  批内 download 站点: site={} count={}", kv.first, kv.second);
     }
     // T-P2：批内 upload 站点分桶（batch_io_up 归零审计 top）
     for (const auto& kv : gpu.obs.batch_io_up_sites) {
         print(MES::_inf, "  批内 upload 站点: site={} count={}", kv.first, kv.second);
+    }
+    // N3：拆批 split_site 分桶（top 拆批源，先测后改）
+    for (const auto& kv : gpu.obs.batch_split_sites) {
+        print(MES::_inf, "  拆批站点: site={} count={}", kv.first, kv.second);
     }
     print(MES::_inf, "===========================================================");
 
@@ -253,6 +262,69 @@ DEBUG_TEST_F(gpu_cpu_bench_dx12_fixture, train_30_epochs_cpu_vs_dx12) {
         DEBUG_EXPECT_TRUE(gpu.dispatches_gpu > 0);
         DEBUG_EXPECT_TRUE(gpu.last < gpu.first - 1.0f);  // 末轮显著低于首轮（>1.0 下降）
     }
+}
+
+// ==============================================================================
+// N2 反例：关 Detect GPU → multi_dl / batch_split 回升（相对开 Detect GPU）
+// 短跑 3 轮即可观测（单图 bs=1：multi_dl 约 = 轮数）
+// ==============================================================================
+DEBUG_TEST_F(gpu_cpu_bench_dx12_fixture, counterexample_detect_gpu_off_rebounds_multi_dl) {
+    auto ds_res = load_single_image_ds();
+    DEBUG_EXPECT_TRUE(ds_res.ok());
+    if (!ds_res.ok()) return;
+    auto ds = std::move(ds_res.value());
+
+    // 关 Detect GPU（supports_gpu→false，多输入恒走 CPU + get_as_cpu_multi）
+    nn::operators::DetectHeadOperator::set_gpu_enabled_for_test(false);
+
+    auto gpu_off = [&]() {
+        if (!ensure_gpu()) return TrainBench{};
+        nn::diagnostics::reset_gpu_telemetry();
+        auto config = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8N_JSON);
+        if (!config.ok()) return TrainBench{};
+        config.value().operator_fusion = false;
+        nn::training::DAGTrainer trainer;
+        if (!trainer.build(config.value(), ds.get()).ok()) return TrainBench{};
+        nn::training::TrainConfig cfg;
+        cfg.epochs = 3;
+        cfg.batch_size = 1;
+        cfg.learning_rate = 0.01f;
+        cfg.seed = 42;
+        cfg.lr_scheduler_type = "cosine";
+        cfg.warmup_epochs = 3;
+        cfg.warmup_lr = 0.001f;
+        cfg.final_lr = 0.0001f;
+        cfg.device = compute_device::RHI;
+        TrainBench r;
+        auto rr = trainer.run(*ds, cfg);
+        r.ok = rr.ok();
+        if (r.ok && !rr.value().losses.empty()) {
+            r.first = rr.value().losses.front();
+            r.last = rr.value().losses.back();
+        }
+        r.obs = nn::diagnostics::gpu_observation_snapshot();
+        return r;
+    }();
+
+    // 恢复 Detect GPU（默认开）
+    nn::operators::DetectHeadOperator::set_gpu_enabled_for_test(true);
+
+    print(MES::_inf,
+          "  [反例 关DetectGPU 3轮] ok={} batch_split={} multi_dl={}({}B) "
+          "flush={} batch_io={} term_mid={}",
+          gpu_off.ok, gpu_off.obs.batch_split_count,
+          gpu_off.obs.multi_download_count, gpu_off.obs.multi_download_bytes,
+          gpu_off.obs.flush_count, gpu_off.obs.batch_io_count,
+          gpu_off.obs.terminal_dl_mid_batch);
+
+    DEBUG_EXPECT_TRUE(gpu_off.ok);
+    // 反例载重：关 Detect GPU 后 multi_dl 必须回升（>0）；
+    // batch_split 相对开 Detect GPU（30 轮 300 ⇒ 3 轮约 30）至少不降
+    DEBUG_EXPECT_TRUE(gpu_off.obs.multi_download_count > 0);
+    DEBUG_EXPECT_TRUE(gpu_off.obs.batch_split_count > 0);
+    // 批内仍应为 0（C1/T-P1C 门不因反例破坏）
+    DEBUG_EXPECT_EQ(gpu_off.obs.batch_io_download, 0ull);
+    DEBUG_EXPECT_EQ(gpu_off.obs.terminal_dl_mid_batch, 0ull);
 }
 
 // ==============================================================================

@@ -105,7 +105,8 @@ mylib::result<Tensor> InferenceEngine::forward(const Tensor& input) {
     const bool use_gpu = (device_ == compute::compute_device::RHI);
     Tensor x = input;
     for (auto& op : ops_) {
-        // GPU 路径：设备=RHI 且算子支持 GPU → forward_device
+        // GPU 路径：设备=RHI 且算子支持 GPU → forward_device；
+        // 任一失败出口落到下方 CPU forward（原 if 后直落，语义不变）
         if (use_gpu && op->supports_gpu()) {
             auto ci = gpu::ComputeInput::from_cpu(x, LayoutKind::image);
             auto fwd_r = op->forward_device(ci);
@@ -114,14 +115,28 @@ mylib::result<Tensor> InferenceEngine::forward(const Tensor& input) {
                     auto& ctx = compute::compute_context::instance();
                     auto gt = fwd_r.value().gpu.share_buffer();
                     if (ctx.available() && ctx.download_from_gpu(gt)) {
-                        x = Tensor(x.shape(), gt.host_data());
-                        continue;
+                        // 形状以 GPU 输出为准：上采样/池化等会改变 H/W，
+                        // 旧代码用输入 x.shape() 会在元素数不匹配时被 Tensor
+                        // 构造 resize 截断/补零 ⇒ 静默错值（N1 接入 upsample 后必现）。
+                        if (gt.has_shape()) {
+                            x = Tensor(gt.shape(), gt.host_data());
+                            continue;
+                        }
+                        if (gt.host_data().size() == x.size()) {
+                            x = Tensor(x.shape(), gt.host_data());
+                            continue;
+                        }
+                        // 无 shape 且 size 不一致：无法安全重建 ⇒ 走下方 CPU 回退
+                        diagnostics::note_gpu_fallback(
+                            op->type().c_str(),
+                            "forward: GPU 输出无 shape 且 size 与输入不一致 → CPU forward");
+                    } else {
+                        // 静默回退可见化（spec S7 / Task 2 复审 Minor 4）：forward_device 成功但
+                        // GPU 输出读回失败 ⇒ 落到 CPU forward，此前无任何告警。按 (算子, 类别) 去重。
+                        diagnostics::note_gpu_fallback(
+                            op->type().c_str(),
+                            "forward: forward_device 成功但 GPU 输出读回失败 → CPU forward");
                     }
-                    // 静默回退可见化（spec S7 / Task 2 复审 Minor 4）：forward_device 成功但
-                    // GPU 输出读回失败 ⇒ 落到 CPU forward，此前无任何告警。按 (算子, 类别) 去重。
-                    diagnostics::note_gpu_fallback(
-                        op->type().c_str(),
-                        "forward: forward_device 成功但 GPU 输出读回失败 → CPU forward");
                 } else {
                     x = fwd_r.value().cpu;
                     continue;

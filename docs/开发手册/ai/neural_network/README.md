@@ -184,6 +184,49 @@ neural_network/
 
 详见方案 [2026-09-01-yolov8-fused-operators.md](../../../compose/specs/2026-09-01-yolov8-fused-operators.md)。
 
+## GPU 常驻训练性能优化 P0–N3（2026-09-22）
+
+方案：[2026-09-22-gpu-resident-training-perf-optimization.md](../../../compose/plans/2026-09-22-gpu-resident-training-perf-optimization.md)。还原点 `411d2410`；实现 `4fa2113b` + `c1cfe499` + N1–N3。
+
+### 硬约束（全程）
+
+1. **C1 设备一致性**：算子假设前驱/自身/后继设备一致；GPU 算子的 CPU 回退按纯 CPU 跑。
+2. **C2 最小上下载**：默认读写本侧；仅本侧缺默认数据才自行上传/下载。
+
+### 训练步三段式
+
+| 段 | 时机 | 允许 |
+|----|------|------|
+| Prologue | `begin_batch` 前 | 输入/权重批外预热（version 未变 0 字节）；DX12 `begin_upload_batch` 合并 fence |
+| Compute | 批录制 | **仅 GPU↔GPU**；禁止 download / 权重 upload（观测 `batch_io` 全 0） |
+| Epilogue | `end_batch` 后 | 终端预测 `get_as_cpu`；参数梯度 `flush_param_grads_to_parameters`（全网可 multi 一次读回） |
+
+### 关键落地
+
+- **观测**：`gpu_path_telemetry` — flush / bytes / weight_reupload / batch_io(kind) / term_mid / split_site / fence_wait / uav_barrier / prologue_up / multi_dl
+- **参数梯度**：核内写 pending，Epilogue 统一读回累加（消除批内逐层 download）
+- **关批策略**：中间层 CPU 读先 `end_batch` 再取；连续 CPU 段共用窗口；反向 case2 关批窗口 drain 预传
+- **算子 GPU 化**：upsample nearest 前向+反向；Detect 阶段 1（6×1x1 头卷积 + `detect_assemble` shader 驻留前向，反向仍 CPU sync）
+- **RHI 配套**：DX12 批量上传窗口；多缓冲合并读回；UAV dirty∩+去重（可开关）；描述符条件 clear
+
+### 观测基线（训练 30 轮，优化后）
+
+`flush=dl=wu=up=term_mid=0` · `multi_dl=0` · `batch_split=150` · `fence_wait(DX12)=3092` · `uav_barrier=23152` · `dispatch≈22380`
+
+### 墙钟（用户空闲机，非噪声）
+
+| | 优化前 | P0–P3 后 | DX+N 后 | 方案目标 |
+|--|--------|----------|---------|----------|
+| DX12 bs=1 | 3.1s | 2.2s | **2.1s** | ≤1.5s **未达** |
+| DX12 bs=16 | 6.6s | 5.8s | **5.1s** | ≤4.5s **未达** |
+| GL | 慢于 CPU | — | **与 CPU 持平** | 不劣化 ✅ |
+
+**结论**：软件门（批内 IO/fence/拆批）已兑现；N 后 DX12 秒数未再降 ⇒ 下一步只读排查 **RHI 基层**（`submit_and_wait` / 三队列 / 批提交），本轮未改 RHI 语义。
+
+### 测试
+
+`test_gpu_upsample` 14/14 · `test_gpu_detect_head` 10/10 · 两 benchmark · `test_gpu_c2f` 22/22 · `test_dag_trainer` · `test_optimizer` · `test_gpu_training_e2e`
+
 ## 推理 DAG GPU 混合路径（设备一致性 + 最少传输）
 
 为了在推理 DAG 混合链路（GPU 算子 + CPU 复合算子并存）中保持设备一致性并按最少传输完成转发，`InferenceEngine::execute_dag_forward_` 重写为**逐层后层自管理路由**（2026-09-01）：

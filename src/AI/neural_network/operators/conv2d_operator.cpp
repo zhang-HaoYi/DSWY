@@ -553,6 +553,25 @@ void Conv2dOperator::flush_param_grads_to_parameters() {
         clear_pending_param_grads();
         return;
     }
+    finish_pending_param_grads(true);
+}
+
+// N3：收集 pending 指针供全网一次 multi 下载（地址为成员，生命周期由本算子保证）
+void Conv2dOperator::collect_pending_param_grads(std::vector<gpu::GpuTensor*>& out) {
+    if (!has_pending_param_grads_) return;
+    out.push_back(&gpu_pending_dw_);
+    out.push_back(&gpu_pending_db_);
+}
+
+// N3：multi 下载完成后累加；ok=false 时丢弃（与 flush 失败路径一致）
+void Conv2dOperator::finish_pending_param_grads(bool ok) {
+    if (!has_pending_param_grads_) return;
+    if (!ok ||
+        gpu_pending_dw_.host_data().empty() ||
+        gpu_pending_db_.host_data().empty()) {
+        if (!ok) clear_pending_param_grads();
+        return;
+    }
     core::aligned_vector<float> dw_vec(gpu_pending_dw_.host_data().begin(),
                                        gpu_pending_dw_.host_data().end());
     core::aligned_vector<float> db_vec(gpu_pending_db_.host_data().begin(),

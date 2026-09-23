@@ -817,6 +817,25 @@ void BatchNormOperator::flush_param_grads_to_parameters() {
         clear_pending_param_grads();
         return;
     }
+    finish_pending_param_grads(true);
+}
+
+// N3：收集 pending 指针供全网一次 multi 下载
+void BatchNormOperator::collect_pending_param_grads(std::vector<gpu::GpuTensor*>& out) {
+    if (!has_pending_param_grads_) return;
+    out.push_back(&gpu_pending_dgamma_);
+    out.push_back(&gpu_pending_dbeta_);
+}
+
+// N3：multi 下载完成后累加；ok=false 时丢弃
+void BatchNormOperator::finish_pending_param_grads(bool ok) {
+    if (!has_pending_param_grads_) return;
+    if (!ok ||
+        gpu_pending_dgamma_.host_data().empty() ||
+        gpu_pending_dbeta_.host_data().empty()) {
+        if (!ok) clear_pending_param_grads();
+        return;
+    }
     core::aligned_vector<float> dg_vec(gpu_pending_dgamma_.host_data().begin(),
                                        gpu_pending_dgamma_.host_data().end());
     core::aligned_vector<float> db_vec(gpu_pending_dbeta_.host_data().begin(),

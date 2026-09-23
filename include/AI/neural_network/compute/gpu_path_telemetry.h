@@ -186,13 +186,18 @@ std::map<std::string, uint64_t> gpu_batch_io_up_sites();
 
 // ==============================================================================
 // DX2：关批拆分观测（end_batch_for_cpu 实际关闭打开的批一次 = 一次拆批）
+// N3：split_site 分桶 —— 每个 end_batch_for_cpu* 调用点带站点标签（先测后改）
 // ==============================================================================
 
-// 一次「为 CPU 边界关批」的拆分（调用方已确认此前 is_batching；Prologue 防御关批不计）
-void note_batch_split();
+// 一次「为 CPU 边界关批」的拆分（调用方已确认此前 is_batching；Prologue 防御关批不计）。
+// site：稳定调用点标识（如 fwd_single_cpu / bwd_grad / bwd_accum；nullptr ⇒ "unscoped"）。
+void note_batch_split(const char* site = nullptr);
 
 // 累计拆批次数（每训练步 = forward+backward 各次 end_batch_for_cpu 之和）
 uint64_t gpu_batch_split_count();
+
+// 拆批按 site 分桶（N3 观测：top 拆批源）
+std::map<std::string, uint64_t> gpu_batch_split_sites();
 
 // 批外多缓冲合并读回（Detect 三图等；与逐条 download 区分）
 void note_multi_download(uint64_t bytes);
@@ -247,6 +252,9 @@ struct gpu_observation {
     uint64_t batch_split_count     = 0;  ///< end_batch_for_cpu 拆批次数（目标相对改前下降）
     uint64_t multi_download_count  = 0;  ///< 批外多缓冲合并读回次数
     uint64_t multi_download_bytes  = 0;  ///< 合并读回累计字节
+    // N3：拆批 site 分桶 + 可选 fence wait 计数
+    std::map<std::string, uint64_t> batch_split_sites;  ///< 拆批按调用点分桶
+    uint64_t fence_wait_count      = 0;  ///< DX12/gl 批尾 submit_and_wait 等待次数（若易埋）
 };
 gpu_observation gpu_observation_snapshot();
 

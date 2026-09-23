@@ -550,6 +550,24 @@ void C2fOperator::flush_param_grads_to_parameters() {
     }
 }
 
+// N3：递归收集 pending 指针（全网一次 multi 下载）
+void C2fOperator::collect_pending_param_grads(std::vector<gpu::GpuTensor*>& out) {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->collect_pending_param_grads(out);
+        }
+    }
+}
+
+// N3：递归完结（下载结果已就绪）
+void C2fOperator::finish_pending_param_grads(bool ok) {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->finish_pending_param_grads(ok);
+        }
+    }
+}
+
 // T-P1B：递归丢弃子算子 pending 参数梯度（GPU 反向失败回退 CPU 前调用，
 // 防「部分子算子已 pending + 随后 CPU 再累加」双重累加）
 void C2fOperator::clear_pending_param_grads() {

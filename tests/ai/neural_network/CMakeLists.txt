@@ -306,6 +306,10 @@ mylib_add_executable(
     SOURCES test_detect_head.cpp
     DEPENDS ai_neural_network debug_test
 )
+# 补接线：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号（同 test_operators）
+target_link_libraries(test_detect_head PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
 add_test(NAME test_detect_head COMMAND test_detect_head)
 
 # ------------------------------------------------------------------------------
@@ -472,6 +476,44 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_pooling_backward PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_pooling_backward COMMAND test_gpu_pooling_backward)
+
+# ------------------------------------------------------------------------------
+# 上采样算子 GPU/CPU 数值对拍（N1：nearest 前向 + 反向 gather 核，GL/DX12 双后端）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_upsample
+    SOURCES test_gpu_upsample.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_upsample PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_upsample PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_upsample PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_upsample COMMAND test_gpu_upsample)
+
+# ------------------------------------------------------------------------------
+# Detect 头 GPU 半头路径（N2 阶段 1：全 GPU 组装 + 非全 GPU 回退 + sync 反向）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_detect_head
+    SOURCES test_gpu_detect_head.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_detect_head PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_detect_head PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_detect_head PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_detect_head COMMAND test_gpu_detect_head)
 
 # ------------------------------------------------------------------------------
 # 全连接算子 GPU/CPU 数值对拍

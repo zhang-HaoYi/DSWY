@@ -64,6 +64,10 @@ public:
     // T-P1B Epilogue：批尾下载 pending 的 dW/db 并累加到 Parameter（无 pending 则 no-op）
     void flush_param_grads_to_parameters() override;
 
+    // N3：收集/完结（配合全网一次 multi 下载，fence 3N→3）
+    void collect_pending_param_grads(std::vector<gpu::GpuTensor*>& out) override;
+    void finish_pending_param_grads(bool ok) override;
+
     // T-P1B：丢弃尚未 readback 的 GPU 参数梯度（GPU 失败回退 CPU 前调用）
     void clear_pending_param_grads() override;
 
