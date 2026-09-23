@@ -323,9 +323,10 @@ inline bool gpu_backward_dispatcher::initialize(gpu_device_manager& device_mgr) 
         dispatcher_->set_pool_linkage(
             [pool]() { pool->advance_submit_seq(); },
             [pool]() { pool->retire_until(pool->current_submit_seq()); },
-            [pool]() {
+            [pool]() -> size_t {
                 uint64_t seq = pool->current_submit_seq();
-                if (seq > 0) pool->retire_until(seq - 1);
+                if (seq > 0) return pool->retire_until(seq - 1);
+                return 0;
             });
     }
 

@@ -19,11 +19,37 @@
 //   · `note_gpu_resident_backward` —— 记录一次「GPU 常驻反向」尝试及其成败
 //     （`dag_trainer.cpp` 反向循环新块的唯一入口，Task 6 缺运行时证据的那条路径）。
 //
+// T-P0 观测字段（GPU 常驻训练性能优化 · 方案 §3）：
+//   · `note_batch_flush`       —— 批内 flush_batch_if_active 实际触发一次（批曾激活才计）。
+//   · `note_bytes_up/down`     —— 经 compute_context 上/下载的字节累计（成功才计；
+//     口径 = GpuTensor::size_bytes() = element_count*sizeof(float)，含权重与中间量）。
+//   · `note_weight_reupload`   —— ensure_params_on_gpu 因 version/尺寸失效真正上传一次
+//     （version 缓存命中零重传不计；字节为 weight+bias 之和，已含在 bytes_up 内）。
+//   · `note_batch_io`          —— is_batching()（Compute 段）期间发生 download / 权重 upload /
+//     普通 upload（违规传输计数，目标后续为 0；仅观测不改控制流）。
+//     kind 稳定字符串："download" | "weight_upload" | "upload"。
+//     T-P1A：Prologue 批外上传**不**记 batch_io（upload_to_gpu / ensure_params_on_gpu
+//     仅在 is_batching() 时调用 note_batch_io）。
+//
+// T-P1C 观测字段（终端预测唯一下载守卫 + 残余批内 download 审计）：
+//   · `download_site_scope`     —— 线程局部站点标签：批内 download 记账时按 site 分桶
+//     （`note_batch_io("download")` 读取当前 site；无 scope 时记 "unscoped"）。
+//   · `note_terminal_prediction_read` —— 训练路径 `get_as_cpu(last_name)`（等价终端读）一次：
+//     mid_batch=true ⇒ 违规（终端读必须在 end_batch_submit 之后），计入
+//     `terminal_dl_mid_batch` 并 `_err` 提示；mid_batch=false ⇒ 合法 Epilogue 终端边界。
+//   · 快照新增：`terminal_dl_ok` / `terminal_dl_mid_batch` / `batch_io_dl_sites`。
+//
+// T-P2 观测字段（同步与批录制减负 · 方案 §3）：
+//   · `upload_site_scope`       —— 与 download 对称：批内 upload 记账按 site 分桶
+//     （`note_batch_io("upload")` 读取；无 scope ⇒ "unscoped"）。用于定位 batch_io_up 热点。
+//   · 快照新增：`batch_io_up_sites`。
+//
 // 清零：`reset_gpu_telemetry()`（供测试在两轮之间取增量；生产不需要调用）。
 
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -69,6 +95,114 @@ uint64_t gpu_resident_backward_attempts(const char* op = nullptr);
 
 // 成功次数（op == nullptr 表示全算子合计）
 uint64_t gpu_resident_backward_successes(const char* op = nullptr);
+
+// ==============================================================================
+// T-P0 观测字段（flush / bytes / weight_reupload / batch_io）
+// ==============================================================================
+
+// 一次批内临时同步（flush_batch_if_active 实际执行；调用方须已确认 is_batching）
+void note_batch_flush();
+
+// 上传/下载字节累计（仅成功传输后调用）
+void note_bytes_up(uint64_t bytes);
+void note_bytes_down(uint64_t bytes);
+
+// ensure_params_on_gpu 真正上传一次（version 缓存命中不调用）；
+// bytes = 本次 weight+bias 上传字节和（同时计入 bytes_up）
+void note_weight_reupload(uint64_t bytes);
+
+// Compute 段违规 IO：is_batching 期间的传输。
+// kind 稳定字符串："download" | "weight_upload" | "upload"；bytes 计入对应方向累计。
+// kind="download" 时同时按当前 download_site_scope 的 site 分桶（无 scope ⇒ "unscoped"）。
+// 首次与 2 的幂次以 _war 打印（与回退可见化同节奏，避免洪泛）。
+void note_batch_io(const char* kind, uint64_t bytes);
+
+// 批内 flush 累计次数
+uint64_t gpu_flush_count();
+
+// 上传/下载字节累计（口径见文件头）
+uint64_t gpu_bytes_up();
+uint64_t gpu_bytes_down();
+
+// 权重真上传次数与字节（字节为 bytes_up 的子集）
+uint64_t gpu_weight_reupload_count();
+uint64_t gpu_weight_reupload_bytes();
+
+// Compute 段违规 IO 次数；kind == nullptr 为全部合计
+uint64_t gpu_batch_io_count(const char* kind = nullptr);
+
+// ==============================================================================
+// T-P1C：下载站点分桶 + 终端预测唯一 CPU 边界守卫
+// ==============================================================================
+
+// RAII：标注随后可能发生的 download 属于哪个调用站点（线程局部）。
+// 仅影响 note_batch_io("download") 的 site 分桶，不改变传输控制流。
+// 典型 site："terminal_pred" | "fwd_multi_cpu" | "fwd_single_cpu" |
+//           "bwd_grad_in" | "bwd_accum" | "bwd_run_gpu" | "op_internal" | "unscoped"
+class download_site_scope {
+public:
+    explicit download_site_scope(const char* site);
+    ~download_site_scope();
+    download_site_scope(const download_site_scope&) = delete;
+    download_site_scope& operator=(const download_site_scope&) = delete;
+
+private:
+    const char* prev_;
+};
+
+// 终端预测读（训练路径 get_as_cpu(last_name) 等价读）。
+// mid_batch=true ⇒ 违规：终端读发生在 Compute 段（end_batch_submit 之前），计数 + _err。
+// mid_batch=false ⇒ 合法：Epilogue 终端边界（批外下载不进 batch_io）。
+void note_terminal_prediction_read(bool mid_batch);
+
+// 合法终端读累计（批外）
+uint64_t gpu_terminal_dl_ok();
+// 违规终端读累计（批内；目标恒 0）
+uint64_t gpu_terminal_dl_mid_batch();
+// 批内 download 的 site→次数分桶（仅 kind="download"）
+std::map<std::string, uint64_t> gpu_batch_io_dl_sites();
+
+// ==============================================================================
+// T-P2：上传站点分桶（batch_io_up 归零）
+// ==============================================================================
+
+// RAII：标注随后可能发生的 upload 属于哪个调用站点（线程局部）。
+// 仅影响 note_batch_io("upload") 的 site 分桶，不改变传输控制流。
+// 典型 site："bn_params" | "run_gpu_fwd" | "fwd_from_cpu" | "bwd_grad_in" |
+//           "bwd_accum" | "op_internal" | "unscoped"
+class upload_site_scope {
+public:
+    explicit upload_site_scope(const char* site);
+    ~upload_site_scope();
+    upload_site_scope(const upload_site_scope&) = delete;
+    upload_site_scope& operator=(const upload_site_scope&) = delete;
+
+private:
+    const char* prev_;
+};
+
+// 批内 upload 的 site→次数分桶（仅 kind="upload"）
+std::map<std::string, uint64_t> gpu_batch_io_up_sites();
+
+// 观测字段快照（benchmark 一次性读取打印）
+struct gpu_observation {
+    uint64_t flush_count           = 0;
+    uint64_t bytes_up              = 0;
+    uint64_t bytes_down            = 0;
+    uint64_t weight_reupload_count = 0;
+    uint64_t weight_reupload_bytes = 0;
+    uint64_t batch_io_count        = 0;  ///< download + weight_upload + upload 合计
+    uint64_t batch_io_download     = 0;  ///< kind="download" 次数
+    uint64_t batch_io_weight_upload = 0;  ///< kind="weight_upload" 次数
+    uint64_t batch_io_upload        = 0;  ///< kind="upload" 次数（T-P1A 非权重批内上传）
+    // T-P1C 终端边界 + 下载站点
+    uint64_t terminal_dl_ok        = 0;  ///< 批外合法终端预测读
+    uint64_t terminal_dl_mid_batch = 0;  ///< 批内违规终端读（目标 0）
+    std::map<std::string, uint64_t> batch_io_dl_sites;  ///< 批内 download 按 site 分桶
+    // T-P2 上传站点
+    std::map<std::string, uint64_t> batch_io_up_sites;  ///< 批内 upload 按 site 分桶
+};
+gpu_observation gpu_observation_snapshot();
 
 // ==============================================================================
 // 公共

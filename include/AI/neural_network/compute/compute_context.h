@@ -26,6 +26,7 @@
 #include "rhi/backend_registry.h"
 #include "../../../message/print.hpp"
 #include "AI/neural_network/compute/compute_device.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/gpu_tensor.h"
 
 namespace AI::neural_network::compute {
@@ -193,11 +194,22 @@ public:
     // 上传 host_data → GPU buffer（GPU 缓冲必须在 host 可写/暂存）
     bool upload_to_gpu(gpu::GpuTensor& gt) {
         if (!device_ || !gt.buffer_ptr() || !gt.has_host()) return false;
+        // T-P1A：Compute 段（is_batching）内的任何上传都是违规 IO，记 batch_io("upload")。
+        // 与 ensure_params_on_gpu 的 weight_upload 分开计数（权重上传会同时被两处看到，
+        // 但 Prologue 批外上传不记 batch_io —— 门禁只看批内）。
+        // 上传本身走暂存缓冲直接写盘，无需 flush_batch_if_active（下载才需要）。
+        const bool was_batching = (dispatcher_ && dispatcher_->is_batching());
+        if (was_batching) {
+            diagnostics::note_batch_io("upload", gt.size_bytes());
+        }
         if (!device_->upload_buffer_to_gpu(
                 gt.buffer_ptr(), gt.host_data().data(), gt.size_bytes())) {
             last_error_ = "上传数据到 GPU 失败";
             return false;
         }
+        // T-P0 观测：上传字节累计（口径 = size_bytes = element_count*sizeof(float)）。
+        // 批外（Prologue）上传只记 bytes_up，不记 batch_io。
+        diagnostics::note_bytes_up(gt.size_bytes());
         return true;
     }
 
@@ -207,8 +219,12 @@ public:
         // 批内读回：若处于批次录制（batch 尚未提交），先 flush_batch_if_active()
         // 提交并执行已录制命令，确保目标 buffer 已被写入再下载（修复批内下载陈旧数据）。
         // 上传(upload_to_gpu)走暂存缓冲直接写盘无需 flush，故仅下载处处理。
-        if (dispatcher_ && dispatcher_->is_batching()) {
+        const bool was_batching = (dispatcher_ && dispatcher_->is_batching());
+        if (was_batching) {
             dispatcher_->flush_batch_if_active();
+            // T-P0 观测：flush 次数 + Compute 段违规下载计数（仅观测，不改控制流）
+            diagnostics::note_batch_flush();
+            diagnostics::note_batch_io("download", gt.size_bytes());
         }
         if (!gt.has_host() && gt.element_count() > 0) {
             gt.host_data().resize(gt.element_count(), 0.0f);
@@ -218,6 +234,8 @@ public:
             last_error_ = "从 GPU 下载数据失败";
             return false;
         }
+        // T-P0 观测：下载字节累计（成功才计；口径 = size_bytes）
+        diagnostics::note_bytes_down(gt.size_bytes());
         return true;
     }
 

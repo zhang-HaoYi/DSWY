@@ -17,6 +17,7 @@
 
 #include "AI/neural_network/operators/channel_slice_operator.h"
 #include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/channel_slice_shader.h"
 
 #include <algorithm>
@@ -140,9 +141,12 @@ mylib::result<gpu::ComputeOutput> ChannelSliceOperator::forward_device(
             std::vector<size_t> shape(in.cpu.shape().begin(), in.cpu.shape().end());
             gpu_in.set_shape(shape);
         }
-        if (!ctx.upload_to_gpu(gpu_in)) {
-            return mylib::result<gpu::ComputeOutput>::failure(
-                mylib::error_code::internal_error, ctx.last_error());
+        {
+            diagnostics::upload_site_scope site("chan_slice_from_cpu");
+            if (!ctx.upload_to_gpu(gpu_in)) {
+                return mylib::result<gpu::ComputeOutput>::failure(
+                    mylib::error_code::internal_error, ctx.last_error());
+            }
         }
     }
 

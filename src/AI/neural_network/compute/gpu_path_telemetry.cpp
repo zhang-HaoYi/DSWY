@@ -21,7 +21,27 @@ struct telemetry_state {
     std::map<std::string, uint64_t> rb_successes;  // op → 成功次数
     uint64_t rb_attempts_total  = 0;
     uint64_t rb_successes_total = 0;
+    // T-P0 观测字段（累计到 reset；batch_io 按 kind 分桶）
+    uint64_t flush_count           = 0;
+    uint64_t bytes_up              = 0;
+    uint64_t bytes_down            = 0;
+    uint64_t weight_reupload_count = 0;
+    uint64_t weight_reupload_bytes = 0;
+    std::map<std::string, uint64_t> batch_io;  // kind → 次数
+    uint64_t batch_io_bytes_down = 0;           // download 方向字节（供快照）
+    uint64_t batch_io_bytes_up   = 0;           // weight_upload 方向字节
+    // T-P1C：批内 download 按 site 分桶；终端预测读计数
+    std::map<std::string, uint64_t> batch_io_dl_sites;
+    uint64_t terminal_dl_ok        = 0;
+    uint64_t terminal_dl_mid_batch = 0;
+    // T-P2：批内 upload 按 site 分桶
+    std::map<std::string, uint64_t> batch_io_up_sites;
 };
+
+// 线程局部下载站点（download_site_scope 维护；无 scope ⇒ nullptr ⇒ 记 "unscoped"）
+thread_local const char* t_download_site = nullptr;
+// T-P2：线程局部上传站点（upload_site_scope 维护；无 scope ⇒ nullptr ⇒ 记 "unscoped"）
+thread_local const char* t_upload_site = nullptr;
 
 telemetry_state& state() {
     static telemetry_state s;
@@ -44,8 +64,8 @@ void note_gpu_fallback(const char* op, const std::string& category,
     const std::string op_s = (op != nullptr) ? std::string(op) : std::string("?");
 
     uint64_t count = 0;
-    bool     report = false;
     bool     first = false;
+    bool     report = false;
     {
         std::lock_guard<std::mutex> lk(state().mtx);
         auto key = std::make_pair(op_s, category);
@@ -140,6 +160,204 @@ uint64_t gpu_resident_backward_successes(const char* op) {
 }
 
 // ==============================================================================
+// T-P0 观测字段（flush / bytes / weight_reupload / batch_io）
+// ==============================================================================
+
+void note_batch_flush() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    ++state().flush_count;
+}
+
+void note_bytes_up(uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    state().bytes_up += bytes;
+}
+
+void note_bytes_down(uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    state().bytes_down += bytes;
+}
+
+void note_weight_reupload(uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    ++state().weight_reupload_count;
+    state().weight_reupload_bytes += bytes;
+}
+
+void note_batch_io(const char* kind, uint64_t bytes) {
+    const std::string kind_s = (kind != nullptr) ? std::string(kind) : std::string("?");
+
+    uint64_t count = 0;
+    bool     first = false;
+    bool     report = false;
+    std::string site_s;
+    {
+        std::lock_guard<std::mutex> lk(state().mtx);
+        auto& c = state().batch_io[kind_s];
+        if (c == 0) {
+            first = true;
+            report = true;
+            c = 1;
+            count = 1;
+        } else {
+            count = ++c;
+            report = is_power_of_two(count);
+        }
+        // 方向字节累计（download 记 down，其余记 up；仅观测）
+        if (kind_s == "download") {
+            state().batch_io_bytes_down += bytes;
+            // T-P1C：批内 download 按当前 site scope 分桶（无 scope ⇒ "unscoped"）
+            site_s = (t_download_site != nullptr) ? std::string(t_download_site)
+                                                   : std::string("unscoped");
+            ++state().batch_io_dl_sites[site_s];
+        } else {
+            state().batch_io_bytes_up += bytes;
+            // T-P2：批内 upload（含 weight_upload 之外的普通 upload）按 site 分桶
+            if (kind_s == "upload") {
+                site_s = (t_upload_site != nullptr) ? std::string(t_upload_site)
+                                                     : std::string("unscoped");
+                ++state().batch_io_up_sites[site_s];
+            }
+        }
+    }
+
+    if (!report) return;
+    if (first) {
+        if (kind_s == "download") {
+            print(MES::_war,
+                  "<NN_GPU> [批内IO可见化] kind={} site={} bytes={} 累计=1（首次与2的幂次提示）"
+                  " —— Compute 段违规传输，T-P1A/P1C 目标为 0",
+                  kind_s, site_s, bytes);
+        } else {
+            print(MES::_war,
+                  "<NN_GPU> [批内IO可见化] kind={} bytes={} 累计=1（首次与2的幂次提示）"
+                  " —— Compute 段违规传输，T-P1A 目标为 0",
+                  kind_s, bytes);
+        }
+    } else {
+        print(MES::_war, "<NN_GPU> [批内IO可见化] kind={} 累计={}", kind_s, count);
+    }
+}
+
+uint64_t gpu_flush_count() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().flush_count;
+}
+
+uint64_t gpu_bytes_up() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().bytes_up;
+}
+
+uint64_t gpu_bytes_down() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().bytes_down;
+}
+
+uint64_t gpu_weight_reupload_count() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().weight_reupload_count;
+}
+
+uint64_t gpu_weight_reupload_bytes() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().weight_reupload_bytes;
+}
+
+uint64_t gpu_batch_io_count(const char* kind) {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    if (kind != nullptr) {
+        auto it = state().batch_io.find(std::string(kind));
+        return (it == state().batch_io.end()) ? 0 : it->second;
+    }
+    uint64_t sum = 0;
+    for (const auto& kv : state().batch_io) sum += kv.second;
+    return sum;
+}
+
+// ==============================================================================
+// T-P1C：下载站点 scope + 终端预测边界守卫
+// ==============================================================================
+
+download_site_scope::download_site_scope(const char* site)
+    : prev_(t_download_site) {
+    t_download_site = site;
+}
+
+download_site_scope::~download_site_scope() {
+    t_download_site = prev_;
+}
+
+// T-P2：上传站点 scope（与 download 对称，仅观测）
+upload_site_scope::upload_site_scope(const char* site)
+    : prev_(t_upload_site) {
+    t_upload_site = site;
+}
+
+upload_site_scope::~upload_site_scope() {
+    t_upload_site = prev_;
+}
+
+void note_terminal_prediction_read(bool mid_batch) {
+    uint64_t count = 0;
+    {
+        std::lock_guard<std::mutex> lk(state().mtx);
+        if (mid_batch) {
+            count = ++state().terminal_dl_mid_batch;
+        } else {
+            count = ++state().terminal_dl_ok;
+        }
+    }
+    if (mid_batch && (count == 1 || is_power_of_two(count))) {
+        print(MES::_err,
+              "<NN_GPU> [终端下载守卫] 终端预测 get_as_cpu 发生在批内 (end_batch_submit 之前)"
+              " 累计={} —— T-P1C 违规：终端读必须落在 Epilogue",
+              count);
+    }
+}
+
+uint64_t gpu_terminal_dl_ok() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().terminal_dl_ok;
+}
+
+uint64_t gpu_terminal_dl_mid_batch() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().terminal_dl_mid_batch;
+}
+
+std::map<std::string, uint64_t> gpu_batch_io_dl_sites() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().batch_io_dl_sites;
+}
+
+std::map<std::string, uint64_t> gpu_batch_io_up_sites() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().batch_io_up_sites;
+}
+
+gpu_observation gpu_observation_snapshot() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    gpu_observation o;
+    o.flush_count           = state().flush_count;
+    o.bytes_up              = state().bytes_up;
+    o.bytes_down            = state().bytes_down;
+    o.weight_reupload_count = state().weight_reupload_count;
+    o.weight_reupload_bytes = state().weight_reupload_bytes;
+    for (const auto& kv : state().batch_io) {
+        o.batch_io_count += kv.second;
+        if (kv.first == "download") o.batch_io_download = kv.second;
+        else if (kv.first == "weight_upload") o.batch_io_weight_upload = kv.second;
+        else if (kv.first == "upload") o.batch_io_upload = kv.second;
+    }
+    o.terminal_dl_ok        = state().terminal_dl_ok;
+    o.terminal_dl_mid_batch = state().terminal_dl_mid_batch;
+    o.batch_io_dl_sites     = state().batch_io_dl_sites;
+    o.batch_io_up_sites     = state().batch_io_up_sites;
+    return o;
+}
+
+// ==============================================================================
 // 公共
 // ==============================================================================
 
@@ -150,6 +368,18 @@ void reset_gpu_telemetry() {
     state().rb_successes.clear();
     state().rb_attempts_total  = 0;
     state().rb_successes_total = 0;
+    state().flush_count           = 0;
+    state().bytes_up              = 0;
+    state().bytes_down            = 0;
+    state().weight_reupload_count = 0;
+    state().weight_reupload_bytes = 0;
+    state().batch_io.clear();
+    state().batch_io_bytes_down = 0;
+    state().batch_io_bytes_up   = 0;
+    state().batch_io_dl_sites.clear();
+    state().batch_io_up_sites.clear();
+    state().terminal_dl_ok        = 0;
+    state().terminal_dl_mid_batch = 0;
 }
 
 }  // namespace AI::neural_network::diagnostics

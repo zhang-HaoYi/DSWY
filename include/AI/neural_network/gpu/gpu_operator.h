@@ -83,9 +83,13 @@ public:
                 std::vector<size_t> shape(in.cpu.shape().begin(), in.cpu.shape().end());
                 gpu_in.set_shape(shape);
             }
-            if (!ctx.upload_to_gpu(gpu_in)) {
-                return mylib::result<GpuTensor>::failure(
-                    mylib::error_code::internal_error, ctx.last_error());
+            {
+                // T-P2：批内 from_cpu 自传站点分桶（batch_io_up 审计）
+                diagnostics::upload_site_scope site("run_gpu_fwd");
+                if (!ctx.upload_to_gpu(gpu_in)) {
+                    return mylib::result<GpuTensor>::failure(
+                        mylib::error_code::internal_error, ctx.last_error());
+                }
             }
         } else {
             return mylib::result<GpuTensor>::failure(
@@ -102,6 +106,30 @@ public:
         gpu_output_cache_ = out.value();
         return out;
     }
+
+    // ── T-P1A Prologue：批前参数驻留预热（begin_batch **之前**调用）──
+    // 无参算子默认 no-op；带 GPU 权重缓存的算子（Conv2d/Dense）override 调
+    // ensure_params_on_gpu（version 未变则 0 字节）；复合算子（C2f/SPPF/CBS）
+    // override 以递归预热带参子算子。
+    // 失败不参与控制流：Compute 段 forward/backward 内的 ensure 仍会再试，与改前一致。
+    // use_gpu==false 时训练器不调用 ⇒ 纯 CPU 路径零行为变化。
+    virtual void warm_prologue_params(LayoutKind /*layout*/) {}
+
+    // ── T-P1B Epilogue：参数梯度批尾 readback（end_batch_submit **之后**调用）──
+    // Compute 段契约：GPU 反向把 dW/db（BN 的 gamma/beta 梯度等）**只写 GPU scratch**，
+    // 批内禁止为参数梯度调 download_from_gpu（否则首次下载即 flush，把整段 backward 拆碎）。
+    // 本钩子在批尾统一下载 scratch 并 `add_grad_inplace` 累加到 Parameter（纯累积、不除
+    // batch）；无 pending 的算子 no-op。复合算子（C2f/SPPF/CBS）override 递归子算子。
+    // C1：某层 GPU 反向失败 ⇒ 不设 pending、该层走纯 CPU 累加；其它已驻留层的 pending
+    // 不受影响（由 clear_pending_param_grads 在失败回退前只清本层子树）。
+    // use_gpu==false 时训练器不调用 ⇒ 纯 CPU 路径零行为变化。
+    virtual void flush_param_grads_to_parameters() {}
+
+    // ── T-P1B：丢弃本层（复合算子含子树）尚未 readback 的 GPU 参数梯度 ──
+    // 用途：GPU 反向中途失败、调用方回退纯 CPU backward 之前调用，
+    // 避免「部分子算子已 pending + 随后 CPU 再累加」造成双重累加。
+    // 默认 no-op（无参算子）。
+    virtual void clear_pending_param_grads() {}
 
     // 供 CPU 回退时从本层 GPU 输入读回 CPU 镜像（调用方掌握 shape 语义）
     const GpuTensor& gpu_input_cache() const { return gpu_input_cache_; }
@@ -128,9 +156,10 @@ public:
 
     // ── backward GPU 张量入口（与 run_gpu_backward 并存，职责分离）──
     // grad_output 已在 GPU 上时使用：全程不出 GPU，返回 GPU 上的 dX。
-    // 参数梯度（权重/偏置/BN 的 gamma,beta）仍在核内下载并累积到 Parameter。
-    // 反向所需的输入只能来自前向的 gpu_input_cache_（零重传）；缺失时由子类返回
-    // unavailable，交由调用方回退 CPU。
+    // T-P1B：参数梯度（权重/偏置/BN 的 gamma,beta）**不再**核内下载——只写 GPU
+    // scratch 成 pending，由 Epilogue 的 flush_param_grads_to_parameters 批尾读回
+    // （见该钩子契约）。反向所需的输入只能来自前向的 gpu_input_cache_（零重传）；
+    // 缺失时由子类返回 unavailable，交由调用方回退 CPU。
     // ⚠️ 本入口**不经过** gpu_enabled()/compute_device() 门（与 run_gpu_forward/run_gpu_backward
     // 不对称）：只由各 override 自检 ctx.available()。故 Task 4 若漏了给算子
     // set_compute_device(RHI)，症状会是「前向失败、反向却照跑」——不是前向那样的干净回退。

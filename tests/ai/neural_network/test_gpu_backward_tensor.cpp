@@ -196,6 +196,8 @@ static void check_conv2d_backward_gpu_tensor(compute::compute_context& ctx, cons
         std::cout << "[" << tag << "] 运行失败: " << gpu_dx.message() << std::endl;
         return;
     }
+    // T-P1B：参数梯度批尾 readback —— 检查 Parameter 前先 flush（生产由 trainer Epilogue 调）
+    gop->flush_param_grads_to_parameters();
     DEBUG_EXPECT_TRUE(gpu_dx.value().has_gpu_buffer());
     DEBUG_EXPECT_FALSE(gpu_dx.value().has_host());
     DEBUG_EXPECT_EQ(gpu_dx.value().element_count(), cpu_dx.value().size());
@@ -212,7 +214,7 @@ static void check_conv2d_backward_gpu_tensor(compute::compute_context& ctx, cons
               << " (H in=" << in_hw << " OH out=" << out_hw << ")" << std::endl;
     DEBUG_EXPECT_TRUE(md < k_diff_threshold);
 
-    // 参数梯度仍必须在核内下载并累积（dX 不出 GPU 不等于省掉参数梯度）
+    // 参数梯度：T-P1B 后由 flush_param_grads_to_parameters 批尾回填（见上方 flush）
     const float mdw = max_diff_vec(op_g.parameters()[0]->grad(), op_c.parameters()[0]->grad());
     const float mdb = max_diff_vec(op_g.parameters()[1]->grad(), op_c.parameters()[1]->grad());
     std::cout << "[" << tag << "] grad_weights max_diff=" << mdw
@@ -252,6 +254,8 @@ static void check_batch_norm_backward_gpu_tensor(compute::compute_context& ctx, 
         std::cout << "[" << tag << "] 运行失败: " << gpu_dx.message() << std::endl;
         return;
     }
+    // T-P1B：参数梯度批尾 readback —— 检查 Parameter 前先 flush
+    gop->flush_param_grads_to_parameters();
     DEBUG_EXPECT_TRUE(gpu_dx.value().has_gpu_buffer());
     DEBUG_EXPECT_FALSE(gpu_dx.value().has_host());
     DEBUG_EXPECT_EQ(gpu_dx.value().element_count(), cpu_dx.value().size());
@@ -754,6 +758,8 @@ DEBUG_TEST_F(gpu_backward_tensor_fixture, conv2d_stale_resident_cache_is_reuploa
         std::cout << "[Conv2d 陈旧驻留缓存] 运行失败: " << gpu_dx.message() << std::endl;
         return;
     }
+    // T-P1B：参数梯度批尾 readback —— 检查 Parameter 前先 flush
+    gop->flush_param_grads_to_parameters();
     DEBUG_EXPECT_EQ(gpu_dx.value().element_count(), cpu_dx.value().size());
     const float md = max_diff_vs_cpu(ctx, gpu_dx.value(), cpu_dx.value());
     std::cout << "[Conv2d 陈旧驻留缓存(重传后)] grad_input max_diff=" << md << std::endl;

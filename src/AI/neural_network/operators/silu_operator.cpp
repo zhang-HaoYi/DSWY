@@ -298,9 +298,12 @@ mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output)
     }
     gpu_dy.set_host(grad_output.values(), LayoutKind::image);
     if (grad_output.ndim() > 0) gpu_dy.set_shape(grad_output.shape());
-    if (!ctx.upload_to_gpu(gpu_dy)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "SiLU backward GPU 上传失败");
+    {
+        diagnostics::upload_site_scope site("silu_bwd_dy");
+        if (!ctx.upload_to_gpu(gpu_dy)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, "SiLU backward GPU 上传失败");
+        }
     }
 
     // 本通道的输入可能来自 CPU 前向（cached_input_ 有值而 gpu_input_cache_ 为空）：

@@ -46,6 +46,24 @@ public:
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
     mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
 
+    // T-P1A Prologue：递归预热带参子算子（conv 子链内的 Conv2d）
+    void warm_prologue_params(LayoutKind layout) override;
+
+    // T-P1B Epilogue：递归 flush 子算子 pending 参数梯度（批尾统一读回）
+    void flush_param_grads_to_parameters() override;
+
+    // T-P1B：递归丢弃子算子 pending 参数梯度（GPU 反向失败回退 CPU 前调用）
+    void clear_pending_param_grads() override;
+
+    // T-P3-1：训练态 GPU 常驻反向 —— 逆序子链 silu→bn→conv 委托各自 backward_gpu_tensor
+    //（参数梯度经子算子写 GPU pending，Epilogue 由 flush_param_grads_to_parameters 批尾读回）。
+    // 仅训练态可用；推理态融合单 pass 无子链反向缓存 ⇒ 响亮失败交调用方回退。
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override;
+
+    // 回退 CPU backward 前递归同步子算子 CPU 反向缓存（GPU 训练前向 → CPU 反向回退）
+    bool sync_cpu_backward_cache_from_gpu() override;
+
 private:
     // 推理态融合：对卷积输出做 BN+SiLU 单 pass（不产生独立 BN/SiLU 中间张量）
     mylib::result<Tensor> fuse_forward(const Tensor& conv_out);

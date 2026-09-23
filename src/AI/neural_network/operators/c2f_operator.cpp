@@ -531,6 +531,35 @@ mylib::result<Tensor> C2fOperator::backward(const Tensor& grad_output) {
 
 std::string C2fOperator::type() const { return "c2f"; }
 
+// T-P1A Prologue：递归预热带参子算子（cv1/bottleneck/cv2 内的 Conv2d 等）。
+// 子算子均已 add_sub_operator 进 subs_，直接遍历即可覆盖全部带参叶子。
+void C2fOperator::warm_prologue_params(LayoutKind layout) {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->warm_prologue_params(layout);
+        }
+    }
+}
+
+// T-P1B Epilogue：递归 flush 子算子 pending 参数梯度（批尾统一读回）
+void C2fOperator::flush_param_grads_to_parameters() {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->flush_param_grads_to_parameters();
+        }
+    }
+}
+
+// T-P1B：递归丢弃子算子 pending 参数梯度（GPU 反向失败回退 CPU 前调用，
+// 防「部分子算子已 pending + 随后 CPU 再累加」双重累加）
+void C2fOperator::clear_pending_param_grads() {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->clear_pending_param_grads();
+        }
+    }
+}
+
 // ==============================================================================
 // GPU 快路径：子链 forward_device 委托（分支驻留，零冗余传输）
 // 对应 CPU 版 forward（本文件上方）的 GPU 镜像：
@@ -832,10 +861,22 @@ mylib::result<gpu::GpuTensor> C2fOperator::sanitize_grad_gpu(const gpu::GpuTenso
                 "C2f GPU 反向: sanitize 全零缓冲分配失败: " + ctx.last_error());
         }
         gpu_sanitize_zero_.set_host(std::vector<float>(n, 0.0f), g.layout());
-        if (!ctx.upload_to_gpu(gpu_sanitize_zero_)) {
-            gpu_sanitize_zero_ = gpu::GpuTensor();
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::internal_error, "C2f GPU 反向: sanitize 全零缓冲上传失败");
+        {
+            // T-P2：全零加数首建（或尺寸变化）时关批再传，避免 batch_io_up（c2f_sanitize_zero）
+            auto* disp = ctx.dispatcher();
+            const bool was_batching = disp && disp->is_batching();
+            if (was_batching) disp->end_batch_submit();
+            bool ok_up = false;
+            {
+                diagnostics::upload_site_scope site("c2f_sanitize_zero");
+                ok_up = ctx.upload_to_gpu(gpu_sanitize_zero_);
+            }
+            if (was_batching) disp->begin_batch();
+            if (!ok_up) {
+                gpu_sanitize_zero_ = gpu::GpuTensor();
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, "C2f GPU 反向: sanitize 全零缓冲上传失败");
+            }
         }
     }
     // g + 0 的逐元素结果 == sanitize(g)（shader 内 isnan/isinf → 0），零下载、零新 shader

@@ -82,9 +82,10 @@ result<void> gpu_backend::initialize(gpu_backend_type preferred) {
         m_dispatcher->set_pool_linkage(
             [pool = m_buffer_pool]() { pool->advance_submit_seq(); },
             [pool = m_buffer_pool]() { pool->retire_until(pool->current_submit_seq()); },
-            [pool = m_buffer_pool]() {
+            [pool = m_buffer_pool]() -> size_t {
                 uint64_t seq = pool->current_submit_seq();
-                if (seq > 0) pool->retire_until(seq - 1);
+                if (seq > 0) return pool->retire_until(seq - 1);
+                return 0;
             });
     }
 #ifdef _WIN32
@@ -99,9 +100,10 @@ result<void> gpu_backend::initialize(gpu_backend_type preferred) {
             m_dispatcher->set_pool_linkage(
                 [pool = m_buffer_pool]() { pool->advance_submit_seq(); },
                 [pool = m_buffer_pool]() { pool->retire_until(pool->current_submit_seq()); },
-                [pool = m_buffer_pool]() {
+                [pool = m_buffer_pool]() -> size_t {
                     uint64_t seq = pool->current_submit_seq();
-                    if (seq > 0) pool->retire_until(seq - 1);
+                    if (seq > 0) return pool->retire_until(seq - 1);
+                    return 0;
                 });
         } else {
             print(MES::_war, "<AI_GPU_Backend> DX12 上下文无可用设备，缓冲池未创建，回退直接创建");

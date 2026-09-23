@@ -13,6 +13,7 @@
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/dense_shader.h"
 
 #include <cmath>
@@ -240,10 +241,13 @@ mylib::result<void> DenseOperator::ensure_params_on_gpu(LayoutKind layout) {
             mylib::error_code::internal_error, ctx.last_error());
     }
     gpu_weight_cache_.set_host(weight_.value().values(), layout);
-    if (!ctx.upload_to_gpu(gpu_weight_cache_)) {
-        gpu_params_valid_ = false;
-        return mylib::result<void>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+    {
+        diagnostics::upload_site_scope site("dense_params");
+        if (!ctx.upload_to_gpu(gpu_weight_cache_)) {
+            gpu_params_valid_ = false;
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
     }
 
     // 偏置上传
@@ -253,15 +257,64 @@ mylib::result<void> DenseOperator::ensure_params_on_gpu(LayoutKind layout) {
             mylib::error_code::internal_error, ctx.last_error());
     }
     gpu_bias_cache_.set_host(bias_.value().values(), layout);
-    if (!ctx.upload_to_gpu(gpu_bias_cache_)) {
-        gpu_params_valid_ = false;
-        return mylib::result<void>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+    {
+        diagnostics::upload_site_scope site("dense_params");
+        if (!ctx.upload_to_gpu(gpu_bias_cache_)) {
+            gpu_params_valid_ = false;
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+    }
+
+    // T-P0 观测：本次真正重传（version/尺寸失效分支走到这里才算）；
+    // 字节 = weight+bias 之和（已含在 compute_context 的 bytes_up 内）
+    {
+        const uint64_t reup_bytes =
+            gpu_weight_cache_.size_bytes() + gpu_bias_cache_.size_bytes();
+        diagnostics::note_weight_reupload(reup_bytes);
+        // 批内权重上传 = Compute 段违规 IO（仅计数，不改控制流）
+        auto* disp = ctx.dispatcher();
+        if (disp && disp->is_batching()) {
+            diagnostics::note_batch_io("weight_upload", reup_bytes);
+        }
     }
 
     gpu_params_version_ = cur_version;
     gpu_params_valid_ = true;
     return mylib::result<void>::success();
+}
+
+// T-P1A Prologue：批前预热（begin_batch 之前由 DAGTrainer 调用）
+// 委托 ensure_params_on_gpu：version/尺寸/布局未变时 0 字节；optimizer.step 后 version++ 才真传。
+// 失败不改控制流——Compute 段 forward/backward 内的 ensure 仍会再试。
+void DenseOperator::warm_prologue_params(LayoutKind layout) {
+    (void)ensure_params_on_gpu(layout);
+}
+
+// T-P1B Epilogue：批尾读回 GPU pending 的 dW/db 并累加到 Parameter。
+void DenseOperator::flush_param_grads_to_parameters() {
+    if (!has_pending_param_grads_) return;
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) return;
+    if (!ctx.download_from_gpu(gpu_pending_dw_) || !ctx.download_from_gpu(gpu_pending_db_)) {
+        print(MES::_war, "<Dense> flush_param_grads: 下载 dW/db 失败，本步该层 GPU 梯度丢弃");
+        clear_pending_param_grads();
+        return;
+    }
+    core::aligned_vector<float> dw_vec(gpu_pending_dw_.host_data().begin(),
+                                       gpu_pending_dw_.host_data().end());
+    core::aligned_vector<float> db_vec(gpu_pending_db_.host_data().begin(),
+                                       gpu_pending_db_.host_data().end());
+    weight_.add_grad_inplace(dw_vec);
+    bias_.add_grad_inplace(db_vec);
+    clear_pending_param_grads();
+}
+
+// T-P1B：丢弃未 readback 的 pending（GPU 失败回退 CPU 前 / flush 下载失败时）
+void DenseOperator::clear_pending_param_grads() {
+    has_pending_param_grads_ = false;
+    gpu_pending_dw_ = gpu::GpuTensor();
+    gpu_pending_db_ = gpu::GpuTensor();
 }
 
 // GPU 核：Dense forward Y = X * W^T + bias
@@ -413,6 +466,7 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
     auto upload = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
         if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image)) return false;
         gt.set_host(t.values(), LayoutKind::image);
+        diagnostics::upload_site_scope site("dense_bwd_cache");
         return ctx.upload_to_gpu(gt);
     };
     if (!upload(gpu_dy, grad_output)) {
@@ -433,9 +487,12 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
             mylib::error_code::internal_error, "backward GPU 权重分配失败");
     }
     gpu_w.set_host(weight_.value().values(), LayoutKind::image);
-    if (!ctx.upload_to_gpu(gpu_w)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 权重上传失败");
+    {
+        diagnostics::upload_site_scope site("dense_bwd_w");
+        if (!ctx.upload_to_gpu(gpu_w)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, "backward GPU 权重上传失败");
+        }
     }
 
     // batch 推断：优先 CPU 缓存形状，from_gpu 驻留链路则从 GPU 输入元素数推算
@@ -552,18 +609,15 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
             mylib::error_code::internal_error, "backward grad_bias 调度失败: " + dr3.error_message);
     }
 
-    // 下载 grad_weights 和 grad_bias，累积到 Parameter
-    if (!ctx.download_from_gpu(gpu_dw) || !ctx.download_from_gpu(gpu_db)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 下载梯度失败");
-    }
-    core::aligned_vector<float> dw_vec(gpu_dw.host_data().begin(), gpu_dw.host_data().end());
-    core::aligned_vector<float> db_vec(gpu_db.host_data().begin(), gpu_db.host_data().end());
-    weight_.add_grad_inplace(dw_vec);
-    bias_.add_grad_inplace(db_vec);
+    // T-P1B：参数梯度只写 GPU scratch，批内禁止 download。Epilogue 批尾 flush 读回累加。
+    gpu_pending_dw_ = std::move(gpu_dw);
+    gpu_pending_db_ = std::move(gpu_db);
+    has_pending_param_grads_ = true;
 
-    // 下载 grad_input
+    // 下载 grad_input（激活梯度 dX，与参数梯度 readback 解耦；旧 CPU 通道需要 CPU 张量）
     if (!ctx.download_from_gpu(gpu_dx)) {
+        // T-P1B：dX 下载失败 ⇒ 本层将回退 CPU；丢弃已写入的参数梯度 pending，防双重累加
+        clear_pending_param_grads();
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 下载 grad_input 失败");
     }

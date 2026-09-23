@@ -90,10 +90,12 @@ public:
         }
     }
 
-    void retire_until(uint64_t submit_seq) override {
+    size_t retire_until(uint64_t submit_seq) override {
+        size_t retired = 0;
         while (!m_pending.empty() && m_pending.front().release_seq <= submit_seq) {
             rhi::buffer* buf = m_pending.front().buf;
             m_pending.pop_front();
+            ++retired;
 
             size_t key = bucket_key(buf->get_size());
             auto& free_list = m_free[key];
@@ -137,6 +139,7 @@ public:
                 delete victim;
             }
         }
+        return retired;
     }
 
     uint64_t current_submit_seq() const override { return m_submit_seq; }

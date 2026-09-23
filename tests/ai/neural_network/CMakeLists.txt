@@ -494,12 +494,21 @@ add_test(NAME test_gpu_dense COMMAND test_gpu_dense)
 
 # ------------------------------------------------------------------------------
 # Conv+BN+SiLU 融合算子 + 自动推导对拍测试（推理融合 vs 原子链、训练路径、DAG折叠）
+# 补链 GL 后端解析 GLEW 符号（compute_context_vram TU），否则 LNK2001×2 + LNK1120
 # ------------------------------------------------------------------------------
 mylib_add_executable(
     NAME test_conv_bn_silu_fusion
     SOURCES test_conv_bn_silu_fusion.cpp
     DEPENDS ai_neural_network debug_test
 )
+target_link_libraries(test_conv_bn_silu_fusion PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_conv_bn_silu_fusion PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_conv_bn_silu_fusion COMMAND test_conv_bn_silu_fusion)
 
 # ------------------------------------------------------------------------------

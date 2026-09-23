@@ -82,6 +82,15 @@ public:
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // T-P1A Prologue：批前预热 gamma/beta 驻留（version 未变零字节）
+    void warm_prologue_params(LayoutKind layout) override;
+
+    // T-P1B Epilogue：批尾下载 pending 的 dgamma/dbeta 并累加到 Parameter
+    void flush_param_grads_to_parameters() override;
+
+    // T-P1B：丢弃尚未 readback 的 GPU 参数梯度（GPU 失败回退 CPU 前调用）
+    void clear_pending_param_grads() override;
+
     // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
     // ⚠️ 真实契约（P2 修正，实现提交 `64e79ad0`——旧注释「GPU 前向已让缓存就绪」是**错**的，
     //    照旧注释补回预填充会原样复活该缺陷，故勿改）：
@@ -97,7 +106,7 @@ public:
     //       下载原始输入并重建反向缓存。
     bool sync_cpu_backward_cache_from_gpu() override;
 
-    // GPU 张量反向（dX 不出 GPU）；gamma/beta 梯度仍在核内下载累积
+    // GPU 张量反向（dX 不出 GPU）；gamma/beta 梯度写 GPU scratch（T-P1B 批尾 flush 读回）
     mylib::result<gpu::GpuTensor> backward_gpu_tensor(
         const gpu::GpuTensor& grad_output) override;
 
@@ -138,6 +147,18 @@ private:
     gpu::GpuTensor gpu_stats_var_;          // [C] batch 方差（GPU 常驻）
     gpu::GpuTensor gpu_xhat_;               // 归一化输入 x̂（GPU 常驻，与输入同形状）
     bool gpu_bwd_buffers_valid_ = false;    // 上述缓冲是否对应最近一次 GPU 训练前向
+
+    // T-P1B：参数梯度 GPU scratch（批内不 download；Epilogue flush 时统一读回累加）
+    gpu::GpuTensor gpu_pending_dgamma_;
+    gpu::GpuTensor gpu_pending_dbeta_;
+    bool has_pending_param_grads_ = false;
+
+    // T-P2：gamma/beta GPU 驻留缓存（version/尺寸未变零重传；仿 conv2d ensure_params_on_gpu）
+    mylib::result<void> ensure_params_on_gpu(LayoutKind layout);
+    gpu::GpuTensor gpu_gamma_cache_;
+    gpu::GpuTensor gpu_beta_cache_;
+    uint64_t gpu_params_version_ = 0;  // gamma^version XOR beta^version 混合
+    bool gpu_params_valid_ = false;
 
     // 惰性取回 CPU 反向缓存：从 GPU 驻留统计缓冲下载 mean/var/x̂ 并补齐 inv_std。
     // 缓存已就绪或 GPU 缓冲无效时返回 false（不产生传输）。

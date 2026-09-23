@@ -74,6 +74,15 @@ public:
     // 立即 failure(invalid_argument)，不再把空 .gpu 静默往下传。
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // T-P1A Prologue：递归预热带参子算子（cv1/bottleneck/cv2 内的 Conv2d 等）
+    void warm_prologue_params(LayoutKind layout) override;
+
+    // T-P1B Epilogue：递归 flush 子算子 pending 参数梯度（批尾统一读回）
+    void flush_param_grads_to_parameters() override;
+
+    // T-P1B：递归丢弃子算子 pending 参数梯度（GPU 反向失败回退 CPU 前调用）
+    void clear_pending_param_grads() override;
+
     // 回退 CPU backward 前按需取回：下载驻留的 f0..f_{n+1} 重建本层 cached_flows_，
     // 并遍历真实子算子调 sync（各子算子从自身 GPU 输入缓存重建 CPU 反向缓存）
     bool sync_cpu_backward_cache_from_gpu() override;
@@ -81,7 +90,7 @@ public:
     // ── GPU 张量反向（Task 5；对应 CPU 版 backward 的镜像）──
     // grad_output 已在 GPU 上（[B, out_channels, H, W]）：cv2 逆序 → grad_cat 拆分 → 各 bottleneck
     // 逆序 + shortcut 恒等分支累加 → grad_f[0]/grad_f[1] 回填 grad_cv1 → cv1 逆序 → grad_input。
-    // 全程不出 GPU（零下载/零上传；唯一的 CPU 边界是参数梯度，由各子算子核内下载并累积到
+    // 全程不出 GPU（零下载/零上传；参数梯度由各子算子写 GPU scratch，T-P1B 批尾 flush 读回
     // Parameter —— Optimizer 持 Parameter* 的契约决定，不可省）。
     // ⚠️ 本入口**不经过** gpu_enabled()/compute_device() 门（与 GpuOperator 的约定一致）：
     // 只自检 ctx.available()、编排原语就绪与 gpu_forward_valid_（前向驻留是本层反向的唯一输入源）。

@@ -20,6 +20,7 @@
 
 #include "AI/neural_network/operators/elementwise_add_operator.h"
 #include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/elementwise_add_shader.h"
 
 #include <algorithm>
@@ -169,6 +170,18 @@ mylib::result<gpu::ComputeOutput> ElementwiseAddOperator::forward_multi_device(
         // CPU 分支的**对称语义**（"cpu 同理"）：优先取 CPU 数据；该输入只有 GPU 数据时，
         // 本层自行下载一次转成 CPU Tensor，一路传 CPU 数据（照 ConcatOperator 的回退写法）。
         // 只有两个源都没有数据才算非法输入。
+        // T-P3-2：含 GPU 输入的下载记入回退台账（设备=RHI 却落 CPU 时尤其重要）。
+        {
+            bool any_gpu = false;
+            for (const auto& in : inputs) {
+                if (in.has_gpu()) { any_gpu = true; break; }
+            }
+            if (any_gpu) {
+                diagnostics::note_gpu_fallback(
+                    "elementwise_add",
+                    "forward_multi_device !want_gpu → CPU 分支（含 GPU 输入下载）");
+            }
+        }
         std::vector<Tensor> cpu_inputs;
         cpu_inputs.reserve(inputs.size());
         for (const auto& in : inputs) {
@@ -221,9 +234,12 @@ mylib::result<gpu::ComputeOutput> ElementwiseAddOperator::forward_multi_device(
                 std::vector<size_t> shape(in.cpu.shape().begin(), in.cpu.shape().end());
                 gpu_inputs[k].set_shape(shape);
             }
-            if (!ctx.upload_to_gpu(gpu_inputs[k])) {
-                return mylib::result<gpu::ComputeOutput>::failure(
-                    mylib::error_code::internal_error, ctx.last_error());
+            {
+                diagnostics::upload_site_scope site("elem_add_from_cpu");
+                if (!ctx.upload_to_gpu(gpu_inputs[k])) {
+                    return mylib::result<gpu::ComputeOutput>::failure(
+                        mylib::error_code::internal_error, ctx.last_error());
+                }
             }
         } else {
             return mylib::result<gpu::ComputeOutput>::failure(

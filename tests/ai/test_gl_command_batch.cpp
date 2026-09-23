@@ -198,9 +198,10 @@ protected:
             dispatcher_->set_pool_linkage(
                 [pool = pool_]() { pool->advance_submit_seq(); },
                 [pool = pool_]() { pool->retire_until(pool->current_submit_seq()); },
-                [pool = pool_]() {
+                [pool = pool_]() -> size_t {
                     uint64_t seq = pool->current_submit_seq();
-                    if (seq > 0) pool->retire_until(seq - 1);
+                    if (seq > 0) return pool->retire_until(seq - 1);
+                    return 0;
                 });
         }
     }

@@ -17,6 +17,7 @@
 #include "AI/neural_network/core/aligned_allocator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/cbs_shader.h"
 
 #include <any>
@@ -195,6 +196,34 @@ mylib::result<Tensor> ConvBnSiLUOperator::fuse_forward(const Tensor& conv_out) {
 // ── GPU 快路径：设备感知入口 ──
 // 训练态委托子链 forward_device（各子算子复用自身 GPU 核）；推理态走单一 CBS shader。
 // GPU 不可用 / 子算子无 GPU 核 / 调度失败 → 回退 CPU（forward）。
+
+// T-P1A Prologue：递归预热带参子算子（conv 子链内的 Conv2d）。
+void ConvBnSiLUOperator::warm_prologue_params(LayoutKind layout) {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->warm_prologue_params(layout);
+        }
+    }
+}
+
+// T-P1B Epilogue：递归 flush 子算子 pending 参数梯度（批尾统一读回）
+void ConvBnSiLUOperator::flush_param_grads_to_parameters() {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->flush_param_grads_to_parameters();
+        }
+    }
+}
+
+// T-P1B：递归丢弃子算子 pending 参数梯度（GPU 反向失败回退 CPU 前调用）
+void ConvBnSiLUOperator::clear_pending_param_grads() {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->clear_pending_param_grads();
+        }
+    }
+}
+
 mylib::result<gpu::ComputeOutput> ConvBnSiLUOperator::forward_device(
     const gpu::ComputeInput& in) {
     // 设备一致性 + 最少传输：目标设备=RHI 且 GPU 上下文可用才走 GPU 快路径
@@ -356,9 +385,12 @@ mylib::result<gpu::GpuTensor> ConvBnSiLUOperator::forward_gpu_impl(
         // aligned_vector → host_data 拷贝
         std::vector<float> tmp(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(n));
         gt.set_host(tmp, input.layout());
-        if (!ctx.upload_to_gpu(gt)) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::internal_error, ctx.last_error());
+        {
+            diagnostics::upload_site_scope site("cbs_fused_w");
+            if (!ctx.upload_to_gpu(gt)) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, ctx.last_error());
+            }
         }
         return mylib::result<gpu::GpuTensor>::success(std::move(gt));
     };
@@ -436,6 +468,89 @@ mylib::result<gpu::ComputeOutput> ConvBnSiLUOperator::fallback_forward(
     }
     return mylib::result<gpu::ComputeOutput>::success(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
+}
+
+// ── T-P3-1：训练态 GPU 常驻反向（逆序子链委托）──
+// 与 training_gpu_forward 对称：silu → bn → conv 逐级 backward_gpu_tensor。
+// 各子算子的参数梯度只写 GPU pending（T-P1B），本层 Epilogue 递归 flush 读回。
+mylib::result<gpu::GpuTensor> ConvBnSiLUOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
+    if (!conv_sub_ || !bn_sub_ || !silu_sub_) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "ConvBnSiLU GPU 反向: 算子未 setup");
+    }
+    // 推理态融合单 pass 不产生子链反向缓存 —— 响亮失败（调用方回退 CPU / 跳过）
+    bool training_mode = true;
+    if (auto* bn = dynamic_cast<BatchNormOperator*>(bn_sub_.get())) {
+        training_mode = bn->training();
+    }
+    if (!training_mode) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "ConvBnSiLU GPU 反向: 推理态融合路径无训练反向（需训练态子链前向）");
+    }
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    if (!grad_output.has_gpu_buffer() || grad_output.element_count() == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "ConvBnSiLU GPU 反向: grad_output 无有效 GPU 缓冲");
+    }
+
+    // 设备一致性：与 forward 同向下发（反向入口不过 gpu_enabled() 门，漏下发会
+    // 出现「前向干净回退、反向却照跑」——见 gpu_operator.h 契约注释）
+    auto push_device = [this](OperatorBase* sub) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub)) {
+            gop->set_compute_device(compute_device());
+        }
+    };
+    push_device(conv_sub_.get());
+    push_device(bn_sub_.get());
+    push_device(silu_sub_.get());
+
+    // 逆序委托：silu → bn → conv；任一环失败即整体失败（清 pending 由调用方做）
+    auto run_level = [](OperatorBase* sub, const gpu::GpuTensor& g,
+                        const char* stage) -> mylib::result<gpu::GpuTensor> {
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(sub);
+        if (!gop) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::unavailable,
+                std::string("ConvBnSiLU GPU 反向: ") + stage + " 不支持 GPU");
+        }
+        auto r = gop->backward_gpu_tensor(g);
+        if (!r.ok()) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                r.error(), std::string("ConvBnSiLU GPU 反向: ") + stage + " 失败: "
+                               + r.message());
+        }
+        if (!r.value().has_gpu_buffer()) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::invalid_argument,
+                std::string("ConvBnSiLU GPU 反向: ") + stage + " 返回非 GPU 张量（子算子内部降级）");
+        }
+        return r;
+    };
+
+    auto g = run_level(silu_sub_.get(), grad_output, "silu");
+    if (!g.ok()) return g;
+    g = run_level(bn_sub_.get(), g.value(), "bn");
+    if (!g.ok()) return g;
+    g = run_level(conv_sub_.get(), g.value(), "conv");
+    return g;
+}
+
+// 回退 CPU backward 前递归同步子算子 CPU 反向缓存（conv 重建 input/col，bn 取回统计，silu 重建 sigmoid）
+bool ConvBnSiLUOperator::sync_cpu_backward_cache_from_gpu() {
+    if (!conv_sub_ || !bn_sub_ || !silu_sub_) return false;
+    for (auto& sub : subs_) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            if (!gop->sync_cpu_backward_cache_from_gpu()) return false;
+        }
+    }
+    return true;
 }
 
 } // namespace AI::neural_network::operators

@@ -14,6 +14,7 @@
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/pooling_shader.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 
 #include <algorithm>
 #include <limits>
@@ -267,9 +268,12 @@ mylib::result<Tensor> maxpool_backward_gpu_impl(
     }
     std::vector<float> zeros(in_elements, 0.0f);
     grad_input.set_host(zeros, grad_output.layout());
-    if (!ctx.upload_to_gpu(grad_input)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+    {
+        diagnostics::upload_site_scope site("pool_bwd_zero");
+        if (!ctx.upload_to_gpu(grad_input)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
     }
 
     gpu::GpuTensor gpu_grad_out;
@@ -278,9 +282,12 @@ mylib::result<Tensor> maxpool_backward_gpu_impl(
             mylib::error_code::internal_error, ctx.last_error());
     }
     gpu_grad_out.set_host(grad_output.values(), grad_output.layout());
-    if (!ctx.upload_to_gpu(gpu_grad_out)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+    {
+        diagnostics::upload_site_scope site("pool_bwd_dy");
+        if (!ctx.upload_to_gpu(gpu_grad_out)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
     }
 
     auto* disp = ctx.dispatcher();
@@ -351,9 +358,12 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
     }
     std::vector<float> zeros(in_elements, 0.0f);
     grad_input.set_host(zeros, grad_output.layout());
-    if (!ctx.upload_to_gpu(grad_input)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+    {
+        diagnostics::upload_site_scope site("pool_bwd_zero");
+        if (!ctx.upload_to_gpu(grad_input)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
     }
 
     gpu::GpuTensor gpu_grad_out;
@@ -362,9 +372,12 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
             mylib::error_code::internal_error, ctx.last_error());
     }
     gpu_grad_out.set_host(grad_output.values(), grad_output.layout());
-    if (!ctx.upload_to_gpu(gpu_grad_out)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+    {
+        diagnostics::upload_site_scope site("pool_bwd_dy");
+        if (!ctx.upload_to_gpu(gpu_grad_out)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
     }
 
     auto* disp = ctx.dispatcher();
@@ -1057,9 +1070,21 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
     }
     std::vector<float> zeros(in_elements, 0.0f);
     gpu_dx.set_host(zeros, LayoutKind::image);
-    if (!ctx.upload_to_gpu(gpu_dx)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+    {
+        // T-P2：批内零预置上传是 batch_io_up 热点（pool_bwd_dx_zero）——关批再传（P1C 同型），
+        // 上传落批外；end_batch 不计 flush（flush 仅 download 路径）。
+        auto* disp = ctx.dispatcher();
+        const bool was_batching = disp && disp->is_batching();
+        if (was_batching) disp->end_batch_submit();
+        {
+            diagnostics::upload_site_scope site("pool_bwd_dx_zero");
+            if (!ctx.upload_to_gpu(gpu_dx)) {
+                if (was_batching) disp->begin_batch();
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, ctx.last_error());
+            }
+        }
+        if (was_batching) disp->begin_batch();
     }
     // 归还「dX 不出 GPU」契约：预置零用的 host 镜像用完即弃。
     // `host_data_` 的定义本就是「可选 CPU 镜像：仅上传/读回时填充，GPU 常驻缓存时可为空」，
@@ -1504,9 +1529,20 @@ mylib::result<gpu::GpuTensor> AvgPoolOperator::backward_gpu_tensor(
     }
     std::vector<float> zeros(in_elements, 0.0f);
     gpu_dx.set_host(zeros, LayoutKind::image);
-    if (!ctx.upload_to_gpu(gpu_dx)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+    {
+        // T-P2：同 MaxPool——关批再传零预置，避免 batch_io_up（pool_bwd_dx_zero）
+        auto* disp = ctx.dispatcher();
+        const bool was_batching = disp && disp->is_batching();
+        if (was_batching) disp->end_batch_submit();
+        {
+            diagnostics::upload_site_scope site("pool_bwd_dx_zero");
+            if (!ctx.upload_to_gpu(gpu_dx)) {
+                if (was_batching) disp->begin_batch();
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, ctx.last_error());
+            }
+        }
+        if (was_batching) disp->begin_batch();
     }
     // 同 MaxPool：预置零用的 host 镜像用完即弃，保持与 silu/conv2d/bn 的返回对象同构
     gpu_dx.host_data().clear();

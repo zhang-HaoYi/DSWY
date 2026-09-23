@@ -363,6 +363,33 @@ mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
 // GPU 快路径：子链 forward_device 委托（分支驻留，零冗余传输）
 // ==============================================================================
 
+// T-P1A Prologue：递归预热带参子算子（cv1/cv2 内的 Conv2d 等）。
+void SPPFOperator::warm_prologue_params(LayoutKind layout) {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->warm_prologue_params(layout);
+        }
+    }
+}
+
+// T-P1B Epilogue：递归 flush 子算子 pending 参数梯度（批尾统一读回）
+void SPPFOperator::flush_param_grads_to_parameters() {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->flush_param_grads_to_parameters();
+        }
+    }
+}
+
+// T-P1B：递归丢弃子算子 pending 参数梯度（GPU 反向失败回退 CPU 前调用）
+void SPPFOperator::clear_pending_param_grads() {
+    for (auto& sub : sub_operators()) {
+        if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+            gop->clear_pending_param_grads();
+        }
+    }
+}
+
 mylib::result<gpu::ComputeOutput> SPPFOperator::forward_device(
     const gpu::ComputeInput& in) {
     auto& ctx = compute::compute_context::instance();

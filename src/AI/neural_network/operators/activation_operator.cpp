@@ -11,6 +11,7 @@
 #include "AI/neural_network/operators/activation_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/elementwise_shader.h"
 #include <cmath>
 
@@ -201,9 +202,12 @@ mylib::result<Tensor> ActivationOperator::backward_gpu_impl(const Tensor& grad_o
     }
     gpu_x.set_host(cached_input_.values(), LayoutKind::image);
     gpu_dy.set_host(grad_output.values(), LayoutKind::image);
-    if (!ctx.upload_to_gpu(gpu_x) || !ctx.upload_to_gpu(gpu_dy)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 上传失败");
+    {
+        diagnostics::upload_site_scope site("act_bwd_cache");
+        if (!ctx.upload_to_gpu(gpu_x) || !ctx.upload_to_gpu(gpu_dy)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, "backward GPU 上传失败");
+        }
     }
 
     // 分配输出 grad_input

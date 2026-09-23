@@ -346,11 +346,12 @@ inline bool gpu_forward_dispatcher::initialize(gpu_device_manager& device_mgr) {
         dispatcher_->set_pool_linkage(
             [pool]() { pool->advance_submit_seq(); },
             [pool]() { pool->retire_until(pool->current_submit_seq()); },
-            [pool]() {
+            [pool]() -> size_t {
                 // 批尾：本批释放的缓冲标记为「提交序号-1」（提交时已推进），
-                // 确认该序号及以前的提交完成后方可复用
+                // 确认该序号及以前的提交完成后方可复用；返回退役数（P2-1）
                 uint64_t seq = pool->current_submit_seq();
-                if (seq > 0) pool->retire_until(seq - 1);
+                if (seq > 0) return pool->retire_until(seq - 1);
+                return 0;
             });
     }
 

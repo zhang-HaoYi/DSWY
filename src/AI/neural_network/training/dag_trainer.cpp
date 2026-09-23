@@ -336,26 +336,127 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         return mylib::result<TrainResult>::success(std::move(result));
     }
 
-    // ── 复用步骤：按 DAG 拓扑执行一次前向（最少传输架构）──
+    // ── 复用步骤：按 DAG 拓扑执行一次前向（T-P1A 三段式 + 最少传输架构）──
     // 设备一致性 + 最少传输：
     //   CPU 层 → 不上传，传 CPU 数据
     //   GPU 层 → 不下载，传 GPU 数据
     //   前层设备不同 → 后层自行管理（GPU 层自传，CPU 层自下载）
+    // T-P1A 三段式（Compute 段禁止 PCIe IO，见方案 §3）：
+    //   Prologue  — begin_batch **之前**：① 源输入仅 CPU 且将走 GPU → 上传一次；
+    //               ② warm_prologue_params（ensure_params_on_gpu，version 未变 0 字节）
+    //   Compute   — begin_batch … end_batch_submit：仅 GPU↔GPU；缺省按 C2 本侧自传；
+    //               禁止 download / 权重 upload（batch_io 应趋 0；参数梯度 dl 已由 T-P1B 消除）
+    //   Epilogue  — end_batch **之后**：终端预测 get_as_cpu（调用方在 forward_once 返回后）
     const bool use_gpu = (cfg.device == compute::compute_device::RHI);
     auto forward_once = [&](const Tensor& input_4d, std::string& out_last) -> bool {
         if (!inference_mode_) {
             dag_state_->dag->router.clear();
             dag_state_->grad_router.clear();
         }
-        // 命令批录：开始批次录制（device=RHI 时）
-        if (use_gpu) {
+
+        // T-P1C：批段控制 —— 中间层 get_as_cpu / 可能 download 的 CPU 回退**必须**先关批，
+        // 下载落在批外（不记 batch_io_dl/flush）；随后若还有 GPU 算子再开新批。
+        // 终端预测 get_as_cpu(last_name) 仅允许在 end_batch_submit 之后（Epilogue 唯一 CPU 边界）。
+        bool batch_ended_early = false;
+        auto ensure_batch_for_gpu = [&]() {
+            if (!use_gpu || !batch_ended_early) return;
             auto& ctx = compute::compute_context::instance();
             if (ctx.available() && ctx.dispatcher()) {
                 ctx.dispatcher()->begin_batch();
+                batch_ended_early = false;
+            }
+        };
+        auto end_batch_for_cpu = [&]() {
+            if (!use_gpu) return;
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
+                ctx.dispatcher()->end_batch_submit();
+                batch_ended_early = true;
+            }
+        };
+        // ── T-P2 / P2-4：关批窗口预上传（前层仅 CPU 时批外上传一次再开批）──
+        // 守 C2：仅「本层将走 GPU 且前层无 GPU」时上传；批已打开则返回 false 由调用方兜底。
+        auto preupload_cpu_dep_to_gpu = [&](const std::string& dep_name,
+                                            const Tensor& cpu_t,
+                                            LayoutKind layout) -> bool {
+            if (!use_gpu) return false;
+            auto& ctx = compute::compute_context::instance();
+            if (!ctx.available()) return false;
+            auto* disp = ctx.dispatcher();
+            if (disp && disp->is_batching()) return false;
+            if (cpu_t.size() == 0 || cpu_t.ndim() == 0) return false;
+            gpu::GpuTensor gt;
+            if (!ctx.allocate_gpu_tensor(gt, cpu_t.size(), layout)) return false;
+            gt.set_host(cpu_t.values(), layout);
+            gt.set_shape(std::vector<size_t>(cpu_t.shape().begin(), cpu_t.shape().end()));
+            {
+                diagnostics::upload_site_scope site("prologue_dep");
+                if (!ctx.upload_to_gpu(gt)) return false;
+            }
+            dag_state_->dag->router.store_compute(
+                dep_name, gpu::ComputeOutput::gpu_result(gt, layout));
+            return true;
+        };
+
+        // ══════════════════════════════════════════════════════════════════
+        // Prologue（begin_batch **之前** —— 唯一允许输入/权重上行的窗口）
+        // ══════════════════════════════════════════════════════════════════
+        gpu::GpuTensor input_gpu;
+        bool input_on_gpu = false;
+        if (use_gpu) {
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available()) {
+                // 防御：上一轮错误路径残留的批（begin_batch 忽略已激活批）——先清干净
+                if (ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
+                    ctx.dispatcher()->end_batch_submit();
+                }
+                // ① 源输入：存在 deps.empty() 且 supports_gpu 的 source 时，先把
+                //    input_4d 上传为 GPU 源（否则 source 的 from_cpu 会在批内 upload）。
+                bool source_will_gpu = false;
+                for (size_t oi = 0; oi < operators.size(); ++oi) {
+                    auto deps = runtime::DAGBuilder::get_dependencies(
+                        dag_state_->dag->operator_names[oi], dag_state_->connections);
+                    if (deps.empty() && operators[oi]->supports_gpu()) {
+                        source_will_gpu = true;
+                        break;
+                    }
+                }
+                if (source_will_gpu && input_4d.size() > 0) {
+                    if (ctx.allocate_gpu_tensor(input_gpu, input_4d.size(),
+                                                LayoutKind::image)) {
+                        input_gpu.set_host(input_4d.values(), LayoutKind::image);
+                        if (input_4d.ndim() > 0) {
+                            std::vector<size_t> shape(input_4d.shape().begin(),
+                                                      input_4d.shape().end());
+                            input_gpu.set_shape(shape);
+                        }
+                        // 批外上传：只记 bytes_up，不记 batch_io（Prologue 合法窗口）
+                        input_on_gpu = ctx.upload_to_gpu(input_gpu);
+                    }
+                }
+
+                // ② 对将走 GPU 的带参算子预热权重驻留（version 未变 → 0 字节；
+                //    optimizer.step 后 version++ → 本步 Prologue 真传一次，仍在批外）。
+                for (size_t oi = 0; oi < operators.size(); ++oi) {
+                    if (!operators[oi]->supports_gpu()) continue;
+                    if (auto* gop = dynamic_cast<gpu::GpuOperator*>(operators[oi].get())) {
+                        gop->warm_prologue_params(operators[oi]->layout());
+                    }
+                }
+
+                // Prologue 结束 → 进入 Compute 段
+                if (ctx.dispatcher()) {
+                    ctx.dispatcher()->begin_batch();
+                }
             }
         }
-        // 存储初始输入（CPU）
+
+        // 存储初始输入（CPU；同时写 compute 侧 GPU 源供 source 零传输复用）
         dag_state_->dag->router.store("input", input_4d);
+        if (input_on_gpu) {
+            dag_state_->dag->router.store_compute(
+                "input", gpu::ComputeOutput::gpu_result(input_gpu, LayoutKind::image));
+        }
 
         for (size_t oi = 0; oi < operators.size(); ++oi) {
             const std::string& op_name = dag_state_->dag->operator_names[oi];
@@ -364,7 +465,39 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
             // 多输入算子：GPU 路径走 forward_multi_device，否则 CPU forward_multi
             if (deps.size() > 1) {
+                bool all_dep_gpu = true;
                 if (use_gpu && op->supports_gpu()) {
+                    // T-P2：非全 GPU 输入 → 关批窗口预上传缺失的 dep（批外），再开批
+                    {
+                        bool any_cpu_dep = false;
+                        for (auto& d : deps) {
+                            if (!dag_state_->dag->router.has(d)) {
+                                result.message = "DAGTrainer::run: 前向路由缺失 '" + d + "'";
+                                return false;
+                            }
+                            bool d_gpu = dag_state_->dag->router.has_compute(d) &&
+                                dag_state_->dag->router.get_compute(d).has_gpu();
+                            if (!d_gpu) { any_cpu_dep = true; break; }
+                        }
+                        if (any_cpu_dep) {
+                            end_batch_for_cpu();
+                            for (auto& d : deps) {
+                                bool d_gpu = dag_state_->dag->router.has_compute(d) &&
+                                    dag_state_->dag->router.get_compute(d).has_gpu();
+                                if (d_gpu) continue;
+                                LayoutKind dl = LayoutKind::image;
+                                const Tensor* cpu_p = nullptr;
+                                if (dag_state_->dag->router.has_compute(d)) {
+                                    const auto& pc = dag_state_->dag->router.get_compute(d);
+                                    if (pc.has_cpu()) { cpu_p = &pc.cpu; dl = pc.layout; }
+                                } else {
+                                    cpu_p = &dag_state_->dag->router.get(d);
+                                }
+                                if (cpu_p) (void)preupload_cpu_dep_to_gpu(d, *cpu_p, dl);
+                            }
+                        }
+                    }
+                    ensure_batch_for_gpu();
                     // 构造 ComputeInput 列表（优先复用前层 GPU 数据）
                     std::vector<gpu::ComputeInput> multi_ci;
                     for (auto& d : deps) {
@@ -378,22 +511,44 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             if (prev_co.has_gpu()) {
                                 ci = gpu::ComputeInput::from_gpu(prev_co.gpu, prev_co.layout);
                             } else {
+                                all_dep_gpu = false;
                                 ci = gpu::ComputeInput::from_cpu(prev_co.cpu, prev_co.layout);
                             }
                         } else {
+                            all_dep_gpu = false;
                             ci = gpu::ComputeInput::from_cpu(
                                 dag_state_->dag->router.get(d), LayoutKind::image);
                         }
                         multi_ci.push_back(std::move(ci));
+                    }
+                    // T-P1C：非全 GPU 输入时 forward_multi_device 的 cpu_fallback 会批内
+                    // download —— 先关批，下载落批外（违 C2 的「为安全无条件 get_as_cpu」改走
+                    // 下方唯一 CPU 出口且批外执行）。
+                    if (!all_dep_gpu) {
+                        end_batch_for_cpu();
                     }
                     auto fwd_r = op->forward_multi_device(multi_ci);
                     if (fwd_r.ok()) {
                         dag_state_->dag->router.store_compute(op_name, fwd_r.value());
                         continue;
                     }
-                    // GPU 失败 → 回退 CPU
+                    // GPU 失败 → 回退 CPU（下方关批后再取）
+                    // T-P3-2：静默 CPU 回退可见化（forward_multi_device 已尝试但失败）
+                    diagnostics::note_gpu_fallback(
+                        op->type().c_str(),
+                        "forward_multi_device 失败 → 整段 CPU 多输入", fwd_r.message());
+                } else if (use_gpu && deps.size() > 1) {
+                    // T-P3-2：supports_gpu==false 的多输入算子（如 DetectHead）在 GPU
+                    // 训练下恒走整段 CPU —— 记入台账，避免「GPU 链路却多输入全 CPU」无告警。
+                    diagnostics::note_gpu_fallback(
+                        op->type().c_str(),
+                        "forward_multi: 算子无 GPU 支持 → 整段 CPU 多输入");
                 }
+                // T-P1C：中间层 CPU 读（含 GPU 失败回退）**必须**批外 —— 先 end_batch 再 get_as_cpu，
+                // 否则批内 download 会 flush 拆批并计入 batch_io_dl。
+                end_batch_for_cpu();
                 std::vector<Tensor> multi_inputs;
+                diagnostics::download_site_scope site("fwd_multi_cpu");
                 for (auto& d : deps) {
                     if (!dag_state_->dag->router.has(d)) {
                         result.message = "DAGTrainer::run: 前向路由缺失 '" + d + "'";
@@ -413,17 +568,33 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             // 单输入算子
             if (deps.empty()) {
                 // source 算子：使用初始输入
-                // GPU 路径：最少传输
+                // GPU 路由：优先复用 Prologue 已上传的 GPU 源（零传输）；否则 from_cpu
+                //（此时若仍在 Compute 段会记 batch_io("upload") —— Prologue 未命中才发生）。
                 if (use_gpu && op->supports_gpu()) {
-                    auto ci = gpu::ComputeInput::from_cpu(input_4d, LayoutKind::image);
+                    // T-P2：源输入未在 Prologue 上传时先关批预上传（批外）
+                    if (!(dag_state_->dag->router.has_compute("input") &&
+                          dag_state_->dag->router.get_compute("input").has_gpu())) {
+                        end_batch_for_cpu();
+                        (void)preupload_cpu_dep_to_gpu("input", input_4d, LayoutKind::image);
+                    }
+                    ensure_batch_for_gpu();
+                    gpu::ComputeInput ci;
+                    if (dag_state_->dag->router.has_compute("input") &&
+                        dag_state_->dag->router.get_compute("input").has_gpu()) {
+                        const auto& in_co = dag_state_->dag->router.get_compute("input");
+                        ci = gpu::ComputeInput::from_gpu(in_co.gpu, in_co.layout);
+                    } else {
+                        ci = gpu::ComputeInput::from_cpu(input_4d, LayoutKind::image);
+                    }
                     auto fwd_r = op->forward_device(ci);
                     if (fwd_r.ok()) {
                         // GPU 成功：存储 ComputeOutput（保持 GPU 数据，不下载）
                         dag_state_->dag->router.store_compute(op_name, fwd_r.value());
                         continue;
                     }
-                    // GPU 失败 → 回退 CPU
+                    // GPU 失败 → 回退 CPU（下方关批）
                 }
+                end_batch_for_cpu();
                 auto fwd = op->forward(input_4d);
                 if (!fwd.ok()) {
                     result.message = "DAGTrainer::run: " + op_name + " 前向传播失败（" + fwd.message() + "）";
@@ -440,15 +611,41 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
                 // GPU 路径：最少传输
                 if (use_gpu && op->supports_gpu()) {
+                    // T-P2：前层无 GPU → 先在关批窗口预上传（批外），再开批 from_gpu
+                    {
+                        bool dep_has_gpu = false;
+                        bool dep_has_cpu = false;
+                        LayoutKind dep_layout = LayoutKind::image;
+                        if (dag_state_->dag->router.has_compute(dep_name)) {
+                            const auto& prev_co = dag_state_->dag->router.get_compute(dep_name);
+                            dep_has_gpu = prev_co.has_gpu();
+                            if (!dep_has_gpu && prev_co.has_cpu()) {
+                                dep_has_cpu = true;
+                                dep_layout = prev_co.layout;
+                            }
+                        } else if (dag_state_->dag->router.has(dep_name)) {
+                            dep_has_cpu = true;
+                        }
+                        if (!dep_has_gpu && dep_has_cpu) {
+                            end_batch_for_cpu();  // 批已开着则先关，保证预上传在批外
+                            const Tensor& cpu_dep = dag_state_->dag->router.has_compute(dep_name)
+                                ? dag_state_->dag->router.get_compute(dep_name).cpu
+                                : dag_state_->dag->router.get(dep_name);
+                            (void)preupload_cpu_dep_to_gpu(dep_name, cpu_dep, dep_layout);
+                        }
+                    }
+                    ensure_batch_for_gpu();
                     // 构造 ComputeInput：优先复用前层 GPU 数据（零传输）
                     gpu::ComputeInput ci;
+                    bool dep_gpu = false;
                     if (dag_state_->dag->router.has_compute(dep_name)) {
                         const auto& prev_co = dag_state_->dag->router.get_compute(dep_name);
                         if (prev_co.has_gpu()) {
                             // 前层 GPU → 本层 GPU：零传输
                             ci = gpu::ComputeInput::from_gpu(prev_co.gpu, prev_co.layout);
+                            dep_gpu = true;
                         } else {
-                            // 前层 CPU → 本层 GPU：本层自行上传（1 次）
+                            // 前层 CPU → 本层 GPU：本层自行上传（1 次；预上传失败兜底）
                             ci = gpu::ComputeInput::from_cpu(prev_co.cpu, prev_co.layout);
                         }
                     } else {
@@ -457,17 +654,27 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             dag_state_->dag->router.get(dep_name), LayoutKind::image);
                     }
 
+                    // T-P1C/T-P2：前层无 GPU 时 from_cpu 自传若在批内记 batch_io("upload")；
+                    // 已由上方 preupload 在关批窗口消除主要来源，残余保持批内 C2 自传（可审计）。
+                    (void)dep_gpu;
                     auto fwd_r = op->forward_device(ci);
                     if (fwd_r.ok()) {
                         // GPU 成功：存储 ComputeOutput（保持 GPU 数据，不下载）
                         dag_state_->dag->router.store_compute(op_name, fwd_r.value());
                         continue;
                     }
-                    // GPU 失败 → 回退 CPU
+                    // GPU 失败 → 回退 CPU（下方关批后再 get_as_cpu）
                 }
 
-                // CPU 路径：获取 CPU 数据（如果前层是 GPU 则下载）
-                Tensor fwd_input = dag_state_->dag->router.get_as_cpu(dep_name);
+                // CPU 路径：获取 CPU 数据（如果前层是 GPU 则下载）—— T-P1C：**先关批**，
+                // 终端/中间层读均不得在 Compute 段内 download（upsample 等 !supports_gpu 层
+                // 是主要残余来源之一）。
+                end_batch_for_cpu();
+                Tensor fwd_input;
+                {
+                    diagnostics::download_site_scope site("fwd_single_cpu");
+                    fwd_input = dag_state_->dag->router.get_as_cpu(dep_name);
+                }
                 auto fwd = op->forward(fwd_input);
                 if (!fwd.ok()) {
                     result.message = "DAGTrainer::run: " + op_name + " 前向传播失败（" + fwd.message() + "）";
@@ -476,10 +683,15 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 dag_state_->dag->router.store(op_name, fwd.value());
             }
         }
-        // 命令批录：提交批次（device=RHI 时一次同步）
+        // ══════════════════════════════════════════════════════════════════
+        // Epilogue（end_batch_submit **之后**）：Compute 段结束，一次同步已提交。
+        // 终端预测的 get_as_cpu(last_name) 由调用方在本 lambda 返回后执行
+        //（run() 检测/通用分支均在 forward_once 成功返回后才取预测）——
+        // 整段下载落在 Epilogue，不进批。T-P1C 守卫：调用点 note_terminal_prediction_read。
+        // ══════════════════════════════════════════════════════════════════
         if (use_gpu) {
             auto& ctx = compute::compute_context::instance();
-            if (ctx.available() && ctx.dispatcher()) {
+            if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
                 ctx.dispatcher()->end_batch_submit();
             }
         }
@@ -489,12 +701,100 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
     // ── 复用步骤：按逆拓扑执行一次反向（整批或单样本梯度，由 grad_router[终端] 决定）──
     // device=RHI 时尝试 GPU backward（仅单输入、有 backward_gpu_impl 的算子）
+    // T-P1A 三段式：
+    //   Prologue — begin_batch 之前：终端梯度若仅 CPU 且首层反向将走 GPU → 上传一次；
+    //              权重驻留已在同步 forward Prologue 预热（optimizer.step 尚未发生，
+    //              version 未变 ⇒ 批内 ensure 为 0 字节）
+    //   Compute  — 批内仅 GPU↔GPU / C2 自传；参数梯度只写 GPU scratch，批内禁 download（T-P1B）
+    //   Epilogue — end_batch 之后：① flush_param_grads_to_parameters（参数梯度批尾 readback）
+    //              ② optimizer.step（CPU）
     auto backward_once = [&](const std::string& last_name) -> bool {
-        // 命令批录：开始反向批次录制
-        if (use_gpu) {
+        // T-P1C：与 forward_once 同构的批段控制 —— 中间层 get_as_cpu / run_gpu_backward
+        // 的 dX 下载 / sync_cpu_backward_cache 一律先关批再取，下载落批外。
+        bool batch_ended_early_b = false;
+        auto ensure_batch_for_gpu_b = [&]() {
+            if (!use_gpu || !batch_ended_early_b) return;
             auto& ctx = compute::compute_context::instance();
             if (ctx.available() && ctx.dispatcher()) {
                 ctx.dispatcher()->begin_batch();
+                batch_ended_early_b = false;
+            }
+        };
+        auto end_batch_for_cpu_b = [&]() {
+            if (!use_gpu) return;
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
+                ctx.dispatcher()->end_batch_submit();
+                batch_ended_early_b = true;
+            }
+        };
+
+        // ══════════════════════════════════════════════════════════════════
+        // Prologue（begin_batch **之前**）
+        // ══════════════════════════════════════════════════════════════════
+        if (use_gpu) {
+            auto& ctx = compute::compute_context::instance();
+            if (ctx.available()) {
+                // 防御：残留批（上一轮 early-return）先清
+                if (ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
+                    ctx.dispatcher()->end_batch_submit();
+                }
+                // T-P1B：新一轮反向开始前丢弃任何未 flush 的残留 pending
+                //（防御：上一轮 backward_once 若 early-return 未走到 Epilogue）
+                for (auto& op : operators) {
+                    if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                        gop->clear_pending_param_grads();
+                    }
+                }
+
+                // 终端梯度：loss 产出后仅存 CPU（run() 的 grad_router.store）。
+                // 若末端算子将走 GPU 常驻反向，先上传一次，避免批内首层 upload。
+                // 末端是 CPU 算子（如 DetectHead）时 get_as_cpu 优先命中 CPU map，
+                // 预上传不改变其取数路径（C1 安全）；故仅在「无 GPU 梯度且将走 GPU」时传。
+                bool end_will_gpu = false;
+                {
+                    auto& ops = dag_state_->dag->operators;
+                    if (!ops.empty()) {
+                        const std::string& en = dag_state_->dag->operator_names.back();
+                        auto edeps = runtime::DAGBuilder::get_dependencies(
+                            en, dag_state_->connections);
+                        if (edeps.size() <= 1 && ops.back()->supports_gpu()) {
+                            end_will_gpu = true;
+                        }
+                    }
+                }
+                if (end_will_gpu && dag_state_->grad_router.has(last_name) &&
+                    (!dag_state_->grad_router.has_compute(last_name) ||
+                     !dag_state_->grad_router.get_compute(last_name).has_gpu())) {
+                    const Tensor& g_cpu = dag_state_->grad_router.get(last_name);
+                    if (g_cpu.size() > 0 && g_cpu.ndim() > 0) {
+                        gpu::GpuTensor g_gpu;
+                        if (ctx.allocate_gpu_tensor(g_gpu, g_cpu.size(), LayoutKind::image)) {
+                            g_gpu.set_host(g_cpu.values(), LayoutKind::image);
+                            g_gpu.set_shape(
+                                std::vector<size_t>(g_cpu.shape().begin(),
+                                                    g_cpu.shape().end()));
+                            // 批外上传：只记 bytes_up，不记 batch_io
+                            if (ctx.upload_to_gpu(g_gpu)) {
+                                dag_state_->grad_router.store_compute(
+                                    last_name,
+                                    gpu::ComputeOutput::gpu_result(g_gpu, LayoutKind::image));
+                                // 保留 CPU 侧：get_as_cpu 优先命中 CPU ⇒ 末端若回退
+                                // CPU 仍读到原值（不 erase，与 store_compute 成对无强制）
+                            }
+                        }
+                    }
+                }
+                // 权重再确认（forward Prologue 已热；此处幂等，version 未变 0 字节）
+                for (auto& op : operators) {
+                    if (!op->supports_gpu()) continue;
+                    if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                        gop->warm_prologue_params(op->layout());
+                    }
+                }
+                if (ctx.dispatcher()) {
+                    ctx.dispatcher()->begin_batch();
+                }
             }
         }
 
@@ -534,6 +834,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             // ⚠️ deps 必须在**本块内**自行声明：既有 `deps` 的声明位于本插入点之后（run_gpu_backward
             //    分支前），直接引用会 C2065；故此处命名 deps_g 以区分。
             auto deps_g = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+            // T-P3-1：保持 `== 1`（与改前一致；`<= 1` 会让源算子改走常驻反向，
+            // 实测打红 test_gpu_c2f fan-out 门禁 —— 源层仍走下方 run_gpu_backward/CPU，
+            // 对 fusion=true 的源 CBS 会记 run_gpu_backward 回退，参数梯度由 CPU 累加，可接受）。
             if (use_gpu && deps_g.size() == 1 && op->supports_gpu()) {
                 if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
                     auto& ctx = compute::compute_context::instance();
@@ -548,18 +851,31 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             have_grad = true;
                         }
                     }
-                    // ② 设备一致性（自上传）：GPU 侧无 → 本层自行从 CPU 侧上传一次
+                    // ② 设备一致性（自上传）：GPU 侧无 → **关批窗口**预上传（批外，P2-4）
                     if (!have_grad && ctx.available() && dag_state_->grad_router.has(op_name)) {
                         const Tensor& g_cpu = dag_state_->grad_router.get(op_name);
                         if (g_cpu.size() > 0 && g_cpu.ndim() > 0 &&
                             ctx.allocate_gpu_tensor(g_grad, g_cpu.size(), LayoutKind::image)) {
                             g_grad.set_host(g_cpu.values(), LayoutKind::image);
                             g_grad.set_shape(g_cpu.shape());
-                            have_grad = ctx.upload_to_gpu(g_grad);
+                            // 先确保批关闭（Prologue 后未开批 / 上一算子关批后），上传不进 batch_io
+                            end_batch_for_cpu_b();
+                            {
+                                diagnostics::upload_site_scope site("bwd_grad_prologue");
+                                have_grad = ctx.upload_to_gpu(g_grad);
+                            }
+                            if (have_grad) {
+                                // 驻留到 grad_router.compute，后续同名梯度零传输复用
+                                dag_state_->grad_router.store_compute(
+                                    op_name,
+                                    gpu::ComputeOutput::gpu_result(g_grad, LayoutKind::image));
+                                // 保留 CPU 侧：与 Prologue 终端梯度同型（不 erase）
+                            }
                         }
                     }
                     // ③ 两侧皆无（have_grad 仍为 false）⇒ 落到下方既有路径，不 continue、不报错
 
+                    ensure_batch_for_gpu_b();
                     if (have_grad) {
                         auto gb = gop->backward_gpu_tensor(g_grad);
                         // 遥测（Task 7 Step 1b 运行时门禁）：记录「GPU 常驻反向」入口**确实被走到**
@@ -591,18 +907,26 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             }
                             if (!accumulated && dag_state_->grad_router.has(upstream_name)) {
                                 // CPU 优先取值（get_as_cpu 第一步查 CPU map、缺失才从 GPU 取回一次）
-                                const Tensor up_cpu = dag_state_->grad_router.get_as_cpu(upstream_name);
+                                // T-P1C：可能触发 GPU→CPU 下载 —— 先关批，取回落批外。
+                                end_batch_for_cpu_b();
+                                const Tensor up_cpu = [&]() {
+                                    diagnostics::download_site_scope site("bwd_case2_accum");
+                                    return dag_state_->grad_router.get_as_cpu(upstream_name);
+                                }();
                                 gpu::GpuTensor up_gpu;
                                 if (up_cpu.size() > 0 && up_cpu.ndim() > 0 &&
                                     ctx.allocate_gpu_tensor(up_gpu, up_cpu.size(), LayoutKind::image)) {
                                     up_gpu.set_host(up_cpu.values(), LayoutKind::image);
                                     up_gpu.set_shape(up_cpu.shape());
-                                    if (ctx.upload_to_gpu(up_gpu)) {
-                                        auto sum = operators::ElementwiseAddOperator::add_gpu(up_gpu, gpu_dx);
-                                        if (sum.ok()) {
-                                            store_gpu_authoritative(upstream_name,
-                                                gpu::ComputeOutput::gpu_result(sum.value(), LayoutKind::image));
-                                            accumulated = true;
+                                    {
+                                        diagnostics::upload_site_scope site("bwd_case2_accum");
+                                        if (ctx.upload_to_gpu(up_gpu)) {
+                                            auto sum = operators::ElementwiseAddOperator::add_gpu(up_gpu, gpu_dx);
+                                            if (sum.ok()) {
+                                                store_gpu_authoritative(upstream_name,
+                                                    gpu::ComputeOutput::gpu_result(sum.value(), LayoutKind::image));
+                                                accumulated = true;
+                                            }
                                         }
                                     }
                                 }
@@ -625,8 +949,11 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             continue;   // GPU 路径成功 → 跳过下方既有 CPU 路径（含旧 run_gpu_backward 通道）
                         }
                         // 新块入口已命中（上面 note_gpu_resident_backward 记了一次失败尝试）但
-                        // `backward_gpu_tensor` 失败 ⇒ 落到下方既有路径。回退可见化（S7）：
-                        // 按 (算子, 类别) 首次打印 + 累计计数。
+                        // `backward_gpu_tensor` 失败 ⇒ 落到下方既有路径。
+                        // T-P1B C1：丢弃本层（复合含子树）已写入的 pending 参数梯度，
+                        // 防「GPU 部分成功 pending + 随后 CPU 再累加」双重累加。
+                        gop->clear_pending_param_grads();
+                        // 回退可见化（S7）：按 (算子, 类别) 首次打印 + 累计计数。
                         diagnostics::note_gpu_fallback(
                             op->type().c_str(), "backward_once: backward_gpu_tensor 失败 → 既有路径",
                             gb.message());
@@ -645,7 +972,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             // 值语义（非引用）：get_as_cpu 可能返回下载得到的临时张量。
             // D2 契约：`has()` 同时覆盖两侧而 `get()` 只查 CPU map ⇒ store_compute 之后
             // has 为真而 get 返回空张量（静默错值），故此处必须用 get_as_cpu。
-            const Tensor grad_in = dag_state_->grad_router.get_as_cpu(op_name);
+            // T-P1C：dy 仅 GPU 时本读会批内 download —— 先关批（GPU 常驻路径失败后的
+            // 中间层读/无 backward_gpu_tensor 算子的主要残余来源）。
+            end_batch_for_cpu_b();
+            const Tensor grad_in = [&]() {
+                diagnostics::download_site_scope site("bwd_grad_in");
+                return dag_state_->grad_router.get_as_cpu(op_name);
+            }();
 
             // 反向策略：优先 GPU backward（根因修复后可用且不崩），失败回退精确 CPU。
             // 根因说明：原先 conv/silu 的 GPU forward 不填充自身 CPU 反向缓存
@@ -659,7 +992,11 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (use_gpu && deps.size() <= 1 && op->supports_gpu()) {
                 auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
                 if (gop) {
-                    auto gpu_bwd = gop->run_gpu_backward(grad_in);
+                    // T-P1C：旧通道 run_gpu_backward 的 dX download 已在上方关批后执行
+                    auto gpu_bwd = [&]() {
+                        diagnostics::download_site_scope site("bwd_run_gpu");
+                        return gop->run_gpu_backward(grad_in);
+                    }();
                     if (gpu_bwd.ok()) {
                         // GPU backward 成功，结果已下载为 CPU Tensor
                         auto grad_input = gpu_bwd.value();
@@ -667,6 +1004,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             const std::string& upstream_name = deps[0];
                             if (dag_state_->grad_router.has(upstream_name)) {
                                 // D2 契约：CPU 优先取值、CPU 侧无则从 GPU 取回一次
+                                diagnostics::download_site_scope site("bwd_upstream_add");
                                 auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(grad_input);
                                 if (add_r.ok()) {
                                     dag_state_->grad_router.store(upstream_name, add_r.value());
@@ -695,6 +1033,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         continue;
                     }
                     // GPU backward 失败 → 回退到精确 CPU
+                    // T-P1B C1：丢弃本层 pending（run_gpu_backward 内可能已写 scratch 后失败）
+                    gop->clear_pending_param_grads();
                     // 回退可见化（S7 / Task 2 复审 Minor 4）：该处此前不打印失败原因就回落 CPU
                     //（算子级硬失败 ≠ 框架级显式报错）⇒ 记入台账（首次打印时带出具体消息）。
                     diagnostics::note_gpu_fallback(
@@ -709,6 +1049,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             // 上方 GPU backward 成功路径 continue，绝不触发。
             if (use_gpu && op->supports_gpu()) {
                 if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                    // T-P1C：sync 会 download GPU 输入缓存 —— 已关批（上方 end_batch_for_cpu_b）
+                    diagnostics::download_site_scope site("bwd_sync_cache");
                     if (!gop->sync_cpu_backward_cache_from_gpu()) {
                         print(MES::_war, "DAGTrainer: " + op_name + " sync_cpu_backward_cache_from_gpu 失败，跳过该算子 backward");
                         // 台账口径与本条 `_war` 一致（Task 7「执行口径」要求确认两处口径统一）：
@@ -732,6 +1074,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 const std::string& upstream_name = deps[pi];
                 if (dag_state_->grad_router.has(upstream_name)) {
                     // D2 契约：CPU 优先取值、CPU 侧无则从 GPU 取回一次
+                    // T-P1C：已关批后取回（batch 外 download 不记 batch_io_dl）
+                    diagnostics::download_site_scope site("bwd_multi_upstream");
                     auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(multi_bwd.value()[pi]);
                     if (add_r.ok()) {
                         dag_state_->grad_router.store(upstream_name, add_r.value());
@@ -752,11 +1096,24 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 }
             }
         }
-        // 命令批录：提交反向批次（device=RHI 时一次同步）
+        // ══════════════════════════════════════════════════════════════════
+        // Epilogue（end_batch_submit **之后**）：Compute 段结束。
+        // T-P1B：先 flush 各层 GPU pending 参数梯度（此时 is_batching==false ⇒
+        // 下载不记 batch_io_dl/flush），累加进 Parameter 后调用方才 optimizer.step
+        //（CPU）→ Parameter::touch → version++，下一步 forward Prologue 再真传权重。
+        // ══════════════════════════════════════════════════════════════════
         if (use_gpu) {
             auto& ctx = compute::compute_context::instance();
-            if (ctx.available() && ctx.dispatcher()) {
+            if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
                 ctx.dispatcher()->end_batch_submit();
+            }
+            // T-P1B Epilogue：按拓扑循环读回参数梯度（与现语义一致：纯累积、不除 batch）
+            if (ctx.available()) {
+                for (auto& op : operators) {
+                    if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                        gop->flush_param_grads_to_parameters();
+                    }
+                }
             }
         }
         (void)last_name;
@@ -844,54 +1201,81 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 if (!forward_once(batch_4d, last_name)) {
                     return mylib::result<TrainResult>::success(std::move(result));
                 }
-                const Tensor& pred_all = dag_state_->dag->router.get_as_cpu(last_name);
-                const size_t total_all = pred_all.size();
-                const size_t nb = batch.inputs.size();
-                if (nb == 0 || total_all % nb != 0) {
-                    result.message = "DAGTrainer::run: 整批输出无法按样本边界切分";
-                    return mylib::result<TrainResult>::success(std::move(result));
-                }
-                const size_t total_per = total_all / nb;
-
-                // ── 逐样本损失 + 梯度切片（TAA 逐图分配语义；按样本聚合，严格等价逐图）──
-                core::aligned_vector<float> grad_all(total_all, 0.0f);
-                for (size_t s = 0; s < nb; ++s) {
-                    core::aligned_vector<float> slice_pred(total_per);
-                    std::copy(pred_all.data() + s * total_per,
-                              pred_all.data() + (s + 1) * total_per, slice_pred.data());
-                    Tensor pred_slice({total_per}, std::move(slice_pred));
-                    const Tensor& target = batch.targets[s];
-
-                    auto lv = loss_fn_->compute(pred_slice, target);
-                    if (!lv.ok()) {
-                        result.message = "DAGTrainer::run: 损失计算失败（" + lv.message() + "）";
+                // T-P1C 终端预测唯一合法 CPU 边界：get_as_cpu(last_name) 仅允许在
+                // end_batch_submit 之后（forward_once 已保证关批；此处记账 + 站点标注）。
+                {
+                    auto& gctx = compute::compute_context::instance();
+                    const bool mid_batch = gctx.available() && gctx.dispatcher() &&
+                                           gctx.dispatcher()->is_batching();
+                    diagnostics::note_terminal_prediction_read(mid_batch);
+                    diagnostics::download_site_scope site("terminal_pred");
+                    const Tensor& pred_all = dag_state_->dag->router.get_as_cpu(last_name);
+                    const size_t total_all = pred_all.size();
+                    const size_t nb = batch.inputs.size();
+                    if (nb == 0 || total_all % nb != 0) {
+                        result.message = "DAGTrainer::run: 整批输出无法按样本边界切分";
                         return mylib::result<TrainResult>::success(std::move(result));
                     }
-                    epoch_loss += lv.value();
-                    ++total_samples;
+                    const size_t total_per = total_all / nb;
 
-                    auto gs = loss_fn_->gradient(pred_slice, target);
-                    if (!gs.ok()) {
-                        result.message = "DAGTrainer::run: 梯度计算失败（" + gs.message() + "）";
+                    // ── 逐样本损失 + 梯度切片（TAA 逐图分配语义；按样本聚合，严格等价逐图）──
+                    // T-P3-3 拷贝收窄（**不改** loss 公式与 TAA 语义，仅消多余深拷贝）：
+                    //   ① bs=1（nb==1）：整批输出即单样本 —— 直接复用 pred_all，**零切片拷贝**
+                    //      （旧实现仍 new slice_pred + Tensor 构造再拷一次）；
+                    //   ② 多样本：循环外**只分配一次**切片 Tensor，每样本仅向其 data() 做
+                    //      必要区间 std::copy（旧实现每样本 aligned_vector 分配 + Tensor 构造
+                    //      经 const& 迭代器再拷一次 = 每样本 2 次深拷贝 + 2 次分配）；
+                    //   ③ 梯度写回：指针直写 grad_all（含 isfinite 清洗），语义与旧循环逐元素
+                    //      赋值完全一致。成功路径写满全部 total_all 元素后再 store。
+                    core::aligned_vector<float> grad_all(total_all, 0.0f);
+                    Tensor pred_slice;   // 仅多样本时使用；单样本走 pred_all
+                    if (nb > 1) {
+                        pred_slice = Tensor({total_per});
+                    }
+                    for (size_t s = 0; s < nb; ++s) {
+                        const Tensor* pred_ptr = nullptr;
+                        if (nb == 1) {
+                            pred_ptr = &pred_all;   // 零拷贝：整批 = 单样本
+                        } else {
+                            std::copy(pred_all.data() + s * total_per,
+                                      pred_all.data() + (s + 1) * total_per,
+                                      pred_slice.data());
+                            pred_ptr = &pred_slice;
+                        }
+                        const Tensor& target = batch.targets[s];
+
+                        auto lv = loss_fn_->compute(*pred_ptr, target);
+                        if (!lv.ok()) {
+                            result.message = "DAGTrainer::run: 损失计算失败（" + lv.message() + "）";
+                            return mylib::result<TrainResult>::success(std::move(result));
+                        }
+                        epoch_loss += lv.value();
+                        ++total_samples;
+
+                        auto gs = loss_fn_->gradient(*pred_ptr, target);
+                        if (!gs.ok()) {
+                            result.message = "DAGTrainer::run: 梯度计算失败（" + gs.message() + "）";
+                            return mylib::result<TrainResult>::success(std::move(result));
+                        }
+                        const Tensor& gv = gs.value();
+                        if (gv.size() != total_per) {
+                            result.message = "DAGTrainer::run: 样本梯度尺寸与输出不匹配";
+                            return mylib::result<TrainResult>::success(std::move(result));
+                        }
+                        // NaN/inf 清洗：非法梯度置 0，防污染整批参数更新（与旧语义一致）
+                        const float* gsrc = gv.data();
+                        float* gdst = grad_all.data() + s * total_per;
+                        for (size_t k = 0; k < total_per; ++k) {
+                            float v = gsrc[k];
+                            gdst[k] = std::isfinite(v) ? v : 0.0f;
+                        }
+                    }
+
+                    // ── 整批梯度一次反向（参数梯度纯累积，不除 batch）──
+                    dag_state_->grad_router.store(last_name, Tensor({total_all}, std::move(grad_all)));
+                    if (!backward_once(last_name)) {
                         return mylib::result<TrainResult>::success(std::move(result));
                     }
-                    const Tensor& gv = gs.value();
-                    if (gv.size() != total_per) {
-                        result.message = "DAGTrainer::run: 样本梯度尺寸与输出不匹配";
-                        return mylib::result<TrainResult>::success(std::move(result));
-                    }
-                    // NaN/inf 清洗：非法梯度置 0，防污染整批参数更新
-                    for (size_t k = 0; k < total_per; ++k) {
-                        float v = gv.data()[k];
-                        if (!std::isfinite(v)) v = 0.0f;
-                        grad_all[s * total_per + k] = v;
-                    }
-                }
-
-                // ── 整批梯度一次反向（参数梯度纯累积，不除 batch）──
-                dag_state_->grad_router.store(last_name, Tensor({total_all}, std::move(grad_all)));
-                if (!backward_once(last_name)) {
-                    return mylib::result<TrainResult>::success(std::move(result));
                 }
             } else {
                 // 通用/回归：逐样本前向 + 反向（保持原语义）
@@ -904,7 +1288,16 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     if (!forward_once(fwd_in, last_name)) {
                         return mylib::result<TrainResult>::success(std::move(result));
                     }
-                    const Tensor& predictions_raw = dag_state_->dag->router.get_as_cpu(last_name);
+                    // T-P1C 终端预测守卫（与 is_detect 分支同口径）
+                    Tensor predictions_raw;
+                    {
+                        auto& gctx = compute::compute_context::instance();
+                        const bool mid_batch = gctx.available() && gctx.dispatcher() &&
+                                               gctx.dispatcher()->is_batching();
+                        diagnostics::note_terminal_prediction_read(mid_batch);
+                        diagnostics::download_site_scope site("terminal_pred");
+                        predictions_raw = dag_state_->dag->router.get_as_cpu(last_name);
+                    }
 
                     // target 3D 而预测 [1,C,H,W] 时 squeeze
                     Tensor loss_pred = predictions_raw;

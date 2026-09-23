@@ -328,25 +328,14 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         HxW = EC / C;
     }
 
-    // 上传 gamma/beta/running_mean/running_var
-    auto upload_vec = [&](const core::aligned_vector<float>& v) -> mylib::result<gpu::GpuTensor> {
-        gpu::GpuTensor gt;
-        if (!ctx.allocate_gpu_tensor(gt, v.size(), input.layout())) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::internal_error, ctx.last_error());
-        }
-        gt.set_host(v, input.layout());
-        if (!ctx.upload_to_gpu(gt)) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::internal_error, ctx.last_error());
-        }
-        return mylib::result<gpu::GpuTensor>::success(std::move(gt));
-    };
-
-    auto gpu_gamma = upload_vec(gamma_.value().values());
-    if (!gpu_gamma.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_gamma.error(), gpu_gamma.message());
-    auto gpu_beta = upload_vec(beta_.value().values());
-    if (!gpu_beta.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_beta.error(), gpu_beta.message());
+    // T-P2：gamma/beta 走版本缓存（version/尺寸未变零重传；此前每步前向无条件
+    // upload_vec(gamma/beta) 是 batch_io_up 的主要热点之一）
+    auto params_r = ensure_params_on_gpu(input.layout());
+    if (!params_r.ok()) {
+        return mylib::result<gpu::GpuTensor>::failure(params_r.error(), params_r.message());
+    }
+    gpu::GpuTensor& gpu_gamma = gpu_gamma_cache_;
+    gpu::GpuTensor& gpu_beta = gpu_beta_cache_;
 
     auto* disp = ctx.dispatcher();
 
@@ -453,8 +442,8 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
                 mylib::error_code::internal_error, "创建 BN output 描述符集失败");
         }
         disp->bind_buffer(0, &gpu_normalized.buffer(), rhi::descriptor_type::storage_buffer);
-        disp->bind_buffer(1, &gpu_gamma.value().buffer(), rhi::descriptor_type::storage_buffer);
-        disp->bind_buffer(2, &gpu_beta.value().buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_gamma.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(2, &gpu_beta.buffer(), rhi::descriptor_type::storage_buffer);
         disp->bind_buffer(3, &out.buffer(), rhi::descriptor_type::storage_buffer);
 
         auto dr2 = disp->dispatch_global(static_cast<uint32_t>(EC), 1, 1);
@@ -488,7 +477,23 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         return mylib::result<gpu::GpuTensor>::success(std::move(out));
     } else {
         // 推理态：单 pass 归一化 y = gamma * (x - running_mean) / sqrt(running_var + eps) + beta
-        // 上传 running_mean / running_var（gamma/beta 已在上方上传）
+        // 上传 running_mean / running_var（gamma/beta 已经 ensure_params_on_gpu 驻留）
+        auto upload_vec = [&](const core::aligned_vector<float>& v) -> mylib::result<gpu::GpuTensor> {
+            gpu::GpuTensor gt;
+            if (!ctx.allocate_gpu_tensor(gt, v.size(), input.layout())) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, ctx.last_error());
+            }
+            gt.set_host(v, input.layout());
+            {
+                diagnostics::upload_site_scope site("bn_running_stats");
+                if (!ctx.upload_to_gpu(gt)) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error, ctx.last_error());
+                }
+            }
+            return mylib::result<gpu::GpuTensor>::success(std::move(gt));
+        };
         auto gpu_rm = upload_vec(running_mean_);
         if (!gpu_rm.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_rm.error(), gpu_rm.message());
         auto gpu_rv = upload_vec(running_var_);
@@ -538,8 +543,8 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         }
         disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
                           rhi::descriptor_type::storage_buffer);
-        disp->bind_buffer(1, &gpu_gamma.value().buffer(), rhi::descriptor_type::storage_buffer);
-        disp->bind_buffer(2, &gpu_beta.value().buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_gamma.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(2, &gpu_beta.buffer(), rhi::descriptor_type::storage_buffer);
         disp->bind_buffer(3, &gpu_rm.value().buffer(), rhi::descriptor_type::storage_buffer);
         disp->bind_buffer(4, &gpu_rv.value().buffer(), rhi::descriptor_type::storage_buffer);
         disp->bind_buffer(5, &out.buffer(), rhi::descriptor_type::storage_buffer);
@@ -582,8 +587,67 @@ mylib::result<gpu::ComputeOutput> BatchNormOperator::forward_device(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
+// ── T-P2：gamma/beta GPU 驻留（仿 conv2d ensure_params_on_gpu）──
+// version/尺寸/布局均未变 → 零重传；optimizer.step 后 gamma/beta version++ → 本步真传一次。
+// warm_prologue_params 在 Prologue（批外）调用 → Compute 段 forward/backward 内 ensure 命中缓存。
+mylib::result<void> BatchNormOperator::ensure_params_on_gpu(LayoutKind layout) {
+    auto& ctx = compute::compute_context::instance();
+    const uint64_t cur_version = gamma_.version() ^ (beta_.version() * 0x9E3779B97F4A7C15ULL);
+
+    if (gpu_params_valid_ && gpu_params_version_ == cur_version &&
+        gpu_gamma_cache_.element_count() == gamma_.value().size() &&
+        gpu_beta_cache_.element_count() == beta_.value().size() &&
+        gpu_gamma_cache_.layout() == layout &&
+        gpu_gamma_cache_.has_gpu_buffer() && gpu_beta_cache_.has_gpu_buffer()) {
+        return mylib::result<void>::success();
+    }
+
+    {
+        diagnostics::upload_site_scope site("bn_params");
+        if (!ctx.allocate_gpu_tensor(gpu_gamma_cache_, gamma_.value().size(), layout)) {
+            gpu_params_valid_ = false;
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        gpu_gamma_cache_.set_host(gamma_.value().values(), layout);
+        if (!ctx.upload_to_gpu(gpu_gamma_cache_)) {
+            gpu_params_valid_ = false;
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        if (!ctx.allocate_gpu_tensor(gpu_beta_cache_, beta_.value().size(), layout)) {
+            gpu_params_valid_ = false;
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+        gpu_beta_cache_.set_host(beta_.value().values(), layout);
+        if (!ctx.upload_to_gpu(gpu_beta_cache_)) {
+            gpu_params_valid_ = false;
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+    }
+
+    const uint64_t reup_bytes =
+        gpu_gamma_cache_.size_bytes() + gpu_beta_cache_.size_bytes();
+    diagnostics::note_weight_reupload(reup_bytes);
+    auto* disp = ctx.dispatcher();
+    if (disp && disp->is_batching()) {
+        diagnostics::note_batch_io("weight_upload", reup_bytes);
+    }
+
+    gpu_params_version_ = cur_version;
+    gpu_params_valid_ = true;
+    return mylib::result<void>::success();
+}
+
+// T-P1A Prologue：批前预热 gamma/beta 驻留（begin_batch 之前调用）
+void BatchNormOperator::warm_prologue_params(LayoutKind layout) {
+    (void)ensure_params_on_gpu(layout);
+}
+
 // GPU 张量反向核（dX 不出 GPU）：dy 已在 GPU，复用前向驻留的 batch 统计/x̂（零重传）；
-// gamma/beta 梯度仍在核内下载并累积到 Parameter
+// T-P1B：gamma/beta 梯度只写 GPU scratch，批尾 flush_param_grads_to_parameters 读回累积
 mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
     const gpu::GpuTensor& grad_output) {
     auto& ctx = compute::compute_context::instance();
@@ -630,11 +694,13 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
     auto upload = [&](gpu::GpuTensor& gt, const core::aligned_vector<float>& v) -> bool {
         if (!ctx.allocate_gpu_tensor(gt, v.size(), LayoutKind::image)) return false;
         gt.set_host(v, LayoutKind::image);
+        diagnostics::upload_site_scope site("bn_bwd_cache");
         return ctx.upload_to_gpu(gt);
     };
     auto upload_tensor = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
         if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image)) return false;
         gt.set_host(t.values(), LayoutKind::image);
+        diagnostics::upload_site_scope site("bn_bwd_cache");
         return ctx.upload_to_gpu(gt);
     };
 
@@ -650,13 +716,13 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "BN backward：缺少 GPU 前向 batch 统计，回退 CPU");
     }
-    // dy 来自入参（已在 GPU，零传输）；gamma 是外部输入，每次反向仍需上传
+    // dy 来自入参（已在 GPU，零传输）；gamma 走版本缓存（version 未变零重传）
     gpu::GpuTensor gpu_dy = grad_output.share_buffer();
-    gpu::GpuTensor gpu_gamma;
-    if (!upload(gpu_gamma, gamma_.value().values())) {
+    if (!ensure_params_on_gpu(LayoutKind::image).ok()) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward GPU 上传失败");
     }
+    gpu::GpuTensor gpu_gamma = gpu_gamma_cache_.share_buffer();
 
     gpu::GpuTensor gpu_x, gpu_mean, gpu_var;
     if (resident_ok) {
@@ -731,18 +797,40 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
             mylib::error_code::internal_error, "backward BN 调度失败: " + dr.error_message);
     }
 
-    // 参数梯度仍在核内下载并累积到 Parameter（dX 不出 GPU 不等于省掉它们）
-    if (!ctx.download_from_gpu(gpu_dgamma) || !ctx.download_from_gpu(gpu_dbeta)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 下载梯度失败");
-    }
-    core::aligned_vector<float> dg_vec(gpu_dgamma.host_data().begin(), gpu_dgamma.host_data().end());
-    core::aligned_vector<float> db_vec(gpu_dbeta.host_data().begin(), gpu_dbeta.host_data().end());
-    gamma_.add_grad_inplace(dg_vec);
-    beta_.add_grad_inplace(db_vec);
+    // T-P1B：参数梯度只写 GPU scratch，批内禁止 download（否则首次下载即 flush 拆批）。
+    // Epilogue 在 end_batch_submit 之后经 flush_param_grads_to_parameters 统一读回累加。
+    gpu_pending_dgamma_ = std::move(gpu_dgamma);
+    gpu_pending_dbeta_ = std::move(gpu_dbeta);
+    has_pending_param_grads_ = true;
 
     // dX 不下载：直接返回 GPU 缓冲
     return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
+}
+
+// T-P1B Epilogue：批尾读回 GPU pending 的 dgamma/dbeta 并累加到 Parameter。
+void BatchNormOperator::flush_param_grads_to_parameters() {
+    if (!has_pending_param_grads_) return;
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) return;
+    if (!ctx.download_from_gpu(gpu_pending_dgamma_) || !ctx.download_from_gpu(gpu_pending_dbeta_)) {
+        print(MES::_war, "<BatchNorm> flush_param_grads: 下载 dgamma/dbeta 失败，本步该层 GPU 梯度丢弃");
+        clear_pending_param_grads();
+        return;
+    }
+    core::aligned_vector<float> dg_vec(gpu_pending_dgamma_.host_data().begin(),
+                                       gpu_pending_dgamma_.host_data().end());
+    core::aligned_vector<float> db_vec(gpu_pending_dbeta_.host_data().begin(),
+                                       gpu_pending_dbeta_.host_data().end());
+    gamma_.add_grad_inplace(dg_vec);
+    beta_.add_grad_inplace(db_vec);
+    clear_pending_param_grads();
+}
+
+// T-P1B：丢弃未 readback 的 pending（GPU 失败回退 CPU 前 / flush 下载失败时）
+void BatchNormOperator::clear_pending_param_grads() {
+    has_pending_param_grads_ = false;
+    gpu_pending_dgamma_ = gpu::GpuTensor();
+    gpu_pending_dbeta_ = gpu::GpuTensor();
 }
 
 // GPU backward（CPU 梯度通道）：上传 dy → 调 GPU 张量反向核 → 下载 dX
@@ -760,9 +848,12 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
     }
     gpu_dy.set_host(grad_output.values(), LayoutKind::image);
     if (grad_output.ndim() > 0) gpu_dy.set_shape(grad_output.shape());
-    if (!ctx.upload_to_gpu(gpu_dy)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "BN backward GPU 上传失败");
+    {
+        diagnostics::upload_site_scope site("bn_bwd_dy");
+        if (!ctx.upload_to_gpu(gpu_dy)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, "BN backward GPU 上传失败");
+        }
     }
 
     auto dx = backward_gpu_tensor(gpu_dy);
@@ -771,6 +862,8 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
     }
     gpu::GpuTensor dl = dx.value().share_buffer();
     if (!ctx.download_from_gpu(dl)) {
+        // T-P1B：dX 下载失败 ⇒ 本层将回退 CPU；丢弃已写入的参数梯度 pending，防双重累加
+        clear_pending_param_grads();
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "BN backward GPU 下载 grad_input 失败");
     }

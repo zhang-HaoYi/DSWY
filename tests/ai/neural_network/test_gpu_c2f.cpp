@@ -297,6 +297,9 @@ static backward_probe run_gpu_backward_probe(const Tensor& in, const Tensor& gra
     auto gdx = gop->backward_gpu_tensor(gpu_grad);
     if (!gdx.ok()) { p.msg = "backward_gpu_tensor 失败: " + gdx.message(); return p; }
     p.bwd_ok = true;
+    // T-P1B：参数梯度改批尾 readback —— 直接调 backward_gpu_tensor 的测试须在检查
+    // Parameter 梯度前手动 flush（生产链由 dag_trainer Epilogue 在 end_batch 后调用）。
+    gop->flush_param_grads_to_parameters();
     p.has_gpu_buffer = gdx.value().has_gpu_buffer();
     if (!p.has_gpu_buffer) { p.msg = "grad_input 未携带 GPU 缓冲"; return p; }
     if (gdx.value().has_shape() && gdx.value().shape().size() == 4) {

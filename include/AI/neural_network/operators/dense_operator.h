@@ -56,6 +56,15 @@ public:
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // T-P1A Prologue：批前预热权重驻留（委托 ensure_params_on_gpu；version 未变零字节）
+    void warm_prologue_params(LayoutKind layout) override;
+
+    // T-P1B Epilogue：批尾下载 pending 的 dW/db 并累加到 Parameter（无 pending 则 no-op）
+    void flush_param_grads_to_parameters() override;
+
+    // T-P1B：丢弃尚未 readback 的 GPU 参数梯度（GPU 失败回退 CPU 前调用）
+    void clear_pending_param_grads() override;
+
     // 回退 CPU backward 前按需取回 CPU 反向缓存 cached_input_（lazy，见 GpuOperator 基类注释）
     bool sync_cpu_backward_cache_from_gpu() override;
 
@@ -91,6 +100,11 @@ private:
     gpu::GpuTensor gpu_bias_cache_;
     uint64_t gpu_params_version_ = 0;   // 缓存对应的权重版本号
     bool gpu_params_valid_ = false;     // 缓存是否有效
+
+    // T-P1B：参数梯度 GPU scratch（批内不 download；Epilogue flush 时统一读回累加）
+    gpu::GpuTensor gpu_pending_dw_;
+    gpu::GpuTensor gpu_pending_db_;
+    bool has_pending_param_grads_ = false;
 };
 
 } // namespace AI::neural_network::operators

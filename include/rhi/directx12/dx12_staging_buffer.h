@@ -543,12 +543,16 @@ namespace directx12 {
             }
         }
 
-        void retire_until(uint64_t submit_seq) override {
+        // 返回本次实际退役（pending→free）的缓冲数（P2-1 描述符缓存「无退役则保留」判据）
+        size_t retire_until(uint64_t submit_seq) override {
+            size_t retired = 0;
             while (!m_pending.empty() && m_pending.front().release_seq <= submit_seq) {
                 dx12_staging_buffer* buf = m_pending.front().buf;
                 m_pending.pop_front();
                 m_free[buf->get_size()].push_back(buf);
+                ++retired;
             }
+            return retired;
         }
 
         uint64_t current_submit_seq() const override { return m_submit_seq; }

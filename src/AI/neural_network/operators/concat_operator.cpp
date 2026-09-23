@@ -12,6 +12,7 @@
 #include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/concat_shader.h"
 #include "mylib/result.hpp"
 
@@ -253,7 +254,18 @@ ConcatOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& input
     //   ① 非全 GPU / 输入超过 8 个 / GPU 上下文不可用；
     //   ② dim_sizes 收集遇到「既无可用 shape 又无法推断维长」的输入（见下方 M3 说明）。
     // 抽成 lambda 而非复制代码块，保证两条进入路径的回退语义**逐字相同**。
+    // T-P3-2：回退记入台账（全 GPU 输入仍落 CPU 时尤其重要 —— 静默 CPU 回退可见化）。
     auto cpu_fallback = [&]() -> mylib::result<gpu::ComputeOutput> {
+        {
+            bool any_gpu = false;
+            for (auto& in : inputs) {
+                if (in.has_gpu()) { any_gpu = true; break; }
+            }
+            diagnostics::note_gpu_fallback(
+                "concat",
+                any_gpu ? "forward_multi_device 含 GPU 输入 → CPU 回退（将触发下载）"
+                        : "forward_multi_device → CPU 回退");
+        }
         std::vector<Tensor> cpu_inputs;
         cpu_inputs.reserve(inputs.size());
         for (auto& in : inputs) {

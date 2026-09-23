@@ -154,6 +154,8 @@ DEBUG_TEST_F(gpu_conv2d_fixture, conv2d_backward_gpu_vs_cpu) {
     DEBUG_EXPECT_TRUE(gop != nullptr);
     auto gpu_dx = gop->run_gpu_backward(grad);
     DEBUG_EXPECT_TRUE(gpu_dx.ok());
+    // T-P1B：参数梯度批尾 readback —— 检查 Parameter 前先 flush（生产由 trainer Epilogue 调）
+    gop->flush_param_grads_to_parameters();
 
     // 对比 grad_input
     DEBUG_EXPECT_EQ(gpu_dx.value().size(), cpu_dx.value().size());

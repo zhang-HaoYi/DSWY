@@ -7,6 +7,7 @@
 #include "AI/neural_network/data/dataset.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/registry/loss_operators.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 
 // 引入算子头文件，确保静态注册表初始化
 #include "AI/neural_network/operators/conv2d_operator.h"
@@ -523,6 +524,50 @@ DEBUG_TEST_F(dag_trainer_fixture, tail_parameterless_op_updates_upstream_params)
               << " last=" << (w_last.empty() ? -1.0f : w_last[0])
               << " | loss front=" << losses.front()
               << " back=" << losses.back() << std::endl;
+}
+
+// ==============================================================================
+// T-P1C 终端下载守卫区分力反例
+// ==============================================================================
+// 判据：
+//   ① 故意把终端读标成批内（mid_batch=true）→ terminal_dl_mid_batch 计数上升；
+//   ② 批外合法终端读（mid_batch=false）→ terminal_dl_ok 上升且 mid 不再增；
+//   ③ download_site_scope 下 note_batch_io("download") → 按 site 分桶可区分。
+// 纯遥测路径，无 GPU 依赖；跑完 reset 恢复全局计数（避免污染其它用例）。
+DEBUG_TEST_F(dag_trainer_fixture, terminal_download_guard_counterexample) {
+    namespace diag = AI::neural_network::diagnostics;
+    diag::reset_gpu_telemetry();
+    // 反例 ①：模拟「批内 get_as_cpu(last_name)」被守卫记账
+    diag::note_terminal_prediction_read(/*mid_batch=*/true);
+    DEBUG_EXPECT_TRUE(diag::gpu_terminal_dl_mid_batch() >= 1);
+    const uint64_t mid_after_bad = diag::gpu_terminal_dl_mid_batch();
+    // 合法路径 ②：批外终端读只增 term_ok，不增 term_mid
+    diag::note_terminal_prediction_read(/*mid_batch=*/false);
+    DEBUG_EXPECT_TRUE(diag::gpu_terminal_dl_ok() >= 1);
+    DEBUG_EXPECT_EQ(diag::gpu_terminal_dl_mid_batch(), mid_after_bad);
+    // 站点分桶 ③：scope 内 download 记到指定 site
+    {
+        diag::download_site_scope site("counterexample");
+        diag::note_batch_io("download", 64);
+    }
+    auto sites = diag::gpu_batch_io_dl_sites();
+    auto it = sites.find("counterexample");
+    DEBUG_EXPECT_TRUE(it != sites.end() && it->second >= 1);
+    std::cout << "[T-P1C] guard counterexample: term_mid=" << mid_after_bad
+              << " term_ok=" << diag::gpu_terminal_dl_ok()
+              << " site[counterexample]=" << (it == sites.end() ? 0 : it->second)
+              << std::endl;
+    // T-P2：upload_site_scope 分桶区分力（scope 内 upload 记到指定 site）
+    {
+        diag::upload_site_scope site("up_counterexample");
+        diag::note_batch_io("upload", 128);
+    }
+    auto up_sites = diag::gpu_batch_io_up_sites();
+    auto up_it = up_sites.find("up_counterexample");
+    DEBUG_EXPECT_TRUE(up_it != up_sites.end() && up_it->second >= 1);
+    std::cout << "[T-P2] upload site counterexample: site[up_counterexample]="
+              << (up_it == up_sites.end() ? 0 : up_it->second) << std::endl;
+    diag::reset_gpu_telemetry();
 }
 
 // ==============================================================================

@@ -189,10 +189,11 @@ namespace rhi {
         // 与显存缓冲池退役联动（由 AI 侧 dispatcher 在 initialize 时 wiring）：
         //   advance  : 每次 GPU 提交完成（单算子 submit_and_wait 或批尾同步）后推进提交序号
         //   retire_all : 单算子同步后退役全部（当前序号全量确认）
-        //   retire_batch: 批尾同步后退役本批（序号-1 及以前，本批释放的缓冲已确认完成）
+        //   retire_batch: 批尾同步后退役本批（序号-1 及以前）；**返回本次实际退役数**
+        //                （0 = 无退役 ⇒ 池未放行复用、句柄未因本次 retire 失效 ⇒ P2-1 可保留描述符缓存）
         void set_pool_linkage(std::function<void()> advance,
                               std::function<void()> retire_all,
-                              std::function<void()> retire_batch) {
+                              std::function<size_t()> retire_batch) {
             on_pool_advance_ = std::move(advance);
             on_pool_retire_all_ = std::move(retire_all);
             on_pool_retire_batch_ = std::move(retire_batch);
@@ -758,11 +759,22 @@ namespace rhi {
             }
 
             // 批尾退役联动：本批释放的缓冲（提交序号-1 及以前）已确认完成，可安全复用
-            if (on_pool_retire_batch_) on_pool_retire_batch_();
-            // 池化缓冲退役后可被复用/销毁（GL 句柄或对象地址变化），描述符集缓存
-            // （key=资源对象指针、绑定旧句柄）必须失效，否则后续 dispatch 命中旧 set
-            // 读到已释放 buffer → 输出全零/垃圾。批内快照保活不回池，批内复用仍安全。
-            descriptor_set_cache_.clear();
+            size_t retired_this_batch = 0;
+            if (on_pool_retire_batch_) retired_this_batch = on_pool_retire_batch_();
+            // 【T-P2 / P2-1】描述符缓存按「本批是否发生池退役」条件失效：
+            //   · 有池联动且 retired==0 ⇒ 池未把任何 pending 放回 free，句柄/对象地址
+            //     未因本次 retire 失效 ⇒ **保留**缓存（避免每批无条件重建 set）。
+            //   · retired>0 ⇒ 与旧安全注释对齐：退役后缓冲可被复用/销毁（GL 句柄或
+            //     对象地址变化），缓存 set 绑定旧句柄会读到已释放 buffer ⇒ **必须清**。
+            //   · 无池联动（回调为空）⇒ 无法证明句柄稳定（非池化缓冲可随调用方析构
+            //     失效）⇒ **保守清空**（与改前无条件 clear 行为一致，不放宽安全性）。
+            // 批内快照保活不回池，批内复用仍安全（见 record_batch_dispatch 注释）。
+            if (!on_pool_retire_batch_ || retired_this_batch > 0) {
+                descriptor_set_cache_.clear();
+                ++desc_cache_clear_count_;
+            } else {
+                ++desc_cache_keep_count_;
+            }
 
             result.success = executed;
             if (!keep_recording) {
@@ -934,10 +946,14 @@ namespace rhi {
         command_queue batch_queue_;                     ///< 批次提交队列（消费线程执行）
         std::unique_ptr<command_buffer> batch_cmd_buffer_;  ///< 批尾执行用的命令缓冲（GL 立即模式 + 批尾同步）
 
-        // 显存缓冲池退役联动回调（AI 侧 wiring）：推进序号 / 全量退役 / 批次退役
+        // 显存缓冲池退役联动回调（AI 侧 wiring）：推进序号 / 全量退役 / 批次退役（返回退役数）
         std::function<void()> on_pool_advance_;
         std::function<void()> on_pool_retire_all_;
-        std::function<void()> on_pool_retire_batch_;
+        std::function<size_t()> on_pool_retire_batch_;
+
+        // 【T-P2/P2-1 观测】批尾描述符缓存 clear/keep 次数（有池联动且无退役时 keep）
+        size_t desc_cache_clear_count_ = 0;
+        size_t desc_cache_keep_count_ = 0;
 
         // 缓存命中时的临时指针（不拥有所有权）
         pipeline_layout* layout_ptr_ = nullptr;
@@ -952,6 +968,10 @@ namespace rhi {
         unsigned long long dispatch_count() const { return dispatch_count_.load(); }
         unsigned long long dispatch_success() const { return dispatch_success_.load(); }
         void reset_dispatch_count() { dispatch_count_.store(0); dispatch_success_.store(0); }
+
+        // 【T-P2/P2-1 观测】批尾描述符缓存 clear / keep 次数
+        size_t descriptor_cache_clear_count() const { return desc_cache_clear_count_; }
+        size_t descriptor_cache_keep_count() const { return desc_cache_keep_count_; }
     };
 
     // 内置计算着色器代码模板

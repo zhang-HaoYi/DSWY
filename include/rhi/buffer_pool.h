@@ -44,7 +44,9 @@ public:
     // 确认 submit_seq 及以前标记的提交均已由 GPU 完成
     // 实现应把对应 pending 缓冲退回空闲表供 acquire 复用；超出驻留上限的
     // 缓冲在此处物理回收（GL: glDeleteBuffers）
-    virtual void retire_until(uint64_t submit_seq) = 0;
+    // 返回本次实际退役（pending→free）的缓冲数：0 = 无退役 ⇒ 句柄/地址未因
+    // 本次调用失效（供 P2-1 描述符缓存「无退役则保留」判据）。
+    virtual size_t retire_until(uint64_t submit_seq) = 0;
 
     // 当前提交序号（每次 GPU 提交完成后由 advance_submit_seq 递增）
     virtual uint64_t current_submit_seq() const = 0;
