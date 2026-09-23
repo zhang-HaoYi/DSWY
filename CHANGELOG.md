@@ -22,6 +22,21 @@
 
 ### 🐛 Fixed
 
+- **D5 已修：DX12 池化反向 gather 化 + 后端门禁开闸（1.14.34 续，2026-09-22）**：
+  - **修法（方向 A）**：`pooling_shader.h` 四个反向着色器（GLSL/HLSL × Max/Avg）由「散射 + CAS 原子加」改写为 **gather 式（每输入一线程、无任何原子）** —— MaxPool 对每个覆盖窗口重扫 first-max（与 CPU `val > max_val` 严格大于、首个命中语义逐位一致，含 ties）后累加 `dy`；AvgPool 累加 `dy/out count`。累加顺序 = 窗口 `(oh, ow)` 字典序，与 CPU `backward()` 双层循环一致。D5 根因（CAS 重试环 `out original` 误判 ⇒ 精确 2×）随原子路径一并移除；已排除项（double-dispatch / raw 视图 / 零初始化）存史于 shader 头注释。
+  - **宿主配套**：`dispatch_global` 由 `bc*oh*ow` 改 **`bc*in_h*in_w`**（按输入元素映射）；`dx` 绑定由 `raw=true` 改**结构化 float 视图**（不再建 raw UAV）；`pooling_gpu_backward_trusted_on_active_backend()` 改**恒真**（保留函数与四处调用点，便于日后若再发现后端缺陷只改一处）。
+  - **测试**：`pooling_backward_refused_on_dx12_hlsl` 改写为 `pooling_backward_numeric_match_on_dx12_hlsl`（门禁拒绝 → 数值对拍）。实测 DX12 SPPF 同型重叠几何 MaxPool `(5,1,2)` **max_diff=0**、AvgPool `(3,3,0)` `max_diff=5.96e-08`；GL 同批无回归。
+  - **回归**：`test_gpu_pooling_backward` **24/24**、`test_gpu_pooling_general` **20/20**、`test_gpu_backward_tensor` **18/18**、`test_gpu_sppf` **4/4**、`test_gpu_c2f` **22/22**、`test_gpu_cpu_benchmark_dx12` **2/2**（benchmark 全程**无**「MaxPool backward 失败…拒绝走 GPU」；GPU 真实 dispatch 21810）。
+  - **文档**：`docs/开发手册/ai/neural_network/06_operators.md` D5 段、`README.md` / `CONTEXT.md` 同步开闸口径。
+
+- **SPPF GPU 反向子链顺序颠倒 + 编排算子漏下发设备 + DX12 TEMP-PROBE 清理（1.14.34 续，2026-09-22）**：
+  - **根因①（真实缺陷）**：`SPPFOperator::backward_gpu_tensor` 的 `cv1_chain`/`cv2_chain` 数组写 `{silu,bn,conv}` 却 `for (k=2;k>=0)` 倒走 ⇒ 实际执行 **conv→bn→silu**（前向序）。CPU `backward()` 为 silu→bn→conv。错误序先对 conv 反向吐出 `[B,4*oc,H,W]`，再进 BN 时 `ds[1]=4*oc ≠ num_features_=oc` ⇒ 报「梯度形状与算子输出形状不匹配」；随后 `run_gpu_backward` 因 SPPF 未 override `gpu_kernel_supported()` 再报「GPU backward 路径不可用」级联回退。修法：两处改为正序 `for (auto& sub : chain)`，与 CPU/C2f（`rbegin/rend`）同语义。
+  - **根因②（设备一致性）**：`forward_device` 只对 `subs_` 做 `push_device`，漏了不在 `subs_` 的 `slice_op_`/`add_op_`（刻意不入 `subs_` 以免污染 `parameters`/`sync`）⇒ 反向累加时 `add_op_->forward_multi_device` 因 `compute_device()!=RHI` 走 CPU 分支返回 CPU 结果（「梯度累加返回 CPU 结果」）。与 C2f 同款补 `push_device(slice_op_); push_device(add_op_)`。
+  - **GPU 常驻约束对齐**：① 设备一致性——算子假设前后与自身设备一致（GPU 的 CPU 回退路径认为自己是 CPU）；② 最小上下载——仅当前算子缺默认所需数据时自行上传/下载，缺 GPU 则自传后向后传 GPU。
+  - **DX12 TEMP-PROBE 清理**：删除 `dx12_descriptor_set.h` InfoQueue 全量转储（把 INFO/WARNING 打成 `|ERR|<TEMP-PROBE-INFOQ>` 的误导源）、`write()` 后设备移除探针、`dx12_context.h` 无条件开调试层（恢复仅 `_DEBUG`）、`dx12_command.h` 探针标签归位；`dx12_staging_buffer.h` buffer `InitialState` 由 `UNORDERED_ACCESS` 改 `COMMON`（D3D12 对 buffer 本就忽略 InitialState、恒 COMMON，改传参消除调试层「Ignoring InitialState」提示；屏障 StateBefore 语义未改）。
+  - **D5 隔离 → ✅ 同日已修（见本文件上方「D5 已修」条）**：非重叠 AvgPool DX12 探针三态——CAS 重试环 **精确 2×**（162/162）、**单次 CAS 正确**、**Load/Store 正确** ⇒ 缺陷定位为 `RWByteAddressBuffer.InterlockedCompareExchange` 的 `out original` 在 fxc/`cs_5_1`+raw UAV 上首次成功误判导致多重试一加；**不是** double-dispatch、**不是** raw 视图、**不是** 零初始化。修法 = 反向核 gather 化去原子 + 门禁恒真。
+  - **回归（tests/ai/neural_network GPU 相关 22 项全绿）**：`test_gpu_sppf` 4/4、`test_gpu_c2f` 22/22、`test_gpu_pooling_backward` 24/24、`test_gpu_backward_tensor` 18/18、`test_gpu_batch_norm` 5/5、`test_gpu_pooling` 4/4、`test_gpu_pooling_general` 20/20、两 benchmark 各 2/2、`test_dag_trainer` 6/6、`test_optimizer` 9/9、`test_gpu_training_e2e` 1/1、`test_gpu_concat_layout` 16/16、`test_gpu_channel_slice` 10/10、`test_gpu_elementwise_add` 10/10、`test_gpu_conv2d` 4/4、`test_gpu_dense` 2/2、`test_gpu_activation` 3/3、`test_gpu_batch_recording` 7/7、`test_gpu_batch_norm_inference` 3/3、`test_gpu_conv2d_gemm` 7/7、`test_gpu_dx12_cbs_silu` 1/1。
+
 - **cls 分母 `na` → `target_scores_sum` 试改（已回退，验证零框）**：
   - 仅改分类分母为官方 `max(Σsoft,1)` 后单图 **无任何预测框**（tss≈1 时 cls 梯度相对 `÷na` 放大约 8400×，正负样本同时被强压）
   - **已回退 `÷na`**；box/DFL/TAA/DFL 旁路全程未动

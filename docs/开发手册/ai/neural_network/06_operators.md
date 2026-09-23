@@ -755,7 +755,7 @@ static MyCustomRegistrar registrar;
 | **`_channel_slice`**（内部原语，1.14.24） | ✅ `channel_slice_shader.h`（整缓冲覆盖，区间外写 0） | ✅（无独立 backward 核：反向的拆/回填全在 GPU 上经 `copy_into_gpu` **部分写**，`k_channel_slice_into_*`，区间外保留目标原值） | `channel_slice_shader.h` |
 | **`_elementwise_add`**（内部原语，1.14.24） | ✅ `elementwise_add_shader.h`（`out = a + b`，非有限值置 0） | ✅ 反向复用同一加法核（静态助手 `add_gpu` 做梯度累加；`backward_multi` 把 grad_output 复制两份） | `elementwise_add_shader.h` |
 | **融合算子 CBS**（推理态，964de7b） | `cbs_shader.h`（BN 权重预合成 + Conv+SiLU 单 pass） | CPU/子链反向 | `cbs_shader.h` |
-| **SPPF**（YOLOv8 复合算子） | ❌ **实际恒静默回退 CPU（1.14.17 记录的「整链 GPU 驻留前向」实为死代码）**：其内部 MaxPool 按 `(kernel_size, 1, kernel_size/2)` 构造（`sppf_operator.cpp:156/160/164`），而 `MaxPoolOperator::gpu_kernel_supported()` 仅认 `(2,2,0)`（`pooling_operator.cpp:540-542`）⇒ 委托链必失败 | ❌ 无 GPU 张量反向实现 ⇒ 每轮回退（可见化日志实证，见下） | - |
+| **SPPF**（YOLOv8 复合算子） | ✅ **GPU 驻留（P4 起转活；2026-09-22 链序/设备下发已修）** | ✅ **`backward_gpu_tensor` 已有**（`sppf_operator.cpp:473`，链序 silu→bn→conv）；**DX12 D5 门禁已开**（gather 核，2026-09-22） | 子算子链 | GL ✅ / DX12 ✅ |
 
 ### 接入方式
 
@@ -803,7 +803,11 @@ static MyCustomRegistrar registrar;
 …（续 累计=4、8、16 …）
 ```
 
-即：**SPPF 在 30 轮训练中每轮静默回落 CPU**，此前零告警——这正是本节要消除的盲区（其前向恒回退的原因见上「已 GPU 化算子」表）。
+即：**SPPF 在 30 轮训练中每轮静默回落 CPU**，此前零告警——这正是本节要消除的盲区。
+
+> **〔2026-09-22 更正〕** 上例「算子无 GPU 张量反向实现」为过时文案——`SPPFOperator` **已有** `backward_gpu_tensor`（`sppf_operator.cpp:473`）。链序修复前真实首因是 **cv1/cv2 子链倒走导致 BN「梯度形状与算子输出形状不匹配」**；链序修复后 **GL** 上该路径应可走通。
+>
+> **〔2026-09-22 · D5 已修 / 门禁开闸〕** 上一段「**DX12 因 D5 后端门禁预期仍打…拒绝走 GPU**」**已被同日修复推翻**：反向核已改为 **gather 式（每输入一线程、无原子）**，见 `pooling_shader.h` 四个 `k_*_backward_*` 的「D5 修复 / 方向 A」注释；`pooling_gpu_backward_trusted_on_active_backend()` 改**恒真**。D5 根因（CAS 重试环 `out original` 误判 ⇒ 精确 2×）随原子路径移除；DX12 SPPF 同型重叠几何 MaxPool `(5,1,2)` 实测 **max_diff=0**，`test_gpu_cpu_benchmark_dx12` 全程**无**「拒绝走 GPU」回退。历史取证结论（已排除 double-dispatch / raw 视图 / 零初始化）存史于 shader 头注释，**勿再当作现役缺陷**。
 
 ### 对拍验证
 

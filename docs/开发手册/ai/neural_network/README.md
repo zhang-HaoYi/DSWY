@@ -211,7 +211,7 @@ neural_network/
 | ConvBnSiLU（融合） | ✅（推理态） | 委托子链 | ✅ | ✅ |
 | C2f（YOLOv8 复合，1.14.24） | ✅（GPU 驻留，全链子算子委托） | ✅（`backward_gpu_tensor`，梯度不出 GPU） | ✅ | ✅ |
 | `_channel_slice` / `_elementwise_add`（内部原语，1.14.24） | ✅ | ✅（反向复用前向核：`copy_into_gpu` 部分写 / `add_gpu` 梯度累加） | ✅ | ✅ |
-| SPPF（YOLOv8 复合） | ❌ **恒静默回退 CPU**（内部 MaxPool 按 `(kernel_size,1,kernel_size/2)` 构造，不满足 GPU 核条件 `(2,2,0)`；1.14.17 记录的「整链 GPU 驻留前向」实为死代码） | ❌（无 GPU 张量反向实现） | 子算子链 | 子算子链 |
+| SPPF（YOLOv8 复合） | ✅（GPU 驻留，全链子算子委托；P4 起转活） | ✅（`backward_gpu_tensor`；链序 2026-09-22 修为 silu→bn→conv；**D5 门禁已开，gather 核 DX12 可用**） | 子算子链 | GL ✅ / DX12 ✅ |
 | Upsample | ❌ | ❌ | - | - |
 | Concat | ❌ | ❌ | - | - |
 

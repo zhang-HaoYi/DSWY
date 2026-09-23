@@ -11,6 +11,12 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
+### D5 已修：DX12 池化反向 gather 化 + 门禁开闸（2026-09-22）
+
+- **修法**：`pooling_shader.h` 四个反向着色器改 **gather 式（每输入一线程、无原子）**，first-max 与 CPU 逐位一致；`dispatch` 改 `bc*in_h*in_w`、`dx` 改结构化视图
+- **门禁**：`pooling_gpu_backward_trusted_on_active_backend()` 改**恒真**（函数保留，便于日后若再关只改一处）
+- **验收**：`test_gpu_pooling_backward` 24/24（DX12 重叠 MaxPool max_diff=0）、`pooling_general` 20/20、`backward_tensor` 18/18、`sppf` 4/4、`c2f` 22/22、`benchmark_dx12` 2/2（**无**「拒绝走 GPU」回退）
+
 ### YOLOv8 单图 87% 废框：中心门控 + min_iou + 长跑压负（2026-09-22）
 
 - **TAA 中心门控**：预测框中心也必须落在 GT 内才可当正样本（`948a3e7d`）；可选 `min_iou`（默认 0 关闭，`c9ac8072`）
@@ -818,7 +824,9 @@ ctest -C Debug --test-dir build --output-on-failure
 
 ## 最近更新
 
-**最新版本**: 1.14.32 (2026-09-17)
+**最新版本**: 1.14.34 (2026-09-22)
+
+**2026-09-22（neural_network 修复 SPPF GPU 反向链序 + 设备下发 + DX12 TEMP-PROBE 清理）**：① **SPPF `backward_gpu_tensor` 子链顺序写反**——`cv1_chain`/`cv2_chain` 数组 `{silu,bn,conv}` 却 `k=2..0` 倒走 ⇒ 实际 conv→bn→silu，BN 收到 `4*oc` 通道梯度报「形状不匹配」，再级联 `run_gpu_backward`「GPU backward 路径不可用」；改为正序遍历与 CPU/C2f 一致。② **`forward_device` 漏 `push_device(slice_op_/add_op_)`**——两编排原语不在 `subs_`，设备未下发则反向累加 `forward_multi_device` 静默走 CPU（「梯度累加返回 CPU 结果」）；与 C2f 同款补齐。约束对齐：设备一致性（算子假设前后与自身设备一致）+ 最小上下载（仅缺默认数据时自传）。③ **DX12 TEMP-PROBE 清理**——删 InfoQueue 全量 `|ERR|` 转储（「Ignoring InitialState」误报源）、恢复调试层仅 `_DEBUG`、buffer `InitialState` 改 `COMMON`。④ ~~**D5 隔离收窄（未修）**~~ → **同日已修（gather 化 + 门禁开闸）**，见本页「D5 已修」节。GPU 相关 **22 项测试全绿**；D5 修复后六项验收再全绿。详见 CHANGELOG `[Unreleased]`。
 
 **2026-09-17（neural_network 关闭 Concat GPU 前向的两扇「一致性」门）**：`ConcatOperator::forward_multi_device` 的宿主侧只按各输入 `shape[dim_]` 收集 `dim_sizes`，而 GPU 核定位源元素用的 `prefix`/`suffix`/输出尺寸**一律取自 `inputs[0]`** ⇒ ① **非拼接维度不一致**（in0 `[1,4,6,6]`（`suffix=36`）+ in1 `[1,4,5,5]`（100 元素，下标 `0..99`）⇒ 核内对 in1 取到 `src` 最大 `(0*4+3)*36+35 = 143` ⇒ **越界读 44 个 float**）；② **形状×元素数不一致**（in1 声明 `[1,4,6,6]`（`prod=144`）而缓冲只有 100 元素 ⇒ 同形越界，且因 `has_shape()` 的形状分支 `continue` 而**绕过**唯一能发现 `total % (prefix*suffix) != 0` 的元素数反推分支）。两者都**返回 success、输出仍在 GPU**，而 CPU 前向在同形下会以「输入形状在非拼接维度上不一致」响亮拒绝。修法：在 `dim_sizes` 收集循环内补守卫（形状来源统一为 `gpu.shape()` → 否则 `cpu.shape()`；rank / 非拼接维 / `prod != element_count()` 一律 `return cpu_fallback()`，与「非全 GPU」共用**唯一**出口，`cpu_fallback`/shader/push constant 一行未改）。实测 `test_gpu_concat_layout` **16/16**（14 → 15 → 16；修复前红 `ok=1 took_shader=1`、修复后绿 `ok=0 took_shader=0`，两次独立反例实验各**恰好 1 条红** + 逐字节还原）、`test_gpu_c2f` **22/22**（`dag_fanout` `1.49012e-08`）、两 benchmark 各 2/2；**未移动任何数值基线**（首轮 `22.8506`；末轮 CPU `14.4215` / GL `14.7069` / DX12 `15.2509`；dispatch `20910`）。⚠️ 本项属 **guard-only（防护性）**：**未找到** shape↔count 不一致的生产者（`set_shape()` 35 处调用点逻辑自洽），**不得**写成已证缺陷；`prod == 0` 的安全性依据是**读界论证**（核内可读下标上界恒为 `prod(shp)-1`）。残留：`cpu_fallback` 本体对 shape↔count 不一致**是盲的**（无 cpu 镜像时补 0 ⇒ 返回「形状自洽的零填充 success」）等，详见 CHANGELOG `[1.14.32]`。
 

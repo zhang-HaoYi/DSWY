@@ -400,13 +400,18 @@ mylib::result<gpu::ComputeOutput> SPPFOperator::forward_device(
     cached_x3_ = Tensor();
     gpu_forward_valid_ = false;
 
-    // 设备一致性 + 最少传输：将目标设备下发给子算子（后层自管理传输）
+    // 设备一致性 + 最少传输：将目标设备下发给子算子（后层自管理传输）。
+    // slice_op_/add_op_ 不在 subs_（避免污染 parameters/sync），但反向累加会调
+    // add_op_->forward_multi_device —— 漏下发则 compute_device()!=RHI ⇒ 静默走 CPU
+    // 分支返回 CPU 结果（「梯度累加返回 CPU 结果」）。与 C2f 同款处置。
     auto push_device = [this](OperatorBase* sub) {
         if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub)) {
             gop->set_compute_device(compute_device());
         }
     };
     for (auto& sub : subs_) push_device(sub.get());
+    push_device(slice_op_.get());
+    push_device(add_op_.get());
 
     // ── cv1: conv → bn → silu → x0（GPU 驻留）──
     auto r0 = cv1_conv_->forward_device(in);
@@ -499,11 +504,14 @@ mylib::result<gpu::GpuTensor> SPPFOperator::backward_gpu_tensor(
     }
 
     // 1. cv2 逆序 backward → grad_cat [B, 4*oc, H, W]
+    // 前向 cv2 = conv → bn → silu ⇒ 反向必须 silu → bn → conv（与 CPU `backward()` 同序）。
+    // 旧码数组写 {silu,bn,conv} 却 k=2..0 倒走 ⇒ 实际 conv→bn→silu 误序，BN 收到 4*oc
+    // 通道梯度触发「梯度形状与算子输出形状不匹配」。
     gpu::GpuTensor g = grad_output.share_buffer();
     {
         std::shared_ptr<OperatorBase> cv2_chain[] = {cv2_silu_, cv2_bn_, cv2_conv_};
-        for (int k = 2; k >= 0; --k) {
-            auto* gop = dynamic_cast<gpu::GpuOperator*>(cv2_chain[k].get());
+        for (auto& sub : cv2_chain) {
+            auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get());
             if (!gop) return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::unavailable, "SPPF GPU 反向: cv2 子算子不支持 GPU");
             auto r = gop->backward_gpu_tensor(g);
@@ -559,11 +567,12 @@ mylib::result<gpu::GpuTensor> SPPFOperator::backward_gpu_tensor(
     }
 
     // 4. cv1 逆序 backward → grad_input [B, in_channels, H, W]
+    // 同 cv2：前向 cv1 = conv → bn → silu ⇒ 反向 silu → bn → conv。
     gpu::GpuTensor gc = grad_x[0].share_buffer();
     {
         std::shared_ptr<OperatorBase> cv1_chain[] = {cv1_silu_, cv1_bn_, cv1_conv_};
-        for (int k = 2; k >= 0; --k) {
-            auto* gop = dynamic_cast<gpu::GpuOperator*>(cv1_chain[k].get());
+        for (auto& sub : cv1_chain) {
+            auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get());
             if (!gop) return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::unavailable, "SPPF GPU 反向: cv1 子算子不支持 GPU");
             auto r = gop->backward_gpu_tensor(gc);

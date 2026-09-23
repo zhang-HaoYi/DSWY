@@ -37,9 +37,15 @@ namespace directx12 {
 
             // L2-A：命令列表类型参数化（DIRECT/COMPUTE/COPY）。COPY 列表仅承载
             // copy/barrier 命令（上传/读回路径）；图形与计算列表走 DIRECT/COMPUTE。
-            HRESULT hr = device->CreateCommandList(0, m_list_type, 
-                                                   allocator, nullptr, 
+            HRESULT hr = device->CreateCommandList(0, m_list_type,
+                                                   allocator, nullptr,
                                                    IID_PPV_ARGS(&m_command_list));
+            if (FAILED(hr) && device) {
+                HRESULT rsn = device->GetDeviceRemovedReason();
+                print(MES::_err, "<DX12_Command_Buffer> CreateCommandList hr=0x" +
+                      std::to_string(static_cast<unsigned long long>(hr)) +
+                      " removed_reason=0x" + std::to_string(static_cast<unsigned long long>(rsn)));
+            }
             dx12_utils::check_hresult(hr, "创建命令列表");
 
             m_command_list->Close();

@@ -4,9 +4,9 @@
 // - 提供 MaxPool / AvgPool 的 GPU 前向快路径
 //   - k_pooling_2x2_glsl：仅 kernel=2x2、stride=2 场景
 //   - k_pooling_general_glsl：支持任意 kernel_size x kernel_size，任意 stride / padding
-// - 提供 MaxPool / AvgPool 的 GPU 反向快路径
-//   - k_maxpool_backward_glsl：将 grad_input 散射到最大值位置
-//   - k_avgpool_backward_glsl：将 grad_output 均匀分配到 kernel 窗口
+// - 提供 MaxPool / AvgPool 的 GPU 反向快路径（**gather 式，无原子**）
+//   - k_maxpool_backward_*：每输入一线程，若为覆盖窗口的 first-max 则累加 dy
+//   - k_avgpool_backward_*：每输入一线程，sum += dy[out]/count[out]，无 CAS
 // - 输入 SSBO x[] 按 [B,C,H,W] 展平
 // - 输出 SSBO y[] 尺寸 [B,C,OH,OW]
 // - 独立成文件，不写入弃用文件 rhi/compute_shader.h（见 GPU spec 1.5）
@@ -33,7 +33,9 @@
 //   [6] = out_h       输出单图高 OH
 //   [7] = out_w       输出单图宽 OW
 //
-// 线程映射：每输出元素一个全局 ID（gl_GlobalInvocationID.x = 输出展平索引）
+// 线程映射：
+//   前向：每**输出**元素一个全局 ID（gl_GlobalInvocationID.x = 输出展平索引）
+//   反向（gather）：每**输入**元素一个全局 ID（索引 = bc*in_h*in_w，写 dx[total]）
 
 #pragma once
 
@@ -213,19 +215,22 @@ void main() {
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// MaxPool Backward: 将 grad_output 散射到最大值位置
+// MaxPool Backward (gather 式): 每输入一线程，判断是否为覆盖窗口的 first-max
 // ═══════════════════════════════════════════════════════════════════════════
-// 对每个输出位置 (oh, ow, ic)：
-//   1. 读取 forward_output 中该位置的值（即前向时的最大值）
-//   2. 在 kernel 窗口内找到输入中等于该最大值的位置
-//   3. 将 grad_output 通过 CAS 原子浮点加法累加到 grad_input 对应位置
+// 【D5 修复 / 方向 A】原实现为**散射 + CAS 原子加**（每输出一线程找 first-match 后
+// AtomicAddFloat）；DX12 上 CAS 重试环 `out original` 误判导致精确 2×（D5）。
+// 改为 gather：每输入一线程，遍历所有覆盖它的输出窗口；若本输入是该窗口的
+// **first-max**（与 CPU `val > max_val` 严格大于、首个命中语义逐位一致，含 ties），
+// 则累加 dy[out]。**无任何原子**，累加顺序 = 窗口 (oh, ow) 字典序，与 CPU
+// backward 的 (oh, ow) 双层循环一致 ⇒ 可逐位对齐（浮点结合律无关）。
 //
-// binding: [0]=grad_output, [1]=input(原始输入), [2]=forward_output(前向输出),
-//          [3]=grad_input(uint 视图，需调用方预置为零)
+// binding: [0]=grad_output, [1]=input(原始输入), [2]=forward_output(前向输出，保持
+//          与宿主绑定布局兼容；核内 first-max 由 x 扫描得出，不依赖 y),
+//          [3]=grad_input(float，**每线程独写**，无需预置零)
 // push_constants: [0]=in_h, [1]=in_w, [2]=B*C, [3]=kernel_size,
 //                 [4]=stride, [5]=padding, [6]=out_h, [7]=out_w
 //
-// 线程映射：每输出元素一个线程（gl_GlobalInvocationID.x = 输出展平索引）
+// 线程映射：每**输入**元素一个线程（gl_GlobalInvocationID.x = 输入展平索引）
 inline const char* k_maxpool_backward_glsl = R"(
 #version 430
 layout(local_size_x = 256) in;
@@ -233,34 +238,7 @@ layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer GradOutput  { float dy[]; };
 layout(std430, binding = 1) buffer Input       { float x[]; };
 layout(std430, binding = 2) buffer FwdOutput   { float y[]; };
-layout(std430, binding = 3) buffer GradInput   { uint dxu[]; };
-
-// ── 浮点原子加法（核心 atomicCompSwap CAS 循环，GLSL 4.2+，无需任何扩展）──
-// 为什么不用 `atomicAdd(dx[idx], float)`：该形式需要 GL_EXT_shader_atomic_float 或
-// GL_NV_shader_atomic_float，而**本机实测**（AMD Radeon 610M / GL 4.6 Core，经
-// `glew_manager::is_extension_supported` 在已初始化的上下文上探测）三个浮点原子扩展均不可用
-// ⇒ 本核**不依赖任何浮点原子扩展**（该结论只适用于本机实测环境，不是「`atomicAdd(float)`
-// 普遍不可用」——支持该扩展的驱动上它可用）；更隐蔽的是 `#extension` 声明本身不报错、
-// 却在 `atomicAdd` 处报 "no matching overloaded function found" ⇒ 「写了扩展名」不等于
-// 「该驱动提供 float 重载」。
-// 与 HLSL 侧 AtomicAddFloat 的关系（**P3-R 精确化**，原写「语义现已同构」过宽）：
-//   · 已同构的三点：同一线程映射、同一 dispatch 组数、同一 push_constants 语义；
-//   · CAS 助手层面：**P3 时并不等价** —— HLSL 曾写成三参
-//     `InterlockedCompareExchange(addr, new_bits, old_bits)`，而该 API 只有四参形式（返回 void）
-//     ⇒ 实参序与 GLSL 相反且编译不过；**P3-R 起已改为四参
-//     `(dest, compare=旧值, value=新值, out original)`，与本文助手的
-//     `atomicCompSwap(mem, compare, data)` 语义一致，至此**源码语义**层面亦等价**
-//     （依据：两侧参数序逐位对齐 + DX12 真机用例已从「编译失败」推进到「编译通过、进入数值对拍」；
-//      ⚠️ 但**数值仍不对** —— 新登记 D5，见下方 DX12 段，勿据此认为 DX12 池化反向可用）。
-// dx 缓冲按 uint 视图声明：std430 下 uint 与 float 的数组步长都是 4 字节，布局完全一致。
-void AtomicAddFloat(uint idx, float val) {
-    uint assumed = dxu[idx];
-    uint prev;
-    do {
-        prev = assumed;
-        assumed = atomicCompSwap(dxu[idx], prev, floatBitsToUint(uintBitsToFloat(prev) + val));
-    } while (assumed != prev);
-}
+layout(std430, binding = 3) buffer GradInput   { float dx[]; };
 
 // 【约束】uniform必须命名为push_constant_1_N，全部为int类型（旧框架约束）
 uniform int push_constant_1_0;  // in_h：输入单图高 H
@@ -274,79 +252,96 @@ uniform int push_constant_1_7;  // out_w：输出单图宽 OW
 
 void main() {
     uint total = gl_GlobalInvocationID.x;
-    int h  = push_constant_1_0;  // 输入高
-    int w  = push_constant_1_1;  // 输入宽
-    int oc = push_constant_1_2;  // B*C
-    int ks = push_constant_1_3;  // kernel_size
-    int st = push_constant_1_4;  // stride
-    int pd = push_constant_1_5;  // padding
-    int oh_out = push_constant_1_6;  // 输出高
-    int ow_out = push_constant_1_7;  // 输出宽
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int ks = push_constant_1_3;
+    int st = push_constant_1_4;
+    int pd = push_constant_1_5;
+    int oh_out = push_constant_1_6;
+    int ow_out = push_constant_1_7;
 
-    if (total >= uint(oc * oh_out * ow_out)) return;
+    if (total >= uint(oc * h * w)) return;
 
-    // 输出展平索引 → (外层 ic, 行 oh, 列 ow)
-    int ow = int(total) % ow_out;
-    int t  = int(total) / ow_out;
-    int oh = t % oh_out;
-    int ic = t / oh_out;
+    // 输入展平索引 → (外层 ic, 行 in_row, 列 in_col)
+    int in_col = int(total) % w;
+    int t  = int(total) / w;
+    int in_row = t % h;
+    int ic = t / h;
 
-    uint ch_base_in  = uint(ic) * uint(h * w);       // 输入通道基址
-    uint ch_base_out = uint(ic) * uint(oh_out * ow_out);  // 输出通道基址
+    uint ch_base_in  = uint(ic) * uint(h * w);
+    uint ch_base_out = uint(ic) * uint(oh_out * ow_out);
 
-    uint out_idx = ch_base_out + uint(oh) * uint(ow_out) + uint(ow);
+    // 覆盖窗口范围（与 CPU 语义一致）：
+    //   窗口覆盖 in_row ⇔ oh*st - pd <= in_row < oh*st - pd + ks
+    //   ⇒ oh ∈ [floor((in_row+pd-ks)/st)+1, floor((in_row+pd)/st)]，再夹到 [0, oh_out)
+    int oh_lo = 0;
+    if (in_row + pd >= ks) {
+        oh_lo = (in_row + pd - ks) / st + 1;
+    }
+    int oh_hi = (in_row + pd) / st;
+    if (oh_hi > oh_out - 1) oh_hi = oh_out - 1;
 
-    float grad_val = dy[out_idx];
-    float max_val  = y[out_idx];  // 前向输出 = 该窗口的最大值
+    int ow_lo = 0;
+    if (in_col + pd >= ks) {
+        ow_lo = (in_col + pd - ks) / st + 1;
+    }
+    int ow_hi = (in_col + pd) / st;
+    if (ow_hi > ow_out - 1) ow_hi = ow_out - 1;
 
-    // 在 kernel 窗口内查找输入中与 max_val 相等的位置
-    for (int kh = 0; kh < ks; kh++) {
-        int in_row = oh * st - pd + kh;
-        if (in_row < 0 || in_row >= h) continue;
-        for (int kw = 0; kw < ks; kw++) {
-            int in_col = ow * st - pd + kw;
-            if (in_col < 0 || in_col >= w) continue;
-            uint in_idx = ch_base_in + uint(in_row) * uint(w) + uint(in_col);
-            if (x[in_idx] == max_val) {
-                AtomicAddFloat(in_idx, grad_val);
-                return;  // 散射到第一个匹配位置后退出
+    float sum = 0.0;
+    for (int oh = oh_lo; oh <= oh_hi; oh++) {
+        if (oh < 0) continue;
+        for (int ow = ow_lo; ow <= ow_hi; ow++) {
+            if (ow < 0) continue;
+            // 与 CPU forward 相同的 first-max 扫描（严格 >，首个命中；含 ties）
+            float max_val = -3.4028235e+38;
+            bool found = false;
+            int best_r = -1;
+            int best_c = -1;
+            for (int kh = 0; kh < ks; kh++) {
+                int r = oh * st - pd + kh;
+                if (r < 0 || r >= h) continue;
+                for (int kw = 0; kw < ks; kw++) {
+                    int c = ow * st - pd + kw;
+                    if (c < 0 || c >= w) continue;
+                    float val = x[ch_base_in + uint(r) * uint(w) + uint(c)];
+                    if (val > max_val) {
+                        max_val = val;
+                        found = true;
+                        best_r = r;
+                        best_c = c;
+                    }
+                }
             }
+            if (!found) continue;   // 零有效元素窗口：CPU 不写 argmax（SIZE_MAX）
+            if (best_r != in_row || best_c != in_col) continue;  // 非 first-max
+            uint out_idx = ch_base_out + uint(oh) * uint(ow_out) + uint(ow);
+            sum += dy[out_idx];
         }
     }
+    dx[total] = sum;
 }
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// AvgPool Backward: 将 grad_output 均匀分配到 kernel 窗口
+// AvgPool Backward (gather 式): 每输入一线程，sum += dy[out]/count[out]
 // ═══════════════════════════════════════════════════════════════════════════
-// 对每个输出位置 (oh, ow, ic)：
-//   1. 统计 kernel 窗口内有效（不越界）输入位置个数 count
-//   2. 将 grad_output / count 通过 CAS 原子浮点加法累加到每个有效输入位置
+// 【D5 修复 / 方向 A】原实现为散射 + CAS 原子加；改为 gather：每输入一线程，
+// 遍历所有覆盖它的输出窗口，累加 dy[out]/count[out]（count = 窗口有效元素数）。
+// **无任何原子**；累加顺序 = 窗口 (oh, ow) 字典序，与 CPU backward 的双层循环一致。
 //
-// binding: [0]=grad_output, [1]=grad_input(uint 视图，需调用方预置为零)
+// binding: [0]=grad_output, [1]=grad_input(float，**每线程独写**，无需预置零)
 // push_constants: [0]=in_h, [1]=in_w, [2]=B*C, [3]=kernel_size,
 //                 [4]=stride, [5]=padding, [6]=out_h, [7]=out_w
 //
-// 线程映射：每输出元素一个线程（gl_GlobalInvocationID.x = 输出展平索引）
+// 线程映射：每**输入**元素一个线程（gl_GlobalInvocationID.x = 输入展平索引）
 inline const char* k_avgpool_backward_glsl = R"(
 #version 430
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) buffer GradOutput  { float dy[]; };
-layout(std430, binding = 1) buffer GradInput   { uint dxu[]; };
-
-// ── 浮点原子加法（CAS 循环；理由与 k_maxpool_backward_glsl 中的同名助手完全一致）──
-// 本机实测不提供任何浮点原子扩展 ⇒ 只能走核心 atomicCompSwap
-//（该结论**限定于本机实测环境**，非普遍结论）；与 HLSL 侧 AtomicAddFloat 的关系见
-// `k_maxpool_backward_glsl` 上方「P3-R 精确化」段：三点同构 + **P3-R 起助手层面亦等价**。
-void AtomicAddFloat(uint idx, float val) {
-    uint assumed = dxu[idx];
-    uint prev;
-    do {
-        prev = assumed;
-        assumed = atomicCompSwap(dxu[idx], prev, floatBitsToUint(uintBitsToFloat(prev) + val));
-    } while (assumed != prev);
-}
+layout(std430, binding = 1) buffer GradInput   { float dx[]; };
 
 // 【约束】uniform必须命名为push_constant_1_N，全部为int类型（旧框架约束）
 uniform int push_constant_1_0;  // in_h：输入单图高 H
@@ -360,98 +355,77 @@ uniform int push_constant_1_7;  // out_w：输出单图宽 OW
 
 void main() {
     uint total = gl_GlobalInvocationID.x;
-    int h  = push_constant_1_0;  // 输入高
-    int w  = push_constant_1_1;  // 输入宽
-    int oc = push_constant_1_2;  // B*C
-    int ks = push_constant_1_3;  // kernel_size
-    int st = push_constant_1_4;  // stride
-    int pd = push_constant_1_5;  // padding
-    int oh_out = push_constant_1_6;  // 输出高
-    int ow_out = push_constant_1_7;  // 输出宽
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int ks = push_constant_1_3;
+    int st = push_constant_1_4;
+    int pd = push_constant_1_5;
+    int oh_out = push_constant_1_6;
+    int ow_out = push_constant_1_7;
 
-    if (total >= uint(oc * oh_out * ow_out)) return;
+    if (total >= uint(oc * h * w)) return;
 
-    // 输出展平索引 → (外层 ic, 行 oh, 列 ow)
-    int ow = int(total) % ow_out;
-    int t  = int(total) / ow_out;
-    int oh = t % oh_out;
-    int ic = t / oh_out;
+    int in_col = int(total) % w;
+    int t  = int(total) / w;
+    int in_row = t % h;
+    int ic = t / h;
 
     uint ch_base = uint(ic) * uint(h * w);
-    uint out_idx = uint(ic) * uint(oh_out * ow_out) + uint(oh) * uint(ow_out) + uint(ow);
 
-    float grad_val = dy[out_idx];
+    // 覆盖窗口范围（同 MaxPool gather）
+    int oh_lo = 0;
+    if (in_row + pd >= ks) {
+        oh_lo = (in_row + pd - ks) / st + 1;
+    }
+    int oh_hi = (in_row + pd) / st;
+    if (oh_hi > oh_out - 1) oh_hi = oh_out - 1;
 
-    // 第一遍：统计 kernel 窗口内有效位置个数
-    int count = 0;
-    for (int kh = 0; kh < ks; kh++) {
-        int in_row = oh * st - pd + kh;
-        if (in_row < 0 || in_row >= h) continue;
-        for (int kw = 0; kw < ks; kw++) {
-            int in_col = ow * st - pd + kw;
-            if (in_col < 0 || in_col >= w) continue;
-            count++;
+    int ow_lo = 0;
+    if (in_col + pd >= ks) {
+        ow_lo = (in_col + pd - ks) / st + 1;
+    }
+    int ow_hi = (in_col + pd) / st;
+    if (ow_hi > ow_out - 1) ow_hi = ow_out - 1;
+
+    float sum = 0.0;
+    for (int oh = oh_lo; oh <= oh_hi; oh++) {
+        if (oh < 0) continue;
+        for (int ow = ow_lo; ow <= ow_hi; ow++) {
+            if (ow < 0) continue;
+            // 与 CPU 相同：统计窗口有效元素个数
+            int count = 0;
+            for (int kh = 0; kh < ks; kh++) {
+                int r = oh * st - pd + kh;
+                if (r < 0 || r >= h) continue;
+                for (int kw = 0; kw < ks; kw++) {
+                    int c = ow * st - pd + kw;
+                    if (c < 0 || c >= w) continue;
+                    count++;
+                }
+            }
+            if (count == 0) continue;
+            uint out_idx = uint(ic) * uint(oh_out * ow_out) + uint(oh) * uint(ow_out) + uint(ow);
+            sum += dy[out_idx] / float(count);
         }
     }
-
-    if (count == 0) return;
-
-    // 第二遍：将 grad_output / count 均匀分配到每个有效位置
-    float share = grad_val / float(count);
-    for (int kh = 0; kh < ks; kh++) {
-        int in_row = oh * st - pd + kh;
-        if (in_row < 0 || in_row >= h) continue;
-        for (int kw = 0; kw < ks; kw++) {
-            int in_col = ow * st - pd + kw;
-            if (in_col < 0 || in_col >= w) continue;
-            AtomicAddFloat(ch_base + uint(in_row) * uint(w) + uint(in_col), share);
-        }
-    }
+    dx[total] = sum;
 }
 )";
 
+
 // ═══════════════════════════════════════════════════════════════════════════
-// DX12 原子浮点加法：CAS 循环 + InterlockedCompareExchange
-// HLSL 不支持 atomicAdd(float)，通过整型视图的 InterlockedCompareExchange 实现
+// DX12 / D5 取证存史（反向核已改为 gather，本节仅保留历史结论）
 // ═══════════════════════════════════════════════════════════════════════════
-// （此辅助函数内联于每个需要原子浮点加法的 HLSL shader 中）
-// 注：GLSL 侧自 P3 起同样改用 CAS 循环（核心 `atomicCompSwap`）——原 `atomicAdd(float)` +
-// `#extension GL_EXT_shader_atomic_float` 在本机实测驱动编译失败；`#extension` 声明不报错、
-// 只在 `atomicAdd` 处报重载缺失（`glew_manager::is_extension_supported` 三个浮点原子扩展均为 no）。
-// ⚠️ **P3-R 精确化（旧表述「两侧语义现已同构」过宽，分两步收窄）**：
-//   ① P3 时只有**线程映射 / dispatch 组数 / push_constants** 三点同构；**CAS 助手层面不等价** ——
-//      HLSL 写的是三参 `InterlockedCompareExchange(addr, new_bits, old_bits)`，该 API **只有四参形式**
-//      （`dest, compare_value, value, out original_value`，返回 void）⇒ `error X3013: no matching
-//      3 parameter intrinsic method`（任何编译器/驱动上都不成立，与「装的是 DXC 还是 D3DCompile」无关）。
-//   ② P3-R 起两个助手均改为四参 `(dest, compare=旧值, value=新值, out 原值)`，参数序与 GLSL
-//      `atomicCompSwap(mem, compare, data)` 逐位对齐 ⇒ **助手层面（源码语义）至此等价**。
-//   ③ **但 DX12 侧的运行结果仍不可用（P3-R 新登记 D5，本轮未修）**：真机 RTX 5060 上**编译通过但数值错** ——
-//      字节寻址 `idx*4` 时 DX12 用例 `max_diff = 0.993`(MaxPool) / `0.110778`(AvgPool)；
-//      改成元素寻址 `idx` 时 1.98 / 0.796（更差）。载重证据 = `gpu_maxabs` **恰为 2 倍**
-//      （`1.986 = 2 × 0.993`、`0.221556 = 2 × 0.110778`）+ AvgPool 反向 `324/324` 元素**全非零差异**
-//      且 `first_mismatch = 0`；**不是**「`n_gpu == 2 × n_cpu` 占满 `144/144`」这类**带 epsilon 的
-//      非互斥分类桶**计数（`0 ≈ 2×0` 会把 108 个零元素计入「2×」桶，且 GL **通过态**行也打印同一个 `108`）。
-//      **【P3 勘误轮 2026-09-18 · Important-2】根因 = 未定**（取证轮的受控探针把原推断**削去/打断**）：
-//      已**排除/削弱** ① 值路径损坏（**同一 UAV 视图**下 `Load/Store` 往返**正确**）、
-//      ② 重复派发 / 线程体重复执行（每线程恰一次 `InterlockedAdd`，回读得 `asfloat(1)`）；
-//      **未判别** CAS intrinsic 在本仓 **UAV 描述符**下的行为。
-//      ⚠️ **不得**再写「raw/字节地址视图 × 结构化描述符不匹配**就是**根因」—— `D3DCompile`/`cs_5_1` 下
-//      typed `RWStructuredBuffer<*>` 家族**没有** `InterlockedCompareExchange`（离线实测
-//      `X3088: ... does not have method`）**仍是候选之一**，且本仓 DX12 的 `storage_buffer` UAV 一律按
-//      **结构化**创建（`dx12_descriptor_set.h:379-381`：`NumElements = size/4`、
-//      `StructureByteStride = sizeof(float)`）；但「把 `StructureByteStride` 改成 0」的隔离实验改的是
-//      **全局**描述符创建 ⇒ 让**所有**结构化核同时失效（GL/DX12 全线红）、**无法干净归因**。
-//      ⚠️ 也**不得**把缺陷写成「**专属 `InterlockedCompareExchange` 用法**」—— 源码 CAS 循环逐行复核为
-//      **教科书式正确**、指不出任何错误写法 ⇒ 只能表述为「**缺陷定位于 CAS 原子路径**」。
-//      **【P3 勘误轮 2026-09-18 · Important-1】原句「修复方向在 RHI 侧（给该缓冲提供
-//      `StructureByteStride == 0` 的 raw UAV 视图），**不在 shader 文本内**」已被证伪**：取证轮做了受控的
-//      **shader-only** 变更（CAS 循环 → 普通 `Load/Store` 读改写，**RHI 一行未改**）⇒ 同一几何下 DX12
-//      两条用例 `max_diff = 0 / 7.45e-09`、`20 tests ran / 20 PASSED`。⇒ shader 文本内**存在**能给出正确
-//      数值的写法；**但**该证据取自**零写竞争**几何（`stride == kernel`：`36 线程 × 1 元/线程 = 36` 与
-//      `36 × 9 = 324` 两个用例都是**每个输入只被写一次**）⇒ **不能**据此认为一般重叠窗口也适用；
-//      RHI 侧的 raw 描述符是**充分但非必要条件**；一般重叠窗口下是否存在**正确且原子**的 shader 写法
-//      **尚未验证**。
-//      ⇒ **不得**把本节的四参修正读成「DX12 池化反向已可用」。
+// 【D5 已修（本轮）】原散射核依赖 HLSL InterlockedCompareExchange CAS 循环实现
+// 浮点原子加；真机 RTX 5060 + fxc/cs_5_1 + raw UAV 上「CAS 重试环 → 精确 2×」
+//（单次 CAS / Load-Store 均正确）⇒ 根因收窄为 out original 首次成功误判。
+// **修法 = 方向 A：gather 化反向核、彻底去掉原子**（见本文件上方四个
+// k_*_backward_* 的「D5 修复 / 方向 A」注释）；门禁 pooling_gpu_backward_trusted_on_active_backend
+// 已改恒真。
+// 历史取证（存史，勿再当作现役缺陷）：曾登记「缺陷定位于 CAS 原子路径」——
+// 已排除 double-dispatch / raw 视图描述符 / 零初始化；「修复方向在 RHI 侧」曾被
+// shader-only Load/Store 变更证伪。以上结论仅解释**为何**改 gather，不代表现役问题。
 
 // 2x2 池化前向 HLSL（DX12 原生）
 // binding: u0=输入 x, u1=输出 y
@@ -590,10 +564,11 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// MaxPool Backward HLSL（DX12 原生，CAS 循环原子浮点加法）
-// binding: u0=grad_output, u1=input(原始输入), u2=forward_output(前向输出),
-//          u3=grad_input（**raw/字节地址视图**：`RWByteAddressBuffer`，
-//             需调用方预置为零；⚠️ 见本节末尾 D5 —— 本仓 DX12 描述符约定与该视图不兼容）
+// MaxPool Backward HLSL（DX12 原生，**gather 式、无原子**）
+// 【D5 修复 / 方向 A】与 GLSL 侧 `k_maxpool_backward_glsl` 同构：每输入一线程、
+// first-max 扫描与 CPU `val > max_val` 逐位一致、无 CAS / 无 InterlockedCompareExchange。
+// binding: u0=grad_output, u1=input(原始输入), u2=forward_output(保持宿主绑定布局兼容),
+//          u3=grad_input（RWStructuredBuffer<float>，每线程独写，无需预置零、**非 raw 视图**）
 // push_constants: [0]=in_h,[1]=in_w,[2]=B*C,[3]=kernel_size,
 //                 [4]=stride,[5]=padding,[6]=out_h,[7]=out_w
 // ═══════════════════════════════════════════════════════════════════════════
@@ -601,7 +576,7 @@ inline const char* k_maxpool_backward_hlsl = R"(
 RWStructuredBuffer<float> dybuf : register(u0);
 RWStructuredBuffer<float> xbuf  : register(u1);
 RWStructuredBuffer<float> ybuf  : register(u2);
-RWByteAddressBuffer       dx_raw: register(u3);
+RWStructuredBuffer<float> dxbuf : register(u3);
 
 cbuffer MaxPoolBackwardParams : register(b0) {
     int push_constant_1_0;  // in_h
@@ -614,31 +589,6 @@ cbuffer MaxPoolBackwardParams : register(b0) {
     int push_constant_1_7;  // out_w
 }
 
-// CAS 循环：语义与 GLSL `k_maxpool_backward_glsl` 的 `AtomicAddFloat`（`atomicCompSwap`）对齐 ——
-// compare = **预期旧值**、value = **新值**、out = 交换前的旧值；成功（orig == 预期）即退出，
-// 否则用返回的旧值刷新重试。
-// 【P3-R / C 修复】原写法 `orig = dx_raw.InterlockedCompareExchange(addr, new_bits, old_bits)`
-// 有三重错：① 该 API **没有**三参返回式重载（`error X3013: no matching 3 parameter intrinsic
-// method`，任何编译器/驱动上都不成立，与装的是 DXC 还是本仓实际使用的 `D3DCompile`/`cs_5_1` 无关）；
-// ② 即便存在，实参序 `(dest, compare, value)` 也被写成了 `(addr, new, old)`，与 GLSL **相反**；
-// ③ 唯一的候选重载是四参形式 `RWByteAddressBuffer<uint>.InterlockedCompareExchange(uint, uint,
-// uint, out uint original)` ⇒ 必须用 `out` 回传原值。
-void AtomicAddFloat(uint idx, float val) {
-    uint addr = idx * 4u;                  // raw 视图按**字节**寻址（见 D5：该单位与描述符约定冲突）
-    uint old_bits = dx_raw.Load(addr);
-    uint new_bits;
-    uint orig;
-    [allow_uav_condition]
-    do {
-        // asuint 而非 asint：与 GLSL 的 `floatBitsToUint` 是同一次位重解释（asint 需再经
-        // int→uint 转换才到位，同宽等价但语义绕）。`old_bits` 与 GLSL 一样只接一次 Load。
-        new_bits = asuint(asfloat(old_bits) + val);
-        dx_raw.InterlockedCompareExchange(addr, old_bits, new_bits, orig);
-        if (orig == old_bits) return;
-        old_bits = orig;
-    } while (true);
-}
-
 [numthreads(256, 1, 1)]
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint total = DTid.x;
@@ -651,45 +601,75 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     int oh_out = push_constant_1_6;
     int ow_out = push_constant_1_7;
 
-    if (total >= uint(oc * oh_out * ow_out)) return;
+    if (total >= uint(oc * h * w)) return;
 
-    int ow = int(total) % ow_out;
-    int t  = int(total) / ow_out;
-    int oh = t % oh_out;
-    int ic = t / oh_out;
+    int in_col = int(total) % w;
+    int t  = int(total) / w;
+    int in_row = t % h;
+    int ic = t / h;
 
     uint ch_base_in  = uint(ic) * uint(h * w);
     uint ch_base_out = uint(ic) * uint(oh_out * ow_out);
-    uint out_idx = ch_base_out + uint(oh) * uint(ow_out) + uint(ow);
 
-    float grad_val = dybuf[out_idx];
-    float max_val  = ybuf[out_idx];
+    int oh_lo = 0;
+    if (in_row + pd >= ks) {
+        oh_lo = (in_row + pd - ks) / st + 1;
+    }
+    int oh_hi = (in_row + pd) / st;
+    if (oh_hi > oh_out - 1) oh_hi = oh_out - 1;
 
-    for (int kh = 0; kh < ks; kh++) {
-        int in_row = oh * st - pd + kh;
-        if (in_row < 0 || in_row >= h) continue;
-        for (int kw = 0; kw < ks; kw++) {
-            int in_col = ow * st - pd + kw;
-            if (in_col < 0 || in_col >= w) continue;
-            uint in_idx = ch_base_in + uint(in_row) * uint(w) + uint(in_col);
-            if (xbuf[in_idx] == max_val) {
-                AtomicAddFloat(in_idx, grad_val);
-                return;
+    int ow_lo = 0;
+    if (in_col + pd >= ks) {
+        ow_lo = (in_col + pd - ks) / st + 1;
+    }
+    int ow_hi = (in_col + pd) / st;
+    if (ow_hi > ow_out - 1) ow_hi = ow_out - 1;
+
+    float sum = 0.0;
+    for (int oh = oh_lo; oh <= oh_hi; oh++) {
+        if (oh < 0) continue;
+        for (int ow = ow_lo; ow <= ow_hi; ow++) {
+            if (ow < 0) continue;
+            float max_val = -3.4028235e+38;
+            bool found = false;
+            int best_r = -1;
+            int best_c = -1;
+            for (int kh = 0; kh < ks; kh++) {
+                int r = oh * st - pd + kh;
+                if (r < 0 || r >= h) continue;
+                for (int kw = 0; kw < ks; kw++) {
+                    int c = ow * st - pd + kw;
+                    if (c < 0 || c >= w) continue;
+                    float val = xbuf[ch_base_in + uint(r) * uint(w) + uint(c)];
+                    if (val > max_val) {
+                        max_val = val;
+                        found = true;
+                        best_r = r;
+                        best_c = c;
+                    }
+                }
             }
+            if (!found) continue;
+            if (best_r != in_row || best_c != in_col) continue;
+            uint out_idx = ch_base_out + uint(oh) * uint(ow_out) + uint(ow);
+            sum += dybuf[out_idx];
         }
     }
+    dxbuf[total] = sum;
 }
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// AvgPool Backward HLSL（DX12 原生，CAS 循环原子浮点加法）
-// binding: u0=grad_output, u1=grad_input（**raw/字节地址视图** `RWByteAddressBuffer`，需调用方预置为零）
+// AvgPool Backward HLSL（DX12 原生，**gather 式、无原子**）
+// 【D5 修复 / 方向 A】与 GLSL 侧 `k_avgpool_backward_glsl` 同构：每输入一线程、
+// sum += dy/count、无 CAS / 无 InterlockedCompareExchange / 非 raw 视图。
+// binding: u0=grad_output, u1=grad_input（RWStructuredBuffer<float>，每线程独写）
 // push_constants: [0]=in_h,[1]=in_w,[2]=B*C,[3]=kernel_size,
 //                 [4]=stride,[5]=padding,[6]=out_h,[7]=out_w
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_avgpool_backward_hlsl = R"(
-RWStructuredBuffer<float> dybuf  : register(u0);
-RWByteAddressBuffer       dx_raw : register(u1);
+RWStructuredBuffer<float> dybuf : register(u0);
+RWStructuredBuffer<float> dxbuf : register(u1);
 
 cbuffer AvgPoolBackwardParams : register(b0) {
     int push_constant_1_0;  // in_h
@@ -702,21 +682,6 @@ cbuffer AvgPoolBackwardParams : register(b0) {
     int push_constant_1_7;  // out_w
 }
 
-// 与 `k_maxpool_backward_hlsl` 的助手逐位一致 —— 四参 CAS 的理由/参数序/寻址单位见该处说明。
-void AtomicAddFloat(uint idx, float val) {
-    uint addr = idx * 4u;
-    uint old_bits = dx_raw.Load(addr);
-    uint new_bits;
-    uint orig;
-    [allow_uav_condition]
-    do {
-        new_bits = asuint(asfloat(old_bits) + val);
-        dx_raw.InterlockedCompareExchange(addr, old_bits, new_bits, orig);
-        if (orig == old_bits) return;
-        old_bits = orig;
-    } while (true);
-}
-
 [numthreads(256, 1, 1)]
 void main(uint3 DTid : SV_DispatchThreadID) {
     uint total = DTid.x;
@@ -729,42 +694,52 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     int oh_out = push_constant_1_6;
     int ow_out = push_constant_1_7;
 
-    if (total >= uint(oc * oh_out * ow_out)) return;
+    if (total >= uint(oc * h * w)) return;
 
-    int ow = int(total) % ow_out;
-    int t  = int(total) / ow_out;
-    int oh = t % oh_out;
-    int ic = t / oh_out;
+    int in_col = int(total) % w;
+    int t  = int(total) / w;
+    int in_row = t % h;
+    int ic = t / h;
 
     uint ch_base = uint(ic) * uint(h * w);
-    uint out_idx = uint(ic) * uint(oh_out * ow_out) + uint(oh) * uint(ow_out) + uint(ow);
 
-    float grad_val = dybuf[out_idx];
+    int oh_lo = 0;
+    if (in_row + pd >= ks) {
+        oh_lo = (in_row + pd - ks) / st + 1;
+    }
+    int oh_hi = (in_row + pd) / st;
+    if (oh_hi > oh_out - 1) oh_hi = oh_out - 1;
 
-    int count = 0;
-    for (int kh = 0; kh < ks; kh++) {
-        int in_row = oh * st - pd + kh;
-        if (in_row < 0 || in_row >= h) continue;
-        for (int kw = 0; kw < ks; kw++) {
-            int in_col = ow * st - pd + kw;
-            if (in_col < 0 || in_col >= w) continue;
-            count++;
+    int ow_lo = 0;
+    if (in_col + pd >= ks) {
+        ow_lo = (in_col + pd - ks) / st + 1;
+    }
+    int ow_hi = (in_col + pd) / st;
+    if (ow_hi > ow_out - 1) ow_hi = ow_out - 1;
+
+    float sum = 0.0;
+    for (int oh = oh_lo; oh <= oh_hi; oh++) {
+        if (oh < 0) continue;
+        for (int ow = ow_lo; ow <= ow_hi; ow++) {
+            if (ow < 0) continue;
+            int count = 0;
+            for (int kh = 0; kh < ks; kh++) {
+                int r = oh * st - pd + kh;
+                if (r < 0 || r >= h) continue;
+                for (int kw = 0; kw < ks; kw++) {
+                    int c = ow * st - pd + kw;
+                    if (c < 0 || c >= w) continue;
+                    count++;
+                }
+            }
+            if (count == 0) continue;
+            uint out_idx = uint(ic) * uint(oh_out * ow_out) + uint(oh) * uint(ow_out) + uint(ow);
+            sum += dybuf[out_idx] / float(count);
         }
     }
-
-    if (count == 0) return;
-
-    float share = grad_val / float(count);
-    for (int kh = 0; kh < ks; kh++) {
-        int in_row = oh * st - pd + kh;
-        if (in_row < 0 || in_row >= h) continue;
-        for (int kw = 0; kw < ks; kw++) {
-            int in_col = ow * st - pd + kw;
-            if (in_col < 0 || in_col >= w) continue;
-            AtomicAddFloat(ch_base + uint(in_row) * uint(w) + uint(in_col), share);
-        }
-    }
+    dxbuf[total] = sum;
 }
 )";
+
 
 } // namespace AI::neural_network::gpu::shaders

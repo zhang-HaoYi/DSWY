@@ -67,6 +67,11 @@ namespace rhi {
             std::unique_ptr<sampler>*,
             std::nullptr_t
         > resource;
+
+        // DX12: 创建 D3D12_BUFFER_UAV_FLAG_RAW 视图（供 RWByteAddressBuffer 按字节寻址的
+        // 着色器使用，StructureByteStride=0、NumElements=字节数）；GL 后端忽略该标志
+        //（SSBO 天然按字节寻址）。默认 false ⇒ 现有 RWStructuredBuffer<float> 调用点不受影响。
+        bool raw = false;
     };
 
     struct descriptor_copy {

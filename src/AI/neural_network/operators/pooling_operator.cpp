@@ -315,10 +315,11 @@ mylib::result<Tensor> maxpool_backward_gpu_impl(
                       rhi::descriptor_type::storage_buffer);
     disp->bind_buffer(2, &const_cast<std::shared_ptr<rhi::buffer>&>(forward_output_cache.buffer()),
                       rhi::descriptor_type::storage_buffer);
+    // binding 3 = dx：gather 核按元素 float 写入（每线程独写）⇒ 结构化视图、非 raw
     disp->bind_buffer(3, &grad_input.buffer(), rhi::descriptor_type::storage_buffer);
 
-    size_t spatial_out = out_h * out_w;
-    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * spatial_out), 1, 1);
+    // gather 线程映射：每**输入**元素一线程（非 bc*oh*ow）
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * in_h * in_w), 1, 1);
     if (!dr.success) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "MaxPool backward GPU 调度失败");
@@ -392,10 +393,11 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
     disp->set_shader(cfg);
     disp->create_and_bind_descriptor_set(bindings);
     disp->bind_buffer(0, &gpu_grad_out.buffer(), rhi::descriptor_type::storage_buffer);
+    // binding 1 = dx：gather 核按元素 float 写入（每线程独写）⇒ 结构化视图、非 raw
     disp->bind_buffer(1, &grad_input.buffer(), rhi::descriptor_type::storage_buffer);
 
-    size_t spatial_out = out_h * out_w;
-    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * spatial_out), 1, 1);
+    // gather 线程映射：每**输入**元素一线程（非 bc*oh*ow）
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * in_h * in_w), 1, 1);
     if (!dr.success) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "AvgPool backward GPU 调度失败");
@@ -535,42 +537,32 @@ mylib::result<void> check_avgpool_backward_residency(
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// DX12 池化反向后端门禁（P4 修复轮 / I-2）
+// DX12 池化反向后端门禁（P4 修复轮 / I-2 → D5 修复后改恒真）
 //
-// ── 实测（本机 RTX 5060 Laptop，DX12；GL 侧同批对照全绿）──
-// 13 组几何 × 两条通道（新通道 `backward_gpu_tensor` / 旧通道 `run_gpu_backward`）×
-// 两个算子（Max / Avg），**全部**与 CPU 参考不符，且与几何无关：
-//   · Max k=2/s=2/p=0（**无写竞争**，每个输入只属于一个窗口）：max|cpu dX|=9.91，
-//     max|gpu dX|=**19.82 = 2×**；k=3/s=3/p=0 与 k=5/s=5/p=0 同为**精确 2×**；
-//   · Avg 全部组合同为**精确 2×**（k=2/s=2/p=0：2.4775 → 4.955；k=5/s=5/p=0：0.194 → 0.388）；
-//   · 重叠窗口（s<k）组合除倍化外还有额外交互（Max k=3/s=1/p=1：47.07 → 56.13）。
-// ⇒ 没有任何「实测安全的几何」可用作分档依据（**这推翻了本项任务的前提**：
-//   D5 的暴露面不是「非 2x2 才错」，而是「DX12 上所有池化反向都错」，且 AvgPool 同样在内、
-//   2x2 这条在 A3 之前就已可达 ⇒ 门禁只能按**后端**施加，不能按 (k,s,p) 枚举）。
-// ⇒ GL 侧同批 13 组全部与 CPU 一致（最大偏差 1.53e-05，且落在「CAS 累加顺序」预期量级）
-//   ⇒ 门禁**不加到 GL**。
+// ── 历史（P4/I-2，存史）──
+// 曾实测 13 组几何 × 两条通道 × Max/Avg 在 DX12 上全部与 CPU 不符（9 组精确 2×、
+// 重叠窗口另有额外交互），根因隔离为散射核 CAS 重试环 `out original` 误判（D5）
+// ⇒ 门禁曾按后端 `backend() != directx12` 挡反向，交由调用方回退 CPU。
 //
-// ── 只挡反向，绝不挡前向 ──
-// 本门禁只在四个**反向**入口求值；`gpu_kernel_supported()`（前向门禁，P4/A3 已放宽为恒真）
-// **一行未动** ⇒ SPPF 生产链所需的「非 2x2 MaxPool 前向」仍走 GPU（`test_gpu_sppf` 4/4、
-// `test_gpu_pooling_general` 的 Max 前向用例 `has_gpu=1` 是这条约束的判据）。
-// 缺陷本体（DX12 CAS 原子路径）**不在本轮修复范围**（P3 已证「shader-only 改写」的证据只来自
-// 零写竞争几何，不可推广）⇒ 门禁的定位是「不发生静默错值」，不是「修好 DX12」。
+// ── 现状（D5 修复 / 方向 A）──
+// 反向核已改为 **gather 式（每输入一线程、无原子）**，见
+// `include/AI/neural_network/gpu/shaders/pooling_shader.h` 四个 `k_*_backward_*`
+// 的「D5 修复 / 方向 A」注释：first-max 扫描与 CPU `val > max_val` 逐位一致，
+// 累加顺序 = 窗口 (oh, ow) 字典序 ⇒ DX12/GL 双后端共用同一套核、与 CPU 对拍。
+// 门禁改**恒真**（保留函数名与四处调用点，便于日后若再发现后端缺陷时只改本函数）。
+// 前向门禁 `gpu_kernel_supported()` 仍恒真，一行未动。
 // ══════════════════════════════════════════════════════════════════════════════
 bool pooling_gpu_backward_trusted_on_active_backend() {
-    return compute::compute_context::instance().backend() != rhi::backend_type::directx12;
+    // D5 已修：gather 化反向核去原子（pooling_shader.h）⇒ DX12 数值与 CPU 对拍通过
+    // ⇒ 门禁恒真，双后端均允许走 GPU 反向。
+    return true;
 }
 
 // 门禁失败时的统一措辞（四处反向入口共用，避免消息漂移）
-// ⚠️〔P4 收尾轮〕措辞修正：原文「实测**全几何** 2× 偏差」与 I-2 实测表不符 —— 13 组几何里
-// **只有 9 组是精确 2×**（Max `(2,2,0)`×2 / `(3,3,0)` / `(5,5,0)` + Avg 全部 5 组），
-// 4 组重叠窗口（`s<k`）并非 2×（Max `(3,1,1)` 47.07→56.13 = 1.1925×、`(5,1,2)` 121.67→131.15
-// = 1.0779×、`(3,1,3)` 70.68→79.32 = 1.1222×、`(5,2,1)` 31.05→35.62 = 1.1472×）。
-// 「13 组全部与 CPU 不符」才是可被该表**逐行**支撑的表述。**只改措辞**：本串仍是
-// `unavailable` 拒绝消息、仍由四个反向入口输出，触发条件未动。
+// ⚠️ 当前门禁恒真 ⇒ 本串**不会**被触发；保留仅为日后若再关闭门禁时消息同源。
 inline const char* k_pooling_backward_backend_gate_msg =
-    "池化 GPU 反向在 DX12 上数值不可信（D5：CAS 原子路径，实测 13 组几何全部与 CPU 不符："
-    "9 组为精确 2×、重叠窗口另有额外交互），拒绝走 GPU";
+    "池化 GPU 反向在当前后端上被门禁关闭（历史 D5：散射核 CAS 路径；gather 修复后已开闸），"
+    "拒绝走 GPU";
 
 } // namespace
 
@@ -1115,9 +1107,11 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
                       rhi::descriptor_type::storage_buffer);
     disp->bind_buffer(1, &gpu_input_cache_.buffer(), rhi::descriptor_type::storage_buffer);
     disp->bind_buffer(2, &gpu_output_cache_.buffer(), rhi::descriptor_type::storage_buffer);
+    // binding 3 = dx：gather 核按元素 float 写入（每线程独写）⇒ 结构化视图、非 raw
     disp->bind_buffer(3, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
 
-    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * oh * ow), 1, 1);
+    // gather 线程映射：每**输入**元素一线程（非 bc*oh*ow）
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * in_h * in_w), 1, 1);
     if (!dr.success) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error,
@@ -1551,9 +1545,11 @@ mylib::result<gpu::GpuTensor> AvgPoolOperator::backward_gpu_tensor(
     // 绑定顺序与 avgpool_backward_gpu_impl 完全一致：dy=0, dx=1
     disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
                       rhi::descriptor_type::storage_buffer);
+    // binding 1 = dx：gather 核按元素 float 写入（每线程独写）⇒ 结构化视图、非 raw
     disp->bind_buffer(1, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
 
-    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * oh * ow), 1, 1);
+    // gather 线程映射：每**输入**元素一线程（非 bc*oh*ow）
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(bc * in_h * in_w), 1, 1);
     if (!dr.success) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error,

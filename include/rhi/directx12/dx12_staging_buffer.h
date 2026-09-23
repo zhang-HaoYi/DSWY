@@ -348,9 +348,11 @@ namespace directx12 {
             gpu_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             gpu_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
+            // D3D12：buffer 实际恒以 COMMON 创建，InitialState 对 buffer 被忽略；
+            // 传 COMMON 与真实状态一致，消除调试层「Ignoring InitialState … UNORDERED_ACCESS」提示。
             HRESULT hr = m_device->CreateCommittedResource(
                 &default_heap, D3D12_HEAP_FLAG_NONE,
-                &gpu_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                &gpu_desc, D3D12_RESOURCE_STATE_COMMON,
                 nullptr, IID_PPV_ARGS(&m_gpu_buffer)
             );
             dx12_utils::check_hresult(hr, "创建GPU缓冲区");

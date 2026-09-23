@@ -98,6 +98,7 @@ namespace directx12 {
                 data.type = write.type;
                 data.binding = write.binding;
                 data.array_element = write.array_element;
+                data.raw = write.raw;
 
                 if (std::holds_alternative<std::unique_ptr<buffer>*>(write.resource)) {
                     auto* buf_ptr = std::get<std::unique_ptr<buffer>*>(write.resource);
@@ -372,14 +373,26 @@ namespace directx12 {
                             }
                             
                             if (gpu_resource && gpu_address) {
-                                // RWStructuredBuffer<float> 匹配的 UAV 描述符
                                 D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
-                                uav_desc.Format = DXGI_FORMAT_UNKNOWN;
                                 uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
                                 uav_desc.Buffer.FirstElement = 0;
-                                uav_desc.Buffer.NumElements = static_cast<UINT>(buffer_size / 4);
-                                uav_desc.Buffer.StructureByteStride = sizeof(float);
-                                uav_desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+                                if (data.raw) {
+                                    // RWByteAddressBuffer：raw 视图按字节寻址 ——
+                                    // StructureByteStride 必须为 0；D3D12_BUFFER_UAV_FLAG_RAW
+                                    // 要求 Format=R32_TYPELESS（用 UNKNOWN 驱动直接移除设备）；
+                                    // 该格式下 NumElements 按 4 字节单元计（调试层实测：
+                                    // 2048 字节缓冲 ⇒ 上限 512，不是 2048 字节本身）
+                                    uav_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                                    uav_desc.Buffer.NumElements = static_cast<UINT>(buffer_size / 4);
+                                    uav_desc.Buffer.StructureByteStride = 0;
+                                    uav_desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                                } else {
+                                    // RWStructuredBuffer<float> 匹配的 UAV 描述符
+                                    uav_desc.Format = DXGI_FORMAT_UNKNOWN;
+                                    uav_desc.Buffer.NumElements = static_cast<UINT>(buffer_size / 4);
+                                    uav_desc.Buffer.StructureByteStride = sizeof(float);
+                                    uav_desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+                                }
 
                                 D3D12_CPU_DESCRIPTOR_HANDLE handle = m_cbv_srv_uav_heap->GetCPUDescriptorHandleForHeapStart();
                                 handle.ptr += cbv_srv_uav_index * m_cbv_srv_uav_increment;
@@ -389,7 +402,8 @@ namespace directx12 {
                                 storage_buf_created++;
                                 print(MES::_log, "<DX12_DS> UAV创建成功: binding=" +
                                       std::to_string(binding) + " index=" + std::to_string(cbv_srv_uav_index - 1) +
-                                      " NumElements=" + std::to_string(uav_desc.Buffer.NumElements));
+                                      " NumElements=" + std::to_string(uav_desc.Buffer.NumElements) +
+                                      (data.raw ? " (raw)" : ""));
                             } else {
                                 storage_buf_skipped++;
                                 print(MES::_err, "<DX12_DS> UAV跳过! binding=" +
@@ -465,8 +479,9 @@ namespace directx12 {
             }
         }
 
-        // 绑定资源指纹：对全部绑定（binding、类型、资源指针）做滚动哈希，
+        // 绑定资源指纹：对全部绑定（binding、类型、资源指针、raw 标志）做滚动哈希，
         // 用于判断本次 write 的资源集合与上次 update 是否一致
+        //（raw 必须参与：同资源不同 raw ⇒ UAV 视图类型不同，跳过重建会留下陈旧视图）
         uint64_t compute_binding_fingerprint() const {
             uint64_t h = 0;
             for (const auto& [binding, d] : m_bindings) {
@@ -480,6 +495,7 @@ namespace directx12 {
                 h = h * 1315423911ull
                   + (static_cast<uint64_t>(binding) << 8)
                   + static_cast<uint64_t>(d.type)
+                  + (d.raw ? 0x9E3779B97F4A7C15ull : 0)
                   + (reinterpret_cast<uint64_t>(res_ptr) >> 4);
             }
             return h;
@@ -518,6 +534,8 @@ namespace directx12 {
             dx12_texture* texture = nullptr;
             dx12_texture_view* texture_view = nullptr;
             dx12_sampler* sampler = nullptr;
+            // 来自 descriptor_write::raw：storage_buffer 建 raw UAV（RWByteAddressBuffer）
+            bool raw = false;
         };
 
         ID3D12Device* m_device;

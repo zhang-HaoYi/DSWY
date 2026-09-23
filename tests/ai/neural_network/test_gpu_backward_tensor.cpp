@@ -852,6 +852,9 @@ DEBUG_TEST_F(gpu_backward_tensor_fixture, avgpool_backward_gpu_tensor_vs_cpu) {
 //     「**打印态 1 条 / 用例级 2 条 + 退出码 `0xC0000409`**」。
 //     ⇒ 该 3 参形式在 fxc/D3DCompile 上也同样不存在（措辞即其风格：**规范级推断 + 本机实测**）。
 //  ② **但数值仍然不对（新登记 D5，本轮未修）**，故这两条用例**再次撤除**：
+//     〔**2026-09-22 补正**：D5 **已修** —— 反向核改 gather 式去原子、门禁恒真，见
+//      `pooling_shader.h` 「D5 修复 / 方向 A」与 `pooling_backward_numeric_match_on_dx12_hlsl`；
+//      下列数值与「撤除」结论均为**历史存史**，不再是现役缺陷。〕
 //     · `[MaxPool(DX12)] maxpool grad_input max_diff=0.993`（阈值 1e-3）
 //     · `[AvgPool(DX12)] avgpool grad_input max_diff=0.110778`（同用例的 CPU 回退通道仍为 `0`
 //       ⇒ 错在 GPU 核，不在测试/几何）

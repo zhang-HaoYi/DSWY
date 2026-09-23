@@ -309,8 +309,10 @@ namespace rhi {
         }
 
         // 绑定缓冲区到指定绑定点（unique_ptr 版本，独占所有权）
+        // raw=true：DX12 建 raw UAV（RWByteAddressBuffer 字节寻址）；GL 忽略
         void bind_buffer(uint32_t binding, std::unique_ptr<buffer>* buffer,
-                        descriptor_type type = descriptor_type::storage_buffer) {
+                        descriptor_type type = descriptor_type::storage_buffer,
+                        bool raw = false) {
             if (!descriptor_set_pending_) {
                 print(MES::_war, "<ComputeDispatcher> 未调用 create_and_bind_descriptor_set，无法绑定缓冲区");
                 return;
@@ -322,6 +324,7 @@ namespace rhi {
             write.binding = binding;
             write.array_element = 0;
             write.resource = buffer;
+            write.raw = raw;
             pending_writes_.push_back(write);
 
             // 记录 storage buffer，dispatch 后需要 UAV barrier 保证写可见
@@ -334,8 +337,10 @@ namespace rhi {
 
         // 绑定缓冲区到指定绑定点（shared_ptr 版本，共享所有权）
         // 用于 forward/backward 共用 GPU buffer 的场景，避免 CPU↔GPU 双重传输
+        // raw=true：DX12 建 raw UAV（RWByteAddressBuffer 字节寻址）；GL 忽略
         void bind_buffer(uint32_t binding, std::shared_ptr<buffer>* buffer,
-                        descriptor_type type = descriptor_type::storage_buffer) {
+                        descriptor_type type = descriptor_type::storage_buffer,
+                        bool raw = false) {
             if (!descriptor_set_pending_) {
                 print(MES::_war, "<ComputeDispatcher> 未调用 create_and_bind_descriptor_set，无法绑定缓冲区");
                 return;
@@ -346,6 +351,7 @@ namespace rhi {
             write.binding = binding;
             write.array_element = 0;
             write.resource = buffer;
+            write.raw = raw;
             pending_writes_.push_back(write);
 
             // 记录 storage buffer，dispatch 后需要 UAV barrier 保证写可见
@@ -862,7 +868,8 @@ namespace rhi {
                       [](const descriptor_write& a, const descriptor_write& b) { return a.binding < b.binding; });
             for (const auto& w : writes) {
                 key += std::to_string(w.binding) + ":" + std::to_string(static_cast<int>(w.type))
-                     + ":" + std::to_string(write_resource_ptr(w)) + ";";
+                     + ":" + std::to_string(write_resource_ptr(w))
+                     + ":" + std::to_string(w.raw ? 1 : 0) + ";";
             }
             key += "}";
             return key;
