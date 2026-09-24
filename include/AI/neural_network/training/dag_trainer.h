@@ -62,6 +62,7 @@ struct TrainConfig {
     bool top_boost = true;              ///< 最佳锚点开顶（negMax 惯性 EMA 门控：废框压下去后每 GT 最佳正类 target=1.0）
     float top_boost_negmax = 0.5f;      ///< 开顶门控阈值（negMax 的 EMA 低于此值触发）
     float top_boost_ema = 0.9f;         ///< EMA 惯性系数 α（防多图反弹/诈0误开门）
+    float top_boost_gtmin = 0.5f;       ///< per-GT 匹配质量门槛（本 GT 最佳 soft 低于此值不抬，防烂匹配假 1.0）
     NMSConfig nms;                      ///< NMS 配置
     bool visualize = false;             ///< 是否在训练中可视化预览（需数据集支持）
     int visualize_every = 1;            ///< 可视化开关（1=每个 batch 可视化传入网络的数据，0=关闭）

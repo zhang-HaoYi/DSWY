@@ -69,6 +69,7 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
     read_bool("top_boost", top_boost_);
     read_float("top_boost_negmax", top_boost_negmax_);
     read_float("top_boost_ema", top_boost_ema_);
+    read_float("top_boost_gtmin", top_boost_gtmin_);
 
     auto it = params.find("num_classes");
     if (it != params.end()) {
@@ -505,22 +506,27 @@ float Yolov8Loss::compute_loss_impl(
     // EMA 用上一次调用的原始 negMax 更新；EMA < 阈值 = 废框持续压下去 → 开顶。
     negmax_ema_ = top_boost_ema_ * negmax_ema_ + (1.0f - top_boost_ema_) * last_neg_max_p_;
     const bool top_boost_active = top_boost_ && (negmax_ema_ < top_boost_negmax_);
-    std::vector<size_t> gt_best_anchor;   // 每 GT 对齐度最高（target_scores 最大）的 anchor
+    std::vector<size_t> gt_best_anchor;   // 每 GT soft 最大的 anchor（仅用于诊断日志）
+    std::vector<float> gt_soft_max;       // 每 GT 正样本的最大 soft（per-GT 归一化分母）
     if (top_boost_active) {
         int max_gt = -1;
         for (int g : res.target_gt_inds) max_gt = std::max(max_gt, g);
         if (max_gt >= 0) {
-            gt_best_anchor.assign(static_cast<size_t>(max_gt) + 1, SIZE_MAX);
+            const size_t ngt = static_cast<size_t>(max_gt) + 1;
+            gt_best_anchor.assign(ngt, SIZE_MAX);
+            gt_soft_max.assign(ngt, 0.0f);
             for (size_t ai2 = 0; ai2 < na; ++ai2) {
                 const int g = res.target_gt_inds[ai2];
                 if (g < 0) continue;
-                const size_t bi = gt_best_anchor[static_cast<size_t>(g)];
-                if (bi == SIZE_MAX || res.target_scores[ai2] > res.target_scores[bi])
-                    gt_best_anchor[static_cast<size_t>(g)] = ai2;
+                const size_t gi = static_cast<size_t>(g);
+                if (res.target_scores[ai2] > gt_soft_max[gi]) {
+                    gt_soft_max[gi] = res.target_scores[ai2];
+                    gt_best_anchor[gi] = ai2;
+                }
             }
         }
         // 开顶诊断日志（与 backward 共用标志：只打一次首条，心跳计数合并）
-        if (!top_boost_logged_ || ++top_boost_calls_ % 500 == 0) {
+        if (!top_boost_logged_ || ++top_boost_calls_) {
             std::string summary;
             for (size_t g2 = 0; g2 < gt_best_anchor.size(); ++g2) {
                 if (gt_best_anchor[g2] == SIZE_MAX) continue;
@@ -576,14 +582,19 @@ float Yolov8Loss::compute_loss_impl(
                 // 正类目标=soft×w（对齐官方 soft one-hot + 中心制衡：越近 GT 中心目标越高）。
                 // 硬 1.0 会把所有被 TAA 标成正样本的 anchor 拉到 100% 置信度，
                 // 匹配差的正样本也会变成 100% 废框；soft×w 随对齐质量与中心距离封顶。
-                // top_boost 开顶：negMax 门控激活后，每 GT 最佳锚点 target 提为 1.0
-                //（完美框的收敛点，防止负样本抑制完成后置信度被 (p−t)/na 持续拉低）。
+                // top_boost 开顶（per-GT 相对归一化）：t_i = soft_i×w_i / 本GT最大soft，
+                // 本 GT 最佳=1.0、其余等比抬升（相对衰减保留）。
+                // 相比"仅 argmax=1.0"：多个并列好框时 argmax 每轮换人，1.0 攒不到单个
+                // anchor 头上（实测漂移）；per-GT 归一化让所有并列好框共享 1.0 天花板，
+                // 且分母取本 GT 内最大，切断全局 soft 归一化的跨 GT 挤压。
                 float t = 0.0f;
                 if (c == cls_t) {
                     t = soft * w;
-                    if (top_boost_active && !gt_best_anchor.empty() &&
-                        gt_best_anchor[static_cast<size_t>(res.target_gt_inds[ai])] == ai)
-                        t = 1.0f;
+                    if (top_boost_active && !gt_soft_max.empty()) {
+                        const float sm = gt_soft_max[static_cast<size_t>(res.target_gt_inds[ai])];
+                        // 仅当本 GT 最佳 soft ≥ gtmin（匹配质量门槛）才抬，烂匹配 GT 不抬
+                        if (sm >= top_boost_gtmin_) t = std::min(1.0f, t / sm);
+                    }
                 }
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
@@ -795,18 +806,23 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     // top_boost 惯性门控（与 forward 共用同一 EMA 成员）
     negmax_ema_ = top_boost_ema_ * negmax_ema_ + (1.0f - top_boost_ema_) * last_neg_max_p_;
     const bool top_boost_active = top_boost_ && (negmax_ema_ < top_boost_negmax_);
-    std::vector<size_t> gt_best_anchor;
+    std::vector<size_t> gt_best_anchor;   // 每 GT soft 最大的 anchor（仅用于诊断日志）
+    std::vector<float> gt_soft_max;       // 每 GT 正样本的最大 soft（per-GT 归一化分母）
     if (top_boost_active) {
         int max_gt = -1;
         for (int g : res.target_gt_inds) max_gt = std::max(max_gt, g);
         if (max_gt >= 0) {
-            gt_best_anchor.assign(static_cast<size_t>(max_gt) + 1, SIZE_MAX);
+            const size_t ngt = static_cast<size_t>(max_gt) + 1;
+            gt_best_anchor.assign(ngt, SIZE_MAX);
+            gt_soft_max.assign(ngt, 0.0f);
             for (size_t ai2 = 0; ai2 < na; ++ai2) {
                 const int g = res.target_gt_inds[ai2];
                 if (g < 0) continue;
-                const size_t bi = gt_best_anchor[static_cast<size_t>(g)];
-                if (bi == SIZE_MAX || res.target_scores[ai2] > res.target_scores[bi])
-                    gt_best_anchor[static_cast<size_t>(g)] = ai2;
+                const size_t gi = static_cast<size_t>(g);
+                if (res.target_scores[ai2] > gt_soft_max[gi]) {
+                    gt_soft_max[gi] = res.target_scores[ai2];
+                    gt_best_anchor[gi] = ai2;
+                }
             }
         }
         // 开顶诊断日志：首次生效打"开顶生效"，此后每轮（每次损失调用）输出一条轨迹
@@ -903,14 +919,17 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 }
             }
 
-            // ── soft one-hot BCE：正类 t=soft×w（top_boost 闩锁开启后每 GT 最佳锚点=1.0），其余 t=0 ──
-            const bool is_gt_best =
-                top_boost_active && !gt_best_anchor.empty() &&
-                gt_best_anchor[static_cast<size_t>(res.target_gt_inds[ai])] == ai;
+            // ── soft one-hot BCE：正类 t=soft×w；top_boost 开顶（per-GT 相对归一化，
+            // 且仅当本 GT 最佳 soft ≥ top_boost_gtmin 才抬——烂匹配 GT 维持保守低 target）──
+            float sm_i = 0.0f;
+            if (top_boost_active && !gt_soft_max.empty())
+                sm_i = gt_soft_max[static_cast<size_t>(res.target_gt_inds[ai])];
+            const bool gt_boost_ok = (sm_i >= top_boost_gtmin_);
             for (int c = 0; c < num_classes_; ++c) {
                 float t = 0.0f;
                 if (c == cls_t) {
-                    t = is_gt_best ? 1.0f : soft * w;
+                    t = soft * w;
+                    if (gt_boost_ok) t = std::min(1.0f, t / sm_i);
                 }
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);

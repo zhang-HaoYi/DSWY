@@ -75,6 +75,7 @@ private:
     bool top_boost_ = true;
     float top_boost_negmax_ = 0.5f;     // 门控阈值：negMax 惯性量低于此值才开顶
     float top_boost_ema_ = 0.9f;        // 惯性系数 α（EMA = α·prev + (1-α)·cur）
+    float top_boost_gtmin_ = 0.5f;      // per-GT 匹配质量门槛：本 GT 最佳 soft ≥ 此值才抬（防多图烂匹配 GT 被抬成假 1.0）
     // 惯性门控说明：单点 negMax 不可靠——多图下会从 0 反弹回高值（门来回开关 →
     // target 在 1.0 与 soft 间振荡），偶发"诈0"批次又会误开门锁。
     // 用 negMax 的 EMA 做软滞回：偶发低值拉不动 EMA，持续收敛才开门，

@@ -262,6 +262,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         p["top_boost"] = cfg.top_boost;                 // 最佳锚点开顶（negMax 惯性 EMA 门控，默认开）
         p["top_boost_negmax"] = cfg.top_boost_negmax;
         p["top_boost_ema"] = cfg.top_boost_ema;
+        p["top_boost_gtmin"] = cfg.top_boost_gtmin;
         yl->setup(p);
     }
 
