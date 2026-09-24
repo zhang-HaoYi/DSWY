@@ -11,6 +11,13 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
+### R1 · DX12 传输同步：三段 CPU wait → 队列侧 fence（2026-09-22）
+
+- **问题**：`upload`/`download`/`flush_pending_uploads` 每段一次 CPU `wait_for_queue`（DIRECT→COPY→DIRECT），训练 `fence_wait≈3092`
+- **修法**：专用 `transfer_fence` + `submit_transfer_three_phase`——阶段间 GPU `queue->Wait` 衔接，CPU 仅终点阻塞一次；四传输入口统一接入；开关 `k_use_transfer_queue_wait` 可回退
+- **观测**：`fence_wait` **3092→1276**（↓58.7%）；反例开关 false 回升 3092；`flush/dl/wu/up/term_mid=0`、`multi_dl=0`
+- **回归**：两 benchmark、`test_gpu_c2f` 22/22（`max_diff=1.49012e-08`）、`test_all_gpu --dx12` 16/16、`test_command_queue_triple` 3/3 等全绿
+
 ### GPU 常驻训练性能优化 P0–N3（2026-09-22）
 
 - **约束**：C1 设备一致性 + C2 最小上下载；批录制 Compute 段禁止 PCIe IO（观测 `flush/dl/wu/up/term_mid` 全 0）

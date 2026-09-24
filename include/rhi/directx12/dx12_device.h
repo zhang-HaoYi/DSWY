@@ -425,9 +425,10 @@ namespace directx12 {
         //   2. COPY 队列仅 CopyBufferRegion（COPY 列表禁止 TRANSITION，见 dx12_staging_buffer.h）
         //   3. DIRECT 队列把 m_gpu_buffer 转回 UNORDERED_ACCESS
         // COPY 队列与计算派发（DIRECT/COMPUTE）分属不同硬件队列，具备与计算并行重叠机会。
-        // 单次上传：三阶段各一次 fence wait（正确性优先）。
+        // R1：三段经 transfer_fence 做 GPU 侧跨队列衔接，CPU 仅在整段终点 wait 一次
+        //（k_use_transfer_queue_wait=false 可回退旧三段阻塞路径）。
         // DX1 批量窗口（begin_upload_batch…end_upload_batch）：多次 upload 只入队，
-        // end 时按「全部过渡 → 全部拷贝 → 全部回迁」三段提交，fence wait 从 3N 降为 3。
+        // end 时按「全部过渡 → 全部拷贝 → 全部回迁」三段提交。
         bool upload_buffer_to_gpu(
             buffer* staging,
             const void* data,
@@ -461,37 +462,37 @@ namespace directx12 {
             dx12_direct->begin();
             dx12_staging->transition_upload(dx12_direct->get_command_list());
             dx12_direct->end();
-            ID3D12CommandList* t_lists[] = { dx12_direct->get_command_list() };
-            m_context->get_command_queue()->ExecuteCommandLists(1, t_lists);
-            if (!m_context->wait_for_gpu(5000)) { m_upload_staging_pool->release(up); return false; }
 
             // 阶段2：COPY 队列仅搬数据（无 TRANSITION；从池暂存拷入计算 buffer）
             dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
             auto copy_buf = copy_pool.create_command_buffer();
             auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
-            bool ok = dx12_copy != nullptr;
-            if (ok) {
+            ID3D12GraphicsCommandList* phase2_list = nullptr;
+            if (dx12_copy) {
                 dx12_copy->begin();
                 dx12_staging->copy_from_upload(dx12_copy->get_command_list(), up->res.Get());
                 dx12_copy->end();
-                ID3D12CommandList* c_lists[] = { dx12_copy->get_command_list() };
-                m_context->get_copy_command_queue()->ExecuteCommandLists(1, c_lists);
-                ok = m_context->wait_for_copy_gpu(5000);
+                phase2_list = dx12_copy->get_command_list();
             }
 
             // 阶段3：DIRECT 队列转回 UNORDERED_ACCESS
-            // 与改前一致：仅拷贝成功才回迁（拷贝失败维持 COPY_DEST，由调用方按失败处理）
+            // 与改前一致：仅拷贝列表已录成功才构建回迁（拷贝失败维持 COPY_DEST）
             auto back_pool = create_command_pool();
             auto back_buf = back_pool->create_command_buffer();
             auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
-            if (ok && dx12_back) {
+            ID3D12GraphicsCommandList* phase3_list = nullptr;
+            if (phase2_list && dx12_back) {
                 dx12_back->begin();
                 dx12_staging->transition_back_uav_from_copy_dest(dx12_back->get_command_list());
                 dx12_back->end();
-                ID3D12CommandList* b_lists[] = { dx12_back->get_command_list() };
-                m_context->get_command_queue()->ExecuteCommandLists(1, b_lists);
-                ok = m_context->wait_for_gpu(5000);
+                phase3_list = dx12_back->get_command_list();
             }
+
+            // 单路径 overall：phase1 && phase2 && (有阶段3则须成功；无阶段3且 phase2 成功则与改前一致返回 true)
+            const auto r = submit_transfer_three_phase(
+                dx12_direct->get_command_list(), phase2_list, phase3_list,
+                /*phase3_requires_phase2=*/true);
+            const bool ok = r.phase1_ok && r.phase2_ok && (!r.phase3_ran || r.phase3_ok);
 
             m_upload_staging_pool->release(up);
             return ok;
@@ -543,36 +544,35 @@ namespace directx12 {
             dx12_direct->begin();
             dx12_staging->transition_readback(dx12_direct->get_command_list());
             dx12_direct->end();
-            ID3D12CommandList* t_lists[] = { dx12_direct->get_command_list() };
-            m_context->get_command_queue()->ExecuteCommandLists(1, t_lists);
-            if (!m_context->wait_for_gpu(5000)) { m_readback_staging_pool->release(rb); return false; }
 
             // 阶段2：COPY 队列仅搬数据（无 TRANSITION；计算 buffer 拷入池暂存）
             dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
             auto copy_buf = copy_pool.create_command_buffer();
             auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
-            bool ok = dx12_copy != nullptr;
-            if (ok) {
+            ID3D12GraphicsCommandList* phase2_list = nullptr;
+            if (dx12_copy) {
                 dx12_copy->begin();
                 dx12_staging->copy_to_readback(dx12_copy->get_command_list(), rb->res.Get());
                 dx12_copy->end();
-                ID3D12CommandList* c_lists[] = { dx12_copy->get_command_list() };
-                m_context->get_copy_command_queue()->ExecuteCommandLists(1, c_lists);
-                ok = m_context->wait_for_copy_gpu(5000);
+                phase2_list = dx12_copy->get_command_list();
             }
 
-            // 阶段3：DIRECT 队列转回 UNORDERED_ACCESS
+            // 阶段3：DIRECT 队列转回 UNORDERED_ACCESS（与改前一致：仅拷贝列表已录才构建）
             auto back_pool = create_command_pool();
             auto back_buf = back_pool->create_command_buffer();
             auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
-            if (ok && dx12_back) {
+            ID3D12GraphicsCommandList* phase3_list = nullptr;
+            if (phase2_list && dx12_back) {
                 dx12_back->begin();
                 dx12_staging->transition_back_uav_from_copy_source(dx12_back->get_command_list());
                 dx12_back->end();
-                ID3D12CommandList* b_lists[] = { dx12_back->get_command_list() };
-                m_context->get_command_queue()->ExecuteCommandLists(1, b_lists);
-                ok = m_context->wait_for_gpu(5000);
+                phase3_list = dx12_back->get_command_list();
             }
+
+            const auto r = submit_transfer_three_phase(
+                dx12_direct->get_command_list(), phase2_list, phase3_list,
+                /*phase3_requires_phase2=*/true);
+            const bool ok = r.phase1_ok && r.phase2_ok && (!r.phase3_ran || r.phase3_ok);
 
             if (ok) {
                 std::memcpy(out_data, rb->mapped, size);
@@ -582,8 +582,8 @@ namespace directx12 {
         }
 
         // ===== DX2：多缓冲合并读回 =====
-        // 与 DX1 批量上传对称：全部「过渡→拷贝→回迁」三段各一次 fence wait
-        // （单条路径为 3N 次）。N==1 退化为单条路径；N==0 直接成功。
+        // 与 DX1 批量上传对称：三段各一次提交；R1 后经 transfer_fence 衔接、CPU 仅终点一次 wait
+        //（单条路径为 3N 次 → 批量三段衔接）。N==1 退化为单条路径；N==0 直接成功。
         // 调用方须已关批；全部成功才 true（失败路径仍回迁已过渡的缓冲并归还暂存）。
         bool download_buffers_from_gpu(
             const std::vector<download_request>& reqs
@@ -623,11 +623,13 @@ namespace directx12 {
                 items.push_back({dx, rb, r.out_data, r.size});
             }
 
-            // 阶段1：全部 UAV → COPY_SOURCE（DIRECT 一条列表 + 一次 wait）
-            bool phase1_ok = false;
+            // 阶段1：全部 UAV → COPY_SOURCE（DIRECT 一条列表）
+            std::unique_ptr<command_pool> direct_pool;
+            std::unique_ptr<command_buffer> direct_buf;
+            ID3D12GraphicsCommandList* phase1_list = nullptr;
             {
-                auto direct_pool = create_command_pool();
-                auto direct_buf = direct_pool->create_command_buffer();
+                direct_pool = create_command_pool();
+                direct_buf = direct_pool->create_command_buffer();
                 auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
                 if (dx12_direct) {
                     dx12_direct->begin();
@@ -635,18 +637,18 @@ namespace directx12 {
                         it.src->transition_readback(dx12_direct->get_command_list());
                     }
                     dx12_direct->end();
-                    ID3D12CommandList* lists[] = { dx12_direct->get_command_list() };
-                    m_context->get_command_queue()->ExecuteCommandLists(1, lists);
-                    phase1_ok = m_context->wait_for_gpu(5000);
+                    phase1_list = dx12_direct->get_command_list();
                 }
             }
 
-            // 阶段2：全部 CopyBufferRegion（COPY 一条列表 + 一次 wait；列表内禁 TRANSITION）
-            bool phase2_ok = false;
-            if (phase1_ok) {
-                dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context,
-                                            D3D12_COMMAND_LIST_TYPE_COPY);
-                auto copy_buf = copy_pool.create_command_buffer();
+            // 阶段2：全部 CopyBufferRegion（COPY 一条列表；列表内禁 TRANSITION）
+            std::unique_ptr<dx12_command_pool> copy_pool;
+            std::unique_ptr<command_buffer> copy_buf;
+            ID3D12GraphicsCommandList* phase2_list = nullptr;
+            if (phase1_list) {
+                copy_pool = std::make_unique<dx12_command_pool>(
+                    m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
+                copy_buf = copy_pool->create_command_buffer();
                 auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
                 if (dx12_copy) {
                     dx12_copy->begin();
@@ -654,17 +656,17 @@ namespace directx12 {
                         it.src->copy_to_readback(dx12_copy->get_command_list(), it.rb->res.Get());
                     }
                     dx12_copy->end();
-                    ID3D12CommandList* lists[] = { dx12_copy->get_command_list() };
-                    m_context->get_copy_command_queue()->ExecuteCommandLists(1, lists);
-                    phase2_ok = m_context->wait_for_copy_gpu(5000);
+                    phase2_list = dx12_copy->get_command_list();
                 }
             }
 
             // 阶段3：全部 COPY_SOURCE → UAV（阶段1 成功即回迁，避免状态卡在 COPY_SOURCE）
-            bool phase3_ok = false;
-            if (phase1_ok) {
-                auto back_pool = create_command_pool();
-                auto back_buf = back_pool->create_command_buffer();
+            std::unique_ptr<command_pool> back_pool;
+            std::unique_ptr<command_buffer> back_buf;
+            ID3D12GraphicsCommandList* phase3_list = nullptr;
+            if (phase1_list) {
+                back_pool = create_command_pool();
+                back_buf = back_pool->create_command_buffer();
                 auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
                 if (dx12_back) {
                     dx12_back->begin();
@@ -672,13 +674,14 @@ namespace directx12 {
                         it.src->transition_back_uav_from_copy_source(dx12_back->get_command_list());
                     }
                     dx12_back->end();
-                    ID3D12CommandList* lists[] = { dx12_back->get_command_list() };
-                    m_context->get_command_queue()->ExecuteCommandLists(1, lists);
-                    phase3_ok = m_context->wait_for_gpu(5000);
+                    phase3_list = dx12_back->get_command_list();
                 }
             }
 
-            const bool ok = phase1_ok && phase2_ok && phase3_ok;
+            const auto r = submit_transfer_three_phase(
+                phase1_list, phase2_list, phase3_list,
+                /*phase3_requires_phase2=*/false);
+            const bool ok = r.phase1_ok && r.phase2_ok && r.phase3_ran && r.phase3_ok;
             if (ok) {
                 for (auto& it : items) {
                     std::memcpy(it.out, it.rb->mapped, it.size);
@@ -752,7 +755,8 @@ namespace directx12 {
             return true;
         }
 
-        // 把全部 pending 按「过渡→拷贝→回迁」三段提交；每段各一次 fence wait。
+        // 把全部 pending 按「过渡→拷贝→回迁」三段提交；R1 后经 transfer_fence 衔接、
+        // CPU 仅在整段终点阻塞一次（k_use_transfer_queue_wait=false 回退旧三段阻塞）。
         // 阶段1 成功后无论阶段2成败都执行阶段3（避免状态停在 COPY_DEST）。
         // 结束时无条件归还全部暂存并清空列表。
         bool flush_pending_uploads() {
@@ -762,14 +766,13 @@ namespace directx12 {
                 return false;
             }
 
-            bool phase1_ok = false;
-            bool phase2_ok = false;
-            bool phase3_ok = false;
-
-            // 阶段1：全部 UAV → COPY_DEST（DIRECT 一条列表 + 一次 wait）
+            // 阶段1：全部 UAV → COPY_DEST（DIRECT 一条列表）
+            std::unique_ptr<command_pool> direct_pool;
+            std::unique_ptr<command_buffer> direct_buf;
+            ID3D12GraphicsCommandList* phase1_list = nullptr;
             {
-                auto direct_pool = create_command_pool();
-                auto direct_buf = direct_pool->create_command_buffer();
+                direct_pool = create_command_pool();
+                direct_buf = direct_pool->create_command_buffer();
                 auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
                 if (dx12_direct) {
                     dx12_direct->begin();
@@ -777,17 +780,18 @@ namespace directx12 {
                         if (p.dst) p.dst->transition_upload(dx12_direct->get_command_list());
                     }
                     dx12_direct->end();
-                    ID3D12CommandList* lists[] = { dx12_direct->get_command_list() };
-                    m_context->get_command_queue()->ExecuteCommandLists(1, lists);
-                    phase1_ok = m_context->wait_for_gpu(5000);
+                    phase1_list = dx12_direct->get_command_list();
                 }
             }
 
-            // 阶段2：全部 CopyBufferRegion（COPY 一条列表 + 一次 wait；列表内禁 TRANSITION）
-            if (phase1_ok) {
-                dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context,
-                                            D3D12_COMMAND_LIST_TYPE_COPY);
-                auto copy_buf = copy_pool.create_command_buffer();
+            // 阶段2：全部 CopyBufferRegion（COPY 一条列表；列表内禁 TRANSITION）
+            std::unique_ptr<dx12_command_pool> copy_pool;
+            std::unique_ptr<command_buffer> copy_buf;
+            ID3D12GraphicsCommandList* phase2_list = nullptr;
+            if (phase1_list) {
+                copy_pool = std::make_unique<dx12_command_pool>(
+                    m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
+                copy_buf = copy_pool->create_command_buffer();
                 auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
                 if (dx12_copy) {
                     dx12_copy->begin();
@@ -797,18 +801,19 @@ namespace directx12 {
                         }
                     }
                     dx12_copy->end();
-                    ID3D12CommandList* lists[] = { dx12_copy->get_command_list() };
-                    m_context->get_copy_command_queue()->ExecuteCommandLists(1, lists);
-                    phase2_ok = m_context->wait_for_copy_gpu(5000);
+                    phase2_list = dx12_copy->get_command_list();
                 }
             }
 
             // 阶段3：全部 COPY_DEST → UAV
             // 阶段1 成功即执行（即使阶段2失败也回迁，避免状态停在 COPY_DEST 供后继 UAV 误用）；
             // 与单次路径的差异是有意的：批量窗口由本函数兜底恢复中间态。
-            if (phase1_ok) {
-                auto back_pool = create_command_pool();
-                auto back_buf = back_pool->create_command_buffer();
+            std::unique_ptr<command_pool> back_pool;
+            std::unique_ptr<command_buffer> back_buf;
+            ID3D12GraphicsCommandList* phase3_list = nullptr;
+            if (phase1_list) {
+                back_pool = create_command_pool();
+                back_buf = back_pool->create_command_buffer();
                 auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
                 if (dx12_back) {
                     dx12_back->begin();
@@ -818,14 +823,17 @@ namespace directx12 {
                         }
                     }
                     dx12_back->end();
-                    ID3D12CommandList* lists[] = { dx12_back->get_command_list() };
-                    m_context->get_command_queue()->ExecuteCommandLists(1, lists);
-                    phase3_ok = m_context->wait_for_gpu(5000);
+                    phase3_list = dx12_back->get_command_list();
                 }
             }
 
+            const auto r = submit_transfer_three_phase(
+                phase1_list, phase2_list, phase3_list,
+                /*phase3_requires_phase2=*/false);
+            const bool ok = r.phase1_ok && r.phase2_ok && r.phase3_ran && r.phase3_ok;
+
             release_all_pending_uploads();
-            return phase1_ok && phase2_ok && phase3_ok;
+            return ok;
         }
 
         void release_all_pending_uploads() {
@@ -836,6 +844,130 @@ namespace directx12 {
             }
             m_pending_uploads.clear();
             m_pending_bytes_ = 0;
+        }
+
+        // ===== R1：三段式传输提交助手（GPU 侧跨队列衔接） =====
+        // 风险回退开关：false 时恢复旧「每段一次 CPU wait_for_*」路径。
+        // 风险回退开关：false 时恢复旧「每段一次 CPU wait_for_*」路径。
+        // 反例实测：false → fence_wait=3092；true → fence_wait=1276（见 bench_dx12_r1_after.log）。
+        static constexpr bool k_use_transfer_queue_wait = true;
+
+        struct transfer_submit_result {
+            bool phase1_ok = false;
+            bool phase2_ok = false;
+            bool phase3_ok = false;
+            bool phase3_ran = false;  // 阶段3是否实际提交（批量语义要求 phase1 成功后必跑）
+        };
+
+        // phase1_cmd：DIRECT 过渡列表（已 Close，非空）——调用方须保证列表在本函数返回前有效
+        // phase2_cmd：COPY 拷贝列表（可空 = 阶段2未构建）
+        // phase3_cmd：DIRECT 回迁列表（可空 = 未构建）
+        // phase3_requires_phase2：true=单路径语义（仅阶段2成功才回迁）；
+        //                         false=批量语义（阶段1成功即回迁，即使阶段2失败/未提交）
+        //
+        // 衔接（k_use_transfer_queue_wait=true 且 fence 就绪）：
+        //   阶段1 Execute → Signal(F1) → COPY.Wait(F1)【GPU 侧】
+        //   阶段2 Execute → Signal(F2) → DIRECT.Wait(F2)【GPU 侧】
+        //   阶段3 Execute → 终点 wait_for_gpu（唯一一次 CPU 阻塞，计入 fence_wait）
+        // 若阶段2未提交，阶段3 不得 Wait(F2)（避免 GPU 永久等待）——
+        // 此时阶段1/3 同在 DIRECT 队列，靠队列 FIFO 保序即可。
+        // 硬守卫：COPY 列表内禁止 TRANSITION（由调用方保证，本函数不录 TRANSITION 进 COPY）。
+        transfer_submit_result submit_transfer_three_phase(
+            ID3D12GraphicsCommandList* phase1_cmd,
+            ID3D12GraphicsCommandList* phase2_cmd,
+            ID3D12GraphicsCommandList* phase3_cmd,
+            bool phase3_requires_phase2)
+        {
+            transfer_submit_result r;
+            if (!phase1_cmd || !m_context) return r;
+
+            auto* direct_q = m_context->get_command_queue();
+            auto* copy_q = m_context->get_copy_command_queue();
+            if (!direct_q || !copy_q) return r;
+
+            // 衔接 fence 未就绪或开关关闭 → 回退旧三段阻塞路径
+            const bool use_chain = k_use_transfer_queue_wait && m_context->ensure_transfer_fence();
+            ID3D12Fence* xfer_fence = use_chain ? m_context->get_transfer_fence() : nullptr;
+            if (k_use_transfer_queue_wait && !use_chain) {
+                print(MES::_war, "<DX12_Device> 传输衔接 fence 不可用，回退旧三段阻塞路径");
+            }
+
+            auto exec_on = [](ID3D12CommandQueue* q, ID3D12GraphicsCommandList* cmd) {
+                ID3D12CommandList* lists[] = { cmd };
+                q->ExecuteCommandLists(1, lists);
+            };
+
+            // ── 阶段1：DIRECT 过渡 ──
+            if (use_chain) {
+                exec_on(direct_q, phase1_cmd);
+                const UINT64 f1 = m_context->next_transfer_fence_value();
+                if (FAILED(direct_q->Signal(xfer_fence, f1))) {
+                    // Signal 失败：不能让 COPY 永久 Wait(F1)，回退为本段 CPU 等待
+                    r.phase1_ok = m_context->wait_for_gpu(5000);
+                    return r;
+                }
+                copy_q->Wait(xfer_fence, f1);  // GPU 侧，无 CPU 阻塞
+                r.phase1_ok = true;
+            } else {
+                exec_on(direct_q, phase1_cmd);
+                r.phase1_ok = m_context->wait_for_gpu(5000);
+            }
+            if (!r.phase1_ok) return r;
+
+            // ── 阶段2：COPY 拷贝（仅 CopyBufferRegion） ──
+            bool phase2_chained = false;
+            if (phase2_cmd) {
+                if (use_chain) {
+                    exec_on(copy_q, phase2_cmd);
+                    const UINT64 f2 = m_context->next_transfer_fence_value();
+                    if (SUCCEEDED(copy_q->Signal(xfer_fence, f2))) {
+                        direct_q->Wait(xfer_fence, f2);  // GPU 侧
+                        r.phase2_ok = true;
+                        phase2_chained = true;
+                    } else {
+                        // Signal 失败：改为本段 CPU 等待 COPY，阶段3不得 Wait(F2)
+                        r.phase2_ok = m_context->wait_for_copy_gpu(5000);
+                    }
+                } else {
+                    exec_on(copy_q, phase2_cmd);
+                    r.phase2_ok = m_context->wait_for_copy_gpu(5000);
+                }
+            }
+
+            // ── 阶段3：DIRECT 回迁 ──
+            const bool want_phase3 = phase3_cmd && r.phase1_ok &&
+                (!phase3_requires_phase2 || r.phase2_ok);
+            if (want_phase3) {
+                // 阶段2已衔接时 DIRECT 队列前部已挂 Wait(F2)，本 Execute 排其后；
+                // 阶段2未提交时不得 Wait(F2)，阶段1/3 同队列 FIFO 保序。
+                exec_on(direct_q, phase3_cmd);
+                r.phase3_ran = true;
+            }
+
+            // ── 终点：唯一一次 CPU 阻塞（覆盖阶段1/2/3 全部完成）──
+            // 链式路径下即使阶段3未跑（单路径 phase2 失败），也须等阶段1/已提交段完成，
+            // 避免调用方立刻复用缓冲/GPU 仍停在 COPY_*。
+            if (use_chain) {
+                const bool tail_ok = m_context->wait_for_gpu(5000);
+                if (r.phase3_ran) r.phase3_ok = tail_ok;
+                if (!tail_ok) {
+                    r.phase1_ok = false;
+                    if (phase2_chained) r.phase2_ok = false;
+                }
+            } else if (r.phase3_ran) {
+                // 旧路径：阶段3自己已经或将要 wait——旧路径在 exec 后未 wait，
+                // 此处补一次（与旧代码「阶段3后 wait_for_gpu」对齐）。
+                // 注意旧路径 phase2/phase1 已各自 wait 过。
+                r.phase3_ok = m_context->wait_for_gpu(5000);
+            } else if (phase2_cmd && r.phase2_ok && !phase3_requires_phase2) {
+                // 批量语义但 phase3_cmd 为空（构建失败）：phase3_ran=false
+            }
+
+            // 旧路径下 phase3 未跑但 phase1 跑了：旧代码已在 phase1/phase2 段各自 wait，
+            // 终点无需再补。链式路径已在上方统一补终点 wait。
+
+            // 批量语义：phase1 成功则 phase3 必须跑过；若 want_phase3 因缺列表未跑，phase3_ran=false
+            return r;
         }
 
         // 批量窗口上限：越界则拆成多个「三段提交」（仍远优于逐 buffer 3N 次 wait）

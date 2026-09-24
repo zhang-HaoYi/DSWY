@@ -306,6 +306,7 @@ namespace directx12 {
             m_fence.Reset();
             m_fence_compute.Reset();
             m_fence_copy.Reset();
+            m_transfer_fence.Reset();
             m_device.Reset();
             m_factory.Reset();
 
@@ -519,6 +520,32 @@ namespace directx12 {
         bool wait_for_copy_gpu(DWORD timeout_ms = 5000) {
             return wait_for_queue(m_copy_queue.Get(), m_fence_copy.Get(), m_fence_value_copy,
                                   m_fence_event_copy, timeout_ms, "Copy");
+        }
+
+        // ===== R1：传输衔接 fence（DIRECT↔COPY 跨队列 GPU 侧 Wait）=====
+        // 仅供 upload/download 三段式传输做队列间衔接；CPU 不在此 fence 上中间阻塞，
+        // 终点仍走 wait_for_gpu（DIRECT 队列 fence）。与三队列各自的 m_fence* 互不混用。
+        bool ensure_transfer_fence() {
+            if (m_transfer_fence) return true;
+            if (!m_device) return false;
+            HRESULT hr = m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_transfer_fence));
+            if (FAILED(hr)) {
+                print(MES::_err, "<DX12_Context> 创建传输衔接 fence 失败, HR=" +
+                      std::to_string(static_cast<unsigned long>(hr)));
+                m_transfer_fence.Reset();
+                return false;
+            }
+            m_transfer_fence_value = 1;
+            return true;
+        }
+
+        ID3D12Fence* get_transfer_fence() const {
+            return m_transfer_fence.Get();
+        }
+
+        // 单调递增的衔接 fence 值（Signal/Wait 必须配对使用同一次分配值）
+        UINT64 next_transfer_fence_value() {
+            return m_transfer_fence_value.fetch_add(1);
         }
 
         uint32_t get_current_frame_index() const {
@@ -933,6 +960,9 @@ namespace directx12 {
         ComPtr<ID3D12Fence> m_fence_copy;
         std::atomic<UINT64> m_fence_value_copy{0};
         HANDLE m_fence_event_copy = nullptr;
+        // R1：DIRECT↔COPY 传输衔接 fence（仅 GPU 侧 queue->Wait，CPU 不在中间 wait）
+        ComPtr<ID3D12Fence> m_transfer_fence;
+        std::atomic<UINT64> m_transfer_fence_value{1};
         std::string m_selected_gpu_name;
     };
 

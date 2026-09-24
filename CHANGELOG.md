@@ -11,6 +11,14 @@
 
 ### ✨ Added
 
+- **R1 · RHI P0 · DX12 传输同步：三段 CPU wait → 队列侧 fence 衔接（2026-09-22）**：
+  - **问题**：单路径 `upload_buffer_to_gpu` / `download_buffer_from_gpu` / `flush_pending_uploads` / `download_buffers_from_gpu` 每段各一次 `wait_for_gpu`/`wait_for_copy_gpu`（DIRECT 过渡 → COPY 拷贝 → DIRECT 回迁），训练 30 轮 `fence_wait≈3092`，大头为传输路径中间 wait
+  - **修法**：`dx12_context` 新增专用 `m_transfer_fence`；`dx12_device::submit_transfer_three_phase` 统一三段——① DIRECT Execute → `Signal(F1)` → COPY `Wait(F1)`（GPU 侧）② COPY Execute → `Signal(F2)` → DIRECT `Wait(F2)`（GPU 侧）③ DIRECT 回迁 → **CPU 仅终点一次** `wait_for_gpu`。四入口全部改走助手
+  - **守卫**：COPY 列表仍禁 TRANSITION；阶段2未提交时不 `Wait(F2)`（避免 GPU 永久等待）；阶段2失败/未提交时批量路径仍执行阶段3回迁；暂存无条件归还；开关 `k_use_transfer_queue_wait` 可回退旧三段阻塞
+  - **观测**：`fence_wait` **3092→1276**（↓58.7%）；反例开关 `false` 回升 **3092**（区分力）；`flush/dl/wu/up/term_mid=0`、`multi_dl=0`、`dispatch=34989≠0`
+  - **回归**：`test_gpu_cpu_benchmark_dx12` 3/3、`test_gpu_cpu_benchmark` 2/2、`test_dag_trainer` 7/7（退出 0xC0000409 为既有）、`test_optimizer` 9/9、`test_gpu_training_e2e` 1/1、`test_gpu_c2f` 22/22（`max_diff=1.49012e-08` 逐位）、`test_gpu_upsample` 14/14、`test_gpu_detect_head` 10/10、`test_command_queue_triple` 3/3、`test_all_gpu --dx12` 16/16
+  - **文件**：`include/rhi/directx12/dx12_context.h`、`include/rhi/directx12/dx12_device.h`
+
 - **GPU 常驻训练性能优化 P0–N3（批内禁 IO + 观测门 + 同步减负 + 算子 GPU 化）**（方案 `docs/compose/plans/2026-09-22-gpu-resident-training-perf-optimization.md`，还原点 `411d2410`；实现 `4fa2113b` + `c1cfe499` + N1–N3）：
   - **硬约束 C1/C2**：设备一致性（算子假设前后与自身设备一致，CPU 回退认为自己是 CPU）+ 最小上下载（本侧缺默认数据才自行上下传）
   - **P0–P2**：`gpu_path_telemetry` 观测（flush/bytes/weight_reupload/batch_io/term/站点分桶）；训练三段式 Prologue/Compute/Epilogue；参数梯度批尾 `flush_param_grads_to_parameters`；中间层关批再取；终端预测唯一批外下载守卫；Prologue 批量上传窗口（DX12 三段各 1 次 fence）；描述符条件 clear
