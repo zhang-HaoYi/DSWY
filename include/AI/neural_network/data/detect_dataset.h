@@ -127,6 +127,10 @@ private:
     Sample build_sample(size_t index, const core::aligned_vector<float>& pixel_data) const;
 
     std::vector<ImageEntry> images_;
+
+    // 类别 id 稠密化：原始 category_id（可能非 0 起始/稀疏）按升序重映射为 0-based 连续 id。
+    // loss 端以 cid 直接作为 cls 通道下标，id >= num_classes 会越界且正样本失去正类监督
+    void densify_class_ids();
     std::filesystem::path images_dir_;
     size_t img_size_;
     size_t cache_size_;
