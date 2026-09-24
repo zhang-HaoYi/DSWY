@@ -562,6 +562,8 @@ float Yolov8Loss::compute_loss_impl(
                            " p=" + std::to_string(p_b) +
                            " logit=" + std::to_string(logit_b) +
                            " clsmax=" + std::to_string(clsmax_b) +
+                           " cid=" + std::to_string(res.target_classes[bi]) +
+                           " nc=" + std::to_string(num_classes_) +
                            " iou=" + std::to_string(iou_b) + "]";
             }
             if (!top_boost_logged_) {
@@ -882,6 +884,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                            " p=" + std::to_string(p_b) +
                            " logit=" + std::to_string(logit_b) +
                            " clsmax=" + std::to_string(clsmax_b) +
+                           " cid=" + std::to_string(res.target_classes[bi]) +
+                           " nc=" + std::to_string(num_classes_) +
                            " iou=" + std::to_string(iou_b) + "]";
             }
             if (!top_boost_logged_) {
