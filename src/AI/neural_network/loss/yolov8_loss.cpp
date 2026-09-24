@@ -524,11 +524,19 @@ float Yolov8Loss::compute_loss_impl(
             std::string summary;
             for (size_t g2 = 0; g2 < gt_best_anchor.size(); ++g2) {
                 if (gt_best_anchor[g2] == SIZE_MAX) continue;
-                const auto& ba = anchors[gt_best_anchor[g2]];
+                const size_t bi = gt_best_anchor[g2];
+                const auto& ba = anchors[bi];
+                // 被顶 anchor 的诊断：类分数 p（是否在涨）+ 解码框与 GT 的 IoU（是否就是好框）
+                const float p_b = sigmoid(cls_scores[bi][res.target_classes[bi]]);
+                const float iou_b = compute_iou(ba.bbox[0], ba.bbox[1], ba.bbox[2], ba.bbox[3],
+                                                res.target_boxes[bi].l, res.target_boxes[bi].t,
+                                                res.target_boxes[bi].r, res.target_boxes[bi].b);
                 summary += " [gt" + std::to_string(g2) + ": s" +
                            std::to_string(ba.scale_idx) + "(" +
                            std::to_string((int)ba.cx) + "," +
-                           std::to_string((int)ba.cy) + ")]";
+                           std::to_string((int)ba.cy) + ")" +
+                           " p=" + std::to_string(p_b) +
+                           " iou=" + std::to_string(iou_b) + "]";
             }
             if (!top_boost_logged_) {
                 top_boost_logged_ = true;
@@ -537,7 +545,7 @@ float Yolov8Loss::compute_loss_impl(
                       std::to_string(top_boost_negmax_) + "，开顶" +
                       (summary.empty() ? std::string("无（本批无正样本）") : summary));
             } else {
-                print(MES::_inf, "[yolov8_loss] top_boost 心跳#" +
+                print(MES::_inf, "[yolov8_loss] top_boost#" +
                       std::to_string(top_boost_calls_) + "：EMA=" +
                       std::to_string(negmax_ema_) + "，开顶" +
                       (summary.empty() ? std::string("无") : summary));
@@ -801,16 +809,24 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                     gt_best_anchor[static_cast<size_t>(g)] = ai2;
             }
         }
-        // 开顶诊断日志：首次生效 + 每 500 次心跳（心跳坐标变化 = 被顶对象在换人）
-        if (!top_boost_logged_ || ++top_boost_calls_ % 500 == 0) {
+        // 开顶诊断日志：首次生效打"开顶生效"，此后每轮（每次损失调用）输出一条轨迹
+        if (!top_boost_logged_ || ++top_boost_calls_) {
             std::string summary;
             for (size_t g2 = 0; g2 < gt_best_anchor.size(); ++g2) {
                 if (gt_best_anchor[g2] == SIZE_MAX) continue;
-                const auto& ba = anchors[gt_best_anchor[g2]];
+                const size_t bi = gt_best_anchor[g2];
+                const auto& ba = anchors[bi];
+                // 被顶 anchor 的诊断：类分数 p（是否在涨）+ 解码框与 GT 的 IoU（是否就是好框）
+                const float p_b = sigmoid(cls_scores[bi][res.target_classes[bi]]);
+                const float iou_b = compute_iou(ba.bbox[0], ba.bbox[1], ba.bbox[2], ba.bbox[3],
+                                                res.target_boxes[bi].l, res.target_boxes[bi].t,
+                                                res.target_boxes[bi].r, res.target_boxes[bi].b);
                 summary += " [gt" + std::to_string(g2) + ": s" +
                            std::to_string(ba.scale_idx) + "(" +
                            std::to_string((int)ba.cx) + "," +
-                           std::to_string((int)ba.cy) + ")]";
+                           std::to_string((int)ba.cy) + ")" +
+                           " p=" + std::to_string(p_b) +
+                           " iou=" + std::to_string(iou_b) + "]";
             }
             if (!top_boost_logged_) {
                 top_boost_logged_ = true;
@@ -819,7 +835,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                       std::to_string(top_boost_negmax_) + "，开顶" +
                       (summary.empty() ? std::string("无（本批无正样本）") : summary));
             } else {
-                print(MES::_inf, "[yolov8_loss] top_boost 心跳#" +
+                print(MES::_inf, "[yolov8_loss] top_boost#" +
                       std::to_string(top_boost_calls_) + "：EMA=" +
                       std::to_string(negmax_ema_) + "，开顶" +
                       (summary.empty() ? std::string("无") : summary));
