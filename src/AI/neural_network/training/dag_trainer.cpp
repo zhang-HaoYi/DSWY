@@ -929,6 +929,48 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
         };
 
+        // ── R6：关批窗内预下载「消费者均已处理」的 GPU-only 梯度 ──
+        // 反向拓扑下，到达 oi 时 index>oi 的算子（当前算子的全部消费者）已完成。
+        // 对 ki<oi：仅当 name_ki 的**全部**消费者 index 都 > oi 时，grad[ki] 已终态，
+        // 可安全 get_as_cpu+store 到 CPU map ⇒ 后续 needs_gpu_download==false，
+        // 不再因 bwd_grad_in 关批（减少 open→close 次数）。
+        // 未满足消费者条件的名字**不**预取（可能仍被 index∈(ki,oi] 的消费者累加）。
+        // 必须在已关批窗口调用（download 违 batch_io 若在批内）。
+        std::vector<std::vector<int>> consumers_of(operators.size());
+        for (size_t ci = 0; ci < operators.size(); ++ci) {
+            auto cdeps = runtime::DAGBuilder::get_dependencies(
+                dag_state_->dag->operator_names[ci], dag_state_->connections);
+            for (const auto& d : cdeps) {
+                for (size_t si = 0; si < operators.size(); ++si) {
+                    if (dag_state_->dag->operator_names[si] == d) {
+                        consumers_of[si].push_back(static_cast<int>(ci));
+                        break;
+                    }
+                }
+            }
+        }
+        auto drain_download_completed_gpu_grads = [&](int current_oi) {
+            if (!use_gpu) return;
+            auto& dctx = compute::compute_context::instance();
+            if (!dctx.available() || !dctx.dispatcher() || dctx.dispatcher()->is_batching()) {
+                return;  // 仅已关批窗口
+            }
+            for (int ki = 0; ki <= current_oi; ++ki) {
+                const std::string& kn = dag_state_->dag->operator_names[ki];
+                if (!dag_state_->grad_router.needs_gpu_download(kn)) continue;
+                bool all_consumers_done = true;
+                for (int c : consumers_of[ki]) {
+                    if (c <= current_oi) { all_consumers_done = false; break; }
+                }
+                if (!all_consumers_done) continue;
+                const Tensor g = dag_state_->grad_router.get_as_cpu(kn);
+                if (g.size() > 0 && g.ndim() > 0) {
+                    // 同时写 CPU map：needs_gpu_download 查 tensors_ 优先 ⇒ 之后不再关批
+                    dag_state_->grad_router.store(kn, g);
+                }
+            }
+        };
+
         for (int oi = static_cast<int>(operators.size()) - 1; oi >= 0; --oi) {
             const std::string& op_name = dag_state_->dag->operator_names[oi];
             auto& op = operators[oi];
@@ -1141,8 +1183,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             // T-P1C：dy 仅 GPU 时本读会批内 download —— 先关批（GPU 常驻路径失败后的
             // 中间层读/无 backward_gpu_tensor 算子的主要残余来源）。
             // DX2：仅当梯度真需要 GPU→CPU 下载才关批（CPU 已权威 ⇒ 不拆批）。
+            // R6：关批后预下载终态 GPU-only 梯度，降低后续 bwd_grad_in 拆批次数。
             if (dag_state_->grad_router.needs_gpu_download(op_name)) {
                 end_batch_for_cpu_b("bwd_grad_in");
+                drain_download_completed_gpu_grads(oi);
             }
             const Tensor grad_in = [&]() {
                 diagnostics::download_site_scope site("bwd_grad_in");

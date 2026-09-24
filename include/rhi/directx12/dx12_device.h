@@ -454,9 +454,11 @@ namespace directx12 {
             }
             std::memcpy(up->mapped, data, size);
 
+            // R4：常驻池取命令缓冲（互斥防并发 Reset 同一 allocator）
+            std::lock_guard<std::mutex> xfer_lk(m_xfer_cmd_mutex);
+
             // 阶段1：DIRECT 队列把 m_gpu_buffer 从 UNORDERED_ACCESS 转 COPY_DEST
-            auto direct_pool = create_command_pool();
-            auto direct_buf = direct_pool->create_command_buffer();
+            auto direct_buf = xfer_cmd_buffer(/*copy_list=*/false);
             auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
             if (!dx12_direct) { m_upload_staging_pool->release(up); return false; }
             dx12_direct->begin();
@@ -464,8 +466,7 @@ namespace directx12 {
             dx12_direct->end();
 
             // 阶段2：COPY 队列仅搬数据（无 TRANSITION；从池暂存拷入计算 buffer）
-            dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
-            auto copy_buf = copy_pool.create_command_buffer();
+            auto copy_buf = xfer_cmd_buffer(/*copy_list=*/true);
             auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
             ID3D12GraphicsCommandList* phase2_list = nullptr;
             if (dx12_copy) {
@@ -477,8 +478,7 @@ namespace directx12 {
 
             // 阶段3：DIRECT 队列转回 UNORDERED_ACCESS
             // 与改前一致：仅拷贝列表已录成功才构建回迁（拷贝失败维持 COPY_DEST）
-            auto back_pool = create_command_pool();
-            auto back_buf = back_pool->create_command_buffer();
+            auto back_buf = xfer_cmd_buffer(/*copy_list=*/false);
             auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
             ID3D12GraphicsCommandList* phase3_list = nullptr;
             if (phase2_list && dx12_back) {
@@ -541,9 +541,11 @@ namespace directx12 {
                 return false;
             }
 
+            // R4：常驻池取命令缓冲
+            std::lock_guard<std::mutex> xfer_lk(m_xfer_cmd_mutex);
+
             // 阶段1：DIRECT 队列把 m_gpu_buffer 从 UNORDERED_ACCESS 转 COPY_SOURCE
-            auto direct_pool = create_command_pool();
-            auto direct_buf = direct_pool->create_command_buffer();
+            auto direct_buf = xfer_cmd_buffer(/*copy_list=*/false);
             auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
             if (!dx12_direct) { m_readback_staging_pool->release(rb); return false; }
             dx12_direct->begin();
@@ -551,8 +553,7 @@ namespace directx12 {
             dx12_direct->end();
 
             // 阶段2：COPY 队列仅搬数据（无 TRANSITION；计算 buffer 拷入池暂存）
-            dx12_command_pool copy_pool(m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
-            auto copy_buf = copy_pool.create_command_buffer();
+            auto copy_buf = xfer_cmd_buffer(/*copy_list=*/true);
             auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
             ID3D12GraphicsCommandList* phase2_list = nullptr;
             if (dx12_copy) {
@@ -563,8 +564,7 @@ namespace directx12 {
             }
 
             // 阶段3：DIRECT 队列转回 UNORDERED_ACCESS（与改前一致：仅拷贝列表已录才构建）
-            auto back_pool = create_command_pool();
-            auto back_buf = back_pool->create_command_buffer();
+            auto back_buf = xfer_cmd_buffer(/*copy_list=*/false);
             auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
             ID3D12GraphicsCommandList* phase3_list = nullptr;
             if (phase2_list && dx12_back) {
@@ -628,13 +628,14 @@ namespace directx12 {
                 items.push_back({dx, rb, r.out_data, r.size});
             }
 
+            // R4：常驻池取命令缓冲
+            std::lock_guard<std::mutex> xfer_lk(m_xfer_cmd_mutex);
+
             // 阶段1：全部 UAV → COPY_SOURCE（DIRECT 一条列表）
-            std::unique_ptr<command_pool> direct_pool;
             std::unique_ptr<command_buffer> direct_buf;
             ID3D12GraphicsCommandList* phase1_list = nullptr;
             {
-                direct_pool = create_command_pool();
-                direct_buf = direct_pool->create_command_buffer();
+                direct_buf = xfer_cmd_buffer(/*copy_list=*/false);
                 auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
                 if (dx12_direct) {
                     dx12_direct->begin();
@@ -647,13 +648,10 @@ namespace directx12 {
             }
 
             // 阶段2：全部 CopyBufferRegion（COPY 一条列表；列表内禁 TRANSITION）
-            std::unique_ptr<dx12_command_pool> copy_pool;
             std::unique_ptr<command_buffer> copy_buf;
             ID3D12GraphicsCommandList* phase2_list = nullptr;
             if (phase1_list) {
-                copy_pool = std::make_unique<dx12_command_pool>(
-                    m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
-                copy_buf = copy_pool->create_command_buffer();
+                copy_buf = xfer_cmd_buffer(/*copy_list=*/true);
                 auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
                 if (dx12_copy) {
                     dx12_copy->begin();
@@ -666,12 +664,10 @@ namespace directx12 {
             }
 
             // 阶段3：全部 COPY_SOURCE → UAV（阶段1 成功即回迁，避免状态卡在 COPY_SOURCE）
-            std::unique_ptr<command_pool> back_pool;
             std::unique_ptr<command_buffer> back_buf;
             ID3D12GraphicsCommandList* phase3_list = nullptr;
             if (phase1_list) {
-                back_pool = create_command_pool();
-                back_buf = back_pool->create_command_buffer();
+                back_buf = xfer_cmd_buffer(/*copy_list=*/false);
                 auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
                 if (dx12_back) {
                     dx12_back->begin();
@@ -728,6 +724,36 @@ namespace directx12 {
             });
         }
 
+        // ── R4：传输路径常驻命令池（DIRECT + COPY），消除每次 CreateCommandPool/Allocator ──
+        // 单路径 upload/download/flush 此前每次临时 create_command_pool + 局部 copy_pool +
+        // 局部 back_pool（每个非空批尾/传输都要 Create 池对象与分配器）。改为设备级常驻：
+        //   · DIRECT 池服务阶段1/阶段3（过渡与回迁列表）
+        //   · COPY  池服务阶段2（仅 CopyBufferRegion，列表内禁 TRANSITION）
+        // allocator 复用前提：submit_transfer_three_phase 终点已 CPU wait，GPU 不再引用
+        // 本批命令 ⇒ 下次 begin() 可安全 Reset allocator。训练主路径单线程；仍加互斥
+        // 防止未来并发传输交错 Reset 同一 allocator。
+        void ensure_xfer_cmd_pools() {
+            std::call_once(m_xfer_cmd_once, [this]() {
+                auto* dev = m_context ? m_context->get_dx12_device() : nullptr;
+                if (!dev) return;
+                m_xfer_direct_pool = std::make_unique<dx12_command_pool>(
+                    dev, m_context, D3D12_COMMAND_LIST_TYPE_DIRECT);
+                m_xfer_copy_pool = std::make_unique<dx12_command_pool>(
+                    dev, m_context, D3D12_COMMAND_LIST_TYPE_COPY);
+                // 预分配：单路径 phase1+phase3 需 2 个 DIRECT allocator；COPY 1 个
+                m_xfer_direct_pool->preallocate(2);
+                m_xfer_copy_pool->preallocate(1);
+            });
+        }
+
+        // R4：取常驻池上的命令缓冲（失败返回 nullptr）
+        std::unique_ptr<command_buffer> xfer_cmd_buffer(bool copy_list) {
+            ensure_xfer_cmd_pools();
+            auto* pool = copy_list ? m_xfer_copy_pool.get() : m_xfer_direct_pool.get();
+            if (!pool) return nullptr;
+            return pool->create_command_buffer();
+        }
+
         // ── DX1 批量上传：一条 pending = 目标 buffer + 已填好的 UPLOAD 暂存 ──
         struct pending_upload_entry {
             dx12_staging_buffer* dst = nullptr;
@@ -771,13 +797,14 @@ namespace directx12 {
                 return false;
             }
 
+            // R4：常驻池取命令缓冲
+            std::lock_guard<std::mutex> xfer_lk(m_xfer_cmd_mutex);
+
             // 阶段1：全部 UAV → COPY_DEST（DIRECT 一条列表）
-            std::unique_ptr<command_pool> direct_pool;
             std::unique_ptr<command_buffer> direct_buf;
             ID3D12GraphicsCommandList* phase1_list = nullptr;
             {
-                direct_pool = create_command_pool();
-                direct_buf = direct_pool->create_command_buffer();
+                direct_buf = xfer_cmd_buffer(/*copy_list=*/false);
                 auto* dx12_direct = dynamic_cast<dx12_command_buffer*>(direct_buf.get());
                 if (dx12_direct) {
                     dx12_direct->begin();
@@ -790,13 +817,10 @@ namespace directx12 {
             }
 
             // 阶段2：全部 CopyBufferRegion（COPY 一条列表；列表内禁 TRANSITION）
-            std::unique_ptr<dx12_command_pool> copy_pool;
             std::unique_ptr<command_buffer> copy_buf;
             ID3D12GraphicsCommandList* phase2_list = nullptr;
             if (phase1_list) {
-                copy_pool = std::make_unique<dx12_command_pool>(
-                    m_context->get_dx12_device(), m_context, D3D12_COMMAND_LIST_TYPE_COPY);
-                copy_buf = copy_pool->create_command_buffer();
+                copy_buf = xfer_cmd_buffer(/*copy_list=*/true);
                 auto* dx12_copy = dynamic_cast<dx12_command_buffer*>(copy_buf.get());
                 if (dx12_copy) {
                     dx12_copy->begin();
@@ -813,12 +837,10 @@ namespace directx12 {
             // 阶段3：全部 COPY_DEST → UAV
             // 阶段1 成功即执行（即使阶段2失败也回迁，避免状态停在 COPY_DEST 供后继 UAV 误用）；
             // 与单次路径的差异是有意的：批量窗口由本函数兜底恢复中间态。
-            std::unique_ptr<command_pool> back_pool;
             std::unique_ptr<command_buffer> back_buf;
             ID3D12GraphicsCommandList* phase3_list = nullptr;
             if (phase1_list) {
-                back_pool = create_command_pool();
-                back_buf = back_pool->create_command_buffer();
+                back_buf = xfer_cmd_buffer(/*copy_list=*/false);
                 auto* dx12_back = dynamic_cast<dx12_command_buffer*>(back_buf.get());
                 if (dx12_back) {
                     dx12_back->begin();
@@ -989,6 +1011,12 @@ namespace directx12 {
         bool m_upload_batch_active_ = false;
         std::vector<pending_upload_entry> m_pending_uploads;
         size_t m_pending_bytes_ = 0;
+
+        // R4：传输路径常驻命令池 + 互斥（见 ensure_xfer_cmd_pools）
+        std::once_flag m_xfer_cmd_once;
+        std::unique_ptr<dx12_command_pool> m_xfer_direct_pool;
+        std::unique_ptr<dx12_command_pool> m_xfer_copy_pool;
+        std::mutex m_xfer_cmd_mutex;
     };
 
     inline std::unique_ptr<device> dx12_context::get_device() {
