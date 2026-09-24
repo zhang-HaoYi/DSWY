@@ -11,6 +11,22 @@
 
 ### ✨ Added
 
+- **R1–R6 空闲机墙钟验收（用户实测，2026-09-22）**：
+  - **硬件**：CPU AMD R9 9955HX；OpenGL AMD Radeon 610M；DX12 NVIDIA RTX 5090
+  - **对照**（「原」= 用户给定基线；「现」= R1–R6 合入后）：
+
+    | 场景 | 原 | 现 | Δ | 方案目标 | 验收 |
+    |------|----|----|---|----------|------|
+    | DX12 bs=1 | 3.1s | **0.5s** | −83.9% | ≤1.5s | ✅ 超额 |
+    | DX12 bs=16 | 5.1s | **3.8s** | −25.5% | ≤4.5s | ✅ 达标 |
+    | GL bs=1 | 0.7s | **0.7s** | 持平 | ≤1.2s | ✅ |
+    | GL bs=16 | 9.3s | **10s** | +7.5% | 不劣化 | ⚠️ 约 +0.7s，接近噪声/核显上限，待复测 |
+    | CPU bs=1 / 16 | 0.6 / 9.3s | （未改） | — | 逐位不回归 | — |
+
+  - **路径摘要**：P0–N3 后 DX12 曾停在 2.1/5.1；R1 传输 fence 衔接 + R2 描述符池联动 + R3 窗外 upload 并窗 + R4 常驻命令池 + R5 fence 分项 + R8 分段墙钟后，空闲机 **0.5s / 3.8s**，**双目标均已满足**
+  - **观测门（合入时自测）**：`flush/dl/wu/up/term_mid=0`、`multi_dl=0`、`dispatch=22380`、fence `batch_tail+transfer+other≡总`（DX12 1246=368+878）、`desc_cache clear=277 keep=1`
+  - **相关提交**：`257fb47a`（R1）、`d0a78277`（R2/R3/R5/R8）、`e5f0c258`（R4/R6）；R7（Detect `backward_gpu_tensor`）未做
+
 - **R1 · RHI P0 · DX12 传输同步：三段 CPU wait → 队列侧 fence 衔接（2026-09-22）**：
   - **问题**：单路径 `upload_buffer_to_gpu` / `download_buffer_from_gpu` / `flush_pending_uploads` / `download_buffers_from_gpu` 每段各一次 `wait_for_gpu`/`wait_for_copy_gpu`（DIRECT 过渡 → COPY 拷贝 → DIRECT 回迁），训练 30 轮 `fence_wait≈3092`，大头为传输路径中间 wait
   - **修法**：`dx12_context` 新增专用 `m_transfer_fence`；`dx12_device::submit_transfer_three_phase` 统一三段——① DIRECT Execute → `Signal(F1)` → COPY `Wait(F1)`（GPU 侧）② COPY Execute → `Signal(F2)` → DIRECT `Wait(F2)`（GPU 侧）③ DIRECT 回迁 → **CPU 仅终点一次** `wait_for_gpu`。四入口全部改走助手

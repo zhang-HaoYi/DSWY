@@ -11,6 +11,13 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
+### R1–R6 空闲机墙钟验收（2026-09-22）
+
+- **硬件**：CPU R9 9955HX / GL Radeon 610M / DX12 RTX 5090
+- **结果**：DX12 bs=1 **3.1→0.5s**（目标 ≤1.5 ✅）、bs=16 **5.1→3.8s**（目标 ≤4.5 ✅）；GL bs=1 **0.7s** 持平、bs=16 **9.3→10s**（+0.7s，接近噪声待复测）
+- **合入**：R1 transfer_fence（`257fb47a`）→ R2/R3/R5/R8（`d0a78277`）→ R4/R6（`e5f0c258`）；R7 未做
+- **观测**：批内 IO 全 0、`multi_dl=0`、fence 分项 `sum≡总`、`desc_cache keep≥1`
+
 ### R1 · DX12 传输同步：三段 CPU wait → 队列侧 fence（2026-09-22）
 
 - **问题**：`upload`/`download`/`flush_pending_uploads` 每段一次 CPU `wait_for_queue`（DIRECT→COPY→DIRECT），训练 `fence_wait≈3092`
