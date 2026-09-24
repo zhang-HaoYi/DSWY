@@ -64,6 +64,10 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
         }
     };
     read_bool("cls_loss_on_negatives", cls_loss_on_negatives_);
+    // 最佳锚点开顶（negMax 惯性 EMA 门控，默认开）
+    read_bool("top_boost", top_boost_);
+    read_float("top_boost_negmax", top_boost_negmax_);
+    read_float("top_boost_ema", top_boost_ema_);
 
     auto it = params.find("num_classes");
     if (it != params.end()) {
@@ -496,6 +500,25 @@ float Yolov8Loss::compute_loss_impl(
         if (res.target_classes[ai] >= 0) wsum += res.target_weights[ai];
     }
     wsum = std::max(wsum, 1e-6f);
+    // top_boost 惯性门控：negMax 的 EMA（软滞回，见头文件说明）。
+    // EMA 用上一次调用的原始 negMax 更新；EMA < 阈值 = 废框持续压下去 → 开顶。
+    negmax_ema_ = top_boost_ema_ * negmax_ema_ + (1.0f - top_boost_ema_) * last_neg_max_p_;
+    const bool top_boost_active = top_boost_ && (negmax_ema_ < top_boost_negmax_);
+    std::vector<size_t> gt_best_anchor;   // 每 GT 对齐度最高（target_scores 最大）的 anchor
+    if (top_boost_active) {
+        int max_gt = -1;
+        for (int g : res.target_gt_inds) max_gt = std::max(max_gt, g);
+        if (max_gt >= 0) {
+            gt_best_anchor.assign(static_cast<size_t>(max_gt) + 1, SIZE_MAX);
+            for (size_t ai2 = 0; ai2 < na; ++ai2) {
+                const int g = res.target_gt_inds[ai2];
+                if (g < 0) continue;
+                const size_t bi = gt_best_anchor[static_cast<size_t>(g)];
+                if (bi == SIZE_MAX || res.target_scores[ai2] > res.target_scores[bi])
+                    gt_best_anchor[static_cast<size_t>(g)] = ai2;
+            }
+        }
+    }
     last_num_pos_ = num_pos;
     last_num_neg_high_ = 0;
     last_neg_max_p_ = 0.0f;
@@ -520,7 +543,15 @@ float Yolov8Loss::compute_loss_impl(
                 // 正类目标=soft×w（对齐官方 soft one-hot + 中心制衡：越近 GT 中心目标越高）。
                 // 硬 1.0 会把所有被 TAA 标成正样本的 anchor 拉到 100% 置信度，
                 // 匹配差的正样本也会变成 100% 废框；soft×w 随对齐质量与中心距离封顶。
-                float t = (c == cls_t) ? soft * w : 0.0f;
+                // top_boost 开顶：negMax 门控激活后，每 GT 最佳锚点 target 提为 1.0
+                //（完美框的收敛点，防止负样本抑制完成后置信度被 (p−t)/na 持续拉低）。
+                float t = 0.0f;
+                if (c == cls_t) {
+                    t = soft * w;
+                    if (top_boost_active && !gt_best_anchor.empty() &&
+                        gt_best_anchor[static_cast<size_t>(res.target_gt_inds[ai])] == ai)
+                        t = 1.0f;
+                }
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
@@ -728,6 +759,24 @@ float Yolov8Loss::compute_loss_impl_with_grad(
         if (res.target_classes[ai] >= 0) wsum += res.target_weights[ai];
     }
     wsum = std::max(wsum, 1e-6f);
+    // top_boost 惯性门控（与 forward 共用同一 EMA 成员）
+    negmax_ema_ = top_boost_ema_ * negmax_ema_ + (1.0f - top_boost_ema_) * last_neg_max_p_;
+    const bool top_boost_active = top_boost_ && (negmax_ema_ < top_boost_negmax_);
+    std::vector<size_t> gt_best_anchor;
+    if (top_boost_active) {
+        int max_gt = -1;
+        for (int g : res.target_gt_inds) max_gt = std::max(max_gt, g);
+        if (max_gt >= 0) {
+            gt_best_anchor.assign(static_cast<size_t>(max_gt) + 1, SIZE_MAX);
+            for (size_t ai2 = 0; ai2 < na; ++ai2) {
+                const int g = res.target_gt_inds[ai2];
+                if (g < 0) continue;
+                const size_t bi = gt_best_anchor[static_cast<size_t>(g)];
+                if (bi == SIZE_MAX || res.target_scores[ai2] > res.target_scores[bi])
+                    gt_best_anchor[static_cast<size_t>(g)] = ai2;
+            }
+        }
+    }
     const float cls_denom =
         static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
 
@@ -789,9 +838,15 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 }
             }
 
-            // ── soft one-hot BCE：正类 t=soft×w，其余 t=0；梯度 d=(p-t)/denom ──
+            // ── soft one-hot BCE：正类 t=soft×w（top_boost 闩锁开启后每 GT 最佳锚点=1.0），其余 t=0 ──
+            const bool is_gt_best =
+                top_boost_active && !gt_best_anchor.empty() &&
+                gt_best_anchor[static_cast<size_t>(res.target_gt_inds[ai])] == ai;
             for (int c = 0; c < num_classes_; ++c) {
-                float t = (c == cls_t) ? soft * w : 0.0f;
+                float t = 0.0f;
+                if (c == cls_t) {
+                    t = is_gt_best ? 1.0f : soft * w;
+                }
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));

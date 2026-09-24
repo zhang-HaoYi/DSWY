@@ -16,6 +16,7 @@
 - **语义**：对 TAA topk 正样本按距 GT 中心远近制衡，`w = clamp(exp(-d²/2σ²), w_min, 1)`；**分配结果不变，权重只调制损失**（box/DFL 损失与梯度 ×w、正类 soft 标签 `t=soft×w`、box/DFL 分母 `num_pos→Σw`）
 - **配置**：`center_weight`（默认 false）/`center_sigma`（0.5）/`center_weight_min`（0.5）；关闭时行为逐位不变（回归测试保证）
 - **支撑**：`exp_neg_clamp` 向量化内核（AVX-512F/AVX2/标量）+ `center_weight_shader.h`（GLSL+HLSL，尚无调度方，待 GPU 常驻分配路径接入）；`test_yolov8_loss` 20/20
+- **top_boost 最佳锚点开顶（默认开启，同日修复式增强）**：修「负样本废框全抑制后（negMax≈0）完美预测框置信度仍降」——soft×w 天花板使最佳正样本 target<1、`÷na` BCE 成唯一剩余梯度。negMax 的 EMA（α=0.9）低于 0.5 时，每 GT 对齐度最高的正样本正类 target 提为 1.0（其余 soft×w 衰减曲线不变；EMA 门控防多图反弹振荡/诈0误开门）；TrainConfig 三字段 `top_boost`（true）/`top_boost_negmax`（0.5）/`top_boost_ema`（0.9）；`test_yolov8_loss` 20/20 → **22/22**
 
 ### R1–R6 空闲机墙钟验收（2026-09-22）
 

@@ -67,6 +67,20 @@ private:
     // 导致验证零框（2026-09-22 实测回退）。box/DFL 仍 ÷ num_pos。
     bool cls_loss_on_negatives_ = true;
 
+    // 最佳锚点开顶（negMax 门控，默认开）：
+    // soft×w 天花板使最佳正样本 target≈max_iou×w<1，负样本全抑制后 (p−t)/na 把
+    // 完美框置信度持续拉低。本开关在「负样本最高分 negMax < top_boost_negmax」
+    // （即废框已压下去）后，对每 GT 对齐度最高的 anchor 将正类 target 提为 1.0，
+    // 给完美框 1.0 的收敛点。前期 negMax 高 → 门关 → 行为与官方 TAA 一致。
+    bool top_boost_ = true;
+    float top_boost_negmax_ = 0.5f;     // 门控阈值：negMax 惯性量低于此值才开顶
+    float top_boost_ema_ = 0.9f;        // 惯性系数 α（EMA = α·prev + (1-α)·cur）
+    // 惯性门控说明：单点 negMax 不可靠——多图下会从 0 反弹回高值（门来回开关 →
+    // target 在 1.0 与 soft 间振荡），偶发"诈0"批次又会误开门锁。
+    // 用 negMax 的 EMA 做软滞回：偶发低值拉不动 EMA，持续收敛才开门，
+    // 真实回归（negMax 持续走高）也能自然回关。
+    mutable float negmax_ema_ = 1.0f;   // 初值 1.0 = 门关，保护前期训练
+
     // detect head 元数据（配置驱动，从网络配置提取）
     int num_classes_ = 80;
     int reg_max_ = 16;
@@ -85,7 +99,7 @@ private:
     // 诊断（只读，不参与反传）：区分「高置信负样本」vs「中心偏出却仍是正样本」
     mutable int last_num_pos_ = 0;
     mutable int last_num_neg_high_ = 0;   // 负样本中 sigmoid(p)≥0.5 的个数
-    mutable float last_neg_max_p_ = 0.0f; // 负样本最高 sigmoid(p)
+    mutable float last_neg_max_p_ = 1.0f; // 负样本最高 sigmoid(p)（初值 1.0 = top_boost 门关，保护前期训练）
 
     // 内部辅助：计算联合损失（供 compute 和 gradient 共用）
     float compute_loss_impl(const float* pred_data, size_t pred_size,

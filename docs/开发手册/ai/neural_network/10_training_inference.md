@@ -152,6 +152,9 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 | `warmup_lr` | float | 0.001 | Warmup 起始学习率 |
 | `final_lr` | float | 0.0001 | 余弦退火最终学习率 |
 | `assigner` | string | "task_aligned" | 目标分配器类型 |
+| `top_boost` | bool | true | 最佳锚点开顶（negMax 惯性 EMA 门控：废框压下去后每 GT 最佳正类 target=1.0；经 `run()` 注入 `Yolov8Loss` setup） |
+| `top_boost_negmax` | float | 0.5 | 开顶门控阈值（negMax 的 EMA 低于此值触发） |
+| `top_boost_ema` | float | 0.9 | EMA 惯性系数 α（防多图反弹/诈0误开门） |
 | `nms` | NMSConfig | - | NMS 配置 |
 | `visualize` | bool | false | 是否在训练中可视化预览（需数据集支持） |
 | `visualize_every` | int | 1 | 可视化开关（1=每次传入网络的 batch 都可视化，0=关闭） |
@@ -243,7 +246,7 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 | 子损失 | 默认权重 | 说明 |
 |--------|----------|------|
 | CIoU | 7.5 | 仅正样本，÷ `Σw`（关闭中心权重时即 `num_pos`）（**不乘 soft**） |
-| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标=**soft×w**（`w` 为中心距离权重，关闭时=1.0）；`cls_loss_on_negatives=true` 时 ÷ `na` |
+| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标=**soft×w**（`w` 为中心距离权重，关闭时=1.0）；`top_boost` 门开后每 GT 最佳 anchor 正类 target 提为 **1.0**（见下）；`cls_loss_on_negatives=true` 时 ÷ `na` |
 | DFL | 1.5 | 仅正样本，÷ `Σw`；目标越界时 **跳过该维 DFL + CIoU 线性旁路**（见下） |
 
 > **回归记录（2026-09-22）**：曾按官方 `v8DetectionLoss` 改为 soft-as-target、box/DFL×soft÷tss、cls÷tss，并改 TAA soft 归一/CIoU align。单图训练 **loss 从 ~3 降到 ~1，但验证框从「有 100% 框」变为全无**。已 **整文件回退到 `1fa16935` 基线**（能出完美框的公式），其后分步小改（soft 正类目标、TAA soft 官方归一、中心门控等）。`val_conf` 默认 0.7→0.25 保留。
@@ -261,6 +264,8 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 **分配器**：默认 `TaskAlignedAssigner`（类默认 topk=13, α=0.5, β=6）；align = `sigmoid(score)^α × IoU^β`；**soft = `align × max_iou / max_align`**（最佳 anchor 的 soft ≈ 该 GT 最大 IoU，而非恒 1.0）。
 
 **中心距离权重（`center_weight`，默认关闭）**：对分配器选出的 topk 正样本做制衡——距 GT 中心越近权重越高。`w = clamp(exp(-d²/2σ²), w_min, 1)`，`d` 为 anchor 网格中心到所分配 GT 中心的像素距离，`σ_px = center_sigma × max(gt_w, gt_h)`；`w` 经 `AssignerResult.target_weights` 传递（空向量 = 未启用，消费端按全 1.0）。**分配结果不变，权重只调制损失**：box/DFL 损失与梯度 ×w、正类 soft 标签 `t = soft×w`、box/DFL 归一化分母 `num_pos → Σw`（cls 分母不变）；`w` 为几何常量与预测无关，反向无需求导。CPU 侧由 `core::exp_neg_clamp` 向量化内核承担（AVX-512F/AVX2/标量路由）；GPU 侧 `gpu/shaders/center_weight_shader.h`（GLSL 430 + HLSL）已备源码、尚无调度方（待 GPU 常驻分配路径接入）。
+
+**top_boost 最佳锚点开顶（`top_boost`，默认开启）**：修「负样本废框全抑制后（`negMax≈0`）完美预测框置信度仍持续下降」——soft×w 天花板使最佳正样本 `target = max_iou×w < 1`，负样本梯度归零后 `÷na` 的 BCE 梯度 `(p−t)/na` 是唯一剩余梯度，把 `p` 持续拉向 `t<1`（边缘正样本的低 target 与 `÷na` 均为有意设计，不动）。**门控用 negMax 的 EMA 惯性量**（`EMA ← top_boost_ema × EMA + (1−top_boost_ema) × negMax`，更新在 `last_neg_max_p_` 重置之前）而非单点/硬闩锁：防多图批次 negMax 反弹导致 target 振荡、防偶发「诈0」批次误开门，真实回归自然回关。门开后对每 GT 对齐度最高（`target_scores` 最大）的正样本 anchor，正类分类 target 提为 **1.0**，其余正样本的 soft×w 衰减曲线一字不改；前向 `compute_loss_impl` 与反向 `compute_loss_impl_with_grad` 同步实现。setup 三键：`top_boost`（bool，默认 `true`）/`top_boost_negmax`（float，默认 `0.5`）/`top_boost_ema`（float，默认 `0.9`）。
 
 **`format_loss` 诊断字段（只读，不参与反传）**：
 

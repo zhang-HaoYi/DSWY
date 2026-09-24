@@ -259,6 +259,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         std::map<std::string, std::any> p;
         p["assigner_type"] = cfg.assigner;
         for (const auto& kv : cfg.assigner_params) p[kv.first] = kv.second;
+        p["top_boost"] = cfg.top_boost;                 // 最佳锚点开顶（negMax 惯性 EMA 门控，默认开）
+        p["top_boost_negmax"] = cfg.top_boost_negmax;
+        p["top_boost_ema"] = cfg.top_boost_ema;
         yl->setup(p);
     }
 

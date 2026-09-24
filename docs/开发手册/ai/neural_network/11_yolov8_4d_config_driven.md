@@ -58,6 +58,7 @@
 | `strides` | `[int]` | 各尺度步长（新增，替代 `640/H` 反推） |
 | `assigner` | `string` | 目标分配器类型，走 `AssignerRegistry`（新，默认 `task_aligned`） |
 | `assigner_params` | `map` | 分配器参数（topk/alpha/beta/min_iou；中心距离权重 `center_weight`（默认 `false`）/`center_sigma`（默认 `0.5`，σ_px = sigma×max(gt_w,gt_h)）/`center_weight_min`（默认 `0.5`），开启时 box/DFL 归一化分母 `num_pos → Σw`，分配结果不变） |
+| `top_boost`/`top_boost_negmax`/`top_boost_ema` | `bool`/`float`/`float` | 最佳锚点开顶（默认 `true`/`0.5`/`0.9`）：negMax 的 EMA（惯性系数 `top_boost_ema`）低于 `top_boost_negmax` 时，每 GT 对齐度最高（target_scores 最大）的正样本 anchor 正类分类 target 提为 `1.0`，其余样本 soft×w 衰减曲线不变；EMA 门控防多图反弹振荡/偶发「诈0」误开门，`DAGTrainer::run` 默认注入 |
 
 > 检测头与损失**必须同读同一 `block_order`/`strides`**，否则解析错位。两者由 `NetworkConfig` 提取并注入。
 

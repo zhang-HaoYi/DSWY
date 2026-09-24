@@ -357,6 +357,76 @@ DEBUG_TEST_F(yolov8_loss_fixture, loss_unchanged_when_center_weight_absent_or_fa
 }
 
 // ==============================================================================
+// top_boost：最佳锚点开顶（negMax 惯性 EMA 门控，默认开）
+// ==============================================================================
+
+namespace {
+// 构造"负样本已收敛"的预测（负类 logits 全为 -5 → sigmoid≈0.0067 < 0.5 阈值）
+Tensor make_converged_pred() {
+    const size_t total = 1209600;
+    std::vector<float> pred_data(total, -5.0f);
+    return Tensor({total}, pred_data);
+}
+} // namespace
+
+// 门关（初始 negMax=1.0）：top_boost 开/关行为逐位一致（前期训练不受影响）
+DEBUG_TEST_F(yolov8_loss_fixture, top_boost_gate_closed_initially) {
+    Tensor pred = make_converged_pred();
+    Tensor target({1, 5}, {0.0f, 0.2f, 0.2f, 0.8f, 0.8f});
+
+    Yolov8Loss loss_on;    // 默认开
+    auto g_on = loss_on.gradient(pred, target);
+
+    Yolov8Loss loss_off;
+    std::map<std::string, std::any> params;
+    params["top_boost"] = false;
+    DEBUG_EXPECT_TRUE(loss_off.setup(params).ok());
+    auto g_off = loss_off.gradient(pred, target);
+
+    DEBUG_EXPECT_TRUE(g_on.ok() && g_off.ok());
+    for (size_t i = 0; i < g_on.value().size(); ++i) {
+        DEBUG_EXPECT_FLOAT_EQ(g_on.value().values()[i], g_off.value().values()[i], 0.0f);
+    }
+}
+
+// 惯性门控：negMax 持续收敛（EMA 降到阈值下）后门开——开顶生效且与关闭版不同；
+// 偶发单次低值（诈0）拉不动 EMA，门保持关闭
+DEBUG_TEST_F(yolov8_loss_fixture, top_boost_ema_gate_opens_after_sustained_convergence) {
+    Tensor pred = make_converged_pred();
+    Tensor target({1, 5}, {0.0f, 0.2f, 0.2f, 0.8f, 0.8f});
+
+    Yolov8Loss loss_on;    // 默认开（α=0.9，阈值 0.5）
+    auto g1_on = loss_on.gradient(pred, target);   // 第1次：EMA=0.9*1+0.1*0.0067≈0.901 → 门关
+
+    Yolov8Loss loss_off;
+    std::map<std::string, std::any> params;
+    params["top_boost"] = false;
+    DEBUG_EXPECT_TRUE(loss_off.setup(params).ok());
+    auto g1_off = loss_off.gradient(pred, target);
+
+    // 第1次（门关）与关闭版逐位一致
+    DEBUG_EXPECT_TRUE(g1_on.ok() && g1_off.ok());
+    for (size_t i = 0; i < g1_on.value().size(); ++i) {
+        DEBUG_EXPECT_FLOAT_EQ(g1_on.value().values()[i], g1_off.value().values()[i], 0.0f);
+    }
+
+    // 持续收敛 39 次后 EMA≈0.021 < 0.5 → 门开：梯度应与关闭版不同
+    std::vector<float> grad_on_v, grad_off_v;
+    for (int k = 0; k < 39; ++k) {
+        auto a = loss_on.gradient(pred, target);
+        auto b = loss_off.gradient(pred, target);
+        DEBUG_EXPECT_TRUE(a.ok() && b.ok());
+        if (k == 38) {   // 第40次（门开）
+            grad_on_v.assign(a.value().values().begin(), a.value().values().end());
+            grad_off_v.assign(b.value().values().begin(), b.value().values().end());
+        }
+    }
+    float diff = 0.0f;
+    for (size_t i = 0; i < grad_on_v.size(); ++i) diff += std::fabs(grad_on_v[i] - grad_off_v[i]);
+    DEBUG_EXPECT_TRUE(diff > 1e-9f);   // 开顶生效（EMA 门开）
+}
+
+// ==============================================================================
 // main 入口
 // ==============================================================================
 // ==============================================================================

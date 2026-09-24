@@ -20,6 +20,13 @@
   - **测试**：`test_yolov8_loss` 新增 4 用例——关闭时权重全 1.0、开启后权重单调且 clamp、`exp_neg_clamp` 与标量对齐（1e-5）、缺省 vs 显式 false 损失/梯度逐位一致回归；**20/20 通过**
   - **配置文本链路补全（后续修复）**：`config_parser` 的 `loss.params` 原先只解析 `string`/`number`，**JSON 布尔被丢弃**、number 存为 `double` 而 loss/assigner 只 `any_cast<float>/<int>/<bool>`——导致 preset JSON 里的数字/布尔参数到不了分配器。修复：parser 接受 `is_boolean()`；`Yolov8Loss::setup` 与 `TaskAlignedAssigner::configure` 的 `read_float`/`read_int`/`read_bool` 增加 `double` 回退；默认 preset `YOLOV8N_JSON` 的 loss 段显式写入三键（`center_weight: false` 等，行为不变）。`test_yolov8_loss` 20/20 复验通过
 
+- **YOLOv8 损失 top_boost 最佳锚点开顶（中心距离权重的修复式增强，2026-09-24）**：
+  - **背景**：训练实测发现负样本废框全部抑制后（`negMax≈0`），完美预测框的置信度仍持续下降——根因是 soft×w 天花板使最佳正样本 `target = max_iou×w < 1`，而 `÷na` 的 BCE 梯度 `(p−t)/na` 在负样本梯度归零后是唯一剩余梯度，把 `p` 持续拉向 `t<1`；经讨论确认边缘正样本的低 target（偏离越多越接近废框）与 `÷na`（防早期梯度爆炸毁掉预选框）均为有意设计，唯一缺口是「最佳样本没有 1.0 可收敛」
+  - **语义**：negMax 的 EMA 惯性量低于阈值时，对每 GT 对齐度最高（target_scores 最大）的正样本 anchor，其正类分类 target 提为 1.0——其余正样本的 soft×w 衰减曲线**一字不改**；门控用 EMA 惯性量而非单点/硬闩锁：防多图批次 negMax 反弹导致 target 振荡、防偶发「诈0」批次误开门，真实回归也能自然回关
+  - **配置**：`yolov8_loss` setup 新增三键 `top_boost`（bool，默认 `true` 开启）/`top_boost_negmax`（float，默认 `0.5` 门控阈值）/`top_boost_ema`（float，默认 `0.9` EMA 惯性系数）；`TrainConfig` 同名三字段经 `DAGTrainer::run` 注入 loss setup
+  - **实现**：前向 `compute_loss_impl` 与反向 `compute_loss_impl_with_grad` 同步实现门控（EMA 更新在 `last_neg_max_p_` 重置之前）与开顶（gt_best_anchor 表）
+  - **测试**：`test_yolov8_loss` 新增 2 用例——门关时开/关逐位一致；持续收敛 40 次后 EMA 门开、梯度与关闭版不同。**22/22 通过**
+
 - **R1–R6 空闲机墙钟验收（用户实测，2026-09-22）**：
   - **硬件**：CPU AMD R9 9955HX；OpenGL AMD Radeon 610M；DX12 NVIDIA RTX 5090
   - **对照**（「原」= 用户给定基线；「现」= R1–R6 合入后）：
