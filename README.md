@@ -11,6 +11,12 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
+### YOLOv8 TAA 中心距离权重（可选，默认关闭，2026-09-24）
+
+- **语义**：对 TAA topk 正样本按距 GT 中心远近制衡，`w = clamp(exp(-d²/2σ²), w_min, 1)`；**分配结果不变，权重只调制损失**（box/DFL 损失与梯度 ×w、正类 soft 标签 `t=soft×w`、box/DFL 分母 `num_pos→Σw`）
+- **配置**：`center_weight`（默认 false）/`center_sigma`（0.5）/`center_weight_min`（0.5）；关闭时行为逐位不变（回归测试保证）
+- **支撑**：`exp_neg_clamp` 向量化内核（AVX-512F/AVX2/标量）+ `center_weight_shader.h`（GLSL+HLSL，尚无调度方，待 GPU 常驻分配路径接入）；`test_yolov8_loss` 20/20
+
 ### R1–R6 空闲机墙钟验收（2026-09-22）
 
 - **硬件**：CPU R9 9955HX / GL Radeon 610M / DX12 RTX 5090

@@ -11,6 +11,14 @@
 
 ### ✨ Added
 
+- **YOLOv8 训练 TAA 中心距离权重（可选，默认关闭，2026-09-24）**：
+  - **语义**：对 Task-Aligned 分配器选出的 topk 正样本做制衡——距 GT 中心越近权重越高，`w = clamp(exp(-d²/2σ²), w_min, 1)`（`d` 为 anchor 网格中心到所分配 GT 中心的像素距离，`σ_px = center_sigma × max(gt_w, gt_h)`）；**分配结果不变**，权重只调制损失；`w` 为几何常量与预测无关，反向无需求导
+  - **配置**：`center_weight`（bool，默认 `false` 关闭）、`center_sigma`（float，默认 `0.5`）、`center_weight_min`（float，默认 `0.5`），经 `yolov8_loss` 的 `assigner_keys` 透传给分配器
+  - **接口**：`AssignerResult` 新增 `target_weights` 字段（空向量 = 未启用，消费端按全 1.0）；`yolov8_loss` 前向（`compute_loss_impl`）与反向（`compute_loss_impl_with_grad`）同步消费——box/DFL 损失与梯度 ×w、正类 soft 标签 `t = soft×w`、box/DFL 归一化分母 `num_pos → Σw`（关闭时 `Σw==num_pos` 行为不变；cls 分母不变）
+  - **CPU 内核**：`cpu_dispatch` 新增向量化 `core::exp_neg_clamp(x, w, n, w_min)`（`w = clamp(exp(-x), w_min, 1)`）——AVX-512F（16 宽，`_mm512_scalef_ps` 实现，MSVC `/arch:AVX2` 下可编译）→ AVX2（8 宽，位技巧 2^k）→ 标量 `std::exp` 三级运行时路由；exp 用 2^r 泰勒多项式近似（误差 ~1e-8）；assigner 标量收集 `x = d²/2σ²` 后批量调内核
+  - **GPU 着色器**：新增 `gpu/shaders/center_weight_shader.h`（GLSL 430 + HLSL，与 `exp_neg_clamp` 语义一致），供 GPU 常驻训练路径（分配阶段 GPU 常驻时避免回传）后续接入；当前仅着色器源码、尚无调度方（TODO）
+  - **测试**：`test_yolov8_loss` 新增 4 用例——关闭时权重全 1.0、开启后权重单调且 clamp、`exp_neg_clamp` 与标量对齐（1e-5）、缺省 vs 显式 false 损失/梯度逐位一致回归；**20/20 通过**
+
 - **R1–R6 空闲机墙钟验收（用户实测，2026-09-22）**：
   - **硬件**：CPU AMD R9 9955HX；OpenGL AMD Radeon 610M；DX12 NVIDIA RTX 5090
   - **对照**（「原」= 用户给定基线；「现」= R1–R6 合入后）：
@@ -160,6 +168,8 @@
 - **配置/持久化文件路径错误**（`examples/灵枢/src/llm_chat_service.cpp`）：`api.config`、`chat_history.json` 与对话记录文件路径由 `std::filesystem::current_path()` 改为 `file::get_executable_path().parent_path()`（`include/file/path.hpp`），以 exe 所在目录为准（双击 exe / 任意工作目录启动均正确定位）
 
 ### 🔄 Changed
+
+- **`AssignerResult` 扩展 + Yolov8Loss 归一化分母条件性改变**（2026-09-24）：`AssignerResult` 新增 `target_weights`（空 = 未启用）；box/DFL 归一化分母由 `num_pos` 改为 `Σw`（中心权重关闭时 `Σw==num_pos`，行为逐位不变、回归测试保证）；正类 soft 标签 `t = soft×w`；cls 分母不变
 
 - **LLM 后端惰性构建**（`examples/灵枢/src/llm_chat_service.{h,cpp}` + `src/app.cpp`）：`init()` 不再创建 client；新增 `ensure_client()`——仅当 `send_message` 触发且（client 未构建 或 当前模型与上次构建模型不一致）时才 `create_llm_client` 重建（`built_model_` 记录构建时模型）；`reconfigure` 仅更新配置并置空 `built_model_`，不立即重建；`app.cpp` 移除初始化失败回退 stub 的逻辑，对话服务始终使用真实 `llm_chat_service`（其余视图服务仍为 stub）
 

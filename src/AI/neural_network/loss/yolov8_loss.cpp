@@ -93,9 +93,10 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
             if (auto s = std::any_cast<std::string>(&at->second)) assigner_type = *s;
         } catch (...) {}
     }
-    // 收集分配器专用参数（topk/alpha/beta/eps 等）
+    // 收集分配器专用参数（topk/alpha/beta/eps/中心权重 等）
     std::map<std::string, std::any> assigner_params;
-    const char* assigner_keys[] = {"topk", "alpha", "beta", "eps", "min_iou"};
+    const char* assigner_keys[] = {"topk", "alpha", "beta", "eps", "min_iou",
+                                   "center_weight", "center_sigma", "center_weight_min"};
     for (const char* kv : assigner_keys) {
         auto it = params.find(kv);
         if (it != params.end()) assigner_params[kv] = it->second;
@@ -453,6 +454,8 @@ float Yolov8Loss::compute_loss_impl(
     res.target_classes.resize(na, -1);
     res.target_boxes.resize(na);
     res.target_scores.resize(na, 0.0f);
+    // 中心权重：分配器未启用时为空 → 全 1.0（行为不变）
+    res.target_weights.resize(na, 1.0f);
     // 兜底：TAA 未产生正样本但有 GT 时，按每 GT 最佳 IoU 贪心分配，确保 box/DFL 可学习
     if (res.num_pos == 0 && !gts.empty()) {
         std::vector<bool> used(na, false);
@@ -483,6 +486,12 @@ float Yolov8Loss::compute_loss_impl(
     for (size_t ai = 0; ai < na; ++ai) {
         if (res.target_classes[ai] >= 0) ++num_pos;
     }
+    // 中心权重总和：box/DFL 归一化分母（关闭时全 1.0 → Σw == num_pos，行为不变）
+    float wsum = 0.0f;
+    for (size_t ai = 0; ai < na; ++ai) {
+        if (res.target_classes[ai] >= 0) wsum += res.target_weights[ai];
+    }
+    wsum = std::max(wsum, 1e-6f);
     last_num_pos_ = num_pos;
     last_num_neg_high_ = 0;
     last_neg_max_p_ = 0.0f;
@@ -493,6 +502,7 @@ float Yolov8Loss::compute_loss_impl(
         const auto& a = anchors[ai];
         int cls_t = res.target_classes[ai];
         if (cls_t >= 0) {
+            const float w = res.target_weights[ai];   // 中心距离权重（[w_min,1]）
             // 正样本：CIoU + 软标签 BCE + DFL（统一 ltrb，DFL 为目标格单位）
             const training::Target& tb = res.target_boxes[ai];   // 绝对像素 ltrb
             float soft = res.target_scores[ai];
@@ -501,12 +511,12 @@ float Yolov8Loss::compute_loss_impl(
             const float pa_w=std::max(0.0f,a.bbox[2]-a.bbox[0]), pa_h=std::max(0.0f,a.bbox[3]-a.bbox[1]);
             const float t_cx=(tb.l+tb.r)*0.5f, t_cy=(tb.t+tb.b)*0.5f;
             const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
-            box_loss += ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
+            box_loss += w * ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
             for (int c = 0; c < num_classes_; ++c) {
-                // 正类目标=soft（对齐官方 soft one-hot；非硬 1.0）。
+                // 正类目标=soft×w（对齐官方 soft one-hot + 中心制衡：越近 GT 中心目标越高）。
                 // 硬 1.0 会把所有被 TAA 标成正样本的 anchor 拉到 100% 置信度，
-                // 匹配差的正样本也会变成 100% 废框；soft 随对齐质量封顶。
-                float t = (c == cls_t) ? soft : 0.0f;
+                // 匹配差的正样本也会变成 100% 废框；soft×w 随对齐质量与中心距离封顶。
+                float t = (c == cls_t) ? soft * w : 0.0f;
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
@@ -530,9 +540,9 @@ float Yolov8Loss::compute_loss_impl(
                                                            raw_target));
                 bool is_clamped = (raw_target != target_pos);
                 if (!is_clamped) {
-                    // 目标在有效范围内：正常 DFL loss
-                    dfl_loss += dfl_true_grad(reg_dist2.data() + coord * reg_max_, reg_max_,
-                                              target_pos, dg2);
+                    // 目标在有效范围内：正常 DFL loss（×中心权重）
+                    dfl_loss += w * dfl_true_grad(reg_dist2.data() + coord * reg_max_, reg_max_,
+                                                  target_pos, dg2);
                 }
                 // is_clamped 时跳过 DFL loss（目标超出 DFL 表示范围）
             }
@@ -551,12 +561,12 @@ float Yolov8Loss::compute_loss_impl(
         }
     }
 
-    float bl = (num_pos>0)?box_loss/num_pos:0.0f;
+    float bl = (num_pos>0)?box_loss/wsum:0.0f;
     // cls_loss 归一化：负样本参与时除以全 anchor 数 na（实测单图 200 轮可让正样本收敛到完美框、
     // 冗余 anchor 分数降低到仅余少数高置信残框）；不参与时除以最终正样本数（非循环内流式计数）。
     // 曾试改÷tss：单图 tss≈1 时 cls 梯度放大约 8400× → 验证零框，已回退。
     float cl = cls_loss / static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
-    float dl = (num_pos>0)?dfl_loss/num_pos:0.0f;
+    float dl = (num_pos>0)?dfl_loss/wsum:0.0f;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
     last_value_ = box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
     return last_value_;
@@ -676,6 +686,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     res.target_classes.resize(na, -1);
     res.target_boxes.resize(na);
     res.target_scores.resize(na, 0.0f);
+    // 中心权重：分配器未启用时为空 → 全 1.0（行为不变）
+    res.target_weights.resize(na, 1.0f);
     // 兜底：TAA 未产生正样本但有 GT 时，按每 GT 最佳 IoU 贪心分配，确保 box/DFL 可学习
     if (res.num_pos == 0 && !gts.empty()) {
         std::vector<bool> used(na, false);
@@ -706,6 +718,12 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     for (size_t ai = 0; ai < na; ++ai) {
         if (res.target_classes[ai] >= 0) ++num_pos;
     }
+    // 中心权重总和：box/DFL 梯度归一化分母（关闭时全 1.0 → Σw == num_pos，行为不变）
+    float wsum = 0.0f;
+    for (size_t ai = 0; ai < na; ++ai) {
+        if (res.target_classes[ai] >= 0) wsum += res.target_weights[ai];
+    }
+    wsum = std::max(wsum, 1e-6f);
     const float cls_denom =
         static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
 
@@ -723,6 +741,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
 
         int cls_t = res.target_classes[ai];
         if (cls_t >= 0) {
+            const float w = res.target_weights[ai];   // 中心距离权重（[w_min,1]）
             const training::Target& tb = res.target_boxes[ai];   // 绝对像素 ltrb
             float soft = res.target_scores[ai];
 
@@ -732,14 +751,15 @@ float Yolov8Loss::compute_loss_impl_with_grad(
             const float t_cx=(tb.l+tb.r)*0.5f, t_cy=(tb.t+tb.b)*0.5f;
             const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
 
-            // ── CIoU 损失 + 梯度 ──
+            // ── CIoU 损失 + 梯度（×中心权重；w 为几何常量，无需对 w 求导）──
             float ciou = ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
-            box_loss += ciou;
+            box_loss += w * ciou;
 
-            // CIoU 梯度 w.r.t. (cx,cy,w,h)
+            // CIoU 梯度 w.r.t. (cx,cy,w,h)，随后统一 ×w（覆盖 CIoU 主路径与 clamp 线性路径）
             float d_cx, d_cy, d_w, d_h;
             ciou_grad(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h,
                       d_cx, d_cy, d_w, d_h);
+            d_cx *= w; d_cy *= w; d_w *= w; d_h *= w;
 
             // 反向: (cx,cy,w,h) → 绝对像素 ltrb 梯度
             float d_abs_l, d_abs_t, d_abs_r, d_abs_b;
@@ -761,13 +781,13 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 for (int j = 0; j < reg_max_; ++j) {
                     size_t idx = a.reg_off + static_cast<size_t>(coord*reg_max_+j)*H_W;
                     if (idx < pred_size)
-                        grad_out[idx] += box_weight_ * d_reg[j] / num_pos;
+                        grad_out[idx] += box_weight_ * d_reg[j] / wsum;
                 }
             }
 
-            // ── soft one-hot BCE：正类 t=soft，其余 t=0；梯度 d=(p-t)/denom ──
+            // ── soft one-hot BCE：正类 t=soft×w，其余 t=0；梯度 d=(p-t)/denom ──
             for (int c = 0; c < num_classes_; ++c) {
-                float t = (c == cls_t) ? soft : 0.0f;
+                float t = (c == cls_t) ? soft * w : 0.0f;
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
@@ -788,25 +808,25 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                                                            raw_target));
                 bool is_clamped = (raw_target != target_pos);
                 if (!is_clamped) {
-                    // 目标在有效范围内：正常 DFL loss + dfl_backward 梯度
+                    // 目标在有效范围内：正常 DFL loss + dfl_backward 梯度（×中心权重）
                     float d_reg2[64];
                     float dfl_v = dfl_true_grad(reg_dist.data() + coord * reg_max_, reg_max_,
                                                 target_pos, d_reg2);
-                    dfl_loss += dfl_v;
+                    dfl_loss += w * dfl_v;
                     for (int j = 0; j < reg_max_; ++j) {
                         size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
                         if (idx < pred_size)
-                            grad_out[idx] += dfl_weight_ * d_reg2[j] / num_pos;
+                            grad_out[idx] += w * dfl_weight_ * d_reg2[j] / wsum;
                     }
                 } else {
                     // 目标被 clamp：跳过 DFL loss，CIoU 梯度走线性路径
-                    // d_dec[coord] 已在上方 CIoU 段计算（绝对 ltrb → decoded 梯度）
+                    // d_dec[coord] 已在上方 CIoU 段计算（绝对 ltrb → decoded 梯度，已含 ×w）
                     // 线性路径：每个 bin 的梯度 = d_dec（常数，不依赖 softmax 分布）
                     // 绕过 dfl_backward 的 softmax 瓶颈，让 CIoU 梯度直接回传
                     for (int j = 0; j < reg_max_; ++j) {
                         size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
                         if (idx < pred_size)
-                            grad_out[idx] += dfl_weight_ * d_dec[coord] / num_pos;
+                            grad_out[idx] += dfl_weight_ * d_dec[coord] / wsum;
                     }
                 }
             }
@@ -828,9 +848,9 @@ float Yolov8Loss::compute_loss_impl_with_grad(
         }
     }
 
-    float bl = (num_pos>0)?box_loss/num_pos:0;
+    float bl = (num_pos>0)?box_loss/wsum:0;
     float cl = cls_loss / cls_denom;
-    float dl = (num_pos>0)?dfl_loss/num_pos:0;
+    float dl = (num_pos>0)?dfl_loss/wsum:0;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
     return box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
 }

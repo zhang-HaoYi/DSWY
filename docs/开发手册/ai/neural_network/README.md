@@ -96,7 +96,7 @@ neural_network/
 │   ├── tensor.h            # 张量类（aligned_vector<float> 动态对齐存储，含 grad_ 梯度、逐元素运算）
 │   ├── gemm.h              # 通用矩阵乘法（纯运行时路由，无条件编译）
 │   ├── aligned_allocator.h # 运行时动态对齐分配器（AVX-512=64B / AVX2=32B / SSE=16B）
-│   └── cpu_dispatch.h      # CPU 运算分发（单例，init 时检测指令集并设置对齐值）
+│   └── cpu_dispatch.h      # CPU 运算分发（单例，init 时检测指令集并设置对齐值；含 exp_neg_clamp 向量化内核：AVX-512F/AVX2/标量路由）
 ├── registry/               # 注册表
 │   ├── operator_registry.h # 算子注册表（含布局声明 + get_layout 查询）
 │   ├── builtin_registry.h  # 内置组件统一注册入口（ensure_built_in_registered 幂等）
@@ -137,8 +137,8 @@ neural_network/
 │   ├── lr_scheduler.h      # Step / Cosine / Exponential 学习率调度
 │   ├── trainer.h           # 训练器（梯度积累 + MSE + 检查点）
 │   ├── dag_trainer.h       # DAG 训练器（build 支持 dataset 参数自动解析 num_classes auto；val/test no_grad 纯推理评估 val_loss/test_loss；vis_dir 默认走 ModelManager 标准路径）
-│   ├── assigner.h          # 目标分配器基类（GT→预测框 正负样本分配）
-│   └── task_aligned_assigner.h # Task-Aligned 分配器（center-in-GT + 预测框中心门控 + 可选 min_iou）
+│   ├── assigner.h          # 目标分配器基类（GT→预测框 正负样本分配；AssignerResult 含 target_weights 中心距离权重）
+│   └── task_aligned_assigner.h # Task-Aligned 分配器（center-in-GT + 预测框中心门控 + 可选 min_iou + 可选中心距离权重）
 ├── loss/                   # 损失函数
 │   └── yolov8_loss.h       # YOLOv8 联合损失（CIoU + BCE + DFL；format_loss 含 pos/negHi/negMax 诊断）
 ├── data/                   # 数据加载

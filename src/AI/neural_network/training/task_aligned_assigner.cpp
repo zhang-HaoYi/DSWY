@@ -9,6 +9,7 @@
 // 5. 未被分配者标记负样本（class_id = -1，score = 0）
 
 #include "AI/neural_network/training/task_aligned_assigner.h"
+#include "AI/neural_network/core/cpu_dispatch.h"
 
 #include <algorithm>
 #include <cmath>
@@ -42,6 +43,19 @@ void TaskAlignedAssigner::configure(const std::map<std::string, std::any>& param
     read_float("beta", beta_);
     read_float("eps", eps_);
     read_float("min_iou", min_iou_);
+    // 中心距离权重参数（默认关闭，行为不变）
+    auto read_bool = [&](const std::string& key, bool& out) {
+        auto it = params.find(key);
+        if (it != params.end()) {
+            try {
+                if (auto p = std::any_cast<bool>(&it->second)) out = *p;
+                else if (auto p = std::any_cast<int>(&it->second)) out = (*p != 0);
+            } catch (...) {}
+        }
+    };
+    read_bool("center_weight", center_weight_);
+    read_float("center_sigma", center_sigma_);
+    read_float("center_weight_min", center_weight_min_);
 }
 
 // ─── 内部 sigmoid（数值稳定）───
@@ -200,6 +214,40 @@ mylib::result<AssignerResult> TaskAlignedAssigner::assign(
                 result.target_scores[i] = std::min(
                     1.0f, result.target_scores[i] * max_iou / (best + eps_));
             }
+        }
+    }
+
+    // ── 4. 中心距离权重（可选）：对 topk 正样本制衡 ──
+    // w = clamp(exp(-d²/2σ²), w_min, 1)，d = anchor 网格中心到所分配 GT 中心的距离，
+    // σ = center_sigma × max(gt_w, gt_h)（相对 GT 长边，尺度自适应）。
+    // anchor 中心与 GT 框均为几何常量 → w 与预测无关，反向无需对 w 求导。
+    // 关闭时全 1.0（等价于无权重）；负样本恒 1.0（不参与 box/DFL/正类 soft）。
+    result.target_weights.assign(num_pred, 1.0f);
+    if (center_weight_ && result.num_pos > 0) {
+        // 标量收集 x = d²/2σ²（gather 模式不宜向量化），exp/clamp 走 SIMD 批量内核
+        std::vector<std::pair<float, size_t>> pos_x;   // (x 值, anchor 索引)
+        pos_x.reserve(static_cast<size_t>(result.num_pos));
+        for (size_t i = 0; i < num_pred; ++i) {
+            const int gi = result.target_gt_inds[i];
+            if (gi < 0) continue;
+            const Target& gt = gt_targets[static_cast<size_t>(gi)];
+            const float gt_cx = (gt.l + gt.r) * 0.5f;
+            const float gt_cy = (gt.t + gt.b) * 0.5f;
+            const float gt_scale = std::max(gt.r - gt.l, gt.b - gt.t);
+            const float dx = anchor_centers[i].first - gt_cx;
+            const float dy = anchor_centers[i].second - gt_cy;
+            const float sigma = center_sigma_ * gt_scale;
+            const float denom = 2.0f * sigma * sigma;
+            const float x = (denom > eps_) ? (dx * dx + dy * dy) / denom : 0.0f;  // 退化 GT：不衰减
+            pos_x.emplace_back(x, i);
+        }
+        // 批量计算 w = clamp(exp(-x), w_min, 1)（AVX-512 → AVX2 → 标量 运行时路由）
+        const size_t np = pos_x.size();
+        std::vector<float> xs(np), ws(np);
+        for (size_t k = 0; k < np; ++k) xs[k] = pos_x[k].first;
+        core::exp_neg_clamp(xs.data(), ws.data(), np, center_weight_min_);
+        for (size_t k = 0; k < np; ++k) {
+            result.target_weights[pos_x[k].second] = ws[k];
         }
     }
 

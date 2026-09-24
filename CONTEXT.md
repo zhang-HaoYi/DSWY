@@ -15,6 +15,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **YOLOv8 TAA 中心距离权重（可选，默认关闭，2026-09-24）** | ✅ | 分配结果不变、权重只调制损失：`w = clamp(exp(-d²/2σ²), w_min, 1)`；权重经 `AssignerResult.target_weights` 传递（空 = 全 1.0）；box/DFL 归一化分母 `num_pos → Σw`（关闭时逐位不变）；新增 `exp_neg_clamp` 向量化内核 + `center_weight_shader.h`（尚无调度方）。`test_yolov8_loss` 20/20 |
 | **R1–R6 · 传输同步/描述符/并窗/命令池 + 空闲机验收（1.14.34 续，2026-09-22）** | ✅ | **R1** transfer_fence（fence 3092→1276）；**R2** `compute_context` 池联动 keep（clear=277/keep=1）；**R3** 关批窗 6 处 upload 并窗；**R4** 传输常驻 DIRECT/COPY 命令池；**R5** fence 分项 `sum≡总`（DX12 1246=368+878）；**R8** 7 段墙钟；**R6** 关批预下载（batch_split 仍 150）；**R7 未做**。**空闲机**：DX12 **0.5s/3.8s**（目标 1.5/4.5 **达成**）、GL 0.7/10s。提交 `257fb47a`/`d0a78277`/`e5f0c258` |
 | **R1 · RHI P0 · DX12 传输同步 fence 衔接（1.14.34 续，2026-09-22）** | ✅ | `dx12_context.h` + `dx12_device.h`：四传输入口（`upload_buffer_to_gpu` / `download_buffer_from_gpu` / `download_buffers_from_gpu` / `flush_pending_uploads`）由「DIRECT→COPY→DIRECT 各一次 CPU `wait_for_queue`」改为专用 `m_transfer_fence` + `submit_transfer_three_phase`——阶段间 GPU `queue->Wait` 衔接、CPU 仅终点一次 `wait_for_gpu`。守卫：COPY 列表禁 TRANSITION；阶段2未提交不 `Wait(F2)`；阶段2失败批量仍回迁；暂存无条件归还；开关 `k_use_transfer_queue_wait` 回退旧三段阻塞。**观测**：`fence_wait` **3092→1276**（↓58.7%），反例开关 false 回升 **3092**；`flush/dl/wu/up/term_mid=0`、`multi_dl=0`、`dispatch=34989`。**回归**：bench_dx12 3/3、bench 2/2、c2f 22/22（`max_diff=1.49012e-08`）、optimizer 9/9、training_e2e 1/1、upsample 14/14、detect_head 10/10、command_queue_triple 3/3、all_gpu --dx12 16/16；`test_dag_trainer` 7/7（退出 0xC0000409 既有）。**质量门审查子代理被用户误关，未完成独立复审**（实现轮自测全绿）。 |
 | **GPU 常驻训练性能优化 P0–N3（1.14.34 续，2026-09-22）** | ✅ | 方案 `411d2410`；实现 `4fa2113b`+`c1cfe499`+N1–N3（upsample/Detect/合并同步）。**C1/C2**：设备一致性 + 最小上下载；批内禁 IO 观测 `flush/dl/wu/up/term_mid` 全 0；`batch_split` 420→150、`fence_wait` 23732→3092、`uav_barrier` −68%、`multi_dl` 30→0。**墙钟（用户空闲机非噪声）**：DX12 bs=1 3.1→**2.1s**、bs=16 6.6→**5.1s**（目标 1.5/4.5 **未达**）；GL 追平 CPU。**N 后 DX12 未再进一步** ⇒ 下一步只读排查 RHI 基层（同步/提交模型），本轮未改 RHI 语义。回归：benchmark、c2f、upsample 14/14、detect_head 10/10 等全绿 |
@@ -114,6 +115,10 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - **my-cloud 私有云系统**：分离架构、自定义轻量级数据库、仿百度网盘 UI（**当前已搁置**）
 - **AI CLI 终端 UI 模式**：交互式主菜单 + 参数表单（**已归档，待重新开题**）
 
+## 架构决策记录（ADR 摘要）
+
+- **[2026-09-24] YOLOv8 中心距离权重设计为「损失侧调制」而非改 TAA 对齐度** → 原因：保持官方 Task-Aligned 分配语义、可独立 A/B 开关 → 影响：分配结果与官方对齐，权重经 `AssignerResult.target_weights` 传递（空 = 未启用按全 1.0），box/DFL 归一化分母条件性变为 `Σw`；GPU 接入待 GPU 常驻分配路径（`center_weight_shader.h` 已备源码、尚无调度方）。
+
 ## 进行中
 
 - **bitmap_manager 负载感知全线接入**：已完成，dag_scheduler 集成 bitmap、decide_subtask_count 全线启用（forward/backward/权重更新）
@@ -135,6 +140,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - **混合架构完善（P1）**：补齐 Transformer 标准组件（LayerNorm / FFN / PE / Dropout），实现 Attention GPU 路径，提供混合管线配置示例与测试。详见「神经网络分支架构审查」
 
 ### 中优先
+- **`center_weight_shader.h` 尚无调度方**（2026-09-24）：TAA 中心距离权重的 GLSL+HLSL 着色器已就位，待 GPU 常驻分配路径接入（分配阶段 GPU 常驻时避免回传）；接入前权重计算由 CPU `exp_neg_clamp` 内核承担
 - **多任务学习（P2）**：扩展 `NetworkConfig` 支持多 loss + 多 head + 任务权重，`DAGTrainer` 支持多梯度回传 + 辅助监督点。依赖 P1
 - **MoE 架构（P3）**：实现 Expert / Gating / Top-K 选择 / Load Balancing Loss。依赖 P2
 - 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）（注意：`concat` 的 GPU 前向另有**独立**缺陷——全 GPU 输入时静默错值，✅ 已修（1.14.27，`382782b9`），**本行指的是 uniform 命名迁移**，勿与已修的缺陷混为一谈）

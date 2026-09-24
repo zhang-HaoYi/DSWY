@@ -14,7 +14,7 @@
 - **损失函数**：MSE/CrossEntropy/BinaryCrossEntropy/Focal/Huber/CIoU/DFL/Yolov8Loss（联合）
 - **DAG 构建器**：从配置的 connections 构建拓扑序 + 张量路由表
 - **DAGTrainer**：按 DAG 拓扑执行前向/反向，支持 skip connection 多输入；检测损失（yolov8）走整批 [B,C,H,W] 一次前向（标准 BN 语义）+ 逐样本损失/梯度切片 + 整批一次反向（Phase4 批化）；val/test 纯推理评估（no_grad `forward_impl_` + `evaluate_loss` 取 val_loss/test_loss，索引走 Dataset 基类统一 `indices_by_split`，空则回退 train）
-- **目标分配器**：AssignerBase + TaskAlignedAssigner（配置驱动注册；TAA `align=score^α×IoU^β`，α=0.5/β=6.0/topk=13 官方默认，已接入 Yolov8Loss 令 CIoU/DFL 真值梯度在正样本生效）
+- **目标分配器**：AssignerBase + TaskAlignedAssigner（配置驱动注册；TAA `align=score^α×IoU^β`，α=0.5/β=6.0/topk=13 官方默认，已接入 Yolov8Loss 令 CIoU/DFL 真值梯度在正样本生效；可选中心距离权重——默认关闭，`w=clamp(exp(-d²/2σ²), w_min, 1)` 只调制损失、不改变分配结果，经 `AssignerResult.target_weights` 传递）
 - **训练/推理框架**：Optimizer/LRScheduler/DataLoader/InferenceEngine DAG 模式+DFL decode+NMS
 - **版本路由与运行时调度**、GEMM 优化与 CPU 能力检测
 - **YOLOv8 预设**：yolov8n/s/m/l/x 五种规模的 JSON 配置（含 connections）
@@ -33,7 +33,7 @@ AI/neural_network/
 │   ├── loss.h                   # 损失函数基类（含 format_loss）
 │   ├── config.h                 # 配置结构（含 connections + input_index）
 │   ├── aligned_allocator.h      # 运行时动态对齐分配器（AVX-512=64B / AVX2=32B / SSE=16B）
-│   └── gemm.h / cpu_dispatch.h  # GEMM 实现与 CPU 指令集自动路由（纯运行时，无条件编译）
+│   └── gemm.h / cpu_dispatch.h  # GEMM 实现与 CPU 指令集自动路由（纯运行时，无条件编译；含 exp_neg_clamp 向量化内核）
 ├── compute/                     # GPU 计算基础设施
 │   ├── compute_device.h         # enum compute_device { CPU, RHI }
 │   └── compute_context.h        # 单例：RHI 后端自动最优/上传读回/显存预算大图保护
@@ -47,7 +47,8 @@ AI/neural_network/
 │       ├── dense_shader.h       # 全连接 forward + backward（4 shader）
 │       ├── batch_norm_shader.h  # BN stats + output + backward（3 shader）
 │       ├── conv2d_shader.h      # 卷积 forward + backward（4 shader）
-│       └── cbs_shader.h         # 融合算子推理态 Conv+BN(预折)+SiLU 单 pass forward（GLSL + DX12 HLSL）
+│       ├── cbs_shader.h         # 融合算子推理态 Conv+BN(预折)+SiLU 单 pass forward（GLSL + DX12 HLSL）
+│       └── center_weight_shader.h # TAA 中心距离权重计算（GLSL 430 + HLSL，与 exp_neg_clamp 语义一致；尚无调度方，待 GPU 常驻分配路径接入）
 ├── basic/
 │   ├── parameter.h              # 可训练参数容器（权重 + 梯度）
 │   └── basic_network.h          # 基础网络实现
@@ -82,7 +83,7 @@ AI/neural_network/
 │   ├── lr_scheduler.h           # Step / Cosine / Exponential
 │   ├── trainer.h                # 线性链训练器
 │   ├── dag_trainer.h            # DAG 训练器（GPU forward/backward 接入 + 命令批录）
-│   └── assigner.h               # 目标分配器基类 + TaskAlignedAssigner
+│   └── assigner.h               # 目标分配器基类（AssignerResult 含 target_weights）+ TaskAlignedAssigner
 ├── data/                        # 数据加载
 │   ├── dataset.h                # Dataset / Sample / Batch / DataLoader（含 indices_by_split 统一划分接口）
 │   ├── ndjson_dataset.h         # NDJSON 文本数据集

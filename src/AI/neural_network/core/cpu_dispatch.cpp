@@ -28,6 +28,128 @@ const char* gemm_impl_to_string(GemmImpl impl) {
 }
 
 // ==============================================================================
+// 向量化数学内核：w = clamp(exp(-x), w_min, 1)
+// ==============================================================================
+
+namespace {
+
+// 2^r 在 r∈[-0.5,0.5] 的泰勒系数（2^r = exp(r·ln2)，系数 = ln2^k / k!）
+constexpr float kLog2E    = 1.4426950408889634f;
+constexpr float kPoly[6] = {
+    1.0f,
+    6.9314718055994529e-1f,
+    2.4022650695910066e-1f,
+    5.5508108158304545e-2f,
+    9.6181291076284772e-3f,
+    1.3333558146428443e-3f,
+};
+constexpr float kMaxX = 87.0f;   // exp(-87) ≈ 1e-38，直接置 0（随后被 clamp 收敛）
+
+// AVX-512F 主路径：16 宽（MSVC /arch:AVX2 可编译 AVX512F 基础内联，实测验证；
+// GCC/Clang 需 -mavx512f，由 __AVX512F__ 宏守卫）
+#if defined(_MSC_VER) || defined(__AVX512F__)
+__m512 poly_2pow_r_avx512(__m512 r) {
+    __m512 p = _mm512_set1_ps(kPoly[5]);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(kPoly[4]));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(kPoly[3]));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(kPoly[2]));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(kPoly[1]));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(kPoly[0]));
+    return p;
+}
+#endif
+
+// AVX2 路径：8 宽
+#if defined(__AVX2__) || (defined(_MSC_VER) && defined(__AVX__))
+__m256 poly_2pow_r_avx2(__m256 r) {
+    __m256 p = _mm256_set1_ps(kPoly[5]);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(kPoly[4]));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(kPoly[3]));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(kPoly[2]));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(kPoly[1]));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(kPoly[0]));
+    return p;
+}
+#endif
+
+void exp_neg_clamp_scalar(const float* x, float* w, std::size_t n, float w_min) {
+    for (std::size_t i = 0; i < n; ++i) {
+        float v = (x[i] < kMaxX) ? std::exp(-x[i]) : 0.0f;
+        w[i] = std::max(w_min, std::min(1.0f, v));
+    }
+}
+
+} // anonymous namespace
+
+void exp_neg_clamp(const float* x, float* w, std::size_t n, float w_min) {
+    if (n == 0) return;
+    if (!x || !w) return;
+
+    // 运行时路由：AVX-512F → AVX2 → 标量（未 init 或无 SIMD 能力时回退标量）
+    const CPUDispatch& cpu = CPUDispatch::instance();
+    if (!cpu.is_initialized()) {
+        exp_neg_clamp_scalar(x, w, n, w_min);
+        return;
+    }
+
+#if defined(_MSC_VER) || defined(__AVX512F__)
+    if (cpu.has_avx512()) {
+        const __m512 vwmin = _mm512_set1_ps(w_min);
+        const __m512 vone  = _mm512_set1_ps(1.0f);
+        const __m512 vhalf = _mm512_set1_ps(0.5f);
+        std::size_t i = 0;
+        for (; i + 16 <= n; i += 16) {
+            __m512 t = _mm512_mul_ps(_mm512_loadu_ps(x + i), _mm512_set1_ps(-kLog2E));
+            // x ≥ 0 → t ≤ 0；用 max 保下界（t 不会低于 -kMaxX）保证 k 有界（越界时 exp≈0，随 clamp 收敛）
+            __m512 t2 = _mm512_max_ps(t, _mm512_set1_ps(-kMaxX));
+            __m512 k = _mm512_floor_ps(_mm512_add_ps(t2, vhalf));   // rint(t) ≈ floor(t+0.5)
+            __m512 r = _mm512_sub_ps(t2, k);
+            __m512 p = poly_2pow_r_avx512(r);
+            __m512 v = _mm512_scalef_ps(p, k);                       // p × 2^k（AVX512F）
+            v = _mm512_max_ps(vwmin, _mm512_min_ps(vone, v));
+            _mm512_storeu_ps(w + i, v);
+        }
+        for (; i < n; ++i) {
+            float v = (x[i] < kMaxX) ? std::exp(-x[i]) : 0.0f;
+            w[i] = std::max(w_min, std::min(1.0f, v));
+        }
+        return;
+    }
+#endif
+
+#if defined(__AVX2__) || (defined(_MSC_VER) && defined(__AVX__))
+    if (cpu.has_avx2()) {
+        const __m256 vwmin = _mm256_set1_ps(w_min);
+        const __m256 vone  = _mm256_set1_ps(1.0f);
+        const __m256 vhalf = _mm256_set1_ps(0.5f);
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            __m256 t = _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_set1_ps(-kLog2E));
+            __m256 k = _mm256_floor_ps(_mm256_add_ps(t, vhalf));     // rint(t) ≈ floor(t+0.5)
+            __m256 r = _mm256_sub_ps(t, k);
+            __m256 p = poly_2pow_r_avx2(r);
+            // p × 2^k：k 取整后构造 (k+127)<<23 位模式（AVX2 无 scalef）
+            // x≥0 保证 t≤0 → k≤0；|k| 大时 clamp 到 0 指数（结果下溢为 0，随 clamp 收敛）
+            __m256 kc = _mm256_max_ps(_mm256_set1_ps(-126.0f), _mm256_min_ps(k, _mm256_set1_ps(127.0f)));
+            __m256i ik = _mm256_cvtps_epi32(_mm256_add_ps(kc, _mm256_set1_ps(127.0f)));
+            __m256i bits = _mm256_slli_epi32(ik, 23);
+            __m256 pow2k = _mm256_castsi256_ps(bits);
+            __m256 v = _mm256_mul_ps(p, pow2k);
+            v = _mm256_max_ps(vwmin, _mm256_min_ps(vone, v));
+            _mm256_storeu_ps(w + i, v);
+        }
+        for (; i < n; ++i) {
+            float v = (x[i] < kMaxX) ? std::exp(-x[i]) : 0.0f;
+            w[i] = std::max(w_min, std::min(1.0f, v));
+        }
+        return;
+    }
+#endif
+
+    exp_neg_clamp_scalar(x, w, n, w_min);
+}
+
+// ==============================================================================
 // CPUDispatch 单例
 // ==============================================================================
 

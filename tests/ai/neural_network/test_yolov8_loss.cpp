@@ -234,6 +234,129 @@ DEBUG_TEST_F(yolov8_loss_fixture, gradient_multibox_target_no_crash) {
 }
 
 // ==============================================================================
+// 中心距离权重（center_weight）
+// ==============================================================================
+
+#include "AI/neural_network/training/task_aligned_assigner.h"
+#include "AI/neural_network/core/cpu_dispatch.h"
+
+namespace {
+
+// 构造 4 个 anchor + 1 个 GT 的分配输入（GT: (10,10)-(50,50)，中心 (30,30)）
+struct CenterWeightInput {
+    std::vector<std::pair<float, float>> anchor_centers;
+    std::vector<std::array<float, 4>> pred_boxes;
+    std::vector<std::vector<float>> pred_scores;
+    std::vector<AI::neural_network::training::Target> gts;
+};
+
+CenterWeightInput make_center_weight_input() {
+    CenterWeightInput in;
+    using AI::neural_network::training::Target;
+    // anchor 0：GT 中心；1：GT 内远离中心；2：GT 角落；3：GT 内近中心偏上
+    in.anchor_centers = {{30.f, 30.f}, {48.f, 48.f}, {12.f, 12.f}, {30.f, 15.f}};
+    in.pred_boxes = {
+        {20.f, 20.f, 40.f, 40.f},
+        {38.f, 38.f, 58.f, 58.f},
+        {2.f, 2.f, 22.f, 22.f},
+        {20.f, 5.f, 40.f, 25.f},
+    };
+    in.pred_scores = {{0.9f}, {0.9f}, {0.9f}, {0.9f}};
+    in.gts = {{0, 10.f, 10.f, 50.f, 50.f}};
+    return in;
+}
+
+} // namespace
+
+// 关闭时（默认）：target_weights 全 1.0，行为不变
+DEBUG_TEST_F(yolov8_loss_fixture, taa_center_weight_off_all_ones) {
+    AI::neural_network::training::TaskAlignedAssigner assigner;
+    auto in = make_center_weight_input();
+    auto r = assigner.assign(in.anchor_centers, in.pred_boxes, in.pred_scores, in.gts);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& res = r.value();
+    DEBUG_EXPECT_TRUE(res.num_pos > 0);
+    DEBUG_EXPECT_EQ(res.target_weights.size(), in.anchor_centers.size());
+    for (float w : res.target_weights) DEBUG_EXPECT_FLOAT_EQ(w, 1.0f, 0.0f);
+}
+
+// 开启后：距 GT 中心越近权重越高，且 clamp 到 [w_min, 1]
+DEBUG_TEST_F(yolov8_loss_fixture, taa_center_weight_monotonic_and_clamped) {
+    AI::neural_network::training::TaskAlignedAssigner assigner;
+    std::map<std::string, std::any> params;
+    params["center_weight"] = true;
+    params["center_sigma"] = 0.5f;
+    params["center_weight_min"] = 0.5f;
+    assigner.configure(params);
+    DEBUG_EXPECT_TRUE(assigner.center_weight());
+
+    auto in = make_center_weight_input();
+    auto r = assigner.assign(in.anchor_centers, in.pred_boxes, in.pred_scores, in.gts);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& res = r.value();
+
+    // anchor0（GT 中心）权重应最高；所有正样本权重在 [0.5, 1] 内
+    float w_center = 0.0f;
+    for (size_t i = 0; i < res.target_weights.size(); ++i) {
+        const float w = res.target_weights[i];
+        DEBUG_EXPECT_GE(w, 0.5f);
+        DEBUG_EXPECT_LE(w, 1.0f);
+        if (i == 0) w_center = w;
+        else DEBUG_EXPECT_LE(w, w_center);
+    }
+    DEBUG_EXPECT_TRUE(w_center > 0.5f);   // 中心点不应被下限截断
+}
+
+// SIMD 内核 exp_neg_clamp 与标量 std::exp 对齐（含 0、中等、大值边界）
+DEBUG_TEST_F(yolov8_loss_fixture, exp_neg_clamp_matches_scalar) {
+    auto& cpu = AI::neural_network::core::CPUDispatch::instance();
+    cpu.init();   // 幂等；测试环境下确保路由可用
+
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(0.0f, 20.0f);
+    const size_t n = 257;   // 非整批大小，覆盖 SIMD 尾差回退
+    std::vector<float> x(n), w(n), w_ref(n);
+    for (size_t i = 0; i < n; ++i) x[i] = dist(rng);
+    x[0] = 0.0f;            // 下界：w == 1
+    x[1] = 200.0f;          // 上界：exp 下溢 → clamp 到 w_min
+
+    AI::neural_network::core::exp_neg_clamp(x.data(), w.data(), n, 0.25f);
+    for (size_t i = 0; i < n; ++i) {
+        w_ref[i] = std::max(0.25f, std::min(1.0f, std::exp(-x[i])));
+    }
+    DEBUG_EXPECT_FLOAT_EQ(w[0], 1.0f, 1e-6f);
+    DEBUG_EXPECT_FLOAT_EQ(w[1], 0.25f, 0.0f);
+    for (size_t i = 0; i < n; ++i) {
+        DEBUG_EXPECT_FLOAT_EQ(w[i], w_ref[i], 1e-5f);
+    }
+}
+
+// 回归：center_weight 缺省与显式 false 的损失值逐位一致
+DEBUG_TEST_F(yolov8_loss_fixture, loss_unchanged_when_center_weight_absent_or_false) {
+    const size_t total = 1209600;
+    std::vector<float> pred_data(total, 0.01f);
+    Tensor pred({total}, pred_data);
+    Tensor target({1, 5}, {0.0f, 0.2f, 0.2f, 0.8f, 0.8f});
+
+    Yolov8Loss loss_default;   // 缺省：不传 center_weight
+    auto v1 = loss_default.gradient(pred, target);
+
+    Yolov8Loss loss_off;       // 显式 false
+    std::map<std::string, std::any> params;
+    params["center_weight"] = false;
+    params["center_sigma"] = 0.5f;
+    params["center_weight_min"] = 0.5f;
+    DEBUG_EXPECT_TRUE(loss_off.setup(params).ok());
+    auto v2 = loss_off.gradient(pred, target);
+
+    DEBUG_EXPECT_TRUE(v1.ok() && v2.ok());
+    DEBUG_EXPECT_EQ(v1.value().size(), v2.value().size());
+    for (size_t i = 0; i < v1.value().size(); ++i) {
+        DEBUG_EXPECT_FLOAT_EQ(v1.value().values()[i], v2.value().values()[i], 0.0f);
+    }
+}
+
+// ==============================================================================
 // main 入口
 // ==============================================================================
 // ==============================================================================

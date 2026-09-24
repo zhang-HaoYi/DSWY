@@ -235,14 +235,16 @@ std::cout << "test_loss=" << result.test_loss << std::endl;
 YOLOv8 联合损失函数，组合 CIoU + BCE + DFL 三个子损失，通过权重系数加权求和：
 
 ```
-Loss = box_weight × CIoU/num_pos + cls_weight × BCE/na + dfl_weight × DFL/num_pos
+Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 ```
+
+> `Σw = Σ target_weights`（正样本中心距离权重之和）：**中心距离权重关闭（默认）时 `Σw == num_pos`**，与旧 `÷num_pos` 行为逐位一致；`cls` 分母不变。
 
 | 子损失 | 默认权重 | 说明 |
 |--------|----------|------|
-| CIoU | 7.5 | 仅正样本，÷ `num_pos`（**不乘 soft**） |
-| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标=**soft**（非硬 1.0）；`cls_loss_on_negatives=true` 时 ÷ `na` |
-| DFL | 1.5 | 仅正样本，÷ `num_pos`；目标越界时 **跳过该维 DFL + CIoU 线性旁路**（见下） |
+| CIoU | 7.5 | 仅正样本，÷ `Σw`（关闭中心权重时即 `num_pos`）（**不乘 soft**） |
+| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标=**soft×w**（`w` 为中心距离权重，关闭时=1.0）；`cls_loss_on_negatives=true` 时 ÷ `na` |
+| DFL | 1.5 | 仅正样本，÷ `Σw`；目标越界时 **跳过该维 DFL + CIoU 线性旁路**（见下） |
 
 > **回归记录（2026-09-22）**：曾按官方 `v8DetectionLoss` 改为 soft-as-target、box/DFL×soft÷tss、cls÷tss，并改 TAA soft 归一/CIoU align。单图训练 **loss 从 ~3 降到 ~1，但验证框从「有 100% 框」变为全无**。已 **整文件回退到 `1fa16935` 基线**（能出完美框的公式），其后分步小改（soft 正类目标、TAA soft 官方归一、中心门控等）。`val_conf` 默认 0.7→0.25 保留。
 
@@ -257,6 +259,8 @@ Loss = box_weight × CIoU/num_pos + cls_weight × BCE/na + dfl_weight × DFL/num
 **分类头 bias 初始化**：`bias_init ≈ -4.595`（prior=0.01）。
 
 **分配器**：默认 `TaskAlignedAssigner`（类默认 topk=13, α=0.5, β=6）；align = `sigmoid(score)^α × IoU^β`；**soft = `align × max_iou / max_align`**（最佳 anchor 的 soft ≈ 该 GT 最大 IoU，而非恒 1.0）。
+
+**中心距离权重（`center_weight`，默认关闭）**：对分配器选出的 topk 正样本做制衡——距 GT 中心越近权重越高。`w = clamp(exp(-d²/2σ²), w_min, 1)`，`d` 为 anchor 网格中心到所分配 GT 中心的像素距离，`σ_px = center_sigma × max(gt_w, gt_h)`；`w` 经 `AssignerResult.target_weights` 传递（空向量 = 未启用，消费端按全 1.0）。**分配结果不变，权重只调制损失**：box/DFL 损失与梯度 ×w、正类 soft 标签 `t = soft×w`、box/DFL 归一化分母 `num_pos → Σw`（cls 分母不变）；`w` 为几何常量与预测无关，反向无需求导。CPU 侧由 `core::exp_neg_clamp` 向量化内核承担（AVX-512F/AVX2/标量路由）；GPU 侧 `gpu/shaders/center_weight_shader.h`（GLSL 430 + HLSL）已备源码、尚无调度方（待 GPU 常驻分配路径接入）。
 
 **`format_loss` 诊断字段（只读，不参与反传）**：
 
@@ -284,7 +288,7 @@ public:
 
 ### AssignerBase（`training/assigner.h`）
 
-检测训练中 GT→预测框 的正负样本分配抽象接口。
+检测训练中 GT→预测框 的正负样本分配抽象接口。`AssignerResult` 含分配索引与 soft 标签，另有 `target_weights`（中心距离权重；空向量 = 未启用，消费端按全 1.0）。
 
 ### TaskAlignedAssigner（`training/task_aligned_assigner.h`）
 
@@ -294,6 +298,7 @@ public:
 3. 可选 **`min_iou`**（默认 0=关，`c9ac8072`）：`IoU ≥ min_iou` 才进候选
 4. 每 GT 按 align 降序 topk；先到先得
 5. soft = `align × max_iou / max_align`（最佳 ≈ 该 GT 最大 IoU）
+6. 可选 **中心距离权重**（默认关闭）：`w = clamp(exp(-d²/2σ²), w_min, 1)`（`d` = anchor 网格中心到所分配 GT 中心的像素距离，`σ_px = center_sigma × max(gt_w, gt_h)`），写入 `target_weights`；不改分配结果
 
 **参数**：
 
@@ -303,6 +308,9 @@ public:
 | `alpha` | 0.5 | 分类分数指数 |
 | `beta` | 6.0 | IoU 指数 |
 | `min_iou` | 0.0 | 正样本最低 IoU；`>0` 时启用（`assigner_params["min_iou"]`） |
+| `center_weight` | false | 中心距离权重开关；`true` 时计算 `target_weights`（关闭时空向量，消费端按全 1.0） |
+| `center_sigma` | 0.5 | 距离衰减尺度，`σ_px = sigma × max(gt_w, gt_h)` |
+| `center_weight_min` | 0.5 | 权重下限（clamp 下界），上限恒为 1 |
 
 ```cpp
 class TaskAlignedAssigner : public AssignerBase {

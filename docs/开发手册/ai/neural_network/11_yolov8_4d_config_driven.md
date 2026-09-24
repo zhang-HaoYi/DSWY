@@ -57,7 +57,7 @@
 | `block_order` | `string` | 与检测头一致的块顺序（新增） |
 | `strides` | `[int]` | 各尺度步长（新增，替代 `640/H` 反推） |
 | `assigner` | `string` | 目标分配器类型，走 `AssignerRegistry`（新，默认 `task_aligned`） |
-| `assigner_params` | `map` | 分配器参数（topk/alpha/beta） |
+| `assigner_params` | `map` | 分配器参数（topk/alpha/beta/min_iou；中心距离权重 `center_weight`（默认 `false`）/`center_sigma`（默认 `0.5`，σ_px = sigma×max(gt_w,gt_h)）/`center_weight_min`（默认 `0.5`），开启时 box/DFL 归一化分母 `num_pos → Σw`，分配结果不变） |
 
 > 检测头与损失**必须同读同一 `block_order`/`strides`**，否则解析错位。两者由 `NetworkConfig` 提取并注入。
 
