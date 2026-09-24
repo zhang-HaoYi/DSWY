@@ -80,6 +80,10 @@ private:
     // 用 negMax 的 EMA 做软滞回：偶发低值拉不动 EMA，持续收敛才开门，
     // 真实回归（negMax 持续走高）也能自然回关。
     mutable float negmax_ema_ = 1.0f;   // 初值 1.0 = 门关，保护前期训练
+    // 开顶诊断（日志）：首次生效打一条 _inf；此后每 500 次心跳一条，
+    // 心跳输出被开顶 anchor 坐标——坐标持续变化 = 被顶对象在换人（排障关键信号）
+    mutable bool top_boost_logged_ = false;
+    mutable int top_boost_calls_ = 0;
 
     // detect head 元数据（配置驱动，从网络配置提取）
     int num_classes_ = 80;

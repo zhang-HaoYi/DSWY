@@ -18,6 +18,7 @@
 #include "AI/neural_network/training/task_aligned_assigner.h"
 #include "AI/neural_network/registry/assigner_registry.h"
 #include "AI/neural_network/registry/loss_operators.h"
+#include "message/print.hpp"
 #include "AI/neural_network/registry/loss_registry.h"
 
 #include <cmath>
@@ -518,6 +519,30 @@ float Yolov8Loss::compute_loss_impl(
                     gt_best_anchor[static_cast<size_t>(g)] = ai2;
             }
         }
+        // 开顶诊断日志（与 backward 共用标志：只打一次首条，心跳计数合并）
+        if (!top_boost_logged_ || ++top_boost_calls_ % 500 == 0) {
+            std::string summary;
+            for (size_t g2 = 0; g2 < gt_best_anchor.size(); ++g2) {
+                if (gt_best_anchor[g2] == SIZE_MAX) continue;
+                const auto& ba = anchors[gt_best_anchor[g2]];
+                summary += " [gt" + std::to_string(g2) + ": s" +
+                           std::to_string(ba.scale_idx) + "(" +
+                           std::to_string((int)ba.cx) + "," +
+                           std::to_string((int)ba.cy) + ")]";
+            }
+            if (!top_boost_logged_) {
+                top_boost_logged_ = true;
+                print(MES::_inf, "[yolov8_loss] top_boost 开顶生效：negMax EMA=" +
+                      std::to_string(negmax_ema_) + " < 阈值=" +
+                      std::to_string(top_boost_negmax_) + "，开顶" +
+                      (summary.empty() ? std::string("无（本批无正样本）") : summary));
+            } else {
+                print(MES::_inf, "[yolov8_loss] top_boost 心跳#" +
+                      std::to_string(top_boost_calls_) + "：EMA=" +
+                      std::to_string(negmax_ema_) + "，开顶" +
+                      (summary.empty() ? std::string("无") : summary));
+            }
+        }
     }
     last_num_pos_ = num_pos;
     last_num_neg_high_ = 0;
@@ -774,6 +799,30 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 const size_t bi = gt_best_anchor[static_cast<size_t>(g)];
                 if (bi == SIZE_MAX || res.target_scores[ai2] > res.target_scores[bi])
                     gt_best_anchor[static_cast<size_t>(g)] = ai2;
+            }
+        }
+        // 开顶诊断日志：首次生效 + 每 500 次心跳（心跳坐标变化 = 被顶对象在换人）
+        if (!top_boost_logged_ || ++top_boost_calls_ % 500 == 0) {
+            std::string summary;
+            for (size_t g2 = 0; g2 < gt_best_anchor.size(); ++g2) {
+                if (gt_best_anchor[g2] == SIZE_MAX) continue;
+                const auto& ba = anchors[gt_best_anchor[g2]];
+                summary += " [gt" + std::to_string(g2) + ": s" +
+                           std::to_string(ba.scale_idx) + "(" +
+                           std::to_string((int)ba.cx) + "," +
+                           std::to_string((int)ba.cy) + ")]";
+            }
+            if (!top_boost_logged_) {
+                top_boost_logged_ = true;
+                print(MES::_inf, "[yolov8_loss] top_boost 开顶生效：negMax EMA=" +
+                      std::to_string(negmax_ema_) + " < 阈值=" +
+                      std::to_string(top_boost_negmax_) + "，开顶" +
+                      (summary.empty() ? std::string("无（本批无正样本）") : summary));
+            } else {
+                print(MES::_inf, "[yolov8_loss] top_boost 心跳#" +
+                      std::to_string(top_boost_calls_) + "：EMA=" +
+                      std::to_string(negmax_ema_) + "，开顶" +
+                      (summary.empty() ? std::string("无") : summary));
             }
         }
     }
