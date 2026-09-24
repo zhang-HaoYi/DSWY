@@ -431,8 +431,21 @@ float Yolov8Loss::compute_loss_impl(
     std::vector<GtBox> gts;
     size_t num_gts = target_size / 5;
     for (size_t i = 0; i < num_gts; ++i) {
+        // 类别 id 越界防护：cid 超出 num_classes 会使 target_classes 索引越界（读堆垃圾），
+        // 且 BCE 中 c==cls_t 永不命中 → 所有正样本被当负样本压向 0（表现为置信度阴跌至全灭）
+        const float cid_f = target_data[i*5];
+        if (!std::isfinite(cid_f) || cid_f < 0.0f || cid_f >= static_cast<float>(num_classes_)) {
+            if (!warned_cid_mismatch_) {
+                warned_cid_mismatch_ = true;
+                print(MES::_war, "[yolov8_loss] GT类别id越界: " + std::to_string(cid_f) +
+                      "（num_classes=" + std::to_string(num_classes_) + "），越界GT将被跳过。" +
+                      "请检查数据集标签的类别id是否与网络cls通道数(num_classes)配置一致——" +
+                      "不一致时所有正样本无正类监督，置信度会持续衰减至全灭");
+            }
+            continue;
+        }
         GtBox g;
-        g.cid = static_cast<int>(target_data[i*5]);
+        g.cid = static_cast<int>(cid_f);
         g.l = target_data[i*5+1] * S_px;
         g.t = target_data[i*5+2] * S_px;
         g.r = target_data[i*5+3] * S_px;
@@ -739,8 +752,21 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     std::vector<GtBox> gts;
     size_t num_gts = target_size / 5;
     for (size_t i = 0; i < num_gts; ++i) {
+        // 类别 id 越界防护：cid 超出 num_classes 会使 target_classes 索引越界（读堆垃圾），
+        // 且 BCE 中 c==cls_t 永不命中 → 所有正样本被当负样本压向 0（表现为置信度阴跌至全灭）
+        const float cid_f = target_data[i*5];
+        if (!std::isfinite(cid_f) || cid_f < 0.0f || cid_f >= static_cast<float>(num_classes_)) {
+            if (!warned_cid_mismatch_) {
+                warned_cid_mismatch_ = true;
+                print(MES::_war, "[yolov8_loss] GT类别id越界: " + std::to_string(cid_f) +
+                      "（num_classes=" + std::to_string(num_classes_) + "），越界GT将被跳过。" +
+                      "请检查数据集标签的类别id是否与网络cls通道数(num_classes)配置一致——" +
+                      "不一致时所有正样本无正类监督，置信度会持续衰减至全灭");
+            }
+            continue;
+        }
         GtBox g;
-        g.cid = static_cast<int>(target_data[i*5]);
+        g.cid = static_cast<int>(cid_f);
         g.l = target_data[i*5+1] * S_px;
         g.t = target_data[i*5+2] * S_px;
         g.r = target_data[i*5+3] * S_px;

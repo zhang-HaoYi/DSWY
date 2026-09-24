@@ -438,6 +438,24 @@ DEBUG_TEST_F(yolov8_loss_fixture, temp_compute_gradient_consistency) {
     }
 }
 
+// GT 类别 id 越界：跳过该 GT 且不越界读（历史 bug：cid 越界导致正样本全部被当负样本压向 0）
+DEBUG_TEST_F(yolov8_loss_fixture, cid_out_of_range_gt_skipped) {
+    Tensor pred = make_converged_pred();
+    // num_classes=1 的 fixture，cid=5 越界；另含一个合法 GT 保持分配非空
+    Tensor target({2, 5}, {5.0f, 0.2f, 0.2f, 0.8f, 0.8f,
+                           0.0f, 0.3f, 0.3f, 0.7f, 0.7f});
+    Yolov8Loss loss;
+    auto lv = loss.compute(pred, target);
+    DEBUG_EXPECT_TRUE(lv.ok());
+    DEBUG_EXPECT_TRUE(std::isfinite(lv.value()));
+    auto gs = loss.gradient(pred, target);
+    DEBUG_EXPECT_TRUE(gs.ok());
+    const auto& gv = gs.value().values();
+    bool all_finite = true;
+    for (float v : gv) if (!std::isfinite(v)) { all_finite = false; break; }
+    DEBUG_EXPECT_TRUE(all_finite);   // 不再读到堆垃圾
+}
+
 // ==============================================================================
 // main 入口
 // ==============================================================================
