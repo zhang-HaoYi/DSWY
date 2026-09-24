@@ -533,7 +533,12 @@ float Yolov8Loss::compute_loss_impl(
                 const size_t bi = gt_best_anchor[g2];
                 const auto& ba = anchors[bi];
                 // 被顶 anchor 的诊断：类分数 p（是否在涨）+ 解码框与 GT 的 IoU（是否就是好框）
-                const float p_b = sigmoid(cls_scores[bi][res.target_classes[bi]]);
+                // logit=原始值（区分"恰好0=读到了零区/布局错位"与"真大值"），clsmax=该 anchor 全类最大原始值
+                float clsmax_b = cls_scores[bi][0];
+                for (int c2 = 1; c2 < num_classes_; ++c2)
+                    clsmax_b = std::max(clsmax_b, cls_scores[bi][c2]);
+                const float logit_b = cls_scores[bi][res.target_classes[bi]];
+                const float p_b = sigmoid(logit_b);
                 const float iou_b = compute_iou(ba.bbox[0], ba.bbox[1], ba.bbox[2], ba.bbox[3],
                                                 res.target_boxes[bi].l, res.target_boxes[bi].t,
                                                 res.target_boxes[bi].r, res.target_boxes[bi].b);
@@ -542,6 +547,8 @@ float Yolov8Loss::compute_loss_impl(
                            std::to_string((int)ba.cx) + "," +
                            std::to_string((int)ba.cy) + ")" +
                            " p=" + std::to_string(p_b) +
+                           " logit=" + std::to_string(logit_b) +
+                           " clsmax=" + std::to_string(clsmax_b) +
                            " iou=" + std::to_string(iou_b) + "]";
             }
             if (!top_boost_logged_) {
@@ -833,7 +840,12 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 const size_t bi = gt_best_anchor[g2];
                 const auto& ba = anchors[bi];
                 // 被顶 anchor 的诊断：类分数 p（是否在涨）+ 解码框与 GT 的 IoU（是否就是好框）
-                const float p_b = sigmoid(cls_scores[bi][res.target_classes[bi]]);
+                // logit=原始值（区分"恰好0=读到了零区/布局错位"与"真大值"），clsmax=该 anchor 全类最大原始值
+                float clsmax_b = cls_scores[bi][0];
+                for (int c2 = 1; c2 < num_classes_; ++c2)
+                    clsmax_b = std::max(clsmax_b, cls_scores[bi][c2]);
+                const float logit_b = cls_scores[bi][res.target_classes[bi]];
+                const float p_b = sigmoid(logit_b);
                 const float iou_b = compute_iou(ba.bbox[0], ba.bbox[1], ba.bbox[2], ba.bbox[3],
                                                 res.target_boxes[bi].l, res.target_boxes[bi].t,
                                                 res.target_boxes[bi].r, res.target_boxes[bi].b);
@@ -842,6 +854,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                            std::to_string((int)ba.cx) + "," +
                            std::to_string((int)ba.cy) + ")" +
                            " p=" + std::to_string(p_b) +
+                           " logit=" + std::to_string(logit_b) +
+                           " clsmax=" + std::to_string(clsmax_b) +
                            " iou=" + std::to_string(iou_b) + "]";
             }
             if (!top_boost_logged_) {

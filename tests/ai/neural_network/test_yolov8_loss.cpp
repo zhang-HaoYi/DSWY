@@ -426,6 +426,18 @@ DEBUG_TEST_F(yolov8_loss_fixture, top_boost_ema_gate_opens_after_sustained_conve
     DEBUG_EXPECT_TRUE(diff > 1e-9f);   // 开顶生效（EMA 门开）
 }
 
+// [临时排障] compute/gradient 交替调用：验证两路在同一 pred 下读数是否一致
+DEBUG_TEST_F(yolov8_loss_fixture, temp_compute_gradient_consistency) {
+    Tensor pred = make_converged_pred();
+    Tensor target({1, 5}, {0.0f, 0.2f, 0.2f, 0.8f, 0.8f});
+    Yolov8Loss loss;   // top_boost 默认开
+    for (int k = 0; k < 30; ++k) {
+        auto lv = loss.compute(pred, target);    // forward 路径
+        auto gs = loss.gradient(pred, target);   // backward 路径
+        DEBUG_EXPECT_TRUE(lv.ok() && gs.ok());
+    }
+}
+
 // ==============================================================================
 // main 入口
 // ==============================================================================
