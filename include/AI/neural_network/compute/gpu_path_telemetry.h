@@ -48,6 +48,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -228,6 +229,33 @@ void note_prologue_upload(uint64_t bytes);
 uint64_t gpu_prologue_upload_count();
 uint64_t gpu_prologue_upload_bytes();
 
+// ==============================================================================
+// R8：分段墙钟计时（仅观测，不改语义）
+// ==============================================================================
+
+// 累计某训练分段的墙钟毫秒。稳定键（benchmark 打印用）：
+//   "prologue_upload"  — Prologue 输入/权重上传窗口
+//   "compute_batch"    — Compute 批（begin_batch → 批尾 end/flush 内的提交执行）
+//   "close_drain"      — 关批 drain（end_batch_for_cpu + 关批窗口预传）
+//   "terminal_dl"      — 终端预测下载（get_as_cpu(last_name)）
+//   "grad_epilogue"    — 梯度 Epilogue（pending 参数梯度 multi 读回）
+//   "cpu_taa_loss"     — CPU TAA loss/grad（含切片与梯度写回）
+//   "opt_step"         — optimizer.step + zero_grad
+void note_segment_ms(const char* segment, uint64_t ms);
+std::map<std::string, uint64_t> gpu_segment_ms();
+
+// RAII：析构时把本作用域墙钟累加到 segment（steady_clock；不改控制流）
+class segment_timer {
+public:
+    explicit segment_timer(const char* segment);
+    ~segment_timer();
+    segment_timer(const segment_timer&) = delete;
+    segment_timer& operator=(const segment_timer&) = delete;
+private:
+    const char* segment_;
+    std::chrono::steady_clock::time_point t0_;
+};
+
 // 观测字段快照（benchmark 一次性读取打印）
 struct gpu_observation {
     uint64_t flush_count           = 0;
@@ -255,6 +283,15 @@ struct gpu_observation {
     // N3：拆批 site 分桶 + 可选 fence wait 计数
     std::map<std::string, uint64_t> batch_split_sites;  ///< 拆批按调用点分桶
     uint64_t fence_wait_count      = 0;  ///< DX12/gl 批尾 submit_and_wait 等待次数（若易埋）
+    // R5：fence wait 分项（batch_tail / transfer / other；分项之和 ≡ fence_wait_count）
+    uint64_t fence_wait_batch_tail = 0;
+    uint64_t fence_wait_transfer   = 0;
+    uint64_t fence_wait_other      = 0;
+    // R2：描述符缓存批尾 clear/keep（dispatcher 计数；keep>0 ⇒ 池联动生效）
+    uint64_t desc_cache_clear      = 0;
+    uint64_t desc_cache_keep       = 0;
+    // R8：分段墙钟（ms 累计；键见 note_segment_ms 注释）
+    std::map<std::string, uint64_t> segment_ms;
 };
 gpu_observation gpu_observation_snapshot();
 

@@ -516,6 +516,11 @@ namespace directx12 {
             return ok;
         }
 
+        // R3：暴露窗口状态供 upload_batch_scope 嵌套判定（外层已开则内层 no-op）
+        bool is_upload_batch_active() const override {
+            return m_upload_batch_active_;
+        }
+
         // ===== 新增：从 GPU 读回数据（L2-A：改走 COPY 硬件队列，两段式） =====
         bool download_buffer_from_gpu(
             buffer* staging,
@@ -880,6 +885,9 @@ namespace directx12 {
         {
             transfer_submit_result r;
             if (!phase1_cmd || !m_context) return r;
+
+            // R5：三段式传输路径上的所有 wait_for_* 记 transfer（含链式终点与旧路径回退）
+            fence_wait_kind_guard transfer_fg(fence_wait_kind::transfer);
 
             auto* direct_q = m_context->get_command_queue();
             auto* copy_q = m_context->get_copy_command_queue();

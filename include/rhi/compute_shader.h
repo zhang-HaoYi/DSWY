@@ -549,7 +549,13 @@ namespace rhi {
                 print(MES::_log, "<ComputeDispatcher> [DIAG] cmd_buffer->end() OK");
 
                 print(MES::_log, "<ComputeDispatcher> [DIAG] calling submit_and_wait...");
-                result.success = cmd_buffer->submit_and_wait();
+                // R5：单算子同步（非批录制路径的 submit_and_wait / 拆批）记 batch_tail
+                bool submitted_ok = false;
+                {
+                    fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
+                    submitted_ok = cmd_buffer->submit_and_wait();
+                }
+                result.success = submitted_ok;
                 print(MES::_log, "<ComputeDispatcher> [DIAG] submit_and_wait returned: {}",
                       result.success ? "true" : "false");
                 if (!result.success) {
@@ -822,6 +828,12 @@ namespace rhi {
             //   · 无池联动（回调为空）⇒ 无法证明句柄稳定（非池化缓冲可随调用方析构
             //     失效）⇒ **保守清空**（与改前无条件 clear 行为一致，不放宽安全性）。
             // 批内快照保活不回池，批内复用仍安全（见 record_batch_dispatch 注释）。
+            //
+            // 【R5 目标2 评估结论】批尾 submit_and_wait 不改为「只等本批 fence 值」：
+            // 现行 wait_for_queue 每次 fetch_add 新 fence 值 + Signal + Wait，语义上
+            // 已是「Signal 当前值并只等该值」；进一步收窄需拆分队列内历史提交的
+            // fence 账本，风险（漏等已提交命令 / 与 transfer_fence 交叉）高于收益。
+            // 本项只做目标1（分项计数），评估记录于此。
             if (!on_pool_retire_batch_ || retired_this_batch > 0) {
                 descriptor_set_cache_.clear();
                 ++desc_cache_clear_count_;
@@ -865,7 +877,12 @@ namespace rhi {
             // GL: end() 是空操作（立即模式无录制状态）
             batch_cmd_buffer_->end();
             // 批尾一次同步：GL 后端 glFinish / DX12 fence 等待
-            bool ok = batch_cmd_buffer_->submit_and_wait();
+            // R5：end_batch_submit / flush_batch 的批尾 wait 记 batch_tail
+            bool ok = false;
+            {
+                fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
+                ok = batch_cmd_buffer_->submit_and_wait();
+            }
             // 批尾取走后端错误细节：非空说明批内存在 GL 错误，判定本批失败
             if (error_out) {
                 *error_out = batch_cmd_buffer_->take_last_error();

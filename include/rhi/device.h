@@ -219,6 +219,10 @@ namespace rhi {
         //   非线程安全：与 device 其它接口一样，调用方串行使用。
         virtual bool begin_upload_batch() { return true; }
         virtual bool end_upload_batch() { return true; }
+        // 当前是否已在批量上传窗口内（默认 false = 无窗口概念）
+        // R3：upload_batch_scope 嵌套判定用 —— 外层已开窗时内层 no-op，
+        // 避免内层 begin 触发 flush 拆散本应合并的上传窗口。
+        virtual bool is_upload_batch_active() const { return false; }
 
         // 从 GPU 读回数据（统一 download_from_gpu 逻辑）
         // OpenGL: map → memcpy → unmap

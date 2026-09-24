@@ -5,6 +5,7 @@
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 
 #include "message/print.hpp"
+#include "rhi/types.h"
 
 #include <map>
 #include <mutex>
@@ -46,6 +47,8 @@ struct telemetry_state {
     // N3：拆批 site 分桶 + fence wait 计数
     std::map<std::string, uint64_t> batch_split_sites;
     uint64_t fence_wait_count     = 0;
+    // R8：分段墙钟（ms）
+    std::map<std::string, uint64_t> segment_ms;
 };
 
 // 线程局部下载站点（download_site_scope 维护；无 scope ⇒ nullptr ⇒ 记 "unscoped"）
@@ -373,6 +376,14 @@ gpu_observation gpu_observation_snapshot() {
     o.multi_download_bytes  = state().multi_download_bytes;
     o.batch_split_sites     = state().batch_split_sites;
     o.fence_wait_count      = state().fence_wait_count;
+    // R5：fence 分项（rhi 侧实时读取；telemetry 仅保留总字段供兼容）
+    o.fence_wait_batch_tail = rhi::fence_wait_count(rhi::fence_wait_kind::batch_tail);
+    o.fence_wait_transfer   = rhi::fence_wait_count(rhi::fence_wait_kind::transfer);
+    o.fence_wait_other      = rhi::fence_wait_count(rhi::fence_wait_kind::other);
+    // 覆盖为 rhi 实时总计（与分项同源，保证 分项之和 ≡ 总）
+    o.fence_wait_count      = rhi::fence_wait_count();
+    // R8：分段墙钟
+    o.segment_ms            = state().segment_ms;
     return o;
 }
 
@@ -447,6 +458,30 @@ uint64_t gpu_multi_download_bytes() {
 }
 
 // ==============================================================================
+// R8：分段墙钟计时
+// ==============================================================================
+
+void note_segment_ms(const char* segment, uint64_t ms) {
+    if (!segment) return;
+    std::lock_guard<std::mutex> lk(state().mtx);
+    state().segment_ms[segment] += ms;
+}
+
+std::map<std::string, uint64_t> gpu_segment_ms() {
+    std::lock_guard<std::mutex> lk(state().mtx);
+    return state().segment_ms;
+}
+
+segment_timer::segment_timer(const char* segment)
+    : segment_(segment), t0_(std::chrono::steady_clock::now()) {}
+
+segment_timer::~segment_timer() {
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0_).count();
+    note_segment_ms(segment_, ms > 0 ? static_cast<uint64_t>(ms) : 0ull);
+}
+
+// ==============================================================================
 // 公共
 // ==============================================================================
 
@@ -476,6 +511,7 @@ void reset_gpu_telemetry() {
     state().multi_download_bytes = 0;
     state().batch_split_sites.clear();
     state().fence_wait_count     = 0;
+    state().segment_ms.clear();
 }
 
 }  // namespace AI::neural_network::diagnostics

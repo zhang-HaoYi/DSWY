@@ -186,6 +186,15 @@ static TrainBench run_train_bench(compute_device dev,
     if (dev == compute_device::RHI) {
         r.obs = nn::diagnostics::gpu_observation_snapshot();
         r.obs.fence_wait_count = rhi::fence_wait_count();
+        // R5：分项（batch_tail + transfer + other ≡ total）
+        r.obs.fence_wait_batch_tail = rhi::fence_wait_count(rhi::fence_wait_kind::batch_tail);
+        r.obs.fence_wait_transfer   = rhi::fence_wait_count(rhi::fence_wait_kind::transfer);
+        r.obs.fence_wait_other      = rhi::fence_wait_count(rhi::fence_wait_kind::other);
+        // R2：描述符缓存 clear/keep（keep>0 ⇒ 池联动生效）
+        if (auto* disp = ctx.dispatcher()) {
+            r.obs.desc_cache_clear = disp->descriptor_cache_clear_count();
+            r.obs.desc_cache_keep  = disp->descriptor_cache_keep_count();
+        }
     }
     if (r.ok && r.msg.empty()) r.msg = "";
     return r;
@@ -234,6 +243,20 @@ DEBUG_TEST_F(gpu_cpu_bench_fixture, train_30_epochs_cpu_vs_opengl) {
           gpu.obs.batch_split_count,
           gpu.obs.multi_download_count, gpu.obs.multi_download_bytes,
           gpu.obs.fence_wait_count);
+    // R5：fence 分项（batch_tail + transfer + other ≡ 总）
+    print(MES::_inf,
+          "  fence 分项: batch_tail={} transfer={} other={} sum={} (总={})",
+          gpu.obs.fence_wait_batch_tail, gpu.obs.fence_wait_transfer,
+          gpu.obs.fence_wait_other,
+          gpu.obs.fence_wait_batch_tail + gpu.obs.fence_wait_transfer + gpu.obs.fence_wait_other,
+          gpu.obs.fence_wait_count);
+    // R2：描述符缓存批尾 clear/keep（keep>0 ⇒ 池联动在 retired==0 时保留缓存）
+    print(MES::_inf, "  desc_cache: clear={} keep={}",
+          gpu.obs.desc_cache_clear, gpu.obs.desc_cache_keep);
+    // R8：分段墙钟（ms 累计）
+    for (const auto& kv : gpu.obs.segment_ms) {
+        print(MES::_inf, "  分段耗时: {} = {} ms", kv.first, kv.second);
+    }
     for (const auto& kv : gpu.obs.batch_io_dl_sites) {
         print(MES::_inf, "  批内 download 站点: site={} count={}", kv.first, kv.second);
     }

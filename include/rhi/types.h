@@ -533,8 +533,45 @@ namespace rhi {
 
     // N3：fence wait 观测（进程级；DX12 wait_for_queue / GL submit_and_wait 埋点）
     // 纯计数、不改控制流；reset 供 benchmark 在两段测量间清零。
+    //
+    // R5：按来源分项计数（batch_tail / transfer / other）。
+    // 分类方式：线程局部「当前 kind」——调用方在可能触发 wait 的区间外
+    // 套 fence_wait_kind_guard（RAII），wait 埋点读取当前 kind 入桶；
+    // 未标记的 wait 记 other。分项之和 ≡ 总 fence_wait_count。
+    enum class fence_wait_kind : int {
+        batch_tail = 0,  // end_batch_submit / flush_batch / 拆批·单算子 submit_and_wait
+        transfer   = 1,  // upload/download/flush_pending_uploads 终点 wait_for_queue
+        other      = 2,  // 未分类（析构 wait 等）
+        count      = 3
+    };
+
+    // 记一次 fence wait（用当前线程的 kind）
     void note_fence_wait();
+    // 记一次 fence wait（显式 kind，不改线程当前 kind）
+    void note_fence_wait(fence_wait_kind kind);
+
+    // 线程局部当前 kind（默认 other）
+    void set_current_fence_wait_kind(fence_wait_kind kind);
+    fence_wait_kind current_fence_wait_kind();
+
+    // RAII：在作用域内把当前线程的 fence wait kind 设为 kind，析构还原
+    class fence_wait_kind_guard {
+    public:
+        explicit fence_wait_kind_guard(fence_wait_kind kind)
+            : prev_(current_fence_wait_kind()) {
+            set_current_fence_wait_kind(kind);
+        }
+        ~fence_wait_kind_guard() { set_current_fence_wait_kind(prev_); }
+        fence_wait_kind_guard(const fence_wait_kind_guard&) = delete;
+        fence_wait_kind_guard& operator=(const fence_wait_kind_guard&) = delete;
+    private:
+        fence_wait_kind prev_;
+    };
+
+    // 总计（≡ 各分项之和）
     uint64_t fence_wait_count();
+    // 分项
+    uint64_t fence_wait_count(fence_wait_kind kind);
     void reset_fence_wait_count();
 
 }

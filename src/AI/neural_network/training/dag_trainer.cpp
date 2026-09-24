@@ -372,6 +372,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (!use_gpu) return;
             auto& ctx = compute::compute_context::instance();
             if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
+                // R8：关批（含批尾 submit_and_wait）计入 close_drain
+                diagnostics::segment_timer seg("close_drain");
                 ctx.dispatcher()->end_batch_submit();
                 // DX2：一次真实关批 = 一次拆批（Prologue 防御关批不经本 lambda，不计）
                 // N3：split_site 分桶 —— 记录具体调用点（先测后改）
@@ -395,6 +397,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             gt.set_host(cpu_t.values(), layout);
             gt.set_shape(std::vector<size_t>(cpu_t.shape().begin(), cpu_t.shape().end()));
             {
+                // R3：单条预传也包 upload_batch_scope —— 外层若已开窗则本 scope
+                // no-op（嵌套安全），多上游循环由外层一次 flush；孤立单传自成窗口。
+                compute::compute_context::upload_batch_scope one(ctx);
                 diagnostics::upload_site_scope site("prologue_dep");
                 if (!ctx.upload_to_gpu(gt)) return false;
             }
@@ -423,6 +428,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 //    ⚠ 作用域必须在 begin_batch **之前**结束：end_upload_batch 负责
                 //    flush pending，必须先于 Compute 段开批。
                 {
+                    diagnostics::segment_timer seg("prologue_upload");
                     compute::compute_context::upload_batch_scope batch_uploads(ctx);
                     diagnostics::prologue_upload_scope prologue_scope;
                     bool source_will_gpu = false;
@@ -494,20 +500,28 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         }
                         if (any_cpu_dep) {
                             end_batch_for_cpu("fwd_multi_preupload");
-                            for (auto& d : deps) {
-                                bool d_gpu = dag_state_->dag->router.has_compute(d) &&
-                                    dag_state_->dag->router.get_compute(d).has_gpu();
-                                if (d_gpu) continue;
-                                LayoutKind dl = LayoutKind::image;
-                                const Tensor* cpu_p = nullptr;
-                                if (dag_state_->dag->router.has_compute(d)) {
-                                    const auto& pc = dag_state_->dag->router.get_compute(d);
-                                    if (pc.has_cpu()) { cpu_p = &pc.cpu; dl = pc.layout; }
-                                } else {
-                                    cpu_p = &dag_state_->dag->router.get(d);
+                            // R3：整段多上游预传一个 upload_batch_scope —— 本窗全部
+                            // 待传张量一次 flush（R1 后仅 1 次终点 wait）；内层
+                            // preupload 的 scope 因嵌套安全自动 no-op。
+                            // ⚠ 作用域必须在下方 ensure_batch_for_gpu **之前**结束。
+                            {
+                                auto& mctx = compute::compute_context::instance();
+                                compute::compute_context::upload_batch_scope batch_uploads(mctx);
+                                for (auto& d : deps) {
+                                    bool d_gpu = dag_state_->dag->router.has_compute(d) &&
+                                        dag_state_->dag->router.get_compute(d).has_gpu();
+                                    if (d_gpu) continue;
+                                    LayoutKind dl = LayoutKind::image;
+                                    const Tensor* cpu_p = nullptr;
+                                    if (dag_state_->dag->router.has_compute(d)) {
+                                        const auto& pc = dag_state_->dag->router.get_compute(d);
+                                        if (pc.has_cpu()) { cpu_p = &pc.cpu; dl = pc.layout; }
+                                    } else {
+                                        cpu_p = &dag_state_->dag->router.get(d);
+                                    }
+                                    if (cpu_p) (void)preupload_cpu_dep_to_gpu(d, *cpu_p, dl);
                                 }
-                                if (cpu_p) (void)preupload_cpu_dep_to_gpu(d, *cpu_p, dl);
-                            }
+                            }  // ← end_upload_batch：pending 全部提交且可见
                         }
                     }
                     ensure_batch_for_gpu();
@@ -724,6 +738,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         if (use_gpu) {
             auto& ctx = compute::compute_context::instance();
             if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
+                // R8：批尾 end_batch_submit 的 submit_and_wait 计入 compute_batch
+                diagnostics::segment_timer seg("compute_batch");
                 ctx.dispatcher()->end_batch_submit();
             }
         }
@@ -758,6 +774,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (!use_gpu) return;
             auto& ctx = compute::compute_context::instance();
             if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
+                // R8：关批（含批尾 submit_and_wait）计入 close_drain
+                diagnostics::segment_timer seg("close_drain");
                 ctx.dispatcher()->end_batch_submit();
                 // DX2：与前向同口径记拆批；N3：split_site 分桶
                 diagnostics::note_batch_split(site);
@@ -876,6 +894,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (!dctx.available() || !dctx.dispatcher() || dctx.dispatcher()->is_batching()) {
                 return;  // 仅在已关批窗口执行（开批中 upload 违 C2）
             }
+            // R3：本窗全部待传上游梯度一个 upload_batch_scope —— 一次 flush（R1 后 1 次终点 wait）
+            compute::compute_context::upload_batch_scope drain_scope(dctx);
             for (int di = static_cast<int>(operators.size()) - 1; di >= 0; --di) {
                 const std::string& dop_name = dag_state_->dag->operator_names[di];
                 auto& dop = operators[di];
@@ -955,6 +975,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             // 先确保批关闭（Prologue 后未开批 / 上一算子关批后），上传不进 batch_io
                             end_batch_for_cpu_b("bwd_grad");
                             {
+                                // R3：单条自传也包 scope（批外；内层若已有外窗则 no-op）
+                                compute::compute_context::upload_batch_scope one(ctx);
                                 diagnostics::upload_site_scope site("bwd_grad_prologue");
                                 have_grad = ctx.upload_to_gpu(g_grad);
                             }
@@ -1000,6 +1022,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                                     up_gpu.set_shape(up_cpu.shape());
                                     bool up_ok = false;
                                     {
+                                        // R3：单条兜底预传包 scope（批外；已有外窗则 no-op）
+                                        compute::compute_context::upload_batch_scope one(ctx);
                                         diagnostics::upload_site_scope site("bwd_accum_pre");
                                         up_ok = ctx.upload_to_gpu(up_gpu);
                                     }
@@ -1059,6 +1083,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                                     up_gpu.set_host(up_cpu.values(), LayoutKind::image);
                                     up_gpu.set_shape(up_cpu.shape());
                                     {
+                                        // R3：单条 case2 累加前自传包 scope（批外；已有外窗则 no-op）
+                                        compute::compute_context::upload_batch_scope one(ctx);
                                         diagnostics::upload_site_scope site("bwd_case2_accum");
                                         if (ctx.upload_to_gpu(up_gpu)) {
                                             auto sum = operators::ElementwiseAddOperator::add_gpu(up_gpu, gpu_dx);
@@ -1264,6 +1290,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         if (use_gpu) {
             auto& ctx = compute::compute_context::instance();
             if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
+                // R8：反向末端批尾 end_batch_submit 计入 compute_batch
+                diagnostics::segment_timer seg("compute_batch");
                 ctx.dispatcher()->end_batch_submit();
             }
             // T-P1B / N3 Epilogue：全网收集 pending 参数梯度 → **一次** multi 下载
@@ -1271,6 +1299,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             // 语义与逐算子 flush_param_grads_to_parameters 等价：纯累积、不除 batch；
             // multi 失败时 finish(false) 丢弃全部 pending（与各层 flush 失败「本步梯度丢弃」同型）。
             if (ctx.available()) {
+                diagnostics::segment_timer seg("grad_epilogue");
                 std::vector<gpu::GpuTensor*> pending;
                 for (auto& op : operators) {
                     if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
@@ -1377,8 +1406,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     const bool mid_batch = gctx.available() && gctx.dispatcher() &&
                                            gctx.dispatcher()->is_batching();
                     diagnostics::note_terminal_prediction_read(mid_batch);
-                    diagnostics::download_site_scope site("terminal_pred");
-                    const Tensor& pred_all = dag_state_->dag->router.get_as_cpu(last_name);
+                    Tensor pred_all;
+                    {
+                        // R8：仅 get_as_cpu 本体计入 terminal_dl
+                        diagnostics::segment_timer seg_term("terminal_dl");
+                        diagnostics::download_site_scope site("terminal_pred");
+                        pred_all = dag_state_->dag->router.get_as_cpu(last_name);
+                    }
                     const size_t total_all = pred_all.size();
                     const size_t nb = batch.inputs.size();
                     if (nb == 0 || total_all % nb != 0) {
@@ -1401,6 +1435,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     if (nb > 1) {
                         pred_slice = Tensor({total_per});
                     }
+                    {
+                    // R8：CPU TAA loss/grad 段（不含下方 backward_once）
+                    diagnostics::segment_timer seg_loss("cpu_taa_loss");
                     for (size_t s = 0; s < nb; ++s) {
                         const Tensor* pred_ptr = nullptr;
                         if (nb == 1) {
@@ -1439,6 +1476,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             gdst[k] = std::isfinite(v) ? v : 0.0f;
                         }
                     }
+                    }  // ← cpu_taa_loss 计时结束
 
                     // ── 整批梯度一次反向（参数梯度纯累积，不除 batch）──
                     dag_state_->grad_router.store(last_name, Tensor({total_all}, std::move(grad_all)));
@@ -1464,6 +1502,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         const bool mid_batch = gctx.available() && gctx.dispatcher() &&
                                                gctx.dispatcher()->is_batching();
                         diagnostics::note_terminal_prediction_read(mid_batch);
+                        diagnostics::segment_timer seg_term("terminal_dl");
                         diagnostics::download_site_scope site("terminal_pred");
                         predictions_raw = dag_state_->dag->router.get_as_cpu(last_name);
                     }
@@ -1475,6 +1514,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         loss_pred = predictions_raw.squeeze(0);
                     }
 
+                    Tensor grad_4d;
+                    {
+                    // R8：单样本 loss/grad 段
+                    diagnostics::segment_timer seg_loss("cpu_taa_loss");
                     auto lv = loss_fn_->compute(loss_pred, target);
                     if (!lv.ok()) {
                         result.message = "DAGTrainer::run: 损失计算失败（" + lv.message() + "）";
@@ -1488,11 +1531,12 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         result.message = "DAGTrainer::run: 梯度计算失败（" + gs.message() + "）";
                         return mylib::result<TrainResult>::success(std::move(result));
                     }
-                    Tensor grad_4d = gs.value();
+                    grad_4d = gs.value();
                     if (predictions_raw.ndim() == 4 && predictions_raw.dim(0) == 1
                         && target.ndim() == 3 && grad_4d.ndim() == 3) {
                         grad_4d = gs.value().unsqueeze(0);
                     }
+                    }  // ← cpu_taa_loss 计时结束（单样本分支）
                     dag_state_->grad_router.store(last_name, grad_4d);
                     if (!backward_once(last_name)) {
                         return mylib::result<TrainResult>::success(std::move(result));
@@ -1501,12 +1545,15 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
 
             // ── 优化器更新 ──
-            auto step_result = optimizer.step();
-            if (!step_result.ok()) {
-                result.message = "DAGTrainer::run: 优化器 step 失败（" + step_result.message() + "）";
-                return mylib::result<TrainResult>::success(std::move(result));
+            {
+                diagnostics::segment_timer seg("opt_step");
+                auto step_result = optimizer.step();
+                if (!step_result.ok()) {
+                    result.message = "DAGTrainer::run: 优化器 step 失败（" + step_result.message() + "）";
+                    return mylib::result<TrainResult>::success(std::move(result));
+                }
+                optimizer.zero_grad();
             }
-            optimizer.zero_grad();
 
             // ── 日志（每 N batch） ──
             if (cfg.log_every > 0 && (bi + 1) % cfg.log_every == 0) {

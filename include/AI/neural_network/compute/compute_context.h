@@ -29,6 +29,9 @@
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/gpu_tensor.h"
 
+// R2：缓冲池仅需前向声明（完整类型只在 GPU 专属 TU 中使用）
+namespace rhi { class buffer_pool; }
+
 namespace AI::neural_network::compute {
 
 // 计算上下文（单例）
@@ -77,6 +80,15 @@ public:
             return false;
         }
 
+        // R2：创建后端缓冲池并接入 dispatcher 池联动（实现见 compute_context_vram.cpp）
+        // —— 池联动后 end_batch_submit 才能在 retired==0 时保留描述符缓存
+        // 【R2 反例开关】把 #if 1 改为 #if 0 可停用池联动（无 on_pool_retire_batch_ ⇒ 保守全 clear）
+#if 1  // 反例实验时改为 0
+        setup_buffer_pool();
+#else
+        print(MES::_war, "<NN_Compute> R2 反例：池联动已禁用（描述符缓存将全程 clear）");
+#endif
+
         // 显存预算：尽力从 device_info 读取，读取失败用默认上限
         try {
             limits_ = device_->get_device_info();
@@ -90,7 +102,8 @@ public:
 
     // 关闭并释放 GPU 资源（进程退出/显式调用）
     void shutdown() {
-        dispatcher_.reset();
+        dispatcher_.reset();   // 先断池联动回调（捕获 buffer_pool_ 的 shared_ptr）
+        release_buffer_pool(); // 池内缓冲须在 GL/DX 上下文销毁前物理回收
         device_.reset();
         release_vram_monitor();
         if (context_) context_->shutdown();
@@ -136,6 +149,10 @@ public:
 private:
     // 释放显存监控器（GL 上下文关闭前调用，shutdown() 转发）
     void release_vram_monitor();
+    // R2：创建后端缓冲池 + dispatcher set_pool_linkage（compute_context_vram.cpp）
+    void setup_buffer_pool();
+    // R2：退役并释放缓冲池（shutdown 在上下文销毁前调用）
+    void release_buffer_pool();
 
 public:
     // ── 显存预算（大图保护，方案 1.4）──
@@ -149,15 +166,10 @@ public:
         return estimated_bytes > memory_limit_;
     }
 
-    // ── GPU 缓冲分配（自建存储缓冲，兼顾上传/读回/dispatch）──
+    // ── GPU 缓冲分配（R2：优先走后端缓冲池 acquire，shared_ptr 删除器归还池）──
     // @return 分配失败（显存不足）返回空 shared_ptr，调用方应回退 CPU
-    std::shared_ptr<rhi::buffer> create_gpu_buffer(size_t size_bytes) {
-        if (!device_) return nullptr;
-        return device_->create_staging_buffer(
-            size_bytes,
-            rhi::buffer_type::storage,
-            rhi::staging_direction::bidirectional);
-    }
+    // 实现迁至 compute_context_vram.cpp（需池完整类型；池未接入时回退直接创建）
+    std::shared_ptr<rhi::buffer> create_gpu_buffer(size_t size_bytes);
 
     // 为主要单元分配 GPU 张量缓冲 + 布局标记
     // @return 成功 true；失败（未初始化/显存不足）false，buf 保持空
@@ -228,12 +240,23 @@ public:
         if (!device_) return false;
         return device_->end_upload_batch();
     }
+    // 当前是否已在批量上传窗口内（upload_batch_scope 嵌套时外层持有窗口）
+    bool is_upload_batch_active() const {
+        return device_ && device_->is_upload_batch_active();
+    }
 
     // RAII：构造开批量上传窗口，析构必 end（保证 begin/end 配对，早退不泄漏 pending）。
+    // R3 嵌套安全：若外层已开窗，本 scope 为 no-op —— 避免内层 begin 触发
+    // flush_pending 拆散本应合并的窗口（多上游预传 / drain 循环依赖此语义）。
     class upload_batch_scope {
     public:
-        explicit upload_batch_scope(compute_context& ctx)
-            : ctx_(ctx), active_(ctx.begin_upload_batch()) {}
+        explicit upload_batch_scope(compute_context& ctx) : ctx_(ctx) {
+            if (ctx_.is_upload_batch_active()) {
+                active_ = false;  // 已在外层窗口内：不嵌套 begin/end
+            } else {
+                active_ = ctx_.begin_upload_batch();
+            }
+        }
         ~upload_batch_scope() {
             if (active_) (void)ctx_.end_upload_batch();
         }
@@ -398,6 +421,9 @@ private:
     std::unique_ptr<rhi::context> context_;
     std::shared_ptr<rhi::device> device_;
     std::unique_ptr<rhi::compute_shader_dispatcher> dispatcher_;
+    // R2：后端缓冲池（GL/DX12；未接入时为空 ⇒ create_gpu_buffer 直接创建、
+    // end_batch_submit 无池联动 ⇒ 描述符缓存保守 clear —— 与改前一致）
+    std::shared_ptr<rhi::buffer_pool> buffer_pool_;
     std::string last_error_;
     rhi::device_info limits_;   // 初始化时缓存的设备限制（大图切分保护）
     void* vram_mon_ = nullptr;  // 显存监控器（gl_vram_monitor*，GPU 专属 TU 内管理）
