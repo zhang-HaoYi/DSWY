@@ -95,6 +95,28 @@ mylib::result<DetectDataset> DetectDataset::create(
     return mylib::result<DetectDataset>::success(std::move(ds));
 }
 
+// 类别 id 稠密化：把原始 category_id（可能非 0 起始/稀疏，如 COCO 1..80）按升序
+// 重映射为 0-based 连续 id，num_classes = unique 数量。
+// 必要性：loss 端以 cid 直接作为 cls 通道下标（BCE 的 c==cls_t、target_classes 索引），
+// 原始 id >= num_classes 时索引越界（读堆垃圾），且正样本永远失去正类监督
+//（表现为置信度持续阴跌至全灭——已由 top_boost 日志 logit>clsmax 实证）。
+static void densify_class_ids(std::vector<ImageEntry>& images) {
+    std::set<int> ids;
+    for (const auto& img : images)
+        for (const auto& b : img.boxes)
+            if (b.class_id >= 0) ids.insert(b.class_id);
+    std::unordered_map<int, int> remap;
+    int next = 0;
+    for (int id : ids) remap[id] = next++;
+    for (auto& img : images) {
+        for (auto& b : img.boxes) {
+            if (b.class_id < 0) continue;
+            auto it = remap.find(b.class_id);
+            b.class_id = (it != remap.end()) ? it->second : -1;
+        }
+    }
+}
+
 // 私有构造：从已解析的图像条目直接构建（供 load_coco 使用）
 DetectDataset::DetectDataset(std::vector<ImageEntry> images,
                              const std::filesystem::path& images_dir,
@@ -105,7 +127,8 @@ DetectDataset::DetectDataset(std::vector<ImageEntry> images,
     , img_size_(img_size)
     , cache_size_(cache_size)
     , num_classes_(0) {
-    // 计算类别数（与 load_annotations_ 逻辑一致）
+    // 类别数 = 稠密化后的 unique 数量（原始 id 可能非 0 起始/稀疏）
+    densify_class_ids(images_);
     std::set<int> class_ids;
     for (const auto& img : images_) {
         for (const auto& box : img.boxes) {
@@ -509,7 +532,9 @@ mylib::result<void> DetectDataset::load_annotations_(
         }
     }
 
-    // 计算类别数（unique class_id 数量，非 max+1，兼容非0起始的 category_id）
+    // 类别 id 稠密化（升序映射为 0-based 连续 id，兼容稀疏 category_id，
+    // 并保证 id < num_classes，防止 loss 端通道索引越界），然后计算类别数
+    densify_class_ids(images_);
     std::set<int> class_ids;
     for (const auto& img : images_) {
         for (const auto& box : img.boxes) {
