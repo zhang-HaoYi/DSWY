@@ -18,6 +18,7 @@
   - **CPU 内核**：`cpu_dispatch` 新增向量化 `core::exp_neg_clamp(x, w, n, w_min)`（`w = clamp(exp(-x), w_min, 1)`）——AVX-512F（16 宽，`_mm512_scalef_ps` 实现，MSVC `/arch:AVX2` 下可编译）→ AVX2（8 宽，位技巧 2^k）→ 标量 `std::exp` 三级运行时路由；exp 用 2^r 泰勒多项式近似（误差 ~1e-8）；assigner 标量收集 `x = d²/2σ²` 后批量调内核
   - **GPU 着色器**：新增 `gpu/shaders/center_weight_shader.h`（GLSL 430 + HLSL，与 `exp_neg_clamp` 语义一致），供 GPU 常驻训练路径（分配阶段 GPU 常驻时避免回传）后续接入；当前仅着色器源码、尚无调度方（TODO）
   - **测试**：`test_yolov8_loss` 新增 4 用例——关闭时权重全 1.0、开启后权重单调且 clamp、`exp_neg_clamp` 与标量对齐（1e-5）、缺省 vs 显式 false 损失/梯度逐位一致回归；**20/20 通过**
+  - **配置文本链路补全（后续修复）**：`config_parser` 的 `loss.params` 原先只解析 `string`/`number`，**JSON 布尔被丢弃**、number 存为 `double` 而 loss/assigner 只 `any_cast<float>/<int>/<bool>`——导致 preset JSON 里的数字/布尔参数到不了分配器。修复：parser 接受 `is_boolean()`；`Yolov8Loss::setup` 与 `TaskAlignedAssigner::configure` 的 `read_float`/`read_int`/`read_bool` 增加 `double` 回退；默认 preset `YOLOV8N_JSON` 的 loss 段显式写入三键（`center_weight: false` 等，行为不变）。`test_yolov8_loss` 20/20 复验通过
 
 - **R1–R6 空闲机墙钟验收（用户实测，2026-09-22）**：
   - **硬件**：CPU AMD R9 9955HX；OpenGL AMD Radeon 610M；DX12 NVIDIA RTX 5090

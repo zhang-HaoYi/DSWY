@@ -101,6 +101,9 @@ static mylib::result<NetworkConfig> json_to_config(const nlohmann::json& j) {
             for (auto& [key, val] : loss_json["params"].items()) {
                 if (val.is_string()) {
                     config.loss.params[key] = val.get<std::string>();
+                } else if (val.is_boolean()) {
+                    // 布尔开关（如 center_weight）：原样存 bool，供 read_bool 消费
+                    config.loss.params[key] = val.get<bool>();
                 } else if (val.is_number()) {
                     config.loss.params[key] = val.get<double>();
                 }

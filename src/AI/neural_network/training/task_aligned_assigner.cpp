@@ -29,13 +29,17 @@ void TaskAlignedAssigner::configure(const std::map<std::string, std::any>& param
         if (it != params.end()) {
             try {
                 if (auto p = std::any_cast<int>(&it->second)) out = *p;
+                else if (auto p = std::any_cast<double>(&it->second)) out = (int)*p;  // JSON number
             } catch (...) {}
         }
     };
     auto read_float = [&](const std::string& key, float& out) {
         auto it = params.find(key);
         if (it != params.end()) {
-            try { out = std::any_cast<float>(it->second); } catch (...) {}
+            // 兼容 double（config_parser 存 JSON number 为 double）与 float（代码路径）
+            try { out = (float)std::any_cast<double>(it->second); } catch (...) {
+                try { out = std::any_cast<float>(it->second); } catch (...) {}
+            }
         }
     };
     read_int("topk", topk_);
@@ -50,6 +54,7 @@ void TaskAlignedAssigner::configure(const std::map<std::string, std::any>& param
             try {
                 if (auto p = std::any_cast<bool>(&it->second)) out = *p;
                 else if (auto p = std::any_cast<int>(&it->second)) out = (*p != 0);
+                else if (auto p = std::any_cast<double>(&it->second)) out = (*p != 0.0);  // JSON number
             } catch (...) {}
         }
     };
