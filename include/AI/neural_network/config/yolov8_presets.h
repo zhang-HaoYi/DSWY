@@ -89,7 +89,7 @@ inline constexpr char YOLOV8N_JSON[] = R"({
 
     {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [16, 32, 64], "num_classes": "auto", "reg_max": 16}}
   ],
-  "loss": {"type": "yolov8", "params": {"center_weight": false, "center_sigma": 0.5, "center_weight_min": 0.5}},
+  "loss": {"type": "yolov8", "params": {"center_weight": true, "center_sigma": 0.5, "center_weight_min": 0.5}},
   "connections": [
     {"from": "conv_1", "to": "bn_1"},
     {"from": "bn_1", "to": "silu_1"},

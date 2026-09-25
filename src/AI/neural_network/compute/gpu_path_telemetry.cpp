@@ -239,7 +239,7 @@ void note_batch_io(const char* kind, uint64_t bytes) {
     if (!report) return;
     if (first) {
         if (kind_s == "download") {
-            print(MES::_war,
+            print(MES::_log,
                   "<NN_GPU> [批内IO可见化] kind={} site={} bytes={} 累计=1（首次与2的幂次提示）"
                   " —— Compute 段违规传输，T-P1A/P1C 目标为 0",
                   kind_s, site_s, bytes);
@@ -250,7 +250,7 @@ void note_batch_io(const char* kind, uint64_t bytes) {
                   kind_s, bytes);
         }
     } else {
-        print(MES::_war, "<NN_GPU> [批内IO可见化] kind={} 累计={}", kind_s, count);
+        print(MES::_log, "<NN_GPU> [批内IO可见化] kind={} 累计={}", kind_s, count);
     }
 }
 
