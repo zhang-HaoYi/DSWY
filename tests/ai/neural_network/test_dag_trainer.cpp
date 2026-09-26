@@ -8,6 +8,7 @@
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/registry/loss_operators.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
+#include "AI/neural_network/config/yolov8_presets.h"
 
 // 引入算子头文件，确保静态注册表初始化
 #include "AI/neural_network/operators/conv2d_operator.h"
@@ -30,6 +31,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
+#include <random>
 
 #if defined(_WIN32)
 #include <process.h>
@@ -568,6 +571,91 @@ DEBUG_TEST_F(dag_trainer_fixture, terminal_download_guard_counterexample) {
     std::cout << "[T-P2] upload site counterexample: site[up_counterexample]="
               << (up_it == up_sites.end() ? 0 : up_it->second) << std::endl;
     diag::reset_gpu_telemetry();
+}
+
+// ==============================================================================
+// 第二修复轮 3（run() 分配器注入路径）：TrainConfig.assigner 等可选字段 = 显式才注入，
+// 网络 JSON loss.params 为配置权威（数值穿透方向修正）。
+//
+// 三跑（同种子 42 同数据集 ⇒ 配置相同必须逐位同 loss）：
+//   X: JSON assigner_type=task_aligned + cfg.assigner 空 → 期望 task_aligned 行为
+//   Z: JSON assigner_type=cqglw_taa（预设原值）+ cfg.assigner 空 → cqglw 行为
+//   Y: JSON=task_aligned + cfg.assigner="cqglw_taa"（显式覆盖）→ cqglw 行为
+// 判据：
+//   ① X != Z —— 空 cfg 不注入（旧代码无条件注入默认 "cqglw_taa" ⇒ X==Z ⇒ 必红）；
+//   ② Y == Z —— 显式覆盖确实注入，且与「JSON 直配 cqglw」等价（逐位一致）。
+// ==============================================================================
+namespace {
+
+// 合成双样本检测数据集（同 test_yolov8_batch_train 形态）：64×64 输入 + 单归一化框
+class SynthDetDataset : public data::Dataset {
+public:
+    size_t size() const override { return 2; }
+
+    mylib::result<data::Sample> get(size_t index) const override {
+        if (index >= 2) {
+            return mylib::result<data::Sample>::failure(
+                mylib::error_code::out_of_range, "SynthDetDataset: 越界");
+        }
+        std::mt19937 rng(static_cast<unsigned>(1000 + index * 7));
+        std::vector<float> in(3 * 64 * 64);
+        for (auto& v : in) v = static_cast<float>(rng() % 1000) / 1000.0f;
+        data::Sample s;
+        s.input = Tensor({3, 64, 64}, in);
+        s.target = (index == 0)
+            ? Tensor({1, 5}, {0.0f, 0.2f, 0.2f, 0.8f, 0.8f})
+            : Tensor({1, 5}, {0.0f, 0.15f, 0.25f, 0.75f, 0.85f});
+        return mylib::result<data::Sample>::success(std::move(s));
+    }
+};
+
+// 跑一个 (JSON 分配器类型, cfg 可选覆盖) 场景，返回 1 epoch 的 final_loss；
+// 构建/训练失败返回 NaN（调用方判 isfinite 响亮失败）
+float run_assigner_injection_scenario(const std::string& json_assigner,
+                                      const std::optional<std::string>& cfg_assigner) {
+    auto config_result = ConfigParser::parse_json(yolov8::presets::YOLOV8N_JSON);
+    if (!config_result.ok()) return std::nan("");
+    NetworkConfig config = config_result.value();
+    for (auto& op : config.operators) {           // 无 DetectDataset 时 auto 无法推断
+        if (op.type == "detect_head") op.params["num_classes"] = 1;
+    }
+    config.loss.params["assigner_type"] = json_assigner;   // 模拟 JSON 配置权威
+
+    training::DAGTrainer trainer;
+    if (!trainer.build(config).ok()) return std::nan("");
+    SynthDetDataset ds;
+    training::TrainConfig cfg;
+    cfg.epochs = 1;
+    cfg.batch_size = 2;
+    cfg.log_every = 0;
+    cfg.learning_rate = 0.001f;
+    cfg.seed = 42;                                // 固定种子 ⇒ 同配置逐位同 loss
+    if (cfg_assigner) cfg.assigner = *cfg_assigner;   // 仅显式时才注入
+    auto r = trainer.run(ds, cfg);
+    if (!r.ok() || !r.value().ok) return std::nan("");
+    return r.value().final_loss;
+}
+
+} // namespace
+
+DEBUG_TEST_F(dag_trainer_fixture, run_injects_assigner_only_when_explicit) {
+    const float loss_x = run_assigner_injection_scenario("task_aligned", std::nullopt);
+    const float loss_z = run_assigner_injection_scenario("cqglw_taa",   std::nullopt);
+    const float loss_y = run_assigner_injection_scenario("task_aligned",
+                                                         std::optional<std::string>("cqglw_taa"));
+    DEBUG_EXPECT_TRUE(std::isfinite(loss_x));
+    DEBUG_EXPECT_TRUE(std::isfinite(loss_z));
+    DEBUG_EXPECT_TRUE(std::isfinite(loss_y));
+    if (!std::isfinite(loss_x) || !std::isfinite(loss_z) || !std::isfinite(loss_y)) return;
+
+    // ① 空 cfg 不注入：JSON 的 task_aligned 必须存活（旧无条件注入 ⇒ X==Z ⇒ 红）
+    DEBUG_EXPECT_TRUE(loss_x != loss_z);
+    // ② 显式覆盖注入：Y 与「JSON 直配 cqglw」逐位一致
+    DEBUG_EXPECT_TRUE(loss_y == loss_z);
+    std::cout << "[R2-C] run() 注入: X(task_aligned)=" << loss_x
+              << " Z(cqglw)=" << loss_z
+              << " Y(显式覆盖→cqglw)=" << loss_y
+              << " | 期望 X≠Z 且 Y==Z" << std::endl;
 }
 
 // ==============================================================================

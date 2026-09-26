@@ -254,15 +254,21 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
     auto& operators = dag_state_->dag->operators;
 
-    // 配置驱动分配器：将 cfg.assigner/assigner_params 下发到 Yolov8Loss
+    // 配置驱动分配器：将 cfg 的可选显式覆盖 + assigner_params 下发到 Yolov8Loss。
+    // 优先级 = cfg.assigner_params（程序最高）> cfg 可选字段（显式覆盖，仅本次）
+    // > 网络 JSON loss.params（配置权威，build 期已 setup）> 模块内建默认。
+    // 无显式覆盖时（optional 为空）不写这些键 ⇒ JSON 配置全程生效，不会被
+    // 结构体默认值反向覆盖（数值穿透方向修正：配置文件是权威）。
     if (auto* yl = dynamic_cast<loss::Yolov8Loss*>(loss_fn_.get())) {
         std::map<std::string, std::any> p;
-        p["assigner_type"] = cfg.assigner;
+        if (cfg.assigner) p["assigner_type"] = *cfg.assigner;
+        if (cfg.top_boost_negmax) p["top_boost_negmax"] = *cfg.top_boost_negmax;
+        if (cfg.top_boost_ema) p["top_boost_ema"] = *cfg.top_boost_ema;
+        if (cfg.top_boost_gtmin) p["top_boost_gtmin"] = *cfg.top_boost_gtmin;
+        // cfg.assigner_params 最后覆盖 ⇒ 显式参数优先于上述可选字段
         for (const auto& kv : cfg.assigner_params) p[kv.first] = kv.second;
-        p["top_boost"] = cfg.top_boost;                 // 最佳锚点开顶（negMax 惯性 EMA 门控，默认开）
-        p["top_boost_negmax"] = cfg.top_boost_negmax;
-        p["top_boost_ema"] = cfg.top_boost_ema;
-        p["top_boost_gtmin"] = cfg.top_boost_gtmin;
+        // 注：Yolov8Loss::setup 对 assigner_type/白名单键均为累积语义（缺键保留旧值），
+        // 故 p 为空 map 时二次 setup 也不改变 build 期 JSON 的配置。
         yl->setup(p);
     }
 

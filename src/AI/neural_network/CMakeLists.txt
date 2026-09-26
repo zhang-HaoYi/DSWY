@@ -36,6 +36,7 @@ set(AI_NEURAL_NETWORK_SOURCES
     registry/assigner_registry.cpp
     registry/builtin_registry.cpp
     training/task_aligned_assigner.cpp
+    training/cqglw_taa_assigner.cpp
     operators/conv2d_operator.cpp
     operators/dense_operator.cpp
     operators/activation_operator.cpp

@@ -33,10 +33,6 @@ namespace AI::neural_network::yolov8::presets {
 // ============================================================================
   // 损失配置说明（JSON 内不可写注释，故置于字符串外）：
   // loss.type 走 LossRegistry；loss.params 透传 Yolov8Loss.setup / TaskAlignedAssigner.configure
-  // 中心距离权重（对 topk 正样本制衡，距 GT 中心越近权重越高）：
-  //   center_weight       开关（false = 行为与官方 TAA 一致；改 true 启用）
-  //   center_sigma        衰减尺度，σ_px = sigma × max(gt_w, gt_h)（默认 0.5）
-  //   center_weight_min   权重下限截断（默认 0.5）
 inline constexpr char YOLOV8N_JSON[] = R"({
   "name": "yolov8n",
   "version": "1.0",
@@ -89,7 +85,7 @@ inline constexpr char YOLOV8N_JSON[] = R"({
 
     {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [16, 32, 64], "num_classes": "auto", "reg_max": 16}}
   ],
-  "loss": {"type": "yolov8", "params": {"center_weight": true, "center_sigma": 0.5, "center_weight_min": 0.5}},
+  "loss": {"type": "yolov8", "params": {"assigner_type": "cqglw_taa"}},
   "connections": [
     {"from": "conv_1", "to": "bn_1"},
     {"from": "bn_1", "to": "silu_1"},

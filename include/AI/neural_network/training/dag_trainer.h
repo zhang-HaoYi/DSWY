@@ -20,6 +20,7 @@
 #include <memory>
 #include <map>
 #include <any>
+#include <optional>
 
 #include "mylib/result.hpp"
 #include "AI/neural_network/core/config.h"
@@ -57,12 +58,15 @@ struct TrainConfig {
     int warmup_epochs = 3;              ///< Warmup 轮数
     float warmup_lr = 0.001f;           ///< Warmup 起始学习率
     float final_lr = 0.0001f;           ///< 余弦退火最终学习率
-    std::string assigner = "task_aligned";  ///< 目标分配器类型
-    std::map<std::string, std::any> assigner_params;  ///< 分配器参数
-    bool top_boost = true;              ///< 最佳锚点开顶（negMax 惯性 EMA 门控：废框压下去后每 GT 最佳正类 target=1.0）
-    float top_boost_negmax = 0.5f;      ///< 开顶门控阈值（negMax 的 EMA 低于此值触发）
-    float top_boost_ema = 0.9f;         ///< EMA 惯性系数 α（防多图反弹/诈0误开门）
-    float top_boost_gtmin = 0.5f;       ///< per-GT 匹配质量门槛（本 GT 最佳 soft 低于此值不抬，防烂匹配假 1.0）
+    // ── 分配器相关字段：可选显式覆盖（默认不注入；网络 JSON loss.params 为配置权威）──
+    // 注入优先级：cfg.assigner_params（程序最高）> 下列可选字段（显式覆盖，仅覆盖本次）
+    // > 网络 JSON loss.params（配置权威）> 模块内建默认。
+    // 空（默认）= 不干预，由网络配置 loss.params.assigner_type 决定（缺省 cqglw_taa）。
+    std::optional<std::string> assigner;             ///< 分配器类型显式覆盖（空=不注入）
+    std::map<std::string, std::any> assigner_params;  ///< 分配器参数（始终后覆盖，最高优先）
+    std::optional<float> top_boost_negmax;  ///< 开顶门控阈值显式覆盖（空=不注入；经 assigner_params 下发 cqglw_taa）
+    std::optional<float> top_boost_ema;     ///< EMA 惯性系数 α 显式覆盖（空=不注入）
+    std::optional<float> top_boost_gtmin;   ///< per-GT 匹配质量门槛显式覆盖（空=不注入）
     NMSConfig nms;                      ///< NMS 配置
     bool visualize = false;             ///< 是否在训练中可视化预览（需数据集支持）
     int visualize_every = 1;            ///< 可视化开关（1=每个 batch 可视化传入网络的数据，0=关闭）

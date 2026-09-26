@@ -45,8 +45,9 @@ struct AssignerResult {
     std::vector<int> target_classes;      // 每个预测锚点分配到的类别（-1 = 负样本）
     std::vector<Target> target_boxes;     // 每个预测锚点分配到的 GT 框
     std::vector<float> target_scores;     // 每个预测锚点的软标签（[0,1]，0.0f = 负样本）
-    // 每个预测锚点的样本权重（[w_min,1]，负样本恒为 1.0 但不参与损失）。
-    // 空向量 = 分配器未启用中心权重，消费端按全 1.0 处理（行为不变）。
+    // 每个预测锚点的样本权重。本结构体由多个分配器共用，填充与否由具体分配器决定：
+    //   - 空 = 未启用，消费端 resize 按全 1.0 处理（task_aligned 不填充，恒为空）；
+    //   - cqglw_taa 填充 per-sample 的几何门控/对齐权重（target_weights）。
     std::vector<float> target_weights;
     int num_pos = 0;                      // 正样本数量
     int num_neg = 0;                      // 负样本数量

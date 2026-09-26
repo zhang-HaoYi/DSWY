@@ -14,6 +14,7 @@
 
 #include "AI/neural_network/loss/yolov8_loss.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/core/ciou_geometry.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
 #include "AI/neural_network/training/task_aligned_assigner.h"
 #include "AI/neural_network/registry/assigner_registry.h"
@@ -65,11 +66,6 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
         }
     };
     read_bool("cls_loss_on_negatives", cls_loss_on_negatives_);
-    // 最佳锚点开顶（negMax 惯性 EMA 门控，默认开）
-    read_bool("top_boost", top_boost_);
-    read_float("top_boost_negmax", top_boost_negmax_);
-    read_float("top_boost_ema", top_boost_ema_);
-    read_float("top_boost_gtmin", top_boost_gtmin_);
 
     auto it = params.find("num_classes");
     if (it != params.end()) {
@@ -95,28 +91,51 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
         block_order_ = "cls_first";  // 未知顺序回退为历史布局
     }
 
-    // ── 配置驱动分配器：assigner_type（默认 task_aligned）+ 分配器参数 ──
-    std::string assigner_type = "task_aligned";
+    // ── 配置驱动分配器：assigner_type（累积成员，缺键保留旧值）+ 分配器参数 ──
+    // 配置驱动挂钩：类型与白名单键同款累积语义——params 显式带 assigner_type 才更新
+    // setup_assigner_type_，后续不带该键的 setup（如 run() 期无显式覆盖的二次注入）
+    // 沿用上一次配置的类型，不会被本函数的内建默认打回。
     auto at = params.find("assigner_type");
     if (at != params.end()) {
         try {
-            if (auto s = std::any_cast<std::string>(&at->second)) assigner_type = *s;
+            if (auto s = std::any_cast<std::string>(&at->second)) setup_assigner_type_ = *s;
         } catch (...) {}
     }
-    // 收集分配器专用参数（topk/alpha/beta/eps/中心权重 等）
-    std::map<std::string, std::any> assigner_params;
-    const char* assigner_keys[] = {"topk", "alpha", "beta", "eps", "min_iou",
-                                   "center_weight", "center_sigma", "center_weight_min"};
+    const std::string& assigner_type = setup_assigner_type_;   // 将要使用的类型（告警里同用）
+    // 收集分配器专用参数（选择/对齐 + CQGLW_TAA 状态机；不读裸 top_boost —— 行为开关 = 换 assigner_type）
+    //
+    // 【累积语义，勿改回局部 map】setup 可能被多次调用（DAGTrainer::build 用 JSON
+    // loss.params 首次注入、DAGTrainer::run 再以覆盖键二次注入），而每次都会经注册表
+    // **新建**分配器并只用本次收到的白名单键 configure —— 若白名单键存局部 map，
+    // 二次调用不带的 JSON 键（alpha/topk/eps/greedy_fallback…）会被静默丢弃。
+    // 故累积到成员 setup_assigner_params_（同名键新值覆盖旧值），每次创建后用合并结果
+    // configure，build 期 JSON 键与 run 期覆盖键同时生效。
+    const char* assigner_keys[] = {"topk", "alpha", "beta", "eps",
+                                   "top_boost_negmax", "top_boost_ema", "top_boost_gtmin",
+                                   "greedy_fallback"};
     for (const char* kv : assigner_keys) {
-        auto it = params.find(kv);
-        if (it != params.end()) assigner_params[kv] = it->second;
+        auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
+        if (aw != params.end()) setup_assigner_params_[kv] = aw->second;   // 累积：新值覆盖旧值
     }
     if (registry::AssignerRegistry::has_assigner(assigner_type)) {
         auto created = registry::AssignerRegistry::create(assigner_type);
         if (created.ok()) {
             assigner_ = created.value();
-            assigner_->configure(assigner_params);
+            assigner_->configure(setup_assigner_params_);
+        } else {
+            // [P2-4] 创建失败不再静默沿用上一个分配器：响亮告警并报出实际回退类型
+            print(MES::_war,
+                  "[yolov8_loss] 分配器 '{}' 创建失败（{}），沿用当前分配器 '{}'——"
+                  "实际生效分配器与请求不一致，分配语义已静默回退",
+                  assigner_type, created.message(),
+                  assigner_ ? assigner_->type() : std::string("<空>"));
         }
+    } else {
+        // [P2-4] 类型未注册：构造默认是 task_aligned（或上次 setup 留下的分配器）
+        print(MES::_war,
+              "[yolov8_loss] 分配器类型 '{}' 未注册，回退实际分配器 '{}'——"
+              "请确认 builtin_registry 已注册该类型，否则分配语义与配置不符",
+              assigner_type, assigner_ ? assigner_->type() : std::string("<空>"));
     }
 
     return mylib::result<void>::success();
@@ -133,17 +152,6 @@ float sigmoid(float x) {
     return 1.0f / (1.0f + std::exp(-x));
 }
 
-float compute_iou(float ax1, float ay1, float ax2, float ay2,
-                  float bx1, float by1, float bx2, float by2) {
-    float ix1 = std::max(ax1, bx1), iy1 = std::max(ay1, by1);
-    float ix2 = std::min(ax2, bx2), iy2 = std::min(ay2, by2);
-    float inter = std::max(0.0f, ix2-ix1) * std::max(0.0f, iy2-iy1);
-    float area_a = std::max(0.0f, ax2-ax1) * std::max(0.0f, ay2-ay1);
-    float area_b = std::max(0.0f, bx2-bx1) * std::max(0.0f, by2-by1);
-    float ua = area_a + area_b - inter;
-    return (ua > 1e-7f) ? (inter / ua) : 0.0f;
-}
-
 // CIoU 前向
 float ciou_forward(float px, float py, float pw, float ph,
                    float tx, float ty, float tw, float th) {
@@ -158,7 +166,8 @@ float ciou_forward(float px, float py, float pw, float ph,
     float cx1 = std::min(px1,tx1), cy1 = std::min(py1,ty1);
     float cx2 = std::max(px2,tx2), cy2 = std::max(py2,ty2);
     float cd = (cx2-cx1)*(cx2-cx1)+(cy2-cy1)*(cy2-cy1);
-    float d2 = (px-tx)*(px-tx)+(py-ty)*(py-ty);
+    // CIoU ρ² 走单一事实源（与分配器 geo_weight 同源纯函数）；表达式与原内联式逐运算相同
+    float d2 = core::ciou_center_dist2(px, py, tx, ty);
     float v = 4.0f/(3.14159265f*3.14159265f)*
               std::pow(std::atan(tw/std::max(th,eps))-std::atan(pw/std::max(ph,eps)),2.0f);
     float alpha = v/std::max(1.0f-iou+v,eps);
@@ -190,7 +199,8 @@ void ciou_grad(float px, float py, float pw, float ph,
     float c_x2 = std::max(p_x2, t_x2), c_y2 = std::max(p_y2, t_y2);
     float c_w = std::max(c_x2 - c_x1, eps), c_h = std::max(c_y2 - c_y1, eps);
     float c_diag = c_w * c_w + c_h * c_h;
-    float d2 = (px - tx) * (px - tx) + (py - ty) * (py - ty);
+    // CIoU ρ² 走单一事实源（与 ciou_forward / 分配器 geo_weight 同源纯函数）
+    float d2 = core::ciou_center_dist2(px, py, tx, ty);
     float v = 4.0f / (3.14159265f * 3.14159265f) *
               std::pow(std::atan(tw / std::max(th, eps)) - std::atan(pw / std::max(ph, eps)), 2.0f);
     float alpha = v / std::max(1.0f - iou + v, eps);
@@ -477,31 +487,8 @@ float Yolov8Loss::compute_loss_impl(
     res.target_classes.resize(na, -1);
     res.target_boxes.resize(na);
     res.target_scores.resize(na, 0.0f);
-    // 中心权重：分配器未启用时为空 → 全 1.0（行为不变）
+    // 样本权重：分配器未填充时为空 → 全 1.0（w 恒 1 时与官方语义逐位一致）
     res.target_weights.resize(na, 1.0f);
-    // 兜底：TAA 未产生正样本但有 GT 时，按每 GT 最佳 IoU 贪心分配，确保 box/DFL 可学习
-    if (res.num_pos == 0 && !gts.empty()) {
-        std::vector<bool> used(na, false);
-        for (size_t gi = 0; gi < gts.size(); ++gi) {
-            int best = -1; float best_iou = 0.0f;
-            for (size_t ai = 0; ai < na; ++ai) {
-                const auto& a = anchors[ai];
-                float iou = compute_iou(a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3],
-                                        gts[gi].l, gts[gi].t, gts[gi].r, gts[gi].b);
-                if (iou > best_iou) { best_iou = iou; best = static_cast<int>(ai); }
-            }
-            if (best >= 0 && !used[static_cast<size_t>(best)]) {
-                used[static_cast<size_t>(best)] = true;
-                res.target_gt_inds[static_cast<size_t>(best)] = static_cast<int>(gi);
-                res.target_classes[static_cast<size_t>(best)] = gts[gi].cid;
-                res.target_boxes[static_cast<size_t>(best)] =
-                    {gts[gi].cid, gts[gi].l, gts[gi].t, gts[gi].r, gts[gi].b};
-                res.target_scores[static_cast<size_t>(best)] = 1.0f;
-                res.num_pos++;
-            }
-        }
-        res.num_neg = static_cast<int>(na) - res.num_pos;
-    }
 
     // ── 4. 计算损失 ──
     // 预统计正样本数（梯度/显示同源；避免循环内流式计数随推进漂移）
@@ -509,77 +496,12 @@ float Yolov8Loss::compute_loss_impl(
     for (size_t ai = 0; ai < na; ++ai) {
         if (res.target_classes[ai] >= 0) ++num_pos;
     }
-    // 中心权重总和：box/DFL 归一化分母（关闭时全 1.0 → Σw == num_pos，行为不变）
+    // 样本权重总和：box/DFL 归一化分母（分配器未填充时全 1.0 → Σw == num_pos）
     float wsum = 0.0f;
     for (size_t ai = 0; ai < na; ++ai) {
         if (res.target_classes[ai] >= 0) wsum += res.target_weights[ai];
     }
     wsum = std::max(wsum, 1e-6f);
-    // top_boost 惯性门控：negMax 的 EMA（软滞回，见头文件说明）。
-    // EMA 用上一次调用的原始 negMax 更新；EMA < 阈值 = 废框持续压下去 → 开顶。
-    negmax_ema_ = top_boost_ema_ * negmax_ema_ + (1.0f - top_boost_ema_) * last_neg_max_p_;
-    const bool top_boost_active = top_boost_ && (negmax_ema_ < top_boost_negmax_);
-    std::vector<size_t> gt_best_anchor;   // 每 GT soft 最大的 anchor（仅用于诊断日志）
-    std::vector<float> gt_soft_max;       // 每 GT 正样本的最大 soft（per-GT 归一化分母）
-    if (top_boost_active) {
-        int max_gt = -1;
-        for (int g : res.target_gt_inds) max_gt = std::max(max_gt, g);
-        if (max_gt >= 0) {
-            const size_t ngt = static_cast<size_t>(max_gt) + 1;
-            gt_best_anchor.assign(ngt, SIZE_MAX);
-            gt_soft_max.assign(ngt, 0.0f);
-            for (size_t ai2 = 0; ai2 < na; ++ai2) {
-                const int g = res.target_gt_inds[ai2];
-                if (g < 0) continue;
-                const size_t gi = static_cast<size_t>(g);
-                if (res.target_scores[ai2] > gt_soft_max[gi]) {
-                    gt_soft_max[gi] = res.target_scores[ai2];
-                    gt_best_anchor[gi] = ai2;
-                }
-            }
-        }
-        // 开顶诊断日志（与 backward 共用标志：只打一次首条，心跳计数合并）
-        if (!top_boost_logged_ || ++top_boost_calls_) {
-            std::string summary;
-            for (size_t g2 = 0; g2 < gt_best_anchor.size(); ++g2) {
-                if (gt_best_anchor[g2] == SIZE_MAX) continue;
-                const size_t bi = gt_best_anchor[g2];
-                const auto& ba = anchors[bi];
-                // 被顶 anchor 的诊断：类分数 p（是否在涨）+ 解码框与 GT 的 IoU（是否就是好框）
-                // logit=原始值（区分"恰好0=读到了零区/布局错位"与"真大值"），clsmax=该 anchor 全类最大原始值
-                float clsmax_b = cls_scores[bi][0];
-                for (int c2 = 1; c2 < num_classes_; ++c2)
-                    clsmax_b = std::max(clsmax_b, cls_scores[bi][c2]);
-                const float logit_b = cls_scores[bi][res.target_classes[bi]];
-                const float p_b = sigmoid(logit_b);
-                const float iou_b = compute_iou(ba.bbox[0], ba.bbox[1], ba.bbox[2], ba.bbox[3],
-                                                res.target_boxes[bi].l, res.target_boxes[bi].t,
-                                                res.target_boxes[bi].r, res.target_boxes[bi].b);
-                summary += " [gt" + std::to_string(g2) + ": s" +
-                           std::to_string(ba.scale_idx) + "(" +
-                           std::to_string((int)ba.cx) + "," +
-                           std::to_string((int)ba.cy) + ")" +
-                           " p=" + std::to_string(p_b) +
-                           " logit=" + std::to_string(logit_b) +
-                           " clsmax=" + std::to_string(clsmax_b) +
-                           " cid=" + std::to_string(res.target_classes[bi]) +
-                           " nc=" + std::to_string(num_classes_) +
-                           " iou=" + std::to_string(iou_b) + "]";
-            }
-            if (!top_boost_logged_) {
-                top_boost_logged_ = true;
-                print(MES::_inf, "[yolov8_loss] top_boost 开顶生效：negMax EMA=" +
-                      std::to_string(negmax_ema_) + " < 阈值=" +
-                      std::to_string(top_boost_negmax_) + "，开顶" +
-                      (summary.empty() ? std::string("无（本批无正样本）") : summary));
-            } else {
-                print(MES::_inf, "[yolov8_loss] top_boost#" +
-                      std::to_string(top_boost_calls_) + "：EMA=" +
-                      std::to_string(negmax_ema_) + "，开顶" +
-                      (summary.empty() ? std::string("无") : summary));
-            }
-        }
-    }
     last_num_pos_ = num_pos;
     last_num_neg_high_ = 0;
     last_neg_max_p_ = 0.0f;
@@ -590,7 +512,7 @@ float Yolov8Loss::compute_loss_impl(
         const auto& a = anchors[ai];
         int cls_t = res.target_classes[ai];
         if (cls_t >= 0) {
-            const float w = res.target_weights[ai];   // 中心距离权重（[w_min,1]）
+            const float w = res.target_weights[ai];   // 样本权重（分配器未填充时恒 1.0）
             // 正样本：CIoU + 软标签 BCE + DFL（统一 ltrb，DFL 为目标格单位）
             const training::Target& tb = res.target_boxes[ai];   // 绝对像素 ltrb
             float soft = res.target_scores[ai];
@@ -601,22 +523,11 @@ float Yolov8Loss::compute_loss_impl(
             const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
             box_loss += w * ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
             for (int c = 0; c < num_classes_; ++c) {
-                // 正类目标=soft×w（对齐官方 soft one-hot + 中心制衡：越近 GT 中心目标越高）。
-                // 硬 1.0 会把所有被 TAA 标成正样本的 anchor 拉到 100% 置信度，
-                // 匹配差的正样本也会变成 100% 废框；soft×w 随对齐质量与中心距离封顶。
-                // top_boost 开顶（per-GT 相对归一化）：t_i = soft_i×w_i / 本GT最大soft，
-                // 本 GT 最佳=1.0、其余等比抬升（相对衰减保留）。
-                // 相比"仅 argmax=1.0"：多个并列好框时 argmax 每轮换人，1.0 攒不到单个
-                // anchor 头上（实测漂移）；per-GT 归一化让所有并列好框共享 1.0 天花板，
-                // 且分母取本 GT 内最大，切断全局 soft 归一化的跨 GT 挤压。
+                // 正类目标 = soft×w（对齐官方 soft one-hot：soft 由分配器按该 GT 最大
+                // 对齐度归一化，w 为分配器携带的样本权重——未启用时恒 1.0）。
                 float t = 0.0f;
                 if (c == cls_t) {
                     t = soft * w;
-                    if (top_boost_active && !gt_soft_max.empty()) {
-                        const float sm = gt_soft_max[static_cast<size_t>(res.target_gt_inds[ai])];
-                        // 仅当本 GT 最佳 soft ≥ gtmin（匹配质量门槛）才抬，烂匹配 GT 不抬
-                        if (sm >= top_boost_gtmin_) t = std::min(1.0f, t / sm);
-                    }
                 }
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
@@ -641,7 +552,7 @@ float Yolov8Loss::compute_loss_impl(
                                                            raw_target));
                 bool is_clamped = (raw_target != target_pos);
                 if (!is_clamped) {
-                    // 目标在有效范围内：正常 DFL loss（×中心权重）
+                    // 目标在有效范围内：正常 DFL loss（×样本权重）
                     dfl_loss += w * dfl_true_grad(reg_dist2.data() + coord * reg_max_, reg_max_,
                                                   target_pos, dg2);
                 }
@@ -800,31 +711,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     res.target_classes.resize(na, -1);
     res.target_boxes.resize(na);
     res.target_scores.resize(na, 0.0f);
-    // 中心权重：分配器未启用时为空 → 全 1.0（行为不变）
+    // 样本权重：分配器未填充时为空 → 全 1.0（w 恒 1 时与官方语义逐位一致）
     res.target_weights.resize(na, 1.0f);
-    // 兜底：TAA 未产生正样本但有 GT 时，按每 GT 最佳 IoU 贪心分配，确保 box/DFL 可学习
-    if (res.num_pos == 0 && !gts.empty()) {
-        std::vector<bool> used(na, false);
-        for (size_t gi = 0; gi < gts.size(); ++gi) {
-            int best = -1; float best_iou = 0.0f;
-            for (size_t ai = 0; ai < na; ++ai) {
-                const auto& a = anchors[ai];
-                float iou = compute_iou(a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3],
-                                        gts[gi].l, gts[gi].t, gts[gi].r, gts[gi].b);
-                if (iou > best_iou) { best_iou = iou; best = static_cast<int>(ai); }
-            }
-            if (best >= 0 && !used[static_cast<size_t>(best)]) {
-                used[static_cast<size_t>(best)] = true;
-                res.target_gt_inds[static_cast<size_t>(best)] = static_cast<int>(gi);
-                res.target_classes[static_cast<size_t>(best)] = gts[gi].cid;
-                res.target_boxes[static_cast<size_t>(best)] =
-                    {gts[gi].cid, gts[gi].l, gts[gi].t, gts[gi].r, gts[gi].b};
-                res.target_scores[static_cast<size_t>(best)] = 1.0f;
-                res.num_pos++;
-            }
-        }
-        res.num_neg = static_cast<int>(na) - res.num_pos;
-    }
 
     // ── 4. 损失 + 解析梯度 ──
     // 预统计正样本数（梯度与显示同源；避免流式 num_pos 让靠前的正样本梯度被放大）
@@ -832,76 +720,12 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     for (size_t ai = 0; ai < na; ++ai) {
         if (res.target_classes[ai] >= 0) ++num_pos;
     }
-    // 中心权重总和：box/DFL 梯度归一化分母（关闭时全 1.0 → Σw == num_pos，行为不变）
+    // 样本权重总和：box/DFL 梯度归一化分母（分配器未填充时全 1.0 → Σw == num_pos）
     float wsum = 0.0f;
     for (size_t ai = 0; ai < na; ++ai) {
         if (res.target_classes[ai] >= 0) wsum += res.target_weights[ai];
     }
     wsum = std::max(wsum, 1e-6f);
-    // top_boost 惯性门控（与 forward 共用同一 EMA 成员）
-    negmax_ema_ = top_boost_ema_ * negmax_ema_ + (1.0f - top_boost_ema_) * last_neg_max_p_;
-    const bool top_boost_active = top_boost_ && (negmax_ema_ < top_boost_negmax_);
-    std::vector<size_t> gt_best_anchor;   // 每 GT soft 最大的 anchor（仅用于诊断日志）
-    std::vector<float> gt_soft_max;       // 每 GT 正样本的最大 soft（per-GT 归一化分母）
-    if (top_boost_active) {
-        int max_gt = -1;
-        for (int g : res.target_gt_inds) max_gt = std::max(max_gt, g);
-        if (max_gt >= 0) {
-            const size_t ngt = static_cast<size_t>(max_gt) + 1;
-            gt_best_anchor.assign(ngt, SIZE_MAX);
-            gt_soft_max.assign(ngt, 0.0f);
-            for (size_t ai2 = 0; ai2 < na; ++ai2) {
-                const int g = res.target_gt_inds[ai2];
-                if (g < 0) continue;
-                const size_t gi = static_cast<size_t>(g);
-                if (res.target_scores[ai2] > gt_soft_max[gi]) {
-                    gt_soft_max[gi] = res.target_scores[ai2];
-                    gt_best_anchor[gi] = ai2;
-                }
-            }
-        }
-        // 开顶诊断日志：首次生效打"开顶生效"，此后每轮（每次损失调用）输出一条轨迹
-        if (!top_boost_logged_ || ++top_boost_calls_) {
-            std::string summary;
-            for (size_t g2 = 0; g2 < gt_best_anchor.size(); ++g2) {
-                if (gt_best_anchor[g2] == SIZE_MAX) continue;
-                const size_t bi = gt_best_anchor[g2];
-                const auto& ba = anchors[bi];
-                // 被顶 anchor 的诊断：类分数 p（是否在涨）+ 解码框与 GT 的 IoU（是否就是好框）
-                // logit=原始值（区分"恰好0=读到了零区/布局错位"与"真大值"），clsmax=该 anchor 全类最大原始值
-                float clsmax_b = cls_scores[bi][0];
-                for (int c2 = 1; c2 < num_classes_; ++c2)
-                    clsmax_b = std::max(clsmax_b, cls_scores[bi][c2]);
-                const float logit_b = cls_scores[bi][res.target_classes[bi]];
-                const float p_b = sigmoid(logit_b);
-                const float iou_b = compute_iou(ba.bbox[0], ba.bbox[1], ba.bbox[2], ba.bbox[3],
-                                                res.target_boxes[bi].l, res.target_boxes[bi].t,
-                                                res.target_boxes[bi].r, res.target_boxes[bi].b);
-                summary += " [gt" + std::to_string(g2) + ": s" +
-                           std::to_string(ba.scale_idx) + "(" +
-                           std::to_string((int)ba.cx) + "," +
-                           std::to_string((int)ba.cy) + ")" +
-                           " p=" + std::to_string(p_b) +
-                           " logit=" + std::to_string(logit_b) +
-                           " clsmax=" + std::to_string(clsmax_b) +
-                           " cid=" + std::to_string(res.target_classes[bi]) +
-                           " nc=" + std::to_string(num_classes_) +
-                           " iou=" + std::to_string(iou_b) + "]";
-            }
-            if (!top_boost_logged_) {
-                top_boost_logged_ = true;
-                print(MES::_inf, "[yolov8_loss] top_boost 开顶生效：negMax EMA=" +
-                      std::to_string(negmax_ema_) + " < 阈值=" +
-                      std::to_string(top_boost_negmax_) + "，开顶" +
-                      (summary.empty() ? std::string("无（本批无正样本）") : summary));
-            } else {
-                print(MES::_inf, "[yolov8_loss] top_boost#" +
-                      std::to_string(top_boost_calls_) + "：EMA=" +
-                      std::to_string(negmax_ema_) + "，开顶" +
-                      (summary.empty() ? std::string("无") : summary));
-            }
-        }
-    }
     const float cls_denom =
         static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
 
@@ -919,7 +743,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
 
         int cls_t = res.target_classes[ai];
         if (cls_t >= 0) {
-            const float w = res.target_weights[ai];   // 中心距离权重（[w_min,1]）
+            const float w = res.target_weights[ai];   // 样本权重（分配器未填充时恒 1.0）
             const training::Target& tb = res.target_boxes[ai];   // 绝对像素 ltrb
             float soft = res.target_scores[ai];
 
@@ -929,7 +753,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
             const float t_cx=(tb.l+tb.r)*0.5f, t_cy=(tb.t+tb.b)*0.5f;
             const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
 
-            // ── CIoU 损失 + 梯度（×中心权重；w 为几何常量，无需对 w 求导）──
+            // ── CIoU 损失 + 梯度（×样本权重；w 为分配器携带的几何/对齐常量，无需对 w 求导）──
             float ciou = ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
             box_loss += w * ciou;
 
@@ -963,17 +787,11 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 }
             }
 
-            // ── soft one-hot BCE：正类 t=soft×w；top_boost 开顶（per-GT 相对归一化，
-            // 且仅当本 GT 最佳 soft ≥ top_boost_gtmin 才抬——烂匹配 GT 维持保守低 target）──
-            float sm_i = 0.0f;
-            if (top_boost_active && !gt_soft_max.empty())
-                sm_i = gt_soft_max[static_cast<size_t>(res.target_gt_inds[ai])];
-            const bool gt_boost_ok = (sm_i >= top_boost_gtmin_);
+            // ── soft one-hot BCE：正类 t=soft×w（soft 由分配器归一化，w 未启用时恒 1.0）──
             for (int c = 0; c < num_classes_; ++c) {
                 float t = 0.0f;
                 if (c == cls_t) {
                     t = soft * w;
-                    if (gt_boost_ok) t = std::min(1.0f, t / sm_i);
                 }
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
@@ -995,7 +813,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                                                            raw_target));
                 bool is_clamped = (raw_target != target_pos);
                 if (!is_clamped) {
-                    // 目标在有效范围内：正常 DFL loss + dfl_backward 梯度（×中心权重）
+                    // 目标在有效范围内：正常 DFL loss + dfl_backward 梯度（×样本权重）
                     float d_reg2[64];
                     float dfl_v = dfl_true_grad(reg_dist.data() + coord * reg_max_, reg_max_,
                                                 target_pos, d_reg2);

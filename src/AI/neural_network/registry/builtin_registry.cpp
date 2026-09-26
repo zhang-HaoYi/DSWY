@@ -37,6 +37,7 @@
 
 // 分配器头文件
 #include "AI/neural_network/training/task_aligned_assigner.h"
+#include "AI/neural_network/training/cqglw_taa_assigner.h"
 
 #include <mutex>
 
@@ -179,6 +180,12 @@ void ensure_built_in_registered() {
         AssignerRegistry::register_assigner("task_aligned",
             []() -> std::unique_ptr<training::AssignerBase> {
                 return std::make_unique<training::TaskAlignedAssigner>();
+            });
+        // CQGLW_TAA：两阶段状态机分配器（阶段A 几何门控按置信度选，
+        // negMax EMA 降下来后阶段B 按对齐得分选并做置信度顶升）
+        AssignerRegistry::register_assigner("cqglw_taa",
+            []() -> std::unique_ptr<training::AssignerBase> {
+                return std::make_unique<training::CqglwTaaAssigner>();
             });
     });
 }

@@ -12,6 +12,9 @@
 #include "AI/neural_network/loss/yolov8_loss.h"
 #include "AI/neural_network/registry/loss_registry.h"
 #include "AI/neural_network/registry/builtin_registry.h"
+#include "AI/neural_network/registry/assigner_registry.h"
+#include "AI/neural_network/training/cqglw_taa_assigner.h"
+#include "AI/neural_network/training/task_aligned_assigner.h"
 #include "AI/neural_network/core/tensor.h"
 
 #include <string>
@@ -21,6 +24,11 @@
 #include <any>
 #include <cmath>
 #include <random>
+#include <iostream>
+#include <sstream>
+#include <iomanip>
+#include <cstring>
+#include <cstdint>
 
 using namespace AI::neural_network;
 using namespace AI::neural_network::loss;
@@ -234,78 +242,10 @@ DEBUG_TEST_F(yolov8_loss_fixture, gradient_multibox_target_no_crash) {
 }
 
 // ==============================================================================
-// 中心距离权重（center_weight）
+// SIMD 内核：exp_neg_clamp（供样本权重计算复用的通用批量内核）
 // ==============================================================================
 
-#include "AI/neural_network/training/task_aligned_assigner.h"
 #include "AI/neural_network/core/cpu_dispatch.h"
-
-namespace {
-
-// 构造 4 个 anchor + 1 个 GT 的分配输入（GT: (10,10)-(50,50)，中心 (30,30)）
-struct CenterWeightInput {
-    std::vector<std::pair<float, float>> anchor_centers;
-    std::vector<std::array<float, 4>> pred_boxes;
-    std::vector<std::vector<float>> pred_scores;
-    std::vector<AI::neural_network::training::Target> gts;
-};
-
-CenterWeightInput make_center_weight_input() {
-    CenterWeightInput in;
-    using AI::neural_network::training::Target;
-    // anchor 0：GT 中心；1：GT 内远离中心；2：GT 角落；3：GT 内近中心偏上
-    in.anchor_centers = {{30.f, 30.f}, {48.f, 48.f}, {12.f, 12.f}, {30.f, 15.f}};
-    in.pred_boxes = {
-        {20.f, 20.f, 40.f, 40.f},
-        {38.f, 38.f, 58.f, 58.f},
-        {2.f, 2.f, 22.f, 22.f},
-        {20.f, 5.f, 40.f, 25.f},
-    };
-    in.pred_scores = {{0.9f}, {0.9f}, {0.9f}, {0.9f}};
-    in.gts = {{0, 10.f, 10.f, 50.f, 50.f}};
-    return in;
-}
-
-} // namespace
-
-// 关闭时（默认）：target_weights 全 1.0，行为不变
-DEBUG_TEST_F(yolov8_loss_fixture, taa_center_weight_off_all_ones) {
-    AI::neural_network::training::TaskAlignedAssigner assigner;
-    auto in = make_center_weight_input();
-    auto r = assigner.assign(in.anchor_centers, in.pred_boxes, in.pred_scores, in.gts);
-    DEBUG_EXPECT_TRUE(r.ok());
-    const auto& res = r.value();
-    DEBUG_EXPECT_TRUE(res.num_pos > 0);
-    DEBUG_EXPECT_EQ(res.target_weights.size(), in.anchor_centers.size());
-    for (float w : res.target_weights) DEBUG_EXPECT_FLOAT_EQ(w, 1.0f, 0.0f);
-}
-
-// 开启后：距 GT 中心越近权重越高，且 clamp 到 [w_min, 1]
-DEBUG_TEST_F(yolov8_loss_fixture, taa_center_weight_monotonic_and_clamped) {
-    AI::neural_network::training::TaskAlignedAssigner assigner;
-    std::map<std::string, std::any> params;
-    params["center_weight"] = true;
-    params["center_sigma"] = 0.5f;
-    params["center_weight_min"] = 0.5f;
-    assigner.configure(params);
-    DEBUG_EXPECT_TRUE(assigner.center_weight());
-
-    auto in = make_center_weight_input();
-    auto r = assigner.assign(in.anchor_centers, in.pred_boxes, in.pred_scores, in.gts);
-    DEBUG_EXPECT_TRUE(r.ok());
-    const auto& res = r.value();
-
-    // anchor0（GT 中心）权重应最高；所有正样本权重在 [0.5, 1] 内
-    float w_center = 0.0f;
-    for (size_t i = 0; i < res.target_weights.size(); ++i) {
-        const float w = res.target_weights[i];
-        DEBUG_EXPECT_GE(w, 0.5f);
-        DEBUG_EXPECT_LE(w, 1.0f);
-        if (i == 0) w_center = w;
-        else DEBUG_EXPECT_LE(w, w_center);
-    }
-    DEBUG_EXPECT_TRUE(w_center > 0.5f);   // 中心点不应被下限截断
-}
 
 // SIMD 内核 exp_neg_clamp 与标量 std::exp 对齐（含 0、中等、大值边界）
 DEBUG_TEST_F(yolov8_loss_fixture, exp_neg_clamp_matches_scalar) {
@@ -331,35 +271,6 @@ DEBUG_TEST_F(yolov8_loss_fixture, exp_neg_clamp_matches_scalar) {
     }
 }
 
-// 回归：center_weight 缺省与显式 false 的损失值逐位一致
-DEBUG_TEST_F(yolov8_loss_fixture, loss_unchanged_when_center_weight_absent_or_false) {
-    const size_t total = 1209600;
-    std::vector<float> pred_data(total, 0.01f);
-    Tensor pred({total}, pred_data);
-    Tensor target({1, 5}, {0.0f, 0.2f, 0.2f, 0.8f, 0.8f});
-
-    Yolov8Loss loss_default;   // 缺省：不传 center_weight
-    auto v1 = loss_default.gradient(pred, target);
-
-    Yolov8Loss loss_off;       // 显式 false
-    std::map<std::string, std::any> params;
-    params["center_weight"] = false;
-    params["center_sigma"] = 0.5f;
-    params["center_weight_min"] = 0.5f;
-    DEBUG_EXPECT_TRUE(loss_off.setup(params).ok());
-    auto v2 = loss_off.gradient(pred, target);
-
-    DEBUG_EXPECT_TRUE(v1.ok() && v2.ok());
-    DEBUG_EXPECT_EQ(v1.value().size(), v2.value().size());
-    for (size_t i = 0; i < v1.value().size(); ++i) {
-        DEBUG_EXPECT_FLOAT_EQ(v1.value().values()[i], v2.value().values()[i], 0.0f);
-    }
-}
-
-// ==============================================================================
-// top_boost：最佳锚点开顶（negMax 惯性 EMA 门控，默认开）
-// ==============================================================================
-
 namespace {
 // 构造"负样本已收敛"的预测（负类 logits 全为 -5 → sigmoid≈0.0067 < 0.5 阈值）
 Tensor make_converged_pred() {
@@ -369,68 +280,11 @@ Tensor make_converged_pred() {
 }
 } // namespace
 
-// 门关（初始 negMax=1.0）：top_boost 开/关行为逐位一致（前期训练不受影响）
-DEBUG_TEST_F(yolov8_loss_fixture, top_boost_gate_closed_initially) {
-    Tensor pred = make_converged_pred();
-    Tensor target({1, 5}, {0.0f, 0.2f, 0.2f, 0.8f, 0.8f});
-
-    Yolov8Loss loss_on;    // 默认开
-    auto g_on = loss_on.gradient(pred, target);
-
-    Yolov8Loss loss_off;
-    std::map<std::string, std::any> params;
-    params["top_boost"] = false;
-    DEBUG_EXPECT_TRUE(loss_off.setup(params).ok());
-    auto g_off = loss_off.gradient(pred, target);
-
-    DEBUG_EXPECT_TRUE(g_on.ok() && g_off.ok());
-    for (size_t i = 0; i < g_on.value().size(); ++i) {
-        DEBUG_EXPECT_FLOAT_EQ(g_on.value().values()[i], g_off.value().values()[i], 0.0f);
-    }
-}
-
-// 惯性门控：negMax 持续收敛（EMA 降到阈值下）后门开——开顶生效且与关闭版不同；
-// 偶发单次低值（诈0）拉不动 EMA，门保持关闭
-DEBUG_TEST_F(yolov8_loss_fixture, top_boost_ema_gate_opens_after_sustained_convergence) {
-    Tensor pred = make_converged_pred();
-    Tensor target({1, 5}, {0.0f, 0.2f, 0.2f, 0.8f, 0.8f});
-
-    Yolov8Loss loss_on;    // 默认开（α=0.9，阈值 0.5）
-    auto g1_on = loss_on.gradient(pred, target);   // 第1次：EMA=0.9*1+0.1*0.0067≈0.901 → 门关
-
-    Yolov8Loss loss_off;
-    std::map<std::string, std::any> params;
-    params["top_boost"] = false;
-    DEBUG_EXPECT_TRUE(loss_off.setup(params).ok());
-    auto g1_off = loss_off.gradient(pred, target);
-
-    // 第1次（门关）与关闭版逐位一致
-    DEBUG_EXPECT_TRUE(g1_on.ok() && g1_off.ok());
-    for (size_t i = 0; i < g1_on.value().size(); ++i) {
-        DEBUG_EXPECT_FLOAT_EQ(g1_on.value().values()[i], g1_off.value().values()[i], 0.0f);
-    }
-
-    // 持续收敛 39 次后 EMA≈0.021 < 0.5 → 门开：梯度应与关闭版不同
-    std::vector<float> grad_on_v, grad_off_v;
-    for (int k = 0; k < 39; ++k) {
-        auto a = loss_on.gradient(pred, target);
-        auto b = loss_off.gradient(pred, target);
-        DEBUG_EXPECT_TRUE(a.ok() && b.ok());
-        if (k == 38) {   // 第40次（门开）
-            grad_on_v.assign(a.value().values().begin(), a.value().values().end());
-            grad_off_v.assign(b.value().values().begin(), b.value().values().end());
-        }
-    }
-    float diff = 0.0f;
-    for (size_t i = 0; i < grad_on_v.size(); ++i) diff += std::fabs(grad_on_v[i] - grad_off_v[i]);
-    DEBUG_EXPECT_TRUE(diff > 1e-9f);   // 开顶生效（EMA 门开）
-}
-
 // [临时排障] compute/gradient 交替调用：验证两路在同一 pred 下读数是否一致
 DEBUG_TEST_F(yolov8_loss_fixture, temp_compute_gradient_consistency) {
     Tensor pred = make_converged_pred();
     Tensor target({1, 5}, {0.0f, 0.2f, 0.2f, 0.8f, 0.8f});
-    Yolov8Loss loss;   // top_boost 默认开
+    Yolov8Loss loss;
     for (int k = 0; k < 30; ++k) {
         auto lv = loss.compute(pred, target);    // forward 路径
         auto gs = loss.gradient(pred, target);   // backward 路径
@@ -454,6 +308,66 @@ DEBUG_TEST_F(yolov8_loss_fixture, cid_out_of_range_gt_skipped) {
     bool all_finite = true;
     for (float v : gv) if (!std::isfinite(v)) { all_finite = false; break; }
     DEBUG_EXPECT_TRUE(all_finite);   // 不再读到堆垃圾
+}
+
+// ==============================================================================
+// CQGLW_TAA 默认分配器端到端冒烟：手动注册 → setup(assigner_type="cqglw_taa")
+// → compute 返回有限值 + format_loss 可用
+// ==============================================================================
+
+DEBUG_TEST_F(yolov8_loss_fixture, cqglw_taa_assigner_smoke) {
+    // 手动注册（夹具不清理注册表，重复注册返回 already_exists，先判后注册）
+    if (!registry::AssignerRegistry::has_assigner("cqglw_taa")) {
+        auto rr = registry::AssignerRegistry::register_assigner("cqglw_taa",
+            []() { return std::make_unique<training::CqglwTaaAssigner>(); });
+        DEBUG_EXPECT_TRUE(rr.ok());
+    }
+    DEBUG_EXPECT_TRUE(registry::AssignerRegistry::has_assigner("cqglw_taa"));
+
+    Yolov8Loss loss;
+    // 配置：1 类、reg_max=16、S=64（尺度 8/4/2），显式指定 cqglw_taa
+    std::map<std::string, std::any> params;
+    params["num_classes"] = 1;
+    params["reg_max"] = 16;
+    params["scale_sizes"] = std::vector<std::pair<int, int>>{{8, 8}, {4, 4}, {2, 2}};
+    params["block_order"] = std::string("cls_first");
+    params["assigner_type"] = std::string("cqglw_taa");
+    auto st = loss.setup(params);
+    DEBUG_EXPECT_TRUE(st.ok());
+
+    // 确定性小值预测（同触发用例几何）
+    const size_t S = 64;
+    const int per_anchor = 1 + 16 * 4;
+    std::vector<size_t> hw = {(S / 8) * (S / 8), (S / 4) * (S / 4), (S / 2) * (S / 2)};
+    size_t total = 0;
+    for (size_t h : hw) total += h * static_cast<size_t>(per_anchor);
+    std::vector<float> pred(total, 0.0f);
+    for (size_t i = 0; i < pred.size(); ++i) {
+        pred[i] = 0.1f * std::sin(static_cast<float>(i) * 0.01f);
+    }
+    Tensor predict({total}, pred);
+    Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});   // 大 GT 覆盖网格中心
+
+    auto c = loss.compute(predict, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    DEBUG_EXPECT_TRUE(std::isfinite(c.value()));
+    DEBUG_EXPECT_TRUE(c.value() >= 0.0f);
+
+    // format_loss 可用且包含各子项
+    std::string formatted = loss.format_loss();
+    DEBUG_EXPECT_TRUE(formatted.find("box=") != std::string::npos);
+    DEBUG_EXPECT_TRUE(formatted.find("cls=") != std::string::npos);
+    DEBUG_EXPECT_TRUE(formatted.find("dfl=") != std::string::npos);
+
+    // 梯度路径同步返回有限梯度
+    auto g = loss.gradient(predict, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    DEBUG_EXPECT_EQ(g.value().size(), pred.size());
+    bool all_finite = true;
+    for (size_t i = 0; i < g.value().size(); ++i) {
+        if (!std::isfinite(g.value().values()[i])) { all_finite = false; break; }
+    }
+    DEBUG_EXPECT_TRUE(all_finite);
 }
 
 // ==============================================================================
@@ -484,11 +398,14 @@ float parse_sub_loss(const std::string& formatted, const std::string& key) {
 DEBUG_TEST_F(yolov8_loss_fixture, task_aligned_assigner_triggers_ciou_dfl) {
     Yolov8Loss loss;
     // 配置：1 类、reg_max=16、输入 S=64（尺度 8/4/2）
+    // [P2-5] 显式钉死分配器：用例名声明 task_aligned，不传时 setup 默认创建
+    // cqglw_taa ⇒ 名实不符（默认分配器切换会静默改变语义与数值）
     std::map<std::string, std::any> params;
     params["num_classes"] = 1;
     params["reg_max"] = 16;
     params["scale_sizes"] = std::vector<std::pair<int,int>>{{8,8},{4,4},{2,2}};
     params["block_order"] = std::string("cls_first");
+    params["assigner_type"] = std::string("task_aligned");
     auto st = loss.setup(params);
     DEBUG_EXPECT_TRUE(st.ok());
 
@@ -521,12 +438,292 @@ DEBUG_TEST_F(yolov8_loss_fixture, task_aligned_assigner_triggers_ciou_dfl) {
     DEBUG_EXPECT_TRUE(box > 0.0f);
     DEBUG_EXPECT_TRUE(dfl > 0.0f);
 
+    // 位级基线观测：本用例钉 task_aligned ⇒ w 恒 1.0，CIoU/DFL 走 ciou_forward/ciou_grad。
+    // CIoU 中心距 ρ² 抽取为共享函数（ciou_geometry.h）前后，这三值的位模式必须逐位相同。
+    auto bits = [](float v) {
+        uint32_t u; std::memcpy(&u, &v, sizeof(u));
+        std::ostringstream os; os << std::hex << std::uppercase << u; return os.str();
+    };
+    std::cout << "[CIoU-BITWISE] total=" << std::setprecision(9) << value
+              << " box=" << box << " dfl=" << dfl
+              << " | bits total=0x" << bits(value)
+              << " box=0x" << bits(box)
+              << " dfl=0x" << bits(dfl) << std::endl;
+
     // 梯度路径同步返回有限梯度（多框 target 走正样本梯度回传）
     auto g = loss.gradient(predict, target);
     DEBUG_EXPECT_TRUE(g.ok());
     DEBUG_EXPECT_EQ(g.value().size(), pred.size());
     for (size_t i = 0; i < g.value().size(); ++i) {
         DEBUG_EXPECT_TRUE(std::isfinite(g.value().values()[i]));
+    }
+}
+
+// ==============================================================================
+// P2-2 零正样本验收：GT 不含任何 anchor 网格中心 → 分配器 num_pos==0，
+// loss 不再造正样本（旧「TAA 未出正样本时按每 GT 最佳 IoU 贪心兜底」已删）
+// ==============================================================================
+
+DEBUG_TEST_F(yolov8_loss_fixture, zero_pos_no_fabricated_positives) {
+    Yolov8Loss loss;
+    // 配置：1 类、reg_max=16、输入 S=64（尺度 8/4/2，同触发用例）
+    // 钉官方语义：本用例验收「TAA 未出正样本时 loss 不造正样本」，
+    // 显式指定 task_aligned（cqglw_taa 默认 greedy_fallback=true 会按每 GT
+    // 最佳 IoU 兜底造正样本——那是新分配器的有意行为，见 cqglw_greedy_fallback 用例）
+    std::map<std::string, std::any> params;
+    params["num_classes"] = 1;
+    params["reg_max"] = 16;
+    params["scale_sizes"] = std::vector<std::pair<int,int>>{{8,8},{4,4},{2,2}};
+    params["block_order"] = std::string("cls_first");
+    params["assigner_type"] = std::string("task_aligned");
+    auto st = loss.setup(params);
+    DEBUG_EXPECT_TRUE(st.ok());
+
+    // 确定性小值预测（同触发用例）
+    const size_t S = 64;
+    const int per_anchor = 1 + 16 * 4;
+    std::vector<size_t> hw = { (S/8)*(S/8), (S/4)*(S/4), (S/2)*(S/2) };
+    size_t total = 0;
+    for (size_t h : hw) total += h * static_cast<size_t>(per_anchor);
+    std::vector<float> pred(total, 0.0f);
+    for (size_t i = 0; i < pred.size(); ++i) {
+        pred[i] = 0.1f * std::sin(static_cast<float>(i) * 0.01f);
+    }
+    Tensor predict({total}, pred);
+
+    // 全负几何：anchor 网格中心 = (w+0.5)*stride（像素），
+    // scale0(stride8) → 4,12,…,60；scale1(stride16) → 8,24,40,56；scale2(stride32) → 16,48；
+    // GT 归一化 [0,0.01]×[0,0.01] → 像素 [0,0.64]²，不含任何网格中心（最近为 4px）
+    // → TAA 候选集为空 → assigner 返回 num_pos==0
+    Tensor target({1, 5}, {0.0f, 0.0f, 0.0f, 0.01f, 0.01f});
+
+    auto c = loss.compute(predict, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    DEBUG_EXPECT_TRUE(std::isfinite(c.value()));
+    DEBUG_EXPECT_TRUE(c.value() >= 0.0f);
+
+    // 零正样本时 box/DFL 子损失必须为 0，pos 必须为 0：
+    // 若旧贪心兜底存在（num_pos==0 且有 GT → 每 GT 按最佳 IoU 强制造正样本），
+    // 此处 pos/box/dfl 会 >0 → 断言必红
+    std::string formatted = loss.format_loss();
+    float box = parse_sub_loss(formatted, "box=");
+    float dfl = parse_sub_loss(formatted, "dfl=");
+    float pos = parse_sub_loss(formatted, "pos=");
+    DEBUG_EXPECT_FLOAT_EQ(box, 0.0f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(dfl, 0.0f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(pos, 0.0f, 0.0f);
+
+    // 梯度路径同样成功且有限（全负 → 仅分类负样本梯度）
+    auto g = loss.gradient(predict, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    DEBUG_EXPECT_EQ(g.value().size(), predict.size());
+    for (size_t i = 0; i < g.value().size(); ++i) {
+        DEBUG_EXPECT_TRUE(std::isfinite(g.value().values()[i]));
+    }
+}
+
+// ==============================================================================
+// A 块：共享 ρ² 纯函数与「原内联表达式」位级一致（loss 数值基线不得移动的前提）
+// ==============================================================================
+
+#include "AI/neural_network/core/ciou_geometry.h"
+
+DEBUG_TEST_F(yolov8_loss_fixture, ciou_center_dist2_bitwise_matches_inline) {
+    const float vals[] = {0.0f, 1.0f, -1.0f, 0.1f, 0.4f, 0.6f,
+                          -499.79995f, 1e6f, -1e-7f, 0.65f};
+    auto bits = [](float v) {
+        uint32_t u; std::memcpy(&u, &v, sizeof(u)); return u;
+    };
+    size_t checked = 0, mismatch = 0;
+    for (float px : vals)
+        for (float py : vals)
+            for (float tx : vals)
+                for (float ty : vals) {
+                    // 原内联式（ciou_forward/ciou_grad 抽取前的字面表达式）
+                    const float d2_inline = (px - tx) * (px - tx) + (py - ty) * (py - ty);
+                    // 共享函数
+                    const float d2_shared = core::ciou_center_dist2(px, py, tx, ty);
+                    ++checked;
+                    if (bits(d2_inline) != bits(d2_shared)) ++mismatch;
+                }
+    DEBUG_EXPECT_EQ(static_cast<int>(checked), 10000);   // 10^4 组合全覆盖
+    DEBUG_EXPECT_EQ(static_cast<int>(mismatch), 0);      // 位模式必须逐位相同
+    std::cout << "[CIoU-BITWISE] ciou_center_dist2 vs 内联: checked=" << checked
+              << " mismatch=" << mismatch << std::endl;
+}
+
+// ==============================================================================
+// C 块：配置双 setup 白名单键累积（build 期 JSON 键 + run() 期二次 setup 覆盖注入）
+//
+// 链路：DAGTrainer::build 用 config.loss.params 首次 setup（白名单键进 configure）
+// → DAGTrainer::run 再次 setup（仅注入显式覆盖键，可全空）。
+// 二次 setup 会经 AssignerRegistry 新建分配器。若白名单键不跨调用累积，
+// JSON 侧 alpha/topk/eps/greedy_fallback 等键在 run() 后被静默丢弃。
+// 本用例以 greedy_fallback 为探针：首设 false，二次 setup 不带该键。
+//   - 累积生效 → 仍是 false → 全负几何不造正样本 → pos==0
+//   - 丢键（旧实现） → 新建分配器回落默认 true → 贪心兜底造正样本 → pos>0 红
+// ==============================================================================
+
+DEBUG_TEST_F(yolov8_loss_fixture, setup_accumulates_assigner_params_across_calls) {
+    // 手动注册（夹具不清理注册表，重复注册返回 already_exists，先判后注册）
+    if (!registry::AssignerRegistry::has_assigner("cqglw_taa")) {
+        auto rr = registry::AssignerRegistry::register_assigner("cqglw_taa",
+            []() { return std::make_unique<training::CqglwTaaAssigner>(); });
+        DEBUG_EXPECT_TRUE(rr.ok());
+    }
+
+    Yolov8Loss loss;
+
+    // ① 首次 setup：模拟 build 期注入 JSON loss.params —— 含白名单键 greedy_fallback=false
+    std::map<std::string, std::any> p1;
+    p1["num_classes"] = 1;
+    p1["reg_max"] = 16;
+    p1["scale_sizes"] = std::vector<std::pair<int,int>>{{8,8},{4,4},{2,2}};
+    p1["block_order"] = std::string("cls_first");
+    p1["assigner_type"] = std::string("cqglw_taa");
+    p1["greedy_fallback"] = false;   // JSON 侧白名单键（关贪心兜底）
+    auto s1 = loss.setup(p1);
+    DEBUG_EXPECT_TRUE(s1.ok());
+
+    // ② 二次 setup：模拟 DAGTrainer::run 的覆盖注入 —— 只带 assigner_type（无白名单键）
+    // （非白名单键 num_classes/reg_max/scale_sizes/block_order 只在出现时覆盖，故仍生效）
+    std::map<std::string, std::any> p2;
+    p2["assigner_type"] = std::string("cqglw_taa");
+    auto s2 = loss.setup(p2);
+    DEBUG_EXPECT_TRUE(s2.ok());
+
+    // ③ 全负几何（同 zero_pos 用例）：候选集为空，只有 greedy_fallback=true 才会造正样本
+    const size_t S = 64;
+    const int per_anchor = 1 + 16 * 4;
+    std::vector<size_t> hw = { (S/8)*(S/8), (S/4)*(S/4), (S/2)*(S/2) };
+    size_t total = 0;
+    for (size_t h : hw) total += h * static_cast<size_t>(per_anchor);
+    std::vector<float> pred(total, 0.0f);
+    for (size_t i = 0; i < pred.size(); ++i) {
+        pred[i] = 0.1f * std::sin(static_cast<float>(i) * 0.01f);
+    }
+    Tensor predict({total}, pred);
+    // GT [0,0.01]² 归一化 → 像素 [0,0.64]²，不含任何网格中心（最近 4px）⇒ 无候选
+    Tensor target({1, 5}, {0.0f, 0.0f, 0.0f, 0.01f, 0.01f});
+
+    auto c = loss.compute(predict, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    DEBUG_EXPECT_TRUE(std::isfinite(c.value()));
+
+    std::string formatted = loss.format_loss();
+    float pos = parse_sub_loss(formatted, "pos=");
+    float box = parse_sub_loss(formatted, "box=");
+    // 关键判据：二次 setup 后 greedy_fallback 必须仍为 false（白名单键累积）。
+    // 丢键时新分配器默认 true → 贪心兜底按每 GT 最佳 IoU 造正样本 → pos/box>0 ⇒ 红
+    DEBUG_EXPECT_FLOAT_EQ(pos, 0.0f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(box, 0.0f, 0.0f);
+    std::cout << "[C-BLOCK] 双 setup 后 pos=" << pos << " box=" << box
+              << "（累积生效应为 0/0；丢键则 >0）" << std::endl;
+}
+
+// ==============================================================================
+// 第二修复轮（数值穿透与配置挂钩）：
+//   a) assigner_type 进累积容器——二次 setup 不带该键 → 类型保持前一次
+//   b) 首设 JSON 键（类型 + alpha）在二次 setup（只带 top_boost_negmax）后不丢、
+//      类型不被内建默认打回（钉 C 块累积语义与 run() 可选注入的组合）
+// ==============================================================================
+
+// a) 二次 setup 不带 assigner_type → 分配器类型保持前一次（task_aligned）
+// 观测两层：① 只读访问器 assigner_type()/assigner()->type()（请求类型 + 实际实例）；
+// ② 行为差异——全负几何下 task_aligned 无贪心兜底 ⇒ pos=0/box=0；
+//    若类型被打回默认 cqglw_taa（greedy_fallback 默认 true）⇒ 贪心造正样本 ⇒ pos>0 红。
+DEBUG_TEST_F(yolov8_loss_fixture, second_setup_without_type_keeps_previous_assigner) {
+    Yolov8Loss loss;
+
+    // ① 首设：模拟 build 期 JSON loss.params（显式 task_aligned）
+    std::map<std::string, std::any> p1;
+    p1["num_classes"] = 1;
+    p1["reg_max"] = 16;
+    p1["scale_sizes"] = std::vector<std::pair<int,int>>{{8,8},{4,4},{2,2}};
+    p1["block_order"] = std::string("cls_first");
+    p1["assigner_type"] = std::string("task_aligned");
+    auto s1 = loss.setup(p1);
+    DEBUG_EXPECT_TRUE(s1.ok());
+    DEBUG_EXPECT_STREQ(loss.assigner_type().c_str(), "task_aligned");
+
+    // ② 二次 setup：模拟 run() 期可选注入——只有 top_boost 键，无 assigner_type
+    std::map<std::string, std::any> p2;
+    p2["top_boost_negmax"] = 0.3;
+    auto s2 = loss.setup(p2);
+    DEBUG_EXPECT_TRUE(s2.ok());
+
+    // 类型保持：请求类型与实际实例都必须仍是 task_aligned（默认值打回 ⇒ 红）
+    DEBUG_EXPECT_STREQ(loss.assigner_type().c_str(), "task_aligned");
+    DEBUG_EXPECT_TRUE(static_cast<bool>(loss.assigner()));
+    if (!loss.assigner()) return;
+    DEBUG_EXPECT_STREQ(loss.assigner()->type().c_str(), "task_aligned");
+
+    // 行为差异：全负几何（同 zero_pos 用例）——task_aligned 不造正样本
+    const size_t S = 64;
+    const int per_anchor = 1 + 16 * 4;
+    std::vector<size_t> hw = { (S/8)*(S/8), (S/4)*(S/4), (S/2)*(S/2) };
+    size_t total = 0;
+    for (size_t h : hw) total += h * static_cast<size_t>(per_anchor);
+    std::vector<float> pred(total, 0.0f);
+    for (size_t i = 0; i < pred.size(); ++i) {
+        pred[i] = 0.1f * std::sin(static_cast<float>(i) * 0.01f);
+    }
+    Tensor predict({total}, pred);
+    Tensor target({1, 5}, {0.0f, 0.0f, 0.0f, 0.01f, 0.01f});
+    auto c = loss.compute(predict, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    std::string formatted = loss.format_loss();
+    float pos = parse_sub_loss(formatted, "pos=");
+    float box = parse_sub_loss(formatted, "box=");
+    DEBUG_EXPECT_FLOAT_EQ(pos, 0.0f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(box, 0.0f, 0.0f);
+    std::cout << "[R2-A] 二次 setup 无类型键: assigner_type=" << loss.assigner_type()
+              << " 实例=" << loss.assigner()->type()
+              << " pos=" << pos << " box=" << box
+              << "（应保持 task_aligned 且 0/0）" << std::endl;
+}
+
+// b) 首设 task_aligned + alpha=0.6；二次 setup 只带 top_boost_negmax=0.3
+//    → 类型不被内建默认打回；新实例的 alpha 仍为 0.6（白名单键跨 setup 累积 +
+//      每次新建后用合并结果 configure）。指针不等证明实例确实被重建——
+//      alpha 存活只能来自累积参数而非「沿用旧实例」。
+DEBUG_TEST_F(yolov8_loss_fixture, second_setup_keeps_json_type_and_whitelist_keys) {
+    Yolov8Loss loss;
+
+    // ① 首设：JSON 键 = 类型 + 白名单 alpha + top_boost_negmax
+    std::map<std::string, std::any> p1;
+    p1["num_classes"] = 1;
+    p1["reg_max"] = 16;
+    p1["scale_sizes"] = std::vector<std::pair<int,int>>{{8,8},{4,4},{2,2}};
+    p1["block_order"] = std::string("cls_first");
+    p1["assigner_type"] = std::string("task_aligned");
+    p1["alpha"] = 0.6;              // 白名单键（JSON number → double）
+    p1["top_boost_negmax"] = 0.5;
+    auto s1 = loss.setup(p1);
+    DEBUG_EXPECT_TRUE(s1.ok());
+    auto inst1 = loss.assigner();
+
+    // ② 二次 setup：只带 top_boost_negmax（模拟 run() 期可选注入的单键形态）
+    std::map<std::string, std::any> p2;
+    p2["top_boost_negmax"] = 0.3;
+    auto s2 = loss.setup(p2);
+    DEBUG_EXPECT_TRUE(s2.ok());
+    auto inst2 = loss.assigner();
+
+    // 类型：不被内建默认 "cqglw_taa" 打回（请求类型 + 实际实例）
+    DEBUG_EXPECT_STREQ(loss.assigner_type().c_str(), "task_aligned");
+    DEBUG_EXPECT_STREQ(inst2->type().c_str(), "task_aligned");
+    // 实例确实被二次 setup 重建（否则 alpha 断言可能来自旧实例，无区分力）
+    DEBUG_EXPECT_TRUE(inst1 != inst2);
+
+    // 白名单键 alpha 不丢：新实例 configure 用的是累积合并参数
+    auto* ta = dynamic_cast<training::TaskAlignedAssigner*>(inst2.get());
+    DEBUG_EXPECT_TRUE(ta != nullptr);
+    if (ta) {
+        DEBUG_EXPECT_TRUE(std::fabs(ta->alpha() - 0.6f) < 1e-6f);
+        std::cout << "[R2-B] 重建实例 alpha=" << ta->alpha()
+                  << "（首设 0.6 应保留；丢键则回落默认 0.5）"
+                  << " assigner_type=" << loss.assigner_type() << std::endl;
     }
 }
 
