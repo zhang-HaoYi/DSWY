@@ -32,7 +32,9 @@ namespace AI::neural_network::yolov8::presets {
 //   17:concat_4([16,12]→C2f→64) 18:detect([13,15,17])
 // ============================================================================
   // 损失配置说明（JSON 内不可写注释，故置于字符串外）：
-  // loss.type 走 LossRegistry；loss.params 透传 Yolov8Loss.setup / TaskAlignedAssigner.configure
+  // loss.type 走 LossRegistry；loss.params 透传 Yolov8Loss.setup，其中 assigner_type
+  // 与白名单键（topk/alpha/beta/eps/top_boost_×3/greedy_fallback）经 AssignerRegistry
+  // 下发到分配器 configure（默认 cqglw_taa；未写的键走分配器模块内建默认值）
 inline constexpr char YOLOV8N_JSON[] = R"({
   "name": "yolov8n",
   "version": "1.0",

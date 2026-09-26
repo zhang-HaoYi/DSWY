@@ -82,7 +82,7 @@ private:
     std::string block_order_ = "cls_first";     // "reg_first"|"cls_first"：raw 块顺序
     mutable std::vector<std::pair<int,int>> scale_sizes_;  // {(H,W)} per scale（mutable 允许 compute/gradient 自动推断）
 
-    // 目标分配器（配置驱动：assigner_type 经 AssignerRegistry 创建，默认 task_aligned）
+    // 目标分配器（配置驱动：assigner_type 经 AssignerRegistry 创建，累积成员默认 cqglw_taa）
     std::shared_ptr<training::AssignerBase> assigner_;
     // 累积的分配器类型（跨 setup 调用保留）：params 里有 assigner_type 键才更新，
     // 缺键保留旧值——与白名单键 setup_assigner_params_ 的累积语义一致。
