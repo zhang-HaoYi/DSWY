@@ -271,7 +271,16 @@ namespace MES {
                 lock.unlock();
                 
                 for (const auto& entry : entries_to_write) {
-                    write_log_to_file(entry);
+                    // 【丢行防御】单条写失败只影响该条：旧实现一条抛异常会连丢
+                    // 本批剩余全部消息并致写线程退出 ⇒ 后续消息在队列堆积、
+                    // 超过 max_queue_size 后被 add_log 静默挤掉最旧行（丢行）。
+                    try {
+                        write_log_to_file(entry);
+                    } catch (const std::exception& e) {
+                        write_internal_log(std::string("写日志失败(跳过该条): ") + e.what());
+                    } catch (...) {
+                        write_internal_log("写日志失败(跳过该条): 未知异常");
+                    }
                 }
             }
         });
@@ -287,8 +296,17 @@ namespace MES {
                     [this]() { return !running_; });
                 
                 if (!running_) break;
-                
-                check_and_archive_by_size();
+
+                // 兜底：检查/归档链路的任何异常都不得杀死监控线程——线程一死
+                // mid-run 分割静默停止（与旧死锁 catch 吞异常同型教训，但这里
+                // 只隔离监控自身，绝不触碰消息写入路径）。
+                try {
+                    check_and_archive_by_size();
+                } catch (const std::exception& e) {
+                    write_internal_log(std::string("size 监控检查异常: ") + e.what());
+                } catch (...) {
+                    write_internal_log("size 监控检查异常: 未知异常");
+                }
             }
         });
     }
@@ -314,8 +332,14 @@ namespace MES {
         full_line += entry.content;
         full_line += "\r\n";
         
-        // 使用持久句柄
-        close_expired_handles();
+        // 使用持久句柄。
+        // 【丢行防御·先无条件写出消息】close_expired_handles 只是辅助清理
+        // （filesystem::exists 在边界条件下可抛异常），其失败绝不允许吞掉当条
+        // 消息——包 try/catch 降级为「跳过本次清理」，保证下方 write 必达。
+        try {
+            close_expired_handles();
+        } catch (...) {
+        }
         std::ofstream* file = get_or_create_file(get_type_string(entry.type));
         if (!file) return;
         
@@ -527,20 +551,36 @@ namespace MES {
     }
 
     void LogFileManager::check_and_archive_by_size() {
-        std::lock_guard<std::mutex> lock(file_mutex_);
+        // ── R4 死锁修复 ──
+        // 旧实现：本函数先持 file_mutex_（写锁），再在循环里调 archive_log_by_type()
+        // ——后者内部第一行也要 lock file_mutex_。std::mutex 非递归 ⇒ 第二次 lock 直接
+        // 抛 system_error("resource deadlock would occur")，被本函数的 catch 当作
+        // "检查文件大小失败" 吞掉 ⇒ mid-run 归档从未执行、日志无限增长到 434MB
+        // （log_manager.txt 实测 49 次、每 check_interval_ms=5000 一次）。
+        // 修法：本函数**不再持 file_mutex_**——大小探测只读 filesystem 路径；真正
+        // 归档时由 archive_log_by_type() 自行持锁（它先关该类型持久句柄，与写线程
+        // write_log_to_file 的持锁互斥），锁只在同一函数内单次获取，无重入。
+        //
+        // ── 丢行防御：先无条件写出消息，再做 size 检查触发的分割 ──
+        // 写路径（异步 writer → write_log_to_file）与本检查路径本就分线程；分割前
+        // 先 flush_queue() 把队列中尚未落盘的消息全部写出 ⇒ 分割时刻「消息必已先
+        // 落盘」，且本函数后续任何异常都不可能回头吞掉已入队消息（单条异常最多
+        // 影响本次分割，不再与消息写出生命周期耦合）。
+        flush_queue();
+
         std::vector<std::string> types = {"inf", "log", "war", "err"};
-        
+
         for (const auto& type : types) {
             std::string filename = generate_log_filename(type);
             std::filesystem::path filepath = log_dir_path_ / filename;
-            
+
             if (std::filesystem::exists(filepath)) {
                 try {
                     size_t file_size = std::filesystem::file_size(filepath);
                     if (file_size >= config_.max_file_size) {
-                        write_internal_log("日志文件达到大小阈值: " + filename + 
+                        write_internal_log("日志文件达到大小阈值: " + filename +
                             " (" + std::to_string(file_size / 1024 / 1024) + "MB)");
-                        archive_log_by_type(type);
+                        archive_log_by_type(type);   // 内部自行持 file_mutex_（无重入）
                     }
                 } catch (const std::exception& e) {
                     write_internal_log("检查文件大小失败: " + std::string(e.what()));
@@ -640,12 +680,26 @@ namespace MES {
 
     void LogFileManager::flush_queue() {
         // 注意：此函数在 stop() 中 writer 已 join 后调用，无竟态
-        // 在未被公开 flush() 调用时，与 async writer 通过 queue_mutex_ 竞争
+        // 在未被公开 flush() 调用时，与 async writer 通过 queue_mutex_ 竞争。
+        // 【行序】整段（取条→写完）持 queue_mutex_，与 writer 的批量出队互斥 ⇒
+        //   monitor/split 线程的 flush 不会在 writer 出队后插入写入造成行序倒置。
+        // 【锁序】持 queue_mutex_ 期间 write_log_to_file 内部再取 file_mutex_ ——
+        //   恒为 queue_mutex_ → file_mutex_ 单向（唯一安全序，绝不可反向）。
+        // 【丢条】改为**先写成功再弹出**：front 写、成功后 pop；写抛异常时该条
+        //   仍留在队首（不丢），记内部日志后 break 退出（避免持锁死循环重试），
+        //   留待下次 flush 重试。
         std::lock_guard<std::mutex> lock(queue_mutex_);
         while (!log_queue_.empty()) {
-            auto entry = log_queue_.front();
-            log_queue_.pop();
-            write_log_to_file(entry);
+            try {
+                write_log_to_file(log_queue_.front());   // 先写队首，成功才弹
+            } catch (const std::exception& e) {
+                write_internal_log(std::string("flush 写日志失败(保留该条): ") + e.what());
+                break;
+            } catch (...) {
+                write_internal_log("flush 写日志失败(保留该条): 未知异常");
+                break;
+            }
+            log_queue_.pop();   // 写成功才出队 —— 写失败不丢条
         }
     }
 

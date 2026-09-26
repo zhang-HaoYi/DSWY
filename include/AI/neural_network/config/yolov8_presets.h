@@ -33,8 +33,9 @@ namespace AI::neural_network::yolov8::presets {
 // ============================================================================
   // 损失配置说明（JSON 内不可写注释，故置于字符串外）：
   // loss.type 走 LossRegistry；loss.params 透传 Yolov8Loss.setup，其中 assigner_type
-  // 与白名单键（topk/alpha/beta/eps/top_boost_×3/greedy_fallback）经 AssignerRegistry
-  // 下发到分配器 configure（默认 cqglw_taa；未写的键走分配器模块内建默认值）
+  // 与白名单 10 键（topk/alpha/beta/eps/top_boost_negmax/top_boost_ema/top_boost_gtmin/
+  // greedy_fallback/boost_ema/soft_gamma，与 yolov8_loss.cpp assigner_keys 白名单逐字一致）
+  // 经 AssignerRegistry 下发到分配器 configure（默认 cqglw_taa；未写的键走分配器模块内建默认值）
 inline constexpr char YOLOV8N_JSON[] = R"({
   "name": "yolov8n",
   "version": "1.0",

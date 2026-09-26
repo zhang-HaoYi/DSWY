@@ -305,6 +305,7 @@ DEBUG_TEST_F(assigner_fixture, cqglw_configure_accessors) {
     DEBUG_EXPECT_TRUE(std::fabs(a.ema_alpha() - 0.9f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(a.gtmin() - 0.5f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(a.boost_ema() - 0.9f) < 1e-6f);   // F4 默认 0.9
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_gamma() - 6.0f) < 1e-6f);   // R4 默认 6.0（阶段A 分层幂次）
     DEBUG_EXPECT_TRUE(a.greedy_fallback());
 
     // 全键配置（number 走 double、bool 先走 bool 再验 int 回退）
@@ -317,6 +318,7 @@ DEBUG_TEST_F(assigner_fixture, cqglw_configure_accessors) {
     p["top_boost_ema"] = 0.8;         // double
     p["top_boost_gtmin"] = 0.4;       // double
     p["boost_ema"] = 0.5;             // double（q_ema 持续质量记忆惯性 β）
+    p["soft_gamma"] = 4.0;            // double（阶段A soft 质量分层幂次 γ）
     p["greedy_fallback"] = false;     // bool 路径
     a.configure(p);
     DEBUG_EXPECT_EQ(a.topk(), 7);
@@ -327,6 +329,7 @@ DEBUG_TEST_F(assigner_fixture, cqglw_configure_accessors) {
     DEBUG_EXPECT_TRUE(std::fabs(a.ema_alpha() - 0.8f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(a.gtmin() - 0.4f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(a.boost_ema() - 0.5f) < 1e-6f);
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_gamma() - 4.0f) < 1e-6f);   // 软分层幂次注入生效
     DEBUG_EXPECT_TRUE(!a.greedy_fallback());
 
     // int 回退路径
@@ -334,6 +337,23 @@ DEBUG_TEST_F(assigner_fixture, cqglw_configure_accessors) {
     p2["greedy_fallback"] = 1;
     a.configure(p2);
     DEBUG_EXPECT_TRUE(a.greedy_fallback());
+}
+
+// 1c. P2-1 soft_gamma≤0 防护：configure 传入负值/0 → 非法拒收，访问器回默认 6.0
+//     （γ≤0 破坏 soft∈(0,1] 界：负 γ 使 pow(ratio,γ)>1，分层反转）
+DEBUG_TEST_F(assigner_fixture, cqglw_soft_gamma_nonpositive_guard) {
+    CqglwTaaAssigner a;
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_gamma() - 6.0f) < 1e-6f);   // 默认 6.0
+
+    std::map<std::string, std::any> p;
+    p["soft_gamma"] = -1.0f;                     // float 路径：非法负值
+    a.configure(p);
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_gamma() - 6.0f) < 1e-6f);   // 拒收保默认 6.0
+
+    std::map<std::string, std::any> p0;
+    p0["soft_gamma"] = 0.0;                      // double 路径：0 亦非法
+    a.configure(p0);
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_gamma() - 6.0f) < 1e-6f);   // 仍 6.0
 }
 
 // 2. 阶段A 按置信度选（topk=1 → 选 conf 0.9 的 anchor0）
@@ -350,7 +370,9 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_selects_by_score) {
     DEBUG_EXPECT_EQ(res.num_pos, 1);
     DEBUG_EXPECT_EQ(res.target_classes[0], 0);   // 高置信低 IoU 胜出（score 键——选样键不变）
     DEBUG_EXPECT_EQ(res.target_classes[1], -1);
-    // 阶段A soft = **绝对 IoU**（F1 拆泵；旧公式 score/best_score=1.0 必红）：
+    // 阶段A soft（R4 相对质量分层）：topk=1 单锚当选 = 该 GT 最佳 →
+    // soft=(iou/iou)^γ×iou = 自己的 IoU = 0.01（与 R3 单锚同值；旧 conf 相对公式
+    // score/best_score=1.0 必红）：
     // anchor0 预测框 0.02×0.02 ⊂ GT 0.2×0.2 → IoU = 0.0004/0.04 = 0.01
     DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[0] - 0.01f) < 1e-5f);
     // t = soft×w ≤ soft×1 = 0.01（废框拿不到梯度——泵拆除的直接断言）
@@ -360,8 +382,10 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_selects_by_score) {
 
 // 2c. F1 泵拆除验收：in-GT 双候选，A = conf 全场最高 + IoU 0.1（废框），
 //     B = conf 中等 + IoU 0.9（好框）。topk=1 → 阶段A 必选 A（选样键没变），
-//     但 A 的 target_scores ≈ 0.1（旧 conf 相对公式 ≈1.0 必红）、t ≤ 0.1×w_geo 上界；
-//     topk=2 时 B 进场 soft ≈ 0.9（好框上限随几何质量自动调度）。
+//     但 A 的 target_scores ≈ 0.1（R4 分层下单锚当选 = 自己的 IoU；旧 conf 相对
+//     公式 ≈1.0 必红）、t ≤ 0.1×w_geo 上界；
+//     topk=2 时 B 进场且 B 是该 GT 最佳 → soft = 自己的 IoU ≈ 0.9025（分层只压
+//     非最佳——A 被压至 (0.1/0.9025)^6×0.9025 ≈ 1.7e-6，本用例不断言 A 的 soft）。
 DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_soft_is_absolute_iou_no_pump) {
     // GT 0.2×0.2=0.04；候选构造：
     //   A: 框 0.08×0.05 ⊂ GT ⇒ IoU = 0.004/0.04 = 0.1；logit 2.1972 ⇒ conf≈0.9（最高）
@@ -385,12 +409,13 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_soft_is_absolute_iou_no_pump) {
     DEBUG_EXPECT_EQ(res1.num_pos, 1);
     DEBUG_EXPECT_EQ(res1.target_classes[0], 0);   // 高 conf 废框仍被选中（选样键没变）
     DEBUG_EXPECT_EQ(res1.target_classes[1], -1);
-    // soft = 绝对 IoU = 0.1（旧公式 conf/conf = 1.0 → 本断言必红）
+    // soft = 单锚当选 = 该 GT 最佳 → 自己的 IoU = 0.1（旧公式 conf/conf = 1.0 → 本断言必红）
     DEBUG_EXPECT_TRUE(std::fabs(res1.target_scores[0] - 0.1f) < 1e-5f);
     // t = soft×w ≤ 0.1 × w_geo 上界（w_geo ≤ 1 ⇒ 上界 0.1）
     DEBUG_EXPECT_TRUE(res1.target_scores[0] * res1.target_weights[0] <= 0.1f + 1e-5f);
 
-    // ② topk=2：好框 B 也进场 → soft ≈ IoU ≈ 0.9025
+    // ② topk=2：好框 B 也进场，且 B 是该 GT 最佳 → soft=(iou/iou)^γ×iou = 自己的 IoU ≈ 0.9025
+    //   （分层只压非最佳：A 同轮被压至 ≈1.7e-6，本处不断言 A——断言 A=0.1 会在 R4 下红）
     CqglwTaaAssigner a2;
     std::map<std::string, std::any> p2;
     p2["topk"] = 2;
@@ -401,6 +426,82 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_soft_is_absolute_iou_no_pump) {
     DEBUG_EXPECT_EQ(res2.num_pos, 2);
     DEBUG_EXPECT_TRUE(std::fabs(res2.target_scores[1] - 0.9025f) < 1e-4f);   // 好框≈0.9
     DEBUG_EXPECT_TRUE(res2.target_scores[1] > 0.85f);
+}
+
+// 2d. R4 阶段A soft 相对质量分层（默认 γ=6）：同 GT 两候选均入选（topk=2），
+//     iou 0.95（conf 高，先选）与 iou 0.6（conf 低）：
+//       最佳锚 soft = (0.95/0.95)^6 × 0.95 = 0.95（自己的 IoU，与 R3 单锚同值）
+//       次优锚 soft = (0.6/0.95)^6 × 0.95 ≈ 0.0603（手算 (12/19)^6×0.95 = 2985984/47045881×0.95）
+//     R3 公式（soft=iou 绝对值）下次优得 0.6 → 本用例必红（分层是唯一区分点）。
+DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_soft_relative_tiering) {
+    // GT 0.2×0.2 = 0.04；两 pred 均居中于 GT ⇒ pred ⊂ GT ⇒ IoU = pred面积/0.04：
+    //   anchor0：side=√0.038 ⇒ IoU=0.95；logit 2.0 ⇒ conf≈0.881（最高 → 先选）
+    //   anchor1：side=√0.024 ⇒ IoU=0.60；logit 0.0 ⇒ conf=0.5
+    const float side_hi = std::sqrt(0.038f);
+    const float side_lo = std::sqrt(0.024f);
+    std::vector<std::pair<float, float>> centers = {{0.47f, 0.47f}, {0.53f, 0.53f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.5f - side_hi * 0.5f, 0.5f - side_hi * 0.5f,
+         0.5f + side_hi * 0.5f, 0.5f + side_hi * 0.5f},
+        {0.5f - side_lo * 0.5f, 0.5f - side_lo * 0.5f,
+         0.5f + side_lo * 0.5f, 0.5f + side_lo * 0.5f},
+    };
+    std::vector<std::vector<float>> scores = {{2.0f}, {0.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["topk"] = 2;   // 两候选均入选（默认 soft_gamma=6.0 不传）
+    a.configure(p);
+    auto r = a.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& res = r.value();
+    DEBUG_EXPECT_EQ(res.num_pos, 2);
+    DEBUG_EXPECT_EQ(res.target_classes[0], 0);   // 选样键（score）不变：conf 高者先选
+    DEBUG_EXPECT_EQ(res.target_classes[1], 0);
+
+    // 最佳锚：soft = 自己的 IoU = 0.95（R3 单锚同值性质保留）
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[0] - 0.95f) < 1e-4f);
+    // 次优锚：γ=6 手算 (0.6/0.95)^6×0.95 ≈ 0.0603（容差内）；R3 soft=iou → 0.6 必红
+    const float expect_lo = std::pow(0.6f / 0.95f, 6.0f) * 0.95f;
+    DEBUG_EXPECT_TRUE(std::fabs(expect_lo - 0.0603f) < 2e-3f);   // 手算核对（≈0.0603）
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[1] - expect_lo) < 1e-4f);
+    DEBUG_EXPECT_TRUE(res.target_scores[1] < 0.3f);              // R3 公式下 = 0.6 → 本断言红
+    // t = soft×w 上界（w_geo ≤ 1）：次优锚 t ≈ 0.0603（总质量被分层压沉；容差含 IoU 舍入）
+    DEBUG_EXPECT_TRUE(res.target_scores[1] * res.target_weights[1] <= expect_lo + 1e-3f);
+}
+
+// 2e. soft_gamma configure：γ=2.0 → 分层变缓，
+//     次优 soft = (0.6/0.95)^2 × 0.95 ≈ 0.3789（γ=6 时 ≈0.0603，差一个量级）。
+DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_soft_gamma_configure) {
+    const float side_hi = std::sqrt(0.038f);
+    const float side_lo = std::sqrt(0.024f);
+    std::vector<std::pair<float, float>> centers = {{0.47f, 0.47f}, {0.53f, 0.53f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.5f - side_hi * 0.5f, 0.5f - side_hi * 0.5f,
+         0.5f + side_hi * 0.5f, 0.5f + side_hi * 0.5f},
+        {0.5f - side_lo * 0.5f, 0.5f - side_lo * 0.5f,
+         0.5f + side_lo * 0.5f, 0.5f + side_lo * 0.5f},
+    };
+    std::vector<std::vector<float>> scores = {{2.0f}, {0.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["topk"] = 2;
+    p["soft_gamma"] = 2.0;   // double（JSON number 同型）
+    a.configure(p);
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_gamma() - 2.0f) < 1e-6f);
+    auto r = a.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& res = r.value();
+    DEBUG_EXPECT_EQ(res.num_pos, 2);
+    // 最佳锚不变：soft = 自己的 IoU = 0.95（γ 不影响 ratio=1）
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[0] - 0.95f) < 1e-4f);
+    // γ=2 次优：(0.6/0.95)^2×0.95 ≈ 0.3789（分层变缓、比 γ=6 的 0.0603 高一个量级）
+    const float expect_lo_g2 = std::pow(0.6f / 0.95f, 2.0f) * 0.95f;
+    DEBUG_EXPECT_TRUE(std::fabs(expect_lo_g2 - 0.3789f) < 1e-3f);
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[1] - expect_lo_g2) < 1e-4f);
 }
 
 // 2b. 阶段B 按对齐得分选（negmax_threshold=1.01 → ema=1.0 < 1.01 恒真，

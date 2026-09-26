@@ -6,7 +6,8 @@
 //    per-GT 记 best_align_gt（仅候选参与统计）
 // 2. 选择：阶段A 按 score 降序、阶段B 按 align 降序，每 GT 取 topk（已分配跳过）
 // 3. soft 与权重：
-//    阶段A soft = iou_i（该正样本与其所分配 GT 的绝对 IoU，弃 conf 相对值——拆置信度泵），w = w_geo
+//    阶段A soft = (iou_i/iou_best_gt)^γ × iou_best_gt（相对质量分层——压正样本总质量
+//    回落旧版量级，γ=soft_gamma 默认 6.0；兜底在其后 soft=1 不变），w = w_geo
 //    阶段B soft = min(1, q_ema_i/gtmin)（per-anchor 持续质量 EMA），w = w_geo × align/best_align_gt
 //    w_geo = GT 对角线归一 clamp(1 − ρ²/gt_diag², 0, 1)（stop-gradient，反向当常量）
 // 4. 贪心兜底：num_pos==0 且有 GT 且开关开 → 每 GT 取 IoU 最大未占用 anchor
@@ -26,10 +27,13 @@ namespace AI::neural_network::training {
 // ─── configure：从参数 map 读取配置 ───
 //
 // 【可调常量审计（配置驱动完备性，逐项结论）】
-// 用户可调数值（下列 9 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
-//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema
+// 用户可调数值（下列 10 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
+//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma
 // 源码内其余字面量逐一判定为**不开放**（理由如下，勿改）：
 //   • geo_weight 的 gt_diag² ≤ eps_ 退化判断 —— 复用可配置成员 eps_（非字面量）✓
+//   • 阶段A soft 基准门 `!(best_gt > 0.0f)`（assign 内）—— 数学护栏·不开放：
+//     候选 iou>0 ⇒ best 严格>0，该式仅防退化/NaN；**不复用可配置 eps_**（eps_ 会被
+//     误调放大如 1e-3，把合法 best 误杀 → 全体 soft=0）；
 //   • compute_iou 的 1e-9f（area/union 下限）—— 数学退化保护（零面积/零并集不除零），
 //     与官方 IoU 实现同款护栏，开放会改变 IoU 语义本身；
 //   • sigmoid_ 的 ±100 截断 —— 浮点指数溢出保护，非调参；
@@ -76,6 +80,10 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     read_float("top_boost_ema", ema_alpha_);
     read_float("top_boost_gtmin", gtmin_);
     read_float("boost_ema", boost_ema_);
+    read_float("soft_gamma", soft_gamma_);   // 阶段A soft 质量分层幂次 γ（默认 6.0）
+    // γ≤0 破坏 soft∈(0,1] 界（负 γ 使 pow(ratio,γ)>1，分层反转为奖励劣质样本），
+    // 非法值拒收保默认 6.0。
+    if (soft_gamma_ <= 0.0f) soft_gamma_ = 6.0f;
     read_bool("greedy_fallback", greedy_fallback_);
 }
 
@@ -292,21 +300,46 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     int pa_pos = 0;             // 正样本计数
     int pa_waste = 0;           // IoU<0.2 的正样本（废框）计数（没废框 = 0 照打）
     float pa_waste_sum_t = 0.0f;
+
+    // ── 阶段A soft 分层基准：per-GT【已选正样本】的 max IoU ──
+    // （一轮预扫描；贪心兜底在下方 soft 循环之后才补入，不参与基准——
+    //   兜底 soft=1 不经 soft 公式；iou_best_gt 只被阶段A 消费，阶段B 不计算）
+    std::vector<float> iou_best_gt(num_gt, 0.0f);
+    if (!phase_b) {
+        for (size_t i = 0; i < num_pred; ++i) {
+            if (!is_pos[i]) continue;
+            const size_t j = static_cast<size_t>(result.target_gt_inds[i]);
+            if (j < num_gt && iou_m[i][j] > iou_best_gt[j]) iou_best_gt[j] = iou_m[i][j];
+        }
+    }
+
     for (size_t i = 0; i < num_pred; ++i) {
         if (!is_pos[i]) continue;
         const size_t j = static_cast<size_t>(result.target_gt_inds[i]);
         const float w_geo = geo_weight(pred_boxes[i], gt_targets[j]);   // CIoU 中心距门控
 
         if (!phase_b) {
-            // 阶段A：soft = **绝对 IoU**（该正样本与其所分配 GT 的交并比），w = w_geo。
-            // 弃用旧 conf 相对值（score 归一化到该 GT 候选最大置信度）——它与几何脱钩
-            // 构成「置信度泵」：居中废框（IoU 0.1、conf 高）拿到 t≈0.94×w_geo≥0.7 的
-            // 正类目标 → 分类头被抬 → 负样本均衡点上移 → negMax 地板>0.5 → EMA 门
-            // 永不打开、锁死阶段A。
-            // 回归指纹：negMax 0.9→0.4 后回升 0.9 卡死、negHi 4→22、全程无 A→B 切换日志。
-            // 新式：废框 IoU 0.1 → t≈0.1×w≈0.08 只被 ÷na 负样本式 BCE 压 → 自然退化。
+            // 阶段A：soft = (iou_i / iou_best_gt)^γ × iou_best_gt（**相对质量分层**，
+            // iou_best_gt = 该 GT 本轮已选正样本的 max IoU，γ = soft_gamma 默认 6.0）。
+            // 分层机理（R4 依据）：R3 的 soft=绝对 IoU 让单图 1 GT 过拟合下 13 个正
+            // 样本心跳实测平均 t=0.879 —— 高质量正样本把共享特征整体抬升，废框 ÷na
+            // 的负样本式 BCE 均衡点被顶住，废框塌陷从旧版 110 轮拖到 300+ 轮；
+            // 按 (iou/best)^γ 分层后次优样本 soft 大幅下沉（0.6/0.95、γ=6 → ≈0.06），
+            // 正样本总质量回落旧版量级 → 共享特征抬升回落 → 废框 ÷na 塌陷加速回
+            // 旧版 110-150 量级。最佳锚 (ratio=1)^γ×best = 自己的 IoU（与 R3 单锚
+            // 时同值，性质保留）；γ 可调（小 γ 分层趋缓、总质量升高）。
+            // 旧 conf 相对值（score 归一化到该 GT 候选最大置信度）与几何脱钩构成
+            // 「置信度泵」已弃用——回归指纹：negMax 0.9→0.4 后回升 0.9 卡死、
+            // negHi 4→22、全程无 A→B 切换日志。
             // 选样键（score）不变——废框进得来，但进来拿不到梯度。
-            const float soft_a = iou_m[i][j];   // 绝对 IoU（候选循环已存，不重复算公式）
+            // q_ema 更新仍用原始 iou（持续质量记忆，见文件尾第 7 步，不受分层影响）。
+            const float best_gt = iou_best_gt[j];
+            // 数学护栏·不开放：用 !(best>0) 而非 best>eps_ —— eps_ 是用户可调键
+            // （IoU/align 稳定项），调大（如 1e-3）会把合法 best 误杀 → 全体 soft=0；
+            // 此门仅防退化/NaN（候选 iou>0 ⇒ best 严格>0，!(best>0) 连 NaN 一起挡）。
+            const float soft_a = !(best_gt > 0.0f)
+                ? 0.0f
+                : std::pow(iou_m[i][j] / best_gt, soft_gamma_) * best_gt;   // 退化基准 → soft=0
             result.target_scores[i] = soft_a;
             result.target_weights[i] = w_geo;
             // 废框普查累计（仅诊断；t = soft×w 消费式现场值）

@@ -266,6 +266,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         if (cfg.top_boost_ema) p["top_boost_ema"] = *cfg.top_boost_ema;
         if (cfg.top_boost_gtmin) p["top_boost_gtmin"] = *cfg.top_boost_gtmin;
         if (cfg.boost_ema) p["boost_ema"] = *cfg.boost_ema;
+        if (cfg.soft_gamma) p["soft_gamma"] = *cfg.soft_gamma;   // 阶段A soft 质量分层幂次 γ（可选注入）
         // cfg.assigner_params 最后覆盖 ⇒ 显式参数优先于上述可选字段
         for (const auto& kv : cfg.assigner_params) p[kv.first] = kv.second;
         // 注：Yolov8Loss::setup 对 assigner_type/白名单键均为累积语义（缺键保留旧值），

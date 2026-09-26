@@ -1,7 +1,8 @@
 // cqglw_taa_assigner.h - CQGLW_TAA 两阶段状态机目标分配器
 // 在官方 Task-Aligned 候选/选择骨架上引入两阶段状态机：
 //   阶段A（门关）：按 GT 类置信度选 topk（选样键不变，废框照样进得来），
-//                  但 soft 改**绝对 IoU**——废框进来也拿不到梯度，自然退化；
+//                  但 soft 改**相对质量分层 IoU**（(iou/best)^γ×best）——废框与次优
+//                  样本被幂次压沉拿不到梯度，正样本总质量回落（自然退化）；
 //   阶段B（门开）：negMax EMA 降下来后引入对齐得分 align 做 Top-K 选择与损失加权，
 //                  并对**持续高质量**（per-anchor q_ema ≥ gtmin）的锚点做置信度顶升。
 //
@@ -23,12 +24,23 @@
 //   阶段B：按 align 降序。
 //
 // ─── soft 与权重（写入 result.target_scores / result.target_weights）───
-//   阶段A：soft_i = iou_i              （**绝对 IoU**，该正样本与其所分配 GT 的交并比；
-//          弃用旧 conf 相对值（score 归一化到该 GT 候选最大置信度）—— 那与几何脱钩
-//          构成「置信度泵」：居中废框（IoU 0.1、conf 高）拿到 t≈0.94×w_geo≥0.7 的
-//          正类目标 → 分类头被抬 → 负样本均衡点上移 → negMax 地板>0.5 → EMA 门
-//          永不打开。真实训练回归指纹：
-//          negMax 0.9→0.4 后回升 0.9 卡死、negHi 4→22、全程无 A→B 切换日志）
+//   阶段A：soft_i = (iou_i / iou_best_gt)^γ × iou_best_gt
+//          （**相对质量分层**：iou_best_gt = 该 GT 本轮【已选正样本】中的 max IoU，
+//          贪心兜底不参与——兜底在 soft 循环之后，补入者 soft=1 不变；
+//          γ = soft_gamma，配置键，默认 6.0 = 对齐旧版分层强度）
+//          分层机理（R4 依据）：R3 曾用 soft=绝对 IoU，单图 1 GT 过拟合下 13 个
+//          正样本心跳实测平均 t=0.879——高质量正样本把共享特征整体抬升，废框
+//          ÷na 的负样本式 BCE 均衡点被顶住，废框塌陷从旧版 110 轮拖到 300+ 轮；
+//          按 (iou/best)^γ 分层后次优样本 soft 大幅下沉（0.6/0.95、γ=6 → ≈0.06），
+//          正样本总质量回落旧版量级 → 共享特征抬升回落 → 废框 ÷na 塌陷加速回
+//          旧版 110-150 量级。
+//          最佳锚：(ratio=1)^γ × best = **自己的 IoU**（与 R3 单锚时同值，性质保留）；
+//          best ≤ 0（退化/NaN 数学护栏，`!(best>0)`，不复用可调 eps_）时 soft=0；
+//          γ 可调（小 → 分层趋缓、总质量升高；≤0 非法拒收保默认 6.0）。
+//          旧 conf 相对值（score 归一化到该 GT 候选最大置信度）与几何脱钩构成
+//          「置信度泵」（回归指纹：negMax 0.9→0.4 后回升 0.9 卡死、negHi 4→22、
+//          全程无 A→B 切换日志），已弃用；选样键（score）不变——废框进得来，
+//          但进来拿不到梯度。
 //          w_i    = w_geo
 //   阶段B：soft_i = min(1, q_ema_i/gtmin)（per-anchor **持续质量 EMA**，跨步记忆：
 //          先用截至上一轮的记忆算 soft，本轮 IoU 再进记忆供下轮用；
@@ -57,8 +69,11 @@
 //   • pred 中心**偏出 GT 可深压至 0** —— 大框边角重叠 / 预测中心漂远的偏心框正是要拦的
 //     废框（旧式分母含 pred 的外接矩形 ⇒ IoU>0 候选必 ρ² < c²/4 ⇒ w>0.75 恒成立，
 //     「压废框」不可达，故改为 GT 归一）；
-//   阶段A：soft = 绝对 IoU —— 废框 IoU 0.1 → t ≈ 0.1×w_geo ≈ 0.08，只被 ÷na 负样本式
-//          BCE 压 → 自然退化；好框 IoU 0.9 → t ≈ 0.9×w_geo，上限随几何质量自动调度；
+//   阶段A：soft = (iou/best)^γ × best 分层 —— 最佳锚 soft = 自己的 IoU（IoU 0.9 →
+//          t ≈ 0.9×w_geo，上限随几何质量自动调度，单锚时与 R3 同值）；次优锚按
+//          比值幂次压沉（0.6/0.95、γ=6 → soft≈0.06）→ 正样本总质量回落、共享特征
+//          抬升回落，废框 ÷na 负样本式 BCE 加速塌陷；废框单独当选时（该 GT 最佳）
+//          soft = 自己的 IoU（0.1 → t ≈ 0.1×w_geo ≈ 0.08），仍拿不到顶格梯度；
 //          中心漂远的框另有 w_geo 下压（t = soft×w、box/DFL×w 同步衰减）。
 //   阶段B：持续质量达标（q_ema≥gtmin）的 anchor → t = 1 × w_geo × align比（顶升；
 //          恰好完美居中且 ρ=0 时 = 1；中心偏出时随 w_geo 同步封顶）。
@@ -74,7 +89,7 @@
 // 参数（configure 键）：
 //   topk(13) alpha(0.5) beta(6.0) eps(1e-9)
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
-//   boost_ema(0.9)
+//   boost_ema(0.9) soft_gamma(6.0)（阶段A soft 质量分层幂次 γ）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -120,6 +135,7 @@ public:
     float ema_alpha() const { return ema_alpha_; }                // top_boost_ema
     float gtmin() const { return gtmin_; }                        // top_boost_gtmin
     float boost_ema() const { return boost_ema_; }                // q_ema 持续质量记忆惯性 β
+    float soft_gamma() const { return soft_gamma_; }              // 阶段A soft 质量分层幂次 γ
     bool greedy_fallback() const { return greedy_fallback_; }
     // A→B 阶段切换累计次数（诊断插桩用；每次 ema_ 由「门关」跨到「门开」+1）
     int phase_switch_count() const { return phase_switch_count_; }
@@ -142,6 +158,7 @@ private:
     float ema_alpha_ = 0.9f;         // EMA 惯性系数 α（防多图反弹/诈0误开门）
     float gtmin_ = 0.5f;             // 阶段B 匹配质量门槛（soft = min(1, q_ema/gtmin)）
     float boost_ema_ = 0.9f;         // 阶段B 持续质量记忆惯性 β（q_ema 跨步 EMA）
+    float soft_gamma_ = 6.0f;        // 阶段A soft 质量分层幂次 γ（soft=(iou/best)^γ×best；6.0 对齐旧版分层强度）
     bool greedy_fallback_ = true;    // num_pos==0 时的每 GT 最佳 IoU 贪心兜底
 
     // ─── 状态机（mutable：assign() 为 const）───
