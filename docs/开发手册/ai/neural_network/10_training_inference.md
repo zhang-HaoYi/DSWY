@@ -151,10 +151,18 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 | `warmup_epochs` | int | 3 | Warmup 轮数 |
 | `warmup_lr` | float | 0.001 | Warmup 起始学习率 |
 | `final_lr` | float | 0.0001 | 余弦退火最终学习率 |
-| `assigner` | string | "task_aligned" | 目标分配器类型 |
-| `top_boost` | bool | true | 最佳锚点开顶（negMax 惯性 EMA 门控：废框压下去后每 GT 最佳正类 target=1.0；经 `run()` 注入 `Yolov8Loss` setup） |
-| `top_boost_negmax` | float | 0.5 | 开顶门控阈值（negMax 的 EMA 低于此值触发） |
-| `top_boost_ema` | float | 0.9 | EMA 惯性系数 α（防多图反弹/诈0误开门） |
+| `assigner` | `optional<string>` | 空 | 目标分配器类型；空=不覆盖（网络/loss 内建缺省为 `cqglw_taa`，2026-09-26 新默认；旧默认 `task_aligned` 仍可显式指定） |
+| `assigner_params` | `optional`（map） | 空 | 分配器参数整表覆盖（白名单 10 键：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma`；空=不注入） |
+| `top_boost_negmax` | `optional<float>` | 空 | cqglw 阶段A→阶段B 的 negMax EMA 门控阈值（显式覆盖；空=不注入，用模块内建默认 0.5） |
+| `top_boost_ema` | `optional<float>` | 空 | negMax EMA 惯性系数 α（显式覆盖；空=不注入，默认 0.9） |
+| `top_boost_gtmin` | `optional<float>` | 空 | q_ema 顶升阈值（`soft_B=min(1, q_ema/gtmin)`；空=不注入） |
+| `boost_ema` | `optional<float>` | 空 | 非正样本 q 记忆的 β 衰减系数（空=不注入） |
+| `soft_gamma` | `optional<float>` | 空 | 阶段A 质量分层指数（`soft=pow(iou/iou_best, soft_gamma)×iou_best`，模块内建默认 6.0；空=不注入） |
+
+> 旧 `bool top_boost` 字段（2026-09-24）**已删**，门控语义由 cqglw_taa 承接、键名沿用 `top_boost_negmax/ema/gtmin`。**优先级链**：`cfg.assigner_params` > TrainConfig 显式（optional 非空）> 网络 JSON `loss.params` > 模块内建默认；`assigner_type` 与白名单键跨 setup **累积**（缺键保留旧值）。
+
+| 字段 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
 | `nms` | NMSConfig | - | NMS 配置 |
 | `visualize` | bool | false | 是否在训练中可视化预览（需数据集支持） |
 | `visualize_every` | int | 1 | 可视化开关（1=每次传入网络的 batch 都可视化，0=关闭） |
@@ -241,12 +249,12 @@ YOLOv8 联合损失函数，组合 CIoU + BCE + DFL 三个子损失，通过权�
 Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 ```
 
-> `Σw = Σ target_weights`（正样本中心距离权重之和）：**中心距离权重关闭（默认）时 `Σw == num_pos`**，与旧 `÷num_pos` 行为逐位一致；`cls` 分母不变。
+> `Σw = Σ target_weights`（正样本权重之和）：`w` 由分配器经 `AssignerResult.target_weights` 给出——`task_aligned` 恒不填（⇒ 全 1.0、`Σw == num_pos`），`cqglw_taa` 填 `w_geo`（中心距门控，见下）；`cls` 分母不变。
 
 | 子损失 | 默认权重 | 说明 |
 |--------|----------|------|
-| CIoU | 7.5 | 仅正样本，÷ `Σw`（关闭中心权重时即 `num_pos`）（**不乘 soft**） |
-| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标=**soft×w**（`w` 为中心距离权重，关闭时=1.0）；`top_boost` 门开后每 GT 最佳 anchor 正类 target 提为 **1.0**（见下）；`cls_loss_on_negatives=true` 时 ÷ `na` |
+| CIoU | 7.5 | 仅正样本，÷ `Σw`（`task_aligned` 时即 `num_pos`）（**不乘 soft**） |
+| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标 `t = soft×w`——`soft` 由分配器按阶段给出（`task_aligned` 官方归一；`cqglw_taa` 阶段A 质量分层 / 阶段B q_ema 顶升），`w` = 分配器 `target_weights`（`task_aligned` 恒 1.0）；`cls_loss_on_negatives=true` 时 ÷ `na` |
 | DFL | 1.5 | 仅正样本，÷ `Σw`；目标越界时 **跳过该维 DFL + CIoU 线性旁路**（见下） |
 
 > **回归记录（2026-09-22）**：曾按官方 `v8DetectionLoss` 改为 soft-as-target、box/DFL×soft÷tss、cls÷tss，并改 TAA soft 归一/CIoU align。单图训练 **loss 从 ~3 降到 ~1，但验证框从「有 100% 框」变为全无**。已 **整文件回退到 `1fa16935` 基线**（能出完美框的公式），其后分步小改（soft 正类目标、TAA soft 官方归一、中心门控等）。`val_conf` 默认 0.7→0.25 保留。
@@ -261,11 +269,18 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 
 **分类头 bias 初始化**：`bias_init ≈ -4.595`（prior=0.01）。
 
-**分配器**：默认 `TaskAlignedAssigner`（类默认 topk=13, α=0.5, β=6）；align = `sigmoid(score)^α × IoU^β`；**soft = `align × max_iou / max_align`**（最佳 anchor 的 soft ≈ 该 GT 最大 IoU，而非恒 1.0）。
+**分配器**：**2026-09-26 起默认 `cqglw_taa`**（`TaskAlignedAssigner` 仍可经 `assigner` 显式指定）。`task_aligned`：类默认 topk=13, α=0.5, β=6；align = `sigmoid(score)^α × IoU^β`；**soft = `align × max_iou / max_align`**（最佳 anchor 的 soft ≈ 该 GT 最大 IoU，而非恒 1.0）——纯官方 TAA（anchor 中心∈GT ∧ IoU>0 → align 选择 → soft 归一化；预测框中心门控 / `min_iou` / `center_weight` 已于 2026-09-26 还原移除）。
 
-**中心距离权重（`center_weight`，默认关闭）**：对分配器选出的 topk 正样本做制衡——距 GT 中心越近权重越高。`w = clamp(exp(-d²/2σ²), w_min, 1)`，`d` 为 anchor 网格中心到所分配 GT 中心的像素距离，`σ_px = center_sigma × max(gt_w, gt_h)`；`w` 经 `AssignerResult.target_weights` 传递（空向量 = 未启用，消费端按全 1.0）。**分配结果不变，权重只调制损失**：box/DFL 损失与梯度 ×w、正类 soft 标签 `t = soft×w`、box/DFL 归一化分母 `num_pos → Σw`（cls 分母不变）；`w` 为几何常量与预测无关，反向无需求导。CPU 侧由 `core::exp_neg_clamp` 向量化内核承担（AVX-512F/AVX2/标量路由）；GPU 侧 `gpu/shaders/center_weight_shader.h`（GLSL 430 + HLSL）已备源码、尚无调度方（待 GPU 常驻分配路径接入）。
+**CQGLW_TAA 两阶段分配器（`cqglw_taa`，2026-09-26 新默认）**（`training/cqglw_taa_assigner.{h,cpp}`，注册于 builtin_registry）：
 
-**top_boost 最佳锚点开顶（`top_boost`，默认开启）**：修「负样本废框全抑制后（`negMax≈0`）完美预测框置信度仍持续下降」——soft×w 天花板使最佳正样本 `target = max_iou×w < 1`，负样本梯度归零后 `÷na` 的 BCE 梯度 `(p−t)/na` 是唯一剩余梯度，把 `p` 持续拉向 `t<1`（边缘正样本的低 target 与 `÷na` 均为有意设计，不动）。**门控用 negMax 的 EMA 惯性量**（`EMA ← top_boost_ema × EMA + (1−top_boost_ema) × negMax`，更新在 `last_neg_max_p_` 重置之前）而非单点/硬闩锁：防多图批次 negMax 反弹导致 target 振荡、防偶发「诈0」批次误开门，真实回归自然回关。门开后对每 GT 对齐度最高（`target_scores` 最大）的正样本 anchor，正类分类 target 提为 **1.0**，其余正样本的 soft×w 衰减曲线一字不改；前向 `compute_loss_impl` 与反向 `compute_loss_impl_with_grad` 同步实现。setup 三键：`top_boost`（bool，默认 `true`）/`top_boost_negmax`（float，默认 `0.5`）/`top_boost_ema`（float，默认 `0.9`）。
+- **阶段A（negMax EMA ≥ 阈值时）**：按 GT 类置信度选 Top-K（废框进得来，防「选不出来」）+ CIoU 中心距几何门控权重 `w_geo = clamp(1 − ρ²/gt_diag², 0, 1)`——分母为 **GT 自身对角线**、**stop-gradient**；ρ² 走 `core::ciou_center_dist2`（`include/AI/neural_network/core/ciou_geometry.h`），与 `ciou_forward`/`ciou_grad` 单一事实源。阶段A 正类 soft 为**质量分层** `soft = pow(iou/iou_best, soft_gamma) × iou_best`（`soft_gamma` 默认 6.0，压低 conf 最佳但 IoU 次优锚的 t、加速 negMax 塌陷；R5 方案甲将加 `soft_floor` 线性下限防可见锚破检测线，**尚未实施**）。
+- **阶段切换**：negMax 的 EMA（一步滞后、初值 1.0 = 门关、`top_boost_ema` 惯性系数）低于 `top_boost_negmax`（默认 0.5）后进入阶段B。
+- **阶段B**：按 `align = score^α × IoU^β` 选样 + 对齐度损失加权 + per-anchor **q_ema 持续质量记忆**顶升 `soft_B = min(1, q_ema/gtmin)`——**先算 soft 后更新记忆**、非正样本按 β 衰减（`boost_ema`，防顶废框/顶框飘逸）。
+- **贪心兜底**：`num_pos==0` 时 soft=w=1（`greedy_fallback`）。
+- **w 消费**：阶段A `w = w_geo`、阶段B `w = 1`，经 `AssignerResult.target_weights` 传递，loss 侧 `t=soft×w`、box/DFL×w、分母 `num_pos→Σw` 钩子通用复用（`task_aligned` 恒不填 ⇒ w≡1 逐位官方）。
+- **观测日志**（全 `_log` 落盘）：首次切换、顶升、阶段A 废框普查整百心跳、阶段B 心跳。
+
+> **历史注记（top_boost，2026-09-24 → 2026-09-26）**：旧 `bool top_boost`「最佳锚点开顶」状态机（negMax EMA 门开后把每 GT 最佳 anchor 正类 target 提为 1.0）**已并入 cqglw_taa**——门 = EMA 降阈（`top_boost_negmax`/`top_boost_ema`）、顶升 = `q_ema ≥ gtmin`（`top_boost_gtmin`），键名沿用为白名单键；loss 侧状态机与 `TrainConfig` 的 `bool top_boost` 字段已删。
 
 **`format_loss` 诊断字段（只读，不参与反传）**：
 
@@ -275,7 +290,7 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 | `negHi` | 负样本中 `sigmoid(p)≥0.5` 的个数 |
 | `negMax` | 负样本最高 `sigmoid(p)` |
 
-**单图 87% 废框结论（2026-09-22）**：中心在 GT 外 + `min_iou` 无效 + 日志 `negMax≈0.87` ⇒ 废框是 **高置信负样本**（曾为正、中心漂出后历史 soft 分残留），**不是 TAA 正样本**。640 方图下 train/infer decode 等价。**长跑**：500 epoch、ep300 已 `negHi=0`、`negMax=0.255637` —— **不必改** `÷na` / 负样本 BCE / soft 即可压掉。**冻结**：cls `÷tss`、关负样本 BCE、box/DFL×soft、去 DFL 线性旁路。
+**单图 87% 废框结论（2026-09-22）（历史记录，2026-09-26 还原后中心门控/min_iou 已移除）**：中心在 GT 外 + `min_iou` 无效 + 日志 `negMax≈0.87` ⇒ 废框是 **高置信负样本**（曾为正、中心漂出后历史 soft 分残留），**不是 TAA 正样本**。640 方图下 train/infer decode 等价。**长跑**：500 epoch、ep300 已 `negHi=0`、`negMax=0.255637` —— **不必改** `÷na` / 负样本 BCE / soft 即可压掉。**冻结**：cls `÷tss`、关负样本 BCE、box/DFL×soft、去 DFL 线性旁路。
 
 **关键接口**：
 
@@ -293,17 +308,16 @@ public:
 
 ### AssignerBase（`training/assigner.h`）
 
-检测训练中 GT→预测框 的正负样本分配抽象接口。`AssignerResult` 含分配索引与 soft 标签，另有 `target_weights`（中心距离权重；空向量 = 未启用，消费端按全 1.0）。
+检测训练中 GT→预测框 的正负样本分配抽象接口。`AssignerResult` 含分配索引与 soft 标签，另有 `target_weights`（样本权重 `w`；空向量 = 未启用，消费端按全 1.0；`task_aligned` 恒空、`cqglw_taa` 填 `w_geo`）。
 
 ### TaskAlignedAssigner（`training/task_aligned_assigner.h`）
 
-**分配策略（基线 + 小步门控）**：
+**分配策略（纯官方 TAA，2026-09-26 还原后）**：
 1. `align = sigmoid(score)^α × IoU^β`（plain IoU，非 CIoU）
-2. **center-in-GT**：anchor 网格中心 ∈ GT；**且预测框中心 ∈ GT**（`948a3e7d`，防 DFL 框整体偏出仍当正样本）
-3. 可选 **`min_iou`**（默认 0=关，`c9ac8072`）：`IoU ≥ min_iou` 才进候选
-4. 每 GT 按 align 降序 topk；先到先得
-5. soft = `align × max_iou / max_align`（最佳 ≈ 该 GT 最大 IoU）
-6. 可选 **中心距离权重**（默认关闭）：`w = clamp(exp(-d²/2σ²), w_min, 1)`（`d` = anchor 网格中心到所分配 GT 中心的像素距离，`σ_px = center_sigma × max(gt_w, gt_h)`），写入 `target_weights`；不改分配结果
+2. **center-in-GT**：anchor 网格中心 ∈ GT ∧ IoU>0（预测框中心门控、`min_iou`、中心距离权重均已于 2026-09-26 还原移除，现行见上文「CQGLW_TAA 两阶段分配器」小节）
+3. 每 GT 按 align 降序 topk；先到先得
+4. soft = `align × max_iou / max_align`（最佳 ≈ 该 GT 最大 IoU）
+5. 不填 `target_weights`（⇒ 消费端 w≡1）；loss 侧 w 消费钩子（`t=soft×w`、box/DFL×w、分母 `num_pos→Σw`）通用保留
 
 **参数**：
 
@@ -312,10 +326,11 @@ public:
 | `topk` | 13 | 每 GT top-k |
 | `alpha` | 0.5 | 分类分数指数 |
 | `beta` | 6.0 | IoU 指数 |
-| `min_iou` | 0.0 | 正样本最低 IoU；`>0` 时启用（`assigner_params["min_iou"]`） |
-| `center_weight` | false | 中心距离权重开关；`true` 时计算 `target_weights`（关闭时空向量，消费端按全 1.0） |
-| `center_sigma` | 0.5 | 距离衰减尺度，`σ_px = sigma × max(gt_w, gt_h)` |
-| `center_weight_min` | 0.5 | 权重下限（clamp 下界），上限恒为 1 |
+
+> `min_iou` / `center_weight` / `center_sigma` / `center_weight_min` 四键已随 2026-09-26 还原移除；分配器白名单现为 **10 键**（`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma`，属 `cqglw_taa` 配置面），详见上文 TrainConfig 表与「CQGLW_TAA 两阶段分配器」小节。
+
+
+
 
 ```cpp
 class TaskAlignedAssigner : public AssignerBase {

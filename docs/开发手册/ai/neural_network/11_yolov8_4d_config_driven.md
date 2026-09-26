@@ -57,8 +57,8 @@
 | `block_order` | `string` | 与检测头一致的块顺序（新增） |
 | `strides` | `[int]` | 各尺度步长（新增，替代 `640/H` 反推） |
 | `assigner` | `string` | 目标分配器类型，走 `AssignerRegistry`（新，默认 `task_aligned`） |
-| `assigner_params` | `map` | 分配器参数（topk/alpha/beta/min_iou；中心距离权重 `center_weight`（默认 `false`）/`center_sigma`（默认 `0.5`，σ_px = sigma×max(gt_w,gt_h)）/`center_weight_min`（默认 `0.5`），开启时 box/DFL 归一化分母 `num_pos → Σw`，分配结果不变） |
-| `top_boost`/`top_boost_negmax`/`top_boost_ema` | `bool`/`float`/`float` | 最佳锚点开顶（默认 `true`/`0.5`/`0.9`）：negMax 的 EMA（惯性系数 `top_boost_ema`）低于 `top_boost_negmax` 时，每 GT 对齐度最高（target_scores 最大）的正样本 anchor 正类分类 target 提为 `1.0`，其余样本 soft×w 衰减曲线不变；EMA 门控防多图反弹振荡/偶发「诈0」误开门，`DAGTrainer::run` 默认注入 |
+| `assigner_params` | `map` | 分配器参数（topk/alpha/beta/min_iou；中心距离权重 `center_weight`（默认 `false`）/`center_sigma`（默认 `0.5`，σ_px = sigma×max(gt_w,gt_h)）/`center_weight_min`（默认 `0.5`），开启时 box/DFL 归一化分母 `num_pos → Σw`，分配结果不变）（⚠️ 2026-09-26：center_weight/min_iou/预测框中心门控已还原移除、top_boost 并入 cqglw_taa，现行见 10_training_inference.md） |
+| `top_boost`/`top_boost_negmax`/`top_boost_ema` | `bool`/`float`/`float` | 最佳锚点开顶（默认 `true`/`0.5`/`0.9`）：negMax 的 EMA（惯性系数 `top_boost_ema`）低于 `top_boost_negmax` 时，每 GT 对齐度最高（target_scores 最大）的正样本 anchor 正类分类 target 提为 `1.0`，其余样本 soft×w 衰减曲线不变；EMA 门控防多图反弹振荡/偶发「诈0」误开门，`DAGTrainer::run` 默认注入（⚠️ 2026-09-26：center_weight/min_iou/预测框中心门控已还原移除、top_boost 并入 cqglw_taa，现行见 10_training_inference.md） |
 
 > 检测头与损失**必须同读同一 `block_order`/`strides`**，否则解析错位。两者由 `NetworkConfig` 提取并注入。
 
@@ -93,7 +93,7 @@
 - `Yolov8Loss` CIoU 梯度由「简化」替换为旧分支完整解析梯度推导（旧 `detect_head.cpp` `ciou_loss`，L931-1029）。
 - GT 分配由贪心 IoU 替换为 `TaskAlignedAssigner`（`AssignerRegistry` 按配置创建，默认 `task_aligned`）。
 - 修掉 DFL 占位 `+=0.1`，接入真实 DFL 梯度（复用算子 `DflLoss`）。
-- **部分3 落地细节**：`AssignerBase::assign` 改为 `vector` 输入（`anchor_centers`/`pred_boxes`/`pred_scores`/`gt_targets`），`AssignerResult` 新增 `target_gt_inds`；`TaskAlignedAssigner`（topk=13、α=0.5、β=6.0，`align=sigmoid(score)^α×IoU^β`，center-in-GT 过滤 `select_candidates_in_gts`，**预测框中心也必须 ∈ GT**（2026-09-22 `948a3e7d`），可选 **`min_iou`**（默认 0 关，`c9ac8072`），soft = `align × max_iou / max_align`）；`Yolov8Loss` 新增 `assigner_` 成员，`setup()` 由 `assigner_type`/`topk`/`alpha`/`beta`/`eps`/`min_iou` 配置驱动创建；`compute_loss_impl(_with_grad)` 统一像素坐标（由最粗尺度推导输入边长 S 替代硬编码 640、`stride=S/H`、GT 归一化 [0,1] 缩放像素与 anchor 同系）、soft 标签做 cls、正样本触发 CIoU/DFL，修复 with_grad 分支 `block_order` 忽略 `reg_first` 的 bug，无正样本时贪心 IoU 兜底；`DAGTrainer::run` 下发 `cfg.assigner/assigner_params`。`format_loss` 另含只读诊断 `pos`/`negHi`/`negMax`（高置信负样本排查；单图长跑 ep300 可压到 `negMax≈0.26`）。
+- **部分3 落地细节**：`AssignerBase::assign` 改为 `vector` 输入（`anchor_centers`/`pred_boxes`/`pred_scores`/`gt_targets`），`AssignerResult` 新增 `target_gt_inds`；`TaskAlignedAssigner`（topk=13、α=0.5、β=6.0，`align=sigmoid(score)^α×IoU^β`，center-in-GT 过滤 `select_candidates_in_gts`，**预测框中心也必须 ∈ GT**（2026-09-22 `948a3e7d`），可选 **`min_iou`**（默认 0 关，`c9ac8072`），soft = `align × max_iou / max_align`）；`Yolov8Loss` 新增 `assigner_` 成员，`setup()` 由 `assigner_type`/`topk`/`alpha`/`beta`/`eps`/`min_iou` 配置驱动创建；`compute_loss_impl(_with_grad)` 统一像素坐标（由最粗尺度推导输入边长 S 替代硬编码 640、`stride=S/H`、GT 归一化 [0,1] 缩放像素与 anchor 同系）、soft 标签做 cls、正样本触发 CIoU/DFL，修复 with_grad 分支 `block_order` 忽略 `reg_first` 的 bug，无正样本时贪心 IoU 兜底；`DAGTrainer::run` 下发 `cfg.assigner/assigner_params`。`format_loss` 另含只读诊断 `pos`/`negHi`/`negMax`（高置信负样本排查；单图长跑 ep300 可压到 `negMax≈0.26`）（⚠️ 2026-09-26：center_weight/min_iou/预测框中心门控已还原移除、top_boost 并入 cqglw_taa，现行见 10_training_inference.md）。
 - **验收**：loss 从初值明显下降；NaN/inf 守卫；单图数值对拍旧分支人工/自动测试。
 
 ### Phase 4 — 数据流统一 4D + 训练循环批化

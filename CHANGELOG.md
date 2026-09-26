@@ -3,11 +3,39 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-09-18
+**更新日期**: 2026-09-26
 
 ---
 
+## [Unreleased] - 2026-09-26
+
+### ✨ Added
+
+- **TAA 还原 + CQGLW_TAA 两阶段分配器（新默认，2026-09-26）**：
+  - **R1 · TAA 还原**：`task_aligned_assigner` 删除「预测框中心∈GT」硬门控、`min_iou`、`center_weight` 三键，回退为纯官方 TAA（anchor 中心∈GT ∧ IoU>0 → align 选择 → soft 归一化）；`yolov8_loss` 删除 top_boost 状态机与 `num_pos==0` 贪心兜底，但**保留通用 w 消费钩子**（`t = soft×w`、box/DFL×w、分母 `num_pos → Σw`；task_aligned 恒不填 `target_weights` ⇒ w≡1 逐位官方）；质量门修复：best_align/best_iou 仅统计 in_gt 候选
+  - **R2 · CQGLW_TAA 新默认分配器**（`cqglw_taa_assigner.{h,cpp}`，注册于 builtin_registry）：两阶段状态机——阶段A 按 GT 类置信度选 Top-K（废框进得来）+ CIoU 中心距几何门控 `w_geo = clamp(1 − ρ²/gt_diag², 0, 1)`（分母 = GT 自身对角线；stop-gradient；ρ 走 `core::ciou_center_dist2`（`include/AI/neural_network/core/ciou_geometry.h`）与 ciou_forward/ciou_grad 单一事实源）；negMax EMA（一步滞后、初值 1.0 = 门关）< 0.5 后进阶段B：按 `align = score^α·IoU^β` 选样 + 对齐度损失加权 + per-anchor **q_ema 持续质量记忆**顶升 `soft_B = min(1, q_ema/gtmin)`（先算 soft 后更新记忆、非正样本 β 衰减——防顶废框/顶框飘逸）；`num_pos==0` 贪心兜底 soft=w=1；诊断插桩（首次切换/顶升/阶段A 废框普查整百心跳/阶段B 心跳，全 `_log` 落盘）
+  - **配置驱动穿透**：`assigner_type` 与白名单键跨 setup **累积**（`setup_assigner_type_` / `setup_assigner_params_`，缺键保留旧值）；`TrainConfig` 四字段 optional（`assigner` / `top_boost_negmax` / `ema` / `gtmin`）+ 后加 `boost_ema` / `soft_gamma`——**空 = 不注入**；优先级 `cfg.assigner_params` > TrainConfig 显式 > 网络 JSON `loss.params` > 模块内建默认；白名单 **10 键**：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma`；死字段 `bool top_boost` 已删；默认分配器三处切 `cqglw_taa`（TrainConfig.assigner / loss setup / YOLOV8N_JSON 预设）
+  - **R3 · 拆泵与观测落盘**：阶段A soft 曾用 `score/best`（置信度泵，实测正样本均 t=0.879、negMax 300+ 轮才 <0.5）→ 改 `soft=iou` 拆泵；阶段B 顶升改 q_ema 记忆；观测落盘
+  - **R4 · 质量分层**：阶段A soft 再改 **质量分层** `soft = pow(iou/iou_best, soft_gamma) × iou_best`（`soft_gamma` 默认 6.0，正样本均 t 降到 0.328，塌陷提速、EMA 门历史首次打开 ema=0.4885）
+  - **共享几何源**：`include/AI/neural_network/core/ciou_geometry.h` 提供 `ciou_center_dist2`，与 ciou_forward/ciou_grad 同源，消除 ρ² 计算重复
+  - **测试**：`test_assigner` **29**、`test_yolov8_loss` **25**、`test_dag_trainer` **8**；task_aligned hex 基线 `total=0x41B8CA1C box=0x3F551B71 dfl=0x41300FC2`（[CIoU-BITWISE] 打印）
+
+- **R4 · `print.cpp` 日志 size 分割死锁修复（2026-09-26）**：
+  - **问题**：持 `file_mutex_` 重入归档，49 次全失败从不分段
+  - **修法**：检查不持写锁、先 flush 后分割、写失败不丢条；小阈值实测 3000/3000 行不丢
+  - **R4 训练验收发现的新问题（进行中 R5，方案甲已批）**：分层把「conf 最佳锚」（val 可见框来源，iou 低于 per-GT best）的 t 压到 `(0.8/0.95)^6×0.95×0.9 ≈ 0.304`（实测 90 轮 conf=0.31 逐位吻合）→ 100 轮跌破检测线 0.25 好框消失、坏框上位。R5 方案甲：`soft = max(幂律项, soft_floor×iou)`，新键 `soft_floor` 默认 0.5；**R5 尚未实施**
+
+### ⚠️ Removed
+
+- **TAA 还原移除项（2026-09-26，由 cqglw_taa 承接或随还原移除）**：
+  - `center_weight` 三键（`center_weight` / `center_sigma` / `center_weight_min`）与 `AssignerResult.target_weights` 的 task_aligned 填充——权重钩子保留，task_aligned 恒 w≡1
+  - `min_iou` 键与「预测框中心∈GT」硬门控
+  - `top_boost` 三键中 loss 侧的 `bool top_boost` 状态机与 `TrainConfig` 同名 bool 字段——门控语义并入 cqglw_taa（negMax EMA 降阈），键名 `top_boost_negmax` / `top_boost_ema` / `top_boost_gtmin` 沿用为白名单键
+  - `yolov8_loss` 内 `num_pos==0` 贪心兜底——由 cqglw_taa 的 `greedy_fallback` 承接
+
 ## [Unreleased] - 2026-09-22
+
+> ⚠️ 本段所述 center_weight / top_boost / min_iou / 预测框中心门控已于 2026-09-26 还原移除或由 cqglw_taa 取代，仅作历史记录（见上段）。
 
 ### ✨ Added
 

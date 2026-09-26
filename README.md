@@ -3,7 +3,7 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.34
-**更新日期**: 2026-09-22
+**更新日期**: 2026-09-26
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -11,7 +11,17 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
-### YOLOv8 TAA 中心距离权重（可选，默认关闭，2026-09-24）
+### TAA 还原 + CQGLW_TAA 两阶段分配器（新默认，2026-09-26）
+
+- **R1 TAA 还原**：`task_aligned_assigner` 删「预测框中心∈GT」硬门控、`min_iou`、`center_weight` 三键 → 纯官方 TAA（anchor 中心∈GT ∧ IoU>0 → align 选择 → soft 归一化）；`yolov8_loss` 删 top_boost 状态机与 `num_pos==0` 贪心兜底，但**保留通用 w 消费钩子**（`t=soft×w`、box/DFL×w、分母 `num_pos→Σw`；task_aligned 恒不填 weights ⇒ w≡1 逐位官方）；质量门修复：best_align/best_iou 仅 in_gt 候选统计
+- **R2 CQGLW_TAA 新默认分配器**（`cqglw_taa_assigner.{h,cpp}`，注册于 builtin_registry）：两阶段状态机——阶段A 按 GT 类置信度选 Top-K（废框进得来）+ CIoU 中心距几何门控 `w_geo=clamp(1−ρ²/gt_diag²,0,1)`（分母 = GT 自身对角线；stop-gradient；ρ 走 `core::ciou_center_dist2`（`include/AI/neural_network/core/ciou_geometry.h`）与 ciou_forward/ciou_grad 单一事实源）；negMax EMA（一步滞后、初值 1.0 = 门关）< 0.5 后进阶段B：按 `align=score^α·IoU^β` 选样 + 对齐度损失加权 + per-anchor **q_ema 持续质量记忆**顶升 `soft_B=min(1,q_ema/gtmin)`（先算 soft 后更新记忆、非正样本 β 衰减——防顶废框/顶框飘逸）；`num_pos==0` 贪心兜底 soft=w=1；诊断插桩（首次切换/顶升/阶段A 废框普查整百心跳/阶段B 心跳，全 `_log` 落盘）
+- **配置驱动穿透**：`assigner_type` 与白名单键跨 setup **累积**（缺键保留旧值）；`TrainConfig` 四字段 optional（assigner/top_boost_negmax/ema/gtmin）+ 后加 boost_ema/soft_gamma——**空 = 不注入**；优先级 `cfg.assigner_params` > TrainConfig 显式 > 网络 JSON `loss.params` > 模块内建默认；白名单 **10 键**：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma`；死字段 `bool top_boost` 已删；默认分配器三处切 `cqglw_taa`
+- **R3 拆泵**：阶段A soft 曾用 `score/best`（置信度泵，实测正样本均 t=0.879、negMax 300+ 轮才 <0.5）→ 改 `soft=iou` 拆泵；阶段B 顶升改 q_ema 记忆；观测落盘
+- **R4 质量分层 + 日志死锁修复**：阶段A soft 再改 `soft=pow(iou/iou_best, soft_gamma)×iou_best`（`soft_gamma` 默认 6.0，正样本均 t 降到 0.328，塌陷提速、EMA 门历史首次打开 ema=0.4885）；`print.cpp` 日志 size 分割死锁修复（原持 `file_mutex_` 重入归档 49 次全失败从不分段；修为检查不持写锁、先 flush 后分割、写失败不丢条；小阈值实测 3000/3000 行不丢）
+- **R4 训练验收发现的新问题（进行中 R5，方案甲已批）**：分层把「conf 最佳锚」（val 可见框来源，iou 低于 per-GT best）的 t 压到 `(0.8/0.95)^6×0.95×0.9≈0.304`（实测 90 轮 conf=0.31 逐位吻合）→ 100 轮跌破检测线 0.25 好框消失、坏框上位。R5 方案甲：`soft=max(幂律项, soft_floor×iou)`，新键 `soft_floor` 默认 0.5——可见锚 t 下限 0.5×iou×w 不破线，废锚仍被幂律压住。**R5 尚未实施**
+- **测试基线**：`test_assigner` **29**、`test_yolov8_loss` **25**、`test_dag_trainer` **8**；task_aligned hex 基线 `total=0x41B8CA1C box=0x3F551B71 dfl=0x41300FC2`；已知遗留：`test_yolov8_config`/`test_yolov8_batch_train` GLEW 缺链（HEAD 既有）、`test_dataset` 16/17（c490a21d 断言滞后）、`test_message_comprehensive` phase1 格式验证既有错配 + phase2 本机会挂死、dag_trainer 每 100 epoch 的 `_log` 副本两轮运行均缺失（根因未定，R5 附带查）
+
+### YOLOv8 TAA 中心距离权重（可选，默认关闭，2026-09-24）（已由上方 CQGLW_TAA 取代，功能已移除）
 
 - **语义**：对 TAA topk 正样本按距 GT 中心远近制衡，`w = clamp(exp(-d²/2σ²), w_min, 1)`；**分配结果不变，权重只调制损失**（box/DFL 损失与梯度 ×w、正类 soft 标签 `t=soft×w`、box/DFL 分母 `num_pos→Σw`）
 - **配置**：`center_weight`（默认 false）/`center_sigma`（0.5）/`center_weight_min`（0.5）；关闭时行为逐位不变（回归测试保证）
@@ -45,7 +55,7 @@
 - **门禁**：`pooling_gpu_backward_trusted_on_active_backend()` 改**恒真**（函数保留，便于日后若再关只改一处）
 - **验收**：`test_gpu_pooling_backward` 24/24（DX12 重叠 MaxPool max_diff=0）、`pooling_general` 20/20、`backward_tensor` 18/18、`sppf` 4/4、`c2f` 22/22、`benchmark_dx12` 2/2（**无**「拒绝走 GPU」回退）
 
-### YOLOv8 单图 87% 废框：中心门控 + min_iou + 长跑压负（2026-09-22）
+### YOLOv8 单图 87% 废框：中心门控 + min_iou + 长跑压负（2026-09-22）（已由上方 CQGLW_TAA 取代，功能已移除）
 
 - **TAA 中心门控**：预测框中心也必须落在 GT 内才可当正样本（`948a3e7d`）；可选 `min_iou`（默认 0 关闭，`c9ac8072`）
 - **诊断**：`format_loss` 增加 `pos` / `negHi` / `negMax`（只读）；87% 框实为 **高置信负样本**（`negMax≈0.87`），非 TAA 正样本
