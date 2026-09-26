@@ -112,6 +112,7 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
     // configure，build 期 JSON 键与 run 期覆盖键同时生效。
     const char* assigner_keys[] = {"topk", "alpha", "beta", "eps",
                                    "top_boost_negmax", "top_boost_ema", "top_boost_gtmin",
+                                   "boost_ema",
                                    "greedy_fallback"};
     for (const char* kv : assigner_keys) {
         auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽

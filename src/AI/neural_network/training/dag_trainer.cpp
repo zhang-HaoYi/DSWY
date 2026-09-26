@@ -265,6 +265,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         if (cfg.top_boost_negmax) p["top_boost_negmax"] = *cfg.top_boost_negmax;
         if (cfg.top_boost_ema) p["top_boost_ema"] = *cfg.top_boost_ema;
         if (cfg.top_boost_gtmin) p["top_boost_gtmin"] = *cfg.top_boost_gtmin;
+        if (cfg.boost_ema) p["boost_ema"] = *cfg.boost_ema;
         // cfg.assigner_params 最后覆盖 ⇒ 显式参数优先于上述可选字段
         for (const auto& kv : cfg.assigner_params) p[kv.first] = kv.second;
         // 注：Yolov8Loss::setup 对 assigner_type/白名单键均为累积语义（缺键保留旧值），
@@ -1636,6 +1637,14 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         auto epoch_end = std::chrono::steady_clock::now();
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
         // epoch 汇总已在 batch 循环的 log_every 中输出，此处不再重复
+        // ── F3 观测：每 100 epoch 额外打一条 _log 同内容副本（negHi/negMax 落盘）──
+        // 原 Epoch 行是 _inf 且受 log_every 门控，用户训练日志只留 LOG 级 → 观测盲；
+        // 最小侵入：不改原行，每 100 epoch 在汇总处额外 _log 一条（与 log_every 无关）。
+        if ((epoch + 1) % 100 == 0) {
+            print(MES::_log, "Epoch {}/{} | batch {}/{} | {} | lr= {:.6f}",
+                  epoch, cfg.epochs, batch_count, batch_count,
+                  loss_fn_->format_loss(), optimizer.learning_rate());
+        }
 
         // ── 保存检查点 ──
         if (cfg.save_every > 0 && (epoch + 1) % cfg.save_every == 0

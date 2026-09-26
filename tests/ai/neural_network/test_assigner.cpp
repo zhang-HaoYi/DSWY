@@ -304,6 +304,7 @@ DEBUG_TEST_F(assigner_fixture, cqglw_configure_accessors) {
     DEBUG_EXPECT_TRUE(std::fabs(a.negmax_threshold() - 0.5f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(a.ema_alpha() - 0.9f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(a.gtmin() - 0.5f) < 1e-6f);
+    DEBUG_EXPECT_TRUE(std::fabs(a.boost_ema() - 0.9f) < 1e-6f);   // F4 默认 0.9
     DEBUG_EXPECT_TRUE(a.greedy_fallback());
 
     // 全键配置（number 走 double、bool 先走 bool 再验 int 回退）
@@ -315,6 +316,7 @@ DEBUG_TEST_F(assigner_fixture, cqglw_configure_accessors) {
     p["top_boost_negmax"] = 0.3;      // double
     p["top_boost_ema"] = 0.8;         // double
     p["top_boost_gtmin"] = 0.4;       // double
+    p["boost_ema"] = 0.5;             // double（q_ema 持续质量记忆惯性 β）
     p["greedy_fallback"] = false;     // bool 路径
     a.configure(p);
     DEBUG_EXPECT_EQ(a.topk(), 7);
@@ -324,6 +326,7 @@ DEBUG_TEST_F(assigner_fixture, cqglw_configure_accessors) {
     DEBUG_EXPECT_TRUE(std::fabs(a.negmax_threshold() - 0.3f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(a.ema_alpha() - 0.8f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(a.gtmin() - 0.4f) < 1e-6f);
+    DEBUG_EXPECT_TRUE(std::fabs(a.boost_ema() - 0.5f) < 1e-6f);
     DEBUG_EXPECT_TRUE(!a.greedy_fallback());
 
     // int 回退路径
@@ -345,11 +348,59 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_selects_by_score) {
     DEBUG_EXPECT_TRUE(r.ok());
     const auto& res = r.value();
     DEBUG_EXPECT_EQ(res.num_pos, 1);
-    DEBUG_EXPECT_EQ(res.target_classes[0], 0);   // 高置信低 IoU 胜出（score 键）
+    DEBUG_EXPECT_EQ(res.target_classes[0], 0);   // 高置信低 IoU 胜出（score 键——选样键不变）
     DEBUG_EXPECT_EQ(res.target_classes[1], -1);
-    // 阶段A soft = score/best_score → 最佳 anchor 归一化为 1
-    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[0] - 1.0f) < 1e-5f);
+    // 阶段A soft = **绝对 IoU**（F1 拆泵；旧公式 score/best_score=1.0 必红）：
+    // anchor0 预测框 0.02×0.02 ⊂ GT 0.2×0.2 → IoU = 0.0004/0.04 = 0.01
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[0] - 0.01f) < 1e-5f);
+    // t = soft×w ≤ soft×1 = 0.01（废框拿不到梯度——泵拆除的直接断言）
+    DEBUG_EXPECT_TRUE(res.target_scores[0] * res.target_weights[0] <= 0.01f + 1e-5f);
     DEBUG_EXPECT_EQ(res.num_neg, 1);
+}
+
+// 2c. F1 泵拆除验收：in-GT 双候选，A = conf 全场最高 + IoU 0.1（废框），
+//     B = conf 中等 + IoU 0.9（好框）。topk=1 → 阶段A 必选 A（选样键没变），
+//     但 A 的 target_scores ≈ 0.1（旧 conf 相对公式 ≈1.0 必红）、t ≤ 0.1×w_geo 上界；
+//     topk=2 时 B 进场 soft ≈ 0.9（好框上限随几何质量自动调度）。
+DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_soft_is_absolute_iou_no_pump) {
+    // GT 0.2×0.2=0.04；候选构造：
+    //   A: 框 0.08×0.05 ⊂ GT ⇒ IoU = 0.004/0.04 = 0.1；logit 2.1972 ⇒ conf≈0.9（最高）
+    //   B: 框 0.19×0.19 ⊂ GT ⇒ IoU = 0.0361/0.04 = 0.9025；logit 0 ⇒ conf=0.5（中等）
+    std::vector<std::pair<float, float>> centers = {{0.46f, 0.445f}, {0.5f, 0.5f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.42f, 0.42f, 0.50f, 0.47f},      // A：低 IoU 废框（中心在 GT 内 = 候选）
+        {0.405f, 0.405f, 0.595f, 0.595f},  // B：高 IoU 好框
+    };
+    std::vector<std::vector<float>> scores = {{2.1972f}, {0.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+
+    // ① topk=1：选样键（score）不变 → 废框 A 胜出
+    CqglwTaaAssigner a1;
+    std::map<std::string, std::any> p1;
+    p1["topk"] = 1;
+    a1.configure(p1);
+    auto r1 = a1.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r1.ok());
+    const auto& res1 = r1.value();
+    DEBUG_EXPECT_EQ(res1.num_pos, 1);
+    DEBUG_EXPECT_EQ(res1.target_classes[0], 0);   // 高 conf 废框仍被选中（选样键没变）
+    DEBUG_EXPECT_EQ(res1.target_classes[1], -1);
+    // soft = 绝对 IoU = 0.1（旧公式 conf/conf = 1.0 → 本断言必红）
+    DEBUG_EXPECT_TRUE(std::fabs(res1.target_scores[0] - 0.1f) < 1e-5f);
+    // t = soft×w ≤ 0.1 × w_geo 上界（w_geo ≤ 1 ⇒ 上界 0.1）
+    DEBUG_EXPECT_TRUE(res1.target_scores[0] * res1.target_weights[0] <= 0.1f + 1e-5f);
+
+    // ② topk=2：好框 B 也进场 → soft ≈ IoU ≈ 0.9025
+    CqglwTaaAssigner a2;
+    std::map<std::string, std::any> p2;
+    p2["topk"] = 2;
+    a2.configure(p2);
+    auto r2 = a2.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r2.ok());
+    const auto& res2 = r2.value();
+    DEBUG_EXPECT_EQ(res2.num_pos, 2);
+    DEBUG_EXPECT_TRUE(std::fabs(res2.target_scores[1] - 0.9025f) < 1e-4f);   // 好框≈0.9
+    DEBUG_EXPECT_TRUE(res2.target_scores[1] > 0.85f);
 }
 
 // 2b. 阶段B 按对齐得分选（negmax_threshold=1.01 → ema=1.0 < 1.01 恒真，
@@ -481,29 +532,54 @@ DEBUG_TEST_F(assigner_fixture, cqglw_ema_transition_switches_key) {
     DEBUG_EXPECT_EQ(a.phase_switch_count(), 1);
 }
 
-// 5a. 阶段B 顶升：质量达标 GT 的最佳 anchor soft≈1 且 soft×w>0.9
+// 5a. 阶段B 持续顶升（F2 q_ema）：单轮高 IoU 记忆未起 → soft<1（新面孔单轮
+//     align 再高也顶不上去）；连续 K 轮同 anchor 高 IoU → q_ema ≥ gtmin → soft=1。
+//     参数 β=boost_ema=0.5、gtmin=0.6：soft 先算后更新 ⇒ 递推
+//       轮1 soft=min(1,0/0.6)=0      → q=0.5
+//       轮2 soft=min(1,0.5/0.6)=0.833 → q=0.75
+//       轮3 soft=min(1,0.75/0.6)=1    → q=0.875（顶升达成）
 DEBUG_TEST_F(assigner_fixture, cqglw_phase_b_boost_reaches_one) {
     CqglwTaaAssigner a;
     std::map<std::string, std::any> p;
-    p["top_boost_negmax"] = 1.01;   // 首次 assign 即阶段B
+    p["top_boost_negmax"] = 1.01;   // 首次 assign 即阶段B（ema 初值 1.0 < 1.01 恒真）
+    p["boost_ema"] = 0.5;           // β=0.5 → 记忆 3 轮内可起
+    p["top_boost_gtmin"] = 0.6;     // 质量门槛 0.6
     a.configure(p);
 
-    // pred 与 GT 完全重合：iou=1、align≈0.997≥gtmin → soft=min(1, align/0.5)=1；w_geo=1
+    // pred 与 GT 完全重合：iou=1、w_geo=1、唯一候选 align/best=1
     std::vector<std::pair<float, float>> centers = {{0.5f, 0.5f}};
     std::vector<std::array<float, 4>> boxes = {{0.4f, 0.4f, 0.6f, 0.6f}};
     std::vector<std::vector<float>> scores = {{5.0f}};
     std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
 
-    auto r = a.assign(centers, boxes, scores, gts);
-    DEBUG_EXPECT_TRUE(r.ok());
-    const auto& res = r.value();
-    DEBUG_EXPECT_EQ(res.num_pos, 1);
-    DEBUG_EXPECT_FLOAT_EQ(res.target_scores[0], 1.0f, 1e-3f);      // soft≈1（顶升）
-    DEBUG_EXPECT_TRUE(res.target_weights[0] > 0.9f);               // w_geo=1 且 align/best=1
-    DEBUG_EXPECT_TRUE(res.target_scores[0] * res.target_weights[0] > 0.9f);
+    auto run = [&]() {
+        auto r = a.assign(centers, boxes, scores, gts);
+        DEBUG_EXPECT_TRUE(r.ok());
+        DEBUG_EXPECT_EQ(r.value().num_pos, 1);
+        DEBUG_EXPECT_TRUE(r.value().target_weights[0] > 0.9f);   // w_geo=1 且 align/best=1
+        return r;
+    };
+
+    // 轮1（F2-2a）：记忆未起 → soft=0 < 1（旧 per-GT align 公式此轮 soft=1 必红）
+    auto r1 = run();
+    DEBUG_EXPECT_TRUE(r1.value().target_scores[0] < 1e-5f);
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.5f, 1e-5f);          // 本轮 IoU 已进记忆
+
+    // 轮2：soft = 0.5/0.6 ≈ 0.833 < 1（记忆爬升中）
+    auto r2 = run();
+    DEBUG_EXPECT_TRUE(std::fabs(r2.value().target_scores[0] - 0.8333333f) < 1e-4f);
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.75f, 1e-5f);
+
+    // 轮3（F2-2b）：q_ema=0.75 ≥ 0.6 → soft=1 顶升；t=1×1×1>0.9
+    auto r3 = run();
+    DEBUG_EXPECT_FLOAT_EQ(r3.value().target_scores[0], 1.0f, 1e-6f);
+    DEBUG_EXPECT_TRUE(r3.value().target_scores[0] * r3.value().target_weights[0] > 0.9f);
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.875f, 1e-5f);
 }
 
-// 5b. 阶段B gtmin 门槛：align_max ≪ gtmin 的烂匹配 soft<1（防假 1.0）
+// 5b. 阶段B gtmin 门槛：烂匹配 soft<1（防假 1.0）——首轮记忆未起 soft=0；
+//     持续 30 轮后 q_ema 收敛于低 IoU（≈0.053 ≪ gtmin=0.5）→ soft 仍 ≪ 0.5，
+//     低质量 anchor 永远拿不到顶升。
 DEBUG_TEST_F(assigner_fixture, cqglw_phase_b_gtmin_blocks_bad_match) {
     CqglwTaaAssigner a;
     std::map<std::string, std::any> p;
@@ -511,7 +587,7 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_b_gtmin_blocks_bad_match) {
     a.configure(p);
 
     // 中心在 GT 内但预测框只擦到 GT 角：iou≈0.053、conf=sigmoid(-3)≈0.047
-    // → align≈4.8e-9 ≪ gtmin=0.5 → soft = align/gtmin ≈ 0
+    // → align≈4.8e-9；新公式 soft = min(1, q_ema/gtmin)，记忆收敛于 iou≈0.053
     std::vector<std::pair<float, float>> centers = {{0.5f, 0.5f}};
     std::vector<std::array<float, 4>> boxes = {{0.55f, 0.55f, 0.65f, 0.65f}};
     std::vector<std::vector<float>> scores = {{-3.0f}};
@@ -521,7 +597,141 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_b_gtmin_blocks_bad_match) {
     DEBUG_EXPECT_TRUE(r.ok());
     const auto& res = r.value();
     DEBUG_EXPECT_EQ(res.num_pos, 1);                 // 仍是候选（中心在 GT 内、IoU>0）
-    DEBUG_EXPECT_TRUE(res.target_scores[0] < 0.5f);  // soft 被 gtmin 门槛压住
+    DEBUG_EXPECT_TRUE(res.target_scores[0] < 0.5f);  // 首轮记忆未起 → soft=0 < gtmin
+
+    // 持续低质量 30 轮：q_ema → 0.053×(1−0.9³⁰) ≈ 0.051 → soft ≈ 0.102 仍 < 0.5
+    for (int k = 0; k < 29; ++k) {
+        auto rk = a.assign(centers, boxes, scores, gts);
+        DEBUG_EXPECT_TRUE(rk.ok());
+    }
+    auto rl = a.assign(centers, boxes, scores, gts);   // 第 31 轮（收敛观测）
+    DEBUG_EXPECT_TRUE(rl.ok());
+    DEBUG_EXPECT_TRUE(rl.value().target_scores[0] < 0.2f);   // 收敛值 ≈0.102，永不可达 gtmin
+    DEBUG_EXPECT_TRUE(a.q_ema_at(0) > 0.0f);                 // 记忆确在累积（非恒 0）
+    DEBUG_EXPECT_TRUE(a.q_ema_at(0) < 0.06f);                // q_ema 收敛 < iou≈0.053+微余量
+}
+
+// 5c. F2-2c 换人/掉质量模拟：anchor 高 IoU 3 轮把 q_ema 顶到 0.875 后改低 IoU(0.1)
+//     → soft 按 β 衰减下降（旧公式下该值为 align 极小量 ≈1.7e-6，同样 <0.5，但语义不同
+//     ——本用例现在测的是 q_ema 记忆收敛，无跨步记忆旧公式下必红；单轮高 align 就顶的
+//     回归由 5a 轮1 拦截）。
+//     递推（β=0.5、gtmin=0.6、soft 先算后更新）：
+//       轮4 soft=min(1,0.875/0.6)=1（记忆滞后一轮）→ q=0.5×0.875+0.5×0.1=0.4875
+//       轮5 soft=0.4875/0.6=0.8125 → q=0.29375
+//       轮6 soft=0.29375/0.6≈0.4896（继续下降）
+DEBUG_TEST_F(assigner_fixture, cqglw_phase_b_q_ema_decays_when_quality_drops) {
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["top_boost_negmax"] = 1.01;   // 首轮即阶段B
+    p["boost_ema"] = 0.5;
+    p["top_boost_gtmin"] = 0.6;
+    a.configure(p);
+
+    std::vector<std::pair<float, float>> centers = {{0.5f, 0.5f}};
+    std::vector<std::vector<float>> scores = {{5.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+    std::vector<std::array<float, 4>> box_good = {{0.4f, 0.4f, 0.6f, 0.6f}};   // iou=1
+    std::vector<std::array<float, 4>> box_bad = {{0.42f, 0.42f, 0.50f, 0.47f}}; // iou=0.1
+
+    // 轮1-3：高 IoU 建立记忆（同 5a：soft 0 → 0.833 → 1，q → 0.875）
+    for (int k = 0; k < 3; ++k) {
+        auto r = a.assign(centers, box_good, scores, gts);
+        DEBUG_EXPECT_TRUE(r.ok());
+    }
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.875f, 1e-5f);
+
+    // 轮4：换低 IoU 框（仍是候选 → 仍正样本）→ soft 用旧记忆仍 =1（滞后一轮）
+    auto r4 = a.assign(centers, box_bad, scores, gts);
+    DEBUG_EXPECT_TRUE(r4.ok());
+    DEBUG_EXPECT_EQ(r4.value().num_pos, 1);
+    DEBUG_EXPECT_FLOAT_EQ(r4.value().target_scores[0], 1.0f, 1e-6f);
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.4875f, 1e-5f);   // 0.5×0.875+0.5×0.1
+
+    // 轮5-6：soft 按记忆衰减逐轮下降（换人/掉质量不再恒顶 1.0）
+    auto r5 = a.assign(centers, box_bad, scores, gts);
+    DEBUG_EXPECT_TRUE(r5.ok());
+    const float s5 = r5.value().target_scores[0];
+    DEBUG_EXPECT_TRUE(std::fabs(s5 - 0.8125f) < 1e-5f);
+    DEBUG_EXPECT_TRUE(s5 < 1.0f);
+    auto r6 = a.assign(centers, box_bad, scores, gts);
+    DEBUG_EXPECT_TRUE(r6.ok());
+    const float s6 = r6.value().target_scores[0];
+    DEBUG_EXPECT_TRUE(std::fabs(s6 - 0.4895833f) < 1e-4f);
+    DEBUG_EXPECT_TRUE(s6 < s5);   // 单调下降（衰减不锁死）
+}
+
+// 5d. F2-2d 非正样本衰减：两 anchor 均为正样本建记忆后，anchor1 中心移出 GT
+//     变非正样本 → q_ema 按 β 纯衰减（不锁死）；anchor0 保持正样本继续累积。
+DEBUG_TEST_F(assigner_fixture, cqglw_phase_b_q_ema_decays_for_non_positive) {
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["top_boost_negmax"] = 1.01;   // 首轮即阶段B
+    p["boost_ema"] = 0.5;
+    p["top_boost_gtmin"] = 0.6;
+    a.configure(p);
+
+    // 两 anchor 中心均在 GT 内、预测框与 GT 重合（iou=1），默认 topk=13 → 双正样本
+    std::vector<std::pair<float, float>> centers = {{0.45f, 0.45f}, {0.55f, 0.55f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.4f, 0.4f, 0.6f, 0.6f},
+        {0.4f, 0.4f, 0.6f, 0.6f},
+    };
+    std::vector<std::vector<float>> scores = {{5.0f}, {5.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+
+    // 轮1-2：双正样本建记忆
+    for (int k = 0; k < 2; ++k) {
+        auto r = a.assign(centers, boxes, scores, gts);
+        DEBUG_EXPECT_TRUE(r.ok());
+        DEBUG_EXPECT_EQ(r.value().num_pos, 2);
+    }
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.75f, 1e-5f);
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(1), 0.75f, 1e-5f);
+
+    // 轮3：anchor1 中心移出 GT → 非候选 → 非正样本 → 纯 β 衰减
+    centers[1] = {0.1f, 0.1f};
+    auto r3 = a.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r3.ok());
+    DEBUG_EXPECT_EQ(r3.value().num_pos, 1);                 // 仅 anchor0 正样本
+    DEBUG_EXPECT_EQ(r3.value().target_classes[1], -1);
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.875f, 1e-5f);    // 正样本继续累积
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(1), 0.375f, 1e-5f);    // 0.5×0.75（衰减向 0）
+
+    // 轮4：继续几何衰减
+    auto r4 = a.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r4.ok());
+    DEBUG_EXPECT_TRUE(a.q_ema_at(1) < 0.2f);                // ≈0.1875
+    DEBUG_EXPECT_TRUE(a.q_ema_at(1) > 0.0f);
+}
+
+// 5e. F3.4 心跳观测：阶段A 心跳计数器 phase_a_calls_ 随 assign 增长；
+//     跑满 100 次（低开销微几何，恒阶段A——高 conf 负样本保持 last_neg≈1 ⇒ ema 不掉）
+//     触发一次整百心跳打印路径（输出内容无法从断言层捕获，按规格采用
+//     「计数器访问器 + 断言计数增长」的轻量判据）。
+DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_heartbeat_counter) {
+    CqglwTaaAssigner a;   // 默认阈值 0.5：恒阶段A 前提由下方几何保证
+
+    // anchor0 在 GT 内（正样本）；anchor1 中心在 GT 外（恒非正、logit 5 → 负样本
+    // conf≈0.9999 ⇒ last_neg≈1 ⇒ ema 恒≈1 ≥ 0.5 ⇒ 100 轮不切阶段A）
+    std::vector<std::pair<float, float>> centers = {{0.5f, 0.5f}, {0.1f, 0.1f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.4f, 0.4f, 0.6f, 0.6f},
+        {0.05f, 0.05f, 0.15f, 0.15f},
+    };
+    std::vector<std::vector<float>> scores = {{1.0f}, {5.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+
+    DEBUG_EXPECT_EQ(a.phase_a_calls(), 0);
+    for (int k = 0; k < 100; ++k) {
+        auto r = a.assign(centers, boxes, scores, gts);
+        DEBUG_EXPECT_TRUE(r.ok());
+        DEBUG_EXPECT_EQ(r.value().num_pos, 1);   // 全程阶段A（阶段B 会改选样但此断言不变，
+                                                 // 真正判据在下方切换计数）
+        DEBUG_EXPECT_EQ(a.phase_switch_count(), 0);   // 恒阶段A（不切 = 心跳属阶段A）
+    }
+    DEBUG_EXPECT_EQ(a.phase_a_calls(), 100);          // 计数增长到整百（心跳打印路径触发）
+    DEBUG_EXPECT_TRUE(a.q_ema_at(0) >= 0.0f);         // 记忆已挂载（size=num_pred）
+    DEBUG_EXPECT_TRUE(a.q_ema_at(1) >= 0.0f);
 }
 
 // 6. 贪心兜底：微型 GT 不含任何网格中心 → greedy_fallback=true 时

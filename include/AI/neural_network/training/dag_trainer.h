@@ -67,6 +67,7 @@ struct TrainConfig {
     std::optional<float> top_boost_negmax;  ///< 开顶门控阈值显式覆盖（空=不注入；经 assigner_params 下发 cqglw_taa）
     std::optional<float> top_boost_ema;     ///< EMA 惯性系数 α 显式覆盖（空=不注入）
     std::optional<float> top_boost_gtmin;   ///< per-GT 匹配质量门槛显式覆盖（空=不注入）
+    std::optional<float> boost_ema;         ///< q_ema 持续质量记忆惯性 β 显式覆盖（空=不注入，与 top_boost_* 同语义）
     NMSConfig nms;                      ///< NMS 配置
     bool visualize = false;             ///< 是否在训练中可视化预览（需数据集支持）
     int visualize_every = 1;            ///< 可视化开关（1=每个 batch 可视化传入网络的数据，0=关闭）

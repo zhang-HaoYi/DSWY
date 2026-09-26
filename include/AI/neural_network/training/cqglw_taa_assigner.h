@@ -1,8 +1,9 @@
 // cqglw_taa_assigner.h - CQGLW_TAA 两阶段状态机目标分配器
 // 在官方 Task-Aligned 候选/选择骨架上引入两阶段状态机：
-//   阶段A（门关）：CIoU 中心距几何门控拦废框，按 GT 类置信度选 topk；
+//   阶段A（门关）：按 GT 类置信度选 topk（选样键不变，废框照样进得来），
+//                  但 soft 改**绝对 IoU**——废框进来也拿不到梯度，自然退化；
 //   阶段B（门开）：negMax EMA 降下来后引入对齐得分 align 做 Top-K 选择与损失加权，
-//                  并对质量达标 GT 的最佳锚点做置信度顶升。
+//                  并对**持续高质量**（per-anchor q_ema ≥ gtmin）的锚点做置信度顶升。
 //
 // ─── 状态机（assign() 为 const，mutable 成员沿用旧 top_boost 的一步滞后语义）───
 //   成员：ema_ = 1.0、last_neg_max_ = 1.0（初值 1.0 = 门关，保护前期训练）。
@@ -16,19 +17,28 @@
 //   对每个候选：
 //     score = sigmoid(pred_scores[i][gt_class])
 //     align = (score+eps)^α · (iou+eps)^β        （α=0.5, β=6.0, eps=1e-9）
-//   per-GT 统计 best_score_gt（候选中最大 score）、best_align_gt（候选中最大 align）；
-//   仅 in_gt 候选参与 best 统计。
-//
+//   per-GT 统计 best_align_gt（候选中最大 align；仅 in_gt 候选参与统计）。
 // ─── 选择（每 GT 按分降序取 topk，已分配跳过；不加 tiebreak）───
 //   阶段A：按 score（GT 类置信度）降序，topk 默认 13。
 //   阶段B：按 align 降序。
 //
 // ─── soft 与权重（写入 result.target_scores / result.target_weights）───
-//   阶段A：soft_i = score_i / best_score_gt     （per-GT 相对置信度，∈(0,1]）
+//   阶段A：soft_i = iou_i              （**绝对 IoU**，该正样本与其所分配 GT 的交并比；
+//          弃用旧 conf 相对值（score 归一化到该 GT 候选最大置信度）—— 那与几何脱钩
+//          构成「置信度泵」：居中废框（IoU 0.1、conf 高）拿到 t≈0.94×w_geo≥0.7 的
+//          正类目标 → 分类头被抬 → 负样本均衡点上移 → negMax 地板>0.5 → EMA 门
+//          永不打开。真实训练回归指纹：
+//          negMax 0.9→0.4 后回升 0.9 卡死、negHi 4→22、全程无 A→B 切换日志）
 //          w_i    = w_geo
-//   阶段B：soft_i = min(1, best_align_gt / gtmin)（per-GT 质量标量，同 GT 所有正样本相同；
-//                                                  gtmin=0.5 时 align_max≥0.5 → soft=1）
+//   阶段B：soft_i = min(1, q_ema_i/gtmin)（per-anchor **持续质量 EMA**，跨步记忆：
+//          先用截至上一轮的记忆算 soft，本轮 IoU 再进记忆供下轮用；
+//          新面孔单轮 align 再高也顶不上去，两个持续好框换人时按当轮 align 平滑过渡）
 //          w_i    = w_geo · (align_i / best_align_gt)
+//
+// ─── 持续质量记忆 q_ema（mutable；assign() 为 const）───
+//   每 anchor 一条：正样本 q_ema_i = β·q_ema_i + (1−β)·iou_i（贪心兜底补入的也算正样本），
+//   非正样本 q_ema_i = β·q_ema_i（衰减向 0，掉出正样本集不锁死）；
+//   size != num_pred 时整列重挂全 0（图尺寸/anchor 数变化）。
 //
 // ─── 几何门控 w_geo（GT 对角线归一，两阶段相同）───
 //   ρ² = (pred_cx−gt_cx)² + (pred_cy−gt_cy)²（pred 中心取 pred_boxes[i] 的 ltrb 中点），
@@ -47,10 +57,11 @@
 //   • pred 中心**偏出 GT 可深压至 0** —— 大框边角重叠 / 预测中心漂远的偏心框正是要拦的
 //     废框（旧式分母含 pred 的外接矩形 ⇒ IoU>0 候选必 ρ² < c²/4 ⇒ w>0.75 恒成立，
 //     「压废框」不可达，故改为 GT 归一）；
-//   阶段A：中心漂远的高置信废框 → w_geo 下压 → t = soft×w、box/DFL×w 同步衰减，
-//          剩余梯度主要来自负样本式 BCE 把置信度压下去（自然退化）。
-//   阶段B：质量达标 GT 的最佳 anchor → t = 1 × w_geo × 1（顶升；恰好完美居中且
-//          ρ=0 时 = 1；中心偏出时随 w_geo 同步封顶）。
+//   阶段A：soft = 绝对 IoU —— 废框 IoU 0.1 → t ≈ 0.1×w_geo ≈ 0.08，只被 ÷na 负样本式
+//          BCE 压 → 自然退化；好框 IoU 0.9 → t ≈ 0.9×w_geo，上限随几何质量自动调度；
+//          中心漂远的框另有 w_geo 下压（t = soft×w、box/DFL×w 同步衰减）。
+//   阶段B：持续质量达标（q_ema≥gtmin）的 anchor → t = 1 × w_geo × align比（顶升；
+//          恰好完美居中且 ρ=0 时 = 1；中心偏出时随 w_geo 同步封顶）。
 //
 // ─── 贪心兜底（替代曾删掉的 loss 侧兜底）───
 //   阶段选择后若 num_pos==0 且有 GT 且 greedy_fallback 开：
@@ -63,6 +74,7 @@
 // 参数（configure 键）：
 //   topk(13) alpha(0.5) beta(6.0) eps(1e-9)
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
+//   boost_ema(0.9)
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -107,9 +119,16 @@ public:
     float negmax_threshold() const { return negmax_threshold_; }  // top_boost_negmax
     float ema_alpha() const { return ema_alpha_; }                // top_boost_ema
     float gtmin() const { return gtmin_; }                        // top_boost_gtmin
+    float boost_ema() const { return boost_ema_; }                // q_ema 持续质量记忆惯性 β
     bool greedy_fallback() const { return greedy_fallback_; }
     // A→B 阶段切换累计次数（诊断插桩用；每次 ema_ 由「门关」跨到「门开」+1）
     int phase_switch_count() const { return phase_switch_count_; }
+    // 阶段A 内 assign 累计次数（废框普查心跳计数；供测试断言计数增长）
+    int phase_a_calls() const { return phase_a_calls_; }
+    // 持续质量记忆读数（测试断言用；未挂载/越界返回 -1）
+    float q_ema_at(size_t i) const {
+        return (i < q_ema_.size()) ? q_ema_[i] : -1.0f;
+    }
 
 private:
     // ─── 选择阶段参数 ───
@@ -121,19 +140,23 @@ private:
     // ─── 状态机参数 ───
     float negmax_threshold_ = 0.5f;  // 开门阈值：ema_ < 此值 → 阶段B
     float ema_alpha_ = 0.9f;         // EMA 惯性系数 α（防多图反弹/诈0误开门）
-    float gtmin_ = 0.5f;             // 阶段B per-GT 匹配质量门槛（soft = min(1, best_align/gtmin)）
+    float gtmin_ = 0.5f;             // 阶段B 匹配质量门槛（soft = min(1, q_ema/gtmin)）
+    float boost_ema_ = 0.9f;         // 阶段B 持续质量记忆惯性 β（q_ema 跨步 EMA）
     bool greedy_fallback_ = true;    // num_pos==0 时的每 GT 最佳 IoU 贪心兜底
 
     // ─── 状态机（mutable：assign() 为 const）───
     mutable float ema_ = 1.0f;           // negMax 的 EMA；初值 1.0 = 门关，保护前期
     mutable float last_neg_max_ = 1.0f;  // 上一次 assign 的负样本最高 sigmoid；初值 1.0 = 门关
+    mutable std::vector<float> q_ema_;   // per-anchor 持续质量 EMA（初值空，首次 assign 结尾挂载全 0）
 
     // ─── 诊断插桩状态（仅日志用，不参与任何选择/权重/状态机计算）───
-    // 前缀统一 [CQGLW-TAA]；首次事件打 _inf/_war 详版，之后按计数打 _log 心跳。
+    // 前缀统一 [CQGLW-TAA]；首次阶段切换/顶升打 _log 详版、兜底触发首次打 _war 详版，
+    // 其余（整百心跳、兜底明细、切换计数、兜底整百）一律 _log——D3 落盘要求，无 _inf。
     mutable bool logged_phase_b_ = false;      // A→B 首次详版日志是否已打
     mutable int phase_switch_count_ = 0;       // A→B 切换累计次数（含首次）
     mutable bool in_phase_b_ = false;          // 上一次 assign 所处阶段（检测 false→true 沿）
     mutable int phase_b_calls_ = 0;            // 阶段B 内 assign 累计次数（整百心跳）
+    mutable int phase_a_calls_ = 0;            // 阶段A 内 assign 累计次数（废框普查整百心跳）
     mutable bool fallback_logged_ = false;     // 贪心兜底首次详版日志是否已打
     mutable int fallback_calls_ = 0;           // 贪心兜底累计触发次数
     mutable bool boost_logged_ = false;        // 阶段B 顶升观察详版日志是否已打（只打一次）
