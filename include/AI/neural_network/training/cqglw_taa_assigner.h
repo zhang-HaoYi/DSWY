@@ -21,7 +21,18 @@
 //   per-GT 统计 best_align_gt（候选中最大 align；仅 in_gt 候选参与统计）。
 // ─── 选择（每 GT 按分降序取 topk，已分配跳过；不加 tiebreak）───
 //   阶段A：按 score（GT 类置信度）降序，topk 默认 13。
-//   阶段B：按 align 降序。
+//   阶段B：按 **q_align 滑窗对齐记忆** 降序（R6 特性 A——不再是本轮 align）。
+//     q_align 为 per-anchor 标量（与 q_ema 同款生命周期：size!=num_pred 整列重挂全 0），
+//     在 align 矩阵算完后、选样循环前更新（两阶段都更新，阶段A 门关期先积累历史）：
+//       候选（任一 j 为真）：q_align_i = λ·q_align_i + (1−λ)·本轮代表 align
+//                            （代表 align = 该 anchor 对各候选 GT 的 align 最大者）
+//       非候选：             q_align_i = λ·q_align_i（纯衰减，同 q_ema 非正样本款）
+//     λ = align_ema（配置键，默认 0.9）；首帧全 0 ⇒ 更新后 key=(1−λ)·align
+//     与本轮 align 单调等价（无平局），第二轮起历史占 1−(1−λ) 主导 = 滑窗本意：
+//     单轮 IoU 抖动翻转本轮 align 排序时，选样键由历史主导不跟着翻（治换人产生率）。
+//     λ=0 合法 = 关闭滑窗，选样键退化为本轮 align（R4 旧行为）。
+//     注意：w/soft 消费仍用**本轮 align**（阶段B w = w_geo×align_i/best_align_gt），
+//     只有选样键换成 q_align。
 //
 // ─── soft 与权重（写入 result.target_scores / result.target_weights）───
 //   阶段A：soft_i = max( (iou_i / iou_best_gt)^γ × iou_best_gt , floor × iou_i )
@@ -96,14 +107,24 @@
 //   对每个 GT 在全部 anchor 里取 IoU 最大者（需 IoU>0 且未被占用），
 //   置 classes/boxes/gt_inds、target_scores=1.0、target_weights=1.0，之后重算正负样本。
 //
-// ─── 负样本 ──
-//   target_weights[i] = 1.0（loss 只对正样本读 w，填 1 仅为数组完整）。
+// ─── 负样本权重（R6 特性 C-soft：q_ema 加权负样本）───
+//   w_neg_i = 1 + (k−1)·q_ema_i（k = falloff_boost，配置键，默认 5.0），
+//   用**更新前**的 q_ema（截至上一轮的持续质量，与阶段B soft「先旧后新」同款时序）：
+//     刚掉出正样本集的高 q_ema 锚 w≈k 全速压，随 q_ema 衰减 w 自动退到 1；
+//     废框 q_ema≈0 → w=1；q_ema 未挂载（size!=num_pred）→ 全 1 零行为变化。
+//   空 GT 提前返回路径**不填**（保持全 1 初始化值，行为最小化）。
+//   正样本 w 一字不动；贪心兜底补入者 w=1 不动。
+//   绝对红线：÷na 全局分母、cls_loss_on_negatives_、正样本 t=soft×w 全部不动——
+//   本特性只是负样本逐项乘 w，全局除法照旧（wsum 仍只汇总正样本）。
+//   k=1 合法 = 完全关闭（w 恒 1）；k<1 非法拒收保默认 5.0。
 //
-// 参数（configure 键）：
+// 参数（configure 键，13 键全开）：
 //   topk(13) alpha(0.5) beta(6.0) eps(1e-9)
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
 //   boost_ema(0.9) soft_gamma(6.0)（阶段A soft 质量分层幂次 γ）
 //   soft_floor(0.5)（阶段A soft 线性下限系数；0 = 关闭下限逐位退化 R4，<0 或 >1 拒收）
+//   align_ema(0.9)（阶段B 选样键滑窗惯性 λ；0 = 关闭滑窗退化 R4 本轮 align，<0 或 >=1 拒收）
+//   falloff_boost(5.0)（负样本 q_ema 加权系数 k；1 = 关闭 w 恒 1，<1 拒收）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -151,6 +172,8 @@ public:
     float boost_ema() const { return boost_ema_; }                // q_ema 持续质量记忆惯性 β
     float soft_gamma() const { return soft_gamma_; }              // 阶段A soft 质量分层幂次 γ
     float soft_floor() const { return soft_floor_; }              // 阶段A soft 线性下限系数（0=关闭）
+    float align_ema() const { return align_ema_; }                // 阶段B 选样键滑窗惯性 λ（0=关闭）
+    float falloff_boost() const { return falloff_boost_; }        // 负样本 q_ema 加权系数 k（1=关闭）
     bool greedy_fallback() const { return greedy_fallback_; }
     // A→B 阶段切换累计次数（诊断插桩用；每次 ema_ 由「门关」跨到「门开」+1）
     int phase_switch_count() const { return phase_switch_count_; }
@@ -175,12 +198,15 @@ private:
     float boost_ema_ = 0.9f;         // 阶段B 持续质量记忆惯性 β（q_ema 跨步 EMA）
     float soft_gamma_ = 6.0f;        // 阶段A soft 质量分层幂次 γ（soft=(iou/best)^γ×best；6.0 对齐旧版分层强度）
     float soft_floor_ = 0.5f;        // 阶段A soft 线性下限系数（soft=max(幂律, floor×iou)；0=关闭下限退化 R4，0.5 抬住可见锚）
+    float align_ema_ = 0.9f;         // 阶段B 选样键滑窗惯性 λ（q_align 跨步 EMA；0=关闭滑窗退化 R4 本轮 align）
+    float falloff_boost_ = 5.0f;     // 负样本 q_ema 加权系数 k（w_neg=1+(k−1)q_ema；1=关闭 w 恒 1）
     bool greedy_fallback_ = true;    // num_pos==0 时的每 GT 最佳 IoU 贪心兜底
 
     // ─── 状态机（mutable：assign() 为 const）───
     mutable float ema_ = 1.0f;           // negMax 的 EMA；初值 1.0 = 门关，保护前期
     mutable float last_neg_max_ = 1.0f;  // 上一次 assign 的负样本最高 sigmoid；初值 1.0 = 门关
     mutable std::vector<float> q_ema_;   // per-anchor 持续质量 EMA（初值空，首次 assign 结尾挂载全 0）
+    mutable std::vector<float> q_align_; // per-anchor 对齐记忆（R6 特性 A：阶段B 选样键滑窗，align 算完后、选样前更新）
 
     // ─── 诊断插桩状态（仅日志用，不参与任何选择/权重/状态机计算）───
     // 前缀统一 [CQGLW-TAA]；首次阶段切换/顶升打 _log 详版、兜底触发首次打 _war 详版，

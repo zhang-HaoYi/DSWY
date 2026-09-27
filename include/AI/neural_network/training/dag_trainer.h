@@ -70,6 +70,8 @@ struct TrainConfig {
     std::optional<float> boost_ema;         ///< q_ema 持续质量记忆惯性 β 显式覆盖（空=不注入，与 top_boost_* 同语义）
     std::optional<float> soft_gamma;    ///< 阶段A soft 质量分层幂次 γ 显式覆盖（空=不注入，与 boost_ema 同语义）
     std::optional<float> soft_floor;    ///< 阶段A soft 线性下限显式覆盖（空=不注入，与 soft_gamma 同语义）
+    std::optional<float> align_ema;     ///< 阶段B 选样键滑窗惯性 λ 显式覆盖（空=不注入，与 soft_gamma 同语义）
+    std::optional<float> falloff_boost; ///< 负样本 q_ema 加权系数 k 显式覆盖（空=不注入，与 soft_gamma 同语义）
     NMSConfig nms;                      ///< NMS 配置
     bool visualize = false;             ///< 是否在训练中可视化预览（需数据集支持）
     int visualize_every = 1;            ///< 可视化开关（1=每个 batch 可视化传入网络的数据，0=关闭）

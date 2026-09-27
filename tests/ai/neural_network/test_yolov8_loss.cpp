@@ -778,6 +778,163 @@ DEBUG_TEST_F(yolov8_loss_fixture, large_gt_single_image_loss_decreases) {
     DEBUG_EXPECT_TRUE(loss_decreasing);
 }
 
+// ==============================================================================
+// R6 新增：负样本权重（C-soft）消费端测试
+// ==============================================================================
+
+namespace {
+// 极简负样本 stub 分配器：assign 返回全负 + 固定 target_weights。
+// 用于隔离分配器语义、只测 loss 端对负样本 w 的消费（loss 值与 logit 梯度
+// 必须同步 ×w——只改值不改梯度 = 训练侧无效，必须被本用例拦住）。
+class StubNegWeightAssigner : public training::AssignerBase {
+public:
+    explicit StubNegWeightAssigner(float w) : w_(w) {}
+    mylib::result<training::AssignerResult> assign(
+        const std::vector<std::pair<float, float>>&,
+        const std::vector<std::array<float, 4>>& pred_boxes,
+        const std::vector<std::vector<float>>&,
+        const std::vector<training::Target>&) const override {
+        const size_t n = pred_boxes.size();
+        training::AssignerResult res;
+        res.target_gt_inds.assign(n, -1);
+        res.target_classes.assign(n, -1);
+        res.target_boxes.assign(n, training::Target{-1, 0, 0, 0, 0});
+        res.target_scores.assign(n, 0.0f);
+        res.target_weights.assign(n, w_);   // 全负样本固定权重
+        res.num_pos = 0;
+        res.num_neg = static_cast<int>(n);
+        return mylib::result<training::AssignerResult>::success(std::move(res));
+    }
+    void configure(const std::map<std::string, std::any>&) override {}
+    std::string type() const override { return "neg_stub"; }
+private:
+    float w_;
+};
+} // namespace
+
+// R6-T5. 负样本 w=k 缩放：单 anchor 全负最小场景（scale_sizes {1,1} ⇒ na=1），
+//        stub 分配器显式注入 w=1 与 w=k(k=5) 两组：
+//          ① loss 值：cls_wk ≈ k × cls_w1（÷na=1 照旧，只有逐项 ×k）；
+//          ② logit 梯度：grad_wk[cls] ≈ k × grad_w1[cls] —— 同步断言两处，
+//             「只改值不改梯度」实现下 ② 必红。
+DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_weight_scales_loss_and_grad) {
+    if (!registry::AssignerRegistry::has_assigner("neg_w1_stub")) {
+        auto rr = registry::AssignerRegistry::register_assigner("neg_w1_stub",
+            []() -> std::unique_ptr<training::AssignerBase> {
+                return std::make_unique<StubNegWeightAssigner>(1.0f); });
+        DEBUG_EXPECT_TRUE(rr.ok());
+    }
+    if (!registry::AssignerRegistry::has_assigner("neg_w5_stub")) {
+        auto rr = registry::AssignerRegistry::register_assigner("neg_w5_stub",
+            []() -> std::unique_ptr<training::AssignerBase> {
+                return std::make_unique<StubNegWeightAssigner>(5.0f); });
+        DEBUG_EXPECT_TRUE(rr.ok());
+    }
+
+    // 最小场景：单尺度 {1,1} ⇒ 1 个 anchor（S=32, stride=32），per_anchor = 1+64
+    // cls_first ⇒ cls_off=0，idx0 恰为该唯一负样本的 cls logit 梯度写点
+    auto make_params = [](const char* type) {
+        std::map<std::string, std::any> p;
+        p["num_classes"] = 1;
+        p["reg_max"] = 16;
+        p["scale_sizes"] = std::vector<std::pair<int, int>>{{1, 1}};
+        p["block_order"] = std::string("cls_first");
+        p["assigner_type"] = std::string(type);
+        return p;
+    };
+    // 确定性 pred（cls logit=0.5 ⇒ p≈0.622，负样本 BCE 显著非零）
+    Tensor predict({65}, [&] {
+        std::vector<float> d(65, 0.1f);
+        d[0] = 0.5f;
+        return d;
+    }());
+    Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});   // stub 忽略 GT，仅需非空走 [N,5] 路径
+
+    // 组1：w=1（与旧「负样本恒不加权」逐位同款）
+    Yolov8Loss l1;
+    DEBUG_EXPECT_TRUE(l1.setup(make_params("neg_w1_stub")).ok());
+    auto c1 = l1.compute(predict, target);
+    DEBUG_EXPECT_TRUE(c1.ok());
+    auto g1 = l1.gradient(predict, target);
+    DEBUG_EXPECT_TRUE(g1.ok());
+    const float v1 = c1.value();
+    const float gr1 = g1.value().values()[0];
+
+    // 组2：w=k=5
+    Yolov8Loss lk;
+    DEBUG_EXPECT_TRUE(lk.setup(make_params("neg_w5_stub")).ok());
+    auto ck = lk.compute(predict, target);
+    DEBUG_EXPECT_TRUE(ck.ok());
+    auto gk = lk.gradient(predict, target);
+    DEBUG_EXPECT_TRUE(gk.ok());
+    const float vk = ck.value();
+    const float grk = gk.value().values()[0];
+
+    // ① loss 值 ×k（单 anchor 全负 ⇒ total = cls_weight×k×L，na=1 除法照旧）
+    DEBUG_EXPECT_TRUE(std::fabs(vk - 5.0f * v1) < 1e-5f);
+    DEBUG_EXPECT_TRUE(vk > v1);   // 区分力：不加权实现下 vk == v1 必红
+    // ② logit 梯度 ×k（防「只改值不改梯度」——该实现下 grk == gr1 必红）
+    DEBUG_EXPECT_TRUE(std::fabs(grk - 5.0f * gr1) < 1e-5f);
+    DEBUG_EXPECT_TRUE(std::fabs(grk - gr1) > 0.5f);
+    DEBUG_EXPECT_TRUE(gr1 > 0.0f);
+    std::cout << "[R6-NEGW] loss w1=" << v1 << " w5=" << vk
+              << " | grad[0] w1=" << gr1 << " w5=" << grk
+              << "（期望 w5 = 5×w1，loss/grad 两处同步）" << std::endl;
+}
+
+// R6-T4. 负样本 w=1 逐位不变回归：cqglw_taa + 显式 falloff_boost=1.0（关闭加权
+//        ⇒ 负样本 w 恒 1）+ align_ema 默认（同一 pred 重复 assign 时选样键
+//        q_align 与本轮 align 保持比例一致 ⇒ 单调等价、选样与旧 align 键相同）
+//        ⇒ 本场景 loss 总值与梯度采样点必须与 R6 改动前**逐位一致**。
+//        （hex 基线取自 R6 改动前的旧库实测输出）
+DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_w1_bitwise_unchanged) {
+    Yolov8Loss loss;
+    std::map<std::string, std::any> params;
+    params["num_classes"] = 1;
+    params["reg_max"] = 16;
+    params["scale_sizes"] = std::vector<std::pair<int, int>>{{8, 8}, {4, 4}, {2, 2}};
+    params["block_order"] = std::string("cls_first");
+    params["assigner_type"] = std::string("cqglw_taa");
+    params["falloff_boost"] = 1.0;   // 关闭加权（旧库白名单无此键 ⇒ 忽略，两版等价）
+    DEBUG_EXPECT_TRUE(loss.setup(params).ok());
+
+    // 确定性 pred（同 smoke 场景，1344 anchors × 65 = 87360）
+    const size_t S = 64;
+    const int per_anchor = 1 + 16 * 4;
+    std::vector<size_t> hw = {(S / 8) * (S / 8), (S / 4) * (S / 4), (S / 2) * (S / 2)};
+    size_t total_len = 0;
+    for (size_t h : hw) total_len += h * static_cast<size_t>(per_anchor);
+    std::vector<float> pred(total_len, 0.0f);
+    for (size_t i = 0; i < pred.size(); ++i) {
+        pred[i] = 0.1f * std::sin(static_cast<float>(i) * 0.01f);
+    }
+    Tensor predict({total_len}, pred);
+    Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
+
+    auto c = loss.compute(predict, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    auto g = loss.gradient(predict, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    DEBUG_EXPECT_EQ(g.value().size(), total_len);
+
+    auto bits = [](float v) {
+        uint32_t u; std::memcpy(&u, &v, sizeof(u));
+        std::ostringstream os; os << std::hex << std::uppercase << u; return os.str();
+    };
+    const auto& gv = g.value().values();
+    std::cout << "[R6-NEGW1] total=0x" << bits(c.value())
+              << " grad0=0x" << bits(gv[0])
+              << " grad43=0x" << bits(gv[43])
+              << " grad43680=0x" << bits(gv[43680])
+              << " gradLast=0x" << bits(gv[total_len - 1]) << std::endl;
+    // 逐位断言（hex 基线 = R6 改动前旧库实测：falloff=1 关闭加权 ⇒ 应逐位相同）
+    DEBUG_EXPECT_EQ(bits(c.value()), std::string("41BC0595"));
+    DEBUG_EXPECT_EQ(bits(gv[0]), std::string("3B430C31"));
+    DEBUG_EXPECT_EQ(bits(gv[43]), std::string("3B471CCE"));
+    DEBUG_EXPECT_EQ(bits(gv[43680]), std::string("0"));
+    DEBUG_EXPECT_EQ(bits(gv[total_len - 1]), std::string("0"));
+}
+
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
     // 注册内置损失（yolov8 等在 builtin_registry 中，幂等）

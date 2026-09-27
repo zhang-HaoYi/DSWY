@@ -1020,6 +1020,199 @@ DEBUG_TEST_F(assigner_fixture, cqglw_empty_gt_all_negative_weights_one) {
 }
 
 // ==============================================================================
+// R6 新增用例：特性 A（选样键 EMA 滑窗 align_ema）+ 特性 C-soft（负样本 q_ema 加权）
+// ==============================================================================
+
+// R6-T1. align_ema / falloff_boost：默认值（0.9/5.0）、double+float configure 生效、
+//        非法值拒收保默认（align_ema：<0 与 >=1；falloff_boost：<1）、
+//        **0/1 合法**（align_ema=0 = 关闭滑窗保持 0、falloff_boost=1 = 关闭保持 1）
+DEBUG_TEST_F(assigner_fixture, cqglw_align_ema_falloff_configure) {
+    CqglwTaaAssigner a;
+    // 默认值
+    DEBUG_EXPECT_TRUE(std::fabs(a.align_ema() - 0.9f) < 1e-6f);      // λ 默认 0.9
+    DEBUG_EXPECT_TRUE(std::fabs(a.falloff_boost() - 5.0f) < 1e-6f);  // k 默认 5.0
+
+    // double（JSON number 同型）路径生效
+    std::map<std::string, std::any> p;
+    p["align_ema"] = 0.8;
+    p["falloff_boost"] = 3.0;
+    a.configure(p);
+    DEBUG_EXPECT_TRUE(std::fabs(a.align_ema() - 0.8f) < 1e-6f);
+    DEBUG_EXPECT_TRUE(std::fabs(a.falloff_boost() - 3.0f) < 1e-6f);
+
+    // float（代码路径）生效
+    std::map<std::string, std::any> pf;
+    pf["align_ema"] = 0.7f;
+    pf["falloff_boost"] = 2.5f;
+    a.configure(pf);
+    DEBUG_EXPECT_TRUE(std::fabs(a.align_ema() - 0.7f) < 1e-6f);
+    DEBUG_EXPECT_TRUE(std::fabs(a.falloff_boost() - 2.5f) < 1e-6f);
+
+    // 非法值拒收保**内建默认**（不是保旧值）
+    std::map<std::string, std::any> pn1;
+    pn1["align_ema"] = -0.1;   // <0 非法（负键破坏排序语义）
+    a.configure(pn1);
+    DEBUG_EXPECT_TRUE(std::fabs(a.align_ema() - 0.9f) < 1e-6f);      // 回 0.9
+
+    std::map<std::string, std::any> pn2;
+    pn2["align_ema"] = 1.0;    // >=1 非法（λ=1 记忆永不吸收新 align → 锁死平局）
+    a.configure(pn2);
+    DEBUG_EXPECT_TRUE(std::fabs(a.align_ema() - 0.9f) < 1e-6f);      // 回 0.9
+
+    std::map<std::string, std::any> pn3;
+    pn3["falloff_boost"] = 0.5;  // <1 非法（负权重反转压制方向）
+    a.configure(pn3);
+    DEBUG_EXPECT_TRUE(std::fabs(a.falloff_boost() - 5.0f) < 1e-6f);  // 回 5.0
+
+    // 合法边界：0/1 不得被拒收
+    std::map<std::string, std::any> p0;
+    p0["align_ema"] = 0.0;      // 0 合法 = 关闭滑窗（退化 R4 本轮 align 选样）
+    p0["falloff_boost"] = 1.0;  // 1 合法 = 完全关闭加权（w 恒 1）
+    a.configure(p0);
+    DEBUG_EXPECT_TRUE(std::fabs(a.align_ema() - 0.0f) < 1e-6f);      // 保持 0
+    DEBUG_EXPECT_TRUE(std::fabs(a.falloff_boost() - 1.0f) < 1e-6f);  // 保持 1
+}
+
+// R6-T2. 阶段B 选样键 EMA 滑窗稳定性（特性 A 核心）：
+//        单 GT、两候选锚、score 固定（logit ±0.5）、IoU/box 交替抖动使
+//        **本轮 align 排序逐轮翻转**——
+//          高轮（轮1/3）：a0 IoU=0.9 vs a1 IoU=0.3 ⇒ 本轮 align a0 大胜
+//          翻转轮（轮2/4）：a0 IoU=0.4 vs a1 IoU=0.45 ⇒ 本轮 align a1 微胜
+//        top_boost_negmax=1.01 ⇒ 首轮即阶段B（状态机门恒开）。
+//        λ=0.9（默认）：首帧 q_align 全 0 ⇒ 轮1 与本轮单调等价选 a0；
+//          轮2 起 d = 0.9×(0.1·Δ_high) + 0.1·δ_small ≈ +0.0375 > 0
+//          （历史主导，微小翻轮被压住）⇒ 轮2/3/4 连续选 a0 —— 从第二轮起断言。
+//        λ=0 对照（0 合法 = 关闭滑窗）：选样键 = 本轮 align ⇒ 轮1 a0、轮2 a1、
+//          轮3 a0、轮4 a1 —— 逐轮翻转（无滑窗的 R4 旧行为）。
+DEBUG_TEST_F(assigner_fixture, cqglw_align_ema_window_stabilizes_selection) {
+    // GT 0.2×0.2=0.04；框居中 GT（pred ⊂ GT ⇒ IoU = side²/0.04）；anchor 中心另给
+    const float s90 = std::sqrt(0.036f);   // → IoU 0.90
+    const float s30 = std::sqrt(0.012f);   // → IoU 0.30
+    const float s40 = std::sqrt(0.016f);   // → IoU 0.40
+    const float s45 = std::sqrt(0.018f);   // → IoU 0.45
+    auto box_of = [](float side) {
+        const float h = side * 0.5f;
+        return std::array<float, 4>{0.5f - h, 0.5f - h, 0.5f + h, 0.5f + h};
+    };
+    std::vector<std::pair<float, float>> centers = {{0.47f, 0.47f}, {0.53f, 0.53f}};  // 均 ∈ GT
+    std::vector<std::vector<float>> scores = {{0.5f}, {-0.5f}};   // 固定 conf ≈ 0.622 / 0.378
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+    const std::vector<std::array<float, 4>> boxes_hi  = {box_of(s90), box_of(s30)};  // 高轮
+    const std::vector<std::array<float, 4>> boxes_rot = {box_of(s40), box_of(s45)};  // 翻转轮
+
+    // 各跑 4 轮（奇数轮高、偶数轮翻转），收集每轮当选 anchor
+    auto run = [&](CqglwTaaAssigner& asg, std::vector<int>& winners) {
+        for (int r = 1; r <= 4; ++r) {
+            const auto& bb = (r % 2 == 1) ? boxes_hi : boxes_rot;
+            auto rr = asg.assign(centers, bb, scores, gts);
+            DEBUG_EXPECT_TRUE(rr.ok());
+            const auto& res = rr.value();
+            DEBUG_EXPECT_EQ(res.num_pos, 1);   // topk=1 ⇒ 每轮恰一个正样本
+            int win = -1;
+            for (size_t i = 0; i < res.target_classes.size(); ++i) {
+                if (res.target_classes[i] >= 0) win = static_cast<int>(i);
+            }
+            DEBUG_EXPECT_TRUE(win >= 0);
+            winners.push_back(win);
+        }
+    };
+
+    // λ=0.9 默认：滑窗稳定 —— 从第二轮起 a0 连续入选（不逐轮翻转）
+    CqglwTaaAssigner a_w;
+    std::map<std::string, std::any> pw;
+    pw["topk"] = 1;
+    pw["top_boost_negmax"] = 1.01;   // 首轮即阶段B
+    a_w.configure(pw);
+    std::vector<int> win_a;
+    run(a_w, win_a);
+    DEBUG_EXPECT_EQ(static_cast<int>(win_a.size()), 4);
+    DEBUG_EXPECT_EQ(win_a[0], 0);   // 轮1 首帧单调等价（双方一致，不作区分）
+    for (int r = 1; r < 4; ++r) {
+        DEBUG_EXPECT_EQ(win_a[r], 0);   // 轮2/3/4 连续 a0：本轮翻转被历史记忆压住
+    }
+
+    // λ=0 对照：关闭滑窗 ⇒ 选样随本轮 align 排序逐轮翻转
+    CqglwTaaAssigner a_0;
+    std::map<std::string, std::any> p0;
+    p0["topk"] = 1;
+    p0["top_boost_negmax"] = 1.01;
+    p0["align_ema"] = 0.0;   // 0 合法 = 关闭滑窗
+    a_0.configure(p0);
+    std::vector<int> win_b;
+    run(a_0, win_b);
+    DEBUG_EXPECT_EQ(static_cast<int>(win_b.size()), 4);
+    DEBUG_EXPECT_EQ(win_b[0], 0);   // 轮1 高轮 a0
+    DEBUG_EXPECT_EQ(win_b[1], 1);   // 轮2 翻转轮 a1（随本轮 = 无滑窗旧行为）
+    DEBUG_EXPECT_EQ(win_b[2], 0);   // 轮3 高轮 a0
+    DEBUG_EXPECT_EQ(win_b[3], 1);   // 轮4 翻转轮 a1（逐轮翻转）
+}
+
+// R6-T3. 负样本 q_ema 加权填充（C-soft）：
+//        掉出正样本集的高 q_ema 锚 w = 1+(k−1)·q（**更新前**的 q_ema——
+//        轮3 断言 4.0 = 1+4×0.75 而非更新后 0.375 对应的 2.5，时序判据）；
+//        从未正样本 q_ema=0 者 w=1 精确；正样本 w 不走该式；
+//        falloff_boost=1（合法=关闭）后负样本全 w=1。
+DEBUG_TEST_F(assigner_fixture, cqglw_neg_falloff_weights_by_q_ema) {
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["boost_ema"] = 0.5;   // β=0.5 → q_ema 两轮即分化（0 → 0.5 → 0.75）
+    a.configure(p);
+
+    // a0/a1 中心在 GT 内、框与 GT 全等（IoU=1）；a2 中心恒在 GT 外（从未正样本）
+    std::vector<std::pair<float, float>> centers = {
+        {0.45f, 0.45f}, {0.55f, 0.55f}, {0.1f, 0.1f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.4f, 0.4f, 0.6f, 0.6f},
+        {0.4f, 0.4f, 0.6f, 0.6f},
+        {0.05f, 0.05f, 0.15f, 0.15f},
+    };
+    std::vector<std::vector<float>> scores = {{5.0f}, {5.0f}, {5.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+
+    // 轮1-2：a0/a1 双正建记忆（q: 0 → 0.5 → 0.75）；a2 恒负 q 恒 0
+    for (int k = 0; k < 2; ++k) {
+        auto r = a.assign(centers, boxes, scores, gts);
+        DEBUG_EXPECT_TRUE(r.ok());
+        DEBUG_EXPECT_EQ(r.value().num_pos, 2);
+    }
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(1), 0.75f, 1e-5f);   // 记忆已分化
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(2), 0.0f, 1e-6f);    // 从未正样本恒 0
+
+    // 轮3：a1 中心移出 GT → 掉出正样本集 → 负样本；
+    // w 用**更新前** q_ema=0.75 ⇒ w = 1 + (5−1)×0.75 = 4.0（若用更新后的
+    // 0.375 会得 2.5 → 本断言红，锁死「先填后更新」时序）
+    std::vector<std::pair<float, float>> centers_out = centers;
+    centers_out[1] = {0.1f, 0.1f};
+    auto r3 = a.assign(centers_out, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r3.ok());
+    DEBUG_EXPECT_EQ(r3.value().target_classes[1], -1);                 // 掉出者 = 负样本
+    DEBUG_EXPECT_FLOAT_EQ(r3.value().target_weights[1], 4.0f, 1e-5f);  // 1+4×0.75
+    // 从未正样本 q_ema=0 → w = 1 精确
+    DEBUG_EXPECT_EQ(r3.value().target_classes[2], -1);
+    DEBUG_EXPECT_FLOAT_EQ(r3.value().target_weights[2], 1.0f, 0.0f);
+    // 正样本 w 不走负样本公式（本场景 w_geo=1、align 比=1 ⇒ w ≤ 1）
+    DEBUG_EXPECT_EQ(r3.value().target_classes[0], 0);
+    DEBUG_EXPECT_TRUE(r3.value().target_weights[0] <= 1.0f + 1e-6f);
+
+    // 轮4：轮3 末 q_ema 按 β 衰减为 0.375 ⇒ 本轮更新前 w = 1+4×0.375 = 2.5（衰减链）
+    auto r4 = a.assign(centers_out, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r4.ok());
+    DEBUG_EXPECT_FLOAT_EQ(r4.value().target_weights[1], 2.5f, 1e-5f);
+
+    // falloff_boost=1（合法 = 完全关闭）→ 负样本全 w=1（q_ema 记忆仍在但不参与）
+    std::map<std::string, std::any> p1;
+    p1["falloff_boost"] = 1.0;
+    a.configure(p1);
+    auto r5 = a.assign(centers_out, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r5.ok());
+    for (size_t i = 0; i < r5.value().target_classes.size(); ++i) {
+        if (r5.value().target_classes[i] < 0) {
+            DEBUG_EXPECT_FLOAT_EQ(r5.value().target_weights[i], 1.0f, 0.0f);
+        }
+    }
+}
+
+// ==============================================================================
 // main 入口
 // ==============================================================================
 

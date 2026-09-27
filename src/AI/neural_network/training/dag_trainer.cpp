@@ -268,6 +268,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         if (cfg.boost_ema) p["boost_ema"] = *cfg.boost_ema;
         if (cfg.soft_gamma) p["soft_gamma"] = *cfg.soft_gamma;   // 阶段A soft 质量分层幂次 γ（可选注入）
         if (cfg.soft_floor) p["soft_floor"] = *cfg.soft_floor;   // 阶段A soft 线性下限（可选注入）
+        if (cfg.align_ema) p["align_ema"] = *cfg.align_ema;           // 阶段B 选样键滑窗惯性 λ（可选注入）
+        if (cfg.falloff_boost) p["falloff_boost"] = *cfg.falloff_boost; // 负样本 q_ema 加权系数 k（可选注入）
         // cfg.assigner_params 最后覆盖 ⇒ 显式参数优先于上述可选字段
         for (const auto& kv : cfg.assigner_params) p[kv.first] = kv.second;
         // 注：Yolov8Loss::setup 对 assigner_type/白名单键均为累积语义（缺键保留旧值），

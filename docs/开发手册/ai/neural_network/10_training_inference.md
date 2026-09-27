@@ -152,12 +152,15 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 | `warmup_lr` | float | 0.001 | Warmup 起始学习率 |
 | `final_lr` | float | 0.0001 | 余弦退火最终学习率 |
 | `assigner` | `optional<string>` | 空 | 目标分配器类型；空=不覆盖（网络/loss 内建缺省为 `cqglw_taa`，2026-09-26 新默认；旧默认 `task_aligned` 仍可显式指定） |
-| `assigner_params` | `optional`（map） | 空 | 分配器参数整表覆盖（白名单 10 键：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma`；空=不注入） |
+| `assigner_params` | `optional`（map） | 空 | 分配器参数整表覆盖（白名单 13 键：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost`；空=不注入） |
 | `top_boost_negmax` | `optional<float>` | 空 | cqglw 阶段A→阶段B 的 negMax EMA 门控阈值（显式覆盖；空=不注入，用模块内建默认 0.5） |
 | `top_boost_ema` | `optional<float>` | 空 | negMax EMA 惯性系数 α（显式覆盖；空=不注入，默认 0.9） |
 | `top_boost_gtmin` | `optional<float>` | 空 | q_ema 顶升阈值（`soft_B=min(1, q_ema/gtmin)`；空=不注入） |
 | `boost_ema` | `optional<float>` | 空 | 非正样本 q 记忆的 β 衰减系数（空=不注入） |
 | `soft_gamma` | `optional<float>` | 空 | 阶段A 质量分层指数（`soft=pow(iou/iou_best, soft_gamma)×iou_best`，模块内建默认 6.0；空=不注入） |
+| `soft_floor` | `optional<float>` | 空 | 阶段A soft 线性下限系数（R5 方案甲，`soft=max(幂律, soft_floor×iou)`，模块内建默认 0.5，[0,1] 合法、0=关闭逐位退化 R4、<0/>1 拒收；空=不注入） |
+| `align_ema` | `optional<float>` | 空 | 阶段B 选样键滑窗惯性 λ（R6，模块内建默认 0.9，[0,1) 合法、0=关闭；空=不注入） |
+| `falloff_boost` | `optional<float>` | 空 | 负样本 q_ema 加权系数 k（R6，`w_neg=1+(k−1)×q_ema`，模块内建默认 5.0，≥1 合法、1=关闭；空=不注入） |
 
 > 旧 `bool top_boost` 字段（2026-09-24）**已删**，门控语义由 cqglw_taa 承接、键名沿用 `top_boost_negmax/ema/gtmin`。**优先级链**：`cfg.assigner_params` > TrainConfig 显式（optional 非空）> 网络 JSON `loss.params` > 模块内建默认；`assigner_type` 与白名单键跨 setup **累积**（缺键保留旧值）。
 
@@ -273,12 +276,13 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 
 **CQGLW_TAA 两阶段分配器（`cqglw_taa`，2026-09-26 新默认）**（`training/cqglw_taa_assigner.{h,cpp}`，注册于 builtin_registry）：
 
-- **阶段A（negMax EMA ≥ 阈值时）**：按 GT 类置信度选 Top-K（废框进得来，防「选不出来」）+ CIoU 中心距几何门控权重 `w_geo = clamp(1 − ρ²/gt_diag², 0, 1)`——分母为 **GT 自身对角线**、**stop-gradient**；ρ² 走 `core::ciou_center_dist2`（`include/AI/neural_network/core/ciou_geometry.h`），与 `ciou_forward`/`ciou_grad` 单一事实源。阶段A 正类 soft 为**质量分层** `soft = pow(iou/iou_best, soft_gamma) × iou_best`（`soft_gamma` 默认 6.0，压低 conf 最佳但 IoU 次优锚的 t、加速 negMax 塌陷；R5 方案甲将加 `soft_floor` 线性下限防可见锚破检测线，**尚未实施**）。
+- **阶段A（negMax EMA ≥ 阈值时）**：按 GT 类置信度选 Top-K（废框进得来，防「选不出来」）+ CIoU 中心距几何门控权重 `w_geo = clamp(1 − ρ²/gt_diag², 0, 1)`——分母为 **GT 自身对角线**、**stop-gradient**；ρ² 走 `core::ciou_center_dist2`（`include/AI/neural_network/core/ciou_geometry.h`），与 `ciou_forward`/`ciou_grad` 单一事实源。阶段A 正类 soft 为**质量分层 + 线性下限（R5 方案甲，2026-09-28 已实施）**：`soft = max(pow(iou/iou_best, soft_gamma) × iou_best, soft_floor × iou)`——`soft_gamma` 默认 6.0 压低 conf 最佳但 IoU 次优锚的 t、加速 negMax 塌陷；`soft_floor` 默认 0.5 抬住「conf 最佳锚」（val 可见框来源）的 t 下限防 100 轮破检测线，废锚仍被幂律压住（`soft_floor`=0 关闭逐位退化 R4；两支主导权交叉点 `r = floor^(1/(γ-1)) ≈ 0.8706`）。
 - **阶段切换**：negMax 的 EMA（一步滞后、初值 1.0 = 门关、`top_boost_ema` 惯性系数）低于 `top_boost_negmax`（默认 0.5）后进入阶段B。
-- **阶段B**：按 `align = score^α × IoU^β` 选样 + 对齐度损失加权 + per-anchor **q_ema 持续质量记忆**顶升 `soft_B = min(1, q_ema/gtmin)`——**先算 soft 后更新记忆**、非正样本按 β 衰减（`boost_ema`，防顶废框/顶框飘逸）。
+- **阶段B**：选样键为 align 的 **EMA 滑窗 `q_align`（R6，`align_ema` λ 默认 0.9）**——align 算完后/选样前更新：候选 `q_align = λ·old + (1−λ)·本轮 align`、非候选按 λ 衰减，两阶段都积累、空 GT 路径同款；选样用 `align = score^α × IoU^β` 的滑窗值 + 对齐度损失加权（w/soft 仍用本轮 align 不变）+ per-anchor **q_ema 持续质量记忆**顶升 `soft_B = min(1, q_ema/gtmin)`——**先算 soft 后更新记忆**、非正样本按 β 衰减（`boost_ema`，防顶废框/顶框飘逸）。
 - **贪心兜底**：`num_pos==0` 时 soft=w=1（`greedy_fallback`）。
 - **w 消费**：阶段A `w = w_geo`、阶段B `w = 1`，经 `AssignerResult.target_weights` 传递，loss 侧 `t=soft×w`、box/DFL×w、分母 `num_pos→Σw` 钩子通用复用（`task_aligned` 恒不填 ⇒ w≡1 逐位官方）。
-- **观测日志**（全 `_log` 落盘）：首次切换、顶升、阶段A 废框普查整百心跳、阶段B 心跳。
+- **负样本 q_ema 加权（R6 · C-soft，`falloff_boost` k 默认 5.0）**：非正样本 `target_weights = 1 + (k−1) × q_ema`（q_ema **更新前**取值、空 GT 不填；k=1 关闭 w 恒 1）；loss 两路径（`compute_loss_impl`/`with_grad`）负样本值 ×w 且 **with_grad 梯度 ×w**；**`÷na` 全局分母与正样本链不动**——这是**局部**负样本权重，区别于历史「全局改 na 灭框」实验（那条已回退）。
+- **观测日志**（全 `_log` 落盘）：首次切换、顶升（含 `cx/cy/iou` 位置与当前 IoU）、阶段A 废框普查整百心跳（含 `ema/neg/thr` 诊断字段）、阶段B 心跳。
 
 > **历史注记（top_boost，2026-09-24 → 2026-09-26）**：旧 `bool top_boost`「最佳锚点开顶」状态机（negMax EMA 门开后把每 GT 最佳 anchor 正类 target 提为 1.0）**已并入 cqglw_taa**——门 = EMA 降阈（`top_boost_negmax`/`top_boost_ema`）、顶升 = `q_ema ≥ gtmin`（`top_boost_gtmin`），键名沿用为白名单键；loss 侧状态机与 `TrainConfig` 的 `bool top_boost` 字段已删。
 
@@ -327,7 +331,7 @@ public:
 | `alpha` | 0.5 | 分类分数指数 |
 | `beta` | 6.0 | IoU 指数 |
 
-> `min_iou` / `center_weight` / `center_sigma` / `center_weight_min` 四键已随 2026-09-26 还原移除；分配器白名单现为 **10 键**（`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma`，属 `cqglw_taa` 配置面），详见上文 TrainConfig 表与「CQGLW_TAA 两阶段分配器」小节。
+> `min_iou` / `center_weight` / `center_sigma` / `center_weight_min` 四键已随 2026-09-26 还原移除；分配器白名单现为 **13 键**（`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost`，属 `cqglw_taa` 配置面），详见上文 TrainConfig 表与「CQGLW_TAA 两阶段分配器」小节。
 
 
 

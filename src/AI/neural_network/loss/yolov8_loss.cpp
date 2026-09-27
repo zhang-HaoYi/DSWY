@@ -113,6 +113,7 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
     const char* assigner_keys[] = {"topk", "alpha", "beta", "eps",
                                    "top_boost_negmax", "top_boost_ema", "top_boost_gtmin",
                                    "boost_ema", "soft_gamma", "soft_floor",
+                                   "align_ema", "falloff_boost",
                                    "greedy_fallback"};
     for (const char* kv : assigner_keys) {
         auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
@@ -563,10 +564,14 @@ float Yolov8Loss::compute_loss_impl(
             // 负样本：BCE(target=0)，默认参与（对齐 ultralytics v8DetectionLoss ——
             // 分类损失在全部 anchor 上计算，只有 box/DFL 限定在正样本上）
             if (cls_loss_on_negatives_) {
+                // R6 特性 C-soft：负样本逐项 ×w（cqglw 填 1+(k−1)q_ema，task_aligned
+                // 未填充 resize 全 1 → ×1 逐位不变）。全局 ÷na 分母不动；
+                // 诊断（last_neg_max_p_/last_num_neg_high_）仍按原始 p，语义是分数不是 loss 权重。
+                const float w_neg = res.target_weights[ai];
                 for (int c = 0; c < num_classes_; ++c) {
                     float p = sigmoid(cls_scores[ai][c]);
                     p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
-                    cls_loss += -std::log(1-p);
+                    cls_loss += w_neg * (-std::log(1-p));
                     if (p > last_neg_max_p_) last_neg_max_p_ = p;
                     if (p >= 0.5f) ++last_num_neg_high_;
                 }
@@ -839,11 +844,16 @@ float Yolov8Loss::compute_loss_impl_with_grad(
         } else {
             // 负样本：BCE(target=0)，默认参与（对齐 ultralytics v8DetectionLoss）
             if (cls_loss_on_negatives_) {
+                // R6 特性 C-soft：负样本 loss 值与解析梯度**同步** ×w——
+                // 只改 loss 值不改梯度 = 训练侧无效，两处必须一起乘。
+                // w（cqglw 填 1+(k−1)q_ema，task_aligned 未填充 resize 全 1 → 逐位不变）。
+                // 诊断（last_neg_max_p_/last_num_neg_high_）仍按原始 p 计。
+                const float w_neg = res.target_weights[ai];
                 for (int c = 0; c < num_classes_; ++c) {
                     float p = sigmoid(cls_scores[ai][c]);
                     p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
-                    cls_loss += -std::log(1-p);
-                    float d_cls = p / cls_denom;
+                    cls_loss += w_neg * (-std::log(1-p));
+                    float d_cls = w_neg * p / cls_denom;   // 负样本 BCE 对 logit 的解析梯度 ×w
                     size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                     if (idx < pred_size)
                         grad_out[idx] += cls_weight_ * d_cls;

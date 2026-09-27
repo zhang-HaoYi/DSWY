@@ -4,7 +4,8 @@
 // 0. assign() 开头更新 negMax 的 EMA（用上一次的 last_neg_max_）→ phase_b 判定
 // 1. 候选：anchor 网格中心 ∈ GT 且 IoU>0；对齐官方 select_candidates_in_gts
 //    per-GT 记 best_align_gt（仅候选参与统计）
-// 2. 选择：阶段A 按 score 降序、阶段B 按 align 降序，每 GT 取 topk（已分配跳过）
+// 2. 选择：阶段A 按 score 降序、阶段B 按 q_align 滑窗对齐记忆降序（R6 特性 A——
+//    q_align 在 align 算完后、选样前先更新（λ=align_ema 默认 0.9），选样键由历史主导），每 GT 取 topk（已分配跳过）
 // 3. soft 与权重：
 //    阶段A soft = max((iou_i/iou_best_gt)^γ × iou_best_gt, floor × iou_i)
 //    （相对质量分层 + 线性下限——压正样本总质量回落旧版量级、同时抬住可见锚不跌破
@@ -14,6 +15,7 @@
 //    w_geo = GT 对角线归一 clamp(1 − ρ²/gt_diag², 0, 1)（stop-gradient，反向当常量）
 // 4. 贪心兜底：num_pos==0 且有 GT 且开关开 → 每 GT 取 IoU 最大未占用 anchor
 // 5. assign() 结尾：last_neg_max_ = 负样本 max_c sigmoid(logit)（无负样本 = 0）；
+//    负样本 w = 1+(k−1)·q_ema 先填（R6 特性 C-soft，用更新前的 q_ema），随后
 //    q_ema_ 按 β 更新（正样本 += 本轮 iou、非正样本纯衰减——在 soft 计算之后）
 
 #include "AI/neural_network/training/cqglw_taa_assigner.h"
@@ -29,8 +31,8 @@ namespace AI::neural_network::training {
 // ─── configure：从参数 map 读取配置 ───
 //
 // 【可调常量审计（配置驱动完备性，逐项结论）】
-// 用户可调数值（下列 11 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
-//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor
+// 用户可调数值（下列 13 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
+//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / falloff_boost
 // 源码内其余字面量逐一判定为**不开放**（理由如下，勿改）：
 //   • geo_weight 的 gt_diag² ≤ eps_ 退化判断 —— 复用可配置成员 eps_（非字面量）✓
 //   • 阶段A soft 基准门 `!(best_gt > 0.0f)`（assign 内）—— 数学护栏·不开放：
@@ -91,6 +93,16 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     // 反客为主压垮分层；<0 产生负 soft 破坏 t∈[0,1] 界。**0 合法**（= 关闭下限，
     // 逐位退化 R4 纯幂律），不得拒收；非法值拒收保默认 0.5。
     if (soft_floor_ < 0.0f || soft_floor_ > 1.0f) soft_floor_ = 0.5f;
+    read_float("align_ema", align_ema_);     // 阶段B 选样键滑窗惯性 λ（默认 0.9）
+    // λ 值域：**0 合法** = 关闭滑窗（选样键退化为本轮 align，即 R4 旧行为）；
+    // λ>=1 非法（λ=1 记忆永不吸收新 align → 锁死为陈旧常量 → 平局；
+    // >1 发散放大破坏记忆有界性）；<0 产生负键破坏排序语义。非法值拒收保默认 0.9。
+    if (align_ema_ < 0.0f || align_ema_ >= 1.0f) align_ema_ = 0.9f;
+    read_float("falloff_boost", falloff_boost_);   // 负样本 q_ema 加权系数 k（默认 5.0）
+    // k 值域：**k=1 合法** = 完全关闭（w_neg 恒 1，逐位退化旧行为）；
+    // k<1 非法（<0 产生负权重反转压制方向、0<k<1 使高 q_ema 锚被减压语义颠倒）。
+    // 非法值拒收保默认 5.0。
+    if (falloff_boost_ < 1.0f) falloff_boost_ = 5.0f;
     read_bool("greedy_fallback", greedy_fallback_);
 }
 
@@ -192,7 +204,8 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     result.target_classes.assign(num_pred, -1);
     result.target_boxes.assign(num_pred, Target{-1, 0, 0, 0, 0});
     result.target_scores.assign(num_pred, 0.0f);
-    // 权重数组从一开始就全 1.0：负样本恒 1（loss 只对正样本读 w，填 1 仅为数组完整）
+    // 权重数组从一开始就全 1.0：正样本在第 3 步按阶段公式覆盖；负样本先保持 1，
+    // 第 6b 步（q_ema 更新前）按 C-soft 公式 1+(k−1)q_ema 覆盖；空 GT 提前返回则恒 1
     result.target_weights.assign(num_pred, 1.0f);
 
     // 计算「未分配（负）anchor 的 max_c sigmoid(logit)」并写回状态机结尾
@@ -222,6 +235,12 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
             q_ema_.assign(num_pred, 0.0f);
         } else {
             for (float& q : q_ema_) q *= boost_ema_;
+        }
+        // 对齐记忆 q_align 同款处理（R6 特性 A）：size 不符整列重挂 0，否则按 λ 衰减
+        if (q_align_.size() != num_pred) {
+            q_align_.assign(num_pred, 0.0f);
+        } else {
+            for (float& q : q_align_) q *= align_ema_;
         }
         return mylib::result<AssignerResult>::success(std::move(result));
     }
@@ -274,15 +293,38 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         }
     }
 
+    // ── 1b. 对齐记忆 q_align 更新（R6 特性 A：选样键滑窗；align 算完后、选样循环前）──
+    // 两阶段都更新（阶段A 门关期先积累历史，开门瞬间选样键即有记忆可用）。
+    // 候选（任一 j 为真 = 本轮有定义 align 的）：λ·旧 + (1−λ)·本轮代表 align
+    //   （代表 align = 该 anchor 对各候选 GT 的 align 最大者——align 恒 >0，
+    //    即 j 循环中 align[i][j]>0 的最大者，该 anchor 本轮的代表值）；
+    // 非候选：λ·旧（纯衰减，与 q_ema 非正样本同款）。
+    // 尺寸挂载：首帧全 0 → 更新后候选 key=(1−λ)·align 与本轮 align 单调等价
+    // （无平局）；size!=num_pred（图尺寸/anchor 数变化）整列重挂全 0。
+    if (q_align_.size() != num_pred) q_align_.assign(num_pred, 0.0f);
+    for (size_t i = 0; i < num_pred; ++i) {
+        bool any_cand = false;
+        float rep_align = 0.0f;   // 本轮代表 align（对各候选 GT 的最大者）
+        for (size_t j = 0; j < num_gt; ++j) {
+            if (!is_cand[i][j]) continue;
+            any_cand = true;
+            if (align[i][j] > rep_align) rep_align = align[i][j];
+        }
+        if (any_cand) q_align_[i] = align_ema_ * q_align_[i] + (1.0f - align_ema_) * rep_align;
+        else          q_align_[i] = align_ema_ * q_align_[i];
+    }
+
     // ── 2. 每 GT 按选择键降序取 topk（已分配跳过；不加 tiebreak）──
-    // 阶段A 键 = score（GT 类置信度）；阶段B 键 = align（对齐得分）
+    // 阶段A 键 = score（GT 类置信度，不变）；阶段B 键 = q_align_[i]（对齐记忆滑窗
+    // ——先更新后选样，λ=0.9 时本轮信号占 1−λ=10%、历史占 90%，排序由历史主导）。
+    // w/soft 消费仍用本轮 align（下方第 3 步），只有选样键换。
     std::vector<char> is_pos(num_pred, 0);
     for (size_t j = 0; j < num_gt; ++j) {
         std::vector<std::pair<float, size_t>> cand;
         cand.reserve(num_pred);
         for (size_t i = 0; i < num_pred; ++i) {
             if (!is_cand[i][j]) continue;
-            cand.emplace_back(phase_b ? align[i][j] : score[i][j], i);
+            cand.emplace_back(phase_b ? q_align_[i] : score[i][j], i);
         }
         std::sort(cand.begin(), cand.end(),
                   [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -522,6 +564,23 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
 
     // ── 6. 状态机结尾：负样本最高 sigmoid（无负样本 = 0.0）──
     update_neg_max(is_pos);
+
+    // ── 6b. 负样本权重填充（R6 特性 C-soft：q_ema 加权负样本）──
+    // 必须在第 7 步 q_ema 更新**之前**（用更新前、截至上一轮的持续质量，
+    // 与阶段B soft「先旧后新」同款时序）。w_neg = 1 + (k−1)·q_ema：
+    //   刚掉出的高 q_ema 锚 w≈k 全速压 → 随 q_ema 衰减 w 自动退到 1；
+    //   废框 q_ema≈0 → w=1；q_ema 未挂载 → q_ema_i 视 0 → 全 1 零行为变化。
+    // 正样本 w（第 3 步已写 w_geo/阶段B 加权）一字不动；贪心兜底补入者 w=1 不动。
+    // ── 空 GT 提前返回路径**不填**（保持全 1 初始化值，行为最小化）。
+    // 全局 ÷na 分母、cls_loss_on_negatives_ 不在本文件，绝不动。
+    {
+        const bool q_valid = (q_ema_.size() == num_pred);   // 未挂载 → 全 1
+        for (size_t i = 0; i < num_pred; ++i) {
+            if (is_pos[i]) continue;   // 正样本 w 不动
+            const float q = q_valid ? q_ema_[i] : 0.0f;
+            result.target_weights[i] = 1.0f + (falloff_boost_ - 1.0f) * q;
+        }
+    }
 
     // ── 7. 持续质量记忆 q_ema 更新（必须在 soft 计算之后：soft 用截至上一轮的
     //    记忆反映「持续质量」，本轮 IoU 到此才进记忆供下轮用）──
