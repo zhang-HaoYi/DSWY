@@ -451,7 +451,9 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_soft_relative_tiering) {
 
     CqglwTaaAssigner a;
     std::map<std::string, std::any> p;
-    p["topk"] = 2;   // 两候选均入选（默认 soft_gamma=6.0 不传）
+    p["topk"] = 2;          // 两候选均入选（默认 soft_gamma=6.0 不传）
+    p["soft_floor"] = 0.0;  // 本用例验证 R4 纯幂律分层：显式关线性下限（0 合法=关闭
+                            // 语义；floor=0.5 默认下 0.6 锚会被抬到 0.30 破坏分层断言）
     a.configure(p);
     auto r = a.assign(centers, boxes, scores, gts);
     DEBUG_EXPECT_TRUE(r.ok());
@@ -502,6 +504,127 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_soft_gamma_configure) {
     const float expect_lo_g2 = std::pow(0.6f / 0.95f, 2.0f) * 0.95f;
     DEBUG_EXPECT_TRUE(std::fabs(expect_lo_g2 - 0.3789f) < 1e-3f);
     DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[1] - expect_lo_g2) < 1e-4f);
+}
+
+// 2f. R5 soft_floor 默认值：新构造实例访问器 == 0.5
+DEBUG_TEST_F(assigner_fixture, cqglw_soft_floor_default) {
+    CqglwTaaAssigner a;
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_floor() - 0.5f) < 1e-6f);   // R5 默认 0.5
+}
+
+// 2g. R5 soft_floor configure 生效：double 0.3（JSON number 同型）/ float 0.7（代码路径）
+DEBUG_TEST_F(assigner_fixture, cqglw_soft_floor_configure) {
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["soft_floor"] = 0.3;    // double 路径
+    a.configure(p);
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_floor() - 0.3f) < 1e-6f);
+
+    std::map<std::string, std::any> p2;
+    p2["soft_floor"] = 0.7f;  // float 路径
+    a.configure(p2);
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_floor() - 0.7f) < 1e-6f);
+}
+
+// 2h. R5 soft_floor 值域防护：<0 与 >1 非法拒收保默认 0.5；
+//     **0 合法**（= 关闭下限，逐位退化 R4），不得拒收。
+DEBUG_TEST_F(assigner_fixture, cqglw_soft_floor_invalid_guard) {
+    CqglwTaaAssigner a;
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_floor() - 0.5f) < 1e-6f);   // 默认 0.5
+
+    std::map<std::string, std::any> p;
+    p["soft_floor"] = -0.1;   // double 路径：负值非法（破坏 t∈[0,1] 界）
+    a.configure(p);
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_floor() - 0.5f) < 1e-6f);   // 拒收保默认 0.5
+
+    std::map<std::string, std::any> p2;
+    p2["soft_floor"] = 1.5f;  // float 路径：>1 非法（下限反客为主压垮分层）
+    a.configure(p2);
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_floor() - 0.5f) < 1e-6f);   // 拒收保默认 0.5
+
+    std::map<std::string, std::any> p0;
+    p0["soft_floor"] = 0.0;   // double 路径：0 = 关闭下限，**合法**值
+    a.configure(p0);
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_floor() - 0.0f) < 1e-6f);   // 保持 0（不得拒收回 0.5）
+}
+
+// 2i. R5 核心：阶段A soft 双分支 max(幂律, floor×iou) 手算断言。
+//     三候选（GT 0.2×0.2=0.04，pred 均居中于 GT ⇒ pred ⊂ GT ⇒ IoU = pred面积/0.04）：
+//       锚0 iou=0.95（best，logit 2.0 先选）→ max((1)^6×0.95, 0.5×0.95) = 0.95
+//       锚1 iou=0.80 → 幂律 (0.8/0.95)^6×0.95 = 0.338783（双精度独立复核
+//                     0.3387832231…）、下限 0.5×0.8 = 0.40 → 取大 = 0.40【floor 分支】
+//       锚2 iou=0.90 → 幂律 (0.9/0.95)^6×0.95 = 0.686811（双精度独立复核
+//                     0.6868106646…）、下限 0.5×0.9 = 0.45 → 取大 = 0.686811【幂律分支】
+//     退化判据（用例级，验收判据）：纯幂律实现 → 锚1 读 0.338783 偏离 0.40 必红；
+//     纯 floor 实现 → 锚2 读 0.45 偏离 0.686811 必红；max 误写 min 双红。
+DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_soft_floor_dual_branch) {
+    // GT 0.2×0.2 = 0.04；三 pred 均居中于 (0.5,0.5) ⇒ IoU = side²/0.04：
+    const float side_95 = std::sqrt(0.038f);   // → IoU 0.95（best）
+    const float side_80 = std::sqrt(0.032f);   // → IoU 0.80（floor 分支锚）
+    const float side_90 = std::sqrt(0.036f);   // → IoU 0.90（幂律分支锚）
+    std::vector<std::pair<float, float>> centers = {
+        {0.47f, 0.47f}, {0.53f, 0.53f}, {0.45f, 0.55f}};   // 均在 GT 内 = 候选
+    std::vector<std::array<float, 4>> boxes = {
+        {0.5f - side_95 * 0.5f, 0.5f - side_95 * 0.5f,
+         0.5f + side_95 * 0.5f, 0.5f + side_95 * 0.5f},
+        {0.5f - side_80 * 0.5f, 0.5f - side_80 * 0.5f,
+         0.5f + side_80 * 0.5f, 0.5f + side_80 * 0.5f},
+        {0.5f - side_90 * 0.5f, 0.5f - side_90 * 0.5f,
+         0.5f + side_90 * 0.5f, 0.5f + side_90 * 0.5f},
+    };
+    std::vector<std::vector<float>> scores = {{2.0f}, {0.0f}, {1.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["topk"] = 3;   // 三候选全入选（soft_gamma=6.0、soft_floor=0.5 走默认不传）
+    a.configure(p);
+    auto r = a.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& res = r.value();
+    DEBUG_EXPECT_EQ(res.num_pos, 3);
+    DEBUG_EXPECT_EQ(res.target_classes[0], 0);
+    // best 锚：max(幂律 0.95, 下限 0.475) = 0.95（ratio=1 幂律恒占优，性质保留）
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[0] - 0.95f) < 1e-5f);
+    // floor 分支：0.40 = 0.5×0.8（纯常量）；纯幂律实现读 0.338783 → 本断言红
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[1] - 0.40f) < 1e-5f);
+    // 幂律分支：0.686811（独立复核手算值）；纯 floor 实现读 0.45 → 本断言红
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[2] - 0.686811f) < 1e-5f);
+}
+
+// 2j. R5 floor=0 关闭语义：同场景 soft 逐位退化 R4 纯幂律（独立常量断言）；
+//     锚1 期望 0.338783 = pow(0.8/0.95,6)×0.95（若 floor 未关闭仍 0.5 → 读 0.40 必红），
+//     锚2 期望 0.686811 = pow(0.9/0.95,6)×0.95。
+DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_soft_floor_zero_degrades_r4) {
+    const float side_95 = std::sqrt(0.038f);
+    const float side_80 = std::sqrt(0.032f);
+    const float side_90 = std::sqrt(0.036f);
+    std::vector<std::pair<float, float>> centers = {
+        {0.47f, 0.47f}, {0.53f, 0.53f}, {0.45f, 0.55f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.5f - side_95 * 0.5f, 0.5f - side_95 * 0.5f,
+         0.5f + side_95 * 0.5f, 0.5f + side_95 * 0.5f},
+        {0.5f - side_80 * 0.5f, 0.5f - side_80 * 0.5f,
+         0.5f + side_80 * 0.5f, 0.5f + side_80 * 0.5f},
+        {0.5f - side_90 * 0.5f, 0.5f - side_90 * 0.5f,
+         0.5f + side_90 * 0.5f, 0.5f + side_90 * 0.5f},
+    };
+    std::vector<std::vector<float>> scores = {{2.0f}, {0.0f}, {1.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["topk"] = 3;
+    p["soft_floor"] = 0.0;   // 0 合法 = 关闭下限
+    a.configure(p);
+    DEBUG_EXPECT_TRUE(std::fabs(a.soft_floor() - 0.0f) < 1e-6f);
+    auto r = a.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& res = r.value();
+    DEBUG_EXPECT_EQ(res.num_pos, 3);
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[0] - 0.95f) < 1e-5f);
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[1] - 0.338783f) < 1e-5f);   // R4 纯幂律常量
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[2] - 0.686811f) < 1e-5f);
 }
 
 // 2b. 阶段B 按对齐得分选（negmax_threshold=1.01 → ema=1.0 < 1.01 恒真，

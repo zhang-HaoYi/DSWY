@@ -6,8 +6,10 @@
 //    per-GT 记 best_align_gt（仅候选参与统计）
 // 2. 选择：阶段A 按 score 降序、阶段B 按 align 降序，每 GT 取 topk（已分配跳过）
 // 3. soft 与权重：
-//    阶段A soft = (iou_i/iou_best_gt)^γ × iou_best_gt（相对质量分层——压正样本总质量
-//    回落旧版量级，γ=soft_gamma 默认 6.0；兜底在其后 soft=1 不变），w = w_geo
+//    阶段A soft = max((iou_i/iou_best_gt)^γ × iou_best_gt, floor × iou_i)
+//    （相对质量分层 + 线性下限——压正样本总质量回落旧版量级、同时抬住可见锚不跌破
+//    检测线；γ=soft_gamma 默认 6.0、floor=soft_floor 默认 0.5（0=关闭下限退化 R4）；
+//    兜底在其后 soft=1 不变），w = w_geo
 //    阶段B soft = min(1, q_ema_i/gtmin)（per-anchor 持续质量 EMA），w = w_geo × align/best_align_gt
 //    w_geo = GT 对角线归一 clamp(1 − ρ²/gt_diag², 0, 1)（stop-gradient，反向当常量）
 // 4. 贪心兜底：num_pos==0 且有 GT 且开关开 → 每 GT 取 IoU 最大未占用 anchor
@@ -27,8 +29,8 @@ namespace AI::neural_network::training {
 // ─── configure：从参数 map 读取配置 ───
 //
 // 【可调常量审计（配置驱动完备性，逐项结论）】
-// 用户可调数值（下列 10 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
-//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma
+// 用户可调数值（下列 11 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
+//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor
 // 源码内其余字面量逐一判定为**不开放**（理由如下，勿改）：
 //   • geo_weight 的 gt_diag² ≤ eps_ 退化判断 —— 复用可配置成员 eps_（非字面量）✓
 //   • 阶段A soft 基准门 `!(best_gt > 0.0f)`（assign 内）—— 数学护栏·不开放：
@@ -84,6 +86,11 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     // γ≤0 破坏 soft∈(0,1] 界（负 γ 使 pow(ratio,γ)>1，分层反转为奖励劣质样本），
     // 非法值拒收保默认 6.0。
     if (soft_gamma_ <= 0.0f) soft_gamma_ = 6.0f;
+    read_float("soft_floor", soft_floor_);   // 阶段A soft 线性下限系数（默认 0.5）
+    // floor 超出 [0,1] 值域非法：>1 使下限项 floor×iou > iou ≥ 幂律项，线性下限
+    // 反客为主压垮分层；<0 产生负 soft 破坏 t∈[0,1] 界。**0 合法**（= 关闭下限，
+    // 逐位退化 R4 纯幂律），不得拒收；非法值拒收保默认 0.5。
+    if (soft_floor_ < 0.0f || soft_floor_ > 1.0f) soft_floor_ = 0.5f;
     read_bool("greedy_fallback", greedy_fallback_);
 }
 
@@ -319,8 +326,9 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         const float w_geo = geo_weight(pred_boxes[i], gt_targets[j]);   // CIoU 中心距门控
 
         if (!phase_b) {
-            // 阶段A：soft = (iou_i / iou_best_gt)^γ × iou_best_gt（**相对质量分层**，
-            // iou_best_gt = 该 GT 本轮已选正样本的 max IoU，γ = soft_gamma 默认 6.0）。
+            // 阶段A：soft = max((iou_i / iou_best_gt)^γ × iou_best_gt, floor × iou_i)
+            // （**相对质量分层 + 线性下限**，iou_best_gt = 该 GT 本轮已选正样本的
+            // max IoU，γ = soft_gamma 默认 6.0、floor = soft_floor 默认 0.5）。
             // 分层机理（R4 依据）：R3 的 soft=绝对 IoU 让单图 1 GT 过拟合下 13 个正
             // 样本心跳实测平均 t=0.879 —— 高质量正样本把共享特征整体抬升，废框 ÷na
             // 的负样本式 BCE 均衡点被顶住，废框塌陷从旧版 110 轮拖到 300+ 轮；
@@ -328,6 +336,12 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
             // 正样本总质量回落旧版量级 → 共享特征抬升回落 → 废框 ÷na 塌陷加速回
             // 旧版 110-150 量级。最佳锚 (ratio=1)^γ×best = 自己的 IoU（与 R3 单锚
             // 时同值，性质保留）；γ 可调（小 γ 分层趋缓、总质量升高）。
+            // 线性下限（R5 依据）：纯幂律把「conf 最佳锚」（iou 低于 per-GT iou-best）
+            // 的 t 一并压死——(0.8/0.95)^6×0.95×0.9(conf) ≈ 0.304 跌破检测线 0.25
+            // → 好框消失；floor×iou 把可见锚 t 下限抬到 0.5×iou×w 保框。交叉点
+            // r* = floor^(1/(γ-1))（r>r* 幂律项占优、r<r* 下限占优；floor=0.5、
+            // γ=6 → r*≈0.8706）；floor=0 关闭下限逐位退化 R4（0 合法，非法
+            // 值域 <0/>1 在 configure 拒收）。floor 不越门：门为假时 soft=0 整体维持。
             // 旧 conf 相对值（score 归一化到该 GT 候选最大置信度）与几何脱钩构成
             // 「置信度泵」已弃用——回归指纹：negMax 0.9→0.4 后回升 0.9 卡死、
             // negHi 4→22、全程无 A→B 切换日志。
@@ -339,7 +353,8 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
             // 此门仅防退化/NaN（候选 iou>0 ⇒ best 严格>0，!(best>0) 连 NaN 一起挡）。
             const float soft_a = !(best_gt > 0.0f)
                 ? 0.0f
-                : std::pow(iou_m[i][j] / best_gt, soft_gamma_) * best_gt;   // 退化基准 → soft=0
+                : std::max(std::pow(iou_m[i][j] / best_gt, soft_gamma_) * best_gt,
+                           soft_floor_ * iou_m[i][j]);   // 退化基准 → soft=0；否则 分层∨线性下限 取大
             result.target_scores[i] = soft_a;
             result.target_weights[i] = w_geo;
             // 废框普查累计（仅诊断；t = soft×w 消费式现场值）
@@ -372,7 +387,7 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     // ── 诊断插桩 ④：阶段B 顶升观察（仅日志；任一正样本 soft_B==1.0 即 q_ema≥gtmin 触发顶升）──
     // 判据用**新 per-anchor soft_B 公式**（读 q_ema_，与上方 soft 计算同源同记忆时刻）；
     // 首次出现顶升的阶段B assign 打一条 _log（D3 修复：_inf 不落盘）列出被顶 anchor 的
-    // q_ema/gtmin/soft，之后不再打。
+    // q_ema/gtmin/soft 与网格中心（cx/cy）、所分配 GT 的 IoU，之后不再打。
     // [P2-6] detail 字符串只在**将要打印**时才拼：未顶升的 phase-B 轮次（占绝大多数）
     // 只做标量判定就退出，避免每轮都白拼一次 detail。
     if (phase_b && !boost_logged_) {
@@ -391,10 +406,28 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                 const float q = (q_valid ? q_ema_[i] : 0.0f);
                 float soft_b = 1.0f;
                 if (gtmin_ > eps_) soft_b = std::min(1.0f, q / gtmin_);
+                // anchor 网格中心（与候选判定同口径：缺省回退 pred_box 中点）
+                float cx, cy;
+                if (i < anchor_centers.size()) {
+                    cx = anchor_centers[i].first;
+                    cy = anchor_centers[i].second;
+                } else {
+                    cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
+                    cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
+                }
+                // 与所分配 GT 的 IoU（正样本恒有有效 gt_inds；防御越界写 0）
+                float iou_i = 0.0f;
+                {
+                    const size_t j = static_cast<size_t>(result.target_gt_inds[i]);
+                    if (j < num_gt) iou_i = iou_m[i][j];
+                }
                 detail += " anchor" + std::to_string(i) + "(gt=" +
                           std::to_string(result.target_gt_inds[i]) + " q_ema=" +
                           std::to_string(q) + " gtmin=" + std::to_string(gtmin_) +
-                          " soft=" + std::to_string(soft_b) + ")";
+                          " soft=" + std::to_string(soft_b) +
+                          " cx=" + std::to_string(cx) +
+                          " cy=" + std::to_string(cy) +
+                          " iou=" + std::to_string(iou_i) + ")";
             }
             boost_logged_ = true;
             print(MES::_log, "[CQGLW-TAA] 阶段B 顶升观察（首次）: ema={}{}", ema_, detail);
@@ -479,10 +512,12 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         const float avg_t = pa_pos > 0 ? pa_sum_t / static_cast<float>(pa_pos) : 0.0f;
         const float avg_waste_t =
             pa_waste > 0 ? pa_waste_sum_t / static_cast<float>(pa_waste) : 0.0f;
+        // neg=上轮结尾写入值（update_neg_max 尚未执行），即本次开头 ema 更新的输入
         print(MES::_log,
               "[CQGLW-TAA] 阶段A 废框普查心跳: 第{}次 assign, 正样本={}, 平均t={:.6f}, "
-              "IoU<0.2 废框数={}, 废框平均t={:.6f}",
-              phase_a_calls_, pa_pos, avg_t, pa_waste, avg_waste_t);
+              "IoU<0.2 废框数={}, 废框平均t={:.6f}, ema={:.6f}, neg={:.6f}, thr={:.6f}",
+              phase_a_calls_, pa_pos, avg_t, pa_waste, avg_waste_t, ema_,
+              last_neg_max_, negmax_threshold_);
     }
 
     // ── 6. 状态机结尾：负样本最高 sigmoid（无负样本 = 0.0）──

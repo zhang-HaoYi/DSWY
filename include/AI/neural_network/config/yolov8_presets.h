@@ -33,9 +33,10 @@ namespace AI::neural_network::yolov8::presets {
 // ============================================================================
   // 损失配置说明（JSON 内不可写注释，故置于字符串外）：
   // loss.type 走 LossRegistry；loss.params 透传 Yolov8Loss.setup，其中 assigner_type
-  // 与白名单 10 键（topk/alpha/beta/eps/top_boost_negmax/top_boost_ema/top_boost_gtmin/
-  // greedy_fallback/boost_ema/soft_gamma，与 yolov8_loss.cpp assigner_keys 白名单逐字一致）
+  // 与白名单 11 键（topk/alpha/beta/eps/top_boost_negmax/top_boost_ema/top_boost_gtmin/
+  // greedy_fallback/boost_ema/soft_gamma/soft_floor，与 yolov8_loss.cpp assigner_keys 白名单逐字一致）
   // 经 AssignerRegistry 下发到分配器 configure（默认 cqglw_taa；未写的键走分配器模块内建默认值）
+  // B2b 实验：loss.params 键 beta=2（默认 6）→ align 的 IoU 锐化减弱 → 换人变缓（验证换人托底假说），实验后还原
 inline constexpr char YOLOV8N_JSON[] = R"({
   "name": "yolov8n",
   "version": "1.0",
@@ -88,7 +89,7 @@ inline constexpr char YOLOV8N_JSON[] = R"({
 
     {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [16, 32, 64], "num_classes": "auto", "reg_max": 16}}
   ],
-  "loss": {"type": "yolov8", "params": {"assigner_type": "cqglw_taa"}},
+  "loss": {"type": "yolov8", "params": {"assigner_type": "cqglw_taa", "beta": 2}},
   "connections": [
     {"from": "conv_1", "to": "bn_1"},
     {"from": "bn_1", "to": "silu_1"},
