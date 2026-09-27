@@ -280,7 +280,7 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 - **阶段切换**：negMax 的 EMA（一步滞后、初值 1.0 = 门关、`top_boost_ema` 惯性系数）低于 `top_boost_negmax`（默认 0.5）后进入阶段B。
 - **阶段B**：选样键为 align 的 **EMA 滑窗 `q_align`（R6，`align_ema` λ 默认 0.9）**——align 算完后/选样前更新：候选 `q_align = λ·old + (1−λ)·本轮 align`、非候选按 λ 衰减，两阶段都积累、空 GT 路径同款；选样用 `align = score^α × IoU^β` 的滑窗值 + 对齐度损失加权（w/soft 仍用本轮 align 不变）+ per-anchor **q_ema 持续质量记忆**顶升 `soft_B = min(1, q_ema/gtmin)`——**先算 soft 后更新记忆**、非正样本按 β 衰减（`boost_ema`，防顶废框/顶框飘逸）。
 - **贪心兜底**：`num_pos==0` 时 soft=w=1（`greedy_fallback`）。
-- **w 消费**：阶段A `w = w_geo`、阶段B `w = 1`，经 `AssignerResult.target_weights` 传递，loss 侧 `t=soft×w`、box/DFL×w、分母 `num_pos→Σw` 钩子通用复用（`task_aligned` 恒不填 ⇒ w≡1 逐位官方）。
+- **w 消费**：阶段A `w = w_geo`、阶段B `w = w_geo × min(1, align_i/best_align_gt)`，经 `AssignerResult.target_weights` 传递，loss 侧 `t=soft×w`、box/DFL×w、分母 `num_pos→Σw` 钩子通用复用（`task_aligned` 恒不填 ⇒ w≡1 逐位官方）。
 - **负样本 q_ema 加权（R6 · C-soft，`falloff_boost` k 默认 5.0）**：非正样本 `target_weights = 1 + (k−1) × q_ema`（q_ema **更新前**取值、空 GT 不填；k=1 关闭 w 恒 1）；loss 两路径（`compute_loss_impl`/`with_grad`）负样本值 ×w 且 **with_grad 梯度 ×w**；**`÷na` 全局分母与正样本链不动**——这是**局部**负样本权重，区别于历史「全局改 na 灭框」实验（那条已回退）。
 - **观测日志**（全 `_log` 落盘）：首次切换、顶升（含 `cx/cy/iou` 位置与当前 IoU）、阶段A 废框普查整百心跳（含 `ema/neg/thr` 诊断字段）、阶段B 心跳。
 

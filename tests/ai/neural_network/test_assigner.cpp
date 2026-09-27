@@ -1066,7 +1066,7 @@ DEBUG_TEST_F(assigner_fixture, cqglw_align_ema_falloff_configure) {
 
     // 合法边界：0/1 不得被拒收
     std::map<std::string, std::any> p0;
-    p0["align_ema"] = 0.0;      // 0 合法 = 关闭滑窗（退化 R4 本轮 align 选样）
+    p0["align_ema"] = 0.0;      // 0 合法 = 关闭时间滑窗（选样键回本轮 align；多 GT 为 per-anchor 代表值，单 GT 与 R4 逐位等价）
     p0["falloff_boost"] = 1.0;  // 1 合法 = 完全关闭加权（w 恒 1）
     a.configure(p0);
     DEBUG_EXPECT_TRUE(std::fabs(a.align_ema() - 0.0f) < 1e-6f);      // 保持 0

@@ -30,7 +30,8 @@
 //     λ = align_ema（配置键，默认 0.9）；首帧全 0 ⇒ 更新后 key=(1−λ)·align
 //     与本轮 align 单调等价（无平局），第二轮起历史占 1−(1−λ) 主导 = 滑窗本意：
 //     单轮 IoU 抖动翻转本轮 align 排序时，选样键由历史主导不跟着翻（治换人产生率）。
-//     λ=0 合法 = 关闭滑窗，选样键退化为本轮 align（R4 旧行为）。
+//     λ=0 合法 = 关闭时间滑窗（选样键回到本轮 align；准确说为本轮代表 align =
+//     该 anchor 对各候选 GT 的最大 align，单 GT 时即本轮 align，与 R4 逐位等价）。
 //     注意：w/soft 消费仍用**本轮 align**（阶段B w = w_geo×align_i/best_align_gt），
 //     只有选样键换成 q_align。
 //
@@ -123,7 +124,7 @@
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
 //   boost_ema(0.9) soft_gamma(6.0)（阶段A soft 质量分层幂次 γ）
 //   soft_floor(0.5)（阶段A soft 线性下限系数；0 = 关闭下限逐位退化 R4，<0 或 >1 拒收）
-//   align_ema(0.9)（阶段B 选样键滑窗惯性 λ；0 = 关闭滑窗退化 R4 本轮 align，<0 或 >=1 拒收）
+//   align_ema(0.9)（阶段B 选样键滑窗惯性 λ；0 = 关闭时间滑窗，选样键回本轮 align（多 GT 下为 per-anchor 代表值，单 GT 与 R4 逐位等价），<0 或 >=1 拒收）
 //   falloff_boost(5.0)（负样本 q_ema 加权系数 k；1 = 关闭 w 恒 1，<1 拒收）
 //
 // 设计约束：
@@ -198,7 +199,7 @@ private:
     float boost_ema_ = 0.9f;         // 阶段B 持续质量记忆惯性 β（q_ema 跨步 EMA）
     float soft_gamma_ = 6.0f;        // 阶段A soft 质量分层幂次 γ（soft=(iou/best)^γ×best；6.0 对齐旧版分层强度）
     float soft_floor_ = 0.5f;        // 阶段A soft 线性下限系数（soft=max(幂律, floor×iou)；0=关闭下限退化 R4，0.5 抬住可见锚）
-    float align_ema_ = 0.9f;         // 阶段B 选样键滑窗惯性 λ（q_align 跨步 EMA；0=关闭滑窗退化 R4 本轮 align）
+    float align_ema_ = 0.9f;         // 阶段B 选样键滑窗惯性 λ（q_align 跨步 EMA；0=关闭时间滑窗，选样键回本轮 align——多 GT 为 per-anchor 代表值，单 GT 与 R4 逐位等价）
     float falloff_boost_ = 5.0f;     // 负样本 q_ema 加权系数 k（w_neg=1+(k−1)q_ema；1=关闭 w 恒 1）
     bool greedy_fallback_ = true;    // num_pos==0 时的每 GT 最佳 IoU 贪心兜底
 

@@ -94,7 +94,8 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     // 逐位退化 R4 纯幂律），不得拒收；非法值拒收保默认 0.5。
     if (soft_floor_ < 0.0f || soft_floor_ > 1.0f) soft_floor_ = 0.5f;
     read_float("align_ema", align_ema_);     // 阶段B 选样键滑窗惯性 λ（默认 0.9）
-    // λ 值域：**0 合法** = 关闭滑窗（选样键退化为本轮 align，即 R4 旧行为）；
+    // λ 值域：**0 合法** = 关闭时间滑窗（选样键回到本轮 align——准确说为本轮代表 align =
+    // 该 anchor 对各候选 GT 的最大 align；单 GT 时即本轮 align，与 R4 逐位等价）；
     // λ>=1 非法（λ=1 记忆永不吸收新 align → 锁死为陈旧常量 → 平局；
     // >1 发散放大破坏记忆有界性）；<0 产生负键破坏排序语义。非法值拒收保默认 0.9。
     if (align_ema_ < 0.0f || align_ema_ >= 1.0f) align_ema_ = 0.9f;
