@@ -3,6 +3,7 @@ find_package(OpenCV QUIET)
 add_library(mylib_CV STATIC
     cv.cpp
     io/stb_image.cpp
+    plot/plot.cpp
     scaling/lanczos.cpp
     scaling/cas_sharpen.cpp
     scaling/image_scaling.cpp

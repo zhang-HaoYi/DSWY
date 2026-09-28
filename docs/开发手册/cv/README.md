@@ -45,8 +45,10 @@ include/CV/
 │   ├── com_ptr.h            # RAII COM 智能指针
 │   ├── screen_capture.h/.cpp # ScreenCapture（DXGI Desktop Duplication）
 │   └── window_manager.h     # WindowManager（窗口枚举）
-└── io/                      # 图像 IO
-    └── stb_image.h/.cpp     # load_image / save_image
+├── io/                      # 图像 IO
+│   └── stb_image.h/.cpp     # load_image / save_image（png/jpg/bmp 落盘）
+└── plot/                    # 绘图
+    └── plot.h/.cpp          # 折线图/混淆矩阵/分布图/多图拼版（纯函数）
 ```
 
 ## 设计原则
@@ -181,6 +183,45 @@ cam.get_color_image(frame);
 cam.stop();
 ```
 
+### Plot（绘图）
+
+纯面向过程的轻量图表绘制（基于 OpenCV 绘图原语，不依赖第三方绘图库）。用户只传数据，其余（轴范围/刻度/颜色/图例/计数）自动推导。注意：Hershey 字体无法渲染中文，遇到中文标签会 `_war` 提示并以序号降级。
+
+```cpp
+#include "CV/plot/plot.h"
+
+// ── POD 配置 ──
+struct line_series            { std::string name; std::vector<double> x, y; };            // name 可空；x 空 -> 0..n-1
+struct line_chart             { std::string title, x_label, y_label; std::vector<line_series> series; };
+struct confusion_matrix_chart { std::string title; std::vector<std::vector<int>> matrix; std::vector<std::string> class_names; };
+struct distribution_chart     { std::string title, x_label, y_label; std::vector<int> labels; std::vector<std::string> class_names; };
+struct plot_config            { int width = 800; int height = 600; int margin = 60; };
+
+// ── 4 个自由函数，均返回 mylib::result<cv::Mat, cv_error> ──
+auto r1 = CV::plot::draw_line_chart(chart, config);                 // 单张折线图（多条 series 叠加）
+auto r2 = CV::plot::draw_confusion_matrix(cm_chart, config);        // 单张混淆矩阵（蓝白渐变）
+auto r3 = CV::plot::draw_dataset_distribution(dist_chart, config);  // 单张标签分布柱状图
+auto r4 = CV::plot::draw_charts(charts, cols, config);              // 多图拼版（std::variant 混合三种图表；cols<=0 自动 ceil(sqrt(n)) 网格）
+
+// ── 落盘（CV::io::save_image，返回 mylib::result<bool, cv_error>） ──
+CV::io::save_image(r4.value(), "out/report.png");   // 按扩展名分发 png/jpg/jpeg/bmp（jpg 质量 95）；自动建父目录
+```
+
+**自动推导规则**：
+
+| 规则 | 行为 |
+|------|------|
+| 轴范围 | 数据范围外扩 5% padding；`min==max` 时 ±1 |
+| 刻度 | nice 刻度 `{1,2,5}×10^n`，取 4~8 个 |
+| 颜色 | 10 色调色板，按子图内序列序号取色 |
+| 图例 | ≥2 序列时自动绘制（取非空 `name`） |
+| 折线 | 点数 ≤50 时叠加数据点标记 |
+| 混淆矩阵 | 蓝白单色渐变，强度 >0.5 文字反白 |
+| 分布图 | 自动统计 `labels` 计数，柱顶标注数值 |
+
+- 错误处理遵循模块统一约定：公共 API 返回 `mylib::result<T, cv_error>`，不抛异常
+- 测试：`tests/cv/test_cv_plot.cpp`（19 用例，含 save_image 落盘与错误分支）
+
 ## 编译与测试
 
 ```bash
@@ -188,7 +229,7 @@ cam.stop();
 cmake --build build --target mylib_CV
 
 # 编译并运行全部 CV 测试
-cmake --build build --target test_cv_scaling test_cv_hash test_cv_interpolation test_cv_algo test_cv_orb test_cv_io
+cmake --build build --target test_cv_scaling test_cv_hash test_cv_interpolation test_cv_algo test_cv_orb test_cv_io test_cv_plot
 ctest -C Debug -R test_cv_
 
 # ORB 实时摄像头演示

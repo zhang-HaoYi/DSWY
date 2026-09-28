@@ -11,6 +11,14 @@
 
 ### ✨ Added
 
+- **CV 绘图子模块 `CV::plot` + `CV::io::save_image` 落盘补全**：
+  - **plot**：`include/CV/plot/plot.h` + `src/CV/plot/plot.cpp`（已在 `cv.h` 注册）；纯面向过程 4 个自由函数 `draw_line_chart` / `draw_confusion_matrix` / `draw_dataset_distribution` / `draw_charts`（`std::variant` 混合多图拼版，`cols<=0` 自动 `ceil(sqrt(n))` 网格），POD 配置（`line_series` / `line_chart` / `confusion_matrix_chart` / `distribution_chart` / `plot_config`）
+  - **自动推导**（用户只传数据）：轴范围 5% padding（min==max 时 ±1）、nice 刻度 `{1,2,5}×10^n`（4~8 个）、10 色调色板按子图内序号取色、≥2 序列自动图例、点数≤50 画点、混淆矩阵蓝白渐变（强度>0.5 反白）、分布图自动统计计数 + 柱顶标数
+  - **save_image 补全**（原为未实现占位）：引入官方 `stb_image_write.h` v1.16（`include/` 根）；按扩展名分发 png/jpg(quality=95)/bmp；BGR/BGRA→RGB/RGBA 转换；自动建父目录
+  - **错误处理**：全走 `mylib::result<cv::Mat, cv_error>` / `mylib::result<bool, cv_error>`；中文标签（Hershey 无字体渲染）`_war` 提示并以序号降级
+  - **修复**：`plot.cpp draw_text_rotated` ROI 越界 bug（先与画布求交再平移局部坐标切片）
+  - **测试**：`tests/cv/test_cv_plot.cpp` 19 用例全通过（含 save_image 落盘、错误分支、越界回归）
+
 - **R5 · 阶段A soft 线性下限（方案甲）+ 附带（提交 `e491ed4b`）**：
   - **本体**：阶段A soft 改 `max(pow(iou/iou_best, soft_gamma) × iou_best, soft_floor × iou)`，新键 `soft_floor` 默认 0.5（[0,1] 合法、`0`=关闭逐位退化 R4、<0/>1 拒收）——修 R4「conf 最佳锚 t 被分层压死 → 100 轮好框消失」；主导权交叉点 `r = floor^(1/(γ-1)) ≈ 0.8706`
   - **附带**：顶升观察日志补 `cx/cy/iou`；阶段A 心跳补 `ema/neg/thr` 诊断字段

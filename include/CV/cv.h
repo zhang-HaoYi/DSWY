@@ -10,6 +10,7 @@
 #include "hash/hash_library.h"
 #include "algo/felzenszwalb.h"
 #include "io/stb_image.h"
+#include "plot/plot.h"
 #include "camera/rgb_camera.h"
 #include "error.h"
 

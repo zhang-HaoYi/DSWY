@@ -16,7 +16,8 @@ namespace CV::io {
 mylib::result<cv::Mat, cv_error> load_image(
     const std::filesystem::path& path, int desired_channels = 4);
 
-// 保存 cv::Mat 到文件（需要 stb_image_write 支持，当前未实现）
+// 保存 cv::Mat 到文件（依赖 stb_image_write，支持 png/jpg/jpeg/bmp，jpg 质量 95）
+// 输入应为 BGR(3通道) / BGRA(4通道) 的 8 位图，其余深度会做饱和转换
 mylib::result<bool, cv_error> save_image(
     const cv::Mat& image, const std::filesystem::path& path);
 

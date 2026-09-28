@@ -75,6 +75,14 @@
 
 工具编写规则见 [docs/开发手册/ai/tool/02_tool_writing_rules.md](docs/开发手册/ai/tool/02_tool_writing_rules.md)。
 
+### CV 绘图子模块 + save_image 落盘（2026-09-28）
+
+- **`CV::plot` 绘图**：纯面向过程 4 个自由函数——`draw_line_chart`（折线图）/ `draw_confusion_matrix`（混淆矩阵蓝白渐变）/ `draw_dataset_distribution`（标签分布柱状图）/ `draw_charts`（`std::variant` 混合多图拼版，cols 自动 `ceil(sqrt(n))` 网格）；用户只传数据，轴范围/nice 刻度/调色板/图例/计数标注全部自动推导；中文标签以序号降级（Hershey 无中文字体）
+- **`CV::io::save_image` 补全**（原为未实现占位）：基于 `stb_image_write.h`，按扩展名分发 png/jpg/bmp，自动建父目录
+- **错误处理**：全走 `mylib::result<T, cv_error>`；测试 `tests/cv/test_cv_plot.cpp` 19 用例全通过
+
+详细文档见 [docs/开发手册/cv/README.md](docs/开发手册/cv/README.md)。
+
 ### CV ORB 封装优化重构（2026-09-15）
 
 `CV::algo` ORB 封装重构为可复用检测器并全面增强，支持：
@@ -319,7 +327,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、stb_image IO、相机采集（RgbCamera）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12） | STATIC | [开发手册](docs/开发手册/cv/) |
+| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12） | STATIC | [开发手册](docs/开发手册/cv/) |
 
 ### 图形渲染模块
 
