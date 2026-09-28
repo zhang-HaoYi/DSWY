@@ -7,98 +7,59 @@
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
-## 最新更新
-
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
-### TAA 还原 + CQGLW_TAA 两阶段分配器（新默认，2026-09-26）
+## 当前要点
+
+### YOLOv8 训练：TAA 还原 + CQGLW_TAA 两阶段分配器（新默认，2026-09-26，R5/R6 于 2026-09-28 合入并验收）
 
 - **R1 TAA 还原**：`task_aligned_assigner` 删「预测框中心∈GT」硬门控、`min_iou`、`center_weight` 三键 → 纯官方 TAA（anchor 中心∈GT ∧ IoU>0 → align 选择 → soft 归一化）；`yolov8_loss` 删 top_boost 状态机与 `num_pos==0` 贪心兜底，但**保留通用 w 消费钩子**（`t=soft×w`、box/DFL×w、分母 `num_pos→Σw`；task_aligned 恒不填 weights ⇒ w≡1 逐位官方）；质量门修复：best_align/best_iou 仅 in_gt 候选统计
-- **R2 CQGLW_TAA 新默认分配器**（`cqglw_taa_assigner.{h,cpp}`，注册于 builtin_registry）：两阶段状态机——阶段A 按 GT 类置信度选 Top-K（废框进得来）+ CIoU 中心距几何门控 `w_geo=clamp(1−ρ²/gt_diag²,0,1)`（分母 = GT 自身对角线；stop-gradient；ρ 走 `core::ciou_center_dist2`（`include/AI/neural_network/core/ciou_geometry.h`）与 ciou_forward/ciou_grad 单一事实源）；negMax EMA（一步滞后、初值 1.0 = 门关）< 0.5 后进阶段B：按 `align=score^α·IoU^β` 选样 + 对齐度损失加权 + per-anchor **q_ema 持续质量记忆**顶升 `soft_B=min(1,q_ema/gtmin)`（先算 soft 后更新记忆、非正样本 β 衰减——防顶废框/顶框飘逸）；阶段B 选样键为 align 的 EMA 滑窗（`align_ema`，λ=0.9），w/soft 仍用本轮 align 不变；`num_pos==0` 贪心兜底 soft=w=1；诊断插桩（首次切换/顶升/阶段A 废框普查整百心跳/阶段B 心跳，全 `_log` 落盘）
-- **配置驱动穿透**：`assigner_type` 与白名单键跨 setup **累积**（缺键保留旧值）；`TrainConfig` 四字段 optional（assigner/top_boost_negmax/ema/gtmin）+ 后加 boost_ema/soft_gamma + 再加 soft_floor/align_ema/falloff_boost——**空 = 不注入**；优先级 `cfg.assigner_params` > TrainConfig 显式 > 网络 JSON `loss.params` > 模块内建默认；白名单 **13 键**：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost`；死字段 `bool top_boost` 已删；默认分配器三处切 `cqglw_taa`
-- **R3 拆泵**：阶段A soft 曾用 `score/best`（置信度泵，实测正样本均 t=0.879、negMax 300+ 轮才 <0.5）→ 改 `soft=iou` 拆泵；阶段B 顶升改 q_ema 记忆；观测落盘
-- **R4 质量分层 + 日志死锁修复**：阶段A soft 再改 `soft=pow(iou/iou_best, soft_gamma)×iou_best`（`soft_gamma` 默认 6.0，正样本均 t 降到 0.328，塌陷提速、EMA 门历史首次打开 ema=0.4885）；`print.cpp` 日志 size 分割死锁修复（原持 `file_mutex_` 重入归档 49 次全失败从不分段；修为检查不持写锁、先 flush 后分割、写失败不丢条；小阈值实测 3000/3000 行不丢）
-- **R4 训练验收发现的新问题（R5 方案甲已实施，2026-09-28）**：分层把「conf 最佳锚」（val 可见框来源，iou 低于 per-GT best）的 t 压到 `(0.8/0.95)^6×0.95×0.9≈0.304`（实测 90 轮 conf=0.31 逐位吻合）→ 100 轮跌破检测线 0.25 好框消失、坏框上位。R5 方案甲：`soft=max(幂律项, soft_floor×iou)`，新键 `soft_floor` 默认 0.5——可见锚 t 下限 0.5×iou×w 不破线，废锚仍被幂律压住（2026-09-28 验收：280 轮废框全灭、好框 0.91 稳）
-- **测试基线**：`test_assigner` **37**、`test_yolov8_loss` **27**、`test_dag_trainer` **8**；task_aligned hex 基线 `total=0x41B8CA1C box=0x3F551B71 dfl=0x41300FC2`；已知遗留：`test_yolov8_config`/`test_yolov8_batch_train` GLEW 缺链（HEAD 既有）、`test_dataset` 16/17（c490a21d 断言滞后）、`test_message_comprehensive` phase1 格式验证既有错配 + phase2 本机会挂死、dag_trainer 每 100 epoch 的 `_log` 副本两轮运行均缺失（根因未定，R5 附带查）
+- **R2 CQGLW_TAA 新默认分配器**（`cqglw_taa_assigner.{h,cpp}`，注册于 builtin_registry）：两阶段状态机——阶段A 按 GT 类置信度选 Top-K（废框进得来）+ CIoU 中心距几何门控 `w_geo=clamp(1−ρ²/gt_diag²,0,1)`（分母 = GT 自身对角线；stop-gradient；ρ 走 `core::ciou_center_dist2`（`include/AI/neural_network/core/ciou_geometry.h`）与 ciou_forward/ciou_grad 单一事实源）；negMax EMA（一步滞后、初值 1.0 = 门关）< 0.5 后进阶段B：按 `align=score^α·IoU^β` 选样 + 对齐度损失加权 + per-anchor **q_ema 持续质量记忆**顶升 `soft_B=min(1,q_ema/gtmin)`（先算 soft 后更新记忆、非正样本 β 衰减——防顶废框/顶框飘逸）；阶段B 选样键为 align 的 EMA 滑窗（`align_ema`，λ=0.9）；`num_pos==0` 贪心兜底 soft=w=1；诊断插桩（首次切换/顶升/阶段A 废框普查整百心跳/阶段B 心跳，全 `_log` 落盘）
+- **R3 拆泵**：阶段A soft 曾用 `score/best`（置信度泵，实测正样本均 t=0.879、negMax 300+ 轮才 <0.5）→ 改 `soft=iou` 拆泵；阶段B 顶升改 q_ema 记忆
+- **R4 质量分层 + 日志死锁修复**：阶段A soft 改 `soft=pow(iou/iou_best, soft_gamma)×iou_best`（`soft_gamma` 默认 6.0，正样本均 t 降到 0.328，塌陷提速、EMA 门历史首次打开 ema=0.4885）；`print.cpp` 日志 size 分割死锁修复（原持 `file_mutex_` 重入归档 49 次全失败从不分段；修为检查不持写锁、先 flush 后分割、写失败不丢条）
+- **R5 阶段A soft 线性下限（方案甲，2026-09-28）**：`soft=max(幂律项, soft_floor×iou)`，新键 `soft_floor` 默认 0.5——修 R4 把「conf 最佳锚」（val 可见框来源）的 t 压到 ≈0.304、100 轮跌破检测线 0.25 好框消失的问题；可见锚 t 下限 0.5×iou×w 不破线，废锚仍被幂律压住（2026-09-28 验收：280 轮废框全灭、好框 0.91 稳）
+- **R6 align EMA 滑窗 + q_ema 加权负样本（B2b 归因实验转正，2026-09-28）**：`align_ema`（λ=0.9）——阶段B 选样键由本轮 align 改为 per-anchor `q_align` 记忆，w/soft 仍用本轮 align；`falloff_boost`（k=5.0）——非正样本 `target_weights=1+(k−1)×q_ema`，with_grad 梯度 ×w，**÷na 全局分母与正样本链不动**；**beta=2 预设定稿**（模块默认 β 仍 6，预设 `loss.params` 覆盖为 2；B2b 实验：β 6→2 后 negMax 从停滞变持续下降 ⇒ 「换人托底」假说成立）
+- **配置驱动穿透**：`assigner_type` 与白名单键跨 setup **累积**（缺键保留旧值）；优先级 `cfg.assigner_params` > TrainConfig 显式 > 网络 JSON `loss.params` > 模块内建默认；白名单 **13 键**：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost`；默认分配器三处切 `cqglw_taa`
+- **测试基线**：`test_assigner` **37**、`test_yolov8_loss` **27**、`test_dag_trainer` **8**；task_aligned hex 基线 `total=0x41B8CA1C box=0x3F551B71 dfl=0x41300FC2`；已知遗留：`test_yolov8_config`/`test_yolov8_batch_train` GLEW 缺链（HEAD 既有）、`test_dataset` 16/17（c490a21d 断言滞后）、`test_message_comprehensive` phase1 格式验证既有错配 + phase2 本机会挂死、dag_trainer 每 100 epoch 的 `_log` 副本两轮运行均缺失（根因未定）
 
-### YOLOv8 TAA 中心距离权重（可选，默认关闭，2026-09-24）（已由上方 CQGLW_TAA 取代，功能已移除）
+### YOLOv8 loss 冻结项（勿再动，2026-09-22 排查教训）
 
-- **语义**：对 TAA topk 正样本按距 GT 中心远近制衡，`w = clamp(exp(-d²/2σ²), w_min, 1)`；**分配结果不变，权重只调制损失**（box/DFL 损失与梯度 ×w、正类 soft 标签 `t=soft×w`、box/DFL 分母 `num_pos→Σw`）
-- **配置**：`center_weight`（默认 false）/`center_sigma`（0.5）/`center_weight_min`（0.5）；关闭时行为逐位不变（回归测试保证）
-- **支撑**：`exp_neg_clamp` 向量化内核（AVX-512F/AVX2/标量）+ `center_weight_shader.h`（GLSL+HLSL，尚无调度方，待 GPU 常驻分配路径接入）；`test_yolov8_loss` 20/20
-- **top_boost 最佳锚点开顶（默认开启，同日修复式增强）**：修「负样本废框全抑制后（negMax≈0）完美预测框置信度仍降」——soft×w 天花板使最佳正样本 target<1、`÷na` BCE 成唯一剩余梯度。negMax 的 EMA（α=0.9）低于 0.5 时，每 GT 对齐度最高的正样本正类 target 提为 1.0（其余 soft×w 衰减曲线不变；EMA 门控防多图反弹振荡/诈0误开门）；TrainConfig 三字段 `top_boost`（true）/`top_boost_negmax`（0.5）/`top_boost_ema`（0.9）；`test_yolov8_loss` 20/20 → **22/22**
+- **cls 单独 `÷tss`**：仅把 cls 分母改为 `max(Σsoft,1)` 后验证零框（tss≈1 时 cls 梯度放大约 8400×），已回退 `÷na`
+- **关闭负样本分类损失**：官方 `v8DetectionLoss` 在全量 anchor 上算 BCE（负样本 target=0），错误关闭导致「雷霆大框」、真框消失；`cls_loss_on_negatives_` 默认已恢复 `true`；梯度分母 `num_pos` 改循环前预统计（原流式计数放大靠前正样本梯度）
+- **box/DFL×soft**、**去掉 DFL clamp 线性旁路**：曾导致零框或真框消失；「官方对齐」改动曾整文件回退到 `1fa16935` 基线；`val_conf` 默认 0.25
+- **高置信负样本压制定论**：87% 框实为 `negMax≈0.87` 的高置信负样本（曾为正样本、中心漂出）；不改 `÷na`/负样本 BCE/soft 公式，足够轮次可压掉（500 epoch 计划、epoch 300 已 `negHi=0`、`negMax=0.256`）
 
-### R1–R6 空闲机墙钟验收（2026-09-22）
+### GPU 常驻训练性能（P0–N3 + R1–R6，2026-09-22 空闲机墙钟验收）
 
-- **硬件**：CPU R9 9955HX / GL Radeon 610M / DX12 RTX 5090
-- **结果**：DX12 bs=1 **3.1→0.5s**（目标 ≤1.5 ✅）、bs=16 **5.1→3.8s**（目标 ≤4.5 ✅）；GL bs=1 **0.7s** 持平、bs=16 **9.3→10s**（+0.7s，接近噪声待复测）
-- **合入**：R1 transfer_fence（`257fb47a`）→ R2/R3/R5/R8（`d0a78277`）→ R4/R6（`e5f0c258`）；R7 未做
-- **观测**：批内 IO 全 0、`multi_dl=0`、fence 分项 `sum≡总`、`desc_cache keep≥1`
-
-### R1 · DX12 传输同步：三段 CPU wait → 队列侧 fence（2026-09-22）
-
-- **问题**：`upload`/`download`/`flush_pending_uploads` 每段一次 CPU `wait_for_queue`（DIRECT→COPY→DIRECT），训练 `fence_wait≈3092`
-- **修法**：专用 `transfer_fence` + `submit_transfer_three_phase`——阶段间 GPU `queue->Wait` 衔接，CPU 仅终点阻塞一次；四传输入口统一接入；开关 `k_use_transfer_queue_wait` 可回退
-- **观测**：`fence_wait` **3092→1276**（↓58.7%）；反例开关 false 回升 3092；`flush/dl/wu/up/term_mid=0`、`multi_dl=0`
-- **回归**：两 benchmark、`test_gpu_c2f` 22/22（`max_diff=1.49012e-08`）、`test_all_gpu --dx12` 16/16、`test_command_queue_triple` 3/3 等全绿
-
-### GPU 常驻训练性能优化 P0–N3（2026-09-22）
-
-- **约束**：C1 设备一致性 + C2 最小上下载；批录制 Compute 段禁止 PCIe IO（观测 `flush/dl/wu/up/term_mid` 全 0）
-- **落地**：三段式训练步、参数梯度批尾读回、DX12 批量上传窗口、upsample/Detect 半 GPU、关批 drain + Epilogue multi 下载、UAV barrier 缩窄
-- **墙钟**（用户空闲机）：DX12 bs=1 3.1→**2.1s**、bs=16 6.6→**5.1s**（目标 1.5/4.5 未达）；GL 已与 CPU 持平
-- **方案**：[2026-09-22-gpu-resident-training-perf-optimization.md](docs/compose/plans/2026-09-22-gpu-resident-training-perf-optimization.md)；回归 `test_gpu_upsample` 14/14、`test_gpu_detect_head` 10/10、两 benchmark 全绿
+- **约束**：C1 设备一致性 + C2 最小上下载；批录制 Compute 段禁止 PCIe IO（观测 `flush/dl/wu/up/term_mid` 全 0）；落地三段式训练步、参数梯度批尾读回、批上传窗口、upsample/Detect 半 GPU、关批 drain + Epilogue multi 下载、UAV barrier 缩窄（−68%）
+- **R1 传输同步**：三段 CPU wait → 队列侧 fence 衔接（专用 `transfer_fence` + `submit_transfer_three_phase`，开关 `k_use_transfer_queue_wait` 可回退）；`fence_wait` **3092→1276**（↓58.7%）
+- **空闲机墙钟**（CPU R9 9955HX / GL Radeon 610M / DX12 RTX 5090）：DX12 bs=1 **3.1→0.5s**（目标 ≤1.5 ✅）、bs=16 **5.1→3.8s**（目标 ≤4.5 ✅）；GL bs=1 **0.7s** 持平、bs=16 **9.3→10s**（+0.7s，接近噪声待复测）；观测：批内 IO 全 0、`multi_dl=0`、fence 分项 `sum≡总`、`desc_cache keep≥1`；合入提交 `257fb47a` → `d0a78277` → `e5f0c258`；**R7 未做**
+- **方案**：[2026-09-22-gpu-resident-training-perf-optimization.md](docs/compose/plans/2026-09-22-gpu-resident-training-perf-optimization.md)
 
 ### D5 已修：DX12 池化反向 gather 化 + 门禁开闸（2026-09-22）
 
-- **修法**：`pooling_shader.h` 四个反向着色器改 **gather 式（每输入一线程、无原子）**，first-max 与 CPU 逐位一致；`dispatch` 改 `bc*in_h*in_w`、`dx` 改结构化视图
-- **门禁**：`pooling_gpu_backward_trusted_on_active_backend()` 改**恒真**（函数保留，便于日后若再关只改一处）
-- **验收**：`test_gpu_pooling_backward` 24/24（DX12 重叠 MaxPool max_diff=0）、`pooling_general` 20/20、`backward_tensor` 18/18、`sppf` 4/4、`c2f` 22/22、`benchmark_dx12` 2/2（**无**「拒绝走 GPU」回退）
+- **修法**：`pooling_shader.h` 四个反向着色器改 **gather 式（每输入一线程、无原子）**，first-max 与 CPU 逐位一致；`dispatch` 改 `bc*in_h*in_w`、`dx` 改结构化视图；`pooling_gpu_backward_trusted_on_active_backend()` 改**恒真**（函数保留，便于日后若再关只改一处）
+- **验收**：`test_gpu_pooling_backward` 24/24（DX12 重叠 MaxPool max_diff=0）、`pooling_general` 20/20、`backward_tensor` 18/18、`sppf` 4/4、`c2f` 22/22、`benchmark_dx12` 2/2（无「拒绝走 GPU」回退）
 
-### YOLOv8 单图 87% 废框：中心门控 + min_iou + 长跑压负（2026-09-22）（已由上方 CQGLW_TAA 取代，功能已移除）
+### 神经网络分支架构审查 + 下一步路线图（2026-09-15）
 
-- **TAA 中心门控**：预测框中心也必须落在 GT 内才可当正样本（`948a3e7d`）；可选 `min_iou`（默认 0 关闭，`c9ac8072`）
-- **诊断**：`format_loss` 增加 `pos` / `negHi` / `negMax`（只读）；87% 框实为 **高置信负样本**（`negMax≈0.87`），非 TAA 正样本
-- **长跑**：500 epoch 计划、**epoch 300 → `negHi=0`、`negMax=0.256`** —— 不改 `÷na` / 负样本 BCE / soft 公式也能压掉
-- **冻结**：cls `÷tss`、关负样本 BCE、box/DFL×soft、去 DFL 线性旁路（均曾导致零框或真框消失）
+- **当前状态**：单任务 CNN DAG 训练框架（YOLOv8），DAG 构建/算子注册/GPU 加速/训练流水线已完善
+- **下一步目标**（优先级：混合 > 多任务 > MoE）：
+  - **P1 混合架构**：补齐 Transformer 组件（LayerNorm/FFN/PE/Dropout），实现 CNN+Transformer 混合管线
+  - **P2 多任务学习**：多 loss + 多 head + 辅助监督点
+  - **P3 MoE**：Expert/Gating/TopK 路由 + 负载均衡
 
-### YOLOv8 cls ÷tss 试改已回退（2026-09-22）
-
-- 仅把 cls 分母改为 `max(Σsoft,1)` 后 **验证零框**（tss≈1 时 cls 梯度放大约 8400×）
-- **回退到 ÷na**；box/DFL/TAA/旁路一直未动；`val_conf=0.25`
-
-### YOLOv8 loss 官方对齐回退（2026-09-22）
-
-- **现象**：对齐官方（soft-as-target、÷tss、box/DFL×soft、TAA 改写、去 DFL 线性旁路）后单图 loss 3→1，验证框从「有 100%」变为全无
-- **处理**：`yolov8_loss` / `task_aligned_assigner` **回退到 `1fa16935` 基线**；保留 `val_conf` 默认 0.25
-- 高危项：box/DFL×soft 弱化回归、去掉 DFL clamp 线性旁路、TAA/soft 与 cls 分母捆绑改
-
-### YOLOv8 负样本分类损失 + 梯度归一化修复（2026-09-22）
-
-- **撤销 plan1 P1**：`cls_loss_on_negatives_` 默认恢复 `true`（官方 v8DetectionLoss 在全量 anchor 上算 BCE，负样本 target=0）；关闭会导致「雷霆大框」、真框消失
-- **预统计 `num_pos`**：解析梯度分母不再用循环内流式计数，避免靠前正样本梯度被放大
-- **验收**：单图 200 epoch 探针 GT 四边全红（与 neg_on 一致）；`test_yolov8_loss` 16/16、`test_dag_trainer` 6/6、`test_gpu_c2f` 22/22
-- plan1 P2（分类头 bias_init=-4.595）保留
+详见 [docs/ai_module_dev_log.md §18](docs/ai_module_dev_log.md) 和 [CONTEXT.md](CONTEXT.md)。
 
 ### 灵枢 · AI 桌面助手示例（2026-09-18）
 
 `examples/灵枢` 已从 UI 骨架升级为可运行的 AI 聊天客户端：
 
-- **AI 后端服务**：接入 `AI::llm` 多后端框架，支持 OpenAI / Anthropic / MiMo / LMStudio
-- **模型选择器**：输入框右侧模型按钮 → 向上弹出滚动列表 → "连接新 API" 配置弹窗
-- **对话持久化**：`chat_history.json` 保存会话和消息历史，重启后恢复
-- **对话文件保存**：消息追加写入 `res/message/chat/` 目录
-- **中文输入**：IME 支持（SDL_StartTextInput + SDL_SetTextInputRect）
-- **Ctrl+V 粘贴**：所有 text_input 支持剪贴板粘贴
-- **气泡动画**：思考中指示器、消息气泡正确显示/隐藏
-- **API 认证**：修复 `llm_http_client` 从未发送 Authorization 头的 bug
-- **惰性构建后端**：`init()` 不再创建 client，首次发送消息/拉取模型列表时才按需构建；动态切换模型不立即重建，仅在发送消息且模型变化时重建；移除初始化失败回退 stub，对话服务始终使用真实服务
-- **路径修复**：`api.config`、`chat_history.json`、对话记录文件改以 `file::get_executable_path()` 定位 exe 所在目录（原用工作目录，非工作目录启动时定位错误）
-- **模型下拉修复**：列表项按钮注册进 scene（原裸 `new` 未注册，不渲染不响应事件）；展开下拉时实时调用 `list_models()` 拉取模型列表
-- **思考开关 + 流式输出**：对话视图新增「思考」切换按钮（任务/Claw 不显示）；`send_message_stream`（`stream_callbacks` 增量回调，SSE 流式）按 `reasoning_budget>0` 开启思考链，区分思考过程与真实回复（思考行灰字 + 正文正常样式，约 10fps 限频刷新），仅真实回复落盘
-- **思考折叠**：流式气泡思考区可点击折叠头按钮（折叠态跟随上一气泡），折叠时仅显示思考内容最后 4 行（流式期间动态摘取最新 4 条）
-- **消息区滚动**：气泡布局偏移滚动 + 气泡经 UI 库 `control::model` 裁剪矩形限制在消息区内（不再覆盖输入框）；滚轮经 `scene.on_wheel` 兜底路由到当前视图；新消息/流式更新自动钉底
-- **IME 修复**：`window_manager::create_window` 创建窗口前设置 `SDL_HINT_IME_SHOW_UI`，修复 Windows 下 SDL2 窗口输入法候选窗不显示
+- **AI 后端服务**：接入 `AI::llm` 多后端框架（OpenAI / Anthropic / MiMo / LMStudio）；**模型选择器**（向上弹出滚动列表 + "连接新 API" 配置弹窗）；**对话持久化**（`chat_history.json` 保存会话和消息历史）；**对话文件保存**（`res/message/chat/`）；IME 中文输入 + Ctrl+V 粘贴；气泡动画
+- **思考开关 + 流式输出**：`send_message_stream`（`stream_callbacks` 增量回调，SSE 流式）按 `reasoning_budget>0` 开启思考链，区分思考过程与真实回复（思考行灰字 + 正文正常样式，约 10fps 限频刷新），仅真实回复落盘；思考区可折叠；消息区滚动（气泡经 UI 库 `control::model` 裁剪矩形限制在消息区内、滚轮经 `scene.on_wheel` 兜底路由、新消息自动钉底）
+- **LLM 后端惰性构建（架构决策）**：`init()` 不再创建 client，首次发送消息/拉取模型列表时才按需构建；动态切换模型不立即重建，仅在发送消息且模型变化时重建；移除初始化失败回退 stub
+- **路径修复**：`api.config`、`chat_history.json`、对话记录文件改以 `file::get_executable_path()` 定位 exe 所在目录
+- **库级修复/配套**：`llm_http_client` 从未发送 Authorization 头的 bug（新增 `set_default_header()`）；`sdl2_event_converter` 补 `convert_sdl_modifiers()`；`window_manager::create_window` 创建窗口前设置 `SDL_HINT_IME_SHOW_UI`（修 Windows 下 SDL2 候选窗不显示）；UI 库新增 `control::model` 裁剪矩形与 `scene.on_wheel` 滚轮兜底
 
 详见 [examples/灵枢/README.md](examples/灵枢/README.md)。
 
@@ -114,26 +75,13 @@
 
 工具编写规则见 [docs/开发手册/ai/tool/02_tool_writing_rules.md](docs/开发手册/ai/tool/02_tool_writing_rules.md)。
 
-### 神经网络分支架构审查 + 下一步路线图（2026-09-15）
-
-对 `AI/neural_network/` 分支完成架构审查，明确下一步发展方向：
-
-- **当前状态**：单任务 CNN DAG 训练框架（YOLOv8），DAG 构建/算子注册/GPU 加速/训练流水线已完善
-- **下一步目标**（优先级：混合 > 多任务 > MoE）：
-  - **P1 混合架构**：补齐 Transformer 组件（LayerNorm/FFN/PE/Dropout），实现 CNN+Transformer 混合管线
-  - **P2 多任务学习**：多 loss + 多 head + 辅助监督点
-  - **P3 MoE**：Expert/Gating/TopK 路由 + 负载均衡
-
-详见 [docs/ai_module_dev_log.md §18](docs/ai_module_dev_log.md) 和 [CONTEXT.md](CONTEXT.md)。
-
 ### CV ORB 封装优化重构（2026-09-15）
 
 `CV::algo` ORB 封装重构为可复用检测器并全面增强，支持：
 
 - **`OrbDetector` 类**：内部复用 `cv::ORB` 实例与灰度缓冲（`gray_buf_`），适合逐帧调用；构造时传入 `OrbConfig`
 - **配置全面穿透**：`fast_threshold` 默认 20→10（低纹理调优）、新增 `score_type`（HARRIS/FAST）、`uniform_grid` 网格分桶均匀筛选（特征点不扎堆）
-- **可选功能（配置驱动，默认零开销）**：`clahe_clip > 0` 启用 CLAHE 预处理；`enable_lsd` 启用 LSD 线特征（`OrbResult.line_segments`）
-- **遮罩穿透**：`detect_and_compute` / `detect` 新增 `mask` 参数
+- **可选功能（配置驱动，默认零开销）**：`clahe_clip > 0` 启用 CLAHE 预处理；`enable_lsd` 启用 LSD 线特征（`OrbResult.line_segments`）；`detect_and_compute` / `detect` 新增 `mask` 参数
 - **`orb_match_flann`**：FLANN + LSH 近似最近邻匹配（KNN + Lowe ratio test），大规模特征时优于 BF
 - **日志去重**：仅检出数量变化时打印，避免逐帧刷盘
 
@@ -363,7 +311,7 @@ cmake --preset x64-debug-manifest
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
 | [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考、SSE 解析器（4 格式自动识别）、LRU+TTL+磁盘持久化缓存、多后端并发池 | STATIC | [docs](docs/ai/client/) |
-| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，配置驱动）：**布局抽象**（`LayoutKind` image/sequence，注册时声明布局，DAG 构建时校验兼容性）；13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）+ **融合算子 `conv_bn_silu`**（推理态 conv→bn→silu 单 pass 融合）；**DAG 自动推导**（`fuse_conv_bn_silu` pass 在 build() 把 conv2d→bn→silu 叶子链自动折叠为融合节点）；**路由一致性**（`DAGBuildResult.connections` 保存融合后生效连接，DAG 前向用 `dag->connections` 而非原始 `config.connections`，bf6459c）；**融合算子 GPU 化（964de7b）**（silu GPU 核 forward+backward + CBS 推理单一 shader（BN 权重预合成）+ 训练态子链 forward_device 委托 + dispatch 计数观测；**推理融合 CBS GPU 已生效**（dispatch 0→16 实证）；**训练端 GPU 全 DAG 已达成**（批处理已真正启用，is_batching=true，dispatch_count=2100）；**DX12(HLSL) 补齐 CBS/silu（2026-09-02）**：`cbs_shader.h` 新增 `k_conv_bn_silu_forward_hlsl`、`elementwise_shader.h` 新增 silu 前/反向 HLSL，按 `compute_context.backend()==directx12` 选 HLSL，双后端测试 `test_gpu_dx12_cbs_silu` 对拍 PASSED（max\_diff~1e-7）——silu/CBS 已领跑 DX12 原生，conv2d/bn/dense/pooling/activation 仍仅 GLSL、DX12 下回退 CPU；融合开关字段更名 `NetworkConfig::operator_fusion`（默认开，pass 辅助函数 `fuse_conv_bn_silu(config)` 不变）））；**注册根治**（`ensure_built_in_registered()` 幂等入口，ConfigParser 自动触发，消除 45+ 处 force_register 冗余）；**CMake 拆分**（`mylib_ai_neural_network` 独立目标）；YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器（connections→拓扑序+张量路由）、DAGTrainer（按 connections 拓扑执行前向/反向，支持 skip connection，检测损失走 **整批 [B,C,H,W] 一次前向（标准 BN 语义）+ 逐样本损失/梯度切片 + 整批一次反向**，Phase4 批化；val/test 评估：按 `val_interval`/`test_on_finish` 在验证间隔/训练结束处做 **no_grad 纯推理**取 val_loss/test_loss，索引走 **Dataset 基类统一 `indices_by_split` 接口**（空则回退 train），彻底去特化，可视化保留在 image 数据集）、TaskAlignedAssigner 目标分配（`align=score^α×IoU^β`，topk=13，已接入损失令 CIoU/DFL 真值梯度在正样本生效）、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset（COCO 多框 target，`indices_by_split` override）、InferenceEngine DAG 模式+DFL decode+NMS、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler、**推理 DAG GPU 混合路径已接通**（`execute_dag_forward_` 设备一致性 + 最少传输：source/单输入 GPU 前向 `store_compute` 保留 GPU 数据、GPU→GPU 零传输、多输入后层自下载；`test_gpu_cpu_benchmark` 推理端放开 guard、30 轮 GPU 推理跑通不再崩溃、GPU/CPU 输出 max_diff=0 完全一致）；**GPU 权重驻留 + SPPF 整链 GPU 前向（1.14.17）**（Parameter 版本号 `version()/touch()` 置脏、conv2d/dense 权重 GPU 驻留零重传 `ensure_params_on_gpu()`、BN 训练态统计驻留 GPU 零下载、Dense GPU backward 修复、SPPF 整链 GPU 驻留前向 `forward_device` 子链委托，C2f 待 GPU 通道切分 shader）；**GPU 大图切分保护（1.14.18）**（RHI `device_info` 新增 `max_compute_work_group_count[3]`/`max_storage_buffer_size`（GL 真实查询、DX12 保守默认），`compute_context` 暴露 `device_limits()`/`max_tile_elements()`（16M 兜底）；conv2d GEMM 路径 col 缓冲改单 tile 复用分配、切分预算按设备限制推导、dispatch 组数夹紧，目标修复 YOLOv8 batch=16 大图 GL 0x1281 嫌疑）；**显存监控 + GL 错误链路（1.14.19）**（`compute_context` 接入 `query_vram()` 显存监控（GPU 专属 TU 实现；GL NVX 扩展→DXGI 回退，DX12 挂起返回不可用），≥64MB 大缓冲分配 `_log` 写盘、分配失败 `_war` 告警显存水位；RHI GL dispatch 错误转译经 `take_last_error()` 传播至 `result.error_message`；回归测试 `yolo_first_layer_batch16_tile` 确认 batch=16 大图崩溃已修复） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
+| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，配置驱动）：**布局抽象**（`LayoutKind` image/sequence，注册时声明布局，DAG 构建时校验兼容性）；13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）+ **融合算子 `conv_bn_silu`**（推理态 conv→bn→silu 单 pass 融合，GPU 已生效）；**DAG 自动推导**（`fuse_conv_bn_silu` pass）+ **路由一致性**（`DAGBuildResult.connections` 保存融合后生效连接）；**注册根治**（`ensure_built_in_registered()` 幂等入口，消除 45+ 处 force_register 冗余）；**CMake 拆分**（`mylib_ai_neural_network` 独立目标）；YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器、DAGTrainer（按 connections 拓扑执行前向/反向，检测损失走整批 [B,C,H,W] 一次前向 + 逐样本损失/梯度切片 + 整批一次反向；val/test 评估走 Dataset 基类统一 `indices_by_split` 接口）、TaskAlignedAssigner 目标分配、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset、InferenceEngine DAG 模式+DFL decode+NMS、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler；**GPU 权重驻留**（Parameter 版本号置脏、conv2d/dense 权重 GPU 驻留零重传、BN 训练态统计驻留 GPU、SPPF 整链 GPU 驻留前向）；**GPU 大图切分保护**（RHI `device_info` 设备限制 + `max_tile_elements()` 16M 兜底）；**显存监控 + GL 错误链路**（`query_vram()`、大缓冲分配落盘、dispatch 错误经 `take_last_error()` 传播） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
 | [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
 
@@ -383,10 +331,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎、动画引擎（easing/tween/animation_manager）、console_output 控件（ANSI 色/环形缓冲）、TreeView
-控件、Markdown 渲染器、Dock 停靠系统（旧坐标快照 HTML 已移除）、**声明式+无阻塞重构**：主题令牌（theme_tokens 解析 `${pal.xxx}` 与切换订阅，S0）＋
-声明式地基（`ui_node` IR＋代码内联 DSL＋数据绑定骨架＋声明式编译器，S1）＋ 声明式布局引擎（约束＋两趟求解 box_solver，S2）＋
-无阻塞异步（后台调度+回投+主循环去忙等，S3）＋ HTML 语义声明＋JS 声明式绑定（与 DSL 同 IR，S4）＋ 无边框外壳（frameless_window 声明式工厂，S4.5）＋ 验收修补 T1–T3：声明式 view 视图（`declarative/view`，挂载 scene + resize 重排 + 扣除自绘标题栏高抹除占画布 + `lifetime_token`）、sdl2 资源析构安全（`m_owns_renderer` 防二次释放 / device 悬垂消除）、`window_ui_demo` 交互式验收程序（`tests/ui/window_ui_demo.cpp`）｜ STATIC | [docs](docs/ui/window_ui/) |
+| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎、动画引擎（easing/tween/animation_manager）、console_output 控件（ANSI 色/环形缓冲）、TreeView 控件、Markdown 渲染器、Dock 停靠系统（旧坐标快照 HTML 已移除）、**声明式+无阻塞重构**：主题令牌（theme_tokens，S0）＋声明式地基（`ui_node` IR＋代码内联 DSL＋数据绑定骨架＋声明式编译器，S1）＋声明式布局引擎（约束＋两趟求解 box_solver，S2）＋无阻塞异步（后台调度+回投+主循环去忙等，S3）＋HTML 语义声明＋JS 声明式绑定（与 DSL 同 IR，S4）＋无边框外壳（frameless_window 声明式工厂，S4.5）＋验收修补 T1–T3（声明式 view 视图、sdl2 资源析构安全、`window_ui_demo` 交互式验收程序） | STATIC | [docs](docs/ui/window_ui/) |
 | [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 双缓冲差异渲染（逐格 diff + 单次写入 + 无变化零 I/O）+ 屏幕归属协调（多画布叠加处理）、UTF-8/CJK 支持、交互控件（TextInput/Spinner/ListView/TreeView/InteractiveMenu）、OpenCode 主题 | HEADER_ONLY | — |
 
 ## 统一错误处理
@@ -498,174 +443,47 @@ My_lib/
 │   ├── window_ui_dev_log.md
 │   └── 项目开发统合文档.md
 ├── examples/                       # 示例程序
-│   ├── ai_cli/                     # AI 命令行示例
-│   │   ├── src/                    # 前后端职责拆分模块
-│   │   │   ├── common/             # 平台工具 + 线程安全日志环
-│   │   │   ├── frontend/           # 前端客户端（只读 + 只发送）
-│   │   │   └── server/             # 后端服务（路由/解析/IPC/性能采集）
-│   │   ├── docs/
-│   │   │   └── API.md              # 后端 API 文档
-│   │   ├── tools/                  # train_models 训练工具
-│   │   ├── CMakeLists.txt
-│   │   ├── main.cpp                # 前后端分派入口（瘦身）
-│   │   └── README.md
+│   ├── ai_cli/                     # AI 命令行示例（前后端职责拆分）
 │   ├── docker-helper/              # Docker 容器管理平台示例
-│   │   ├── core/
-│   │   ├── res/
-│   │   ├── web/
-│   │   ├── CMakeLists.txt
-│   │   ├── main.cpp
-│   │   └── README.md
 │   ├── my-cloud/                   # 私有云系统示例（已搁置）
-│   │   ├── include/
-│   │   ├── src/
-│   │   ├── CMakeLists.txt
-│   │   └── README.md
 │   ├── 大庚剑阵/                   # WindowUI(SDL2) 飞剑粒子动画复刻
-│   │   ├── index.html              # three.js 原型
-│   │   ├── sword_formation.cpp     # C++ 复刻实现
-│   │   └── CMakeLists.txt
 │   ├── CMakeLists.txt
 │   └── demo_terminal_ui.cpp
 ├── include/                        # 头文件（混合库：header-only + 编译单元声明）
 │   ├── adb/                        # ADB 设备管理
 │   ├── AI/
 │   │   ├── client/                 # LLM 统一客户端
-│   │   ├── network/                # 神经网络框架
-│   │   │   ├── api/                # 训练/推理/数据加载 API
-│   │   │   ├── Compatible/         # YOLOv8 / GGUF / GPU 兼容层
-│   │   │   ├── core/               # 张量、激活、损失、优化器
-│   │   │   ├── gpu/                # 计算着色器
-│   │   │   ├── layers/             # 网络层实现
-│   │   │   ├── models/             # 网络模型
-│   │   │   └── rl/                 # 强化学习
+│   │   ├── network/                # 神经网络框架（旧分支，已停止维护）
+│   │   ├── neural_network/         # 神经网络（新分支，配置驱动）
 │   │   ├── inference/              # AI 黑盒推理框架（AI::inference，from()链式API）
 │   │   ├── tts/                    # 语音合成接口
 │   │   └── README.md
 │   ├── audio/                      # 音频系统（SDL2 后端、多轨道混音）
-│   ├── communication/              # 进程间通信与外部工具集成
-│   │   ├── aria2/                  # aria2 下载 RPC
-│   │   ├── docker/                 # Docker IPC
-│   │   ├── ffmpeg/                 # FFmpeg 音视频处理
-│   │   ├── python/                 # Python 集成（venv/uv）
-│   │   ├── whisper/                # Whisper 语音识别
-│   │   └── README.md
+│   ├── communication/              # 进程间通信与外部工具集成（aria2/docker/ffmpeg/python/whisper）
 │   ├── config/                     # JSON 配置管理
-│   ├── CV/                         # 计算机视觉模块
-│   │   ├── algo/                   # 算法（ORB 特征检测、Felzenszwalb 分割）
-│   │   ├── capture/                # 屏幕捕获（DXGI）、窗口管理
-│   │   ├── camera/                 # 相机采集（RgbCamera）
-│   │   ├── concepts/               # 图像概念与适配器
-│   │   ├── gpu/                    # GPU 后端（RHI OpenGL/DX12）
-│   │   ├── hash/                   # 图像哈希（aHash/dHash/pHash/颜色直方图）
-│   │   ├── interpolation/          # 帧插值（光流法）
-│   │   ├── io/                     # stb_image load/save
-│   │   └── scaling/                # 图像缩放（Lanczos/CAS锐化）
-│   ├── debug/                      # 调试工具集与测试框架
-│   │   └── test/                   # debug::test 单元测试框架
+│   ├── CV/                         # 计算机视觉模块（algo/capture/camera/concepts/gpu/hash/interpolation/io/scaling）
+│   ├── debug/                      # 调试工具集与测试框架（debug::test 单元测试框架）
 │   ├── file/                       # 跨平台文件/路径操作
 │   ├── id/                         # 唯一标识符生成
-│   ├── message/                    # 日志/通知/进度条/Node 子系统
-│   │   ├── api/
-│   │   ├── core/
-│   │   ├── fmt/
-│   │   └── node/
+│   ├── message/                    # 日志/通知/进度条/Node 子系统（api/core/fmt/node）
 │   ├── module_loader/              # 动态模块加载
-│   ├── mylib/                      # 项目级公共类型
-│   │   └── result.hpp              # 统一错误处理 result<T, E>
-│   ├── network/                    # TCP/UDP/HTTP 网络通信
-│   │   ├── api/                    # HTTP 客户端/服务器高层 API
-│   │   └── core/                   # 协议解析、连接、组播发现
-│   ├── parser/                     # 文本解析统一模块
-│   │   ├── argparse/               # 命令行参数解析
-│   │   ├── core/                   # 通用文本流
-│   │   ├── html/                   # HTML 解析/DOM/序列化/JS 桥接
-│   │   ├── json/                   # JSON 解析
-│   │   ├── onnx/                   # 标准 ONNX protobuf 解析/序列化
-│   │   └── yaml/                   # 通用 YAML 解析
-│   ├── rhi/                        # 渲染硬件接口
-│   │   ├── asset/                  # 资产加载
-│   │   ├── debug/                  # 调试与性能分析
-│   │   ├── directx12/              # DX12 后端
-│   │   ├── glfw/                   # GLFW 窗口后端
-│   │   ├── material/               # 材质系统
-│   │   ├── opengl/                 # OpenGL 后端
-│   │   ├── postprocess/            # 后处理特效
-│   │   ├── scene/                  # 场景图
-│   │   ├── sdl2/                   # SDL2 窗口后端
-│   │   ├── utils/
-│   │   ├── webui/                  # WebUI 后端（HTTP/WebSocket/WebGL）
-│   │   └── window/                 # 窗口抽象
+│   ├── mylib/                      # 项目级公共类型（result.hpp 统一错误处理）
+│   ├── network/                    # TCP/UDP/HTTP 网络通信（api/ + core/）
+│   ├── parser/                     # 文本解析统一模块（argparse/core/html/json/onnx/yaml）
+│   ├── rhi/                        # 渲染硬件接口（asset/debug/directx12/glfw/material/opengl/postprocess/scene/sdl2/webui/window）
 │   ├── thread/                     # 高性能线程池（已迁移到 runtime，转发头文件）
-│   ├── runtime/                    # 运行时基础设施（线程池 + 内存池 + 设备 + 注册表）
-│   │   ├── device/                 # 设备能力检测子模块（CPU/GPU/性能监视）
-│   │   │   ├── types.hpp           # cpu_arch / cpu_feature / gpu_kind / gpu_backend、cpu_info / gpu_info / device_info
-│   │   │   ├── cpu_info.hpp        # CpuProbe：CPU 指令集特性的跨平台查询/检测
-│   │   │   ├── gpu_info.hpp        # GpuProbe / GpuProbeService：可插拔 GPU 探测抽象
-│   │   │   ├── performance_monitor.hpp # PerformanceMonitor：帧时间/帧率/均值最值
-│   │   │   └── device.hpp          # query_device() / cached_device() 统一入口
-│   │   ├── memory/                 # 内存池子模块
-│   │   ├── registry/               # 通用注册表子模块（header-only + 占位 TU）
-│   │   │   ├── registry.hpp        # RegistryValue / KeyValueRegistry / registry() / thread_registry()
-│   │   │   └── type_registry.hpp   # TypeRegistry / register_type<T> / type_registry_index()
-│   │   ├── thread_pool.hpp         # 线程池（新位置）
-│   │   ├── task_token.hpp          # 任务令牌
-│   │   ├── runtime.hpp             # 统一入口
-│   │   └── runtime_config.hpp      # 配置结构
+│   ├── runtime/                    # 运行时基础设施（device/memory/registry + thread_pool/task_token）
 │   ├── UI/
 │   │   ├── declarative/            # 声明式重构（S0–S4.5）：ui_node IR / DSL / 编译器 / 布局引擎 / 异步 / 语义HTML / JS 绑定 / 无边框外壳
 │   │   ├── Terminal/               # 终端 UI
-│   │   └── Window/                 # 窗口 UI
-│   │       ├── adapter/            # 窗口适配器（SDL2/OpenGL/DX12/RHI）
-│   │       ├── backend/            # 渲染后端（SDL2/RHI）
-│   │       ├── control/            # 控件体系与 Mixin 组合
-│   │       │   ├── mixin/          # 6 个职责 Mixin 模块
-│   │       │   └── model/          # 内置控件实现
-│   │       ├── core/               # 窗口核心抽象
-│   │       └── utils/
+│   │   └── Window/                 # 窗口 UI（adapter/backend/control/core/utils）
 │   ├── config.hpp
 │   ├── mylib_modules.h
 │   ├── stb_image.h
 │   ├── stb_truetype.h
 │   └── version.hpp
-├── res/                            # 资源文件与第三方二进制
-│   ├── bin/
-│   │   ├── ADB/                    # ADB 工具链（内容省略）
-│   │   ├── Ariac/                  # aria2c 可执行文件（内容省略）
-│   │   ├── FFMPEG/                 # FFmpeg 可执行文件（内容省略）
-│   │   └── whisper-runtime/        # Whisper Python 运行时（内容省略）
-│   ├── dataset/                    # 数据集
-│   ├── models/                     # 模型文件
-│   ├── apple_1.jpg
-│   ├── config.json
-│   ├── llm_config.json
-│   ├── output.jpg
-│   └── README.txt
-├── src/                            # 源文件实现
-│   ├── adb/
-│   ├── AI/
-│   ├── ai_network/
-│   ├── ai_network_gpu/
-│   ├── argparse/
-│   ├── communication/
-│   ├── config/
-│   ├── CV/
-│   ├── debug/
-│   ├── file/
-│   ├── id/
-│   ├── message/
-│   ├── module_loader/
-│   ├── network/
-│   ├── parser/
-│   ├── rhi/
-│   ├── rhi_dx12/
-│   ├── rhi_opengl/
-│   ├── thread/
-│   ├── UI/
-│   ├── ui_core/
-│   ├── ui_rhi/
-│   ├── ui_sdl2/
-│   └── CMakeLists.txt
+├── res/                            # 资源文件与第三方二进制（bin/dataset/models 等）
+├── src/                            # 源文件实现（与 include 模块对应，另含 ai_network/ai_network_gpu/ui_core/ui_rhi/ui_sdl2/rhi_dx12/rhi_opengl）
 ├── tests/                          # 单元/集成测试（debug::test 框架，按模块分目录）
 │   ├── ai/                         # AI 网络/GPU/卷积/YOLOv8/训练/DAG 测试
 │   ├── message/                    # 消息系统测试
@@ -679,8 +497,7 @@ My_lib/
 │   ├── mycloud/                    # my-cloud 私有云系统测试
 │   ├── core/                       # 基础模块测试（config/argparse/id/file）
 │   ├── misc/                       # 独立测试
-│   ├── release/                    # 可执行程序输出目录（按模块分子目录）
-│   └── CMakeLists.txt
+│   └── release/                    # 可执行程序输出目录（按模块分子目录）
 ├── .gitignore
 ├── CHANGELOG.md
 ├── CMakeLists.txt
@@ -705,11 +522,11 @@ My_lib/
 **职责划分原则**：前端只负责「读取并向后端发送信息」（提交训练配置、轮询取回展示），前端进程不再自执行系统命令；性能监控从前端进程迁移至服务端。
 
 **模块结构**（`examples/ai_cli/src/`）：
-- `src/common/`：平台工具（`common.h/cpp`，`get_exe_dir`/`get_resource_path`/PID/时间格式化）+ 线程安全日志环（`log_ring.h/cpp`，全局 `g_log_ring`）
-- `src/server/`：`training_parser`（表驱动解析 map「每个 tool 一张正文特征→事件令牌表」+ `TrainingState` 状态库）、`training_ipc`（ProcessPipe 拉起 `tools/train_models`、任务生命周期）、`vision_ipc`（ProcessPipe 常驻管理 `tools/vision`，`submit_vision_detect` 提交帧检测）、`sysinfo`（系统性能采集 + 服务端定时缓存）、`server_http`（HTTP 路由 / vision 真实推理 IPC / 模拟 AI（chat/tts）/ `run_server`）
+- `src/common/`：平台工具 + 线程安全日志环（`log_ring`）
+- `src/server/`：`training_parser`（表驱动解析 + `TrainingState` 状态库）、`training_ipc`（ProcessPipe 拉起 `tools/train_models`）、`vision_ipc`（常驻管理 `tools/vision`）、`sysinfo`（系统性能采集 + 定时缓存）、`server_http`（HTTP 路由 / 模拟 AI / `run_server`）
 - `src/frontend/`：前端客户端（只读 + 只发送、`run_frontend`，含 `run_vision_page` 视觉检测子界面）
 
-**后端 API**：`GET /api/sysinfo` 返回服务端每约 1 秒定时缓存的 CPU/内存/GPU/显存，前端轮询取回；各 API 职责与期望输入/输出结构见 [API 文档](examples/ai_cli/docs/API.md)。
+**后端 API**：`GET /api/sysinfo` 返回服务端每约 1 秒定时缓存的 CPU/内存/GPU/显存，前端轮询取回；各 API 详见 [API 文档](examples/ai_cli/docs/API.md)。
 
 **详细文档：** [ai-cli 示例程序文档](examples/ai_cli/README.md)
 
@@ -717,14 +534,13 @@ My_lib/
 
 `examples/大庚剑阵/sword_formation.cpp`：用本库的 WindowUI + SDL2 复刻原 three.js 原型（`index.html`）的「青竹蜂云剑」飞剑粒子群动画，500 把剑、四种阵型（莲花 / 护盾 / 游龙 / 大庚）与全部物理参数一一对齐。
 
-- **交互替换**：MediaPipe 手势识别 → 鼠标跟随（鼠标位置 unproject 到 z=0 平面作为剑阵中心）+ 按住键切阵型（左键护盾 / 右键大庚 / 中键游龙 / 松开莲花），滚轮缩放阵型（跨阵型保持、不被相机推拉抵消），右下角滑块实时增减剑数（50~1200），ESC 退出。
-- **挂载手势识别（1.14.29）**：「摄像机」按钮右侧「挂载手势识别」按钮挂载/卸载 ORB 关键点分布规则检索引擎——握拳→剑盾护体、摇滚→大庚剑阵、枪指/剑指→游龙随行、张掌→莲花现世；手势激活时优先于鼠标控制阵型与目标（手部质心 → 窗口坐标映射），相机与预览共用（帧获取与 ORB 只做一次）。详见 [示例 README](examples/大庚剑阵/README.md)。
-- **炫彩剑阵**：左下角「炫彩剑阵」按钮切换 RGB 灯效模式——每把剑按黄金角分址 + 时间旋转，形成流动彩虹；关闭后恢复自定义颜色。
-- **调色盘**：左下角「调色盘」按钮展开 HSV 色盘面板（圆形色相环 + 正方形饱和度/明度方块），用户可自定义剑阵颜色；炫彩模式与自定义颜色互不干扰。
-- **性能架构**：SoA 连续存储 + 无状态 system 管线（formation/steering/projection）+ 软件 framebuffer（CPU 写 RGBA，每帧仅一次纹理上传 + 一次 blit），避免逐件即时绘制的掉帧。
-- **鱼群分离**：均匀空间哈希网格做 O(n) 多邻居分离（替代原型「只比较前一柄剑」），剑群移动时保持体积、不坍缩成一条线。
-- **窗口**：走库的高级封装 `declarative::create_frameless_window`（无边框 + 自绘标题栏，标题栏随窗口 resize 正确更新）。
-- **构建/运行**：`cmake --build build --config Release --target example_dageng_sword_formation`，产物在 `build/bin/Release/大庚剑阵/`；构建后自动复制 MSVC 运行时 DLL（vcruntime140.dll 等）到输出目录。
+- **交互**：鼠标跟随 + 按住键切阵型、滚轮缩放、滑块增减剑数（50~1200）、ESC 退出；**挂载手势识别（1.14.29）**：ORB 关键点分布规则检索引擎——握拳→剑盾护体、摇滚→大庚剑阵、枪指/剑指→游龙随行、张掌→莲花现世（中位数过滤 → 粗网格聚类 → 指簇/散布/紧凑度三特征 → 规则表模糊打分 → 滞回防抖），手势激活时优先于鼠标控制
+- **炫彩剑阵 + 调色盘**：RGB 灯效模式（黄金角分址 + 时间旋转）；HSV 色盘面板自定义剑阵颜色
+- **性能架构**：SoA 连续存储 + 无状态 system 管线（formation/steering/projection）+ 软件 framebuffer（CPU 写 RGBA，每帧仅一次纹理上传 + 一次 blit）；均匀空间哈希网格做 O(n) 多邻居分离（鱼群分离）
+- **窗口**：走库的高级封装 `declarative::create_frameless_window`
+- **构建/运行**：`cmake --build build --config Release --target example_dageng_sword_formation`；构建后自动复制 MSVC 运行时 DLL
+
+详见 [示例 README](examples/大庚剑阵/README.md)。
 
 ### my-cloud — 私有云存储系统
 
@@ -733,25 +549,6 @@ My_lib/
 > 重新评估条件：待 RHI WebUI 协议层与 Window UI 控件体系稳定、端到端文件上传/下载/预览流程验证通过后再行恢复。
 
 **my-cloud** 是私有云存储示例程序，提供文件管理、共享和预览功能。采用分离架构，包含桌面客户端（Window UI）和服务器（WebUI + REST API）。
-
-**功能：**
-- 文件上传、下载、删除、移动
-- 文件夹创建和导航
-- 仿百度网盘 Web 界面
-- 自定义 JSON 持久化数据库
-- 文件类型筛选
-
-**快速开始：**
-```bash
-# 构建
-cmake --build --preset x64-debug --target my-cloud my-cloud-server
-
-# 启动服务器
-./build/examples/my-cloud/Debug/my-cloud-server.exe --port 8080
-
-# 浏览器访问 WebUI
-# http://localhost:8080
-```
 
 **详细文档：** [my-cloud 示例程序文档](examples/my-cloud/README.md)
 
@@ -765,28 +562,7 @@ cmake --build --preset x64-debug --target my-cloud my-cloud-server
 
 **未来规划：** 守护进程继续使用 Web 界面，供内网不同计算机远程访问；前端的桌面端考虑引入当前主线之一的 Window UI 框架做验证与示例，提供本地原生操作体验。Web 与 Window UI 互补共存。
 
-**核心功能：**
-- 前后端分离架构（server / frontend 双模式）
-- HTTP 服务托管 Web 管理界面
-- RESTful API 驱动（14 个 API 端点）
-- Docker IPC 客户端封装（`docker_ipc::docker_client`）
-- 线程安全的内存日志环（1000 条上限）
-- 跨平台：Linux 完整实现，Windows 空 API 桩
-
-**快速开始：**
-```bash
-# 构建
-cmake --build build --target docker-helper
-
-# 启动后端守护进程
-./build/examples/docker-helper.exe server --port 8080
-
-# 浏览器访问
-# http://127.0.0.1:8080/docker-web
-
-# 前端模式（自动拉起后端）
-./build/examples/docker-helper.exe
-```
+**核心功能：** 前后端分离架构（server / frontend 双模式）、HTTP 服务托管 Web 管理界面、RESTful API 驱动（14 个 API 端点）、Docker IPC 客户端封装（`docker_ipc::docker_client`）、线程安全的内存日志环（1000 条上限）、跨平台：Linux 完整实现，Windows 空 API 桩。
 
 **详细文档：** [docker-helper 示例程序文档](examples/docker-helper/README.md)
 
@@ -819,78 +595,20 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/ai/test_yolov8.cpp` | YOLOv8 GPU 训练完整测试 |
 | `tests/ai/test_yolov8_variant.cpp` | YOLOv8 yaml scales 变体加载与构建 |
 | `tests/ai/test_model_save.cpp` | 模型保存格式（.pt/.json）测试 |
-| `tests/ai/test_inference_framework.cpp` | AI 黑盒推理框架测试（debug::test，结果类型/设备/注册表/can_load/YOLOv8 端到端，6 项） |
-| `tests/ai/test_ai_network.cpp` | AI 网络兼容层测试 |
+| `tests/ai/test_inference_framework.cpp` | AI 黑盒推理框架测试（6 项） |
 | `tests/ai/test_gpu_backward.cpp` | GPU 反向传播正确性测试 |
 | `tests/ai/test_gl_layer_consistency.cpp` | GL vs CPU 逐层一致性对拍 |
-| `tests/cv/test_cv_scaling.cpp` | CV 图像缩放测试（5 组） |
-| `tests/cv/test_cv_hash.cpp` | CV 图像哈希测试（4 组） |
-| `tests/cv/test_cv_interpolation.cpp` | CV 帧插值测试（3 组） |
-| `tests/cv/test_cv_algo.cpp` | CV 算法测试（2 组） |
-| `tests/cv/test_cv_orb.cpp` | CV ORB 特征检测测试与实时演示（合成低纹理基准/网格均匀性/三种匹配/复用实例稳定性） |
-| `tests/cv/test_cv_io.cpp` | CV IO 测试（1 组） |
-| `tests/rhi/test_rhi.cpp` | RHI 核心测试 |
-| `tests/rhi/test_rhi_opengl.cpp` | OpenGL 后端测试 |
-| `tests/rhi/test_rhi_dx12.cpp` | DX12 后端测试 |
+| `tests/ai/neural_network/test_yolov8_batch_train.cpp` | YOLOv8 整批 [B,C,H,W] 训练路径测试（Phase4） |
+| `tests/cv/`（scaling/hash/interpolation/algo/orb/io） | CV 各子模块测试 |
+| `tests/rhi/`（test_rhi / test_rhi_opengl / test_rhi_dx12） | RHI 核心与后端测试 |
 | `tests/ui/test_terminal_ui.cpp` | 终端 UI 单元测试（40 项） |
 | `tests/ui/test_window_ui.cpp` | 窗口 UI 单元测试（91 项） |
-| `tests/runtime/test_thread.cpp` | 线程池测试 |
-| `tests/runtime/test_device.cpp` | 设备能力检测测试（CPU 指令集/GPU 服务/性能监视，6 项） |
-| `tests/runtime/test_registry.cpp` | 通用注册表测试（键值/类型注册，12 项） |
-| `tests/core/test_config.cpp` | 配置管理测试 |
-| `tests/core/test_file.cpp` | 文件操作测试 |
-| `tests/core/test_id.cpp` | UID 测试 |
-| `tests/message/test_message.cpp` | 消息系统测试 |
-| `tests/message/test_message_comprehensive.cpp` | 消息系统综合测试 |
-| `tests/message/test_message_fmt.cpp` | 消息格式化测试 |
-| `tests/message/test_message_node.cpp` | 消息节点测试（14 项） |
-| `tests/network/test_network.cpp` | 网络通信测试 |
-| `tests/network/test_network_api.cpp` | 网络 HTTP API 测试 |
-| `tests/ai/test_network_minimal.cpp` | 网络最小化测试 |
-| `tests/network/test_httplib_direct.cpp` | HTTP 客户端直连测试 |
-| `tests/communication/test_communication.cpp` | IPC 通信测试 |
-| `tests/communication/test_python.cpp` | Python 集成测试 |
-| `tests/communication/test_aria2.cpp` | aria2 下载测试 |
-| `tests/communication/test_ffmpeg.cpp` | FFmpeg 处理测试 |
-| `tests/communication/test_ffmpeg_error.cpp` | FFmpeg 错误处理测试 |
-| `tests/communication/test_adb.cpp` | ADB 设备测试 |
-| `tests/communication/test_whisper.cpp` | Whisper 语音识别测试 |
-| `tests/misc/test_simple.cpp` | 简单功能测试 |
-| `tests/ai/test_train_debug.cpp` | 训练调试测试 |
-| `tests/ai/neural_network/test_yolov8_batch_train.cpp` | YOLOv8 整批 [B,C,H,W] 训练路径测试（Phase4，B>1 标准 BN 语义，验证有限无 NaN） |
+| `tests/runtime/`（test_thread / test_device / test_registry） | 线程池 / 设备能力检测 / 注册表测试 |
+| `tests/core/`（test_config / test_file / test_id） | 基础模块测试 |
+| `tests/message/`（test_message / test_message_comprehensive / test_message_fmt / test_message_node） | 消息系统测试 |
+| `tests/network/`（test_network / test_network_api / test_httplib_direct） | 网络通信测试 |
+| `tests/communication/`（test_communication / test_python / test_aria2 / test_ffmpeg / test_ffmpeg_error / test_adb / test_whisper） | 通信模块测试 |
 | `examples/demo_terminal_ui.cpp` | 终端 UI 可视化演示（示例程序） |
-
-## 最近更新
-
-**最新版本**: 1.14.34 (2026-09-22)
-
-**2026-09-22（neural_network 修复 SPPF GPU 反向链序 + 设备下发 + DX12 TEMP-PROBE 清理）**：① **SPPF `backward_gpu_tensor` 子链顺序写反**——`cv1_chain`/`cv2_chain` 数组 `{silu,bn,conv}` 却 `k=2..0` 倒走 ⇒ 实际 conv→bn→silu，BN 收到 `4*oc` 通道梯度报「形状不匹配」，再级联 `run_gpu_backward`「GPU backward 路径不可用」；改为正序遍历与 CPU/C2f 一致。② **`forward_device` 漏 `push_device(slice_op_/add_op_)`**——两编排原语不在 `subs_`，设备未下发则反向累加 `forward_multi_device` 静默走 CPU（「梯度累加返回 CPU 结果」）；与 C2f 同款补齐。约束对齐：设备一致性（算子假设前后与自身设备一致）+ 最小上下载（仅缺默认数据时自传）。③ **DX12 TEMP-PROBE 清理**——删 InfoQueue 全量 `|ERR|` 转储（「Ignoring InitialState」误报源）、恢复调试层仅 `_DEBUG`、buffer `InitialState` 改 `COMMON`。④ ~~**D5 隔离收窄（未修）**~~ → **同日已修（gather 化 + 门禁开闸）**，见本页「D5 已修」节。GPU 相关 **22 项测试全绿**；D5 修复后六项验收再全绿。详见 CHANGELOG `[Unreleased]`。
-
-**2026-09-17（neural_network 关闭 Concat GPU 前向的两扇「一致性」门）**：`ConcatOperator::forward_multi_device` 的宿主侧只按各输入 `shape[dim_]` 收集 `dim_sizes`，而 GPU 核定位源元素用的 `prefix`/`suffix`/输出尺寸**一律取自 `inputs[0]`** ⇒ ① **非拼接维度不一致**（in0 `[1,4,6,6]`（`suffix=36`）+ in1 `[1,4,5,5]`（100 元素，下标 `0..99`）⇒ 核内对 in1 取到 `src` 最大 `(0*4+3)*36+35 = 143` ⇒ **越界读 44 个 float**）；② **形状×元素数不一致**（in1 声明 `[1,4,6,6]`（`prod=144`）而缓冲只有 100 元素 ⇒ 同形越界，且因 `has_shape()` 的形状分支 `continue` 而**绕过**唯一能发现 `total % (prefix*suffix) != 0` 的元素数反推分支）。两者都**返回 success、输出仍在 GPU**，而 CPU 前向在同形下会以「输入形状在非拼接维度上不一致」响亮拒绝。修法：在 `dim_sizes` 收集循环内补守卫（形状来源统一为 `gpu.shape()` → 否则 `cpu.shape()`；rank / 非拼接维 / `prod != element_count()` 一律 `return cpu_fallback()`，与「非全 GPU」共用**唯一**出口，`cpu_fallback`/shader/push constant 一行未改）。实测 `test_gpu_concat_layout` **16/16**（14 → 15 → 16；修复前红 `ok=1 took_shader=1`、修复后绿 `ok=0 took_shader=0`，两次独立反例实验各**恰好 1 条红** + 逐字节还原）、`test_gpu_c2f` **22/22**（`dag_fanout` `1.49012e-08`）、两 benchmark 各 2/2；**未移动任何数值基线**（首轮 `22.8506`；末轮 CPU `14.4215` / GL `14.7069` / DX12 `15.2509`；dispatch `20910`）。⚠️ 本项属 **guard-only（防护性）**：**未找到** shape↔count 不一致的生产者（`set_shape()` 35 处调用点逻辑自洽），**不得**写成已证缺陷；`prod == 0` 的安全性依据是**读界论证**（核内可读下标上界恒为 `prod(shp)-1`）。残留：`cpu_fallback` 本体对 shape↔count 不一致**是盲的**（无 cpu 镜像时补 0 ⇒ 返回「形状自洽的零填充 success」）等，详见 CHANGELOG `[1.14.32]`。
-
-**2026-09-17（neural_network 修复 BatchNorm 训练态 GPU 前向不清自身 CPU 反向缓存）**：`BatchNormOperator` 训练态 GPU 前向是唯一「不写自身 CPU 反向缓存」的前向形态（避免批量录制批内强制 GPU→CPU 同步），而 `sync_cpu_backward_cache_from_gpu()` 的快速路径与 `backward()` 的惰性取回入口都以「`cached_xhat_` 非空」早退 ⇒ 该判据退化为**一次性闩锁** ⇒ **第 2 个 batch 起沿用第 1 个 batch 输入算出的 x̂/inv_std/统计量、却对本轮 dy 求导**（**静默陈旧梯度**；正向输出仍正确，缺陷只在「GPU 前向 → 回退 CPU 反向」链上）。修法：训练态 `forward_gpu_impl` 在**两次 dispatch 都成功后**清空 `cached_xhat_`/`cached_inv_std_`/`cached_batch_mean_`/`cached_batch_var_`（失败路径不清——失败会回退 CPU 前向，保留上一轮缓存才可用；**只失效 CPU 缓存、不动 `gpu_*` 驻留缓冲** ⇒ GPU 反向零传输复用不受影响）。测试：新增 GL/DX12「同一实例两轮**不同输入**」用例 + `test_gpu_c2f` 两轮用例第 2 轮换 seed（修复前红 `0.799752` / `0.787148`，阈值 `1e-3f`；反例实验恰好 3 条红、其余 24 条绿）。实测 `test_gpu_batch_norm` **5/5**、`test_gpu_c2f` **22/22**、`test_dag_trainer` 6/6、`test_optimizer` 9/9、`test_gpu_training_e2e` 1/1；**未移动任何数值基线**（`0.247555 → 0.00451149`、末轮 CPU `14.4215` / GL `14.7069` / DX12 `15.2509`、dispatch `20910`）。残留（未修，已登记）：`gpu_bwd_buffers_valid_` 只置真从无复位（P2 的镜像；**可达性为未做运行时复现的推断**）、无 DX12 设备时新用例为真空跑 PASS 而非 SKIP、窄场景由「陈旧缓存形状匹配 ⇒ success（错值）」变为「`cached_xhat_` 空 ⇒ `backward()` 形状校验失败」（下游 `_war` + `continue` 静默丢弃该算子反向，方向正确但属行为迁移）。
-
-**2026-09-17（大庚剑阵 挂载手势识别）**：示例新增「手势规则检索引擎」（`gesture_rule`/`gesture_result`/`gesture_rule_engine`，位于 `sword_formation.cpp` 匿名命名空间）——基于 ORB 关键点分布做手势模糊匹配：响应值中位数过滤背景噪声 → 粗网格密度聚类圈出手部 → 指簇数/横向散布/紧凑度三特征 → 规则表模糊打分（指簇 50% + 散布 25% + 紧凑度 25%，阈值 0.55）→ 连续 5 帧一致才提交、丢失 20 帧内保持上次结果（滞回防抖）。手势表：握拳→SHIELD 剑盾护体、摇滚→DAGENG 大庚剑阵、枪指/剑指→DRAGON 游龙随行、张掌→LOTUS 莲花现世。「摄像机」按钮右侧新增「挂载手势识别」按钮，挂载复用单实例相机逻辑（相机打开逻辑提炼为 `open_camera` lambda 供设备按钮与手势挂载共用），卸载后相机保留；`sword_painter` 新增 `set_gesture_active`/`set_gesture_mode`/`on_gesture_target`，手势激活时优先于鼠标控制剑阵模式与目标（手部质心 → 窗口坐标映射）；主循环重构：帧获取与 ORB 检测只做一次（预览显示与手势引擎共用），相机停止时立即交还鼠标控制权。示例文档：[examples/大庚剑阵/README.md](examples/大庚剑阵/README.md)。
-
-**2026-09-16（neural_network 修复 Concat 全 GPU 输入前向静默错值）**：`include/AI/neural_network/gpu/shaders/concat_shader.h` 的 concat 前向 kernel（GLSL/HLSL 各一份）有**两处**错：① 写侧按「每个输入占一段连续 `gid`」枚举输出（等价布局 `[i][p][c_i][s]`），而 CPU 参考是 `[p][c][s]` ⇒ `prefix > 1` 时后段**从未被写入**；② 读侧 `row * prefix + col`。按 CPU 语义重写为 `src = (p*ds_i + (c-cum_i))*suffix + s`。修复轮追加：宿主 `dim_sizes` 不自洽收敛到**单一 CPU 回退出口**（旧 `all_gpu = false; break;` 是门禁后的死赋值 ⇒ 缺 shape/host 的输入被**静默丢弃**）、push constant `[2]` 由死槽位 `prefix` 改放 `total_dim`、GL/HLSL 变体拆名（缓存键只认 `name`）。实测 `test_gpu_concat_layout` **14/14**（11 → 14，含 3 输入全 GPU + DX12/HLSL 真跑）、`test_gpu_c2f` 22/22、两 benchmark 各 2/2、`test_gpu_training_e2e` 1/1（`0.00451149`）、`test_dag_trainer` 6/6；**基线移动**：CPU `14.4215`（不变）/ GL `13.8194 → 14.7069` / DX12 `15.1286 → 15.2509` —— **GL 改前的「更低」是静默错值下的假象，不是更优**。可复现证据只用 `first_mismatch`（36/36/3/1）与 `prefix == 1` 的 `max_diff = 105`。
-
-**2026-09-16（neural_network 修复 `Optimizer::add_parameters` 清空语义）**：`src/AI/neural_network/training/optimizer.cpp` 的 `add_parameters` 首行即 `params_.clear(); state_.clear();`，与「`DAGTrainer` / `Trainer` 在算子上循环调用」的形态冲突 ⇒ 此前只有**拓扑序末位算子**的参数被优化器更新（YOLOv8 上即几乎只有 DETECT 头在学）。改为**累加注册**语义（删 2 行 `clear()`，并把契约写进 `optimizer.h`）后，两个调用点零改动即被一并修好；`max_grad_norm`（改由**全网**梯度范数计算裁剪比例）、`weight_decay`、Adam 的 `st.t` / `m` / `v` 的作用域随之从「末位算子」扩到**全部参数**。实测 `test_optimizer` 9/9、`test_dag_trainer` 6/6、`test_gpu_c2f` 22/22；**基线移动**：`test_gpu_training_e2e` `0.00450787 → 0.00451149`，三后端 benchmark 末轮 CPU `14.4215` / GL `13.8194` / DX12 `15.1286`（改前 4 位小数三后端同为 `14.2169`）。⚠️ 三后端末值为 **1.14.26 时点**：其中 GL/DX12 已由 1.14.27 的 concat 修复移动（见上行）。
-
-**2026-09-15（neural_network C2f GPU 前向+反向 + 反向设备感知路径）**：C2f 复合算子整链 GPU 化——新增 `_channel_slice`（通道区间拷贝）与 `_elementwise_add`（逐元素加）两个配置驱动内部 GPU 原语；`C2fOperator` 改为 `CompositeOperator + gpu::GpuOperator` 多继承，实现 GPU 驻留前向与反向（全链子算子委托，梯度不出 GPU）；`DAGTrainer::backward_once` 新增 GPU 常驻反向路径（上游梯度优先复用 GPU 零传输 + `TensorRouter` 单一权威机制防静默丢梯度）；新增 `gpu_path_telemetry` 静默回退可见化（对数级日志 + 测试断言）。GL benchmark GPU 真实 dispatch 11190→20910（+87%），test_gpu_c2f 扩充至 22 用例全绿。同时修复 DX12 批处理悬垂缓冲崩溃（shared_ptr 保活 storage buffer）。
-
-**2026-09-15（CV ORB 封装优化重构）**：`include/CV/algo/orb.h` / `src/CV/algo/orb.cpp` 重构——新增 `OrbDetector` 复用实例类（内部复用 cv::ORB 与灰度缓冲，逐帧零重复构建）；`OrbConfig` 参数穿透与低纹理调优（fast_threshold 默认 10、score_type、uniform_grid 均匀网格筛选替代全局 NMS）；可选 CLAHE 预处理与 LSD 线特征（`OrbResult.line_segments`，默认关闭零开销）；detect/detect_and_compute 支持 mask；新增 `orb_match_flann`（FLANN+LSH 近似最近邻匹配）；日志去重避免逐帧刷盘；便捷自由函数保留原签名向后兼容。`tests/cv/test_cv_orb.cpp` 扩充合成低纹理基准、匹配一致性与复用实例稳定性验证；MSVC Release 编译通过、test_cv_orb 运行通过。
-
-**2026-09-12（大庚剑阵新增功能 + WindowUI 修复）**：大庚剑阵示例新增**炫彩剑阵**（RGB 流动彩虹灯效，黄金角分址 + 时间旋转）、**HSV 调色盘**（圆形色相环 + 正方形饱和度/明度方块，用户自定义剑阵颜色）；CMakeLists 新增 MSVC 运行时 DLL 构建后自动复制（vcruntime140.dll 等）；WindowUI 修复自绘标题栏随窗口 resize 未同步的问题（`scene::on_resize` + `window_context::set_size` 均更新标题栏 bounds）。
-
-**2026-09-04（neural_network 模型管理）**：新增 `ModelManager` header-only 类（`include/AI/neural_network/models/model_manager.h`），提供模型文件管理功能：保存/加载 ONNX 和 JSON+伴生.bin 格式、模型列表、删除、验证图片目录管理。默认路径为 `程序所在目录/res/models/模型名称/`。同时新增 `ModelJsonParser`（`include/parser/json/model_json_parser.h`）支持 JSON + 伴生 .bin 文件格式。验证图片保存位置已更新为模型目录下 `validation/epoch_X`。共新增 32 个单元测试（17 ModelManager + 15 集成测试）。
-
-**2026-09-04（Linux include 路径适配）**：为 Linux（大小写敏感文件系统）修正 6 处头文件 `#include` 相对路径/扩展名错误（AI/network 的 gguf_gpu_backend.h、gguf_inference.h、gguf_quant.h，UI/Window/utils/event_converter.h，rhi/glfw/glfw_context_manager.h，mylib_modules.h），运行时/接口零改动，静态扫描可解析一致 3280→3287、库内 unresolved 归零。详见 CHANGELOG。
-
-**2026-09-03（WindowUI 声明式 + 无阻塞重构 S0–S4.5 + 验收修补 T1–T3）**：声明式重构全流程交付（详见 [UI/Window 模块文档](include/UI/Window/README.md) 与 [CHANGELOG](CHANGELOG.md)）——S0 主题令牌（`theme_tokens` `${pal.xxx}` + 切换订阅）、S1 声明式地基（`ui_node` IR + 内联 DSL + `data_binding` + `compiler`）、S2 布局引擎（`box_solver` 两趟求解替代硬编码坐标）、S3 无阻塞异步（后台调度 + `post_to_ui` 回投 + 主循环去忙等）、S4 HTML 语义声明 + JS 声明式绑定（与 DSL 同 IR）、S4.5 无边框外壳（`frameless_window` 声明式工厂 + RHI 窗口属性补齐）；旧坐标快照 HTML 机制已移除；T1 声明式 view 视图（挂载 scene + resize 重排 + 标题栏抹除 + `lifetime_token`）、T2 sdl2 析构安全、T3 `window_ui_demo` 交互式验收程序（终端选 SDL2/OpenGL/DX12 后端）。
-
-**2026-09-01（neural_network）**：融合算子 GPU 化（提交 964de7b）——silu GPU 核（forward+backward）+ CBS 推理单一 shader（BN 权重预合成）+ 训练态子链 forward_device 委托 + dispatch 计数观测（`rhi/compute_shader.h` `compute_shader_dispatcher::dispatch_count`）。**推理融合 CBS GPU 已生效**（dispatch 0→16 实证，GPU/CPU 输出一致）；**训练端 GPU 全 DAG 已达成**（批处理已真正启用，is_batching=true，dispatch_count=2100）。同时**纠正此前"训练端 GPU 全 DAG 验收达成"的误报**（当时融合算子纯 CPU 全走 CPU 回退，GPU dispatch 计数=0）。
-
-详细变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 技术债务与工程规范
 
@@ -1065,7 +783,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | YOLOv8 GPU batch>1 训练 | ✅ | DX12/OpenGL 双后端 batch=4 正常收敛，loss 从 22→19.6 趋势向下 |
 | DX12 三硬件队列 + 暂存池 | ✅ | RHI v1.4.0：DIRECT/COMPUTE/COPY 队列 + 256MB 有界暂存池 |
 | GL 加速链优化 | ✅ | 真 GEMM + Buffer/Descriptor 池 + 命令批处理；GL batch=4 反超 CPU |
-| AI 模块 Phase 1 调研 + DX12 路径启用 | ✅ | DX12 批处理悬垂缓冲崩溃已根因修复（1.14.20），`test_gpu_cpu_benchmark_dx12` 2/2 PASSED；详见下方 |
+| AI 模块 Phase 1 调研 + DX12 路径启用 | ✅ | DX12 批处理悬垂缓冲崩溃已根因修复（1.14.20），`test_gpu_cpu_benchmark_dx12` 2/2 PASSED |
 
 ### AI 模块 Phase 1 调研与 DX12 路径启用（2026-09-13）
 
@@ -1078,20 +796,18 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 - **H5**: Conv2d CPU backward 预分配临时缓冲（减少峰值内存）
 - **T2-VRAM**: `compute_context_vram.cpp` 接入 DX12 VRAM 查询 + `vram_info.usage_pct`
 - **HLSL cbuffer**: 22 个 HLSL shader 统一添加 `register(b0)` + 16 字节对齐填充
-- **算子 DX12 分支**: 所有算子（activation/batch_norm/concat/conv2d/layout_adaptor/pooling/silu）添加 DX12 后端 shader 选择逻辑
-- **DX12 benchmark**: 新建 `test_gpu_cpu_benchmark_dx12.cpp`（CPU vs DX12 训练+推理基准）
+- **算子 DX12 分支**: 所有算子添加 DX12 后端 shader 选择逻辑
+- **DX12 benchmark**: 新建 `test_gpu_cpu_benchmark_dx12.cpp`
 
 **阻塞问题已根因修复（1.14.20，2026-09-13）—— DX12 批处理悬垂缓冲崩溃**：
 
-原现象为 `test_gpu_cpu_benchmark_dx12` 训练/推理两端必崩，测试框架捕获 `Unexpected exception: Access violation - no RTTI data!`。根因**不在**描述符集 `allocate`，而是：批处理录制模式把**裸 `buffer*`** 快照进延迟执行的 lambda，而神经网络分支的 GPU 缓冲经 `compute_context::create_gpu_buffer → dx12_device::create_staging_buffer` 直接创建（**不经任何缓冲池**）、由算子的局部 `GpuTensor` 独占；算子返回后缓冲对象即被销毁，批尾执行 lambda 时 `uav_barrier` 内部的 `dynamic_cast` 打到悬垂内存 → MSVC 抛 `std::__non_rtti_object`（该异常的消息即为 "Access violation - no RTTI data!"）。
+原现象为 `test_gpu_cpu_benchmark_dx12` 训练/推理两端必崩（`Access violation - no RTTI data!`，实为 MSVC `std::__non_rtti_object`）。根因不在描述符集 `allocate`，而是：批处理录制模式把**裸 `buffer*`** 快照进延迟执行的 lambda，而神经网络分支的 GPU 缓冲直接创建（**不经任何缓冲池**）、由算子的局部 `GpuTensor` 独占；算子返回后缓冲对象即被销毁，批尾执行 lambda 时 `uav_barrier` 内部的 `dynamic_cast` 打到悬垂内存。
 
-修复：`include/rhi/compute_shader.h` 在批处理快照时以 `shared_ptr` 保活被引用的 storage buffer 至本批执行结束。验证：`test_gpu_cpu_benchmark_dx12` **2/2 PASSED**（训练 CPU/DX12 loss 均 22.8506→14.2169，推理 `max_diff=0.000000`）；GL 侧回归 `test_gpu_cpu_benchmark` **2/2 PASSED**。
+修复：`include/rhi/compute_shader.h` 在批处理快照时以 `shared_ptr` 保活被引用的 storage buffer 至本批执行结束。验证：`test_gpu_cpu_benchmark_dx12` **2/2 PASSED**；GL 侧回归 `test_gpu_cpu_benchmark` **2/2 PASSED**。
 
 **可考量（本次未改动，候选后续项）**：
 - `ensure_descriptor_set()` 位于 `dispatch()` 的 `try` 之外，任何构造期异常都会中断整个前向而非降级为 `result.error_message`；
 - 神经网络分支 DX12 全程未使用 `dx12_buffer_pool`（日志无 `<DX12_Buffer_Pool>`），与 GL 侧"池化 + 延迟退役"模型不对称——这是本次悬垂问题得以出现的结构性背景。
-
-**yolov8_demo DX 分支校验**：`examples/yolov8_demo/train_yolov8.cpp` 的 DX12 分支（`GpuBackendType::DirectX12` + 设备菜单项 3 → `rhi::backend_type::directx12` + `compute_context::initialize(directx12)` + CMake `mylib_rhi_dx12` WHOLE_ARCHIVE 链接）已完整存在、无禁用/回退分支，编译链接通过；其训练链路与 `test_gpu_cpu_benchmark_dx12` 同源（DAGTrainer + `device=RHI` + `operator_fusion=false`），DX12 可用性由该测试通过背书。
 
 **详细报告**: `docs/compose/reports/2025-07-13-ai-module-phase1-report.md`
 
