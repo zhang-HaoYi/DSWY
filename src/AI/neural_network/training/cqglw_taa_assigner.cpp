@@ -10,12 +10,14 @@
 //    阶段A soft = max((iou_i/iou_best_gt)^γ × iou_best_gt, floor × iou_i)
 //    （相对质量分层 + 线性下限——压正样本总质量回落旧版量级、同时抬住可见锚不跌破
 //    检测线；γ=soft_gamma 默认 6.0、floor=soft_floor 默认 0.5（0=关闭下限退化 R4）；
-//    兜底在其后 soft=1 不变），w = w_geo
+//    兜底在其后单独给 soft=iou（R3a，不经 soft 公式），w = w_geo
 //    阶段B soft = min(1, q_ema_i/gtmin)（per-anchor 持续质量 EMA），w = w_geo × align/best_align_gt
 //    w_geo = GT 对角线归一 clamp(1 − ρ²/gt_diag², 0, 1)（stop-gradient，反向当常量）
-// 4. 贪心兜底：num_pos==0 且有 GT 且开关开 → 每 GT 取 IoU 最大未占用 anchor
+// 4. 贪心兜底（R3a 逐 GT）：正常选择后【该 GT 自身】零正样本（不再要求全局
+//    num_pos==0）且有 GT 且开关开 → 为它单独取 IoU 最大未占用 anchor（soft=iou、w=1）
 // 5. assign() 结尾：last_neg_max_ = 负样本 max_c sigmoid(logit)（无负样本 = 0）；
-//    负样本 w = 1+(k−1)·q_ema 先填（R6 特性 C-soft，用更新前的 q_ema），随后
+//    负样本 w = 1+(k−1)·q_ema 先填（R6 特性 C-soft，用更新前的 q_ema；R3b 开关
+//    falloff_skip_starved_gt 可豁免饥饿 GT 中心区负样本），随后
 //    q_ema_ 按 β 更新（正样本 += 本轮 iou、非正样本纯衰减——在 soft 计算之后）
 
 #include "AI/neural_network/training/cqglw_taa_assigner.h"
@@ -31,8 +33,8 @@ namespace AI::neural_network::training {
 // ─── configure：从参数 map 读取配置 ───
 //
 // 【可调常量审计（配置驱动完备性，逐项结论）】
-// 用户可调数值（下列 13 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
-//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / falloff_boost
+// 用户可调数值（下列 14 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
+//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / falloff_boost / falloff_skip_starved_gt
 // 源码内其余字面量逐一判定为**不开放**（理由如下，勿改）：
 //   • geo_weight 的 gt_diag² ≤ eps_ 退化判断 —— 复用可配置成员 eps_（非字面量）✓
 //   • 阶段A soft 基准门 `!(best_gt > 0.0f)`（assign 内）—— 数学护栏·不开放：
@@ -105,6 +107,7 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     // 非法值拒收保默认 5.0。
     if (falloff_boost_ < 1.0f) falloff_boost_ = 5.0f;
     read_bool("greedy_fallback", greedy_fallback_);
+    read_bool("falloff_skip_starved_gt", falloff_skip_starved_gt_);   // R3b：饥饿 GT 中心区负样本豁免 falloff 加权（默认 false = 现行为）
 }
 
 // ─── 内部 sigmoid（数值稳定）───
@@ -251,6 +254,11 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     // iou_m：per (i,j) IoU 存储（与 is_cand/score/align 同形 O(n_pred×n_gt) 矩阵）——
     // 阶段A soft、废框普查心跳、q_ema 更新都消费「与所分配 GT 的 IoU」，只算一次不重复公式
     std::vector<std::vector<char>> is_cand(num_pred, std::vector<char>(num_gt, 0));
+    // in_gt：纯 center-in-GT 掩码（不含 IoU>0 条件）——R3b 饥饿豁免判据用：
+    // 饥饿 GT 的 is_cand 锚在正常选择后必已被更早 GT 占用（正样本）或根本不存在，
+    // 以 is_cand 判负样本豁免恒无命中；纯 center-in-GT 恰覆盖「中心在该 GT 内、
+    // IoU=0 未被选上」的负样本。字节矩阵，量级同 is_cand（另加 O(n×m) 存储）。
+    std::vector<std::vector<char>> in_gt(num_pred, std::vector<char>(num_gt, 0));
     std::vector<std::vector<float>> score(num_pred, std::vector<float>(num_gt, 0.0f));
     std::vector<std::vector<float>> align(num_pred, std::vector<float>(num_gt, 0.0f));
     std::vector<std::vector<float>> iou_m(num_pred, std::vector<float>(num_gt, 0.0f));
@@ -269,6 +277,7 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                 cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
             }
             if (cx < gt.l || cx > gt.r || cy < gt.t || cy > gt.b) continue;  // 不在 GT 内
+            in_gt[i][j] = 1;   // 纯 center-in-GT（R3b 豁免判据；IoU 检查之前登记）
 
             const float iou = compute_iou(pred_boxes[i][0], pred_boxes[i][1],
                                           pred_boxes[i][2], pred_boxes[i][3],
@@ -343,6 +352,17 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         }
     }
 
+    // ── 2b. per-GT 正样本计数（正常选择后、兜底前口径——R3a 饥饿判定与 R3b 豁免共用）──
+    // starved 定义 = 该 GT 在正常选择里一个正样本都没分到（其候选全被序号更小的
+    // GT 抢走，或本就无候选）。兜底补入【不】回写本表：R3a 触发看的是它，R3b 的
+    // 「饥饿」也沿用它（兜底只补 1 个锚，该 GT 其余网格仍是零监督区）。
+    std::vector<int> gt_pos_count(num_gt, 0);
+    for (size_t i = 0; i < num_pred; ++i) {
+        if (!is_pos[i]) continue;
+        const size_t j = static_cast<size_t>(result.target_gt_inds[i]);
+        if (j < num_gt) ++gt_pos_count[j];
+    }
+
     // ── 3. soft 与权重（w_geo 两阶段相同；stop-gradient 反向当常量）──
     // 阶段A 废框普查累计（诊断用；此处只累计，心跳块在兜底与正负统计后按整百打出，
     // t = soft×w_geo 现场算；兜底补入的在补入处另行累计）
@@ -353,7 +373,7 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
 
     // ── 阶段A soft 分层基准：per-GT【已选正样本】的 max IoU ──
     // （一轮预扫描；贪心兜底在下方 soft 循环之后才补入，不参与基准——
-    //   兜底 soft=1 不经 soft 公式；iou_best_gt 只被阶段A 消费，阶段B 不计算）
+    //   兜底 soft=iou（R3a）不经 soft 公式；iou_best_gt 只被阶段A 消费，阶段B 不计算）
     std::vector<float> iou_best_gt(num_gt, 0.0f);
     if (!phase_b) {
         for (size_t i = 0; i < num_pred; ++i) {
@@ -477,17 +497,28 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         }
     }
 
-    // ── 4. 贪心兜底：正常选择零正样本且有 GT 时，每 GT 取 IoU 最大未占用 anchor ──
-    int num_pos = 0;
-    for (size_t i = 0; i < num_pred; ++i) if (is_pos[i]) ++num_pos;
-    if (num_pos == 0 && !gt_targets.empty() && greedy_fallback_) {
-        int fallback_added = 0;   // 诊断插桩③：本次实际补入的正样本数
+    // ── 4. 贪心兜底（R3a 逐 GT）：正常选择后【该 GT 自身】零正样本（gt_pos_count
+    //    ==0，不再要求全局 num_pos==0——旧全局路径是本逻辑的子集）且开关开时，
+    //    为该 GT 单独取 IoU 最大未占用 anchor ──
+    // soft（R3a 选型）：clamp(iou, 0, 1) —— R3 绝对 IoU 语义。兜底锚 IoU 可能极低
+    //   （实测 ≈0.0044 仍拿 t=1 = 最大梯度，正是要修的），该式随 IoU 单调、低 IoU
+    //   拿不到顶格梯度、高 IoU 相称给量；不套阶段A 幂律公式是因其需要 per-GT
+    //   iou_best 基准，而饥饿 GT 无已选正样本（基准=0 → 公式整体退化 0），
+    //   重算基准成本高且分层对「唯一补入锚」无意义（自己就是 best ⇒ 幂律恒=iou，
+    //   下限项 floor×iou ≤ iou —— 结果仍 ≈iou，绕一圈等价，故直接取 iou）。
+    // w：保持 1.0 —— 兜底锚由全局最大 IoU 选出，几何质量已由 soft=iou 表达；
+    //   再叠 w_geo（中心可在 GT 外 → 可深压至 0）会把本就极低的监督压到消失，
+    //   与「补一个错监督锚」的初衷冲突；且不动 w 使行为面最小（改动只在 soft）。
+    int fallback_added = 0;               // 诊断插桩③：本次 assign 实际补入的 GT 数
+    const int fallback_calls_before = fallback_calls_;
+    if (!gt_targets.empty() && greedy_fallback_) {
         for (size_t j = 0; j < num_gt; ++j) {
+            if (gt_pos_count[j] > 0) continue;   // 该 GT 正常选择已有正样本（非饥饿）
             const Target& gt = gt_targets[j];
             size_t best_i = num_pred;
             float best_iou = 0.0f;
             for (size_t i = 0; i < num_pred; ++i) {
-                if (is_pos[i]) continue;   // 已被本迭代前面的 GT 占用
+                if (is_pos[i]) continue;   // 已被前面的 GT 占用
                 const float iou = compute_iou(pred_boxes[i][0], pred_boxes[i][1],
                                               pred_boxes[i][2], pred_boxes[i][3],
                                               gt.l, gt.t, gt.r, gt.b);
@@ -496,42 +527,45 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                     best_i = i;
                 }
             }
-            if (best_i == num_pred) continue;   // 该 GT 无任何 IoU>0 的 anchor
+            if (best_i == num_pred) continue;   // 该 GT 对全部 anchor IoU==0（完全不重叠）→ 补不进，保持现状
+            const float soft_fb = std::min(1.0f, std::max(0.0f, best_iou));   // R3a：soft=iou，不恒 1
             is_pos[best_i] = 1;
             iou_m[best_i][j] = best_iou;   // 兜底补入的也算正样本 → 记 IoU 供 q_ema 更新
             result.target_gt_inds[best_i] = static_cast<int>(j);
             result.target_classes[best_i] = gt.class_id;
             result.target_boxes[best_i] = gt;
-            result.target_scores[best_i] = 1.0f;    // 贪心兜底固定 soft=1
-            result.target_weights[best_i] = 1.0f;   // 固定 w=1
-            ++fallback_added;                       // 仅诊断计数，不改语义
+            result.target_scores[best_i] = soft_fb;   // R3a：随 IoU 单调（旧 soft=1 已废）
+            result.target_weights[best_i] = 1.0f;     // 固定 w=1（理由见上方选型注释）
+            ++fallback_added;                         // 补入 1 个饥饿 GT
             // 心跳累计同步补入（兜底不经 soft 循环，不补则已移到兜底后的心跳与最终
-            // 正样本集不符）：soft=1、w=1 ⇒ t=1；IoU 已知 best_iou，废框阈值同 0.2。
+            // 正样本集不符）：t = soft×w = soft_fb；IoU 已知 best_iou，废框阈值同 0.2。
             // 仅阶段A 心跳消费（阶段B 不打印，累计无影响）。
-            pa_sum_t += 1.0f;
+            pa_sum_t += soft_fb;
             ++pa_pos;
             if (best_iou < 0.2f) {
                 ++pa_waste;
-                pa_waste_sum_t += 1.0f;
+                pa_waste_sum_t += soft_fb;
             }
-            // 首次详版：逐 GT 记录补入 anchor 的 IoU（量级 = GT 数，可接受）
+            // 首次详版：逐 GT 记录补入 anchor 的 IoU 与 soft（量级 = GT 数，可接受）
             if (!fallback_logged_) {
                 print(MES::_log,
-                      "[CQGLW-TAA] 贪心兜底补入明细: gt={} anchor={} iou={:.6f}",
-                      j, best_i, best_iou);
+                      "[CQGLW-TAA] 贪心兜底补入明细: gt={} anchor={} iou={:.6f} soft={:.6f}",
+                      j, best_i, best_iou, soft_fb);
             }
         }
-        // ── 诊断插桩 ③：兜底实际补了正样本才打；首次 _war 详版，之后整百心跳 _log ──
+        // ── 诊断插桩 ③：实际补了才打；fallback_calls_ = 累计补入 GT 次数（R3a per-GT
+        // 口径）；首次 _war 详版，其后跨过整百打 _log（补入数 ≥1/次，按「区间跨百」
+        // 判定防一次补多个跳过节拍）──
         if (fallback_added > 0) {
-            ++fallback_calls_;
+            fallback_calls_ += fallback_added;
             if (!fallback_logged_) {
                 fallback_logged_ = true;
                 print(MES::_war,
-                      "[CQGLW-TAA] 贪心兜底触发（首次）: num_pos=0 → 补入={} gt数={} ema={} 计数={}",
+                      "[CQGLW-TAA] 贪心兜底触发（首次）: per-GT 饥饿补入={} gt数={} ema={} 累计补入={}",
                       fallback_added, num_gt, ema_, fallback_calls_);
-            } else if (fallback_calls_ % 100 == 0) {
+            } else if (fallback_calls_ / 100 > fallback_calls_before / 100) {
                 print(MES::_log,
-                      "[CQGLW-TAA] 贪心兜底触发: 补入={} gt数={} ema={} 计数={}",
+                      "[CQGLW-TAA] 贪心兜底触发: 本轮补入={} gt数={} ema={} 累计补入={}",
                       fallback_added, num_gt, ema_, fallback_calls_);
             }
         }
@@ -572,12 +606,29 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     //   刚掉出的高 q_ema 锚 w≈k 全速压 → 随 q_ema 衰减 w 自动退到 1；
     //   废框 q_ema≈0 → w=1；q_ema 未挂载 → q_ema_i 视 0 → 全 1 零行为变化。
     // 正样本 w（第 3 步已写 w_geo/阶段B 加权）一字不动；贪心兜底补入者 w=1 不动。
+    // R3b 豁免（falloff_skip_starved_gt，默认 false = 下方公式一字不动）：
+    //   锚 center-in-GT 落在【某个饥饿 GT（兜底前 gt_pos_count==0，与 R3a 触发
+    //   同口径）】内 → 该负样本 w 保持 1，不做 falloff 加权——「本该属于该 GT
+    //   候选区但没被选上」的锚不该被双重压制。判据取纯 center-in-GT（in_gt）而
+    //   非 is_cand：饥饿 GT 的 is_cand 锚在正常选择后必已被更早 GT 占用为正样本
+    //   （或根本无候选），以 is_cand 判负样本豁免永不命中（恒无效）；纯
+    //   center-in-GT 恰覆盖「中心在内、IoU=0 落选」的零监督区负样本。
     // ── 空 GT 提前返回路径**不填**（保持全 1 初始化值，行为最小化）。
     // 全局 ÷na 分母、cls_loss_on_negatives_ 不在本文件，绝不动。
     {
         const bool q_valid = (q_ema_.size() == num_pred);   // 未挂载 → 全 1
         for (size_t i = 0; i < num_pred; ++i) {
             if (is_pos[i]) continue;   // 正样本 w 不动
+            if (falloff_skip_starved_gt_) {
+                bool exempt = false;
+                for (size_t j = 0; j < num_gt && !exempt; ++j) {
+                    if (gt_pos_count[j] == 0 && in_gt[i][j]) exempt = true;
+                }
+                if (exempt) {
+                    result.target_weights[i] = 1.0f;   // R3b：饥饿 GT 中心区豁免
+                    continue;
+                }
+            }
             const float q = q_valid ? q_ema_[i] : 0.0f;
             result.target_weights[i] = 1.0f + (falloff_boost_ - 1.0f) * q;
         }

@@ -307,6 +307,7 @@ DEBUG_TEST_F(assigner_fixture, cqglw_configure_accessors) {
     DEBUG_EXPECT_TRUE(std::fabs(a.boost_ema() - 0.9f) < 1e-6f);   // F4 默认 0.9
     DEBUG_EXPECT_TRUE(std::fabs(a.soft_gamma() - 6.0f) < 1e-6f);   // R4 默认 6.0（阶段A 分层幂次）
     DEBUG_EXPECT_TRUE(a.greedy_fallback());
+    DEBUG_EXPECT_TRUE(!a.falloff_skip_starved_gt());   // R3b 默认 false = 现行为
 
     // 全键配置（number 走 double、bool 先走 bool 再验 int 回退）
     std::map<std::string, std::any> p;
@@ -320,6 +321,7 @@ DEBUG_TEST_F(assigner_fixture, cqglw_configure_accessors) {
     p["boost_ema"] = 0.5;             // double（q_ema 持续质量记忆惯性 β）
     p["soft_gamma"] = 4.0;            // double（阶段A soft 质量分层幂次 γ）
     p["greedy_fallback"] = false;     // bool 路径
+    p["falloff_skip_starved_gt"] = true;   // R3b bool 路径（JSON 同型）
     a.configure(p);
     DEBUG_EXPECT_EQ(a.topk(), 7);
     DEBUG_EXPECT_TRUE(std::fabs(a.alpha() - 0.6f) < 1e-6f);
@@ -331,12 +333,15 @@ DEBUG_TEST_F(assigner_fixture, cqglw_configure_accessors) {
     DEBUG_EXPECT_TRUE(std::fabs(a.boost_ema() - 0.5f) < 1e-6f);
     DEBUG_EXPECT_TRUE(std::fabs(a.soft_gamma() - 4.0f) < 1e-6f);   // 软分层幂次注入生效
     DEBUG_EXPECT_TRUE(!a.greedy_fallback());
+    DEBUG_EXPECT_TRUE(a.falloff_skip_starved_gt());                // R3b 注入生效
 
     // int 回退路径
     std::map<std::string, std::any> p2;
     p2["greedy_fallback"] = 1;
+    p2["falloff_skip_starved_gt"] = 0;   // R3b int 回退路径（0 = false）
     a.configure(p2);
     DEBUG_EXPECT_TRUE(a.greedy_fallback());
+    DEBUG_EXPECT_TRUE(!a.falloff_skip_starved_gt());
 }
 
 // 1c. P2-1 soft_gamma≤0 防护：configure 传入负值/0 → 非法拒收，访问器回默认 6.0
@@ -959,7 +964,9 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_a_heartbeat_counter) {
 }
 
 // 6. 贪心兜底：微型 GT 不含任何网格中心 → greedy_fallback=true 时
-//     每 GT 按最大 IoU 强制造正样本（soft=1、w=1）；关掉则 num_pos==0
+//     每 GT 按最大 IoU 强制造正样本；关掉则 num_pos==0
+//     R3a 语义修复：补入 soft 不再恒 1 —— clamp(iou,0,1)（本例 IoU≈0.0044 →
+//     soft≈0.0044 < 0.1，旧 soft=1（垃圾框拿最大梯度）下本断言必红）；w 仍恒 1。
 DEBUG_TEST_F(assigner_fixture, cqglw_greedy_fallback) {
     // GT 微缩在 (0.3,0.3)-(0.31,0.31)：不含 anchor 中心 (0.5,0.5)/(0.1,0.1) → 无候选
     std::vector<std::pair<float, float>> centers = {{0.5f, 0.5f}, {0.1f, 0.1f}};
@@ -978,8 +985,13 @@ DEBUG_TEST_F(assigner_fixture, cqglw_greedy_fallback) {
     DEBUG_EXPECT_EQ(res1.num_pos, 1);
     DEBUG_EXPECT_EQ(res1.target_gt_inds[1], 0);
     DEBUG_EXPECT_EQ(res1.target_classes[1], 0);
-    DEBUG_EXPECT_FLOAT_EQ(res1.target_scores[1], 1.0f, 0.0f);
-    DEBUG_EXPECT_FLOAT_EQ(res1.target_weights[1], 1.0f, 0.0f);
+    // R3a：soft = clamp(iou,0,1)。手算 IoU = 0.0001/0.0225 ≈ 0.0044444
+    //（inter=(0.3..0.31)²=1e-4，union=0.0225+1e-4−1e-4=0.0225）；
+    // 旧断言 soft==1.0（垃圾框拿最大梯度）在 R3a 下必红 → 改断言属预期语义修复。
+    DEBUG_EXPECT_TRUE(std::fabs(res1.target_scores[1] - 0.0044444f) < 1e-5f);
+    DEBUG_EXPECT_TRUE(res1.target_scores[1] < 0.1f);              // 核心判据：低 IoU 兜底 t<0.1
+    DEBUG_EXPECT_TRUE(res1.target_scores[1] * res1.target_weights[1] < 0.1f);   // t = soft×w < 0.1
+    DEBUG_EXPECT_FLOAT_EQ(res1.target_weights[1], 1.0f, 0.0f);    // w=1 不变
     DEBUG_EXPECT_EQ(res1.target_classes[0], -1);
 
     // 关（int 回退路径）：零正样本
@@ -991,6 +1003,146 @@ DEBUG_TEST_F(assigner_fixture, cqglw_greedy_fallback) {
     DEBUG_EXPECT_TRUE(r2.ok());
     DEBUG_EXPECT_EQ(r2.value().num_pos, 0);
     DEBUG_EXPECT_EQ(r2.value().num_neg, 2);
+}
+
+// R3a-1. 多 GT 饥饿逐 GT 兜底：GT1 唯一候选被序号更小的 GT0 抢占 → GT1 正常
+//        选择零正样本。旧「全局 num_pos==0 才触发」下 GT1 整格全负（错监督）；
+//        R3a 后逐 GT 兜底为 GT1 补入（R3a 前 target_gt_inds[1]==-1 / num_pos==1
+//        必红）。补入锚 IoU≈0.0052 → soft=clamp(iou)≈0.0052 < 0.1（顺带覆盖
+//        「兜底 soft 不恒 1」低 IoU 判据）；GT0 不受影响走正常 soft 公式。
+DEBUG_TEST_F(assigner_fixture, cqglw_r3a_starved_gt_gets_fallback) {
+    // GT0 类0 = (0.3,0.3)-(0.7,0.7)；GT1 类1 = (0.55,0.55)-(0.9,0.9)（两 GT 重叠）
+    std::vector<Target> gts = {
+        Target{0, 0.3f, 0.3f, 0.7f, 0.7f},
+        Target{1, 0.55f, 0.55f, 0.9f, 0.9f},
+    };
+    std::vector<std::pair<float, float>> centers = {
+        {0.6f, 0.6f},    // a0 中心 ∈ GT0 ∩ GT1 → 双候选（被 GT0 抢先占用）
+        {0.1f, 0.1f},    // a1 中心 ∉ 两 GT → 永不入正常候选集
+    };
+    std::vector<std::array<float, 4>> boxes = {
+        {0.5f, 0.5f, 0.8f, 0.8f},    // 对 GT0 IoU=0.04/0.21≈0.1905、对 GT1 IoU=0.0625/0.15≈0.4167
+        {0.0f, 0.0f, 0.6f, 0.6f},    // 中心外但与 GT1 交叠：IoU=0.0025/0.48≈0.0052083
+    };
+    std::vector<std::vector<float>> scores = {{0.5f, 0.5f}, {0.5f, 0.5f}};
+
+    CqglwTaaAssigner a;   // 默认 greedy_fallback=true
+    auto r = a.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& res = r.value();
+
+    // 正常选择：GT0 先占 a0；GT1 唯一候选 a0 已被占 → 兜底前 GT1 零正样本
+    DEBUG_EXPECT_EQ(res.target_gt_inds[0], 0);
+    DEBUG_EXPECT_EQ(res.target_classes[0], 0);
+    // R3a 兜底：a1 是未占用且 IoU>0 的最大者 → 补给 GT1（R3a 前此断言红）
+    DEBUG_EXPECT_EQ(res.num_pos, 2);
+    DEBUG_EXPECT_EQ(res.target_gt_inds[1], 1);
+    DEBUG_EXPECT_EQ(res.target_classes[1], 1);
+    // 兜底 soft = clamp(iou,0,1) ≈ 0.0052083（旧 soft=1 必红）；t=soft×w<0.1
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[1] - 0.0052083f) < 1e-5f);
+    DEBUG_EXPECT_TRUE(res.target_scores[1] < 0.1f);
+    DEBUG_EXPECT_TRUE(res.target_scores[1] * res.target_weights[1] < 0.1f);
+    DEBUG_EXPECT_FLOAT_EQ(res.target_weights[1], 1.0f, 0.0f);   // w 保持 1
+    // GT0 正常路径不受兜底影响：单候选当选 = 自己的 IoU ≈ 0.190476（非兜底 soft）
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[0] - 0.190476f) < 1e-4f);
+
+    // 对照：关兜底 → GT1 保持零正样本（证明补入确实来自 per-GT 兜底）
+    CqglwTaaAssigner off;
+    std::map<std::string, std::any> p;
+    p["greedy_fallback"] = false;
+    off.configure(p);
+    auto r2 = off.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r2.ok());
+    DEBUG_EXPECT_EQ(r2.value().num_pos, 1);
+    DEBUG_EXPECT_EQ(r2.value().target_gt_inds[1], -1);
+}
+
+// R3a-2. 兜底 soft 高 IoU 侧：GT 无任何网格中心（无候选）但存在与之大幅重叠的
+//        anchor（IoU≈0.694）→ 兜底补入 soft=0.694（相称给量、仍 <1 不顶格）。
+DEBUG_TEST_F(assigner_fixture, cqglw_r3a_fallback_soft_high_iou) {
+    std::vector<std::pair<float, float>> centers = {{0.1f, 0.1f}};   // 中心 ∉ GT → 无候选
+    std::vector<std::array<float, 4>> boxes = {{0.38f, 0.38f, 0.62f, 0.62f}};
+    std::vector<std::vector<float>> scores = {{0.5f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+
+    CqglwTaaAssigner a;
+    auto r = a.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& res = r.value();
+    DEBUG_EXPECT_EQ(res.num_pos, 1);
+    DEBUG_EXPECT_EQ(res.target_gt_inds[0], 0);
+    // 手算 IoU：inter=0.2²=0.04，union=0.0576+0.04−0.04=0.0576 → 0.694444
+    DEBUG_EXPECT_TRUE(std::fabs(res.target_scores[0] - 0.694444f) < 1e-4f);
+    DEBUG_EXPECT_TRUE(res.target_scores[0] > 0.5f);   // 高 IoU 兜底拿相称监督
+    DEBUG_EXPECT_TRUE(res.target_scores[0] < 1.0f);   // 但不再顶格（旧 soft=1 才会 =1）
+    DEBUG_EXPECT_FLOAT_EQ(res.target_weights[0], 1.0f, 0.0f);
+}
+
+// R3b. 饥饿 GT 负样本 falloff 豁免开关（falloff_skip_starved_gt）：
+//      轮1-2 GT1 正常拿 a2 为正样本建 q_ema（β=0.5 → q=1/9 收敛至 0.0833333）；
+//      轮3 换框使 a2 对 GT1 IoU=0 → GT1 失去全部候选 → 饥饿（且无 IoU>0 锚可兜底），
+//      a2 掉为负样本但 center 仍在 GT1 内、q_ema>0。
+//        默认关（现行为）：w = 1+(k−1)·q = 1+4×0.0833333 = 1.333333 > 1；
+//        开启：a2 ∈ 饥饿 GT 中心区 → 豁免 falloff，w 恒 1.0 精确。
+DEBUG_TEST_F(assigner_fixture, cqglw_r3b_starved_gt_neg_falloff_exempt) {
+    std::vector<Target> gts = {
+        Target{0, 0.3f, 0.3f, 0.7f, 0.7f},
+        Target{1, 0.2f, 0.2f, 0.21f, 0.21f},   // 微小 GT（仅容纳 a2 中心）
+    };
+    std::vector<std::pair<float, float>> centers = {
+        {0.4f, 0.4f}, {0.6f, 0.6f}, {0.205f, 0.205f},
+    };
+    std::vector<std::vector<float>> scores = {{0.5f, 0.5f}, {0.5f, 0.5f}, {0.5f, 0.5f}};
+    const std::vector<std::array<float, 4>> boxes_r12 = {
+        {0.35f, 0.35f, 0.65f, 0.65f},   // a0：GT0 候选（IoU=0.09/0.16=0.5625）
+        {0.5f, 0.5f, 0.7f, 0.7f},       // a1：GT0 候选（IoU=0.04/0.16=0.25）
+        {0.19f, 0.19f, 0.22f, 0.22f},   // a2：GT1 候选（IoU=0.0001/0.0009=1/9）
+    };
+    // 轮3：a2 换框 → 与 GT1 无交叠（IoU=0，中心仍在 GT1 → 非候选 → 负样本）
+    std::vector<std::array<float, 4>> boxes_r3 = boxes_r12;
+    boxes_r3[2] = {0.5f, 0.5f, 0.55f, 0.55f};
+
+    // 两台分配器：默认关 / 显式开（其余配置一致）
+    CqglwTaaAssigner off_a;
+    CqglwTaaAssigner on_a;
+    std::map<std::string, std::any> p;
+    p["boost_ema"] = 0.5;                       // β=0.5 → q 快速分化
+    p["falloff_skip_starved_gt"] = true;        // 开启 R3b 豁免
+    on_a.configure(p);
+    std::map<std::string, std::any> p_off;
+    p_off["boost_ema"] = 0.5;
+    off_a.configure(p_off);
+
+    auto round12 = [&](CqglwTaaAssigner& asg) {
+        for (int k = 0; k < 2; ++k) {
+            auto rr = asg.assign(centers, boxes_r12, scores, gts);
+            DEBUG_EXPECT_TRUE(rr.ok());
+            DEBUG_EXPECT_EQ(rr.value().num_pos, 3);   // a0/a1→GT0、a2→GT1（建记忆）
+            DEBUG_EXPECT_EQ(rr.value().target_gt_inds[2], 1);
+        }
+    };
+    round12(off_a);
+    round12(on_a);
+    // q_ema(a2) = β·q+(1−β)·(1/9) 两轮 → 0.0833333（两侧一致）
+    DEBUG_EXPECT_TRUE(std::fabs(off_a.q_ema_at(2) - 0.0833333f) < 1e-5f);
+    DEBUG_EXPECT_TRUE(std::fabs(on_a.q_ema_at(2) - 0.0833333f) < 1e-5f);
+
+    // 轮3：a2 掉为负样本
+    auto r3_off = off_a.assign(centers, boxes_r3, scores, gts);
+    auto r3_on = on_a.assign(centers, boxes_r3, scores, gts);
+    DEBUG_EXPECT_TRUE(r3_off.ok() && r3_on.ok());
+    DEBUG_EXPECT_EQ(r3_off.value().target_classes[2], -1);   // 负样本
+    DEBUG_EXPECT_EQ(r3_on.value().target_classes[2], -1);
+    DEBUG_EXPECT_EQ(r3_off.value().num_pos, 2);              // GT1 饥饿且无可兜底 IoU>0 锚
+    DEBUG_EXPECT_EQ(r3_on.value().num_pos, 2);
+    // 默认关：现行为 w = 1+4×0.0833333 = 1.333333（>1 的压制在）
+    DEBUG_EXPECT_TRUE(std::fabs(r3_off.value().target_weights[2] - 1.3333333f) < 1e-4f);
+    DEBUG_EXPECT_TRUE(r3_off.value().target_weights[2] > 1.2f);
+    // 开启：饥饿 GT（GT1 兜底前零正样本）中心区豁免 → w 恒 1.0 精确
+    DEBUG_EXPECT_FLOAT_EQ(r3_on.value().target_weights[2], 1.0f, 0.0f);
+    // 非豁免锚不受开关影响：a0/a1 是正样本，w 走阶段A 正常公式（两侧一致）
+    DEBUG_EXPECT_FLOAT_EQ(r3_off.value().target_weights[0],
+                          r3_on.value().target_weights[0], 0.0f);
 }
 
 // 7. 空 GT：全负，target_weights 尺寸 = na 且全 1

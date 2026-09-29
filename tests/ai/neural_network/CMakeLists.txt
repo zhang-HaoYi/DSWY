@@ -677,6 +677,11 @@ mylib_add_executable(
     SOURCES test_yolov8_batch_train.cpp
     DEPENDS ai_neural_network debug_test parser
 )
+# 补接线（R1 修复轮实测）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号，
+# 无此链接则 LNK2001×10（同 test_operators/test_trainer 既有补线）
+target_link_libraries(test_yolov8_batch_train PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
 add_test(NAME test_yolov8_batch_train COMMAND test_yolov8_batch_train)
 
 # ------------------------------------------------------------------------------
@@ -932,3 +937,33 @@ target_link_libraries(test_yolov8_clsneg_probe PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 add_test(NAME test_yolov8_clsneg_probe COMMAND test_yolov8_clsneg_probe)
+
+# ------------------------------------------------------------------------------
+# R1 批梯度均值化贯穿测试（grad÷batch：组装镜像位级 + bs=1/bs=2 同副本端到端
+# + bs=1 改前基线金标回归）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_batch_grad_scale
+    SOURCES test_batch_grad_scale.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+# 补接线（同 test_yolov8_loss/test_dag_trainer）：库内 GPU 专属 TU 引 GLEW 符号
+target_link_libraries(test_batch_grad_scale PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_batch_grad_scale COMMAND test_batch_grad_scale)
+
+# ------------------------------------------------------------------------------
+# R2a+R2b 分配器状态贯穿测试（单次分配缓存 / evaluate 只读 /
+# 跨样本身份隔离 reset_anchor_memory / 单图记忆跨步保留）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_assign_state
+    SOURCES test_yolov8_assign_state.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_assign_state PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_assign_state COMMAND test_yolov8_assign_state)

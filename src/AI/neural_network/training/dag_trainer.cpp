@@ -1355,7 +1355,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
             // T-P1B / N3 Epilogue：全网收集 pending 参数梯度 → **一次** multi 下载
             //（DX12 fence 3N→3，相对逐算子 flush 显著减少 Epilogue fence）→ 统一累加。
-            // 语义与逐算子 flush_param_grads_to_parameters 等价：纯累积、不除 batch；
+            // 语义与逐算子 flush_param_grads_to_parameters 等价：纯累积、不除 batch
+            //（R1 起上游写入的梯度已是批均值——检测分支 grad_all×1/nb、非检测分支
+            // 每样本 grad×1/nb——epilogue 累积的是均值化后的梯度，本身无需再除）；
             // multi 失败时 finish(false) 丢弃全部 pending（与各层 flush 失败「本步梯度丢弃」同型）。
             if (ctx.available()) {
                 diagnostics::segment_timer seg("grad_epilogue");
@@ -1487,8 +1489,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     //   ② 多样本：循环外**只分配一次**切片 Tensor，每样本仅向其 data() 做
                     //      必要区间 std::copy（旧实现每样本 aligned_vector 分配 + Tensor 构造
                     //      经 const& 迭代器再拷一次 = 每样本 2 次深拷贝 + 2 次分配）；
-                    //   ③ 梯度写回：指针直写 grad_all（含 isfinite 清洗），语义与旧循环逐元素
-                    //      赋值完全一致。成功路径写满全部 total_all 元素后再 store。
+                    //   ③ 梯度写回：指针直写 grad_all（含 isfinite 清洗 + R1 批均值化乘
+                    //      1/nb），成功路径写满全部 total_all 元素后再 store。
                     core::aligned_vector<float> grad_all(total_all, 0.0f);
                     Tensor pred_slice;   // 仅多样本时使用；单样本走 pred_all
                     if (nb > 1) {
@@ -1527,24 +1529,35 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             result.message = "DAGTrainer::run: 样本梯度尺寸与输出不匹配";
                             return mylib::result<TrainResult>::success(std::move(result));
                         }
-                        // NaN/inf 清洗：非法梯度置 0，防污染整批参数更新（与旧语义一致）
+                        // NaN/inf 清洗：非法梯度置 0，防污染整批参数更新（与旧语义一致）；
+                        // 同循环乘批均值化因子 1/nb（R1）：整批 backward 是各样本梯度之
+                        // 和，乘 1/nb 后参数梯度 = 批均值梯度，有效步长与 batch 无关。
+                        // nb==1 不乘：单样本路径与改前逐位一致（回归口径）。
                         const float* gsrc = gv.data();
                         float* gdst = grad_all.data() + s * total_per;
+                        const float inv_nb = 1.0f / static_cast<float>(nb);
                         for (size_t k = 0; k < total_per; ++k) {
                             float v = gsrc[k];
-                            gdst[k] = std::isfinite(v) ? v : 0.0f;
+                            if (!std::isfinite(v)) {
+                                v = 0.0f;
+                            } else if (nb > 1) {
+                                v *= inv_nb;
+                            }
+                            gdst[k] = v;
                         }
                     }
                     }  // ← cpu_taa_loss 计时结束
 
-                    // ── 整批梯度一次反向（参数梯度纯累积，不除 batch）──
+                    // ── 整批梯度一次反向（R1：grad_all 已乘 1/nb 为批均值梯度，
+                    //    参数梯度纯累积语义不变，不再二次除 batch）──
                     dag_state_->grad_router.store(last_name, Tensor({total_all}, std::move(grad_all)));
                     if (!backward_once(last_name)) {
                         return mylib::result<TrainResult>::success(std::move(result));
                     }
                 }
             } else {
-                // 通用/回归：逐样本前向 + 反向（保持原语义）
+                // 通用/回归：逐样本前向 + 反向（R1：每样本输出梯度乘 1/nb 均值化，
+                // 其余保持原语义）
                 for (size_t si = 0; si < batch.inputs.size(); ++si) {
                     const Tensor& input = batch.inputs[si];
                     const Tensor& target = batch.targets[si];
@@ -1596,6 +1609,18 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         grad_4d = gs.value().unsqueeze(0);
                     }
                     }  // ← cpu_taa_loss 计时结束（单样本分支）
+                    // R1 梯度均值化：本分支逐样本 backward，参数梯度为各样本求和语义
+                    // ⇒ 每样本输出梯度乘 1/nb，整批参数梯度 = 批均值梯度。
+                    // nb==1 不乘：单样本路径与改前逐位一致（回归口径）。
+                    {
+                        const size_t nb = batch.inputs.size();
+                        if (nb > 1) {
+                            const float inv_nb = 1.0f / static_cast<float>(nb);
+                            float* gd = grad_4d.data();
+                            const size_t gn = grad_4d.size();
+                            for (size_t i = 0; i < gn; ++i) gd[i] *= inv_nb;
+                        }
+                    }
                     dag_state_->grad_router.store(last_name, grad_4d);
                     if (!backward_once(last_name)) {
                         return mylib::result<TrainResult>::success(std::move(result));
@@ -1973,6 +1998,12 @@ mylib::result<float> DAGTrainer::evaluate_loss(
     double sum = 0.0;
     size_t count = 0;
 
+    // R2a-2：评估只读 —— Yolov8Loss 走浅拷贝分配器，验证/测试集的 compute
+    // 不推进训练状态机（ema_/last_neg_max_/q_ema_/q_align_ 全部保持评估前快照）。
+    // 非虚新方法 + dynamic_cast（同 run() 内配置注入先例），LossBase 接口不动。
+    auto* yolov8_loss = dynamic_cast<loss::Yolov8Loss*>(loss_fn_.get());
+    if (yolov8_loss) yolov8_loss->set_eval_mode(true);
+
     inference_mode_ = true;  // no_grad：不清 router，前向不累积梯度
     for (auto idx : indices) {
         auto sample = dataset.get(idx);
@@ -1997,6 +2028,7 @@ mylib::result<float> DAGTrainer::evaluate_loss(
         ++count;
     }
     inference_mode_ = false;
+    if (yolov8_loss) yolov8_loss->set_eval_mode(false);   // 训练态恢复
     dag_state_->dag->router.clear();
 
     if (count == 0) {

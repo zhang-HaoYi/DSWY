@@ -38,7 +38,7 @@
 // ─── soft 与权重（写入 result.target_scores / result.target_weights）───
 //   阶段A：soft_i = max( (iou_i / iou_best_gt)^γ × iou_best_gt , floor × iou_i )
 //          （**相对质量分层 + 线性下限**：iou_best_gt = 该 GT 本轮【已选正样本】中的 max IoU，
-//          贪心兜底不参与——兜底在 soft 循环之后，补入者 soft=1 不变；
+//          贪心兜底不参与——兜底在 soft 循环之后，补入者按 R3a 单独取 soft=clamp(iou,0,1)；
 //          γ = soft_gamma，配置键，默认 6.0 = 对齐旧版分层强度；
 //          floor = soft_floor，配置键，默认 0.5 = 线性下限系数）
 //          分层机理（R4 依据）：R3 曾用 soft=绝对 IoU，单图 1 GT 过拟合下 13 个
@@ -103,10 +103,19 @@
 //   阶段B：持续质量达标（q_ema≥gtmin）的 anchor → t = 1 × w_geo × align比（顶升；
 //          恰好完美居中且 ρ=0 时 = 1；中心偏出时随 w_geo 同步封顶）。
 //
-// ─── 贪心兜底（替代曾删掉的 loss 侧兜底）───
-//   阶段选择后若 num_pos==0 且有 GT 且 greedy_fallback 开：
-//   对每个 GT 在全部 anchor 里取 IoU 最大者（需 IoU>0 且未被占用），
-//   置 classes/boxes/gt_inds、target_scores=1.0、target_weights=1.0，之后重算正负样本。
+// ─── 贪心兜底（替代曾删掉的 loss 侧兜底；R3a 逐 GT 化）───
+//   阶段选择后逐 GT 检查：该 GT 自己一个正样本都没有（正常选择里其候选全被序号
+//   更小的 GT 抢走或本就无候选；旧「全局 num_pos==0 才触发」是本逻辑的子集），
+//   且 greedy_fallback 开 → 为该 GT 在全部 anchor 里取 IoU 最大未占用者（需
+//   IoU>0；该 GT 对全部 anchor IoU==0 时补不进，保持零正样本现状），
+//   置 classes/boxes/gt_inds、target_scores=soft=clamp(iou,0,1)、target_weights=1.0，
+//   之后重算正负样本。
+//   soft 选型（R3a）：取 R3 绝对 IoU 语义——兜底锚 IoU 可能极低（实测 ≈0.0044
+//   旧版仍 t=1 拿最大梯度），clamp(iou,0,1) 随 IoU 单调、低 IoU 拿不到顶格梯度、
+//   高 IoU 相称给量；不套阶段A 幂律公式：饥饿 GT 无已选正样本 ⇒ iou_best 基准=0
+//   公式整体退化，且唯一补入锚自己就是 best（幂律恒=iou、下限 floor×iou≤iou），
+//   绕一圈等价于直接取 iou。w=1.0：兜底锚已按全局最大 IoU 选出，几何质量由
+//   soft=iou 表达；再叠 w_geo（中心可在 GT 外、可压至 0）会把极低监督压到消失。
 //
 // ─── 负样本权重（R6 特性 C-soft：q_ema 加权负样本）───
 //   w_neg_i = 1 + (k−1)·q_ema_i（k = falloff_boost，配置键，默认 5.0），
@@ -118,14 +127,24 @@
 //   绝对红线：÷na 全局分母、cls_loss_on_negatives_、正样本 t=soft×w 全部不动——
 //   本特性只是负样本逐项乘 w，全局除法照旧（wsum 仍只汇总正样本）。
 //   k=1 合法 = 完全关闭（w 恒 1）；k<1 非法拒收保默认 5.0。
+//   R3b 选择性豁免（falloff_skip_starved_gt，配置键，bool，默认 false = 现行为）：
+//     开启时，负样本锚若 center-in-GT 落在**某个饥饿 GT**（正常选择后零正样本，
+//     与 R3a 触发同用兜底前计数）内，则该锚 w 保持 1 不做 falloff 加权——
+//     「本该属于该 GT 候选区但没被选上」的锚不该被双重压制。
+//     判据取**纯 center-in-GT**（in_gt 掩码）而非 is_cand：饥饿 GT 的 is_cand 锚
+//     在正常选择后必已被更早 GT 占用为正样本（或根本无候选），以 is_cand 判
+//     负样本豁免永不命中（恒无效）；纯 center-in-GT 恰覆盖「中心在内、IoU=0
+//     落选」的零监督区负样本（is_cand 额外要求 IoU>0 ⇒ 恰把目标负样本排除）。
+//     只影响 6b 步负样本权重填充，正样本/兜底/状态机一律不动。
 //
-// 参数（configure 键，13 键全开）：
+// 参数（configure 键，14 键全开）：
 //   topk(13) alpha(0.5) beta(6.0) eps(1e-9)
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
 //   boost_ema(0.9) soft_gamma(6.0)（阶段A soft 质量分层幂次 γ）
 //   soft_floor(0.5)（阶段A soft 线性下限系数；0 = 关闭下限逐位退化 R4，<0 或 >1 拒收）
 //   align_ema(0.9)（阶段B 选样键滑窗惯性 λ；0 = 关闭时间滑窗，选样键回本轮 align（多 GT 下为 per-anchor 代表值，单 GT 与 R4 逐位等价），<0 或 >=1 拒收）
 //   falloff_boost(5.0)（负样本 q_ema 加权系数 k；1 = 关闭 w 恒 1，<1 拒收）
+//   falloff_skip_starved_gt(false)（R3b：饥饿 GT 中心区负样本豁免 falloff 加权）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -176,6 +195,7 @@ public:
     float align_ema() const { return align_ema_; }                // 阶段B 选样键滑窗惯性 λ（0=关闭）
     float falloff_boost() const { return falloff_boost_; }        // 负样本 q_ema 加权系数 k（1=关闭）
     bool greedy_fallback() const { return greedy_fallback_; }
+    bool falloff_skip_starved_gt() const { return falloff_skip_starved_gt_; }   // R3b 饥饿豁免开关（默认 false）
     // A→B 阶段切换累计次数（诊断插桩用；每次 ema_ 由「门关」跨到「门开」+1）
     int phase_switch_count() const { return phase_switch_count_; }
     // 阶段A 内 assign 累计次数（废框普查心跳计数；供测试断言计数增长）
@@ -183,6 +203,19 @@ public:
     // 持续质量记忆读数（测试断言用；未挂载/越界返回 -1）
     float q_ema_at(size_t i) const {
         return (i < q_ema_.size()) ? q_ema_[i] : -1.0f;
+    }
+    // 对齐记忆读数（测试断言用；未挂载/越界返回 -1）
+    float q_align_at(size_t i) const {
+        return (i < q_align_.size()) ? q_align_[i] : -1.0f;
+    }
+
+    // ─── R2b：per-anchor 记忆复位（换样本身份时由 Yolov8Loss 自动调用）───
+    // 只清 q_ema_/q_align_：下一次 assign 因 size!=num_pred 整列重挂全 0，
+    // 与全新实例首帧逐位等价。ema_/last_neg_max_（negMax 全局门，网络全局属性
+    // 有意跨样本共享）与诊断计数（phase_*_calls_ 等）一律不动。
+    void reset_anchor_memory() {
+        q_ema_.clear();
+        q_align_.clear();
     }
 
 private:
@@ -201,7 +234,8 @@ private:
     float soft_floor_ = 0.5f;        // 阶段A soft 线性下限系数（soft=max(幂律, floor×iou)；0=关闭下限退化 R4，0.5 抬住可见锚）
     float align_ema_ = 0.9f;         // 阶段B 选样键滑窗惯性 λ（q_align 跨步 EMA；0=关闭时间滑窗，选样键回本轮 align——多 GT 为 per-anchor 代表值，单 GT 与 R4 逐位等价）
     float falloff_boost_ = 5.0f;     // 负样本 q_ema 加权系数 k（w_neg=1+(k−1)q_ema；1=关闭 w 恒 1）
-    bool greedy_fallback_ = true;    // num_pos==0 时的每 GT 最佳 IoU 贪心兜底
+    bool greedy_fallback_ = true;    // 贪心兜底：逐 GT——正常选择后该 GT 零正样本时按最大 IoU 补入（R3a）
+    bool falloff_skip_starved_gt_ = false;   // R3b：饥饿 GT 中心区负样本豁免 falloff 加权（false = 现行为）
 
     // ─── 状态机（mutable：assign() 为 const）───
     mutable float ema_ = 1.0f;           // negMax 的 EMA；初值 1.0 = 门关，保护前期
@@ -218,7 +252,7 @@ private:
     mutable int phase_b_calls_ = 0;            // 阶段B 内 assign 累计次数（整百心跳）
     mutable int phase_a_calls_ = 0;            // 阶段A 内 assign 累计次数（废框普查整百心跳）
     mutable bool fallback_logged_ = false;     // 贪心兜底首次详版日志是否已打
-    mutable int fallback_calls_ = 0;           // 贪心兜底累计触发次数
+    mutable int fallback_calls_ = 0;           // 贪心兜底累计【补入 GT 次数】（R3a per-GT 口径）
     mutable bool boost_logged_ = false;        // 阶段B 顶升观察详版日志是否已打（只打一次）
 
     // 计算两个 ltrb 框的 IoU

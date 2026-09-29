@@ -114,7 +114,7 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
                                    "top_boost_negmax", "top_boost_ema", "top_boost_gtmin",
                                    "boost_ema", "soft_gamma", "soft_floor",
                                    "align_ema", "falloff_boost",
-                                   "greedy_fallback"};
+                                   "greedy_fallback", "falloff_skip_starved_gt"};
     for (const char* kv : assigner_keys) {
         auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
         if (aw != params.end()) setup_assigner_params_[kv] = aw->second;   // 累积：新值覆盖旧值
@@ -140,6 +140,9 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
               assigner_type, assigner_ ? assigner_->type() : std::string("<空>"));
     }
 
+    // 分配器/配置可能已更换：旧分配结果缓存一律失效（防陈旧结果跨配置复用）
+    cache_valid_ = false;
+
     return mylib::result<void>::success();
 }
 
@@ -152,6 +155,20 @@ namespace {
 float sigmoid(float x) {
     x = std::min(std::max(x, -100.0f), 100.0f);
     return 1.0f / (1.0f + std::exp(-x));
+}
+
+// R2b 样本身份指纹：target 全量 FNV-1a。
+// target 是 [N,5] 小张量（N=GT 数，通常 ≤ 几百 float），全量哈希开销可忽略；
+// pred 不参与身份（每步权重更新都改变 pred 内容，见 yolov8_loss.h 成员注释）。
+uint64_t fnv1a64(const float* data, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    const auto* b = reinterpret_cast<const unsigned char*>(data);
+    const size_t bytes = n * sizeof(float);
+    for (size_t i = 0; i < bytes; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
+    return h;
 }
 
 // CIoU 前向
@@ -351,6 +368,63 @@ void bbox_ltrb_to_cxcywh_backward(
 } // anonymous namespace
 
 // ==============================================================================
+// R2a/R2b 辅助：分配缓存、样本身份判据、只读评估分配
+// ==============================================================================
+
+void Yolov8Loss::note_sample_identity(const float* target_data, size_t target_size) const {
+    const uint64_t h = fnv1a64(target_data, target_size);
+    if (has_last_target_ && h == last_target_hash_ && target_size == last_target_size_)
+        return;   // 同一样本（同批同内容副本 / 单图跨步）→ 记忆保留
+    last_target_hash_ = h;
+    last_target_size_ = target_size;
+    has_last_target_ = true;
+    // 换样本：只重置 cqglw 的 per-anchor 记忆（q_ema_/q_align_）；
+    // ema_/last_neg_max_ 全局门与诊断计数保留（网络全局属性，有意共享）。
+    if (auto* cq = dynamic_cast<training::CqglwTaaAssigner*>(assigner_.get()))
+        cq->reset_anchor_memory();
+}
+
+bool Yolov8Loss::match_assign_cache(const float* pred_data, size_t pred_size,
+                                    const float* target_data, size_t target_size) const {
+    return cache_valid_ &&
+           cache_pred_data_ == pred_data && cache_pred_size_ == pred_size &&
+           cache_target_data_ == target_data && cache_target_size_ == target_size;
+}
+
+void Yolov8Loss::store_assign_cache(const float* pred_data, size_t pred_size,
+                                    const float* target_data, size_t target_size,
+                                    const training::AssignerResult& res) const {
+    cached_assign_ = res;
+    cache_pred_data_ = pred_data;
+    cache_pred_size_ = pred_size;
+    cache_target_data_ = target_data;
+    cache_target_size_ = target_size;
+    cache_valid_ = true;
+}
+
+void Yolov8Loss::assign_readonly(
+    const std::vector<std::pair<float, float>>& anchor_centers,
+    const std::vector<std::array<float, 4>>& pred_boxes,
+    const std::vector<std::vector<float>>& pred_scores,
+    const std::vector<training::Target>& gt_targets,
+    training::AssignerResult& res) const
+{
+    if (!assigner_) return;
+    // cqglw：浅拷贝跑 assign —— 拷贝推进自己的 mutable 状态机，成员状态不动
+    //（拷贝含 q_ema_/q_align_/ema_/last_neg_max_ 全部当前状态 ⇒ 分配语义与
+    // 成员直调一致，只是不回写）。task_aligned 等无状态分配器（头文件无
+    // mutable 状态）直调即只读。
+    if (auto* cq = dynamic_cast<training::CqglwTaaAssigner*>(assigner_.get())) {
+        training::CqglwTaaAssigner tmp = *cq;
+        auto ar = tmp.assign(anchor_centers, pred_boxes, pred_scores, gt_targets);
+        if (ar.ok()) res = std::move(ar.value());
+    } else {
+        auto ar = assigner_->assign(anchor_centers, pred_boxes, pred_scores, gt_targets);
+        if (ar.ok()) res = std::move(ar.value());
+    }
+}
+
+// ==============================================================================
 // 内部辅助：解析 detect head 1D 输出，计算损失
 // ==============================================================================
 
@@ -481,8 +555,17 @@ float Yolov8Loss::compute_loss_impl(
 
     training::AssignerResult res;
     if (assigner_) {
-        auto ar = assigner_->assign(anchor_centers, pred_boxes, cls_scores, gt_targets);
-        if (ar.ok()) res = std::move(ar.value());
+        if (eval_mode_) {
+            // R2a-2 只读评估：浅拷贝分配器执行，成员状态/缓存/身份判据都不动
+            assign_readonly(anchor_centers, pred_boxes, cls_scores, gt_targets, res);
+        } else {
+            note_sample_identity(target_data, target_size);   // R2b：换样本身份 → 重置记忆
+            auto ar = assigner_->assign(anchor_centers, pred_boxes, cls_scores, gt_targets);
+            ++assign_invoke_count_;
+            if (ar.ok()) res = std::move(ar.value());
+            // R2a：compute 侧写缓存，供紧随其后的 gradient 复用（单次分配）
+            store_assign_cache(pred_data, pred_size, target_data, target_size, res);
+        }
     }
     // 防御：分配器失败/为空时确保数组尺寸与 anchor 数一致（视为全负样本）
     res.target_gt_inds.resize(na, -1);
@@ -709,8 +792,24 @@ float Yolov8Loss::compute_loss_impl_with_grad(
 
     training::AssignerResult res;
     if (assigner_) {
-        auto ar = assigner_->assign(anchor_centers, pred_boxes, cls_scores, gt_targets);
-        if (ar.ok()) res = std::move(ar.value());
+        // R2a 单次分配：紧随 compute 之后且 pred/target 同一 Tensor（指针+尺寸
+        // 匹配）→ 直接复用 compute 的分配结果，不二次推进状态机 —— 报告的 loss
+        // 与反向使用的分配严格同源。缓存一次性消费：命中即失效，防止陈旧结果
+        // 被后续无 compute 的 gradient 误用。缓存未写过（gradient 单独调用 /
+        // 换样本 / 换张量）→ 照常 assign（身份判据在前）。
+        if (eval_mode_) {
+            assign_readonly(anchor_centers, pred_boxes, cls_scores, gt_targets, res);
+        } else if (match_assign_cache(pred_data, pred_size, target_data, target_size)) {
+            res = cached_assign_;
+            cache_valid_ = false;   // 一次性消费
+        } else {
+            note_sample_identity(target_data, target_size);   // R2b
+            auto ar = assigner_->assign(anchor_centers, pred_boxes, cls_scores, gt_targets);
+            ++assign_invoke_count_;
+            if (ar.ok()) res = std::move(ar.value());
+            // 注意：gradient 侧**不写**缓存 —— 只有 compute 写，保证
+            // 「compute→gradient 各 1 次 assign/样本」的节拍不被双 gradient 打乱。
+        }
     }
     // 防御：分配器失败/为空时确保数组尺寸与 anchor 数一致（视为全负样本）
     res.target_gt_inds.resize(na, -1);

@@ -16,11 +16,13 @@
 
 #include "AI/neural_network/core/loss.h"
 #include "AI/neural_network/training/assigner.h"
+#include "AI/neural_network/training/cqglw_taa_assigner.h"
 #include <vector>
 #include <memory>
 #include <utility>
 #include <map>
 #include <any>
+#include <cstdint>
 
 namespace AI::neural_network::loss {
 
@@ -53,6 +55,16 @@ public:
     const std::string& assigner_type() const { return setup_assigner_type_; }
     // 当前生效的分配器实例（setup 每次按累积类型新建）
     const std::shared_ptr<training::AssignerBase>& assigner() const { return assigner_; }
+    // 成员分配器 assign 实际调用次数（只计训练路径；只读评估的拷贝路径不计）。
+    // R2a 单次分配的探针：一次 compute→gradient 配对应 +1（修复前为 +2）。
+    size_t assign_invoke_count() const { return assign_invoke_count_; }
+
+    // ─── R2a-2：评估只读模式（DAGTrainer::evaluate_loss 用；非虚，LossBase 接口不动）───
+    // 只读模式下 compute 的分配经**浅拷贝分配器**执行：分配结果照常返回，
+    // 但成员分配器状态（ema_/last_neg_max_/q_ema_/q_align_）与分配缓存、
+    // 样本身份判据一律不动 —— 验证/测试集不推进训练状态机。
+    void set_eval_mode(bool on) { eval_mode_ = on; }
+    bool eval_mode() const { return eval_mode_; }
 
 private:
     // 子损失
@@ -103,6 +115,52 @@ private:
     mutable int last_num_pos_ = 0;
     mutable int last_num_neg_high_ = 0;   // 负样本中 sigmoid(p)≥0.5 的个数
     mutable float last_neg_max_p_ = 1.0f; // 负样本最高 sigmoid(p)
+
+    // ─── R2a 分配结果缓存（单次分配：compute 写入，紧随其后的 gradient 复用）───
+    // 判据 = pred/target 的 data() 指针 + 元素数：compute→gradient 之间同一
+    // Tensor 对象与缓冲不变（dag_trainer 样本循环先 copy 再 compute→gradient，
+    // 中间无任何写入/重建；批内两个不同样本的 target 同时存活 ⇒ 地址必不同），
+    // 且缓存**一次性消费**（gradient 命中即失效，下一次 compute 必重新 assign）
+    // ⇒ 状态机节拍 = 每样本每步 1 次 assign，且无跨样本/跨步假命中。
+    // 刻意不用内容哈希：同图跨步 pred 内容每步都变（权重更新）、target 内容
+    // 恒定 ⇒ 内容哈希要么把 compute→gradient 拆散（pred 哈希）、要么跨步假命中
+    // 把状态机冻结在首次 assign（target 哈希做缓存键），两者都不可接受。
+    mutable training::AssignerResult cached_assign_;
+    mutable const float* cache_pred_data_ = nullptr;
+    mutable size_t cache_pred_size_ = 0;
+    mutable const float* cache_target_data_ = nullptr;
+    mutable size_t cache_target_size_ = 0;
+    mutable bool cache_valid_ = false;
+
+    // ─── R2b 样本身份判据（target 内容 FNV-1a 指纹）───
+    // pred 不能作身份：每步权重更新都改变 pred 内容（同一样本跨步内容必变），
+    // 且 nb>1 时 pred_slice 循环外分配、data() 跨样本恒定（指针判据失效）。
+    // target（GT 标注）是样本身份的稳定载体：同一样本跨步不变、不同样本
+    // （除同内容副本外）不同 ⇒ 指纹变化 = 换样本 ⇒ 重置 cqglw per-anchor 记忆。
+    mutable uint64_t last_target_hash_ = 0;
+    mutable size_t last_target_size_ = 0;
+    mutable bool has_last_target_ = false;
+
+    // 评估只读模式（set_eval_mode 切换；非 const 接口）与 assign 调用计数探针
+    bool eval_mode_ = false;
+    mutable size_t assign_invoke_count_ = 0;
+
+    // R2b：训练路径 assign 前调用 —— target 指纹变化（换样本）时重置
+    // cqglw 的 q_ema_/q_align_（门与诊断计数保留）；同指纹（同批同内容副本、
+    // 单图跨步）不重置，单图记忆跨步累积的旧行为逐位保留。
+    void note_sample_identity(const float* target_data, size_t target_size) const;
+    // R2a 缓存：键匹配（指针+尺寸）且有效；store 只在训练路径 compute 中调用
+    bool match_assign_cache(const float* pred_data, size_t pred_size,
+                            const float* target_data, size_t target_size) const;
+    void store_assign_cache(const float* pred_data, size_t pred_size,
+                            const float* target_data, size_t target_size,
+                            const training::AssignerResult& res) const;
+    // 只读评估的分配（浅拷贝 cqglw / 无状态分配器直调），结果写入 res
+    void assign_readonly(const std::vector<std::pair<float, float>>& anchor_centers,
+                         const std::vector<std::array<float, 4>>& pred_boxes,
+                         const std::vector<std::vector<float>>& pred_scores,
+                         const std::vector<training::Target>& gt_targets,
+                         training::AssignerResult& res) const;
 
     // 内部辅助：计算联合损失（供 compute 和 gradient 共用）
     float compute_loss_impl(const float* pred_data, size_t pred_size,
