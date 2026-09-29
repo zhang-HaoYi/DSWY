@@ -4,173 +4,133 @@
 #include "message/print.hpp"
 
 #include <fstream>
-#include <sstream>
 #include <iomanip>
 #include <filesystem>
-#include <algorithm>
-#include <cmath>
 
 #ifdef USE_OPENCV
-#include <opencv2/imgproc.hpp>
 #include <opencv2/highgui.hpp>
+#include "CV/plot/plot.h"
 #endif
 
 namespace AI::neural_network::training {
-
-// YOLOv8 官方配色方案
-namespace colors {
-    // BGR 格式
-    const cv::Scalar bg(255, 255, 255);          // 白色背景
-    const cv::Scalar panel_bg(240, 240, 240);    // 浅灰面板
-    const cv::Scalar grid(200, 200, 200);        // 网格线
-    const cv::Scalar text(50, 50, 50);           // 深灰文字
-    const cv::Scalar title(30, 30, 30);          // 标题
-
-    // 曲线颜色（BGR）
-    const cv::Scalar train_blue(180, 100, 50);   // 训练曲线 - 蓝
-    const cv::Scalar val_green(50, 180, 50);     // 验证曲线 - 绿
-    const cv::Scalar box_orange(50, 140, 220);   // Box 损失 - 橙
-    const cv::Scalar cls_purple(180, 80, 160);   // Class 损失 - 紫
-    const cv::Scalar dfl_red(60, 80, 200);       // DFL 损失 - 红
-    const cv::Scalar lr_cyan(200, 180, 50);      // 学习率 - 青
-    const cv::Scalar pr_blue(200, 150, 50);      // PR 曲线 - 蓝
-    const cv::Scalar f1_green(100, 200, 100);    // F1 曲线 - 绿
-}
 
 TrainingVisualizer::TrainingVisualizer(const TrainConfig::VisualizationConfig& vis_cfg)
     : vis_cfg_(vis_cfg) {}
 
 // ==============================================================================
-// 辅助函数
+// 辅助函数（构建 CV::plot 图表结构并落盘）
 // ==============================================================================
 
 #ifdef USE_OPENCV
 
-// 绘制平滑曲线
-static void draw_smooth_curve(cv::Mat& img,
-    const std::vector<float>& data,
-    const cv::Scalar& color,
-    int margin_left, int margin_top, int plot_w, int plot_h,
-    float y_min, float y_max,
-    bool smooth = true)
+namespace {
+
+// float 序列转 double（CV::plot 折线图坐标类型为 double）
+std::vector<double> to_double_series(const std::vector<float>& data) {
+    std::vector<double> out;
+    out.reserve(data.size());
+    for (float v : data) out.push_back(static_cast<double>(v));
+    return out;
+}
+
+// 绘制结果落盘：成功写 PNG，失败打印警告
+template <typename T>
+void save_chart_image(const mylib::result<T, CV::cv_error>& r,
+                      const std::string& output_path,
+                      const char* chart_name)
 {
-    if (data.empty()) return;
+    if (r.ok()) {
+        cv::imwrite(output_path, r.value());
+    } else {
+        print(MES::_war, "TrainingVisualizer: {} 绘制失败: {}", chart_name, r.message());
+    }
+}
 
-    int n = static_cast<int>(data.size());
-    std::vector<float> plot_data = data;
+// 构建损失折线图（Train + Val 双序列，Val 按实际 epoch 定位，不填充 0 网格）
+CV::plot::line_chart build_loss_chart(
+    const std::vector<float>& train_losses,
+    const std::vector<float>& val_losses,
+    const std::vector<int>& val_epochs)
+{
+    CV::plot::line_chart chart;
+    chart.title = "Loss";
+    chart.x_label = "Epoch";
 
-    // 高斯平滑
-    if (smooth && n > 3) {
-        std::vector<float> smoothed(n);
-        for (int i = 0; i < n; ++i) {
-            float sum = 0.0f;
-            float weight_sum = 0.0f;
-            for (int j = std::max(0, i - 2); j <= std::min(n - 1, i + 2); ++j) {
-                float w = 1.0f / (1.0f + std::abs(j - i));
-                sum += data[j] * w;
-                weight_sum += w;
-            }
-            smoothed[i] = sum / weight_sum;
+    CV::plot::line_series train;
+    train.name = "Train";
+    train.y = to_double_series(train_losses);
+    chart.series.push_back(std::move(train));
+
+    if (!val_losses.empty() && !val_epochs.empty()) {
+        CV::plot::line_series val;
+        val.name = "Val";
+        for (size_t i = 0; i < val_losses.size() && i < val_epochs.size(); ++i) {
+            val.x.push_back(static_cast<double>(val_epochs[i]));
+            val.y.push_back(static_cast<double>(val_losses[i]));
         }
-        plot_data = smoothed;
+        chart.series.push_back(std::move(val));
     }
-
-    auto to_x = [&](int i) {
-        return margin_left + i * plot_w / std::max(1, n - 1);
-    };
-    auto to_y = [&](float v) {
-        float ratio = (v - y_min) / std::max(y_max - y_min, 1e-6f);
-        return margin_top + plot_h - static_cast<int>(ratio * plot_h);
-    };
-
-    // 绘制曲线（带抗锯齿）
-    for (int i = 1; i < n; ++i) {
-        cv::line(img,
-            cv::Point(to_x(i - 1), to_y(plot_data[i - 1])),
-            cv::Point(to_x(i), to_y(plot_data[i])),
-            color, 2, cv::LINE_AA);
-    }
-
-    // 绘制数据点
-    for (int i = 0; i < n; ++i) {
-        cv::circle(img, cv::Point(to_x(i), to_y(plot_data[i])),
-            3, color, cv::FILLED, cv::LINE_AA);
-    }
+    return chart;
 }
 
-// 绘制网格
-static void draw_grid(cv::Mat& img, int margin_left, int margin_top, int plot_w, int plot_h, int rows = 5) {
-    for (int i = 0; i <= rows; ++i) {
-        int y = margin_top + plot_h * i / rows;
-        cv::line(img, cv::Point(margin_left, y), cv::Point(margin_left + plot_w, y),
-            colors::grid, 1);
-    }
+// 构建准确率折线图
+CV::plot::line_chart build_accuracy_chart(const std::vector<float>& train_accuracies) {
+    CV::plot::line_chart chart;
+    chart.title = "Accuracy";
+    chart.x_label = "Epoch";
+
+    CV::plot::line_series train;
+    train.name = "Train";
+    train.y = to_double_series(train_accuracies);
+    chart.series.push_back(std::move(train));
+    return chart;
 }
 
-// 绘制坐标轴标签
-static void draw_axis_labels(cv::Mat& img,
-    float y_min, float y_max,
-    int margin_left, int margin_top, int plot_h,
-    int num_epochs)
-{
-    int rows = 5;
-    for (int i = 0; i <= rows; ++i) {
-        int y = margin_top + plot_h * i / rows;
-        float val = y_max - (y_max - y_min) * i / rows;
+// 构建学习率折线图
+CV::plot::line_chart build_lr_chart(const std::vector<float>& learning_rates) {
+    CV::plot::line_chart chart;
+    chart.title = "Learning Rate";
+    chart.x_label = "Epoch";
 
-        std::ostringstream oss;
-        oss << std::fixed << std::setprecision(2) << val;
-        cv::putText(img, oss.str(),
-            cv::Point(margin_left - 50, y + 5),
-            cv::FONT_HERSHEY_SIMPLEX, 0.35, colors::text, 1);
-    }
-
-    // X 轴标签
-    int step = std::max(1, num_epochs / 5);
-    for (int i = 0; i <= num_epochs; i += step) {
-        int x = margin_left + i * (img.cols - margin_left - 30) / std::max(1, num_epochs - 1);
-        cv::putText(img, std::to_string(i + 1),
-            cv::Point(x - 5, margin_top + plot_h + 20),
-            cv::FONT_HERSHEY_SIMPLEX, 0.35, colors::text, 1);
-    }
+    CV::plot::line_series series;
+    series.name = "Learning Rate";
+    series.y = to_double_series(learning_rates);
+    chart.series.push_back(std::move(series));
+    return chart;
 }
 
-// 绘制标题
-static void draw_title(cv::Mat& img, const std::string& title, int y = 25) {
-    int text_width = cv::getTextSize(title, cv::FONT_HERSHEY_SIMPLEX, 0.6, 2, nullptr).width;
-    cv::putText(img, title,
-        cv::Point((img.cols - text_width) / 2, y),
-        cv::FONT_HERSHEY_SIMPLEX, 0.6, colors::title, 2, cv::LINE_AA);
+// 构建 PR 曲线折线图（标题携带 AP 值）
+CV::plot::line_chart build_pr_chart(const TrainResult::PrCurveData& pr_data) {
+    CV::plot::line_chart chart;
+    chart.title = "Precision-Recall Curve (AP=" +
+                  std::to_string(pr_data.average_precision).substr(0, 5) + ")";
+    chart.x_label = "Recall";
+    chart.y_label = "Precision";
+
+    CV::plot::line_series series;
+    series.name = "PR Curve";
+    series.x = to_double_series(pr_data.recall);
+    series.y = to_double_series(pr_data.precision);
+    chart.series.push_back(std::move(series));
+    return chart;
 }
 
-// 绘制图例
-static void draw_legend(cv::Mat& img,
-    const std::vector<std::pair<std::string, cv::Scalar>>& items,
-    int x, int y)
-{
-    int item_height = 20;
-    int box_width = 150;
-    int box_height = static_cast<int>(items.size()) * item_height + 10;
+// 构建 F1 曲线折线图（标题携带最佳 F1 值）
+CV::plot::line_chart build_f1_chart(const TrainResult::F1CurveData& f1_data) {
+    CV::plot::line_chart chart;
+    chart.title = "F1 Curve (Best F1=" +
+                  std::to_string(f1_data.best_f1).substr(0, 5) + ")";
+    chart.x_label = "Confidence Threshold";
 
-    // 背景
-    cv::rectangle(img, cv::Point(x, y), cv::Point(x + box_width, y + box_height),
-        cv::Scalar(255, 255, 255), cv::FILLED);
-    cv::rectangle(img, cv::Point(x, y), cv::Point(x + box_width, y + box_height),
-        cv::Scalar(180, 180, 180), 1);
-
-    for (size_t i = 0; i < items.size(); ++i) {
-        int cy = y + 10 + static_cast<int>(i) * item_height;
-
-        // 颜色线段
-        cv::line(img, cv::Point(x + 5, cy + 7), cv::Point(x + 25, cy + 7),
-            items[i].second, 3, cv::LINE_AA);
-
-        // 文字
-        cv::putText(img, items[i].first,
-            cv::Point(x + 30, cy + 12),
-            cv::FONT_HERSHEY_SIMPLEX, 0.4, colors::text, 1, cv::LINE_AA);
-    }
+    CV::plot::line_series series;
+    series.name = "F1 Curve";
+    series.x = to_double_series(f1_data.thresholds);
+    series.y = to_double_series(f1_data.f1_scores);
+    chart.series.push_back(std::move(series));
+    return chart;
 }
+
+} // namespace
 
 #endif // USE_OPENCV
 
@@ -208,6 +168,42 @@ void TrainingVisualizer::generate_all(
         plot_f1_curve(result.f1_curve, output_dir + "/f1_curve.png");
     }
 
+#ifdef USE_OPENCV
+    // 汇总拼版：将本次已成功生成（PNG 落盘）的曲线图合并为一张 summary 图
+    std::vector<std::variant<CV::plot::line_chart,
+                             CV::plot::confusion_matrix_chart,
+                             CV::plot::distribution_chart>> summary_charts;
+    if (vis_cfg_.loss_curve.enabled &&
+        std::filesystem::exists(output_dir + "/loss_curve.png")) {
+        summary_charts.emplace_back(
+            build_loss_chart(result.losses, result.val_losses, result.val_epochs));
+    }
+    if (vis_cfg_.accuracy_curve.enabled &&
+        std::filesystem::exists(output_dir + "/accuracy_curve.png")) {
+        summary_charts.emplace_back(build_accuracy_chart(result.train_accuracies));
+    }
+    if (vis_cfg_.lr_curve.enabled &&
+        std::filesystem::exists(output_dir + "/lr_curve.png")) {
+        summary_charts.emplace_back(build_lr_chart(result.learning_rates));
+    }
+    if (vis_cfg_.pr_curve.enabled &&
+        std::filesystem::exists(output_dir + "/pr_curve.png")) {
+        summary_charts.emplace_back(build_pr_chart(result.pr_curve));
+    }
+    if (vis_cfg_.f1_curve.enabled &&
+        std::filesystem::exists(output_dir + "/f1_curve.png")) {
+        summary_charts.emplace_back(build_f1_chart(result.f1_curve));
+    }
+
+    if (!summary_charts.empty()) {
+        CV::plot::plot_config summary_cfg;
+        summary_cfg.width = 1600;
+        summary_cfg.height = 1000;
+        save_chart_image(CV::plot::draw_charts(summary_charts, 2, summary_cfg),
+                         output_dir + "/summary.png", "summary");
+    }
+#endif
+
     print(MES::_inf, "TrainingVisualizer: 可视化已生成到 {}", output_dir);
 }
 
@@ -232,56 +228,12 @@ void TrainingVisualizer::plot_loss_curve(
 #ifdef USE_OPENCV
     if (train_losses.empty()) return;
 
-    int w = 900, h = 500;
-    cv::Mat img(h, w, CV_8UC3, colors::bg);
-
-    int margin_left = 80, margin_right = 30, margin_top = 50, margin_bottom = 60;
-    int plot_w = w - margin_left - margin_right;
-    int plot_h = h - margin_top - margin_bottom;
-
-    // 计算 Y 轴范围
-    float y_min = *std::min_element(train_losses.begin(), train_losses.end());
-    float y_max = *std::max_element(train_losses.begin(), train_losses.end());
-    if (!val_losses.empty()) {
-        y_min = std::min(y_min, *std::min_element(val_losses.begin(), val_losses.end()));
-        y_max = std::max(y_max, *std::max_element(val_losses.begin(), val_losses.end()));
-    }
-    float margin = (y_max - y_min) * 0.1f;
-    y_min = std::max(0.0f, y_min - margin);
-    y_max += margin;
-
-    // 绘制网格和坐标轴
-    draw_grid(img, margin_left, margin_top, plot_w, plot_h);
-    draw_axis_labels(img, y_min, y_max, margin_left, margin_top, plot_h,
-        static_cast<int>(train_losses.size()));
-
-    // 绘制训练损失曲线
-    draw_smooth_curve(img, train_losses, colors::train_blue,
-        margin_left, margin_top, plot_w, plot_h, y_min, y_max);
-
-    // 绘制验证损失曲线
-    if (!val_losses.empty() && !val_epochs.empty()) {
-        std::vector<float> val_on_train_grid(train_losses.size(), 0.0f);
-        for (size_t i = 0; i < val_losses.size() && i < val_epochs.size(); ++i) {
-            int idx = val_epochs[i] - 1;
-            if (idx >= 0 && idx < static_cast<int>(val_on_train_grid.size())) {
-                val_on_train_grid[idx] = val_losses[i];
-            }
-        }
-        draw_smooth_curve(img, val_on_train_grid, colors::val_green,
-            margin_left, margin_top, plot_w, plot_h, y_min, y_max, false);
-    }
-
-    // 标题和图例
-    draw_title(img, "Loss");
-    draw_legend(img, {{"Train", colors::train_blue}, {"Val", colors::val_green}},
-        w - 180, margin_top + 10);
-
-    // X 轴标题
-    cv::putText(img, "Epoch", cv::Point(w / 2 - 20, h - 15),
-        cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1);
-
-    cv::imwrite(output_path, img);
+    // 填充图表结构，交由 CV::plot 绘制（900x500，margin 用默认值）
+    auto chart = build_loss_chart(train_losses, val_losses, val_epochs);
+    CV::plot::plot_config cfg;
+    cfg.width = 900;
+    cfg.height = 500;
+    save_chart_image(CV::plot::draw_line_chart(chart, cfg), output_path, "损失曲线");
 #endif
 }
 
@@ -305,30 +257,12 @@ void TrainingVisualizer::plot_accuracy_curve(
 #ifdef USE_OPENCV
     if (train_accuracies.empty()) return;
 
-    int w = 900, h = 500;
-    cv::Mat img(h, w, CV_8UC3, colors::bg);
-
-    int margin_left = 80, margin_right = 30, margin_top = 50, margin_bottom = 60;
-    int plot_w = w - margin_left - margin_right;
-    int plot_h = h - margin_top - margin_bottom;
-
-    float y_min = 0.0f;
-    float y_max = 1.0f;
-
-    draw_grid(img, margin_left, margin_top, plot_w, plot_h);
-    draw_axis_labels(img, y_min, y_max, margin_left, margin_top, plot_h,
-        static_cast<int>(train_accuracies.size()));
-
-    draw_smooth_curve(img, train_accuracies, colors::train_blue,
-        margin_left, margin_top, plot_w, plot_h, y_min, y_max);
-
-    draw_title(img, "Accuracy");
-    draw_legend(img, {{"Train", colors::train_blue}}, w - 150, margin_top + 10);
-
-    cv::putText(img, "Epoch", cv::Point(w / 2 - 20, h - 15),
-        cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1);
-
-    cv::imwrite(output_path, img);
+    // 填充图表结构，交由 CV::plot 绘制（900x500，margin 用默认值）
+    auto chart = build_accuracy_chart(train_accuracies);
+    CV::plot::plot_config cfg;
+    cfg.width = 900;
+    cfg.height = 500;
+    save_chart_image(CV::plot::draw_line_chart(chart, cfg), output_path, "准确率曲线");
 #endif
 }
 
@@ -350,34 +284,12 @@ void TrainingVisualizer::plot_lr_curve(
 #ifdef USE_OPENCV
     if (learning_rates.empty()) return;
 
-    int w = 900, h = 400;
-    cv::Mat img(h, w, CV_8UC3, colors::bg);
-
-    int margin_left = 80, margin_right = 30, margin_top = 50, margin_bottom = 60;
-    int plot_w = w - margin_left - margin_right;
-    int plot_h = h - margin_top - margin_bottom;
-
-    float lr_max = *std::max_element(learning_rates.begin(), learning_rates.end());
-    float lr_min = *std::min_element(learning_rates.begin(), learning_rates.end());
-    float margin = (lr_max - lr_min) * 0.1f;
-    lr_min = std::max(0.0f, lr_min - margin);
-    lr_max += margin;
-
-    draw_grid(img, margin_left, margin_top, plot_w, plot_h);
-    draw_axis_labels(img, lr_min, lr_max, margin_left, margin_top, plot_h,
-        static_cast<int>(learning_rates.size()));
-
-    draw_smooth_curve(img, learning_rates, colors::lr_cyan,
-        margin_left, margin_top, plot_w, plot_h, lr_min, lr_max, false);
-
-    draw_title(img, "Learning Rate");
-
-    cv::putText(img, "Epoch", cv::Point(w / 2 - 20, h - 15),
-        cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1);
-
-    draw_legend(img, {{"Learning Rate", colors::lr_cyan}}, w - 180, margin_top + 10);
-
-    cv::imwrite(output_path, img);
+    // 填充图表结构，交由 CV::plot 绘制（900x400，margin 用默认值）
+    auto chart = build_lr_chart(learning_rates);
+    CV::plot::plot_config cfg;
+    cfg.width = 900;
+    cfg.height = 400;
+    save_chart_image(CV::plot::draw_line_chart(chart, cfg), output_path, "学习率曲线");
 #endif
 }
 
@@ -392,64 +304,22 @@ void TrainingVisualizer::plot_confusion_matrix(
 {
     if (cm.matrix.empty()) return;
 
-    int n = static_cast<int>(cm.matrix.size());
-    int cell_size = std::max(40, std::min(60, 400 / n));
-    int margin = 100;
-    int w = margin + n * cell_size + 40;
-    int h = margin + n * cell_size + 80;
+    // 注：normalized 参数语义已变更 —— 迁移到 CV::plot 后由绘图模块统一按
+    // 全局最大值做渐变着色，不再支持按行归一化；参数仅为保持接口兼容而保留。
+    (void)normalized;
 
 #ifdef USE_OPENCV
-    cv::Mat img(h, w, CV_8UC3, colors::bg);
-
-    // 标题
-    draw_title(img, "Confusion Matrix", 30);
-
-    // 绘制热力图
-    for (int i = 0; i < n; ++i) {
-        for (int j = 0; j < n; ++j) {
-            int val = cm.matrix[i][j];
-
-            // 计算颜色强度
-            float intensity = 0.0f;
-            int row_sum = 0;
-            for (int k = 0; k < n; ++k) row_sum += cm.matrix[i][k];
-
-            if (row_sum > 0 && normalized) {
-                intensity = static_cast<float>(val) / row_sum;
-            } else if (!normalized && val > 0) {
-                intensity = std::min(1.0f, static_cast<float>(val) / 100.0f);
-            }
-
-            // 白色 → 蓝色渐变
-            uchar r = static_cast<uchar>(255 * (1.0f - intensity * 0.8f));
-            uchar g = static_cast<uchar>(255 * (1.0f - intensity * 0.6f));
-            uchar b = 255;
-
-            int x = margin + j * cell_size;
-            int y = margin + i * cell_size;
-
-            cv::rectangle(img, cv::Point(x, y), cv::Point(x + cell_size, y + cell_size),
-                cv::Scalar(b, g, r), cv::FILLED);
-            cv::rectangle(img, cv::Point(x, y), cv::Point(x + cell_size, y + cell_size),
-                cv::Scalar(180, 180, 180), 1);
-
-            // 数值标签
-            std::string label = std::to_string(val);
-            int baseline = 0;
-            cv::Size ts = cv::getTextSize(label, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
-            cv::putText(img, label,
-                cv::Point(x + (cell_size - ts.width) / 2, y + (cell_size + ts.height) / 2),
-                cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1, cv::LINE_AA);
-        }
+    // 填充图表结构，交由 CV::plot 绘制（700x600，margin 用默认值）
+    CV::plot::confusion_matrix_chart chart;
+    chart.title = "Confusion Matrix";
+    chart.matrix = cm.matrix;
+    if (!cm.class_names.empty()) {
+        chart.class_names = cm.class_names;
     }
-
-    // 轴标签
-    cv::putText(img, "Predicted", cv::Point(w / 2 - 30, h - 20),
-        cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1);
-    cv::putText(img, "True", cv::Point(10, h / 2),
-        cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1);
-
-    cv::imwrite(output_path, img);
+    CV::plot::plot_config cfg;
+    cfg.width = 700;
+    cfg.height = 600;
+    save_chart_image(CV::plot::draw_confusion_matrix(chart, cfg), output_path, "混淆矩阵");
 #endif
 }
 
@@ -471,40 +341,12 @@ void TrainingVisualizer::plot_pr_curve(
     save_csv(headers, rows, output_path.substr(0, output_path.find_last_of('.')) + ".csv");
 
 #ifdef USE_OPENCV
-    int w = 700, h = 600;
-    cv::Mat img(h, w, CV_8UC3, colors::bg);
-
-    int margin_left = 80, margin_right = 30, margin_top = 50, margin_bottom = 60;
-    int plot_w = w - margin_left - margin_right;
-    int plot_h = h - margin_top - margin_bottom;
-
-    draw_grid(img, margin_left, margin_top, plot_w, plot_h);
-
-    // 绘制 PR 曲线
-    auto to_x = [&](float r) { return margin_left + static_cast<int>(r * plot_w); };
-    auto to_y = [&](float p) { return margin_top + plot_h - static_cast<int>(p * plot_h); };
-
-    for (size_t i = 1; i < pr_data.precision.size(); ++i) {
-        cv::line(img,
-            cv::Point(to_x(pr_data.recall[i - 1]), to_y(pr_data.precision[i - 1])),
-            cv::Point(to_x(pr_data.recall[i]), to_y(pr_data.precision[i])),
-            colors::pr_blue, 2, cv::LINE_AA);
-    }
-
-    // AP 标注
-    std::string ap_text = "AP = " + std::to_string(pr_data.average_precision).substr(0, 5);
-    cv::putText(img, ap_text,
-        cv::Point(margin_left + 20, margin_top + 30),
-        cv::FONT_HERSHEY_SIMPLEX, 0.6, colors::pr_blue, 2, cv::LINE_AA);
-
-    draw_title(img, "Precision-Recall Curve");
-
-    cv::putText(img, "Recall", cv::Point(w / 2 - 20, h - 15),
-        cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1);
-
-    draw_legend(img, {{"PR Curve", colors::pr_blue}}, w - 170, margin_top + 10);
-
-    cv::imwrite(output_path, img);
+    // 填充图表结构，交由 CV::plot 绘制（700x600，margin 用默认值）
+    auto chart = build_pr_chart(pr_data);
+    CV::plot::plot_config cfg;
+    cfg.width = 700;
+    cfg.height = 600;
+    save_chart_image(CV::plot::draw_line_chart(chart, cfg), output_path, "PR 曲线");
 #endif
 }
 
@@ -526,32 +368,12 @@ void TrainingVisualizer::plot_f1_curve(
     save_csv(headers, rows, output_path.substr(0, output_path.find_last_of('.')) + ".csv");
 
 #ifdef USE_OPENCV
-    int w = 700, h = 500;
-    cv::Mat img(h, w, CV_8UC3, colors::bg);
-
-    int margin_left = 80, margin_right = 30, margin_top = 50, margin_bottom = 60;
-    int plot_w = w - margin_left - margin_right;
-    int plot_h = h - margin_top - margin_bottom;
-
-    draw_grid(img, margin_left, margin_top, plot_w, plot_h);
-
-    draw_smooth_curve(img, f1_data.f1_scores, colors::f1_green,
-        margin_left, margin_top, plot_w, plot_h, 0.0f, 1.0f);
-
-    // 标注最佳 F1
-    std::string f1_text = "Best F1 = " + std::to_string(f1_data.best_f1).substr(0, 5);
-    cv::putText(img, f1_text,
-        cv::Point(margin_left + 20, margin_top + 30),
-        cv::FONT_HERSHEY_SIMPLEX, 0.6, colors::f1_green, 2, cv::LINE_AA);
-
-    draw_title(img, "F1 Curve");
-
-    cv::putText(img, "Confidence Threshold", cv::Point(w / 2 - 60, h - 15),
-        cv::FONT_HERSHEY_SIMPLEX, 0.5, colors::text, 1);
-
-    draw_legend(img, {{"F1 Curve", colors::f1_green}}, w - 170, margin_top + 10);
-
-    cv::imwrite(output_path, img);
+    // 填充图表结构，交由 CV::plot 绘制（700x500，margin 用默认值）
+    auto chart = build_f1_chart(f1_data);
+    CV::plot::plot_config cfg;
+    cfg.width = 700;
+    cfg.height = 500;
+    save_chart_image(CV::plot::draw_line_chart(chart, cfg), output_path, "F1 曲线");
 #endif
 }
 
