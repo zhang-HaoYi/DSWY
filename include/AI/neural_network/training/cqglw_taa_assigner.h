@@ -72,6 +72,9 @@
 //   每 anchor 一条：正样本 q_ema_i = β·q_ema_i + (1−β)·iou_i（贪心兜底补入的也算正样本），
 //   非正样本 q_ema_i = β·q_ema_i（衰减向 0，掉出正样本集不锁死）；
 //   size != num_pred 时整列重挂全 0（图尺寸/anchor 数变化）。
+//   R4：记忆按样本身份持久化——换样本身份走 switch_sample_memory 切到该样本
+//   自己的记忆（新样本新开仓），记忆跨步累积、样本间仍完全隔离；
+//   reset_anchor_memory 为完全复位（含记忆仓）。
 //
 // ─── 几何门控 w_geo（GT 对角线归一，两阶段相同）───
 //   ρ² = (pred_cx−gt_cx)² + (pred_cy−gt_cy)²（pred 中心取 pred_boxes[i] 的 ltrb 中点），
@@ -158,6 +161,8 @@
 #include <string>
 #include <map>
 #include <any>
+#include <unordered_map>
+#include <cstdint>
 
 #include "AI/neural_network/training/assigner.h"
 
@@ -208,14 +213,66 @@ public:
     float q_align_at(size_t i) const {
         return (i < q_align_.size()) ? q_align_[i] : -1.0f;
     }
+    // 上一次 assign 所处阶段（false=阶段A 门关, true=阶段B 门开；诊断观测用）
+    bool in_phase_b() const { return in_phase_b_; }
+    // 上一次 assign 开头更新后的 negMax EMA 读数（门状态诊断用）
+    float ema_value() const { return ema_; }
 
-    // ─── R2b：per-anchor 记忆复位（换样本身份时由 Yolov8Loss 自动调用）───
-    // 只清 q_ema_/q_align_：下一次 assign 因 size!=num_pred 整列重挂全 0，
-    // 与全新实例首帧逐位等价。ema_/last_neg_max_（negMax 全局门，网络全局属性
-    // 有意跨样本共享）与诊断计数（phase_*_calls_ 等）一律不动。
+    // ─── R4：记忆按样本身份持久化（换样本身份时由 Yolov8Loss 自动调用）───
+    // 换样本身份 → switch_sample_memory 切到该样本自己的记忆（新样本新开仓）；
+    // 记忆按样本持久化跨步累积，样本间仍完全隔离；reset_anchor_memory 为完全
+    // 复位（含记忆仓），回到全新实例的记忆状态。
+    // key = Yolov8Loss 的 target FNV-1a 指纹。切仓流程：
+    //   ① 同 key 幂等（活跃记忆不动）；
+    //   ② 有当前 key → 当前活跃 q_ema_/q_align_ **移动存入** mem_store_[当前 key]；
+    //   ③ 查 mem_store_[key]：命中 → 拷回活跃向量（该样本记忆恢复）；
+    //      未命中 → 新样本首访开仓，活跃清空（下一次 assign 因 size!=num_pred
+    //      整列重挂全 0，与旧「换样本清空」语义一致）；
+    //   ④ 记下当前 key；新条目插入后若超过容量上限则逐出任意条目。
+    // 样本间完全隔离（R2b 防跨样本污染不回归），每样本记忆跨步累积
+    // （单图语义推广到多图：阶段B soft / 负样本 falloff w 不再恒 0 / 恒 1）。
+    void switch_sample_memory(uint64_t key) {
+        if (has_current_key_ && key == current_sample_key_)
+            return;   // 同一样本幂等：活跃记忆不动
+        if (has_current_key_) {
+            // 当前活跃记忆移动存入其样本身份的记忆仓
+            AnchorMemory m;
+            m.q_ema = std::move(q_ema_);
+            m.q_align = std::move(q_align_);
+            mem_store_[current_sample_key_] = std::move(m);
+            q_ema_.clear();    // moved-from 向量显式置空（标准只保证可析构/可赋值）
+            q_align_.clear();
+        }
+        auto it = mem_store_.find(key);
+        if (it != mem_store_.end()) {
+            q_ema_ = it->second.q_ema;      // 命中：恢复该样本自己的记忆（拷回活跃）
+            q_align_ = it->second.q_align;
+        } else {
+            // 新样本首访：活跃清空开仓，与旧重置语义一致
+            q_ema_.clear();
+            q_align_.clear();
+            mem_store_[key] = AnchorMemory{};
+            // 容量保护：数据集 ≪ 容量时不可达；满则逐出任意条目（begin，顺序不指定）。
+            // 被逐出样本下次访问从头积累，正确性不受影响。
+            if (mem_store_.size() > kMaxStoredSamples)
+                mem_store_.erase(mem_store_.begin());
+        }
+        current_sample_key_ = key;
+        has_current_key_ = true;
+    }
+
+    // ─── 完全记忆复位：回到全新实例的记忆状态（诊断计数/全局门照旧不动）───
+    // 除活跃 q_ema_/q_align_ 外，同时清记忆仓 mem_store_ 与当前 key 标记。
+    // ema_/last_neg_max_（negMax 全局门，网络全局属性有意跨样本共享）与诊断计数
+    // （phase_*_calls_ 等）一律不动。
+    // 注：R2b 原「换样本身份自动调用」已由 switch_sample_memory 取代（R4）；
+    // 本方法保留为完全复位语义（测试/诊断用，生产链路不再按样本调用）。
     void reset_anchor_memory() {
         q_ema_.clear();
         q_align_.clear();
+        mem_store_.clear();
+        has_current_key_ = false;
+        current_sample_key_ = 0;
     }
 
 private:
@@ -242,6 +299,18 @@ private:
     mutable float last_neg_max_ = 1.0f;  // 上一次 assign 的负样本最高 sigmoid；初值 1.0 = 门关
     mutable std::vector<float> q_ema_;   // per-anchor 持续质量 EMA（初值空，首次 assign 结尾挂载全 0）
     mutable std::vector<float> q_align_; // per-anchor 对齐记忆（R6 特性 A：阶段B 选样键滑窗，align 算完后、选样前更新）
+
+    // ─── R4：记忆按样本身份持久化（key = Yolov8Loss 的 target FNV-1a 指纹）───
+    // 活跃 q_ema_/q_align_ 只属于 current_sample_key_；switch_sample_memory 换仓时
+    // 移动存入/拷回，样本间完全隔离且各自记忆跨步累积。
+    struct AnchorMemory {
+        std::vector<float> q_ema;
+        std::vector<float> q_align;
+    };
+    std::unordered_map<uint64_t, AnchorMemory> mem_store_;   // 各样本自己的记忆
+    uint64_t current_sample_key_ = 0;                        // 当前活跃记忆所属样本身份
+    bool has_current_key_ = false;                           // 是否已登记过样本身份
+    static constexpr size_t kMaxStoredSamples = 1024;         // 容量保护：数据集≪容量时不可达；满则逐出（unordered_map begin，任意条目）
 
     // ─── 诊断插桩状态（仅日志用，不参与任何选择/权重/状态机计算）───
     // 前缀统一 [CQGLW-TAA]；首次阶段切换/顶升打 _log 详版、兜底触发首次打 _war 详版，

@@ -58,6 +58,11 @@ public:
     // 成员分配器 assign 实际调用次数（只计训练路径；只读评估的拷贝路径不计）。
     // R2a 单次分配的探针：一次 compute→gradient 配对应 +1（修复前为 +2）。
     size_t assign_invoke_count() const { return assign_invoke_count_; }
+    // 最近一次训练路径 compute 写入的分配结果（R2a 缓存）；
+    // 仅在 compute 之后、紧随其后的 gradient 消费之前有效，否则返回 nullptr。
+    const training::AssignerResult* last_train_assign() const {
+        return cache_valid_ ? &cached_assign_ : nullptr;
+    }
 
     // ─── R2a-2：评估只读模式（DAGTrainer::evaluate_loss 用；非虚，LossBase 接口不动）───
     // 只读模式下 compute 的分配经**浅拷贝分配器**执行：分配结果照常返回，
@@ -136,7 +141,8 @@ private:
     // pred 不能作身份：每步权重更新都改变 pred 内容（同一样本跨步内容必变），
     // 且 nb>1 时 pred_slice 循环外分配、data() 跨样本恒定（指针判据失效）。
     // target（GT 标注）是样本身份的稳定载体：同一样本跨步不变、不同样本
-    // （除同内容副本外）不同 ⇒ 指纹变化 = 换样本 ⇒ 重置 cqglw per-anchor 记忆。
+    // （除同内容副本外）不同 ⇒ 指纹变化 = 换样本 ⇒ 切到该样本身份自己的记忆仓
+    // （R4 记忆按样本身份持久化，样本间仍完全隔离）。
     mutable uint64_t last_target_hash_ = 0;
     mutable size_t last_target_size_ = 0;
     mutable bool has_last_target_ = false;
@@ -145,9 +151,10 @@ private:
     bool eval_mode_ = false;
     mutable size_t assign_invoke_count_ = 0;
 
-    // R2b：训练路径 assign 前调用 —— target 指纹变化（换样本）时重置
-    // cqglw 的 q_ema_/q_align_（门与诊断计数保留）；同指纹（同批同内容副本、
-    // 单图跨步）不重置，单图记忆跨步累积的旧行为逐位保留。
+    // R4：训练路径 assign 前调用 —— target 指纹变化（换样本）时切到该样本身份的
+    // 记忆（switch_sample_memory，持久化仓：命中恢复 / 新样本新开仓；门与诊断计数
+    // 保留）；同指纹（同批同内容副本、单图跨步）不切换，单图记忆跨步累积的旧行为
+    // 逐位保留（活跃记忆原样不动）。
     void note_sample_identity(const float* target_data, size_t target_size) const;
     // R2a 缓存：键匹配（指针+尺寸）且有效；store 只在训练路径 compute 中调用
     bool match_assign_cache(const float* pred_data, size_t pred_size,

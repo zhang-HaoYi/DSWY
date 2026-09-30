@@ -17,11 +17,18 @@
 //     phase_switch_count()/q_ema_at()/assign_invoke_count() 全部不变
 //     （浅拷贝分配器执行，成员状态不动）。
 //  3) cross_sample_memory_isolation —— 先跑样本 A 建立记忆，再跑样本 B，
-//     B 的 loss 必须等于「干净状态单跑 B」（换样本自动重置记忆）。
+//     B 的 loss 必须等于「干净状态单跑 B」（换样本 switch_sample_memory 切到
+//     B 自己的记忆仓：新样本开仓为空，与全新实例同源 ⇒ 无跨样本污染）。
 //     修复前必红：A 的正样本锚在 B 中为负样本，q_ema 加权抬高 B 的 loss。
+//     「回 A」段：R4 后恢复 A 自己的记忆（不再清空）——本 fixture 全程阶段A，
+//     阶段A 的 soft/选样不读记忆、A 内负样本从未正样本化（q_ema≡0）⇒ 恢复
+//     记忆不改变本次分配，a1 仍与干净 A 逐位相等。
 //  4) reset_anchor_memory_mechanism —— 分配器级：污染对照（不重置）vs
 //     重置后 vs 全新实例三组分配结果，证明重置充分且记忆是唯一差异源，
 //     同时断言全局门/诊断计数不被 reset 清除。
+//  5) switch_sample_memory_persists —— 分配器直调：A 建记忆 → 切 B（隔离，
+//     idx9 归 0）→ 切回 A（逐位恢复）→ 同 key 幂等。把 switch 改回 clear
+//     则「切回 A 恢复」断言必红（持久化核心钉子）。
 
 #include "debug/test.hpp"
 #include "AI/neural_network/loss/yolov8_loss.h"
@@ -206,7 +213,8 @@ DEBUG_TEST_F(assign_state_fixture, eval_compute_readonly) {
 // ═══════════════════ 3) 跨样本身份隔离（loss 级，修复前必红）═══════════════════
 // 样本 A（GT 左上）与样本 B（GT 右下）几何不相交：A 的正样本锚在 B 中必为
 // 负样本。修复前 q_ema 记忆跨样本共享 ⇒ B 的负样本权重 1+(k−1)q > 1 ⇒
-// lossB_污染 > lossB_干净；修复后换样本自动 reset_anchor_memory ⇒ 逐位相等。
+// lossB_污染 > lossB_干净；R4 后换样本 switch_sample_memory 切到 B 自己的
+// 记忆仓（新样本开仓为空）⇒ 与干净实例逐位相等。
 // （ema_/last_neg_max_ 全局门虽共享，但 fixture 全程阶段A ⇒ 门不参与分配差异。）
 DEBUG_TEST_F(assign_state_fixture, cross_sample_memory_isolation) {
     ensure_cqglw_registered();
@@ -231,7 +239,8 @@ DEBUG_TEST_F(assign_state_fixture, cross_sample_memory_isolation) {
         DEBUG_EXPECT_TRUE(any_mem);
     }
 
-    // 换样本 B：身份变化 ⇒ 重置记忆后分配 ⇒ loss 应与干净实例完全一致
+    // 换样本 B：身份变化 ⇒ switch 到 B 自己的记忆仓（B 首访开仓为空）⇒
+    // 分配与干净实例同源，loss 应完全一致
     auto b1 = l1.compute(pred, targetB);
     DEBUG_EXPECT_TRUE(b1.ok());
 
@@ -248,14 +257,17 @@ DEBUG_TEST_F(assign_state_fixture, cross_sample_memory_isolation) {
     // 逐位断言：修复后 B 在「重置后的状态」与「全新状态」下结果完全同源
     DEBUG_EXPECT_TRUE(b1.value() == b2.value());
 
-    // 再回样本 A：身份再次变化 → 重置 → 与干净实例跑 A 也应逐位相等
+    // 再回样本 A：身份再次变化 → switch 回 A 自己的记忆仓（R4 持久化：A 的
+    // 记忆逐位恢复而非清空）。本 fixture 全程阶段A——阶段A 的 soft/选样不读
+    // q_ema/q_align，A 内负样本从未正样本化（q_ema≡0，falloff w≡1）⇒ 恢复记忆
+    // 不改变本次分配 ⇒ a1 仍应与干净实例 a2 逐位相等。
     auto a1 = l1.compute(pred, targetA);
     Yolov8Loss l3;
     DEBUG_EXPECT_TRUE(l3.setup(cqglw_params()).ok());
     auto a2 = l3.compute(pred, targetA);
     DEBUG_EXPECT_TRUE(a1.ok() && a2.ok());
     DEBUG_EXPECT_TRUE(a1.value() == a2.value());
-    std::cout << "[R2B] back to A: " << a1.value() << " vs clean "
+    std::cout << "[R2B] back to A (memory restored): " << a1.value() << " vs clean "
               << a2.value() << std::endl;
 }
 
@@ -263,7 +275,7 @@ DEBUG_TEST_F(assign_state_fixture, cross_sample_memory_isolation) {
 // 三组：污染（不重置）/ 重置后 / 全新实例。断言：
 //   ① 污染组在 A 的正样本锚（B 中为负）权重 > 1（污染可见，证明该机制必要）；
 //   ② 重置组与全新组 target_scores/target_weights 逐位一致（重置充分）；
-//   ③ reset 只清 q_ema_/q_align_，诊断计数（phase_a_calls）不动。
+//   ③ reset 为完全记忆复位（清活跃两向量 + 记忆仓），诊断计数（phase_a_calls）不动。
 DEBUG_TEST_F(assign_state_fixture, reset_anchor_memory_mechanism) {
     // ── 构造分配器直调输入：8×8 网格（stride 8，S=64），60px 方框 ──
     const int H = 8, W = 8;
@@ -338,6 +350,65 @@ DEBUG_TEST_F(assign_state_fixture, reset_anchor_memory_mechanism) {
               << " reset=" << rr.target_weights[9]
               << " fresh=" << rf.target_weights[9]
               << " | reset-vs-fresh bitwise diff=" << diff << std::endl;
+}
+
+// ═══════════════════ 5) switch_sample_memory 持久化（分配器直调核心钉子）═══════════════════
+// 流程：切 A → assign(gtA)×4 建记忆 → 切 B（隔离：idx9 归 0/变值）→
+//      **不 assign** 直接切回 A → q_ema[9] 逐位恢复（持久化恢复）→
+//      同 key 再切幂等不丢（再断一次相等）。
+// 若有人把 switch 改回「清空」语义，「切回 A 逐位恢复」断言必红。
+DEBUG_TEST_F(assign_state_fixture, switch_sample_memory_persists) {
+    // ── 构造分配器直调输入：同第 4 用例 8×8 网格、60px 方框（scores 全 0 → 全程阶段A）──
+    const int H = 8, W = 8;
+    std::vector<std::pair<float, float>> centers;
+    std::vector<std::array<float, 4>> boxes;
+    for (int h = 0; h < H; ++h) {
+        for (int w = 0; w < W; ++w) {
+            const float cx = (w + 0.5f) * 8.0f;
+            const float cy = (h + 0.5f) * 8.0f;
+            centers.emplace_back(cx, cy);
+            boxes.push_back({cx - 30.0f, cy - 30.0f, cx + 30.0f, cy + 30.0f});
+        }
+    }
+    std::vector<std::vector<float>> scores(centers.size(), {0.0f});   // sigmoid=0.5
+    const std::vector<training::Target> gtA = {training::Target{0, 6.f, 6.f, 32.f, 32.f}};
+    const std::vector<training::Target> gtB = {training::Target{0, 38.f, 38.f, 61.f, 61.f}};
+
+    const uint64_t kA = 0xAAAAull;
+    const uint64_t kB = 0xBBBBull;
+    CqglwTaaAssigner asg;
+
+    // 切到样本 A（首访开仓，活跃空）
+    asg.switch_sample_memory(kA);
+    for (int k = 0; k < 4; ++k) {
+        auto r = asg.assign(centers, boxes, scores, gtA);
+        DEBUG_EXPECT_TRUE(r.ok());
+    }
+    // 锚 (12,12) = 行1列1 → idx 9：A 的正样本锚，记忆建立
+    const float q_a = asg.q_ema_at(9);
+    DEBUG_EXPECT_TRUE(q_a > 0.0f);
+
+    // 切到样本 B：A 记忆存仓、B 新开仓（隔离生效）→ idx9 不再是 A 的记忆值
+    asg.switch_sample_memory(kB);
+    auto rb = asg.assign(centers, boxes, scores, gtB);
+    DEBUG_EXPECT_TRUE(rb.ok());
+    const float q_b = asg.q_ema_at(9);
+    // B 记忆里 idx9 ≈ 0（idx9 不在 gtB 内，从未正样本化）或至少与 A 不同值 ⇒ 隔离
+    DEBUG_EXPECT_TRUE(q_b != q_a);
+
+    // 不 assign 直接切回 A：A 自己的记忆逐位恢复（持久化恢复生效）
+    asg.switch_sample_memory(kA);
+    const float q_a2 = asg.q_ema_at(9);
+    DEBUG_EXPECT_TRUE(q_a2 == q_a);   // 浮点逐位相等（恢复的是存仓原值）
+
+    // 同 key 再次 switch：幂等，活跃记忆不丢
+    asg.switch_sample_memory(kA);
+    DEBUG_EXPECT_TRUE(asg.q_ema_at(9) == q_a2);
+
+    std::cout << "[R4] switch persistence: qA=" << hex_of(q_a)
+              << " qB=" << hex_of(q_b)
+              << " qA_restored=" << hex_of(q_a2)
+              << "（切回 A 逐位恢复 + 同 key 幂等）" << std::endl;
 }
 
 // ═══════════════════ 单图不变性：同一样本跨步记忆保留 ═══════════════════

@@ -967,3 +967,21 @@ target_link_libraries(test_yolov8_assign_state PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 add_test(NAME test_yolov8_assign_state COMMAND test_yolov8_assign_state)
+
+# ------------------------------------------------------------------------------
+# 症状2 soft 分布探针（阶段B × 多图重置对照）
+# Part1：分配器直调三组对照（MULTI 每次重置+GT 交替 / SINGLE 不重置单图 /
+#        POLLUTE 不重置交替=R2b 前旧行为），观测阶段B 正样本 soft 与负样本 w 分布；
+# Part2：Yolov8Loss 真实 compute→gradient 链路 target 交替 40 轮，
+#        验证换样本重置在生产链路里每次触发。只读诊断，不断言缺陷行为。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_soft_probe
+    SOURCES test_yolov8_soft_probe.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_yolov8_assign_state）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_soft_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_soft_probe COMMAND test_yolov8_soft_probe)

@@ -378,10 +378,12 @@ void Yolov8Loss::note_sample_identity(const float* target_data, size_t target_si
     last_target_hash_ = h;
     last_target_size_ = target_size;
     has_last_target_ = true;
-    // 换样本：只重置 cqglw 的 per-anchor 记忆（q_ema_/q_align_）；
+    // 换样本：切到该样本身份自己的记忆仓（R4 记忆按样本身份持久化）：
+    // 同指纹命中恢复该样本记忆，新样本新开仓（等价旧清空语义）；
+    // 样本间仍完全隔离（R2b 防污染不回归），记忆跨步累积。
     // ema_/last_neg_max_ 全局门与诊断计数保留（网络全局属性，有意共享）。
     if (auto* cq = dynamic_cast<training::CqglwTaaAssigner*>(assigner_.get()))
-        cq->reset_anchor_memory();
+        cq->switch_sample_memory(h);
 }
 
 bool Yolov8Loss::match_assign_cache(const float* pred_data, size_t pred_size,
@@ -559,7 +561,7 @@ float Yolov8Loss::compute_loss_impl(
             // R2a-2 只读评估：浅拷贝分配器执行，成员状态/缓存/身份判据都不动
             assign_readonly(anchor_centers, pred_boxes, cls_scores, gt_targets, res);
         } else {
-            note_sample_identity(target_data, target_size);   // R2b：换样本身份 → 重置记忆
+            note_sample_identity(target_data, target_size);   // R4：换样本身份 → 切到该样本身份的记忆（持久化）
             auto ar = assigner_->assign(anchor_centers, pred_boxes, cls_scores, gt_targets);
             ++assign_invoke_count_;
             if (ar.ok()) res = std::move(ar.value());
@@ -803,7 +805,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
             res = cached_assign_;
             cache_valid_ = false;   // 一次性消费
         } else {
-            note_sample_identity(target_data, target_size);   // R2b
+            note_sample_identity(target_data, target_size);   // R4：换样本身份 → 切到该样本身份的记忆（持久化）
             auto ar = assigner_->assign(anchor_centers, pred_boxes, cls_scores, gt_targets);
             ++assign_invoke_count_;
             if (ar.ok()) res = std::move(ar.value());
