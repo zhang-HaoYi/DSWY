@@ -371,6 +371,30 @@ void bbox_ltrb_to_cxcywh_backward(
 // R2a/R2b 辅助：分配缓存、样本身份判据、只读评估分配
 // ==============================================================================
 
+// 分配链路异常事件的统一告警节拍（防刷屏，纯观测）：
+// - 前 3 次：详细 _war（含事件明细与累计计数）；首次额外打一条 _log 副本
+//   （用户训练日志只留 _log 级，_war 进不了用户日志 → 必须 _log 落盘一次，
+//   参照 dag_trainer F3 模式）；
+// - 第 4 次起：每满 200 次打一条带累计计数的 _war 心跳，其余静默但计数照加。
+// 调用前对应计数器已自增，total 传自增后的累计值。
+void Yolov8Loss::note_assign_anomaly(AnomalyCadence& cad, size_t total,
+                                     const char* what, const std::string& detail) const {
+    if (cad.detailed < 3) {
+        ++cad.detailed;
+        print(MES::_war, "[yolov8_loss] {}（第{}次，累计{}次）: {}",
+              what, cad.detailed, total, detail);
+        if (!cad.logged) {
+            cad.logged = true;
+            print(MES::_log, "[yolov8_loss] {}（第{}次，累计{}次）: {}",
+                  what, cad.detailed, total, detail);
+        }
+    } else if (total % 200 == 0) {
+        // 心跳：只带累计计数（明细在前 3 次已给过），证明事件仍在持续发生
+        print(MES::_war, "[yolov8_loss] {} 心跳: 累计{}次（此后每200次报告一次）",
+              what, total);
+    }
+}
+
 void Yolov8Loss::note_sample_identity(const float* target_data, size_t target_size) const {
     const uint64_t h = fnv1a64(target_data, target_size);
     if (has_last_target_ && h == last_target_hash_ && target_size == last_target_size_)
@@ -420,9 +444,22 @@ void Yolov8Loss::assign_readonly(
         training::CqglwTaaAssigner tmp = *cq;
         auto ar = tmp.assign(anchor_centers, pred_boxes, pred_scores, gt_targets);
         if (ar.ok()) res = std::move(ar.value());
+        else {
+            // [可观测 B'] 只读评估失败原先静默：res 保持默认 → 防御 resize 全 -1
+            //（全负样本），验证集该样本 cls 只剩单向打压且完全无告警。
+            ++eval_assign_fail_count_;
+            note_assign_anomaly(cad_eval_fail_, eval_assign_fail_count_,
+                                "只读评估分配器 assign 失败", ar.message());
+        }
     } else {
         auto ar = assigner_->assign(anchor_centers, pred_boxes, pred_scores, gt_targets);
         if (ar.ok()) res = std::move(ar.value());
+        else {
+            // [可观测 B'] 同上（无状态分配器直调分支）
+            ++eval_assign_fail_count_;
+            note_assign_anomaly(cad_eval_fail_, eval_assign_fail_count_,
+                                "只读评估分配器 assign 失败", ar.message());
+        }
     }
 }
 
@@ -565,8 +602,24 @@ float Yolov8Loss::compute_loss_impl(
             auto ar = assigner_->assign(anchor_centers, pred_boxes, cls_scores, gt_targets);
             ++assign_invoke_count_;
             if (ar.ok()) res = std::move(ar.value());
+            else {
+                // [可观测 B] 训练 assign 失败原先静默：res 保持默认 → 下方防御
+                // resize 全 -1（全负样本），该样本 cls 只剩单向打压且无任何告警。
+                ++assign_fail_count_;
+                note_assign_anomaly(cad_fail_, assign_fail_count_,
+                                    "训练分配器 assign 失败", ar.message());
+            }
             // R2a：compute 侧写缓存，供紧随其后的 gradient 复用（单次分配）
             store_assign_cache(pred_data, pred_size, target_data, target_size, res);
+        }
+    } else {
+        // [可观测 A] 分配器为空且 GT 非空：样本静默降级为全负（原先无告警）
+        if (!gt_targets.empty()) {
+            ++assigner_null_count_;
+            note_assign_anomaly(cad_null_, assigner_null_count_,
+                                "分配器为空（GT 非空样本按全负处理）",
+                                "assigner_ 为 null，" + std::to_string(gt_targets.size()) +
+                                    " 个 GT 未参与分配");
         }
     }
     // 防御：分配器失败/为空时确保数组尺寸与 anchor 数一致（视为全负样本）
@@ -582,6 +635,16 @@ float Yolov8Loss::compute_loss_impl(
     int num_pos = 0;
     for (size_t ai = 0; ai < na; ++ai) {
         if (res.target_classes[ai] >= 0) ++num_pos;
+    }
+    // [可观测 C] GT 非空却零正样本：assign 可能「成功」但没选出任何正锚
+    //（R3a per-GT 兜底本应避免），该样本 cls 只剩单向打压——原先无告警，
+    // 且批次日志只显示最后一个样本的 pos，其余样本全负完全不可见。
+    if (!eval_mode_ && !gt_targets.empty() && num_pos == 0) {
+        ++zero_pos_count_;
+        note_assign_anomaly(cad_zero_pos_, zero_pos_count_,
+                            "GT 非空但零正样本（全负打压）",
+                            std::to_string(gt_targets.size()) +
+                                " 个 GT → num_pos=0，该样本 cls 仅受负样本单向打压");
     }
     // 样本权重总和：box/DFL 归一化分母（分配器未填充时全 1.0 → Σw == num_pos）
     float wsum = 0.0f;
@@ -809,8 +872,24 @@ float Yolov8Loss::compute_loss_impl_with_grad(
             auto ar = assigner_->assign(anchor_centers, pred_boxes, cls_scores, gt_targets);
             ++assign_invoke_count_;
             if (ar.ok()) res = std::move(ar.value());
+            else {
+                // [可观测 B] 训练 assign 失败（gradient 路径 cache 未命中时独立
+                // 走 assign）：同样计数 + 告警，不再静默降级为全负
+                ++assign_fail_count_;
+                note_assign_anomaly(cad_fail_, assign_fail_count_,
+                                    "训练分配器 assign 失败", ar.message());
+            }
             // 注意：gradient 侧**不写**缓存 —— 只有 compute 写，保证
             // 「compute→gradient 各 1 次 assign/样本」的节拍不被双 gradient 打乱。
+        }
+    } else {
+        // [可观测 A] 分配器为空且 GT 非空：样本静默降级为全负（原先无告警）
+        if (!gt_targets.empty()) {
+            ++assigner_null_count_;
+            note_assign_anomaly(cad_null_, assigner_null_count_,
+                                "分配器为空（GT 非空样本按全负处理）",
+                                "assigner_ 为 null，" + std::to_string(gt_targets.size()) +
+                                    " 个 GT 未参与分配");
         }
     }
     // 防御：分配器失败/为空时确保数组尺寸与 anchor 数一致（视为全负样本）
@@ -826,6 +905,15 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     int num_pos = 0;
     for (size_t ai = 0; ai < na; ++ai) {
         if (res.target_classes[ai] >= 0) ++num_pos;
+    }
+    // [可观测 C] GT 非空却零正样本（gradient 路径独立观测，口径见 getter 注释）：
+    // 全负打压告警——原先该样本只有单向 cls 打压且完全无告警
+    if (!eval_mode_ && !gt_targets.empty() && num_pos == 0) {
+        ++zero_pos_count_;
+        note_assign_anomaly(cad_zero_pos_, zero_pos_count_,
+                            "GT 非空但零正样本（全负打压）",
+                            std::to_string(gt_targets.size()) +
+                                " 个 GT → num_pos=0，该样本 cls 仅受负样本单向打压");
     }
     // 样本权重总和：box/DFL 梯度归一化分母（分配器未填充时全 1.0 → Σw == num_pos）
     float wsum = 0.0f;

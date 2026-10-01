@@ -64,6 +64,26 @@ public:
         return cache_valid_ ? &cached_assign_ : nullptr;
     }
 
+    // ─── 分配链路可观测事件计数（累计不复位；纯观测，不改变任何分配/损失数值）───
+    // 背景：分配链路存在静默降级——assigner 为空 / assign 失败时防御 resize 把全部
+    // anchor 填成 -1（全负样本），该样本 cls 只剩单向打压，原先完全无告警；
+    // 批次日志只显示最后一个样本的 pos，其余样本即使全负也不可见。
+    // A. assigner 为空且 GT 非空（样本被静默降级为全负）
+    size_t assigner_null_count() const { return assigner_null_count_; }
+    // B. 训练路径 assign 返回失败（含错误信息的告警见 compute 内部）
+    size_t assign_fail_count() const { return assign_fail_count_; }
+    // B'. 只读评估路径（set_eval_mode(true) 的 assign_readonly）失败
+    size_t eval_assign_fail_count() const { return eval_assign_fail_count_; }
+    // C. GT 非空却 num_pos==0（assign 成功但零正样本 → 全负打压）。
+    // 计数口径：每次观测（compute 与 gradient 各自的损失计算）计一次，
+    // 即正常训练「compute→gradient」一步会对同一样本计 2 次（两条路径各自独立观测）。
+    size_t zero_pos_with_gt_count() const { return zero_pos_count_; }
+    // 三类事件合计（健康度探针；常态应为 0）
+    size_t assign_anomaly_total() const {
+        return assigner_null_count_ + assign_fail_count_ + eval_assign_fail_count_ +
+               zero_pos_count_;
+    }
+
     // ─── R2a-2：评估只读模式（DAGTrainer::evaluate_loss 用；非虚，LossBase 接口不动）───
     // 只读模式下 compute 的分配经**浅拷贝分配器**执行：分配结果照常返回，
     // 但成员分配器状态（ema_/last_neg_max_/q_ema_/q_align_）与分配缓存、
@@ -110,6 +130,32 @@ private:
     // 而每次都新建分配器；不累积则二次调用不带的 JSON 键（alpha/topk/eps/greedy_fallback…）
     // 会被静默丢弃。每次创建分配器后用本成员（合并后）configure。
     std::map<std::string, std::any> setup_assigner_params_;
+
+    // ─── 分配链路可观测事件计数（累计不复位；对外只读 getter 见 public）───
+    // 三类静默降级事件：A 分配器为空、B assign 失败（训练/只读评估分开计）、
+    // C GT 非空却零正样本。均为纯观测，不影响分配与损失数值。
+    mutable size_t assigner_null_count_ = 0;      // A：assigner_ 为空且 GT 非空
+    mutable size_t assign_fail_count_ = 0;        // B：训练路径 assign 返回 failure
+    mutable size_t eval_assign_fail_count_ = 0;   // B'：只读评估 assign_readonly 失败
+    mutable size_t zero_pos_count_ = 0;           // C：GT 非空但 num_pos==0（全负打压）
+
+    // 每类事件的告警节拍状态（防刷屏）：前 3 次打详细 _war（含错误明细/计数），
+    // 此后每 200 次打一条带累计计数的 _war 心跳，中间静默但计数照加；
+    // 首次发生时额外打一条 _log 副本（用户训练日志只收 _log 级，保证落盘，仅每类一次）。
+    // 不用一次性布尔：用户需要知道事件是否仍在持续发生。
+    struct AnomalyCadence {
+        size_t detailed = 0;   // 已发详细 _war 次数（上限 3）
+        bool logged = false;   // _log 落盘副本已发（每类仅首次）
+    };
+    mutable AnomalyCadence cad_null_;         // A 节拍
+    mutable AnomalyCadence cad_fail_;         // B 节拍
+    mutable AnomalyCadence cad_eval_fail_;    // B' 节拍
+    mutable AnomalyCadence cad_zero_pos_;     // C 节拍
+
+    // 统一告警节拍（调用前对应计数器已自增，total 传自增后的累计值）。
+    // what=事件名，detail=本次明细（错误信息/样本情况），仅前 3 次详细告警携带。
+    void note_assign_anomaly(AnomalyCadence& cad, size_t total,
+                             const char* what, const std::string& detail) const;
 
     // 最近一次损失值（mutable 允许 const 方法中更新）
     mutable float last_box_ = 0.0f;

@@ -935,6 +935,154 @@ DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_w1_bitwise_unchanged) {
     DEBUG_EXPECT_EQ(bits(gv[total_len - 1]), std::string("0"));
 }
 
+// ==============================================================================
+// 分配链路可观测事件：assign 失败 / 成功但零正样本 的计数与告警（纯观测回归）
+//
+// 背景：分配链路曾存在静默降级——assigner 为空 / assign 失败时防御 resize 把全部
+// anchor 填成 -1（全负样本），该样本 cls 只剩单向打压且完全无告警。本组用例以
+// 故意失败 / 恒全负两个 stub 钉住三类可观测计数器的递增（告警节拍只断言计数，
+// 文本输出人工核对——测试框架不捕获 print 文本）。
+// 注册表清理：仓内先例为不 unregister（has_assigner 先判后注册），故用唯一名称。
+// ==============================================================================
+
+namespace {
+// 故意失败的 assigner stub：assign 恒返回 failure（带错误信息），
+// 用于验证训练/只读评估两条路径的失败不再静默（B / B' 类计数）
+class StubAssignFail : public training::AssignerBase {
+public:
+    mylib::result<training::AssignerResult> assign(
+        const std::vector<std::pair<float, float>>&,
+        const std::vector<std::array<float, 4>>&,
+        const std::vector<std::vector<float>>&,
+        const std::vector<training::Target>&) const override {
+        return mylib::result<training::AssignerResult>::failure(
+            mylib::error_code::invalid_argument,
+            "fail_stub: 故意失败（分配可观测性测试桩）");
+    }
+    void configure(const std::map<std::string, std::any>&) override {}
+    std::string type() const override { return "fail_stub"; }
+};
+
+// 成功但恒返回全负的 assigner stub：assign 返回 ok 但 target_classes 全 -1，
+// 用于验证「GT 非空却 num_pos==0（全负打压）」的 C 类可观测计数
+class StubAllNegSuccess : public training::AssignerBase {
+public:
+    mylib::result<training::AssignerResult> assign(
+        const std::vector<std::pair<float, float>>&,
+        const std::vector<std::array<float, 4>>& pred_boxes,
+        const std::vector<std::vector<float>>&,
+        const std::vector<training::Target>&) const override {
+        const size_t n = pred_boxes.size();
+        training::AssignerResult res;
+        res.target_gt_inds.assign(n, -1);
+        res.target_classes.assign(n, -1);
+        res.target_boxes.assign(n, training::Target{-1, 0, 0, 0, 0});
+        res.target_scores.assign(n, 0.0f);
+        // target_weights 留空：消费端 resize 全 1.0（与 task_aligned 同款）
+        res.num_pos = 0;
+        res.num_neg = static_cast<int>(n);
+        return mylib::result<training::AssignerResult>::success(std::move(res));
+    }
+    void configure(const std::map<std::string, std::any>&) override {}
+    std::string type() const override { return "allneg_success_stub"; }
+};
+
+// 最小可跑配置：1 类、单尺度 {1,1} ⇒ 恰 1 个 anchor（per_anchor = 1+64 = 65）。
+// assigner_type 必须显式传入（累积语义：缺键保留旧值，默认 cqglw_taa 会干扰）。
+std::map<std::string, std::any> make_obs_params(const char* assigner_type) {
+    std::map<std::string, std::any> p;
+    p["num_classes"] = 1;
+    p["reg_max"] = 16;
+    p["scale_sizes"] = std::vector<std::pair<int, int>>{{1, 1}};
+    p["block_order"] = std::string("cls_first");
+    p["assigner_type"] = std::string(assigner_type);
+    return p;
+}
+} // namespace
+
+// B 类：训练路径 assign 失败 → assign_fail_count() 递增（原先静默）；
+// 随后切只读评估（eval_mode）再 compute → eval_assign_fail_count() 递增（B'）
+DEBUG_TEST_F(yolov8_loss_fixture, assign_failure_counted_train_and_eval) {
+    if (!registry::AssignerRegistry::has_assigner("obs_fail_stub")) {
+        auto rr = registry::AssignerRegistry::register_assigner("obs_fail_stub",
+            []() -> std::unique_ptr<training::AssignerBase> {
+                return std::make_unique<StubAssignFail>(); });
+        DEBUG_EXPECT_TRUE(rr.ok());
+    }
+    DEBUG_EXPECT_TRUE(registry::AssignerRegistry::has_assigner("obs_fail_stub"));
+
+    Yolov8Loss loss;
+    DEBUG_EXPECT_TRUE(loss.setup(make_obs_params("obs_fail_stub")).ok());
+    // 事件未发生前计数为 0（累计计数器初始态）
+    DEBUG_EXPECT_EQ(static_cast<int>(loss.assign_fail_count()), 0);
+    DEBUG_EXPECT_EQ(static_cast<int>(loss.eval_assign_fail_count()), 0);
+
+    Tensor predict({65}, std::vector<float>(65, 0.1f));
+    Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9, 0.9});   // 1 个合法 GT（gt 非空）
+
+    // ① 训练路径：assign 返回 failure → 计数 +1（防御 resize 全负照常，数值行为不变）
+    auto c = loss.compute(predict, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    DEBUG_EXPECT_TRUE(std::isfinite(c.value()));
+    DEBUG_EXPECT_TRUE(loss.assign_fail_count() >= 1);
+    // 失败降级为全负 + GT 非空 → C 类（零正样本）同步可见
+    DEBUG_EXPECT_TRUE(loss.zero_pos_with_gt_count() >= 1);
+
+    // ② 只读评估路径：assign_readonly 失败 → 独立计数 +1（训练计数不随之变）
+    const size_t train_fail_before = loss.assign_fail_count();
+    loss.set_eval_mode(true);
+    auto ce = loss.compute(predict, target);
+    DEBUG_EXPECT_TRUE(ce.ok());
+    DEBUG_EXPECT_TRUE(loss.eval_assign_fail_count() >= 1);
+    DEBUG_EXPECT_EQ(loss.assign_fail_count(), train_fail_before);   // 评估不污染训练计数
+    loss.set_eval_mode(false);
+
+    // 合计探针
+    DEBUG_EXPECT_TRUE(loss.assign_anomaly_total() >= 2);
+    std::cout << "[OBS-B] assign_fail=" << loss.assign_fail_count()
+              << " eval_assign_fail=" << loss.eval_assign_fail_count()
+              << " zero_pos=" << loss.zero_pos_with_gt_count()
+              << " total=" << loss.assign_anomaly_total() << std::endl;
+}
+
+// C 类：assign 成功但恒全负（GT 非空、num_pos==0）→ zero_pos_with_gt_count() 递增；
+// assign 成功本身不得计入失败类计数
+DEBUG_TEST_F(yolov8_loss_fixture, zero_pos_with_gt_counted) {
+    if (!registry::AssignerRegistry::has_assigner("obs_allneg_stub")) {
+        auto rr = registry::AssignerRegistry::register_assigner("obs_allneg_stub",
+            []() -> std::unique_ptr<training::AssignerBase> {
+                return std::make_unique<StubAllNegSuccess>(); });
+        DEBUG_EXPECT_TRUE(rr.ok());
+    }
+    DEBUG_EXPECT_TRUE(registry::AssignerRegistry::has_assigner("obs_allneg_stub"));
+
+    Yolov8Loss loss;
+    DEBUG_EXPECT_TRUE(loss.setup(make_obs_params("obs_allneg_stub")).ok());
+    DEBUG_EXPECT_EQ(static_cast<int>(loss.zero_pos_with_gt_count()), 0);
+
+    Tensor predict({65}, std::vector<float>(65, 0.1f));
+    Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9, 0.9});   // 1 个合法 GT
+
+    // ① compute 观测一次 → C 类 +1
+    auto c = loss.compute(predict, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    DEBUG_EXPECT_TRUE(std::isfinite(c.value()));
+    DEBUG_EXPECT_TRUE(loss.zero_pos_with_gt_count() >= 1);
+    // assign 成功 + 分配器非空 → 失败/为空两类计数必须为 0（区分力）
+    DEBUG_EXPECT_EQ(static_cast<int>(loss.assign_fail_count()), 0);
+    DEBUG_EXPECT_EQ(static_cast<int>(loss.assigner_null_count()), 0);
+    DEBUG_EXPECT_EQ(static_cast<int>(loss.eval_assign_fail_count()), 0);
+
+    // ② gradient 独立观测一次（cache 命中复用全负结果，C 类口径=每次观测计一次）
+    //    → 计数继续递增，证明累计不复位
+    auto g = loss.gradient(predict, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    DEBUG_EXPECT_TRUE(loss.zero_pos_with_gt_count() >= 2);
+    std::cout << "[OBS-C] zero_pos_with_gt=" << loss.zero_pos_with_gt_count()
+              << "（compute+gradient 各观测 1 次，期望 ≥2）"
+              << " assign_fail=" << loss.assign_fail_count() << std::endl;
+}
+
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
     // 注册内置损失（yolov8 等在 builtin_registry 中，幂等）
