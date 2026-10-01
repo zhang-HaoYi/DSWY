@@ -66,3 +66,6 @@ startup_count.txt
 log_*.log
 # 性能基准临时日志（仓库根 bench_*.log）
 bench_*.log
+# 重定向 scratch 输出（仓库根 cl_*.txt，如 CV 工作流的 cl_out/cl_err）
+cl_err.txt
+cl_out.txt

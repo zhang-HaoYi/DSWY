@@ -217,7 +217,8 @@ def check_samples(paths, min_run, min_area, min_iou) -> bool:
             gcy = (g[1] + g[3]) / 2.0
             cover = _border_red_coverage(g, mask_pure_red(img))
             if best is None:
-                print(f"  GT#{gi} px=({g[0]},{g[1]})-({g[2]},{g[3]})  pred=0  "
+                print(f"  GT#{gi} px=({g[0]},{g[1]})-({g[2]},{g[3]})  "
+                      f"IoU>0 的 pred=0（共 {len(preds)} 个 pred 无一与 GT 相交）  "
                       f"IoU=0.0000  边界红贴合={cover:.3f}")
                 ok = False
                 continue

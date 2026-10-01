@@ -12,6 +12,10 @@
 //   · 臂 A 最后一轮 [VAL-VIS] meanBestIoU 显著低于臂 B → cqglw_taa 泛化差坐实；
 //   · 两臂都低 → 2 图训练本身泛化难，与分配器无关；
 //   · 两臂都高 → 泛化无罪，回到用户数据/可视化问题。
+//   以上解读口径的前提是「真图数据」——图缺失时 DetectDataset 会静默走
+//   generate_placeholder 确定性占位噪声（在固定噪声上训两臂数字全部无效）；
+//   本探针由「数据就绪结构性断言」（标注 file_name 在实际 images_dir 下全部
+//   exists，先于任何 trainer.run）守护该前提，任一缺失即响亮红。
 //   每臂结束打印 final train loss + val_loss 全曲线（val_interval=25，共 6 个点），
 //   [VAL-VIS] 日志由 DAGTrainer 自然打印（含每轮 val 的 meanBestIoU summary）。
 //   最后打印双臂对照表 + 臂隔离自证（两臂 loss 轨迹逐位对比）。
@@ -51,10 +55,13 @@
 
 #include "message/print.hpp"
 #include "thread/pool.hpp"
+#include "parser/json/json_value.h"
 
 #include <string>
 #include <filesystem>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <vector>
 
 using namespace AI::neural_network;
@@ -67,6 +74,13 @@ constexpr int kValInterval = 25;   // 6 个 val 点（25/50/…/150），同时�
 
 std::string ndjson_path() {
     return std::string(SOURCE_DIR) + "/examples/yolov8_demo/res/datasets/4.ndjson";
+}
+
+// 数据集根目录（SOURCE_DIR 下 examples 仓内资产：COCO 标注 + 4 张真图）。
+// 与 multivis 探针完全同源——不走 <exe_dir>/res/datasets/4 缓存（那里 images/
+// 为空、缓存命中又跳过下载，图缺失会静默走占位噪声，上轮质量门教训）。
+std::string dataset_root() {
+    return std::string(SOURCE_DIR) + "/examples/yolov8_demo/res/datasets/4";
 }
 
 std::string out_root() {
@@ -198,7 +212,15 @@ DEBUG_TEST_F(gen_gap_fixture, dual_arm_generalization_gap) {
         }
     }
 
-    // ── 1) 数据：4.ndjson 原生划分（DetectDataset 默认，train=2 / val=2 未见图）──
+    // ── 1) 数据：与 multivis 探针完全同源的构造（照搬其两段式，保留原生 split）──
+    //    ① 注册表创建：仅做 ndjson→COCO 转换链路自检 + <exe_dir> 缓存预热；
+    //       旧口径「触发下载确保本地缓存就绪」不成立——缓存命中时直接返回、
+    //       根本不下载，其 images_dir 固定指向 <exe_dir>/res/datasets/4/images
+    //       （本机该目录为空），图缺失会静默走 generate_placeholder 占位噪声。
+    //       故训练不取此实例，仅打印样本数作链路自检。
+    //    ② 真正训练的数据集：直接从 SOURCE_DIR 下 examples 的 COCO 标注 +
+    //       仓内真图目录构造（与 multivis 同源），保留 4.ndjson 原生 split
+    //       （train=2 训练 / val=2 未见图），不加 split 覆盖子类。
     data::DatasetConfig ds_cfg;
     ds_cfg.type = "ndjson";
     ds_cfg.path = ndjson_path();
@@ -206,27 +228,75 @@ DEBUG_TEST_F(gen_gap_fixture, dual_arm_generalization_gap) {
     ds_cfg.cache_size = 32;
     ds_cfg.download_images = true;
 
-    // 注册表创建：触发 ndjson → COCO 转换 + 图像下载，确保本地缓存就绪
     auto ds_reg = registry::DatasetRegistry::create(ds_cfg);
     if (!ds_reg.ok()) {
-        print(MES::_err, "[gen-gap] 数据集创建失败: {}", ds_reg.message());
+        print(MES::_err, "[gen-gap] 注册表数据集创建失败: {}", ds_reg.message());
         DEBUG_ASSERT_TRUE(ds_reg.ok());
         return;
     }
-    auto* ds = dynamic_cast<data::DetectDataset*>(ds_reg.value().get());
-    DEBUG_ASSERT_TRUE(ds != nullptr);
-    if (!ds) return;
+    print(MES::_inf, "[gen-gap] 注册表数据集样本数={}（仅链路自检，训练不取此实例）",
+          ds_reg.value()->size());
 
-    const auto train_idx = ds->indices_by_split("train");
-    const auto val_idx = ds->indices_by_split("val");
+    const std::string coco_path = dataset_root() + "/annotations/instances.json";
+    data::DetectDataset ds(coco_path, dataset_root() + "/images",
+                           static_cast<size_t>(ds_cfg.img_size),
+                           static_cast<size_t>(ds_cfg.cache_size));
+    DEBUG_EXPECT_GT(ds.size(), static_cast<size_t>(0));   // 构造失败会静默清空 images_
+
+    const auto train_idx = ds.indices_by_split("train");
+    const auto val_idx = ds.indices_by_split("val");
     print(MES::_inf, "[gen-gap] 原生划分：size={} train={} val={}",
-          ds->size(), train_idx.size(), val_idx.size());
+          ds.size(), train_idx.size(), val_idx.size());
     DEBUG_EXPECT_GT(train_idx.size(), static_cast<size_t>(0));
     DEBUG_EXPECT_GT(val_idx.size(), static_cast<size_t>(0));   // val 生效（用户场景=2 张未见图）
 
+    // ── 1b) 数据就绪结构性断言（防回归；先于任何 trainer.run）──
+    //    解析实际生效的 COCO 标注拿全部 file_name，在数据集实际 images_dir
+    //    （DetectDataset::images_dir() 只读访问器）下逐个 exists；任一缺失即
+    //    响亮红。generate_placeholder 调用点附近无任何标志/统计可读（仅打印
+    //    占位告警），故以「标注文件名在实际 images_dir 下全部存在」为判据：
+    //    它直接覆盖 detect_dataset.cpp 的 exists 分支——上轮双臂占位噪声事故
+    //    正是该分支 file_name 全部不存在所致。
+    {
+        std::ifstream ifs(coco_path, std::ios::binary);
+        DEBUG_EXPECT_TRUE(ifs.is_open());
+        std::string content((std::istreambuf_iterator<char>(ifs)),
+                            std::istreambuf_iterator<char>());
+        auto root = parser::json::json_value::parse(content);
+        DEBUG_EXPECT_TRUE(root.is_object());
+
+        std::vector<std::string> file_names;
+        if (root.is_object() && root["images"].is_array()) {
+            for (const auto& im : root["images"].as_array()) {
+                if (im.is_object() && im["file_name"].is_string()) {
+                    file_names.push_back(im["file_name"].as_string());
+                }
+            }
+        }
+        // 标注张数必须与数据集实际加载张数一致（防解析口径漂移）
+        DEBUG_EXPECT_EQ(file_names.size(), ds.size());
+        DEBUG_EXPECT_GT(file_names.size(), static_cast<size_t>(0));
+
+        size_t n_exists = 0;
+        for (const auto& fn : file_names) {
+            const auto p = ds.images_dir() / fn;
+            const bool ok = std::filesystem::exists(p);
+            if (ok) {
+                ++n_exists;
+            } else {
+                print(MES::_err,
+                      "[gen-gap] 数据就绪断言失败：{} 在实际 images_dir 下不存在（将走占位噪声）",
+                      p.string());
+            }
+            DEBUG_EXPECT_TRUE(ok);
+        }
+        print(MES::_inf, "[gen-gap] 数据就绪断言：images_dir={} 标注 {} 张，exists {}/{}",
+              ds.images_dir().string(), file_names.size(), n_exists, file_names.size());
+    }
+
     // ── 2) 双臂顺序跑（同进程、同数据集实例、同种子同超参，仅 tc.assigner 不同）──
-    ArmRun arm_a = run_arm("cqglw_taa", ds);      // 臂 A：魔改 TAA（当前默认）
-    ArmRun arm_b = run_arm("task_aligned", ds);   // 臂 B：官方 task_aligned
+    ArmRun arm_a = run_arm("cqglw_taa", &ds);      // 臂 A：魔改 TAA（当前默认）
+    ArmRun arm_b = run_arm("task_aligned", &ds);   // 臂 B：官方 task_aligned
 
     // ── 3) 结构断言（不断言任何 IoU/loss 数值大小）──
     DEBUG_ASSERT_TRUE(arm_a.ok);

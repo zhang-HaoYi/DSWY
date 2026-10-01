@@ -114,7 +114,11 @@ ProbeRun run_once() {
     ds_cfg.cache_size = 32;
     ds_cfg.download_images = true;
 
-    // 先走注册表：触发 ndjson → COCO 转换 + 图像下载，确保本地缓存就绪
+    // 再走注册表创建：仅验证 ndjson→COCO 转换链路并预热 <exe_dir> 缓存；
+    // 训练真正用的是下方 SOURCE_DIR 路径直接构造的实例（本仓 examples 的
+    // annotations/instances.json + 4 张真图已入库），不依赖此处「下载」——
+    // 旧口径「确保本地缓存就绪」不成立（缓存命中时跳过下载，且其 images_dir
+    // 指向 <exe_dir> 缓存目录，与训练所用目录并非同一处）。
     auto ds_reg = registry::DatasetRegistry::create(ds_cfg);
     if (!ds_reg.ok()) {
         pr.message = "注册表数据集创建失败: " + ds_reg.message();

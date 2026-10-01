@@ -91,6 +91,9 @@ public:
     // 数据集类别数（从 annotations 中 max(class_id) + 1）
     int num_classes() const { return num_classes_; }
 
+    // 只读访问器：实际生效的图像目录（供测试做「真图就绪」结构性断言，不改任何行为）
+    const std::filesystem::path& images_dir() const { return images_dir_; }
+
     // 可视化支持
     bool supports_visualization() const override { return true; }
 
