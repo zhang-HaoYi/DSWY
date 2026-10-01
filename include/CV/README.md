@@ -11,8 +11,8 @@ CV（计算机视觉）模块，提供图像处理、特征检测、帧插值、
 | `interpolation/` | 光流法帧插值 + 场景切换检测 |
 | `hash/` | 图像哈希（aHash/dHash/pHash/颜色直方图）+ 数据库 CRUD |
 | `algo/` | 算法（ORB 特征检测 OrbDetector、BF/Good/FLANN 匹配、Felzenszwalb 图像分割） |
-| `gpu/` | GPU 加速后端（RHI OpenGL/DX12 compute shader） |
-| `camera/` | 相机采集（OpenCV VideoCapture 封装） |
+| `gpu/` | GPU 加速后端（RHI OpenGL/DX12 compute shader）；着色器按文件拆分于 `gpu/shaders/`（每着色器 GLSL+HLSL 双变体，`namespace CV::gpu::shaders`），`compute_shaders.h` 保留为门面转发 |
+| `camera/` | 相机采集（OpenCV VideoCapture 封装；RgbCamera 单目 / StereoCamera 双目拼接 + 深度图） |
 | `capture/` | 屏幕捕获（DXGI Desktop Duplication）+ 窗口管理 |
 | `io/` | stb_image 图像加载/保存 |
 
@@ -44,4 +44,14 @@ auto m3 = CV::algo::orb_match_flann(desc1, desc2);
 
 // 帧插值
 auto frames = CV::interpolation::interpolate(prev, curr, 2);
+
+// 双目相机（StereoCamera：拼接帧自动拆分左右目 + 深度图）
+CV::StereoCamera stereo;
+stereo.init(0, CV::StereoCamera::stereo_layout::automatic, cv::Size(640, 480)); // 布局自动判定（显式指定则强制校验）
+stereo.start();
+cv::Mat left, right, depth;
+stereo.get_left_image(left);            // 左目帧
+stereo.get_right_image(right);          // 右目帧
+stereo.get_depth_image(depth);          // 深度视差图：GPU compute（SAD 块匹配），GL 不可用自动回退 cv::StereoSGBM
+stereo.stop();
 ```

@@ -75,6 +75,14 @@
 
 工具编写规则见 [docs/开发手册/ai/tool/02_tool_writing_rules.md](docs/开发手册/ai/tool/02_tool_writing_rules.md)。
 
+### CV 着色器拆分 + 双目相机 StereoCamera（2026-10-01）
+
+- **GPU 着色器存放重构**：`include/CV/gpu/compute_shaders.h`（原 470 行单一着色器大文件）拆分为 `include/CV/gpu/shaders/` 每着色器一文件（lanczos_upscale / cas_sharpen / optical_flow / motion_compensate / frame_blend，各含 GLSL+HLSL 双变体，`namespace CV::gpu::shaders`）；原文件保留为门面（`gpu_backend_type` 枚举 + `get_xxx_shader` 选择器转发），`gpu_backend.cpp` 零改动
+- **双目相机 `StereoCamera`**（`include/CV/camera/stereo_camera.h`，`StereoCamera : public CV::CameraBase`）：三种拼接布局 `stereo_layout{automatic, top_bottom, left_right, dual_device}`——automatic 按 2× 单目分辨率打开设备读回实际分辨率自动判定拼接方向；采集循环拆分拼接帧为左右目（成对缓存单 mutex，无撕裂）；`get_left_image` / `get_right_image` / `get_depth_image` 三种取图接口
+- **深度计算**：自持专用深度线程（条件变量唤醒，GL 上下文线程独占）——GPU 路径 RHI OpenGL compute（SAD 块匹配着色器 `shaders/stereo_depth_shader.h`，tile 16×16 + 共享内存），GL 不可用或 dispatch 失败自动回退 `cv::StereoSGBM`（CPU，失败日志仅首次打印）；DX12 路径预留待实现；深度参数 `stereo_depth_params` 可 `set_depth_params` 动态调整（加锁快照）；runtime 内存池（BufferPool + MemoryToken）用于左右拆分与深度中间缓冲
+
+详细文档见 [docs/开发手册/cv/README.md](docs/开发手册/cv/README.md)。
+
 ### CV 绘图子模块 + save_image 落盘（2026-09-28）
 
 - **`CV::plot` 绘图**：纯面向过程 4 个自由函数——`draw_line_chart`（折线图）/ `draw_confusion_matrix`（混淆矩阵蓝白渐变）/ `draw_dataset_distribution`（标签分布柱状图）/ `draw_charts`（`std::variant` 混合多图拼版，cols 自动 `ceil(sqrt(n))` 网格）；用户只传数据，轴范围/nice 刻度/调色板/图例/计数标注全部自动推导；中文标签以序号降级（Hershey 无中文字体）
@@ -327,7 +335,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12） | STATIC | [开发手册](docs/开发手册/cv/) |
+| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera / StereoCamera 双目：拼接布局自动判定 + 深度图 GPU compute 回退 SGBM）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12，着色器按文件拆分于 gpu/shaders/） | STATIC | [开发手册](docs/开发手册/cv/) |
 
 ### 图形渲染模块
 

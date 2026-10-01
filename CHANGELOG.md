@@ -5,6 +5,20 @@
 **最新版本**: 1.14.34
 **更新日期**: 2026-09-26
 
+## [Unreleased] - 2026-10-01
+
+### ✨ Added
+
+- **CV 着色器存放重构 + 双目相机 StereoCamera（提交 `61cdbae5`）**：
+  - **着色器拆分**：`include/CV/gpu/compute_shaders.h`（原 470 行单一着色器大文件）拆分为 `include/CV/gpu/shaders/` 每着色器一文件（`lanczos_upscale` / `cas_sharpen` / `optical_flow` / `motion_compensate` / `frame_blend`，各含 GLSL+HLSL 双变体，`k_` 前缀常量，`namespace CV::gpu::shaders`，AI 神经网络模块风格文档头）；`compute_shaders.h` 保留为门面（`gpu_backend_type` 枚举 + `get_xxx_shader` 选择器转发）⇒ `src/CV/gpu/gpu_backend.cpp` 零改动
+  - **双目相机**：`include/CV/camera/stereo_camera.h` + `src/CV/camera/stereo_camera.cpp`（已登记 `src/CV/CMakeLists.txt`），`StereoCamera : public CV::CameraBase`：
+    - **布局**：`stereo_layout{automatic, top_bottom, left_right, dual_device}`；init 按 2× 单目分辨率打开设备并读回实际分辨率自动判定拼接方向；显式 layout 强制校验；`dual_device` 仅预留接口
+    - **采集**：采集循环拆分拼接帧为左右目（成对缓存单 mutex，无撕裂）；`get_left_image` / `get_right_image` / `get_depth_image` 三种取图接口
+    - **深度**：自持专用深度计算线程（条件变量唤醒，GL 上下文线程独占）：GPU 路径 RHI OpenGL compute（着色器 `include/CV/gpu/shaders/stereo_depth_shader.h`，SAD 块匹配，tile 16×16 + 共享内存，block_size≤16、视差范围≤96，`push_constant_1_N` 全 int）；GL 不可用或 dispatch 失败自动回退 `cv::StereoSGBM`（CPU），失败日志仅首次打印；DX12 路径预留分支待实现
+    - **内存**：runtime 内存池（BufferPool + MemoryToken）用于左右拆分与深度中间缓冲，对外交付 cv::Mat 拷贝
+    - **参数**：`stereo_depth_params` 可 `set_depth_params` 动态调整（加锁快照），`block_size<3` 自动钳到 3
+  - **质量**：MSVC `cl /Zs /std:c++20` 语法验证通过；经两轮质量门审查（第一轮 3 阻断已修复）
+
 ---
 
 ## [Unreleased] - 2026-09-28

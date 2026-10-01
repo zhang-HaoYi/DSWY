@@ -34,13 +34,21 @@ include/CV/
 │   ├── felzenszwalb.h/.cpp  # Felzenszwalb 图像分割
 │   └── orb.h/.cpp           # ORB 特征检测（OrbDetector）与匹配（BF/Good/FLANN）
 ├── gpu/                     # GPU 加速后端
-│   ├── compute_shaders.h    # Shader 源码
+│   ├── shaders/             # 着色器按文件拆分（namespace CV::gpu::shaders，k_ 前缀常量，AI 神经网络风格文档头）
+│   │   ├── lanczos_upscale_shader.h   # Lanczos 放大（GLSL+HLSL）
+│   │   ├── cas_sharpen_shader.h       # CAS 锐化（GLSL+HLSL）
+│   │   ├── optical_flow_shader.h      # 光流法（GLSL+HLSL）
+│   │   ├── motion_compensate_shader.h # 运动补偿（GLSL+HLSL）
+│   │   ├── frame_blend_shader.h       # 帧混合（GLSL+HLSL）
+│   │   └── stereo_depth_shader.h      # 双目深度 SAD 块匹配（GL，tile 16×16 + 共享内存）
+│   ├── compute_shaders.h    # 门面：gpu_backend_type 枚举 + get_xxx_shader 选择器转发（对外路径不变）
 │   ├── gpu_backend.h/.cpp   # GpuBackend 类
 │   ├── gpu_backend_decl.h   # 编译库模式声明
 │   └── gpu.h                # 便捷入口
 ├── camera/                  # 相机采集
 │   ├── camera_base.h        # CameraBase 基类
-│   └── rgb_camera.h         # RgbCamera（OpenCV VideoCapture）
+│   ├── rgb_camera.h         # RgbCamera（OpenCV VideoCapture）
+│   └── stereo_camera.h      # StereoCamera（双目拼接布局自动判定 + 深度图，实现 src/CV/camera/stereo_camera.cpp）
 ├── capture/                 # 屏幕捕获
 │   ├── com_ptr.h            # RAII COM 智能指针
 │   ├── screen_capture.h/.cpp # ScreenCapture（DXGI Desktop Duplication）
@@ -182,6 +190,41 @@ cv::Mat frame;
 cam.get_color_image(frame);
 cam.stop();
 ```
+
+### Camera — StereoCamera（双目相机）
+
+`include/CV/camera/stereo_camera.h` + `src/CV/camera/stereo_camera.cpp`（登记于 `src/CV/CMakeLists.txt`），`StereoCamera : public CV::CameraBase`。
+
+```cpp
+#include "CV/camera/stereo_camera.h"
+
+CV::StereoCamera stereo;
+stereo.init(0, CV::StereoCamera::stereo_layout::automatic, cv::Size(640, 480));  // 按单目分辨率 2 倍请求，读回实际值自动判定方向
+// stereo.init(0, CV::StereoCamera::stereo_layout::top_bottom, cv::Size(640, 480));  // 显式布局则 init 时强制校验，不符即失败
+stereo.start();
+
+cv::Mat left, right, depth;
+stereo.get_left_image(left);      // 左目帧
+stereo.get_right_image(right);    // 右目帧
+stereo.get_depth_image(depth);    // 深度视差图（CV_32FC1，像素值 = 视差）
+
+CV::StereoCamera::stereo_depth_params p;  // 深度参数可运行中动态调整（加锁快照，下一次计算生效）
+p.block_size = 9;                 // 奇数且 >=3（<3 钳到 3，偶数自动 +1）；GPU 路径 ≤16
+stereo.set_depth_params(p);
+
+stereo.stop();
+```
+
+**拼接布局**（`stereo_layout`，init 第二参指定）：`automatic`（默认）/ `top_bottom` / `left_right` / `dual_device`（仅预留接口，对应 `init_dual`）。`automatic` 先按单目分辨率的宽×2 请求、失败再试高×2，读回实际分辨率自动判定拼接方向；显式布局则强制校验，实际分辨率与预期不符即失败。
+
+**架构说明**（三条线程 + 一个内存池）：
+
+| 组件 | 职责 |
+|------|------|
+| 采集线程 | 沿用 `CameraBase` 采集循环，将拼接帧拆分为左右目——成对缓存由**单 mutex** 保护，保证左右帧成对无撕裂 |
+| 深度线程 | 自持专用线程（条件变量唤醒，GL 上下文线程独占）：异步消费最新左右帧对计算深度图，不阻塞取图 |
+| 内存池 | runtime `BufferPool` + `MemoryToken` 承载左右拆分与深度中间缓冲，减少逐帧分配；对外交付 `cv::Mat` 拷贝 |
+| RHI 回退链 | GPU 路径为 RHI OpenGL compute（着色器 `gpu/shaders/stereo_depth_shader.h`，SAD 块匹配，tile 16×16 + 共享内存，`push_constant_1_N` 全 int，block_size≤16、视差范围≤96）→ GL 不可用或 dispatch 失败自动回退 `cv::StereoSGBM`（CPU）→ 失败日志仅首次打印；DX12 路径预留分支待实现 |
 
 ### Plot（绘图）
 
