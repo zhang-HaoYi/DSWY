@@ -1,0 +1,196 @@
+// stereo_camera.h
+// 双目相机实现：读取宽×2 或高×2 拼接帧，拆分左右目并计算视差深度图
+//
+// - 拼接模式：单个 VideoCapture 打开双目 USB 设备，请求 2 倍单目分辨率，
+//   按读回的实际宽高比自动判定（或强制校验）left_right / top_bottom 布局
+// - 深度计算：采集循环每帧把左右目成对存入缓存并唤醒专用深度线程；
+//   优先 RHI OpenGL 计算着色器路径（stereo_depth_shader），失败回退 CPU StereoSGBM。
+//   GL 上下文与创建线程亲和，故管线在专用深度线程上创建/使用/销毁（线程独占）
+// - 内存池：左右拆分与深度计算的中间缓冲来自 runtime::memory BufferPool，
+//   对外交付的 cv::Mat 一律深拷贝出池
+#pragma once
+#include "camera_base.h"
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <condition_variable>
+#include "runtime/memory/buffer_pool.hpp"
+
+// RHI 类型前向声明（成员为 unique_ptr，完整类型仅在本模块 cpp 中可见）
+namespace rhi {
+class context;
+class device;
+class compute_shader_dispatcher;
+}
+
+namespace CV {
+
+/**
+ * @class StereoCamera
+ * @brief 双目相机实现，基于 OpenCV VideoCapture 的拼接帧 + SAD 立体匹配
+ *
+ * 继承 CameraBase，采集循环内把拼接帧拆分为左右目（color 输出左目），
+ * 深度视差图由专用深度线程写入 m_depth_image 缓存，经 get_depth_image 获取。
+ */
+class StereoCamera : public CameraBase {
+public:
+    /**
+     * @brief 双目画面布局
+     */
+    enum class stereo_layout {
+        automatic,   ///< 自动探测：先试宽×2，失败再试高×2
+        top_bottom,  ///< 上下拼接（设备请求 高×2）
+        left_right,  ///< 左右拼接（设备请求 宽×2）
+        dual_device  ///< 双独立设备（预留，暂未实现）
+    };
+
+    /**
+     * @brief 深度计算参数（CPU StereoSGBM 与 GPU 路径共用）
+     */
+    struct stereo_depth_params {
+        int min_disparity = 0;          ///< 最小视差（可为负）
+        int num_disparities = 96;       ///< 视差数（CPU 路径要求 >0 且为 16 的倍数；GPU 路径为 max = min + num）
+        int block_size = 9;             ///< 匹配块边长（奇数且 >=3，1 时 SAD 恒 0；非法值在 set_depth_params 中钳正并告警）
+        int p1 = 200;                   ///< SGBM 平滑惩罚项 1（控制视差近邻跳变小惩罚）
+        int p2 = 800;                   ///< SGBM 平滑惩罚项 2（控制视差大跳变惩罚，须 > p1）
+        int uniqueness_ratio = 10;      ///< 最优与次优代价唯一性比率（%）
+        int speckle_window_size = 100;  ///< 散斑过滤窗口（≤0 关闭）
+        int speckle_range = 32;         ///< 散斑过滤视差连通范围（≤0 关闭）
+        bool prefer_gpu = true;         ///< 优先 RHI OpenGL 计算着色器路径，失败自动回退 CPU
+    };
+
+    StereoCamera();
+    ~StereoCamera() override;  ///< stop() + join 深度线程 + 释放 RHI 资源（实现在 cpp）
+
+    /**
+     * @brief 拼接模式初始化
+     * @param device_id 设备ID
+     * @param layout 布局：automatic 自动探测，显式布局则强制按指定方向校验
+     * @param mono_size 单目分辨率（设备按其 2 倍请求，读回实际值后自适应）
+     * @param fps 帧率，默认30
+     * @param show 是否显示预览窗口，默认false
+     * @return 初始化是否成功
+     */
+    bool init(int device_id, stereo_layout layout, cv::Size mono_size,
+              int fps = 30, bool show = false);
+
+    /**
+     * @brief 双设备初始化（仅预留，暂未实现）
+     */
+    bool init_dual(int left_device_id, int right_device_id, int fps = 30, bool show = false);
+
+    /**
+     * @brief 获取左目图像（mutex + 缓存读取，深拷贝出池）
+     */
+    bool get_left_image(cv::Mat& output);
+
+    /**
+     * @brief 获取右目图像（mutex + 缓存读取，深拷贝出池）
+     */
+    bool get_right_image(cv::Mat& output);
+
+    /**
+     * @brief 获取深度视差图（CV_32FC1，像素值 = 视差，读 m_depth_image 缓存）
+     */
+    bool get_depth_image(cv::Mat& output) override;
+
+    /** @brief 当前布局 */
+    stereo_layout layout() const { return m_layout; }
+
+    /** @brief 深度计算参数快照（拷贝返回，与 set_depth_params / 深度线程互斥） */
+    stereo_depth_params depth_params() const {
+        std::lock_guard<std::mutex> lock(m_depth_params_mutex);
+        return m_depth_params;
+    }
+
+    /** @brief 设置深度计算参数（互斥；block_size 非法（<3 或偶数）时钳正并告警，运行中修改下一次计算生效） */
+    void set_depth_params(const stereo_depth_params& params) {
+        std::lock_guard<std::mutex> lock(m_depth_params_mutex);
+        m_depth_params = params;
+        if (m_depth_params.block_size < 3) {
+            print(MES::_war, "<StereoCamera> block_size=", m_depth_params.block_size,
+                  " 非法（须 >=3 且奇数，1 时 SAD 恒 0），已钳到 3");
+            m_depth_params.block_size = 3;
+        } else if (m_depth_params.block_size % 2 == 0) {
+            ++m_depth_params.block_size;
+            print(MES::_war, "<StereoCamera> block_size 须为奇数，已调整为 ",
+                  m_depth_params.block_size);
+        }
+    }
+
+private:
+    /**
+     * @brief 采集一帧：读拼接帧 → 拆分左右目 → color 输出左目（深拷贝），
+     *        不触碰 depth（视差由专用深度线程异步计算）→ 唤醒深度线程
+     */
+    bool cap_ture_frame(cv::Mat& color, cv::Mat& depth) override;
+
+    /** @brief 深度计算线程主函数：等待唤醒 → 单次深度计算；GL 上下文在本线程创建/使用/销毁 */
+    void depth_thread_func();
+
+    /** @brief 单次深度计算（仅在专用深度线程执行）：成对快照左右目 → GPU 优先 / CPU 回退 → 写 m_depth_image */
+    void depth_compute_once();
+
+    /** @brief 停止深度线程：置退出标志并无限等待 join（stop() 后无新投递，单次计算有界必然结束，防 UAF） */
+    void shutdown_depth_compute();
+
+    /** @brief CPU 路径：cv::StereoSGBM，输出 CV_32FC1 视差 */
+    bool stereo_depth_cpu(const stereo_depth_params& p, const cv::Mat& left_gray,
+                          const cv::Mat& right_gray, cv::Mat& disparity);
+
+    /** @brief RHI 路径：OpenGL 计算着色器（DX12 后续实现），输出 CV_32FC1 视差，失败返回 false 由上层回退 CPU */
+    bool stereo_depth_gpu(const stereo_depth_params& p, const cv::Mat& left_gray,
+                          const cv::Mat& right_gray, cv::Mat& disparity);
+
+    /** @brief 懒初始化 RHI OpenGL 管线（context + compute dispatcher），失败置永久失败标记；仅深度线程可调（GL 线程亲和） */
+    bool ensure_gpu_pipeline();
+
+    /** @brief 释放 RHI 资源（dispatcher / device / context） */
+    void shutdown_gpu_pipeline();
+
+private:
+    int m_device_id = 0;                    ///< 设备ID
+    stereo_layout m_layout = stereo_layout::automatic; ///< 布局（automatic 已解析为实际方向）
+    stereo_layout m_resolved_layout = stereo_layout::left_right; ///< 实际判定出的拼接方向
+    bool m_layout_resolved = false;         ///< 是否已完成布局判定
+    bool m_is_dual = false;                 ///< 是否双设备模式（预留）
+    cv::Size m_mono_size;                   ///< 单目分辨率（以读回实际值为准）
+    int m_frame_type = CV_8UC3;             ///< 拼接帧类型（初始化时探测，内存池按此分块）
+    stereo_depth_params m_depth_params;     ///< 深度计算参数（m_depth_params_mutex 保护）
+    mutable std::mutex m_depth_params_mutex; ///< m_depth_params 互斥锁（深度线程每帧取快照）
+
+    std::unique_ptr<cv::VideoCapture> m_cap;        ///< 拼接模式视频捕获
+    std::unique_ptr<cv::VideoCapture> m_cap_right;  ///< 双设备模式右目捕获（预留）
+
+    // 左右目成对缓存（同一拼接帧拆分，单锁成对替换保证左右快照同帧；对外深拷贝）
+    struct stereo_pair {
+        cv::Mat left;                   ///< 左目缓存
+        cv::Mat right;                  ///< 右目缓存（与 left 同帧）
+        void* left_pool_ptr = nullptr;  ///< left 关联的池块（nullptr = 非池内存）
+        void* right_pool_ptr = nullptr; ///< right 关联的池块
+    };
+    stereo_pair m_pair;                 ///< 左右目缓存（m_pair_mutex 保护）
+    mutable std::mutex m_pair_mutex;    ///< 左右目成对缓存互斥锁
+
+    // 专用深度计算线程：GL 上下文与线程亲和，所有 GL 调用独占本线程；
+    // 采集线程经条件变量唤醒（has_work 合并，计算慢于采集时自动连续处理最新帧）
+    std::thread m_depth_thread;             ///< 深度线程（init 成功后启动，析构 join）
+    std::thread::id m_depth_thread_id;      ///< 深度线程 id（线程入口首行写入，供 GL 亲和校验）
+    std::mutex m_depth_wake_mutex;          ///< 唤醒条件变量互斥锁
+    std::condition_variable m_depth_wake_cv; ///< 唤醒条件变量
+    bool m_depth_has_work = false;          ///< 待计算标记（m_depth_wake_mutex 保护）
+    bool m_depth_quit = false;              ///< 退出标记（析构置位，m_depth_wake_mutex 保护）
+
+    // runtime 内存池（块大小 = 单目图字节数，init 时创建）
+    runtime::memory::MemoryToken m_mem_token;
+    std::unique_ptr<runtime::memory::BufferPool> m_pool;
+
+    // RHI 资源（懒初始化，仅在专用深度线程上创建/使用；DX12 后续实现）
+    bool m_gpu_ready = false;               ///< 管线是否就绪
+    bool m_gpu_failed = false;              ///< 是否已判定不可用（避免每帧重试）
+    std::unique_ptr<rhi::context> m_gpu_context;
+    std::shared_ptr<rhi::device> m_gpu_device;
+    std::unique_ptr<rhi::compute_shader_dispatcher> m_depth_dispatcher;
+};
+
+} // namespace CV
