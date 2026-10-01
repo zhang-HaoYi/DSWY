@@ -69,3 +69,5 @@ bench_*.log
 # 重定向 scratch 输出（仓库根 cl_*.txt，如 CV 工作流的 cl_out/cl_err）
 cl_err.txt
 cl_out.txt
+# 训练控制台日志提取 scratch（仓库根）
+新建 文本文档.txt
