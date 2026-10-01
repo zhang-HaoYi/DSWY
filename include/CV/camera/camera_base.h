@@ -1,6 +1,8 @@
 // camera_base.h
 // 相机基类，提供相机操作的基本框架和通用功能
 #pragma once
+#include <string>
+#include <vector>
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -218,5 +220,61 @@ protected:
     std::mutex m_color_mutex; ///< 彩色图像缓存的互斥锁
     std::mutex m_depth_mutex; ///< 深度图像缓存的互斥锁
 };
+
+/**
+ * @brief 枚举设备上可打开的相机（自由函数，结果缓存）
+ *
+ * 依次探测设备索引 0..max_probe-1，用 cv::VideoCapture(index, CAP_ANY) 尝试打开：
+ *  - 打开成功（isOpened）即视为存在相机，记录其索引后立即 release；
+ *  - 部分虚拟设备 isOpened 但读不出帧：设备确实存在，仍记录索引，
+ *    仅打一条 war 提示该索引可能无法正常采集；
+ *  - 打开失败的索引不打日志，避免刷屏。
+ * 探测时将分辨率钳到 640x480 以降低打开与读帧的开销。
+ * 注意：逐索引 open 在设备被占用/驱动慢时可能各自阻塞数秒，
+ * 且探测全程持锁，多线程并发首次调用会串行等待。
+ * 结果缓存于函数内 static 缓存（std::mutex 保护），命中缓存直接返回；
+ * refresh = true 时强制重新探测并刷新缓存（原返回的引用随之失效），
+ * 跨线程长期持有返回引用并在 refresh 后继续遍历存在数据竞争，建议每次调用重新获取。
+ *
+ * @param max_probe 探测的最大设备索引数（探测 0..max_probe-1），默认 10；
+ *                  <= 0 时不探测任何索引，返回空列表
+ * @param refresh   是否强制重新探测，默认 false
+ * @return 可用相机设备索引列表的只读引用（指向函数内 static 缓存）
+ */
+inline const std::vector<int>& enumerate_cameras(int max_probe = 10, bool refresh = false) {
+    static std::mutex s_mutex;
+    static std::vector<int> s_indices;
+    static bool s_probed = false;
+
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (s_probed && !refresh) return s_indices;
+
+    s_indices.clear();
+    for (int index = 0; index < max_probe; ++index) {
+        cv::VideoCapture cap(index, cv::CAP_ANY);
+        if (!cap.isOpened()) continue; // 打不开的索引不记录、不刷屏
+        // 钳小分辨率，降低探测期间打开与读帧的开销
+        cap.set(cv::CAP_PROP_FRAME_WIDTH, 640);
+        cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480);
+        cv::Mat frame;
+        const bool has_frame = cap.read(frame) && !frame.empty();
+        cap.release();
+        s_indices.push_back(index);
+        if (!has_frame) {
+            // 部分虚拟设备 isOpened 但读不出帧：设备确实存在，仍记录索引，仅告警提示
+            print(MES::_war, "<enumerate_cameras> 索引 {} 已打开但读不出帧，仍记录", index);
+        }
+    }
+
+    std::string index_list;
+    for (size_t i = 0; i < s_indices.size(); ++i) {
+        index_list += std::to_string(s_indices[i]);
+        if (i + 1 < s_indices.size()) index_list += ", ";
+    }
+    print(MES::_inf, "<enumerate_cameras> 探测完成：找到 {} 个相机，索引 [{}]（探测范围 0..{}）",
+          s_indices.size(), index_list, max_probe - 1);
+    s_probed = true;
+    return s_indices;
+}
 
 } // namespace CV
