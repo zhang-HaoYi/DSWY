@@ -985,3 +985,50 @@ target_link_libraries(test_yolov8_soft_probe PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 add_test(NAME test_yolov8_soft_probe COMMAND test_yolov8_soft_probe)
+
+# ------------------------------------------------------------------------------
+# 多图过拟合「解码坐标 vs GT」数值裁决探针（[VAL-VIS] 逐样本 IoU/中心偏差日志
+# + val 拼图 + 4 张逐样本原尺寸 PNG）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_multivis_probe
+    SOURCES test_yolov8_multivis_probe.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_multivis_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_clsneg_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_multivis_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_multivis_probe COMMAND test_yolov8_multivis_probe)
+
+# ------------------------------------------------------------------------------
+# 双臂分配器泛化差距探针（cqglw_taa vs task_aligned，4.ndjson 原生划分
+# train=2 训练 / val=2 未见图，同条件对照 [VAL-VIS] meanBestIoU 与 val_loss 曲线）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_gen_gap_probe
+    SOURCES test_yolov8_gen_gap_probe.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_gen_gap_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_multivis_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_gen_gap_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_gen_gap_probe COMMAND test_yolov8_gen_gap_probe)
+
+# ------------------------------------------------------------------------------
+# 批可视化逐格渲染 / 拼图 offset 确定性测试（快测，不训练）
+# 钉住「样本 1 的框必须落在画布右半区」→ 排除 compose_grid 坐标错位嫌疑
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_batch_visualizer
+    SOURCES test_batch_visualizer.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_operators/test_trainer）：库内 GPU 专属 TU 引 GLEW 符号
+target_link_libraries(test_batch_visualizer PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_batch_visualizer COMMAND test_batch_visualizer)

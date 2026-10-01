@@ -47,6 +47,17 @@ cv::Mat draw_inference_preview(
     int img_size,
     int canvas_size = 1024);
 
+// 逐样本渲染：返回每样本已画好 GT（绿）+ 预测框（红）的原尺寸 BGR 格子
+// 即 draw_inference_preview 的前半段（不含 compose_grid 拼图），
+// 供「逐样本原尺寸落 PNG」与拼图对照使用。
+// 注意：与旧实现一致，CHW 非法（元素数不足）的样本会被跳过，
+//       因此返回值可能少于 batch_inputs.size()，调用方需自行对齐索引。
+std::vector<cv::Mat> render_inference_cells(
+    const std::vector<std::vector<float>>& batch_inputs,
+    const std::vector<std::vector<float>>& batch_targets,
+    const std::vector<std::vector<std::array<float, 6>>>& batch_detections,
+    int img_size);
+
 } // namespace AI::neural_network::data
 
 #else
@@ -69,6 +80,12 @@ inline cv::Mat draw_inference_preview(
     const std::vector<std::vector<float>>&,
     const std::vector<std::vector<std::array<float, 6>>>&,
     int, int = 1024) { return cv::Mat(); }
+
+inline std::vector<cv::Mat> render_inference_cells(
+    const std::vector<std::vector<float>>&,
+    const std::vector<std::vector<float>>&,
+    const std::vector<std::vector<std::array<float, 6>>>&,
+    int) { return {}; }
 
 } // namespace AI::neural_network::data
 

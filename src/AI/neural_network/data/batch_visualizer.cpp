@@ -164,14 +164,14 @@ cv::Mat draw_batch_preview(
     return compose_grid(images, canvas_size);
 }
 
-// ── 公开接口：GT 框（绿）+ 预测框（红）──
+// ── 公开接口：GT 框（绿）+ 预测框（红）逐样本原尺寸格子 ──
+// 即 draw_inference_preview 的前半段：只做 CHW→BGR + 画框，不做拼图。
 
-cv::Mat draw_inference_preview(
+std::vector<cv::Mat> render_inference_cells(
     const std::vector<std::vector<float>>& batch_inputs,
     const std::vector<std::vector<float>>& batch_targets,
     const std::vector<std::vector<std::array<float, 6>>>& batch_detections,
-    int img_size,
-    int canvas_size)
+    int img_size)
 {
     std::vector<cv::Mat> images;
     images.reserve(batch_inputs.size());
@@ -188,7 +188,22 @@ cv::Mat draw_inference_preview(
         images.push_back(std::move(bgr));
     }
 
-    return compose_grid(images, canvas_size);
+    return images;
+}
+
+// ── 公开接口：GT 框（绿）+ 预测框（红）──
+// 重构为 render_inference_cells + compose_grid 两段，输出与旧实现逐位一致。
+
+cv::Mat draw_inference_preview(
+    const std::vector<std::vector<float>>& batch_inputs,
+    const std::vector<std::vector<float>>& batch_targets,
+    const std::vector<std::vector<std::array<float, 6>>>& batch_detections,
+    int img_size,
+    int canvas_size)
+{
+    return compose_grid(
+        render_inference_cells(batch_inputs, batch_targets, batch_detections, img_size),
+        canvas_size);
 }
 
 #else

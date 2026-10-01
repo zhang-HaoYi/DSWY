@@ -49,6 +49,9 @@
 #include "AI/neural_network/loss/yolov8_loss.h"
 
 #include "AI/neural_network/training/training_metrics_collector.h"
+// [VAL-VIS] 数值仪器化复用其静态 ltrb IoU（ConfusionMatrixCalculator::compute_iou），
+// 避免在本文件重复造一份交并比实现
+#include "AI/neural_network/training/confusion_matrix_calculator.h"
 #include "AI/neural_network/training/training_visualizer.h"
 #include "AI/neural_network/training/model_exporter.h"
 
@@ -59,6 +62,8 @@
 #include <algorithm>
 #include <map>
 #include <filesystem>
+#include <sstream>
+#include <iomanip>
 
 namespace AI::neural_network::training {
 
@@ -2139,6 +2144,9 @@ void DAGTrainer::run_inference_vis_(
     std::vector<std::vector<float>> all_inputs;
     std::vector<std::vector<float>> all_targets;
     std::vector<std::vector<std::array<float,6>>> all_dets;
+    // 与上面三者三向对齐：只记录「成功走完解码」的样本对应的 dataset idx
+    // （for 循环内任何 continue 都不入列，避免 idx 与数据错位）
+    std::vector<size_t> used_indices;
 
     inference_mode_ = true;
     for (auto idx : indices) {
@@ -2180,6 +2188,7 @@ void DAGTrainer::run_inference_vis_(
             }
         }
         all_dets.push_back(std::move(dets));
+        used_indices.push_back(idx);   // 三向对齐：与 input/target/det 同步入列
     }
     inference_mode_ = false;
     dag_state_->dag->router.clear();
@@ -2221,6 +2230,134 @@ void DAGTrainer::run_inference_vis_(
 
     // 画图 → 保存
     if (!all_inputs.empty()) {
+        // ── [VAL-VIS] 数值仪器化：逐样本打印「解码 pred vs GT」归一化坐标 + IoU + 中心偏差 ──
+        // 目的：用数值一锤定音地裁决「拼图上框偏位」是坐标/可视化 bug 还是模型真偏。
+        // 解读口径见 tests/ai/neural_network/test_yolov8_multivis_probe.cpp 头注释。
+        auto fmt4 = [](float v) {
+            std::ostringstream os;
+            os << std::fixed << std::setprecision(4) << v;
+            return os.str();
+        };
+        double summary_sum = 0.0;   // 全样本 best IoU 累加（仅统计有 GT 的样本）
+        size_t summary_n = 0;
+
+        for (size_t i = 0; i < all_inputs.size(); ++i) {
+            // used_indices 与 input/target/det 三向对齐入列，正常必等长；
+            // 一旦越界说明对齐已被破坏，静默回退 i 会打出错误 idx 日志 —— 告警并终止本轮日志
+            if (i >= used_indices.size()) {
+                print(MES::_war,
+                      "[VAL-VIS] used_indices 长度({}) < 样本数({})，三向对齐破坏，终止逐样本日志",
+                      used_indices.size(), all_inputs.size());
+                break;
+            }
+            const size_t ds_idx = used_indices[i];
+            const auto& tgt = all_targets[i];
+            const auto& dets = all_dets[i];
+            const size_t num_gt = tgt.size() / 5;
+
+            // 1) GT 框列表：cls + 画布系归一化 ltrb（无 GT 标 "-"）
+            std::ostringstream gt_os;
+            if (num_gt == 0) {
+                gt_os << "-";
+            } else {
+                for (size_t g = 0; g < num_gt; ++g) {
+                    if (g) gt_os << " ";
+                    gt_os << "cls=" << static_cast<int>(tgt[g * 5 + 0])
+                          << "[" << fmt4(tgt[g * 5 + 1]) << ","
+                          << fmt4(tgt[g * 5 + 2]) << ","
+                          << fmt4(tgt[g * 5 + 3]) << ","
+                          << fmt4(tgt[g * 5 + 4]) << "]";
+                }
+            }
+
+            // 2) pred 框列表：cls + conf + ltrb（0 个标 "pred=0"）
+            std::ostringstream pred_os;
+            if (dets.empty()) {
+                pred_os << "pred=0";
+            } else {
+                for (size_t j = 0; j < dets.size(); ++j) {
+                    if (j) pred_os << " ";
+                    const auto& d = dets[j];
+                    pred_os << "cls=" << static_cast<int>(d[4])
+                            << " conf=" << fmt4(d[5])
+                            << "[" << fmt4(d[0]) << "," << fmt4(d[1]) << ","
+                            << fmt4(d[2]) << "," << fmt4(d[3]) << "]";
+                }
+            }
+
+            // 3) 每个 GT 的 best IoU（class-agnostic）+ best pred 的 cls/conf + 中心偏差
+            std::ostringstream best_os;
+            double sample_sum = 0.0;
+            size_t sample_n = 0;
+            if (num_gt == 0) {
+                best_os << "-";
+            } else {
+                for (size_t g = 0; g < num_gt; ++g) {
+                    const float gl = tgt[g * 5 + 1];
+                    const float gtop = tgt[g * 5 + 2];
+                    const float gr = tgt[g * 5 + 3];
+                    const float gb = tgt[g * 5 + 4];
+                    if (g) best_os << " ";
+
+                    if (dets.empty()) {
+                        // pred 为空的退化情形：IoU/中心偏差按 0 安全输出；
+                        // 该 GT 同样计入汇总（IoU 记 0）——否则无 pred 样本的 GT 被剔出
+                        // 汇总会让 meanBestIoU 系统性偏高，与「仅统计有 GT 的样本」口径不符
+                        best_os << "gt" << g << ":iou=0.0000(no_pred)"
+                                << " dcx=0.0000 dcy=0.0000";
+                        ++sample_n;   // sample_sum += 0（不改和，只进分母）
+                        continue;
+                    }
+
+                    // 以 dets[0] 为初值，保证「有 pred 但 IoU 全 0」时仍能给出 best pred
+                    size_t best_j = 0;
+                    float best_iou = ConfusionMatrixCalculator::compute_iou(
+                        gl, gtop, gr, gb, dets[0][0], dets[0][1], dets[0][2], dets[0][3]);
+                    for (size_t j = 1; j < dets.size(); ++j) {
+                        const float iou = ConfusionMatrixCalculator::compute_iou(
+                            gl, gtop, gr, gb, dets[j][0], dets[j][1], dets[j][2], dets[j][3]);
+                        if (iou > best_iou) { best_iou = iou; best_j = j; }
+                    }
+
+                    const auto& bp = dets[best_j];
+                    const float dcx = (bp[0] + bp[2]) * 0.5f - (gl + gr) * 0.5f;
+                    const float dcy = (bp[1] + bp[3]) * 0.5f - (gtop + gb) * 0.5f;
+
+                    best_os << "gt" << g << ":iou=" << fmt4(best_iou)
+                            << "(cls=" << static_cast<int>(bp[4])
+                            << " conf=" << fmt4(bp[5]) << ")"
+                            << " dcx=" << (dcx >= 0 ? "+" : "") << fmt4(dcx)
+                            << " dcy=" << (dcy >= 0 ? "+" : "") << fmt4(dcy);
+
+                    sample_sum += best_iou;
+                    ++sample_n;
+                }
+            }
+
+            if (sample_n > 0) {
+                summary_sum += sample_sum;
+                summary_n += sample_n;
+            }
+
+            std::ostringstream line;
+            line << "idx=" << ds_idx
+                 << " conf_thr=" << fmt4(conf_threshold)
+                 << " nGT=" << num_gt
+                 << " nPred=" << dets.size()
+                 << " GT={" << gt_os.str() << "}"
+                 << " pred={" << pred_os.str() << "}"
+                 << " best={" << best_os.str() << "}"
+                 << " meanBestIoU=" << (sample_n > 0
+                        ? fmt4(static_cast<float>(sample_sum / static_cast<double>(sample_n)))
+                        : std::string("-"));
+            print(MES::_inf, "[VAL-VIS] {}", line.str());
+        }
+        print(MES::_inf, "[VAL-VIS] summary samples={} gtBoxes={} meanBestIoU={}",
+              all_inputs.size(), summary_n,
+              summary_n > 0
+                  ? fmt4(static_cast<float>(summary_sum / static_cast<double>(summary_n)))
+                  : std::string("-"));
+
         int flat_per_ch = static_cast<int>(all_inputs[0].size() / 3);
         int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
         auto canvas = data::draw_inference_preview(all_inputs, all_targets, all_dets, img_size, 1024);
@@ -2231,6 +2368,30 @@ void DAGTrainer::run_inference_vis_(
 #ifdef USE_OPENCV
             cv::imwrite(path, canvas);
             print(MES::_inf, "DAGTrainer: 推理可视化已保存: {}", path);
+
+            // ── 逐样本原尺寸落盘（与拼图并存；文件名含 dataset idx，天然无冲突）──
+            auto cells = data::render_inference_cells(all_inputs, all_targets, all_dets, img_size);
+            if (cells.size() == all_inputs.size()) {
+                std::string base = save_path_prefix;
+                if (!split_name.empty()) base += "_" + split_name;
+                for (size_t i = 0; i < cells.size(); ++i) {
+                    // 同逐样本日志：越界即对齐破坏（i 递增后续必全越界），告警并终止落盘
+                    if (i >= used_indices.size()) {
+                        print(MES::_war,
+                              "[VAL-VIS] used_indices 长度({}) < 格子数({})，三向对齐破坏，终止逐样本落盘",
+                              used_indices.size(), cells.size());
+                        break;
+                    }
+                    const size_t ds_idx = used_indices[i];
+                    std::string p = base + "_s" + std::to_string(ds_idx) + ".png";
+                    cv::imwrite(p, cells[i]);
+                }
+                print(MES::_inf, "[VAL-VIS] 逐样本原尺寸 PNG 已保存 {} 张: {}_s<idx>.png",
+                      cells.size(), base);
+            } else {
+                print(MES::_war, "[VAL-VIS] 渲染格子数({}) != 样本数({})，跳过逐样本落盘",
+                      cells.size(), all_inputs.size());
+            }
 #endif
         }
     }
