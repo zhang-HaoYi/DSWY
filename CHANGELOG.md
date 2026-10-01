@@ -18,6 +18,7 @@
     - **内存**：runtime 内存池（BufferPool + MemoryToken）用于左右拆分与深度中间缓冲，对外交付 cv::Mat 拷贝
     - **参数**：`stereo_depth_params` 可 `set_depth_params` 动态调整（加锁快照），`block_size<3` 自动钳到 3
   - **质量**：MSVC `cl /Zs /std:c++20` 语法验证通过；经两轮质量门审查（第一轮 3 阻断已修复）
+- **CV 相机枚举辅助函数（提交 `e112f398`）**：`CV::enumerate_cameras(max_probe=10, refresh=false)`（[camera_base.h](include/CV/camera/camera_base.h)）——探测索引 0..max_probe-1（`cv::VideoCapture` 打开判定 + 读帧探测，分辨率钳 640x480），结果入函数内 static 缓存（mutex 保护）返回只读引用，`refresh=true` 强制重探；虚拟设备 isOpened 但无帧仍记录并 `_war` 提示；注释说明阻塞时长与引用失效风险
 
 ---
 
