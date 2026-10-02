@@ -20,6 +20,7 @@
   - **共同逻辑**：启动时经 `tests/cv/camera_probe.h` 薄转发库内置 `CV::enumerate_cameras`（探测 id 0~4，含读帧校验）列出可用相机，无相机打印提示后正常退出；默认第一台，argv[1] 可指定相机 id；GPU 初始化失败自动 CPU 回退并 `_war` 提示
   - **链接**：`tests/cv/CMakeLists.txt` 两个 demo 目标补链 `GLEW::GLEW` + `OpenGL::GL`（demo 经 gpu.h 引用 ComputeManager，拉入库内 gpu_backend.obj，其直接引用 GL 符号而 mylib_CV 未链 GLEW；tests/ai 有先例）
 - **gpu.h 死头修复（`include/CV/gpu/gpu.h`，重要）**：该 header-only 便捷入口层此前从未被任何编译单元包含，API 迁移后陈旧失效——本轮修复三处：① `#include gpu_backend.h` → `gpu_backend_decl.h`（原路径命中 gpu_backend.h 的 header-only 死分支，inline 方法与库内 gpu_backend.obj 重复定义必 LNK2005）；② `interpolate_fixed` → `interpolate`（该函数已演化为 `result<vector<Mat>>` 重载）；③ `cas_sharpen` 转发恢复。两个 demo 目标编译作为可编译性验证（gpu.h 的 inline 函数首次全部实例化）。**教训（ADR 已登记）**：公共头变更的验证标准必须是「至少一个 TU 真实 include 并编译」——宿主库目标（mylib_CV）不含 gpu.h，此前四轮质量门均以 mylib_CV 编译通过作为验证，形成结构性盲区
+- **RHI 后端显式注册（`GpuBackend::initialize`，重要）**：CV GPU 此前从未触发 RHI 后端注册——静态库链接时 `backend_auto_register` 静态实例可能被链接器裁剪，`is_backend_registered` 查询全部失败 ⇒ `select_backend` 返回 none ⇒ GPU 初始化静默失败（demo 全走 CPU，GPU 路径未生效）。修复：`GpuBackend::initialize`（所有 CV GPU 路径的统一入口，AI 侧 `full_trainer.h` 同类先例）开头调用 `rhi::force_register_all()`（幂等，重复注册被忽略，调用方无需感知注册细节）；`tests/cv/CMakeLists.txt` 两个 demo 补链 `$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>` / `mylib_rhi_dx12`（force_register 定义在后端实现单元，普通静态链接被裁剪为 LNK2019，与 tests/ai 先例一致）
 
 ---
 

@@ -18,6 +18,7 @@
 #include <rhi/rhi.h>
 #include <rhi/compute_shader.h>
 #include <rhi/active_device.h>
+#include <rhi/force_register_all.h>
 #include <message/print.hpp>
 
 // 后端具体头文件（仅在编译单元中可见，不暴露到公有头）
@@ -1928,6 +1929,13 @@ bool GpuBackend::initialize(gpu_backend_type preferred) {
         print(MES::_war, "<CV_GPU> GPU后端已初始化");
         return true;
     }
+
+    // RHI 后端需显式注册：静态库链接时静态自动注册实例可能被链接器裁剪，
+    // 未注册则 select_backend 查询 is_backend_registered 全部失败 → 静默无后端。
+    // force_register_all 幂等（register_backend 忽略重复注册），重复调用安全；
+    // 放在本统一入口，调用方（demo/上层模块）无需感知 RHI 注册细节
+    int registered = rhi::force_register_all();
+    print(MES::_log, "<CV_GPU> RHI后端注册完成: " + std::to_string(registered) + " 个");
 
     m_backend_type = select_backend(preferred);
     if (m_backend_type == gpu_backend_type::none) {

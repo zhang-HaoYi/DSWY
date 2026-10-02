@@ -27,6 +27,19 @@ if(OpenCV_FOUND)
         target_link_libraries(test_cv_camera_interpolation PRIVATE GLEW::GLEW OpenGL::GL)
         target_link_libraries(test_cv_camera_upscale       PRIVATE GLEW::GLEW OpenGL::GL)
     endif()
+    # RHI 后端显式注册（force_register 定义在 rhi_opengl / rhi_dx12 实现单元，
+    # 普通静态链接会被裁剪为 LNK2019），WHOLE_ARCHIVE 强制拉入——与 tests/ai 先例一致；
+    # GpuBackend::initialize 内部调用 rhi::force_register_all() 触发符号引用
+    target_link_libraries(test_cv_camera_interpolation PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>)
+    target_link_libraries(test_cv_camera_upscale PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>)
+    if(WIN32 AND TARGET mylib_rhi_dx12)
+        target_link_libraries(test_cv_camera_interpolation PRIVATE
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>)
+        target_link_libraries(test_cv_camera_upscale PRIVATE
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>)
+    endif()
 else()
     mylib_add_simple_test(test_cv_scaling message)
 endif()
