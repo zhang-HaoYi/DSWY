@@ -114,7 +114,8 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
                                    "top_boost_negmax", "top_boost_ema", "top_boost_gtmin",
                                    "boost_ema", "soft_gamma", "soft_floor",
                                    "align_ema", "falloff_boost",
-                                   "greedy_fallback", "falloff_skip_starved_gt"};
+                                   "greedy_fallback", "falloff_skip_starved_gt",
+                                   "monitor_interval"};
     for (const char* kv : assigner_keys) {
         auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
         if (aw != params.end()) setup_assigner_params_[kv] = aw->second;   // 累积：新值覆盖旧值

@@ -140,7 +140,7 @@
 //     落选」的零监督区负样本（is_cand 额外要求 IoU>0 ⇒ 恰把目标负样本排除）。
 //     只影响 6b 步负样本权重填充，正样本/兜底/状态机一律不动。
 //
-// 参数（configure 键，14 键全开）：
+// 参数（configure 键，15 键全开）：
 //   topk(13) alpha(0.5) beta(6.0) eps(1e-9)
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
 //   boost_ema(0.9) soft_gamma(6.0)（阶段A soft 质量分层幂次 γ）
@@ -148,6 +148,9 @@
 //   align_ema(0.9)（阶段B 选样键滑窗惯性 λ；0 = 关闭时间滑窗，选样键回本轮 align（多 GT 下为 per-anchor 代表值，单 GT 与 R4 逐位等价），<0 或 >=1 拒收）
 //   falloff_boost(5.0)（负样本 q_ema 加权系数 k；1 = 关闭 w 恒 1，<1 拒收）
 //   falloff_skip_starved_gt(false)（R3b：饥饿 GT 中心区负样本豁免 falloff 加权）
+//   monitor_interval(0)（分配时刻聚合监控节流：每 N 次 assign 打一条 [CQGLW-TAA] MONITOR；
+//     0 = 完全关闭（默认，零新增日志、与未加插桩逐位一致）；<0 拒收保 0；
+//     只读诊断——不参与任何选择/权重/状态机计算）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -201,6 +204,7 @@ public:
     float falloff_boost() const { return falloff_boost_; }        // 负样本 q_ema 加权系数 k（1=关闭）
     bool greedy_fallback() const { return greedy_fallback_; }
     bool falloff_skip_starved_gt() const { return falloff_skip_starved_gt_; }   // R3b 饥饿豁免开关（默认 false）
+    int monitor_interval() const { return monitor_interval_; }                  // 分配聚合监控节流（0=关闭，默认）
     // A→B 阶段切换累计次数（诊断插桩用；每次 ema_ 由「门关」跨到「门开」+1）
     int phase_switch_count() const { return phase_switch_count_; }
     // 阶段A 内 assign 累计次数（废框普查心跳计数；供测试断言计数增长）
@@ -293,6 +297,7 @@ private:
     float falloff_boost_ = 5.0f;     // 负样本 q_ema 加权系数 k（w_neg=1+(k−1)q_ema；1=关闭 w 恒 1）
     bool greedy_fallback_ = true;    // 贪心兜底：逐 GT——正常选择后该 GT 零正样本时按最大 IoU 补入（R3a）
     bool falloff_skip_starved_gt_ = false;   // R3b：饥饿 GT 中心区负样本豁免 falloff 加权（false = 现行为）
+    int monitor_interval_ = 0;       // 分配聚合监控节流：每 N 次 assign 打一条 MONITOR；0=完全关闭（默认，零日志零行为变化）
 
     // ─── 状态机（mutable：assign() 为 const）───
     mutable float ema_ = 1.0f;           // negMax 的 EMA；初值 1.0 = 门关，保护前期
@@ -323,6 +328,7 @@ private:
     mutable bool fallback_logged_ = false;     // 贪心兜底首次详版日志是否已打
     mutable int fallback_calls_ = 0;           // 贪心兜底累计【补入 GT 次数】（R3a per-GT 口径）
     mutable bool boost_logged_ = false;        // 阶段B 顶升观察详版日志是否已打（只打一次）
+    mutable int monitor_assign_count_ = 0;     // MONITOR 聚合节流：assign 累计次数（monitor_interval>0 时递增；0=关闭不动）
 
     // 计算两个 ltrb 框的 IoU
     static float compute_iou(float al, float at, float ar, float ab,

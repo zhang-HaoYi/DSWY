@@ -1089,6 +1089,41 @@ target_link_libraries(test_yolov8_train_side_probe PRIVATE
 add_test(NAME test_yolov8_train_side_probe COMMAND test_yolov8_train_side_probe)
 
 # ------------------------------------------------------------------------------
+# 分配时刻聚合监控探针（塌缩臂 lr0005_w3 单臂 + cqglw_taa monitor_interval=5，
+# 4.ndjson 原生 2训2验，[CQGLW-TAA] MONITOR 行抓 t/w_geo/锚点指纹三叉判据；
+# 产物 build/_t_monitor/，console 重定向 build/_t_monitor_console.txt）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_t_monitor_probe
+    SOURCES test_yolov8_t_monitor_probe.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_t_monitor_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_t_monitor_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_t_monitor_probe COMMAND test_yolov8_t_monitor_probe)
+
+# ------------------------------------------------------------------------------
+# train/eval 双路径前向+解码差异探针（塌缩臂 lr0005_w3 单臂，save_every=5 落
+# e15/e20/e25 ckpt；同 ckpt 同图 F1(training)/F2(eval) 双前向 diff + Yolov8Loss
+# 生产解码（probe_capture 捕获）vs yolov8_decode 双解码全量配对 diff；
+# 产物 build/_te_diff/，console 重定向 build/_train_eval_diff_console.txt）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_train_eval_diff_probe
+    SOURCES test_yolov8_train_eval_diff_probe.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_train_eval_diff_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_train_eval_diff_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_train_eval_diff_probe COMMAND test_yolov8_train_eval_diff_probe)
+
+# ------------------------------------------------------------------------------
 # 批可视化逐格渲染 / 拼图 offset 确定性测试（快测，不训练）
 # 钉住「样本 1 的框必须落在画布右半区」→ 排除 compose_grid 坐标错位嫌疑
 # ------------------------------------------------------------------------------

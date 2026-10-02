@@ -33,8 +33,8 @@ namespace AI::neural_network::training {
 // ─── configure：从参数 map 读取配置 ───
 //
 // 【可调常量审计（配置驱动完备性，逐项结论）】
-// 用户可调数值（下列 14 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
-//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / falloff_boost / falloff_skip_starved_gt
+// 用户可调数值（下列 15 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
+//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / falloff_boost / falloff_skip_starved_gt / monitor_interval
 // 源码内其余字面量逐一判定为**不开放**（理由如下，勿改）：
 //   • geo_weight 的 gt_diag² ≤ eps_ 退化判断 —— 复用可配置成员 eps_（非字面量）✓
 //   • 阶段A soft 基准门 `!(best_gt > 0.0f)`（assign 内）—— 数学护栏·不开放：
@@ -108,6 +108,10 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     if (falloff_boost_ < 1.0f) falloff_boost_ = 5.0f;
     read_bool("greedy_fallback", greedy_fallback_);
     read_bool("falloff_skip_starved_gt", falloff_skip_starved_gt_);   // R3b：饥饿 GT 中心区负样本豁免 falloff 加权（默认 false = 现行为）
+    read_int("monitor_interval", monitor_interval_);   // 分配聚合监控节流（默认 0=完全关闭，零新增日志零行为变化）
+    // 值域：0 合法 = 关闭（默认）；<0 非法拒收保 0（负间隔无语义，留着会把 % 运算打成未定义行为边缘）。
+    // 只读诊断——不参与任何选择/权重/状态机计算（与阶段切换/心跳/废框普查同款定位）。
+    if (monitor_interval_ < 0) monitor_interval_ = 0;
 }
 
 // ─── 内部 sigmoid（数值稳定）───
@@ -202,6 +206,18 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         }
     } else {
         ++phase_a_calls_;   // 阶段A 废框普查计数（心跳在兜底与正负统计后按整百打出）
+    }
+
+    // ── 诊断插桩 ⑤：MONITOR 聚合监控节流计数（monitor_interval>0 才递增；0=完全关闭零成本）──
+    // 聚合窗口 = 单次 assign 内（每次 assign 各算一套均值），每 monitor_interval 次
+    // assign 在正负统计后打一条 [CQGLW-TAA] MONITOR。只读诊断：不参与任何选择/权重/
+    // 状态机计算（与阶段切换/心跳/废框普查同款定位）。空 GT 提前返回路径不打（与
+    // 阶段A 心跳同款「提前返回不打」口径），但计数已递增——节拍不因空 GT 跳变。
+    const bool mon_on = (monitor_interval_ > 0);
+    bool mon_print = false;
+    if (mon_on) {
+        ++monitor_assign_count_;
+        mon_print = (monitor_assign_count_ % monitor_interval_) == 0;
     }
 
     result.target_gt_inds.assign(num_pred, -1);
@@ -371,6 +387,13 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     int pa_waste = 0;           // IoU<0.2 的正样本（废框）计数（没废框 = 0 照打）
     float pa_waste_sum_t = 0.0f;
 
+    // ── 诊断插桩 ⑤b：MONITOR 分配时刻聚合（仅 mon_print 那次 assign 累积；窗口=该次 assign 内）──
+    // 只读诊断：iou/soft/w_geo/t 均值来自本次已算值（阶段公式后的 target、geo_weight 现场值），
+    // 不重算任何选择/权重；mon_print=false 时零累积零日志（默认 monitor_interval=0 恒 false）。
+    float mon_iou_sum = 0.0f, mon_soft_sum = 0.0f, mon_wgeo_sum = 0.0f, mon_t_sum = 0.0f;
+    int mon_n = 0;        // 已聚合正样本数
+    int mon_waste = 0;    // 聚合内 iou<0.2 废框计数（与阶段A 废框普查同口径 0.2）
+
     // ── 阶段A soft 分层基准：per-GT【已选正样本】的 max IoU ──
     // （一轮预扫描；贪心兜底在下方 soft 循环之后才补入，不参与基准——
     //   兜底 soft=iou（R3a）不经 soft 公式；iou_best_gt 只被阶段A 消费，阶段B 不计算）
@@ -420,6 +443,15 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                            soft_floor_ * iou_m[i][j]);   // 退化基准 → soft=0；否则 分层∨线性下限 取大
             result.target_scores[i] = soft_a;
             result.target_weights[i] = w_geo;
+            // MONITOR 聚合（mon_print 才动；w_geo 即 CIoU 中心距门控现场值）
+            if (mon_print) {
+                mon_iou_sum += iou_m[i][j];
+                mon_soft_sum += soft_a;
+                mon_wgeo_sum += w_geo;
+                mon_t_sum += soft_a * w_geo;
+                ++mon_n;
+                if (iou_m[i][j] < 0.2f) ++mon_waste;
+            }
             // 废框普查累计（仅诊断；t = soft×w 消费式现场值）
             const float t_a = soft_a * w_geo;
             pa_sum_t += t_a;
@@ -444,6 +476,16 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
             // w = w_geo × (align_i / best_align_gt)（最佳 anchor 因子 = 1；不变）
             const float denom = std::max(best_align_gt[j], eps_);
             result.target_weights[i] = w_geo * std::min(1.0f, align[i][j] / denom);
+            // MONITOR 聚合（mon_print 才动；w_geo 记 CIoU 门控现场值——align 比不计入，
+            // t 记最终有效目标 soft×w 即 target_scores×target_weights）
+            if (mon_print) {
+                mon_iou_sum += iou_m[i][j];
+                mon_soft_sum += soft_b;
+                mon_wgeo_sum += w_geo;
+                mon_t_sum += soft_b * result.target_weights[i];
+                ++mon_n;
+                if (iou_m[i][j] < 0.2f) ++mon_waste;
+            }
         }
     }
 
@@ -546,6 +588,16 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                 ++pa_waste;
                 pa_waste_sum_t += soft_fb;
             }
+            // MONITOR 聚合同步补入（mon_print 才动）：兜底不走 w_geo 门控，
+            // 当次实际生效 w=1.0（记 1.0），t = soft_fb × 1.0。
+            if (mon_print) {
+                mon_iou_sum += best_iou;
+                mon_soft_sum += soft_fb;
+                mon_wgeo_sum += 1.0f;
+                mon_t_sum += soft_fb;
+                ++mon_n;
+                if (best_iou < 0.2f) ++mon_waste;
+            }
             // 首次详版：逐 GT 记录补入 anchor 的 IoU 与 soft（量级 = GT 数，可接受）
             if (!fallback_logged_) {
                 print(MES::_log,
@@ -595,6 +647,48 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
               "IoU<0.2 废框数={}, 废框平均t={:.6f}, ema={:.6f}, neg={:.6f}, thr={:.6f}",
               phase_a_calls_, pa_pos, avg_t, pa_waste, avg_waste_t, ema_,
               last_neg_max_, negmax_threshold_);
+    }
+
+    // ── 诊断插桩 ⑤c：MONITOR 分配时刻聚合输出（mon_print 那次 assign 打一条；默认关闭零日志）──
+    // 字段全部来自本窗口（该次 assign）内已算值：IoU=分配时刻 pred vs assigned GT 的
+    // iou_m 现场值；soft=阶段公式后 target_scores；w_geo=CIoU 中心距门控现场值
+    //（兜底补入者不走门控记实际生效 w=1.0）；t=最终有效目标 soft×w。
+    // 锚点指纹=正样本索引升序前 5 个 + 网格中心归一化 cx/cy（除以该次 assign 全体
+    // anchor 中心的最大坐标，近似 [0,1]——anchor_centers 为像素坐标，assigner 不知图尺寸，
+    // 用全图 anchor 最大中心做归一基准；不足 5 取全部）。
+    if (mon_print) {
+        const float inv_n = mon_n > 0 ? 1.0f / static_cast<float>(mon_n) : 0.0f;
+        // 归一基准：全图 anchor 中心最大坐标（防 0 除）
+        float max_cx = 0.0f, max_cy = 0.0f;
+        for (const auto& ac : anchor_centers) {
+            if (ac.first > max_cx) max_cx = ac.first;
+            if (ac.second > max_cy) max_cy = ac.second;
+        }
+        const float inv_cx = max_cx > 0.0f ? 1.0f / max_cx : 1.0f;
+        const float inv_cy = max_cy > 0.0f ? 1.0f / max_cy : 1.0f;
+        std::string anchors;   // 只在将要打印时才拼
+        int shown = 0;
+        for (size_t i = 0; i < num_pred && shown < 5; ++i) {
+            if (!is_pos[i]) continue;
+            float cx, cy;   // 网格中心（与候选判定同口径：缺省回退 pred_box 中点）
+            if (i < anchor_centers.size()) {
+                cx = anchor_centers[i].first;
+                cy = anchor_centers[i].second;
+            } else {
+                cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
+                cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
+            }
+            if (!anchors.empty()) anchors += " ";
+            anchors += "#" + std::to_string(i) + "(" +
+                       std::to_string(cx * inv_cx) + "," + std::to_string(cy * inv_cy) + ")";
+            ++shown;
+        }
+        print(MES::_log,
+              "[CQGLW-TAA] MONITOR: 第{}次 assign, phase={}, num_pos={}, iou均={:.6f}, "
+              "soft均={:.6f}, w_geo均={:.6f}, t均={:.6f}, 废框数(iou<0.2)={}, 锚点前5=[{}]",
+              monitor_assign_count_, phase_b ? "B" : "A", result.num_pos,
+              mon_iou_sum * inv_n, mon_soft_sum * inv_n, mon_wgeo_sum * inv_n,
+              mon_t_sum * inv_n, mon_waste, anchors);
     }
 
     // ── 6. 状态机结尾：负样本最高 sigmoid（无负样本 = 0.0）──
