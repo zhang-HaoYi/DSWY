@@ -30,10 +30,11 @@
 // 插帧倍率：相邻两帧之间生成 k_interpolate_factor - 1 张中间帧，可直接修改观察效果
 constexpr int k_interpolate_factor = 3;
 
-// 光流金字塔层数（R6，仅本 demo 的 interpolation config 显式设置）：3 层金字塔
-// 顶层为 160×120（640×480 输入时），全搜索块匹配运算量较两层（顶层 320×240）
-// 降约 30 倍，是 DX12 合并插帧路径实时化的关键；库默认值 2 保持不动
-constexpr int k_pyramid_levels = 3;
+// 光流金字塔层数（R6 引入，R13 由 3 提升为 4，仅本 demo 的 interpolation config
+// 显式设置）：4 层金字塔顶层为 80×60（640×480 输入时），全分辨率有效搜索范围
+// ±128px（R6 的 3 层为 ±64px）——R13 大位移覆盖，快速移动不再撞搜索上限；
+// 库默认值 2 保持不动
+constexpr int k_pyramid_levels = 4;
 
 // 窗口名称常量
 constexpr const char* k_window_raw = "原始帧";     // 窗口1：显示最新原始帧
@@ -78,7 +79,7 @@ struct interp_pipeline_state {
 // 不阻塞主线程投递与显示）
 void interpolation_worker(interp_pipeline_state& state) {
     CV::interpolation::config interp_config;
-    interp_config.pyramid_levels = k_pyramid_levels; // 3 层金字塔见常量旁注释
+    interp_config.pyramid_levels = k_pyramid_levels; // 4 层金字塔见常量旁注释（R13）
 
     while (!state.stop.load(std::memory_order_relaxed)) {
         cv::Mat prev;

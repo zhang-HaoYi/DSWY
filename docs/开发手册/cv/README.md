@@ -344,6 +344,19 @@ backend.blend_frames(f1, f2, t);            // 帧混合
 | 验证方式 | 质量门 PASS；CPU 流方向核实——`cv::calcOpticalFlowFarneback(prev, curr)` 为前向约定（flow(x)≈curr(x+f(x))），取负正确（frame_interpolation.cpp:41-50） |
 | 维护约束 | 新增/修改 warp 类调用时，必须以「内容从哪帧的哪个坐标来」推一遍符号；任何静态验证手段均无法暴露此错误，只有运动内容可见（ADR 已登记） |
 
+**levels==4 泛化 + vis 空间中值**（R13）：R12 修符号后慢动作已好，快速移动仍有边缘碎片化——两机制：①levels=3 全分辨率有效搜索仅 ±64px（顶层 1/4 分辨率 ±16），快速位移撞上限；②遮挡带加宽时 vis 图逐像素跳变，blend 权重沿遮挡边界碎片切换。两条线收尾：
+
+| 项 | 说明 |
+|----|------|
+| levels==4 泛化 | `generate_interpolated_frames_dx12_impl` 数组/循环/拒绝阈值泛化到 4 层——顶层 1/8 分辨率 full-search ±16 ⇒ **全分辨率有效 ±128px**；单帧入口门控同步 ≤4；`make_pyramid_levels` 既有 clamp[1,4] 与小图降层保护（`k_flow_min_level_dim`=32）复用；批序列基准 12 段（levels==4 occlusion=false）+ occlusion ⑦½⑦¾ 共 14 段（全同步次数 levels==4 为 12/14） |
+| vis 空间稳定 | `flow_consistency_shader` 输出由两张 r32f 合并为**单张 rg32f**（x=vis_fwd/y=vis_bwd）；新增 ⑦¾ vis 中值批——复用 `flow_median` 着色器（rg32f 二维向量场语义泛化，x/y 分量独立 3×3 中值）对 vis 图做空间中值，消除遮挡边界逐像素权重碎片切换 |
+| blend 流转 | 遮挡 blend 读 ⑦¾ 中值后 vis（绑定 5→4，每 pass 4 view，reserve=4×帧数）；vis 状态闭环：⑦½ 写原始（槽位 160）→ ⑦¾ 读写（160→161）→ ⑨ blend 读 161 |
+| 槽位语义（R13 更新） | `make_vis_slot` 160=**visMap 原始**（⑦½ 一致性批写）/ 161=**visMap 中值**（⑦¾ vis 中值批写、遮挡 blend 读）；levels==4 + N=4 最坏并存键 38 < LRU 容量 64 |
+| demo 配置 | `test_cv_camera_interpolation.cpp` `k_pyramid_levels` 3→**4**（库默认 2 不动） |
+| 验证 | 质量门 PASS（批数 12/14 注释自洽、槽位 160/161 无碰撞、vis 状态闭环 ✓）；编译 0 error |
+
+> 注：R10/R11/R12 各节中「同步次数 10→11」「并存键 32<64」「两张 r32f 正反 vis」等表述为 R13 之前的状态，以本节为准（levels==3 时为 10/11 段、R13 起 levels==4 为 12/14 段；vis 自 R13 起为单张 rg32f 打包正反两分量）。
+
 **Push constant 约定**：GLSL uniform 一律命名 `push_constant_1_N`（全 int，N 与 HLSL cbuffer b0 字段顺序严格一致；float 参数以 uint32 位表示传入，着色器侧按位还原）。GL/DX12 共用同一套 `make_xxx_push_constants` 构造（与 AI 模块约定一致）——新增着色器参数时两份着色器文本与构造函数三处须同步。
 
 ## 编译与测试

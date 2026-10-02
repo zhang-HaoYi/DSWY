@@ -5,12 +5,16 @@
 // - 前后向光流一致性检测：对正向流每像素 p，取 f = flow_fwd[p]，目标点
 //   q = p + f（clamp 到整图边界后）对 flow_bwd 做手动双线性采样得 bwd_q，
 //   一致性误差 err = length(f + bwd_q)——理想光流下反向量相加为 0（f 遮挡/
-//   边界失配处 err 显著增大）；vis 按软坡度线性衰减写 vis_fwd_out[p]：
+//   边界失配处 err 显著增大）；vis 按软坡度线性衰减写 vis_map[p].x：
 //   err ≤ k_vis_err_low 全可靠（1.0）、≥ k_vis_err_high 全不可靠（0.0）、
 //   中间线性过渡
 // - 反向分支完全对称：f' = flow_bwd[p]，对 flow_fwd 在 p + f' 双线性采样，
-//   误差同式计算 vis，写 vis_bwd_out[p]（单 pass 一次 dispatch 同时产出正反
-//   两张可见性图，4 个绑定各司其职，无批内写读依赖）
+//   误差同式计算 vis 写 vis_map[p].y（单 pass 一次 dispatch 同时产出正反
+//   两通道可见性，3 个绑定各司其职，无批内写读依赖）
+// - 输出单张 rg32f（R13：原两张 r32f 合并，x=vis_fwd/y=vis_bwd——下游
+//   ⑦¾ vis 中值批复用 rg32f 算子 flow_median，需 RG 双通道打包；rg32f 的
+//   UAV load 依赖 TypedUAVLoadAdditionalFormats，调用方以同一 flag 门控
+//   occlusion_aware）
 // - 动机（R10）：blend 固定权重无视遮挡，运动边缘处前后向两张补偿图内容
 //   互斥（前向补偿图里被遮挡区域来自错误的源像素），混合后边缘沿运动方向
 //   拖成长条（"面条"）；可见性图供遮挡感知混合按可见性自适应权重。
@@ -30,11 +34,13 @@
 // binding 布局（image2D）：
 //   GLSL: [0] = flow_fwd    （rg32f，正向光流，可读不写）
 //         [1] = flow_bwd    （rg32f，反向光流，可读不写）
-//         [2] = vis_fwd_out （r32f，正向可见性图，writeonly）
-//         [3] = vis_bwd_out （r32f，反向可见性图，writeonly）
-//   HLSL: u0 = flow_fwd, u1 = flow_bwd, u2 = vis_fwd_out, u3 = vis_bwd_out
-//   （DX12 侧 flow_fwd/flow_bwd 为 R32G32_FLOAT UAV load，依赖可选特性
-//   TypedUAVLoadAdditionalFormats，与 median/refine/upsample 读 rg32f 同一约束）
+//         [2] = vis_map     （rg32f，可见性图 x=vis_fwd/y=vis_bwd，writeonly；
+//                             R13 由两张 r32f 合并为单张——下游 vis 中值批复用
+//                             rg32f 算子 flow_median 需 RG 双通道打包）
+//   HLSL: u0 = flow_fwd, u1 = flow_bwd, u2 = vis_map
+//   （DX12 侧 flow_fwd/flow_bwd 读与 vis_map 读写均为 R32G32_FLOAT UAV，
+//   依赖可选特性 TypedUAVLoadAdditionalFormats，与 median/refine/upsample
+//   读 rg32f 同一约束）
 //
 // push_constant / cbuffer 约束：
 //   GLSL: uniform 必须命名为 push_constant_1_N，N 与 HLSL cbuffer 字段顺序
@@ -56,8 +62,8 @@
 namespace CV::gpu::shaders {
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Flow Consistency（GLSL 430，R10 前后向流一致性可见性图）
-// binding: [0]=flow_fwd, [1]=flow_bwd, [2]=vis_fwd_out, [3]=vis_bwd_out
+// Flow Consistency（GLSL 430，R10 前后向流一致性可见性图，R13 输出合单张 rg32f）
+// binding: [0]=flow_fwd, [1]=flow_bwd, [2]=vis_map（x=vis_fwd/y=vis_bwd）
 // push_constants: [1_0]=width, [1_1]=height, [1_2]=tile_offset_x,
 //   [1_3]=tile_offset_y, [1_4]=tile_end_x, [1_5]=tile_end_y
 //   （6 个全 int，无 float 参数）
@@ -68,8 +74,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(rg32f, binding = 0) uniform readonly image2D flow_fwd;
 layout(rg32f, binding = 1) uniform readonly image2D flow_bwd;
-layout(r32f, binding = 2) uniform writeonly image2D vis_fwd_out;
-layout(r32f, binding = 3) uniform writeonly image2D vis_bwd_out;
+layout(rg32f, binding = 2) uniform writeonly image2D vis_map;
 
 uniform int push_constant_1_0;  // width
 uniform int push_constant_1_1;  // height
@@ -111,7 +116,6 @@ void main() {
     float err_fwd = length(f + bwd_q);
     float vis_fwd = clamp((k_vis_err_high - err_fwd) /
                           (k_vis_err_high - k_vis_err_low), 0.0, 1.0);
-    imageStore(vis_fwd_out, coord, vec4(vis_fwd, 0.0, 0.0, 1.0));
 
     // 反向分支（对称）：f' = flow_bwd[p]，对 flow_fwd 在 p + f' 双线性采样
     vec2 f_bwd = imageLoad(flow_bwd, coord).xy;
@@ -126,22 +130,22 @@ void main() {
     float err_bwd = length(f_bwd + fwd_q);
     float vis_bwd = clamp((k_vis_err_high - err_bwd) /
                           (k_vis_err_high - k_vis_err_low), 0.0, 1.0);
-    imageStore(vis_bwd_out, coord, vec4(vis_bwd, 0.0, 0.0, 1.0));
+    // 正反两通道一次写入（x=vis_fwd/y=vis_bwd）
+    imageStore(vis_map, coord, vec4(vis_fwd, vis_bwd, 0.0, 1.0));
 }
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Flow Consistency（DX12/HLSL，R10）
+// Flow Consistency（DX12/HLSL，R10，R13 输出合单张 rg32f）
 // 与 k_flow_consistency_glsl 语义一致
-// register: u0=flow_fwd, u1=flow_bwd, u2=vis_fwd_out, u3=vis_bwd_out
+// register: u0=flow_fwd, u1=flow_bwd, u2=vis_map（x=vis_fwd/y=vis_bwd）
 // cbuffer b0 (FlowConsistencyParams)：width, height, tile_offset_x,
 //   tile_offset_y, tile_end_x, tile_end_y（6 个 int，无 float）
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_flow_consistency_hlsl = R"(
 RWTexture2D<float2> flow_fwd : register(u0);
 RWTexture2D<float2> flow_bwd : register(u1);
-RWTexture2D<float> vis_fwd_out : register(u2);
-RWTexture2D<float> vis_bwd_out : register(u3);
+RWTexture2D<float2> vis_map : register(u2);
 
 cbuffer FlowConsistencyParams : register(b0) {
     int width;
@@ -177,8 +181,8 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     float2 b11 = flow_bwd[clamp(p0 + int2(1, 1), int2(0, 0), int2(width-1, height-1))];
     float2 bwd_q = lerp(lerp(b00, b10, frac_v.x), lerp(b01, b11, frac_v.x), frac_v.y);
     float err_fwd = length(f + bwd_q);
-    vis_fwd_out[coord] = clamp((k_vis_err_high - err_fwd) /
-                               (k_vis_err_high - k_vis_err_low), 0.0f, 1.0f);
+    float vis_fwd = clamp((k_vis_err_high - err_fwd) /
+                          (k_vis_err_high - k_vis_err_low), 0.0f, 1.0f);
 
     // 反向分支（对称）：f' = flow_bwd[p]，对 flow_fwd 在 p + f' 双线性采样
     float2 f_bwd = flow_bwd[coord];
@@ -191,8 +195,10 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     float2 f11 = flow_fwd[clamp(p0_bwd + int2(1, 1), int2(0, 0), int2(width-1, height-1))];
     float2 fwd_q = lerp(lerp(f00, f10, frac_bwd.x), lerp(f01, f11, frac_bwd.x), frac_bwd.y);
     float err_bwd = length(f_bwd + fwd_q);
-    vis_bwd_out[coord] = clamp((k_vis_err_high - err_bwd) /
-                               (k_vis_err_high - k_vis_err_low), 0.0f, 1.0f);
+    float vis_bwd = clamp((k_vis_err_high - err_bwd) /
+                          (k_vis_err_high - k_vis_err_low), 0.0f, 1.0f);
+    // 正反两通道一次写入（x=vis_fwd/y=vis_bwd）
+    vis_map[coord] = float2(vis_fwd, vis_bwd);
 }
 )";
 

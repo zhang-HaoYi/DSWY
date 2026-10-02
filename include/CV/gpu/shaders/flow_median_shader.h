@@ -1,14 +1,18 @@
-// flow_median_shader.h - 光流场中值滤波计算着色器（GLSL + HLSL，R8 新增）
+// flow_median_shader.h - rg32f 二维向量场 3×3 中值滤波计算着色器
+// （GLSL + HLSL，R8 新增；R13 泛化命名：本算子对任意 rg32f 场通用——
+// 光流场、R13 的可见性图（x=vis_fwd/y=vis_bwd）均适用，代码无「仅光流」
+// 硬编码语义，仅注释曾写死「光流」）
 //
 // 职责：
-// - 3×3 邻域中值滤波 rg32f 光流场（edge-preserving 去噪）：x/y 两分量各自
+// - 3×3 邻域中值滤波 rg32f 二维向量场（edge-preserving 去噪）：x/y 两分量各自
 //   独立取中值——将 9 个采样的 x 分量做 9 元素插入排序升序取中间元素
 //   （索引 4），y 分量同样独立排序取中值，两分量排序互不影响（与
 //   "对 9 个 vec2 按 x 排序取中、按 y 排序取中"语义一致，实现取分量独立
 //   排序这一最简清晰形式，注释见 median9）
 // - 动机（R8 实机反馈）：块匹配光流为整数量化 + 每像素独立 SAD，存在孤立
 //   噪点，经 warp 双线性采样放大后表现为边缘抖动；中值滤波保边去噪后
-//   的光流再进 warp（只对 L0 最终层做一次，中间层不做，省成本）
+//   的光流再进 warp（只对 L0 最终层做一次，中间层不做，省成本）。
+//   R13 起亦用于可见性图 visMap（⑦¾ 批）：消除遮挡边界逐像素 vis 跳变
 // - 邻域采样 clamp 到整图边界 [0, width-1] × [0, height-1]（与光流着色器
 //   采样 clamp 逻辑一致——注意是整图边界不是 tile 边界）
 // - 输出：中值后的 vec2 经 rg32f 存储（GLSL 写 vec4(median, 0, 1)，
@@ -18,8 +22,8 @@
 //   tile 窗口覆盖整图时与整图单次 dispatch 完全等价
 //
 // binding 布局（image2D）：
-//   GLSL: [0] = src_flow（rg32f，输入光流，可读不写）
-//         [1] = dst_flow（rg32f，输出光流，writeonly）
+//   GLSL: [0] = src_flow（rg32f，输入向量场，可读不写）
+//         [1] = dst_flow（rg32f，输出向量场，writeonly）
 //   HLSL: u0 = src_flow, u1 = dst_flow
 //   （DX12 侧 src_flow 为 R32G32_FLOAT UAV load，依赖可选特性
 //   TypedUAVLoadAdditionalFormats，与 refine/upsample 读 rg32f 同一约束）
@@ -30,7 +34,7 @@
 //     1_0=width, 1_1=height, 1_2=tile_offset_x, 1_3=tile_offset_y,
 //     1_4=tile_end_x, 1_5=tile_end_y
 //   HLSL cbuffer b0 (FlowMedianParams)：6 个 int 同序
-//   【约束】width/height 为流场整图尺寸（邻域采样 clamp 边界）；
+//   【约束】width/height 为向量场整图尺寸（邻域采样 clamp 边界）；
 //   【约束】tile_offset 为 tile 左上角全局坐标，tile_end 为右下开区间边界
 //           （tile_end 须与整图边界取 min；tile 宽高 ≤ 0 时调用方回退整图单 tile）
 //
@@ -44,7 +48,7 @@
 namespace CV::gpu::shaders {
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Flow Median（GLSL 430，R8 光流场 3×3 中值滤波）
+// Flow Median（GLSL 430，R8 rg32f 向量场 3×3 中值滤波）
 // binding: [0]=src_flow, [1]=dst_flow
 // push_constants: [1_0]=width, [1_1]=height, [1_2]=tile_offset_x,
 //   [1_3]=tile_offset_y, [1_4]=tile_end_x, [1_5]=tile_end_y

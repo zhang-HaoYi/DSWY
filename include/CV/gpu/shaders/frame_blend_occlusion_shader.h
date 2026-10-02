@@ -4,9 +4,9 @@
 // 职责：
 // - 两帧逐像素加权混合（R9 固定权重的遮挡感知扩展）：每输出像素一线程，
 //   权重不再固定 (1-t, t)，而是按可见性图自适应：
-//     vis1 = vis_fwd[coord]——coord 处像素的前向光流可靠度（前后向流一致性
-//         软值 0..1，由一致性着色器产出）
-//     vis2 = vis_bwd[coord]——同理为反向光流可靠度
+//     vis1 = vis_map[coord].x——coord 处像素的前向光流可靠度（前后向流一致性
+//         软值 0..1，由一致性着色器产出并经 3×3 中值滤波，R13 起单张 rg32f）
+//     vis2 = vis_map[coord].y——同理为反向光流可靠度
 //     w1 = (1-t)*vis1, w2 = t*vis2, sum = w1+w2；
 //     sum < 1e-4（双侧 vis 均趋 0，如双向遮挡）回退 w1=1-t, w2=t 再归一化
 //         ——数学上与 R9 固定权重混合完全一致（sum=1），保证最坏情况不劣于
@@ -18,11 +18,11 @@
 //   可见性权重将被遮挡侧权重压低，边缘主要取未遮挡侧内容
 // - vis 在 coord 直读（不做经 s1 = coord + flow*t 的间接采样）：warp 用的
 //   就是 coord 处的流，光流可靠度同样定义在 coord 处像素上——间接采样在
-//   运动边缘处与实际所用流错位 1~2px，门控与内容错配致碎片化（R10 实测
+//   运动边缘处与实际所用流错位 1~2px，门控与内容错配致碎片化（R10 修复轮
 //   修复；原双线性采样 helper 已删）
-// - 输入 vis 图为 r32_float（DX12 保证可 typed UAV load 的格式，读写两侧
-//   均无条件合法）；vis 采样无需 TypedUAVLoadAdditionalFormats（r32f 不在
-//   可选特性范围），但调用方与一致性批用同一 flag 门控
+// - 输入 vis_map 为单张 rg32f（R13：原两张 r32f 合并，x=vis_fwd/y=vis_bwd；
+//   rg32f 的 UAV load 依赖 TypedUAVLoadAdditionalFormats，调用方与一致性/
+//   vis 中值批用同一 flag 门控）
 // - 纯逐像素操作，无邻域采样，各图坐标一一对应（同 R9 frame_blend）
 // - tile 窗口切分：仅处理 [tile_offset, tile_end) 窗口内的输出像素，
 //   dispatch 维度为 tile 宽高；tile 窗口覆盖整图时与整图单次 dispatch
@@ -31,12 +31,12 @@
 // binding 布局（image2D）：
 //   GLSL: [0] = frame1    （rgba8，前向补偿帧 warp(prev,flow_fwd,t)，readonly）
 //         [1] = frame2    （rgba8，反向补偿帧 warp(curr,flow_bwd,1-t)，readonly）
-//         [2] = vis_fwd   （r32f，正向可见性图，readonly）
-//         [3] = vis_bwd   （r32f，反向可见性图，readonly）
-//         [4] = output_frame（rgba8，writeonly）
-//   HLSL: u0 = frame1, u1 = frame2, u2 = vis_fwd, u3 = vis_bwd, u4 = output_frame
-//   （R10 修复轮：光流场不再被本着色器读取（可靠度已由一致性着色器编码进
-//   vis 图），原 flow_fwd/flow_bwd 绑定移除）
+//         [2] = vis_map   （rg32f，可见性图 x=vis_fwd/y=vis_bwd，readonly；
+//                           R13 起为 ⑦¾ 中值滤波后的输出）
+//         [3] = output_frame（rgba8，writeonly）
+//   HLSL: u0 = frame1, u1 = frame2, u2 = vis_map, u3 = output_frame
+//   （R10 修复轮移除 flow_fwd/flow_bwd 绑定：光流场不再被本着色器读取，
+//   可靠度已由一致性着色器编码进 vis 图）
 //
 // push_constant / cbuffer 约束：
 //   GLSL: uniform 必须命名为 push_constant_1_N，N 与 HLSL cbuffer 字段顺序
@@ -62,8 +62,9 @@
 namespace CV::gpu::shaders {
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Frame Blend Occlusion（GLSL 430，R10 遮挡感知帧混合）
-// binding: [0]=frame1, [1]=frame2, [2]=vis_fwd, [3]=vis_bwd, [4]=output_frame
+// Frame Blend Occlusion（GLSL 430，R10 遮挡感知帧混合，R13 vis 合单张 rg32f）
+// binding: [0]=frame1, [1]=frame2, [2]=vis_map（x=vis_fwd/y=vis_bwd）,
+//          [3]=output_frame
 // push_constants: [1_0]=width, [1_1]=height, [1_2]=tile_offset_x,
 //   [1_3]=tile_offset_y, [1_4]=tile_end_x, [1_5]=tile_end_y,
 //   [1_6]=time_ratio（float 的 uint32 位表示）
@@ -74,9 +75,8 @@ layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(rgba8, binding = 0) uniform readonly image2D frame1;
 layout(rgba8, binding = 1) uniform readonly image2D frame2;
-layout(r32f, binding = 2) uniform readonly image2D vis_fwd;
-layout(r32f, binding = 3) uniform readonly image2D vis_bwd;
-layout(rgba8, binding = 4) uniform writeonly image2D output_frame;
+layout(rg32f, binding = 2) uniform readonly image2D vis_map;
+layout(rgba8, binding = 3) uniform writeonly image2D output_frame;
 
 uniform int push_constant_1_0;  // width
 uniform int push_constant_1_1;  // height
@@ -99,11 +99,12 @@ void main() {
     ivec2 coord = ivec2(tile_offset_x, tile_offset_y) + ivec2(gl_GlobalInvocationID.xy);
     if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
 
-    // 前向光流可靠度：coord 直读——warp 用的就是 coord 处的 flow_fwd，可靠度
-    // 同定义在 coord 处像素上（经源点间接采样会与实际所用流错位致碎片化）
-    float vis1 = imageLoad(vis_fwd, coord).r;
-    // 反向光流可靠度：同理 coord 直读
-    float vis2 = imageLoad(vis_bwd, coord).r;
+    // 前向光流可靠度：coord 直读 vis_map.x——warp 用的就是 coord 处的
+    // flow_fwd，可靠度同定义在 coord 处像素上（经源点间接采样会与实际所用
+    // 流错位致碎片化）；vis 已由 ⑦¾ 批 3×3 中值滤波（空间平滑去孤立翻转）
+    float vis1 = imageLoad(vis_map, coord).x;
+    // 反向光流可靠度：同理 coord 直读 vis_map.y
+    float vis2 = imageLoad(vis_map, coord).y;
 
     // 可见性自适应权重：被遮挡侧权重压低；双侧 vis 均趋 0（sum < 1e-4）回退
     // 固定权重 (1-t, t)，归一化后与 R9 固定权重混合数学一致
@@ -126,18 +127,18 @@ void main() {
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Frame Blend Occlusion（DX12/HLSL，R10）
+// Frame Blend Occlusion（DX12/HLSL，R10，R13 vis 合单张 rg32f）
 // 与 k_frame_blend_occlusion_glsl 语义一致
-// register: u0=frame1, u1=frame2, u2=vis_fwd, u3=vis_bwd, u4=output_frame
+// register: u0=frame1, u1=frame2, u2=vis_map（x=vis_fwd/y=vis_bwd）,
+//           u3=output_frame
 // cbuffer b0 (BlendOcclusionParams)：width, height, tile_offset_x,
 //   tile_offset_y, tile_end_x, tile_end_y（6 个 int）+ time_ratio（float）
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_frame_blend_occlusion_hlsl = R"(
 RWTexture2D<float4> frame1 : register(u0);
 RWTexture2D<float4> frame2 : register(u1);
-RWTexture2D<float> vis_fwd : register(u2);
-RWTexture2D<float> vis_bwd : register(u3);
-RWTexture2D<float4> output_frame : register(u4);
+RWTexture2D<float2> vis_map : register(u2);
+RWTexture2D<float4> output_frame : register(u3);
 
 cbuffer BlendOcclusionParams : register(b0) {
     int width;
@@ -154,11 +155,12 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     int2 coord = int2(tile_offset_x, tile_offset_y) + int2(DTid.xy);
     if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
 
-    // 前向光流可靠度：coord 直读——warp 用的就是 coord 处的 flow_fwd，可靠度
-    // 同定义在 coord 处像素上（经源点间接采样会与实际所用流错位致碎片化）
-    float vis1 = vis_fwd[coord];
-    // 反向光流可靠度：同理 coord 直读
-    float vis2 = vis_bwd[coord];
+    // 前向光流可靠度：coord 直读 vis_map.x——warp 用的就是 coord 处的
+    // flow_fwd，可靠度同定义在 coord 处像素上（经源点间接采样会与实际所用
+    // 流错位致碎片化）；vis 已由 ⑦¾ 批 3×3 中值滤波（空间平滑去孤立翻转）
+    float vis1 = vis_map[coord].x;
+    // 反向光流可靠度：同理 coord 直读 vis_map.y
+    float vis2 = vis_map[coord].y;
 
     // 可见性自适应权重：被遮挡侧权重压低；双侧 vis 均趋 0（sum < 1e-4）回退
     // 固定权重 (1-t, t)，归一化后与 R9 固定权重混合数学一致

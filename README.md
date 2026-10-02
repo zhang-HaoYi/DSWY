@@ -84,6 +84,7 @@
 - **R10 遮挡感知混合**：DX12 合并多帧插帧新增遮挡感知 blend——前后向流一致性检测产出 r32_float 可见性图（R10b 勘误：软坡度线性衰减替代二值硬阈值，消除边缘逐帧 0/1 跳变的果冻感；vis 在 coord 直读而非经 warp 目标点间接采样，避免边缘门控与内容错配的碎片化），blend 权重按 `(1−t)·vis / t·vis` 归一化加权，消除运动边缘拖尾伪影（面条）；`interpolation::config::occlusion_aware` 门控（默认 true，与设备 TypedUAVLoad 支持取与），关闭或设备不支持时行为与之前完全一致（零新增开销）
 - **R11 亚像素光流**：光流着色器（full-search/refine × GLSL/HLSL）在整数 argmin 后对 x/y 两轴独立 SAD 抛物线拟合（delta clamp ±0.5、邻域越界先 clamp 回搜索范围），输出分数流消除 warp 边缘 ±0.5px 错位及遮挡门控切换时的碎片化；`interpolation::config::flow_subpixel` 门控（默认 true），关闭时与 R10 行为完全一致
 - **R12 warp 符号方向修复（P0 根因级）**：光流为前向流、插帧 gather 重构采样点应为 `coord−ratio·flow`（减号），而公共 warp 原语为加号且调用点传正 ratio ⇒ warp 内容沿运动反向偏移（面条/碎片化的真正根因，R8~R11 各轮属症状缓解；静态区域不受影响故长期未被发现）——全部插帧调用点改传负 ratio（GPU 7 处 + CPU 2 处，公共原语语义不动），DX12 单帧 API 经转发自动修复
+- **R13 levels==4 + vis 空间中值**：合并插帧泛化 levels==4（顶层 1/8 分辨率 full-search ⇒ 全分辨率有效 ±128px，快速位移不再撞 ±64px 上限）；vis 图改单张 rg32f 并新增 ⑦¾ 空间中值批（复用 flow_median 算子），消除遮挡边界逐像素权重碎片切换；demo 配置改 4 层
 
 详细文档见 [docs/开发手册/cv/README.md](docs/开发手册/cv/README.md)。
 
