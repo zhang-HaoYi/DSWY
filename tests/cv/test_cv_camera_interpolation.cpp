@@ -1,8 +1,13 @@
 // test_cv_camera_interpolation.cpp
-// 实时相机插帧 demo（R6 异步显示流水线 + R7 多中间帧轮流显示）：RgbCamera 采集
-// + 后台工作线程插帧 + 主线程 HighGUI 显示。主循环不再被插帧耗时阻塞——原始帧
-// 窗口恢复实时刷新；插帧窗口逐张轮流显示每次产出的 factor-1 张中间帧（每张至
-// 少显示一帧，不再只显示最后一张）
+// 实时相机插帧 demo（R6 异步显示流水线 + R7 多中间帧轮流显示 + R9 帧队列恢复
+// 相邻帧对）：RgbCamera 采集 + 后台工作线程插帧 + 主线程 HighGUI 显示。主循环
+// 不再被插帧耗时阻塞——原始帧窗口恢复实时刷新；插帧窗口逐张轮流显示每次产出
+// 的 factor-1 张中间帧（每张至少显示一帧，不再只显示最后一张）。
+// R9：投递语义由"覆盖式最新帧对"改回 FIFO 帧队列取头部相邻对——此前处理完
+// 一对回来时 prev 与 curr 已隔 2-3 个相机帧（~87-120ms 位移），超出光流
+// ±16px 搜索范围（按相邻帧 33ms 位移设计）3 倍以上，导致光流错误、边缘
+// 抖动/撕裂，且 time_ratio 时间语义错乱；恢复相邻帧对后光流输入位移回到
+// 设计假设内，time_ratio 时间轴恢复真实
 // 交互式 GUI 程序，主要用于手动运行观察插帧效果（无摄像头时打印提示后退出，不算失败）
 #include "CV/camera/rgb_camera.h"
 #include "CV/gpu/gpu.h"
@@ -34,54 +39,72 @@ constexpr int k_pyramid_levels = 3;
 constexpr const char* k_window_raw = "原始帧";     // 窗口1：显示最新原始帧
 constexpr const char* k_window_interp = "插帧 3x"; // 窗口2：显示最近完成的插帧结果
 
+// 共享帧队列上限（帧数）：主循环 push 前超限丢最旧（积压跳帧的兜底）；
+// 工作线程取对前也清到剩最新 2 帧（1 对），只消费时间上最新的相邻对
+constexpr size_t k_max_queue_frames = 8;
+
 // ===== 异步插帧流水线的线程共享状态（demo 内自管生命周期） =====
 // 线程安全要点：
 // - cv::Mat 跨线程：cv::Mat 拷贝仅复制头并原子增减引用计数，跨线程传递 Mat
-//   句柄本身安全；前提是无人并发写同一像素缓冲——本 demo 中相机采集线程写
-//   自身缓存、主线程只读展示、工作线程只读输入帧且输出写独立 Mat，满足前提
-// - 帧对投递/取走与结果发布/读取均在 mutex 临界区内；序号与停止标志用原子
-//   变量免锁读取（生产端先写数据后递增序号，消费端见序号变化时数据必就绪）
+//   句柄本身安全；前提是无人并发写同一像素缓冲——本 demo 中相机采集线程每采
+//   到一帧就 swap 进一块新分配的缓冲（旧帧缓冲不会再被采集线程写入），主线程
+//   只读展示、工作线程只读输入帧且输出写独立 Mat，队列中共享的旧帧缓冲满足
+//   前提
+// - 帧入队/取对与结果发布/读取均在 mutex 临界区内；停止标志与各计数用原子
+//   变量免锁读取（帧入队与计数递增同在锁内，队列大小与计数严格一致）
 struct interp_pipeline_state {
     std::mutex mtx;
     std::condition_variable cv;
-    // 待处理帧对（主线程生产，工作线程消费；覆盖式投递——处理不完自动丢旧对，
-    // 只处理最新一对，不排队）
-    cv::Mat pending_prev;
-    cv::Mat pending_curr;
+    // 待处理帧队列（主线程生产，工作线程消费；R9：FIFO 帧队列——队列中相邻
+    // 两帧即相机时间上相邻的帧，工作线程每次取头部一对消费。光流输入恢复
+    // 相邻帧 ~33ms 位移，与 ±16px 搜索范围的设计假设匹配；time_ratio 时间轴
+    // 恢复真实。上限 8 帧：push 前丢最旧，处理不过来（插帧 ~11.5 对/s 远低于
+    // 30 帧/s 采集）时自动跳帧，显示永远偏新）
+    std::deque<cv::Mat> frame_queue;
     // 最新完成的插帧结果队列（工作线程生产，主线程消费显示；R7：一次插帧
     // 产出 factor-1 张中间帧，逐张入队——主循环每见一个新结果取走一张轮流
     // 刷新显示，每张中间帧至少显示一次，不再只显示最后一张）
     std::deque<cv::Mat> latest_results;
-    // 原子序号/标志（无锁读取）
-    std::atomic<unsigned long long> pair_seq{0};   // 已投递帧对序号（新帧信号）
-    std::atomic<unsigned long long> done_seq{0};   // 已发布中间帧计数（新结果信号）
-    std::atomic<unsigned long long> pairs_done{0}; // 已完成帧对计数（完成率统计）
-    std::atomic<bool> stop{false};                 // 收尾停止标志
+    // 原子计数/标志（无锁读取）
+    std::atomic<unsigned long long> done_seq{0};        // 已发布中间帧计数（新结果信号）
+    std::atomic<unsigned long long> pairs_done{0};      // 已完成帧对计数（完成率统计）
+    std::atomic<unsigned long long> frames_skipped{0};  // 积压跳帧计数（处理不过来丢帧）
+    std::atomic<bool> stop{false};                      // 收尾停止标志
 };
 
-// 工作线程主函数：等新帧信号 → 取最新一对 prev/curr → 插帧 → 存最新结果。
-// 注意 cv::imshow 必须主线程调用（HighGUI 限制），工作线程只做插帧不碰任何
-// GUI；插帧在锁外执行（耗时操作不阻塞主线程投递与显示）
+// 工作线程主函数：等队列凑齐一对相邻帧 → 积压超限先跳帧 → 取头部相邻对 →
+// 插帧 → 存最新结果。注意 cv::imshow 必须主线程调用（HighGUI 限制），工作线程
+// 只做插帧不碰任何 GUI；取对在锁内（纯队列操作），插帧在锁外执行（耗时操作
+// 不阻塞主线程投递与显示）
 void interpolation_worker(interp_pipeline_state& state) {
     CV::interpolation::config interp_config;
     interp_config.pyramid_levels = k_pyramid_levels; // 3 层金字塔见常量旁注释
-    unsigned long long consumed_seq = 0;             // 已取走的帧对序号
 
     while (!state.stop.load(std::memory_order_relaxed)) {
         cv::Mat prev;
         cv::Mat curr;
         {
             std::unique_lock<std::mutex> lock(state.mtx);
-            // 等新帧对或停止信号（条件变量阻塞等待，不忙轮询空转）
+            // 等队列凑齐一对相邻帧或停止信号（<2 帧时条件变量阻塞，不忙轮询空转）
             state.cv.wait(lock, [&] {
-                return state.stop.load() ||
-                       state.pair_seq.load(std::memory_order_acquire) != consumed_seq;
+                return state.stop.load() || state.frame_queue.size() >= 2;
             });
             if (state.stop.load()) break;
-            // 取走最新一对（旧对已被覆盖 = 处理不完丢帧）
-            prev = state.pending_prev;
-            curr = state.pending_curr;
-            consumed_seq = state.pair_seq.load(std::memory_order_acquire);
+            // 积压跳帧（取对前做）：处理速度落后于采集时，清到剩最新 2 帧
+            // （1 对）——只处理时间上最新的一对，避免逐对磨最旧帧把显示延迟
+            // 越磨越大，显示永远偏新。生产端 push 前丢最旧已兜底（队列常态
+            // ≤8 帧），此处兜底清掉中间积压、保留最新一对
+            while (state.frame_queue.size() > 2) {
+                state.frame_queue.pop_front();
+                state.frames_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
+            // 取头部相邻对并消费掉（队首两帧时间上严格相邻：prev 与 curr 间隔
+            // ~33ms 位移，回到光流 ±16px 搜索范围的设计假设内；time_ratio 的
+            // 时间轴同步恢复真实——中间帧位置对应真实的帧间隔比例）
+            prev = state.frame_queue.front();
+            state.frame_queue.pop_front();
+            curr = state.frame_queue.front();
+            state.frame_queue.pop_front();
         }
 
         // 插帧：得到 factor-1 张中间帧（GPU 失败自动 CPU 回退）
@@ -147,10 +170,9 @@ int main(int argc, char** argv) {
     interp_pipeline_state pipeline;
     std::thread worker(interpolation_worker, std::ref(pipeline));
 
-    // 6. 主循环（不再被插帧耗时阻塞）：取最新帧 → 投递插帧 → 双窗口显示。
+    // 6. 主循环（不再被插帧耗时阻塞）：取最新帧 → 新帧入队 → 双窗口显示。
     // cv::imshow/waitKey 必须主线程调用（HighGUI 限制），工作线程不碰 GUI
-    cv::Mat prev;  // 上一帧（滚动维护，投递插帧用）
-    cv::Mat curr;  // 当前帧
+    cv::Mat curr;                   // 当前帧（滚动维护：显示 + 新帧入队）
     cv::Mat display_interp;         // 最近完成的插帧结果快照（主线程侧句柄）
     unsigned long long done_seen = 0; // 主线程已展示的结果序号
     long long display_frames = 0;   // 采集显示帧计数（主循环）
@@ -163,20 +185,27 @@ int main(int argc, char** argv) {
             continue;
         }
         if (curr.empty()) {
-            curr = frame; // 首帧仅入缓存，凑齐 prev/curr 后才开始投递插帧
+            curr = frame; // 首帧仅入缓存，凑齐相邻帧后才开始入队插帧
         } else if (frame.data != curr.data) {
             // 新帧判定：相机采集线程未更新缓存时，get_color_image 返回的 frame
-            // 与 curr 共享同一缓冲（data 指针相同），此时不滚动帧对也不投递
-            prev = curr;
+            // 与 curr 共享同一缓冲（data 指针相同），此时不滚动也不入队
+            const bool size_matched = (curr.size() == frame.size());
             curr = frame;
-            // 投递最新帧对（覆盖式：工作线程处理不完自动丢旧对，只插最新一对）
-            if (!prev.empty() && prev.size() == curr.size()) {
+            // 新帧入共享帧队列（R9：FIFO——队列中相邻两帧即相机时间上相邻的
+            // 帧，工作线程取头部一对插帧）。上限 8 帧：push 前丢最旧——插帧
+            // 处理不过来（~11.5 对/s < 30 帧/s 采集）时自动跳帧，被丢帧计入
+            // frames_skipped，显示永远偏新。相机采集线程每帧换新缓冲，入队
+            // 旧帧缓冲不会再被写入，跨线程共享安全。分辨率突变的帧不入队，
+            // 避免工作线程拿到尺寸不等的帧对
+            if (size_matched) {
                 {
                     std::lock_guard<std::mutex> lock(pipeline.mtx);
-                    pipeline.pending_prev = prev;
-                    pipeline.pending_curr = curr;
+                    while (pipeline.frame_queue.size() >= k_max_queue_frames) {
+                        pipeline.frame_queue.pop_front();
+                        pipeline.frames_skipped.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    pipeline.frame_queue.push_back(curr);
                 }
-                pipeline.pair_seq.fetch_add(1, std::memory_order_release);
                 pipeline.cv.notify_one();
             }
         }
@@ -217,14 +246,17 @@ int main(int argc, char** argv) {
 
     // 8. 统计：采集显示帧率（主循环）+ 插帧完成帧率（工作线程帧对完成速率，
     // 完成一对即产出 factor-1 张中间帧，显示帧数 = pairs_done × (factor-1)）
+    // + 积压跳帧数（处理不过来被丢弃的帧：处理速度跟不上采集速度的程度）
     const double elapsed_sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_start).count();
     if (elapsed_sec > 0.0) {
         const unsigned long long pairs_total = pipeline.pairs_done.load();
         const unsigned long long frames_total = pipeline.done_seq.load();
-        print(MES::_inf, "<CV_CAM_INTERP> 采集显示 {} 帧（{:.1f} FPS），完成插帧 {} 对（{:.1f} FPS，产出 {} 张中间帧）",
+        const unsigned long long skipped_total = pipeline.frames_skipped.load();
+        print(MES::_inf, "<CV_CAM_INTERP> 采集显示 {} 帧（{:.1f} FPS），完成插帧 {} 对（{:.1f} FPS，产出 {} 张中间帧），积压跳帧 {} 帧",
               display_frames, static_cast<double>(display_frames) / elapsed_sec,
-              pairs_total, static_cast<double>(pairs_total) / elapsed_sec, frames_total);
+              pairs_total, static_cast<double>(pairs_total) / elapsed_sec, frames_total,
+              skipped_total);
     }
     thread::get_pool().shut_down();
     return 0;

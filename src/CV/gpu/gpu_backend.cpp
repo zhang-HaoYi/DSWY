@@ -39,7 +39,7 @@
 namespace CV {
 namespace gpu {
 
-// ========== 纹理/staging 缓存（R3：LRU 8） ==========
+// ========== 纹理/staging 缓存（R3：LRU；R9：容量 64 + 中间纹理独立槽位段） ==========
 // 位置说明：定义在 CV::gpu 命名空间（对应 gpu_backend_decl.h 的前置声明，
 // 二者必须为同一类型），而非匿名命名空间——否则访问器经头文件声明返回的
 // 是另一个不完整类型，传引用给匿名命名空间内的 impl 时类型不匹配
@@ -85,26 +85,41 @@ private:
     std::unordered_map<Key, typename std::list<std::pair<Key, Value>>::iterator> m_map;
 };
 
-// 缓存键：w(20位) | h(20位) | 格式(8位) | 槽位(4位) 编码进 64 位。
+// 缓存键：w(20位) | h(20位) | 格式(8位) | 槽位(8位) 编码进 64 位。
 // 槽位区分同一次调用内并存的资源（如光流 prev/curr 两张输入、warp 的
 // flow/flow_back 两张输入），防止同尺寸同格式的多张纹理被复用为同一对象；
-// 跨调用/跨算子同槽位复用安全（输出已读回、输入重新上传覆盖）
+// 跨调用/跨算子同槽位复用安全（输出已读回、输入重新上传覆盖）。
+// R9：槽位由 4 位扩为 8 位（0..255）——插帧中间纹理入缓存需要独立编码段
+// （64 起逐层段、128 起逐中间帧段，见 make_layer_slot/make_frame_slot），
+// 通用槽位段（0..15）编码不变
 inline uint64_t make_tex_cache_key(int width, int height, rhi::texture_format format,
                                    uint32_t slot) {
     return (static_cast<uint64_t>(static_cast<uint32_t>(width) & 0xFFFFF) << 40) |
            (static_cast<uint64_t>(static_cast<uint32_t>(height) & 0xFFFFF) << 20) |
-           (static_cast<uint64_t>(static_cast<uint32_t>(format) & 0xFF) << 4) |
-           static_cast<uint64_t>(slot & 0xF);
+           (static_cast<uint64_t>(static_cast<uint32_t>(format) & 0xFF) << 8) |
+           static_cast<uint64_t>(slot & 0xFF);
 }
+
+// LRU 容量（R9：8 → 32 → 64）：插帧合并中间纹理入缓存后，单次调用最大并存键数
+// ~30（levels==3、N=4、apply_median=true 最坏情况，见 make_layer_slot/
+// make_frame_slot 处对照表）。32 时余量仅 2，而缓存为全库共享——与其他算子
+// （放大/CAS 等）混用时其残留键会挤占余量，可能把插帧在用对象驱逐出去；调用
+// 中途触发 LRU 驱逐，被驱逐对象立即析构而后续批仍持有引用即悬垂（get_or_create
+// 驱逐语义见 lru_cache）。64 = 插帧最大并存 30 键 + 其他算子残留余量；显存代价
+// 可控：64 张 640×480 RGBA8 纹理上限约 100-150MB，可接受
+constexpr size_t k_tex_cache_capacity = 64;
 
 struct gpu_texture_cache {
     // GL 侧：RHI 纹理缓存（槽位 = 绑定点，0/1 为通用输入/输出；光流金字塔
-    // refine 层另用 2 = initial_flow 输入、3 = refine 流输出）
-    lru_cache<uint64_t, std::unique_ptr<rhi::texture>> gl_textures{8};
+    // refine 层另用 2 = initial_flow 输入、3 = refine 流输出；R9 起插帧中间
+    // 纹理另用 64+/128+ 独立编码段，见 make_layer_slot/make_frame_slot）
+    lru_cache<uint64_t, std::unique_ptr<rhi::texture>> gl_textures{k_tex_cache_capacity};
 #ifdef _WIN32
     // DX12 侧：staging 纹理缓存（槽位 = 绑定点<<1 | 读回位；读回位区分同
-    // 绑定点的 upload/readback 两种 staging，见 acquire_dx12_staging）
-    lru_cache<uint64_t, std::unique_ptr<rhi::directx12::dx12_texture_staging>> dx12_stagings{8};
+    // 绑定点的 upload/readback 两种 staging，见 acquire_dx12_staging；R9 起
+    // 插帧中间纹理另用 64+/128+ 独立编码段）
+    lru_cache<uint64_t, std::unique_ptr<rhi::directx12::dx12_texture_staging>>
+        dx12_stagings{k_tex_cache_capacity};
 #endif
 
     // shutdown 时统一清空（持有对象在 device 释放前析构）
@@ -146,6 +161,36 @@ cv::Mat convert_back_from_rgba(const cv::Mat& output, int original_channels) {
     return output;
 }
 
+// ========== R9 中间纹理缓存槽位编码（GL/DX12 共用，对照表） ==========
+// 通用槽位段（既有，互不重叠）：DX12 slot = 绑定点<<1|读回位（0..7）；GL slot =
+// 绑定点（0..3）。R9 起插帧中间纹理入缓存，从两个独立编码段取槽位：
+//
+// 【逐层段】slot = 64 + level*16 + direction*8 + kind*2 + readback
+//   level 0..3（金字塔层索引）、direction 0=正向/1=反向、readback 恒 0（全 upload 型），
+//   kind：0=层帧输入(rgba8)、1=层流输出(rg32f)、2=refine 初值(rg32f)、3=median 输出(rg32f)
+//   实际占用：kind0 仅 level 1..2（L0 帧即 prev/curr，走通用段槽位 0/2）、
+//   kind1 level 0..2、kind2 level 0..levels-2、kind3 仅 level 0（整图，median 仅 L0 做）
+// 【逐中间帧段】slot = 128 + index*8 + kind*4 + direction
+//   index 0..3（中间帧索引，N = factor-1）、
+//   kind：0=warp 输出(rgba8 upload)、1=blend 输出(rgba8 readback 型)；
+//   direction：0=warp prev(正向)/1=warp curr(反向)，blend 无方向恒 0
+//   （warp/blend 输出整图尺寸、w/h 参与键天然区分于逐层段各层尺寸）
+//
+// 最大并存键数验证（levels==3、N=4、apply_median=true 最坏组合）：
+//   prev/curr 2（通用段）+ 层帧 4 + 层流 6 + 初值 4 + median 2 + warp 8 + blend 4
+//   = 30 < LRU 容量 64 ✓（levels==2 → 24；levels==1 → 18；apply_median=false 再 -2；
+//   N=1 → 21；各槽位值域 64..126 / 128..157 与通用段 0..15 互不重叠，不冲突）
+// N > 4（factor > 5，公开 API 未设上限）：index 超出逐帧段编码范围，且总键数
+//   将超容量 → 逐帧输出退回局部持有（R7 行为），逐层纹理仍入缓存（数量与 N 无关）
+inline uint32_t make_layer_slot(uint32_t level, uint32_t direction, uint32_t kind) {
+    return 64u + level * 16u + direction * 8u + kind * 2u;
+}
+inline uint32_t make_frame_slot(uint32_t index, uint32_t kind, uint32_t direction) {
+    return 128u + index * 8u + kind * 4u + direction;
+}
+// 逐帧输出入缓存的中帧数上限（index 0..3 对应槽位 128..157；N 超限走局部持有）
+constexpr size_t k_max_cached_middle_frames = 4;
+
 // 取 GL 缓存纹理（RHI 纹理路径）：命中复用，未命中经 device 创建
 // storage 用途纹理；返回引用供 bind_storage_image 取 unique_ptr 地址
 std::unique_ptr<rhi::texture>& acquire_gl_texture(gpu_texture_cache& cache,
@@ -162,14 +207,13 @@ std::unique_ptr<rhi::texture>& acquire_gl_texture(gpu_texture_cache& cache,
 }
 
 #ifdef _WIN32
-// 取 DX12 缓存 staging（槽位 = 绑定点<<1 | 读回位），命中复用未命中新建；
-// 复用前提：upload staging 上次使用后已归位 COMMON（见 record_retire_upload）。
-// 返回对象引用（缓存持有 unique_ptr，生命周期覆盖调用栈），调用侧 auto& 直接
-// 推导为 dx12_texture_staging&，upload/record/readback 无需再解一层
-rhi::directx12::dx12_texture_staging& acquire_dx12_staging(
+// 取 DX12 缓存 staging（显式槽位版，R9 中间纹理编码段入口）：命中复用未命中
+// 新建；复用前提：upload staging 上次使用后已归位 COMMON（见 record_retire_upload），
+// readback 型则要求上次 record_download 闭环归位 COMMON。返回对象引用（缓存持有
+// unique_ptr，生命周期覆盖调用栈）
+rhi::directx12::dx12_texture_staging& acquire_dx12_staging_slot(
     gpu_texture_cache& cache, ID3D12Device* d3d12_device,
-    int width, int height, rhi::texture_format format, uint32_t binding, bool readback) {
-    const uint32_t slot = (binding << 1) | (readback ? 1u : 0u);
+    int width, int height, rhi::texture_format format, uint32_t slot, bool readback) {
     const uint64_t key = make_tex_cache_key(width, height, format, slot);
     return *cache.dx12_stagings.get_or_create(key, [&]() {
         rhi::directx12::texture_staging_desc desc;
@@ -180,6 +224,15 @@ rhi::directx12::dx12_texture_staging& acquire_dx12_staging(
                                      : rhi::directx12::texture_staging_type::upload;
         return std::make_unique<rhi::directx12::dx12_texture_staging>(d3d12_device, desc);
     });
+}
+
+// 取 DX12 缓存 staging（通用段入口，槽位 = 绑定点<<1 | 读回位），转发显式槽位版。
+// 调用侧 auto& 直接推导为 dx12_texture_staging&，upload/record/readback 无需再解一层
+rhi::directx12::dx12_texture_staging& acquire_dx12_staging(
+    gpu_texture_cache& cache, ID3D12Device* d3d12_device,
+    int width, int height, rhi::texture_format format, uint32_t binding, bool readback) {
+    return acquire_dx12_staging_slot(cache, d3d12_device, width, height, format,
+                                     (binding << 1) | (readback ? 1u : 0u), readback);
 }
 #endif
 
@@ -314,6 +367,22 @@ inline std::vector<uint32_t> make_flow_upsample_push_constants(
         static_cast<uint32_t>(src_height),
         static_cast<uint32_t>(dst_width),
         static_cast<uint32_t>(dst_height),
+        static_cast<uint32_t>(tile_offset_x),
+        static_cast<uint32_t>(tile_offset_y),
+        static_cast<uint32_t>(tile_end_x),
+        static_cast<uint32_t>(tile_end_y)
+    };
+}
+
+// FlowMedianParams（cbuffer b0，R8）共 6 个 int：流场尺寸 + 4 个 tile 参数
+// （无 float 参数），顺序与 flow_median_shader.h 的 HLSL cbuffer 声明及
+// GLSL push_constant_1_0..1_5 严格一致（GL/DX12 共用）
+inline std::vector<uint32_t> make_flow_median_push_constants(
+    int width, int height,
+    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y) {
+    return {
+        static_cast<uint32_t>(width),
+        static_cast<uint32_t>(height),
         static_cast<uint32_t>(tile_offset_x),
         static_cast<uint32_t>(tile_offset_y),
         static_cast<uint32_t>(tile_end_x),
@@ -817,20 +886,25 @@ cv::Mat blend_frames_opengl_impl(rhi::device* device,
 // ========== 批处理帧插值（R3/T3，GL 专用） ==========
 
 // 两级扭曲 + 混合的批处理实现：
-//   ① 两次光流仍各自同步读回（flow/flow_back 是后续 warp 的 CPU 输入）
-//   ② warp1 + warp2 录入批次（begin_batch → dispatch 仅录制 → end_batch_submit
-//      批尾一次同步）：两者读不同输入、写不同输出，批内无 image 写读依赖，
-//      2 次 submit_and_wait 合并为 1 次
-//   ③ blend 独立同步执行——批内 image 写读依赖（warp 输出→blend 输入）无屏障
+//   ① 两次光流仍各自同步读回（flow/flow_back 是后续 median 的 CPU 上传输入）
+//   ② median1 + median2 录入批次（R8 新增，begin_batch → dispatch 仅录制 →
+//      end_batch_submit 批尾一次同步）：正反光流各自 3×3 中值滤波，两者读
+//      不同输入、写不同输出，批内无 image 写读依赖；warp 输入改为滤波后流
+//   ③ warp1 + warp2 录入批次（批尾一次同步）：两者读不同输入、写不同输出，
+//      批内无 image 写读依赖
+//   ④ blend 独立同步执行——批内 image 写读依赖（warp 输出→blend 输入）无屏障
 //      保障（rhi 批内 UAV barrier 仅覆盖 storage buffer，GL 描述符 image 绑定
-//      不进 dirty 集合），故 blend 不与 warp 同批，待 warp 批尾同步后执行
+//      不进 dirty 集合），故 blend 不与 warp 同批，待 warp 批尾同步后执行；
+//      同理 median 输出→warp 输入亦为跨批写读依赖，median 独立成批
 // 批内纹理由本函数局部持有至返回（批模式 dispatch 延迟到批尾执行绑定，纹理
-// 对象须存活覆盖批执行；不走纹理缓存——批内 flow/flow_back、out1/out2、
-// blend_out 需同时存活，缓存槽位键会把同槽位纹理复用为同一对象）
+// 对象须存活覆盖批执行；不走纹理缓存——批内 flow/flow_back、flow_median/
+// flow_back_median、out1/out2、blend_out 需同时存活，缓存槽位键会把同槽位
+// 纹理复用为同一对象）
 cv::Mat generate_interpolated_frame_opengl_impl(
     rhi::device* device,
     rhi::compute_shader_dispatcher* flow_dispatcher,
     rhi::compute_shader_dispatcher* flow_refine_dispatcher,
+    rhi::compute_shader_dispatcher* flow_median_dispatcher,
     rhi::compute_shader_dispatcher* warp_dispatcher,
     rhi::compute_shader_dispatcher* blend_dispatcher,
     gpu_texture_cache& cache,
@@ -863,20 +937,43 @@ cv::Mat generate_interpolated_frame_opengl_impl(
     cv::Mat prev_rgba = convert_to_rgba(prev);
     cv::Mat curr_rgba = convert_to_rgba(curr);
 
-    // 批内纹理：局部持有，生命期覆盖批尾执行
-    auto make_tex = [&](rhi::texture_format fmt) {
-        rhi::extents3d extents{static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
-        return device->create_texture(rhi::texture_type::texture_2d, fmt, extents,
-                                      1, 1, rhi::texture_usage::storage);
-    };
-    auto prev_tex = make_tex(rhi::texture_format::r8g8b8a8_unorm);
-    auto curr_tex = make_tex(rhi::texture_format::r8g8b8a8_unorm);
-    auto flow_tex = make_tex(rhi::texture_format::r32g32_float);
-    auto flow_back_tex = make_tex(rhi::texture_format::r32g32_float);
-    auto out1_tex = make_tex(rhi::texture_format::r8g8b8a8_unorm);
-    auto out2_tex = make_tex(rhi::texture_format::r8g8b8a8_unorm);
-    auto blend_out_tex = make_tex(rhi::texture_format::r8g8b8a8_unorm);
+    // 批内纹理（R9 起走纹理缓存，槽位见 make_layer_slot/make_frame_slot 对照表；
+    // GL 纹理无状态闭环问题，命中后 upload_data 覆盖旧内容即可复用；缓存持有
+    // 生命周期覆盖批尾执行，跨调用复用省去每帧重建）：
+    //   prev/curr_tex：kind0 层帧输入（L0 即整图，dir0/dir1）
+    //   flow/flow_back_tex：kind1 流输出（median 输入），dir0/dir1
+    //   flow_median/back_median_tex：kind3 median 输出（warp 输入，R8），dir0/dir1
+    //   out1/out2_tex：warp 输出（i=0 dir0/dir1）；blend_out_tex：blend 输出（i=0）
+    auto& prev_tex = acquire_gl_texture(cache, device, width, height,
+                                        rhi::texture_format::r8g8b8a8_unorm,
+                                        make_layer_slot(0, 0, 0));
+    auto& curr_tex = acquire_gl_texture(cache, device, width, height,
+                                        rhi::texture_format::r8g8b8a8_unorm,
+                                        make_layer_slot(0, 1, 0));
+    auto& flow_tex = acquire_gl_texture(cache, device, width, height,
+                                        rhi::texture_format::r32g32_float,
+                                        make_layer_slot(0, 0, 1));
+    auto& flow_back_tex = acquire_gl_texture(cache, device, width, height,
+                                             rhi::texture_format::r32g32_float,
+                                             make_layer_slot(0, 1, 1));
+    // R8：median 输出纹理（warp 输入），flow/flow_back 改为 median 输入
+    auto& flow_median_tex = acquire_gl_texture(cache, device, width, height,
+                                               rhi::texture_format::r32g32_float,
+                                               make_layer_slot(0, 0, 3));
+    auto& flow_back_median_tex = acquire_gl_texture(cache, device, width, height,
+                                                    rhi::texture_format::r32g32_float,
+                                                    make_layer_slot(0, 1, 3));
+    auto& out1_tex = acquire_gl_texture(cache, device, width, height,
+                                        rhi::texture_format::r8g8b8a8_unorm,
+                                        make_frame_slot(0, 0, 0));
+    auto& out2_tex = acquire_gl_texture(cache, device, width, height,
+                                        rhi::texture_format::r8g8b8a8_unorm,
+                                        make_frame_slot(0, 0, 1));
+    auto& blend_out_tex = acquire_gl_texture(cache, device, width, height,
+                                             rhi::texture_format::r8g8b8a8_unorm,
+                                             make_frame_slot(0, 1, 0));
     if (!prev_tex || !curr_tex || !flow_tex || !flow_back_tex ||
+        !flow_median_tex || !flow_back_median_tex ||
         !out1_tex || !out2_tex || !blend_out_tex) {
         print(MES::_err, "<CV_GPU> 批处理纹理创建失败");
         return cv::Mat();
@@ -891,7 +988,77 @@ cv::Mat generate_interpolated_frame_opengl_impl(
     const tile_grid grid = make_tile_grid(
         width, height, make_max_tile_dim(device, 16, max_texture_dim));
 
-    // ② warp1 + warp2 批处理
+    // ② median 批处理（R8）：正反光流各自 3×3 中值滤波（edge-preserving，
+    // 抑制块匹配整数量化 + 逐像素独立 SAD 的孤立噪点 → 实机边缘抖动根因），
+    // 滤波后的流再进 warp。批内两 dispatch 读/写各不相同的纹理（无批内写读
+    // 依赖），输入 flow/flow_back 为录制期 upload（命令流保序先于 dispatch）；
+    // 与 warp 分批原因同 blend：warp 读 median 输出为跨批 image 写读依赖，
+    // 批间 end_batch_submit 同步保障
+    flow_median_dispatcher->begin_batch();
+    bool median_ok = true;
+    std::string median_error;
+
+    try {
+        std::vector<rhi::descriptor_binding> median_bindings = {
+            {0, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+        for (int pass = 0; pass < 2 && median_ok; ++pass) {
+            // 每 pass 独立 create_and_bind + bind（录制期按资源指纹各建/各复用
+            // set，批尾执行按录制序逐 dispatch 绑定各自的 set）
+            if (!flow_median_dispatcher->create_and_bind_descriptor_set(median_bindings)) {
+                median_ok = false;
+                median_error = "创建描述符集失败";
+                break;
+            }
+            if (pass == 0) {
+                flow_median_dispatcher->bind_storage_image(0, &flow_tex);
+                flow_median_dispatcher->bind_storage_image(1, &flow_median_tex);
+            } else {
+                flow_median_dispatcher->bind_storage_image(0, &flow_back_tex);
+                flow_median_dispatcher->bind_storage_image(1, &flow_back_median_tex);
+            }
+            // tile 网格与 warp 复用同一 grid（两者 local_size 均 16×16）
+            for (int ty = 0; ty < grid.tiles_y && median_ok; ++ty) {
+                for (int tx = 0; tx < grid.tiles_x && median_ok; ++tx) {
+                    const int offset_x = tx * grid.tile_w;
+                    const int offset_y = ty * grid.tile_h;
+                    const int end_x = std::min(offset_x + grid.tile_w, width);
+                    const int end_y = std::min(offset_y + grid.tile_h, height);
+
+                    // FlowMedianParams：6 个 int（无 float）
+                    flow_median_dispatcher->set_push_constants(
+                        make_flow_median_push_constants(
+                            width, height, offset_x, offset_y, end_x, end_y));
+
+                    auto result = flow_median_dispatcher->dispatch_global(end_x - offset_x, end_y - offset_y);
+                    if (!result.success) {
+                        median_error = result.error_message;
+                        median_ok = false;
+                    }
+                }
+            }
+        }
+    }
+    catch (const std::exception& e) {
+        flow_median_dispatcher->end_batch_submit();
+        print(MES::_err, "<CV_GPU> 批处理median阶段异常: " + std::string(e.what()));
+        return cv::Mat();
+    }
+    catch (...) {
+        flow_median_dispatcher->end_batch_submit();
+        print(MES::_err, "<CV_GPU> 批处理median阶段发生未知异常");
+        return cv::Mat();
+    }
+    // 无论成败都必须提交并退出批模式，避免 dispatcher 残留批录制状态
+    auto median_batch_result = flow_median_dispatcher->end_batch_submit();
+    if (!median_ok || !median_batch_result.success) {
+        print(MES::_err, "<CV_GPU> 批处理median阶段失败: " +
+              (median_error.empty() ? median_batch_result.error_message : median_error));
+        return cv::Mat();
+    }
+
+    // ③ warp1 + warp2 批处理
     // 异常安全（R3）：录制段任何异常（如 bad_alloc）都必须退出批模式，否则
     // dispatcher 残留 batch_active_，后续 dispatch 会被静默录进残批。
     // end_batch_submit 幂等（非批模式直接返回，空批安全复位），异常路径统一调用
@@ -915,12 +1082,13 @@ cv::Mat generate_interpolated_frame_opengl_impl(
                 break;
             }
             if (pass == 0) {
+                // R8：warp 输入改为 median 滤波后的流
                 warp_dispatcher->bind_storage_image(0, &prev_tex);
-                warp_dispatcher->bind_storage_image(1, &flow_tex);
+                warp_dispatcher->bind_storage_image(1, &flow_median_tex);
                 warp_dispatcher->bind_storage_image(2, &out1_tex);
             } else {
                 warp_dispatcher->bind_storage_image(0, &curr_tex);
-                warp_dispatcher->bind_storage_image(1, &flow_back_tex);
+                warp_dispatcher->bind_storage_image(1, &flow_back_median_tex);
                 warp_dispatcher->bind_storage_image(2, &out2_tex);
             }
             const float ratio = (pass == 0) ? time_ratio : 1.0f - time_ratio;
@@ -961,7 +1129,7 @@ cv::Mat generate_interpolated_frame_opengl_impl(
         return cv::Mat();
     }
 
-    // ③ blend 独立同步执行（原因见函数头注释）
+    // ④ blend 独立同步执行（原因见函数头注释）
     std::vector<rhi::descriptor_binding> blend_bindings = {
         {0, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
         {1, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -997,7 +1165,7 @@ cv::Mat generate_interpolated_frame_opengl_impl(
 
     glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
-    // ④ 读回 blend 输出（批内纹理此时仍由局部 unique_ptr 持有）
+    // ④ 读回 blend 输出（R9 起批内纹理由纹理缓存持有，生命期覆盖本函数与批尾）
     cv::Mat output(height, width, CV_8UC4);
     if (!blend_out_tex->readback_pixels(output.data, rhi::texture_format::r8g8b8a8_unorm,
                                         0, 0, static_cast<uint32_t>(width),
@@ -1929,29 +2097,38 @@ cv::Mat cas_sharpen_dx12_impl(rhi::device* device,
     }
 }
 
-// ========== DX12 插帧合并提交（R5 合并，R6 泛化 levels==3，R7 多中间帧） ==========
+// ========== DX12 插帧合并提交（R5 合并，R6 泛化 levels==3，R7 多中间帧，R8 中值滤波） ==========
 // 依赖保障：批间 end_batch_submit 全同步（fence 往返是 640×480 下耗时大头，
-// dispatch 本身微秒级；合并后每次调用全同步次数：levels==3 时 9 次 / levels==2
-// 时 7 次 / levels==1 时 5 次——R7 起与中间帧数量无关，光流全链路只算一次）。
+// dispatch 本身微秒级；合并后每次调用全同步次数：levels==3 时 10 次 / levels==2
+// 时 8 次 / levels==1 时 6 次——R7 起与中间帧数量无关，光流全链路只算一次；
+// apply_median=false（设备不支持 TypedUAVLoadAdditionalFormats，见调用方）
+// 时无 median 批，各减 1 恢复 R7 的 9/7/5 次）。
 //
 // R7 多中间帧扩展：调用方传入 N = time_ratios.size() 个插值时刻（多中间帧
 // 场景 time_ratio = i/factor，i = 1..factor-1；单帧场景 N = 1 与 R5/R6 完全
-// 等价）。光流链（①~⑥）只算一次，warp/blend 按时刻批内展开：
-//   ⑦ 批 warp_dispatcher：每时刻 2 个 dispatch——warp(prevL0,flowFwd→out1_i,t_i)
-//      + warp(currL0,flowBwd→out2_i,1-t_i)，共 2N 个 dispatch → end（同步 7）
-//      批内依赖：读 ⑥流与 ①帧（均跨批已同步）；各 dispatch 写不同输出纹理，
+// 等价）。光流链（①~⑥）只算一次，warp/blend 按时刻批内展开。
+// R8 中值滤波扩展：光流链完成后、warp 批前插入 ⑦ median 批——仅对 L0（最终层）
+// 正反流做一次 3×3 中值滤波（edge-preserving，抑制块匹配整数量化 + 逐像素独立
+// SAD 的孤立噪点 → 实机边缘抖动根因），levels==1/2/3 全部路径生效；warp 输入
+// 改为 median 输出（原 refine/full-search 输出纹理改为 median 输入）：
+//   ⑦ 批 flow_median_dispatcher：正反 2 个 dispatch——median(flowFwd→flowFwdM)
+//      + median(flowBwd→flowBwdM)，→ end（同步 7）
+//      批内依赖：读 ⑥流（跨批已同步）；两次 dispatch 读/写各不相同纹理，无依赖
+//   ⑧ 批 warp_dispatcher：每时刻 2 个 dispatch——warp(prevL0,flowFwdM→out1_i,t_i)
+//      + warp(currL0,flowBwdM→out2_i,1-t_i)，共 2N 个 dispatch → end（同步 8）
+//      批内依赖：读 ⑦流与 ①帧（均跨批已同步）；各 dispatch 写不同输出纹理，
 //      无批内写读依赖
-//   ⑧ 批 blend_dispatcher：每时刻 1 个 dispatch——blend(out1_i,out2_i→blend_i,
-//      权重 1-t_i / t_i)，共 N 个 dispatch → end（同步 8）
+//   ⑨ 批 blend_dispatcher：每时刻 1 个 dispatch——blend(out1_i,out2_i→blend_i,
+//      权重 1-t_i / t_i)，共 N 个 dispatch → end（同步 9）
 //      独立成批原因：warp 输出→blend 输入为跨批 image 写读依赖，rhi 批内
 //      UAV barrier 仅覆盖 storage buffer（无 image 屏障），故不与 warp 同批
-//   ⑨ 外层命令缓冲：走缓存 staging 归位 COMMON + 各 blend_i
-//      UAV→COMMON→COPY_SOURCE 拷回 → submit_and_wait（同步 9）
+//   ⑩ 外层命令缓冲：走缓存 staging 归位 COMMON + 各 blend_i
+//      UAV→COMMON→COPY_SOURCE 拷回 → submit_and_wait（同步 10）
 //      → CPU 逐帧读回 → 转回原通道
 //
 // 批结构与批间依赖表（levels==3；L2=最粗层 160×120、L1=320×240、L0=原图层
-// 640×480；levels==2 即下述逐层循环只跑 L1→L0 一轮 = 7 段，levels==1 跳过
-// ②~⑥ 的 upsample/refine = 5 段）：
+// 640×480；levels==2 即下述逐层循环只跑 L1→L0 一轮 = 8 段，levels==1 跳过
+// ②~⑥ 的 upsample/refine = 6 段）：
 //   ① 外层命令缓冲：prev/curr 的 L0..L2 层帧上传 + 全部输出纹理 UAV 过渡
 //      → submit_and_wait（同步 1）
 //   ② 批 flow_dispatcher：正向 full-search(L2: prevL2,currL2→flowTopFwd)
@@ -1988,19 +2165,22 @@ cv::Mat cas_sharpen_dx12_impl(rhi::device* device,
 // staging 保活——堆内 UAV 引用的 GPU 资源仍须存活至批尾 submit_and_wait，
 // 由 staging（缓存或本函数局部持有）保活。
 //
-// 纹理生命周期：走缓存的 2 个 staging（prev/curr，槽位 0/2）由 LRU 缓存持有
-// ——本调用仅触及这 2 个缓存键（≤ 容量 8），调用内永不触发缓存驱逐，函数级
-// 存活安全；输出纹理（R7 前 3 个走缓存槽位 8/10/5，R7 起随中间帧数增长改全部
-// 局部持有：N 帧需 3N 个输出纹理，入缓存必然超出 LRU 容量 8）与中间纹理
-// （levels==3：层帧输入×4 + 各层流×10 = 14 个；levels==2：8 个）仅在单次调用
-// 内存活，与缓存并存数远超 LRU 容量 8——若也入缓存，插入第 9 个键起即按 LRU
-// 驱逐"仍被后续批引用"的对象（get_or_create 驱逐=立即析构，并非随作用域延迟
-// 释放），后续批解引用即悬垂，故维持 R5 取舍：局部 unique_ptr 持有、随本函数
-// 批作用域释放（与 GL 批处理 impl 不走纹理缓存的取舍一致）——局部对象析构
-// （末段 submit_and_wait 全同步之后）即释放 GPU 资源，销毁非 COMMON 状态
-// 资源在 D3D12 下合法。输出纹理改局部持有对单帧路径（N=1）仅为 staging 分配
-// 策略变化（每次调用 3 次资源创建，微秒级），dispatch 结构/同步次数/输出内容
-// 与 R5/R6 完全一致。
+// 纹理生命周期（R9 重写）：全部 staging 走 LRU 缓存（容量 64，R9 前 8/32）——
+// prev/curr 走通用段槽位 0/2（R5 起既有），中间纹理 R7/R8 曾因容量 8 不足而
+// 局部持有、每帧重建 D3D12 堆资源（CreateCommittedResource，实测 87ms/帧对的
+// 重要构成）；R9 起容量扩至 64 并为中间纹理开设独立槽位段（对照表见
+// make_layer_slot/make_frame_slot），levels==3、N=4 最坏并存 30 键 < 64，调用
+// 内永不触发缓存驱逐（混用其他算子的残留键亦有余量），函数级存活安全。N > 4
+// （factor > 5，公开 API 未设上限）时逐帧输出（warp/blend，N 个/组）超出逐帧
+// 槽位段与容量安全余量，退回局部 unique_ptr 持有（R7 行为；局部对象析构即释放
+// GPU 资源，销毁非 COMMON 状态资源在 D3D12 下合法），逐层纹理数量与 N 无关仍
+// 全走缓存。
+// 状态闭环（缓存复用前提：每帧结束归位 COMMON）：第⑩段统一收尾——prev/curr
+// 与全部逐层/median/warp 输出 record_retire_upload（UAV→COMMON），blend 输出
+// record_download（UAV→COMMON→COPY_SOURCE→拷回→COMMON）；下帧 ① 段
+// record_upload/record_uav_transition 的 COMMON→X StateBefore 假设成立。
+// 已知取舍（R5 既有，R9 同一取舍）：批失败早退路径不执行⑩段，缓存纹理停留
+// UAV 态，下帧过渡 StateBefore 不符（调用方失败即回退 CPU，不中途回 GPU 重入）
 //
 // tile 循环：640×480 下 tiles=1（单 dispatch）；tile>1 时各批内每 tile 一次
 // dispatch（同一命令列表按录制序执行，各 tile 写同一纹理的互不重叠区域，
@@ -2010,11 +2190,13 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
     rhi::compute_shader_dispatcher* flow_dispatcher,
     rhi::compute_shader_dispatcher* flow_upsample_dispatcher,
     rhi::compute_shader_dispatcher* flow_refine_dispatcher,
+    rhi::compute_shader_dispatcher* flow_median_dispatcher,
     rhi::compute_shader_dispatcher* warp_dispatcher,
     rhi::compute_shader_dispatcher* blend_dispatcher,
     rhi::command_pool* cmd_pool, gpu_texture_cache& cache,
     const cv::Mat& prev, const cv::Mat& curr,
-    const std::vector<float>& time_ratios, const CV::interpolation::config& config) {
+    const std::vector<float>& time_ratios, const CV::interpolation::config& config,
+    bool apply_median) {
     if (prev.empty() || curr.empty() || prev.size() != curr.size() || time_ratios.empty()) {
         print(MES::_war, "<CV_GPU> 合并插帧输入为空或尺寸不匹配");
         return {};
@@ -2061,73 +2243,126 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
         const std::vector<cv::Mat> prev_layers = build_pyramid(prev_rgba, levels);
         const std::vector<cv::Mat> curr_layers = build_pyramid(curr_rgba, levels);
 
-        // ---- staging 资源规划（槽位 = 绑定点<<1|读回位） ----
-        // 走 LRU 缓存（跨调用复用；upload 复用前提是上次已归位 COMMON，
-        // 第⑨段闭环）：L0 输入帧。输出纹理（每中间帧 out1/out2/blendOut 各一）
-        // R7 起全部局部持有（多帧时缓存键超 LRU 容量 8，见函数头生命周期注释）
+        // ---- staging 资源规划（R9：全部走 LRU 缓存，槽位见 make_layer_slot/
+        // make_frame_slot 对照表；缓存持有生命周期，跨调用复用省每帧
+        // CreateCommittedResource。upload 复用前提是上次已归位 COMMON——第⑩段
+        // 闭环；局部持有仅剩 N>4 时逐帧输出兜底）----
+        // L0 输入帧（通用段槽位 0/2，R5 起既有）
         auto& prev_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
             width, height, rhi::texture_format::r8g8b8a8_unorm, 0, false);
         auto& curr_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
             width, height, rhi::texture_format::r8g8b8a8_unorm, 1, false);
 
-        // 中间纹理：upload 型 staging（有 GPU 纹理、无 CPU readback 缓冲，
-        // GPU 读写不受 staging_type 影响），局部持有（见函数头生命周期注释）；
-        // readback 型（带回读缓冲）供 blend 输出读回用
-        auto make_staging = [&](int w, int h, rhi::texture_format fmt, bool readback = false) {
+        // 中间纹理均为 upload 型 staging（有 GPU 纹理、无 CPU readback 缓冲，
+        // GPU 读写不受 staging_type 影响）；仅 blend 输出用 readback 型（带回读
+        // 缓冲，供 record_download 拷回）。局部持有兜底（N>4 的逐帧输出）：
+        using staging_ptr = std::unique_ptr<rhi::directx12::dx12_texture_staging>;
+        std::vector<staging_ptr> local_stagings; // 兜底持有（缓存外的极少数场景）
+        auto make_staging_local = [&](int w, int h, rhi::texture_format fmt,
+                                      bool readback = false)
+            -> rhi::directx12::dx12_texture_staging* {
             rhi::directx12::texture_staging_desc desc;
             desc.width = static_cast<uint32_t>(w);
             desc.height = static_cast<uint32_t>(h);
             desc.format = fmt;
             desc.staging_type = readback ? rhi::directx12::texture_staging_type::readback
                                          : rhi::directx12::texture_staging_type::upload;
-            return std::make_unique<rhi::directx12::dx12_texture_staging>(
-                fw.dx12_dev->get_d3d12_device(), desc);
+            local_stagings.push_back(std::make_unique<rhi::directx12::dx12_texture_staging>(
+                fw.dx12_dev->get_d3d12_device(), desc));
+            return local_stagings.back().get();
         };
-        // 每中间帧输出纹理（局部持有）：
-        //   out1_i = warp(prev, flow_fwd, t_i) 输出；out2_i = warp(curr, flow_bwd,
-        //   1-t_i) 输出（rgba8 upload）；blend_i = blend(out1_i, out2_i) 读回输出
-        //   （rgba8 readback，带 CPU 回读缓冲）
-        using staging_ptr = std::unique_ptr<rhi::directx12::dx12_texture_staging>;
-        std::vector<staging_ptr> out1_staging(frame_count), out2_staging(frame_count),
+        // 缓存获取或局部兜底（slot < 通用段上限不冲突即缓存；中间纹理槽位均
+        // ≥64 恒可缓存，本 lambda 仅为逐帧输出超 N>4 时提供非缓存出口）
+        auto acquire_or_local = [&](int w, int h, rhi::texture_format fmt, uint32_t slot,
+                                    bool readback)
+            -> rhi::directx12::dx12_texture_staging* {
+            if (slot != 0xFFFFFFFFu) {
+                return &acquire_dx12_staging_slot(cache, fw.dx12_dev->get_d3d12_device(),
+                                                 w, h, fmt, slot, readback);
+            }
+            return make_staging_local(w, h, fmt, readback);
+        };
+        // 每中间帧输出纹理：i < k_max_cached_middle_frames 走缓存（逐帧段槽位），
+        // 否则槽位传空标记走局部兜底（R7 行为）：
+        //   out1_i = warp(prev, flow_fwd, t_i) 输出（dir0）；out2_i = warp(curr,
+        //   flow_bwd, 1-t_i) 输出（dir1）（rgba8 upload）；blend_i =
+        //   blend(out1_i, out2_i) 读回输出（rgba8 readback，带 CPU 回读缓冲）
+        std::vector<rhi::directx12::dx12_texture_staging*>
+            out1_staging(frame_count), out2_staging(frame_count),
             blend_out_staging(frame_count);
         for (size_t i = 0; i < frame_count; ++i) {
-            out1_staging[i] = make_staging(width, height,
-                                           rhi::texture_format::r8g8b8a8_unorm);
-            out2_staging[i] = make_staging(width, height,
-                                           rhi::texture_format::r8g8b8a8_unorm);
-            blend_out_staging[i] = make_staging(width, height,
-                                                rhi::texture_format::r8g8b8a8_unorm, true);
+            const bool i_cached = (i < k_max_cached_middle_frames);
+            out1_staging[i] = acquire_or_local(
+                width, height, rhi::texture_format::r8g8b8a8_unorm,
+                i_cached ? make_frame_slot(static_cast<uint32_t>(i), 0, 0) : 0xFFFFFFFFu,
+                false);
+            out2_staging[i] = acquire_or_local(
+                width, height, rhi::texture_format::r8g8b8a8_unorm,
+                i_cached ? make_frame_slot(static_cast<uint32_t>(i), 0, 1) : 0xFFFFFFFFu,
+                false);
+            blend_out_staging[i] = acquire_or_local(
+                width, height, rhi::texture_format::r8g8b8a8_unorm,
+                i_cached ? make_frame_slot(static_cast<uint32_t>(i), 1, 0) : 0xFFFFFFFFu,
+                true);
         }
-        // 逐层中间纹理（按层索引组织，levels≤3，局部持有见函数头生命周期注释）：
+        // 逐层中间纹理（按层索引组织，levels≤3；R9 起全走缓存，逐层段槽位）：
         //   层帧输入（rgba8，refine 批读）：索引 1..levels-1 有效（L0 用上方
         //   缓存 staging，索引 0 空置），上传 build_pyramid 对应层
         //   层流输出（rg32f，层 l 尺寸）：flow_out[l] = 层 l 的 full-search
         //   （l==top）或 refine（l<top）输出；flow_out[0] 即 warp 输入流
         //   层 refine 初值（rg32f，层 l 尺寸，upsample 批写 refine 批读）：
         //   索引 0..levels-2 有效（levels==1 时为空）
-        std::vector<staging_ptr> prev_layer_staging(static_cast<size_t>(levels)),
+        std::vector<rhi::directx12::dx12_texture_staging*>
+            prev_layer_staging(static_cast<size_t>(levels)),
             curr_layer_staging(static_cast<size_t>(levels));
-        std::vector<staging_ptr> flow_out_fwd(static_cast<size_t>(levels)),
+        std::vector<rhi::directx12::dx12_texture_staging*> flow_out_fwd(static_cast<size_t>(levels)),
             flow_out_bwd(static_cast<size_t>(levels));
-        std::vector<staging_ptr> init_fwd(static_cast<size_t>(levels - 1)),
+        std::vector<rhi::directx12::dx12_texture_staging*> init_fwd(static_cast<size_t>(levels - 1)),
             init_bwd(static_cast<size_t>(levels - 1));
+        // R8：L0 最终层 median 输出（rg32f，整图尺寸，逐层段 kind3 槽位）。
+        // apply_median 时 warp 输入改为这两张纹理，原 flow_out_fwd/bwd[0] 退为
+        // median 输入；apply_median=false（设备不支持 TypedUAVLoadAdditional-
+        // Formats，median 读 rg32f load 未保证）时空置，warp 直读 refine/
+        // full-search 输出（R7 行为）
+        rhi::directx12::dx12_texture_staging* flow_median_fwd = nullptr;
+        rhi::directx12::dx12_texture_staging* flow_median_bwd = nullptr;
+        if (apply_median) {
+            flow_median_fwd = &acquire_dx12_staging_slot(
+                cache, fw.dx12_dev->get_d3d12_device(), width, height,
+                rhi::texture_format::r32g32_float, make_layer_slot(0, 0, 3), false);
+            flow_median_bwd = &acquire_dx12_staging_slot(
+                cache, fw.dx12_dev->get_d3d12_device(), width, height,
+                rhi::texture_format::r32g32_float, make_layer_slot(0, 1, 3), false);
+        }
         bool staging_ok = true;
         for (int l = 0; l < levels; ++l) {
-            flow_out_fwd[l] = make_staging(level_w[l], level_h[l],
-                                           rhi::texture_format::r32g32_float);
-            flow_out_bwd[l] = make_staging(level_w[l], level_h[l],
-                                           rhi::texture_format::r32g32_float);
+            flow_out_fwd[l] = &acquire_dx12_staging_slot(
+                cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
+                rhi::texture_format::r32g32_float,
+                make_layer_slot(static_cast<uint32_t>(l), 0, 1), false);
+            flow_out_bwd[l] = &acquire_dx12_staging_slot(
+                cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
+                rhi::texture_format::r32g32_float,
+                make_layer_slot(static_cast<uint32_t>(l), 1, 1), false);
             if (l >= 1) {
-                prev_layer_staging[l] = make_staging(level_w[l], level_h[l],
-                                                     rhi::texture_format::r8g8b8a8_unorm);
-                curr_layer_staging[l] = make_staging(level_w[l], level_h[l],
-                                                     rhi::texture_format::r8g8b8a8_unorm);
+                prev_layer_staging[l] = &acquire_dx12_staging_slot(
+                    cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
+                    rhi::texture_format::r8g8b8a8_unorm,
+                    make_layer_slot(static_cast<uint32_t>(l), 0, 0), false);
+                curr_layer_staging[l] = &acquire_dx12_staging_slot(
+                    cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
+                    rhi::texture_format::r8g8b8a8_unorm,
+                    make_layer_slot(static_cast<uint32_t>(l), 1, 0), false);
             }
             if (l + 1 < levels) {
-                init_fwd[l] = make_staging(level_w[l], level_h[l],
-                                           rhi::texture_format::r32g32_float);
-                init_bwd[l] = make_staging(level_w[l], level_h[l],
-                                           rhi::texture_format::r32g32_float);
+                init_fwd[l] = &acquire_dx12_staging_slot(
+                    cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
+                    rhi::texture_format::r32g32_float,
+                    make_layer_slot(static_cast<uint32_t>(l), 0, 2), false);
+                init_bwd[l] = &acquire_dx12_staging_slot(
+                    cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
+                    rhi::texture_format::r32g32_float,
+                    make_layer_slot(static_cast<uint32_t>(l), 1, 2), false);
             }
             staging_ok = staging_ok && flow_out_fwd[l] && flow_out_bwd[l] &&
                          (l == 0 || (prev_layer_staging[l] && curr_layer_staging[l])) &&
@@ -2135,11 +2370,18 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
         }
         staging_ok = staging_ok &&
                      std::all_of(out1_staging.begin(), out1_staging.end(),
-                                 [](const staging_ptr& p) { return p != nullptr; }) &&
+                                 [](const rhi::directx12::dx12_texture_staging* p) {
+                                     return p != nullptr;
+                                 }) &&
                      std::all_of(out2_staging.begin(), out2_staging.end(),
-                                 [](const staging_ptr& p) { return p != nullptr; }) &&
+                                 [](const rhi::directx12::dx12_texture_staging* p) {
+                                     return p != nullptr;
+                                 }) &&
                      std::all_of(blend_out_staging.begin(), blend_out_staging.end(),
-                                 [](const staging_ptr& p) { return p != nullptr; });
+                                 [](const rhi::directx12::dx12_texture_staging* p) {
+                                     return p != nullptr;
+                                 }) &&
+                     (!apply_median || (flow_median_fwd && flow_median_bwd));
         if (!staging_ok) {
             print(MES::_err, "<CV_GPU> 合并插帧创建中间staging失败");
             return {};
@@ -2375,6 +2617,54 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             return true;
         };
 
+        // ---- ④½ median pass（R8）：L0 最终层流 3×3 中值滤波（edge-preserving，
+        // 抑制块匹配整数量化 + 逐像素独立 SAD 的孤立噪点 → 实机边缘抖动根因） ----
+        // views：批作用域保活容器（见 run_batch 内陷阱注释），创建直接进容器；
+        // 尺寸固定整图（仅 L0 最终层做一次，中间层不做省成本）
+        auto record_median_pass = [&](rhi::directx12::dx12_texture_staging& src_stg,
+                                      rhi::directx12::dx12_texture_staging& dst_stg,
+                                      view_keepalive_list& views) -> bool {
+            const size_t view_base = views.size();
+            views.push_back(src_stg.create_texture_view(device));
+            views.push_back(dst_stg.create_texture_view(device));
+            auto& src_view = views[view_base];
+            auto& dst_view = views[view_base + 1];
+            if (!src_view || !dst_view) {
+                print(MES::_err, "<CV_GPU> 合并插帧创建纹理视图失败");
+                return false;
+            }
+            if (!flow_median_dispatcher->create_and_bind_descriptor_set(bindings_2)) {
+                print(MES::_err, "<CV_GPU> 合并插帧创建描述符集失败");
+                return false;
+            }
+            flow_median_dispatcher->bind_storage_image(0, &src_view);
+            flow_median_dispatcher->bind_storage_image(1, &dst_view);
+
+            // tile 按整图尺寸切分，local_size 与 warp/blend 一致 16×16
+            const tile_grid grid = make_tile_grid(
+                width, height, make_max_tile_dim(device, 16, k_max_texture_dimension));
+            for (int ty = 0; ty < grid.tiles_y; ++ty) {
+                for (int tx = 0; tx < grid.tiles_x; ++tx) {
+                    const int offset_x = tx * grid.tile_w;
+                    const int offset_y = ty * grid.tile_h;
+                    const int end_x = std::min(offset_x + grid.tile_w, width);
+                    const int end_y = std::min(offset_y + grid.tile_h, height);
+                    flow_median_dispatcher->set_push_constants(
+                        make_flow_median_push_constants(
+                            width, height, offset_x, offset_y, end_x, end_y));
+                    auto result = flow_median_dispatcher->dispatch_global(
+                        static_cast<uint32_t>(end_x - offset_x),
+                        static_cast<uint32_t>(end_y - offset_y));
+                    if (!result.success) {
+                        print(MES::_err, "<CV_GPU> 合并插帧 FlowMedian dispatch failed: " +
+                              result.error_message);
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
         // ---- ⑤ warp pass：帧 + 光流 → 补偿帧（rgba8，⑥ blend 的输入） ----
         // views：批作用域保活容器（见 run_batch 内陷阱注释），创建直接进容器
         auto record_warp_pass = [&](rhi::directx12::dx12_texture_staging& frame_stg,
@@ -2495,6 +2785,11 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             fw.record_uav_transition(*init_fwd[l]);
             fw.record_uav_transition(*init_bwd[l]);
         }
+        // R8：median 输出纹理 UAV 过渡（第⑦批 median 批写、第⑧批 warp 批读）
+        if (apply_median) {
+            fw.record_uav_transition(*flow_median_fwd);
+            fw.record_uav_transition(*flow_median_bwd);
+        }
         for (size_t i = 0; i < frame_count; ++i) {
             fw.record_uav_transition(*out1_staging[i]);
             fw.record_uav_transition(*out2_staging[i]);
@@ -2506,7 +2801,7 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
         // ---- ②~⑥ 各批（每批 end_batch_submit 全同步一次，批内无 image 依赖） ----
         // 各批 lambda 接收 run_batch 的 view 保活容器并透传给 pass 函数；
         // reserve = 该批 pass 数 × 每 pass 3~4 view（见 run_batch 注释）
-        // 层 l 输入帧引用（L0 = 缓存 staging，其余层 = 局部层帧 staging）
+        // 层 l 输入帧引用（L0 = 通用段缓存 staging，其余层 = 逐层段缓存 staging）
         auto prev_frame_at = [&](int l) -> rhi::directx12::dx12_texture_staging& {
             return (l == 0) ? prev_staging : *prev_layer_staging[static_cast<size_t>(l)];
         };
@@ -2563,23 +2858,42 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                                                    *flow_out_bwd[0], width, height, views);
                 })) return {};
         }
-        // ⑦ warp 批：每中间帧 2 个 dispatch——正向以 t_i 补偿 prev → out1_i，
+        // ⑦ median 批（R8）：L0 最终层正反流各一次 3×3 中值滤波（仅 L0 做一次，
+        // 中间层不做省成本；levels==1/2/3 全部路径生效），正反 2 个 dispatch
+        // 写各自输出纹理（无批内写读依赖）→ end（同步 7）
+        // 批内依赖：读 ⑥流（跨批已同步）；批间：warp 读 ⑦输出（end 同步保障）
+        // apply_median=false 时跳过（设备不支持 TypedUAVLoadAdditionalFormats，
+        // median 读 rg32f load 未保证；warp 直读 refine/full-search 输出）
+        if (apply_median &&
+            !run_batch(flow_median_dispatcher, "flow-median", 4,
+                       [&](view_keepalive_list& views) -> bool {
+                // 正反 2 pass × 每 pass 2 view = 4（reserve 容量核对一致）
+                return record_median_pass(*flow_out_fwd[0], *flow_median_fwd, views) &&
+                       record_median_pass(*flow_out_bwd[0], *flow_median_bwd, views);
+            })) return {};
+        // warp 流输入选择：apply_median 时为 median 输出（原 refine 输出退为
+        // median 输入），否则直读 refine/full-search 输出（R7 行为）
+        rhi::directx12::dx12_texture_staging& warp_flow_fwd =
+            apply_median ? *flow_median_fwd : *flow_out_fwd[0];
+        rhi::directx12::dx12_texture_staging& warp_flow_bwd =
+            apply_median ? *flow_median_bwd : *flow_out_bwd[0];
+        // ⑧ warp 批：每中间帧 2 个 dispatch——正向以 t_i 补偿 prev → out1_i，
         // 反向以 1-t_i 补偿 curr → out2_i（共 2N 个，批内写不同输出纹理无依赖；
         // 光流与 time_ratio 无关，R7 起全链路只算一次、按时刻批内展开）
         if (!run_batch(warp_dispatcher, "warp", 6 * frame_count,
                        [&](view_keepalive_list& views) -> bool {
                 for (size_t i = 0; i < frame_count; ++i) {
                     const float t = time_ratios[i];
-                    if (!record_warp_pass(prev_staging, *flow_out_fwd[0],
+                    if (!record_warp_pass(prev_staging, warp_flow_fwd,
                                           *out1_staging[i], t, views) ||
-                        !record_warp_pass(curr_staging, *flow_out_bwd[0],
+                        !record_warp_pass(curr_staging, warp_flow_bwd,
                                           *out2_staging[i], 1.0f - t, views)) {
                         return false;
                     }
                 }
                 return true;
             })) return {};
-        // ⑧ blend 批：每中间帧 1 个 dispatch——blend(out1_i, out2_i → blend_i)，
+        // ⑨ blend 批：每中间帧 1 个 dispatch——blend(out1_i, out2_i → blend_i)，
         // 权重 1-t_i（warp prev 帧）/ t_i（warp curr 帧），共 N 个
         //（独立成批原因见函数头依赖表）
         if (!run_batch(blend_dispatcher, "blend", 3 * frame_count,
@@ -2594,14 +2908,38 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                 return true;
             })) return {};
 
-        // ---- ⑨ 外层命令缓冲：缓存 staging 归位 + 输出拷回 → submit（同步 9） ----
-        // 归位（UAV→COMMON）为缓存复用前提（仅 prev/curr 走缓存）；各 blend_i 经
-        // record_download（UAV→COMMON→COPY_SOURCE 拷回→COMMON）。局部 out1/out2
-        // 与中间纹理保持 UAV 直至函数退出析构（D3D12 允许销毁非 COMMON 状态资源）
+        // ---- ⑩ 外层命令缓冲：缓存 staging 归位 + 输出拷回 → submit（同步 10） ----
+        // R9 状态闭环（全部缓存纹理每帧归位 COMMON，下帧 ① 段 COMMON→X 的
+        // StateBefore 假设成立）：
+        //   - prev/curr、层帧、层流、初值、median、out1/out2：末次使用后停留
+        //     UAV（① 段过渡进 UAV，此后批只读写不归位），统一 record_retire_upload
+        //     （UAV→COMMON）；局部兜底项（N>4 的 out1/out2）一并归位——析构于
+        //     COMMON 同样合法，状态不变式统一
+        //   - blend_i（readback 型）：record_download（UAV→COMMON→COPY_SOURCE
+        //     拷回→COMMON），归位与拷回一次完成
+        // 批失败早退路径不执行本段（R5 既有取舍，见函数头生命周期注释）
         fw.cmd_buffer->begin();
         fw.record_retire_upload(prev_staging);
         fw.record_retire_upload(curr_staging);
+        for (int l = 1; l < levels; ++l) {
+            fw.record_retire_upload(*prev_layer_staging[l]);
+            fw.record_retire_upload(*curr_layer_staging[l]);
+        }
+        for (int l = 0; l < levels; ++l) {
+            fw.record_retire_upload(*flow_out_fwd[l]);
+            fw.record_retire_upload(*flow_out_bwd[l]);
+        }
+        for (int l = 0; l + 1 < levels; ++l) {
+            fw.record_retire_upload(*init_fwd[l]);
+            fw.record_retire_upload(*init_bwd[l]);
+        }
+        if (apply_median) {
+            fw.record_retire_upload(*flow_median_fwd);
+            fw.record_retire_upload(*flow_median_bwd);
+        }
         for (size_t i = 0; i < frame_count; ++i) {
+            fw.record_retire_upload(*out1_staging[i]);
+            fw.record_retire_upload(*out2_staging[i]);
             fw.record_download(*blend_out_staging[i]);
         }
         fw.cmd_buffer->end();
@@ -2637,15 +2975,17 @@ cv::Mat generate_interpolated_frame_dx12_impl(
     rhi::compute_shader_dispatcher* flow_dispatcher,
     rhi::compute_shader_dispatcher* flow_upsample_dispatcher,
     rhi::compute_shader_dispatcher* flow_refine_dispatcher,
+    rhi::compute_shader_dispatcher* flow_median_dispatcher,
     rhi::compute_shader_dispatcher* warp_dispatcher,
     rhi::compute_shader_dispatcher* blend_dispatcher,
     rhi::command_pool* cmd_pool, gpu_texture_cache& cache,
     const cv::Mat& prev, const cv::Mat& curr,
-    float time_ratio, const CV::interpolation::config& config) {
+    float time_ratio, const CV::interpolation::config& config,
+    bool apply_median) {
     std::vector<cv::Mat> outputs = generate_interpolated_frames_dx12_impl(
         device, flow_dispatcher, flow_upsample_dispatcher, flow_refine_dispatcher,
-        warp_dispatcher, blend_dispatcher, cmd_pool, cache, prev, curr,
-        std::vector<float>{time_ratio}, config);
+        flow_median_dispatcher, warp_dispatcher, blend_dispatcher, cmd_pool, cache,
+        prev, curr, std::vector<float>{time_ratio}, config, apply_median);
     return outputs.empty() ? cv::Mat() : std::move(outputs[0]);
 }
 
@@ -2700,7 +3040,7 @@ bool GpuBackend::initialize(gpu_backend_type preferred) {
         return false;
     }
 
-    // R3/T2：纹理/staging 缓存（LRU 8，单线程使用不加热不加锁）
+    // R3/T2：纹理/staging 缓存（R9 起容量 64，单线程使用不加热不加锁）
     m_tex_cache = std::make_unique<gpu_texture_cache>();
 
 #ifdef _WIN32
@@ -2760,6 +3100,7 @@ void GpuBackend::shutdown() {
     m_flow_dispatcher.reset();
     m_flow_refine_dispatcher.reset();
     m_flow_upsample_dispatcher.reset();
+    m_flow_median_dispatcher.reset();
     m_warp_dispatcher.reset();
     m_blend_dispatcher.reset();
     // R3/T2：缓存与命令池在 device 释放前清空（其资源句柄依赖 device）
@@ -2867,12 +3208,13 @@ cv::Mat GpuBackend::generate_interpolated_frame(const cv::Mat& prev, const cv::M
                                                   const CV::interpolation::config& config) {
     if (!m_initialized) return cv::Mat();
 
-    // R3/T3：GL 走批处理路径（warp1+warp2 录入批次批尾一次同步，同步次数 5→4）；
-    // DX12 R5/R6 走合并提交路径（levels≤3 主路径，levels==3 九段/levels==2
-    // 七段/levels==1 五段同步）
+    // R3/T3：GL 走批处理路径（median1+median2、warp1+warp2 各自录入批次批尾
+    // 一次同步，R8 起批同步 1→2）；DX12 R5/R6 走合并提交路径（levels≤3 主路径，
+    // levels==3 十段/levels==2 八段/levels==1 六段同步，R8 起 +1 段 median 批）
     if (m_backend_type == gpu_backend_type::opengl) {
         return generate_interpolated_frame_opengl_impl(
             m_device.get(), m_flow_dispatcher.get(), m_flow_refine_dispatcher.get(),
+            m_flow_median_dispatcher.get(),
             m_warp_dispatcher.get(),
             m_blend_dispatcher.get(), tex_cache(), prev, curr, time_ratio, config);
     }
@@ -2886,22 +3228,27 @@ cv::Mat GpuBackend::generate_interpolated_frame(const cv::Mat& prev, const cv::M
         // R4：TypedUAVLoadAdditionalFormats 不支持（initialize 检测并缓存）时，
         // refine 层对 initial_flow 的 R32G32_FLOAT UAV load 会静默返回 0——
         // 强制单层退回 full-search 路径（合并 impl 的 upsample/refine 批
-        // 同样依赖该特性读 rg32f，levels==1 时天然不涉及）
+        // 同样依赖该特性读 rg32f，levels==1 时天然不涉及；R8 的 median 批读
+        // rg32f 亦依赖该特性，经 apply_median 门控，不支持时跳过）
         if (!m_dx12_uav_load_additional_formats) {
             effective.pyramid_levels = 1;
         }
         const int levels = make_pyramid_levels(effective.pyramid_levels, prev.cols, prev.rows);
         if (levels <= 3) {
             // R5/R6：DX12 合并提交路径（正反光流 + 层间上采样 + 补偿 + 混合全部
-            // GPU 内流转，fence 同步 levels==3 九次 / levels==2 七次 / levels==1
-            // 五次）。失败返回空 Mat（上层回退 CPU），不再回退 GPU 逐级路径——
-            // 合并 impl 失败时缓存 staging 可能停留在 UAV 状态未归位，逐级路径
-            // 会复用同 key staging 触发 COMMON 假设不成立
+            // GPU 内流转，fence 同步 levels==3 十次 / levels==2 八次 / levels==1
+            // 六次，R8 起 +1 次 median 批）。失败返回空 Mat（上层回退 CPU），不再
+            // 回退 GPU 逐级路径——合并 impl 失败时缓存 staging 可能停留在 UAV 状态
+            // 未归位，逐级路径会复用同 key staging 触发 COMMON 假设不成立
+            // apply_median：median 读 rg32f 依赖 TypedUAVLoadAdditionalFormats
+            //（与 upsample/refine 同一约束；不支持时 warp 直读未滤波流）
             return generate_interpolated_frame_dx12_impl(
                 m_device.get(), m_flow_dispatcher.get(),
                 m_flow_upsample_dispatcher.get(), m_flow_refine_dispatcher.get(),
+                m_flow_median_dispatcher.get(),
                 m_warp_dispatcher.get(), m_blend_dispatcher.get(),
-                m_dx12_cmd_pool.get(), tex_cache(), prev, curr, time_ratio, effective);
+                m_dx12_cmd_pool.get(), tex_cache(), prev, curr, time_ratio, effective,
+                m_dx12_uav_load_additional_formats);
         }
         // levels==4 深金字塔：保持逐级同步组合路径（单算子 impl 行为不变，
         // 正确性优先；640×480 默认 levels≤3 不会进入）
@@ -2962,21 +3309,24 @@ std::vector<cv::Mat> GpuBackend::generate_interpolated_frames(const cv::Mat& pre
         CV::interpolation::config effective = config;
         // R4：TypedUAVLoadAdditionalFormats 不支持（initialize 检测并缓存）时
         // 强制单层，与单帧路径同一约束（合并 impl 的 upsample/refine 批依赖
-        // 该特性读 rg32f）
+        // 该特性读 rg32f；R8 的 median 批亦然，经 apply_median 门控）
         if (!m_dx12_uav_load_additional_formats) {
             effective.pyramid_levels = 1;
         }
         const int levels = make_pyramid_levels(effective.pyramid_levels, prev.cols, prev.rows);
         if (levels <= 3) {
             // R7：DX12 合并提交路径多帧扩展——光流链只算一次，warp/blend 按
-            // time_ratio 批内展开，同步次数与单帧相同（levels==3 九次），一次
-            // 产出 factor-1 帧。失败返回空向量（上层回退 CPU），不回退 GPU
-            // 逐级路径（缓存 staging 可能停留 UAV 状态未归位，同单帧路径取舍）
+            // time_ratio 批内展开，同步次数与单帧相同（levels==3 十次，R8 起
+            // +1 次 median 批），一次产出 factor-1 帧。失败返回空向量（上层回退
+            // CPU），不回退 GPU 逐级路径（缓存 staging 可能停留 UAV 状态未归位，
+            // 同单帧路径取舍）；apply_median 语义同单帧路径（见上）
             return generate_interpolated_frames_dx12_impl(
                 m_device.get(), m_flow_dispatcher.get(),
                 m_flow_upsample_dispatcher.get(), m_flow_refine_dispatcher.get(),
+                m_flow_median_dispatcher.get(),
                 m_warp_dispatcher.get(), m_blend_dispatcher.get(),
-                m_dx12_cmd_pool.get(), tex_cache(), prev, curr, time_ratios, effective);
+                m_dx12_cmd_pool.get(), tex_cache(), prev, curr, time_ratios, effective,
+                m_dx12_uav_load_additional_formats);
         }
         // levels==4 深金字塔：光流各算一次 + 逐比率单算子组合（正确性优先；
         // 640×480 默认 levels≤3 不会进入）
@@ -3099,6 +3449,18 @@ bool GpuBackend::create_pipelines() {
     flow_upsample_config.local_size_y = 8;
     flow_upsample_config.name = "flow_upsample";
     if (!m_flow_upsample_dispatcher->set_shader(flow_upsample_config)) return false;
+
+    // 光流场中值滤波管线（R8）：local_size 与 warp/blend 一致 16×16，
+    // L0 最终层流 3×3 中值滤波后供 warp 使用
+    m_flow_median_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
+    if (!m_flow_median_dispatcher->initialize(m_device)) return false;
+
+    rhi::compute_shader_config flow_median_config;
+    flow_median_config.shader_source = shaders::get_flow_median_shader(m_backend_type);
+    flow_median_config.local_size_x = 16;
+    flow_median_config.local_size_y = 16;
+    flow_median_config.name = "flow_median";
+    if (!m_flow_median_dispatcher->set_shader(flow_median_config)) return false;
 
     m_warp_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
     if (!m_warp_dispatcher->initialize(m_device)) return false;

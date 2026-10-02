@@ -25,10 +25,12 @@ namespace gpu {
 // GPU 后端类型枚举（在 compute_shaders.h 中定义）
 // enum class gpu_backend_type { none, directx12, opengl, vulkan, cpu };
 
-// 纹理/staging 缓存（R3：LRU 8，完整定义在 gpu_backend.cpp CV::gpu 命名空间，
-// 此处仅前置声明——避免公有头引入后端具体类型）。缓存键含槽位字段区分同一次
-// 调用内并存的资源：GL 槽位 = 绑定点（0/1 通用，光流 refine 另用 2/3）；
-// DX12 槽位 = 绑定点<<1 | 读回位（编码细节见 gpu_backend.cpp）
+// 纹理/staging 缓存（R3：LRU；R9：容量 64 + 插帧中间纹理独立槽位段，完整定义
+// 在 gpu_backend.cpp CV::gpu 命名空间，此处仅前置声明——避免公有头引入后端具体
+// 类型）。缓存键含槽位字段区分同一次调用内并存的资源：GL 槽位 = 绑定点（0/1
+// 通用，光流 refine 另用 2/3）；DX12 槽位 = 绑定点<<1 | 读回位；插帧中间纹理
+// 另用 64+（逐层段）/128+（逐中间帧段）独立编码段（编码细节与最大并存键数
+// 验证见 gpu_backend.cpp make_layer_slot/make_frame_slot）
 struct gpu_texture_cache;
 
 // GPU 设备信息
@@ -128,8 +130,10 @@ private:
     std::shared_ptr<rhi::device> m_device;
     GpuDeviceInfo m_device_info;
 
-    // 纹理/staging 缓存（R3：LRU 8；声明在 dispatchers 之前，析构时 dispatchers
-    // 先销毁、缓存后清空，保证批内/调用栈上引用缓存的命令缓冲不悬垂）
+    // 纹理/staging 缓存（R3：LRU；R9 起容量 64：插帧 levels=3/N=4 最大并存 30 键，
+    // 其余为全库共享时其他算子残留键的余量，避免驱逐在用对象；
+    // 声明在 dispatchers 之前，析构时 dispatchers 先销毁、缓存后清空，保证批内/
+    // 调用栈上引用缓存的命令缓冲不悬垂）
     std::unique_ptr<gpu_texture_cache> m_tex_cache;
 
 #ifdef _WIN32
@@ -154,6 +158,10 @@ private:
     // 层间流转全程 GPU 内完成（替代 CPU readback→resize→upload 往返），
     // 供 DX12 合并插帧路径（generate_interpolated_frame_dx12_impl）使用
     std::unique_ptr<rhi::compute_shader_dispatcher> m_flow_upsample_dispatcher;
+    // 光流场中值滤波管线（R8）：L0 最终层流 3×3 中值滤波（edge-preserving），
+    // 抑制块匹配整数量化 + 逐像素独立 SAD 的孤立噪点（实机边缘抖动根因），
+    // 滤波后的流再进 warp
+    std::unique_ptr<rhi::compute_shader_dispatcher> m_flow_median_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_warp_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_blend_dispatcher;
 };

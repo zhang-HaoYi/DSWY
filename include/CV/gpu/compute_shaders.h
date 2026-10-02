@@ -17,6 +17,7 @@
 // - shaders/motion_compensate_shader.h 光流运动补偿（前向扭曲）
 // - shaders/frame_blend_shader.h       帧加权混合
 // - shaders/flow_upsample_shader.h     光流初值上采样（R5）
+// - shaders/flow_median_shader.h       光流场中值滤波（R8）
 
 #pragma once
 
@@ -28,6 +29,7 @@
 #include "shaders/motion_compensate_shader.h"
 #include "shaders/frame_blend_shader.h"
 #include "shaders/flow_upsample_shader.h"
+#include "shaders/flow_median_shader.h"
 
 namespace CV {
 namespace gpu {
@@ -70,6 +72,12 @@ inline const char* get_optical_flow_refine_shader(gpu_backend_type backend) {
 inline const char* get_flow_upsample_shader(gpu_backend_type backend) {
     return (backend == gpu_backend_type::directx12) ?
            k_flow_upsample_hlsl : k_flow_upsample_glsl;
+}
+
+// 光流场中值滤波（R8）：directx12 走 HLSL，其余后端走 GLSL
+inline const char* get_flow_median_shader(gpu_backend_type backend) {
+    return (backend == gpu_backend_type::directx12) ?
+           k_flow_median_hlsl : k_flow_median_glsl;
 }
 
 // 运动补偿：directx12 走 HLSL，其余后端走 GLSL
