@@ -58,7 +58,7 @@ stereo.stop();
 
 ## GPU 加速后端（gpu/）
 
-`GpuBackend`（经 `ComputeManager` 单例）提供 RHI OpenGL/DX12 双后端 compute 加速，便捷入口 `CV/gpu/gpu.h`。
+`GpuBackend`（经 `ComputeManager` 单例）提供 RHI OpenGL/DX12 双后端 compute 加速，便捷入口 `CV/gpu/gpu.h`（header-only inline 转发层；2026-10-02 已修复陈旧引用并经 demo 目标验证可编译——include 改指 `gpu_backend_decl.h` 防 header-only 分支与库内 gpu_backend.obj 重复定义（LNK2005）、`interpolate_fixed` 陈旧名更新为 `interpolate`、`cas_sharpen` 转发恢复；两个实时相机 demo（`tests/cv/test_cv_camera_*.cpp`）是首个真实 include gpu.h 的编译单元，其 inline 函数已全部实例化验证）。
 
 ```cpp
 #include "CV/gpu/gpu.h"

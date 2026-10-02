@@ -44,7 +44,7 @@ include/CV/
 │   ├── compute_shaders.h    # 门面：gpu_backend_type 枚举 + get_xxx_shader 选择器转发（对外路径不变）
 │   ├── gpu_backend.h/.cpp   # GpuBackend 类（实现 src/CV/gpu/gpu_backend.cpp：Dx12ComputeFramework 三段式提交 / tile 切分 / gpu_texture_cache 双 LRU / 金字塔光流）
 │   ├── gpu_backend_decl.h   # 编译库模式声明（API 面：GpuBackend / ComputeManager）
-│   └── gpu.h                # 便捷入口（initialize / upscale / cas_sharpen / interpolate_frame(s)）
+│   └── gpu.h                # 便捷入口（initialize / upscale / upscale_by_ratio / cas_sharpen / interpolate_frame(s)），2026-10-02 修复陈旧引用并经 demo 目标验证可编译
 ├── camera/                  # 相机采集
 │   ├── camera_base.h        # CameraBase 基类
 │   ├── rgb_camera.h         # RgbCamera（OpenCV VideoCapture）
@@ -279,7 +279,7 @@ CV::gpu::get_backend_info();                  // 设备摘要
 CV::gpu::upscale(input, 1920, 1080, cfg);     // Lanczos 放大（GPU 失败自动回退 CPU）
 CV::gpu::cas_sharpen(input, cfg);             // CAS 锐化（cfg.sharpness∈[0,2]、contrast∈[0,1]，GPU 内夹取对齐 CPU；无 CPU 回退，失败返回空 Mat）
 CV::gpu::interpolate_frame(prev, curr, 0.5f); // 单帧插值：光流 → 双向 warp → 帧混合
-CV::gpu::interpolate_frames(prev, curr, 2);   // 2x 插帧（GPU 全败回退 CPU interpolate_fixed）
+CV::gpu::interpolate_frames(prev, curr, 2);   // 2x 插帧（GPU 全败回退 CPU CV::interpolation::interpolate）
 
 // 类接口（compute_optical_flow / motion_compensate / blend_frames 仅在 GpuBackend 上）
 auto& backend = CV::gpu::ComputeManager::instance().get_backend();
@@ -321,4 +321,10 @@ ctest -C Debug -R test_cv_
 # ORB 实时摄像头演示
 cmake --build build --target test_cv_orb
 build/tests/Debug/cv/test_cv_orb.exe
+
+# 实时相机 GPU demo ×2（交互式 GUI，需摄像头硬件；无摄像头时打印提示后正常退出）
+# 经 CV/gpu/gpu.h 真实 include 编译（gpu.h 修复后的可编译性验证载体），链接补 GLEW::GLEW + OpenGL::GL
+cmake --build build --target test_cv_camera_interpolation test_cv_camera_upscale
+build/tests/Debug/cv/test_cv_camera_interpolation.exe   # 3x 插帧对比（argv[1] 可指定相机 id，ESC 退出）
+build/tests/Debug/cv/test_cv_camera_upscale.exe         # 2x 超分对比（argv[1] 可指定相机 id，退出打印 FPS 统计）
 ```

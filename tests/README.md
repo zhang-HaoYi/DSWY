@@ -114,6 +114,20 @@ YAML 加载 + `.pt`/`.json` 保存验证。
 
 验证 GL 缓冲池三要素：acquire→release→retire→acquire 复用；release 未 retire 不得复用；多尺寸各归各桶。
 
+### test_cv_camera_interpolation / test_cv_camera_upscale - 实时相机 GPU demo（交互式）
+
+两个交互式 GUI demo，**需摄像头硬件**，主要用于手动运行观察 GPU 效果（无摄像头时打印提示后正常退出，不算失败）：
+
+- `test_cv_camera_interpolation`：实时采集 + `CV::gpu::interpolate_frames(prev, curr, 3)` 插帧（3x），双窗口对比（原始帧 / 插帧），帧缓存无新帧时跳过插帧，ESC 退出
+- `test_cv_camera_upscale`：实时采集 + `CV::gpu::upscale_by_ratio(frame, 2.0f)` 超分（2x），双窗口对比（原始 / 超分 2x），退出时打印 FPS 统计
+- 共同逻辑：启动时经 `tests/cv/camera_probe.h` 薄转发库内置 `CV::enumerate_cameras`（探测 id 0~4，含读帧校验）列出可用相机，默认第一台，argv[1] 可指定；GPU 初始化失败自动 CPU 回退并提示
+
+**用法**：
+```bash
+test_cv_camera_interpolation [camera_id]
+test_cv_camera_upscale [camera_id]
+```
+
 ## 依赖关系
 
 - `mylib_ai_network`: AI 网络核心库

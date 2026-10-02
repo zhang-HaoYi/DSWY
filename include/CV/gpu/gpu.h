@@ -1,6 +1,9 @@
 #pragma once
 
-#include "gpu_backend.h"
+// ComputeManager/GpuBackend 的实现均在 gpu_backend.cpp（库模式，decl 声明）。
+// 不能包含 gpu_backend.h 的 header-only 分支：其 inline 的 ComputeManager
+// 方法与 gpu_backend.obj 重复定义（LNK2005），且类布局与库不一致。
+#include "gpu_backend_decl.h"
 #include "../scaling/image_scaling.h"
 #include "../interpolation/frame_interpolation.h"
 #include <opencv2/opencv.hpp>
@@ -80,7 +83,7 @@ inline std::vector<cv::Mat> interpolate_frames(const cv::Mat& prev, const cv::Ma
         // GPU 全部失败，回退到 CPU
     }
     // CPU 回退
-    return CV::interpolation::interpolate_fixed(prev, curr, factor, config).value_or(std::vector<cv::Mat>{});
+    return CV::interpolation::interpolate(prev, curr, factor, config).value_or(std::vector<cv::Mat>{});
 }
 
 }
