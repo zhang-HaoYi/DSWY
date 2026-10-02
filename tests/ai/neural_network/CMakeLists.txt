@@ -1071,6 +1071,24 @@ target_link_libraries(test_yolov8_collapse_window_probe PRIVATE
 add_test(NAME test_yolov8_collapse_window_probe COMMAND test_yolov8_collapse_window_probe)
 
 # ------------------------------------------------------------------------------
+# train/val 双侧同频评估探针（lr001_w3 锚臂 vs lr0005_w3 塌缩臂，epochs=60 /
+# val_interval=5 每评估点 train 2 + val 2 同批出 [VAL-VIS]，4.ndjson 原生 2训2验，
+# 判塌缩瞬间 train 侧框位（dcx/dcy）是否与 val 同步跳走；
+# 产物 build/_train_side/<arm>/，train 侧逐样本 PNG 名 train_epoch_N_s<idx>.png）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_train_side_probe
+    SOURCES test_yolov8_train_side_probe.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_train_side_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_train_side_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_train_side_probe COMMAND test_yolov8_train_side_probe)
+
+# ------------------------------------------------------------------------------
 # 批可视化逐格渲染 / 拼图 offset 确定性测试（快测，不训练）
 # 钉住「样本 1 的框必须落在画布右半区」→ 排除 compose_grid 坐标错位嫌疑
 # ------------------------------------------------------------------------------
