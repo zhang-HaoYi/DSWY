@@ -1408,16 +1408,18 @@ cv::Mat compute_optical_flow_dx12_impl(rhi::device* device,
             // 行为——保证集合仅含 R32_* 单通道格式，RG32_FLOAT load 依赖可选特性
             // TypedUAVLoadAdditionalFormats（initialize 已检测，不支持时入口强制
             // 单层 full-search，多层路径仅在特性可用时进入）。
-            // staging 走 LRU 缓存复用（槽位 = binding<<1 | 读回位，各层尺寸不同
-            // 缓存 key 不冲突）；upload 复用前提是上次已归位 COMMON（第③段闭环）
+            // staging 走 LRU 缓存复用（槽位 = binding<<1 | 读回位：full-search
+            // 输出 = binding2<<1|1 = slot 5，refine 初值流 = slot 4，refine 输出
+            // = slot 7；各层尺寸不同，缓存 key 不冲突）；upload 复用前提是上次
+            // 已归位 COMMON（第③段闭环）
             auto& prev_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
                 lw, lh, rhi::texture_format::r8g8b8a8_unorm, 0, false);
             auto& curr_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
                 lw, lh, rhi::texture_format::r8g8b8a8_unorm, 1, false);
-            // binding 2：full-search 层为 flow 输出（readback），refine 层为
-            // initial_flow 输入（upload）
+            // binding 2：full-search 层为 flow 输出（readback，读回位取反为
+            // !refine），refine 层为 initial_flow 输入（upload）
             auto& bind2_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
-                lw, lh, rhi::texture_format::r32g32_float, 2, refine);
+                lw, lh, rhi::texture_format::r32g32_float, 2, !refine);
             // refine 的 flow 输出走 binding 3 独立 readback staging
             auto& flow_staging = refine
                 ? acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
