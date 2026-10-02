@@ -309,7 +309,7 @@ backend.blend_frames(f1, f2, t);            // 帧混合
 
 **批模式 view 保活（关键维护陷阱，P0 教训）**：批内多 pass 的 texture view 若为局部对象，pass1 析构后 pass2 新建恰好同地址（`make_unique` 堆 LIFO），而 RHI 描述符缓存指纹用 view 对象指针 ⇒ pass2 错误复用 pass1 的描述符集（反向纹理永不写入，静默垃圾输出，无任何报错）。约束：**批内多 pass 的 view 创建即入 `view_keepalive` 容器保活至批尾**（`run_batch` 内，析构晚于 `end_batch_submit` 的 `submit_and_wait`）；同理插帧中间纹理 8 个局部持有不走 `gpu_texture_cache`（容量 8 不够并存，避免驱逐悬垂）。
 
-**遮挡感知混合（R10，R10b 勘误）**：DX12 合并多帧插帧新增遮挡感知 blend，消除运动边缘拖尾伪影（面条）。原理：运动边缘处像素在一帧可见、在另一帧被遮挡，固定 (1−t, t) 权重混合会把不该出现的补偿内容拉进边缘形成拖尾——流一致性检测以「沿前向流投影 → 沿后向流折返」的往返误差计算可靠度 vis=clamp((k_vis_err_high−err)/(k_vis_err_high−k_vis_err_low),0,1)（`k_vis_err_low`=0.5、`k_vis_err_high`=2.0：err<0.5 全可靠、>2.0 全不可靠、中间线性过渡；R10b 由二值硬阈值 1.0 像素改为软坡度——二值 vis 在边缘逐帧 0/1 跳变产生果冻感），单 dispatch 一次产出正反两张可见性图（新着色器 `shaders/flow_consistency_shader.h`）；遮挡 blend（新着色器 `shaders/frame_blend_occlusion_shader.h`，5 绑定：双补偿帧 + 双 vis + 输出，R10b 起不读光流场）按 w1=(1−t)·vis1、w2=t·vis2 归一化加权（sum<1e-4 回退固定权重；vis 在 coord 直读——warp 用的就是 coord 处的流，可靠度同定义于 coord 像素上，R10b 弃用经 warp 目标点的间接采样：边缘错位 1~2px 致门控与内容错配 → 碎片化）。
+**遮挡感知混合（R10，R10b 勘误）**：DX12 合并多帧插帧新增遮挡感知 blend，消除运动边缘拖尾伪影（面条）。原理：运动边缘处像素在一帧可见、在另一帧被遮挡，固定 (1−t, t) 权重混合会把不该出现的补偿内容拉进边缘形成拖尾——流一致性检测以「沿前向流投影 → 沿后向流折返」的往返误差计算可靠度 vis=clamp((k_vis_err_high−err)/(k_vis_err_high−k_vis_err_low),0,1)（`k_vis_err_low`=0.5、`k_vis_err_high`=2.0：err<0.5 全可靠、>2.0 全不可靠、中间线性过渡；R10b 由二值硬阈值 1.0 像素改为软坡度——二值 vis 在边缘逐帧 0/1 跳变产生果冻感），单 dispatch 一次产出正反两张可见性图（新着色器 `shaders/flow_consistency_shader.h`）；遮挡 blend（新着色器 `shaders/frame_blend_occlusion_shader.h`，5 绑定：双补偿帧 + 双 vis + 输出，R10b 起不读光流场）按 w1=(1−t)·vis1、w2=t·vis2 归一化加权（sum<1e-4 回退固定权重；vis 在 coord 直读——warp 用的就是 coord 处的流，可靠度同定义于 coord 像素上，R10b 弃用经 warp 目标点的间接采样：边缘错位 1~2px 致门控与内容错配 → 碎片化）。**R12 确认根因为 warp 方向**：上述面条/碎片化最终根因是 warp 符号方向（前向流 gather 须传负 ratio，见下「warp 符号方向修复」节），R8~R11 各轮属症状缓解。
 
 | 项 | 说明 |
 |----|------|
@@ -322,7 +322,7 @@ backend.blend_frames(f1, f2, t);            // 帧混合
 
 **金字塔光流**（R4，`k_optical_flow_refine_glsl/hlsl`）：粗到细金字塔，顶层（最粗层）全搜索块匹配，其余各层以「上层 flow ×2 上采样」为初值、±2 像素局部搜索取 SAD 最小（`m_flow_refine_dispatcher` 与顶层 `m_flow_dispatcher` 配对；R5 起上采样由 GPU `flow_upsample_shader.h`（rg32f 双线性）完成，不再回 CPU resize）。配置 `CV::interpolation::config::pyramid_levels`：默认 2，clamp[1,4]，最粗层任一维 <32px 自动减层；`pyramid_levels==1` 行为与旧版纯全搜索完全一致；R6 合并提交泛化支持 levels==3（顶层 160×120，较 levels=2 顶层 320×240 全搜索 ±16 穷举 ≈540 亿次 SAD 运算量降 30 倍；实时相机 demo 显式 `pyramid_levels=3`，库默认仍 2；levels≤2/1 回归不变）。DX12 检测 `TypedUAVLoadAdditionalFormats`（initialize 时检测一次并缓存），不支持时 refine 层对 initial_flow 的 R32G32_FLOAT UAV load 非保证行为（老设备静默返 0）⇒ 自动回退 levels=1 并 `_war` 告警。
 
-**亚像素光流**（R11，`flow_subpixel`）：整数格点光流使双向 warp 边缘错位 ±0.5px，遮挡门控切换时运动边缘碎片化（R10b 后残余根因）→ `optical_flow_shader.h` 四个着色器（full-search/refine × GLSL/HLSL）在 argmin 后对 x/y 两轴独立抛物线拟合，输出流=(整数 argmin+delta)：
+**亚像素光流**（R11，`flow_subpixel`）：整数格点光流使双向 warp 边缘错位 ±0.5px，遮挡门控切换时运动边缘碎片化（当时归因于流精度，**R12 确认根因为 warp 方向**，见下节）→ `optical_flow_shader.h` 四个着色器（full-search/refine × GLSL/HLSL）在 argmin 后对 x/y 两轴独立抛物线拟合，输出流=(整数 argmin+delta)：
 
 | 项 | 说明 |
 |----|------|
@@ -333,6 +333,16 @@ backend.blend_frames(f1, f2, t);            // 帧混合
 | 开关与等价性 | `interpolation_config.h` 新增 `flow_subpixel`（默认 true）；关闭时跳过 4 次额外 SAD、行为与 R10 完全一致 |
 | 调用点 | 6 处全部传 `config.flow_subpixel`（GL 单帧×2、DX12 单帧×2、DX12 合并×2），GL/DX12 行为一致 |
 | 下游兼容 | 零改动——flow_upsample 双线性、flow_median 分数中值、R10 一致性软坡度对分数流天然兼容 |
+
+**warp 符号方向修复**（R12，Fixed · P0 语义缺陷，根因级）：R8~R11 各轮边缘伪影修复（中值滤波/相邻对/遮挡门控/亚像素）均为症状治疗，根因在 warp 符号方向——光流为**前向流**（GPU block_sad 与 CPU Farneback 均满足 flow(x)≈curr(x+f(x))），插帧的 gather（读取式）反向重构正确采样点为 s=x−t·F_fwd(x)；而公共 warp 原语（`motion_compensate_shader.h`）实现为 `target=coord+flow·ratio`（加号），插帧调用点传正 ratio ⇒ warp(prev) 内容沿运动反向偏移 2t·d、warp(curr) 偏移 2(1−t)·d，t=0.5 时两副本相距 2d 且随 t 发散 → 面条/碎片化。
+
+| 项 | 说明 |
+|----|------|
+| 为何长期未被发现 | 静态区域位移 d=0，warp 恒等不受影响 ⇒ 画面整体可用、仅运动内容出鬼影；编译与静态对拍均无法暴露 |
+| 修复方式 | **调用点传负 ratio，公共 warp 原语语义不动**——原语另有非插帧调用者，改原语符号会破坏其语义契约 |
+| 受影响调用点 | GPU 侧 7 处：DX12 合并插帧 2 处（−t / −(1−t)）、GL 单帧插帧 1 处、levels==4 回退与其他后端路径 4 处；CPU 侧 2 处（`frame_interpolation.cpp` 正反向分支）；DX12 单帧 API 转发合并 impl 自动修复 |
+| 验证方式 | 质量门 PASS；CPU 流方向核实——`cv::calcOpticalFlowFarneback(prev, curr)` 为前向约定（flow(x)≈curr(x+f(x))），取负正确（frame_interpolation.cpp:41-50） |
+| 维护约束 | 新增/修改 warp 类调用时，必须以「内容从哪帧的哪个坐标来」推一遍符号；任何静态验证手段均无法暴露此错误，只有运动内容可见（ADR 已登记） |
 
 **Push constant 约定**：GLSL uniform 一律命名 `push_constant_1_N`（全 int，N 与 HLSL cbuffer b0 字段顺序严格一致；float 参数以 uint32 位表示传入，着色器侧按位还原）。GL/DX12 共用同一套 `make_xxx_push_constants` 构造（与 AI 模块约定一致）——新增着色器参数时两份着色器文本与构造函数三处须同步。
 

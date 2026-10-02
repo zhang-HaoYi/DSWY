@@ -84,6 +84,6 @@ CV::gpu::interpolate_frames(prev, curr, 2);     // 2x 插帧（GPU 全败回退 
 
 **金字塔光流**：`CV::interpolation::config::pyramid_levels`（默认 2，clamp[1,4]，最粗层 <32px 自动减层）——顶层全搜索，其余各层以「上层 flow ×2 上采样（R5 起 GPU `flow_upsample_shader` 完成，不回 CPU）」为初值 ±2 像素局部细化；levels==3 顶层 160×120，较 levels=2（顶层 320×240 全搜索 ±16 穷举 ≈ 540 亿次 SAD）运算量降 30 倍，实时相机 demo 显式 `pyramid_levels=3`（库默认 2 不动）；`pyramid_levels==1` 与旧版纯全搜索行为一致；DX12 不支持 `TypedUAVLoadAdditionalFormats` 时自动回退单层并告警。
 
-**亚像素光流（R11）**：`optical_flow_shader.h` 四个着色器（full-search/refine × GLSL/HLSL）在整数 argmin 后对 x/y 两轴独立抛物线拟合 `delta=clamp(0.5·(sad_m−sad_p)/(sad_m−2·sad0+sad_p),−0.5,0.5)`（denom≤1e-3 时取 0；±1 邻域越界先 clamp 回搜索范围——边界退化为有界单侧外推），输出流=整数 argmin+delta，消除整数格点 warp 边缘 ±0.5px 错位；配置 `flow_subpixel`（默认 true）关闭时与 R10 行为完全一致，下游（上采样/中值滤波/遮挡一致性）对分数流天然兼容零改动。
+**亚像素光流（R11）**：`optical_flow_shader.h` 四个着色器（full-search/refine × GLSL/HLSL）在整数 argmin 后对 x/y 两轴独立抛物线拟合 `delta=clamp(0.5·(sad_m−sad_p)/(sad_m−2·sad0+sad_p),−0.5,0.5)`（denom≤1e-3 时取 0；±1 邻域越界先 clamp 回搜索范围——边界退化为有界单侧外推），输出流=整数 argmin+delta，消除整数格点 warp 边缘 ±0.5px 错位；配置 `flow_subpixel`（默认 true）关闭时与 R10 行为完全一致，下游（上采样/中值滤波/遮挡一致性）对分数流天然兼容零改动。R12 修正 warp 采样方向：光流为前向流、gather 重构采样点应为 `coord−ratio·flow`（减号），插帧各调用点已改传负 ratio（公共 warp 原语语义不动）——此前传正 ratio 使 warp 内容沿运动反向偏移（面条/碎片化的根因）。
 
 **Push constant 约定**：GLSL uniform 一律命名 `push_constant_1_N`（全 int，float 参数以 uint32 位表示），N 与 HLSL cbuffer b0 字段顺序严格一致，GL/DX12 共用同一套 `make_xxx_push_constants` 构造（与 AI 模块约定一致）。

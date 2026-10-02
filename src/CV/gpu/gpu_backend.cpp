@@ -944,7 +944,10 @@ cv::Mat blend_frames_opengl_impl(rhi::device* device,
 //      end_batch_submit 批尾一次同步）：正反光流各自 3×3 中值滤波，两者读
 //      不同输入、写不同输出，批内无 image 写读依赖；warp 输入改为滤波后流
 //   ③ warp1 + warp2 录入批次（批尾一次同步）：两者读不同输入、写不同输出，
-//      批内无 image 写读依赖
+//      批内无 image 写读依赖；【R12】ratio 传负值（-time_ratio /
+//      -(1-time_ratio)）：gather 反向重构采样点为 coord − ratio·flow（减号），
+//      warp 原语为加号，前向流须取负——传正 ratio 内容反向偏移 2t·d（鬼影/
+//      面条根因，与 DX12 合并插帧路径同一修复）
 //   ④ blend 独立同步执行——批内 image 写读依赖（warp 输出→blend 输入）无屏障
 //      保障（rhi 批内 UAV barrier 仅覆盖 storage buffer，GL 描述符 image 绑定
 //      不进 dirty 集合），故 blend 不与 warp 同批，待 warp 批尾同步后执行；
@@ -1144,7 +1147,12 @@ cv::Mat generate_interpolated_frame_opengl_impl(
                 warp_dispatcher->bind_storage_image(1, &flow_back_median_tex);
                 warp_dispatcher->bind_storage_image(2, &out2_tex);
             }
-            const float ratio = (pass == 0) ? time_ratio : 1.0f - time_ratio;
+            // 【R12 符号修复】gather 反向重构：采样点为 coord − ratio·flow（减号），
+            // warp 原语为加号，前向流须传负 ratio——pass 0 用 F_fwd warp prev 传
+            // -time_ratio；pass 1 用 F_bwd warp curr 传 -(1-time_ratio)。传正
+            // ratio 会使内容沿运动反向偏移 2t·d（鬼影/面条根因，与 DX12 合并
+            // 插帧路径同一修复）
+            const float ratio = (pass == 0) ? -time_ratio : -(1.0f - time_ratio);
             for (int ty = 0; ty < grid.tiles_y && warp_ok; ++ty) {
                 for (int tx = 0; tx < grid.tiles_x && warp_ok; ++tx) {
                     const int offset_x = tx * grid.tile_w;
@@ -2174,10 +2182,13 @@ cv::Mat cas_sharpen_dx12_impl(rhi::device* device,
 //      visFwd,visBwd)，4 view（读正反流、写正反 vis），→ end（同步 +1）
 //      批内依赖：读 ⑦/⑥流（跨批已同步），读写纹理互不相交，无批内写读依赖；
 //      批间：blend 读 ⑦½输出（end 同步保障）
-//   ⑧ 批 warp_dispatcher：每时刻 2 个 dispatch——warp(prevL0,flowFwdM→out1_i,t_i)
-//      + warp(currL0,flowBwdM→out2_i,1-t_i)，共 2N 个 dispatch → end（同步 8）
+//   ⑧ 批 warp_dispatcher：每时刻 2 个 dispatch——正向补偿 prev → out1_i，
+//      反向补偿 curr → out2_i，共 2N 个 dispatch → end（同步 8）
 //      批内依赖：读 ⑦流与 ①帧（均跨批已同步）；各 dispatch 写不同输出纹理，
 //      无批内写读依赖
+//      【R12】ratio 传负值（-t_i / -(1-t_i)）：gather 反向重构采样点为
+//      coord − ratio·flow（减号），warp 原语为加号，前向流须取负——传正
+//      ratio 内容反向偏移 2t·d（鬼影/面条根因）
 //   ⑨ 批 blend_dispatcher（R10 分支化）：每时刻 1 个 dispatch——
 //      occlusion_aware=true 时走 blend_occlusion_dispatcher：blendOcclusion(
 //      out1_i,out2_i,visFwd,visBwd→blend_i,t_i)，权重由着色器按可见性图
@@ -3113,17 +3124,22 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                                                     *vis_fwd_staging, *vis_bwd_staging,
                                                     views);
             })) return {};
-        // ⑧ warp 批：每中间帧 2 个 dispatch——正向以 t_i 补偿 prev → out1_i，
-        // 反向以 1-t_i 补偿 curr → out2_i（共 2N 个，批内写不同输出纹理无依赖；
+        // ⑧ warp 批：每中间帧 2 个 dispatch——正向补偿 prev → out1_i，
+        // 反向补偿 curr → out2_i（共 2N 个，批内写不同输出纹理无依赖；
         // 光流与 time_ratio 无关，R7 起全链路只算一次、按时刻批内展开）
+        // 【R12 符号修复】gather 反向重构语义：I_t(x) = prev(s)，s + t·F_fwd(s) = x
+        // → 采样点 s ≈ x − t·F_fwd(x)，为减号；warp 原语（motion_compensate
+        // 着色器）为加号（target = coord + flow·ratio），故前向流须传负 ratio
+        //（-t / -(1-t)），否则内容沿运动反向偏移 2t·d，t=0.5 时两副本相距
+        // 2d 且随 t 发散 → 鬼影/面条/碎片化
         if (!run_batch(warp_dispatcher, "warp", 6 * frame_count,
                        [&](view_keepalive_list& views) -> bool {
                 for (size_t i = 0; i < frame_count; ++i) {
                     const float t = time_ratios[i];
                     if (!record_warp_pass(prev_staging, warp_flow_fwd,
-                                          *out1_staging[i], t, views) ||
+                                          *out1_staging[i], -t, views) ||
                         !record_warp_pass(curr_staging, warp_flow_bwd,
-                                          *out2_staging[i], 1.0f - t, views)) {
+                                          *out2_staging[i], -(1.0f - t), views)) {
                         return false;
                     }
                 }
@@ -3522,25 +3538,30 @@ cv::Mat GpuBackend::generate_interpolated_frame(const cv::Mat& prev, const cv::M
         }
         // levels==4 深金字塔：保持逐级同步组合路径（单算子 impl 行为不变，
         // 正确性优先；640×480 默认 levels≤3 不会进入）
+        // 【R12 符号修复】插帧式反向重构（前向流 + 公共加号原语）ratio 取负，
+        // 语义同合并 impl 的 ⑧ 批注释；GpuBackend::motion_compensate 公共
+        // API 本身语义不变
         cv::Mat flow = compute_optical_flow(prev, curr, effective);
         if (flow.empty()) return cv::Mat();
 
-        cv::Mat warped_prev = motion_compensate(prev, flow, time_ratio);
+        cv::Mat warped_prev = motion_compensate(prev, flow, -time_ratio);
 
         cv::Mat flow_back = compute_optical_flow(curr, prev, effective);
-        cv::Mat warped_curr = motion_compensate(curr, flow_back, 1.0f - time_ratio);
+        cv::Mat warped_curr = motion_compensate(curr, flow_back, -(1.0f - time_ratio));
 
         return blend_frames(warped_prev, warped_curr, time_ratio);
     }
 #endif
 
+    // 其他后端（非 GL/DX12 主路径）：逐算子组合
+    // 【R12 符号修复】同上，ratio 取负
     cv::Mat flow = compute_optical_flow(prev, curr, config);
     if (flow.empty()) return cv::Mat();
 
-    cv::Mat warped_prev = motion_compensate(prev, flow, time_ratio);
+    cv::Mat warped_prev = motion_compensate(prev, flow, -time_ratio);
 
     cv::Mat flow_back = compute_optical_flow(curr, prev, config);
-    cv::Mat warped_curr = motion_compensate(curr, flow_back, 1.0f - time_ratio);
+    cv::Mat warped_curr = motion_compensate(curr, flow_back, -(1.0f - time_ratio));
 
     return blend_frames(warped_prev, warped_curr, time_ratio);
 }
@@ -3613,9 +3634,10 @@ std::vector<cv::Mat> GpuBackend::generate_interpolated_frames(const cv::Mat& pre
 
         std::vector<cv::Mat> outputs;
         outputs.reserve(time_ratios.size());
+        // 【R12 符号修复】插帧式反向重构 ratio 取负（语义同合并 impl ⑧ 批注释）
         for (float t : time_ratios) {
-            cv::Mat warped_prev = motion_compensate(prev, flow_fwd, t);
-            cv::Mat warped_curr = motion_compensate(curr, flow_back, 1.0f - t);
+            cv::Mat warped_prev = motion_compensate(prev, flow_fwd, -t);
+            cv::Mat warped_curr = motion_compensate(curr, flow_back, -(1.0f - t));
             cv::Mat frame = blend_frames(warped_prev, warped_curr, t);
             if (frame.empty()) return {};
             outputs.push_back(std::move(frame));
@@ -3625,6 +3647,7 @@ std::vector<cv::Mat> GpuBackend::generate_interpolated_frames(const cv::Mat& pre
 #endif
 
     // 其他后端：光流各算一次 + 逐比率单算子组合（与单帧路径同一语义）
+    // 【R12 符号修复】同上，ratio 取负
     cv::Mat flow_fwd = compute_optical_flow(prev, curr, config);
     if (flow_fwd.empty()) return {};
     cv::Mat flow_back = compute_optical_flow(curr, prev, config);
@@ -3633,8 +3656,8 @@ std::vector<cv::Mat> GpuBackend::generate_interpolated_frames(const cv::Mat& pre
     std::vector<cv::Mat> outputs;
     outputs.reserve(time_ratios.size());
     for (float t : time_ratios) {
-        cv::Mat warped_prev = motion_compensate(prev, flow_fwd, t);
-        cv::Mat warped_curr = motion_compensate(curr, flow_back, 1.0f - t);
+        cv::Mat warped_prev = motion_compensate(prev, flow_fwd, -t);
+        cv::Mat warped_curr = motion_compensate(curr, flow_back, -(1.0f - t));
         cv::Mat frame = blend_frames(warped_prev, warped_curr, t);
         if (frame.empty()) return {};
         outputs.push_back(std::move(frame));

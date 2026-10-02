@@ -152,7 +152,11 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
     cv::Mat fast_motion_mask_f;
     fast_motion_mask.convertTo(fast_motion_mask_f, CV_32F, 1.0 / 255.0);
 
-    auto warp_result = motion_compensate(prev_frame, flow, time_ratio);
+    // 【R12 符号修复】插帧式反向重构（gather）：采样点为 coord − ratio·flow
+    //（减号），motion_compensate 原语为加号（target = p + flow·ratio），
+    // 前向流须传负 ratio——传正 ratio 内容沿运动反向偏移 2t·d（鬼影/面条
+    // 根因，与 GPU 插帧路径同一修复；原语公共语义不变）
+    auto warp_result = motion_compensate(prev_frame, flow, -time_ratio);
     if (!warp_result) {
         print(MES::_err, "<CV_Interpolation> generate_intermediate: 运动补偿失败");
         return mylib::result<cv::Mat, cv_error>::failure(
@@ -174,7 +178,8 @@ mylib::result<cv::Mat, cv_error> generate_intermediate(
         print(MES::_war, "<CV_Interpolation> generate_intermediate: 反向光流计算失败，使用单向补偿");
         warped_curr = curr_frame.clone();
     } else {
-        auto back_warp_result = motion_compensate(curr_frame, flow, 1.0f - time_ratio);
+        // 【R12 符号修复】同上，反向分支 ratio 亦取负
+        auto back_warp_result = motion_compensate(curr_frame, flow, -(1.0f - time_ratio));
         if (!back_warp_result) {
             warped_curr = curr_frame.clone();
         } else {
