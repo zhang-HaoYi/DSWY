@@ -1053,6 +1053,24 @@ target_link_libraries(test_yolov8_lr_ablation PRIVATE
 add_test(NAME test_yolov8_lr_ablation COMMAND test_yolov8_lr_ablation)
 
 # ------------------------------------------------------------------------------
+# 塌缩窗口双臂细粒度探针（lr001_w3 锚臂 vs lr0005_w3 塌缩臂，epochs=60 /
+# val_interval=5 共 12 个 val 点覆盖 e25-e50 窗口，4.ndjson 原生 2训2验，
+# 同条件对照 [VAL-VIS] meanBestIoU / val_loss / nPred / maxConf / dcx dcy；
+# 产物 build/_collapse_window/<arm>/）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_collapse_window_probe
+    SOURCES test_yolov8_collapse_window_probe.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_collapse_window_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_collapse_window_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_collapse_window_probe COMMAND test_yolov8_collapse_window_probe)
+
+# ------------------------------------------------------------------------------
 # 批可视化逐格渲染 / 拼图 offset 确定性测试（快测，不训练）
 # 钉住「样本 1 的框必须落在画布右半区」→ 排除 compose_grid 坐标错位嫌疑
 # ------------------------------------------------------------------------------
