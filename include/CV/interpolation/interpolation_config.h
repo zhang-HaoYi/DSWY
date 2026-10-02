@@ -27,6 +27,10 @@ struct config {
     // 遮挡感知混合（R10）：DX12 且设备支持 TypedUAVLoadAdditionalFormats 时
     // 生效，否则自动回退固定权重混合
     bool occlusion_aware = true;
+    // 光流亚像素抛物线拟合（R11）：full-search 与 refine 求得整数最优偏移后，
+    // 取 x/y 轴 ±1 邻域 SAD 拟合抛物线顶点得 [-0.5, 0.5] 亚像素修正；
+    // 关闭时跳过拟合（省 4 次块 SAD），流场退回整数量化（R10 及之前行为）
+    bool flow_subpixel = true;
 };
 
 } // namespace CV::interpolation

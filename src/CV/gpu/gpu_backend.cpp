@@ -334,11 +334,13 @@ inline std::vector<uint32_t> make_upscale_push_constants(
     };
 }
 
-// FlowParams（cbuffer b0）共 8 个：width/height/block_size + 4 个 tile 参数
-// （7 个 int 在前），max_disp（float，按位拷入）收尾
+// FlowParams（cbuffer b0）共 9 个：width/height/block_size + 4 个 tile 参数
+// （7 个 int 在前），max_disp（float，按位拷入）+ flow_subpixel（int 0/1，
+// R11 亚像素抛物线拟合开关）收尾
 inline std::vector<uint32_t> make_flow_push_constants(
     int width, int height, int block_size, float max_disp,
-    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y) {
+    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y,
+    bool flow_subpixel = true) {
     return {
         static_cast<uint32_t>(width),
         static_cast<uint32_t>(height),
@@ -347,16 +349,18 @@ inline std::vector<uint32_t> make_flow_push_constants(
         static_cast<uint32_t>(tile_offset_y),
         static_cast<uint32_t>(tile_end_x),
         static_cast<uint32_t>(tile_end_y),
-        float_to_bits(max_disp)
+        float_to_bits(max_disp),
+        static_cast<uint32_t>(flow_subpixel ? 1 : 0)
     };
 }
 
-// FlowRefineParams（cbuffer b0，R4）共 8 个 int：width/height/block_size/
-// search_radius + 4 个 tile 参数（无 float 参数），顺序与 HLSL cbuffer
-// 声明及 GLSL push_constant_1_0..1_7 严格一致
+// FlowRefineParams（cbuffer b0，R4）共 9 个 int：width/height/block_size/
+// search_radius + 4 个 tile 参数 + flow_subpixel（R11 亚像素拟合开关 0/1）
+// 收尾，顺序与 HLSL cbuffer 声明及 GLSL push_constant_1_0..1_8 严格一致
 inline std::vector<uint32_t> make_flow_refine_push_constants(
     int width, int height, int block_size, int search_radius,
-    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y) {
+    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y,
+    bool flow_subpixel = true) {
     return {
         static_cast<uint32_t>(width),
         static_cast<uint32_t>(height),
@@ -365,7 +369,8 @@ inline std::vector<uint32_t> make_flow_refine_push_constants(
         static_cast<uint32_t>(tile_offset_x),
         static_cast<uint32_t>(tile_offset_y),
         static_cast<uint32_t>(tile_end_x),
-        static_cast<uint32_t>(tile_end_y)
+        static_cast<uint32_t>(tile_end_y),
+        static_cast<uint32_t>(flow_subpixel ? 1 : 0)
     };
 }
 
@@ -727,14 +732,15 @@ cv::Mat compute_optical_flow_opengl_impl(rhi::device* device,
                 const int end_y = std::min(offset_y + grid.tile_h, lh);
 
                 if (refine) {
-                    // FlowRefineParams：8 个 int（无 float）
+                    // FlowRefineParams：9 个 int（无 float），末位 flow_subpixel
                     disp->set_push_constants(make_flow_refine_push_constants(
                         lw, lh, 8, k_flow_refine_search_radius,
-                        offset_x, offset_y, end_x, end_y));
+                        offset_x, offset_y, end_x, end_y, config.flow_subpixel));
                 } else {
                     // FlowParams：块匹配参数与 DX12 路径一致 block_size=8，max_disp=16.0f
                     disp->set_push_constants(make_flow_push_constants(
-                        lw, lh, 8, 16.0f, offset_x, offset_y, end_x, end_y));
+                        lw, lh, 8, 16.0f, offset_x, offset_y, end_x, end_y,
+                        config.flow_subpixel));
                 }
 
                 auto result = disp->dispatch_global(end_x - offset_x, end_y - offset_y);
@@ -1725,17 +1731,18 @@ cv::Mat compute_optical_flow_dx12_impl(rhi::device* device,
                     const int end_y = std::min(offset_y + grid.tile_h, lh);
 
                     if (refine) {
-                        // FlowRefineParams（cbuffer b0）共 8 个 int，顺序与 HLSL
-                        // cbuffer 声明严格一致（公共构造）
+                        // FlowRefineParams（cbuffer b0）共 9 个 int，顺序与 HLSL
+                        // cbuffer 声明严格一致（公共构造），末位 flow_subpixel
                         disp->set_push_constants(make_flow_refine_push_constants(
                             lw, lh, 8, k_flow_refine_search_radius,
-                            offset_x, offset_y, end_x, end_y));
+                            offset_x, offset_y, end_x, end_y, config.flow_subpixel));
                     } else {
-                        // FlowParams（cbuffer b0）共 8 个：width/height/block_size +
+                        // FlowParams（cbuffer b0）共 9 个：width/height/block_size +
                         // 4 个 tile 参数（7 个 int 在前），max_disp（float，按位拷入）
-                        // 收尾，顺序与 HLSL cbuffer 声明严格一致（公共构造）
+                        // + flow_subpixel 收尾，顺序与 HLSL cbuffer 声明严格一致（公共构造）
                         disp->set_push_constants(make_flow_push_constants(
-                            lw, lh, 8, 16.0f, offset_x, offset_y, end_x, end_y));
+                            lw, lh, 8, 16.0f, offset_x, offset_y, end_x, end_y,
+                            config.flow_subpixel));
                     }
 
                     if (!fw.dispatch(disp,
@@ -2587,7 +2594,8 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                     const int end_x = std::min(offset_x + grid.tile_w, fw_w);
                     const int end_y = std::min(offset_y + grid.tile_h, fw_h);
                     flow_dispatcher->set_push_constants(make_flow_push_constants(
-                        fw_w, fw_h, 8, 16.0f, offset_x, offset_y, end_x, end_y));
+                        fw_w, fw_h, 8, 16.0f, offset_x, offset_y, end_x, end_y,
+                        config.flow_subpixel));
                     auto result = flow_dispatcher->dispatch_global(
                         static_cast<uint32_t>(end_x - offset_x),
                         static_cast<uint32_t>(end_y - offset_y));
@@ -2691,7 +2699,7 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                     flow_refine_dispatcher->set_push_constants(
                         make_flow_refine_push_constants(
                             rw, rh, 8, k_flow_refine_search_radius,
-                            offset_x, offset_y, end_x, end_y));
+                            offset_x, offset_y, end_x, end_y, config.flow_subpixel));
                     auto result = flow_refine_dispatcher->dispatch_global(
                         static_cast<uint32_t>(end_x - offset_x),
                         static_cast<uint32_t>(end_y - offset_y));

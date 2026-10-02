@@ -20,6 +20,21 @@
 //   整图纹理常驻时块匹配采样 clamp 天然全局正确，tile 无需 overlap 余量；
 //   tile 窗口覆盖整图时与整图单次 dispatch 完全等价
 //
+// 亚像素抛物线拟合（R11）：
+// - 整数最优偏移 (dx, dy) 及其最小 SAD（sad0）求得后，取 x 轴 ±1 邻域
+//   sad_xm = SAD(dx-1, dy)、sad_xp = SAD(dx+1, dy)（y 轴同理），三点拟合
+//   抛物线顶点作为亚像素修正：
+//     denom   = sad_xm - 2·sad0 + sad_xp
+//     delta_x = 0.5·(sad_xm - sad_xp) / denom，clamp 到 [-0.5, 0.5]
+//   denom 不大于 k_sad_parabola_epsilon（=1e-3，着色器内部常量）时视为
+//   平顶/退化，delta 直接取 0；输出流 = (dx + delta_x, dy + delta_y)
+// - ±1 邻域候选越出搜索范围（full-search 的 ±search_range 边界、refine 的
+//   round(init) ± search_radius 边界）时，先 clamp 回合法搜索范围再算 SAD，
+//   保证 sad_xm/sad_xp 总有定义；邻域 SAD 与主循环共用同一 block_sad 实现，
+//   保证拟合点与 argmin 语义逐位一致
+// - flow_subpixel 开关（push constant，0/1）为 0 时整段拟合跳过
+//   （省 4 次块 SAD 计算），delta 恒为 0，行为与 R10 及之前完全一致
+//
 // binding 布局（image2D）：
 //   GLSL: [0] = prev_frame  (rgba8, readonly)
 //         [1] = curr_frame  (rgba8, readonly)
@@ -29,15 +44,17 @@
 // push_constant / cbuffer 约束：
 //   GLSL: uniform 必须命名为 push_constant_1_N，N 与 HLSL cbuffer 字段顺序严格一致：
 //     1_0=width, 1_1=height, 1_2=block_size, 1_3=tile_offset_x, 1_4=tile_offset_y,
-//     1_5=tile_end_x, 1_6=tile_end_y, 1_7=max_disp（float 的 uint32 位表示）
+//     1_5=tile_end_x, 1_6=tile_end_y, 1_7=max_disp（float 的 uint32 位表示）,
+//     1_8=flow_subpixel（0/1，R11 亚像素抛物线拟合开关）
 //   HLSL cbuffer b0 (FlowParams)：7 个 int（width/height/block_size + tile 4 参数，
-//   int 全部在前）+ 1 个 float（max_disp 收尾）
+//   int 全部在前）+ 1 个 float（max_disp）+ 1 个 int（flow_subpixel 收尾）
 //   【约束】push_constant_1_N 全部为 int 类型（float 参数以 uint32 位表示传入、
 //           着色器内 intBitsToFloat 还原）；
 //   【约束】width/height 为帧宽高（像素）；block_size 为匹配块边长（偶数）；
 //   【约束】tile_offset 为 tile 左上角全局坐标，tile_end 为右下开区间边界
 //           （tile_end 须与整图边界取 min；tile 宽高 ≤ 0 时调用方回退整图单 tile）；
-//   【约束】max_disp 为最大搜索位移（像素），SAD 阈值 1e10 定义在着色器内部
+//   【约束】max_disp 为最大搜索位移（像素），SAD 阈值 1e10 与拟合分母阈值
+//           k_sad_parabola_epsilon = 1e-3 定义在着色器内部
 //
 // 线程映射：
 //   local_size 8×8（HLSL [numthreads(8,8,1)]），
@@ -56,6 +73,8 @@
 // - 初值光流经 rg32f 可读 image（GLSL 去掉 writeonly 的 imageLoad 合法；
 //   DX12 侧 rg32f 属于 D3D12 支持 UAV load 的 float32 格式，RWTexture2D 可读）
 // - 边界 clamp、tile 切分、SAD 阈值 1e10、输出格式均与 full-search 一致
+// - 亚像素抛物线拟合（R11）与 full-search 完全一致，差异仅在合法搜索范围：
+//   x 轴 [base_x - search_radius, base_x + search_radius]，y 轴同理
 //
 // binding 布局（image2D）：
 //   GLSL: [0] = prev_level   (rgba8, readonly)
@@ -66,9 +85,11 @@
 //
 // push_constant / cbuffer 约束：
 //   GLSL: 1_0=width, 1_1=height, 1_2=block_size, 1_3=search_radius,
-//         1_4=tile_offset_x, 1_5=tile_offset_y, 1_6=tile_end_x, 1_7=tile_end_y
-//         （8 个全 int，无 float 参数）
-//   HLSL cbuffer b0 (FlowRefineParams)：8 个 int 顺序与上严格一致
+//         1_4=tile_offset_x, 1_5=tile_offset_y, 1_6=tile_end_x, 1_7=tile_end_y,
+//         1_8=flow_subpixel（0/1，R11 亚像素抛物线拟合开关）
+//         （9 个全 int，无 float 参数）
+//   HLSL cbuffer b0 (FlowRefineParams)：9 个 int 顺序与上严格一致
+//   （flow_subpixel 收尾，无 float 参数）
 //
 // 线程映射：与 full-search 相同，local_size 8×8，coord = tile_offset + 全局 ID
 
@@ -81,7 +102,8 @@ namespace CV::gpu::shaders {
 // binding: [0]=prev_frame, [1]=curr_frame, [2]=flow_output
 // push_constants: [1_0]=width, [1_1]=height, [1_2]=block_size,
 //   [1_3]=tile_offset_x, [1_4]=tile_offset_y, [1_5]=tile_end_x,
-//   [1_6]=tile_end_y, [1_7]=max_disp（float 的 uint32 位表示）
+//   [1_6]=tile_end_y, [1_7]=max_disp（float 的 uint32 位表示）,
+//   [1_8]=flow_subpixel（0/1，R11 亚像素抛物线拟合开关）
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_optical_flow_glsl = R"(
 #version 430
@@ -99,6 +121,28 @@ uniform int push_constant_1_4;  // tile_offset_y
 uniform int push_constant_1_5;  // tile_end_x
 uniform int push_constant_1_6;  // tile_end_y
 uniform int push_constant_1_7;  // max_disp (float的uint32位表示)
+uniform int push_constant_1_8;  // flow_subpixel (0/1, R11亚像素抛物线拟合开关)
+
+// 亚像素抛物线拟合分母阈值：denom 不大于该值时视为平顶/退化，delta 取 0
+const float k_sad_parabola_epsilon = 1e-3;
+
+// 块匹配 SAD：prev 块（中心 coord）与 curr 块（中心 coord+disp）的
+// RGB 三通道绝对差之和，块内采样坐标 clamp 到图像边界；
+// 主循环与亚像素拟合共用同一实现，保证 argmin 与拟合点语义逐位一致
+float block_sad(ivec2 coord, ivec2 disp, int half_block) {
+    float sad = 0.0;
+    for (int dy = -half_block; dy < half_block; ++dy) {
+        for (int dx = -half_block; dx < half_block; ++dx) {
+            ivec2 pp = clamp(coord + ivec2(dx, dy), ivec2(0), ivec2(width-1, height-1));
+            ivec2 cp = clamp(coord + disp + ivec2(dx, dy), ivec2(0), ivec2(width-1, height-1));
+
+            vec4 prev_p = imageLoad(prev_frame, pp);
+            vec4 curr_p = imageLoad(curr_frame, cp);
+            sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
+        }
+    }
+    return sad;
+}
 
 void main() {
     int width = push_constant_1_0;
@@ -110,6 +154,7 @@ void main() {
     int tile_end_y = push_constant_1_6;
     int max_disp_bits = push_constant_1_7;
     float max_disp = intBitsToFloat(max_disp_bits);
+    int flow_subpixel = push_constant_1_8;
 
     ivec2 coord = ivec2(tile_offset_x, tile_offset_y) + ivec2(gl_GlobalInvocationID.xy);
     if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
@@ -121,24 +166,36 @@ void main() {
 
     for (int sy = -search_range; sy <= search_range; ++sy) {
         for (int sx = -search_range; sx <= search_range; ++sx) {
-            float sad = 0.0;
-
-            for (int dy = -half_block; dy < half_block; ++dy) {
-                for (int dx = -half_block; dx < half_block; ++dx) {
-                    ivec2 pp = clamp(coord + ivec2(dx, dy), ivec2(0), ivec2(width-1, height-1));
-                    ivec2 cp = clamp(coord + ivec2(dx+sx, dy+sy), ivec2(0), ivec2(width-1, height-1));
-
-                    vec4 prev_p = imageLoad(prev_frame, pp);
-                    vec4 curr_p = imageLoad(curr_frame, cp);
-                    sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
-                }
-            }
+            float sad = block_sad(coord, ivec2(sx, sy), half_block);
 
             if (sad < min_sad) {
                 min_sad = sad;
                 best_flow = vec2(float(sx), float(sy));
             }
         }
+    }
+
+    // 亚像素抛物线拟合（R11）：整数最优 (bx,by) 与 x/y 轴 ±1 邻域 SAD 拟合
+    // 抛物线顶点 delta = 0.5·(sad_m - sad_p) / (sad_m - 2·sad0 + sad_p)，
+    // clamp 到 [-0.5, 0.5]；±1 候选越出 ±search_range 搜索范围时先 clamp 回
+    // 合法范围再算 SAD（保证 sad_m/sad_p 总有定义）；denom 过小（平顶/退化）
+    // 时 delta 取 0；开关关闭时跳过整段（省 4 次块 SAD），delta 恒为 0
+    if (flow_subpixel != 0) {
+        int bx = int(best_flow.x);
+        int by = int(best_flow.y);
+        float sad0 = min_sad;
+        float sad_xm = block_sad(coord, ivec2(clamp(bx - 1, -search_range, search_range), by), half_block);
+        float sad_xp = block_sad(coord, ivec2(clamp(bx + 1, -search_range, search_range), by), half_block);
+        float sad_ym = block_sad(coord, ivec2(bx, clamp(by - 1, -search_range, search_range)), half_block);
+        float sad_yp = block_sad(coord, ivec2(bx, clamp(by + 1, -search_range, search_range)), half_block);
+
+        float denom_x = sad_xm - 2.0 * sad0 + sad_xp;
+        float denom_y = sad_ym - 2.0 * sad0 + sad_yp;
+        float delta_x = (denom_x > k_sad_parabola_epsilon)
+            ? clamp(0.5 * (sad_xm - sad_xp) / denom_x, -0.5, 0.5) : 0.0;
+        float delta_y = (denom_y > k_sad_parabola_epsilon)
+            ? clamp(0.5 * (sad_ym - sad_yp) / denom_y, -0.5, 0.5) : 0.0;
+        best_flow = vec2(float(bx) + delta_x, float(by) + delta_y);
     }
 
     imageStore(flow_output, coord, vec4(best_flow, 0.0, 1.0));
@@ -151,6 +208,7 @@ void main() {
 // register: u0=prev_frame, u1=curr_frame, u2=flow_output
 // cbuffer b0 (FlowParams)：width, height, block_size, tile_offset_x,
 //   tile_offset_y, tile_end_x, tile_end_y（7 个 int）+ max_disp（float）
+//   + flow_subpixel（int，R11 亚像素拟合开关）——与 GLSL 1_0..1_8 顺序严格一致
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_optical_flow_hlsl = R"(
 RWTexture2D<float4> prev_frame : register(u0);
@@ -166,7 +224,29 @@ cbuffer FlowParams : register(b0) {
     int tile_end_x;
     int tile_end_y;
     float max_disp;
+    int flow_subpixel;
 };
+
+// 亚像素抛物线拟合分母阈值：denom 不大于该值时视为平顶/退化，delta 取 0
+static const float k_sad_parabola_epsilon = 1e-3;
+
+// 块匹配 SAD：prev 块（中心 coord）与 curr 块（中心 coord+disp）的
+// RGB 三通道绝对差之和，块内采样坐标 clamp 到图像边界；
+// 主循环与亚像素拟合共用同一实现，保证 argmin 与拟合点语义逐位一致
+float block_sad(int2 coord, int2 disp, int half_block) {
+    float sad = 0.0;
+    for (int dy = -half_block; dy < half_block; ++dy) {
+        for (int dx = -half_block; dx < half_block; ++dx) {
+            int2 pp = clamp(coord + int2(dx, dy), int2(0, 0), int2(width-1, height-1));
+            int2 cp = clamp(coord + disp + int2(dx, dy), int2(0, 0), int2(width-1, height-1));
+
+            float4 prev_p = prev_frame[pp];
+            float4 curr_p = curr_frame[cp];
+            sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
+        }
+    }
+    return sad;
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 DTid : SV_DispatchThreadID) {
@@ -180,24 +260,36 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 
     for (int sy = -search_range; sy <= search_range; ++sy) {
         for (int sx = -search_range; sx <= search_range; ++sx) {
-            float sad = 0.0;
-
-            for (int dy = -half_block; dy < half_block; ++dy) {
-                for (int dx = -half_block; dx < half_block; ++dx) {
-                    int2 pp = clamp(coord + int2(dx, dy), int2(0, 0), int2(width-1, height-1));
-                    int2 cp = clamp(coord + int2(dx+sx, dy+sy), int2(0, 0), int2(width-1, height-1));
-
-                    float4 prev_p = prev_frame[pp];
-                    float4 curr_p = curr_frame[cp];
-                    sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
-                }
-            }
+            float sad = block_sad(coord, int2(sx, sy), half_block);
 
             if (sad < min_sad) {
                 min_sad = sad;
                 best_flow = float2(float(sx), float(sy));
             }
         }
+    }
+
+    // 亚像素抛物线拟合（R11）：整数最优 (bx,by) 与 x/y 轴 ±1 邻域 SAD 拟合
+    // 抛物线顶点 delta = 0.5·(sad_m - sad_p) / (sad_m - 2·sad0 + sad_p)，
+    // clamp 到 [-0.5, 0.5]；±1 候选越出 ±search_range 搜索范围时先 clamp 回
+    // 合法范围再算 SAD（保证 sad_m/sad_p 总有定义）；denom 过小（平顶/退化）
+    // 时 delta 取 0；开关关闭时跳过整段（省 4 次块 SAD），delta 恒为 0
+    if (flow_subpixel != 0) {
+        int bx = (int)best_flow.x;
+        int by = (int)best_flow.y;
+        float sad0 = min_sad;
+        float sad_xm = block_sad(coord, int2(clamp(bx - 1, -search_range, search_range), by), half_block);
+        float sad_xp = block_sad(coord, int2(clamp(bx + 1, -search_range, search_range), by), half_block);
+        float sad_ym = block_sad(coord, int2(bx, clamp(by - 1, -search_range, search_range)), half_block);
+        float sad_yp = block_sad(coord, int2(bx, clamp(by + 1, -search_range, search_range)), half_block);
+
+        float denom_x = sad_xm - 2.0 * sad0 + sad_xp;
+        float denom_y = sad_ym - 2.0 * sad0 + sad_yp;
+        float delta_x = (denom_x > k_sad_parabola_epsilon)
+            ? clamp(0.5 * (sad_xm - sad_xp) / denom_x, -0.5, 0.5) : 0.0;
+        float delta_y = (denom_y > k_sad_parabola_epsilon)
+            ? clamp(0.5 * (sad_ym - sad_yp) / denom_y, -0.5, 0.5) : 0.0;
+        best_flow = float2((float)bx + delta_x, (float)by + delta_y);
     }
 
     flow_output[coord] = best_flow;
@@ -207,11 +299,14 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 // ═══════════════════════════════════════════════════════════════════════════
 // Optical Flow Refine（GLSL 430，R4 金字塔细化）
 // 与 k_optical_flow_glsl 的差异：候选范围收窄为初值 ±search_radius，
-// 初值来自 binding[2]（上层 flow ×2 上采样结果），binding[3] 为输出
+// 初值来自 binding[2]（上层 flow ×2 上采样结果），binding[3] 为输出；
+// 亚像素抛物线拟合（R11）与 full-search 一致，合法范围为
+// [base - search_radius, base + search_radius]
 // binding: [0]=prev_level, [1]=curr_level, [2]=initial_flow, [3]=flow_output
 // push_constants: [1_0]=width, [1_1]=height, [1_2]=block_size, [1_3]=search_radius,
-//   [1_4]=tile_offset_x, [1_5]=tile_offset_y, [1_6]=tile_end_x, [1_7]=tile_end_y
-//   （8 个全 int，无 float 参数）
+//   [1_4]=tile_offset_x, [1_5]=tile_offset_y, [1_6]=tile_end_x, [1_7]=tile_end_y,
+//   [1_8]=flow_subpixel（0/1，R11 亚像素抛物线拟合开关）
+//   （9 个全 int，无 float 参数）
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_optical_flow_refine_glsl = R"(
 #version 430
@@ -230,6 +325,28 @@ uniform int push_constant_1_4;  // tile_offset_x
 uniform int push_constant_1_5;  // tile_offset_y
 uniform int push_constant_1_6;  // tile_end_x
 uniform int push_constant_1_7;  // tile_end_y
+uniform int push_constant_1_8;  // flow_subpixel (0/1, R11亚像素抛物线拟合开关)
+
+// 亚像素抛物线拟合分母阈值：denom 不大于该值时视为平顶/退化，delta 取 0
+const float k_sad_parabola_epsilon = 1e-3;
+
+// 块匹配 SAD：prev 块（中心 coord）与 curr 块（中心 coord+disp）的
+// RGB 三通道绝对差之和，块内采样坐标 clamp 到图像边界；
+// 主循环与亚像素拟合共用同一实现，保证 argmin 与拟合点语义逐位一致
+float block_sad(ivec2 coord, ivec2 disp, int half_block) {
+    float sad = 0.0;
+    for (int dy = -half_block; dy < half_block; ++dy) {
+        for (int dx = -half_block; dx < half_block; ++dx) {
+            ivec2 pp = clamp(coord + ivec2(dx, dy), ivec2(0), ivec2(width-1, height-1));
+            ivec2 cp = clamp(coord + disp + ivec2(dx, dy), ivec2(0), ivec2(width-1, height-1));
+
+            vec4 prev_p = imageLoad(prev_level, pp);
+            vec4 curr_p = imageLoad(curr_level, cp);
+            sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
+        }
+    }
+    return sad;
+}
 
 void main() {
     int width = push_constant_1_0;
@@ -240,6 +357,7 @@ void main() {
     int tile_offset_y = push_constant_1_5;
     int tile_end_x = push_constant_1_6;
     int tile_end_y = push_constant_1_7;
+    int flow_subpixel = push_constant_1_8;
 
     ivec2 coord = ivec2(tile_offset_x, tile_offset_y) + ivec2(gl_GlobalInvocationID.xy);
     if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
@@ -253,25 +371,42 @@ void main() {
 
     for (int sy = -search_radius; sy <= search_radius; ++sy) {
         for (int sx = -search_radius; sx <= search_radius; ++sx) {
-            float sad = 0.0;
             ivec2 disp = ivec2(base_x + sx, base_y + sy);
-
-            for (int dy = -half_block; dy < half_block; ++dy) {
-                for (int dx = -half_block; dx < half_block; ++dx) {
-                    ivec2 pp = clamp(coord + ivec2(dx, dy), ivec2(0), ivec2(width-1, height-1));
-                    ivec2 cp = clamp(coord + disp + ivec2(dx, dy), ivec2(0), ivec2(width-1, height-1));
-
-                    vec4 prev_p = imageLoad(prev_level, pp);
-                    vec4 curr_p = imageLoad(curr_level, cp);
-                    sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
-                }
-            }
+            float sad = block_sad(coord, disp, half_block);
 
             if (sad < min_sad) {
                 min_sad = sad;
                 best_flow = vec2(disp);
             }
         }
+    }
+
+    // 亚像素抛物线拟合（R11）：整数最优 (bx,by) 与 x/y 轴 ±1 邻域 SAD 拟合
+    // 抛物线顶点 delta = 0.5·(sad_m - sad_p) / (sad_m - 2·sad0 + sad_p)，
+    // clamp 到 [-0.5, 0.5]；±1 候选越出 round(init) ± search_radius 搜索范围
+    // 时先 clamp 回合法范围再算 SAD（保证 sad_m/sad_p 总有定义）；
+    // denom 过小（平顶/退化）时 delta 取 0；开关关闭时跳过整段
+    // （省 4 次块 SAD），delta 恒为 0
+    if (flow_subpixel != 0) {
+        int bx = int(best_flow.x);
+        int by = int(best_flow.y);
+        int x_lo = base_x - search_radius;
+        int x_hi = base_x + search_radius;
+        int y_lo = base_y - search_radius;
+        int y_hi = base_y + search_radius;
+        float sad0 = min_sad;
+        float sad_xm = block_sad(coord, ivec2(clamp(bx - 1, x_lo, x_hi), by), half_block);
+        float sad_xp = block_sad(coord, ivec2(clamp(bx + 1, x_lo, x_hi), by), half_block);
+        float sad_ym = block_sad(coord, ivec2(bx, clamp(by - 1, y_lo, y_hi)), half_block);
+        float sad_yp = block_sad(coord, ivec2(bx, clamp(by + 1, y_lo, y_hi)), half_block);
+
+        float denom_x = sad_xm - 2.0 * sad0 + sad_xp;
+        float denom_y = sad_ym - 2.0 * sad0 + sad_yp;
+        float delta_x = (denom_x > k_sad_parabola_epsilon)
+            ? clamp(0.5 * (sad_xm - sad_xp) / denom_x, -0.5, 0.5) : 0.0;
+        float delta_y = (denom_y > k_sad_parabola_epsilon)
+            ? clamp(0.5 * (sad_ym - sad_yp) / denom_y, -0.5, 0.5) : 0.0;
+        best_flow = vec2(float(bx) + delta_x, float(by) + delta_y);
     }
 
     imageStore(flow_output, coord, vec4(best_flow, 0.0, 1.0));
@@ -283,7 +418,8 @@ void main() {
 // 与 k_optical_flow_refine_glsl 语义一致
 // register: u0=prev_level, u1=curr_level, u2=initial_flow, u3=flow_output
 // cbuffer b0 (FlowRefineParams)：width, height, block_size, search_radius,
-//   tile_offset_x, tile_offset_y, tile_end_x, tile_end_y（8 个 int，无 float）
+//   tile_offset_x, tile_offset_y, tile_end_x, tile_end_y（8 个 int）
+//   + flow_subpixel（int，R11 亚像素拟合开关）——与 GLSL 1_0..1_8 顺序严格一致
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_optical_flow_refine_hlsl = R"(
 RWTexture2D<float4> prev_level : register(u0);
@@ -300,7 +436,29 @@ cbuffer FlowRefineParams : register(b0) {
     int tile_offset_y;
     int tile_end_x;
     int tile_end_y;
+    int flow_subpixel;
 };
+
+// 亚像素抛物线拟合分母阈值：denom 不大于该值时视为平顶/退化，delta 取 0
+static const float k_sad_parabola_epsilon = 1e-3;
+
+// 块匹配 SAD：prev 块（中心 coord）与 curr 块（中心 coord+disp）的
+// RGB 三通道绝对差之和，块内采样坐标 clamp 到图像边界；
+// 主循环与亚像素拟合共用同一实现，保证 argmin 与拟合点语义逐位一致
+float block_sad(int2 coord, int2 disp, int half_block) {
+    float sad = 0.0;
+    for (int dy = -half_block; dy < half_block; ++dy) {
+        for (int dx = -half_block; dx < half_block; ++dx) {
+            int2 pp = clamp(coord + int2(dx, dy), int2(0, 0), int2(width-1, height-1));
+            int2 cp = clamp(coord + disp + int2(dx, dy), int2(0, 0), int2(width-1, height-1));
+
+            float4 prev_p = prev_level[pp];
+            float4 curr_p = curr_level[cp];
+            sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
+        }
+    }
+    return sad;
+}
 
 [numthreads(8, 8, 1)]
 void main(uint3 DTid : SV_DispatchThreadID) {
@@ -316,25 +474,42 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 
     for (int sy = -search_radius; sy <= search_radius; ++sy) {
         for (int sx = -search_radius; sx <= search_radius; ++sx) {
-            float sad = 0.0;
             int2 disp = int2(base_x + sx, base_y + sy);
-
-            for (int dy = -half_block; dy < half_block; ++dy) {
-                for (int dx = -half_block; dx < half_block; ++dx) {
-                    int2 pp = clamp(coord + int2(dx, dy), int2(0, 0), int2(width-1, height-1));
-                    int2 cp = clamp(coord + disp + int2(dx, dy), int2(0, 0), int2(width-1, height-1));
-
-                    float4 prev_p = prev_level[pp];
-                    float4 curr_p = curr_level[cp];
-                    sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
-                }
-            }
+            float sad = block_sad(coord, disp, half_block);
 
             if (sad < min_sad) {
                 min_sad = sad;
                 best_flow = float2(disp);
             }
         }
+    }
+
+    // 亚像素抛物线拟合（R11）：整数最优 (bx,by) 与 x/y 轴 ±1 邻域 SAD 拟合
+    // 抛物线顶点 delta = 0.5·(sad_m - sad_p) / (sad_m - 2·sad0 + sad_p)，
+    // clamp 到 [-0.5, 0.5]；±1 候选越出 round(init) ± search_radius 搜索范围
+    // 时先 clamp 回合法范围再算 SAD（保证 sad_m/sad_p 总有定义）；
+    // denom 过小（平顶/退化）时 delta 取 0；开关关闭时跳过整段
+    // （省 4 次块 SAD），delta 恒为 0
+    if (flow_subpixel != 0) {
+        int bx = (int)best_flow.x;
+        int by = (int)best_flow.y;
+        int x_lo = base_x - search_radius;
+        int x_hi = base_x + search_radius;
+        int y_lo = base_y - search_radius;
+        int y_hi = base_y + search_radius;
+        float sad0 = min_sad;
+        float sad_xm = block_sad(coord, int2(clamp(bx - 1, x_lo, x_hi), by), half_block);
+        float sad_xp = block_sad(coord, int2(clamp(bx + 1, x_lo, x_hi), by), half_block);
+        float sad_ym = block_sad(coord, int2(bx, clamp(by - 1, y_lo, y_hi)), half_block);
+        float sad_yp = block_sad(coord, int2(bx, clamp(by + 1, y_lo, y_hi)), half_block);
+
+        float denom_x = sad_xm - 2.0 * sad0 + sad_xp;
+        float denom_y = sad_ym - 2.0 * sad0 + sad_yp;
+        float delta_x = (denom_x > k_sad_parabola_epsilon)
+            ? clamp(0.5 * (sad_xm - sad_xp) / denom_x, -0.5, 0.5) : 0.0;
+        float delta_y = (denom_y > k_sad_parabola_epsilon)
+            ? clamp(0.5 * (sad_ym - sad_yp) / denom_y, -0.5, 0.5) : 0.0;
+        best_flow = float2((float)bx + delta_x, (float)by + delta_y);
     }
 
     flow_output[coord] = best_flow;

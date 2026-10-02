@@ -322,6 +322,18 @@ backend.blend_frames(f1, f2, t);            // 帧混合
 
 **金字塔光流**（R4，`k_optical_flow_refine_glsl/hlsl`）：粗到细金字塔，顶层（最粗层）全搜索块匹配，其余各层以「上层 flow ×2 上采样」为初值、±2 像素局部搜索取 SAD 最小（`m_flow_refine_dispatcher` 与顶层 `m_flow_dispatcher` 配对；R5 起上采样由 GPU `flow_upsample_shader.h`（rg32f 双线性）完成，不再回 CPU resize）。配置 `CV::interpolation::config::pyramid_levels`：默认 2，clamp[1,4]，最粗层任一维 <32px 自动减层；`pyramid_levels==1` 行为与旧版纯全搜索完全一致；R6 合并提交泛化支持 levels==3（顶层 160×120，较 levels=2 顶层 320×240 全搜索 ±16 穷举 ≈540 亿次 SAD 运算量降 30 倍；实时相机 demo 显式 `pyramid_levels=3`，库默认仍 2；levels≤2/1 回归不变）。DX12 检测 `TypedUAVLoadAdditionalFormats`（initialize 时检测一次并缓存），不支持时 refine 层对 initial_flow 的 R32G32_FLOAT UAV load 非保证行为（老设备静默返 0）⇒ 自动回退 levels=1 并 `_war` 告警。
 
+**亚像素光流**（R11，`flow_subpixel`）：整数格点光流使双向 warp 边缘错位 ±0.5px，遮挡门控切换时运动边缘碎片化（R10b 后残余根因）→ `optical_flow_shader.h` 四个着色器（full-search/refine × GLSL/HLSL）在 argmin 后对 x/y 两轴独立抛物线拟合，输出流=(整数 argmin+delta)：
+
+| 项 | 说明 |
+|----|------|
+| 拟合公式 | `denom=sad_m−2·sad0+sad_p`，`denom > k_sad_parabola_epsilon`（1e-3，着色器内部常量）时 `delta=clamp(0.5·(sad_m−sad_p)/denom,−0.5,0.5)`，否则 delta=0（denom 过小 = 邻域无曲率信息，保留整数解） |
+| 边界策略 | ±1 邻域越界先 clamp 回搜索范围再算 SAD——边界处退化为有界单侧外推，无 NaN、不丢弃边界像素 |
+| SAD 重构 | 内联 SAD 循环提取为共享 `block_sad()`（主搜索与邻域拟合共用，语义逐位一致） |
+| 参数传递 | push constant 新增第 9 个 int：GLSL `push_constant_1_8` / HLSL cbuffer 末位 `flow_subpixel`（0/1），GL/DX12 共用构造函数，字段序严格一致 |
+| 开关与等价性 | `interpolation_config.h` 新增 `flow_subpixel`（默认 true）；关闭时跳过 4 次额外 SAD、行为与 R10 完全一致 |
+| 调用点 | 6 处全部传 `config.flow_subpixel`（GL 单帧×2、DX12 单帧×2、DX12 合并×2），GL/DX12 行为一致 |
+| 下游兼容 | 零改动——flow_upsample 双线性、flow_median 分数中值、R10 一致性软坡度对分数流天然兼容 |
+
 **Push constant 约定**：GLSL uniform 一律命名 `push_constant_1_N`（全 int，N 与 HLSL cbuffer b0 字段顺序严格一致；float 参数以 uint32 位表示传入，着色器侧按位还原）。GL/DX12 共用同一套 `make_xxx_push_constants` 构造（与 AI 模块约定一致）——新增着色器参数时两份着色器文本与构造函数三处须同步。
 
 ## 编译与测试
