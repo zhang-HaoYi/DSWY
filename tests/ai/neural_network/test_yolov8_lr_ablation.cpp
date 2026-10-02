@@ -16,10 +16,11 @@
 //    · 四臂皆差 ⇒ 嫌疑继续转向数据/soft 分层/阶段机。
 //
 // ── 与旧基线的可比性（重要）──
-//   本探针 val_interval=5（6 个 val 点 e5..e30，覆盖 e4 崩点后首个 val），
-//   与 gen_gap / falloff 基线的 val_interval=25 不同；val 推理与可视化可能
-//   消耗 RNG，故【不与旧基线做逐位一致断言】，只做四臂同程序同数据同
-//   seed 的臂间对照（四臂 val 时序完全相同 ⇒ 对照有效）。
+//   本探针 val_interval=25（6 个 val 点 e25..e150，判最终收敛），
+//   与 gen_gap / falloff 基线的 val_interval=25 相同；但四臂同进程先跑
+//   其他臂，RNG 轨迹可能与 gen_gap 单独跑不同，故【不与旧基线做逐位
+//   一致断言】，只做四臂同程序同数据同 seed 的臂间对照（四臂 val 时序
+//   完全相同 ⇒ 对照有效）。
 //
 // ── 生效 lr/warmup 证据（每臂两行打印 + 结构断言）──
 //   字段名（代码确认）：TrainConfig.learning_rate / warmup_epochs /
@@ -39,9 +40,9 @@
 //   注：DAGTrainer 每次 run 由 cfg.seed 重建全部 RNG ⇒ 臂位无关。
 //
 // ── 训练条件（四臂完全一致，仅 lr/warmup 不同）──
-//   YOLOV8N / img_size 640 / batch 1 / 30 epoch / CPU / seed 42 /
+//   YOLOV8N / img_size 640 / batch 1 / 150 epoch / CPU / seed 42 /
 //   cosine + warmup（3 或 10，warmup_lr 0.001 / final_lr 0.0001）/
-//   val_interval=5（6 个 val 点 e5/e10/…/e30）/ val_samples=0（val 全量
+//   val_interval=25（6 个 val 点 e25/e50/…/e150）/ val_samples=0（val 全量
 //   2 张进拼图）/ val_conf 0.25 / visualize=false / test_on_finish=false /
 //   assigner 显式 "cqglw_taa" 且不带 assigner_params（falloff 等默认
 //   参数全不动）/ model_name 带臂名防 ModelManager 路径互写 /
@@ -51,7 +52,7 @@
 //   IoU/loss 数值大小。
 //
 // ── 运行产物 ──
-//   控制台输出重定向 build/_lr_ablation_console.txt（禁止裸刷屏）；
+//   控制台输出重定向 build/_lr_ablation_console_e150.txt（禁止裸刷屏）；
 //   事后 rg 提取：四臂生效行、6 个 val 点 meanBestIoU 与 val_loss、
 //   每 val 点 idx 行 nPred 与最高 conf、末轮 dcy、"阶段切换"计数。
 
@@ -89,8 +90,8 @@ using namespace AI::neural_network::training;
 
 namespace {
 
-constexpr int kEpochs = 30;
-constexpr int kValInterval = 5;    // 6 个 val 点（e5/e10/…/e30），e5 即 e4 崩点后首个 val
+constexpr int kEpochs = 150;
+constexpr int kValInterval = 25;   // 6 个 val 点（e25/e50/…/e150），与 gen_gap 基线 val_interval=25 对齐
 constexpr float kWarmupLr = 0.001f;
 constexpr float kFinalLr = 0.0001f;
 
@@ -382,7 +383,7 @@ DEBUG_TEST_F(lr_ablation_fixture, quad_arm_lr_warmup_ablation) {
             DEBUG_EXPECT_TRUE(std::isfinite(ar.losses[j]));
         }
         DEBUG_EXPECT_TRUE(std::isfinite(ar.final_loss));
-        // val_losses 恰 6 点（epochs=30 / val_interval=5 生效 ⇒ e5..e30）
+        // val_losses 恰 6 点（epochs=150 / val_interval=25 生效 ⇒ e25..e150）
         DEBUG_EXPECT_EQ(ar.val_losses.size(), static_cast<size_t>(6));
         for (size_t j = 0; j < ar.val_losses.size(); ++j) {
             DEBUG_EXPECT_TRUE(std::isfinite(ar.val_losses[j]));
