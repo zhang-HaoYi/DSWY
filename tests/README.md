@@ -118,7 +118,7 @@ YAML 加载 + `.pt`/`.json` 保存验证。
 
 两个交互式 GUI demo，**需摄像头硬件**，主要用于手动运行观察 GPU 效果（无摄像头时打印提示后正常退出，不算失败）：
 
-- `test_cv_camera_interpolation`：实时采集 + `CV::gpu::interpolate_frames(prev, curr, 3)` 插帧（3x），双窗口对比（原始帧 / 插帧），帧缓存无新帧时跳过插帧，ESC 退出
+- `test_cv_camera_interpolation`：实时采集 + `CV::gpu::interpolate_frames(prev, curr, 3)` 插帧（3x），双窗口对比（原始帧 / 插帧），ESC 退出。**异步显示流水线**：工作线程经条件变量等新帧 → 取最新帧对 → 锁外插帧 → 发布结果（覆盖式丢帧不排队），主循环只显示最近完成结果、不被插帧阻塞（果冻感直接解药）；`imshow` 仅主线程；FPS 拆「采集显示 / 插帧完成」两个统计；显式 `pyramid_levels=3`（库默认 2 不动——levels=2 顶层 320×240 全搜索 ±16 穷举 ≈540 亿次 SAD，levels=3 顶层 160×120 运算量降 30 倍）
 - `test_cv_camera_upscale`：实时采集 + `CV::gpu::upscale_by_ratio(frame, 2.0f)` 超分（2x），双窗口对比（原始 / 超分 2x），退出时打印 FPS 统计
 - 共同逻辑：启动时经 `tests/cv/camera_probe.h` 薄转发库内置 `CV::enumerate_cameras`（探测 id 0~4，含读帧校验）列出可用相机，默认第一台，argv[1] 可指定；GPU 初始化失败自动 CPU 回退并提示
 

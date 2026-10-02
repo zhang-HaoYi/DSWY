@@ -38,11 +38,12 @@ include/CV/
 │   │   ├── lanczos_upscale_shader.h   # Lanczos 放大（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   ├── cas_sharpen_shader.h       # CAS 锐化（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   ├── optical_flow_shader.h      # 光流法（GLSL+HLSL；含 k_optical_flow_refine_* 金字塔细化变体）
+│   │   ├── flow_upsample_shader.h     # 光流初值上采样（GLSL+HLSL，rg32f 双线性×2，插帧合并提交 R5 新增）
 │   │   ├── motion_compensate_shader.h # 运动补偿（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   ├── frame_blend_shader.h       # 帧混合（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   └── stereo_depth_shader.h      # 双目深度 SAD 块匹配（GL，tile 16×16 + 共享内存）
 │   ├── compute_shaders.h    # 门面：gpu_backend_type 枚举 + get_xxx_shader 选择器转发（对外路径不变）
-│   ├── gpu_backend.h/.cpp   # GpuBackend 类（实现 src/CV/gpu/gpu_backend.cpp：Dx12ComputeFramework 三段式提交 / tile 切分 / gpu_texture_cache 双 LRU / 金字塔光流）
+│   ├── gpu_backend.h/.cpp   # GpuBackend 类（实现 src/CV/gpu/gpu_backend.cpp：Dx12ComputeFramework 三段式提交 / tile 切分 / gpu_texture_cache 双 LRU / 金字塔光流 / 插帧合并提交——RHI 批模式分组合并 + view_keepalive 保活）
 │   ├── gpu_backend_decl.h   # 编译库模式声明（API 面：GpuBackend / ComputeManager）
 │   └── gpu.h                # 便捷入口（initialize / upscale / upscale_by_ratio / cas_sharpen / interpolate_frame(s)），2026-10-02 修复陈旧引用并经 demo 目标验证可编译
 ├── camera/                  # 相机采集
@@ -302,9 +303,11 @@ backend.blend_frames(f1, f2, t);            // 帧混合
 
 **资源缓存 `gpu_texture_cache`**（R3）：双 LRU——GL 侧缓存 RHI `texture`（`create_texture` storage 用途），DX12 侧缓存 `dx12_texture_staging`（upload/readback），各容量 8；键 `w(20位)|h(20位)|format(8位)|slot(4位)` 64 位编码。槽位区分同一次调用内并存的资源：GL 槽位=绑定点（0/1 通用输入/输出，光流 refine 另用 2/3）；DX12 槽位=绑定点<<1|读回位。跨调用/跨算子同槽位复用安全（输出已读回、输入重新上传覆盖；DX12 upload staging 复用前提是上次已归位 COMMON）。当前单线程使用不加锁。
 
-**插帧批处理（GL/DX12 差异）**：GL 路径 warp×2 两次 dispatch 录入 `begin_batch`/`end_batch_submit` 一次提交，同步次数 5→4；**DX12 保持逐级同步**——RHI 批处理尚无批内 image 级 UAV barrier，同一纹理跨 dispatch 读写需屏障保序，强开有写竞争风险（待 RHI 补 image barrier 后对齐）。
+**插帧合并提交与批模式（R5/R6）**：GL 路径 warp×2 两次 dispatch 录入 `begin_batch`/`end_batch_submit` 一次提交，同步次数 5→4；DX12 插帧链路（`generate_interpolated_frame_dx12_impl`，R5）同样走 RHI 批模式，但**只合批无 image 依赖的 dispatch 组**——正/反向光流互不依赖合批、warp×2 合批，同一纹理跨 dispatch 读写（upsample→refine 等）以 `end_batch_submit` 批间全同步为界（RHI 批内 image 级 UAV barrier 仍缺，批内不跨 dispatch 读写同一纹理），levels==2 同步 21→7 次、levels==3 共 9 次。
 
-**金字塔光流**（R4，`k_optical_flow_refine_glsl/hlsl`）：粗到细金字塔，顶层（最粗层）全搜索块匹配，其余各层以「上层 flow CPU resize×2」为初值、±2 像素局部搜索取 SAD 最小（`m_flow_refine_dispatcher` 与顶层 `m_flow_dispatcher` 配对）。配置 `CV::interpolation::config::pyramid_levels`：默认 2，clamp[1,4]，最粗层任一维 <32px 自动减层；`pyramid_levels==1` 行为与旧版纯全搜索完全一致。DX12 检测 `TypedUAVLoadAdditionalFormats`（initialize 时检测一次并缓存），不支持时 refine 层对 initial_flow 的 R32G32_FLOAT UAV load 非保证行为（老设备静默返 0）⇒ 自动回退 levels=1 并 `_war` 告警。
+**批模式 view 保活（关键维护陷阱，P0 教训）**：批内多 pass 的 texture view 若为局部对象，pass1 析构后 pass2 新建恰好同地址（`make_unique` 堆 LIFO），而 RHI 描述符缓存指纹用 view 对象指针 ⇒ pass2 错误复用 pass1 的描述符集（反向纹理永不写入，静默垃圾输出，无任何报错）。约束：**批内多 pass 的 view 创建即入 `view_keepalive` 容器保活至批尾**（`run_batch` 内，析构晚于 `end_batch_submit` 的 `submit_and_wait`）；同理插帧中间纹理 8 个局部持有不走 `gpu_texture_cache`（容量 8 不够并存，避免驱逐悬垂）。
+
+**金字塔光流**（R4，`k_optical_flow_refine_glsl/hlsl`）：粗到细金字塔，顶层（最粗层）全搜索块匹配，其余各层以「上层 flow ×2 上采样」为初值、±2 像素局部搜索取 SAD 最小（`m_flow_refine_dispatcher` 与顶层 `m_flow_dispatcher` 配对；R5 起上采样由 GPU `flow_upsample_shader.h`（rg32f 双线性）完成，不再回 CPU resize）。配置 `CV::interpolation::config::pyramid_levels`：默认 2，clamp[1,4]，最粗层任一维 <32px 自动减层；`pyramid_levels==1` 行为与旧版纯全搜索完全一致；R6 合并提交泛化支持 levels==3（顶层 160×120，较 levels=2 顶层 320×240 全搜索 ±16 穷举 ≈540 亿次 SAD 运算量降 30 倍；实时相机 demo 显式 `pyramid_levels=3`，库默认仍 2；levels≤2/1 回归不变）。DX12 检测 `TypedUAVLoadAdditionalFormats`（initialize 时检测一次并缓存），不支持时 refine 层对 initial_flow 的 R32G32_FLOAT UAV load 非保证行为（老设备静默返 0）⇒ 自动回退 levels=1 并 `_war` 告警。
 
 **Push constant 约定**：GLSL uniform 一律命名 `push_constant_1_N`（全 int，N 与 HLSL cbuffer b0 字段顺序严格一致；float 参数以 uint32 位表示传入，着色器侧按位还原）。GL/DX12 共用同一套 `make_xxx_push_constants` 构造（与 AI 模块约定一致）——新增着色器参数时两份着色器文本与构造函数三处须同步。
 

@@ -144,6 +144,10 @@ private:
     // 光流金字塔细化管线（R4）：非顶层以初值邻域 ±search_radius 局部搜索，
     // 与 m_flow_dispatcher（顶层全搜索）配对使用
     std::unique_ptr<rhi::compute_shader_dispatcher> m_flow_refine_dispatcher;
+    // 光流初值上采样管线（R5）：上层 flow ×2 双线性上采样为本层初值流，
+    // 层间流转全程 GPU 内完成（替代 CPU readback→resize→upload 往返），
+    // 供 DX12 合并插帧路径（generate_interpolated_frame_dx12_impl）使用
+    std::unique_ptr<rhi::compute_shader_dispatcher> m_flow_upsample_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_warp_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_blend_dispatcher;
 };
