@@ -65,6 +65,12 @@ public:
     cv::Mat blend_frames(const cv::Mat& frame1, const cv::Mat& frame2, float time_ratio);
     cv::Mat generate_interpolated_frame(const cv::Mat& prev, const cv::Mat& curr,
                                          float time_ratio, const CV::interpolation::config& config = {});
+    // 多中间帧插值（R7）：光流全链路只算一次，warp/blend 按 time_ratio = i/factor
+    // （i = 1..factor-1）批内展开，一次同步序列产出 factor-1 张中间帧；
+    // factor < 2 或输入无效返回空向量（调用方回退 CPU）
+    std::vector<cv::Mat> generate_interpolated_frames(const cv::Mat& prev, const cv::Mat& curr,
+                                                      int factor,
+                                                      const CV::interpolation::config& config = {});
     // CAS 锐化（R3：激活 m_cas_dispatcher；强度/对比度取 config.sharpness / config.contrast）
     cv::Mat cas_sharpen(const cv::Mat& input, const CV::scaling::config& config = {});
 
@@ -173,6 +179,10 @@ public:
     cv::Mat cas_sharpen(const cv::Mat& input, const CV::scaling::config& config = {});
     cv::Mat generate_interpolated_frame(const cv::Mat& prev, const cv::Mat& curr,
                                          float time_ratio, const CV::interpolation::config& config = {});
+    // 多中间帧插值转发（R7，语义见 GpuBackend::generate_interpolated_frames）
+    std::vector<cv::Mat> generate_interpolated_frames(const cv::Mat& prev, const cv::Mat& curr,
+                                                      int factor,
+                                                      const CV::interpolation::config& config = {});
 
     // ========== All-or-Nothing 模板化API声明 ==========
 

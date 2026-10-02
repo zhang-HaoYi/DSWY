@@ -69,18 +69,14 @@ inline cv::Mat interpolate_frame(const cv::Mat& prev, const cv::Mat& curr,
 inline std::vector<cv::Mat> interpolate_frames(const cv::Mat& prev, const cv::Mat& curr,
                                                int factor,
                                                const CV::interpolation::config& config = {}) {
-    // 优先尝试 GPU 路径
+    if (factor < 2 || prev.empty() || curr.empty()) return {};
+    // GPU 路径（R7）：一次调用产出 factor-1 张中间帧——光流全链路只算一次，
+    // warp/blend 按时间比率批内展开，同步次数与单帧插值相同（不再逐帧重算光流）
     if (ComputeManager::instance().is_initialized()) {
-        std::vector<cv::Mat> frames;
-        if (factor < 2 || prev.empty() || curr.empty()) return frames;
-        int num_intermediate = factor - 1;
-        for (int i = 1; i <= num_intermediate; ++i) {
-            float time_ratio = static_cast<float>(i) / static_cast<float>(factor);
-            cv::Mat frame = interpolate_frame(prev, curr, time_ratio, config);
-            if (!frame.empty()) frames.push_back(frame);
-        }
+        std::vector<cv::Mat> frames =
+            ComputeManager::instance().generate_interpolated_frames(prev, curr, factor, config);
         if (!frames.empty()) return frames;
-        // GPU 全部失败，回退到 CPU
+        // GPU 失败，回退到 CPU
     }
     // CPU 回退
     return CV::interpolation::interpolate(prev, curr, factor, config).value_or(std::vector<cv::Mat>{});

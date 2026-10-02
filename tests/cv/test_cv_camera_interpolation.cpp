@@ -1,7 +1,8 @@
 // test_cv_camera_interpolation.cpp
-// 实时相机插帧 demo（R6 异步显示流水线）：RgbCamera 采集 + 后台工作线程插帧
-// + 主线程 HighGUI 显示。主循环不再被插帧耗时阻塞——原始帧窗口恢复实时刷新，
-// 插帧窗口显示"最近完成的结果"而非阻塞等待（果冻感的直接解药）
+// 实时相机插帧 demo（R6 异步显示流水线 + R7 多中间帧轮流显示）：RgbCamera 采集
+// + 后台工作线程插帧 + 主线程 HighGUI 显示。主循环不再被插帧耗时阻塞——原始帧
+// 窗口恢复实时刷新；插帧窗口逐张轮流显示每次产出的 factor-1 张中间帧（每张至
+// 少显示一帧，不再只显示最后一张）
 // 交互式 GUI 程序，主要用于手动运行观察插帧效果（无摄像头时打印提示后退出，不算失败）
 #include "CV/camera/rgb_camera.h"
 #include "CV/gpu/gpu.h"
@@ -14,6 +15,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -46,12 +48,15 @@ struct interp_pipeline_state {
     // 只处理最新一对，不排队）
     cv::Mat pending_prev;
     cv::Mat pending_curr;
-    // 最新完成的插帧结果（工作线程生产，主线程消费显示；同样覆盖式更新）
-    cv::Mat latest_result;
+    // 最新完成的插帧结果队列（工作线程生产，主线程消费显示；R7：一次插帧
+    // 产出 factor-1 张中间帧，逐张入队——主循环每见一个新结果取走一张轮流
+    // 刷新显示，每张中间帧至少显示一次，不再只显示最后一张）
+    std::deque<cv::Mat> latest_results;
     // 原子序号/标志（无锁读取）
-    std::atomic<unsigned long long> pair_seq{0}; // 已投递帧对序号（新帧信号）
-    std::atomic<unsigned long long> done_seq{0}; // 已完成插帧结果序号
-    std::atomic<bool> stop{false};               // 收尾停止标志
+    std::atomic<unsigned long long> pair_seq{0};   // 已投递帧对序号（新帧信号）
+    std::atomic<unsigned long long> done_seq{0};   // 已发布中间帧计数（新结果信号）
+    std::atomic<unsigned long long> pairs_done{0}; // 已完成帧对计数（完成率统计）
+    std::atomic<bool> stop{false};                 // 收尾停止标志
 };
 
 // 工作线程主函数：等新帧信号 → 取最新一对 prev/curr → 插帧 → 存最新结果。
@@ -84,12 +89,22 @@ void interpolation_worker(interp_pipeline_state& state) {
             CV::gpu::interpolate_frames(prev, curr, k_interpolate_factor, interp_config);
         if (middle_frames.empty()) continue;
 
-        // 发布最新结果：取时间上最接近 curr 的中间帧（覆盖旧结果，无队列）
+        // 发布结果：全部中间帧逐张入队（R7 显示语义——轮流刷新显示，每张中间
+        // 帧至少显示一次，不再只取最后一张）。队列设上限并丢最旧：显示停顿
+        // （窗口拖拽等）期间持续堆积会让恢复后的画面重新滞后，故超限丢弃
+        // 最旧结果，保证插帧窗口永远偏新
         {
             std::lock_guard<std::mutex> lock(state.mtx);
-            state.latest_result = middle_frames.back();
+            for (auto& f : middle_frames) {
+                constexpr size_t k_max_pending = 4;
+                while (state.latest_results.size() >= k_max_pending) {
+                    state.latest_results.pop_front();
+                }
+                state.latest_results.push_back(std::move(f));
+            }
         }
-        state.done_seq.fetch_add(1, std::memory_order_release);
+        state.done_seq.fetch_add(middle_frames.size(), std::memory_order_release);
+        state.pairs_done.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -170,11 +185,19 @@ int main(int argc, char** argv) {
         cv::imshow(k_window_raw, curr);
 
         // 窗口2：显示最近完成的插帧结果（无则显示原始帧占位）。有新完成结果
-        // 时仅拷贝 Mat 句柄（引用计数共享缓冲，工作线程不回写已发布缓冲）
+        // 时从队列取走一张（先入先出）——factor-1 张中间帧轮流刷新显示，每张
+        // 至少显示一次；主循环远快于结果产出速率，一般无积压。取帧仅拷贝 Mat
+        // 句柄（引用计数共享缓冲，工作线程不回写已发布缓冲）
         if (pipeline.done_seq.load(std::memory_order_acquire) != done_seen) {
             std::lock_guard<std::mutex> lock(pipeline.mtx);
-            display_interp = pipeline.latest_result;
-            done_seen = pipeline.done_seq.load(std::memory_order_acquire);
+            if (!pipeline.latest_results.empty()) {
+                display_interp = pipeline.latest_results.front();
+                pipeline.latest_results.pop_front();
+                ++done_seen;
+            } else {
+                // 队列被主循环滞后清空过：对齐计数避免长期误判有新结果
+                done_seen = pipeline.done_seq.load(std::memory_order_acquire);
+            }
         }
         cv::imshow(k_window_interp, display_interp.empty() ? curr : display_interp);
 
@@ -192,14 +215,16 @@ int main(int argc, char** argv) {
     cv::destroyAllWindows();
     CV::gpu::shutdown();
 
-    // 8. 统计：采集显示帧率（主循环）+ 插帧完成帧率（工作线程结果发布速率）
+    // 8. 统计：采集显示帧率（主循环）+ 插帧完成帧率（工作线程帧对完成速率，
+    // 完成一对即产出 factor-1 张中间帧，显示帧数 = pairs_done × (factor-1)）
     const double elapsed_sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_start).count();
     if (elapsed_sec > 0.0) {
-        const unsigned long long done_total = pipeline.done_seq.load();
-        print(MES::_inf, "<CV_CAM_INTERP> 采集显示 {} 帧（{:.1f} FPS），完成插帧 {} 次（{:.1f} FPS）",
+        const unsigned long long pairs_total = pipeline.pairs_done.load();
+        const unsigned long long frames_total = pipeline.done_seq.load();
+        print(MES::_inf, "<CV_CAM_INTERP> 采集显示 {} 帧（{:.1f} FPS），完成插帧 {} 对（{:.1f} FPS，产出 {} 张中间帧）",
               display_frames, static_cast<double>(display_frames) / elapsed_sec,
-              done_total, static_cast<double>(done_total) / elapsed_sec);
+              pairs_total, static_cast<double>(pairs_total) / elapsed_sec, frames_total);
     }
     thread::get_pool().shut_down();
     return 0;
