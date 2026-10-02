@@ -5,6 +5,18 @@
 **最新版本**: 1.14.34
 **更新日期**: 2026-09-26
 
+## [Unreleased] - 2026-10-02
+
+### ✨ Added
+
+- **CV GPU 后端 4 轮强化（`src/CV/gpu/gpu_backend.cpp` + `include/CV/gpu/`，R1–R4）**：
+  - **R1 DX12 补全**：`compute_optical_flow` / `motion_compensate` / `blend_frames` 新增 DX12 实现（此前仅 upscale 有 DX12 路径），提取公共脚手架 `Dx12ComputeFramework`（RAII，三段式提交：① 上传+UAV 过渡→提交等待 ② dispatch ③ 输入 staging 归位 COMMON + 读回拷贝→提交等待后读回）；修复两个继承缺陷——dispatch_global 非批模式自建命令缓冲立即执行，与上传混录同一段会先 dispatch 后上传（读回垃圾），输入纹理 storage_image 按 UAV 语义绑定，上传后须保持 UAV 状态而非 SRV（debug layer 报状态不匹配）。DX12 下 `generate_interpolated_frame` 插帧链路首次可用
+  - **R2 大图切分保护**：5 个 compute 着色器（lanczos_upscale / optical_flow / motion_compensate / frame_blend / cas_sharpen）GLSL+HLSL 新增 `tile_offset` / `tile_end` 参数，整图纹理常驻 + 按 tile（保守上限 2048，设备上报 `max_compute_work_group_count` 非零时再按 组数×本地组 收紧）多次 dispatch；GL 补齐 `GL_MAX_TEXTURE_SIZE` 查询，超纹理上限（共用 16384 / GL 实测值）仍硬拒绝回退 CPU（tile 切分不解决纹理创建上限）。**同时修复存量 P0**：GL 路径 `set_uniform_int` 在 RHI 中只写不读、GLSL 命名 uniform 从未生效——全部改为 `push_constant_1_N` 约定（float 以 uint32 位表示传入，全 int），与 AI 模块约定一致，GL/DX12 共用 `make_xxx_push_constants`（与 HLSL cbuffer b0 布局严格一致）
+  - **R3 性能优化（对接 RHI 大更新）**：GL 四 impl 迁移到 RHI 纹理（`create_texture` + `upload_data` + `bind_storage_image` + `readback_pixels`，废弃手工 glGenTextures/glBindImageTexture）；新增 `gpu_texture_cache`（GL 纹理 + DX12 staging 双 LRU，容量 8，键 `w|h|format|slot` 64 位编码——GL 槽位=绑定点（0/1 通用，光流 refine 另用 2/3），DX12 槽位=绑定点<<1|读回位）；DX12 command pool 成员复用（命令缓冲仍每次新建，D3D12 要求录制态干净）；`generate_interpolated_frame` GL 路径批处理（warp×2 录入 `begin_batch`/`end_batch_submit`，同步 5→4 次；DX12 因批内 image UAV barrier 缺失保持逐级同步）；激活闲置 `m_cas_dispatcher`，新增 `GpuBackend::cas_sharpen` / `ComputeManager::cas_sharpen` / `gpu.h` 对外入口（sharpness∈[0,2]、contrast∈[0,1] 夹取对齐 CPU，GPU 路径失败返回空 Mat 无 CPU 回退）
+  - **R4 金字塔光流**：`interpolation::config` 新增 `pyramid_levels`（默认 2，clamp[1,4]，最粗层 <32px 自动减层）；新增 `k_optical_flow_refine_glsl/hlsl`（初值=上层 flow CPU resize×2，±2 像素局部搜索取 SAD 最小）；顶层复用 full-search；`pyramid_levels==1` 行为与旧版完全一致；DX12 检测 `TypedUAVLoadAdditionalFormats`（initialize 检测一次并缓存），不支持时自动回退 levels=1 并 `_war` 告警（refine 层对 initial_flow 的 R32G32_FLOAT UAV load 非保证行为）
+
+---
+
 ## [Unreleased] - 2026-10-01
 
 ### ✨ Added

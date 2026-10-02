@@ -33,18 +33,18 @@ include/CV/
 ├── algo/                    # 算法
 │   ├── felzenszwalb.h/.cpp  # Felzenszwalb 图像分割
 │   └── orb.h/.cpp           # ORB 特征检测（OrbDetector）与匹配（BF/Good/FLANN）
-├── gpu/                     # GPU 加速后端
+├── gpu/                     # GPU 加速后端（GL/DX12 双后端 5 算子全支持）
 │   ├── shaders/             # 着色器按文件拆分（namespace CV::gpu::shaders，k_ 前缀常量，AI 神经网络风格文档头）
-│   │   ├── lanczos_upscale_shader.h   # Lanczos 放大（GLSL+HLSL）
-│   │   ├── cas_sharpen_shader.h       # CAS 锐化（GLSL+HLSL）
-│   │   ├── optical_flow_shader.h      # 光流法（GLSL+HLSL）
-│   │   ├── motion_compensate_shader.h # 运动补偿（GLSL+HLSL）
-│   │   ├── frame_blend_shader.h       # 帧混合（GLSL+HLSL）
+│   │   ├── lanczos_upscale_shader.h   # Lanczos 放大（GLSL+HLSL，tile_offset/tile_end 切分）
+│   │   ├── cas_sharpen_shader.h       # CAS 锐化（GLSL+HLSL，tile_offset/tile_end 切分）
+│   │   ├── optical_flow_shader.h      # 光流法（GLSL+HLSL；含 k_optical_flow_refine_* 金字塔细化变体）
+│   │   ├── motion_compensate_shader.h # 运动补偿（GLSL+HLSL，tile_offset/tile_end 切分）
+│   │   ├── frame_blend_shader.h       # 帧混合（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   └── stereo_depth_shader.h      # 双目深度 SAD 块匹配（GL，tile 16×16 + 共享内存）
 │   ├── compute_shaders.h    # 门面：gpu_backend_type 枚举 + get_xxx_shader 选择器转发（对外路径不变）
-│   ├── gpu_backend.h/.cpp   # GpuBackend 类
-│   ├── gpu_backend_decl.h   # 编译库模式声明
-│   └── gpu.h                # 便捷入口
+│   ├── gpu_backend.h/.cpp   # GpuBackend 类（实现 src/CV/gpu/gpu_backend.cpp：Dx12ComputeFramework 三段式提交 / tile 切分 / gpu_texture_cache 双 LRU / 金字塔光流）
+│   ├── gpu_backend_decl.h   # 编译库模式声明（API 面：GpuBackend / ComputeManager）
+│   └── gpu.h                # 便捷入口（initialize / upscale / cas_sharpen / interpolate_frame(s)）
 ├── camera/                  # 相机采集
 │   ├── camera_base.h        # CameraBase 基类
 │   ├── rgb_camera.h         # RgbCamera（OpenCV VideoCapture）
@@ -264,6 +264,49 @@ CV::io::save_image(r4.value(), "out/report.png");   // 按扩展名分发 png/jp
 
 - 错误处理遵循模块统一约定：公共 API 返回 `mylib::result<T, cv_error>`，不抛异常
 - 测试：`tests/cv/test_cv_plot.cpp`（19 用例，含 save_image 落盘与错误分支）
+
+### GPU 加速后端（GpuBackend / ComputeManager）
+
+`include/CV/gpu/gpu_backend_decl.h`（API 面）+ `src/CV/gpu/gpu_backend.cpp`（实现），RHI OpenGL/DX12 双后端 compute 加速；便捷入口 `CV/gpu/gpu.h`。实现细节（`Dx12ComputeFramework`、tile 规划、缓存、金字塔）均在实现编译单元内，公有头仅前置声明。
+
+```cpp
+#include "CV/gpu/gpu.h"
+
+CV::gpu::initialize();                        // 后端自动选择（可显式 CV::gpu::gpu_backend_type::directx12/opengl）
+CV::gpu::get_current_backend();               // 查询当前后端
+CV::gpu::get_backend_info();                  // 设备摘要
+
+CV::gpu::upscale(input, 1920, 1080, cfg);     // Lanczos 放大（GPU 失败自动回退 CPU）
+CV::gpu::cas_sharpen(input, cfg);             // CAS 锐化（cfg.sharpness∈[0,2]、contrast∈[0,1]，GPU 内夹取对齐 CPU；无 CPU 回退，失败返回空 Mat）
+CV::gpu::interpolate_frame(prev, curr, 0.5f); // 单帧插值：光流 → 双向 warp → 帧混合
+CV::gpu::interpolate_frames(prev, curr, 2);   // 2x 插帧（GPU 全败回退 CPU interpolate_fixed）
+
+// 类接口（compute_optical_flow / motion_compensate / blend_frames 仅在 GpuBackend 上）
+auto& backend = CV::gpu::ComputeManager::instance().get_backend();
+backend.compute_optical_flow(prev, curr);   // CV_32FC2 光流
+backend.motion_compensate(frame, flow, t);  // 按光流扭曲
+backend.blend_frames(f1, f2, t);            // 帧混合
+```
+
+**DX12 支持矩阵**：5 个算子（upscale / compute_optical_flow / motion_compensate / blend_frames / cas_sharpen）GL 与 DX12 双路径全支持；`generate_interpolated_frame` 插帧链路 DX12 首次可用（R1 前 DX12 仅 upscale 可用）。DX12 侧公共脚手架 `Dx12ComputeFramework`（RAII，命令缓冲经 GpuBackend 成员级 command pool 复用创建）。
+
+**DX12 三段式提交**（为何不分一段）：`dispatch_global` 非批模式内部自建命令缓冲立即执行，若与上传/读回混录同一段，GPU 上 dispatch 将先于上传执行（读回垃圾）。故固定三段——① 上传 staging 拷贝 + UAV 过渡 → 提交等待（输入就绪）；② dispatch；③ 输入 staging 归位 COMMON（缓存复用前提）+ 读回拷贝 → 提交等待后 map 读回。输入纹理契约：storage_image 在 DX12 按 UAV 语义绑定（HLSL `RWTexture2D`），上传后保持 UAV 状态而非 SRV。
+
+**大图 tile 切分**：5 个着色器 GLSL+HLSL 均带 `tile_offset`/`tile_end` 尾部参数，整图纹理常驻（避免按 tile 创建纹理），按 tile 多次 dispatch：
+
+| 参数 | 值 | 说明 |
+|------|-----|------|
+| 保守 tile 边长上限 | 2048 | 16×16 本地组下单 tile 仅 128 组，设备组数上限未知（0）时亦安全 |
+| 设备收紧 | `max_compute_work_group_count` 非零时取 min(上限, 组数×本地组) | X/Y 两轴都检查 |
+| 纹理尺寸硬上限 | `GL_MAX_TEXTURE_SIZE`（GL 实时查询）/ 16384（共用兜底） | **tile 切分不解决纹理创建上限**，超限硬拒绝返回空 Mat（upscale 类调用方回退 CPU） |
+
+**资源缓存 `gpu_texture_cache`**（R3）：双 LRU——GL 侧缓存 RHI `texture`（`create_texture` storage 用途），DX12 侧缓存 `dx12_texture_staging`（upload/readback），各容量 8；键 `w(20位)|h(20位)|format(8位)|slot(4位)` 64 位编码。槽位区分同一次调用内并存的资源：GL 槽位=绑定点（0/1 通用输入/输出，光流 refine 另用 2/3）；DX12 槽位=绑定点<<1|读回位。跨调用/跨算子同槽位复用安全（输出已读回、输入重新上传覆盖；DX12 upload staging 复用前提是上次已归位 COMMON）。当前单线程使用不加锁。
+
+**插帧批处理（GL/DX12 差异）**：GL 路径 warp×2 两次 dispatch 录入 `begin_batch`/`end_batch_submit` 一次提交，同步次数 5→4；**DX12 保持逐级同步**——RHI 批处理尚无批内 image 级 UAV barrier，同一纹理跨 dispatch 读写需屏障保序，强开有写竞争风险（待 RHI 补 image barrier 后对齐）。
+
+**金字塔光流**（R4，`k_optical_flow_refine_glsl/hlsl`）：粗到细金字塔，顶层（最粗层）全搜索块匹配，其余各层以「上层 flow CPU resize×2」为初值、±2 像素局部搜索取 SAD 最小（`m_flow_refine_dispatcher` 与顶层 `m_flow_dispatcher` 配对）。配置 `CV::interpolation::config::pyramid_levels`：默认 2，clamp[1,4]，最粗层任一维 <32px 自动减层；`pyramid_levels==1` 行为与旧版纯全搜索完全一致。DX12 检测 `TypedUAVLoadAdditionalFormats`（initialize 时检测一次并缓存），不支持时 refine 层对 initial_flow 的 R32G32_FLOAT UAV load 非保证行为（老设备静默返 0）⇒ 自动回退 levels=1 并 `_war` 告警。
+
+**Push constant 约定**：GLSL uniform 一律命名 `push_constant_1_N`（全 int，N 与 HLSL cbuffer b0 字段顺序严格一致；float 参数以 uint32 位表示传入，着色器侧按位还原）。GL/DX12 共用同一套 `make_xxx_push_constants` 构造（与 AI 模块约定一致）——新增着色器参数时两份着色器文本与构造函数三处须同步。
 
 ## 编译与测试
 

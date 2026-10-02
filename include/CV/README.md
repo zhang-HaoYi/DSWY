@@ -11,7 +11,7 @@ CV（计算机视觉）模块，提供图像处理、特征检测、帧插值、
 | `interpolation/` | 光流法帧插值 + 场景切换检测 |
 | `hash/` | 图像哈希（aHash/dHash/pHash/颜色直方图）+ 数据库 CRUD |
 | `algo/` | 算法（ORB 特征检测 OrbDetector、BF/Good/FLANN 匹配、Felzenszwalb 图像分割） |
-| `gpu/` | GPU 加速后端（RHI OpenGL/DX12 compute shader）；着色器按文件拆分于 `gpu/shaders/`（每着色器 GLSL+HLSL 双变体，`namespace CV::gpu::shaders`），`compute_shaders.h` 保留为门面转发 |
+| `gpu/` | GPU 加速后端（RHI OpenGL/DX12 compute shader，5 算子双后端全支持）；着色器按文件拆分于 `gpu/shaders/`（每着色器 GLSL+HLSL 双变体，`namespace CV::gpu::shaders`），`compute_shaders.h` 保留为门面转发；大图 tile 切分保护 + 纹理/staging LRU 缓存 + 金字塔光流（详见下方「GPU 加速后端」节） |
 | `camera/` | 相机采集（OpenCV VideoCapture 封装；RgbCamera 单目 / StereoCamera 双目拼接 + 深度图） |
 | `capture/` | 屏幕捕获（DXGI Desktop Duplication）+ 窗口管理 |
 | `io/` | stb_image 图像加载/保存 |
@@ -55,3 +55,29 @@ stereo.get_right_image(right);          // 右目帧
 stereo.get_depth_image(depth);          // 深度视差图：GPU compute（SAD 块匹配），GL 不可用自动回退 cv::StereoSGBM
 stereo.stop();
 ```
+
+## GPU 加速后端（gpu/）
+
+`GpuBackend`（经 `ComputeManager` 单例）提供 RHI OpenGL/DX12 双后端 compute 加速，便捷入口 `CV/gpu/gpu.h`。
+
+```cpp
+#include "CV/gpu/gpu.h"
+
+CV::gpu::initialize();                     // 后端自动选择（可显式指定 directx12/opengl）
+CV::gpu::get_current_backend();            // 查询当前后端
+
+CV::gpu::upscale(input, 1920, 1080);       // Lanczos 放大（GPU 失败自动回退 CPU）
+CV::gpu::cas_sharpen(input, cfg);          // CAS 锐化（R3 新增；cfg.sharpness∈[0,2]、contrast∈[0,1] 夹取对齐 CPU；无 CPU 回退，失败返回空 Mat）
+CV::gpu::interpolate_frame(prev, curr, 0.5f);   // 单帧插值（光流→warp→blend 链路）
+CV::gpu::interpolate_frames(prev, curr, 2);     // 2x 插帧（GPU 全败回退 CPU）
+```
+
+**DX12 支持矩阵**：5 个算子（upscale / compute_optical_flow / motion_compensate / blend_frames / cas_sharpen）GL 与 DX12 双路径全支持，`generate_interpolated_frame` 插帧链路（光流→双向 warp→混合）DX12 首次可用。DX12 侧公共脚手架 `Dx12ComputeFramework`（RAII，三段式提交：上传+UAV 过渡 → dispatch → 归位+读回拷贝，段间提交等待）。
+
+**大图 tile 切分**：5 个着色器 GLSL+HLSL 均带 `tile_offset`/`tile_end` 参数，整图纹理常驻 + 按 tile（保守上限 2048，按设备 `max_compute_work_group_count` 收紧）多次 dispatch；超纹理上限（`GL_MAX_TEXTURE_SIZE` / 16384）仍硬拒绝回退 CPU。
+
+**资源缓存**：`gpu_texture_cache` 双 LRU（GL 纹理 + DX12 staging，各容量 8），键 `w|h|format|slot`；同尺寸同格式跨调用复用，消除逐帧创建/销毁开销。
+
+**金字塔光流**：`CV::interpolation::config::pyramid_levels`（默认 2，clamp[1,4]，最粗层 <32px 自动减层）——顶层全搜索，其余各层以「上层 flow ×2 上采样」为初值 ±2 像素局部细化；`pyramid_levels==1` 与旧版纯全搜索行为一致；DX12 不支持 `TypedUAVLoadAdditionalFormats` 时自动回退单层并告警。
+
+**Push constant 约定**：GLSL uniform 一律命名 `push_constant_1_N`（全 int，float 参数以 uint32 位表示），N 与 HLSL cbuffer b0 字段顺序严格一致，GL/DX12 共用同一套 `make_xxx_push_constants` 构造（与 AI 模块约定一致）。

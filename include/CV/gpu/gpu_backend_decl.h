@@ -25,6 +25,12 @@ namespace gpu {
 // GPU 后端类型枚举（在 compute_shaders.h 中定义）
 // enum class gpu_backend_type { none, directx12, opengl, vulkan, cpu };
 
+// 纹理/staging 缓存（R3：LRU 8，完整定义在 gpu_backend.cpp CV::gpu 命名空间，
+// 此处仅前置声明——避免公有头引入后端具体类型）。缓存键含槽位字段区分同一次
+// 调用内并存的资源：GL 槽位 = 绑定点（0/1 通用，光流 refine 另用 2/3）；
+// DX12 槽位 = 绑定点<<1 | 读回位（编码细节见 gpu_backend.cpp）
+struct gpu_texture_cache;
+
 // GPU 设备信息
 struct GpuDeviceInfo {
     gpu_backend_type backend = gpu_backend_type::none;
@@ -59,6 +65,8 @@ public:
     cv::Mat blend_frames(const cv::Mat& frame1, const cv::Mat& frame2, float time_ratio);
     cv::Mat generate_interpolated_frame(const cv::Mat& prev, const cv::Mat& curr,
                                          float time_ratio, const CV::interpolation::config& config = {});
+    // CAS 锐化（R3：激活 m_cas_dispatcher；强度/对比度取 config.sharpness / config.contrast）
+    cv::Mat cas_sharpen(const cv::Mat& input, const CV::scaling::config& config = {});
 
     std::string get_backend_summary() const;
 
@@ -67,6 +75,10 @@ private:
     bool create_pipelines();
     gpu_backend_type select_backend(gpu_backend_type preferred);
     void update_device_info();
+
+    // 纹理/staging 缓存访问器（仅实现单元内各 impl 自由函数经成员方法传引用使用；
+    // 定义在 gpu_backend.cpp——头文件中 gpu_texture_cache 为不完整类型不能解引用）
+    gpu_texture_cache& tex_cache();
 
     // 简单工具方法（inline）
     bool is_dx12_available() {
@@ -110,9 +122,28 @@ private:
     std::shared_ptr<rhi::device> m_device;
     GpuDeviceInfo m_device_info;
 
+    // 纹理/staging 缓存（R3：LRU 8；声明在 dispatchers 之前，析构时 dispatchers
+    // 先销毁、缓存后清空，保证批内/调用栈上引用缓存的命令缓冲不悬垂）
+    std::unique_ptr<gpu_texture_cache> m_tex_cache;
+
+#ifdef _WIN32
+    // DX12 命令池复用（R3）：各 DX12 impl 共用，命令缓冲仍每次新建
+    //（D3D12 要求录制态干净；分配器在命令缓冲析构时归还池内复用）
+    std::unique_ptr<rhi::command_pool> m_dx12_cmd_pool;
+
+    // R4：TypedUAVLoadAdditionalFormats 特性缓存（initialize 检测一次，避免每次
+    // 光流调用重复查询）。false 时 refine 层对 initial_flow 的 R32G32_FLOAT
+    // UAV load 非保证行为（老设备静默返 0），compute_optical_flow 强制单层
+    // full-search；仅 DX12 后端使用
+    bool m_dx12_uav_load_additional_formats = false;
+#endif
+
     std::unique_ptr<rhi::compute_shader_dispatcher> m_lanczos_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_cas_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_flow_dispatcher;
+    // 光流金字塔细化管线（R4）：非顶层以初值邻域 ±search_radius 局部搜索，
+    // 与 m_flow_dispatcher（顶层全搜索）配对使用
+    std::unique_ptr<rhi::compute_shader_dispatcher> m_flow_refine_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_warp_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_blend_dispatcher;
 };
@@ -134,6 +165,8 @@ public:
                     const CV::scaling::config& config = {});
     cv::Mat upscale_by_ratio(const cv::Mat& input, float scale,
                              const CV::scaling::config& config = {});
+    // CAS 锐化转发（R3）
+    cv::Mat cas_sharpen(const cv::Mat& input, const CV::scaling::config& config = {});
     cv::Mat generate_interpolated_frame(const cv::Mat& prev, const cv::Mat& curr,
                                          float time_ratio, const CV::interpolation::config& config = {});
 

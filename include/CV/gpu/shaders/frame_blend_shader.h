@@ -4,6 +4,9 @@
 // - 两帧逐像素加权混合：每输出像素一线程，
 //   result = clamp(frame1 * weight1 + frame2 * weight2, 0.0, 1.0)
 // - 纯逐像素操作，无邻域采样，两帧坐标一一对应
+// - tile 窗口切分（R2）：仅处理 [tile_offset, tile_end) 窗口内的输出像素，
+//   dispatch 维度为 tile 宽高（大图按 tile 网格分多次 dispatch）；
+//   tile 窗口覆盖整图时与整图单次 dispatch 完全等价
 //
 // binding 布局（rgba8 image2D）：
 //   GLSL: [0] = frame1        (rgba8, readonly)
@@ -11,15 +14,24 @@
 //         [2] = output_frame  (rgba8, writeonly)
 //   HLSL: u0 = frame1, u1 = frame2, u2 = output_frame
 //
-// uniform / cbuffer 约束：
-//   GLSL uniform: width, height（int）; weight1, weight2（float）
-//   HLSL cbuffer b0 (BlendParams)：同名 2 int + 2 float
+// push_constant / cbuffer 约束：
+//   GLSL: uniform 必须命名为 push_constant_1_N，N 与 HLSL cbuffer 字段顺序严格一致：
+//     1_0=width, 1_1=height, 1_2=tile_offset_x, 1_3=tile_offset_y,
+//     1_4=tile_end_x, 1_5=tile_end_y, 1_6=weight1, 1_7=weight2
+//     （weight1/weight2 为 float 的 uint32 位表示）
+//   HLSL cbuffer b0 (BlendParams)：6 个 int（width/height + tile 4 参数，int 全部
+//   在前）+ 2 个 float（weight1/weight2）
+//   【约束】push_constant_1_N 全部为 int 类型（float 参数以 uint32 位表示传入、
+//           着色器内 intBitsToFloat 还原）；
 //   【约束】width/height 为帧宽高（像素）；weight1/weight2 为两帧混合权重，
+//   【约束】tile_offset 为 tile 左上角全局坐标，tile_end 为右下开区间边界
+//           （tile_end 须与整图边界取 min；tile 宽高 ≤ 0 时调用方回退整图单 tile）；
 //   【约束】两输入帧与输出帧尺寸须一致
 //
 // 线程映射：
 //   local_size 16×16（HLSL [numthreads(16,16,1)]），
-//   每输出像素一个全局 ID，坐标 ≥ width/height 直接返回
+//   每输出像素一个全局 ID，coord = tile_offset + 全局 ID，
+//   coord.x ≥ tile_end_x 或 coord.y ≥ tile_end_y 直接返回
 
 #pragma once
 
@@ -28,7 +40,9 @@ namespace CV::gpu::shaders {
 // ═══════════════════════════════════════════════════════════════════════════
 // Frame Blend（GLSL 430）
 // binding: [0]=frame1, [1]=frame2, [2]=output_frame
-// uniform: width, height, weight1, weight2
+// push_constants: [1_0]=width, [1_1]=height, [1_2]=tile_offset_x,
+//   [1_3]=tile_offset_y, [1_4]=tile_end_x, [1_5]=tile_end_y,
+//   [1_6]=weight1, [1_7]=weight2（float 的 uint32 位表示）
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_frame_blend_glsl = R"(
 #version 430
@@ -38,14 +52,29 @@ layout(rgba8, binding = 0) uniform readonly image2D frame1;
 layout(rgba8, binding = 1) uniform readonly image2D frame2;
 layout(rgba8, binding = 2) uniform writeonly image2D output_frame;
 
-uniform int width;
-uniform int height;
-uniform float weight1;
-uniform float weight2;
+uniform int push_constant_1_0;  // width
+uniform int push_constant_1_1;  // height
+uniform int push_constant_1_2;  // tile_offset_x
+uniform int push_constant_1_3;  // tile_offset_y
+uniform int push_constant_1_4;  // tile_end_x
+uniform int push_constant_1_5;  // tile_end_y
+uniform int push_constant_1_6;  // weight1 (float的uint32位表示)
+uniform int push_constant_1_7;  // weight2 (float的uint32位表示)
 
 void main() {
-    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
-    if (coord.x >= width || coord.y >= height) return;
+    int width = push_constant_1_0;
+    int height = push_constant_1_1;
+    int tile_offset_x = push_constant_1_2;
+    int tile_offset_y = push_constant_1_3;
+    int tile_end_x = push_constant_1_4;
+    int tile_end_y = push_constant_1_5;
+    int weight1_bits = push_constant_1_6;
+    float weight1 = intBitsToFloat(weight1_bits);
+    int weight2_bits = push_constant_1_7;
+    float weight2 = intBitsToFloat(weight2_bits);
+
+    ivec2 coord = ivec2(tile_offset_x, tile_offset_y) + ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
 
     vec4 c1 = imageLoad(frame1, coord);
     vec4 c2 = imageLoad(frame2, coord);
@@ -58,7 +87,8 @@ void main() {
 // Frame Blend（DX12/HLSL）
 // 与 k_frame_blend_glsl 语义一致
 // register: u0=frame1, u1=frame2, u2=output_frame
-// cbuffer b0 (BlendParams)：width, height, weight1, weight2
+// cbuffer b0 (BlendParams)：width, height, tile_offset_x, tile_offset_y,
+//   tile_end_x, tile_end_y（6 个 int）+ weight1, weight2（2 个 float）
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_frame_blend_hlsl = R"(
 RWTexture2D<float4> frame1 : register(u0);
@@ -68,14 +98,18 @@ RWTexture2D<float4> output_frame : register(u2);
 cbuffer BlendParams : register(b0) {
     int width;
     int height;
+    int tile_offset_x;
+    int tile_offset_y;
+    int tile_end_x;
+    int tile_end_y;
     float weight1;
     float weight2;
 };
 
 [numthreads(16, 16, 1)]
 void main(uint3 DTid : SV_DispatchThreadID) {
-    int2 coord = int2(DTid.xy);
-    if (coord.x >= width || coord.y >= height) return;
+    int2 coord = int2(tile_offset_x, tile_offset_y) + int2(DTid.xy);
+    if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
 
     float4 c1 = frame1[coord];
     float4 c2 = frame2[coord];

@@ -43,13 +43,18 @@ inline cv::Mat upscale(const cv::Mat& input, int dst_width, int dst_height,
 inline cv::Mat upscale_by_ratio(const cv::Mat& input, float scale,
                                 const CV::scaling::config& config = {}) {
     cv::Mat result = ComputeManager::instance().upscale_by_ratio(input, scale, config);
-    
+
     if (result.empty() && !input.empty()) {
         print(MES::_inf, "<CV_GPU> GPU处理失败，回退到CPU处理");
         return CV::scaling::scale_by_ratio(input, scale, config).value_or(cv::Mat());
     }
-    
+
     return result;
+}
+
+// CAS 锐化（R3/T4）：GPU 加速，无 CPU 回退路径，失败返回空 Mat
+inline cv::Mat cas_sharpen(const cv::Mat& input, const CV::scaling::config& config = {}) {
+    return ComputeManager::instance().cas_sharpen(input, config);
 }
 
 inline cv::Mat interpolate_frame(const cv::Mat& prev, const cv::Mat& curr,

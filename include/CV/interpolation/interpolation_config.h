@@ -17,6 +17,13 @@ struct config {
     int iterations = 2;
     int poly_n = 5;
     double poly_sigma = 1.1;
+    // GPU 块匹配光流粗到细金字塔总层数（含原图）：
+    // 层 0 = 原图（分辨率最高），层 L-1 = 最粗层；
+    // 顶层做全搜索块匹配，其余各层以"上层光流 ×2 上采样"为初值，
+    // 在初值邻域 ±search_radius 内局部细化取 SAD 最小；
+    // 1 = 纯全搜索（R1~R3 行为）；上限 4，GPU impl 内部还会按
+    // "每层至少 32×32"自动收缩层数（默认 2：结果贴近纯全搜索且已有收益）
+    int pyramid_levels = 2;
 };
 
 } // namespace CV::interpolation

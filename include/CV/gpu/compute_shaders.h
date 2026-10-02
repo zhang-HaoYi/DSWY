@@ -58,6 +58,12 @@ inline const char* get_optical_flow_shader(gpu_backend_type backend) {
            k_optical_flow_hlsl : k_optical_flow_glsl;
 }
 
+// 光流金字塔细化（R4）：directx12 走 HLSL，其余后端走 GLSL
+inline const char* get_optical_flow_refine_shader(gpu_backend_type backend) {
+    return (backend == gpu_backend_type::directx12) ?
+           k_optical_flow_refine_hlsl : k_optical_flow_refine_glsl;
+}
+
 // 运动补偿：directx12 走 HLSL，其余后端走 GLSL
 inline const char* get_motion_compensate_shader(gpu_backend_type backend) {
     return (backend == gpu_backend_type::directx12) ?

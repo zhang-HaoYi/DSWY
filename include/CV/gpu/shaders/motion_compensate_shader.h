@@ -6,6 +6,10 @@
 // - target clamp 到 [0, width-1] × [0, height-1] 后做双线性插值：
 //   取 floor(target) 得整数邻域 p0，f = fract(target) 为插值系数，
 //   result = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y)
+// - tile 窗口切分（R2）：仅处理 [tile_offset, tile_end) 窗口内的输出像素，
+//   dispatch 维度为 tile 宽高（大图按 tile 网格分多次 dispatch）；
+//   整图纹理常驻时扭曲采样 clamp 天然全局正确，tile 无需 overlap 余量；
+//   tile 窗口覆盖整图时与整图单次 dispatch 完全等价
 //
 // binding 布局（image2D）：
 //   GLSL: [0] = input_frame  (rgba8, readonly)
@@ -13,15 +17,23 @@
 //         [2] = output_frame (rgba8, writeonly)
 //   HLSL: u0 = input_frame, u1 = flow_field, u2 = output_frame
 //
-// uniform / cbuffer 约束：
-//   GLSL uniform: width, height（int）; time_ratio（float）
-//   HLSL cbuffer b0 (WarpParams)：同名 2 int + 1 float
+// push_constant / cbuffer 约束：
+//   GLSL: uniform 必须命名为 push_constant_1_N，N 与 HLSL cbuffer 字段顺序严格一致：
+//     1_0=width, 1_1=height, 1_2=tile_offset_x, 1_3=tile_offset_y,
+//     1_4=tile_end_x, 1_5=tile_end_y, 1_6=time_ratio（float 的 uint32 位表示）
+//   HLSL cbuffer b0 (WarpParams)：6 个 int（width/height + tile 4 参数，int 全部
+//   在前）+ 1 个 float（time_ratio 收尾）
+//   【约束】push_constant_1_N 全部为 int 类型（float 参数以 uint32 位表示传入、
+//           着色器内 intBitsToFloat 还原）；
 //   【约束】width/height 为帧宽高（像素）；time_ratio ∈ [0,1] 为插值时刻比例；
+//   【约束】tile_offset 为 tile 左上角全局坐标，tile_end 为右下开区间边界
+//           （tile_end 须与整图边界取 min；tile 宽高 ≤ 0 时调用方回退整图单 tile）；
 //   【约束】flow_field 与 output_frame 尺寸须与 width/height 一致
 //
 // 线程映射：
 //   local_size 16×16（HLSL [numthreads(16,16,1)]），
-//   每输出像素一个全局 ID，坐标 ≥ width/height 直接返回
+//   每输出像素一个全局 ID，coord = tile_offset + 全局 ID，
+//   coord.x ≥ tile_end_x 或 coord.y ≥ tile_end_y 直接返回
 
 #pragma once
 
@@ -30,7 +42,9 @@ namespace CV::gpu::shaders {
 // ═══════════════════════════════════════════════════════════════════════════
 // Motion Compensate（GLSL 430）
 // binding: [0]=input_frame, [1]=flow_field, [2]=output_frame
-// uniform: width, height, time_ratio
+// push_constants: [1_0]=width, [1_1]=height, [1_2]=tile_offset_x,
+//   [1_3]=tile_offset_y, [1_4]=tile_end_x, [1_5]=tile_end_y,
+//   [1_6]=time_ratio（float 的 uint32 位表示）
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_motion_compensate_glsl = R"(
 #version 430
@@ -40,13 +54,26 @@ layout(rgba8, binding = 0) uniform readonly image2D input_frame;
 layout(rg16f, binding = 1) uniform readonly image2D flow_field;
 layout(rgba8, binding = 2) uniform writeonly image2D output_frame;
 
-uniform int width;
-uniform int height;
-uniform float time_ratio;
+uniform int push_constant_1_0;  // width
+uniform int push_constant_1_1;  // height
+uniform int push_constant_1_2;  // tile_offset_x
+uniform int push_constant_1_3;  // tile_offset_y
+uniform int push_constant_1_4;  // tile_end_x
+uniform int push_constant_1_5;  // tile_end_y
+uniform int push_constant_1_6;  // time_ratio (float的uint32位表示)
 
 void main() {
-    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
-    if (coord.x >= width || coord.y >= height) return;
+    int width = push_constant_1_0;
+    int height = push_constant_1_1;
+    int tile_offset_x = push_constant_1_2;
+    int tile_offset_y = push_constant_1_3;
+    int tile_end_x = push_constant_1_4;
+    int tile_end_y = push_constant_1_5;
+    int time_ratio_bits = push_constant_1_6;
+    float time_ratio = intBitsToFloat(time_ratio_bits);
+
+    ivec2 coord = ivec2(tile_offset_x, tile_offset_y) + ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
 
     vec2 flow = imageLoad(flow_field, coord).xy;
     vec2 target = vec2(coord) + flow * time_ratio;
@@ -69,7 +96,8 @@ void main() {
 // Motion Compensate（DX12/HLSL）
 // 与 k_motion_compensate_glsl 语义一致
 // register: u0=input_frame, u1=flow_field, u2=output_frame
-// cbuffer b0 (WarpParams)：width, height, time_ratio
+// cbuffer b0 (WarpParams)：width, height, tile_offset_x, tile_offset_y,
+//   tile_end_x, tile_end_y（6 个 int）+ time_ratio（float）
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_motion_compensate_hlsl = R"(
 RWTexture2D<float4> input_frame : register(u0);
@@ -79,13 +107,17 @@ RWTexture2D<float4> output_frame : register(u2);
 cbuffer WarpParams : register(b0) {
     int width;
     int height;
+    int tile_offset_x;
+    int tile_offset_y;
+    int tile_end_x;
+    int tile_end_y;
     float time_ratio;
 };
 
 [numthreads(16, 16, 1)]
 void main(uint3 DTid : SV_DispatchThreadID) {
-    int2 coord = int2(DTid.xy);
-    if (coord.x >= width || coord.y >= height) return;
+    int2 coord = int2(tile_offset_x, tile_offset_y) + int2(DTid.xy);
+    if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
 
     float2 flow = flow_field[coord];
     float2 target = float2(coord) + flow * time_ratio;

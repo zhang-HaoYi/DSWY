@@ -75,6 +75,15 @@
 
 工具编写规则见 [docs/开发手册/ai/tool/02_tool_writing_rules.md](docs/开发手册/ai/tool/02_tool_writing_rules.md)。
 
+### CV GPU 后端强化：DX12 补全 + 大图切分 + 缓存批处理 + 金字塔光流（2026-10-02）
+
+- **R1 DX12 补全**：`compute_optical_flow` / `motion_compensate` / `blend_frames` 补齐 DX12 实现（此前仅 upscale 有 DX12 路径），公共脚手架 `Dx12ComputeFramework`（RAII，三段式提交：上传+UAV 过渡→dispatch→归位+读回）；修复 dispatch 与上传混录同段导致读回垃圾、输入纹理 UAV/SRV 状态不匹配两个继承缺陷 ⇒ **DX12 插帧链路首次可用**
+- **R2 大图切分保护**：5 个 compute 着色器 GLSL+HLSL 新增 `tile_offset`/`tile_end`，整图常驻 + 按 tile（上限 2048、按设备 work_group_count 收紧）多次 dispatch；GL 补齐 `GL_MAX_TEXTURE_SIZE` 检查，超纹理上限仍硬拒绝回退 CPU；**同时修复存量 P0**：GL `set_uniform_int` 只写不读、命名 uniform 从未生效 ⇒ 全部改 `push_constant_1_N` 约定（float 位表示），GL/DX12 共用 `make_xxx_push_constants`
+- **R3 性能优化**：GL 四 impl 迁移 RHI 纹理（废弃手工 glGenTextures/glBindImageTexture）；新增 `gpu_texture_cache`（GL 纹理 + DX12 staging 双 LRU，容量 8，键 `w|h|format|slot`）；DX12 command pool 成员复用；插帧 GL 路径 warp×2 批处理（同步 5→4 次，DX12 因批内 image UAV barrier 缺失保持逐级同步）；激活闲置 `m_cas_dispatcher` ⇒ 新增 `GpuBackend::cas_sharpen` / `ComputeManager::cas_sharpen` / `gpu.h` 对外入口（sharpness∈[0,2]、contrast∈[0,1] 夹取对齐 CPU）
+- **R4 金字塔光流**：`interpolation::config` 新增 `pyramid_levels`（默认 2，clamp[1,4]，最粗层 <32px 自动减层）；新增 refine 着色器（初值=上层 flow ×2 上采样，±2 局部搜索），顶层复用 full-search，levels==1 与旧版逐位一致；DX12 检测 `TypedUAVLoadAdditionalFormats` 不支持时自动回退单层并告警
+
+详细文档见 [docs/开发手册/cv/README.md](docs/开发手册/cv/README.md)。
+
 ### CV 着色器拆分 + 双目相机 StereoCamera（2026-10-01）
 
 - **GPU 着色器存放重构**：`include/CV/gpu/compute_shaders.h`（原 470 行单一着色器大文件）拆分为 `include/CV/gpu/shaders/` 每着色器一文件（lanczos_upscale / cas_sharpen / optical_flow / motion_compensate / frame_blend，各含 GLSL+HLSL 双变体，`namespace CV::gpu::shaders`）；原文件保留为门面（`gpu_backend_type` 枚举 + `get_xxx_shader` 选择器转发），`gpu_backend.cpp` 零改动
@@ -335,7 +344,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera / StereoCamera 双目：拼接布局自动判定 + 深度图 GPU compute 回退 SGBM）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12，着色器按文件拆分于 gpu/shaders/） | STATIC | [开发手册](docs/开发手册/cv/) |
+| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera / StereoCamera 双目：拼接布局自动判定 + 深度图 GPU compute 回退 SGBM）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12 双后端 5 算子全支持、大图 tile 切分保护、纹理/staging LRU 缓存、插帧批处理、金字塔光流、CAS 锐化 GPU 入口；着色器按文件拆分于 gpu/shaders/） | STATIC | [开发手册](docs/开发手册/cv/) |
 
 ### 图形渲染模块
 
