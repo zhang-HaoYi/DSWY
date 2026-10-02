@@ -1036,6 +1036,23 @@ target_link_libraries(test_yolov8_falloff_ablation PRIVATE
 add_test(NAME test_yolov8_falloff_ablation COMMAND test_yolov8_falloff_ablation)
 
 # ------------------------------------------------------------------------------
+# lr 放大器四臂消融探针（lr 0.01/0.005/0.0025×warmup3 + lr0.01×warmup10，
+# 4.ndjson 原生划分 train=2 训练 / val=2 未见图，同条件对照 [VAL-VIS]
+# meanBestIoU / val_loss / nPred / 末轮 dcy；产物 build/_lr_ablation/<arm>/）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_lr_ablation
+    SOURCES test_yolov8_lr_ablation.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_lr_ablation PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_lr_ablation PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_lr_ablation COMMAND test_yolov8_lr_ablation)
+
+# ------------------------------------------------------------------------------
 # 批可视化逐格渲染 / 拼图 offset 确定性测试（快测，不训练）
 # 钉住「样本 1 的框必须落在画布右半区」→ 排除 compose_grid 坐标错位嫌疑
 # ------------------------------------------------------------------------------
