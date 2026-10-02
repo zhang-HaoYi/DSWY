@@ -9,6 +9,13 @@
 
 ### ✨ Added
 
+- **R10 遮挡感知混合（DX12 合并多帧插帧，消除运动边缘拖尾伪影「面条」）**：
+  - **新增着色器 ×2**（GLSL+HLSL 双变体）：`shaders/flow_consistency_shader.h`（前后向流一致性检测——沿前向流投影再沿后向流折返得往返误差，单 dispatch 一次产出正反两张 r32_float 可见性图）；`shaders/frame_blend_occlusion_shader.h`（5 绑定：双补偿帧 + 双 vis + 输出，不再读光流场；权重 w1=(1−t)·vis1、w2=t·vis2 归一化，sum<1e-4 回退固定权重 (1−t, t)，vis 在 coord 直读）
+  - **R10b 勘误（用户实测反馈：运动边缘碎片化/果冻化）**：①可见性由二值硬阈值改为**软坡度线性衰减** `vis=clamp((k_vis_err_high−err)/(k_vis_err_high−k_vis_err_low),0,1)`（`k_vis_err_low`=0.5、`k_vis_err_high`=2.0——err<0.5 全可靠、>2.0 全不可靠、中间线性过渡，消除边缘逐帧 0/1 跳变的果冻感）；②blend 的 vis 读取由经 warp 目标点双线性间接采样改为 **coord 直读**（warp 用 coord 处的流，可靠度同定义于 coord；间接采样边缘错位 1~2px 致门控与内容错配 → 碎片化）；③blend 着色器不再读光流场，绑定 7→5（C++ 侧 `bindings_5`，每 pass 5 view，reserve=5×帧数）
+  - **管线**：⑦½ 一致性批插在 median 批（R8）后、warp 批前，levels==3 合并路径同步次数 10→11；⑨ blend 批按 `config.occlusion_aware` 分支（遮挡 blend 读 vis 为跨批依赖，批间 end 同步保障）；新增 dispatcher `m_flow_consistency_dispatcher` / `m_blend_occlusion_dispatcher`
+  - **门控**：`interpolation_config.h` 新增 `occlusion_aware` 字段（默认 true）&& DX12 `m_dx12_uav_load_additional_formats`——关闭或设备不支持时与 R9 行为完全一致（零新增开销）；GL 路径忽略该字段、行为不变
+  - **缓存槽位**：`make_layer_slot` 的 kind 位段（4 位段 × 2 位）已满（kind=4 与 direction 碰撞），新增独立可见性段 `make_vis_slot(dir)` = 160/161，最大并存键 32 < LRU 容量 64
+  - **质量门**：1 个 P0（GLSL image 函数参数带格式限定符——格式限定符仅合法于 layout() 内；GL 后端急切编译全部着色器，单处 GLSL 语法错误导致 OpenGL 后端 initialize 整体失败）→ 修复轮 → 复审 PASS；`test_cv_camera_interpolation` 编译 0 error（三条教训已登记 ADR）
 - **CV GPU 后端 4 轮强化（`src/CV/gpu/gpu_backend.cpp` + `include/CV/gpu/`，R1–R4）**：
   - **R1 DX12 补全**：`compute_optical_flow` / `motion_compensate` / `blend_frames` 新增 DX12 实现（此前仅 upscale 有 DX12 路径），提取公共脚手架 `Dx12ComputeFramework`（RAII，三段式提交：① 上传+UAV 过渡→提交等待 ② dispatch ③ 输入 staging 归位 COMMON + 读回拷贝→提交等待后读回）；修复两个继承缺陷——dispatch_global 非批模式自建命令缓冲立即执行，与上传混录同一段会先 dispatch 后上传（读回垃圾），输入纹理 storage_image 按 UAV 语义绑定，上传后须保持 UAV 状态而非 SRV（debug layer 报状态不匹配）。DX12 下 `generate_interpolated_frame` 插帧链路首次可用
   - **R2 大图切分保护**：5 个 compute 着色器（lanczos_upscale / optical_flow / motion_compensate / frame_blend / cas_sharpen）GLSL+HLSL 新增 `tile_offset` / `tile_end` 参数，整图纹理常驻 + 按 tile（保守上限 2048，设备上报 `max_compute_work_group_count` 非零时再按 组数×本地组 收紧）多次 dispatch；GL 补齐 `GL_MAX_TEXTURE_SIZE` 查询，超纹理上限（共用 16384 / GL 实测值）仍硬拒绝回退 CPU（tile 切分不解决纹理创建上限）。**同时修复存量 P0**：GL 路径 `set_uniform_int` 在 RHI 中只写不读、GLSL 命名 uniform 从未生效——全部改为 `push_constant_1_N` 约定（float 以 uint32 位表示传入，全 int），与 AI 模块约定一致，GL/DX12 共用 `make_xxx_push_constants`（与 HLSL cbuffer b0 布局严格一致）

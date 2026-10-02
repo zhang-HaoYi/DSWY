@@ -81,6 +81,7 @@
 - **R2 大图切分保护**：5 个 compute 着色器 GLSL+HLSL 新增 `tile_offset`/`tile_end`，整图常驻 + 按 tile（上限 2048、按设备 work_group_count 收紧）多次 dispatch；GL 补齐 `GL_MAX_TEXTURE_SIZE` 检查，超纹理上限仍硬拒绝回退 CPU；**同时修复存量 P0**：GL `set_uniform_int` 只写不读、命名 uniform 从未生效 ⇒ 全部改 `push_constant_1_N` 约定（float 位表示），GL/DX12 共用 `make_xxx_push_constants`
 - **R3 性能优化**：GL 四 impl 迁移 RHI 纹理（废弃手工 glGenTextures/glBindImageTexture）；新增 `gpu_texture_cache`（GL 纹理 + DX12 staging 双 LRU，容量 8，键 `w|h|format|slot`）；DX12 command pool 成员复用；插帧 GL 路径 warp×2 批处理（同步 5→4 次，DX12 因批内 image UAV barrier 缺失保持逐级同步）；激活闲置 `m_cas_dispatcher` ⇒ 新增 `GpuBackend::cas_sharpen` / `ComputeManager::cas_sharpen` / `gpu.h` 对外入口（sharpness∈[0,2]、contrast∈[0,1] 夹取对齐 CPU）
 - **R4 金字塔光流**：`interpolation::config` 新增 `pyramid_levels`（默认 2，clamp[1,4]，最粗层 <32px 自动减层）；新增 refine 着色器（初值=上层 flow ×2 上采样，±2 局部搜索），顶层复用 full-search，levels==1 与旧版逐位一致；DX12 检测 `TypedUAVLoadAdditionalFormats` 不支持时自动回退单层并告警
+- **R10 遮挡感知混合**：DX12 合并多帧插帧新增遮挡感知 blend——前后向流一致性检测产出 r32_float 可见性图（R10b 勘误：软坡度线性衰减替代二值硬阈值，消除边缘逐帧 0/1 跳变的果冻感；vis 在 coord 直读而非经 warp 目标点间接采样，避免边缘门控与内容错配的碎片化），blend 权重按 `(1−t)·vis / t·vis` 归一化加权，消除运动边缘拖尾伪影（面条）；`interpolation::config::occlusion_aware` 门控（默认 true，与设备 TypedUAVLoad 支持取与），关闭或设备不支持时行为与之前完全一致（零新增开销）
 
 详细文档见 [docs/开发手册/cv/README.md](docs/开发手册/cv/README.md)。
 

@@ -24,6 +24,9 @@ struct config {
     // 1 = 纯全搜索（R1~R3 行为）；上限 4，GPU impl 内部还会按
     // "每层至少 32×32"自动收缩层数（默认 2：结果贴近纯全搜索且已有收益）
     int pyramid_levels = 2;
+    // 遮挡感知混合（R10）：DX12 且设备支持 TypedUAVLoadAdditionalFormats 时
+    // 生效，否则自动回退固定权重混合
+    bool occlusion_aware = true;
 };
 
 } // namespace CV::interpolation

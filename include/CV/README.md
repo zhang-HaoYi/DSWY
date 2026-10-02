@@ -11,7 +11,7 @@ CV（计算机视觉）模块，提供图像处理、特征检测、帧插值、
 | `interpolation/` | 光流法帧插值 + 场景切换检测 |
 | `hash/` | 图像哈希（aHash/dHash/pHash/颜色直方图）+ 数据库 CRUD |
 | `algo/` | 算法（ORB 特征检测 OrbDetector、BF/Good/FLANN 匹配、Felzenszwalb 图像分割） |
-| `gpu/` | GPU 加速后端（RHI OpenGL/DX12 compute shader，5 算子双后端全支持）；着色器按文件拆分于 `gpu/shaders/`（每着色器 GLSL+HLSL 双变体，`namespace CV::gpu::shaders`），`compute_shaders.h` 保留为门面转发；大图 tile 切分保护 + 纹理/staging LRU 缓存 + 金字塔光流 + 插帧合并提交（RHI 批模式，详见下方「GPU 加速后端」节） |
+| `gpu/` | GPU 加速后端（RHI OpenGL/DX12 compute shader，5 算子双后端全支持）；着色器按文件拆分于 `gpu/shaders/`（每着色器 GLSL+HLSL 双变体，`namespace CV::gpu::shaders`），`compute_shaders.h` 保留为门面转发；大图 tile 切分保护 + 纹理/staging LRU 缓存 + 金字塔光流 + 插帧合并提交（RHI 批模式）+ 遮挡感知混合（R10，详见下方「GPU 加速后端」节） |
 | `camera/` | 相机采集（OpenCV VideoCapture 封装；RgbCamera 单目 / StereoCamera 双目拼接 + 深度图） |
 | `capture/` | 屏幕捕获（DXGI Desktop Duplication）+ 窗口管理 |
 | `io/` | stb_image 图像加载/保存 |
@@ -79,6 +79,8 @@ CV::gpu::interpolate_frames(prev, curr, 2);     // 2x 插帧（GPU 全败回退 
 **资源缓存**：`gpu_texture_cache` 双 LRU（GL 纹理 + DX12 staging，各容量 8），键 `w|h|format|slot`；同尺寸同格式跨调用复用，消除逐帧创建/销毁开销。
 
 **插帧合并提交（R5/R6）**：`generate_interpolated_frame_dx12_impl` 将插帧链路合并为最少同步次数的提交序列——新增 `gpu/shaders/flow_upsample_shader.h`（GLSL+HLSL，rg32f 双线性×2 上采样光流初值，层间不再回 CPU resize），RHI 批模式只合批**无 image 依赖**的 dispatch 组（正/反向光流合批、warp×2 合批），批间以 `end_batch_submit` 全同步为界：levels==2 同步 21→7 次；levels==3 共 9 次（上传→full-search(L2 正反)→[upsample 批+refine 批]×2→warp→blend→读回）。**批模式 view 保活约束（关键维护陷阱）**：批内多 pass 的 texture view 若为局部对象，pass1 析构后 pass2 新建恰好同地址（`make_unique` 堆 LIFO），而 RHI 描述符缓存指纹用 view 对象指针 ⇒ pass2 错误复用 pass1 的描述符集（反向纹理永不写入、静默垃圾）——批内多 pass view 必须创建即入 `view_keepalive` 容器保活至批尾（析构晚于 `end_batch_submit` 的 `submit_and_wait`）；插帧中间纹理 8 个局部持有不走缓存（LRU 容量 8 不够，避免驱逐悬垂）。
+
+**遮挡感知混合（R10）**：DX12 合并多帧插帧新增遮挡感知 blend，消除运动边缘拖尾伪影（面条）——新增 `gpu/shaders/flow_consistency_shader.h`（前后向流一致性检测：沿前向流投影再沿后向流折返得往返误差，经软坡度线性衰减得可靠度 `vis=clamp((k_vis_err_high−err)/(k_vis_err_high−k_vis_err_low),0,1)`（k_vis_err_low=0.5、k_vis_err_high=2.0），单 dispatch 一次产出正反两张 r32_float 可见性图）与 `gpu/shaders/frame_blend_occlusion_shader.h`（5 绑定：双补偿帧 + 双 vis + 输出，不读光流场；权重 w1=(1−t)·vis1、w2=t·vis2 归一化，sum<1e-4 回退固定权重 (1−t, t)，vis 在 coord 直读——warp 用 coord 处的流，可靠度同定义于 coord，间接采样会边缘错位致门控与内容错配）；管线 ⑦½ 一致性批插在 median 批后、warp 批前（levels==3 合并路径同步次数 10→11），blend 批按 `config.occlusion_aware` 分支；门控 `occlusion_aware`（`interpolation_config.h` 新增字段，默认 true）&& DX12 `TypedUAVLoadAdditionalFormats`——关闭或设备不支持时与既有行为完全一致（零新增开销），GL 路径忽略该字段、行为不变。
 
 **金字塔光流**：`CV::interpolation::config::pyramid_levels`（默认 2，clamp[1,4]，最粗层 <32px 自动减层）——顶层全搜索，其余各层以「上层 flow ×2 上采样（R5 起 GPU `flow_upsample_shader` 完成，不回 CPU）」为初值 ±2 像素局部细化；levels==3 顶层 160×120，较 levels=2（顶层 320×240 全搜索 ±16 穷举 ≈ 540 亿次 SAD）运算量降 30 倍，实时相机 demo 显式 `pyramid_levels=3`（库默认 2 不动）；`pyramid_levels==1` 与旧版纯全搜索行为一致；DX12 不支持 `TypedUAVLoadAdditionalFormats` 时自动回退单层并告警。
 

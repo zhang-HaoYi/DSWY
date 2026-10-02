@@ -39,11 +39,13 @@ include/CV/
 │   │   ├── cas_sharpen_shader.h       # CAS 锐化（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   ├── optical_flow_shader.h      # 光流法（GLSL+HLSL；含 k_optical_flow_refine_* 金字塔细化变体）
 │   │   ├── flow_upsample_shader.h     # 光流初值上采样（GLSL+HLSL，rg32f 双线性×2，插帧合并提交 R5 新增）
+│   │   ├── flow_consistency_shader.h  # 前后向流一致性检测（GLSL+HLSL，软坡度可靠度，单 dispatch 产出正反两张 r32_float 可见性图，遮挡感知混合 R10 新增）
+│   │   ├── frame_blend_occlusion_shader.h # 遮挡感知帧混合（GLSL+HLSL，5 绑定，按可见性自适应 blend 权重，R10 新增）
 │   │   ├── motion_compensate_shader.h # 运动补偿（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   ├── frame_blend_shader.h       # 帧混合（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   └── stereo_depth_shader.h      # 双目深度 SAD 块匹配（GL，tile 16×16 + 共享内存）
 │   ├── compute_shaders.h    # 门面：gpu_backend_type 枚举 + get_xxx_shader 选择器转发（对外路径不变）
-│   ├── gpu_backend.h/.cpp   # GpuBackend 类（实现 src/CV/gpu/gpu_backend.cpp：Dx12ComputeFramework 三段式提交 / tile 切分 / gpu_texture_cache 双 LRU / 金字塔光流 / 插帧合并提交——RHI 批模式分组合并 + view_keepalive 保活）
+│   ├── gpu_backend.h/.cpp   # GpuBackend 类（实现 src/CV/gpu/gpu_backend.cpp：Dx12ComputeFramework 三段式提交 / tile 切分 / gpu_texture_cache 双 LRU / 金字塔光流 / 插帧合并提交——RHI 批模式分组合并 + view_keepalive 保活 / 遮挡感知混合——流一致性批 + blend 分支）
 │   ├── gpu_backend_decl.h   # 编译库模式声明（API 面：GpuBackend / ComputeManager）
 │   └── gpu.h                # 便捷入口（initialize / upscale / upscale_by_ratio / cas_sharpen / interpolate_frame(s)），2026-10-02 修复陈旧引用并经 demo 目标验证可编译
 ├── camera/                  # 相机采集
@@ -306,6 +308,17 @@ backend.blend_frames(f1, f2, t);            // 帧混合
 **插帧合并提交与批模式（R5/R6）**：GL 路径 warp×2 两次 dispatch 录入 `begin_batch`/`end_batch_submit` 一次提交，同步次数 5→4；DX12 插帧链路（`generate_interpolated_frame_dx12_impl`，R5）同样走 RHI 批模式，但**只合批无 image 依赖的 dispatch 组**——正/反向光流互不依赖合批、warp×2 合批，同一纹理跨 dispatch 读写（upsample→refine 等）以 `end_batch_submit` 批间全同步为界（RHI 批内 image 级 UAV barrier 仍缺，批内不跨 dispatch 读写同一纹理），levels==2 同步 21→7 次、levels==3 共 9 次。
 
 **批模式 view 保活（关键维护陷阱，P0 教训）**：批内多 pass 的 texture view 若为局部对象，pass1 析构后 pass2 新建恰好同地址（`make_unique` 堆 LIFO），而 RHI 描述符缓存指纹用 view 对象指针 ⇒ pass2 错误复用 pass1 的描述符集（反向纹理永不写入，静默垃圾输出，无任何报错）。约束：**批内多 pass 的 view 创建即入 `view_keepalive` 容器保活至批尾**（`run_batch` 内，析构晚于 `end_batch_submit` 的 `submit_and_wait`）；同理插帧中间纹理 8 个局部持有不走 `gpu_texture_cache`（容量 8 不够并存，避免驱逐悬垂）。
+
+**遮挡感知混合（R10，R10b 勘误）**：DX12 合并多帧插帧新增遮挡感知 blend，消除运动边缘拖尾伪影（面条）。原理：运动边缘处像素在一帧可见、在另一帧被遮挡，固定 (1−t, t) 权重混合会把不该出现的补偿内容拉进边缘形成拖尾——流一致性检测以「沿前向流投影 → 沿后向流折返」的往返误差计算可靠度 vis=clamp((k_vis_err_high−err)/(k_vis_err_high−k_vis_err_low),0,1)（`k_vis_err_low`=0.5、`k_vis_err_high`=2.0：err<0.5 全可靠、>2.0 全不可靠、中间线性过渡；R10b 由二值硬阈值 1.0 像素改为软坡度——二值 vis 在边缘逐帧 0/1 跳变产生果冻感），单 dispatch 一次产出正反两张可见性图（新着色器 `shaders/flow_consistency_shader.h`）；遮挡 blend（新着色器 `shaders/frame_blend_occlusion_shader.h`，5 绑定：双补偿帧 + 双 vis + 输出，R10b 起不读光流场）按 w1=(1−t)·vis1、w2=t·vis2 归一化加权（sum<1e-4 回退固定权重；vis 在 coord 直读——warp 用的就是 coord 处的流，可靠度同定义于 coord 像素上，R10b 弃用经 warp 目标点的间接采样：边缘错位 1~2px 致门控与内容错配 → 碎片化）。
+
+| 项 | 说明 |
+|----|------|
+| 管线位置 | ⑦½ 一致性批插在 median 批（R8）后、warp 批前——levels==3 全开批次序列：①上传 → ②full-search(L2 正反) → ③~⑥[upsample 批+refine 批]×2 → ⑦median 批 → ⑦½一致性批 → ⑧warp 批 → ⑨blend 批（R10 分支化）→ ⑩读回；一致性批读 ⑦/⑥流、写正反 vis，批内无写读依赖，blend 读 vis 为跨批依赖（批间 end 同步保障） |
+| 同步次数 | levels==3 合并路径 10→11 次（`occlusion_aware=true` 再 +1）；`apply_median=false` 或遮挡关闭时逐项减 1 |
+| blend 分支 | `config.occlusion_aware` 为真走 `m_blend_occlusion_dispatcher`（每时刻 1 dispatch，5 view/pass——R10b 起绑定 7→5，不读光流场，C++ 侧 `bindings_5`、reserve=5×帧数）；为假走原 `m_blend_dispatcher`（3 view/pass，与 R9 完全一致）；新增 dispatcher `m_flow_consistency_dispatcher` / `m_blend_occlusion_dispatcher` |
+| 门控 | `occlusion_aware`（`interpolation_config.h` 新增字段，默认 true）&& DX12 `m_dx12_uav_load_additional_formats`——关闭或设备不支持时一致性批/遮挡 blend 整体跳过，**零新增开销**；GL 路径忽略该字段、行为不变 |
+| vis 图格式 | r32_float——DX12 typed UAV load 仅保证 R32_*（单通道）与 R32G32B32A32_*，不用 rg8/rg32f（非保证行为，老设备静默返 0） |
+| 缓存槽位 | `make_layer_slot` 的 kind 位段（4 位段 × 2 位）已满（kind=4 与 direction 碰撞），新增独立可见性段 `make_vis_slot(dir)` = 160（正向）/161（反向）；levels==3 + N 帧最大并存键 32 < LRU 容量 64 |
 
 **金字塔光流**（R4，`k_optical_flow_refine_glsl/hlsl`）：粗到细金字塔，顶层（最粗层）全搜索块匹配，其余各层以「上层 flow ×2 上采样」为初值、±2 像素局部搜索取 SAD 最小（`m_flow_refine_dispatcher` 与顶层 `m_flow_dispatcher` 配对；R5 起上采样由 GPU `flow_upsample_shader.h`（rg32f 双线性）完成，不再回 CPU resize）。配置 `CV::interpolation::config::pyramid_levels`：默认 2，clamp[1,4]，最粗层任一维 <32px 自动减层；`pyramid_levels==1` 行为与旧版纯全搜索完全一致；R6 合并提交泛化支持 levels==3（顶层 160×120，较 levels=2 顶层 320×240 全搜索 ±16 穷举 ≈540 亿次 SAD 运算量降 30 倍；实时相机 demo 显式 `pyramid_levels=3`，库默认仍 2；levels≤2/1 回归不变）。DX12 检测 `TypedUAVLoadAdditionalFormats`（initialize 时检测一次并缓存），不支持时 refine 层对 initial_flow 的 R32G32_FLOAT UAV load 非保证行为（老设备静默返 0）⇒ 自动回退 levels=1 并 `_war` 告警。
 

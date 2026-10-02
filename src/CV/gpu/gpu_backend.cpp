@@ -102,22 +102,24 @@ inline uint64_t make_tex_cache_key(int width, int height, rhi::texture_format fo
 
 // LRU 容量（R9：8 → 32 → 64）：插帧合并中间纹理入缓存后，单次调用最大并存键数
 // ~30（levels==3、N=4、apply_median=true 最坏情况，见 make_layer_slot/
-// make_frame_slot 处对照表）。32 时余量仅 2，而缓存为全库共享——与其他算子
+// make_frame_slot 处对照表；R10 occlusion_aware 再 +2 张可见性图 → 32）。
+// 32 时余量仅 2，而缓存为全库共享——与其他算子
 // （放大/CAS 等）混用时其残留键会挤占余量，可能把插帧在用对象驱逐出去；调用
 // 中途触发 LRU 驱逐，被驱逐对象立即析构而后续批仍持有引用即悬垂（get_or_create
-// 驱逐语义见 lru_cache）。64 = 插帧最大并存 30 键 + 其他算子残留余量；显存代价
+// 驱逐语义见 lru_cache）。64 = 插帧最大并存 32 键 + 其他算子残留余量；显存代价
 // 可控：64 张 640×480 RGBA8 纹理上限约 100-150MB，可接受
 constexpr size_t k_tex_cache_capacity = 64;
 
 struct gpu_texture_cache {
     // GL 侧：RHI 纹理缓存（槽位 = 绑定点，0/1 为通用输入/输出；光流金字塔
     // refine 层另用 2 = initial_flow 输入、3 = refine 流输出；R9 起插帧中间
-    // 纹理另用 64+/128+ 独立编码段，见 make_layer_slot/make_frame_slot）
+    // 纹理另用 64+/128+/160+（R10 可见性图）独立编码段，见 make_layer_slot/
+    // make_frame_slot/make_vis_slot）
     lru_cache<uint64_t, std::unique_ptr<rhi::texture>> gl_textures{k_tex_cache_capacity};
 #ifdef _WIN32
     // DX12 侧：staging 纹理缓存（槽位 = 绑定点<<1 | 读回位；读回位区分同
     // 绑定点的 upload/readback 两种 staging，见 acquire_dx12_staging；R9 起
-    // 插帧中间纹理另用 64+/128+ 独立编码段）
+    // 插帧中间纹理另用 64+/128+/160+（R10 可见性图）独立编码段）
     lru_cache<uint64_t, std::unique_ptr<rhi::directx12::dx12_texture_staging>>
         dx12_stagings{k_tex_cache_capacity};
 #endif
@@ -175,11 +177,18 @@ cv::Mat convert_back_from_rgba(const cv::Mat& output, int original_channels) {
 //   kind：0=warp 输出(rgba8 upload)、1=blend 输出(rgba8 readback 型)；
 //   direction：0=warp prev(正向)/1=warp curr(反向)，blend 无方向恒 0
 //   （warp/blend 输出整图尺寸、w/h 参与键天然区分于逐层段各层尺寸）
+// 【可见性图段】slot = 160 + direction（R10）
+//   direction 0=vis_fwd/1=vis_bwd（r32_float，整图尺寸）。逐层段 kind 位
+//   无空余（kind*2 编码下 kind=4 与 direction*8 碰撞：make_layer_slot(0,0,4)
+//   =72==(0,1,0)，level 块宽 16 已被 direction(2)×kind(4)×readback(2) 占满），
+//   故另开 160..161 独立小段，与通用段 0..15、逐层段 64..126、逐帧段
+//   128..157 互不重叠
 //
 // 最大并存键数验证（levels==3、N=4、apply_median=true 最坏组合）：
 //   prev/curr 2（通用段）+ 层帧 4 + 层流 6 + 初值 4 + median 2 + warp 8 + blend 4
 //   = 30 < LRU 容量 64 ✓（levels==2 → 24；levels==1 → 18；apply_median=false 再 -2；
-//   N=1 → 21；各槽位值域 64..126 / 128..157 与通用段 0..15 互不重叠，不冲突）
+//   N=1 → 21；各槽位值域 64..126 / 128..157 / 160..161 与通用段 0..15 互不重叠，
+//   不冲突）；occlusion_aware 时再加 vis 2 键 → 32 仍 < 64 ✓
 // N > 4（factor > 5，公开 API 未设上限）：index 超出逐帧段编码范围，且总键数
 //   将超容量 → 逐帧输出退回局部持有（R7 行为），逐层纹理仍入缓存（数量与 N 无关）
 inline uint32_t make_layer_slot(uint32_t level, uint32_t direction, uint32_t kind) {
@@ -187,6 +196,10 @@ inline uint32_t make_layer_slot(uint32_t level, uint32_t direction, uint32_t kin
 }
 inline uint32_t make_frame_slot(uint32_t index, uint32_t kind, uint32_t direction) {
     return 128u + index * 8u + kind * 4u + direction;
+}
+// 可见性图段入口（R10）：遮挡感知混合的正反可见性图（r32_float 整图尺寸）
+inline uint32_t make_vis_slot(uint32_t direction) {
+    return 160u + direction;
 }
 // 逐帧输出入缓存的中帧数上限（index 0..3 对应槽位 128..157；N 超限走局部持有）
 constexpr size_t k_max_cached_middle_frames = 4;
@@ -387,6 +400,40 @@ inline std::vector<uint32_t> make_flow_median_push_constants(
         static_cast<uint32_t>(tile_offset_y),
         static_cast<uint32_t>(tile_end_x),
         static_cast<uint32_t>(tile_end_y)
+    };
+}
+
+// FlowConsistencyParams（cbuffer b0，R10）共 6 个 int：流场/可见性图尺寸 +
+// 4 个 tile 参数（无 float 参数），顺序与 flow_consistency_shader.h 的
+// HLSL cbuffer 声明及 GLSL push_constant_1_0..1_5 严格一致（GL/DX12 共用）
+inline std::vector<uint32_t> make_flow_consistency_push_constants(
+    int width, int height,
+    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y) {
+    return {
+        static_cast<uint32_t>(width),
+        static_cast<uint32_t>(height),
+        static_cast<uint32_t>(tile_offset_x),
+        static_cast<uint32_t>(tile_offset_y),
+        static_cast<uint32_t>(tile_end_x),
+        static_cast<uint32_t>(tile_end_y)
+    };
+}
+
+// BlendOcclusionParams（cbuffer b0，R10）共 7 个：width/height + 4 个 tile
+// 参数（6 个 int 在前），time_ratio（float，按位拷入）收尾；与
+// frame_blend_occlusion_shader.h 的 cbuffer / push_constant_1_0..1_6 布局
+// 严格一致（权重由着色器按可见性图自算，仅传 t）
+inline std::vector<uint32_t> make_blend_occlusion_push_constants(
+    int width, int height, float time_ratio,
+    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y) {
+    return {
+        static_cast<uint32_t>(width),
+        static_cast<uint32_t>(height),
+        static_cast<uint32_t>(tile_offset_x),
+        static_cast<uint32_t>(tile_offset_y),
+        static_cast<uint32_t>(tile_end_x),
+        static_cast<uint32_t>(tile_end_y),
+        float_to_bits(time_ratio)
     };
 }
 
@@ -2102,7 +2149,8 @@ cv::Mat cas_sharpen_dx12_impl(rhi::device* device,
 // dispatch 本身微秒级；合并后每次调用全同步次数：levels==3 时 10 次 / levels==2
 // 时 8 次 / levels==1 时 6 次——R7 起与中间帧数量无关，光流全链路只算一次；
 // apply_median=false（设备不支持 TypedUAVLoadAdditionalFormats，见调用方）
-// 时无 median 批，各减 1 恢复 R7 的 9/7/5 次）。
+// 时无 median 批，各减 1 恢复 R7 的 9/7/5 次；R10 occlusion_aware=true 时
+// 再 +1（⑦½ 一致性批，见下）。
 //
 // R7 多中间帧扩展：调用方传入 N = time_ratios.size() 个插值时刻（多中间帧
 // 场景 time_ratio = i/factor，i = 1..factor-1；单帧场景 N = 1 与 R5/R6 完全
@@ -2114,14 +2162,24 @@ cv::Mat cas_sharpen_dx12_impl(rhi::device* device,
 //   ⑦ 批 flow_median_dispatcher：正反 2 个 dispatch——median(flowFwd→flowFwdM)
 //      + median(flowBwd→flowBwdM)，→ end（同步 7）
 //      批内依赖：读 ⑥流（跨批已同步）；两次 dispatch 读/写各不相同纹理，无依赖
+//   ⑦½ 批 flow_consistency_dispatcher（R10，仅 occlusion_aware=true）：单
+//      dispatch 一次产出正反两张可见性图——consistency(flowFwd,flowBwd→
+//      visFwd,visBwd)，4 view（读正反流、写正反 vis），→ end（同步 +1）
+//      批内依赖：读 ⑦/⑥流（跨批已同步），读写纹理互不相交，无批内写读依赖；
+//      批间：blend 读 ⑦½输出（end 同步保障）
 //   ⑧ 批 warp_dispatcher：每时刻 2 个 dispatch——warp(prevL0,flowFwdM→out1_i,t_i)
 //      + warp(currL0,flowBwdM→out2_i,1-t_i)，共 2N 个 dispatch → end（同步 8）
 //      批内依赖：读 ⑦流与 ①帧（均跨批已同步）；各 dispatch 写不同输出纹理，
 //      无批内写读依赖
-//   ⑨ 批 blend_dispatcher：每时刻 1 个 dispatch——blend(out1_i,out2_i→blend_i,
-//      权重 1-t_i / t_i)，共 N 个 dispatch → end（同步 9）
+//   ⑨ 批 blend_dispatcher（R10 分支化）：每时刻 1 个 dispatch——
+//      occlusion_aware=true 时走 blend_occlusion_dispatcher：blendOcclusion(
+//      out1_i,out2_i,visFwd,visBwd→blend_i,t_i)，权重由着色器按可见性图
+//      自适应（5 view/pass，共 N 个 dispatch）；false 时保持 R9 原样
+//      blend(out1_i,out2_i→blend_i, 权重 1-t_i / t_i)（3 view/pass）
+//      → end（同步 9）
 //      独立成批原因：warp 输出→blend 输入为跨批 image 写读依赖，rhi 批内
-//      UAV barrier 仅覆盖 storage buffer（无 image 屏障），故不与 warp 同批
+//      UAV barrier 仅覆盖 storage buffer（无 image 屏障），故不与 warp 同批；
+//      遮挡 blend 读 vis（⑦½ 输出）同为跨批✓
 //   ⑩ 外层命令缓冲：走缓存 staging 归位 COMMON + 各 blend_i
 //      UAV→COMMON→COPY_SOURCE 拷回 → submit_and_wait（同步 10）
 //      → CPU 逐帧读回 → 转回原通道
@@ -2176,7 +2234,7 @@ cv::Mat cas_sharpen_dx12_impl(rhi::device* device,
 // GPU 资源，销毁非 COMMON 状态资源在 D3D12 下合法），逐层纹理数量与 N 无关仍
 // 全走缓存。
 // 状态闭环（缓存复用前提：每帧结束归位 COMMON）：第⑩段统一收尾——prev/curr
-// 与全部逐层/median/warp 输出 record_retire_upload（UAV→COMMON），blend 输出
+// 与全部逐层/median/vis/warp 输出 record_retire_upload（UAV→COMMON），blend 输出
 // record_download（UAV→COMMON→COPY_SOURCE→拷回→COMMON）；下帧 ① 段
 // record_upload/record_uav_transition 的 COMMON→X StateBefore 假设成立。
 // 已知取舍（R5 既有，R9 同一取舍）：批失败早退路径不执行⑩段，缓存纹理停留
@@ -2191,12 +2249,14 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
     rhi::compute_shader_dispatcher* flow_upsample_dispatcher,
     rhi::compute_shader_dispatcher* flow_refine_dispatcher,
     rhi::compute_shader_dispatcher* flow_median_dispatcher,
+    rhi::compute_shader_dispatcher* flow_consistency_dispatcher,
     rhi::compute_shader_dispatcher* warp_dispatcher,
     rhi::compute_shader_dispatcher* blend_dispatcher,
+    rhi::compute_shader_dispatcher* blend_occlusion_dispatcher,
     rhi::command_pool* cmd_pool, gpu_texture_cache& cache,
     const cv::Mat& prev, const cv::Mat& curr,
     const std::vector<float>& time_ratios, const CV::interpolation::config& config,
-    bool apply_median) {
+    bool apply_median, bool occlusion_aware) {
     if (prev.empty() || curr.empty() || prev.size() != curr.size() || time_ratios.empty()) {
         print(MES::_war, "<CV_GPU> 合并插帧输入为空或尺寸不匹配");
         return {};
@@ -2334,6 +2394,22 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                 cache, fw.dx12_dev->get_d3d12_device(), width, height,
                 rhi::texture_format::r32g32_float, make_layer_slot(0, 1, 3), false);
         }
+        // R10：遮挡感知混合的正反可见性图（r32_float，整图尺寸，可见性段
+        // 槽位 160+dir）。r32_float 为 DX12 保证可 typed UAV load 的格式，
+        // 一致性批写 / blend 批读均无条件合法（禁用 rg8/rg32f 等非保证格式）；
+        // 一致性批读 rg32f 流依赖 TypedUAVLoadAdditionalFormats——调用方已经
+        // 同一 flag 门控 occlusion_aware，false 时不创建（零新增开销，
+        // record_uav_transition/retire 亦分支化，避免对空指针调用）
+        rhi::directx12::dx12_texture_staging* vis_fwd_staging = nullptr;
+        rhi::directx12::dx12_texture_staging* vis_bwd_staging = nullptr;
+        if (occlusion_aware) {
+            vis_fwd_staging = &acquire_dx12_staging_slot(
+                cache, fw.dx12_dev->get_d3d12_device(), width, height,
+                rhi::texture_format::r32_float, make_vis_slot(0), false);
+            vis_bwd_staging = &acquire_dx12_staging_slot(
+                cache, fw.dx12_dev->get_d3d12_device(), width, height,
+                rhi::texture_format::r32_float, make_vis_slot(1), false);
+        }
         bool staging_ok = true;
         for (int l = 0; l < levels; ++l) {
             flow_out_fwd[l] = &acquire_dx12_staging_slot(
@@ -2381,7 +2457,8 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                                  [](const rhi::directx12::dx12_texture_staging* p) {
                                      return p != nullptr;
                                  }) &&
-                     (!apply_median || (flow_median_fwd && flow_median_bwd));
+                     (!apply_median || (flow_median_fwd && flow_median_bwd)) &&
+                     (!occlusion_aware || (vis_fwd_staging && vis_bwd_staging));
         if (!staging_ok) {
             print(MES::_err, "<CV_GPU> 合并插帧创建中间staging失败");
             return {};
@@ -2410,8 +2487,9 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
         // 相同 → 错误命中缓存复用上一 pass 的描述符集（绑定到错误纹理）。
         // 故每批用 view_keepalive 持有该批全部 view 至 run_batch 返回（批尾
         // end_batch_submit 执行完后才析构）；reserve_views 须 ≥ 该批全部 pass 的
-        // view 总数（R7 多帧 warp 批 = 6×帧数、blend 批 = 3×帧数），避免绑定后
-        // vector 扩容移动元素使已绑定的对象指针失效。
+        // view 总数（R7 多帧 warp 批 = 6×帧数、blend 批 = 3×帧数、R10 遮挡
+        // blend 批 = 5×帧数），避免绑定后 vector 扩容移动元素使已绑定的对象
+        // 指针失效。
         // 异常安全：录制段任何异常都必须 end_batch_submit 退出批模式（幂等：
         // 非批模式/空批安全复位），否则 dispatcher 残留 batch_active_，后续
         // dispatch 会被静默录进残批
@@ -2458,6 +2536,16 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             {1, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {2, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
             {3, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+        // R10：遮挡感知混合 5 绑定（f1/f2/vis_fwd/vis_bwd/out，仿 bindings_4
+        // 声明；修复轮：vis 改 coord 直读后着色器不再读光流场，原 flow_fwd/
+        // flow_bwd 绑定移除）
+        const std::vector<rhi::descriptor_binding> bindings_5 = {
+            {0, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {2, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {3, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {4, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
         };
 
         // ---- ② full-search pass（正向：prev→curr；反向：调用方交换输入） ----
@@ -2665,6 +2753,62 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             return true;
         };
 
+        // ---- ⑦½ consistency pass（R10）：正反流一致性检测一次产出正反两张
+        // 可见性图（单 dispatch 双向分支，读 2 写 2 无批内依赖） ----
+        // views：批作用域保活容器（见 run_batch 内陷阱注释），创建直接进容器；
+        // 尺寸固定整图（vis 图与 L0 流同尺寸）
+        auto record_flow_consistency_pass = [&](rhi::directx12::dx12_texture_staging& fwd_stg,
+                                                rhi::directx12::dx12_texture_staging& bwd_stg,
+                                                rhi::directx12::dx12_texture_staging& vis_fwd_stg,
+                                                rhi::directx12::dx12_texture_staging& vis_bwd_stg,
+                                                view_keepalive_list& views) -> bool {
+            const size_t view_base = views.size();
+            views.push_back(fwd_stg.create_texture_view(device));
+            views.push_back(bwd_stg.create_texture_view(device));
+            views.push_back(vis_fwd_stg.create_texture_view(device));
+            views.push_back(vis_bwd_stg.create_texture_view(device));
+            auto& fwd_view = views[view_base];
+            auto& bwd_view = views[view_base + 1];
+            auto& vis_fwd_view = views[view_base + 2];
+            auto& vis_bwd_view = views[view_base + 3];
+            if (!fwd_view || !bwd_view || !vis_fwd_view || !vis_bwd_view) {
+                print(MES::_err, "<CV_GPU> 合并插帧创建纹理视图失败");
+                return false;
+            }
+            if (!flow_consistency_dispatcher->create_and_bind_descriptor_set(bindings_4)) {
+                print(MES::_err, "<CV_GPU> 合并插帧创建描述符集失败");
+                return false;
+            }
+            flow_consistency_dispatcher->bind_storage_image(0, &fwd_view);
+            flow_consistency_dispatcher->bind_storage_image(1, &bwd_view);
+            flow_consistency_dispatcher->bind_storage_image(2, &vis_fwd_view);
+            flow_consistency_dispatcher->bind_storage_image(3, &vis_bwd_view);
+
+            // tile 按整图尺寸切分，local_size 与 median/warp/blend 一致 16×16
+            const tile_grid grid = make_tile_grid(
+                width, height, make_max_tile_dim(device, 16, k_max_texture_dimension));
+            for (int ty = 0; ty < grid.tiles_y; ++ty) {
+                for (int tx = 0; tx < grid.tiles_x; ++tx) {
+                    const int offset_x = tx * grid.tile_w;
+                    const int offset_y = ty * grid.tile_h;
+                    const int end_x = std::min(offset_x + grid.tile_w, width);
+                    const int end_y = std::min(offset_y + grid.tile_h, height);
+                    flow_consistency_dispatcher->set_push_constants(
+                        make_flow_consistency_push_constants(
+                            width, height, offset_x, offset_y, end_x, end_y));
+                    auto result = flow_consistency_dispatcher->dispatch_global(
+                        static_cast<uint32_t>(end_x - offset_x),
+                        static_cast<uint32_t>(end_y - offset_y));
+                    if (!result.success) {
+                        print(MES::_err, "<CV_GPU> 合并插帧 FlowConsistency dispatch failed: " +
+                              result.error_message);
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
         // ---- ⑤ warp pass：帧 + 光流 → 补偿帧（rgba8，⑥ blend 的输入） ----
         // views：批作用域保活容器（见 run_batch 内陷阱注释），创建直接进容器
         auto record_warp_pass = [&](rhi::directx12::dx12_texture_staging& frame_stg,
@@ -2769,6 +2913,71 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             return true;
         };
 
+        // ---- ⑥' occlusion blend pass（R10）：两补偿帧 + 正反可见性图 →
+        // 权重按可见性自适应的混合输出（rgba8 readback；消除运动边缘拖尾） ----
+        // views：批作用域保活容器（见 run_batch 内陷阱注释），创建直接进容器。
+        // 单 pass 无指纹碰撞，但为一致性同样经容器保活；每 pass 5 view
+        //（f1/f2/vis_fwd/vis_bwd/out），权重由着色器按 t 与 vis 自算，push
+        // 常量仅传 t（仿 record_blend_pass，逐 dispatch 参数化）。
+        // 修复轮：vis 改 coord 直读，着色器不再读光流场，flow 参数移除
+        auto record_blend_occlusion_pass = [&](rhi::directx12::dx12_texture_staging& f1_stg,
+                                               rhi::directx12::dx12_texture_staging& f2_stg,
+                                               rhi::directx12::dx12_texture_staging& vis_fwd_stg,
+                                               rhi::directx12::dx12_texture_staging& vis_bwd_stg,
+                                               rhi::directx12::dx12_texture_staging& out_stg,
+                                               float ratio,
+                                               view_keepalive_list& views) -> bool {
+            const size_t view_base = views.size();
+            views.push_back(f1_stg.create_texture_view(device));
+            views.push_back(f2_stg.create_texture_view(device));
+            views.push_back(vis_fwd_stg.create_texture_view(device));
+            views.push_back(vis_bwd_stg.create_texture_view(device));
+            views.push_back(out_stg.create_texture_view(device));
+            auto& f1_view = views[view_base];
+            auto& f2_view = views[view_base + 1];
+            auto& vis_fwd_view = views[view_base + 2];
+            auto& vis_bwd_view = views[view_base + 3];
+            auto& out_view = views[view_base + 4];
+            if (!f1_view || !f2_view || !vis_fwd_view || !vis_bwd_view || !out_view) {
+                print(MES::_err, "<CV_GPU> 合并插帧创建纹理视图失败");
+                return false;
+            }
+            if (!blend_occlusion_dispatcher->create_and_bind_descriptor_set(bindings_5)) {
+                print(MES::_err, "<CV_GPU> 合并插帧创建描述符集失败");
+                return false;
+            }
+            blend_occlusion_dispatcher->bind_storage_image(0, &f1_view);
+            blend_occlusion_dispatcher->bind_storage_image(1, &f2_view);
+            blend_occlusion_dispatcher->bind_storage_image(2, &vis_fwd_view);
+            blend_occlusion_dispatcher->bind_storage_image(3, &vis_bwd_view);
+            blend_occlusion_dispatcher->bind_storage_image(4, &out_view);
+
+            const tile_grid grid = make_tile_grid(
+                width, height, make_max_tile_dim(device, 16, k_max_texture_dimension));
+            for (int ty = 0; ty < grid.tiles_y; ++ty) {
+                for (int tx = 0; tx < grid.tiles_x; ++tx) {
+                    const int offset_x = tx * grid.tile_w;
+                    const int offset_y = ty * grid.tile_h;
+                    const int end_x = std::min(offset_x + grid.tile_w, width);
+                    const int end_y = std::min(offset_y + grid.tile_h, height);
+                    // 时刻与 record_blend_pass 的 ratio 语义一致（warp prev 帧
+                    // 权重 1-ratio / warp curr 帧权重 ratio，着色器内自算）
+                    blend_occlusion_dispatcher->set_push_constants(
+                        make_blend_occlusion_push_constants(
+                            width, height, ratio, offset_x, offset_y, end_x, end_y));
+                    auto result = blend_occlusion_dispatcher->dispatch_global(
+                        static_cast<uint32_t>(end_x - offset_x),
+                        static_cast<uint32_t>(end_y - offset_y));
+                    if (!result.success) {
+                        print(MES::_err, "<CV_GPU> 合并插帧 FrameBlendOcclusion dispatch failed: " +
+                              result.error_message);
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
         // ---- ① 外层命令缓冲：上传 + 输出纹理 UAV 过渡 → submit（同步 1） ----
         fw.cmd_buffer->begin();
         fw.record_upload(prev_staging);
@@ -2789,6 +2998,12 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
         if (apply_median) {
             fw.record_uav_transition(*flow_median_fwd);
             fw.record_uav_transition(*flow_median_bwd);
+        }
+        // R10：可见性图 UAV 过渡（第⑦½批一致性批写、第⑨批遮挡 blend 批读；
+        // occlusion_aware=false 时不做，避免对空指针调用）
+        if (occlusion_aware) {
+            fw.record_uav_transition(*vis_fwd_staging);
+            fw.record_uav_transition(*vis_bwd_staging);
         }
         for (size_t i = 0; i < frame_count; ++i) {
             fw.record_uav_transition(*out1_staging[i]);
@@ -2877,6 +3092,19 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             apply_median ? *flow_median_fwd : *flow_out_fwd[0];
         rhi::directx12::dx12_texture_staging& warp_flow_bwd =
             apply_median ? *flow_median_bwd : *flow_out_bwd[0];
+        // ⑦½ 一致性批（R10）：单 dispatch 一次产出正反两张可见性图（4 view：
+        // 读正反流、写正反 vis，批内读写纹理互不相交无依赖）→ end（同步 +1）
+        // 批内依赖：读 ⑦/⑥流（跨批已同步）；批间：blend 读 ⑦½输出（end 同步
+        // 保障）。输入流与 warp 相同（apply_median ? median 输出 : refine/
+        // full-search 输出）；occlusion_aware=false 时跳过（零新增开销）
+        if (occlusion_aware &&
+            !run_batch(flow_consistency_dispatcher, "flow-consistency", 4,
+                       [&](view_keepalive_list& views) -> bool {
+                // 单 pass × 每 pass 4 view = 4（reserve 容量核对一致）
+                return record_flow_consistency_pass(warp_flow_fwd, warp_flow_bwd,
+                                                    *vis_fwd_staging, *vis_bwd_staging,
+                                                    views);
+            })) return {};
         // ⑧ warp 批：每中间帧 2 个 dispatch——正向以 t_i 补偿 prev → out1_i，
         // 反向以 1-t_i 补偿 curr → out2_i（共 2N 个，批内写不同输出纹理无依赖；
         // 光流与 time_ratio 无关，R7 起全链路只算一次、按时刻批内展开）
@@ -2893,10 +3121,26 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                 }
                 return true;
             })) return {};
-        // ⑨ blend 批：每中间帧 1 个 dispatch——blend(out1_i, out2_i → blend_i)，
-        // 权重 1-t_i（warp prev 帧）/ t_i（warp curr 帧），共 N 个
-        //（独立成批原因见函数头依赖表）
-        if (!run_batch(blend_dispatcher, "blend", 3 * frame_count,
+        // ⑨ blend 批（R10 分支化）：每中间帧 1 个 dispatch——
+        // occlusion_aware=true 时走 blend_occlusion_dispatcher：权重按可见性图
+        // 自适应（每 pass 5 view，reserve = 5×帧数），false 时保持 R9 原样
+        // blend(out1_i, out2_i → blend_i)，权重 1-t_i（warp prev 帧）/ t_i
+        //（warp curr 帧），共 N 个（独立成批原因见函数头依赖表）
+        if (occlusion_aware) {
+            if (!run_batch(blend_occlusion_dispatcher, "blend-occlusion", 5 * frame_count,
+                           [&](view_keepalive_list& views) -> bool {
+                    for (size_t i = 0; i < frame_count; ++i) {
+                        const float t = time_ratios[i];
+                        if (!record_blend_occlusion_pass(
+                                *out1_staging[i], *out2_staging[i],
+                                *vis_fwd_staging, *vis_bwd_staging,
+                                *blend_out_staging[i], t, views)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                })) return {};
+        } else if (!run_batch(blend_dispatcher, "blend", 3 * frame_count,
                        [&](view_keepalive_list& views) -> bool {
                 for (size_t i = 0; i < frame_count; ++i) {
                     const float t = time_ratios[i];
@@ -2937,6 +3181,10 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             fw.record_retire_upload(*flow_median_fwd);
             fw.record_retire_upload(*flow_median_bwd);
         }
+        if (occlusion_aware) {
+            fw.record_retire_upload(*vis_fwd_staging);
+            fw.record_retire_upload(*vis_bwd_staging);
+        }
         for (size_t i = 0; i < frame_count; ++i) {
             fw.record_retire_upload(*out1_staging[i]);
             fw.record_retire_upload(*out2_staging[i]);
@@ -2969,23 +3217,27 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
 }
 
 // 单中间帧包装（R5/R6 原入口语义保持）：单时刻转发多帧 impl（N=1），dispatch
-// 结构与同步次数不变
+// 结构与同步次数不变；R10 occlusion_aware 透传
 cv::Mat generate_interpolated_frame_dx12_impl(
     rhi::device* device,
     rhi::compute_shader_dispatcher* flow_dispatcher,
     rhi::compute_shader_dispatcher* flow_upsample_dispatcher,
     rhi::compute_shader_dispatcher* flow_refine_dispatcher,
     rhi::compute_shader_dispatcher* flow_median_dispatcher,
+    rhi::compute_shader_dispatcher* flow_consistency_dispatcher,
     rhi::compute_shader_dispatcher* warp_dispatcher,
     rhi::compute_shader_dispatcher* blend_dispatcher,
+    rhi::compute_shader_dispatcher* blend_occlusion_dispatcher,
     rhi::command_pool* cmd_pool, gpu_texture_cache& cache,
     const cv::Mat& prev, const cv::Mat& curr,
     float time_ratio, const CV::interpolation::config& config,
-    bool apply_median) {
+    bool apply_median, bool occlusion_aware) {
     std::vector<cv::Mat> outputs = generate_interpolated_frames_dx12_impl(
         device, flow_dispatcher, flow_upsample_dispatcher, flow_refine_dispatcher,
-        flow_median_dispatcher, warp_dispatcher, blend_dispatcher, cmd_pool, cache,
-        prev, curr, std::vector<float>{time_ratio}, config, apply_median);
+        flow_median_dispatcher, flow_consistency_dispatcher, warp_dispatcher,
+        blend_dispatcher, blend_occlusion_dispatcher, cmd_pool, cache,
+        prev, curr, std::vector<float>{time_ratio}, config, apply_median,
+        occlusion_aware);
     return outputs.empty() ? cv::Mat() : std::move(outputs[0]);
 }
 
@@ -3101,8 +3353,10 @@ void GpuBackend::shutdown() {
     m_flow_refine_dispatcher.reset();
     m_flow_upsample_dispatcher.reset();
     m_flow_median_dispatcher.reset();
+    m_flow_consistency_dispatcher.reset();
     m_warp_dispatcher.reset();
     m_blend_dispatcher.reset();
+    m_blend_occlusion_dispatcher.reset();
     // R3/T2：缓存与命令池在 device 释放前清空（其资源句柄依赖 device）
     if (m_tex_cache) {
         m_tex_cache->clear();
@@ -3210,7 +3464,9 @@ cv::Mat GpuBackend::generate_interpolated_frame(const cv::Mat& prev, const cv::M
 
     // R3/T3：GL 走批处理路径（median1+median2、warp1+warp2 各自录入批次批尾
     // 一次同步，R8 起批同步 1→2）；DX12 R5/R6 走合并提交路径（levels≤3 主路径，
-    // levels==3 十段/levels==2 八段/levels==1 六段同步，R8 起 +1 段 median 批）
+    // levels==3 十段/levels==2 八段/levels==1 六段同步，R8 起 +1 段 median 批）；
+    // R10 occlusion_aware 在 GL 路径被忽略（可见性图/遮挡 blend 仅 DX12 合并
+    // 插帧路径实现，GL 维持固定权重混合）
     if (m_backend_type == gpu_backend_type::opengl) {
         return generate_interpolated_frame_opengl_impl(
             m_device.get(), m_flow_dispatcher.get(), m_flow_refine_dispatcher.get(),
@@ -3233,22 +3489,28 @@ cv::Mat GpuBackend::generate_interpolated_frame(const cv::Mat& prev, const cv::M
         if (!m_dx12_uav_load_additional_formats) {
             effective.pyramid_levels = 1;
         }
+        // R10：遮挡感知门控（与 apply_median 同处）——一致性批/遮挡 blend 读
+        // rg32f 流依赖同一特性，不支持或配置关闭时回退固定权重混合
+        const bool occlusion = effective.occlusion_aware && m_dx12_uav_load_additional_formats;
         const int levels = make_pyramid_levels(effective.pyramid_levels, prev.cols, prev.rows);
         if (levels <= 3) {
             // R5/R6：DX12 合并提交路径（正反光流 + 层间上采样 + 补偿 + 混合全部
             // GPU 内流转，fence 同步 levels==3 十次 / levels==2 八次 / levels==1
-            // 六次，R8 起 +1 次 median 批）。失败返回空 Mat（上层回退 CPU），不再
-            // 回退 GPU 逐级路径——合并 impl 失败时缓存 staging 可能停留在 UAV 状态
-            // 未归位，逐级路径会复用同 key staging 触发 COMMON 假设不成立
+            // 六次，R8 起 +1 次 median 批，R10 occlusion 再 +1 次一致性批）。
+            // 失败返回空 Mat（上层回退 CPU），不再回退 GPU 逐级路径——合并 impl
+            // 失败时缓存 staging 可能停留在 UAV 状态未归位，逐级路径会复用同
+            // key staging 触发 COMMON 假设不成立
             // apply_median：median 读 rg32f 依赖 TypedUAVLoadAdditionalFormats
             //（与 upsample/refine 同一约束；不支持时 warp 直读未滤波流）
+            // occlusion：语义见上
             return generate_interpolated_frame_dx12_impl(
                 m_device.get(), m_flow_dispatcher.get(),
                 m_flow_upsample_dispatcher.get(), m_flow_refine_dispatcher.get(),
-                m_flow_median_dispatcher.get(),
+                m_flow_median_dispatcher.get(), m_flow_consistency_dispatcher.get(),
                 m_warp_dispatcher.get(), m_blend_dispatcher.get(),
+                m_blend_occlusion_dispatcher.get(),
                 m_dx12_cmd_pool.get(), tex_cache(), prev, curr, time_ratio, effective,
-                m_dx12_uav_load_additional_formats);
+                m_dx12_uav_load_additional_formats, occlusion);
         }
         // levels==4 深金字塔：保持逐级同步组合路径（单算子 impl 行为不变，
         // 正确性优先；640×480 默认 levels≤3 不会进入）
@@ -3292,7 +3554,9 @@ std::vector<cv::Mat> GpuBackend::generate_interpolated_frames(const cv::Mat& pre
     }
 
     // GL：暂不做多帧合并（光流链与单帧路径共用 impl），逐比率循环单帧插值，
-    // 每帧各自完整重算光流（后续轮次可复用 R7 批结构 GPU 化）
+    // 每帧各自完整重算光流（后续轮次可复用 R7 批结构 GPU 化）；
+    // R10 occlusion_aware 在 GL 路径被忽略（可见性图/遮挡 blend 仅 DX12 合并
+    // 插帧路径实现，GL 维持固定权重混合）
     if (m_backend_type == gpu_backend_type::opengl) {
         std::vector<cv::Mat> outputs;
         outputs.reserve(time_ratios.size());
@@ -3313,20 +3577,24 @@ std::vector<cv::Mat> GpuBackend::generate_interpolated_frames(const cv::Mat& pre
         if (!m_dx12_uav_load_additional_formats) {
             effective.pyramid_levels = 1;
         }
+        // R10：遮挡感知门控（与 apply_median 同处，语义见单帧路径）
+        const bool occlusion = effective.occlusion_aware && m_dx12_uav_load_additional_formats;
         const int levels = make_pyramid_levels(effective.pyramid_levels, prev.cols, prev.rows);
         if (levels <= 3) {
             // R7：DX12 合并提交路径多帧扩展——光流链只算一次，warp/blend 按
             // time_ratio 批内展开，同步次数与单帧相同（levels==3 十次，R8 起
-            // +1 次 median 批），一次产出 factor-1 帧。失败返回空向量（上层回退
-            // CPU），不回退 GPU 逐级路径（缓存 staging 可能停留 UAV 状态未归位，
-            // 同单帧路径取舍）；apply_median 语义同单帧路径（见上）
+            // +1 次 median 批，R10 occlusion 再 +1 次一致性批），一次产出
+            // factor-1 帧。失败返回空向量（上层回退 CPU），不回退 GPU 逐级路径
+            //（缓存 staging 可能停留 UAV 状态未归位，同单帧路径取舍）；
+            // apply_median / occlusion 语义同单帧路径（见上）
             return generate_interpolated_frames_dx12_impl(
                 m_device.get(), m_flow_dispatcher.get(),
                 m_flow_upsample_dispatcher.get(), m_flow_refine_dispatcher.get(),
-                m_flow_median_dispatcher.get(),
+                m_flow_median_dispatcher.get(), m_flow_consistency_dispatcher.get(),
                 m_warp_dispatcher.get(), m_blend_dispatcher.get(),
+                m_blend_occlusion_dispatcher.get(),
                 m_dx12_cmd_pool.get(), tex_cache(), prev, curr, time_ratios, effective,
-                m_dx12_uav_load_additional_formats);
+                m_dx12_uav_load_additional_formats, occlusion);
         }
         // levels==4 深金字塔：光流各算一次 + 逐比率单算子组合（正确性优先；
         // 640×480 默认 levels≤3 不会进入）
@@ -3462,6 +3730,18 @@ bool GpuBackend::create_pipelines() {
     flow_median_config.name = "flow_median";
     if (!m_flow_median_dispatcher->set_shader(flow_median_config)) return false;
 
+    // 光流前后向一致性管线（R10）：local_size 与 median/warp/blend 一致 16×16，
+    // 单 pass 一次产出正反两张可见性图供遮挡感知混合使用（DX12 合并插帧路径）
+    m_flow_consistency_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
+    if (!m_flow_consistency_dispatcher->initialize(m_device)) return false;
+
+    rhi::compute_shader_config flow_consistency_config;
+    flow_consistency_config.shader_source = shaders::get_flow_consistency_shader(m_backend_type);
+    flow_consistency_config.local_size_x = 16;
+    flow_consistency_config.local_size_y = 16;
+    flow_consistency_config.name = "flow_consistency";
+    if (!m_flow_consistency_dispatcher->set_shader(flow_consistency_config)) return false;
+
     m_warp_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
     if (!m_warp_dispatcher->initialize(m_device)) return false;
 
@@ -3481,6 +3761,18 @@ bool GpuBackend::create_pipelines() {
     blend_config.local_size_y = 16;
     blend_config.name = "frame_blend";
     if (!m_blend_dispatcher->set_shader(blend_config)) return false;
+
+    // 遮挡感知混合管线（R10）：local_size 与固定权重 blend 一致 16×16，
+    // blend 权重按可见性图自适应（DX12 合并插帧路径 occlusion_aware 时使用）
+    m_blend_occlusion_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
+    if (!m_blend_occlusion_dispatcher->initialize(m_device)) return false;
+
+    rhi::compute_shader_config blend_occlusion_config;
+    blend_occlusion_config.shader_source = shaders::get_frame_blend_occlusion_shader(m_backend_type);
+    blend_occlusion_config.local_size_x = 16;
+    blend_occlusion_config.local_size_y = 16;
+    blend_occlusion_config.name = "frame_blend_occlusion";
+    if (!m_blend_occlusion_dispatcher->set_shader(blend_occlusion_config)) return false;
 
     return true;
 }

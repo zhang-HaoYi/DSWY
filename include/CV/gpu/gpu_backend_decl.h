@@ -29,8 +29,9 @@ namespace gpu {
 // 在 gpu_backend.cpp CV::gpu 命名空间，此处仅前置声明——避免公有头引入后端具体
 // 类型）。缓存键含槽位字段区分同一次调用内并存的资源：GL 槽位 = 绑定点（0/1
 // 通用，光流 refine 另用 2/3）；DX12 槽位 = 绑定点<<1 | 读回位；插帧中间纹理
-// 另用 64+（逐层段）/128+（逐中间帧段）独立编码段（编码细节与最大并存键数
-// 验证见 gpu_backend.cpp make_layer_slot/make_frame_slot）
+// 另用 64+（逐层段）/128+（逐中间帧段）/160+（R10 可见性图段）独立编码段
+//（编码细节与最大并存键数验证见 gpu_backend.cpp make_layer_slot/make_frame_slot/
+// make_vis_slot）
 struct gpu_texture_cache;
 
 // GPU 设备信息
@@ -162,8 +163,17 @@ private:
     // 抑制块匹配整数量化 + 逐像素独立 SAD 的孤立噪点（实机边缘抖动根因），
     // 滤波后的流再进 warp
     std::unique_ptr<rhi::compute_shader_dispatcher> m_flow_median_dispatcher;
+    // 光流前后向一致性管线（R10）：由正反流一致性检测一次产出正反两张
+    // 可见性图（r32_float，DX12 保证可 typed UAV load），供遮挡感知混合
+    // 按可见性自适应 blend 权重（DX12 合并插帧路径专用，occlusion_aware
+    // 且设备支持 TypedUAVLoadAdditionalFormats 时使用）
+    std::unique_ptr<rhi::compute_shader_dispatcher> m_flow_consistency_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_warp_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_blend_dispatcher;
+    // 遮挡感知混合管线（R10）：blend 权重按可见性图自适应，消除运动边缘
+    // 拖尾伪影（面条）；occlusion_aware=false 时不使用（走 m_blend_dispatcher
+    // 固定权重混合，零新增开销）
+    std::unique_ptr<rhi::compute_shader_dispatcher> m_blend_occlusion_dispatcher;
 };
 
 // GPU 计算管理器声明
