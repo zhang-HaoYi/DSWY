@@ -115,10 +115,25 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
                                    "boost_ema", "soft_gamma", "soft_floor",
                                    "align_ema", "falloff_boost",
                                    "greedy_fallback", "falloff_skip_starved_gt",
-                                   "monitor_interval"};
+                                   "monitor_interval",
+                                   "cls_monitor_interval"};   // 16 键：末键为 loss 侧观测键（accumulate 供下方读回；分配器 configure 忽略未知键）
     for (const char* kv : assigner_keys) {
         auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
         if (aw != params.end()) setup_assigner_params_[kv] = aw->second;   // 累积：新值覆盖旧值
+    }
+    // cls 逐锚监控节流（从白名单累积结果读回：build 期 JSON 与 run 期覆盖注入都生效，
+    // 缺键保留旧值——与其余白名单键同款累积语义）。0=关闭（默认）；<0 非法拒收保 0。
+    {
+        auto cm = setup_assigner_params_.find("cls_monitor_interval");
+        if (cm != setup_assigner_params_.end()) {
+            int v = cls_monitor_interval_;
+            try {
+                if (auto p = std::any_cast<int>(&cm->second)) v = *p;
+                else if (auto p = std::any_cast<double>(&cm->second)) v = (int)*p;
+                else if (auto p = std::any_cast<float>(&cm->second)) v = (int)*p;
+            } catch (...) {}
+            cls_monitor_interval_ = (v < 0) ? 0 : v;
+        }
     }
     if (registry::AssignerRegistry::has_assigner(assigner_type)) {
         auto created = registry::AssignerRegistry::create(assigner_type);
@@ -657,6 +672,26 @@ float Yolov8Loss::compute_loss_impl(
     last_num_neg_high_ = 0;
     last_neg_max_p_ = 0.0f;
 
+    // ── [YOLO-CLS] 逐锚 cls 统计监控门控（cls_monitor_interval>0 才计数；0=完全关闭零成本）──
+    // 仅训练态计数：eval（set_eval_mode）走只读分配不推进，与分配器 monitor_interval
+    // 的成员状态口径一致。每 N 次训练态 loss 计算（compute 路径）打一条 MONITOR。
+    // 纯观测：不参与任何损失/梯度计算；打印轮之外聚合变量零写入。
+    const bool cls_mon_on = (cls_monitor_interval_ > 0 && !eval_mode_);
+    bool cls_mon_print = false;
+    if (cls_mon_on) {
+        ++cls_monitor_count_;
+        cls_mon_print = (cls_monitor_count_ % static_cast<size_t>(cls_monitor_interval_)) == 0;
+    }
+    // 三组聚合（仅 cls_mon_print 那次累计；窗口=本次 loss 计算）：
+    //   健康正锚(IoU≥0.4) / 低质正锚(IoU<0.4) / 废负锚(高conf>0.5 与 低iou<0.2 两口径)
+    size_t mon_hi_n = 0, mon_lo_n = 0;                 // 正锚两组计数
+    float mon_hi_t = 0, mon_hi_soft = 0, mon_hi_conf = 0, mon_hi_bce = 0;
+    float mon_lo_t = 0, mon_lo_soft = 0, mon_lo_conf = 0, mon_lo_bce = 0;
+    size_t mon_nhi_n = 0, mon_nlo_n = 0;               // 负锚两口径计数
+    float mon_nhi_conf = 0, mon_nhi_bce = 0;
+    float mon_nlo_conf = 0, mon_nlo_bce = 0;
+    float mon_pos_bce = 0.0f, mon_neg_bce = 0.0f;      // 总 pos / neg cls loss（÷denom 前原始和）
+
     float box_loss = 0.0f, cls_loss = 0.0f, dfl_loss = 0.0f;
 
     for (size_t ai = 0; ai < na; ++ai) {
@@ -673,6 +708,19 @@ float Yolov8Loss::compute_loss_impl(
             const float t_cx=(tb.l+tb.r)*0.5f, t_cy=(tb.t+tb.b)*0.5f;
             const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
             box_loss += w * ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
+            // ── MONITOR：正锚分组判据 = pred vs 所分配 GT 的 plain IoU（阈值 0.4）──
+            // loss 计算内无现成 IoU 量（CIoU 前向只回传损失值），仅 print 轮由上方
+            // 已算的 cxcywh 现场求交（不重跑分配、不改任何损失/梯度数值）。
+            float mon_iou = 0.0f;
+            if (cls_mon_print) {
+                const float ix1 = std::max(pa_cx - pa_w*0.5f, t_cx - t_w*0.5f);
+                const float ix2 = std::min(pa_cx + pa_w*0.5f, t_cx + t_w*0.5f);
+                const float iy1 = std::max(pa_cy - pa_h*0.5f, t_cy - t_h*0.5f);
+                const float iy2 = std::min(pa_cy + pa_h*0.5f, t_cy + t_h*0.5f);
+                const float inter = std::max(0.0f, ix2 - ix1) * std::max(0.0f, iy2 - iy1);
+                mon_iou = inter / std::max(pa_w*pa_h + t_w*t_h - inter, 1e-9f);
+            }
+            float mon_anchor_bce = 0.0f, mon_anchor_conf = 0.0f;
             for (int c = 0; c < num_classes_; ++c) {
                 // 正类目标 = soft×w（对齐官方 soft one-hot：soft 由分配器按该 GT 最大
                 // 对齐度归一化，w 为分配器携带的样本权重——未启用时恒 1.0）。
@@ -682,7 +730,24 @@ float Yolov8Loss::compute_loss_impl(
                 }
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
-                cls_loss += -(t*std::log(p)+(1-t)*std::log(1-p));
+                const float bce_v = -(t*std::log(p)+(1-t)*std::log(1-p));
+                cls_loss += bce_v;
+                if (cls_mon_print) {
+                    mon_anchor_bce += bce_v;
+                    if (c == cls_t) mon_anchor_conf = p;   // 目标类 pred conf（检测实际消费的 conf）
+                }
+            }
+            if (cls_mon_print) {
+                // 组内聚合：t=最终 target（soft×w，与 c==cls_t 消费值同源）、soft、目标类 conf、逐锚 cls BCE
+                const float tp = soft * w;
+                if (mon_iou >= 0.4f) {
+                    ++mon_hi_n; mon_hi_t += tp; mon_hi_soft += soft;
+                    mon_hi_conf += mon_anchor_conf; mon_hi_bce += mon_anchor_bce;
+                } else {
+                    ++mon_lo_n; mon_lo_t += tp; mon_lo_soft += soft;
+                    mon_lo_conf += mon_anchor_conf; mon_lo_bce += mon_anchor_bce;
+                }
+                mon_pos_bce += mon_anchor_bce;
             }
             // ── DFL 真值损失：目标为「像素·锚点相对 ltrb」，与推理解码同约定 ──
             size_t chw = static_cast<size_t>(scale_sizes_[a.scale_idx].first) *
@@ -725,6 +790,35 @@ float Yolov8Loss::compute_loss_impl(
                     if (p >= 0.5f) ++last_num_neg_high_;
                 }
             }
+            // ── MONITOR：废负锚两口径聚合（仅 print 轮；neg cls 关闭时 conf/iou 口径照报、
+            // bce 记 0）──
+            //   conf 口径 = 逐锚 max_c sigmoid（与 last_neg_max_ 同口径，抓 conf≈0.99 废锚）；
+            //   iou 口径 = pred ltrb vs 各 GT 的最大 plain IoU < 0.2（print 轮现场求交，
+            //   不重跑分配、不改任何损失/梯度数值）。
+            if (cls_mon_print) {
+                const float w_neg_m = res.target_weights[ai];
+                float nconf = 0.0f, nbce = 0.0f;
+                for (int c = 0; c < num_classes_; ++c) {
+                    float p = sigmoid(cls_scores[ai][c]);
+                    p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
+                    if (p > nconf) nconf = p;
+                    if (cls_loss_on_negatives_) nbce += w_neg_m * (-std::log(1-p));
+                }
+                float nmiou = 0.0f;
+                for (const auto& g : gts) {
+                    const float ix1 = std::max(a.bbox[0], g.l), iy1 = std::max(a.bbox[1], g.t);
+                    const float ix2 = std::min(a.bbox[2], g.r), iy2 = std::min(a.bbox[3], g.b);
+                    const float inter = std::max(0.0f, ix2 - ix1) * std::max(0.0f, iy2 - iy1);
+                    const float area_p = (a.bbox[2]-a.bbox[0]) * (a.bbox[3]-a.bbox[1]);
+                    const float area_g = (g.r-g.l) * (g.b-g.t);
+                    const float uni = std::max(area_p, 1e-9f) + std::max(area_g, 1e-9f) - inter;
+                    const float iou = inter / std::max(uni, 1e-9f);
+                    if (iou > nmiou) nmiou = iou;
+                }
+                mon_neg_bce += nbce;
+                if (nconf > 0.5f) { ++mon_nhi_n; mon_nhi_conf += nconf; mon_nhi_bce += nbce; }
+                if (nmiou < 0.2f) { ++mon_nlo_n; mon_nlo_conf += nconf; mon_nlo_bce += nbce; }
+            }
         }
     }
 
@@ -732,9 +826,42 @@ float Yolov8Loss::compute_loss_impl(
     // cls_loss 归一化：负样本参与时除以全 anchor 数 na（实测单图 200 轮可让正样本收敛到完美框、
     // 冗余 anchor 分数降低到仅余少数高置信残框）；不参与时除以最终正样本数（非循环内流式计数）。
     // 曾试改÷tss：单图 tss≈1 时 cls 梯度放大约 8400× → 验证零框，已回退。
-    float cl = cls_loss / static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
+    const float cls_denom_m = static_cast<float>(cls_loss_on_negatives_ ? na
+                                                                       : std::max(num_pos, 1));
+    float cl = cls_loss / cls_denom_m;
     float dl = (num_pos>0)?dfl_loss/wsum:0.0f;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
+
+    // ── [YOLO-CLS] MONITOR 输出（cls_mon_print 那次打一条；默认 interval=0 恒不打）──
+    // 字段全部来自本窗口（本次 loss 计算）已算值：t=soft×w 最终 target、soft=分配器
+    // target_scores、conf=目标类/逐锚 max pred prob、bce=逐锚 cls BCE 原始和（÷denom 前）；
+    // 分组判据：正锚 plain IoU≥0.4 健康 / <0.4 低质；负锚 conf>0.5 与 对GT最大IoU<0.2
+    // 两口径并报（neg 占比 = 组 bce / 总 neg bce，总 neg bce 为 0 时记 0）。
+    if (cls_mon_print) {
+        auto mean_of = [](size_t n, float s) {
+            return n > 0 ? s / static_cast<float>(n) : 0.0f;
+        };
+        const float nhi_share = mon_neg_bce > 0.0f ? mon_nhi_bce / mon_neg_bce : 0.0f;
+        const float nlo_share = mon_neg_bce > 0.0f ? mon_nlo_bce / mon_neg_bce : 0.0f;
+        print(MES::_log,
+              "[YOLO-CLS] MONITOR: 第{}次 loss计算, num_pos={}, na={}, denom={:.1f} | "
+              "正锚健康(iou≥0.4): n={}, t均={:.4f}, soft均={:.4f}, conf均={:.4f}, bce均={:.4f} | "
+              "正锚低质(iou<0.4): n={}, t均={:.4f}, soft均={:.4f}, conf均={:.4f}, bce均={:.4f} | "
+              "负锚高conf(>0.5): n={}, conf均={:.4f}, bce均={:.4f}, neg占比={:.4f} | "
+              "负锚低iou(<0.2): n={}, conf均={:.4f}, bce均={:.4f}, neg占比={:.4f} | "
+              "posBce总={:.4f}, negBce总={:.4f}",
+              cls_monitor_count_, num_pos, na, cls_denom_m,
+              mon_hi_n, mean_of(mon_hi_n, mon_hi_t), mean_of(mon_hi_n, mon_hi_soft),
+              mean_of(mon_hi_n, mon_hi_conf), mean_of(mon_hi_n, mon_hi_bce),
+              mon_lo_n, mean_of(mon_lo_n, mon_lo_t), mean_of(mon_lo_n, mon_lo_soft),
+              mean_of(mon_lo_n, mon_lo_conf), mean_of(mon_lo_n, mon_lo_bce),
+              mon_nhi_n, mean_of(mon_nhi_n, mon_nhi_conf), mean_of(mon_nhi_n, mon_nhi_bce),
+              nhi_share,
+              mon_nlo_n, mean_of(mon_nlo_n, mon_nlo_conf), mean_of(mon_nlo_n, mon_nlo_bce),
+              nlo_share,
+              mon_pos_bce, mon_neg_bce);
+    }
+
     last_value_ = box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
     return last_value_;
 }

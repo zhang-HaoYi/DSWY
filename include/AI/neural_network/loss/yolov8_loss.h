@@ -91,6 +91,12 @@ public:
     void set_eval_mode(bool on) { eval_mode_ = on; }
     bool eval_mode() const { return eval_mode_; }
 
+    // ─── 只读观测（探针生效证据用，不提供写入口）───
+    // cls 监控节流读回（cls_monitor_interval，0=关闭默认；白名单键累积语义）
+    int cls_monitor_interval() const { return cls_monitor_interval_; }
+    // 负样本 cls BCE 开关读回（cls_loss_on_negatives，默认 true）
+    bool cls_loss_on_negatives() const { return cls_loss_on_negatives_; }
+
 private:
     // 子损失
     std::shared_ptr<LossBase> ciou_loss_;
@@ -109,6 +115,15 @@ private:
     // 参与时分母为全 anchor 数 na（单图可收敛到完美框）；÷tss 会把 cls 梯度放大约 8400×
     // 导致验证零框（2026-09-22 实测回退）。box/DFL 仍 ÷ num_pos。
     bool cls_loss_on_negatives_ = true;
+
+    // ─── 逐锚 cls 统计监控（cls_monitor_interval，白名单键，默认 0=完全关闭）───
+    // 每 N 次**训练态** loss 计算（compute_loss_impl，eval 不计——与分配器
+    // monitor_interval 的成员状态口径一致）打一条 [YOLO-CLS] MONITOR（_log 级）：
+    // 健康正锚(IoU≥0.4)/低质正锚(IoU<0.4)/废负锚(高conf、低iou 两口径) 三组聚合
+    // t/soft/pred conf/cls BCE + pos/neg cls 总量与 ÷na 分母。纯观测：不参与任何
+    // 损失/梯度计算；0 时零日志零行为变化。
+    int cls_monitor_interval_ = 0;
+    mutable size_t cls_monitor_count_ = 0;   // 训练态 compute 累计次数（interval>0 才递增）
 
     mutable bool warned_cid_mismatch_ = false;  // GT 类别 id 越界告警只发一次（防刷屏；lambda 常量捕获内需 mutable）
 

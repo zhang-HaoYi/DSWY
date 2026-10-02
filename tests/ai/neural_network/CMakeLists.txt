@@ -1106,6 +1106,24 @@ target_link_libraries(test_yolov8_t_monitor_probe PRIVATE
 add_test(NAME test_yolov8_t_monitor_probe COMMAND test_yolov8_t_monitor_probe)
 
 # ------------------------------------------------------------------------------
+# conf 动力学定责消融探针（三臂：base 默认 / t_raise soft_gamma=0.001+soft_floor=1
+# 抬正锚 t / neg_off 关负样本 cls；cls_monitor_interval=5 [YOLO-CLS] 逐锚统计，
+# 4.ndjson 原生 2训2验 lr0005_w3 60ep；产物 build/_cls_decouple/<arm>/，
+# console 重定向 build/_cls_decouple_console.txt）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_cls_decouple_probe
+    SOURCES test_yolov8_cls_decouple_probe.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_cls_decouple_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_t_monitor_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_cls_decouple_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_cls_decouple_probe COMMAND test_yolov8_cls_decouple_probe)
+
+# ------------------------------------------------------------------------------
 # train/eval 双路径前向+解码差异探针（塌缩臂 lr0005_w3 单臂，save_every=5 落
 # e15/e20/e25 ckpt；同 ckpt 同图 F1(training)/F2(eval) 双前向 diff + Yolov8Loss
 # 生产解码（probe_capture 捕获）vs yolov8_decode 双解码全量配对 diff；
