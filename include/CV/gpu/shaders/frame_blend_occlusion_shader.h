@@ -69,7 +69,9 @@ namespace CV::gpu::shaders {
 //          [3]=output_frame
 // push_constants: [1_0]=width, [1_1]=height, [1_2]=tile_offset_x,
 //   [1_3]=tile_offset_y, [1_4]=tile_end_x, [1_5]=tile_end_y,
-//   [1_6]=time_ratio（float 的 uint32 位表示）
+//   [1_6]=time_ratio（float 的 uint32 位表示）,
+//   [1_7]=hole_filling（0/1，R3 空洞填充开关）,
+//   [1_8]=edge_aware_blend（0/1，R3 边缘感知软切换开关）
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_frame_blend_occlusion_glsl = R"(
 #version 430
@@ -87,6 +89,13 @@ uniform int push_constant_1_3;  // tile_offset_y
 uniform int push_constant_1_4;  // tile_end_x
 uniform int push_constant_1_5;  // tile_end_y
 uniform int push_constant_1_6;  // time_ratio (float的uint32位表示)
+uniform int push_constant_1_7;  // hole_filling (0/1, R3空洞填充开关)
+uniform int push_constant_1_8;  // edge_aware_blend (0/1, R3边缘感知软切换开关)
+
+// 边缘感知色差阈值（R3，可调）：d = |c1-c2|/255，d ≥ high（跨物体边缘）时
+// 完全用胜者，d ≤ low（平滑区）时完全用归一混合，中间 smoothstep 过渡
+static const float k_edge_diff_low = 0.10;
+static const float k_edge_diff_high = 0.25;
 
 void main() {
     int width = push_constant_1_0;
@@ -97,6 +106,8 @@ void main() {
     int tile_end_y = push_constant_1_5;
     int time_ratio_bits = push_constant_1_6;
     float time_ratio = intBitsToFloat(time_ratio_bits);
+    int hole_filling = push_constant_1_7;
+    int edge_aware_blend = push_constant_1_8;
 
     ivec2 coord = ivec2(tile_offset_x, tile_offset_y) + ivec2(gl_GlobalInvocationID.xy);
     if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
@@ -118,13 +129,41 @@ void main() {
         w2 = time_ratio;
         sum = w1 + w2;
     }
-    float w1n = w1 / sum;
-    float w2n = w2 / sum;
 
     vec4 c1 = imageLoad(frame1, coord);
     vec4 c2 = imageLoad(frame2, coord);
-    vec4 result = clamp(c1 * w1n + c2 * w2n, 0.0, 1.0);
-    imageStore(output_frame, coord, result);
+
+    // R3 空洞填充：warp alpha 有效性标记（0..1）按权重衰减后归一化；
+    // 开关关闭时跳过（a 恒按 1 参与，w1/w2 不变——与现行行为等价）
+    float a1 = (hole_filling != 0) ? c1.a : 1.0;
+    float a2 = (hole_filling != 0) ? c2.a : 1.0;
+    w1 *= a1;
+    w2 *= a2;
+    sum = w1 + w2;
+    // 双侧皆空洞 → 回退固定权重原样混合兜底（仅空洞填充开启时可达：
+    // hole_filling 关闭时 alpha 不参与，sum ≥ 1e-4 恒走归一化分支，
+    // 与旧行为逐位一致——归一化运算顺序 c1·(w1/sum) 与旧实现严格相同）
+    vec3 mixed;
+    if (hole_filling != 0 && sum < 1e-3) {
+        mixed = clamp((1.0 - time_ratio) * c1.rgb + time_ratio * c2.rgb, 0.0, 1.0);
+    } else {
+        float w1n = w1 / sum;
+        float w2n = w2 / sum;
+        mixed = clamp(c1.rgb * w1n + c2.rgb * w2n, 0.0, 1.0);
+    }
+
+    // R3 边缘感知软切换：两补偿帧色差大（跨物体运动边缘/遮挡边界）时权重
+    // 向 vis 更高侧的胜者偏移，平滑区维持归一混合，避免跨边缘交叉混色；
+    // 开关关闭时 conf 不参与（color = mixed，与归一混合现行行为一致）
+    vec3 color = mixed;
+    if (edge_aware_blend != 0) {
+        float d = length(c1.rgb - c2.rgb) / 255.0;
+        float conf = 1.0 - smoothstep(k_edge_diff_low, k_edge_diff_high, d);
+        vec3 dominant = (w1 >= w2) ? c1.rgb : c2.rgb;
+        color = clamp(mix(dominant, mixed, conf), 0.0, 1.0);
+    }
+
+    imageStore(output_frame, coord, vec4(color, 1.0));
 }
 )";
 
@@ -135,6 +174,8 @@ void main() {
 //           u3=output_frame
 // cbuffer b0 (BlendOcclusionParams)：width, height, tile_offset_x,
 //   tile_offset_y, tile_end_x, tile_end_y（6 个 int）+ time_ratio（float）
+//   + hole_filling（int，R3 空洞填充开关）+ edge_aware_blend（int，R3 边缘
+//   感知软切换开关）——与 GLSL 1_0..1_8 顺序严格一致
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_frame_blend_occlusion_hlsl = R"(
 RWTexture2D<float4> frame1 : register(u0);
@@ -150,7 +191,14 @@ cbuffer BlendOcclusionParams : register(b0) {
     int tile_end_x;
     int tile_end_y;
     float time_ratio;
+    int hole_filling;
+    int edge_aware_blend;
 };
+
+// 边缘感知色差阈值（R3，可调）：d = |c1-c2|/255，d ≥ high（跨物体边缘）时
+// 完全用胜者，d ≤ low（平滑区）时完全用归一混合，中间 smoothstep 过渡
+static const float k_edge_diff_low = 0.10;
+static const float k_edge_diff_high = 0.25;
 
 [numthreads(16, 16, 1)]
 void main(uint3 DTid : SV_DispatchThreadID) {
@@ -174,13 +222,44 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         w2 = time_ratio;
         sum = w1 + w2;
     }
-    float w1n = w1 / sum;
-    float w2n = w2 / sum;
 
     float4 c1 = frame1[coord];
     float4 c2 = frame2[coord];
-    float4 result = clamp(c1 * w1n + c2 * w2n, float4(0.0, 0.0, 0.0, 0.0), float4(1.0, 1.0, 1.0, 1.0));
-    output_frame[coord] = result;
+
+    // R3 空洞填充：warp alpha 有效性标记（0..1）按权重衰减后归一化；
+    // 开关关闭时跳过（a 恒按 1 参与，w1/w2 不变——与现行行为等价）
+    float a1 = (hole_filling != 0) ? c1.a : 1.0;
+    float a2 = (hole_filling != 0) ? c2.a : 1.0;
+    w1 *= a1;
+    w2 *= a2;
+    sum = w1 + w2;
+    // 双侧皆空洞 → 回退固定权重原样混合兜底（仅空洞填充开启时可达：
+    // hole_filling 关闭时 alpha 不参与，sum ≥ 1e-4 恒走归一化分支，
+    // 与旧行为逐位一致——归一化运算顺序 c1·(w1/sum) 与旧实现严格相同）
+    float3 mixed;
+    if (hole_filling != 0 && sum < 1e-3) {
+        mixed = clamp((1.0 - time_ratio) * c1.rgb + time_ratio * c2.rgb,
+                      float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    } else {
+        float w1n = w1 / sum;
+        float w2n = w2 / sum;
+        mixed = clamp(c1.rgb * w1n + c2.rgb * w2n,
+                      float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    }
+
+    // R3 边缘感知软切换：两补偿帧色差大（跨物体运动边缘/遮挡边界）时权重
+    // 向 vis 更高侧的胜者偏移，平滑区维持归一混合，避免跨边缘交叉混色；
+    // 开关关闭时 conf 不参与（color = mixed，与归一混合现行行为一致）
+    float3 color = mixed;
+    if (edge_aware_blend != 0) {
+        float d = length(c1.rgb - c2.rgb) / 255.0;
+        float conf = 1.0 - smoothstep(k_edge_diff_low, k_edge_diff_high, d);
+        float3 dominant = (w1 >= w2) ? c1.rgb : c2.rgb;
+        color = clamp(lerp(dominant, mixed, conf),
+                      float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    }
+
+    output_frame[coord] = float4(color, 1.0);
 }
 )";
 

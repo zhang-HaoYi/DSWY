@@ -6,6 +6,12 @@
 // - target clamp 到 [0, width-1] × [0, height-1] 后做双线性插值：
 //   取 floor(target) 得整数邻域 p0，f = fract(target) 为插值系数，
 //   result = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y)
+// - R3 软有效性标记（空洞检测，恒开启）：统计双线性 4 邻域中落在
+//   [0,width-1]×[0,height-1] 内的数目 n（clamp 前坐标判断），输出
+//   alpha = n*255/4（全在内 255 / 全出界 0 / 部分出界软过渡）；rgb 仍为
+//   clamp 后双线性插值。下游 blend 读 alpha 做有效性加权（hole_filling
+//   开启时），开关关闭时 alpha 被忽略（convert_back_from_rgba 丢 alpha，
+//   CPU 结果不受影响）
 // - tile 窗口切分（R2）：仅处理 [tile_offset, tile_end) 窗口内的输出像素，
 //   dispatch 维度为 tile 宽高（大图按 tile 网格分多次 dispatch）；
 //   整图纹理常驻时扭曲采样 clamp 天然全局正确，tile 无需 overlap 余量；
@@ -82,12 +88,30 @@ void main() {
     ivec2 p0 = ivec2(floor(target));
     vec2 f = fract(target);
 
-    vec4 c00 = imageLoad(input_frame, clamp(p0, ivec2(0), ivec2(width-1, height-1)));
-    vec4 c10 = imageLoad(input_frame, clamp(p0 + ivec2(1, 0), ivec2(0), ivec2(width-1, height-1)));
-    vec4 c01 = imageLoad(input_frame, clamp(p0 + ivec2(0, 1), ivec2(0), ivec2(width-1, height-1)));
-    vec4 c11 = imageLoad(input_frame, clamp(p0 + ivec2(1, 1), ivec2(0), ivec2(width-1, height-1)));
+    // R3 软有效性标记（空洞检测）：统计双线性 4 邻域落在图像内的数目 n
+    //（clamp 前的原始整数坐标判断），alpha = n*255/4——全在内 255、全出界 0、
+    // 软过渡；rgb 仍为 clamp 后的双线性插值（边界拉伸内容保留，由下游 blend
+    // 按 alpha 降权/回退，本原语语义不变）
+    ivec2 lim = ivec2(width - 1, height - 1);
+    int n = 0;
+    // p0 与 p0+(1,1) 的 clamp 前坐标（clamp 后的 p0l 仅用于采样取值）
+    ivec2 p0u = clamp(p0, ivec2(0), lim);                    // 左上（clamp 前可能越界）
+    ivec2 p0r = clamp(p0 + ivec2(1, 0), ivec2(0), lim);      // 右上
+    ivec2 p0d = clamp(p0 + ivec2(0, 1), ivec2(0), lim);      // 左下
+    ivec2 p0dr = clamp(p0 + ivec2(1, 1), ivec2(0), lim);     // 右下
+    n += (p0.x >= 0 && p0.x <= lim.x && p0.y >= 0 && p0.y <= lim.y) ? 1 : 0;
+    n += (p0.x + 1 >= 0 && p0.x + 1 <= lim.x && p0.y >= 0 && p0.y <= lim.y) ? 1 : 0;
+    n += (p0.x >= 0 && p0.x <= lim.x && p0.y + 1 >= 0 && p0.y + 1 <= lim.y) ? 1 : 0;
+    n += (p0.x + 1 >= 0 && p0.x + 1 <= lim.x && p0.y + 1 >= 0 && p0.y + 1 <= lim.y) ? 1 : 0;
+
+    vec4 c00 = imageLoad(input_frame, p0u);
+    vec4 c10 = imageLoad(input_frame, p0r);
+    vec4 c01 = imageLoad(input_frame, p0d);
+    vec4 c11 = imageLoad(input_frame, p0dr);
 
     vec4 result = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    // 覆写 alpha 为有效性标记（输入帧 alpha 恒 255 不携带信息）
+    result.a = float(n) * 255.0 / 4.0;
     imageStore(output_frame, coord, result);
 }
 )";
@@ -126,12 +150,29 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     int2 p0 = int2(floor(target));
     float2 f = frac(target);
 
-    float4 c00 = input_frame[clamp(p0, int2(0, 0), int2(width-1, height-1))];
-    float4 c10 = input_frame[clamp(p0 + int2(1, 0), int2(0, 0), int2(width-1, height-1))];
-    float4 c01 = input_frame[clamp(p0 + int2(0, 1), int2(0, 0), int2(width-1, height-1))];
-    float4 c11 = input_frame[clamp(p0 + int2(1, 1), int2(0, 0), int2(width-1, height-1))];
+    // R3 软有效性标记（空洞检测）：统计双线性 4 邻域落在图像内的数目 n
+    //（clamp 前的原始整数坐标判断），alpha = n*255/4——全在内 255、全出界 0、
+    // 软过渡；rgb 仍为 clamp 后的双线性插值（边界拉伸内容保留，由下游 blend
+    // 按 alpha 降权/回退，本原语语义不变）
+    int2 lim = int2(width - 1, height - 1);
+    int n = 0;
+    int2 p0u = clamp(p0, int2(0, 0), lim);                   // 左上（clamp 前可能越界）
+    int2 p0r = clamp(p0 + int2(1, 0), int2(0, 0), lim);      // 右上
+    int2 p0d = clamp(p0 + int2(0, 1), int2(0, 0), lim);      // 左下
+    int2 p0dr = clamp(p0 + int2(1, 1), int2(0, 0), lim);     // 右下
+    n += (p0.x >= 0 && p0.x <= lim.x && p0.y >= 0 && p0.y <= lim.y) ? 1 : 0;
+    n += (p0.x + 1 >= 0 && p0.x + 1 <= lim.x && p0.y >= 0 && p0.y <= lim.y) ? 1 : 0;
+    n += (p0.x >= 0 && p0.x <= lim.x && p0.y + 1 >= 0 && p0.y + 1 <= lim.y) ? 1 : 0;
+    n += (p0.x + 1 >= 0 && p0.x + 1 <= lim.x && p0.y + 1 >= 0 && p0.y + 1 <= lim.y) ? 1 : 0;
+
+    float4 c00 = input_frame[p0u];
+    float4 c10 = input_frame[p0r];
+    float4 c01 = input_frame[p0d];
+    float4 c11 = input_frame[p0dr];
 
     float4 result = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+    // 覆写 alpha 为有效性标记（输入帧 alpha 恒 255 不携带信息）
+    result.a = (float)n * 255.0 / 4.0;
     output_frame[coord] = result;
 }
 )";

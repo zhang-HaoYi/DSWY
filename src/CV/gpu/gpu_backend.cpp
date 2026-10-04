@@ -561,13 +561,15 @@ inline std::vector<uint32_t> make_flow_consistency_push_constants(
     };
 }
 
-// BlendOcclusionParams（cbuffer b0，R10）共 7 个：width/height + 4 个 tile
-// 参数（6 个 int 在前），time_ratio（float，按位拷入）收尾；与
-// frame_blend_occlusion_shader.h 的 cbuffer / push_constant_1_0..1_6 布局
-// 严格一致（权重由着色器按可见性图自算，仅传 t）
+// BlendOcclusionParams（cbuffer b0，R10）共 9 个：width/height + 4 个 tile
+// 参数（6 个 int 在前），time_ratio（float，按位拷入）+ hole_filling/
+// edge_aware_blend（int 0/1，R3 空洞填充/边缘感知软切换开关）收尾；与
+// frame_blend_occlusion_shader.h 的 cbuffer / push_constant_1_0..1_8 布局
+// 严格一致（vis 权重由着色器按可见性图自算，仅传 t 与两开关）
 inline std::vector<uint32_t> make_blend_occlusion_push_constants(
     int width, int height, float time_ratio,
-    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y) {
+    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y,
+    bool hole_filling = true, bool edge_aware_blend = true) {
     return {
         static_cast<uint32_t>(width),
         static_cast<uint32_t>(height),
@@ -575,7 +577,9 @@ inline std::vector<uint32_t> make_blend_occlusion_push_constants(
         static_cast<uint32_t>(tile_offset_y),
         static_cast<uint32_t>(tile_end_x),
         static_cast<uint32_t>(tile_end_y),
-        float_to_bits(time_ratio)
+        float_to_bits(time_ratio),
+        static_cast<uint32_t>(hole_filling ? 1 : 0),
+        static_cast<uint32_t>(edge_aware_blend ? 1 : 0)
     };
 }
 
@@ -641,11 +645,13 @@ inline std::vector<uint32_t> make_warp_push_constants(
     };
 }
 
-// BlendParams（cbuffer b0）共 8 个：width/height + 4 个 tile 参数（6 个 int 在前），
-// weight1/weight2（float，按位拷入）收尾
+// BlendParams（cbuffer b0）共 9 个：width/height + 4 个 tile 参数（6 个 int 在前），
+// weight1/weight2（float，按位拷入）+ hole_filling（int 0/1，R3 空洞填充开关）
+// 收尾
 inline std::vector<uint32_t> make_blend_push_constants(
     int width, int height, float weight1, float weight2,
-    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y) {
+    int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y,
+    bool hole_filling = true) {
     return {
         static_cast<uint32_t>(width),
         static_cast<uint32_t>(height),
@@ -654,7 +660,8 @@ inline std::vector<uint32_t> make_blend_push_constants(
         static_cast<uint32_t>(tile_end_x),
         static_cast<uint32_t>(tile_end_y),
         float_to_bits(weight1),
-        float_to_bits(weight2)
+        float_to_bits(weight2),
+        static_cast<uint32_t>(hole_filling ? 1 : 0)
     };
 }
 
@@ -1069,7 +1076,8 @@ cv::Mat blend_frames_opengl_impl(rhi::device* device,
             const int end_y = std::min(offset_y + grid.tile_h, height);
 
             blend_dispatcher->set_push_constants(make_blend_push_constants(
-                width, height, weight1, weight2, offset_x, offset_y, end_x, end_y));
+                width, height, weight1, weight2, offset_x, offset_y, end_x, end_y,
+                false)); // 独立公共 API 无 config，alpha 可能非有效性标记，保持旧行为
 
             auto result = blend_dispatcher->dispatch_global(end_x - offset_x, end_y - offset_y);
             if (!result.success) {
@@ -1372,7 +1380,8 @@ cv::Mat generate_interpolated_frame_opengl_impl(
             const int end_y = std::min(offset_y + grid.tile_h, height);
 
             blend_dispatcher->set_push_constants(make_blend_push_constants(
-                width, height, weight1, weight2, offset_x, offset_y, end_x, end_y));
+                width, height, weight1, weight2, offset_x, offset_y, end_x, end_y,
+                config.hole_filling)); // R3：空洞填充开关（warp alpha 有效性标记）
 
             auto result = blend_dispatcher->dispatch_global(end_x - offset_x, end_y - offset_y);
             if (!result.success) {
@@ -2257,12 +2266,13 @@ cv::Mat blend_frames_dx12_impl(rhi::device* device,
                 const int end_x = std::min(offset_x + grid.tile_w, width);
                 const int end_y = std::min(offset_y + grid.tile_h, height);
 
-                // BlendParams（cbuffer b0）共 8 个：width/height + 4 个 tile 参数
-                // （6 个 int 在前），weight1/weight2（float，按位拷入）收尾，
-                // 顺序与 HLSL cbuffer 声明严格一致（公共构造）；权重与 GL 路径一致
+                // BlendParams（cbuffer b0）共 9 个：width/height + 4 个 tile 参数
+                // （6 个 int 在前），weight1/weight2（float，按位拷入）
+                // + hole_filling 收尾，顺序与 HLSL cbuffer 声明严格一致（公共构造）；
+                // 权重与 GL 路径一致；独立公共 API 无 config，保持旧行为
                 blend_dispatcher->set_push_constants(make_blend_push_constants(
                     width, height, 1.0f - time_ratio, time_ratio,
-                    offset_x, offset_y, end_x, end_y));
+                    offset_x, offset_y, end_x, end_y, false));
 
                 if (!fw.dispatch(blend_dispatcher,
                                  static_cast<uint32_t>(end_x - offset_x),
@@ -3233,10 +3243,11 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                     const int end_x = std::min(offset_x + grid.tile_w, width);
                     const int end_y = std::min(offset_y + grid.tile_h, height);
                     // 权重与 blend_frames_dx12_impl 一致：frame1（warp prev 输出）
-                    // 权重 1-ratio，frame2（warp curr 输出）权重 ratio
+                    // 权重 1-ratio，frame2（warp curr 输出）权重 ratio；
+                    // R3：空洞填充开关（warp alpha 有效性标记）
                     blend_dispatcher->set_push_constants(make_blend_push_constants(
                         width, height, weight1, weight2,
-                        offset_x, offset_y, end_x, end_y));
+                        offset_x, offset_y, end_x, end_y, config.hole_filling));
                     auto result = blend_dispatcher->dispatch_global(
                         static_cast<uint32_t>(end_x - offset_x),
                         static_cast<uint32_t>(end_y - offset_y));
@@ -3295,10 +3306,12 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                     const int end_x = std::min(offset_x + grid.tile_w, width);
                     const int end_y = std::min(offset_y + grid.tile_h, height);
                     // 时刻与 record_blend_pass 的 ratio 语义一致（warp prev 帧
-                    // 权重 1-ratio / warp curr 帧权重 ratio，着色器内自算）
+                    // 权重 1-ratio / warp curr 帧权重 ratio，着色器内自算）；
+                    // R3：空洞填充 + 边缘感知软切换开关
                     blend_occlusion_dispatcher->set_push_constants(
                         make_blend_occlusion_push_constants(
-                            width, height, ratio, offset_x, offset_y, end_x, end_y));
+                            width, height, ratio, offset_x, offset_y, end_x, end_y,
+                            config.hole_filling, config.edge_aware_blend));
                     auto result = blend_occlusion_dispatcher->dispatch_global(
                         static_cast<uint32_t>(end_x - offset_x),
                         static_cast<uint32_t>(end_y - offset_y));

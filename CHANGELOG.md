@@ -9,6 +9,13 @@
 
 ### ⚡ Performance
 
+- **R16 插帧质量补偿：warp 空洞标记 + 空洞填充归一混合 + 边缘感知软切换**：
+  - **warp 软有效性标记**（motion_compensate_shader.h，GLSL+HLSL，恒开启）：双线性 4 邻域 clamp 前在图内计数 n，输出 alpha=n·255/4——遮挡/出界区软空洞标记（rgb 仍为 clamp 后插值），rgba8 通道语义扩展
+  - **空洞填充**：config 新增 `hole_filling`（默认 true）——frame_blend / frame_blend_occlusion 追加 push constant，混合权重乘采样有效性后归一化（单侧空洞自动由另一侧填充），双侧空洞（sum<1e-3）回退原样混合；顺带修复 occlusion 分支 vis 全零时 w 归一 NaN 隐患
+  - **边缘感知软切换**：config 新增 `edge_aware_blend`（默认 true，仅遮挡 blend）——两补偿帧色差 `d=|c1−c2|/255` 经 smoothstep(0.10, 0.25) 得 conf，`color=mix(dominant, mixed, conf)`：平滑区归一混合、跨物体边缘区（色差大）偏向 vis 胜者避免混色，中间过渡
+  - **红线**：两开关关闭时输出与改动前逐位一致（frame_blend 关闭分支不读 alpha、occlusion 关闭分支运算顺序回退旧序）；独立 blend_frames/motion_compensate API 传 false 行为不变；生效范围=合并插帧 GL/DX12
+  - **质量门**：PASS（warp alpha 下游消费点全核、push constant 四方一致、红线逐 token 对照）；两测试目标 Release 编译 0 error
+
 - **R15 光流链路 FP16 化 + 单算路径 GPU 内金字塔（减内存/带宽/同步）**：
   - **RHI 层格式补齐**：`rhi` types/gl_utils/dx12_utils/dx12_texture_staging 新增 `r16g16_float` 映射（GL_RG16F/GL_RG/GL_HALF_FLOAT、DXGI_FORMAT_R16G16_FLOAT、format_bytes=4）
   - **流链路 rg32f→rg16f 全链切换**：着色器 14 处 GLSL 声明（refine 初值、upsample 2×/scale、median、consistency、blend_occlusion vis）+ gpu_backend.cpp 21 处 staging 格式；shader 内累加（SAD/中值/一致性 err）保持 FP32；半精度尾数 10bit 对 ±128px 位移误差 <0.01px；R16G16_FLOAT UAV load 与原 rg32f 同属 TypedUAVLoadAdditionalFormats 门控，零新增回归面

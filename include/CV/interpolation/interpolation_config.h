@@ -43,6 +43,15 @@ struct config {
     // 顶层流一次上采样到整图供 median/一致性/warp 反向分支使用；GL 路径与
     // 单算 DX12 路径不生效（保持原行为）；levels==1 或 false 完全走原路径
     bool low_res_backward = true;
+    // 空洞填充（R3）：warp 采样越界时输出 alpha 软有效性标记（n∈0..4 邻域内数
+    // → alpha=n*255/4），blend 读 alpha 做有效性加权归一混合，消除出界区拉伸
+    // 伪影（"空洞"）；false 时 blend 不读 alpha，输出与旧行为逐位一致
+    //（warp 的 alpha 标记恒开启，不受本开关影响——下游开关关闭时自会忽略）
+    bool hole_filling = true;
+    // 边缘感知软切换（R3）：仅遮挡 blend（occlusion_aware=true）生效——两补偿
+    // 帧色差大（跨物体运动边缘/遮挡边界）时权重向 vis 更高侧的胜者偏移，平滑
+    // 区维持归一混合，避免跨边缘交叉混色；false 时完全现行行为
+    bool edge_aware_blend = true;
 };
 
 } // namespace CV::interpolation
