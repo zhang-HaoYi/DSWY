@@ -117,7 +117,8 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
                                    "greedy_fallback", "falloff_skip_starved_gt",
                                    "monitor_interval",
                                    "cls_monitor_interval",
-                                   "pos_cls_denom"};   // 17 键：末两键为 loss 侧键（accumulate 供下方读回；分配器 configure 忽略未知键）
+                                   "pos_cls_denom",
+                                   "neg_cls_denom"};   // 18 键：末三键为 loss 侧键（accumulate 供下方读回；分配器 configure 忽略未知键）
     for (const char* kv : assigner_keys) {
         auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
         if (aw != params.end()) setup_assigner_params_[kv] = aw->second;   // 累积：新值覆盖旧值
@@ -145,7 +146,7 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
     //「正锚梯度分母 na/num_pos」两层语义（d_cls=(p−t)/cls_denom，denom=neg?na:num_pos），
     // 关负项时正锚梯度被 ÷na≈8400 稀释 646 倍（neg 关→÷num_pos 才恢复），归因混杂
     //（T9 三臂消融定责：÷na 稀释正锚 conf 梯度为多图泛化崩坏主因）。本键把正锚分母
-    // 单独放开，neg 项开关语义与负锚分母逻辑不动。
+    // 单独放开，neg 项开关语义不动；负锚分母由 neg_cls_denom 键独立控制（见下）。
     {
         auto pd = setup_assigner_params_.find("pos_cls_denom");
         if (pd != setup_assigner_params_.end()) {
@@ -156,6 +157,26 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
                 else if (auto p = std::any_cast<int>(&pd->second)) v = (float)*p;
             } catch (...) {}
             pos_cls_denom_ = (v < 0.0f) ? 0.0f : v;
+        }
+    }
+    // 负锚 cls 梯度分母（neg_cls_denom，从白名单累积结果读回：与 pos_cls_denom 同款
+    // 累积语义，缺键保留旧值）。三态哨兵：
+    //   <0（缺省 -1）=未设置 → 消费时动态 max(num_pos,1)（与 pos 同款对称，
+    //     单 GT topk=13 场景恰好读出 13；2026-10-04 pos 缺省改动致正负不对称、
+    //     negMax 恒 ≥0.5 卡死 CQGLW_TAA 阶段B 的修复，用户定稿方案A变体）；
+    //   0            → 消费时回退旧行为 ÷na（经 cls_denom 局部变量原路径）；
+    //   >0           → 固定分母（如 13）；
+    //   显式负值     → 非法拒收回 -1（保缺省语义）。
+    {
+        auto nd = setup_assigner_params_.find("neg_cls_denom");
+        if (nd != setup_assigner_params_.end()) {
+            float v = neg_cls_denom_;
+            try {
+                if (auto p = std::any_cast<double>(&nd->second)) v = (float)*p;
+                else if (auto p = std::any_cast<float>(&nd->second)) v = *p;
+                else if (auto p = std::any_cast<int>(&nd->second)) v = (float)*p;
+            } catch (...) {}
+            neg_cls_denom_ = (v < 0.0f) ? -1.0f : v;
         }
     }
     if (registry::AssignerRegistry::has_assigner(assigner_type)) {
@@ -717,7 +738,8 @@ float Yolov8Loss::compute_loss_impl(
 
     float box_loss = 0.0f, cls_loss = 0.0f, dfl_loss = 0.0f;
     // R1 pos_cls_denom 拆分用：pos/neg cls 分项和（与 cls_loss 同条件同值同序累加，
-    // pos+neg 数学上 = cls_loss；2026-10-04 起缺省也消费：pos÷max(num_pos,1)+neg÷na）
+    // pos+neg 数学上 = cls_loss；2026-10-04 起缺省也消费：pos÷max(num_pos,1)+neg÷neg 分母
+    //（neg_cls_denom 三态：缺省 max(num_pos,1)/0 回退 na/>0 固定））
     float pos_cls_loss = 0.0f, neg_cls_loss = 0.0f;
 
     for (size_t ai = 0; ai < na; ++ai) {
@@ -806,7 +828,8 @@ float Yolov8Loss::compute_loss_impl(
             // 分类损失在全部 anchor 上计算，只有 box/DFL 限定在正样本上）
             if (cls_loss_on_negatives_) {
                 // R6 特性 C-soft：负样本逐项 ×w（cqglw 填 1+(k−1)q_ema，task_aligned
-                // 未填充 resize 全 1 → ×1 逐位不变）。全局 ÷na 分母不动；
+                // 未填充 resize 全 1 → ×1 逐位不变）。本处只累原始和，负锚分母由
+                // neg_cls_denom 三态在归一化/梯度处消费（见下方解析处）；
                 // 诊断（last_neg_max_p_/last_num_neg_high_）仍按原始 p，语义是分数不是 loss 权重。
                 const float w_neg = res.target_weights[ai];
                 for (int c = 0; c < num_classes_; ++c) {
@@ -857,12 +880,22 @@ float Yolov8Loss::compute_loss_impl(
     // 曾试改÷tss：单图 tss≈1 时 cls 梯度放大约 8400× → 验证零框，已回退。
     const float cls_denom_m = static_cast<float>(cls_loss_on_negatives_ ? na
                                                                        : std::max(num_pos, 1));
-    // R1 拆分：pos_cls_denom 显式设置时正值 = pos÷固定分母 + neg÷cls_denom_m（与解析梯度
-    // 同口径）；缺省 0 时 = pos÷max(num_pos,1) + neg÷cls_denom_m（2026-10-04 用户决策：
-    // 缺省正锚分母固定 num_pos 不再跟随 neg 开关；负锚仍 ÷cls_denom_m=na，分母语义不动）。
+    // ── 负锚分母三态解析（neg_cls_denom；报告值消费点，与解析梯度同口径 R6 约定）──
+    //   <0 未设置 → 动态 max(num_pos,1)（与 pos 同款对称）；
+    //   0         → 回退旧行为 ÷cls_denom_m（neg 开时 =na，即修复前负锚分母）；
+    //   >0        → 固定分母。
+    // 仅负锚 cls 消费（正锚/box/DFL/neg 开关语义均不动）。
+    const float neg_cls_denom_m = (neg_cls_denom_ < 0.0f)
+                                      ? static_cast<float>(std::max(num_pos, 1))
+                                      : (neg_cls_denom_ == 0.0f ? cls_denom_m
+                                                                : neg_cls_denom_);
+    // R1 拆分：pos_cls_denom 显式设置时正值 = pos÷固定分母 + neg÷neg_cls_denom_m（与解析
+    // 梯度同口径）；缺省 0 时 = pos÷max(num_pos,1) + neg÷neg_cls_denom_m（2026-10-04 用户
+    // 决策：缺省正锚分母固定 num_pos 不再跟随 neg 开关；负锚分母由 neg_cls_denom 三态控制：
+    // 缺省动态 max(num_pos,1)、0 回退旧行为 ÷na、>0 固定）。
     float cl = (pos_cls_denom_ > 0.0f)
-                   ? (pos_cls_loss / pos_cls_denom_ + neg_cls_loss / cls_denom_m)
-                   : (pos_cls_loss / std::max(num_pos, 1) + neg_cls_loss / cls_denom_m);
+                   ? (pos_cls_loss / pos_cls_denom_ + neg_cls_loss / neg_cls_denom_m)
+                   : (pos_cls_loss / std::max(num_pos, 1) + neg_cls_loss / neg_cls_denom_m);
     float dl = (num_pos>0)?dfl_loss/wsum:0.0f;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
 
@@ -884,7 +917,7 @@ float Yolov8Loss::compute_loss_impl(
               "负锚高conf(>0.5): n={}, conf均={:.4f}, bce均={:.4f}, neg占比={:.4f} | "
               "负锚低iou(<0.2): n={}, conf均={:.4f}, bce均={:.4f}, neg占比={:.4f} | "
               "posBce总={:.4f}, negBce总={:.4f}",
-              cls_monitor_count_, num_pos, na, cls_denom_m,
+              cls_monitor_count_, num_pos, na, neg_cls_denom_m,   // denom=负锚生效分母（neg_cls_denom 三态，与报告/梯度同口径）
               mon_hi_n, mean_of(mon_hi_n, mon_hi_t), mean_of(mon_hi_n, mon_hi_soft),
               mean_of(mon_hi_n, mon_hi_conf), mean_of(mon_hi_n, mon_hi_bce),
               mon_lo_n, mean_of(mon_lo_n, mon_lo_t), mean_of(mon_lo_n, mon_lo_soft),
@@ -1089,10 +1122,19 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     // pos_cls_denom>0（白名单键显式设置）时正锚 d_cls 用固定分母；缺省 0 时取值 =
     // max(num_pos,1)（2026-10-04 用户决策：缺省不再跟随 cls_loss_on_negatives——neg 关
     // 时与旧值同（cls_denom 本就=max(num_pos,1)）位级不变；neg 开时正锚从 ÷na 改为
-    // ÷num_pos，此即本次决策目标）。负锚 d_cls 与 loss 报告值仍用 cls_denom（负锚分母
-    // 逻辑、neg 项开关语义、负锚报告口径均不动）。
+    // ÷num_pos，此即本次决策目标）。负锚分母由 neg_cls_denom 三态独立控制（见下），
+    // neg 项开关语义、pos_cls_denom=0 回退路径均不动。
     const float pos_cls_denom = (pos_cls_denom_ > 0.0f) ? pos_cls_denom_
                                 : static_cast<float>(std::max(num_pos, 1));
+    // ── 负锚 cls 梯度独立分母（neg_cls_denom 三态；负锚 d_cls 与 loss 报告 neg 分项
+    //    均消费本值 —— R6 值/梯度同步约定，两处不得分叉）──
+    //   <0 未设置 → 动态 max(num_pos,1)（与 pos 同款对称；单 GT topk=13 恰读 13）；
+    //   0         → 回退旧行为 ÷cls_denom（neg 开时 =na，即修复前负锚分母，经它回退）；
+    //   >0        → 固定分母（如 13）。
+    const float neg_cls_denom = (neg_cls_denom_ < 0.0f)
+                                    ? static_cast<float>(std::max(num_pos, 1))
+                                    : (neg_cls_denom_ == 0.0f ? cls_denom
+                                                              : neg_cls_denom_);
 
     // 诊断：分配后的正样本数 + 负样本高置信计数（只读）
     last_num_pos_ = num_pos;
@@ -1101,7 +1143,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
 
     float box_loss = 0, cls_loss = 0, dfl_loss = 0;
     // R1 pos_cls_denom 拆分用分项和（与 compute_loss_impl 同款：2026-10-04 起缺省也消费，
-    // pos÷max(num_pos,1)+neg÷cls_denom，与正/负锚梯度分母同口径）
+    // pos÷max(num_pos,1)+neg÷neg_cls_denom 三态，与正/负锚梯度分母同口径）
     float pos_cls_loss = 0, neg_cls_loss = 0;
 
     for (size_t ai = 0; ai < na; ++ai) {
@@ -1219,7 +1261,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                     const float nbce_v = w_neg * (-std::log(1-p));
                     cls_loss += nbce_v;
                     neg_cls_loss += nbce_v;   // R1 拆分项（缺省也参与 pos/neg 分项归一化，见归一化处注释）
-                    float d_cls = w_neg * p / cls_denom;   // 负样本 BCE 对 logit 的解析梯度 ×w（分母不随 pos_cls_denom 变）
+                    float d_cls = w_neg * p / neg_cls_denom;   // 负样本 BCE 对 logit 的解析梯度 ×w（neg_cls_denom 三态；不随 pos_cls_denom 变）
                     size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                     if (idx < pred_size)
                         grad_out[idx] += cls_weight_ * d_cls;
@@ -1232,11 +1274,12 @@ float Yolov8Loss::compute_loss_impl_with_grad(
 
     float bl = (num_pos>0)?box_loss/wsum:0;
     // R1 拆分（与 compute_loss_impl 同款口径）：pos_cls_denom 显式设置时正值分项归一化，
-    // 缺省 0 时 pos÷max(num_pos,1)+neg÷cls_denom（2026-10-04 用户决策：缺省正锚分母
-    // 固定 num_pos，不再跟随 neg 开关；负锚仍 ÷cls_denom）
+    // 缺省 0 时 pos÷max(num_pos,1)+neg÷neg_cls_denom（2026-10-04 用户决策：缺省正锚分母
+    // 固定 num_pos，不再跟随 neg 开关；负锚分母由 neg_cls_denom 三态控制——与上方负锚
+    // d_cls 同一值，R6 值/梯度同步约定）
     float cl = (pos_cls_denom_ > 0.0f)
-                   ? (pos_cls_loss / pos_cls_denom_ + neg_cls_loss / cls_denom)
-                   : (pos_cls_loss / std::max(num_pos, 1) + neg_cls_loss / cls_denom);
+                   ? (pos_cls_loss / pos_cls_denom_ + neg_cls_loss / neg_cls_denom)
+                   : (pos_cls_loss / std::max(num_pos, 1) + neg_cls_loss / neg_cls_denom);
     float dl = (num_pos>0)?dfl_loss/wsum:0;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
     return box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;

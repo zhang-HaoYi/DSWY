@@ -35,6 +35,8 @@ public:
     // - 权重: box_weight, cls_weight, dfl_weight
     // - detect head 元数据: num_classes, reg_max, scale_sizes (vector of {H,W})
     // - R1 解耦键: pos_cls_denom（正锚 cls 固定分母，0=不设=缺省÷num_pos 不随 neg 开关；白名单累积）
+    // - neg_cls_denom: 负锚 cls 分母三态（缺省=-1=动态÷max(num_pos,1)，0=回退旧行为÷na，
+    //   >0=固定值，显式负值拒收保缺省；白名单累积，与 pos_cls_denom 同款）
     mylib::result<void> setup(const std::map<std::string, std::any>& params) override;
 
     // 计算联合损失
@@ -100,6 +102,12 @@ public:
     // R1 正锚 cls 固定分母读回（pos_cls_denom；0=不设默认=缺省÷num_pos，不随 neg 开关
     //（2026-10-04 用户决策）；>0=正锚 cls 梯度与正值分项的固定分母。白名单键累积语义）
     float pos_cls_denom() const { return pos_cls_denom_; }
+    // 负锚 cls 分母读回（neg_cls_denom，三态哨兵）：
+    //   <0（缺省 -1）=未设置 → 消费时动态取 max(num_pos,1)（与 pos 同款对称，
+    //     单 GT topk=13 场景恰好读出 13）；
+    //   0           =回退旧行为 → 消费时取 na（cls_denom 局部变量原路径）；
+    //   >0          =固定分母（如 13）。显式负值拒收保缺省（setup 读回处）。
+    float neg_cls_denom() const { return neg_cls_denom_; }
 
 private:
     // 子损失
@@ -116,7 +124,8 @@ private:
     // 对齐 ultralytics v8DetectionLoss：分类损失在全部 anchor 上计算（负样本 target=0），
     // 只有 box/DFL 才限定在正样本（fg_mask）上。关掉会让冗余 anchor 的分类分数永不被压低，
     // 推理时凭随机分数越过 conf 阈值，输出其未训练 DFL 解出的大框。
-    // 参与时分母为全 anchor 数 na（单图可收敛到完美框）；÷tss 会把 cls 梯度放大约 8400×
+    // 参与时负锚分母由 neg_cls_denom 三态控制（缺省÷max(num_pos,1)、0÷na 回退旧行为、
+    // >0 固定；旧口径 ÷na 单图可收敛到完美框）；÷tss 会把 cls 梯度放大约 8400×
     // 导致验证零框（2026-09-22 实测回退）。box/DFL 仍 ÷ num_pos。
     bool cls_loss_on_negatives_ = true;
 
@@ -130,15 +139,32 @@ private:
     //              与旧值同（原 neg 关→÷num_pos），neg 开时从 ÷na 改为 ÷num_pos）；
     //   >0       → 正锚 cls 解析梯度与正值分项固定分母（如 13）；
     //   <0       → 非法拒收保 0（setup 读回处）。
-    // 负锚分母（cls_denom=na）与 neg 项开关语义不动；loss 报告值恒为分项归一化：
-    // pos÷pos_cls_denom（缺省=num_pos）+ neg÷cls_denom（与梯度同口径，R6 值/梯度同步约定）。
+    // neg 项开关语义不动；负锚分母由下方 neg_cls_denom 键独立控制（缺省动态，
+    // cls_denom 局部变量原历史计算保留供 0 态回退）。loss 报告值恒为分项归一化：
+    // pos÷pos_cls_denom（缺省=num_pos）+ neg÷neg_cls_denom（与梯度同口径，R6 值/梯度同步约定）。
     float pos_cls_denom_ = 0.0f;
+
+    // ─── 负锚 cls 独立分母（neg_cls_denom，白名单键，三态哨兵，默认 -1=未设置）───
+    // 拆分动机（2026-10-04 pos_cls_denom 缺省改动的负锚侧失衡修复）：
+    // pos_cls_denom 缺省改 ÷max(num_pos,1) 后正锚梯度被放大约 na/num_pos≈646×，
+    // 而负锚仍 ÷na ⇒ 正负不对称把负锚 conf 均衡点顶到 0.2~0.3、全域 negMax
+    // 几乎必然 ≥0.5 ⇒ CQGLW_TAA 阶段B（ema<0.5 才开门）永不进入。
+    // 本键把负锚分母独立出来（与 pos_cls_denom 同款白名单累积语义）三态：
+    //   <0（缺省 -1）→ 消费时动态 max(num_pos,1)（与 pos 对称；单 GT topk=13 恰读 13）；
+    //   0            → 消费时回退旧行为 ÷na（经 cls_denom 局部变量原路径，语义不动）；
+    //   >0           → 固定分母（如 13）；
+    //   <0 显式值    → 非法拒收回 -1（保缺省语义，setup 读回处）。
+    // cls_loss_on_negatives 开关、cls_denom 局部变量历史计算（neg?na:num_pos）均不动；
+    // loss 报告值与解析梯度同口径（R6 值/梯度同步约定）：报告的 neg 分项分母 =
+    // 梯度的负锚分母。pos_cls_denom=0 回退路径完全不受本键影响。
+    float neg_cls_denom_ = -1.0f;
 
     // ─── 逐锚 cls 统计监控（cls_monitor_interval，白名单键，默认 0=完全关闭）───
     // 每 N 次**训练态** loss 计算（compute_loss_impl，eval 不计——与分配器
     // monitor_interval 的成员状态口径一致）打一条 [YOLO-CLS] MONITOR（_log 级）：
     // 健康正锚(IoU≥0.4)/低质正锚(IoU<0.4)/废负锚(高conf、低iou 两口径) 三组聚合
-    // t/soft/pred conf/cls BCE + pos/neg cls 总量与 ÷na 分母。纯观测：不参与任何
+    // t/soft/pred conf/cls BCE + pos/neg cls 总量与 neg 生效分母（neg_cls_denom 三态，
+    // 与报告/梯度同口径）。纯观测：不参与任何
     // 损失/梯度计算；0 时零日志零行为变化。
     int cls_monitor_interval_ = 0;
     mutable size_t cls_monitor_count_ = 0;   // 训练态 compute 累计次数（interval>0 才递增）

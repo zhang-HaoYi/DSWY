@@ -885,8 +885,8 @@ DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_weight_scales_loss_and_grad) {
 // R6-T4. 负样本 w=1 逐位不变回归：cqglw_taa + 显式 falloff_boost=1.0（关闭加权
 //        ⇒ 负样本 w 恒 1）+ align_ema 默认（同一 pred 重复 assign 时选样键
 //        q_align 与本轮 align 保持比例一致 ⇒ 单调等价、选样与旧 align 键相同）
-//        ⇒ 本场景 loss 总值与梯度采样点必须与 R6 改动前**逐位一致**。
-//        （hex 基线取自 R6 改动前的旧库实测输出）
+//        ⇒ 本场景正锚/box/DFL 分量必须与决策前**逐位一致**；负锚分量随缺省
+//        负锚分母口径（neg_cls_denom）走，基线按预期语义变化更新（见断言处注释）。
 DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_w1_bitwise_unchanged) {
     Yolov8Loss loss;
     std::map<std::string, std::any> params;
@@ -931,13 +931,18 @@ DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_w1_bitwise_unchanged) {
     //   梯度采样点（gv[0]/gv[43]/gv[43680]/gv[末]）= 负锚位级不变保护目标（R6 w=1
     //   加权关闭），hex 基线取自 R6 改动前旧库实测，本轮 R3 改动后仍逐位相同。
     //   总 loss 值（c.value()）：旧值 41BC0595 = 2026-10-04 前缺省（正/负全 ÷na）；
-    //   新值 41BE7475 = 2026-10-04 用户决策（缺省正锚 ÷num_pos、负锚仍 ÷na）后的
+    //   41BE7475 = 2026-10-04 用户决策（缺省正锚 ÷num_pos、负锚仍 ÷na）后的
     //   位模式——差异确由正锚分母 na→num_pos 引起（本场景单 GT→num_pos=1），非回归。
+    //   新值 41CB4D89（g0 3C9D89D9、g43 3CA0D257）= 缺省负锚分母 na→max(num_pos,1)
+    //   （neg_cls_denom 设计）所致：负锚 d_cls 与 neg 分项由 ÷84 改 ÷13（本场景
+    //   num_pos=13），正锚/box/DFL 与分配行为不动——非回归；旧行为由 neg_cls_denom=0
+    //   态逐位复现（见 neg_cls_denom_three_states 用例断言 41BE7475/3B430C31/3B471CCE）。
+    //   gv[43680]/gv[末] 在未解析零区（pred 长 87360 > 实际解析 84×65），恒 0 不随分母变。
     //   用例名沿用 r6_neg_w1_bitwise_unchanged（保护目标=负锚位级不变，由梯度采样
-    //   断言继续承担；总 loss 值不再跨 R3 决策不变，故仅更新此处基线）。
-    DEBUG_EXPECT_EQ(bits(c.value()), std::string("41BE7475"));
-    DEBUG_EXPECT_EQ(bits(gv[0]), std::string("3B430C31"));
-    DEBUG_EXPECT_EQ(bits(gv[43]), std::string("3B471CCE"));
+    //   断言继续承担；总值不再跨口径决策不变，故按预期语义变化更新此处基线）。
+    DEBUG_EXPECT_EQ(bits(c.value()), std::string("41CB4D89"));
+    DEBUG_EXPECT_EQ(bits(gv[0]), std::string("3C9D89D9"));
+    DEBUG_EXPECT_EQ(bits(gv[43]), std::string("3CA0D257"));
     DEBUG_EXPECT_EQ(bits(gv[43680]), std::string("0"));
     DEBUG_EXPECT_EQ(bits(gv[total_len - 1]), std::string("0"));
 }
@@ -1088,6 +1093,356 @@ DEBUG_TEST_F(yolov8_loss_fixture, zero_pos_with_gt_counted) {
     std::cout << "[OBS-C] zero_pos_with_gt=" << loss.zero_pos_with_gt_count()
               << "（compute+gradient 各观测 1 次，期望 ≥2）"
               << " assign_fail=" << loss.assign_fail_count() << std::endl;
+}
+
+// ==============================================================================
+// neg_cls_denom 负锚分母三态（2026-10-04 pos_cls_denom 缺省改动致正负不对称、
+// negMax 恒 ≥0.5 卡死 CQGLW_TAA 阶段B 的修复，用户定稿方案A变体）
+// ==============================================================================
+
+namespace {
+// ─── 共用场景（与 r6_neg_w1_bitwise_unchanged 同构）：S=64、3 尺度、1 类、cls_first ───
+// pred 总长 1344×65 = 87360（hw 为 (S/2^k)²：64+256+1024=1344）；
+// 实际被 compute 解析的 anchor 数 na = 64+16+4 = 84（余量恒 0 梯度，gv[43680] 即此区）。
+constexpr size_t k_denom_total = 87360;
+const std::vector<std::pair<int, int>> k_denom_scales = {{8, 8}, {4, 4}, {2, 2}};
+
+// cls 通道偏移（与 compute_loss_impl 解析循环同构：每尺度 [cls 块 H*W][reg 块 64*H*W]，
+// cls_first ⇒ 锚 (h,w) 的 cls logit = 块基址 + h*W + w）。返回按 anchor 序（84 个）。
+std::vector<size_t> make_cls_offsets_1cls() {
+    std::vector<size_t> offs;
+    size_t offset = 0;
+    for (auto& sc : k_denom_scales) {
+        const int H = sc.first, W = sc.second;
+        for (int h = 0; h < H; ++h)
+            for (int w = 0; w < W; ++w)
+                offs.push_back(offset + static_cast<size_t>(h) * W + w);
+        offset += static_cast<size_t>(H) * W + 64ull * H * W;
+    }
+    return offs;
+}
+
+// r6 逐位场景 pred（全通道 0.1·sin(i·0.01)，与 r6_neg_w1_bitwise_unchanged 完全一致）
+Tensor make_r6_scene_pred() {
+    std::vector<float> data(k_denom_total, 0.0f);
+    for (size_t i = 0; i < data.size(); ++i)
+        data[i] = 0.1f * std::sin(static_cast<float>(i) * 0.01f);
+    return Tensor({k_denom_total}, data);
+}
+
+// cls 场景 pred：基底同 r6，但 cls 通道统一覆写为给定 logit（reg 仍 0.1·sin）
+Tensor make_cls_logit_pred(float cls_logit) {
+    std::vector<float> data(k_denom_total, 0.0f);
+    for (size_t i = 0; i < data.size(); ++i)
+        data[i] = 0.1f * std::sin(static_cast<float>(i) * 0.01f);
+    for (size_t o : make_cls_offsets_1cls()) data[o] = cls_logit;
+    return Tensor({k_denom_total}, data);
+}
+
+std::map<std::string, std::any> make_denom_params(const char* assigner_type) {
+    std::map<std::string, std::any> p;
+    p["num_classes"] = 1;
+    p["reg_max"] = 16;
+    p["scale_sizes"] = k_denom_scales;
+    p["block_order"] = std::string("cls_first");
+    p["assigner_type"] = std::string(assigner_type);
+    return p;
+}
+
+std::string hex_of_float(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof(u));
+    std::ostringstream os;
+    os << std::hex << std::uppercase << u;
+    return os.str();
+}
+
+// 单臂跑场：compute → 快照分配分组 → gradient；输出 net（全 anchor 同 class 通道梯度和 =
+// 共享 bias 所见净方向）、num_pos、正锚平均目标 t̄=soft×w、指定梯度采样 hex。
+struct NegDenomArm {
+    float net = 0.0f;
+    int num_pos = 0;
+    float mean_t = 0.0f;
+    std::vector<std::string> grad_hexes;   // 采样点 hex（打印核对）
+    std::vector<int> cls_t;                // 分组快照（anchor 序，84）
+    std::vector<size_t> pos_idx;           // 正锚下标
+};
+
+NegDenomArm run_neg_denom_arm(Yolov8Loss& loss, const Tensor& pred, const Tensor& target,
+                              const std::vector<size_t>& sample_offs) {
+    NegDenomArm a;
+    auto c = loss.compute(pred, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    const training::AssignerResult* res = loss.last_train_assign();
+    DEBUG_EXPECT_TRUE(res != nullptr);
+    if (!res) return a;
+    a.cls_t = res->target_classes;                    // 快照（gradient 消费缓存后失效）
+    std::vector<float> scores = res->target_scores;
+    std::vector<float> weights = res->target_weights;
+    float sum_t = 0.0f;
+    for (size_t k = 0; k < a.cls_t.size(); ++k) {
+        if (a.cls_t[k] >= 0) {
+            a.pos_idx.push_back(k);
+            // 缓存副本是消费端防御 resize 之前的原始分配结果：分配器未填充的
+            // scores/weights 按消费端语义补默认（weights 空→全 1、scores 缺→0）
+            const float s = (k < scores.size()) ? scores[k] : 0.0f;
+            const float w = (k < weights.size()) ? weights[k] : 1.0f;
+            sum_t += s * w;
+        }
+    }
+    a.num_pos = static_cast<int>(a.pos_idx.size());
+    a.mean_t = a.num_pos > 0 ? sum_t / static_cast<float>(a.num_pos) : 0.0f;
+
+    auto g = loss.gradient(pred, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    const auto& gv = g.value().values();
+    const auto offs = make_cls_offsets_1cls();
+    for (size_t k = 0; k < offs.size() && k < a.cls_t.size(); ++k)
+        a.net += gv[offs[k]];                          // 全 anchor（pos+neg）同通道求和
+    for (size_t o : sample_offs)
+        a.grad_hexes.push_back(hex_of_float(gv[o]));
+    return a;
+}
+} // namespace
+
+// ─── 1. 红绿判据·共享通道净梯度（核心回归钉子）───
+// 符号推导（num_classes=1 ⇒ 唯一 class 通道即共享 bias 所见通道；每锚 logit 相同 L）：
+//   正锚 d = cls_w·(p−t)/D_pos，t=soft×w>0 ⇒ 负（拉升）；
+//   负锚 d = cls_w·p/D_neg ⇒ 正（压低）；
+//   净 = cls_w·[Σ_pos(p−t)/D_pos + Σ_neg p/D_neg] = cls_w·[(p̄−t̄) + (nneg/D_neg)·p̄]。
+//   修复前 D_pos=D=max(num_pos,1)、D_neg=na=84（num_pos=13 ⇒ nneg=71）⇒
+//     net_old = cls_w·[(p̄−t̄) + 0.845·p̄]，要 <0 需 t̄ > 1.845·p̄；
+//   修复后 D_neg=D=13 ⇒ 5.46·p̄ 项 ⇒ 要 >0 需 t̄ < 6.46·p̄。
+//   实测（logit=−2 档）：t̄≈0.183 ⇒ p̄ 窗口 (t̄/6.46, t̄/1.845) = (0.028, 0.099)，
+//   取 logit=−2.75 ⇒ p̄=sigmoid(−2.75)≈0.061 ∈ 窗口（1.845·0.061=0.112 < 0.183，
+//   6.46·0.061=0.393 > 0.183，两侧留量；t̄ 实测打印核对）。窗口内两臂符号相反：
+//   修复后净压负锚（≥0）；若有人改回 ÷na 不对称口径，net 即翻负 ⇒ 本钉必红。
+DEBUG_TEST_F(yolov8_loss_fixture, neg_cls_denom_net_gradient_shared_channel) {
+    const Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
+    const Tensor pred = make_cls_logit_pred(-2.75f);
+    const std::vector<size_t> samples = {0, 43, 4160, 5200, k_denom_total - 1};
+
+    // 臂A：缺省（修复后口径，neg 分母动态 max(num_pos,1)）
+    Yolov8Loss loss_def;
+    DEBUG_EXPECT_TRUE(loss_def.setup(make_denom_params("task_aligned")).ok());
+    DEBUG_EXPECT_FLOAT_EQ(loss_def.neg_cls_denom(), -1.0f, 0.0f);   // 缺省哨兵
+    auto arm_def = run_neg_denom_arm(loss_def, pred, target, samples);
+
+    // 臂B：neg_cls_denom=0（修复前口径，负锚 ÷na——两臂分配必须一致，task_aligned 无状态）
+    Yolov8Loss loss_old;
+    auto p_old = make_denom_params("task_aligned");
+    p_old["neg_cls_denom"] = 0;
+    DEBUG_EXPECT_TRUE(loss_old.setup(p_old).ok());
+    DEBUG_EXPECT_FLOAT_EQ(loss_old.neg_cls_denom(), 0.0f, 0.0f);
+    auto arm_old = run_neg_denom_arm(loss_old, pred, target, samples);
+
+    std::cout << "[NEG-DENOM-NET] num_pos=" << arm_def.num_pos
+              << " mean_t=" << arm_def.mean_t
+              << " | net(缺省)=" << arm_def.net
+              << " net(0态÷na)=" << arm_old.net
+              << " | 分组一致=" << (arm_def.cls_t == arm_old.cls_t) << std::endl;
+
+    // 判据前提：num_pos>0 且存在大量负锚（两臂分组一致 ⇒ 对照有效）
+    DEBUG_EXPECT_TRUE(arm_def.num_pos > 0);
+    DEBUG_EXPECT_TRUE(arm_def.num_pos < 84);
+    DEBUG_EXPECT_TRUE(arm_def.cls_t == arm_old.cls_t);
+    // 红绿判据：修复后净 ≥0（净压负锚）；修复前口径净 <0（正锚拉升压过负锚打压
+    // ⇒ 共享 bias 上移 ⇒ 负锚 conf 被顶高——卡门根因方向）
+    DEBUG_EXPECT_TRUE(arm_def.net >= 0.0f);
+    DEBUG_EXPECT_TRUE(arm_old.net < 0.0f);
+    // 区分力：两臂必须真正走不同分母（同值 ⇒ 键未接线，必红）
+    DEBUG_EXPECT_TRUE(arm_def.net != arm_old.net);
+}
+
+// ─── 2. neg_cls_denom 三态（缺省动态 / =0 回退旧行为 / =13 固定 / <0 拒收）───
+// 0 态 = 修复前行为逐位一致：直接钉修复前实测 hex 基线（41BE7475 / 3B430C31 / …，
+// r6_neg_w1_bitwise_unchanged 用例同批输出）。缺省态 neg÷max(num_pos,1)（本修复），
+// 单 GT topk=13 ⇒ num_pos=13 ⇒ 与固定 13 逐位一致；<0 拒收保缺省 ⇒ 与缺省逐位一致。
+DEBUG_TEST_F(yolov8_loss_fixture, neg_cls_denom_three_states) {
+    const Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
+    const Tensor pred = make_r6_scene_pred();
+    // 采样点与 r6 用例同源：0/43 在已解析区（anchor 序 0 与 43），43680/末位在
+    // 未解析零区（恒 0，跨态不变）
+    const std::vector<size_t> samples = {0, 43, 43680, k_denom_total - 1};
+
+    auto run = [&](int mode, float* total, std::vector<std::string>* ghex, int* np) {
+        Yolov8Loss loss;
+        auto p = make_denom_params("cqglw_taa");
+        p["falloff_boost"] = 1.0;                     // 同 r6：关闭负锚 w 加权
+        if (mode == 1) p["neg_cls_denom"] = 0;
+        else if (mode == 2) p["neg_cls_denom"] = 13;
+        else if (mode == 3) p["neg_cls_denom"] = -5.0;
+        DEBUG_EXPECT_TRUE(loss.setup(p).ok());
+        if (mode == 1) DEBUG_EXPECT_FLOAT_EQ(loss.neg_cls_denom(), 0.0f, 0.0f);
+        else if (mode == 2) DEBUG_EXPECT_FLOAT_EQ(loss.neg_cls_denom(), 13.0f, 0.0f);
+        else if (mode == 3) DEBUG_EXPECT_FLOAT_EQ(loss.neg_cls_denom(), -1.0f, 0.0f);   // <0 拒收保缺省
+        else DEBUG_EXPECT_FLOAT_EQ(loss.neg_cls_denom(), -1.0f, 0.0f);                   // 缺省哨兵
+        auto c = loss.compute(pred, target);
+        DEBUG_EXPECT_TRUE(c.ok());
+        const training::AssignerResult* res = loss.last_train_assign();
+        DEBUG_EXPECT_TRUE(res != nullptr);
+        if (res) *np = res->num_pos;
+        auto g = loss.gradient(pred, target);
+        DEBUG_EXPECT_TRUE(g.ok());
+        *total = c.value();
+        const auto& gv = g.value().values();
+        ghex->clear();
+        for (size_t o : samples) ghex->push_back(hex_of_float(gv[o]));
+    };
+
+    float t_def, t_zero, t_13, t_neg;
+    std::vector<std::string> g_def, g_zero, g_13, g_neg;
+    int np_def = 0, np_zero = 0, np_13 = 0, np_neg = 0;
+    run(0, &t_def, &g_def, &np_def);
+    run(1, &t_zero, &g_zero, &np_zero);
+    run(2, &t_13, &g_13, &np_13);
+    run(3, &t_neg, &g_neg, &np_neg);
+
+    std::cout << "[NEG-DENOM-3S] num_pos=" << np_def
+              << " | 缺省 total=0x" << hex_of_float(t_def)
+              << " g0=0x" << g_def[0] << " g43=0x" << g_def[1]
+              << " g43680=0x" << g_def[2] << " gLast=0x" << g_def[3] << std::endl;
+    std::cout << "[NEG-DENOM-3S] 0态 total=0x" << hex_of_float(t_zero)
+              << " g0=0x" << g_zero[0] << " g43=0x" << g_zero[1]
+              << " | 13态 total=0x" << hex_of_float(t_13)
+              << " g0=0x" << g_13[0] << " | <0态 total=0x" << hex_of_float(t_neg) << std::endl;
+
+    // 分配一致性前提（同 pred、cqglw 首次 assign 确定性 ⇒ 四臂 num_pos 必同）
+    DEBUG_EXPECT_EQ(np_def, np_zero);
+    DEBUG_EXPECT_EQ(np_def, np_13);
+    DEBUG_EXPECT_EQ(np_def, np_neg);
+
+    // ① 0 态 = 修复前行为逐位一致（旧 hex 基线，取自本轮修复前 r6 用例实测输出：
+    //    缺省负锚分母 na→max(num_pos,1)（neg_cls_denom 设计）所致差异不涉及 0 态）
+    DEBUG_EXPECT_EQ(hex_of_float(t_zero), std::string("41BE7475"));
+    DEBUG_EXPECT_EQ(g_zero[0], std::string("3B430C31"));
+    DEBUG_EXPECT_EQ(g_zero[1], std::string("3B471CCE"));
+    DEBUG_EXPECT_EQ(g_zero[2], std::string("0"));
+    DEBUG_EXPECT_EQ(g_zero[3], std::string("0"));
+    // ② 缺省（动态）≠ 0 态：缺省已改 ÷max(num_pos,1)，区分力（同值 ⇒ 键未接线必红）
+    DEBUG_EXPECT_TRUE(hex_of_float(t_def) != hex_of_float(t_zero));
+    DEBUG_EXPECT_TRUE(g_def[0] != g_zero[0]);
+    // ③ 固定 13 == 缺省动态（单 GT topk=13 ⇒ 动态恰读出 13，数值关系逐位一致）
+    DEBUG_EXPECT_EQ(np_def, 13);
+    DEBUG_EXPECT_EQ(hex_of_float(t_13), hex_of_float(t_def));
+    DEBUG_EXPECT_EQ(g_13[0], g_def[0]);
+    DEBUG_EXPECT_EQ(g_13[1], g_def[1]);
+    // ④ <0 拒收保缺省：与缺省臂逐位一致
+    DEBUG_EXPECT_EQ(hex_of_float(t_neg), hex_of_float(t_def));
+    DEBUG_EXPECT_EQ(g_neg[0], g_def[0]);
+}
+
+// ─── 3. pos_cls_denom=0 回退不受影响（neg 键不得触碰 pos 路径，无位级漂移）───
+// 对照臂：A 缺省 / B 显式 pos_cls_denom=0（与缺省同语义 ⇒ 逐位同）/
+// C neg=13 / D neg=0（neg 三态任取）——正锚 cls 梯度只由 pos 路径决定 ⇒ B/C/D 的
+// 正锚采样点必须与 A 逐位相同；neg 键的效力只允许出现在负锚与 neg 分项上。
+DEBUG_TEST_F(yolov8_loss_fixture, pos_cls_denom0_fallback_unaffected) {
+    const Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
+    const Tensor pred = make_cls_logit_pred(-1.5f);
+
+    auto run = [&](int mode, std::vector<std::string>* pos_hex, std::string* total_hex) {
+        Yolov8Loss loss;
+        auto p = make_denom_params("task_aligned");   // 无状态 ⇒ 各臂分组严格一致
+        if (mode == 1) p["pos_cls_denom"] = 0;        // 显式 0（回退缺省语义）
+        else if (mode == 2) p["neg_cls_denom"] = 13;
+        else if (mode == 3) p["neg_cls_denom"] = 0;
+        DEBUG_EXPECT_TRUE(loss.setup(p).ok());
+        auto c = loss.compute(pred, target);
+        DEBUG_EXPECT_TRUE(c.ok());
+        const training::AssignerResult* res = loss.last_train_assign();
+        DEBUG_EXPECT_TRUE(res != nullptr);
+        std::vector<int> cls_t = res ? res->target_classes : std::vector<int>{};
+        auto g = loss.gradient(pred, target);
+        DEBUG_EXPECT_TRUE(g.ok());
+        const auto& gv = g.value().values();
+        const auto offs = make_cls_offsets_1cls();
+        pos_hex->clear();
+        for (size_t k = 0; k < cls_t.size() && k < offs.size(); ++k) {
+            if (cls_t[k] >= 0) pos_hex->push_back(hex_of_float(gv[offs[k]]));   // 正锚 cls 通道采样
+        }
+        *total_hex = hex_of_float(c.value());
+        return cls_t;
+    };
+
+    std::vector<std::string> pos_a, pos_b, pos_c, pos_d;
+    std::string tot_a, tot_b, tot_c, tot_d;
+    auto cls_a = run(0, &pos_a, &tot_a);
+    auto cls_b = run(1, &pos_b, &tot_b);
+    auto cls_c = run(2, &pos_c, &tot_c);
+    auto cls_d = run(3, &pos_d, &tot_d);
+
+    std::cout << "[POS-FALLBACK] pos锚数=" << pos_a.size()
+              << " | A缺省 total=0x" << tot_a << " B显式pos0=0x" << tot_b
+              << " C neg13=0x" << tot_c << " D neg0=0x" << tot_d << std::endl;
+
+    // 分组一致（各臂同 pred、task_aligned 无状态）
+    DEBUG_EXPECT_TRUE(cls_a == cls_b && cls_a == cls_c && cls_a == cls_d);
+    DEBUG_EXPECT_TRUE(!pos_a.empty());                 // 前提：存在正锚可比
+    // ① 显式 pos_cls_denom=0 与缺省逐位一致（0=不设缺省语义，回退无漂移）
+    DEBUG_EXPECT_EQ(tot_b, tot_a);
+    DEBUG_EXPECT_TRUE(pos_b == pos_a);
+    // ② pos 锚梯度在 neg 三态下逐位一致（neg 键只允许动负锚/neg 分项，正锚路径零漂移）
+    DEBUG_EXPECT_TRUE(pos_c == pos_a);
+    DEBUG_EXPECT_TRUE(pos_d == pos_a);
+    // ③ neg 键数值关系：C 固定 13 == 缺省动态（单 GT num_pos=13 ⇒ 动态恰读 13，等值
+    //    正是三态设计预期；键接线的区分力由 0 态与缺省的差异承担，见用例2）；
+    //    D 回退 ÷na ⇒ total 必与缺省不同（同值 ⇒ neg 键未接线必红）
+    DEBUG_EXPECT_EQ(tot_c, tot_a);
+    DEBUG_EXPECT_TRUE(tot_d != tot_a);
+}
+
+// ─── 4. negMax 可达性级联仿真：共享 bias 手写更新联跑 ⇒ 阶段B 开门 ───
+// 每轮：gradient()（内含 cqglw assign 推进 ema_ 状态机）→ 对全 anchor 同 class 通道
+// 求净方向 → 手写共享 bias：所有 cls logit += −lr·Σgrad（偏置为加性共享项，逐锚
+// logit = feature + b ⇒ Δb 同步平移全部 logit）。修复后负锚 ÷max(num_pos,1) ⇒
+// 负锚打压与正锚拉升同分母 ⇒ 净压负锚 ⇒ 负锚 conf 收敛到均衡点 p* = t̄/(1+nneg/D)
+// < 0.5 ⇒ last_neg_max → ema_ < 0.5 ⇒ 阶段B 开门（in_phase_b()）。
+DEBUG_TEST_F(yolov8_loss_fixture, negmax_gate_opens_shared_bias_cascade) {
+    Yolov8Loss loss;
+    auto p = make_denom_params("cqglw_taa");
+    DEBUG_EXPECT_TRUE(loss.setup(p).ok());
+    auto* asg = dynamic_cast<training::CqglwTaaAssigner*>(loss.assigner().get());
+    DEBUG_EXPECT_TRUE(asg != nullptr);
+    if (!asg) return;
+    DEBUG_EXPECT_FLOAT_EQ(loss.neg_cls_denom(), -1.0f, 0.0f);   // 缺省=修复后口径
+
+    const Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
+    std::vector<float> data(k_denom_total, 0.0f);
+    for (size_t i = 0; i < data.size(); ++i)
+        data[i] = 0.1f * std::sin(static_cast<float>(i) * 0.01f);
+    const auto offs = make_cls_offsets_1cls();
+    for (size_t o : offs) data[o] = 1.0f;   // 初值 p≈0.73 > 0.5 ⇒ 起手门关（ema 初值 1.0）
+
+    float min_ema = 1.0f;
+    bool ever_phase_b = false;
+    int min_ema_round = -1;
+    constexpr int k_rounds = 120;
+    constexpr float k_lr = 0.25f;
+    for (int round = 0; round < k_rounds; ++round) {
+        Tensor pred({k_denom_total}, data);
+        auto g = loss.gradient(pred, target);
+        DEBUG_EXPECT_TRUE(g.ok());
+        if (!g.ok()) break;
+        const auto& gv = g.value().values();
+        float net = 0.0f;
+        for (size_t o : offs) net += gv[o];            // 共享 bias 梯度 = 通道净和
+        const float delta = -k_lr * net;               // b ← b − lr·Σgrad
+        for (size_t o : offs) data[o] += delta;        // 同步平移全部 cls logit
+        // 本轮 gradient 内 assign 已推进 ema_/last_neg_max_/in_phase_b_
+        const float ema = asg->ema_value();
+        if (ema < min_ema) { min_ema = ema; min_ema_round = round; }
+        if (asg->in_phase_b()) ever_phase_b = true;
+    }
+    std::cout << "[NEGMAX-CASCADE] min_ema=" << min_ema << " @round=" << min_ema_round
+              << " ever_phase_b=" << (ever_phase_b ? 1 : 0)
+              << " phase_switch=" << asg->phase_switch_count()
+              << " final_net_logit=" << data[offs[0]] << std::endl;
+
+    // 修复后：ema 能跌破 0.5（last_neg_max 持续低位 ⇒ EMA 下穿阈值）且阶段B 开门；
+    // 若负锚分母被改回 ÷na 不对称口径 ⇒ 负锚打压被稀释 ⇒ conf 均衡点顶高 ⇒ 必红
+    DEBUG_EXPECT_TRUE(min_ema < 0.5f);
+    DEBUG_EXPECT_TRUE(ever_phase_b);
+    DEBUG_EXPECT_TRUE(asg->phase_switch_count() >= 1);
 }
 
 int main(int argc, char** argv) {
