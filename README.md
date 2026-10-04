@@ -85,6 +85,9 @@
 - **R11 亚像素光流**：光流着色器（full-search/refine × GLSL/HLSL）在整数 argmin 后对 x/y 两轴独立 SAD 抛物线拟合（delta clamp ±0.5、邻域越界先 clamp 回搜索范围），输出分数流消除 warp 边缘 ±0.5px 错位及遮挡门控切换时的碎片化；`interpolation::config::flow_subpixel` 门控（默认 true），关闭时与 R10 行为完全一致
 - **R12 warp 符号方向修复（P0 根因级）**：光流为前向流、插帧 gather 重构采样点应为 `coord−ratio·flow`（减号），而公共 warp 原语为加号且调用点传正 ratio ⇒ warp 内容沿运动反向偏移（面条/碎片化的真正根因，R8~R11 各轮属症状缓解；静态区域不受影响故长期未被发现）——全部插帧调用点改传负 ratio（GPU 7 处 + CPU 2 处，公共原语语义不动），DX12 单帧 API 经转发自动修复
 - **R13 levels==4 + vis 空间中值**：合并插帧泛化 levels==4（顶层 1/8 分辨率 full-search ⇒ 全分辨率有效 ±128px，快速位移不再撞 ±64px 上限）；vis 图改单张 rg32f 并新增 ⑦¾ 空间中值批（复用 flow_median 算子），消除遮挡边界逐像素权重碎片切换；demo 配置改 4 层
+- **R14 减计算量（2026-10-04）**：`interpolation::config` 新增 `block_size`（默认 8，clamp [4,16] 偶数，6 处硬编码调用点下传）与 `refine_static_skip`（默认 true，|init|<0.25px 直接输出初值跳过 refine 搜索）；`low_res_backward`（默认 true，仅 DX12 合并插帧 multi_level 生效）反向流仅金字塔最粗层 full-search + 1 个整图 upsample 批，省 (levels−1) 反向 refine 批 + (levels−1) upsample 批；四份光流 shader `block_sad` 加 `sad_limit` 早退（返回值 ≥ 当前 min_sad，argmin 逐位等价）；新增倍率自适应 upsample 算子 `k_flow_upsample_scale_*`（中心对齐双线性 + 幅值 ×(dst/src)，levels≥3 反向整图 4×/8× 正确）
+- **R15 内存/带宽/同步（2026-10-04）**：RHI 层新增 `r16g16_float` 格式映射（types/gl_utils/dx12_utils/dx12_texture_staging）；光流链 rg32f→rg16f 全链切换（shader 14 处声明 + gpu_backend.cpp 21 处 staging，shader 内 SAD/中值/一致性累加保持 FP32；R16G16_FLOAT UAV load 与 rg32f 同属 `TypedUAVLoadAdditionalFormats` 门控，零新增回归面）；CPU 边界 bit 级 half↔float 转换工具 + 转换点配对（上传 ×5 读回 ×2，公共 API 仍 CV_32FC2）；DX12 单算路径层间 GPU 上采样（消除 2×(levels−1) 次 CPU 回读+resize+上传，新槽位 44/48+l/52+l）
+- **R16 质量补偿（2026-10-04）**：warp（motion_compensate_shader）双线性邻域出界计数输出 alpha=n·255/4 软空洞标记（恒开，rgba8 通道语义扩展）；`hole_filling`（默认 true，blend 权重乘采样有效性后归一化——单侧空洞自动由另一侧填充、双侧空洞回退原样）；`edge_aware_blend`（默认 true，仅遮挡 blend：两补偿帧色差经 smoothstep(0.10,0.25) 得 conf，跨物体边缘区偏向 vis 胜者避免混色）；两开关关闭时输出与改动前逐位一致；独立 blend_frames/motion_compensate API 行为不变
 
 详细文档见 [docs/开发手册/cv/README.md](docs/开发手册/cv/README.md)。
 
@@ -348,7 +351,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera / StereoCamera 双目：拼接布局自动判定 + 深度图 GPU compute 回退 SGBM）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12 双后端 5 算子全支持、大图 tile 切分保护、纹理/staging LRU 缓存、插帧批处理、金字塔光流、CAS 锐化 GPU 入口；着色器按文件拆分于 gpu/shaders/） | STATIC | [开发手册](docs/开发手册/cv/) |
+| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera / StereoCamera 双目：拼接布局自动判定 + 深度图 GPU compute 回退 SGBM）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12 双后端 5 算子全支持、大图 tile 切分保护、纹理/staging LRU 缓存、插帧批处理、金字塔光流（低分辨率反向流 + FP16 rg16f 链路）、插帧质量补偿（软空洞标记/空洞填充/边缘感知混合）、CAS 锐化 GPU 入口；着色器按文件拆分于 gpu/shaders/） | STATIC | [开发手册](docs/开发手册/cv/) |
 
 ### 图形渲染模块
 

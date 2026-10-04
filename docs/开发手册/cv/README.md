@@ -38,7 +38,7 @@ include/CV/
 │   │   ├── lanczos_upscale_shader.h   # Lanczos 放大（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   ├── cas_sharpen_shader.h       # CAS 锐化（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   ├── optical_flow_shader.h      # 光流法（GLSL+HLSL；含 k_optical_flow_refine_* 金字塔细化变体）
-│   │   ├── flow_upsample_shader.h     # 光流初值上采样（GLSL+HLSL，rg32f 双线性×2，插帧合并提交 R5 新增）
+│   │   ├── flow_upsample_shader.h     # 光流初值上采样（GLSL+HLSL，双线性×2 + 倍率自适应变体 k_flow_upsample_scale_*，R5 新增 / R14 扩展）
 │   │   ├── flow_consistency_shader.h  # 前后向流一致性检测（GLSL+HLSL，软坡度可靠度，单 dispatch 产出正反两张 r32_float 可见性图，遮挡感知混合 R10 新增）
 │   │   ├── frame_blend_occlusion_shader.h # 遮挡感知帧混合（GLSL+HLSL，5 绑定，按可见性自适应 blend 权重，R10 新增）
 │   │   ├── motion_compensate_shader.h # 运动补偿（GLSL+HLSL，tile_offset/tile_end 切分）
@@ -320,7 +320,7 @@ backend.blend_frames(f1, f2, t);            // 帧混合
 | vis 图格式 | r32_float——DX12 typed UAV load 仅保证 R32_*（单通道）与 R32G32B32A32_*，不用 rg8/rg32f（非保证行为，老设备静默返 0） |
 | 缓存槽位 | `make_layer_slot` 的 kind 位段（4 位段 × 2 位）已满（kind=4 与 direction 碰撞），新增独立可见性段 `make_vis_slot(dir)` = 160（正向）/161（反向）；levels==3 + N 帧最大并存键 32 < LRU 容量 64 |
 
-**金字塔光流**（R4，`k_optical_flow_refine_glsl/hlsl`）：粗到细金字塔，顶层（最粗层）全搜索块匹配，其余各层以「上层 flow ×2 上采样」为初值、±2 像素局部搜索取 SAD 最小（`m_flow_refine_dispatcher` 与顶层 `m_flow_dispatcher` 配对；R5 起上采样由 GPU `flow_upsample_shader.h`（rg32f 双线性）完成，不再回 CPU resize）。配置 `CV::interpolation::config::pyramid_levels`：默认 2，clamp[1,4]，最粗层任一维 <32px 自动减层；`pyramid_levels==1` 行为与旧版纯全搜索完全一致；R6 合并提交泛化支持 levels==3（顶层 160×120，较 levels=2 顶层 320×240 全搜索 ±16 穷举 ≈540 亿次 SAD 运算量降 30 倍；实时相机 demo 显式 `pyramid_levels=3`，库默认仍 2；levels≤2/1 回归不变）。DX12 检测 `TypedUAVLoadAdditionalFormats`（initialize 时检测一次并缓存），不支持时 refine 层对 initial_flow 的 R32G32_FLOAT UAV load 非保证行为（老设备静默返 0）⇒ 自动回退 levels=1 并 `_war` 告警。
+**金字塔光流**（R4，`k_optical_flow_refine_glsl/hlsl`）：粗到细金字塔，顶层（最粗层）全搜索块匹配，其余各层以「上层 flow ×2 上采样」为初值、±2 像素局部搜索取 SAD 最小（`m_flow_refine_dispatcher` 与顶层 `m_flow_dispatcher` 配对；R5 起上采样由 GPU `flow_upsample_shader.h`（rg32f 双线性）完成，不再回 CPU resize）。配置 `CV::interpolation::config::pyramid_levels`：默认 2，clamp[1,4]，最粗层任一维 <32px 自动减层；`pyramid_levels==1` 行为与旧版纯全搜索完全一致；R6 合并提交泛化支持 levels==3（顶层 160×120，较 levels=2 顶层 320×240 全搜索 ±16 穷举 ≈540 亿次 SAD 运算量降 30 倍；实时相机 demo 显式 `pyramid_levels=3`，库默认仍 2；levels≤2/1 回归不变）。DX12 检测 `TypedUAVLoadAdditionalFormats`（initialize 时检测一次并缓存），不支持时 refine 层对 initial_flow 的 R32G32_FLOAT UAV load 非保证行为（老设备静默返 0）⇒ 自动回退 levels=1 并 `_war` 告警。R14 起反向流可整体降采样（`low_res_backward`，默认 true，仅 DX12 合并插帧 multi_level 生效）：反向流只在金字塔最粗层做 full-search，再经 1 个整图倍率自适应 upsample 批（`k_flow_upsample_scale_*`，新槽位 164/165）上采样到全分辨率，省掉反向链 (levels−1) 个 upsample 批 + (levels−1) 个 refine 批；apply_median 时反向整图流复用 median 算子，一致性/warp 反向分支输入随之切换。
 
 **亚像素光流**（R11，`flow_subpixel`）：整数格点光流使双向 warp 边缘错位 ±0.5px，遮挡门控切换时运动边缘碎片化（当时归因于流精度，**R12 确认根因为 warp 方向**，见下节）→ `optical_flow_shader.h` 四个着色器（full-search/refine × GLSL/HLSL）在 argmin 后对 x/y 两轴独立抛物线拟合，输出流=(整数 argmin+delta)：
 
@@ -356,6 +356,38 @@ backend.blend_frames(f1, f2, t);            // 帧混合
 | 验证 | 质量门 PASS（批数 12/14 注释自洽、槽位 160/161 无碰撞、vis 状态闭环 ✓）；编译 0 error |
 
 > 注：R10/R11/R12 各节中「同步次数 10→11」「并存键 32<64」「两张 r32f 正反 vis」等表述为 R13 之前的状态，以本节为准（levels==3 时为 10/11 段、R13 起 levels==4 为 12/14 段；vis 自 R13 起为单张 rg32f 打包正反两分量）。
+
+**减计算量**（R14，DX12 合并插帧 + 全路径 shader 优化）：`interpolation_config.h` 新增三字段 + shader 两处优化：
+
+| 项 | 说明 |
+|----|------|
+| `block_size` | 默认 8，clamp [4,16] 偶数——GL/DX12 单算与合并路径 6 处硬编码调用点全部下传 |
+| `refine_static_skip` | 默认 true——refine shader 追加 push constant（GLSL 1_9 / cbuffer 末位），\|init.x\|+\|init.y\|<0.25 时直接输出初值，跳过 25 次块 SAD 与拟合 |
+| `low_res_backward` | 默认 true，仅 DX12 合并插帧 multi_level 生效——反向流只在金字塔最粗层 full-search + 1 个整图倍率自适应 upsample 批（新槽位 164/165），省掉反向链 (levels−1) 个 upsample 批 + (levels−1) 个 refine 批；apply_median 时反向整图流复用 median 算子，一致性/warp 反向分支输入随之切换 |
+| SAD 早退 | 四份 shader（full-search/refine × GLSL/HLSL）`block_sad()` 增加 `sad_limit` 参数，累加中 `sad>=limit` 立即返回（返回值 ≥ 当前 min_sad，严格 `<` 比较下 argmin 逐位等价）；主循环传当前 min_sad，亚像素拟合段传 1e10 不早退 |
+| 倍率自适应 upsample | `flow_upsample_shader.h` 新增 `k_flow_upsample_scale_glsl/_hlsl`（采样 `s=(coord+0.5)·src/dst−0.5` 中心对齐双线性、幅值 ×(dst/src) 逐维缩放），专供反向整图批（levels≥3 时 4×/8× 正确）；原 2× 算子逐位不变；新增 dispatcher `m_flow_upsample_scale_dispatcher` |
+| 验证 | 质量门 1 个 P0（levels≥3 反向 upsample 复用 2× 算子坐标/幅值错倍）→ 修复轮（独立倍率算子）→ 复审 PASS；两测试目标 Release 编译 0 error |
+
+**光流链 FP16 化 + DX12 单算路径 GPU 内金字塔**（R15，减内存/带宽/同步）：
+
+| 项 | 说明 |
+|----|------|
+| RHI 格式补齐 | `rhi` types/gl_utils/dx12_utils/dx12_texture_staging 新增 `r16g16_float` 映射（GL_RG16F/GL_RG/GL_HALF_FLOAT、DXGI_FORMAT_R16G16_FLOAT、format_bytes=4） |
+| 全链切换 | 着色器 14 处 GLSL 声明（refine 初值、upsample 2×/scale、median、consistency、blend_occlusion vis）+ gpu_backend.cpp 21 处 staging 格式；**shader 内累加（SAD/中值/一致性 err）保持 FP32**——半精度尾数 10bit 对 ±128px 位移误差 <0.01px |
+| UAV load 门控 | R16G16_FLOAT UAV load 与原 rg32f 同属 `TypedUAVLoadAdditionalFormats` 门控，零新增回归面 |
+| CPU 边界转换 | bit 级 half↔float 工具（RNE，denormal/inf/NaN 全处理）+ 转换点配对（GL/DX12 上传 half ×5、读回 float ×2）；合并插帧路径流全程 GPU 内零转换；公共 API 语义不变（CV_32FC2） |
+| DX12 单算路径 GPU 内金字塔 | `compute_optical_flow_dx12_impl` 重构四段结构（顶层 full-search → 逐层 upsample+refine 批 GPU 内流转 → L0 一次回读），消除 2×(levels−1) 次 CPU 回读+resize+上传；新槽位 44/48+l/52+l（16..63 空闲带），LRU 总键 55<64；GL 单算路径保持 CPU 上采样 |
+| 验证 | 质量门 1 个 P0（float→half denormal 分支移位数错，5e-6→NaN / 3e-5→-3167px 垃圾值污染 warp）→ 修复轮（shift=14−e + RNE 进位边界 + isContinuous 防御）→ 复审 PASS（独立重推公式 + round-trip 实测表）；两测试目标 Release 编译 0 error |
+
+**插帧质量补偿**（R16，warp 空洞标记 + 空洞填充归一混合 + 边缘感知软切换）：
+
+| 项 | 说明 |
+|----|------|
+| warp 软有效性标记 | `motion_compensate_shader.h`（GLSL+HLSL，**恒开启**）：双线性 4 邻域 clamp 前在图内计数 n，输出 alpha=n·255/4——遮挡/出界区软空洞标记（rgb 仍为 clamp 后插值，rgba8 通道语义扩展） |
+| `hole_filling`（默认 true） | frame_blend / frame_blend_occlusion 追加 push constant，混合权重乘采样有效性后归一化——单侧空洞自动由另一侧填充，双侧空洞（sum<1e-3）回退原样混合；顺带修复 occlusion 分支 vis 全零时 w 归一 NaN 隐患 |
+| `edge_aware_blend`（默认 true，仅遮挡 blend） | 两补偿帧色差 `d=\|c1−c2\|/255` 经 smoothstep(0.10, 0.25) 得 conf，`color=mix(dominant, mixed, conf)`——平滑区归一混合、跨物体边缘区（色差大）偏向 vis 胜者避免混色、中间过渡 |
+| 红线 | 两开关关闭时输出与改动前逐位一致（frame_blend 关闭分支不读 alpha、occlusion 关闭分支运算顺序回退旧序）；独立 blend_frames/motion_compensate API 传 false 行为不变；生效范围=合并插帧 GL/DX12 |
+| 验证 | 质量门 PASS（warp alpha 下游消费点全核、push constant 四方一致、红线逐 token 对照）；两测试目标 Release 编译 0 error |
 
 **Push constant 约定**：GLSL uniform 一律命名 `push_constant_1_N`（全 int，N 与 HLSL cbuffer b0 字段顺序严格一致；float 参数以 uint32 位表示传入，着色器侧按位还原）。GL/DX12 共用同一套 `make_xxx_push_constants` 构造（与 AI 模块约定一致）——新增着色器参数时两份着色器文本与构造函数三处须同步。
 
