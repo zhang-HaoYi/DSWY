@@ -9,6 +9,19 @@
 
 ### ⚡ Performance
 
+- **R15 光流链路 FP16 化 + 单算路径 GPU 内金字塔（减内存/带宽/同步）**：
+  - **RHI 层格式补齐**：`rhi` types/gl_utils/dx12_utils/dx12_texture_staging 新增 `r16g16_float` 映射（GL_RG16F/GL_RG/GL_HALF_FLOAT、DXGI_FORMAT_R16G16_FLOAT、format_bytes=4）
+  - **流链路 rg32f→rg16f 全链切换**：着色器 14 处 GLSL 声明（refine 初值、upsample 2×/scale、median、consistency、blend_occlusion vis）+ gpu_backend.cpp 21 处 staging 格式；shader 内累加（SAD/中值/一致性 err）保持 FP32；半精度尾数 10bit 对 ±128px 位移误差 <0.01px；R16G16_FLOAT UAV load 与原 rg32f 同属 TypedUAVLoadAdditionalFormats 门控，零新增回归面
+  - **CPU 边界半精度转换**：bit 级 half↔float 工具（RNE，denormal/inf/NaN 全处理）+ 转换点配对（GL/DX12 上传 half ×5、读回 float ×2）；合并插帧路径流全程 GPU 内零转换；公共 API 语义不变（CV_32FC2）
+  - **DX12 单算路径层间 GPU 上采样**：compute_optical_flow_dx12_impl 重构四段结构（顶层 full-search → 逐层 upsample+refine 批 GPU 内流转 → L0 一次回读），消除 2×(levels−1) 次 CPU 回读+resize+上传；新槽位 44/48+l/52+l（16..63 空闲带），LRU 总键 55<64；GL 单算路径保持 CPU 上采样
+  - **质量门**：1 个 P0（float→half denormal 分支移位数错，5e-6→NaN/3e-5→-3167px 垃圾值污染 warp）→ 修复轮（shift=14−e + RNE 进位边界 + isContinuous 防御）→ 复审 PASS（独立重推公式 + round-trip 实测表）；两测试目标 Release 编译 0 error
+
+---
+
+## [Unreleased] - 2026-10-04
+
+### ⚡ Performance
+
 - **R14 光流插帧减计算量（DX12 合并插帧 + 全路径 shader 优化）**：
   - **SAD 早退**：`shaders/optical_flow_shader.h` 四份 shader（full-search/refine × GLSL/HLSL）`block_sad()` 增加 `sad_limit` 参数，累加中 `sad >= limit` 立即返回（返回值 ≥ 当前 min_sad，严格 `<` 比较下 argmin 逐位等价）；主循环传当前 min_sad，亚像素拟合段传 1e10 不早退
   - **block_size 参数化**：`interpolation_config.h` 新增 `block_size`（默认 8，clamp [4,16] 偶数），GL/DX12 单算与合并路径 6 处硬编码调用点全部下传

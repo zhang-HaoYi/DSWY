@@ -138,7 +138,7 @@ void main() {
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Flow Consistency（DX12/HLSL，R10，R13 输出合单张 rg32f）
+// Flow Consistency（DX12/HLSL，R10，R13 输出合单张 rg16f（R2 半精度））
 // 与 k_flow_consistency_glsl 语义一致
 // register: u0=flow_fwd, u1=flow_bwd, u2=vis_map（x=vis_fwd/y=vis_bwd）
 // cbuffer b0 (FlowConsistencyParams)：width, height, tile_offset_x,

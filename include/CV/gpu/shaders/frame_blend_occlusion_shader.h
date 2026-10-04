@@ -5,7 +5,8 @@
 // - 两帧逐像素加权混合（R9 固定权重的遮挡感知扩展）：每输出像素一线程，
 //   权重不再固定 (1-t, t)，而是按可见性图自适应：
 //     vis1 = vis_map[coord].x——coord 处像素的前向光流可靠度（前后向流一致性
-//         软值 0..1，由一致性着色器产出并经 3×3 中值滤波，R13 起单张 rg32f）
+//         软值 0..1，由一致性着色器产出并经 3×3 中值滤波，R13 起单张
+//         rg16f（R2 半精度））
 //     vis2 = vis_map[coord].y——同理为反向光流可靠度
 //     w1 = (1-t)*vis1, w2 = t*vis2, sum = w1+w2；
 //     sum < 1e-4（双侧 vis 均趋 0，如双向遮挡）回退 w1=1-t, w2=t 再归一化
@@ -128,7 +129,7 @@ void main() {
 )";
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Frame Blend Occlusion（DX12/HLSL，R10，R13 vis 合单张 rg32f）
+// Frame Blend Occlusion（DX12/HLSL，R10，R13 vis 合单张 rg16f（R2 半精度））
 // 与 k_frame_blend_occlusion_glsl 语义一致
 // register: u0=frame1, u1=frame2, u2=vis_map（x=vis_fwd/y=vis_bwd）,
 //           u3=output_frame

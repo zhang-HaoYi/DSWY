@@ -196,15 +196,27 @@ inline uint16_t float_to_half_bits(float value) {
             if (rest > 0x1000u || (rest == 0x1000u && (man & 1u) != 0u)) ++man;
             h = (static_cast<uint32_t>(e) << 10) | man;
         } else if (e >= -10) {
-            // 半精度 denormal：隐含 1 补回后右移 (1-e) 位，RNE
-            const uint32_t shift = static_cast<uint32_t>(1 - e);
-            const uint32_t full = man32 | 0x800000u;
-            const uint32_t man = full >> shift;
-            const uint32_t rest = full & ((1u << shift) - 1u);
-            const uint32_t half = 1u << (shift - 1u);
-            uint32_t dm = man;
-            if (rest > half || (rest == half && (man & 1u) != 0u)) ++dm;
-            h = dm;
+            // 半精度 denormal（R2 修复轮）：值 = full × 2^(E-23)（full = 隐含 1
+            // 补回的 24bit 尾数，E = e-15），目标 man10 = 值 / 2^-24
+            // = full >> (14 - e)，RNE 舍入；
+            // 本分支域 e ∈ [-10, 0] 保证 shift = 14-e ∈ [14, 24] < 32，无移位 UB；
+            // 下溢（e < -10，值 < 2^-25）在 else 分支返回 ±0；
+            // 进位边界：e=0（值域 [2^-15, 2^-14)）时商最大 1023，RNE 进位得
+            // 1024 = 0x0400——恰为最小规格化数位型（指数 1、尾数 0），自然连续
+            // 无需特判，不会溢回 0x0000（dm 以 uint32 参与进位后才截断位型）
+            const int32_t shift_signed = 14 - e;
+            if (shift_signed <= 0 || shift_signed >= 32) {
+                h = 0u; // 防御：本分支域不可达，保守返回 ±0
+            } else {
+                const uint32_t shift = static_cast<uint32_t>(shift_signed);
+                const uint32_t full = man32 | 0x800000u;
+                const uint32_t man = full >> shift;
+                const uint32_t rest = full & ((1u << shift) - 1u);
+                const uint32_t half = 1u << (shift - 1u);
+                uint32_t dm = man;
+                if (rest > half || (rest == half && (man & 1u) != 0u)) ++dm;
+                h = dm; // dm ≤ 1024：进位到 0x0400 即最小规格化数，位型正确
+            }
         } else {
             h = 0u; // 下溢 → ±0
         }
@@ -239,26 +251,30 @@ inline float half_bits_to_float(uint16_t h) {
     return out;
 }
 
-// CV_32FC2 → CV_16FC2（上传前转半精度；连续内存逐分量转换）
+// CV_32FC2 → CV_16FC2（上传前转半精度；连续内存逐分量转换，
+// 非连续 Mat 先 clone 连续化——逐分量裸指针遍历依赖行连续布局）
 inline cv::Mat convert_flow_to_half(const cv::Mat& flow) {
-    cv::Mat half_flow(flow.rows, flow.cols, CV_16FC2);
-    const int total = flow.rows * flow.cols * 2;
-    const float* src = flow.ptr<float>();
+    const cv::Mat src = flow.isContinuous() ? flow : flow.clone();
+    cv::Mat half_flow(src.rows, src.cols, CV_16FC2);
+    const int total = src.rows * src.cols * 2;
+    const float* src_ptr = src.ptr<float>();
     uint16_t* dst = reinterpret_cast<uint16_t*>(half_flow.data);
     for (int i = 0; i < total; ++i) {
-        dst[i] = float_to_half_bits(src[i]);
+        dst[i] = float_to_half_bits(src_ptr[i]);
     }
     return half_flow;
 }
 
-// CV_16FC2 → CV_32FC2（读回后转单精度，恢复公共 API 语义）
+// CV_16FC2 → CV_32FC2（读回后转单精度，恢复公共 API 语义；
+// 非连续 Mat 先 clone 连续化——逐分量裸指针遍历依赖行连续布局）
 inline cv::Mat convert_flow_to_float(const cv::Mat& half_flow) {
-    cv::Mat flow(half_flow.rows, half_flow.cols, CV_32FC2);
-    const int total = half_flow.rows * half_flow.cols * 2;
-    const uint16_t* src = reinterpret_cast<const uint16_t*>(half_flow.data);
+    const cv::Mat src = half_flow.isContinuous() ? half_flow : half_flow.clone();
+    cv::Mat flow(src.rows, src.cols, CV_32FC2);
+    const int total = src.rows * src.cols * 2;
+    const uint16_t* src_ptr = reinterpret_cast<const uint16_t*>(src.data);
     float* dst = flow.ptr<float>();
     for (int i = 0; i < total; ++i) {
-        dst[i] = half_bits_to_float(src[i]);
+        dst[i] = half_bits_to_float(src_ptr[i]);
     }
     return flow;
 }
