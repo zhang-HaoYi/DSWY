@@ -27,6 +27,7 @@ namespace directx12 {
                 {texture_format::r16g16_unorm, DXGI_FORMAT_R16G16_UNORM},
                 {texture_format::r16g16b16a16_unorm, DXGI_FORMAT_R16G16B16A16_UNORM},
                 {texture_format::r16g16b16a16_float, DXGI_FORMAT_R16G16B16A16_FLOAT},
+                {texture_format::r16g16_float, DXGI_FORMAT_R16G16_FLOAT},
                 {texture_format::r32_float, DXGI_FORMAT_R32_FLOAT},
                 {texture_format::r32g32_float, DXGI_FORMAT_R32G32_FLOAT},
                 {texture_format::r32g32b32_float, DXGI_FORMAT_R32G32B32_FLOAT},

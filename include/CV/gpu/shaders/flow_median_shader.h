@@ -1,10 +1,11 @@
-// flow_median_shader.h - rg32f 二维向量场 3×3 中值滤波计算着色器
-// （GLSL + HLSL，R8 新增；R13 泛化命名：本算子对任意 rg32f 场通用——
+// flow_median_shader.h - rg16f 二维向量场 3×3 中值滤波计算着色器
+// （GLSL + HLSL，R8 新增；R13 泛化命名：本算子对任意 rg16f 场通用——
 // 光流场、R13 的可见性图（x=vis_fwd/y=vis_bwd）均适用，代码无「仅光流」
-// 硬编码语义，仅注释曾写死「光流」）
+// 硬编码语义，仅注释曾写死「光流」；R2 光流链全链 rg32f→rg16f 半精度化，
+// FP16 存储、FP32 计算，带宽减半）
 //
 // 职责：
-// - 3×3 邻域中值滤波 rg32f 二维向量场（edge-preserving 去噪）：x/y 两分量各自
+// - 3×3 邻域中值滤波 rg16f 二维向量场（edge-preserving 去噪）：x/y 两分量各自
 //   独立取中值——将 9 个采样的 x 分量做 9 元素插入排序升序取中间元素
 //   （索引 4），y 分量同样独立排序取中值，两分量排序互不影响（与
 //   "对 9 个 vec2 按 x 排序取中、按 y 排序取中"语义一致，实现取分量独立
@@ -15,18 +16,18 @@
 //   R13 起亦用于可见性图 visMap（⑦¾ 批）：消除遮挡边界逐像素 vis 跳变
 // - 邻域采样 clamp 到整图边界 [0, width-1] × [0, height-1]（与光流着色器
 //   采样 clamp 逻辑一致——注意是整图边界不是 tile 边界）
-// - 输出：中值后的 vec2 经 rg32f 存储（GLSL 写 vec4(median, 0, 1)，
+// - 输出：中值后的 vec2 经 rg16f 存储（GLSL 写 vec4(median, 0, 1)，
 //   HLSL 直接写 float2）
 // - tile 窗口切分：仅处理 [tile_offset, tile_end) 窗口内的输出像素，
 //   dispatch 维度为 tile 宽高；整图纹理常驻时邻域 clamp 天然全局正确，
 //   tile 窗口覆盖整图时与整图单次 dispatch 完全等价
 //
 // binding 布局（image2D）：
-//   GLSL: [0] = src_flow（rg32f，输入向量场，可读不写）
-//         [1] = dst_flow（rg32f，输出向量场，writeonly）
+//   GLSL: [0] = src_flow（rg16f，输入向量场，可读不写）
+//         [1] = dst_flow（rg16f，输出向量场，writeonly）
 //   HLSL: u0 = src_flow, u1 = dst_flow
-//   （DX12 侧 src_flow 为 R32G32_FLOAT UAV load，依赖可选特性
-//   TypedUAVLoadAdditionalFormats，与 refine/upsample 读 rg32f 同一约束）
+//   （DX12 侧 src_flow 为 R16G16_FLOAT UAV load，依赖可选特性
+//   TypedUAVLoadAdditionalFormats，与 refine/upsample 读流同一约束）
 //
 // push_constant / cbuffer 约束：
 //   GLSL: uniform 必须命名为 push_constant_1_N，N 与 HLSL cbuffer 字段顺序
@@ -48,7 +49,7 @@
 namespace CV::gpu::shaders {
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Flow Median（GLSL 430，R8 rg32f 向量场 3×3 中值滤波）
+// Flow Median（GLSL 430，R8 rg16f 向量场 3×3 中值滤波）
 // binding: [0]=src_flow, [1]=dst_flow
 // push_constants: [1_0]=width, [1_1]=height, [1_2]=tile_offset_x,
 //   [1_3]=tile_offset_y, [1_4]=tile_end_x, [1_5]=tile_end_y
@@ -58,8 +59,8 @@ inline const char* k_flow_median_glsl = R"(
 #version 430
 layout(local_size_x = 16, local_size_y = 16) in;
 
-layout(rg32f, binding = 0) uniform image2D src_flow;
-layout(rg32f, binding = 1) uniform writeonly image2D dst_flow;
+layout(rg16f, binding = 0) uniform image2D src_flow;
+layout(rg16f, binding = 1) uniform writeonly image2D dst_flow;
 
 uniform int push_constant_1_0;  // width
 uniform int push_constant_1_1;  // height

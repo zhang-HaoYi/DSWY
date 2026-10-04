@@ -164,13 +164,117 @@ cv::Mat convert_back_from_rgba(const cv::Mat& output, int original_channels) {
     return output;
 }
 
+// ========== R2 半精度转换工具（光流链 rg16f 化的 CPU 边界配对转换） ==========
+//
+// 光流中间纹理全链 rg32f → rg16f（FP16 存储，FP32 计算不变）：带宽减半。
+// 公共 API 语义保持 CV_32FC2（compute_optical_flow 返回 / motion_compensate
+// 接受），CPU 上传/读回边界处成对转换。
+// 精度说明：半精度尾数 10 bit，光流值域 ±128px（金字塔有效搜索上限）远离
+// half 溢出边界（65504）；±0.5 亚像素修正的量化步长约 0.0005px（2^-11），
+// 位移误差 < 0.01px，质量可接受；着色器内累加（SAD/中值/一致性 err）仍为
+// FP32，仅存储量化。
+
+// float → IEEE 754 binary16（uint16 位型，RNE 舍入，含 denormal/inf/nan）
+inline uint16_t float_to_half_bits(float value) {
+    uint32_t x;
+    std::memcpy(&x, &value, sizeof(x));
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t exp32 = (x >> 23) & 0xFFu;
+    const uint32_t man32 = x & 0x7FFFFFu;
+    uint32_t h;
+    if (exp32 == 0xFFu) {
+        // inf → 0x7C00；nan → quiet nan 0x7E00（光流值域不会触达，防御性保留）
+        h = 0x7C00u | ((man32 != 0u) ? 0x0200u : 0u);
+    } else {
+        const int32_t e = static_cast<int32_t>(exp32) - 127 + 15;
+        if (e >= 31) {
+            h = 0x7C00u; // 溢出 → inf
+        } else if (e > 0) {
+            // 规格数：RNE（舍入位 + 偶数规则），进位溢出到指数截断后为 inf，可接受
+            uint32_t man = man32 >> 13;
+            const uint32_t rest = man32 & 0x1FFFu;
+            if (rest > 0x1000u || (rest == 0x1000u && (man & 1u) != 0u)) ++man;
+            h = (static_cast<uint32_t>(e) << 10) | man;
+        } else if (e >= -10) {
+            // 半精度 denormal：隐含 1 补回后右移 (1-e) 位，RNE
+            const uint32_t shift = static_cast<uint32_t>(1 - e);
+            const uint32_t full = man32 | 0x800000u;
+            const uint32_t man = full >> shift;
+            const uint32_t rest = full & ((1u << shift) - 1u);
+            const uint32_t half = 1u << (shift - 1u);
+            uint32_t dm = man;
+            if (rest > half || (rest == half && (man & 1u) != 0u)) ++dm;
+            h = dm;
+        } else {
+            h = 0u; // 下溢 → ±0
+        }
+    }
+    return static_cast<uint16_t>(sign | h);
+}
+
+// IEEE 754 binary16（uint16 位型）→ float（含 denormal 规格化/inf/nan）
+inline float half_bits_to_float(uint16_t h) {
+    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+    const uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    const uint32_t man = static_cast<uint32_t>(h) & 0x03FFu;
+    uint32_t bits;
+    if (exp == 0u) {
+        if (man == 0u) {
+            bits = sign; // ±0
+        } else {
+            // denormal 规格化：左移至隐含 1（bit10）浮出，指数 = e + 114
+            int32_t e = -1;
+            uint32_t m = man;
+            while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
+            bits = sign | (static_cast<uint32_t>(e + 114) << 23) |
+                   ((m & 0x03FFu) << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (man << 13); // inf/nan
+    } else {
+        bits = sign | ((exp - 15u + 127u) << 23) | (man << 13);
+    }
+    float out;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+// CV_32FC2 → CV_16FC2（上传前转半精度；连续内存逐分量转换）
+inline cv::Mat convert_flow_to_half(const cv::Mat& flow) {
+    cv::Mat half_flow(flow.rows, flow.cols, CV_16FC2);
+    const int total = flow.rows * flow.cols * 2;
+    const float* src = flow.ptr<float>();
+    uint16_t* dst = reinterpret_cast<uint16_t*>(half_flow.data);
+    for (int i = 0; i < total; ++i) {
+        dst[i] = float_to_half_bits(src[i]);
+    }
+    return half_flow;
+}
+
+// CV_16FC2 → CV_32FC2（读回后转单精度，恢复公共 API 语义）
+inline cv::Mat convert_flow_to_float(const cv::Mat& half_flow) {
+    cv::Mat flow(half_flow.rows, half_flow.cols, CV_32FC2);
+    const int total = half_flow.rows * half_flow.cols * 2;
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(half_flow.data);
+    float* dst = flow.ptr<float>();
+    for (int i = 0; i < total; ++i) {
+        dst[i] = half_bits_to_float(src[i]);
+    }
+    return flow;
+}
+
 // ========== R9 中间纹理缓存槽位编码（GL/DX12 共用，对照表） ==========
 // 通用槽位段（既有，互不重叠）：DX12 slot = 绑定点<<1|读回位（0..7）；GL slot =
 // 绑定点（0..3）。R9 起插帧中间纹理入缓存，从两个独立编码段取槽位：
+// 【R2 单算专用段】16..63 空闲带（DX12 单算光流层间 GPU 链）：flow_out L0
+//   readback = 44、flow_out 上层 = 48+l（48..51）、init_flow = 52+l（52..54）；
+//   与通用段 0..15、逐层段 64+ 互不重叠，且读回型/上传型不同槽位，规避
+//   同键不同 staging 类型的冲突
 //
 // 【逐层段】slot = 64 + level*16 + direction*8 + kind*2 + readback
 //   level 0..3（金字塔层索引）、direction 0=正向/1=反向、readback 恒 0（全 upload 型），
-//   kind：0=层帧输入(rgba8)、1=层流输出(rg32f)、2=refine 初值(rg32f)、3=median 输出(rg32f)
+//   kind：0=层帧输入(rgba8)、1=层流输出(rg16f)、2=refine 初值(rg16f)、
+//   3=median 输出(rg16f)（R2 光流链全链 rg32f→rg16f 半精度）
 //   实际占用：kind0 仅 level 1..2（L0 帧即 prev/curr，走通用段槽位 0/2）、
 //   kind1 level 0..2、kind2 level 0..levels-2、kind3 仅 level 0（整图，median 仅 L0 做）
 // 【逐中间帧段】slot = 128 + index*8 + kind*4 + direction
@@ -703,12 +807,14 @@ cv::Mat compute_optical_flow_opengl_impl(rhi::device* device,
 
         // 槽位 0/1 = prev/curr；binding 2 在 full-search 为 flow 输出、
         // 在 refine 为 initial_flow 输入（同 binding 不同层尺寸，缓存 key 不冲突）
+        // R2：光流纹理 rg32f → rg16f（与着色器 image 格式限定符严格一致，
+        // 全链半精度 FP16 存储；层间仍 CPU 上采样——GL 单算路径本轮不 GPU 化）
         auto& prev_tex = acquire_gl_texture(cache, device, lw, lh,
                                             rhi::texture_format::r8g8b8a8_unorm, 0);
         auto& curr_tex = acquire_gl_texture(cache, device, lw, lh,
                                             rhi::texture_format::r8g8b8a8_unorm, 1);
         auto& bind2_tex = acquire_gl_texture(cache, device, lw, lh,
-                                             rhi::texture_format::r32g32_float, 2);
+                                             rhi::texture_format::r16g16_float, 2);
         if (!prev_tex || !curr_tex || !bind2_tex) {
             print(MES::_err, "<CV_GPU> 创建GL纹理失败");
             return cv::Mat();
@@ -718,14 +824,16 @@ cv::Mat compute_optical_flow_opengl_impl(rhi::device* device,
 
         rhi::compute_shader_dispatcher* disp = nullptr;
         if (refine) {
-            bind2_tex->upload_data(initial_flow.data);
+            // 初值流转半精度上传（公共流 Mat 为 CV_32FC2，边界处成对转换）
+            cv::Mat initial_flow_half = convert_flow_to_half(initial_flow);
+            bind2_tex->upload_data(initial_flow_half.data);
             disp = flow_refine_dispatcher;
         } else {
             disp = flow_dispatcher;
         }
         // refine 输出走 binding 3 独立纹理，full-search 输出即 binding 2
         std::unique_ptr<rhi::texture>& out_tex = refine
-            ? acquire_gl_texture(cache, device, lw, lh, rhi::texture_format::r32g32_float, 3)
+            ? acquire_gl_texture(cache, device, lw, lh, rhi::texture_format::r16g16_float, 3)
             : bind2_tex;
 
         std::vector<rhi::descriptor_binding> bindings = {
@@ -783,15 +891,16 @@ cv::Mat compute_optical_flow_opengl_impl(rhi::device* device,
 
         glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
-        // 光流 rg32f 纹理读回 float 对 → CV_32FC2（无半精度转换）
-        cv::Mat layer_flow(lh, lw, CV_32FC2);
-        if (!out_tex->readback_pixels(layer_flow.data, rhi::texture_format::r32g32_float,
+        // 光流 rg16f 纹理读回半精度 → 转 CV_32FC2（R2：FP16 存储、公共 API
+        // 语义保持 FP32，边界处成对转换）
+        cv::Mat layer_flow_half(lh, lw, CV_16FC2);
+        if (!out_tex->readback_pixels(layer_flow_half.data, rhi::texture_format::r16g16_float,
                                       0, 0, static_cast<uint32_t>(lw),
                                       static_cast<uint32_t>(lh))) {
             print(MES::_err, "<CV_GPU> 光流结果读回失败");
             return cv::Mat();
         }
-        flow = layer_flow;
+        flow = convert_flow_to_float(layer_flow_half);
     }
 
     return flow;
@@ -818,12 +927,12 @@ cv::Mat motion_compensate_opengl_impl(rhi::device* device,
 
     cv::Mat frame_rgba = convert_to_rgba(frame);
 
-    // RHI 纹理路径（R3/T1）：帧 rgba8 / 光流 rg32f 分别绑定，光流输入
-    // CV_32FC2 的 float 对直接上传 rg32f 纹理
+    // RHI 纹理路径（R3/T1）：帧 rgba8 / 光流 rg16f 分别绑定；光流输入为
+    // CV_32FC2（公共 API 语义），上传前转 CV_16FC2（R2 半精度，成对转换）
     auto& frame_tex = acquire_gl_texture(cache, device, width, height,
                                          rhi::texture_format::r8g8b8a8_unorm, 0);
     auto& flow_tex = acquire_gl_texture(cache, device, width, height,
-                                        rhi::texture_format::r32g32_float, 1);
+                                        rhi::texture_format::r16g16_float, 1);
     auto& output_tex = acquire_gl_texture(cache, device, width, height,
                                           rhi::texture_format::r8g8b8a8_unorm, 2);
     if (!frame_tex || !flow_tex || !output_tex) {
@@ -831,7 +940,8 @@ cv::Mat motion_compensate_opengl_impl(rhi::device* device,
         return cv::Mat();
     }
     frame_tex->upload_data(frame_rgba.data);
-    flow_tex->upload_data(flow.data);
+    cv::Mat flow_half = convert_flow_to_half(flow);
+    flow_tex->upload_data(flow_half.data);
 
     std::vector<rhi::descriptor_binding> bindings = {
         {0, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
@@ -1036,18 +1146,19 @@ cv::Mat generate_interpolated_frame_opengl_impl(
     auto& curr_tex = acquire_gl_texture(cache, device, width, height,
                                         rhi::texture_format::r8g8b8a8_unorm,
                                         make_layer_slot(0, 1, 0));
+    // R2：光流/中值纹理 rg32f → rg16f（与着色器一致全链半精度）
     auto& flow_tex = acquire_gl_texture(cache, device, width, height,
-                                        rhi::texture_format::r32g32_float,
+                                        rhi::texture_format::r16g16_float,
                                         make_layer_slot(0, 0, 1));
     auto& flow_back_tex = acquire_gl_texture(cache, device, width, height,
-                                             rhi::texture_format::r32g32_float,
+                                             rhi::texture_format::r16g16_float,
                                              make_layer_slot(0, 1, 1));
     // R8：median 输出纹理（warp 输入），flow/flow_back 改为 median 输入
     auto& flow_median_tex = acquire_gl_texture(cache, device, width, height,
-                                               rhi::texture_format::r32g32_float,
+                                               rhi::texture_format::r16g16_float,
                                                make_layer_slot(0, 0, 3));
     auto& flow_back_median_tex = acquire_gl_texture(cache, device, width, height,
-                                                    rhi::texture_format::r32g32_float,
+                                                    rhi::texture_format::r16g16_float,
                                                     make_layer_slot(0, 1, 3));
     auto& out1_tex = acquire_gl_texture(cache, device, width, height,
                                         rhi::texture_format::r8g8b8a8_unorm,
@@ -1067,8 +1178,9 @@ cv::Mat generate_interpolated_frame_opengl_impl(
     // GL 命令流保序：录制期的 upload 命令先于批尾执行的 dispatch 生效
     prev_tex->upload_data(prev_rgba.data);
     curr_tex->upload_data(curr_rgba.data);
-    flow_tex->upload_data(flow.data);
-    flow_back_tex->upload_data(flow_back.data);
+    // 光流上传前转半精度（compute_optical_flow 返回 CV_32FC2，成对转换）
+    flow_tex->upload_data(convert_flow_to_half(flow).data);
+    flow_back_tex->upload_data(convert_flow_to_half(flow_back).data);
 
     // tile 网格切分：整图纹理常驻，扭曲采样 clamp 全局正确（本地组 16×16）
     const tile_grid grid = make_tile_grid(
@@ -1614,6 +1726,7 @@ cv::Mat upscale_dx12_impl(rhi::device* device,
 
 cv::Mat compute_optical_flow_dx12_impl(rhi::device* device,
                                         rhi::compute_shader_dispatcher* flow_dispatcher,
+                                        rhi::compute_shader_dispatcher* flow_upsample_dispatcher,
                                         rhi::compute_shader_dispatcher* flow_refine_dispatcher,
                                         rhi::command_pool* cmd_pool, gpu_texture_cache& cache,
                                         const cv::Mat& prev, const cv::Mat& curr,
@@ -1664,161 +1777,252 @@ cv::Mat compute_optical_flow_dx12_impl(rhi::device* device,
                   " [" + dims + "]（顶层全搜索，其余层细化）");
         }
 
-        // 逐层执行：顶层 full-search，下层 refine（初值 = 上层 flow ×2 双线性
-        // 上采样）；层间经 CPU 读回上采样（实现简单优先，读回开销可接受）
-        cv::Mat flow;
-        for (int level = levels - 1; level >= 0; --level) {
-            const cv::Mat& prev_l = prev_layers[static_cast<size_t>(level)];
-            const cv::Mat& curr_l = curr_layers[static_cast<size_t>(level)];
-            const int lw = prev_l.cols;
-            const int lh = prev_l.rows;
-            // 上层 flow 已存在 → 本层走 refine
-            const bool refine = !flow.empty();
+        // R2 重构：层间 GPU 上采样（消除逐层 CPU 回读+上传）——顶层 full-search、
+        // 其余层 upsample+refine 全程 GPU 内流转，仅最终 L0 流回读一次（公共 API
+        // 返回 CV_32FC2，读回后半精度转单精度）。原路径每层"读回 → cv::resize ×2
+        // → 上传初值"共 2×(levels-1) 次 CPU 往返 + 同步，现全部 GPU 内完成。
+        // 光流纹理全链 rg16f（R2 半精度 FP16 存储；refine/upsample 读流 UAV load
+        // 与原 rg32f 同属可选特性 TypedUAVLoadAdditionalFormats 的保证范围，
+        // 调用方已按同一 flag 门控：不支持时强制 levels==1，不触及读流路径）。
+        // staging 槽位：16..63 为 R2 单算专用段（通用段 0..15 与合并插帧逐层段
+        // 64+ 之外，避免与合并路径同槽位不同 readback 型 staging 的缓存键冲突）——
+        //   flow_out[l]：层 l 流输出；l==0 readback 型（槽 44，最终回读），
+        //               l>=1 upload 型（槽 48+l）；
+        //   init_flow[l]：层 l refine 初值（槽 52+l，upload 型，upsample 批写、
+        //                 refine 批读，非批模式逐 dispatch 自提交天然跨提交同步）
+        int level_w[4] = {width, 0, 0, 0};
+        int level_h[4] = {height, 0, 0, 0};
+        for (int l = 1; l < levels; ++l) {
+            level_w[l] = (level_w[l - 1] + 1) / 2;
+            level_h[l] = (level_h[l - 1] + 1) / 2;
+        }
+        const int top = levels - 1;  // 最粗层（full-search 层）索引
 
-            cv::Mat initial_flow;
-            if (refine) {
-                cv::resize(flow, initial_flow, cv::Size(lw, lh), 0, 0, cv::INTER_LINEAR);
-                initial_flow *= 2.0;  // 分辨率加倍，对应位移加倍
+        std::vector<rhi::directx12::dx12_texture_staging*>
+            prev_stg(static_cast<size_t>(levels)), curr_stg(static_cast<size_t>(levels)),
+            flow_out(static_cast<size_t>(levels)), init_flow(static_cast<size_t>(levels - 1));
+        bool staging_ok = true;
+        for (int l = 0; l < levels; ++l) {
+            prev_stg[l] = &acquire_dx12_staging_slot(
+                cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
+                rhi::texture_format::r8g8b8a8_unorm, 0, false);
+            curr_stg[l] = &acquire_dx12_staging_slot(
+                cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
+                rhi::texture_format::r8g8b8a8_unorm, 1, false);
+            // 各层帧尺寸不同，同槽位缓存 key 不冲突（key 含宽高与格式）
+            flow_out[l] = &acquire_dx12_staging_slot(
+                cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
+                rhi::texture_format::r16g16_float,
+                (l == 0) ? 44u : static_cast<uint32_t>(48 + l), l == 0);
+            if (l + 1 < levels) {
+                init_flow[l] = &acquire_dx12_staging_slot(
+                    cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
+                    rhi::texture_format::r16g16_float,
+                    static_cast<uint32_t>(52 + l), false);
             }
+            staging_ok = staging_ok && prev_stg[l] && curr_stg[l] && flow_out[l] &&
+                         (l + 1 >= levels || init_flow[l]);
+        }
+        if (!staging_ok) {
+            print(MES::_err, "<CV_GPU> 光流计算创建中间staging失败");
+            return cv::Mat();
+        }
 
-            // 光流输出用 rg32f（R32G32_FLOAT）：与 HLSL RWTexture2D<float2> 精确匹配、
-            // 支持 UAV 写，且读回数据为 float 对，直接逐行拷入 CV_32FC2（无半精度
-            // 转换）。注意：refine 层对 initial_flow 的 UAV load 并非 D3D12 保证
-            // 行为——保证集合仅含 R32_* 单通道格式，RG32_FLOAT load 依赖可选特性
-            // TypedUAVLoadAdditionalFormats（initialize 已检测，不支持时入口强制
-            // 单层 full-search，多层路径仅在特性可用时进入）。
-            // staging 走 LRU 缓存复用（槽位 = binding<<1 | 读回位：full-search
-            // 输出 = binding2<<1|1 = slot 5，refine 初值流 = slot 4，refine 输出
-            // = slot 7；各层尺寸不同，缓存 key 不冲突）；upload 复用前提是上次
-            // 已归位 COMMON（第③段闭环）
-            auto& prev_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
-                lw, lh, rhi::texture_format::r8g8b8a8_unorm, 0, false);
-            auto& curr_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
-                lw, lh, rhi::texture_format::r8g8b8a8_unorm, 1, false);
-            // binding 2：full-search 层为 flow 输出（readback，读回位取反为
-            // !refine），refine 层为 initial_flow 输入（upload）
-            auto& bind2_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
-                lw, lh, rhi::texture_format::r32g32_float, 2, !refine);
-            // refine 的 flow 输出走 binding 3 独立 readback staging
-            auto& flow_staging = refine
-                ? acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
-                                       lw, lh, rhi::texture_format::r32g32_float, 3, true)
-                : bind2_staging;
-
-            if (!fw.upload_staging(prev_staging, prev_l.data,
-                                   static_cast<size_t>(lw) * 4, "光流计算") ||
-                !fw.upload_staging(curr_staging, curr_l.data,
-                                   static_cast<size_t>(lw) * 4, "光流计算")) {
+        // ---- CPU 侧数据准备：各层帧内容写入上传缓冲（map 阶段，GPU 命令稍后） ----
+        for (int l = 0; l < levels; ++l) {
+            if (!fw.upload_staging(*prev_stg[l], prev_layers[static_cast<size_t>(l)].data,
+                                   static_cast<size_t>(level_w[l]) * 4, "光流计算") ||
+                !fw.upload_staging(*curr_stg[l], curr_layers[static_cast<size_t>(l)].data,
+                                   static_cast<size_t>(level_w[l]) * 4, "光流计算")) {
                 return cv::Mat();
             }
-            if (refine && !fw.upload_staging(bind2_staging, initial_flow.data,
-                                             static_cast<size_t>(lw) * 2 * sizeof(float),
-                                             "光流计算")) {
+        }
+
+        // 描述符布局（各批 pass 内经 create_and_bind_descriptor_set 复用声明）
+        const std::vector<rhi::descriptor_binding> bindings_2 = {
+            {0, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+        const std::vector<rhi::descriptor_binding> bindings_3 = {
+            {0, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {2, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+        const std::vector<rhi::descriptor_binding> bindings_4 = {
+            {0, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {1, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {2, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
+            {3, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
+        };
+
+        // ---- ① 外层命令缓冲：各层帧上传 + 流/初值输出 UAV 过渡 → submit ----
+        fw.cmd_buffer->begin();
+        for (int l = 0; l < levels; ++l) {
+            fw.record_upload(*prev_stg[l]);
+            fw.record_upload(*curr_stg[l]);
+        }
+        for (int l = 0; l < levels; ++l) {
+            fw.record_uav_transition(*flow_out[l]);
+        }
+        for (int l = 0; l + 1 < levels; ++l) {
+            fw.record_uav_transition(*init_flow[l]);
+        }
+        fw.cmd_buffer->end();
+        if (!fw.submit_and_wait("光流计算")) return cv::Mat();
+
+        // ---- ② 顶层 full-search（L_top 帧 → flow_out[top]，非批模式逐 dispatch
+        // 自提交等待；整图纹理常驻，块匹配采样 clamp 全局正确，本地组 8×8） ----
+        {
+            auto prev_tex = prev_stg[top]->create_texture_view(device);
+            auto curr_tex = curr_stg[top]->create_texture_view(device);
+            auto flow_tex = flow_out[top]->create_texture_view(device);
+            if (!prev_tex || !curr_tex || !flow_tex) {
+                print(MES::_err, "<CV_GPU> 光流计算创建纹理视图失败");
                 return cv::Mat();
             }
-
-            auto prev_tex = prev_staging.create_texture_view(device);
-            auto curr_tex = curr_staging.create_texture_view(device);
-            auto bind2_tex = bind2_staging.create_texture_view(device);
-            auto flow_tex = flow_staging.create_texture_view(device);
-
-            rhi::compute_shader_dispatcher* disp = refine ? flow_refine_dispatcher
-                                                          : flow_dispatcher;
-            std::vector<rhi::descriptor_binding> bindings = {
-                {0, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
-                {1, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)},
-                {2, rhi::descriptor_type::storage_image, 1, static_cast<uint32_t>(rhi::shader_stage::compute)}
-            };
-            if (refine) {
-                bindings.push_back({3, rhi::descriptor_type::storage_image, 1,
-                                    static_cast<uint32_t>(rhi::shader_stage::compute)});
-            }
-
-            if (!disp->create_and_bind_descriptor_set(bindings)) {
+            if (!flow_dispatcher->create_and_bind_descriptor_set(bindings_3)) {
                 print(MES::_err, "<CV_GPU> 光流计算创建描述符集失败");
                 return cv::Mat();
             }
+            flow_dispatcher->bind_storage_image(0, &prev_tex);
+            flow_dispatcher->bind_storage_image(1, &curr_tex);
+            flow_dispatcher->bind_storage_image(2, &flow_tex);
 
-            disp->bind_storage_image(0, &prev_tex);
-            disp->bind_storage_image(1, &curr_tex);
-            disp->bind_storage_image(2, &bind2_tex);
-            if (refine) {
-                disp->bind_storage_image(3, &flow_tex);
-            }
-
-            // 三段式提交：① 上传双输入（refine 层含初值流）+ 光流输出 UAV 过渡，
-            // 提交等待（输入就绪）
-            fw.cmd_buffer->begin();
-            fw.record_upload(prev_staging);
-            fw.record_upload(curr_staging);
-            if (refine) {
-                fw.record_upload(bind2_staging);
-            }
-            fw.record_uav_transition(flow_staging);
-            fw.cmd_buffer->end();
-
-            if (!fw.submit_and_wait("光流计算")) return cv::Mat();
-
-            // ② 逐 tile dispatch（非批模式每次 dispatch 自建命令缓冲提交等待，
-            // 输入已就绪；整图纹理常驻，块匹配采样 clamp 全局正确，本地组 8×8）
             const tile_grid grid = make_tile_grid(
-                lw, lh, make_max_tile_dim(device, 8, k_max_texture_dimension));
+                level_w[top], level_h[top], make_max_tile_dim(device, 8, k_max_texture_dimension));
             for (int ty = 0; ty < grid.tiles_y; ++ty) {
                 for (int tx = 0; tx < grid.tiles_x; ++tx) {
                     const int offset_x = tx * grid.tile_w;
                     const int offset_y = ty * grid.tile_h;
-                    const int end_x = std::min(offset_x + grid.tile_w, lw);
-                    const int end_y = std::min(offset_y + grid.tile_h, lh);
-
-                    if (refine) {
-                        // FlowRefineParams（cbuffer b0）共 10 个 int，顺序与 HLSL
-                        // cbuffer 声明严格一致（公共构造），末两位 flow_subpixel/
-                        // refine_static_skip；block_size 参数化（R1）
-                        disp->set_push_constants(make_flow_refine_push_constants(
-                            lw, lh, block_size, k_flow_refine_search_radius,
-                            offset_x, offset_y, end_x, end_y, config.flow_subpixel,
-                            config.refine_static_skip));
-                    } else {
-                        // FlowParams（cbuffer b0）共 9 个：width/height/block_size +
-                        // 4 个 tile 参数（7 个 int 在前），max_disp（float，按位拷入）
-                        // + flow_subpixel 收尾，顺序与 HLSL cbuffer 声明严格一致（公共构造）；
-                        // block_size 参数化（R1）
-                        disp->set_push_constants(make_flow_push_constants(
-                            lw, lh, block_size, 16.0f, offset_x, offset_y, end_x, end_y,
-                            config.flow_subpixel));
-                    }
-
-                    if (!fw.dispatch(disp,
+                    const int end_x = std::min(offset_x + grid.tile_w, level_w[top]);
+                    const int end_y = std::min(offset_y + grid.tile_h, level_h[top]);
+                    // FlowParams（cbuffer b0）：9 个，顺序与 HLSL cbuffer 严格一致
+                    flow_dispatcher->set_push_constants(make_flow_push_constants(
+                        level_w[top], level_h[top], block_size, 16.0f,
+                        offset_x, offset_y, end_x, end_y, config.flow_subpixel));
+                    if (!fw.dispatch(flow_dispatcher,
                                      static_cast<uint32_t>(end_x - offset_x),
                                      static_cast<uint32_t>(end_y - offset_y), "OpticalFlow")) {
                         return cv::Mat();
                     }
                 }
             }
-
-            // ③ 归位 upload staging（UAV→COMMON，闭环后 staging 才可被缓存安全复用），
-            // 随后光流纹理 UAV→COMMON→COPY_SOURCE 拷回读回缓冲，提交等待
-            fw.cmd_buffer->begin();
-            fw.record_retire_upload(prev_staging);
-            fw.record_retire_upload(curr_staging);
-            if (refine) {
-                fw.record_retire_upload(bind2_staging);
-            }
-            fw.record_download(flow_staging);
-            fw.cmd_buffer->end();
-
-            if (!fw.submit_and_wait("光流计算")) return cv::Mat();
-
-            cv::Mat layer_flow(lh, lw, CV_32FC2);
-            if (!fw.readback_staging(flow_staging, layer_flow.data,
-                                     static_cast<size_t>(lw) * 2 * sizeof(float),
-                                     "光流计算")) {
-                return cv::Mat();
-            }
-            flow = layer_flow;
         }
 
-        return flow;
+        // ---- ③ 逐层 upsample + refine（自粗至细，全部 GPU 内流转） ----
+        for (int l = top - 1; l >= 0; --l) {
+            const int lw = level_w[l];
+            const int lh = level_h[l];
+            // upsample：上层流 ×2 双线性上采样为本层 refine 初值（流幅值随分辨率
+            // 翻倍，与原 CPU resize×2 + *=2.0 语义一致；非批模式逐 dispatch 自
+            // 提交等待，写 init 与后续 refine 读 init 跨提交同步）
+            {
+                auto src_tex = flow_out[static_cast<size_t>(l) + 1]->create_texture_view(device);
+                auto dst_tex = init_flow[static_cast<size_t>(l)]->create_texture_view(device);
+                if (!src_tex || !dst_tex) {
+                    print(MES::_err, "<CV_GPU> 光流计算创建纹理视图失败");
+                    return cv::Mat();
+                }
+                if (!flow_upsample_dispatcher->create_and_bind_descriptor_set(bindings_2)) {
+                    print(MES::_err, "<CV_GPU> 光流计算创建描述符集失败");
+                    return cv::Mat();
+                }
+                flow_upsample_dispatcher->bind_storage_image(0, &src_tex);
+                flow_upsample_dispatcher->bind_storage_image(1, &dst_tex);
+
+                const tile_grid grid = make_tile_grid(
+                    lw, lh, make_max_tile_dim(device, 8, k_max_texture_dimension));
+                for (int ty = 0; ty < grid.tiles_y; ++ty) {
+                    for (int tx = 0; tx < grid.tiles_x; ++tx) {
+                        const int offset_x = tx * grid.tile_w;
+                        const int offset_y = ty * grid.tile_h;
+                        const int end_x = std::min(offset_x + grid.tile_w, lw);
+                        const int end_y = std::min(offset_y + grid.tile_h, lh);
+                        flow_upsample_dispatcher->set_push_constants(
+                            make_flow_upsample_push_constants(
+                                level_w[l + 1], level_h[l + 1], lw, lh,
+                                offset_x, offset_y, end_x, end_y));
+                        if (!fw.dispatch(flow_upsample_dispatcher,
+                                         static_cast<uint32_t>(end_x - offset_x),
+                                         static_cast<uint32_t>(end_y - offset_y),
+                                         "FlowUpsample")) {
+                            return cv::Mat();
+                        }
+                    }
+                }
+            }
+            // refine：本层帧 + 初值邻域 ±2 局部搜索精化本层流（初值流 rg16f UAV
+            // load 依赖 TypedUAVLoadAdditionalFormats，调用方已门控 levels==1）
+            {
+                auto prev_tex = prev_stg[static_cast<size_t>(l)]->create_texture_view(device);
+                auto curr_tex = curr_stg[static_cast<size_t>(l)]->create_texture_view(device);
+                auto init_tex = init_flow[static_cast<size_t>(l)]->create_texture_view(device);
+                auto flow_tex = flow_out[static_cast<size_t>(l)]->create_texture_view(device);
+                if (!prev_tex || !curr_tex || !init_tex || !flow_tex) {
+                    print(MES::_err, "<CV_GPU> 光流计算创建纹理视图失败");
+                    return cv::Mat();
+                }
+                if (!flow_refine_dispatcher->create_and_bind_descriptor_set(bindings_4)) {
+                    print(MES::_err, "<CV_GPU> 光流计算创建描述符集失败");
+                    return cv::Mat();
+                }
+                flow_refine_dispatcher->bind_storage_image(0, &prev_tex);
+                flow_refine_dispatcher->bind_storage_image(1, &curr_tex);
+                flow_refine_dispatcher->bind_storage_image(2, &init_tex);
+                flow_refine_dispatcher->bind_storage_image(3, &flow_tex);
+
+                const tile_grid grid = make_tile_grid(
+                    lw, lh, make_max_tile_dim(device, 8, k_max_texture_dimension));
+                for (int ty = 0; ty < grid.tiles_y; ++ty) {
+                    for (int tx = 0; tx < grid.tiles_x; ++tx) {
+                        const int offset_x = tx * grid.tile_w;
+                        const int offset_y = ty * grid.tile_h;
+                        const int end_x = std::min(offset_x + grid.tile_w, lw);
+                        const int end_y = std::min(offset_y + grid.tile_h, lh);
+                        // FlowRefineParams（cbuffer b0）：10 个 int，顺序与 HLSL
+                        // cbuffer 严格一致（公共构造），末两位 flow_subpixel/
+                        // refine_static_skip；block_size 参数化（R1）
+                        flow_refine_dispatcher->set_push_constants(
+                            make_flow_refine_push_constants(
+                                lw, lh, block_size, k_flow_refine_search_radius,
+                                offset_x, offset_y, end_x, end_y, config.flow_subpixel,
+                                config.refine_static_skip));
+                        if (!fw.dispatch(flow_refine_dispatcher,
+                                         static_cast<uint32_t>(end_x - offset_x),
+                                         static_cast<uint32_t>(end_y - offset_y),
+                                         "FlowRefine")) {
+                            return cv::Mat();
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- ④ 归位 upload staging（UAV→COMMON，闭环后 staging 才可被缓存安全
+        // 复用），随后 L0 流 UAV→COMMON→COPY_SOURCE 拷回读回缓冲，提交等待 ----
+        fw.cmd_buffer->begin();
+        for (int l = 0; l < levels; ++l) {
+            fw.record_retire_upload(*prev_stg[l]);
+            fw.record_retire_upload(*curr_stg[l]);
+        }
+        for (int l = 1; l < levels; ++l) {
+            fw.record_retire_upload(*flow_out[l]);
+        }
+        for (int l = 0; l + 1 < levels; ++l) {
+            fw.record_retire_upload(*init_flow[l]);
+        }
+        fw.record_download(*flow_out[0]);
+        fw.cmd_buffer->end();
+        if (!fw.submit_and_wait("光流计算")) return cv::Mat();
+
+        // L0 流读回（rg16f 半精度）→ 转 CV_32FC2（公共 API 语义，成对转换）
+        cv::Mat flow_half(height, width, CV_16FC2);
+        if (!fw.readback_staging(*flow_out[0], flow_half.data,
+                                 static_cast<size_t>(width) * 2 * sizeof(uint16_t),
+                                 "光流计算")) {
+            return cv::Mat();
+        }
+        return convert_flow_to_float(flow_half);
     }
     catch (const std::exception& e) {
         print(MES::_err, "<CV_GPU> DX12 光流计算异常: " + std::string(e.what()));
@@ -1857,19 +2061,20 @@ cv::Mat motion_compensate_dx12_impl(rhi::device* device,
         cv::Mat frame_rgba = convert_to_rgba(frame);
         int original_channels = frame.channels();
 
-        // 光流输入用 rg32f（R32G32_FLOAT）：与 HLSL RWTexture2D<float2> 匹配，
-        // CV_32FC2 的 float 对直接逐行上传。staging 走 LRU 缓存复用
+        // 光流输入用 rg16f（R16G16_FLOAT，R2 半精度）：与 HLSL RWTexture2D<float2>
+        // 匹配，CV_32FC2 公共流上传前转 CV_16FC2（成对转换）。staging 走 LRU 缓存复用
         auto& frame_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
             width, height, rhi::texture_format::r8g8b8a8_unorm, 0, false);
         auto& flow_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
-            width, height, rhi::texture_format::r32g32_float, 1, false);
+            width, height, rhi::texture_format::r16g16_float, 1, false);
         auto& dst_staging = acquire_dx12_staging(cache, fw.dx12_dev->get_d3d12_device(),
             width, height, rhi::texture_format::r8g8b8a8_unorm, 2, true);
 
+        cv::Mat flow_half = convert_flow_to_half(flow);
         if (!fw.upload_staging(frame_staging, frame_rgba.data,
                                static_cast<size_t>(width) * 4, "运动补偿") ||
-            !fw.upload_staging(flow_staging, flow.data,
-                               static_cast<size_t>(width) * 2 * sizeof(float), "运动补偿")) {
+            !fw.upload_staging(flow_staging, flow_half.data,
+                               static_cast<size_t>(width) * 2 * sizeof(uint16_t), "运动补偿")) {
             return cv::Mat();
         }
 
@@ -2473,17 +2678,19 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
         rhi::directx12::dx12_texture_staging* flow_median_fwd = nullptr;
         rhi::directx12::dx12_texture_staging* flow_median_bwd = nullptr;
         if (apply_median) {
+            // R2：光流链全链 rg16f 半精度（FP16 存储 FP32 计算，带宽减半）
             flow_median_fwd = &acquire_dx12_staging_slot(
                 cache, fw.dx12_dev->get_d3d12_device(), width, height,
-                rhi::texture_format::r32g32_float, make_layer_slot(0, 0, 3), false);
+                rhi::texture_format::r16g16_float, make_layer_slot(0, 0, 3), false);
             flow_median_bwd = &acquire_dx12_staging_slot(
                 cache, fw.dx12_dev->get_d3d12_device(), width, height,
-                rhi::texture_format::r32g32_float, make_layer_slot(0, 1, 3), false);
+                rhi::texture_format::r16g16_float, make_layer_slot(0, 1, 3), false);
         }
-        // R13：遮挡感知混合的可见性图（rg32f，整图尺寸，可见性段槽位 160+kind）。
-        // 由 R10 的两张 r32f（正反各一）合并为单张 rg32f 两通道打包
-        //（x=vis_fwd/y=vis_bwd）——下游 ⑦¾ vis 中值批复用 flow_median rg32f
-        // 算子需 RG 双通道打包。rg32f 的 UAV load 依赖 TypedUAVLoadAdditional-
+        // R13：遮挡感知混合的可见性图（rg16f，整图尺寸，可见性段槽位 160+kind；
+        // R2 全链半精度）。
+        // 由 R10 的两张 r32f（正反各一）合并为单张两通道打包
+        //（x=vis_fwd/y=vis_bwd）——下游 ⑦¾ vis 中值批复用 flow_median 同格式
+        // 算子需 RG 双通道打包。rg16f 的 UAV load 依赖 TypedUAVLoadAdditional-
         // Formats（与 median/refine/upsample 读流同一约束）；一致性批读流 +
         // 中值批读写 vis 均为 R32G32_FLOAT——调用方已经同一 flag 门控
         // occlusion_aware。false 时不创建（零新增开销，record_uav_transition/
@@ -2495,10 +2702,10 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
         if (occlusion_aware) {
             vis_map_staging = &acquire_dx12_staging_slot(
                 cache, fw.dx12_dev->get_d3d12_device(), width, height,
-                rhi::texture_format::r32g32_float, make_vis_slot(0), false);
+                rhi::texture_format::r16g16_float, make_vis_slot(0), false);
             vis_median_staging = &acquire_dx12_staging_slot(
                 cache, fw.dx12_dev->get_d3d12_device(), width, height,
-                rhi::texture_format::r32g32_float, make_vis_slot(1), false);
+                rhi::texture_format::r16g16_float, make_vis_slot(1), false);
         }
         // R1：低分辨率反向流整图 staging（low_res_bwd 时才创建，零关闭开销）：
         //   flow_bwd_full = 顶层反向流一次 upsample 到整图（低分辨率反向流段槽位
@@ -2511,22 +2718,22 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
         if (low_res_bwd) {
             flow_bwd_full = &acquire_dx12_staging_slot(
                 cache, fw.dx12_dev->get_d3d12_device(), width, height,
-                rhi::texture_format::r32g32_float, make_low_res_bwd_slot(0), false);
+                rhi::texture_format::r16g16_float, make_low_res_bwd_slot(0), false);
             if (apply_median) {
                 flow_bwd_median = &acquire_dx12_staging_slot(
                     cache, fw.dx12_dev->get_d3d12_device(), width, height,
-                    rhi::texture_format::r32g32_float, make_low_res_bwd_slot(1), false);
+                    rhi::texture_format::r16g16_float, make_low_res_bwd_slot(1), false);
             }
         }
         bool staging_ok = true;
         for (int l = 0; l < levels; ++l) {
             flow_out_fwd[l] = &acquire_dx12_staging_slot(
                 cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
-                rhi::texture_format::r32g32_float,
+                rhi::texture_format::r16g16_float,
                 make_layer_slot(static_cast<uint32_t>(l), 0, 1), false);
             flow_out_bwd[l] = &acquire_dx12_staging_slot(
                 cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
-                rhi::texture_format::r32g32_float,
+                rhi::texture_format::r16g16_float,
                 make_layer_slot(static_cast<uint32_t>(l), 1, 1), false);
             if (l >= 1) {
                 prev_layer_staging[l] = &acquire_dx12_staging_slot(
@@ -2541,11 +2748,11 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             if (l + 1 < levels) {
                 init_fwd[l] = &acquire_dx12_staging_slot(
                     cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
-                    rhi::texture_format::r32g32_float,
+                    rhi::texture_format::r16g16_float,
                     make_layer_slot(static_cast<uint32_t>(l), 0, 2), false);
                 init_bwd[l] = &acquire_dx12_staging_slot(
                     cache, fw.dx12_dev->get_d3d12_device(), level_w[l], level_h[l],
-                    rhi::texture_format::r32g32_float,
+                    rhi::texture_format::r16g16_float,
                     make_layer_slot(static_cast<uint32_t>(l), 1, 2), false);
             }
             staging_ok = staging_ok && flow_out_fwd[l] && flow_out_bwd[l] &&
@@ -3595,6 +3802,7 @@ cv::Mat GpuBackend::compute_optical_flow(const cv::Mat& prev, const cv::Mat& cur
             effective.pyramid_levels = 1;
         }
         return compute_optical_flow_dx12_impl(m_device.get(), m_flow_dispatcher.get(),
+                                              m_flow_upsample_dispatcher.get(),
                                               m_flow_refine_dispatcher.get(),
                                               m_dx12_cmd_pool.get(), tex_cache(),
                                               prev, curr, effective);

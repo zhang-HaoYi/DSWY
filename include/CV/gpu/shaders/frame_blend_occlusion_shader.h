@@ -20,9 +20,9 @@
 //   就是 coord 处的流，光流可靠度同样定义在 coord 处像素上——间接采样在
 //   运动边缘处与实际所用流错位 1~2px，门控与内容错配致碎片化（R10 修复轮
 //   修复；原双线性采样 helper 已删）
-// - 输入 vis_map 为单张 rg32f（R13：原两张 r32f 合并，x=vis_fwd/y=vis_bwd；
-//   rg32f 的 UAV load 依赖 TypedUAVLoadAdditionalFormats，调用方与一致性/
-//   vis 中值批用同一 flag 门控）
+// - 输入 vis_map 为单张 rg16f（R13：原两张 r32f 合并，x=vis_fwd/y=vis_bwd；
+//   R2 光流链全链半精度；rg16f 的 UAV load 依赖 TypedUAVLoadAdditionalFormats，
+//   调用方与一致性/vis 中值批用同一 flag 门控）
 // - 纯逐像素操作，无邻域采样，各图坐标一一对应（同 R9 frame_blend）
 // - tile 窗口切分：仅处理 [tile_offset, tile_end) 窗口内的输出像素，
 //   dispatch 维度为 tile 宽高；tile 窗口覆盖整图时与整图单次 dispatch
@@ -31,7 +31,7 @@
 // binding 布局（image2D）：
 //   GLSL: [0] = frame1    （rgba8，前向补偿帧 warp(prev,flow_fwd,t)，readonly）
 //         [1] = frame2    （rgba8，反向补偿帧 warp(curr,flow_bwd,1-t)，readonly）
-//         [2] = vis_map   （rg32f，可见性图 x=vis_fwd/y=vis_bwd，readonly；
+//         [2] = vis_map   （rg16f，可见性图 x=vis_fwd/y=vis_bwd，readonly；
 //                           R13 起为 ⑦¾ 中值滤波后的输出）
 //         [3] = output_frame（rgba8，writeonly）
 //   HLSL: u0 = frame1, u1 = frame2, u2 = vis_map, u3 = output_frame
@@ -62,7 +62,8 @@
 namespace CV::gpu::shaders {
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Frame Blend Occlusion（GLSL 430，R10 遮挡感知帧混合，R13 vis 合单张 rg32f）
+// Frame Blend Occlusion（GLSL 430，R10 遮挡感知帧混合，R13 vis 合单张
+// rg16f（R2 半精度））
 // binding: [0]=frame1, [1]=frame2, [2]=vis_map（x=vis_fwd/y=vis_bwd）,
 //          [3]=output_frame
 // push_constants: [1_0]=width, [1_1]=height, [1_2]=tile_offset_x,
@@ -75,7 +76,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(rgba8, binding = 0) uniform readonly image2D frame1;
 layout(rgba8, binding = 1) uniform readonly image2D frame2;
-layout(rg32f, binding = 2) uniform readonly image2D vis_map;
+layout(rg16f, binding = 2) uniform readonly image2D vis_map;
 layout(rgba8, binding = 3) uniform writeonly image2D output_frame;
 
 uniform int push_constant_1_0;  // width

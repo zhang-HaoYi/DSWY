@@ -11,8 +11,9 @@
 // - 反向分支完全对称：f' = flow_bwd[p]，对 flow_fwd 在 p + f' 双线性采样，
 //   误差同式计算 vis 写 vis_map[p].y（单 pass 一次 dispatch 同时产出正反
 //   两通道可见性，3 个绑定各司其职，无批内写读依赖）
-// - 输出单张 rg32f（R13：原两张 r32f 合并，x=vis_fwd/y=vis_bwd——下游
-//   ⑦¾ vis 中值批复用 rg32f 算子 flow_median，需 RG 双通道打包；rg32f 的
+// - 输出单张 rg16f（R13：原两张 r32f 合并，x=vis_fwd/y=vis_bwd——下游
+//   ⑦¾ vis 中值批复用同格式算子 flow_median，需 RG 双通道打包；R2 光流链
+//   全链半精度 rg32f→rg16f，FP16 存储、FP32 计算；rg16f 的
 //   UAV load 依赖 TypedUAVLoadAdditionalFormats，调用方以同一 flag 门控
 //   occlusion_aware）
 // - 动机（R10）：blend 固定权重无视遮挡，运动边缘处前后向两张补偿图内容
@@ -23,24 +24,24 @@
 //   权重随误差平滑过渡
 // - 采样 clamp 到整图边界 [0, width-1] × [0, height-1]（与光流/中值着色器
 //   clamp 逻辑一致——注意是整图边界不是 tile 边界）
-// - 输出 r32_float（DX12 保证可 typed UAV load 的格式，读写两侧均无条件
-//   合法；禁用 rg8/rg32f 等非保证格式）
-// - 读 rg32f 依赖 DX12 可选特性 TypedUAVLoadAdditionalFormats（调用方已用
+// - 输出 rg16f（R2 全链半精度；DX12 非保证 typed UAV load 格式，依赖可选
+//   特性 TypedUAVLoadAdditionalFormats，调用方与流读取同一 flag 门控）
+// - 读流依赖 DX12 可选特性 TypedUAVLoadAdditionalFormats（调用方已用
 //   同一 flag 门控，着色器内不管）
 // - tile 窗口切分：仅处理 [tile_offset, tile_end) 窗口内的输出像素，
 //   dispatch 维度为 tile 宽高；tile 窗口覆盖整图时与整图单次 dispatch
 //   完全等价
 //
 // binding 布局（image2D）：
-//   GLSL: [0] = flow_fwd    （rg32f，正向光流，可读不写）
-//         [1] = flow_bwd    （rg32f，反向光流，可读不写）
-//         [2] = vis_map     （rg32f，可见性图 x=vis_fwd/y=vis_bwd，writeonly；
+//   GLSL: [0] = flow_fwd    （rg16f，正向光流，可读不写）
+//         [1] = flow_bwd    （rg16f，反向光流，可读不写）
+//         [2] = vis_map     （rg16f，可见性图 x=vis_fwd/y=vis_bwd，writeonly；
 //                             R13 由两张 r32f 合并为单张——下游 vis 中值批复用
-//                             rg32f 算子 flow_median 需 RG 双通道打包）
+//                             同格式算子 flow_median 需 RG 双通道打包）
 //   HLSL: u0 = flow_fwd, u1 = flow_bwd, u2 = vis_map
-//   （DX12 侧 flow_fwd/flow_bwd 读与 vis_map 读写均为 R32G32_FLOAT UAV，
+//   （DX12 侧 flow_fwd/flow_bwd 读与 vis_map 读写均为 R16G16_FLOAT UAV，
 //   依赖可选特性 TypedUAVLoadAdditionalFormats，与 median/refine/upsample
-//   读 rg32f 同一约束）
+//   读流同一约束）
 //
 // push_constant / cbuffer 约束：
 //   GLSL: uniform 必须命名为 push_constant_1_N，N 与 HLSL cbuffer 字段顺序
@@ -62,7 +63,8 @@
 namespace CV::gpu::shaders {
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Flow Consistency（GLSL 430，R10 前后向流一致性可见性图，R13 输出合单张 rg32f）
+// Flow Consistency（GLSL 430，R10 前后向流一致性可见性图，R13 输出合单张
+// rg16f（R2 半精度））
 // binding: [0]=flow_fwd, [1]=flow_bwd, [2]=vis_map（x=vis_fwd/y=vis_bwd）
 // push_constants: [1_0]=width, [1_1]=height, [1_2]=tile_offset_x,
 //   [1_3]=tile_offset_y, [1_4]=tile_end_x, [1_5]=tile_end_y
@@ -72,9 +74,9 @@ inline const char* k_flow_consistency_glsl = R"(
 #version 430
 layout(local_size_x = 16, local_size_y = 16) in;
 
-layout(rg32f, binding = 0) uniform readonly image2D flow_fwd;
-layout(rg32f, binding = 1) uniform readonly image2D flow_bwd;
-layout(rg32f, binding = 2) uniform writeonly image2D vis_map;
+layout(rg16f, binding = 0) uniform readonly image2D flow_fwd;
+layout(rg16f, binding = 1) uniform readonly image2D flow_bwd;
+layout(rg16f, binding = 2) uniform writeonly image2D vis_map;
 
 uniform int push_constant_1_0;  // width
 uniform int push_constant_1_1;  // height

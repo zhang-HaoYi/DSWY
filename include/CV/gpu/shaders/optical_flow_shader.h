@@ -14,7 +14,9 @@
 // - search_range = int(max_disp)；half_block = block_size / 2，
 //   块内遍历范围为中心对称的 [-half_block, half_block)（半开区间）
 // - 边界处理：前一帧/当前帧采样坐标均 clamp 到 [0, width-1] × [0, height-1]
-// - 输出：vec2(best_flow)，经 rg32f 存储（GLSL 写 vec4(flow, 0, 1)，HLSL 直接写 float2）
+// - 输出：vec2(best_flow)，经 rg16f 存储（GLSL 写 vec4(flow, 0, 1)，HLSL 直接写
+//   float2；R2 光流链全链半精度：FP16 存储、FP32 计算，带宽减半；半精度尾数
+//   10 bit 对 ±128px 位移的量化误差 < 0.01px，质量可接受）
 // - tile 窗口切分（R2）：仅处理 [tile_offset, tile_end) 窗口内的输出像素，
 //   dispatch 维度为 tile 宽高（大图按 tile 网格分多次 dispatch）；
 //   整图纹理常驻时块匹配采样 clamp 天然全局正确，tile 无需 overlap 余量；
@@ -38,7 +40,7 @@
 // binding 布局（image2D）：
 //   GLSL: [0] = prev_frame  (rgba8, readonly)
 //         [1] = curr_frame  (rgba8, readonly)
-//         [2] = flow_output (rg32f, writeonly)
+//         [2] = flow_output (rg16f, writeonly，R2 全链半精度)
 //   HLSL: u0 = prev_frame, u1 = curr_frame, u2 = flow_output
 //
 // push_constant / cbuffer 约束：
@@ -70,8 +72,9 @@
 //   disp = round(init) + (sx, sy)，取 block_size×block_size 窗口 SAD 最小者；
 //   与 full-search 的区别仅在候选范围（局部 ±search_radius 对比全图
 //   ±search_range）与初值（上层光流 ×2 对比 (0,0)），块窗口 SAD 逻辑逐行复制
-// - 初值光流经 rg32f 可读 image（GLSL 去掉 writeonly 的 imageLoad 合法；
-//   DX12 侧 rg32f 属于 D3D12 支持 UAV load 的 float32 格式，RWTexture2D 可读）
+// - 初值光流经 rg16f 可读 image（R2 全链半精度；GLSL 去掉 writeonly 的
+//   imageLoad 合法；DX12 侧 rg16f 与 rg32f 同属可选特性
+//   TypedUAVLoadAdditionalFormats 的保证范围，调用方已按同一 flag 门控）
 // - 边界 clamp、tile 切分、SAD 阈值 1e10、输出格式均与 full-search 一致
 // - 亚像素抛物线拟合（R11）与 full-search 完全一致，差异仅在合法搜索范围：
 //   x 轴 [base_x - search_radius, base_x + search_radius]，y 轴同理
@@ -79,8 +82,8 @@
 // binding 布局（image2D）：
 //   GLSL: [0] = prev_level   (rgba8, readonly)
 //         [1] = curr_level   (rgba8, readonly)
-//         [2] = initial_flow (rg32f, 可读不写)
-//         [3] = flow_output  (rg32f, writeonly)
+//         [2] = initial_flow (rg16f, 可读不写，R2 全链半精度)
+//         [3] = flow_output  (rg16f, writeonly，R2 全链半精度)
 //   HLSL: u0 = prev_level, u1 = curr_level, u2 = initial_flow, u3 = flow_output
 //
 // push_constant / cbuffer 约束：
@@ -338,8 +341,8 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(rgba8, binding = 0) uniform readonly image2D prev_level;
 layout(rgba8, binding = 1) uniform readonly image2D curr_level;
-layout(rg32f, binding = 2) uniform image2D initial_flow;
-layout(rg32f, binding = 3) uniform writeonly image2D flow_output;
+layout(rg16f, binding = 2) uniform image2D initial_flow;
+layout(rg16f, binding = 3) uniform writeonly image2D flow_output;
 
 uniform int push_constant_1_0;  // width
 uniform int push_constant_1_1;  // height

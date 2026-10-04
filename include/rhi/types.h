@@ -180,6 +180,7 @@ namespace rhi {
         r16g16_unorm,
         r16g16b16a16_unorm,
         r16g16b16a16_float,
+        r16g16_float,
         r32_float,
         r32g32_float,
         r32g32b32_float,

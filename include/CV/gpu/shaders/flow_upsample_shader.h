@@ -10,16 +10,17 @@
 //   result = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y)
 //   4 邻域坐标均 clamp 到 [0, src_width-1] × [0, src_height-1]
 // - 值 ×2：上层位移对应本层分辨率翻倍（与 CPU 路径 initial_flow *= 2.0 一致）
-// - src 为 rg32f 可读 image（UAV load）：DX12 下 R32G32_FLOAT 的 UAV load 依赖
-//   可选特性 TypedUAVLoadAdditionalFormats，与 refine 层读 initial_flow 同一
-//   约束（不支持时入口强制 levels==1，本着色器不会被调度）
+// - src 为 rg16f 可读 image（R2 光流链全链半精度：FP16 存储、FP32 计算，
+//   带宽减半；UAV load）：DX12 下 R16G16_FLOAT 与 R32G32_FLOAT 同属可选特性
+//   TypedUAVLoadAdditionalFormats 的保证范围，调用方已按同一 flag 门控
+//   （不支持时入口强制 levels==1，本着色器不会被调度）
 // - tile 窗口切分：仅处理 [tile_offset, tile_end) 窗口内的输出像素，
 //   dispatch 维度为 tile 宽高；整图纹理常驻时上采样 clamp 天然全局正确，
 //   tile 窗口覆盖整图时与整图单次 dispatch 完全等价
 //
 // binding 布局（image2D）：
-//   GLSL: [0] = src_flow（rg32f，上层光流，可读不写）
-//         [1] = dst_flow（rg32f，本层初值流，writeonly）
+//   GLSL: [0] = src_flow（rg16f，上层光流，可读不写）
+//         [1] = dst_flow（rg16f，本层初值流，writeonly）
 //   HLSL: u0 = src_flow, u1 = dst_flow
 //
 // push_constant / cbuffer 约束：
@@ -69,8 +70,8 @@ inline const char* k_flow_upsample_glsl = R"(
 #version 430
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(rg32f, binding = 0) uniform image2D src_flow;
-layout(rg32f, binding = 1) uniform writeonly image2D dst_flow;
+layout(rg16f, binding = 0) uniform image2D src_flow;
+layout(rg16f, binding = 1) uniform writeonly image2D dst_flow;
 
 uniform int push_constant_1_0;  // src_width
 uniform int push_constant_1_1;  // src_height
@@ -171,8 +172,8 @@ inline const char* k_flow_upsample_scale_glsl = R"(
 #version 430
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(rg32f, binding = 0) uniform image2D src_flow;
-layout(rg32f, binding = 1) uniform writeonly image2D dst_flow;
+layout(rg16f, binding = 0) uniform image2D src_flow;
+layout(rg16f, binding = 1) uniform writeonly image2D dst_flow;
 
 uniform int push_constant_1_0;  // src_width
 uniform int push_constant_1_1;  // src_height
