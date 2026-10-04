@@ -11,6 +11,9 @@
 #include <string>
 #include <memory>
 #include <cmath>
+#include <fstream>
+#include <sstream>
+#include <functional>
 
 using namespace AI::neural_network;
 
@@ -97,6 +100,94 @@ DEBUG_TEST_F(checkpoint_fixture, onnx_roundtrip) {
                            const std::string& p) {
         return CheckpointIO::save_onnx(ops, p);
     });
+}
+
+// ── R2：检查点携带训练元数据 {epoch, avg_loss} ──
+
+// 读取整个文件为字符串（供 metadata 内容断言）
+std::string read_file_str(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+// 从 MYONNX 文本提取首行魔数之后的 json 体并解析
+nlohmann::json parse_mylonnx_body(const std::string& text) {
+    auto nl = text.find('\n');
+    return nl == std::string::npos
+        ? nlohmann::json() : nlohmann::json::parse(text.substr(nl + 1));
+}
+
+// 元数据断言公共逻辑：epoch/avg_loss 字段值正确
+void expect_metadata_fields(const nlohmann::json& doc) {
+    DEBUG_EXPECT_TRUE(doc.contains("metadata"));
+    DEBUG_EXPECT_TRUE(doc["metadata"]["epoch"] == 7);
+    DEBUG_EXPECT_TRUE(std::fabs(doc["metadata"]["avg_loss"].get<float>() - 0.25f) < 1e-6f);
+}
+
+// 带 metadata 保存 → 内容断言 + load_into 权重回读不回归 + 旧格式（无 metadata）仍可 load
+void run_metadata_roundtrip(
+    const std::string& path,
+    const std::function<mylib::result<void>(
+        const std::vector<std::shared_ptr<OperatorBase>>&,
+        const std::string&, const CheckpointMetadata*)>& saver) {
+    auto src = make_dense_ops();
+    fill_distinct_weights(src);
+    const CheckpointMetadata meta{7, 0.25f};
+
+    auto saved = saver(src, path, &meta);
+    DEBUG_EXPECT_TRUE(saved.ok());
+
+    // 权重回读：带 metadata 的文件 load_into 不回归
+    auto dst = make_dense_ops();
+    DEBUG_EXPECT_TRUE(CheckpointIO::load_into(path, dst).ok());
+    DEBUG_EXPECT_TRUE(weights_equal(src, dst));
+
+    // 旧格式（缺省不传 metadata）：不写 metadata 键，仍能 load
+    const std::string legacy_path = path + ".legacy";
+    DEBUG_EXPECT_TRUE(saver(src, legacy_path, nullptr).ok());
+    auto dst2 = make_dense_ops();
+    DEBUG_EXPECT_TRUE(CheckpointIO::load_into(legacy_path, dst2).ok());
+    DEBUG_EXPECT_TRUE(weights_equal(src, dst2));
+}
+
+DEBUG_TEST_F(checkpoint_fixture, json_metadata_save_and_load) {
+    const std::string path = "tmp_ckpt_meta.json";
+    const CheckpointMetadata meta{7, 0.25f};
+    auto src = make_dense_ops();
+    fill_distinct_weights(src);
+
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_json(src, path, &meta).ok());
+    // 直接解析断言 metadata 节点字段值
+    expect_metadata_fields(nlohmann::json::parse(read_file_str(path)));
+    run_metadata_roundtrip(path, &CheckpointIO::save_json);
+}
+
+DEBUG_TEST_F(checkpoint_fixture, yaml_metadata_save_and_load) {
+    const std::string path = "tmp_ckpt_meta.yaml";
+    const CheckpointMetadata meta{7, 0.25f};
+    auto src = make_dense_ops();
+    fill_distinct_weights(src);
+
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_yaml(src, path, &meta).ok());
+    // 扁平 YAML 文本断言：metadata 键存在且值正确
+    const std::string text = read_file_str(path);
+    DEBUG_EXPECT_TRUE(text.find("metadata_epoch: 7") != std::string::npos);
+    DEBUG_EXPECT_TRUE(text.find("metadata_avg_loss: 0.25") != std::string::npos);
+    run_metadata_roundtrip(path, &CheckpointIO::save_yaml);
+}
+
+DEBUG_TEST_F(checkpoint_fixture, onnx_metadata_save_and_load) {
+    const std::string path = "tmp_ckpt_meta.onnx";
+    const CheckpointMetadata meta{7, 0.25f};
+    auto src = make_dense_ops();
+    fill_distinct_weights(src);
+
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path, &meta).ok());
+    // 内嵌 json 体断言 metadata 节点字段值
+    expect_metadata_fields(parse_mylonnx_body(read_file_str(path)));
+    run_metadata_roundtrip(path, &CheckpointIO::save_onnx);
 }
 
 int main(int argc, char** argv) {

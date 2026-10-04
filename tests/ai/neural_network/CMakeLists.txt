@@ -320,6 +320,10 @@ mylib_add_executable(
     SOURCES test_checkpoint.cpp
     DEPENDS ai_neural_network debug_test
 )
+# 补接线：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号（同 test_operators/test_trainer）
+target_link_libraries(test_checkpoint PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
 add_test(NAME test_checkpoint COMMAND test_checkpoint)
 
 # ------------------------------------------------------------------------------

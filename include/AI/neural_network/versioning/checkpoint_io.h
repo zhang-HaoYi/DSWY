@@ -24,29 +24,45 @@
 
 namespace AI::neural_network {
 
+// 检查点训练元数据：保存时随权重一同落盘（本阶段仅写不读）
+struct CheckpointMetadata {
+    int epoch = 0;          // 保存时的轮次编号（1 基）
+    float avg_loss = 0.0f;  // 该轮平均损失
+};
+
 // 检查点读写器（静态接口）
 class CheckpointIO {
 public:
     // ── 三格式导出：把一批算子的参数权重写为结构化数据 ──
     // save_json：写 nlohmann::json 文本
+    // metadata 非空时在根节点附加 "metadata" 节点；缺省 nullptr 时输出与旧版本一致
     static mylib::result<void> save_json(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
-        const std::string& path);
+        const std::string& path,
+        const CheckpointMetadata* metadata = nullptr);
 
     // save_yaml：写 YAML 文本（自研对称格式，见实现注释）
     static mylib::result<void> save_yaml(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
-        const std::string& path);
+        const std::string& path,
+        const CheckpointMetadata* metadata = nullptr);
 
     // save_onnx：写 "MYONNX" 魔数 + 版本的轻量自包含协议（本轮简化 ONNX）
     static mylib::result<void> save_onnx(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
-        const std::string& path);
+        const std::string& path,
+        const CheckpointMetadata* metadata = nullptr);
 
     // ── 通用保存：按扩展名路由到上述三格式之一 ──
     static mylib::result<void> save(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
         const std::string& path);
+
+    // ── 通用保存（携带训练元数据）：按扩展名路由，metadata 写入根节点 ──
+    static mylib::result<void> save(
+        const std::vector<std::shared_ptr<OperatorBase>>& ops,
+        const std::string& path,
+        const CheckpointMetadata& metadata);
 
     // ── 回读：按扩展名/魔数路由，回填各算子的 weight 参数 ──
     // 注意：ops 内的算子须已按相同结构与顺序创建（setup 过）
@@ -59,9 +75,11 @@ private:
     static constexpr int kVersion = 1;                // 检查点版本
 
     // 构建标准 json 结构（operators -> {name, type, params:[{shape,data}]}）
+    // metadata 非空时在根节点写入 "metadata" 节点；缺省 nullptr 时不写该键（输出不变）
     static void build_json(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
-        nlohmann::json& doc);
+        nlohmann::json& doc,
+        const CheckpointMetadata* metadata = nullptr);
 
     // 把 json 结构回填到算子参数（数量/大小校验）
     static mylib::result<void> apply_json(

@@ -34,7 +34,7 @@ public:
     // 从参数 map 读取：
     // - 权重: box_weight, cls_weight, dfl_weight
     // - detect head 元数据: num_classes, reg_max, scale_sizes (vector of {H,W})
-    // - R1 解耦键: pos_cls_denom（正锚 cls 固定分母，0=不设=现行为；白名单累积）
+    // - R1 解耦键: pos_cls_denom（正锚 cls 固定分母，0=不设=缺省÷num_pos 不随 neg 开关；白名单累积）
     mylib::result<void> setup(const std::map<std::string, std::any>& params) override;
 
     // 计算联合损失
@@ -97,8 +97,8 @@ public:
     int cls_monitor_interval() const { return cls_monitor_interval_; }
     // 负样本 cls BCE 开关读回（cls_loss_on_negatives，默认 true）
     bool cls_loss_on_negatives() const { return cls_loss_on_negatives_; }
-    // R1 正锚 cls 固定分母读回（pos_cls_denom；0=不设默认=跟随 neg 开关现行为；
-    // >0=正锚 cls 梯度与正值分项的固定分母。白名单键累积语义）
+    // R1 正锚 cls 固定分母读回（pos_cls_denom；0=不设默认=缺省÷num_pos，不随 neg 开关
+    //（2026-10-04 用户决策）；>0=正锚 cls 梯度与正值分项的固定分母。白名单键累积语义）
     float pos_cls_denom() const { return pos_cls_denom_; }
 
 private:
@@ -126,11 +126,12 @@ private:
     //      随之在 ÷na≈8400 与 ÷num_pos≈13 间切换，等价于 646× 正锚梯度增益）。
     // 两变量绑在同一键上导致归因混杂（T9 三臂消融：关负项臂 conf 冲高无法区分是
     // 「负项移除」还是「正锚梯度恢复」）。本键把正锚分母单独拆出：
-    //   0（默认）→ 现行为位级不变：neg 开→正锚÷na，neg 关→正锚÷num_pos；
+    //   0（默认）→ 正锚÷max(num_pos,1)，不随 neg 开关（2026-10-04 用户决策：neg 关时
+    //              与旧值同（原 neg 关→÷num_pos），neg 开时从 ÷na 改为 ÷num_pos）；
     //   >0       → 正锚 cls 解析梯度与正值分项固定分母（如 13）；
     //   <0       → 非法拒收保 0（setup 读回处）。
-    // 负锚分母（cls_denom=na）与 neg 项开关语义不动；loss 报告值在键设置时改为
-    // pos÷pos_cls_denom + neg÷cls_denom 分项归一化（与梯度同口径，R6 值/梯度同步约定）。
+    // 负锚分母（cls_denom=na）与 neg 项开关语义不动；loss 报告值恒为分项归一化：
+    // pos÷pos_cls_denom（缺省=num_pos）+ neg÷cls_denom（与梯度同口径，R6 值/梯度同步约定）。
     float pos_cls_denom_ = 0.0f;
 
     // ─── 逐锚 cls 统计监控（cls_monitor_interval，白名单键，默认 0=完全关闭）───

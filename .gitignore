@@ -55,6 +55,7 @@ test_output.txt
 
 # Test runtime temp artifacts (checkpoint/dataset produced by tests)
 tmp_ckpt.*
+tmp_ckpt_meta.*
 tmp_test_dataset.*
 tmp_trainer_ckpt.*
 tmp_inference_ckpt.*

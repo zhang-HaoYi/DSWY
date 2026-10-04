@@ -927,8 +927,15 @@ DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_w1_bitwise_unchanged) {
               << " grad43=0x" << bits(gv[43])
               << " grad43680=0x" << bits(gv[43680])
               << " gradLast=0x" << bits(gv[total_len - 1]) << std::endl;
-    // 逐位断言（hex 基线 = R6 改动前旧库实测：falloff=1 关闭加权 ⇒ 应逐位相同）
-    DEBUG_EXPECT_EQ(bits(c.value()), std::string("41BC0595"));
+    // 逐位断言：
+    //   梯度采样点（gv[0]/gv[43]/gv[43680]/gv[末]）= 负锚位级不变保护目标（R6 w=1
+    //   加权关闭），hex 基线取自 R6 改动前旧库实测，本轮 R3 改动后仍逐位相同。
+    //   总 loss 值（c.value()）：旧值 41BC0595 = 2026-10-04 前缺省（正/负全 ÷na）；
+    //   新值 41BE7475 = 2026-10-04 用户决策（缺省正锚 ÷num_pos、负锚仍 ÷na）后的
+    //   位模式——差异确由正锚分母 na→num_pos 引起（本场景单 GT→num_pos=1），非回归。
+    //   用例名沿用 r6_neg_w1_bitwise_unchanged（保护目标=负锚位级不变，由梯度采样
+    //   断言继续承担；总 loss 值不再跨 R3 决策不变，故仅更新此处基线）。
+    DEBUG_EXPECT_EQ(bits(c.value()), std::string("41BE7475"));
     DEBUG_EXPECT_EQ(bits(gv[0]), std::string("3B430C31"));
     DEBUG_EXPECT_EQ(bits(gv[43]), std::string("3B471CCE"));
     DEBUG_EXPECT_EQ(bits(gv[43680]), std::string("0"));

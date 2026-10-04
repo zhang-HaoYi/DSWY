@@ -1670,7 +1670,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
         auto epoch_end = std::chrono::steady_clock::now();
         float epoch_sec = std::chrono::duration<float>(epoch_end - epoch_start).count();
-        // epoch 汇总已在 batch 循环的 log_every 中输出，此处不再重复
+        // 每 epoch 结尾固定输出一行汇总（_inf，不落盘）；batch 行仍受 log_every 门控
+        print(MES::_inf, "Epoch {}/{} 汇总 | avg_loss= {:.6f} | lr= {:.6f} | {:.1f}s",
+              epoch, cfg.epochs, avg_loss, optimizer.learning_rate(), epoch_sec);
         // ── F3 观测：每 100 epoch 额外打一条 _log 同内容副本（negHi/negMax 落盘）──
         // 原 Epoch 行是 _inf 且受 log_every 门控，用户训练日志只留 LOG 级 → 观测盲；
         // 最小侵入：不改原行，每 100 epoch 在汇总处额外 _log 一条（与 log_every 无关）。
@@ -1685,7 +1687,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             && !cfg.checkpoint_dir.empty()) {
             std::string path = cfg.checkpoint_dir + "/epoch_" +
                                std::to_string(epoch + 1) + ".json";
-            auto saved = CheckpointIO::save(operators, path);
+            auto saved = CheckpointIO::save(operators, path,
+                                            CheckpointMetadata{epoch + 1, avg_loss});
             if (!saved.ok()) {
                 result.message = "DAGTrainer::run: 检查点保存失败（" + saved.message() + "）";
                 return mylib::result<TrainResult>::success(std::move(result));

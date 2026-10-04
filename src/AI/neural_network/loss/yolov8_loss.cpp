@@ -138,8 +138,9 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
     }
     // 正锚 cls 梯度固定分母（pos_cls_denom，从白名单累积结果读回：build 期 JSON loss.params
     // 与 run 期覆盖注入都生效，缺键保留旧值——与其余白名单键同款累积语义）。
-    // 0=不设（默认）：正锚分母跟随 cls_loss_on_negatives 现行为位级不变（neg 开→÷na，
-    // neg 关→÷num_pos）；>0=正锚 cls 解析梯度固定分母；<0 非法拒收保 0。
+    // 0=不设（默认）：正锚分母固定 ÷max(num_pos,1)，不再跟随 cls_loss_on_negatives
+    //（2026-10-04 用户决策：neg 关时与旧值同（原 neg 关→÷num_pos），neg 开时正锚从
+    // ÷na 改为 ÷num_pos）；>0=正锚 cls 解析梯度/正值分项固定分母；<0 非法拒收保 0。
     // 拆分动机（R1 双变量解耦）：cls_loss_on_negatives 一个开关同时携带「负项开关」与
     //「正锚梯度分母 na/num_pos」两层语义（d_cls=(p−t)/cls_denom，denom=neg?na:num_pos），
     // 关负项时正锚梯度被 ÷na≈8400 稀释 646 倍（neg 关→÷num_pos 才恢复），归因混杂
@@ -715,8 +716,8 @@ float Yolov8Loss::compute_loss_impl(
     float mon_pos_bce = 0.0f, mon_neg_bce = 0.0f;      // 总 pos / neg cls loss（÷denom 前原始和）
 
     float box_loss = 0.0f, cls_loss = 0.0f, dfl_loss = 0.0f;
-    // R1 pos_cls_denom 拆分用：pos/neg cls 分项和（与 cls_loss 同序累加，仅在
-    // pos_cls_denom>0 时参与归一化；未设时 cls_loss 旧路径原样保留 → 位级不变）
+    // R1 pos_cls_denom 拆分用：pos/neg cls 分项和（与 cls_loss 同条件同值同序累加，
+    // pos+neg 数学上 = cls_loss；2026-10-04 起缺省也消费：pos÷max(num_pos,1)+neg÷na）
     float pos_cls_loss = 0.0f, neg_cls_loss = 0.0f;
 
     for (size_t ai = 0; ai < na; ++ai) {
@@ -757,7 +758,7 @@ float Yolov8Loss::compute_loss_impl(
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 const float bce_v = -(t*std::log(p)+(1-t)*std::log(1-p));
                 cls_loss += bce_v;
-                pos_cls_loss += bce_v;   // R1 拆分项（未设 pos_cls_denom 时不消费）
+                pos_cls_loss += bce_v;   // R1 拆分项（缺省也参与 pos/neg 分项归一化，见归一化处注释）
                 if (cls_mon_print) {
                     mon_anchor_bce += bce_v;
                     if (c == cls_t) mon_anchor_conf = p;   // 目标类 pred conf（检测实际消费的 conf）
@@ -813,7 +814,7 @@ float Yolov8Loss::compute_loss_impl(
                     p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                     const float nbce_v = w_neg * (-std::log(1-p));
                     cls_loss += nbce_v;
-                    neg_cls_loss += nbce_v;   // R1 拆分项（未设 pos_cls_denom 时不消费）
+                    neg_cls_loss += nbce_v;   // R1 拆分项（缺省也参与 pos/neg 分项归一化，见归一化处注释）
                     if (p > last_neg_max_p_) last_neg_max_p_ = p;
                     if (p >= 0.5f) ++last_num_neg_high_;
                 }
@@ -857,10 +858,11 @@ float Yolov8Loss::compute_loss_impl(
     const float cls_denom_m = static_cast<float>(cls_loss_on_negatives_ ? na
                                                                        : std::max(num_pos, 1));
     // R1 拆分：pos_cls_denom 显式设置时正值 = pos÷固定分母 + neg÷cls_denom_m（与解析梯度
-    // 同口径；neg 分母/开关语义不动）；缺省 0 走旧式单分母 → 逐位不变。
+    // 同口径）；缺省 0 时 = pos÷max(num_pos,1) + neg÷cls_denom_m（2026-10-04 用户决策：
+    // 缺省正锚分母固定 num_pos 不再跟随 neg 开关；负锚仍 ÷cls_denom_m=na，分母语义不动）。
     float cl = (pos_cls_denom_ > 0.0f)
                    ? (pos_cls_loss / pos_cls_denom_ + neg_cls_loss / cls_denom_m)
-                   : (cls_loss / cls_denom_m);
+                   : (pos_cls_loss / std::max(num_pos, 1) + neg_cls_loss / cls_denom_m);
     float dl = (num_pos>0)?dfl_loss/wsum:0.0f;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
 
@@ -1085,9 +1087,12 @@ float Yolov8Loss::compute_loss_impl_with_grad(
         static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
     // ── R1 双变量解耦：正锚 cls 梯度独立分母 ──
     // pos_cls_denom>0（白名单键显式设置）时正锚 d_cls 用固定分母；缺省 0 时取值 =
-    // cls_denom —— 与解耦前完全同值，逐位不变。负锚 d_cls 与 loss 报告值仍用 cls_denom
-    //（负锚分母逻辑、neg 项开关语义、报告口径均不动）。
-    const float pos_cls_denom = (pos_cls_denom_ > 0.0f) ? pos_cls_denom_ : cls_denom;
+    // max(num_pos,1)（2026-10-04 用户决策：缺省不再跟随 cls_loss_on_negatives——neg 关
+    // 时与旧值同（cls_denom 本就=max(num_pos,1)）位级不变；neg 开时正锚从 ÷na 改为
+    // ÷num_pos，此即本次决策目标）。负锚 d_cls 与 loss 报告值仍用 cls_denom（负锚分母
+    // 逻辑、neg 项开关语义、负锚报告口径均不动）。
+    const float pos_cls_denom = (pos_cls_denom_ > 0.0f) ? pos_cls_denom_
+                                : static_cast<float>(std::max(num_pos, 1));
 
     // 诊断：分配后的正样本数 + 负样本高置信计数（只读）
     last_num_pos_ = num_pos;
@@ -1095,7 +1100,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     last_neg_max_p_ = 0.0f;
 
     float box_loss = 0, cls_loss = 0, dfl_loss = 0;
-    // R1 pos_cls_denom 拆分用分项和（与 compute_loss_impl 同款：未设键时 cls_loss 旧路径原样）
+    // R1 pos_cls_denom 拆分用分项和（与 compute_loss_impl 同款：2026-10-04 起缺省也消费，
+    // pos÷max(num_pos,1)+neg÷cls_denom，与正/负锚梯度分母同口径）
     float pos_cls_loss = 0, neg_cls_loss = 0;
 
     for (size_t ai = 0; ai < na; ++ai) {
@@ -1159,8 +1165,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 const float pbce_v = -(t*std::log(p)+(1-t)*std::log(1-p));
                 cls_loss += pbce_v;
-                pos_cls_loss += pbce_v;   // R1 拆分项（未设 pos_cls_denom 时不消费）
-                float d_cls = (p - t) / pos_cls_denom;   // 正锚分母：缺省=cls_denom 位级不变；pos_cls_denom>0 固定分母（R1 解耦）
+                pos_cls_loss += pbce_v;   // R1 拆分项（缺省也参与 pos/neg 分项归一化，见归一化处注释）
+                float d_cls = (p - t) / pos_cls_denom;   // 正锚分母：缺省=max(num_pos,1)（2026-10-04 决策）；pos_cls_denom>0 固定分母（R1 解耦）
                 size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                 if (idx < pred_size)
                     grad_out[idx] += cls_weight_ * d_cls;
@@ -1212,7 +1218,7 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                     p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                     const float nbce_v = w_neg * (-std::log(1-p));
                     cls_loss += nbce_v;
-                    neg_cls_loss += nbce_v;   // R1 拆分项（未设 pos_cls_denom 时不消费）
+                    neg_cls_loss += nbce_v;   // R1 拆分项（缺省也参与 pos/neg 分项归一化，见归一化处注释）
                     float d_cls = w_neg * p / cls_denom;   // 负样本 BCE 对 logit 的解析梯度 ×w（分母不随 pos_cls_denom 变）
                     size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                     if (idx < pred_size)
@@ -1226,10 +1232,11 @@ float Yolov8Loss::compute_loss_impl_with_grad(
 
     float bl = (num_pos>0)?box_loss/wsum:0;
     // R1 拆分（与 compute_loss_impl 同款口径）：pos_cls_denom 显式设置时正值分项归一化，
-    // 缺省 0 走旧式单分母 → 逐位不变
+    // 缺省 0 时 pos÷max(num_pos,1)+neg÷cls_denom（2026-10-04 用户决策：缺省正锚分母
+    // 固定 num_pos，不再跟随 neg 开关；负锚仍 ÷cls_denom）
     float cl = (pos_cls_denom_ > 0.0f)
                    ? (pos_cls_loss / pos_cls_denom_ + neg_cls_loss / cls_denom)
-                   : (cls_loss / cls_denom);
+                   : (pos_cls_loss / std::max(num_pos, 1) + neg_cls_loss / cls_denom);
     float dl = (num_pos>0)?dfl_loss/wsum:0;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
     return box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;

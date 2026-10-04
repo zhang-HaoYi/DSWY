@@ -18,6 +18,7 @@
 #include "AI/neural_network/operators/c2f_operator.h"
 #include "AI/neural_network/operators/sppf_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
+#include "message/print.hpp"
 
 #include <random>
 #include <memory>
@@ -256,6 +257,7 @@ mylib::result<TrainResult> Trainer::run(
         // 记录本 epoch 平均损失
         float avg = (n_samples > 0) ? (epoch_loss / static_cast<float>(n_samples)) : 0.0f;
         result.losses.push_back(avg);
+        print(MES::_inf, "Epoch {}/{} 汇总 | avg_loss= {:.6f}", epoch, config_.epochs, avg);
 
         // 周期保存检查点
         if (config_.save_every > 0 && (epoch + 1) % config_.save_every == 0
@@ -263,7 +265,9 @@ mylib::result<TrainResult> Trainer::run(
             std::string path = config_.checkpoint_dir + "/epoch_" +
                                std::to_string(epoch + 1) + "." +
                                format_extension(config_.checkpoint_format);
-            auto saved = save(ops_, path);
+            // 直接带训练元数据落盘（Trainer::save 旧签名保持不变，供其他调用方使用）
+            auto saved = CheckpointIO::save(ops_, path,
+                                            CheckpointMetadata{epoch + 1, avg});
             if (!saved.ok()) {
                 result.message = saved.message();
                 return mylib::result<TrainResult>::success(std::move(result));

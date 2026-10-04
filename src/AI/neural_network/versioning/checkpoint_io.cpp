@@ -173,9 +173,17 @@ void ensure_param_slot(nlohmann::json& jops, size_t i, size_t j) {
 // ==============================================================================
 void CheckpointIO::build_json(
     const std::vector<std::shared_ptr<OperatorBase>>& ops,
-    nlohmann::json& doc) {
+    nlohmann::json& doc,
+    const CheckpointMetadata* metadata) {
     doc["format"] = "mylib_ckpt";
     doc["version"] = kVersion;
+    // 训练元数据：非空才写该键，保证无 metadata 时输出与旧版本字节级一致
+    if (metadata) {
+        doc["metadata"] = {
+            {"epoch", metadata->epoch},
+            {"avg_loss", metadata->avg_loss},
+        };
+    }
     nlohmann::json jops = nlohmann::json::array();
     for (size_t i = 0; i < ops.size(); ++i) {
         const auto& op = ops[i];
@@ -249,26 +257,29 @@ mylib::result<void> CheckpointIO::apply_json(
 // ==============================================================================
 mylib::result<void> CheckpointIO::save_json(
     const std::vector<std::shared_ptr<OperatorBase>>& ops,
-    const std::string& path) {
+    const std::string& path,
+    const CheckpointMetadata* metadata) {
     nlohmann::json doc;
-    build_json(ops, doc);
+    build_json(ops, doc, metadata);
     return write_file_text(path, doc.dump(2));
 }
 
 mylib::result<void> CheckpointIO::save_yaml(
     const std::vector<std::shared_ptr<OperatorBase>>& ops,
-    const std::string& path) {
+    const std::string& path,
+    const CheckpointMetadata* metadata) {
     nlohmann::json doc;
-    build_json(ops, doc);
+    build_json(ops, doc, metadata);
     return write_file_text(path, json_to_yaml_text(doc));
 }
 
 mylib::result<void> CheckpointIO::save_onnx(
     const std::vector<std::shared_ptr<OperatorBase>>& ops,
-    const std::string& path) {
+    const std::string& path,
+    const CheckpointMetadata* metadata) {
     nlohmann::json doc;
-    build_json(ops, doc);
-    // 轻量自包含协议：首行魔数+版本，次起为 json 文本
+    build_json(ops, doc, metadata);
+    // 轻量自包含协议：首行魔数+版本，次起为 json 文本（metadata 随 json 自然携带）
     std::string text = std::string(kMagic) + " " + std::to_string(kVersion) + "\n" + doc.dump();
     return write_file_text(path, text);
 }
@@ -281,6 +292,17 @@ mylib::result<void> CheckpointIO::save(
     if (ends_with(path, ".onnx"))       return save_onnx(ops, path);
     // 未知扩展名默认按 JSON
     return save_json(ops, path);
+}
+
+mylib::result<void> CheckpointIO::save(
+    const std::vector<std::shared_ptr<OperatorBase>>& ops,
+    const std::string& path,
+    const CheckpointMetadata& metadata) {
+    if (ends_with(path, ".json"))       return save_json(ops, path, &metadata);
+    if (ends_with(path, ".yaml") || ends_with(path, ".yml")) return save_yaml(ops, path, &metadata);
+    if (ends_with(path, ".onnx"))       return save_onnx(ops, path, &metadata);
+    // 未知扩展名默认按 JSON
+    return save_json(ops, path, &metadata);
 }
 
 // ==============================================================================
@@ -349,6 +371,14 @@ std::string CheckpointIO::json_to_yaml_text(const nlohmann::json& doc) {
     };
     flush_key("format", doc.value("format", std::string("mylib_ckpt")));
     flush_key("version", std::to_string(doc.value("version", 1)));
+    // 训练元数据（若有）：以扁平键形式落盘；读回侧按未知键忽略，不影响权重回填
+    if (doc.contains("metadata")) {
+        const auto& m = doc["metadata"];
+        std::ostringstream loss_ss;
+        loss_ss << std::setprecision(9) << m.value("avg_loss", 0.0f);
+        flush_key("metadata_epoch", std::to_string(m.value("epoch", 0)));
+        flush_key("metadata_avg_loss", loss_ss.str());
+    }
     const auto& jops = doc.at("operators");
     flush_key("op_count", std::to_string(jops.size()));
     for (size_t i = 0; i < jops.size(); ++i) {
