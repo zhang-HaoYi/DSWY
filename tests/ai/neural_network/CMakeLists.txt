@@ -58,6 +58,21 @@ mylib_add_executable(
 add_test(NAME test_assigner COMMAND test_assigner)
 
 # ------------------------------------------------------------------------------
+# CQGLW_TAA 分配器针对性测试（6 组逐值金标：数值公式/状态机时序/配置守卫/
+# 记忆身份/输入防御/多 GT 竞争）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_cqglw_taa_targeted
+    SOURCES test_cqglw_taa_targeted.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_operators/test_trainer）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_cqglw_taa_targeted PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_cqglw_taa_targeted COMMAND test_cqglw_taa_targeted)
+
+# ------------------------------------------------------------------------------
 # 配置解析器测试（需要 nlohmann/json + config_parser.cpp）
 # 编译 config_parser.cpp 源码并链接 nlohmann_json
 # ------------------------------------------------------------------------------
