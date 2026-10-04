@@ -14,6 +14,16 @@
 //
 // align 的读数通道：align_ema=0（合法=关闭滑窗）时 q_align 更新式
 //   q = 0×旧 + 1×本轮代表 align ⇒ 首轮 assign 后 q_align_at(i) 即 align_i 本身。
+//
+// 修复轮（质量门 P1/P2 + 边界补测）：
+//   P1-1 E1 改偏置框——原 box=GT 几何下「正常路径」与「回退失效落兜底」输出恒等
+//        零区分力，改后两子用例合取覆盖三种回退错误实现；
+//   P1-2 E5 补 q_align 越界守卫判别读数（守卫移除时垃圾 score ⇒ align 偏离必红）；
+//   P2-3 C3-C6 改「先注入合法非默认值再喂非法」强判别（区分「拒收保默认」与
+//        「拒收保当前」）；P2-4 C9 / P2-6 F4 仅注释诚实化；P2-5 D4 挂载断言精确金标；
+//   P2-7 monitor_interval 行为不修（登记于报告）；
+//   新增边界用例：B6 阶段A 积累开门衔接、B7 B→A→B 回切、D8 记忆容量逐出、
+//        E9 score 按 gt.class_id 取列、F5 多 GT q_align 代表值取 max。
 
 #include "debug/test.hpp"
 #include "AI/neural_network/registry/assigner_registry.h"
@@ -669,6 +679,165 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_b_q_align_window_stabilizes_selection
     DEBUG_EXPECT_EQ(win_0[1], 1);
 }
 
+// B6. 阶段A 门关期积累 q_align → 开门瞬间选样键用上历史（修复轮边界补测）：
+//     参数：topk=1（每轮恰一正，胜者可判）、阈值 0.7（top_boost_negmax）、默认 α=0.9。
+//     a0（logit 0.5）score 高恒被阶段A 选中、a1（logit −0.5）恒为负样本
+//     ⇒ 收尾 last_neg = sigmoid(−0.5) = 0.3775405 每轮供数：
+//       ema_n = L + (1−L)·0.9^(n−1)（L=0.3775405、ema_1=1.0）：
+//       轮1..7 = 1.0/0.9377541/0.8817327/0.8313135/0.7859362/0.7450966/0.7083410
+//         ≥0.7 门关（阶段A——q_align 照常更新，两阶段都更新是 R6 特性 A 的衔接前提）；
+//       轮8 ema=0.6752610 <0.7 首次开门 → 选样键切 q_align。
+//     几何：轮1..7 a0 iou=0.9/a1 iou=0.3（a0 align ≫ a1，历史偏向 a0）；
+//     轮8 翻转为 a0 iou=0.40/a1 iou=0.45（本轮 align a1 微胜——B5 同款翻转几何）。
+//     金标：q_align0 轮7 = align_a0×(1−0.9^7) ≈ 0.41929×0.52170 ≈ 0.21874；
+//     轮8 q0 = 0.9×0.21874+0.1×align_a0_rot ≈ 0.1972 ≫ q1 ≈ 0.00072 ⇒ 胜者 a0；
+//     若阶段A 不更新 q_align（开门时记忆全 0），键退化为 (1−λ)·本轮 align
+//     ⇒ q0≈0.00032 < q1≈0.00051 → 胜者翻到 a1 → target_classes 断言必红。
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_b_phase_a_accumulates_q_align_for_phase_b) {
+    const float s90 = std::sqrt(0.036f);   // iou 0.90
+    const float s30 = std::sqrt(0.012f);   // iou 0.30
+    const float s40 = std::sqrt(0.016f);   // iou 0.40
+    const float s45 = std::sqrt(0.018f);   // iou 0.45
+    std::vector<std::pair<float, float>> c = {{0.47f, 0.47f}, {0.53f, 0.53f}};
+    std::vector<std::vector<float>> s = {{0.5f}, {-0.5f}};
+    const std::vector<std::array<float, 4>> b_hi = {centered_box(s90), centered_box(s30)};
+    const std::vector<std::array<float, 4>> b_rot = {centered_box(s40), centered_box(s45)};
+
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["topk"] = 1;
+    p["top_boost_negmax"] = 0.7;   // 阈值 0.7：负样本恒供数 0.3775 ⇒ 轮8 开门
+    a.configure(p);
+
+    // 轮1..7：阶段A（门关）积累 q_align；a0 恒胜（score 键）、a1 恒负
+    for (int round = 1; round <= 7; ++round) {
+        auto rr = a.assign(c, b_hi, s, kGt);
+        DEBUG_EXPECT_TRUE(rr.ok());
+        DEBUG_EXPECT_EQ(rr.value().num_pos, 1);
+        DEBUG_EXPECT_EQ(rr.value().target_gt_inds[0], 0);   // 阶段A score 键 → a0
+        DEBUG_EXPECT_FALSE(a.in_phase_b());                 // 7 轮全门关
+        DEBUG_EXPECT_EQ(a.phase_switch_count(), 0);
+    }
+    // ema 金标（L=0.3775405 递推，轮7 = 0.7083410 ≥0.7 仍门关）
+    DEBUG_EXPECT_FLOAT_EQ(a.ema_value(), 0.7083410f, 1e-4f);
+    DEBUG_EXPECT_EQ(a.phase_a_calls(), 7);
+    // 阶段A 期间 q_align 已积累：q7 = align_a0×(1−0.9^7) ≈ 0.21874（未积累 = 0 必红）；
+    // a1 的 align 极小（iou 0.3^6 级）⇒ 记忆同样极小
+    DEBUG_EXPECT_FLOAT_EQ(a.q_align_at(0), 0.21874f, 1e-3f);
+    DEBUG_EXPECT_FLOAT_EQ(a.q_align_at(1), 0.0002337f, 1e-5f);
+
+    // 轮8：ema=0.6752610 <0.7 开门；本轮几何翻转（本轮 align a1 微胜）
+    auto r8 = a.assign(c, b_rot, s, kGt);
+    DEBUG_EXPECT_TRUE(r8.ok());
+    DEBUG_EXPECT_FLOAT_EQ(a.ema_value(), 0.6752610f, 1e-4f);
+    DEBUG_EXPECT_TRUE(a.in_phase_b());
+    DEBUG_EXPECT_EQ(a.phase_switch_count(), 1);
+    DEBUG_EXPECT_EQ(r8.value().num_pos, 1);
+    // 历史主导（阶段A 积累的 q_align 偏 a0）→ 胜者 a0；
+    // 若阶段A 未积累（记忆全 0），键=(1−λ)·本轮 align → 胜者 a1 必红
+    DEBUG_EXPECT_EQ(r8.value().target_gt_inds[0], 0);
+    DEBUG_EXPECT_EQ(r8.value().target_classes[0], 0);
+    DEBUG_EXPECT_EQ(r8.value().target_classes[1], -1);
+}
+
+// B7. B→A→B 回切（修复轮边界补测）：ema 反弹回门关（B→A 沿，count 不增、
+//     in_phase_b false）再降回门开（A→B 沿，phase_switch_count 再 +1 = 2）。
+//     参数 α=0.5、阈值 0.6（同 B3）；last_neg 由「全正轮（收尾 =0）/带负轮
+//     （负 logit=2 ⇒ 收尾 sigmoid(2)=0.8807971）」交替供给，逐步递推金标：
+//       轮1 全正：ema=0.5×1.0+0.5×1.0=1.0                A（count 0），收尾 last=0
+//       轮2 全正：ema=0.5                                 B（count 1），收尾 last=0
+//       轮3 带负：ema=0.5×0.5+0.5×0=0.25                  B（count 1），收尾 last=0.8807971
+//       轮4 带负：ema=0.5×0.25+0.5×0.8807971=0.5653985    B（count 1），收尾 last=0.8807971
+//       轮5 带负：ema=0.5×0.5653985+0.5×0.8807971=0.7230978 ≥0.6 → B→A 回切
+//                                                   A（count 仍 1），收尾 last=0.8807971
+//       轮6 带负：ema=0.5×0.7230978+0.5×0.8807971=0.8019475   A（count 1），收尾 last=0.8807971
+//       轮7 全正：ema=0.5×0.8019475+0.5×0.8807971=0.8413723
+//           （开头仍用轮6 收尾的 last=0.8807971；本轮收尾 last=0）  A（count 1）
+//       轮8 全正：ema=0.5×0.8413723+0.5×0=0.4206861 <0.6 → A→B 回切（count=2 ✓）
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_b_phase_switch_b_a_b_reentry) {
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["top_boost_ema"] = 0.5;    // α=0.5
+    p["top_boost_negmax"] = 0.6; // 阈值 0.6
+    a.configure(p);
+
+    // 全正单锚几何（收尾 last=0）
+    const std::vector<std::pair<float, float>> c_pos = {{0.5f, 0.5f}};
+    const std::vector<std::array<float, 4>> b_pos = {{0.4f, 0.4f, 0.6f, 0.6f}};
+    const std::vector<std::vector<float>> s_pos = {{1.0f}};
+
+    // 带负锚几何（负 logit=2 ⇒ 收尾 last=sigmoid(2)=0.8807971）
+    const std::vector<std::pair<float, float>> c_mix = {{0.5f, 0.5f}, {0.1f, 0.1f}};
+    const std::vector<std::array<float, 4>> b_mix = {
+        {0.4f, 0.4f, 0.6f, 0.6f}, {0.05f, 0.05f, 0.15f, 0.15f}};
+    const std::vector<std::vector<float>> s_mix = {{1.0f}, {2.0f}};
+
+    auto run = [&](const std::vector<std::pair<float, float>>& c,
+                   const std::vector<std::array<float, 4>>& b,
+                   const std::vector<std::vector<float>>& s) {
+        return a.assign(c, b, s, kGt);
+    };
+
+    // 轮1：全正，ema=1.0 门关
+    auto r1 = run(c_pos, b_pos, s_pos);
+    DEBUG_EXPECT_TRUE(r1.ok());
+    DEBUG_EXPECT_FLOAT_EQ(a.ema_value(), 1.0f, 1e-6f);
+    DEBUG_EXPECT_FALSE(a.in_phase_b());
+    DEBUG_EXPECT_EQ(a.phase_switch_count(), 0);
+
+    // 轮2：全正 ema=0.5 <0.6 首开 B（count=1）
+    auto r2 = run(c_pos, b_pos, s_pos);
+    DEBUG_EXPECT_TRUE(r2.ok());
+    DEBUG_EXPECT_FLOAT_EQ(a.ema_value(), 0.5f, 1e-6f);
+    DEBUG_EXPECT_TRUE(a.in_phase_b());
+    DEBUG_EXPECT_EQ(a.phase_switch_count(), 1);
+
+    // 轮3：带负 ema=0.25 保持 B；收尾 last=sigmoid(2)=0.8807971
+    auto r3 = run(c_mix, b_mix, s_mix);
+    DEBUG_EXPECT_TRUE(r3.ok());
+    DEBUG_EXPECT_EQ(r3.value().num_pos, 1);
+    DEBUG_EXPECT_EQ(r3.value().num_neg, 1);
+    DEBUG_EXPECT_FLOAT_EQ(a.ema_value(), 0.25f, 1e-6f);
+    DEBUG_EXPECT_TRUE(a.in_phase_b());
+    DEBUG_EXPECT_EQ(a.phase_switch_count(), 1);
+
+    // 轮4：ema=0.5×0.25+0.5×0.8807971=0.5653985 <0.6 仍 B
+    auto r4 = run(c_mix, b_mix, s_mix);
+    DEBUG_EXPECT_TRUE(r4.ok());
+    DEBUG_EXPECT_FLOAT_EQ(a.ema_value(), 0.5653985f, 1e-6f);
+    DEBUG_EXPECT_TRUE(a.in_phase_b());
+    DEBUG_EXPECT_EQ(a.phase_switch_count(), 1);
+
+    // 轮5：ema=0.5×0.5653985+0.5×0.8807971=0.7230978 ≥0.6 回 A（B→A 沿，count 不增）
+    auto r5 = run(c_mix, b_mix, s_mix);
+    DEBUG_EXPECT_TRUE(r5.ok());
+    DEBUG_EXPECT_FLOAT_EQ(a.ema_value(), 0.7230978f, 1e-6f);
+    DEBUG_EXPECT_FALSE(a.in_phase_b());            // 沿检测：true→false
+    DEBUG_EXPECT_EQ(a.phase_switch_count(), 1);    // B→A 不计切换
+
+    // 轮6：带负 ema=0.5×0.7230978+0.5×0.8807971=0.8019475 仍 A
+    auto r6 = run(c_mix, b_mix, s_mix);
+    DEBUG_EXPECT_TRUE(r6.ok());
+    DEBUG_EXPECT_FLOAT_EQ(a.ema_value(), 0.8019475f, 1e-5f);
+    DEBUG_EXPECT_FALSE(a.in_phase_b());
+    DEBUG_EXPECT_EQ(a.phase_switch_count(), 1);
+
+    // 轮7：全正——开头 ema 仍用轮6 收尾的 last=0.8807971：
+    //      ema=0.5×0.8019475+0.5×0.8807971=0.8413723 仍 A；收尾 last=0
+    auto r7 = run(c_pos, b_pos, s_pos);
+    DEBUG_EXPECT_TRUE(r7.ok());
+    DEBUG_EXPECT_FLOAT_EQ(a.ema_value(), 0.8413723f, 1e-5f);
+    DEBUG_EXPECT_FALSE(a.in_phase_b());
+    DEBUG_EXPECT_EQ(a.phase_switch_count(), 1);
+
+    // 轮8：ema=0.5×0.8413723+0.5×0=0.4206861 <0.6 回 B（A→B 沿 → count 再 +1 = 2）
+    auto r8 = run(c_pos, b_pos, s_pos);
+    DEBUG_EXPECT_TRUE(r8.ok());
+    DEBUG_EXPECT_FLOAT_EQ(a.ema_value(), 0.4206861f, 1e-5f);
+    DEBUG_EXPECT_TRUE(a.in_phase_b());             // 沿检测：false→true
+    DEBUG_EXPECT_EQ(a.phase_switch_count(), 2);    // 回切再 +1 ✓
+}
+
 // ==============================================================================
 // C 组：配置守卫矩阵组（15 键：默认值 / 合法值生效 / 非法值拒收保默认）
 // 说明：仅 soft_gamma / soft_floor / align_ema / falloff_boost / monitor_interval
@@ -748,95 +917,155 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_config_valid_values_all_15_keys) {
     DEBUG_EXPECT_FALSE(a.falloff_skip_starved_gt());
 }
 
-// C3. soft_gamma 守卫：≤0 非法拒收保默认 6.0（负值/0 双路径），正值生效
+// C3. soft_gamma 守卫：≤0 非法拒收保默认 6.0（负值/0 双路径），正值生效。
+//     修复轮 P2-3：先注入合法非默认值建立判别基线——若在默认值上直接喂非法，
+//     「拒收保默认」与「拒收保当前」读数相同（当前==默认）无法区分；
+//     现每个非法路径前都先把当前值拨到 2.0，断言回 6.0（保当前会读 2.0 必红）。
 DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_config_soft_gamma_guard) {
     CqglwTaaAssigner a;
-    std::map<std::string, std::any> pn;
-    pn["soft_gamma"] = -1.0f;   // float 路径：负值
-    a.configure(pn);
-    DEBUG_EXPECT_FLOAT_EQ(a.soft_gamma(), 6.0f, 1e-6f);   // 拒收保内建默认
 
-    std::map<std::string, std::any> p0;
-    p0["soft_gamma"] = 0.0;     // double 路径：0 亦非法（γ=0 ⇒ 幂律恒 1 无分层）
-    a.configure(p0);
-    DEBUG_EXPECT_FLOAT_EQ(a.soft_gamma(), 6.0f, 1e-6f);
-
+    // 基线：合法 2.0 生效（当前值 ≠ 默认值）
     std::map<std::string, std::any> pok;
-    pok["soft_gamma"] = 2.0;    // 合法
+    pok["soft_gamma"] = 2.0;
     a.configure(pok);
     DEBUG_EXPECT_FLOAT_EQ(a.soft_gamma(), 2.0f, 1e-6f);
+
+    // float 路径负值非法 → 回内建默认 6.0（保当前会读 2.0）
+    std::map<std::string, std::any> pn;
+    pn["soft_gamma"] = -1.0f;
+    a.configure(pn);
+    DEBUG_EXPECT_FLOAT_EQ(a.soft_gamma(), 6.0f, 1e-6f);
+
+    // 再拨离默认，喂 double 路径 0 亦非法（γ=0 ⇒ 幂律恒 1 无分层）→ 仍回 6.0
+    std::map<std::string, std::any> pok2;
+    pok2["soft_gamma"] = 3.5;
+    a.configure(pok2);
+    DEBUG_EXPECT_FLOAT_EQ(a.soft_gamma(), 3.5f, 1e-6f);
+    std::map<std::string, std::any> p0;
+    p0["soft_gamma"] = 0.0;
+    a.configure(p0);
+    DEBUG_EXPECT_FLOAT_EQ(a.soft_gamma(), 6.0f, 1e-6f);
 }
 
-// C4. soft_floor 守卫：<0 或 >1 非法拒收保默认 0.5；0 与 1 合法不拒收
+// C4. soft_floor 守卫：<0 或 >1 非法拒收保默认 0.5；0 与 1 合法不拒收。
+//     修复轮 P2-3：每个非法路径前先把当前值拨到 0.25（≠默认），断言回 0.5
+//     （保当前会读 0.25 必红）——原版在默认上调非法值零判别力。
 DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_config_soft_floor_guard) {
     CqglwTaaAssigner a;
+
+    // 基线：合法 0.25 生效
+    std::map<std::string, std::any> pok;
+    pok["soft_floor"] = 0.25;
+    a.configure(pok);
+    DEBUG_EXPECT_FLOAT_EQ(a.soft_floor(), 0.25f, 1e-6f);
+
+    // <0 非法（负 soft 破坏 t∈[0,1]）→ 回 0.5
     std::map<std::string, std::any> pn;
-    pn["soft_floor"] = -0.1;    // <0 非法（负 soft 破坏 t∈[0,1]）
+    pn["soft_floor"] = -0.1;
     a.configure(pn);
     DEBUG_EXPECT_FLOAT_EQ(a.soft_floor(), 0.5f, 1e-6f);
 
+    // 再拨离默认，>1 非法（下限反客为主）→ 仍回 0.5
+    std::map<std::string, std::any> pok2;
+    pok2["soft_floor"] = 0.75f;
+    a.configure(pok2);
+    DEBUG_EXPECT_FLOAT_EQ(a.soft_floor(), 0.75f, 1e-6f);
     std::map<std::string, std::any> pb;
-    pb["soft_floor"] = 1.5f;    // >1 非法（下限反客为主）
+    pb["soft_floor"] = 1.5f;
     a.configure(pb);
     DEBUG_EXPECT_FLOAT_EQ(a.soft_floor(), 0.5f, 1e-6f);
 
+    // 0 合法 = 关闭下限
     std::map<std::string, std::any> p0;
-    p0["soft_floor"] = 0.0;     // 0 合法 = 关闭下限
+    p0["soft_floor"] = 0.0;
     a.configure(p0);
     DEBUG_EXPECT_FLOAT_EQ(a.soft_floor(), 0.0f, 1e-6f);
 
+    // 1 合法（上界闭区间）
     std::map<std::string, std::any> p1;
-    p1["soft_floor"] = 1.0f;    // 1 合法（上界闭区间）
+    p1["soft_floor"] = 1.0f;
     a.configure(p1);
     DEBUG_EXPECT_FLOAT_EQ(a.soft_floor(), 1.0f, 1e-6f);
 }
 
-// C5. align_ema 守卫：<0 或 ≥1 非法拒收保默认 0.9；0 合法（关闭滑窗）
+// C5. align_ema 守卫：<0 或 ≥1 非法拒收保默认 0.9；0 合法（关闭滑窗）。
+//     修复轮 P2-3：每个非法路径前先把当前值拨到 0.6（≠默认），断言回 0.9
+//     （保当前会读 0.6 必红）——原版在默认上调非法值零判别力。
 DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_config_align_ema_guard) {
     CqglwTaaAssigner a;
+
+    // 基线：合法 0.6 生效
+    std::map<std::string, std::any> pok;
+    pok["align_ema"] = 0.6;
+    a.configure(pok);
+    DEBUG_EXPECT_FLOAT_EQ(a.align_ema(), 0.6f, 1e-6f);
+
+    // <0 非法（负键破坏排序）→ 回 0.9
     std::map<std::string, std::any> pn;
-    pn["align_ema"] = -0.1;     // <0 非法（负键破坏排序）
+    pn["align_ema"] = -0.1;
     a.configure(pn);
     DEBUG_EXPECT_FLOAT_EQ(a.align_ema(), 0.9f, 1e-6f);
 
+    // 再拨离默认，=1 非法（λ=1 记忆锁死不吸收新 align）→ 仍回 0.9
+    std::map<std::string, std::any> pok2;
+    pok2["align_ema"] = 0.6;
+    a.configure(pok2);
+    DEBUG_EXPECT_FLOAT_EQ(a.align_ema(), 0.6f, 1e-6f);
     std::map<std::string, std::any> p1;
-    p1["align_ema"] = 1.0;      // ≥1 非法（λ=1 记忆锁死不吸收新 align）
+    p1["align_ema"] = 1.0;
     a.configure(p1);
     DEBUG_EXPECT_FLOAT_EQ(a.align_ema(), 0.9f, 1e-6f);
 
+    // 再拨离默认，>1 非法（发散放大）→ 仍回 0.9
+    std::map<std::string, std::any> pok3;
+    pok3["align_ema"] = 0.6;
+    a.configure(pok3);
+    DEBUG_EXPECT_FLOAT_EQ(a.align_ema(), 0.6f, 1e-6f);
     std::map<std::string, std::any> pb;
-    pb["align_ema"] = 1.5;      // >1 非法（发散放大）
+    pb["align_ema"] = 1.5;
     a.configure(pb);
     DEBUG_EXPECT_FLOAT_EQ(a.align_ema(), 0.9f, 1e-6f);
 
+    // 0 合法 = 关闭滑窗
     std::map<std::string, std::any> p0;
-    p0["align_ema"] = 0.0;      // 0 合法 = 关闭滑窗
+    p0["align_ema"] = 0.0;
     a.configure(p0);
     DEBUG_EXPECT_FLOAT_EQ(a.align_ema(), 0.0f, 1e-6f);
 }
 
-// C6. falloff_boost 守卫：<1 非法拒收保默认 5.0；1 合法（完全关闭）
+// C6. falloff_boost 守卫：<1 非法拒收保默认 5.0；1 合法（完全关闭）。
+//     修复轮 P2-3：每个非法路径前先把当前值拨到 3.0（≠默认），断言回 5.0
+//     （保当前会读 3.0 必红）——原版在默认上调非法值零判别力。
 DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_config_falloff_boost_guard) {
     CqglwTaaAssigner a;
+
+    // 基线：合法 3.0 生效
+    std::map<std::string, std::any> pok;
+    pok["falloff_boost"] = 3.0;
+    a.configure(pok);
+    DEBUG_EXPECT_FLOAT_EQ(a.falloff_boost(), 3.0f, 1e-6f);
+
+    // 0<k<1 非法（压制方向颠倒）→ 回 5.0
     std::map<std::string, std::any> pn;
-    pn["falloff_boost"] = 0.5;  // 0<k<1 非法（压制方向颠倒）
+    pn["falloff_boost"] = 0.5;
     a.configure(pn);
     DEBUG_EXPECT_FLOAT_EQ(a.falloff_boost(), 5.0f, 1e-6f);
 
+    // 再拨离默认，<0 非法（负权重）→ 仍回 5.0
+    std::map<std::string, std::any> pok2;
+    pok2["falloff_boost"] = 3.0;
+    a.configure(pok2);
+    DEBUG_EXPECT_FLOAT_EQ(a.falloff_boost(), 3.0f, 1e-6f);
     std::map<std::string, std::any> pn2;
-    pn2["falloff_boost"] = -1.0;   // <0 非法（负权重）
+    pn2["falloff_boost"] = -1.0;
     a.configure(pn2);
     DEBUG_EXPECT_FLOAT_EQ(a.falloff_boost(), 5.0f, 1e-6f);
 
+    // 1 合法 = 关闭
     std::map<std::string, std::any> p1;
-    p1["falloff_boost"] = 1.0;  // 1 合法 = 关闭
+    p1["falloff_boost"] = 1.0;
     a.configure(p1);
     DEBUG_EXPECT_FLOAT_EQ(a.falloff_boost(), 1.0f, 1e-6f);
-
-    std::map<std::string, std::any> pok;
-    pok["falloff_boost"] = 3.0; // 正常合法值
-    a.configure(pok);
-    DEBUG_EXPECT_FLOAT_EQ(a.falloff_boost(), 3.0f, 1e-6f);
 }
 
 // C7. monitor_interval 守卫：<0 拒收保 0；0 与正值合法
@@ -897,7 +1126,12 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_config_bool_type_paths) {
 }
 
 // C9. Registry：ensure_built_in_registered 已内置注册 cqglw_taa（builtin_registry
-//     统一注册，无需测试侧手动重复注册）
+//     统一注册，无需测试侧手动重复注册）。
+//     【P2-4 注释诚实化·结构不动】本用例对调用顺序敏感：夹具 set_up 每例先 clear
+//     注册表，而 ensure_built_in_registered 内部是 std::once_flag——本进程内只要
+//     其他用例先调用过一次 ensure，本用例再调即为 no-op，clear 后注册表为空 →
+//     has_assigner 必红。当前 44 用例中仅 C9 调用 ensure 故恒绿，但这是顺序
+//     脆弱性（新增用例若也调 ensure 且先于 C9 执行即破坏），不改结构仅登记。
 DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_registry_builtin_registered) {
     ensure_built_in_registered();
     DEBUG_EXPECT_TRUE(AssignerRegistry::has_assigner("cqglw_taa"));
@@ -1007,7 +1241,11 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_d_new_sample_fresh_zero) {
     DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.5f, 1e-6f);   // (1−β)×iou=0.5，非 0.875
 }
 
-// D4. q_ema_at / q_align_at 越界与未挂载返回 -1
+// D4. q_ema_at / q_align_at 越界与未挂载返回 -1；挂载后精确金标。
+//     修复轮 P2-5：原挂载断言仅 DEBUG_EXPECT_GE(≥0)（近恒真，全 0 重挂也过）；
+//     收紧为精确读数——默认 β=0.9 首轮正样本 iou=1 ⇒ q_ema=(1−0.9)×1=0.1、
+//     λ=0.9 首轮 q_align=(1−0.9)×align=0.1×0.70710678≈0.07071068
+//     （重挂全 0 或未挂载 -1 均必红）。
 DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_d_q_read_out_of_range_neg_one) {
     CqglwTaaAssigner a;
     // 未挂载（从未 assign）：任何下标 -1
@@ -1016,14 +1254,14 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_d_q_read_out_of_range_neg_one) {
     DEBUG_EXPECT_EQ(a.q_align_at(0), -1.0f);
     DEBUG_EXPECT_EQ(a.q_align_at(99), -1.0f);
 
-    // 挂载后（size=num_pred=1）：下标 0 有效、下标 1 越界 -1
+    // 挂载后（size=num_pred=1）：下标 0 有效精确金标、下标 1 越界 -1
     std::vector<std::pair<float, float>> c = {{0.5f, 0.5f}};
     std::vector<std::array<float, 4>> b = {{0.4f, 0.4f, 0.6f, 0.6f}};
     std::vector<std::vector<float>> s = {{0.0f}};
     auto r = a.assign(c, b, s, kGt);
     DEBUG_EXPECT_TRUE(r.ok());
-    DEBUG_EXPECT_GE(a.q_ema_at(0), 0.0f);
-    DEBUG_EXPECT_GE(a.q_align_at(0), 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.1f, 1e-6f);           // (1−β)×iou = 0.1×1
+    DEBUG_EXPECT_FLOAT_EQ(a.q_align_at(0), 0.07071068f, 1e-6f);  // (1−λ)×align
     DEBUG_EXPECT_EQ(a.q_ema_at(1), -1.0f);
     DEBUG_EXPECT_EQ(a.q_align_at(1), -1.0f);
 }
@@ -1121,6 +1359,68 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_d_q_ema_remount_on_size_change) {
     DEBUG_EXPECT_FLOAT_EQ(a.q_align_at(1), 0.0f, 0.0f);
 }
 
+// D8. switch_sample_memory 容量逐出（kMaxStoredSamples=1024 私有 → 黑盒行为观测，
+//     修复轮边界补测）。两级判定：
+//     ① 容量下界：逐个 switch+assign 建满 1024 个 key（各记 q=0.75），再逐个
+//        switch 回读——全部命中恢复 0.75（≤1024 不逐出；全 hit 探测不 insert，
+//        不触发逐出，结果确定）。容量过小（如 512）时必出现 -1 → 红。
+//     ② 超容必丢：插第 1025 个 key（1024）→ 超限逐出 1 条 → 再逐个 switch 回读
+//        老 key，断言至少 1 个读 -1（miss ⇒ 活跃清空，记忆已丢）。
+//        无容量保护的实现 1025 全命中 → count=0 → 红。
+//     局限（如实登记，不硬写弱断言）：mem_store_.erase(begin) 逐出的**具体 key**
+//     由 unordered_map 实现定义——MSVC 实测逐出 hash 中间桶的 key（如 399）而
+//     非先入先出的 key0（探针：0..1024 插入后恰缺 1 个、缺 399），故无法黑盒
+//     断言「被逐出的恰是 key0」或「恰好丢 1 条」（回读 miss 自身会 re-insert
+//        并再逐出，级联使计数只可观测下界 ≥1）；只断言「≤1024 全保留」与
+//        「1025 后必丢 ≥1」这两个确定性性质。被逐出 key 切回后记忆从头开始
+//        （miss 开空仓）由由①②的 -1 读数直接体现。
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_d_switch_sample_memory_evicts_beyond_capacity) {
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["boost_ema"] = 0.5;   // β=0.5：2 轮 0.5→0.75
+    a.configure(p);
+
+    std::vector<std::pair<float, float>> c = {{0.5f, 0.5f}};
+    std::vector<std::array<float, 4>> b = {{0.4f, 0.4f, 0.6f, 0.6f}};
+    std::vector<std::vector<float>> s = {{0.0f}};
+
+    // ① 填满 1024 个 key（0..1023），每个建记忆 0.75
+    for (uint64_t k = 0; k < 1024; ++k) {
+        a.switch_sample_memory(k);
+        for (int i = 0; i < 2; ++i) {
+            auto rr = a.assign(c, b, s, kGt);
+            DEBUG_EXPECT_TRUE(rr.ok());
+        }
+        DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.75f, 1e-6f);   // 每仓建至 0.75
+    }
+    // 逐个回读：1024 条全命中（全 hit 无 insert → 不可能逐出，断言确定）
+    for (uint64_t k = 0; k < 1024; ++k) {
+        a.switch_sample_memory(k);
+        DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.75f, 1e-6f);   // 容量内全保留
+    }
+
+    // ② 第 1025 个 key → 超限（size>1024）逐出 1 条
+    a.switch_sample_memory(1024);
+
+    // 回读老 key：断言 ≥1 个记忆已丢（无容量保护的实现 count=0 → 红）
+    int lost = 0;
+    for (uint64_t k = 0; k < 1024; ++k) {
+        a.switch_sample_memory(k);
+        if (a.q_ema_at(0) == -1.0f) {
+            ++lost;
+            break;   // 找到即止：miss 的 re-insert 会再逐出，避免级联污染计数
+        }
+    }
+    DEBUG_EXPECT_TRUE(lost >= 1);   // 1025 条必逐出 ≥1（「≤1024 全保留」+ 此条 = 恰 1024 容量）
+    // 被逐出 key 的记忆从头开始：miss 开空仓 → 活跃未挂载读 -1，assign 后
+    // 从 0 起算（β=0.5 首轮 (1−β)×iou=0.5，非恢复路径的 0.75）
+    if (lost >= 1) {
+        auto r = a.assign(c, b, s, kGt);
+        DEBUG_EXPECT_TRUE(r.ok());
+        DEBUG_EXPECT_FLOAT_EQ(a.q_ema_at(0), 0.5f, 1e-6f);
+    }
+}
+
 // ==============================================================================
 // E 组：输入防御组（长度不一致 / 空输入 / 越界 / 退化几何 / topk 边界）
 // 实现现状：anchor_centers 短于 pred_boxes 时逐锚回退 pred_box 中心（安全）；
@@ -1129,29 +1429,86 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_d_q_ema_remount_on_size_change) {
 //           截断忽略（安全）。本组按实际行为断言。
 // ==============================================================================
 
-// E1. anchor_centers 空 → 全部回退 pred_box 中心，结果与显式传同中心完全一致
+// E1. anchor_centers 空 → 全部回退 pred_box 中点（修复轮 P1-1：原用例 box=GT 使
+//     box 中点 = GT 中心（ρ=0 ⇒ w_geo=1），单锚下正常选择路径与回退失效落入贪心
+//     兜底的路径输出恒等——回退错误实现（按 (0,0)/按 GT 中心/视为不在 GT）全过
+//     断言零区分力；改用偏置框后以 target_weights 精确金标判别）。
+//   子用例① box={0.4,0.4,0.5,0.5}：中点 (0.45,0.45) ∈ GT 但 ≠ GT 中心 (0.5,0.5)。
+//     IoU = 0.01/0.04 = 0.25；ρ² = 2×0.05² = 0.005 ⇒ w_geo = 1−0.005/0.08 = 0.9375。
+//     正确回退 → 中点 ∈ GT 成候选 → 正常路径 w=0.9375；
+//     回退错取 (0,0)/视为不在 GT → 无候选 → 贪心兜底 w=1.0（0.9375 断言必红）。
+//     （单锚正常路径 soft = max(1×iou, floor×iou) = iou = 兜底 clamp(iou)，
+//       soft 对此不判别——判别通道全在 w；GT 中心回退在此子用例仍成候选
+//       输出同正确实现，由子用例②捕获。）
+//   子用例② box={0.55,0.55,0.75,0.75}：中点 (0.65,0.65) ∉ GT 但 IoU=0.0025/0.0775
+//     ≈ 0.0322581 > 0（仍有效几何）。
+//     正确回退 → 中点 ∉ GT → 无候选 → 贪心兜底 w=1.0（不叠 geo，R3a 语义）；
+//     回退错取 GT 中心 (0.5,0.5) → ∈ GT 成候选 → 正常路径 w = w_geo = 1−0.045/0.08
+//     = 0.4375（1.0 断言必红）。
+//   两子用例合取覆盖三种错误实现：(0,0)/不在GT 由①捕获、GT 中心由②捕获。
 DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_e_anchor_centers_empty_fallback_box_center) {
-    std::vector<std::array<float, 4>> b = {{0.4f, 0.4f, 0.6f, 0.6f}};
     std::vector<std::vector<float>> s = {{0.0f}};
 
-    // 回退路径：centers 空
-    CqglwTaaAssigner a_fb;
-    auto r_fb = a_fb.assign({}, b, s, kGt);
-    DEBUG_EXPECT_TRUE(r_fb.ok());
+    // ── 子用例①：中点 ∈ GT 且 ≠ GT 中心 ──
+    {
+        std::vector<std::array<float, 4>> b = {{0.4f, 0.4f, 0.5f, 0.5f}};
 
-    // 显式路径：box 中心 (0.5,0.5)
-    CqglwTaaAssigner a_ex;
-    std::vector<std::pair<float, float>> c_ex = {{0.5f, 0.5f}};
-    auto r_ex = a_ex.assign(c_ex, b, s, kGt);
-    DEBUG_EXPECT_TRUE(r_ex.ok());
+        // 回退路径：centers 空
+        CqglwTaaAssigner a_fb;
+        auto r_fb = a_fb.assign({}, b, s, kGt);
+        DEBUG_EXPECT_TRUE(r_fb.ok());
 
-    // 逐值一致（回退取的就是 box 中点）
-    DEBUG_EXPECT_EQ(r_fb.value().num_pos, 1);
-    DEBUG_EXPECT_EQ(r_ex.value().num_pos, 1);
-    DEBUG_EXPECT_FLOAT_EQ(r_fb.value().target_scores[0],
-                          r_ex.value().target_scores[0], 0.0f);
-    DEBUG_EXPECT_FLOAT_EQ(r_fb.value().target_weights[0],
-                          r_ex.value().target_weights[0], 0.0f);
+        // 显式路径：显式传 box 中点 (0.45,0.45)
+        CqglwTaaAssigner a_ex;
+        std::vector<std::pair<float, float>> c_ex = {{0.45f, 0.45f}};
+        auto r_ex = a_ex.assign(c_ex, b, s, kGt);
+        DEBUG_EXPECT_TRUE(r_ex.ok());
+
+        // 正确回退金标：候选 → 阶段A 正常路径，soft=iou=0.25、w=w_geo=0.9375
+        DEBUG_EXPECT_EQ(r_fb.value().num_pos, 1);
+        DEBUG_EXPECT_EQ(r_fb.value().target_gt_inds[0], 0);
+        DEBUG_EXPECT_FLOAT_EQ(r_fb.value().target_scores[0], 0.25f, 1e-6f);
+        DEBUG_EXPECT_FLOAT_EQ(r_fb.value().target_weights[0], 0.9375f, 1e-6f);
+        // 与显式传中点逐值一致（回退取的就是 box 中点）
+        DEBUG_EXPECT_EQ(r_ex.value().num_pos, 1);
+        DEBUG_EXPECT_FLOAT_EQ(r_fb.value().target_scores[0],
+                              r_ex.value().target_scores[0], 1e-6f);
+        DEBUG_EXPECT_FLOAT_EQ(r_fb.value().target_weights[0],
+                              r_ex.value().target_weights[0], 1e-6f);
+        // 错误回退（(0,0)/不在 GT）→ 兜底 w=1.0 ⇒ 上面 0.9375 断言必红，
+        // 此处再显式钉住「与兜底值 1.0 至少差 0.06」（0.9375 vs 1.0 判别间距 0.0625）
+        DEBUG_EXPECT_TRUE(std::fabs(r_fb.value().target_weights[0] - 1.0f) > 0.06f);
+    }
+
+    // ── 子用例②：中点 ∉ GT、IoU>0 —— 捕获「按 GT 中心回退」错误实现 ──
+    {
+        std::vector<std::array<float, 4>> b = {{0.55f, 0.55f, 0.75f, 0.75f}};
+
+        CqglwTaaAssigner a_fb;
+        auto r_fb = a_fb.assign({}, b, s, kGt);
+        DEBUG_EXPECT_TRUE(r_fb.ok());
+
+        CqglwTaaAssigner a_ex;
+        std::vector<std::pair<float, float>> c_ex = {{0.65f, 0.65f}};   // = box 中点
+        auto r_ex = a_ex.assign(c_ex, b, s, kGt);
+        DEBUG_EXPECT_TRUE(r_ex.ok());
+
+        // 正确回退：中点 (0.65,0.65) ∉ GT → 无候选 → 贪心兜底补入：
+        //   soft = clamp(iou) = 0.0322581、w = 1.0（R3a 不叠 geo）
+        DEBUG_EXPECT_EQ(r_fb.value().num_pos, 1);
+        DEBUG_EXPECT_EQ(r_fb.value().target_gt_inds[0], 0);
+        DEBUG_EXPECT_FLOAT_EQ(r_fb.value().target_scores[0], 0.0322581f, 1e-5f);
+        DEBUG_EXPECT_FLOAT_EQ(r_fb.value().target_weights[0], 1.0f, 0.0f);
+        // 与显式传中点逐值一致（同走兜底路径，逐位相同）
+        DEBUG_EXPECT_EQ(r_ex.value().num_pos, 1);
+        DEBUG_EXPECT_FLOAT_EQ(r_fb.value().target_scores[0],
+                              r_ex.value().target_scores[0], 0.0f);
+        DEBUG_EXPECT_FLOAT_EQ(r_fb.value().target_weights[0],
+                              r_ex.value().target_weights[0], 0.0f);
+        // GT 中心错误回退 → 候选 → 正常路径 w_geo = 1−0.045/0.08 = 0.4375
+        // ⇒ 上面 w=1.0（0 容差）断言必红；该实现的显式对照路径读 1.0、
+        //   回退路径读 0.4375 ⇒ 逐值一致断言同时必红（双重判别）
+    }
 }
 
 // E2. anchor_centers 短于 pred_boxes（1 < 2）→ 已有行用显式、缺行回退 box 中心，
@@ -1211,7 +1568,12 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_e_pred_scores_longer_than_boxes) {
 }
 
 // E5. GT class 越界（class_id=7 超出 2 类）→ score 保持 0（守卫挡下）、
-//     候选判定不受影响、target_classes 原样输出 7、soft 走阶段A 公式正常
+//     候选判定不受影响、target_classes 原样输出 7、soft 走阶段A 公式正常。
+//     修复轮 P1-2：原断言（num_pos/classes/soft/w）在守卫被移除（pred_scores[i][7]
+//     读垃圾 UB、score 矩阵非 0）时同样全过、零判别力；补 q_align 读数断言——
+//     首轮默认 λ=0.9：守卫在 ⇒ s=0 ⇒ align = (0+eps)^0.5×(1+eps)^6 = sqrt(1e-9)
+//     ≈ 3.1622777e-5 ⇒ q_align = 0.1×align ≈ 3.1622777e-6；
+//     守卫失效 ⇒ 垃圾 score ⇒ align 数量级偏离 ⇒ 读数必红。
 DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_e_gt_class_out_of_range_safe) {
     CqglwTaaAssigner a;
     std::vector<Target> gt = {Target{7, 0.4f, 0.4f, 0.6f, 0.6f}};
@@ -1226,6 +1588,9 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_e_gt_class_out_of_range_safe) {
     // 阶段A soft 只依赖 iou（单候选 best=自身）→ iou=1 ⇒ soft=1
     DEBUG_EXPECT_FLOAT_EQ(r.value().target_scores[0], 1.0f, 1e-6f);
     DEBUG_EXPECT_FLOAT_EQ(r.value().target_weights[0], 1.0f, 1e-6f);   // ρ=0
+    // 判别读数：守卫在 ⇒ s=0 ⇒ q_align 首轮 = 0.1×sqrt(1e-9) ≈ 3.1622777e-6；
+    // 守卫移除 ⇒ pred_scores[i][7] 垃圾 ⇒ s>0 ⇒ align≥sqrt(s+eps) ≫ sqrt(eps) 必红
+    DEBUG_EXPECT_FLOAT_EQ(a.q_align_at(0), 3.1622777e-6f, 1e-10f);
 }
 
 // E6. 退化 GT（零尺寸 l==t==r==b）→ center 落在边界可进 in_gt 掩码，但 IoU 恒 0
@@ -1484,9 +1849,116 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_f_falloff_skip_starved_gt_exempt) {
     DEBUG_EXPECT_FLOAT_EQ(r3_off.value().target_weights[2], 1.3333333f, 1e-4f);
     // 开启：饥饿 GT 中心区豁免 → w 精确 1.0（判别开关生效）
     DEBUG_EXPECT_FLOAT_EQ(r3_on.value().target_weights[2], 1.0f, 0.0f);
-    // 非豁免锚（a0/a1 正样本）两侧行为一致
+    // 非豁免锚（a0/a1 正样本）两侧行为一致。
+    // 【P2-6 注释诚实化·结构不动】近恒真旁证：falloff_skip_starved_gt 只影响
+    // 6b 步负样本权重填充，正样本 w 走阶段A 公式与该开关无关——本断言对开关
+    // 实现正确与否无判别力（两侧恒等），仅作「开关未越权改动正样本」的回归烟测，
+    // 不可当作豁免逻辑本身的证据（豁免逻辑的判别力在上面 w=1.3333333 vs 1.0 对照）。
     DEBUG_EXPECT_FLOAT_EQ(r3_off.value().target_weights[0],
                           r3_on.value().target_weights[0], 0.0f);
+}
+
+// E9. score 取列必须按 gt.class_id（修复轮边界补测）：GT 类 id=1、双列分数
+//     构造两锚在「列0 排序」与「列1 排序」下胜者相反：
+//       a0 {5,1}：sigmoid 列0≈0.993 / 列1≈0.731；a1 {0,4}：列0=0.5 / 列1≈0.982。
+//     阶段A 选样键 = score[i][gt.class] = 列1 ⇒ a1（0.982）胜；
+//     若实现错用列0 ⇒ a0 胜 → target 断言必红。
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_e_score_column_follows_gt_class_id) {
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["topk"] = 1;
+    a.configure(p);
+
+    std::vector<Target> gt = {Target{1, 0.4f, 0.4f, 0.6f, 0.6f}};   // 类 1
+    std::vector<std::pair<float, float>> c = {{0.47f, 0.47f}, {0.53f, 0.53f}};
+    // 双锚同 IoU（居中 0.5），选样纯由 score 列决定
+    std::vector<std::array<float, 4>> b = {
+        centered_box(std::sqrt(0.02f)), centered_box(std::sqrt(0.02f))};
+    std::vector<std::vector<float>> s = {{5.0f, 1.0f}, {0.0f, 4.0f}};
+
+    auto r = a.assign(c, b, s, gt);
+    DEBUG_EXPECT_TRUE(r.ok());
+    const auto& res = r.value();
+    DEBUG_EXPECT_EQ(res.num_pos, 1);
+    // 按列1（gt.class_id=1）：a1 sigmoid(4)≈0.982 > a0 sigmoid(1)≈0.731 → a1 胜
+    DEBUG_EXPECT_EQ(res.target_gt_inds[1], 0);
+    DEBUG_EXPECT_EQ(res.target_classes[1], 1);
+    DEBUG_EXPECT_EQ(res.target_classes[0], -1);   // 错用列0 会反转 → 必红
+}
+
+// F5. 多 GT 下 q_align「代表 align = 对各候选 GT 的 align 最大者」语义
+//     （修复轮边界补测）：anchor a0 同时是 GT0/GT1 双候选（center ∈ 两 GT、
+//     IoU>0），两 GT 因 IoU 不同且类列 logit 不同给出显著不同的 align。
+//     GT0=(0.4..0.6) 类0、GT1=(0.45..0.65) 类1；logit 列值 ⇔ align 对比度
+//     由 s=0.5 vs s≈0.0474 与 iou 0.64 vs 0.347 共同拉开（两 align 差 ~2 个数量级，
+//     取错必红）。双子用例交换「max 落在首/末候选」，合取覆盖三种错误实现：
+//       子A max=GT0（首）：误取末候选/求和必红（取首恰对 → 由子B 捕）；
+//       子B max=GT1（末）：误取首候选/求和必红（取末恰对 → 由子A 捕）。
+//     λ=0（q_align 直读本轮代表 align）先验金标；再 λ=0.9 验证代表值进滑窗：
+//     q = 0.9×0 + 0.1×rep = 0.1×rep。
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_f_q_align_rep_is_max_over_candidates) {
+    std::vector<Target> gts = {
+        Target{0, 0.4f, 0.4f, 0.6f, 0.6f},
+        Target{1, 0.45f, 0.45f, 0.65f, 0.65f},
+    };
+    // 两 GT 对角线² 均 = 0.08；center (0.5,0.5) ∈ 两 GT（双候选前提）
+    const double iou_in_gt0 = 0.0256 / 0.04;      // box ⊂ GT0 ⇒ 0.64
+    const double iou_out_gt0 = 0.0169 / 0.0487;   // box∩GT0 部分 ⇒ 0.3470226
+    const double s_zero = 0.5;                    // sigmoid(0)
+    const double s_low = 1.0 / (1.0 + std::exp(3.0));   // sigmoid(-3) ≈ 0.0474259
+
+    auto rep_golden = [](double s, double iou) {
+        return std::pow(s, 0.5) * std::pow(iou, 6.0);   // α=0.5、β=6（默认）
+    };
+
+    // ── 子A：box ⊂ GT0（iou0=0.64）、列0 高分 ⇒ max = align0（首候选）──
+    //   box=(0.42,0.42,0.58,0.58) ⊂ GT0；对 GT1 交叠 (0.45..0.58)²=0.0169
+    {
+        std::vector<std::array<float, 4>> b = {{0.42f, 0.42f, 0.58f, 0.58f}};
+        std::vector<std::vector<float>> s = {{0.0f, -3.0f}};   // 列0 s=0.5、列1 s≈0.0474
+        const double a0 = rep_golden(s_zero, iou_in_gt0);      // ≈ 0.048592
+        const double a1 = rep_golden(s_low, iou_out_gt0);      // ≈ 0.0003803
+        DEBUG_EXPECT_TRUE(a0 > a1 * 100.0);   // 前置：对比度足够，取错必红
+
+        // λ=0：q_align 直读代表 align = max = a0（取末读 a1、求和读 a0+a1 → 红）
+        CqglwTaaAssigner a0g;
+        std::map<std::string, std::any> p0;
+        p0["align_ema"] = 0.0;
+        a0g.configure(p0);
+        auto r0 = a0g.assign({{0.5f, 0.5f}}, b, s, gts);
+        DEBUG_EXPECT_TRUE(r0.ok());
+        DEBUG_EXPECT_FLOAT_EQ(a0g.q_align_at(0), static_cast<float>(a0), 1e-5f);
+        DEBUG_EXPECT_TRUE(std::fabs(a0g.q_align_at(0) - static_cast<float>(a1)) > 1e-5f);
+
+        // λ=0.9：q = 0.1×rep（首轮全 0 起）
+        CqglwTaaAssigner a9;
+        std::map<std::string, std::any> p9;
+        p9["align_ema"] = 0.9;
+        a9.configure(p9);
+        auto r9 = a9.assign({{0.5f, 0.5f}}, b, s, gts);
+        DEBUG_EXPECT_TRUE(r9.ok());
+        DEBUG_EXPECT_FLOAT_EQ(a9.q_align_at(0), static_cast<float>(0.1 * a0), 1e-6f);
+    }
+
+    // ── 子B：box ⊂ GT1（iou1=0.64）、列1 高分 ⇒ max = align1（末候选）──
+    //   box=(0.47,0.47,0.63,0.63) ⊂ GT1；对 GT0 交叠 (0.47..0.6)²=0.0169
+    {
+        std::vector<std::array<float, 4>> b = {{0.47f, 0.47f, 0.63f, 0.63f}};
+        std::vector<std::vector<float>> s = {{-3.0f, 0.0f}};   // 列0 s≈0.0474、列1 s=0.5
+        const double a0 = rep_golden(s_low, iou_out_gt0);      // ≈ 0.0003803（GT0）
+        const double a1 = rep_golden(s_zero, iou_in_gt0);      // ≈ 0.048592（GT1）
+        DEBUG_EXPECT_TRUE(a1 > a0 * 100.0);
+
+        CqglwTaaAssigner a0g;
+        std::map<std::string, std::any> p0;
+        p0["align_ema"] = 0.0;
+        a0g.configure(p0);
+        auto r0 = a0g.assign({{0.5f, 0.5f}}, b, s, gts);
+        DEBUG_EXPECT_TRUE(r0.ok());
+        // max = 末候选（GT1）：误取首候选读 a0≈0.00038、求和读 a0+a1 → 双必红
+        DEBUG_EXPECT_FLOAT_EQ(a0g.q_align_at(0), static_cast<float>(a1), 1e-5f);
+        DEBUG_EXPECT_TRUE(std::fabs(a0g.q_align_at(0) - static_cast<float>(a0)) > 1e-5f);
+    }
 }
 
 // ==============================================================================
