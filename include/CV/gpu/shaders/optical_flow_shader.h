@@ -86,12 +86,19 @@
 // push_constant / cbuffer 约束：
 //   GLSL: 1_0=width, 1_1=height, 1_2=block_size, 1_3=search_radius,
 //         1_4=tile_offset_x, 1_5=tile_offset_y, 1_6=tile_end_x, 1_7=tile_end_y,
-//         1_8=flow_subpixel（0/1，R11 亚像素抛物线拟合开关）
-//         （9 个全 int，无 float 参数）
-//   HLSL cbuffer b0 (FlowRefineParams)：9 个 int 顺序与上严格一致
-//   （flow_subpixel 收尾，无 float 参数）
+//         1_8=flow_subpixel（0/1，R11 亚像素抛物线拟合开关）,
+//         1_9=refine_static_skip（0/1，R1 静态像素跳过开关）
+//         （10 个全 int，无 float 参数）
+//   HLSL cbuffer b0 (FlowRefineParams)：10 个 int 顺序与上严格一致
+//   （flow_subpixel/refine_static_skip 收尾，无 float 参数）
 //
 // 线程映射：与 full-search 相同，local_size 8×8，coord = tile_offset + 全局 ID
+//
+// R1 减计算量改动：
+// - SAD 早退：block_sad 增加 sad_limit 上限参数，累加中达到上限立即返回
+//   （主循环传当前 min_sad、拟合段传 1e10），仅省无效累加，argmin 结果不变
+// - refine 静态像素跳过（refine_static_skip）：初值光流 L1 范数 < 0.25 的
+//   像素直接输出初值，跳过邻域穷举与亚像素拟合
 
 #pragma once
 
@@ -128,8 +135,12 @@ const float k_sad_parabola_epsilon = 1e-3;
 
 // 块匹配 SAD：prev 块（中心 coord）与 curr 块（中心 coord+disp）的
 // RGB 三通道绝对差之和，块内采样坐标 clamp 到图像边界；
+// sad_limit 为早退上限（R1）：SAD 单调递增，累加中一旦达到上限立即返回——
+// 返回值 ≥ sad_limit ≥ 主循环当前 min_sad，比较逻辑（严格 <）天然丢弃，
+// 不影响 argmin 结果（终值 < limit 的候选中途不可能触发早退）；
+// 主循环传当前 min_sad，首个候选与亚像素拟合段传 1e10（等效不早退）；
 // 主循环与亚像素拟合共用同一实现，保证 argmin 与拟合点语义逐位一致
-float block_sad(ivec2 coord, ivec2 disp, int half_block) {
+float block_sad(ivec2 coord, ivec2 disp, int half_block, float sad_limit) {
     float sad = 0.0;
     for (int dy = -half_block; dy < half_block; ++dy) {
         for (int dx = -half_block; dx < half_block; ++dx) {
@@ -139,6 +150,8 @@ float block_sad(ivec2 coord, ivec2 disp, int half_block) {
             vec4 prev_p = imageLoad(prev_frame, pp);
             vec4 curr_p = imageLoad(curr_frame, cp);
             sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
+            // 早退（R1）：已达上限即不可能优于当前最优候选，提前返回省剩余累加
+            if (sad >= sad_limit) return sad;
         }
     }
     return sad;
@@ -166,7 +179,8 @@ void main() {
 
     for (int sy = -search_range; sy <= search_range; ++sy) {
         for (int sx = -search_range; sx <= search_range; ++sx) {
-            float sad = block_sad(coord, ivec2(sx, sy), half_block);
+            // R1 SAD 早退：上限传当前 min_sad（首个候选 min_sad=1e10 等效不早退）
+            float sad = block_sad(coord, ivec2(sx, sy), half_block, min_sad);
 
             if (sad < min_sad) {
                 min_sad = sad;
@@ -184,10 +198,11 @@ void main() {
         int bx = int(best_flow.x);
         int by = int(best_flow.y);
         float sad0 = min_sad;
-        float sad_xm = block_sad(coord, ivec2(clamp(bx - 1, -search_range, search_range), by), half_block);
-        float sad_xp = block_sad(coord, ivec2(clamp(bx + 1, -search_range, search_range), by), half_block);
-        float sad_ym = block_sad(coord, ivec2(bx, clamp(by - 1, -search_range, search_range)), half_block);
-        float sad_yp = block_sad(coord, ivec2(bx, clamp(by + 1, -search_range, search_range)), half_block);
+        // 拟合段传 1e10 不早退（R1）：不影响 argmin，保持 R11 拟合语义不变
+        float sad_xm = block_sad(coord, ivec2(clamp(bx - 1, -search_range, search_range), by), half_block, 1e10);
+        float sad_xp = block_sad(coord, ivec2(clamp(bx + 1, -search_range, search_range), by), half_block, 1e10);
+        float sad_ym = block_sad(coord, ivec2(bx, clamp(by - 1, -search_range, search_range)), half_block, 1e10);
+        float sad_yp = block_sad(coord, ivec2(bx, clamp(by + 1, -search_range, search_range)), half_block, 1e10);
 
         float denom_x = sad_xm - 2.0 * sad0 + sad_xp;
         float denom_y = sad_ym - 2.0 * sad0 + sad_yp;
@@ -232,8 +247,12 @@ static const float k_sad_parabola_epsilon = 1e-3;
 
 // 块匹配 SAD：prev 块（中心 coord）与 curr 块（中心 coord+disp）的
 // RGB 三通道绝对差之和，块内采样坐标 clamp 到图像边界；
+// sad_limit 为早退上限（R1）：SAD 单调递增，累加中一旦达到上限立即返回——
+// 返回值 ≥ sad_limit ≥ 主循环当前 min_sad，比较逻辑（严格 <）天然丢弃，
+// 不影响 argmin 结果（终值 < limit 的候选中途不可能触发早退）；
+// 主循环传当前 min_sad，首个候选与亚像素拟合段传 1e10（等效不早退）；
 // 主循环与亚像素拟合共用同一实现，保证 argmin 与拟合点语义逐位一致
-float block_sad(int2 coord, int2 disp, int half_block) {
+float block_sad(int2 coord, int2 disp, int half_block, float sad_limit) {
     float sad = 0.0;
     for (int dy = -half_block; dy < half_block; ++dy) {
         for (int dx = -half_block; dx < half_block; ++dx) {
@@ -243,6 +262,8 @@ float block_sad(int2 coord, int2 disp, int half_block) {
             float4 prev_p = prev_frame[pp];
             float4 curr_p = curr_frame[cp];
             sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
+            // 早退（R1）：已达上限即不可能优于当前最优候选，提前返回省剩余累加
+            if (sad >= sad_limit) return sad;
         }
     }
     return sad;
@@ -260,7 +281,8 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 
     for (int sy = -search_range; sy <= search_range; ++sy) {
         for (int sx = -search_range; sx <= search_range; ++sx) {
-            float sad = block_sad(coord, int2(sx, sy), half_block);
+            // R1 SAD 早退：上限传当前 min_sad（首个候选 min_sad=1e10 等效不早退）
+            float sad = block_sad(coord, int2(sx, sy), half_block, min_sad);
 
             if (sad < min_sad) {
                 min_sad = sad;
@@ -278,10 +300,11 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         int bx = (int)best_flow.x;
         int by = (int)best_flow.y;
         float sad0 = min_sad;
-        float sad_xm = block_sad(coord, int2(clamp(bx - 1, -search_range, search_range), by), half_block);
-        float sad_xp = block_sad(coord, int2(clamp(bx + 1, -search_range, search_range), by), half_block);
-        float sad_ym = block_sad(coord, int2(bx, clamp(by - 1, -search_range, search_range)), half_block);
-        float sad_yp = block_sad(coord, int2(bx, clamp(by + 1, -search_range, search_range)), half_block);
+        // 拟合段传 1e10 不早退（R1）：不影响 argmin，保持 R11 拟合语义不变
+        float sad_xm = block_sad(coord, int2(clamp(bx - 1, -search_range, search_range), by), half_block, 1e10);
+        float sad_xp = block_sad(coord, int2(clamp(bx + 1, -search_range, search_range), by), half_block, 1e10);
+        float sad_ym = block_sad(coord, int2(bx, clamp(by - 1, -search_range, search_range)), half_block, 1e10);
+        float sad_yp = block_sad(coord, int2(bx, clamp(by + 1, -search_range, search_range)), half_block, 1e10);
 
         float denom_x = sad_xm - 2.0 * sad0 + sad_xp;
         float denom_y = sad_ym - 2.0 * sad0 + sad_yp;
@@ -305,8 +328,9 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 // binding: [0]=prev_level, [1]=curr_level, [2]=initial_flow, [3]=flow_output
 // push_constants: [1_0]=width, [1_1]=height, [1_2]=block_size, [1_3]=search_radius,
 //   [1_4]=tile_offset_x, [1_5]=tile_offset_y, [1_6]=tile_end_x, [1_7]=tile_end_y,
-//   [1_8]=flow_subpixel（0/1，R11 亚像素抛物线拟合开关）
-//   （9 个全 int，无 float 参数）
+//   [1_8]=flow_subpixel（0/1，R11 亚像素抛物线拟合开关）,
+//   [1_9]=refine_static_skip（0/1，R1 静态像素跳过开关）
+//   （10 个全 int，无 float 参数）
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_optical_flow_refine_glsl = R"(
 #version 430
@@ -326,14 +350,19 @@ uniform int push_constant_1_5;  // tile_offset_y
 uniform int push_constant_1_6;  // tile_end_x
 uniform int push_constant_1_7;  // tile_end_y
 uniform int push_constant_1_8;  // flow_subpixel (0/1, R11亚像素抛物线拟合开关)
+uniform int push_constant_1_9;  // refine_static_skip (0/1, R1静态像素跳过开关)
 
 // 亚像素抛物线拟合分母阈值：denom 不大于该值时视为平顶/退化，delta 取 0
 const float k_sad_parabola_epsilon = 1e-3;
 
 // 块匹配 SAD：prev 块（中心 coord）与 curr 块（中心 coord+disp）的
 // RGB 三通道绝对差之和，块内采样坐标 clamp 到图像边界；
+// sad_limit 为早退上限（R1）：SAD 单调递增，累加中一旦达到上限立即返回——
+// 返回值 ≥ sad_limit ≥ 主循环当前 min_sad，比较逻辑（严格 <）天然丢弃，
+// 不影响 argmin 结果（终值 < limit 的候选中途不可能触发早退）；
+// 主循环传当前 min_sad，首个候选与亚像素拟合段传 1e10（等效不早退）；
 // 主循环与亚像素拟合共用同一实现，保证 argmin 与拟合点语义逐位一致
-float block_sad(ivec2 coord, ivec2 disp, int half_block) {
+float block_sad(ivec2 coord, ivec2 disp, int half_block, float sad_limit) {
     float sad = 0.0;
     for (int dy = -half_block; dy < half_block; ++dy) {
         for (int dx = -half_block; dx < half_block; ++dx) {
@@ -343,6 +372,8 @@ float block_sad(ivec2 coord, ivec2 disp, int half_block) {
             vec4 prev_p = imageLoad(prev_level, pp);
             vec4 curr_p = imageLoad(curr_level, cp);
             sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
+            // 早退（R1）：已达上限即不可能优于当前最优候选，提前返回省剩余累加
+            if (sad >= sad_limit) return sad;
         }
     }
     return sad;
@@ -358,11 +389,18 @@ void main() {
     int tile_end_x = push_constant_1_6;
     int tile_end_y = push_constant_1_7;
     int flow_subpixel = push_constant_1_8;
+    int refine_static_skip = push_constant_1_9;
 
     ivec2 coord = ivec2(tile_offset_x, tile_offset_y) + ivec2(gl_GlobalInvocationID.xy);
     if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
 
     vec2 init = imageLoad(initial_flow, coord).xy;
+    // R1 静态像素跳过：初值光流亚像素级静止（L1 范数 < 0.25）且开关打开时，
+    // 直接输出初值，跳过 ±search_radius 邻域穷举（(2r+1)² 次块 SAD）与亚像素拟合
+    if (refine_static_skip != 0 && abs(init.x) + abs(init.y) < 0.25) {
+        imageStore(flow_output, coord, vec4(init, 0.0, 1.0));
+        return;
+    }
     vec2 best_flow = init;
     float min_sad = 1e10;
     int half_block = block_size / 2;
@@ -372,7 +410,8 @@ void main() {
     for (int sy = -search_radius; sy <= search_radius; ++sy) {
         for (int sx = -search_radius; sx <= search_radius; ++sx) {
             ivec2 disp = ivec2(base_x + sx, base_y + sy);
-            float sad = block_sad(coord, disp, half_block);
+            // R1 SAD 早退：上限传当前 min_sad（首个候选 min_sad=1e10 等效不早退）
+            float sad = block_sad(coord, disp, half_block, min_sad);
 
             if (sad < min_sad) {
                 min_sad = sad;
@@ -395,10 +434,11 @@ void main() {
         int y_lo = base_y - search_radius;
         int y_hi = base_y + search_radius;
         float sad0 = min_sad;
-        float sad_xm = block_sad(coord, ivec2(clamp(bx - 1, x_lo, x_hi), by), half_block);
-        float sad_xp = block_sad(coord, ivec2(clamp(bx + 1, x_lo, x_hi), by), half_block);
-        float sad_ym = block_sad(coord, ivec2(bx, clamp(by - 1, y_lo, y_hi)), half_block);
-        float sad_yp = block_sad(coord, ivec2(bx, clamp(by + 1, y_lo, y_hi)), half_block);
+        // 拟合段传 1e10 不早退（R1）：不影响 argmin，保持 R11 拟合语义不变
+        float sad_xm = block_sad(coord, ivec2(clamp(bx - 1, x_lo, x_hi), by), half_block, 1e10);
+        float sad_xp = block_sad(coord, ivec2(clamp(bx + 1, x_lo, x_hi), by), half_block, 1e10);
+        float sad_ym = block_sad(coord, ivec2(bx, clamp(by - 1, y_lo, y_hi)), half_block, 1e10);
+        float sad_yp = block_sad(coord, ivec2(bx, clamp(by + 1, y_lo, y_hi)), half_block, 1e10);
 
         float denom_x = sad_xm - 2.0 * sad0 + sad_xp;
         float denom_y = sad_ym - 2.0 * sad0 + sad_yp;
@@ -419,7 +459,8 @@ void main() {
 // register: u0=prev_level, u1=curr_level, u2=initial_flow, u3=flow_output
 // cbuffer b0 (FlowRefineParams)：width, height, block_size, search_radius,
 //   tile_offset_x, tile_offset_y, tile_end_x, tile_end_y（8 个 int）
-//   + flow_subpixel（int，R11 亚像素拟合开关）——与 GLSL 1_0..1_8 顺序严格一致
+//   + flow_subpixel（int，R11 亚像素拟合开关）+ refine_static_skip（int，
+//   R1 静态像素跳过开关）——与 GLSL 1_0..1_9 顺序严格一致
 // ═══════════════════════════════════════════════════════════════════════════
 inline const char* k_optical_flow_refine_hlsl = R"(
 RWTexture2D<float4> prev_level : register(u0);
@@ -437,6 +478,7 @@ cbuffer FlowRefineParams : register(b0) {
     int tile_end_x;
     int tile_end_y;
     int flow_subpixel;
+    int refine_static_skip;
 };
 
 // 亚像素抛物线拟合分母阈值：denom 不大于该值时视为平顶/退化，delta 取 0
@@ -444,8 +486,12 @@ static const float k_sad_parabola_epsilon = 1e-3;
 
 // 块匹配 SAD：prev 块（中心 coord）与 curr 块（中心 coord+disp）的
 // RGB 三通道绝对差之和，块内采样坐标 clamp 到图像边界；
+// sad_limit 为早退上限（R1）：SAD 单调递增，累加中一旦达到上限立即返回——
+// 返回值 ≥ sad_limit ≥ 主循环当前 min_sad，比较逻辑（严格 <）天然丢弃，
+// 不影响 argmin 结果（终值 < limit 的候选中途不可能触发早退）；
+// 主循环传当前 min_sad，首个候选与亚像素拟合段传 1e10（等效不早退）；
 // 主循环与亚像素拟合共用同一实现，保证 argmin 与拟合点语义逐位一致
-float block_sad(int2 coord, int2 disp, int half_block) {
+float block_sad(int2 coord, int2 disp, int half_block, float sad_limit) {
     float sad = 0.0;
     for (int dy = -half_block; dy < half_block; ++dy) {
         for (int dx = -half_block; dx < half_block; ++dx) {
@@ -455,6 +501,8 @@ float block_sad(int2 coord, int2 disp, int half_block) {
             float4 prev_p = prev_level[pp];
             float4 curr_p = curr_level[cp];
             sad += abs(prev_p.r - curr_p.r) + abs(prev_p.g - curr_p.g) + abs(prev_p.b - curr_p.b);
+            // 早退（R1）：已达上限即不可能优于当前最优候选，提前返回省剩余累加
+            if (sad >= sad_limit) return sad;
         }
     }
     return sad;
@@ -466,6 +514,12 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
 
     float2 init = initial_flow[coord];
+    // R1 静态像素跳过：初值光流亚像素级静止（L1 范数 < 0.25）且开关打开时，
+    // 直接输出初值，跳过 ±search_radius 邻域穷举（(2r+1)² 次块 SAD）与亚像素拟合
+    if (refine_static_skip != 0 && abs(init.x) + abs(init.y) < 0.25f) {
+        flow_output[coord] = init;
+        return;
+    }
     float2 best_flow = init;
     float min_sad = 1e10;
     int half_block = block_size / 2;
@@ -475,7 +529,8 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     for (int sy = -search_radius; sy <= search_radius; ++sy) {
         for (int sx = -search_radius; sx <= search_radius; ++sx) {
             int2 disp = int2(base_x + sx, base_y + sy);
-            float sad = block_sad(coord, disp, half_block);
+            // R1 SAD 早退：上限传当前 min_sad（首个候选 min_sad=1e10 等效不早退）
+            float sad = block_sad(coord, disp, half_block, min_sad);
 
             if (sad < min_sad) {
                 min_sad = sad;
@@ -498,10 +553,11 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         int y_lo = base_y - search_radius;
         int y_hi = base_y + search_radius;
         float sad0 = min_sad;
-        float sad_xm = block_sad(coord, int2(clamp(bx - 1, x_lo, x_hi), by), half_block);
-        float sad_xp = block_sad(coord, int2(clamp(bx + 1, x_lo, x_hi), by), half_block);
-        float sad_ym = block_sad(coord, int2(bx, clamp(by - 1, y_lo, y_hi)), half_block);
-        float sad_yp = block_sad(coord, int2(bx, clamp(by + 1, y_lo, y_hi)), half_block);
+        // 拟合段传 1e10 不早退（R1）：不影响 argmin，保持 R11 拟合语义不变
+        float sad_xm = block_sad(coord, int2(clamp(bx - 1, x_lo, x_hi), by), half_block, 1e10);
+        float sad_xp = block_sad(coord, int2(clamp(bx + 1, x_lo, x_hi), by), half_block, 1e10);
+        float sad_ym = block_sad(coord, int2(bx, clamp(by - 1, y_lo, y_hi)), half_block, 1e10);
+        float sad_yp = block_sad(coord, int2(bx, clamp(by + 1, y_lo, y_hi)), half_block, 1e10);
 
         float denom_x = sad_xm - 2.0 * sad0 + sad_xp;
         float denom_y = sad_ym - 2.0 * sad0 + sad_yp;

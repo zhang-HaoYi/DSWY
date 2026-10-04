@@ -39,6 +39,20 @@
 //   local_size 8×8（HLSL [numthreads(8,8,1)]），
 //   每本层输出像素一个全局 ID，coord = tile_offset + 全局 ID，
 //   coord.x ≥ tile_end_x 或 coord.y ≥ tile_end_y 直接返回
+//
+// ═════════════ 倍率自适应变体（k_flow_upsample_scale_*，R1 修复）═════════════
+//
+// 职责（与 2× 专用算子的差异仅采样坐标与幅值缩放数学）：
+// - 任意整数倍率上采样（dst = src × k，k∈{2,4,8}，金字塔顶层流 → 整图流），
+//   供 DX12 合并插帧 low_res_backward 的反向整图 upsample 批使用——2× 专用
+//   算子写死 s=coord*0.5 / up*2.0，levels>=3 时（src/dst 为 1/4、1/8）采样
+//   坐标错倍、流幅值应 ×dst/src 实仅 ×2，反向流全链被污染，故独立成算子，
+//   原金字塔 2× 路径不动（逐位不变）
+// - 采样坐标（像素中心对齐）：s = (coord+0.5) × src/dst − 0.5，
+//   双线性 4 邻域（floor/fract + clamp），与 2× 算子同风格；
+// - 流幅值按分辨率倍率缩放：×(dst/src)（逐维独立），2× 时恰为 ×2 与
+//   2× 算子幅值语义一致
+// - binding / push constant / cbuffer / 线程映射与 2× 算子完全一致
 
 #pragma once
 
@@ -144,6 +158,115 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 
     float2 up = lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
     dst_flow[coord] = up * 2.0;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Flow Upsample Scale（GLSL 430，R1 倍率自适应变体）
+// 任意整数倍率（dst = src × k）上采样：采样坐标像素中心对齐
+// s = (coord+0.5) × src/dst − 0.5，双线性 4 邻域（与 2× 算子同风格），
+// 流幅值 ×(dst/src)；binding / push constants 与 k_flow_upsample_glsl 一致
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_flow_upsample_scale_glsl = R"(
+#version 430
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(rg32f, binding = 0) uniform image2D src_flow;
+layout(rg32f, binding = 1) uniform writeonly image2D dst_flow;
+
+uniform int push_constant_1_0;  // src_width
+uniform int push_constant_1_1;  // src_height
+uniform int push_constant_1_2;  // dst_width
+uniform int push_constant_1_3;  // dst_height
+uniform int push_constant_1_4;  // tile_offset_x
+uniform int push_constant_1_5;  // tile_offset_y
+uniform int push_constant_1_6;  // tile_end_x
+uniform int push_constant_1_7;  // tile_end_y
+
+void main() {
+    int src_width = push_constant_1_0;
+    int src_height = push_constant_1_1;
+    int dst_width = push_constant_1_2;
+    int dst_height = push_constant_1_3;
+    int tile_offset_x = push_constant_1_4;
+    int tile_offset_y = push_constant_1_5;
+    int tile_end_x = push_constant_1_6;
+    int tile_end_y = push_constant_1_7;
+
+    ivec2 coord = ivec2(tile_offset_x, tile_offset_y) + ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
+
+    // 倍率自适应采样坐标（像素中心对齐）：2× 时 s = coord*0.5 − 0.25，
+    // k 倍时 s = (coord+0.5)/k − 0.5
+    vec2 s = (vec2(coord) + 0.5) * vec2(src_width, src_height)
+             / vec2(dst_width, dst_height) - 0.5;
+    ivec2 p0 = ivec2(floor(s));
+    vec2 f = fract(s);
+
+    // 双线性 4 邻域（clamp 到上层流场边界，与 2× 算子同风格）
+    ivec2 c00 = clamp(p0,                 ivec2(0), ivec2(src_width-1, src_height-1));
+    ivec2 c10 = clamp(p0 + ivec2(1, 0),   ivec2(0), ivec2(src_width-1, src_height-1));
+    ivec2 c01 = clamp(p0 + ivec2(0, 1),   ivec2(0), ivec2(src_width-1, src_height-1));
+    ivec2 c11 = clamp(p0 + ivec2(1, 1),   ivec2(0), ivec2(src_width-1, src_height-1));
+
+    vec2 v00 = imageLoad(src_flow, c00).xy;
+    vec2 v10 = imageLoad(src_flow, c10).xy;
+    vec2 v01 = imageLoad(src_flow, c01).xy;
+    vec2 v11 = imageLoad(src_flow, c11).xy;
+
+    vec2 up = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+    // 流幅值按分辨率倍率缩放（逐维）：k 倍分辨率对应 k 倍位移
+    vec2 scale = vec2(dst_width, dst_height) / vec2(src_width, src_height);
+    imageStore(dst_flow, coord, vec4(up * scale, 0.0, 1.0));
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Flow Upsample Scale（DX12/HLSL，R1 倍率自适应变体）
+// 与 k_flow_upsample_scale_glsl 语义一致
+// register: u0=src_flow, u1=dst_flow
+// cbuffer b0 (FlowUpsampleParams)：与 k_flow_upsample_hlsl 同序（8 个 int）
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_flow_upsample_scale_hlsl = R"(
+RWTexture2D<float2> src_flow : register(u0);
+RWTexture2D<float2> dst_flow : register(u1);
+
+cbuffer FlowUpsampleParams : register(b0) {
+    int src_width;
+    int src_height;
+    int dst_width;
+    int dst_height;
+    int tile_offset_x;
+    int tile_offset_y;
+    int tile_end_x;
+    int tile_end_y;
+};
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int2 coord = int2(tile_offset_x, tile_offset_y) + int2(DTid.xy);
+    if (coord.x >= tile_end_x || coord.y >= tile_end_y) return;
+
+    // 倍率自适应采样坐标（像素中心对齐），双线性 4 邻域
+    float2 s = (float2(coord) + 0.5) * float2(src_width, src_height)
+               / float2(dst_width, dst_height) - 0.5;
+    int2 p0 = int2(floor(s));
+    float2 f = frac(s);
+
+    int2 c00 = clamp(p0,               int2(0, 0), int2(src_width-1, src_height-1));
+    int2 c10 = clamp(p0 + int2(1, 0),  int2(0, 0), int2(src_width-1, src_height-1));
+    int2 c01 = clamp(p0 + int2(0, 1),  int2(0, 0), int2(src_width-1, src_height-1));
+    int2 c11 = clamp(p0 + int2(1, 1),  int2(0, 0), int2(src_width-1, src_height-1));
+
+    float2 v00 = src_flow[c00];
+    float2 v10 = src_flow[c10];
+    float2 v01 = src_flow[c01];
+    float2 v11 = src_flow[c11];
+
+    float2 up = lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+    // 流幅值按分辨率倍率缩放（逐维）
+    float2 scale = float2(dst_width, dst_height) / float2(src_width, src_height);
+    dst_flow[coord] = up * scale;
 }
 )";
 

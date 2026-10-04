@@ -78,6 +78,14 @@ inline const char* get_flow_upsample_shader(gpu_backend_type backend) {
            k_flow_upsample_hlsl : k_flow_upsample_glsl;
 }
 
+// 光流初值上采样·倍率自适应变体（R1）：任意整数倍率（dst = src × k），
+// 供 DX12 合并插帧 low_res_backward 反向整图 upsample 批使用；
+// directx12 走 HLSL，其余后端走 GLSL
+inline const char* get_flow_upsample_scale_shader(gpu_backend_type backend) {
+    return (backend == gpu_backend_type::directx12) ?
+           k_flow_upsample_scale_hlsl : k_flow_upsample_scale_glsl;
+}
+
 // 光流场中值滤波（R8）：directx12 走 HLSL，其余后端走 GLSL
 inline const char* get_flow_median_shader(gpu_backend_type backend) {
     return (backend == gpu_backend_type::directx12) ?

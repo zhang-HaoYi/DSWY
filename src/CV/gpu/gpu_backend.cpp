@@ -101,12 +101,13 @@ inline uint64_t make_tex_cache_key(int width, int height, rhi::texture_format fo
 }
 
 // LRU 容量（R9：8 → 32 → 64）：插帧合并中间纹理入缓存后，单次调用最大并存键数
-// 38（levels==4、N=4、apply_median=true、occlusion_aware=true 最坏情况，见
-// make_layer_slot/make_frame_slot/make_vis_slot 处对照表；levels==3 为 32）。
+// 40（levels==4、N=4、apply_median=true、occlusion_aware=true、low_res_backward=
+// true 最坏情况，见 make_layer_slot/make_frame_slot/make_vis_slot/
+// make_low_res_bwd_slot 处对照表；R1 前为 38，R1 新增反向整图流 + 中值输出 2 键）。
 // 32 时余量仅 2，而缓存为全库共享——与其他算子
 // （放大/CAS 等）混用时其残留键会挤占余量，可能把插帧在用对象驱逐出去；调用
 // 中途触发 LRU 驱逐，被驱逐对象立即析构而后续批仍持有引用即悬垂（get_or_create
-// 驱逐语义见 lru_cache）。64 = 插帧最大并存 38 键 + 其他算子残留余量；显存代价
+// 驱逐语义见 lru_cache）。64 = 插帧最大并存 40 键 + 其他算子残留余量；显存代价
 // 可控：64 张 640×480 RGBA8 纹理上限约 100-150MB，可接受
 constexpr size_t k_tex_cache_capacity = 64;
 
@@ -185,12 +186,13 @@ cv::Mat convert_back_from_rgba(const cv::Mat& output, int original_channels) {
 //   64..126、逐帧段 128..157 互不重叠）
 //
 // 最大并存键数验证（levels==4、N=4、apply_median=true、occlusion_aware=true
-// 最坏组合，R13）：
+// 最坏组合，R13；R1 low_res_backward=true 再 +2：反向整图流 + 反向中值输出）：
 //   prev/curr 2（通用段）+ 层帧 6 + 层流 8 + 初值 6 + median 2 + warp 8 + blend 4
-//   + vis 2（visMap 原始/中值各 1）
-//   = 38 < LRU 容量 64 ✓（levels==3 → 32；levels==2 → 26；levels==1 → 20；
-//   apply_median=false 再 -2；occlusion_aware=false 再 -2；N=1 → 29；
-//   各槽位值域 64..126 / 128..157 / 160..161 与通用段 0..15 互不重叠，不冲突）
+//   + vis 2（visMap 原始/中值各 1）+ R1 低分辨率反向流 2
+//   = 40 < LRU 容量 64 ✓（levels==3 → 34；levels==2 → 28；levels==1 → 20；
+//   apply_median=false 再 -2；occlusion_aware=false 再 -2；N=1 → 31；
+//   各槽位值域 64..127 / 128..157 / 160..161 / 164..165 与通用段 0..15 互不
+//   重叠，不冲突）
 // N > 4（factor > 5，公开 API 未设上限）：index 超出逐帧段编码范围，且总键数
 //   将超容量 → 逐帧输出退回局部持有（R7 行为），逐层纹理仍入缓存（数量与 N 无关）
 inline uint32_t make_layer_slot(uint32_t level, uint32_t direction, uint32_t kind) {
@@ -203,6 +205,16 @@ inline uint32_t make_frame_slot(uint32_t index, uint32_t kind, uint32_t directio
 // 中值输出，均为单张 rg32f 整图尺寸——正反两通道打包 x=vis_fwd/y=vis_bwd）
 inline uint32_t make_vis_slot(uint32_t kind) {
     return 160u + kind;
+}
+// 【低分辨率反向流段】（R1）：slot = 164 + kind，仅 DX12 合并插帧
+// low_res_backward=true 且 multi_level 时占用——
+//   kind 0 = flow_bwd_full（反向整图流 rg32f，顶层 full-search 输出一次
+//           upsample 到整图，替代反向逐层链）；
+//   kind 1 = flow_bwd_median（apply_median 时对 flow_bwd_full 的中值输出，
+//           warp 反向分支/一致性批读）
+// 与通用段 0..15、逐层段 64..127、逐帧段 128..157、可见性段 160..161 互不重叠
+inline uint32_t make_low_res_bwd_slot(uint32_t kind) {
+    return 164u + kind;
 }
 // 逐帧输出入缓存的中帧数上限（index 0..3 对应槽位 128..157；N 超限走局部持有）
 constexpr size_t k_max_cached_middle_frames = 4;
@@ -357,13 +369,14 @@ inline std::vector<uint32_t> make_flow_push_constants(
     };
 }
 
-// FlowRefineParams（cbuffer b0，R4）共 9 个 int：width/height/block_size/
+// FlowRefineParams（cbuffer b0，R4）共 10 个 int：width/height/block_size/
 // search_radius + 4 个 tile 参数 + flow_subpixel（R11 亚像素拟合开关 0/1）
-// 收尾，顺序与 HLSL cbuffer 声明及 GLSL push_constant_1_0..1_8 严格一致
+// + refine_static_skip（R1 静态像素跳过开关 0/1）收尾，顺序与 HLSL cbuffer
+// 声明及 GLSL push_constant_1_0..1_9 严格一致
 inline std::vector<uint32_t> make_flow_refine_push_constants(
     int width, int height, int block_size, int search_radius,
     int tile_offset_x, int tile_offset_y, int tile_end_x, int tile_end_y,
-    bool flow_subpixel = true) {
+    bool flow_subpixel = true, bool refine_static_skip = true) {
     return {
         static_cast<uint32_t>(width),
         static_cast<uint32_t>(height),
@@ -373,7 +386,8 @@ inline std::vector<uint32_t> make_flow_refine_push_constants(
         static_cast<uint32_t>(tile_offset_y),
         static_cast<uint32_t>(tile_end_x),
         static_cast<uint32_t>(tile_end_y),
-        static_cast<uint32_t>(flow_subpixel ? 1 : 0)
+        static_cast<uint32_t>(flow_subpixel ? 1 : 0),
+        static_cast<uint32_t>(refine_static_skip ? 1 : 0)
     };
 }
 
@@ -468,6 +482,14 @@ inline int make_pyramid_levels(int requested, int width, int height) {
         --levels;
     }
     return levels;
+}
+
+// 块匹配块边长 clamp（R1）：config.block_size 参数化（R1 前硬编码 8），
+// 非法值（<4、>16 或奇数）回退 8；full-search 与 refine 共用同一 clamp 结果，
+// 保证同一调用内两着色器块窗口一致
+inline int make_block_size(int requested) {
+    if (requested < 4 || requested > 16 || (requested % 2) != 0) return 8;
+    return requested;
 }
 
 // 构造 RGBA 金字塔各层：层 0 = 原图，层 l = 上一层 cv::pyrDown（支持 CV_8UC4）
@@ -638,6 +660,8 @@ cv::Mat compute_optical_flow_opengl_impl(rhi::device* device,
     // 粗到细金字塔（R4）：层数 clamp [1,4] 后按"每层至少 32×32"收缩；
     // levels==1 退化为单次全搜索（与 R1~R3 行为完全一致）
     const int levels = make_pyramid_levels(config.pyramid_levels, width, height);
+    // 块匹配块边长（R1 参数化）：clamp [4,16] 且偶数，非法回退 8
+    const int block_size = make_block_size(config.block_size);
 
     cv::Mat prev_rgba = convert_to_rgba(prev);
     cv::Mat curr_rgba = convert_to_rgba(curr);
@@ -735,14 +759,17 @@ cv::Mat compute_optical_flow_opengl_impl(rhi::device* device,
                 const int end_y = std::min(offset_y + grid.tile_h, lh);
 
                 if (refine) {
-                    // FlowRefineParams：9 个 int（无 float），末位 flow_subpixel
+                    // FlowRefineParams：10 个 int（无 float），末两位 flow_subpixel/
+                    // refine_static_skip；block_size 参数化（R1，clamp [4,16] 偶数）
                     disp->set_push_constants(make_flow_refine_push_constants(
-                        lw, lh, 8, k_flow_refine_search_radius,
-                        offset_x, offset_y, end_x, end_y, config.flow_subpixel));
+                        lw, lh, block_size, k_flow_refine_search_radius,
+                        offset_x, offset_y, end_x, end_y, config.flow_subpixel,
+                        config.refine_static_skip));
                 } else {
-                    // FlowParams：块匹配参数与 DX12 路径一致 block_size=8，max_disp=16.0f
+                    // FlowParams：块匹配参数与 DX12 路径一致 max_disp=16.0f；
+                    // block_size 参数化（R1，clamp [4,16] 偶数）
                     disp->set_push_constants(make_flow_push_constants(
-                        lw, lh, 8, 16.0f, offset_x, offset_y, end_x, end_y,
+                        lw, lh, block_size, 16.0f, offset_x, offset_y, end_x, end_y,
                         config.flow_subpixel));
                 }
 
@@ -1609,6 +1636,8 @@ cv::Mat compute_optical_flow_dx12_impl(rhi::device* device,
     // 粗到细金字塔（R4）：层数 clamp [1,4] 后按"每层至少 32×32"收缩；
     // levels==1 退化为单次全搜索（与 R1~R3 行为完全一致）
     const int levels = make_pyramid_levels(config.pyramid_levels, width, height);
+    // 块匹配块边长（R1 参数化）：clamp [4,16] 且偶数，非法回退 8
+    const int block_size = make_block_size(config.block_size);
 
     try {
         Dx12ComputeFramework fw;
@@ -1742,17 +1771,20 @@ cv::Mat compute_optical_flow_dx12_impl(rhi::device* device,
                     const int end_y = std::min(offset_y + grid.tile_h, lh);
 
                     if (refine) {
-                        // FlowRefineParams（cbuffer b0）共 9 个 int，顺序与 HLSL
-                        // cbuffer 声明严格一致（公共构造），末位 flow_subpixel
+                        // FlowRefineParams（cbuffer b0）共 10 个 int，顺序与 HLSL
+                        // cbuffer 声明严格一致（公共构造），末两位 flow_subpixel/
+                        // refine_static_skip；block_size 参数化（R1）
                         disp->set_push_constants(make_flow_refine_push_constants(
-                            lw, lh, 8, k_flow_refine_search_radius,
-                            offset_x, offset_y, end_x, end_y, config.flow_subpixel));
+                            lw, lh, block_size, k_flow_refine_search_radius,
+                            offset_x, offset_y, end_x, end_y, config.flow_subpixel,
+                            config.refine_static_skip));
                     } else {
                         // FlowParams（cbuffer b0）共 9 个：width/height/block_size +
                         // 4 个 tile 参数（7 个 int 在前），max_disp（float，按位拷入）
-                        // + flow_subpixel 收尾，顺序与 HLSL cbuffer 声明严格一致（公共构造）
+                        // + flow_subpixel 收尾，顺序与 HLSL cbuffer 声明严格一致（公共构造）；
+                        // block_size 参数化（R1）
                         disp->set_push_constants(make_flow_push_constants(
-                            lw, lh, 8, 16.0f, offset_x, offset_y, end_x, end_y,
+                            lw, lh, block_size, 16.0f, offset_x, offset_y, end_x, end_y,
                             config.flow_subpixel));
                     }
 
@@ -2236,6 +2268,15 @@ cv::Mat cas_sharpen_dx12_impl(rhi::device* device,
 //        批内依赖：读 ⑤初值（跨批已同步）；两次 dispatch 纹理互不相交，无依赖
 //   各层 flow 正反向全程 GPU 内流转，不回 CPU（层间上采样亦 GPU 化）。
 //
+// R1 低分辨率反向流（low_res_backward=true 且 multi_level）：③~⑥ 各批只录
+// 正向半批（反向 upsample/refine 跳过），循环后新增 1 个反向 upsample 批
+//（flow_out_bwd[top] → flow_bwd_full 整图）；⑦ median 批反向分支改为对
+// flow_bwd_full 跑中值输出 flow_bwd_median（apply_median=false 时 ⑧ warp
+// 反向分支直读 flow_bwd_full，⑦½ 一致性批输入同 warp）；levels==1 或开关
+// 关闭走原路径（上表批结构不变）。新增 staging 槽位 164/165，①⑩段过渡/
+// 归位按 low_res_bwd 分支配对。批数变化：levels==2 时原 ③~⑥ 4 批 → 3 批
+//（2 个正向半批 + 1 个反向整图 upsample 批）
+//
 // 描述符写入时机与 view 生命周期核查（R5 结论修正，原结论有致命漏洞）：
 // dx12_descriptor_set::write 在录制期（dispatch → ensure_descriptor_set →
 // set->write → update_descriptor_heaps）即调用 CreateUnorderedAccessView 将
@@ -2278,6 +2319,7 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
     rhi::device* device,
     rhi::compute_shader_dispatcher* flow_dispatcher,
     rhi::compute_shader_dispatcher* flow_upsample_dispatcher,
+    rhi::compute_shader_dispatcher* flow_upsample_scale_dispatcher,
     rhi::compute_shader_dispatcher* flow_refine_dispatcher,
     rhi::compute_shader_dispatcher* flow_median_dispatcher,
     rhi::compute_shader_dispatcher* flow_consistency_dispatcher,
@@ -2317,6 +2359,15 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
     }
     const bool multi_level = (levels >= 2);
     const int top = levels - 1;  // 最粗层（full-search 层）索引
+    // R1：块匹配块边长（clamp [4,16] 且偶数，非法回退 8），full-search 与
+    // refine 共用同一值
+    const int block_size = make_block_size(config.block_size);
+    // R1：低分辨率反向流开关——仅 multi_level 且 config.low_res_backward 时
+    // 走新路径：反向流只在顶层 full-search，跳过反向逐层 upsample+refine 批，
+    // 顶层流一次 upsample 到整图；levels==1 或开关关闭完全走原路径（行为不变）。
+    // 注意：multi_level 蕴含 TypedUAVLoadAdditionalFormats 可用（调用方不支持
+    // 时已强制 levels==1），故 flow_bwd_full 的 rg32f UAV 读安全
+    const bool low_res_bwd = multi_level && config.low_res_backward;
     // 各层尺寸（层 l = 层 l-1 pyrDown (d+1)/2，与 build_pyramid 构造一致；
     // levels≤4，索引 0..levels-1 有效。make_pyramid_levels 已保证最粗层每维
     // ≥ k_flow_min_level_dim=32（小图自动降层），各层尺寸天然 ≥1，无需额外保护）
@@ -2449,6 +2500,24 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                 cache, fw.dx12_dev->get_d3d12_device(), width, height,
                 rhi::texture_format::r32g32_float, make_vis_slot(1), false);
         }
+        // R1：低分辨率反向流整图 staging（low_res_bwd 时才创建，零关闭开销）：
+        //   flow_bwd_full = 顶层反向流一次 upsample 到整图（低分辨率反向流段槽位
+        //     164，供 ⑦ median 反向分支 / ⑦½ 一致性 / ⑧ warp 反向分支读）；
+        //   flow_bwd_median = apply_median 时对 flow_bwd_full 的中值输出（槽位
+        //     165，warp 反向分支读）。此时原 flow_median_bwd 不再写入（warp 反向
+        //     分支不再读它），其 UAV 过渡/归位保持（空过渡无害，生命周期统一）
+        rhi::directx12::dx12_texture_staging* flow_bwd_full = nullptr;
+        rhi::directx12::dx12_texture_staging* flow_bwd_median = nullptr;
+        if (low_res_bwd) {
+            flow_bwd_full = &acquire_dx12_staging_slot(
+                cache, fw.dx12_dev->get_d3d12_device(), width, height,
+                rhi::texture_format::r32g32_float, make_low_res_bwd_slot(0), false);
+            if (apply_median) {
+                flow_bwd_median = &acquire_dx12_staging_slot(
+                    cache, fw.dx12_dev->get_d3d12_device(), width, height,
+                    rhi::texture_format::r32g32_float, make_low_res_bwd_slot(1), false);
+            }
+        }
         bool staging_ok = true;
         for (int l = 0; l < levels; ++l) {
             flow_out_fwd[l] = &acquire_dx12_staging_slot(
@@ -2497,7 +2566,10 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                                      return p != nullptr;
                                  }) &&
                      (!apply_median || (flow_median_fwd && flow_median_bwd)) &&
-                     (!occlusion_aware || (vis_map_staging && vis_median_staging));
+                     (!occlusion_aware || (vis_map_staging && vis_median_staging)) &&
+                     // R1：低分辨率反向流 staging（low_res_bwd 时要求创建成功）
+                     (!low_res_bwd || flow_bwd_full) &&
+                     (!(low_res_bwd && apply_median) || flow_bwd_median);
         if (!staging_ok) {
             print(MES::_err, "<CV_GPU> 合并插帧创建中间staging失败");
             return {};
@@ -2626,7 +2698,7 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                     const int end_x = std::min(offset_x + grid.tile_w, fw_w);
                     const int end_y = std::min(offset_y + grid.tile_h, fw_h);
                     flow_dispatcher->set_push_constants(make_flow_push_constants(
-                        fw_w, fw_h, 8, 16.0f, offset_x, offset_y, end_x, end_y,
+                        fw_w, fw_h, block_size, 16.0f, offset_x, offset_y, end_x, end_y,
                         config.flow_subpixel));
                     auto result = flow_dispatcher->dispatch_global(
                         static_cast<uint32_t>(end_x - offset_x),
@@ -2644,7 +2716,11 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
         // ---- ③ upsample pass：上层流 ×2 双线性上采样为本层初值（R5 新增） ----
         // views：批作用域保活容器（见 run_batch 内陷阱注释），创建直接进容器
         // 尺寸参数化（R6）：src=上层（粗）流尺寸，dst=本层（细）输出尺寸
-        auto record_upsample_pass = [&](rhi::directx12::dx12_texture_staging& src_stg,
+        // R1 修复：dispatcher 参数化——金字塔 2× 批传 flow_upsample_dispatcher，
+        // low_res_backward 反向整图批传 flow_upsample_scale_dispatcher（倍率
+        // 自适应，levels>=3 时 2× 算子坐标/幅值倍率错误）
+        auto record_upsample_pass = [&](rhi::compute_shader_dispatcher* ups_disp,
+                                        rhi::directx12::dx12_texture_staging& src_stg,
                                         rhi::directx12::dx12_texture_staging& dst_stg,
                                         int src_w, int src_h, int dst_w, int dst_h,
                                         view_keepalive_list& views) -> bool {
@@ -2657,12 +2733,12 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                 print(MES::_err, "<CV_GPU> 合并插帧创建纹理视图失败");
                 return false;
             }
-            if (!flow_upsample_dispatcher->create_and_bind_descriptor_set(bindings_2)) {
+            if (!ups_disp->create_and_bind_descriptor_set(bindings_2)) {
                 print(MES::_err, "<CV_GPU> 合并插帧创建描述符集失败");
                 return false;
             }
-            flow_upsample_dispatcher->bind_storage_image(0, &src_view);
-            flow_upsample_dispatcher->bind_storage_image(1, &dst_view);
+            ups_disp->bind_storage_image(0, &src_view);
+            ups_disp->bind_storage_image(1, &dst_view);
 
             // tile 按本层（输出）尺寸切分，local_size 与光流一致 8×8
             const tile_grid grid = make_tile_grid(
@@ -2673,10 +2749,10 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                     const int offset_y = ty * grid.tile_h;
                     const int end_x = std::min(offset_x + grid.tile_w, dst_w);
                     const int end_y = std::min(offset_y + grid.tile_h, dst_h);
-                    flow_upsample_dispatcher->set_push_constants(
+                    ups_disp->set_push_constants(
                         make_flow_upsample_push_constants(
                             src_w, src_h, dst_w, dst_h, offset_x, offset_y, end_x, end_y));
-                    auto result = flow_upsample_dispatcher->dispatch_global(
+                    auto result = ups_disp->dispatch_global(
                         static_cast<uint32_t>(end_x - offset_x),
                         static_cast<uint32_t>(end_y - offset_y));
                     if (!result.success) {
@@ -2730,8 +2806,9 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                     const int end_y = std::min(offset_y + grid.tile_h, rh);
                     flow_refine_dispatcher->set_push_constants(
                         make_flow_refine_push_constants(
-                            rw, rh, 8, k_flow_refine_search_radius,
-                            offset_x, offset_y, end_x, end_y, config.flow_subpixel));
+                            rw, rh, block_size, k_flow_refine_search_radius,
+                            offset_x, offset_y, end_x, end_y, config.flow_subpixel,
+                            config.refine_static_skip));
                     auto result = flow_refine_dispatcher->dispatch_global(
                         static_cast<uint32_t>(end_x - offset_x),
                         static_cast<uint32_t>(end_y - offset_y));
@@ -3040,6 +3117,15 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             fw.record_uav_transition(*vis_map_staging);
             fw.record_uav_transition(*vis_median_staging);
         }
+        // R1：低分辨率反向流 staging UAV 过渡（新增 upsample 批写 flow_bwd_full、
+        // ⑦ median 批写 flow_bwd_median，下游一致性/warp 批读；low_res_bwd=false
+        // 时不创建也不做，避免对空指针调用）
+        if (low_res_bwd) {
+            fw.record_uav_transition(*flow_bwd_full);
+            if (apply_median) {
+                fw.record_uav_transition(*flow_bwd_median);
+            }
+        }
         for (size_t i = 0; i < frame_count; ++i) {
             fw.record_uav_transition(*out1_staging[i]);
             fw.record_uav_transition(*out2_staging[i]);
@@ -3071,33 +3157,60 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
                 })) return {};
             // ③~⑥ 逐层 upsample+refine（自粗至细：每层一个 upsample 批 + 一个
             // refine 批，层间不再回 CPU；levels==2 时循环仅跑 L1→L0 一轮，
-            // 批序与纹理流转与 R5 完全一致）
+            // 批序与纹理流转与 R5 完全一致）。
+            // R1 low_res_bwd：反向流不做逐层细化，各批只录正向半批
+            //（反向整图流在循环后由顶层流一次 upsample 得到）
             for (int l = top; l >= 1; --l) {
                 // upsample 批：层 l 流 ×2 上采样为层 l-1 初值
-                if (!run_batch(flow_upsample_dispatcher, "flow-upsample", 4,
+                //（reserve：正向+反向 2 pass × 2 view = 4；low_res_bwd 仅正向 1 pass = 2）
+                if (!run_batch(flow_upsample_dispatcher, "flow-upsample",
+                               low_res_bwd ? 2 : 4,
                                [&](view_keepalive_list& views) -> bool {
-                        return record_upsample_pass(
+                        bool ok = record_upsample_pass(
+                                   flow_upsample_dispatcher,
                                    *flow_out_fwd[l], *init_fwd[l - 1],
                                    level_w[l], level_h[l], level_w[l - 1], level_h[l - 1],
-                                   views) &&
-                               record_upsample_pass(
+                                   views);
+                        if (!ok || low_res_bwd) return ok;
+                        return record_upsample_pass(
+                                   flow_upsample_dispatcher,
                                    *flow_out_bwd[l], *init_bwd[l - 1],
                                    level_w[l], level_h[l], level_w[l - 1], level_h[l - 1],
                                    views);
                     })) return {};
                 // refine 批：层 l-1 帧 + 初值邻域 ±2 局部搜索精化层 l-1 流
-                if (!run_batch(flow_refine_dispatcher, "flow-refine", 8,
+                //（reserve：正向+反向 2 pass × 4 view = 8；low_res_bwd 仅正向 1 pass = 4）
+                if (!run_batch(flow_refine_dispatcher, "flow-refine",
+                               low_res_bwd ? 4 : 8,
                                [&](view_keepalive_list& views) -> bool {
-                        return record_refine_pass(
+                        bool ok = record_refine_pass(
                                    prev_frame_at(l - 1), curr_frame_at(l - 1),
                                    *init_fwd[l - 1], *flow_out_fwd[l - 1],
-                                   level_w[l - 1], level_h[l - 1], views) &&
-                               record_refine_pass(
+                                   level_w[l - 1], level_h[l - 1], views);
+                        if (!ok || low_res_bwd) return ok;
+                        return record_refine_pass(
                                    curr_frame_at(l - 1), prev_frame_at(l - 1),
                                    *init_bwd[l - 1], *flow_out_bwd[l - 1],
                                    level_w[l - 1], level_h[l - 1], views);
                     })) return {};
             }
+            // R1 低分辨率反向流：反向顶层流一次 upsample 到整图（rg32f，
+            // flow_out_bwd[top] → flow_bwd_full），替代反向逐层链——原 (levels-1)
+            // 个反向 upsample 批 + (levels-1) 个反向 refine 批省为 1 个 upsample 批。
+            // R1 修复：倍率 = 2^(levels-1)（levels==2 为 2×、3 为 4×、4 为 8×），
+            // 改用倍率自适应算子（2× 算子写死 s=coord*0.5 / ×2，levels>=3 时
+            // 采样坐标错倍且幅值仅 ×2 污染下游 median/一致性/warp 全链）
+            // 批内依赖：读 ② full-search 输出（跨批已同步）；批间：⑦/⑦½/⑧ 读
+            // 本批输出（end 同步保障）
+            if (low_res_bwd &&
+                !run_batch(flow_upsample_scale_dispatcher, "flow-upsample-bwd-full", 2,
+                           [&](view_keepalive_list& views) -> bool {
+                    // 单 pass × 每 pass 2 view = 2（reserve 容量核对一致）
+                    return record_upsample_pass(
+                               flow_upsample_scale_dispatcher,
+                               *flow_out_bwd[top], *flow_bwd_full,
+                               level_w[top], level_h[top], width, height, views);
+                })) return {};
         } else {
             // levels==1：full-search 直接输出整图流（跳过 upsample/refine 批）
             if (!run_batch(flow_dispatcher, "full-search", 6,
@@ -3118,15 +3231,24 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             !run_batch(flow_median_dispatcher, "flow-median", 4,
                        [&](view_keepalive_list& views) -> bool {
                 // 正反 2 pass × 每 pass 2 view = 4（reserve 容量核对一致）
+                // R1 low_res_bwd：反向分支改为对反向整图流 flow_bwd_full 跑中值，
+                // 输出到新 flow_bwd_median（原 flow_median_bwd 此时不再写入）
                 return record_median_pass(*flow_out_fwd[0], *flow_median_fwd, views) &&
-                       record_median_pass(*flow_out_bwd[0], *flow_median_bwd, views);
+                       record_median_pass(low_res_bwd ? *flow_bwd_full
+                                                      : *flow_out_bwd[0],
+                                          low_res_bwd ? *flow_bwd_median
+                                                      : *flow_median_bwd,
+                                          views);
             })) return {};
         // warp 流输入选择：apply_median 时为 median 输出（原 refine 输出退为
-        // median 输入），否则直读 refine/full-search 输出（R7 行为）
+        // median 输入），否则直读 refine/full-search 输出（R7 行为）；
+        // R1 low_res_bwd：反向分支改读低分辨率反向整图流（median 中值输出 /
+        // 未开 median 时直读 flow_bwd_full）
         rhi::directx12::dx12_texture_staging& warp_flow_fwd =
             apply_median ? *flow_median_fwd : *flow_out_fwd[0];
         rhi::directx12::dx12_texture_staging& warp_flow_bwd =
-            apply_median ? *flow_median_bwd : *flow_out_bwd[0];
+            low_res_bwd ? (apply_median ? *flow_bwd_median : *flow_bwd_full)
+                        : (apply_median ? *flow_median_bwd : *flow_out_bwd[0]);
         // ⑦½ 一致性批（R10，R13 输出合单张 rg32f）：单 dispatch 一次产出正反
         // 两通道可见性图 visMap（3 view：读正反流、写单张 visMap，x=vis_fwd/
         // y=vis_bwd，批内读写纹理互不相交无依赖）→ end（同步 +1）
@@ -3237,6 +3359,14 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
             fw.record_retire_upload(*vis_map_staging);
             fw.record_retire_upload(*vis_median_staging);
         }
+        // R1：低分辨率反向流 staging 归位（与 ① 段过渡配对，下帧 COMMON 假设成立；
+        // low_res_bwd=false 时不创建不做）
+        if (low_res_bwd) {
+            fw.record_retire_upload(*flow_bwd_full);
+            if (apply_median) {
+                fw.record_retire_upload(*flow_bwd_median);
+            }
+        }
         for (size_t i = 0; i < frame_count; ++i) {
             fw.record_retire_upload(*out1_staging[i]);
             fw.record_retire_upload(*out2_staging[i]);
@@ -3269,11 +3399,12 @@ std::vector<cv::Mat> generate_interpolated_frames_dx12_impl(
 }
 
 // 单中间帧包装（R5/R6 原入口语义保持）：单时刻转发多帧 impl（N=1），dispatch
-// 结构与同步次数不变；R10 occlusion_aware 透传
+// 结构与同步次数不变；R10 occlusion_aware 透传；R1 倍率自适应 upsample 透传
 cv::Mat generate_interpolated_frame_dx12_impl(
     rhi::device* device,
     rhi::compute_shader_dispatcher* flow_dispatcher,
     rhi::compute_shader_dispatcher* flow_upsample_dispatcher,
+    rhi::compute_shader_dispatcher* flow_upsample_scale_dispatcher,
     rhi::compute_shader_dispatcher* flow_refine_dispatcher,
     rhi::compute_shader_dispatcher* flow_median_dispatcher,
     rhi::compute_shader_dispatcher* flow_consistency_dispatcher,
@@ -3285,7 +3416,8 @@ cv::Mat generate_interpolated_frame_dx12_impl(
     float time_ratio, const CV::interpolation::config& config,
     bool apply_median, bool occlusion_aware) {
     std::vector<cv::Mat> outputs = generate_interpolated_frames_dx12_impl(
-        device, flow_dispatcher, flow_upsample_dispatcher, flow_refine_dispatcher,
+        device, flow_dispatcher, flow_upsample_dispatcher,
+        flow_upsample_scale_dispatcher, flow_refine_dispatcher,
         flow_median_dispatcher, flow_consistency_dispatcher, warp_dispatcher,
         blend_dispatcher, blend_occlusion_dispatcher, cmd_pool, cache,
         prev, curr, std::vector<float>{time_ratio}, config, apply_median,
@@ -3404,6 +3536,7 @@ void GpuBackend::shutdown() {
     m_flow_dispatcher.reset();
     m_flow_refine_dispatcher.reset();
     m_flow_upsample_dispatcher.reset();
+    m_flow_upsample_scale_dispatcher.reset();
     m_flow_median_dispatcher.reset();
     m_flow_consistency_dispatcher.reset();
     m_warp_dispatcher.reset();
@@ -3559,7 +3692,8 @@ cv::Mat GpuBackend::generate_interpolated_frame(const cv::Mat& prev, const cv::M
             // occlusion：语义见上
             return generate_interpolated_frame_dx12_impl(
                 m_device.get(), m_flow_dispatcher.get(),
-                m_flow_upsample_dispatcher.get(), m_flow_refine_dispatcher.get(),
+                m_flow_upsample_dispatcher.get(),
+                m_flow_upsample_scale_dispatcher.get(), m_flow_refine_dispatcher.get(),
                 m_flow_median_dispatcher.get(), m_flow_consistency_dispatcher.get(),
                 m_warp_dispatcher.get(), m_blend_dispatcher.get(),
                 m_blend_occlusion_dispatcher.get(),
@@ -3650,7 +3784,8 @@ std::vector<cv::Mat> GpuBackend::generate_interpolated_frames(const cv::Mat& pre
             // ±16 → 全分辨率 ±128px 覆盖快速位移）
             return generate_interpolated_frames_dx12_impl(
                 m_device.get(), m_flow_dispatcher.get(),
-                m_flow_upsample_dispatcher.get(), m_flow_refine_dispatcher.get(),
+                m_flow_upsample_dispatcher.get(),
+                m_flow_upsample_scale_dispatcher.get(), m_flow_refine_dispatcher.get(),
                 m_flow_median_dispatcher.get(), m_flow_consistency_dispatcher.get(),
                 m_warp_dispatcher.get(), m_blend_dispatcher.get(),
                 m_blend_occlusion_dispatcher.get(),
@@ -3780,6 +3915,20 @@ bool GpuBackend::create_pipelines() {
     flow_upsample_config.local_size_y = 8;
     flow_upsample_config.name = "flow_upsample";
     if (!m_flow_upsample_dispatcher->set_shader(flow_upsample_config)) return false;
+
+    // 光流初值上采样·倍率自适应管线（R1）：local_size 与 2× 算子一致 8×8，
+    // 供 DX12 合并插帧 low_res_backward 反向整图 upsample 批使用
+    //（levels>=3 时 src/dst 为 1/4、1/8，2× 算子坐标/幅值倍率错误）
+    m_flow_upsample_scale_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
+    if (!m_flow_upsample_scale_dispatcher->initialize(m_device)) return false;
+
+    rhi::compute_shader_config flow_upsample_scale_config;
+    flow_upsample_scale_config.shader_source =
+        shaders::get_flow_upsample_scale_shader(m_backend_type);
+    flow_upsample_scale_config.local_size_x = 8;
+    flow_upsample_scale_config.local_size_y = 8;
+    flow_upsample_scale_config.name = "flow_upsample_scale";
+    if (!m_flow_upsample_scale_dispatcher->set_shader(flow_upsample_scale_config)) return false;
 
     // 光流场中值滤波管线（R8）：local_size 与 warp/blend 一致 16×16，
     // L0 最终层流 3×3 中值滤波后供 warp 使用

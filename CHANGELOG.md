@@ -5,6 +5,20 @@
 **最新版本**: 1.14.34
 **更新日期**: 2026-09-26
 
+## [Unreleased] - 2026-10-04
+
+### ⚡ Performance
+
+- **R14 光流插帧减计算量（DX12 合并插帧 + 全路径 shader 优化）**：
+  - **SAD 早退**：`shaders/optical_flow_shader.h` 四份 shader（full-search/refine × GLSL/HLSL）`block_sad()` 增加 `sad_limit` 参数，累加中 `sad >= limit` 立即返回（返回值 ≥ 当前 min_sad，严格 `<` 比较下 argmin 逐位等价）；主循环传当前 min_sad，亚像素拟合段传 1e10 不早退
+  - **block_size 参数化**：`interpolation_config.h` 新增 `block_size`（默认 8，clamp [4,16] 偶数），GL/DX12 单算与合并路径 6 处硬编码调用点全部下传
+  - **refine 静态像素跳过**：config 新增 `refine_static_skip`（默认 true），refine shader 追加 push constant（GLSL 1_9 / cbuffer 末位），|init.x|+|init.y|<0.25 时直接输出初值跳过 25 次块 SAD 与拟合
+  - **低分辨率反向流**：config 新增 `low_res_backward`（默认 true，仅 DX12 合并插帧 multi_level 生效）——反向流只在金字塔最粗层 full-search，省掉反向链 (levels−1) 个 upsample 批 + (levels−1) 个 refine 批，新增 1 个反向整图 upsample 批（新槽位 164/165）；apply_median 时反向整图流复用 median 算子；一致性/warp 反向分支输入随之切换
+  - **倍率自适应 upsample 变体**：`shaders/flow_upsample_shader.h` 新增 `k_flow_upsample_scale_glsl/_hlsl`（采样 `s=(coord+0.5)·src/dst−0.5` 中心对齐双线性、幅值 ×(dst/src) 逐维缩放），专供反向整图批（levels≥3 时 4×/8× 正确）；原 2× 算子逐位不变；新增 `m_flow_upsample_scale_dispatcher`
+  - **质量门**：1 个 P0（levels≥3 反向 upsample 复用 2× 算子坐标/幅值错倍）→ 修复轮（独立倍率算子）→ 复审 PASS；两测试目标 Release 编译 0 error
+
+---
+
 ## [Unreleased] - 2026-10-02
 
 ### ✨ Added

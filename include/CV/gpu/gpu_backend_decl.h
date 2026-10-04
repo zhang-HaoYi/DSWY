@@ -159,6 +159,10 @@ private:
     // 层间流转全程 GPU 内完成（替代 CPU readback→resize→upload 往返），
     // 供 DX12 合并插帧路径（generate_interpolated_frame_dx12_impl）使用
     std::unique_ptr<rhi::compute_shader_dispatcher> m_flow_upsample_dispatcher;
+    // 光流初值上采样·倍率自适应管线（R1）：任意整数倍率（dst = src × k）
+    // 上采样，供 DX12 合并插帧 low_res_backward 的反向整图 upsample 批使用
+    //（2× 专用算子写死 ×2，levels>=3 时采样坐标/幅值倍率错误）
+    std::unique_ptr<rhi::compute_shader_dispatcher> m_flow_upsample_scale_dispatcher;
     // 光流场中值滤波管线（R8）：L0 最终层流 3×3 中值滤波（edge-preserving），
     // 抑制块匹配整数量化 + 逐像素独立 SAD 的孤立噪点（实机边缘抖动根因），
     // 滤波后的流再进 warp
