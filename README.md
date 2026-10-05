@@ -11,6 +11,22 @@
 
 ## 当前要点
 
+### CQGLW_TAA + Yolov8Loss 全面针对性测试 + 三修复（2026-10-05 合入，任务全周期 10-04~10-05）
+
+- **测试三件套**（质量门全 PASS，金标独立手算 15+/12+/8+ 处）：
+  - `test_cqglw_taa_targeted` **49 例**：A 数值金标 10 / B 状态机时序 7 / C 配置守卫 9 / D 记忆身份 8 / E 输入防御 9 / F 多GT 6；
+  - `test_yolov8_loss_targeted` **37 例**：A 中央差分梯度对拍 10（含分母四臂、cqglw 阶段A/B、三子项隔离、neg_cls_denom 三态）/ B 解析金标 4 / C setup 守卫 6 / D R2a-R2b 缓存生命周期 / E eval 只读 / F 异常计数 / G 边界 + **专项 5**（指纹 cls/l/t/r/b 五字段灵敏度矩阵、同图跨步记忆、真实 ndjson 双图、batch>1 pred_slice 跨样本复用、clamped 官方语义金标）；
+  - `test_yolov8_ciou_probe` **7 例**（取证探针转正）：CIoU 分项 FD 对拍 + box-only e2e 回归门槛（修后实测 ×3 标定）+ 退出 AV 取证 VEH。
+- **三修复（用户逐项裁决，质量门全 PASS）**：
+  - **neg_cls_denom 三态键**（`954c691f`）修 negMax 卡门：缺省(-1)→动态 `÷max(num_pos,1)` 与 pos 对称、0→回退÷na（旧行为位级复现）、>0→固定、负值拒收；白名单 17→**18 键**；compute 报告与 with_grad 梯度同口径（R6 约定）；**用户实测：÷na 训练质量不如新键值**；
+  - **serialize_config 配置回环 + read_float int 分支**（`1c707f7a`）：serialize 定位=checkpoint 恢复完整状态——白名单 18 键 + cls_loss_on_negatives/block_order/assigner_type 全补齐，回环 serialize→setup→二次 serialize 逐字节一致；read_float 补 int 第三跳（修 int 字面量被静默吞）；
+  - **clamped 前后向绑定**（`170c1e4d`，P1）：官方 ultralytics DFLoss **clamp-then-CE 照算**（在线核实）——前向删「clamped 跳过 DFL」、反向删「线性常数追加」（与前向任何项不同源的凭空项，Adam m/√v 会把持续常数分量放缩成 O(lr) 每步位移）；前后向绑定缺一不可；
+  - **reg 梯度链四处系统性错误**（`488b745b`，多图打不中可能主因之一）：ltrb→cxcywh 反向 d_cx 符号（反号主因）、d_dec stride 乘÷倒置（256× 量级）、ciou_grad IoU 项活跃条件+缺 `(union+inter)`+缺 p_area 三重缺陷、shape 项 4/π²→8/π² + alpha−iou 耦合项补漏。**「仅极端几何触发」被推翻**——常规几何 1.49e-2 被旧 A 组容差 1.5e-2 掩盖 5 周 ⇒ A 组容差逐臂重标（task_aligned 收紧 1.5e-2→7.5e-3）+ 探针回归基线。
+- **R3 全量回归**（`49a29abe`）：**18+4 套件 240 用例内容全绿**；修测试侧 12 项（GLEW 补链 12 目标——含登记已久的 test_config_parser/test_yolov8_config、`ensure_built_in_registered` 补 3 处、e2e/config 对齐「只用 n」37 算子架构、3 处已裁决语义的基线归因更新）。
+- **退出阶段间歇 AV 取证定位（库侧，修不修待裁决）**：`worker_loop → print → LogFileManager::add_log → initialize → archive_all_logs_on_startup → archive_log_by_type → AV`——尾部线程池 worker 未先于日志停止、访问已析构 LogFileManager；内容无害（结果先输出）、高负载必现。
+- **规则（ADR 已登记）**：「移植自旧分支生产验证」**不作金标**——金标只能是官方源码或手算；梯度对拍容差须紧容差逐超限归因标定，stop-grad 结构差与 FD 噪声分离归因（隔离臂是关键手段）。
+- **训练动态观察中**：neg_cls_denom 与 reg 梯度链修复对早期训练/多图泛化的实际影响（VAL-VIS conf/框显现曲线；「不除na 长跑出完美框」为并行线，两者不互斥）。
+
 ### YOLOv8 训练：TAA 还原 + CQGLW_TAA 两阶段分配器（新默认，2026-09-26，R5/R6 于 2026-09-28 合入并验收）
 
 - **R1 TAA 还原**：`task_aligned_assigner` 删「预测框中心∈GT」硬门控、`min_iou`、`center_weight` 三键 → 纯官方 TAA（anchor 中心∈GT ∧ IoU>0 → align 选择 → soft 归一化）；`yolov8_loss` 删 top_boost 状态机与 `num_pos==0` 贪心兜底，但**保留通用 w 消费钩子**（`t=soft×w`、box/DFL×w、分母 `num_pos→Σw`；task_aligned 恒不填 weights ⇒ w≡1 逐位官方）；质量门修复：best_align/best_iou 仅 in_gt 候选统计
@@ -19,15 +35,15 @@
 - **R4 质量分层 + 日志死锁修复**：阶段A soft 改 `soft=pow(iou/iou_best, soft_gamma)×iou_best`（`soft_gamma` 默认 6.0，正样本均 t 降到 0.328，塌陷提速、EMA 门历史首次打开 ema=0.4885）；`print.cpp` 日志 size 分割死锁修复（原持 `file_mutex_` 重入归档 49 次全失败从不分段；修为检查不持写锁、先 flush 后分割、写失败不丢条）
 - **R5 阶段A soft 线性下限（方案甲，2026-09-28）**：`soft=max(幂律项, soft_floor×iou)`，新键 `soft_floor` 默认 0.5——修 R4 把「conf 最佳锚」（val 可见框来源）的 t 压到 ≈0.304、100 轮跌破检测线 0.25 好框消失的问题；可见锚 t 下限 0.5×iou×w 不破线，废锚仍被幂律压住（2026-09-28 验收：280 轮废框全灭、好框 0.91 稳）
 - **R6 align EMA 滑窗 + q_ema 加权负样本（B2b 归因实验转正，2026-09-28）**：`align_ema`（λ=0.9）——阶段B 选样键由本轮 align 改为 per-anchor `q_align` 记忆，w/soft 仍用本轮 align；`falloff_boost`（k=5.0）——非正样本 `target_weights=1+(k−1)×q_ema`，with_grad 梯度 ×w，**÷na 全局分母与正样本链不动**；**beta=2 预设定稿**（模块默认 β 仍 6，预设 `loss.params` 覆盖为 2；B2b 实验：β 6→2 后 negMax 从停滞变持续下降 ⇒ 「换人托底」假说成立）
-- **配置驱动穿透**：`assigner_type` 与白名单键跨 setup **累积**（缺键保留旧值）；优先级 `cfg.assigner_params` > TrainConfig 显式 > 网络 JSON `loss.params` > 模块内建默认；白名单 **13 键**：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost`；默认分配器三处切 `cqglw_taa`
-- **测试基线**：`test_assigner` **37**、`test_yolov8_loss` **27**、`test_dag_trainer` **8**；task_aligned hex 基线 `total=0x41B8CA1C box=0x3F551B71 dfl=0x41300FC2`；已知遗留：`test_yolov8_config`/`test_yolov8_batch_train` GLEW 缺链（HEAD 既有）、`test_dataset` 16/17（c490a21d 断言滞后）、`test_message_comprehensive` phase1 格式验证既有错配 + phase2 本机会挂死、dag_trainer 每 100 epoch 的 `_log` 副本两轮运行均缺失（根因未定）
+- **配置驱动穿透**：`assigner_type` 与白名单键跨 setup **累积**（缺键保留旧值）；优先级 `cfg.assigner_params` > TrainConfig 显式 > 网络 JSON `loss.params` > 模块内建默认；白名单 **18 键**（2026-10-05 口径）：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost, falloff_skip_starved_gt, monitor_interval, cls_monitor_interval, pos_cls_denom, neg_cls_denom`；默认分配器三处切 `cqglw_taa`
+- **测试基线**（2026-10-05 R3 全量回归后）：`test_assigner` **40**、`test_yolov8_loss` **34**、`test_cqglw_taa_targeted` **49**、`test_yolov8_loss_targeted` **37**；task_aligned hex 基线 `total=0x41B8CA1C box=0x3F551B71 dfl=0x41300FC2`；已知遗留：`test_dataset` 16/17（c490a21d 断言滞后）、`test_message_comprehensive` phase1 格式验证既有错配 + phase2 本机会挂死、dag_trainer 每 100 epoch 的 `_log` 副本两轮运行均缺失（根因未定）；GLEW 缺链（config/yolov8_config 等 12 目标）已于 R3 修复
 
-### YOLOv8 loss 冻结项（勿再动，2026-09-22 排查教训）
+### YOLOv8 loss 冻结项（勿再动，2026-09-22 排查教训；⚠ 2026-10-05 勘误见各条）
 
-- **cls 单独 `÷tss`**：仅把 cls 分母改为 `max(Σsoft,1)` 后验证零框（tss≈1 时 cls 梯度放大约 8400×），已回退 `÷na`
+- **cls 单独 `÷tss`**：仅把 cls 分母改为 `max(Σsoft,1)` 后验证零框（tss≈1 时 cls 梯度放大约 8400×），已回退 `÷na`。**勘误（2026-10-05）**：现行分母口径已由 `neg_cls_denom`/`pos_cls_denom` 两键独立控制——pos 缺省÷max(num_pos,1)（91a1dcb7）、neg 缺省÷max(num_pos,1)（954c691f，0 态可回退÷na）；÷tss 禁令本身仍有效
 - **关闭负样本分类损失**：官方 `v8DetectionLoss` 在全量 anchor 上算 BCE（负样本 target=0），错误关闭导致「雷霆大框」、真框消失；`cls_loss_on_negatives_` 默认已恢复 `true`；梯度分母 `num_pos` 改循环前预统计（原流式计数放大靠前正样本梯度）
-- **box/DFL×soft**、**去掉 DFL clamp 线性旁路**：曾导致零框或真框消失；「官方对齐」改动曾整文件回退到 `1fa16935` 基线；`val_conf` 默认 0.25
-- **高置信负样本压制定论**：87% 框实为 `negMax≈0.87` 的高置信负样本（曾为正样本、中心漂出）；不改 `÷na`/负样本 BCE/soft 公式，足够轮次可压掉（500 epoch 计划、epoch 300 已 `negHi=0`、`negMax=0.256`）
+- **box/DFL×soft**、**去掉 DFL clamp 线性旁路**：曾导致零框或真框消失；「官方对齐」改动曾整文件回退到 `1fa16935` 基线；`val_conf` 默认 0.25。**勘误（2026-10-05）**：「去掉 clamp 线性旁路」经官方取证后**定稿执行**（`170c1e4d`）——ultralytics DFLoss 是 clamp-then-CE 照算、不存在线性旁路；当年回退系前后向未绑定/缺配套所致，本轮前向删 skip + 反向删线性项**绑定修改**，探针金标（ΣCE 手算 + FD 对拍）与五套件零翻红验收；box/DFL×soft 禁令仍有效
+- **高置信负样本压制定论**：87% 框实为 `negMax≈0.87` 的高置信负样本（曾为正样本、中心漂出）；不改 `÷na`/负样本 BCE/soft 公式，足够轮次可压掉（500 epoch 计划、epoch 300 已 `negHi=0`、`negMax=0.256`）。**勘误（2026-10-05）**：negMax 卡门根因已定责（pos 缺省改÷num_pos 后正负不对称）并以 `neg_cls_denom` 独立键修复——「不改÷na」的保守口径由三态键取代（缺省动态、0 态仍逐位复现旧行为）
 
 ### GPU 常驻训练性能（P0–N3 + R1–R6，2026-09-22 空闲机墙钟验收）
 

@@ -3,7 +3,43 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-09-26
+**更新日期**: 2026-10-05
+
+## [Unreleased] - 2026-10-05
+
+> 本段汇总 nn 线「CQGLW_TAA + Yolov8Loss 全面针对性测试」任务全周期（2026-10-04 ~ 10-05，对应提交 f2f4ad29 → b3ab3826 共 16 条，此前积压未记）。
+
+### 🐛 Fixed
+
+- **reg 梯度链四处系统性错误（P0 级，多图打不中可能主因之一；`488b745b`，质量门 8 处独立手算 PASS）**：
+  - **修复1 · ltrb→cxcywh 反向链符号错**（`bbox_ltrb_to_cxcywh_backward`）：绝对像素约定下 `d_l = +0.5·d_cx − d_w`（旧 `−0.5` 致 d_cx 项反号——e2e 梯度方向反的主因）；d_r/d_b 原本正确；注释统一为绝对像素约定（调用点 decode 依据）
+  - **修复2 · d_dec 的 stride 乘除倒置**：`d_dec = −stride·d_abs`（旧写成 ÷stride，stride=16 差 **256×**——量级悬殊主因）；四分量按 decode 公式逐分量重推
+  - **修复3 · ciou_grad IoU 分项三重缺陷**：①活跃条件用错（外接矩形 min 条件误用于交集 max，`p_x1>t_x1` 才是交集活跃方向）②缺 `(union+inter)` 因子 ③缺 `∂p_area/∂X`（corner 参数化 ±ph/±pw）——部分重叠几何 1e-2 级错，整段按商法则全式重写
+  - **修复4 · shape 项系数少 2×**：`∂v/∂pw` 系数 4/π²→**8/π²**（v=(4/π²)θ² 真值导数）；**alpha−iou 耦合项 `-v·giou_dw/denom²` 推导确认漏计并补上**
+  - **重要勘误**：「仅极端几何触发」不成立——常规几何 box-only 臂同型分歧 1.49e-2 恰落在旧 A 组正锚容差 1.5e-2 带内（**容差掩盖**），A 组旧「匹配 1e-3 级」口径失真；`yolov8_loss.cpp:261`「移植自旧分支生产验证」注释已如实化——**规则：金标只能是官方源码或手算，「移植自旧分支」不作金标**
+  - **验收**：探针 box-only 分歧 1.49e-2/2.26e-3 → **2.1e-5/5.5e-5**（收敛 FD 噪声底）；六套件 178/178；hex 梯度基线零变更（r6 场景 nc=1，gv[0]/gv[43] 均在 cls 通道，结构解释成立）
+- **clamped 分支前后向绑定（值/梯度不同源，P1；`170c1e4d`）**：官方 ultralytics DFLoss **clamp-then-CE 照算**（在线核实源码）——本仓前向 `:828` 跳过 clamped DFL 项、反向 `:1242-1251` 追加 `dfl_weight·d_dec` 每 bin 常数（E5 恒等指纹 max=0 证其与前向任何项不同源），两处均为自定义偏离。修复：前向删 skip 统一照算 CE（`dfl_true_grad` 对边界目标天然退化 CE(边界 bin)）、反向删线性 else 统一走 CE 梯度——前后向绑定缺一不可。严重性经 Adam `m/√v` 论证升 P1（持续常数分量被放缩成 O(lr) 每步位移且前向 loss 不反映，结构性偏置）。验收：clamped 场景 ΣCE 手算 10.4935 对拍、对拍收敛 5.7e-4；五套件 175/175 零翻红
+- **neg_cls_denom 三态键修 negMax 卡门（`954c691f` + 质量门修复轮 `2053acd4`）**：训练中 negMax 恒 ≥0.5 → CQGLW 永不进阶段B；根因=91a1dcb7 pos 缺省改÷num_pos 后正负不对称（正锚放大 ≈646×、负锚仍÷na）。新增白名单第 18 键三态：缺省(-1)→动态 `÷max(num_pos,1)`（与 pos 对称）、0→回退÷na（旧行为逐位复现）、>0→固定、负值拒收保缺省；compute_loss_impl 与 with_grad 两路逐位同口径（R6 约定）。用户实测确认：**÷na 训练质量不如新键值**。质量门 2 P1 修复轮：级联仿真重定位为门机制冒烟（0 态对照实证同样开门，共享 bias 均匀平移下无区分力）+ num_pos=18 动态分母区分力钉子（缺省≡固定 num_pos、≠固定 13）
+- **serialize_config 配置回环语义 + read_float int 分支（`1c707f7a`，质量门 PASS）**：①`read_float` 补 int 第三跳（旧 int 字面量被静默吞，与同文件 pos/monitor 读回三处口径对齐）；②serialize 定位=**配置回环**（用户定稿）——白名单 18 键 + `cls_loss_on_negatives`/`block_order`/`assigner_type` 3 运行键全部补齐（成员键恒输出含缺省、map 键有才写），checkpoint 恢复不再静默丢分母键；B4 回环验证 serialize→parse→setup→二次 serialize 逐字节一致
+
+### ✨ Added
+
+- **Yolov8Loss 针对性测试 `test_yolov8_loss_targeted`（37 例，`22ce017c` + P2 修复轮 `5ce5c7aa`，质量门 PASS·金标 12 处独立手算）**：A 梯度对拍 10（中央差分 vs 解析：单/多GT/零正/负only、分母四臂、block_order 双臂、cqglw 阶段A/B、三子项隔离、neg_cls_denom 三态）/ B 解析金标 4（DFL 三分布、归一化→像素、权重线性性、format+serialize）/ C setup 守卫 6 / D R2a-R2b 缓存生命周期 3 / E eval 只读 2 / F 异常计数 3 / G 边界 4 / **专项 5（指纹五字段灵敏度矩阵、同图跨步记忆累积、真实 ndjson 双图、batch>1 模拟 trainer pred_slice 跨样本复用、clamped 官方语义金标钉）**——用户点名缺口全补：cls/l/t/r/b 逐字段变异均验证换仓红绿、invoke 逐对 1,2,3,4 排除跨样本假命中
+- **CQGLW_TAA 针对性测试 `test_cqglw_taa_targeted`（49 例，`33e0ca22` + 修复轮 `8e39397a`）**：A 数值金标 10 / B 状态机时序 7 / C 配置守卫 9 / D 记忆身份 8 / E 输入防御 9 / F 多GT 6；质量门金标 15+ 处独立手算全过
+- **CIoU 取证探针 `test_yolov8_ciou_probe`（7 例，`724fc709` → 转正挂 CMake）**：两问题独立取证（clamped 结论 C、问题二四处根因）+ 修复后转为回归基线——分项 FD 对拍 ≤1e-4、box-only e2e 臂 ≤1.5e-4/6.5e-5（修后实测 ×3 标定），落地「分项 FD 对拍 + 链段逐跳闭合」双层验收 ADR 教训
+- **监控与消融探针三件（10-04，`f2f4ad29`/`cb7c22b7`/`854e3c6e`）**：`monitor_interval` 分配聚合监控（默认关）+ `cls_monitor_interval` 逐锚 conf/t 插桩（默认关）+ t_monitor/train_eval_diff/clsneg 双/三臂消融探针——定责 ÷na 稀释正锚梯度为主因、t 分层为辅；`pos_cls_denom` 键拆分 cls 双变量（R1 主因修复）+ 150ep 三臂验证
+- **检查点携带训练元数据 `{epoch, avg_loss}`（`91a1dcb7`）**；同提交 pos_cls_denom 缺省改÷max(num_pos,1)（2026-10-04 用户决策）
+
+### 🔧 Changed · Tests
+
+- **R3 全量回归（`49a29abe`）：18+4 套件 240 用例内容全绿**。修复测试侧 12 项：GLEW 补链 12 目标（`compute_context_vram` 引 GLEW 既有接线缺失，这批目标此前根本编译不过，含质量门登记的 test_config_parser/test_yolov8_config）；`ensure_built_in_registered` 补 3 处（detection_loss/inference/e2e——注册收敛后测试缺触发致 build_dag 静默失败）；e2e+config 对齐「只用 n」架构（37 算子/42 连接/yolov8n 临时配置，s/m/l/x 预设系用户裁决故意删除）；3 处已裁决语义变化的基线归因更新（pos_denom 探针 A/D 等价断言、te-diff 轨迹窗口 e15/e25、batch_grad detect 哈希）；两探针头注释 18 键/缺省分母旧口径；`.gitignore` 补 `log_*.txt`
+- **A 组正锚容差逐臂重标（问题二修复配套，用户裁决法）**：紧容差诊断跑逐超限归因——task_aligned 1.5e-2→**7.5e-3（收紧）**、cqglw 阶段A 6e-2→8.5e-2、阶段B 1.5e-1→2.8e-1（×2 安全系数，stop-grad 结构差实测 4.19e-2/1.37e-1）、负锚档不动；无法解释超限=零（无第五处 bug）；rel 档全不动保 2× 因子错误检出力。已知提示：A7/A8 放宽后检出力下降（box 链严格门由探针 4 断言 + A9 隔离臂承担），建议后续补无 stop-grad 隔离严格档
+
+### 🔍 Diagnostics
+
+- **退出阶段间歇 AV（0xC0000005）取证定位（e2e/inference/new_test 间歇尾崩，VEH 留存 `test_yolov8_e2e.cpp`）**：负载复现 3/3 + llvm-symbolizer 符号化 PDB 崩溃帧铁证——`thread_pool::worker_loop → print → LogFileManager::add_log → initialize → archive_all_logs_on_startup → archive_log_by_type → AV`。**根因=程序尾部线程池 worker 未先于日志模块停止，主线程静态析构进行中 worker 仍调用 print，访问已析构的 LogFileManager**。内容无害（测试结果先输出）、干净跑低频、高负载必现；根因在库侧（runtime 线程池 / message 日志析构顺序），**修复与否待用户裁决**（候选：线程池析构先 join worker / LogFileManager 析构置 alive 标志丢弃晚到日志）
+
+---
 
 ## [Unreleased] - 2026-10-04
 

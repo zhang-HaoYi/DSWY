@@ -671,6 +671,9 @@ cmake --build build --config Release --target test_yolov8_e2e      # YOLOv8 端�
 cmake --build build --config Release --target test_detect_head     # 检测头
 cmake --build build --config Release --target test_assigner        # 目标分配器
 cmake --build build --config Release --target test_yolov8_loss     # YOLOv8 损失
+cmake --build build --config Release --target test_cqglw_taa_targeted  # CQGLW_TAA 针对性（49 例，2026-10-05）
+cmake --build build --config Release --target test_yolov8_loss_targeted # Yolov8Loss 针对性（37 例，梯度对拍/指纹/batch>1 专项）
+cmake --build build --config Release --target test_yolov8_ciou_probe   # CIoU 分项对拍 + clamped 金标 + 退出 AV 取证 VEH（7 例）
 cmake --build build --config Release --target test_yolov8_real_train  # 真实训练
 cmake --build build --config Release --target test_yolov8_batch_train  # 整批 [B,C,H,W] 训练（Phase4）
 cmake --build build --config Release --target test_conv_bn_silu_fusion  # 融合算子（推理对拍/训练一致/DAG 自动折叠）

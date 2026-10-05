@@ -56,8 +56,11 @@
 | `scale_sizes` | `[[int,int]]` | 各尺度 H×W（已有，改由配置/Builder 显式算） |
 | `block_order` | `string` | 与检测头一致的块顺序（新增） |
 | `strides` | `[int]` | 各尺度步长（新增，替代 `640/H` 反推） |
-| `assigner` | `string` | 目标分配器类型，走 `AssignerRegistry`（新，默认 `task_aligned`） |
-| `assigner_params` | `map` | 分配器参数（topk/alpha/beta/min_iou；中心距离权重 `center_weight`（默认 `false`）/`center_sigma`（默认 `0.5`，σ_px = sigma×max(gt_w,gt_h)）/`center_weight_min`（默认 `0.5`），开启时 box/DFL 归一化分母 `num_pos → Σw`，分配结果不变）（⚠️ 2026-09-26：center_weight/min_iou/预测框中心门控已还原移除、top_boost 并入 cqglw_taa，现行见 10_training_inference.md） |
+| `assigner` | `string` | 目标分配器类型，走 `AssignerRegistry`（⚠️ 现默认 `cqglw_taa`，2026-09-26 起；`task_aligned` 仍可显式指定） |
+| `assigner_params` | `map` | 分配器参数，**白名单 18 键跨 setup 累积**（缺键保留旧值；2026-10-05 现行）：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost, falloff_skip_starved_gt, monitor_interval, cls_monitor_interval, pos_cls_denom, neg_cls_denom`；优先级 assigner_params > TrainConfig optional > JSON > 默认（⚠️ 2026-09-26：center_weight/min_iou/预测框中心门控已还原移除、top_boost 并入 cqglw_taa，现行见 10_training_inference.md） |
+| `cls_loss_on_negatives` | `bool` | 负锚 BCE 参与开关（默认 `true`；只控负项参与，正/负锚分母已由下两键独立控制） |
+| `pos_cls_denom` | `float` | 正锚 cls 分母：缺省 `0` → 动态 `÷max(num_pos,1)`（91a1dcb7）、`>0` 固定、`<0` 拒收保 0 |
+| `neg_cls_denom` | `float` | 负锚 cls 分母三态（`954c691f` 修 negMax 卡门）：缺省 `-1` → 动态 `÷max(num_pos,1)`、`0` → 回退÷na（旧行为）、`>0` 固定、负值拒收保 -1；报告/梯度同口径 |
 | `top_boost`/`top_boost_negmax`/`top_boost_ema` | `bool`/`float`/`float` | 最佳锚点开顶（默认 `true`/`0.5`/`0.9`）：negMax 的 EMA（惯性系数 `top_boost_ema`）低于 `top_boost_negmax` 时，每 GT 对齐度最高（target_scores 最大）的正样本 anchor 正类分类 target 提为 `1.0`，其余样本 soft×w 衰减曲线不变；EMA 门控防多图反弹振荡/偶发「诈0」误开门，`DAGTrainer::run` 默认注入（⚠️ 2026-09-26：center_weight/min_iou/预测框中心门控已还原移除、top_boost 并入 cqglw_taa，现行见 10_training_inference.md） |
 
 > 检测头与损失**必须同读同一 `block_order`/`strides`**，否则解析错位。两者由 `NetworkConfig` 提取并注入。

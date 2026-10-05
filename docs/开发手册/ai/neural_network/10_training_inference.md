@@ -152,7 +152,7 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 | `warmup_lr` | float | 0.001 | Warmup 起始学习率 |
 | `final_lr` | float | 0.0001 | 余弦退火最终学习率 |
 | `assigner` | `optional<string>` | 空 | 目标分配器类型；空=不覆盖（网络/loss 内建缺省为 `cqglw_taa`，2026-09-26 新默认；旧默认 `task_aligned` 仍可显式指定） |
-| `assigner_params` | `optional`（map） | 空 | 分配器参数整表覆盖（白名单 13 键：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost`；空=不注入） |
+| `assigner_params` | `optional`（map） | 空 | 分配器参数整表覆盖（白名单 **18 键**（2026-10-05）：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost, falloff_skip_starved_gt, monitor_interval, cls_monitor_interval, pos_cls_denom, neg_cls_denom`；空=不注入） |
 | `top_boost_negmax` | `optional<float>` | 空 | cqglw 阶段A→阶段B 的 negMax EMA 门控阈值（显式覆盖；空=不注入，用模块内建默认 0.5） |
 | `top_boost_ema` | `optional<float>` | 空 | negMax EMA 惯性系数 α（显式覆盖；空=不注入，默认 0.9） |
 | `top_boost_gtmin` | `optional<float>` | 空 | q_ema 顶升阈值（`soft_B=min(1, q_ema/gtmin)`；空=不注入） |
@@ -252,23 +252,27 @@ YOLOv8 联合损失函数，组合 CIoU + BCE + DFL 三个子损失，通过权�
 Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 ```
 
-> `Σw = Σ target_weights`（正样本权重之和）：`w` 由分配器经 `AssignerResult.target_weights` 给出——`task_aligned` 恒不填（⇒ 全 1.0、`Σw == num_pos`），`cqglw_taa` 填 `w_geo`（中心距门控，见下）；`cls` 分母不变。
+> `Σw = Σ target_weights`（正样本权重之和）：`w` 由分配器经 `AssignerResult.target_weights` 给出——`task_aligned` 恒不填（⇒ 全 1.0、`Σw == num_pos`），`cqglw_taa` 填 `w_geo`（中心距门控，见下）；`cls` 分母由 `pos_cls_denom`/`neg_cls_denom` 两键独立控制（见下）。
 
 | 子损失 | 默认权重 | 说明 |
 |--------|----------|------|
 | CIoU | 7.5 | 仅正样本，÷ `Σw`（`task_aligned` 时即 `num_pos`）（**不乘 soft**） |
-| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标 `t = soft×w`——`soft` 由分配器按阶段给出（`task_aligned` 官方归一；`cqglw_taa` 阶段A 质量分层 / 阶段B q_ema 顶升），`w` = 分配器 `target_weights`（`task_aligned` 恒 1.0）；`cls_loss_on_negatives=true` 时 ÷ `na` |
-| DFL | 1.5 | 仅正样本，÷ `Σw`；目标越界时 **跳过该维 DFL + CIoU 线性旁路**（见下） |
+| BCE | 0.5 | 全量 anchor 负样本 target=0；正类目标 `t = soft×w`——`soft` 由分配器按阶段给出（`task_aligned` 官方归一；`cqglw_taa` 阶段A 质量分层 / 阶段B q_ema 顶升），`w` = 分配器 `target_weights`（`task_aligned` 恒 1.0）；**正/负锚分母见下方双键三态**（2026-10-05 起缺省均 `÷max(num_pos,1)`） |
+| DFL | 1.5 | 仅正样本，÷ `Σw`；目标越界 clamp 后 **照算 CE**（官方 clamp-then-CE，2026-10-05 起；历史「跳过 + 线性旁路」已删，见下） |
 
 > **回归记录（2026-09-22）**：曾按官方 `v8DetectionLoss` 改为 soft-as-target、box/DFL×soft÷tss、cls÷tss，并改 TAA soft 归一/CIoU align。单图训练 **loss 从 ~3 降到 ~1，但验证框从「有 100% 框」变为全无**。已 **整文件回退到 `1fa16935` 基线**（能出完美框的公式），其后分步小改（soft 正类目标、TAA soft 官方归一、中心门控等）。`val_conf` 默认 0.7→0.25 保留。
 
-**分类损失与负样本（`cls_loss_on_negatives`，默认 `true`）**：
+**分类损失归一化（双键三态，2026-10-05 现行口径）**：
 
 - 分类 BCE 在**全部 anchor** 上计算（负样本 target=0 参与）；box/DFL 才限定在正样本。
-- 归一化：`true` 时分母为 **全 anchor 数 `na`**（单图可让正样本收敛到完美框；曾试 `÷tss` 导致验证零框已回退）；`false` 时分母为预统计 `num_pos`。
+- **正锚分母 `pos_cls_denom`**：缺省(0) → 动态 `÷max(num_pos,1)`（91a1dcb7 决策，不再跟随 neg 开关）；`>0` → 固定分母；`<0` 拒收保缺省。
+- **负锚分母 `neg_cls_denom`（白名单第 18 键，`954c691f` 修 negMax 卡门）**：缺省(-1) → 动态 `÷max(num_pos,1)`（与 pos 对称）；`0` → 回退旧行为 `÷cls_denom`（neg 开时 =na，逐位复现修复前）；`>0` → 固定；显式负值拒收保 -1。`compute_loss_impl` 报告与 `with_grad` 梯度两路逐位同口径（R6 约定）。
+- 历史语义（`cls_loss_on_negatives` 单开关携带「负项开关 + 正锚分母」双变量）已被两键拆分取代；开关本身只控制负锚项参与，`false` 时分母为预统计 `num_pos`。
 - **关掉负样本的后果（已实测）**：冗余 anchor 分类分永不被压低 → 「雷霆大框」。台账见 `docs/compose/plans/2026-09-21-yolov8-cls-loss-bias-init-fix.md`。
 
-**DFL clamp 线性旁路（基线保留）**：目标超出 `[0, reg_max-1]` 时跳过该维 DFL CE，CIoU 梯度经 `d_dec` **线性**回传到 reg 分布（绕过 softmax 饱和）。取消该旁路会导致中大尺寸 GT 的 box 梯度消失。
+**DFL clamp 现行语义（2026-10-05，`170c1e4d` 定稿）**：DFL 目标越出 `[0, reg_max-1]` 时 clamp 到边界后**照算 CE**（`dfl_true_grad` 对边界目标退化为 CE(边界 bin)）——对齐官方 ultralytics `DFLoss`（`target.clamp_(0, reg_max-1-0.01)` 后 CE 照算，已在线核实源码）。前向「跳过 clamped DFL」与反向「`dfl_weight·d_dec` 每 bin 线性常数追加」两处自定义偏离均已删除（前后向绑定修改，E5 恒等指纹 + ΣCE 手算 10.4935 金标验收）。
+
+> **历史注记**：2026-09-22 冻结清单曾把「去 DFL 线性旁路」列为禁令（当年回退系前后向未绑定/缺配套，导致零框）；2026-10-05 经官方取证后**定稿执行删除**（Adam `m/√v` 会把反向常数项放缩成 O(lr) 每步位移且前向 loss 不反映——结构性偏置）。探针 `test_yolov8_ciou_probe` clamped 金标钉住此语义。
 
 **分类头 bias 初始化**：`bias_init ≈ -4.595`（prior=0.01）。
 
@@ -281,7 +285,7 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 - **阶段B**：选样键为 align 的 **EMA 滑窗 `q_align`（R6，`align_ema` λ 默认 0.9）**——align 算完后/选样前更新：候选 `q_align = λ·old + (1−λ)·本轮 align`、非候选按 λ 衰减，两阶段都积累、空 GT 路径同款；选样用 `align = score^α × IoU^β` 的滑窗值 + 对齐度损失加权（w/soft 仍用本轮 align 不变）+ per-anchor **q_ema 持续质量记忆**顶升 `soft_B = min(1, q_ema/gtmin)`——**先算 soft 后更新记忆**、非正样本按 β 衰减（`boost_ema`，防顶废框/顶框飘逸）。
 - **贪心兜底**：`num_pos==0` 时 soft=w=1（`greedy_fallback`）。
 - **w 消费**：阶段A `w = w_geo`、阶段B `w = w_geo × min(1, align_i/best_align_gt)`，经 `AssignerResult.target_weights` 传递，loss 侧 `t=soft×w`、box/DFL×w、分母 `num_pos→Σw` 钩子通用复用（`task_aligned` 恒不填 ⇒ w≡1 逐位官方）。
-- **负样本 q_ema 加权（R6 · C-soft，`falloff_boost` k 默认 5.0）**：非正样本 `target_weights = 1 + (k−1) × q_ema`（q_ema **更新前**取值、空 GT 不填；k=1 关闭 w 恒 1）；loss 两路径（`compute_loss_impl`/`with_grad`）负样本值 ×w 且 **with_grad 梯度 ×w**；**`÷na` 全局分母与正样本链不动**——这是**局部**负样本权重，区别于历史「全局改 na 灭框」实验（那条已回退）。
+- **负样本 q_ema 加权（R6 · C-soft，`falloff_boost` k 默认 5.0）**：非正样本 `target_weights = 1 + (k−1) × q_ema`（q_ema **更新前**取值、空 GT 不填；k=1 关闭 w 恒 1）；loss 两路径（`compute_loss_impl`/`with_grad`）负样本值 ×w 且 **with_grad 梯度 ×w**；**负锚分母由 `neg_cls_denom` 独立控制（2026-10-05 起缺省÷max(num_pos,1)，0 态回退÷na）**——这是**局部**负样本权重，区别于历史「全局改 na 灭框」实验（那条已回退）。
 - **观测日志**（全 `_log` 落盘）：首次切换、顶升（含 `cx/cy/iou` 位置与当前 IoU）、阶段A 废框普查整百心跳（含 `ema/neg/thr` 诊断字段）、阶段B 心跳。
 
 > **历史注记（top_boost，2026-09-24 → 2026-09-26）**：旧 `bool top_boost`「最佳锚点开顶」状态机（negMax EMA 门开后把每 GT 最佳 anchor 正类 target 提为 1.0）**已并入 cqglw_taa**——门 = EMA 降阈（`top_boost_negmax`/`top_boost_ema`）、顶升 = `q_ema ≥ gtmin`（`top_boost_gtmin`），键名沿用为白名单键；loss 侧状态机与 `TrainConfig` 的 `bool top_boost` 字段已删。
@@ -294,7 +298,11 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 | `negHi` | 负样本中 `sigmoid(p)≥0.5` 的个数 |
 | `negMax` | 负样本最高 `sigmoid(p)` |
 
-**单图 87% 废框结论（2026-09-22）（历史记录，2026-09-26 还原后中心门控/min_iou 已移除）**：中心在 GT 外 + `min_iou` 无效 + 日志 `negMax≈0.87` ⇒ 废框是 **高置信负样本**（曾为正、中心漂出后历史 soft 分残留），**不是 TAA 正样本**。640 方图下 train/infer decode 等价。**长跑**：500 epoch、ep300 已 `negHi=0`、`negMax=0.255637` —— **不必改** `÷na` / 负样本 BCE / soft 即可压掉。**冻结**：cls `÷tss`、关负样本 BCE、box/DFL×soft、去 DFL 线性旁路。
+**单图 87% 废框结论（2026-09-22）（历史记录，2026-09-26 还原后中心门控/min_iou 已移除）**：中心在 GT 外 + `min_iou` 无效 + 日志 `negMax≈0.87` ⇒ 废框是 **高置信负样本**（曾为正、中心漂出后历史 soft 分残留），**不是 TAA 正样本**。640 方图下 train/infer decode 等价。**长跑**：500 epoch、ep300 已 `negHi=0`、`negMax=0.255637`。**冻结清单（⚠ 2026-10-05 勘误）**：cls `÷tss`、关负样本 BCE、box/DFL×soft 三条仍有效；「不改 ÷na」由 `neg_cls_denom` 三态键取代（0 态逐位复现旧行为）；「去 DFL 线性旁路」经官方取证后已定稿执行（见上 DF clamp 现行语义）。
+
+**`serialize_config` 配置回环语义（2026-10-05，`1c707f7a` 定稿）**：定位 = **checkpoint 恢复完整状态**——原六键（type/三权重/num_classes/reg_max）之外补齐白名单 18 键（成员键恒输出含缺省值、map-only 键有才写）+ `cls_loss_on_negatives`/`block_order`/`assigner_type` 三个运行键；回环 serialize → setup → 二次 serialize 逐字节一致（`test_yolov8_loss_targeted` B4 钉住）。`read_float` 支持 double/float/**int** 三类型（修 int 字面量被静默吞，与 pos/monitor 读回口径对齐）。
+
+**reg 梯度链（2026-10-05，`488b745b` 四处系统性错误已修）**：①`bbox_ltrb_to_cxcywh_backward` 绝对像素约定 `d_l=+0.5·d_cx−d_w`（旧 d_cx 反号）②`d_dec=−stride·d_abs`（旧 ÷stride 差 256×）③`ciou_grad` IoU 项活跃条件 + `(union+inter)` 因子 + `∂p_area` 三重补全 ④shape 项 8/π² 系数 + alpha−iou 耦合项。**验收规则（ADR）**：金标只能是官方源码或手算——「移植自旧分支生产验证」不作金标；梯度对拍容差紧容差逐超限归因标定（FD 噪声底 = 总 loss float32 ulp/2h，隔离臂全闭合是解析链无 bug 的直接证据）。回归基线：`test_yolov8_ciou_probe` 分项 ≤1e-4、box-only e2e ≤1.5e-4；A 组正锚 task_aligned 容差收紧至 7.5e-3。
 
 **关键接口**：
 
@@ -331,7 +339,7 @@ public:
 | `alpha` | 0.5 | 分类分数指数 |
 | `beta` | 6.0 | IoU 指数 |
 
-> `min_iou` / `center_weight` / `center_sigma` / `center_weight_min` 四键已随 2026-09-26 还原移除；分配器白名单现为 **13 键**（`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost`，属 `cqglw_taa` 配置面），详见上文 TrainConfig 表与「CQGLW_TAA 两阶段分配器」小节。
+> `min_iou` / `center_weight` / `center_sigma` / `center_weight_min` 四键已随 2026-09-26 还原移除；分配器白名单现为 **18 键**（2026-10-05 口径：原 13 键 + `falloff_skip_starved_gt` + `monitor_interval` + `cls_monitor_interval` + `pos_cls_denom` + `neg_cls_denom`，属 `cqglw_taa` 配置面），详见上文 TrainConfig 表与「CQGLW_TAA 两阶段分配器」小节。
 
 
 
