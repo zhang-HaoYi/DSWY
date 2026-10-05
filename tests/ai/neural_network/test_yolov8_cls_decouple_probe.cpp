@@ -20,11 +20,14 @@
 //                   看废锚 conf 是否掉。
 //
 // ── 机制（生产侧观测键，默认关）──
-//   yolov8_loss 新增 cls_monitor_interval（白名单 15→16 键，默认 0=零日志零行为变化）；
+//   yolov8_loss 新增 cls_monitor_interval（白名单键，默认 0=零日志零行为变化；
+//   ⚠ 口径更新 2026-10-05：白名单现为 18 键——其后又增 falloff_skip_starved_gt /
+//   pos_cls_denom / neg_cls_denom；cls 缺省分母亦由 ÷na 改为 ÷max(num_pos,1)
+//   （91a1dcb7/954c691f）——本探针三臂消融结论属当时语境，跨期对拍注意）；
 //   开启后每 N 次**训练态** loss 计算（compute 路径，eval 不计）打一条
 //   [YOLO-CLS] MONITOR（_log 级）：健康正锚(iou≥0.4)/低质正锚(iou<0.4) 两组
 //   n/t均/soft均/conf均/bce均 + 废负锚两口径（conf>0.5 与 对GT最大iou<0.2）
-//   n/conf均/bce均/neg占比 + pos/neg cls BCE 总量与 ÷na 分母。
+//   n/conf均/bce均/neg占比 + pos/neg cls BCE 总量与分母。
 //   本探针注入 cls_monitor_interval=5 + monitor_interval=5（分配器侧对照）。
 //
 // ── 训练条件（三臂完全一致，抄 t_monitor 探针 lr0005_w3 臂）──
