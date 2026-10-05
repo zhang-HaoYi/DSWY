@@ -50,7 +50,9 @@ public:
     // 格式化最近一次损失值（含子损失详情）
     std::string format_loss() const override;
 
-    // 序列化配置
+    // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
+    // 核心六键 + 非分母运行键（assigner_type/cls_loss_on_negatives/block_order）
+    // + setup 白名单 assigner_keys 18 键（成员键写当前生效值、map 键有才写）
     mylib::result<std::string> serialize_config() const override;
 
     // ─── 只读观测（测试/诊断用，不提供写入口）───

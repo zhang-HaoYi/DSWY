@@ -215,6 +215,53 @@ float parse_sub_loss(const std::string& formatted, const std::string& key) {
     catch (...) { return -1.0f; }
 }
 
+// 解析 serialize_config 输出（扁平 JSON：字符串/布尔/数值三类标量，无嵌套）——
+// 数值按字面形态还原类型（含小数点/指数 → double，整数 → int），模拟 checkpoint
+// 恢复路径的反序列化（随②回环语义新增，供 B4 回环验证消费）
+std::map<std::string, std::any> parse_loss_json_flat(const std::string& json) {
+    std::map<std::string, std::any> out;
+    size_t pos = json.find('{');
+    if (pos == std::string::npos) return out;
+    ++pos;
+    auto skip_ws = [&](size_t& p) {
+        while (p < json.size() && (json[p] == ' ' || json[p] == ',')) ++p;
+    };
+    while (pos < json.size()) {
+        skip_ws(pos);
+        if (pos >= json.size() || json[pos] == '}') break;
+        if (json[pos] != '"') break;                    // 键必须以引号开头
+        size_t key_end = json.find('"', pos + 1);
+        if (key_end == std::string::npos) break;
+        std::string key = json.substr(pos + 1, key_end - pos - 1);
+        size_t colon = json.find(':', key_end);
+        if (colon == std::string::npos) break;
+        size_t v = colon + 1;
+        while (v < json.size() && json[v] == ' ') ++v;
+        if (v >= json.size()) break;
+        if (json[v] == '"') {                           // 字符串值
+            size_t ve = json.find('"', v + 1);
+            if (ve == std::string::npos) break;
+            out[key] = json.substr(v + 1, ve - v - 1);
+            pos = ve + 1;
+        } else {                                        // 布尔 / 数值
+            size_t ve = v;
+            while (ve < json.size() && json[ve] != ',' && json[ve] != '}') ++ve;
+            std::string tok = json.substr(v, ve - v);
+            if (tok == "true" || tok == "false") {
+                out[key] = (tok == "true");
+            } else if (tok.find('.') != std::string::npos ||
+                       tok.find('e') != std::string::npos ||
+                       tok.find('E') != std::string::npos) {
+                try { out[key] = std::stod(tok); } catch (...) {}
+            } else {
+                try { out[key] = std::stoi(tok); } catch (...) {}
+            }
+            pos = ve;
+        }
+    }
+    return out;
+}
+
 // ==============================================================================
 // 中差分对拍统计：按「正锚 / 负锚」双档记录 max |数值梯度 − 解析梯度| 与超限数。
 //   负锚区（t≡0、w 恒定、box/DFL 不消费）⇒ 数学严格，紧容差；
@@ -961,8 +1008,9 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, golden_weight_linearity) {
 }
 
 // B4. format_loss 三子项齐全且与加权总和一致 + serialize_config 序列化检查
-//     （type/权重/num_classes/reg_max 序列化；neg/pos_cls_denom 当前实现未序列化 ——
-//      钉住现状断言，若后续补序列化本断言翻红提醒更新，缺口已记报告）
+//     （随②回环语义变更：serialize_config 定位改为「配置回环」——补齐全部白名单
+//      运行键与非分母运行键；原「neg/pos_cls_denom 不进 JSON」反向钉子翻红，
+//      改为正向键值断言 + serialize→parse→setup→serialize 回环一致性验证）
 DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     const Tensor pred = make_mid_pred();
     const Tensor target = target_multi();
@@ -985,7 +1033,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     // 连续两次 format_loss 稳定
     DEBUG_EXPECT_TRUE(loss.format_loss() == fmt);
 
-    // serialize_config
+    // serialize_config —— 核心六键（写法/顺序不变）
     auto ser = loss.serialize_config();
     DEBUG_EXPECT_TRUE(ser.ok());
     const std::string json = ser.value();
@@ -996,20 +1044,42 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_TRUE(json.find("\"dfl_weight\"") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"num_classes\"") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"reg_max\"") != std::string::npos);
-    // 序列化缺口（现状钉子）：两个分母键不进 JSON —— 报告登记为疑似缺口
-    DEBUG_EXPECT_TRUE(json.find("neg_cls_denom") == std::string::npos);
-    DEBUG_EXPECT_TRUE(json.find("pos_cls_denom") == std::string::npos);
+    // 随②回环语义变更：非分母运行键 + 白名单成员键全部序列化（原 npos 反向钉子翻红）
+    DEBUG_EXPECT_TRUE(json.find("\"cls_loss_on_negatives\":true") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"block_order\":\"cls_first\"") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"assigner_type\":\"task_aligned\"") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"cls_monitor_interval\":0") != std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"pos_cls_denom\":0") != std::string::npos);
+    // neg 缺省态原值 -1 照写，回环 setup 后行为等价（读回处 v<0 → 保 -1）
+    DEBUG_EXPECT_TRUE(json.find("\"neg_cls_denom\":-1") != std::string::npos);
     std::cout << "[B4] json=" << json << std::endl;
+
+    // ── 回环验证（随②回环语义变更）：serialize → parse → 重新 setup → serialize ──
+    // 二次序列化与一次逐字节一致 = 全部序列化键都能被 setup 消费且落回当前生效值
+    auto round_params = parse_loss_json_flat(json);
+    DEBUG_EXPECT_TRUE(round_params.count("neg_cls_denom") == 1);
+    DEBUG_EXPECT_TRUE(round_params.count("pos_cls_denom") == 1);
+    DEBUG_EXPECT_TRUE(round_params.count("assigner_type") == 1);
+    Yolov8Loss loss2;
+    DEBUG_EXPECT_TRUE(loss2.setup(round_params).ok());
+    auto ser2 = loss2.serialize_config();
+    DEBUG_EXPECT_TRUE(ser2.ok());
+    DEBUG_EXPECT_TRUE(ser2.value() == json);
+    // 成员读回位级一致
+    DEBUG_EXPECT_FLOAT_EQ(loss2.neg_cls_denom(), loss.neg_cls_denom(), 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(loss2.pos_cls_denom(), loss.pos_cls_denom(), 0.0f);
+    DEBUG_EXPECT_EQ(loss2.cls_monitor_interval(), loss.cls_monitor_interval());
+    DEBUG_EXPECT_EQ(loss2.cls_loss_on_negatives(), loss.cls_loss_on_negatives());
+    DEBUG_EXPECT_TRUE(loss2.assigner_type() == loss.assigner_type());
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
 // C 组：setup 守卫
 // ═════════════════════════════════════════════════════════════════════════════
 
-// C1. 权重三类型读取：double/float 生效（serialize 读回）；
-//     int 当前实现不生效（read_float 只 any_cast double/float 两跳）——
-//     钉住现状断言 + 报告登记疑似不一致（pos_cls_denom/cls_monitor_interval
-//     读回均支持 int，唯独权重读取不支持）
+// C1. 权重三类型读取：double/float/int 全部生效（serialize 读回）——
+//     随修复①变更：read_float 补 int 分支（与 cls_monitor_interval/pos_cls_denom/
+//     neg_cls_denom 读回口径对齐），原「int 被吞保持缺省 1.5」钉子翻红，改为生效断言
 DEBUG_TEST_F(yolov8_loss_tgd_fixture, setup_weight_type_double_float_int) {
     // ① double：box_weight=10.5 生效
     {
@@ -1031,7 +1101,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, setup_weight_type_double_float_int) {
         DEBUG_EXPECT_TRUE(j.ok());
         DEBUG_EXPECT_TRUE(j.value().find("\"cls_weight\":2.5") != std::string::npos);
     }
-    // ③ int：dfl_weight=3（int）—— 现状：读取被 catch 吞掉、保持缺省 1.5
+    // ③ int：dfl_weight=3（int）—— 随修复①生效：读回 3（不再被 catch 吞掉保持 1.5）
     {
         Yolov8Loss l;
         std::map<std::string, std::any> p;
@@ -1040,9 +1110,10 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, setup_weight_type_double_float_int) {
         auto j = l.serialize_config();
         DEBUG_EXPECT_TRUE(j.ok());
         const std::string json = j.value();
-        DEBUG_EXPECT_TRUE(json.find("\"dfl_weight\":1.5") != std::string::npos);
-        std::cout << "[C1] int 权重现状 json=" << json
-                  << "（期望生效则应为 3 —— 若本断言红说明实现已补 int 支持）" << std::endl;
+        // 精确钉 "3,"（防 "3.x" 前缀误匹配；后随 num_classes 键）
+        DEBUG_EXPECT_TRUE(json.find("\"dfl_weight\":3,\"num_classes\"") != std::string::npos);
+        DEBUG_EXPECT_TRUE(json.find("\"dfl_weight\":1.5") == std::string::npos);
+        std::cout << "[C1] int 权重生效 json=" << json << std::endl;
     }
 }
 

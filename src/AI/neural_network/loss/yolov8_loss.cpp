@@ -45,9 +45,13 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
     auto read_float = [&](const std::string& key, float& out) {
         auto it = params.find(key);
         if (it != params.end()) {
-            // 兼容 double（config_parser 存 JSON number 为 double）与 float（代码路径）
+            // 兼容 double（config_parser 存 JSON number 为 double）、float（代码路径）
+            // 与 int（代码字面量，如 p["dfl_weight"]=3）——与 cls_monitor_interval/
+            // pos_cls_denom/neg_cls_denom 三处读回的 int 分支口径对齐（修复①）
             try { out = (float)std::any_cast<double>(it->second); } catch (...) {
-                try { out = std::any_cast<float>(it->second); } catch (...) {}
+                try { out = std::any_cast<float>(it->second); } catch (...) {
+                    try { out = (float)std::any_cast<int>(it->second); } catch (...) {}
+                }
             }
         }
     };
@@ -1375,6 +1379,10 @@ std::string Yolov8Loss::format_loss() const {
            " negMax=" + std::to_string(last_neg_max_p_) + ")";
 }
 
+// 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
+// 除核心六键外，补齐 setup 白名单运行键（assigner_keys 18 键）与非分母运行键
+//（assigner_type/cls_loss_on_negatives/block_order），避免恢复后静默回缺省。
+// 已有六键的写法/顺序不动，新键追加在其后（修复②）。
 mylib::result<std::string> Yolov8Loss::serialize_config() const {
     std::ostringstream oss;
     oss << R"({"type":"yolov8","box_weight":)" << box_weight_
@@ -1382,7 +1390,40 @@ mylib::result<std::string> Yolov8Loss::serialize_config() const {
         << R"(,"dfl_weight":)" << dfl_weight_
         << R"(,"num_classes":)" << num_classes_
         << R"(,"reg_max":)" << reg_max_
-        << R"(})";
+        // ── 非分母运行键（成员当前生效值）──
+        << R"(,"cls_loss_on_negatives":)" << (cls_loss_on_negatives_ ? "true" : "false")
+        << R"(,"block_order":")" << block_order_ << R"(")"
+        << R"(,"assigner_type":")" << setup_assigner_type_ << R"(")"
+        // ── 白名单 18 键中已解析到成员的三键：序列化成员当前生效值 ──
+        //（缺省态原值照写：neg=-1/pos=0/monitor=0 回环 setup 后行为等价）
+        << R"(,"cls_monitor_interval":)" << cls_monitor_interval_
+        << R"(,"pos_cls_denom":)" << pos_cls_denom_
+        << R"(,"neg_cls_denom":)" << neg_cls_denom_;
+    // ── 白名单 18 键中无对应成员、仅存于累积 map 的 15 键：有才写，缺失不写 ──
+    //（顺序与 setup 内 assigner_keys 数组一致，键名不臆造）
+    static const char* k_map_only_keys[] = {
+        "topk", "alpha", "beta", "eps",
+        "top_boost_negmax", "top_boost_ema", "top_boost_gtmin",
+        "boost_ema", "soft_gamma", "soft_floor",
+        "align_ema", "falloff_boost",
+        "greedy_fallback", "falloff_skip_starved_gt",
+        "monitor_interval"};
+    for (const char* key : k_map_only_keys) {
+        auto it = setup_assigner_params_.find(key);
+        if (it == setup_assigner_params_.end()) continue;
+        // 标量任意类型 → JSON token；未知类型整键跳过（不产出残缺 "key": 均无效 JSON）
+        std::string token;
+        const std::any& v = it->second;
+        if (auto p = std::any_cast<bool>(&v))       token = *p ? "true" : "false";
+        else if (auto p = std::any_cast<int>(&v))   token = std::to_string(*p);
+        else if (auto p = std::any_cast<float>(&v)) { std::ostringstream t; t << *p; token = t.str(); }
+        else if (auto p = std::any_cast<double>(&v)) { std::ostringstream t; t << *p; token = t.str(); }
+        else if (auto p = std::any_cast<std::string>(&v)) {
+            token = '"' + *p + '"';   // 白名单键预期为标量，字符串值按 JSON 字符串写出
+        }
+        if (!token.empty()) oss << R"(,")" << key << R"(":)" << token;
+    }
+    oss << R"(})";
     return mylib::result<std::string>::success(oss.str());
 }
 
