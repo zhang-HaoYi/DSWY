@@ -2,7 +2,7 @@
 //                                setup 守卫 / R2a-R2b 生命周期 / eval 只读 /
 //                                异常计数节拍 / 边界 / 生产链路指纹与 batch>1）
 //
-// 分组（A-专项 共 36 例）：
+// 分组（A-专项 共 37 例）：
 //   A 梯度对拍组（10）：中央差分 (f(x+h)−f(x−h))/2h 与 with_grad 解析梯度逐元素对拍，
 //     场景矩阵：单 GT 单正 / 多 GT / 零正样本 / 负样本 only / cls 分母四臂 /
 //     block_order 双臂 / cqglw 阶段A、阶段B / 三子项隔离 / neg_cls_denom 三态。
@@ -13,7 +13,7 @@
 //   D R2a/R2b 缓存生命周期（3，+专项 S2 承担「同 target 跨步不切」）：配对计数 /
 //     消费后置空 / 指纹换仓。
 //   E eval 只读（2）、F 异常计数与节拍（3）、G 边界（4）、
-//   专项 生产链路指纹区分度+batch>1（4）。
+//   专项 生产链路指纹区分度+batch>1+clamped DFL 金标（5）。
 //
 // 约定：
 //   - 全部 [N,5] target（cls,l,t,r,b 画布系归一化，画布 S_px = 最粗尺度 H×32）；
@@ -555,8 +555,15 @@ void ensure_tg_stubs_registered() {
 //   正锚区（stop-grad 结构差：t=soft×w、w_geo/align 对 pred 的依赖按官方 TAA
 //   语义做 stop-gradient，数值差分携带该一阶项，属设计而非缺陷）：
 //     task_aligned 全量臂 abs=1.5e-2 rel=1e-1（实测 max_pos ≤ 2.1e-2）；
-//     cqglw 阶段A abs=6e-2（实测 ≤ 4.2e-2）；cqglw 阶段B abs=1.5e-1 rel=0.5
-//     （w=w_geo·align/best 全依赖 pred，实测 ≤ 1.33e-1）。
+//     cqglw 阶段A abs=6e-2 rel=1.5e-1（实测 ≤ 4.2e-2）；cqglw 阶段B
+//     abs=1.5e-1 rel=1.5e-1（w=w_geo·align/best 全依赖 pred，实测 ≤ 1.33e-1）。
+//   abs/rel 分工（P2-1 标定，2026-10-05 收紧）：abs 单独覆盖 stop-grad 结构差
+//   实测上限（4.2e-2 / 1.33e-1 均 < abs，结构差不会碰 rel 档），rel 只留浮点
+//   噪声余量。A8 rel 曾为 0.5：容差=0.15+0.5·max(|num|,|ana|)，2× 梯度因子
+//   错误（diff=|g|）在 |g|<0.15/(1−0.5)=0.3 及更大区间均可任意漏检；收紧至
+//   0.15 后 2× 错误仅当 |g|(1−0.15) ≤ 0.15 即 |g| ≲ 0.176 才可能漏，A7 同理
+//   （rel 0.2→0.15）。禁止为绿放宽回 0.5——超限时先核对超限元素是否仍属
+//   stop-grad 结构差（结构差应被 abs 档吸收，必要时只能在实测上限内微调 abs）。
 // ═════════════════════════════════════════════════════════════════════════════
 
 // A1. 单 GT 单正样本（num_pos=1，正/负锚双档全覆盖）
@@ -685,7 +692,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_phase_a_cqglw) {
     };
     fdiff_stateful("A7-phaseA", make_a, pre_a, pred, target,
                    stateful_sample_indices(), 1e-3f,
-                   3e-3, 5e-3, 6e-2, 2e-1);
+                   3e-3, 5e-3, 6e-2, 1.5e-1);
 }
 
 // A8. cqglw 阶段B（门开）抽样对拍：低 cls logits 预热 16 轮把 ema 压破门限，
@@ -724,7 +731,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_phase_b_cqglw) {
     };
     fdiff_stateful("A8-phaseB", make_b, pre_b, pred, target,
                    stateful_sample_indices(), 1e-3f,
-                   3e-3, 5e-3, 1.5e-1, 5e-1);
+                   3e-3, 5e-3, 1.5e-1, 1.5e-1);
 }
 
 // A9. 三子项隔离：box 单开（cls=dfl=0）/ cls 单开 / dfl 单开 各自对拍，
@@ -1449,17 +1456,17 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, eval_assign_fail_counts_eval_only) {
     auto g = l.gradient(pred, target);
     DEBUG_EXPECT_TRUE(g.ok());
     l.set_eval_mode(false);
-    DEBUG_EXPECT_TRUE(l.eval_assign_fail_count() >= 2);   // 两路各计一次
+    DEBUG_EXPECT_EQ(static_cast<int>(l.eval_assign_fail_count()), 2);   // 两路各计一次，恰 2
     DEBUG_EXPECT_EQ(static_cast<int>(l.assign_fail_count()), 0);   // 训练计数零污染
     const size_t eval_fail_after_eval = l.eval_assign_fail_count();
 
     // ② 训练路径：一次失败 → 训练计数 +1，eval 计数冻结
     auto ct = l.compute(pred, target);
     DEBUG_EXPECT_TRUE(ct.ok());
-    DEBUG_EXPECT_TRUE(l.assign_fail_count() >= 1);
+    DEBUG_EXPECT_EQ(static_cast<int>(l.assign_fail_count()), 1);   // 恰 1（P2-2 改 >= 为 ==）
     DEBUG_EXPECT_EQ(l.eval_assign_fail_count(), eval_fail_after_eval);
-    // 合计探针（B+B' ≥3）
-    DEBUG_EXPECT_TRUE(l.assign_anomaly_total() >= 3);
+    // 合计探针（= null0 + fail1 + eval_fail2 + zero_pos1，实测恰 4；P2-2 改 >=3 为 ==）
+    DEBUG_EXPECT_EQ(static_cast<int>(l.assign_anomaly_total()), 4);
     std::cout << "[E2] assign_fail=" << l.assign_fail_count()
               << " eval_fail=" << l.eval_assign_fail_count()
               << " total=" << l.assign_anomaly_total() << std::endl;
@@ -1913,11 +1920,16 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, spec_ndjson_dual_sample_targets) {
     for (const auto& cand : candidates) {
         if (parse_file(cand)) { used_path = cand; break; }
     }
+    // P2-3：回退分支不再静默——4.ndjson 是仓内资产，解析失败=环境异常（路径
+    // 失配/文件损坏）而非可接受降级。used_fallback 置位后末位断言必红，禁止
+    // 借硬编码常量判绿（旧实现回退仍 PASS ⇒ 数据链路断裂不可见）。
+    bool used_fallback = false;
     if (used_path == "<fallback>") {
         // 回退：两条真实感 target（不同 GT 布局；值取自 4.ndjson 两条 train 标注
         // 手工换算的已知常量 —— 仍不读任何图片）
         rows = {{0.0f, 0.445255f, 0.789265f, 0.555985f, 0.898715f},
                 {0.0f, 0.553795f, 0.713390f, 0.659765f, 0.831590f}};
+        used_fallback = true;
         std::cout << "[S3] ndjson 不可解析，回退构造两条真实感 target（报告注明）" << std::endl;
     }
     DEBUG_EXPECT_TRUE(rows.size() >= 2);
@@ -1964,6 +1976,9 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, spec_ndjson_dual_sample_targets) {
             if (cq_w->q_ema_at(i) != cq_f->q_ema_at(i)) ++mism;
         DEBUG_EXPECT_EQ(static_cast<int>(mism), 0);
     }
+    // P2-3 末位断言：数据集是仓内资产，回退=环境异常 ⇒ 必须红（不允许借
+    // 硬编码常量静默判绿）
+    DEBUG_EXPECT_TRUE(!used_fallback);
 }
 
 // 专项4. batch>1 模拟生产 trainer 循环（dag_trainer.cpp:1507-1527 同款）：
@@ -2032,6 +2047,122 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, spec_batch_gt1_slice_loop) {
               << " q_ema[probe2]=" << cq->q_ema_at(probe2)
               << "（指针恒定跨样本无假命中 + 切仓双向隔离 ✓）" << std::endl;
     DEBUG_EXPECT_EQ(static_cast<int>(l.assign_invoke_count()), 4);
+}
+
+// 专项5. clamped DFL 分支覆盖（问题③修复后金标钉，P2-4）：
+//     金标=官方 clamp-then-CE（问题③ 2026-10-05 修复：前向删 skip 照算 DFL CE、
+//     反向删线性常数项走 CE，yolov8_loss.cpp:819-826）。若有人把前向 clamped
+//     skip（原 :828 一带）加回来，本钉必红——①loss 缺 clamped 两项与手算 ΣCE
+//     失配；②clamped bin 的 FD 变 0 而解析梯度非 0，对拍超噪声底。
+//     场景（与 test_yolov8_ciou_probe 用例4 同几何、targeted 自身夹具重建）：
+//     GT 像素 [9,10,30,30]，echo 桩把 anchor0 置正（scale0 中心 (8,8)、stride16）
+//     ⇒ DFL raw 目标 l=(8-9)/16=-0.0625、t=(8-10)/16=-0.125 越 0 格界 → clamp
+//     到 0；r=b=(30-8)/16=1.375 ∈[0,15] 不越界 —— 恰好两 clamped + 两非 clamp。
+DEBUG_TEST_F(yolov8_loss_tgd_fixture, spec_dfl_clamped_branch_gold) {
+    ensure_tg_stubs_registered();
+    const Tensor pred = make_mid_pred();
+    // GT 归一化 ltrb（像素/64）：像素 [9,10,30,30]
+    const Tensor target = make_target({0.0f, 9.0f / kMidSPx, 10.0f / kMidSPx,
+                                       30.0f / kMidSPx, 30.0f / kMidSPx});
+    // dfl-only 臂（echo 桩 w=1、num_pos=1、wsum=1 ⇒ loss = Σ_4coord CE，
+    // 与探针用例4 同款权重组合）
+    auto p = mid_params("tg_echo_stub");
+    p["box_weight"] = 0.0f;
+    p["cls_weight"] = 0.0f;
+    p["dfl_weight"] = 1.0f;
+
+    // ── clamp 状态按实现判据（yolov8_loss.cpp:819-821 同式）复算 ──
+    const float cx = 8.0f, cy = 8.0f, sf = 16.0f;   // anchor0 中心 / scale0 stride
+    const float tl = target.data()[1] * kMidSPx, tt = target.data()[2] * kMidSPx;
+    const float tr = target.data()[3] * kMidSPx, tb = target.data()[4] * kMidSPx;
+    const float raw[4] = { (cx - tl) / sf, (cy - tt) / sf, (tr - cx) / sf, (tb - cy) / sf };
+    float tpos[4];
+    bool clamped[4];
+    for (int c = 0; c < 4; ++c) {
+        tpos[c] = std::max(0.0f, std::min(15.0f, raw[c]));
+        clamped[c] = (raw[c] != tpos[c]);
+    }
+    std::cout << "[S5] dfl_gt=[" << raw[0] << "," << raw[1] << "," << raw[2] << ","
+              << raw[3] << "] clamp=[" << clamped[0] << clamped[1]
+              << clamped[2] << clamped[3] << "]" << std::endl;
+    DEBUG_EXPECT_TRUE(clamped[0] && clamped[1] && !clamped[2] && !clamped[3]);
+
+    // ── 金标①（前向）：loss 含 clamped CE 项，与手算 Σ_4coord CE 一致 ──
+    // CE 手算复刻 dfl_true_grad（yolov8_loss.cpp:388-412 丢梯度段，仅取 loss）：
+    // clamped 坐标 target_pos=0 ⇒ CE = −log(softmax_0)（边界 bin 官方同型）。
+    auto dfl_ce_hand = [](const float* logits, int reg_max, float target_pos) {
+        float mx = logits[0];
+        for (int i = 1; i < reg_max; ++i) if (logits[i] > mx) mx = logits[i];
+        float sum = 0.0f;
+        float probs[64];
+        for (int i = 0; i < reg_max; ++i) { probs[i] = std::exp(logits[i] - mx); sum += probs[i]; }
+        for (int i = 0; i < reg_max; ++i) probs[i] /= std::max(sum, 1e-10f);
+        int lo = static_cast<int>(std::floor(target_pos));
+        int hi = std::min(lo + 1, reg_max - 1);
+        lo = std::max(0, std::min(lo, reg_max - 1));
+        const float r = target_pos - static_cast<float>(lo);
+        return -((1.0f - r) * std::log(std::max(probs[lo], 1e-10f)) +
+                 r * std::log(std::max(probs[hi], 1e-10f)));
+    };
+    Yolov8Loss loss;
+    DEBUG_EXPECT_TRUE(loss.setup(p).ok());
+    auto c0 = loss.compute(pred, target);
+    DEBUG_EXPECT_TRUE(c0.ok());
+    double hand_all = 0.0, hand_clamped = 0.0;
+    for (int c = 0; c < 4; ++c) {
+        float reg[16];
+        for (int j = 0; j < 16; ++j) reg[j] = pred.data()[reg_index(0, 0, 0, c, j, false)];
+        const double ce = dfl_ce_hand(reg, 16, tpos[c]);
+        hand_all += ce;
+        if (clamped[c]) hand_clamped += ce;
+    }
+    std::cout << "[S5] 手算: ΣCE(全部4coord)=" << hand_all
+              << " ΣCE(clamped l+t)=" << hand_clamped
+              << " | 实际 loss=" << c0.value() << std::endl;
+    // clamped CE 项确实 >0 且计入（修复前前向 skip ⇒ loss 缺这 2 项 ⇒ 此处失配必红）
+    DEBUG_EXPECT_TRUE(hand_clamped > 1e-6);
+    DEBUG_EXPECT_TRUE(std::isfinite(c0.value()) && c0.value() > 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(static_cast<float>(c0.value()), static_cast<float>(hand_all), 1e-3f);
+
+    // ── 金标②（反向）：中央差分 vs 解析梯度在 clamped bin 收敛噪声底 ──
+    // 探针 worst≤2e-3 参考（h=1e-3 float32 噪声底）；修复前 clamped 坐标 FD=0
+    // 而解析走 CE ⇒ |FD-ana| ≈ CE 梯度量级远超 2e-3 ⇒ 必红。
+    auto g = loss.gradient(pred, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    if (g.ok()) {
+        const auto& gv = g.value().values();
+        Tensor sp({pred.size()}), sm({pred.size()});
+        double worst_all = 0.0, worst_clamped = 0.0;
+        for (int c = 0; c < 4; ++c) {
+            double max_c = 0.0;
+            for (int j = 0; j < 16; ++j) {
+                const size_t idx = reg_index(0, 0, 0, c, j, false);
+                std::memcpy(sp.data(), pred.data(), pred.size() * sizeof(float));
+                std::memcpy(sm.data(), pred.data(), pred.size() * sizeof(float));
+                sp.data()[idx] = pred.data()[idx] + 1e-3f;
+                sm.data()[idx] = pred.data()[idx] - 1e-3f;
+                auto fp = loss.compute(sp, target);
+                auto fm = loss.compute(sm, target);
+                DEBUG_EXPECT_TRUE(fp.ok() && fm.ok());
+                if (!fp.ok() || !fm.ok()) continue;
+                const double num = (static_cast<double>(fp.value()) - static_cast<double>(fm.value())) /
+                                   2.0e-3;
+                const double d = std::fabs(num - gv[idx]);
+                if (d > max_c) max_c = d;
+                if (c < 2 && j < 4)
+                    std::cout << "  c" << c << "j" << j << " FD=" << num
+                              << " ana=" << gv[idx] << " |FD-ana|=" << d << std::endl;
+            }
+            if (max_c > worst_all) worst_all = max_c;
+            if (clamped[c] && max_c > worst_clamped) worst_clamped = max_c;
+            std::cout << "[S5] c" << c << " clamped=" << clamped[c]
+                      << " max|FD-ana|=" << max_c << std::endl;
+        }
+        std::cout << "[S5] worst_all=" << worst_all << " worst_clamped=" << worst_clamped
+                  << "  (修复后金标: 全 coord 收敛中央差分噪声底 ≤2e-3)" << std::endl;
+        DEBUG_EXPECT_TRUE(worst_all <= 2e-3);
+        DEBUG_EXPECT_TRUE(worst_clamped <= 2e-3);
+    }
 }
 
 // ==============================================================================
