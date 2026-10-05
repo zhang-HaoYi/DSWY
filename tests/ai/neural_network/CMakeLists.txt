@@ -303,6 +303,23 @@ target_link_libraries(test_yolov8_loss PRIVATE
 add_test(NAME test_yolov8_loss COMMAND test_yolov8_loss)
 
 # ------------------------------------------------------------------------------
+# Yolov8Loss 针对性测试（梯度对拍 / 解析金标 / setup 守卫 / R2a-R2b 生命周期 /
+# eval 只读 / 异常计数 / 边界 / 指纹区分度+batch>1 专项）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_loss_targeted
+    SOURCES test_yolov8_loss_targeted.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_loss_targeted PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+# 4.ndjson 标注文本定位（专项3 真实双图数据路径；只读标注不读图片）
+target_compile_definitions(test_yolov8_loss_targeted PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME test_yolov8_loss_targeted COMMAND test_yolov8_loss_targeted)
+
+# ------------------------------------------------------------------------------
 # 推理引擎测试（InferenceEngine：前向/批处理/postprocess/保存加载）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
