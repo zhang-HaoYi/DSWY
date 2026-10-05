@@ -421,7 +421,7 @@ DEBUG_TEST_F(batch4_operator_fixture, batch_norm_b4_backward_naive_gold) {
     double worst_dx = 0.0;
     for (size_t idx = 0; idx < g4.size(); ++idx) {
         size_t c = (idx / spatial) % C;
-        double mean_g = dgamma.empty() ? 0.0 : dbeta[c] / static_cast<double>(per_chan);
+        double mean_g = dbeta[c] / static_cast<double>(per_chan);
         double mean_gx = dgamma[c] / static_cast<double>(per_chan);
         double gold = gamma_vals[c] * inv_std[c] *
                       (g[idx] - mean_g - xhat[idx] * mean_gx);
