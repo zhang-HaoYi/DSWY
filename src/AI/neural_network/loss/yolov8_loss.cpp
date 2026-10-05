@@ -258,7 +258,9 @@ float ciou_forward(float px, float py, float pw, float ph,
 }
 
 // CIoU 完整解析梯度 w.r.t. (px, py, pw, ph)
-// 移植自旧分支 AI::network::compatible::yolov8 detect_head::ciou_loss（生产验证）。
+// 历史注释曾称「移植自旧分支生产验证」——不可信（旧分支很可能同错），已于 2026-10-05
+// 经四路数值闭合取证并修复：IoU 分项活跃条件/缺因子/缺 ∂p_area、shape 项 2× 系数、
+// alpha−iou 耦合项（见各段注释）。金标 = 中央差分 FD 与手算，非旧分支。
 // 包含 IoU 项、中心距离项（含最小外接矩形对角线的全导数）与形状惩罚项 d(alpha*v)。
 void ciou_grad(float px, float py, float pw, float ph,
                float tx, float ty, float tw, float th,
@@ -288,21 +290,40 @@ void ciou_grad(float px, float py, float pw, float ph,
               std::pow(std::atan(tw / std::max(th, eps)) - std::atan(pw / std::max(ph, eps)), 2.0f);
     float alpha = v / std::max(1.0f - iou + v, eps);
 
-    // ── IoU 项梯度 ──
+    // ── IoU 项梯度（问题二修复3：交集活跃条件 + ∂union/∂X + ∂p_area/∂X 三缺全补）──
+    // iou = inter/union, union = p_area + t_area − inter（t 为常量）⇒
+    //   ∂iou/∂X = [∂inter/∂X·union − inter·(∂p_area/∂X − ∂inter/∂X)] / union²
+    //           = [∂inter/∂X·(union+inter) − inter·∂p_area/∂X] / union²
+    //   ∂(1−iou)/∂X = −上式
+    // 交集 corner 参数化：i_x1 = max(p_x1,t_x1) 仅在 p_x1 > t_x1 时随 p_x1 动
+    // （旧码把外接矩形 min 条件 p_x1 < t_x1 误用到交集 max 上）；i_x2 = min(p_x2,t_x2)
+    // 仅在 p_x2 < t_x2 时随 p_x2 动。对照下方 dist 段 dcw_dpx1/dcw_dpx2 同款条件。
+    // inter==0 时交集项对任一 corner 的偏导恒为 0（乘积链 inter_w·inter_h 至少一因子
+    // 为 0 且其自身 max/min 夹取导数为 0），乘 inter 的 p_area 项也为 0 ⇒ 整项为 0。
     float inv_union = 1.0f / std::max(union_area, eps);
     float iou_grad_factor = inv_union * inv_union;
-    float diou_dpx1 = (p_x1 < t_x1) ? -inter_h : 0.0f;
-    float diou_dpx2 = (p_x2 > t_x2) ?  inter_h : 0.0f;
-    float diou_dpy1 = (p_y1 < t_y1) ? -inter_w : 0.0f;
-    float diou_dpy2 = (p_y2 > t_y2) ?  inter_w : 0.0f;
-    float diou_dcx = diou_dpx1 + diou_dpx2;
-    float diou_dcy = diou_dpy1 + diou_dpy2;
-    float diou_dw = (diou_dpx2 - diou_dpx1) * 0.5f;
-    float diou_dh = (diou_dpy2 - diou_dpy1) * 0.5f;
-    float giou_dcx = -diou_dcx * iou_grad_factor;
-    float giou_dcy = -diou_dcy * iou_grad_factor;
-    float giou_dw  = -diou_dw  * iou_grad_factor;
-    float giou_dh  = -diou_dh  * iou_grad_factor;
+    const bool inter_live = inter > 0.0f;
+    float di_dpx1 = (inter_live && p_x1 > t_x1) ? -inter_h : 0.0f;
+    float di_dpx2 = (inter_live && p_x2 < t_x2) ?  inter_h : 0.0f;
+    float di_dpy1 = (inter_live && p_y1 > t_y1) ? -inter_w : 0.0f;
+    float di_dpy2 = (inter_live && p_y2 < t_y2) ?  inter_w : 0.0f;
+    // ∂p_area/∂corner（p_area = max(pw·ph,eps)，pw = p_x2−p_x1 ⇒ ∂pw/∂p_x1 = −1；
+    // inter>0 ⇒ pw·ph ≥ inter > eps，max 左支活跃——inter_live=false 时整项乘 inter=0 无妨）
+    const bool p_area_live = (pw * ph) > eps;
+    float dpa_dpx1 = p_area_live ? -ph : 0.0f;
+    float dpa_dpx2 = p_area_live ?  ph : 0.0f;
+    float dpa_dpy1 = p_area_live ? -pw : 0.0f;
+    float dpa_dpy2 = p_area_live ?  pw : 0.0f;
+    // 每 corner 的 ∂(1−iou)/∂corner
+    float dl1_dpx1 = -(di_dpx1 * (union_area + inter) - inter * dpa_dpx1) * iou_grad_factor;
+    float dl1_dpx2 = -(di_dpx2 * (union_area + inter) - inter * dpa_dpx2) * iou_grad_factor;
+    float dl1_dpy1 = -(di_dpy1 * (union_area + inter) - inter * dpa_dpy1) * iou_grad_factor;
+    float dl1_dpy2 = -(di_dpy2 * (union_area + inter) - inter * dpa_dpy2) * iou_grad_factor;
+    // 链到 (cx,cy,w,h)：p_x1 = cx − w/2 ⇒ ∂p_x1/∂cx = 1, ∂p_x1/∂w = −0.5（y/w 同型）
+    float giou_dcx = dl1_dpx1 + dl1_dpx2;
+    float giou_dcy = dl1_dpy1 + dl1_dpy2;
+    float giou_dw  = (dl1_dpx2 - dl1_dpx1) * 0.5f;
+    float giou_dh  = (dl1_dpy2 - dl1_dpy1) * 0.5f;
 
     // ── 中心距离项 d(-d2/c_diag) 的全导数（对 cx/cy/w/h）──
     float dcw_dpx1 = (p_x1 < t_x1) ? -1.0f : 0.0f;
@@ -327,19 +348,27 @@ void ciou_grad(float px, float py, float pw, float ph,
     float dd2c2_dw = -d2_over_c4 * dc2_dw;
     float dd2c2_dh = -d2_over_c4 * dc2_dh;
 
-    // ── 形状惩罚项 d(alpha*v) 对 (pw, ph) ──
+    // ── 形状惩罚项 d(alpha*v) 对 (pw, ph)（问题二修复4：v 导数系数 2×→4× + 耦合项）──
+    // v = (4/π²)·θ²，θ = atan(pw/ph) − atan(tw/th)（pw,ph>0 时 atan2 ≡ atan，同前向）：
+    //   ∂θ/∂pw = ph/(pw²+ph²), ∂θ/∂ph = −pw/(pw²+ph²)
+    //   ∂v/∂pw = (4/π²)·2θ·∂θ/∂pw = (8/π²)·θ·ph/(pw²+ph²)  ← 系数 4×two_div_pi2
+    //   （旧码 2×two_div_pi2 = 4/π²，恰为真值一半——问题二修复4）
     float atan_t = std::atan2(tw, th);
     float atan_p = std::atan2(pw, ph);
     float theta_diff = atan_p - atan_t;
     float two_div_pi2 = 2.0f / (3.14159265f * 3.14159265f);
     float div_w2h2 = 1.0f / std::max(pw * pw + ph * ph, eps);
-    float dv_dw = 2.0f * two_div_pi2 * theta_diff * ph * div_w2h2;
-    float dv_dh = -2.0f * two_div_pi2 * theta_diff * pw * div_w2h2;
+    float dv_dw = 4.0f * two_div_pi2 * theta_diff * ph * div_w2h2;
+    float dv_dh = -4.0f * two_div_pi2 * theta_diff * pw * div_w2h2;
     float one_m_iou = std::max(1.0f - iou, 0.0f);
     float alpha_denom = std::max(one_m_iou + v, eps);
     float alpha_denom2 = alpha_denom * alpha_denom;
-    float dalpha_dw = dv_dw * one_m_iou / alpha_denom2;
-    float dalpha_dh = dv_dh * one_m_iou / alpha_denom2;
+    // α = v/(1−iou+v) 对 w 的全导数（问题二取证遗留「alpha−iou 耦合项」——已推导确认
+    // 漏计并补上）：dα/dw = [dv/dw·(1−iou+v) − v·(dv/dw − diou/dw)] / denom²
+    //                = [dv/dw·(1−iou) + v·diou/dw] / denom²
+    // 其中 diou/dw = −∂(1−iou)/∂pw = −giou_dw（IoU 段已算），故耦合项为 −v·giou_dw。
+    float dalpha_dw = (dv_dw * one_m_iou - v * giou_dw) / alpha_denom2;
+    float dalpha_dh = (dv_dh * one_m_iou - v * giou_dh) / alpha_denom2;
     float dav_dw = alpha * dv_dw + v * dalpha_dw;
     float dav_dh = alpha * dv_dh + v * dalpha_dh;
 
@@ -411,20 +440,28 @@ float dfl_true_grad(const float* pred, int reg_max, float target, float* out_gra
     return loss;
 }
 
-// 从 (l,t,r,b) 转 (cx,cy,w,h) 的雅可比
-// cx = anchor_cx + (r-l)/2 - l + l → cx = anchor_cx + (r-l)/2
-// 实际: x1 = cx_a - l, y1 = cy_a - t, x2 = cx_a + r, y2 = cy_a + b
-// cx = (x1+x2)/2, cy = (y1+y2)/2, w = x2-x1, h = y2-y1
-// d(cx)/d(l)=-0.5, d(cx)/d(r)=0.5, d(cx)/d(t)=0, d(cx)/d(b)=0
-// d(cy)/d(l)=0, d(cy)/d(r)=0, d(cy)/d(t)=-0.5, d(cy)/d(b)=0.5
-// d(w)/d(l)=-1, d(w)/d(r)=1, d(w)/d(t)=0, d(w)/d(b)=0
-// d(h)/d(l)=0, d(h)/d(r)=0, d(h)/d(t)=-1, d(h)/d(b)=1
+// 从「绝对像素 ltrb」转 (cx,cy,w,h) 的雅可比（绝对像素约定，非锚点相对）。
+// 调用点依据：compute_loss_impl 中 pred 框由 decode 绝对构成（bbox[0]=cx_a−l_px 等，
+// 见 :604-607），CIoU 输入即该绝对 ltrb 派生的 pa_cx/pa_w（:1162-1164 注释「预测框与
+// GT 框统一绝对像素 ltrb」）。因此此处 l/t/r/b 语义是绝对边坐标 x1/y1/x2/y2：
+//   x1 = abs_l, y1 = abs_t, x2 = abs_r, y2 = abs_b
+//   cx = (x1+x2)/2, cy = (y1+y2)/2, w = x2−x1, h = y2−y1
+// 正向偏导：
+//   d(cx)/d(abs_l)=0.5, d(cx)/d(abs_r)=0.5, d(cx)/d(abs_t)=0,  d(cx)/d(abs_b)=0
+//   d(cy)/d(abs_t)=0.5, d(cy)/d(abs_b)=0.5, d(cy)/d(abs_l)=0,  d(cy)/d(abs_r)=0
+//   d(w)/d(abs_l)=-1,   d(w)/d(abs_r)=+1,   d(w)/d(abs_t)=0,   d(w)/d(abs_b)=0
+//   d(h)/d(abs_t)=-1,   d(h)/d(abs_b)=+1,   d(h)/d(abs_l)=0,   d(h)/d(abs_r)=0
+// 反向（链式法则收拢）：
+//   d_abs_l = +0.5*d_cx − d_w      （旧码误写 −0.5*d_cx，d_cx 项反号——问题二修复1）
+//   d_abs_t = +0.5*d_cy − d_h      （同上）
+//   d_abs_r = +0.5*d_cx + d_w      （原本已对）
+//   d_abs_b = +0.5*d_cy + d_h      （原本已对）
 
 void bbox_ltrb_to_cxcywh_backward(
     float d_cx, float d_cy, float d_w, float d_h,
     float& d_l, float& d_t, float& d_r, float& d_b) {
-    d_l = -0.5f*d_cx + -1.0f*d_w;
-    d_t = -0.5f*d_cy + -1.0f*d_h;
+    d_l =  0.5f*d_cx + -1.0f*d_w;
+    d_t =  0.5f*d_cy + -1.0f*d_h;
     d_r =  0.5f*d_cx +  1.0f*d_w;
     d_b =  0.5f*d_cy +  1.0f*d_h;
 }
@@ -1186,10 +1223,16 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 size_t idx = a.reg_off + static_cast<size_t>(r)*H_W;
                 reg_dist[r] = (idx < pred_size) ? pred_data[idx] : 0.0f;
             }
-            // abs_l = anchor_cx - dec_l * stride（像素）⇒ d_dec_l = -d_abs_l / stride；右/下为 +d_abs / stride
+            // 绝对像素 ltrb ← 格单位 dec 的链式法则（decode 见 :602-607 逐分量重推，
+            // 非照抄 l/t 模式）：
+            //   abs_l = anchor_cx − dec_l·stride ⇒ d_dec_l = −stride·d_abs_l（乘 stride）
+            //   abs_t = anchor_cy − dec_t·stride ⇒ d_dec_t = −stride·d_abs_t
+            //   abs_r = anchor_cx + dec_r·stride ⇒ d_dec_r = +stride·d_abs_r
+            //   abs_b = anchor_cy + dec_b·stride ⇒ d_dec_b = +stride·d_abs_b
+            // 旧码写成 ±d_abs/stride（除 stride）：stride=16 时差 16²=256×——问题二修复2。
             const float stride_f3 = static_cast<float>(a.stride);
-            const float d_dec[4] = { -d_abs_l / stride_f3, -d_abs_t / stride_f3,
-                                      d_abs_r / stride_f3,  d_abs_b / stride_f3 };
+            const float d_dec[4] = { -d_abs_l * stride_f3, -d_abs_t * stride_f3,
+                                      d_abs_r * stride_f3,  d_abs_b * stride_f3 };
             for (int coord = 0; coord < 4; ++coord) {
                 float d_reg[64];
                 dfl_backward(reg_dist.data() + coord*reg_max_, reg_max_, d_dec[coord], d_reg);

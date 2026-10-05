@@ -6,9 +6,11 @@
 //           反向删除常数 d_dec 线性 else，两侧统一走 CE（改动一/改动二绑定）。
 //           修复前取证结论（保留供对照）：前向 clamped 坐标无任何项 ⇒ FD=0，
 //           反向追加 dfl_weight_×d_dec/wsum 每 bin 常数 ⇒ ana−FD ≡ d_dec（E5 指纹 max=0）。
-//   问题二：极端几何（超大 pred 框 + 强偏置小 GT）CIoU 梯度方向错 —— 疑似 ciou_grad
-//           某 max/eps 分支值域失效（数值差分 vs 解析方向相反、量级悬殊）。
-//           【本轮未修】box-only 臂（用例2/3/6）分歧存在属预期，与③无关。
+//   问题二（2026-10-05 已修复：reg 梯度链四处系统性错误——①ltrb→cxcywh 反向 d_cx/d_cy
+//           项反号；②d_dec 的 stride 乘除倒置（256×）；③ciou_grad IoU 分项活跃条件/
+//           缺因子/缺 ∂p_area；④shape 项 2× 系数 + 漏计 alpha−iou 耦合项）：
+//           复刻区 ciou_grad_parts / ltrb_to_cxcywh_bwd_r / d_dec 链已随修复同步，
+//           pair 与 box-only 臂收敛到中央差分噪声底并加 max 断言作回归基线。
 //
 // 手法：
 //   - e2e 臂走真实公开 API（Yolov8Loss::setup/compute/gradient + echo 桩 + 中央差分），
@@ -19,7 +21,8 @@
 //   - 全部结论以打印证据为准；断言覆盖场景前提（setup 成功 / clamp 状态符合构造预期）
 //     + ③修复后金标（用例4：前向含 clamped CE 手算对拍、反向 FD-ana 收敛噪声底）。
 //
-// 不修改 src/include；本文件是否留在磁盘由取证报告注明。
+// 历史声明「不修改 src/include」在取证轮成立；2026-10-05 修复轮经用户裁决已修
+// src（yolov8_loss.cpp 四处），本探针复刻区随之同步（见上问题二段）。
 
 #include "debug/test.hpp"
 #include "AI/neural_network/loss/yolov8_loss.h"
@@ -291,21 +294,28 @@ void ciou_grad_parts(float px, float py, float pw, float ph,
               std::pow(std::atan(tw / std::max(th, eps)) - std::atan(pw / std::max(ph, eps)), 2.0f);
     float alpha = v / std::max(1.0f - iou + v, eps);
 
-    // ── IoU 项梯度 ──
+    // ── IoU 项梯度（随 2026-10-05 问题二修复同步：与 yolov8_loss.cpp ciou_grad 同式）──
+    // ∂(1−iou)/∂X = −[∂inter/∂X·(union+inter) − inter·∂p_area/∂X]/union²
     float inv_union = 1.0f / std::max(union_area, eps);
     float iou_grad_factor = inv_union * inv_union;
-    float diou_dpx1 = (p_x1 < t_x1) ? -inter_h : 0.0f;
-    float diou_dpx2 = (p_x2 > t_x2) ?  inter_h : 0.0f;
-    float diou_dpy1 = (p_y1 < t_y1) ? -inter_w : 0.0f;
-    float diou_dpy2 = (p_y2 > t_y2) ?  inter_w : 0.0f;
-    float diou_dcx = diou_dpx1 + diou_dpx2;
-    float diou_dcy = diou_dpy1 + diou_dpy2;
-    float diou_dw = (diou_dpx2 - diou_dpx1) * 0.5f;
-    float diou_dh = (diou_dpy2 - diou_dpy1) * 0.5f;
-    G.giou[0] = -diou_dcx * iou_grad_factor;
-    G.giou[1] = -diou_dcy * iou_grad_factor;
-    G.giou[2] = -diou_dw  * iou_grad_factor;
-    G.giou[3] = -diou_dh  * iou_grad_factor;
+    const bool inter_live = inter > 0.0f;
+    float di_dpx1 = (inter_live && p_x1 > t_x1) ? -inter_h : 0.0f;
+    float di_dpx2 = (inter_live && p_x2 < t_x2) ?  inter_h : 0.0f;
+    float di_dpy1 = (inter_live && p_y1 > t_y1) ? -inter_w : 0.0f;
+    float di_dpy2 = (inter_live && p_y2 < t_y2) ?  inter_w : 0.0f;
+    const bool p_area_live = (pw * ph) > eps;
+    float dpa_dpx1 = p_area_live ? -ph : 0.0f;
+    float dpa_dpx2 = p_area_live ?  ph : 0.0f;
+    float dpa_dpy1 = p_area_live ? -pw : 0.0f;
+    float dpa_dpy2 = p_area_live ?  pw : 0.0f;
+    float dl1_dpx1 = -(di_dpx1 * (union_area + inter) - inter * dpa_dpx1) * iou_grad_factor;
+    float dl1_dpx2 = -(di_dpx2 * (union_area + inter) - inter * dpa_dpx2) * iou_grad_factor;
+    float dl1_dpy1 = -(di_dpy1 * (union_area + inter) - inter * dpa_dpy1) * iou_grad_factor;
+    float dl1_dpy2 = -(di_dpy2 * (union_area + inter) - inter * dpa_dpy2) * iou_grad_factor;
+    G.giou[0] = dl1_dpx1 + dl1_dpx2;
+    G.giou[1] = dl1_dpy1 + dl1_dpy2;
+    G.giou[2] = (dl1_dpx2 - dl1_dpx1) * 0.5f;
+    G.giou[3] = (dl1_dpy2 - dl1_dpy1) * 0.5f;
 
     // ── 中心距离项 d(-d2/c_diag) 的全导数（对 cx/cy/w/h）──
     float dcw_dpx1 = (p_x1 < t_x1) ? -1.0f : 0.0f;
@@ -332,19 +342,20 @@ void ciou_grad_parts(float px, float py, float pw, float ph,
     G.dist[0] = dd2c2_dcx; G.dist[1] = dd2c2_dcy;
     G.dist[2] = dd2c2_dw;  G.dist[3] = dd2c2_dh;
 
-    // ── 形状惩罚项 d(alpha*v) 对 (pw, ph) ──
+    // ── 形状惩罚项 d(alpha*v) 对 (pw, ph)（随问题二修复4同步：系数 4×two_div_pi2 +
+    //    alpha−iou 耦合项 −v·giou）──
     float atan_t = std::atan2(tw, th);
     float atan_p = std::atan2(pw, ph);
     float theta_diff = atan_p - atan_t;
     float two_div_pi2 = 2.0f / (3.14159265f * 3.14159265f);
     float div_w2h2 = 1.0f / std::max(pw * pw + ph * ph, eps);
-    float dv_dw = 2.0f * two_div_pi2 * theta_diff * ph * div_w2h2;
-    float dv_dh = -2.0f * two_div_pi2 * theta_diff * pw * div_w2h2;
+    float dv_dw = 4.0f * two_div_pi2 * theta_diff * ph * div_w2h2;
+    float dv_dh = -4.0f * two_div_pi2 * theta_diff * pw * div_w2h2;
     float one_m_iou = std::max(1.0f - iou, 0.0f);
     float alpha_denom = std::max(one_m_iou + v, eps);
     float alpha_denom2 = alpha_denom * alpha_denom;
-    float dalpha_dw = dv_dw * one_m_iou / alpha_denom2;
-    float dalpha_dh = dv_dh * one_m_iou / alpha_denom2;
+    float dalpha_dw = (dv_dw * one_m_iou - v * G.giou[2]) / alpha_denom2;
+    float dalpha_dh = (dv_dh * one_m_iou - v * G.giou[3]) / alpha_denom2;
     float dav_dw = alpha * dv_dw + v * dalpha_dw;
     float dav_dh = alpha * dv_dh + v * dalpha_dh;
     G.shape[2] = dav_dw; G.shape[3] = dav_dh;
@@ -404,8 +415,9 @@ float dfl_decode_r(const float* reg, int reg_max) {
 
 void ltrb_to_cxcywh_bwd_r(float d_cx, float d_cy, float d_w, float d_h,
                           float& d_l, float& d_t, float& d_r, float& d_b) {
-    d_l = -0.5f*d_cx + -1.0f*d_w;
-    d_t = -0.5f*d_cy + -1.0f*d_h;
+    // 绝对像素约定（随 2026-10-05 问题二修复1同步：d_cx/d_cy 项取正号）
+    d_l =  0.5f*d_cx + -1.0f*d_w;
+    d_t =  0.5f*d_cy + -1.0f*d_h;
     d_r =  0.5f*d_cx +  1.0f*d_w;
     d_b =  0.5f*d_cy +  1.0f*d_h;
 }
@@ -484,13 +496,14 @@ Anchor0Geo build_anchor0_geo(const Tensor& pred, const Tensor& target) {
         G.clamped[c] = (raw[c] != G.target_pos[c]);
     }
     // d_dec 链（:1171-1193；样本权重 w=1 ⇒ ×1 省略）
+    // 修复2同步：abs_l = cx − dec·stride ⇒ d_dec = ∓stride·d_abs（乘 stride，非除）
     CiouGradParts gp;
     ciou_grad_parts(G.pa_cx, G.pa_cy, G.pa_w, G.pa_h, G.gt_cx, G.gt_cy, G.gt_w, G.gt_h, gp);
     float d_l, d_t, d_r, d_b;
     ltrb_to_cxcywh_bwd_r(gp.total[0], gp.total[1], gp.total[2], gp.total[3],
                          d_l, d_t, d_r, d_b);
-    G.d_dec[0] = -d_l/sf; G.d_dec[1] = -d_t/sf;
-    G.d_dec[2] =  d_r/sf; G.d_dec[3] =  d_b/sf;
+    G.d_dec[0] = -d_l*sf; G.d_dec[1] = -d_t*sf;
+    G.d_dec[2] =  d_r*sf; G.d_dec[3] =  d_b*sf;
     float fi_dummy = 0.0f, fsd_dummy = 0.0f, fsh_dummy = 0.0f;
     ciou_forward_parts(G.pa_cx, G.pa_cy, G.pa_w, G.pa_h,
                        G.gt_cx, G.gt_cy, G.gt_w, G.gt_h,
@@ -529,6 +542,10 @@ DEBUG_TEST_F(ciou_probe_fixture, pair_ciou_branch_table) {
         {"G4-extreme",  { 8.f,  8.f,240.f,240.f}, {29.6f, 13.52f, 19.2f, 7.04f}},
     };
     const float h = 1e-3f;
+    // 回归基线断言（2026-10-05 问题二修复后新增）：追踪全部几何×分量×分项的 max|FD−闭式|。
+    // 修后实测 max=2.7e-5（G4 ph ALL；修前 G1 IoU 分项 d 达 2.28e-2），门槛=1e-4
+    //（约实测 ×3.7，覆盖 float32 中央差分截断噪声波动）。
+    double worst_pair_d = 0.0;
     for (const auto& G : geoms) {
         float mid[8];
         float fi, fsd, fsh;
@@ -566,8 +583,16 @@ DEBUG_TEST_F(ciou_probe_fixture, pair_ciou_branch_table) {
                       << " d=" << n_shp - gp.shape[k]
                       << " | ALL FD=" << n_all << " ana=" << gp.total[k]
                       << " d=" << n_all - gp.total[k] << std::endl;
+            // 全分项 max 累积（分项 + ALL 汇总同口径）
+            worst_pair_d = std::max(worst_pair_d, std::fabs(n_iou  - gp.giou[k]));
+            worst_pair_d = std::max(worst_pair_d, std::fabs(n_dist - gp.dist[k]));
+            worst_pair_d = std::max(worst_pair_d, std::fabs(n_shp  - gp.shape[k]));
+            worst_pair_d = std::max(worst_pair_d, std::fabs(n_all  - gp.total[k]));
         }
     }
+    std::cout << "[PAIR] worst|FD-ana|(全几何全分项)=" << std::scientific
+              << std::setprecision(4) << worst_pair_d << std::endl;
+    DEBUG_EXPECT_TRUE(worst_pair_d <= 1e-4);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -606,6 +631,9 @@ DEBUG_TEST_F(ciou_probe_fixture, e2e_boxonly_extreme) {
               << " (idx32 c0j1 FD=" << num[1] << " ana=" << gv[reg_index(0,0,0,0,1)]
               << ") (idx544 c2j1 FD=" << num[33] << " ana=" << gv[reg_index(0,0,0,2,1)]
               << ")" << std::endl;
+    // 回归基线断言（2026-10-05 问题二修复后新增；修复前本臂无 max 断言——钉死待修缺陷
+    // 会假红）：修后实测 max=5.54e-5（修前 2.26e-3，修复1-4 收敛），门槛取实测 ×3 余量。
+    DEBUG_EXPECT_TRUE(max_d <= 1.5e-4);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -640,7 +668,11 @@ DEBUG_TEST_F(ciou_probe_fixture, e2e_boxonly_conv) {
                   << std::endl;
     }
     std::cout << "[E2E-BOX-CONV] max|FD-ana|=" << max_d << " @idx=" << max_i
-              << "  (A组正锚容差 abs=1.5e-2 —— 判读该差是否被容差掩盖)" << std::endl;
+              << "  (A组正锚容差已随问题二修复重标 1.5e-2→7.5e-3；修前 1.49e-2 曾贴住旧档被掩盖)"
+              << std::endl;
+    // 回归基线断言（2026-10-05 问题二修复后新增）：修后实测 max=2.09e-5
+    //（修前 1.49e-2，曾恰好贴住 A 组旧容差 1.5e-2 被掩盖），门槛=实测 ×3。
+    DEBUG_EXPECT_TRUE(max_d <= 6.5e-5);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -776,8 +808,11 @@ DEBUG_TEST_F(ciou_probe_fixture, e2e_box_clamped) {
     }
     std::cout << "[E2E-BOX-CLAMP] max|FD-ana|=" << std::scientific << std::setprecision(4)
               << max_d << " @idx=" << max_i
-              << "  (dfl_weight=0 ⇒ DFL CE 项被门控，box 臂与修复前一致；"
-              << "残余分歧属问题二，未修属预期)" << std::endl;
+              << "  (dfl_weight=0 ⇒ DFL CE 项被门控；问题二修复后应收敛噪声底)"
+              << std::endl;
+    // 回归基线断言（2026-10-05 问题二修复后新增）：修后实测 max=2.05e-5（修前 1.45e-2
+    // 属问题二残余分歧，已随修复1-4 消除），门槛=实测 ×3。
+    DEBUG_EXPECT_TRUE(max_d <= 6.5e-5);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

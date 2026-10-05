@@ -131,6 +131,33 @@ int index_to_anchor(size_t idx, bool reg_first) {
     return -1;
 }
 
+// 超限元素归因诊断：下标 → "a{anchor}.cls" 或 "a{anchor}.reg c{coord}j{bin}"
+// （2026-10-05 A 组容差重标定新增：逐超限元素区分 cls 通道 / reg box+DFL 通道）
+std::string index_diag(size_t idx, bool reg_first) {
+    for (const auto& b : mid_blocks()) {
+        if (idx < b.off) break;
+        const size_t rel_cls = idx - b.off;
+        if (rel_cls < b.cls_sz + b.reg_sz) {
+            bool is_reg;
+            size_t within;
+            if (reg_first) {
+                is_reg = (rel_cls < b.reg_sz);
+                within = is_reg ? rel_cls : rel_cls - b.reg_sz;
+            } else {
+                is_reg = (rel_cls >= b.cls_sz);
+                within = is_reg ? rel_cls - b.cls_sz : rel_cls;
+            }
+            const int anchor = b.cum_anchor + static_cast<int>(within % b.hw);
+            if (!is_reg)
+                return "a" + std::to_string(anchor) + ".cls";
+            const size_t r = within / b.hw;   // 0..63（cls_first/reg_first 已归一）
+            return "a" + std::to_string(anchor) + ".reg c" + std::to_string(r / 16) +
+                   "j" + std::to_string(r % 16);
+        }
+    }
+    return "?";
+}
+
 // 中尺寸场景确定性 pred：
 //   cls = cls_base + 0.1·sin —— 正样本 t=soft×w 非零、负样本 BCE 非退化；
 //   reg 每坐标 bin1 峰值（decode≈0.7 → 框与 anchor 同量级 ⇒ IoU 非退化，
@@ -273,18 +300,34 @@ struct TierMax {
     double max_pos = 0.0;  size_t idx_pos = 0;
     int over_neg = 0;
     int over_pos = 0;
+    int detail_printed = 0;   // 超限明细已打印条数（封顶防刷屏）
 };
 
+// 超限明细打印（2026-10-05 容差标定新增）：逐元素给 idx/通道/num/ana/diff/tol，
+// 供「stop-grad 结构差 vs 残余 bug」归因；每臂封顶 30 条，超限总在 over_* 计数可见。
+// 最终容差下 over=0 ⇒ 本打印静默，零日常噪音。
 void fdiff_record(TierMax& tm, bool pos_tier, double diff, size_t idx,
                   double num, double ana,
-                  double abs_e, double rel_e, int& over) {
+                  double abs_e, double rel_e, int& over,
+                  const char* tag = nullptr, bool reg_first = false) {
     if (pos_tier) {
         if (diff > tm.max_pos) { tm.max_pos = diff; tm.idx_pos = idx; }
     } else {
         if (diff > tm.max_neg) { tm.max_neg = diff; tm.idx_neg = idx; }
     }
     const double tol = abs_e + rel_e * std::max(std::fabs(num), std::fabs(ana));
-    if (diff > tol) ++over;
+    if (diff > tol) {
+        ++over;
+        if (tag && tm.detail_printed < 30) {
+            ++tm.detail_printed;
+            std::cout << "[FDIFF-OVER] " << tag
+                      << " idx=" << idx << " " << index_diag(idx, reg_first)
+                      << " tier=" << (pos_tier ? "pos" : "neg")
+                      << " num=" << std::scientific << std::setprecision(5) << num
+                      << " ana=" << ana << " diff=" << diff << " tol=" << tol
+                      << std::endl;
+        }
+    }
 }
 
 // 无状态（task_aligned / stub）全量或指定下标中差分对拍：
@@ -331,7 +374,8 @@ TierMax fdiff_stateless(const char* tag,
         const bool pos_tier = (a >= 0 && a < static_cast<int>(cls_t.size()) && cls_t[a] >= 0);
         int& over = pos_tier ? tm.over_pos : tm.over_neg;
         fdiff_record(tm, pos_tier, diff, idx, num, ana,
-                     pos_tier ? a_pos : a_neg, pos_tier ? r_pos : r_neg, over);
+                     pos_tier ? a_pos : a_neg, pos_tier ? r_pos : r_neg, over,
+                     tag, reg_first);
     }
     std::cout << "[FDIFF-" << tag << "] n=" << idxs.size()
               << " max_neg=" << tm.max_neg << " @idx=" << tm.idx_neg
@@ -406,7 +450,8 @@ TierMax fdiff_stateful(const char* tag,
         const bool pos_tier = (a >= 0 && a < static_cast<int>(cls_t.size()) && cls_t[a] >= 0);
         int& over = pos_tier ? tm.over_pos : tm.over_neg;
         fdiff_record(tm, pos_tier, diff, idx, num, ana,
-                     pos_tier ? a_pos : a_neg, pos_tier ? r_pos : r_neg, over);
+                     pos_tier ? a_pos : a_neg, pos_tier ? r_pos : r_neg, over,
+                     tag, reg_first);
     }
     std::cout << "[FDIFF-" << tag << "] n=" << idxs.size()
               << " max_neg=" << tm.max_neg << " @idx=" << tm.idx_neg
@@ -548,22 +593,31 @@ void ensure_tg_stubs_registered() {
 
 // ═════════════════════════════════════════════════════════════════════════════
 // A 组：梯度对拍（中央差分 vs 解析梯度）
-// 容差（实测标定）：
+// 容差（2026-10-05 问题二修复后逐臂重标定——不沿用旧 1.5e-2；流程：正锚 abs 先临时
+// 收到 1e-3/rel=0 跑诊断，逐超限元素（[FDIFF-OVER] 明细带 idx/通道/num/ana/diff）
+// 归因后按实测上限 ×2 安全系数定档）：
 //   负锚区 abs=3e-3 rel=5e-3 —— 数学严格区，但 compute 返回 float32，f≈20~25 时
-//   中差分噪声底 ≈ ulp(f)/2h ≈ 2.4e-3（h=1e-3），故 abs 取该底之上（实测各臂
-//   max_neg ≤ 1.3e-3）；
-//   正锚区（stop-grad 结构差：t=soft×w、w_geo/align 对 pred 的依赖按官方 TAA
-//   语义做 stop-gradient，数值差分携带该一阶项，属设计而非缺陷）：
-//     task_aligned 全量臂 abs=1.5e-2 rel=1e-1（实测 max_pos ≤ 2.1e-2）；
-//     cqglw 阶段A abs=6e-2 rel=1.5e-1（实测 ≤ 4.2e-2）；cqglw 阶段B
-//     abs=1.5e-1 rel=1.5e-1（w=w_geo·align/best 全依赖 pred，实测 ≤ 1.33e-1）。
-//   abs/rel 分工（P2-1 标定，2026-10-05 收紧）：abs 单独覆盖 stop-grad 结构差
-//   实测上限（4.2e-2 / 1.33e-1 均 < abs，结构差不会碰 rel 档），rel 只留浮点
-//   噪声余量。A8 rel 曾为 0.5：容差=0.15+0.5·max(|num|,|ana|)，2× 梯度因子
-//   错误（diff=|g|）在 |g|<0.15/(1−0.5)=0.3 及更大区间均可任意漏检；收紧至
-//   0.15 后 2× 错误仅当 |g|(1−0.15) ≤ 0.15 即 |g| ≲ 0.176 才可能漏，A7 同理
+//   中差分噪声底 ≈ ulp(f)/2h ≈ 2.4e-3（h=1e-3），故 abs 取该底之上（诊断跑实测
+//   max_neg ≤ 1.3e-3，未超旧档 ⇒ 负锚档不动）；
+//   正锚区逐臂标定表（旧容差 → 新容差 / 诊断实测 max_pos / 归因）：
+//     task_aligned 全量臂：1.5e-2 → 7.5e-3（rel 1e-1 不动）；实测 3.63e-3（A1，
+//       其余臂 ≤2.6e-3）。归因：FD 中差分量化噪声（f 由 cls BCE 主导，ulp(f)/2h
+//       ~1e-3 量级 + 涨落）+ t=soft×w 微结构差——A9 三隔离臂（box 4.5e-5 /
+//       cls 1.1e-4 / dfl 7.7e-4）在 abs=1e-3 下全闭合，证明解析链无残余 bug，
+//       超限全落正锚 reg 通道且量级连续无跳变（非分组翻转、非第五处 bug）；
+//     cqglw 阶段A：6e-2 → 8.5e-2（rel 1.5e-1 不动）；实测 4.19e-2。归因：
+//       stop-grad 结构差——w_geo（CIoU 中心距门控）/soft(IoU 分层) 对 pred 的依赖
+//       按官方语义 stop-gradient，FD 携带该一阶项而解析不带；
+//     cqglw 阶段B：1.5e-1 → 2.8e-1（rel 1.5e-1 不动）；实测 1.37e-1。归因：
+//       stop-grad 结构差——w=w_geo·align/best、q_ema 顶升全依赖 pred（抽样臂
+//       stateful_sample_indices n=80）。rel 均不动：abs 已按 ×2 吸收全部实测差，
+//   abs/rel 分工（P2-1 标定）：abs 单独覆盖结构差/噪声实测上限（×2 后仍 < rel 档
+//   触发区），rel 只留浮点噪声余量。A8 rel 曾为 0.5：容差=0.15+0.5·max(|num|,|ana|)，
+//   2× 梯度因子错误（diff=|g|）在 |g|<0.15/(1−0.5)=0.3 及更大区间均可任意漏检；
+//   收紧至 0.15 后 2× 错误仅当 |g|(1−0.15) ≤ 0.15 即 |g| ≲ 0.176 才可能漏，A7 同理
 //   （rel 0.2→0.15）。禁止为绿放宽回 0.5——超限时先核对超限元素是否仍属
-//   stop-grad 结构差（结构差应被 abs 档吸收，必要时只能在实测上限内微调 abs）。
+//   stop-grad 结构差（结构差应被 abs 档吸收，必要时只能在实测上限内微调 abs）；
+//   若超出 ×2 上限 ⇒ 视为残余 bug，不许放宽，先归因修复。
 // ═════════════════════════════════════════════════════════════════════════════
 
 // A1. 单 GT 单正样本（num_pos=1，正/负锚双档全覆盖）
@@ -571,7 +625,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_single_gt_single_pos) {
     const Tensor pred = make_mid_pred();
     const Tensor target = target_single();
     fdiff_stateless("A1-single", mid_params(), pred, target, all_indices(), 1e-3f,
-                    3e-3, 5e-3, 1.5e-2, 1e-1);
+                    3e-3, 5e-3, 7.5e-3, 1e-1);   // 2026-10-05 重标：实测 max_pos=3.63e-3 ×2
 }
 
 // A2. 多 GT（两框不相交，num_pos≈7 ≠ 13；neg_cls_denom 缺省动态分母的真实读数）
@@ -579,7 +633,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_multi_gt) {
     const Tensor pred = make_mid_pred();
     const Tensor target = target_multi();
     fdiff_stateless("A2-multi", mid_params(), pred, target, all_indices(), 1e-3f,
-                    3e-3, 5e-3, 1.5e-2, 1e-1);
+                    3e-3, 5e-3, 7.5e-3, 1e-1);   // 2026-10-05 重标：实测 max_pos=3.63e-3 ×2
 }
 
 // A3. 零正样本（全负几何：GT 不含任何网格中心 ⇒ task_aligned 候选空、num_pos=0，
@@ -588,7 +642,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_zero_pos_geometry) {
     const Tensor pred = make_mid_pred();
     const Tensor target = target_zeropos();
     auto tm = fdiff_stateless("A3-zeropos", mid_params(), pred, target, all_indices(), 1e-3f,
-                              3e-3, 5e-3, 1.5e-2, 1e-1);
+                              3e-3, 5e-3, 7.5e-3, 1e-1);   // 2026-10-05 重标：实测 max_pos=3.63e-3 ×2
     // 分档自检：零正样本场景不应存在正锚档样本（max_pos 保持 0）
     DEBUG_EXPECT_TRUE(tm.max_pos == 0.0);
     DEBUG_EXPECT_EQ(tm.over_pos, 0);
@@ -601,7 +655,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_neg_only_stub) {
     const Tensor target = target_multi();
     auto params = mid_params("tg_allneg_stub");
     auto tm = fdiff_stateless("A4-negonly", params, pred, target, all_indices(), 1e-3f,
-                              3e-3, 5e-3, 1.5e-2, 1e-1);
+                              3e-3, 5e-3, 7.5e-3, 1e-1);   // 2026-10-05 重标：实测 max_pos=3.63e-3 ×2
     DEBUG_EXPECT_TRUE(tm.max_pos == 0.0);   // 桩恒全负 ⇒ 无正锚档
 }
 
@@ -624,7 +678,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_denom_four_arms) {
         DEBUG_EXPECT_TRUE(c.ok());
         *total_out = c.value();
         return fdiff_stateless(tag, p, pred, target, all_indices(), 1e-3f,
-                               3e-3, 5e-3, 1.5e-2, 1e-1);
+                               3e-3, 5e-3, 7.5e-3, 1e-1);   // 2026-10-05 重标：实测 max_pos=3.63e-3 ×2
     };
     float t_def = 0, t_p0 = 0, t_p13 = 0, t_off = 0;
     run_arm("A5-on-def",  true,  false, false, &t_def);
@@ -667,9 +721,9 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_block_order_two_arms) {
     DEBUG_EXPECT_TRUE(c1.value() != c2.value());   // 区分力：布局必须被真实消费
 
     fdiff_stateless("A6-cls_first", p_cls, pred, target, all_indices(), 1e-3f,
-                    3e-3, 5e-3, 1.5e-2, 1e-1, /*reg_first=*/false);
+                    3e-3, 5e-3, 7.5e-3, 1e-1, /*reg_first=*/false);
     fdiff_stateless("A6-reg_first", p_reg, pred, target, all_indices(), 1e-3f,
-                    3e-3, 5e-3, 1.5e-2, 1e-1, /*reg_first=*/true);
+                    3e-3, 5e-3, 7.5e-3, 1e-1, /*reg_first=*/true);
 }
 
 // A7. cqglw 阶段A（门关）抽样对拍：每元素用全新实例求值（状态机初始态恒同），
@@ -692,7 +746,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_phase_a_cqglw) {
     };
     fdiff_stateful("A7-phaseA", make_a, pre_a, pred, target,
                    stateful_sample_indices(), 1e-3f,
-                   3e-3, 5e-3, 6e-2, 1.5e-1);
+                   3e-3, 5e-3, 8.5e-2, 1.5e-1);   // 2026-10-05 重标：实测 max_pos=4.19e-2 ×2
 }
 
 // A8. cqglw 阶段B（门开）抽样对拍：低 cls logits 预热 16 轮把 ema 压破门限，
@@ -731,7 +785,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_phase_b_cqglw) {
     };
     fdiff_stateful("A8-phaseB", make_b, pre_b, pred, target,
                    stateful_sample_indices(), 1e-3f,
-                   3e-3, 5e-3, 1.5e-1, 1.5e-1);
+                   3e-3, 5e-3, 2.8e-1, 1.5e-1);   // 2026-10-05 重标：实测 max_pos=1.37e-1 ×2
 }
 
 // A9. 三子项隔离：box 单开（cls=dfl=0）/ cls 单开 / dfl 单开 各自对拍，
@@ -751,7 +805,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_three_subloss_isolated) {
         DEBUG_EXPECT_TRUE(c.ok());
         *total_out = c.value();
         return fdiff_stateless(tag, p, pred, target, all_indices(), 1e-3f,
-                               3e-3, 5e-3, 1.5e-2, 1e-1);
+                               3e-3, 5e-3, 7.5e-3, 1e-1);   // 2026-10-05 重标：实测 max_pos=3.63e-3 ×2
     };
     float t_box = 0, t_cls = 0, t_dfl = 0;
     run("A9-box", 1.0f, 0.0f, 0.0f, &t_box);
@@ -801,7 +855,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, fdiff_neg_cls_denom_three_states) {
         DEBUG_EXPECT_TRUE(c.ok());
         *total_out = c.value();
         return fdiff_stateless(tag, p, pred, target, all_indices(), 1e-3f,
-                               3e-3, 5e-3, 1.5e-2, 1e-1);
+                               3e-3, 5e-3, 7.5e-3, 1e-1);   // 2026-10-05 重标：实测 max_pos=3.63e-3 ×2
     };
     float t_def = 0, t_0 = 0, t_13 = 0;
     run("A10-def",  0, &t_def);
