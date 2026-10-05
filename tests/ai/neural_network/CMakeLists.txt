@@ -670,6 +670,26 @@ target_compile_options(test_gpu_batch_norm_inference PRIVATE $<$<CXX_COMPILER_ID
 add_test(NAME test_gpu_batch_norm_inference COMMAND test_gpu_batch_norm_inference)
 
 # ------------------------------------------------------------------------------
+# BatchNorm 训练态「批内跨样本依赖」定案测试（DX12 vs CPU，多图不学问题）
+# 补链 GL 后端解析 GLEW 符号（compute_context_vram TU），否则 LNK2001×2 + LNK1120
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_bn_batch_crosssample
+    SOURCES test_gpu_bn_batch_crosssample.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_bn_batch_crosssample PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_bn_batch_crosssample PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_bn_batch_crosssample PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_bn_batch_crosssample COMMAND test_gpu_bn_batch_crosssample)
+
+# ------------------------------------------------------------------------------
 # 卷积算子 GPU/CPU 数值对拍
 # ------------------------------------------------------------------------------
 mylib_add_executable(
