@@ -773,6 +773,22 @@ target_link_libraries(test_yolov8_batch_train PRIVATE
 add_test(NAME test_yolov8_batch_train COMMAND test_yolov8_batch_train)
 
 # ------------------------------------------------------------------------------
+# 四高危算子 batch>2 样本独立性针对性测试（conv2d/batch_norm/c2f/detect_head：
+# 整批 vs 逐样本质地对拍 + BN/c2f 重复样本等价断言 + 朴素 double 金标对拍）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_batch4_operator_targeted
+    SOURCES test_batch4_operator_targeted.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_yolov8_batch_train/test_operators）：库内 GPU 专属 TU
+# （compute_context_vram）引 GLEW 符号，无此链接则 LNK2001
+target_link_libraries(test_batch4_operator_targeted PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_batch4_operator_targeted COMMAND test_batch4_operator_targeted)
+
+# ------------------------------------------------------------------------------
 # 两端(CPU vs OpenGL GPU) 基准：30轮训练(时+loss) + 30轮推理(时)，真实单图数据集
 # ------------------------------------------------------------------------------
 mylib_add_executable(

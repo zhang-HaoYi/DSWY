@@ -107,7 +107,7 @@ nn::Tensor replicate(const nn::Tensor& one, size_t B) {
     for (size_t b = 1; b < B; ++b) {
         d.insert(d.end(), one.data(), one.data() + per);
     }
-    return nn::Tensor({one.dim(0), one.dim(1), one.dim(2), one.dim(3)}, d);
+    return nn::Tensor({B, one.dim(1), one.dim(2), one.dim(3)}, d);
 }
 
 // ── 对拍工具 ──────────────────────────────────────────────────────────────────
