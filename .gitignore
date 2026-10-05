@@ -65,6 +65,7 @@ tmp_yolov8_ckpt.*
 log_manager.txt
 startup_count.txt
 log_*.log
+log_*.txt
 # 性能基准临时日志（仓库根 bench_*.log）
 bench_*.log
 # 重定向 scratch 输出（仓库根 cl_*.txt，如 CV 工作流的 cl_out/cl_err）
