@@ -819,13 +819,11 @@ float Yolov8Loss::compute_loss_impl(
                 float raw_target = dfl_gt2[coord];
                 float target_pos = std::max(0.0f, std::min(static_cast<float>(reg_max_ - 1),
                                                            raw_target));
-                bool is_clamped = (raw_target != target_pos);
-                if (!is_clamped) {
-                    // 目标在有效范围内：正常 DFL loss（×样本权重）
-                    dfl_loss += w * dfl_true_grad(reg_dist2.data() + coord * reg_max_, reg_max_,
-                                                  target_pos, dg2);
-                }
-                // is_clamped 时跳过 DFL loss（目标超出 DFL 表示范围）
+                // 官方 clamp-then-CE 语义（2026-10-05 裁决）：DFL 目标 clamp 是常规操作，
+                // clamp 后照算 CE——clamped 坐标与非 clamp 完全同式（dfl_true_grad 对边界
+                // 目标退化为 CE(边界 bin)，与官方 clamp(reg_max−1−0.01) 同型），不再跳过。
+                dfl_loss += w * dfl_true_grad(reg_dist2.data() + coord * reg_max_, reg_max_,
+                                              target_pos, dg2);
             }
         } else {
             // 负样本：BCE(target=0)，默认参与（对齐 ultralytics v8DetectionLoss ——
@@ -1171,7 +1169,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
             float ciou = ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
             box_loss += w * ciou;
 
-            // CIoU 梯度 w.r.t. (cx,cy,w,h)，随后统一 ×w（覆盖 CIoU 主路径与 clamp 线性路径）
+            // CIoU 梯度 w.r.t. (cx,cy,w,h)，随后统一 ×w（clamp 线性路径已于 2026-10-05
+            // 裁决删除，d_dec 现仅供下方 box 梯度链消费——该链为问题二范围，本轮不动）
             float d_cx, d_cy, d_w, d_h;
             ciou_grad(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h,
                       d_cx, d_cy, d_w, d_h);
@@ -1227,28 +1226,18 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 float raw_target = dfl_gt[coord];
                 float target_pos = std::max(0.0f, std::min(static_cast<float>(reg_max_ - 1),
                                                            raw_target));
-                bool is_clamped = (raw_target != target_pos);
-                if (!is_clamped) {
-                    // 目标在有效范围内：正常 DFL loss + dfl_backward 梯度（×样本权重）
-                    float d_reg2[64];
-                    float dfl_v = dfl_true_grad(reg_dist.data() + coord * reg_max_, reg_max_,
-                                                target_pos, d_reg2);
-                    dfl_loss += w * dfl_v;
-                    for (int j = 0; j < reg_max_; ++j) {
-                        size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
-                        if (idx < pred_size)
-                            grad_out[idx] += w * dfl_weight_ * d_reg2[j] / wsum;
-                    }
-                } else {
-                    // 目标被 clamp：跳过 DFL loss，CIoU 梯度走线性路径
-                    // d_dec[coord] 已在上方 CIoU 段计算（绝对 ltrb → decoded 梯度，已含 ×w）
-                    // 线性路径：每个 bin 的梯度 = d_dec（常数，不依赖 softmax 分布）
-                    // 绕过 dfl_backward 的 softmax 瓶颈，让 CIoU 梯度直接回传
-                    for (int j = 0; j < reg_max_; ++j) {
-                        size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
-                        if (idx < pred_size)
-                            grad_out[idx] += dfl_weight_ * d_dec[coord] / wsum;
-                    }
+                // 官方 clamp-then-CE 语义（2026-10-05 裁决）：clamped 坐标与非 clamp 走
+                // 完全相同的 CE 梯度分支（解析梯度 = softmax − 目标分布）；不再走「绕过
+                // softmax 的常数 d_dec 线性路径」——该线性项与前向任何项不同源（E5 指纹
+                // max=0 已证）。与上方前向 skip 删除配套，两改动绑定缺一不可。
+                float d_reg2[64];
+                float dfl_v = dfl_true_grad(reg_dist.data() + coord * reg_max_, reg_max_,
+                                            target_pos, d_reg2);
+                dfl_loss += w * dfl_v;
+                for (int j = 0; j < reg_max_; ++j) {
+                    size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
+                    if (idx < pred_size)
+                        grad_out[idx] += w * dfl_weight_ * d_reg2[j] / wsum;
                 }
             }
         } else {

@@ -1,11 +1,14 @@
 // test_yolov8_ciou_probe.cpp - CIoU / clamped 分支值-梯度取证探针（只取证，不改实现）
 //
 // 两个独立问题分开取证（用户裁决：不许混为一谈）：
-//   问题③：clamped 分支前向/反向项数不一致 —— 前向跳过 DFL 项（yolov8_loss.cpp:818-828），
-//           反向 clamped 分支追加 dfl_weight_×d_dec/wsum 线性项（:1242-1251），
-//           而 CIoU 经 softmax 链的梯度（:1194-1202）无条件已计。
+//   问题③（已于 2026-10-05 修复，本探针断言/判读同步为修复后金标）：clamped 分支
+//           前后向绑定——官方 clamp-then-CE 语义：前向不再跳过 clamped DFL 项、
+//           反向删除常数 d_dec 线性 else，两侧统一走 CE（改动一/改动二绑定）。
+//           修复前取证结论（保留供对照）：前向 clamped 坐标无任何项 ⇒ FD=0，
+//           反向追加 dfl_weight_×d_dec/wsum 每 bin 常数 ⇒ ana−FD ≡ d_dec（E5 指纹 max=0）。
 //   问题二：极端几何（超大 pred 框 + 强偏置小 GT）CIoU 梯度方向错 —— 疑似 ciou_grad
 //           某 max/eps 分支值域失效（数值差分 vs 解析方向相反、量级悬殊）。
+//           【本轮未修】box-only 臂（用例2/3/6）分歧存在属预期，与③无关。
 //
 // 手法：
 //   - e2e 臂走真实公开 API（Yolov8Loss::setup/compute/gradient + echo 桩 + 中央差分），
@@ -13,7 +16,8 @@
 //     stride16/32、reg_max=16、nc=1、cls_first、tg_echo_stub 把 anchor0 置正）；
 //   - ciou_forward/ciou_grad 从 yolov8_loss.cpp:239-360 逐字复刻进本文件（匿名命名空间
 //     无法链接），做「分项 FD vs 分项闭式」逐分支归因；复刻忠实性由 e2e 交叉印证；
-//   - 全部结论以打印证据为准；断言只覆盖场景前提（setup 成功 / clamp 状态符合构造预期）。
+//   - 全部结论以打印证据为准；断言覆盖场景前提（setup 成功 / clamp 状态符合构造预期）
+//     + ③修复后金标（用例4：前向含 clamped CE 手算对拍、反向 FD-ana 收敛噪声底）。
 //
 // 不修改 src/include；本文件是否留在磁盘由取证报告注明。
 
@@ -641,8 +645,11 @@ DEBUG_TEST_F(ciou_probe_fixture, e2e_boxonly_conv) {
 
 // ═════════════════════════════════════════════════════════════════════════════
 // 问题③ · 用例4：e2e dfl-only 臂 · clamped 场景（主证据）
-// 预期结构（代码还原）：clamped coord 的前向无任何项 ⇒ FD=0；
-// 反向 = 第一段(box_weight=0 → 0) + clamped 追加 d_dec 常数 ⇒ ana−FD = d_dec 逐 bin 恒等
+// 随③修复翻红改绿，金标=官方 clamp-then-CE（2026-10-05 裁决）：
+//   修复前取证：clamped coord 前向无任何项 ⇒ FD=0；反向追加 d_dec 常数 ⇒
+//     ana−FD ≡ d_dec 逐 bin 恒等（旧 E5 指纹，已随修复作废）。
+//   修复后金标：clamped 坐标与非 clamp 完全同式——前向含 CE(clamped 目标) 项，
+//     FD 不再为 0；解析 vs FD 全部 coord 收敛到中央差分噪声底（≤2e-3）。
 // ═════════════════════════════════════════════════════════════════════════════
 DEBUG_TEST_F(ciou_probe_fixture, e2e_dfl_clamped) {
     ensure_echo_registered();
@@ -659,42 +666,54 @@ DEBUG_TEST_F(ciou_probe_fixture, e2e_dfl_clamped) {
     const auto geo = build_anchor0_geo(pred, target);
     print_geo("E2E-DFL-CLAMP", geo);
     DEBUG_EXPECT_TRUE(geo.clamped[0] && geo.clamped[1] && !geo.clamped[2] && !geo.clamped[3]);
+
+    // ── 金标A（前向）：loss 含 clamped DFL CE 项，与手算 CE 一致 ──
+    // dfl-only 臂：loss = dfl_weight(1) × dfl_loss/wsum；仅 anchor0 置正、w=1、
+    // wsum=1 ⇒ loss = Σ_4coord CE(reg, target_pos)。clamped 坐标 target_pos=0，
+    // CE = −log(softmax_0)（边界 bin，与官方 clamp-then-CE 同型）。
+    double hand_ce_all = 0.0, hand_ce_clamped = 0.0;
+    for (int c = 0; c < 4; ++c) {
+        float reg[16], og[16];
+        for (int j = 0; j < 16; ++j) reg[j] = pred.data()[reg_index(0, 0, 0, c, j)];
+        const double ce = dfl_true_grad_r(reg, 16, geo.target_pos[c], og);
+        hand_ce_all += ce;
+        if (geo.clamped[c]) hand_ce_clamped += ce;
+    }
+    std::cout << "[E2E-DFL-CLAMP] 手算: ΣCE(全部4coord)=" << hand_ce_all
+              << " ΣCE(clamped c0+c1)=" << hand_ce_clamped
+              << " | 实际 loss=" << c0.value() << std::endl;
+    // clamped CE 项确实 >0 且被计入（修复前前向跳过 ⇒ loss 会缺这 2 项）
+    DEBUG_EXPECT_TRUE(hand_ce_clamped > 0.0);
+    DEBUG_EXPECT_TRUE(std::fabs(hand_ce_clamped - 0.0) > 1e-6);
+    DEBUG_EXPECT_FLOAT_EQ(static_cast<float>(c0.value()), static_cast<float>(hand_ce_all), 1e-3f);
+
     const auto idxs = anchor0_reg_indices();
     auto num = fd_indices(loss, pred, target, idxs, 1e-3f);
     const auto& gv = g.value().values();
+    double worst_all = 0.0;
     for (int c = 0; c < 4; ++c) {
-        double max_d = 0, min_d = 1e30, spread_ana_minus_fd = 0;
-        double max_match = 0;
+        double max_d = 0;
         for (int j = 0; j < 16; ++j) {
             const size_t idx = reg_index(0, 0, 0, c, j);
-            const double ana = gv[idx];
-            const double fdv = num[c*16 + j];
-            const double d = std::fabs(ana - fdv);
+            const double d = std::fabs(num[c*16 + j] - gv[idx]);
             if (d > max_d) max_d = d;
-            if (d < min_d) min_d = d;
-            const double x = ana - fdv;               // 解析多出的部分
             if (c == 0 && j < 4)
                 std::cout << "  c" << c << "j" << j << " idx=" << idx
-                          << " FD=" << std::scientific << std::setprecision(5) << fdv
-                          << " ana=" << ana << " ana-FD=" << x
+                          << " FD=" << std::scientific << std::setprecision(5) << num[c*16+j]
+                          << " ana=" << gv[idx] << " FD-ana=" << num[c*16+j]-gv[idx]
                           << " d_dec=" << geo.d_dec[c] << std::endl;
-            if (geo.clamped[c]) {
-                const double dd = std::fabs(x - geo.d_dec[c]);
-                if (dd > spread_ana_minus_fd) spread_ana_minus_fd = dd;
-            } else {
-                if (d > max_match) max_match = d;
-            }
         }
+        if (max_d > worst_all) worst_all = max_d;
         std::cout << "[E2E-DFL-CLAMP] c" << c
                   << " clamped=" << geo.clamped[c]
-                  << " max|FD-ana|=" << std::defaultfloat << max_d;
-        if (geo.clamped[c])
-            std::cout << "  判读: max|(ana-FD) - d_dec| = " << spread_ana_minus_fd
-                      << "  (≈0 ⇒ 解析多出项=每 bin 恒等 d_dec[" << c << "]="
-                      << geo.d_dec[c] << ")" << std::endl;
-        else
-            std::cout << "  判读: 非 clamp coord 应匹配, max|FD-ana|=" << max_match << std::endl;
+                  << " max|FD-ana|=" << std::defaultfloat << max_d
+                  << "  判读(修复后金标): 解析 vs FD 收敛 CE 型噪声底"
+                  << (geo.clamped[c] ? "（clamped 坐标同式照算，旧 d_dec 常数指纹已作废）"
+                                     : "（非 clamp coord 与修复前一致）")
+                  << std::endl;
     }
+    // ③修复后金标断言：全部 coord（含 clamped）解析与 FD 对拍收敛噪声底
+    DEBUG_EXPECT_TRUE(worst_all <= 2e-3);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -725,13 +744,15 @@ DEBUG_TEST_F(ciou_probe_fixture, e2e_dfl_noclamp) {
     }
     std::cout << "[E2E-DFL-NOCLAMP] max|FD-ana|=" << std::scientific << std::setprecision(4)
               << max_d << " @idx=" << max_i
-              << "  (预期 ≤ 1e-3 容差 ⇒ 对照通过，差异归因于 clamp 分支)" << std::endl;
+              << "  (对照臂：四 coord 全不 clamp，修复前后行为不变，应 ≤ 1e-3 噪声底)"
+              << std::endl;
+    DEBUG_EXPECT_TRUE(max_d <= 1e-3);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 问题③ · 用例6：e2e box-only 臂 · 同 clamped 场景 —— 追加项 ×dfl_weight=0 被门控
-// （证明问题③的多余梯度挂 dfl_weight_，box 臂不受影响；同时该臂顺带回归问题二
-//   在「常规重叠+clamp 几何」下是否触发）
+// 问题③ · 用例6：e2e box-only 臂 · 同 clamped 场景 —— dfl_weight=0 门控
+// （③修复后 clamped 分支已无独立线性项，CE 项同样 ×dfl_weight=0 ⇒ box 臂前向/反向
+//   与修复前完全一致；本臂同时观察问题二在「常规重叠+clamp 几何」下的残余分歧）
 // ═════════════════════════════════════════════════════════════════════════════
 DEBUG_TEST_F(ciou_probe_fixture, e2e_box_clamped) {
     ensure_echo_registered();
@@ -755,15 +776,15 @@ DEBUG_TEST_F(ciou_probe_fixture, e2e_box_clamped) {
     }
     std::cout << "[E2E-BOX-CLAMP] max|FD-ana|=" << std::scientific << std::setprecision(4)
               << max_d << " @idx=" << max_i
-              << "  (dfl_weight=0 ⇒ clamped 追加项被门控；预期与 E2E-BOX-CONV 同量级)"
-              << std::endl;
+              << "  (dfl_weight=0 ⇒ DFL CE 项被门控，box 臂与修复前一致；"
+              << "残余分歧属问题二，未修属预期)" << std::endl;
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
 // 问题③ · 用例7：「前向补 DFL(clamped) 项」假设 H_B 数值检验
-//   V1 = V0 + Σ_clamped dfl_true_grad(reg, target_pos)·w/wsum（官方语义的最小复刻：
-//   clamp 后照算 CE —— 本仓 dfl_true_grad 对边界目标退化为 CE(边界 bin)）
-//   判读：num(V1) ≈ ana ⇒ A（反向对、前向缺）；num(V1) 与 ana 仍不同型 ⇒ C
+// 随③修复翻红改绿，金标=官方 clamp-then-CE：
+//   修复后 V0 已含 clamped CE 项（改动一）⇒ FD(V0)≈ana 即金标成立；
+//   V1=V0+Σclamped CE 现为**重复计项**（仅作修复前假设的历史对照，预期 FD(V1)≈2×ana）。
 // ═════════════════════════════════════════════════════════════════════════════
 DEBUG_TEST_F(ciou_probe_fixture, e2e_v1_hypothesis) {
     ensure_echo_registered();
@@ -809,8 +830,8 @@ DEBUG_TEST_F(ciou_probe_fixture, e2e_v1_hypothesis) {
                       << " |V1-ana|=" << std::fabs(n1-ana) << std::endl;
         }
     }
-    std::cout << "[E2E-V1] 判读：若 FD(V1)≈ana ⇒ A(反向对/前向缺)；"
-              << "若 FD(V1)≠ana 且 FD(V0)≈0、ana≈d_dec ⇒ C(两侧各有偏离)" << std::endl;
+    std::cout << "[E2E-V1] 判读(修复后)：FD(V0)≈ana ⇒ 官方 clamp-then-CE 金标成立；"
+              << "FD(V1)≈2×ana 属 V1 重复计项（修复前假设的历史对照，非缺陷）" << std::endl;
 }
 
 // ==============================================================================

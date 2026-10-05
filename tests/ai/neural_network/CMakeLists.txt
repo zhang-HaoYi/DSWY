@@ -320,6 +320,20 @@ target_compile_definitions(test_yolov8_loss_targeted PRIVATE SOURCE_DIR="${CMAKE
 add_test(NAME test_yolov8_loss_targeted COMMAND test_yolov8_loss_targeted)
 
 # ------------------------------------------------------------------------------
+# CIoU / clamped 分支值-梯度取证探针（问题二修复轮还要用，注册保留）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_ciou_probe
+    SOURCES test_yolov8_ciou_probe.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_yolov8_loss_targeted）：库内 GPU 专属 TU 引 GLEW 符号
+target_link_libraries(test_yolov8_ciou_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_ciou_probe COMMAND test_yolov8_ciou_probe)
+
+# ------------------------------------------------------------------------------
 # 推理引擎测试（InferenceEngine：前向/批处理/postprocess/保存加载）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
