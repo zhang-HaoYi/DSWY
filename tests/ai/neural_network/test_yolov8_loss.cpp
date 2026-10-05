@@ -927,19 +927,19 @@ DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_w1_bitwise_unchanged) {
               << " grad43=0x" << bits(gv[43])
               << " grad43680=0x" << bits(gv[43680])
               << " gradLast=0x" << bits(gv[total_len - 1]) << std::endl;
-    // 逐位断言：
-    //   梯度采样点（gv[0]/gv[43]/gv[43680]/gv[末]）= 负锚位级不变保护目标（R6 w=1
-    //   加权关闭），hex 基线取自 R6 改动前旧库实测，本轮 R3 改动后仍逐位相同。
-    //   总 loss 值（c.value()）：旧值 41BC0595 = 2026-10-04 前缺省（正/负全 ÷na）；
-    //   41BE7475 = 2026-10-04 用户决策（缺省正锚 ÷num_pos、负锚仍 ÷na）后的
-    //   位模式——差异确由正锚分母 na→num_pos 引起（本场景单 GT→num_pos=1），非回归。
-    //   新值 41CB4D89（g0 3C9D89D9、g43 3CA0D257）= 缺省负锚分母 na→max(num_pos,1)
-    //   （neg_cls_denom 设计）所致：负锚 d_cls 与 neg 分项由 ÷84 改 ÷13（本场景
-    //   num_pos=13），正锚/box/DFL 与分配行为不动——非回归；旧行为由 neg_cls_denom=0
-    //   态逐位复现（见 neg_cls_denom_three_states 用例断言 41BE7475/3B430C31/3B471CCE）。
+    // 逐位断言（当前基线 = neg_cls_denom 缺省语义下的实测值，负锚 ÷max(num_pos,1)；
+    //   本场景单 GT topk 分配后 num_pos=13 ⇒ 负锚 ÷13）：
+    //   梯度采样点（gv[0]/gv[43]/gv[43680]/gv[末]）钉住该缺省语义下的位模式
+    //   （g0 3C9D89D9、g43 3CA0D257）；修复前旧行为（负锚 ÷na=÷84）由
+    //   neg_cls_denom=0 态逐位复现（见 neg_cls_denom_three_states 用例断言
+    //   41BE7475/3B430C31/3B471CCE），负锚梯度比值 ≈84/13=6.46 可作归因核验。
+    //   总 loss 值（c.value()）历史位模式：41BC0595 = 2026-10-04 前缺省（正/负全 ÷na）；
+    //   41BE7475 = 2026-10-04 用户决策（缺省正锚 ÷num_pos、负锚仍 ÷na）；
+    //   41CB4D89 = 当前缺省（负锚也改 ÷max(num_pos,1)=÷13，neg_cls_denom 设计）——
+    //   差异确由分母口径变化引起，非回归。
     //   gv[43680]/gv[末] 在未解析零区（pred 长 87360 > 实际解析 84×65），恒 0 不随分母变。
-    //   用例名沿用 r6_neg_w1_bitwise_unchanged（保护目标=负锚位级不变，由梯度采样
-    //   断言继续承担；总值不再跨口径决策不变，故按预期语义变化更新此处基线）。
+    //   用例名沿用 r6_neg_w1_bitwise_unchanged（此处基线钉住缺省语义位模式；
+    //   总值不跨口径承诺不变，随预期语义更新）。
     DEBUG_EXPECT_EQ(bits(c.value()), std::string("41CB4D89"));
     DEBUG_EXPECT_EQ(bits(gv[0]), std::string("3C9D89D9"));
     DEBUG_EXPECT_EQ(bits(gv[43]), std::string("3CA0D257"));
@@ -1391,21 +1391,89 @@ DEBUG_TEST_F(yolov8_loss_fixture, pos_cls_denom0_fallback_unaffected) {
     DEBUG_EXPECT_TRUE(tot_d != tot_a);
 }
 
+// ─── 3b. 缺省态=动态 max(num_pos,1) 而非硬编码 13（2026-10-04 质量门 P1-2）───
+// 既有新用例 num_pos 恒 13，若实现把缺省硬编码为 13 则全部仍绿——本用例用双 GT
+// 构造 num_pos≠13 场景（实测打印核对），三臂区分力钉子：
+//   A 缺省态 / B 固定 neg_cls_denom=13 / C 固定 neg_cls_denom=实测 num_pos。
+// 判定：A == C（位级）且 A != B（位级）⇒ 缺省分母钉死为动态 max(num_pos,1)；
+// 若实现硬编码 13 ⇒ A==B 必红（本用例核心区分力）。task_aligned 无状态 ⇒ 各臂分组一致。
+DEBUG_TEST_F(yolov8_loss_fixture, neg_cls_denom_default_follows_num_pos_not_hardcoded) {
+    const Tensor target({2, 5}, {0.0f, 0.1f, 0.1f, 0.4f, 0.4f,
+                                 0.0f, 0.6f, 0.6f, 0.9f, 0.9f});   // 双 GT ⇒ num_pos≠13
+    const Tensor pred = make_r6_scene_pred();
+    const std::vector<size_t> samples = {0, 43, 4160, 5200};
+
+    // 臂0：先跑缺省态读出实际 num_pos（以实测为准，不硬编码预期值）
+    int np = 0;
+    {
+        Yolov8Loss loss;
+        DEBUG_EXPECT_TRUE(loss.setup(make_denom_params("task_aligned")).ok());
+        auto c = loss.compute(pred, target);
+        DEBUG_EXPECT_TRUE(c.ok());
+        const training::AssignerResult* res = loss.last_train_assign();
+        DEBUG_EXPECT_TRUE(res != nullptr);
+        if (res) np = res->num_pos;
+    }
+    std::cout << "[NEG-DENOM-NP] 双GT 实测 num_pos=" << np
+              << "（期望 ≠13；=13 则本用例失去区分力，需改构造）" << std::endl;
+    DEBUG_EXPECT_TRUE(np != 13);
+    DEBUG_EXPECT_TRUE(np > 0);
+
+    // 三臂：缺省 / 固定13 / 固定 np——同 pred 同 target、task_aligned 无状态 ⇒ 分组严格一致
+    auto run = [&](int mode, float* total, std::vector<std::string>* ghex) {
+        Yolov8Loss loss;
+        auto p = make_denom_params("task_aligned");
+        if (mode == 1) p["neg_cls_denom"] = 13;
+        else if (mode == 2) p["neg_cls_denom"] = np;
+        DEBUG_EXPECT_TRUE(loss.setup(p).ok());
+        auto c = loss.compute(pred, target);
+        DEBUG_EXPECT_TRUE(c.ok());
+        auto g = loss.gradient(pred, target);
+        DEBUG_EXPECT_TRUE(g.ok());
+        *total = c.value();
+        const auto& gv = g.value().values();
+        ghex->clear();
+        for (size_t o : samples) ghex->push_back(hex_of_float(gv[o]));
+    };
+    float t_def, t_13, t_np;
+    std::vector<std::string> g_def, g_13, g_np;
+    run(0, &t_def, &g_def);
+    run(1, &t_13, &g_13);
+    run(2, &t_np, &g_np);
+
+    std::cout << "[NEG-DENOM-NP] num_pos=" << np
+              << " | 缺省 total=0x" << hex_of_float(t_def) << " g0=0x" << g_def[0]
+              << " | 13态 total=0x" << hex_of_float(t_13) << " g0=0x" << g_13[0]
+              << " | np态 total=0x" << hex_of_float(t_np) << " g0=0x" << g_np[0] << std::endl;
+
+    // ① 区分力钉子：缺省 ≠ 固定13（实现硬编码 13 ⇒ 此处相等必红）
+    DEBUG_EXPECT_TRUE(hex_of_float(t_def) != hex_of_float(t_13));
+    DEBUG_EXPECT_TRUE(g_def[0] != g_13[0]);
+    // ② 动态语义钉死：缺省 == 固定 num_pos（位级逐项相等 ⇒ 分母实取 max(num_pos,1)）
+    DEBUG_EXPECT_EQ(hex_of_float(t_np), hex_of_float(t_def));
+    for (size_t i = 0; i < samples.size(); ++i) {
+        DEBUG_EXPECT_EQ(g_np[i], g_def[i]);
+    }
+}
+
 // ─── 4. negMax 可达性级联仿真：共享 bias 手写更新联跑 ⇒ 阶段B 开门 ───
 // 每轮：gradient()（内含 cqglw assign 推进 ema_ 状态机）→ 对全 anchor 同 class 通道
 // 求净方向 → 手写共享 bias：所有 cls logit += −lr·Σgrad（偏置为加性共享项，逐锚
 // logit = feature + b ⇒ Δb 同步平移全部 logit）。修复后负锚 ÷max(num_pos,1) ⇒
 // 负锚打压与正锚拉升同分母 ⇒ 净压负锚 ⇒ 负锚 conf 收敛到均衡点 p* = t̄/(1+nneg/D)
 // < 0.5 ⇒ last_neg_max → ema_ < 0.5 ⇒ 阶段B 开门（in_phase_b()）。
+//
+// 对照设计（2026-10-04 质量门 P1-1）：共享 bias 使全锚 logit 均匀平移，任意负锚
+// 分母下均衡点 p* = t̄/(1+nneg/D) 均 < t̄≈0.18 < 0.5 ⇒ 0 态（÷na 旧行为）对照
+// 同样会开门，本用例对「neg_cls_denom 键是否被改回 ÷na」无区分力——定位为
+// 「缺省路径接通 + 门机制可达」冒烟。修复的真实区分力由两个钉子承担：
+//   ① neg_cls_denom_net_gradient_shared_channel（净梯度红绿：缺省 ≥0 / 0 态 <0）；
+//   ② neg_cls_denom_three_states（0 态位级基线 41BE7475/3B430C31/3B471CCE）。
+// 两臂同时打印 min_ema/开门轮次作对照：实测 0 态同样开门（质量门推导成立），
+// 但缺省态均衡点更低 ⇒ min_ema 显著更低（结构性差异：p* = t̄/(1+nneg/D) 中
+// D=13 vs D=84 ⇒ 0.028 vs 0.099，EMA 滞后故实测 0.05 vs 0.18），断言该序关系；
+// 开门轮次缺省并不更早（实测 min 轮 119 vs 105），故不断言轮次、仅打印。
 DEBUG_TEST_F(yolov8_loss_fixture, negmax_gate_opens_shared_bias_cascade) {
-    Yolov8Loss loss;
-    auto p = make_denom_params("cqglw_taa");
-    DEBUG_EXPECT_TRUE(loss.setup(p).ok());
-    auto* asg = dynamic_cast<training::CqglwTaaAssigner*>(loss.assigner().get());
-    DEBUG_EXPECT_TRUE(asg != nullptr);
-    if (!asg) return;
-    DEBUG_EXPECT_FLOAT_EQ(loss.neg_cls_denom(), -1.0f, 0.0f);   // 缺省=修复后口径
-
     const Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
     std::vector<float> data(k_denom_total, 0.0f);
     for (size_t i = 0; i < data.size(); ++i)
@@ -1413,36 +1481,73 @@ DEBUG_TEST_F(yolov8_loss_fixture, negmax_gate_opens_shared_bias_cascade) {
     const auto offs = make_cls_offsets_1cls();
     for (size_t o : offs) data[o] = 1.0f;   // 初值 p≈0.73 > 0.5 ⇒ 起手门关（ema 初值 1.0）
 
-    float min_ema = 1.0f;
-    bool ever_phase_b = false;
-    int min_ema_round = -1;
     constexpr int k_rounds = 120;
     constexpr float k_lr = 0.25f;
-    for (int round = 0; round < k_rounds; ++round) {
-        Tensor pred({k_denom_total}, data);
-        auto g = loss.gradient(pred, target);
-        DEBUG_EXPECT_TRUE(g.ok());
-        if (!g.ok()) break;
-        const auto& gv = g.value().values();
-        float net = 0.0f;
-        for (size_t o : offs) net += gv[o];            // 共享 bias 梯度 = 通道净和
-        const float delta = -k_lr * net;               // b ← b − lr·Σgrad
-        for (size_t o : offs) data[o] += delta;        // 同步平移全部 cls logit
-        // 本轮 gradient 内 assign 已推进 ema_/last_neg_max_/in_phase_b_
-        const float ema = asg->ema_value();
-        if (ema < min_ema) { min_ema = ema; min_ema_round = round; }
-        if (asg->in_phase_b()) ever_phase_b = true;
-    }
-    std::cout << "[NEGMAX-CASCADE] min_ema=" << min_ema << " @round=" << min_ema_round
-              << " ever_phase_b=" << (ever_phase_b ? 1 : 0)
-              << " phase_switch=" << asg->phase_switch_count()
-              << " final_net_logit=" << data[offs[0]] << std::endl;
+    struct CascadeArm {
+        float min_ema = 1.0f;
+        int min_ema_round = -1;
+        bool ever_phase_b = false;
+        int phase_switch = 0;
+        float final_logit = 0.0f;
+    };
+    // 单臂联跑：mode=缺省（修复后口径）/ mode=0（neg_cls_denom=0 旧行为 ÷na）
+    auto run_arm = [&](int mode) {
+        CascadeArm r;
+        Yolov8Loss loss;
+        auto p = make_denom_params("cqglw_taa");
+        if (mode == 0) p["neg_cls_denom"] = 0;
+        DEBUG_EXPECT_TRUE(loss.setup(p).ok());
+        auto* asg = dynamic_cast<training::CqglwTaaAssigner*>(loss.assigner().get());
+        DEBUG_EXPECT_TRUE(asg != nullptr);
+        if (!asg) return r;
+        if (mode == 0) DEBUG_EXPECT_FLOAT_EQ(loss.neg_cls_denom(), 0.0f, 0.0f);
+        else DEBUG_EXPECT_FLOAT_EQ(loss.neg_cls_denom(), -1.0f, 0.0f);   // 缺省=修复后口径
+        std::vector<float> d = data;
+        for (int round = 0; round < k_rounds; ++round) {
+            Tensor pred({k_denom_total}, d);
+            auto g = loss.gradient(pred, target);
+            DEBUG_EXPECT_TRUE(g.ok());
+            if (!g.ok()) break;
+            const auto& gv = g.value().values();
+            float net = 0.0f;
+            for (size_t o : offs) net += gv[o];            // 共享 bias 梯度 = 通道净和
+            const float delta = -k_lr * net;               // b ← b − lr·Σgrad
+            for (size_t o : offs) d[o] += delta;           // 同步平移全部 cls logit
+            // 本轮 gradient 内 assign 已推进 ema_/last_neg_max_/in_phase_b_
+            const float ema = asg->ema_value();
+            if (ema < r.min_ema) { r.min_ema = ema; r.min_ema_round = round; }
+            if (asg->in_phase_b()) r.ever_phase_b = true;
+        }
+        r.phase_switch = asg->phase_switch_count();
+        r.final_logit = d[offs[0]];
+        return r;
+    };
 
-    // 修复后：ema 能跌破 0.5（last_neg_max 持续低位 ⇒ EMA 下穿阈值）且阶段B 开门；
-    // 若负锚分母被改回 ÷na 不对称口径 ⇒ 负锚打压被稀释 ⇒ conf 均衡点顶高 ⇒ 必红
-    DEBUG_EXPECT_TRUE(min_ema < 0.5f);
-    DEBUG_EXPECT_TRUE(ever_phase_b);
-    DEBUG_EXPECT_TRUE(asg->phase_switch_count() >= 1);
+    const CascadeArm arm_def = run_arm(-1);   // 缺省（÷max(num_pos,1)）
+    const CascadeArm arm_zero = run_arm(0);   // 0 态（÷na 对照臂）
+    std::cout << "[NEGMAX-CASCADE] 缺省 min_ema=" << arm_def.min_ema
+              << " @round=" << arm_def.min_ema_round
+              << " ever_phase_b=" << (arm_def.ever_phase_b ? 1 : 0)
+              << " phase_switch=" << arm_def.phase_switch
+              << " final_net_logit=" << arm_def.final_logit << std::endl;
+    std::cout << "[NEGMAX-CASCADE] 0态  min_ema=" << arm_zero.min_ema
+              << " @round=" << arm_zero.min_ema_round
+              << " ever_phase_b=" << (arm_zero.ever_phase_b ? 1 : 0)
+              << " phase_switch=" << arm_zero.phase_switch
+              << " final_net_logit=" << arm_zero.final_logit << std::endl;
+
+    // 缺省臂冒烟断言：ema 能跌破 0.5、阶段B 开门（缺省路径接通 + 门机制可达）
+    DEBUG_EXPECT_TRUE(arm_def.min_ema < 0.5f);
+    DEBUG_EXPECT_TRUE(arm_def.ever_phase_b);
+    DEBUG_EXPECT_TRUE(arm_def.phase_switch >= 1);
+    // 0 态对照（实证：共享 bias 均匀平移下两态均开门——无区分力，如实记录；
+    // 若 0 态意外卡门不开则质量门推导被推翻，此断言转为双臂强断言的一半）
+    DEBUG_EXPECT_TRUE(arm_zero.min_ema < 0.5f);
+    DEBUG_EXPECT_TRUE(arm_zero.ever_phase_b);
+    DEBUG_EXPECT_TRUE(arm_zero.phase_switch >= 1);
+    // 两态结构性差异：缺省 ÷num_pos 负锚打压更强 ⇒ 均衡点更低 ⇒ min_ema 更低
+    //（实测 0.052 vs 0.181；若此序翻转说明缺省分母口径异常）
+    DEBUG_EXPECT_TRUE(arm_def.min_ema < arm_zero.min_ema);
 }
 
 int main(int argc, char** argv) {
