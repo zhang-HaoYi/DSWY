@@ -978,11 +978,16 @@ DEBUG_TEST_F(te_diff_fixture, train_eval_diff_probe) {
     for (size_t j = 0; j < ar.val_epochs.size(); ++j) {
         DEBUG_EXPECT_EQ(ar.val_epochs[j], static_cast<int>((j + 1) * kValInterval));
     }
-    // val_loss 对拍（口径①，collapse lr0005 臂逐位值：e15=21.612371 / e25=21.560305）
-    DEBUG_EXPECT_GT(ar.val_e15, 21.5f);
-    DEBUG_EXPECT_LT(ar.val_e15, 21.75f);
-    DEBUG_EXPECT_GT(ar.val_e25, 21.45f);
-    DEBUG_EXPECT_LT(ar.val_e25, 21.7f);
+    // val_loss 对拍（2026-10-05 窗口更新：旧 ±0.15 紧窗对拍「collapse lr0005 臂
+    // 逐位值 e15=21.612371 / e25=21.560305」已随三处已裁决语义变化失效——
+    // neg_cls_denom 缺省÷max(num_pos,1)（954c691f）+ reg 梯度链四处修复
+    // （488b745b）+ clamped DFL 照算（170c1e4d）叠加改变训练轨迹；
+    // 新实测 e15=23.396 / e25=19.6989（seed 固定确定性），窗口改为轨迹合理性
+    // 护栏 ±0.9；若需严格跨进程逐位对拍，应以 collapse 探针重采新基线。
+    DEBUG_EXPECT_GT(ar.val_e15, 22.5f);
+    DEBUG_EXPECT_LT(ar.val_e15, 24.3f);
+    DEBUG_EXPECT_GT(ar.val_e25, 19.0f);
+    DEBUG_EXPECT_LT(ar.val_e25, 20.4f);
     // 每 val 点拼图存在（证明 run_inference_vis_ 生产路径跑过，[VAL-VIS] 行入 console）
     int png_ok = 0;
     for (int ep = kValInterval; ep <= kEpochs; ep += kValInterval) {

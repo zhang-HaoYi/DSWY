@@ -30,6 +30,8 @@
 #include "AI/neural_network/operators/sppf_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
 #include "AI/neural_network/registry/loss_operators.h"
+#include "AI/neural_network/registry/builtin_registry.h"
+#include "message/print.hpp"   // 失败分支日志（MES::_err）
 
 #include <string>
 #include <vector>
@@ -75,49 +77,48 @@ DEBUG_TEST_F(yolov8_e2e_fixture, parse_config_with_connections) {
     // 验证 connections 非空
     DEBUG_EXPECT_GT(config.connections.size(), static_cast<size_t>(0));
 
-    // YOLOv8 DAG 应有 16 条连接
-    DEBUG_EXPECT_EQ(config.connections.size(), static_cast<size_t>(16));
+    // 新架构（3af14c5a 对齐官方 YAML 后）：37 个算子（手数 YOLOV8N_JSON operators 段）
+    DEBUG_EXPECT_EQ(config.operators.size(), static_cast<size_t>(37));
 
-    // 验证关键连接存在
-    bool found_stem_to_stage2 = false;
-    bool found_stage4_to_neck_concat1 = false;
-    bool found_stage4_to_stage5 = false;
+    // 新架构 42 条连接（手数 YOLOV8N_JSON connections 段：
+    // backbone 链 19 + head 上/下行 10 + conv_6/conv_7 段 12 + detect 入边 3 = 42）
+    DEBUG_EXPECT_EQ(config.connections.size(), static_cast<size_t>(42));
+
+    // 验证新架构关键连接存在
+    bool found_silu1_to_conv2 = false;   // backbone 第一段 stem → 第二段
+    bool found_c2f4_to_sppf = false;     // backbone 末端 C2f → SPPF
+    bool found_up1_to_concat1 = false;   // neck 上采样支 → 拼接点
+    bool found_c2f3_to_concat1 = false;  // backbone 跨层直连（skip）→ neck 拼接点
     size_t found_detect_inputs = 0;
     for (size_t i = 0; i < config.connections.size(); ++i) {
         const nn::Connection& conn = config.connections[i];
-        if (conn.from == "stem_silu" && conn.to == "stage2")
-            found_stem_to_stage2 = true;
-        if (conn.from == "stage4" && conn.to == "neck_concat1")
-            found_stage4_to_neck_concat1 = true;
-        if (conn.from == "stage4" && conn.to == "stage5")
-            found_stage4_to_stage5 = true;
+        if (conn.from == "silu_1" && conn.to == "conv_2")
+            found_silu1_to_conv2 = true;
+        if (conn.from == "c2f_4" && conn.to == "sppf")
+            found_c2f4_to_sppf = true;
+        if (conn.from == "up_1" && conn.to == "concat_1")
+            found_up1_to_concat1 = true;
+        if (conn.from == "c2f_3" && conn.to == "concat_1")
+            found_c2f3_to_concat1 = true;
         if (conn.to == "detect")
             found_detect_inputs++;
     }
-    DEBUG_EXPECT_TRUE(found_stem_to_stage2);
-    DEBUG_EXPECT_TRUE(found_stage4_to_neck_concat1);
-    DEBUG_EXPECT_TRUE(found_stage4_to_stage5);
-    // detect 有 3 个输入：neck_c2f2, neck_c2f1, stage5
+    DEBUG_EXPECT_TRUE(found_silu1_to_conv2);
+    DEBUG_EXPECT_TRUE(found_c2f4_to_sppf);
+    DEBUG_EXPECT_TRUE(found_up1_to_concat1);
+    DEBUG_EXPECT_TRUE(found_c2f3_to_concat1);
+    // detect 有 3 个输入：c2f_6(P3), c2f_7(P4), c2f_8(P5)
     DEBUG_EXPECT_EQ(found_detect_inputs, static_cast<size_t>(3));
 }
 
 // ==============================================================================
-// 测试 2：所有 5 个规模都能正确解析 connections
+// 测试 2（已移除）：原「所有 5 个规模都能正确解析 connections」依赖
+// presets::get_preset 与 SIZES_COUNT——2026-08-30 提交 3af14c5a 重写
+// yolov8_presets.h（对齐官方 YAML）时删除了 get_preset/SIZES_COUNT 与
+// s/m/l/x 预设，仅保留 YOLOV8N_JSON；connections 解析覆盖由上方
+// parse_config_with_connections（断言 ==42 与关键连接）承担。
+// 若未来恢复多规模预设，本用例应随 get_preset 一并恢复。
 // ==============================================================================
-DEBUG_TEST_F(yolov8_e2e_fixture, parse_all_sizes_have_connections) {
-    const char* sizes[] = {"n", "s", "m", "l", "x"};
-    for (int si = 0; si < 5; ++si) {
-        const char* json = nn::yolov8::presets::get_preset(sizes[si]);
-        DEBUG_EXPECT_TRUE(json != nullptr);
-
-        auto result = nn::ConfigParser::parse_json(json);
-        DEBUG_EXPECT_TRUE(result.ok());
-
-        auto& config = result.value();
-        DEBUG_EXPECT_GT(config.connections.size(), static_cast<size_t>(0));
-        DEBUG_EXPECT_EQ(config.connections.size(), static_cast<size_t>(16));
-    }
-}
 
 // ==============================================================================
 // 测试 3：DAGBuilder 构建 DAG 成功
@@ -125,21 +126,41 @@ DEBUG_TEST_F(yolov8_e2e_fixture, parse_all_sizes_have_connections) {
 DEBUG_TEST_F(yolov8_e2e_fixture, build_dag_success) {
     auto config_result = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8N_JSON);
     DEBUG_EXPECT_TRUE(config_result.ok());
+    if (!config_result.ok()) {
+        print(MES::_err, "配置解析失败: {}", config_result.message());
+        return;
+    }
+
+    // detect_head.num_classes 预设为 "auto"（设计上由 DAGTrainer 携 DetectDataset 推断，
+    // 见 dag_trainer.cpp build），直接 DAGBuilder::build 无数据集可解析 →
+    // DetectHeadOperator::setup 拒绝（num_classes 必须 > 0）。此处显式指定为 1
+    // （与 test_yolov8_batch_train 同款先例），使 build 可走通。
+    for (auto& op : config_result.value().operators) {
+        if (op.type == "detect_head") {
+            op.params["num_classes"] = 1;
+        }
+    }
 
     auto dag_result = nnrt::DAGBuilder::build(config_result.value());
     DEBUG_EXPECT_TRUE(dag_result.ok());
+    // 守卫：失败时 value() 抛 bad_optional_access（result.hpp:126），未处理即崩溃
+    if (!dag_result.ok()) {
+        print(MES::_err, "DAGBuilder::build 失败: {}", dag_result.message());
+        return;
+    }
 
     auto& dag = dag_result.value();
     DEBUG_EXPECT_TRUE(dag != nullptr);
 
-    // YOLOv8n 有 15 个算子（stem_conv/bn/silu + stage2-5 + sppf + upsample×2 + concat×2 + c2f×2 + detect）
-    DEBUG_EXPECT_EQ(dag->operators.size(), static_cast<size_t>(15));
-    DEBUG_EXPECT_EQ(dag->operator_names.size(), static_cast<size_t>(15));
+    // 原始配置 37 算子；operator_fusion 默认开（config.h），
+    // 7 组 conv→bn→silu 三连各折叠掉 2 个原子算子 ⇒ 37 − 7×2 = 23
+    DEBUG_EXPECT_EQ(dag->operators.size(), static_cast<size_t>(23));
+    DEBUG_EXPECT_EQ(dag->operator_names.size(), static_cast<size_t>(23));
 
     // 调度器已初始化
     DEBUG_EXPECT_TRUE(dag->scheduler != nullptr);
     DEBUG_EXPECT_TRUE(dag->scheduler->is_initialized());
-    DEBUG_EXPECT_EQ(dag->scheduler->node_count(), static_cast<size_t>(15));
+    DEBUG_EXPECT_EQ(dag->scheduler->node_count(), static_cast<size_t>(23));
 }
 
 // ==============================================================================
@@ -152,25 +173,38 @@ DEBUG_TEST_F(yolov8_e2e_fixture, topological_sort_correct_order) {
     auto sorted = nnrt::DAGBuilder::topological_sort(
         config_result.value().operators, config_result.value().connections);
     DEBUG_EXPECT_TRUE(sorted.ok());
+    if (!sorted.ok()) {
+        print(MES::_err, "拓扑排序失败: {}", sorted.message());
+        return;
+    }
 
-    // 找到关键算子的位置
-    int stage4_idx = -1, stage5_idx = -1, neck_concat1_idx = -1;
+    // 找到关键算子的位置（新架构命名，等价于旧 stage4/stage5/neck_concat1 断言）
+    int conv_1_idx = -1, c2f_1_idx = -1, c2f_3_idx = -1;
+    int concat_1_idx = -1, concat_3_idx = -1;
     int sppf_idx = -1, detect_idx = -1;
     const std::vector<std::string>& order = sorted.value();
     for (size_t i = 0; i < order.size(); ++i) {
-        if (order[i] == "stage4") stage4_idx = static_cast<int>(i);
-        if (order[i] == "stage5") stage5_idx = static_cast<int>(i);
-        if (order[i] == "neck_concat1") neck_concat1_idx = static_cast<int>(i);
+        if (order[i] == "conv_1") conv_1_idx = static_cast<int>(i);
+        if (order[i] == "c2f_1") c2f_1_idx = static_cast<int>(i);
+        if (order[i] == "c2f_3") c2f_3_idx = static_cast<int>(i);
+        if (order[i] == "concat_1") concat_1_idx = static_cast<int>(i);
+        if (order[i] == "concat_3") concat_3_idx = static_cast<int>(i);
         if (order[i] == "sppf") sppf_idx = static_cast<int>(i);
         if (order[i] == "detect") detect_idx = static_cast<int>(i);
     }
 
-    // stage4 必须在 stage5 和 neck_concat1 之前
-    DEBUG_EXPECT_TRUE(stage4_idx >= 0);
-    DEBUG_EXPECT_TRUE(stage5_idx >= 0);
-    DEBUG_EXPECT_TRUE(neck_concat1_idx >= 0);
-    DEBUG_EXPECT_TRUE(stage4_idx < stage5_idx);
-    DEBUG_EXPECT_TRUE(stage4_idx < neck_concat1_idx);
+    // backbone 链：conv_1（stem）必须在 c2f_1 之前
+    DEBUG_EXPECT_TRUE(conv_1_idx >= 0);
+    DEBUG_EXPECT_TRUE(c2f_1_idx >= 0);
+    DEBUG_EXPECT_TRUE(conv_1_idx < c2f_1_idx);
+
+    // 跨层直连（等价旧 stage4→neck_concat1/stage5）：
+    // c2f_3 必须在 neck 拼接点 concat_1 与下行 concat_3 之前
+    DEBUG_EXPECT_TRUE(c2f_3_idx >= 0);
+    DEBUG_EXPECT_TRUE(concat_1_idx >= 0);
+    DEBUG_EXPECT_TRUE(concat_3_idx >= 0);
+    DEBUG_EXPECT_TRUE(c2f_3_idx < concat_1_idx);
+    DEBUG_EXPECT_TRUE(c2f_3_idx < concat_3_idx);
 
     // sppf 在 detect 之前
     DEBUG_EXPECT_TRUE(sppf_idx >= 0);
@@ -234,42 +268,70 @@ DEBUG_TEST_F(yolov8_e2e_fixture, dag_trainer_build_success) {
 DEBUG_TEST_F(yolov8_e2e_fixture, inference_engine_build_dag) {
     auto config_result = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8N_JSON);
     DEBUG_EXPECT_TRUE(config_result.ok());
+    if (!config_result.ok()) {
+        print(MES::_err, "配置解析失败: {}", config_result.message());
+        return;
+    }
+
+    // 同 build_dag_success：num_classes="auto" 直接 build 无数据集可解析 → 显式指定
+    for (auto& op : config_result.value().operators) {
+        if (op.type == "detect_head") {
+            op.params["num_classes"] = 1;
+        }
+    }
 
     nn::inference::InferenceEngine engine;
     auto build_result = engine.build_dag(config_result.value());
     DEBUG_EXPECT_TRUE(build_result.ok());
-}
-
-// ==============================================================================
-// 测试 8：get_preset 辅助函数正确性
-// ==============================================================================
-DEBUG_TEST_F(yolov8_e2e_fixture, get_preset_coverage) {
-    // 每个已知规模都返回非空
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("n") != nullptr);
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("s") != nullptr);
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("m") != nullptr);
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("l") != nullptr);
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("x") != nullptr);
-
-    // 别名也正常
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("nano") != nullptr);
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("small") != nullptr);
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("medium") != nullptr);
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("large") != nullptr);
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("xlarge") != nullptr);
-
-    // 未知规模返回 nullptr
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("z") == nullptr);
-    DEBUG_EXPECT_TRUE(nn::yolov8::presets::get_preset("") == nullptr);
-
-    // SIZES 常量正确
-    DEBUG_EXPECT_EQ(nn::yolov8::presets::SIZES_COUNT, static_cast<size_t>(5));
+    if (!build_result.ok()) {
+        // 守卫：失败时后续若访问 value() 会抛 bad_optional_access 致崩溃
+        print(MES::_err, "InferenceEngine::build_dag 失败: {}", build_result.message());
+    }
 }
 
 // ==============================================================================
 // main 入口
 // ==============================================================================
+// ── 退出阶段间歇 AV（0xC0000005）取证 ──（2026-10-05 已定位，VEH 保留供未来复现）
+// 结论（负载复现 3/3，llvm-symbolizer 符号化 PDB 崩溃帧）：
+//   worker_loop → print → LogFileManager::add_log → initialize
+//   → archive_all_logs_on_startup → archive_log_by_type → AV
+// 即：程序尾部线程池 worker 未先于日志模块停止，主线程静态析构进行中时
+// worker 仍调用 print，访问已析构的 LogFileManager 成员 ⇒ 访问越界。
+// 属尾部竞态（测试结果已全部输出后才崩，内容无害）；根因在库侧
+// （runtime 线程池 / message 日志析构顺序），修复与否待用户裁决。
+// 本 VEH 仅在 AV/栈溢出时打印异常码与帧地址（零运行时开销），供后续取证。
+#include <windows.h>
+#include "debug/stacktrace.hpp"
+
+// VEH 先于 UnhandledExceptionFilter 触发（框架 run_all_tests :205 会重装其
+// GlobalExceptionFilter，main 里装的 UEF 会被覆盖，故用向量异常处理器取证）。
+// 打印后返回 CONTINUE_SEARCH，不干扰框架自身的兜底处理。
+static LONG WINAPI e2e_crash_vh(EXCEPTION_POINTERS* info) {
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION &&
+        code != EXCEPTION_STACK_OVERFLOW &&
+        code != EXCEPTION_ILLEGAL_INSTRUCTION)
+        return EXCEPTION_CONTINUE_SEARCH;
+    debug::detail::crash_safe_vprintf("[CRASH] code=0x%08X addr=%p\n", code,
+                                      info->ExceptionRecord->ExceptionAddress);
+    debug::detail::crash_safe_vprintf("[CRASH] exe_base=%p\n",
+                                      (void*)GetModuleHandleA(nullptr));
+    void* raw[32];
+    USHORT n = CaptureStackBackTrace(1, 32, raw, nullptr);
+    debug::detail::crash_safe_vprintf("[CRASH] frames=%u\n", (unsigned)n);
+    for (USHORT i = 0; i < n; ++i)
+        debug::detail::crash_safe_vprintf("[CRASH]   #%u %p\n", (unsigned)i, raw[i]);
+    debug::stack_trace st(/*skip_frames=*/2);
+    st.print();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int main(int argc, char** argv) {
+    AddVectoredExceptionHandler(1, e2e_crash_vh);
     debug::test::init(&argc, argv);
+    // 算子/损失注册收敛为显式惰性注册（builtin_registry）；InferenceEngine::build
+    // 等路径不自带触发——缺此调用致 DAG build 静默失败（与 test_inference 同款修复）
+    AI::neural_network::ensure_built_in_registered();
     return debug::test::run_all_tests();
 }

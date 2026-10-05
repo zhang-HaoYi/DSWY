@@ -8,6 +8,7 @@
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 
 #include <vector>
 #include <cmath>
@@ -402,5 +403,8 @@ DEBUG_TEST_F(inference_fixture, yolov8_decode_alias_registered) {
 
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
+    // 算子注册收敛为显式惰性注册（builtin_registry）；本测试缺此调用致 dense 等
+    // 算子未注册、build_dag 静默失败——与 test_detection_loss 同款修复
+    AI::neural_network::ensure_built_in_registered();
     return debug::test::run_all_tests();
 }

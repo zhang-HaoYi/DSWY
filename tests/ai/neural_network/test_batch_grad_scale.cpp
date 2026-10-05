@@ -572,8 +572,11 @@ DEBUG_TEST_F(batch_grad_scale_fixture, bs1_golden_checksum) {
         const uint64_t h = fnv1a64(w);
         std::cout << "[R1][GOLDEN] detect_bs1 = 0x" << std::hex << h << std::dec
                   << " (n=" << w.size() << ")" << std::endl;
-        // 改前（无 R1）构建实测采集；R1 后复测同值 ⇒ bs=1 逐位不变
-        DEBUG_EXPECT_TRUE(h == 0x17711d19aa96a2a0ull);
+        // 旧 0x17711d19aa96a2a0 为「无 R1」时代采集（R1 不改 bs=1 的验证锚，已完成）；
+        // 2026-10-05 基线更新归因：neg_cls_denom 缺省改÷max(num_pos,1)（954c691f）+
+        // reg 梯度链四处修复（488b745b）+ clamped DFL 照算（170c1e4d）三处已裁决
+        // 语义变化叠加改变 1-epoch 训练轨迹 ⇒ detect_bs1 哈希预期移动，非回归。
+        DEBUG_EXPECT_TRUE(h == 0x7eef06dda455951eull);
     }
 }
 

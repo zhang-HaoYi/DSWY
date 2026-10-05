@@ -41,7 +41,9 @@
 //      读回 pos_cls_denom()/cls_loss_on_negatives()/cls_monitor_interval()：
 //      A 期望 0/true/5、D 期望 13/true/5、C 期望 0/false/5；
 //   ③ 注册表按名创建 + 实例 type() 自检；
-//   ④ 同种子同数据下两两 loss 轨迹必须不同（注入未生效 ⇒ 逐位相同 ⇒ 红）。
+//   ④ 轨迹对拍（2026-10-05 口径）：A/D 逐位相同=正确（91a1dcb7 后缺省=÷max(num_pos,1)，
+//      num_pos=13 场景缺省≡显式13，注入生效由 eff_posdenom 断言钉住）；
+//      A/C、D/C 必须不同（neg 开关注入生效 ⇒ 逐位相同 ⇒ 红）。
 //
 // ── 断言全部结构性（不判 IoU/loss 数值大小）──
 //   run ok / losses 有限 / val_losses 恰 30 点且 epochs=5..150 / 生效 lr 读回匹配 /
@@ -446,8 +448,11 @@ DEBUG_TEST_F(pos_denom_fix_fixture, triple_arm_pos_denom_fix) {
               ar->arm, png_ok, kValPoints, val_idx.size());
     }
 
-    // ── 4) 臂隔离自证：同种子同数据下两两 loss 轨迹必须不同 ──
-    //    （若逐位相同 ⇒ 消融键注入未生效 ⇒ 两臂实际同一配置 ⇒ 红）
+    // ── 4) 臂隔离自证：轨迹对拍（2026-10-05 口径更新）──
+    //    A≡D（逐位相同=正确）：91a1dcb7 起 pos_cls_denom 缺省=÷max(num_pos,1)，
+    //    本场景 num_pos=13 ⇒ 缺省与显式 13 消费端完全等价；「注入生效」由上方
+    //    eff_posdenom 断言（A=0 / D=13）钉住，轨迹相同验证的是等价性而非未注入。
+    //    A/C、D/C 必须不同（C 臂 neg 关 ⇒ loss 少负锚项，注入生效）。
     auto traj_identical = [](const ArmRun& x, const ArmRun& y) {
         if (x.losses.size() != y.losses.size()) return false;
         for (size_t i = 0; i < x.losses.size(); ++i) {
@@ -458,7 +463,7 @@ DEBUG_TEST_F(pos_denom_fix_fixture, triple_arm_pos_denom_fix) {
     const bool id_ad = traj_identical(arm_a, arm_d);
     const bool id_ac = traj_identical(arm_a, arm_c);
     const bool id_dc = traj_identical(arm_d, arm_c);
-    DEBUG_EXPECT_TRUE(!id_ad);
+    DEBUG_EXPECT_TRUE(id_ad);
     DEBUG_EXPECT_TRUE(!id_ac);
     DEBUG_EXPECT_TRUE(!id_dc);
 
@@ -478,7 +483,8 @@ DEBUG_TEST_F(pos_denom_fix_fixture, triple_arm_pos_denom_fix) {
               ar->final_loss, curve);
     }
     print(MES::_inf,
-          "[pos-denom] 两两 loss 轨迹逐位相同：A/D={} A/C={} D/C={}（期望全 false = 注入生效）",
+          "[pos-denom] 两两 loss 轨迹逐位相同：A/D={}（期望 true=num_pos13 等价） "
+          "A/C={} D/C={}（期望 false=neg 开关注入生效）",
           id_ad, id_ac, id_dc);
     print(MES::_inf,
           "[pos-denom] ==================== 对照结束（val meanBestIoU 表与 "

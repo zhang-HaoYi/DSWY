@@ -1,14 +1,15 @@
 // test_yolov8_config.cpp - YOLOv8 配置驱动端到端测试
-// 验证 YOLOv8-S 配置文件的解析、网络构建、算子注册和前向传播
+// 验证 YOLOv8n 预设配置的解析、网络构建、算子注册和前向传播
 //
 // 测试内容：
-// - ConfigParser 解析 yolov8s_config.json，验证 name/version/operators 数量
+// - ConfigParser 解析 YOLOV8N_JSON 写出的临时配置文件，验证 name/version/operators 数量
 // - NetworkBuilder from_config 构建网络，验证 operator_count > 0
 // - OperatorRegistry 验证所有 YOLOv8 相关类型已注册
 // - 从配置构建算子链，用小尺寸输入验证前向传播不崩溃
 
 #include "debug/test.hpp"
 #include "AI/neural_network/config/config_parser.h"
+#include "AI/neural_network/config/yolov8_presets.h"
 #include "AI/neural_network/builder/network_builder.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/registry/builtin_registry.h"
@@ -31,6 +32,7 @@
 #include <vector>
 #include <random>
 #include <filesystem>
+#include <fstream>
 
 using namespace AI::neural_network;
 using namespace AI::neural_network::operators;
@@ -38,15 +40,21 @@ using namespace AI::neural_network::registry;
 using namespace AI::neural_network::builder;
 
 // ==============================================================================
-// 辅助：从 __FILE__ 推导项目根目录，构建配置文件绝对路径
+// 辅助：将 YOLOV8N_JSON 预设写入临时配置文件
+// （原依赖的 tests/ai/neural_network/yolov8s_config.json 在 3af14c5a 重写
+//   yolov8_presets.h 后已废弃、全仓不存在；改用现存的 YOLOV8N_JSON 预设）
 // ==============================================================================
 
-static std::string get_config_path() {
-    // __FILE__ 指向本源文件的绝对路径，向上两级到项目根目录
-    // tests/ai/neural_network/test_yolov8_config.cpp → 项目根
-    std::filesystem::path src_file(__FILE__);
-    auto project_root = src_file.parent_path().parent_path().parent_path().parent_path();
-    return (project_root / "tests" / "ai" / "neural_network" / "yolov8s_config.json").string();
+static std::string write_temp_config() {
+    std::error_code ec;
+    auto base = std::filesystem::temp_directory_path(ec);
+    if (ec) base = std::filesystem::current_path();
+    auto path = base / "yolov8n_test_config.json";
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return {};
+    ofs << AI::neural_network::yolov8::presets::YOLOV8N_JSON;
+    ofs.close();
+    return path.string();
 }
 
 // ==============================================================================
@@ -56,27 +64,36 @@ static std::string get_config_path() {
 class yolov8_config_fixture : public debug::test::test_fixture {
 protected:
     void set_up() override {
-        config_path = get_config_path();
+        config_path = write_temp_config();
     }
-    void tear_down() override {}
+    void tear_down() override {
+        // 清理临时配置文件（失败不影响测试）
+        if (!config_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(config_path, ec);
+        }
+    }
 
     std::string config_path;
 };
 
 // ==============================================================================
-// 1. ConfigParser 测试：解析 yolov8s_config.json
+// 1. ConfigParser 测试：解析 YOLOV8N_JSON 写出的临时配置文件
 // ==============================================================================
 
 DEBUG_TEST_F(yolov8_config_fixture, parse_config_file) {
+    DEBUG_EXPECT_FALSE(config_path.empty());
+
     auto result = ConfigParser::parse_network(config_path);
     DEBUG_EXPECT_TRUE(result.ok());
 
     if (result.ok()) {
         auto& cfg = result.value();
-        DEBUG_EXPECT_STREQ(cfg.name.c_str(), "yolov8s");
+        // 3af14c5a 后预设仅存 YOLOv8n（name="yolov8n"，原 yolov8s 已删）
+        DEBUG_EXPECT_STREQ(cfg.name.c_str(), "yolov8n");
         DEBUG_EXPECT_STREQ(cfg.version.c_str(), "1.0");
-        // YOLOv8-S 配置中有 15 个算子
-        DEBUG_EXPECT_EQ(cfg.operators.size(), static_cast<size_t>(15));
+        // 新架构（对齐官方 YAML）算子数 = 37（手数 YOLOV8N_JSON operators 段）
+        DEBUG_EXPECT_EQ(cfg.operators.size(), static_cast<size_t>(37));
     }
 }
 
@@ -85,15 +102,17 @@ DEBUG_TEST_F(yolov8_config_fixture, parse_config_file) {
 // ==============================================================================
 
 DEBUG_TEST_F(yolov8_config_fixture, build_network_from_config) {
+    DEBUG_EXPECT_FALSE(config_path.empty());
+
     auto result = NetworkBuilder::from_config(config_path);
     DEBUG_EXPECT_TRUE(result.ok());
 
     if (result.ok()) {
         auto& network = result.value();
-        DEBUG_EXPECT_STREQ(network->name().c_str(), "yolov8s");
+        DEBUG_EXPECT_STREQ(network->name().c_str(), "yolov8n");
         DEBUG_EXPECT_GT(network->operator_count(), static_cast<size_t>(0));
-        // 验证算子数量与配置一致
-        DEBUG_EXPECT_EQ(network->operator_count(), static_cast<size_t>(15));
+        // 验证算子数量与配置一致（BasicNetwork 按 config 逐条存储，不做融合折叠）
+        DEBUG_EXPECT_EQ(network->operator_count(), static_cast<size_t>(37));
     }
 }
 
@@ -342,7 +361,7 @@ int main(int argc, char** argv) {
     ensure_built_in_registered();
 
     print(MES::_inf, "============================================");
-    print(MES::_inf, "  YOLOv8-S 配置驱动端到端测试");
+    print(MES::_inf, "  YOLOv8n 配置驱动端到端测试");
     print(MES::_inf, "============================================");
 
     return debug::test::run_all_tests();

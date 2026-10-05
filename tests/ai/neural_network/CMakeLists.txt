@@ -84,6 +84,10 @@ if(nlohmann_json_FOUND)
             test_config_parser.cpp
         DEPENDS ai_neural_network debug_test
     )
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_config_parser PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
     target_link_libraries(test_config_parser PRIVATE nlohmann_json::nlohmann_json)
     target_include_directories(test_config_parser PRIVATE ${CMAKE_SOURCE_DIR}/include)
     add_test(NAME test_config_parser COMMAND test_config_parser)
@@ -285,6 +289,10 @@ mylib_add_executable(
     SOURCES test_detection_loss.cpp
     DEPENDS ai_neural_network debug_test
 )
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_detection_loss PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
 add_test(NAME test_detection_loss COMMAND test_detection_loss)
 
 # ------------------------------------------------------------------------------
@@ -341,6 +349,10 @@ mylib_add_executable(
     SOURCES test_inference.cpp
     DEPENDS ai_neural_network debug_test
 )
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_inference PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
 add_test(NAME test_inference COMMAND test_inference)
 
 # ------------------------------------------------------------------------------
@@ -383,6 +395,10 @@ if(nlohmann_json_FOUND)
         SOURCES new_test_yolov8.cpp
         DEPENDS ai_neural_network debug_test
     )
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(new_test_yolov8 PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
     target_link_libraries(new_test_yolov8 PRIVATE nlohmann_json::nlohmann_json)
     add_test(NAME new_test_yolov8 COMMAND new_test_yolov8)
 endif()
@@ -395,6 +411,10 @@ mylib_add_executable(
     NAME test_yolov8_train
     SOURCES test_yolov8_train.cpp
     DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_train PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 add_test(NAME test_yolov8_train COMMAND test_yolov8_train)
 
@@ -413,6 +433,10 @@ if(nlohmann_json_FOUND)
             ${CMAKE_SOURCE_DIR}/src/AI/neural_network/builder/network_builder.cpp
         DEPENDS debug_test ai_neural_network
     )
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_config PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
     target_link_libraries(test_yolov8_config PRIVATE nlohmann_json::nlohmann_json)
     target_include_directories(test_yolov8_config PRIVATE ${CMAKE_SOURCE_DIR}/include)
     target_compile_definitions(test_yolov8_config PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -426,6 +450,10 @@ mylib_add_executable(
     NAME test_overfit_single_image
     SOURCES test_overfit_single_image.cpp
     DEPENDS ai_neural_network debug_test parser
+)
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_overfit_single_image PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 set_target_properties(test_overfit_single_image PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>"
@@ -707,6 +735,12 @@ mylib_add_executable(
     SOURCES test_yolov8_e2e.cpp
     DEPENDS ai_neural_network debug_test
 )
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_e2e PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+# 退出阶段间歇 AV 取证：生成 PDB 供 llvm-symbolizer 符号化崩溃帧（诊断用，可后续移除）
+target_link_options(test_yolov8_e2e PRIVATE /DEBUG)
 add_test(NAME test_yolov8_e2e COMMAND test_yolov8_e2e)
 
 # ------------------------------------------------------------------------------
@@ -716,6 +750,10 @@ mylib_add_executable(
     NAME test_yolov8_real_train
     SOURCES test_yolov8_real_train.cpp
     DEPENDS ai_neural_network debug_test parser
+)
+# 补接线（同 test_yolov8_loss）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_real_train PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 add_test(NAME test_yolov8_real_train COMMAND test_yolov8_real_train)
 

@@ -10,6 +10,7 @@
 #include "debug/test.hpp"
 #include "AI/neural_network/registry/loss_operators.h"
 #include "AI/neural_network/registry/loss_registry.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/training/trainer.h"
 #include "AI/neural_network/data/dataset.h"
@@ -263,5 +264,8 @@ DEBUG_TEST_F(detection_loss_fixture, registry_has_ciou_dfl) {
 // ==============================================================================
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
+    // 内置损失注册（ciou/dfl/yolov8 等）收敛为显式惰性注册（builtin_registry），
+    // 兄弟测试均在 main/setup 调本函数——本测试缺此调用致注册表查询恒空，补上
+    AI::neural_network::ensure_built_in_registered();
     return debug::test::run_all_tests();
 }
