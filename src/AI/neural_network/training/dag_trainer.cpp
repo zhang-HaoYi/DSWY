@@ -1504,6 +1504,85 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     {
                     // R8：CPU TAA loss/grad 段（不含下方 backward_once）
                     diagnostics::segment_timer seg_loss("cpu_taa_loss");
+                    // ── 批级分母两遍协议（denom_scope="batch"）——【置顶硬约束（原文）】
+                    // 任何「只读预跑收集 Σ」方案都是错的——CQGLW 状态（ema/last_neg_max_/q_ema）
+                    // 随 assign 顺序推进，浅拷贝预跑会让全批样本面对批前状态 ⇒ 魔改分配器语义
+                    // 被破坏。唯一合法路径 = 两遍真实 assign：pass1 compute 收集 Σ + pass2
+                    // gradient 消费多槽缓存。
+                    // scope=sample（缺省）走下方旧路径，逐位不变（if 分支隔离）；两遍保持
+                    // 「每样本每步恰好 1 次 assign」节拍（assign_invoke_count/R2a 探针在盯）：
+                    // pass1 每样本真实 assign 写槽，pass2 键匹配消费槽不再 assign。
+                    // loss 标量取值仍每样本一次（pass1 返回值）；grad_all 累集与 ×1/nb
+                    // 批均值语义两分支同款不动。
+                    auto* yl_batch = dynamic_cast<loss::Yolov8Loss*>(loss_fn_.get());
+                    const bool two_pass = (yl_batch != nullptr &&
+                                           yl_batch->denom_scope() == "batch");
+                    if (two_pass) {
+                        yl_batch->begin_batch_denoms();
+                        // pass1：逐样本 compute —— 真实 assign（写多槽）+ 自动累加 Σ
+                        for (size_t s = 0; s < nb; ++s) {
+                            const Tensor* pred_ptr = nullptr;
+                            if (nb == 1) {
+                                pred_ptr = &pred_all;   // 零拷贝：整批 = 单样本
+                            } else {
+                                std::copy(pred_all.data() + s * total_per,
+                                          pred_all.data() + (s + 1) * total_per,
+                                          pred_slice.data());
+                                pred_ptr = &pred_slice;
+                            }
+                            const Tensor& target = batch.targets[s];
+                            auto lv = loss_fn_->compute(*pred_ptr, target);
+                            if (!lv.ok()) {
+                                result.message =
+                                    "DAGTrainer::run: 损失计算失败（" + lv.message() + "）";
+                                return mylib::result<TrainResult>::success(std::move(result));
+                            }
+                            epoch_loss += lv.value();
+                            ++total_samples;
+                        }
+                        // Σ 集齐 → 开批分母消费门
+                        yl_batch->set_batch_denom_ready();
+                        // pass2：逐样本 gradient —— 槽键匹配一次性消费（不再 assign）+
+                        // 消费批分母；样本序与 pass1 严格一致
+                        const float inv_nb = 1.0f / static_cast<float>(nb);
+                        for (size_t s = 0; s < nb; ++s) {
+                            const Tensor* pred_ptr = nullptr;
+                            if (nb == 1) {
+                                pred_ptr = &pred_all;
+                            } else {
+                                std::copy(pred_all.data() + s * total_per,
+                                          pred_all.data() + (s + 1) * total_per,
+                                          pred_slice.data());
+                                pred_ptr = &pred_slice;
+                            }
+                            const Tensor& target = batch.targets[s];
+                            auto gs = loss_fn_->gradient(*pred_ptr, target);
+                            if (!gs.ok()) {
+                                result.message =
+                                    "DAGTrainer::run: 梯度计算失败（" + gs.message() + "）";
+                                return mylib::result<TrainResult>::success(std::move(result));
+                            }
+                            const Tensor& gv = gs.value();
+                            if (gv.size() != total_per) {
+                                result.message = "DAGTrainer::run: 样本梯度尺寸与输出不匹配";
+                                return mylib::result<TrainResult>::success(std::move(result));
+                            }
+                            // NaN/inf 清洗 + ×1/nb 批均值化（与旧路径逐语句同款：
+                            // 非法梯度置 0 防污染整批；nb==1 不乘保单样本位级）
+                            const float* gsrc = gv.data();
+                            float* gdst = grad_all.data() + s * total_per;
+                            for (size_t k = 0; k < total_per; ++k) {
+                                float v = gsrc[k];
+                                if (!std::isfinite(v)) {
+                                    v = 0.0f;
+                                } else if (nb > 1) {
+                                    v *= inv_nb;
+                                }
+                                gdst[k] = v;
+                            }
+                        }
+                    } else {
+                    // 旧路径（scope=sample 缺省）：逐样本 compute→gradient，逐位不变
                     for (size_t s = 0; s < nb; ++s) {
                         const Tensor* pred_ptr = nullptr;
                         if (nb == 1) {
@@ -1551,6 +1630,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             gdst[k] = v;
                         }
                     }
+                    }  // ← two_pass / 旧路径分支结束
                     }  // ← cpu_taa_loss 计时结束
 
                     // ── 整批梯度一次反向（R1：grad_all 已乘 1/nb 为批均值梯度，
@@ -2009,6 +2089,8 @@ mylib::result<float> DAGTrainer::evaluate_loss(
     // R2a-2：评估只读 —— Yolov8Loss 走浅拷贝分配器，验证/测试集的 compute
     // 不推进训练状态机（ema_/last_neg_max_/q_ema_/q_align_ 全部保持评估前快照）。
     // 非虚新方法 + dynamic_cast（同 run() 内配置注入先例），LossBase 接口不动。
+    // eval 恒 sample 分母口径（denom_scope 不影响评估：逐样本无批上下文，且
+    // !eval_mode_ 是批分母消费门之一）——train/val 口径差异已知、有意保留。
     auto* yolov8_loss = dynamic_cast<loss::Yolov8Loss*>(loss_fn_.get());
     if (yolov8_loss) yolov8_loss->set_eval_mode(true);
 

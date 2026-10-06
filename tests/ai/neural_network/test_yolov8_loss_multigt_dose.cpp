@@ -84,8 +84,8 @@
 // 框架：debug::test；夹具与邻测 test_yolov8_loss_targeted 一致（空 set_up，main 里
 // ensure_built_in_registered）。不修改 src/include；不读任何图片文件。
 //
-// ─── 批臂（batch）分析性重标：阶段③（本文件新增用例）→ 阶段①（denom_scope）路径 ───
-// 【置顶硬约束（原文）】任何「只读预跑收集 Σ」方案都是错的——CQGLW 状态（ema/last_neg_max_/q_ema）随 assign 顺序推进，浅拷贝预跑会让全批样本面对批前状态 ⇒ 魔改分配器语义被破坏。唯一合法路径 = 两遍真实 assign（pass1 compute 收集 Σ + pass2 gradient 消费多槽缓存）。本测试**不实现**该机制（多槽缓存是阶段①的 src 改动），只做**分析性概念验证**：用现有单样本实测梯度按批分母公式重标，定量证明「批级共享分母消灭批内相对剥夺」并给出阶段①的验收金标。
+// ─── 批臂（batch）分析性重标：阶段③（batch_arm_renorm_analysis）→ 阶段①（denom_scope 真两遍）路径 ───
+// 【置顶硬约束（原文）】任何「只读预跑收集 Σ」方案都是错的——CQGLW 状态（ema/last_neg_max_/q_ema）随 assign 顺序推进，浅拷贝预跑会让全批样本面对批前状态 ⇒ 魔改分配器语义被破坏。唯一合法路径 = 两遍真实 assign（pass1 compute 收集 Σ + pass2 gradient 消费多槽缓存）。分析用例（batch_arm_renorm_analysis）**不实现**该机制，只做**分析性概念验证**：用现有单样本实测梯度按批分母公式重标，定量证明「批级共享分母消灭批内相对剥夺」并给出阶段①的验收金标；阶段① src 落地后由真臂（batch_arm_real，文件尾）走新 API 两遍协议复测对拍。
 // 裁决背景：官方 ultralytics v8DetectionLoss 对 cls/box/dfl 共用批级共享分母
 //   target_scores_sum（全 batch 正样本软目标 soft×w 之和）；本仓现为每样本私有分母
 //   （box/dfl÷wsum=13nGT、cls_pos÷num_pos=13nGT、cls_neg 缺省÷max(num_pos,1)）
@@ -1125,6 +1125,236 @@ DEBUG_TEST_F(yolov8_loss_mgd_fixture, batch_arm_renorm_analysis) {
                     S[0].neg_mean * (S[0].d_priv / D_t), S[0].neg_mean,
                     S[3].neg_mean, S[0].neg_mean_na, 2.0 * sigma_z0());
     }
+}
+
+// ==============================================================================
+// 批臂真两遍（batch_arm_real）：denom_scope="batch" 新 API 端到端 —— 对拍阶段③分析金标
+// 【置顶硬约束（原文）】任何「只读预跑收集 Σ」方案都是错的——CQGLW 状态（ema/last_neg_max_/q_ema）
+// 随 assign 顺序推进，浅拷贝预跑会让全批样本面对批前状态 ⇒ 魔改分配器语义被破坏。唯一合法
+// 路径 = 两遍真实 assign：pass1 compute 收集 Σ + pass2 gradient 消费多槽缓存。
+// 构造与 batch_arm_renorm_analysis 同混批 nGT=1/2/5/7；走新 API 真两遍：
+//   begin_batch_denoms → pass1 逐样本 compute（真实 assign 写槽 + 自动累加 Σ）
+//   → set_batch_denom_ready → pass2 逐样本 gradient（键匹配消费槽 + 消费批分母）。
+// 三权重隔离（Box/Cls/Dfl 各 fresh 实例）与 measure 同款。实现消费的批分母 =
+//   box/dfl ÷ Σwsum、cls 缺省 ÷ Σmax(num_pos,1)（本构造 w≡1 ⇒ 两 Σ 同值 195）；
+//   官方 Σsoft×w（D_t）为校准候选不消费，仅对拍金标⑭。
+// 金标对拍（全部来自阶段③分析金标，先于测量写死）：
+//   ⑪ 共享 D ⇒ per-anchor box/cls_pos 跨样本比 = 1（±kBatchFlatTol）
+//   ⑫ 负锚压制相等比 = 1 + 远端负锚绝对值 = σ(z0)/195
+//   ⑬ D_w = Σwsum = 13×(1+2+5+7) = 195（= 实现消费的 box/dfl 批分母；cls Σnpos 同值）
+//   ⑭ D_t = 15×S_gt（Σsoft×w 探口重算，与分析侧同式）
+//   ⑯ 私有对照（sample 口径 measure 复测）= 7.0（±kBatchRevTol）
+//   assign 节拍：pass1 后 = nb = 4、pass2 后仍 = 4（每样本恰 1 次，pass2 零新增）
+// ==============================================================================
+DEBUG_TEST_F(yolov8_loss_mgd_fixture, batch_arm_real) {
+    const int batch_n[4] = {1, 2, 5, 7};
+
+    // ─── 真两遍运行（kArmTaa + denom_scope="batch"，三权重隔离逐 pass fresh 实例）───
+    struct BatchReal {
+        bool ok = false;
+        std::vector<Tensor> grads;            // 按批内样本序（pass2 消费槽后的批分母梯度）
+        std::vector<AssignerResult> probes;   // pass1 各 compute 后探口拷贝（last_train_assign）
+        int assigns_pass1 = 0;                // pass1 结束时 assign_invoke_count
+        int assigns_done = 0;                 // pass2 结束时 assign_invoke_count
+        float d_w = 0.0f;                     // batch_wsum_sum（金标⑬ 消费口径）
+        float d_np = 0.0f;                    // batch_num_pos_sum（cls 批分母）
+    };
+    auto run_batch_real = [&](Pass pass) {
+        BatchReal out;
+        Yolov8Loss loss;
+        auto pm = make_params(kArmTaa, pass);
+        pm["denom_scope"] = std::string("batch");   // 新白名单键（非法值拒收保 sample 不触发）
+        if (!loss.setup(pm).ok()) return out;
+        const Tensor& pred = base_pred();
+        std::vector<Tensor> tgts;
+        for (int n : batch_n) tgts.push_back(make_target(make_scene(n)));
+        loss.begin_batch_denoms();
+        for (size_t s = 0; s < tgts.size(); ++s) {
+            auto cr = loss.compute(pred, tgts[s]);
+            if (!cr.ok()) return out;
+            const AssignerResult* pp = loss.last_train_assign();
+            if (!pp) return out;
+            out.probes.push_back(*pp);
+        }
+        out.assigns_pass1 = static_cast<int>(loss.assign_invoke_count());
+        out.d_w = loss.batch_wsum_sum();
+        out.d_np = loss.batch_num_pos_sum();
+        loss.set_batch_denom_ready();
+        for (size_t s = 0; s < tgts.size(); ++s) {
+            auto gr = loss.gradient(pred, tgts[s]);
+            if (!gr.ok()) return out;
+            out.grads.push_back(gr.value());
+        }
+        out.assigns_done = static_cast<int>(loss.assign_invoke_count());
+        out.ok = true;
+        return out;
+    };
+
+    BatchReal rb = run_batch_real(Pass::Box);
+    BatchReal rc = run_batch_real(Pass::Cls);
+    BatchReal rd = run_batch_real(Pass::Dfl);
+    DEBUG_EXPECT_TRUE(rb.ok && rc.ok && rd.ok);
+    if (!(rb.ok && rc.ok && rd.ok)) return;
+
+    // ─── 分配跨三 pass 一致 + 金标① 复核（权重不进分配器，与 measure 互检同款）───
+    for (int s = 0; s < 4; ++s) {
+        DEBUG_EXPECT_EQ(rb.probes[s].num_pos, 13 * batch_n[s]);
+        DEBUG_EXPECT_TRUE(rb.probes[s].target_gt_inds == rc.probes[s].target_gt_inds);
+        DEBUG_EXPECT_TRUE(rb.probes[s].target_gt_inds == rd.probes[s].target_gt_inds);
+        DEBUG_EXPECT_TRUE(rb.probes[s].target_classes == rc.probes[s].target_classes);
+    }
+
+    // ─── assign 节拍：pass1 每样本恰 1 次（写槽），pass2 键消费零新增 ───
+    DEBUG_EXPECT_EQ(rb.assigns_pass1, 4);
+    DEBUG_EXPECT_EQ(rb.assigns_done, 4);
+    DEBUG_EXPECT_EQ(rc.assigns_pass1, 4);
+    DEBUG_EXPECT_EQ(rc.assigns_done, 4);
+    DEBUG_EXPECT_EQ(rd.assigns_pass1, 4);
+    DEBUG_EXPECT_EQ(rd.assigns_done, 4);
+
+    // ─── 金标⑬：D_w = Σwsum = 195（实现消费的 box/dfl 批分母）───
+    DEBUG_EXPECT_FLOAT_EQ(rb.d_w, 195.0f, 1e-3);
+    // cls 批分母 Σmax(num_pos,1) = 195（w≡1 ⇒ Σwsum 与 Σnpos 同值；消费口径对拍）
+    DEBUG_EXPECT_FLOAT_EQ(rc.d_np, 195.0f, 1e-3);
+    DEBUG_EXPECT_FLOAT_EQ(rd.d_np, 195.0f, 1e-3);
+
+    // ─── 金标⑭：D_t = Σ soft×w = 15×S_gt（官方 target_scores_sum 等价物，校准候选不消费；
+    //     与 batch_arm_renorm_analysis 同式重算，探口 = pass1 分配结果）───
+    const double s_gt_hand =
+        (4.0 * std::pow(kHandBestIou, 6.0) +
+         4.0 * std::pow(kHandIouD, 6.0) +
+         5.0 * std::pow(kHandIouB, 6.0)) / std::pow(kHandBestIou, 5.0);
+    double D_t = 0.0;
+    for (int s = 0; s < 4; ++s) {
+        const AssignerResult& P = rc.probes[s];
+        for (size_t i = 0; i < P.target_scores.size(); ++i)
+            if (P.target_classes[i] >= 0)
+                D_t += P.target_scores[i] * probe_w(P, i);
+    }
+    DEBUG_EXPECT_FLOAT_EQ(D_t, 15.0 * s_gt_hand, 1e-3 * 15.0 * s_gt_hand);
+
+    // ─── 批臂剂量计量（与 Dose 同口径：正锚三链 per-anchor 均值 + 负锚两通道和均值）───
+    struct BatchDose {
+        double box_pa = 0, cls_pa = 0, neg_mean = 0;
+        double box_972 = 0;      // GT0 best 锚（单锚跨样本对拍）
+        double cls_972 = 0;      // 同锚 gt 类通道
+        double neg_6399 = 0;     // 远端负锚通道0（绝对值金标 σ/D）
+    };
+    auto measure_batch = [&](const BatchReal& b_box, const BatchReal& b_cls,
+                             const AssignerResult& P, size_t sample_idx) {
+        // sample_idx = 批内样本下标：梯度张量按 pass2 样本序取（勿混用——探口 P 与
+        // 梯度必须同一样本，否则把 nGT7 探口套在 nGT0 梯度上读会得到 91/13 零填充假比）
+        BatchDose d;
+        double box_sum = 0, cls_sum = 0, neg_sum = 0;
+        int np = 0, nn = 0;
+        for (size_t i = 0; i < static_cast<size_t>(kNa); ++i) {
+            const int ct = (i < P.target_classes.size()) ? P.target_classes[i] : -1;
+            int s, h, w;
+            anchor_coords(i, s, h, w);
+            if (ct >= 0) {
+                double m = 0.0;
+                for (int rr = 0; rr < kRegMax * 4; ++rr)
+                    m += std::fabs(b_box.grads[sample_idx].data()[reg_idx(s, h, w, rr)]);
+                box_sum += m;
+                cls_sum += std::fabs(b_cls.grads[sample_idx].data()[cls_idx(s, h, w, ct)]);
+                ++np;
+            } else {
+                double cs = 0.0;
+                for (int c = 0; c < kNc; ++c)
+                    cs += std::fabs(b_cls.grads[sample_idx].data()[cls_idx(s, h, w, c)]);
+                neg_sum += cs;
+                ++nn;
+            }
+        }
+        d.box_pa = np > 0 ? box_sum / np : 0.0;
+        d.cls_pa = np > 0 ? cls_sum / np : 0.0;
+        d.neg_mean = nn > 0 ? neg_sum / nn : 0.0;
+        {   // 单锚 spot：GT0 best（972）在全部主场景存在且为正（金标①）
+            int s, h, w;
+            anchor_coords(972, s, h, w);
+            for (int rr = 0; rr < kRegMax * 4; ++rr)
+                d.box_972 += std::fabs(b_box.grads[sample_idx].data()[reg_idx(s, h, w, rr)]);
+            d.cls_972 = std::fabs(b_cls.grads[sample_idx].data()[cls_idx(s, h, w, 0)]);
+        }
+        {   // 远端负锚 6399 通道0（全部主场景恒负）
+            int s, h, w;
+            anchor_coords(6399, s, h, w);
+            d.neg_6399 = std::fabs(b_cls.grads[sample_idx].data()[cls_idx(s, h, w, 0)]);
+        }
+        return d;
+    };
+    const BatchDose br1 = measure_batch(rb, rc, rb.probes[0], 0);   // nGT=1 样本
+    const BatchDose br7 = measure_batch(rb, rc, rb.probes[3], 3);   // nGT=7 样本
+    const BatchDose bc1 = br1;   // cls/neg 侧同测（b_cls = rc），box 侧只看 br*
+    const BatchDose bc7 = br7;
+
+    // ─── 金标⑪：共享 D ⇒ per-anchor box/cls_pos 跨样本比 = 1（±kBatchFlatTol）───
+    const double r_box_flat = safe_ratio(br1.box_pa, br7.box_pa);
+    const double r_cls_flat = safe_ratio(bc1.cls_pa, bc7.cls_pa);
+    DEBUG_EXPECT_FLOAT_EQ(r_box_flat, 1.0, kBatchFlatTol);
+    DEBUG_EXPECT_FLOAT_EQ(r_cls_flat, 1.0, kBatchFlatTol);
+    // 单锚 spot 同平坦（GT0 锚分子跨样本逐位同、分母同批共享）
+    DEBUG_EXPECT_FLOAT_EQ(safe_ratio(br1.box_972, br7.box_972), 1.0, kBatchFlatTol);
+    DEBUG_EXPECT_FLOAT_EQ(safe_ratio(bc1.cls_972, bc7.cls_972), 1.0, kBatchFlatTol);
+
+    // ─── 金标⑫：负锚压制相等 + 远端负锚绝对值 = σ(z0)/D = σ(z0)/195 ───
+    const double r_neg_flat = safe_ratio(bc1.neg_mean, bc7.neg_mean);
+    DEBUG_EXPECT_FLOAT_EQ(r_neg_flat, 1.0, kBatchFlatTol);
+    DEBUG_EXPECT_FLOAT_EQ(bc1.neg_6399, sigma_z0() / 195.0, 1e-6);
+    DEBUG_EXPECT_FLOAT_EQ(bc7.neg_6399, sigma_z0() / 195.0, 1e-6);
+
+    // ─── 金标⑯：私有对照（sample 口径 measure 复测，与分析侧同构造）= 7.0 ───
+    const Dose p1 = measure(kArmTaa, make_scene(1));
+    const Dose p7 = measure(kArmTaa, make_scene(7));
+    DEBUG_EXPECT_TRUE(p1.ok && p7.ok);
+    if (p1.ok && p7.ok) {
+        const double r_priv_box = safe_ratio(p1.box_total / p1.num_pos,
+                                             p7.box_total / p7.num_pos);
+        const double r_priv_cls = safe_ratio(p1.cls_pos_total / p1.num_pos,
+                                             p7.cls_pos_total / p7.num_pos);
+        const double r_priv_neg = safe_ratio(p1.cls_neg_mean, p7.cls_neg_mean);
+        DEBUG_EXPECT_FLOAT_EQ(r_priv_box, 7.0, kBatchRevTol);
+        DEBUG_EXPECT_FLOAT_EQ(r_priv_cls, 7.0, kBatchRevTol);
+        DEBUG_EXPECT_FLOAT_EQ(r_priv_neg, 7.0, kBatchRevTol);
+        // ── 与分析重标恒等式对拍（⑮/⑪ 的实现侧交叉验证）：
+        //    batch 分量 == 私有分量 ×(d_i/D)，d_i=13n、D=195 ──
+        for (const Dose* pd : {&p1, &p7}) {
+            const double f = (13.0 * pd->ngt) / 195.0;
+            const double exp_box = (pd->box_total / pd->num_pos) * f;
+            const double exp_cls = (pd->cls_pos_total / pd->num_pos) * f;
+            const double exp_neg = pd->cls_neg_mean * f;
+            const double act_box = (pd->ngt == 1) ? br1.box_pa : br7.box_pa;
+            const double act_cls = (pd->ngt == 1) ? bc1.cls_pa : bc7.cls_pa;
+            const double act_neg = (pd->ngt == 1) ? bc1.neg_mean : bc7.neg_mean;
+            DEBUG_EXPECT_FLOAT_EQ(act_box, exp_box, 1e-5 * std::fabs(exp_box));
+            DEBUG_EXPECT_FLOAT_EQ(act_cls, exp_cls, 1e-5 * std::fabs(exp_cls));
+            DEBUG_EXPECT_FLOAT_EQ(act_neg, exp_neg, 1e-5 * std::fabs(exp_neg));
+        }
+        std::printf("REAL_BATCH flat box=%.8f cls=%.8f neg=%.8f | "
+                    "spot box972=%.8f cls972=%.8f neg6399=%.6e(exp %.6e) | "
+                    "private_1v7 box=%.4f cls=%.4f neg=%.4f(exp 7)\n",
+                    r_box_flat, r_cls_flat, r_neg_flat,
+                    safe_ratio(br1.box_972, br7.box_972),
+                    safe_ratio(bc1.cls_972, bc7.cls_972),
+                    bc1.neg_6399, sigma_z0() / 195.0,
+                    safe_ratio(p1.box_total / p1.num_pos, p7.box_total / p7.num_pos),
+                    safe_ratio(p1.cls_pos_total / p1.num_pos, p7.cls_pos_total / p7.num_pos),
+                    safe_ratio(p1.cls_neg_mean, p7.cls_neg_mean));
+    }
+    std::printf("REAL_BATCH denoms D_w=%.3f D_np=%.3f D_t=%.6f(hand %.6f) "
+                "assign pass1=%d done=%d\n",
+                rb.d_w, rc.d_np, D_t, 15.0 * s_gt_hand,
+                rb.assigns_pass1, rb.assigns_done);
+    // VERDICT：批臂 FLAT 且私有臂 NOT ⇒ 「批级共享分母消灭批内相对剥夺」在真实两遍下成立
+    std::printf("VERDICT_BATCH_REAL api=two_pass scope=batch per_anchor_mixed=%s "
+                "private=%s culprit_confirmed=%s r_box=%.6f r_cls=%.6f r_neg=%.6f\n",
+                (std::fabs(r_box_flat - 1.0) <= kBatchFlatTol &&
+                 std::fabs(r_cls_flat - 1.0) <= kBatchFlatTol) ? "FLAT" : "NOT",
+                "7.0±tol", (std::fabs(r_box_flat - 1.0) <= kBatchFlatTol) ? "yes" : "no",
+                r_box_flat, r_cls_flat, r_neg_flat);
+    DEBUG_EXPECT_TRUE(std::fabs(r_box_flat - 1.0) <= kBatchFlatTol &&
+                      std::fabs(r_cls_flat - 1.0) <= kBatchFlatTol &&
+                      std::fabs(r_neg_flat - 1.0) <= kBatchFlatTol);
 }
 
 // ==============================================================================

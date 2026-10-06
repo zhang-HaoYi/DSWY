@@ -21,8 +21,8 @@
 //
 // ── 机制（生产侧观测键，默认关）──
 //   yolov8_loss 新增 cls_monitor_interval（白名单键，默认 0=零日志零行为变化；
-//   ⚠ 口径更新 2026-10-05：白名单现为 18 键——其后又增 falloff_skip_starved_gt /
-//   pos_cls_denom / neg_cls_denom；cls 缺省分母亦由 ÷na 改为 ÷max(num_pos,1)
+//   ⚠ 口径更新 2026-10-05：白名单现为 19 键——其后又增 falloff_skip_starved_gt /
+//   pos_cls_denom / neg_cls_denom / denom_scope（批级分母轮 +1）；cls 缺省分母亦由 ÷na 改为 ÷max(num_pos,1)
 //   （91a1dcb7/954c691f）——本探针三臂消融结论属当时语境，跨期对拍注意）；
 //   开启后每 N 次**训练态** loss 计算（compute 路径，eval 不计）打一条
 //   [YOLO-CLS] MONITOR（_log 级）：健康正锚(iou≥0.4)/低质正锚(iou<0.4) 两组

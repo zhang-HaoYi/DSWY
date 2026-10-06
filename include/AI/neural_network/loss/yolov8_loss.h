@@ -37,6 +37,8 @@ public:
     // - R1 解耦键: pos_cls_denom（正锚 cls 固定分母，0=不设=缺省÷num_pos 不随 neg 开关；白名单累积）
     // - neg_cls_denom: 负锚 cls 分母三态（缺省=-1=动态÷max(num_pos,1)，0=回退旧行为÷na，
     //   >0=固定值，显式负值拒收保缺省；白名单累积，与 pos_cls_denom 同款）
+    // - denom_scope: 分母作用域（"sample" 缺省=每样本私有分母位级保旧，"batch"=批级
+    //   共享分母须配两遍协议；非法值拒收保 sample；白名单累积，字符串键先例 block_order）
     mylib::result<void> setup(const std::map<std::string, std::any>& params) override;
 
     // 计算联合损失
@@ -52,7 +54,7 @@ public:
 
     // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
     // 核心六键 + 非分母运行键（assigner_type/cls_loss_on_negatives/block_order）
-    // + setup 白名单 assigner_keys 18 键（成员键写当前生效值、map 键有才写）
+    // + setup 白名单 assigner_keys 19 键（成员键写当前生效值、map 键有才写）
     mylib::result<std::string> serialize_config() const override;
 
     // ─── 只读观测（测试/诊断用，不提供写入口）───
@@ -93,8 +95,38 @@ public:
     // 只读模式下 compute 的分配经**浅拷贝分配器**执行：分配结果照常返回，
     // 但成员分配器状态（ema_/last_neg_max_/q_ema_/q_align_）与分配缓存、
     // 样本身份判据一律不动 —— 验证/测试集不推进训练状态机。
+    // eval 恒 sample 口径（denom_scope 不影响评估）：evaluate_loss 逐样本无批上下文，
+    // 且 !eval_mode_ 是批分母消费门之一 —— train/val 分母口径差异已知、有意保留
+    //（探针 val_loss 窗口基线因此不断）。
     void set_eval_mode(bool on) { eval_mode_ = on; }
     bool eval_mode() const { return eval_mode_; }
+
+    // ─── 批级分母两遍协议（denom_scope="batch" 专用；非虚，先例 set_eval_mode）───
+    // 【置顶硬约束（原文）】任何「只读预跑收集 Σ」方案都是错的——CQGLW 状态
+    //（ema/last_neg_max_/q_ema）随 assign 顺序推进，浅拷贝预跑会让全批样本面对批前
+    // 状态 ⇒ 魔改分配器语义被破坏。唯一合法路径 = 两遍真实 assign：pass1 compute
+    // 收集 Σ + pass2 gradient 消费多槽缓存。
+    // 时序（DAGTrainer detect 分支、denom_scope=="batch" 时调用）：
+    //   begin_batch_denoms()（批前清零累积器与多槽）
+    //   → pass1 逐样本 compute（真实 assign 恰 1 次/样本：写多槽 + 自动累加 Σ）
+    //   → set_batch_denom_ready()（Σ 集齐，开消费门）
+    //   → pass2 逐样本 gradient（按样本键一次性消费槽 + 消费批分母，不再 assign）。
+    // 样本序两遍严格一致；「每样本每步恰好 1 次 assign」节拍由 assign_invoke_count /
+    // R2a 探针监控。sample 口径（缺省）不进本协议，行为位级不变。
+    // 批口径 =「同一分母量跨批求和」：box/dfl ÷ Σwsum_i；cls_pos 缺省 ÷ Σmax(num_pos_i,1)；
+    //   cls_neg 缺省(动态) ÷ Σmax(num_pos_i,1)；既有非动态选项语义不变——neg_cls_denom=0
+    //   （÷na，na 全批恒同已无剥夺）、>0 固定值、pos_cls_denom>0 固定值（scope=batch 只
+    //   替换「动态的每样本分母」）。官方 target_scores_sum 口径（Σ soft×w）已由阶段③
+    //   D_t 臂验证同样平坦，作为后续校准选项——此处注释备案、不实现。
+    void begin_batch_denoms();
+    void set_batch_denom_ready();
+    // ─── 只读观测（测试/诊断用，不提供写入口）───
+    // 当前分母口径（"sample" 缺省 | "batch"；setup 白名单键，非法值拒收保 sample）
+    const std::string& denom_scope() const { return denom_scope_; }
+    // 批累积器现值（pass1 之后可读；D 值对拍用：batch_wsum_sum=Σwsum、
+    // batch_num_pos_sum=Σmax(num_pos_i,1)；sample 口径下恒 0）
+    float batch_wsum_sum() const { return batch_wsum_sum_; }
+    float batch_num_pos_sum() const { return batch_num_pos_sum_; }
 
     // ─── 只读观测（探针生效证据用，不提供写入口）───
     // cls 监控节流读回（cls_monitor_interval，0=关闭默认；白名单键累积语义）
@@ -178,6 +210,10 @@ private:
     int reg_max_ = 16;
     // 配置驱动：raw 输出块顺序（与 detect_head 的 block_order 同读，单一事实源）
     std::string block_order_ = "cls_first";     // "reg_first"|"cls_first"：raw 块顺序
+    // ─── denom_scope（setup 白名单键，字符串，读回先例 block_order；累积语义）───
+    // "sample"（缺省，位级=现行为：每样本私有分母）| "batch"（两遍协议，批级共享分母，
+    // 见 public 批级分母两遍协议注释）。非法值拒收保 sample。
+    std::string denom_scope_ = "sample";
     mutable std::vector<std::pair<int,int>> scale_sizes_;  // {(H,W)} per scale（mutable 允许 compute/gradient 自动推断）
 
     // 目标分配器（配置驱动：assigner_type 经 AssignerRegistry 创建，累积成员默认 cqglw_taa）
@@ -244,6 +280,29 @@ private:
     mutable size_t cache_target_size_ = 0;
     mutable bool cache_valid_ = false;
 
+    // ─── 批级分母累积器 + 多槽分配缓存（denom_scope="batch" 专用；生命周期 = 一批）───
+    // 多槽：单槽（上方 R2a cached_assign_）按样本索引扩为本批槽位——pass1 compute 写槽、
+    // pass2 gradient 按样本键（pred/target 指针+尺寸）一次性消费槽 ⇒ 保 R2a 单次分配语义
+    //（槽按键匹配而非纯游标：compute 有空 target 早退不写槽的路径，游标会错位；键匹配
+    // 对「样本序与 pass1 严格一致」的正常流等价且防御乱序）。批尾由 begin_batch_denoms
+    // 清空。sample 口径不写不读（本 vector 恒空 ⇒ 旧单槽路径逐位不变）。
+    struct BatchAssignSlot {
+        const float* pred_data = nullptr;
+        size_t pred_size = 0;
+        const float* target_data = nullptr;
+        size_t target_size = 0;
+        training::AssignerResult res;
+    };
+    mutable std::vector<BatchAssignSlot> batch_slots_;
+    // Σwsum_i（box/dfl 批分母）；Σmax(num_pos_i,1)（cls 动态分母批扩展）。
+    // mutable：compute_loss_impl/with_grad 为 const，pass1 窗口内经 const 路径累加。
+    mutable float batch_wsum_sum_ = 0.0f;
+    mutable float batch_num_pos_sum_ = 0.0f;
+    // 协议状态机：begin_batch_denoms 置 accumulating（compute 才累加/写槽）、
+    // set_batch_denom_ready 关 accumulating 开 ready（gradient 才消费批分母）。
+    bool batch_accumulating_ = false;
+    bool batch_denom_ready_ = false;
+
     // ─── R2b 样本身份判据（target 内容 FNV-1a 指纹）───
     // pred 不能作身份：每步权重更新都改变 pred 内容（同一样本跨步内容必变），
     // 且 nb>1 时 pred_slice 循环外分配、data() 跨样本恒定（指针判据失效）。
@@ -269,6 +328,15 @@ private:
     void store_assign_cache(const float* pred_data, size_t pred_size,
                             const float* target_data, size_t target_size,
                             const training::AssignerResult& res) const;
+    // 多槽消费（denom_scope="batch" 的 pass2）：键命中 → 拷出并移除该槽（一次性，
+    // 不推进分配器状态机），返回是否命中；未命中 → 调用方回退旧单槽路径/独立 assign
+    bool take_batch_assign_slot(const float* pred_data, size_t pred_size,
+                                const float* target_data, size_t target_size,
+                                training::AssignerResult& out) const;
+    // 批分母消费门：scope=batch 且 Σ 已集齐且非 eval（eval 恒 sample，见 set_eval_mode）
+    bool batch_denom_active() const {
+        return denom_scope_ == "batch" && batch_denom_ready_ && !eval_mode_;
+    }
     // 只读评估的分配（浅拷贝 cqglw / 无状态分配器直调），结果写入 res
     void assign_readonly(const std::vector<std::pair<float, float>>& anchor_centers,
                          const std::vector<std::array<float, 4>>& pred_boxes,

@@ -1106,6 +1106,9 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_TRUE(json.find("\"num_classes\"") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"reg_max\"") != std::string::npos);
     // 随②回环语义变更：非分母运行键 + 白名单成员键全部序列化（原 npos 反向钉子翻红）
+    // 白名单 19 键（原 18 + denom_scope，2026-10-05 批级分母轮 +1：仅计数口径更新，
+    // 数值金标不动）：成员键四键 = cls_monitor_interval/pos_cls_denom/neg_cls_denom/
+    // denom_scope，均写当前生效值
     DEBUG_EXPECT_TRUE(json.find("\"cls_loss_on_negatives\":true") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"block_order\":\"cls_first\"") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"assigner_type\":\"task_aligned\"") != std::string::npos);
@@ -1113,6 +1116,8 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_TRUE(json.find("\"pos_cls_denom\":0") != std::string::npos);
     // neg 缺省态原值 -1 照写，回环 setup 后行为等价（读回处 v<0 → 保 -1）
     DEBUG_EXPECT_TRUE(json.find("\"neg_cls_denom\":-1") != std::string::npos);
+    // 第 19 键：denom_scope 缺省态 "sample" 照写（非法值拒收保 sample 的缺省语义）
+    DEBUG_EXPECT_TRUE(json.find("\"denom_scope\":\"sample\"") != std::string::npos);
     std::cout << "[B4] json=" << json << std::endl;
 
     // ── 回环验证（随②回环语义变更）：serialize → parse → 重新 setup → serialize ──
@@ -1121,6 +1126,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_TRUE(round_params.count("neg_cls_denom") == 1);
     DEBUG_EXPECT_TRUE(round_params.count("pos_cls_denom") == 1);
     DEBUG_EXPECT_TRUE(round_params.count("assigner_type") == 1);
+    DEBUG_EXPECT_TRUE(round_params.count("denom_scope") == 1);
     Yolov8Loss loss2;
     DEBUG_EXPECT_TRUE(loss2.setup(round_params).ok());
     auto ser2 = loss2.serialize_config();
@@ -1132,6 +1138,8 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_EQ(loss2.cls_monitor_interval(), loss.cls_monitor_interval());
     DEBUG_EXPECT_EQ(loss2.cls_loss_on_negatives(), loss.cls_loss_on_negatives());
     DEBUG_EXPECT_TRUE(loss2.assigner_type() == loss.assigner_type());
+    DEBUG_EXPECT_TRUE(loss2.denom_scope() == loss.denom_scope());
+    DEBUG_EXPECT_TRUE(loss2.denom_scope() == "sample");
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

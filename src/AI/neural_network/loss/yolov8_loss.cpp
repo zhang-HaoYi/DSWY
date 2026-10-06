@@ -122,7 +122,8 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
                                    "monitor_interval",
                                    "cls_monitor_interval",
                                    "pos_cls_denom",
-                                   "neg_cls_denom"};   // 18 键：末三键为 loss 侧键（accumulate 供下方读回；分配器 configure 忽略未知键）
+                                   "neg_cls_denom",
+                                   "denom_scope"};   // 19 键：末四键为 loss 侧键（accumulate 供下方读回；分配器 configure 忽略未知键）
     for (const char* kv : assigner_keys) {
         auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
         if (aw != params.end()) setup_assigner_params_[kv] = aw->second;   // 累积：新值覆盖旧值
@@ -183,6 +184,21 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
             neg_cls_denom_ = (v < 0.0f) ? -1.0f : v;
         }
     }
+    // 分母作用域（denom_scope，从白名单累积结果读回：与 pos_cls_denom 同款累积语义，
+    // 缺键保留旧值）。字符串键读回先例 block_order：
+    //   "sample"（缺省）= 每样本私有分母，位级=现行为；
+    //   "batch"         = 批级共享分母，须配合 public 批级分母两遍协议（Trainer 调用）；
+    //   其他值          = 非法拒收保 sample（回缺省语义）。
+    {
+        auto ds = setup_assigner_params_.find("denom_scope");
+        if (ds != setup_assigner_params_.end()) {
+            std::string v = denom_scope_;
+            try {
+                if (auto p = std::any_cast<std::string>(&ds->second)) v = *p;
+            } catch (...) {}
+            denom_scope_ = (v == "batch") ? "batch" : "sample";   // 非法值拒收保 sample
+        }
+    }
     if (registry::AssignerRegistry::has_assigner(assigner_type)) {
         auto created = registry::AssignerRegistry::create(assigner_type);
         if (created.ok()) {
@@ -204,8 +220,14 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
               assigner_type, assigner_ ? assigner_->type() : std::string("<空>"));
     }
 
-    // 分配器/配置可能已更换：旧分配结果缓存一律失效（防陈旧结果跨配置复用）
+    // 分配器/配置可能已更换：旧分配结果缓存一律失效（防陈旧结果跨配置复用）；
+    // 批协议状态同理整体复位（槽位里的 res 是旧分配器产物、Σ 是旧分母量）
     cache_valid_ = false;
+    batch_slots_.clear();
+    batch_wsum_sum_ = 0.0f;
+    batch_num_pos_sum_ = 0.0f;
+    batch_accumulating_ = false;
+    batch_denom_ready_ = false;
 
     return mylib::result<void>::success();
 }
@@ -529,6 +551,44 @@ void Yolov8Loss::store_assign_cache(const float* pred_data, size_t pred_size,
     cache_valid_ = true;
 }
 
+// ==============================================================================
+// 批级分母两遍协议（denom_scope="batch"；API 形态与调用时序见 yolov8_loss.h 注释）
+// ==============================================================================
+
+void Yolov8Loss::begin_batch_denoms() {
+    // 批前清零：多槽（上批残余/批尾未消费槽）+ 两个 Σ 累积器；开 pass1 窗口、关消费门。
+    // sample 口径（缺省）下 Trainer 不调本函数 ⇒ 这里的一切状态永不被触碰。
+    batch_slots_.clear();
+    batch_wsum_sum_ = 0.0f;
+    batch_num_pos_sum_ = 0.0f;
+    batch_accumulating_ = true;
+    batch_denom_ready_ = false;
+}
+
+void Yolov8Loss::set_batch_denom_ready() {
+    // pass1 结束：Σ 集齐 ⇒ 关累加窗口、开消费门；此后 pass2 gradient 经
+    // batch_denom_active() 消费批分母并按样本键消费槽位。
+    batch_accumulating_ = false;
+    batch_denom_ready_ = true;
+}
+
+bool Yolov8Loss::take_batch_assign_slot(const float* pred_data, size_t pred_size,
+                                        const float* target_data, size_t target_size,
+                                        training::AssignerResult& out) const {
+    // 键匹配（pred/target 指针+尺寸，与单槽同款判据）：命中 → 拷出 + 移除该槽
+    //（一次性消费，与 R2a 单槽语义一致）→ 调用方不再 assign ⇒ 状态机节拍 =
+    // 「每样本每步恰好 1 次 assign」全部发生在 pass1 compute。
+    for (auto it = batch_slots_.begin(); it != batch_slots_.end(); ++it) {
+        if (it->pred_data == pred_data && it->pred_size == pred_size &&
+            it->target_data == target_data && it->target_size == target_size) {
+            out = it->res;
+            batch_slots_.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
 void Yolov8Loss::assign_readonly(
     const std::vector<std::pair<float, float>>& anchor_centers,
     const std::vector<std::array<float, 4>>& pred_boxes,
@@ -712,6 +772,12 @@ float Yolov8Loss::compute_loss_impl(
             }
             // R2a：compute 侧写缓存，供紧随其后的 gradient 复用（单次分配）
             store_assign_cache(pred_data, pred_size, target_data, target_size, res);
+            // 批协议 pass1：同一 res 另写多槽（键同单槽）；pass2 gradient 键匹配一次性
+            // 消费。sample 口径（accumulating 恒 false）不写 ⇒ 旧单槽路径逐位不变。
+            if (batch_accumulating_ && !eval_mode_) {
+                batch_slots_.push_back(BatchAssignSlot{pred_data, pred_size,
+                                                       target_data, target_size, res});
+            }
         }
     } else {
         // [可观测 A] 分配器为空且 GT 非空：样本静默降级为全负（原先无告警）
@@ -756,6 +822,16 @@ float Yolov8Loss::compute_loss_impl(
     last_num_pos_ = num_pos;
     last_num_neg_high_ = 0;
     last_neg_max_p_ = 0.0f;
+
+    // ── 批分母累加（denom_scope="batch" 的 pass1 窗口；sample 口径与 eval 恒不进）───
+    // 选 compute 内自动累加而非 Trainer 每样本显式 add_batch_denoms()：wsum/num_pos
+    // 局部量本就在此处算出，外部再收需要新增输出 API 或重复整段解析逻辑——侵入更小
+    //（协议时序仍由 Trainer 的 begin/set_ready 控制，本处只在窗口内记账）。
+    // 累加本样本已钳底的 wsum 与 max(num_pos,1)，与消费端口径严格对偶。
+    if (batch_accumulating_ && !eval_mode_) {
+        batch_wsum_sum_ += wsum;
+        batch_num_pos_sum_ += static_cast<float>(std::max(num_pos, 1));
+    }
 
     // ── [YOLO-CLS] 逐锚 cls 统计监控门控（cls_monitor_interval>0 才计数；0=完全关闭零成本）──
     // 仅训练态计数：eval（set_eval_mode）走只读分配不推进，与分配器 monitor_interval
@@ -913,29 +989,46 @@ float Yolov8Loss::compute_loss_impl(
         }
     }
 
-    float bl = (num_pos>0)?box_loss/wsum:0.0f;
+    // ── 分母口径分叉（报告侧；与解析梯度同口径 R6 约定，两处不得分叉）───
+    // sample（缺省）：每样本私有分母 wsum / max(num_pos,1)，位级=现行为；
+    // batch：批级共享分母 Σwsum_i / Σmax(num_pos_i,1)（batch_denom_active() 门 =
+    // scope=batch && Σ 已集齐 && 非 eval；pass1 窗口内 ready=false ⇒ 本函数作为
+    // pass1 主路时仍走 sample 报告——Σ 未集齐无批值可报，loss 标量取 pass1 返回值
+    // 即此样本口径；pass2 gradient 内部重算的报告才切批口径）。
+    const bool batch_den = batch_denom_active();
+    // 消费点①（box 报告）：sample ÷wsum | batch ÷Σwsum_i（Σ 未集齐的退化态钳到 1e-6，
+    // 与每样本 wsum 钳底同款）
+    const float wsum_den = batch_den ? std::max(batch_wsum_sum_, 1e-6f) : wsum;
+    // 消费点②（cls 动态分母的批扩展）：sample ÷max(num_pos,1) | batch ÷Σmax(num_pos_i,1)
+    //（钳到 1 与每样本 max(num_pos,1) 同款；neg_cls_denom=0(÷na)/pos_cls_denom>0/
+    // neg_cls_denom>0 等非动态选项不走本值，语义不变）
+    const float num_pos_den = batch_den ? std::max(batch_num_pos_sum_, 1.0f)
+                                        : static_cast<float>(std::max(num_pos, 1));
+    float bl = (num_pos>0)?box_loss/wsum_den:0.0f;
     // cls_loss 归一化：负样本参与时除以全 anchor 数 na（实测单图 200 轮可让正样本收敛到完美框、
     // 冗余 anchor 分数降低到仅余少数高置信残框）；不参与时除以最终正样本数（非循环内流式计数）。
     // 曾试改÷tss：单图 tss≈1 时 cls 梯度放大约 8400× → 验证零框，已回退。
     const float cls_denom_m = static_cast<float>(cls_loss_on_negatives_ ? na
                                                                        : std::max(num_pos, 1));
     // ── 负锚分母三态解析（neg_cls_denom；报告值消费点，与解析梯度同口径 R6 约定）──
-    //   <0 未设置 → 动态 max(num_pos,1)（与 pos 同款对称）；
-    //   0         → 回退旧行为 ÷cls_denom_m（neg 开时 =na，即修复前负锚分母）；
-    //   >0        → 固定分母。
+    //   <0 未设置 → 动态：sample=max(num_pos,1) | batch=Σmax(num_pos_i,1)（消费点②）；
+    //   0         → 回退旧行为 ÷cls_denom_m（neg 开时 =na；na 全批恒同已无剥夺，batch 不替换）；
+    //   >0        → 固定分母（batch 不替换）。
     // 仅负锚 cls 消费（正锚/box/DFL/neg 开关语义均不动）。
     const float neg_cls_denom_m = (neg_cls_denom_ < 0.0f)
-                                      ? static_cast<float>(std::max(num_pos, 1))
+                                      ? num_pos_den
                                       : (neg_cls_denom_ == 0.0f ? cls_denom_m
                                                                 : neg_cls_denom_);
     // R1 拆分：pos_cls_denom 显式设置时正值 = pos÷固定分母 + neg÷neg_cls_denom_m（与解析
-    // 梯度同口径）；缺省 0 时 = pos÷max(num_pos,1) + neg÷neg_cls_denom_m（2026-10-04 用户
-    // 决策：缺省正锚分母固定 num_pos 不再跟随 neg 开关；负锚分母由 neg_cls_denom 三态控制：
-    // 缺省动态 max(num_pos,1)、0 回退旧行为 ÷na、>0 固定）。
+    // 梯度同口径）；缺省 0 时 = pos÷num_pos_den（消费点②：sample=max(num_pos,1)、
+    // batch=Σmax(num_pos_i,1)）+ neg÷neg_cls_denom_m（2026-10-04 用户决策：缺省正锚
+    // 分母固定 num_pos 不再跟随 neg 开关；负锚分母由 neg_cls_denom 三态控制：缺省动态、
+    // 0 回退旧行为 ÷na、>0 固定）。
     float cl = (pos_cls_denom_ > 0.0f)
                    ? (pos_cls_loss / pos_cls_denom_ + neg_cls_loss / neg_cls_denom_m)
-                   : (pos_cls_loss / std::max(num_pos, 1) + neg_cls_loss / neg_cls_denom_m);
-    float dl = (num_pos>0)?dfl_loss/wsum:0.0f;
+                   : (pos_cls_loss / num_pos_den + neg_cls_loss / neg_cls_denom_m);
+    // 消费点③（dfl 报告）：sample ÷wsum | batch ÷Σwsum_i
+    float dl = (num_pos>0)?dfl_loss/wsum_den:0.0f;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
 
     // ── [YOLO-CLS] MONITOR 输出（cls_mon_print 那次打一条；默认 interval=0 恒不打）──
@@ -1098,6 +1191,12 @@ float Yolov8Loss::compute_loss_impl_with_grad(
         // 换样本 / 换张量）→ 照常 assign（身份判据在前）。
         if (eval_mode_) {
             assign_readonly(anchor_centers, pred_boxes, cls_scores, gt_targets, res);
+        } else if (denom_scope_ == "batch" && !batch_slots_.empty() &&
+                   take_batch_assign_slot(pred_data, pred_size, target_data,
+                                          target_size, res)) {
+            // 批协议 pass2：多槽键命中 ⇒ 复用 pass1 compute 的分配结果，不推进状态机
+            //（R2a 单次分配语义经多槽保活；sample 口径 batch_slots_ 恒空，不进本分支
+            // ⇒ 旧单槽路径逐位不变）。
         } else if (match_assign_cache(pred_data, pred_size, target_data, target_size)) {
             res = cached_assign_;
             cache_valid_ = false;   // 一次性消费
@@ -1157,21 +1256,30 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     wsum = std::max(wsum, 1e-6f);
     const float cls_denom =
         static_cast<float>(cls_loss_on_negatives_ ? na : std::max(num_pos, 1));
+    // ── 分母口径分叉（梯度侧；batch_denom_active() = scope=batch && Σ 已集齐 && 非 eval）───
+    // sample（缺省）= 每样本私有分母，位级=现行为；batch = 批级共享分母（pass2 消费）。
+    const bool batch_den = batch_denom_active();
+    // 消费点④（box/dfl 梯度归一）：sample ÷wsum | batch ÷Σwsum_i（退化态钳 1e-6 同款）
+    const float wsum_den = batch_den ? std::max(batch_wsum_sum_, 1e-6f) : wsum;
+    // 消费点⑤（cls 动态分母的批扩展）：sample ÷max(num_pos,1) | batch ÷Σmax(num_pos_i,1)
+    //（钳 1 同款；neg_cls_denom=0(÷na)/pos>0/neg>0 等非动态选项不走本值，语义不变）
+    const float num_pos_den = batch_den ? std::max(batch_num_pos_sum_, 1.0f)
+                                        : static_cast<float>(std::max(num_pos, 1));
     // ── R1 双变量解耦：正锚 cls 梯度独立分母 ──
     // pos_cls_denom>0（白名单键显式设置）时正锚 d_cls 用固定分母；缺省 0 时取值 =
-    // max(num_pos,1)（2026-10-04 用户决策：缺省不再跟随 cls_loss_on_negatives——neg 关
-    // 时与旧值同（cls_denom 本就=max(num_pos,1)）位级不变；neg 开时正锚从 ÷na 改为
-    // ÷num_pos，此即本次决策目标）。负锚分母由 neg_cls_denom 三态独立控制（见下），
+    // num_pos_den（消费点⑤：sample=max(num_pos,1)（2026-10-04 用户决策，缺省不再跟随
+    // cls_loss_on_negatives——neg 开时正锚从 ÷na 改为 ÷num_pos，此即决策目标）、
+    // batch=Σmax(num_pos_i,1)）。负锚分母由 neg_cls_denom 三态独立控制（见下），
     // neg 项开关语义、pos_cls_denom=0 回退路径均不动。
-    const float pos_cls_denom = (pos_cls_denom_ > 0.0f) ? pos_cls_denom_
-                                : static_cast<float>(std::max(num_pos, 1));
+    const float pos_cls_denom = (pos_cls_denom_ > 0.0f) ? pos_cls_denom_ : num_pos_den;
     // ── 负锚 cls 梯度独立分母（neg_cls_denom 三态；负锚 d_cls 与 loss 报告 neg 分项
     //    均消费本值 —— R6 值/梯度同步约定，两处不得分叉）──
-    //   <0 未设置 → 动态 max(num_pos,1)（与 pos 同款对称；单 GT topk=13 恰读 13）；
-    //   0         → 回退旧行为 ÷cls_denom（neg 开时 =na，即修复前负锚分母，经它回退）；
-    //   >0        → 固定分母（如 13）。
+    //   <0 未设置 → 动态 num_pos_den（消费点⑤：sample=max(num_pos,1)、
+    //     batch=Σmax(num_pos_i,1)）；
+    //   0         → 回退旧行为 ÷cls_denom（neg 开时 =na；na 全批恒同已无剥夺，batch 不替换）；
+    //   >0        → 固定分母（如 13；batch 不替换）。
     const float neg_cls_denom = (neg_cls_denom_ < 0.0f)
-                                    ? static_cast<float>(std::max(num_pos, 1))
+                                    ? num_pos_den
                                     : (neg_cls_denom_ == 0.0f ? cls_denom
                                                               : neg_cls_denom_);
 
@@ -1239,7 +1347,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 for (int j = 0; j < reg_max_; ++j) {
                     size_t idx = a.reg_off + static_cast<size_t>(coord*reg_max_+j)*H_W;
                     if (idx < pred_size)
-                        grad_out[idx] += box_weight_ * d_reg[j] / wsum;
+                        // 消费点④：box 链梯度归一 —— sample ÷wsum | batch ÷Σwsum_i
+                        grad_out[idx] += box_weight_ * d_reg[j] / wsum_den;
                 }
             }
 
@@ -1280,7 +1389,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 for (int j = 0; j < reg_max_; ++j) {
                     size_t idx = a.reg_off + static_cast<size_t>(coord * reg_max_ + j) * H_W;
                     if (idx < pred_size)
-                        grad_out[idx] += w * dfl_weight_ * d_reg2[j] / wsum;
+                        // 消费点⑥：dfl 链梯度归一 —— sample ÷wsum | batch ÷Σwsum_i
+                        grad_out[idx] += w * dfl_weight_ * d_reg2[j] / wsum_den;
                 }
             }
         } else {
@@ -1308,15 +1418,18 @@ float Yolov8Loss::compute_loss_impl_with_grad(
         }
     }
 
-    float bl = (num_pos>0)?box_loss/wsum:0;
+    // 消费点⑦（box 报告，梯度侧）：sample ÷wsum | batch ÷Σwsum_i（与上方梯度同口径 R6）
+    float bl = (num_pos>0)?box_loss/wsum_den:0;
     // R1 拆分（与 compute_loss_impl 同款口径）：pos_cls_denom 显式设置时正值分项归一化，
-    // 缺省 0 时 pos÷max(num_pos,1)+neg÷neg_cls_denom（2026-10-04 用户决策：缺省正锚分母
+    // 缺省 0 时 pos÷num_pos_den（消费点⑤：sample=max(num_pos,1)、
+    // batch=Σmax(num_pos_i,1)）+neg÷neg_cls_denom（2026-10-04 用户决策：缺省正锚分母
     // 固定 num_pos，不再跟随 neg 开关；负锚分母由 neg_cls_denom 三态控制——与上方负锚
     // d_cls 同一值，R6 值/梯度同步约定）
     float cl = (pos_cls_denom_ > 0.0f)
                    ? (pos_cls_loss / pos_cls_denom_ + neg_cls_loss / neg_cls_denom)
-                   : (pos_cls_loss / std::max(num_pos, 1) + neg_cls_loss / neg_cls_denom);
-    float dl = (num_pos>0)?dfl_loss/wsum:0;
+                   : (pos_cls_loss / num_pos_den + neg_cls_loss / neg_cls_denom);
+    // 消费点⑧（dfl 报告，梯度侧）：sample ÷wsum | batch ÷Σwsum_i
+    float dl = (num_pos>0)?dfl_loss/wsum_den:0;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
     return box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
 }
@@ -1412,7 +1525,7 @@ std::string Yolov8Loss::format_loss() const {
 }
 
 // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
-// 除核心六键外，补齐 setup 白名单运行键（assigner_keys 18 键）与非分母运行键
+// 除核心六键外，补齐 setup 白名单运行键（assigner_keys 19 键）与非分母运行键
 //（assigner_type/cls_loss_on_negatives/block_order），避免恢复后静默回缺省。
 // 已有六键的写法/顺序不动，新键追加在其后（修复②）。
 mylib::result<std::string> Yolov8Loss::serialize_config() const {
@@ -1426,12 +1539,13 @@ mylib::result<std::string> Yolov8Loss::serialize_config() const {
         << R"(,"cls_loss_on_negatives":)" << (cls_loss_on_negatives_ ? "true" : "false")
         << R"(,"block_order":")" << block_order_ << R"(")"
         << R"(,"assigner_type":")" << setup_assigner_type_ << R"(")"
-        // ── 白名单 18 键中已解析到成员的三键：序列化成员当前生效值 ──
-        //（缺省态原值照写：neg=-1/pos=0/monitor=0 回环 setup 后行为等价）
+        // ── 白名单 19 键中已解析到成员的四键：序列化成员当前生效值 ──
+        //（缺省态原值照写：neg=-1/pos=0/monitor=0/scope=sample 回环 setup 后行为等价）
         << R"(,"cls_monitor_interval":)" << cls_monitor_interval_
         << R"(,"pos_cls_denom":)" << pos_cls_denom_
-        << R"(,"neg_cls_denom":)" << neg_cls_denom_;
-    // ── 白名单 18 键中无对应成员、仅存于累积 map 的 15 键：有才写，缺失不写 ──
+        << R"(,"neg_cls_denom":)" << neg_cls_denom_
+        << R"(,"denom_scope":")" << denom_scope_ << R"(")";
+    // ── 白名单 19 键中无对应成员、仅存于累积 map 的 15 键：有才写，缺失不写 ──
     //（顺序与 setup 内 assigner_keys 数组一致，键名不臆造）
     static const char* k_map_only_keys[] = {
         "topk", "alpha", "beta", "eps",
