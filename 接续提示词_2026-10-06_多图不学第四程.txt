@@ -1,0 +1,73 @@
+# 接续提示词 · My_lib「多图不学」排查（第三程末/第四程，A/B 首轮负结果归因 + 显示口径修正）
+# 生成时间：2026-10-06 · HEAD=4d422769 · 工作区干净
+
+══════════════════════════════════════════════════════════════════
+一、项目与环境
+══════════════════════════════════════════════════════════════════
+- 项目根：E:\文档\work_space\C++\My_lib（C++20/MSVC 14.44，CMake，build 已配置）
+- 编译：cmake --build build --target <目标> --config Release；测试 exe：build/tests/Release/neural_network/<目标>.exe
+- git：HEAD 4d422769，工作区干净。前两程共 11 提交：dd2c6699/17212c0e/2a29d7c0/1985dad1（batch4+DX12 BN 定案测试）→ 6e4f5982（定责探针）→ bd351eca+ea2d6a8d（分配器剂量测试+修复轮）→ 6f23c9af+600f050c（loss 剂量测试+阶段③）→ f578f8bd（阶段① denom_scope src）→ 4d422769（收尾文档：CHANGELOG/README/CONTEXT/开发手册 10 章）
+- 数据集：build/bin/Release/yolov8_demo/res/datasets/apple-forked-on-8-25-2026coco（annotations/instances.json + 741 图；【图片违规】禁止打开任何数据集图像与拼图 PNG，只解析数值日志）；split=图内 split 字段；dataset idx ≡ images 数组 0-based 下标（idx 归侧离线可复算）；741=511/75/155（train/val/test），框 1196/383/767
+- 训练入口 build/bin/Release/yolov8_demo/yolov8_train.exe（demo 默认 DX12）
+- 官方源码获取：jsDelivr 镜像 https://cdn.jsdelivr.net/gh/ultralytics/ultralytics@main/<path> 可用；raw.githubusercontent 与 github.com 直连 Transport error；开放网页搜索必须走 websearch skill（IAB）
+
+══════════════════════════════════════════════════════════════════
+二、已定案结论（勿重查）
+══════════════════════════════════════════════════════════════════
+1. 定责矩阵（test_yolov8_train_attrib_probe DX12 batch16 100ep 全量跑，40 观测，6e4f5982）：IoU 按每图 GT 数分层 nGT=1→0.764（17/19≥0.5）/ nGT=2-4→0.222 / nGT≥5→0.048 全灭；框数有独立杀伤（nGT=2 大框 412-452px 也只 0.30-0.44），小目标为混杂放大器（9+框中位 81px vs 单框 482px）
+2. batch 无罪（batch16 单框照样 0.76+；原「单图过拟合 vs 多图不学」前提=batch 与单框图混杂）；分配器无罪（test_assigner_multigt_dose 15 例：两臂 M_gt 剂量恒 11.05 全平、30 轮轨迹无旋转饥饿、S1/S2/C/S3 修复轮+四突变复审全红）
+3. loss 归一「批内相对剥夺」机制客观存在且已量化（test_yolov8_loss_multigt_dose 11 例金标①~⑰）：每样本私有分母 → 同批 nGT=5 每锚弱 5×、cls_neg 图级∝1/nGT；官方 v8DetectionLoss 为批级共享分母 target_scores_sum（cls 全锚 BCE/box/DFL 一个分母全批共用）
+4. 阶段①已合入（f578f8bd）：白名单 19 键 denom_scope=sample|batch，缺省 sample 位级保旧（FNV 0x7eef06dda455951e+hex 基线铁证，四套亲跑 11+37+4+34 绿）；batch=两遍协议（pass1 compute 真实 assign 写多槽收 Σ → pass2 gradient 消费槽）；eval 恒 sample；dose 批臂 flat=1.00000000
+5. 硬约束红线（ADR 已登记，违者毁魔改语义）：任何只读预跑收集 Σ 都错——CQGLW 状态（ema/last_neg_max_/q_ema）随 assign 顺序推进；唯一合法=两遍真实 assign；每样本每步恰 1 次 assign（assign_invoke_count 差分断言）
+6. 【信息修正 2026-10-06，用户确认】批次日志 loss 元组 (box=.. cls=.. dfl=.. pos=.. negHi=.. negMax=..) **整个元组均为最后一个样本的值**（last_* 成员逐样本覆盖——原口径只记「pos 是末样本」不全，yolov8_loss.cpp:741 注释仅提 pos 属口径不全）；pos=13×nGT 是 topk_=13 规格（非多 GT 争抢）
+7. 批内 IO 警告（|WAR| 批内IO可见化）= 验证路径 forward_impl_（dag_trainer.cpp:1868）缺 Prologue 的确定性签名，与 batch 无关、非区分信号、不碰训练梯度；print.cpp:805 在 log_enable=false 时 _war/_err/_inf 只上控制台不落盘
+8. 官方 TAL 实况（tal.py 在线核实）：class 默认 topk=13 但 loss 构造传 tal_topk=10；soft=per-GT 归一 align×max_overlap 一次成型；冲突锚归最高 IoU 的 GT；align 用 CIoU clamp≥0（α0.5 β6）；候选池小框边长下限 stride_val=16；新 topk2 二次筛
+9. 数据侧干净（2346 框逐框对拍 0 错）；CIoU 四处 reg 梯度修复（488b745b）在训练二进制生效；DX12 BN 跨样本依赖定案正常（1985dad1）
+
+══════════════════════════════════════════════════════════════════
+三、A/B 实训首轮结果（2026-10-06，用户执行，【关键负结果】）
+══════════════════════════════════════════════════════════════════
+- 用户只跑了 20 轮（非原计划 30）：denom_scope=batch 臂
+- 结果：单框侧变化显著（已知单框基线堪称完美；「很大效果」的具体形态待量化——提升还是过拟合加速需对照历史 sample 臂同 epoch）
+- **多框依然覆没** ⇒ 阶段①批级分母在 20ep 未救回多框。历史 sample 臂 e20 多框 IoU≈0.084~0.10、e30 0.05-0.10——若 batch 臂同轨，则**「批内相对剥夺=根因 P1」未被因果坐实，单修复不充分**，定罪降级为「贡献因子候选」
+- 归因口径注意：20ep 是否过早需先排除（历史 100ep 曲线多框 e20→e100 恒 0.05-0.10 无起色；若 batch 臂 e20 也无起色且继续跑仍平，则时长解释不成立）
+
+══════════════════════════════════════════════════════════════════
+四、下一程主战场（按优先序）
+══════════════════════════════════════════════════════════════════
+1. 【裁决已下，待实现】批次日志 loss 元组改为加权平均数
+   - 现状：format_loss() 打印的 box/cls/dfl/pos/negHi/negMax 全部是末样本值（last_* 成员）
+   - 用户裁决：改为加权平均数
+   - 实现要点（实现轮自行细化并过质量门）：weight 口径建议=各分项自身分母量（box/dfl→wsum、cls→其 denom），使显示值与梯度分子/分母口径自洽，即 Σ(L_i×d_i)/Σd_i；T10 阶段①已有的批分母通道可复用；经 Trainer 逐样本累加或 loss 侧批量报告 API
+   - 红线：**仅改显示，零梯度影响**——FNV/hex 基线必须不动；实现轮+质量门+复审照编排走；sample/batch 两口径下显示语义都要定义清楚
+2. A/B 首轮负结果归因（多框仍覆没）
+   - 先补齐数据：batch 臂 e20 的 nGT 分层 IoU 数值（重定向日志解析，方法见五-解析法）与历史 sample 臂 e20 对照
+   - 单框「很大效果」量化：batch 臂 vs sample 臂同 epoch 单框 IoU/conf 对照
+   - 若确认无救：转向候选——①官方 TAL 差异项逐项吸收评估（topk10 / CIoU align / 小框候选下限 stride_val=16 / 冲突 IoU 归属——每项须过安全矩阵：既有回归绿+dose 曲线+apple 短 A/B+状态机探针绿）；②优化动态/多步耦合（T3 GPU batch 维反向、T4 c2f 串扰由降级恢复候选）；③延长 batch 臂到 100ep 排除时长（与历史曲线同轨即排除）
+   - 安全矩阵前提不变：分配器魔改零改动
+3. 空 target 两遍协议中风险补测（compute 早退不入 Σ、assign 落 pass2——定义期望口径）
+4. 存量低优：官方质量口径 Σ(soft×w) 校准选项（阶段③ D_t 臂已验证平坦，默认未实现）
+
+══════════════════════════════════════════════════════════════════
+五、待用户裁决的存量（勿擅改 src/include；加权平均显示除外——已裁决）
+══════════════════════════════════════════════════════════════════
+- forward_impl_ 补 Prologue（验证路径批内 IO，~20 行方案已给）
+- P1 test_bn_op 整体失效（CMake 缺 GLEW 链接不过；补链后 2D 输入 [2,3] 除零 CRASH；dx 金标为 mean 化前旧形式）
+- P2 存量：c2f 串扰零区分力 / conv·detect 无 max|grad| 下限 / conv2d backward dim(0)!=batch_n 自比较恒真
+- 公共陷阱：Tensor(shape,data) size 不匹配静默截断/补零（tensor.h:40-46）；「dim(0)==4 断言红+样本1 diff=0+后续天文数」= batch 张量实际只有 1 样本
+- ÷tss 禁令仍有效（冻结项）；denom_scope 默认是否切 batch、官方质量口径 Σt——均未裁决
+- A/B 20ep 负结果的下一步走向（四-2 各分支）待用户裁决
+
+══════════════════════════════════════════════════════════════════
+六、测试体系与工作流口径（继承，全部有效）
+══════════════════════════════════════════════════════════════════
+- 框架 debug::test；main 必须 ensure_built_in_registered()（或 fixture set_up 惯例）；GLEW/DX12 补链约定（WHOLE_ARCHIVE mylib_rhi_opengl + WIN32 mylib_rhi_dx12）；CMakeLists 行尾 CRLF（插入后 [^\r]$ 零匹配校验）
+- 核心回归清单：loss_multigt_dose 11 / assigner_multigt_dose 15 / loss_targeted 37 / yolov8_loss 34 / batch_grad_scale 4 / batch4_operator 9 / bn_crosssample 1 / cqglw_taa_targeted 49 / ciou_probe 7；10-06 亲跑基线=11+37+4+34 绿
+- VAL-VIS 解析法（本程实证可用）：重定向文件去 ANSI 后正则 \[VAL-VIS\] idx=(\d+).*nGT=(\d+) nPred=(\d+).*meanBestIoU=([\d.]+)；[val] Epoch N 行分段；idx 归侧=instances.json images 数组下标查 split；按 nGT 分桶（1 / 2-4 / ≥5）
+- 尾部间歇 AV（0xC0000005 线程池×日志析构）已知勿当新 bug；VEH 在 test_yolov8_e2e.cpp
+- 子代理编排：1 实现 → 1 质量门 → 缺陷则修复轮 → 复审，顺序不并行；一次只塞 1 个工具块；本环境工具故障多发——子代理常自取消（对策：查 turnCount 后 send 唤醒续尾，勿重做）；子代理 Bash 常被权限拦（对策：编译/运行/git 亲跑放父侧）
+- 裁决制度：测试暴露被测实现问题 → 只上报根因+修复方案不擅改 src（四-1 加权平均显示为已裁决例外）；测试自身缺陷直接修；质量门金标独立手算 ≥8 处；发现与规格/金标冲突 → 停下上报，不改断言凑绿
+- 【图片违规】数据集图像与一切 PNG 拼图输出禁止打开，只解析数值日志
+- 官方对照金标=在线 GitHub 源（jsDelivr）或手算；「仓内纯官方版」「移植自旧分支」均不作金标
+- 用户观察中勿抢跑：denom_scope batch 口径的真实训练动态、单框「很大效果」形态、neg_cls_denom 与 reg 修复的长期影响；CV 线并行活跃，改 CV 文件前先 git log
+- 收尾工序（用户明确下令后）：CHANGELOG/README/CONTEXT + docs/开发手册/ai/neural_network/ 对应章节 + 产出接续提示词；PowerShell 写 UTF-8 用 .NET WriteAllText(UTF8Encoding(false))
