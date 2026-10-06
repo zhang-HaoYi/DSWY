@@ -59,6 +59,22 @@
 //   ⑨ noneg 臂负锚梯度恒 0
 //   ⑩ cls_loss_on_negatives 开关不动正锚梯度（pos_cls_denom 缺省=max(num_pos,1) 不随开关，
 //      2026-10-04 用户决策）—— taa vs noneg 正锚逐元素相等
+//   ⑪ 混批平坦性（核心金标）：同 D 下 nGT=1 与 nGT=7 样本每锚 box/cls_pos 重标梯度相等
+//      —— g'_a=(num_a/d_i)×(d_i/D)=num_a/D，d_i 完全消去；32 相位 ⇒ 同几何锚分子
+//      跨样本逐位全等 ⇒ 比 = 1（容差 1e-5 相对；推导见 batch_arm_renorm_analysis 头注释）
+//   ⑫ 混批负锚压制相等（分子同构）：重构分子 = cls_neg_mean×d_priv 手算 2σ(z0)=1.5
+//      （每锚两通道和、w_neg=1）⇒ ÷共享 D 后各样本 g'_neg 相等
+//   ⑬ D_w 手算 = Σwsum = 13×(1+2+5+7) = 195
+//   ⑭ D_t 手算 = 15×S_gt，S_gt=[4·iouA^6+4·iouD^6+5·iouB^6]/iouA^5 —— 每 GT top13 正锚
+//      IoU 排序多重集：rank1 s8(±4,±4)×4 (iouA)、rank2 s16(±8,±8)×4 (iouD=184²/(2·192²−184²)
+//      =0.849117)、rank3 s8(±4,±12) 八锚受 topk=13 截断只取 5 (iouB=188×180/(2·192²−188×180))；
+//      soft(iou)=iou^6/iouA^5（score^α 因子与 eps≈1e-9 在归一化中相消；金标④ 已验证）
+//   ⑮ 重标前后图级总质量比 = d_i/D 手算（D_w 档 13n/195、D_t 档 13n/D_t；per-GT 分解
+//      独立重标求和 / 图级原总质量对拍）
+//   ⑯ 反向金标（区分力）：私有分母臂（现状）混批不平 —— per-anchor box/cls_pos/cls_neg
+//      比(nGT1/nGT7) = nGT 比 = 91/13 = 7（±5%）
+//   ⑰ 官方共享分母结构：总梯度贡献比 box_total'(nGT7)/box_total'(nGT1) = 手算 7
+//      （图级分子守恒⑧ × d 比 91/13；分子∝正锚数、分母共享 ⇒ 贡献向多 GT 样本倾斜）
 //
 // ─── 硬断言 vs 软判读 ───
 //   单点金标：DEBUG_EXPECT_FLOAT_EQ 容差 1e-5 级；剂量曲线方向（平坦/∝1/nGT）用
@@ -67,6 +83,28 @@
 //
 // 框架：debug::test；夹具与邻测 test_yolov8_loss_targeted 一致（空 set_up，main 里
 // ensure_built_in_registered）。不修改 src/include；不读任何图片文件。
+//
+// ─── 批臂（batch）分析性重标：阶段③（本文件新增用例）→ 阶段①（denom_scope）路径 ───
+// 【置顶硬约束（原文）】任何「只读预跑收集 Σ」方案都是错的——CQGLW 状态（ema/last_neg_max_/q_ema）随 assign 顺序推进，浅拷贝预跑会让全批样本面对批前状态 ⇒ 魔改分配器语义被破坏。唯一合法路径 = 两遍真实 assign（pass1 compute 收集 Σ + pass2 gradient 消费多槽缓存）。本测试**不实现**该机制（多槽缓存是阶段①的 src 改动），只做**分析性概念验证**：用现有单样本实测梯度按批分母公式重标，定量证明「批级共享分母消灭批内相对剥夺」并给出阶段①的验收金标。
+// 裁决背景：官方 ultralytics v8DetectionLoss 对 cls/box/dfl 共用批级共享分母
+//   target_scores_sum（全 batch 正样本软目标 soft×w 之和）；本仓现为每样本私有分母
+//   （box/dfl÷wsum=13nGT、cls_pos÷num_pos=13nGT、cls_neg 缺省÷max(num_pos,1)）
+//   ⇒ 同批 nGT=7 样本每锚梯度被压到 nGT=1 的 1/7（批内相对剥夺；T8 已实测私有分母
+//   曲线 9/9 绿、质量门 6/6 过）。
+// 路径：用户裁决 ③（本任务，纯测试侧分析性概念验证）→ ①（denom_scope 开关 + A 实现，
+//   后续另轮）串行，不选全批化。本测试金标（⑪–⑰）= 阶段① denom_scope=batch 的
+//   验收目标：阶段①落地后以同款混批构造复测，逐条对照。
+// D 候选选型依据（官方 target_scores_sum 等价物论证）：yolov8_loss.h 规格确认正锚
+//   消费口径 t=soft×w（正锚 ÷max(num_pos,1)、负锚 neg_cls_denom 三态）⇒ 每样本正锚
+//   软目标和 soft_sum_i=Σ(soft×w)_i；阶段①两遍真实 assign 的 pass1 逐样本收集求和
+//   即批级 D_t=Σsoft_sum_i，与官方 target_scores_sum（cls/box/dfl 共用同一分母）
+//   逐项等价。D_w=Σwsum_i 为 box/dfl 的批级 Σwsum 结构候选；D_neg 验证官方 cls
+//   分子含全负锚 ÷ 同一 D_t 的结构（vs 缺省÷num_pos、÷na 两档）。
+// 混批构造：批 = dose_axis 既有场景 nGT=1/2/5/7 各一（make_scene 同款几何、32 相位
+//   保证跨样本分子全等），逐样本经现有 DOSE_LOSS 管线（run_pass/measure，fresh 实例）
+//   取实测私有分母梯度，再纯算术重标 g'=g×(d_i/D)——不改生产路径、不改 src/include。
+// 检出力边界：只证「批级共享分母算术上消灭批内相对剥夺」；阶段①实现正确性由其自身
+//   验收（本测试金标即对照清单）。
 
 #include "debug/test.hpp"
 #include "AI/neural_network/loss/yolov8_loss.h"
@@ -128,6 +166,13 @@ constexpr double kHandNegTotNa   = ((double)kNa - 13) / ((double)kNa - 65);     
 // 5% 容差把「构造性精确（浮点噪声 <1e-4）」与「反向/异形曲线」分开）
 constexpr double kFlatTol = 0.05;   // |r−1| ≤ 5% → FLAT
 constexpr double kInvTol  = 0.25;   // |r−5| ≤ 0.25（5±5%）→ 1/nGT
+
+// 批臂（batch）重标金标⑪–⑰ 阈值（推导见 batch_arm_renorm_analysis 用例头注释）
+constexpr double kBatchFlatTol = 1e-5;   // ⑪⑫ 共享 D 平坦性：比≈1 的绝对容差（≈1e-5 相对；构造性精确）
+constexpr double kBatchRevTol  = 0.35;   // ⑯⑰ 反向/共享结构比 7±5%（0.35=7×5%，与 kInvTol 同款风格）
+// 金标⑭ 次级手算 IoU（192 方框、锚相对偏移，双精度独立重算；iouA=kHandBestIou）
+constexpr double kHandIouB = 33840.0 / 39888.0;   // s8 |Δx|=4,|Δy|=12 八锚（topk 截断只取 5）：188×180/(2·192²−188×180)
+constexpr double kHandIouD = 33856.0 / 39872.0;   // s16 |Δx|=|Δy|=8 四锚（rank2 全取）：184²/(2·192²−184²)
 
 // 三尺度块表（cls_first：块内 cls 块在前 reg 块在后）
 struct ScaleBlk {
@@ -874,6 +919,212 @@ DEBUG_TEST_F(yolov8_loss_mgd_fixture, verdict_culprit_key) {
                 (flip && std::fabs(r_box_pa - 5.0) <= kInvTol &&
                  std::fabs(r_box_im - 1.0) <= kFlatTol) ? "yes" : "NO(见上,需停报)");
     DEBUG_EXPECT_TRUE(flip);   // A/B 定罪键必须成立，否则上方 NO 触发上报
+}
+
+// ==============================================================================
+// 批臂（batch）分析性重标：混批 nGT=1/2/5/7 + 三档批分母候选 → 金标⑪–⑰
+// 【置顶硬约束（原文）】任何「只读预跑收集 Σ」方案都是错的——CQGLW 状态（ema/last_neg_max_/q_ema）随 assign 顺序推进，浅拷贝预跑会让全批样本面对批前状态 ⇒ 魔改分配器语义被破坏。唯一合法路径 = 两遍真实 assign（pass1 compute 收集 Σ + pass2 gradient 消费多槽缓存）。本测试**不实现**该机制（多槽缓存是阶段①的 src 改动），只做**分析性概念验证**：用现有单样本实测梯度按批分母公式重标，定量证明「批级共享分母消灭批内相对剥夺」并给出阶段①的验收金标。
+//
+// 手算推导（金标⑪核心，先于测量写死）：
+//   实测私有分母每锚梯度 g_a = num_a/d_i（分子 num_a 只依赖 pred×GT 相对几何，
+//   分母 d_i=13nGT_i 是样本私有的）；重标 g'_a = g_a×(d_i/D) = num_a/D —— d_i 完全
+//   消去、结果与样本 i 无关。make_scene 全 32 相位 ⇒ 同几何锚 num_a 跨样本逐位全等
+//   （GT0 正锚集跨 nGT 不变，金标①已锁）⇒ 同 D 下 nGT=1 与 nGT=7 样本每锚
+//   box/cls_pos 重标梯度（均值口径）严格相等，比 = 1（容差 1e-5 相对）。
+//   反向（金标⑯）：私有分母臂现状均值 ḡ = m̄/13n ⇒ 比(nGT1/nGT7) = 91/13 = 7。
+//   官方共享（金标⑰）：图级分子守恒（金标⑧）× d 比(91/13) ⇒ 总贡献比 = 7。
+//
+// D 候选选型（官方 target_scores_sum 等价物，详见文件头「批臂」节）：
+//   D_w=Σwsum_i（box/dfl 批级 Σwsum 结构候选）、D_t=Σ(soft×w)（官方
+//   target_scores_sum 等价物，cls_pos/官方 cls 共用）、D_neg（官方 cls 分子含
+//   全负锚 ÷ 同一 D_t，与缺省÷num_pos、÷na 两档对比）。
+// ==============================================================================
+DEBUG_TEST_F(yolov8_loss_mgd_fixture, batch_arm_renorm_analysis) {
+    // ─── 1. 混批构造：dose_axis 既有场景 nGT=1/2/5/7 各一（几何/输入逐位同构可比）───
+    //     逐样本走现有 DOSE_LOSS 管线（measure=三 pass fresh 实例）拿实测私有分母梯度
+    const int batch_n[4] = {1, 2, 5, 7};
+    struct BSmp {
+        int n = 0;
+        Dose dose;                 // 实测私有分母剂量（kArmTaa，现有 measure 复用）
+        double d_priv = 0.0;       // 私有分母 = wsum = num_pos = neg_denom = 13n（w≡1 三者同值）
+        double soft_sum = 0.0;     // Σ(soft×w) 正锚和（D_t 的样本分项，探口读出）
+        double box_pa = 0.0;       // 实测私有 per-anchor box 均值（图级 total/num_pos）
+        double cls_pa = 0.0;       // 实测私有 per-anchor cls_pos 均值
+        double neg_mean = 0.0;     // 缺省臂负锚每锚两通道和均值（÷13n）
+        double neg_mean_na = 0.0;  // neg0 臂负锚均值（÷na=8400，对照档）
+        double neg_num = 0.0;      // 负锚分子重构 = neg_mean×d_priv（金标⑫手算 2σ(z0)）
+    };
+    std::vector<BSmp> S(4);
+    for (int k = 0; k < 4; ++k) {
+        BSmp& s = S[k];
+        s.n = batch_n[k];
+        const Scene sc = make_scene(s.n);
+        s.dose = measure(kArmTaa, sc);            // 三 pass（Box/Cls/Dfl）fresh 实例
+        const Dose dn = measure(kArmNeg0, sc);    // ÷na 档对照
+        const RunOut rp = run_pass(kArmTaa, sc, Pass::Cls);   // 探口取 soft_sum
+        DEBUG_EXPECT_TRUE(s.dose.ok && dn.ok && rp.ok && rp.has_probe);
+        if (!s.dose.ok || !dn.ok || !rp.ok || !rp.has_probe) return;
+        s.d_priv = s.dose.wsum;
+        s.box_pa = s.dose.box_total / s.dose.num_pos;
+        s.cls_pa = s.dose.cls_pos_total / s.dose.num_pos;
+        s.neg_mean = s.dose.cls_neg_mean;
+        s.neg_mean_na = dn.cls_neg_mean;
+        s.neg_num = s.neg_mean * s.d_priv;         // 分子重构（私有分母还原）
+        for (size_t i = 0; i < rp.probe.target_scores.size(); ++i)
+            if (rp.probe.target_classes[i] >= 0)
+                s.soft_sum += rp.probe.target_scores[i] * probe_w(rp.probe, i); // t=soft×w
+        // 金标① 复核（批内每样本 topk=13 ⇒ d_priv=13n；与既有曲线同构造）
+        DEBUG_EXPECT_EQ(s.dose.num_pos, 13 * s.n);
+        DEBUG_EXPECT_FLOAT_EQ(s.d_priv, 13.0 * s.n, 1e-4);
+    }
+
+    // ─── 2. 三档批分母候选（手算先于测量写死）───
+    // 金标⑬：D_w = Σwsum = 13×(1+2+5+7) = 195
+    double D_w = 0.0;
+    for (const auto& s : S) D_w += s.d_priv;
+    DEBUG_EXPECT_FLOAT_EQ(D_w, 195.0, 1e-3);
+    // 金标⑭：D_t = Σ soft_sum = 15×S_gt；S_gt 手算（每 GT top13 IoU 多重集）：
+    //   rank1 s8(±4,±4)×4 (iouA) + rank2 s16(±8,±8)×4 (iouD=0.849117) +
+    //   rank3 s8(±4,±12)/(±12,±4) 八锚只占余 5 席 (iouB，topk=13 截断)；
+    //   soft(iou)=iou^6/iouA^5（score^α 与 eps≈1e-9 相消，iouA=max 即金标④ 已验证的
+    //   best 锚 soft=iouA）；15 = 1+2+5+7 个 GT 全等
+    const double s_gt_hand =
+        (4.0 * std::pow(kHandBestIou, 6.0) +
+         4.0 * std::pow(kHandIouD, 6.0) +
+         5.0 * std::pow(kHandIouB, 6.0)) / std::pow(kHandBestIou, 5.0);
+    const double D_t_hand = 15.0 * s_gt_hand;
+    double D_t = 0.0;
+    for (const auto& s : S) D_t += s.soft_sum;
+    DEBUG_EXPECT_FLOAT_EQ(D_t, D_t_hand, 1e-3 * D_t_hand);
+    for (const auto& s : S)   // 分样本复核 soft_sum = n×S_gt
+        DEBUG_EXPECT_FLOAT_EQ(s.soft_sum, s.n * s_gt_hand, 1e-3 * s.n * s_gt_hand);
+
+    // ─── 3. 批分母候选重标（纯算术，逐样本逐分项）+ DOSE_BATCH 打印 ───
+    //   g'_i = g_i×(d_i/D)：每锚同因子 ⇒ 均值与总质量吃同一因子（线性）
+    const double cands[2] = {D_w, D_t};
+    for (int ci = 0; ci < 2; ++ci) {
+        const double D = cands[ci];
+        for (int k = 0; k < 4; ++k) {
+            const BSmp& s = S[k];
+            const double f = s.d_priv / D;
+            const double box_ren = s.box_pa * f;
+            const double cls_ren = s.cls_pa * f;
+            const double neg_ren = s.neg_mean * f;
+            std::printf("DOSE_BATCH sample=%d nGT=%d d_priv=%.3f D=%.6f "
+                        "|grad|_box_orig=%.6e |grad|_box_renorm=%.6e "
+                        "|grad|_cls_pos_renorm=%.6e |grad|_cls_neg_renorm=%.6e\n",
+                        k, s.n, s.d_priv, D, s.box_pa, box_ren, cls_ren, neg_ren);
+            // 金标⑮：图级总质量比 = d_i/D —— per-GT 分解独立重标求和 / 图级原总质量，
+            //   手算 D_w 档 = 13n/195、D_t 档 = 13n/D_t_hand（独立于测量的 D）
+            const Dose& d = s.dose;
+            double gt_box_sum = 0.0, gt_cls_sum = 0.0;
+            for (int j = 0; j < d.ngt; ++j) {
+                gt_box_sum += d.gt_box[j] * d.gt_cnt[j];
+                gt_cls_sum += d.gt_cls_pos[j] * d.gt_cnt[j];
+            }
+            const double r_box = (gt_box_sum * f) / d.box_total;
+            const double r_cls = (gt_cls_sum * f) / d.cls_pos_total;
+            const double hand_w = (13.0 * s.n) / 195.0;
+            const double hand_t = (13.0 * s.n) / D_t_hand;
+            if (ci == 0) {
+                DEBUG_EXPECT_FLOAT_EQ(r_box, hand_w, 1e-5 * hand_w);
+                DEBUG_EXPECT_FLOAT_EQ(r_cls, hand_w, 1e-5 * hand_w);
+            } else {
+                DEBUG_EXPECT_FLOAT_EQ(r_box, hand_t, 1e-3 * hand_t);
+                DEBUG_EXPECT_FLOAT_EQ(r_cls, hand_t, 1e-3 * hand_t);
+            }
+        }
+    }
+
+    // 重标查询：每样本 [box, cls_pos, cls_neg] 的 per-anchor 均值 × (d_i/D)
+    auto renorm = [](const BSmp& s, double D) {
+        const double f = s.d_priv / D;
+        return std::array<double, 3>{s.box_pa * f, s.cls_pa * f, s.neg_mean * f};
+    };
+
+    // ─── 4. 金标⑪⑫：混批平坦性（核心）+ 负锚压制分子手算 ───
+    //   推导见用例头：g'_a = num_a/D 与样本无关 ⇒ 比 = 1 ± 1e-5（相对）
+    for (int ci = 0; ci < 2; ++ci) {
+        const double D = cands[ci];
+        const auto r1 = renorm(S[0], D);
+        const auto r7 = renorm(S[3], D);
+        const double rb = safe_ratio(r1[0], r7[0]);
+        const double rc = safe_ratio(r1[1], r7[1]);
+        const double rn = safe_ratio(r1[2], r7[2]);
+        DEBUG_EXPECT_FLOAT_EQ(rb, 1.0, kBatchFlatTol);   // 金标⑪ box 平坦
+        DEBUG_EXPECT_FLOAT_EQ(rc, 1.0, kBatchFlatTol);   // 金标⑪ cls_pos 平坦
+        DEBUG_EXPECT_FLOAT_EQ(rn, 1.0, kBatchFlatTol);   // 金标⑫ 负锚压制相等（分子同构）
+        std::printf("GOLD1112 cand=%s r_box_1v7=%.8f r_cls_1v7=%.8f r_neg_1v7=%.8f\n",
+                    ci == 0 ? "D_w" : "D_t", rb, rc, rn);
+    }
+    for (const auto& s : S)   // 金标⑫ 分子手算：两通道和 = 2σ(z0)（w_neg=1）
+        DEBUG_EXPECT_FLOAT_EQ(s.neg_num, 2.0 * sigma_z0(), 1e-5);
+
+    // ─── 5. 金标⑯：反向区分力 —— 私有分母臂（现状）混批不平，比 = nGT 比 = 7 ───
+    {
+        const double r_box = safe_ratio(S[0].box_pa, S[3].box_pa);
+        const double r_cls = safe_ratio(S[0].cls_pa, S[3].cls_pa);
+        const double r_neg = safe_ratio(S[0].neg_mean, S[3].neg_mean);
+        DEBUG_EXPECT_FLOAT_EQ(r_box, 7.0, kBatchRevTol);   // 91/13（分母 13 vs 91）
+        DEBUG_EXPECT_FLOAT_EQ(r_cls, 7.0, kBatchRevTol);
+        DEBUG_EXPECT_FLOAT_EQ(r_neg, 7.0, kBatchRevTol);
+        std::printf("GOLD16 private_mixed r_box_1v7=%.4f r_cls_1v7=%.4f "
+                    "r_neg_1v7=%.4f(exp 7)\n", r_box, r_cls, r_neg);
+    }
+
+    // ─── 6. 金标⑰：官方共享分母结构 —— 总梯度贡献比 = 7（分子∝正锚数、分母共享）───
+    //   box 图级分子守恒（金标⑧）⇒ 总'比 = (tot7/tot1)×(d7/d1) ≈ 91/13 = 7
+    {
+        const double m1 = S[0].dose.box_total * (S[0].d_priv / D_t);
+        const double m7 = S[3].dose.box_total * (S[3].d_priv / D_t);
+        DEBUG_EXPECT_TRUE(m7 > m1);
+        DEBUG_EXPECT_FLOAT_EQ(safe_ratio(m7, m1), 7.0, kBatchRevTol);
+        std::printf("GOLD17 sharedD_box_total nGT1=%.6e nGT7=%.6e ratio=%.4f(exp 7)\n",
+                    m1, m7, safe_ratio(m7, m1));
+    }
+
+    // ─── 7. VERDICT_BATCH 三档候选（阈值 = kBatchFlatTol / kBatchRevTol，常量处有注释）───
+    //   culprit_confirmed = 共享 D 平坦(FLAT) 且私有分母不平(NOT)
+    //   ⇒「批级共享分母消灭批内相对剥夺」成立（阶段① denom_scope=batch 验收目标）
+    const double priv_box = safe_ratio(S[0].box_pa, S[3].box_pa);
+    const bool priv_not_flat =
+        std::fabs(priv_box - 1.0) > kBatchFlatTol &&
+        std::fabs(priv_box - 7.0) <= kBatchRevTol;
+    for (int ci = 0; ci < 2; ++ci) {
+        const double D = cands[ci];
+        const auto r1 = renorm(S[0], D);
+        const auto r7 = renorm(S[3], D);
+        const double rb = safe_ratio(r1[0], r7[0]);
+        const double rc = safe_ratio(r1[1], r7[1]);
+        const double rn = safe_ratio(r1[2], r7[2]);
+        const bool flat = std::fabs(rb - 1.0) <= kBatchFlatTol &&
+                          std::fabs(rc - 1.0) <= kBatchFlatTol;
+        const bool neg_flat = std::fabs(rn - 1.0) <= kBatchFlatTol;
+        const bool culprit = flat && neg_flat && priv_not_flat;
+        DEBUG_EXPECT_TRUE(culprit);   // VERDICT 必须 yes，否则停报
+        std::printf("VERDICT_BATCH cand=%s per_anchor_mixed=%s per_image_neg=%s "
+                    "culprit_confirmed=%s r_box_1v7=%.6f r_cls_1v7=%.6f "
+                    "r_neg_1v7=%.6f private_ratio=%.4f\n",
+                    ci == 0 ? "D_w" : "D_t",
+                    flat ? "FLAT" : "NOT", neg_flat ? "FLAT" : "NOT",
+                    culprit ? "yes" : "no", rb, rc, rn, priv_box);
+    }
+    // D_neg：官方 cls 分子结构（全负锚 ÷ 同一 D_t）vs 缺省÷num_pos、÷na 两档对比
+    {
+        const double rn = safe_ratio(S[0].neg_mean * (S[0].d_priv / D_t),
+                                     S[3].neg_mean * (S[3].d_priv / D_t));
+        const bool neg_flat = std::fabs(rn - 1.0) <= kBatchFlatTol;
+        const bool num_ok = std::fabs(S[0].neg_num - 2.0 * sigma_z0()) <= 1e-5;
+        const bool culprit = neg_flat && num_ok;
+        DEBUG_EXPECT_TRUE(culprit);
+        std::printf("VERDICT_BATCH cand=D_neg per_anchor_mixed=%s per_image_neg=%s "
+                    "culprit_confirmed=%s neg_official=%.6e neg_default_n1=%.6e "
+                    "neg_default_n7=%.6e neg_na=%.6e num_hand=%.6f\n",
+                    neg_flat ? "FLAT" : "NOT", neg_flat ? "FLAT" : "NOT",
+                    culprit ? "yes" : "no",
+                    S[0].neg_mean * (S[0].d_priv / D_t), S[0].neg_mean,
+                    S[3].neg_mean, S[0].neg_mean_na, 2.0 * sigma_z0());
+    }
 }
 
 // ==============================================================================
