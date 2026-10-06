@@ -34,11 +34,19 @@
 //   E. 真实几何抽检：instances.json 取 idx366（nGT=5 大框混杂）/idx252（nGT=7
 //      小框）/idx630（单框大）的 GT，pred = GT + 同款 (+6,+6) 抖动，两分配器对拍
 //      M_gt——只读 json 不读图。
+//   S. 质量门 P1 检出力补强（金标 ⑪⑫⑬⑭，2026-10 新增）：
+//      S1 异质 IoU 双 GT + per-GT soft 金标（等 IoU 构造使「全局 best 误用」
+//         隐形的缺口——GT1 组 best=0.5 vs GT0 组 best=0.9，错用全局必红）；
+//      S2 异尺寸 + ρ≠0 的 w_geo 金标（等尺寸/ρ=0 构造使「错用首 GT 对角线」
+//         隐形的缺口——160px/320px 同 ρ²=800 ⇒ 两 w 值不同，错用必红）；
+//      C 场景补 sel_iou/候选集两性质断言（错归属/挑进重叠区外来锚必红）；
+//      S3 非对称饥饿轨迹（GT0 快改善/GT1 中速/GT2 恒低 IoU，强 GT 抢占、
+//         劣 GT 掉出、全局 best 混组三类 bug 必红）。
 //
 // ─── 断言策略 ───
-//   硬断言只覆盖：pos 计数、公式金标（手算 ≥8 处，见各用例头注释）、状态机
-//   选样键差分、记忆隔离、置换守恒；剂量曲线的软判读全部走打印行
-//   （DOSE/VERDICT），避免脆断言。
+//   硬断言只覆盖：pos 计数、公式金标（手算 14 处＝金标 ①–⑭，见各用例头
+//   注释）、状态机选样键差分、记忆隔离、置换守恒、S1/S2/S3 检出力补强；
+//   剂量曲线的软判读全部走打印行（DOSE/VERDICT），避免脆断言。
 //   判读阈值 kDoseDecayTh=0.7：外层全量实测 nGT≥5 IoU 均值 0.048 vs nGT=1
 //   0.764（衰减到 ~6%）——0.7 把「构造性平坦（≈1.0，浮点噪声 <1%）」与
 //   「严重剂量衰减（该量级）」分开；只用于打印 VERDICT 行，不参与断言。
@@ -593,6 +601,33 @@ DEBUG_TEST_F(multigt_dose_fixture, multigt_c_order_permutation) {
             DEBUG_EXPECT_EQ(st.n_pos, 65);
             for (int k = 0; k < 5; ++k) DEBUG_EXPECT_EQ(st.pos_gt[k], kTopk);
 
+            // 金标⑬（C-sel 补强，质量门要求）：每 GT 选中锚的最强可手算形式——
+            //   ① 锚中心 ∈ GT_j（center-in-GT 候选门，挑进非候选必红）；
+            //   ② IoU(pred_i, GT_j) == 0.85 恰值（meanSelIoU 同断）。
+            //   手算依据（为何 top13 全部来自该 GT 自有 owner 区）：
+            //     pred=shrink(owner,0.85) ⇒ 仅 owner==j 时 IoU 恰 0.85，
+            //     邻 GT 重叠区外来候选（owner≠j 但中心落在 GT_j）≈0.158；
+            //     分数 logit=2−0.0004d²：各 GT 自有区 score 最高的 13 近心锚
+            //     logit ≥1.833（GT4 最紧，d²≤416）> 重叠区外来锚 logit ≤1.634
+            //     （GT2 最紧，min d²=916）⇒ 阶段A 按 score 取 top13 全为自有锚；
+            //     TAA 按 align=(s+eps)^0.5·(iou+eps)^6 取——IoU 幂比
+            //     (0.85/0.158)^6≈6.5e4 远压过分数比，同结论。
+            //   检出力：选样键错（把 0.158 的重叠区外来锚挑进来）、gt_inds 归属
+            //   错位、跨 GT 抢占（is_pos 跳过逻辑坏）三类 bug 在此全红；
+            //   错归属到不相邻 GT ⇒ IoU=0 必红、错归属到相邻 GT ⇒ 0.158≠0.85 必红。
+            for (size_t i = 0; i < preds.size(); ++i) {
+                const int j = res.target_gt_inds[i];
+                if (j < 0) continue;
+                const auto& ac = anchors[i];
+                const auto& g = gts[j];
+                DEBUG_EXPECT_TRUE(ac.first >= g.l && ac.first <= g.r &&
+                                  ac.second >= g.t && ac.second <= g.b);
+                DEBUG_EXPECT_FLOAT_EQ(iou_ltrb(preds[i], gts[j]), 0.85, 1e-4);
+            }
+            for (int k = 0; k < 5; ++k) {
+                DEBUG_EXPECT_FLOAT_EQ(st.sel_iou[k], 0.85, 1e-4);   // 13×全 0.85 ⇒ mean 恰 0.85
+            }
+
             char label[48];
             std::snprintf(label, sizeof(label), "perm=%d", p);
             print_dose(aname, "C", label, 5, st);
@@ -934,6 +969,242 @@ DEBUG_TEST_F(multigt_dose_fixture, multigt_d4_sample_memory_isolation) {
     DEBUG_EXPECT_TRUE(s5 != kSetR1);    // r5 ≠ r1（字面「首调与三轮后选样差异」）
     DEBUG_EXPECT_TRUE(s5 != s5f);       // r5 ≠ 无记忆对照（记忆生效因果）
     DEBUG_EXPECT_TRUE(s5f == kSetHigh); // 无记忆对照 = 手算
+}
+
+// ==============================================================================
+// 场景 S：质量门 P1 检出力补强（金标 ⑪⑫⑬⑭；S1/S2 金标 + S3 非对称饥饿）
+// ==============================================================================
+
+// 金标⑪ —— S1 异质 IoU 双 GT + per-GT soft 金标（堵「等 IoU 构造使 per-GT best
+// 隐形」缺口）：
+//   两 GT 分离：GT0 [100,100,300,300]、GT1 [100,340,300,540]（y 间隙 40 ⇒
+//   候选集零交叉；pred 居中内缩不越己框 ⇒ 无跨 GT 候选）。
+//   pred = 各自 GT 居中内缩 ⇒ 每锚 IoU 精确可手算（4 锚/GT < topk=13 全选，
+//   选样序不影响金标）：
+//     GT0 组 {0.90, 0.82, 0.60, 0.45} ⇒ per-GT best=0.90；
+//     GT1 组 {0.50, 0.46, 0.30, 0.25} ⇒ per-GT best=0.50。
+//   分数全 0.6（kLogit06）⇒ 首调 ema_/last_neg_max_ 双初值 1.0 ⇒ 阶段A。
+//   CQGLW 阶段A soft = max((iou/best_perGT)^6×best_perGT, 0.5×iou) 手算：
+//     GT0: 0.90→0.9000000（ratio=1 幂律）、
+//          0.82→0.5148380（幂律 (0.82/0.9)^6×0.9=0.5720422×0.9 > floor 0.41）、
+//          0.60→0.3000000（幂律 0.0790 < floor 0.30 ⇒ floor 支）、
+//          0.45→0.2250000（floor 支 0.5×0.45）；
+//     GT1: 0.50→0.5000000（ratio=1）、
+//          0.46→0.3031775（幂律 (0.92)^6×0.5=0.606355×0.5 > floor 0.23）、
+//          0.30→0.1500000（floor 支 0.5×0.30）、
+//          0.25→0.1250000（floor 支 0.5×0.25）。
+//   ★检出力（本例核心）：若实现错用**全局 best=0.9**，GT1 组必红——
+//     0.50 锚会算成 max((0.5/0.9)^6×0.9, 0.25)=0.25 ≠ 0.50、
+//     0.46 锚会算成 max(0.0160448, 0.23)=0.23 ≠ 0.3031775（等 IoU 构造下两组
+//     best 恒同，该差异不可见——正是质量门指出的检出力缺口）。
+//   同输入 task_aligned per-GT 金标同步断言（公式 soft=min(1, align_i×
+//   max_iou_j/(best_align_j+eps))、align=(0.6+1e-9)^0.5×(iou+1e-9)^6，双精度手算）：
+//     GT0: 0.90→0.8999999978、0.82→0.5148379666、0.60→0.0790123458、
+//          0.45→0.0140625001；
+//     GT1: 0.50→0.4999999587、0.46→0.3031774759、0.30→0.0233279983、
+//          0.25→0.0078124994。
+//     （0.60/0.45/0.30/0.25 四锚与 CQGLW 值不同 ⇒ 同时钉住「floor 下限分支只在
+//      CQGLW 侧」；若 TAA 错用全局 max_iou/best=0.9，GT1 组 0.50 锚会算成
+//      0.0264611 ≠ 0.50、0.46 锚 0.0160448 ≠ 0.3031775 必红。）
+//   另断言：num_pos==8、每 GT pos==4、gt_inds 归属（0..3→GT0、4..7→GT1）、
+//   CQGLW w≡1（pred 居中 ρ=0）、TAA weights 空。
+DEBUG_TEST_F(multigt_dose_fixture, multigt_s1_hetero_iou_per_gt_soft) {
+    std::vector<Target> gts = {Target{0, 100.f, 100.f, 300.f, 300.f},
+                               Target{0, 100.f, 340.f, 300.f, 540.f}};
+    std::vector<std::pair<float, float>> c = {
+        {110.f, 110.f}, {150.f, 150.f}, {190.f, 190.f}, {250.f, 250.f},   // GT0 组
+        {110.f, 350.f}, {150.f, 390.f}, {190.f, 430.f}, {250.f, 490.f}};  // GT1 组
+    const double iou_of[8] = {0.90, 0.82, 0.60, 0.45, 0.50, 0.46, 0.30, 0.25};
+    std::vector<std::array<float, 4>> b;
+    for (int i = 0; i < 8; ++i)
+        b.push_back(shrink_centered(gts[i < 4 ? 0 : 1], iou_of[i]));
+    const auto s = scores_const(8, kLogit06);   // 全 0.6；首调阶段A
+
+    // 手算金标常量（推导见本用例头注释；双精度，容差 1e-5）
+    const double kExpCq[8] = {0.9, 0.514837967491405, 0.3, 0.225,
+                              0.5, 0.303177500672, 0.15, 0.125};
+    const double kExpTaa[8] = {0.89999999781369, 0.514837966575597,
+                               0.0790123457504473, 0.0140625000595889,
+                               0.499999958688182, 0.303177475938732,
+                               0.0233279982591798, 0.00781249944825284};
+
+    for (int arm = 0; arm < 2; ++arm) {
+        const char* aname = arm == 0 ? "cqglw" : "taa";
+        AssignerResult res;
+        if (arm == 0) {
+            CqglwTaaAssigner a;
+            auto r = a.assign(c, b, s, gts);
+            DEBUG_EXPECT_TRUE(r.ok());
+            DEBUG_EXPECT_FALSE(a.in_phase_b());   // 金标前提：阶段A
+            res = std::move(r.value());
+        } else {
+            TaskAlignedAssigner a;
+            auto r = a.assign(c, b, s, gts);
+            DEBUG_EXPECT_TRUE(r.ok());
+            res = std::move(r.value());
+        }
+        DEBUG_EXPECT_EQ(res.num_pos, 8);
+        const auto sets = per_gt_sets(res, 2);
+        DEBUG_EXPECT_EQ(int(sets[0].size()), 4);
+        DEBUG_EXPECT_EQ(int(sets[1].size()), 4);
+        for (int i = 0; i < 8; ++i) {
+            // 归属唯一：候选零交叉 ⇒ 0..3→GT0、4..7→GT1
+            DEBUG_EXPECT_EQ(res.target_gt_inds[i], i < 4 ? 0 : 1);
+            // per-GT soft 金标逐位对（★错用全局 best 时 GT1 组 i=4,5 必红）
+            DEBUG_EXPECT_FLOAT_EQ(res.target_scores[i],
+                                  arm == 0 ? kExpCq[i] : kExpTaa[i], 1e-5);
+            if (arm == 0)
+                DEBUG_EXPECT_FLOAT_EQ(res.target_weights[i], 1.0f, 1e-6f);  // 居中 ρ=0
+        }
+        if (arm == 1) DEBUG_EXPECT_TRUE(res.target_weights.empty());   // TAA 不填权重
+        const auto st = dose_of(res, gts, b);
+        for (int j = 0; j < 2; ++j) DEBUG_EXPECT_EQ(st.pos_gt[j], 4);
+        print_dose(aname, "S1", "hetero_iou", 2, st);
+    }
+}
+
+// 金标⑫ —— S2 异尺寸 + ρ≠0 的 w_geo 金标（堵「等尺寸/ρ=0 构造使错用对角线
+// 隐形」缺口）：
+//   GT_small=160px [40,40,200,200]（diag²=2×160²=51200）、
+//   GT_big=320px [300,300,620,620]（diag²=2×320²=204800），分离无重叠。
+//   锚0 中心 (80,80)∈small；pred0 = small 整体 +(20,20) = [60,60,220,220]
+//     ⇒ pred 中心 (140,140)、ρ²=(140−120)²+(140−120)² = 800 ≠ 0
+//     ⇒ w_geo0 = 1 − 800/51200 = 1 − 1/64 = 0.984375（整除精确，float 位级一致）。
+//   锚1 中心 (340,340)∈big；pred1 = big +(20,20) = [320,320,640,640]
+//     ⇒ pred 中心 (480,480)、ρ²=800
+//     ⇒ w_geo1 = 1 − 800/204800 = 1 − 1/256 = 0.99609375（精确）。
+//   ★检出力：两式唯一差别 = GT 自身对角线分母（同 ρ²=800）。若实现错用首 GT
+//     （ord=0 首 GT=160px）对角线算所有锚：锚1 得 0.984375 ≠ 0.99609375 必红；
+//     ord=1 反序输入（首 GT=320px）：锚0 得 0.99609375 ≠ 0.984375 必红——
+//     两方向钉死「分母必须取所分配 GT 自身的对角线」。
+//   附加阶段A soft 金标（组内单锚 ⇒ best=自身 iou ⇒ ratio=1 ⇒ soft=iou 精确）：
+//     soft0 = inter/union = 19600/31600 = 49/79 = 0.6202531646、
+//     soft1 = 90000/114800 = 225/287 = 0.7839721254。
+//   断言从 result.target_weights 对应锚位直读（先证 target_gt_inds 已选中）。
+DEBUG_TEST_F(multigt_dose_fixture, multigt_s2_wgeo_diff_size) {
+    const Target small{0, 40.f, 40.f, 200.f, 200.f};
+    const Target big{0, 300.f, 300.f, 620.f, 620.f};
+    const std::vector<std::pair<float, float>> c = {{80.f, 80.f}, {340.f, 340.f}};
+    const std::vector<std::array<float, 4>> b = {
+        {60.f, 60.f, 220.f, 220.f},     // small +(20,20)：ρ²=800、IoU=49/79
+        {320.f, 320.f, 640.f, 640.f}};  // big   +(20,20)：ρ²=800、IoU=225/287
+    const auto s = scores_const(2, kLogit06);
+    // 两种 GT 排列各跑一轮（首 GT 对角线不同 ⇒ 「错用首 GT 分母」双向必红）
+    for (int ord = 0; ord < 2; ++ord) {
+        const std::vector<Target> gts = (ord == 0)
+            ? std::vector<Target>{small, big}
+            : std::vector<Target>{big, small};
+        CqglwTaaAssigner a;   // 首调阶段A ⇒ 正样本 w = w_geo（无 align/best 因子）
+        auto r = a.assign(c, b, s, gts);
+        DEBUG_EXPECT_TRUE(r.ok());
+        const auto& res = r.value();
+        DEBUG_EXPECT_EQ(res.num_pos, 2);
+        DEBUG_EXPECT_FALSE(a.in_phase_b());
+        // 归属：锚0→small、锚1→big（候选零交叉 ⇒ 与排列无关）
+        DEBUG_EXPECT_EQ(res.target_gt_inds[0], ord == 0 ? 0 : 1);
+        DEBUG_EXPECT_EQ(res.target_gt_inds[1], ord == 0 ? 1 : 0);
+        // 金标⑫：各 GT 组内该锚 w 分别等于各自对角线值（已选中方直读权重）
+        DEBUG_EXPECT_FLOAT_EQ(res.target_weights[0], 0.984375, 1e-6);
+        DEBUG_EXPECT_FLOAT_EQ(res.target_weights[1], 0.99609375, 1e-6);
+        // 附加 soft 金标（组内单锚 ⇒ best=自身 iou ⇒ soft=iou）
+        DEBUG_EXPECT_FLOAT_EQ(res.target_scores[0], 0.620253164556962, 1e-5);
+        DEBUG_EXPECT_FLOAT_EQ(res.target_scores[1], 0.783972125435540, 1e-5);
+        char label[16];
+        std::snprintf(label, sizeof(label), "ord=%d", ord);
+        const auto st = dose_of(res, gts, b);
+        print_dose("cqglw", "S2", label, 2, st);
+    }
+}
+
+// S3 —— 非对称饥饿检验（D③ 补强；金标⑭）：
+//   nGT=3 分离 200px 框（D3 同款布局 [20,220]/[230,430]/[440,640]，间隙 10
+//   ⇒ 候选零交叉），训练轨迹**非对称**：
+//     GT0 大幅改善 iou0(r)=0.5+0.5·t（末轮 1.0）、GT1 中速 0.4+0.3·t（末轮
+//     0.7）、GT2 永不改善恒 0.3（pred 停在低 IoU）；t=(r+1)/K、K=20。
+//   分数全锚 0.6（含 GT 外负样本）⇒ negMax=0.6 ⇒ ema 收敛 0.6 ≥ 0.5 门
+//   ⇒ 20 轮恒阶段A（金标按阶段A 公式成立；状态机意外开门 ⇒ in_phase_b 红）。
+//   金标⑭（每轮、每 GT）：组内 pred 同 IoU ⇒ per-GT best = 组 iou ⇒ ratio=1 ⇒
+//     CQGLW soft = max(1×best, 0.5×iou) = iou_j(r)、w_geo=1（居中 ρ=0）、
+//     M_gt(j) = 13×iou_j(r)；TAA soft = align×iou/(align+eps) ≈ iou（稀释 <1e-6）。
+//   硬断言（检出力）：
+//     ① 每轮 n_pos==39、每 GT pos==13 —— GT2 全 20 轮恒 13 正样本（pos 级不饿；
+//        「掉出 13」/全局 topk 预算/弱化选择类 bug 必红）；
+//     ② 每轮 GT2 选中锚 soft==0.30 且 M_gt[2]==3.90（>0、按 per-GT best）；
+//        ★若错用全局 best=iou0(r)∈[0.525,1.0]，轮 1 即算成
+//         max((0.3/0.525)^6×0.525, 0.15)=0.15 ≠ 0.30 必红——等 IoU 同组构造
+//         下该差异不可见，非对称轨迹把它逼出来（劣 GT 被强 GT 的 best 挤压）；
+//     ③ GT0/GT1 soft==iou_j(r)、M_gt==13×iou_j(r) 逐轮（强 GT 不获超额监督）；
+//     ④ CQGLW 每轮 !in_phase_b()。
+//   软判读：逐轮打印每 GT M_gt 序列（scene=S3）+ 末尾 VERDICT。
+DEBUG_TEST_F(multigt_dose_fixture, multigt_s3_asym_starvation) {
+    std::vector<Target> gts = {
+        Target{0, 20.f, 220.f, 220.f, 420.f},
+        Target{0, 230.f, 220.f, 430.f, 420.f},
+        Target{0, 440.f, 220.f, 640.f, 420.f}};
+    const auto anchors = make_grid(640, 640);
+    const int K = 20;
+    const auto scores = scores_const(anchors.size(), kLogit06);   // 恒 0.6 ⇒ 恒阶段A
+
+    for (int arm = 0; arm < 2; ++arm) {
+        const char* aname = arm == 0 ? "cqglw" : "taa";
+        // 同一实例连跑 20 轮（状态机/记忆跨轮累积——轨迹的本意）
+        std::unique_ptr<AssignerBase> asg;
+        if (arm == 0) asg = std::make_unique<CqglwTaaAssigner>();
+        else          asg = std::make_unique<TaskAlignedAssigner>();
+        std::vector<double> m2_series;   // GT2 每轮 M_gt（VERDICT 摘要用）
+
+        for (int k = 0; k < K; ++k) {
+            const double t = double(k + 1) / K;
+            const double iou_exp[3] = {0.5 + 0.5 * t, 0.4 + 0.3 * t, 0.3};
+            // 每轮 pred：owner 锚 = 居中内缩到该 GT 当轮 IoU；非 owner dummy
+            std::vector<std::array<float, 4>> preds;
+            preds.reserve(anchors.size());
+            for (const auto& ac : anchors) {
+                const int o = owner_gt(ac, gts);
+                preds.push_back(o >= 0 ? shrink_centered(gts[o], iou_exp[o])
+                                       : kDummyPred);
+            }
+            auto r = asg->assign(anchors, preds, scores, gts);
+            DEBUG_EXPECT_TRUE(r.ok());
+            const auto& res = r.value();
+            const auto st = dose_of(res, gts, preds);
+
+            // ① 结构：分离 ⇒ 每 GT 恒 13、总 39（GT2 掉出即饥饿实锤必红）
+            DEBUG_EXPECT_EQ(st.n_pos, 39);
+            for (int j = 0; j < 3; ++j) DEBUG_EXPECT_EQ(st.pos_gt[j], kTopk);
+            // ④ 阶段A 前提（仅 CQGLW）
+            if (arm == 0)
+                DEBUG_EXPECT_FALSE(
+                    static_cast<CqglwTaaAssigner*>(asg.get())->in_phase_b());
+            // ②③ 逐正样本 soft 金标（per-GT best）+ 每 GT M_gt 金标
+            for (size_t i = 0; i < preds.size(); ++i) {
+                const int j = res.target_gt_inds[i];
+                if (j < 0) continue;
+                DEBUG_EXPECT_FLOAT_EQ(res.target_scores[i], iou_exp[j], 1e-5);
+                if (arm == 0)
+                    DEBUG_EXPECT_FLOAT_EQ(res.target_weights[i], 1.0f, 1e-6f);
+            }
+            for (int j = 0; j < 3; ++j)
+                DEBUG_EXPECT_FLOAT_EQ(st.m_gt[j], 13.0 * iou_exp[j], 1e-4);
+            // GT2 专项：低 IoU 但 soft>0 且恒 0.3（per-GT best）、M_gt 手算 3.9
+            DEBUG_EXPECT_TRUE(st.m_gt[2] > 0.0);
+            DEBUG_EXPECT_FLOAT_EQ(st.m_gt[2], 3.9, 1e-4);
+            m2_series.push_back(st.m_gt[2]);
+
+            const bool ph = (arm == 0)
+                ? static_cast<CqglwTaaAssigner*>(asg.get())->in_phase_b()
+                : false;
+            std::printf("DOSE arm=%s scene=S3 r=%02d phase=%c pos=%d "
+                        "M_gt=%.4f|%.4f|%.4f meanSelIoU=%.4f|%.4f|%.4f\n",
+                        aname, k + 1, arm == 0 ? (ph ? 'B' : 'A') : '-',
+                        st.n_pos, st.m_gt[0], st.m_gt[1], st.m_gt[2],
+                        st.sel_iou[0], st.sel_iou[1], st.sel_iou[2]);
+        }
+        // 摘要：GT2 全程 M_gt 恒 3.90（13×0.3）⇒ ratio=1.0 → VERDICT FLAT
+        const double m2_first = m2_series.front(), m2_last = m2_series.back();
+        print_verdict("S3", aname, m2_first > 0.0 ? m2_last / m2_first : 0.0,
+                      "GT2 M_gt 末/首（恒3.90=13×0.3不饿）, 阈值0.7");
+    }
 }
 
 // ==============================================================================
