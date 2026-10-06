@@ -1297,3 +1297,26 @@ target_link_libraries(test_batch_visualizer PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 add_test(NAME test_batch_visualizer COMMAND test_batch_visualizer)
+
+# ------------------------------------------------------------------------------
+# 「多图不学」数据管线定责探针（apple COCO 741 图，TrainAttribDataset 把评估池
+# 换成 train_vis 80 + val 75，device=RHI/DX12 demo 默认 run，epochs=100 /
+# batch 16 / val_interval=10 / val_samples=4；smoke 短跑模式 argv[1]=smoke）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_train_attrib_probe
+    SOURCES test_yolov8_train_attrib_probe.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_train_attrib_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_train_attrib_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # device=RHI/DX12 复现关键：须链 DX12 后端（同 test_conv_bn_silu_fusion 写法）
+    target_link_libraries(test_yolov8_train_attrib_probe PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_yolov8_train_attrib_probe COMMAND test_yolov8_train_attrib_probe)
