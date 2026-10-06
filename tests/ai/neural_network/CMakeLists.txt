@@ -1338,3 +1338,20 @@ target_link_libraries(test_assigner_multigt_dose PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 add_test(NAME test_assigner_multigt_dose COMMAND test_assigner_multigt_dose)
+
+# ------------------------------------------------------------------------------
+# 多 GT 剂效应 Yolov8Loss 梯度剂量测试（解析梯度归一分母定位：640 合成场景
+# nGT=1/2/3/5/7 三权重隔离量 box/cls/dfl 剂量曲线，A/B 四臂 neg_cls_denom/
+# cls_loss_on_negatives/assigner_type 对拍，手推金标①-⑩，DOSE_LOSS/VERDICT_LOSS
+# 判读行打印；硬断言只覆盖金标与曲线方向 ±5% 宽松断）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_loss_multigt_dose
+    SOURCES test_yolov8_loss_multigt_dose.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_yolov8_loss_targeted）：库内 GPU 专属 TU 引 GLEW 符号
+target_link_libraries(test_yolov8_loss_multigt_dose PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_loss_multigt_dose COMMAND test_yolov8_loss_multigt_dose)
