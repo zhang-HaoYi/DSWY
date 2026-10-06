@@ -300,7 +300,7 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 
 **单图 87% 废框结论（2026-09-22）（历史记录，2026-09-26 还原后中心门控/min_iou 已移除）**：中心在 GT 外 + `min_iou` 无效 + 日志 `negMax≈0.87` ⇒ 废框是 **高置信负样本**（曾为正、中心漂出后历史 soft 分残留），**不是 TAA 正样本**。640 方图下 train/infer decode 等价。**长跑**：500 epoch、ep300 已 `negHi=0`、`negMax=0.255637`。**冻结清单（⚠ 2026-10-05 勘误）**：cls `÷tss`、关负样本 BCE、box/DFL×soft 三条仍有效；「不改 ÷na」由 `neg_cls_denom` 三态键取代（0 态逐位复现旧行为）；「去 DFL 线性旁路」经官方取证后已定稿执行（见上 DF clamp 现行语义）。
 
-**`serialize_config` 配置回环语义（2026-10-05，`1c707f7a` 定稿）**：定位 = **checkpoint 恢复完整状态**——原六键（type/三权重/num_classes/reg_max）之外补齐白名单 18 键（成员键恒输出含缺省值、map-only 键有才写）+ `cls_loss_on_negatives`/`block_order`/`assigner_type` 三个运行键；回环 serialize → setup → 二次 serialize 逐字节一致（`test_yolov8_loss_targeted` B4 钉住）。`read_float` 支持 double/float/**int** 三类型（修 int 字面量被静默吞，与 pos/monitor 读回口径对齐）。
+**`serialize_config` 配置回环语义（2026-10-05，`1c707f7a` 定稿）**：定位 = **checkpoint 恢复完整状态**——原六键（type/三权重/num_classes/reg_max）之外补齐白名单 **19 键**（2026-10-06 `f578f8bd` 增 `denom_scope`；成员键恒输出含缺省值、map-only 键有才写）+ `cls_loss_on_negatives`/`block_order`/`assigner_type` 三个运行键；回环 serialize → setup → 二次 serialize 逐字节一致（`test_yolov8_loss_targeted` B4 钉住）。`read_float` 支持 double/float/**int** 三类型（修 int 字面量被静默吞，与 pos/monitor 读回口径对齐）。
 
 **reg 梯度链（2026-10-05，`488b745b` 四处系统性错误已修）**：①`bbox_ltrb_to_cxcywh_backward` 绝对像素约定 `d_l=+0.5·d_cx−d_w`（旧 d_cx 反号）②`d_dec=−stride·d_abs`（旧 ÷stride 差 256×）③`ciou_grad` IoU 项活跃条件 + `(union+inter)` 因子 + `∂p_area` 三重补全 ④shape 项 8/π² 系数 + alpha−iou 耦合项。**验收规则（ADR）**：金标只能是官方源码或手算——「移植自旧分支生产验证」不作金标；梯度对拍容差紧容差逐超限归因标定（FD 噪声底 = 总 loss float32 ulp/2h，隔离臂全闭合是解析链无 bug 的直接证据）。回归基线：`test_yolov8_ciou_probe` 分项 ≤1e-4、box-only e2e ≤1.5e-4；A 组正锚 task_aligned 容差收紧至 7.5e-3。
 
@@ -315,6 +315,24 @@ public:
     std::string format_loss() const override;
 };
 ```
+
+### 归一化口径与 `denom_scope`（2026-10-06，`f578f8bd`）
+
+**问题（「多图不学」根因候选 P1）**：原实现为**每样本私有分母**——box/DFL ÷ 该样本 `wsum`、cls_pos 缺省 ÷ 该样本 `max(num_pos,1)`、cls_neg 缺省（动态）÷ 该样本 `max(num_pos,1)`。Trainer detect 分支整批前向后**逐样本 compute+gradient**（dag_trainer.cpp:1507-1555），损失求和、梯度 ×1/nb——后果：同一 batch 内 nGT=5 的图每锚 box/cls 梯度只有 nGT=1 图的 **1/5**（批内相对剥夺），且该图负样本 cls 压制力 ∝1/nGT。apple 实测剂量曲线（nGT=1→IoU 0.764 / 2-4→0.222 / ≥5→0.048 全灭）与此吻合（`test_yolov8_loss_multigt_dose`，金标①~⑰ 手算）。
+
+**官方对照（GitHub ultralytics@main `utils/loss.py`，jsDelivr 镜像取源）**：`v8DetectionLoss` 用**批级共享分母** `target_scores_sum = target_scores.sum()`（全 batch 正样本软目标和）——cls（全锚 BCE 含负锚）/box/DFL 共用一个分母，批内图与图每锚梯度强度相同。附官方 TAL 实况（`utils/tal.py`）：class 默认 topk=13 但 loss 构造传 `tal_topk=10`；soft=per-GT 归一 align×max_overlap 一次成型；冲突锚归最高 IoU 的 GT；align 用 CIoU clamp≥0；候选池有小框边长下限 `stride_val`。
+
+**开关**：白名单第 19 键 `denom_scope`，值 `sample`（**缺省，位级=旧行为**——FNV/hex 基线铁证）| `batch`（同一分母量跨批求和：box/DFL ÷ Σwsum、动态 cls ÷ Σmax(num_pos,1)；`neg_cls_denom=0`（÷na）/`>0` 固定值、`pos_cls_denom>0` 等**非动态键语义不变**）。官方质量口径 Σ(soft×w) 已由阶段③ D_t 臂验证同样平坦，留作后续校准选项。
+
+**batch 口径的两遍协议（硬约束红线，违者破坏魔改分配器语义）**：
+
+> **任何「只读预跑收集 Σ」方案都是错的**——CQGLW 状态（ema/last_neg_max_/q_ema）随 assign 顺序推进，浅拷贝预跑（assign_readonly / set_eval_mode 预演）会让全批样本面对批前状态。**唯一合法 = 两遍真实 assign**：pass1 逐样本 `compute`（训练态真实 assign，结果写**多槽缓存**并自动累加 Σ）→ `set_batch_denom_ready()` → pass2 逐样本 `gradient`（按键匹配消费槽、消费批分母，槽命中**不再 assign**）。
+
+- API：`Yolov8Loss` 非虚方法 `begin_batch_denoms()` / `set_batch_denom_ready()`（先例 `set_eval_mode`）；Trainer 在 detect 分支按 `denom_scope()=="batch"` 分岔，pass1/pass2 样本序严格一致，loss 标量取 pass1 返回值、×1/nb 批均值语义不动。
+- 不变式：**每样本每步恰好 1 次 assign**（`assign_invoke_count` pass1/pass2 差分断言钉死，`test_assigner_multigt_dose` / R2a 探针在盯）；多槽缓存生命周期 = 一批。
+- eval 恒 `sample` 口径（evaluate_loss 逐样本无批上下文；探针 val_loss 窗口基线不断）——train/val 分母口径差异为已知注记录案。
+- 已知遗留：空 target 样本 compute 早退（不入 Σ、assign 落 pass2）中风险待补测；batch 口径下显示 loss 用样本分母/梯度用批分母为有意分叉。
+- 验收：`test_yolov8_loss_multigt_dose` 批臂 flat=1.00000000 对拍阶段③分析金标；`test_batch_grad_scale` FNV + `test_yolov8_loss` hex 基线证明 sample 路径零变化。
 
 ## 目标分配器
 

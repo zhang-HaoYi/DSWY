@@ -3,7 +3,32 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-05
+**更新日期**: 2026-10-06
+
+## [Unreleased] - 2026-10-06
+
+> 本段汇总「多图不学」排查第二程全周期（2026-10-05 夜 ~ 10-06，提交 dd2c6699 → f578f8bd 共 10 条）。定责链结论：**batch 无罪、分配器无罪、loss 归一化「批内相对剥夺」定罪（候选根因 P1）**；修复=阶段① `denom_scope` 批级共享分母两遍协议（缺省 sample 位级保旧），因果实训 A/B 待跑。
+
+### ✨ Added
+
+- **feat(nn) · `denom_scope` 批级共享分母两遍协议（阶段①，`f578f8bd`，质量门 9 项全过 P0 空 + 父侧亲跑 11+37+4+34 全绿）**：白名单第 19 键 `denom_scope=sample|batch`，缺省 sample **位级保旧**（`test_batch_grad_scale` FNV 基线 + `test_yolov8_loss` 34 hex 基线铁证）；batch 口径=**同一分母量跨批求和**（box/dfl÷Σwsum、动态 cls÷Σmax(num_pos,1)，÷na/固定值等非动态键语义不变）——消灭「每样本私有分母 → 同批内 nGT=5 图每锚梯度弱 5×」的批内相对剥夺（官方 ultralytics v8DetectionLoss 为批级共享分母 target_scores_sum，jsDelivr 镜像在线取源核实）。**硬约束（红线 ADR）：任何只读预跑收集 Σ 都是错的——CQGLW 状态随 assign 顺序推进，浅拷贝预跑破坏魔改语义；唯一合法=pass1 compute 真实 assign 写多槽收 Σ → pass2 gradient 消费槽，每样本每步恰 1 次 assign**（assign_invoke_count 差分断言钉死）。eval 恒 sample 口径（探针 val_loss 窗口不断）；分配器文件零改动；Trainer detect 分支按 scope 分岔（loss 标量取 pass1、×1/nb 批均值不动）。遗留：空 target 样本 compute 早退不入 Σ、assign 落 pass2（次数不变式成立但状态序有偏，中风险待补测）；batch 口径下显示 loss 用样本分母/梯度用批分母为注释备案的有意分叉；官方质量口径 Σ(soft×w) 留作后续校准选项（阶段③ D_t 臂已验证同样平坦）
+- **test(nn) · `test_yolov8_loss_multigt_dose`（10→11 例，`6f23c9af` + 阶段③ `600f050c` + 阶段①真臂）**：隔离解析梯度按锚归属分组，nGT=1/2/3/5/7 剂量轴 × 四档配置 A/B——**定罪实测**：box/cls_pos per_anchor=1/nGT 图级守恒、cls_neg 缺省图级亦 1/nGT（culprit=动态 ÷max(num_pos,1)）、÷na 档全平（1.0000/1.0062，微差=负锚池收缩 8400−13n）；**阶段③ batch 臂分析性重标**：混批按 D_w=195 / D_t=131.4644 / 官方式负锚三档重标全 FLAT（每锚比 0.99999999、私有对照反向金标恰 7.0000）——金标 ①~⑰ 共 17 处手算，含 D_t 跨尺度 topk 截断勘误（4+4+5/8，质量门独立重排候选验证非凑绿）；阶段①真臂 flat=1.00000000 与分析金标逐位对拍
+- **test(nn) · `test_assigner_multigt_dose`（12→15 例，`bd351eca` + P1 检出力修复轮 `ea2d6a8d`，复审四类突变全红 P1 关闭）**：CQGLW_TAA vs 纯官方 task_aligned 同输入对拍，分离大框/小框/簇内顺序/状态机轨迹/真实几何五场景——**每 GT 监督质量 M_gt 剂量曲线两臂全平（nGT 1→7 恒 11.0500）**、30 轮训练轨迹三 GT 同步收敛**无旋转饥饿**（q_align 记忆反压换人 12|3|10 < 官方 21|11|23）⇒ **单次 assign 层无多 GT 缺陷**；修复轮补 S1 异质 IoU per-GT soft、S2 异尺寸 w_geo、C 场景 sel_iou 归属、S3 非对称饥饿四断言（全局 best/首 GT 对角线/错归属/劣 GT 掉出四类突变必红）
+- **test(nn) · `test_yolov8_train_attrib_probe`（`6e4f5982`）**：T2 数据管线定责探针——TrainAttribDataset 覆写 val split= train_vis 80 + val 75（train/test 透传不污染训练），忠实 demo 默认 DX12 100ep/val_samples=4，[VAL-VIS] idx 归侧判读 A/B；驱动了本次定责链的完整训练观测
+- **test(nn) · batch4 测试三件套 + DX12 BN 定案（前程积压 `dd2c6699`/`17212c0e`/`2a29d7c0`/`1985dad1`）**：`test_batch4_operator_targeted` 9/9（conv2d/detect_head 前后向逐位、BN 金标 7.75e-7、c2f 重复样本等价+梯度求和）+ `test_gpu_bn_batch_crosssample`（混样本变化 max_diff=0.75478 与 CPU 逐值相同——**「DX12 BN 训练态退化」假设排除**）
+
+### 🔍 Diagnostics · 「多图不学」定责链
+
+- **定责矩阵（apple-forked 741 图，100ep 完整跑 40 观测）**：nGT=1 → IoU 均 0.764（17/19≥0.5，train/val 双侧）；nGT=2-4 → 0.222（部分学会）；nGT≥5 → 0.048 **全灭**——按每图框数分层的剂量效应，**batch 嫌疑出局**（batch16 单框照样 0.76+，原「单图过拟合完美 vs 多图不学」前提中 batch=1 与单框图混杂）；框数有独立杀伤（nGT=2 大框 412-452px 也只 0.30-0.44，小目标是混杂放大器：9+框中位 81px vs 单框 482px）
+- **批内 IO 警告定性（补充线索闭环）**：`|WAR| 批内IO可见化` 首次必现于首验证、与 batch 无关——`evaluate_loss` 逐样本 → `forward_impl_`（dag_trainer.cpp:1868）裸 `begin_batch` 无 Prologue → 输入图批内上传 + epoch 尾 optimizer.step 置版本致验证首访 `ensure_params_on_gpu` 批内重传（conv_1 448B）；**验证路径结构签名、非「多图不学」区分信号**（学习/不学习 run 均打）；配套取证发现 `print.cpp:805` 在 `log_enable=false` 时 `_war/_err/_inf` 只上控制台不落盘（日志目录全 |LOG| 佐证）；`forward_impl_` 补 Prologue 方案仍待裁决
+- **pos=13×nGT 口径澄清**：`topk_=13` 每 GT 各发 13 正锚的规格（头注「单 GT 恰读 13」），100ep 零零正样本告警/零兜底/零 assign 失败——「多 GT 争抢 13」假设否定；**观测缺陷**：批次日志只显示最后一个样本的 pos（yolov8_loss.cpp:741 自认），pos 恒为 13×末样本 GT 数
+- **官方源码对照（GitHub ultralytics@main，jsDelivr 镜像；raw/github 直连 Transport error）**：`utils/loss.py` v8DetectionLoss 批级共享分母三式 + `utils/tal.py` 官方 TAL 要点（class 默认 topk=13 但 loss 传 tal_topk=10、soft=per-GT 归一 align×max_overlap 一次成型、冲突锚归最高 IoU、align 用 CIoU clamp≥0、候选小框边长下限 stride_val=16、新 topk2）——本仓头注「官方值13」仅对 class 默认成立
+
+### 🔧 Changed · Tests
+
+- **白名单 18→19 键计数同步**：`test_yolov8_loss_targeted` +8（纯计数/注释）、`test_yolov8_pos_denom_fix_probe`/`test_yolov8_cls_decouple_probe` 各 ±4（纯注释）——无语义扩散（质量门逐行核）
+
+---
 
 ## [Unreleased] - 2026-10-05
 

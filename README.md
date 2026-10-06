@@ -3,13 +3,21 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.34
-**更新日期**: 2026-09-26
+**更新日期**: 2026-10-06
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
 ## 当前要点
+
+### 「多图不学」定责链闭环 + denom_scope 批级共享分母（2026-10-06，提交 dd2c6699 → f578f8bd）
+
+- **定责结论（apple 741 图 100ep 完整跑 40 观测 + 三套剂量单元测试）**：模型效果按**每图 GT 数**单调恶化（nGT=1 → IoU 0.764 / 2-4 → 0.222 / ≥5 → 0.048 全灭）；**batch 无罪**（batch16 单框照样 0.76+，原前提中 batch=1 与单框图混杂）；**分配器无罪**（`test_assigner_multigt_dose` 15 例：两臂 M_gt 剂量曲线全平、30 轮轨迹无旋转饥饿、四类突变复审全红）；**loss 归一「批内相对剥夺」定罪为候选根因 P1**（`test_yolov8_loss_multigt_dose`：每样本私有分母 → 同批内 nGT=5 图每锚梯度弱 5×、cls_neg 图级亦∝1/nGT；官方 ultralytics 为批级共享分母 target_scores_sum——GitHub 源经 jsDelivr 镜像在线核实）
+- **修复=阶段① `denom_scope`（`f578f8bd`，白名单 19 键）**：缺省 `sample` **位级保旧**（FNV/hex 基线铁证）；`batch`=两遍协议——pass1 逐样本 compute **真实 assign 写多槽收 Σ** → pass2 gradient 消费槽（**硬约束红线：任何只读预跑收集都错——CQGLW 状态随 assign 顺序推进，唯一合法=两遍真实 assign，每样本每步恰 1 次 assign 有差分断言**）；box/dfl÷Σwsum、动态 cls÷Σnum_pos、非动态键不变；eval 恒 sample（探针 val_loss 窗口不断）；分配器文件零改动
+- **阶段③ 概念验证（`600f050c`）**：混批分析性重标三档 D 候选（D_w=195/D_t=131.4644/官方式负锚）全 FLAT（0.99999999），私有对照反向金标恰 7.0——金标①~⑰ 17 处手算（含跨尺度 topk 截断勘误，质量门独立重排验证）
+- **配套观测事实**：批内 IO 警告=验证路径缺 Prologue 的确定性签名（与 batch 无关、非区分信号；`forward_impl_` 补 Prologue 仍待裁决）；`log_enable=false` 时 `_war/_err/_inf` 只上控制台不落盘；pos=13×nGT 是 topk=13 设计行为且批次日志**只显示末样本**；官方 TAL 实况（topk 经 loss 传 10、冲突归最高 IoU、align 用 CIoU、小框候选下限 stride_val=16）
+- **待办**：**apple 短程 A/B 实训（denom_scope=batch vs sample，用户执行中）**——B 臂 nGT≥5 IoU 抬升且单框不回退 ⇒ 根因坐实；空 target 两遍协议中风险补测；官方质量口径 Σ(soft×w) 校准选项
 
 ### CQGLW_TAA + Yolov8Loss 全面针对性测试 + 三修复（2026-10-05 合入，任务全周期 10-04~10-05）
 
@@ -35,7 +43,7 @@
 - **R4 质量分层 + 日志死锁修复**：阶段A soft 改 `soft=pow(iou/iou_best, soft_gamma)×iou_best`（`soft_gamma` 默认 6.0，正样本均 t 降到 0.328，塌陷提速、EMA 门历史首次打开 ema=0.4885）；`print.cpp` 日志 size 分割死锁修复（原持 `file_mutex_` 重入归档 49 次全失败从不分段；修为检查不持写锁、先 flush 后分割、写失败不丢条）
 - **R5 阶段A soft 线性下限（方案甲，2026-09-28）**：`soft=max(幂律项, soft_floor×iou)`，新键 `soft_floor` 默认 0.5——修 R4 把「conf 最佳锚」（val 可见框来源）的 t 压到 ≈0.304、100 轮跌破检测线 0.25 好框消失的问题；可见锚 t 下限 0.5×iou×w 不破线，废锚仍被幂律压住（2026-09-28 验收：280 轮废框全灭、好框 0.91 稳）
 - **R6 align EMA 滑窗 + q_ema 加权负样本（B2b 归因实验转正，2026-09-28）**：`align_ema`（λ=0.9）——阶段B 选样键由本轮 align 改为 per-anchor `q_align` 记忆，w/soft 仍用本轮 align；`falloff_boost`（k=5.0）——非正样本 `target_weights=1+(k−1)×q_ema`，with_grad 梯度 ×w，**÷na 全局分母与正样本链不动**；**beta=2 预设定稿**（模块默认 β 仍 6，预设 `loss.params` 覆盖为 2；B2b 实验：β 6→2 后 negMax 从停滞变持续下降 ⇒ 「换人托底」假说成立）
-- **配置驱动穿透**：`assigner_type` 与白名单键跨 setup **累积**（缺键保留旧值）；优先级 `cfg.assigner_params` > TrainConfig 显式 > 网络 JSON `loss.params` > 模块内建默认；白名单 **18 键**（2026-10-05 口径）：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost, falloff_skip_starved_gt, monitor_interval, cls_monitor_interval, pos_cls_denom, neg_cls_denom`；默认分配器三处切 `cqglw_taa`
+- **配置驱动穿透**：`assigner_type` 与白名单键跨 setup **累积**（缺键保留旧值）；优先级 `cfg.assigner_params` > TrainConfig 显式 > 网络 JSON `loss.params` > 模块内建默认；白名单 **19 键**（2026-10-06 口径，`f578f8bd` 增 `denom_scope`）：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost, falloff_skip_starved_gt, monitor_interval, cls_monitor_interval, pos_cls_denom, neg_cls_denom, denom_scope`；默认分配器三处切 `cqglw_taa`
 - **测试基线**（2026-10-05 R3 全量回归后）：`test_assigner` **40**、`test_yolov8_loss` **34**、`test_cqglw_taa_targeted` **49**、`test_yolov8_loss_targeted` **37**；task_aligned hex 基线 `total=0x41B8CA1C box=0x3F551B71 dfl=0x41300FC2`；已知遗留：`test_dataset` 16/17（c490a21d 断言滞后）、`test_message_comprehensive` phase1 格式验证既有错配 + phase2 本机会挂死、dag_trainer 每 100 epoch 的 `_log` 副本两轮运行均缺失（根因未定）；GLEW 缺链（config/yolov8_config 等 12 目标）已于 R3 修复
 
 ### YOLOv8 loss 冻结项（勿再动，2026-09-22 排查教训；⚠ 2026-10-05 勘误见各条）
