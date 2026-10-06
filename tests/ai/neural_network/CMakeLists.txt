@@ -1320,3 +1320,21 @@ if(WIN32)
     )
 endif()
 add_test(NAME test_yolov8_train_attrib_probe COMMAND test_yolov8_train_attrib_probe)
+
+# ------------------------------------------------------------------------------
+# 多 GT 剂效应分配器测试（CQGLW_TAA vs 纯官方 task_aligned 同输入对拍：
+# 分离大框/小框剂量曲线、簇内顺序偏置置换守恒、状态机阶段A/B 选样键差分、
+# 训练轨迹旋转饥饿、样本身份记忆隔离、instances.json 真实几何抽检；
+# DOSE/VERDICT 判读行打印，硬断言只覆盖 pos/公式金标/状态机/记忆/守恒）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_assigner_multigt_dose
+    SOURCES test_assigner_multigt_dose.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_assigner_multigt_dose PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_cqglw_taa_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_assigner_multigt_dose PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_assigner_multigt_dose COMMAND test_assigner_multigt_dose)
