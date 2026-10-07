@@ -693,9 +693,11 @@ DEBUG_TEST(churn_probe, churn_s4_align_ema_window_direction) {
 //   (c) 双开臂：两键同开。
 // 对照基线 = S1 dense-A 实测 meanJ=0.4284 / meanFlip=0.1671（同种子同序列，
 // 臂间唯一差异 = configure 新键 ⇒ 度量差异可全部归因于开关本身）。
-// 硬断言（用户验收硬指标）：ema 臂 meanJ > 0.7；对照预期断言：ema 臂
-// meanFlip < 0.05——**两都断言**，任一不过则测试红（不放宽阈值，如实红）。
-// iou 臂/双开臂：域断言（rows/phase_ok/数值域）+ 打印（方向性观察，不断言大小）。
+// 硬断言（用户验收硬指标，2026-10-07 裁决）：ema 臂 meanJ > 0.7。
+// meanFlip 断言为方向性下限：必须显著优于基线 0.1671（初版 <0.05 为用户
+// 拍值，已由用户撤回——0.089 定为阶段成果，硬指标只有 J>0.7）。
+// iou 臂/双开臂/λ=0.95/0.99 探边界臂：域断言（rows/phase_ok/数值域）+
+// 打印（方向性观察，不断言大小——λ 扫描结论由用户按打印值裁决）。
 DEBUG_TEST(churn_probe, churn_s5_switch_arms) {
     const Scene dense = make_dense_scene();
 
@@ -739,15 +741,43 @@ DEBUG_TEST(churn_probe, churn_s5_switch_arms) {
                                       kBoxAmp, kLogitAmp, kSeedDense, "S5_both",
                                       /*print_rows=*/false);
 
+    // (d)(e) λ 加长探边界臂（2026-10-07 裁决：顺手试 0.95/0.99，只打印不设
+    // 大小断言——判据由用户按打印值裁：flip<0.05 且 J>0.65 → 参数换挡；
+    // J<0.65 → 0.9 是甜点；flip 不动 → 换人另有来源）
+    CqglwTaaAssigner a_ema95;
+    {
+        std::map<std::string, std::any> p;
+        p["stage_a_score_ema"] = 0.95;
+        a_ema95.configure(p);
+    }
+    DEBUG_EXPECT_FLOAT_EQ(a_ema95.stage_a_score_ema(), 0.95f, 1e-6f);
+    const ChurnRun r_ema95 = run_churn(a_ema95, dense, /*want_b=*/false, kS1T,
+                                       kBoxAmp, kLogitAmp, kSeedDense, "S5_ema95",
+                                       /*print_rows=*/false);
+
+    CqglwTaaAssigner a_ema99;
+    {
+        std::map<std::string, std::any> p;
+        p["stage_a_score_ema"] = 0.99;
+        a_ema99.configure(p);
+    }
+    DEBUG_EXPECT_FLOAT_EQ(a_ema99.stage_a_score_ema(), 0.99f, 1e-6f);
+    const ChurnRun r_ema99 = run_churn(a_ema99, dense, /*want_b=*/false, kS1T,
+                                       kBoxAmp, kLogitAmp, kSeedDense, "S5_ema99",
+                                       /*print_rows=*/false);
+
     // 基线对照打印（各臂 CHURN_SUMMARY 已由 run_churn 打出；此行汇总对照）
     std::printf("CHURN_S5 compare baseline(S1 dense-A)=0.4284/0.1671 "
-                "ema=%.4f/%.4f iou=%.4f/%.4f both=%.4f/%.4f\n",
+                "ema=%.4f/%.4f iou=%.4f/%.4f both=%.4f/%.4f "
+                "ema95=%.4f/%.4f ema99=%.4f/%.4f\n",
                 r_ema.mean_j, r_ema.mean_flip,
                 r_iou.mean_j, r_iou.mean_flip,
-                r_both.mean_j, r_both.mean_flip);
+                r_both.mean_j, r_both.mean_flip,
+                r_ema95.mean_j, r_ema95.mean_flip,
+                r_ema99.mean_j, r_ema99.mean_flip);
 
-    // 域断言（三臂）：表格完整、阶段臂符合期望、度量数值域合法
-    for (const ChurnRun* r : {&r_ema, &r_iou, &r_both}) {
+    // 域断言（五臂）：表格完整、阶段臂符合期望、度量数值域合法
+    for (const ChurnRun* r : {&r_ema, &r_iou, &r_both, &r_ema95, &r_ema99}) {
         DEBUG_EXPECT_EQ(r->rows, kS1T);
         DEBUG_EXPECT_TRUE(r->phase_ok);
         for (int k = 0; k < kS1T; ++k) {
@@ -757,9 +787,11 @@ DEBUG_TEST(churn_probe, churn_s5_switch_arms) {
             DEBUG_EXPECT_LE(r->flips[k], 1.0);
         }
     }
-    // 硬断言（ema 臂，用户验收硬指标）：meanJ > 0.7 且 meanFlip < 0.05——都断言
+    // 硬断言（ema 臂，用户验收硬指标）：meanJ > 0.7；
+    // flip 方向性下限：必须显著优于基线 0.1671（初版 <0.05 为拍值已撤回，
+    // 0.089 经用户裁决定为阶段成果；见 696-698 行注释）
     DEBUG_EXPECT_GT(r_ema.mean_j, 0.7);
-    DEBUG_EXPECT_LT(r_ema.mean_flip, 0.05);
+    DEBUG_EXPECT_LT(r_ema.mean_flip, 0.1671);
 }
 
 // ==============================================================================
