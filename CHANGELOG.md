@@ -3,7 +3,19 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-06
+**更新日期**: 2026-10-07
+
+## [Unreleased] - 2026-10-07
+
+> 本段汇总 DAGTrainer 模型保存逻辑重构 + YOLOv8 训练 demo 模型名与预设解耦两项改动（已实现并通过编译）。
+
+### 🔧 Changed
+
+- **feat(nn) · DAGTrainer 模型保存「两次保存」重构（`src/AI/neural_network/training/dag_trainer.cpp`）**：删除训练循环内每个 epoch 的无条件模型导出（原 L1795-1806），消除「保存次数随轮次重复」的问题；改为与 `src/ai_network/api/full_trainer.cpp` 既有约定一致的两次保存语义——`{model_name}_best.{ext}`（最优模型）：基准 metric = 该轮 val_loss（有验证结果时），否则回退训练 avg_loss（val_interval=0 或 val 评估失败/集为空时），metric 创新低即用当前权重覆盖导出（不持有权重副本），受 `cfg.export_cfg.enabled` 门控；`{model_name}_final.{ext}`（最后模型）：训练结束时导出一次（原 export_on_finish 导出点）。best 导出失败仅 `print(MES::_err)` 告警不中断训练——中断会使已完成 epoch 作废，后续更低 metric 轮次仍可覆盖出正确 best。
+
+### 🐛 Fixed
+
+- **fix(examples) · YOLOv8 训练 demo 模型名与预设解耦（`examples/yolov8_demo/train_yolov8.cpp`）**：修 bug——此前选网络预设会顺带覆盖 `app_cfg.model_name`（输出模型名），用户自定义名被冲掉；且 `start_training` 预设匹配失败回退时也会改写 model_name。现在 model_name 是独立的输出名称（决定 `res/models/<model_name>/` 目录与导出文件名），预设（MODEL_PRESETS）只决定网络结构。新增 `TrainAppConfig::selected_preset_name` 记录显式选择，`start_training` 预设解析优先级 = 显式选择（selected_preset_name）> 按 model_name 匹配（旧行为兼容）> 默认预设回退；所有回退不改写 model_name。
 
 ## [Unreleased] - 2026-10-06
 

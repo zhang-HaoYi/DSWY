@@ -64,6 +64,7 @@
 #include <filesystem>
 #include <sstream>
 #include <iomanip>
+#include <limits>
 
 namespace AI::neural_network::training {
 
@@ -1421,6 +1422,14 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     }
     
     ModelExporter exporter(cfg.export_cfg);
+    // best/final 导出公共参数：名字沿用 cfg.model_name 兜底 config_.name 的惯例，
+    // 目录 checkpoint_dir 为空时兜底默认模型目录（与训练结束导出点既有写法一致）
+    std::string export_name = cfg.model_name.empty() ? config_.name : cfg.model_name;
+    std::string export_dir = cfg.checkpoint_dir.empty()
+        ? ModelManager::get_default_base_dir().string() : cfg.checkpoint_dir;
+    // best 跟踪基准：该轮 metric（本轮有 val_loss 看 val_loss，否则回退训练 avg_loss）
+    // 创新低时立即用当前 operators 覆盖导出 _best；初始取最大值保证首轮必落盘一份 best
+    float best_metric = std::numeric_limits<float>::max();
     auto train_start = std::chrono::steady_clock::now();
 
     // ── 训练循环 ──
@@ -1751,6 +1760,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         float avg_loss = (total_samples > 0)
             ? epoch_loss / static_cast<float>(total_samples) : 0.0f;
         result.losses.push_back(avg_loss);
+        // 本轮 best 基准用的 val 信息：默认视为本轮无 val（best 回退看训练 avg_loss），
+        // 仅当下方 val 评估成功时覆写
+        bool has_val_loss = false;
+        float val_loss = 0.0f;
 
         if (metrics_collector) {
             metrics_collector->record_epoch(epoch, avg_loss, 0.0f, optimizer.learning_rate());
@@ -1792,18 +1805,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
         }
 
-        if (cfg.export_cfg.enabled) {
-            auto exported = exporter.export_all_formats(
-                operators, 
-                cfg.model_name.empty() ? config_.name : cfg.model_name,
-                cfg.checkpoint_dir);
-            if (exported.ok()) {
-                result.exported_files.insert(
-                    result.exported_files.end(),
-                    exported.value().begin(),
-                    exported.value().end());
-            }
-        }
+        // （每 epoch 无条件导出模型已移除：原逻辑会反复覆盖保存几十次，
+        //   改为下方 best/final 两次保存语义——_best 创新低即导出、_final 结束导出）
 
         // ── val 纯推理评估（val_loss）+ 可视化（image 数据集）──
         if (cfg.val_interval > 0 && (epoch + 1) % cfg.val_interval == 0) {
@@ -1824,6 +1827,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 if (ev.ok()) {
                     result.val_losses.push_back(ev.value());
                     result.val_epochs.push_back(epoch + 1);
+                    // 记录本轮 val_loss 供 best 跟踪判定（val 轮只看 val_loss 基准）
+                    has_val_loss = true;
+                    val_loss = ev.value();
                     std::printf("[val] Epoch %d | val_loss= %.6f | %zu samples\n",
                         epoch + 1, ev.value(), val_idx.size());
                 } else {
@@ -1843,6 +1849,31 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     std::string save_path = save_dir + "/val_epoch_" + std::to_string(epoch + 1);
 
                     run_inference_vis_(*dds, val_idx, cfg.val_conf, save_path, "", 0, metrics_collector.get());
+                }
+            }
+        }
+
+        // ── best 模型跟踪导出（每轮至多一次，_best 后缀命名与 full_trainer 约定一致）──
+        // 基准选择：本轮成功取得新 val_loss 时只看 val_loss（验证指标更能反映泛化，
+        // 也避免同轮 val 与训练 loss 双重导出）；未触发 val / val 集为空 / val 评估
+        // 失败时回退训练 avg_loss。metric 创新低时立即用当前 operators 覆盖导出 _best，
+        // 不在内存里另存权重副本——磁盘上的 best 始终是历史最优快照
+        if (cfg.export_cfg.enabled) {
+            float metric = has_val_loss ? val_loss : avg_loss;
+            if (metric < best_metric) {
+                best_metric = metric;
+                auto exported = exporter.export_all_formats(
+                    operators, export_name + "_best", export_dir);
+                // best 是增量优化产物：导出失败仅告警不中断训练——中断会让已完成的
+                // epoch 全部作废，而后续更低 metric 的轮次仍有机会覆盖出正确的 best
+                if (exported.ok()) {
+                    result.exported_files.insert(
+                        result.exported_files.end(),
+                        exported.value().begin(),
+                        exported.value().end());
+                } else {
+                    print(MES::_err, "DAGTrainer::run: best 模型导出失败（{}）",
+                          exported.message());
                 }
             }
         }
@@ -1919,14 +1950,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         }
     }
 
-    // 训练结束时导出模型
+    // 训练结束时导出最终模型（_final，与训练中的 _best 最优快照区分）
     if (cfg.export_cfg.enabled && cfg.export_cfg.export_on_finish) {
-        std::string output_dir = cfg.checkpoint_dir.empty() ? 
-            ModelManager::get_default_base_dir().string() : cfg.checkpoint_dir;
         auto exported = exporter.export_all_formats(
-            operators,
-            cfg.model_name.empty() ? config_.name : cfg.model_name,
-            output_dir);
+            operators, export_name + "_final", export_dir);
         if (exported.ok()) {
             result.exported_files.insert(
                 result.exported_files.end(),

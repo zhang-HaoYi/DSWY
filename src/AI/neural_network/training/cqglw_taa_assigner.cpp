@@ -4,8 +4,11 @@
 // 0. assign() 开头更新 negMax 的 EMA（用上一次的 last_neg_max_）→ phase_b 判定
 // 1. 候选：anchor 网格中心 ∈ GT 且 IoU>0；对齐官方 select_candidates_in_gts
 //    per-GT 记 best_align_gt（仅候选参与统计）
-// 2. 选择：阶段A 按 score 降序、阶段B 按 q_align 滑窗对齐记忆降序（R6 特性 A——
-//    q_align 在 align 算完后、选样前先更新（λ=align_ema 默认 0.9），选样键由历史主导），每 GT 取 topk（已分配跳过）
+// 2. 选择：阶段A 按 score_ema 滑窗键降序（A2——键 stage_a_score_ema λ 缺省 0 时与
+//    本轮 score 逐位等价位级保旧）、阶段B 按 q_align 滑窗对齐记忆降序（R6 特性 A——
+//    q_align 在 align 算完后、选样前先更新（λ=align_ema 默认 0.9），选样键由历史主导），
+//    每 GT 取 topk；冲突归属按 conflict_rule（"order"=先到先得已占跳过缺省保旧、
+//    "iou"=独立 topk+重叠锚归 iou_m 最大者）
 // 3. soft 与权重：
 //    阶段A soft = max((iou_i/iou_best_gt)^γ × iou_best_gt, floor × iou_i)
 //    （相对质量分层 + 线性下限——压正样本总质量回落旧版量级、同时抬住可见锚不跌破
@@ -33,8 +36,9 @@ namespace AI::neural_network::training {
 // ─── configure：从参数 map 读取配置 ───
 //
 // 【可调常量审计（配置驱动完备性，逐项结论）】
-// 用户可调数值（下列 15 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发：
-//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / falloff_boost / falloff_skip_starved_gt / monitor_interval
+// 用户可调数值（下列 17 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发
+// （白名单侧补键属 R2 轮，本文件只认键）：
+//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / stage_a_score_ema / conflict_rule / falloff_boost / falloff_skip_starved_gt / monitor_interval
 // 源码内其余字面量逐一判定为**不开放**（理由如下，勿改）：
 //   • geo_weight 的 gt_diag² ≤ eps_ 退化判断 —— 复用可配置成员 eps_（非字面量）✓
 //   • 阶段A soft 基准门 `!(best_gt > 0.0f)`（assign 内）—— 数学护栏·不开放：
@@ -101,6 +105,28 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     // λ>=1 非法（λ=1 记忆永不吸收新 align → 锁死为陈旧常量 → 平局；
     // >1 发散放大破坏记忆有界性）；<0 产生负键破坏排序语义。非法值拒收保默认 0.9。
     if (align_ema_ < 0.0f || align_ema_ >= 1.0f) align_ema_ = 0.9f;
+    read_float("stage_a_score_ema", stage_a_score_ema_);   // 阶段A 选样键 score EMA 惯性 λ（默认 0.0=关闭）
+    // λ 值域对齐 align_ema 先例：**0 合法** = 关闭滑窗（选样键回到本轮 score——
+    // 0·旧 + 1·score 与本轮 score 逐位等价 ⇒ 缺省位级保旧）；
+    // λ>=1 非法（λ=1 记忆永不吸收新 score → 锁死为陈旧常量 → 平局；>1 发散破坏
+    // 记忆有界性）；<0 产生负键破坏排序语义。非法值拒收保默认 0.0。
+    if (stage_a_score_ema_ < 0.0f || stage_a_score_ema_ >= 1.0f) stage_a_score_ema_ = 0.0f;
+    {
+        // conflict_rule：仅收 "order"/"iou"（std::string 与 C 字面量两型）；
+        // 键缺失不动；非法值（含类型不符/拒收态）一律保 "order"。
+        auto it = params.find("conflict_rule");
+        if (it != params.end()) {
+            std::string v;
+            bool got = false;
+            try { v = std::any_cast<std::string>(it->second); got = true; } catch (...) {
+                try {
+                    const char* s = std::any_cast<const char*>(it->second);
+                    if (s) { v = s; got = true; }
+                } catch (...) {}
+            }
+            conflict_rule_ = (got && (v == "order" || v == "iou")) ? v : std::string("order");
+        }
+    }
     read_float("falloff_boost", falloff_boost_);   // 负样本 q_ema 加权系数 k（默认 5.0）
     // k 值域：**k=1 合法** = 完全关闭（w_neg 恒 1，逐位退化旧行为）；
     // k<1 非法（<0 产生负权重反转压制方向、0<k<1 使高 q_ema 锚被减压语义颠倒）。
@@ -262,6 +288,16 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         } else {
             for (float& q : q_align_) q *= align_ema_;
         }
+        // 阶段A 选样键 EMA score_ema 同款处理（A2）：行/列尺寸不符整列重挂 0，
+        // 否则本路径无候选 ⇒ 全体按非候选 λ·旧 衰减（与主路径非候选分支同式）。
+        if (score_ema_.size() != num_pred) {
+            score_ema_.assign(num_pred, std::vector<float>(num_gt, 0.0f));
+        } else {
+            for (auto& row : score_ema_) {
+                if (row.size() != num_gt) row.assign(num_gt, 0.0f);
+                else for (float& v : row) v *= stage_a_score_ema_;
+            }
+        }
         return mylib::result<AssignerResult>::success(std::move(result));
     }
 
@@ -340,31 +376,99 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         else          q_align_[i] = align_ema_ * q_align_[i];
     }
 
-    // ── 2. 每 GT 按选择键降序取 topk（已分配跳过；不加 tiebreak）──
-    // 阶段A 键 = score（GT 类置信度，不变）；阶段B 键 = q_align_[i]（对齐记忆滑窗
-    // ——先更新后选样，λ=0.9 时本轮信号占 1−λ=10%、历史占 90%，排序由历史主导）。
+    // ── 1c. 阶段A 选样键 EMA score_ema 更新（A2；score 矩阵算完后、选样循环前，
+    //    与上方 q_align 块平行——两阶段都更新）──
+    // 候选（is_cand[i][j]）：λ·旧 + (1−λ)·本轮 score[i][j]；非候选：λ·旧（纯衰减）。
+    // 尺寸挂载：行≠num_pred 或列≠num_gt（图尺寸/anchor 数/GT 数变化）整列重挂全 0；
+    // 首帧全 0 ⇒ 更新后候选键 = (1−λ)·score 与本轮 score 单调等价（无平局）。
+    // 单一代码路径、不设 λ=0 早退分支：λ=0 时 0·旧 + 1·score = score（旧值有限非负，
+    // 乘 1、加 0 均无扰）⇒ 选样键与现行 score 逐位同值 ⇒ 排序/结果/FNV 不动（位级保旧）。
+    if (score_ema_.size() != num_pred) {
+        score_ema_.assign(num_pred, std::vector<float>(num_gt, 0.0f));
+    } else {
+        for (auto& row : score_ema_) {
+            if (row.size() != num_gt) row.assign(num_gt, 0.0f);
+        }
+    }
+    for (size_t i = 0; i < num_pred; ++i) {
+        for (size_t j = 0; j < num_gt; ++j) {
+            if (is_cand[i][j]) {
+                score_ema_[i][j] = stage_a_score_ema_ * score_ema_[i][j]
+                                 + (1.0f - stage_a_score_ema_) * score[i][j];
+            } else {
+                score_ema_[i][j] = stage_a_score_ema_ * score_ema_[i][j];
+            }
+        }
+    }
+
+    // ── 2. 每 GT 按选择键降序取 topk（不加 tiebreak；冲突归属由 conflict_rule 分派）──
+    // 选样键（两分支相同）：阶段A = score_ema_[i][j]（A2 更新后读；λ=0 与本轮 score
+    // 逐位等价）、阶段B = q_align_[i]（对齐记忆滑窗——先更新后选样，λ=0.9 时本轮
+    // 信号占 1−λ=10%、历史占 90%，排序由历史主导）。
     // w/soft 消费仍用本轮 align（下方第 3 步），只有选样键换。
     std::vector<char> is_pos(num_pred, 0);
-    for (size_t j = 0; j < num_gt; ++j) {
-        std::vector<std::pair<float, size_t>> cand;
-        cand.reserve(num_pred);
-        for (size_t i = 0; i < num_pred; ++i) {
-            if (!is_cand[i][j]) continue;
-            cand.emplace_back(phase_b ? q_align_[i] : score[i][j], i);
-        }
-        std::sort(cand.begin(), cand.end(),
-                  [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (conflict_rule_ != "iou") {
+        // ── "order" 分支（缺省）：序号先到先得 + 已占跳过——现有选择代码原封，
+        //    λ=0 时键与现行 score 逐位同值 ⇒ 位级保旧 ──
+        for (size_t j = 0; j < num_gt; ++j) {
+            std::vector<std::pair<float, size_t>> cand;
+            cand.reserve(num_pred);
+            for (size_t i = 0; i < num_pred; ++i) {
+                if (!is_cand[i][j]) continue;
+                cand.emplace_back(phase_b ? q_align_[i] : score_ema_[i][j], i);
+            }
+            std::sort(cand.begin(), cand.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
 
-        int taken = 0;
-        for (const auto& kv : cand) {   // kv.first = 阶段选择键，仅选择用；soft/权重按阶段公式重算
-            const size_t i = kv.second;
-            if (taken >= topk_) break;
-            if (is_pos[i]) continue;   // 已分配给更优 GT
+            int taken = 0;
+            for (const auto& kv : cand) {   // kv.first = 阶段选择键，仅选择用；soft/权重按阶段公式重算
+                const size_t i = kv.second;
+                if (taken >= topk_) break;
+                if (is_pos[i]) continue;   // 已分配给更优 GT
+                is_pos[i] = 1;
+                result.target_gt_inds[i] = static_cast<int>(j);
+                result.target_classes[i] = gt_targets[j].class_id;
+                result.target_boxes[i] = gt_targets[j];
+                ++taken;
+            }
+        }
+    } else {
+        // ── "iou" 分支：① 每 GT 独立按选样键降序取 topk，不做已占跳过
+        //    （允许选择集合跨 GT 重叠）；② 被 ≥2 个 GT 选中的锚归属 =
+        //    iou_m[i][j] 最大者（严格 > 才换——平局保序号小者，对齐官方
+        //    torch.max 首见语义；j 升序遍历先到者先占位），仅 1 个 GT 选中的
+        //    锚归属它；③ 填充 target_gt_inds/classes/boxes，2b 步及之后全部复用 ──
+        std::vector<std::vector<size_t>> picks(num_gt);   // picks[j] = GT j 的 topk 名单（键降序）
+        for (size_t j = 0; j < num_gt; ++j) {
+            std::vector<std::pair<float, size_t>> cand;
+            cand.reserve(num_pred);
+            for (size_t i = 0; i < num_pred; ++i) {
+                if (!is_cand[i][j]) continue;
+                cand.emplace_back(phase_b ? q_align_[i] : score_ema_[i][j], i);
+            }
+            std::sort(cand.begin(), cand.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+            const size_t take_n = std::min(static_cast<size_t>(std::max(topk_, 0)),
+                                           cand.size());
+            picks[j].reserve(take_n);
+            for (size_t t = 0; t < take_n; ++t) picks[j].push_back(cand[t].second);
+        }
+        std::vector<int> owner(num_pred, -1);          // 冲突消解后的归属 GT
+        std::vector<float> owner_iou(num_pred, 0.0f);  // 归属 GT 的 iou_m（严格 > 才换）
+        for (size_t j = 0; j < num_gt; ++j) {
+            for (const size_t i : picks[j]) {
+                if (owner[i] < 0 || iou_m[i][j] > owner_iou[i]) {   // 严格 >：平局保序号小者
+                    owner[i] = static_cast<int>(j);
+                    owner_iou[i] = iou_m[i][j];
+                }
+            }
+        }
+        for (size_t i = 0; i < num_pred; ++i) {
+            if (owner[i] < 0) continue;
             is_pos[i] = 1;
-            result.target_gt_inds[i] = static_cast<int>(j);
-            result.target_classes[i] = gt_targets[j].class_id;
-            result.target_boxes[i] = gt_targets[j];
-            ++taken;
+            result.target_gt_inds[i] = owner[i];
+            result.target_classes[i] = gt_targets[static_cast<size_t>(owner[i])].class_id;
+            result.target_boxes[i] = gt_targets[static_cast<size_t>(owner[i])];
         }
     }
 

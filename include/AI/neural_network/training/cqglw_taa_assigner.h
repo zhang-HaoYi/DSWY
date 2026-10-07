@@ -19,9 +19,19 @@
 //     score = sigmoid(pred_scores[i][gt_class])
 //     align = (score+eps)^α · (iou+eps)^β        （α=0.5, β=6.0, eps=1e-9）
 //   per-GT 统计 best_align_gt（候选中最大 align；仅 in_gt 候选参与统计）。
-// ─── 选择（每 GT 按分降序取 topk，已分配跳过；不加 tiebreak）───
-//   阶段A：按 score（GT 类置信度）降序，topk 默认 13。
-//   阶段B：按 **q_align 滑窗对齐记忆** 降序（R6 特性 A——不再是本轮 align）。
+// ─── 选择（每 GT 按分降序取 topk；不加 tiebreak）───
+//   选样键：
+//   阶段A：score_ema_[i][j]（A2 滑窗记忆，键 stage_a_score_ema λ 缺省 0 = 关闭 →
+//     与本轮 score 逐位等价，现行为位级保旧；**更新后读**——先算 score 矩阵、
+//     进 EMA 再选样；soft/w/box 消费仍全部用本轮原始 score，只改排序键）。
+//   阶段B：**q_align 滑窗对齐记忆** 降序（R6 特性 A——不再是本轮 align）。
+//   冲突归属（键 conflict_rule，缺省 "order"）：
+//     "order"：已分配跳过（序号小的 GT 先到先得——现行为，位级保旧）；
+//     "iou"：每 GT 独立按选样键取 topk（不做已占跳过，允许集合重叠），被 ≥2 个
+//       GT 选中的锚归属 = iou_m[i][j] 最大者（严格 > 才换，平局保序号小者——
+//       对齐官方 torch.max 首见语义）；仅 1 个 GT 选中的锚归属它；随后
+//       target_gt_inds/classes/boxes 填充与 2b 步正负统计/软权重/兜底流程全部复用。
+//   阶段B q_align 细则：
 //     q_align 为 per-anchor 标量（与 q_ema 同款生命周期：size!=num_pred 整列重挂全 0），
 //     在 align 矩阵算完后、选样循环前更新（两阶段都更新，阶段A 门关期先积累历史）：
 //       候选（任一 j 为真）：q_align_i = λ·q_align_i + (1−λ)·本轮代表 align
@@ -34,6 +44,30 @@
 //     该 anchor 对各候选 GT 的最大 align，单 GT 时即本轮 align，与 R4 逐位等价）。
 //     注意：w/soft 消费仍用**本轮 align**（阶段B w = w_geo×align_i/best_align_gt），
 //     只有选样键换成 q_align。
+//
+// ─── 阶段A 选样键 EMA score_ema（A2；配置键 stage_a_score_ema，λ 缺省 0 = 关闭）───
+//   per-(anchor,GT) 矩阵 score_ema_（num_pred×num_gt），生命周期与 q_align 同款：
+//   尺寸不匹配（行≠num_pred 或列≠num_gt）整列重挂全 0；switch_sample_memory 的
+//   AnchorMemory 携带该字段随样本身份移动/拷回/新仓；reset_anchor_memory 一并清；
+//   空 GT 提前返回路径同款处理（尺寸不符重挂 0，否则按 λ 衰减）。
+//   更新时机与 q_align 块平行——score 矩阵算完后、选样循环前（两阶段都更新）：
+//     候选（is_cand[i][j]）：score_ema_[i][j] = λ·旧 + (1−λ)·本轮 score[i][j]
+//     非候选：                score_ema_[i][j] = λ·旧（纯衰减）
+//   阶段A 选样键 = 更新后的 score_ema_[i][j]；soft/w/box 消费仍用本轮原始 score。
+//   首帧候选 = (1−λ)·score（λ>0 时与本轮 score 单调等价、无平局）；
+//   λ=0 ⇒ 候选键 = 0·旧 + 1·score = score（old 有限非负、乘 1/加 0 均无扰）逐位等价
+//   ⇒ 排序/选择结果/FNV 指纹全不动（缺省位级保旧）；**不设 λ=0 早退分支**，
+//   单一代码路径靠数值等价保旧。
+//
+// ─── 冲突归属 conflict_rule（B；缺省 "order" = 现行为位级保旧）───
+//   "order"：现有选择代码原封——按 GT 序号升序处理、已分配跳过（先到先得）；
+//   "iou"  ：两阶段替代路径（选样键/soft/w_geo/贪心兜底/状态机全部不动）：
+//     ① 每 GT 独立按选样键（阶段A=score_ema 键、阶段B=q_align）降序取 topk，
+//        不做已占跳过（允许选择集合跨 GT 重叠）；
+//     ② 被 ≥2 个 GT 选中的锚：归属 = iou_m[i][j] 最大者（严格 > 才换——
+//        平局保序号小者，对齐官方 torch.max 首见语义）；仅 1 个 GT 选中的锚归它；
+//     ③ 随后 target_gt_inds/classes/boxes 填充，2b 步正负统计/软权重/贪心兜底
+//        流程与既有代码完全复用（不改后续任何步骤）。
 //
 // ─── soft 与权重（写入 result.target_scores / result.target_weights）───
 //   阶段A：soft_i = max( (iou_i / iou_best_gt)^γ × iou_best_gt , floor × iou_i )
@@ -140,12 +174,20 @@
 //     落选」的零监督区负样本（is_cand 额外要求 IoU>0 ⇒ 恰把目标负样本排除）。
 //     只影响 6b 步负样本权重填充，正样本/兜底/状态机一律不动。
 //
-// 参数（configure 键，15 键全开）：
+// 参数（configure 键，17 键全开）：
 //   topk(13) alpha(0.5) beta(6.0) eps(1e-9)
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
 //   boost_ema(0.9) soft_gamma(6.0)（阶段A soft 质量分层幂次 γ）
 //   soft_floor(0.5)（阶段A soft 线性下限系数；0 = 关闭下限逐位退化 R4，<0 或 >1 拒收）
 //   align_ema(0.9)（阶段B 选样键滑窗惯性 λ；0 = 关闭时间滑窗，选样键回本轮 align（多 GT 下为 per-anchor 代表值，单 GT 与 R4 逐位等价），<0 或 >=1 拒收）
+//   stage_a_score_ema(0.0)（**阶段A 选样键 score EMA 滑窗惯性 λ**：候选键 =
+//     λ·旧 score_ema + (1−λ)·本轮 score，更新后读；soft/w/box 消费仍用本轮原始
+//     score，只改排序键；0 = 关闭（缺省，选样键=本轮 score 位级保旧）；
+//     <0 或 >=1 拒收保 0——对齐 align_ema 先例）
+//   conflict_rule("order")（**冲突归属规则**： "order" = 按 GT 序号先到先得 +
+//     已占跳过（缺省 = 现行为位级保旧）；"iou" = 每 GT 独立 topk 允许重叠、
+//     被 ≥2 GT 选中的锚归 iou_m 最大者（严格 > 才换，平局保序号小者）；
+//     仅收 "order"/"iou"，非法拒收保 "order"）
 //   falloff_boost(5.0)（负样本 q_ema 加权系数 k；1 = 关闭 w 恒 1，<1 拒收）
 //   falloff_skip_starved_gt(false)（R3b：饥饿 GT 中心区负样本豁免 falloff 加权）
 //   monitor_interval(0)（分配时刻聚合监控节流：每 N 次 assign 打一条 [CQGLW-TAA] MONITOR；
@@ -201,6 +243,8 @@ public:
     float soft_gamma() const { return soft_gamma_; }              // 阶段A soft 质量分层幂次 γ
     float soft_floor() const { return soft_floor_; }              // 阶段A soft 线性下限系数（0=关闭）
     float align_ema() const { return align_ema_; }                // 阶段B 选样键滑窗惯性 λ（0=关闭）
+    float stage_a_score_ema() const { return stage_a_score_ema_; }   // 阶段A 选样键 score EMA 惯性 λ（0=关闭缺省）
+    std::string conflict_rule() const { return conflict_rule_; }     // 冲突归属规则（"order" 缺省 / "iou"）
     float falloff_boost() const { return falloff_boost_; }        // 负样本 q_ema 加权系数 k（1=关闭）
     bool greedy_fallback() const { return greedy_fallback_; }
     bool falloff_skip_starved_gt() const { return falloff_skip_starved_gt_; }   // R3b 饥饿豁免开关（默认 false）
@@ -217,6 +261,11 @@ public:
     float q_align_at(size_t i) const {
         return (i < q_align_.size()) ? q_align_[i] : -1.0f;
     }
+    // 阶段A 选样键 EMA 矩阵读数（测试断言用；未挂载/越界返回 -1）
+    float score_ema_at(size_t i, size_t j) const {
+        if (i < score_ema_.size() && j < score_ema_[i].size()) return score_ema_[i][j];
+        return -1.0f;
+    }
     // 上一次 assign 所处阶段（false=阶段A 门关, true=阶段B 门开；诊断观测用）
     bool in_phase_b() const { return in_phase_b_; }
     // 上一次 assign 开头更新后的 negMax EMA 读数（门状态诊断用）
@@ -228,7 +277,7 @@ public:
     // 复位（含记忆仓），回到全新实例的记忆状态。
     // key = Yolov8Loss 的 target FNV-1a 指纹。切仓流程：
     //   ① 同 key 幂等（活跃记忆不动）；
-    //   ② 有当前 key → 当前活跃 q_ema_/q_align_ **移动存入** mem_store_[当前 key]；
+    //   ② 有当前 key → 当前活跃 q_ema_/q_align_/score_ema_ **移动存入** mem_store_[当前 key]；
     //   ③ 查 mem_store_[key]：命中 → 拷回活跃向量（该样本记忆恢复）；
     //      未命中 → 新样本首访开仓，活跃清空（下一次 assign 因 size!=num_pred
     //      整列重挂全 0，与旧「换样本清空」语义一致）；
@@ -243,18 +292,22 @@ public:
             AnchorMemory m;
             m.q_ema = std::move(q_ema_);
             m.q_align = std::move(q_align_);
+            m.score_ema = std::move(score_ema_);
             mem_store_[current_sample_key_] = std::move(m);
             q_ema_.clear();    // moved-from 向量显式置空（标准只保证可析构/可赋值）
             q_align_.clear();
+            score_ema_.clear();
         }
         auto it = mem_store_.find(key);
         if (it != mem_store_.end()) {
             q_ema_ = it->second.q_ema;      // 命中：恢复该样本自己的记忆（拷回活跃）
             q_align_ = it->second.q_align;
+            score_ema_ = it->second.score_ema;
         } else {
             // 新样本首访：活跃清空开仓，与旧重置语义一致
             q_ema_.clear();
             q_align_.clear();
+            score_ema_.clear();
             mem_store_[key] = AnchorMemory{};
             // 容量保护：数据集 ≪ 容量时不可达；满则逐出任意条目（begin，顺序不指定）。
             // 被逐出样本下次访问从头积累，正确性不受影响。
@@ -266,7 +319,7 @@ public:
     }
 
     // ─── 完全记忆复位：回到全新实例的记忆状态（诊断计数/全局门照旧不动）───
-    // 除活跃 q_ema_/q_align_ 外，同时清记忆仓 mem_store_ 与当前 key 标记。
+    // 除活跃 q_ema_/q_align_/score_ema_ 外，同时清记忆仓 mem_store_ 与当前 key 标记。
     // ema_/last_neg_max_（negMax 全局门，网络全局属性有意跨样本共享）与诊断计数
     // （phase_*_calls_ 等）一律不动。
     // 注：R2b 原「换样本身份自动调用」已由 switch_sample_memory 取代（R4）；
@@ -274,6 +327,7 @@ public:
     void reset_anchor_memory() {
         q_ema_.clear();
         q_align_.clear();
+        score_ema_.clear();
         mem_store_.clear();
         has_current_key_ = false;
         current_sample_key_ = 0;
@@ -294,6 +348,8 @@ private:
     float soft_gamma_ = 6.0f;        // 阶段A soft 质量分层幂次 γ（soft=(iou/best)^γ×best；6.0 对齐旧版分层强度）
     float soft_floor_ = 0.5f;        // 阶段A soft 线性下限系数（soft=max(幂律, floor×iou)；0=关闭下限退化 R4，0.5 抬住可见锚）
     float align_ema_ = 0.9f;         // 阶段B 选样键滑窗惯性 λ（q_align 跨步 EMA；0=关闭时间滑窗，选样键回本轮 align——多 GT 为 per-anchor 代表值，单 GT 与 R4 逐位等价）
+    float stage_a_score_ema_ = 0.0f; // 阶段A 选样键 score EMA 惯性 λ（score_ema_ 跨步 EMA；0=关闭缺省=选样键回本轮 score 位级保旧；<0 或 >=1 拒收保 0）
+    std::string conflict_rule_ = "order";  // 冲突归属："order"=序号先到先得+已占跳过（缺省位级保旧）；"iou"=每 GT 独立 topk+重叠锚归 iou_m 最大者；非法拒收保 "order"
     float falloff_boost_ = 5.0f;     // 负样本 q_ema 加权系数 k（w_neg=1+(k−1)q_ema；1=关闭 w 恒 1）
     bool greedy_fallback_ = true;    // 贪心兜底：逐 GT——正常选择后该 GT 零正样本时按最大 IoU 补入（R3a）
     bool falloff_skip_starved_gt_ = false;   // R3b：饥饿 GT 中心区负样本豁免 falloff 加权（false = 现行为）
@@ -304,13 +360,15 @@ private:
     mutable float last_neg_max_ = 1.0f;  // 上一次 assign 的负样本最高 sigmoid；初值 1.0 = 门关
     mutable std::vector<float> q_ema_;   // per-anchor 持续质量 EMA（初值空，首次 assign 结尾挂载全 0）
     mutable std::vector<float> q_align_; // per-anchor 对齐记忆（R6 特性 A：阶段B 选样键滑窗，align 算完后、选样前更新）
+    mutable std::vector<std::vector<float>> score_ema_; // per-(anchor,GT) 阶段A 选样键 EMA（A2；score 算完后、选样前更新；生命周期同 q_align）
 
     // ─── R4：记忆按样本身份持久化（key = Yolov8Loss 的 target FNV-1a 指纹）───
-    // 活跃 q_ema_/q_align_ 只属于 current_sample_key_；switch_sample_memory 换仓时
+    // 活跃 q_ema_/q_align_/score_ema_ 只属于 current_sample_key_；switch_sample_memory 换仓时
     // 移动存入/拷回，样本间完全隔离且各自记忆跨步累积。
     struct AnchorMemory {
         std::vector<float> q_ema;
         std::vector<float> q_align;
+        std::vector<std::vector<float>> score_ema;   // A2 阶段A 选样键 EMA 矩阵随样本身份切仓
     };
     std::unordered_map<uint64_t, AnchorMemory> mem_store_;   // 各样本自己的记忆
     uint64_t current_sample_key_ = 0;                        // 当前活跃记忆所属样本身份

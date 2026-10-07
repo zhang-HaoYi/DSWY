@@ -3,13 +3,18 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.34
-**更新日期**: 2026-10-06
+**更新日期**: 2026-10-07
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
 ## 当前要点
+
+### DAGTrainer 模型保存「两次保存」重构 + YOLOv8 demo 模型名与预设解耦（2026-10-07）
+
+- **DAGTrainer 模型保存重构**（`src/AI/neural_network/training/dag_trainer.cpp`）：删除训练循环内每 epoch 的无条件模型导出，改为与 `full_trainer` 命名一致的两次保存——`{model_name}_best.{ext}` 最优模型（基准 metric = 该轮 val_loss，无验证结果时回退训练 avg_loss；metric 创新低即用当前权重覆盖导出，受 `cfg.export_cfg.enabled` 门控）+ `{model_name}_final.{ext}` 最后模型（训练结束导出一次）；best 导出失败仅告警不中断训练（后续更低 metric 轮次仍可覆盖出正确 best）
+- **YOLOv8 训练 demo 模型名与预设解耦**（`examples/yolov8_demo/train_yolov8.cpp`）：修「选网络预设顺带覆盖 model_name（用户自定义名被冲掉）、预设匹配失败回退也改写 model_name」的 bug——model_name 现为独立输出名称（决定 `res/models/<model_name>/` 目录与导出文件名），预设（MODEL_PRESETS）只决定网络结构；新增 `TrainAppConfig::selected_preset_name` 记录显式选择，预设解析优先级 = 显式选择 > 按 model_name 匹配（旧行为兼容）> 默认预设回退，所有回退不改写 model_name
 
 ### 「多图不学」定责链闭环 + denom_scope 批级共享分母（2026-10-06，提交 dd2c6699 → f578f8bd）
 

@@ -61,6 +61,7 @@ static const std::vector<ModelPreset> MODEL_PRESETS = {
 struct TrainAppConfig {
     // 基础参数
     std::string model_name = "yolov8n";  // 默认使用 yolov8n 预设
+    std::string selected_preset_name;   // 用户显式选择的网络预设名（空=未选择过，回退按 model_name 匹配）
     std::string network_config_path;    // 网络结构配置文件路径（.json / .yaml）
     std::string dataset_path;           // 数据集路径
     std::string checkpoint_dir;         // 检查点目录（空=自动生成）
@@ -353,13 +354,17 @@ static void config_menu(TrainAppConfig& app_cfg) {
             if (net_result.action == ui::menu_action::selected && net_result.selected_id > 0) {
                 int sel = net_result.selected_id;
                 if (sel <= static_cast<int>(MODEL_PRESETS.size())) {
+                    // 只切换网络结构预设，不覆盖 model_name：模型名是输出名称，与预设是两个独立概念
                     app_cfg.network_config_path = "";
-                    app_cfg.model_name = MODEL_PRESETS[sel - 1].name;
+                    // 记录用户显式选择的预设，训练时按此解析，避免被自定义 model_name 干扰
+                    app_cfg.selected_preset_name = MODEL_PRESETS[sel - 1].name;
                     LOG_INFO("已选择预设: {} - {}", MODEL_PRESETS[sel - 1].name, MODEL_PRESETS[sel - 1].description);
                 } else {
                     int file_idx = sel - static_cast<int>(MODEL_PRESETS.size()) - 1;
                     if (file_idx >= 0 && file_idx < static_cast<int>(configs.size())) {
                         app_cfg.network_config_path = configs[file_idx];
+                        // 配置文件路径优先级高于预设，清空预设选择保持文件优先语义
+                        app_cfg.selected_preset_name = "";
                         LOG_INFO("已选择配置文件: {}", basename_of(configs[file_idx]));
                     }
                 }
@@ -568,9 +573,14 @@ static void start_training(TrainAppConfig& app_cfg) {
         }
         net_config = config_result.value();
     } else {
+        // 预设解析优先级：用户显式选择的预设 > 旧行为按 model_name 匹配 > 默认预设回退
+        // 显式选择优先于 model_name：model_name 只是输出名称，用户自定义后不应丢弃所选预设
+        const bool explicit_preset = !app_cfg.selected_preset_name.empty();
+        const std::string preset_name_to_find = explicit_preset ? app_cfg.selected_preset_name : app_cfg.model_name;
+
         bool found = false;
         for (const auto& preset : MODEL_PRESETS) {
-            if (preset.name == app_cfg.model_name) {
+            if (preset.name == preset_name_to_find) {
                 LOG_INFO("使用预设模型: {}", preset.name);
                 auto config_result = ConfigParser::parse_json(preset.json_config);
                 if (!config_result.ok()) {
@@ -583,10 +593,14 @@ static void start_training(TrainAppConfig& app_cfg) {
             }
         }
         if (!found) {
-            // 尝试使用第一个预设
+            // 仅用默认预设解析网络结构，不改写 model_name：模型名是用户自定义的输出名称，与预设解耦
             if (!MODEL_PRESETS.empty()) {
-                LOG_WARN("未找到匹配的预设 '{}', 使用默认预设: {}", app_cfg.model_name, MODEL_PRESETS[0].name);
-                app_cfg.model_name = MODEL_PRESETS[0].name;
+                if (explicit_preset) {
+                    LOG_WARN("用户选择的预设 '{}' 不存在，网络结构回退默认预设: {}",
+                        app_cfg.selected_preset_name, MODEL_PRESETS[0].name);
+                } else {
+                    LOG_WARN("未找到匹配的预设 '{}', 网络结构使用默认预设: {}", app_cfg.model_name, MODEL_PRESETS[0].name);
+                }
                 auto config_result = ConfigParser::parse_json(MODEL_PRESETS[0].json_config);
                 if (!config_result.ok()) {
                     LOG_ERROR("解析默认预设配置失败: {}", config_result.message());
@@ -594,7 +608,7 @@ static void start_training(TrainAppConfig& app_cfg) {
                 }
                 net_config = config_result.value();
             } else {
-                LOG_ERROR("未找到匹配的预设: {} 且无可用预设", app_cfg.model_name);
+                LOG_ERROR("未找到匹配的预设: {} 且无可用预设", preset_name_to_find);
                 return;
             }
         }

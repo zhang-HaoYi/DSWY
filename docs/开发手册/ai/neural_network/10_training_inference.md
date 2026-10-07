@@ -626,6 +626,20 @@ struct TrainConfig {
 };
 ```
 
+### 模型保存语义（两次保存，2026-10-07）
+
+`DAGTrainer` 的模型导出固定为**两次保存**，命名与 `src/ai_network/api/full_trainer.cpp` 既有约定一致（训练循环内每 epoch 的无条件导出已删除，消除「保存次数随轮次重复」）：
+
+| 导出点 | 文件名 | 说明 |
+|--------|--------|------|
+| 训练中（按 metric 创新低覆盖） | `{model_name}_best.{ext}` | 最优模型。基准 metric = 该轮 `val_loss`（有验证结果时），否则回退训练 `avg_loss`（`val_interval=0` 或 val 评估失败/集为空时）；metric 创新低即用当前权重覆盖导出（不持有权重副本） |
+| 训练结束 | `{model_name}_final.{ext}` | 最后模型，训练结束时导出一次（原 `export_on_finish` 导出点） |
+
+- **门控**：best 覆盖导出受 `cfg.export_cfg.enabled` 门控。
+- **失败不中断**：best 导出失败仅 `print(MES::_err)` 告警，训练继续——中断会使已完成 epoch 作废，且后续更低 metric 轮次仍可覆盖出正确 best。
+
+**与 demo 的模型名约定（`examples/yolov8_demo/train_yolov8.cpp`，2026-10-07 解耦）**：`model_name` 是独立的输出名称——决定 `res/models/<model_name>/` 目录与上表导出文件名；网络预设（`MODEL_PRESETS`）只决定网络结构，二者互不覆盖。demo 内预设解析优先级：显式选择（`TrainAppConfig::selected_preset_name`）> 按 model_name 匹配（旧行为兼容）> 默认预设回退，所有回退不改写 model_name。
+
 ### TrainResult 扩展
 
 ```cpp
@@ -718,7 +732,8 @@ if (result.ok()) {
 
 ```
 res/models/{model_name}/
-├── yolov8n.onnx                     # 导出的模型
+├── {model_name}_best.onnx           # 最优模型（val_loss/训练 avg_loss 创新低时覆盖导出）
+├── {model_name}_final.onnx          # 最后模型（训练结束导出一次）
 ├── visualization/
 │   ├── loss_curve.png/csv           # 损失曲线
 │   ├── accuracy_curve.png/csv       # 准确率曲线

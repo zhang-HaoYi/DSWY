@@ -7,10 +7,13 @@
 // 并分阶段（A/B）×场景（单框/密集重叠）对比，为后续修复（阶段A 键上滑窗 / 冲突
 // 改最高 IoU）提供基线。
 //
-// ─── 纯只读探针、零 src/include 改动 ───
-// 本文件只新增这一个测试 .cpp：不改 src/include/CMake（父侧登记）。全部断言基于
-// 公开 API：assign()/configure()（仅已公开键 topk/align_ema）与公开访问器
-// in_phase_b()/ema_value()；候选谓词复刻（S3）与 IoU 均在测试内独立实现。
+// ─── 纯只读探针、缺省零 src/include 改动 ───
+// 本文件只新增测试 .cpp：不改 src/include/CMake（父侧登记）。全部断言基于
+// 公开 API：assign()/configure()（键 topk/align_ema + T10 新增
+// stage_a_score_ema/conflict_rule）与公开访问器 in_phase_b()/ema_value()/
+// stage_a_score_ema()/conflict_rule()/score_ema_at()；候选谓词复刻（S3）与
+// IoU 均在测试内独立实现。（T10 R1：两缺省保旧开关随本任务入 src/include，
+// 与本探针同轮交付；缺省 λ=0/order 行为位级不变——旧 6 用例原断言不改。）
 //
 // ─── 度量定义（对连续两次 assign 调用 t-1→t）───
 //   P_t = 本次被分配为正的 anchor 下标集合（AssignerResult::target_gt_inds[i] ≥ 0；
@@ -32,6 +35,15 @@
 //       （断言==0），手算见用例。
 //   S4 阶段B 滑窗对照：同一抖动序列 align_ema=0 vs 0.9 各跑 S1 密集场景，打印两组
 //       均值，方向性断言 flip(λ=0) ≥ flip(0.9)。
+//   S5 换人修复对照臂（T10 R1，追加；不改旧 6 用例与其断言）：
+//     S5-arms：复用 S1 dense 场景/同抖动种子/阶段A/T=30，三臂——(a) ema 臂
+//       stage_a_score_ema=0.9、(b) iou 臂 conflict_rule=iou、(c) 双开臂；
+//       打印 CHURN_SUMMARY 与基线（S1 dense-A 0.4284/0.1671）对照；
+//       硬断言：ema 臂 meanJ>0.7 且 meanFlip<0.05（都断言，不放宽阈值）。
+//     S5-ema-gold：A2 数值金标（λ=0.9 EMA 链精确值 ×3 步 + raw 翻转而 EMA 不翻
+//       的两步构造）+ 两键配置值域域断言。
+//     S5-conflict-gold：冲突归属语义金标——同一锚进两 GT topk 且后序号 GT IoU
+//       更大，order 归先 GT、iou 归后 GT，双模式各断言一次（手算）。
 //
 // ─── 阶段控制（每臂独立 assigner 实例——q_ema/q_align 跨步演化是被测对象）───
 //   阶段A 臂：背景锚 logit=ln9（sigmoid≈0.9）⇒ last_neg_max ≥ sigmoid(ln9−0.3)
@@ -41,7 +53,7 @@
 //       in_phase_b()==true 后才开始计入统计；开门后
 //       ema ≤ 0.9×0.5+0.1×0.1304 ≈0.463 <0.5 ⇒ 永不回关。
 //
-// ─── 金标/手算清单（12 处）───
+// ─── 金标/手算清单（16 处）───
 //   ① S0-A J≡1（同输入重入 → 键数组逐位相同 → 确定性选择 → P 恒等）
 //   ② S0-A flip≡0（P 恒等且 target_gt_inds 逐位不变）
 //   ③ S0-B burn==9（ema 链 1.0→0.91→…→0.53046721 第8次→0.487420489 第9次<0.5）
@@ -54,6 +66,12 @@
 //   ⑩ S3 退化构造 trig>0（零宽框 IoU=0 手算）
 //   ⑪ S3 正常构造 trig==0（IoU = 10000/25600 = 0.390625 手算）
 //   ⑫ S4 方向性 flip(λ=0) ≥ flip(0.9)（滑窗平滑排名抖动的手写理由）
+//   ⑬ S5-ema-gold EMA 链精确值（λ=0.9：key1=0.1×0.5=0.05、
+//      key2=0.9×0.05+0.1×0.7310586=0.11810586、key3=0.9×0.11810586+0.1×0.2689414=0.13318941）
+//   ⑭ S5-ema-gold raw 翻转而 EMA 不翻（两步构造手算键值，选样仍 a0）
+//   ⑮ S5-conflict-gold order 归先 GT（a0→GT0、a2→GT1；手算排名与跳过链）
+//   ⑯ S5-conflict-gold iou 归后 GT（IoU 0.64>0.3470226 严格 > ⇒ a0→GT1、
+//      GT0 饥饿兜底补 a1 soft=0.0016/0.04=0.04）
 //
 // ─── 打印格式样例 ───
 //   CHURN_PARAM T=30 box_amp=2.0 logit_amp=0.3 seed_single=0x243F6A88 seed_dense=0xB5A3C5CE
@@ -64,6 +82,9 @@
 //   CHURN_S3 construct=normal trig=0
 //   CHURN_S3 scene=single steps=30 trig=0 | scene=dense steps=30 trig=0
 //   CHURN_S4 scene=dense steps=30 meanFlip_l0=0.1042 meanFlip_l09=0.0371 meanJ_l0=0.9180 meanJ_l09=0.9711
+//   CHURN_S5 compare baseline(S1 dense-A)=0.4284/0.1671 ema=0.9xxx/0.0xxx iou=0.xxxx/0.xxxx both=0.xxxx/0.xxxx
+//   CHURN_S5_GOLD conflict=order a0->0 a1->-1 a2->1
+//   CHURN_S5_GOLD conflict=iou a0->1 a1->0(fallback) a2->-1
 //
 // 框架：debug::test；新用例 DEBUG_TEST（suite=churn_probe），main 调
 // ensure_built_in_registered()（邻测惯例）。不碰 git、不登记 CMake（父侧处理）。
@@ -661,6 +682,287 @@ DEBUG_TEST(churn_probe, churn_s4_align_ema_window_direction) {
     DEBUG_EXPECT_EQ(r9.rows, kS1T);
     // 金标⑫：方向性 flip(λ=0) ≥ flip(λ=0.9)（滑窗平滑排名抖动，固定种子确定性成立）
     DEBUG_EXPECT_GE(r0.mean_flip, r9.mean_flip);
+}
+
+// ==============================================================================
+// S5 换人修复对照臂：复用 S1 dense 场景 + 同抖动序列/种子，阶段A，T=30
+// ==============================================================================
+// 三臂（每臂独立实例；只 configure 新键，其余全默认）：
+//   (a) ema 臂：stage_a_score_ema=0.9（阶段A 选样键滑窗）；
+//   (b) iou 臂：conflict_rule=iou（冲突改最高 IoU）；
+//   (c) 双开臂：两键同开。
+// 对照基线 = S1 dense-A 实测 meanJ=0.4284 / meanFlip=0.1671（同种子同序列，
+// 臂间唯一差异 = configure 新键 ⇒ 度量差异可全部归因于开关本身）。
+// 硬断言（用户验收硬指标）：ema 臂 meanJ > 0.7；对照预期断言：ema 臂
+// meanFlip < 0.05——**两都断言**，任一不过则测试红（不放宽阈值，如实红）。
+// iou 臂/双开臂：域断言（rows/phase_ok/数值域）+ 打印（方向性观察，不断言大小）。
+DEBUG_TEST(churn_probe, churn_s5_switch_arms) {
+    const Scene dense = make_dense_scene();
+
+    // (a) ema 臂
+    CqglwTaaAssigner a_ema;
+    {
+        std::map<std::string, std::any> p;
+        p["stage_a_score_ema"] = 0.9;   // double = JSON number 同型（read_float 兼容）
+        a_ema.configure(p);
+    }
+    DEBUG_EXPECT_FLOAT_EQ(a_ema.stage_a_score_ema(), 0.9f, 1e-6f);
+    DEBUG_EXPECT_STREQ(a_ema.conflict_rule().c_str(), "order");   // 未配置 → 缺省
+    const ChurnRun r_ema = run_churn(a_ema, dense, /*want_b=*/false, kS1T,
+                                     kBoxAmp, kLogitAmp, kSeedDense, "S5_ema",
+                                     /*print_rows=*/false);
+
+    // (b) iou 臂
+    CqglwTaaAssigner a_iou;
+    {
+        std::map<std::string, std::any> p;
+        p["conflict_rule"] = std::string("iou");
+        a_iou.configure(p);
+    }
+    DEBUG_EXPECT_STREQ(a_iou.conflict_rule().c_str(), "iou");
+    DEBUG_EXPECT_FLOAT_EQ(a_iou.stage_a_score_ema(), 0.0f, 1e-12f);   // 未配置 → 缺省 0
+    const ChurnRun r_iou = run_churn(a_iou, dense, /*want_b=*/false, kS1T,
+                                     kBoxAmp, kLogitAmp, kSeedDense, "S5_iou",
+                                     /*print_rows=*/false);
+
+    // (c) 双开臂
+    CqglwTaaAssigner a_both;
+    {
+        std::map<std::string, std::any> p;
+        p["stage_a_score_ema"] = 0.9;
+        p["conflict_rule"] = std::string("iou");
+        a_both.configure(p);
+    }
+    DEBUG_EXPECT_FLOAT_EQ(a_both.stage_a_score_ema(), 0.9f, 1e-6f);
+    DEBUG_EXPECT_STREQ(a_both.conflict_rule().c_str(), "iou");
+    const ChurnRun r_both = run_churn(a_both, dense, /*want_b=*/false, kS1T,
+                                      kBoxAmp, kLogitAmp, kSeedDense, "S5_both",
+                                      /*print_rows=*/false);
+
+    // 基线对照打印（各臂 CHURN_SUMMARY 已由 run_churn 打出；此行汇总对照）
+    std::printf("CHURN_S5 compare baseline(S1 dense-A)=0.4284/0.1671 "
+                "ema=%.4f/%.4f iou=%.4f/%.4f both=%.4f/%.4f\n",
+                r_ema.mean_j, r_ema.mean_flip,
+                r_iou.mean_j, r_iou.mean_flip,
+                r_both.mean_j, r_both.mean_flip);
+
+    // 域断言（三臂）：表格完整、阶段臂符合期望、度量数值域合法
+    for (const ChurnRun* r : {&r_ema, &r_iou, &r_both}) {
+        DEBUG_EXPECT_EQ(r->rows, kS1T);
+        DEBUG_EXPECT_TRUE(r->phase_ok);
+        for (int k = 0; k < kS1T; ++k) {
+            DEBUG_EXPECT_GE(r->js[k], 0.0);
+            DEBUG_EXPECT_LE(r->js[k], 1.0);
+            DEBUG_EXPECT_GE(r->flips[k], 0.0);
+            DEBUG_EXPECT_LE(r->flips[k], 1.0);
+        }
+    }
+    // 硬断言（ema 臂，用户验收硬指标）：meanJ > 0.7 且 meanFlip < 0.05——都断言
+    DEBUG_EXPECT_GT(r_ema.mean_j, 0.7);
+    DEBUG_EXPECT_LT(r_ema.mean_flip, 0.05);
+}
+
+// ==============================================================================
+// S5-A2 数值金标：λ=0.9 EMA 链精确值 + 「raw 排名翻转而 EMA 排名不翻」两步构造
+// ==============================================================================
+// 全部手算、不从输出反抄。sigmoid 常量（exp 查表/级数手算）：
+//   sigmoid(0)=0.5、sigmoid(1)=0.7310586、sigmoid(−1)=0.2689414、
+//   sigmoid(0.3)=0.57444254、sigmoid(−0.3)=0.42555746、
+//   sigmoid(0.1)=0.52497919、sigmoid(−0.1)=0.47502081。
+DEBUG_TEST(churn_probe, churn_s5_score_ema_gold) {
+    // ── ① 两键配置值域（accessor 域断言；拒收=回默认，对齐 align_ema 先例）──
+    {
+        CqglwTaaAssigner a;
+        std::map<std::string, std::any> p;
+        p["stage_a_score_ema"] = 1.2;                 // >=1 非法
+        a.configure(p);
+        DEBUG_EXPECT_FLOAT_EQ(a.stage_a_score_ema(), 0.0f, 1e-12f);   // 拒收保 0
+        p["stage_a_score_ema"] = -0.1;                // <0 非法
+        a.configure(p);
+        DEBUG_EXPECT_FLOAT_EQ(a.stage_a_score_ema(), 0.0f, 1e-12f);
+        p["stage_a_score_ema"] = 0.9;                 // 合法生效
+        a.configure(p);
+        DEBUG_EXPECT_FLOAT_EQ(a.stage_a_score_ema(), 0.9f, 1e-6f);
+        p["stage_a_score_ema"] = 2.0;                 // 已持 0.9 再喂非法 → 仍回默认 0
+        a.configure(p);
+        DEBUG_EXPECT_FLOAT_EQ(a.stage_a_score_ema(), 0.0f, 1e-12f);
+
+        std::map<std::string, std::any> q;
+        q["conflict_rule"] = std::string("bad");      // 非法字符串拒收
+        a.configure(q);
+        DEBUG_EXPECT_STREQ(a.conflict_rule().c_str(), "order");
+        q["conflict_rule"] = std::string("iou");      // 合法生效
+        a.configure(q);
+        DEBUG_EXPECT_STREQ(a.conflict_rule().c_str(), "iou");
+        q["conflict_rule"] = std::string("order");    // 显式回缺省
+        a.configure(q);
+        DEBUG_EXPECT_STREQ(a.conflict_rule().c_str(), "order");
+    }
+
+    // ── ② 金标⑬：λ=0.9 三步 EMA 链精确值（单 GT + 单候选 a0 + 背景 a1）──
+    // 手算（key 更新后读；首帧全 0）：
+    //   步1 logit=0   s1=0.5       key1 = 0.9·0 + 0.1·0.5            = 0.05
+    //   步2 logit=+1  s2=0.7310586 key2 = 0.9·0.05 + 0.1·0.7310586    = 0.045 + 0.07310586 = 0.11810586
+    //   步3 logit=−1  s3=0.2689414 key3 = 0.9·0.11810586 + 0.1·0.2689414
+    //                                 = 0.10629527 + 0.02689414       = 0.13318941
+    // 背景 a1 非候选：key 恒 = λ·旧 = 0（纯衰减，初值 0 ⇒ 恒 0）。
+    // 门：a1 logit=2.0 ⇒ 负样本 max sigmoid≈0.8808 ⇒ ema 恒 ≥0.5（恒阶段A）。
+    {
+        const std::vector<Target> gts = {Target{0, 0.2f, 0.2f, 0.8f, 0.8f}};
+        const std::vector<std::pair<float, float>> c = {
+            {0.5f, 0.5f},    // a0：中心 ∈GT、盒 (0.4,0.4,0.6,0.6) ⊂GT ⇒ IoU=0.04/0.36>0 候选
+            {0.1f, 0.1f}};   // a1：中心 ∉GT ⇒ 背景
+        const std::vector<std::array<float, 4>> boxes = {
+            {0.4f, 0.4f, 0.6f, 0.6f},
+            {0.05f, 0.05f, 0.15f, 0.15f}};
+        CqglwTaaAssigner a;
+        std::map<std::string, std::any> p;
+        p["stage_a_score_ema"] = 0.9;
+        p["topk"] = 1;
+        a.configure(p);
+
+        auto r1 = a.assign(c, boxes, {{0.0f}, {2.0f}}, gts);
+        DEBUG_EXPECT_TRUE(r1.ok());
+        DEBUG_EXPECT_EQ(r1.value().target_gt_inds[0], 0);      // 唯一候选当选
+        DEBUG_EXPECT_EQ(r1.value().target_gt_inds[1], -1);
+        DEBUG_EXPECT_FLOAT_EQ(a.score_ema_at(0, 0), 0.05f, 1e-6f);      // 金标⑬ key1=0.1×0.5
+        DEBUG_EXPECT_FLOAT_EQ(a.score_ema_at(1, 0), 0.0f, 1e-9f);       // 非候选恒 0
+
+        auto r2 = a.assign(c, boxes, {{1.0f}, {2.0f}}, gts);
+        DEBUG_EXPECT_TRUE(r2.ok());
+        DEBUG_EXPECT_FALSE(a.in_phase_b());                          // 门恒 A
+        DEBUG_EXPECT_EQ(r2.value().target_gt_inds[0], 0);
+        DEBUG_EXPECT_FLOAT_EQ(a.score_ema_at(0, 0), 0.1181059f, 1e-6f); // 金标⑬ key2
+
+        auto r3 = a.assign(c, boxes, {{-1.0f}, {2.0f}}, gts);
+        DEBUG_EXPECT_TRUE(r3.ok());
+        DEBUG_EXPECT_FALSE(a.in_phase_b());
+        DEBUG_EXPECT_EQ(r3.value().target_gt_inds[0], 0);
+        DEBUG_EXPECT_FLOAT_EQ(a.score_ema_at(0, 0), 0.1331894f, 1e-6f); // 金标⑬ key3
+        DEBUG_EXPECT_FLOAT_EQ(a.score_ema_at(1, 0), 0.0f, 1e-9f);       // 背景仍 0
+    }
+
+    // ── ③ 金标⑭：raw 排名翻转但 EMA 排名不翻（两步构造，topk=1，两候选同 GT）──
+    // 手算（λ=0.9；首帧全 0 ⇒ 步1 key=0.1·s、步2 key=0.9·key+0.1·s）：
+    // 步1：a0 logit=+0.3 → s=0.57444254；a1 logit=−0.3 → s=0.42555746
+    //   key_a0 = 0.1·0.57444254 = 0.05744425；key_a1 = 0.1·0.42555746 = 0.04255575
+    //   raw 与 EMA 同向 ⇒ 选 a0。
+    // 步2：a0 logit=−0.1 → s=0.47502081；a1 logit=+0.1 → s=0.52497919
+    //   **raw 排名翻转**：0.47502081 < 0.52497919 ⇒ 裸 score 本轮会选 a1；
+    //   EMA：key_a0 = 0.9·0.05744425 + 0.1·0.47502081 = 0.05169983 + 0.04750208 = 0.09920191
+    //        key_a1 = 0.9·0.04255575 + 0.1·0.52497919 = 0.03830017 + 0.05249792 = 0.09079809
+    //   差 = 0.00840382 > 0（≫ float 误差）⇒ **EMA 排名不翻** ⇒ 仍选 a0。
+    // 门：步1 负样本 = 落选者 sigmoid(−0.3)=0.4256 ⇒ 步2 ema=0.9×1.0+0.1×0.4256=0.94256≥0.5 恒 A。
+    {
+        const std::vector<Target> gts = {Target{0, 0.2f, 0.2f, 0.8f, 0.8f}};
+        const std::vector<std::pair<float, float>> c = {
+            {0.4f, 0.4f},    // a0：中心 ∈GT、盒 (0.3,0.3,0.5,0.5) ⊂GT ⇒ 候选
+            {0.6f, 0.6f}};   // a1：中心 ∈GT、盒 (0.5,0.5,0.7,0.7) ⊂GT ⇒ 候选
+        const std::vector<std::array<float, 4>> boxes = {
+            {0.3f, 0.3f, 0.5f, 0.5f},
+            {0.5f, 0.5f, 0.7f, 0.7f}};
+        CqglwTaaAssigner a;
+        std::map<std::string, std::any> p;
+        p["stage_a_score_ema"] = 0.9;
+        p["topk"] = 1;
+        a.configure(p);
+
+        auto r1 = a.assign(c, boxes, {{0.3f}, {-0.3f}}, gts);
+        DEBUG_EXPECT_TRUE(r1.ok());
+        DEBUG_EXPECT_FALSE(a.in_phase_b());
+        DEBUG_EXPECT_EQ(r1.value().target_gt_inds[0], 0);    // 步1 a0 胜（raw 与 EMA 同向）
+        DEBUG_EXPECT_EQ(r1.value().target_gt_inds[1], -1);
+        DEBUG_EXPECT_FLOAT_EQ(a.score_ema_at(0, 0), 0.0574443f, 1e-6f);
+        DEBUG_EXPECT_FLOAT_EQ(a.score_ema_at(1, 0), 0.0425557f, 1e-6f);
+
+        auto r2 = a.assign(c, boxes, {{-0.1f}, {0.1f}}, gts);
+        DEBUG_EXPECT_TRUE(r2.ok());
+        DEBUG_EXPECT_FALSE(a.in_phase_b());                  // ema=0.94256 ≥0.5 恒 A
+        DEBUG_EXPECT_EQ(r2.value().target_gt_inds[0], 0);    // 金标⑭ raw 翻、EMA 不翻 ⇒ 仍 a0
+        DEBUG_EXPECT_EQ(r2.value().target_gt_inds[1], -1);
+        DEBUG_EXPECT_FLOAT_EQ(a.score_ema_at(0, 0), 0.0992019f, 1e-6f);
+        DEBUG_EXPECT_FLOAT_EQ(a.score_ema_at(1, 0), 0.0907981f, 1e-6f);
+    }
+}
+
+// ==============================================================================
+// S5 冲突归属语义金标：同一锚进两 GT topk 且后序号 GT 的 IoU 更大
+// ==============================================================================
+// 构造（归一坐标，topk=1，双 GT 异类 ⇒ per-GT 取各自类列分）：
+//   GT0 = (0.4,0.4,0.6,0.6) 类0（面积 0.04）；GT1 = (0.45,0.45,0.65,0.65) 类1（面积 0.04）
+//   a0 盒 (0.47,0.47,0.63,0.63)（0.16²=0.0256，中心 (0.55,0.55) ∈ 两 GT）：
+//     IoU(GT0) = 0.13²/(0.0256+0.04−0.0169) = 0.0169/0.0487 = 0.3470226
+//     IoU(GT1) = 0.16²/(0.0256+0.04−0.0256) = 0.0256/0.04   = 0.64   **后序号 GT 更大**
+//   a1 盒 (0.40,0.40,0.44,0.44)（0.04²，中心 (0.42,0.42) 仅 ∈GT0）：IoU(GT0)=0.0016/0.04=0.04
+//   a2 盒 (0.58,0.58,0.66,0.66)（0.08²，中心 (0.62,0.62) 仅 ∈GT1，∉GT0）：
+//     IoU(GT1)=0.0049/(0.0064+0.04−0.0049)=0.0049/0.0415=0.1180723；IoU(GT0)=0.0004/0.046=0.0086957
+//   logits（列0=类0、列1=类1）：a0 {0,0}（两侧 score 都 0.5）、
+//     a1 {−0.5,0}（GT0 侧 0.37754067<0.5）、a2 {0,−0.5}（GT1 侧 0.37754067<0.5）
+//   排名：GT0 候选 {a0 0.5, a1 0.3775} top1=a0；GT1 候选 {a0 0.5, a2 0.3775} top1=a0
+//     ⇒ **a0 同时进两 GT 的 topk**（冲突对象）。
+// order 模式：GT0 先处理取 a0（先到先得）→ GT1 见 a0 已占跳过 → 取 a2
+//   ⇒ {a0→0, a2→1}、a1 负（金标⑮）。
+// iou 模式：两 GT top1 均 a0 ⇒ 归属 = argmax IoU = GT1（0.64 > 0.3470226，严格 > 生效）
+//   ⇒ a0→GT1；GT0 零正样本触发贪心兜底（默认开）→ 未占用锚取 IoU(GT0) 最大：
+//   a1 0.04 > a2 0.0086957 ⇒ 补 a1（soft=clamp(iou,0,1)=0.04，w=1）
+//   ⇒ {a0→1, a1→0(fallback)}、a2 负（金标⑯）。
+// 首调 ema=1.0 ⇒ 恒阶段A；λ 缺省 0 ⇒ 选样键=score 逐位。
+DEBUG_TEST(churn_probe, churn_s5_conflict_iou_gold) {
+    const std::vector<Target> gts = {
+        Target{0, 0.4f, 0.4f, 0.6f, 0.6f},
+        Target{1, 0.45f, 0.45f, 0.65f, 0.65f},
+    };
+    const std::vector<std::pair<float, float>> c = {
+        {0.55f, 0.55f}, {0.42f, 0.42f}, {0.62f, 0.62f}};   // a0 双候选 / a1 仅 GT0 / a2 仅 GT1
+    const std::vector<std::array<float, 4>> boxes = {
+        {0.47f, 0.47f, 0.63f, 0.63f},
+        {0.40f, 0.40f, 0.44f, 0.44f},
+        {0.58f, 0.58f, 0.66f, 0.66f},
+    };
+    const std::vector<std::vector<float>> s = {
+        {0.0f, 0.0f}, {-0.5f, 0.0f}, {0.0f, -0.5f}};
+
+    // ── order 模式（缺省）：a0 归先到的 GT0、a2 补位 GT1（金标⑮）──
+    {
+        CqglwTaaAssigner a;
+        std::map<std::string, std::any> p;
+        p["topk"] = 1;
+        a.configure(p);
+        DEBUG_EXPECT_STREQ(a.conflict_rule().c_str(), "order");
+        auto r = a.assign(c, boxes, s, gts);
+        DEBUG_EXPECT_TRUE(r.ok());
+        const auto& v = r.value();
+        DEBUG_EXPECT_FALSE(a.in_phase_b());               // 首调 ema=1.0 恒 A
+        DEBUG_EXPECT_EQ(v.num_pos, 2);
+        DEBUG_EXPECT_EQ(v.target_gt_inds[0], 0);          // a0 → GT0（序号小者先占）
+        DEBUG_EXPECT_EQ(v.target_gt_inds[1], -1);         // a1 落选（GT0 topk=1 被 a0 占）
+        DEBUG_EXPECT_EQ(v.target_gt_inds[2], 1);          // a2 → GT1（a0 已占跳过后补位）
+        DEBUG_EXPECT_EQ(v.target_classes[0], 0);
+        DEBUG_EXPECT_EQ(v.target_classes[2], 1);
+        std::printf("CHURN_S5_GOLD conflict=order a0->0 a1->-1 a2->1\n");
+    }
+    // ── iou 模式：a0 被两 GT 选中 ⇒ 归 IoU 更大的 GT1；GT0 走饥饿兜底补 a1（金标⑯）──
+    {
+        CqglwTaaAssigner a;
+        std::map<std::string, std::any> p;
+        p["topk"] = 1;
+        p["conflict_rule"] = std::string("iou");
+        a.configure(p);
+        DEBUG_EXPECT_STREQ(a.conflict_rule().c_str(), "iou");
+        auto r = a.assign(c, boxes, s, gts);
+        DEBUG_EXPECT_TRUE(r.ok());
+        const auto& v = r.value();
+        DEBUG_EXPECT_FALSE(a.in_phase_b());
+        DEBUG_EXPECT_EQ(v.num_pos, 2);
+        DEBUG_EXPECT_EQ(v.target_gt_inds[0], 1);          // a0 → GT1（0.64 > 0.3470226 严格 >）
+        DEBUG_EXPECT_EQ(v.target_gt_inds[1], 0);          // a1 → GT0（兜底补入：IoU 0.04 最大）
+        DEBUG_EXPECT_EQ(v.target_gt_inds[2], -1);         // a2 未入 top1（键 0.3775 < a0 0.5）
+        DEBUG_EXPECT_EQ(v.target_classes[0], 1);
+        DEBUG_EXPECT_EQ(v.target_classes[1], 0);
+        DEBUG_EXPECT_FLOAT_EQ(v.target_scores[1], 0.04f, 1e-6f);   // 兜底 soft=iou 手算 0.0016/0.04
+        DEBUG_EXPECT_FLOAT_EQ(v.target_weights[1], 1.0f, 1e-9f);   // 兜底 w 固定 1（R3a）
+        std::printf("CHURN_S5_GOLD conflict=iou a0->1 a1->0(fallback) a2->-1\n");
+    }
 }
 
 // ==============================================================================
