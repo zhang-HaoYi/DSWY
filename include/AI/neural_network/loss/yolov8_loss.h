@@ -68,7 +68,7 @@ public:
 
     // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
     // 核心六键 + 非分母运行键（assigner_type/cls_loss_on_negatives/block_order）
-    // + setup 白名单 assigner_keys 19 键（成员键写当前生效值、map 键有才写）
+    // + setup 白名单 assigner_keys 21 键（成员键写当前生效值、map 键有才写）
     mylib::result<std::string> serialize_config() const override;
 
     // ─── 只读观测（测试/诊断用，不提供写入口）───

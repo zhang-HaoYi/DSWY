@@ -36,8 +36,8 @@ namespace AI::neural_network::training {
 // ─── configure：从参数 map 读取配置 ───
 //
 // 【可调常量审计（配置驱动完备性，逐项结论）】
-// 用户可调数值（下列 17 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发
-// （白名单侧补键属 R2 轮，本文件只认键）：
+// 用户可调参数（下列 17 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发
+// （R2 2026-10-07 白名单已补齐 = 21 键中的 17 个分配器键，与本清单逐项一致）：
 //   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / stage_a_score_ema / conflict_rule / falloff_boost / falloff_skip_starved_gt / monitor_interval
 // 源码内其余字面量逐一判定为**不开放**（理由如下，勿改）：
 //   • geo_weight 的 gt_diag² ≤ eps_ 退化判断 —— 复用可配置成员 eps_（非字面量）✓

@@ -1106,9 +1106,9 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_TRUE(json.find("\"num_classes\"") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"reg_max\"") != std::string::npos);
     // 随②回环语义变更：非分母运行键 + 白名单成员键全部序列化（原 npos 反向钉子翻红）
-    // 白名单 19 键（原 18 + denom_scope，2026-10-05 批级分母轮 +1：仅计数口径更新，
-    // 数值金标不动）：成员键四键 = cls_monitor_interval/pos_cls_denom/neg_cls_denom/
-    // denom_scope，均写当前生效值
+    // 白名单 21 键（原 18 + denom_scope→19，2026-10-07 R2 +2：stage_a_score_ema/
+    // conflict_rule——仅计数口径更新，数值金标不动）：成员键四键 = cls_monitor_interval/
+    // pos_cls_denom/neg_cls_denom/denom_scope，均写当前生效值
     DEBUG_EXPECT_TRUE(json.find("\"cls_loss_on_negatives\":true") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"block_order\":\"cls_first\"") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"assigner_type\":\"task_aligned\"") != std::string::npos);
@@ -1116,8 +1116,11 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_TRUE(json.find("\"pos_cls_denom\":0") != std::string::npos);
     // neg 缺省态原值 -1 照写，回环 setup 后行为等价（读回处 v<0 → 保 -1）
     DEBUG_EXPECT_TRUE(json.find("\"neg_cls_denom\":-1") != std::string::npos);
-    // 第 19 键：denom_scope 缺省态 "sample" 照写（非法值拒收保 sample 的缺省语义）
+    // denom_scope（白名单 21 键末键）缺省态 "sample" 照写（非法值拒收保 sample 的缺省语义）
     DEBUG_EXPECT_TRUE(json.find("\"denom_scope\":\"sample\"") != std::string::npos);
+    // R2 两新键（map-only 有才写）：本例未注入 → 缺省不出现（缺省位级行为不变的正向钉子）
+    DEBUG_EXPECT_TRUE(json.find("\"stage_a_score_ema\"") == std::string::npos);
+    DEBUG_EXPECT_TRUE(json.find("\"conflict_rule\"") == std::string::npos);
     std::cout << "[B4] json=" << json << std::endl;
 
     // ── 回环验证（随②回环语义变更）：serialize → parse → 重新 setup → serialize ──
@@ -1140,6 +1143,46 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_TRUE(loss2.assigner_type() == loss.assigner_type());
     DEBUG_EXPECT_TRUE(loss2.denom_scope() == loss.denom_scope());
     DEBUG_EXPECT_TRUE(loss2.denom_scope() == "sample");
+
+    // ── R2 两新键非缺省回环（2026-10-07）：loss 不持有新键成员（map-only 透传，
+    //    与 align_ema/soft_gamma 等 15+2 分配器键同款）——验证路径 = serialize
+    //    字符串断言 + parse→重建→二次 serialize 逐字节一致（denom_scope 同款）
+    //    + 分配器访问器读回（configure 真实生效的直接证据）──
+    {
+        ensure_cqglw_registered();
+        auto p2 = mid_params("cqglw_taa");
+        p2["stage_a_score_ema"] = 0.9;                 // double = JSON number 同型（read_float 兼容）
+        p2["conflict_rule"] = std::string("iou");
+        Yolov8Loss l3;
+        DEBUG_EXPECT_TRUE(l3.setup(p2).ok());
+        auto s3 = l3.serialize_config();
+        DEBUG_EXPECT_TRUE(s3.ok());
+        DEBUG_EXPECT_TRUE(s3.value().find("\"stage_a_score_ema\":0.9") != std::string::npos);
+        DEBUG_EXPECT_TRUE(s3.value().find("\"conflict_rule\":\"iou\"") != std::string::npos);
+        // 分配器访问器读回（白名单透传 → configure 生效）
+        auto* cq3 = dynamic_cast<CqglwTaaAssigner*>(l3.assigner().get());
+        DEBUG_EXPECT_TRUE(cq3 != nullptr);
+        if (cq3) {
+            DEBUG_EXPECT_FLOAT_EQ(cq3->stage_a_score_ema(), 0.9f, 1e-6f);
+            DEBUG_EXPECT_STREQ(cq3->conflict_rule().c_str(), "iou");
+        }
+        // 回环：parse → 新实例 setup → serialize 逐字节一致 + 访问器读回
+        auto rp = parse_loss_json_flat(s3.value());
+        DEBUG_EXPECT_TRUE(rp.count("stage_a_score_ema") == 1);
+        DEBUG_EXPECT_TRUE(rp.count("conflict_rule") == 1);
+        Yolov8Loss l4;
+        DEBUG_EXPECT_TRUE(l4.setup(rp).ok());
+        auto s4 = l4.serialize_config();
+        DEBUG_EXPECT_TRUE(s4.ok());
+        DEBUG_EXPECT_TRUE(s4.value() == s3.value());
+        auto* cq4 = dynamic_cast<CqglwTaaAssigner*>(l4.assigner().get());
+        DEBUG_EXPECT_TRUE(cq4 != nullptr);
+        if (cq4) {
+            DEBUG_EXPECT_FLOAT_EQ(cq4->stage_a_score_ema(), 0.9f, 1e-6f);
+            DEBUG_EXPECT_STREQ(cq4->conflict_rule().c_str(), "iou");
+        }
+        std::cout << "[B4-R2] json3=" << s3.value() << std::endl;
+    }
 }
 
 // B5. 批次日志窗口加权聚合（Σ分子/Σ分母）+ reset 清窗 + format_loss 末样本语义不动。
