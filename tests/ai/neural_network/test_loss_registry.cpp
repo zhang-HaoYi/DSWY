@@ -215,6 +215,26 @@ DEBUG_TEST_F(loss_registry_fixture, multiple_creates_independent) {
 }
 
 // ==============================================================================
+// 批次日志窗口回退判据（LossBase 默认实现）
+// ==============================================================================
+
+// 非窗口损失（基类缺省）恒报「无窗口」⇒ DAGTrainer 打印点三目恒选 format_loss()，
+// 与改前 format_loss_batch() 默认回退 format_loss() 的行为等价、逐位不变。
+// 手算依据：LossBase::has_loss_report_window() 函数体为字面量 return false；
+// TestMSELoss / TestCrossEntropyLoss 均未覆写该虚函数 ⇒ 动态分发必得 false。
+DEBUG_TEST_F(loss_registry_fixture, loss_report_window_default_false) {
+    TestMSELoss mse;
+    DEBUG_EXPECT_TRUE(!mse.has_loss_report_window());
+    // trainer 选中 format_loss() 分支的等价性：基类 format_loss_batch 本就回退
+    // format_loss ⇒ 两路径输出逐字节一致（改前改后 trainer 输出不变的直接依据）
+    DEBUG_EXPECT_TRUE(mse.format_loss_batch() == mse.format_loss());
+
+    TestCrossEntropyLoss ce;
+    DEBUG_EXPECT_TRUE(!ce.has_loss_report_window());
+    DEBUG_EXPECT_TRUE(ce.format_loss_batch() == ce.format_loss());
+}
+
+// ==============================================================================
 // main 入口
 // ==============================================================================
 

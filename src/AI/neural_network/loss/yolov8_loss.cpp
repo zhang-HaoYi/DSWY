@@ -709,7 +709,12 @@ float Yolov8Loss::compute_loss_impl(
         offset += cls_size + reg_size;
     }
 
-    if (anchors.empty()) return 0.0f;
+    if (anchors.empty()) {
+        // detect compute 退化出口（pred 不足一个完整锚点）：显示窗口记全零贡献
+        //（该样本无分子/分母可聚合；guard 语义下 box/dfl/cls 贡献均为 0）
+        push_loss_report({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0.0f});
+        return 0.0f;
+    }
 
     // ── 2. 解析 target → GT boxes（画布系归一化 ltrb [cls,l,t,r,b]）──
     // 目标框统一缩放到像素 [0,S_px]，与 anchor 同坐标系
@@ -1062,6 +1067,23 @@ float Yolov8Loss::compute_loss_impl(
     }
 
     last_value_ = box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
+    // ── 批次日志显示窗口入窗（红线：全部显示量与诊断值已算完，此处只拷贝）───
+    // 分母显式取样本私有值：不复用可能已切批口径的 num_pos_den（正常协议下
+    // pass1 批消费门未开两者相同，显式重解析防协议外调用漂移）。
+    {
+        const float np1 = static_cast<float>(std::max(num_pos, 1));
+        const float rec_pos_den = (pos_cls_denom_ > 0.0f) ? pos_cls_denom_ : np1;
+        // 负锚三态的样本私有解析（动态→max(num_pos,1)；0→cls_denom_m（neg 开=na）；
+        // >0→固定值）——与报告/梯度消费的 neg_cls_denom_m 在样本口径下同值。
+        const float rec_neg_den = (neg_cls_denom_ < 0.0f)
+                                      ? np1
+                                      : (neg_cls_denom_ == 0.0f ? cls_denom_m
+                                                                : neg_cls_denom_);
+        push_loss_report({box_loss, dfl_loss, wsum,
+                          pos_cls_loss, rec_pos_den,
+                          neg_cls_loss, rec_neg_den,
+                          num_pos, last_num_neg_high_, last_neg_max_p_});
+    }
     return last_value_;
 }
 
@@ -1431,6 +1453,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     // 消费点⑧（dfl 报告，梯度侧）：sample ÷wsum | batch ÷Σwsum_i
     float dl = (num_pos>0)?dfl_loss/wsum_den:0;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
+    //（显示窗口不在此入窗：gradient = 两遍协议 pass2 / sample 口径每样本
+    //  compute+gradient 双调，入窗必重复计数——窗口只由 compute 侧唯一推进）
     return box_weight_*bl + cls_weight_*cl + dfl_weight_*dl;
 }
 
@@ -1449,6 +1473,11 @@ mylib::result<float> Yolov8Loss::compute(const Tensor& pred, const Tensor& targe
         last_num_pos_ = 0;
         last_num_neg_high_ = 0;
         last_neg_max_p_ = 0.0f;
+        // 空 target 早退也入窗（全零记录）：无 GT 样本的真实贡献就是零——
+        // wsum/pos_den/neg_den 均 0，聚合侧 Σ 不增、box/dfl（Σwsum）与 cls
+        // 两分母 guard 兜底；诊断均值照含该零记录（「每次 compute 一条记录」
+        // 的字面口径，无 GT 图只参与均值不参与 Σ分子）
+        push_loss_report({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0.0f});
         return mylib::result<float>::success(0.0f);
     }
 
@@ -1456,7 +1485,11 @@ mylib::result<float> Yolov8Loss::compute(const Tensor& pred, const Tensor& targe
     if (scale_sizes_.empty()) {
         size_t per_anchor = static_cast<size_t>(num_classes_) + static_cast<size_t>(reg_max_)*4;
         size_t total_anchors = pred.size() / per_anchor;
-        if (total_anchors == 0) return mylib::result<float>::success(0.0f);
+        if (total_anchors == 0) {
+            // detect 退化成功出口（pred 不足一个完整锚点）：同空 target 语义，全零入窗
+            push_loss_report({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 0.0f});
+            return mylib::result<float>::success(0.0f);
+        }
         float input_f = std::sqrt(static_cast<float>(total_anchors)*1024.0f/21.0f);
         int input_size = static_cast<int>(std::round(input_f));
         if (input_size <= 0) input_size = 640;
@@ -1468,7 +1501,8 @@ mylib::result<float> Yolov8Loss::compute(const Tensor& pred, const Tensor& targe
         return mylib::result<float>::success(total);
     }
 
-    // 非多框：MSE
+    // 非多框：MSE 兜底——不入显示窗口：本分支无 box/dfl/pos/neg 分子分母结构，
+    // detect 生产链 target 恒 [N,5] 不入本分支；误入会出现无语义记录污染聚合
     float mse = 0; size_t n = std::min(pred.size(), target.size());
     for (size_t i = 0; i < n; ++i) { float d=pred.data()[i]-target.data()[i]; mse+=d*d; }
     mse /= std::max(n, size_t(1));
@@ -1522,6 +1556,62 @@ std::string Yolov8Loss::format_loss() const {
            " pos=" + std::to_string(last_num_pos_) +
            " negHi=" + std::to_string(last_num_neg_high_) +
            " negMax=" + std::to_string(last_neg_max_p_) + ")";
+}
+
+// ─── 批次日志显示窗口（仅显示口径；与 format_loss 末样本语义相互独立）───
+// 口径（裁决公式；Σ分子/Σ分母 = 加权平均，与分子/分母数值口径自洽）：
+//   box   = Σbox_num/Σwsum              （Σwsum==0 → 0）
+//   dfl   = Σdfl_num/Σwsum              （同 guard）
+//   cls   = Σpos_num/Σpos_den + Σneg_num/Σneg_den（两分母各自 Σ==0 → 该项 0）
+//   total = box_weight×box + cls_weight×cls + dfl_weight×dfl
+//   pos / negHi / negMax = 窗口记录算术均值（计数与极值无自然分母，取均值）
+// 两口径一致性：compute 路径（pass1/单遍）批分母消费门未开，记录的分母=样本私有
+// 分母，而批口径分母本来就是样本分母之和 ⇒ Σ分子/Σ分母在 sample/batch 下数学一致。
+// guard 语义：分母和为 0（如窗口全为空 target 零记录）→ 该项取 0，无除零无 NaN；
+// 窗口为空 → 全 0 文本（trainer 打印前必有 compute，此为防御态）。
+std::string Yolov8Loss::format_loss_batch() const {
+    double s_box_num = 0.0, s_dfl_num = 0.0, s_wsum = 0.0;
+    double s_pos_num = 0.0, s_pos_den = 0.0, s_neg_num = 0.0, s_neg_den = 0.0;
+    double s_np = 0.0, s_nhi = 0.0, s_nmax = 0.0;
+    for (const auto& r : report_window_) {
+        s_box_num += r.box_num; s_dfl_num += r.dfl_num; s_wsum += r.wsum;
+        s_pos_num += r.pos_num; s_pos_den += r.pos_den;
+        s_neg_num += r.neg_num; s_neg_den += r.neg_den;
+        s_np += r.num_pos; s_nhi += r.neg_hi; s_nmax += r.neg_max;
+    }
+    const double box = (s_wsum != 0.0) ? s_box_num / s_wsum : 0.0;
+    const double dfl = (s_wsum != 0.0) ? s_dfl_num / s_wsum : 0.0;
+    const double cls = ((s_pos_den != 0.0) ? s_pos_num / s_pos_den : 0.0)
+                     + ((s_neg_den != 0.0) ? s_neg_num / s_neg_den : 0.0);
+    const double total = static_cast<double>(box_weight_) * box
+                       + static_cast<double>(cls_weight_) * cls
+                       + static_cast<double>(dfl_weight_) * dfl;
+    const double n = static_cast<double>(report_window_.size());
+    const double pos  = (n > 0.0) ? s_np   / n : 0.0;
+    const double nhi  = (n > 0.0) ? s_nhi  / n : 0.0;
+    const double nmax = (n > 0.0) ? s_nmax / n : 0.0;
+    // 文本形态与 format_loss 同构（键序一致，std::to_string 同款）——仅值口径不同
+    return "loss " + std::to_string(static_cast<float>(total)) +
+           " (box=" + std::to_string(static_cast<float>(box)) +
+           " cls=" + std::to_string(static_cast<float>(cls)) +
+           " dfl=" + std::to_string(static_cast<float>(dfl)) +
+           " pos=" + std::to_string(static_cast<float>(pos)) +
+           " negHi=" + std::to_string(static_cast<float>(nhi)) +
+           " negMax=" + std::to_string(static_cast<float>(nmax)) + ")";
+}
+
+void Yolov8Loss::reset_loss_report_window() { report_window_.clear(); }
+
+// 窗口非空实况：供 DAGTrainer 打印点判断「本批是否还有可消费的聚合数据」——
+// 空窗（批行刚消费清窗 / epoch 起点兜底清）时调用方回退 format_loss() 末样本值，
+// 避免 F3 观测行打出全零元组（format_loss_batch 空窗语义保持全零不动）
+bool Yolov8Loss::has_loss_report_window() const { return !report_window_.empty(); }
+
+void Yolov8Loss::push_loss_report(const LossReportRecord& rec) const {
+    // eval（DAGTrainer::evaluate_loss 置位）不入窗：验证/测试集不污染训练日志窗口；
+    // 其余情况单线程窗口直接追加（与 loss 其余可变状态同款无锁约定）
+    if (eval_mode_) return;
+    report_window_.push_back(rec);
 }
 
 // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：

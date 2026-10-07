@@ -1427,6 +1427,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
         auto epoch_start = std::chrono::steady_clock::now();
 
+        // 批次日志窗口 epoch 起点清零：防 log_every=0（批行从不打印导致窗口跨
+        // epoch 累积）或任何验证残留进入本 epoch 窗口；窗口只服务显示，零梯度影响
+        loss_fn_->reset_loss_report_window();
+
         // 更新学习率
         lr_scheduler.step(optimizer, epoch);
 
@@ -1732,9 +1736,14 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 print(MES::_inf, "Epoch {}/{} | batch {}/{} | {} | lr= {:.6f} | {:.1f}s",
                     epoch, cfg.epochs,
                     bi + 1, batch_count,
-                    loss_fn_->format_loss(),
+                    // 空窗回退末样本值：本批窗口非空才取加权聚合，空窗（防御态）取
+                    // format_loss()，与非 yolov8 基类默认回退行为等价、逐位一致
+                    loss_fn_->has_loss_report_window() ? loss_fn_->format_loss_batch()
+                                                       : loss_fn_->format_loss(),
                     optimizer.learning_rate(),
                     batch_sec);
+                // 消费即清窗：下个窗口从当前批起（非 yolov8 损失为基类 no-op）
+                loss_fn_->reset_loss_report_window();
             }
         }
 
@@ -1759,7 +1768,15 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         if ((epoch + 1) % 100 == 0) {
             print(MES::_log, "Epoch {}/{} | batch {}/{} | {} | lr= {:.6f}",
                   epoch, cfg.epochs, batch_count, batch_count,
-                  loss_fn_->format_loss(), optimizer.learning_rate());
+                  // 空窗回退末样本值：批行若恰在本 epoch 最后一批消费清窗（log_every=1
+                  // 必现），窗口已空 → 加权聚合会打出全零元组致 negHi/negMax 观测失真，
+                  // 改取 format_loss() 末样本真值；非空则取窗口加权聚合
+                  loss_fn_->has_loss_report_window() ? loss_fn_->format_loss_batch()
+                                                     : loss_fn_->format_loss(),
+                  optimizer.learning_rate());
+            // 消费即清窗（epoch 起点另有兜底 reset，见训练循环头部）；
+            // 空窗时无物可清，clear() 对空 vector 为 no-op，逻辑保持现状
+            loss_fn_->reset_loss_report_window();
         }
 
         // ── 保存检查点 ──

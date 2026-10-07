@@ -2,12 +2,12 @@
 //                                setup 守卫 / R2a-R2b 生命周期 / eval 只读 /
 //                                异常计数节拍 / 边界 / 生产链路指纹与 batch>1）
 //
-// 分组（A-专项 共 37 例）：
+// 分组（A-专项 共 38 例）：
 //   A 梯度对拍组（10）：中央差分 (f(x+h)−f(x−h))/2h 与 with_grad 解析梯度逐元素对拍，
 //     场景矩阵：单 GT 单正 / 多 GT / 零正样本 / 负样本 only / cls 分母四臂 /
 //     block_order 双臂 / cqglw 阶段A、阶段B / 三子项隔离 / neg_cls_denom 三态。
-//   B 解析金标组（4）：DFL 解码三分布手算 / target 归一化→像素换算 / 权重线性性 /
-//     format_loss+serialize_config。
+//   B 解析金标组（5）：DFL 解码三分布手算 / target 归一化→像素换算 / 权重线性性 /
+//     format_loss+serialize_config / 批次日志窗口 Σ分子/Σ分母 加权聚合。
 //   C setup 守卫组（6）：权重三类型 / block_order 非法回退 / 三负值守卫 /
 //     未注册分配器回退 / 二次 setup 保留 / setup 失效分配缓存。
 //   D R2a/R2b 缓存生命周期（3，+专项 S2 承担「同 target 跨步不切」）：配对计数 /
@@ -1140,6 +1140,137 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_TRUE(loss2.assigner_type() == loss.assigner_type());
     DEBUG_EXPECT_TRUE(loss2.denom_scope() == loss.denom_scope());
     DEBUG_EXPECT_TRUE(loss2.denom_scope() == "sample");
+}
+
+// B5. 批次日志窗口加权聚合（Σ分子/Σ分母）+ reset 清窗 + format_loss 末样本语义不动。
+//     手算场景（全零 pred：cls logit=0 ⇒ p=0.5；reg 全 0 ⇒ 均匀分布 decode=7.5/坐标）：
+//       tg_echo_stub 每个非空样本恒 anchor0 正（soft=1、w=1，其余 19 锚负）⇒
+//       num_pos=1、wsum=1、neg_den=动态 max(1,1)=1；显式 pos_cls_denom=2 ⇒ pos_den=2
+//       （制造「样本私有分母互不相同」，让 Σ/Σ 与任何逐样本均值口径可区分）。
+//     三个样本连续 compute：A（GT [5.76,12.8]²px）、C（GT [19.2,38.4]²px）、
+//     B（空 target [0,5] ⇒ 早退全零记录）。
+//     手算式（裁决公式，全部独立于实现输出）：
+//       box = (CIoU_A + CIoU_C)/(1+1)            ← 空记录 wsum=0 不入 Σ
+//         CIoU = 1 − IoU + d²/cd（v=0：pred/GT 均正方形）；
+//         c² = 240²+240² = 115200（GT 均含于 pred 框 [-112,128]² ⇒ 外接= pred 框）；
+//         A: IoU=49.5616/57600, d²=2·1.28²=3.2768 ⇒ CIoU_A = 1−0.000832 = 0.999168
+//         C: IoU=368.64/57600=0.0064, d²=2·20.8²=865.28 ⇒ CIoU_C = 1+128/115200
+//            = 1.00111111…
+//         box = 1 + (−0.000832 + 0.00111111)/2 = 1.00013955…
+//       dfl = (4·ln16 + 4·ln16)/2 = 4·ln16      ← 均匀 softmax CE=ln16×4 坐标
+//       cls = (2·ln2)/(2+2) + (2·19·ln2)/(1+1) = 19.5·ln2（正项 ÷Σpos_den=4、
+//             负项 ÷Σneg_den=2；若错用「逐样本归一化再均值」= 19.5·ln2·(1/3+…) 不同）
+//       total = 7.5·box + 0.5·cls + 1.5·dfl
+//       pos = (1+1+0)/3、negHi = (19+19+0)/3、negMax = (0.5+0.5+0)/3（算术均值）
+DEBUG_TEST_F(yolov8_loss_tgd_fixture, batch_report_window_weighted_mean) {
+    ensure_tg_stubs_registered();
+    // 全零 pred：cls logit 0 ⇒ p=0.5；reg 全 0 ⇒ decode 每坐标 7.5（B2 同款推论）
+    const Tensor pred({kMidTotal}, std::vector<float>(kMidTotal, 0.0f));
+    const Tensor tgt_a = make_target({0.0f, 0.09f, 0.09f, 0.20f, 0.20f});   // ×64 → [5.76,12.8]²
+    const Tensor tgt_c = make_target({0.0f, 0.30f, 0.30f, 0.60f, 0.60f});   // ×64 → [19.2,38.4]²
+    const Tensor tgt_b({0, 5}, {});   // 空 target：compute 早退全零记录
+
+    Yolov8Loss loss;
+    auto p = mid_params("tg_echo_stub");
+    p["pos_cls_denom"] = 2;   // 固定正锚分母（样本私有 pos_den=2，与 wsum=1/neg_den=1 互异；int 读回先例 C3）
+    DEBUG_EXPECT_TRUE(loss.setup(p).ok());
+    DEBUG_EXPECT_TRUE(loss.compute(pred, tgt_a).ok());
+    DEBUG_EXPECT_TRUE(loss.compute(pred, tgt_c).ok());
+    // format_loss 末样本（=C）快照：box 应 = 手算 CIoU_C（末样本语义，非聚合值）
+    const float fmt_c_box = parse_sub_loss(loss.format_loss(), "box=");
+    DEBUG_EXPECT_TRUE(loss.compute(pred, tgt_b).ok());
+    const std::string fmt_last = loss.format_loss();   // 末样本=空 ⇒ 全零
+
+    // ── 手算 CIoU（与实现 ciou_forward 同式独立求值；B2 已验证该式）──
+    auto hand_ciou = [](float px, float py, float pw, float ph,
+                        float tx, float ty, float tw, float th) {
+        const float eps = 1e-7f;
+        float px1 = px - pw / 2, py1 = py - ph / 2, px2 = px + pw / 2, py2 = py + ph / 2;
+        float tx1 = tx - tw / 2, ty1 = ty - th / 2, tx2 = tx + tw / 2, ty2 = ty + th / 2;
+        float ix1 = std::max(px1, tx1), iy1 = std::max(py1, ty1);
+        float ix2 = std::min(px2, tx2), iy2 = std::min(py2, ty2);
+        float inter = std::max(0.0f, ix2 - ix1) * std::max(0.0f, iy2 - iy1);
+        float ap = std::max(pw * ph, eps), at = tw * th;
+        float iou = inter / std::max(ap + at - inter, eps);
+        float cx1 = std::min(px1, tx1), cy1 = std::min(py1, ty1);
+        float cx2 = std::max(px2, tx2), cy2 = std::max(py2, ty2);
+        float cd = (cx2 - cx1) * (cx2 - cx1) + (cy2 - cy1) * (cy2 - cy1);
+        float d2 = (px - tx) * (px - tx) + (py - ty) * (py - ty);
+        float v = 4.0f / (3.14159265f * 3.14159265f) *
+                  std::pow(std::atan(tw / std::max(th, eps)) - std::atan(pw / std::max(ph, eps)), 2.0f);
+        float alpha = v / std::max(1.0f - iou + v, eps);
+        return 1.0f - (iou - d2 / std::max(cd, eps) - alpha * v);
+    };
+    // pred 框 = anchor0 中心(8,8) ± 7.5×stride16 ⇒ [-112,128]²（cx=8, w=h=240）
+    const double hand_a = hand_ciou(8.0f, 8.0f, 240.0f, 240.0f,
+                                    9.28f, 9.28f, 7.04f, 7.04f);    // GT_A 中心/边长
+    const double hand_c = hand_ciou(8.0f, 8.0f, 240.0f, 240.0f,
+                                    28.8f, 28.8f, 19.2f, 19.2f);    // GT_C 中心/边长
+    // 独立手算锚点（上式注释的精确值；lambda 只是同式复核）
+    DEBUG_EXPECT_FLOAT_EQ(static_cast<float>(hand_a), 0.999168f, 1e-4f);
+    DEBUG_EXPECT_FLOAT_EQ(static_cast<float>(hand_c), 1.0011111f, 1e-4f);
+
+    const double ln2 = std::log(2.0), ln16 = std::log(16.0);
+    const double exp_box = (hand_a + hand_c) / 2.0;             // Σbox_num/Σwsum = /2
+    const double exp_dfl = 4.0 * ln16;                          // Σdfl_num/Σwsum
+    const double exp_cls = (2.0 * ln2) / 4.0 + (2.0 * 19.0 * ln2) / 2.0;  // 19.5·ln2
+    const double exp_total = 7.5 * exp_box + 0.5 * exp_cls + 1.5 * exp_dfl;
+    const double exp_pos = 2.0 / 3.0, exp_hi = 38.0 / 3.0, exp_nmax = 1.0 / 3.0;
+
+    const std::string batch = loss.format_loss_batch();
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(batch, "box="),  static_cast<float>(exp_box),  1e-4f);
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(batch, "cls="),  static_cast<float>(exp_cls),  1e-4f);
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(batch, "dfl="),  static_cast<float>(exp_dfl),  1e-4f);
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(batch, "loss "), static_cast<float>(exp_total), 1e-4f);
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(batch, "pos="),    static_cast<float>(exp_pos), 1e-4f);
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(batch, "negHi="),  static_cast<float>(exp_hi),  1e-4f);
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(batch, "negMax="), static_cast<float>(exp_nmax), 1e-4f);
+    std::cout << std::setprecision(9)
+              << "[B5] batch=" << batch
+              << " | exp box=" << exp_box << " cls=" << exp_cls << " dfl=" << exp_dfl
+              << " total=" << exp_total << " pos=" << exp_pos
+              << " negHi=" << exp_hi << " negMax=" << exp_nmax << std::endl;
+
+    // ① format_loss 末样本语义未变：C 快照 = 手算 CIoU_C（≠窗口聚合值，1e-4 档可区分）
+    DEBUG_EXPECT_FLOAT_EQ(fmt_c_box, static_cast<float>(hand_c), 1e-4f);
+    // 空样本早退末样本全零（box/pos/negMax 三键抽查）
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(fmt_last, "box="), 0.0f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(fmt_last, "pos="), 0.0f, 0.0f);
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(fmt_last, "negMax="), 0.0f, 0.0f);
+    // ② 新窗口 API 不碰 format_loss（读窗口前后末样本文本逐字节一致）
+    DEBUG_EXPECT_TRUE(loss.format_loss() == fmt_last);
+    (void)loss.format_loss_batch();
+    DEBUG_EXPECT_TRUE(loss.format_loss() == fmt_last);
+
+    // ③ 红线：gradient（两遍协议 pass2 / sample 口径双调）绝不入窗
+    const std::string batch_before_grad = loss.format_loss_batch();
+    auto g = loss.gradient(pred, tgt_a);
+    DEBUG_EXPECT_TRUE(g.ok());
+    DEBUG_EXPECT_TRUE(loss.format_loss_batch() == batch_before_grad);
+
+    // ④ reset 清窗：聚合全零精确文本；format_loss 依旧不动
+    const std::string f_before_reset = loss.format_loss();
+    loss.reset_loss_report_window();
+    DEBUG_EXPECT_TRUE(loss.format_loss_batch() ==
+                      "loss 0.000000 (box=0.000000 cls=0.000000 dfl=0.000000 "
+                      "pos=0.000000 negHi=0.000000 negMax=0.000000)");
+    DEBUG_EXPECT_TRUE(loss.format_loss() == f_before_reset);
+    // ④b 打印回退判据：reset 后窗口必空 —— 手算依据 report_window_.clear() 使
+    //     size()==0 ⇒ has_loss_report_window()=!empty()==false（trainer 据此选
+    //     format_loss()）；format_loss_batch() 仍返回上方精确全零文本（API 语义
+    //     不改，上方 ④ 断言即锁定，此处引用不复抄）
+    DEBUG_EXPECT_TRUE(!loss.has_loss_report_window());
+
+    // ⑤ 清窗后再入一条：box 恢复为单样本 CIoU_A、pos 均值=1（证明确实从零起算）
+    DEBUG_EXPECT_TRUE(loss.compute(pred, tgt_a).ok());
+    const std::string batch_refill = loss.format_loss_batch();
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(batch_refill, "box="),
+                          static_cast<float>(hand_a), 1e-4f);
+    DEBUG_EXPECT_FLOAT_EQ(parse_sub_loss(batch_refill, "pos="), 1.0f, 0.0f);
+    // ⑤b 一次 compute 后窗口非空 —— 手算依据：compute 非 eval 路径 push_loss_report
+    //     恰追加 1 条记录 ⇒ size()==1 ⇒ has_loss_report_window()==true（trainer 据此
+    //     选 format_loss_batch()；与 ④b 合起来构成回退判据的两态）
+    DEBUG_EXPECT_TRUE(loss.has_loss_report_window());
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

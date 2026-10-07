@@ -49,8 +49,22 @@ public:
 
     std::string type() const override { return "yolov8"; }
 
-    // 格式化最近一次损失值（含子损失详情）
+    // 格式化最近一次损失值（含子损失详情）——「最后一个样本」语义，文本与数值一律不动
     std::string format_loss() const override;
+
+    // ─── 批次日志显示窗口（仅显示口径；红线 = 零梯度影响）───
+    // format_loss() 是末样本值，批次日志直接调用会把「元组=末样本」误读为批聚合；
+    // 本 API 输出窗口内 Σ分子/Σ分母 的加权聚合（口径与 guard 见 .cpp 实现处注释）。
+    // 入窗点 = detect compute-only 路径全部出口（含空 target 早退）；gradient
+    //（两遍协议 pass2 / sample 口径每样本 compute+gradient 双调）与 eval 路径
+    // 绝不入窗——否则重复计数或污染训练日志。消费方（DAGTrainer 打印后）调
+    // reset_loss_report_window() 清窗。
+    std::string format_loss_batch() const override;
+    void reset_loss_report_window() override;
+    // 窗口非空实况（打印回退判据）：批行「打印即清窗」后，同批 F3 行若再取
+    // format_loss_batch 会拿到空窗全零文本 ⇒ 调用方据此回退 format_loss()。
+    // 不改 format_loss_batch 空窗语义（全零文本断言锁定，属合理防御态 API 行为）。
+    bool has_loss_report_window() const override;
 
     // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
     // 核心六键 + 非分母运行键（assigner_type/cls_loss_on_negatives/block_order）
@@ -263,6 +277,29 @@ private:
     mutable int last_num_pos_ = 0;
     mutable int last_num_neg_high_ = 0;   // 负样本中 sigmoid(p)≥0.5 的个数
     mutable float last_neg_max_p_ = 1.0f; // 负样本最高 sigmoid(p)
+
+    // ─── 批次日志显示窗口（紧凑 POD；单线程窗口，与 loss 其余状态一致不加锁）───
+    // 字段 = 原始分子 + 样本私有分母（不预归一化——归一化推迟到 format_loss_batch
+    // 聚合时做，Σ分子/Σ分母 才是与分子/分母口径自洽的加权平均）。
+    // 分母取「样本私有」值：compute 路径（pass1 / 单遍）批分母消费门未开
+    //（batch_denom_active() 在 pass1 恒 false），实际消费的就是样本私有分母；
+    // 批口径 Σ分母 = 样本分母之和 ⇒ 该聚合在 sample/batch 两口径下数学一致。
+    struct LossReportRecord {
+        float box_num;    // box 分子（本样本正锚 CIoU×w 原始和）
+        float dfl_num;    // dfl 分子（正锚 DFL CE×w 原始和）
+        float wsum;       // box/dfl 样本私有分母（已钳 1e-6，与消费端/批累加器同款）
+        float pos_num;    // 正锚 cls BCE 原始和
+        float pos_den;    // 正锚样本私有分母（pos_cls_denom>0 固定 | max(num_pos,1)）
+        float neg_num;    // 负锚 cls BCE 原始和
+        float neg_den;    // 负锚样本私有分母（neg_cls_denom 三态解析后的样本值）
+        int   num_pos;    // 诊断：正锚数（显示 = 窗口算术均值）
+        int   neg_hi;     // 诊断：负锚 p≥0.5 计数（同上）
+        float neg_max;    // 诊断：负锚最高 p（同上）
+    };
+    mutable std::vector<LossReportRecord> report_window_;
+    // 入窗（eval_mode 跳过；只允许在样本全部显示量算完后调用——内部除 vector
+    // 扩容外零计算，不碰任何数值运算路径）
+    void push_loss_report(const LossReportRecord& rec) const;
 
     // ─── R2a 分配结果缓存（单次分配：compute 写入，紧随其后的 gradient 复用）───
     // 判据 = pred/target 的 data() 指针 + 元素数：compute→gradient 之间同一
