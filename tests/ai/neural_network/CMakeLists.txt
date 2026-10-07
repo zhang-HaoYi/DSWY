@@ -73,6 +73,22 @@ target_link_libraries(test_cqglw_taa_targeted PRIVATE
 add_test(NAME test_cqglw_taa_targeted COMMAND test_cqglw_taa_targeted)
 
 # ------------------------------------------------------------------------------
+# CQGLW_TAA 换人定量化探针（逐步正样本 Jaccard/GT 归属翻转率：阶段A/B ×
+# 单框/密集场景基线 + 冲突翻转金标 + IoU>0 门槛触发率 + align_ema 方向对照；
+# 纯只读测试侧，零 src 改动）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_cqglw_taa_churn_probe
+    SOURCES test_cqglw_taa_churn_probe.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_cqglw_taa_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_cqglw_taa_churn_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_cqglw_taa_churn_probe COMMAND test_cqglw_taa_churn_probe)
+
+# ------------------------------------------------------------------------------
 # 配置解析器测试（需要 nlohmann/json + config_parser.cpp）
 # 编译 config_parser.cpp 源码并链接 nlohmann_json
 # ------------------------------------------------------------------------------
