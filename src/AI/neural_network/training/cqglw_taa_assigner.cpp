@@ -497,6 +497,10 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     float mon_iou_sum = 0.0f, mon_soft_sum = 0.0f, mon_wgeo_sum = 0.0f, mon_t_sum = 0.0f;
     int mon_n = 0;        // 已聚合正样本数
     int mon_waste = 0;    // 聚合内 iou<0.2 废框计数（与阶段A 废框普查同口径 0.2）
+    int mon_wgeo_low = 0; // 死正样本计数：w_geo<0.25（回拉梯度不足满值四分之一，
+                          // 视作死正样本——占 topk 槽但梯度被门控压零/近零；
+                          // 仅 mon_print 窗口内累计，与其余 mon_* 同门；贪心兜底
+                          // 补入者 w=1.0 不经门控，不计入本计数）
 
     // ── 阶段A soft 分层基准：per-GT【已选正样本】的 max IoU ──
     // （一轮预扫描；贪心兜底在下方 soft 循环之后才补入，不参与基准——
@@ -552,6 +556,7 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                 mon_iou_sum += iou_m[i][j];
                 mon_soft_sum += soft_a;
                 mon_wgeo_sum += w_geo;
+                if (w_geo < 0.25f) ++mon_wgeo_low;   // 死正样本（w_geo<0.25 判据见声明处）
                 mon_t_sum += soft_a * w_geo;
                 ++mon_n;
                 if (iou_m[i][j] < 0.2f) ++mon_waste;
@@ -586,6 +591,8 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                 mon_iou_sum += iou_m[i][j];
                 mon_soft_sum += soft_b;
                 mon_wgeo_sum += w_geo;
+                if (w_geo < 0.25f) ++mon_wgeo_low;   // 死正样本（w_geo<0.25 判据见声明处；
+                                                      // 记门控纯值——align 比不计入）
                 mon_t_sum += soft_b * result.target_weights[i];
                 ++mon_n;
                 if (iou_m[i][j] < 0.2f) ++mon_waste;
@@ -757,6 +764,8 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     // 字段全部来自本窗口（该次 assign）内已算值：IoU=分配时刻 pred vs assigned GT 的
     // iou_m 现场值；soft=阶段公式后 target_scores；w_geo=CIoU 中心距门控现场值
     //（兜底补入者不走门控记实际生效 w=1.0）；t=最终有效目标 soft×w。
+    // num_gt=该样本 GT 数（供密集度分桶诊断）；wgeo<0.25=死正样本计数/聚合正样本数
+    //（w_geo<0.25 即回拉梯度不足满值四分之一，视作死正样本）。
     // 锚点指纹=正样本索引升序前 5 个 + 网格中心归一化 cx/cy（除以该次 assign 全体
     // anchor 中心的最大坐标，近似 [0,1]——anchor_centers 为像素坐标，assigner 不知图尺寸，
     // 用全图 anchor 最大中心做归一基准；不足 5 取全部）。
@@ -789,10 +798,11 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         }
         print(MES::_log,
               "[CQGLW-TAA] MONITOR: 第{}次 assign, phase={}, num_pos={}, iou均={:.6f}, "
-              "soft均={:.6f}, w_geo均={:.6f}, t均={:.6f}, 废框数(iou<0.2)={}, 锚点前5=[{}]",
+              "soft均={:.6f}, w_geo均={:.6f}, t均={:.6f}, 废框数(iou<0.2)={}, "
+              "num_gt={}, wgeo<0.25={}/{}, 锚点前5=[{}]",
               monitor_assign_count_, phase_b ? "B" : "A", result.num_pos,
               mon_iou_sum * inv_n, mon_soft_sum * inv_n, mon_wgeo_sum * inv_n,
-              mon_t_sum * inv_n, mon_waste, anchors);
+              mon_t_sum * inv_n, mon_waste, num_gt, mon_wgeo_low, mon_n, anchors);
     }
 
     // ── 6. 状态机结尾：负样本最高 sigmoid（无负样本 = 0.0）──

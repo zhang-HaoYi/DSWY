@@ -1246,6 +1246,30 @@ target_link_libraries(test_yolov8_t_monitor_probe PRIVATE
 add_test(NAME test_yolov8_t_monitor_probe COMMAND test_yolov8_t_monitor_probe)
 
 # ------------------------------------------------------------------------------
+# w_geo 死正样本分桶监控探针（apple COCO 741 图 demo 默认 run，epochs=2 /
+# batch 16 / device=RHI DX12，cqglw_taa monitor_interval=5 注入；进程内捕获
+# build/_wgeo_monitor_console.txt，解析 [CQGLW-TAA] MONITOR 行按 num_gt 分桶
+# 输出 w_geo 对照 + [WGEO-VERDICT] 定案行）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_wgeo_monitor_probe
+    SOURCES test_yolov8_wgeo_monitor_probe.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_compile_definitions(test_yolov8_wgeo_monitor_probe PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 补接线（同 test_yolov8_gen_gap_probe）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_wgeo_monitor_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # device=RHI/DX12 复现关键：须链 DX12 后端（同 test_yolov8_train_attrib_probe 写法）
+    target_link_libraries(test_yolov8_wgeo_monitor_probe PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_yolov8_wgeo_monitor_probe COMMAND test_yolov8_wgeo_monitor_probe)
+
+# ------------------------------------------------------------------------------
 # conf 动力学定责消融探针（三臂：base 默认 / t_raise soft_gamma=0.001+soft_floor=1
 # 抬正锚 t / neg_off 关负样本 cls；cls_monitor_interval=5 [YOLO-CLS] 逐锚统计，
 # 4.ndjson 原生 2训2验 lr0005_w3 60ep；产物 build/_cls_decouple/<arm>/，
