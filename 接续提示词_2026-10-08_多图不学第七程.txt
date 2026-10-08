@@ -1,0 +1,201 @@
+═══════════════════════════════════════════════════════════════════
+接续提示词 · My_lib「多图不学」排查（第六程末/第七程：
+  w_geo 死正样本假说 → 零成本验证降权；新假说「topk=13 固定值正样本洪泛
+  + cls 目标塌陷」就绪待验证；修复方向 A/B/C 已裁决（优先 B）
+生成时间：2026-10-08 · HEAD=2ff24e67 · 工作区含用户并行未提交 7 文件（见五）
+═══════════════════════════════════════════════════════════════════
+
+一、项目与环境
+───────────────────────────────────────────────────────────────────
+- 项目根：E:\文档\work_space\C++\My_lib（C++20/MSVC 14.44，CMake，build 已配置）
+- 编译：cmake --build build --target <目标> --config Release
+- 测试 exe 实际输出：build/tests/Release/neural_network/<目标>.exe（注意 Release 大写）
+- 本程提交（接续 9d0d8a11 之后）：2ff24e67「MONITOR 插桩补 num_gt/死锚计数 +
+  w_geo 分层验证探针（apple 2ep 分桶对照）」= 4 文件：
+  src/AI/neural_network/training/cqglw_taa_assigner.cpp、
+  include/AI/neural_network/training/cqglw_taa_assigner.h、
+  tests/ai/neural_network/test_yolov8_wgeo_monitor_probe.cpp（新建，纯 LF——
+  tests/ 目录 .cpp 惯例 LF，CRLF 口径仅适用 CMakeLists）、
+  tests/ai/neural_network/CMakeLists.txt（CRLF 已校验）
+- 数据集：build/bin/Release/yolov8_demo/res/datasets/apple-forked-on-8-25-2026coco
+  （741=511/75/155，框 2346）；split=图内字段；idx≡images 数组 0-based 下标
+- 训练入口：demo（build/bin/Release/yolov8_demo/yolov8_train.exe，交互菜单、
+  main() 无 argv、**demo 不承接测试**——测试统一 tests/ai/neural_network/）
+- 100 轮实测产物：build/bin/Release/yolov8_demo/res/models/yolov8n - 副本 (2)/
+  （validation/ 20 epoch 点×4 样本 + 拼版，10-08 跑完，全默认三键口径）
+- 官方源码金标：src/AI/neural_network/training/official_upstream/{tal.py, loss.py,
+  README.md}——jsDelivr@main 逐字镜像；「仓内纯官方版」禁令照旧
+
+二、已定案结论（勿重查）
+───────────────────────────────────────────────────────────────────
+【继承：上程提示词结论 1~11 全部继续有效】——85 轮 run=sample 臂逐像素解析
+（nGT=1 0.72-0.94 / 2-4 波动 / ≥5 恒 0.00-0.12、形态=没框不是框偏、时长假设出局）；
+日志灾难（log_enable=false 时 _inf/_war/_err 不落盘，**实训必重定向控制台
+> run.log 2>&1**）；批次日志加权平均 ae211ca9；官方 TAL 镜像六项核实+用户
+「吸收只限非故意差距」定性；换人定量化 churn_probe（基线 meanJ=0.4284/flip=0.1671）；
+R1 双开关（stage_a_score_ema+conflict_rule，缺省位级保旧）；A2 定案有效修复、
+B(iou) 反直觉恶化留诊断、硬指标仅 J>0.7（flip<0.05 已撤回）；R2 白名单 21 键
+回环；YOLOV8N 预设三键缺省值显式写入（改预设值即切口径）；测试基线全绿清单；
+定责矩阵 batch 臂/÷tss 禁令/两遍协议红线；topk 运行时 13（用户裁决不动）。
+
+【本程新增定案】
+12. 【100 轮逐像素形态学 · 定案】脚本 build/val_vis_parse.py 已扩展：
+    ROOT=sys.argv[1] 可覆盖（默认旧 副本 目录）+ 形态学段（env=单 pred 包住
+    GT 中心数 / ENVALL=包住全部 / mAR=匹配 pred 面积/GT 面积 /
+    iouU=pred∩GT 并集 IoU / bias=匹配 pred 中心偏移与「GT→其余 GT 质心」方向余弦）。
+    用法：& $env:MIMO_PYTHON build/val_vis_parse.py "<...>\yolov8n - 副本 (2)\validation"
+    结果（对照 85 轮基线）：
+    - nGT=1：e35 起 0.61→0.94，e100=0.78——单框稳定完美（含未标定双目标图完美）
+    - nGT≥5：全程 0.000~0.157（e80 最好），与 85 轮同量级 ⇒ 三键缺省=旧口径
+    - 密集桶 envRate≈1.00 恒定：e70 s679(21GT) 单框包 15 个 GT 中心 mAR=6.54；
+      e55 s734(19GT) 包 13；e10 s712(13GT) 包 11——「大框包多 GT」是常态
+    - 后期「打中一个但面积偏大中心偏」定量成立：e100 s669 单 pred best IoU=0.457
+      mAR=2.19 bias=+1.00；e100 s721 P1 mAR=5.73 iou=0.141 cover=3 bias=+0.57
+    - bias 在多 GT 样本系统性为正，单框样本无此现象
+    - ⚠️ 口径警戒：bias 以 best-IoU GT 为参照，监督作用于 assigned GT——
+      「向所分配邻 GT 正常回归」也会读出偏，静态/像素均无法裁决，需分配归属数值
+13. 【w_geo 静态审查 · 无编码级错乱】生产链唯一「额外中心距权重」= CQGLW_TAA
+    w_geo=clamp(1−ρ²/gt_diag²,0,1)（cqglw_taa_assigner.cpp geo_weight；老
+    center_weight/exp_neg_clamp 已 grep 确认无生产调用者）。geo_weight 恒用所
+    分配 GT 自身对角线，loss 消费链 t=soft×w、box/DFL 分子×w、分母 Σw 逐点核对
+    无误，金标 A6/⑫/doseS2 覆盖。结构性风险（设计属性非 bug）曾在静态审查列出
+    （diag kill 半径 / conf 选样与几何权重解耦 / Σw 重归一），**其中「死正样本」
+    机制已被本程实测推翻（见 14）**；残留讨论见 14 的新方向。
+14. 【MONITOR w_geo 分层验证 · 定案=降权】探针 test_yolov8_wgeo_monitor_probe
+    （apple 2ep、batch16/DX12/seed42 同 attrib 先例、monitor_interval=5 注入
+    tc.assigner_params、val_interval=0）编译运行 EXIT=0，202 行 MONITOR 全可解析
+    bad=0：
+    | nGT=1  | 131 行 | w_geo均=0.9449 | 死锚(w<0.25)=0      |
+    | nGT=2-4|  47 行 | w_geo均=0.9401 | 死锚=0.30%          |
+    | nGT≥5  |  24 行 | w_geo均=0.9111 | 死锚=0.85%          |
+    判据（用户）0.3 vs 0.8 显著差→坐实 / 接近→降权 ⇒ **降权**。
+    修复方向 T4(w_geo_floor)/T5(kill半径下限)/T6(选样解耦) 已置 blocked。
+    ⚠️ caveat：采样窗仅 2ep，「后期偏心框冻结」机制未被证伪也未被证实
+    （排除需 80-100ep 补采样=长跑，用户已裁决不优先）。
+15. 【两个副产品发现 · 新假说依据（用户已裁决为主线）】同一探针数据：
+    - **正样本洪泛**：num_pos=13×nGT 恒定全额（nGT=12→156 正样本），其中
+      131/156=**84% IoU<0.2**，而 w_geo均=0.90（中心在 GT 内没被杀）→ 高权重
+      同时涌入 box/DFL，指向 12 个不同 GT 互相拖拽 → 中心漂移、大框包全部
+    - **cls 监督塌陷**：同 nGT=12 行 t均=0.0098（nGT=1 桶 ~0.12）——阶段A
+      soft=max((iou/best)^γ·best, floor·iou)，密集图 per-GT best 低 + iou<0.2
+      ⇒ floor×iou<0.1 ⇒ t≈0 ⇒ 检测置信度起不来（对应验证侧密集图 pred 稀少）
+    - 这两条是同一病的两面；**不是「梯度被压零」而是「大量低质正样本高权重
+      互相拖拽 + cls 目标接近 0」**
+16. 【topk 事实】topk 是分配器白名单配置键，**缺省 13**，YOLOV8N 预设 loss.params
+    未覆盖 ⇒ demo 全默认下 = 固定 13/GT（与 num_pos=13×nGT 实测吻合、与上程
+    「pos=13×nGT 为 topk=13 规格」一致）。头注 cqglw_taa_assigner.h 参数表
+    topk(13)；「不动 topk」是上程对**运行时官方对照 10 vs 13** 的裁决，
+    与本程「自适应截断修复」不冲突（见四）。
+17. 【探针资产细节（复用要点）】
+    - MONITOR 行新格式（_log 级）：`...废框数(iou<0.2)=N, num_gt=G,
+      wgeo<0.25=low/n, 锚点前5=[...]`；w_geo均/soft均/t均/iou均 均在行内
+    - 捕获链：MES::set_log_enable(true)（_log 不 set 则控制台被置空）+
+      set_output_callback 进程内逐行写 build/_wgeo_monitor_console.txt；
+      **回调在 console 互斥锁内执行，回调内再 print 必死锁**
+    - 日志目录回退双层门（防历史轮同标记混入假绿）：①文件 mtime≥set_up 时
+      now−2s ②本运行唯一 RUN_BEGIN 标记（纳秒 tick）rfind 尾切；0 行诚实红
+    - 解析正则：num_gt=(\d+)、w_geo[^=]*=([-+0-9.eE]+)、wgeo<0\.25=(\d+)/(\d+)；
+      n==0 行跳过计 n0 不入 bad
+    - MONITOR 记的是门控纯值 w_geo（阶段B 非 align 加权后值），判读注意
+    - _log 恒落盘（print.cpp:805），_inf/_war/_err 受 log_enable 门控
+18. 【100 轮基线数据可复用】val_vis_parse.py 输出、build/_wgeo_probe_run.txt
+    （144MB 含 202 行 MONITOR+全训练日志）、build/_wgeo_monitor_console.txt
+19. 测试基线：上程清单全绿 + 本程新探针 1 目标（EXIT=0）；核心清单不变：
+    loss_multigt_dose11 / assigner_multigt_dose15 / loss_targeted38 /
+    yolov8_loss34 / batch_grad_scale4(FNV) / churn_probe9 / cqglw_targeted49 /
+    loss_registry12 / config8 / e2e6 / batch4 9 / bn_crosssample1 / ciou_probe7
+
+三、本程新裁决（用户原话要点）
+───────────────────────────────────────────────────────────────────
+- w_geo 0.945 vs 0.911=「接近」⇒ T4/T5/T6 三方向 blocked 合理
+- **走方向②（新假说定责），不走①（后期补采样=长跑、原假设已降权、冻结非主要
+  矛盾），③收尾没到**
+- 新假说：**topk=13 固定值在小 GT 密集场景过度分配正样本**（单 GT 13 个质量
+  可控；12 GT×13=156 但小 GT 周围高 IoU 锚本就少 → 强取拉入大量 IoU<0.2 锚；
+  w_geo≈0.90 不杀 → 高权重混战 → 中心漂移/大框包全部；cls 塌陷同源）
+- 零成本验证设计：先确认 topk 固定性（已答：键缺省 13 预设未覆盖，见 16），
+  再跑 MONITOR 按 **GT 尺度**分桶：小 GT(<50px diag) / 中(50-150px) / 大(>150px)
+  × {正样本数, IoU<0.2 占比, t均}；**若小 GT 桶 IoU<0.2 占比显著高于大 GT 桶
+  → topk 固定值坐实**
+- 修复方向（若坐实，全部开关化缺省保旧）：
+  A. 自适应 topk：topk_i=min(topk, max(1, ceil(area_i/area_ref)))
+  B. IoU 阈值截断：min_pos_iou（缺省 0=旧行为），低于阈值不进正样本集；
+     须防「某 GT 零正样本」→ 需兜底配合
+  C. soft_gamma 自适应：小 GT 场景降 gamma
+  **优先试 B**——开关最简单、直接杀低质正样本、验证最快
+- 图片违规：数据集原图禁打开；validation PNG 逐像素 py 解析=授权口径
+- demo 是功能集成性交付不承接测试；测试统一 tests/ai/neural_network/
+- 时间原因换会话：本程到此为止，生成接续提示词（即本文件）
+
+四、下一程主战场（按优先序）
+───────────────────────────────────────────────────────────────────
+1.【主线·新假说验证的插桩缺口】现有 MONITOR 行**无 GT 尺度、无样本身份**——
+   按 GT diag 分桶必须扩插桩（候选：行内加 gt_diag_med/min/max 或直接加
+   per-GT 聚合；或加样本级 GT 尺寸统计）。注意 GT 尺度分桶与 num_gt 分桶是
+   两个独立轴（上程已做过 num_gt 分桶=降权结论，勿重复）。沿用 r1/r2 编排：
+   实现子代理→质量门→修复轮→复审；探针可扩展现有
+   test_yolov8_wgeo_monitor_probe 或按先例新建（tests/ 下）。
+2.【验证执行】apple 短训（1-2ep 起步，若早期窗口无差异可考虑加长窗——由用户
+   裁决）+ GT 尺度三桶对照表 → 判据见三（小 GT 桶垃圾占比显著高→坐实）
+3.【若坐实 → 修复 B 优先】min_pos_iou 键（白名单 +1、缺省 0 位级保旧、
+   serialize 回环、饥饿 GT 兜底与 greedy_fallback 交互核实）→ r 实现 → 质量门
+   （金标手算 ≥8、FNV/hex 基线钉子）→ 修复轮 → 复审 → 核心回归清单亲跑。
+   A/C 后评；T4/T5/T6 保持 blocked 除非新证据。
+4.【收尾文档（用户下令后执行）】CHANGELOG/README/CONTEXT + docs/开发手册/
+   ai/neural_network/ 对应章节；待清计数残留（上程遗留）：
+   test_yolov8_cls_decouple_probe.cpp:24 与 test_yolov8_pos_denom_fix_probe.cpp:9
+   「19 键」→21、test_yolov8_falloff_ablation.cpp:30「13+1」旧口径、
+   README/docs/CONTEXT 19键口径；本程新增条目：100 轮形态学定案、w_geo 静态
+   审查与 MONITOR 降权、副产品双发现、新假说与 A/B/C 裁决、MONITOR 插桩新字段、
+   新探针、探针捕获链 findings（set_log_enable 门/回调死锁/日志回退双门/
+   tests .cpp=LF 惯例）；产出下一程接续提示词。
+5.【存量·待裁决】官方 TAL 吸收剩余候选（CIoU align/stride_val/冲突归属）；
+   denom_scope batch 缺省是否切换；forward_impl_ 补 Prologue；P1 test_bn_op、
+   P2 存量三件；后期窗口补采样（冻结机制排除，长跑）；质量门 P2 微瑕
+   （探针 n0 分支补 r.low==0 校验，生产不变式下不可达）；R1 质量门 P2 遗留
+   （NaN λ 逃逸、score_ema 切仓断言、int 键静默忽略、cqglw:538 措辞）
+
+五、工作区并行（用户侧，勿碰勿代提交）
+───────────────────────────────────────────────────────────────────
+- 未提交 7 文件：examples/yolov8_demo/train_yolov8.cpp、
+  src/AI/neural_network/training/dag_trainer.cpp、
+  tests/ai/neural_network/test_batch_grad_scale.cpp（原 3——demo 配置摘要 UI 化
+  等，test_batch_grad_scale 已用户自行对齐 init_final.json 4/4 绿）；
+  **新增 4**：include/CV/camera/stereo_camera.h、src/CV/camera/stereo_camera.cpp、
+  tests/cv/CMakeLists.txt、?? tests/cv/test_cv_stereo_camera.cpp（用户 CV 双目
+  并行任务）
+- 提交纪律：git add 逐一点名，只提交本任务轮文件；2ff24e67 已按此提交
+- 用户还原点 e346f627 曾一并扫入 R1——历史不改写
+
+六、测试体系与工作流口径（继承+更新）
+───────────────────────────────────────────────────────────────────
+- 框架 debug::test；main ensure_built_in_registered()（namespace AI::
+  neural_network）；GLEW 补链=WHOLE_ARCHIVE mylib_rhi_opengl；
+  **CMakeLists 行尾 CRLF（[^\r]$ 零匹配校验）；tests/ 下 .cpp 惯例纯 LF**
+  （i/lf w/lf，上程任务书「全 CRLF」口径与 .cpp 惯例冲突已裁定：CRLF 仅 CMake）
+- 编排：1 实现子代理 → 1 质量门 → 缺陷修复轮 → 复审，顺序不并行；
+  一次只塞 1 个工具块；编译/运行/git 父侧亲跑
+- 子代理故障对策：自取消先查 turnCount → send 唤醒续尾勿重做；
+  Bash 常被权限拦；用户并行构建会锁构建链（LNK1104/1181 等用户释放后重试）
+- 本程子代理 findings：LogFileManager 按 print_type 分文件（跨运行切分用
+  唯一标记 rfind 尾切可行，mtime 门用 last_write_time）；「跳过但计数(n0)」
+  与 bad==0 断言可共存；PowerShell here-string 插 CMake 后 CRLF 校验用
+  rg 语义（.NET regex 对尾 \n 有假阳性）
+- 裁决制度：测试暴露实现问题→上报不擅改 src；测试自身缺陷直接修；
+  金标独立手算≥8；与规格冲突→停下上报；预期值标注「经验/推导」
+- FNV 0x7eef06dda455951e + hex34 = 分配器/loss/预设改动位级保旧铁证；
+  缺省行为改动=键控缺省关（denom_scope/两新开关键/预设缺省值三先例）
+- 两遍协议红线（禁只读预跑）与分配器魔改零改动前提继续有效
+- 日志目录回退类解析必须「mtime 窗口 + 运行唯一标记尾切」双门
+
+七、硬约束红线（速查）
+───────────────────────────────────────────────────────────────────
+- 官方金标=official_upstream/ 本地镜像；仓内 C++ 永不作官方臂
+- 仅改显示零梯度；MONITOR 插桩类同款（2ff24e67 已按纯诊断过质量门）
+- 数据集原图禁打开；validation PNG 仅 py 逐像素解析（val_vis_parse.py 授权）
+- 实训必重定向控制台；batch 臂历史数据已丢勿再声称可解析
+- 用户并行 7 文件勿动勿提交；demo 不承接测试
+- 修复方向一律开关化（缺省=旧行为位级保旧），先验证后实施
+
+（任务面板遗留：T4/T5/T6 = blocked（w_geo 三方向，假说降权）；
+ T3 = done。新假说验证未建任务，下程开工时创建。）
