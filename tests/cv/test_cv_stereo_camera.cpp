@@ -66,14 +66,22 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 5. 启动采集线程（内部拆分左右目 + 唤醒深度线程）
+    // 5. 深度默认参数：u=0（关唯一性检验，EMA 平滑后歧义已摊薄，真机 A/B 关收益更高）、
+    //    s=100（散斑过滤）、lr=1（左右一致性开）——覆盖库默认 u=5，启动即为当前最佳视觉状态
+    CV::StereoCamera::stereo_depth_params depth_cfg;
+    depth_cfg.uniqueness_ratio = 0;
+    depth_cfg.speckle_window_size = 100;
+    depth_cfg.lr_check = true;
+    camera.set_depth_params(depth_cfg);
+
+    // 6. 启动采集线程（内部拆分左右目 + 唤醒深度线程）
     if (!camera.start()) {
         print(MES::_err, "<CV_STEREO> 相机启动失败，demo 退出");
         thread::get_pool().shut_down();
         return 1;
     }
 
-    // 6. 主循环：取左目/右目/深度图 → 组装 3 拼图画布 → 显示
+    // 7. 主循环：取左目/右目/深度图 → 组装 3 拼图画布 → 显示
     bool size_validated = false; // 首批有效左右目帧的尺寸校验只做一次
     long long loop_frames = 0;   // 主循环帧计数（收尾统计用）
     const auto loop_start = std::chrono::steady_clock::now();
@@ -233,11 +241,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 7. 收尾：停采集（深度线程与 RHI 资源由析构兜底 join/释放）→ 关 GUI → 关线程池
+    // 8. 收尾：停采集（深度线程与 RHI 资源由析构兜底 join/释放）→ 关 GUI → 关线程池
     camera.stop();
     cv::destroyAllWindows();
 
-    // 8. 统计：运行秒数与主循环帧率（仿照插帧 demo 结尾，简化版）
+    // 9. 统计：运行秒数与主循环帧率（仿照插帧 demo 结尾，简化版）
     const double elapsed_sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_start).count();
     if (elapsed_sec > 0.0) {
