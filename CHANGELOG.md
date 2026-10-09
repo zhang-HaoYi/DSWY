@@ -7,10 +7,15 @@
 
 ## [Unreleased] - 2026-10-09
 
-> 本段汇总双目深度相机收尾（第八程）及此前欠账的三条 CV 提交：R1 启动提速 + R2 深度质量（`9dbe1287`）、R2.3 视差轴代价平滑（`b0dddeee`）、DSHOW MJPG 请求时机修复（`418619ec`）、时域 EMA 平滑 + 纹理常驻复用（`2867b774`）。改动全部限于 CV 模块双目深度路径（`stereo_camera.{h,cpp}` / `stereo_depth_shader.h` / `gl_shader.h` / `test_cv_stereo_camera.cpp`）。
+> 本段汇总双目深度相机收尾（第八程）及此前欠账的三条 CV 提交：R1 启动提速 + R2 深度质量（`9dbe1287`）、R2.3 视差轴代价平滑（`b0dddeee`）、DSHOW MJPG 请求时机修复（`418619ec`）、时域 EMA 平滑 + 纹理常驻复用（`2867b774`）。改动全部限于 CV 模块双目深度路径（`stereo_camera.{h,cpp}` / `stereo_depth_shader.h` / `gl_shader.h` / `test_cv_stereo_camera.cpp`）；随后追加相机打开提速推广两条（`3b718119` 双目 demo 深度默认参数、`84b2e1a3` 打开提速/验收/兜底推广到 RgbCamera，新增 header-only `camera_backend_utils.h`）。
 
 ### ✨ Added
 
+- **feat(cv) · 双目打开提速/验收/兜底逻辑推广到 RgbCamera（`84b2e1a3`，质量门 10 项全 PASS，`test_cv_camera_upscale` / `test_cv_camera_interpolation` 编译通过）**：
+  - **新建 `include/CV/camera/camera_backend_utils.h`**（命名空间 `CV::camera_backend`，header-only inline）承载权威实现：`ensure_msmf_fast_open`（`_putenv` 关 MSMF 硬件变换，变量名必须含 `HW_`、须在任何 `VideoCapture` 前执行）、后端候选序列 Windows `{CAP_DSHOW, CAP_ANY}`、DSHOW 请求 MJPG FOURCC（唯一一次 set，失败由验收把关）、探测帧 + 验收帧 `cv::Exception` 捕获（防 terminate）、6 帧丢 2 预热实测 fps=`4/(t5-t1)`、**0.8×请求帧率验收门**、协商成功候选记兜底 + `enforce_fps=false` 重开兜底、全败 err 日志 + `cap.reset()` + false
+  - **`RgbCamera::init` 消费该工具**：原 `VideoCapture(device_id)` CAP_ANY 裸开（MSMF 慢路径 ~21s）改为候选 + 验收 + 兜底；仍不 set 分辨率/帧率（行为兼容）；成功日志含后端名 + 实测 fps；顺手修 `m_frame_interval` 除零隐患（原 `1000/fps`，现 fps<=0 按 30）
+  - **`stereo_camera.cpp` / `camera_base.h` 零改动**（真机三轮回归稳定代码），stereo 本地同源实现保留，两处语义一致性经质量门对照确认
+- **feat(cv) · 双目 demo 深度默认参数改为 u=0/s=100/lr=1（`3b718119`）**：`tests/cv/test_cv_stereo_camera.cpp` init 后显式 `set_depth_params` 覆盖库默认 u=5（启动即真机 A/B 最佳视觉状态：关唯一性检验、散斑开、左右一致性开）；步骤编号顺延（主循环 7/收尾 8/统计 9）
 - **feat(cv) · R1 启动提速 + R2 深度质量——真机三轮回归修复后检查点（`9dbe1287`）**：
   - **R1 启动**：后端候选序列 `{CAP_DSHOW, CAP_ANY}`（Windows，逐候选走「打开 → 分辨率协商 → 探测帧验证 → 实测帧率验收」完整流程，第一个通过者胜出；全败回退最后一个协商成功的候选 = CAP_ANY 兜底旧基线）；**实测帧率验收门**——共读 6 帧、前 2 帧曝光/自动参数预热丢弃，实测 fps ≥ 0.8×请求帧率才算可用（`k_fps_probe_frames=6` / `k_fps_warmup_frames=2` / `k_fps_accept_ratio=0.8`，DSHOW 打开快但高分辨率拼接流常落低帧率模式，须以实测帧率把关）；MJPG 请求 + FOURCC 出局诊断日志；单维度 set 优先（省一次流重启）；MSMF 提速环境变量纠正为 `OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0`；GPU 管线预热移到深度线程锁外 + 五步进度日志 + 异常转 CPU 回退（修初始化异常导致的 `std::terminate` 崩溃）
   - **R2.1 深度质量**：唯一性检验两遍法精确实现——Pass A 滚动窗口求平滑最优、Pass B 同构遍历排除最优邻域取次优（`ratio<=0` 整遍跳过不白算）；视差轴 1-2-1 平滑域判定 + 着色器内亚像素插值（平滑曲线三点二次拟合，delta clamp ±0.5）；`filterSpeckles` 定点往返（`maxDiff×DISP_SCALE`）；无效哨兵由 -1.0 改 **-1000**（原值会与 `min_disparity<=-1` 的合法视差撞值）

@@ -50,7 +50,8 @@ include/CV/
 │   └── gpu.h                # 便捷入口（initialize / upscale / upscale_by_ratio / cas_sharpen / interpolate_frame(s)），2026-10-02 修复陈旧引用并经 demo 目标验证可编译
 ├── camera/                  # 相机采集
 │   ├── camera_base.h        # CameraBase 基类
-│   ├── rgb_camera.h         # RgbCamera（OpenCV VideoCapture）
+│   ├── camera_backend_utils.h # 打开提速/验收/兜底权威实现（CV::camera_backend，header-only inline：MSMF 提速 env（须含 HW_ 且在任何 VideoCapture 前）/ 候选序列 DSHOW→CAP_ANY / DSHOW MJPG 唯一 set / 探测+验收帧 cv::Exception 捕获 / 6帧丢2实测 fps / 0.8×验收门 / 兜底重开 / 全败 reset+false；RgbCamera 消费，stereo_camera.cpp 保留本地同源实现——两处语义须保持一致）
+│   ├── rgb_camera.h         # RgbCamera（OpenCV VideoCapture；init 走 camera_backend 候选+验收+兜底，仍不 set 分辨率/帧率，成功日志含后端名+实测 fps）
 │   └── stereo_camera.h      # StereoCamera（双目拼接布局自动判定 + 深度图，实现 src/CV/camera/stereo_camera.cpp）
 ├── capture/                 # 屏幕捕获
 │   ├── com_ptr.h            # RAII COM 智能指针
@@ -233,6 +234,8 @@ stereo.stop();
 
 **FOURCC 时机（fix `418619ec`）**：先 FOURCC 后 `set(W/H)` 会被分辨率协商重置回 YUY2（5fps）——MJPG 请求必须放在分辨率协商之后并保证是最后一次 `set`；切格式若重置分辨率则重协商 + 再切一次。生效后 DSHOW 秒级启动 + 满帧率胜出，跳过 MSMF 慢路径（打开常需 1~3 秒）。
 
+**打开提速推广到 RgbCamera（`84b2e1a3`）**：上述「MSMF 提速 env + 候选序列 + 帧率验收 + 兜底」的权威实现收敛到 **`camera/camera_backend_utils.h`**（命名空间 `CV::camera_backend`，header-only inline，入口 `open_with_backend_fallback` / `ensure_msmf_fast_open`）；`RgbCamera::init` 消费该工具——原 `VideoCapture(device_id)` CAP_ANY 裸开（MSMF 慢路径 ~21s）改为与双目同源的候选+验收+兜底，**仍不 set 分辨率/帧率（行为兼容）**，成功日志含后端名 + 实测 fps，并修 `m_frame_interval` 除零（fps<=0 按 30）。`stereo_camera.cpp` / `camera_base.h` **零改动**（真机三轮回归稳定代码），stereo 本地同源实现保留——**两处语义（候选序列/验收门参数/MJPG 时机/兜底策略/MSMF env）须保持一致，改任一处须同步另一处对照复查**。
+
 **GPU 深度四段管线（R2.1/R2.2/R2.3 + EMA）**：
 
 | 段 | 内容 |
@@ -248,9 +251,10 @@ stereo.stop();
 
 | 项 | 说明 |
 |----|------|
-| `uniqueness_ratio` | 默认 **5**（R2.3 由 10 下调——真机 A/B：raw 曲线噪声使唯一性过严，u=10 过度剔除；平滑后 5% 已足够） |
-| `lr_check` | 默认 true；诊断开关，关闭即跳过段②③（仅 GPU 路径消费） |
-| 热键（画布左下 OSD 实时显示四项状态） | `1` 唯一性 5↔0、`2` 散斑过滤 100↔0、`3` lr_check 开关、`4` GPU↔CPU SGBM 对照；ESC 退出。热键以本帧 `depth_params()` 快照为基底改单字段后整体写回（`set_depth_params` 是整结构覆盖） |
+| demo 启动默认参数（`3b718119`） | demo init 后**显式 `set_depth_params` 覆盖库默认**为 **uniqueness=0 / speckle=100 / lr_check=1**（启动即真机 A/B 最佳视觉状态：关唯一性检验、散斑过滤开、左右一致性开）；注意**库默认仍为 u=5**（下表），仅 demo 覆盖 |
+| `uniqueness_ratio` | 库默认 **5**（R2.3 由 10 下调——真机 A/B：raw 曲线噪声使唯一性过严，u=10 过度剔除；平滑后 5% 已足够；demo 启动覆盖为 0） |
+| `lr_check` | 库默认 true；诊断开关，关闭即跳过段②③（仅 GPU 路径消费；demo 启动显式置 1） |
+| 热键（画布左下 OSD 实时显示四项状态） | `1` 唯一性 5↔0（`3b718119` 后 demo 启动即 0，首按切到 5）、`2` 散斑过滤 100↔0、`3` lr_check 开关、`4` GPU↔CPU SGBM 对照；ESC 退出。热键以本帧 `depth_params()` 快照为基底改单字段后整体写回（`set_depth_params` 是整结构覆盖） |
 | 匹配窗口 | 闭区间 `[-half, half]`（half=block_size/2）——奇数块恰为 block×block 点；R2.3 修复了原「声明 9×9 实际 8×8」的开区间偏差 |
 | 遗留待办 | 见根 CONTEXT.md「CV 双目深度」节：真机重测 S:100/LR:1 在新参数环境下的收益、公制深度/Q 矩阵、DX12 深度路径预留 |
 
