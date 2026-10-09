@@ -11,6 +11,14 @@
 
 ## 当前要点
 
+### RHI 计算热路径性能优化第一差分（2026-10-09，提交 b577afc6）
+
+- **范围与硬约束**：仅改 `include/rhi/compute_shader.h` + `include/rhi/opengl/gl_command.h` 两文件；对外虚接口零变化、GL 行为不变优先（收窄必带回退开关）、不破坏 RHI 抽象，`push_constant_1_N`/批模式/DX12 三队列/GL 单上下文规则不动
+- **V1 日志门控**：`compute_shader.h` 全部 [DIAG]/[DEBUG]/绑定日志（含串拼接）移入既有开关 `enable_debug_log`（默认 false）；`gl_command.h` 命令缓冲生命周期与 glDispatchCompute 日志移入新开关 `gl_dispatch_debug_log`（`RHI_GL_DISPATCH_DEBUG_LOG=1` 可开）；`_err`/`_war` 错误路径日志不动
+- **V2 错误探测收敛**：dispatch() 默认不再逐 dispatch 前后 `glGetError`（`dims_text` 移入错误分支），改为 end() 绑定段末/批尾统一探测一次（while 排空逐条 `gl_record_error_text` 转译），`take_last_error`→`result.error_message` 链路不变；`RHI_GL_FULL_ERROR_CHECK=1` 恢复逐 dispatch 全查诊断模式
+- **V3 屏障窄化+去重**：uav_barrier 掩码窄化为 `GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT`（`RHI_GL_LEGACY_ALL_BARRIERS=1` 回退 ALL 且关去重）；新增私有 `issue_memory_barrier()` 同段去重（无写命令且掩码被覆盖 → 跳过，写脏标记 `m_write_since_barrier_`），单算子路径每 dispatch 3-7 次 glMemoryBarrier 合并为 1 次；`resource_barrier()` 接入去重（掩码保持 ALL）
+- **验收**：5 验收目标编译全过；GL A/B train 12437→8371ms（-32.8%）、推理 7039→3350 / 7624→3148ms（-52%/-59%），dispatch 持平；DX12 时间比持平 max_diff=0 不回归；test_gpu_c2f 22/22 diff=0 逐位、test_gl_bind_state 4/4、test_gl_command_batch 6/7（batch_release_reacquire 改前预存失败）；反证门（ALL+全查）与窄化路径数值一致；默认配置热路径零日志
+
 ### 双目深度相机收尾：EMA 时域平滑 + 纹理常驻 + 启动提速/深度质量（2026-10-09，提交 9dbe1287 → 84b2e1a3）
 
 - **时域 EMA 平滑（第 4 段 dispatch，`2867b774`）**：新增着色器 `k_stereo_ema_glsl`——`final = 0.6·cur + 0.4·hist`，ping-pong 双 r32f 纹理轮换历史；cur/hist 无效（-999 阈值）取 cur 不填洞；`|Δ|>4.0` 直接采纳防运动拖影；**α=0.6 与跳变阈值 4.0 固化在着色器内，无新公有参数**；readback 源改为 EMA 输出，readback 成功后才翻转 flip（失败帧历史保持有效）

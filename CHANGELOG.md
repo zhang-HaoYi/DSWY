@@ -7,6 +7,24 @@
 
 ## [Unreleased] - 2026-10-09
 
+> 本段汇总 RHI 计算热路径性能优化第一差分（`b577afc6`，还原点 `4fe28c99`）。仅改两文件：`include/rhi/compute_shader.h`、`include/rhi/opengl/gl_command.h`。硬约束 G1-G7：对外虚接口零变化、GL 行为不变优先（收窄必带回退开关）、不破坏 RHI 抽象、`push_constant_1_N`/批模式/DX12 三队列/GL 单上下文规则不动。
+
+### 🔧 Changed
+
+- **perf(rhi) · 计算热路径第一差分——V1 日志门控 / V2 错误探测收敛 / V3 屏障窄化去重（`b577afc6`）**：
+  - **V1 日志门控**：`compute_shader.h` 全部 [DIAG]/[DEBUG]/绑定日志（含 `std::to_string` 串拼接）移入既有成员开关 `enable_debug_log`（默认 false）；`gl_command.h` 中 gl_command_buffer ctor/dtor/begin/end 与 dispatch() 的 glDispatchCompute 日志移入新 `namespace rhi::opengl` 开关 `gl_dispatch_debug_log`（环境变量 `RHI_GL_DISPATCH_DEBUG_LOG=1` 可开）；`_err`/`_war` 错误路径日志一律不动
+  - **V2 错误探测收敛**：dispatch() 默认不再逐 dispatch 前后 `glGetError`，`dims_text` 移入错误分支（原先无条件拼接）；改为 end()「绑定段末/批尾」统一探测一次（while 排空错误队列逐条 `gl_record_error_text` 转译，含 max_groups 诊断只查一次），`take_last_error`→`result.error_message` 链路不变；开关 `gl_dispatch_full_error_check`（`RHI_GL_FULL_ERROR_CHECK=1`）恢复逐 dispatch 前后全查诊断模式
+  - **V3 屏障窄化+去重**：uav_barrier 掩码由 `GL_ALL_BARRIER_BITS` 窄化为 `GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT`；开关 `gl_uav_barrier_all_bits`（`RHI_GL_LEGACY_ALL_BARRIERS=1`）回退 ALL 且关闭去重。新增私有 `issue_memory_barrier()`：自上次屏障以来无写命令且上次掩码覆盖本次掩码 → 跳过（同段去重），dispatch/draw/draw_indexed/copy_buffer/copy_buffer_to_texture/clear_color/clear_depth_stencil 置写脏标记 `m_write_since_barrier_`；单算子路径每 dispatch 3-7 次 glMemoryBarrier 合并为 1 次；`resource_barrier()` 同步接入去重（掩码保持 ALL）；`compute_shader.h` 批路径 L746「GL: uav_barrier 是空操作」陈旧注释修正为与实现一致
+  - **验收 · 编译**：5 验收目标全过（test_gpu_cpu_benchmark / _dx12 / test_gpu_c2f / test_gl_command_batch / test_gl_bind_state）
+  - **验收 · GL A/B**：train GPU 12437→8371ms（-32.8%），推理融合开 7039→3350ms（-52%）、关 7624→3148ms（-59%）；dispatch 数 22380/32790/43200 持平
+  - **验收 · DX12 A/B**：train 时间比 1.22x 持平、推理 13967→4255 / 10755→4442ms（共享层日志门控惠及）、max_diff=0、dispatch 持平——不回归
+  - **验收 · 数值对拍**：test_gpu_c2f 22/22（loss diff=0 逐位）、test_gl_bind_state 4/4、test_gl_command_batch 6/7（失败项 batch_release_reacquire 为改前预存失败，基线/改后/反证三方一致）
+  - **验收 · 反证门**：`RHI_GL_LEGACY_ALL_BARRIERS=1` + `RHI_GL_FULL_ERROR_CHECK=1` 下 c2f 22/22 diff=0、批测试 6/7——与窄化路径数值一致
+  - **验收 · 热路径零日志抽查（默认配置）**：两文件相关日志全 0（[DIAG]/[DEBUG]/绑定/glDispatchCompute/命令缓冲生命周期）；范围外遗留 `<Conv2d> [DIAG]` 7050 条/次运行属算子层（`src/AI/neural_network/operators/conv2d_operator.cpp`），不在本差分范围
+  - **已知遗留**：test_gl_command_batch.batch_release_reacquire 预存失败（非本差分引入）
+
+## [Unreleased] - 2026-10-09
+
 > 本段汇总双目深度相机收尾（第八程）及此前欠账的三条 CV 提交：R1 启动提速 + R2 深度质量（`9dbe1287`）、R2.3 视差轴代价平滑（`b0dddeee`）、DSHOW MJPG 请求时机修复（`418619ec`）、时域 EMA 平滑 + 纹理常驻复用（`2867b774`）。改动全部限于 CV 模块双目深度路径（`stereo_camera.{h,cpp}` / `stereo_depth_shader.h` / `gl_shader.h` / `test_cv_stereo_camera.cpp`）；随后追加相机打开提速推广两条（`3b718119` 双目 demo 深度默认参数、`84b2e1a3` 打开提速/验收/兜底推广到 RgbCamera，新增 header-only `camera_backend_utils.h`）。
 
 ### ✨ Added
