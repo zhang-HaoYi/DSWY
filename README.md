@@ -3,13 +3,23 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.34
-**更新日期**: 2026-10-07
+**更新日期**: 2026-10-09
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
 ## 当前要点
+
+### 双目深度相机收尾：EMA 时域平滑 + 纹理常驻 + 启动提速/深度质量（2026-10-09，提交 9dbe1287 → 2867b774）
+
+- **时域 EMA 平滑（第 4 段 dispatch，`2867b774`）**：新增着色器 `k_stereo_ema_glsl`——`final = 0.6·cur + 0.4·hist`，ping-pong 双 r32f 纹理轮换历史；cur/hist 无效（-999 阈值）取 cur 不填洞；`|Δ|>4.0` 直接采纳防运动拖影；**α=0.6 与跳变阈值 4.0 固化在着色器内，无新公有参数**；readback 源改为 EMA 输出，readback 成功后才翻转 flip（失败帧历史保持有效）
+- **7 张深度纹理常驻复用（`ensure_depth_textures`）**：左右灰度 r8×2 + 正向/反向/合成视差 r32f×3 + EMA ping-pong×2——尺寸不变时零 `create_texture`，消除原先每帧 5 张 GL 纹理建/销开销（主循环 14FPS 的瓶颈项）；重建时 ema_a/b 上传 -1000 哨兵保证首帧正确起步
+- **四段 GPU 管线 + 三 dispatcher**：①正向匹配（Pass A/B 滚动 1-2-1 视差轴平滑 + 亚像素）→ ②反向匹配（交换左右目、视差域取负镜像）→ ③`k_stereo_combine_glsl` 左右一致性合成 → ④EMA 时域平滑；`ensure_gpu_pipeline` 六步进度日志 1/6~6/6（步 6 编译 EMA 调度器，第三个 dispatcher），shutdown 按 dispatcher→纹理→device→context 顺序释放
+- **R1 启动提速 + R2 深度质量（`9dbe1287`）**：后端候选序列 DSHOW→CAP_ANY + **实测帧率验收门（读 6 帧、丢 2 帧预热、≥0.8×请求帧率）**；GPU 管线预热移锁外 + 异常转 CPU 回退（修 `std::terminate`）；R2.1 两遍法唯一性（平滑域判定）+ 亚像素插值 + filterSpeckles；R2.2 左右一致性三段 dispatch（修 combine 着色器局部变量遮蔽 image uniform——NVIDIA 真机崩溃根因）
+- **R2.3 视差轴代价平滑（`b0dddeee`）**：Pass A/B 滚动三元组 1-2-1 平滑（每步 1 次 SAD、总量仍 2N），唯一性/次优在平滑域判定；默认 `uniqueness_ratio` 10→5、`k_lr_tol` 1.5→2.0；匹配窗口闭区间修复（原 9×9 块实际采 8×8）；质量门 20 万组随机仿真零偏差
+- **DSHOW MJPG 时机修复（`418619ec`）**：MJPG 请求移到分辨率协商之后（先 FOURCC 后 set(W/H) 会被协商重置回 YUY2 5fps），保证 FOURCC 为最后一次 set ⇒ DSHOW 秒级启动 + 满帧率胜出
+- **demo 调试热键（`tests/cv/test_cv_stereo_camera.cpp`，左下角 OSD 实时显示四项参数状态）**：`1` 唯一性检验 5↔0（恢复值随 R2.3 新默认 5）、`2` 散斑过滤 100↔0、`3` 左右一致性 lr_check 开关（仅 GPU 路径消费）、`4` GPU↔CPU SGBM 对照；ESC 退出
 
 ### DAGTrainer 模型保存「两次保存」重构 + YOLOv8 demo 模型名与预设解耦（2026-10-07）
 
@@ -380,7 +390,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera / StereoCamera 双目：拼接布局自动判定 + 深度图 GPU compute 回退 SGBM）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12 双后端 5 算子全支持、大图 tile 切分保护、纹理/staging LRU 缓存、插帧批处理、金字塔光流（低分辨率反向流 + FP16 rg16f 链路）、插帧质量补偿（软空洞标记/空洞填充/边缘感知混合）、CAS 锐化 GPU 入口；着色器按文件拆分于 gpu/shaders/） | STATIC | [开发手册](docs/开发手册/cv/) |
+| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera / StereoCamera 双目：拼接布局自动判定 + 深度图 GPU compute 四段管线（匹配→左右一致性→EMA 时域平滑，7 张常驻纹理复用）回退 SGBM + 启动后端候选 DSHOW→CAP_ANY 实测帧率验收）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12 双后端 5 算子全支持、大图 tile 切分保护、纹理/staging LRU 缓存、插帧批处理、金字塔光流（低分辨率反向流 + FP16 rg16f 链路）、插帧质量补偿（软空洞标记/空洞填充/边缘感知混合）、CAS 锐化 GPU 入口；着色器按文件拆分于 gpu/shaders/） | STATIC | [开发手册](docs/开发手册/cv/) |
 
 ### 图形渲染模块
 

@@ -43,7 +43,7 @@ include/CV/
 │   │   ├── frame_blend_occlusion_shader.h # 遮挡感知帧混合（GLSL+HLSL，5 绑定，按可见性自适应 blend 权重，R10 新增）
 │   │   ├── motion_compensate_shader.h # 运动补偿（GLSL+HLSL，tile_offset/tile_end 切分）
 │   │   ├── frame_blend_shader.h       # 帧混合（GLSL+HLSL，tile_offset/tile_end 切分）
-│   │   └── stereo_depth_shader.h      # 双目深度 SAD 块匹配（GL，tile 16×16 + 共享内存）
+│   │   └── stereo_depth_shader.h      # 双目深度四段管线（GLSL）：主匹配 SAD 块匹配（tile 16×16 + 共享内存，Pass A/B 滚动 1-2-1 视差轴平滑 + 亚像素）+ k_stereo_combine_glsl 左右一致性合成 + k_stereo_ema_glsl 时域 EMA 平滑（α=0.6/跳变 4.0 固化着色器内）
 │   ├── compute_shaders.h    # 门面：gpu_backend_type 枚举 + get_xxx_shader 选择器转发（对外路径不变）
 │   ├── gpu_backend.h/.cpp   # GpuBackend 类（实现 src/CV/gpu/gpu_backend.cpp：Dx12ComputeFramework 三段式提交 / tile 切分 / gpu_texture_cache 双 LRU / 金字塔光流 / 插帧合并提交——RHI 批模式分组合并 + view_keepalive 保活 / 遮挡感知混合——流一致性批 + blend 分支）
 │   ├── gpu_backend_decl.h   # 编译库模式声明（API 面：GpuBackend / ComputeManager）
@@ -227,7 +227,32 @@ stereo.stop();
 | 采集线程 | 沿用 `CameraBase` 采集循环，将拼接帧拆分为左右目——成对缓存由**单 mutex** 保护，保证左右帧成对无撕裂 |
 | 深度线程 | 自持专用线程（条件变量唤醒，GL 上下文线程独占）：异步消费最新左右帧对计算深度图，不阻塞取图 |
 | 内存池 | runtime `BufferPool` + `MemoryToken` 承载左右拆分与深度中间缓冲，减少逐帧分配；对外交付 `cv::Mat` 拷贝 |
-| RHI 回退链 | GPU 路径为 RHI OpenGL compute（着色器 `gpu/shaders/stereo_depth_shader.h`，SAD 块匹配，tile 16×16 + 共享内存，`push_constant_1_N` 全 int，block_size≤16、视差范围≤96）→ GL 不可用或 dispatch 失败自动回退 `cv::StereoSGBM`（CPU）→ 失败日志仅首次打印；DX12 路径预留分支待实现 |
+| RHI 回退链 | GPU 路径为 RHI OpenGL compute（着色器 `gpu/shaders/stereo_depth_shader.h`，SAD 块匹配，tile 16×16 + 共享内存，`push_constant_1_N` 全 int，block_size≤16、视差范围≤96，四段管线见下表）→ GL 不可用或 dispatch 失败自动回退 `cv::StereoSGBM`（CPU）→ 失败日志仅首次打印；DX12 路径预留分支待实现 |
+
+**启动提速（R1）**：Windows 下后端候选序列 `{CAP_DSHOW, CAP_ANY}`，逐候选走「打开 → 分辨率协商 → 探测帧验证 → **实测帧率验收**」完整流程，第一个通过者胜出，全败回退最后一个协商成功的候选（CAP_ANY 兜底 = 旧基线行为）。帧率验收门：共读 6 帧、前 2 帧曝光/自动参数预热丢弃，实测 fps ≥ 0.8×请求帧率才通过（`k_fps_probe_frames=6` / `k_fps_warmup_frames=2` / `k_fps_accept_ratio=0.8`）——DSHOW 打开快（数百 ms）但高分辨率拼接流常协商到低帧率模式，故以实测帧率把关而非「能否打开」。配套：MJPG 请求 + FOURCC 出局诊断日志、单维度 set 优先（省一次流重启）、MSMF 提速环境变量 `OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0`（须在任何 VideoCapture 创建前设置）、GPU 管线预热移出深度线程锁外、初始化异常转 CPU 回退（修 `std::terminate`）。
+
+**FOURCC 时机（fix `418619ec`）**：先 FOURCC 后 `set(W/H)` 会被分辨率协商重置回 YUY2（5fps）——MJPG 请求必须放在分辨率协商之后并保证是最后一次 `set`；切格式若重置分辨率则重协商 + 再切一次。生效后 DSHOW 秒级启动 + 满帧率胜出，跳过 MSMF 慢路径（打开常需 1~3 秒）。
+
+**GPU 深度四段管线（R2.1/R2.2/R2.3 + EMA）**：
+
+| 段 | 内容 |
+|----|------|
+| ① 正向匹配 | 主着色器（`stereo_depth_shader.h` 主体）：SAD 块匹配 tile 16×16 + 共享内存；raw SAD 曲线沿视差轴滚动三元组 **1-2-1 平滑**（每步只新算 1 次 SAD，Pass A/B 总量仍 2N，端点半窗 0.75/0.25 显式评估）；**两遍法唯一性**——Pass A 求平滑最优、Pass B 排除最优邻域（\|d−best_d\|≤1）取次优，次优 < 最优×(1+ratio/100) 判歧义输出无效，判定全在平滑域（`ratio<=0` 时 Pass B 整遍跳过）；亚像素=平滑曲线 d−1/d/d+1 三点二次拟合（delta clamp ±0.5，best 落域端点退化整数）；无效哨兵 **-1000**（原 -1 会与 `min_disparity≤-1` 合法视差撞值） |
+| ② 反向匹配 | 同一着色器第二遍，交换左右目、视差域取负（CPU 侧传参控制），产出 `rwd_disp` |
+| ③ 左右一致性 | `k_stereo_combine_glsl`：逐像素把 df 映射到右图坐标取 dr，\|dr+df\| 超容差 / 任一侧无效 / 映射出界（遮挡）则输出无效哨兵；容差 `k_lr_tol` 固化着色器内（R2.3 由 1.5→2.0）；`lr_check=false` 时跳过反向匹配与本段、直接输出正向视差 |
+| ④ EMA 时域平滑 | `k_stereo_ema_glsl`：`final = 0.6·cur + 0.4·hist`，ping-pong 双 r32f 纹理轮换历史；cur/hist 任一无效（-999 阈值）直接取 cur（不拿旧值填洞）；\|Δ\|>4.0 直接采纳 cur 防运动拖影；**α=0.6（`k_ema_alpha`）与跳变阈值 4.0（`k_ema_max_jump`）固化着色器内，无新增公有参数** |
+
+**资源与调度器结构**：`ensure_depth_textures(w,h)` 常驻 **7 张深度纹理**（r8 左右灰度×2 每帧 upload、r32f 正向/反向/合成视差×3、r32f EMA ping-pong×2），尺寸不变时零 `create_texture`——消除原「每帧建/销 5 张纹理」的 GL 对象开销（主循环 14FPS 的瓶颈项）；整批重建时 ema_a/b 上传 **-1000 哨兵**，EMA 首帧按「无历史」分支正确起步。一个 dispatcher 只绑一个着色器 ⇒ **三 dispatcher**：`m_depth_dispatcher`（段①②共用主着色器）+ `m_combine_dispatcher`（段③）+ `m_ema_dispatcher`（段④）；`ensure_gpu_pipeline` 六步进度日志 **1/6~6/6**（步 6 = EMA 调度器编译）；`shutdown_gpu_pipeline` 按 dispatcher → 纹理 → device → context 顺序释放。**readback 源为 EMA 输出，readback 成功后才翻转 flip**——失败帧历史保持有效，不被未验证输出污染。
+
+**参数与调试（demo `tests/cv/test_cv_stereo_camera.cpp`）**：
+
+| 项 | 说明 |
+|----|------|
+| `uniqueness_ratio` | 默认 **5**（R2.3 由 10 下调——真机 A/B：raw 曲线噪声使唯一性过严，u=10 过度剔除；平滑后 5% 已足够） |
+| `lr_check` | 默认 true；诊断开关，关闭即跳过段②③（仅 GPU 路径消费） |
+| 热键（画布左下 OSD 实时显示四项状态） | `1` 唯一性 5↔0、`2` 散斑过滤 100↔0、`3` lr_check 开关、`4` GPU↔CPU SGBM 对照；ESC 退出。热键以本帧 `depth_params()` 快照为基底改单字段后整体写回（`set_depth_params` 是整结构覆盖） |
+| 匹配窗口 | 闭区间 `[-half, half]`（half=block_size/2）——奇数块恰为 block×block 点；R2.3 修复了原「声明 9×9 实际 8×8」的开区间偏差 |
+| 遗留待办 | 见根 CONTEXT.md「CV 双目深度」节：真机重测 S:100/LR:1 在新参数环境下的收益、公制深度/Q 矩阵、DX12 深度路径预留 |
 
 ### Plot（绘图）
 

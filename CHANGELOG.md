@@ -3,7 +3,27 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-07
+**更新日期**: 2026-10-09
+
+## [Unreleased] - 2026-10-09
+
+> 本段汇总双目深度相机收尾（第八程）及此前欠账的三条 CV 提交：R1 启动提速 + R2 深度质量（`9dbe1287`）、R2.3 视差轴代价平滑（`b0dddeee`）、DSHOW MJPG 请求时机修复（`418619ec`）、时域 EMA 平滑 + 纹理常驻复用（`2867b774`）。改动全部限于 CV 模块双目深度路径（`stereo_camera.{h,cpp}` / `stereo_depth_shader.h` / `gl_shader.h` / `test_cv_stereo_camera.cpp`）。
+
+### ✨ Added
+
+- **feat(cv) · R1 启动提速 + R2 深度质量——真机三轮回归修复后检查点（`9dbe1287`）**：
+  - **R1 启动**：后端候选序列 `{CAP_DSHOW, CAP_ANY}`（Windows，逐候选走「打开 → 分辨率协商 → 探测帧验证 → 实测帧率验收」完整流程，第一个通过者胜出；全败回退最后一个协商成功的候选 = CAP_ANY 兜底旧基线）；**实测帧率验收门**——共读 6 帧、前 2 帧曝光/自动参数预热丢弃，实测 fps ≥ 0.8×请求帧率才算可用（`k_fps_probe_frames=6` / `k_fps_warmup_frames=2` / `k_fps_accept_ratio=0.8`，DSHOW 打开快但高分辨率拼接流常落低帧率模式，须以实测帧率把关）；MJPG 请求 + FOURCC 出局诊断日志；单维度 set 优先（省一次流重启）；MSMF 提速环境变量纠正为 `OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0`；GPU 管线预热移到深度线程锁外 + 五步进度日志 + 异常转 CPU 回退（修初始化异常导致的 `std::terminate` 崩溃）
+  - **R2.1 深度质量**：唯一性检验两遍法精确实现——Pass A 滚动窗口求平滑最优、Pass B 同构遍历排除最优邻域取次优（`ratio<=0` 整遍跳过不白算）；视差轴 1-2-1 平滑域判定 + 着色器内亚像素插值（平滑曲线三点二次拟合，delta clamp ±0.5）；`filterSpeckles` 定点往返（`maxDiff×DISP_SCALE`）；无效哨兵由 -1.0 改 **-1000**（原值会与 `min_disparity<=-1` 的合法视差撞值）
+  - **R2.2 左右一致性检验**：三段 dispatch——正向匹配 → 反向（交换左右目、视差域取负镜像）→ `k_stereo_combine_glsl` GPU 上合成，逐段 image barrier；修 combine 着色器局部变量遮蔽 image uniform（**NVIDIA C1115 真机崩溃根因**）；修 `gl_shader.h` log_length=0 时 `std::string(nullptr)` UB（`include/rhi/opengl/gl_shader.h`）
+- **feat(cv) · R2.3 视差轴代价平滑——真机 A/B 确诊后重构匹配段（`b0dddeee`，质量门 20 万组随机仿真零偏差）**：真机 A/B 三结论——唯一性作用在原始 SAD 曲线上过严（u=0 优于 u=10）、LR 容差 1.5 偏紧、GPU 近距颗粒感强于 CPU SGBM（缺代价聚合）。重构：主着色器 Pass A/B 滚动三元组 **1-2-1 平滑**（每步只新算 1 次 SAD、总量仍 2N），端点半窗 0.75/0.25 显式评估；唯一性/次优判定移到平滑域；亚像素基于平滑曲线局部重算；默认 `uniqueness_ratio` **10→5**、`k_lr_tol` 1.5→2.0；新增 `lr_check` 诊断开关 + demo 热键四路 A/B + OSD；匹配窗口闭区间修复（原声明 9×9 块实际采 8×8——`[-half,half]` 闭区间按 `block_size/2` 取 half，奇数块恰为 block×block）
+- **feat(cv) · 时域 EMA 平滑 + 纹理常驻复用——毛刺与帧率双收尾（`2867b774`，质量门 8 项全 PASS，`test_cv_stereo_camera` 一次编译通过）**：
+  - **第 4 段 dispatch `k_stereo_ema_glsl`**：`final = 0.6·cur + 0.4·hist`，ping-pong 双 r32f 纹理（`m_ema_tex_a/b`）轮换历史使「上一帧输出」可作本帧输入；cur/hist 任一无效（-999 阈值）直接取 cur、不拿旧值填洞；`|Δ|>4.0` 直接采纳 cur 防运动遮挡边界拖影；**α=0.6 与跳变阈值 4.0 固化在着色器内**（`k_ema_alpha`/`k_ema_max_jump`），无新增公有参数
+  - **7 张深度纹理常驻复用**（`ensure_depth_textures`）：左右灰度 r8 ×2 + 正向/反向/合成视差 r32f ×3 + EMA ping-pong ×2；尺寸不变时零 `create_texture`，消除原先每帧 5 张 GL 纹理建/销开销（主循环 14FPS 的瓶颈项）；重建时 ema_a/b 上传 **-1000 哨兵**保证首帧按「无历史」分支正确起步
+  - **管线结构**：`ensure_gpu_pipeline` 步 6 编译 EMA 调度器（**第三个 dispatcher** `m_ema_dispatcher`，进度日志 1/6~6/6）；`shutdown_gpu_pipeline` 按 dispatcher → 纹理 → device → context 顺序释放；**readback 源改为 EMA 输出，readback 成功后才翻转 flip**（失败帧历史保持有效不被污染）
+
+### 🔧 Changed
+
+- **fix(cv) · DSHOW MJPG 请求移到分辨率协商之后（`418619ec`）**：真机确证相机支持 MJPEG，但「先 FOURCC 后 set(W/H)」会被分辨率协商重置回 YUY2（5fps）——现改为分辨率协商后切 FOURCC，并保证其为最后一次 set；切格式若重置分辨率则重协商 + 再切一次。生效后 DSHOW 以秒级启动 + 满帧率胜出，跳过 MSMF 慢路径（打开常需 1~3 秒）
 
 ## [Unreleased] - 2026-10-07
 

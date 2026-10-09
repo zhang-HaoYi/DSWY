@@ -12,7 +12,7 @@ CV（计算机视觉）模块，提供图像处理、特征检测、帧插值、
 | `hash/` | 图像哈希（aHash/dHash/pHash/颜色直方图）+ 数据库 CRUD |
 | `algo/` | 算法（ORB 特征检测 OrbDetector、BF/Good/FLANN 匹配、Felzenszwalb 图像分割） |
 | `gpu/` | GPU 加速后端（RHI OpenGL/DX12 compute shader，5 算子双后端全支持）；着色器按文件拆分于 `gpu/shaders/`（每着色器 GLSL+HLSL 双变体，`namespace CV::gpu::shaders`），`compute_shaders.h` 保留为门面转发；大图 tile 切分保护 + 纹理/staging LRU 缓存 + 金字塔光流 + 插帧合并提交（RHI 批模式）+ 遮挡感知混合 + 低分辨率反向流 + FP16（rg16f）光流链路 + 插帧质量补偿（详见下方「GPU 加速后端」节） |
-| `camera/` | 相机采集（OpenCV VideoCapture 封装；RgbCamera 单目 / StereoCamera 双目拼接 + 深度图） |
+| `camera/` | 相机采集（OpenCV VideoCapture 封装；RgbCamera 单目 / StereoCamera 双目拼接 + 深度图——启动后端候选 DSHOW→CAP_ANY 实测帧率验收，GPU 深度四段管线：匹配→左右一致性→EMA 时域平滑，7 张常驻纹理复用） |
 | `capture/` | 屏幕捕获（DXGI Desktop Duplication）+ 窗口管理 |
 | `io/` | stb_image 图像加载/保存 |
 
@@ -46,14 +46,19 @@ auto m3 = CV::algo::orb_match_flann(desc1, desc2);
 auto frames = CV::interpolation::interpolate(prev, curr, 2);
 
 // 双目相机（StereoCamera：拼接帧自动拆分左右目 + 深度图）
+// 启动：后端候选 DSHOW→CAP_ANY 逐个「打开→分辨率协商→探测帧→实测帧率验收」
+//       （读 6 帧丢 2 帧预热、实测 ≥0.8×请求帧率才通过），MJPG 请求置于协商之后
 CV::StereoCamera stereo;
 stereo.init(0, CV::StereoCamera::stereo_layout::automatic, cv::Size(640, 480)); // 布局自动判定（显式指定则强制校验）
 stereo.start();
 cv::Mat left, right, depth;
 stereo.get_left_image(left);            // 左目帧
 stereo.get_right_image(right);          // 右目帧
-stereo.get_depth_image(depth);          // 深度视差图：GPU compute（SAD 块匹配），GL 不可用自动回退 cv::StereoSGBM
+stereo.get_depth_image(depth);          // 深度视差图：GPU 四段管线（匹配→左右一致性→EMA 时域平滑，7 张常驻纹理复用），GL 不可用自动回退 cv::StereoSGBM
 stereo.stop();
+// 参数可运行中调整（加锁快照，下一次计算生效）：uniqueness_ratio 默认 5（R2.3 视差轴平滑后下调）、
+// lr_check 左右一致性开关（仅 GPU 路径）；调试 demo tests/cv/test_cv_stereo_camera.cpp
+// 热键 1/2/3/4 = 唯一性 / 散斑 / lr_check / GPU↔CPU 对照，左下角 OSD 显示状态
 ```
 
 ## GPU 加速后端（gpu/）
