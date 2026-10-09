@@ -233,15 +233,6 @@ bool StereoCamera::init(int device_id, stereo_layout layout, cv::Size mono_size,
         print(MES::_inf, "<StereoCamera> 设备 {} 打开成功: 后端 {} 耗时 {} ms",
               device_id, m_cap->getBackendName(), elapsed_ms(open_start));
 
-#ifdef _WIN32
-        if (backend_id == cv::CAP_DSHOW) {
-            // DSHOW 默认常落在未压缩 RGB 模式，高分辨率拼接流受 USB 带宽限制帧率
-            // 腰斩；显式请求 MJPG 压缩格式通常可恢复。set 失败无害：设备不支持
-            // MJPG 时保持原模式，最终由帧率实测把关，不在此判断成败。
-            m_cap->set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
-        }
-#endif
-
         // 布局判定 / 分辨率协商（先协商后读帧——真机回归教训：R1 曾把探测帧读取
         // 提前到协商之前，MSMF 在已启动流上做 set 重协商会 "Failed to select
         // stream 0" 直接把流弄死；旧流程（先 set 后读）MSMF 正常。为此 automatic
@@ -267,6 +258,31 @@ bool StereoCamera::init(int device_id, stereo_layout layout, cv::Size mono_size,
             return false;
         }
         print(MES::_inf, "<StereoCamera> 分辨率协商完成: 耗时 {} ms", elapsed_ms(layout_start));
+
+#ifdef _WIN32
+        if (backend_id == cv::CAP_DSHOW) {
+            // MJPEG 请求必须在分辨率协商之后，且保证 FOURCC 是对流的最后一次 set：
+            // 真机教训——先 FOURCC 后 set(W/H) 时，分辨率 set 会把像素格式重置回
+            // 设备默认 YUY2（2560×720 未压缩超 USB 带宽，实测仅 5fps）；相机支持
+            // MJPEG（真机确认），协商定尺寸后切 MJPG 子模式可恢复满帧率。
+            // set 失败无害：格式是否生效由下方日志与帧率实测把关。
+            m_cap->set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
+            // 格式切换可能连带重置分辨率（设备回默认模式）：读回校验，不符则按
+            // 已定方向重协商一次后再次切 FOURCC（最终操作必须是 FOURCC，否则又
+            // 被重置）。多出的流重开启在 DSHOW 上仅数百 ms，可接受。
+            const bool wide = (cls_local == 1);
+            if (!read_matches(wide ? 2 * w : w, wide ? h : 2 * h)) {
+                print(MES::_inf, "<StereoCamera> DSHOW FOURCC 切换重置了分辨率，重协商一次");
+                if (request_and_check(wide) != cls_local) {
+                    print(MES::_war, "<StereoCamera> DSHOW FOURCC 切换后无法恢复拼接分辨率，回退下一候选");
+                    return false;
+                }
+                m_cap->set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
+            }
+            print(MES::_inf, "<StereoCamera> DSHOW MJPG 请求后实际 FOURCC: {}",
+                  fourcc_to_str(static_cast<int>(m_cap->get(cv::CAP_PROP_FOURCC))));
+        }
+#endif
 
         // 协商后探测帧：用真实出图验证协商真正生效——set 失败后 get(FRAME_WIDTH/
         // HEIGHT) 返回的恰是刚请求的值（真机日志证实），read_matches 拿请求值与
@@ -695,6 +711,10 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
     if (p.block_size < 3 || p.block_size > 16) return false;
     // uniqueness_ratio 为负视为关闭唯一性检验（钳到 0 继续走 GPU，比回退 CPU 更友好）
     const int uniqueness_ratio = p.uniqueness_ratio < 0 ? 0 : p.uniqueness_ratio;
+    // 左右一致性检验诊断开关：false 时跳过第 2 段（反向）与第 3 段（combine）dispatch，
+    // readback 直接取正向视差（唯一性/亚像素/散斑层照常）——真机过度剔除时逐层
+    // 定位用（关闭后画面恢复即问题在一致性层）；bool 参数无需钳正校验
+    const bool need_lr = p.lr_check;
 
     if (!ensure_gpu_pipeline()) return false;
     const int w = left_gray.cols;
@@ -778,84 +798,95 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
         // 拆分为每段一次）
         glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
-        // ---------- 第 2 段反向：交换左右目（右参考）→ rwd_disp ----------
-        // 反向视差域推导：正向遍历 d ∈ [min, max)，max = min + num。左右一致性
-        // 检验要求反向视差 d' = -d（右参考），故反向搜索域取正向域的取负镜像：
-        //   [min_rev, max_rev) = [-(max-1), 1 - min)，覆盖 d' ∈ [-max+1, -min]。
-        // 域宽 max_rev - min_rev = num ≤ 96（上方已校验），与正向共用同一共享内存
-        // 上限约束。默认参数 min=0、num=96 时反向域 [-95, 1)。
-        // 共享内存边界手推（着色器视角 min_disparity=min_rev、max_disparity=max_rev，
-        // 结论对任意 num ≤ 96 成立）：访问线性索引
-        //   idx = (ly+8)*RIGHT_W + lx+8+max_rev - d + dy*RIGHT_W + dx，
-        //   其中 max_rev - d ∈ (0, num]（d 取遍 [min_rev, max_rev)）⇒
-        //   列向 lx+8+(max_rev-d)+dx ∈ [0+8+1-8, 15+8+num+7] = [1, 30+num] ⊆ [1, 126] < 128 ✓
-        //   行向 (ly+8+dy) ∈ [0, 30] < 32 ✓ ⇒ idx ∈ [1, 3840+126=3966] < RIGHT_SIZE=4096 ✓
-        // 默认参数数值复核：idx_min = 1024+9+0-1024-8 = 1，idx_max = 2944+24+95+896+7 = 3966；
-        // 正向段（max_disparity=96）窗口恰为其镜像，idx 同为 [1, 3966]。装载阶段
-        // 源坐标经 clamp（边缘复制），全局内存读恒安全
-        const int max_fwd = p.min_disparity + p.num_disparities;
-        const int min_rev = -(max_fwd - 1);
-        const int max_rev = 1 - p.min_disparity;
-        if (!m_depth_dispatcher->create_and_bind_descriptor_set(bindings)) {
-            if (!gpu_error_logged) {
-                print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
-                gpu_error_logged = true;
+        // ---------- 第 2 段反向 + 第 3 段 combine（lr_check 诊断开关控制） ----------
+        // 诊断用途：真机过度剔除（杂乱纹理场景深度图大面积无效）时逐层定位——
+        // 关闭 lr_check 后仅跑正向匹配，输出仍经唯一性/亚像素/散斑层；若画面
+        // 恢复大面积有效，则问题定位在左右一致性检验层（反向匹配/容差），
+        // 配合 demo 热键 '3' 可运行期切换对比
+        if (need_lr) {
+            // ---------- 第 2 段反向：交换左右目（右参考）→ rwd_disp ----------
+            // 反向视差域推导：正向遍历 d ∈ [min, max)，max = min + num。左右一致性
+            // 检验要求反向视差 d' = -d（右参考），故反向搜索域取正向域的取负镜像：
+            //   [min_rev, max_rev) = [-(max-1), 1 - min)，覆盖 d' ∈ [-max+1, -min]。
+            // 域宽 max_rev - min_rev = num ≤ 96（上方已校验），与正向共用同一共享内存
+            // 上限约束。默认参数 min=0、num=96 时反向域 [-95, 1)。
+            // 共享内存边界手推（着色器视角 min_disparity=min_rev、max_disparity=max_rev，
+            // 结论对任意 num ≤ 96 成立；块内遍历为 [-half, half] 闭区间，half ≤ 8）：
+            // 访问线性索引
+            //   idx = (ly+8+dy)*RIGHT_W + lx+8+max_rev - d + dx，
+            //   其中 max_rev - d ∈ [1, num]（d 取遍 [min_rev, max_rev)）⇒
+            //   列向 lx+8+(max_rev-d)+dx ∈ [0+8+1-8, 15+8+num+8] = [1, 31+num] ⊆ [1, 127] < 128 ✓
+            //   行向 (ly+8+dy) ∈ [0, 31] < 32 ✓ ⇒ idx ∈ [1, 3968+127=4095] < RIGHT_SIZE=4096 ✓
+            // 默认参数数值复核：idx_min = 0*128 + (0+8+1-8) = 1，idx_max = 31*128 + (15+8+96+8) = 4095；
+            // 正向段（max_disparity=96）窗口恰为其镜像，idx 同为 [1, 4095]。装载阶段
+            // 源坐标经 clamp（边缘复制），全局内存读恒安全
+            const int max_fwd = p.min_disparity + p.num_disparities;
+            const int min_rev = -(max_fwd - 1);
+            const int max_rev = 1 - p.min_disparity;
+            if (!m_depth_dispatcher->create_and_bind_descriptor_set(bindings)) {
+                if (!gpu_error_logged) {
+                    print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
+                    gpu_error_logged = true;
+                }
+                return false;
             }
-            return false;
-        }
-        m_depth_dispatcher->bind_storage_image(0, &right_tex);   // 交换左右目：右图作参考
-        m_depth_dispatcher->bind_storage_image(1, &left_tex);
-        m_depth_dispatcher->bind_storage_image(2, &rwd_disp_tex);
-        m_depth_dispatcher->set_push_constants({
-            static_cast<uint32_t>(w),
-            static_cast<uint32_t>(h),
-            static_cast<uint32_t>(p.block_size),
-            static_cast<uint32_t>(min_rev),  // 负数按补码位模式上传，着色器按 int 解读（与 min_disparity 同约定）
-            static_cast<uint32_t>(max_rev),
-            static_cast<uint32_t>(uniqueness_ratio)
-        });
-        result = m_depth_dispatcher->dispatch_global(static_cast<uint32_t>(w),
-                                                     static_cast<uint32_t>(h));
-        if (!result.success) {
-            if (!gpu_error_logged) {
-                print(MES::_err, "<StereoCamera> 反向匹配 dispatch 失败: {}，回退 CPU SGBM", result.error_message);
-                gpu_error_logged = true;
+            m_depth_dispatcher->bind_storage_image(0, &right_tex);   // 交换左右目：右图作参考
+            m_depth_dispatcher->bind_storage_image(1, &left_tex);
+            m_depth_dispatcher->bind_storage_image(2, &rwd_disp_tex);
+            m_depth_dispatcher->set_push_constants({
+                static_cast<uint32_t>(w),
+                static_cast<uint32_t>(h),
+                static_cast<uint32_t>(p.block_size),
+                static_cast<uint32_t>(min_rev),  // 负数按补码位模式上传，着色器按 int 解读（与 min_disparity 同约定）
+                static_cast<uint32_t>(max_rev),
+                static_cast<uint32_t>(uniqueness_ratio)
+            });
+            result = m_depth_dispatcher->dispatch_global(static_cast<uint32_t>(w),
+                                                         static_cast<uint32_t>(h));
+            if (!result.success) {
+                if (!gpu_error_logged) {
+                    print(MES::_err, "<StereoCamera> 反向匹配 dispatch 失败: {}，回退 CPU SGBM", result.error_message);
+                    gpu_error_logged = true;
+                }
+                return false;
             }
-            return false;
-        }
-        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
-        // ---------- 第 3 段 combine：左右一致性检验 → final_disp ----------
-        // 用独立 combine dispatcher（一个 dispatcher 只绑定一个着色器）；push 仅需
-        // width/height，一致性容差等策略常量固化在着色器内（不新增公有参数）
-        if (!m_combine_dispatcher->create_and_bind_descriptor_set(bindings)) {
-            if (!gpu_error_logged) {
-                print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
-                gpu_error_logged = true;
+            // ---------- 第 3 段 combine：左右一致性检验 → final_disp ----------
+            // 用独立 combine dispatcher（一个 dispatcher 只绑定一个着色器）；push 仅需
+            // width/height，一致性容差等策略常量固化在着色器内（不新增公有参数）
+            if (!m_combine_dispatcher->create_and_bind_descriptor_set(bindings)) {
+                if (!gpu_error_logged) {
+                    print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
+                    gpu_error_logged = true;
+                }
+                return false;
             }
-            return false;
-        }
-        m_combine_dispatcher->bind_storage_image(0, &fwd_disp_tex);
-        m_combine_dispatcher->bind_storage_image(1, &rwd_disp_tex);
-        m_combine_dispatcher->bind_storage_image(2, &final_disp_tex);
-        m_combine_dispatcher->set_push_constants({
-            static_cast<uint32_t>(w),
-            static_cast<uint32_t>(h)
-        });
-        result = m_combine_dispatcher->dispatch_global(static_cast<uint32_t>(w),
-                                                       static_cast<uint32_t>(h));
-        if (!result.success) {
-            if (!gpu_error_logged) {
-                print(MES::_err, "<StereoCamera> 一致性检验 dispatch 失败: {}，回退 CPU SGBM", result.error_message);
-                gpu_error_logged = true;
+            m_combine_dispatcher->bind_storage_image(0, &fwd_disp_tex);
+            m_combine_dispatcher->bind_storage_image(1, &rwd_disp_tex);
+            m_combine_dispatcher->bind_storage_image(2, &final_disp_tex);
+            m_combine_dispatcher->set_push_constants({
+                static_cast<uint32_t>(w),
+                static_cast<uint32_t>(h)
+            });
+            result = m_combine_dispatcher->dispatch_global(static_cast<uint32_t>(w),
+                                                           static_cast<uint32_t>(h));
+            if (!result.success) {
+                if (!gpu_error_logged) {
+                    print(MES::_err, "<StereoCamera> 一致性检验 dispatch 失败: {}，回退 CPU SGBM", result.error_message);
+                    gpu_error_logged = true;
+                }
+                return false;
             }
-            return false;
-        }
-        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        }  // need_lr：关闭时反向/combine 均跳过，readback 直接取正向视差
+           //（第 1 段后的 image barrier 已保证 fwd_disp 就绪，无需额外同步）
 
         disparity.create(h, w, CV_32FC1);
-        if (!final_disp_tex->readback_pixels(disparity.data, rhi::texture_format::r32_float,
-                                             0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) {
+        // 诊断开关分流：开启读一致性合成结果，关闭读正向视差图（见上方 need_lr 注释）
+        auto& readback_tex = need_lr ? final_disp_tex : fwd_disp_tex;
+        if (!readback_tex->readback_pixels(disparity.data, rhi::texture_format::r32_float,
+                                           0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) {
             return false;
         }
 
