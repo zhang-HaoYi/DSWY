@@ -12,10 +12,14 @@
 #include "CV/camera/stereo_camera.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>  // _putenv：关闭 OpenCV MSMF MFT 转换链（提速打开）
 #include <cstring>
+#include <vector>
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/calib3d.hpp>
+#include <opencv2/videoio.hpp>  // VideoWriter::fourcc：DSHOW 的 MJPG 像素格式请求
 
 #include "message/print.hpp"
 #include "thread/pool.hpp"
@@ -51,6 +55,55 @@ void convert_to_gray(const cv::Mat& src, cv::Mat& dst) {
     } else {
         cv::cvtColor(src, dst, cv::COLOR_BGRA2GRAY);
     }
+}
+
+// 帧率验收参数（后端候选选择的把关标准，候选循环见 init）：
+// - 实测帧率须 >= k_fps_accept_ratio × 请求帧率，该后端才算可用——DSHOW 打开快
+//   但对高分辨率拼接流常落在低帧率模式，须用实测帧率把关而非只看能否打开
+// - 验收共读 k_fps_probe_frames 帧：前 k_fps_warmup_frames 帧为曝光/自动参数
+//   预热丢弃，其余帧用于计算实测 fps
+constexpr double k_fps_accept_ratio = 0.8;
+constexpr int k_fps_probe_frames = 6;
+constexpr int k_fps_warmup_frames = 2;
+
+// MSMF 提速：关闭 OpenCV MSMF 的硬件变换（MFT）转换链。OpenCV 4.12 默认启用
+// （cap_msmf.cpp getDefaultSourceConfig 中 MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS
+// 默认 true），是 MSMF 打开极慢（真机实测 21 秒）与流重协商 initStream 失败的常见
+// 根源；关闭后直接取设备原生帧。
+// 有效性核查（OpenCV 4.12 源码 cap_msmf.cpp:956）：该参数是 getDefaultSourceConfig
+// 的函数局部 const，每次 MSMF 打开时经 getConfigurationParameterBool → getenv 实时
+// 读取（system.cpp:2272，无缓存）——故进程内 _putenv 有效，无需进程外设置，但必须
+// 在任何 VideoCapture 创建之前调用（见 init，幂等）。
+// R2 修复：旧代码误写变量名 OPENCV_VIDEOIO_MSMF_ENABLE_TRANSFORMATIONS（不存在），
+// 提速从未生效——真机二轮 MSMF 打开仍耗时 21s 即证据；正确变量名含 HW_ 前缀。
+void ensure_msmf_fast_open() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+#ifdef _WIN32
+    _putenv("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0");
+#else
+    // 非 Windows 无 MSMF 后端，空实现（平台隔离风格与下方 DSHOW 分支一致）
+#endif
+}
+
+// FOURCC 数值 → 4 字符可读串（低字节在前，OpenCV 打包顺序）；
+// 出局诊断日志用（如确认 DSHOW 的 MJPG 请求是否生效）
+std::string fourcc_to_str(int f) {
+    char s[5] = {
+        static_cast<char>(f & 0xFF),
+        static_cast<char>((f >> 8) & 0xFF),
+        static_cast<char>((f >> 16) & 0xFF),
+        static_cast<char>((f >> 24) & 0xFF),
+        '\0'
+    };
+    return std::string(s);
+}
+
+// steady_clock 计时辅助：返回自 start 起经过的毫秒数（init 各阶段耗时日志用）
+long long elapsed_ms(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
 }
 
 } // anonymous namespace
@@ -93,58 +146,264 @@ bool StereoCamera::init(int device_id, stereo_layout layout, cv::Size mono_size,
     m_show_flag = show;
     m_window_name = "Stereo Camera " + std::to_string(device_id);
 
-    m_cap = std::make_unique<cv::VideoCapture>(device_id);
-    if (!m_cap->isOpened()) {
-        print(MES::_err, "<StereoCamera> 无法打开设备 {}（cv::VideoCapture 打开失败：请确认设备 id 有效、未被其他程序占用、且设备支持拼接分辨率）", device_id);
-        m_cap.reset();
-        return false;
-    }
-
-    // 请求 2 倍单目分辨率：left_right → 宽×2，top_bottom → 高×2，
-    // automatic 先试宽×2 失败再试高×2
+    // 请求 2 倍单目分辨率：left_right → 宽×2，top_bottom → 高×2
     const int w = mono_size.width;
     const int h = mono_size.height;
-    const bool try_wide = (layout == stereo_layout::left_right || layout == stereo_layout::automatic);
-    const bool try_tall = (layout == stereo_layout::top_bottom || layout == stereo_layout::automatic);
+    // 帧率验收基准：fps<=0 按 30 处理（与 m_frame_interval 的默认口径一致）
+    const double request_fps = (fps > 0 ? fps : 30);
 
-    // 读回实际分辨率，与本次请求的拼接几何直接比对判定方向，而非按 2:1 宽高比猜测。
+    // ---------- 后端候选序列 + 实测帧率验收 ----------
+    // 为什么按候选序列尝试而非定死单一后端：Windows 下 CAP_ANY 默认落 MSMF，打开
+    // 常需 1~3 秒；DSHOW 打开仅数百 ms，但对高分辨率拼接流（如 2560x720）默认常
+    // 协商到低帧率/未压缩模式，用户实测采集帧率从 21fps 掉到 17fps，而 MSMF 反而
+    // 能维持更高帧率。打开速度与帧率不可兼得时帧率优先：逐个候选走"打开 →
+    // 分辨率协商 → 探测帧验证 → 实测帧率验收"完整流程，第一个通过验收的后端
+    // 胜出；全部未通过则回退最后一个协商成功的候选（CAP_ANY 兜底 = 旧基线行为）
+    // 并告警。
+    std::vector<int> backend_candidates;
+#ifdef _WIN32
+    backend_candidates = {cv::CAP_DSHOW, cv::CAP_ANY};
+#else
+    backend_candidates = {cv::CAP_ANY};
+#endif
+
+    // MSMF 提速：必须在任何 VideoCapture 创建之前设置（进程内首次生效，幂等）
+    ensure_msmf_fast_open();
+
+    const auto backend_select_start = std::chrono::steady_clock::now();
+
+    // 读回比对辅助：读回实际分辨率，与期望拼接几何直接比对（不发起任何 set）。
     // 历史 bug：旧逻辑按 fw ≈ 2*fh 判左右、fh ≈ 2*fw 判上下，仅对正方形单目成立；
     // 16:9 等非方形单目的左右拼接帧（如 1280x720 单目 → 2560x720，32:9）会被误判
     // 为"无法判定"而拒绝。现改为：请求哪方向就按该方向的拼接尺寸直接比对读回值，
     // 容差取请求维度的 1/8（宽高各自算），兼容设备轻微调整；明显不匹配（如请求
     // 1920 实际读回 2560）仍会被拒绝。
-    auto classify = [this](int ew, int eh) -> int {  // 0=不匹配 1=命中本次请求的拼接几何
+    auto read_matches = [&](int ew, int eh) -> bool {
         const int fw = static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_WIDTH));
         const int fh = static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_HEIGHT));
-        if (fw <= 0 || fh <= 0) return 0;
+        if (fw <= 0 || fh <= 0) return false;
         const int tol_w = std::max(4, ew / 8);
         const int tol_h = std::max(4, eh / 8);
-        if (std::abs(fw - ew) <= tol_w && std::abs(fh - eh) <= tol_h) return 1;
-        return 0;
+        return std::abs(fw - ew) <= tol_w && std::abs(fh - eh) <= tol_h;
     };
 
-    int cls = 0;
-    if (try_wide) {
-        // 左右拼接：请求拼接帧 2w×h，读回一致 → left_right
-        m_cap->set(cv::CAP_PROP_FRAME_WIDTH, 2 * w);
-        m_cap->set(cv::CAP_PROP_FRAME_HEIGHT, h);
-        cls = classify(2 * w, h);
+    // 单维度 set + 计时日志：每次 set 都是一次流重协商（数百 ms~秒级；真机 MSMF
+    // 实测单次约 30s），打点耗时供下次真机直接验证"减少 set 次数"的收益
+    auto set_dim = [&](int prop_id, int value) {
+        const auto set_start = std::chrono::steady_clock::now();
+        m_cap->set(prop_id, value);
+        print(MES::_inf, "<StereoCamera> set {}={} 耗时 {} ms",
+              prop_id == cv::CAP_PROP_FRAME_WIDTH ? "宽度" : "高度",
+              value, elapsed_ms(set_start));
+    };
+
+    // 请求一个拼接方向并按读回值校验（单 set 优先两段式）：先只 set 主维度并读回
+    // 校验，整体命中即单次流重启完成——每减少一次 set 就省约 30s（本机实测，旧逻辑
+    // 对已处于目标分辨率的设备也会连做两次 set，其中副维度那次纯属浪费的重启）；
+    // 未命中才补 set 副维度做第二次流重启后再验。命中返回 1（宽×2）/ 2（高×2），
+    // 不匹配返回 0。
+    auto request_and_check = [&](bool wide) -> int {
+        const int ew = wide ? 2 * w : w;  // 期望拼接宽
+        const int eh = wide ? h : 2 * h;  // 期望拼接高
+        // 第一段：主维度（left_right 先宽，top_bottom 先高）
+        if (wide) set_dim(cv::CAP_PROP_FRAME_WIDTH, ew);
+        else      set_dim(cv::CAP_PROP_FRAME_HEIGHT, eh);
+        if (read_matches(ew, eh)) return wide ? 1 : 2;
+        // 第二段：整体未命中才补 set 副维度（第二次流重启）
+        if (wide) set_dim(cv::CAP_PROP_FRAME_HEIGHT, eh);
+        else      set_dim(cv::CAP_PROP_FRAME_WIDTH, ew);
+        return read_matches(ew, eh) ? (wide ? 1 : 2) : 0;
+    };
+
+    // 单个后端候选的完整尝试：打开 →（DSHOW）请求 MJPG → 分辨率协商 → 探测帧
+    // （真实出图验证协商生效）→ 帧率实测。返回 true = 通过帧率验收（该候选胜出）。
+    // 协商成功但帧率不达标时仍会填充出参（供调用方记录为兜底候选）再返回 false；
+    // 出局时 m_cap 不在此 reset，留待下一候选重开覆盖，或由调用方在最终失败路径清理。
+    // enforce_fps=false 仅供兜底重开使用：照常实测帧率但不据此出局（设备可用优先）。
+    auto try_backend = [&](int backend_id, int& out_cls, cv::Mat& out_probe,
+                           double& out_measured_fps, bool enforce_fps) -> bool {
+        // 打开设备（上一候选的 cap 在此被覆盖释放，无残留）
+        const auto open_start = std::chrono::steady_clock::now();
+        m_cap = std::make_unique<cv::VideoCapture>(device_id, backend_id);
+        if (!m_cap->isOpened()) {
+            print(MES::_war, "<StereoCamera> 后端 id={} 打开设备 {} 失败，回退下一候选",
+                  backend_id, device_id);
+            return false;
+        }
+        print(MES::_inf, "<StereoCamera> 设备 {} 打开成功: 后端 {} 耗时 {} ms",
+              device_id, m_cap->getBackendName(), elapsed_ms(open_start));
+
+#ifdef _WIN32
+        if (backend_id == cv::CAP_DSHOW) {
+            // DSHOW 默认常落在未压缩 RGB 模式，高分辨率拼接流受 USB 带宽限制帧率
+            // 腰斩；显式请求 MJPG 压缩格式通常可恢复。set 失败无害：设备不支持
+            // MJPG 时保持原模式，最终由帧率实测把关，不在此判断成败。
+            m_cap->set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
+        }
+#endif
+
+        // 布局判定 / 分辨率协商（先协商后读帧——真机回归教训：R1 曾把探测帧读取
+        // 提前到协商之前，MSMF 在已启动流上做 set 重协商会 "Failed to select
+        // stream 0" 直接把流弄死；旧流程（先 set 后读）MSMF 正常。为此 automatic
+        // 放弃"探测帧几何推断方向"的单次协商优化，恢复旧的先宽后高两次尝试——
+        // 推断优化省下的时间远抵不上 MSMF 流被破坏的代价）。
+        // 每次 set 都是一次流重协商（数百 ms~秒级），计时日志用于确认协商开销。
+        const auto layout_start = std::chrono::steady_clock::now();
+        int cls_local = 0;
+        if (layout == stereo_layout::automatic) {
+            // 先宽后高逐个尝试（保底正确性，最多两次）；不再做探测帧几何推断
+            cls_local = request_and_check(true);
+            if (cls_local == 0) cls_local = request_and_check(false);
+        } else if (layout == stereo_layout::left_right) {
+            cls_local = request_and_check(true);
+        } else {  // top_bottom
+            cls_local = request_and_check(false);
+        }
+        if (cls_local == 0) {
+            print(MES::_war, "<StereoCamera> 后端 {} 不支持双目拼接分辨率 {}x{}（读回 {}x{}），回退下一候选",
+                  m_cap->getBackendName(), w, h,
+                  static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_WIDTH)),
+                  static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_HEIGHT)));
+            return false;
+        }
+        print(MES::_inf, "<StereoCamera> 分辨率协商完成: 耗时 {} ms", elapsed_ms(layout_start));
+
+        // 协商后探测帧：用真实出图验证协商真正生效——set 失败后 get(FRAME_WIDTH/
+        // HEIGHT) 返回的恰是刚请求的值（真机日志证实），read_matches 拿请求值与
+        // 读回值比对必然命中、不可信；必须靠实际读帧说话。读失败/异常 → 该候选出局。
+        // 同时确定像素格式（m_frame_type）：流重协商只改宽高不改像素格式，
+        // 内存池块大小（elemSize）可放心复用探测帧的值。
+        const auto probe_start = std::chrono::steady_clock::now();
+        cv::Mat probe;
+        try {
+            if (!m_cap->read(probe) || probe.empty()) {
+                print(MES::_war, "<StereoCamera> 后端 {} 协商后无有效帧，回退下一候选",
+                      m_cap->getBackendName());
+                return false;
+            }
+        } catch (const cv::Exception& e) {
+            // 流死掉时 OpenCV 内部 retrieveFrame 构造 Mat 会抛断言异常
+            //（真机：Assertion failed (_step >= minstep) in cv::Mat::Mat），
+            // 必须接住转成候选出局，否则直接 terminate 整个进程
+            print(MES::_war, "<StereoCamera> 后端 {} 协商后读帧异常: {:.120}，回退下一候选",
+                  m_cap->getBackendName(), e.what());
+            return false;
+        }
+        m_frame_type = probe.type();
+        print(MES::_inf, "<StereoCamera> 探测帧读取成功: {}x{} 耗时 {} ms",
+              probe.cols, probe.rows, elapsed_ms(probe_start));
+
+        // 协商成功且出图验证通过：先填出参——帧率不达标出局时，调用方仍需以此记录兜底候选
+        out_cls = cls_local;
+        out_probe = probe;
+
+        // 帧率实测验收：不读 CAP_PROP_FPS——它常返回协商模式的标称值（如标 30 实跑
+        // 17），不可信；改为连续读帧用 steady_clock 实测。前 2 帧为曝光/自动参数预热
+        // 丢弃；t1=第 2 帧读完、t5=第 6 帧读完，其间恰 4 次 read = 4 个帧间隔，
+        // 实测 fps = 4 / (t5 - t1)。验收帧仅用于计时、读后即弃（正式采集由基类
+        // 循环开始后进行），不需要保留内容。
+        std::chrono::steady_clock::time_point t1{}, t5{};
+        bool frames_ok = true;
+        for (int i = 0; i < k_fps_probe_frames; ++i) {
+            cv::Mat warm;
+            try {
+                if (!m_cap->read(warm) || warm.empty()) {
+                    frames_ok = false;
+                    break;
+                }
+            } catch (const cv::Exception& e) {
+                // 同探测帧：流死掉时 OpenCV 内部构造 Mat 抛断言异常，接住转出局，
+                // 避免 terminate 整个进程
+                print(MES::_war, "<StereoCamera> 后端 {} 帧率验收读帧异常: {:.120}，回退下一候选",
+                      m_cap->getBackendName(), e.what());
+                return false;
+            }
+            if (i == k_fps_warmup_frames - 1) t1 = std::chrono::steady_clock::now();
+            if (i == k_fps_probe_frames - 1) t5 = std::chrono::steady_clock::now();
+        }
+        if (!frames_ok) {
+            print(MES::_war, "<StereoCamera> 后端 {} 帧率验收期间采集失败（FOURCC {}），回退下一候选",
+                  m_cap->getBackendName(),
+                  fourcc_to_str(static_cast<int>(m_cap->get(cv::CAP_PROP_FOURCC))));
+            return false;
+        }
+        const double span_s = std::chrono::duration<double>(t5 - t1).count();
+        out_measured_fps = (span_s > 1e-6)
+            ? static_cast<double>(k_fps_probe_frames - k_fps_warmup_frames) / span_s
+            : 0.0;
+        if (enforce_fps && out_measured_fps < k_fps_accept_ratio * request_fps) {
+            // FOURCC 诊断：确认 MJPG 请求是否被设备/后端接受（DSHOW 出局时重点排查项）
+            print(MES::_war, "<StereoCamera> 后端 {} 实测帧率 {:.1f} < 验收阈值 {:.1f}（FOURCC {}），回退下一候选",
+                  m_cap->getBackendName(), out_measured_fps,
+                  k_fps_accept_ratio * request_fps,
+                  fourcc_to_str(static_cast<int>(m_cap->get(cv::CAP_PROP_FOURCC))));
+            return false;
+        }
+        return true;
+    };
+
+    // 候选循环：第一个通过帧率验收的后端胜出；协商成功但验收不过的候选记为兜底
+    int cls = 0;                      // 胜出/兜底候选的布局判定结果（显式校验与单目尺寸推导消费）
+    cv::Mat probe;                    // 胜出/兜底候选的探测帧（内存池块大小来源）
+    double measured_fps = 0.0;        // 胜出/兜底候选的实测帧率
+    int chosen_backend = -1;          // 胜出/兜底后端（-1 = 无任何候选协商成功）
+    bool cap_matches_chosen = false;  // m_cap 是否仍指向 chosen_backend（未被后续失败候选覆盖）
+    bool fps_accepted = false;        // 是否有候选通过帧率验收
+    for (int backend_id : backend_candidates) {
+        int cand_cls = 0;
+        cv::Mat cand_probe;
+        double cand_fps = 0.0;
+        cap_matches_chosen = false;  // 本轮将重开设备，旧 cap 必被覆盖
+        if (try_backend(backend_id, cand_cls, cand_probe, cand_fps, true)) {
+            cls = cand_cls;
+            probe = cand_probe;
+            measured_fps = cand_fps;
+            chosen_backend = backend_id;
+            cap_matches_chosen = true;
+            fps_accepted = true;
+            break;
+        }
+        if (cand_cls != 0) {
+            // 协商成功但帧率验收未过：记为兜底候选，继续尝试下一候选
+            cls = cand_cls;
+            probe = cand_probe;
+            measured_fps = cand_fps;
+            chosen_backend = backend_id;
+            cap_matches_chosen = true;
+        }
     }
-    if (cls == 0 && try_tall) {
-        // 上下拼接：请求拼接帧 w×2h，读回一致 → top_bottom
-        //（classify 命中本次请求的几何返回 1，此处映射回方向编号 2）
-        m_cap->set(cv::CAP_PROP_FRAME_WIDTH, w);
-        m_cap->set(cv::CAP_PROP_FRAME_HEIGHT, 2 * h);
-        cls = (classify(w, 2 * h) == 1) ? 2 : 0;
+
+    if (!fps_accepted) {
+        if (chosen_backend == -1) {
+            // 所有候选连协商都未通过（含打不开/无帧），无兜底可用
+            print(MES::_err, "<StereoCamera> 无法打开设备 {}（所有候选后端均无法完成打开+拼接分辨率协商：请确认设备 id 有效、未被其他程序占用、且设备支持拼接分辨率）", device_id);
+            m_cap.reset();
+            return false;
+        }
+        if (!cap_matches_chosen) {
+            // 兜底候选的 cap 已被后续失败候选覆盖：重开兜底后端走完整流程
+            //（不再做帧率验收，设备可用性优先），cls/probe/m_frame_type 全部
+            // 由本次重开重新赋值，不残留失败候选的状态
+            int retry_cls = 0;
+            cv::Mat retry_probe;
+            double retry_fps = 0.0;
+            if (!try_backend(chosen_backend, retry_cls, retry_probe, retry_fps, false)) {
+                print(MES::_err, "<StereoCamera> 设备 {} 兜底后端重开失败，初始化中止", device_id);
+                m_cap.reset();
+                return false;
+            }
+            cls = retry_cls;
+            probe = retry_probe;
+            measured_fps = retry_fps;
+        }
+        print(MES::_war, "<StereoCamera> 设备 {} 所有后端实测帧率均低于验收阈值 {:.1f}，回退后端 {}（实测 {:.1f}）",
+              device_id, k_fps_accept_ratio * request_fps,
+              m_cap->getBackendName(), measured_fps);
     }
-    if (cls == 0) {
-        print(MES::_err, "<StereoCamera> 设备 {} 不支持双目拼接分辨率 {}x{}（实际 {}x{}）",
-              device_id, w, h,
-              static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_WIDTH)),
-              static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_HEIGHT)));
-        m_cap.reset();
-        return false;
-    }
+
+    print(MES::_inf, "<StereoCamera> 后端选择完成: {} 实测 fps {:.1f}（请求 {}）总耗时 {} ms",
+          m_cap->getBackendName(), measured_fps, static_cast<int>(request_fps),
+          elapsed_ms(backend_select_start));
 
     // 显式布局：强制按指定方向校验
     if (layout == stereo_layout::left_right && cls != 1) {
@@ -170,14 +429,19 @@ bool StereoCamera::init(int device_id, stereo_layout layout, cv::Size mono_size,
               m_mono_size.width, m_mono_size.height, mono_size.width, mono_size.height);
     }
 
-    // 探测一帧：确认设备可用并确定帧类型（内存池按单目图字节数分块）
-    cv::Mat probe;
-    if (!m_cap->read(probe) || probe.empty()) {
-        print(MES::_err, "<StereoCamera> 设备 {} 打开后无有效帧", device_id);
+    // 探测帧尺寸交叉校验：get 读回值在真机上被证实不可信（set 失败后 get 返回的
+    // 恰是刚请求的值），协商假通过时宁可失败也不静默无图——按探测帧实际尺寸沿
+    // 判定方向换算单目尺寸再比对一次，不一致直接 init 失败（真机教训：read 出的
+    // 帧尺寸才是唯一可信来源）
+    const int probe_mono_w = (cls == 1) ? probe.cols / 2 : probe.cols;
+    const int probe_mono_h = (cls == 1) ? probe.rows : probe.rows / 2;
+    if (probe_mono_w != m_mono_size.width || probe_mono_h != m_mono_size.height) {
+        print(MES::_err, "<StereoCamera> 探测帧 {}x{} 换算单目 {}x{} 与协商读回 {}x{} 推导的 {}x{} 不符，初始化失败",
+              probe.cols, probe.rows, probe_mono_w, probe_mono_h,
+              fw, fh, m_mono_size.width, m_mono_size.height);
         m_cap.reset();
         return false;
     }
-    m_frame_type = probe.type();
 
     // 内存池：块大小 = 单目图字节数；预算覆盖 拆分缓存 2 + 拆分在途 2 + 深度中间 2 + 余量
     const size_t mono_bytes =
@@ -300,6 +564,22 @@ bool StereoCamera::cap_ture_frame(cv::Mat& color, cv::Mat& depth) {
 
 void StereoCamera::depth_thread_func() {
     m_depth_thread_id = std::this_thread::get_id();  // 首行写入，供 GL 亲和校验
+
+    // GPU 管线预热：GL 上下文与线程亲和，管线必须在深度线程创建（init 线程调用
+    // 会被亲和校验拒绝）。趁首帧采集前在本线程提前建好管线（GL 上下文 + 着色器
+    // 编译），与 init 返回后用户取首帧并行，消除首张深度图的管线创建延迟。
+    // 失败仅在函数内部告警并置永久失败标记，回退 CPU 路径，线程照常进入等待循环。
+    // 注意锁范围：只持锁取 prefer_gpu 快照，GL 初始化（数百 ms）在锁外执行，
+    // 避免阻塞用户线程的 set_depth_params / depth_params。
+    bool prefer_gpu = false;
+    {
+        std::lock_guard<std::mutex> lock(m_depth_params_mutex);
+        prefer_gpu = m_depth_params.prefer_gpu;
+    }
+    if (prefer_gpu) {
+        ensure_gpu_pipeline();
+    }
+
     while (true) {
         std::unique_lock<std::mutex> lock(m_depth_wake_mutex);
         m_depth_wake_cv.wait(lock, [this] { return m_depth_quit || m_depth_has_work; });
@@ -413,6 +693,8 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
     // 参数须满足着色器共享内存上限约束（越界直接走 CPU 回退）
     if (p.num_disparities <= 0 || p.num_disparities > 96) return false;
     if (p.block_size < 3 || p.block_size > 16) return false;
+    // uniqueness_ratio 为负视为关闭唯一性检验（钳到 0 继续走 GPU，比回退 CPU 更友好）
+    const int uniqueness_ratio = p.uniqueness_ratio < 0 ? 0 : p.uniqueness_ratio;
 
     if (!ensure_gpu_pipeline()) return false;
     const int w = left_gray.cols;
@@ -420,7 +702,9 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
 
     static bool gpu_error_logged = false;  // GPU 路径错误只打一次，避免逐帧刷屏
     try {
-        // RHI 纹理（GL 后端实现）：左/右灰度 r8 上传，输出 r32f
+        // RHI 纹理（GL 后端实现）：左/右灰度 r8 上传；输出 3 张 r32f 视差图
+        //（正向/反向/最终）——R2.2 左右一致性检验需要正反两张视差图在 GPU 上
+        // 合成，中间结果不读回 CPU，避免一次 PCIe 往返
         const rhi::extents3d ext{static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
         auto left_tex = m_depth_dispatcher->create_texture(
             rhi::texture_type::texture_2d, rhi::texture_format::r8_unorm,
@@ -428,10 +712,16 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
         auto right_tex = left_tex ? m_depth_dispatcher->create_texture(
             rhi::texture_type::texture_2d, rhi::texture_format::r8_unorm,
             ext, 1, 1, rhi::texture_usage::storage) : nullptr;
-        auto disp_tex = (left_tex && right_tex) ? m_depth_dispatcher->create_texture(
+        auto fwd_disp_tex = (left_tex && right_tex) ? m_depth_dispatcher->create_texture(
             rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
             ext, 1, 1, rhi::texture_usage::storage) : nullptr;
-        if (!left_tex || !right_tex || !disp_tex) {
+        auto rwd_disp_tex = fwd_disp_tex ? m_depth_dispatcher->create_texture(
+            rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
+            ext, 1, 1, rhi::texture_usage::storage) : nullptr;
+        auto final_disp_tex = rwd_disp_tex ? m_combine_dispatcher->create_texture(
+            rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
+            ext, 1, 1, rhi::texture_usage::storage) : nullptr;
+        if (!left_tex || !right_tex || !fwd_disp_tex || !rwd_disp_tex || !final_disp_tex) {
             if (!gpu_error_logged) {
                 print(MES::_err, "<StereoCamera> 创建 RHI 纹理失败，回退 CPU SGBM");
                 gpu_error_logged = true;
@@ -441,12 +731,16 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
         left_tex->upload_data(left_gray.data);   // r8_unorm ← CV_8UC1 逐字节
         right_tex->upload_data(right_gray.data);
 
-        // dispatch 前必须创建并绑定描述符集：3 个 storage image（对应着色器 binding 0/1/2）
+        // 三段 dispatch 共用的描述符集布局：3 个 storage image（对应着色器 binding 0/1/2）；
+        // dispatch 前必须 create_and_bind_descriptor_set，且单算子路径每次 dispatch 后
+        // 描述符集缓存被清空，故每段都要重新创建并绑定
         const std::vector<rhi::descriptor_binding> bindings = {
             {0, rhi::descriptor_type::storage_image, 1, 0},
             {1, rhi::descriptor_type::storage_image, 1, 0},
             {2, rhi::descriptor_type::storage_image, 1, 0}
         };
+
+        // ---------- 第 1 段正向：左参考 SAD 块匹配 → fwd_disp ----------
         if (!m_depth_dispatcher->create_and_bind_descriptor_set(bindings)) {
             if (!gpu_error_logged) {
                 print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
@@ -456,16 +750,18 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
         }
         m_depth_dispatcher->bind_storage_image(0, &left_tex);
         m_depth_dispatcher->bind_storage_image(1, &right_tex);
-        m_depth_dispatcher->bind_storage_image(2, &disp_tex);
+        m_depth_dispatcher->bind_storage_image(2, &fwd_disp_tex);
 
         // push_constant_1_N（GLSL 侧按 int 解读，位模式经 uint32 上传）：
         // [0]=width [1]=height [2]=block_size [3]=min_disparity [4]=max_disparity
+        // [5]=uniqueness_ratio（唯一性检验阈值 %，0=关闭检验）
         m_depth_dispatcher->set_push_constants({
             static_cast<uint32_t>(w),
             static_cast<uint32_t>(h),
             static_cast<uint32_t>(p.block_size),
             static_cast<uint32_t>(p.min_disparity),
-            static_cast<uint32_t>(p.min_disparity + p.num_disparities)
+            static_cast<uint32_t>(p.min_disparity + p.num_disparities),
+            static_cast<uint32_t>(uniqueness_ratio)
         });
 
         auto result = m_depth_dispatcher->dispatch_global(static_cast<uint32_t>(w),
@@ -477,14 +773,109 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
             }
             return false;
         }
+        // image 写→读链必须逐段同步（项目铁律）：每段 dispatch 后立即插 barrier，
+        // 保证下一段读到的是本段输出而非过期数据（原单次 readback 前 barrier
+        // 拆分为每段一次）
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
-        // 计算着色器写 image unit，CPU 读回前须保证写结果可见
+        // ---------- 第 2 段反向：交换左右目（右参考）→ rwd_disp ----------
+        // 反向视差域推导：正向遍历 d ∈ [min, max)，max = min + num。左右一致性
+        // 检验要求反向视差 d' = -d（右参考），故反向搜索域取正向域的取负镜像：
+        //   [min_rev, max_rev) = [-(max-1), 1 - min)，覆盖 d' ∈ [-max+1, -min]。
+        // 域宽 max_rev - min_rev = num ≤ 96（上方已校验），与正向共用同一共享内存
+        // 上限约束。默认参数 min=0、num=96 时反向域 [-95, 1)。
+        // 共享内存边界手推（着色器视角 min_disparity=min_rev、max_disparity=max_rev，
+        // 结论对任意 num ≤ 96 成立）：访问线性索引
+        //   idx = (ly+8)*RIGHT_W + lx+8+max_rev - d + dy*RIGHT_W + dx，
+        //   其中 max_rev - d ∈ (0, num]（d 取遍 [min_rev, max_rev)）⇒
+        //   列向 lx+8+(max_rev-d)+dx ∈ [0+8+1-8, 15+8+num+7] = [1, 30+num] ⊆ [1, 126] < 128 ✓
+        //   行向 (ly+8+dy) ∈ [0, 30] < 32 ✓ ⇒ idx ∈ [1, 3840+126=3966] < RIGHT_SIZE=4096 ✓
+        // 默认参数数值复核：idx_min = 1024+9+0-1024-8 = 1，idx_max = 2944+24+95+896+7 = 3966；
+        // 正向段（max_disparity=96）窗口恰为其镜像，idx 同为 [1, 3966]。装载阶段
+        // 源坐标经 clamp（边缘复制），全局内存读恒安全
+        const int max_fwd = p.min_disparity + p.num_disparities;
+        const int min_rev = -(max_fwd - 1);
+        const int max_rev = 1 - p.min_disparity;
+        if (!m_depth_dispatcher->create_and_bind_descriptor_set(bindings)) {
+            if (!gpu_error_logged) {
+                print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
+                gpu_error_logged = true;
+            }
+            return false;
+        }
+        m_depth_dispatcher->bind_storage_image(0, &right_tex);   // 交换左右目：右图作参考
+        m_depth_dispatcher->bind_storage_image(1, &left_tex);
+        m_depth_dispatcher->bind_storage_image(2, &rwd_disp_tex);
+        m_depth_dispatcher->set_push_constants({
+            static_cast<uint32_t>(w),
+            static_cast<uint32_t>(h),
+            static_cast<uint32_t>(p.block_size),
+            static_cast<uint32_t>(min_rev),  // 负数按补码位模式上传，着色器按 int 解读（与 min_disparity 同约定）
+            static_cast<uint32_t>(max_rev),
+            static_cast<uint32_t>(uniqueness_ratio)
+        });
+        result = m_depth_dispatcher->dispatch_global(static_cast<uint32_t>(w),
+                                                     static_cast<uint32_t>(h));
+        if (!result.success) {
+            if (!gpu_error_logged) {
+                print(MES::_err, "<StereoCamera> 反向匹配 dispatch 失败: {}，回退 CPU SGBM", result.error_message);
+                gpu_error_logged = true;
+            }
+            return false;
+        }
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
+        // ---------- 第 3 段 combine：左右一致性检验 → final_disp ----------
+        // 用独立 combine dispatcher（一个 dispatcher 只绑定一个着色器）；push 仅需
+        // width/height，一致性容差等策略常量固化在着色器内（不新增公有参数）
+        if (!m_combine_dispatcher->create_and_bind_descriptor_set(bindings)) {
+            if (!gpu_error_logged) {
+                print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
+                gpu_error_logged = true;
+            }
+            return false;
+        }
+        m_combine_dispatcher->bind_storage_image(0, &fwd_disp_tex);
+        m_combine_dispatcher->bind_storage_image(1, &rwd_disp_tex);
+        m_combine_dispatcher->bind_storage_image(2, &final_disp_tex);
+        m_combine_dispatcher->set_push_constants({
+            static_cast<uint32_t>(w),
+            static_cast<uint32_t>(h)
+        });
+        result = m_combine_dispatcher->dispatch_global(static_cast<uint32_t>(w),
+                                                       static_cast<uint32_t>(h));
+        if (!result.success) {
+            if (!gpu_error_logged) {
+                print(MES::_err, "<StereoCamera> 一致性检验 dispatch 失败: {}，回退 CPU SGBM", result.error_message);
+                gpu_error_logged = true;
+            }
+            return false;
+        }
         glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
 
         disparity.create(h, w, CV_32FC1);
-        if (!disp_tex->readback_pixels(disparity.data, rhi::texture_format::r32_float,
-                                       0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) {
+        if (!final_disp_tex->readback_pixels(disparity.data, rhi::texture_format::r32_float,
+                                             0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) {
             return false;
+        }
+
+        // 散斑过滤：把面积 <= speckle_window_size 的小连通区域填为无效哨兵值
+        // -1000.0（与着色器 k_disp_invalid 同值，远离合法视差范围）
+        // 注意：OpenCV 4.12 的 filterSpeckles 仅接受 CV_8UC1/CV_16SC1（不接受 CV_32F，
+        // 直接传入会触发 CV_Assert 抛异常），故先 ×16 量化到 CV_16S 过滤再转回
+        // CV_32F（亚像素精度保留 1/16，哨兵 -1000.0 ×16 = -16000 往返无损）。
+        // maxDiff 与 SGBM 内部一致乘 DISP_SCALE=16（定点单位）；门槛只判
+        // window > 0（SGBM 内部亦然）：range <= 0 时按 maxDiff = 0 执行过滤
+        // （仅严格等值像素连通），而非跳过过滤
+        if (p.speckle_window_size > 0) {
+            constexpr double k_speckle_invalid_val = -1000.0;  // 与着色器哨兵同值（浮点域）
+            cv::Mat disp16;
+            disparity.convertTo(disp16, CV_16S, 16.0);
+            cv::filterSpeckles(disp16,
+                               k_speckle_invalid_val * static_cast<double>(cv::StereoMatcher::DISP_SCALE),  // 量化域 -16000
+                               p.speckle_window_size,
+                               static_cast<double>(p.speckle_range) * static_cast<double>(cv::StereoMatcher::DISP_SCALE));
+            disp16.convertTo(disparity, CV_32F, 1.0 / 16.0);
         }
         return true;
     } catch (const std::exception& e) {
@@ -508,55 +899,105 @@ bool StereoCamera::ensure_gpu_pipeline() {
         return false;
     }
 
-    // 优先 opengl 后端：context → device → compute dispatcher → 立体匹配管线
-    // （本函数仅在深度线程内被调用，context 在该线程创建并 makeContextCurrent）
-    m_gpu_context = rhi::create_context(rhi::backend_type::opengl);
-    if (!m_gpu_context) {
-        print(MES::_war, "<StereoCamera> 创建 OpenGL 上下文失败，深度计算使用 CPU SGBM");
-        m_gpu_failed = true;
-        return false;
-    }
-    if (!m_gpu_context->initialize()) {
-        print(MES::_war, "<StereoCamera> OpenGL 上下文初始化失败，深度计算使用 CPU SGBM");
-        m_gpu_context.reset();
-        m_gpu_failed = true;
-        return false;
-    }
-    m_gpu_device = m_gpu_context->get_device();
-    if (!m_gpu_device) {
-        print(MES::_war, "<StereoCamera> 获取 OpenGL 设备失败，深度计算使用 CPU SGBM");
-        m_gpu_context.reset();
-        m_gpu_failed = true;
-        return false;
-    }
+    // R2 真机崩溃修复：五步创建链中 rhi 内部会抛异常——gl_shader 构造函数在着色器
+    // 编译/链接失败时 throw rhi_error（gl_shader.h，rhi_error 继承 std::runtime_error），
+    // 而 set_shader / 本函数 / 深度线程入口此前均无捕获，异常从 std::thread 入口逃逸
+    // 即 std::terminate 崩进程（真机二轮崩溃窗口"上下文初始化成功之后、管线就绪之前"
+    // 与此完全吻合）。现整体捕获转成"置失败标记 + 回退 CPU"，并维护步号 + 每步 inf
+    // 进度日志：下次真机异常可按步号与异常文本精确定位崩溃步。
+    // 统一清理：各步失败与异常路径都走 shutdown_gpu_pipeline（对各成员空指针安全）。
+    const auto gpu_start = std::chrono::steady_clock::now();
+    const char* step = "创建/初始化 OpenGL 上下文";  // 当前步描述（异常日志定位崩溃步用）
+    try {
+        // 优先 opengl 后端：context → device → compute dispatcher → 立体匹配管线
+        // （本函数仅在深度线程内被调用，context 在该线程创建并 makeContextCurrent）
+        m_gpu_context = rhi::create_context(rhi::backend_type::opengl);
+        if (!m_gpu_context) {
+            print(MES::_war, "<StereoCamera> 创建 OpenGL 上下文失败，深度计算使用 CPU SGBM");
+            m_gpu_failed = true;
+            return false;
+        }
+        if (!m_gpu_context->initialize()) {
+            print(MES::_war, "<StereoCamera> OpenGL 上下文初始化失败，深度计算使用 CPU SGBM");
+            shutdown_gpu_pipeline();
+            m_gpu_failed = true;
+            return false;
+        }
+        print(MES::_inf, "<StereoCamera> [GPU] 步1/5 上下文初始化成功 {} ms", elapsed_ms(gpu_start));
 
-    m_depth_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
-    if (!m_depth_dispatcher->initialize(m_gpu_device)) {
-        print(MES::_war, "<StereoCamera> 初始化计算调度器失败，深度计算使用 CPU SGBM");
-        m_depth_dispatcher.reset();
-        m_gpu_device.reset();
-        m_gpu_context.reset();
+        step = "获取 OpenGL 设备";
+        m_gpu_device = m_gpu_context->get_device();
+        if (!m_gpu_device) {
+            print(MES::_war, "<StereoCamera> 获取 OpenGL 设备失败，深度计算使用 CPU SGBM");
+            shutdown_gpu_pipeline();
+            m_gpu_failed = true;
+            return false;
+        }
+        print(MES::_inf, "<StereoCamera> [GPU] 步2/5 获取设备成功 {} ms", elapsed_ms(gpu_start));
+
+        step = "初始化主计算调度器";
+        m_depth_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
+        if (!m_depth_dispatcher->initialize(m_gpu_device)) {
+            print(MES::_war, "<StereoCamera> 初始化计算调度器失败，深度计算使用 CPU SGBM");
+            shutdown_gpu_pipeline();
+            m_gpu_failed = true;
+            return false;
+        }
+        print(MES::_inf, "<StereoCamera> [GPU] 步3/5 主调度器初始化成功 {} ms", elapsed_ms(gpu_start));
+
+        step = "编译主着色器（stereo_depth）";
+        rhi::compute_shader_config config;
+        config.shader_source = CV::gpu::shaders::k_stereo_depth_glsl;
+        config.local_size_x = 16;
+        config.local_size_y = 16;
+        config.name = "stereo_depth";
+        if (!m_depth_dispatcher->set_shader(config)) {
+            print(MES::_war, "<StereoCamera> 编译立体匹配着色器失败，深度计算使用 CPU SGBM");
+            shutdown_gpu_pipeline();
+            m_gpu_failed = true;
+            return false;
+        }
+        print(MES::_inf, "<StereoCamera> [GPU] 步4/5 主着色器编译成功 {} ms", elapsed_ms(gpu_start));
+
+        // combine 调度器（R2.2 左右一致性检验 pass）：一个 dispatcher 只绑定一个着色器，
+        // 正/反匹配与一致性合成需要两个着色器，故在同一 device 上建第二个 dispatcher。
+        // （排查结论：compute_shader_dispatcher 为纯实例状态，initialize/set_shader 无
+        // 静态/单例冲突，同 device 双实例安全，无需改单 dispatcher 交替方案。）
+        step = "初始化 combine 调度器";
+        m_combine_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
+        if (!m_combine_dispatcher->initialize(m_gpu_device)) {
+            print(MES::_war, "<StereoCamera> 初始化一致性检验调度器失败，深度计算使用 CPU SGBM");
+            shutdown_gpu_pipeline();
+            m_gpu_failed = true;
+            return false;
+        }
+
+        step = "编译 combine 着色器（stereo_depth_combine）";
+        rhi::compute_shader_config combine_config;
+        combine_config.shader_source = CV::gpu::shaders::k_stereo_combine_glsl;
+        combine_config.local_size_x = 16;
+        combine_config.local_size_y = 16;
+        combine_config.name = "stereo_depth_combine";
+        if (!m_combine_dispatcher->set_shader(combine_config)) {
+            print(MES::_war, "<StereoCamera> 编译一致性检验着色器失败，深度计算使用 CPU SGBM");
+            shutdown_gpu_pipeline();
+            m_gpu_failed = true;
+            return false;
+        }
+        print(MES::_inf, "<StereoCamera> [GPU] 步5/5 combine 调度器+着色器就绪 {} ms", elapsed_ms(gpu_start));
+
+        m_gpu_ready = true;
+        print(MES::_inf, "<StereoCamera> RHI OpenGL 深度计算管线就绪");
+        return true;
+    } catch (const std::exception& e) {
+        // rhi 内部异常（gl_shader 编译/链接失败等）转确定性降级：清理 + 置失败标记，
+        // 不再让异常逃出深度线程（此前会 std::terminate 崩进程）
+        print(MES::_err, "<StereoCamera> GPU 管线创建异常（步: {}）: {}，深度计算回退 CPU SGBM",
+              step, e.what());
+        shutdown_gpu_pipeline();
         m_gpu_failed = true;
         return false;
     }
-
-    rhi::compute_shader_config config;
-    config.shader_source = CV::gpu::shaders::k_stereo_depth_glsl;
-    config.local_size_x = 16;
-    config.local_size_y = 16;
-    config.name = "stereo_depth";
-    if (!m_depth_dispatcher->set_shader(config)) {
-        print(MES::_war, "<StereoCamera> 编译立体匹配着色器失败，深度计算使用 CPU SGBM");
-        m_depth_dispatcher.reset();
-        m_gpu_device.reset();
-        m_gpu_context.reset();
-        m_gpu_failed = true;
-        return false;
-    }
-
-    m_gpu_ready = true;
-    print(MES::_inf, "<StereoCamera> RHI OpenGL 深度计算管线就绪");
-    return true;
 }
 
 // ==================== 停止与资源释放 ====================
@@ -577,6 +1018,7 @@ void StereoCamera::shutdown_depth_compute() {
 void StereoCamera::shutdown_gpu_pipeline() {
     m_gpu_ready = false;
     m_depth_dispatcher.reset();
+    m_combine_dispatcher.reset();  // R2.2 一致性检验调度器随主调度器一并释放
     m_gpu_device.reset();
     m_gpu_context.reset();  // 上下文析构时自行释放 GL 资源（深度线程退出前已解除当前绑定）
 }

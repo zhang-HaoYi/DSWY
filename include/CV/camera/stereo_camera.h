@@ -201,6 +201,7 @@ private:
     std::unique_ptr<rhi::context> m_gpu_context;
     std::shared_ptr<rhi::device> m_gpu_device;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_depth_dispatcher;
+    std::unique_ptr<rhi::compute_shader_dispatcher> m_combine_dispatcher;  ///< combine 调度器（R2.2 左右一致性检验 pass；一个 dispatcher 只绑一个着色器，同一 device 的第二实例）
 };
 
 } // namespace CV

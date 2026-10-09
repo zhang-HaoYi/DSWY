@@ -52,9 +52,15 @@ namespace opengl {
             if (link_status == GL_FALSE) {
                 GLint log_length;
                 glGetProgramiv(m_program_id, GL_INFO_LOG_LENGTH, &log_length);
-                std::vector<char> log(log_length);
-                glGetProgramInfoLog(m_program_id, log_length, nullptr, log.data());
-                
+                // log_length 可为 0（部分驱动链接失败时不写日志）：此时 log.data()
+                // 为 nullptr，std::string(nullptr) 是 UB，必须判空兜底
+                std::string log_str;
+                if (log_length > 0) {
+                    std::vector<char> log(log_length);
+                    glGetProgramInfoLog(m_program_id, log_length, nullptr, log.data());
+                    log_str.assign(log.data());
+                }
+
                 // 清理着色器
                 for (GLuint shader_id : shader_ids) {
                     glDetachShader(m_program_id, shader_id);
@@ -63,7 +69,7 @@ namespace opengl {
                 glDeleteProgram(m_program_id);
                 m_program_id = 0;
 
-                throw rhi_error("着色器程序链接失败: " + std::string(log.data()));
+                throw rhi_error("着色器程序链接失败: " + log_str);
             }
 
             // 清理着色器对象（已链接到程序中）
@@ -353,8 +359,15 @@ namespace opengl {
             if (compile_status == GL_FALSE) {
                 GLint log_length;
                 glGetShaderiv(shader_id, GL_INFO_LOG_LENGTH, &log_length);
-                std::vector<char> log(log_length);
-                glGetShaderInfoLog(shader_id, log_length, nullptr, log.data());
+                // log_length 可为 0（部分驱动编译失败时不写日志）：此时 log.data()
+                // 为 nullptr，std::string(nullptr) 是 UB（进程崩溃而非抛异常），
+                // 必须判空兜底
+                std::string log_str;
+                if (log_length > 0) {
+                    std::vector<char> log(log_length);
+                    glGetShaderInfoLog(shader_id, log_length, nullptr, log.data());
+                    log_str.assign(log.data());
+                }
 
                 std::string stage_name;
                 switch (stage) {
@@ -366,7 +379,7 @@ namespace opengl {
                 }
 
                 glDeleteShader(shader_id);
-                throw rhi_error(stage_name + "着色器编译失败: " + std::string(log.data()));
+                throw rhi_error(stage_name + "着色器编译失败: " + log_str);
             }
 
             print(MES::_log, "<OpenGL_Shader> 着色器编译成功: 类型=" + 
