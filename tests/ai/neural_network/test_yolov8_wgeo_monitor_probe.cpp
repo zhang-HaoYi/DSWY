@@ -21,18 +21,33 @@
 //   降权：两桶接近（同量级无明显差）。
 //   死锚佐证字段：wgeo<0.25=low/n（w_geo<0.25 = 回拉梯度不足满值四分之一，
 //   视作死正样本），按桶输出死锚占比均值。
+//   min_pos_iou 三臂对照判据树（0/0.1/0.2 三臂，验收看分配器行为不看任务指标；
+//   三要素 = pos/GT、waste、兜底率，[TOPK-VERDICT] 输出统计+指引不下结论）：
+//   ①小桶 pos/GT 显著降 + waste 显著降 + 兜底率<50% → 有效可长跑；
+//   ②pos/GT 降 + waste 降 + 兜底率>80% → 13换1不够；
+//   ③pos/GT 没降 → 查注入。
 //
 // ── 机制 ──
 //   生产侧：cqglw_taa_assigner 的 MONITOR 行新增 num_gt（分桶用）、
 //   wgeo<0.25={}/{}（死锚计数/聚合正样本数）、gt_diag（该样本全部 GT 对角线
 //   min/med/max px）与 gts/gtm/gtl（小<50/中50-150/大>150 三 GT 尺寸桶的
-//   {GT数, 正样本总数, 废框数(iou<0.2), t和}——topk 假说分桶字段），
+//   {GT数, 正样本总数, 废框数(iou<0.2), t和}——topk 假说分桶字段）与
+//   fbk={}/{}/{}（三桶贪心兜底补入 GT 数，本窗口——兜底率=Σfbk/Σgt数，
+//   三臂判据树第三要素，识别「min_pos_iou 过滤后小 GT 全靠兜底补入」），
 //   全部纯诊断不碰数值路径。
 //   本探针：tc.assigner_params["monitor_interval"]=5 注入（白名单既有键，
-//   不动 yolov8_presets.h）。控制台捕获双保险（照 test_yolov8_t_monitor_probe
+//   不动 yolov8_presets.h）。min_pos_iou 三臂分臂：环境变量
+//   WGEO_PROBE_MIN_POS_IOU（[0,1] 浮点；未设置=不注入走缺省 0=旧行为；
+//   解析失败/越域响亮 _war 按未设置处理——臂由父侧控制，不红不断言）生效时
+//   注入 tc.assigner_params["min_pos_iou"]（白名单既有键，configure read_float
+//   首跳 double 同型）。三臂（0/0.1/0.2）由父侧三次独立进程调用完成——不加
+//   epochs 参数化、不做多臂单进程循环，臂隔离天然靠独立进程；产物文件名与
+//   RUN_BEGIN 标记均带臂标签（tag=值串非 [0-9A-Za-z_-] 字符→'_'，如 0.1→"0_1"，
+//   未设置="def"），三臂产物互不覆盖、回退日志双门的唯一标记天然分臂。
+//   控制台捕获双保险（照 test_yolov8_t_monitor_probe
 //   产物名先例，进程内完成）：
 //     ① MES::set_log_enable(true) + MES::set_output_callback 把每条控制台行
-//        追加写入 build/_wgeo_monitor_console.txt（MONITOR 是 _log 级——
+//        追加写入 build/_wgeo_monitor_console_arm<tag>.txt（MONITOR 是 _log 级——
 //        print.cpp make_print_string 在 log_enable=false 时把 _log 控制台串
 //        置空，必须开启才上控制台）；
 //     ② _log 恒落盘：若捕获文件解析 MONITOR 行数为 0，回退扫日志目录
@@ -63,8 +78,9 @@
 //   其余桶（2-4、≥5）为空只打告警不判失败（apple 训练集密集图采样可能不足）。
 //   行级不变式（GT 尺寸新字段与生产同二进制必有，违反=bad，不入 rows）：
 //   Σ三尺寸桶 GT 数==num_gt、Σ三尺寸桶 pos==n（既有 dead 正则的分母=mon_n）、
-//   每桶 gt_waste≤gt_pos；GT 尺度小/大桶至少一桶 pos>0，否则只打告警不判失败
-//   （apple 覆盖不足时诚实告警）。
+//   每桶 gt_waste≤gt_pos、每桶 fb≤gt_n（兜底率分子不超分母——每 GT 每次
+//   assign 至多兜底 1 次，须在 n/gt_n 就位后判）；GT 尺度小/大桶至少一桶 pos>0，
+//   否则只打告警不判失败（apple 覆盖不足时诚实告警）。
 //
 // ── 已知风险（仅记录，不改框架）──
 //   MES::set_output_callback 置换未持锁为 message 框架既有缺陷（同
@@ -94,6 +110,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -124,9 +141,64 @@ std::string dataset_root() {
 std::string coco_path() { return dataset_root() + "/annotations/instances.json"; }
 std::string images_dir() { return dataset_root() + "/images"; }
 
-// 捕获产物（先例同款命名风格：build/_xxx_console.txt；进程内写入，外部亦可读）
+// ── min_pos_iou 三臂对照分臂（WGEO_PROBE_MIN_POS_IOU）──
+//   三臂（0/0.1/0.2）由父侧对本探针做三次独立进程调用完成——不加 epochs 参数化、
+//   不做多臂单进程循环，臂隔离天然靠独立进程。env 未设置 = 臂未生效：不注入
+//   min_pos_iou（分配器走缺省 0=关闭），与旧行为逐位兼容。
+//   分臂目的：产物文件名与 RUN_BEGIN 标记都带臂标签，三臂产物互不覆盖、
+//   回退日志双门的唯一标记天然分臂——跨臂串数据不可能。
+struct ArmConfig {
+    bool active = false;     // env 解析成功且值域 [0,1] → 臂生效（注入 min_pos_iou）
+    double value = 0.0;      // 生效值（active 时有意义）
+    std::string value_str;   // 展示用值串（marker/生效配置行用；未设置显示 none）
+    std::string tag = "def"; // 产物/marker 分臂标签：未设置="def"；值串非
+                             // [0-9A-Za-z_-] 字符→'_'（0.1→"0_1"）
+};
+ArmConfig g_arm;   // 全局缓存：set_up 先解析（open capture 前必须就位），测试体只读
+
+// 解析臂 env：严格全串消费 + finite + 值域 [0,1]；解析失败/越域响亮 _war 并按
+// 未设置处理（臂环境由父侧控制，不红不断言）；未设置（nullptr）静默按未设置。
+void parse_arm_env() {
+    const char* envv = std::getenv("WGEO_PROBE_MIN_POS_IOU");
+    if (!envv) return;   // 未设置 = 旧行为（不注入 min_pos_iou，缺省 0=关闭）
+    const std::string raw(envv);
+    // 首尾空白裁剪（展示/标签/解析共用，防 "0.1 " 使标签带空格非法文件名）
+    size_t b = 0, e = raw.size();
+    while (b < e && (raw[b] == ' ' || raw[b] == '\t' || raw[b] == '\r' || raw[b] == '\n')) ++b;
+    while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t' || raw[e - 1] == '\r' ||
+                     raw[e - 1] == '\n')) --e;
+    const std::string trimmed = raw.substr(b, e - b);
+    // 严格解析：全串消费（尾随垃圾=解析失败）+ finite + [0,1]
+    char* end = nullptr;
+    const double v = trimmed.empty() ? 0.0 : std::strtod(trimmed.c_str(), &end);
+    const bool ok = !trimmed.empty() && end && *end == '\0' &&
+                    std::isfinite(v) && v >= 0.0 && v <= 1.0;
+    if (!ok) {
+        print(MES::_war,
+              "[wgeo-probe] WGEO_PROBE_MIN_POS_IOU 解析失败/越域: \"{}\""
+              "（要求 [0,1] 浮点、全串消费）——按未设置处理（不注入 min_pos_iou）",
+              raw);
+        return;
+    }
+    g_arm.active = true;
+    g_arm.value = v;
+    g_arm.value_str = trimmed;
+    // 臂标签：文件名安全——'.'→'_'（0.1→"0_1"），其余非 [0-9A-Za-z_-] 同置 '_'
+    g_arm.tag.clear();
+    for (char c : trimmed) {
+        const bool keep = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
+        g_arm.tag.push_back(keep ? c : '_');
+    }
+    if (g_arm.tag.empty()) g_arm.tag = "def";   // 防空标签（trim 后非空，理论不可达）
+}
+
+// 捕获产物（先例同款命名风格：build/_xxx_console.txt；进程内写入，外部亦可读）——
+// 分臂：恒带 _arm<tag> 后缀（未设置也带 _armdef，统一规则避免历史固定名文件
+// 与新臂产物混入同一文件造成跨臂串数据）
 std::string capture_path() {
-    return std::string(SOURCE_DIR) + "/build/_wgeo_monitor_console.txt";
+    return std::string(SOURCE_DIR) + "/build/_wgeo_monitor_console_arm" +
+           g_arm.tag + ".txt";
 }
 
 // ── 控制台捕获（进程内双保险①：output_callback 逐行落捕获文件 + 内存缓冲）──
@@ -157,7 +229,8 @@ std::string g_gpu_backend_name;
 //   行样例（截字段段）：
 //     [CQGLW-TAA] MONITOR: 第N次 assign, phase=A, num_pos=13, iou均=..., ...,
 //     废框数(iou<0.2)=3, num_gt=5, wgeo<0.25=7/13, gt_diag=48.2/120.0/455.3,
-//     gts=2/1/1/0.123456, gtm=2/8/4/1.234567, gtl=1/4/0/0.500000, 锚点前5=[...]
+//     gts=2/1/1/0.123456, gtm=2/8/4/1.234567, gtl=1/4/0/0.500000, fbk=1/0/0,
+//     锚点前5=[...]
 struct MonRow {
     int num_gt = 0;
     float wgeo_mean = 0.0f;   // 该次 assign 窗口的 w_geo 均值
@@ -168,6 +241,7 @@ struct MonRow {
     int gt_pos[3] = {0, 0, 0};      // 各桶正样本总数
     int gt_waste[3] = {0, 0, 0};    // 各桶废框数（iou<0.2）
     double gt_tsum[3] = {0.0, 0.0, 0.0};   // 各桶 t 和
+    int fb[3] = {0, 0, 0};   // 各桶兜底补入 GT 数（fbk；兜底率=Σfb/Σgt_n 判据要素）
     float d_min = 0.0f, d_med = 0.0f, d_max = 0.0f;   // GT 对角线 min/med/max px
 };
 
@@ -189,20 +263,23 @@ ParseResult parse_monitor_text(const std::string& text) {
     static const std::regex re_bs(R"(gts=(\d+)/(\d+)/(\d+)/([-+0-9.eE]+))");
     static const std::regex re_bm(R"(gtm=(\d+)/(\d+)/(\d+)/([-+0-9.eE]+))");
     static const std::regex re_bl(R"(gtl=(\d+)/(\d+)/(\d+)/([-+0-9.eE]+))");
+    // 兜底补入三桶（fbk；与生产打印串逐字对齐，与 gts=/gtm=/gtl= 无前缀冲突）
+    static const std::regex re_fb(R"(fbk=(\d+)/(\d+)/(\d+))");
     std::istringstream ss(text);
     std::string line;
     while (std::getline(ss, line)) {
         if (line.find("[CQGLW-TAA] MONITOR") == std::string::npos) continue;
         ++pr.mon_lines;
         std::smatch m_gt, m_wg, m_dead;
-        std::smatch m_diag, m_bs, m_bm, m_bl;
+        std::smatch m_diag, m_bs, m_bm, m_bl, m_fb;
         if (!std::regex_search(line, m_gt, re_num_gt) ||
             !std::regex_search(line, m_wg, re_wgeo) ||
             !std::regex_search(line, m_dead, re_dead) ||
             !std::regex_search(line, m_diag, re_gt_diag) ||
             !std::regex_search(line, m_bs, re_bs) ||
             !std::regex_search(line, m_bm, re_bm) ||
-            !std::regex_search(line, m_bl, re_bl)) {
+            !std::regex_search(line, m_bl, re_bl) ||
+            !std::regex_search(line, m_fb, re_fb)) {
             // 新字段与生产同二进制必有；回退扫描受 RUN_BEGIN 门只取本运行行，
             // 无旧行兼容问题——任一正则缺失即格式错误
             ++pr.bad;
@@ -223,17 +300,23 @@ ParseResult parse_monitor_text(const std::string& text) {
             r.gt_waste[k] = std::stoi((*bms[k])[3].str());
             r.gt_tsum[k] = std::stod((*bms[k])[4].str());
         }
+        // 兜底补入三桶（桶序与 gts/gtm/gtl 一致：0=小 1=中 2=大）
+        r.fb[0] = std::stoi(m_fb[1].str());
+        r.fb[1] = std::stoi(m_fb[2].str());
+        r.fb[2] = std::stoi(m_fb[3].str());
         if (r.num_gt <= 0) {   // 空 GT 不产 MONITOR，出现即格式异常
             ++pr.bad;
             continue;
         }
         // 行级不变式（生产与本探针同二进制必有；违反=格式/语义异常，不入 rows）：
         // Σ三尺寸桶 GT==num_gt、Σ桶 pos==n（dead 正则分母=mon_n，n 此时已就位）、
-        // 每桶废框≤该桶正样本
+        // 每桶废框≤该桶正样本、每桶兜底补入≤该桶 GT 数（兜底率分子≤分母——
+        // 每 GT 每次 assign 至多兜底 1 次；在 n/gt_n 就位后判）
         if (r.gt_n[0] + r.gt_n[1] + r.gt_n[2] != r.num_gt ||
             r.gt_pos[0] + r.gt_pos[1] + r.gt_pos[2] != r.n ||
             r.gt_waste[0] > r.gt_pos[0] || r.gt_waste[1] > r.gt_pos[1] ||
-            r.gt_waste[2] > r.gt_pos[2]) {
+            r.gt_waste[2] > r.gt_pos[2] ||
+            r.fb[0] > r.gt_n[0] || r.fb[1] > r.gt_n[1] || r.fb[2] > r.gt_n[2]) {
             ++pr.bad;
             continue;
         }
@@ -328,6 +411,9 @@ void accumulate(BucketSet& bs, const std::vector<MonRow>& rows) {
 class wgeo_monitor_fixture : public debug::test::test_fixture {
 protected:
     void set_up() override {
+        // 臂标签必须先于 capture_path() 首次使用（open capture 与测试体读取
+        // 依赖同一 g_arm.tag——全局缓存在此一次解析，之后只读）
+        parse_arm_env();
         auto& pool = thread::get_pool();
         if (!pool.is_initialized()) pool.init();
         ensure_built_in_registered();
@@ -450,21 +536,28 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
     tc.model_name = "wgeo_monitor_probe";   // 防 ModelManager 路径互写
     tc.assigner = "cqglw_taa";
     tc.assigner_params["monitor_interval"] = kMonitorInterval;
+    // 三臂注入：env 生效时注入 min_pos_iou（白名单既有键；configure read_float
+    // 首跳 any_cast<double> 同型直通）；未设置不注入 = 臂缺省 = 旧行为逐位兼容
+    if (g_arm.active) tc.assigner_params["min_pos_iou"] = g_arm.value;
 
     print(MES::_inf,
           "[wgeo-probe] 生效配置：epochs={} batch={} device=RHI lr={} opt={} "
           "sched={} warmup={} val_interval={} seed={} model_name={} assigner={} "
-          "monitor_interval={}",
+          "monitor_interval={} min_pos_iou={}",
           tc.epochs, tc.batch_size, tc.learning_rate, tc.optimizer,
           tc.lr_scheduler_type, tc.warmup_epochs, tc.val_interval, tc.seed,
           tc.model_name, *tc.assigner,
-          std::any_cast<int>(tc.assigner_params["monitor_interval"]));
+          std::any_cast<int>(tc.assigner_params["monitor_interval"]),
+          g_arm.active ? g_arm.value_str : std::string("none"));
 
     // ── 3) 训练 run（先布本运行唯一 RUN_BEGIN 标记：_log 级与 MONITOR 同通道
-    //    同文件落盘，供日志目录回退的行级切口只取本运行数据）──
+    //    同文件落盘，供日志目录回退的行级切口只取本运行数据；[min_pos_iou=...]
+    //    段使标记按臂唯一——回退双门的行级切口天然分臂，跨臂串数据不可能）──
     g_run_marker = "[wgeo-probe] RUN_BEGIN " +
                    std::to_string(std::chrono::system_clock::now()
-                                      .time_since_epoch().count());
+                                      .time_since_epoch().count()) +
+                   " [min_pos_iou=" +
+                   (g_arm.active ? g_arm.value_str : std::string("none")) + "]";
     print(MES::_log, "{}", g_run_marker);
     print(MES::_inf, "[wgeo-probe] ==================== 训练开始 ====================");
     auto r = trainer.run(ds, tc);
@@ -555,7 +648,7 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
 
     // ── 5b) GT 尺度三桶聚合（topk=13 假说轴；跨行累加 per-GT 桶字段）──
     //    0=小<50px diag、1=中50-150、2=大>150（与生产 gts/gtm/gtl 同口径）
-    struct ScaleBucket { long long gt_inst = 0, pos = 0, waste = 0; double tsum = 0.0; };
+    struct ScaleBucket { long long gt_inst = 0, pos = 0, waste = 0, fb = 0; double tsum = 0.0; };
     ScaleBucket sb[3];
     for (const auto& r : pr.rows) {
         for (int k = 0; k < 3; ++k) {
@@ -563,6 +656,7 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
             sb[k].pos += r.gt_pos[k];
             sb[k].waste += r.gt_waste[k];
             sb[k].tsum += r.gt_tsum[k];
+            sb[k].fb += r.fb[k];   // 兜底补入（fbk）按桶累加
         }
     }
     const char* scale_names[3] = {"小(<50px)", "中(50-150px)", "大(>150px)"};
@@ -574,10 +668,14 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
         const double t_avg = s.pos > 0 ? s.tsum / static_cast<double>(s.pos) : 0.0;
         const double pos_per_gt = s.gt_inst > 0
             ? static_cast<double>(s.pos) / static_cast<double>(s.gt_inst) : 0.0;
+        // 兜底率=兜底补入数/GT 实例数（gt_inst==0 按 0 计）——判据树第三要素
+        const double fb_rate = s.gt_inst > 0
+            ? static_cast<double>(s.fb) / static_cast<double>(s.gt_inst) : 0.0;
         print(MES::_inf,
               "[wgeo-probe] GT尺度桶 {}：gt实例={} pos={} waste占比={:.4f} "
-              "t均={:.4f} pos每GT={:.4f}",
-              scale_names[k], s.gt_inst, s.pos, waste_rate, t_avg, pos_per_gt);
+              "t均={:.4f} pos每GT={:.4f} 兜底率={:.4f}",
+              scale_names[k], s.gt_inst, s.pos, waste_rate, t_avg, pos_per_gt,
+              fb_rate);
         if (s.pos == 0 || s.gt_inst == 0) {
             print(MES::_war,
                   "[wgeo-probe] GT尺度桶 {}：分母为 0（pos==0 或 gt实例==0），"
@@ -609,23 +707,31 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
           pr.mon_lines, pr.bad, bucket_str(0), bucket_str(1), bucket_str(2));
 
     // ── topk=13 固定值假说定案行（同风格：只输出统计+判读指引，不下结论）──
-    double sv_waste_rate[3], sv_t_avg[3];   // 三尺度桶 waste 率 / t 均（分母 0 按 0 计）
+    //   三桶兜底率随行输出（三臂判据树第三要素）；尾部判读改为三要素三分支指引
+    //   （pos/GT、waste、兜底率——验收看分配器行为，数据侧结论由人读）
+    double sv_waste_rate[3], sv_t_avg[3], sv_fb_rate[3];   // 三尺度桶 waste 率 / t 均 / 兜底率（分母 0 按 0 计）
     for (int k = 0; k < 3; ++k) {
         sv_waste_rate[k] = sb[k].pos > 0
             ? static_cast<double>(sb[k].waste) / static_cast<double>(sb[k].pos) : 0.0;
         sv_t_avg[k] = sb[k].pos > 0
             ? sb[k].tsum / static_cast<double>(sb[k].pos) : 0.0;
+        sv_fb_rate[k] = sb[k].gt_inst > 0
+            ? static_cast<double>(sb[k].fb) / static_cast<double>(sb[k].gt_inst) : 0.0;
     }
     print(MES::_inf,
           "[TOPK-VERDICT] rows={} bad={} | 小: gt={} pos={} waste率={:.4f} t均={:.4f} | "
           "中: gt={} pos={} waste率={:.4f} t均={:.4f} | 大: gt={} pos={} waste率={:.4f} t均={:.4f} | "
-          "判读：小 GT 桶 waste率显著高于大 GT 桶 → 坐实 topk=13 固定值过度分配"
-          "（修复方向 B min_pos_iou 优先）；接近 → 降权"
+          "兜底率: 小={:.4f} 中={:.4f} 大={:.4f} | "
+          "判读（三臂 min_pos_iou 对照，要素=pos/GT、waste、兜底率，只输出统计不下结论）："
+          "①小桶 pos/GT 显著降+waste 显著降+兜底率<50% → 有效可长跑；"
+          "②pos/GT 降+waste 降+兜底率>80% → 13换1不够；"
+          "③pos/GT 没降 → 查注入"
           "（数据侧结论由人读，本探针只输出统计）",
           pr.mon_lines, pr.bad,
           sb[0].gt_inst, sb[0].pos, sv_waste_rate[0], sv_t_avg[0],
           sb[1].gt_inst, sb[1].pos, sv_waste_rate[1], sv_t_avg[1],
-          sb[2].gt_inst, sb[2].pos, sv_waste_rate[2], sv_t_avg[2]);
+          sb[2].gt_inst, sb[2].pos, sv_waste_rate[2], sv_t_avg[2],
+          sv_fb_rate[0], sv_fb_rate[1], sv_fb_rate[2]);
     print(MES::_inf, "[wgeo-probe] ==================== 探针结束 ====================");
 }
 

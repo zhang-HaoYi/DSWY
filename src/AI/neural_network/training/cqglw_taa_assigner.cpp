@@ -526,10 +526,15 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     // 验证「小 GT 密集场景 topk 强取拉入 IoU<0.2 垃圾锚」——字段语义见打印块 ⑤c。
     std::vector<int> mon_gt_pos, mon_gt_waste;
     std::vector<float> mon_gt_tsum;
+    // fb=该 GT 本窗口是否被贪心兜底补入（每 GT 每次 assign 至多 1）——
+    // 供 ⑤c fbk 桶聚合算兜底率（判据用途：识别「min_pos_iou 过滤后小 GT
+    // 靠兜底补入撑数」分支，即 13 垃圾换 1 垃圾的度量）
+    std::vector<int> mon_gt_fb;
     if (mon_print && num_gt > 0) {
         mon_gt_pos.assign(num_gt, 0);
         mon_gt_waste.assign(num_gt, 0);
         mon_gt_tsum.assign(num_gt, 0.0f);
+        mon_gt_fb.assign(num_gt, 0);
     }
 
     // ── 阶段A soft 分层基准：per-GT【已选正样本】的 max IoU ──
@@ -755,6 +760,7 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                     ++mon_gt_pos[j];
                     mon_gt_tsum[j] += soft_fb;
                     if (best_iou < 0.2f) ++mon_gt_waste[j];
+                    ++mon_gt_fb[j];   // fb：该 GT 本窗口被贪心兜底补入（每 GT 每次 assign 至多 1）
                 }
             }
             // 首次详版：逐 GT 记录补入 anchor 的 IoU 与 soft（量级 = GT 数，可接受）
@@ -818,6 +824,10 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     // 偶数个取上中位 diags[size/2]）；gts/gtm/gtl=小/中/大 GT 尺寸桶的
     // {GT数, 正样本总数, 废框数(iou<0.2), t和}（桶口径=用户判据的 topk=13 固定值
     // 假说分桶，诊断常量不开放配置）；桶不变式 Σ桶GT数==num_gt、Σ桶pos==mon_n。
+    // fbk=小/中/大桶贪心兜底补入 GT 数（本窗口，per-GT 按桶聚合）；不变式
+    // 0≤fbk[k]≤gt数[k]（每 GT 每次 assign 至多兜底 1 次）；判据用途：兜底率=
+    // Σfbk/Σgt数——识别「min_pos_iou 过滤后小 GT 全靠兜底补入」（13 垃圾换 1 垃圾）
+    // 分支，是三臂对照判据树的第三要素。
     // 锚点指纹=正样本索引升序前 5 个 + 网格中心归一化 cx/cy（除以该次 assign 全体
     // anchor 中心的最大坐标，近似 [0,1]——anchor_centers 为像素坐标，assigner 不知图尺寸，
     // 用全图 anchor 最大中心做归一基准；不足 5 取全部）。
@@ -834,6 +844,7 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         // topk 假说 GT 尺度三桶（桶口径=用户判据的诊断常量，不开放配置：
         // d<50 → 小桶、50≤d≤150 → 中桶、d>150 → 大桶；diag 口径与 geo_weight 同源）
         int b_gt[3] = {0, 0, 0}, b_pos[3] = {0, 0, 0}, b_waste[3] = {0, 0, 0};
+        int b_fb[3] = {0, 0, 0};   // 各桶兜底补入 GT 数（fbk；与 gts/gtm/gtl 同桶序）
         float b_tsum[3] = {0.0f, 0.0f, 0.0f};
         std::vector<float> diags;
         diags.reserve(num_gt);
@@ -844,10 +855,12 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
             diags.push_back(d);
             const int bk = d < 50.0f ? 0 : (d <= 150.0f ? 1 : 2);
             ++b_gt[bk];
+            // mon_gt_fb 与 mon_gt_pos 同门同尺寸一起 assign，共用同一守卫
             if (j < mon_gt_pos.size()) {
                 b_pos[bk] += mon_gt_pos[j];
                 b_waste[bk] += mon_gt_waste[j];
                 b_tsum[bk] += mon_gt_tsum[j];
+                b_fb[bk] += mon_gt_fb[j];
             }
         }
         // min/med/max（med=排序后中间，偶数个取上中位 diags[size/2]）
@@ -877,6 +890,7 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
               "num_gt={}, wgeo<0.25={}/{}, "
               "gt_diag={:.1f}/{:.1f}/{:.1f}, gts={}/{}/{}/{:.6f}, "
               "gtm={}/{}/{}/{:.6f}, gtl={}/{}/{}/{:.6f}, "
+              "fbk={}/{}/{}, "
               "锚点前5=[{}]",
               monitor_assign_count_, phase_b ? "B" : "A", result.num_pos,
               mon_iou_sum * inv_n, mon_soft_sum * inv_n, mon_wgeo_sum * inv_n,
@@ -885,6 +899,7 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
               b_gt[0], b_pos[0], b_waste[0], b_tsum[0],
               b_gt[1], b_pos[1], b_waste[1], b_tsum[1],
               b_gt[2], b_pos[2], b_waste[2], b_tsum[2],
+              b_fb[0], b_fb[1], b_fb[2],
               anchors);
     }
 

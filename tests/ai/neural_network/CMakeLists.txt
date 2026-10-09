@@ -1248,7 +1248,7 @@ add_test(NAME test_yolov8_t_monitor_probe COMMAND test_yolov8_t_monitor_probe)
 # ------------------------------------------------------------------------------
 # w_geo 死正样本分桶监控探针（apple COCO 741 图 demo 默认 run，epochs=2 /
 # batch 16 / device=RHI DX12，cqglw_taa monitor_interval=5 注入；进程内捕获
-# build/_wgeo_monitor_console.txt，解析 [CQGLW-TAA] MONITOR 行按 num_gt 分桶
+# build/_wgeo_monitor_console_arm<tag>.txt，解析 [CQGLW-TAA] MONITOR 行按 num_gt 分桶
 # 输出 w_geo 对照 + [WGEO-VERDICT] 定案行）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
