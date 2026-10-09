@@ -79,7 +79,7 @@ bool StereoCamera::init(int device_id, stereo_layout layout, cv::Size mono_size,
         return false;
     }
     if (mono_size.width <= 0 || mono_size.height <= 0) {
-        print(MES::_err, "<StereoCamera> 单目分辨率非法: ", mono_size.width, "x", mono_size.height);
+        print(MES::_err, "<StereoCamera> 单目分辨率非法: {}x{}", mono_size.width, mono_size.height);
         return false;
     }
     if (!thread::get_pool().is_initialized()) {
@@ -95,7 +95,7 @@ bool StereoCamera::init(int device_id, stereo_layout layout, cv::Size mono_size,
 
     m_cap = std::make_unique<cv::VideoCapture>(device_id);
     if (!m_cap->isOpened()) {
-        print(MES::_err, "<StereoCamera> 无法打开设备 ", device_id);
+        print(MES::_err, "<StereoCamera> 无法打开设备 {}（cv::VideoCapture 打开失败：请确认设备 id 有效、未被其他程序占用、且设备支持拼接分辨率）", device_id);
         m_cap.reset();
         return false;
     }
@@ -107,46 +107,53 @@ bool StereoCamera::init(int device_id, stereo_layout layout, cv::Size mono_size,
     const bool try_wide = (layout == stereo_layout::left_right || layout == stereo_layout::automatic);
     const bool try_tall = (layout == stereo_layout::top_bottom || layout == stereo_layout::automatic);
 
-    // 读回实际分辨率并按宽高比判定方向：宽≈2×高 → left_right；高≈2×宽 → top_bottom
-    auto classify = [this]() -> int {  // 0=无法判定 1=left_right 2=top_bottom
+    // 读回实际分辨率，与本次请求的拼接几何直接比对判定方向，而非按 2:1 宽高比猜测。
+    // 历史 bug：旧逻辑按 fw ≈ 2*fh 判左右、fh ≈ 2*fw 判上下，仅对正方形单目成立；
+    // 16:9 等非方形单目的左右拼接帧（如 1280x720 单目 → 2560x720，32:9）会被误判
+    // 为"无法判定"而拒绝。现改为：请求哪方向就按该方向的拼接尺寸直接比对读回值，
+    // 容差取请求维度的 1/8（宽高各自算），兼容设备轻微调整；明显不匹配（如请求
+    // 1920 实际读回 2560）仍会被拒绝。
+    auto classify = [this](int ew, int eh) -> int {  // 0=不匹配 1=命中本次请求的拼接几何
         const int fw = static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_WIDTH));
         const int fh = static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_HEIGHT));
         if (fw <= 0 || fh <= 0) return 0;
-        const int tol_lr = std::max(2, fh / 16);
-        const int tol_tb = std::max(2, fw / 16);
-        if (std::abs(fw - 2 * fh) <= tol_lr) return 1;
-        if (std::abs(fh - 2 * fw) <= tol_tb) return 2;
+        const int tol_w = std::max(4, ew / 8);
+        const int tol_h = std::max(4, eh / 8);
+        if (std::abs(fw - ew) <= tol_w && std::abs(fh - eh) <= tol_h) return 1;
         return 0;
     };
 
     int cls = 0;
     if (try_wide) {
+        // 左右拼接：请求拼接帧 2w×h，读回一致 → left_right
         m_cap->set(cv::CAP_PROP_FRAME_WIDTH, 2 * w);
         m_cap->set(cv::CAP_PROP_FRAME_HEIGHT, h);
-        cls = classify();
+        cls = classify(2 * w, h);
     }
     if (cls == 0 && try_tall) {
+        // 上下拼接：请求拼接帧 w×2h，读回一致 → top_bottom
+        //（classify 命中本次请求的几何返回 1，此处映射回方向编号 2）
         m_cap->set(cv::CAP_PROP_FRAME_WIDTH, w);
         m_cap->set(cv::CAP_PROP_FRAME_HEIGHT, 2 * h);
-        cls = classify();
+        cls = (classify(w, 2 * h) == 1) ? 2 : 0;
     }
     if (cls == 0) {
-        print(MES::_err, "<StereoCamera> 设备 ", device_id, " 不支持双目拼接分辨率 ",
-              w, "x", h, "（实际 ",
-              static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_WIDTH)), "x",
-              static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_HEIGHT)), "）");
+        print(MES::_err, "<StereoCamera> 设备 {} 不支持双目拼接分辨率 {}x{}（实际 {}x{}）",
+              device_id, w, h,
+              static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_WIDTH)),
+              static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_HEIGHT)));
         m_cap.reset();
         return false;
     }
 
     // 显式布局：强制按指定方向校验
     if (layout == stereo_layout::left_right && cls != 1) {
-        print(MES::_err, "<StereoCamera> 设备 ", device_id, " 实际为上下拼接，与请求的 left_right 不符");
+        print(MES::_err, "<StereoCamera> 设备 {} 实际为上下拼接，与请求的 left_right 不符", device_id);
         m_cap.reset();
         return false;
     }
     if (layout == stereo_layout::top_bottom && cls != 2) {
-        print(MES::_err, "<StereoCamera> 设备 ", device_id, " 实际为左右拼接，与请求的 top_bottom 不符");
+        print(MES::_err, "<StereoCamera> 设备 {} 实际为左右拼接，与请求的 top_bottom 不符", device_id);
         m_cap.reset();
         return false;
     }
@@ -159,15 +166,14 @@ bool StereoCamera::init(int device_id, stereo_layout layout, cv::Size mono_size,
     const int fh = static_cast<int>(m_cap->get(cv::CAP_PROP_FRAME_HEIGHT));
     m_mono_size = (cls == 1) ? cv::Size(fw / 2, fh) : cv::Size(fw, fh / 2);
     if (m_mono_size != mono_size) {
-        print(MES::_war, "<StereoCamera> 实际单目分辨率 ", m_mono_size.width, "x",
-              m_mono_size.height, " 与请求 ", mono_size.width, "x", mono_size.height,
-              " 不一致，按实际值处理");
+        print(MES::_war, "<StereoCamera> 实际单目分辨率 {}x{} 与请求 {}x{} 不一致，按实际值处理",
+              m_mono_size.width, m_mono_size.height, mono_size.width, mono_size.height);
     }
 
     // 探测一帧：确认设备可用并确定帧类型（内存池按单目图字节数分块）
     cv::Mat probe;
     if (!m_cap->read(probe) || probe.empty()) {
-        print(MES::_err, "<StereoCamera> 设备 ", device_id, " 打开后无有效帧");
+        print(MES::_err, "<StereoCamera> 设备 {} 打开后无有效帧", device_id);
         m_cap.reset();
         return false;
     }
@@ -187,9 +193,10 @@ bool StereoCamera::init(int device_id, stereo_layout layout, cv::Size mono_size,
     // 启动专用深度计算线程：GL 上下文线程亲和，GL 调用独占本线程
     m_depth_thread = std::thread(&StereoCamera::depth_thread_func, this);
 
-    print(MES::_inf, "<StereoCamera> 初始化成功: 设备 ", device_id,
-          " 布局 ", (m_resolved_layout == stereo_layout::left_right ? "left_right" : "top_bottom"),
-          " 单目 ", m_mono_size.width, "x", m_mono_size.height);
+    print(MES::_inf, "<StereoCamera> 初始化成功: 设备 {} 布局 {} 单目 {}x{}",
+          device_id,
+          (m_resolved_layout == stereo_layout::left_right ? "left_right" : "top_bottom"),
+          m_mono_size.width, m_mono_size.height);
     return true;
 }
 
@@ -465,8 +472,7 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
                                                           static_cast<uint32_t>(h));
         if (!result.success) {
             if (!gpu_error_logged) {
-                print(MES::_err, "<StereoCamera> 立体匹配 dispatch 失败: ", result.error_message,
-                      "，回退 CPU SGBM");
+                print(MES::_err, "<StereoCamera> 立体匹配 dispatch 失败: {}，回退 CPU SGBM", result.error_message);
                 gpu_error_logged = true;
             }
             return false;
@@ -483,7 +489,7 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
         return true;
     } catch (const std::exception& e) {
         if (!gpu_error_logged) {
-            print(MES::_err, "<StereoCamera> GPU 深度计算异常: ", e.what(), "，回退 CPU SGBM");
+            print(MES::_err, "<StereoCamera> GPU 深度计算异常: {}，回退 CPU SGBM", e.what());
             gpu_error_logged = true;
         }
         return false;

@@ -75,6 +75,18 @@ public:
               int fps = 30, bool show = false);
 
     /**
+     * @brief 基类纯虚 init 适配重载（使本类可实例化）
+     *
+     * CameraBase::init(int, int, bool) 为纯虚，本类原 init 重载签名不同未覆写它，
+     * 导致 StereoCamera 为抽象类无法实例化。此重载以默认参数转发完整 init：
+     * automatic 自动布局探测 + 默认单目分辨率 640×480；
+     * 需要显式指定布局/单目分辨率时请使用上方完整重载。
+     */
+    bool init(int device_id, int fps = 30, bool show = false) override {
+        return init(device_id, stereo_layout::automatic, cv::Size(640, 480), fps, show);
+    }
+
+    /**
      * @brief 双设备初始化（仅预留，暂未实现）
      */
     bool init_dual(int left_device_id, int right_device_id, int fps = 30, bool show = false);
@@ -108,13 +120,11 @@ public:
         std::lock_guard<std::mutex> lock(m_depth_params_mutex);
         m_depth_params = params;
         if (m_depth_params.block_size < 3) {
-            print(MES::_war, "<StereoCamera> block_size=", m_depth_params.block_size,
-                  " 非法（须 >=3 且奇数，1 时 SAD 恒 0），已钳到 3");
+            print(MES::_war, "<StereoCamera> block_size={} 非法（须 >=3 且奇数，1 时 SAD 恒 0），已钳到 3", m_depth_params.block_size);
             m_depth_params.block_size = 3;
         } else if (m_depth_params.block_size % 2 == 0) {
             ++m_depth_params.block_size;
-            print(MES::_war, "<StereoCamera> block_size 须为奇数，已调整为 ",
-                  m_depth_params.block_size);
+            print(MES::_war, "<StereoCamera> block_size 须为奇数，已调整为 {}", m_depth_params.block_size);
         }
     }
 

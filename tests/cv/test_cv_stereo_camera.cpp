@@ -1,0 +1,197 @@
+// test_cv_stereo_camera.cpp
+// 双目相机交互式 demo：StereoCamera 以左右拼接模式采集（设备输出 2560×720 拼接
+// 帧，内部拆分为两个 1280×720 单目），视差深度图由专用深度线程异步计算（GPU
+// 计算着色器优先、CPU SGBM 回退），早期帧可能为空/全零。主循环取左目/右目/
+// 深度图组装 640×360（16:9）的"倒立品字形" 3 拼图预览画布（相机帧 1280×720
+// 降采样 1/4 后贴入）：上排左/右目，下排深度图居中——视差图为
+// CV_32FC1，对视差>0 的有效像素做 min-max 归一化后 COLORMAP_JET 伪彩显示。
+// 注意：init 的 show 传 false——基类预览只显示左目单窗口，本 demo 用自己的
+// 3 拼图预览替代它，故关闭基类预览避免重复窗口。
+// 交互式 GUI 程序，主要用于手动运行观察双目+深度效果（ESC 退出）
+#include "CV/camera/stereo_camera.h"
+#include "message/print.hpp"
+#include "thread/pool.hpp"
+#include <opencv2/opencv.hpp>
+
+#include <chrono>
+#include <cstdlib>
+
+// 相机参数：左右拼接、单目 1280×720、30fps（设备按 2 倍请求 2560×720 拼接帧）
+constexpr int k_mono_width = 1280;
+constexpr int k_mono_height = 720;
+constexpr int k_fps = 30;
+
+// 3 拼图预览画布（倒立的品字形）：相机帧 1280×720 用 INTER_AREA 降采样 1/4
+// 贴入面板，上排左右目各 320×180，下排深度 320×180 居中，画布 640×360（16:9）
+constexpr int k_panel_width = k_mono_width / 4;     // 单面板宽 320
+constexpr int k_panel_height = k_mono_height / 4;   // 单面板高 180
+constexpr int k_canvas_width = 2 * k_panel_width;   // 640
+constexpr int k_canvas_height = 2 * k_panel_height; // 360
+
+// 面板标注边距：标注坐标 = 面板原点 + 边距
+constexpr int k_label_margin_x = 8;  // 距面板左缘
+constexpr int k_label_margin_y = 18; // 文字基线距面板顶缘
+
+// 预览窗口名
+constexpr const char* k_window_name = "Stereo 3-Panel";
+
+int main(int argc, char** argv) {
+    // 1. 设备 id：argv[1] 指定，未传默认 0 并打印用法提示
+    int device_id = 0;
+    if (argc > 1) {
+        device_id = std::atoi(argv[1]);
+    } else {
+        print(MES::_inf, "<CV_STEREO> 未传设备 id，默认使用 0（用法: test_cv_stereo_camera.exe <device_id>）");
+    }
+
+    // 2. 采集/深度线程依赖线程池，先初始化（照抄插帧 demo）
+    thread::get_pool().init(4);
+
+    // 3. 初始化双目相机：左右拼接、单目 1280×720、30fps。show=false——基类
+    //    预览只显示左目单窗口，本 demo 用自己的 3 拼图预览替代（见主循环）
+    CV::StereoCamera camera;
+    if (!camera.init(device_id, CV::StereoCamera::stereo_layout::left_right,
+                     cv::Size(k_mono_width, k_mono_height), k_fps, false)) {
+        print(MES::_err, "<CV_STEREO> 双目相机初始化失败（device_id={}），demo 退出", device_id);
+        thread::get_pool().shut_down();
+        return 1;
+    }
+
+    // 4. 布局校验（第一层）：init 成功后布局必须已解析为 left_right
+    if (camera.layout() != CV::StereoCamera::stereo_layout::left_right) {
+        print(MES::_err, "<CV_STEREO> 布局校验失败：期望 left_right，实际解析为其他布局，demo 退出");
+        thread::get_pool().shut_down();
+        return 1;
+    }
+
+    // 5. 启动采集线程（内部拆分左右目 + 唤醒深度线程）
+    if (!camera.start()) {
+        print(MES::_err, "<CV_STEREO> 相机启动失败，demo 退出");
+        thread::get_pool().shut_down();
+        return 1;
+    }
+
+    // 6. 主循环：取左目/右目/深度图 → 组装 3 拼图画布 → 显示
+    bool size_validated = false; // 首批有效左右目帧的尺寸校验只做一次
+    long long loop_frames = 0;   // 主循环帧计数（收尾统计用）
+    const auto loop_start = std::chrono::steady_clock::now();
+    bool quit = false;
+    while (!quit) {
+        cv::Mat left, right, depth; // 深拷贝出池的左右目与视差图快照
+        const bool has_left = camera.get_left_image(left) && !left.empty();
+        const bool has_right = camera.get_right_image(right) && !right.empty();
+        // 视差图由专用深度线程异步计算，早期帧可能为空
+        const bool has_depth = camera.get_depth_image(depth) && !depth.empty();
+
+        // 布局校验（第二层）：等到首批有效左右目帧后，校验左右目尺寸均为
+        // 1280×720——即拼接帧 2560×720 被正确展开为两个 1280×720 单目。
+        // 左右目为同帧成对缓存（单锁成对替换），首帧起即同时有效
+        if (!size_validated && has_left && has_right) {
+            if (left.size() == cv::Size(k_mono_width, k_mono_height) &&
+                right.size() == cv::Size(k_mono_width, k_mono_height)) {
+                size_validated = true;
+                print(MES::_inf, "<CV_STEREO> 布局校验通过：拼接帧 2560×720 → 左右目各 1280×720");
+            } else {
+                print(MES::_err, "<CV_STEREO> 布局校验失败：左目 {}×{} / 右目 {}×{}，期望均为 1280×720，demo 退出",
+                      left.cols, left.rows, right.cols, right.rows);
+                camera.stop();
+                cv::destroyAllWindows();
+                thread::get_pool().shut_down();
+                return 1;
+            }
+        }
+
+        // 深度面板内容：视差图 CV_32FC1 → 有效像素（视差>0）min-max 归一化到
+        // 0..255 → COLORMAP_JET 伪彩转 3 通道。视差<=0 的无效像素先清零再伪彩
+        // （深蓝端）。深度为空或全零（早期帧常态）时
+        // depth_view 保持空，下方深度面板画占位提示
+        cv::Mat depth_view;
+        if (has_depth) {
+            // 仅统计视差>0 的有效像素范围（掩码无有效像素时由下方条件兜底走占位分支）
+            double min_disp = 0.0, max_disp = 0.0;
+            cv::minMaxLoc(depth, &min_disp, &max_disp, nullptr, nullptr, depth > 0);
+            if (max_disp > 0.0 && max_disp > min_disp) {
+                // [min_disp, max_disp] 线性映射到 [0, 255]：y = (x - min)·scale
+                const double scale = 255.0 / (max_disp - min_disp);
+                cv::Mat depth_u8;
+                cv::convertScaleAbs(depth, depth_u8, scale, -min_disp * scale);
+                depth_u8.setTo(0, depth <= 0); // 无效像素（视差<=0）清零，避免绝对值映射伪影
+                cv::applyColorMap(depth_u8, depth_view, cv::COLORMAP_JET);
+            }
+        }
+
+        // ===== 组装 3 拼图画布（倒立的品字形，画布初始化即全黑作缺帧填充） =====
+        cv::Mat canvas(k_canvas_height, k_canvas_width, CV_8UC3, cv::Scalar::all(0));
+
+        // 上排左目面板 (0,0)：1280×720 帧降采样 1/4 到 320×180 后贴入，缺失或
+        // 尺寸异常时保持黑色，不崩溃
+        cv::Mat left_panel = canvas(cv::Rect(0, 0, k_panel_width, k_panel_height));
+        if (has_left) {
+            cv::Mat left_small;
+            cv::resize(left, left_small, left_panel.size(), 0, 0, cv::INTER_AREA);
+            if (left_small.size() == left_panel.size()) {
+                left_small.copyTo(left_panel); // 左右目为 BGR 3 通道，直接整块拷贝
+            }
+        }
+
+        // 上排右目面板 (320,0)
+        cv::Mat right_panel = canvas(cv::Rect(k_panel_width, 0, k_panel_width, k_panel_height));
+        if (has_right) {
+            cv::Mat right_small;
+            cv::resize(right, right_small, right_panel.size(), 0, 0, cv::INTER_AREA);
+            if (right_small.size() == right_panel.size()) {
+                right_small.copyTo(right_panel);
+            }
+        }
+
+        // 下排深度面板（x 居中，y=180）：伪彩深度降采样 1/4 到 320×180 后贴入，
+        // 空/全零时画占位提示
+        cv::Mat depth_panel = canvas(cv::Rect((k_canvas_width - k_panel_width) / 2,
+                                              k_panel_height, k_panel_width, k_panel_height));
+        if (!depth_view.empty()) {
+            cv::Mat depth_small;
+            cv::resize(depth_view, depth_small, depth_panel.size(), 0, 0, cv::INTER_AREA);
+            if (depth_small.size() == depth_panel.size()) {
+                depth_small.copyTo(depth_panel);
+            }
+        } else {
+            cv::putText(depth_panel, "Depth: waiting...",
+                        cv::Point(k_panel_width / 4, k_panel_height / 2 + 5),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(200, 200, 200), 1);
+        }
+
+        // 面板标注（贴图后叠加，保证可见）+ 角落操作提示：字号/边距随 1/4 画布
+        // 缩小，标注坐标 = 面板原点 + (k_label_margin_x, k_label_margin_y)
+        cv::putText(canvas, "Left", cv::Point(k_label_margin_x, k_label_margin_y),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 255, 0), 1);
+        cv::putText(canvas, "Right", cv::Point(k_panel_width + k_label_margin_x, k_label_margin_y),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 255, 0), 1);
+        cv::putText(canvas, "Depth",
+                    cv::Point((k_canvas_width - k_panel_width) / 2 + k_label_margin_x,
+                              k_panel_height + k_label_margin_y),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 255, 0), 1);
+        cv::putText(canvas, "ESC: quit",
+                    cv::Point(k_label_margin_x, k_canvas_height - k_label_margin_x),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(255, 255, 255), 1);
+
+        // 显示（imshow/waitKey 必须主线程调用，HighGUI 限制）
+        cv::imshow(k_window_name, canvas);
+        ++loop_frames;
+        // 30ms 轮询即可满足预览刷新节奏，避免 waitKey(1) 每秒约千次的 CPU 空转
+        if (cv::waitKey(30) == 27) quit = true; // ESC 退出
+    }
+
+    // 7. 收尾：停采集（深度线程与 RHI 资源由析构兜底 join/释放）→ 关 GUI → 关线程池
+    camera.stop();
+    cv::destroyAllWindows();
+
+    // 8. 统计：运行秒数与主循环帧率（仿照插帧 demo 结尾，简化版）
+    const double elapsed_sec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - loop_start).count();
+    if (elapsed_sec > 0.0) {
+        print(MES::_inf, "<CV_STEREO> 运行 {:.1f} 秒，主循环 {} 帧（{:.1f} FPS）",
+              elapsed_sec, loop_frames, static_cast<double>(loop_frames) / elapsed_sec);
+    }
+    thread::get_pool().shut_down();
+    return 0;
+}

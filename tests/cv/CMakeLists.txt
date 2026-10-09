@@ -20,6 +20,7 @@ if(OpenCV_FOUND)
     # --- 实时相机 demo（交互式 GUI 程序，需摄像头硬件，主要供手动运行） ---
     mylib_add_simple_test(test_cv_camera_interpolation CV debug_test)
     mylib_add_simple_test(test_cv_camera_upscale       CV debug_test)
+    mylib_add_simple_test(test_cv_stereo_camera        CV debug_test)
     # 补链 GL 后端：两个 demo 经 CV/gpu/gpu.h 引用 ComputeManager，拉入库内
     # gpu_backend.obj（其直接引用 glGetIntegerv / glewMemoryBarrier），
     # mylib_CV 未链接 GLEW，需在此补链解析，否则 LNK2019×2 + LNK1120
@@ -40,6 +41,16 @@ if(OpenCV_FOUND)
         target_link_libraries(test_cv_camera_upscale PRIVATE
             $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>)
     endif()
+    # --- 双目相机 demo 补链：StereoCamera 内部经 rhi::create_context(opengl)
+    # 创建 GL 上下文，GL 头是 header-only、被编入 mylib_CV 的 stereo_camera.obj，
+    # 引用 GLEW 符号需补链解析；RHI 后端注册符号在 mylib_rhi_opengl，普通链接
+    # 会被裁剪为 LNK2019，须 WHOLE_ARCHIVE 强制拉入（与上方两个 demo 同理）。
+    # StereoCamera 目前只用 opengl 后端，不链 mylib_rhi_dx12
+    if(TARGET GLEW::GLEW)
+        target_link_libraries(test_cv_stereo_camera PRIVATE GLEW::GLEW OpenGL::GL)
+    endif()
+    target_link_libraries(test_cv_stereo_camera PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>)
 else()
     mylib_add_simple_test(test_cv_scaling message)
 endif()
