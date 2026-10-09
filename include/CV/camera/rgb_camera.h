@@ -2,6 +2,7 @@
 // RGB 相机实现，基于 OpenCV 的 VideoCapture
 #pragma once
 #include "camera_base.h"
+#include "camera_backend_utils.h"
 #include <memory>
 
 namespace CV {
@@ -43,24 +44,28 @@ public:
         
         // 保存设备ID
         m_device_id = device_id;
+        // 帧率请求口径与验收基准一致（fps<=0 按 30 处理，同时消除 1000/fps 除零隐患）
+        const double request_fps = (fps > 0 ? fps : 30);
         // 设置帧间隔时间
-        m_frame_interval = std::chrono::milliseconds(1000 / fps);
+        m_frame_interval = std::chrono::milliseconds(1000 / (fps > 0 ? fps : 30));
         // 设置是否显示预览窗口
         m_show_flag = show;
         // 设置窗口名称
         m_window_name = "RGB Camera " + std::to_string(device_id);
 
-        // 创建 VideoCapture 对象并打开设备
-        m_cap = std::make_unique<cv::VideoCapture>(device_id);
-        if (!m_cap->isOpened()) {
-            print(MES::_err, "<RgbCamera> 无法打开设备 ", device_id);
-            m_cap.reset();
+        // 后端候选 + 实测帧率验收 + 兜底回退（MSMF 提速、DSHOW 优先、探测帧验证、
+        // 实测 fps 验收——与 stereo_camera.cpp 同源逻辑，权威实现在 camera_backend_utils.h）
+        double measured_fps = 0.0;
+        if (!camera_backend::open_with_backend_fallback(m_cap, device_id, request_fps,
+                                                         "<RgbCamera>", measured_fps)) {
+            // 具体失败原因（全候选失败/兜底重开失败）已在工具内按日志级别打印
             return false;
         }
-        
+
         // 标记为已初始化
         m_is_initialized = true;
-        print(MES::_inf, "<RgbCamera> 初始化成功");
+        print(MES::_inf, "<RgbCamera> 初始化成功: 后端 {} 实测 fps {:.1f}（请求 {}）",
+              m_cap->getBackendName(), measured_fps, static_cast<int>(request_fps));
         return true;
     }
 
