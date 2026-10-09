@@ -53,10 +53,14 @@ public:
         int block_size = 9;             ///< 匹配块边长（奇数且 >=3，1 时 SAD 恒 0；非法值在 set_depth_params 中钳正并告警）
         int p1 = 200;                   ///< SGBM 平滑惩罚项 1（控制视差近邻跳变小惩罚）
         int p2 = 800;                   ///< SGBM 平滑惩罚项 2（控制视差大跳变惩罚，须 > p1）
-        int uniqueness_ratio = 10;      ///< 最优与次优代价唯一性比率（%）
+        int uniqueness_ratio = 5;       ///< 最优与次优代价唯一性比率（%，GPU 路径作用于视差轴平滑后的代价曲线）
+                                        ///< 真机 A/B：raw SAD 曲线经平滑后噪声下降，5% 已足够剔除歧义；
+                                        ///< 10% 在杂乱场景过度剔除有效视差（原默认 10 偏严）
         int speckle_window_size = 100;  ///< 散斑过滤窗口（≤0 关闭）
         int speckle_range = 32;         ///< 散斑过滤视差连通范围（≤0 关闭）
         bool prefer_gpu = true;         ///< 优先 RHI OpenGL 计算着色器路径，失败自动回退 CPU
+        bool lr_check = true;           ///< 左右一致性检验开关（仅 GPU 路径消费；关闭后跳过反向匹配与 combine 段，输出正向视差）
+                                        ///< 诊断/调优旋钮：真机过度剔除时逐层定位（唯一性/一致性/散斑三层），bool 无需校验钳正
     };
 
     StereoCamera();

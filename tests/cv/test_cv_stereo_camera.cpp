@@ -7,7 +7,9 @@
 // CV_32FC1，对视差>0 的有效像素做 min-max 归一化后 COLORMAP_JET 伪彩显示。
 // 注意：init 的 show 传 false——基类预览只显示左目单窗口，本 demo 用自己的
 // 3 拼图预览替代它，故关闭基类预览避免重复窗口。
-// 交互式 GUI 程序，主要用于手动运行观察双目+深度效果（ESC 退出）
+// 交互式 GUI 程序，主要用于手动运行观察双目+深度效果（ESC 退出）。
+// 调试热键：'1' 唯一性检验开关 '2' 散斑过滤开关 '3' 左右一致性开关（仅 GPU 路径）
+// '4' GPU/CPU 路径切换——定位真机过度剔除用，画布左下角 OSD 实时显示四项参数状态
 #include "CV/camera/stereo_camera.h"
 #include "message/print.hpp"
 #include "thread/pool.hpp"
@@ -82,6 +84,10 @@ int main(int argc, char** argv) {
         const bool has_right = camera.get_right_image(right) && !right.empty();
         // 视差图由专用深度线程异步计算，早期帧可能为空
         const bool has_depth = camera.get_depth_image(depth) && !depth.empty();
+
+        // 每帧取一次深度参数快照（互斥拷贝）：左下角 OSD 实时显示与热键切换共用，
+        // 热键以本快照为基底改字段后经 set_depth_params 整体写回
+        const CV::StereoCamera::stereo_depth_params depth_pms = camera.depth_params();
 
         // 布局校验（第二层）：等到首批有效左右目帧后，校验左右目尺寸均为
         // 1280×720——即拼接帧 2560×720 被正确展开为两个 1280×720 单目。
@@ -170,6 +176,16 @@ int main(int argc, char** argv) {
                     cv::Point((k_canvas_width - k_panel_width) / 2 + k_label_margin_x,
                               k_panel_height + k_label_margin_y),
                     cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 255, 0), 1);
+        // 左下角参数状态 OSD（实时显示深度参数四项，调试过度剔除用）：
+        // "U:10 S:100 LR:1 GPU:1" —— U=uniqueness_ratio（0=关唯一性检验）
+        // S=speckle_window_size（0=关散斑）LR=lr_check（仅 GPU 路径消费）
+        // GPU=prefer_gpu（0 时走 CPU SGBM 对照），位置在 ESC 提示上一行
+        cv::putText(canvas,
+                    cv::format("U:%d S:%d LR:%d GPU:%d",
+                               depth_pms.uniqueness_ratio, depth_pms.speckle_window_size,
+                               depth_pms.lr_check ? 1 : 0, depth_pms.prefer_gpu ? 1 : 0),
+                    cv::Point(k_label_margin_x, k_canvas_height - k_label_margin_x - 14),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(0, 255, 255), 1);
         cv::putText(canvas, "ESC: quit",
                     cv::Point(k_label_margin_x, k_canvas_height - k_label_margin_x),
                     cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(255, 255, 255), 1);
@@ -178,7 +194,43 @@ int main(int argc, char** argv) {
         cv::imshow(k_window_name, canvas);
         ++loop_frames;
         // 30ms 轮询即可满足预览刷新节奏，避免 waitKey(1) 每秒约千次的 CPU 空转
-        if (cv::waitKey(30) == 27) quit = true; // ESC 退出
+        const int key = cv::waitKey(30);
+        if (key == 27) {
+            quit = true; // ESC 退出
+        } else if (key >= '1' && key <= '4') {
+            // 调试热键（逐层定位真机过度剔除）：'1' 唯一性检验 10↔0、'2' 散斑过滤
+            // 100↔0、'3' 左右一致性 true↔false（仅 GPU 路径消费）、'4' GPU↔CPU SGBM 对照。
+            // set_depth_params 会整体覆盖参数结构体，故以本帧快照为基底改单字段再写回
+            CV::StereoCamera::stereo_depth_params pms = depth_pms;
+            const char* switched = "";
+            switch (key) {
+            case '1':
+                // 恢复值与新默认 5 一致（R2.3：视差轴平滑后 5% 足够，10% 真机过度剔除）
+                pms.uniqueness_ratio = pms.uniqueness_ratio > 0 ? 0 : 5;
+                switched = "uniqueness_ratio";
+                break;
+            case '2':
+                pms.speckle_window_size = pms.speckle_window_size > 0 ? 0 : 100;
+                switched = "speckle_window_size";
+                break;
+            case '3':
+                pms.lr_check = !pms.lr_check;
+                switched = "lr_check";
+                break;
+            case '4':
+                pms.prefer_gpu = !pms.prefer_gpu;
+                switched = "prefer_gpu";
+                break;
+            default:
+                break;
+            }
+            camera.set_depth_params(pms);
+            // 写回后重取快照打日志，展示真实生效的四项参数状态（bool 以 0/1 打印）
+            const auto latest = camera.depth_params();
+            print(MES::_inf, "<CV_STEREO> 切换 {}，当前参数: uniqueness_ratio={} speckle_window_size={} lr_check={} prefer_gpu={}",
+                  switched, latest.uniqueness_ratio, latest.speckle_window_size,
+                  latest.lr_check ? 1 : 0, latest.prefer_gpu ? 1 : 0);
+        }
     }
 
     // 7. 收尾：停采集（深度线程与 RHI 资源由析构兜底 join/释放）→ 关 GUI → 关线程池

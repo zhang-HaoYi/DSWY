@@ -3,12 +3,19 @@
 // 职责：
 // - 双目立体匹配：对已校正的左右目灰度图做 SAD（绝对差之和）块匹配，
 //   为每个输出像素在 [min_disparity, max_disparity) 视差范围内穷举候选视差 d，
-//   对右目按 (x - d, y) 采样，取块内 SAD 最小的 d 作为该像素视差输出
-// - 唯一性检验：两遍法精确实现——第一遍穷举取最优，第二遍对排除最优邻域
-//   （|d - best_d| <= 1）的候选重算 SAD 取最小作为次优代价；次优代价 <
-//   最优代价 * (1 + uniqueness_ratio/100) 时判为歧义匹配，输出无效值
-// - 亚像素插值：最优视差落在搜索区间内部时，用 d-1/d/d+1 三点 SAD 做二次曲线
-//   顶点拟合，把视差细化到亚像素（delta clamp 到 [-0.5, 0.5]）
+//   对右目按 (x - d, y) 采样；raw SAD 曲线沿视差轴做 [0.25, 0.5, 0.25] 三点
+//   卷积平滑（滚动窗口实现，每步只新算 1 次 SAD），最优/次优选取与唯一性
+//   检验均在平滑曲线上进行——等价于给每个候选汇入左右邻视差的证据，抑制
+//   逐视差独立噪声（真机 A/B：raw 曲线噪声使唯一性检验过严，u=10 过度剔除）
+// - 唯一性检验：两遍法精确实现——Pass A 滚动窗口求平滑最优，Pass B 同构遍历
+//   对排除最优邻域（|d - best_d| <= 1）的候选取最小平滑值作次优代价；次优 <
+//   最优 * (1 + uniqueness_ratio/100) 时判为歧义匹配，输出无效值。
+//   ratio <= 0 时 Pass B 整遍跳过（次优无消费者，白算一遍 SAD）
+// - 亚像素插值：不依赖 Pass B（ratio=0 仍保留细化）。最优视差落在搜索区间
+//   内部时，用平滑曲线上 d-1/d/d+1 三点做二次曲线顶点拟合，把视差细化到
+//   亚像素（delta clamp 到 [-0.5, 0.5]）；中心点复用 Pass A 的平滑最优值，
+//   两邻点局部重算（去重后约 3~5 次 SAD，仅 best 邻域）；best_d 落在域端点
+//   时缺一侧邻域候选，退化为整数视差（delta=0）
 // - 输出约定：有效像素输出 float(best_d) + delta（亚像素视差）；无效像素输出
 //   k_disp_invalid = -1000.0（远离合法视差范围 |d| <= 96；旧约定 -1.0 会在
 //   min_disparity <= -1 时与合法视差 -1 撞值，故改 -1000），展示层与 CPU 侧
@@ -48,10 +55,15 @@
 //   push_constant_1_0 = width          图像宽（像素，>0）
 //   push_constant_1_1 = height         图像高（像素，>0）
 //   push_constant_1_2 = block_size     匹配块边长（1~16，偶数时按 half = block_size/2
-//                                      处理；块内遍历 [-half, half) 半开区间）
+//                                      处理；块内遍历 [-half, half] 闭区间，采
+//                                      2×half+1 点——奇数 block（如 9 → half=4）
+//                                      恰为 block×block 点，与"边长"语义一致；
+//                                      偶数 block 在此语义下采 block+1 点，CPU 侧
+//                                      set_depth_params 已钳为奇数，着色器不再二次钳正）
 //   push_constant_1_3 = min_disparity  最小视差（可为负，按位模式经 uint 传入）
 //   push_constant_1_4 = max_disparity  最大视差（遍历上界，> min_disparity）
-//   push_constant_1_5 = uniqueness_ratio 唯一性检验阈值（%，>0 启用检验，<=0 关闭）
+//   push_constant_1_5 = uniqueness_ratio 唯一性检验阈值（%，作用于视差轴平滑后的
+//                       代价曲线；>0 启用检验，<=0 关闭）
 //   【约束】max_disparity - min_disparity ≤ 96（DISP_MAX_RANGE，共享内存容量上限）
 //   【约束】block_size ≤ 16（HALF_MAX = 8，共享内存光圈上限）
 //
@@ -63,6 +75,10 @@
 //   s_left  : tile ± HALF_MAX 光圈，32×32 float
 //   s_right : tile ± HALF_MAX 光圈 + x 方向扩展 DISP_MAX_RANGE，128×32 float
 //   合计 5120 float ≈ 20KB（低于 GLSL 430 保证的 32KB 最低共享内存）
+//   闭区间光圈边界复核（最坏 half_block = HALF_MAX = 8，即 block_size=16）：
+//   s_left 行索引 ly+8+dy 最大 15+8+8 = 31 < LEFT_H=32 ✓，列 lx+8±8 ∈ [0,31] ✓，
+//   均未越出 32；s_right 列向 dx 仍在 ±8 内（闭区间仅比原半开区间右边界多 1 列），
+//   lx+8+(max-d)+dx ∈ [1,127] < RIGHT_W=128 ✓，行向与 s_left 同 ✓
 
 #pragma once
 
@@ -157,82 +173,227 @@ void main() {
     int l_base = (ly + HALF_MAX) * LEFT_W + (lx + HALF_MAX);
     int r_base = (ly + HALF_MAX) * RIGHT_W + (lx + HALF_MAX + max_disparity);
 
-    // ---------- SAD 块匹配第一遍：穷举视差取最小代价 ----------
-    float best_cost = 1e30;
-    int   best_d    = min_disparity;
-    for (int d = min_disparity; d < max_disparity; ++d) {
+    // ---------- Pass A：视差轴滚动窗口平滑 + 平滑域最优选取 ----------
+    // 真机 A/B 诊断：raw SAD 曲线逐视差独立噪声大，最优选取与唯一性检验直接
+    // 作用在 raw 曲线上过严（真机 u=0 明显优于 u=10，大量真匹配被噪声次优
+    // 误杀）。改为先对 SAD(d) 曲线沿视差轴做 [0.25, 0.5, 0.25] 三点卷积平滑，
+    // 候选代价 = 汇入左右邻视差证据的平滑值，单点噪声被邻域摊薄。
+    //
+    // 候选定义（中心 c ∈ [min, max-1]，候选总数 = 域宽）：
+    //   内部候选  sm(c)     = 0.25·SAD(c-1) + 0.5·SAD(c) + 0.25·SAD(c+1)
+    //   左端半窗  sm(min)   = 0.75·SAD(min)   + 0.25·SAD(min+1)（域无更左邻域）
+    //   右端半窗  sm(max-1) = 0.25·SAD(max-2) + 0.75·SAD(max-1)
+    //
+    // 滚动三元组实现：每步只新算 1 次 SAD（s_cur），平滑值由前两步滚动值组合，
+    // 禁止每步重算三个 SAD——Pass A 总 SAD 次数 = N（种子 2 次 + 循环 N-2 次），
+    // 与原 raw 两遍法第一遍一致，总开销不变。
+    //
+    // 边界退化路径：
+    //   域宽 1（max-min==1）：无邻域可平滑，[0.25,0.5,0.25] 卷积在单点域上无
+    //     意义，直接取 raw SAD(min) 作唯一候选
+    //   域宽 2（max-min==2）：循环体空转，两个半窗候选（种子互为对方邻域）
+    float best_sm = 1e30;
+    int   best_d  = min_disparity;
+    if (disp_range == 1) {
+        best_d = min_disparity;
         float sad = 0.0;
-        for (int dy = -half_block; dy < half_block; ++dy) {
-            for (int dx = -half_block; dx < half_block; ++dx) {
-                float lv = s_left[l_base + dy * LEFT_W + dx];
-                float rv = s_right[r_base - d + dy * RIGHT_W + dx];
-                sad += abs(lv - rv);
+        for (int dy = -half_block; dy <= half_block; ++dy) {
+            for (int dx = -half_block; dx <= half_block; ++dx) {
+                sad += abs(s_left[l_base + dy * LEFT_W + dx] -
+                           s_right[r_base - min_disparity + dy * RIGHT_W + dx]);
             }
         }
-        if (sad < best_cost) {
-            best_cost = sad;
-            best_d    = d;
+        best_sm = sad;
+    } else {
+        // 种子：预看一个，先算 SAD(min) 与 SAD(min+1) 两个种子，供左端半窗
+        // 与首个内部候选使用
+        float s_prev2 = 0.0;
+        for (int dy = -half_block; dy <= half_block; ++dy) {
+            for (int dx = -half_block; dx <= half_block; ++dx) {
+                s_prev2 += abs(s_left[l_base + dy * LEFT_W + dx] -
+                               s_right[r_base - min_disparity + dy * RIGHT_W + dx]);
+            }
         }
-    }
-
-    // ---------- 第二遍：重算全部非相邻候选 SAD，得到精确次优代价 ----------
-    // 次优定义 = 排除 best 邻域（|d - best_d| <= 1）后的最小 SAD，两遍法在确定
-    // best_d 后直接按定义计算（与 OpenCV SGBM 精确语义一致）。单 pass 边匹配边
-    // 维护次优在 best 链式相邻替换（如 d→d+1→d+2 代价递减连续夺位）时会因
-    // "与新 best 相邻"把旧 best 永久丢弃，导致次优被高估、歧义漏判，故改两遍法。
-    // 代价：整体多花一遍 SAD（约 2×，GPU 余量充足可接受）。无非相邻候选时
-    // second_cost 保持初始 1e30，检验视为通过。
-    // 【R2.2 顺修】uniqueness_ratio <= 0 时唯一性检验被关闭、次优代价无消费者，
-    // 整遍跳过（此前仅检验处短路，ratio=0 时白算一遍 SAD）
-    float second_cost = 1e30;
-    if (push_constant_1_5 > 0) {
-        for (int d = min_disparity; d < max_disparity; ++d) {
-            if (abs(d - best_d) <= 1) continue;  // best 邻域候选不参与次优
-            float sad = 0.0;
-            for (int dy = -half_block; dy < half_block; ++dy) {
-                for (int dx = -half_block; dx < half_block; ++dx) {
-                    sad += abs(s_left[l_base + dy * LEFT_W + dx] -
-                               s_right[r_base - d + dy * RIGHT_W + dx]);
+        float s_prev1 = 0.0;
+        for (int dy = -half_block; dy <= half_block; ++dy) {
+            for (int dx = -half_block; dx <= half_block; ++dx) {
+                s_prev1 += abs(s_left[l_base + dy * LEFT_W + dx] -
+                               s_right[r_base - (min_disparity + 1) + dy * RIGHT_W + dx]);
+            }
+        }
+        // 左端半窗候选（首个候选直接落位）
+        best_sm = 0.75 * s_prev2 + 0.25 * s_prev1;
+        best_d  = min_disparity;
+        // 内部候选：d 从 min+2 起，每步新算 SAD(d)，产出中心 d-1 的平滑值
+        for (int d = min_disparity + 2; d < max_disparity; ++d) {
+            float s_cur = 0.0;
+            for (int dy = -half_block; dy <= half_block; ++dy) {
+                for (int dx = -half_block; dx <= half_block; ++dx) {
+                    s_cur += abs(s_left[l_base + dy * LEFT_W + dx] -
+                                 s_right[r_base - d + dy * RIGHT_W + dx]);
                 }
             }
-            if (sad < second_cost) {
-                second_cost = sad;
+            float cand_sm = 0.25 * s_prev2 + 0.5 * s_prev1 + 0.25 * s_cur;
+            if (cand_sm < best_sm) {
+                best_sm = cand_sm;
+                best_d  = d - 1;
             }
+            s_prev2 = s_prev1;  // 滚动：窗口右移一格
+            s_prev1 = s_cur;
+        }
+        // 右端半窗候选（循环结束时 s_prev2=SAD(max-2)、s_prev1=SAD(max-1)）
+        float end_sm = 0.25 * s_prev2 + 0.75 * s_prev1;
+        if (end_sm < best_sm) {
+            best_sm = end_sm;
+            best_d  = max_disparity - 1;
         }
     }
 
-    // ---------- 唯一性检验：次优代价不够差（匹配存在歧义）则判无效 ----------
+    // ---------- Pass B：平滑域次优代价（唯一性检验，仅 ratio > 0 时执行） ----------
+    // 次优定义与 Pass A 候选域同构：排除 best 邻域（|d - best_d| <= 1）后取最小
+    // 平滑值。与原两遍法理由相同——单 pass 边匹配边维护次优在 best 链式相邻
+    // 替换（如 d→d+1→d+2 平滑值递减连续夺位）时会因"与新 best 相邻"把旧 best
+    // 永久丢弃，导致次优被高估、歧义漏判，故 best 确定后再整遍遍历（与 OpenCV
+    // SGBM 精确语义对齐，只是代价曲线换成平滑域）。滚动三元组同款结构，总 SAD
+    // 次数 N（整体仍约 2N，GPU 余量充足可接受）。
+    // ratio <= 0 时整遍跳过：唯一性检验关闭、次优无消费者；亚像素不依赖本遍
+    // （见下方亚像素段），关唯一性的用户不损失亚像素细化。
+    // 退化：域宽 1/2 时无非邻域候选（域宽 2 的两个半窗候选都与任何 best 相邻），
+    // second_sm 保持初始 1e30，检验视为通过。
+    float second_sm = 1e30;
+    if (push_constant_1_5 > 0 && disp_range >= 2) {
+        float s_prev2 = 0.0;
+        for (int dy = -half_block; dy <= half_block; ++dy) {
+            for (int dx = -half_block; dx <= half_block; ++dx) {
+                s_prev2 += abs(s_left[l_base + dy * LEFT_W + dx] -
+                               s_right[r_base - min_disparity + dy * RIGHT_W + dx]);
+            }
+        }
+        float s_prev1 = 0.0;
+        for (int dy = -half_block; dy <= half_block; ++dy) {
+            for (int dx = -half_block; dx <= half_block; ++dx) {
+                s_prev1 += abs(s_left[l_base + dy * LEFT_W + dx] -
+                               s_right[r_base - (min_disparity + 1) + dy * RIGHT_W + dx]);
+            }
+        }
+        if (abs(min_disparity - best_d) > 1) {  // 左端半窗候选
+            float cand_sm = 0.75 * s_prev2 + 0.25 * s_prev1;
+            if (cand_sm < second_sm) second_sm = cand_sm;
+        }
+        for (int d = min_disparity + 2; d < max_disparity; ++d) {
+            float s_cur = 0.0;
+            for (int dy = -half_block; dy <= half_block; ++dy) {
+                for (int dx = -half_block; dx <= half_block; ++dx) {
+                    s_cur += abs(s_left[l_base + dy * LEFT_W + dx] -
+                                 s_right[r_base - d + dy * RIGHT_W + dx]);
+                }
+            }
+            if (abs((d - 1) - best_d) > 1) {  // 中心 d-1 的内部候选
+                float cand_sm = 0.25 * s_prev2 + 0.5 * s_prev1 + 0.25 * s_cur;
+                if (cand_sm < second_sm) second_sm = cand_sm;
+            }
+            s_prev2 = s_prev1;
+            s_prev1 = s_cur;
+        }
+        if (abs((max_disparity - 1) - best_d) > 1) {  // 右端半窗候选
+            float cand_sm = 0.25 * s_prev2 + 0.75 * s_prev1;
+            if (cand_sm < second_sm) second_sm = cand_sm;
+        }
+    }
+
+    // ---------- 唯一性检验：平滑次优不够差（匹配存在歧义）则判无效 ----------
+    // 阈值作用于平滑曲线（Pass A/B 同一候选域）；曲线平滑后逐视差噪声已摊薄，
+    // 默认 ratio 可比 raw 曲线时代更小（stereo_camera.h 默认 5，原 10 过严）
     bool valid = true;
     if (push_constant_1_5 > 0 &&
-        second_cost < best_cost * (1.0 + float(push_constant_1_5) / 100.0)) {
+        second_sm < best_sm * (1.0 + float(push_constant_1_5) / 100.0)) {
         valid = false;
     }
 
-    // ---------- 亚像素插值：d-1/d/d+1 三点 SAD 二次曲线顶点拟合 ----------
+    // ---------- 亚像素插值：平滑曲线 d-1/d/d+1 三点二次曲线顶点拟合 ----------
+    // 拟合采样点取平滑值而非 raw SAD——与最优选取同源（真机 A/B 显示 raw 曲线
+    // 三点拟合在逐视差噪声下抖动大）。sm_center 直接复用 Pass A 的 best_sm；
+    // sm(best_d±1) 无法从 Pass A 回溯（滚动窗口已滚过），局部重算：内部位置需
+    // SAD(c-1..c+1) 完整三点，best_d 贴近域端时退化为单侧半窗（与 Pass A 边界
+    // 候选同公式）。中心 SAD 两侧共享，去重后约 3~5 次 SAD/像素，仅对 best 邻域，
+    // 与原实现"重算 d±1 两点 raw SAD"同量级。不依赖 Pass B——ratio=0 关唯一性
+    // 的用户仍保留亚像素细化（若把邻点捕获挂进 Pass B，ratio=0 会连亚像素一起丢）。
+    // 边界退化：best_d 落在闭域端点（min 或 max-1）时缺一侧邻域候选，无 delta
+    // （整数视差输出），与原实现的开区间条件语义一致。
     float out_disp = k_disp_invalid;  // 无效像素写哨兵值（约定见文件头）
     if (valid) {
         float delta = 0.0;
-        // best_d 在开区间 (min_disparity, max_disparity-1) 内才有完整的 d-1/d+1 邻域
+        // best_d 在开区间 (min_disparity, max_disparity-1) 内才有 d-1/d+1 候选
         if (best_d > min_disparity && best_d < max_disparity - 1) {
-            // 重算 d-1 / d+1 的 SAD：内联同款共享内存三重循环（约 +2 次 SAD/像素）
-            float cost_dm1 = 0.0;
-            for (int dy = -half_block; dy < half_block; ++dy) {
-                for (int dx = -half_block; dx < half_block; ++dx) {
-                    cost_dm1 += abs(s_left[l_base + dy * LEFT_W + dx] -
-                                    s_right[r_base - (best_d - 1) + dy * RIGHT_W + dx]);
+            float sad_c = 0.0;  // 中心 raw SAD，左右两侧平滑公式共享
+            for (int dy = -half_block; dy <= half_block; ++dy) {
+                for (int dx = -half_block; dx <= half_block; ++dx) {
+                    sad_c += abs(s_left[l_base + dy * LEFT_W + dx] -
+                                 s_right[r_base - best_d + dy * RIGHT_W + dx]);
                 }
             }
-            float cost_dp1 = 0.0;
-            for (int dy = -half_block; dy < half_block; ++dy) {
-                for (int dx = -half_block; dx < half_block; ++dx) {
-                    cost_dp1 += abs(s_left[l_base + dy * LEFT_W + dx] -
-                                    s_right[r_base - (best_d + 1) + dy * RIGHT_W + dx]);
+            // 左邻候选平滑值 sm(best_d-1)
+            float sm_left;
+            if (best_d - 1 == min_disparity) {
+                // 左端候选是半窗（域边界无更左邻域）
+                float sad_m0 = 0.0;
+                for (int dy = -half_block; dy <= half_block; ++dy) {
+                    for (int dx = -half_block; dx <= half_block; ++dx) {
+                        sad_m0 += abs(s_left[l_base + dy * LEFT_W + dx] -
+                                      s_right[r_base - (best_d - 1) + dy * RIGHT_W + dx]);
+                    }
                 }
+                sm_left = 0.75 * sad_m0 + 0.25 * sad_c;
+            } else {
+                float sad_l = 0.0;
+                for (int dy = -half_block; dy <= half_block; ++dy) {
+                    for (int dx = -half_block; dx <= half_block; ++dx) {
+                        sad_l += abs(s_left[l_base + dy * LEFT_W + dx] -
+                                     s_right[r_base - (best_d - 2) + dy * RIGHT_W + dx]);
+                    }
+                }
+                float sad_m0 = 0.0;
+                for (int dy = -half_block; dy <= half_block; ++dy) {
+                    for (int dx = -half_block; dx <= half_block; ++dx) {
+                        sad_m0 += abs(s_left[l_base + dy * LEFT_W + dx] -
+                                      s_right[r_base - (best_d - 1) + dy * RIGHT_W + dx]);
+                    }
+                }
+                sm_left = 0.25 * sad_l + 0.5 * sad_m0 + 0.25 * sad_c;
             }
-            // 二次曲线顶点公式：分母接近 0（三点近似共线）时不偏移
-            float denom = cost_dm1 - 2.0 * best_cost + cost_dp1;
+            // 右邻候选平滑值 sm(best_d+1)
+            float sm_right;
+            if (best_d + 1 == max_disparity - 1) {
+                // 右端候选是半窗（域边界无更右邻域）
+                float sad_p0 = 0.0;
+                for (int dy = -half_block; dy <= half_block; ++dy) {
+                    for (int dx = -half_block; dx <= half_block; ++dx) {
+                        sad_p0 += abs(s_left[l_base + dy * LEFT_W + dx] -
+                                      s_right[r_base - (best_d + 1) + dy * RIGHT_W + dx]);
+                    }
+                }
+                sm_right = 0.25 * sad_c + 0.75 * sad_p0;
+            } else {
+                float sad_p0 = 0.0;
+                for (int dy = -half_block; dy <= half_block; ++dy) {
+                    for (int dx = -half_block; dx <= half_block; ++dx) {
+                        sad_p0 += abs(s_left[l_base + dy * LEFT_W + dx] -
+                                      s_right[r_base - (best_d + 1) + dy * RIGHT_W + dx]);
+                    }
+                }
+                float sad_r = 0.0;
+                for (int dy = -half_block; dy <= half_block; ++dy) {
+                    for (int dx = -half_block; dx <= half_block; ++dx) {
+                        sad_r += abs(s_left[l_base + dy * LEFT_W + dx] -
+                                     s_right[r_base - (best_d + 2) + dy * RIGHT_W + dx]);
+                    }
+                }
+                sm_right = 0.25 * sad_c + 0.5 * sad_p0 + 0.25 * sad_r;
+            }
+            // 顶点公式：分母接近 0（三点近似共线）时不偏移
+            float denom = sm_left - 2.0 * best_sm + sm_right;
             if (abs(denom) >= 1e-6) {
-                delta = 0.5 * (cost_dm1 - cost_dp1) / denom;
+                delta = 0.5 * (sm_left - sm_right) / denom;
             }
             delta = clamp(delta, -0.5, 0.5);
         }
@@ -274,10 +435,11 @@ const float k_disp_invalid = -1000.0;
 // 【GPU 路径假设】min_disparity > -999（见文件头 GPU 路径假设），否则合法视差会被误判无效
 const float k_invalid_threshold = -999.0;
 // 左右一致性容差（像素）：亚像素插值使 df/dr 各带 ±0.5 抖动，整数 round 映射
-// 在遮挡边界处另有 ±1 取整误差，合计约 1.5；过小会过度剔除边缘有效视差、
-// 过大放走假视差，1.5 为质量/召回的经验折中。策略常量固化在着色器内，
-// 不新增公有参数
-const float k_lr_tol = 1.5;
+// 在遮挡边界处另有 ±1 取整误差，深度不连续处两侧映射再叠加梯度偏差，三项合计
+// 上界约 2.0；真机 A/B 显示 1.5 在边缘/深度突变处误杀有效视差（LR 一致性部分
+// 误杀），放宽到 2.0——过大会放走假视差，2.0 为质量/召回的经验折中。策略常量
+// 固化在着色器内，不新增公有参数
+const float k_lr_tol = 2.0;
 
 void main() {
     int width  = push_constant_1_0;
