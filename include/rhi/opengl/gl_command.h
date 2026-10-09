@@ -11,19 +11,39 @@
 #include <memory>
 #include <vector>
 #include <functional>
+#include <cstdlib>
 
 namespace rhi {
 namespace opengl {
+
+    // ===== 运行时诊断/回退开关（V1/V2/V3，GL 后端内部） =====
+    // 默认 = 优化路径：热路径零日志 / 批尾一次错误探测 / 窄化屏障。
+    // 回退方式：设置对应环境变量=1（进程启动时读取），或运行时直接赋 true（诊断/A/B 反证用）。
+    // 与 compute_shader_dispatcher::enable_debug_log（实例开关）配合：两者默认皆关。
+    inline bool gl_env_on(const char* name) {
+        const char* v = std::getenv(name);
+        return v != nullptr && v[0] == '1';
+    }
+    // V1：逐 dispatch 日志（创建/开始/结束/销毁命令缓冲区 + glDispatchCompute 日志）
+    inline bool gl_dispatch_debug_log = gl_env_on("RHI_GL_DISPATCH_DEBUG_LOG");
+    // V2：逐 dispatch 前后全量 glGetError（诊断）；关 = 绑定段末/批尾统一一次探测
+    inline bool gl_dispatch_full_error_check = gl_env_on("RHI_GL_FULL_ERROR_CHECK");
+    // V3：uav_barrier 回退 GL_ALL_BARRIER_BITS 旧行为（含关闭同段去重的掩码覆盖判定）
+    inline bool gl_uav_barrier_all_bits = gl_env_on("RHI_GL_LEGACY_ALL_BARRIERS");
 
     // OpenGL命令缓冲区实现
     class gl_command_buffer : public command_buffer {
     public:
         gl_command_buffer() : m_is_recording(false), m_current_pipeline(nullptr), m_current_shader(nullptr) {
-            print(MES::_log, "<OpenGL_Command_Buffer> 创建命令缓冲区");
+            if (gl_dispatch_debug_log) {
+                print(MES::_log, "<OpenGL_Command_Buffer> 创建命令缓冲区");
+            }
         }
 
         ~gl_command_buffer() override {
-            print(MES::_log, "<OpenGL_Command_Buffer> 销毁命令缓冲区");
+            if (gl_dispatch_debug_log) {
+                print(MES::_log, "<OpenGL_Command_Buffer> 销毁命令缓冲区");
+            }
         }
 
         void begin() override {
@@ -32,7 +52,9 @@ namespace opengl {
             }
             m_is_recording = true;
             m_commands.clear();
-            print(MES::_log, "<OpenGL_Command_Buffer> 开始记录命令");
+            if (gl_dispatch_debug_log) {
+                print(MES::_log, "<OpenGL_Command_Buffer> 开始记录命令");
+            }
         }
 
         void end() override {
@@ -40,15 +62,72 @@ namespace opengl {
                 throw rhi_error("命令缓冲区未在记录中");
             }
             m_is_recording = false;
-            print(MES::_log, "<OpenGL_Command_Buffer> 结束记录命令");
+            if (gl_dispatch_debug_log) {
+                print(MES::_log, "<OpenGL_Command_Buffer> 结束记录命令");
+            }
+            // V2：绑定段末/批尾统一一次 GL 错误探测（默认路径）。
+            // GL 错误滞留至下次 glGetError：本段内绑定/派发/屏障产生的错误在此一次性
+            // 捕获并转译写入线程局部状态，经 take_last_error() 传递到上层。
+            // gl_dispatch_full_error_check=true（诊断）时 dispatch 内已前后全查，此处不再重复。
+            // 多错误时排空整个队列逐条转译（旧逐 dispatch 双查每段仅消费 2 个，防余错滞留误归属）。
+            if (!gl_dispatch_full_error_check) {
+                GLint max_groups[3] = {0, 0, 0};
+                bool max_groups_queried = false;
+                GLenum err;
+                while ((err = glGetError()) != GL_NO_ERROR) {
+                    if (!max_groups_queried) {
+                        // 仅错误路径查询各维最大工作组数（辅助定位 0x0501 组数越界），只查一次
+                        glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 0, &max_groups[0]);
+                        glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 1, &max_groups[1]);
+                        glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 2, &max_groups[2]);
+                        max_groups_queried = true;
+                    }
+                    gl_record_error_text("命令段(绑定+派发)结束时检测到 GL 错误: " + gl_error_string(err) +
+                                         "；各维工作组数上限: x=" + std::to_string(max_groups[0]) +
+                                         " y=" + std::to_string(max_groups[1]) +
+                                         " z=" + std::to_string(max_groups[2]));
+                    print(MES::_war, "<GL_CmdBuf> 段末 GL error: 0x{:04X}", err);
+                }
+            }
         }
 
         void resource_barrier() override {
-            glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            issue_memory_barrier(GL_ALL_BARRIER_BITS);
         }
 
         void uav_barrier(buffer& /*buf*/) override {
-            glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            // V3：窄化屏障——计算热路径的可见性需求仅为 SSBO 写→SSBO/存储图像读。
+            // 触发面论证：现有算子链的后续访问均为 SSBO（AI 训练）或存储图像（CV），
+            // 不存在「纹理采样/拷贝读 SSBO 写入」的链路；若未来引入此类链路需扩
+            // GL_TEXTURE_FETCH / GL_BUFFER_UPDATE 位（A/B 反证门可覆盖回归）。
+            // gl_uav_barrier_all_bits=true 回退 GL_ALL_BARRIER_BITS 旧行为（反证/A/B）。
+            const GLbitfield bits = gl_uav_barrier_all_bits
+                ? GL_ALL_BARRIER_BITS
+                : (GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            issue_memory_barrier(bits);
+        }
+
+        // V3：统一屏障发射 + 同段去重合并。
+        // 正确性：glMemoryBarrier 保证「此前全部着色器写」对其后访问可见；若自上次发射屏障
+        // 以来无新的着色器写命令，且上次屏障掩码已覆盖本次所需位，则本次调用完全冗余，
+        // 可安全跳过——该判定实现「同一 dispatch 内多 buffer 的 uav_barrier 合并为一次
+        // glMemoryBarrier」与「resource_barrier 与批内屏障去重」。
+        // 掩码覆盖关系：ALL ⊇ 任意位（ALL 后的窄屏障可跳）；窄 ⊉ ALL（窄后的 resource_barrier 不跳）。
+        void issue_memory_barrier(GLbitfield bits) {
+            if (gl_uav_barrier_all_bits) {
+                // 回退开关：完全旧行为——每次调用都发射（uav_barrier=ALL 掩码在调用处取，
+                // 不做同段去重跳过），供反证门 A/B 对照
+                glMemoryBarrier(bits);
+                m_last_barrier_mask_ = bits;
+                m_write_since_barrier_ = false;
+                return;
+            }
+            if (!m_write_since_barrier_ && (m_last_barrier_mask_ & bits) == bits) {
+                return; // 无新写且既有屏障已覆盖所需掩码 → 冗余，去重跳过
+            }
+            glMemoryBarrier(bits);
+            m_last_barrier_mask_ = bits;
+            m_write_since_barrier_ = false;
         }
 
         void transition_resource(
@@ -124,6 +203,7 @@ namespace opengl {
 
             GLenum primitive = gl_utils::to_gl_primitive(m_current_pipeline->get_create_info().input_assembly.topology);
             glDrawArraysInstanced(primitive, 0, vertex_count, instance_count);
+            m_write_since_barrier_ = true; // V3：绘制写标记
         }
 
         void draw_indexed(uint32_t index_count, uint32_t instance_count = 1,
@@ -138,35 +218,51 @@ namespace opengl {
             glDrawElementsInstancedBaseVertexBaseInstance(primitive, index_count, GL_UNSIGNED_INT,
                                                          reinterpret_cast<void*>(offset),
                                                          instance_count, vertex_offset, first_instance);
+            m_write_since_barrier_ = true; // V3：绘制写标记
         }
 
         void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) override {
-            const std::string dims_text = "(" + std::to_string(group_count_x) + "," +
-                                          std::to_string(group_count_y) + "," +
-                                          std::to_string(group_count_z) + ")";
-            // DEBUG: dispatch 前检查 GL 状态——GL 错误会滞留到下一次 glGetError，
-            // 此处消费掉绑定阶段等产生的遗留错误并转译记录（保留原有打印）
-            GLenum err = glGetError();
-            if (err != GL_NO_ERROR) {
-                gl_record_error_text("glDispatchCompute" + dims_text + " 前检测到遗留 GL 错误: " + gl_error_string(err));
-                print(MES::_war, "<GL_CmdBuf> dispatch前 GL error: 0x{:04X}", err);
+            // V1：逐 dispatch 日志（默认关；gl_dispatch_debug_log=true 恢复，字符串拼接随门控内联）
+            if (gl_dispatch_debug_log) {
+                print(MES::_log, "<GL_CmdBuf> glDispatchCompute({},{},{})", group_count_x, group_count_y, group_count_z);
             }
-            print(MES::_log, "<GL_CmdBuf> glDispatchCompute({},{},{})", group_count_x, group_count_y, group_count_z);
-            glDispatchCompute(group_count_x, group_count_y, group_count_z);
-            err = glGetError();
-            if (err != GL_NO_ERROR) {
-                // 仅错误路径查询各维最大工作组数，辅助定位 0x0501（组数越界）类错误
-                GLint max_groups[3] = {0, 0, 0};
-                glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 0, &max_groups[0]);
-                glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 1, &max_groups[1]);
-                glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 2, &max_groups[2]);
-                // 错误码 + 组数 + 各维上限写入线程局部错误状态，
-                // 经 take_last_error 传递到 compute_shader_dispatcher 的 result.error_message
-                gl_record_error_text("glDispatchCompute" + dims_text + " 失败: " + gl_error_string(err) +
-                                     "；各维工作组数上限: x=" + std::to_string(max_groups[0]) +
-                                     " y=" + std::to_string(max_groups[1]) +
-                                     " z=" + std::to_string(max_groups[2]));
-                print(MES::_err, "<GL_CmdBuf> dispatch后 GL error: 0x{:04X}", err);
+            // V2：默认路径不做逐 dispatch glGetError——错误由 end() 的段末统一探测一次
+            // （GL 错误滞留至下次 glGetError，捕获不丢失，转译链路 take_last_error 不变）；
+            // gl_dispatch_full_error_check=true（诊断）保留逐 dispatch 前后全查，dims_text 仅错误分支构造。
+            if (gl_dispatch_full_error_check) {
+                // dispatch 前检查 GL 状态——GL 错误会滞留到下一次 glGetError，
+                // 此处消费掉绑定阶段等产生的遗留错误并转译记录（保留原有打印）
+                GLenum err = glGetError();
+                if (err != GL_NO_ERROR) {
+                    const std::string dims_text = "(" + std::to_string(group_count_x) + "," +
+                                                  std::to_string(group_count_y) + "," +
+                                                  std::to_string(group_count_z) + ")";
+                    gl_record_error_text("glDispatchCompute" + dims_text + " 前检测到遗留 GL 错误: " + gl_error_string(err));
+                    print(MES::_war, "<GL_CmdBuf> dispatch前 GL error: 0x{:04X}", err);
+                }
+                glDispatchCompute(group_count_x, group_count_y, group_count_z);
+                m_write_since_barrier_ = true;
+                err = glGetError();
+                if (err != GL_NO_ERROR) {
+                    const std::string dims_text = "(" + std::to_string(group_count_x) + "," +
+                                                  std::to_string(group_count_y) + "," +
+                                                  std::to_string(group_count_z) + ")";
+                    // 仅错误路径查询各维最大工作组数，辅助定位 0x0501（组数越界）类错误
+                    GLint max_groups[3] = {0, 0, 0};
+                    glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 0, &max_groups[0]);
+                    glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 1, &max_groups[1]);
+                    glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 2, &max_groups[2]);
+                    // 错误码 + 组数 + 各维上限写入线程局部错误状态，
+                    // 经 take_last_error 传递到 compute_shader_dispatcher 的 result.error_message
+                    gl_record_error_text("glDispatchCompute" + dims_text + " 失败: " + gl_error_string(err) +
+                                         "；各维工作组数上限: x=" + std::to_string(max_groups[0]) +
+                                         " y=" + std::to_string(max_groups[1]) +
+                                         " z=" + std::to_string(max_groups[2]));
+                    print(MES::_err, "<GL_CmdBuf> dispatch后 GL error: 0x{:04X}", err);
+                }
+            } else {
+                glDispatchCompute(group_count_x, group_count_y, group_count_z);
+                m_write_since_barrier_ = true; // V3：记脏——后续首个 uav_barrier 必发
             }
         }
 
@@ -183,6 +279,7 @@ namespace opengl {
             glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, size);
             glBindBuffer(GL_COPY_READ_BUFFER, 0);
             glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+            m_write_since_barrier_ = true; // V3：拷贝写标记
         }
 
         void copy_buffer_to_texture(const buffer& src, texture& dst) override {
@@ -212,6 +309,7 @@ namespace opengl {
 
             glBindTexture(gl_dst->get_gl_target(), 0);
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            m_write_since_barrier_ = true; // V3：纹理上传写标记
         }
 
         void clear_color(texture& texture, const clear_value& value) override {
@@ -234,6 +332,7 @@ namespace opengl {
             glClearBufferfv(GL_COLOR, 0, color);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glDeleteFramebuffers(1, &fbo);
+            m_write_since_barrier_ = true; // V3：清除写标记
         }
 
         void clear_depth_stencil(texture& texture, float depth, uint32_t stencil) override {
@@ -250,6 +349,7 @@ namespace opengl {
             glClearBufferfi(GL_DEPTH_STENCIL, 0, depth, static_cast<GLint>(stencil));
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glDeleteFramebuffers(1, &fbo);
+            m_write_since_barrier_ = true; // V3：清除写标记
         }
 
         void begin_render_pass([[maybe_unused]] const render_pass& render_pass, 
@@ -550,6 +650,13 @@ namespace opengl {
         gl_compute_pipeline* m_compute_pipeline = nullptr;
         gl_pipeline_layout* m_compute_layout = nullptr;
         std::vector<std::function<void()>> m_commands;
+
+        // V3：屏障去重状态（仅本命令缓冲区生命周期内有效）。
+        // m_last_barrier_mask_ 记录本段最近一次发射的屏障掩码；m_write_since_barrier_
+        // 记录其后是否出现新的资源写命令（dispatch/draw/copy/clear）。
+        // 新实例从 {mask=0, 无写} 起步 ⇒ 首个屏障因掩码不覆盖必发（跨实例保守失效，安全）。
+        GLbitfield m_last_barrier_mask_ = 0;
+        bool m_write_since_barrier_ = false;
     };
 
     // OpenGL命令池实现
