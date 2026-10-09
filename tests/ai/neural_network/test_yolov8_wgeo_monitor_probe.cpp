@@ -6,7 +6,7 @@
 //   cqglw_taa_assigner.cpp）在密集小 GT 图（nGT≥5，apple 数据集 GT 对角线小）
 //   下 kill 半径过小，产生大量「死正样本」（w_geo≈0：占 topk 槽但梯度被门控
 //   压零）；单框图（nGT=1，GT 大）不受影响。用 monitor_interval 零成本验证：
-//   短训 apple 2 epoch，抓 [CQGLW-TAA] MONITOR 行，按样本 num_gt 分桶对比
+//   短训 apple 抓 [CQGLW-TAA] MONITOR 行，按样本 num_gt 分桶对比
 //   正样本 w_geo 均值。
 //   并行假说②（topk 固定值正样本洪泛，用户已裁决为主线）：CQGLW_TAA 的 topk=13
 //   固定值在小 GT 密集场景过度分配正样本——单 GT 时 13 个质量可控，12 GT×13=156
@@ -15,17 +15,30 @@
 //   {正样本数, IoU<0.2 废框占比, t均}——小 GT 桶 waste 率显著高于大 GT 桶 →
 //   坐实，接近 → 降权（[TOPK-VERDICT] 行）。w_geo 假说历史说明保留在上（已定案=
 //   降权），本探针双轴并行、互不覆盖。
+//   并行假说③（尺度失配，本轮主验证对象）：train GT median diag 241.5px、
+//   小 GT(34-50px) 仅 1.6% → 预测被大目标主导 → 小 GT 周围预测框普遍过大 →
+//   IoU<0.2 洪泛。验证字段 = MONITOR 行 pgrs/pgrh[sml]（pred/GT 面积比：正样本锚
+//   预测框面积 / 所分配 GT 面积，按 GT 尺度桶聚合）——[SCALE-VERDICT] 行判读。
 //
 // ── 假说与判据（分桶均值；数据侧结论由人读 [WGEO-VERDICT] 行，探针只输出统计）──
 //   坐实：nGT≥5 桶 w_geo均 显著低于 nGT=1 桶（量级如 0.3 vs 0.8）；
 //   降权：两桶接近（同量级无明显差）。
 //   死锚佐证字段：wgeo<0.25=low/n（w_geo<0.25 = 回拉梯度不足满值四分之一，
 //   视作死正样本），按桶输出死锚占比均值。
-//   min_pos_iou 三臂对照判据树（0/0.1/0.2 三臂，验收看分配器行为不看任务指标；
-//   三要素 = pos/GT、waste、兜底率，[TOPK-VERDICT] 输出统计+指引不下结论）：
-//   ①小桶 pos/GT 显著降 + waste 显著降 + 兜底率<50% → 有效可长跑；
-//   ②pos/GT 降 + waste 降 + 兜底率>80% → 13换1不够；
-//   ③pos/GT 没降 → 查注入。
+//   尺度失配判据（[SCALE-VERDICT]）：面积比 6 箱箱界 [1,2,3,5,10)（含 <1 与 ≥10
+//   两开放箱）；小桶面积比中位箱 ≥3（即落 [3,5) 或更高）且三 epoch 同向 →
+//   尺度失配坐实、分配器方向到头；中位箱 ≤2 → 尺度失配降权、回批内相对剥夺——
+//   数据侧结论由人读。
+//
+// ── 三臂对照（WGEO_PROBE_ARM）──
+//   臂表（env 未设置 = base；非法值 _war 按 base）：
+//     base —— 无注入（缺省行为）；
+//     a2   —— tc.assigner_params["stage_a_score_ema"]=0.9（double）；
+//     both —— a2 两键再加 tc.assigner_params["min_pos_iou"]=0.2。
+//   tag=臂名（base/a2/both），产物 _wgeo_monitor_console_arm<tag>.txt、
+//   RUN_BEGIN marker [arm=<tag>]、生效配置行 arm=<tag> stage_a_score_ema=<v|none>
+//   min_pos_iou=<v|none>（两键同打，臂间自证）三处 tag 一致——三臂由父侧三次
+//   独立进程调用完成，臂隔离天然靠独立进程，跨臂串数据不可能。
 //
 // ── 机制 ──
 //   生产侧：cqglw_taa_assigner 的 MONITOR 行新增 num_gt（分桶用）、
@@ -33,17 +46,12 @@
 //   min/med/max px）与 gts/gtm/gtl（小<50/中50-150/大>150 三 GT 尺寸桶的
 //   {GT数, 正样本总数, 废框数(iou<0.2), t和}——topk 假说分桶字段）与
 //   fbk={}/{}/{}（三桶贪心兜底补入 GT 数，本窗口——兜底率=Σfbk/Σgt数，
-//   三臂判据树第三要素，识别「min_pos_iou 过滤后小 GT 全靠兜底补入」），
-//   全部纯诊断不碰数值路径。
-//   本探针：tc.assigner_params["monitor_interval"]=5 注入（白名单既有键，
-//   不动 yolov8_presets.h）。min_pos_iou 三臂分臂：环境变量
-//   WGEO_PROBE_MIN_POS_IOU（[0,1] 浮点；未设置=不注入走缺省 0=旧行为；
-//   解析失败/越域响亮 _war 按未设置处理——臂由父侧控制，不红不断言）生效时
-//   注入 tc.assigner_params["min_pos_iou"]（白名单既有键，configure read_float
-//   首跳 double 同型）。三臂（0/0.1/0.2）由父侧三次独立进程调用完成——不加
-//   epochs 参数化、不做多臂单进程循环，臂隔离天然靠独立进程；产物文件名与
-//   RUN_BEGIN 标记均带臂标签（tag=值串非 [0-9A-Za-z_-] 字符→'_'，如 0.1→"0_1"，
-//   未设置="def"），三臂产物互不覆盖、回退日志双门的唯一标记天然分臂。
+//   三臂判据树第三要素，识别「min_pos_iou 过滤后小 GT 全靠兜底补入」）与
+//   pgrs={}/{}/{}（三桶 pred/GT 面积比和）、pgrh[sml]=6 箱直方（箱序
+//   [<1,1-2,2-3,3-5,5-10,≥10]——尺度失配证据），全部纯诊断不碰数值路径。
+//   本探针：tc.assigner_params["monitor_interval"]=1 注入（白名单既有键，
+//   不动 yolov8_presets.h）——interval=1 全量 assign 覆盖 11/11 小GT图，
+//   日志量 ~1MB 可接受。分臂经环境变量 WGEO_PROBE_ARM（见上方三臂表）。
 //   控制台捕获双保险（照 test_yolov8_t_monitor_probe
 //   产物名先例，进程内完成）：
 //     ① MES::set_log_enable(true) + MES::set_output_callback 把每条控制台行
@@ -64,22 +72,42 @@
 //   741 = 511 train / 75 val / 155 test，split 在图内字段）/
 //   DetectDataset 4 参构造（coco + images，img_size 640 / cache 32）/
 //   YOLOV8N_JSON 预设 + operator_fusion=false（demo GPU 分支）/
-//   epochs=2、batch=16、device=RHI（DX12，初始化失败响亮红不回退）/
+//   epochs=3、batch=16、device=RHI（DX12，初始化失败响亮红不回退）/
 //   sgd lr=0.01 wd=0.0005、cosine + warmup 3（0.001→0.0001）/
-//   val_interval=0（不产 vis——验证非本探针目标，省时）/ seed=42 /
+//   val_interval=1（每 epoch 触发 val，抓 [VAL-VIS] summary meanBestIoU——
+//   val_samples 默认 4 不动）/ seed=42 /
 //   test_on_finish=false / model_name="wgeo_monitor_probe"（防路径互写）/
-//   assigner="cqglw_taa" + monitor_interval=5。
-//   期望行数：每样本恰 1 次 assign、511 train 图/epoch、节流 5 →
-//   两 epoch ≈200 行（密集桶大概率非空；若为空只告警不判失败）。
+//   assigner="cqglw_taa" + monitor_interval=1。
+//   期望行数：每样本恰 1 次 assign、511 train 图/epoch、interval=1 全量 →
+//   三 epoch 训练行 ≈1533（空 GT 训练样本缺号则再减）；val_interval=1 的 eval
+//   侧 MONITOR 行由去重 pass 丢弃（val_rows_dropped 打印可见，量级 ≈Σk，
+//   每 epoch ≤4 条）；epoch 换算 (assign_no-1)/511+1 仅对去重后保留行成立
+//   （日志量 ~1MB 可接受；覆盖 11/11 小GT图）。
+//
+// ── 解析与输出（本探针新增）──
+//   MonRow.assign_no（正则 第(\d+)次）→ epoch=(assign_no-1)/511+1
+//   （kTrainPerEpoch=511），供小桶分 epoch 三行（e1/e2/e3：gr均/中位箱/n）；
+//   pgrs/pgrh[sml] 解析入 ScaleBucket（pgr_sum/pgr_n/hist[6]）→ 桶表行
+//   gr均 + 中位箱（累计≥50% 的箱）+ P25/P75 箱；
+//   [VAL-VIS] summary 正则从捕获文本提取 samples/gtBoxes/meanBestIoU
+//   （stof 包 try/catch，解析失败计 val_bad 不入 bad——格式宽严不混），
+//   逐条打印 [VALSUM] epoch=? meanBestIoU=..（epoch 按 summary 出现顺序
+//   =epoch 1..N 推定），断言 summary 条数 ≥1（val_interval=1 后 3 轮必有）。
 //
 // ── 断言（结构性、从宽；统计型诊断不设金标手算，输出必须真实无编造）──
 //   数据集构造非空 + split 结构（741/511）/ build+run 成功 / loss 全有限 /
-//   MONITOR 行数>0 / 解析格式错误=0 / nGT=1 桶非空；
+//   MONITOR 行数>0 / 解析格式错误=0 / nGT=1 桶非空 / [VAL-VIS] summary ≥1 条；
 //   其余桶（2-4、≥5）为空只打告警不判失败（apple 训练集密集图采样可能不足）。
 //   行级不变式（GT 尺寸新字段与生产同二进制必有，违反=bad，不入 rows）：
 //   Σ三尺寸桶 GT 数==num_gt、Σ三尺寸桶 pos==n（既有 dead 正则的分母=mon_n）、
 //   每桶 gt_waste≤gt_pos、每桶 fb≤gt_n（兜底率分子不超分母——每 GT 每次
-//   assign 至多兜底 1 次，须在 n/gt_n 就位后判）；GT 尺度小/大桶至少一桶 pos>0，
+//   assign 至多兜底 1 次，须在 n/gt_n 就位后判）；
+//   面积比新字段同理：每桶 Σ6箱 ≤ 该桶正样本数 gt_pos[k]（每箱计数=1 个正锚、
+//   与 gt_pos 同刻递增，退化 GT 跳过故 ≤——⚠ 规格 (c) 原写 gt_n[k] 上界，但
+//   生产注释 (a) 写「直方总数 ≤ 该桶 pos」且 topk=13 下 pos≫gt_n 是常规，
+//   按 gt_n 判会让健康行大面积计 bad，故取 pos 语义，冲突已上报）、
+//   pgrs[k] ≥ 0 失败即 bad（均在 gt_n/n 就位后判）；
+//   GT 尺度小/大桶至少一桶 pos>0，
 //   否则只打告警不判失败（apple 覆盖不足时诚实告警）。
 //
 // ── 已知风险（仅记录，不改框架）──
@@ -119,6 +147,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace AI::neural_network;
@@ -126,8 +155,11 @@ using namespace AI::neural_network::training;
 
 namespace {
 
-constexpr int kEpochs = 2;              // 短训 1-2 epoch（本探针固定 2）
-constexpr int kMonitorInterval = 5;     // 分配聚合监控节流（生产键 monitor_interval）
+constexpr int kEpochs = 3;              // 短训 3 epoch（三臂同轮次；尺度失配需分 epoch 看稳定性）
+constexpr int kMonitorInterval = 1;     // 分配聚合监控节流（生产键 monitor_interval）——
+                                        // interval=1 全量 assign：覆盖 11/11 小GT图，
+                                        // 日志量 ~1MB 可接受
+constexpr int kTrainPerEpoch = 511;     // apple train split 图数（assign_no → epoch 换算用）
 constexpr int kBatchSize = 16;          // demo 默认 batch（同 attrib 探针）
 constexpr unsigned kSeed = 42;          // demo TrainConfig 默认 seed
 
@@ -141,60 +173,59 @@ std::string dataset_root() {
 std::string coco_path() { return dataset_root() + "/annotations/instances.json"; }
 std::string images_dir() { return dataset_root() + "/images"; }
 
-// ── min_pos_iou 三臂对照分臂（WGEO_PROBE_MIN_POS_IOU）──
-//   三臂（0/0.1/0.2）由父侧对本探针做三次独立进程调用完成——不加 epochs 参数化、
-//   不做多臂单进程循环，臂隔离天然靠独立进程。env 未设置 = 臂未生效：不注入
-//   min_pos_iou（分配器走缺省 0=关闭），与旧行为逐位兼容。
+// ── 三臂对照分臂（WGEO_PROBE_ARM ∈ {base, a2, both}）──
+//   臂表（见头注释）：base=无注入；a2=stage_a_score_ema=0.9；both=a2 两键再加
+//   min_pos_iou=0.2。未设置 = base（缺省行为）；非法值响亮 _war 按 base
+//   （臂由父侧控制，不红不断言）。三臂由父侧三次独立进程调用完成——不加
+//   epochs 参数化、不做多臂单进程循环，臂隔离天然靠独立进程。
 //   分臂目的：产物文件名与 RUN_BEGIN 标记都带臂标签，三臂产物互不覆盖、
 //   回退日志双门的唯一标记天然分臂——跨臂串数据不可能。
 struct ArmConfig {
-    bool active = false;     // env 解析成功且值域 [0,1] → 臂生效（注入 min_pos_iou）
-    double value = 0.0;      // 生效值（active 时有意义）
-    std::string value_str;   // 展示用值串（marker/生效配置行用；未设置显示 none）
-    std::string tag = "def"; // 产物/marker 分臂标签：未设置="def"；值串非
-                             // [0-9A-Za-z_-] 字符→'_'（0.1→"0_1"）
+    std::string tag = "base";   // 臂名（base/a2/both）：产物/marker/配置行三处同源
+    bool inject_a2 = false;     // a2/both：注入 stage_a_score_ema
+    bool inject_mpi = false;    // both：注入 min_pos_iou
+    // 生效值展示串（配置行用；未注入显示 none）
+    std::string a2_str = "none";
+    std::string mpi_str = "none";
 };
 ArmConfig g_arm;   // 全局缓存：set_up 先解析（open capture 前必须就位），测试体只读
 
-// 解析臂 env：严格全串消费 + finite + 值域 [0,1]；解析失败/越域响亮 _war 并按
-// 未设置处理（臂环境由父侧控制，不红不断言）；未设置（nullptr）静默按未设置。
+// 解析臂 env：WGEO_PROBE_ARM 严格匹配 base/a2/both；未设置（nullptr）= base；
+// 其余值响亮 _war 按 base（臂环境由父侧控制，不红不断言）。
 void parse_arm_env() {
-    const char* envv = std::getenv("WGEO_PROBE_MIN_POS_IOU");
-    if (!envv) return;   // 未设置 = 旧行为（不注入 min_pos_iou，缺省 0=关闭）
+    const char* envv = std::getenv("WGEO_PROBE_ARM");
+    if (!envv) return;   // 未设置 = base（g_arm 初值即 base 无注入）
     const std::string raw(envv);
-    // 首尾空白裁剪（展示/标签/解析共用，防 "0.1 " 使标签带空格非法文件名）
+    // 首尾空白裁剪（防 "a2 " 使标签带空格失配）
     size_t b = 0, e = raw.size();
     while (b < e && (raw[b] == ' ' || raw[b] == '\t' || raw[b] == '\r' || raw[b] == '\n')) ++b;
     while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t' || raw[e - 1] == '\r' ||
                      raw[e - 1] == '\n')) --e;
     const std::string trimmed = raw.substr(b, e - b);
-    // 严格解析：全串消费（尾随垃圾=解析失败）+ finite + [0,1]
-    char* end = nullptr;
-    const double v = trimmed.empty() ? 0.0 : std::strtod(trimmed.c_str(), &end);
-    const bool ok = !trimmed.empty() && end && *end == '\0' &&
-                    std::isfinite(v) && v >= 0.0 && v <= 1.0;
-    if (!ok) {
-        print(MES::_war,
-              "[wgeo-probe] WGEO_PROBE_MIN_POS_IOU 解析失败/越域: \"{}\""
-              "（要求 [0,1] 浮点、全串消费）——按未设置处理（不注入 min_pos_iou）",
-              raw);
+    if (trimmed == "base") return;   // 显式 base = 缺省行为
+    if (trimmed == "a2") {
+        g_arm.tag = "a2";
+        g_arm.inject_a2 = true;
+        g_arm.a2_str = "0.9";
         return;
     }
-    g_arm.active = true;
-    g_arm.value = v;
-    g_arm.value_str = trimmed;
-    // 臂标签：文件名安全——'.'→'_'（0.1→"0_1"），其余非 [0-9A-Za-z_-] 同置 '_'
-    g_arm.tag.clear();
-    for (char c : trimmed) {
-        const bool keep = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-                          (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
-        g_arm.tag.push_back(keep ? c : '_');
+    if (trimmed == "both") {
+        g_arm.tag = "both";
+        g_arm.inject_a2 = true;
+        g_arm.inject_mpi = true;
+        g_arm.a2_str = "0.9";
+        g_arm.mpi_str = "0.2";
+        return;
     }
-    if (g_arm.tag.empty()) g_arm.tag = "def";   // 防空标签（trim 后非空，理论不可达）
+    print(MES::_war,
+          "[wgeo-probe] WGEO_PROBE_ARM 非法: \"{}\""
+          "（合法值 base/a2/both）——按 base 处理（无注入）",
+          raw);
 }
 
 // 捕获产物（先例同款命名风格：build/_xxx_console.txt；进程内写入，外部亦可读）——
-// 分臂：恒带 _arm<tag> 后缀（未设置也带 _armdef，统一规则避免历史固定名文件
+// 分臂：恒带 _arm<tag> 后缀（未设置/非法按 base 时 tag="base"、产物 _armbase，
+// 三臂产物恒为 _armbase/_arma2/_armboth，统一规则避免历史固定名文件
 // 与新臂产物混入同一文件造成跨臂串数据）
 std::string capture_path() {
     return std::string(SOURCE_DIR) + "/build/_wgeo_monitor_console_arm" +
@@ -236,6 +267,8 @@ struct MonRow {
     float wgeo_mean = 0.0f;   // 该次 assign 窗口的 w_geo 均值
     int low = 0;              // w_geo<0.25 死锚计数
     int n = 0;                // 聚合正样本数（wgeo<0.25 的分母）
+    int assign_no = 0;        // 第N次 assign（epoch = (assign_no-1)/511+1，
+                              // kTrainPerEpoch=511——小桶分 epoch 用）
     // GT 尺度三桶（0=小<50px diag、1=中50-150、2=大>150；与生产 gts/gtm/gtl 对齐）
     int gt_n[3] = {0, 0, 0};        // 各桶 GT 数
     int gt_pos[3] = {0, 0, 0};      // 各桶正样本总数
@@ -243,6 +276,12 @@ struct MonRow {
     double gt_tsum[3] = {0.0, 0.0, 0.0};   // 各桶 t 和
     int fb[3] = {0, 0, 0};   // 各桶兜底补入 GT 数（fbk；兜底率=Σfb/Σgt_n 判据要素）
     float d_min = 0.0f, d_med = 0.0f, d_max = 0.0f;   // GT 对角线 min/med/max px
+    // pred/GT 面积比（尺度失配证据）：pgrs=各桶面积比和；pgrh=各桶 6 箱直方
+    // （箱序 [<1,1-2,2-3,3-5,5-10,≥10]，与生产 pgrh[sml] 逐字对齐）
+    double pgr_sum[3] = {0.0, 0.0, 0.0};
+    int pgr_hist[3][6] = {{0, 0, 0, 0, 0, 0},
+                          {0, 0, 0, 0, 0, 0},
+                          {0, 0, 0, 0, 0, 0}};
 };
 
 struct ParseResult {
@@ -265,6 +304,19 @@ ParseResult parse_monitor_text(const std::string& text) {
     static const std::regex re_bl(R"(gtl=(\d+)/(\d+)/(\d+)/([-+0-9.eE]+))");
     // 兜底补入三桶（fbk；与生产打印串逐字对齐，与 gts=/gtm=/gtl= 无前缀冲突）
     static const std::regex re_fb(R"(fbk=(\d+)/(\d+)/(\d+))");
+    // 面积比新字段（尺度失配）：第N次 assign 序号 + 三桶面积比和 + 三桶 6 箱直方
+    // 注：本正则字面含中文「第…次」，与上文「中文以泛化规避」的约定相冲突——
+    // 刻意保留：依赖生产侧 print 与本探针同仓同编码（UTF-8），按字节面匹配，
+    // 无跨编码移植需求；不改正则本体（改了反而失配生产串）。
+    static const std::regex re_no(R"(第(\d+)次)");
+    static const std::regex re_pgrs(
+        R"(pgrs=([-+0-9.eE]+)/([-+0-9.eE]+)/([-+0-9.eE]+))");
+    static const std::regex re_pgrhs(
+        R"(pgrhs=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+))");
+    static const std::regex re_pgrhm(
+        R"(pgrhm=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+))");
+    static const std::regex re_pgrhl(
+        R"(pgrhl=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+))");
     std::istringstream ss(text);
     std::string line;
     while (std::getline(ss, line)) {
@@ -272,6 +324,7 @@ ParseResult parse_monitor_text(const std::string& text) {
         ++pr.mon_lines;
         std::smatch m_gt, m_wg, m_dead;
         std::smatch m_diag, m_bs, m_bm, m_bl, m_fb;
+        std::smatch m_no, m_pgs, m_ph_s, m_ph_m, m_ph_l;
         if (!std::regex_search(line, m_gt, re_num_gt) ||
             !std::regex_search(line, m_wg, re_wgeo) ||
             !std::regex_search(line, m_dead, re_dead) ||
@@ -279,7 +332,12 @@ ParseResult parse_monitor_text(const std::string& text) {
             !std::regex_search(line, m_bs, re_bs) ||
             !std::regex_search(line, m_bm, re_bm) ||
             !std::regex_search(line, m_bl, re_bl) ||
-            !std::regex_search(line, m_fb, re_fb)) {
+            !std::regex_search(line, m_fb, re_fb) ||
+            !std::regex_search(line, m_no, re_no) ||
+            !std::regex_search(line, m_pgs, re_pgrs) ||
+            !std::regex_search(line, m_ph_s, re_pgrhs) ||
+            !std::regex_search(line, m_ph_m, re_pgrhm) ||
+            !std::regex_search(line, m_ph_l, re_pgrhl)) {
             // 新字段与生产同二进制必有；回退扫描受 RUN_BEGIN 门只取本运行行，
             // 无旧行兼容问题——任一正则缺失即格式错误
             ++pr.bad;
@@ -293,6 +351,7 @@ ParseResult parse_monitor_text(const std::string& text) {
         r.d_min = std::stof(m_diag[1].str());
         r.d_med = std::stof(m_diag[2].str());
         r.d_max = std::stof(m_diag[3].str());
+        r.assign_no = std::stoi(m_no[1].str());
         const std::smatch* bms[3] = {&m_bs, &m_bm, &m_bl};
         for (int k = 0; k < 3; ++k) {
             r.gt_n[k] = std::stoi((*bms[k])[1].str());
@@ -304,6 +363,17 @@ ParseResult parse_monitor_text(const std::string& text) {
         r.fb[0] = std::stoi(m_fb[1].str());
         r.fb[1] = std::stoi(m_fb[2].str());
         r.fb[2] = std::stoi(m_fb[3].str());
+        // 面积比和三桶（桶序同上）
+        r.pgr_sum[0] = std::stod(m_pgs[1].str());
+        r.pgr_sum[1] = std::stod(m_pgs[2].str());
+        r.pgr_sum[2] = std::stod(m_pgs[3].str());
+        // 6 箱直方三桶（pgrhs=小/0、pgrhm=中/1、pgrhl=大/2；箱序 [<1,1-2,2-3,3-5,5-10,≥10]）
+        const std::smatch* phs[3] = {&m_ph_s, &m_ph_m, &m_ph_l};
+        for (int k = 0; k < 3; ++k) {
+            for (int hb = 0; hb < 6; ++hb) {
+                r.pgr_hist[k][hb] = std::stoi((*phs[k])[hb + 1].str());
+            }
+        }
         if (r.num_gt <= 0) {   // 空 GT 不产 MONITOR，出现即格式异常
             ++pr.bad;
             continue;
@@ -317,6 +387,21 @@ ParseResult parse_monitor_text(const std::string& text) {
             r.gt_waste[0] > r.gt_pos[0] || r.gt_waste[1] > r.gt_pos[1] ||
             r.gt_waste[2] > r.gt_pos[2] ||
             r.fb[0] > r.gt_n[0] || r.fb[1] > r.gt_n[1] || r.fb[2] > r.gt_n[2]) {
+            ++pr.bad;
+            continue;
+        }
+        // 面积比不变式（在 gt_n/n 就位后判）：每桶 Σ6箱 ≤ 该桶正样本数
+        // （每箱计数=1 个正锚、与 gt_pos 同刻递增，退化 GT 跳过故 ≤；
+        //   规格原写 gt_n 上界与生产注释「直方总数 ≤ 该桶 pos」及 topk=13
+        //   正常数据冲突——gt_n 会被常规 pos≫gt_n 大面积误伤，取 pos 语义）；
+        // pgrs[k] ≥ 0（面积比和非负）
+        long long hist_sum[3] = {0, 0, 0};
+        for (int k = 0; k < 3; ++k) {
+            for (int hb = 0; hb < 6; ++hb) hist_sum[k] += r.pgr_hist[k][hb];
+        }
+        if (hist_sum[0] > r.gt_pos[0] || hist_sum[1] > r.gt_pos[1] ||
+            hist_sum[2] > r.gt_pos[2] ||
+            r.pgr_sum[0] < 0.0 || r.pgr_sum[1] < 0.0 || r.pgr_sum[2] < 0.0) {
             ++pr.bad;
             continue;
         }
@@ -334,6 +419,9 @@ ParseResult parse_monitor_text(const std::string& text) {
 }
 
 // 双保险②：捕获解析为 0 行时回退扫日志目录（_log 恒落盘），只挑 MONITOR 行。
+// ⚠ 改口（2026-10）：本回退只回捞 [CQGLW-TAA] MONITOR 行、不捞 [VAL-VIS]
+//   summary ⇒ 走回退路径时 cap_text 无 VAL-VIS、val_sums 可能为 0（此为回退
+//   路径的正常现象，非训练缺 val）；正常走捕获文件时不受影响。不改逻辑。
 // 回退语义 = 只可能命中本运行数据（双层门，缺一不取）：
 //   层① 文件 mtime ≥ g_ft_cutoff（set_up-2s）——非本运行期间写入的文件跳过；
 //   层② 文件内容含本运行唯一 g_run_marker——只取该标记行之后的 MONITOR 行，
@@ -529,35 +617,37 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
     tc.warmup_epochs = 3;
     tc.warmup_lr = 0.001f;
     tc.final_lr = 0.0001f;
-    tc.val_interval = 0;            // 不产 vis/评估——验证非本探针目标，省时
+    tc.val_interval = 1;            // 每 epoch 触发 val → 抓 [VAL-VIS] summary
+                                    // meanBestIoU（VALSUM 判据来源；val_samples 默认 4 不动）
     tc.visualize = false;
     tc.vis_cfg.enabled = false;
     tc.test_on_finish = false;
     tc.model_name = "wgeo_monitor_probe";   // 防 ModelManager 路径互写
     tc.assigner = "cqglw_taa";
     tc.assigner_params["monitor_interval"] = kMonitorInterval;
-    // 三臂注入：env 生效时注入 min_pos_iou（白名单既有键；configure read_float
-    // 首跳 any_cast<double> 同型直通）；未设置不注入 = 臂缺省 = 旧行为逐位兼容
-    if (g_arm.active) tc.assigner_params["min_pos_iou"] = g_arm.value;
+    // 三臂注入（WGEO_PROBE_ARM 见头注释臂表）：两键均为白名单既有键、
+    // configure read_float 首跳 double 同型直通；base 不注入 = 缺省行为
+    if (g_arm.inject_a2) tc.assigner_params["stage_a_score_ema"] = 0.9;
+    if (g_arm.inject_mpi) tc.assigner_params["min_pos_iou"] = 0.2;
 
+    // 生效配置行：两键同打（未注入打 none）——臂间自证「该臂注了什么」
     print(MES::_inf,
           "[wgeo-probe] 生效配置：epochs={} batch={} device=RHI lr={} opt={} "
           "sched={} warmup={} val_interval={} seed={} model_name={} assigner={} "
-          "monitor_interval={} min_pos_iou={}",
+          "monitor_interval={} arm={} stage_a_score_ema={} min_pos_iou={}",
           tc.epochs, tc.batch_size, tc.learning_rate, tc.optimizer,
           tc.lr_scheduler_type, tc.warmup_epochs, tc.val_interval, tc.seed,
           tc.model_name, *tc.assigner,
           std::any_cast<int>(tc.assigner_params["monitor_interval"]),
-          g_arm.active ? g_arm.value_str : std::string("none"));
+          g_arm.tag, g_arm.a2_str, g_arm.mpi_str);
 
     // ── 3) 训练 run（先布本运行唯一 RUN_BEGIN 标记：_log 级与 MONITOR 同通道
-    //    同文件落盘，供日志目录回退的行级切口只取本运行数据；[min_pos_iou=...]
-    //    段使标记按臂唯一——回退双门的行级切口天然分臂，跨臂串数据不可能）──
+    //    同文件落盘，供日志目录回退的行级切口只取本运行数据；[arm=...] 段
+    //    使标记按臂唯一——回退双门的行级切口天然分臂，跨臂串数据不可能）──
     g_run_marker = "[wgeo-probe] RUN_BEGIN " +
                    std::to_string(std::chrono::system_clock::now()
                                       .time_since_epoch().count()) +
-                   " [min_pos_iou=" +
-                   (g_arm.active ? g_arm.value_str : std::string("none")) + "]";
+                   " [arm=" + g_arm.tag + "]";
     print(MES::_log, "{}", g_run_marker);
     print(MES::_inf, "[wgeo-probe] ==================== 训练开始 ====================");
     auto r = trainer.run(ds, tc);
@@ -580,6 +670,7 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
 
     // ── 4) 解析捕获文本中的 MONITOR 行（捕获文件为主，内存缓冲/日志目录回退）──
     ParseResult pr;
+    std::string cap_text;   // 实际被解析的捕获文本（[VAL-VIS] summary 解析同源复用）
     {
         std::lock_guard<std::mutex> lk(g_cap_mtx);
         if (g_cap_file.is_open()) g_cap_file.flush();
@@ -587,9 +678,9 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
     {
         std::ifstream ifs(capture_path(), std::ios::binary);
         if (ifs.is_open()) {
-            std::string content((std::istreambuf_iterator<char>(ifs)),
-                                std::istreambuf_iterator<char>());
-            pr = parse_monitor_text(content);
+            cap_text.assign((std::istreambuf_iterator<char>(ifs)),
+                            std::istreambuf_iterator<char>());
+            pr = parse_monitor_text(cap_text);
         }
     }
     if (pr.mon_lines == 0) {
@@ -603,8 +694,13 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
         }
         pr = parse_monitor_text(mem_text);
         if (pr.mon_lines == 0) {
-            pr = parse_monitor_text(scan_monitor_from_log_dir());
+            cap_text = scan_monitor_from_log_dir();   // 回退源同步换（VALSUM 同源；
+                                                      // 回退只含 MONITOR 行、无
+                                                      // [VAL-VIS] ⇒ val_sums 可能 0）
+            pr = parse_monitor_text(cap_text);
             print(MES::_war, "[wgeo-probe] 捕获文件无 MONITOR 行，已回退日志目录扫描");
+        } else {
+            cap_text = std::move(mem_text);
         }
     }
     print(MES::_inf,
@@ -615,6 +711,115 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
     // 断言：MONITOR 行数>0 + 解析无格式错误（从宽：只判结构性）
     DEBUG_EXPECT_GT(pr.mon_lines, 0);
     DEBUG_EXPECT_EQ(pr.bad, 0);
+
+    // ── 4b) [VAL-VIS] summary 捕获解析（尺度失配任务侧佐证 meanBestIoU 走势）──
+    //    正则从同一捕获文本提取 samples/gtBoxes/meanBestIoU；stof 包 try/catch，
+    //    解析失败计 val_bad 不入 bad——MONITOR 格式严判与 VAL-VIS 宽判分离，
+    //    VAL-VIS 格式漂移不误伤 MONITOR 的 bad==0 断言。epoch 按 summary 行
+    //    出现顺序推定（val_interval=1 → 每 epoch 末 1 条，顺序即 1..N）。
+    struct ValSum { int epoch = 0; double mean_best_iou = 0.0; };
+    std::vector<ValSum> val_sums;
+    int val_bad = 0;   // VAL-VIS 解析失败计数（独立于 bad——格式宽严不混）
+    {
+        static const std::regex re_valvis(
+            R"(\[VAL-VIS\] summary samples=(\d+) gtBoxes=(\d+) meanBestIoU=([-+0-9.eE]+))");
+        std::istringstream vss(cap_text);
+        std::string vline;
+        while (std::getline(vss, vline)) {
+            if (vline.find("[VAL-VIS] summary") == std::string::npos) continue;
+            std::smatch vm;
+            if (!std::regex_search(vline, vm, re_valvis)) { ++val_bad; continue; }
+            try {
+                ValSum vs;
+                vs.epoch = static_cast<int>(val_sums.size()) + 1;   // 出现顺序=epoch 序
+                vs.mean_best_iou = std::stof(vm[3].str());   // stof 与生产 {:.6f} 同精度
+                val_sums.push_back(vs);
+            } catch (...) {
+                ++val_bad;   // 数值串异常（理论正则已挡）——计数不入 bad
+            }
+        }
+    }
+    for (const auto& vs : val_sums) {
+        print(MES::_inf, "[VALSUM] epoch={} meanBestIoU={:.6f}",
+              vs.epoch, vs.mean_best_iou);
+    }
+    if (val_bad > 0) {
+        print(MES::_war, "[wgeo-probe] [VAL-VIS] summary 解析失败={}（计 val_bad 不入 bad）",
+              val_bad);
+    }
+    // 断言：summary 条数 ≥1（val_interval=1 后 3 轮必有；0 → 响亮红）
+    DEBUG_EXPECT_GT(static_cast<int>(val_sums.size()), 0);
+    if (val_sums.empty()) {
+        print(MES::_err, "[wgeo-probe] [VAL-VIS] summary 0 条——val_interval=1 "
+              "应每 epoch 触发，判读缺任务侧佐证（epoch 按捕获顺序推定）");
+    }
+
+    // ── 4c) MONITOR 去重 pass（eval 侧污染剔除；质量门 4.4 规则，插在解析完成
+    //    之后、一切聚合之前——nGT 桶 accumulate / ScaleBucket / 小桶分epoch /
+    //    三个 VERDICT 全部只吃 pass2 保留行）──
+    //   污染机制：val_interval=1 时 evaluate_loss→assign_readonly 的浅拷贝
+    //   **每 val 样本新建**，各从真计数起打**同一个号** ⇒ 同号 val 行 ×k（每
+    //   epoch ≤4=k1/k2/k3），且 **val 恒在同号训练行之前打印**（e1 train 打
+    //   1..511 → e1 val 全打 512 ×k1 → e2 train 打 512..1022 → e2 val 全打
+    //   1023 ×k2 → e3 train 打 1023..1533 → e3 val 全打 1534 ×k3 全 >1533）。
+    //   重复号仅 512/1023（各 k+1 次，val 在前、train 在后）；空 GT 训练样本
+    //   缺号（计数连续但不打印）。
+    //   规则（按解析行序两遍）：
+    //     pass1：count[assign_no]++；last_line[assign_no] = 本行序号
+    //     pass2：保留 ⇔ assign_no ≤ kEpochs*kTrainPerEpoch(=1533)
+    //            且（count[n]==1 或 本行序号 == last_line[n]）
+    //            ——重复号只保留最后一次出现（末次=训练行；val 恒在同号训练行之前打印）
+    //   期望量级：丢弃 N≈Σk（每 epoch ≤4，k 依赖运行**不做断言**）；保留行
+    //   ≈1533−空GT缺号。val 行的解析与行级不变式仍在 parse 阶段照做（bad 照计），
+    //   去重只影响统计归属。
+    {
+        // pass1（按解析行序）：count / last_line
+        std::unordered_map<int, int> cnt;
+        std::unordered_map<int, int> last_line;
+        for (int i = 0; i < static_cast<int>(pr.rows.size()); ++i) {
+            const int no = pr.rows[i].assign_no;
+            ++cnt[no];
+            last_line[no] = i;
+        }
+        // pass2：保留 ⇔ no≤1533 且（count==1 或 本行==末次出现行号）
+        const int keep_max = kEpochs * kTrainPerEpoch;   // 1533
+        std::vector<MonRow> kept;
+        kept.reserve(pr.rows.size());
+        for (int i = 0; i < static_cast<int>(pr.rows.size()); ++i) {
+            const MonRow& r = pr.rows[i];
+            if (r.assign_no > keep_max) continue;   // e3 val 全打 1534：恒丢
+            if (cnt[r.assign_no] == 1 || last_line[r.assign_no] == i) {
+                kept.push_back(r);
+            }
+        }
+        const int dropped = static_cast<int>(pr.rows.size()) -
+                            static_cast<int>(kept.size());
+        pr.rows.swap(kept);   // 原地过滤：后续全部统计消费点只吃保留行
+        print(MES::_inf, "[wgeo-probe] val_rows_dropped={} 保留行={}",
+              dropped, static_cast<int>(pr.rows.size()));
+
+        // 残余歧义诊断（不断言）：边界号 n=k*511+1（k=1..kEpochs-1，即 512/1023）
+        for (int k = 1; k < kEpochs; ++k) {
+            const int bn = k * kTrainPerEpoch + 1;
+            const int c = cnt[bn];
+            if (c == 1) {
+                // count==1：无法区分「val 全空/全败（该唯一行是 train）」与
+                // 「train 空GT缺号（该唯一行是 val）」——单行按规则保留，仅打标；
+                // 典型反例 k1=1 且 train 缺号 → 走本诊断口，不误删不断言
+                print(MES::_war,
+                      "[wgeo-probe] 边界号 n={} count=1 → val_ambiguous=1"
+                      "（无法区分 val 全空/全败与 train 空GT缺号）", bn);
+            }
+            bool in_kept = false;
+            for (const auto& kr : pr.rows) {
+                if (kr.assign_no == bn) { in_kept = true; break; }
+            }
+            if (!in_kept) {
+                print(MES::_war,
+                      "[wgeo-probe] 边界号 n={} 在保留集中缺失（边界号缺行）", bn);
+            }
+        }
+    }
 
     // ── 5) 分桶统计 + 对照表 ──
     BucketSet bs;
@@ -648,8 +853,19 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
 
     // ── 5b) GT 尺度三桶聚合（topk=13 假说轴；跨行累加 per-GT 桶字段）──
     //    0=小<50px diag、1=中50-150、2=大>150（与生产 gts/gtm/gtl 同口径）
-    struct ScaleBucket { long long gt_inst = 0, pos = 0, waste = 0, fb = 0; double tsum = 0.0; };
+    //    pgr_sum/pgr_n/hist[6]：pred/GT 面积比（尺度失配轴）——pgr_n=参与统计的
+    //    面积比个数（Σ6箱，退化 GT 跳过故 ≤ pos）；hist 箱序 [<1,1-2,2-3,3-5,5-10,≥10]
+    struct ScaleBucket {
+        long long gt_inst = 0, pos = 0, waste = 0, fb = 0; double tsum = 0.0;
+        double pgr_sum = 0.0;              // 三桶面积比和（pgrs 跨行累加）
+        long long pgr_n = 0;               // 面积比个数（=Σ6箱）
+        long long hist[6] = {0, 0, 0, 0, 0, 0};   // 6 箱直方（跨行累加）
+    };
     ScaleBucket sb[3];
+    // 小桶分 epoch 聚合（e1/e2/e3，kTrainPerEpoch 换算 assign_no→epoch）
+    struct EpSmall { double pgr_sum = 0.0; long long pgr_n = 0; long long hist[6] = {0,0,0,0,0,0}; };
+    EpSmall ep_small[kEpochs];
+    int ep_out_of_range = 0;   // assign_no 换算 epoch 超 3 轮的行数（异常计数，仅告警）
     for (const auto& r : pr.rows) {
         for (int k = 0; k < 3; ++k) {
             sb[k].gt_inst += r.gt_n[k];
@@ -657,8 +873,35 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
             sb[k].waste += r.gt_waste[k];
             sb[k].tsum += r.gt_tsum[k];
             sb[k].fb += r.fb[k];   // 兜底补入（fbk）按桶累加
+            sb[k].pgr_sum += r.pgr_sum[k];
+            for (int hb = 0; hb < 6; ++hb) {
+                sb[k].hist[hb] += r.pgr_hist[k][hb];
+                sb[k].pgr_n += r.pgr_hist[k][hb];
+            }
+        }
+        // 小桶（尺度桶 0）分 epoch——尺度失配需跨 epoch 看中位箱稳定性
+        const int ep = (r.assign_no - 1) / kTrainPerEpoch + 1;
+        if (ep >= 1 && ep <= kEpochs) {
+            EpSmall& es = ep_small[ep - 1];
+            es.pgr_sum += r.pgr_sum[0];
+            for (int hb = 0; hb < 6; ++hb) {
+                es.hist[hb] += r.pgr_hist[0][hb];
+                es.pgr_n += r.pgr_hist[0][hb];
+            }
+        } else {
+            ++ep_out_of_range;
         }
     }
+    // 累计箱占比 ≥frac 的最小箱（中位箱/P25/P75）；pgr_n==0 → -1（打印 "-"/0 由调用方处理）
+    auto bin_at = [](const long long h[6], long long total, double frac) -> int {
+        if (total <= 0) return -1;
+        long long cum = 0;
+        for (int hb = 0; hb < 6; ++hb) {
+            cum += h[hb];
+            if (static_cast<double>(cum) >= frac * static_cast<double>(total)) return hb;
+        }
+        return 5;   // 浮点边界兜底（cum==total 必在循环内命中，理论不可达）
+    };
     const char* scale_names[3] = {"小(<50px)", "中(50-150px)", "大(>150px)"};
     for (int k = 0; k < 3; ++k) {
         const ScaleBucket& s = sb[k];
@@ -671,11 +914,21 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
         // 兜底率=兜底补入数/GT 实例数（gt_inst==0 按 0 计）——判据树第三要素
         const double fb_rate = s.gt_inst > 0
             ? static_cast<double>(s.fb) / static_cast<double>(s.gt_inst) : 0.0;
+        // 面积比：gr均=pgr_sum/pgr_n（pgr_n==0 打 0）；中位箱/P25/P75=累计占比
+        // ≥50%/25%/75% 的最小箱（箱序 [<1,1-2,2-3,3-5,5-10,≥10]；pgr_n==0 打 -）
+        const double pgr_avg = s.pgr_n > 0 ? s.pgr_sum / static_cast<double>(s.pgr_n) : 0.0;
+        const int b_med = bin_at(s.hist, s.pgr_n, 0.50);
+        const int b_p25 = bin_at(s.hist, s.pgr_n, 0.25);
+        const int b_p75 = bin_at(s.hist, s.pgr_n, 0.75);
         print(MES::_inf,
               "[wgeo-probe] GT尺度桶 {}：gt实例={} pos={} waste占比={:.4f} "
-              "t均={:.4f} pos每GT={:.4f} 兜底率={:.4f}",
+              "t均={:.4f} pos每GT={:.4f} 兜底率={:.4f} "
+              "gr均={:.4f} 中位箱={} P25箱={} P75箱={}",
               scale_names[k], s.gt_inst, s.pos, waste_rate, t_avg, pos_per_gt,
-              fb_rate);
+              fb_rate, pgr_avg,
+              b_med >= 0 ? std::to_string(b_med) : std::string("-"),
+              b_p25 >= 0 ? std::to_string(b_p25) : std::string("-"),
+              b_p75 >= 0 ? std::to_string(b_p75) : std::string("-"));
         if (s.pos == 0 || s.gt_inst == 0) {
             print(MES::_war,
                   "[wgeo-probe] GT尺度桶 {}：分母为 0（pos==0 或 gt实例==0），"
@@ -687,6 +940,23 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
     if (sb[0].pos == 0 && sb[2].pos == 0) {
         print(MES::_war, "[wgeo-probe] GT 尺度小/大桶 pos 均为 0——覆盖不足，"
               "topk 假说对照不可用（不判失败）");
+    }
+
+    // ── 5c) 小桶分 epoch 三行（尺度失配跨 epoch 稳定性：e1/e2/e3 各打一行）──
+    for (int e = 0; e < kEpochs; ++e) {
+        const EpSmall& es = ep_small[e];
+        const double avg = es.pgr_n > 0
+            ? es.pgr_sum / static_cast<double>(es.pgr_n) : 0.0;
+        const int b_med = bin_at(es.hist, es.pgr_n, 0.50);
+        print(MES::_inf,
+              "[wgeo-probe] 小桶分epoch e{}：gr均={:.4f} 中位箱={} n={}",
+              e + 1, avg,
+              b_med >= 0 ? std::to_string(b_med) : std::string("-"),
+              es.pgr_n);
+    }
+    if (ep_out_of_range > 0) {
+        print(MES::_war, "[wgeo-probe] assign_no 换算 epoch 超出 1..{} 的行数={}（异常计数，不判失败）",
+              kEpochs, ep_out_of_range);
     }
 
     // ── 6) 定案行（只忠实输出统计；数据侧结论由人读）──
@@ -732,6 +1002,43 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
           sb[1].gt_inst, sb[1].pos, sv_waste_rate[1], sv_t_avg[1],
           sb[2].gt_inst, sb[2].pos, sv_waste_rate[2], sv_t_avg[2],
           sv_fb_rate[0], sv_fb_rate[1], sv_fb_rate[2]);
+
+    // ── 尺度失配假说定案行（同风格：只输出统计+判读指引，不下结论）──
+    //   三桶 gr均/中位箱/P25..P75 + 分 epoch 小桶中位箱 + [VALSUM] 已单列
+    //   （val_interval=1 的 meanBestIoU 逐 epoch 打印在 [VALSUM] 行）
+    {
+        const double gr_avg[3] = {
+            sb[0].pgr_n > 0 ? sb[0].pgr_sum / static_cast<double>(sb[0].pgr_n) : 0.0,
+            sb[1].pgr_n > 0 ? sb[1].pgr_sum / static_cast<double>(sb[1].pgr_n) : 0.0,
+            sb[2].pgr_n > 0 ? sb[2].pgr_sum / static_cast<double>(sb[2].pgr_n) : 0.0};
+        int b_med[3], b_p25[3], b_p75[3];
+        for (int k = 0; k < 3; ++k) {
+            b_med[k] = bin_at(sb[k].hist, sb[k].pgr_n, 0.50);
+            b_p25[k] = bin_at(sb[k].hist, sb[k].pgr_n, 0.25);
+            b_p75[k] = bin_at(sb[k].hist, sb[k].pgr_n, 0.75);
+        }
+        int ep_med[3];
+        for (int e = 0; e < kEpochs; ++e) {
+            ep_med[e] = bin_at(ep_small[e].hist, ep_small[e].pgr_n, 0.50);
+        }
+        auto med_str = [](int b) -> std::string {
+            return b >= 0 ? std::to_string(b) : std::string("-");
+        };
+        print(MES::_inf,
+              "[SCALE-VERDICT] rows={} bad={} | 小: gr均={:.4f} 中位箱={} P25={} P75={} | "
+              "中: gr均={:.4f} 中位箱={} P25={} P75={} | "
+              "大: gr均={:.4f} 中位箱={} P25={} P75={} | "
+              "分epoch小桶中位箱: e1={} e2={} e3={} | [VALSUM] 已单列（{}条）| "
+              "判读（箱序 [<1,1-2,2-3,3-5,5-10,≥10]）：小桶中位箱 ≥3（即 [3,5) 或更高）"
+              "且三 epoch 同向 → 尺度失配坐实、分配器方向到头；中位箱 ≤2 → 尺度失配降权、"
+              "回批内相对剥夺（数据侧结论由人读，本探针只输出统计）",
+              pr.mon_lines, pr.bad,
+              gr_avg[0], med_str(b_med[0]), med_str(b_p25[0]), med_str(b_p75[0]),
+              gr_avg[1], med_str(b_med[1]), med_str(b_p25[1]), med_str(b_p75[1]),
+              gr_avg[2], med_str(b_med[2]), med_str(b_p25[2]), med_str(b_p75[2]),
+              med_str(ep_med[0]), med_str(ep_med[1]), med_str(ep_med[2]),
+              static_cast<int>(val_sums.size()));
+    }
     print(MES::_inf, "[wgeo-probe] ==================== 探针结束 ====================");
 }
 

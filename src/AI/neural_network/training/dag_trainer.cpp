@@ -1430,6 +1430,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     // best 跟踪基准：该轮 metric（本轮有 val_loss 看 val_loss，否则回退训练 avg_loss）
     // 创新低时立即用当前 operators 覆盖导出 _best；初始取最大值保证首轮必落盘一份 best
     float best_metric = std::numeric_limits<float>::max();
+    // 首次 best 导出成功的路径快照（路径恒定，仅记账一次，防 exported_files 重复行）
+    std::vector<std::string> best_export_paths;
     auto train_start = std::chrono::steady_clock::now();
 
     // ── 训练循环 ──
@@ -1867,10 +1869,15 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 // best 是增量优化产物：导出失败仅告警不中断训练——中断会让已完成的
                 // epoch 全部作废，而后续更低 metric 的轮次仍有机会覆盖出正确的 best
                 if (exported.ok()) {
-                    result.exported_files.insert(
-                        result.exported_files.end(),
-                        exported.value().begin(),
-                        exported.value().end());
+                    // 路径恒定（同名覆盖写），只在首次成功时记账一次：
+                    // 每次刷新都 append 会让 exported_files 刷出成片的重复 _best 行
+                    if (best_export_paths.empty()) {
+                        best_export_paths = std::move(exported.value());
+                        result.exported_files.insert(
+                            result.exported_files.end(),
+                            best_export_paths.begin(),
+                            best_export_paths.end());
+                    }
                 } else {
                     print(MES::_err, "DAGTrainer::run: best 模型导出失败（{}）",
                           exported.message());

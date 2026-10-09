@@ -509,6 +509,10 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     int pa_waste = 0;           // IoU<0.2 的正样本（废框）计数（没废框 = 0 照打）
     float pa_waste_sum_t = 0.0f;
 
+    // 诊断桶界（与审计清单 50/150 同值）——函数内命名常量作桶界唯一源：
+    // ⑤b 的 mon_gt_bk 分桶与 ⑤c 打印块的 b_gt 分桶共用，防两处字面量漂移
+    constexpr float kMonBkS = 50.0f, kMonBkM = 150.0f;   // 小<50px / 中50-150 / 大>150（GT 对角线 px）
+
     // ── 诊断插桩 ⑤b：MONITOR 分配时刻聚合（仅 mon_print 那次 assign 累积；窗口=该次 assign 内）──
     // 只读诊断：iou/soft/w_geo/t 均值来自本次已算值（阶段公式后的 target、geo_weight 现场值），
     // 不重算任何选择/权重；mon_print=false 时零累积零日志（默认 monitor_interval=0 恒 false）。
@@ -530,11 +534,25 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     // 供 ⑤c fbk 桶聚合算兜底率（判据用途：识别「min_pos_iou 过滤后小 GT
     // 靠兜底补入撑数」分支，即 13 垃圾换 1 垃圾的度量）
     std::vector<int> mon_gt_fb;
+    // pred/GT 面积比（尺度失配证据）：正样本锚的预测框面积 / 所分配 GT 面积，
+    // 按 GT 尺度桶聚合。和 + 6 箱直方（箱界 [1,2,3,5,10)，含 <1 与 ≥10 两开放箱）。
+    // 仅 mon_print 分配/累计；GT 面积 ≤0（退化）跳过（直方总数 ≤ 该桶 pos）。
+    std::vector<unsigned char> mon_gt_bk;   // 每 GT 桶下标 0小/1中/2大（桶界与 ⑤c 同源常量）
+    float mon_pgr_sum[3] = {0.0f, 0.0f, 0.0f};
+    int   mon_pgr_hist[18] = {0};           // [桶*6 + 箱]
     if (mon_print && num_gt > 0) {
         mon_gt_pos.assign(num_gt, 0);
         mon_gt_waste.assign(num_gt, 0);
         mon_gt_tsum.assign(num_gt, 0.0f);
         mon_gt_fb.assign(num_gt, 0);
+        // 每 GT 预分桶（与 ⑤c b_gt 判定同值同常量，防面积比累计与打印桶错位）
+        mon_gt_bk.assign(num_gt, 0);
+        for (size_t j = 0; j < num_gt; ++j) {
+            const Target& g = gt_targets[j];
+            const float dx = g.r - g.l, dy = g.b - g.t;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            mon_gt_bk[j] = static_cast<unsigned char>(d < kMonBkS ? 0 : (d <= kMonBkM ? 1 : 2));
+        }
     }
 
     // ── 阶段A soft 分层基准：per-GT【已选正样本】的 max IoU ──
@@ -600,6 +618,21 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                     ++mon_gt_pos[j];
                     mon_gt_tsum[j] += soft_a * w_geo;
                     if (iou_m[i][j] < 0.2f) ++mon_gt_waste[j];
+                    // pred/GT 面积比（尺度失配）——与 mon_gt_pos 同守卫同刻累计
+                    if (j < mon_gt_bk.size()) {
+                        const float pga = std::max(0.0f, pred_boxes[i][2] - pred_boxes[i][0])
+                                        * std::max(0.0f, pred_boxes[i][3] - pred_boxes[i][1]);
+                        const float gta = std::max(0.0f, gt_targets[j].r - gt_targets[j].l)
+                                        * std::max(0.0f, gt_targets[j].b - gt_targets[j].t);
+                        if (gta > 0.0f) {
+                            const float pgr = pga / gta;
+                            const int bk = mon_gt_bk[j];
+                            mon_pgr_sum[bk] += pgr;
+                            const int hb = pgr < 1.0f ? 0 : pgr < 2.0f ? 1 : pgr < 3.0f ? 2
+                                         : pgr < 5.0f ? 3 : pgr < 10.0f ? 4 : 5;
+                            ++mon_pgr_hist[bk * 6 + hb];
+                        }
+                    }
                 }
             }
             // 废框普查累计（仅诊断；t = soft×w 消费式现场值）
@@ -642,6 +675,21 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                     ++mon_gt_pos[j];
                     mon_gt_tsum[j] += soft_b * result.target_weights[i];
                     if (iou_m[i][j] < 0.2f) ++mon_gt_waste[j];
+                    // pred/GT 面积比（尺度失配）——与 mon_gt_pos 同守卫同刻累计
+                    if (j < mon_gt_bk.size()) {
+                        const float pga = std::max(0.0f, pred_boxes[i][2] - pred_boxes[i][0])
+                                        * std::max(0.0f, pred_boxes[i][3] - pred_boxes[i][1]);
+                        const float gta = std::max(0.0f, gt_targets[j].r - gt_targets[j].l)
+                                        * std::max(0.0f, gt_targets[j].b - gt_targets[j].t);
+                        if (gta > 0.0f) {
+                            const float pgr = pga / gta;
+                            const int bk = mon_gt_bk[j];
+                            mon_pgr_sum[bk] += pgr;
+                            const int hb = pgr < 1.0f ? 0 : pgr < 2.0f ? 1 : pgr < 3.0f ? 2
+                                         : pgr < 5.0f ? 3 : pgr < 10.0f ? 4 : 5;
+                            ++mon_pgr_hist[bk * 6 + hb];
+                        }
+                    }
                 }
             }
         }
@@ -761,6 +809,22 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                     mon_gt_tsum[j] += soft_fb;
                     if (best_iou < 0.2f) ++mon_gt_waste[j];
                     ++mon_gt_fb[j];   // fb：该 GT 本窗口被贪心兜底补入（每 GT 每次 assign 至多 1）
+                    // pred/GT 面积比（尺度失配）——与 mon_gt_pos 同守卫同刻累计；
+                    // 兜底锚 pred 索引为 best_i（非循环 i）
+                    if (j < mon_gt_bk.size()) {
+                        const float pga = std::max(0.0f, pred_boxes[best_i][2] - pred_boxes[best_i][0])
+                                        * std::max(0.0f, pred_boxes[best_i][3] - pred_boxes[best_i][1]);
+                        const float gta = std::max(0.0f, gt.r - gt.l)
+                                        * std::max(0.0f, gt.b - gt.t);
+                        if (gta > 0.0f) {
+                            const float pgr = pga / gta;
+                            const int bk = mon_gt_bk[j];
+                            mon_pgr_sum[bk] += pgr;
+                            const int hb = pgr < 1.0f ? 0 : pgr < 2.0f ? 1 : pgr < 3.0f ? 2
+                                         : pgr < 5.0f ? 3 : pgr < 10.0f ? 4 : 5;
+                            ++mon_pgr_hist[bk * 6 + hb];
+                        }
+                    }
                 }
             }
             // 首次详版：逐 GT 记录补入 anchor 的 IoU 与 soft（量级 = GT 数，可接受）
@@ -828,6 +892,11 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     // 0≤fbk[k]≤gt数[k]（每 GT 每次 assign 至多兜底 1 次）；判据用途：兜底率=
     // Σfbk/Σgt数——识别「min_pos_iou 过滤后小 GT 全靠兜底补入」（13 垃圾换 1 垃圾）
     // 分支，是三臂对照判据树的第三要素。
+    // pgrs=每桶 pred/GT 面积比和（均值=pgrs/Σ箱，Σ箱≤该桶 pos 因退化GT跳过）；
+    // pgrh[sml]=各桶 6 箱直方，箱序 [<1,1-2,2-3,3-5,5-10,≥10]（箱界 [1,2,3,5,10)
+    // 覆盖判据阈值 2/3——中位箱落 [3,5) 即「预测框面积 ≥3 倍 GT」）；
+    // 用途=尺度失配假说（小桶中位箱 ≥[3,5) 跨epoch稳定→坐实：预测被大目标主导、
+    // 小 GT 周围预测框普遍过大）。
     // 锚点指纹=正样本索引升序前 5 个 + 网格中心归一化 cx/cy（除以该次 assign 全体
     // anchor 中心的最大坐标，近似 [0,1]——anchor_centers 为像素坐标，assigner 不知图尺寸，
     // 用全图 anchor 最大中心做归一基准；不足 5 取全部）。
@@ -842,7 +911,8 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         const float inv_cx = max_cx > 0.0f ? 1.0f / max_cx : 1.0f;
         const float inv_cy = max_cy > 0.0f ? 1.0f / max_cy : 1.0f;
         // topk 假说 GT 尺度三桶（桶口径=用户判据的诊断常量，不开放配置：
-        // d<50 → 小桶、50≤d≤150 → 中桶、d>150 → 大桶；diag 口径与 geo_weight 同源）
+        // d<50 → 小桶、50≤d≤150 → 中桶、d>150 → 大桶；diag 口径与 geo_weight 同源；
+        // 桶界单源 kMonBkS/kMonBkM——与 ⑤b mon_gt_bk 预分桶同值，防两处漂移）
         int b_gt[3] = {0, 0, 0}, b_pos[3] = {0, 0, 0}, b_waste[3] = {0, 0, 0};
         int b_fb[3] = {0, 0, 0};   // 各桶兜底补入 GT 数（fbk；与 gts/gtm/gtl 同桶序）
         float b_tsum[3] = {0.0f, 0.0f, 0.0f};
@@ -853,7 +923,7 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
             const float dx = g.r - g.l, dy = g.b - g.t;
             const float d = std::sqrt(dx * dx + dy * dy);
             diags.push_back(d);
-            const int bk = d < 50.0f ? 0 : (d <= 150.0f ? 1 : 2);
+            const int bk = d < kMonBkS ? 0 : (d <= kMonBkM ? 1 : 2);
             ++b_gt[bk];
             // mon_gt_fb 与 mon_gt_pos 同门同尺寸一起 assign，共用同一守卫
             if (j < mon_gt_pos.size()) {
@@ -891,6 +961,10 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
               "gt_diag={:.1f}/{:.1f}/{:.1f}, gts={}/{}/{}/{:.6f}, "
               "gtm={}/{}/{}/{:.6f}, gtl={}/{}/{}/{:.6f}, "
               "fbk={}/{}/{}, "
+              "pgrs={:.3f}/{:.3f}/{:.3f}, "
+              "pgrhs={}/{}/{}/{}/{}/{}, "
+              "pgrhm={}/{}/{}/{}/{}/{}, "
+              "pgrhl={}/{}/{}/{}/{}/{}, "
               "锚点前5=[{}]",
               monitor_assign_count_, phase_b ? "B" : "A", result.num_pos,
               mon_iou_sum * inv_n, mon_soft_sum * inv_n, mon_wgeo_sum * inv_n,
@@ -900,6 +974,13 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
               b_gt[1], b_pos[1], b_waste[1], b_tsum[1],
               b_gt[2], b_pos[2], b_waste[2], b_tsum[2],
               b_fb[0], b_fb[1], b_fb[2],
+              mon_pgr_sum[0], mon_pgr_sum[1], mon_pgr_sum[2],
+              mon_pgr_hist[0], mon_pgr_hist[1], mon_pgr_hist[2],
+              mon_pgr_hist[3], mon_pgr_hist[4], mon_pgr_hist[5],
+              mon_pgr_hist[6], mon_pgr_hist[7], mon_pgr_hist[8],
+              mon_pgr_hist[9], mon_pgr_hist[10], mon_pgr_hist[11],
+              mon_pgr_hist[12], mon_pgr_hist[13], mon_pgr_hist[14],
+              mon_pgr_hist[15], mon_pgr_hist[16], mon_pgr_hist[17],
               anchors);
     }
 

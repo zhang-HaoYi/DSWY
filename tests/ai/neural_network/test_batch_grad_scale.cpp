@@ -468,7 +468,8 @@ DEBUG_TEST_F(batch_grad_scale_fixture, detect_bs1_vs_bs2_delta_mean) {
     DEBUG_EXPECT_TRUE(r0.ok() && r0.value().ok);
     if (!r0.ok() || !r0.value().ok) return;
     std::vector<float> w0;
-    DEBUG_EXPECT_TRUE(read_all_params(dir_0.path() / "init.json", w0));
+    // 两次保存语义（2026-10-07）：on_finish 导出改名 {model_name}_final.json
+    DEBUG_EXPECT_TRUE(read_all_params(dir_0.path() / "init_final.json", w0));
     if (w0.empty()) return;
 
     // ── run A：单样本（nb=1）；run B：同副本双样本（nb=2）──

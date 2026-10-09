@@ -236,8 +236,8 @@ static TrainConfig build_train_config(const TrainAppConfig& app_cfg) {
     return cfg;
 }
 
-/// 打印配置摘要
-static void print_config_summary(const TrainAppConfig& app_cfg) {
+/// 构建训练配置摘要文本（供确认菜单展示，不走控制台日志输出）
+static std::string build_config_summary(const TrainAppConfig& app_cfg) {
     std::ostringstream oss;
     oss << "\n============ 训练配置摘要 ============\n";
     oss << "模型名称:   " << app_cfg.model_name << "\n";
@@ -257,7 +257,7 @@ static void print_config_summary(const TrainAppConfig& app_cfg) {
     if (!app_cfg.export_onnx && !app_cfg.export_json && !app_cfg.export_yaml) oss << "无";
     oss << "\n";
     oss << "========================================\n";
-    LOG_INFO("{}", oss.str());
+    return oss.str();
 }
 
 // ==================== 参数配置菜单 ====================
@@ -516,15 +516,26 @@ static void start_training(TrainAppConfig& app_cfg) {
         return;
     }
 
-    LOG_INFO("打印配置摘要...");
-    print_config_summary(app_cfg);
-
-    LOG_INFO("显示确认菜单...");
+    // 确认菜单：配置摘要按行拆分为只读项内嵌展示，操作项位于摘要之后
     ui::interactive_menu confirm_menu;
-    confirm_menu.set_title("确认开始训练");
+    confirm_menu.set_title("训练配置确认");
+    confirm_menu.set_subtitle("请核对以下配置，选择是否开始训练");
+
+    int summary_count = 0;
+    std::istringstream summary_stream(build_config_summary(app_cfg));
+    std::string summary_line;
+    while (std::getline(summary_stream, summary_line)) {
+        // 跳过空行与纯等号装饰线（菜单边框已提供分隔，首个带文字的横幅保留作分节标题）
+        if (summary_line.find_first_not_of("= \t") == std::string::npos) continue;
+        confirm_menu.add_item(ui::menu_item(-1, "  " + summary_line, "", false));
+        ++summary_count;
+    }
+
     confirm_menu.add_item(ui::menu_item(1, "开始训练", "启动 YOLOv8 训练"));
     confirm_menu.add_item(ui::menu_item(2, "返回配置", "检查参数"));
     confirm_menu.add_item(ui::menu_item(0, "取消", "返回主菜单"));
+    // 初始选中"开始训练"，避免光标落在只读摘要行上
+    confirm_menu.set_selected_index(summary_count);
 
     auto confirm = confirm_menu.run();
     LOG_INFO("用户选择: action={}, selected_id={}", static_cast<int>(confirm.action), confirm.selected_id);
