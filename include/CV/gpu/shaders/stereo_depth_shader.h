@@ -50,6 +50,15 @@
 //            一致，无共享内存；一致性容差在着色器内固化（不加公有参数），
 //            无效输出沿用 -1000.0 哨兵
 //
+// EMA 着色器（k_stereo_ema_glsl，时域指数平滑）binding 布局：
+//   GLSL: [0] = cur_disp  (r32f, readonly，本帧视差 = lr 开时 combine 输出 /
+//                           lr 关时正向输出）
+//         [1] = hist_disp (r32f, readonly，历史视差 = 上一帧 EMA 输出，ping-pong 之一）
+//         [2] = out_disp  (r32f, writeonly，EMA 输出 = 下一帧的历史）
+//   uniform: push_constant_1_0 = width，push_constant_1_1 = height（全 int）；
+//            local_size 16×16；α/防拖影跳变阈值在着色器内固化（不加公有参数），
+//            逐像素分支语义见 k_stereo_ema_glsl 上方注释
+//
 // uniform 约束（沿用 AI 模块旧框架约束：uniform 必须命名为 push_constant_1_N，
 // 全部为 int 类型，经 set_push_constants 以 uint32 位模式上传、着色器内按 int 解读）：
 //   push_constant_1_0 = width          图像宽（像素，>0）
@@ -468,6 +477,70 @@ void main() {
         }
     }
     imageStore(out_disp, coord, vec4(final_disp, 0.0, 0.0, 1.0));
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Stereo Depth EMA（时域指数平滑，GLSL 430）
+// 职责：抑制面内逐像素视差噪点（"毛刺"）——立体匹配逐帧独立求解，同一静态
+//       表面相邻帧视差会小幅抖动，时域 EMA（当前帧 α 加权 + 历史 (1-α) 加权）
+//       把高频抖动摊平，静态场景输出更稳定。
+// 分支语义（为什么这样判）：
+//   - cur 无效（<= -999）→ 输出 cur：无效以本帧为准，不用旧值填洞——否则无效
+//     区会冻结上一帧有效值，产生"幽灵深度"；同时历史也不会被无效值污染。
+//   - hist 无效 → 输出 cur：首帧 / 纹理重建后无历史，直接采纳当前帧起步。
+//   - |cur - hist| > k_ema_max_jump → 输出 cur：大跳变 = 运动 / 遮挡边界 / 深度
+//     突变，混合会把新旧两层视差搅出拖影（ghosting），故直接采纳当前帧。
+//   - 其余 → EMA 混合，平滑正常抖动（抖动幅度 << k_ema_max_jump）。
+// binding: [0]=cur_disp, [1]=hist_disp, [2]=out_disp（均 r32f，见文件头布局说明）
+// uniform: push_constant_1_0..1_1（width, height，全部 int）
+// 【GLSL 铁律】局部变量名不得与 image uniform 同名或遮蔽（C1115 教训：内层
+//   同名声明会把 imageStore 第一参变成 float），故用 cur/hist/out_v。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_stereo_ema_glsl = R"(
+#version 430
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(r32f, binding = 0) uniform readonly  image2D cur_disp;   // 本帧视差（combine 输出或正向输出）
+layout(r32f, binding = 1) uniform readonly  image2D hist_disp;  // 历史视差（上一帧 EMA 输出，ping-pong）
+layout(r32f, binding = 2) uniform writeonly image2D out_disp;   // EMA 输出（下一帧的历史）
+
+// 【约束】uniform必须命名为push_constant_1_N，全部为int类型（旧框架约束）
+uniform int push_constant_1_0;  // width：图像宽
+uniform int push_constant_1_1;  // height：图像高
+
+// 无效哨兵判定阈值（与 combine 着色器同约定）：合法视差 |d| <= 96 远小于 999
+const float k_invalid_threshold = -999.0;
+// 当前帧权重 α：α=0.6 即新值占 60%，既有效抑制逐帧抖动又不过度滞后
+//（响应时间约 1/(1-α) ≈ 2.5 帧）。策略常量固化在着色器内，不新增公有参数
+const float k_ema_alpha = 0.6;
+// 防拖影最大跳变（像素）：新旧视差差超过它视为运动/遮挡边界/深度突变，
+// 不参与混合直接取当前帧，避免拖影
+const float k_ema_max_jump = 4.0;
+
+void main() {
+    int width  = push_constant_1_0;
+    int height = push_constant_1_1;
+
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= width || coord.y >= height) return;
+
+    // 局部变量名不得与 image uniform（cur_disp/hist_disp/out_disp）相同或遮蔽，
+    // 故用 cur/hist/out_v（真机 NVIDIA C1115 教训）
+    float cur  = imageLoad(cur_disp, coord).r;
+    float hist = imageLoad(hist_disp, coord).r;
+
+    float out_v;
+    if (cur <= k_invalid_threshold) {
+        out_v = cur;      // 本帧无效：以本帧为准（不用旧值填洞，历史保持不动）
+    } else if (hist <= k_invalid_threshold) {
+        out_v = cur;      // 无历史（首帧/重建后）：直接采纳当前帧起步
+    } else if (abs(cur - hist) > k_ema_max_jump) {
+        out_v = cur;      // 大跳变（运动/遮挡边界）：直接采纳，防拖影
+    } else {
+        out_v = k_ema_alpha * cur + (1.0 - k_ema_alpha) * hist;  // 正常 EMA 混合
+    }
+    imageStore(out_disp, coord, vec4(out_v, 0.0, 0.0, 1.0));
 }
 )";
 

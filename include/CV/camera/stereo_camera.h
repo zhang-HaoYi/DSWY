@@ -21,6 +21,7 @@ namespace rhi {
 class context;
 class device;
 class compute_shader_dispatcher;
+class texture;
 }
 
 namespace CV {
@@ -159,6 +160,17 @@ private:
     /** @brief 懒初始化 RHI OpenGL 管线（context + compute dispatcher），失败置永久失败标记；仅深度线程可调（GL 线程亲和） */
     bool ensure_gpu_pipeline();
 
+    /**
+     * @brief 确保 7 张常驻深度纹理存在且尺寸匹配（尺寸不变时零重建开销）
+     *
+     * 原实现每帧 create_texture 5 次、帧末随 unique_ptr 析构销毁——每帧一次
+     * 建/销纹理的 GL 对象开销纯属浪费。改为常驻复用：仅当任一张为 null 或
+     * 缓存尺寸 m_gpu_tex_w/h 与请求不符时才整批重建（含 EMA ping-pong 两张，
+     * 重建后历史置无效哨兵，EMA 分支自然按"无历史"起步）。仅深度线程可调。
+     * @return 是否可用（false = 创建失败，上层回退 CPU）
+     */
+    bool ensure_depth_textures(int w, int h);
+
     /** @brief 释放 RHI 资源（dispatcher / device / context） */
     void shutdown_gpu_pipeline();
 
@@ -206,6 +218,23 @@ private:
     std::shared_ptr<rhi::device> m_gpu_device;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_depth_dispatcher;
     std::unique_ptr<rhi::compute_shader_dispatcher> m_combine_dispatcher;  ///< combine 调度器（R2.2 左右一致性检验 pass；一个 dispatcher 只绑一个着色器，同一 device 的第二实例）
+
+    // ---- 以下 GPU 资源均为深度线程独占（GL 上下文线程亲和），采集线程不可触碰 ----
+    std::unique_ptr<rhi::compute_shader_dispatcher> m_ema_dispatcher;  ///< EMA 时域平滑调度器（第三段独立着色器，一个 dispatcher 只绑一个着色器）
+
+    // 7 张常驻深度纹理：尺寸不变时逐帧复用，消除原"每帧建/销 5 张纹理"的
+    // GL 对象开销；左右灰度每帧 upload（数据逐帧变），视差图由 shader 全覆盖写
+    std::unique_ptr<rhi::texture> m_left_tex;        ///< 左目灰度（r8，每帧 upload）
+    std::unique_ptr<rhi::texture> m_right_tex;       ///< 右目灰度（r8，每帧 upload）
+    std::unique_ptr<rhi::texture> m_fwd_disp_tex;    ///< 正向视差（r32f，shader 写）
+    std::unique_ptr<rhi::texture> m_rwd_disp_tex;    ///< 反向视差（r32f，shader 写）
+    std::unique_ptr<rhi::texture> m_final_disp_tex;  ///< 一致性合成视差（r32f，shader 写）
+    std::unique_ptr<rhi::texture> m_ema_tex_a;       ///< EMA 历史 ping-pong A（r32f，重建后置无效哨兵）
+    std::unique_ptr<rhi::texture> m_ema_tex_b;       ///< EMA 历史 ping-pong B（r32f，双纹理轮换使"上一帧输出"可作本帧输入读）
+
+    uint32_t m_gpu_tex_w = 0;  ///< 常驻纹理缓存宽（与请求不符才重建）
+    uint32_t m_gpu_tex_h = 0;  ///< 常驻纹理缓存高
+    bool m_ema_flip = false;   ///< ping-pong 历史侧选择：true 时 hist=B/out=A，readback 成功后翻转
 };
 
 } // namespace CV

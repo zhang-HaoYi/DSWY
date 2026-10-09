@@ -722,38 +722,24 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
 
     static bool gpu_error_logged = false;  // GPU 路径错误只打一次，避免逐帧刷屏
     try {
-        // RHI 纹理（GL 后端实现）：左/右灰度 r8 上传；输出 3 张 r32f 视差图
-        //（正向/反向/最终）——R2.2 左右一致性检验需要正反两张视差图在 GPU 上
-        // 合成，中间结果不读回 CPU，避免一次 PCIe 往返
-        const rhi::extents3d ext{static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
-        auto left_tex = m_depth_dispatcher->create_texture(
-            rhi::texture_type::texture_2d, rhi::texture_format::r8_unorm,
-            ext, 1, 1, rhi::texture_usage::storage);
-        auto right_tex = left_tex ? m_depth_dispatcher->create_texture(
-            rhi::texture_type::texture_2d, rhi::texture_format::r8_unorm,
-            ext, 1, 1, rhi::texture_usage::storage) : nullptr;
-        auto fwd_disp_tex = (left_tex && right_tex) ? m_depth_dispatcher->create_texture(
-            rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
-            ext, 1, 1, rhi::texture_usage::storage) : nullptr;
-        auto rwd_disp_tex = fwd_disp_tex ? m_depth_dispatcher->create_texture(
-            rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
-            ext, 1, 1, rhi::texture_usage::storage) : nullptr;
-        auto final_disp_tex = rwd_disp_tex ? m_combine_dispatcher->create_texture(
-            rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
-            ext, 1, 1, rhi::texture_usage::storage) : nullptr;
-        if (!left_tex || !right_tex || !fwd_disp_tex || !rwd_disp_tex || !final_disp_tex) {
-            if (!gpu_error_logged) {
-                print(MES::_err, "<StereoCamera> 创建 RHI 纹理失败，回退 CPU SGBM");
-                gpu_error_logged = true;
-            }
-            return false;
+        // RHI 常驻纹理（GL 后端实现）：左/右灰度 r8 每帧 upload；4 张 r32f 视差图
+        //（正向/反向/最终/EMA 输入）+ EMA ping-pong 两张由 shader 全覆盖写。
+        // ensure_depth_textures 惰性重建：尺寸不变时直接复用成员纹理，消除原
+        // 每帧 create_texture ×5 的建/销开销
+        if (!ensure_depth_textures(w, h)) {
+            return false;  // 创建失败已打日志（gpu_error_logged），回退 CPU
         }
+        auto& left_tex = m_left_tex;
+        auto& right_tex = m_right_tex;
+        auto& fwd_disp_tex = m_fwd_disp_tex;
+        auto& rwd_disp_tex = m_rwd_disp_tex;
+        auto& final_disp_tex = m_final_disp_tex;
         left_tex->upload_data(left_gray.data);   // r8_unorm ← CV_8UC1 逐字节
         right_tex->upload_data(right_gray.data);
 
-        // 三段 dispatch 共用的描述符集布局：3 个 storage image（对应着色器 binding 0/1/2）；
-        // dispatch 前必须 create_and_bind_descriptor_set，且单算子路径每次 dispatch 后
-        // 描述符集缓存被清空，故每段都要重新创建并绑定
+        // 四段 dispatch（正向/反向/combine/EMA）共用的描述符集布局：3 个 storage image
+        //（对应着色器 binding 0/1/2）；dispatch 前必须 create_and_bind_descriptor_set，
+        // 且单算子路径每次 dispatch 后描述符集缓存被清空，故每段都要重新创建并绑定
         const std::vector<rhi::descriptor_binding> bindings = {
             {0, rhi::descriptor_type::storage_image, 1, 0},
             {1, rhi::descriptor_type::storage_image, 1, 0},
@@ -879,16 +865,51 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
                 return false;
             }
             glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
-        }  // need_lr：关闭时反向/combine 均跳过，readback 直接取正向视差
+        }  // need_lr：关闭时反向/combine 均跳过，EMA 输入直接取正向视差
            //（第 1 段后的 image barrier 已保证 fwd_disp 就绪，无需额外同步）
 
-        disparity.create(h, w, CV_32FC1);
-        // 诊断开关分流：开启读一致性合成结果，关闭读正向视差图（见上方 need_lr 注释）
-        auto& readback_tex = need_lr ? final_disp_tex : fwd_disp_tex;
-        if (!readback_tex->readback_pixels(disparity.data, rhi::texture_format::r32_float,
-                                           0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) {
+        // ---------- 第 4 段 EMA：时域指数平滑 → out（下一帧历史，ping-pong 之一） ----------
+        // 抑制面内逐像素视差噪点（"毛刺"）：本帧视差与上一帧历史按 α 混合，
+        // 当前帧无效/无历史/大跳变（运动、遮挡边界）直接取当前帧（分支语义
+        // 详见 k_stereo_ema_glsl 注释）。输入按 need_lr 分流：lr 开取一致性
+        // 合成结果，关取正向视差
+        auto& ema_in = need_lr ? m_final_disp_tex : m_fwd_disp_tex;
+        auto& hist_tex = m_ema_flip ? m_ema_tex_b : m_ema_tex_a;
+        auto& out_tex = m_ema_flip ? m_ema_tex_a : m_ema_tex_b;
+        if (!m_ema_dispatcher->create_and_bind_descriptor_set(bindings)) {
+            if (!gpu_error_logged) {
+                print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
+                gpu_error_logged = true;
+            }
             return false;
         }
+        m_ema_dispatcher->bind_storage_image(0, &ema_in);
+        m_ema_dispatcher->bind_storage_image(1, &hist_tex);
+        m_ema_dispatcher->bind_storage_image(2, &out_tex);
+        m_ema_dispatcher->set_push_constants({
+            static_cast<uint32_t>(w),
+            static_cast<uint32_t>(h)
+        });
+        result = m_ema_dispatcher->dispatch_global(static_cast<uint32_t>(w),
+                                                   static_cast<uint32_t>(h));
+        if (!result.success) {
+            if (!gpu_error_logged) {
+                print(MES::_err, "<StereoCamera> 时域 EMA 平滑 dispatch 失败: {}，回退 CPU SGBM", result.error_message);
+                gpu_error_logged = true;
+            }
+            return false;
+        }
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
+        disparity.create(h, w, CV_32FC1);
+        // 读 EMA 平滑后的视差（原三元 readback 分流删除：EMA 段已按 need_lr 汇流到 out）
+        if (!out_tex->readback_pixels(disparity.data, rhi::texture_format::r32_float,
+                                      0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) {
+            return false;
+        }
+        // readback 成功后才翻转历史侧：dispatch/readback 失败不翻转，历史保持
+        // 上一帧有效值（避免失败帧的半成品污染下一帧的 hist 输入）
+        m_ema_flip = !m_ema_flip;
 
         // 散斑过滤：把面积 <= speckle_window_size 的小连通区域填为无效哨兵值
         // -1000.0（与着色器 k_disp_invalid 同值，远离合法视差范围）
@@ -918,6 +939,77 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
     }
 }
 
+bool StereoCamera::ensure_depth_textures(int w, int h) {
+    const uint32_t uw = static_cast<uint32_t>(w);
+    const uint32_t uh = static_cast<uint32_t>(h);
+
+    // 快路径：7 张齐全且尺寸匹配 → 直接复用（尺寸不变时每帧零 create_texture，
+    // 消除原每帧建/销 5 张纹理的 GL 对象开销）
+    if (m_left_tex && m_right_tex && m_fwd_disp_tex && m_rwd_disp_tex &&
+        m_final_disp_tex && m_ema_tex_a && m_ema_tex_b &&
+        m_gpu_tex_w == uw && m_gpu_tex_h == uh) {
+        return true;
+    }
+
+    static bool tex_error_logged = false;  // 纹理创建失败只打一次，避免逐帧刷屏
+
+    // 任一缺失或尺寸不符 → 整批重建（避免新旧尺寸混用导致读写越界）；
+    // 先清尺寸缓存：重建失败时保持 0，下一帧必然重入本分支
+    m_left_tex.reset();
+    m_right_tex.reset();
+    m_fwd_disp_tex.reset();
+    m_rwd_disp_tex.reset();
+    m_final_disp_tex.reset();
+    m_ema_tex_a.reset();
+    m_ema_tex_b.reset();
+    m_gpu_tex_w = 0;
+    m_gpu_tex_h = 0;
+
+    const rhi::extents3d ext{uw, uh, 1};
+    m_left_tex = m_depth_dispatcher->create_texture(
+        rhi::texture_type::texture_2d, rhi::texture_format::r8_unorm,
+        ext, 1, 1, rhi::texture_usage::storage);
+    m_right_tex = m_depth_dispatcher->create_texture(
+        rhi::texture_type::texture_2d, rhi::texture_format::r8_unorm,
+        ext, 1, 1, rhi::texture_usage::storage);
+    m_fwd_disp_tex = m_depth_dispatcher->create_texture(
+        rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
+        ext, 1, 1, rhi::texture_usage::storage);
+    m_rwd_disp_tex = m_depth_dispatcher->create_texture(
+        rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
+        ext, 1, 1, rhi::texture_usage::storage);
+    m_final_disp_tex = m_depth_dispatcher->create_texture(
+        rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
+        ext, 1, 1, rhi::texture_usage::storage);
+    m_ema_tex_a = m_depth_dispatcher->create_texture(
+        rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
+        ext, 1, 1, rhi::texture_usage::storage);
+    m_ema_tex_b = m_depth_dispatcher->create_texture(
+        rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
+        ext, 1, 1, rhi::texture_usage::storage);
+
+    if (m_ema_tex_a && m_ema_tex_b) {
+        // EMA 历史初始化为无效哨兵：首帧/重建后 hist 判无效分支自然取 cur，
+        // 无需额外首帧标志
+        std::vector<float> invalid(static_cast<size_t>(uw) * uh, -1000.f);
+        m_ema_tex_a->upload_data(invalid.data());
+        m_ema_tex_b->upload_data(invalid.data());
+    }
+
+    // 7 张全部创建成功才算成功，任一失败回退 CPU（下次调用因尺寸缓存为 0 重试）
+    if (!m_left_tex || !m_right_tex || !m_fwd_disp_tex || !m_rwd_disp_tex ||
+        !m_final_disp_tex || !m_ema_tex_a || !m_ema_tex_b) {
+        if (!tex_error_logged) {
+            print(MES::_err, "<StereoCamera> 创建 RHI 纹理失败，回退 CPU SGBM");
+            tex_error_logged = true;
+        }
+        return false;
+    }
+    m_gpu_tex_w = uw;
+    m_gpu_tex_h = uh;
+    return true;
+}
+
 bool StereoCamera::ensure_gpu_pipeline() {
     // GL 上下文与创建线程亲和：管线只允许在专用深度线程上创建与使用
     if (std::this_thread::get_id() != m_depth_thread_id) return false;
@@ -930,7 +1022,7 @@ bool StereoCamera::ensure_gpu_pipeline() {
         return false;
     }
 
-    // R2 真机崩溃修复：五步创建链中 rhi 内部会抛异常——gl_shader 构造函数在着色器
+    // R2 真机崩溃修复：六步创建链中 rhi 内部会抛异常——gl_shader 构造函数在着色器
     // 编译/链接失败时 throw rhi_error（gl_shader.h，rhi_error 继承 std::runtime_error），
     // 而 set_shader / 本函数 / 深度线程入口此前均无捕获，异常从 std::thread 入口逃逸
     // 即 std::terminate 崩进程（真机二轮崩溃窗口"上下文初始化成功之后、管线就绪之前"
@@ -954,7 +1046,7 @@ bool StereoCamera::ensure_gpu_pipeline() {
             m_gpu_failed = true;
             return false;
         }
-        print(MES::_inf, "<StereoCamera> [GPU] 步1/5 上下文初始化成功 {} ms", elapsed_ms(gpu_start));
+        print(MES::_inf, "<StereoCamera> [GPU] 步1/6 上下文初始化成功 {} ms", elapsed_ms(gpu_start));
 
         step = "获取 OpenGL 设备";
         m_gpu_device = m_gpu_context->get_device();
@@ -964,7 +1056,7 @@ bool StereoCamera::ensure_gpu_pipeline() {
             m_gpu_failed = true;
             return false;
         }
-        print(MES::_inf, "<StereoCamera> [GPU] 步2/5 获取设备成功 {} ms", elapsed_ms(gpu_start));
+        print(MES::_inf, "<StereoCamera> [GPU] 步2/6 获取设备成功 {} ms", elapsed_ms(gpu_start));
 
         step = "初始化主计算调度器";
         m_depth_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
@@ -974,7 +1066,7 @@ bool StereoCamera::ensure_gpu_pipeline() {
             m_gpu_failed = true;
             return false;
         }
-        print(MES::_inf, "<StereoCamera> [GPU] 步3/5 主调度器初始化成功 {} ms", elapsed_ms(gpu_start));
+        print(MES::_inf, "<StereoCamera> [GPU] 步3/6 主调度器初始化成功 {} ms", elapsed_ms(gpu_start));
 
         step = "编译主着色器（stereo_depth）";
         rhi::compute_shader_config config;
@@ -988,7 +1080,7 @@ bool StereoCamera::ensure_gpu_pipeline() {
             m_gpu_failed = true;
             return false;
         }
-        print(MES::_inf, "<StereoCamera> [GPU] 步4/5 主着色器编译成功 {} ms", elapsed_ms(gpu_start));
+        print(MES::_inf, "<StereoCamera> [GPU] 步4/6 主着色器编译成功 {} ms", elapsed_ms(gpu_start));
 
         // combine 调度器（R2.2 左右一致性检验 pass）：一个 dispatcher 只绑定一个着色器，
         // 正/反匹配与一致性合成需要两个着色器，故在同一 device 上建第二个 dispatcher。
@@ -1015,7 +1107,32 @@ bool StereoCamera::ensure_gpu_pipeline() {
             m_gpu_failed = true;
             return false;
         }
-        print(MES::_inf, "<StereoCamera> [GPU] 步5/5 combine 调度器+着色器就绪 {} ms", elapsed_ms(gpu_start));
+        print(MES::_inf, "<StereoCamera> [GPU] 步5/6 combine 调度器+着色器就绪 {} ms", elapsed_ms(gpu_start));
+
+        // EMA 调度器（时域指数平滑 pass）：第三个着色器需要独立 dispatcher
+        //（一个 dispatcher 只绑一个着色器），失败清理模式与 combine 完全一致
+        step = "初始化 EMA 调度器";
+        m_ema_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
+        if (!m_ema_dispatcher->initialize(m_gpu_device)) {
+            print(MES::_war, "<StereoCamera> 初始化时域平滑调度器失败，深度计算使用 CPU SGBM");
+            shutdown_gpu_pipeline();
+            m_gpu_failed = true;
+            return false;
+        }
+
+        step = "编译 EMA 着色器（stereo_depth_ema）";
+        rhi::compute_shader_config ema_config;
+        ema_config.shader_source = CV::gpu::shaders::k_stereo_ema_glsl;
+        ema_config.local_size_x = 16;
+        ema_config.local_size_y = 16;
+        ema_config.name = "stereo_depth_ema";
+        if (!m_ema_dispatcher->set_shader(ema_config)) {
+            print(MES::_war, "<StereoCamera> 编译时域平滑着色器失败，深度计算使用 CPU SGBM");
+            shutdown_gpu_pipeline();
+            m_gpu_failed = true;
+            return false;
+        }
+        print(MES::_inf, "<StereoCamera> [GPU] 步6/6 EMA 调度器+着色器就绪 {} ms", elapsed_ms(gpu_start));
 
         m_gpu_ready = true;
         print(MES::_inf, "<StereoCamera> RHI OpenGL 深度计算管线就绪");
@@ -1050,6 +1167,18 @@ void StereoCamera::shutdown_gpu_pipeline() {
     m_gpu_ready = false;
     m_depth_dispatcher.reset();
     m_combine_dispatcher.reset();  // R2.2 一致性检验调度器随主调度器一并释放
+    m_ema_dispatcher.reset();      // EMA 时域平滑调度器一并释放
+    // 常驻深度纹理随管线销毁：尺寸缓存清零，下次进入 stereo_depth_gpu 必然
+    // 重入 ensure_depth_textures 整批重建（避免拿到已销毁的陈旧纹理）
+    m_left_tex.reset();
+    m_right_tex.reset();
+    m_fwd_disp_tex.reset();
+    m_rwd_disp_tex.reset();
+    m_final_disp_tex.reset();
+    m_ema_tex_a.reset();
+    m_ema_tex_b.reset();
+    m_gpu_tex_w = 0;
+    m_gpu_tex_h = 0;
     m_gpu_device.reset();
     m_gpu_context.reset();  // 上下文析构时自行释放 GL 资源（深度线程退出前已解除当前绑定）
 }
