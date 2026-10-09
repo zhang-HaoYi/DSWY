@@ -174,7 +174,7 @@
 //     落选」的零监督区负样本（is_cand 额外要求 IoU>0 ⇒ 恰把目标负样本排除）。
 //     只影响 6b 步负样本权重填充，正样本/兜底/状态机一律不动。
 //
-// 参数（configure 键，17 键全开）：
+// 参数（configure 键，18 键全开）：
 //   topk(13) alpha(0.5) beta(6.0) eps(1e-9)
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
 //   boost_ema(0.9) soft_gamma(6.0)（阶段A soft 质量分层幂次 γ）
@@ -192,8 +192,14 @@
 //   falloff_skip_starved_gt(false)（R3b：饥饿 GT 中心区负样本豁免 falloff 加权）
 //   monitor_interval(0)（分配时刻聚合监控节流：每 N 次 assign 打一条 [CQGLW-TAA] MONITOR；
 //     输出含 num_gt（样本 GT 数，供密集度分桶）与 wgeo<0.25 死锚计数（回拉梯度不足
-//     满值四分之一的正样本）；0 = 完全关闭（默认，零新增日志、与未加插桩逐位一致）；
-//     <0 拒收保 0；只读诊断——不参与任何选择/权重/状态机计算）
+//     满值四分之一的正样本）、gt_diag（该样本全部 GT 对角线 min/med/max px）与
+//     gts/gtm/gtl（小<50/中50-150/大>150 三 GT 尺寸桶的 {GT数, 正样本, 废框, t和}
+//     ——topk=13 固定值假说的分桶诊断）；0 = 完全关闭（默认，零新增日志、与未加插桩
+//     逐位一致）；<0 拒收保 0；只读诊断——不参与任何选择/权重/状态机计算）
+//   min_pos_iou(0)（正样本 IoU 下限：阶段A/B 选样时 IoU < 该值的候选不进正样本集
+//     （order/iou 两 conflict 分支同样生效）；贪心兜底不受此键过滤（饥饿 GT 兜底
+//     照常补 1 锚防零正样本）；0 = 关闭（缺省，与未加此键逐位一致）；
+//     值域 [0,1]，非法（<0/>1/NaN）拒收保 0）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -250,6 +256,7 @@ public:
     bool greedy_fallback() const { return greedy_fallback_; }
     bool falloff_skip_starved_gt() const { return falloff_skip_starved_gt_; }   // R3b 饥饿豁免开关（默认 false）
     int monitor_interval() const { return monitor_interval_; }                  // 分配聚合监控节流（0=关闭，默认）
+    float min_pos_iou() const { return min_pos_iou_; }                          // 正样本 IoU 下限（0=关闭）
     // A→B 阶段切换累计次数（诊断插桩用；每次 ema_ 由「门关」跨到「门开」+1）
     int phase_switch_count() const { return phase_switch_count_; }
     // 阶段A 内 assign 累计次数（废框普查心跳计数；供测试断言计数增长）
@@ -355,6 +362,7 @@ private:
     bool greedy_fallback_ = true;    // 贪心兜底：逐 GT——正常选择后该 GT 零正样本时按最大 IoU 补入（R3a）
     bool falloff_skip_starved_gt_ = false;   // R3b：饥饿 GT 中心区负样本豁免 falloff 加权（false = 现行为）
     int monitor_interval_ = 0;       // 分配聚合监控节流：每 N 次 assign 打一条 MONITOR；0=完全关闭（默认，零日志零行为变化）
+    float min_pos_iou_ = 0.0f;       // 正样本 IoU 下限：阶段A/B 选样时 IoU<该值的候选不进正样本集（order/iou 两分支同）；贪心兜底不受此键过滤；0=关闭（缺省位级保旧）；[0,1]，非法拒收保 0
 
     // ─── 状态机（mutable：assign() 为 const）───
     mutable float ema_ = 1.0f;           // negMax 的 EMA；初值 1.0 = 门关，保护前期

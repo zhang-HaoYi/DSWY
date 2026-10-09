@@ -1106,8 +1106,9 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_TRUE(json.find("\"num_classes\"") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"reg_max\"") != std::string::npos);
     // 随②回环语义变更：非分母运行键 + 白名单成员键全部序列化（原 npos 反向钉子翻红）
-    // 白名单 21 键（原 18 + denom_scope→19，2026-10-07 R2 +2：stage_a_score_ema/
-    // conflict_rule——仅计数口径更新，数值金标不动）：成员键四键 = cls_monitor_interval/
+    // 白名单 22 键（原 18 + denom_scope→19，2026-10-07 R2 +2：stage_a_score_ema/
+    // conflict_rule→21，本轮 +1：min_pos_iou→22——仅计数口径更新，数值金标不动）：
+    // 成员键四键 = cls_monitor_interval/
     // pos_cls_denom/neg_cls_denom/denom_scope，均写当前生效值
     DEBUG_EXPECT_TRUE(json.find("\"cls_loss_on_negatives\":true") != std::string::npos);
     DEBUG_EXPECT_TRUE(json.find("\"block_order\":\"cls_first\"") != std::string::npos);
@@ -1116,7 +1117,7 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
     DEBUG_EXPECT_TRUE(json.find("\"pos_cls_denom\":0") != std::string::npos);
     // neg 缺省态原值 -1 照写，回环 setup 后行为等价（读回处 v<0 → 保 -1）
     DEBUG_EXPECT_TRUE(json.find("\"neg_cls_denom\":-1") != std::string::npos);
-    // denom_scope（白名单 21 键末键）缺省态 "sample" 照写（非法值拒收保 sample 的缺省语义）
+    // denom_scope（白名单 22 键末键）缺省态 "sample" 照写（非法值拒收保 sample 的缺省语义）
     DEBUG_EXPECT_TRUE(json.find("\"denom_scope\":\"sample\"") != std::string::npos);
     // R2 两新键（map-only 有才写）：本例未注入 → 缺省不出现（缺省位级行为不变的正向钉子）
     DEBUG_EXPECT_TRUE(json.find("\"stage_a_score_ema\"") == std::string::npos);
@@ -1182,6 +1183,46 @@ DEBUG_TEST_F(yolov8_loss_tgd_fixture, output_format_and_serialize) {
             DEBUG_EXPECT_STREQ(cq4->conflict_rule().c_str(), "iou");
         }
         std::cout << "[B4-R2] json3=" << s3.value() << std::endl;
+    }
+
+    // ── min_pos_iou 回环（本轮 +1，2026-10-07）：map-only 透传同款——serialize
+    //    字符串断言 + 分配器访问器读回（白名单透传 → configure 生效的直接证据）
+    //    + parse→重建→二次 serialize 逐字节一致，末尾缺省反向钉子（未注入实例
+    //    不出现该键，与上方 stage_a_score_ema/conflict_rule 同款）──
+    //    值取 0.3（double 注入 = JSON number 同型）：map 存原始 double 0.3，
+    //    ostringstream 默认精度（6 位有效数字）输出 "0.3"；parse 回 stod("0.3")
+    //    = double 0.3 → 二次序列化同 token，逐字节可比。
+    {
+        ensure_cqglw_registered();
+        auto pm = mid_params("cqglw_taa");
+        pm["min_pos_iou"] = 0.3;                    // double = JSON number 同型
+        Yolov8Loss l5;
+        DEBUG_EXPECT_TRUE(l5.setup(pm).ok());
+        auto s5 = l5.serialize_config();
+        DEBUG_EXPECT_TRUE(s5.ok());
+        DEBUG_EXPECT_TRUE(s5.value().find("\"min_pos_iou\":0.3") != std::string::npos);
+        // 分配器访问器读回（白名单透传 → configure 生效）
+        auto* cq5 = dynamic_cast<CqglwTaaAssigner*>(l5.assigner().get());
+        DEBUG_EXPECT_TRUE(cq5 != nullptr);
+        if (cq5) DEBUG_EXPECT_FLOAT_EQ(cq5->min_pos_iou(), 0.3f, 1e-6f);
+        // 回环：parse → 新实例 setup → serialize 逐字节一致 + 访问器读回
+        auto rpm = parse_loss_json_flat(s5.value());
+        DEBUG_EXPECT_TRUE(rpm.count("min_pos_iou") == 1);
+        Yolov8Loss l6;
+        DEBUG_EXPECT_TRUE(l6.setup(rpm).ok());
+        auto s6 = l6.serialize_config();
+        DEBUG_EXPECT_TRUE(s6.ok());
+        DEBUG_EXPECT_TRUE(s6.value() == s5.value());
+        auto* cq6 = dynamic_cast<CqglwTaaAssigner*>(l6.assigner().get());
+        DEBUG_EXPECT_TRUE(cq6 != nullptr);
+        if (cq6) DEBUG_EXPECT_FLOAT_EQ(cq6->min_pos_iou(), 0.3f, 1e-6f);
+        // 缺省反向钉子：未注入实例 serialize 不含 min_pos_iou（map-only 有才写）
+        Yolov8Loss ldef;
+        DEBUG_EXPECT_TRUE(ldef.setup(mid_params("cqglw_taa")).ok());
+        auto sdef = ldef.serialize_config();
+        DEBUG_EXPECT_TRUE(sdef.ok());
+        DEBUG_EXPECT_TRUE(sdef.value().find("\"min_pos_iou\"") == std::string::npos);
+        std::cout << "[B4-minpos] json5=" << s5.value() << std::endl;
     }
 }
 

@@ -37,6 +37,7 @@
 #include <memory>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <any>
 
@@ -840,8 +841,8 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_b_phase_switch_b_a_b_reentry) {
 
 // ==============================================================================
 // C 组：配置守卫矩阵组（15 键：默认值 / 合法值生效 / 非法值拒收保默认）
-// 说明：仅 soft_gamma / soft_floor / align_ema / falloff_boost / monitor_interval
-//       五键带值域守卫；其余键（topk/alpha/beta/eps/三 top_boost/boost_ema/
+// 说明：仅 soft_gamma / soft_floor / align_ema / falloff_boost / monitor_interval /
+//       min_pos_iou 六键带值域守卫；其余键（topk/alpha/beta/eps/三 top_boost/boost_ema/
 //       两 bool）无值域检查——按实现测「默认 + 合法注入生效」，不虚构守卫。
 // ==============================================================================
 
@@ -863,6 +864,7 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_config_defaults_all_15_keys) {
     DEBUG_EXPECT_TRUE(a.greedy_fallback());
     DEBUG_EXPECT_FALSE(a.falloff_skip_starved_gt());
     DEBUG_EXPECT_EQ(a.monitor_interval(), 0);
+    DEBUG_EXPECT_FLOAT_EQ(a.min_pos_iou(), 0.0f, 0.0f);   // 缺省 0=关闭（位级保旧）
     DEBUG_EXPECT_STREQ(a.type().c_str(), "cqglw_taa");
 }
 
@@ -886,6 +888,7 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_config_valid_values_all_15_keys) {
     p["greedy_fallback"] = false;
     p["falloff_skip_starved_gt"] = true;
     p["monitor_interval"] = 7;
+    p["min_pos_iou"] = 0.3;                    // double = JSON number 同型
     a.configure(p);
 
     DEBUG_EXPECT_EQ(a.topk(), 5);
@@ -903,16 +906,19 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_config_valid_values_all_15_keys) {
     DEBUG_EXPECT_FALSE(a.greedy_fallback());
     DEBUG_EXPECT_TRUE(a.falloff_skip_starved_gt());
     DEBUG_EXPECT_EQ(a.monitor_interval(), 7);
+    DEBUG_EXPECT_FLOAT_EQ(a.min_pos_iou(), 0.3f, 1e-6f);
 
     // float（代码路径）+ int 回退路径补充
     std::map<std::string, std::any> pf;
     pf["alpha"] = 0.4f;
     pf["topk"] = 9;
+    pf["min_pos_iou"] = 0.45f;                 // float 路径
     pf["greedy_fallback"] = 1;                    // int → true
     pf["falloff_skip_starved_gt"] = 0;            // int → false
     a.configure(pf);
     DEBUG_EXPECT_FLOAT_EQ(a.alpha(), 0.4f, 1e-6f);
     DEBUG_EXPECT_EQ(a.topk(), 9);
+    DEBUG_EXPECT_FLOAT_EQ(a.min_pos_iou(), 0.45f, 1e-6f);
     DEBUG_EXPECT_TRUE(a.greedy_fallback());
     DEBUG_EXPECT_FALSE(a.falloff_skip_starved_gt());
 }
@@ -1138,6 +1144,58 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_registry_builtin_registered) {
     auto created = AssignerRegistry::create("cqglw_taa");
     DEBUG_EXPECT_TRUE(created.ok());
     DEBUG_EXPECT_STREQ(created.value()->type().c_str(), "cqglw_taa");
+}
+
+// C10. min_pos_iou 守卫：值域 [0,1]，<0 / >1 / NaN 非法拒收保 0；0 与 (0,1] 合法。
+//      照 C4 soft_floor 判别基线模式：每个非法路径前先把当前值拨到 0.3（≠默认 0），
+//      断言回 0（「拒收保当前」实现会读 0.3 必红）。
+//      语义依据（手算/推导）：
+//        >1（如 1.5）：候选 IoU≤1 恒 < 1.5 ⇒ 全体候选被滤 → 全体 GT 饥饿，无意义；
+//        <0：产生与 0 等价的空过滤（iou≥0 > 负阈值）但属输入错误，拒收；
+//        NaN：`!(a>=0 && a<=1)` 两比较皆假 → !(假)=真 → 一并拒收（防 NaN 无法自愈）；
+//        0：关闭语义本身（缺省位级保旧），必须合法。
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_c_config_min_pos_iou_guard) {
+    CqglwTaaAssigner a;
+
+    // 基线：合法 0.3 生效（当前值 ≠ 默认 0，建立判别基线）
+    std::map<std::string, std::any> pok;
+    pok["min_pos_iou"] = 0.3;
+    a.configure(pok);
+    DEBUG_EXPECT_FLOAT_EQ(a.min_pos_iou(), 0.3f, 1e-6f);
+
+    // <0 非法（double 路径）→ 回 0（保当前会读 0.3 必红）
+    std::map<std::string, std::any> pn;
+    pn["min_pos_iou"] = -0.1;
+    a.configure(pn);
+    DEBUG_EXPECT_FLOAT_EQ(a.min_pos_iou(), 0.0f, 0.0f);
+
+    // 再拨离 0，>1 非法（IoU≤1 恒 < 1.5 → 全体候选被滤）→ 仍回 0（float 路径）
+    std::map<std::string, std::any> pok2;
+    pok2["min_pos_iou"] = 0.3;
+    a.configure(pok2);
+    DEBUG_EXPECT_FLOAT_EQ(a.min_pos_iou(), 0.3f, 1e-6f);
+    std::map<std::string, std::any> pb;
+    pb["min_pos_iou"] = 1.5f;
+    a.configure(pb);
+    DEBUG_EXPECT_FLOAT_EQ(a.min_pos_iou(), 0.0f, 0.0f);
+
+    // NaN 非法（!(a>=0 && a<=1) 模式两比较皆假 → 一并拒收）→ 回 0
+    std::map<std::string, std::any> pnan;
+    pnan["min_pos_iou"] = std::numeric_limits<double>::quiet_NaN();
+    a.configure(pnan);
+    DEBUG_EXPECT_FLOAT_EQ(a.min_pos_iou(), 0.0f, 0.0f);
+
+    // 0 合法 = 关闭，不拒收：先拨到 0.3 再喂 0，读 0——判别「0 被改成别的值」
+    //（诚实化：0 与拒收目标值同为 0，「接受 0」与「拒收 0→0」读数不可分；
+    //  本断言守的是「0 不被误 clamp 成其他值」，如 soft_floor 式回默认值的错误实现）
+    std::map<std::string, std::any> pok3;
+    pok3["min_pos_iou"] = 0.3;
+    a.configure(pok3);
+    DEBUG_EXPECT_FLOAT_EQ(a.min_pos_iou(), 0.3f, 1e-6f);
+    std::map<std::string, std::any> p0;
+    p0["min_pos_iou"] = 0.0;
+    a.configure(p0);
+    DEBUG_EXPECT_FLOAT_EQ(a.min_pos_iou(), 0.0f, 0.0f);
 }
 
 // ==============================================================================
@@ -1959,6 +2017,189 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_f_q_align_rep_is_max_over_candidates)
         DEBUG_EXPECT_FLOAT_EQ(a0g.q_align_at(0), static_cast<float>(a1), 1e-5f);
         DEBUG_EXPECT_TRUE(std::fabs(a0g.q_align_at(0) - static_cast<float>(a0)) > 1e-5f);
     }
+}
+
+// ------------------------------------------------------------------------------
+// min_pos_iou 选样过滤金标（修复方向 B：IoU 阈值截断；贪心兜底不过此键过滤）
+// 共用几何（三锚全部⊂ GT(0.4..0.6)，GT 面积 0.04，三锚 center 均 ∈ GT）：
+//   a0 = (0.42,0.42,0.58,0.58)：∩=0.16²=0.0256 ⇒ IoU = 0.0256/0.04 = 0.64（手算）
+//   a1 = (0.50,0.50,0.60,0.60)：∩=0.10²=0.01  ⇒ IoU = 0.01/0.04  = 0.25（手算）
+//   a2 = (0.44,0.44,0.56,0.56)：∩=0.12²=0.0144 ⇒ IoU = 0.0144/0.04 = 0.36（手算）
+// min_pos_iou=0.3 ⇒ 过滤式 `iou < 0.3` 只掉 a1（0.25<0.3）；0 = 关闭三锚全进。
+// ------------------------------------------------------------------------------
+
+// F6. order 分支过滤 + 缺省位级保旧对照：
+//   min_pos_iou=0.3 ⇒ num_pos=2（a0/a2）、a1 保持负样本（-1）；
+//   阶段A soft 手算（iou_best = 已选正样本 max = 0.64，γ=6、floor=0.5）：
+//     a0 = max((0.64/0.64)^6×0.64, 0.5×0.64) = 0.64
+//     a2 = max((0.36/0.64)^6×0.64, 0.5×0.36) = max(0.020273…, 0.18) = 0.18（线性下限占优）
+//     w：a0/a2 center=(0.5,0.5)=GT 中心 ⇒ ρ²=0 ⇒ w_geo=1
+//   对照：显式 0 三锚全进 num_pos=3；未注入实例与显式 0 逐元素位级一致（容差 0）
+//   ——「缺省与未加此键逐位一致」的直接证据。
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_f_min_pos_iou_filters_order_branch) {
+    const std::vector<std::array<float, 4>> b = {
+        {0.42f, 0.42f, 0.58f, 0.58f},   // a0 IoU 0.64
+        {0.50f, 0.50f, 0.60f, 0.60f},   // a1 IoU 0.25
+        {0.44f, 0.44f, 0.56f, 0.56f},   // a2 IoU 0.36
+    };
+    const std::vector<std::pair<float, float>> c = {
+        {0.50f, 0.50f}, {0.55f, 0.55f}, {0.50f, 0.50f}};
+    const std::vector<std::vector<float>> s = {{0.0f}, {0.0f}, {0.0f}};
+
+    // 子1：min_pos_iou=0.3 过滤生效（实现漏掉过滤行 → a1 进正样本集 num_pos=3 必红）
+    CqglwTaaAssigner af;
+    std::map<std::string, std::any> pf;
+    pf["min_pos_iou"] = 0.3;
+    af.configure(pf);
+    auto rf = af.assign(c, b, s, kGt);
+    DEBUG_EXPECT_TRUE(rf.ok());
+    const auto& resf = rf.value();
+    DEBUG_EXPECT_EQ(resf.num_pos, 2);
+    DEBUG_EXPECT_EQ(resf.target_gt_inds[0], 0);    // a0（IoU 0.64 ≥ 0.3）保留
+    DEBUG_EXPECT_EQ(resf.target_gt_inds[1], -1);   // a1（0.25 < 0.3）被滤
+    DEBUG_EXPECT_EQ(resf.target_classes[1], -1);
+    DEBUG_EXPECT_EQ(resf.target_gt_inds[2], 0);    // a2（0.36 ≥ 0.3）保留
+    DEBUG_EXPECT_FLOAT_EQ(resf.target_scores[0], 0.64f, 1e-5f);   // 手算见上
+    DEBUG_EXPECT_FLOAT_EQ(resf.target_scores[2], 0.18f, 1e-5f);   // floor×iou=0.5×0.36 占优
+    DEBUG_EXPECT_FLOAT_EQ(resf.target_weights[0], 1.0f, 1e-6f);
+    DEBUG_EXPECT_FLOAT_EQ(resf.target_weights[2], 1.0f, 1e-6f);
+
+    // 子2：显式 min_pos_iou=0（关闭）三锚全进
+    CqglwTaaAssigner az;
+    std::map<std::string, std::any> pz;
+    pz["min_pos_iou"] = 0.0;
+    az.configure(pz);
+    auto rz = az.assign(c, b, s, kGt);
+    DEBUG_EXPECT_TRUE(rz.ok());
+    DEBUG_EXPECT_EQ(rz.value().num_pos, 3);
+
+    // 子3：缺省（完全未注入）vs 显式 0 —— 逐元素位级一致（保旧铁证）
+    CqglwTaaAssigner ad;
+    auto rd = ad.assign(c, b, s, kGt);
+    DEBUG_EXPECT_TRUE(rd.ok());
+    const auto& resd = rd.value();
+    const auto& resz = rz.value();
+    DEBUG_EXPECT_EQ(resd.num_pos, resz.num_pos);
+    DEBUG_EXPECT_EQ(resd.num_neg, resz.num_neg);
+    for (size_t i = 0; i < b.size(); ++i) {
+        DEBUG_EXPECT_EQ(resd.target_gt_inds[i], resz.target_gt_inds[i]);
+        DEBUG_EXPECT_EQ(resd.target_classes[i], resz.target_classes[i]);
+        DEBUG_EXPECT_FLOAT_EQ(resd.target_scores[i], resz.target_scores[i], 0.0f);
+        DEBUG_EXPECT_FLOAT_EQ(resd.target_weights[i], resz.target_weights[i], 0.0f);
+    }
+}
+
+// F7. 饥饿 GT 贪心兜底照常补入（兜底不过 min_pos_iou 过滤——零正样本安全网）：
+//   单 GT、单锚 a0 = centered_box(√0.004) ⊂ GT ⇒ IoU = 0.004/0.04 = 0.1（手算）；
+//   min_pos_iou=0.3 ⇒ 唯一候选 0.1 < 0.3 被滤 → 正常选样零正样本（gt_pos_count=0）
+//   → greedy_fallback=true 触发兜底，全锚扫描 IoU 最大未占用者 = a0 自身（0.1>0）
+//     ⇒ num_pos=1、target=GT0、soft=clamp(iou)=0.1（R3a）、w=1.0（不叠 geo，判别
+//     走兜底而非正常路径——正常路径 w=w_geo(中心重合)=1 但 soft=0.64 公式值不同，
+//     此处 soft=0.1 即兜底语义的直接判别）；
+//   greedy_fallback=false 对照 ⇒ 保持零正样本（证明补入确来自兜底）。
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_f_min_pos_iou_starved_falls_back_to_greedy) {
+    const std::vector<std::pair<float, float>> c = {{0.5f, 0.5f}};
+    const std::vector<std::vector<float>> s = {{0.0f}};
+    const std::vector<std::array<float, 4>> b = {centered_box(std::sqrt(0.004f))};   // IoU 0.1（手算）
+
+    // 子1：兜底开 → 补入
+    CqglwTaaAssigner aon;
+    std::map<std::string, std::any> p1;
+    p1["min_pos_iou"] = 0.3;
+    aon.configure(p1);
+    auto r1 = aon.assign(c, b, s, kGt);
+    DEBUG_EXPECT_TRUE(r1.ok());
+    DEBUG_EXPECT_EQ(r1.value().num_pos, 1);
+    DEBUG_EXPECT_EQ(r1.value().target_gt_inds[0], 0);
+    DEBUG_EXPECT_EQ(r1.value().target_classes[0], 0);
+    DEBUG_EXPECT_FLOAT_EQ(r1.value().target_scores[0], 0.1f, 1e-4f);   // soft=clamp(iou)=0.1（手算）
+    DEBUG_EXPECT_FLOAT_EQ(r1.value().target_weights[0], 1.0f, 0.0f);    // 兜底 w=1 不叠 geo
+
+    // 子2：兜底关 → 零正样本
+    CqglwTaaAssigner aoff;
+    std::map<std::string, std::any> p2;
+    p2["min_pos_iou"] = 0.3;
+    p2["greedy_fallback"] = false;
+    aoff.configure(p2);
+    auto r2 = aoff.assign(c, b, s, kGt);
+    DEBUG_EXPECT_TRUE(r2.ok());
+    DEBUG_EXPECT_EQ(r2.value().num_pos, 0);
+    DEBUG_EXPECT_EQ(r2.value().target_gt_inds[0], -1);
+    DEBUG_EXPECT_EQ(r2.value().target_classes[0], -1);
+}
+
+// F8. conflict_rule="iou" 分支同样过滤（该分支 cand 构建是独立的一份过滤行——
+//     删掉 iou 分支的过滤行时本用例必红）：同 F6 三锚几何，
+//     min_pos_iou=0.3 ⇒ picks[0] = {a0, a2}（a1 0.25<0.3 不进 picks）⇒ num_pos=2；
+//     对照 0 ⇒ 三锚全进 num_pos=3。
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_f_min_pos_iou_filters_iou_conflict_branch) {
+    const std::vector<std::array<float, 4>> b = {
+        {0.42f, 0.42f, 0.58f, 0.58f},   // a0 IoU 0.64
+        {0.50f, 0.50f, 0.60f, 0.60f},   // a1 IoU 0.25
+        {0.44f, 0.44f, 0.56f, 0.56f},   // a2 IoU 0.36
+    };
+    const std::vector<std::pair<float, float>> c = {
+        {0.50f, 0.50f}, {0.55f, 0.55f}, {0.50f, 0.50f}};
+    const std::vector<std::vector<float>> s = {{0.0f}, {0.0f}, {0.0f}};
+
+    CqglwTaaAssigner af;
+    std::map<std::string, std::any> pf;
+    pf["conflict_rule"] = std::string("iou");
+    pf["min_pos_iou"] = 0.3;
+    af.configure(pf);
+    auto rf = af.assign(c, b, s, kGt);
+    DEBUG_EXPECT_TRUE(rf.ok());
+    DEBUG_EXPECT_EQ(rf.value().num_pos, 2);
+    DEBUG_EXPECT_EQ(rf.value().target_gt_inds[0], 0);
+    DEBUG_EXPECT_EQ(rf.value().target_gt_inds[1], -1);   // a1 不进 picks
+    DEBUG_EXPECT_EQ(rf.value().target_gt_inds[2], 0);
+
+    CqglwTaaAssigner az;
+    std::map<std::string, std::any> pz;
+    pz["conflict_rule"] = std::string("iou");
+    pz["min_pos_iou"] = 0.0;
+    az.configure(pz);
+    auto rz = az.assign(c, b, s, kGt);
+    DEBUG_EXPECT_TRUE(rz.ok());
+    DEBUG_EXPECT_EQ(rz.value().num_pos, 3);
+}
+
+// F9. 阶段B（q_align 选样键路径）同样过滤：top_boost_negmax=1.01 ⇒ ema 初值 1.0
+//     < 1.01 首轮即阶段B（A9/A10 同款构造法）；过滤只看 iou_m 与选样键无关，
+//     故阶段B cand 构建行必须带同一过滤（漏掉 → a1 进正样本集 num_pos=3 必红）：
+//     min_pos_iou=0.3 ⇒ num_pos=2（a0/a2）、a1 负样本；对照 0 ⇒ num_pos=3。
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_f_min_pos_iou_filters_phase_b) {
+    const std::vector<std::array<float, 4>> b = {
+        {0.42f, 0.42f, 0.58f, 0.58f},   // a0 IoU 0.64
+        {0.50f, 0.50f, 0.60f, 0.60f},   // a1 IoU 0.25
+        {0.44f, 0.44f, 0.56f, 0.56f},   // a2 IoU 0.36
+    };
+    const std::vector<std::pair<float, float>> c = {
+        {0.50f, 0.50f}, {0.55f, 0.55f}, {0.50f, 0.50f}};
+    const std::vector<std::vector<float>> s = {{0.0f}, {0.0f}, {0.0f}};
+
+    CqglwTaaAssigner af;
+    std::map<std::string, std::any> pf;
+    pf["top_boost_negmax"] = 1.01;   // ema 初值 1.0 < 1.01 ⇒ 首轮即阶段B
+    pf["min_pos_iou"] = 0.3;
+    af.configure(pf);
+    auto rf = af.assign(c, b, s, kGt);
+    DEBUG_EXPECT_TRUE(rf.ok());
+    DEBUG_EXPECT_TRUE(af.in_phase_b());            // 前置：确在阶段B（q_align 路径）
+    DEBUG_EXPECT_EQ(rf.value().num_pos, 2);
+    DEBUG_EXPECT_EQ(rf.value().target_gt_inds[0], 0);
+    DEBUG_EXPECT_EQ(rf.value().target_gt_inds[1], -1);   // a1（0.25 < 0.3）被滤
+    DEBUG_EXPECT_EQ(rf.value().target_gt_inds[2], 0);
+
+    CqglwTaaAssigner az;
+    std::map<std::string, std::any> pz;
+    pz["top_boost_negmax"] = 1.01;
+    pz["min_pos_iou"] = 0.0;
+    az.configure(pz);
+    auto rz = az.assign(c, b, s, kGt);
+    DEBUG_EXPECT_TRUE(rz.ok());
+    DEBUG_EXPECT_TRUE(az.in_phase_b());
+    DEBUG_EXPECT_EQ(rz.value().num_pos, 3);
 }
 
 // ==============================================================================

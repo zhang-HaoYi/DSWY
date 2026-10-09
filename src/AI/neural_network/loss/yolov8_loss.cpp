@@ -121,11 +121,12 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
                                    "greedy_fallback", "falloff_skip_starved_gt",
                                    "monitor_interval",
                                    "stage_a_score_ema", "conflict_rule",
+                                   "min_pos_iou",
                                    "cls_monitor_interval",
                                    "pos_cls_denom",
                                    "neg_cls_denom",
-                                   "denom_scope"};   // 21 键：前 17 键为分配器键（仅透传 configure，loss 不读回；R2 2026-10-07 补
-                                                     // stage_a_score_ema/conflict_rule 与 cqglw 审计 17 键对齐）、末四键为 loss 侧键
+                                   "denom_scope"};   // 22 键：前 18 键为分配器键（仅透传 configure，loss 不读回；R2 2026-10-07 补
+                                                     // stage_a_score_ema/conflict_rule、本轮补 min_pos_iou，与 cqglw 审计 18 键对齐）、末四键为 loss 侧键
                                                      //（accumulate 供下方读回；分配器 configure 忽略未知键）
     for (const char* kv : assigner_keys) {
         auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
@@ -1618,7 +1619,7 @@ void Yolov8Loss::push_loss_report(const LossReportRecord& rec) const {
 }
 
 // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
-// 除核心六键外，补齐 setup 白名单运行键（assigner_keys 21 键）与非分母运行键
+// 除核心六键外，补齐 setup 白名单运行键（assigner_keys 22 键）与非分母运行键
 //（assigner_type/cls_loss_on_negatives/block_order），避免恢复后静默回缺省。
 // 已有六键的写法/顺序不动，新键追加在其后（修复②）。
 mylib::result<std::string> Yolov8Loss::serialize_config() const {
@@ -1632,13 +1633,13 @@ mylib::result<std::string> Yolov8Loss::serialize_config() const {
         << R"(,"cls_loss_on_negatives":)" << (cls_loss_on_negatives_ ? "true" : "false")
         << R"(,"block_order":")" << block_order_ << R"(")"
         << R"(,"assigner_type":")" << setup_assigner_type_ << R"(")"
-        // ── 白名单 21 键中已解析到成员的四键：序列化成员当前生效值 ──
+        // ── 白名单 22 键中已解析到成员的四键：序列化成员当前生效值 ──
         //（缺省态原值照写：neg=-1/pos=0/monitor=0/scope=sample 回环 setup 后行为等价）
         << R"(,"cls_monitor_interval":)" << cls_monitor_interval_
         << R"(,"pos_cls_denom":)" << pos_cls_denom_
         << R"(,"neg_cls_denom":)" << neg_cls_denom_
         << R"(,"denom_scope":")" << denom_scope_ << R"(")";
-    // ── 白名单 21 键中无对应成员、仅存于累积 map 的 17 键：有才写，缺失不写 ──
+    // ── 白名单 22 键中无对应成员、仅存于累积 map 的 18 键：有才写，缺失不写 ──
     //（顺序与 setup 内 assigner_keys 数组一致，键名不臆造）
     static const char* k_map_only_keys[] = {
         "topk", "alpha", "beta", "eps",
@@ -1647,7 +1648,7 @@ mylib::result<std::string> Yolov8Loss::serialize_config() const {
         "align_ema", "falloff_boost",
         "greedy_fallback", "falloff_skip_starved_gt",
         "monitor_interval",
-        "stage_a_score_ema", "conflict_rule"};
+        "stage_a_score_ema", "conflict_rule", "min_pos_iou"};
     for (const char* key : k_map_only_keys) {
         auto it = setup_assigner_params_.find(key);
         if (it == setup_assigner_params_.end()) continue;

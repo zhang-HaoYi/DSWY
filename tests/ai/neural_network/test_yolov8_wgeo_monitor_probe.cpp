@@ -8,6 +8,13 @@
 //   压零）；单框图（nGT=1，GT 大）不受影响。用 monitor_interval 零成本验证：
 //   短训 apple 2 epoch，抓 [CQGLW-TAA] MONITOR 行，按样本 num_gt 分桶对比
 //   正样本 w_geo 均值。
+//   并行假说②（topk 固定值正样本洪泛，用户已裁决为主线）：CQGLW_TAA 的 topk=13
+//   固定值在小 GT 密集场景过度分配正样本——单 GT 时 13 个质量可控，12 GT×13=156
+//   时小 GT 周围高 IoU 锚本就少，强取拉入大量 IoU<0.2 垃圾锚。GT 尺度判据：
+//   按 GT 对角线分三桶（小<50px / 中50-150px / 大>150px diag），每桶统计
+//   {正样本数, IoU<0.2 废框占比, t均}——小 GT 桶 waste 率显著高于大 GT 桶 →
+//   坐实，接近 → 降权（[TOPK-VERDICT] 行）。w_geo 假说历史说明保留在上（已定案=
+//   降权），本探针双轴并行、互不覆盖。
 //
 // ── 假说与判据（分桶均值；数据侧结论由人读 [WGEO-VERDICT] 行，探针只输出统计）──
 //   坐实：nGT≥5 桶 w_geo均 显著低于 nGT=1 桶（量级如 0.3 vs 0.8）；
@@ -16,8 +23,11 @@
 //   视作死正样本），按桶输出死锚占比均值。
 //
 // ── 机制 ──
-//   生产侧：cqglw_taa_assigner 的 MONITOR 行新增 num_gt（分桶用）与
-//   wgeo<0.25={}/{}（死锚计数/聚合正样本数）两字段，纯诊断不碰数值路径。
+//   生产侧：cqglw_taa_assigner 的 MONITOR 行新增 num_gt（分桶用）、
+//   wgeo<0.25={}/{}（死锚计数/聚合正样本数）、gt_diag（该样本全部 GT 对角线
+//   min/med/max px）与 gts/gtm/gtl（小<50/中50-150/大>150 三 GT 尺寸桶的
+//   {GT数, 正样本总数, 废框数(iou<0.2), t和}——topk 假说分桶字段），
+//   全部纯诊断不碰数值路径。
 //   本探针：tc.assigner_params["monitor_interval"]=5 注入（白名单既有键，
 //   不动 yolov8_presets.h）。控制台捕获双保险（照 test_yolov8_t_monitor_probe
 //   产物名先例，进程内完成）：
@@ -51,6 +61,10 @@
 //   数据集构造非空 + split 结构（741/511）/ build+run 成功 / loss 全有限 /
 //   MONITOR 行数>0 / 解析格式错误=0 / nGT=1 桶非空；
 //   其余桶（2-4、≥5）为空只打告警不判失败（apple 训练集密集图采样可能不足）。
+//   行级不变式（GT 尺寸新字段与生产同二进制必有，违反=bad，不入 rows）：
+//   Σ三尺寸桶 GT 数==num_gt、Σ三尺寸桶 pos==n（既有 dead 正则的分母=mon_n）、
+//   每桶 gt_waste≤gt_pos；GT 尺度小/大桶至少一桶 pos>0，否则只打告警不判失败
+//   （apple 覆盖不足时诚实告警）。
 //
 // ── 已知风险（仅记录，不改框架）──
 //   MES::set_output_callback 置换未持锁为 message 框架既有缺陷（同
@@ -142,12 +156,19 @@ std::string g_gpu_backend_name;
 //    避免多字节字面量在正则里的可移植性风险）──
 //   行样例（截字段段）：
 //     [CQGLW-TAA] MONITOR: 第N次 assign, phase=A, num_pos=13, iou均=..., ...,
-//     废框数(iou<0.2)=3, num_gt=5, wgeo<0.25=7/13, 锚点前5=[...]
+//     废框数(iou<0.2)=3, num_gt=5, wgeo<0.25=7/13, gt_diag=48.2/120.0/455.3,
+//     gts=2/1/1/0.123456, gtm=2/8/4/1.234567, gtl=1/4/0/0.500000, 锚点前5=[...]
 struct MonRow {
     int num_gt = 0;
     float wgeo_mean = 0.0f;   // 该次 assign 窗口的 w_geo 均值
     int low = 0;              // w_geo<0.25 死锚计数
     int n = 0;                // 聚合正样本数（wgeo<0.25 的分母）
+    // GT 尺度三桶（0=小<50px diag、1=中50-150、2=大>150；与生产 gts/gtm/gtl 对齐）
+    int gt_n[3] = {0, 0, 0};        // 各桶 GT 数
+    int gt_pos[3] = {0, 0, 0};      // 各桶正样本总数
+    int gt_waste[3] = {0, 0, 0};    // 各桶废框数（iou<0.2）
+    double gt_tsum[3] = {0.0, 0.0, 0.0};   // 各桶 t 和
+    float d_min = 0.0f, d_med = 0.0f, d_max = 0.0f;   // GT 对角线 min/med/max px
 };
 
 struct ParseResult {
@@ -163,15 +184,27 @@ ParseResult parse_monitor_text(const std::string& text) {
     static const std::regex re_num_gt(R"(num_gt=(\d+))");
     static const std::regex re_wgeo(R"(w_geo[^=]*=([-+0-9.eE]+))");
     static const std::regex re_dead(R"(wgeo<0\.25=(\d+)/(\d+))");
+    // GT 尺度新字段（与生产打印串逐字对齐；与 num_gt=、w_geo[^=]*= 无前缀冲突）
+    static const std::regex re_gt_diag(R"(gt_diag=([-+0-9.eE]+)/([-+0-9.eE]+)/([-+0-9.eE]+))");
+    static const std::regex re_bs(R"(gts=(\d+)/(\d+)/(\d+)/([-+0-9.eE]+))");
+    static const std::regex re_bm(R"(gtm=(\d+)/(\d+)/(\d+)/([-+0-9.eE]+))");
+    static const std::regex re_bl(R"(gtl=(\d+)/(\d+)/(\d+)/([-+0-9.eE]+))");
     std::istringstream ss(text);
     std::string line;
     while (std::getline(ss, line)) {
         if (line.find("[CQGLW-TAA] MONITOR") == std::string::npos) continue;
         ++pr.mon_lines;
         std::smatch m_gt, m_wg, m_dead;
+        std::smatch m_diag, m_bs, m_bm, m_bl;
         if (!std::regex_search(line, m_gt, re_num_gt) ||
             !std::regex_search(line, m_wg, re_wgeo) ||
-            !std::regex_search(line, m_dead, re_dead)) {
+            !std::regex_search(line, m_dead, re_dead) ||
+            !std::regex_search(line, m_diag, re_gt_diag) ||
+            !std::regex_search(line, m_bs, re_bs) ||
+            !std::regex_search(line, m_bm, re_bm) ||
+            !std::regex_search(line, m_bl, re_bl)) {
+            // 新字段与生产同二进制必有；回退扫描受 RUN_BEGIN 门只取本运行行，
+            // 无旧行兼容问题——任一正则缺失即格式错误
             ++pr.bad;
             continue;
         }
@@ -180,16 +213,36 @@ ParseResult parse_monitor_text(const std::string& text) {
         r.wgeo_mean = std::stof(m_wg[1].str());
         r.low = std::stoi(m_dead[1].str());
         r.n = std::stoi(m_dead[2].str());
+        r.d_min = std::stof(m_diag[1].str());
+        r.d_med = std::stof(m_diag[2].str());
+        r.d_max = std::stof(m_diag[3].str());
+        const std::smatch* bms[3] = {&m_bs, &m_bm, &m_bl};
+        for (int k = 0; k < 3; ++k) {
+            r.gt_n[k] = std::stoi((*bms[k])[1].str());
+            r.gt_pos[k] = std::stoi((*bms[k])[2].str());
+            r.gt_waste[k] = std::stoi((*bms[k])[3].str());
+            r.gt_tsum[k] = std::stod((*bms[k])[4].str());
+        }
         if (r.num_gt <= 0) {   // 空 GT 不产 MONITOR，出现即格式异常
+            ++pr.bad;
+            continue;
+        }
+        // 行级不变式（生产与本探针同二进制必有；违反=格式/语义异常，不入 rows）：
+        // Σ三尺寸桶 GT==num_gt、Σ桶 pos==n（dead 正则分母=mon_n，n 此时已就位）、
+        // 每桶废框≤该桶正样本
+        if (r.gt_n[0] + r.gt_n[1] + r.gt_n[2] != r.num_gt ||
+            r.gt_pos[0] + r.gt_pos[1] + r.gt_pos[2] != r.n ||
+            r.gt_waste[0] > r.gt_pos[0] || r.gt_waste[1] > r.gt_pos[1] ||
+            r.gt_waste[2] > r.gt_pos[2]) {
+            ++pr.bad;
+            continue;
+        }
+        if (r.low < 0 || r.low > r.n) {   // 计数自洽护栏
             ++pr.bad;
             continue;
         }
         if (r.n == 0) {        // mon_n=0 行（0/0）：跳过不入 bad，仅计数
             ++pr.n0;
-            continue;
-        }
-        if (r.low < 0 || r.low > r.n) {   // 计数自洽护栏
-            ++pr.bad;
             continue;
         }
         pr.rows.push_back(r);
@@ -500,6 +553,44 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
               "假说无法在本次采样上坐实/证伪（不判失败）");
     }
 
+    // ── 5b) GT 尺度三桶聚合（topk=13 假说轴；跨行累加 per-GT 桶字段）──
+    //    0=小<50px diag、1=中50-150、2=大>150（与生产 gts/gtm/gtl 同口径）
+    struct ScaleBucket { long long gt_inst = 0, pos = 0, waste = 0; double tsum = 0.0; };
+    ScaleBucket sb[3];
+    for (const auto& r : pr.rows) {
+        for (int k = 0; k < 3; ++k) {
+            sb[k].gt_inst += r.gt_n[k];
+            sb[k].pos += r.gt_pos[k];
+            sb[k].waste += r.gt_waste[k];
+            sb[k].tsum += r.gt_tsum[k];
+        }
+    }
+    const char* scale_names[3] = {"小(<50px)", "中(50-150px)", "大(>150px)"};
+    for (int k = 0; k < 3; ++k) {
+        const ScaleBucket& s = sb[k];
+        // 分母 0 时对应均值按 0 计（下方单独注明），不产 NaN 不编数
+        const double waste_rate = s.pos > 0
+            ? static_cast<double>(s.waste) / static_cast<double>(s.pos) : 0.0;
+        const double t_avg = s.pos > 0 ? s.tsum / static_cast<double>(s.pos) : 0.0;
+        const double pos_per_gt = s.gt_inst > 0
+            ? static_cast<double>(s.pos) / static_cast<double>(s.gt_inst) : 0.0;
+        print(MES::_inf,
+              "[wgeo-probe] GT尺度桶 {}：gt实例={} pos={} waste占比={:.4f} "
+              "t均={:.4f} pos每GT={:.4f}",
+              scale_names[k], s.gt_inst, s.pos, waste_rate, t_avg, pos_per_gt);
+        if (s.pos == 0 || s.gt_inst == 0) {
+            print(MES::_war,
+                  "[wgeo-probe] GT尺度桶 {}：分母为 0（pos==0 或 gt实例==0），"
+                  "对应均值按 0 计", scale_names[k]);
+        }
+    }
+    // 结构性断言（从宽）：小/大至少一桶有正样本，否则本次采样覆盖不足——
+    // 诚实告警不判失败（数据侧结论由人读）
+    if (sb[0].pos == 0 && sb[2].pos == 0) {
+        print(MES::_war, "[wgeo-probe] GT 尺度小/大桶 pos 均为 0——覆盖不足，"
+              "topk 假说对照不可用（不判失败）");
+    }
+
     // ── 6) 定案行（只忠实输出统计；数据侧结论由人读）──
     auto bucket_str = [&](int i) -> std::string {
         const Bucket& b = bs.b[i];
@@ -516,6 +607,25 @@ DEBUG_TEST_F(wgeo_monitor_fixture, wgeo_bucket_probe) {
           "显著低于 nGT=1 桶（量级如 0.3 vs 0.8）→ 坐实 w_geo 死正样本假说；"
           "接近 → 降权（数据侧结论由人读，本探针只输出统计）",
           pr.mon_lines, pr.bad, bucket_str(0), bucket_str(1), bucket_str(2));
+
+    // ── topk=13 固定值假说定案行（同风格：只输出统计+判读指引，不下结论）──
+    double sv_waste_rate[3], sv_t_avg[3];   // 三尺度桶 waste 率 / t 均（分母 0 按 0 计）
+    for (int k = 0; k < 3; ++k) {
+        sv_waste_rate[k] = sb[k].pos > 0
+            ? static_cast<double>(sb[k].waste) / static_cast<double>(sb[k].pos) : 0.0;
+        sv_t_avg[k] = sb[k].pos > 0
+            ? sb[k].tsum / static_cast<double>(sb[k].pos) : 0.0;
+    }
+    print(MES::_inf,
+          "[TOPK-VERDICT] rows={} bad={} | 小: gt={} pos={} waste率={:.4f} t均={:.4f} | "
+          "中: gt={} pos={} waste率={:.4f} t均={:.4f} | 大: gt={} pos={} waste率={:.4f} t均={:.4f} | "
+          "判读：小 GT 桶 waste率显著高于大 GT 桶 → 坐实 topk=13 固定值过度分配"
+          "（修复方向 B min_pos_iou 优先）；接近 → 降权"
+          "（数据侧结论由人读，本探针只输出统计）",
+          pr.mon_lines, pr.bad,
+          sb[0].gt_inst, sb[0].pos, sv_waste_rate[0], sv_t_avg[0],
+          sb[1].gt_inst, sb[1].pos, sv_waste_rate[1], sv_t_avg[1],
+          sb[2].gt_inst, sb[2].pos, sv_waste_rate[2], sv_t_avg[2]);
     print(MES::_inf, "[wgeo-probe] ==================== 探针结束 ====================");
 }
 
