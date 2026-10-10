@@ -15,9 +15,22 @@
 #include <memory>
 #include <vector>
 #include <functional>
+#include <cstdlib>
 
 namespace rhi {
 namespace directx12 {
+
+    // ==================== V6 UAV 屏障聚合开关（进程级，默认开） ====================
+    // 开：同录制段内多次 uav_barrier 聚合去重，flush 时一次 ResourceBarrier(N) 发射。
+    // 关（RHI_DX12_LEGACY_PER_BARRIERS=1）：旧行为逐条立即发射——批量 vs 逐条 A/B 数值对拍用。
+    // 语义等价性：UAV 屏障只需严格位于「写者 dispatch 之后、读者 dispatch 之前」；
+    // flush 点全部选在下一次资源访问（dispatch/draw/copy/transition/clear/end…）之前，
+    // 段内相对顺序不变，GL 后端不受影响。
+    inline bool rhi_dx12_env_on(const char* name) {
+        const char* v = std::getenv(name);
+        return v && v[0] == '1';
+    }
+    inline bool dx12_batch_uav_barriers = !rhi_dx12_env_on("RHI_DX12_LEGACY_PER_BARRIERS");
 
     class dx12_command_buffer : public command_buffer {
     public:
@@ -64,6 +77,8 @@ namespace directx12 {
             if (m_is_recording) {
                 throw rhi_error("命令缓冲区已经在记录中");
             }
+            // V6：上一段录制必然经 end() flush（防御性清空，防跳过 end 的残留）
+            m_pending_uav_barriers_.clear();
 
             // 重置命令分配器（上一次提交的命令必须已完成）
             HRESULT hr = m_allocator->Reset();
@@ -92,12 +107,14 @@ namespace directx12 {
                 throw rhi_error("命令缓冲区未在记录中");
             }
 
+            flush_uav_barriers();  // V6：关单前发射聚合屏障
             m_command_list->Close();
             m_is_recording = false;
             print(MES::_log, "<DX12_Command_Buffer> 结束记录命令");
         }
 
         void resource_barrier() override {
+            flush_uav_barriers();  // V6：保持与后续屏障的相对顺序
             m_command_list->ResourceBarrier(0, nullptr);
         }
 
@@ -106,6 +123,7 @@ namespace directx12 {
             resource_state old_state,
             resource_state new_state
         ) override {
+            flush_uav_barriers();  // V6：状态转换前先发射聚合 UAV 屏障（顺序不变）
             auto* dx12_tex = dynamic_cast<dx12_texture*>(&tex);
             if (!dx12_tex) {
                 throw rhi_error("无效的纹理对象");
@@ -127,6 +145,7 @@ namespace directx12 {
             resource_state old_state,
             resource_state new_state
         ) override {
+            flush_uav_barriers();  // V6
             auto* dx12_buf = dynamic_cast<dx12_buffer*>(&buf);
             if (!dx12_buf) {
                 throw rhi_error("无效的缓冲区对象");
@@ -175,6 +194,7 @@ namespace directx12 {
         }
 
         void transition_resource(ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+            flush_uav_barriers();  // V6
             D3D12_RESOURCE_BARRIER barrier = {};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
@@ -187,12 +207,14 @@ namespace directx12 {
         }
 
         void draw(uint32_t vertex_count, uint32_t instance_count = 1) override {
+            flush_uav_barriers();  // V6：绘制读资源前发射聚合屏障
             m_command_list->DrawInstanced(vertex_count, instance_count, 0, 0);
         }
 
         void draw_indexed(uint32_t index_count, uint32_t instance_count = 1,
                          uint32_t first_index = 0, int32_t vertex_offset = 0,
                          uint32_t first_instance = 0) override {
+            flush_uav_barriers();  // V6
             static bool s_draw_logged = false;
             if (!s_draw_logged) {
                 s_draw_logged = true;
@@ -205,6 +227,7 @@ namespace directx12 {
         }
 
         void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) override {
+            flush_uav_barriers();  // V6：本 dispatch 读写前发射聚合屏障（夹在上一写者与本读者之间）
             print(MES::_log, "<DX12_Command_Buffer> [DEBUG] 执行 Dispatch: (" + 
                   std::to_string(group_count_x) + "," + 
                   std::to_string(group_count_y) + "," + 
@@ -213,6 +236,7 @@ namespace directx12 {
         }
 
         void copy_buffer(const buffer& src, const buffer& dst, size_t size) override {
+            flush_uav_barriers();  // V6：拷贝读源前发射聚合屏障
             auto* dx12_src = dynamic_cast<const dx12_buffer*>(&src);
             auto* dx12_dst = dynamic_cast<const dx12_buffer*>(&dst);
 
@@ -225,6 +249,7 @@ namespace directx12 {
         }
 
         void copy_buffer_to_texture(const buffer& src, texture& dst) override {
+            flush_uav_barriers();  // V6
             auto* dx12_src = dynamic_cast<const dx12_buffer*>(&src);
             auto* dx12_dst = dynamic_cast<dx12_texture*>(&dst);
 
@@ -264,6 +289,7 @@ namespace directx12 {
         }
 
         void clear_color(texture& texture, const clear_value& value) override {
+            flush_uav_barriers();  // V6
             auto* dx12_tex = dynamic_cast<dx12_texture*>(&texture);
             if (!dx12_tex) {
                 throw rhi_error("无效的纹理对象");
@@ -280,6 +306,7 @@ namespace directx12 {
         }
 
         void clear_depth_stencil(texture& texture, float depth, uint32_t stencil) override {
+            flush_uav_barriers();  // V6
             auto* dx12_tex = dynamic_cast<dx12_texture*>(&texture);
             if (!dx12_tex) {
                 throw rhi_error("无效的纹理对象");
@@ -297,14 +324,19 @@ namespace directx12 {
 
         void begin_render_pass([[maybe_unused]] const render_pass& render_pass, 
                               [[maybe_unused]] const framebuffer& framebuffer) override {
+            flush_uav_barriers();  // V6
             print(MES::_log, "<DX12_Command_Buffer> 开始渲染通道");
         }
 
         void end_render_pass() override {
+            flush_uav_barriers();  // V6
             print(MES::_log, "<DX12_Command_Buffer> 结束渲染通道");
         }
 
         ID3D12GraphicsCommandList* get_command_list() const {
+            // V6：外部经裸列表录制资源命令（staging 上传/转换等）前先发射聚合屏障，
+            // 防止 pending UAV 屏障被裸录制「越过」延后到 end() 才发射
+            flush_uav_barriers();
             return m_command_list.Get();
         }
 
@@ -380,71 +412,91 @@ namespace directx12 {
         }
 
         void clear_render_target_view(D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle, const float color[4]) {
+            flush_uav_barriers();  // V6
             m_command_list->ClearRenderTargetView(rtv_handle, color, 0, nullptr);
         }
 
         void upload_staging_buffer(dx12_staging_buffer* staging_buffer) {
             if (!staging_buffer) return;
+            flush_uav_barriers();  // V6：上传拷贝前发射聚合屏障
             staging_buffer->upload_to_gpu(m_command_list.Get());
         }
 
         void download_staging_buffer(dx12_staging_buffer* staging_buffer) {
             if (!staging_buffer) return;
+            flush_uav_barriers();  // V6：读回拷贝前发射聚合屏障
             staging_buffer->download_from_gpu(m_command_list.Get());
         }
 
         void upload_texture_staging(dx12_texture_staging* texture_staging) {
             if (!texture_staging) return;
+            flush_uav_barriers();  // V6
             texture_staging->upload_to_gpu(m_command_list.Get());
         }
 
         void download_texture_staging(dx12_texture_staging* texture_staging) {
             if (!texture_staging) return;
+            flush_uav_barriers();  // V6
             texture_staging->download_from_gpu(m_command_list.Get());
         }
 
         void transition_texture_to_uav(dx12_texture_staging* texture_staging) {
             if (!texture_staging) return;
+            flush_uav_barriers();  // V6
             texture_staging->transition_to_unordered_access(m_command_list.Get());
         }
 
         void transition_texture_from_uav(dx12_texture_staging* texture_staging,
                                           D3D12_RESOURCE_STATES target_state) {
             if (!texture_staging) return;
+            flush_uav_barriers();  // V6
             texture_staging->transition_from_unordered_access(m_command_list.Get(), target_state);
         }
 
         void transition_texture_to_shader_resource(dx12_texture_staging* texture_staging) {
             if (!texture_staging) return;
+            flush_uav_barriers();  // V6
             texture_staging->transition_to_shader_resource(m_command_list.Get());
         }
 
         void texture_uav_barrier(dx12_texture_staging* texture_staging) {
             if (!texture_staging) return;
+            // 该路径直接向列表发射（非聚合入口）——先 flush 保持聚合屏障在前的相对顺序
+            flush_uav_barriers();  // V6
             texture_staging->uav_barrier(m_command_list.Get());
         }
 
         void uav_barrier(dx12_staging_buffer* staging_buffer) {
             if (!staging_buffer) return;
-            staging_buffer->uav_barrier(m_command_list.Get());
+            // V6：staging GPU 缓冲并入聚合路径（同一 ResourceBarrier(N) 池）
+            uav_barrier(staging_buffer->get_gpu_buffer());
         }
 
         void uav_barrier(dx12_buffer* buffer) {
             if (!buffer) return;
-
-            D3D12_RESOURCE_BARRIER barrier = {};
-            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            barrier.UAV.pResource = buffer->get_resource();
-            m_command_list->ResourceBarrier(1, &barrier);
+            uav_barrier(buffer->get_resource());
         }
 
         void uav_barrier(ID3D12Resource* resource) {
             if (!resource) return;
 
+            if (!dx12_batch_uav_barriers) {
+                // 旧行为（RHI_DX12_LEGACY_PER_BARRIERS=1 / A-B 对照）：逐条立即发射
+                D3D12_RESOURCE_BARRIER barrier = {};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                barrier.UAV.pResource = resource;
+                m_command_list->ResourceBarrier(1, &barrier);
+                return;
+            }
+            // V6 聚合：同录制段收集去重（T1 同段去重思路），flush 时一次 ResourceBarrier(N)
+            for (const auto& b : m_pending_uav_barriers_) {
+                if (b.UAV.pResource == resource) return;  // 同资源重复屏障合一
+            }
             D3D12_RESOURCE_BARRIER barrier = {};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
             barrier.UAV.pResource = resource;
-            m_command_list->ResourceBarrier(1, &barrier);
+            m_pending_uav_barriers_.push_back(barrier);
         }
 
         void uav_barrier(buffer& buf) override {
@@ -457,6 +509,7 @@ namespace directx12 {
 
         void copy_buffer_region(ID3D12Resource* dst, UINT64 dst_offset,
                                 ID3D12Resource* src, UINT64 src_offset, UINT64 size) {
+            flush_uav_barriers();  // V6：拷贝读源前发射聚合屏障
             m_command_list->CopyBufferRegion(dst, dst_offset, src, src_offset, size);
         }
 
@@ -760,6 +813,18 @@ namespace directx12 {
         blend_factor m_blend_dst_color = blend_factor::one_minus_src_alpha;
         blend_factor m_blend_src_alpha = blend_factor::one;
         blend_factor m_blend_dst_alpha = blend_factor::one_minus_src_alpha;
+        // V6：聚合中的 UAV 屏障（同录制段收集去重，flush_uav_barriers 一次发射 N 条）。
+        // mutable：flush 为 const 友好（get_command_list() 等 const 访问点也先发射）
+        mutable std::vector<D3D12_RESOURCE_BARRIER> m_pending_uav_barriers_;
+
+        // V6：发射聚合 UAV 屏障——所有会访问资源的录制点之前调用，
+        // 保证「写者 dispatch 之后、读者 dispatch/拷贝/转换之前」的相对顺序不变
+        void flush_uav_barriers() const {
+            if (m_pending_uav_barriers_.empty()) return;
+            m_command_list->ResourceBarrier(static_cast<UINT>(m_pending_uav_barriers_.size()),
+                                            m_pending_uav_barriers_.data());
+            m_pending_uav_barriers_.clear();
+        }
     };
 
     class dx12_command_pool : public command_pool {

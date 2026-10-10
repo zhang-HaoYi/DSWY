@@ -49,6 +49,7 @@
 #include <memory>
 #include <vector>
 #include <queue>
+#include <deque>
 #include <mutex>
 #include <functional>
 #include <atomic>
@@ -91,7 +92,11 @@ namespace rhi {
      */
     struct recorded_command {
         command_type type;                          ///< 命令类型
-        std::string name;                           ///< 命令名称（调试用）
+#ifndef NDEBUG
+        // 命令名称（调试用）。V4：仅 Debug 构建保留——Release 每条命令省一次
+        // 字符串构造/拷贝（record_custom 的调试名多数超 SSO，逐条堆分配）。
+        std::string name;
+#endif
         uint64_t timestamp = 0;                     ///< 录制时间戳
         uint32_t vertex_count = 0;                  ///< draw 命令的顶点数
         uint32_t index_count = 0;                   ///< draw_indexed 命令的索引数
@@ -165,10 +170,12 @@ namespace rhi {
             if (!is_recording_) return;
             recorded_command cmd;
             cmd.type = command_type::draw;
+#ifndef NDEBUG
             cmd.name = "draw";
+#endif
             cmd.vertex_count = vertex_count;
             cmd.instance_count = instance_count;
-            commands_.push_back(cmd);
+            commands_.push_back(std::move(cmd));
         }
 
         /**
@@ -180,10 +187,12 @@ namespace rhi {
             if (!is_recording_) return;
             recorded_command cmd;
             cmd.type = command_type::draw_indexed;
+#ifndef NDEBUG
             cmd.name = "draw_indexed";
+#endif
             cmd.index_count = index_count;
             cmd.instance_count = instance_count;
-            commands_.push_back(cmd);
+            commands_.push_back(std::move(cmd));
         }
 
         /**
@@ -196,11 +205,13 @@ namespace rhi {
             if (!is_recording_) return;
             recorded_command cmd;
             cmd.type = command_type::dispatch;
+#ifndef NDEBUG
             cmd.name = "dispatch";
+#endif
             cmd.group_x = group_x;
             cmd.group_y = group_y;
             cmd.group_z = group_z;
-            commands_.push_back(cmd);
+            commands_.push_back(std::move(cmd));
         }
 
         /**
@@ -213,8 +224,10 @@ namespace rhi {
             if (!is_recording_) return;
             recorded_command cmd;
             cmd.type = command_type::resource_barrier;
+#ifndef NDEBUG
             cmd.name = "barrier";
-            commands_.push_back(cmd);
+#endif
+            commands_.push_back(std::move(cmd));
         }
 
         /**
@@ -228,9 +241,13 @@ namespace rhi {
             if (!is_recording_) return;
             recorded_command cmd;
             cmd.type = command_type::custom;
+#ifndef NDEBUG
             cmd.name = name;
-            cmd.custom_executor = executor;
-            commands_.push_back(cmd);
+#else
+            (void)name;  // Release 不保留调试名（V4：省逐条字符串拷贝）
+#endif
+            cmd.custom_executor = std::move(executor);
+            commands_.push_back(std::move(cmd));
         }
 
         /**
@@ -422,7 +439,10 @@ namespace rhi {
 
             batch.batch_id = next_batch_id_++;
             batch.submit_time = std::chrono::steady_clock::now();
-            pending_batches_.push(std::move(batch));
+            // V4：有序插入 deque——(priority 升序, batch_id 升序) 全序与旧
+            // priority_queue 语义逐位一致；出队端 move-front 零深拷贝（旧实现
+            // top() 拷贝出队，每批一次全量深拷贝：string + function + vector 全复制）
+            insert_batch_locked(std::move(batch));
 
             total_submitted_++;
             cv_.notify_one();
@@ -458,8 +478,9 @@ namespace rhi {
             if (pending_batches_.empty()) {
                 return std::nullopt;
             }
-            command_batch batch = pending_batches_.top();
-            pending_batches_.pop();
+            // V4：move 出队（deque 头部即全序最小批 = 旧 priority_queue::top 语义）
+            command_batch batch = std::move(pending_batches_.front());
+            pending_batches_.pop_front();
             total_executed_++;
             return batch;
         }
@@ -476,8 +497,8 @@ namespace rhi {
             if (!cv_.wait_for(lock, timeout, [this] { return !pending_batches_.empty(); })) {
                 return std::nullopt;
             }
-            command_batch batch = pending_batches_.top();
-            pending_batches_.pop();
+            command_batch batch = std::move(pending_batches_.front());
+            pending_batches_.pop_front();
             total_executed_++;
             return batch;
         }
@@ -489,9 +510,7 @@ namespace rhi {
          */
         void clear() override {
             std::lock_guard lock(mutex_);
-            while (!pending_batches_.empty()) {
-                pending_batches_.pop();
-            }
+            pending_batches_.clear();
         }
 
         /**
@@ -535,21 +554,30 @@ namespace rhi {
 
     private:
         /**
-         * @brief 批次优先级比较器
+         * @brief 批次全序比较（V4，替代旧 batch_priority_compare + priority_queue）
          *
-         * 用于 priority_queue：优先级值越小越优先，
-         * 同优先级按 batch_id 升序（FIFO）。
+         * priority 升序（值越小越先执行），同优先级按 batch_id 升序（FIFO）——
+         * 与旧 priority_queue 比较器语义逐位一致，出队序不变。
          */
-        struct batch_priority_compare {
-            bool operator()(const command_batch& a, const command_batch& b) const {
-                if (a.priority != b.priority) return a.priority > b.priority;
-                return a.batch_id > b.batch_id;
+        static bool batch_before(const command_batch& a, const command_batch& b) {
+            if (a.priority != b.priority) return a.priority < b.priority;
+            return a.batch_id < b.batch_id;
+        }
+
+        // 有序插入：定位首个「不早于新批」的位置插入。同优先级下新批 batch_id 最大
+        // ⇒ 恒落在该优先级段尾部（等价旧 push 的堆序），通常一路扫描到尾。
+        // deque 中段插入只移动 command_batch（vector/string/function 均移动语义，零深拷贝）。
+        void insert_batch_locked(command_batch&& batch) {
+            auto pos = pending_batches_.begin();
+            while (pos != pending_batches_.end() && batch_before(*pos, batch)) {
+                ++pos;
             }
-        };
+            pending_batches_.insert(pos, std::move(batch));
+        }
 
         mutable std::mutex mutex_;                          ///< 互斥锁（保护所有成员）
         std::condition_variable cv_;                         ///< 条件变量（通知消费者）
-        std::priority_queue<command_batch, std::vector<command_batch>, batch_priority_compare> pending_batches_; ///< 待处理批次优先级队列
+        std::deque<command_batch> pending_batches_;          ///< 待处理批次（按 batch_before 全序维护的 deque，V4 出队零深拷贝）
         size_t max_pending_batches_;                         ///< 队列最大容量
         std::atomic<uint64_t> total_submitted_{0};           ///< 累计提交数
         std::atomic<uint64_t> total_executed_{0};            ///< 累计执行数
@@ -797,7 +825,12 @@ namespace rhi {
                     }
                     break;
                 default:
+#ifndef NDEBUG
                     print(MES::_war, "<CommandExecutor> 未知命令类型: " + cmd.name);
+#else
+                    print(MES::_war, "<CommandExecutor> 未知命令类型: " +
+                          std::to_string(static_cast<int>(cmd.type)));
+#endif
                     break;
             }
         }

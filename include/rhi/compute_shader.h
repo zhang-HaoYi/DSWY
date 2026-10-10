@@ -21,11 +21,28 @@
 #include <functional>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <glm/glm.hpp>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace rhi {
+
+    // ==================== V5 描述符缓存反证注入（进程级，默认关闭） ====================
+    // FORCE：把全部描述符指纹强制为同一哈希——模拟「地址复用致指纹恒同」的最坏碰撞；
+    //        正常路径下桶内完整键二次比对必须兜底（结果仍应全部正确）。
+    // SKIP ：桶内不做完整键二次比对（反证臂）——与 FORCE 同开应能复现错命中。
+    // 读环境变量（进程启动生效），也可运行时直接赋值（A/B 反证，模式同
+    // gl_uav_barrier_all_bits / RHI_GL_LEGACY_ALL_BARRIERS）。
+    inline bool rhi_env_on(const char* name) {
+        const char* v = std::getenv(name);
+        return v && v[0] == '1';
+    }
+    inline bool desc_cache_force_hash_collision =
+        rhi_env_on("RHI_DESC_CACHE_FORCE_HASH_COLLISION");
+    inline bool desc_cache_skip_bucket_compare =
+        rhi_env_on("RHI_DESC_CACHE_NO_BUCKET_COMPARE");
 
     // 计算着色器调度维度
     struct compute_dispatch_dims {
@@ -125,6 +142,7 @@ namespace rhi {
             batch_active_ = false;
             batch_recorder_.reset();
             batch_cmd_buffer_.reset();
+            batch_ctx_.reset();
             dirty_buffers_.clear();
             on_pool_advance_ = nullptr;
             on_pool_retire_all_ = nullptr;
@@ -171,6 +189,8 @@ namespace rhi {
             // 新批起点：上一批（或批外单算子路径）已 submit_and_wait 全量同步，
             // 批内写脏集合从空开始，避免跨批陈旧 dirty 导致误判「已写」
             dirty_buffers_.clear();
+            // V4：上一批命令已全部消费（其 lambda 持 ctx 引用已释放），释放共享快照上下文
+            batch_ctx_.reset();
             batch_recorder_.begin();
             batch_cmd_buffer_ = command_pool_->create_command_buffer();
             // DX12: 命令缓冲区必须 begin() 进入录制状态才能记录 Dispatch 等命令；
@@ -220,19 +240,36 @@ namespace rhi {
                 return false;
             }
 
+            // V7：源码头固定长度栈缓冲（与旧 substr(0,32) 逐字节一致，零堆分配）
+            char src_head[32];
+            const size_t head_len = config.shader_source.size() < 32
+                ? config.shader_source.size() : 32;
+            std::memcpy(src_head, config.shader_source.data(), head_len);
+
             if (enable_debug_log) {
                 print(MES::_log, "<ComputeDispatcher> [DIAG] set_shader entry: name='{}', src_first32='{}'",
                       config.name.empty() ? "(unnamed)" : config.name,
-                      config.shader_source.substr(0, 32));
+                      std::string(src_head, head_len));
             }
 
-            shader_config_ = config;
-            push_constant_data_ = config.push_constants;
-
-            // ========== 着色器缓存检查 ==========
-            std::string cache_key = config.name.empty() ? config.shader_source.substr(0, 32) : config.name;
+            // ========== 着色器缓存检查（先查缓存，命中路径不全量复制 config） ==========
+            std::string cache_key = config.name.empty()
+                ? std::string(src_head, head_len)
+                : config.name;
             auto it = shader_cache_.find(cache_key);
             if (it != shader_cache_.end() && it->second.is_valid) {
+                // V7 热路径：只更新轻量字段（名/入口/本地组/推常量），跳过着色器源码
+                // 的 KB 级全量复制；全量复制只发生在缓存未命中（编译新管线）时。
+                // 成员 shader_config_.shader_source 不再被读取（描述符缓存键改由
+                // shader_cache_key_ 承载），命中路径保持其旧值不影响语义。
+                shader_config_.entry_point = config.entry_point;
+                shader_config_.local_size_x = config.local_size_x;
+                shader_config_.local_size_y = config.local_size_y;
+                shader_config_.local_size_z = config.local_size_z;
+                shader_config_.name = config.name;
+                shader_config_.push_constants = config.push_constants;
+                push_constant_data_ = config.push_constants;
+                shader_cache_key_.assign(cache_key);
                 // 缓存命中，直接使用缓存的管线（不移动所有权）
                 shader_ = it->second.shader;
                 // 临时借用指针用于后续操作
@@ -242,7 +279,10 @@ namespace rhi {
                 return true;
             }
 
-            // 缓存未命中，创建新管线
+            // 缓存未命中：全量复制 config（含源码）并编译新管线
+            shader_config_ = config;
+            push_constant_data_ = config.push_constants;
+            shader_cache_key_.assign(cache_key);
             print(MES::_log, "<ComputeDispatcher> 编译计算着色器: " + cache_key);
 
             // 创建着色器（unique_ptr -> shared_ptr）
@@ -702,20 +742,65 @@ namespace rhi {
             descriptor_set_layout_create_info m_info;
         };
 
-        // ==================== 描述符集缓存（Task 9） ====================
-        // 按 (shader 名 + 资源指纹) 复用已创建的 descriptor_set：相同组合的后续 dispatch
+        // ==================== 描述符集缓存（Task 9 / V5 指纹化） ====================
+        // 按 (shader 键 + 资源指纹) 复用已创建的 descriptor_set：相同组合的后续 dispatch
         // 直接复用 set（跳过逐 buffer write 与分配）。
         // 生命周期安全：缓存 set 内保存的是资源指针，仅在 dispatch 时被解引用——此时调用方
         // 必然持有对应 buffer/texture 的活引用（shared_ptr/unique_ptr 存活于调用栈），
         // 池化缓冲被回收复用（代次变化）后，GL 按对象句柄绑定，内容更新无需重建 set；
         // 因此无需按代次显式失效。缓存容量有上限，超限整体清空，避免无界增长。
+        //
+        // 【V5】查找分两层：
+        //   1) 64 位 FNV-1a 指纹（按 binding 序，零 string 构造）——unordered_map 桶定位；
+        //   2) 桶内完整键二次比对——逐字段（含身份增强 discriminant）全等才允许复用。
+        // 指纹只混「地址级字段」：地址复用场景下新旧资源指纹可能相同（正是旧
+        // 裸指针键的错命中隐患），完整键的 discriminant（buffer 字节数 / texture
+        // 原生句柄）负责把它拦下。反证注入：RHI_DESC_CACHE_FORCE_HASH_COLLISION=1
+        // 强制全部指纹恒同 + RHI_DESC_CACHE_NO_BUCKET_COMPARE=1 跳过二次比对可复现错命中。
+        struct descriptor_write_key {
+            uint32_t binding = 0;
+            descriptor_type type = descriptor_type::storage_buffer;
+            uint32_t array_element = 0;
+            bool raw = false;
+            uintptr_t resource = 0;        // 指纹字段：资源对象地址
+            uintptr_t discriminant = 0;    // 完整键字段（不入指纹）：buffer→字节数 / texture→原生句柄
+        };
+        struct descriptor_cache_key {
+            std::string shader_id;                          // shader 缓存键（name 或源码头）
+            std::vector<descriptor_binding> bindings;       // 布局绑定快照（按 binding 序）
+            std::vector<descriptor_write_key> writes;       // 资源写入快照（按 binding 全序）
+        };
         struct descriptor_set_cache_entry {
+            descriptor_cache_key key;                       // 完整键快照（插入时一次，V5 桶内二次比对）
             std::shared_ptr<descriptor_set_layout> layout;  // 布局对象需与 set 同生命周期（DX12 依赖布局计数）
             std::shared_ptr<descriptor_set> set;
         };
         static constexpr size_t k_descriptor_cache_max = 32;
+        // 指纹全序的栈上索引上限（典型 binding 数 ≤16；超限退堆，仅罕见路径分配）
+        static constexpr size_t k_key_stack_items = 64;
+        // 反证注入下的强制指纹值（FORCE=1 时所有键收敛到此桶）
+        static constexpr uint64_t k_forced_fingerprint = 0xC0111510C0111510ull;
 
         // ==================== 命令批处理内部实现（Task 10） ====================
+
+        // 【V4】每批一次分配的共享快照上下文：命令体只存「上下文句柄 + 条目索引」。
+        // 旧实现把 pc/barrier 目标/保活 owners 各 vector 按值捕获进每条命令的
+        // lambda（每 dispatch 至少 3 次 vector 深拷贝 + std::function 堆分配，
+        // 出队还要整批深拷贝一次）；现改为录制时一次性 move 进 entries，
+        // 后续命令零快照拷贝（shared_ptr 句柄按条引用同一批上下文保活）。
+        struct batch_dispatch_entry {
+            compute_pipeline* pipeline = nullptr;      // 管线裸指针（shader_cache_ 持活至调度器销毁）
+            pipeline_layout* layout = nullptr;         // 布局裸指针（同上）
+            std::shared_ptr<descriptor_set> set;       // 描述符集保活（批尾执行时绑定）
+            std::vector<uint32_t> pc;                  // push constant 快照
+            compute_dispatch_dims dims;                // 调度维度快照
+            std::vector<buffer*> barrier_buffers;      // 已去重的屏障目标（录制序去重，T1 同思路）
+            std::vector<std::shared_ptr<buffer>> barrier_owners; // 生命周期保活至本批执行完
+            bool narrow = true;                        // 屏障缩窄开关快照（回退语义不变）
+        };
+        struct batch_dispatch_context {
+            std::vector<batch_dispatch_entry> entries; // 每批（每录制段）一次分配
+        };
 
         // 批内录制单次 dispatch：快照管线/布局/描述符集/推常量/调度维度/屏障目标，
         // 以 command_recorder 的 custom 命令入队（lambda 持有资源快照，执行延迟到批尾）。
@@ -742,11 +827,10 @@ namespace rhi {
             // 资源快照：描述符集共享指针保活（后续 dispatch 可能替换 descriptor_set_）；
             // 管线/布局为裸指针——shader_cache_ 持有其所有权直至调度器销毁，批内安全
             std::shared_ptr<descriptor_set> set_snapshot = descriptor_set_;
-            const std::vector<uint32_t> pc_snapshot = push_constant_data_;
-            // 必须在录制时快照 bound_storage_buffers_：lambda 执行时 this->bound_storage_buffers_
+            // 必须在录制时快照 bound_storage_buffers_：命令执行时 this->bound_storage_buffers_
             // 已被后续 dispatch 的 set_buffer() 覆盖（set_buffer 先 clear 再 push_back），
             // 不快照会导致所有 dispatch 的 UAV 屏障都指向最后一个 dispatch 的 buffer。
-            // 录制序 = 批尾执行序；dirty 仅在录制线程更新，与 lambda 内快照一致。
+            // 录制序 = 批尾执行序；dirty 仅在录制线程更新，与命令内快照一致。
             const bool narrow = enable_batch_uav_barrier_narrowing;
             std::vector<buffer*> barrier_buffers_snapshot;
             {
@@ -766,45 +850,65 @@ namespace rhi {
                 if (buf) dirty_buffers_.insert(buf);
             }
             // 强引用快照：批尾执行前调用方可能已释放缓冲对象（非池化路径尤甚），
-            // 捕获进 lambda 保活至本批执行结束，避免 uav_barrier 在悬垂对象上 dynamic_cast。
+            // 存入条目保活至本批执行结束，避免 uav_barrier 在悬垂对象上 dynamic_cast。
             // barrier 目标 ⊆ 本步 bound ⇒ 本步 owners 覆盖 shared_ptr 绑定者。
-            const std::vector<std::shared_ptr<buffer>> barrier_owners_snapshot =
-                bound_storage_buffer_owners_;
 
+            // 【V4】快照一次性 move 进共享上下文条目；命令只捕获 ctx 句柄 + 索引
+            if (!batch_ctx_) {
+                batch_ctx_ = std::make_shared<batch_dispatch_context>();
+            }
+            batch_dispatch_entry entry;
+            entry.pipeline = pipeline_to_use;
+            entry.layout = layout_to_use;
+            entry.set = std::move(set_snapshot);
+            entry.pc = push_constant_data_;
+            entry.dims = dims;
+            entry.barrier_buffers = std::move(barrier_buffers_snapshot);
+            entry.barrier_owners = bound_storage_buffer_owners_;  // 拷贝保活（成员向量须留给后续 dispatch）
+            entry.narrow = narrow;
+            batch_ctx_->entries.push_back(std::move(entry));
+            const uint32_t entry_index = static_cast<uint32_t>(batch_ctx_->entries.size() - 1);
+            auto ctx = batch_ctx_;
+
+            auto exec = [this, ctx, entry_index]() {
+                if (!batch_cmd_buffer_) return;
+                auto* cb = batch_cmd_buffer_.get();
+                const auto& e = ctx->entries[entry_index];
+                // DX12: uav_barrier 插入真实 D3D12_RESOURCE_BARRIER_TYPE_UAV 屏障
+                //       （V6：同录制段内聚合去重，批内多 buffer 合并为一次 ResourceBarrier(N)）。
+                // GL: uav_barrier 立即发射窄化 glMemoryBarrier
+                //     （GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT，
+                //      gl_uav_barrier_all_bits=true 可回退 GL_ALL_BARRIER_BITS 旧行为）；
+                //     同一 dispatch 内多 buffer 的重复调用在 gl_command_buffer 内去重，
+                //     合并为一次 glMemoryBarrier。
+                auto emit_barriers = [&]() {
+                    for (auto* buf : e.barrier_buffers) {
+                        if (buf) {
+                            cb->uav_barrier(*buf);
+                            uav_barrier_count_.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                };
+                // 缩窄：barrier 在本 dispatch 前（同步「批内先前写者 → 本读者」）；
+                // 关闭：barrier 保持在 dispatch 后（旧行为，供回退对照）。
+                if (e.narrow) emit_barriers();
+                cb->bind_compute_pipeline(e.pipeline, e.layout);
+                cb->bind_compute_descriptor_set(e.set.get(), 0);
+                if (!e.pc.empty()) {
+                    cb->set_compute_root_constants(1, static_cast<uint32_t>(e.pc.size()),
+                                                   e.pc.data());
+                }
+                cb->dispatch(e.dims.group_count_x, e.dims.group_count_y, e.dims.group_count_z);
+                if (!e.narrow) emit_barriers();
+                // e.barrier_owners 仅作生命周期保活（见上），执行本身不使用
+            };
+#ifndef NDEBUG
             batch_recorder_.record_custom(
                 shader_config_.name.empty() ? "compute_dispatch" : shader_config_.name,
-                [this, pipeline_to_use, layout_to_use, set_snapshot, pc_snapshot, dims,
-                 barrier_buffers_snapshot, barrier_owners_snapshot, narrow]() {
-                    // 仅作生命周期保活（见上），执行本身不使用
-                    (void)barrier_owners_snapshot;
-                    if (!batch_cmd_buffer_) return;
-                    auto* cb = batch_cmd_buffer_.get();
-                    // DX12: uav_barrier 插入真实 D3D12_RESOURCE_BARRIER_TYPE_UAV 屏障。
-                    // GL: uav_barrier 立即发射窄化 glMemoryBarrier
-                    //     （GL_SHADER_STORAGE_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT，
-                    //      gl_uav_barrier_all_bits=true 可回退 GL_ALL_BARRIER_BITS 旧行为）；
-                    //     同一 dispatch 内多 buffer 的重复调用在 gl_command_buffer 内去重，
-                    //     合并为一次 glMemoryBarrier（非空操作，此处为历史注释修正）。
-                    auto emit_barriers = [&]() {
-                        for (auto* buf : barrier_buffers_snapshot) {
-                            if (buf) {
-                                cb->uav_barrier(*buf);
-                                uav_barrier_count_.fetch_add(1, std::memory_order_relaxed);
-                            }
-                        }
-                    };
-                    // 缩窄：barrier 在本 dispatch 前（同步「批内先前写者 → 本读者」）；
-                    // 关闭：barrier 保持在 dispatch 后（旧行为，供回退对照）。
-                    if (narrow) emit_barriers();
-                    cb->bind_compute_pipeline(pipeline_to_use, layout_to_use);
-                    cb->bind_compute_descriptor_set(set_snapshot.get(), 0);
-                    if (!pc_snapshot.empty()) {
-                        cb->set_compute_root_constants(1, static_cast<uint32_t>(pc_snapshot.size()),
-                                                       pc_snapshot.data());
-                    }
-                    cb->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
-                    if (!narrow) emit_barriers();
-                });
+                std::move(exec));
+#else
+            batch_recorder_.record_custom("", std::move(exec));  // Release 不拷调试名
+#endif
         }
 
         // 批尾统一提交：空批次直接结束（免费）；否则入队 → 队列消费线程执行 →
@@ -834,7 +938,10 @@ namespace rhi {
             command_batch batch;
             batch.commands = batch_recorder_.extract_commands();
             batch.label = "compute_batch";
-            if (!batch_queue_.submit(batch)) {
+            const size_t batch_command_count = batch.get_command_count();
+            // V4：move 提交——避免 command_batch 按值形参再深拷贝一次（commands 内
+            // 每条含 string/lambda，旧路径提交点即两份全量拷贝）
+            if (!batch_queue_.submit(std::move(batch))) {
                 result.error_message = "批次提交失败";
                 // 提交失败未执行/未同步：命令已 extract，dirty 无后续读者语义可依赖 ⇒ 清
                 dirty_buffers_.clear();
@@ -885,6 +992,9 @@ namespace rhi {
             // 本段已 submit_and_wait 全量同步：批内「可能写」对后续读皆已可见 ⇒ 清 dirty
             // （含 flush keep_recording=true：下一段录制不依赖上一段的 dirty）
             dirty_buffers_.clear();
+            // V4：本段命令已全部消费并销毁（lambda 持 ctx 引用已释放），释放共享快照
+            // 上下文——下一段录制从空 entries 重建，索引从 0 重新开始
+            batch_ctx_.reset();
             if (!keep_recording) {
                 batch_active_ = false;
                 batch_recorder_.reset();
@@ -899,7 +1009,7 @@ namespace rhi {
                 }
             }
             print(MES::_log, "<ComputeDispatcher> 批次提交完成, 命令数={}, keep={}",
-                  batch.get_command_count(), keep_recording);
+                  batch_command_count, keep_recording);
             return result;
         }
 
@@ -931,6 +1041,8 @@ namespace rhi {
         }
 
         // dispatch 前确保描述符集就绪：缓存命中复用，未命中分配 + 写入全部 pending 绑定
+        // 【V5】查找零 string 构造：小 N 索引插入排序（栈上）→ 64 位 FNV-1a 指纹 →
+        //       桶内完整键二次比对（跳过 vector 全拷贝与十余次 to_string 拼接）
         void ensure_descriptor_set() {
             if (!descriptor_set_pending_) return;
             if (enable_debug_log) {
@@ -942,16 +1054,52 @@ namespace rhi {
                 return;
             }
 
-            const std::string key = build_descriptor_cache_key();
-            auto it = descriptor_set_cache_.find(key);
-            if (it != descriptor_set_cache_.end() && it->second.set) {
+            // ---- 指纹序材料：索引插入排序（替代旧「vector 全拷贝 + std::sort」） ----
+            const size_t nb = current_bindings_.size();
+            const size_t nw = pending_writes_.size();
+            uint32_t stack_bi[k_key_stack_items];
+            uint32_t stack_wi[k_key_stack_items];
+            std::unique_ptr<uint32_t[]> heap_bi, heap_wi;
+            if (nb > k_key_stack_items) heap_bi.reset(new uint32_t[nb]);
+            if (nw > k_key_stack_items) heap_wi.reset(new uint32_t[nw]);
+            uint32_t* bi = heap_bi ? heap_bi.get() : stack_bi;
+            uint32_t* wi = heap_wi ? heap_wi.get() : stack_wi;
+            sort_binding_indices(current_bindings_, bi, nb);
+            sort_write_indices(pending_writes_, wi, nw);
+
+            // ---- 1) 64 位指纹定位桶（FORCE 注入时全部收敛同桶，模拟地址复用恒同指纹） ----
+            uint64_t fp = compute_fingerprint(shader_cache_key_, current_bindings_, bi, nb,
+                                              pending_writes_, wi, nw);
+            if (desc_cache_force_hash_collision) fp = k_forced_fingerprint;
+
+            // ---- 2) 桶内完整键二次比对（SKIP 注入时跳过＝反证臂，应能复现错命中） ----
+            descriptor_set_cache_entry* hit = nullptr;
+            auto bucket_it = descriptor_set_cache_.find(fp);
+            if (bucket_it != descriptor_set_cache_.end()) {
+                for (auto& cand : bucket_it->second) {
+                    if (!cand.set) continue;
+                    if (desc_cache_skip_bucket_compare) {  // 反证注入：不比对直接命中
+                        hit = &cand;
+                        break;
+                    }
+                    if (key_matches(cand.key, shader_cache_key_, current_bindings_, bi, nb,
+                                    pending_writes_, wi, nw)) {
+                        hit = &cand;
+                        break;
+                    }
+                    // 指纹相同但完整键不同（真碰撞 / 地址复用）——拒绝复用，重建
+                    print(MES::_log,
+                          "<ComputeDispatcher> 描述符指纹碰撞：桶内完整键不匹配，拒绝复用 set");
+                }
+            }
+            if (hit) {
                 // 缓存命中：复用已创建的 set，跳过逐 buffer write
-                descriptor_set_ = it->second.set;
+                descriptor_set_ = hit->set;
                 return;
             }
 
             // 缓存未命中：创建布局 + 分配 set + 写入全部 pending 绑定
-            if (descriptor_set_cache_.size() >= k_descriptor_cache_max) {
+            if (descriptor_cache_entry_count() >= k_descriptor_cache_max) {
                 descriptor_set_cache_.clear();
             }
             descriptor_set_layout_create_info layout_info;
@@ -972,38 +1120,179 @@ namespace rhi {
             if (enable_debug_log) {
                 print(MES::_log, "<ComputeDispatcher> [DIAG] descriptor set written");
             }
-            auto& entry = descriptor_set_cache_[key];
+            // 插入完整键快照（冷路径：仅新键时拷贝一次，查找期不再构造任何键串）。
+            // bindings 按指纹同序（bi 排序序）写入，与查找期 key_matches 的比对序严格一致
+            descriptor_set_cache_entry entry;
+            entry.key.shader_id = shader_cache_key_;
+            entry.key.bindings.reserve(nb);
+            for (size_t i = 0; i < nb; ++i) {
+                entry.key.bindings.push_back(current_bindings_[bi[i]]);
+            }
+            entry.key.writes.reserve(nw);
+            for (size_t i = 0; i < nw; ++i) {
+                entry.key.writes.push_back(make_write_key(pending_writes_[wi[i]]));
+            }
             entry.layout = layout;
             entry.set = std::shared_ptr<descriptor_set>(set.release());
-            descriptor_set_ = entry.set;
+            auto& bucket = descriptor_set_cache_[fp];
+            bucket.push_back(std::move(entry));
+            descriptor_set_ = bucket.back().set;
 
             // 登记到管线布局（与原 create_and_bind 行为一致，保持布局注册表同步）
             bind_descriptor_set(descriptor_set_.get(), 0);
         }
 
-        // 描述符集缓存指纹：shader 名 + 布局绑定(binding->type) + 按 binding 排序的资源指针集合
-        std::string build_descriptor_cache_key() const {
-            std::string key = shader_config_.name.empty()
-                ? shader_config_.shader_source.substr(0, 32)
-                : shader_config_.name;
-            key += "|L{";
-            std::vector<descriptor_binding> layout(current_bindings_);
-            std::sort(layout.begin(), layout.end(),
-                      [](const descriptor_binding& a, const descriptor_binding& b) { return a.binding < b.binding; });
-            for (const auto& b : layout) {
-                key += std::to_string(b.binding) + ":" + std::to_string(static_cast<int>(b.type)) + ";";
+        // ==================== V5 指纹 / 完整键工具（查找热路径零分配） ====================
+
+        // FNV-1a 64 位逐字节混合
+        static uint64_t fnv1a_mix(uint64_t h, uint64_t v) {
+            for (int i = 0; i < 8; ++i) {
+                h ^= (v >> (i * 8)) & 0xFFull;
+                h *= 1099511628211ull;
             }
-            key += "}|W{";
-            std::vector<descriptor_write> writes(pending_writes_);
-            std::sort(writes.begin(), writes.end(),
-                      [](const descriptor_write& a, const descriptor_write& b) { return a.binding < b.binding; });
-            for (const auto& w : writes) {
-                key += std::to_string(w.binding) + ":" + std::to_string(static_cast<int>(w.type))
-                     + ":" + std::to_string(write_resource_ptr(w))
-                     + ":" + std::to_string(w.raw ? 1 : 0) + ";";
+            return h;
+        }
+
+        // 布局绑定按 binding 升序（同 binding 按 type）的插入排序索引——小 N 栈上，
+        // 替代旧 current_bindings_ 全拷贝 + std::sort；等键用稳定插入保持确定性
+        static void sort_binding_indices(const std::vector<descriptor_binding>& v,
+                                          uint32_t* idx, size_t n) {
+            for (size_t i = 0; i < n; ++i) idx[i] = static_cast<uint32_t>(i);
+            for (size_t i = 1; i < n; ++i) {
+                const uint32_t key = idx[i];
+                size_t j = i;
+                while (j > 0) {
+                    const descriptor_binding& a = v[idx[j - 1]];
+                    const descriptor_binding& b = v[key];
+                    const bool after = (a.binding > b.binding) ||
+                                       (a.binding == b.binding && a.type > b.type);
+                    if (!after) break;
+                    idx[j] = idx[j - 1];
+                    --j;
+                }
+                idx[j] = key;
             }
-            key += "}";
-            return key;
+        }
+
+        // 资源写入全序比较：(binding, type, array_element, raw, 资源地址)。
+        // 全序 ⇒ 与调用方 push 顺序无关，键确定性与旧「std::sort by binding」语义对齐
+        static bool write_key_less(const descriptor_write& a, const descriptor_write& b) {
+            if (a.binding != b.binding) return a.binding < b.binding;
+            if (a.type != b.type) return a.type < b.type;
+            if (a.array_element != b.array_element) return a.array_element < b.array_element;
+            if (a.raw != b.raw) return a.raw < b.raw;
+            return write_resource_ptr(a) < write_resource_ptr(b);
+        }
+
+        // pending_writes_ 按全序的插入排序索引（同上，无 vector 全拷贝）
+        static void sort_write_indices(const std::vector<descriptor_write>& v,
+                                        uint32_t* idx, size_t n) {
+            for (size_t i = 0; i < n; ++i) idx[i] = static_cast<uint32_t>(i);
+            for (size_t i = 1; i < n; ++i) {
+                const uint32_t key = idx[i];
+                size_t j = i;
+                while (j > 0 && write_key_less(v[idx[j - 1]], v[key])) {
+                    idx[j] = idx[j - 1];
+                    --j;
+                }
+                idx[j] = key;
+            }
+        }
+
+        // 单条写入的键材料：指纹字段（地址）+ 完整键字段（身份增强 discriminant）
+        static descriptor_write_key make_write_key(const descriptor_write& w) {
+            descriptor_write_key k;
+            k.binding = w.binding;
+            k.type = w.type;
+            k.array_element = w.array_element;
+            k.raw = w.raw;
+            k.resource = write_resource_ptr(w);
+            k.discriminant = write_resource_discriminant(w);
+            return k;
+        }
+
+        // 身份增强（仅入完整键，不入指纹）：同地址新对象 ⇒ 字节数 / 原生句柄不同，
+        // 这是「地址复用错命中」在本层可鉴别到的最强信号（buffer 基类无原生句柄接口）
+        static uintptr_t write_resource_discriminant(const descriptor_write& w) {
+            if (std::holds_alternative<std::unique_ptr<buffer>*>(w.resource)) {
+                auto* p = std::get<std::unique_ptr<buffer>*>(w.resource);
+                return (p && *p) ? static_cast<uintptr_t>((*p)->get_size()) : 0;
+            }
+            if (std::holds_alternative<std::shared_ptr<buffer>*>(w.resource)) {
+                auto* p = std::get<std::shared_ptr<buffer>*>(w.resource);
+                return (p && *p) ? static_cast<uintptr_t>((*p)->get_size()) : 0;
+            }
+            if (std::holds_alternative<std::unique_ptr<texture>*>(w.resource)) {
+                auto* p = std::get<std::unique_ptr<texture>*>(w.resource);
+                return (p && *p) ? reinterpret_cast<uintptr_t>((*p)->get_native_handle()) : 0;
+            }
+            return 0;  // sampler / 空：无鉴别信息
+        }
+
+        // 64 位 FNV-1a 指纹：shader 键 + 布局绑定 + 资源写入的地址级字段，按 binding 序。
+        // 不含 discriminant（见上：地址复用时指纹可能恒同，由桶内完整键兜底）
+        static uint64_t compute_fingerprint(const std::string& shader_id,
+                                            const std::vector<descriptor_binding>& bindings,
+                                            const uint32_t* bi, size_t nb,
+                                            const std::vector<descriptor_write>& writes,
+                                            const uint32_t* wi, size_t nw) {
+            uint64_t h = 14695981039346656037ull;
+            for (unsigned char c : shader_id) {
+                h ^= c;
+                h *= 1099511628211ull;
+            }
+            for (size_t i = 0; i < nb; ++i) {
+                const descriptor_binding& b = bindings[bi[i]];
+                h = fnv1a_mix(h, b.binding);
+                h = fnv1a_mix(h, static_cast<uint64_t>(b.type));
+                h = fnv1a_mix(h, b.count);
+            }
+            for (size_t i = 0; i < nw; ++i) {
+                const descriptor_write_key k = make_write_key(writes[wi[i]]);
+                h = fnv1a_mix(h, k.binding);
+                h = fnv1a_mix(h, static_cast<uint64_t>(k.type));
+                h = fnv1a_mix(h, k.array_element);
+                h = fnv1a_mix(h, k.raw ? 1u : 0u);
+                h = fnv1a_mix(h, k.resource);
+            }
+            return h;
+        }
+
+        // 桶内完整键二次比对：shader 键 + 布局绑定 + 写入（含 discriminant）逐字段全等
+        static bool key_matches(const descriptor_cache_key& key,
+                                const std::string& shader_id,
+                                const std::vector<descriptor_binding>& bindings,
+                                const uint32_t* bi, size_t nb,
+                                const std::vector<descriptor_write>& writes,
+                                const uint32_t* wi, size_t nw) {
+            if (key.shader_id != shader_id ||
+                key.bindings.size() != nb || key.writes.size() != nw) {
+                return false;
+            }
+            for (size_t i = 0; i < nb; ++i) {
+                const descriptor_binding& a = key.bindings[i];
+                const descriptor_binding& b = bindings[bi[i]];
+                if (a.binding != b.binding || a.type != b.type || a.count != b.count) {
+                    return false;
+                }
+            }
+            for (size_t i = 0; i < nw; ++i) {
+                const descriptor_write_key& a = key.writes[i];
+                const descriptor_write_key b = make_write_key(writes[wi[i]]);
+                if (a.binding != b.binding || a.type != b.type ||
+                    a.array_element != b.array_element || a.raw != b.raw ||
+                    a.resource != b.resource || a.discriminant != b.discriminant) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // 缓存总条目数（桶求和；插入冷路径调用，≤32 条）
+        size_t descriptor_cache_entry_count() const {
+            size_t n = 0;
+            for (const auto& kv : descriptor_set_cache_) n += kv.second.size();
+            return n;
         }
 
         // 提取 descriptor_write 中资源的实际对象指针（用于指纹；无资源返回 0）
@@ -1036,6 +1325,10 @@ namespace rhi {
         std::unique_ptr<pipeline_layout> layout_;
         std::unique_ptr<compute_pipeline> pipeline_;
         compute_shader_config shader_config_;
+        // V5/V7：最近一次 set_shader 的缓存键（name 或源码头）。描述符缓存的
+        // shader_id 取自这里——命中路径不再复制源码后，由它替代
+        // shader_config_.shader_source 的键用途（内容与旧 key 逐字节一致）。
+        std::string shader_cache_key_;
         std::vector<uint32_t> push_constant_data_;
         std::unordered_map<std::string, int> uniform_ints_;
         std::unordered_map<std::string, float> uniform_floats_;
@@ -1058,8 +1351,9 @@ namespace rhi {
         // 着色器管线缓存
         std::unordered_map<std::string, shader_cache_entry> shader_cache_;
 
-        // 描述符集缓存：key = (shader 名 + 资源指纹)，复用已创建的 set（Task 9）
-        std::unordered_map<std::string, descriptor_set_cache_entry> descriptor_set_cache_;
+        // 描述符集缓存：key = 64 位 FNV-1a 指纹（V5），桶内 vector 存完整键快照
+        // 做二次比对（消除哈希碰撞 / 地址复用致指纹恒同的错命中），复用已创建的 set
+        std::unordered_map<uint64_t, std::vector<descriptor_set_cache_entry>> descriptor_set_cache_;
 
         // 延迟刷新状态：本次 create_and_bind 记录的布局绑定 / pending 写入 / 待刷新标记
         std::vector<descriptor_binding> current_bindings_;
@@ -1069,6 +1363,9 @@ namespace rhi {
         // ==================== 命令批处理状态（Task 10） ====================
         bool batch_active_ = false;                     ///< 是否处于批次录制模式
         command_recorder batch_recorder_;               ///< 批次命令录制器（批内 dispatch 快照）
+        // 【V4】每录制段一次分配的共享快照上下文：命令只存 ctx 句柄 + 条目索引，
+        // 快照字段 move 进 entries；段末（消费完）/ begin_batch / shutdown 时释放
+        std::shared_ptr<batch_dispatch_context> batch_ctx_;
         command_queue batch_queue_;                     ///< 批次提交队列（消费线程执行）
         std::unique_ptr<command_buffer> batch_cmd_buffer_;  ///< 批尾执行用的命令缓冲（GL 立即模式 + 批尾同步）
 

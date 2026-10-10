@@ -345,6 +345,7 @@ namespace directx12 {
                             handle.ptr += cbv_srv_uav_index * m_cbv_srv_uav_increment;
 
                             m_device->CreateConstantBufferView(&cbv_desc, handle);
+                            invalidate_uav_slot(cbv_srv_uav_index);  // V6：非 UAV 视图占用该槽，作废缓存
                             cbv_srv_uav_index++;
                         }
                         break;
@@ -354,7 +355,7 @@ namespace directx12 {
                             ID3D12Resource* gpu_resource = nullptr;
                             D3D12_GPU_VIRTUAL_ADDRESS gpu_address = 0;
                             size_t buffer_size = 0;
-                            
+
                             if (data.buffer) {
                                 gpu_resource = data.buffer->get_resource();
                                 gpu_address = data.buffer->get_gpu_address();
@@ -371,8 +372,19 @@ namespace directx12 {
                                 print(MES::_err, "<DX12_DS> storage_buffer 无效: binding=" +
                                       std::to_string(binding) + " buffer=nullptr staging=nullptr");
                             }
-                            
+
                             if (gpu_resource && gpu_address) {
+                                // 【V6】UAV 视图按槽位缓存 (资源, 偏移, 尺寸, raw)：
+                                // 任一绑定变化触发整段重建时，未变资源的槽跳过 Create*View
+                                //（视图内容只由资源描述决定，与 binding 序号无关）。
+                                const UINT uav_slot = cbv_srv_uav_index;
+                                const bool view_reusable = uav_slot_reusable(
+                                    uav_slot, /*kind=*/1, gpu_resource,
+                                    /*disc=*/static_cast<uint64_t>(buffer_size), data.raw);
+                                if (view_reusable) {
+                                    cbv_srv_uav_index++;
+                                    break;
+                                }
                                 D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
                                 uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
                                 uav_desc.Buffer.FirstElement = 0;
@@ -398,6 +410,8 @@ namespace directx12 {
                                 handle.ptr += cbv_srv_uav_index * m_cbv_srv_uav_increment;
 
                                 m_device->CreateUnorderedAccessView(gpu_resource, nullptr, &uav_desc, handle);
+                                remember_uav_slot(uav_slot, /*kind=*/1, gpu_resource,
+                                                  static_cast<uint64_t>(buffer_size), data.raw);
                                 cbv_srv_uav_index++;
                                 storage_buf_created++;
                                 print(MES::_log, "<DX12_DS> UAV创建成功: binding=" +
@@ -406,6 +420,7 @@ namespace directx12 {
                                       (data.raw ? " (raw)" : ""));
                             } else {
                                 storage_buf_skipped++;
+                                invalidate_uav_slot(cbv_srv_uav_index);
                                 print(MES::_err, "<DX12_DS> UAV跳过! binding=" +
                                       std::to_string(binding) + " res=" +
                                       (gpu_resource ? "valid" : "NULL") +
@@ -427,6 +442,7 @@ namespace directx12 {
                             handle.ptr += cbv_srv_uav_index * m_cbv_srv_uav_increment;
 
                             m_device->CreateShaderResourceView(data.texture->get_resource(), &srv_desc, handle);
+                            invalidate_uav_slot(cbv_srv_uav_index);  // V6
                             cbv_srv_uav_index++;
                         }
 
@@ -443,7 +459,7 @@ namespace directx12 {
                         if (m_cbv_srv_uav_heap) {
                             ID3D12Resource* tex_resource = nullptr;
                             texture_format tex_format = texture_format::r8g8b8a8_unorm;
-                            
+
                             if (data.texture) {
                                 tex_resource = data.texture->get_resource();
                                 tex_format = data.texture->get_format();
@@ -451,8 +467,16 @@ namespace directx12 {
                                 tex_resource = data.texture_view->get_resource();
                                 tex_format = data.texture_view->get_format();
                             }
-                            
+
                             if (tex_resource) {
+                                // 【V6】纹理 UAV 同样按槽位缓存（资源 + 格式；MipSlice 恒 0）
+                                const UINT uav_slot = cbv_srv_uav_index;
+                                const uint64_t tex_disc =
+                                    static_cast<uint64_t>(dx12_utils::to_dxgi_format(tex_format));
+                                if (uav_slot_reusable(uav_slot, /*kind=*/2, tex_resource, tex_disc, false)) {
+                                    cbv_srv_uav_index++;
+                                    break;
+                                }
                                 D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
                                 uav_desc.Format = dx12_utils::to_dxgi_format(tex_format);
                                 uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -462,7 +486,10 @@ namespace directx12 {
                                 handle.ptr += cbv_srv_uav_index * m_cbv_srv_uav_increment;
 
                                 m_device->CreateUnorderedAccessView(tex_resource, nullptr, &uav_desc, handle);
+                                remember_uav_slot(uav_slot, /*kind=*/2, tex_resource, tex_disc, false);
                                 cbv_srv_uav_index++;
+                            } else {
+                                invalidate_uav_slot(cbv_srv_uav_index);
                             }
                         }
                         break;
@@ -477,6 +504,31 @@ namespace directx12 {
                       std::to_string(storage_buf_created) + " 跳过=" +
                       std::to_string(storage_buf_skipped));
             }
+        }
+
+        // 【V6】UAV 视图槽位缓存：kind 1=buffer UAV / 2=texture UAV / 0=空或非 UAV。
+        // 判定「资源/偏移(FirstElement 恒0)/尺寸(字节数或格式)/raw 未变」则跳过重建。
+        // 残余风险（与 V5 描述符缓存同类、已接受）：同地址+同尺寸+同 raw 的对象被
+        // 分配器复用时无法鉴别——由池退役清缓存纪律（P2-1）兜底
+        struct uav_view_slot {
+            uint8_t kind = 0;
+            const void* resource = nullptr;
+            uint64_t disc = 0;
+            bool raw = false;
+        };
+        bool uav_slot_reusable(UINT slot, uint8_t kind, const void* resource,
+                               uint64_t disc, bool raw) const {
+            if (slot >= m_uav_view_slots.size()) return false;
+            const uav_view_slot& s = m_uav_view_slots[slot];
+            return s.kind == kind && s.resource == resource && s.disc == disc && s.raw == raw;
+        }
+        void remember_uav_slot(UINT slot, uint8_t kind, const void* resource,
+                               uint64_t disc, bool raw) {
+            if (slot >= m_uav_view_slots.size()) m_uav_view_slots.resize(slot + 1);
+            m_uav_view_slots[slot] = {kind, resource, disc, raw};
+        }
+        void invalidate_uav_slot(UINT slot) {
+            if (slot < m_uav_view_slots.size()) m_uav_view_slots[slot] = uav_view_slot{};
         }
 
         // 绑定资源指纹：对全部绑定（binding、类型、资源指针、raw 标志）做滚动哈希，
@@ -548,6 +600,8 @@ namespace directx12 {
         UINT m_sampler_increment = 0;
         // 最近一次 update 的资源指纹（视图缓存脏检查用）
         uint64_t m_last_update_fingerprint = 0;
+        // 【V6】UAV 视图按槽位缓存：资源不变（含尺寸/raw/格式）时跳过 Create*View 重建
+        std::vector<uav_view_slot> m_uav_view_slots;
     };
 
     class dx12_descriptor_pool : public descriptor_pool {

@@ -2514,7 +2514,9 @@ cv::Mat cas_sharpen_dx12_impl(rhi::device* device,
 // UAV 写入 shader-visible 堆；批尾执行仅 bind_to_command_list
 // （SetDescriptorHeaps + RootDescriptorTable，不解引用纹理对象）。
 // 但 rhi 描述符集缓存指纹（compute_shader.h build_descriptor_cache_key →
-// write_resource_ptr）取的是 view 对象指针（unique_ptr<texture>::get()），
+// write_resource_ptr，第二差分起改为 FNV-1a 指纹 + 桶内完整键二次比对，完整键
+// 含 texture 原生句柄可拦下此类同地址错配）取的是 view 对象指针
+//（unique_ptr<texture>::get()），
 // 且批尾 end_batch_submit 前 descriptor_set_cache_ 不清空。批内多 pass 各自
 // 在 pass 局部创建 view 的话：pass1 返回即析构，pass2 的 make_unique 因堆
 // LIFO 分配复用 pass1 的对象地址 → 两 pass 指纹相同 → pass2 错误命中缓存

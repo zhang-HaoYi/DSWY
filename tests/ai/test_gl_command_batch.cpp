@@ -504,6 +504,74 @@ DEBUG_TEST_F(cmd_batch_fixture, dx12_batch_uav_barrier) {
         "g DX12 批次 UAV 屏障 (A→B*2, B→B*3, 期望 B=6.0)"));
 }
 
+// ==================== h. V5 描述符缓存反证探针 ====================
+//
+// 场景（批内两 dispatch，同一 shader 名、不同输出缓冲 ⇒ 资源键不同）：
+//   d1: in → h1 (scale=2)；d2: in → h2 (scale=3)
+// 臂由进程级注入决定（rhi::desc_cache_force_hash_collision / rhi::desc_cache_skip_bucket_compare，
+// 环境变量 RHI_DESC_CACHE_FORCE_HASH_COLLISION / RHI_DESC_CACHE_NO_BUCKET_COMPARE）：
+//   · 默认（双关）与臂A（FORCE 开、SKIP 关）：两次 dispatch 结果都必须正确
+//     ——臂A 下全部指纹恒同，正确性只能来自桶内完整键二次比对 ⇒ 证明「错命中被拦下」。
+//   · 臂B（FORCE+SKIP 同开，建议 --debug_filter 只跑本用例）：跳过二次比对 ⇒
+//     d2 错命中复用 d1 的 set（绑定 h1），d2 写进 h1（覆盖为 in*3）、h2 保持哨兵
+//     ⇒ 证明「错命中可复现」，两臂对照即完整反证链。
+
+DEBUG_TEST_F(cmd_batch_fixture, desc_cache_collision_probe) {
+    if (!gpu_ready_) return;  // 无 GPU 时 SKIP
+
+    constexpr uint32_t N = 4096;
+    auto in = device_mgr_.create_buffer(N);
+    in.host_data = make_input(N, 7001);
+    DEBUG_EXPECT_TRUE(device_mgr_.upload_to_gpu(in).ok());
+    auto h1 = device_mgr_.create_buffer(N);
+    auto h2 = device_mgr_.create_buffer(N);
+    std::fill(h1.host_data.begin(), h1.host_data.end(), -1.0f);
+    std::fill(h2.host_data.begin(), h2.host_data.end(), -2.0f);  // 哨兵：未被写则读回原值
+    // 哨兵必须真实上机：不上传时 GPU 侧为初始零，「未被写」会读回 0 而非 -2，
+    // 反证臂B 的错命中判定（h2 保持哨兵）会失真
+    DEBUG_EXPECT_TRUE(device_mgr_.upload_to_gpu(h1).ok());
+    DEBUG_EXPECT_TRUE(device_mgr_.upload_to_gpu(h2).ok());
+
+    const bool force = rhi::desc_cache_force_hash_collision;
+    const bool skip = rhi::desc_cache_skip_bucket_compare;
+    if (force) {
+        print(MES::_inf, "[cmd_batch] h 反证注入生效: FORCE={} SKIP={}",
+              force ? 1 : 0, skip ? 1 : 0);
+    }
+
+    dispatcher_->begin_batch();
+    // 同一 shader 名（"scale_h"）⇒ 同一着色器缓存键/描述符 shader_id，隔离资源维度
+    bool ok = run_scale(*dispatcher_, in, h1, N, 2.0f, "scale_h")
+           && run_scale(*dispatcher_, in, h2, N, 3.0f, "scale_h");
+    DEBUG_EXPECT_TRUE(ok);
+    if (!ok) return;
+    auto end_r = dispatcher_->end_batch_submit();
+    DEBUG_EXPECT_TRUE(end_r.is_valid());
+    if (!end_r.is_valid()) return;
+
+    DEBUG_EXPECT_TRUE(device_mgr_.download_from_gpu(h1).ok());
+    DEBUG_EXPECT_TRUE(device_mgr_.download_from_gpu(h2).ok());
+
+    std::vector<float> e_h1(N), e_h2(N), sentinel_h2(N, -2.0f);
+    for (uint32_t i = 0; i < N; ++i) {
+        e_h1[i] = in.host_data[i] * 2.0f;
+        e_h2[i] = in.host_data[i] * 3.0f;
+    }
+    if (force && skip) {
+        // 反证臂B：跳过桶内二次比对 ⇒ 错命中复现——d2 绑到 d1 的输出缓冲 h1
+        DEBUG_EXPECT_TRUE(expect_close(h2.host_data, sentinel_h2, 0.0f,
+            "h 臂B(SKIP): h2 保持哨兵——d2 错命中未写 h2"));
+        DEBUG_EXPECT_TRUE(expect_close(h1.host_data, e_h2, 1e-5f,
+            "h 臂B(SKIP): h1 被 d2 错误覆盖为 in*3（错命中复现）"));
+    } else {
+        // 默认 / 反证臂A（FORCE+比对）：结果必须全部正确
+        DEBUG_EXPECT_TRUE(expect_close(h1.host_data, e_h1, 1e-5f,
+            "h 探针 d1 输出 (scale=2)（FORCE 下正确 ⇒ 比对拦下错命中）"));
+        DEBUG_EXPECT_TRUE(expect_close(h2.host_data, e_h2, 1e-5f,
+            "h 探针 d2 输出 (scale=3)"));
+    }
+}
+
 // ==================== 主函数 ====================
 
 int main(int argc, char** argv) {
