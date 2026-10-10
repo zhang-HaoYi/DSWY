@@ -125,8 +125,9 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
                                    "cls_monitor_interval",
                                    "pos_cls_denom",
                                    "neg_cls_denom",
-                                   "denom_scope"};   // 22 键：前 18 键为分配器键（仅透传 configure，loss 不读回；R2 2026-10-07 补
-                                                     // stage_a_score_ema/conflict_rule、本轮补 min_pos_iou，与 cqglw 审计 18 键对齐）、末四键为 loss 侧键
+                                   "denom_scope",
+                                   "size_weighted_loss"};   // 23 键：前 18 键为分配器键（仅透传 configure，loss 不读回；R2 2026-10-07 补
+                                                     // stage_a_score_ema/conflict_rule、本轮补 min_pos_iou，与 cqglw 审计 18 键对齐）、末五键为 loss 侧键
                                                      //（accumulate 供下方读回；分配器 configure 忽略未知键）
     for (const char* kv : assigner_keys) {
         auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
@@ -203,6 +204,22 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
             denom_scope_ = (v == "batch") ? "batch" : "sample";   // 非法值拒收保 sample
         }
     }
+    // 尺寸加权损失模式（size_weighted_loss，从白名单累积结果读回：与 cls_monitor_interval
+    // 同款 int/double/float 三型兼容 + 累积语义，缺键保留旧值）。0/1/2 为合法枚举
+    //（0=关缺省位级保旧 | 1=温和 sqrt | 2=激进 area）；枚举外（<0 或 >2）拒收保 0=关
+    //（保 0 即保缺省关态，杜绝非法值把键意外打开）。
+    {
+        auto sw = setup_assigner_params_.find("size_weighted_loss");
+        if (sw != setup_assigner_params_.end()) {
+            int v = size_weighted_loss_;
+            try {
+                if (auto p = std::any_cast<int>(&sw->second)) v = *p;
+                else if (auto p = std::any_cast<double>(&sw->second)) v = (int)*p;
+                else if (auto p = std::any_cast<float>(&sw->second)) v = (int)*p;
+            } catch (...) {}
+            size_weighted_loss_ = (v < 0 || v > 2) ? 0 : v;   // 枚举外拒收保 0（0/1/2 合法）
+        }
+    }
     if (registry::AssignerRegistry::has_assigner(assigner_type)) {
         auto created = registry::AssignerRegistry::create(assigner_type);
         if (created.ok()) {
@@ -234,6 +251,46 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
     batch_denom_ready_ = false;
 
     return mylib::result<void>::success();
+}
+
+// ==============================================================================
+// 尺寸加权乘子（公开静态单一源：compute_loss_impl 前向与 compute_loss_impl_with_grad
+// 梯度两路都调本函数，从同一 res 重算 ⇒ 确定性同输入同输出，报告值与梯度严格同口径）
+// ==============================================================================
+//公式（与头文件声明处注释同源，照抄勿改）：
+//   mode==0 → 全 1.0f；n=len；n==0 → 空；
+//   否则 min==max 全等短路 → 全 1.0f（理由见下方短路注释）；
+//   raw_i = (a_i > 1.0f) ? powf(ref/a_i, mode==1 ? 0.5f : 1.0f) : 1.0f
+//   mean = Σraw / n；out_i = raw_i / mean（均值 1 ⇒ 只调相对权重、总损失量级不变）
+std::vector<float> Yolov8Loss::compute_size_weights(const std::vector<float>& gt_areas,
+                                                     int mode) {
+    const size_t n = gt_areas.size();
+    if (mode == 0) return std::vector<float>(n, 1.0f);   // 关：全 1（调用方 key==0 通常不进本函数）
+    if (n == 0) return {};                               // 无 GT 面积可加权
+    // min==max 全等短路（关键）：全部面积浮点完全相等（==）时直接全 1.0f——
+    // 保证 nGT=1 样本（全部正锚分到同一 GT ⇒ 面积向量全等）开该键也逐位不变；
+    // 若走「÷mean×mean」回除，浮点除法会引入 ulp 噪声，破坏「单框不回退」承诺。
+    float mn = gt_areas[0], mx = gt_areas[0];
+    for (size_t i = 1; i < n; ++i) {
+        if (gt_areas[i] < mn) mn = gt_areas[i];
+        if (gt_areas[i] > mx) mx = gt_areas[i];
+    }
+    if (mn == mx) return std::vector<float>(n, 1.0f);
+    // ref = 16384.0f 固定参考面积（128²）：均值归一化下 ref 绝对值完全抵消，
+    // 取它仅令 raw 量级 O(1)（避免极端面积比放大/缩小 float 动态范围）。
+    const float ref = 16384.0f;
+    const float exponent = (mode == 1) ? 0.5f : 1.0f;   // 1=温和 sqrt、2=激进 area（其他值按 area 兜底，setup 已把枚举外拒收为 0）
+    std::vector<float> raw(n, 1.0f);
+    float sum = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        // a_i ≤ 1 视作退化 GT（面积单位 px²，≤1px² 无几何意义）：该锚不参与加权 raw=1
+        if (gt_areas[i] > 1.0f) raw[i] = powf(ref / gt_areas[i], exponent);
+        sum += raw[i];
+    }
+    const float mean = sum / static_cast<float>(n);   // raw 均值（>0：每项 ≥ 下界 >0）
+    std::vector<float> out(n, 1.0f);
+    for (size_t i = 0; i < n; ++i) out[i] = raw[i] / mean;
+    return out;
 }
 
 // ==============================================================================
@@ -868,11 +925,46 @@ float Yolov8Loss::compute_loss_impl(
     //（neg_cls_denom 三态：缺省 max(num_pos,1)/0 回退 na/>0 固定））
     float pos_cls_loss = 0.0f, neg_cls_loss = 0.0f;
 
+    // ── 尺寸加权乘子（size_weighted_loss；0=关缺省位级保旧 / 1=温和 sqrt / 2=激进 area）──
+    // 乘子 m_i 按正锚 i 所分配 GT 的 ltrb 面积 (r−l)×(b−t) 经公开静态 helper 算出
+    //（均值 1 归一化 ⇒ 只调分子的样本间相对权重，总损失量级不变）：
+    //   box 分子 ×m、正锚 cls 分子 ×m；**DFL 分子/分母一字不动**（用户裁决）；
+    //   wsum / wsum_den / pos_cls_denom / neg_cls_denom 等分母全部不动；
+    //   负样本、t=soft×w（target_scores/target_weights 本体）、w_geo、soft、分配器零接触。
+    // 两路一致性：梯度 compute_loss_impl_with_grad 从同一 res 用同一 helper 重算 m
+    //（确定性同输入同输出）⇒ 前向报告值与梯度报告值严格同口径（R6 值/梯度同步约定）。
+    // eval（set_eval_mode 只读分配）与 batch pass2（多槽复用同一 res）都走本函数，
+    // m 自动同源重算 ⇒ eval val_loss 与训练同口径（三臂可比）。
+    // key==0（缺省）：不调 helper、不跑任何归一化运算（热路径零额外浮点运算），
+    // szw 保持空 ⇒ 下方 m 恒走 1.0f 分支，×1.0f 按 IEEE 逐位不变（x·1.0f ≡ x）⇒ 位级保旧。
+    // MONITOR [YOLO-CLS] 诊断读原始 bce 不乘 m（保持诊断口径连续；key 开时
+    // pos 分项和 ≠ 加权和，见 mon_anchor_bce 消费点注释）。
+    std::vector<float> szw;   // per-anchor 乘子；空 = 键关（m 恒 1.0f 分支）
+    if (size_weighted_loss_ > 0) {
+        std::vector<float> gt_areas;   // 仅正锚面积（与 helper 输入一一对应）
+        gt_areas.reserve(static_cast<size_t>(std::max(num_pos, 0)));
+        for (size_t ai = 0; ai < na; ++ai) {
+            if (res.target_classes[ai] < 0) continue;
+            const training::Target& tba = res.target_boxes[ai];   // 绝对像素 ltrb
+            gt_areas.push_back((tba.r - tba.l) * (tba.b - tba.t));
+        }
+        const std::vector<float> ms = compute_size_weights(gt_areas, size_weighted_loss_);
+        szw.assign(na, 1.0f);   // 非正锚 / helper 输出不足处恒 1.0f
+        size_t k = 0;
+        for (size_t ai = 0; ai < na; ++ai) {
+            if (res.target_classes[ai] < 0) continue;
+            if (k < ms.size()) szw[ai] = ms[k];
+            ++k;
+        }
+    }
+
     for (size_t ai = 0; ai < na; ++ai) {
         const auto& a = anchors[ai];
         int cls_t = res.target_classes[ai];
         if (cls_t >= 0) {
             const float w = res.target_weights[ai];   // 样本权重（分配器未填充时恒 1.0）
+            // 尺寸乘子：键关时 szw 空 ⇒ 恒 1.0f（×1.0 IEEE 逐位不变）；键开时 = 该锚所分配 GT 面积的均值1归一乘子
+            const float m = szw.empty() ? 1.0f : szw[ai];
             // 正样本：CIoU + 软标签 BCE + DFL（统一 ltrb，DFL 为目标格单位）
             const training::Target& tb = res.target_boxes[ai];   // 绝对像素 ltrb
             float soft = res.target_scores[ai];
@@ -881,7 +973,7 @@ float Yolov8Loss::compute_loss_impl(
             const float pa_w=std::max(0.0f,a.bbox[2]-a.bbox[0]), pa_h=std::max(0.0f,a.bbox[3]-a.bbox[1]);
             const float t_cx=(tb.l+tb.r)*0.5f, t_cy=(tb.t+tb.b)*0.5f;
             const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
-            box_loss += w * ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
+            box_loss += (w * m) * ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);   // box 分子 ×m（梯度侧同点镜像）
             // ── MONITOR：正锚分组判据 = pred vs 所分配 GT 的 plain IoU（阈值 0.4）──
             // loss 计算内无现成 IoU 量（CIoU 前向只回传损失值），仅 print 轮由上方
             // 已算的 cxcywh 现场求交（不重跑分配、不改任何损失/梯度数值）。
@@ -905,9 +997,11 @@ float Yolov8Loss::compute_loss_impl(
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 const float bce_v = -(t*std::log(p)+(1-t)*std::log(1-p));
-                cls_loss += bce_v;
-                pos_cls_loss += bce_v;   // R1 拆分项（缺省也参与 pos/neg 分项归一化，见归一化处注释）
+                cls_loss += m * bce_v;             // 正锚 cls 分子 ×m（梯度侧同点镜像）
+                pos_cls_loss += m * bce_v;         // R1 拆分项（缺省也参与 pos/neg 分项归一化，见归一化处注释）
                 if (cls_mon_print) {
+                    // MONITOR 读**原始** bce 不乘 m：诊断口径与 key 关闭时连续可比
+                    //（key 开时 mon_pos_bce/分组 bce 均为未加权值 ⇒ pos 分项和 ≠ 加权和，属预期）
                     mon_anchor_bce += bce_v;
                     if (c == cls_t) mon_anchor_conf = p;   // 目标类 pred conf（检测实际消费的 conf）
                 }
@@ -1319,6 +1413,32 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     // pos÷max(num_pos,1)+neg÷neg_cls_denom 三态，与正/负锚梯度分母同口径）
     float pos_cls_loss = 0, neg_cls_loss = 0;
 
+    // ── 尺寸加权乘子（size_weighted_loss；与 compute_loss_impl 前向同款同点镜像）──
+    // 从同一 res 用同一静态 helper 重算 m（确定性同输入同输出）⇒ 梯度侧 box_loss/
+    // pos_cls_loss 报告累加与前向严格一致（R6 值/梯度同步约定）。消费语义：
+    //   box 分子与 CIoU 梯度 ×m、正锚 cls 分子与 d_cls ×m；**DFL 一字不动**；
+    //   分母（wsum/pos_cls_denom/neg_cls_denom）与负样本、t=soft×w、分配器零接触。
+    // key==0（缺省）：不调 helper（零额外浮点运算进热路径），szw 空 ⇒ m 恒 1.0f 分支，
+    // ×1.0f / (w*1.0f) 按 IEEE 逐位不变 ⇒ 位级保旧。eval 与 batch pass2 走本函数自动生效。
+    std::vector<float> szw;   // per-anchor 乘子；空 = 键关（m 恒 1.0f 分支）
+    if (size_weighted_loss_ > 0) {
+        std::vector<float> gt_areas;   // 仅正锚面积（与 helper 输入一一对应）
+        gt_areas.reserve(static_cast<size_t>(std::max(num_pos, 0)));
+        for (size_t ai = 0; ai < na; ++ai) {
+            if (res.target_classes[ai] < 0) continue;
+            const training::Target& tba = res.target_boxes[ai];   // 绝对像素 ltrb
+            gt_areas.push_back((tba.r - tba.l) * (tba.b - tba.t));
+        }
+        const std::vector<float> ms = compute_size_weights(gt_areas, size_weighted_loss_);
+        szw.assign(na, 1.0f);   // 非正锚 / helper 输出不足处恒 1.0f
+        size_t k = 0;
+        for (size_t ai = 0; ai < na; ++ai) {
+            if (res.target_classes[ai] < 0) continue;
+            if (k < ms.size()) szw[ai] = ms[k];
+            ++k;
+        }
+    }
+
     for (size_t ai = 0; ai < na; ++ai) {
         const auto& a = anchors[ai];
         size_t H_W = static_cast<size_t>(scale_sizes_[a.scale_idx].first) *
@@ -1327,6 +1447,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
         int cls_t = res.target_classes[ai];
         if (cls_t >= 0) {
             const float w = res.target_weights[ai];   // 样本权重（分配器未填充时恒 1.0）
+            // 尺寸乘子：键关时 szw 空 ⇒ 恒 1.0f（×1.0 IEEE 逐位不变）；键开时 = 该锚所分配 GT 面积的均值1归一乘子
+            const float m = szw.empty() ? 1.0f : szw[ai];
             const training::Target& tb = res.target_boxes[ai];   // 绝对像素 ltrb
             float soft = res.target_scores[ai];
 
@@ -1336,16 +1458,17 @@ float Yolov8Loss::compute_loss_impl_with_grad(
             const float t_cx=(tb.l+tb.r)*0.5f, t_cy=(tb.t+tb.b)*0.5f;
             const float t_w=std::max(0.0f,tb.r-tb.l), t_h=std::max(0.0f,tb.b-tb.t);
 
-            // ── CIoU 损失 + 梯度（×样本权重；w 为分配器携带的几何/对齐常量，无需对 w 求导）──
+            // ── CIoU 损失 + 梯度（×样本权重×尺寸乘子；w 为分配器携带的几何/对齐常量，
+            // m 只依赖 GT 面积（对 pred 常数）——均无需对 w/m 求导）──
             float ciou = ciou_forward(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h);
-            box_loss += w * ciou;
+            box_loss += (w * m) * ciou;   // box 报告分子 ×m（与前向同点镜像，消费点⑦自动带 m）
 
-            // CIoU 梯度 w.r.t. (cx,cy,w,h)，随后统一 ×w（clamp 线性路径已于 2026-10-05
+            // CIoU 梯度 w.r.t. (cx,cy,w,h)，随后统一 ×(w·m)（clamp 线性路径已于 2026-10-05
             // 裁决删除，d_dec 现仅供下方 box 梯度链消费——该链为问题二范围，本轮不动）
             float d_cx, d_cy, d_w, d_h;
             ciou_grad(pa_cx,pa_cy,pa_w,pa_h, t_cx,t_cy,t_w,t_h,
                       d_cx, d_cy, d_w, d_h);
-            d_cx *= w; d_cy *= w; d_w *= w; d_h *= w;
+            d_cx *= (w * m); d_cy *= (w * m); d_w *= (w * m); d_h *= (w * m);
 
             // 反向: (cx,cy,w,h) → 绝对像素 ltrb 梯度
             float d_abs_l, d_abs_t, d_abs_r, d_abs_b;
@@ -1387,9 +1510,9 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                 float p = sigmoid(cls_scores[ai][c]);
                 p = std::min(std::max(p, 1e-7f), 1.0f-1e-7f);
                 const float pbce_v = -(t*std::log(p)+(1-t)*std::log(1-p));
-                cls_loss += pbce_v;
-                pos_cls_loss += pbce_v;   // R1 拆分项（缺省也参与 pos/neg 分项归一化，见归一化处注释）
-                float d_cls = (p - t) / pos_cls_denom;   // 正锚分母：缺省=max(num_pos,1)（2026-10-04 决策）；pos_cls_denom>0 固定分母（R1 解耦）
+                cls_loss += m * pbce_v;             // 正锚 cls 报告分子 ×m（与前向同点镜像，消费点⑧自动带 m）
+                pos_cls_loss += m * pbce_v;         // R1 拆分项（缺省也参与 pos/neg 分项归一化，见归一化处注释）
+                float d_cls = m * (p - t) / pos_cls_denom;   // 正锚梯度 ×m（m=1.0 时 (p−t)/denom 逐位不变）；正锚分母：缺省=max(num_pos,1)（2026-10-04 决策）；pos_cls_denom>0 固定分母（R1 解耦）
                 size_t idx = a.cls_off + static_cast<size_t>(c)*H_W;
                 if (idx < pred_size)
                     grad_out[idx] += cls_weight_ * d_cls;
@@ -1445,6 +1568,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
     }
 
     // 消费点⑦（box 报告，梯度侧）：sample ÷wsum | batch ÷Σwsum_i（与上方梯度同口径 R6）
+    // 判定：分子直接复用 box_loss 累加变量（正锚循环内已 ×m）⇒ m 自动透传，本处无需另乘；
+    //分母 wsum_den 不含 m（均值1归一化后分母不动，总量口径与前向一致）。
     float bl = (num_pos>0)?box_loss/wsum_den:0;
     // R1 拆分（与 compute_loss_impl 同款口径）：pos_cls_denom 显式设置时正值分项归一化，
     // 缺省 0 时 pos÷num_pos_den（消费点⑤：sample=max(num_pos,1)、
@@ -1455,6 +1580,8 @@ float Yolov8Loss::compute_loss_impl_with_grad(
                    ? (pos_cls_loss / pos_cls_denom_ + neg_cls_loss / neg_cls_denom)
                    : (pos_cls_loss / num_pos_den + neg_cls_loss / neg_cls_denom);
     // 消费点⑧（dfl 报告，梯度侧）：sample ÷wsum | batch ÷Σwsum_i
+    // 判定：分子复用 dfl_loss（DFL 一字不乘 m——用户裁决）、cl 的分子复用 pos_cls_loss
+    //（正锚循环内已 ×m）+ neg_cls_loss（负样本不乘 m）⇒ ⑦⑧两处报告零额外改动即与前向同口径。
     float dl = (num_pos>0)?dfl_loss/wsum_den:0;
     last_box_ = bl; last_cls_ = cl; last_dfl_ = dl;
     //（显示窗口不在此入窗：gradient = 两遍协议 pass2 / sample 口径每样本
@@ -1619,7 +1746,7 @@ void Yolov8Loss::push_loss_report(const LossReportRecord& rec) const {
 }
 
 // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
-// 除核心六键外，补齐 setup 白名单运行键（assigner_keys 22 键）与非分母运行键
+// 除核心六键外，补齐 setup 白名单运行键（assigner_keys 23 键）与非分母运行键
 //（assigner_type/cls_loss_on_negatives/block_order），避免恢复后静默回缺省。
 // 已有六键的写法/顺序不动，新键追加在其后（修复②）。
 mylib::result<std::string> Yolov8Loss::serialize_config() const {
@@ -1633,13 +1760,15 @@ mylib::result<std::string> Yolov8Loss::serialize_config() const {
         << R"(,"cls_loss_on_negatives":)" << (cls_loss_on_negatives_ ? "true" : "false")
         << R"(,"block_order":")" << block_order_ << R"(")"
         << R"(,"assigner_type":")" << setup_assigner_type_ << R"(")"
-        // ── 白名单 22 键中已解析到成员的四键：序列化成员当前生效值 ──
-        //（缺省态原值照写：neg=-1/pos=0/monitor=0/scope=sample 回环 setup 后行为等价）
+        // ── 白名单 23 键中已解析到成员的五键：序列化成员当前生效值 ──
+        //（缺省态原值照写：neg=-1/pos=0/monitor=0/scope=sample/size_weighted_loss=0
+        // 回环 setup 后行为等价；白名单末键 = size_weighted_loss）
         << R"(,"cls_monitor_interval":)" << cls_monitor_interval_
         << R"(,"pos_cls_denom":)" << pos_cls_denom_
         << R"(,"neg_cls_denom":)" << neg_cls_denom_
-        << R"(,"denom_scope":")" << denom_scope_ << R"(")";
-    // ── 白名单 22 键中无对应成员、仅存于累积 map 的 18 键：有才写，缺失不写 ──
+        << R"(,"denom_scope":")" << denom_scope_ << R"(")"
+        << R"(,"size_weighted_loss":)" << size_weighted_loss_;
+    // ── 白名单 23 键中无对应成员、仅存于累积 map 的 18 键：有才写，缺失不写 ──
     //（顺序与 setup 内 assigner_keys 数组一致，键名不臆造）
     static const char* k_map_only_keys[] = {
         "topk", "alpha", "beta", "eps",

@@ -39,6 +39,8 @@ public:
     //   >0=固定值，显式负值拒收保缺省；白名单累积，与 pos_cls_denom 同款）
     // - denom_scope: 分母作用域（"sample" 缺省=每样本私有分母位级保旧，"batch"=批级
     //   共享分母须配两遍协议；非法值拒收保 sample；白名单累积，字符串键先例 block_order）
+    // - size_weighted_loss: 尺寸加权损失（int，0=关缺省位级保旧 | 1=温和 sqrt |
+    //   2=激进 area；枚举外 <0 或 >2 拒收保 0=关；白名单累积，白名单末键）
     mylib::result<void> setup(const std::map<std::string, std::any>& params) override;
 
     // 计算联合损失
@@ -68,8 +70,21 @@ public:
 
     // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
     // 核心六键 + 非分母运行键（assigner_type/cls_loss_on_negatives/block_order）
-    // + setup 白名单 assigner_keys 21 键（成员键写当前生效值、map 键有才写）
+    // + setup 白名单 assigner_keys 23 键（成员键写当前生效值、map 键有才写）
     mylib::result<std::string> serialize_config() const override;
+
+    // ─── 尺寸加权乘子（前向/梯度两路共同单一源；mode = size_weighted_loss 键值）───
+    //公式（照抄勿改；两路各自从同一 res 重算，确定性同输入同输出）：
+    //   mode==0 → 全 1.0f；n=len；n==0 → 空；
+    //   否则 min==max 全等短路（见下）；
+    //   raw_i = (a_i > 1.0f) ? powf(ref/a_i, mode==1 ? 0.5f : 1.0f) : 1.0f
+    //     （ref = 16384.0f 固定参考面积 = 128²——均值归一化下 ref 绝对值抵消，
+    //       取它仅令 raw 量级 O(1)；a_i ≤ 1 视作退化 GT，该锚不参与加权 raw=1）
+    //   mean = Σraw / n；out_i = raw_i / mean（均值 1 归一化 ⇒ 总损失量级不变）
+    // min==max 全等短路（关键）：全部面积浮点完全相等（==）时直接返回全 1.0f——
+    // 保证 nGT=1 样本（全部正锚分到同一 GT、面积向量全等）开该键也逐位不变；
+    // 若走除法，浮点「÷均值×均值」回除会引入 ulp 噪声，破坏单框位级不回退承诺。
+    static std::vector<float> compute_size_weights(const std::vector<float>& gt_areas, int mode);
 
     // ─── 只读观测（测试/诊断用，不提供写入口）───
     // 累积后的请求分配器类型（配置驱动：只有显式传入 assigner_type 才改变）
@@ -156,6 +171,9 @@ public:
     //   0           =回退旧行为 → 消费时取 na（cls_denom 局部变量原路径）；
     //   >0          =固定分母（如 13）。显式负值拒收保缺省（setup 读回处）。
     float neg_cls_denom() const { return neg_cls_denom_; }
+    // 尺寸加权损失模式读回（size_weighted_loss，白名单键）：
+    //   0=关（缺省，位级保旧）| 1=温和 sqrt | 2=激进 area（枚举外拒收保 0）
+    int size_weighted_loss() const { return size_weighted_loss_; }
 
 private:
     // 子损失
@@ -206,6 +224,17 @@ private:
     // loss 报告值与解析梯度同口径（R6 值/梯度同步约定）：报告的 neg 分项分母 =
     // 梯度的负锚分母。pos_cls_denom=0 回退路径完全不受本键影响。
     float neg_cls_denom_ = -1.0f;
+
+    // ─── 尺寸加权赌注：正样本 box/cls 尺寸乘子（size_weighted_loss，白名单键，默认 0=关）───
+    // 背景（已定案）：尺度失配坐实——小 GT pred/GT ≥10×、大 GT <1× ⇒ 本键给正样本
+    // box/cls 项乘尺寸乘子（温和版），供 demo 长跑验证；**DFL 一字不动**（用户裁决）。
+    //   0（默认）=关：缺省位级保旧——key==0 干脆不调 helper（热路径零额外浮点运算），
+    //              消费点 ×1.0f 按 IEEE 逐位不变；
+    //   1=温和 sqrt、2=激进 area（乘子公式、ref、min==max 短路理由见 compute_size_weights）。
+    // 乘子按均值 1 归一化 ⇒ 只调样本间相对权重、总损失量级不变：
+    // wsum / wsum_den / pos_cls_denom / neg_cls_denom 全部不动；负样本、t=soft×w、
+    // w_geo、soft、分配器零接触。枚举外（<0 或 >2）setup 读回收 0（保关）。
+    int size_weighted_loss_ = 0;
 
     // ─── 逐锚 cls 统计监控（cls_monitor_interval，白名单键，默认 0=完全关闭）───
     // 每 N 次**训练态** loss 计算（compute_loss_impl，eval 不计——与分配器

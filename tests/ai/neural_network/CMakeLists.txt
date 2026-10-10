@@ -358,6 +358,21 @@ target_link_libraries(test_yolov8_ciou_probe PRIVATE
 add_test(NAME test_yolov8_ciou_probe COMMAND test_yolov8_ciou_probe)
 
 # ------------------------------------------------------------------------------
+# 尺寸加权赌注探针（size_weighted_loss：helper 手算金标 / 缺省位级保旧 /
+# 前向-梯度一致性 fdiff / 三臂 SGD 曲线区分 / 键校验与 serialize 回环；纯 CPU 快测）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_size_weighted_loss_probe
+    SOURCES test_yolov8_size_weighted_loss_probe.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_yolov8_loss_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_size_weighted_loss_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+add_test(NAME test_yolov8_size_weighted_loss_probe COMMAND test_yolov8_size_weighted_loss_probe)
+
+# ------------------------------------------------------------------------------
 # 推理引擎测试（InferenceEngine：前向/批处理/postprocess/保存加载）
 # ------------------------------------------------------------------------------
 mylib_add_executable(

@@ -2146,6 +2146,10 @@ mylib::result<float> DAGTrainer::evaluate_loss(
     if (yolov8_loss) yolov8_loss->set_eval_mode(true);
 
     inference_mode_ = true;  // no_grad：不清 router，前向不累积梯度
+    // [VAL-STRATA] 按样本 GT 数分桶累计 val_loss（仅 detect；分层=用户长跑验收口径：
+    // 单框 nGT=1 不回退 / 多框 nGT=2-4、nGT≥5 抬起）。非 detect 样本不入桶。
+    double strata_sum[3] = {0.0, 0.0, 0.0};   // 桶：nGT=1 / 2-4 / >=5
+    size_t strata_n[3] = {0, 0, 0};
     for (auto idx : indices) {
         auto sample = dataset.get(idx);
         if (!sample.ok()) continue;
@@ -2167,6 +2171,15 @@ mylib::result<float> DAGTrainer::evaluate_loss(
         if (!lv.ok()) continue;
         sum += lv.value();
         ++count;
+        if (is_detect) {
+            const size_t ngt = sample.value().target.size() / 5;   // [N,5] → GT 数
+            // 桶标签 nGT=1/2-4/>=5：无 GT（ngt==0）样本不入桶（与 VAL-VIS 分层口径一致）
+            if (ngt >= 1) {
+                const int b = (ngt == 1) ? 0 : (ngt <= 4 ? 1 : 2);
+                strata_sum[b] += lv.value();
+                ++strata_n[b];
+            }
+        }
     }
     inference_mode_ = false;
     if (yolov8_loss) yolov8_loss->set_eval_mode(false);   // 训练态恢复
@@ -2175,6 +2188,23 @@ mylib::result<float> DAGTrainer::evaluate_loss(
     if (count == 0) {
         return mylib::result<float>::failure(mylib::error_code::invalid_argument,
             "evaluate_loss: 无有效样本可评估");
+    }
+    // [VAL-STRATA] 分层 val_loss 打印（_log 级恒落盘：log_enable=false 也落，
+    // 与 [VAL-VIS] summary 同款落盘修复口径）；空桶值打 "-" 且 n=0。
+    // 口径 = eval 同函数重算（size_weighted_loss 等 loss 侧键对 val 同源生效，
+    // 训练/验证同口径 ⇒ 三臂长跑 val_loss 可比）。
+    if (is_detect) {
+        auto bstr = [](double s, size_t n) {
+            if (n == 0) return std::string("-");
+            std::ostringstream os;
+            os << std::fixed << std::setprecision(6) << (s / static_cast<double>(n));
+            return os.str();
+        };
+        print(MES::_log,
+              "[VAL-STRATA] val_loss nGT=1={}(n={}) | nGT=2-4={}(n={}) | nGT>=5={}(n={})",
+              bstr(strata_sum[0], strata_n[0]), strata_n[0],
+              bstr(strata_sum[1], strata_n[1]), strata_n[1],
+              bstr(strata_sum[2], strata_n[2]), strata_n[2]);
     }
     return mylib::result<float>::success(static_cast<float>(sum / count));
 }
@@ -2376,6 +2406,13 @@ void DAGTrainer::run_inference_vis_(
         };
         double summary_sum = 0.0;   // 全样本 best IoU 累加（仅统计有 GT 的样本）
         size_t summary_n = 0;
+        // [VAL-STRATA] 按样本 nGT 分桶累计 meanBestIoU 与 nPred（分层=用户长跑验收
+        // 口径：单框 nGT=1 不回退 / 多框 nGT=2-4、nGT≥5 抬起）；无 GT 样本不入桶，
+        // 与下方 summary 的 summary_n 口径一致。
+        double str_iou_sum[3] = {0.0, 0.0, 0.0};   // 桶：nGT=1 / 2-4 / >=5（逐样本 meanBestIoU 之和）
+        size_t str_iou_n[3] = {0, 0, 0};
+        double str_np_sum[3] = {0.0, 0.0, 0.0};    // 同三桶（逐样本 nPred 之和）
+        size_t str_np_n[3] = {0, 0, 0};
 
         for (size_t i = 0; i < all_inputs.size(); ++i) {
             // used_indices 与 input/target/det 三向对齐入列，正常必等长；
@@ -2473,6 +2510,12 @@ void DAGTrainer::run_inference_vis_(
             if (sample_n > 0) {
                 summary_sum += sample_sum;
                 summary_n += sample_n;
+                // [VAL-STRATA] 分桶累计（仅 nGT≥1；逐样本 meanBestIoU + nPred）
+                const int b = (num_gt == 1) ? 0 : (num_gt <= 4 ? 1 : 2);
+                str_iou_sum[b] += sample_sum / static_cast<double>(sample_n);
+                ++str_iou_n[b];
+                str_np_sum[b] += static_cast<double>(dets.size());
+                ++str_np_n[b];
             }
 
             std::ostringstream line;
@@ -2488,11 +2531,37 @@ void DAGTrainer::run_inference_vis_(
                         : std::string("-"));
             print(MES::_inf, "[VAL-VIS] {}", line.str());
         }
-        print(MES::_inf, "[VAL-VIS] summary samples={} gtBoxes={} meanBestIoU={}",
+        // summary 落盘修复（用户点名）：_inf → _log（log_enable=false 也落盘；
+        // 逐样本 L2489 行 _inf 不动，仅本 summary 行升级）
+        print(MES::_log, "[VAL-VIS] summary samples={} gtBoxes={} meanBestIoU={}",
               all_inputs.size(), summary_n,
               summary_n > 0
                   ? fmt4(static_cast<float>(summary_sum / static_cast<double>(summary_n)))
                   : std::string("-"));
+        // [VAL-STRATA] 分层 meanBestIoU / nPred 打印（_log 级恒落盘；空桶打 "-"）：
+        // 分层=用户长跑验收口径（单框不回退/多框抬起），供三臂长跑逐桶对读。
+        {
+            auto s4 = [&](double s, size_t n) {
+                if (n == 0) return std::string("-");
+                return fmt4(static_cast<float>(s / static_cast<double>(n)));
+            };
+            auto s2 = [&](double s, size_t n) {
+                if (n == 0) return std::string("-");
+                std::ostringstream os;
+                os << std::fixed << std::setprecision(2)
+                   << (s / static_cast<double>(n));
+                return os.str();
+            };
+            print(MES::_log,
+                  "[VAL-STRATA] meanBestIoU nGT=1={} | nGT=2-4={} | nGT>=5={} || "
+                  "nPred均 nGT=1={} | nGT=2-4={} | nGT>=5={}",
+                  s4(str_iou_sum[0], str_iou_n[0]),
+                  s4(str_iou_sum[1], str_iou_n[1]),
+                  s4(str_iou_sum[2], str_iou_n[2]),
+                  s2(str_np_sum[0], str_np_n[0]),
+                  s2(str_np_sum[1], str_np_n[1]),
+                  s2(str_np_sum[2], str_np_n[2]));
+        }
 
         int flat_per_ch = static_cast<int>(all_inputs[0].size() / 3);
         int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
