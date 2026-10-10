@@ -34,19 +34,16 @@ namespace opengl {
         return features;
     }
 
+    // 显式注册入口（inline 版，供头文件场景直接调用）
+    // 注意：不再定义静态自动注册实例——静态对象可能被链接器剥离，且与
+    // "先调用后可用"语义冲突。统一入口见 rhi::force_register_all()，
+    // 未显式调用时由 backend_registry::instance() 首用防御补齐。
     inline void register_opengl_backend() {
         backend_registry::instance().register_backend(
             backend_type::opengl,
             []() -> std::unique_ptr<context> {
                 return std::make_unique<gl_context>();
             }
-        );
-    }
-
-    namespace {
-        static backend_auto_register g_opengl_auto_register(
-            backend_type::opengl,
-            []() -> std::unique_ptr<context> { return std::make_unique<gl_context>(); }
         );
     }
 

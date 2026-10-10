@@ -103,6 +103,26 @@ mylib_find_common_deps()
 mylib_log_config("vcpkg模式" "${MYLIB_VCPKG_EFFECTIVE_MODE}")
 
 # ==============================================================================
+# RHI 后端存在性宏（全局，必须在 add_subdirectory(src) 前定义）
+# ==============================================================================
+# 语义：本次构建中哪些 RHI 后端"被编译进了工程"（≠ 是否链接到某个目标）。
+# 用途：rhi/force_register_all.h 与 rhi/backend_registry.h 的防御性注册按此
+#       决定引用哪些后端的 register_backend() 符号。
+# 拓扑理由：宏对全部 TU 一致 ⇒ 同一 inline 函数定义处处相同（无 ODR 分裂）；
+#       符号「声明在头、实现随库、最终 exe 解析」，单后端目标只需链接它
+#       实际触达的后端（未构建的后端宏不存在 ⇒ 不产生符号引用）。
+# 一致性：条件与 src/rhi_opengl / src/rhi_dx12 的目标存在条件严格一致
+#       （OpenGL+GLEW 找到才建 GL 后端；WIN32 才建 DX12 后端）。
+find_package(OpenGL QUIET)
+find_package(GLEW QUIET)
+if(OpenGL_FOUND AND GLEW_FOUND)
+    add_compile_definitions(MYLIB_RHI_HAS_OPENGL=1)
+endif()
+if(WIN32)
+    add_compile_definitions(MYLIB_RHI_HAS_DX12=1)
+endif()
+
+# ==============================================================================
 # 添加源码目录
 # ==============================================================================
 add_subdirectory(src)

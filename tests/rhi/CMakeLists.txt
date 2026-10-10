@@ -33,6 +33,22 @@ if(WIN32)
     mylib_add_simple_test(test_rhi_dx12 rhi_dx12 debug_test)
 endif()
 
+# 显式注册防剥离回退测试（兜底口径）：
+# 普通链接（无 WHOLE_ARCHIVE）、全程不调 force_register_all，依赖
+# backend_registry::instance() 首用防御注册。触达 instance() 的目标须链接
+# 本构建全部已构建后端（符号声明在头/实现随库/最终 exe 解析的拓扑推论）。
+set(_RHI_FALLBACK_DEPS rhi debug_test)
+if(TARGET mylib_rhi_opengl)
+    list(APPEND _RHI_FALLBACK_DEPS rhi_opengl)
+endif()
+if(WIN32 AND TARGET mylib_rhi_dx12)
+    list(APPEND _RHI_FALLBACK_DEPS rhi_dx12)
+endif()
+list(LENGTH _RHI_FALLBACK_DEPS _RHI_FALLBACK_LEN)
+if(_RHI_FALLBACK_LEN GREATER 2)  # 至少链接到一个后端才有测试意义
+    mylib_add_simple_test(test_rhi_register_fallback ${_RHI_FALLBACK_DEPS})
+endif()
+
 # RHI OpenGL 后端
 if(OpenGL_FOUND AND glfw3_FOUND)
     mylib_add_simple_test(test_rhi_opengl rhi_opengl)
@@ -80,3 +96,30 @@ if(WIN32 AND MSVC)
     add_executable(test_hlsl_compile test_hlsl_compile.cpp)
     target_link_libraries(test_hlsl_compile PRIVATE d3dcompiler)
 endif()
+
+# ------------------------------------------------------------------------------
+# 符号面补链（RHI 显式注册改造，2026-10）
+# ------------------------------------------------------------------------------
+# 全局存在性宏（MYLIB_RHI_HAS_OPENGL / MYLIB_RHI_HAS_DX12，顶层 CMake 定义）下，
+# 凡触达 backend_registry::instance() / context_factory::create 的 TU 会引用
+# 「本构建全部已构建后端」的 register_backend 符号——符号声明在头、实现随后端库、
+# 最终 exe 解析（拓扑见 rhi/backend_registry.h 顶部注释）。
+# 单后端目标（如 test_rhi_dx12 只链 dx12）与纯 rhi 目标因此需补链缺失后端；
+# 未触达 instance() 的目标链上也不会拉入任何后端 obj（静态库按符号惰性拉入，零成本）。
+set(_RHI_ALL_TESTS
+    test_rhi test_resource_manager test_webui_types test_webui_buffer
+    test_webui_texture test_webui_device test_http_server test_websocket_server
+    test_command_queue test_command_bridge test_rhi_web
+    test_rhi_dx12 test_rhi_register_fallback test_rhi_opengl test_gl_bind_state
+    test_dx12_buffer_pool test_command_queue_triple test_copy_isolate)
+foreach(_t ${_RHI_ALL_TESTS})
+    if(TARGET ${_t})
+        if(TARGET mylib_rhi_opengl)
+            target_link_libraries(${_t} PRIVATE mylib_rhi_opengl)
+        endif()
+        if(WIN32 AND TARGET mylib_rhi_dx12)
+            target_link_libraries(${_t} PRIVATE mylib_rhi_dx12)
+        endif()
+    endif()
+endforeach()
+unset(_RHI_ALL_TESTS)

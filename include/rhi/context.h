@@ -122,8 +122,8 @@ namespace rhi {
      * @brief 上下文工厂
      * 
      * 根据后端类型自动创建对应的 context 实例。
-     * 所有后端通过 backend_auto_register 自动注册，
-     * 无需手动管理后端实例化逻辑。
+     * 后端经显式注册（force_register_all / register_backend）登记；忘记
+     * 调用时 backend_registry::instance() 首用会防御性兜底补齐。
      */
     class context_factory {
     public:
@@ -131,10 +131,10 @@ namespace rhi {
          * @brief 创建指定类型的渲染上下文
          * @param type 后端类型（opengl、dx12、vulkan 等）
          * @return 新创建的 context 实例
-         * @throws rhi_error 若指定后端尚未注册
+         * @throws rhi_error 若指定后端尚未注册（如该后端未构建进本工程）
          *
-         * 使用 backend_registry 查找已注册的后端工厂并创建实例。
-         * 所有后端通过 backend_auto_register 自动注册，无需手动管理。
+         * 使用 backend_registry 查找已注册的后端工厂并创建实例；
+         * instance() 首用时已确保全部已构建后端完成注册（防御性兜底）。
          */
         static std::unique_ptr<context> create(backend_type type) {
             if (!backend_registry::instance().is_backend_registered(type)) {

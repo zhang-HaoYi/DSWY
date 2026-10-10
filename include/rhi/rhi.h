@@ -13,7 +13,7 @@
  * - command_buffer      → 录制 GPU 命令
  * - resources           → 资源类型标签（buffer, texture, shader, pipeline...）
  * - shader_loader       → 着色器加载与缓存管理
- * - backend_registry    → 后端自动注册工厂
+ * - backend_registry    → 后端显式注册工厂（force_register_all + instance() 首用防御）
  * 
  * ## 已知限制
  * 
