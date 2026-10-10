@@ -31,7 +31,7 @@ DirectX 12 RHI（Render Hardware Interface）模块是 My_lib 渲染抽象层的
 
 ```
 directx12/
-├── dx12_backend.h          # 后端注册与版本管理
+├── dx12_backend.h          # 特性查询 + 内联注册入口 register_dx12_backend()（权威注册为 rhi::directx12::register_backend() 纯函数，实现随 src/rhi_dx12/dx12_backend_register.cpp；无静态自动注册实例）
 ├── dx12_context.h          # 设备上下文与初始化
 ├── dx12_device.h           # 设备抽象与资源创建
 ├── dx12_command.h          # 命令缓冲区与命令池
@@ -198,6 +198,7 @@ SV_* 签名 → vertex/fragment 输入输出、push_constant_size）。
 
 ```cpp
 #include "rhi/directx12/dx12_backend.h"
+#include "rhi/force_register_all.h"
 
 int main() {
     // 方式一：自动初始化（推荐）
@@ -213,8 +214,16 @@ int main() {
         return -1;
     }
 
-    // 方式三：注册后端到全局注册表
+    // 方式三：显式注册全部已构建后端到全局注册表（推荐入口，幂等）
+    rhi::force_register_all();   // 内部调用 rhi::directx12::register_backend()
+    // 头文件场景的内联等价入口（登记同一注册表）：
     rhi::directx12::register_dx12_backend();
+
+    // 说明：DX12 后端无静态自动注册实例（静态对象可能被链接器剥离）；
+    // 即使不调用注册，backend_registry::instance() 首次使用时也会经
+    // ensure_backends_registered() 防御性补齐本构建包含的全部后端。
+    // 权威注册实现：rhi::directx12::register_backend()
+    // （src/rhi_dx12/dx12_backend_register.cpp），force_register() 为兼容转发。
 
     return 0;
 }

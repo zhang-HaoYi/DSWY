@@ -29,9 +29,29 @@
 | [gl_shader_variant.h](gl_shader_variant.h) | 着色器变体系统，支持条件编译 |
 | [gl_utils.h](gl_utils.h) | RHI 类型到 OpenGL 类型的转换工具 |
 | [glew_init.h](glew_init.h) | GLEW 初始化管理（单例模式） |
-| [opengl_backend.h](opengl_backend.h) | 后端注册和特性查询 |
+| [opengl_backend.h](opengl_backend.h) | 后端特性查询 + 头文件场景内联注册入口 `register_opengl_backend()`（权威注册为 `rhi::opengl::register_backend()` 纯函数，实现随 `src/rhi_opengl/gl_backend_register.cpp`；无静态自动注册实例） |
 
 ## 快速开始
+
+### 后端注册（显式注册 + 首用防御兜底）
+
+OpenGL 后端**无静态自动注册实例**（静态对象可能被链接器剥离，且与「先调用后可用」语义冲突）。注册路径：
+
+```cpp
+#include <rhi/force_register_all.h>
+
+// 推荐：显式注册全部已构建后端（幂等，重复调用不重复插入）
+rhi::force_register_all();   // 内部调用 rhi::opengl::register_backend()
+
+// 兜底：即使不调用，backend_registry::instance() 首次使用时也会经
+// ensure_backends_registered() 防御性补齐本构建包含的全部后端
+
+// 头文件场景的内联等价入口（register_opengl_backend，直接登记同一注册表）
+rhi::opengl::register_opengl_backend();
+```
+
+- 权威注册实现：`rhi::opengl::register_backend()`（`src/rhi_opengl/gl_backend_register.cpp`），`force_register()` 保留为等价转发（兼容旧调用方）。
+- `MYLIB_RHI_HAS_OPENGL` 为顶层 CMake 定义的全局存在性宏（OpenGL+GLEW 找到时）；触达 `backend_registry::instance()` 的 exe 须链接本构建全部已构建后端（符号面补链口径，见 `tests/rhi/CMakeLists.txt` 注释段）。
 
 ### 初始化 OpenGL 设备
 

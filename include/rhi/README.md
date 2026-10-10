@@ -65,7 +65,8 @@ rhi/
 ├── context.h               # 上下文抽象
 ├── device.h                # 设备抽象
 ├── resources.h             # 资源抽象
-├── backend_registry.h      # 后端注册中心
+├── backend_registry.h      # 后端注册中心（instance() 首用防御 ensure_backends_registered）
+├── force_register_all.h    # 后端显式注册唯一公开入口 force_register_all()
 ├── command_queue.h         # 命令队列
 ├── compute_shader.h        # 计算着色器
 ├── descriptor_set.h        # 描述符集
@@ -257,10 +258,17 @@ my_scene->update();
 
 ## 后端注册机制
 
-RHI 使用注册中心模式管理渲染后端：
+RHI 使用注册中心模式管理渲染后端，注册已收敛为**显式注册 + 首用防御兜底**（不再依赖静态自动注册对象的构造时机——静态实例曾被链接器剥离产生注册空洞，已根治）：
 
 ```cpp
-#include <rhi/backend_registry.h>
+#include <rhi/rhi.h>
+#include <rhi/force_register_all.h>
+
+// 方式一（推荐）：显式注册全部已构建后端——唯一公开入口，幂等可重复调用
+int count = rhi::force_register_all();  // 内部显式调用各后端 register_backend() 纯函数
+
+// 方式二：不调用也能用——backend_registry::instance() 首次使用时会经
+// ensure_backends_registered() 防御性补齐本构建包含的全部后端（兜底口径）
 
 // 查询已注册的后端
 auto registered = rhi::backend_registry::instance().get_registered_types();
@@ -270,12 +278,18 @@ bool has_opengl = rhi::backend_registry::instance().is_backend_registered(
     rhi::backend_type::opengl
 );
 
-// 自定义后端注册（后端实现内部调用）
-rhi::backend_registry::instance().register_backend(
-    rhi::backend_type::opengl,
-    []() { return std::make_unique<rhi::opengl::gl_context>(); }
-);
+// 创建上下文（等价 rhi::create_context）：链了已构建后端即注册可用
+auto ctx = rhi::context_factory::create(rhi::backend_type::opengl);
 ```
+
+要点：
+
+- **后端注册纯函数**：`rhi::opengl::register_backend()` / `rhi::directx12::register_backend()`，实现分别位于 `src/rhi_opengl/gl_backend_register.cpp`、`src/rhi_dx12/dx12_backend_register.cpp`；`force_register_all()`（`include/rhi/force_register_all.h`）显式调用它们，**不依赖静态对象构造时机、不依赖 WHOLE_ARCHIVE**（符号引用本身把注册 TU 拉进最终链接）。
+- **幂等**：`register_backend` 为 emplace——重复注册不重复插入、不告警刷屏，显式入口与防御路径可任意次序混用。
+- **全局存在性宏**：`MYLIB_RHI_HAS_OPENGL` / `MYLIB_RHI_HAS_DX12` 由顶层 CMakeLists.txt 在 `add_subdirectory(src)` 前按「本构建是否包含该后端」全局定义（OpenGL+GLEW 找到 / WIN32），与后端目标存在条件一致；宏保证全部 TU 定义一致（无 ODR 分裂）。
+- **符号面补链口径**：触达 `backend_registry::instance()` / `context_factory::create` 的 TU 会引用本构建全部已构建后端的 register_backend 符号 ⇒ 该 exe 须链接全部已构建后端（补链示例见 `tests/rhi/CMakeLists.txt` 注释段）。
+- **未注册类型**：请求未构建/未注册的后端（如 vulkan）时 `create()` 抛出明确的 `rhi_error("未注册的渲染后端类型...")`，不静默返回空。
+- **兼容**：`opengl::force_register()` / `directx12::force_register()` 保留为 `register_backend()` 的等价转发（旧调用方不受影响）；`backend_auto_register` 类保留但已标 `@deprecated`，勿在新代码使用。
 
 ---
 
@@ -419,6 +433,14 @@ RHI 模块持续推进头文件依赖瘦身，减少编译时间与模块耦合�
 ---
 
 ## 更新日志
+
+### 未发布 (2026-10-10) — 后端注册机制显式化
+
+- **唯一显式注册入口**：`force_register_all()`（`force_register_all.h`，签名不变）实现改为显式调用 `opengl::register_backend()` / `directx12::register_backend()` 纯函数（`src/rhi_opengl/gl_backend_register.cpp` / `src/rhi_dx12/dx12_backend_register.cpp`），不再依赖静态自动注册对象的构造时机（静态实例曾被链接器剥离——已知事故根治）；静态自动注册实例全部移除，`force_register()` 保留兼容转发，`backend_auto_register` 标 `@deprecated`
+- **防御性兜底**：`backend_registry::instance()` 首用调用新增 `ensure_backends_registered()` 补齐本构建全部已含后端（atomic 快路径 + thread_local 重入放行 + mutex 串行 + RAII 异常复位）；`register_backend` 改 emplace 幂等
+- **全局存在性宏**：顶层 CMakeLists.txt 定义 `MYLIB_RHI_HAS_OPENGL` / `MYLIB_RHI_HAS_DX12`（与后端目标存在条件一致，全部 TU 定义一致、无 ODR 分裂）；拓扑保持「声明在头、实现随库、最终 exe 解析」，mylib_rhi 不新增对后端库的链接依赖
+- **符号面补链口径**：触达 `instance()` / `context_factory::create` 的 exe 须链接本构建全部已构建后端（已补链 tests/rhi、tests/cv stereo demo）；兜底验证测试 `tests/rhi/test_rhi_register_fallback.cpp`（普通链接无 WHOLE_ARCHIVE、不调 force_register_all 即 create 成功）
+- **验收**：tests/rhi 19 目标构建过、CTest 16/17（唯一失败为存量 GLSL→HLSL X3000，范围外）；质量门两轮 PASS
 
 ### v1.3.0 (2026-08-22) — DX12 基础组件补齐 + 异构交火
 

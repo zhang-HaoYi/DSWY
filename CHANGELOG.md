@@ -3,7 +3,29 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-09
+**更新日期**: 2026-10-10
+
+## [Unreleased] - 2026-10-10
+
+> 本段汇总 RHI 注册机制显式化改造（2026-10-10，未提交改动）。核心：后端注册从「静态自动注册对象的构造时机」收敛为「显式注册入口 + instance() 首用防御兜底」，根治静态注册实例被链接器剥离的已知事故。已过两轮质量门（第二轮 PASS：ODR 宏一致性、递归死锁、宏与目标存在条件一致性三项专项均 PASS）。
+
+### ✨ Added
+
+- **feat(rhi) · RHI 后端注册机制显式化（唯一显式入口 + 防御兜底 + 全局存在性宏，2026-10-10）**：
+  - **唯一显式注册入口**：`rhi::force_register_all()`（`include/rhi/force_register_all.h`，签名不变）实现改为显式调用各后端注册纯函数 `opengl::register_backend()` / `directx12::register_backend()`（分别在 `src/rhi_opengl/gl_backend_register.cpp`、`src/rhi_dx12/dx12_backend_register.cpp`），**不再依赖静态自动注册对象的构造时机**（静态对象曾被链接器剥离——已知事故的根治）
+  - **防御性兜底**：`backend_registry::instance()` 首用时调用新增的 `ensure_backends_registered()`（`include/rhi/backend_registry.h`），防御性补齐全部「本构建已包含后端」的注册——调用方忘记 `force_register_all` 也不会踩剥离空洞。三重并发保护（atomic 快路径 + thread_local 同线程重入放行 + mutex 跨线程串行 + RAII 异常复位）
+  - **幂等**：`register_backend` 改 emplace——重复注册不重复插入、不告警刷屏，与防御路径可任意次序混用
+  - **删除静态自动注册实例**：gl/dx12_backend_register.cpp 的静态实例、opengl_backend.h/dx12_backend.h 匿名 namespace 静态实例全部移除，「先调用后可用」语义统一；`force_register()` 保留为兼容转发（旧调用方如 tests/rhi 不受影响）；`backend_auto_register` 类保留但标 `@deprecated`
+  - **全局存在性宏**：顶层 CMakeLists.txt 在 `add_subdirectory(src)` 前定义 `MYLIB_RHI_HAS_OPENGL`（OpenGL+GLEW 找到时）/ `MYLIB_RHI_HAS_DX12`（WIN32），与 src/rhi_opengl、src/rhi_dx12 目标存在条件严格一致。**宏=本构建是否包含该后端（非按目标传播，保证全部 TU 定义一致、无 ODR 分裂）**
+  - **拓扑（防循环依赖，合库前保持）**：「声明在头（前向声明 register_backend）、实现随库（后端 .cpp）、最终 exe 解析」——mylib_rhi 不新增对后端库的 CMake 链接依赖
+  - **符号面补链口径**：全局宏下，触达 `backend_registry::instance()` / `context_factory::create` 的 TU 会引用本构建全部已构建后端的 register_backend 符号 ⇒ 该 exe 须链接全部已构建后端。已补链：`tests/rhi/CMakeLists.txt`（统一 foreach 补链段）、`tests/cv/CMakeLists.txt`（stereo demo 补 dx12，原「不链 dx12」注释已更新）
+  - **双口径（验收二选一的裁定）**：**兜底方案**——链了已构建后端即注册可用（新测试 `tests/rhi/test_rhi_register_fallback.cpp` 验证：普通链接无 WHOLE_ARCHIVE、全程不调 force_register_all，create 成功）；未构建/未注册类型（如 vulkan）create() 抛明确 `rhi_error("未注册的渲染后端类型...")`，不静默空注册
+- **验收（2026-10-10）**：
+  - tests/rhi：19 目标 Release 构建全过；CTest 16/17 过——唯一失败 `test_rhi_dx12` 的 2 个子测试 = **存量 GLSL→HLSL 翻译器 X3000 问题**（用户确认已挂起、短期不更新、范围外；注册机制本身工作正常，4/6 子测试过）
+  - tests/cv：3 个相机 demo（interpolation/upscale/stereo_camera）Release 构建过（存在即过，不跑硬件 demo）
+  - tests/ui：18/24 Release 构建过（时间戳新）；6 个失败为**存量坏测试**（test_declarative_basic/test_html_semantic/test_window_ui_declarative 缺 main；test_terminal_list_view/spinner/tree_view 漏链 ui_terminal——用户已定性 tests「用完即弃」，范围外）
+  - examples：yolov8_train、ling_shu、example_dageng_sword_formation Release 全过
+- **已知波及面（必须记录）**：全局宏使 tests/ai、tests/mycloud 等**验收范围外**目录中「触达 instance() 但未链全后端」的目标新增 LNK2001（实测 test_ai_network、test_shader_individual、test_gpu_backward_tiling；tests/ai/neural_network 约 25 个 WHOLE_ARCHIVE opengl 无 dx12 目标推测同理）——按用户「tests 用完即弃」口径不修，后续若需恢复这些测试，按「符号面补链口径」（见 tests/rhi/CMakeLists.txt 注释段）统一补链两后端即可
 
 ## [Unreleased] - 2026-10-10
 

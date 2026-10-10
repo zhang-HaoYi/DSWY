@@ -11,6 +11,16 @@
 
 ## 当前要点
 
+### RHI 后端注册机制显式化（2026-10-10，未提交）
+
+- **唯一显式注册入口**：`rhi::force_register_all()`（`include/rhi/force_register_all.h`，签名不变）实现改为显式调用各后端注册纯函数 `opengl::register_backend()` / `directx12::register_backend()`（`src/rhi_opengl/gl_backend_register.cpp` / `src/rhi_dx12/dx12_backend_register.cpp`），**不再依赖静态自动注册对象的构造时机**——静态实例曾被链接器剥离导致注册空洞（已知事故的根治）。静态自动注册实例（gl/dx12_backend_register.cpp 与 opengl_backend.h/dx12_backend.h 匿名 namespace）全部移除；`force_register()` 保留为兼容转发；`backend_auto_register` 类保留但标 `@deprecated`。
+- **防御性兜底**：`backend_registry::instance()` 首用时调用新增的 `ensure_backends_registered()`（`include/rhi/backend_registry.h`）防御性补齐本构建全部已含后端——调用方忘记 `force_register_all` 也不会踩剥离空洞。三重并发保护（atomic 快路径 + thread_local 同线程重入放行 + mutex 跨线程串行 + RAII 异常复位）；`register_backend` 改 emplace 幂等（重复注册不插入、不告警刷屏）。
+- **全局存在性宏**：顶层 CMakeLists.txt 在 `add_subdirectory(src)` 前定义 `MYLIB_RHI_HAS_OPENGL`（OpenGL+GLEW 找到）/ `MYLIB_RHI_HAS_DX12`（WIN32），与后端目标存在条件严格一致；**宏=本构建是否包含该后端**（非按目标传播，保证全部 TU 定义一致、无 ODR 分裂）。
+- **拓扑（防循环依赖）**：「声明在头（前向声明 register_backend）、实现随库（后端 .cpp）、最终 exe 解析」——mylib_rhi 不新增对后端库的 CMake 链接依赖。
+- **符号面补链口径**：全局宏下，触达 `backend_registry::instance()` / `context_factory::create` 的 TU 会引用本构建全部已构建后端的 register_backend 符号 ⇒ 该 exe 须链接全部已构建后端（已补链 tests/rhi 统一 foreach 段、tests/cv stereo demo 补 dx12；口径注释见 `tests/rhi/CMakeLists.txt`）。
+- **双口径裁定 = 兜底方案**：链了已构建后端即注册可用（新测试 `tests/rhi/test_rhi_register_fallback.cpp`：普通链接无 WHOLE_ARCHIVE、全程不调 force_register_all，create 成功）；未构建/未注册类型 create() 抛明确 `rhi_error("未注册的渲染后端类型...")`，不静默空注册。
+- **验收与波及面**：tests/rhi 19 目标构建过、CTest 16/17（唯一失败 test_rhi_dx12 的 2 子测试为存量 GLSL→HLSL 翻译器 X3000，范围外）；tests/cv 3 相机 demo、tests/ui 18/24（6 失败为存量坏测试）、examples 三项全过。**已知波及**：tests/ai、tests/mycloud 等验收范围外目录中「触达 instance() 但未链全后端」的目标新增 LNK2001——按「tests 用完即弃」口径不修，恢复时按符号面补链口径统一补链两后端。质量门两轮 PASS。
+
 ### RHI 计算热路径性能优化第二差分（2026-10-10，提交 7071816d）
 
 - **范围与硬约束**：改 5 文件 + 1 测试——`include/rhi/command_queue.h`、`include/rhi/compute_shader.h`、`include/rhi/directx12/dx12_command.h`、`include/rhi/directx12/dx12_descriptor_set.h`、`src/CV/gpu/gpu_backend.cpp`（仅陈旧注释）、`tests/ai/test_gl_command_batch.cpp`（新增反证探针）；G1-G7：对外公有虚接口零变化、GL 行为不变优先、不破坏 RHI 抽象，`push_constant_1_N`/批模式安全规则/DX12 三队列与 transfer_fence/GL 单上下文规则全不动
@@ -416,7 +426,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [rhi](include/rhi/README.md) | 渲染硬件接口抽象层：OpenGL 4.6 / DirectX 12、PBR 材质、场景图、后处理、WebUI（HTTP/WebSocket服务器、WebGL 2.0命令翻译、资源管理）、调试工具、资产加载、字形图集（glyph_atlas）、SDF 圆角矩形/文本渲染、字体 fallback 链 | STATIC | — |
+| [rhi](include/rhi/README.md) | 渲染硬件接口抽象层：OpenGL 4.6 / DirectX 12、**后端显式注册**（唯一入口 `force_register_all()` + `backend_registry::instance()` 首用防御兜底 + `MYLIB_RHI_HAS_*` 全局存在性宏，见「当前要点 · RHI 后端注册机制显式化」）、PBR 材质、场景图、后处理、WebUI（HTTP/WebSocket服务器、WebGL 2.0命令翻译、资源管理）、调试工具、资产加载、字形图集（glyph_atlas）、SDF 圆角矩形/文本渲染、字体 fallback 链 | STATIC | — |
 
 ### 用户界面模块
 
