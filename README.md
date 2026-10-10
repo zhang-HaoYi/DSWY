@@ -11,6 +11,16 @@
 
 ## 当前要点
 
+### RHI 计算热路径性能优化第二差分（2026-10-10，提交 7071816d）
+
+- **范围与硬约束**：改 5 文件 + 1 测试——`include/rhi/command_queue.h`、`include/rhi/compute_shader.h`、`include/rhi/directx12/dx12_command.h`、`include/rhi/directx12/dx12_descriptor_set.h`、`src/CV/gpu/gpu_backend.cpp`（仅陈旧注释）、`tests/ai/test_gl_command_batch.cpp`（新增反证探针）；G1-G7：对外公有虚接口零变化、GL 行为不变优先、不破坏 RHI 抽象，`push_constant_1_N`/批模式安全规则/DX12 三队列与 transfer_fence/GL 单上下文规则全不动
+- **V4 批队列与命令快照去深拷贝**：gl_submitter 内部 `priority_queue`→按 (priority 升序, batch_id 升序) 全序的 `std::deque`（有序插入 + move-front 出队，出队零深拷贝、出队序与旧比较器逐位一致）；`recorded_command::name` 仅 Debug 保留（Release 省逐条字符串拷贝）、record_* push_back 改 move；批快照改「每录制段一次分配的共享 `batch_dispatch_context`」——命令体只存 shared_ptr ctx + uint32 索引（旧实现每 dispatch ≥3 次 vector 深拷贝 + std::function 堆分配 + 出队整批深拷贝），pc/barrier 目标/保活 owners/narrow/dims/set/管线 move 进 entries；ctx 在 begin_batch / end_batch 段末（含 flush）/shutdown 释放，end_batch submit 改 `std::move`
+- **V5 描述符指纹**：长串键（两 vector 全拷贝 + std::sort + 十余次 to_string）→ 64 位 FNV-1a 指纹（按 binding 序、零 string 构造）定位 `unordered_map<uint64_t, vector<entry>>` 桶 + **桶内完整键逐字段二次比对**（含 resource 指针 + discriminant：buffer→字节数、texture→原生句柄；指纹故意不含 discriminant ⇒ 地址复用致指纹恒同时由完整键拦下）；新键接受集合是旧字符串键的**子集**（更严不放宽）；小 N 栈上插入排序替代 vector 全拷贝；反证注入开关 `RHI_DESC_CACHE_FORCE_HASH_COLLISION=1`（全指纹恒同）与 `RHI_DESC_CACHE_NO_BUCKET_COMPARE=1`（跳过桶内比对），可运行时直接赋值
+- **V6 DX12 屏障聚合与视图缓存**：`uav_barrier` 同录制段按资源去重收集、`flush_uav_barriers()` 一次 `ResourceBarrier(N)`，flush 点覆盖全部资源访问录制方法及 `get_command_list()`（防裸列表录制越过聚合屏障）；回退开关 `RHI_DX12_LEGACY_PER_BARRIERS=1` 逐条立即发射供 A/B，dispatcher 侧同帧屏障集合与计数不变（uav_barrier_count 恒 24292）；UAV 描述符视图按堆槽位缓存 (资源, 尺寸/格式, raw)，绑定变化整段重建时未变槽跳过 `CreateUnorderedAccessView`，非 UAV 视图创建即作废对应槽
+- **V7 set_shader 热路径**：先用 32 字节栈缓冲取源码头构造 cache_key（与旧 `substr(0,32)` 逐字节一致）查着色器缓存，命中只更新轻量字段（name/entry_point/local_size/push_constants/push_constant_data_/shader_cache_key_），KB 级 shader_source 全量复制仅发生在未命中编译时；新成员 `shader_cache_key_` 承载描述符缓存 shader_id
+- **验收**：7 编译目标全过（test_gl_command_batch / test_gpu_c2f / test_dx12_buffer_pool / test_rhi_dx12 / test_gpu_cpu_benchmark / test_gpu_cpu_benchmark_dx12 / test_command_queue）；数值对拍与 T1 后基线逐项一致——c2f 22/22（loss 轨迹 max_diff=0）、test_gl_command_batch 7/8 双后端（新探针 `desc_cache_collision_probe` 绿 + `batch_release_reacquire` 预存失败不变）、test_rhi_dx12 4/6（HLSL X3000 预存失败同基线）、buffer_pool/command_queue 全过；GL bench loss 34.1510→16.8302、DX12 34.1510→15.2377、dispatch 22380/32790/43200/34989/45399、uav_barrier 24292、desc_cache clear=277 keep=1、infer max_diff=0.000000 全部与基线相同（仅耗时随并行负载波动，按 T1 纪律不下性能结论）
+- **反证门 + 屏障 A/B + 质量门**：探针三臂——默认 7/8 绿；臂A `FORCE=1`（全指纹恒同）探针 1/1 绿 ⇒ 桶内完整键拦下强制碰撞错命中；臂B `FORCE=1+SKIP=1` 探针 1/1 绿且断言错命中形态（h2 保持 -2 哨兵未被写、h1 被第 2 个 dispatch 错误覆盖为 in*3）⇒ 错命中可复现，两臂对照即完整反证链；屏障 A/B：`RHI_DX12_LEGACY_PER_BARRIERS=1` vs 默认聚合的 loss/dispatch/uav 计数/desc_cache/infer max_diff 全部相同、test_gl_command_batch --dx12 均 7/8；质量门子代理审查 PASS（G1-G4 逐条核对），1×P1 + 5×P2 全部修复并重跑全量门禁绿；遗留 batch_release_reacquire 预存失败待查 + 同址同尺寸 buffer 地址复用仍依赖池退役清缓存纪律兜底
+
 ### RHI 计算热路径性能优化第一差分（2026-10-09，提交 b577afc6）
 
 - **范围与硬约束**：仅改 `include/rhi/compute_shader.h` + `include/rhi/opengl/gl_command.h` 两文件；对外虚接口零变化、GL 行为不变优先（收窄必带回退开关）、不破坏 RHI 抽象，`push_constant_1_N`/批模式/DX12 三队列/GL 单上下文规则不动
