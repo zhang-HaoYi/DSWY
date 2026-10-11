@@ -152,7 +152,7 @@ auto post = engine.postprocess(out).value();   // top_class / confidence / proba
 | `warmup_lr` | float | 0.001 | Warmup 起始学习率 |
 | `final_lr` | float | 0.0001 | 余弦退火最终学习率 |
 | `assigner` | `optional<string>` | 空 | 目标分配器类型；空=不覆盖（网络/loss 内建缺省为 `cqglw_taa`，2026-09-26 新默认；旧默认 `task_aligned` 仍可显式指定） |
-| `assigner_params` | `optional`（map） | 空 | 分配器参数整表覆盖（白名单 **18 键**（2026-10-05）：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost, falloff_skip_starved_gt, monitor_interval, cls_monitor_interval, pos_cls_denom, neg_cls_denom`；空=不注入） |
+| `assigner_params` | `optional`（map） | 空 | 分配器参数整表覆盖（白名单 **24 键 = 19 分配器键 + 5 loss 侧键**（2026-10-11 `43237790` 口径）：分配器侧 `topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, stage_a_score_ema, conflict_rule, falloff_boost, falloff_skip_starved_gt, monitor_interval, min_pos_iou, size_select_gamma`，loss 侧 `cls_monitor_interval, pos_cls_denom, neg_cls_denom, denom_scope, size_weighted_loss`；空=不注入） |
 | `top_boost_negmax` | `optional<float>` | 空 | cqglw 阶段A→阶段B 的 negMax EMA 门控阈值（显式覆盖；空=不注入，用模块内建默认 0.5） |
 | `top_boost_ema` | `optional<float>` | 空 | negMax EMA 惯性系数 α（显式覆盖；空=不注入，默认 0.9） |
 | `top_boost_gtmin` | `optional<float>` | 空 | q_ema 顶升阈值（`soft_B=min(1, q_ema/gtmin)`；空=不注入） |
@@ -266,7 +266,7 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 
 - 分类 BCE 在**全部 anchor** 上计算（负样本 target=0 参与）；box/DFL 才限定在正样本。
 - **正锚分母 `pos_cls_denom`**：缺省(0) → 动态 `÷max(num_pos,1)`（91a1dcb7 决策，不再跟随 neg 开关）；`>0` → 固定分母；`<0` 拒收保缺省。
-- **负锚分母 `neg_cls_denom`（白名单第 18 键，`954c691f` 修 negMax 卡门）**：缺省(-1) → 动态 `÷max(num_pos,1)`（与 pos 对称）；`0` → 回退旧行为 `÷cls_denom`（neg 开时 =na，逐位复现修复前）；`>0` → 固定；显式负值拒收保 -1。`compute_loss_impl` 报告与 `with_grad` 梯度两路逐位同口径（R6 约定）。
+- **负锚分母 `neg_cls_denom`（loss 侧白名单键，`954c691f` 修 negMax 卡门）**：缺省(-1) → 动态 `÷max(num_pos,1)`（与 pos 对称）；`0` → 回退旧行为 `÷cls_denom`（neg 开时 =na，逐位复现修复前）；`>0` → 固定；显式负值拒收保 -1。`compute_loss_impl` 报告与 `with_grad` 梯度两路逐位同口径（R6 约定）。
 - 历史语义（`cls_loss_on_negatives` 单开关携带「负项开关 + 正锚分母」双变量）已被两键拆分取代；开关本身只控制负锚项参与，`false` 时分母为预统计 `num_pos`。
 - **关掉负样本的后果（已实测）**：冗余 anchor 分类分永不被压低 → 「雷霆大框」。台账见 `docs/compose/plans/2026-09-21-yolov8-cls-loss-bias-init-fix.md`。
 
@@ -284,6 +284,7 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 - **阶段切换**：negMax 的 EMA（一步滞后、初值 1.0 = 门关、`top_boost_ema` 惯性系数）低于 `top_boost_negmax`（默认 0.5）后进入阶段B。
 - **阶段B**：选样键为 align 的 **EMA 滑窗 `q_align`（R6，`align_ema` λ 默认 0.9）**——align 算完后/选样前更新：候选 `q_align = λ·old + (1−λ)·本轮 align`、非候选按 λ 衰减，两阶段都积累、空 GT 路径同款；选样用 `align = score^α × IoU^β` 的滑窗值 + 对齐度损失加权（w/soft 仍用本轮 align 不变）+ per-anchor **q_ema 持续质量记忆**顶升 `soft_B = min(1, q_ema/gtmin)`——**先算 soft 后更新记忆**、非正样本按 β 衰减（`boost_ema`，防顶废框/顶框飘逸）。
 - **贪心兜底**：`num_pos==0` 时 soft=w=1（`greedy_fallback`）。
+- **选样键尺寸因子 `size_select_gamma`（R1，2026-10-11 `43237790`，默认 0=关闭位级保旧）**：两阶段 Top-K 选样键乘 `f = min(1, (gt_area/pred_area)^γ)`——阶段A `score_ema×f`、阶段B `q_align×f`，order/iou 两 conflict 分支全覆盖；**只改 S4 排序键、不改候选池成员资格**（center-in-GT ∧ IoU>0 ∧ min_pos_iou 不看尺寸），`w_geo`/soft/兜底/记忆/负样本零接触；γ=0 调用点早退零运算；γ<0/NaN 拒收保 0；实验臂 0/0.5/1.0（R0 探针 `test_cqglw_taa_cand_pool_probe` VERDICT=partial：4/5 小 GT 池有合理锚可被顶出、γ=1.0 对 ratio≈4 池全灭；键乘子 topk 恒取满不产生兜底饥饿链）。**注意区分**：loss 侧 `size_weighted_loss` 是分子梯度乘子（改梯度大小不改分配），本键是选样排序因子（改谁被选中）——两键正交。
 - **w 消费**：阶段A `w = w_geo`、阶段B `w = w_geo × min(1, align_i/best_align_gt)`，经 `AssignerResult.target_weights` 传递，loss 侧 `t=soft×w`、box/DFL×w、分母 `num_pos→Σw` 钩子通用复用（`task_aligned` 恒不填 ⇒ w≡1 逐位官方）。
 - **负样本 q_ema 加权（R6 · C-soft，`falloff_boost` k 默认 5.0）**：非正样本 `target_weights = 1 + (k−1) × q_ema`（q_ema **更新前**取值、空 GT 不填；k=1 关闭 w 恒 1）；loss 两路径（`compute_loss_impl`/`with_grad`）负样本值 ×w 且 **with_grad 梯度 ×w**；**负锚分母由 `neg_cls_denom` 独立控制（2026-10-05 起缺省÷max(num_pos,1)，0 态回退÷na）**——这是**局部**负样本权重，区别于历史「全局改 na 灭框」实验（那条已回退）。
 - **观测日志**（全 `_log` 落盘）：首次切换、顶升（含 `cx/cy/iou` 位置与当前 IoU）、阶段A 废框普查整百心跳（含 `ema/neg/thr` 诊断字段）、阶段B 心跳。
@@ -300,7 +301,7 @@ Loss = box_weight × CIoU/Σw + cls_weight × BCE/na + dfl_weight × DFL/Σw
 
 **单图 87% 废框结论（2026-09-22）（历史记录，2026-09-26 还原后中心门控/min_iou 已移除）**：中心在 GT 外 + `min_iou` 无效 + 日志 `negMax≈0.87` ⇒ 废框是 **高置信负样本**（曾为正、中心漂出后历史 soft 分残留），**不是 TAA 正样本**。640 方图下 train/infer decode 等价。**长跑**：500 epoch、ep300 已 `negHi=0`、`negMax=0.255637`。**冻结清单（⚠ 2026-10-05 勘误）**：cls `÷tss`、关负样本 BCE、box/DFL×soft 三条仍有效；「不改 ÷na」由 `neg_cls_denom` 三态键取代（0 态逐位复现旧行为）；「去 DFL 线性旁路」经官方取证后已定稿执行（见上 DF clamp 现行语义）。
 
-**`serialize_config` 配置回环语义（2026-10-05，`1c707f7a` 定稿）**：定位 = **checkpoint 恢复完整状态**——原六键（type/三权重/num_classes/reg_max）之外补齐白名单 **19 键**（2026-10-06 `f578f8bd` 增 `denom_scope`；成员键恒输出含缺省值、map-only 键有才写）+ `cls_loss_on_negatives`/`block_order`/`assigner_type` 三个运行键；回环 serialize → setup → 二次 serialize 逐字节一致（`test_yolov8_loss_targeted` B4 钉住）。`read_float` 支持 double/float/**int** 三类型（修 int 字面量被静默吞，与 pos/monitor 读回口径对齐）。
+**`serialize_config` 配置回环语义（2026-10-05，`1c707f7a` 定稿；计数 2026-10-11 随 `43237790` 同步）**：定位 = **checkpoint 恢复完整状态**——原六键（type/三权重/num_classes/reg_max）之外补齐白名单 **24 键**（19 分配器键 + 5 loss 侧键；`43237790` 增 `size_select_gamma` 属 map-only「有才写」段，与 `min_pos_iou` 同段；成员键恒输出含缺省值）+ `cls_loss_on_negatives`/`block_order`/`assigner_type` 三个运行键；回环 serialize → setup → 二次 serialize 逐字节一致（`test_yolov8_loss_targeted` B4 钉住）。`read_float` 支持 double/float/**int** 三类型（修 int 字面量被静默吞，与 pos/monitor 读回口径对齐）。
 
 **reg 梯度链（2026-10-05，`488b745b` 四处系统性错误已修）**：①`bbox_ltrb_to_cxcywh_backward` 绝对像素约定 `d_l=+0.5·d_cx−d_w`（旧 d_cx 反号）②`d_dec=−stride·d_abs`（旧 ÷stride 差 256×）③`ciou_grad` IoU 项活跃条件 + `(union+inter)` 因子 + `∂p_area` 三重补全 ④shape 项 8/π² 系数 + alpha−iou 耦合项。**验收规则（ADR）**：金标只能是官方源码或手算——「移植自旧分支生产验证」不作金标；梯度对拍容差紧容差逐超限归因标定（FD 噪声底 = 总 loss float32 ulp/2h，隔离臂全闭合是解析链无 bug 的直接证据）。回归基线：`test_yolov8_ciou_probe` 分项 ≤1e-4、box-only e2e ≤1.5e-4；A 组正锚 task_aligned 容差收紧至 7.5e-3。
 
@@ -322,7 +323,7 @@ public:
 
 **官方对照（GitHub ultralytics@main `utils/loss.py`，jsDelivr 镜像取源）**：`v8DetectionLoss` 用**批级共享分母** `target_scores_sum = target_scores.sum()`（全 batch 正样本软目标和）——cls（全锚 BCE 含负锚）/box/DFL 共用一个分母，批内图与图每锚梯度强度相同。附官方 TAL 实况（`utils/tal.py`）：class 默认 topk=13 但 loss 构造传 `tal_topk=10`；soft=per-GT 归一 align×max_overlap 一次成型；冲突锚归最高 IoU 的 GT；align 用 CIoU clamp≥0；候选池有小框边长下限 `stride_val`。
 
-**开关**：白名单第 19 键 `denom_scope`，值 `sample`（**缺省，位级=旧行为**——FNV/hex 基线铁证）| `batch`（同一分母量跨批求和：box/DFL ÷ Σwsum、动态 cls ÷ Σmax(num_pos,1)；`neg_cls_denom=0`（÷na）/`>0` 固定值、`pos_cls_denom>0` 等**非动态键语义不变**）。官方质量口径 Σ(soft×w) 已由阶段③ D_t 臂验证同样平坦，留作后续校准选项。
+**开关**：loss 侧白名单键 `denom_scope`，值 `sample`（**缺省，位级=旧行为**——FNV/hex 基线铁证）| `batch`（同一分母量跨批求和：box/DFL ÷ Σwsum、动态 cls ÷ Σmax(num_pos,1)；`neg_cls_denom=0`（÷na）/`>0` 固定值、`pos_cls_denom>0` 等**非动态键语义不变**）。官方质量口径 Σ(soft×w) 已由阶段③ D_t 臂验证同样平坦，留作后续校准选项。
 
 **batch 口径的两遍协议（硬约束红线，违者破坏魔改分配器语义）**：
 
@@ -357,7 +358,7 @@ public:
 | `alpha` | 0.5 | 分类分数指数 |
 | `beta` | 6.0 | IoU 指数 |
 
-> `min_iou` / `center_weight` / `center_sigma` / `center_weight_min` 四键已随 2026-09-26 还原移除；分配器白名单现为 **18 键**（2026-10-05 口径：原 13 键 + `falloff_skip_starved_gt` + `monitor_interval` + `cls_monitor_interval` + `pos_cls_denom` + `neg_cls_denom`，属 `cqglw_taa` 配置面），详见上文 TrainConfig 表与「CQGLW_TAA 两阶段分配器」小节。
+> `min_iou` / `center_weight` / `center_sigma` / `center_weight_min` 四键已随 2026-09-26 还原移除；分配器白名单现为 **19 分配器键**（loss 白名单合计 **24 键**，2026-10-11 `43237790` 口径：原 13 键 + `falloff_skip_starved_gt` + `monitor_interval` + `stage_a_score_ema` + `conflict_rule` + `min_pos_iou` + `size_select_gamma` 分配器侧，`cls_monitor_interval`/`pos_cls_denom`/`neg_cls_denom`/`denom_scope`/`size_weighted_loss` loss 侧），详见上文 TrainConfig 表与「CQGLW_TAA 两阶段分配器」小节。
 
 
 

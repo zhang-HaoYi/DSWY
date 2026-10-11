@@ -57,7 +57,7 @@
 | `block_order` | `string` | 与检测头一致的块顺序（新增） |
 | `strides` | `[int]` | 各尺度步长（新增，替代 `640/H` 反推） |
 | `assigner` | `string` | 目标分配器类型，走 `AssignerRegistry`（⚠️ 现默认 `cqglw_taa`，2026-09-26 起；`task_aligned` 仍可显式指定） |
-| `assigner_params` | `map` | 分配器参数，**白名单 18 键跨 setup 累积**（缺键保留旧值；2026-10-05 现行）：`topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, falloff_boost, falloff_skip_starved_gt, monitor_interval, cls_monitor_interval, pos_cls_denom, neg_cls_denom`；优先级 assigner_params > TrainConfig optional > JSON > 默认（⚠️ 2026-09-26：center_weight/min_iou/预测框中心门控已还原移除、top_boost 并入 cqglw_taa，现行见 10_training_inference.md） |
+| `assigner_params` | `map` | 分配器参数，**白名单 24 键（19 分配器 + 5 loss 侧）跨 setup 累积**（缺键保留旧值；2026-10-11 `43237790` 现行）：分配器侧 `topk, alpha, beta, eps, top_boost_negmax, top_boost_ema, top_boost_gtmin, greedy_fallback, boost_ema, soft_gamma, soft_floor, align_ema, stage_a_score_ema, conflict_rule, falloff_boost, falloff_skip_starved_gt, monitor_interval, min_pos_iou, size_select_gamma`，loss 侧 `cls_monitor_interval, pos_cls_denom, neg_cls_denom, denom_scope, size_weighted_loss`；优先级 assigner_params > TrainConfig optional > JSON > 默认（⚠️ 2026-09-26：center_weight/min_iou/预测框中心门控已还原移除、top_boost 并入 cqglw_taa，现行见 10_training_inference.md） |
 | `cls_loss_on_negatives` | `bool` | 负锚 BCE 参与开关（默认 `true`；只控负项参与，正/负锚分母已由下两键独立控制） |
 | `pos_cls_denom` | `float` | 正锚 cls 分母：缺省 `0` → 动态 `÷max(num_pos,1)`（91a1dcb7）、`>0` 固定、`<0` 拒收保 0 |
 | `neg_cls_denom` | `float` | 负锚 cls 分母三态（`954c691f` 修 negMax 卡门）：缺省 `-1` → 动态 `÷max(num_pos,1)`、`0` → 回退÷na（旧行为）、`>0` 固定、负值拒收保 -1；报告/梯度同口径 |

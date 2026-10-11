@@ -3,7 +3,40 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-10
+**更新日期**: 2026-10-11
+
+## [Unreleased] - 2026-10-11
+
+> 本段汇总 YOLOv8 多图泛化排查「尺寸因子压入 CQGLW_TAA 选样键」全流程（R0 候选池取证 → R1 `size_select_gamma` 实现，提交 `43237790`）+ 后续性能/复用取证（零代码改动）。两轮「实现者→质量门」子代理流程全过（R0 质量门 PASS 零 P0/P1；R1 质量门 10 项清单 PASS 零 P0/P1）。
+
+### ✨ Added
+
+- **feat(ai) · R0 候选池面积比零成本探针（`test_cqglw_taa_cand_pool_probe`，2 用例，只读零行为改动）**：
+  - 回答「密集小 GT 候选池里是否存在面积比合理的锚」——三臂合成 pred（pathological/mixed/ideal，各 8400 真实 stride 锚心 × apple 密集图 25 GT）+ **三臂 × 阶段A/B 复刻 vs 真实 `assign()` 逐锚 owner 位级交叉核对（6 组硬断言零失配）**
+  - 结论 **VERDICT=partial/yes/yes**：候选池成员资格 S1(center-in-GT ∧ IoU>0 ∧ min_pos_iou) **完全不看尺寸**，选样键只作用于 S4 Top-K 排序；键乘子设计 topk 恒取满 min(13,|S3|) 不产生兜底饥饿链（75 行 fb=0）；病态臂下最小 GT（diag 40.8px）池 18 锚全 ratio=12、0 合理锚 ⇒ **4/5 小 GT 可修、最小 GT 归档模型/数据层**；γ=1.0 对 ratio≈4 池全灭 ⇒ 实验臂以 0.5 起步
+  - 附带结构数字：该图 5 小 GT S1 锚心数 18/54/39/54/27；w_geo 是权重非筛选步骤（勘误任务书）
+- **feat(ai) · R1 `size_select_gamma` 尺寸因子压入 CQGLW_TAA 选样键（提交 `43237790`，缺省 0 位级保旧）**：
+  - **设计**：阶段A 选样键 `score_ema × f` / 阶段B `q_align × f`，`f=min(1,(gt_area/pred_area)^γ)`；order/iou 两 conflict 分支 × 阶段A/B 四象限全覆盖（`cqglw_taa_assigner.cpp` 键乘点 ~:468/:502）；**只改 S4 排序键、键乘子语义不改成员资格**（不碰 w_geo/soft/兜底/记忆/负样本/min_pos_iou/A2 λ/分配节拍）
+  - `size_select_factor`（~:216-224）：abs 面积、退化框 f=1、`r≥1` 早返；γ<0/NaN 拒收保 0；γ=0 调用点守卫早退（零 pow、键表达式与改前逐字同式）
+  - 配置通路：loss 白名单 23→**24 键**（19 分配器键）透传 + `k_map_only_keys` serialize 回环；presets **不预置**（缺省不配=0），实验臂经预设 JSON `loss.params` 加 `"size_select_gamma":0/0.5/1.0`
+  - 新探针 `test_cqglw_taa_size_select_probe` **9 用例**：缺省/负值/NaN 守卫、γ=0 双臂位级互等 + FNV、阶段A/B 单调键序翻转、topk 可复现、兜底不变、serialize 逐字节回环、×min_pos_iou/×A2 交互烟雾
+  - 验收：10 套件 **241 用例全绿**（targeted 54 / assigner 40 / dose 15 / assign_state 6 / cand_pool 2 / loss_targeted 38 / config 8 / yolov8_loss 34 / size_weighted 5 / 新探针 9）；γ=0 缺省位级保旧（FNV + assign 逐位）
+- **test · CMake 符号面补链**：R0/R1 两轮共 8 个既有目标 + 2 个新探针按「RHI 全局存在性宏」口径仅 WIN32 补链 `mylib_rhi_dx12`（修 WHOLE_ARCHIVE opengl 缺 dx12 的存量 LNK2001；补链口径与 tests/rhi 一致，纯增行零行为变化）
+
+### 🔍 Investigated
+
+- **perf 诊断 · 键选复用 vs 重算（质量门取证，零代码改动）**：
+  - `size_select_factor` 为**逐候选完全重算**（pred_area/gt_area 无跨 GT/跨候选复用、pow 每候选一次、r≥1 早返实测拦 25.4%）——但微基准（round-robin 交错协议）γ 臂差异 −1.1%~+0.9% 全在噪声内，γ>0 全开仅 assign 的 0.3~0.8%、γ=0 守卫 0.006%
+  - **真实调用量**（apple train 实测）：候选池 mean 2984/assign（median 2607、max 8253）、batch=20 双重锁死（NumElements 24,576,000=20×3×640×640 + 「batch 26/26」行）⇒ 59,680 次 f/步 ⇒ **复用上界 ≤0.43ms/步 vs 300ms 缺口 ≤0.15%——救不回**；现状全树无配置启用 γ>0，复用收益=0
+  - **复用机会逐成分判定**：`gt_area_j` hoist 到 j 循环头=唯一零风险纯赚项；`pred_area_i` 单独数组**负收益**（pred_boxes 每步新解码不可跨 assign 缓存；assign 内跨 GT 冗余仅 1.6%、63% 单 GT 图零冗余），唯一可行=与 step1 `compute_iou` 已算面积管道共享（口径 `abs(w)·abs(h)` vs `max(w·h,1e-9)` 需裁定）；`pow` 可按 γ∈{0.5,1.0} 特判 sqrt/min 全免；键基底与 sort 无冗余。**裁决：不动代码**
+  - **3.9→4.2 s/step 速度回退取证**（CQGLW 心跳 + validation 目录时间戳双口径）：旧 exe 3.88–3.89 s/step（90 轮平稳）vs 新 exe（17:23 构建）4.13–4.20 s/step（稳定窗精确 21.0s/100assign）——配置全同（batch/数据集/后端/γ 均 0），**回退为跨 exe 阶跃、组内恒定**，三类日志事件同步均匀降 ~10%（放慢摊在整个步上）；两 exe 间生产提交仅 `f9e3907e`（RHI 注册显式化）+ `43237790`（R1）+ 2 docs ⇒ **与 size_select_factor 无关**，待二分定位
+  - 教训：微基准须 round-robin 交错协议（分臂独立预热臂序/热漂移噪声达 ±18%，淹没 1% 级差异）
+
+### ⚠️ 已知遗留
+
+- **FNV 金标 `0x7eef06dda455951e` 预存失效（非 R1 引入，stash 双向取证）**：HEAD（未含 R1）detect_bs1 实测 `0xf14b8c5450fc0b08`（n=215331；mse 臂 `0x2d49d79615b0ae3d` 照常绿）——`test_batch_grad_scale` 自 2026-10-10 RHI 注册显式化起 LNK2001 不可构建、基线未复跑；补链后 `bs1_golden_checksum` 由「链接失败」变「运行红」，**基线归因/更新待独立裁决**；新探针 T3 已改断「双臂互等 + HEAD 实测值」并留取证注释
+- **300ms/步速度回退根因未定位**：下一步=分别单独构建 `f9e3907e` 与 `43237790` 二分 A/B；建议给 `dag_trainer.cpp:1747` 批行耗时补落盘（现 `_inf` 不落盘，3.9/4.2 仅存在于控制台）取逐步级证据；**分段证据前不做任何 f 侧改造**
+- 最小 GT（diag 40.8px）候选池 0 合理锚 ⇒ taa 层无解，归档「模型/数据层待办」（分辨率/增广/FPN）
 
 ## [Unreleased] - 2026-10-10
 
