@@ -6,6 +6,7 @@
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
+#include "parser/onnx/onnx_parser.h"
 
 #include <vector>
 #include <string>
@@ -100,6 +101,13 @@ DEBUG_TEST_F(checkpoint_fixture, onnx_roundtrip) {
                            const std::string& p) {
         return CheckpointIO::save_onnx(ops, p);
     });
+
+    // 产出必须是标准 ONNX protobuf（首字节 = ir_version 字段 tag 0x08）
+    std::ifstream in(path, std::ios::binary);
+    std::vector<uint8_t> head(1, 0);
+    in.read(reinterpret_cast<char*>(head.data()), 1);
+    DEBUG_EXPECT_TRUE(in.gcount() == 1);
+    DEBUG_EXPECT_TRUE(parser::onnx::is_onnx_buffer(head));
 }
 
 // ── R2：检查点携带训练元数据 {epoch, avg_loss} ──
@@ -110,13 +118,6 @@ std::string read_file_str(const std::string& path) {
     std::ostringstream ss;
     ss << in.rdbuf();
     return ss.str();
-}
-
-// 从 MYONNX 文本提取首行魔数之后的 json 体并解析
-nlohmann::json parse_mylonnx_body(const std::string& text) {
-    auto nl = text.find('\n');
-    return nl == std::string::npos
-        ? nlohmann::json() : nlohmann::json::parse(text.substr(nl + 1));
 }
 
 // 元数据断言公共逻辑：epoch/avg_loss 字段值正确
@@ -185,8 +186,18 @@ DEBUG_TEST_F(checkpoint_fixture, onnx_metadata_save_and_load) {
     fill_distinct_weights(src);
 
     DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path, &meta).ok());
-    // 内嵌 json 体断言 metadata 节点字段值
-    expect_metadata_fields(parse_mylonnx_body(read_file_str(path)));
+    // 标准 ONNX 解析后从 metadata_props 断言训练元数据
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        const auto* epoch = parsed.value().get_metadata("epoch");
+        DEBUG_EXPECT_TRUE(epoch != nullptr && *epoch == "7");
+        const auto* avg_loss = parsed.value().get_metadata("avg_loss");
+        DEBUG_EXPECT_TRUE(avg_loss != nullptr);
+        if (avg_loss) {
+            DEBUG_EXPECT_TRUE(std::fabs(std::stof(*avg_loss) - 0.25f) < 1e-6f);
+        }
+    }
     run_metadata_roundtrip(path, &CheckpointIO::save_onnx);
 }
 

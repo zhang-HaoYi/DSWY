@@ -3,13 +3,14 @@
 //
 // 功能：
 // - save_json / save_yaml / save_onnx：三种格式导出（save→load 回环一致）
-// - load_into：按扩展名/魔数路由，回填各算子的 weight Parameter
+// - load_into：按格式特征路由（标准 ONNX / JSON / YAML），回填各算子的 weight Parameter
 //
 // 设计约束：
 // - JSON 用 nlohmann::json（AI 库已链接 nlohmann_json）
 // - YAML：parser/yaml 仅有解析无写入，故用自研对称的 YAML 文本写出/读回（可回环）
-// - ONNX：本轮用轻量自包含协议（文件头 "MYONNX"+版本+json 结构+扁平权重），
-//   见注释说明，与 load 对称；未采用完整标准 ONNX 图结构。
+// - ONNX：标准 ONNX protobuf（复用 parser/onnx），graph 节点=算子、
+//   initializer=权重、metadata_props=训练元数据；旧自研 "MYONNX" 文本协议已废弃，
+//   不再写入，读到时直接报错
 // - 全程 mylib::result，不抛异常，无裸 new 持有
 
 #pragma once
@@ -21,6 +22,12 @@
 #include "mylib/result.hpp"
 #include "AI/neural_network/core/operator.h"
 #include <nlohmann/json.hpp>
+
+namespace parser {
+namespace onnx {
+struct model;
+} // namespace onnx
+} // namespace parser
 
 namespace AI::neural_network {
 
@@ -47,7 +54,7 @@ public:
         const std::string& path,
         const CheckpointMetadata* metadata = nullptr);
 
-    // save_onnx：写 "MYONNX" 魔数 + 版本的轻量自包含协议（本轮简化 ONNX）
+    // save_onnx：写标准 ONNX protobuf（复用 parser/onnx，graph 节点=算子、initializer=权重）
     static mylib::result<void> save_onnx(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
         const std::string& path,
@@ -71,7 +78,6 @@ public:
         const std::vector<std::shared_ptr<OperatorBase>>& ops);
 
 private:
-    static constexpr const char* kMagic = "MYONNX";   // ONNX 简化协议魔数
     static constexpr int kVersion = 1;                // 检查点版本
 
     // 构建标准 json 结构（operators -> {name, type, params:[{shape,data}]}）
@@ -86,14 +92,16 @@ private:
         const nlohmann::json& doc,
         const std::vector<std::shared_ptr<OperatorBase>>& ops);
 
+    // 把标准 ONNX 图回填到算子参数（节点数/类型/initializer 元数校验）
+    static mylib::result<void> load_onnx_into(
+        const parser::onnx::model& m,
+        const std::vector<std::shared_ptr<OperatorBase>>& ops);
+
     // 递归 json -> YAML 文本（块映射 + 行内流序列）
     static std::string json_to_yaml_text(const nlohmann::json& doc);
 
     // 反序列化 YAML 文本 -> json（与 json_to_yaml_text 对称）
     static mylib::result<nlohmann::json> yaml_text_to_json(const std::string& text);
-
-    // 判断文件是否为 MYONNX 简化协议
-    static bool is_mylonnx(const std::string& path);
 };
 
 } // namespace AI::neural_network

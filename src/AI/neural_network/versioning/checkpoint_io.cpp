@@ -4,33 +4,39 @@
 // - JSON：nlohmann::json 序列化 <算子type, 参数数组>，浮点经 json 高精度读写，可精确回环
 // - YAML：parser/yaml 仅提供解析无写入，故自研"扁平 key: value" YAML 文本（下标定位）
 //   写出与读回对称，保证 save→load 数值一致
-// - ONNX：本轮采用轻量自包含协议 = 首行魔数 "MYONNX" + 版本 + 后续 nlohmann::json 文本，
-//   与 load 对称；未采用标准 ONNX 图结构（见头文件注释）
+// - ONNX：标准 ONNX protobuf（复用 parser/onnx 的解析与序列化），
+//   graph 节点=算子、initializer=权重、metadata_props=训练元数据；
+//   旧自研 "MYONNX" 文本协议已废弃，读到时直接报错
 // - 全程 mylib::result，不抛异常
 
 #include "AI/neural_network/versioning/checkpoint_io.h"
 #include "AI/neural_network/core/aligned_allocator.h"
+#include "parser/onnx/onnx_parser.h"
+#include "parser/onnx/onnx_writer.h"
 
 #include <fstream>
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 
 namespace AI::neural_network {
 
 namespace {
 
-// 读取整个文件为字符串
-mylib::result<std::string> read_file_text(const std::string& path) {
+// 读取整个文件为字节（标准 ONNX 为二进制 protobuf，统一按字节读入再分流）
+mylib::result<std::vector<uint8_t>> read_file_bytes(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) {
-        return mylib::result<std::string>::failure(
+        return mylib::result<std::vector<uint8_t>>::failure(
             mylib::error_code::io_error, "CheckpointIO: 无法打开文件读取: " + path);
     }
     std::ostringstream ss;
     ss << in.rdbuf();
-    return mylib::result<std::string>::success(ss.str());
+    const std::string data = ss.str();
+    return mylib::result<std::vector<uint8_t>>::success(
+        std::vector<uint8_t>(data.begin(), data.end()));
 }
 
 // 写整个文件
@@ -277,11 +283,86 @@ mylib::result<void> CheckpointIO::save_onnx(
     const std::vector<std::shared_ptr<OperatorBase>>& ops,
     const std::string& path,
     const CheckpointMetadata* metadata) {
-    nlohmann::json doc;
-    build_json(ops, doc, metadata);
-    // 轻量自包含协议：首行魔数+版本，次起为 json 文本（metadata 随 json 自然携带）
-    std::string text = std::string(kMagic) + " " + std::to_string(kVersion) + "\n" + doc.dump();
-    return write_file_text(path, text);
+    // 标准 ONNX ModelProto：节点=算子、initializer=权重、metadata_props=训练元数据
+    parser::onnx::model m;
+    m.ir_version = 7;
+    m.ir_version_set = true;
+    m.producer_name = "mylib_neural_network";
+
+    parser::onnx::operator_set_id std_opset;
+    std_opset.domain = "";
+    std_opset.version = 13;
+    std_opset.version_set = true;
+    m.opset_import.push_back(std_opset);
+    parser::onnx::operator_set_id mylib_opset;
+    mylib_opset.domain = "mylib";   // 自定义算子域（算子 type 为内部命名，非标准 ONNX 算子）
+    mylib_opset.version = 1;
+    mylib_opset.version_set = true;
+    m.opset_import.push_back(mylib_opset);
+
+    m.metadata_props.emplace_back("format", "mylib_ckpt");
+    m.metadata_props.emplace_back("checkpoint_version", std::to_string(kVersion));
+    // 训练元数据：非空才写，保证无 metadata 时与 JSON 分支"缺省不写"语义一致
+    if (metadata) {
+        m.metadata_props.emplace_back("epoch", std::to_string(metadata->epoch));
+        std::ostringstream loss_ss;
+        loss_ss << std::setprecision(9) << metadata->avg_loss;
+        m.metadata_props.emplace_back("avg_loss", loss_ss.str());
+    }
+
+    auto g = std::make_shared<parser::onnx::graph>();
+    g->name = "checkpoint";
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const auto& op = ops[i];
+        auto n = std::make_shared<parser::onnx::node>();
+        n->name = "op_" + std::to_string(i);
+        n->op_type = op->type();
+        n->domain = "mylib";
+        // 数据输入在第 0 位，其后按参数顺序追加各 initializer 名
+        n->input.push_back(i == 0 ? "input" : "op_" + std::to_string(i - 1) + "_out");
+        const auto& params = op->parameters();
+        for (size_t p = 0; p < params.size(); ++p) {
+            const std::string iname =
+                "op_" + std::to_string(i) + "_param_" + std::to_string(p);
+            n->input.push_back(iname);
+            const auto& t = params[p]->value();
+            parser::onnx::tensor ten;
+            for (auto d : t.shape()) ten.dims.push_back(static_cast<int64_t>(d));
+            ten.data_type = static_cast<int32_t>(parser::onnx::data_type::float_);
+            ten.name = iname;
+            ten.has_raw = true;
+            const auto& vals = t.values();
+            ten.raw_data.resize(vals.size() * sizeof(float));
+            if (!vals.empty()) {
+                std::memcpy(ten.raw_data.data(), vals.data(), vals.size() * sizeof(float));
+            }
+            g->initializer.push_back(std::move(ten));
+        }
+        n->output.push_back("op_" + std::to_string(i) + "_out");
+        g->node.push_back(std::move(n));
+    }
+
+    // 输入输出描述：float、维度未知（IR v7 下 initializer 不需出现在 graph.input）
+    parser::onnx::value_info in_vi;
+    in_vi.name = "input";
+    in_vi.type = std::make_shared<parser::onnx::type_proto>();
+    in_vi.type->tensor = std::make_shared<parser::onnx::type_tensor>();
+    in_vi.type->tensor->elem_type = static_cast<int32_t>(parser::onnx::data_type::float_);
+    g->input.push_back(in_vi);
+    if (!ops.empty()) {
+        parser::onnx::value_info out_vi = in_vi;
+        out_vi.name = "op_" + std::to_string(ops.size() - 1) + "_out";
+        g->output.push_back(out_vi);
+    }
+    m.graph = g;
+
+    auto wres = parser::onnx::to_file(m, path);
+    if (!wres.ok()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::serialization_error,
+            "CheckpointIO: ONNX 写出失败: " + wres.error_string());
+    }
+    return mylib::result<void>::success();
 }
 
 mylib::result<void> CheckpointIO::save(
@@ -308,57 +389,128 @@ mylib::result<void> CheckpointIO::save(
 // ==============================================================================
 // 回读
 // ==============================================================================
-bool CheckpointIO::is_mylonnx(const std::string& path) {
-    auto content = read_file_text(path);
-    if (!content.ok()) return false;
-    return content.value().rfind(std::string(kMagic), 0) == 0;
-}
-
 mylib::result<void> CheckpointIO::load_into(
     const std::string& path,
     const std::vector<std::shared_ptr<OperatorBase>>& ops) {
-    auto content_res = read_file_text(path);
-    if (!content_res.ok()) {
-        return mylib::result<void>::failure(content_res.error(), content_res.message());
+    auto bytes_res = read_file_bytes(path);
+    if (!bytes_res.ok()) {
+        return mylib::result<void>::failure(bytes_res.error(), bytes_res.message());
     }
-    const std::string& content = content_res.value();
+    const std::vector<uint8_t>& bytes = bytes_res.value();
 
+    // 1) 标准 ONNX protobuf：预筛通过则按 ONNX 解析回填
+    if (parser::onnx::is_onnx_buffer(bytes)) {
+        auto parsed = parser::onnx::parse_from_buffer(bytes);
+        if (!parsed.ok()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::serialization_error,
+                "CheckpointIO: ONNX 解析失败: " + parsed.error_string());
+        }
+        return load_onnx_into(parsed.value(), ops);
+    }
+
+    // 后续为文本格式：转回字符串分流
+    const std::string content(bytes.begin(), bytes.end());
+
+    // 2) 旧 MYONNX 协议已废弃：不解析其内容，直接给出提示
+    if (content.rfind("MYONNX", 0) == 0) {
+        return mylib::result<void>::failure(
+            mylib::error_code::serialization_error,
+            "CheckpointIO: 旧 MYONNX 格式已废弃，不再支持读取，请重新导出为标准 ONNX");
+    }
+
+    // 3) 找第一个非空白字符，区分 JSON 与 YAML
     nlohmann::json doc;
-    // 按魔数 / 首字符 / 扩展名路由
-    if (content.rfind(std::string(kMagic), 0) == 0) {
-        // MYONNX 简化协议：跳过首行魔数+版本，其余为 json
-        auto nl = content.find('\n');
-        std::string body = (nl == std::string::npos)
-                               ? content.substr(std::string(kMagic).size())   // 无换行退化为整段
-                               : content.substr(nl + 1);
+    size_t start = content.find_first_not_of(" \t\r\n");
+    bool is_json = (start != std::string::npos) && (content[start] == '{');
+    if (is_json) {
         try {
-            doc = nlohmann::json::parse(body);
+            doc = nlohmann::json::parse(content);
         } catch (const std::exception& e) {
             return mylib::result<void>::failure(
                 mylib::error_code::parse_error,
-                std::string("CheckpointIO: MYONNX 解析失败: ") + e.what());
+                std::string("CheckpointIO: JSON 解析失败: ") + e.what());
         }
     } else {
-        // 找第一个非空白字符，区分 JSON 与 YAML
-        size_t start = content.find_first_not_of(" \t\r\n");
-        bool is_json = (start != std::string::npos) && (content[start] == '{');
-        if (is_json) {
-            try {
-                doc = nlohmann::json::parse(content);
-            } catch (const std::exception& e) {
-                return mylib::result<void>::failure(
-                    mylib::error_code::parse_error,
-                    std::string("CheckpointIO: JSON 解析失败: ") + e.what());
-            }
-        } else {
-            auto yaml_doc = yaml_text_to_json(content);
-            if (!yaml_doc.ok()) {
-                return mylib::result<void>::failure(yaml_doc.error(), yaml_doc.message());
-            }
-            doc = std::move(yaml_doc.value());
+        auto yaml_doc = yaml_text_to_json(content);
+        if (!yaml_doc.ok()) {
+            return mylib::result<void>::failure(yaml_doc.error(), yaml_doc.message());
         }
+        doc = std::move(yaml_doc.value());
     }
     return apply_json(doc, ops);
+}
+
+mylib::result<void> CheckpointIO::load_onnx_into(
+    const parser::onnx::model& m,
+    const std::vector<std::shared_ptr<OperatorBase>>& ops) {
+    if (!m.graph) {
+        return mylib::result<void>::failure(
+            mylib::error_code::serialization_error, "CheckpointIO: ONNX 模型缺少 graph");
+    }
+    const auto& g = *m.graph;
+    if (g.node.size() != ops.size()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::serialization_error,
+            "CheckpointIO: ONNX 节点数与当前算子数不一致（文件 " +
+            std::to_string(g.node.size()) + " / 当前 " + std::to_string(ops.size()) + "）");
+    }
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const auto& n = g.node[i];
+        if (!n) {
+            return mylib::result<void>::failure(
+                mylib::error_code::serialization_error,
+                "CheckpointIO: ONNX 节点为空（op_" + std::to_string(i) + "）");
+        }
+        if (n->op_type != ops[i]->type()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::serialization_error,
+                "CheckpointIO: ONNX 节点类型不一致（op_" + std::to_string(i) +
+                ": 文件 " + n->op_type + " / 当前 " + ops[i]->type() + "）");
+        }
+        auto& params = ops[i]->parameters();
+        size_t filled = 0;
+        // 下标 0 是数据输入，其后每个名字对应一个权重 initializer
+        for (size_t k = 1; k < n->input.size(); ++k) {
+            const size_t p = k - 1;
+            if (p >= params.size()) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX 算子参数数多于当前算子（op_" +
+                    std::to_string(i) + "）");
+            }
+            const auto* t = g.get_initializer(n->input[k]);
+            if (!t) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX 缺少 initializer: " + n->input[k]);
+            }
+            std::vector<float> vals;
+            if (!t->to_floats(vals)) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX 参数无法读取为 float（op_" + std::to_string(i) +
+                    " param_" + std::to_string(p) + "）");
+            }
+            // 校验元数一致后回填（与 apply_json 同语义）
+            auto& dst = params[p]->value().values();
+            if (vals.size() != dst.size()) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: 参数元数不一致（op_" + std::to_string(i) +
+                    " param_" + std::to_string(p) + "）");
+            }
+            std::copy(vals.begin(), vals.end(), dst.begin());
+            ++filled;
+        }
+        if (filled != params.size()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::serialization_error,
+                "CheckpointIO: ONNX 算子参数数与当前算子不一致（op_" +
+                std::to_string(i) + "）");
+        }
+    }
+    return mylib::result<void>::success();
 }
 
 // ==============================================================================

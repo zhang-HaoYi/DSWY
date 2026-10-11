@@ -438,6 +438,12 @@ mylib_add_executable(
 target_link_libraries(test_checkpoint PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# RHI 全局存在性宏符号面补链（2026-10-10 口径，同文件 8 目标先例）：opengl 须配 dx12 否则 LNK2001
+if(WIN32)
+    target_link_libraries(test_checkpoint PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_checkpoint COMMAND test_checkpoint)
 
 # ------------------------------------------------------------------------------
