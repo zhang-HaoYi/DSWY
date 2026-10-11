@@ -62,6 +62,7 @@
 - **修复=阶段① `denom_scope`（`f578f8bd`，白名单 19 键）**：缺省 `sample` **位级保旧**（FNV/hex 基线铁证）；`batch`=两遍协议——pass1 逐样本 compute **真实 assign 写多槽收 Σ** → pass2 gradient 消费槽（**硬约束红线：任何只读预跑收集都错——CQGLW 状态随 assign 顺序推进，唯一合法=两遍真实 assign，每样本每步恰 1 次 assign 有差分断言**）；box/dfl÷Σwsum、动态 cls÷Σnum_pos、非动态键不变；eval 恒 sample（探针 val_loss 窗口不断）；分配器文件零改动
 - **阶段③ 概念验证（`600f050c`）**：混批分析性重标三档 D 候选（D_w=195/D_t=131.4644/官方式负锚）全 FLAT（0.99999999），私有对照反向金标恰 7.0——金标①~⑰ 17 处手算（含跨尺度 topk 截断勘误，质量门独立重排验证）
 - **配套观测事实**：批内 IO 警告=验证路径缺 Prologue 的确定性签名（与 batch 无关、非区分信号；`forward_impl_` 补 Prologue 仍待裁决）；`log_enable=false` 时 `_war/_err/_inf` 只上控制台不落盘；pos=13×nGT 是 topk=13 设计行为且批次日志**只显示末样本**；官方 TAL 实况（topk 经 loss 传 10、冲突归最高 IoU、align 用 CIoU、小框候选下限 stride_val=16）
+- **zhizhiworkroom 纯小密 GT 对照实训（2026-10-11 晚，`res/models/zhizhi`）**：新数据集 10 图（train 8 / val 2）、138 框、GT/img mean 13.8（min 10）、**全部 GT diag=17.1px（100%<50px）纯小且尺寸统一**——100 轮训练 best/final 双保存 + 每 10 轮 val 可视化齐全，PR 低阈值段 P≈0.92/R≈0.74、高阈值段 P=1.0/R≈0.69，**8 训练 + 2 未见图泛化正常（用户目视）**。对照意义：apple 的「大框包全部」在**无大 GT 混杂**的纯小密分布下未复现 ⇒ 佐证根因与**尺度混杂分布**强相关，而非「多图」本身或「小 GT 天然不可学」（与 R0 候选池探针边界自洽：模型能出合理小框 ⇒ 池内有合理锚）；⚠️ 本次 γ 配置不可考（`_inf` 不落盘），不构成 `size_select_gamma` 训练验收
 - **待办**：**apple 短程 A/B 实训（denom_scope=batch vs sample，用户执行中）**——B 臂 nGT≥5 IoU 抬升且单框不回退 ⇒ 根因坐实；空 target 两遍协议中风险补测；官方质量口径 Σ(soft×w) 校准选项
 
 ### CQGLW_TAA + Yolov8Loss 全面针对性测试 + 三修复（2026-10-05 合入，任务全周期 10-04~10-05）
