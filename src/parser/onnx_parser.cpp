@@ -4,8 +4,8 @@
 
 #include "parser/onnx/onnx_parser.h"
 
-#include <fstream>
-#include <limits>
+#include "file/file.hpp"
+
 #include <cstring>
 
 namespace parser {
@@ -355,20 +355,23 @@ parser_result<model> parse_from_buffer(const std::vector<uint8_t>& bytes) {
 }
 
 parser_result<model> parse_from_file(const std::string& path) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open())
-        return parser_result<model>::failure(error::io_error, "无法打开 ONNX 文件: " + path);
-    ifs.seekg(0, std::ios::end);
-    auto end = ifs.tellg();
-    if (end < 0) return parser_result<model>::failure(error::io_error, "读取 ONNX 文件失败: " + path);
-    std::streamsize size = end;
-    ifs.seekg(0, std::ios::beg);
-    if (size > static_cast<std::streamsize>(std::numeric_limits<int>::max()))
-        return parser_result<model>::failure(error::io_error, "ONNX 文件过大");
-    std::vector<uint8_t> data(static_cast<size_t>(size));
-    if (size > 0) ifs.read(reinterpret_cast<char*>(data.data()), size);
-    if (!ifs) return parser_result<model>::failure(error::io_error, "读取 ONNX 文件失败: " + path);
-    return parse_from_buffer(data);
+    // UTF-8 路径 → 宽路径：MSVC 窄字符流按 ANSI 代码页解释路径，
+    // 无法打开含中文的 UTF-8 路径，故交给 file 模块以 fs::path（宽字符）读取
+    ::file::sf::path p;
+    try {
+        std::u8string u8(reinterpret_cast<const char8_t*>(path.data()), path.size());
+        p = ::file::sf::path(u8);  // 非法 UTF-8（如 GBK 路径）会抛 std::system_error
+    } catch (const std::exception& e) {
+        return parser_result<model>::failure(
+            error::io_error,
+            "无法打开 ONNX 文件: " + path + "（路径不是合法 UTF-8: " + e.what() + "）");
+    }
+    auto bytes = ::file::read_bytes(p);
+    if (!bytes.ok())
+        return parser_result<model>::failure(
+            error::io_error,
+            "无法打开 ONNX 文件: " + path + "（" + ::file::error_message(bytes.error()) + "）");
+    return parse_from_buffer(bytes.value());
 }
 
 bool is_onnx_buffer(const std::vector<uint8_t>& bytes) {

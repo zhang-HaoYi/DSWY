@@ -60,6 +60,7 @@ mylib_add_library(
     NAME parser
     SOURCES ${MYLIB_PARSER_SOURCES}
     HEADERS ${MYLIB_PARSER_HEADERS}
+    DEPENDS file    # onnx_parser 经 file 模块以宽路径读取含中文的 UTF-8 路径
     EXTERNAL_DEPS ${_MYLIB_PARSER_JS_DEPS}
     COMPILE_DEFS ${_MYLIB_PARSER_JS_DEFS}
 )
