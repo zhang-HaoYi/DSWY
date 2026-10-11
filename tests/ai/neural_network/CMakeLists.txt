@@ -70,6 +70,13 @@ mylib_add_executable(
 target_link_libraries(test_cqglw_taa_targeted PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）：
+    # WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001
+    target_link_libraries(test_cqglw_taa_targeted PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_cqglw_taa_targeted COMMAND test_cqglw_taa_targeted)
 
 # ------------------------------------------------------------------------------
@@ -324,6 +331,12 @@ mylib_add_executable(
 target_link_libraries(test_yolov8_loss PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_yolov8_loss PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_yolov8_loss COMMAND test_yolov8_loss)
 
 # ------------------------------------------------------------------------------
@@ -339,6 +352,12 @@ mylib_add_executable(
 target_link_libraries(test_yolov8_loss_targeted PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_yolov8_loss_targeted PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 # 4.ndjson 标注文本定位（专项3 真实双图数据路径；只读标注不读图片）
 target_compile_definitions(test_yolov8_loss_targeted PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_yolov8_loss_targeted COMMAND test_yolov8_loss_targeted)
@@ -370,6 +389,12 @@ mylib_add_executable(
 target_link_libraries(test_yolov8_size_weighted_loss_probe PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_yolov8_size_weighted_loss_probe PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_yolov8_size_weighted_loss_probe COMMAND test_yolov8_size_weighted_loss_probe)
 
 # ------------------------------------------------------------------------------
@@ -468,6 +493,12 @@ if(nlohmann_json_FOUND)
 target_link_libraries(test_yolov8_config PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_yolov8_config PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
     target_link_libraries(test_yolov8_config PRIVATE nlohmann_json::nlohmann_json)
     target_include_directories(test_yolov8_config PRIVATE ${CMAKE_SOURCE_DIR}/include)
     target_compile_definitions(test_yolov8_config PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -1106,6 +1137,12 @@ mylib_add_executable(
 target_link_libraries(test_batch_grad_scale PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_batch_grad_scale PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_batch_grad_scale COMMAND test_batch_grad_scale)
 
 # ------------------------------------------------------------------------------
@@ -1121,6 +1158,12 @@ mylib_add_executable(
 target_link_libraries(test_yolov8_assign_state PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_yolov8_assign_state PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_yolov8_assign_state COMMAND test_yolov8_assign_state)
 
 # ------------------------------------------------------------------------------
@@ -1392,6 +1435,12 @@ target_compile_definitions(test_assigner_multigt_dose PRIVATE SOURCE_DIR="${CMAK
 target_link_libraries(test_assigner_multigt_dose PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_assigner_multigt_dose PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_assigner_multigt_dose COMMAND test_assigner_multigt_dose)
 
 # ------------------------------------------------------------------------------
@@ -1410,3 +1459,53 @@ target_link_libraries(test_yolov8_loss_multigt_dose PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
 add_test(NAME test_yolov8_loss_multigt_dose COMMAND test_yolov8_loss_multigt_dose)
+
+# ------------------------------------------------------------------------------
+# CQGLW_TAA 候选池面积比只读探针（R1 size_select_gamma 预研陷阱问题）：
+# 密集 25-GT 图三臂合成 pred（pathological/mixed/ideal），统计每 GT 候选池各筛选
+# 阶段（center-in-GT/IoU>0/min_pos_iou/Top-K/冲突归属/贪心兜底）候选数、面积比
+# ratio 与 f_γ 分布、小 GT（5 个）合理锚计数 + VERDICT 判定行；复刻实现与真实
+# assign() 逐锚交叉核对；纯只读统计零行为改动，断言仅覆盖探针自身逻辑
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_cqglw_taa_cand_pool_probe
+    SOURCES test_cqglw_taa_cand_pool_probe.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_cqglw_taa_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_cqglw_taa_cand_pool_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10）：触达 backend_registry::instance()
+    # 的目标须链本构建全部已构建后端，否则 LNK2001 register_backend
+    target_link_libraries(test_cqglw_taa_cand_pool_probe PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_cqglw_taa_cand_pool_probe COMMAND test_cqglw_taa_cand_pool_probe)
+
+# ------------------------------------------------------------------------------
+# R1 size_select_gamma 选样键尺寸因子探针：γ=0 位级保旧（assign 逐位 + FNV 双臂
+# == HEAD 实测 0xf14b8c5450fc0b08；旧金标 0x7eef06dda455951e 已预存漂移，stash 取证）、
+# 阶段A/B 单调性键序翻转（1× vs 16× gt 面积）、
+# topk 选中集合变化可复现、兜底行为不变（全大框池取满 + 空池兜底两臂逐位同）、
+# loss 配置回环、γ=0.5×min_pos_iou/A2 交互烟雾
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_cqglw_taa_size_select_probe
+    SOURCES test_cqglw_taa_size_select_probe.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_cqglw_taa_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_cqglw_taa_size_select_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10）：触达 backend_registry::instance()
+    # 的目标须链本构建全部已构建后端，否则 LNK2001 register_backend
+    target_link_libraries(test_cqglw_taa_size_select_probe PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_cqglw_taa_size_select_probe COMMAND test_cqglw_taa_size_select_probe)

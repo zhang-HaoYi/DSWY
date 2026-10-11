@@ -25,6 +25,11 @@
 //     与本轮 score 逐位等价，现行为位级保旧；**更新后读**——先算 score 矩阵、
 //     进 EMA 再选样；soft/w/box 消费仍全部用本轮原始 score，只改排序键）。
 //   阶段B：**q_align 滑窗对齐记忆** 降序（R6 特性 A——不再是本轮 align）。
+//   尺寸因子（size_select_gamma，R1；缺省 0 = 关闭位级保旧）：两阶段选样键再乘
+//     f = min(1, (gt_area/pred_area)^γ)——per-(anchor,GT) 对，在每 GT 的选样循环内
+//     乘（阶段B 键 q_align 虽是 per-anchor，f 依赖 (pred_i, gt_j) 对故仍在 GT 循环内
+//     乘）；**只改 S4 排序**，不动成员资格（S1-S3）、贪心兜底、记忆状态机、
+//     w_geo/soft/t、min_pos_iou 过滤；γ≤0 调用点早退 ⇒ 热路径零运算。
 //   冲突归属（键 conflict_rule，缺省 "order"）：
 //     "order"：已分配跳过（序号小的 GT 先到先得——现行为，位级保旧）；
 //     "iou"：每 GT 独立按选样键取 topk（不做已占跳过，允许集合重叠），被 ≥2 个
@@ -174,7 +179,7 @@
 //     落选」的零监督区负样本（is_cand 额外要求 IoU>0 ⇒ 恰把目标负样本排除）。
 //     只影响 6b 步负样本权重填充，正样本/兜底/状态机一律不动。
 //
-// 参数（configure 键，18 键全开）：
+// 参数（configure 键，19 键全开）：
 //   topk(13) alpha(0.5) beta(6.0) eps(1e-9)
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
 //   boost_ema(0.9) soft_gamma(6.0)（阶段A soft 质量分层幂次 γ）
@@ -205,6 +210,13 @@
 //     （order/iou 两 conflict 分支同样生效）；贪心兜底不受此键过滤（饥饿 GT 兜底
 //     照常补 1 锚防零正样本）；0 = 关闭（缺省，与未加此键逐位一致）；
 //     值域 [0,1]，非法（<0/>1/NaN）拒收保 0）
+//   size_select_gamma(0.0)（R1 选样键尺寸因子幂次 γ：两阶段选样键（阶段A =
+//     score_ema、阶段B = q_align）再乘 f = min(1, (gt_area/pred_area)^γ)，
+//     gt_area/pred_area 各维先取差的绝对值再乘（防负面积/越界坐标）；
+//     退化框（面积 ≤ eps）f = 1 不惩罚；**只改 S4 排序键**——不动候选成员资格
+//     （S1-S3）、min_pos_iou 过滤、贪心兜底、w_geo/soft/t、记忆状态机；
+//     0 = 关闭（缺省，调用点早退 ⇒ 热路径零运算位级保旧；实验臂 0/0.5/1.0）；
+//     <0 或 NaN 拒收保 0（负 γ 使 f>1 反向放大超尺寸 pred，语义颠倒），上限不设）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -262,6 +274,7 @@ public:
     bool falloff_skip_starved_gt() const { return falloff_skip_starved_gt_; }   // R3b 饥饿豁免开关（默认 false）
     int monitor_interval() const { return monitor_interval_; }                  // 分配聚合监控节流（0=关闭，默认）
     float min_pos_iou() const { return min_pos_iou_; }                          // 正样本 IoU 下限（0=关闭）
+    float size_select_gamma() const { return size_select_gamma_; }              // R1 选样键尺寸因子幂次 γ（0=关闭缺省位级保旧）
     // A→B 阶段切换累计次数（诊断插桩用；每次 ema_ 由「门关」跨到「门开」+1）
     int phase_switch_count() const { return phase_switch_count_; }
     // 阶段A 内 assign 累计次数（废框普查心跳计数；供测试断言计数增长）
@@ -368,6 +381,7 @@ private:
     bool falloff_skip_starved_gt_ = false;   // R3b：饥饿 GT 中心区负样本豁免 falloff 加权（false = 现行为）
     int monitor_interval_ = 0;       // 分配聚合监控节流：每 N 次 assign 打一条 MONITOR；0=完全关闭（默认，零日志零行为变化）
     float min_pos_iou_ = 0.0f;       // 正样本 IoU 下限：阶段A/B 选样时 IoU<该值的候选不进正样本集（order/iou 两分支同）；贪心兜底不受此键过滤；0=关闭（缺省位级保旧）；[0,1]，非法拒收保 0
+    float size_select_gamma_ = 0.0f; // R1 选样键尺寸因子幂次 γ：两阶段选样键乘 f=min(1,(gt_area/pred_area)^γ)（只改 S4 排序，per-(anchor,GT) 在 GT 选样循环内乘）；0=关闭（缺省位级保旧，调用点早退热路径零运算）；<0/NaN 拒收保 0，上限不设
 
     // ─── 状态机（mutable：assign() 为 const）───
     mutable float ema_ = 1.0f;           // negMax 的 EMA；初值 1.0 = 门关，保护前期
@@ -409,6 +423,11 @@ private:
     // 几何门控 w_geo = clamp(1 − ρ²/gt_diag², 0, 1)（ρ² 走 CIoU 单一事实源；
     // 分母为 GT 自身对角线，gt_diag² ≤ eps 时退化为 1）
     float geo_weight(const std::array<float, 4>& pred_ltrb, const Target& gt) const;
+
+    // R1 选样键尺寸因子 f = min(1, (gt_area/pred_area)^γ)：只由调用点在
+    // size_select_gamma_>0 时进入（γ≤0 调用点早退，热路径零运算）；
+    // 面积各维取差的绝对值再乘（防负面积），退化框（面积 ≤ eps）f=1 不惩罚
+    float size_select_factor(const std::array<float, 4>& pred_ltrb, const Target& gt) const;
 
     // 内部 sigmoid（数值稳定）
     static float sigmoid_(float x);

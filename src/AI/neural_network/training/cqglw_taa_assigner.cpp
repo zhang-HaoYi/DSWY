@@ -7,6 +7,8 @@
 // 2. 选择：阶段A 按 score_ema 滑窗键降序（A2——键 stage_a_score_ema λ 缺省 0 时与
 //    本轮 score 逐位等价位级保旧）、阶段B 按 q_align 滑窗对齐记忆降序（R6 特性 A——
 //    q_align 在 align 算完后、选样前先更新（λ=align_ema 默认 0.9），选样键由历史主导），
+//    两阶段选样键均可再乘尺寸因子 f = min(1, (gt_area/pred_area)^γ)（键
+//    size_select_gamma，缺省 0=关闭早退位级保旧——只改排序，不动成员资格/兜底/记忆），
 //    每 GT 取 topk（min_pos_iou>0 时 IoU<该阈值的候选不进选样集——order/iou 两
 //    conflict 分支同；贪心兜底不过滤，饥饿 GT 照常补 1 锚防零正样本）；冲突归属按
 //    conflict_rule（"order"=先到先得已占跳过缺省保旧、
@@ -38,10 +40,11 @@ namespace AI::neural_network::training {
 // ─── configure：从参数 map 读取配置 ───
 //
 // 【可调常量审计（配置驱动完备性，逐项结论）】
-// 用户可调参数（下列 18 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发
-// （R2 2026-10-07 白名单已补齐 = 22 键中的 18 个分配器键，与本清单逐项一致；
-//  本轮 +min_pos_iou 为第 18 个分配器键，白名单/序列化两数组同步 +1）：
-//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / stage_a_score_ema / conflict_rule / falloff_boost / falloff_skip_starved_gt / monitor_interval / min_pos_iou
+// 用户可调参数（下列 19 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发
+// （R2 2026-10-07 白名单已补齐 = 24 键中的 19 个分配器键，与本清单逐项一致；
+//  +min_pos_iou 为第 18 个分配器键，+size_select_gamma 为第 19 个（R1），白名单/
+//  序列化两数组同步 +1）：
+//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / stage_a_score_ema / conflict_rule / falloff_boost / falloff_skip_starved_gt / monitor_interval / min_pos_iou / size_select_gamma
 // 源码内其余字面量逐一判定为**不开放**（理由如下，勿改）：
 //   • geo_weight 的 gt_diag² ≤ eps_ 退化判断 —— 复用可配置成员 eps_（非字面量）✓
 //   • 阶段A soft 基准门 `!(best_gt > 0.0f)`（assign 内）—— 数学护栏·不开放：
@@ -149,6 +152,12 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     // <0 产生与 0 等价的空过滤但属输入错误；NaN 两比较皆假无法自愈。0 合法=关闭
     //（缺省位级保旧）。非法拒收保 0（NaN 经 !(a&&b) 模式一并拒收）。
     if (!(min_pos_iou_ >= 0.0f && min_pos_iou_ <= 1.0f)) min_pos_iou_ = 0.0f;
+    read_float("size_select_gamma", size_select_gamma_);   // R1 选样键尺寸因子幂次 γ（默认 0=关闭）
+    // 值域 [0,+∞)：**0 合法** = 关闭（缺省位级保旧，选样键不乘 f、调用点早退热路径
+    // 零运算；实验臂 0/0.5/1.0）；<0 非法拒收保 0（负 γ 使 f=(gt/pred)^γ>1 反向放大
+    // 超尺寸 pred 键值，排序语义颠倒）；NaN 经 !(a>=0) 模式一并拒收保 0；上限不设
+    //（γ 越大对超尺寸 pred 压制越强，pow 下溢为 0 只是排序垫底，无越界风险）。
+    if (!(size_select_gamma_ >= 0.0f)) size_select_gamma_ = 0.0f;
 }
 
 // ─── 内部 sigmoid（数值稳定）───
@@ -194,6 +203,24 @@ float CqglwTaaAssigner::geo_weight(const std::array<float, 4>& pb, const Target&
     if (gt_diag2 <= eps_) return 1.0f;         // 退化 GT（零尺寸）→ 不门控
     const float w = 1.0f - rho2 / gt_diag2;
     return std::min(1.0f, std::max(0.0f, w));
+}
+
+// ─── R1 选样键尺寸因子 f = min(1, (gt_area/pred_area)^γ) ───
+// 只由选样循环在 size_select_gamma_>0 时调用（γ≤0 调用点早退 ⇒ 本函数与 pow
+// 零发生，缺省热路径零运算位级保旧）。
+// 面积取正：坐标可能越界/为负（如 y=-0.0、x+w>画布宽），各维先取差的绝对值
+// 再乘，防负面积把比值方向翻转。
+// 退化框（任一面积 ≤ eps，与 geo_weight 的退化判断同用可配置 eps_）f=1 不惩罚；
+// gt_area ≥ pred_area（pred 不大于 GT）⇒ r ≥ 1 ⇒ f=1 提前返回，省一次 pow。
+// 只进选样键（S4 排序），不改成员资格/兜底/记忆/权重。
+float CqglwTaaAssigner::size_select_factor(const std::array<float, 4>& pb, const Target& gt) const {
+    const float gw = std::abs(gt.r - gt.l), gh = std::abs(gt.b - gt.t);
+    const float pw = std::abs(pb[2] - pb[0]), ph = std::abs(pb[3] - pb[1]);
+    const float gt_area = gw * gh, pred_area = pw * ph;
+    if (!(gt_area > eps_) || !(pred_area > eps_)) return 1.0f;   // 退化框不惩罚
+    const float r = gt_area / pred_area;
+    if (r >= 1.0f) return 1.0f;                                  // pred ≤ GT ⇒ f=1（含防 pow 上溢）
+    return std::pow(r, size_select_gamma_);                      // r<1、γ>0 ⇒ f∈(0,1) 压键
 }
 
 // ─── 分配主流程 ───
@@ -416,6 +443,10 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     // 选样键（两分支相同）：阶段A = score_ema_[i][j]（A2 更新后读；λ=0 与本轮 score
     // 逐位等价）、阶段B = q_align_[i]（对齐记忆滑窗——先更新后选样，λ=0.9 时本轮
     // 信号占 1−λ=10%、历史占 90%，排序由历史主导）。
+    // R1 尺寸因子（size_select_gamma，缺省 0=关闭）：上述键再 × f(gt_j, pred_i) =
+    // min(1, (gt_area/pred_area)^γ)——per-(anchor,GT) 对在本 GT 循环内乘（阶段B 键
+    // 虽是 per-anchor，f 依赖 (pred_i, gt_j) 对故仍在 GT 循环内乘）；只改排序键，
+    // γ≤0 调用点早退（乘法与 f 计算零发生 ⇒ 位级保旧），不动成员资格/兜底/记忆。
     // w/soft 消费仍用本轮 align（下方第 3 步），只有选样键换。
     // min_pos_iou 过滤（缺省 0 = 关闭，候选 iou>0 ⇒ `iou < 0` 恒假 = 空操作位级保旧）：
     // 只作用于下方两分支的**选样集成员资格**（cand 构建行），绝不改 is_cand——
@@ -432,7 +463,11 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
             for (size_t i = 0; i < num_pred; ++i) {
                 if (!is_cand[i][j]) continue;
                 if (iou_m[i][j] < min_pos_iou_) continue;   // min_pos_iou：低 IoU 候选不进正样本集（0=关闭，候选 iou>0 恒不命中位级保旧）
-                cand.emplace_back(phase_b ? q_align_[i] : score_ema_[i][j], i);
+                float key = phase_b ? q_align_[i] : score_ema_[i][j];
+                // R1 尺寸因子：只乘排序键（γ≤0 早退 ⇒ 键与旧值逐位同 ⇒ 位级保旧）
+                if (size_select_gamma_ > 0.0f)
+                    key *= size_select_factor(pred_boxes[i], gt_targets[j]);
+                cand.emplace_back(key, i);
             }
             std::sort(cand.begin(), cand.end(),
                       [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -462,7 +497,11 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
             for (size_t i = 0; i < num_pred; ++i) {
                 if (!is_cand[i][j]) continue;
                 if (iou_m[i][j] < min_pos_iou_) continue;   // min_pos_iou：低 IoU 候选不进正样本集（0=关闭，候选 iou>0 恒不命中位级保旧）
-                cand.emplace_back(phase_b ? q_align_[i] : score_ema_[i][j], i);
+                float key = phase_b ? q_align_[i] : score_ema_[i][j];
+                // R1 尺寸因子：只乘排序键（γ≤0 早退 ⇒ 键与旧值逐位同 ⇒ 位级保旧）
+                if (size_select_gamma_ > 0.0f)
+                    key *= size_select_factor(pred_boxes[i], gt_targets[j]);
+                cand.emplace_back(key, i);
             }
             std::sort(cand.begin(), cand.end(),
                       [](const auto& a, const auto& b) { return a.first > b.first; });

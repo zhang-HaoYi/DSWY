@@ -33,7 +33,7 @@ namespace AI::neural_network::yolov8::presets {
 // ============================================================================
   // 损失配置说明（JSON 内不可写注释，故置于字符串外）：
   // loss.type 走 LossRegistry；loss.params 透传 Yolov8Loss.setup，其中 assigner_type
-  // 与白名单 23 键（18 分配器键 + 末五键 loss 侧 cls_monitor_interval/pos_cls_denom/
+  // 与白名单 24 键（19 分配器键 + 末五键 loss 侧 cls_monitor_interval/pos_cls_denom/
   // neg_cls_denom/denom_scope/size_weighted_loss，与 yolov8_loss.cpp assigner_keys 白名单逐字一致）
   // 经 AssignerRegistry 下发到分配器 configure（默认 cqglw_taa；未写的键走分配器模块内建默认值）
   // beta=2（模块默认 6，预设校准为 2）：降 align 的 IoU 锐化减缓阶段B 换人——与 align_ema 滑窗叠加后 280 轮废框全灭、好框 0.91 稳（2026-09-28 验收定稿）
@@ -46,6 +46,9 @@ namespace AI::neural_network::yolov8::presets {
   // 位级等价已证：λ=0/order/sample，FNV 0x7eef06dda455951e+hex34 铁证）：
   //   conflict_rule 冲突规则（"order"=序号先到先得缺省 | "iou"=官方最高IoU，诊断臂）；
   //   denom_scope 分母作用域（"sample"=缺省位级保旧 | "batch"=批级共享分母两遍协议）
+  // R1 选样键尺寸因子 size_select_gamma：预设**不预置该键**（缺省不配 = 0 关闭位级
+  // 保旧）；demo 长跑实验臂经本 JSON 的 loss.params 加 "size_select_gamma": 0/0.5/1.0
+  // 切换（经白名单透传分配器 configure，回环 serialize 同通路）。
 inline constexpr char YOLOV8N_JSON[] = R"({
   "name": "yolov8n",
   "version": "1.0",
