@@ -301,6 +301,13 @@ mylib_add_executable(
 target_link_libraries(test_dag_trainer PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_yolov8_config 等 8 目标先例）：
+# WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001 register_backend
+if(WIN32)
+    target_link_libraries(test_dag_trainer PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_dag_trainer COMMAND test_dag_trainer)
 
 # ------------------------------------------------------------------------------
@@ -827,6 +834,13 @@ mylib_add_executable(
 target_link_libraries(test_yolov8_e2e PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_yolov8_config 等 8 目标先例）：
+# WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001 register_backend
+if(WIN32)
+    target_link_libraries(test_yolov8_e2e PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 # 退出阶段间歇 AV 取证：生成 PDB 供 llvm-symbolizer 符号化崩溃帧（诊断用，可后续移除）
 target_link_options(test_yolov8_e2e PRIVATE /DEBUG)
 add_test(NAME test_yolov8_e2e COMMAND test_yolov8_e2e)

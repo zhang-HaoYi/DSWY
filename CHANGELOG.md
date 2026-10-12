@@ -3,7 +3,37 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-11
+**更新日期**: 2026-10-12
+
+## [Unreleased] - 2026-10-12
+
+> 本段汇总「ONNX 标准化收尾 + BN running 统计持久化 + YOLOv8 预设官方参数化」全流程：3 条已提交（`3a2321b9` 标准 ONNX 保存/加载、`c280f05d` test_onnx 真实模型校验、`0827d918` parse_from_file 宽路径）+ 两轮未提交改动（BN running stats 仅 ONNX 持久化；预设官方化/SMALL 改名/金标改绑）。R1/R2 各经「实现者→质量门→修复轮→复审」子代理流程，最终均 PASS。
+
+### ✨ Added
+
+- **feat(ai) · CheckpointIO ONNX 持久化 BN running 统计（仅 ONNX，JSON/YAML 分支零改动）**：
+  - 背景：`BatchNormOperator` 的 `running_mean_/running_var_` 非 Parameter（parameters() 只含 gamma/beta），旧 ONNX 导出完全丢失推理统计 ⇒ 跨进程加载后 BN 用错统计、输出偏差（「学不动」嫌疑项之一）
+  - `save_onnx` 对每个 BN 算子追加 `op_{i}_running_mean` / `op_{i}_running_var` initializer（dims={channels}、raw_data memcpy、**不挂节点 input**——不破坏 `input[k≥1]` 参数回填校验）
+  - `load_onnx_into`：两者皆缺→静默跳过（旧 ONNX 兼容）；仅一个→serialization_error 中文报错；都在→元素数==channels 校验（取 gamma 长度）→ `set_running()` 回填，set 失败转 serialization_error 不吞
+  - test_checkpoint 新增 3 用例（roundtrip 值比对 + input 未污染断言 / missing_skips 保默认 0/1 / partial_fails 错误码），**9/9 通过**；质量门 10 项清单 PASS
+- **feat(ai/neural_network) · YOLOv8 预设官方参数化 + SMALL 改名，共享子串去重**：
+  - `YOLOV8N_JSON` 改官方 Ultralytics yolov8n 参数：通道 [16,32,64,128,256]（原窄版 [4,8,16,32,64]）、c2f n 按 depth 0.33 折算 **[1,2,2,1]+[1,1,1,1]**（原 8×n=2，经仓内 `yolov8n.onnx` Conv 序列交叉验证；c2f n=1 无拦截已实跑）、detect in [64,128,256]；实测参数量 **2,457,507（nc=1）**（detect 头为本库浅版 2×1×1/尺度，非官方 6 层塔，故非宣传 3.2M）
+  - `YOLOV8_SMALL_JSON` = 原内容原样保留（**215,331 分毫未差**），内部 name→"small"
+  - **去重方案**：version+loss(8 键)+connections(42 条) 抽 `MYLIB_YOLOV8_SHARED_TAIL` 宏字面量，编译期相邻字面量拼接、定义即用即 `#undef`，类型保持 `inline constexpr char[]` ⇒ 全仓 35 处调用点零改动；键级 diff 核验**零丢失**（特殊配置 shortcut×8/reg_max=16/num_classes=auto/loss 全系数两版全保留）
+  - demo `MODEL_PRESETS` 两行：`yolov8n`（官方 ~2.5M）+ `yolov8small`（~0.2M 最快）；选择逻辑按表泛化无写死索引；JSON 检查点加载走 `network_config_path` 分支绕过预设表，旧检查点不受影响
+- **test · 金标改绑 SMALL + 预存红基线重采**：
+  - `test_cqglw_taa_size_select_probe::size_select_fnv_golden_bs1` 与 `test_batch_grad_scale::bs1_golden_checksum` 的检测臂预设改绑 `YOLOV8_SMALL_JSON`（金标采集基线=窄通道=现 SMALL）
+  - `test_batch_grad_scale` 金标 `0x7eef06dda455951e`（窄通道时代值，HEAD 起预存红）重采为 **`0xf14b8c5450fc0b08`**（seed=42 固定可复现，与 size_select 探针金标三方逐位一致）；mse 臂 `0x2d49d79615b0ae3d` 未动
+  - `test_dag_trainer`/`test_yolov8_e2e` 按符号面补链口径补 `mylib_rhi_dx12`（2026-10-10 RHI 宏遗留 LNK2001 既知问题，非功能改动）
+
+### 🔧 Fixed
+
+- **fix(parser) · parse_from_file 改 file 模块宽路径（`0827d918`）**：MSVC 窄字符 ifstream 按本机 ANSI 页（ACP=936）解释 UTF-8 中文路径致 `E:/文档/...` 打开失败；改 `mylib::file::read_bytes(sf::u8path)` 宽路径读取（UTF-8 转换 try/catch 防非法字节路径崩溃），parser CMake `DEPENDS file`（file→message 无环）。test_onnx 4/4（含真实 yolov8n 用例）
+
+### 📊 验证
+
+- 测试矩阵：test_checkpoint 9/9、test_onnx 4/4（262 节点/127 initializer/DFL=0..15 锚点/拓扑前向完整）、test_yolov8_config 8/8、test_yolov8_e2e 6/6、test_dag_trainer 8/8、test_cqglw_taa_size_select_probe 9/9、test_batch_grad_scale 4/4（金标两次复跑同值）
+- 质量门：R1 PASS（10 项，1 非阻塞建议）；R2 FAIL（1 项 test_batch_grad_scale 漏改绑）→ 修复轮 → 复审 PASS
 
 ## [Unreleased] - 2026-10-11
 

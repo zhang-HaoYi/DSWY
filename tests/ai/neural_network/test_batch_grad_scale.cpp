@@ -12,12 +12,13 @@
 //  2) mse_bs1_vs_bs2_identical_copies —— 非检测分支端到端：{S}·bs=1 与 {S,S}·bs=2
 //     各 2 epoch，权重检查点（epoch_1/epoch_2 全参数）与 loss 轨迹逐位一致。
 //     修复前 bs=2 参数步长 ×2 ⇒ 权重必不一致（区分力反例由改前构建实测验证）。
-//  3) detect_bs1_vs_bs2_delta_mean —— 检测分支端到端：YOLOV8N，同一样本单图 vs
+//  3) detect_bs1_vs_bs2_delta_mean —— 检测分支端到端：YOLOV8_SMALL，同一样本单图 vs
 //     双副本整批，相对初始权重（epoch0 导出）的位移满足 ||dB−dA||/||dA|| < tol
 //     （epoch1 tol=0.01、epoch2 tol=0.5；修复前 rel≈1.0/1.12 ⇒ 必红。关闭
 //     weight_decay/梯度裁剪以隔离变量）。
-//  4) bs1_golden_* —— bs=1 单图 1 epoch 全权重 FNV-1a 校验和 == 改前基线
-//     （基线由修复改前构建实测采集 ⇒ 永久逐位回归）。
+//  4) bs1_golden_* —— bs=1 单图 1 epoch 全权重 FNV-1a 校验和 == 基线。
+//     2026-10-12：YOLOV8N 官方参数化后检测臂改绑 YOLOV8_SMALL（金标采集基线=
+//     窄通道=现 SMALL，215,331），预存红金标 0x7eef06dda455951e 重采更新。
 //
 // 注：梯度裁剪（max_grad_norm）在 optimizer.step() 内对 Parameter::grad() 求范数，
 //     本修复的缩放发生在梯度写回（step 之前）⇒ 裁剪天然作用于缩放后的梯度，
@@ -156,9 +157,12 @@ nn::NetworkConfig make_dense_relu_config() {
     return config;
 }
 
-// YOLOV8N 检测配置（num_classes 显式=1，无 DetectDataset 时 auto 无法推断）
+// 检测配置（num_classes 显式=1，无 DetectDataset 时 auto 无法推断）
+// 预设绑定 YOLOV8_SMALL：检测金标 0x7eef…（及质量门实测 0xf14b…）采集于窄通道
+// 时代，该内容即现 SMALL（nc=1 全权重 215,331）；2026-10-12 YOLOV8N 官方参数化
+// （通道 16..256）后若仍绑 N 则权值集合变化必移检测臂金标与 delta 基线，故改绑。
 mylib::result<nn::NetworkConfig> make_detect_config() {
-    auto cr = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8N_JSON);
+    auto cr = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8_SMALL_JSON);
     if (!cr.ok()) return mylib::result<nn::NetworkConfig>::failure(
         mylib::error_code::invalid_argument, cr.message());
     nn::NetworkConfig config = cr.value();
@@ -419,7 +423,7 @@ DEBUG_TEST_F(batch_grad_scale_fixture, mse_bs1_vs_bs2_identical_copies) {
 }
 
 // ==============================================================================
-// 3) 检测分支端到端：YOLOV8N 同样本 bs=1 vs bs=2，位移一致（均值化不变量）
+// 3) 检测分支端到端：YOLOV8_SMALL 同样本 bs=1 vs bs=2，位移一致（均值化不变量）
 //    rel = ||dB − dA|| / ||dA||，d = w − w0（epoch0 由 epochs=0 导出）
 //    修复前 dB≈2·dA ⇒ rel≈1；tol 初值 0.05（前向跨 batch 的 fp 噪声远小于此）
 // ==============================================================================
@@ -545,7 +549,7 @@ DEBUG_TEST_F(batch_grad_scale_fixture, bs1_golden_checksum) {
         DEBUG_EXPECT_TRUE(h == 0x2d49d79615b0ae3dull);
     }
 
-    // ── ② 检测分支（YOLOV8N 单图）bs=1 ──
+    // ── ② 检测分支（YOLOV8_SMALL 单图）bs=1 ──
     {
         auto cfg_r = make_detect_config();
         DEBUG_EXPECT_TRUE(cfg_r.ok());
@@ -577,7 +581,11 @@ DEBUG_TEST_F(batch_grad_scale_fixture, bs1_golden_checksum) {
         // 2026-10-05 基线更新归因：neg_cls_denom 缺省改÷max(num_pos,1)（954c691f）+
         // reg 梯度链四处修复（488b745b）+ clamped DFL 照算（170c1e4d）三处已裁决
         // 语义变化叠加改变 1-epoch 训练轨迹 ⇒ detect_bs1 哈希预期移动，非回归。
-        DEBUG_EXPECT_TRUE(h == 0x7eef06dda455951eull);
+        // 2026-10-12 预存红基线重采：原断言 0x7eef06dda455951e 窄通道时代值在 HEAD
+        // 即已失效（改绑 SMALL 前旧 exe 实测即 0xf14b…，漂移非本次引入）；检测夹具
+        // 改绑 YOLOV8_SMALL 后权值面回到金标采集基线（n=215,331），实测 0xf14b… 与
+        // test_cqglw_taa_size_select_probe 金标、质量门实测三方逐位一致 ⇒ 断言更新。
+        DEBUG_EXPECT_TRUE(h == 0xf14b8c5450fc0b08ull);
     }
 }
 

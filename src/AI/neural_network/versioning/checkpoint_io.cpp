@@ -11,6 +11,7 @@
 
 #include "AI/neural_network/versioning/checkpoint_io.h"
 #include "AI/neural_network/core/aligned_allocator.h"
+#include "AI/neural_network/operators/batch_norm_operator.h"
 #include "parser/onnx/onnx_parser.h"
 #include "parser/onnx/onnx_writer.h"
 
@@ -338,6 +339,25 @@ mylib::result<void> CheckpointIO::save_onnx(
             }
             g->initializer.push_back(std::move(ten));
         }
+        // BN 推理统计（running_mean/running_var 不是 Parameter，不走 param initializer，
+        // 也不挂进节点 input——否则会破坏 load_onnx_into 的 input[k≥1] 参数对应校验）
+        if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(op.get())) {
+            const auto push_running = [&g](const std::string& iname,
+                                           const core::aligned_vector<float>& vals) {
+                parser::onnx::tensor ten;
+                ten.dims.push_back(static_cast<int64_t>(vals.size()));   // dims = {channels}
+                ten.data_type = static_cast<int32_t>(parser::onnx::data_type::float_);
+                ten.name = iname;
+                ten.has_raw = true;
+                ten.raw_data.resize(vals.size() * sizeof(float));
+                if (!vals.empty()) {
+                    std::memcpy(ten.raw_data.data(), vals.data(), vals.size() * sizeof(float));
+                }
+                g->initializer.push_back(std::move(ten));
+            };
+            push_running("op_" + std::to_string(i) + "_running_mean", bn->running_mean());
+            push_running("op_" + std::to_string(i) + "_running_var", bn->running_var());
+        }
         n->output.push_back("op_" + std::to_string(i) + "_out");
         g->node.push_back(std::move(n));
     }
@@ -508,6 +528,51 @@ mylib::result<void> CheckpointIO::load_onnx_into(
                 mylib::error_code::serialization_error,
                 "CheckpointIO: ONNX 算子参数数与当前算子不一致（op_" +
                 std::to_string(i) + "）");
+        }
+        // BN 推理统计回填：op_{i}_running_mean / op_{i}_running_var（与 save_onnx 对齐）
+        if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(ops[i].get())) {
+            const std::string mean_name = "op_" + std::to_string(i) + "_running_mean";
+            const std::string var_name = "op_" + std::to_string(i) + "_running_var";
+            const auto* t_mean = g.get_initializer(mean_name);
+            const auto* t_var = g.get_initializer(var_name);
+            if (!t_mean && !t_var) {
+                // 两者皆缺：旧 ONNX 文件，静默跳过保持兼容
+            } else if (!t_mean || !t_var) {
+                // 只存在一个：文件损坏语义
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX BN 推理统计不完整（op_" + std::to_string(i) +
+                    " 仅有 " + std::string(t_mean ? mean_name : var_name) + "）");
+            } else {
+                std::vector<float> mean_vals;
+                std::vector<float> var_vals;
+                if (!t_mean->to_floats(mean_vals) || !t_var->to_floats(var_vals)) {
+                    return mylib::result<void>::failure(
+                        mylib::error_code::serialization_error,
+                        "CheckpointIO: ONNX BN 推理统计无法读取为 float（op_" +
+                        std::to_string(i) + "）");
+                }
+                // 校验元素数 == channels（gamma 长度，即 BN 特征数）
+                const size_t channels =
+                    params.empty() ? 0 : params[0]->value().values().size();
+                if (mean_vals.size() != channels || var_vals.size() != channels) {
+                    return mylib::result<void>::failure(
+                        mylib::error_code::serialization_error,
+                        "CheckpointIO: ONNX BN 推理统计长度与通道数不一致（op_" +
+                        std::to_string(i) + " 期望 " + std::to_string(channels) +
+                        " mean " + std::to_string(mean_vals.size()) +
+                        " var " + std::to_string(var_vals.size()) + "）");
+                }
+                core::aligned_vector<float> mean_vec(mean_vals.begin(), mean_vals.end());
+                core::aligned_vector<float> var_vec(var_vals.begin(), var_vals.end());
+                auto set_res = bn->set_running(mean_vec, var_vec);
+                if (!set_res.ok()) {
+                    return mylib::result<void>::failure(
+                        mylib::error_code::serialization_error,
+                        "CheckpointIO: ONNX BN 推理统计回填失败（op_" +
+                        std::to_string(i) + "）: " + set_res.message());
+                }
+            }
         }
     }
     return mylib::result<void>::success();

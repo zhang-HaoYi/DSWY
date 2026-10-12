@@ -122,7 +122,7 @@ neural_network/
 │   └── network_builder.h   # 配置驱动的网络构建
 ├── config/                 # 配置解析
 │   ├── config_parser.h     # JSON 配置解析
-│   └── yolov8_presets.h    # YOLOv8n/s/m/l/x 预设网络配置
+│   └── yolov8_presets.h    # YOLOv8 预设：YOLOV8N_JSON（官方参数，~2.5M）/ YOLOV8_SMALL_JSON（窄通道，~0.2M），共享尾宏去重
 ├── basic/                  # 基础实现
 │   ├── parameter.h         # 可训练参数容器（权重 + 梯度）
 │   └── basic_network.h     # 基础网络实现
@@ -551,6 +551,7 @@ if (result.ok()) {
 using namespace AI::neural_network;
 
 // 1. 加载预设配置（num_classes 设为 "auto" 自动推断）
+//    YOLOV8N_JSON=官方参数版（~2.5M）；窄通道快速版用 YOLOV8_SMALL_JSON（~0.2M）
 auto* json = yolov8::presets::YOLOV8N_JSON;
 
 // 2. 解析为 NetworkConfig
@@ -611,14 +612,16 @@ AI::neural_network::registry::OperatorRegistry::register_operator(
 ```cpp
 #include "AI/neural_network/config/yolov8_presets.h"
 
-// 直接使用预设 JSON 构建网络
+// 直接使用预设 JSON 构建网络（官方参数版，~2.5M）
 const char* json = AI::neural_network::yolov8::presets::YOLOV8N_JSON;
 auto result = AI::neural_network::builder::NetworkBuilder::from_json(json);
 
-// 或通过规模名获取
-const char* json2 = AI::neural_network::yolov8::presets::get_preset("m");
+// 窄通道快速版（~0.2M，原窄通道内容原样保留）
+const char* json2 = AI::neural_network::yolov8::presets::YOLOV8_SMALL_JSON;
 
-// 支持的规模: "n"(nano), "s"(small), "m"(medium), "l"(large), "x"(xlarge)
+// 两份预设共享 version/loss/connections 尾宏（MYLIB_YOLOV8_SHARED_TAIL 编译期拼接），
+// 仅 operators 段（通道/c2f n/detect in_channels）不同；类型均为 constexpr char[]，
+// 可直接传 ConfigParser::parse_json
 ```
 
 ## 文档列表

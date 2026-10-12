@@ -3,13 +3,21 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.34
-**更新日期**: 2026-10-09
+**更新日期**: 2026-10-12
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
 ## 当前要点
+
+### ONNX 标准化收尾：BN running 持久化 + 预设官方参数化（2026-10-12）
+
+- **CheckpointIO 标准 ONNX（`3a2321b9` + BN 补齐未提交）**：`save_onnx` 导出标准 protobuf ModelProto（完整节点图 + initializer，MYONNX 魔数协议彻底废弃，旧文件加载报「已废弃请重新导出」）；**BN running_mean/var 仅 ONNX 补齐**——作为 `op_{i}_running_mean/_var` initializer（不挂节点 input），load 端两者皆缺→静默兼容旧文件、仅一个→报错、都在→校验回填 `set_running`，修复跨进程加载后 BN 用错推理统计的输出偏差；JSON/YAML 分支零改动。test_checkpoint 9/9。
+- **parse_from_file 宽路径（`0827d918`）**：MSVC 窄字符 ifstream 按 ANSI 页（ACP=936）解释 UTF-8 中文路径致打开失败，改 `mylib::file::read_bytes(sf::u8path)`（parser `DEPENDS file`），UTF-8 中文 exe 目录下的生产加载路径同步受益。test_onnx 4/4（含真实 `yolov8n.onnx` 262 节点/127 权重/DFL 锚点/拓扑前向完整性校验，`c280f05d`）。
+- **YOLOv8 预设官方参数化**：`YOLOV8N_JSON` 改官方 yolov8n 口径——通道 [16,32,64,128,256]、c2f n 按 depth 0.33 折算 [1,2,2,1]+[1,1,1,1]、detect in [64,128,256]，实测 2,457,507 参数（nc=1，本库浅 detect 头非官方 6 层塔故非 3.2M）；原窄版原样保留为 `YOLOV8_SMALL_JSON`（215,331 分毫未差，name="small"）。version+loss+connections 抽 `MYLIB_YOLOV8_SHARED_TAIL` 宏字面量共享，类型保持 `char[]` 全仓 35 处调用零改动，键级 diff **零丢失**（shortcut/reg_max=16/loss 全系数等特殊配置两版全保留）。
+- **demo 双预设**：`MODEL_PRESETS` 覆盖 `yolov8n`（官方 ~2.5M）+ `yolov8small`（~0.2M 最快），选择逻辑按表泛化；JSON 检查点走 `network_config_path` 分支绕过预设表，旧检查点不受影响。
+- **金标改绑与重采**：权值级金标（FNV 全权重 `0xf14b…`、`bs1_golden_checksum`）改绑 SMALL（采集基线=窄通道=现 SMALL）；`test_batch_grad_scale` 预存红金标 `0x7eef…` 重采为 `0xf14b…`（seed=42 三方逐位一致）。质量门 R1 PASS / R2 FAIL→修复→复审 PASS。
 
 ### RHI 后端注册机制显式化（2026-10-10，未提交）
 

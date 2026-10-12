@@ -21,6 +21,11 @@
 #include <rhi/force_register_all.h>
 #include <message/print.hpp>
 
+// 半精度转换工具单源（AI/CV 共享 core/fp16.h，禁双份实现——ρ² 单源同款）：
+// float_to_half_bits / half_bits_to_float 原本内联于本文件（R2 光流链 rg16f 化），
+// 已抽至该头供 AI 模块 fp16 混合精度与 CV 侧共用，数学逐 token 未改
+#include "AI/neural_network/core/fp16.h"
+
 // 后端具体头文件（仅在编译单元中可见，不暴露到公有头）
 #ifdef _WIN32
 #include <rhi/directx12/dx12_device.h>

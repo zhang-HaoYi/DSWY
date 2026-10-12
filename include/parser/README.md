@@ -53,10 +53,15 @@ if (r.is_success()) {
 - `model_io`：`model_exporter::export_onnx` 标准导出、`load_onnx` 通用权重提取、`convert` 的 json/bin↔onnx 互转。
 - YOLOv8：`yolov8_network::export_onnx/load_onnx`（实现于 `src/ai_network/Compatible/yolov8/yolov8_onnx_io.cpp`），导出自包含标准 ONNX（config 存 metadata、权重存 initializer）。
 - 推理：`onnx_adapter` 统一识别标准 ONNX；`yolo_adapter::can_load` 识别标准 ONNX。
+- `CheckpointIO`（AI/neural_network）：`save_onnx`/`load_into` 标准 ONNX 检查点（含 BN running 统计 initializer）。
+
+### 文件读取
+
+`parse_from_file` 经 `mylib_file::read_bytes(sf::u8path)` 宽路径读取（CMake `DEPENDS file`），UTF-8 中文路径安全；`to_file` 目前仍为窄字符 `ofstream`（写中文绝对路径未覆盖）。
 
 ### 测试
 
-`tests/parser/test_onnx.cpp`：解析↔序列化往返、健壮性（非法输入拒斥）、文件读写往返，3/3 通过。
+`tests/parser/test_onnx.cpp`：解析↔序列化往返、健壮性（非法输入拒斥）、文件读写往返、**真实 yolov8n.onnx 结构与权重排布校验**（262 节点/127 initializer/DFL 锚点/拓扑前向完整性），4/4 通过。
 
 ## 用途
 - 各类数据文件与文本格式的统一解析入口

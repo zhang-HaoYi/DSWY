@@ -1,6 +1,6 @@
 # Parser 文本解析模块开发手册
 
-parser 模块是项目的统一文本解析层，将命令行参数、HTML、JSON 等格式的解析功能收拢于此。
+parser 模块是项目的统一文本解析层，将命令行参数、HTML、JSON、YAML、标准 ONNX 等格式的解析功能收拢于此。
 
 ## 架构概览
 
@@ -21,8 +21,25 @@ parser/
 ├── yaml/
 │   ├── yaml_value.h         # 通用 YAML 值类型（保序映射）
 │   └── yaml_parser.h        # 通用 YAML 解析器
+├── onnx/                    # 标准 ONNX（protobuf wire-format，自研零依赖）
+│   ├── onnx_proto.h         # 与官方 onnx.proto 字段编号一致的 C++ 数据结构
+│   ├── onnx_parser.h        # parse_from_buffer / parse_from_file / is_onnx_buffer
+│   └── onnx_writer.h        # to_buffer / to_file 标准导出
 └── parser_error.hpp         # 统一错误类型 + parser_result<T>
 ```
+
+### 依赖
+
+- onnx 子模块的 `parse_from_file` 经 **`mylib_file`** 模块读文件（`read_bytes(sf::u8path)` 宽路径），保证 UTF-8 中文路径在 MSVC 窄字符 ANSI 页（如 ACP=936）下也能正确打开——CMake `DEPENDS file`（file→message，无依赖环）。注意：`to_file` 仍为窄字符 `ofstream`，写中文绝对路径存在同样的 ANSI 页问题（当前调用方均为相对路径，未触发；如需写中文路径需对称改造）。
+- 其余子模块纯头/自包含，无跨模块依赖。
+
+### 相关文件
+
+| 文件 | 职责 |
+|------|------|
+| `onnx_proto.h` | ModelProto/GraphProto/NodeProto/TensorProto 等中间表示 |
+| `onnx_parser.cpp` | wire-format 读取（varint/tag/length-delimited，越界保护） |
+| `onnx_writer.cpp` | 标准 ONNX 写出 |
 
 ## yaml 子模块
 

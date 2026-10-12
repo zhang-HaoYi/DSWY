@@ -18,10 +18,13 @@
 //   2 size_select_gamma0_bitwise_preserve  γ=0 位级保旧（assign 级）：多锚多 GT 夹具
 //      三轮 assign，「不配新键」vs「显式 γ=0」逐位一致（含兜底/soft/w/记忆演化）。
 //   3 size_select_fnv_golden_bs1           FNV 金标（照抄 test_batch_grad_scale::
-//      bs1_golden_checksum 检测臂）：不配新键 / 显式 γ=0 两臂 YOLOV8N bs=1 单图
-//      1 epoch 全权重哈希——①双臂互等（R1 位级保旧核心）；②均 == HEAD 实测基线
-//      0xf14b8c5450fc0b08。⚠ 规格记录基线 0x7eef06dda455951e 在 HEAD（未含 R1）
-//      即已预存失效（stash 对照取证，见测试体内注释），漂移非 R1 引入。
+//      bs1_golden_checksum 检测臂）：不配新键 / 显式 γ=0 两臂 YOLOV8_SMALL bs=1
+//      单图 1 epoch 全权重哈希——①双臂互等（R1 位级保旧核心）；②均 == HEAD 实测
+//      基线 0xf14b8c5450fc0b08。⚠ 规格记录基线 0x7eef06dda455951e 在 HEAD（未含
+//      R1）即已预存失效（stash 对照取证，见测试体内注释），漂移非 R1 引入。
+//      2026-10-12 预设改造（YOLOV8N 官方参数化）后本臂改绑 YOLOV8_SMALL：
+//      金标采集时的窄通道 YOLOV8N 内容即现 SMALL（215,331 权值分毫不差），
+//      金标值不动；其余 8 用例为分配器级夹具、不依赖预设，不改绑。
 //   4 size_select_monotonic_phase_a        阶段A 单调性：同池 2 锚（pred 面积 1×/16×
 //      gt），γ=0 时大框高分锚当选（键 0.95>0.731），γ=0.5 时 f=0.25 把键压到
 //      0.2375<0.731 ⇒ 选中翻转到面积合理锚。
@@ -40,7 +43,7 @@
 //      （首轮与纯 γ=0.5 同选、次轮合法）。
 //
 // 框架：debug::test fixture + DEBUG_EXPECT_*；分配器/loss 测试纯 CPU 快跑，
-// FNV 金标臂含 2 次 YOLOV8N bs=1 单图训练（与 test_batch_grad_scale 同量级）。
+// FNV 金标臂含 2 次 YOLOV8_SMALL bs=1 单图训练（与 test_batch_grad_scale 同量级）。
 // 参照：test_cqglw_taa_cand_pool_probe（夹具/几何工具）、test_batch_grad_scale
 // （FNV 金标机器）、test_yolov8_loss_targeted（loss 回环 helper）。
 
@@ -309,9 +312,12 @@ nn::data::Sample make_detect_sample() {
     return s;
 }
 
-// YOLOV8N 检测配置（num_classes 显式=1，与 batch_grad_scale 同款）
+// 检测配置（num_classes 显式=1，与 batch_grad_scale 同款）
+// 预设绑定 YOLOV8_SMALL：金标 0xf14b8c5450fc0b08 采集时的窄通道 YOLOV8N 内容即现
+// SMALL（nc=1 全权重 215,331 分毫不差）；2026-10-12 YOLOV8N 官方参数化后若仍绑
+// N 则通道变化必移金标，故改绑 SMALL、金标值不动。
 mylib::result<nn::NetworkConfig> make_detect_config() {
-    auto cr = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8N_JSON);
+    auto cr = nn::ConfigParser::parse_json(nn::yolov8::presets::YOLOV8_SMALL_JSON);
     if (!cr.ok()) return mylib::result<nn::NetworkConfig>::failure(
         mylib::error_code::invalid_argument, cr.message());
     nn::NetworkConfig config = cr.value();
@@ -563,7 +569,8 @@ DEBUG_TEST_F(size_select_fixture, size_select_gamma0_bitwise_preserve) {
 // ==============================================================================
 // 3. FNV 双臂互等 + == HEAD 实测基线 0xf14b8c5450fc0b08：不配新键 / 显式 γ=0 两臂
 //    须互等且 == 基线（旧金标 0x7eef06dda455951e 已预存漂移，取证见测试体注释；
-//    照抄 test_batch_grad_scale::bs1_golden_checksum 检测臂的整套机器）
+//    照抄 test_batch_grad_scale::bs1_golden_checksum 检测臂的整套机器；
+//    预设绑 YOLOV8_SMALL —— 2026-10-12 YOLOV8N 官方参数化改绑，金标值不动）
 // ==============================================================================
 
 DEBUG_TEST_F(size_select_fixture, size_select_fnv_golden_bs1) {
@@ -575,6 +582,9 @@ DEBUG_TEST_F(size_select_fixture, size_select_fnv_golden_bs1) {
     // dx12 无法构建、期间基线未被复跑），非 R1 引入。
     // 故本探针断言改为双口径：①双臂（不配新键 / 显式 γ=0）哈希互等 = R1 位级
     // 保旧的核心证据；②双臂 == HEAD 实测基线 0xf14b8c5450fc0b08。
+    // ⚠ 2026-10-12：YOLOV8N_JSON 官方参数化（通道 16..256 + repeats 修正）后，
+    // 本用例经 make_detect_config 改绑 YOLOV8_SMALL —— 其权值面与金标采集时的
+    // 窄通道 YOLOV8N 逐字节同构（nc=1 全权重 215,331），金标 0xf14b… 应原样命中。
     constexpr uint64_t kHeadMeasuredBaseline = 0xf14b8c5450fc0b08ull;
     uint64_t hashes[2] = {0, 0};
     for (int arm = 0; arm < 2; ++arm) {

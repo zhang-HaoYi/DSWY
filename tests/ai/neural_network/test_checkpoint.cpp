@@ -4,9 +4,11 @@
 #include "debug/test.hpp"
 #include "AI/neural_network/versioning/checkpoint_io.h"
 #include "AI/neural_network/operators/dense_operator.h"
+#include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
 #include "parser/onnx/onnx_parser.h"
+#include "parser/onnx/onnx_writer.h"
 
 #include <vector>
 #include <string>
@@ -15,6 +17,7 @@
 #include <fstream>
 #include <sstream>
 #include <functional>
+#include <algorithm>
 
 using namespace AI::neural_network;
 
@@ -108,6 +111,154 @@ DEBUG_TEST_F(checkpoint_fixture, onnx_roundtrip) {
     in.read(reinterpret_cast<char*>(head.data()), 1);
     DEBUG_EXPECT_TRUE(in.gcount() == 1);
     DEBUG_EXPECT_TRUE(parser::onnx::is_onnx_buffer(head));
+}
+
+// ── BN 推理统计（running_mean/running_var）ONNX 保存/回读 ──
+
+// conv 语义用 dense 代替：dense(3,4) + batch_norm(4)，BN 位于下标 1
+std::vector<std::shared_ptr<OperatorBase>> make_bn_ops() {
+    std::vector<std::shared_ptr<OperatorBase>> ops;
+    ops.push_back(std::make_shared<operators::DenseOperator>(3, 4));
+    ops.push_back(std::make_shared<operators::BatchNormOperator>(4));
+    return ops;
+}
+
+// 非默认 running 统计（mean 递增、var 从 2 起递增），便于断言精确回环
+core::aligned_vector<float> bn_running_mean() {
+    return core::aligned_vector<float>{0.25f, -0.5f, 1.75f, 0.125f};
+}
+core::aligned_vector<float> bn_running_var() {
+    return core::aligned_vector<float>{2.5f, 3.25f, 0.75f, 1.5f};
+}
+
+// 用例：save 后 ONNX 里能找到 op_1_running_mean/_var 且值一致；load 回新实例后恢复
+DEBUG_TEST_F(checkpoint_fixture, onnx_bn_running_roundtrip) {
+    const std::string path = "tmp_ckpt_bn.onnx";
+    auto src = make_bn_ops();
+    fill_distinct_weights(src);
+    auto* src_bn = dynamic_cast<operators::BatchNormOperator*>(src[1].get());
+    DEBUG_EXPECT_TRUE(src_bn != nullptr);
+    if (src_bn) {
+        DEBUG_EXPECT_TRUE(src_bn->set_running(bn_running_mean(), bn_running_var()).ok());
+    }
+
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path).ok());
+
+    // 标准解析：initializer 中可找到 running 统计且值相等
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        const auto* g = parsed.value().graph.get();
+        DEBUG_EXPECT_TRUE(g != nullptr);
+        if (g) {
+            const auto* t_mean = g->get_initializer("op_1_running_mean");
+            const auto* t_var = g->get_initializer("op_1_running_var");
+            DEBUG_EXPECT_TRUE(t_mean != nullptr);
+            DEBUG_EXPECT_TRUE(t_var != nullptr);
+            if (t_mean && t_var) {
+                std::vector<float> mean_vals;
+                std::vector<float> var_vals;
+                DEBUG_EXPECT_TRUE(t_mean->to_floats(mean_vals));
+                DEBUG_EXPECT_TRUE(t_var->to_floats(var_vals));
+                DEBUG_EXPECT_EQ(mean_vals.size(), static_cast<size_t>(4));
+                DEBUG_EXPECT_EQ(var_vals.size(), static_cast<size_t>(4));
+                for (size_t k = 0; k < 4 && k < mean_vals.size(); ++k) {
+                    DEBUG_EXPECT_FLOAT_EQ(mean_vals[k], bn_running_mean()[k], 1e-6f);
+                }
+                for (size_t k = 0; k < 4 && k < var_vals.size(); ++k) {
+                    DEBUG_EXPECT_FLOAT_EQ(var_vals[k], bn_running_var()[k], 1e-6f);
+                }
+                // running 统计不得挂进节点 input（否则破坏参数对应校验）
+                const auto* n = g->node.size() > 1 ? g->node[1].get() : nullptr;
+                DEBUG_EXPECT_TRUE(n != nullptr);
+                if (n) {
+                    bool has_running_input = false;
+                    for (const auto& in : n->input) {
+                        if (in.find("running_") != std::string::npos) has_running_input = true;
+                    }
+                    DEBUG_EXPECT_TRUE(!has_running_input);
+                }
+            }
+        }
+    }
+
+    // load 回新实例：running 统计与权重均恢复
+    auto dst = make_bn_ops();
+    DEBUG_EXPECT_TRUE(CheckpointIO::load_into(path, dst).ok());
+    DEBUG_EXPECT_TRUE(weights_equal(src, dst));
+    auto* dst_bn = dynamic_cast<operators::BatchNormOperator*>(dst[1].get());
+    DEBUG_EXPECT_TRUE(dst_bn != nullptr);
+    if (dst_bn) {
+        const auto& rm = dst_bn->running_mean();
+        const auto& rv = dst_bn->running_var();
+        DEBUG_EXPECT_EQ(rm.size(), static_cast<size_t>(4));
+        DEBUG_EXPECT_EQ(rv.size(), static_cast<size_t>(4));
+        for (size_t k = 0; k < 4 && k < rm.size(); ++k) {
+            DEBUG_EXPECT_FLOAT_EQ(rm[k], bn_running_mean()[k], 1e-6f);
+        }
+        for (size_t k = 0; k < 4 && k < rv.size(); ++k) {
+            DEBUG_EXPECT_FLOAT_EQ(rv[k], bn_running_var()[k], 1e-6f);
+        }
+    }
+}
+
+// 旧 ONNX 文件兼容：无 running initializer（两者皆缺）时静默跳过，加载不报错
+DEBUG_TEST_F(checkpoint_fixture, onnx_bn_missing_running_skips) {
+    const std::string path = "tmp_ckpt_bn_legacy.onnx";
+    auto src = make_bn_ops();
+    fill_distinct_weights(src);
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path).ok());
+
+    // 手工剔除 running initializer 模拟旧文件，再用 writer 回写
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        auto& m = parsed.value();
+        auto& inits = m.graph->initializer;
+        inits.erase(std::remove_if(inits.begin(), inits.end(),
+                                   [](const parser::onnx::tensor& t) {
+                                       return t.name.find("_running_") != std::string::npos;
+                                   }),
+                    inits.end());
+        DEBUG_EXPECT_TRUE(parser::onnx::to_file(m, path).ok());
+
+        auto dst = make_bn_ops();
+        DEBUG_EXPECT_TRUE(CheckpointIO::load_into(path, dst).ok());
+        DEBUG_EXPECT_TRUE(weights_equal(src, dst));
+        // running 统计保持默认（mean=0, var=1）
+        auto* dst_bn = dynamic_cast<operators::BatchNormOperator*>(dst[1].get());
+        DEBUG_EXPECT_TRUE(dst_bn != nullptr);
+        if (dst_bn) {
+            DEBUG_EXPECT_FLOAT_EQ(dst_bn->running_mean()[0], 0.0f, 1e-6f);
+            DEBUG_EXPECT_FLOAT_EQ(dst_bn->running_var()[0], 1.0f, 1e-6f);
+        }
+    }
+}
+
+// 只存在一个 running initializer → 文件损坏语义，返回 serialization_error
+DEBUG_TEST_F(checkpoint_fixture, onnx_bn_partial_running_fails) {
+    const std::string path = "tmp_ckpt_bn_partial.onnx";
+    auto src = make_bn_ops();
+    fill_distinct_weights(src);
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path).ok());
+
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        auto& m = parsed.value();
+        auto& inits = m.graph->initializer;
+        inits.erase(std::remove_if(inits.begin(), inits.end(),
+                                   [](const parser::onnx::tensor& t) {
+                                       return t.name == "op_1_running_var";
+                                   }),
+                    inits.end());
+        DEBUG_EXPECT_TRUE(parser::onnx::to_file(m, path).ok());
+
+        auto dst = make_bn_ops();
+        auto loaded = CheckpointIO::load_into(path, dst);
+        DEBUG_EXPECT_TRUE(!loaded.ok());
+        DEBUG_EXPECT_TRUE(loaded.error() == mylib::error_code::serialization_error);
+    }
 }
 
 // ── R2：检查点携带训练元数据 {epoch, avg_loss} ──

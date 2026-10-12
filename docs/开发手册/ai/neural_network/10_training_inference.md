@@ -67,7 +67,7 @@
 |------|------|
 | JSON | `save_json`，nlohmann::json 文本 |
 | YAML | `save_yaml`，自研对称格式（parser/yaml 仅有解析无写入，故自研文本写出/读回） |
-| ONNX | `save_onnx`，轻量自包含协议（`MYONNX` 魔数 + 版本 + json 结构 + 扁平权重），本轮未经完整标准 ONNX 图结构 |
+| ONNX | `save_onnx`，**标准 ONNX protobuf**（复用 `parser/onnx`：ir_version=7、完整节点图 NodeProto + 权重 initializer、opset/metadata_props；BN 的 running_mean/var 也持久化为 `op_{i}_running_mean/_var` initializer——不挂节点 input）。旧 MYONNX 魔数协议已废弃：`load_into` 遇 `MYONNX` 开头直接报「已废弃，请重新导出」。支持自定义算子域 `mylib` |
 
 - `save(ops, path)` 按扩展名路由；`load_into(path, ops)` 按扩展名/魔数路由，回填各算子 weight 参数（算子须已按相同结构与顺序 setup 过）。
 
