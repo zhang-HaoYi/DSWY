@@ -178,83 +178,12 @@ cv::Mat convert_back_from_rgba(const cv::Mat& output, int original_channels) {
 // half 溢出边界（65504）；±0.5 亚像素修正的量化步长约 0.0005px（2^-11），
 // 位移误差 < 0.01px，质量可接受；着色器内累加（SAD/中值/一致性 err）仍为
 // FP32，仅存储量化。
-
-// float → IEEE 754 binary16（uint16 位型，RNE 舍入，含 denormal/inf/nan）
-inline uint16_t float_to_half_bits(float value) {
-    uint32_t x;
-    std::memcpy(&x, &value, sizeof(x));
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    const uint32_t exp32 = (x >> 23) & 0xFFu;
-    const uint32_t man32 = x & 0x7FFFFFu;
-    uint32_t h;
-    if (exp32 == 0xFFu) {
-        // inf → 0x7C00；nan → quiet nan 0x7E00（光流值域不会触达，防御性保留）
-        h = 0x7C00u | ((man32 != 0u) ? 0x0200u : 0u);
-    } else {
-        const int32_t e = static_cast<int32_t>(exp32) - 127 + 15;
-        if (e >= 31) {
-            h = 0x7C00u; // 溢出 → inf
-        } else if (e > 0) {
-            // 规格数：RNE（舍入位 + 偶数规则），进位溢出到指数截断后为 inf，可接受
-            uint32_t man = man32 >> 13;
-            const uint32_t rest = man32 & 0x1FFFu;
-            if (rest > 0x1000u || (rest == 0x1000u && (man & 1u) != 0u)) ++man;
-            h = (static_cast<uint32_t>(e) << 10) | man;
-        } else if (e >= -10) {
-            // 半精度 denormal（R2 修复轮）：值 = full × 2^(E-23)（full = 隐含 1
-            // 补回的 24bit 尾数，E = e-15），目标 man10 = 值 / 2^-24
-            // = full >> (14 - e)，RNE 舍入；
-            // 本分支域 e ∈ [-10, 0] 保证 shift = 14-e ∈ [14, 24] < 32，无移位 UB；
-            // 下溢（e < -10，值 < 2^-25）在 else 分支返回 ±0；
-            // 进位边界：e=0（值域 [2^-15, 2^-14)）时商最大 1023，RNE 进位得
-            // 1024 = 0x0400——恰为最小规格化数位型（指数 1、尾数 0），自然连续
-            // 无需特判，不会溢回 0x0000（dm 以 uint32 参与进位后才截断位型）
-            const int32_t shift_signed = 14 - e;
-            if (shift_signed <= 0 || shift_signed >= 32) {
-                h = 0u; // 防御：本分支域不可达，保守返回 ±0
-            } else {
-                const uint32_t shift = static_cast<uint32_t>(shift_signed);
-                const uint32_t full = man32 | 0x800000u;
-                const uint32_t man = full >> shift;
-                const uint32_t rest = full & ((1u << shift) - 1u);
-                const uint32_t half = 1u << (shift - 1u);
-                uint32_t dm = man;
-                if (rest > half || (rest == half && (man & 1u) != 0u)) ++dm;
-                h = dm; // dm ≤ 1024：进位到 0x0400 即最小规格化数，位型正确
-            }
-        } else {
-            h = 0u; // 下溢 → ±0
-        }
-    }
-    return static_cast<uint16_t>(sign | h);
-}
-
-// IEEE 754 binary16（uint16 位型）→ float（含 denormal 规格化/inf/nan）
-inline float half_bits_to_float(uint16_t h) {
-    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-    const uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
-    const uint32_t man = static_cast<uint32_t>(h) & 0x03FFu;
-    uint32_t bits;
-    if (exp == 0u) {
-        if (man == 0u) {
-            bits = sign; // ±0
-        } else {
-            // denormal 规格化：左移至隐含 1（bit10）浮出，指数 = e + 114
-            int32_t e = -1;
-            uint32_t m = man;
-            while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
-            bits = sign | (static_cast<uint32_t>(e + 114) << 23) |
-                   ((m & 0x03FFu) << 13);
-        }
-    } else if (exp == 31u) {
-        bits = sign | 0x7F800000u | (man << 13); // inf/nan
-    } else {
-        bits = sign | ((exp - 15u + 127u) << 23) | (man << 13);
-    }
-    float out;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
-}
+//
+// 转换实现（float_to_half_bits / half_bits_to_float）已抽至共享单源
+// AI/neural_network/core/fp16.h（见文件顶部 include，AI 模块 fp16 混合精度
+// 与 CV 侧共用）——本处仅留命名空间别名供下方调用点使用，
+// **禁止回填第二份实现**（ρ² 单源同款，ciou_geometry.h 先例）。
+namespace core = ::AI::neural_network::core;
 
 // CV_32FC2 → CV_16FC2（上传前转半精度；连续内存逐分量转换，
 // 非连续 Mat 先 clone 连续化——逐分量裸指针遍历依赖行连续布局）
@@ -265,7 +194,7 @@ inline cv::Mat convert_flow_to_half(const cv::Mat& flow) {
     const float* src_ptr = src.ptr<float>();
     uint16_t* dst = reinterpret_cast<uint16_t*>(half_flow.data);
     for (int i = 0; i < total; ++i) {
-        dst[i] = float_to_half_bits(src_ptr[i]);
+        dst[i] = core::float_to_half_bits(src_ptr[i]);
     }
     return half_flow;
 }
@@ -279,7 +208,7 @@ inline cv::Mat convert_flow_to_float(const cv::Mat& half_flow) {
     const uint16_t* src_ptr = reinterpret_cast<const uint16_t*>(src.data);
     float* dst = flow.ptr<float>();
     for (int i = 0; i < total; ++i) {
-        dst[i] = half_bits_to_float(src_ptr[i]);
+        dst[i] = core::half_bits_to_float(src_ptr[i]);
     }
     return flow;
 }

@@ -200,13 +200,17 @@ void CPUDispatch::init() {
 
     initialized_ = true;
 
-    // 打印检测结果
-    print(MES::_inf, "<CPUDispatch> 初始化完成: CPU={}, 核心={}, 线程={}",
-          cpu_brand_, physical_cores_, hw_threads_);
-    print(MES::_inf, "<CPUDispatch> 指令集: SSE2={}, SSE4.2={}, AVX={}, FMA={}, AVX2={}, AVX-512={}",
+    // 打印检测结果（格式对齐 <OpenGL_Context> 的多行输出风格）
+    print(MES::_inf, "<CPUDispatch> CPU信息:");
+    print(MES::_inf, "  - CPU: {}", cpu_brand_);
+    print(MES::_inf, "  - 核心: {}", physical_cores_);
+    print(MES::_inf, "  - 线程: {}", hw_threads_);
+    print(MES::_inf, "<CPUDispatch> 指令集:");
+    print(MES::_inf, "  - SSE2={}, SSE4.2={}, AVX={}, FMA={}, AVX2={}, AVX-512={}",
           has_sse2_, has_sse42_, has_avx_, has_fma_, has_avx2_, has_avx512_);
     print(MES::_inf, "<CPUDispatch> 最佳 GEMM 实现: {}, 对齐: {} 字节",
           gemm_impl_to_string(best_impl_), core::current_alignment());
+    print(MES::_inf, "<CPUDispatch> CPUDispatch初始化成功");
 }
 
 // ==============================================================================

@@ -58,6 +58,11 @@ struct TrainConfig {
     int warmup_epochs = 3;              ///< Warmup 轮数
     float warmup_lr = 0.001f;           ///< Warmup 起始学习率
     float final_lr = 0.0001f;           ///< 余弦退火最终学习率
+    // ── 混合精度（fp16/fp32）──
+    bool  autocast = false;                 ///< fp16 混合精度训练：主权重 fp32、前向/反向 fp16。
+                                            ///  false（缺省）= 与现状位级一致（C1）
+    float loss_scale_init = 0.0f;           ///< 动态 loss scale 初值（0=默认 65536；仅 autocast=1 生效）
+    int   loss_scale_growth_interval = 0;   ///< 连续健康 N 步后 scale×2（0=默认 2000；P1 阶段消费）
     // ── 分配器相关字段：可选显式覆盖（默认不注入；网络 JSON loss.params 为配置权威）──
     // 注入优先级：cfg.assigner_params（程序最高）> 下列可选字段（显式覆盖，仅覆盖本次）
     // > 网络 JSON loss.params（配置权威）> 模块内建默认。

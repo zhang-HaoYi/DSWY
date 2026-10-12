@@ -86,6 +86,7 @@ struct TrainAppConfig {
     int log_every = 1;  // 默认每轮输出日志
     int val_interval = 10;  // 默认每10轮验证一次
     bool test_on_finish = false;
+    bool autocast = false;  // fp16 混合精度训练（仅 GPU 路径生效；P0 基础设施阶段默认关闭）
 
     // 可视化配置
     bool vis_enabled = true;   // 默认开启可视化
@@ -217,6 +218,7 @@ static TrainConfig build_train_config(const TrainAppConfig& app_cfg) {
     cfg.log_every = app_cfg.log_every;
     cfg.val_interval = app_cfg.val_interval;
     cfg.test_on_finish = app_cfg.test_on_finish;
+    cfg.autocast = app_cfg.autocast;   // 混合精度透传（缺省 false = 现状位级一致）
     cfg.model_name = app_cfg.model_name;
     cfg.visualize = app_cfg.vis_enabled;
     cfg.visualize_every = app_cfg.vis_enabled ? 1 : 0;
@@ -250,6 +252,7 @@ static std::string build_config_summary(const TrainAppConfig& app_cfg) {
     oss << "训练轮数:   " << app_cfg.epochs << "\n";
     oss << "批大小:     " << app_cfg.batch_size << "\n";
     oss << "计算设备:   " << device_to_string(app_cfg.gpu_backend) << "\n";
+    oss << "混合精度:   " << (app_cfg.autocast ? "开启 (fp16 autocast)" : "关闭") << "\n";
     oss << "学习率:     " << app_cfg.learning_rate << " → " << app_cfg.final_lr << "\n";
     oss << "优化器:     " << app_cfg.optimizer << "\n";
     oss << "LR调度:     " << app_cfg.lr_scheduler_type << "\n";

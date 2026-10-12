@@ -34,6 +34,10 @@ namespace rhi { class buffer_pool; }
 
 namespace AI::neural_network::compute {
 
+// precision_scope 前置声明（RAII 精度状态，类定义在 compute_context 之后；
+// friend 使其可置位/复位私有成员 fp16_storage_）
+class precision_scope;
+
 // 计算上下文（单例）
 class compute_context {
 public:
@@ -121,6 +125,13 @@ public:
     std::shared_ptr<rhi::device> device() const { return device_; }
     rhi::compute_shader_dispatcher* dispatcher() const { return dispatcher_.get(); }
 
+    // ── 混合精度状态（P0 管道；方案 §2.2）──
+    // fp16 存储激活标志：缺省 false = OFF 轨（autocast=0）与现状位级一致（C1）。
+    // 仅 DAGTrainer::run 生活期内经 compute::precision_scope 置位，析构复位 false；
+    // 推理（InferenceEngine）不构造 scope ⇒ 单例恒 false，推理零影响。
+    // P0 阶段仅提供状态与查询接口，allocate/upload/download 的 fp16 消费在 P2 接入。
+    bool fp16_storage() const { return fp16_storage_; }
+
     // 最近一次错误信息
     const std::string& last_error() const { return last_error_; }
 
@@ -172,40 +183,58 @@ public:
     std::shared_ptr<rhi::buffer> create_gpu_buffer(size_t size_bytes);
 
     // 为主要单元分配 GPU 张量缓冲 + 布局标记
+    // dtype 缺省显式 fp32（P0 铁律：OFF 轨所有调用走缺省分支零变化；
+    // ON 轨 fp16 由 P2 起在调用点显式下传——届时再评估是否改为跟随精度状态）
     // @return 成功 true；失败（未初始化/显存不足）false，buf 保持空
     bool allocate_gpu_tensor(gpu::GpuTensor& gt, size_t element_count,
-                             LayoutKind layout = LayoutKind::image) {
+                             LayoutKind layout = LayoutKind::image,
+                             gpu::GpuDType dtype = gpu::GpuDType::fp32) {
         if (!available()) return false;
         if (element_count == 0) return false;
-        if (exceeds_budget(element_count * sizeof(float))) return false;
-        auto buf = create_gpu_buffer(element_count * sizeof(float));
+        // 分配字节随 dtype（fp32=4B/元素，fp16=packed 2B/元素）；
+        // 缺省 fp32 时 total_bytes = element_count * sizeof(float)，与旧公式逐位相同
+        const size_t elem_bytes =
+            (dtype == gpu::GpuDType::fp16) ? sizeof(uint16_t) : sizeof(float);
+        const size_t total_bytes = element_count * elem_bytes;
+        if (exceeds_budget(total_bytes)) return false;
+        auto buf = create_gpu_buffer(total_bytes);
         if (!buf) {
             last_error_ = "GPU 缓冲分配失败（显存不足）";
             // 大图切分保护诊断：失败时输出当前显存水位
             vram_info vi;
             if (query_vram(vi)) {
                 print(MES::_war, "<NN_Compute> GPU 缓冲分配失败: 请求 ",
-                      element_count * sizeof(float) / (1024 * 1024), "MB, 显存 ",
+                      total_bytes / (1024 * 1024), "MB, 显存 ",
                       vi.used_bytes / (1024 * 1024), "/", vi.total_bytes / (1024 * 1024), "MB");
             }
             return false;
         }
         // 大缓冲分配记录（≥64MB，_log 级别：写盘、默认过滤）
-        if (element_count * sizeof(float) >= 64 * 1024 * 1024) {
+        if (total_bytes >= 64 * 1024 * 1024) {
             vram_info vi;
             if (query_vram(vi)) {
                 print(MES::_log, "<NN_Compute> 大缓冲分配 ",
-                      element_count * sizeof(float) / (1024 * 1024), "MB, 显存 ",
+                      total_bytes / (1024 * 1024), "MB, 显存 ",
                       vi.used_bytes / (1024 * 1024), "/", vi.total_bytes / (1024 * 1024), "MB");
             }
         }
-        gt.set_buffer(std::move(buf), element_count, layout);
+        gt.set_buffer(std::move(buf), element_count, layout, dtype);
         return true;
     }
 
     // 上传 host_data → GPU buffer（GPU 缓冲必须在 host 可写/暂存）
-    bool upload_to_gpu(gpu::GpuTensor& gt) {
+    // dtype 缺省显式 fp32（P0：OFF 轨缺省分支 = 旧代码路径逐位不变）
+    bool upload_to_gpu(gpu::GpuTensor& gt,
+                       gpu::GpuDType dtype = gpu::GpuDType::fp32) {
         if (!device_ || !gt.buffer_ptr() || !gt.has_host()) return false;
+        if (dtype == gpu::GpuDType::fp16) {
+            // TODO P2：host fp32 → 临时 packed 缓冲（core/fp16.h pack_half2x16）
+            // 转换后上传（方案 §3.3 转换收口①）；note_bytes_up 随 size_bytes 减半。
+            // P0 骨架：转换路径未落地，明确拒绝（不静默错值）；
+            // 缺省 fp32 分支在本 if 之下，与旧代码逐位一致。
+            last_error_ = "upload_to_gpu: fp16 packed 转换路径未实现（TODO P2）";
+            return false;
+        }
         // T-P1A：Compute 段（is_batching）内的任何上传都是违规 IO，记 batch_io("upload")。
         // 与 ensure_params_on_gpu 的 weight_upload 分开计数（权重上传会同时被两处看到，
         // 但 Prologue 批外上传不记 batch_io —— 门禁只看批内）。
@@ -270,8 +299,18 @@ public:
     };
 
     // 读回 GPU buffer → host_data（下载后恢复 CPU 镜像）
-    bool download_from_gpu(gpu::GpuTensor& gt) {
+    // dtype 缺省显式 fp32（P0：OFF 轨缺省分支 = 旧代码路径逐位不变）
+    bool download_from_gpu(gpu::GpuTensor& gt,
+                           gpu::GpuDType dtype = gpu::GpuDType::fp32) {
         if (!device_ || !gt.buffer_ptr()) return false;
+        if (dtype == gpu::GpuDType::fp16) {
+            // TODO P2：读 packed → unpack_half2x16 展开 fp32 进 host
+            // （方案 §3.3 转换收口②——loss 永远拿到 fp32）。
+            // P0 骨架：转换路径未落地，明确拒绝（不静默错值）；
+            // 缺省 fp32 分支在本 if 之下，与旧代码逐位一致。
+            last_error_ = "download_from_gpu: fp16 packed 转换路径未实现（TODO P2）";
+            return false;
+        }
         // 批内读回：若处于批次录制（batch 尚未提交），先 flush_batch_if_active()
         // 提交并执行已录制命令，确保目标 buffer 已被写入再下载（修复批内下载陈旧数据）。
         // 上传(upload_to_gpu)走暂存缓冲直接写盘无需 flush，故仅下载处处理。
@@ -399,6 +438,9 @@ private:
     compute_context(const compute_context&) = delete;
     compute_context& operator=(const compute_context&) = delete;
 
+    // RAII 精度状态可置位/复位私有成员 fp16_storage_
+    friend class precision_scope;
+
     // 选择最优后端：Win 优先 DX12 → GL，其次按已注册顺序兜底
     rhi::backend_type select_best_backend() {
         std::vector<rhi::backend_type> priority;
@@ -429,6 +471,36 @@ private:
     void* vram_mon_ = nullptr;  // 显存监控器（gl_vram_monitor*，GPU 专属 TU 内管理）
     size_t memory_limit_ = 0;   // 0=不限制
     bool cpu_gpu_debug_ = false;
+    // 混合精度：fp16 存储激活标志（P0 管道；缺省 false = OFF 轨现状位级一致）。
+    // 仅 precision_scope 生活期内可为 true（DAGTrainer::run 包裹），析构复位 false；
+    // 推理不构造 scope ⇒ 恒 false。P0 仅状态+查询，allocate/upload/download 消费在 P2。
+    bool fp16_storage_ = false;
+};
+
+// ── 精度 scope（RAII，方案 §2.2/§3.3 #6）──
+// 构造按 activate 置位单例 fp16_storage_（false 时不置位，不干扰既有状态），
+// 析构复位 false。拷贝/赋值删除（RAII 独占生命周期）。
+// 用法（dag_trainer.cpp run 入口）：
+//   const bool autocast_gpu = cfg.autocast && cfg.device != compute_device::CPU;
+//   if (cfg.autocast && cfg.device == compute_device::CPU)
+//       print(MES::_war, "autocast 仅 GPU 路径生效，本设备 no-op");
+//   compute::precision_scope precision_scope(autocast_gpu);
+// autocast=0 ⇒ activate=false ⇒ 全程 fp16_storage_ 恒 false ⇒ 与现状位级一致（C1）。
+class precision_scope {
+public:
+    explicit precision_scope(bool activate)
+        : ctx_(compute_context::instance()) {
+        if (activate) ctx_.fp16_storage_ = true;
+    }
+    ~precision_scope() { ctx_.fp16_storage_ = false; }
+    precision_scope(const precision_scope&) = delete;
+    precision_scope& operator=(const precision_scope&) = delete;
+
+    // 本 scope 活跃期间精度状态是否为 fp16 存储
+    bool active() const { return ctx_.fp16_storage(); }
+
+private:
+    compute_context& ctx_;
 };
 
 } // namespace AI::neural_network::compute

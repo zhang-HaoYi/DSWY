@@ -10,6 +10,12 @@
 // （float_to_half_bits / half_bits_to_float，含 denormal/inf/NaN 处理与
 // R2 修复轮历史——denormal 分支移位数修正），搬运过程零重写。
 //
+// P0 修复轮（2026-10-11，由本仓新层①门禁 test_fp16_convert 查获）：
+// 正常分支（e>0）尾数进位 man 1023→1024 时原用 `|` 拼接，e 为奇数会丢失
+// 跨入指数位的进位（结果小一半）——改 `+`（详见函数内注释）。除该
+// 此前错误的进位边界外，其余全部输入位级行为不变；CV 光流链经单源
+// 自动获得同一修复（仅影响「2^k 正下方、RNE 应进位到 2^k」的既有错值场景）。
+//
 // 精度说明（沿用 CV 侧原注释）：半精度尾数 10 bit；RNE（round-to-nearest-even）
 // 舍入。光流值域 ±128px 远离 half 溢出边界（65504）；±0.5 亚像素修正的量化
 // 步长约 0.0005px（2^-11），位移误差 < 0.01px，质量可接受。
@@ -48,10 +54,16 @@ inline uint16_t float_to_half_bits(float value) {
             h = 0x7C00u; // 溢出 → inf
         } else if (e > 0) {
             // 规格数：RNE（舍入位 + 偶数规则），进位溢出到指数截断后为 inf，可接受
+            // 【P0 修复·既有潜伏缺陷】原实现尾数进位用 `|`：man 由 1023 进位到
+            // 1024（=2^10，跨入指数位）且 e 为奇数（bit10 已置位）时，进位被 OR
+            // 吞掉 ⇒ 结果比正确值小一半（如 (2-2^-23) 应进位到 2.0 却得 1.0）。
+            // 改 `+`：man<1024 时与 `|` 逐位等价（位域不相交），man==1024 时正确
+            // 进位；e=30 进位到 inf（0x7C00）语义不变。由 test_fp16_convert 层①
+            // 门禁（denormal/RNE/round-trip 三组）查获并钉死。
             uint32_t man = man32 >> 13;
             const uint32_t rest = man32 & 0x1FFFu;
             if (rest > 0x1000u || (rest == 0x1000u && (man & 1u) != 0u)) ++man;
-            h = (static_cast<uint32_t>(e) << 10) | man;
+            h = (static_cast<uint32_t>(e) << 10) + man;
         } else if (e >= -10) {
             // 半精度 denormal（R2 修复轮）：值 = full × 2^(E-23)（full = 隐含 1
             // 补回的 24bit 尾数，E = e-15），目标 man10 = 值 / 2^-24

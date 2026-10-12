@@ -37,6 +37,9 @@
 #include "AI/neural_network/operators/elementwise_add_operator.h"
 // Task 7（S7）静默回退可见化 + 新块命中计数（Step 1b 运行时门禁）
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
+// 混合精度精度状态管道（compute::precision_scope / compute_context 单例；
+// 此前经 gpu_operator.h 传递可见，run 入口直接使用故显式 include）
+#include "AI/neural_network/compute/compute_context.h"
 #include "message/print.hpp"
 #include "AI/neural_network/data/batch_visualizer.h"
 #include "AI/neural_network/registry/dataset_registry.h"
@@ -257,6 +260,15 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         result.message = "DAGTrainer::run: DAG 无算子";
         return mylib::result<TrainResult>::success(std::move(result));
     }
+
+    // ── 混合精度精度 scope（P0）：autocast 仅 GPU 路径激活；CPU 设备打告警后 no-op ──
+    // scope 生命周期覆盖整个 run（析构复位 fp16_storage_）；autocast=0（缺省）
+    // ⇒ activate=false ⇒ 全程 fp16_storage_ 恒 false ⇒ 与现状位级一致（C1 铁律）。
+    const bool autocast_gpu = cfg.autocast && cfg.device != compute::compute_device::CPU;
+    if (cfg.autocast && cfg.device == compute::compute_device::CPU) {
+        print(MES::_war, "DAGTrainer::run: autocast 仅 GPU 路径生效，本设备 no-op");
+    }
+    compute::precision_scope precision_scope(autocast_gpu);
 
     auto& operators = dag_state_->dag->operators;
 

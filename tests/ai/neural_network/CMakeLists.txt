@@ -1529,3 +1529,26 @@ if(WIN32)
     )
 endif()
 add_test(NAME test_cqglw_taa_size_select_probe COMMAND test_cqglw_taa_size_select_probe)
+
+# ------------------------------------------------------------------------------
+# fp16/fp32 转换工具 + 精度状态管道单测（P0 基础设施，纯 CPU 快测）：
+# round-trip 位级/半 ulp 界 / denormal 边界 / RNE 进位 / inf·NaN /
+# packed 奇偶索引与奇数长度 / size_bytes dtype 分支（fp32=旧公式等价）/
+# precision_scope RAII；转换实现 = core/fp16.h 共享单源（AI/CV 禁双份）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_fp16_convert
+    SOURCES test_fp16_convert.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_cqglw_taa_targeted）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_fp16_convert PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_fp16_convert PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_fp16_convert COMMAND test_fp16_convert)
