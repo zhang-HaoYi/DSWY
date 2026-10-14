@@ -2,7 +2,12 @@
 // 提供 DetectHeadOperator 类声明，继承 CompositeOperator + GpuOperator 接口
 //
 // 设计说明：
-// - 管理 3 个分类头（cls_heads）和 3 个回归头（reg_heads），均为 1x1 Conv2d
+// - 管理 3 个分类头（cls_heads）和 3 个回归头（reg_heads），分支结构由 branch_depth 配置：
+//     ├─ branch_depth = 1（默认，位级保旧）：每尺度每分支单层 1x1 Conv2d
+//     └─ branch_depth = 3（官方 YOLOv8 detect 头 model.22 结构）：每尺度每分支
+//        Conv3x3-BN-SiLU → Conv3x3-BN-SiLU → Conv1x1（末层无激活）
+//   depth=3 时分支中间通道由 reg_branch_channels / cls_branch_channels 配置（逐尺度），
+//   缺省公式：reg = max(16, in_ch/4, reg_max)；cls = max(in_ch, min(num_classes, 100))
 // - 训练模式 forward_multi 返回原始 logits（cls + reg 拼接）
 // - 推理模式提供 dfl_decode 和 nms 静态方法（不在 forward 中调用）
 // - 通过 add_sub_operator 注册所有子算子，参数递归收集由基类处理
@@ -72,7 +77,8 @@ public:
     mylib::result<gpu::ComputeOutput> forward_multi_device(
         const std::vector<gpu::ComputeInput>& inputs) override;
 
-    // T-P1A Prologue：递归预热带参子算子（6 个 1x1 Conv 的权重驻留）
+    // T-P1A Prologue：递归预热带参子算子（depth=1 为 6 个 1x1 Conv 权重驻留；
+    // depth=3 经分支容器下沉到各带参层——CBS 的 conv 与末层 Conv）
     void warm_prologue_params(LayoutKind layout) override;
 
     // T-P1B Epilogue：递归 flush 子算子 pending 参数梯度
@@ -125,8 +131,15 @@ private:
     std::vector<std::vector<size_t>> cached_input_shapes_;
 
     // 子算子指针（同时注册到 CompositeOperator 基类）
-    std::vector<std::shared_ptr<Conv2dOperator>> cls_heads_;
-    std::vector<std::shared_ptr<Conv2dOperator>> reg_heads_;
+    // 类型放宽为 OperatorBase：depth=1 装 Conv2dOperator（与旧语义一致）；
+    // depth=3 装 ConvBnSiLUOperator（3x3 中间层）或 Conv2dOperator（末层 1x1）
+    std::vector<std::shared_ptr<OperatorBase>> cls_heads_;
+    std::vector<std::shared_ptr<OperatorBase>> reg_heads_;
+
+    // ── 分支深度配置（配置驱动变点，见文件头设计说明）──
+    int branch_depth_ = 1;                          // 分支深度：1=单层 1x1（保旧）；3=官方三层结构
+    std::vector<int> reg_branch_channels_;          // 回归分支中间通道数（逐尺度，depth=3 生效）
+    std::vector<int> cls_branch_channels_;          // 分类分支中间通道数（逐尺度，depth=3 生效）
 
     // GPU 前向是否成功（sync 阶段 1 判据：本轮走了 GPU 头前向才需补缓存）
     bool gpu_forward_valid_ = false;

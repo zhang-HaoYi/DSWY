@@ -2,7 +2,9 @@
 // 实现 SPPFOperator 的 setup、forward 和注册
 //
 // 实现要点：
-// - setup: 从 params 读取 in_channels, out_channels, kernel_size，构建子算子链
+// - setup: 从 params 读取 in_channels, out_channels, mid_channels, kernel_size，构建子算子链
+//   - cv1: Conv2d(in→mid, 1×1) + BN + SiLU；cv2: Conv2d(mid×4→out, 1×1) + BN + SiLU
+//   - mid_channels 缺省 = out_channels（保持旧行为，位级兼容）
 // - forward: override CompositeOperator 的默认 forward，处理分支逻辑和 batch 维度
 //   - 统一 4D [N,C,H,W] 整批处理（Conv2d/BN/SiLU/MaxPool 原生支持 4D）
 //   - cv1 → x0; mp1(x0)→x1; mp2(x1)→x2; mp3(x2)→x3
@@ -107,6 +109,9 @@ void sanitize_grad(Tensor& g) {
 mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
     in_channels_ = static_cast<int>(get_int_param(config, "in_channels", 0));
     out_channels_ = static_cast<int>(get_int_param(config, "out_channels", 0));
+    // mid_channels 缺省 = out_channels（保持旧行为，位级兼容）
+    mid_channels_ = static_cast<int>(get_int_param(config, "mid_channels",
+                                                   static_cast<size_t>(out_channels_)));
     kernel_size_ = static_cast<int>(get_int_param(config, "kernel_size", 5));
 
     if (in_channels_ <= 0 || out_channels_ <= 0) {
@@ -114,16 +119,21 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
             mylib::error_code::invalid_argument,
             "SPPFOperator::setup: in_channels 和 out_channels 必须为正数");
     }
+    if (mid_channels_ <= 0) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "SPPFOperator::setup: mid_channels 必须为正数");
+    }
     if (kernel_size_ <= 0) {
         return mylib::result<void>::failure(
             mylib::error_code::invalid_argument,
             "SPPFOperator::setup: kernel_size 必须为正数");
     }
 
-    // ── cv1: Conv2d(in_channels → out_channels, 1×1) + BN + SiLU ──
+    // ── cv1: Conv2d(in_channels → mid_channels, 1×1) + BN + SiLU ──
     OperatorConfig conv1_cfg;
     conv1_cfg.params["in_channels"] = in_channels_;
-    conv1_cfg.params["out_channels"] = out_channels_;
+    conv1_cfg.params["out_channels"] = mid_channels_;
     conv1_cfg.params["kernel_size"] = 1;
     conv1_cfg.params["stride"] = 1;
     conv1_cfg.params["padding"] = 0;
@@ -136,7 +146,7 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
     add_sub_operator(r.value());
 
     OperatorConfig bn1_cfg;
-    bn1_cfg.params["out_channels"] = out_channels_;
+    bn1_cfg.params["out_channels"] = mid_channels_;
     r = create_sub("batch_norm", bn1_cfg);
     if (!r.ok()) {
         return mylib::result<void>::failure(
@@ -167,9 +177,9 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
     add_sub_operator(mp);
     mp3_ = mp;
 
-    // ── cv2: Conv2d(out_channels×4 → out_channels, 1×1) + BN + SiLU ──
+    // ── cv2: Conv2d(mid_channels×4 → out_channels, 1×1) + BN + SiLU ──
     OperatorConfig conv2_cfg;
-    conv2_cfg.params["in_channels"] = out_channels_ * 4;
+    conv2_cfg.params["in_channels"] = mid_channels_ * 4;
     conv2_cfg.params["out_channels"] = out_channels_;
     conv2_cfg.params["kernel_size"] = 1;
     conv2_cfg.params["stride"] = 1;
@@ -240,7 +250,7 @@ mylib::result<Tensor> SPPFOperator::forward(const Tensor& input) {
             "SPPFOperator::forward: 输入须为 4D [N, C, H, W]");
     }
 
-    // ── cv1: Conv2d → BN → SiLU（整批 4D） → x0 [N, oc, H, W] ──
+    // ── cv1: Conv2d → BN → SiLU（整批 4D） → x0 [N, mid_channels, H, W] ──
     auto r = cv1_conv_->forward(input);
     if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
         "SPPFOperator::forward: cv1 conv 失败: " + r.error_string());
@@ -276,7 +286,7 @@ mylib::result<Tensor> SPPFOperator::forward(const Tensor& input) {
     Tensor x3 = std::move(r.value());
     cached_x3_ = x3;
 
-    // ── cat([x0, x1, x2, x3]) 沿通道维 → [N, 4*oc, H, W] ──
+    // ── cat([x0, x1, x2, x3]) 沿通道维 → [N, 4*mid_channels, H, W] ──
     Tensor cat = cat_4d_channels({x0, x1, x2, x3});
 
     // ── cv2: Conv2d → BN → SiLU（整批 4D）→ [N, oc, H, W] ──
@@ -304,9 +314,10 @@ mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
             "SPPFOperator::backward: 未执行前向或缓存失效");
     }
 
-    const size_t oc = static_cast<size_t>(out_channels_);
+    // 拆分段宽用 mid_channels（grad_output 通道仍为 out_channels，入口不加新校验）
+    const size_t mid = static_cast<size_t>(mid_channels_);
 
-    // 1. cv2 逆序 backward: grad_output 4D → grad_cat [N, 4*oc, H, W]
+    // 1. cv2 逆序 backward: grad_output 4D → grad_cat [N, 4*mid, H, W]
     Tensor g = grad_output;
     // cv2 = conv → bn → silu
     auto r = cv2_silu_->backward(g);
@@ -318,13 +329,13 @@ mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
     r = cv2_conv_->backward(g);
     if (!r.ok()) return mylib::result<Tensor>::failure(r.error(), "SPPF backward: cv2 conv");
     g = std::move(r.value());
-    // g = grad_cat [N, 4*oc, H, W]
+    // g = grad_cat [N, 4*mid, H, W]
 
-    // 2. 拆分 grad_cat 为 4 路（沿通道维）: grad_x0, grad_x1, grad_x2, grad_x3
-    Tensor grad_x0 = slice_4d_channels(g, 0, oc);
-    Tensor grad_x1 = slice_4d_channels(g, oc, oc);
-    Tensor grad_x2 = slice_4d_channels(g, 2 * oc, oc);
-    Tensor grad_x3 = slice_4d_channels(g, 3 * oc, oc);
+    // 2. 拆分 grad_cat 为 4 路（沿通道维，每路 mid 通道）: grad_x0, grad_x1, grad_x2, grad_x3
+    Tensor grad_x0 = slice_4d_channels(g, 0, mid);
+    Tensor grad_x1 = slice_4d_channels(g, mid, mid);
+    Tensor grad_x2 = slice_4d_channels(g, 2 * mid, mid);
+    Tensor grad_x3 = slice_4d_channels(g, 3 * mid, mid);
 
     // 3. mp3 backward: grad_x3 → grad_x2 增量
     r = mp3_->backward(grad_x3);
@@ -538,6 +549,7 @@ mylib::result<gpu::GpuTensor> SPPFOperator::backward_gpu_tensor(
     const size_t W = grad_output.shape()[3];
     const size_t HW = H * W;
     const size_t oc = static_cast<size_t>(out_channels_);
+    const size_t mid = static_cast<size_t>(mid_channels_);
     if (grad_output.shape()[1] != oc) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::invalid_argument,
@@ -548,7 +560,7 @@ mylib::result<gpu::GpuTensor> SPPFOperator::backward_gpu_tensor(
             mylib::error_code::invalid_argument, "SPPF GPU 反向: 输入尺寸为 0");
     }
 
-    // 1. cv2 逆序 backward → grad_cat [B, 4*oc, H, W]
+    // 1. cv2 逆序 backward → grad_cat [B, 4*mid, H, W]
     // 前向 cv2 = conv → bn → silu ⇒ 反向必须 silu → bn → conv（与 CPU `backward()` 同序）。
     // 旧码数组写 {silu,bn,conv} 却 k=2..0 倒走 ⇒ 实际 conv→bn→silu 误序，BN 收到 4*oc
     // 通道梯度触发「梯度形状与算子输出形状不匹配」。
@@ -567,18 +579,20 @@ mylib::result<gpu::GpuTensor> SPPFOperator::backward_gpu_tensor(
             g = r.value().share_buffer();
         }
     }
-    g.set_shape({B, 4 * oc, H, W});
+    g.set_shape({B, 4 * mid, H, W});
 
-    // 2. 拆分 grad_cat 为 4 份 [B, oc, H, W]
+    // 2. 拆分 grad_cat 为 4 份 [B, mid, H, W]
     std::vector<gpu::GpuTensor> grad_x(4);
     for (size_t i = 0; i < 4; ++i) {
-        if (!ctx.allocate_gpu_tensor(grad_x[i], B * oc * HW, LayoutKind::image)) {
+        // P2：grad_x 存储随 c2f/sppf 入口梯度 g（与 copy_into_gpu 的 src/dst 守卫同轴）
+        if (!ctx.allocate_gpu_tensor(grad_x[i], B * mid * HW, LayoutKind::image,
+                                     g.dtype())) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, ctx.last_error());
         }
-        grad_x[i].set_shape({B, oc, H, W});
-        auto w = slice_op_->copy_into_gpu(g, grad_x[i], /*src_off=*/i * oc, /*dst_off=*/0,
-                                          /*count=*/oc, /*batch=*/B, /*hw=*/HW);
+        grad_x[i].set_shape({B, mid, H, W});
+        auto w = slice_op_->copy_into_gpu(g, grad_x[i], /*src_off=*/i * mid, /*dst_off=*/0,
+                                          /*count=*/mid, /*batch=*/B, /*hw=*/HW);
         if (!w.ok()) return mylib::result<gpu::GpuTensor>::failure(w.error(),
             "SPPF GPU 反向: grad 拆分第 " + std::to_string(i) + " 段失败: " + w.message());
     }
@@ -608,7 +622,7 @@ mylib::result<gpu::GpuTensor> SPPFOperator::backward_gpu_tensor(
         if (!add_r.value().has_gpu()) return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::invalid_argument, "SPPF GPU 反向: 梯度累加返回 CPU 结果");
         grad_x[target] = add_r.value().gpu.share_buffer();
-        grad_x[target].set_shape({B, oc, H, W});
+        grad_x[target].set_shape({B, mid, H, W});
     }
 
     // 4. cv1 逆序 backward → grad_input [B, in_channels, H, W]

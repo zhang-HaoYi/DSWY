@@ -2,9 +2,10 @@
 // 提供 SPPFOperator 类声明，继承 CompositeOperator
 //
 // SPPF（Spatial Pyramid Pooling - Fast）结构：
-//   cv1: Conv2d(in→out, 1×1) + BN + SiLU
+//   cv1: Conv2d(in→mid, 1×1) + BN + SiLU
 //   mp1/mp2/mp3: MaxPool2d(kernel_size, stride=1, padding=kernel_size/2)
-//   cv2: Conv2d(out×4→out, 1×1) + BN + SiLU
+//   cv2: Conv2d(mid×4→out, 1×1) + BN + SiLU
+//   （mid = 中间通道数，缺省 = out_channels，保持旧行为位级兼容）
 //
 // Forward 逻辑：
 //   x0 = cv1(input)
@@ -33,7 +34,7 @@ public:
     SPPFOperator() = default;
     ~SPPFOperator() override = default;
 
-    // 从算子配置读取 in_channels, out_channels, kernel_size 并构建子算子链
+    // 从算子配置读取 in_channels, out_channels, mid_channels, kernel_size 并构建子算子链
     mylib::result<void> setup(const OperatorConfig& config);
 
     // 前向传播（override：处理分支逻辑和 batch 维度）
@@ -81,6 +82,8 @@ public:
 private:
     int in_channels_ = 0;
     int out_channels_ = 0;
+    // 中间通道数：cv1 输出通道 = cv2 输入通道（×4）的基数；缺省 = out_channels 保旧（位级兼容）
+    int mid_channels_ = 0;
     int kernel_size_ = 5;
 
     // 子算子指针（供 forward 直接访问）
@@ -95,7 +98,7 @@ private:
     std::shared_ptr<OperatorBase> cv2_silu_;
 
     // backward 判定缓存（前向各层输出，4D [N,·,H,W]）
-    Tensor cached_x0_;  // cv1 输出 [N, out_channels, H, W]
+    Tensor cached_x0_;  // cv1 输出 [N, mid_channels, H, W]
     Tensor cached_x1_;  // mp1 输出
     Tensor cached_x2_;  // mp2 输出
     Tensor cached_x3_;  // mp3 输出

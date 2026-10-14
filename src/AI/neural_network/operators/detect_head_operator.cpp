@@ -2,8 +2,13 @@
 // 实现 DetectHeadOperator 的 setup、forward_multi、dfl_decode、nms 和注册
 //
 // 实现要点：
-// - setup 从 OperatorConfig 读取 in_channels_list/num_classes/reg_max
-//   并为每个尺度创建 1x1 Conv2d 分类头和回归头
+// - setup 从 OperatorConfig 读取 in_channels_list/num_classes/reg_max/branch_depth
+//   并为每个尺度创建分类头和回归头：
+//     ├─ branch_depth=1（默认，位级保旧）：两个 1x1 Conv2d 头（与历史实现逐位一致）
+//     └─ branch_depth=3（官方 YOLOv8 detect 头）：每分支
+//        Conv3x3-BN-SiLU → Conv3x3-BN-SiLU → Conv1x1（末层无激活），
+//        中间通道由 reg_branch_channels / cls_branch_channels 逐尺度配置，
+//        缺省公式：reg = max(16, in_ch/4, reg_max)；cls = max(in_ch, min(num_classes, 100))
 // - forward_multi：训练模式，将每个尺度输入通过对应 cls/reg 头，
 //   拼接所有尺度的 flatten 输出为单个 Tensor
 // - forward_multi_device（N2 阶段 1）：全 GPU 输入时 6 个 1x1 头经
@@ -14,10 +19,13 @@
 // - 全程 mylib::result，不抛异常
 
 #include "AI/neural_network/operators/detect_head_operator.h"
+#include "AI/neural_network/operators/conv_bn_silu_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/detect_assemble_shader.h"
+// P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 
 #include <algorithm>
 #include <cmath>
@@ -71,6 +79,116 @@ int get_int_param(
 } // anonymous namespace
 
 // ==============================================================================
+// depth=3 分支容器（仅 setup 内使用，不对外暴露）
+// ==============================================================================
+
+namespace {
+
+// 检测分支容器：持有 CBS(3x3)→CBS(3x3)→Conv1x1(无激活) 层链的复合算子。
+// - CPU forward/backward：继承 CompositeOperator 默认链式逻辑（按序前向/逆序反向）
+// - GPU forward_device：逐层转发（层间 GPU 张量 share_buffer 流转，层内自管理传输）；
+//   任一中间层降级 CPU（无 GPU buffer）即整体失败，交由外层 detect head 回退纯 CPU
+// - 参数收集/初始化/训练态级联：CompositeOperator 递归下沉（CBS 自身也是复合算子）
+// - GPU 钩子（prologue/epilogue/sync）：递归下沉到各带参层
+// - 全程 mylib::result，不抛异常
+class BranchCompositeOperator : public CompositeOperator, public gpu::GpuOperator {
+public:
+    // 追加分支层（setup 构建期调用）
+    void append_layer(std::shared_ptr<OperatorBase> layer) {
+        add_sub_operator(std::move(layer));
+    }
+
+    std::string type() const override { return "detect_branch"; }
+
+    // ── GPU 阶段 1：逐层 forward_device 转发 ──
+    bool supports_gpu() const override { return true; }
+    bool gpu_kernel_supported() const override { return true; }
+    mylib::result<gpu::ComputeOutput> forward_device(
+        const gpu::ComputeInput& in) override {
+        const bool want_gpu = (compute_device() == compute::compute_device::RHI)
+            && compute::compute_context::instance().available();
+        const auto& subs = sub_operators();
+        if (!want_gpu || subs.empty()) {
+            return mylib::result<gpu::ComputeOutput>::failure(
+                mylib::error_code::unavailable, "DetectBranch GPU 路径不可用或未构建");
+        }
+        // 设备一致性：目标设备下发给各层（层内按后层自管理传输）
+        for (auto& sub : subs) {
+            if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+                gop->set_compute_device(compute_device());
+            }
+        }
+        // 逐层转发：中间层输出须保持 GPU（降级 CPU ⇒ 整链失败，外层统一回退）
+        gpu::ComputeInput cur = in;
+        for (size_t i = 0; i < subs.size(); ++i) {
+            auto r = subs[i]->forward_device(cur);
+            if (!r.ok()) {
+                return mylib::result<gpu::ComputeOutput>::failure(
+                    r.error(), "DetectBranch GPU: 层[" + std::to_string(i) +
+                    "] 前向失败: " + r.message());
+            }
+            if (i + 1 == subs.size()) return r;   // 末层结果即分支输出
+            if (!r.value().has_gpu()) {
+                return mylib::result<gpu::ComputeOutput>::failure(
+                    mylib::error_code::invalid_argument,
+                    "DetectBranch GPU: 层[" + std::to_string(i) +
+                    "] 降级 CPU（中间层须保持 GPU）");
+            }
+            cur = gpu::ComputeInput::from_gpu(r.value().gpu, r.value().layout);
+        }
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::internal_error, "DetectBranch GPU: 空层链");
+    }
+
+    // ── GPU 钩子递归下沉（各层为 CBS / Conv2d，均实现对应钩子）──
+    void warm_prologue_params(LayoutKind layout) override {
+        for (auto& sub : sub_operators()) {
+            if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+                gop->warm_prologue_params(layout);
+            }
+        }
+    }
+    void flush_param_grads_to_parameters() override {
+        for (auto& sub : sub_operators()) {
+            if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+                gop->flush_param_grads_to_parameters();
+            }
+        }
+    }
+    void collect_pending_param_grads(std::vector<gpu::GpuTensor*>& out) override {
+        for (auto& sub : sub_operators()) {
+            if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+                gop->collect_pending_param_grads(out);
+            }
+        }
+    }
+    void finish_pending_param_grads(bool ok) override {
+        for (auto& sub : sub_operators()) {
+            if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+                gop->finish_pending_param_grads(ok);
+            }
+        }
+    }
+    void clear_pending_param_grads() override {
+        for (auto& sub : sub_operators()) {
+            if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+                gop->clear_pending_param_grads();
+            }
+        }
+    }
+    bool sync_cpu_backward_cache_from_gpu() override {
+        for (auto& sub : sub_operators()) {
+            if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+                if (!gop->sync_cpu_backward_cache_from_gpu()) return false;
+            }
+        }
+        return true;
+    }
+};
+
+} // anonymous namespace
+
+// ==============================================================================
 // setup：创建所有子算子
 // ==============================================================================
 
@@ -91,6 +209,18 @@ mylib::result<void> DetectHeadOperator::setup(const OperatorConfig& config) {
     if (block_order_ != "reg_first" && block_order_ != "cls_first") {
         block_order_ = "cls_first";  // 未知顺序回退为历史布局
     }
+
+    // 分支深度：1 = 单层 1x1 头（默认，位级保旧）；3 = 官方三层分支结构
+    // （Conv3x3-BN-SiLU → Conv3x3-BN-SiLU → Conv1x1，末层无激活）。
+    // 其他取值回退 1（静默降级语义：不报错，保持旧行为，避免阻塞加载）。
+    branch_depth_ = get_int_param(config, "branch_depth", 1);
+    if (branch_depth_ != 1 && branch_depth_ != 3) {
+        branch_depth_ = 1;  // 非 1/3 一律回退单层 1x1（保旧）
+    }
+
+    // depth=3 时各尺度分支中间通道数（逐尺度）；缺省按官方公式逐尺度计算
+    reg_branch_channels_ = get_int_vector_param(config, "reg_branch_channels", {});
+    cls_branch_channels_ = get_int_vector_param(config, "cls_branch_channels", {});
 
     // 验证参数
     if (in_channels_list_.empty()) {
@@ -122,33 +252,158 @@ mylib::result<void> DetectHeadOperator::setup(const OperatorConfig& config) {
                 std::to_string(i) + "] 为 0");
         }
 
-        // 分类头：Conv2d(in_ch → num_classes, 1x1, stride=1, padding=0)
-        // 使用无参构造 + setup(OperatorConfig) 路径，以注入 bias 初始化值
-        // bias_init = -log((1-prior)/prior) ≈ -4.595（prior = 0.01）
-        auto cls_head = std::make_shared<Conv2dOperator>();
-        OperatorConfig cls_cfg;
-        cls_cfg.params["in_channels"] = static_cast<int>(in_ch);
-        cls_cfg.params["out_channels"] = num_classes_;
-        cls_cfg.params["kernel_size"] = 1;
-        cls_cfg.params["stride"] = 1;
-        cls_cfg.params["padding"] = 0;
-        cls_cfg.has_bias_init = true;
-        cls_cfg.bias_init_value = -std::log((1.0f - 0.01f) / 0.01f);  // ≈ -4.5951
-        auto cls_setup = cls_head->setup(cls_cfg);
-        if (!cls_setup.ok()) {
-            return mylib::result<void>::failure(
-                cls_setup.error(),
-                "DetectHeadOperator::setup: cls_head[" + std::to_string(i) +
-                "] setup 失败: " + cls_setup.error_string());
-        }
-        cls_heads_.push_back(cls_head);
-        add_sub_operator(cls_head);
+        if (branch_depth_ == 1) {
+            // ── depth=1（默认，位级保旧）：单层 1x1 头 ──
 
-        // 回归头：Conv2d(in_ch → reg_max*4, 1x1, stride=1, padding=0)
-        auto reg_head = std::make_shared<Conv2dOperator>(
-            in_ch, static_cast<size_t>(reg_max_ * 4), 1, 1, 0);
-        reg_heads_.push_back(reg_head);
-        add_sub_operator(reg_head);
+            // 分类头：Conv2d(in_ch → num_classes, 1x1, stride=1, padding=0)
+            // 使用无参构造 + setup(OperatorConfig) 路径，以注入 bias 初始化值
+            // bias_init = -log((1-prior)/prior) ≈ -4.595（prior = 0.01）
+            auto cls_head = std::make_shared<Conv2dOperator>();
+            OperatorConfig cls_cfg;
+            cls_cfg.params["in_channels"] = static_cast<int>(in_ch);
+            cls_cfg.params["out_channels"] = num_classes_;
+            cls_cfg.params["kernel_size"] = 1;
+            cls_cfg.params["stride"] = 1;
+            cls_cfg.params["padding"] = 0;
+            cls_cfg.has_bias_init = true;
+            cls_cfg.bias_init_value = -std::log((1.0f - 0.01f) / 0.01f);  // ≈ -4.5951
+            auto cls_setup = cls_head->setup(cls_cfg);
+            if (!cls_setup.ok()) {
+                return mylib::result<void>::failure(
+                    cls_setup.error(),
+                    "DetectHeadOperator::setup: cls_head[" + std::to_string(i) +
+                    "] setup 失败: " + cls_setup.error_string());
+            }
+            cls_heads_.push_back(cls_head);
+            add_sub_operator(cls_head);
+
+            // 回归头：Conv2d(in_ch → reg_max*4, 1x1, stride=1, padding=0)
+            auto reg_head = std::make_shared<Conv2dOperator>(
+                in_ch, static_cast<size_t>(reg_max_ * 4), 1, 1, 0);
+            reg_heads_.push_back(reg_head);
+            add_sub_operator(reg_head);
+        } else {
+            // ── depth=3（官方 YOLOv8 detect 头）：3x3-BN-SiLU → 3x3-BN-SiLU → 1x1 ──
+            // 中间通道逐尺度解析（缺省公式见文件头说明）；长度不足处按公式补算
+            auto resolve_ch = [i](std::vector<int>& ch_list, int fallback) -> int {
+                if (static_cast<size_t>(i) < ch_list.size() && ch_list[i] > 0) {
+                    return ch_list[i];
+                }
+                // 长度不足（或该尺度值非法）：按缺省公式补算并就地扩展
+                if (ch_list.size() <= i) ch_list.resize(i + 1, fallback);
+                else ch_list[i] = fallback;
+                return fallback;
+            };
+            const int reg_ch = resolve_ch(reg_branch_channels_,
+                std::max({16, static_cast<int>(in_ch) / 4, reg_max_}));
+            const int cls_ch = resolve_ch(cls_branch_channels_,
+                std::max(static_cast<int>(in_ch), std::min(num_classes_, 100)));
+
+            // 分类分支容器：CBS(3x3, in→cls_ch) → CBS(3x3, cls_ch→cls_ch)
+            //              → Conv1x1(cls_ch→num_classes，末层无激活，保留 bias 注入)
+            // CBS 自身是 CompositeOperator（parameters()/set_training/init_params 递归），
+            // 直接 append 进容器即可；容器再 add_sub_operator 注册到本算子（参数/
+            // GPU 钩子经容器递归下沉）。forward_multi 的 heads[i]->forward 即整链展开。
+            auto cls_branch = std::make_shared<BranchCompositeOperator>();
+            {
+                OperatorConfig cbs1_cfg;
+                cbs1_cfg.params["in_channels"] = static_cast<int>(in_ch);
+                cbs1_cfg.params["out_channels"] = cls_ch;
+                cbs1_cfg.params["kernel_size"] = 3;
+                cbs1_cfg.params["stride"] = 1;
+                cbs1_cfg.params["padding"] = 1;
+                auto cbs1 = std::make_shared<ConvBnSiLUOperator>();
+                auto cbs1_r = cbs1->setup(cbs1_cfg);
+                if (!cbs1_r.ok()) {
+                    return mylib::result<void>::failure(
+                        cbs1_r.error(),
+                        "DetectHeadOperator::setup: cls_head[" + std::to_string(i) +
+                        "] cbs1 setup 失败: " + cbs1_r.error_string());
+                }
+                cls_branch->append_layer(cbs1);
+
+                OperatorConfig cbs2_cfg;
+                cbs2_cfg.params["in_channels"] = cls_ch;
+                cbs2_cfg.params["out_channels"] = cls_ch;
+                cbs2_cfg.params["kernel_size"] = 3;
+                cbs2_cfg.params["stride"] = 1;
+                cbs2_cfg.params["padding"] = 1;
+                auto cbs2 = std::make_shared<ConvBnSiLUOperator>();
+                auto cbs2_r = cbs2->setup(cbs2_cfg);
+                if (!cbs2_r.ok()) {
+                    return mylib::result<void>::failure(
+                        cbs2_r.error(),
+                        "DetectHeadOperator::setup: cls_head[" + std::to_string(i) +
+                        "] cbs2 setup 失败: " + cbs2_r.error_string());
+                }
+                cls_branch->append_layer(cbs2);
+
+                // 末层 1x1（无激活）：Conv2d 经 setup(OperatorConfig) 注入 bias 初始化
+                // bias_init = -log((1-prior)/prior) ≈ -4.595（prior = 0.01）
+                auto cls_tail = std::make_shared<Conv2dOperator>();
+                OperatorConfig cls_tail_cfg;
+                cls_tail_cfg.params["in_channels"] = cls_ch;
+                cls_tail_cfg.params["out_channels"] = num_classes_;
+                cls_tail_cfg.params["kernel_size"] = 1;
+                cls_tail_cfg.params["stride"] = 1;
+                cls_tail_cfg.params["padding"] = 0;
+                cls_tail_cfg.has_bias_init = true;
+                cls_tail_cfg.bias_init_value = -std::log((1.0f - 0.01f) / 0.01f);  // ≈ -4.5951
+                auto cls_tail_r = cls_tail->setup(cls_tail_cfg);
+                if (!cls_tail_r.ok()) {
+                    return mylib::result<void>::failure(
+                        cls_tail_r.error(),
+                        "DetectHeadOperator::setup: cls_head[" + std::to_string(i) +
+                        "] tail setup 失败: " + cls_tail_r.error_string());
+                }
+                cls_branch->append_layer(cls_tail);
+            }
+            cls_heads_.push_back(cls_branch);
+            add_sub_operator(cls_branch);
+
+            // 回归分支容器：CBS(3x3, in→reg_ch) → CBS(3x3, reg_ch→reg_ch)
+            //              → Conv1x1(reg_ch→reg_max*4，末层无激活，无 bias 注入)
+            auto reg_branch = std::make_shared<BranchCompositeOperator>();
+            {
+                OperatorConfig rbs1_cfg;
+                rbs1_cfg.params["in_channels"] = static_cast<int>(in_ch);
+                rbs1_cfg.params["out_channels"] = reg_ch;
+                rbs1_cfg.params["kernel_size"] = 3;
+                rbs1_cfg.params["stride"] = 1;
+                rbs1_cfg.params["padding"] = 1;
+                auto rbs1 = std::make_shared<ConvBnSiLUOperator>();
+                auto rbs1_r = rbs1->setup(rbs1_cfg);
+                if (!rbs1_r.ok()) {
+                    return mylib::result<void>::failure(
+                        rbs1_r.error(),
+                        "DetectHeadOperator::setup: reg_head[" + std::to_string(i) +
+                        "] cbs1 setup 失败: " + rbs1_r.error_string());
+                }
+                reg_branch->append_layer(rbs1);
+
+                OperatorConfig rbs2_cfg;
+                rbs2_cfg.params["in_channels"] = reg_ch;
+                rbs2_cfg.params["out_channels"] = reg_ch;
+                rbs2_cfg.params["kernel_size"] = 3;
+                rbs2_cfg.params["stride"] = 1;
+                rbs2_cfg.params["padding"] = 1;
+                auto rbs2 = std::make_shared<ConvBnSiLUOperator>();
+                auto rbs2_r = rbs2->setup(rbs2_cfg);
+                if (!rbs2_r.ok()) {
+                    return mylib::result<void>::failure(
+                        rbs2_r.error(),
+                        "DetectHeadOperator::setup: reg_head[" + std::to_string(i) +
+                        "] cbs2 setup 失败: " + rbs2_r.error_string());
+                }
+                reg_branch->append_layer(rbs2);
+
+                auto reg_tail = std::make_shared<Conv2dOperator>(
+                    static_cast<size_t>(reg_ch), static_cast<size_t>(reg_max_ * 4), 1, 1, 0);
+                reg_branch->append_layer(reg_tail);
+            }
+            reg_heads_.push_back(reg_branch);
+            add_sub_operator(reg_branch);
+        }
     }
 
     return mylib::result<void>::success();
@@ -219,8 +474,9 @@ mylib::result<Tensor> DetectHeadOperator::forward_multi(
                                         inputs[i].dim(2), inputs[i].dim(3)});
     }
 
-    // 1) 逐尺度整 batch 子头前向（子头 Conv2dOperator 支持 4D）：
-    //    [N, C_in, H, W] → cls[N, num_classes, H, W] 与 reg[N, reg_max*4, H, W]
+    // 1) 逐尺度整 batch 子头前向（depth=1：单层 1x1 Conv；depth=3：BranchComposite
+    //    整链自动展开）：[N, C_in, H, W] → cls[N, num_classes, H, W] 与
+    //    reg[N, reg_max*4, H, W]（forward 为虚接口，heads_ 装 Conv2d 或分支容器均可）
     std::vector<Tensor> cls_fwd(inputs.size()), reg_fwd(inputs.size());
     std::vector<size_t> spatial_per_scale(inputs.size());
     for (size_t i = 0; i < inputs.size(); ++i) {
@@ -281,7 +537,8 @@ mylib::result<Tensor> DetectHeadOperator::backward(
 // ==============================================================================
 // backward_multi：按块顺序将 1D flat 梯度拆分回各尺度特征图的 4D 梯度
 // 依赖 forward_multi 缓存的各尺度输入形状（cached_input_shapes_），不再尺寸反推。
-// 通过子头 Conv2dOperator::backward 整 batch 回传子头权重梯度 + 上游 4D 梯度。
+// 通过子头 backward（depth=1：单层 1x1 Conv；depth=3：分支容器逆序链）整 batch
+// 回传子头权重梯度 + 上游 4D 梯度。
 // ==============================================================================
 
 mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
@@ -475,7 +732,18 @@ DetectHeadOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& i
         return cpu_fallback();
     }
 
-    // ── GPU 路径：全 GPU 输入，设备下发给 6 个 1x1 头 ──
+    // P2 存储一致性守卫：各尺度输入 dtype 必须一致（组装核按单轴读；混合 dtype
+    // = 静默按错误布局读）⇒ 归口既有 CPU 回退出口（下载边界自动转换）
+    {
+        const gpu::GpuDType dt0 = inputs[0].gpu.dtype();
+        for (auto& in : inputs) {
+            if (in.gpu.dtype() != dt0) return cpu_fallback();
+        }
+    }
+
+    // ── GPU 路径：全 GPU 输入，设备下发给各尺度 cls/reg 头 ──
+    //（heads_ 为 OperatorBase：depth=1 是 Conv2d；depth=3 是分支容器，
+    //  push_device 经 dynamic_cast<gpu::GpuOperator*> 下沉设置目标设备）
     auto push_device = [this](OperatorBase* sub) {
         if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub)) {
             gop->set_compute_device(compute_device());
@@ -516,7 +784,8 @@ DetectHeadOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& i
         }
     }
 
-    // 逐尺度 cls/reg 头 GPU 前向（1x1 Conv 的 forward_device）
+    // 逐尺度 cls/reg 头 GPU 前向（forward_device 为虚接口：depth=1 走单层 1x1
+    // Conv 驻留前向；depth=3 走分支容器逐层转发，中间层降级 CPU 即整链失败回退）
     std::vector<gpu::GpuTensor> cls_g(n_scales), reg_g(n_scales);
     for (size_t i = 0; i < n_scales; ++i) {
         gpu::ComputeInput ci = gpu::ComputeInput::from_gpu(inputs[i].gpu, inputs[i].layout);
@@ -554,8 +823,11 @@ DetectHeadOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& i
     }
 
     // 分配输出 + dispatch 组装 shader
+    // P2：终端输出存储随输入 dtype（1x1 头卷积经 conv fp16 变体输出同轴）；
+    // 终端 get_as_cpu 下载经转换收口②展开成 fp32 进 loss（方案 §3.1/§7.1）
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, total_out, inputs[0].layout)) {
+    if (!ctx.allocate_gpu_tensor(out, total_out, inputs[0].layout,
+                                 inputs[0].gpu.dtype())) {
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -567,14 +839,21 @@ DetectHeadOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& i
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_detect_assemble_hlsl
-        : gpu::shaders::k_detect_assemble_glsl;
+    {
+        // 基名沿用后端分名旧约定（shader 缓存键只认 name），fp16 变体再加后缀
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_detect_assemble_glsl,
+            gpu::shaders::k_detect_assemble_fp16_glsl,
+            gpu::shaders::k_detect_assemble_hlsl,
+            gpu::shaders::k_detect_assemble_fp16_hlsl,
+            (ctx.backend() == rhi::backend_type::directx12)
+                ? "detect_assemble_hlsl" : "detect_assemble_gl",
+            ctx.backend() == rhi::backend_type::directx12, inputs[0].gpu.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    // 与 GLSL/HLSL 变体分名（shader 缓存键只认 name，见 concat 同款约束）
-    cfg.name = (ctx.backend() == rhi::backend_type::directx12)
-        ? "detect_assemble_hlsl" : "detect_assemble_gl";
     std::vector<uint32_t> sp_pc(4, 0);
     for (size_t i = 0; i < n_scales && i < 4; ++i) {
         sp_pc[i] = static_cast<uint32_t>(spatial[i]);
@@ -641,7 +920,8 @@ DetectHeadOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& i
         gpu::ComputeOutput::gpu_result(std::move(out), inputs[0].layout));
 }
 
-// T-P1A Prologue：递归预热带参子算子（6 个 1x1 Conv 的权重驻留）
+// T-P1A Prologue：递归预热带参子算子（depth=1：6 个 1x1 Conv 权重驻留；
+// depth=3：经分支容器下沉到各带参层——CBS 的 conv 与末层 Conv）
 void DetectHeadOperator::warm_prologue_params(LayoutKind layout) {
     for (auto& sub : sub_operators()) {
         if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
@@ -729,6 +1009,8 @@ mylib::result<void> DetectHeadOperator::deserialize(const std::string& /*data*/)
 
 // ==============================================================================
 // DFL 解码
+// 注：DFL 无权重节点是设计决定——官方 dfl conv [1,16,1,1] 的固定 arange 投影
+// 与本 softmax 加权求和数学等价，转置官方权重时丢弃该节点。
 // ==============================================================================
 
 core::aligned_vector<float> DetectHeadOperator::dfl_decode(
