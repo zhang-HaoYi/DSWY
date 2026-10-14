@@ -86,7 +86,8 @@ struct TrainAppConfig {
     int log_every = 1;  // 默认每轮输出日志
     int val_interval = 10;  // 默认每10轮验证一次
     bool test_on_finish = false;
-    bool autocast = false;  // fp16 混合精度训练（仅 GPU 路径生效；P0 基础设施阶段默认关闭）
+    bool autocast = true;   // fp16 混合精度训练（demo 默认开启；库层 TrainConfig::autocast 缺省仍为 false）
+                            // 仅 GPU 路径生效，CPU 下 no-op——OFF 轨位级铁律由库层缺省保证
 
     // 可视化配置
     bool vis_enabled = true;   // 默认开启可视化
@@ -252,7 +253,11 @@ static std::string build_config_summary(const TrainAppConfig& app_cfg) {
     oss << "训练轮数:   " << app_cfg.epochs << "\n";
     oss << "批大小:     " << app_cfg.batch_size << "\n";
     oss << "计算设备:   " << device_to_string(app_cfg.gpu_backend) << "\n";
-    oss << "混合精度:   " << (app_cfg.autocast ? "开启 (fp16 autocast)" : "关闭") << "\n";
+    oss << "混合精度:   " << (app_cfg.autocast ? "开启 (fp16 autocast)" : "关闭");
+    // CPU 设备下 autocast 仅告警 no-op（库层 DAGTrainer::run 已打 _war），摘要提前可见
+    if (app_cfg.autocast && app_cfg.gpu_backend == GpuBackendType::None)
+        oss << "（CPU 下 no-op，仅 GPU 生效）";
+    oss << "\n";
     oss << "学习率:     " << app_cfg.learning_rate << " → " << app_cfg.final_lr << "\n";
     oss << "优化器:     " << app_cfg.optimizer << "\n";
     oss << "LR调度:     " << app_cfg.lr_scheduler_type << "\n";
@@ -328,6 +333,9 @@ static void config_menu(TrainAppConfig& app_cfg) {
             "ONNX:" + std::string(app_cfg.export_onnx ? "是" : "否") +
             " JSON:" + std::string(app_cfg.export_json ? "是" : "否") +
             " YAML:" + std::string(app_cfg.export_yaml ? "是" : "否")));
+        menu.add_item(ui::menu_item(18,
+            "混合精度 (Autocast)",
+            app_cfg.autocast ? "当前: 开启 (fp16)" : "当前: 关闭"));
         menu.add_item(ui::menu_item(0, "[返回主菜单]"));
 
         auto result = menu.run();
@@ -421,6 +429,10 @@ static void config_menu(TrainAppConfig& app_cfg) {
                 if (dev_result.selected_id == 1) app_cfg.gpu_backend = GpuBackendType::None;
                 else if (dev_result.selected_id == 2) app_cfg.gpu_backend = GpuBackendType::OpenGL;
                 else if (dev_result.selected_id == 3) app_cfg.gpu_backend = GpuBackendType::DirectX12;
+                // 设备切换与混合精度联动：CPU 下 autocast 为 no-op，即时提示
+                if (app_cfg.gpu_backend == GpuBackendType::None && app_cfg.autocast) {
+                    LOG_WARN("已切换到 CPU，混合精度将 no-op（仅 GPU 路径生效）");
+                }
             }
         }
         else if (choice == 7) {
@@ -502,6 +514,26 @@ static void config_menu(TrainAppConfig& app_cfg) {
                 else if (exp_result.selected_id == 3) app_cfg.export_yaml = !app_cfg.export_yaml;
             }
             app_cfg.export_enabled = app_cfg.export_onnx || app_cfg.export_json || app_cfg.export_yaml;
+        }
+        else if (choice == 18) {
+            ui::interactive_menu ac_menu;
+            ac_menu.set_title("混合精度 (Autocast)");
+            ac_menu.set_subtitle("主权重 fp32，前向/反向 fp16 存储与计算");
+            ac_menu.add_item(ui::menu_item(1, "开启",
+                app_cfg.autocast ? "当前: 开启 (fp16)" : ""));
+            ac_menu.add_item(ui::menu_item(2, "关闭",
+                app_cfg.autocast ? "" : "当前: 关闭"));
+            ac_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto ac_result = ac_menu.run();
+            if (ac_result.action == ui::menu_action::selected) {
+                if (ac_result.selected_id == 1) app_cfg.autocast = true;
+                else if (ac_result.selected_id == 2) app_cfg.autocast = false;
+                LOG_INFO("混合精度 (autocast): {}", app_cfg.autocast ? "开启" : "关闭");
+                if (app_cfg.autocast && app_cfg.gpu_backend == GpuBackendType::None) {
+                    LOG_WARN("当前计算设备为 CPU，autocast 将 no-op（库层仅 GPU 路径生效）");
+                }
+            }
         }
     }
 }
