@@ -100,8 +100,10 @@ public:
     // 后处理：对输出拉平做 softmax + 取最大索引/置信度
     mylib::result<PostResult> postprocess(const Tensor& output);
 
-    // 保存/加载内部算子权重
+    // 保存内部算子权重（仅线性链：DAG 模式下 ops_ 为空，DAG 存盘请直接用 CheckpointIO::save）
     mylib::result<void> save(const std::string& path) const;
+    // 加载权重：DAG 模式下（build_dag 成功后）回填 DAG 算子序列
+    // dag_state_->dag->operators；线性链模式回填 ops_（行为不变）
     mylib::result<void> load(const std::string& path);
 
     // 访问内部算子链（只读）

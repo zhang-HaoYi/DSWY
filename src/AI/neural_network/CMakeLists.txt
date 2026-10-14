@@ -71,6 +71,7 @@ set(AI_NEURAL_NETWORK_SOURCES
     data/ndjson_dataset.cpp
     data/ndjson_converter.cpp
     data/detect_dataset.cpp
+    data/letterbox.cpp
     data/batch_visualizer.cpp
     versioning/checkpoint_io.cpp
 )

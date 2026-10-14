@@ -220,6 +220,9 @@ private:
     std::vector<std::thread> core_workers_;     ///< 核心工作线程
     std::vector<std::thread> temp_workers_;     ///< 临时工作线程
     std::atomic<uint64_t> next_task_id_{ 0 };   ///< 下一个任务ID
+    std::atomic<bool> suppress_log_{ false };   ///< 析构期日志抑制（析构线程置位，
+                                                 ///< worker 打印前检查；防退出期
+                                                 ///< 线程池×日志模块静态析构竞态 0xC0000005）
 };
 
 /**

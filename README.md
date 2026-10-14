@@ -11,6 +11,13 @@
 
 ## 当前要点
 
+### 推理/数据/模型管理五项补强：DAG 加载 + letterbox 公共化 + 类别标签 + 模型扫描（2026-10-14）
+
+- **A-DAG 权重加载**：`InferenceEngine::load()` 在 `dag_state_` 存在时走 `CheckpointIO::load_into(path, dag->operators)` 加载 DAG 检查点，线性链行为不变（`save()` 仍仅线性链）。
+- **D-letterbox 公共化**：新增公共接口 `data/letterbox.h`——`letterbox_bgr_to_nchw(bgr, w, h, img_size, letterbox_meta&)` 与逆变换 `unletterbox`/`map_box_back`（与原 DetectDataset 私有实现逐位一致），`DetectDataset::load_and_letterbox` 复用之，训练/推理/后处理共用一套变换口径。
+- **E-类别标签**：`DetectDataset::class_names()`（NDJSON/COCO 两路、稠密 id 对齐）+ `Dataset` 基类默认空表；train_yolov8 训练启动后写 `checkpoint_dir/class_name.txt`（逐行、id 升序），`ModelManager::load_class_names` 加载侧读取，缺文件回退空表→显示 `cls<id>`。
+- **F-模型扫描**：`ModelManager::list_models()` 识别 `<name>_best.<ext>`/`<name>_final.<ext>`（onnx/json/bin 同理），优先级 **_best > 无后缀 > _final**（path/file_size/file_name 体现）；新增 `resolve_model_file()`。质量门：test_checkpoint 9/9、test_inference 17/17。
+
 ### ONNX 标准化收尾：BN running 持久化 + 预设官方参数化（2026-10-12）
 
 - **CheckpointIO 标准 ONNX（`3a2321b9` + BN 补齐未提交）**：`save_onnx` 导出标准 protobuf ModelProto（完整节点图 + initializer，MYONNX 魔数协议彻底废弃，旧文件加载报「已废弃请重新导出」）；**BN running_mean/var 仅 ONNX 补齐**——作为 `op_{i}_running_mean/_var` initializer（不挂节点 input），load 端两者皆缺→静默兼容旧文件、仅一个→报错、都在→校验回填 `set_running`，修复跨进程加载后 BN 用错推理统计的输出偏差；JSON/YAML 分支零改动。test_checkpoint 9/9。

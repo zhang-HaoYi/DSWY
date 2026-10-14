@@ -46,6 +46,14 @@ public:
     // 配置驱动：具体划分逻辑由各数据集内部实现（如检测数据集按 train/val/test 过滤），
     // 训练器只调用此统一接口，不做类型特化。默认返回空（无划分概念的数据集安全跳过）。
     virtual std::vector<size_t> indices_by_split(const std::string& /*split*/) const { return {}; }
+
+    // 类别名列表（按 class_id 0..N-1 升序）。数据集无类别名元数据时返回空表
+    //（调用方回退显示 cls 数值），子类可 override 提供（如 DetectDataset 从
+    // COCO categories 填充）。
+    virtual const std::vector<std::string>& class_names() const {
+        static const std::vector<std::string> kEmpty;
+        return kEmpty;
+    }
 };
 
 // 数据增强接口（apply 对样本做变换，默认恒等）

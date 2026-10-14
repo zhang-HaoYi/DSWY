@@ -14,6 +14,13 @@
   - `gl_context.h` 新增 `glfw_error_callback`（记录最后错误码与描述），在 `glfwInit` 前注册，窗口创建失败时输出完整 GLFW 错误
   - 当错误码为 `GLFW_API_UNAVAILABLE`(65542)/`GLFW_PLATFORM_UNAVAILABLE`(65550) 时，额外输出「如为虚拟屏，请切换至物理显示器使用」提示
   - 仅新增诊断日志，真空跑/回退行为零改动；DX12 实测不受影响（D3D12CreateDevice 与桌面适配器无关，含 WARP 兜底），无需同款提示
+- **feat(ai/neural_network) · 推理/数据/模型管理五项补强（r1）**：
+  - **A-DAG 权重加载**：`InferenceEngine::load()` 新增 DAG 分支——`dag_state_` 存在时 `CheckpointIO::load_into(path, dag->operators)`（DAG 检查点可加载），线性链行为不变；`save()` 仍仅线性链（注释已澄清）
+  - **D-letterbox 公共化**：新增 `include/AI/neural_network/data/letterbox.h` + `src/AI/neural_network/data/letterbox.cpp`，导出 `letterbox_bgr_to_nchw(bgr, w, h, img_size, letterbox_meta&)`（与原 DetectDataset 私有实现逐位一致）与逆变换 `unletterbox`/`map_box_back`；`DetectDataset::load_and_letterbox` 改为复用之；`src/AI/neural_network/CMakeLists.txt` 显式列表追加 `data/letterbox.cpp`
+  - **E-类别标签**：`DetectDataset::class_names()` 访问器（NDJSON/COCO 两路、稠密 id 对齐）+ `Dataset` 基类虚函数默认空表；`examples/yolov8_demo/train_yolov8.cpp` 训练启动后把类别名写 `checkpoint_dir/class_name.txt`（逐行、id 升序）；`ModelManager::load_class_names(model_name)` 加载侧读取，缺文件回退空表→调用方显示 `cls<id>` 数值
+  - **F-模型扫描**：`ModelManager::list_models()` 识别 `<name>_best.onnx`/`_final.onnx`（json/bin 同理），优先级 **_best > 无后缀 > _final**（path/file_size/file_name 体现）；新增 `resolve_model_file()`；`ModelInfo::file_name` 新字段
+  - 质量门：test_checkpoint **9/9**、test_inference **17/17**
+- **chore(runtime) · thread_pool 析构期日志抑制**：`suppress_log_` atomic 降低析构期日志噪音（已知 0xC0000005 未因此消除，已在 CONTEXT.md 挂账）
 
 ## [Unreleased] - 2026-10-12
 

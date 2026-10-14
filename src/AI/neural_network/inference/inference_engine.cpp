@@ -208,6 +208,11 @@ mylib::result<void> InferenceEngine::save(const std::string& path) const {
 }
 
 mylib::result<void> InferenceEngine::load(const std::string& path) {
+    // DAG 模式：ops_ 为空，权重应加载进 DAG 算子序列（需先 build_dag）；
+    // 线性链模式：保持原有行为，加载进 ops_
+    if (dag_state_ && dag_state_->dag) {
+        return CheckpointIO::load_into(path, dag_state_->dag->operators);
+    }
     return CheckpointIO::load_into(path, ops_);
 }
 

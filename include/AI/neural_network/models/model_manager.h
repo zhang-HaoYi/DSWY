@@ -38,6 +38,10 @@ public:
         std::string format;         // 格式："onnx"、"json"、"binary"
         size_t file_size = 0;       // 文件大小（字节）
         std::string modified_time;  // 修改时间（YYYY-MM-DD HH:MM:SS）
+        std::string file_name;      // 实际文件名（如 "xxx.onnx"、"xxx_best.onnx"）
+                                    // ⚠️ list_models 同目录同扩展名按 _best > 无后缀 > _final
+                                    // 取首个候选，故 path/file_size/file_name 均已体现该优先级
+                                    //（同存 <name>.onnx 与 <name>_best.onnx 时 path 指向 _best）
     };
 
     // 构造函数，指定基础目录（默认为程序所在目录/res/models/）
@@ -68,6 +72,52 @@ public:
         auto ext = (format == "onnx") ? ".onnx" :
                    (format == "json") ? ".json" : ".bin";
         return get_model_dir(model_name) / (model_name + ext);
+    }
+
+    // 解析模型目录内实际可用的模型文件路径（best > 无后缀 > final 优先级；
+    // best 是验证集最优权重）。任一候选存在则返回路径，全部缺失返回 not_found。
+    mylib::result<std::filesystem::path> resolve_model_file(
+            const std::string& model_name,
+            const std::string& format = "onnx") const {
+        auto ext = (format == "onnx") ? ".onnx" :
+                   (format == "json") ? ".json" : ".bin";
+        auto dir = get_model_dir(model_name);
+        for (const auto& suffix : {"_best", "", "_final"}) {
+            auto p = dir / (model_name + suffix + ext);
+            if (std::filesystem::exists(p)) {
+                return mylib::result<std::filesystem::path>::success(p);
+            }
+        }
+        return mylib::result<std::filesystem::path>::failure(
+            mylib::error_code::not_found,
+            "No model file found for '" + model_name + "' in: " + dir.string());
+    }
+
+    // 加载类别名（从模型目录下 class_name.txt，每行一个，按 class id 升序）。
+    // 文件不存在时返回空表（调用方回退显示 cls<id> 数值形式）；
+    // 文件存在但打不开时返回 io_error。
+    mylib::result<std::vector<std::string>> load_class_names(
+            const std::string& model_name) const {
+        auto path = get_model_dir(model_name) / "class_name.txt";
+        if (!std::filesystem::exists(path)) {
+            return mylib::result<std::vector<std::string>>::success({});
+        }
+
+        std::ifstream file(path);
+        if (!file.is_open()) {
+            return mylib::result<std::vector<std::string>>::failure(
+                mylib::error_code::io_error,
+                "Failed to open class_name.txt: " + path.string());
+        }
+
+        std::vector<std::string> names;
+        std::string line;
+        while (std::getline(file, line)) {
+            // 去除行尾 \r（Windows 换行）；保留其他空白（类别名可能含空格）
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            names.push_back(line);
+        }
+        return mylib::result<std::vector<std::string>>::success(std::move(names));
     }
 
     // 获取验证图片目录
@@ -206,15 +256,26 @@ public:
             std::string model_name = entry.path().filename().string();
             auto model_dir = entry.path();
 
-            // 检查各种格式
+            // 检查各种格式（兼容 <name>.<ext> 与训练产出 <name>_best.<ext> /
+            // <name>_final.<ext>；同一扩展名多个候选时按 best > 无后缀 > final 取一）
             for (const auto& [format, ext] : std::vector<std::pair<std::string, std::string>>{
                 {"onnx", ".onnx"}, {"json", ".json"}, {"binary", ".bin"}}) {
-                auto model_file = model_dir / (model_name + ext);
-                if (std::filesystem::exists(model_file)) {
+                std::filesystem::path model_file;
+                for (const auto& suffix : {"_best", "", "_final"}) {
+                    auto cand = model_dir / (model_name + suffix + ext);
+                    if (std::filesystem::exists(cand)) {
+                        model_file = std::move(cand);
+                        break;
+                    }
+                }
+                if (model_file.empty()) continue;
+
+                {
                     ModelInfo info;
                     info.name = model_name;
                     info.path = model_file.string();
                     info.format = format;
+                    info.file_name = model_file.filename().string();
                     info.file_size = std::filesystem::file_size(model_file);
 
                     // 获取修改时间

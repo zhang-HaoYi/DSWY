@@ -1,0 +1,366 @@
+# dag_trainer
+
+> 模块文件：include/AI/neural_network/training/dag_trainer.h（声明）+ src/AI/neural_network/training/dag_trainer.cpp（实现）
+> 职责：DAG 训练流水线，build 构建算子图与损失，run 执行训练循环并串起混合精度、学习率调度、验证测试、可视化与模型导出。
+> 交叉链接：[../README.md](../README.md)、[../runtime/dag_builder.md](../runtime/dag_builder.md)、[optimizer.md](./optimizer.md)、[lr_scheduler.md](./lr_scheduler.md)、[grad_scaler.md](./grad_scaler.md)、[model_exporter.md](./model_exporter.md)、[../loss/yolov8_loss.md](../loss/yolov8_loss.md)
+
+## 目录
+
+- [1. 模块定位](#1-模块定位)
+- [2. 引入方式与依赖](#2-引入方式与依赖)
+- [3. 类型定义](#3-类型定义)
+- [4. API 参考](#4-api-参考)
+- [5. 行为详解](#5-行为详解)
+- [6. 完整示例](#6-完整示例)
+- [7. 常见问题](#7-常见问题)
+
+## 1. 模块定位
+
+DAGTrainer 是训练侧的总装层。build() 用 [../runtime/dag_builder.md](../runtime/dag_builder.md) 把 NetworkConfig 变成可执行 DAG 并创建损失；run() 驱动逐 epoch 训练，顺带处理验证、测试、指标、图表与导出。训练循环里前向走 DAG，反向手动逆序调 op->backward()，不走 DAG 的 backward。
+
+职责边界：
+
+| 能力 | 归属 | 说明 |
+|---|---|---|
+| DAG 构建、训练循环、评估编排 | 本模块 | run 内串联各组件 |
+| 拓扑、算子实例化、前向路由 | [../runtime/dag_builder.md](../runtime/dag_builder.md)、[../runtime/tensor_router.md](../runtime/tensor_router.md) | 本模块消费其产物 |
+| 参数更新 / 学习率 | [optimizer.md](./optimizer.md)、[lr_scheduler.md](./lr_scheduler.md) | 每批 step、每 epoch 调度 |
+| 混合精度 loss scaling | [grad_scaler.md](./grad_scaler.md) | 缩放点与解除点由本模块按时序调用 |
+| 损失与分配器 | [../loss/yolov8_loss.md](../loss/yolov8_loss.md) | 经 LossRegistry 创建 |
+| 指标与图表 | [training_metrics_collector.md](./training_metrics_collector.md)、[training_visualizer.md](./training_visualizer.md) | 训练收尾调用 |
+| 导出 | [model_exporter.md](./model_exporter.md) | best/final 两次语义 |
+
+⚠️ 名称冲突：trainer.h 与 dag_trainer.h 在同一命名空间各定义一套 TrainConfig/TrainResult。本手册是 dag_trainer.h 版本（带 ExportConfig、VisualizationConfig 嵌套结构），两个头文件不能进同一编译单元，详见 [trainer.md](./trainer.md) §1。
+
+## 2. 引入方式与依赖
+
+```cpp
+#include "AI/neural_network/training/dag_trainer.h"
+```
+
+头文件引入树：
+
+```text
+dag_trainer.h
+├── #include "mylib/result.hpp"
+├── #include "AI/neural_network/core/config.h"        → NetworkConfig / Connection
+├── #include "AI/neural_network/core/loss.h"          → LossBase / LossConfig
+├── #include "AI/neural_network/data/dataset.h"       → data::Dataset / DataLoader / Batch
+├── #include "AI/neural_network/compute/compute_device.h"
+├── #include "AI/neural_network/common/nms_config.h" → NMSConfig（using 引入）
+└── #include "AI/neural_network/registry/loss_registry.h"
+```
+
+头文件注明：loss_registry.h 必须先于任何引入 `AI::neural_network::runtime` 命名空间的头，避免与 loss_registry 里的 runtime::registry 命名空间解析冲突；dag_builder.h 因此只在 .cpp 出现，DAGState 用 PIMPL 前向声明。实现还依赖 runtime（DAGBuilder/DAGBuildResult/TensorRouter）、checkpoint_io、model_exporter、model_manager、optimizer、lr_scheduler、grad_scaler、loss::Yolov8Loss、推理后处理与诊断接口。链接目标：静态库 `mylib_ai_neural_network`。
+
+## 3. 类型定义
+
+命名空间 `AI::neural_network::training`。
+
+| 类型 | 定义位置 | 说明 |
+|---|---|---|
+| NMSConfig | common/nms_config.h，本头 using 引入 | NMS 配置统一定义 |
+| TrainConfig | 本模块 | DAG 训练配置 |
+| TrainResult | 本模块 | 训练结果 |
+| DAGTrainer | 本模块 | 训练器，禁拷贝，PIMPL 持 DAGState |
+
+### 3.1 TrainConfig（训练基本与优化）
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| epochs | 100 | 训练轮数 |
+| batch_size | 16 | 批大小，DataLoader 用 |
+| device | compute::compute_device::CPU | 计算设备，RHI 走 GPU 路径 |
+| log_every | 10 | 每 N 批打印，0 关闭 |
+| save_every | 0 | 每 N epoch 存检查点，0 关闭 |
+| checkpoint_dir | 空 | 检查点目录，空则不存 |
+| seed | 42 | 权重初始化与 shuffle 种子 |
+| optimizer | "sgd" | sgd/adam/adamw，未识别值按 SGD |
+| learning_rate | 0.01f | 初始学习率 |
+| momentum | 0.937f | SGD 动量 |
+| weight_decay | 0.0005f | 权重衰减 |
+| max_grad_norm | 10.0f | 梯度裁剪阈值 |
+| lr_scheduler_type | "cosine" | cosine/step/exponential/none |
+| warmup_epochs | 3 | 热身轮数 |
+| warmup_lr | 0.001f | 热身起始学习率 |
+| final_lr | 0.0001f | 余弦退火终点 |
+| autocast | false | fp16 混合精度，仅 GPU 生效 |
+| loss_scale_init | 0.0f | 0 取默认 65536，见 [grad_scaler.md](./grad_scaler.md) |
+| loss_scale_growth_interval | 0 | 0 取默认 2000 |
+
+### 3.2 TrainConfig（分配器覆盖与数据可视化）
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| assigner | 空 optional | 分配器类型显式覆盖 |
+| assigner_params | 空 map | 分配器参数，最高优先 |
+| top_boost_negmax / top_boost_ema / top_boost_gtmin / boost_ema / soft_gamma / soft_floor / align_ema / falloff_boost | 空 optional | 对应 [cqglw_taa_assigner.md](./cqglw_taa_assigner.md) 键的显式覆盖 |
+| nms | NMSConfig | NMS 配置 |
+| visualize / visualize_every / visualize_count | false / 1 / 4 | 训练中 batch 预览 |
+| val_interval | 0 | 每 N epoch 做 val 评估与可视化 |
+| val_samples / val_conf | 4 / 0.25f | val 抽样数与置信度阈值 |
+| test_on_finish / test_samples / test_conf | false / 0 / 0.25f | 训练后 test 评估 |
+| vis_dir | 空 | 可视化目录，空取 ModelManager 标准路径 |
+| model_name | 空 | 空取 NetworkConfig.name |
+
+嵌套配置三组：
+
+| 嵌套结构 | 关键字段 |
+|---|---|
+| ExportConfig export_cfg | enabled、formats、export_best、export_last、export_on_finish |
+| VisualizationConfig vis_cfg | enabled、output_dir、loss_curve/accuracy_curve/lr_curve（CurveConfig：enabled、smooth、smooth_window、save_csv）、confusion_matrix（enabled、normalized、iou_threshold）、pr_curve/f1_curve（enabled、num_thresholds）、batch_vis、val_vis/test_vis、explainability |
+| ReportConfig report_cfg | enabled、save_json、save_markdown、include_config/metrics/timing |
+
+### 3.3 TrainResult
+
+| 字段 | 说明 |
+|---|---|
+| ok | 是否走完训练（run 成功收尾置 true） |
+| final_loss / losses | 最后一轮平均损失 / 逐 epoch 平均损失 |
+| val_losses / val_epochs | 各验证点的 val 平均损失与对应 epoch（1 起） |
+| test_loss | test 集平均损失，未评估为 0 |
+| message | 错误或状态信息 |
+| train_accuracies / val_accuracies / learning_rates | 曲线数据，learning_rates 每 epoch 记录 |
+| confusion_matrix / pr_curve / f1_curve | 嵌套结构定义见 [confusion_matrix_calculator.md](./confusion_matrix_calculator.md) §3 |
+| timing | total_seconds、avg_epoch_seconds、avg_batch_seconds、epoch_times |
+| exported_files | 本次训练导出的文件路径列表 |
+
+## 4. API 参考
+
+### 4.1 构造与析构
+
+```cpp
+DAGTrainer();
+~DAGTrainer();
+DAGTrainer(const DAGTrainer&) = delete;
+DAGTrainer& operator=(const DAGTrainer&) = delete;
+```
+
+DAGState 完整类型只在 .cpp 可见，析构与构造在 .cpp 定义。禁拷贝（unique_ptr 成员）。
+
+### 4.2 build
+
+```cpp
+mylib::result<void> build(const NetworkConfig& config,
+                          const data::Dataset* dataset = nullptr);
+```
+
+| 参数 | 说明 |
+|---|---|
+| config | 网络配置（算子、连接、loss） |
+| dataset | 可选，用于 num_classes="auto" 推断 |
+
+处理流程（与实现一致）：
+
+1. 保存 config_ 副本。dataset 是 DetectDataset 且 num_classes()>0 时，把 detect_head 的 `num_classes="auto"`（或 -1、负 double）替换成实际类别数。
+2. 仍无法解析（<=0）的 detect_head 连同其 connections 一起移除，打告警。
+3. DAGBuilder::build 构建 DAG；connections 与 name→index 取构建产物里的生效边（融合后）。
+4. config.loss.type 为空报错；LossRegistry::create 创建损失。
+5. 把 detect_head 的 num_classes、reg_max 注入 loss 参数，调 loss_fn_->setup。
+
+失败值：
+
+| 失败点 | 返回 |
+|---|---|
+| 数据集类别数为 0 | `invalid_argument` |
+| 损失函数类型为空 | `invalid_argument` |
+| DAG 构建失败 | 转发 DAGBuilder 错误码，消息前缀 `DAGTrainer::build: DAG 构建失败（…）` |
+| 损失创建失败 | 转发 LossRegistry 错误码（通常 not_found） |
+| 损失 setup 失败 | 转发损失实现错误码 |
+
+### 4.3 run(dataset, cfg)
+
+```cpp
+mylib::result<TrainResult> run(const data::Dataset& dataset, const TrainConfig& cfg);
+```
+
+⚠️ 返回约定与 [trainer.md](./trainer.md) 相同：外层 result 恒为 success，TrainResult::ok 才是成败。失败点全部转成 `ok=false` 加 message 提前返回，包括：DAG 未构建、损失未初始化、DAG 无算子、权重初始化失败、参数注册失败、批次加载失败、数据集为空、整批输出无法按样本边界切分、损失/梯度计算失败、样本梯度尺寸不匹配、优化器 step 失败、检查点保存失败。val 与 test 评估失败只写 message 不中断。
+
+主流程（与实现一致）：
+
+1. 混合精度：autocast 且非 CPU 才激活 precision_scope 与 [grad_scaler.md](./grad_scaler.md)；autocast 且 CPU 打告警并按 no-op 处理。
+2. 分配器覆盖注入 Yolov8Loss（见 §5.4）。
+3. `std::mt19937(cfg.seed)` 逐算子 init_params 随机初始化权重（setup 只建结构不填值）。
+4. device_ = cfg.device，GPU 算子 set_compute_device。
+5. 建 Optimizer（kind 按 cfg.optimizer 映射）与 LRScheduler（total_epochs=cfg.epochs，warmup 三键直通），注册全部参数并同步收集 train_params 供 scaler 解除点使用。
+6. DataLoader(batch_size, shuffle=true, seed) 加载 train split（无标记回退全集）。
+7. 逐 epoch：lr_scheduler.step → 逐批训练（§5.2）→ epoch 平均损失入 losses → 周期检查点 → val 评估与可视化 → best 导出。
+8. 收尾：指标计算与 fill_result、图表生成、result.ok=true、test 评估与可视化、final 导出、耗时统计。
+
+### 4.4 run(cfg)
+
+```cpp
+mylib::result<TrainResult> run(const TrainConfig& cfg);
+```
+
+从 config_.dataset 经 DatasetRegistry 自动建数据集，detect_head 的 num_classes 为 auto/-1 时用数据集类别数重建 DAG，随后转调 run(dataset, cfg)。失败点（同为 success 加 message）：DAG 未构建、config.dataset.type 为空、数据集创建失败、重建 DAG 失败。
+
+### 4.5 私有方法
+
+| 方法 | 说明 |
+|---|---|
+| forward_impl_ | 纯推理前向（no_grad），按拓扑执行，GPU 路径失败回退 CPU，返回终端算子名 |
+| evaluate_loss | 逐样本前向 + loss_fn_->compute 求平均；空索引或无有效样本返回 `invalid_argument` |
+| run_inference_vis_ | 检测数据集推理可视化：前向 → yolov8_decode 解码 → 画图保存，可选收集检测指标 |
+
+## 5. 行为详解
+
+### 5.1 错误码对照
+
+| 通道 | 取值 |
+|---|---|
+| build | `invalid_argument`（类别数 0、loss.type 空），其余转发 |
+| run 的外层 result | 恒 success |
+| run 的 TrainResult::ok | true 表示完成，false 看 message |
+| evaluate_loss | `invalid_argument`（空索引、无有效样本） |
+| val/test 评估失败 | 写 message，训练继续，ok 仍 true |
+| best 导出失败 | 仅 `_err` 日志，训练继续 |
+| final 导出失败 | 仅丢弃返回值，不写 message |
+
+### 5.2 训练循环
+
+按 loss 类型分两条路径：
+
+| 路径 | 前向 | 损失与梯度 | 反向 |
+|---|---|---|---|
+| 检测（loss_fn_->type()=="yolov8"） | 整批堆 [B,C,H,W] 一次前向 | 逐样本切片 compute/gradient，梯度清洗（非有限置 0）后乘 1/nb 批均值 | 整批一次 backward_once |
+| 通用/回归 | 逐样本前向（3D 输入补 batch 维） | 逐样本 compute/gradient，输出梯度乘 1/nb | 逐样本 backward_once |
+
+检测路径的 denom_scope="batch"（Yolov8Loss）时走两遍协议：pass1 逐样本 compute 收集批分母（每样本恰好一次真实 assign），pass2 逐样本 gradient 消费缓存，样本序严格一致。nb==1 时跳过 1/nb 乘法，保持单样本位级。
+
+每批收尾：scaler 解除点（unscale_and_check）→ optimizer.step()（丢步则跳过）→ optimizer.zero_grad()。日志每 log_every 批一行，epoch 结束固定一行汇总，每 100 epoch 额外落一条 _log 副本。
+
+### 5.3 混合精度与 GPU 编排
+
+混合精度 OFF 轨（autocast=false，缺省）全程 S≡1、分支短路，与不接 scaler 逐位一致。ON 轨仅 GPU：缩放点在梯度清洗与 1/nb 之后、store 之前；解除点在 optimizer.step 之前，顺序不可换，理由见 [grad_scaler.md](./grad_scaler.md) §1。
+
+GPU 路径（device=RHI）按 T-P1A 三段式组织前向：Prologue 在开批前完成输入与权重上行，Compute 段只做 GPU↔GPU 数据交换、禁止 PCIe IO，Epilogue 在关批后取终端预测。中间层需要 CPU 数据时先关批下载再重开批（拆批计数进诊断），前层只有 CPU 时支持关批窗口内批量预上传。GPU 算子失败自动回退 CPU forward。
+
+### 5.4 分配器注入优先级
+
+仅对 loss::Yolov8Loss 生效，优先级从高到低：
+
+1. cfg.assigner_params（程序注入，最高）。
+2. cfg 的 optional 显式覆盖（assigner、top_boost_*、boost_ema、soft_gamma、soft_floor、align_ema、falloff_boost），仅本次生效。
+3. 网络 JSON 的 loss.params（build 期已 setup，配置权威）。
+4. 模块内建默认。
+
+optional 全空时注入 map 为空，Yolov8Loss::setup 的累积语义保证 JSON 配置不被结构体默认值反向覆盖。
+
+### 5.5 评估、指标与可视化
+
+val：每 val_interval epoch 取 indices_by_split("val")（空回退 train），打乱后按 val_samples 截断，evaluate_loss 求平均写入 val_losses/val_epochs。evaluate_loss 期间 Yolov8Loss 进 eval 模式（分配器浅拷贝，评估不推进状态机），inference_mode_ 置位不清 router，收尾恢复。检测损失按 nGT 分层打 `[VAL-STRATA]` 日志（nGT=1、2-4、>=5 三桶）。
+
+val/test 的推理可视化只对 DetectDataset 生效：PostProcessor 用 "yolov8_decode"（conf_threshold 取 val_conf/test_conf，IoU 0.45，max_detections 300），保存路径 val 优先 vis_dir，空则 ModelManager 的验证目录；test 保存到模型根目录。metrics_collector 非空时同步收集检测结果供混淆矩阵/PR/F1 使用。
+
+收尾按 vis_cfg 开关计算混淆矩阵、PR、F1 并 fill_result，随后 TrainingVisualizer::generate_all 出图。
+
+### 5.6 检查点与导出
+
+| 产物 | 触发 | 命名 | 失败处理 |
+|---|---|---|---|
+| 检查点 | save_every>0 且整除且目录非空 | `checkpoint_dir/epoch_<N>.json`（固定 json，带 CheckpointMetadata{N, avg_loss}） | 中断训练，message 返回 |
+| best 导出 | export_cfg.enabled 且 metric 创新低 | `<name>_best`，全 formats，目录空取 ModelManager 默认基目录 | 仅告警 |
+| final 导出 | enabled 且 export_on_finish | `<name>_final` | 静默 |
+
+best 的 metric 口径：本轮成功拿到 val_loss 就只看 val_loss，否则回退训练 avg_loss。磁盘上的 _best 是历史最优快照，导出路径只在首次成功时记入 exported_files，避免重复行。
+
+**类别标签落盘（2026-10-14，r1）**：train_yolov8 demo 在训练启动后把数据集类别名写入 `checkpoint_dir/class_name.txt`（每行一个、按 class id 升序，来源 `DetectDataset::class_names()`——NDJSON/COCO 两路、稠密 id 对齐；数据集无元数据则该表为空不写）。加载侧 `ModelManager::load_class_names(model_name)` 逐行读取（去行尾 `\r`、保留名内空格），文件缺失返回空表→调用方回退显示 `cls<id>` 数值，文件存在但打不开报 `io_error`。
+
+**_best/_final 扫描优先级（2026-10-14，r1）**：`ModelManager::list_models()` 除 `<name>.<ext>` 外也识别训练产出的 `<name>_best.<ext>`/`<name>_final.<ext>`（onnx/json/bin 同理），同目录同扩展名多候选按 **_best > 无后缀 > _final** 取首个（`ModelInfo.path`/`file_size`/`file_name` 均体现该优先级）；`resolve_model_file(model_name, format)` 提供同样优先级的单文件解析，全缺返回 `not_found`。
+
+## 6. 完整示例
+
+示例未在本环境编译，属源码推导。
+
+### 6.1 自动数据集训练
+
+```cpp
+#include "AI/neural_network/training/dag_trainer.h"
+#include "AI/neural_network/core/config.h"
+
+using AI::neural_network::NetworkConfig;
+using AI::neural_network::training::DAGTrainer;
+using AI::neural_network::training::TrainConfig;
+using AI::neural_network::training::TrainResult;
+
+int train_auto(const NetworkConfig& net_cfg) {
+    DAGTrainer trainer;
+    auto built = trainer.build(net_cfg);          // num_classes="auto" 待 run(cfg) 解析
+    if (!built.ok()) return 1;
+
+    TrainConfig cfg;
+    cfg.epochs = 50;
+    cfg.batch_size = 16;
+    cfg.optimizer = "adamw";
+    cfg.lr_scheduler_type = "cosine";
+    cfg.val_interval = 5;
+    cfg.test_on_finish = true;
+    cfg.export_cfg.enabled = true;
+    cfg.export_cfg.formats = {"json"};
+
+    auto result = trainer.run(cfg);               // 外层恒 success
+    if (!result.ok()) return 2;
+    const TrainResult& r = result.value();
+    return r.ok ? 0 : 3;                          // false 时看 r.message
+}
+```
+
+### 6.2 显式数据集与导出覆盖
+
+```cpp
+#include "AI/neural_network/training/dag_trainer.h"
+#include "AI/neural_network/data/dataset.h"
+
+#include <any>
+#include <string>
+
+using AI::neural_network::NetworkConfig;
+using AI::neural_network::data::Dataset;
+using AI::neural_network::training::DAGTrainer;
+using AI::neural_network::training::TrainConfig;
+
+int train_with_dataset(const NetworkConfig& net_cfg, const Dataset& ds) {
+    DAGTrainer trainer;
+    if (!trainer.build(net_cfg, &ds).ok()) return 1;   // 显式传数据集解析类别数
+
+    TrainConfig cfg;
+    cfg.autocast = false;                              // CPU 训练保持默认轨
+    cfg.assigner = std::string("cqglw_taa");           // 显式覆盖分配器
+    cfg.soft_floor = 0.5f;
+    cfg.assigner_params["topk"] = 13;                  // 最高优先
+
+    auto result = trainer.run(ds, cfg);
+    return (result.ok() && result.value().ok) ? 0 : 2;
+}
+```
+
+## 7. 常见问题
+
+**Q：run 返回 ok() 为 true，为什么还要看 TrainResult::ok？**
+
+外层 result 恒 success，所有训练期错误都折成 `ok=false` 加 message。两个都查才不会漏。
+
+**Q：num_classes="auto" 什么时候生效？**
+
+build 传入 DetectDataset 时当场解析；用 run(cfg) 时先建数据集再重建 DAG 解析。解析不出来（<=0）的 detect_head 会被连同连接一起移除，网络少了检测头要留意告警。
+
+**Q：为什么训练前要 init_params？**
+
+算子 setup 只分配结构不填随机值，权重全 0 会让 backbone 输出全 0、DFL 恒 uniform。run 入口统一按 cfg.seed 随机初始化。
+
+**Q：val 集为空或评估失败会中断训练吗？**
+
+不会。val 为空回退 train 抽样；评估失败只写 message。best 判定在没有 val_loss 的轮次回退训练 avg_loss。
+
+**Q：_best 和 _final 有什么区别？**
+
+_best 是历史最优 metric 的快照，创新低就覆盖；_final 是训练结束时的权重。两者都按 export_cfg.formats 全格式导出，路径记入 exported_files。
+
+**Q：autocast 在 CPU 上会怎样？**
+
+打一条告警后按 no-op 处理，precision_scope 与 GradScaler 都不激活，训练结果与 autocast=false 一致。
+
+**Q：导出失败为什么有时中断有时只告警？**
+
+检查点保存失败中断（保证训练状态可恢复性），best/final 导出失败不中断（导出是增量产物，后续轮次还能覆盖出正确结果）。

@@ -91,6 +91,11 @@ public:
     // 数据集类别数（从 annotations 中 max(class_id) + 1）
     int num_classes() const { return num_classes_; }
 
+    // 类别名列表（按稠密化后 class_id 0..N-1 升序，与 boxes.class_id / num_classes 语义一致）
+    // 来源：COCO annotations 的 categories 元数据（NDJSON 转换时写入）；
+    // 元数据缺失时为空向量（调用方回退显示 cls 数值）
+    const std::vector<std::string>& class_names() const override { return class_names_; }
+
     // 只读访问器：实际生效的图像目录（供测试做「真图就绪」结构性断言，不改任何行为）
     const std::filesystem::path& images_dir() const { return images_dir_; }
 
@@ -120,6 +125,11 @@ private:
     // 解析 COCO annotations
     mylib::result<void> load_annotations_(const std::filesystem::path& coco_path);
 
+    // 从 COCO categories 元数据填充 class_names_（在 densify_class_ids 之后调用，
+    // 依赖 dense_orig_ids_ 还原「稠密 id → 原始 category_id → 名字」）
+    // categories 缺失/无类别名时保持空向量（调用方回退显示 cls 数值）
+    void fill_class_names(const parser::json::json_value& categories);
+
     // 加载图像并执行 YOLOv8 letterbox 预处理（对齐旧分支）
     core::aligned_vector<float> load_and_letterbox(size_t index) const;
 
@@ -138,6 +148,8 @@ private:
     size_t img_size_;
     size_t cache_size_;
     int num_classes_ = 0;
+    std::vector<std::string> class_names_;  // 类别名（稠密化后 id 升序，可能为空）
+    std::vector<int> dense_orig_ids_;       // 稠密 id i 对应的原始 category_id（densify 时填充）
 
     // LRU 缓存（mutable 允许 const get() 修改）
     mutable cache_list_t cache_list_;

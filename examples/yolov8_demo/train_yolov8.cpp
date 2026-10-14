@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <algorithm>
 #include <sstream>
@@ -702,6 +703,26 @@ static void start_training(TrainAppConfig& app_cfg) {
 
     LOG_INFO("模型保存目录: {}", app_cfg.checkpoint_dir);
     LOG_INFO("可视化目录: {}", app_cfg.vis_dir);
+
+    // 写出类别名清单（每行一个，按 class id 升序），供推理侧 load_class_names 读取；
+    // 数据集无类别名元数据时跳过（推理侧回退显示 cls 数值）
+    {
+        const auto& cls_names = dataset.value()->class_names();
+        if (!cls_names.empty()) {
+            std::ofstream cnf(app_cfg.checkpoint_dir + "/class_name.txt",
+                              std::ios::trunc | std::ios::binary);
+            if (cnf.is_open()) {
+                for (const auto& cn : cls_names) cnf << cn << "\n";
+                LOG_INFO("类别名已写出: {} ({} 类)",
+                         app_cfg.checkpoint_dir + "/class_name.txt", cls_names.size());
+            } else {
+                LOG_WARN("类别名写出失败（无法打开）: {}",
+                         app_cfg.checkpoint_dir + "/class_name.txt");
+            }
+        } else {
+            LOG_WARN("数据集未提供类别名元数据，跳过写出 class_name.txt");
+        }
+    }
 
     // 构建训练配置
     TrainConfig train_cfg = build_train_config(app_cfg);

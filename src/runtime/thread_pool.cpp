@@ -156,9 +156,13 @@ namespace runtime
 
     /**
      * @brief 析构函数：自动关闭线程池
+     *
+     * 析构期间禁止打印日志：日志模块同为静态对象，退出期其析构顺序
+     * 早于本单例时，worker 线程再调 print 会访问已析构对象（0xC0000005）。
      */
     thread_pool::~thread_pool()
     {
+        suppress_log_.store(true, std::memory_order_release);
         if (initialized_)
         {
             shut_down();
@@ -175,13 +179,17 @@ namespace runtime
      */
     void thread_pool::worker_loop(bool is_core, size_t thread_index)
     {
-        if (is_core)
+        // 析构期（suppress_log_ 置位）不打印：防日志模块静态析构竞态
+        if (!suppress_log_.load(std::memory_order_acquire))
         {
-            print(MES::_log, "<Thread_pool> 核心线程" + std::to_string(thread_index) + "启动");
-        }
-        else
-        {
-            print(MES::_log, "<Thread_pool> 临时线程启动");
+            if (is_core)
+            {
+                print(MES::_log, "<Thread_pool> 核心线程" + std::to_string(thread_index) + "启动");
+            }
+            else
+            {
+                print(MES::_log, "<Thread_pool> 临时线程启动");
+            }
         }
 
         while (true)
@@ -227,13 +235,17 @@ namespace runtime
 
             try
             {
-                if (is_core)
+                // 析构期不打印任务执行日志（同上防静态析构竞态）
+                if (!suppress_log_.load(std::memory_order_acquire))
                 {
-                    print(MES::_log, "<Thread_pool> 核心线程" + std::to_string(thread_index) + "执行任务");
-                }
-                else
-                {
-                    print(MES::_log, "<Thread_pool> 临时线程执行任务");
+                    if (is_core)
+                    {
+                        print(MES::_log, "<Thread_pool> 核心线程" + std::to_string(thread_index) + "执行任务");
+                    }
+                    else
+                    {
+                        print(MES::_log, "<Thread_pool> 临时线程执行任务");
+                    }
                 }
                 task();
             }
@@ -245,10 +257,12 @@ namespace runtime
                     std::rethrow_exception(std::current_exception());
                 }
                 catch (const std::exception& e) {
-                    print(MES::_err, "<Thread_pool> 发生未捕获的异常: what={}", e.what());
+                    if (!suppress_log_.load(std::memory_order_acquire))
+                        print(MES::_err, "<Thread_pool> 发生未捕获的异常: what={}", e.what());
                 }
                 catch (...) {
-                    print(MES::_err, "<Thread_pool> 发生未捕获的异常(非std::exception)");
+                    if (!suppress_log_.load(std::memory_order_acquire))
+                        print(MES::_err, "<Thread_pool> 发生未捕获的异常(非std::exception)");
                 }
             }
 

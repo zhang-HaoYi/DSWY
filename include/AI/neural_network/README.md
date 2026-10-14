@@ -85,14 +85,17 @@ AI/neural_network/
 │   ├── dag_trainer.h            # DAG 训练器（GPU forward/backward 接入 + 命令批录）
 │   └── assigner.h               # 目标分配器基类（AssignerResult 含 target_weights）+ TaskAlignedAssigner
 ├── data/                        # 数据加载
-│   ├── dataset.h                # Dataset / Sample / Batch / DataLoader（含 indices_by_split 统一划分接口）
+│   ├── dataset.h                # Dataset / Sample / Batch / DataLoader（含 indices_by_split 统一划分接口 + class_names 默认空表虚函数）
 │   ├── ndjson_dataset.h         # NDJSON 文本数据集
-│   ├── detect_dataset.h         # 检测数据集（OpenCV 流式加载 + LRU 缓存 + YOLOv8 letterbox + split 过滤 + indices_by_split override）
+│   ├── detect_dataset.h         # 检测数据集（OpenCV 流式加载 + LRU 缓存 + YOLOv8 letterbox + split 过滤 + indices_by_split override + class_names 访问器）
+│   ├── letterbox.h              # 公共 letterbox 正/逆变换（letterbox_bgr_to_nchw + unletterbox/map_box_back，训练推理共用，逐位等同原 DetectDataset 私有实现）
 │   ├── ndjson_converter.h       # NDJSON → COCO 格式转换
 │   └── dataset_registry.h       # 配置驱动数据集注册（见 registry/）
 ├── inference/
-│   ├── inference_engine.h       # 推理引擎（GPU forward 接入 + 线性链 + DAG 模式 + DFL decode + NMS）
+│   ├── inference_engine.h       # 推理引擎（GPU forward 接入 + 线性链 + DAG 模式 + DFL decode + NMS；load 支持 DAG 检查点 load_into，save 仅线性链）
 │   └── post_processor.h         # PostProcessor 抽象 + PostProcessorRegistry（none/classify_softmax_topk/detect_dfl_nms 可插拔解码）
+├── models/
+│   └── model_manager.h          # 模型目录管理（list_models 扫描 <name>/_best/_final 三候选，_best > 无后缀 > _final；resolve_model_file；load_class_names 读 class_name.txt）
 ├── runtime/                     # 运行时
 │   ├── runtime_scheduler.h      # DAG 并发调度器
 │   ├── dag_node.h               # DAG 节点

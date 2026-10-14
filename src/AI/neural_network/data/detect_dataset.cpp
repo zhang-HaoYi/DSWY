@@ -8,6 +8,7 @@
 // - 支持按 split 字段（train/val/test）过滤加载
 
 #include "AI/neural_network/data/detect_dataset.h"
+#include "AI/neural_network/data/letterbox.h"
 
 #include "message/print.hpp"
 #include "parser/json/json_value.h"
@@ -108,12 +109,39 @@ void DetectDataset::densify_class_ids() {
     std::unordered_map<int, int> remap;
     int next = 0;
     for (int id : ids) remap[id] = next++;
+    dense_orig_ids_.clear();
+    dense_orig_ids_.resize(remap.size(), -1);
+    for (const auto& [orig, dense] : remap) dense_orig_ids_[dense] = orig;
     for (auto& img : images_) {
         for (auto& b : img.boxes) {
             if (b.class_id < 0) continue;
             auto it = remap.find(b.class_id);
             b.class_id = (it != remap.end()) ? it->second : -1;
         }
+    }
+}
+
+// 从 COCO categories 元数据填充 class_names_（在 densify_class_ids 之后调用）：
+// 稠密 id i → dense_orig_ids_[i]（原始 category_id）→ categories 中 name 字段。
+// categories 缺失/无类别名时保持空向量（调用方回退显示 cls 数值）。
+void DetectDataset::fill_class_names(const parser::json::json_value& categories) {
+    class_names_.clear();
+    if (!categories.is_array()) return;
+
+    // 原始 category_id → 类别名
+    std::unordered_map<int, std::string> id2name;
+    for (const auto& cat : categories.as_array()) {
+        if (!cat.is_object()) continue;
+        if (!cat["id"].is_number() || !cat["name"].is_string()) continue;
+        id2name[static_cast<int>(cat["id"].as_number())] = cat["name"].as_string();
+    }
+    if (id2name.empty()) return;
+
+    // 按稠密 id 升序展开（与 boxes.class_id / num_classes 对齐）
+    class_names_.resize(dense_orig_ids_.size());
+    for (size_t dense = 0; dense < dense_orig_ids_.size(); ++dense) {
+        auto it = id2name.find(dense_orig_ids_[dense]);
+        class_names_[dense] = (it != id2name.end()) ? it->second : "";
     }
 }
 
@@ -277,8 +305,10 @@ mylib::result<DetectDataset> DetectDataset::load_coco(
           images.size(), n_train, n_val, n_test);
 
     // 使用私有构造函数直接构建（避免重复解析 JSON）
-    return mylib::result<DetectDataset>::success(
-        DetectDataset(std::move(images), images_dir, img_size, cache_size));
+    DetectDataset ds(std::move(images), images_dir, img_size, cache_size);
+    // 填充类别名（稠密 id 升序；categories 缺失时保持空向量）
+    ds.fill_class_names(root["categories"]);
+    return mylib::result<DetectDataset>::success(std::move(ds));
 }
 
 // 获取已加载数据中各 split 的图像数
@@ -357,7 +387,6 @@ void DetectDataset::clear_cache() const {
 
 core::aligned_vector<float> DetectDataset::load_and_letterbox(size_t index) const {
     const auto& img_info = images_[index];
-    size_t flat_size = 3u * img_size_ * img_size_;
 
     if (!img_info.file_name.empty()) {
         auto ip = images_dir_ / img_info.file_name;
@@ -365,36 +394,16 @@ core::aligned_vector<float> DetectDataset::load_and_letterbox(size_t index) cons
 #ifdef USE_OPENCV
             cv::Mat img = cv::imread(ip.string(), cv::IMREAD_COLOR);
             if (!img.empty()) {
-                int w = img.cols;
-                int h = img.rows;
-
-                // letterbox：等比缩放后居中，四周灰色 padding
-                float lb_scale = static_cast<float>(img_size_) / static_cast<float>(std::max(w, h));
-                int new_w = static_cast<int>(w * lb_scale);
-                int new_h = static_cast<int>(h * lb_scale);
-                int pad_x = static_cast<int>((img_size_ - new_w) / 2);
-                int pad_y = static_cast<int>((img_size_ - new_h) / 2);
-
-                core::aligned_vector<float> resized(flat_size, 114.0f / 255.0f);  // 灰色 padding
-                const unsigned char* px = img.data;
-                for (int c = 0; c < 3; ++c) {
-                    for (int nh = 0; nh < new_h; ++nh) {
-                        int sh = nh * h / new_h;  // 最近邻采样源行
-                        for (int nw = 0; nw < new_w; ++nw) {
-                            int sw = nw * w / new_w;  // 最近邻采样源列
-                            // OpenCV BGR → RGB 通道交换
-                            int src_c = 2 - c;
-                            int src_idx = (sh * w + sw) * 3 + src_c;
-                            size_t dst_idx = static_cast<size_t>(c) * img_size_ * img_size_
-                                           + static_cast<size_t>(nh + pad_y) * img_size_
-                                           + static_cast<size_t>(nw + pad_x);
-                            if (src_idx < w * h * 3) {
-                                resized[dst_idx] = px[src_idx] / 255.0f;
-                            }
-                        }
-                    }
+                // 委托公共 letterbox 实现（训练/推理同源，语义与原实现逐位一致）
+                // 输入为 HWC uint8 BGR（OpenCV 默认布局），输出 NCHW float [0,1] RGB
+                letterbox_meta meta;
+                auto lb = letterbox_bgr_to_nchw(img.data, img.cols, img.rows,
+                                                img_size_, meta);
+                if (lb.ok()) {
+                    return std::move(lb.value());
                 }
-                return resized;
+                // 公共实现异常输入时落回占位噪声（理论不可达：imread 成功则宽高 > 0）
+                print(MES::_war, "letterbox 变换失败: {}", lb.message());
             }
 #else
             print(MES::_war, "OpenCV 未启用，无法加载图像: {}", ip.string());
@@ -542,6 +551,9 @@ mylib::result<void> DetectDataset::load_annotations_(
         }
     }
     num_classes_ = static_cast<int>(class_ids.size());
+
+    // 填充类别名（稠密 id 升序；categories 缺失时保持空向量）
+    fill_class_names(root["categories"]);
 
     // 统计 split 分布
     size_t n_train = 0, n_val = 0, n_test = 0;
