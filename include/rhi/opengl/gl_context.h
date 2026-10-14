@@ -25,6 +25,18 @@ namespace opengl {
     // 前向声明
     class gl_device;
 
+#ifdef USE_GLFW
+    // GLFW错误回调：记录最后一次错误码与描述，供窗口创建失败时给出可定位的诊断
+    // （典型：65542 GLFW_API_UNAVAILABLE = "WGL: The driver does not appear to support OpenGL"，
+    //  常见于远程/虚拟屏会话——活动桌面落在虚拟显示适配器上，无 OpenGL ICD 可绑定）
+    inline int& glfw_last_error_code() { static int code = 0; return code; }
+    inline std::string& glfw_last_error_desc() { static std::string desc; return desc; }
+    inline void glfw_error_callback(int code, const char* desc) {
+        glfw_last_error_code() = code;
+        glfw_last_error_desc() = desc ? desc : "";
+    }
+#endif
+
     // OpenGL上下文实现
     class gl_context : public context {
     public:
@@ -45,7 +57,8 @@ namespace opengl {
 #ifdef USE_GLFW
             print(MES::_inf, "<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...");
 
-            // 初始化GLFW
+            // 初始化GLFW（回调先注册，确保 init/create 阶段错误均被捕获）
+            glfwSetErrorCallback(glfw_error_callback);
             if (!glfwInit()) {
                 print(MES::_err, "<OpenGL_Context> GLFW初始化失败");
                 return false;
@@ -59,9 +72,19 @@ namespace opengl {
             glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE); // 隐藏窗口
 
             // 创建隐藏窗口用于OpenGL上下文
+            glfw_last_error_code() = 0;
+            glfw_last_error_desc().clear();
             m_window = glfwCreateWindow(1, 1, "OpenGL Context", nullptr, nullptr);
             if (!m_window) {
                 print(MES::_err, "<OpenGL_Context> 创建GLFW窗口失败");
+                print(MES::_err, "<OpenGL_Context> GLFW错误: code=" + std::to_string(glfw_last_error_code()) +
+                      " desc=" + (glfw_last_error_desc().empty() ? "<无>" : glfw_last_error_desc()));
+                // 65542(GLFW_API_UNAVAILABLE)/65550(GLFW_PLATFORM_UNAVAILABLE)：WGL 无可用 OpenGL 驱动，
+                // 典型诱因是活动桌面落在远程/虚拟显示适配器上（如远程控制的虚拟屏）
+                const int ec = glfw_last_error_code();
+                if (ec == GLFW_API_UNAVAILABLE || ec == GLFW_PLATFORM_UNAVAILABLE) {
+                    print(MES::_err, "<OpenGL_Context> 如为虚拟屏，请切换至物理显示器使用");
+                }
                 glfwTerminate();
                 return false;
             }

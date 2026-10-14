@@ -3,7 +3,17 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-12
+**更新日期**: 2026-10-14
+
+## [Unreleased] - 2026-10-14
+
+### ✨ Added
+
+- **feat(rhi/opengl) · GL 上下文创建失败诊断增强（GLFW 错误回调 + 虚拟屏提示）**：
+  - 背景：远程控制（UU远程等）会话中，活动桌面切到虚拟显示适配器（无 OpenGL ICD），`glfwCreateWindow` 静默返回 null，日志仅有「创建GLFW窗口失败」无法定位
+  - `gl_context.h` 新增 `glfw_error_callback`（记录最后错误码与描述），在 `glfwInit` 前注册，窗口创建失败时输出完整 GLFW 错误
+  - 当错误码为 `GLFW_API_UNAVAILABLE`(65542)/`GLFW_PLATFORM_UNAVAILABLE`(65550) 时，额外输出「如为虚拟屏，请切换至物理显示器使用」提示
+  - 仅新增诊断日志，真空跑/回退行为零改动；DX12 实测不受影响（D3D12CreateDevice 与桌面适配器无关，含 WARP 兜底），无需同款提示
 
 ## [Unreleased] - 2026-10-12
 

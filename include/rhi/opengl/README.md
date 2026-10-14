@@ -18,7 +18,7 @@
 | 文件 | 功能描述 |
 |------|----------|
 | [gl_command.h](gl_command.h) | 命令缓冲区和命令池实现，用于录制渲染命令 |
-| [gl_context.h](gl_context.h) | OpenGL 上下文管理，支持独立模式和窗口绑定模式 |
+| [gl_context.h](gl_context.h) | OpenGL 上下文管理，支持独立模式和窗口绑定模式。创建失败时经 `glfw_error_callback` 输出完整 GLFW 错误；65542/65550（无可用 OpenGL 驱动）时提示「如为虚拟屏，请切换至物理显示器使用」（远程/虚拟屏会话根因，详见 CONTEXT.md 已修条目） |
 | [gl_descriptor_set.h](gl_descriptor_set.h) | 描述符集布局、描述符集和描述符池实现 |
 | [gl_device.h](gl_device.h) | 设备抽象，包含帧缓冲区、渲染通道、交换链、同步对象 |
 | [gl_multi_gpu.h](gl_multi_gpu.h) | 多 GPU 枚举和选择（OpenGL 模拟模式） |
