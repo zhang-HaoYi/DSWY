@@ -241,6 +241,27 @@ uint64_t gpu_prologue_upload_bytes();
 //   "grad_epilogue"    — 梯度 Epilogue（pending 参数梯度 multi 读回）
 //   "cpu_taa_loss"     — CPU TAA loss/grad（含切片与梯度写回）
 //   "opt_step"         — optimizer.step + zero_grad
+// 以上 7 个为 R8 基线稳定键（累计口径不可变）；R9 未计时段归因新增键（2026-10-15，
+// 均为「区域整墙钟 − 区间内其余各键增量」的独占口径，嵌套不重复计）：
+//   "fwd_overhead"     — 前向未计时段（forward_once 整墙钟减嵌套键：路由清理/
+//                        依赖解析/算子录制/关批外预传/回退下载等）
+//   "bwd_overhead"     — 反向未计时段（backward_once 整墙钟减嵌套键：Prologue
+//                        终端梯度上行/N3 drain/常驻反向录制与累加/CPU 段等）
+//   "batch_cpu_misc"   — 批级杂务（批循环体整墙钟减嵌套键：整批堆叠/终端切片
+//                        准备/梯度写回 scaler/批日志等）
+//   "epoch_misc"       — 轮级杂务（epoch 体整墙钟减嵌套键：起点调度/汇总打印/
+//                        检查点 val best 导出/on_epoch_end 钩子等）
+// R9 第二轮细拆（bwd_overhead 内部子键，嵌套于 bwd_overhead 自动扣除之）：
+//   "bwd_prologue"     — 反向启动准备段（清残批/终端梯度上行/权重再确认；消费者表
+//                        构建在本 scope 外，归 bwd_overhead）
+//   "bwd_gpu_core"     — GPU 常驻反向路径（dy 解析与自上传/backward_gpu 录制/累加）
+//   "bwd_cpu_path"     — CPU 反向路径（grad_in 取回/旧通道/CPU backward_multi 合并）
+//   "bwd_drain"        — N3/R6 drain 搬运（候选扫描/梯度上行/终态梯度取回）
+// R9 第三轮细拆（bwd_cpu_path 内部子键，嵌套于 bwd_cpu_path 自动扣除之）：
+//   "bwd_grad_fetch"   — 本层 grad_in 梯度读回段（关批/终态梯度预下载在 close_drain
+//                        与 bwd_drain，不计入本键）
+//   "bwd_old_channel"  — 旧通道段（run_gpu_backward + 失败回退 sync 缓存下载）
+//   "bwd_cpu_compute"  — CPU backward_multi 计算 + 上游梯度合并段
 void note_segment_ms(const char* segment, uint64_t ms);
 std::map<std::string, uint64_t> gpu_segment_ms();
 

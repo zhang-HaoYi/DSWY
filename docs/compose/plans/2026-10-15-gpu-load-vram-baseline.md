@@ -62,6 +62,29 @@
 - GL/DX12 的 `stats_summary` 字段不同构（GL 无 bytes），跨端池对比只比趋势不比绝对字段。
 - 工况 B 探针日志中 GL compute_batch 累计 5,259 ms 明显低于工况 A 的 8,782 ms——两工况差异（无 CPU 臂交叉/loss 正常收敛路径）待 T12 统一工况后复核。
 
+## T2-D 追加：未计时段归因（2026-10-15）
+
+第 3 轮迭代归因后 remainder 从 61.9%/67.8% 收敛到 **0.1%**（GL 49ms / DX12 48ms，run 级权重初始化与批次加载）。11 个新独占口径键（登记于 `gpu_path_telemetry.h`，旧 7 键位置零移动）：
+
+| 键 | GL ms | DX12 ms | 占原未计时 | 位置 |
+|---|---|---|---|---|
+| **bwd_cpu_compute** | 18,156 | 18,931 | **59.6% / 38.1%** | dag_trainer.cpp backward_multi+梯度合并 |
+| bwd_old_channel | 5,210 | 9,456 | 17.1% / 19.0% | run_gpu_backward 旧通道+sync |
+| fwd_overhead | 3,377 | **13,129** | 11.1% / 26.4% | forward_once 整段减嵌套 |
+| bwd_gpu_core | 1,494 | 4,792 | 4.9% / 9.6% | GPU 常驻反向路径 |
+| bwd_drain | 1,129 | 2,176 | 3.7% / 4.4% | N3/R6 drain 搬运 |
+| 其余 6 键合计 | ~1,034 | ~1,126 | ~4% | 见 telemetry.h 头注 |
+
+**结论**：
+1. 未计时黑箱主因是 **CPU 反向计算**（`bwd_cpu_compute`，两端均 ≈18-19s/30 轮、与后端无关）——负载优化的下一靶点是 DetectHead/Concat 等 `backward_multi` CPU 核（与 T4 CPU 段并行同域）。
+2. DX12 `fwd_overhead` 为 GL 的 3.9×（13.1s vs 3.4s）——DX12 命令录制/描述符构建显著贵，DX12 侧前向开销值得单独查。
+3. 「区域墙钟−嵌套增量」独占计时模式可复用；禁止同键嵌套（会双计）。
+4. 探针新增 `[vram-attr]` 收口行（total_run、Σ分段、remainder），此后每轮都可看归因完整度。
+5. 归因旁证锚（与基线一致）：GL/DX12 last_loss=5.2340/5.3660、fence_wait_batch_tail=368、weight_reupload=3600。
+
+归因原始日志（本地）：`build/_attr_gl.txt`、`build/_attr_dx12.txt`。
+质量门：PASS（2 处登记注释 P2 已修）。
+
 ## 配套改动（本轮入库）
 
 - `TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义变化）。

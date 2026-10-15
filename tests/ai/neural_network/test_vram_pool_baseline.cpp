@@ -48,6 +48,7 @@
 #include <memory>
 #include <functional>
 #include <cmath>
+#include <chrono>
 
 namespace nn = AI::neural_network;
 using nn::compute::compute_device;
@@ -183,7 +184,12 @@ static bool run_train_probe(rhi::backend_type bt, compute_device dev,
     // epoch=0：训练前基线
     sample_vram(backend_name, 0);
 
+    // ── R9 收口诊断：trainer.run 外层墙钟（含 run 内初始化/收尾）──
+    const auto run_t0 = std::chrono::steady_clock::now();
     auto rr = trainer.run(*ds, cfg);
+    const auto run_t1 = std::chrono::steady_clock::now();
+    const auto total_run_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(run_t1 - run_t0).count());
     if (!rr.ok()) {
         print(MES::_err, "[vram-baseline] 训练失败: {}", rr.message());
         return false;
@@ -198,6 +204,38 @@ static bool run_train_probe(rhi::backend_type bt, compute_device dev,
     if (!rr.value().losses.empty()) {
         print(MES::_inf, "[vram-summary] backend={} first_loss={:.4f} last_loss={:.4f}",
               backend_name, rr.value().losses.front(), rr.value().losses.back());
+    }
+    // ── R9 归因收口行：total_run − Σ全部分段键 = remainder ──
+    // remainder ≈ run() 内 epoch 循环之外的初始化/收尾时间（权重初始化、批次加载、
+    // 末段统计等）；新旧分段键把 epoch 循环拆得越全，remainder 占比越小。
+    {
+        const auto seg = nn::diagnostics::gpu_segment_ms();
+        uint64_t seg_sum = 0;
+        for (const auto& kv : seg) seg_sum += kv.second;
+        const uint64_t rem = total_run_ms > seg_sum ? total_run_ms - seg_sum : 0ull;
+        const double rem_pct = total_run_ms > 0
+            ? 100.0 * static_cast<double>(rem) / static_cast<double>(total_run_ms)
+            : 0.0;
+        auto get = [&seg](const char* k) -> uint64_t {
+            auto it = seg.find(k);
+            return it == seg.end() ? 0ull : it->second;
+        };
+        print(MES::_inf,
+              "[vram-attr] backend={} total_run_ms={} seg_sum_ms={} "
+              "remainder_ms={} remainder_pct={:.1f} "
+              "seg_fwd_overhead_ms={} seg_bwd_overhead_ms={} "
+              "seg_batch_cpu_misc_ms={} seg_epoch_misc_ms={} "
+              "seg_bwd_prologue_ms={} seg_bwd_gpu_core_ms={} "
+              "seg_bwd_cpu_path_ms={} seg_bwd_drain_ms={} "
+              "seg_bwd_grad_fetch_ms={} seg_bwd_old_channel_ms={} "
+              "seg_bwd_cpu_compute_ms={}",
+              backend_name, total_run_ms, seg_sum, rem, rem_pct,
+              get("fwd_overhead"), get("bwd_overhead"),
+              get("batch_cpu_misc"), get("epoch_misc"),
+              get("bwd_prologue"), get("bwd_gpu_core"),
+              get("bwd_cpu_path"), get("bwd_drain"),
+              get("bwd_grad_fetch"), get("bwd_old_channel"),
+              get("bwd_cpu_compute"));
     }
     return true;
 }

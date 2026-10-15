@@ -99,6 +99,39 @@ LRSchedulerKind resolve_lr_kind(const std::string& name) {
     if (name == "exponential") return LRSchedulerKind::Exponential;
     return LRSchedulerKind::None;  // 默认固定学习率
 }
+
+// ── R9 未计时段归因：区域墙钟「独占计时」RAII（纯观测，零语义）──
+// 口径：析构时记 wall(整段墙钟)，再扣除「区间内除本键外全部分段键的累计增量」，
+// 差值记入本键 ⇒ 本键只装该区域内既有键未覆盖的时间。
+// 嵌套安全性：内层键析构先入账，外层快照（同一把遥测锁）自动可见并扣除 ⇒
+// 任意嵌套下 Σ全部分段键 ≈ 覆盖区域墙钟，收口探针的 remainder 不会重复计。
+// 硬约束：不移动任何既有稳定键计时器位置（R8 基线可比）；不改控制流/同步/数据。
+struct attr_segment_timer {
+    const char* key_;
+    std::chrono::steady_clock::time_point t0_;
+    std::map<std::string, uint64_t> s0_;
+    explicit attr_segment_timer(const char* key)
+        : key_(key),
+          t0_(std::chrono::steady_clock::now()),
+          s0_(diagnostics::gpu_segment_ms()) {}
+    ~attr_segment_timer() {
+        const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0_).count();
+        const auto s1 = diagnostics::gpu_segment_ms();
+        uint64_t inner = 0;
+        for (const auto& kv : s1) {
+            if (kv.first == key_) continue;  // 本键自身历史累计不参与扣除
+            auto it = s0_.find(kv.first);
+            const uint64_t before = (it == s0_.end()) ? 0ull : it->second;
+            if (kv.second > before) inner += kv.second - before;
+        }
+        const uint64_t w = wall > 0 ? static_cast<uint64_t>(wall) : 0ull;
+        // 毫秒截断误差下 inner 偶可略超 wall ⇒ 下钳 0（粒度 1ms，不影响归因量级）
+        diagnostics::note_segment_ms(key_, w > inner ? w - inner : 0ull);
+    }
+    attr_segment_timer(const attr_segment_timer&) = delete;
+    attr_segment_timer& operator=(const attr_segment_timer&) = delete;
+};
 } // anonymous namespace
 
 // ==============================================================================
@@ -399,6 +432,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     //   Epilogue  — end_batch **之后**：终端预测 get_as_cpu（调用方在 forward_once 返回后）
     const bool use_gpu = (cfg.device == compute::compute_device::RHI);
     auto forward_once = [&](const Tensor& input_4d, std::string& out_last) -> bool {
+        // R9 归因：前向整段独占计时（内部 prologue_upload/close_drain/compute_batch
+        // 等既有键自动扣除 ⇒ 本键只装前向「未计时段」）
+        attr_segment_timer attr_fwd("fwd_overhead");
         if (!inference_mode_) {
             dag_state_->dag->router.clear();
             dag_state_->grad_router.clear();
@@ -810,6 +846,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     //   Epilogue — end_batch 之后：① flush_param_grads_to_parameters（参数梯度批尾 readback）
     //              ② optimizer.step（CPU）
     auto backward_once = [&](const std::string& last_name) -> bool {
+        // R9 归因：反向整段独占计时（内部 close_drain/compute_batch/grad_epilogue
+        // 等既有键自动扣除；反向 Prologue 终端梯度上行此前本就无键 ⇒ 归入本键）
+        attr_segment_timer attr_bwd("bwd_overhead");
         // T-P1C：与 forward_once 同构的批段控制 —— 中间层 get_as_cpu / run_gpu_backward
         // 的 dX 下载 / sync_cpu_backward_cache 一律先关批再取，下载落批外。
         // DX2 惰性开批：与前向对称，初始未开批。
@@ -839,6 +878,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         // ══════════════════════════════════════════════════════════════════
         // Prologue（begin_batch **之前**）
         // ══════════════════════════════════════════════════════════════════
+        { // R9 归因（第二轮细拆）：反向启动准备段独占计时——清残批/终端梯度上行/
+          // 权重再确认/消费者表构建/辅助 lambda 构造；至循环前闭合。
+            attr_segment_timer attr_bpro("bwd_prologue");
         if (use_gpu) {
             auto& ctx = compute::compute_context::instance();
             if (ctx.available()) {
@@ -919,6 +961,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 // ensure_batch_for_gpu_b 再开（与前向对称，避免空拆批）。
             }
         }
+        }  // ← R9 bwd_prologue 计时结束（辅助 lambda/消费者表在本 scope 外定义，
+            //    供循环内引用；其构造耗时归入 bwd_overhead 残差）
 
         // ── GPU 权威写回的唯一出口（X1 修复）──
         // 原因：`TensorRouter::get_as_cpu()` 的取数顺序是「先 CPU map（size()>0 即返回）、缺失才用
@@ -945,6 +989,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         // 时点：多输入 CPU 算子（Concat/Detect）在反向更早把 CPU 梯度写进各上游之后、
         // 首个 GPU 常驻算子开批之前 —— 此刻一次扫即可覆盖其后整段 GPU 链。
         auto drain_preupload_cpu_upstream_grads = [&]() {
+            // R9 归因（第二轮细拆）：drain 搬运（候选扫描 + CPU→GPU 梯度上行）按调用累计
+            attr_segment_timer attr_drain("bwd_drain");
             if (!use_gpu) return;
             auto& dctx = compute::compute_context::instance();
             if (!dctx.available() || !dctx.dispatcher() || dctx.dispatcher()->is_batching()) {
@@ -1009,6 +1055,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
         }
         auto drain_download_completed_gpu_grads = [&](int current_oi) {
+            // R9 归因（第二轮细拆）：终态 GPU-only 梯度取回（get_as_cpu 下载）按调用累计
+            attr_segment_timer attr_drain("bwd_drain");
             if (!use_gpu) return;
             auto& dctx = compute::compute_context::instance();
             if (!dctx.available() || !dctx.dispatcher() || dctx.dispatcher()->is_batching()) {
@@ -1052,6 +1100,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             // T-P3-1：保持 `== 1`（与改前一致；`<= 1` 会让源算子改走常驻反向，
             // 实测打红 test_gpu_c2f fan-out 门禁 —— 源层仍走下方 run_gpu_backward/CPU，
             // 对 fusion=true 的源 CBS 会记 run_gpu_backward 回退，参数梯度由 CPU 累加，可接受）。
+            { // R9 归因（第二轮细拆）：GPU 常驻反向路径独占计时（dy 解析/自上传/
+              // backward_gpu_tensor 录制/上游累加；内部 bwd_drain/close_drain 自动扣除）
+                attr_segment_timer attr_gpu("bwd_gpu_core");
             if (use_gpu && deps_g.size() == 1 && op->supports_gpu()) {
                 if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
                     auto& ctx = compute::compute_context::instance();
@@ -1244,7 +1295,12 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     // GPU 路径不可用/失败 → 落到下方既有路径（含既有 run_gpu_backward 通道）
                 }
             }
+            }  // ← R9 bwd_gpu_core 计时结束
 
+            { // R9 归因（第二轮细拆）：CPU 反向路径独占计时——grad_in 取回/旧
+              // run_gpu_backward 通道/CPU backward_multi 与上游梯度合并（内部
+              // bwd_drain/close_drain 自动扣除）
+                attr_segment_timer attr_cpu("bwd_cpu_path");
             // CPU 侧取值：CPU 优先，CPU 侧无则自行从 GPU 侧取回一次（get_as_cpu）。
             // 值语义（非引用）：get_as_cpu 可能返回下载得到的临时张量。
             // D2 契约：`has()` 同时覆盖两侧而 `get()` 只查 CPU map ⇒ store_compute 之后
@@ -1258,6 +1314,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 drain_download_completed_gpu_grads(oi);
             }
             const Tensor grad_in = [&]() {
+                // R9 归因（第三轮细拆）：本层梯度读回独占计时（get_as_cpu 下载/取值；
+                // 关批段在 close_drain、终态预下载在 bwd_drain，均已在别键入账）
+                attr_segment_timer attr_fetch("bwd_grad_fetch");
                 diagnostics::download_site_scope site("bwd_grad_in");
                 return dag_state_->grad_router.get_as_cpu(op_name);
             }();
@@ -1271,6 +1330,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             //       过拟合的确定性混沌下被逐轮放大，使末轮 loss 相对 CPU 有偏差（实测
             //       ≈9.8 vs 8.68）；这是异构浮点路径的固有精度差异，非崩溃/功能缺陷。
             auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
+            { // R9 归因（第三轮细拆）：旧通道段——run_gpu_backward（GPU 算完 dX 下载
+              // 回 CPU + 上游合并）与失败回退 sync_cpu_backward_cache 段
+                attr_segment_timer attr_old("bwd_old_channel");
             if (use_gpu && deps.size() <= 1 && op->supports_gpu()) {
                 auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
                 if (gop) {
@@ -1349,7 +1411,11 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     }
                 }
             }
+            }  // ← R9 bwd_old_channel 计时结束
 
+            { // R9 归因（第三轮细拆）：CPU backward_multi 计算 + 上游梯度合并段
+              //（关注 DetectHead/Concat 等 CPU 算子的反向计算与梯度加和成本）
+                attr_segment_timer attr_cc("bwd_cpu_compute");
             // CPU backward 路径（精确，与 CPU 基线同算路）
             auto multi_bwd = op->backward_multi(grad_in);
             if (!multi_bwd.ok()) {
@@ -1386,6 +1452,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     }
                 }
             }
+            }  // ← R9 bwd_cpu_compute 计时结束
             // N3 合并：本 CPU 段写出的 cpu_result 上游 —— 批已关（或刚由
             // bwd_grad_in/bwd_multi_upstream 关掉）⇒ 立刻 drain 批量预传到 GPU，
             // 使随后 GPU 常驻链命中 case1，不再逐算子 bwd_accum_pre 拆批。
@@ -1393,6 +1460,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 end_batch_for_cpu_b("bwd_cpu_grad_write");  // 批已关则 no-op 不计
                 drain_preupload_cpu_upstream_grads();
             }
+            }  // ← R9 bwd_cpu_path 计时结束
         }
         // ══════════════════════════════════════════════════════════════════
         // Epilogue（end_batch_submit **之后**）：Compute 段结束。
@@ -1485,6 +1553,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     // ── 训练循环 ──
     for (int epoch = 0; epoch < cfg.epochs; ++epoch) {
         auto epoch_start = std::chrono::steady_clock::now();
+        // R9 归因：轮级杂务独占计时（批循环与各既有/新增键在内自动扣除 ⇒ 只装
+        // epoch 起点调度 + 汇总/检查点/val/best 导出/on_epoch_end 钩子等轮内杂务）
+        attr_segment_timer attr_epoch("epoch_misc");
 
         // 批次日志窗口 epoch 起点清零：防 log_every=0（批行从不打印导致窗口跨
         // epoch 累积）或任何验证残留进入本 epoch 窗口；窗口只服务显示，零梯度影响
@@ -1499,6 +1570,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         for (size_t bi = 0; bi < batch_count; ++bi) {
             auto batch_start = std::chrono::steady_clock::now();
             const auto& batch = batches[bi];
+            // R9 归因：批级杂务独占计时（fwd/bwd/loss/opt 等键在内自动扣除 ⇒ 只装
+            // 整批堆叠/终端切片准备/梯度写回 scaler/批日志等批内未计时杂务）
+            attr_segment_timer attr_batch("batch_cpu_misc");
 
             // 可视化：显示每次传入网络的 batch 数据（原图 + GT 框）；visualize_every=0 关闭
             if (cfg.visualize && cfg.visualize_every > 0 && !batch.inputs.empty()) {
