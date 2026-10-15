@@ -39,5 +39,7 @@ if(nlohmann_json_FOUND)
 endif()
 
 if(WIN32)
-    target_link_libraries(mylib_CV PUBLIC d3d11 dxgi)
+    # mfplat/mfuuid/mf：enumerate_cameras 的 MF 预筛（MFEnumDeviceSources，实测在 mf.lib，
+    # SDK 10.0.26100 无独立 mfidl.lib）所需
+    target_link_libraries(mylib_CV PUBLIC d3d11 dxgi mfplat mfuuid mf)
 endif()

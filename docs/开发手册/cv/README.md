@@ -49,7 +49,7 @@ include/CV/
 │   ├── gpu_backend_decl.h   # 编译库模式声明（API 面：GpuBackend / ComputeManager）
 │   └── gpu.h                # 便捷入口（initialize / upscale / upscale_by_ratio / cas_sharpen / interpolate_frame(s)），2026-10-02 修复陈旧引用并经 demo 目标验证可编译
 ├── camera/                  # 相机采集
-│   ├── camera_base.h        # CameraBase 基类
+│   ├── camera_base.h        # CameraBase 基类 + enumerate_cameras 相机探测提速实现（2026-10-14：MSMF 提速补调 + MF 预筛 + DSHOW 优先候选 + detach 线程 3s 超时保险 + 全程 cv::Exception 捕获 + 回滚开关 k_use_fast_probe，详见下方「Camera — enumerate_cameras 探测提速」节）
 │   ├── camera_backend_utils.h # 打开提速/验收/兜底权威实现（CV::camera_backend，header-only inline：MSMF 提速 env（须含 HW_ 且在任何 VideoCapture 前）/ 候选序列 DSHOW→CAP_ANY / DSHOW MJPG 唯一 set / 探测+验收帧 cv::Exception 捕获 / 6帧丢2实测 fps / 0.8×验收门 / 兜底重开 / 全败 reset+false；RgbCamera 消费，stereo_camera.cpp 保留本地同源实现——两处语义须保持一致）
 │   ├── rgb_camera.h         # RgbCamera（OpenCV VideoCapture；init 走 camera_backend 候选+验收+兜底，仍不 set 分辨率/帧率，成功日志含后端名+实测 fps）
 │   └── stereo_camera.h      # StereoCamera（双目拼接布局自动判定 + 深度图，实现 src/CV/camera/stereo_camera.cpp）
@@ -194,6 +194,35 @@ cv::Mat frame;
 cam.get_color_image(frame);
 cam.stop();
 ```
+
+### Camera — enumerate_cameras 探测提速（2026-10-14，真机验证「快多了」）
+
+`include/CV/camera/camera_base.h`（纯头 inline，无 .cpp）：`CV::enumerate_cameras(max_probe=10, refresh=false)` 返回可用相机索引列表（static 缓存，mutex 保护）。原实现三缺陷：
+
+| 缺陷 | 后果 |
+|------|------|
+| 逐索引 `VideoCapture(index, CAP_ANY)` 串行探测且**漏调 `ensure_msmf_fast_open()`** | 每个索引走 MSMF 21s/设备级慢路径（`camera_backend_utils.h` 早有权威提速方案，探测函数漏了） |
+| 读帧 `cap.read(frame)` 未接 `cv::Exception` | 流死掉时 OpenCV 抛断言异常，直接 `std::terminate` 崩进程 |
+| 无超时控制 | 单索引卡死（设备被占用/驱动挂起）无限阻塞整个枚举 |
+
+**四层提速（接口与语义完全不变）**：
+
+| 层 | 机制 | 说明 |
+|----|------|------|
+| ① MSMF 提速 | 探测循环前调用 `camera_backend::ensure_msmf_fast_open()` | 幂等，进程内首次 VideoCapture 创建前生效（真机教训：变量名必须含 `HW_`） |
+| ② MF 预筛 | `count_video_inputs_win_mf()`（`MFEnumDeviceSources`，毫秒级无句柄打开）数出系统视频输入设备数 n，探测上界收缩为 `min(max_probe, n+1)`（n>0 时才收缩，+1 余量防 MF/DSHOW 计数差异） | 不存在的索引不再逐个走 MSMF 秒级枚举路径；非 Windows/失败时返回 0，保守不收缩 |
+| ③ 后端候选 | 复用 `camera_backend::backend_candidates()`（Windows 下 `{CAP_DSHOW, CAP_ANY}`，DSHOW 打开数百 ms 优先）；探测**不再 set 分辨率**（stereo 真机教训：分辨率 set 触发流重协商，FOURCC 被重置回 YUY2 掉档甚至 initStream 失败） | 每索引探测限一次打开尝试链 |
+| ④ 超时保险 | 单索引探测包 detach 线程 + shared promise，`k_probe_timeout_ms=3000` 超时即 `_war` 告警并跳过该索引 | **禁用 `std::async`**——其 future 析构会阻塞等待任务完成，超时保护完全失效；detach 线程超时后自主完成并释放资源 |
+
+**异常安全**：`VideoCapture` 构造/打开与读帧全程接 `cv::Exception`（构造抛异常视同"该后端打开失败"继续下一候选）；`probe_index_with_timeout` 的 lambda 主体整体 `try{...}catch(...){}` 兜底，杜绝异常逃逸出线程入口触发 `std::terminate`（`std::thread` 入口函数未捕获异常直接 terminate，项目真机已证实 OpenCV 构造与读帧均可抛）。
+
+**回滚开关**：`inline bool k_use_fast_probe = true`（namespace CV 下，非 constexpr，可运行时/调试器翻转）——置 false 仅关闭 MF 预筛（探测上界回到 `max_probe`），MSMF 提速/异常接/超时保险仍生效（预筛误漏设备时的兜底手段）。
+
+**语义不变**：打开成功即记录索引、读不出帧仍记录并 `_war`、失败索引静默不刷屏、static 缓存 + mutex、`refresh=true` 强制重探、返回引用语义，全部保留。每索引 `_log` 探测结果+耗时、完成时 `_inf` 总耗时（`camera_backend::elapsed_ms` 打点）。
+
+**配套**：`src/CV/CMakeLists.txt` WIN32 补链 `mfplat mfuuid mf`（`MFEnumDeviceSources` 实测在 `mf.lib`，SDK 10.0.26100 无 `mfidl.lib`；`camera_base.h` 内同步 `#pragma comment` 双保险）；include `windows.h` 前加 `NOMINMAX`/`WIN32_LEAN_AND_MEAN` 守卫（public header，外部使用方未定义时 `std::min` 会被宏破坏）。
+
+**调用方**：`tests/cv/camera_probe.h`（`probe_available_cameras` 薄转发，按值拷贝消费），两个实时相机 demo 经此探测；质量门审查发现 1 阻断项（VideoCapture 构造与 lambda 主体未接异常 → terminate）已修复复验。
 
 ### Camera — StereoCamera（双目相机）
 

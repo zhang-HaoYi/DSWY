@@ -11,6 +11,14 @@
 
 ## 当前要点
 
+### CV 相机探测 `enumerate_cameras` 提速（2026-10-14，真机验证）
+
+- **根因三连**：原实现逐索引 `cv::VideoCapture(index, CAP_ANY)` 串行探测且**漏调 `ensure_msmf_fast_open()`**（每个索引都走 MSMF 21s/设备级慢路径）；读帧未接 `cv::Exception`（流死掉时 terminate 崩进程）；单索引卡死会无限阻塞整个枚举。
+- **四层提速**：①探测前补调 `ensure_msmf_fast_open()`；②MF 预筛（`count_video_inputs_win_mf`，毫秒级无句柄打开）数出系统视频设备数 n，探测上界收缩为 `min(max_probe, n+1)`，不存在的索引不再逐个秒级枚举；③后端候选复用 `camera_backend::backend_candidates()`（Windows 下 DSHOW 优先数百 ms、CAP_ANY 兜底），探测不再 set 分辨率（避免流重协商）；④单索引探测包 detach 线程 + shared promise 实现 3s 超时保险（超时 `_war` 告警后跳过；禁用 `std::async`——其 future 析构会阻塞等待，超时保护失效）。
+- **异常安全**：构造/读帧全程接 `cv::Exception`，lambda 主体整体兜底 catch，杜绝异常逃逸出线程入口触发 `std::terminate`。
+- **回滚开关**：`CV::k_use_fast_probe`（非 constexpr，可运行时/调试器翻转，置 false 仅关闭 MF 预筛，其余安全增强仍生效）。
+- **语义不变**：接口签名、打开即记录、读不出帧仍记录并 `_war`、失败静默不刷屏、static 缓存 + mutex、`refresh` 强制重探，全部保留；`src/CV/CMakeLists.txt` WIN32 补链 `mfplat mfuuid mf`。真机验证「快多了」。
+
 ### 推理/数据/模型管理五项补强：DAG 加载 + letterbox 公共化 + 类别标签 + 模型扫描（2026-10-14）
 
 - **A-DAG 权重加载**：`InferenceEngine::load()` 在 `dag_state_` 存在时走 `CheckpointIO::load_into(path, dag->operators)` 加载 DAG 检查点，线性链行为不变（`save()` 仍仅线性链）。

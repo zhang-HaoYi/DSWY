@@ -7,9 +7,32 @@
 #include <mutex>
 #include <atomic>
 #include <chrono>
+#include <future>       // probe_index_with_timeout：promise/future 超时保险
+#include <algorithm>    // std::min / std::sort（预筛上界收缩 + 结果防御性排序）
+#include <memory>       // shared_ptr：detach 线程与主线程共享 probe_out/promise
 #include <opencv2/opencv.hpp>
 #include "message/print.hpp"
 #include "thread/pool.hpp"
+#include "CV/camera/camera_backend_utils.h"   // ensure_msmf_fast_open / backend_candidates（真机提速与候选序列权威实现）
+
+#ifdef _WIN32
+// 本头是对外安装的 public header：外部使用方若未定义 NOMINMAX，windows.h 的
+// min/max 宏会破坏其代码里的 std::min/std::max 调用；LEAN_AND_MEAN 减少无关头膨胀。
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+// MF 预筛（数系统视频输入设备）需要 Media Foundation；头紧跟在 opencv 之后即可，
+// 包在 _WIN32 内保持最小侵入。pragma comment 为 belt-and-braces，CMake 侧同步链接 mfplat/mfuuid
+#include <windows.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "mf.lib")   // MFEnumDeviceSources 在 Mf.lib（SDK 10.0.26100 无独立 mfidl.lib，编译实测 mfidl.lib 会 LNK1181）
+#endif
 
 namespace CV {
 
@@ -221,22 +244,135 @@ protected:
     std::mutex m_depth_mutex; ///< 深度图像缓存的互斥锁
 };
 
+// ========== enumerate_cameras 探测辅助（纯头文件，全部 inline） ==========
+
+// 回滚开关：置 false 可关闭 MF 预筛（探测上界回到 max_probe），MSMF 提速、读帧
+// 异常接、单索引超时等安全增强仍生效——刻意做成非 constexpr 全局变量，
+// 便于调试器/运行时翻转回退（预筛误漏设备时的兜底手段）。
+inline bool k_use_fast_probe = true;
+
+// 单索引探测超时（ms）：正常 DSHOW 打开数百 ms、MSMF 提速后 <1s，3s 足够兜底；
+// 超过视为设备卡死/被占用独占，跳过该索引避免整个枚举无限阻塞。
+inline constexpr int k_probe_timeout_ms = 3000;
+
+#ifdef _WIN32
+// 数系统视频输入设备个数（MF 枚举，无句柄打开，毫秒级）——用于收缩探测上界：
+// 不存在的索引走 MSMF 完整枚举路径也要秒级，MF 计数可提前知道"系统只有几个相机"。
+// 返回 0 表示数不到（非 Windows/COM 或 MF 初始化失败/权限问题），调用方保守不收缩。
+inline int count_video_inputs_win_mf() {
+    const HRESULT hr_startup = ::MFStartup(MF_VERSION);
+    if (FAILED(hr_startup)) return 0;
+    int count = 0;
+    // COM 初始化：主/工作线程都安全。S_OK 时本函数负责 CoUninitialize（配平）；
+    // S_FALSE 已初始化不配平；RPC_E_CHANGED_MODE（STA 已存在）不配平也不失败
+    const HRESULT hr_co = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool we_inited_com = (hr_co == S_OK);
+    IMFAttributes* attrs = nullptr;
+    if (SUCCEEDED(::MFCreateAttributes(&attrs, 1))) {
+        attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                       MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+        IMFActivate** devices = nullptr;
+        UINT32 num = 0;
+        if (SUCCEEDED(::MFEnumDeviceSources(attrs, &devices, &num))) {
+            count = static_cast<int>(num);
+            for (UINT32 i = 0; i < num; ++i) if (devices[i]) devices[i]->Release();
+            ::CoTaskMemFree(devices);
+        }
+        attrs->Release();
+    }
+    if (we_inited_com) ::CoUninitialize();
+    ::MFShutdown();
+    return count;
+}
+#else
+// 非 Windows 无 MF：返回 0 = 不收缩探测上界（语义与"数不到"一致）
+inline int count_video_inputs_win_mf() { return 0; }
+#endif
+
+// 单索引探测：打开成功即视为设备存在（与旧语义一致），has_frame_out 回传出帧情况。
+// 与旧实现的差异：不再 set 分辨率——stereo 真机教训显示分辨率 set 会触发流重协商
+// （FOURCC 被重置回 YUY2 掉档甚至 initStream 失败），探测只读一帧无需协商。
+inline bool probe_camera_index(int index, bool& has_frame_out) {
+    // Windows 下 DSHOW 打开快（数百 ms）优先，CAP_ANY（MSMF）兜底；非 Windows 仅 CAP_ANY
+    for (int backend_id : camera_backend::backend_candidates()) {
+        // 构造与 isOpened 一并纳入 try：VideoCapture 构造同样可能抛 cv::Exception，
+        // 本函数会被 detached 探测线程直接调用，异常逃逸出线程入口会触发 std::terminate 崩进程。
+        // 构造抛异常时对象不存在，catch 后直接 continue 语义等同"该后端打开失败"，无需 release
+        cv::VideoCapture cap;
+        try {
+            cap.open(index, backend_id);
+        } catch (const cv::Exception& e) {
+            (void)e;
+            continue;   // 该后端打开时异常，尝试下一候选
+        }
+        if (!cap.isOpened()) continue;   // 本后端失败，尝试下一候选
+        has_frame_out = false;
+        try {
+            cv::Mat frame;
+            has_frame_out = cap.read(frame) && !frame.empty();
+        } catch (const cv::Exception& e) {
+            // 流死掉时 OpenCV 读帧抛断言异常（camera_backend_utils 真机教训），
+            // 接住转"无帧"，避免 terminate 崩进程
+            has_frame_out = false;
+            (void)e;
+        }
+        return true;  // 打开成功即视为设备存在（与旧语义一致）
+    }
+    return false;
+}
+
+struct probe_out { bool exists = false; bool has_frame = false; };
+
+// 单索引探测 + 超时保险。必须 detach + shared promise，禁用 std::async——
+// std::async 的 future 析构会阻塞等待任务完成，超时保护将完全失效。
+// 超时返回 false（此时探测线程仍在后台运行，完成后自行释放资源）；
+// 正常返回 true 且 out 已填充。
+inline bool probe_index_with_timeout(int index, std::chrono::milliseconds timeout, probe_out& out) {
+    auto sp = std::make_shared<probe_out>();
+    auto pf = std::make_shared<std::promise<probe_out>>();
+    std::future<probe_out> fut = pf->get_future();
+    std::thread([sp, pf, index]() {
+        // lambda 主体整体兜底：std::thread 入口函数若抛出未捕获异常会直接 std::terminate 崩进程，
+        // 探测内部（打开/读帧/后端库）任何异常都不允许逃逸出线程入口。
+        // 若异常导致 set_value 未执行，主线程 wait_for 只会超时返回，不会悬挂
+        try {
+            sp->exists = probe_camera_index(index, sp->has_frame);
+            try { pf->set_value(*sp); } catch (...) {}  // 已超时弃用的 promise 会抛，接住
+        } catch (...) {
+            // 兜底吞掉一切异常：后台探测线程崩溃代价远大于丢弃该索引的探测结果
+        }
+    }).detach();
+    if (fut.wait_for(timeout) != std::future_status::ready) return false;  // 超时
+    out = fut.get();
+    return true;
+}
+
 /**
  * @brief 枚举设备上可打开的相机（自由函数，结果缓存）
  *
- * 依次探测设备索引 0..max_probe-1，用 cv::VideoCapture(index, CAP_ANY) 尝试打开：
+ * 依次探测设备索引 0..upper-1（upper 见下），尝试打开相机：
  *  - 打开成功（isOpened）即视为存在相机，记录其索引后立即 release；
  *  - 部分虚拟设备 isOpened 但读不出帧：设备确实存在，仍记录索引，
  *    仅打一条 war 提示该索引可能无法正常采集；
  *  - 打开失败的索引不打日志，避免刷屏。
- * 探测时将分辨率钳到 640x480 以降低打开与读帧的开销。
- * 注意：逐索引 open 在设备被占用/驱动慢时可能各自阻塞数秒，
- * 且探测全程持锁，多线程并发首次调用会串行等待。
+ *
+ * 新探测机制（接口与记录语义不变）：
+ *  - MSMF 提速：循环前调 camera_backend::ensure_msmf_fast_open()，消除 21s/设备
+ *    慢路径（真机教训，变量名须含 HW_）；
+ *  - MF 预筛：Windows 下先用 MFEnumDeviceSources 数系统视频设备数 n（毫秒级、
+ *    无句柄打开），探测上界收缩为 min(max_probe, n+1)（n>0 时才收缩，+1 余量防
+ *    MF/DSHOW 计数差异）——不存在的索引不再逐个走 MSMF 秒级枚举路径；
+ *    k_use_fast_probe=false 或 n=0/非 Windows 时上界保持 max_probe（回滚开关）；
+ *  - 后端候选：DSHOW（打开快）优先、CAP_ANY（MSMF）兜底，不再 set 分辨率
+ *    （避免流重协商），读帧接 cv::Exception 转"无帧"（否则 terminate 崩进程）；
+ *  - 超时保险：单索引探测包在 detach 线程内，k_probe_timeout_ms 超时即跳过该索引
+ *    并告警（设备可能被占用），枚举不再被单个卡死索引无限阻塞。
+ * 注意：探测全程持锁，多线程并发首次调用会串行等待。
  * 结果缓存于函数内 static 缓存（std::mutex 保护），命中缓存直接返回；
  * refresh = true 时强制重新探测并刷新缓存（原返回的引用随之失效），
  * 跨线程长期持有返回引用并在 refresh 后继续遍历存在数据竞争，建议每次调用重新获取。
  *
- * @param max_probe 探测的最大设备索引数（探测 0..max_probe-1），默认 10；
+ * @param max_probe 探测的最大设备索引数（探测 0..upper-1，upper<=max_probe），默认 10；
  *                  <= 0 时不探测任何索引，返回空列表
  * @param refresh   是否强制重新探测，默认 false
  * @return 可用相机设备索引列表的只读引用（指向函数内 static 缓存）
@@ -249,30 +385,49 @@ inline const std::vector<int>& enumerate_cameras(int max_probe = 10, bool refres
     std::lock_guard<std::mutex> lock(s_mutex);
     if (s_probed && !refresh) return s_indices;
 
+    const auto total_start = std::chrono::steady_clock::now();
+
+    // MSMF 提速：必须在任何 VideoCapture 创建之前（进程内首次生效，幂等）
+    camera_backend::ensure_msmf_fast_open();
+
+    // MF 预筛：n<=0 表示数不到（非 Windows/失败），保守不收缩，仍按 max_probe 探测
+    const int n = count_video_inputs_win_mf();
+    int upper = max_probe;
+    if (k_use_fast_probe && n > 0) upper = std::min(max_probe, n + 1);
+
     s_indices.clear();
-    for (int index = 0; index < max_probe; ++index) {
-        cv::VideoCapture cap(index, cv::CAP_ANY);
-        if (!cap.isOpened()) continue; // 打不开的索引不记录、不刷屏
-        // 钳小分辨率，降低探测期间打开与读帧的开销
-        cap.set(cv::CAP_PROP_FRAME_WIDTH, 640);
-        cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480);
-        cv::Mat frame;
-        const bool has_frame = cap.read(frame) && !frame.empty();
-        cap.release();
+    for (int index = 0; index < upper; ++index) {
+        const auto idx_start = std::chrono::steady_clock::now();
+        probe_out r;
+        if (!probe_index_with_timeout(index, std::chrono::milliseconds(k_probe_timeout_ms), r)) {
+            // 超时：不记录该索引，继续探测下一索引（后台线程完成后自行释放资源）
+            print(MES::_war, "<enumerate_cameras> 索引 {} 探测超时 {} ms，跳过（设备可能被占用）",
+                  index, k_probe_timeout_ms);
+            continue;
+        }
+        if (!r.exists) continue;  // 不存在的索引不打日志，避免刷屏
         s_indices.push_back(index);
-        if (!has_frame) {
+        if (!r.has_frame) {
             // 部分虚拟设备 isOpened 但读不出帧：设备确实存在，仍记录索引，仅告警提示
             print(MES::_war, "<enumerate_cameras> 索引 {} 已打开但读不出帧，仍记录", index);
         }
+        print(MES::_log, "<enumerate_cameras> 索引 {} 探测结果：存在={} 有帧={}（候选后端 {} 个，耗时 {} ms）",
+              index, r.exists, r.has_frame,
+              camera_backend::backend_candidates().size(),
+              camera_backend::elapsed_ms(idx_start));
     }
+
+    std::sort(s_indices.begin(), s_indices.end());  // 防御性排序（本实现按序探测，保证正确性）
 
     std::string index_list;
     for (size_t i = 0; i < s_indices.size(); ++i) {
         index_list += std::to_string(s_indices[i]);
         if (i + 1 < s_indices.size()) index_list += ", ";
     }
-    print(MES::_inf, "<enumerate_cameras> 探测完成：找到 {} 个相机，索引 [{}]（探测范围 0..{}）",
-          s_indices.size(), index_list, max_probe - 1);
+    print(MES::_inf, "<enumerate_cameras> 探测完成：找到 {} 个相机，索引 [{}]（探测范围 0..{}，总耗时 {} ms，MF预筛设备数 {}）",
+          s_indices.size(), index_list, upper - 1,
+          camera_backend::elapsed_ms(total_start),
+          n > 0 ? std::to_string(n) : std::string("0(预筛失败,未收缩)"));
     s_probed = true;
     return s_indices;
 }
