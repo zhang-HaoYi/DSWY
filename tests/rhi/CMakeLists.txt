@@ -91,6 +91,25 @@ if(WIN32 AND TARGET mylib_rhi_dx12)
     )
 endif()
 
+# T2-A：批尾延迟等待 API 测试（end_batch_submit_deferred / wait_deferred，GL+DX12 双后端）
+# USE_GLFW：真实 GL 上下文（gl_context 隐藏窗口分支）——该宏为 mylib_rhi_opengl 的
+# PRIVATE 定义不传递给消费者，与 test_gl_bind_state 同款须本目标自行定义。
+set(_DEFERRED_SUBMIT_DEPS rhi debug_test message)
+if(OpenGL_FOUND AND glfw3_FOUND AND TARGET mylib_rhi_opengl)
+    list(APPEND _DEFERRED_SUBMIT_DEPS rhi_opengl)
+endif()
+mylib_add_executable(
+    NAME test_rhi_deferred_submit
+    SOURCES test_rhi_deferred_submit.cpp
+    DEPENDS ${_DEFERRED_SUBMIT_DEPS}
+)
+unset(_DEFERRED_SUBMIT_DEPS)
+target_compile_definitions(test_rhi_deferred_submit PRIVATE USE_GLFW)
+add_test(NAME test_rhi_deferred_submit_gl COMMAND test_rhi_deferred_submit --opengl)
+if(WIN32)
+    add_test(NAME test_rhi_deferred_submit_dx12 COMMAND test_rhi_deferred_submit --dx12)
+endif()
+
 # HLSL 编译工具（开发辅助程序，不注册 CTest）
 if(WIN32 AND MSVC)
     add_executable(test_hlsl_compile test_hlsl_compile.cpp)
@@ -111,7 +130,8 @@ set(_RHI_ALL_TESTS
     test_webui_texture test_webui_device test_http_server test_websocket_server
     test_command_queue test_command_bridge test_rhi_web
     test_rhi_dx12 test_rhi_register_fallback test_rhi_opengl test_gl_bind_state
-    test_dx12_buffer_pool test_command_queue_triple test_copy_isolate)
+    test_dx12_buffer_pool test_command_queue_triple test_copy_isolate
+    test_rhi_deferred_submit)
 foreach(_t ${_RHI_ALL_TESTS})
     if(TARGET ${_t})
         if(TARGET mylib_rhi_opengl)

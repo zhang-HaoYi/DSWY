@@ -128,6 +128,14 @@ namespace rhi {
         virtual ~compute_pipeline() = default;
     };
 
+    // ===== T2-A：延迟提交句柄（提交不等待） =====
+    // 句柄由各后端 submit_deferred 产生、wait_deferred 消费（一次性）：
+    //   0              —— 无效句柄（提交失败 / 未提交）
+    //   其他非哨兵值   —— 后端可等待句柄（DX12 = DIRECT 队列 fence 值 / GL = GLsync 指针位）
+    //   ~0ull 哨兵    —— 无 GPU 工作可等（不支持异步的后端走同步兜底、或同步兜底已 glFinish）
+    constexpr uint64_t k_deferred_invalid_token = 0;
+    constexpr uint64_t k_deferred_completed_token = ~0ull;
+
     // 命令池接口
     class command_pool {
     public:
@@ -207,6 +215,30 @@ namespace rhi {
         // OpenGL: glFinish()
         // DX12:   ExecuteCommandLists + fence wait
         virtual bool submit_and_wait() = 0;
+
+        // ===== T2-A：延迟提交（提交不等待）——批尾同步收窄(T5)/亚批流水(T13)基建 =====
+        // 提交命令但不阻塞等 GPU：DX12 = ExecuteCommandLists + Signal（返回 DIRECT 队列
+        // fence 值，wait 只等该值 = 提交时刻前缀，非整卡 wait）；GL = glFenceSync 登记
+        // 完成点（真异步；sync 对象创建失败时兜底立即 glFinish 并返回 completed 哨兵）。
+        // out_token：成功返回可等待句柄；失败置 k_deferred_invalid_token。
+        virtual bool submit_deferred(uint64_t& out_token) {
+            // 默认兜底：无异步提交概念的后端（WebUI 等）直接同步完成——语义退化为
+            // submit_and_wait，返回 completed 哨兵表示「无 GPU 工作可等」
+            out_token = k_deferred_invalid_token;
+            bool ok = submit_and_wait();
+            out_token = ok ? k_deferred_completed_token : k_deferred_invalid_token;
+            return ok;
+        }
+
+        // 等待 submit_deferred 返回的句柄至 GPU 完成（超时/失败返回 false）。
+        // 「一次性」指**成功才消费**句柄：成功后二次 wait 同一 token → 明确失败；
+        // 超时/失败**不消费**句柄，两后端均可原 token 重试——GL 保留 sync 对象
+        // （compute_shader.h:1131 契约；DX12 fence 值重复等待天然有效，语义不变）。
+        // completed 哨兵与 0 一律视为「无事可等」直接成功（调用方已做过滤时防御性放行）。
+        virtual bool wait_deferred(uint64_t token) {
+            (void)token;
+            return true;
+        }
 
         // 取走并清空后端记录的最近错误描述（如 GL 错误码 + 组数/绑定点/缓冲字节数等上下文细节）
         // 默认无记录（返回空串）；GL 后端覆写，用于把 dispatch/绑定阶段的错误细节

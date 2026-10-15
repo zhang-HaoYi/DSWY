@@ -85,6 +85,16 @@ namespace rhi {
         bool is_valid() const { return success; }
     };
 
+    // T2-A：延迟提交结果（end_batch_submit_deferred 返回）
+    // result 字段语义与 end_batch_submit 完全一致（成功/失败/错误信息）。
+    // token：成功时为可等待句柄（经 wait_deferred 一次性消费）；
+    //        失败时为 k_deferred_invalid_token（调用方无须、也不得再 wait）；
+    //        无 GPU 工作（未开批/空批）时为 k_deferred_completed_token（wait = 无事可等，成功）。
+    struct deferred_submit_result {
+        compute_result result;
+        uint64_t token = k_deferred_completed_token;
+    };
+
     // 计算着色器辅助类
     // 封装计算着色器的创建、参数设置、调度和结果读取
     // 使用现有的 device/command_pool/command_buffer 基础设施
@@ -131,6 +141,15 @@ namespace rhi {
 
         // 关闭
         void shutdown() {
+            if (deferred_pending_) {
+                // 析构兜底：延迟提交未 wait 即析构 —— 先等 GPU 完成再释放资源
+                // （否则 DX12 命令分配器/缓冲在 GPU 仍引用时销毁；退役账本一并补齐）。
+                // 等待失败（极端超时）也继续析构并释放待等项，避免析构悬挂
+                wait_deferred_internal(deferred_token_);
+            }
+            deferred_pending_ = false;
+            deferred_token_ = k_deferred_invalid_token;
+            deferred_cmd_buffer_.reset();
             shader_cache_.clear();
             descriptor_set_cache_.clear();
             descriptor_set_.reset();
@@ -177,6 +196,13 @@ namespace rhi {
 
         // 进入批次录制模式（创建 command_recorder；重复调用仅告警不重置）
         void begin_batch() {
+            if (deferred_pending_) {
+                // T2-A 安全规则：延迟提交未 wait 前禁止开新批——待等项持有上一批的
+                // 命令缓冲（DX12 分配器保活）与批尾退役/描述符缓存决策，新批录制会把
+                // 两批的批尾账本拆到两个 wait 上（跨批流水语义留给 T13 专项分析后再放宽）
+                print(MES::_err, "<ComputeDispatcher> 存在未等待的延迟提交，请先调用 wait_deferred，begin_batch 拒绝");
+                return;
+            }
             if (batch_active_) {
                 print(MES::_war, "<ComputeDispatcher> 已在批次录制中，begin_batch 忽略");
                 return;
@@ -216,6 +242,70 @@ namespace rhi {
         // 批内算子间依赖由 uav_barrier 解决，无 CPU 介入
         compute_result end_batch_submit() {
             return end_batch_submit_internal(false);
+        }
+
+        // ===== T2-A：批尾延迟等待（提交不等待 + 显式 wait）=====
+        // 为 T5（批尾同步收窄）与 T13（亚批流水）铺路的基建 API；本轮不接线训练路径。
+        //
+        // end_batch_submit_deferred：提交本批但不阻塞等 GPU，返回可等待句柄。
+        //   与 end_batch_submit 的差异仅在「等待时机」：命令执行、dirty 清理、批次状态
+        //   复位、结果语义完全一致；唯独缓冲池退役与描述符缓存 clear/keep 决策推迟到
+        //   wait_deferred（GPU 未确认完成前缓冲不得放行复用）。
+        // wait_deferred(token)：阻塞至该提交完成，随后执行被推迟的批尾退役账本。
+        //   token 于**成功时**一次性消费：成功后二次 wait / 未注册 token → 明确失败（不静默）；
+        //   超时/失败**不消费**——待等项保留、可原 token 重试（两后端一致：GL 保留 sync
+        //   对象、DX12 fence 值重复等待天然有效）。
+        // 安全约束：延迟提交未 wait 前 begin_batch 被拒绝（见 begin_batch 内注释）；
+        //   提交后未 wait 前不得读回本批输出（与旧批「end 返回即已同步」不同，调用方责任）。
+        // 失败路径：end 返回失败时 token=k_deferred_invalid_token，内部已自动补齐等待
+        //   （不留悬挂待等项），调用方拿到失败结果即可丢弃、无须 wait。
+        deferred_submit_result end_batch_submit_deferred() {
+            deferred_submit_result out;
+            out.result = end_batch_submit_internal(false, &out.token);
+            if (!out.result.success) {
+                // 失败路径：不给调用方留下句柄契约（结果已失败 ⇒ 无须 wait）；
+                // 若延迟分支已登记待等项则内部立即补齐等待，不留悬挂状态
+                if (deferred_pending_) wait_deferred_internal(out.token);
+                out.token = k_deferred_invalid_token;
+            }
+            return out;
+        }
+
+        // 阻塞等待延迟提交（token 见 end_batch_submit_deferred 契约）
+        compute_result wait_deferred(uint64_t token) {
+            compute_result result;
+            if (token == k_deferred_invalid_token) {
+                result.error_message = "wait_deferred: 无效 token（0）——提交失败或未调用 end_batch_submit_deferred";
+                print(MES::_err, "<ComputeDispatcher> {}", result.error_message);
+                return result;
+            }
+            if (!deferred_pending_) {
+                if (token == k_deferred_completed_token) {
+                    result.success = true;  // 无 GPU 工作可等（未开批/空批/同步兜底）
+                    return result;
+                }
+                result.error_message = "wait_deferred: token 未注册或已被消费（一次性句柄）";
+                print(MES::_err, "<ComputeDispatcher> {}", result.error_message);
+                return result;
+            }
+            if (token != deferred_token_) {
+                result.error_message = "wait_deferred: token 与当前待等项不匹配（过期或伪造句柄）";
+                print(MES::_err, "<ComputeDispatcher> {}", result.error_message);
+                return result;
+            }
+            result.success = wait_deferred_internal(token);
+            if (!result.success) {
+                result.error_message = "wait_deferred: 等待 GPU 完成失败";
+            }
+            return result;
+        }
+
+        // 是否存在未等待的延迟提交（begin_batch 会被拒绝；诊断/测试用）
+        bool is_deferred_pending() const { return deferred_pending_; }
+
+        // 当前待等句柄（无待等项返回 k_deferred_completed_token）
+        uint64_t deferred_token() const {
+            return deferred_pending_ ? deferred_token_ : k_deferred_completed_token;
         }
 
         // 与显存缓冲池退役联动（由 AI 侧 dispatcher 在 initialize 时 wiring）：
@@ -914,8 +1004,14 @@ namespace rhi {
         // 批尾统一提交：空批次直接结束（免费）；否则入队 → 队列消费线程执行 →
         // 批尾一次 submit_and_wait（GL = glFinish）→ 缓冲池退役（本批释放的缓冲可复用）。
         // keep_recording=true 时提交后继续录制（flush_batch 语义），false 时退出批次模式
-        compute_result end_batch_submit_internal(bool keep_recording) {
+        // T2-A：deferred_token 非空 = 延迟模式（仅 keep_recording=false 的 end_batch_submit_deferred
+        //   走此入口）——submit 改走 submit_deferred（不阻塞），退役/描述符缓存账本推迟到
+        //   wait_deferred_internal；空批/失败路径 token=completed/invalid，与同步路径行为对齐。
+        //   deferred_token==nullptr（同步路径）时逐位保持原语义：下方全部 deferred 分支不激活。
+        compute_result end_batch_submit_internal(bool keep_recording, uint64_t* deferred_token = nullptr) {
             compute_result result;
+            const bool deferred_mode = deferred_token != nullptr;
+            if (deferred_mode) *deferred_token = k_deferred_completed_token;  // 默认：无 GPU 工作可等
             if (!batch_active_) return result;
 
             batch_recorder_.end();
@@ -932,7 +1028,7 @@ namespace rhi {
                     batch_recorder_.begin();
                 }
                 result.success = true;
-                return result;
+                return result;  // deferred_token 保持 completed：空批无 GPU 工作可等
             }
 
             command_batch batch;
@@ -946,7 +1042,7 @@ namespace rhi {
                 // 提交失败未执行/未同步：命令已 extract，dirty 无后续读者语义可依赖 ⇒ 清
                 dirty_buffers_.clear();
                 if (!keep_recording) batch_active_ = false;
-                return result;
+                return result;  // deferred_token 保持 completed：未入队即无 GPU 工作可等
             }
 
             // 队列消费（同步训练模型：调用线程即队列消费线程），批尾统一同步一次；
@@ -955,7 +1051,7 @@ namespace rhi {
             std::string batch_error;
             while (auto b = batch_queue_.try_dequeue()) {
                 std::string error_detail;
-                if (!consume_batch(*b, &error_detail)) {
+                if (!consume_batch(*b, &error_detail, deferred_mode ? deferred_token : nullptr)) {
                     executed = false;
                     if (batch_error.empty()) batch_error = error_detail;
                 }
@@ -964,7 +1060,19 @@ namespace rhi {
                 result.error_message = batch_error.empty() ? "批次执行失败" : batch_error;
             }
 
+            if (deferred_mode && !keep_recording &&
+                *deferred_token != k_deferred_invalid_token &&
+                *deferred_token != k_deferred_completed_token) {
+                // T2-A 延迟分支：批次已提交、GPU 未确认完成 ⇒ 批尾退役与描述符缓存
+                // 决策推迟到 wait_deferred_internal（完成前缓冲不得放行复用）；
+                // 命令缓冲 move 进待等项保活（DX12 命令分配器在 GPU 完成前不得销毁）
+                deferred_pending_ = true;
+                deferred_token_ = *deferred_token;
+                deferred_cmd_buffer_ = std::move(batch_cmd_buffer_);
+            } else {
             // 批尾退役联动：本批释放的缓冲（提交序号-1 及以前）已确认完成，可安全复用
+            // （延迟模式走到此处 = 同步兜底已完成 GPU 工作（GL glFinish 兜底）或提交失败，
+            //   与同步路径同位立即执行账本）
             size_t retired_this_batch = 0;
             if (on_pool_retire_batch_) retired_this_batch = on_pool_retire_batch_();
             // 【T-P2 / P2-1】描述符缓存按「本批是否发生池退役」条件失效：
@@ -987,10 +1095,13 @@ namespace rhi {
             } else {
                 ++desc_cache_keep_count_;
             }
+            }  // end 非延迟（或同步兜底）批尾账本
 
             result.success = executed;
             // 本段已 submit_and_wait 全量同步：批内「可能写」对后续读皆已可见 ⇒ 清 dirty
             // （含 flush keep_recording=true：下一段录制不依赖上一段的 dirty）
+            // T2-A 延迟模式同位清 dirty 安全：dirty 仅被批内录制（record_batch_dispatch）
+            // 读取，而延迟未 wait 前 begin_batch 被拒 ⇒ 无读者可误判
             dirty_buffers_.clear();
             // V4：本段命令已全部消费并销毁（lambda 持 ctx 引用已释放），释放共享快照
             // 上下文——下一段录制从空 entries 重建，索引从 0 重新开始
@@ -1008,15 +1119,61 @@ namespace rhi {
                     batch_cmd_buffer_->begin();
                 }
             }
-            print(MES::_log, "<ComputeDispatcher> 批次提交完成, 命令数={}, keep={}",
-                  batch_command_count, keep_recording);
+            if (deferred_mode && deferred_pending_) {
+                print(MES::_log, "<ComputeDispatcher> 批次延迟提交完成(未等待), 命令数={}, token={}",
+                      batch_command_count, deferred_token_);
+            } else {
+                print(MES::_log, "<ComputeDispatcher> 批次提交完成, 命令数={}, keep={}",
+                      batch_command_count, keep_recording);
+            }
             return result;
+        }
+
+        // T2-A：延迟等待的公共收口（public wait_deferred / 提交失败兜底 / shutdown 兜底三处共用）。
+        // 前置：deferred_pending_ 且 token 与 deferred_token_ 匹配（由调用方校验）。
+        // 成功：消费待等项 + 执行推迟的批尾账本（退役/描述符缓存，逻辑与同步路径逐字同源）。
+        // 失败（超时/设备异常）：**保留**待等项不退役（GPU 可能仍在执行，在用缓冲放行不安全），
+        //   可原 token 重试；shutdown 兜底再试一次。
+        //   两后端重试语义一致（本注释为权威表述）：DX12 等 fence 值——重复等待同值天然有效；
+        //   GL gl_command.h::wait_deferred 成功才 glDeleteSync，超时/失败保留 sync 对象
+        //   （句柄随 m_pending_sync_ 保活，析构兜底删除），重试不会打在已删句柄上。
+        bool wait_deferred_internal(uint64_t token) {
+            bool ok = true;
+            if (deferred_cmd_buffer_) {
+                // R5 观测：延迟到此处才真正阻塞的批尾 wait 同样记 batch_tail
+                fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
+                ok = deferred_cmd_buffer_->wait_deferred(token);
+            }
+            if (!ok) {
+                print(MES::_err, "<ComputeDispatcher> 延迟提交等待失败, 待等项保留可重试, token={}", token);
+                return false;
+            }
+            deferred_cmd_buffer_.reset();
+            deferred_pending_ = false;
+            deferred_token_ = k_deferred_invalid_token;
+
+            // —— 以下为同步路径批尾退役/描述符缓存账本的平移（判定条件逐字一致）——
+            // 批尾退役联动：本批释放的缓冲（提交序号-1 及以前）已确认完成，可安全复用
+            size_t retired_this_batch = 0;
+            if (on_pool_retire_batch_) retired_this_batch = on_pool_retire_batch_();
+            // 【T-P2 / P2-1】描述符缓存按「本批是否发生池退役」条件失效（同同步路径：
+            // retired>0 或无池联动 ⇒ 清；有池联动且 retired==0 ⇒ 保留）
+            if (!on_pool_retire_batch_ || retired_this_batch > 0) {
+                descriptor_set_cache_.clear();
+                ++desc_cache_clear_count_;
+            } else {
+                ++desc_cache_keep_count_;
+            }
+            print(MES::_log, "<ComputeDispatcher> 延迟提交等待完成, token={}", token);
+            return true;
         }
 
         // 队列消费线程执行批次：逐条执行 custom 命令（GL 立即模式，实际调用即执行），
         // 批尾调用 submit_and_wait 统一同步（GL 后端 = 一次 glFinish）
         // error_out 非空时取走后端（GL）记录的错误细节（多个 dispatch 的记录分号拼接累积）
-        bool consume_batch(const command_batch& batch, std::string* error_out = nullptr) {
+        // T2-A：defer_token 非空 = 批尾改走 submit_deferred（提交不等待，句柄回填 defer_token）
+        bool consume_batch(const command_batch& batch, std::string* error_out = nullptr,
+                           uint64_t* defer_token = nullptr) {
             if (!batch_cmd_buffer_) return false;
             for (const auto& cmd : batch.commands) {
                 if (cmd.type == command_type::custom && cmd.custom_executor) {
@@ -1026,14 +1183,19 @@ namespace rhi {
             // DX12: 录制完毕必须 end() 关闭命令列表才能提交；
             // GL: end() 是空操作（立即模式无录制状态）
             batch_cmd_buffer_->end();
-            // 批尾一次同步：GL 后端 glFinish / DX12 fence 等待
-            // R5：end_batch_submit / flush_batch 的批尾 wait 记 batch_tail
             bool ok = false;
-            {
+            if (defer_token) {
+                // T2-A 延迟提交：不在此阻塞（DX12=Execute+Signal 登记值 / GL=glFenceSync），
+                // 实际等待移至 wait_deferred_internal（届时套 batch_tail 观测 guard）
+                ok = batch_cmd_buffer_->submit_deferred(*defer_token);
+            } else {
+                // 批尾一次同步：GL 后端 glFinish / DX12 fence 等待
+                // R5：end_batch_submit / flush_batch 的批尾 wait 记 batch_tail
                 fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
                 ok = batch_cmd_buffer_->submit_and_wait();
             }
             // 批尾取走后端错误细节：非空说明批内存在 GL 错误，判定本批失败
+            // （GL 错误在 end() 段末探测时已滞留线程局部，与提交是否等待无关）
             if (error_out) {
                 *error_out = batch_cmd_buffer_->take_last_error();
             }
@@ -1368,6 +1530,26 @@ namespace rhi {
         std::shared_ptr<batch_dispatch_context> batch_ctx_;
         command_queue batch_queue_;                     ///< 批次提交队列（消费线程执行）
         std::unique_ptr<command_buffer> batch_cmd_buffer_;  ///< 批尾执行用的命令缓冲（GL 立即模式 + 批尾同步）
+
+        // ==================== T2-A：延迟提交待等项（批尾延迟等待基建） ====================
+        // 最多同时一个（延迟提交后 begin_batch 被拒 ⇒ 无第二个批可产生新待等项）；
+        // wait 成功消费 / 提交失败兜底时清空，shutdown 未 wait 时兜底强等一次。
+        //
+        // 【P2-3 契约】pending 期间**允许**单算子 dispatch（非批路径 dispatch() 不检查
+        // deferred_pending_，仅 begin_batch 被拒）——该路径成功后会调 on_pool_retire_all_
+        // 「全量退役」，可能确认到待等批 stamp 的缓冲（同步路径账本与同步同位，无此窗口）。
+        // 为何可接受：单算子路径的 submit_and_wait 是全队列同步（GL=glFinish 等全上下文
+        // 全部命令 / DX12=wait_for_gpu 信号并等待队列 fence，队列按序 ⇒ 待等批早于它完成），
+        // 返回成功即证明待等批的 GPU 工作确已结束——retire_all 此时放行的缓冲在 GPU 上
+        // 已无引用，不会把在飞批缓冲提前复用；随后 wait_deferred 只是二次确认
+        // （sync/fence 已满足）并补批尾账本，不是首次放行。且本轮 deferred 未接线训练
+        // 路径，现有调用方均未 wiring 池联动回调，该窗口暂无实际账本交互。若 T5/T13
+        // 接线后允许「pending + 单算子」与池回调并存，须补剂量测试验证双确认幂等。
+        bool deferred_pending_ = false;
+        uint64_t deferred_token_ = k_deferred_invalid_token;
+        // 待等期间保活批命令缓冲：DX12 命令分配器在 GPU 完成前不得销毁，
+        // GL 侧无此约束但统一走同一保活路径（wait 成功即析构）
+        std::unique_ptr<command_buffer> deferred_cmd_buffer_;
 
         // 显存缓冲池退役联动回调（AI 侧 wiring）：推进序号 / 全量退役 / 批次退役（返回退役数）
         std::function<void()> on_pool_advance_;

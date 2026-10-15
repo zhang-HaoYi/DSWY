@@ -627,6 +627,35 @@ namespace directx12 {
             return submit_and_wait_with_timeout(5000);
         }
 
+        // ===== T2-A：延迟提交（提交不等待）—— 真异步 =====
+        // ExecuteCommandLists 后只 Signal 登记完成点，CPU 不阻塞；
+        // wait_deferred 按返回的 fence 值精确等待（提交时刻前缀，非 wait_for_gpu 全卡等待）。
+        bool submit_deferred(uint64_t& out_token) override {
+            out_token = k_deferred_invalid_token;
+            if (m_is_recording || !m_context) {
+                print(MES::_err, "<DX12_Command_Buffer> 延迟提交失败: 命令正在记录或上下文无效");
+                return false;
+            }
+            ID3D12CommandList* cmd_lists[] = { m_command_list.Get() };
+            m_context->get_command_queue()->ExecuteCommandLists(1, cmd_lists);
+            const UINT64 value = m_context->signal_direct_no_wait();
+            if (value == 0) {
+                print(MES::_err, "<DX12_Command_Buffer> 延迟提交失败: Signal 未登记完成点");
+                return false;
+            }
+            out_token = static_cast<uint64_t>(value);
+            return true;
+        }
+
+        bool wait_deferred(uint64_t token) override {
+            if (token == k_deferred_invalid_token || token == k_deferred_completed_token) {
+                return true;  // 无待等（0/哨兵由 dispatcher 层先行过滤，此处防御性放行）
+            }
+            if (!m_context) return false;
+            // 5s 超时与 submit_and_wait 一致；超时即返回 false 并由 m_context 打印明细
+            return m_context->wait_for_direct_fence_value(static_cast<UINT64>(token), 5000);
+        }
+
         // ===== Phase 4c/d: 图形管线与缓冲区绑定抽象接口实现 =====
 
         void bind_graphics_pipeline(

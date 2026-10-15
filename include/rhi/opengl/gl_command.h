@@ -41,6 +41,13 @@ namespace opengl {
         }
 
         ~gl_command_buffer() override {
+            // 【P1 收口】超时/失败保留、未被成功 wait 消费的 sync（如 shutdown 兜底
+            // 等待再次超时后本对象被销毁）——析构时删除，防句柄泄漏。glDeleteSync 对
+            // 未完成的 fence 是标记删除，驱动待其信号完成后回收，不会打断 GPU 执行。
+            if (m_pending_sync_) {
+                glDeleteSync(m_pending_sync_);
+                m_pending_sync_ = nullptr;
+            }
             if (gl_dispatch_debug_log) {
                 print(MES::_log, "<OpenGL_Command_Buffer> 销毁命令缓冲区");
             }
@@ -638,6 +645,65 @@ namespace opengl {
             return true;
         }
 
+        // ===== T2-A：延迟提交（提交不等待）—— 真异步（glFenceSync）=====
+        // 批命令在 consume 时（本调用前）已按立即模式发射进驱动，fence 只登记完成点：
+        // 与单上下文/批模型不冲突——同上下文命令序由驱动串行保证，后续批次天然排在
+        // 本批之后；CPU 侧不在此阻塞，实际等待在 wait_deferred（glClientWaitSync）。
+        // 兜底：glFenceSync 失败（极端）→ 立即 glFinish 并返回 completed 哨兵（同步兜底，
+        // 语义退化为 submit_and_wait，但调用方 API 不变）。
+        bool submit_deferred(uint64_t& out_token) override {
+            out_token = k_deferred_invalid_token;
+            if (m_is_recording) {
+                print(MES::_err, "<OpenGL_Command_Buffer> 延迟提交失败: 命令仍在记录中");
+                return false;
+            }
+            GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (!sync) {
+                // 【P2-1】该 glFinish 是延迟提交的同步兜底等待（位于 consume 的
+                // submit_deferred 分支内，该分支无外层 guard）——套与 wait 路径一致的
+                // batch_tail 计数 guard，防止本次等待被错记 other 桶
+                fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
+                note_fence_wait();
+                glFinish();
+                out_token = k_deferred_completed_token;
+                return true;
+            }
+            m_pending_sync_ = sync;  // 在册保活：超时/失败后随本对象存活，供原 token 重试
+            out_token = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sync));
+            return true;
+        }
+
+        // 两后端重试契约一致（与 compute_shader.h wait_deferred_internal 注释同步表述）：
+        // 成功才消费句柄（一次性）；超时/失败**保留**待等句柄不删除，调用方可原 token 重试
+        // （GL=sync 对象保留在册、DX12=fence 值重复等待天然有效）。
+        bool wait_deferred(uint64_t token) override {
+            if (token == k_deferred_invalid_token || token == k_deferred_completed_token) {
+                return true;  // 无待等（0/哨兵由 dispatcher 层先行过滤，此处防御性放行）
+            }
+            GLsync sync = reinterpret_cast<GLsync>(static_cast<uintptr_t>(token));
+            if (sync != m_pending_sync_) {
+                // 句柄已成功消费（sync 已删）或非本缓冲在册句柄——明确失败，
+                // 绝不把 glClientWaitSync 打在已删除的句柄上（返回值未定义）
+                print(MES::_err, "<OpenGL_Command_Buffer> 延迟等待失败: token 不是本缓冲在册的待等 sync");
+                return false;
+            }
+            note_fence_wait();
+            // FLUSH_COMMANDS：确保本上下文未刷新命令进入驱动，fence 才可能被推进
+            // （不依赖调用方先行 flush）；超时 5s 与 DX12 submit_and_wait 对齐
+            GLenum st = glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 5ull * 1000 * 1000 * 1000);
+            if (st == GL_TIMEOUT_EXPIRED || st == GL_WAIT_FAILED) {
+                // 超时/失败：**保留** sync 不删（compute_shader.h:1131 契约「失败不退役、
+                // 可原 token 重试」）——句柄由 m_pending_sync_ 随本对象保活，析构兜底释放
+                print(MES::_err, "<OpenGL_Command_Buffer> 延迟等待GPU完成失败, status=0x{}, sync 保留可原 token 重试",
+                      static_cast<unsigned>(st));
+                return false;
+            }
+            // 成功：一次性消费，交还即删（二次 wait 由 m_pending_sync_ 不匹配拦下）
+            glDeleteSync(sync);
+            m_pending_sync_ = nullptr;
+            return true;
+        }
+
         // 取走并清空本线程 GL 后端记录的错误细节（dispatch 组数/绑定失败等，详见 gl_utils.h）
         std::string take_last_error() override {
             return gl_take_error_text();
@@ -657,6 +723,11 @@ namespace opengl {
         // 新实例从 {mask=0, 无写} 起步 ⇒ 首个屏障因掩码不覆盖必发（跨实例保守失效，安全）。
         GLbitfield m_last_barrier_mask_ = 0;
         bool m_write_since_barrier_ = false;
+
+        // 【P1】延迟提交在册的 GLsync（与 token 位值相同）：成功 wait 时删除并清空；
+        // 超时/失败保留（供原 token 重试）；析构兜底删除（覆盖 shutdown 兜底等待
+        // 失败后命令缓冲被销毁的路径，防未删 sync 句柄泄漏）。
+        GLsync m_pending_sync_ = nullptr;
     };
 
     // OpenGL命令池实现

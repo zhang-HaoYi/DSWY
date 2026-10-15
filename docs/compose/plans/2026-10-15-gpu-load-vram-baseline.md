@@ -85,6 +85,16 @@
 归因原始日志（本地）：`build/_attr_gl.txt`、`build/_attr_dx12.txt`。
 质量门：PASS（2 处登记注释 P2 已修）。
 
+## T2-A 追加：RHI 延迟等待基建（2026-10-15）
+
+为 T13 亚批流水与 T5 批尾收窄预留的 RHI 能力（本轮不接线训练）：
+
+- API：`end_batch_submit_deferred()` 提交不等待返回一次性 token；`wait_deferred(token)` 阻塞并补齐池退役/描述符缓存账本。旧 `end_batch_submit` 观察者语义逐位不变。
+- 双后端**真延迟**：DX12=`signal_direct_no_wait`+按 fence 值精确等待（复用 m_fence 单调计数）；GL=`glFenceSync`+`glClientWaitSync`（5s 超时；sync 创建失败才 glFinish 兜底）。重试契约两后端一致：成功才消费句柄，超时/失败保留待等项可原 token 重试。
+- 测试：`tests/rhi/test_rhi_deferred_submit` 3 用例（逐字节一致/提交耗时粗证/边界表）双后端 3/3；RHI 既有回归与预存基线一致（test_rhi_dx12 4/6 HLSL X3000 预存；test_gl_command_batch 7/8 batch_release_reacquire 预存）。
+- 质量门 PASS（1×P1：GL 超时误删 sync 句柄 → 修复轮已修；3×P2 全修：glFinish 补 batch_tail guard、「兑底→兜底」16 处、pending 期间单算子 retire_all 窗口契约注释）。
+- 已知环境注意：机器上有并行 GPU 测试占显存（>85% 溢出模式）时 RHI 测试会假红（输出全 0），须等其退出复跑。
+
 ## 配套改动（本轮入库）
 
 - `TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义变化）。

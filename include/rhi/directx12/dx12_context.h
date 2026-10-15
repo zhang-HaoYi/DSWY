@@ -525,6 +525,61 @@ namespace directx12 {
                                   m_fence_event_copy, timeout_ms, "Copy");
         }
 
+        // ===== T2-A：延迟提交的 Signal / 按值等待（批尾同步收窄 T5 / 亚批流水 T13 基建）=====
+        // signal_direct_no_wait：提交后登记完成点，CPU 不阻塞；返回可等待 fence 值。
+        // 与 wait_for_queue 共用 m_fence_value 单调计数 ⇒ 两路取值互不重复且全局单调，
+        // 「等值 v」语义 = DIRECT 队列上所有 ≤v 信号时刻已提交的命令（提交时刻前缀，
+        // 非 wait_for_gpu 那种「等调用时刻最新值」的全量等待）。
+        UINT64 signal_direct_no_wait() {
+            if (!m_command_queue || !m_fence) {
+                print(MES::_err, "<DX12_Context> signal_direct_no_wait: 命令队列或fence为空");
+                return 0;
+            }
+            const UINT64 fence_value_now = m_fence_value.fetch_add(1);
+            HRESULT hr = m_command_queue->Signal(m_fence.Get(), fence_value_now);
+            if (FAILED(hr)) {
+                print(MES::_err, "<DX12_Context> signal_direct_no_wait: Signal失败, HR=" +
+                      std::to_string(static_cast<unsigned long>(hr)));
+                return 0;
+            }
+            return fence_value_now;
+        }
+
+        // 等待 signal_direct_no_wait 返回的值（不新发 Signal；已完成值 ≥ 目标 → 快速路径）。
+        // 与 wait_for_queue 共用 m_fence_event —— 契约：同一时刻至多一次 DIRECT fence CPU 等待
+        // （批消费在调用线程串行执行，与 wait_for_gpu 不并发，沿用既有单消费者模型）。
+        bool wait_for_direct_fence_value(UINT64 value, DWORD timeout_ms = 5000) {
+            if (value == 0) return true;  // 无待等（调用方按 0 过滤后仍防御性放行）
+            if (!m_fence || !m_fence_event) {
+                print(MES::_err, "<DX12_Context> wait_for_direct_fence_value: fence为空");
+                return false;
+            }
+            // N3 观测：与 wait_for_queue 对称记一次（实际等待路径；快速路径也计）
+            note_fence_wait();
+            if (m_fence->GetCompletedValue() >= value) return true;
+            ResetEvent(m_fence_event);
+            HRESULT hr = m_fence->SetEventOnCompletion(value, m_fence_event);
+            if (FAILED(hr)) {
+                print(MES::_err, "<DX12_Context> wait_for_direct_fence_value: SetEventOnCompletion失败");
+                return false;
+            }
+            DWORD ret = WaitForSingleObject(m_fence_event, timeout_ms);
+            if (ret != WAIT_OBJECT_0) {
+                if (FAILED(m_device->GetDeviceRemovedReason())) {
+                    print(MES::_err, "<DX12_Context> GPU设备已被移除(TDR)，延迟等待GPU超时");
+                } else if (ret == WAIT_TIMEOUT) {
+                    print(MES::_err, "<DX12_Context> 等待延迟提交fence超时(" +
+                          std::to_string(timeout_ms) + "ms), value=" + std::to_string(value) +
+                          ", completed=" + std::to_string(m_fence->GetCompletedValue()));
+                } else {
+                    print(MES::_err, "<DX12_Context> wait_for_direct_fence_value WaitForSingleObject失败, ret=" +
+                          std::to_string(static_cast<unsigned long>(ret)));
+                }
+                return false;
+            }
+            return true;
+        }
+
         // ===== R1：传输衔接 fence（DIRECT↔COPY 跨队列 GPU 侧 Wait）=====
         // 仅供 upload/download 三段式传输做队列间衔接；CPU 不在此 fence 上中间阻塞，
         // 终点仍走 wait_for_gpu（DIRECT 队列 fence）。与三队列各自的 m_fence* 互不混用。
