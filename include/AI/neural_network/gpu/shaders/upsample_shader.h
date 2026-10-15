@@ -212,4 +212,213 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P2 路线 A · fp16 packed 变体（约定同 conv2d_gemm_shader.h P2 块）。
+// nearest 模式的源坐标计算（oh/sf 等）恒在 int 域、sum 累加恒 float —— 坐标/
+// 系数强制 float（方案 §10 P2 ⑤）在此自动满足（half 只出现在读写两端）。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_upsample_forward_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input  { uint x[]; };
+layout(std430, binding = 1) buffer Output { uint y[]; };
+
+uniform int push_constant_1_0;  // in_h
+uniform int push_constant_1_1;  // in_w
+uniform int push_constant_1_2;  // out_c = B*C
+uniform int push_constant_1_3;  // scale sf
+
+float load_x(int i) {
+    uint w = x[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_y(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(y[wi], 0xFFFF0000u); atomicOr(y[wi], h); }
+    else              { atomicAnd(y[wi], 0x0000FFFFu); atomicOr(y[wi], h << 16); }
+}
+
+void main() {
+    uint total = gl_GlobalInvocationID.x;
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int sf = push_constant_1_3;
+    if (sf <= 0 || h <= 0 || w <= 0) return;
+
+    int out_h = h * sf;
+    int out_w = w * sf;
+    if (total >= uint(oc * out_h * out_w)) return;
+
+    int ow = int(total) % out_w;
+    int t  = int(total) / out_w;
+    int oh = t % out_h;
+    int oc_i = t / out_h;
+
+    // nearest 源坐标（int 域，与 fp32 版逐 token 相同）
+    int ih = oh / sf;
+    int iw = ow / sf;
+    int src = oc_i * (h * w) + ih * w + iw;
+    store_y(int(total), load_x(src));
+}
+)";
+
+inline const char* k_upsample_backward_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer GradOutput { uint dy[]; };
+layout(std430, binding = 1) buffer GradInput  { uint dx[]; };
+
+uniform int push_constant_1_0;  // in_h
+uniform int push_constant_1_1;  // in_w
+uniform int push_constant_1_2;  // out_c = B*C
+uniform int push_constant_1_3;  // scale sf
+
+float load_dy(int i) {
+    uint w = dy[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dx(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dx[wi], 0xFFFF0000u); atomicOr(dx[wi], h); }
+    else              { atomicAnd(dx[wi], 0x0000FFFFu); atomicOr(dx[wi], h << 16); }
+}
+
+void main() {
+    uint total = gl_GlobalInvocationID.x;
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int sf = push_constant_1_3;
+    if (sf <= 0 || h <= 0 || w <= 0) return;
+    if (total >= uint(oc * h * w)) return;
+
+    int iw = int(total) % w;
+    int t  = int(total) / w;
+    int ih = t % h;
+    int oc_i = t / h;
+
+    int ch_in  = oc_i * (h * w);
+    int out_h = h * sf;
+    int out_w = w * sf;
+    int ch_out = oc_i * (out_h * out_w);
+
+    // sum 累加恒 float（§6）
+    float sum = 0.0;
+    for (int sh = 0; sh < sf; sh++) {
+        int oh = ih * sf + sh;
+        for (int sw = 0; sw < sf; sw++) {
+            int ow = iw * sf + sw;
+            sum += load_dy(ch_out + oh * out_w + ow);
+        }
+    }
+    store_dx(ch_in + ih * w + iw, sum);
+}
+)";
+
+inline const char* k_upsample_forward_fp16_hlsl = R"(
+RWStructuredBuffer<uint> xbuf : register(u0);
+RWStructuredBuffer<uint> ybuf : register(u1);
+
+cbuffer UpsampleParams : register(b0) {
+    int push_constant_1_0;  // in_h
+    int push_constant_1_1;  // in_w
+    int push_constant_1_2;  // out_c = B*C
+    int push_constant_1_3;  // scale sf
+}
+
+float load_x(int i) {
+    uint w = xbuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_y(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(ybuf[wi], 0xFFFF0000u); InterlockedOr(ybuf[wi], h); }
+    else              { InterlockedAnd(ybuf[wi], 0x0000FFFFu); InterlockedOr(ybuf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint total = DTid.x;
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int sf = push_constant_1_3;
+    if (sf <= 0 || h <= 0 || w <= 0) return;
+
+    int out_h = h * sf;
+    int out_w = w * sf;
+    if (total >= uint(oc * out_h * out_w)) return;
+
+    int ow = int(total) % out_w;
+    int t  = int(total) / out_w;
+    int oh = t % out_h;
+    int oc_i = t / out_h;
+
+    int ih = oh / sf;
+    int iw = ow / sf;
+    int src = oc_i * (h * w) + ih * w + iw;
+    store_y(int(total), load_x(src));
+}
+)";
+
+inline const char* k_upsample_backward_fp16_hlsl = R"(
+RWStructuredBuffer<uint> dybuf : register(u0);
+RWStructuredBuffer<uint> dxbuf : register(u1);
+
+cbuffer UpsampleBackwardParams : register(b0) {
+    int push_constant_1_0;  // in_h
+    int push_constant_1_1;  // in_w
+    int push_constant_1_2;  // out_c = B*C
+    int push_constant_1_3;  // scale sf
+}
+
+float load_dy(int i) {
+    uint w = dybuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dx(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(dxbuf[wi], 0xFFFF0000u); InterlockedOr(dxbuf[wi], h); }
+    else              { InterlockedAnd(dxbuf[wi], 0x0000FFFFu); InterlockedOr(dxbuf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint total = DTid.x;
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int sf = push_constant_1_3;
+    if (sf <= 0 || h <= 0 || w <= 0) return;
+    if (total >= uint(oc * h * w)) return;
+
+    int iw = int(total) % w;
+    int t  = int(total) / w;
+    int ih = t % h;
+    int oc_i = t / h;
+
+    int ch_in = oc_i * (h * w);
+    int out_h = h * sf;
+    int out_w = w * sf;
+    int ch_out = oc_i * (out_h * out_w);
+
+    float sum = 0.0;
+    for (int sh = 0; sh < sf; sh++) {
+        int oh = ih * sf + sh;
+        for (int sw = 0; sw < sf; sw++) {
+            int ow = iw * sf + sw;
+            sum += load_dy(ch_out + oh * out_w + ow);
+        }
+    }
+    store_dx(ch_in + ih * w + iw, sum);
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

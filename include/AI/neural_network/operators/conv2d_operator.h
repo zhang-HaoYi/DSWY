@@ -105,8 +105,12 @@ private:
     void allocate_params(size_t in_channels, size_t out_channels,
                          size_t kernel_size, size_t stride, size_t padding);
 
-    // GPU 权重驻留：检查版本号/尺寸，未变则复用缓存（零重传），变化则重传
-    mylib::result<void> ensure_params_on_gpu(LayoutKind layout);
+    // GPU 权重驻留：检查版本号/尺寸/dtype，未变则复用缓存（零重传），变化则重传
+    // P2：dtype = 权重缓存存储精度（随链路——前向传 input.dtype()，Prologue 预热传
+    // active_dtype()，OFF 轨恒 fp32）；ON 轨缓存为 packed fp16（上传边界由
+    // compute_context::upload_to_gpu 转换），主权重仍 fp32 + version 机制不动。
+    mylib::result<void> ensure_params_on_gpu(
+        LayoutKind layout, gpu::GpuDType dtype = gpu::GpuDType::fp32);
 
     // GEMM 前向路径：im2col + tiled GEMM（大输入时使用）
     mylib::result<gpu::GpuTensor> forward_gpu_gemm_impl(

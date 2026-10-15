@@ -14,6 +14,8 @@
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/concat_shader.h"
+// P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 #include "mylib/result.hpp"
 
 #include <sstream>
@@ -432,9 +434,15 @@ ConcatOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& input
     for (auto ds : dim_sizes) total_dim += ds;
     uint32_t total_elems = static_cast<uint32_t>(prefix) * total_dim * static_cast<uint32_t>(suffix);
 
-    // 分配输出 GPU 缓冲
+    // P2 存储一致性守卫：全部输入 dtype 必须一致（着色器按单轴选择；混合 dtype
+    // = 静默按错误布局读）⇒ 归口既有 CPU 回退出口（边界转换保证正确性）
+    const gpu::GpuDType dt0 = inputs[0].gpu.dtype();
+    for (auto& in : inputs) {
+        if (in.gpu.dtype() != dt0) return cpu_fallback();
+    }
+    // 分配输出 GPU 缓冲（输出存储随输入 dtype；OFF 轨恒 fp32 零变化）
     gpu::GpuTensor gpu_out;
-    if (!ctx.allocate_gpu_tensor(gpu_out, total_elems, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_out, total_elems, LayoutKind::image, dt0)) {
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::internal_error, "concat forward_multi_device: 输出分配失败");
     }
@@ -442,15 +450,21 @@ ConcatOperator::forward_multi_device(const std::vector<gpu::ComputeInput>& input
     // 设置 shader
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_concat_forward_hlsl
-        : gpu::shaders::k_concat_forward_glsl;
+    {
+        // 基名沿用后端分名旧约定（shader 缓存键只认 name），fp16 变体再加后缀
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_concat_forward_glsl,
+            gpu::shaders::k_concat_forward_fp16_glsl,
+            gpu::shaders::k_concat_forward_hlsl,
+            gpu::shaders::k_concat_forward_fp16_hlsl,
+            (ctx.backend() == rhi::backend_type::directx12)
+                ? "concat_forward_hlsl" : "concat_forward_gl",
+            ctx.backend() == rhi::backend_type::directx12, dt0);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = (ctx.backend() == rhi::backend_type::directx12)
-        ? "concat_forward_hlsl"     // 与 GLSL 变体**分开命名**：shader 缓存键只认 name
-        : "concat_forward_gl";      // （compute_shader.h:218）⇒ 同名会在「不 shutdown 就地
-                                    // 切后端」时静默复用错误管线（当前安全，但属未来陷阱）
     cfg.push_constants = {
         total_elems,                           // [0]
         static_cast<uint32_t>(inputs.size()),  // [1]

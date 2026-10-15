@@ -69,4 +69,80 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P2 路线 A · fp16 packed 变体（约定同 conv2d_gemm_shader.h P2 块）
+// out[i] = sanitize(a[i]+b[i])：读端 unpack→float、加法在 float 域完成（累加/
+// 舍入只在写端落一次 half）、写端 16 位半字原子；c2f 反向 add 累加点的
+// 舍入进 ON 轨对拍（方案 §10 P2 ③）。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_elementwise_add_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer A   { uint d[]; } a_buf;
+layout(std430, binding = 1) buffer B   { uint d[]; } b_buf;
+layout(std430, binding = 2) buffer Out { uint d[]; } out_buf;
+
+uniform int push_constant_1_0;  // n：元素总数（线程数 / 边界上界）
+
+float load_a(int i) {
+    uint w = a_buf.d[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_b(int i) {
+    uint w = b_buf.d[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_o(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(out_buf.d[wi], 0xFFFF0000u); atomicOr(out_buf.d[wi], h); }
+    else              { atomicAnd(out_buf.d[wi], 0x0000FFFFu); atomicOr(out_buf.d[wi], h << 16); }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = load_a(int(i)) + load_b(int(i));
+    // 非有限值置 0（与 fp32 版同语义；half 溢出 inf 同样被拦）
+    store_o(int(i), (isnan(v) || isinf(v)) ? 0.0 : v);
+}
+)";
+
+inline const char* k_elementwise_add_fp16_hlsl = R"(
+RWStructuredBuffer<uint> a_buf   : register(u0);
+RWStructuredBuffer<uint> b_buf   : register(u1);
+RWStructuredBuffer<uint> out_buf : register(u2);
+
+cbuffer ElementwiseAddParams : register(b0) {
+    int push_constant_1_0;  // n：元素总数（线程数 / 边界上界）
+    int push_constant_1_1;  // placeholder (alignment)
+    int push_constant_1_2;  // placeholder (alignment)
+    int push_constant_1_3;  // placeholder (alignment)
+}
+
+float load_a(int i) {
+    uint w = a_buf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_b(int i) {
+    uint w = b_buf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_o(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(out_buf[wi], 0xFFFF0000u); InterlockedOr(out_buf[wi], h); }
+    else              { InterlockedAnd(out_buf[wi], 0x0000FFFFu); InterlockedOr(out_buf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = load_a(int(i)) + load_b(int(i));
+    store_o(int(i), (isnan(v) || isinf(v)) ? 0.0f : v);
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

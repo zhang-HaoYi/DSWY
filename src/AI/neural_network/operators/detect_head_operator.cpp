@@ -1009,8 +1009,12 @@ mylib::result<void> DetectHeadOperator::deserialize(const std::string& /*data*/)
 
 // ==============================================================================
 // DFL 解码
-// 注：DFL 无权重节点是设计决定——官方 dfl conv [1,16,1,1] 的固定 arange 投影
-// 与本 softmax 加权求和数学等价，转置官方权重时丢弃该节点。
+// 注：DFL 无权重节点是设计决定——官方 dfl conv [1,16,1,1] 的权重为
+// arange(reg_max)/(reg_max-1)，输出 = sum((k/15)·softmax)[k]（归一化坐标）；
+// 本实现为 sum(k·softmax)[k]（"格数"单位，未除 (reg_max-1)=15），二者差一个
+// (reg_max-1) 常数因子：库内下游（loss/post_processor）以格数单位直接乘 stride 自洽。
+// 转置官方权重时丢弃该节点。⚠️ 官方对齐（是否除以 reg_max-1）待研判，
+// 若未来需逐位对齐官方输出，须在 dfl_decode 内统一除以 (reg_max-1) 并同步调整下游。
 // ==============================================================================
 
 core::aligned_vector<float> DetectHeadOperator::dfl_decode(

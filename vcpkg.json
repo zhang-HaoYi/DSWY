@@ -121,6 +121,10 @@
       "platform": "windows"
     },
     {
+      "name": "directx-dxc",
+      "platform": "windows"
+    },
+    {
       "name": "quickjs-ng",
       "default-features": false,
       "features": ["libc"]

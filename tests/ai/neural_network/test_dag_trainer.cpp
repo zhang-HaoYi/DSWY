@@ -9,6 +9,8 @@
 #include "AI/neural_network/registry/loss_operators.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/config/yolov8_presets.h"
+// P2-③：MES::set_output_callback 捕获 autocast@CPU no-op 告警
+#include "message/print.hpp"
 
 // 引入算子头文件，确保静态注册表初始化
 #include "AI/neural_network/operators/conv2d_operator.h"
@@ -656,6 +658,80 @@ DEBUG_TEST_F(dag_trainer_fixture, run_injects_assigner_only_when_explicit) {
               << " Z(cqglw)=" << loss_z
               << " Y(显式覆盖→cqglw)=" << loss_y
               << " | 期望 X≠Z 且 Y==Z" << std::endl;
+}
+
+// ==============================================================================
+// P2-③（混合精度方案 §2.2 / §10 P0 测试门 + P1 验收）：
+//   autocast=1 && device=CPU ⇒ ① 打一次「autocast 仅 GPU 路径生效，本设备 no-op」
+//   告警（MES::_war）；② precision_scope 不激活 + loss scaler enabled=false（S≡1）
+//   ⇒ 训练结果与 autocast=0 **逐位一致**（CPU 轨零行为变化）。
+// 判据：
+//   ① 两跑（OFF/ON）均成功、epoch 数一致；
+//   ② ON 跑期间回调捕获到含 "autocast" 的 _war 行 ≥1，OFF 跑期间 0（区分力）；
+//   ③ ON 跑逐 epoch loss 与 OFF 跑逐位相等（==，非容差）。
+// ==============================================================================
+DEBUG_TEST_F(dag_trainer_fixture, autocast_cpu_warns_and_matches_off) {
+    // 输出回调捕获（RAII 复位：断言早退也不污染其它用例的控制台回调）
+    struct callback_guard {
+        std::vector<std::string> war_lines;
+        std::function<void(MES::print_type, const std::string&)> prev;
+        callback_guard() {
+            prev = MES::get_output_callback();
+            MES::set_output_callback([this](MES::print_type t, const std::string& s) {
+                if (t == MES::_war) war_lines.push_back(s);
+            });
+        }
+        ~callback_guard() { MES::set_output_callback(prev); }
+    } guard;
+
+    auto run_cpu = [](bool autocast) -> std::vector<float> {
+        auto config = make_conv_bn_relu_config();
+        training::DAGTrainer trainer;
+        if (!trainer.build(config).ok()) return {};
+        SimpleDataset ds(8, 3, 16, 4, 4);
+        training::TrainConfig cfg;
+        cfg.epochs = 2;
+        cfg.batch_size = 4;
+        cfg.log_every = 0;
+        cfg.seed = 42;
+        cfg.learning_rate = 0.01f;
+        cfg.device = compute::compute_device::CPU;   // P2-③ 明确钉在 CPU 轨
+        cfg.autocast = autocast;
+        auto r = trainer.run(ds, cfg);
+        if (!r.ok() || !r.value().ok) return {};
+        return r.value().losses;
+    };
+
+    // OFF 跑：不得出现 autocast 告警（区分力下界）
+    const std::vector<float> losses_off = run_cpu(/*autocast=*/false);
+    const size_t war_after_off = guard.war_lines.size();
+    // ON 跑：必须出现 autocast no-op 告警
+    const std::vector<float> losses_on = run_cpu(/*autocast=*/true);
+
+    DEBUG_EXPECT_EQ(losses_off.size(), static_cast<size_t>(2));
+    DEBUG_EXPECT_EQ(losses_on.size(), static_cast<size_t>(2));
+    if (losses_off.size() != 2 || losses_on.size() != 2) return;
+
+    size_t autocast_war_off = 0;
+    for (size_t i = 0; i < war_after_off; ++i) {
+        if (guard.war_lines[i].find("autocast") != std::string::npos) ++autocast_war_off;
+    }
+    size_t autocast_war_on = 0;
+    for (size_t i = war_after_off; i < guard.war_lines.size(); ++i) {
+        if (guard.war_lines[i].find("autocast") != std::string::npos) ++autocast_war_on;
+    }
+    DEBUG_EXPECT_EQ(autocast_war_off, static_cast<size_t>(0));  // OFF 跑零告警
+    DEBUG_EXPECT_TRUE(autocast_war_on >= 1);                    // ON 跑至少一条
+
+    // 逐 epoch loss 位级一致（== 而非容差：CPU 轨零行为变化是硬契约）
+    for (size_t i = 0; i < losses_off.size(); ++i) {
+        DEBUG_EXPECT_TRUE(losses_on[i] == losses_off[i]);
+    }
+    std::cout << "[P2-3] autocast@CPU: war_off=" << autocast_war_off
+              << " war_on=" << autocast_war_on
+              << " | off[0]=" << (losses_off.empty() ? -1.0f : losses_off[0])
+              << " on[0]=" << (losses_on.empty() ? -1.0f : losses_on[0])
+              << " | 期望 war_on>=1 且 loss 逐位相等" << std::endl;
 }
 
 // ==============================================================================

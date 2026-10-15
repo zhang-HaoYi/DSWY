@@ -28,6 +28,8 @@
 #include "AI/neural_network/compute/compute_device.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/gpu_tensor.h"
+// P2 边界转换收口：host fp32 ↔ GPU packed fp16 打包/解包单源（core/fp16.h）
+#include "AI/neural_network/core/fp16.h"
 
 // R2：缓冲池仅需前向声明（完整类型只在 GPU 专属 TU 中使用）
 namespace rhi { class buffer_pool; }
@@ -129,8 +131,16 @@ public:
     // fp16 存储激活标志：缺省 false = OFF 轨（autocast=0）与现状位级一致（C1）。
     // 仅 DAGTrainer::run 生活期内经 compute::precision_scope 置位，析构复位 false；
     // 推理（InferenceEngine）不构造 scope ⇒ 单例恒 false，推理零影响。
-    // P0 阶段仅提供状态与查询接口，allocate/upload/download 的 fp16 消费在 P2 接入。
     bool fp16_storage() const { return fp16_storage_; }
+
+    // P2：当前精度状态下「链路入口」应分配的存储精度。
+    // OFF（fp16_storage_==false）恒返回 fp32 ⇒ 全部显式下传该值的调用点与缺省
+    // fp32 逐位一致（C1 铁律）；ON 返回 fp16，由入口上传点（Prologue 源输入/
+    // from_cpu 自传/终端梯度预传）显式下传给 allocate_gpu_tensor。
+    // 算子内部的中间缓冲一律「随输入 dtype」（不走本函数），保证混合链自洽。
+    gpu::GpuDType active_dtype() const {
+        return fp16_storage_ ? gpu::GpuDType::fp16 : gpu::GpuDType::fp32;
+    }
 
     // 最近一次错误信息
     const std::string& last_error() const { return last_error_; }
@@ -191,11 +201,15 @@ public:
                              gpu::GpuDType dtype = gpu::GpuDType::fp32) {
         if (!available()) return false;
         if (element_count == 0) return false;
-        // 分配字节随 dtype（fp32=4B/元素，fp16=packed 2B/元素）；
-        // 缺省 fp32 时 total_bytes = element_count * sizeof(float)，与旧公式逐位相同
-        const size_t elem_bytes =
-            (dtype == gpu::GpuDType::fp16) ? sizeof(uint16_t) : sizeof(float);
-        const size_t total_bytes = element_count * elem_bytes;
+        // 分配字节随 dtype（fp32 = element_count*4，与旧公式逐位相同；
+        // fp16 = ceil(element_count/2)*4 —— 按 word 取整，奇数长度末字半空仍占
+        // 整字，否则写端按 word 落盘越界，见 GpuTensor::size_bytes 注释）
+        const size_t total_bytes = [&]() -> size_t {
+            if (dtype == gpu::GpuDType::fp16) {
+                return ((element_count + 1) / 2) * sizeof(uint32_t);
+            }
+            return element_count * sizeof(float);
+        }();
         if (exceeds_budget(total_bytes)) return false;
         auto buf = create_gpu_buffer(total_bytes);
         if (!buf) {
@@ -223,17 +237,25 @@ public:
     }
 
     // 上传 host_data → GPU buffer（GPU 缓冲必须在 host 可写/暂存）
-    // dtype 缺省显式 fp32（P0：OFF 轨缺省分支 = 旧代码路径逐位不变）
+    // P2 转换收口①：**转换判定以 gt.dtype() 为唯一权威**（dtype 形参保留兼容、
+    // 不参与运算——上传字节数恒为 gt.size_bytes()，全部既有单参调用点在
+    // gt 为 fp16 时自动走转换；错配检查会把「分配 fp16 + 单参上传」的正常
+    // 调用误拦，实测 15/16 红后撤销）。
+    // fp16：host（恒 fp32）先经 core::pack_half2x16 打包进临时缓冲再上传；
+    // note_bytes_up / note_batch_io 口径 = gt.size_bytes()（fp16 自动减半）。
     bool upload_to_gpu(gpu::GpuTensor& gt,
-                       gpu::GpuDType dtype = gpu::GpuDType::fp32) {
+                       gpu::GpuDType /*dtype*/ = gpu::GpuDType::fp32) {
         if (!device_ || !gt.buffer_ptr() || !gt.has_host()) return false;
-        if (dtype == gpu::GpuDType::fp16) {
-            // TODO P2：host fp32 → 临时 packed 缓冲（core/fp16.h pack_half2x16）
-            // 转换后上传（方案 §3.3 转换收口①）；note_bytes_up 随 size_bytes 减半。
-            // P0 骨架：转换路径未落地，明确拒绝（不静默错值）；
-            // 缺省 fp32 分支在本 if 之下，与旧代码逐位一致。
-            last_error_ = "upload_to_gpu: fp16 packed 转换路径未实现（TODO P2）";
-            return false;
+        // fp16 转换缓冲为函数内局部量：device::upload_buffer_to_gpu 在返回前已把
+        // 数据 memcpy 进常驻映射暂存（dx12_device.h 批内入队亦然），窗口内无
+        // 延迟读取 ⇒ 局部缓冲生命周期安全（方案 §10 关键陷阱）。
+        std::vector<uint32_t> packed_fp16;
+        const void* up_data = gt.host_data().data();
+        if (gt.dtype() == gpu::GpuDType::fp16) {
+            const size_t n = gt.element_count();
+            packed_fp16.assign((n + 1) / 2, 0u);
+            core::pack_half2x16(gt.host_data().data(), n, packed_fp16.data());
+            up_data = packed_fp16.data();
         }
         // T-P1A：Compute 段（is_batching）内的任何上传都是违规 IO，记 batch_io("upload")。
         // 与 ensure_params_on_gpu 的 weight_upload 分开计数（权重上传会同时被两处看到，
@@ -244,11 +266,11 @@ public:
             diagnostics::note_batch_io("upload", gt.size_bytes());
         }
         if (!device_->upload_buffer_to_gpu(
-                gt.buffer_ptr(), gt.host_data().data(), gt.size_bytes())) {
+                gt.buffer_ptr(), up_data, gt.size_bytes())) {
             last_error_ = "上传数据到 GPU 失败";
             return false;
         }
-        // T-P0 观测：上传字节累计（口径 = size_bytes = element_count*sizeof(float)）。
+        // T-P0 观测：上传字节累计（口径 = size_bytes；fp16 张量自动为 2B/元素）。
         // 批外（Prologue）上传只记 bytes_up，不记 batch_io。
         diagnostics::note_bytes_up(gt.size_bytes());
         // DX1：Prologue 批量窗口内的上传计数（含源输入与权重；仅观测）
@@ -299,18 +321,13 @@ public:
     };
 
     // 读回 GPU buffer → host_data（下载后恢复 CPU 镜像）
-    // dtype 缺省显式 fp32（P0：OFF 轨缺省分支 = 旧代码路径逐位不变）
+    // P2 转换收口②：**展开判定以 gt.dtype() 为唯一权威**（dtype 形参保留兼容、
+    // 不参与运算，理由同 upload_to_gpu）。
+    // fp16：读 packed → unpack 成 fp32 进 host —— **loss / CPU 下游永远拿到 fp32**
+    //（方案 §3.1 终端预测行）。
     bool download_from_gpu(gpu::GpuTensor& gt,
-                           gpu::GpuDType dtype = gpu::GpuDType::fp32) {
+                           gpu::GpuDType /*dtype*/ = gpu::GpuDType::fp32) {
         if (!device_ || !gt.buffer_ptr()) return false;
-        if (dtype == gpu::GpuDType::fp16) {
-            // TODO P2：读 packed → unpack_half2x16 展开 fp32 进 host
-            // （方案 §3.3 转换收口②——loss 永远拿到 fp32）。
-            // P0 骨架：转换路径未落地，明确拒绝（不静默错值）；
-            // 缺省 fp32 分支在本 if 之下，与旧代码逐位一致。
-            last_error_ = "download_from_gpu: fp16 packed 转换路径未实现（TODO P2）";
-            return false;
-        }
         // 批内读回：若处于批次录制（batch 尚未提交），先 flush_batch_if_active()
         // 提交并执行已录制命令，确保目标 buffer 已被写入再下载（修复批内下载陈旧数据）。
         // 上传(upload_to_gpu)走暂存缓冲直接写盘无需 flush，故仅下载处处理。
@@ -321,15 +338,29 @@ public:
             diagnostics::note_batch_flush();
             diagnostics::note_batch_io("download", gt.size_bytes());
         }
-        if (!gt.has_host() && gt.element_count() > 0) {
-            gt.host_data().resize(gt.element_count(), 0.0f);
+        const size_t n = gt.element_count();
+        if (!gt.has_host() && n > 0) {
+            gt.host_data().resize(n, 0.0f);
         }
-        if (!device_->download_buffer_from_gpu(
-                gt.buffer_ptr(), gt.host_data().data(), gt.size_bytes())) {
-            last_error_ = "从 GPU 下载数据失败";
-            return false;
+        if (gt.dtype() == gpu::GpuDType::fp16) {
+            // packed 临时缓冲：device 下载在其返回前完成 readback memcpy（同步语义，
+            // 同 upload 侧），局部缓冲生命周期安全；奇数长度末字高半字半空，
+            // size_bytes 恰好截到最后一个有效元素为止。
+            std::vector<uint32_t> packed_fp16((n + 1) / 2, 0u);
+            if (!device_->download_buffer_from_gpu(
+                    gt.buffer_ptr(), packed_fp16.data(), gt.size_bytes())) {
+                last_error_ = "从 GPU 下载数据失败";
+                return false;
+            }
+            core::unpack_half2x16(packed_fp16.data(), n, gt.host_data().data());
+        } else {
+            if (!device_->download_buffer_from_gpu(
+                    gt.buffer_ptr(), gt.host_data().data(), gt.size_bytes())) {
+                last_error_ = "从 GPU 下载数据失败";
+                return false;
+            }
         }
-        // T-P0 观测：下载字节累计（成功才计；口径 = size_bytes）
+        // T-P0 观测：下载字节累计（成功才计；口径 = size_bytes；fp16 自动减半）
         diagnostics::note_bytes_down(gt.size_bytes());
         return true;
     }
@@ -351,16 +382,28 @@ public:
 
         std::vector<rhi::device::download_request> reqs;
         reqs.reserve(gts.size());
+        // P2 转换收口②：fp16 张量经临时 packed 缓冲读回再 unpack 成 fp32 进 host。
+        // reserve 先行：packed_store.back().data() 指针随 reqs 传出，扩容会使指针失效。
+        std::vector<std::vector<uint32_t>> packed_store;
+        packed_store.reserve(gts.size());
         uint64_t total_bytes = 0;
         for (auto& gt : gts) {
             if (!gt.buffer_ptr()) return false;
-            if (!gt.has_host() && gt.element_count() > 0) {
-                gt.host_data().resize(gt.element_count(), 0.0f);
+            const size_t n = gt.element_count();
+            if (!gt.has_host() && n > 0) {
+                gt.host_data().resize(n, 0.0f);
             }
             if (was_batching) {
                 diagnostics::note_batch_io("download", gt.size_bytes());
             }
-            reqs.push_back({gt.buffer_ptr(), gt.host_data().data(), gt.size_bytes()});
+            if (gt.dtype() == gpu::GpuDType::fp16) {
+                packed_store.emplace_back((n + 1) / 2, 0u);
+                reqs.push_back({gt.buffer_ptr(), packed_store.back().data(),
+                                gt.size_bytes()});
+            } else {
+                reqs.push_back({gt.buffer_ptr(), gt.host_data().data(),
+                                gt.size_bytes()});
+            }
             total_bytes += gt.size_bytes();
         }
 
@@ -375,6 +418,15 @@ public:
                 last_error_ = "从 GPU 批量下载数据失败";
                 return false;
             }
+        }
+
+        // fp16 → fp32 展开（成功后才写 host；失败保持原状与改前一致语义）
+        for (size_t i = 0, pk = 0; i < gts.size(); ++i) {
+            if (gts[i].dtype() != gpu::GpuDType::fp16) continue;
+            core::unpack_half2x16(packed_store[pk].data(),
+                                  gts[i].element_count(),
+                                  gts[i].host_data().data());
+            ++pk;
         }
 
         diagnostics::note_bytes_down(total_bytes);
@@ -396,16 +448,27 @@ public:
 
         std::vector<rhi::device::download_request> reqs;
         reqs.reserve(gts.size());
+        // P2 转换收口②：同 download_from_gpu_multi（reserve 防 packed 指针失效）
+        std::vector<std::vector<uint32_t>> packed_store;
+        packed_store.reserve(gts.size());
         uint64_t total_bytes = 0;
         for (auto* gtp : gts) {
             if (!gtp || !gtp->buffer_ptr()) return false;
-            if (!gtp->has_host() && gtp->element_count() > 0) {
-                gtp->host_data().resize(gtp->element_count(), 0.0f);
+            const size_t n = gtp->element_count();
+            if (!gtp->has_host() && n > 0) {
+                gtp->host_data().resize(n, 0.0f);
             }
             if (was_batching) {
                 diagnostics::note_batch_io("download", gtp->size_bytes());
             }
-            reqs.push_back({gtp->buffer_ptr(), gtp->host_data().data(), gtp->size_bytes()});
+            if (gtp->dtype() == gpu::GpuDType::fp16) {
+                packed_store.emplace_back((n + 1) / 2, 0u);
+                reqs.push_back({gtp->buffer_ptr(), packed_store.back().data(),
+                                gtp->size_bytes()});
+            } else {
+                reqs.push_back({gtp->buffer_ptr(), gtp->host_data().data(),
+                                gtp->size_bytes()});
+            }
             total_bytes += gtp->size_bytes();
         }
 
@@ -420,6 +483,15 @@ public:
                 last_error_ = "从 GPU 批量下载数据失败";
                 return false;
             }
+        }
+
+        // fp16 → fp32 展开（同单张路径）
+        for (size_t i = 0, pk = 0; i < gts.size(); ++i) {
+            if (!gts[i] || gts[i]->dtype() != gpu::GpuDType::fp16) continue;
+            core::unpack_half2x16(packed_store[pk].data(),
+                                  gts[i]->element_count(),
+                                  gts[i]->host_data().data());
+            ++pk;
         }
 
         diagnostics::note_bytes_down(total_bytes);

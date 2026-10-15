@@ -12,6 +12,8 @@
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/elementwise_shader.h"
+// P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 // 静默回退可见化（spec S7 / 计划 Task 7 Step 1）：回退台账
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include <cmath>
@@ -114,8 +116,10 @@ mylib::result<gpu::GpuTensor> SiluOperator::forward_gpu_impl(
     }
 
     // 分配输出 GPU 缓冲（大图保护：分配失败静默回退）
+    // P2：输出存储随输入 dtype（混合链自洽；OFF 轨恒 fp32 零变化）
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, input.element_count(), input.layout())) {
+    if (!ctx.allocate_gpu_tensor(out, input.element_count(), input.layout(),
+                                 input.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -125,12 +129,19 @@ mylib::result<gpu::GpuTensor> SiluOperator::forward_gpu_impl(
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_elementwise_silu_forward_hlsl
-        : gpu::shaders::k_elementwise_silu_forward_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_elementwise_silu_forward_glsl,
+            gpu::shaders::k_elementwise_silu_forward_fp16_glsl,
+            gpu::shaders::k_elementwise_silu_forward_hlsl,
+            gpu::shaders::k_elementwise_silu_forward_fp16_hlsl,
+            "silu_forward",
+            ctx.backend() == rhi::backend_type::directx12, input.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "silu_forward";
     cfg.push_constants = { static_cast<uint32_t>(input.element_count()) };
 
     auto* disp = ctx.dispatcher();
@@ -241,10 +252,16 @@ mylib::result<gpu::GpuTensor> SiluOperator::backward_gpu_tensor(
             mylib::error_code::invalid_argument,
             "SiLU backward GPU: 前向输入缓存元素数与梯度不一致");
     }
+    // P2 存储一致性守卫：dy 与前向输入缓存 dtype 不一致（混合链）⇒ 回退 CPU
+    if (gpu_input_cache_.dtype() != grad_output.dtype()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "SiLU backward GPU: dy 与前向输入缓存存储精度不一致，回退 CPU");
+    }
 
     gpu::GpuTensor gpu_x = gpu_input_cache_.share_buffer();
     gpu::GpuTensor gpu_dx;
-    if (!ctx.allocate_gpu_tensor(gpu_dx, n, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dx, n, LayoutKind::image, grad_output.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -252,12 +269,19 @@ mylib::result<gpu::GpuTensor> SiluOperator::backward_gpu_tensor(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_elementwise_silu_backward_hlsl
-        : gpu::shaders::k_elementwise_silu_backward_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_elementwise_silu_backward_glsl,
+            gpu::shaders::k_elementwise_silu_backward_fp16_glsl,
+            gpu::shaders::k_elementwise_silu_backward_hlsl,
+            gpu::shaders::k_elementwise_silu_backward_fp16_hlsl,
+            "silu_backward",
+            ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "silu_backward";
     cfg.push_constants = { static_cast<uint32_t>(n) };
 
     std::vector<rhi::descriptor_binding> bindings = {
@@ -292,7 +316,9 @@ mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output)
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
     gpu::GpuTensor gpu_dy;
-    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image)) {
+    // P2：dy 存储随反向锚（驻留前向缓存 dtype / 否则精度状态；OFF 恒 fp32）
+    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image,
+                                 backward_anchor_dtype())) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -317,7 +343,9 @@ mylib::result<Tensor> SiluOperator::backward_gpu_impl(const Tensor& grad_output)
          gpu_input_cache_.element_count() == cached_input_.size());
     if (!can_reuse_resident && cached_input_.size() > 0) {
         gpu::GpuTensor gpu_x;
-        if (!ctx.allocate_gpu_tensor(gpu_x, cached_input_.size(), LayoutKind::image)) {
+        // P2：fresh 上传的 x 存储随 dy（与反向着色器变体同轴）
+        if (!ctx.allocate_gpu_tensor(gpu_x, cached_input_.size(), LayoutKind::image,
+                                     gpu_dy.dtype())) {
             return mylib::result<Tensor>::failure(
                 mylib::error_code::internal_error, ctx.last_error());
         }

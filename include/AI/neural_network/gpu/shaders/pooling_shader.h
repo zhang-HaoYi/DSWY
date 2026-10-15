@@ -742,4 +742,667 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 )";
 
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P2 路线 A · fp16 packed 存储变体（约定同 conv2d_gemm_shader.h P2 块：
+// packed 半字布局 / 读端 unpack→float / 写端 16 位半字原子 / 线程映射与
+// push_constants 和 fp32 版逐位一致 / cfg.name 独立 `_fp16` 后缀）。
+// 归约规则（§6）：avg 窗口求和/除法全程 float；max first-max 严格 > 比较在
+// float 域进行（读入即转 float，比较序与 fp32 版一致，值经 half 舍入入 ON 容差）；
+// 反向 gather 累加 sum 恒 float（dx 写端才落 half）。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 2x2 池化前向（fp16 变体）
+inline const char* k_pooling_2x2_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input  { uint x[]; };
+layout(std430, binding = 1) buffer Output { uint y[]; };
+
+uniform int push_constant_1_0;  // in_h
+uniform int push_constant_1_1;  // in_w
+uniform int push_constant_1_2;  // out_c = B*C
+uniform int push_constant_1_3;  // mode 0=Max 1=Avg
+
+float load_x(int i) {
+    uint w = x[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_y(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(y[wi], 0xFFFF0000u); atomicOr(y[wi], h); }
+    else              { atomicAnd(y[wi], 0x0000FFFFu); atomicOr(y[wi], h << 16); }
+}
+
+void main() {
+    uint total = gl_GlobalInvocationID.x;
+    int h = push_constant_1_0;
+    int w = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int md = push_constant_1_3;
+    int out_h = h / 2;
+    int out_w = w / 2;
+    if (total >= uint(oc * out_h * out_w)) return;
+
+    int ow = int(total) % out_w;
+    int t  = int(total) / out_w;
+    int oh = t % out_h;
+    int ic = t / out_h;
+
+    int base = ic * (h * w) + oh * 2 * w + ow * 2;
+
+    float v00 = load_x(base);
+    float v01 = load_x(base + 1);
+    float v10 = load_x(base + w);
+    float v11 = load_x(base + w + 1);
+
+    if (md == 0) {
+        store_y(int(total), max(max(v00, v01), max(v10, v11)));
+    } else {
+        store_y(int(total), (v00 + v01 + v10 + v11) * 0.25);
+    }
+}
+)";
+
+// 通用池化前向（fp16 变体）
+inline const char* k_pooling_general_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input  { uint x[]; };
+layout(std430, binding = 1) buffer Output { uint y[]; };
+
+uniform int push_constant_1_0;  // in_h
+uniform int push_constant_1_1;  // in_w
+uniform int push_constant_1_2;  // out_c = B*C
+uniform int push_constant_1_3;  // mode 0=Max 1=Avg
+uniform int push_constant_1_4;  // kernel_size K
+uniform int push_constant_1_5;  // stride S
+uniform int push_constant_1_6;  // padding P
+uniform int push_constant_1_7;  // out_h OH
+uniform int push_constant_1_8;  // out_w OW
+
+float load_x(int i) {
+    uint w = x[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_y(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(y[wi], 0xFFFF0000u); atomicOr(y[wi], h); }
+    else              { atomicAnd(y[wi], 0x0000FFFFu); atomicOr(y[wi], h << 16); }
+}
+
+void main() {
+    uint total = gl_GlobalInvocationID.x;
+
+    int h      = push_constant_1_0;
+    int w      = push_constant_1_1;
+    int oc     = push_constant_1_2;
+    int md     = push_constant_1_3;
+    int ks     = push_constant_1_4;
+    int st     = push_constant_1_5;
+    int pd     = push_constant_1_6;
+    int oh_out = push_constant_1_7;
+    int ow_out = push_constant_1_8;
+
+    if (total >= uint(oc * oh_out * ow_out)) return;
+
+    int ow = int(total) % ow_out;
+    int t  = int(total) / ow_out;
+    int oh = t % oh_out;
+    int ic = t / oh_out;
+
+    int ch_base = ic * (h * w);
+
+    if (md == 0) {
+        // Max：零有效元素 ⇒ 0.0（与 CPU 对齐）；严格 > 首命中语义同 fp32 版
+        float max_val = -3.4028235e+38;
+        bool found = false;
+        for (int kh = 0; kh < ks; kh++) {
+            int in_row = oh * st - pd + kh;
+            if (in_row < 0 || in_row >= h) continue;
+            for (int kw = 0; kw < ks; kw++) {
+                int in_col = ow * st - pd + kw;
+                if (in_col < 0 || in_col >= w) continue;
+                float val = load_x(ch_base + in_row * w + in_col);
+                if (val > max_val) {
+                    max_val = val;
+                    found = true;
+                }
+            }
+        }
+        store_y(int(total), found ? max_val : 0.0f);
+    } else {
+        // Avg：窗口求和/除法全程 float（§6 归约规则）
+        float sum = 0.0;
+        int count = 0;
+        for (int kh = 0; kh < ks; kh++) {
+            int in_row = oh * st - pd + kh;
+            if (in_row < 0 || in_row >= h) continue;
+            for (int kw = 0; kw < ks; kw++) {
+                int in_col = ow * st - pd + kw;
+                if (in_col < 0 || in_col >= w) continue;
+                sum += load_x(ch_base + in_row * w + in_col);
+                count++;
+            }
+        }
+        store_y(int(total), (count > 0) ? (sum / float(count)) : 0.0f);
+    }
+}
+)";
+
+// MaxPool Backward（fp16 变体，gather 式）：dy/x 读 packed，dx 原子写 packed；
+// first-max 扫描与累加 sum 全程 float
+inline const char* k_maxpool_backward_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer GradOutput  { uint dy[]; };
+layout(std430, binding = 1) buffer Input       { uint x[]; };
+layout(std430, binding = 2) buffer FwdOutput   { uint y[]; };
+layout(std430, binding = 3) buffer GradInput   { uint dx[]; };
+
+uniform int push_constant_1_0;  // in_h
+uniform int push_constant_1_1;  // in_w
+uniform int push_constant_1_2;  // out_c = B*C
+uniform int push_constant_1_3;  // kernel_size K
+uniform int push_constant_1_4;  // stride S
+uniform int push_constant_1_5;  // padding P
+uniform int push_constant_1_6;  // out_h OH
+uniform int push_constant_1_7;  // out_w OW
+
+float load_dy(int i) {
+    uint w = dy[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_x(int i) {
+    uint w = x[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dx(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dx[wi], 0xFFFF0000u); atomicOr(dx[wi], h); }
+    else              { atomicAnd(dx[wi], 0x0000FFFFu); atomicOr(dx[wi], h << 16); }
+}
+
+void main() {
+    uint total = gl_GlobalInvocationID.x;
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int ks = push_constant_1_3;
+    int st = push_constant_1_4;
+    int pd = push_constant_1_5;
+    int oh_out = push_constant_1_6;
+    int ow_out = push_constant_1_7;
+
+    if (total >= uint(oc * h * w)) return;
+
+    int in_col = int(total) % w;
+    int t  = int(total) / w;
+    int in_row = t % h;
+    int ic = t / h;
+
+    int ch_base_in  = ic * (h * w);
+    int ch_base_out = ic * (oh_out * ow_out);
+
+    int oh_lo = 0;
+    if (in_row + pd >= ks) {
+        oh_lo = (in_row + pd - ks) / st + 1;
+    }
+    int oh_hi = (in_row + pd) / st;
+    if (oh_hi > oh_out - 1) oh_hi = oh_out - 1;
+
+    int ow_lo = 0;
+    if (in_col + pd >= ks) {
+        ow_lo = (in_col + pd - ks) / st + 1;
+    }
+    int ow_hi = (in_col + pd) / st;
+    if (ow_hi > ow_out - 1) ow_hi = ow_out - 1;
+
+    float sum = 0.0;
+    for (int oh = oh_lo; oh <= oh_hi; oh++) {
+        if (oh < 0) continue;
+        for (int ow = ow_lo; ow <= ow_hi; ow++) {
+            if (ow < 0) continue;
+            float max_val = -3.4028235e+38;
+            bool found = false;
+            int best_r = -1;
+            int best_c = -1;
+            for (int kh = 0; kh < ks; kh++) {
+                int r = oh * st - pd + kh;
+                if (r < 0 || r >= h) continue;
+                for (int kw = 0; kw < ks; kw++) {
+                    int c = ow * st - pd + kw;
+                    if (c < 0 || c >= w) continue;
+                    float val = load_x(ch_base_in + r * w + c);
+                    if (val > max_val) {
+                        max_val = val;
+                        found = true;
+                        best_r = r;
+                        best_c = c;
+                    }
+                }
+            }
+            if (!found) continue;
+            if (best_r != in_row || best_c != in_col) continue;
+            sum += load_dy(ch_base_out + oh * ow_out + ow);
+        }
+    }
+    store_dx(int(total), sum);
+}
+)";
+
+// AvgPool Backward（fp16 变体，gather 式）：dy 读 packed，dx 原子写 packed
+inline const char* k_avgpool_backward_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer GradOutput  { uint dy[]; };
+layout(std430, binding = 1) buffer GradInput   { uint dx[]; };
+
+uniform int push_constant_1_0;  // in_h
+uniform int push_constant_1_1;  // in_w
+uniform int push_constant_1_2;  // out_c = B*C
+uniform int push_constant_1_3;  // kernel_size K
+uniform int push_constant_1_4;  // stride S
+uniform int push_constant_1_5;  // padding P
+uniform int push_constant_1_6;  // out_h OH
+uniform int push_constant_1_7;  // out_w OW
+
+float load_dy(int i) {
+    uint w = dy[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dx(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dx[wi], 0xFFFF0000u); atomicOr(dx[wi], h); }
+    else              { atomicAnd(dx[wi], 0x0000FFFFu); atomicOr(dx[wi], h << 16); }
+}
+
+void main() {
+    uint total = gl_GlobalInvocationID.x;
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int ks = push_constant_1_3;
+    int st = push_constant_1_4;
+    int pd = push_constant_1_5;
+    int oh_out = push_constant_1_6;
+    int ow_out = push_constant_1_7;
+
+    if (total >= uint(oc * h * w)) return;
+
+    int in_col = int(total) % w;
+    int t  = int(total) / w;
+    int in_row = t % h;
+    int ic = t / h;
+
+    int oh_lo = 0;
+    if (in_row + pd >= ks) {
+        oh_lo = (in_row + pd - ks) / st + 1;
+    }
+    int oh_hi = (in_row + pd) / st;
+    if (oh_hi > oh_out - 1) oh_hi = oh_out - 1;
+
+    int ow_lo = 0;
+    if (in_col + pd >= ks) {
+        ow_lo = (in_col + pd - ks) / st + 1;
+    }
+    int ow_hi = (in_col + pd) / st;
+    if (ow_hi > ow_out - 1) ow_hi = ow_out - 1;
+
+    float sum = 0.0;
+    for (int oh = oh_lo; oh <= oh_hi; oh++) {
+        if (oh < 0) continue;
+        for (int ow = ow_lo; ow <= ow_hi; ow++) {
+            if (ow < 0) continue;
+            int count = 0;
+            for (int kh = 0; kh < ks; kh++) {
+                int r = oh * st - pd + kh;
+                if (r < 0 || r >= h) continue;
+                for (int kw = 0; kw < ks; kw++) {
+                    int c = ow * st - pd + kw;
+                    if (c < 0 || c >= w) continue;
+                    count++;
+                }
+            }
+            if (count == 0) continue;
+            sum += load_dy(ic * (oh_out * ow_out) + oh * ow_out + ow) / float(count);
+        }
+    }
+    store_dx(int(total), sum);
+}
+)";
+
+// ── HLSL fp16 变体（DX12 原生）──
+
+inline const char* k_pooling_2x2_fp16_hlsl = R"(
+RWStructuredBuffer<uint> xbuf : register(u0);
+RWStructuredBuffer<uint> ybuf : register(u1);
+
+cbuffer Pooling2x2Params : register(b0) {
+    int push_constant_1_0;  // in_h
+    int push_constant_1_1;  // in_w
+    int push_constant_1_2;  // out_c = B*C
+    int push_constant_1_3;  // mode 0=Max 1=Avg
+}
+
+float load_x(int i) {
+    uint w = xbuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_y(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(ybuf[wi], 0xFFFF0000u); InterlockedOr(ybuf[wi], h); }
+    else              { InterlockedAnd(ybuf[wi], 0x0000FFFFu); InterlockedOr(ybuf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint total = DTid.x;
+    int h = push_constant_1_0;
+    int w = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int md = push_constant_1_3;
+    int out_h = h / 2;
+    int out_w = w / 2;
+    if (total >= uint(oc * out_h * out_w)) return;
+
+    int ow = int(total) % out_w;
+    int t  = int(total) / out_w;
+    int oh = t % out_h;
+    int ic = t / out_h;
+
+    int base = ic * (h * w) + oh * 2 * w + ow * 2;
+
+    float v00 = load_x(base);
+    float v01 = load_x(base + 1);
+    float v10 = load_x(base + w);
+    float v11 = load_x(base + w + 1);
+
+    if (md == 0) {
+        store_y(int(total), max(max(v00, v01), max(v10, v11)));
+    } else {
+        store_y(int(total), (v00 + v01 + v10 + v11) * 0.25);
+    }
+}
+)";
+
+inline const char* k_pooling_general_fp16_hlsl = R"(
+RWStructuredBuffer<uint> xbuf : register(u0);
+RWStructuredBuffer<uint> ybuf : register(u1);
+
+cbuffer PoolingGeneralParams : register(b0) {
+    int push_constant_1_0;  // in_h
+    int push_constant_1_1;  // in_w
+    int push_constant_1_2;  // out_c = B*C
+    int push_constant_1_3;  // mode 0=Max 1=Avg
+    int push_constant_1_4;  // kernel_size K
+    int push_constant_1_5;  // stride S
+    int push_constant_1_6;  // padding P
+    int push_constant_1_7;  // out_h OH
+    int push_constant_1_8;  // out_w OW
+    int push_constant_1_9;  // placeholder (alignment)
+    int push_constant_1_10; // placeholder (alignment)
+    int push_constant_1_11; // placeholder (alignment)
+}
+
+float load_x(int i) {
+    uint w = xbuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_y(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(ybuf[wi], 0xFFFF0000u); InterlockedOr(ybuf[wi], h); }
+    else              { InterlockedAnd(ybuf[wi], 0x0000FFFFu); InterlockedOr(ybuf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint total = DTid.x;
+
+    int h      = push_constant_1_0;
+    int w      = push_constant_1_1;
+    int oc     = push_constant_1_2;
+    int md     = push_constant_1_3;
+    int ks     = push_constant_1_4;
+    int st     = push_constant_1_5;
+    int pd     = push_constant_1_6;
+    int oh_out = push_constant_1_7;
+    int ow_out = push_constant_1_8;
+
+    if (total >= uint(oc * oh_out * ow_out)) return;
+
+    int ow = int(total) % ow_out;
+    int t  = int(total) / ow_out;
+    int oh = t % oh_out;
+    int ic = t / oh_out;
+
+    int ch_base = ic * (h * w);
+
+    if (md == 0) {
+        float max_val = -3.4028235e+38;
+        bool found = false;
+        for (int kh = 0; kh < ks; kh++) {
+            int in_row = oh * st - pd + kh;
+            if (in_row < 0 || in_row >= h) continue;
+            for (int kw = 0; kw < ks; kw++) {
+                int in_col = ow * st - pd + kw;
+                if (in_col < 0 || in_col >= w) continue;
+                float val = load_x(ch_base + in_row * w + in_col);
+                if (val > max_val) {
+                    max_val = val;
+                    found = true;
+                }
+            }
+        }
+        store_y(int(total), found ? max_val : 0.0f);
+    } else {
+        float sum = 0.0;
+        int count = 0;
+        for (int kh = 0; kh < ks; kh++) {
+            int in_row = oh * st - pd + kh;
+            if (in_row < 0 || in_row >= h) continue;
+            for (int kw = 0; kw < ks; kw++) {
+                int in_col = ow * st - pd + kw;
+                if (in_col < 0 || in_col >= w) continue;
+                sum += load_x(ch_base + in_row * w + in_col);
+                count++;
+            }
+        }
+        store_y(int(total), (count > 0) ? (sum / float(count)) : 0.0f);
+    }
+}
+)";
+
+inline const char* k_maxpool_backward_fp16_hlsl = R"(
+RWStructuredBuffer<uint> dybuf : register(u0);
+RWStructuredBuffer<uint> xbuf  : register(u1);
+RWStructuredBuffer<uint> ybuf  : register(u2);
+RWStructuredBuffer<uint> dxbuf : register(u3);
+
+cbuffer MaxPoolBackwardParams : register(b0) {
+    int push_constant_1_0;  // in_h
+    int push_constant_1_1;  // in_w
+    int push_constant_1_2;  // out_c = B*C
+    int push_constant_1_3;  // kernel_size
+    int push_constant_1_4;  // stride
+    int push_constant_1_5;  // padding
+    int push_constant_1_6;  // out_h
+    int push_constant_1_7;  // out_w
+}
+
+float load_dy(int i) {
+    uint w = dybuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_x(int i) {
+    uint w = xbuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dx(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(dxbuf[wi], 0xFFFF0000u); InterlockedOr(dxbuf[wi], h); }
+    else              { InterlockedAnd(dxbuf[wi], 0x0000FFFFu); InterlockedOr(dxbuf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint total = DTid.x;
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int ks = push_constant_1_3;
+    int st = push_constant_1_4;
+    int pd = push_constant_1_5;
+    int oh_out = push_constant_1_6;
+    int ow_out = push_constant_1_7;
+
+    if (total >= uint(oc * h * w)) return;
+
+    int in_col = int(total) % w;
+    int t  = int(total) / w;
+    int in_row = t % h;
+    int ic = t / h;
+
+    int ch_base_in  = ic * (h * w);
+    int ch_base_out = ic * (oh_out * ow_out);
+
+    int oh_lo = 0;
+    if (in_row + pd >= ks) {
+        oh_lo = (in_row + pd - ks) / st + 1;
+    }
+    int oh_hi = (in_row + pd) / st;
+    if (oh_hi > oh_out - 1) oh_hi = oh_out - 1;
+
+    int ow_lo = 0;
+    if (in_col + pd >= ks) {
+        ow_lo = (in_col + pd - ks) / st + 1;
+    }
+    int ow_hi = (in_col + pd) / st;
+    if (ow_hi > ow_out - 1) ow_hi = ow_out - 1;
+
+    float sum = 0.0;
+    for (int oh = oh_lo; oh <= oh_hi; oh++) {
+        if (oh < 0) continue;
+        for (int ow = ow_lo; ow <= ow_hi; ow++) {
+            if (ow < 0) continue;
+            float max_val = -3.4028235e+38;
+            bool found = false;
+            int best_r = -1;
+            int best_c = -1;
+            for (int kh = 0; kh < ks; kh++) {
+                int r = oh * st - pd + kh;
+                if (r < 0 || r >= h) continue;
+                for (int kw = 0; kw < ks; kw++) {
+                    int c = ow * st - pd + kw;
+                    if (c < 0 || c >= w) continue;
+                    float val = load_x(ch_base_in + r * w + c);
+                    if (val > max_val) {
+                        max_val = val;
+                        found = true;
+                        best_r = r;
+                        best_c = c;
+                    }
+                }
+            }
+            if (!found) continue;
+            if (best_r != in_row || best_c != in_col) continue;
+            sum += load_dy(ch_base_out + oh * ow_out + ow);
+        }
+    }
+    store_dx(int(total), sum);
+}
+)";
+
+inline const char* k_avgpool_backward_fp16_hlsl = R"(
+RWStructuredBuffer<uint> dybuf : register(u0);
+RWStructuredBuffer<uint> dxbuf : register(u1);
+
+cbuffer AvgPoolBackwardParams : register(b0) {
+    int push_constant_1_0;  // in_h
+    int push_constant_1_1;  // in_w
+    int push_constant_1_2;  // out_c = B*C
+    int push_constant_1_3;  // kernel_size
+    int push_constant_1_4;  // stride
+    int push_constant_1_5;  // padding
+    int push_constant_1_6;  // out_h
+    int push_constant_1_7;  // out_w
+}
+
+float load_dy(int i) {
+    uint w = dybuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dx(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(dxbuf[wi], 0xFFFF0000u); InterlockedOr(dxbuf[wi], h); }
+    else              { InterlockedAnd(dxbuf[wi], 0x0000FFFFu); InterlockedOr(dxbuf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint total = DTid.x;
+    int h  = push_constant_1_0;
+    int w  = push_constant_1_1;
+    int oc = push_constant_1_2;
+    int ks = push_constant_1_3;
+    int st = push_constant_1_4;
+    int pd = push_constant_1_5;
+    int oh_out = push_constant_1_6;
+    int ow_out = push_constant_1_7;
+
+    if (total >= uint(oc * h * w)) return;
+
+    int in_col = int(total) % w;
+    int t  = int(total) / w;
+    int in_row = t % h;
+    int ic = t / h;
+
+    int oh_lo = 0;
+    if (in_row + pd >= ks) {
+        oh_lo = (in_row + pd - ks) / st + 1;
+    }
+    int oh_hi = (in_row + pd) / st;
+    if (oh_hi > oh_out - 1) oh_hi = oh_out - 1;
+
+    int ow_lo = 0;
+    if (in_col + pd >= ks) {
+        ow_lo = (in_col + pd - ks) / st + 1;
+    }
+    int ow_hi = (in_col + pd) / st;
+    if (ow_hi > ow_out - 1) ow_hi = ow_out - 1;
+
+    float sum = 0.0;
+    for (int oh = oh_lo; oh <= oh_hi; oh++) {
+        if (oh < 0) continue;
+        for (int ow = ow_lo; ow <= ow_hi; ow++) {
+            if (ow < 0) continue;
+            int count = 0;
+            for (int kh = 0; kh < ks; kh++) {
+                int r = oh * st - pd + kh;
+                if (r < 0 || r >= h) continue;
+                for (int kw = 0; kw < ks; kw++) {
+                    int c = ow * st - pd + kw;
+                    if (c < 0 || c >= w) continue;
+                    count++;
+                }
+            }
+            if (count == 0) continue;
+            sum += load_dy(ic * (oh_out * ow_out) + oh * ow_out + ow) / float(count);
+        }
+    }
+    store_dx(int(total), sum);
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

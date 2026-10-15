@@ -331,6 +331,15 @@ mylib::result<gpu::GpuTensor> ConvBnSiLUOperator::forward_gpu_impl(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
+    // ── P2 精度守卫（纵深防御）：CBS 融合核属**推理态**（训练态 forward_device 委托
+    // conv→bn→silu 子链，不经过本核；推理不构造 precision_scope ⇒ 输入恒 fp32）。
+    // 若误携 packed fp16 输入进入本核，fp32 声明会静默错读 ⇒ 明确失败回退。
+    // OFF 轨守卫永不触发（C1 铁律）。──
+    if (input.dtype() == gpu::GpuDType::fp16) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "ConvBnSiLU GPU: fp16 存储输入（融合核属推理态），回退");
+    }
 
     // 取 conv 结构参数
     auto* conv = dynamic_cast<Conv2dOperator*>(conv_sub_.get());

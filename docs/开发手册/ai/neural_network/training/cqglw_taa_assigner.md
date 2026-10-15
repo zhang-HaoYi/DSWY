@@ -1,0 +1,329 @@
+# cqglw_taa_assigner
+
+> 模块文件：include/AI/neural_network/training/cqglw_taa_assigner.h（声明）+ src/AI/neural_network/training/cqglw_taa_assigner.cpp（实现）
+> 职责：两阶段状态机目标分配器，在 Task-Aligned 候选骨架上叠加质量分层软标签、几何门控、持续质量记忆与贪心兜底。
+> 交叉链接：[../README.md](../README.md)、[assigner.md](./assigner.md)、[task_aligned_assigner.md](./task_aligned_assigner.md)、[../loss/yolov8_loss.md](../loss/yolov8_loss.md)、[../registry/assigner_registry.md](../registry/assigner_registry.md)
+
+## 目录
+
+- [1. 模块定位](#1-模块定位)
+- [2. 引入方式与依赖](#2-引入方式与依赖)
+- [3. 类型定义](#3-类型定义)
+- [4. API 参考](#4-api-参考)
+- [5. 行为详解](#5-行为详解)
+- [6. 完整示例](#6-完整示例)
+- [7. 常见问题](#7-常见问题)
+
+## 1. 模块定位
+
+CqglwTaaAssigner 派生自 [assigner.md](./assigner.md) 的 AssignerBase，类型名 `"cqglw_taa"`。它沿用官方 Task-Aligned 的候选与 top-k 选择骨架，再叠一套两阶段状态机：阶段A（门关）按置信度记忆选样、软标签做相对质量分层压制废框；阶段B（门开）按对齐度记忆选样、对持续高质量锚点顶升软标签。配套机制有几何门控 w_geo、负样本 falloff 权重、逐 GT 贪心兜底、按样本身份持久化的锚点记忆。
+
+职责边界：
+
+| 能力 | 归属 | 说明 |
+|---|---|---|
+| 分配算法与状态机 | 本模块 | assign 内一步完成 |
+| 分配接口与结果结构 | [assigner.md](./assigner.md) | Target、AssignerResult |
+| ρ² 计算 | core/ciou_geometry.h 的 ciou_center_dist2 | 与 loss 侧 CIoU 同一纯函数 |
+| 记忆切仓触发 | [../loss/yolov8_loss.md](../loss/yolov8_loss.md) | 按 target 的 FNV-1a 指纹调 switch_sample_memory |
+| 配置下发 | [../loss/yolov8_loss.md](../loss/yolov8_loss.md) 的 assigner_keys 白名单 | 19 个分配器键 |
+
+⚠️ pred_boxes 的坐标口径与 [task_aligned_assigner.md](./task_aligned_assigner.md) 相同：四个值按 ltrb 边界使用（IoU、中心、面积都按角点解释），与 [assigner.md](./assigner.md) 注释的 xcycwh 口径冲突，以代码为准。
+
+## 2. 引入方式与依赖
+
+```cpp
+#include "AI/neural_network/training/cqglw_taa_assigner.h"
+```
+
+头文件引入树：
+
+```text
+cqglw_taa_assigner.h
+├── #include "AI/neural_network/training/assigner.h"   → AssignerBase / Target / AssignerResult
+└── <vector> <array> <utility> <string> <map> <any> <unordered_map> <cstdint>
+```
+
+实现调用 core::ciou_center_dist2（core/ciou_geometry.h，CIoU 中心距单一事实源）与 print() 日志接口（message/print.hpp）。链接目标：静态库 `mylib_ai_neural_network`。
+
+## 3. 类型定义
+
+命名空间 `AI::neural_network::training`。
+
+| 类型 | 定义位置 | 说明 |
+|---|---|---|
+| CqglwTaaAssigner | 本模块 | AssignerBase 派生类，默认构造 |
+| AnchorMemory | 本模块私有 | 单样本记忆仓（q_ema、q_align、score_ema） |
+
+状态成员分三组：
+
+| 组 | 成员 | 可变性 |
+|---|---|---|
+| 超参 19 键 | topk_、alpha_、beta_、eps_、negmax_threshold_、ema_alpha_、gtmin_、boost_ema_、soft_gamma_、soft_floor_、align_ema_、stage_a_score_ema_、conflict_rule_、falloff_boost_、greedy_fallback_、falloff_skip_starved_gt_、monitor_interval_、min_pos_iou_、size_select_gamma_ | 经 configure 修改 |
+| 状态机与记忆 | ema_、last_neg_max_、q_ema_、q_align_、score_ema_、mem_store_、current_sample_key_、has_current_key_ | mutable，assign() 为 const 也更新 |
+| 诊断计数 | phase_switch_count_、phase_a_calls_、phase_b_calls_、fallback_calls_ 等 | mutable，只影响日志 |
+
+## 4. API 参考
+
+### 4.1 assign
+
+```cpp
+mylib::result<AssignerResult> assign(
+    const std::vector<std::pair<float, float>>& anchor_centers,
+    const std::vector<std::array<float, 4>>& pred_boxes,
+    const std::vector<std::vector<float>>& pred_scores,
+    const std::vector<Target>& gt_targets) const override;
+```
+
+参数语义与 [assigner.md](./assigner.md) §4.1 相同。输出长度 = pred_boxes.size()。本接口没有失败分支，恒返回 success。行为详见 §5。
+
+### 4.2 configure
+
+```cpp
+void configure(const std::map<std::string, std::any>& params) override;
+```
+
+19 个键的取值与校验（非法值拒收保默认）：
+
+| 键 | 默认 | 值域与非法处理 |
+|---|---|---|
+| topk | 13 | int 或 double 截断，不校验 |
+| alpha | 0.5 | float/double，不校验 |
+| beta | 6.0 | 同上 |
+| eps | 1e-9 | 同上 |
+| top_boost_negmax | 0.5 | 开门阈值，不校验 |
+| top_boost_ema | 0.9 | negMax EMA 惯性 α，不校验 |
+| top_boost_gtmin | 0.5 | 阶段B 顶升门槛，不校验 |
+| boost_ema | 0.9 | q_ema 惯性 β，不校验 |
+| soft_gamma | 6.0 | <=0 拒收保 6.0 |
+| soft_floor | 0.5 | [0,1]；0 合法（关闭下限），越界保 0.5 |
+| align_ema | 0.9 | [0,1)；0 合法（关闭滑窗），越界保 0.9 |
+| stage_a_score_ema | 0.0 | [0,1)；0 合法（关闭滑窗），越界保 0.0 |
+| conflict_rule | "order" | 只收 "order"/"iou"（std::string 或 C 字面量），其余保 "order" |
+| falloff_boost | 5.0 | >=1；1 合法（关闭），<1 保 5.0 |
+| greedy_fallback | true | bool，兼容 int/double 非零即真 |
+| falloff_skip_starved_gt | false | bool |
+| monitor_interval | 0 | >=0；<0 保 0 |
+| min_pos_iou | 0.0 | [0,1]；NaN 一并拒收保 0 |
+| size_select_gamma | 0.0 | >=0；NaN 一并拒收保 0 |
+
+读取方式与 [task_aligned_assigner.md](./task_aligned_assigner.md) §4.3 相同：int/double、double/float、bool/int/double 三类 any_cast，类型不符静默忽略。缺键不动原值。
+
+### 4.3 type 与参数访问器
+
+```cpp
+std::string type() const override;   // "cqglw_taa"
+```
+
+访问器两组。超参组：topk、alpha、beta、eps、negmax_threshold、ema_alpha、gtmin、boost_ema、soft_gamma、soft_floor、align_ema、stage_a_score_ema、conflict_rule、falloff_boost、greedy_fallback、falloff_skip_starved_gt、monitor_interval、min_pos_iou、size_select_gamma。诊断组：phase_switch_count、phase_a_calls、in_phase_b、ema_value、q_ema_at、q_align_at、score_ema_at（记忆读数，未挂载或越界返回 -1）。无失败分支。
+
+### 4.4 switch_sample_memory
+
+```cpp
+void switch_sample_memory(uint64_t key);
+```
+
+| 参数 | 说明 |
+|---|---|
+| key | 样本身份，由 [../loss/yolov8_loss.md](../loss/yolov8_loss.md) 用 target 的 FNV-1a 指纹给出 |
+
+切仓流程（与实现一致）：
+
+1. 同 key 幂等返回，活跃记忆不动。
+2. 有当前 key 时把活跃 q_ema_/q_align_/score_ema_ 移动存入 mem_store_[当前 key]，活跃向量显式清空。
+3. 查 mem_store_[key]：命中则拷回活跃（该样本记忆恢复），未命中则新开仓、活跃清空（下一次 assign 因尺寸不符整列重挂全 0）。
+4. 记下当前 key。条目数超过 kMaxStoredSamples（1024）时逐出 begin() 的任意条目，被逐样本下次从头积累。
+
+### 4.5 reset_anchor_memory
+
+```cpp
+void reset_anchor_memory();
+```
+
+完全复位：清空三份活跃记忆、mem_store_ 与 key 标记。ema_/last_neg_max_（全局门，有意跨样本共享）与诊断计数不动。生产链路按样本走 switch_sample_memory，本接口留给测试与诊断。
+
+## 5. 行为详解
+
+### 5.1 错误码对照
+
+| 接口 | 失败分支 |
+|---|---|
+| assign | 无，恒 success（含空输入） |
+| configure / type / 访问器 / 记忆接口 | 无 |
+
+### 5.2 两阶段状态机
+
+开头（用上一轮信息）：`ema_ = ema_alpha_ * ema_ + (1-ema_alpha_) * last_neg_max_`，`phase_b = (ema_ < negmax_threshold_)`。结尾：`last_neg_max_ = 负锚点上 max_c sigmoid(logit)`，无负样本记 0.0。初值 ema_ = last_neg_max_ = 1.0，保证开局在阶段A。
+
+| 阶段 | 选样键 | soft | 权重 w |
+|---|---|---|---|
+| A（门关） | score_ema_[i][j]（更新后读） | max((iou/best)^γ × best, floor×iou) | w_geo |
+| B（门开） | q_align_[i]（更新后读） | min(1, q_ema_i/gtmin) | w_geo × min(1, align_i/best_align_gt) |
+
+一步滞后是刻意设计：本轮的 negMax 只影响下一轮的门状态。
+
+### 5.3 候选与选样
+
+候选口径（两阶段一致）：anchor 中心（anchor_centers 优先，缺失回退 pred 中点）落在 GT 内，且 IoU > 0。score = sigmoid(pred_scores[i][gt.class_id])，类别越界记 0；align = (score+eps)^α × (iou+eps)^β；best_align_gt 只由候选统计。
+
+选样细节：
+
+| 项 | 行为 |
+|---|---|
+| 每 GT 名额 | topk_ 个，按选样键降序（std::sort，不加 tiebreak） |
+| min_pos_iou | 只过滤选样集成员资格（iou < 阈值的候选不进），不改 is_cand、不影响记忆更新与兜底 |
+| 尺寸因子 | size_select_gamma > 0 时键乘 f = min(1, (gt_area/pred_area)^γ)，面积取绝对值，退化框 f=1；只改排序键 |
+| conflict "order" | 按 GT 序号升序先到先得，已占跳过（缺省，位级保旧） |
+| conflict "iou" | 每 GT 独立取 topk 允许重叠；被多 GT 选中的锚归 iou_m 最大者（严格 > 才换，平局保序号小者），随后填充结果与后续流程复用 |
+
+### 5.4 soft 与权重
+
+阶段A soft 的分层与下限：
+
+```text
+soft = max( (iou_i / iou_best_gt)^γ × iou_best_gt , floor × iou_i )
+```
+
+iou_best_gt 是该 GT 本轮已选正样本中的最大 IoU，兜底补入不参与基准。基准 `!(best_gt > 0)`（含 NaN）时 soft=0。最佳锚 soft = 自身 IoU，次优锚按比值幂次压沉，floor 项把可见锚的下限抬到 floor×iou，交叉点 r* = floor^(1/(γ-1))（floor=0.5、γ=6 时约 0.87）。floor=0 合法，关闭下限退化纯幂律。
+
+几何门控（两阶段相同）：
+
+```text
+w_geo = clamp(1 − ρ² / gt_diag², 0, 1)
+```
+
+ρ² 由 ciou_center_dist2 计算（pred 中点对 GT 中点），gt_diag² 是 GT 自身对角线平方，gt_diag² <= eps_ 时 w_geo=1。中心在 GT 内时 w_geo >= 0.75，偏出 GT 可压到 0。w_geo 依赖预测框但反向当常量（stop-gradient）。
+
+负样本权重（第 6b 步，q_ema 更新前）：`w_neg = 1 + (k−1) × q_ema`，k=falloff_boost，用截至上一轮的 q_ema。falloff_skip_starved_gt=true 时，中心落在饥饿 GT（兜底前零正样本）内的负样本豁免，w 保持 1。正样本与兜底补入者的 w 不在此步改动。
+
+### 5.5 贪心兜底（R3a）
+
+正常选择后逐 GT 检查 gt_pos_count（兜底前口径）：该 GT 零正样本且 greedy_fallback 开，则在全部未占用锚点里取 IoU 最大者补入（要求 IoU > 0，全零则补不进）。补入锚 target_scores = clamp(iou,0,1)、target_weights = 1.0，min_pos_iou 不过滤兜底。每 GT 每次 assign 至多补 1 个，补完重算正负统计。
+
+### 5.6 记忆的更新时机
+
+| 记忆 | 更新时机 | 公式 |
+|---|---|---|
+| q_align_ | align 算完、选样前（两阶段都更新） | 候选 λ·旧+(1−λ)·本轮代表 align（对各候选 GT 取最大）；非候选 λ·旧 |
+| score_ema_ | score 算完、选样前（两阶段都更新） | 候选 λ·旧+(1−λ)·本轮 score[i][j]；非候选 λ·旧 |
+| q_ema_ | assign 结尾（soft 之后） | 正样本（含兜底）β·旧+(1−β)·iou；非正样本 β·旧 |
+
+三者尺寸不匹配（图尺寸、anchor 数或 GT 数变化）时整列重挂全 0。λ=0 的滑窗关闭、β 等取值都按 §4.2 的值域生效。阶段B soft 与负样本权重都用更新前的 q_ema，本轮 IoU 下一轮才可见。
+
+### 5.7 空输入与退化路径
+
+| 情况 | 行为 |
+|---|---|
+| num_gt、num_pred 或 num_classes 为 0 | 全负样本；negMax 照常更新（无负样本记 0）；q_ema/q_align/score_ema 按各自 λ 衰减或重挂；target_weights 保持全 1（不填 falloff） |
+| topk_ <= 0 | 正常选择取不到人，饥饿 GT 走兜底 |
+| 类别越界 | score=0，但 (0+eps)^α 非零，候选对齐度极小仍可能被选中 |
+| q_ema 未挂载 | 阶段B soft 按 0 处理（拿不到顶升），负样本 w 全 1 |
+| 该 GT 对全部锚点 IoU=0 | 兜底补不进，保持零正样本 |
+
+### 5.8 诊断插桩（只读）
+
+全部日志以 `[CQGLW-TAA]` 为前缀，不参与任何选择、权重、状态机计算。
+
+| 插桩 | 触发 | 级别 |
+|---|---|---|
+| 阶段切换 A→B | false→true 沿 | 首次 _log 详版，其后 _log 计数 |
+| 阶段B 心跳 | 每 100 次阶段B assign | _log |
+| 阶段A 废框普查 | 每 100 次阶段A assign（IoU<0.2 记废框） | _log |
+| 贪心兜底 | 首次补入 _war 详版，累计跨整百再打 | _war / _log |
+| 阶段B 顶升观察 | 首次出现 soft==1 的正样本 | _log 一次 |
+| MONITOR 聚合 | 每 monitor_interval 次 assign 一条 | _log |
+
+MONITOR 字段含 num_pos、IoU/soft/w_geo/t 均值、废框数、wgeo<0.25 死正样本数、GT 对角线 min/med/max、小/中/大三桶（对角线 <50、50-150、>150 像素）的 GT 数/正样本/废框/t 和、兜底补入数 fbk、pred/GT 面积比 pgrs 与六箱直方 pgrh、锚点前 5 指纹。monitor_interval=0（默认）时全部关闭，零日志零行为变化。
+
+## 6. 完整示例
+
+示例未在本环境编译，属源码推导。
+
+### 6.1 配置并执行分配
+
+```cpp
+#include "AI/neural_network/training/cqglw_taa_assigner.h"
+
+#include <any>
+#include <array>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+using AI::neural_network::training::AssignerResult;
+using AI::neural_network::training::CqglwTaaAssigner;
+using AI::neural_network::training::Target;
+
+AssignerResult assign_once() {
+    CqglwTaaAssigner assigner;
+
+    std::map<std::string, std::any> cfg;
+    cfg["topk"] = 10;
+    cfg["soft_gamma"] = 6.0;
+    cfg["soft_floor"] = 0.5;
+    cfg["conflict_rule"] = std::string("iou");
+    cfg["min_pos_iou"] = 0.1;
+    assigner.configure(cfg);
+
+    std::vector<std::pair<float, float>> centers = {{10.0f, 10.0f}, {30.0f, 30.0f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.0f, 0.0f, 20.0f, 20.0f},   // ltrb
+        {25.0f, 25.0f, 40.0f, 40.0f},
+    };
+    std::vector<std::vector<float>> scores = {{1.2f, -0.5f}, {0.3f, 0.8f}};
+    std::vector<Target> gts = {Target{0, 0.0f, 0.0f, 22.0f, 22.0f}};
+
+    auto result = assigner.assign(centers, boxes, scores, gts);
+    return result.value();   // 恒 success
+}
+```
+
+### 6.2 记忆切仓与状态观察
+
+```cpp
+#include "AI/neural_network/training/cqglw_taa_assigner.h"
+
+#include <cstdint>
+
+using AI::neural_network::training::CqglwTaaAssigner;
+
+// Yolov8Loss 按 target 的 FNV-1a 指纹切换记忆仓
+void on_new_sample(CqglwTaaAssigner& assigner, uint64_t target_fingerprint) {
+    assigner.switch_sample_memory(target_fingerprint);
+}
+
+float observe_quality(const CqglwTaaAssigner& assigner, size_t anchor) {
+    return assigner.q_ema_at(anchor);   // 未挂载/越界返回 -1
+}
+```
+
+## 7. 常见问题
+
+**Q：阶段A 和阶段B 到底差在哪？**
+
+门由 negMax 的 EMA 决定：ema_ 降到 top_boost_negmax 以下进阶段B。阶段A 选样看置信度记忆（score_ema），软标签用相对 IoU 分层压制废框；阶段B 选样看对齐度记忆（q_align），持续质量 q_ema 达标的锚点软标签顶到 1。
+
+**Q：assign 是 const，记忆怎么会变？**
+
+状态机与记忆成员都是 mutable，const 只约束不改配置与不改输入。一步滞后语义要求调用间携带状态，这是刻意设计。
+
+**Q：conflict_rule 用 "order" 还是 "iou"？**
+
+"order" 是缺省且与旧版位级一致，序号小的 GT 先占锚点。"iou" 允许选择重叠、按 IoU 归属消解，重叠场景下归属更合理。两者的选择键、soft、兜底、记忆完全共用。
+
+**Q：为什么最佳锚的 soft 不是 1？**
+
+阶段A 的 soft 上限是该 GT 已选正样本的最大 IoU，公式表达的是"相对质量分层加线性下限"。想要 soft=1 的顶升语义要等阶段B 且 q_ema 达到 gtmin。
+
+**Q：记忆会跨样本串吗？**
+
+不会。switch_sample_memory 按样本身份切仓，活跃记忆只属于当前 key，样本间隔离。容量 1024 满了逐出任意条目，被逐样本从头积累，只影响收敛速度不影响正确性。
+
+**Q：monitor_interval 开多大合适？**
+
+它只打诊断日志，不影响训练结果。想看聚合指标就设成几十或几百，看完设回 0 恢复零日志状态。
+
+**Q：topk 是越大越好吗？**
+
+不是。topk 决定每 GT 的正样本上限，过大时废框也会进正样本集，靠阶段A 的 soft 分层压梯度。配合 min_pos_iou 过滤低 IoU 候选、greedy_fallback 防饥饿 GT，三者要一起看。

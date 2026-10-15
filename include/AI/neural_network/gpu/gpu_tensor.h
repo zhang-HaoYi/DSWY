@@ -75,10 +75,13 @@ public:
     size_t element_count() const { return element_count_; }
     // GPU 缓冲字节数按 dtype 分支（方案 §3.3 #1）：
     // fp32 = element_count × sizeof(float)（与旧公式逐位相同，OFF 轨零变化）；
-    // fp16 = element_count × 2（packed half 存储）
+    // fp16 = ceil(element_count/2) × sizeof(uint32)（packed half 存储）。
+    // ⚠️ 必须按 **word 取整**：奇数长度末字高半字半空，若按 element_count×2 算会
+    // 少 2 字节 —— 写端（含原子半字写）按 word 对齐落盘将越界 2 字节（P2 关键陷阱
+    // 「packed 奇数长度末字半空」的分配侧对应项）。偶数长度时两式相等（2n 不变）。
     size_t size_bytes() const {
-        return element_count_ *
-               (dtype_ == GpuDType::fp16 ? sizeof(uint16_t) : sizeof(float));
+        if (dtype_ != GpuDType::fp16) return element_count_ * sizeof(float);
+        return ((element_count_ + 1) / 2) * sizeof(uint32_t);
     }
 
     // 存储精度访问器（P0：缺省恒 fp32；fp16 由 P2 起在分配/边界转换处消费）

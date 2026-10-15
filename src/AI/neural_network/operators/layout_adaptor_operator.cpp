@@ -242,6 +242,15 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
             gpu::ComputeOutput::cpu_result(r.value(), in.layout));
     }
 
+    // ── P2 精度守卫：layout_adaptor 的 fp16 变体属 P3（方案 §7.2 随需）——
+    // packed fp16 输入会让 fp32 声明的核静默错读 ⇒ 明确失败，调用方经
+    // get_as_cpu 下载（转换收口②）走 CPU 前向。OFF 轨守卫永不触发（C1）。──
+    if (in.gpu.dtype() == gpu::GpuDType::fp16) {
+        return mylib::result<gpu::ComputeOutput>::failure(
+            mylib::error_code::unavailable,
+            "layout_adaptor forward_device: fp16 存储输入（变体属 P3），回退 CPU");
+    }
+
     // 从 GPU 输入获取形状
     const auto& gpu_in = in.gpu;
     if (!gpu_in.has_shape() || gpu_in.shape().empty()) {

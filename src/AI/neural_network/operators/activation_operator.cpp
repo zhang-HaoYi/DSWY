@@ -13,6 +13,8 @@
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/elementwise_shader.h"
+// P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 #include <cmath>
 
 namespace AI::neural_network::operators {
@@ -105,19 +107,28 @@ mylib::result<gpu::GpuTensor> ActivationOperator::forward_gpu_impl(
     }
 
     // 分配输出 GPU 缓冲（大图保护：分配失败静默回退）
+    // P2：输出存储随输入 dtype（混合链自洽；OFF 轨恒 fp32 零变化）
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, input.element_count(), input.layout())) {
+    if (!ctx.allocate_gpu_tensor(out, input.element_count(), input.layout(),
+                                 input.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_elementwise_activation_hlsl
-        : gpu::shaders::k_elementwise_activation_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_elementwise_activation_glsl,
+            gpu::shaders::k_elementwise_activation_fp16_glsl,
+            gpu::shaders::k_elementwise_activation_hlsl,
+            gpu::shaders::k_elementwise_activation_fp16_hlsl,
+            "elementwise_activation",
+            ctx.backend() == rhi::backend_type::directx12, input.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "elementwise_activation";
     cfg.push_constants = {
         static_cast<uint32_t>(input.element_count()),        // n
         static_cast<uint32_t>(activation_type_)              // act
@@ -194,9 +205,11 @@ mylib::result<Tensor> ActivationOperator::backward_gpu_impl(const Tensor& grad_o
     size_t n = grad_output.size();
 
     // 上传 cached_input_ 和 grad_output 到 GPU
+    // P2：反向三缓冲（x/dy/dx）同一存储 = 反向锚（OFF 恒 fp32 零变化）
+    const gpu::GpuDType bdt = backward_anchor_dtype();
     gpu::GpuTensor gpu_x, gpu_dy;
-    if (!ctx.allocate_gpu_tensor(gpu_x, n, LayoutKind::image) ||
-        !ctx.allocate_gpu_tensor(gpu_dy, n, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_x, n, LayoutKind::image, bdt) ||
+        !ctx.allocate_gpu_tensor(gpu_dy, n, LayoutKind::image, bdt)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 缓冲分配失败");
     }
@@ -212,19 +225,26 @@ mylib::result<Tensor> ActivationOperator::backward_gpu_impl(const Tensor& grad_o
 
     // 分配输出 grad_input
     gpu::GpuTensor gpu_dx;
-    if (!ctx.allocate_gpu_tensor(gpu_dx, n, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dx, n, LayoutKind::image, bdt)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 输出分配失败");
     }
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_elementwise_activation_backward_hlsl
-        : gpu::shaders::k_elementwise_activation_backward_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_elementwise_activation_backward_glsl,
+            gpu::shaders::k_elementwise_activation_backward_fp16_glsl,
+            gpu::shaders::k_elementwise_activation_backward_hlsl,
+            gpu::shaders::k_elementwise_activation_backward_fp16_hlsl,
+            "activation_backward",
+            ctx.backend() == rhi::backend_type::directx12, bdt);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "activation_backward";
     cfg.push_constants = {
         static_cast<uint32_t>(n),
         static_cast<uint32_t>(activation_type_)

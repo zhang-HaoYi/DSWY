@@ -1,0 +1,586 @@
+/**
+ * @file run_yolov8.cpp
+ * @brief 交互式 YOLOv8 实时推理演示程序（中文界面）
+ *
+ * 从相机采集帧，经 letterbox 预处理后送入 DAG 推理引擎（权重来自训练导出的 ONNX，
+ * 网络结构来自训练侧落盘的 <model_name>_config.json），解码检测框并绘制到原图。
+ * 双目相机模式下额外对每个检测框区域内做视差中位数后处理，显示 d=<视差值>。
+ *
+ * 使用 interactive_menu 和 text_input 控件进行交互（界面风格与 train_yolov8 一致）。
+ */
+
+#include <string>
+#include <vector>
+#include <filesystem>
+#include <fstream>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <any>
+
+#include "message/print.hpp"
+#include "UI/Terminal/control/interactive_menu.h"
+#include "UI/Terminal/control/text_input.h"
+#include "AI/neural_network/core/config.h"
+#include "AI/neural_network/registry/builtin_registry.h"
+#include "AI/neural_network/inference/inference_engine.h"
+#include "AI/neural_network/inference/post_processor.h"
+#include "AI/neural_network/models/model_manager.h"
+#include "AI/neural_network/data/letterbox.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/compute/compute_device.h"
+#include "rhi/force_register_all.h"
+#include "CV/camera/camera_base.h"
+#include "CV/camera/rgb_camera.h"
+#include "CV/camera/stereo_camera.h"
+#include "thread/pool.hpp"
+#include "mylib/result.hpp"
+#include "network/network.hpp"
+
+using namespace AI::neural_network;
+using namespace AI::neural_network::inference;
+using namespace AI::neural_network::data;
+
+// letterbox 画布边长（与训练侧 DatasetConfig.img_size=640 一致）
+static constexpr size_t k_input_size = 640;
+
+// GPU 后端类型（用于选择 GL 或 DX12，与 train_yolov8 同款）
+enum class GpuBackendType {
+    None,       // CPU
+    OpenGL,     // RHI-OpenGL
+    DirectX12   // RHI-DX12
+};
+
+// 相机类型
+enum class CameraKind {
+    Rgb,       // RGB 相机
+    Depth,     // 深度相机（库无 RGB-D 实现，菜单中禁用）
+    Stereo     // 双目相机（左目 + 视差图）
+};
+
+// ==================== 应用配置结构 ====================
+
+struct RunAppConfig {
+    int camera_index = 0;                  // 相机设备索引
+    CameraKind camera_kind = CameraKind::Rgb;  // 相机类型
+    std::string model_name;                // 模型名称（= res/models/ 下子目录名）
+    float conf_threshold = 0.25f;          // 置信度阈值
+    float iou_threshold = 0.45f;           // NMS IoU 阈值
+    GpuBackendType gpu_backend = GpuBackendType::None;  // 计算设备（缺省 CPU，GPU 失败回退）
+};
+
+// ==================== 辅助工具函数 ====================
+
+/// 设备枚举转字符串
+static std::string device_to_string(GpuBackendType backend) {
+    switch (backend) {
+        case GpuBackendType::None: return "CPU";
+        case GpuBackendType::OpenGL: return "RHI-OpenGL";
+        case GpuBackendType::DirectX12: return "RHI-DX12";
+        default: return "Unknown";
+    }
+}
+
+/// 相机类型转字符串
+static std::string camera_kind_to_string(CameraKind kind) {
+    switch (kind) {
+        case CameraKind::Rgb: return "RGB";
+        case CameraKind::Depth: return "深度相机";
+        case CameraKind::Stereo: return "双目";
+        default: return "Unknown";
+    }
+}
+
+// ==================== 模型选择 ====================
+
+/// 扫描可用模型（ModelManager::list_models，_best 优先）
+static std::vector<ModelManager::ModelInfo> scan_models() {
+    ModelManager mgr;
+    return mgr.list_models();
+}
+
+/// 列出模型目录下的模型名（去重后的目录名，按修改时间已在 list_models 内排序）
+static std::vector<std::string> scan_model_names() {
+    std::vector<std::string> names;
+    for (const auto& info : scan_models()) {
+        if (std::find(names.begin(), names.end(), info.name) == names.end()) {
+            names.push_back(info.name);
+        }
+    }
+    return names;
+}
+
+// ==================== 检测元数据手动填充 ====================
+
+// fill_detect_config 不是必须的（见 post_processor.md §7）：元数据来源明确时手动填
+// PostProcessConfig 效果一样。此处从 config.json 读出的 NetworkConfig（detect_head
+// params）直接填充，不依赖运行时张量（InferenceEngine::predict 不做 fill_detect_config，
+// 见 inference_engine.cpp L547-557 只按 post_config_ 解码）。
+static void fill_postprocess_from_config(PostProcessConfig& pcfg,
+                                         const NetworkConfig& net_cfg) {
+    for (const auto& op : net_cfg.operators) {
+        if (op.type != "detect_head") continue;
+        // num_classes（已由训练侧 resolve 为 int，此处再兜底解析一次）
+        auto nc_it = op.params.find("num_classes");
+        if (nc_it != op.params.end()) {
+            if (auto* p = std::any_cast<int>(&nc_it->second)) pcfg.num_classes = *p;
+            else if (auto* p = std::any_cast<double>(&nc_it->second)) pcfg.num_classes = static_cast<int>(*p);
+            else if (auto* p = std::any_cast<std::string>(&nc_it->second)) {
+                try { pcfg.num_classes = std::stoi(*p); } catch (...) {}
+            }
+        }
+        // reg_max
+        auto rm_it = op.params.find("reg_max");
+        if (rm_it != op.params.end()) {
+            if (auto* p = std::any_cast<int>(&rm_it->second)) pcfg.reg_max = *p;
+            else if (auto* p = std::any_cast<double>(&rm_it->second)) pcfg.reg_max = static_cast<int>(*p);
+        }
+        // block_order
+        auto bo_it = op.params.find("block_order");
+        if (bo_it != op.params.end()) {
+            if (auto* p = std::any_cast<std::string>(&bo_it->second)) pcfg.block_order = *p;
+        }
+        break;
+    }
+    // 输入图像空间尺寸（letterbox 画布边长）
+    pcfg.input_h = k_input_size;
+    pcfg.input_w = k_input_size;
+    pcfg.batch_size = 1;
+}
+
+// 按 detect_head 的输入依赖顺序填充各尺度特征图尺寸（letterbox 画布 / stride 推导，
+// 不依赖运行时 router）：对 640×640 输入，YOLOv8 三尺度 stride 8/16/32 对应
+// 80/40/20。此推导依赖 detect_head 的 in_channels_list 尺度数 == 3（YOLOv8 标准），
+// 其他结构请改用 InferenceEngine::detect + 运行时 fill_detect_config（库内路径）。
+static void fill_feature_map_sizes(PostProcessConfig& pcfg,
+                                   const NetworkConfig& net_cfg) {
+    for (const auto& op : net_cfg.operators) {
+        if (op.type != "detect_head") continue;
+        auto it = op.params.find("strides");
+        std::vector<int> strides;
+        if (it != op.params.end()) {
+            if (auto* p = std::any_cast<std::vector<int>>(&it->second)) strides = *p;
+        }
+        if (strides.empty()) strides = {8, 16, 32};  // YOLOv8 默认三尺度 stride
+        for (int s : strides) {
+            if (s <= 0) continue;
+            pcfg.feat_h_list.push_back(k_input_size / static_cast<size_t>(s));
+            pcfg.feat_w_list.push_back(k_input_size / static_cast<size_t>(s));
+        }
+        break;
+    }
+}
+
+// ==================== 双目视差中位数后处理 ====================
+
+/// 检测框区域内视差中位数（滤除 <=0 无效视差；无有效视差返回 false）
+static bool box_disparity_median(const cv::Mat& disparity,
+                                 int x1, int y1, int x2, int y2,
+                                 float& median_out) {
+    if (disparity.empty() || disparity.type() != CV_32FC1) return false;
+    const int W = disparity.cols, H = disparity.rows;
+    const int cx1 = std::max(0, std::min(x1, W - 1));
+    const int cy1 = std::max(0, std::min(y1, H - 1));
+    const int cx2 = std::max(0, std::min(x2, W - 1));
+    const int cy2 = std::max(0, std::min(y2, H - 1));
+    if (cx2 <= cx1 || cy2 <= cy1) return false;
+
+    std::vector<float> vals;
+    vals.reserve(static_cast<size_t>(cx2 - cx1) * static_cast<size_t>(cy2 - cy1));
+    for (int y = cy1; y < cy2; ++y) {
+        const float* row = disparity.ptr<float>(y);
+        for (int x = cx1; x < cx2; ++x) {
+            float d = row[x];
+            if (d > 0.0f) vals.push_back(d);   // 滤除 <=0 无效视差
+        }
+    }
+    if (vals.empty()) return false;
+
+    // 中位数（抗噪：优于均值，避免个别极端视差值污染结果）
+    size_t mid = vals.size() / 2;
+    std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
+    median_out = vals[mid];
+    if (vals.size() % 2 == 0 && mid > 0) {
+        // 偶数个取中间两值平均（标准中位数定义）
+        float upper = *std::max_element(vals.begin(), vals.begin() + mid);
+        median_out = (vals[mid] + upper) / 2.0f;
+    }
+    return true;
+}
+
+// ==================== 参数配置菜单 ====================
+
+static void config_menu(RunAppConfig& app_cfg) {
+    while (true) {
+        ui::interactive_menu menu;
+        menu.set_title("推理参数配置");
+        menu.set_subtitle("选择要修改的参数，ESC 返回主菜单");
+
+        menu.add_item(ui::menu_item(1, "相机位置 (Camera Index)",
+            "当前: " + std::to_string(app_cfg.camera_index)));
+        menu.add_item(ui::menu_item(2, "相机类型 (Camera Type)",
+            "当前: " + camera_kind_to_string(app_cfg.camera_kind)));
+        menu.add_item(ui::menu_item(3, "模型选择 (Model)",
+            app_cfg.model_name.empty() ? "当前: (未设置)" : "当前: " + app_cfg.model_name));
+        menu.add_item(ui::menu_item(4, "置信度阈值 (Conf Threshold)",
+            "当前: " + std::to_string(app_cfg.conf_threshold)));
+        menu.add_item(ui::menu_item(5, "NMS IoU 阈值 (IoU Threshold)",
+            "当前: " + std::to_string(app_cfg.iou_threshold)));
+        menu.add_item(ui::menu_item(6, "计算设备 (Device)",
+            "当前: " + device_to_string(app_cfg.gpu_backend)));
+        menu.add_item(ui::menu_item(0, "[返回主菜单]"));
+
+        auto result = menu.run();
+        if (result.action != ui::menu_action::selected) break;
+
+        int choice = result.selected_id;
+        if (choice == 0) break;
+
+        if (choice == 1) {
+            // 相机位置：先列出已探测到的相机索引，供选择；也可手动输入
+            const auto& cams = CV::enumerate_cameras();
+            ui::interactive_menu cam_menu;
+            cam_menu.set_title("选择相机位置");
+            if (cams.empty()) {
+                cam_menu.add_item(ui::menu_item(-1, "未探测到相机", "可手动输入索引", false));
+            } else {
+                for (size_t i = 0; i < cams.size(); ++i) {
+                    cam_menu.add_item(ui::menu_item(static_cast<int>(i + 1),
+                        "相机索引 " + std::to_string(cams[i]),
+                        cams[i] == app_cfg.camera_index ? "[已选]" : ""));
+                }
+            }
+            cam_menu.add_item(ui::menu_item(-2, "手动输入索引"));
+            cam_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto cam_result = cam_menu.run();
+            if (cam_result.action == ui::menu_action::selected) {
+                if (cam_result.selected_id > 0 &&
+                    cam_result.selected_id <= static_cast<int>(cams.size())) {
+                    app_cfg.camera_index = cams[cam_result.selected_id - 1];
+                    LOG_INFO("已选择相机索引: {}", app_cfg.camera_index);
+                } else if (cam_result.selected_id == -2) {
+                    std::string val = ui::terminal::input_text("手动输入相机索引:",
+                        std::to_string(app_cfg.camera_index));
+                    if (!val.empty()) app_cfg.camera_index = std::stoi(val);
+                }
+            }
+        }
+        else if (choice == 2) {
+            ui::interactive_menu kind_menu;
+            kind_menu.set_title("选择相机类型");
+            kind_menu.add_item(ui::menu_item(1, "RGB",
+                app_cfg.camera_kind == CameraKind::Rgb ? "[已选]" : ""));
+            kind_menu.add_item(ui::menu_item(2, "深度相机",
+                "库无 RGB-D 实现，暂不可用", false));
+            kind_menu.add_item(ui::menu_item(3, "双目",
+                app_cfg.camera_kind == CameraKind::Stereo ? "[已选]" : ""));
+            kind_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto kind_result = kind_menu.run();
+            if (kind_result.action == ui::menu_action::selected) {
+                if (kind_result.selected_id == 1) app_cfg.camera_kind = CameraKind::Rgb;
+                else if (kind_result.selected_id == 3) app_cfg.camera_kind = CameraKind::Stereo;
+                LOG_INFO("相机类型: {}", camera_kind_to_string(app_cfg.camera_kind));
+            }
+        }
+        else if (choice == 3) {
+            auto names = scan_model_names();
+            ui::interactive_menu model_menu;
+            model_menu.set_title("选择模型");
+            if (names.empty()) {
+                model_menu.add_item(ui::menu_item(-1, "未找到可用模型",
+                    "请先用 train_yolov8 训练模型", false));
+            }
+            for (size_t i = 0; i < names.size(); ++i) {
+                model_menu.add_item(ui::menu_item(static_cast<int>(i + 1), names[i],
+                    names[i] == app_cfg.model_name ? "[已选]" : ""));
+            }
+            model_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto model_result = model_menu.run();
+            if (model_result.action == ui::menu_action::selected &&
+                model_result.selected_id > 0 &&
+                model_result.selected_id <= static_cast<int>(names.size())) {
+                app_cfg.model_name = names[model_result.selected_id - 1];
+                LOG_INFO("已选择模型: {}", app_cfg.model_name);
+            }
+        }
+        else if (choice == 4) {
+            std::string val = ui::terminal::input_text("输入置信度阈值 (0~1):",
+                std::to_string(app_cfg.conf_threshold));
+            if (!val.empty()) app_cfg.conf_threshold = std::stof(val);
+        }
+        else if (choice == 5) {
+            std::string val = ui::terminal::input_text("输入 NMS IoU 阈值 (0~1):",
+                std::to_string(app_cfg.iou_threshold));
+            if (!val.empty()) app_cfg.iou_threshold = std::stof(val);
+        }
+        else if (choice == 6) {
+            ui::interactive_menu dev_menu;
+            dev_menu.set_title("选择计算设备 (Device)");
+            dev_menu.add_item(ui::menu_item(1, "CPU", "纯 CPU 推理 (SIMD GEMM)"));
+            dev_menu.add_item(ui::menu_item(2, "RHI-OpenGL", "OpenGL GPU 加速推理"));
+            dev_menu.add_item(ui::menu_item(3, "RHI-DX12", "DirectX 12 GPU 加速推理"));
+            dev_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto dev_result = dev_menu.run();
+            if (dev_result.action == ui::menu_action::selected) {
+                if (dev_result.selected_id == 1) app_cfg.gpu_backend = GpuBackendType::None;
+                else if (dev_result.selected_id == 2) app_cfg.gpu_backend = GpuBackendType::OpenGL;
+                else if (dev_result.selected_id == 3) app_cfg.gpu_backend = GpuBackendType::DirectX12;
+            }
+        }
+    }
+}
+
+// ==================== 推理运行 ====================
+
+static void run_inference(RunAppConfig& app_cfg) {
+    if (app_cfg.model_name.empty()) {
+        LOG_ERROR("未设置模型！请在参数配置中选择模型。");
+        return;
+    }
+
+    // 注册内置算子/解码器（必须在解析配置之前）
+    ensure_built_in_registered();
+
+    ModelManager mgr;
+
+    // 1. 读取 <name>_config.json（训练侧落盘的 resolved NetworkConfig）
+    const std::string cfg_path = mgr.get_model_dir(app_cfg.model_name).string()
+        + "/" + app_cfg.model_name + "_config.json";
+    if (!std::filesystem::exists(cfg_path)) {
+        LOG_ERROR("该模型无结构配置，请重新训练: {}（ONNX 只含权重不含网络结构，"
+                  "无法从中还原算子拓扑）", cfg_path);
+        return;
+    }
+    auto cfg_result = ConfigParser::parse_network(cfg_path);
+    if (!cfg_result.ok()) {
+        LOG_ERROR("解析网络配置失败: {} ({})", cfg_path, cfg_result.message());
+        return;
+    }
+    NetworkConfig net_config = cfg_result.value();
+
+    // 关闭算子自动融合：与训练导出时的状态一致（train_yolov8 在 GPU 训练路径下已
+    // 置 net_config.operator_fusion=false 再构建 DAGTrainer，导出的 ONNX 算子序列
+    // 对应未融合的 conv/bn/silu 分离结构）。此处必须同样关闭，否则 build_dag 内部
+    // DAGBuilder 会二次融合（conv2d→bn→silu → conv_bn_silu），算子数与 ONNX 不一致，
+    // 导致 load_onnx_into 节点数校验失败或权重错位。
+    net_config.operator_fusion = false;
+
+    // 2. 构建推理引擎
+    InferenceEngine engine;
+    auto build_res = engine.build_dag(net_config);
+    if (!build_res.ok()) {
+        LOG_ERROR("构建 DAG 推理引擎失败: {}", build_res.message());
+        return;
+    }
+
+    // 3. 加载权重（resolve_model_file: _best > 无后缀 > _final）
+    auto model_file = mgr.resolve_model_file(app_cfg.model_name, "onnx");
+    if (!model_file.ok()) {
+        LOG_ERROR("未找到模型权重文件: {}", model_file.message());
+        return;
+    }
+    auto load_res = engine.load(model_file.value().string());
+    if (!load_res.ok()) {
+        LOG_ERROR("加载模型权重失败: {}", load_res.message());
+        return;
+    }
+    LOG_INFO("模型加载成功: {} (权重: {})", app_cfg.model_name, model_file.value().string());
+
+    // 4. 推理态 + 计算设备（GPU 初始化失败回退 CPU）
+    engine.set_training(false);
+    if (app_cfg.gpu_backend != GpuBackendType::None) {
+        rhi::backend_type backend = (app_cfg.gpu_backend == GpuBackendType::DirectX12)
+            ? rhi::backend_type::directx12
+            : rhi::backend_type::opengl;
+        auto& ctx = compute::compute_context::instance();
+        if (!ctx.available()) {
+            rhi::force_register_all();
+            if (!ctx.initialize(backend)) {
+                LOG_WARN("GPU 后端初始化失败: {}，回退到 CPU", ctx.last_error());
+                app_cfg.gpu_backend = GpuBackendType::None;
+            } else {
+                LOG_INFO("GPU 后端初始化成功: {}", device_to_string(app_cfg.gpu_backend));
+            }
+        }
+    }
+    engine.set_device(app_cfg.gpu_backend == GpuBackendType::None
+        ? compute::compute_device::CPU : compute::compute_device::RHI);
+
+    // 5. 加载类别名（非空显示标签；空表/越界显示 cls<id>）
+    std::vector<std::string> class_names;
+    auto cls_res = mgr.load_class_names(app_cfg.model_name);
+    if (cls_res.ok()) {
+        class_names = std::move(cls_res.value());
+        LOG_INFO("类别名加载成功: {} 类", class_names.size());
+    } else {
+        LOG_WARN("类别名加载失败: {}（将回退显示 cls<id>）", cls_res.message());
+    }
+
+    // 6. 后处理配置（手动填充，不依赖运行时 router，见 fill_postprocess_from_config 注释）
+    PostProcessConfig pcfg;
+    pcfg.decoder = "yolov8_decode";
+    pcfg.conf_threshold = app_cfg.conf_threshold;
+    pcfg.iou_threshold = app_cfg.iou_threshold;
+    pcfg.max_detections = 300;
+    fill_postprocess_from_config(pcfg, net_config);
+    fill_feature_map_sizes(pcfg, net_config);
+    if (pcfg.num_classes <= 0 || pcfg.feat_h_list.empty()) {
+        LOG_ERROR("detect_head 元数据不完整（num_classes={} feat_scales={}），"
+                  "无法配置检测解码器", pcfg.num_classes, pcfg.feat_h_list.size());
+        return;
+    }
+    engine.set_postprocess_config(pcfg);
+
+    // 7. 打开相机
+    std::unique_ptr<CV::CameraBase> camera;
+    CV::StereoCamera* stereo_ptr = nullptr;
+    if (app_cfg.camera_kind == CameraKind::Stereo) {
+        auto stereo = std::make_unique<CV::StereoCamera>();
+        if (!stereo->init(app_cfg.camera_index, CV::StereoCamera::stereo_layout::automatic,
+                          cv::Size(640, 480), 30)) {
+            LOG_ERROR("双目相机初始化失败: 索引 {}", app_cfg.camera_index);
+            return;
+        }
+        stereo_ptr = stereo.get();
+        camera = std::move(stereo);
+    } else {
+        // Depth 类型已在菜单中禁用（库无 RGB-D 实现），此处兜底按 RGB 处理
+        auto rgb = std::make_unique<CV::RgbCamera>();
+        if (!rgb->init(app_cfg.camera_index, 30)) {
+            LOG_ERROR("RGB 相机初始化失败: 索引 {}", app_cfg.camera_index);
+            return;
+        }
+        camera = std::move(rgb);
+    }
+
+    // 8. 推理循环
+    const std::string win_name = "YOLOv8 实时推理 - " + app_cfg.model_name;
+    LOG_INFO("推理循环启动（ESC 退出）...");
+    cv::namedWindow(win_name, cv::WINDOW_AUTOSIZE);
+    while (true) {
+        cv::Mat frame;
+        if (!camera->get_color_image(frame) || frame.empty()) {
+            if (cv::waitKey(30) == 27) break;
+            continue;
+        }
+
+        // letterbox 前向：HWC BGR → NCHW float [0,1] RGB，640×640
+        letterbox_meta meta;
+        auto lb = letterbox_bgr_to_nchw(frame.data, frame.cols, frame.rows, k_input_size, meta);
+        if (!lb.ok()) {
+            LOG_ERROR("letterbox 失败: {}", lb.message());
+            break;
+        }
+        Tensor input({static_cast<size_t>(1), static_cast<size_t>(3),
+                      k_input_size, k_input_size}, lb.value());
+
+        // 推理 + 解码
+        auto pred = engine.predict(input);
+        if (!pred.ok()) {
+            LOG_ERROR("推理失败: {}", pred.message());
+            break;
+        }
+        const auto& result = pred.value();
+
+        // 双目：取视差图做框内中位数后处理
+        cv::Mat disparity;
+        const bool use_disparity = (stereo_ptr != nullptr) && stereo_ptr->get_depth_image(disparity);
+
+        // 绘制检测框 + 标签 + 置信度（+ 双目视差中位数）
+        if (!result.detections.empty()) {
+            for (const auto& det : result.detections[0]) {
+                // 画布系归一化 ltrb → 原图像素框（unletterbox 逆变换）
+                int x1, y1, x2, y2;
+                map_box_back(meta, det.l, det.t, det.r, det.b, x1, y1, x2, y2);
+
+                cv::rectangle(frame, cv::Point(x1, y1), cv::Point(x2, y2),
+                              cv::Scalar(0, 255, 0), 2);
+
+                // 标签：类别名或 cls<id> + 置信度
+                std::string label;
+                if (det.class_id >= 0 &&
+                    det.class_id < static_cast<int>(class_names.size())) {
+                    label = class_names[det.class_id];
+                } else {
+                    label = "cls" + std::to_string(det.class_id);
+                }
+                char conf_buf[16];
+                std::snprintf(conf_buf, sizeof(conf_buf), " %.2f", det.confidence);
+                label += conf_buf;
+
+                // 双目：框内视差中位数（滤除 <=0 无效视差后取中位数，抗噪）
+                if (use_disparity) {
+                    float median_disp = 0.0f;
+                    if (box_disparity_median(disparity, x1, y1, x2, y2, median_disp)) {
+                        char disp_buf[32];
+                        std::snprintf(disp_buf, sizeof(disp_buf), " d=%.1f", median_disp);
+                        label += disp_buf;   // 视差单位；公制换算需焦距/基线标定（库未实现）
+                    }
+                }
+
+                int baseline = 0;
+                cv::Size ts = cv::getTextSize(label, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
+                cv::rectangle(frame,
+                    cv::Point(x1, y1 - ts.height - baseline - 4),
+                    cv::Point(x1 + ts.width, y1),
+                    cv::Scalar(0, 255, 0), cv::FILLED);
+                cv::putText(frame, label, cv::Point(x1, y1 - baseline - 2),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 0), 1);
+            }
+        }
+
+        cv::imshow(win_name, frame);
+        if (cv::waitKey(1) == 27) break;   // ESC 退出
+    }
+    cv::destroyWindow(win_name);
+    LOG_INFO("推理循环已退出");
+}
+
+// ==================== 主菜单 ====================
+
+static void main_menu(RunAppConfig& app_cfg) {
+    while (true) {
+        ui::interactive_menu menu;
+        menu.set_title("YOLOv8 实时推理工具");
+        menu.set_subtitle("选择操作");
+
+        std::string status = "模型: " +
+            (app_cfg.model_name.empty() ? std::string("(未设置)") : app_cfg.model_name);
+        status += " | 相机: " + std::to_string(app_cfg.camera_index) +
+                  " (" + camera_kind_to_string(app_cfg.camera_kind) + ")";
+        menu.add_item(ui::menu_item(1, "开始推理", status));
+        menu.add_item(ui::menu_item(2, "配置参数", "修改推理参数"));
+        menu.add_item(ui::menu_item(0, "退出"));
+
+        auto result = menu.run();
+        if (result.action != ui::menu_action::selected) break;
+
+        switch (result.selected_id) {
+            case 1: run_inference(app_cfg); break;
+            case 2: config_menu(app_cfg); break;
+            case 0: return;
+        }
+    }
+}
+
+// ==================== 主函数 ====================
+
+int main() {
+    // 初始化网络库（HTTP 下载需要）
+    network::network_init net_init;
+
+    // 初始化线程池（自适应硬件核心数；相机采集线程依赖）
+    auto& pool = thread::get_pool();
+    if (!pool.is_initialized()) {
+        pool.init();  // 使用默认参数：core_threads = hardware_concurrency()
+    }
+
+    RunAppConfig app_cfg;
+    main_menu(app_cfg);
+    return 0;
+}

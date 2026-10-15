@@ -93,6 +93,8 @@
 #include "AI/neural_network/training/assigner.h"
 #include "AI/neural_network/training/cqglw_taa_assigner.h"
 #include "AI/neural_network/registry/builtin_registry.h"
+// P4 r1 W3①：half round-trip 臂（合成 pred/logit 输入经 RNE 舍入）
+#include "AI/neural_network/core/fp16.h"
 
 #include <algorithm>
 #include <any>
@@ -331,6 +333,17 @@ JitterSeq make_jitter_seq(const Scene& sc, const std::vector<float>& base_logits
     return seq;
 }
 
+// P4 r1 W3①：half round-trip（float→half→float，单源 RNE）。分配器全 CPU fp32，
+// fp16 影响分配器的唯一通道 = 输入值舍入（plan §3.3① 设计依据）。
+inline float rt_rne(float v) {
+    return core::half_bits_to_float(core::float_to_half_bits(v));
+}
+
+// 对 box 四元组逐分量 round-trip
+inline std::array<float, 4> rt_box(const std::array<float, 4>& b) {
+    return {rt_rne(b[0]), rt_rne(b[1]), rt_rne(b[2]), rt_rne(b[3])};
+}
+
 // ==============================================================================
 // 换人运行器：prime / burn-in → 计测段（逐步度量 + 可选逐步表格 + 汇总行）
 //   want_b=false：单次基准输入 prime（阶段A 臂，背景高分门恒关）；
@@ -352,14 +365,24 @@ struct ChurnRun {
 
 ChurnRun run_churn(CqglwTaaAssigner& asg, const Scene& sc, bool want_b,
                    int T, float box_amp, float logit_amp, uint32_t seed,
-                   const char* tag, bool print_rows) {
+                   const char* tag, bool print_rows,
+                   bool half_roundtrip = false) {
     ChurnRun run;
     const auto base_logits = arm_logits(sc, want_b);
     const auto base_scores = to_scores(base_logits);
     const auto seq = make_jitter_seq(sc, base_logits, T, seed, box_amp, logit_amp);
 
-    auto do_assign = [&](const std::vector<std::array<float, 4>>& boxes,
-                         const std::vector<std::vector<float>>& scores) {
+    // P4 r1 W3①：half_roundtrip=true 时，合成 pred/logit 输入全部过 RNE round-trip
+    // （boxes 与 scores；centers/GT 为场景定义不属 pred，不round）。
+    auto do_assign = [&](const std::vector<std::array<float, 4>>& boxes_in,
+                         const std::vector<std::vector<float>>& scores_in) {
+        std::vector<std::array<float, 4>> boxes = boxes_in;
+        std::vector<std::vector<float>> scores = scores_in;
+        if (half_roundtrip) {
+            for (auto& b : boxes) b = rt_box(b);
+            for (auto& row : scores)
+                for (float& v : row) v = rt_rne(v);
+        }
         auto rr = asg.assign(sc.centers, boxes, scores, sc.gts);
         DEBUG_EXPECT_TRUE(rr.ok());
         return rr;
@@ -406,9 +429,10 @@ ChurnRun run_churn(CqglwTaaAssigner& asg, const Scene& sc, bool want_b,
     run.mean_j = j_sum / static_cast<double>(T);
     run.mean_flip = f_sum / static_cast<double>(T);
     std::printf("CHURN_SUMMARY tag=%s scene=%s want_phase=%c steps=%d burn=%d "
-                "opened=%d phase_ok=%d meanJ=%.4f meanFlip=%.4f\n",
+                "opened=%d phase_ok=%d meanJ=%.4f meanFlip=%.4f half_rt=%d\n",
                 tag, sc.name, want_b ? 'B' : 'A', T, run.burn,
-                run.opened ? 1 : 0, run.phase_ok ? 1 : 0, run.mean_j, run.mean_flip);
+                run.opened ? 1 : 0, run.phase_ok ? 1 : 0, run.mean_j, run.mean_flip,
+                half_roundtrip ? 1 : 0);
     return run;
 }
 
@@ -995,6 +1019,47 @@ DEBUG_TEST(churn_probe, churn_s5_conflict_iou_gold) {
         DEBUG_EXPECT_FLOAT_EQ(v.target_weights[1], 1.0f, 1e-9f);   // 兜底 w 固定 1（R3a）
         std::printf("CHURN_S5_GOLD conflict=iou a0->1 a1->0(fallback) a2->-1\n");
     }
+}
+
+// ==============================================================================
+// S5-RT（P4 r1 W3①，追加；不动旧用例）：S5 ema 臂 half round-trip ON 对照
+// ==============================================================================
+// 同 S5-arms 的 ema 臂场景/种子/配置（dense, stage_a_score_ema=0.9, T=30,
+// want_b=false），但合成 pred/logit 输入全部过 float→half→float（RNE 单源）
+// 舍入后重跑。分配器全 CPU fp32 ⇒ fp16 影响分配器的唯一通道 = 输入值舍入
+// （plan §3.3①）。
+// 硬断言（与 S5-arms 既有 :793 同款阈值，不放宽）：round-trip 臂 meanJ > 0.7。
+DEBUG_TEST(churn_probe, churn_s5_half_roundtrip_ema_arm) {
+    const Scene dense = make_dense_scene();
+
+    CqglwTaaAssigner a_ema_rt;
+    {
+        std::map<std::string, std::any> p;
+        p["stage_a_score_ema"] = 0.9;
+        a_ema_rt.configure(p);
+    }
+    DEBUG_EXPECT_FLOAT_EQ(a_ema_rt.stage_a_score_ema(), 0.9f, 1e-6f);
+
+    const ChurnRun r = run_churn(a_ema_rt, dense, /*want_b=*/false, kS1T,
+                                 kBoxAmp, kLogitAmp, kSeedDense, "S5_ema_rt",
+                                 /*print_rows=*/false,
+                                 /*half_roundtrip=*/true);
+
+    std::printf("CHURN_S5_RT ema half_rt meanJ=%.4f meanFlip=%.4f "
+                "（OFF 基线 ema 臂 meanJ>0.7 阈值同款）\n",
+                r.mean_j, r.mean_flip);
+
+    // 域断言
+    DEBUG_EXPECT_EQ(r.rows, kS1T);
+    DEBUG_EXPECT_TRUE(r.phase_ok);
+    for (int k = 0; k < kS1T; ++k) {
+        DEBUG_EXPECT_GE(r.js[k], 0.0);
+        DEBUG_EXPECT_LE(r.js[k], 1.0);
+        DEBUG_EXPECT_GE(r.flips[k], 0.0);
+        DEBUG_EXPECT_LE(r.flips[k], 1.0);
+    }
+    // 硬断言（用户验收硬指标同款）：round-trip 臂 ema meanJ > 0.7
+    DEBUG_EXPECT_GT(r.mean_j, 0.7);
 }
 
 // ==============================================================================

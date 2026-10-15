@@ -22,6 +22,8 @@
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/elementwise_add_shader.h"
+// P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 
 #include <algorithm>
 #include <cmath>
@@ -94,9 +96,16 @@ mylib::result<gpu::GpuTensor> ElementwiseAddOperator::add_gpu(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::invalid_argument, "ElementwiseAdd: 元素数不匹配");
     }
+    // P2 存储一致性守卫：双操作数 dtype 必须一致（着色器变体按单轴选择，
+    // 混合 dtype = 静默按错误布局读）⇒ 明确失败，调用方回退 CPU（边界自动转换）
+    if (a.dtype() != b.dtype()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "ElementwiseAdd: 双操作数存储精度不一致，回退 CPU");
+    }
 
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, n, a.layout())) {
+    if (!ctx.allocate_gpu_tensor(out, n, a.layout(), a.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -105,12 +114,19 @@ mylib::result<gpu::GpuTensor> ElementwiseAddOperator::add_gpu(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_elementwise_add_hlsl
-        : gpu::shaders::k_elementwise_add_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_elementwise_add_glsl,
+            gpu::shaders::k_elementwise_add_fp16_glsl,
+            gpu::shaders::k_elementwise_add_hlsl,
+            gpu::shaders::k_elementwise_add_fp16_hlsl,
+            "elementwise_add",
+            ctx.backend() == rhi::backend_type::directx12, a.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "elementwise_add";
     cfg.push_constants = { static_cast<uint32_t>(n) };
 
     std::vector<rhi::descriptor_binding> bindings = {
@@ -219,13 +235,20 @@ mylib::result<gpu::ComputeOutput> ElementwiseAddOperator::forward_multi_device(
 
     // 输入准备：GPU 输入 → 共享缓冲（零传输）；CPU 输入 → 本层上传一次
     // （与 GpuOperator::run_gpu_forward 的"前层 CPU → 本层自传"约定一致）
+    // P2：自传存储取「已在 GPU 的输入 dtype」（保证双操作数一致），两侧皆 CPU
+    // 时随精度状态（OFF 恒 fp32 零变化）
+    gpu::GpuDType target_dt = ctx.active_dtype();
+    for (const auto& in : inputs) {
+        if (in.has_gpu()) { target_dt = in.gpu.dtype(); break; }
+    }
     std::vector<gpu::GpuTensor> gpu_inputs(inputs.size());
     for (size_t k = 0; k < inputs.size(); ++k) {
         const auto& in = inputs[k];
         if (in.has_gpu()) {
             gpu_inputs[k] = in.gpu.share_buffer();
         } else if (in.has_cpu()) {
-            if (!ctx.allocate_gpu_tensor(gpu_inputs[k], in.cpu.size(), in.layout)) {
+            if (!ctx.allocate_gpu_tensor(gpu_inputs[k], in.cpu.size(), in.layout,
+                                         target_dt)) {
                 return mylib::result<gpu::ComputeOutput>::failure(
                     mylib::error_code::internal_error, ctx.last_error());
             }

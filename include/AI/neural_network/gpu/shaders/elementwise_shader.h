@@ -253,4 +253,326 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P2 路线 A · fp16 packed 存储变体（约定同 conv2d_gemm_shader.h P2 块：
+// packed 半字布局 / 读端 unpack→float / 写端 16 位半字原子 / 算式与 fp32 版
+// 逐 token 同构 / cfg.name 独立 `_fp16` 后缀 / OFF 轨不选中）。
+// 逐点算子无归约（§6）：读入转 float 点算、写端落一次 half。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 激活函数逐元素前向（fp16 变体）
+inline const char* k_elementwise_activation_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input  { uint x[]; };
+layout(std430, binding = 1) buffer Output { uint y[]; };
+
+uniform int push_constant_1_0;  // n：元素总数
+uniform int push_constant_1_1;  // act：激活类型 0=ReLU 1=Sigmoid 2=Tanh 3=LeakyReLU
+
+float load_x(int i) {
+    uint w = x[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_y(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(y[wi], 0xFFFF0000u); atomicOr(y[wi], h); }
+    else              { atomicAnd(y[wi], 0x0000FFFFu); atomicOr(y[wi], h << 16); }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = load_x(int(i));
+    float r;
+    if (push_constant_1_1 == 0) {
+        r = v > 0.0 ? v : 0.0;
+    } else if (push_constant_1_1 == 1) {
+        r = 1.0 / (1.0 + exp(-v));
+    } else if (push_constant_1_1 == 2) {
+        r = tanh(v);
+    } else {
+        r = v > 0.0 ? v : 0.01 * v;
+    }
+    store_y(int(i), r);
+}
+)";
+
+// 激活函数逐元素反向（fp16 变体）：dX = dY * activation_derivative(X)
+inline const char* k_elementwise_activation_backward_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer CachedInput { uint x[]; };
+layout(std430, binding = 1) buffer GradOut     { uint dy[]; };
+layout(std430, binding = 2) buffer GradIn      { uint dx[]; };
+
+uniform int push_constant_1_0;  // n：元素总数
+uniform int push_constant_1_1;  // act：激活类型
+
+float load_x(int i) {
+    uint w = x[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_dy(int i) {
+    uint w = dy[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dx(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dx[wi], 0xFFFF0000u); atomicOr(dx[wi], h); }
+    else              { atomicAnd(dx[wi], 0x0000FFFFu); atomicOr(dx[wi], h << 16); }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = load_x(int(i));
+    float g = load_dy(int(i));
+    float d = 0.0;
+    if (push_constant_1_1 == 0) {
+        d = v > 0.0 ? 1.0 : 0.0;
+    } else if (push_constant_1_1 == 1) {
+        float s = 1.0 / (1.0 + exp(-v));
+        d = s * (1.0 - s);
+    } else if (push_constant_1_1 == 2) {
+        float t = tanh(v);
+        d = 1.0 - t * t;
+    } else {
+        d = v > 0.0 ? 1.0 : 0.01;
+    }
+    store_dx(int(i), g * d);
+}
+)";
+
+// SiLU 激活逐元素前向（fp16 变体）
+inline const char* k_elementwise_silu_forward_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input  { uint x[]; };
+layout(std430, binding = 1) buffer Output { uint y[]; };
+
+uniform int push_constant_1_0;  // n：元素总数
+
+float load_x(int i) {
+    uint w = x[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_y(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(y[wi], 0xFFFF0000u); atomicOr(y[wi], h); }
+    else              { atomicAnd(y[wi], 0x0000FFFFu); atomicOr(y[wi], h << 16); }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = load_x(int(i));
+    float sig = 1.0 / (1.0 + exp(-v));
+    store_y(int(i), v * sig);
+}
+)";
+
+// SiLU 激活逐元素反向（fp16 变体）：dX = dY * (sig + x*sig*(1-sig))
+inline const char* k_elementwise_silu_backward_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer CachedInput { uint x[]; };
+layout(std430, binding = 1) buffer GradOut     { uint dy[]; };
+layout(std430, binding = 2) buffer GradIn      { uint dx[]; };
+
+uniform int push_constant_1_0;  // n：元素总数
+
+float load_x(int i) {
+    uint w = x[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_dy(int i) {
+    uint w = dy[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dx(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dx[wi], 0xFFFF0000u); atomicOr(dx[wi], h); }
+    else              { atomicAnd(dx[wi], 0x0000FFFFu); atomicOr(dx[wi], h << 16); }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = load_x(int(i));
+    float sig = 1.0 / (1.0 + exp(-v));
+    float d = sig + v * sig * (1.0 - sig);
+    store_dx(int(i), load_dy(int(i)) * d);
+}
+)";
+
+// ── HLSL fp16 变体（DX12 原生；f32tof16/f16tof32 SM4+ 内建，零新工具链）──
+
+inline const char* k_elementwise_silu_forward_fp16_hlsl = R"(
+RWStructuredBuffer<uint> xbuf : register(u0);
+RWStructuredBuffer<uint> ybuf : register(u1);
+
+cbuffer SiLUForwardParams : register(b0) {
+    int push_constant_1_0;  // n：元素总数
+    int push_constant_1_1;  // placeholder (alignment)
+    int push_constant_1_2;  // placeholder (alignment)
+    int push_constant_1_3;  // placeholder (alignment)
+}
+
+float load_x(int i) {
+    uint w = xbuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_y(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(ybuf[wi], 0xFFFF0000u); InterlockedOr(ybuf[wi], h); }
+    else              { InterlockedAnd(ybuf[wi], 0x0000FFFFu); InterlockedOr(ybuf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = load_x(int(i));
+    float sig = 1.0 / (1.0 + exp(-v));
+    store_y(int(i), v * sig);
+}
+)";
+
+inline const char* k_elementwise_silu_backward_fp16_hlsl = R"(
+RWStructuredBuffer<uint> xbuf  : register(u0);
+RWStructuredBuffer<uint> dybuf : register(u1);
+RWStructuredBuffer<uint> dxbuf : register(u2);
+
+cbuffer SiLUBackwardParams : register(b0) {
+    int push_constant_1_0;  // n：元素总数
+    int push_constant_1_1;  // placeholder (alignment)
+    int push_constant_1_2;  // placeholder (alignment)
+    int push_constant_1_3;  // placeholder (alignment)
+}
+
+float load_x(int i) {
+    uint w = xbuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_dy(int i) {
+    uint w = dybuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dx(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(dxbuf[wi], 0xFFFF0000u); InterlockedOr(dxbuf[wi], h); }
+    else              { InterlockedAnd(dxbuf[wi], 0x0000FFFFu); InterlockedOr(dxbuf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = load_x(int(i));
+    float sig = 1.0 / (1.0 + exp(-v));
+    store_dx(int(i), load_dy(int(i)) * (sig + v * sig * (1.0 - sig)));
+}
+)";
+
+inline const char* k_elementwise_activation_fp16_hlsl = R"(
+RWStructuredBuffer<uint> xbuf : register(u0);
+RWStructuredBuffer<uint> ybuf : register(u1);
+
+cbuffer ActivationForwardParams : register(b0) {
+    int push_constant_1_0;  // n：元素总数
+    int push_constant_1_1;  // act：激活类型 0=ReLU 1=Sigmoid 2=Tanh 3=LeakyReLU
+    int push_constant_1_2;  // placeholder (alignment)
+    int push_constant_1_3;  // placeholder (alignment)
+}
+
+float load_x(int i) {
+    uint w = xbuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_y(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(ybuf[wi], 0xFFFF0000u); InterlockedOr(ybuf[wi], h); }
+    else              { InterlockedAnd(ybuf[wi], 0x0000FFFFu); InterlockedOr(ybuf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = load_x(int(i));
+    float r;
+    if (push_constant_1_1 == 0) {
+        r = v > 0.0 ? v : 0.0;
+    } else if (push_constant_1_1 == 1) {
+        r = 1.0 / (1.0 + exp(-v));
+    } else if (push_constant_1_1 == 2) {
+        r = tanh(v);
+    } else {
+        r = v > 0.0 ? v : 0.01 * v;
+    }
+    store_y(int(i), r);
+}
+)";
+
+inline const char* k_elementwise_activation_backward_fp16_hlsl = R"(
+RWStructuredBuffer<uint> xbuf  : register(u0);
+RWStructuredBuffer<uint> dybuf : register(u1);
+RWStructuredBuffer<uint> dxbuf : register(u2);
+
+cbuffer ActivationBackwardParams : register(b0) {
+    int push_constant_1_0;  // n：元素总数
+    int push_constant_1_1;  // act：激活类型
+    int push_constant_1_2;  // placeholder (alignment)
+    int push_constant_1_3;  // placeholder (alignment)
+}
+
+float load_x(int i) {
+    uint w = xbuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_dy(int i) {
+    uint w = dybuf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dx(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(dxbuf[wi], 0xFFFF0000u); InterlockedOr(dxbuf[wi], h); }
+    else              { InterlockedAnd(dxbuf[wi], 0x0000FFFFu); InterlockedOr(dxbuf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if (i >= uint(push_constant_1_0)) return;
+    float v = load_x(int(i));
+    float g = load_dy(int(i));
+    float d = 0.0;
+    if (push_constant_1_1 == 0) {
+        d = v > 0.0 ? 1.0 : 0.0;
+    } else if (push_constant_1_1 == 1) {
+        float s = 1.0 / (1.0 + exp(-v));
+        d = s * (1.0 - s);
+    } else if (push_constant_1_1 == 2) {
+        float t = tanh(v);
+        d = 1.0 - t * t;
+    } else {
+        d = v > 0.0 ? 1.0 : 0.01;
+    }
+    store_dx(int(i), g * d);
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

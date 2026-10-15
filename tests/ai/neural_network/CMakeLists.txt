@@ -93,6 +93,13 @@ mylib_add_executable(
 target_link_libraries(test_cqglw_taa_churn_probe PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）：
+    # WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001
+    target_link_libraries(test_cqglw_taa_churn_probe PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_cqglw_taa_churn_probe COMMAND test_cqglw_taa_churn_probe)
 
 # ------------------------------------------------------------------------------
@@ -416,6 +423,12 @@ mylib_add_executable(
 target_link_libraries(test_inference PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_checkpoint）：opengl 须配 dx12 否则 LNK2001
+if(WIN32)
+    target_link_libraries(test_inference PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_inference COMMAND test_inference)
 
 # ------------------------------------------------------------------------------
@@ -745,6 +758,26 @@ target_compile_options(test_gpu_batch_norm_inference PRIVATE $<$<CXX_COMPILER_ID
 add_test(NAME test_gpu_batch_norm_inference COMMAND test_gpu_batch_norm_inference)
 
 # ------------------------------------------------------------------------------
+# P3 BN fp16 专项（方案 §5.3）：stats/forward/backward/inference ON 轨包络 +
+# 1.14.31 stale 回归 ON 臂 + GPU/CPU 回退对拍 + var+eps fp32 域复现
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_batch_norm_fp16
+    SOURCES test_gpu_batch_norm_fp16.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_batch_norm_fp16 PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_batch_norm_fp16 PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_batch_norm_fp16 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_batch_norm_fp16 COMMAND test_gpu_batch_norm_fp16)
+
+# ------------------------------------------------------------------------------
 # BatchNorm 训练态「批内跨样本依赖」定案测试（DX12 vs CPU，多图不学问题）
 # 补链 GL 后端解析 GLEW 符号（compute_context_vram TU），否则 LNK2001×2 + LNK1120
 # ------------------------------------------------------------------------------
@@ -872,6 +905,12 @@ mylib_add_executable(
 target_link_libraries(test_yolov8_batch_train PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10）：触达 backend_registry 须链全部已构建后端
+    target_link_libraries(test_yolov8_batch_train PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_yolov8_batch_train COMMAND test_yolov8_batch_train)
 
 # ------------------------------------------------------------------------------
@@ -1552,3 +1591,101 @@ if(WIN32)
     )
 endif()
 add_test(NAME test_fp16_convert COMMAND test_fp16_convert)
+
+# ------------------------------------------------------------------------------
+# fp16/fp32 混合精度 P1 loss scaling 单测（GradScaler 纯逻辑，纯 CPU 快测）：
+# OFF 轨 S≡1 位级恒等 / 微梯度下溢抬起（fp16 round-trip 对拍）/ inf·NaN 丢步减半 /
+# 连续健康翻倍与 2^24 封顶 / S=1 下限扫描保持 / max_grad_norm 语义回归
+# （解除点先于 step，裁剪阈值不随 S 漂移 + 漏÷S 反臂区分力）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_grad_scaler
+    SOURCES test_grad_scaler.cpp
+    DEPENDS ai_neural_network debug_test
+)
+add_test(NAME test_grad_scaler COMMAND test_grad_scaler)
+
+# ------------------------------------------------------------------------------
+# fp16/fp32 混合精度 P2 层②测试（test_fp16_ops）：
+# 组1 pick_shader 独立 name/source 断言（纯 CPU，25 组 46 变体，R6 钉死）；
+# 组2 GPU 边界转换位型（upload 原始字 == CPU pack，奇数长度，§9.2⑦ 同路径）；
+# 组3 逐算子 ON 对拍（silu 前/反、activation、add、pooling general、channel_slice、
+#    concat 布局史（1.14.27）、upsample、conv2d 直接核/GEMM、dense；紧容差包络）；
+# 组4 add 双操作数 dtype 错配响亮失败。GL 夹具全量 + DX12 夹具子集；
+# 无 GPU 全部 [跳过] 保持绿（真机验证待用户口径）。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_fp16_ops
+    SOURCES test_fp16_ops.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_fp16_ops PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_fp16_ops PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_fp16_ops PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_fp16_ops COMMAND test_fp16_ops)
+
+# ------------------------------------------------------------------------------
+# P2-前置闸门 G-2：真实数据集终端 logits OFF vs ON 分桶对拍
+# （test_fp16_lowconf_realdataset，P4 拆解计划 §4 —— 同 seed 位级同权重 + 固定索引
+#  + 复刻 forward_impl_ 的 device=RHI 路由 + router.get_as_cpu 终端读口径；
+#  幅值轴 5 桶同 preflight × conf 轴 4 桶，全量/小目标两个人群；
+#  硬断言只覆盖数学包络 k_dot_eps + 协议自证，业务「显著偏移」判读归用户；
+#  GL / DX12 各一用例，任一后端不可用按显示环境阻塞口径记录不判失败；
+#  分桶表落 build/tests/Release/neural_network/p2_gate_buckets_<数据集>_<后端>.md）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_fp16_lowconf_realdataset
+    SOURCES test_fp16_lowconf_realdataset.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_compile_definitions(test_fp16_lowconf_realdataset PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+# 补接线（同 test_fp16_ops）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_fp16_lowconf_realdataset PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_fp16_lowconf_realdataset PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_fp16_lowconf_realdataset COMMAND test_fp16_lowconf_realdataset)
+
+# ------------------------------------------------------------------------------
+# fp16/fp32 P4-r3 e2e 三闸（test_yolov8_fp16_e2e，P4 拆解计划 §3.2/§3.3③-层b）：
+# 同进程双臂背靠背（run_arm autocast OFF/ON）+ 同 seed 位级同权重前置断言 +
+# OFF-OFF 复现性地板（档A SynthDet 无参跑）+ §9.2⑤ 三闸 ⓐⓑⓒ（初值 5e-3/1e-2/2pp，
+# 首轮 ×2 校准纪律）+ 附加 NaN/PR 低阈值不塌；档B apple smoke（argv[1]=apple，
+# 不进默认 CTest）含探针层(b) min_pos_iou 过滤带 OFF/ON 同数据对照（测试内注册
+# fp16_e2e_capture 分配器 + MONITOR 回调捕获）。
+# add_test 只登记档A（无参；档B 2×apple 741 图 smoke 会超时）。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_yolov8_fp16_e2e
+    SOURCES test_yolov8_fp16_e2e.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_compile_definitions(test_yolov8_fp16_e2e PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+# 补接线（同 test_fp16_ops/test_fp16_lowconf_realdataset）：库内 GPU 专属 TU
+# （compute_context_vram）引 GLEW 符号
+target_link_libraries(test_yolov8_fp16_e2e PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists.txt 注释段）
+    target_link_libraries(test_yolov8_fp16_e2e PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_yolov8_fp16_e2e COMMAND test_yolov8_fp16_e2e)

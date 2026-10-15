@@ -795,8 +795,11 @@ mylib::result<gpu::ComputeOutput> C2fOperator::forward_device(
 
     // ── cat：把 f0..f_{n+1} 逐段写入 cat 缓冲的通道区间 [i*h, (i+1)*h) ──
     // copy_into_gpu 是**部分写**（区间外保留原值），故各段偏移必须恰好铺满 [0, (n+2)*h)
+    // P2：cat 缓冲存储随流 dtype（与 copy_into_gpu 的 src/dst 一致性守卫同轴；
+    // 流 dtype = 链路入口 dtype，OFF 恒 fp32 零变化）
     const size_t cat_c = (n_ + 2) * h;
-    if (!ctx.allocate_gpu_tensor(gpu_cat_.gpu, B * cat_c * HW, in.layout)) {
+    if (!ctx.allocate_gpu_tensor(gpu_cat_.gpu, B * cat_c * HW, in.layout,
+                                 gpu_flows_[0].gpu.dtype())) {
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::internal_error,
             "C2f GPU: cat 缓冲分配失败: " + ctx.last_error());
@@ -866,13 +869,15 @@ mylib::result<gpu::GpuTensor> C2fOperator::sanitize_grad_gpu(const gpu::GpuTenso
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::invalid_argument, "C2f GPU 反向: sanitize 输入无有效 GPU 缓冲");
     }
-    // 全零加数按（元素数, 布局）缓存：只分配 + 上传一次。该缓冲只被 bind 为**输入**
+    // 全零加数按（元素数, 布局, 存储精度)缓存：只分配 + 上传一次。该缓冲只被 bind 为**输入**
     // （descriptor binding 0/1），任何 dispatch 都不写它，故一次上传后恒为全零。
-    // 元素数/布局变化（B/H/W 变化）时重建。
+    // 元素数/布局/dtype 变化时重建。
+    // P2：dtype 必须与 add 对偶 g 一致（elementwise_add 双操作数守卫同轴）
     if (!gpu_sanitize_zero_.has_gpu_buffer()
         || gpu_sanitize_zero_.element_count() != n
-        || gpu_sanitize_zero_.layout() != g.layout()) {
-        if (!ctx.allocate_gpu_tensor(gpu_sanitize_zero_, n, g.layout())) {
+        || gpu_sanitize_zero_.layout() != g.layout()
+        || gpu_sanitize_zero_.dtype() != g.dtype()) {
+        if (!ctx.allocate_gpu_tensor(gpu_sanitize_zero_, n, g.layout(), g.dtype())) {
             gpu_sanitize_zero_ = gpu::GpuTensor();
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error,
@@ -1007,7 +1012,9 @@ mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
     // 通道维恰为 h ⇒ 每段都铺满目标通道维，不存在「未覆盖通道保留未定义值」的风险。
     std::vector<gpu::GpuTensor> grad_f(n_ + 2);
     for (size_t i = 0; i < n_ + 2; ++i) {
-        if (!ctx.allocate_gpu_tensor(grad_f[i], B * h * HW, LayoutKind::image)) {
+        // P2：grad_f 存储随 c2f 入口梯度 g（与 copy_into_gpu 的 src/dst 守卫同轴）
+        if (!ctx.allocate_gpu_tensor(grad_f[i], B * h * HW, LayoutKind::image,
+                                     g.dtype())) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error,
                 "C2f GPU 反向: grad_f[" + std::to_string(i) + "] 分配失败: " + ctx.last_error());
@@ -1106,7 +1113,9 @@ mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
     // ── 4. 合并 grad_f[0] / grad_f[1] → grad_cv1 [B, out_channels, H, W] ──
     // 两次写入的通道区间 [0, h) 与 [h, 2h) 恰好铺满 C_dst = out_channels_ = 2h（同 cat 的约束）
     gpu::GpuTensor grad_cv1;
-    if (!ctx.allocate_gpu_tensor(grad_cv1, B * out_channels_ * HW, LayoutKind::image)) {
+    // P2：存储随 grad_f（= c2f 入口梯度；copy_into_gpu 一致性守卫同轴）
+    if (!ctx.allocate_gpu_tensor(grad_cv1, B * out_channels_ * HW, LayoutKind::image,
+                                 g.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error,
             "C2f GPU 反向: grad_cv1 分配失败: " + ctx.last_error());

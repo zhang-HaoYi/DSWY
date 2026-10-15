@@ -195,4 +195,202 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P2 路线 A · fp16 packed 变体（约定同 conv2d_gemm_shader.h P2 块）。
+// 纯搬运半字：索引/区间语义与 fp32 版逐 token 相同；区间外写 0 = pack(+0)。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_channel_slice_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Src { uint d[]; } src_buf;
+layout(std430, binding = 1) buffer Dst { uint d[]; } dst_buf;
+
+uniform int push_constant_1_0;  // B
+uniform int push_constant_1_1;  // C_src
+uniform int push_constant_1_2;  // C_dst
+uniform int push_constant_1_3;  // HW
+uniform int push_constant_1_4;  // src_off
+uniform int push_constant_1_5;  // dst_off
+uniform int push_constant_1_6;  // count
+uniform int push_constant_1_7;  // total = B*C_dst*HW
+
+float load_src(int i) {
+    uint w = src_buf.d[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dst(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dst_buf.d[wi], 0xFFFF0000u); atomicOr(dst_buf.d[wi], h); }
+    else              { atomicAnd(dst_buf.d[wi], 0x0000FFFFu); atomicOr(dst_buf.d[wi], h << 16); }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= uint(push_constant_1_7)) return;
+
+    int HW = push_constant_1_3;
+    int C_dst = push_constant_1_2;
+    int idx = int(gid);
+    int s = idx % HW;
+    int c_dst = (idx / HW) % C_dst;
+    int b = idx / (C_dst * HW);
+
+    int c_lo = push_constant_1_5;
+    int c_hi = c_lo + push_constant_1_6;
+    if (c_dst < c_lo || c_dst >= c_hi) {
+        store_dst(idx, 0.0);
+        return;
+    }
+
+    int c = c_dst - c_lo;
+    int src_idx = b * push_constant_1_1 * HW + (push_constant_1_4 + c) * HW + s;
+    store_dst(idx, load_src(src_idx));
+}
+)";
+
+inline const char* k_channel_slice_fp16_hlsl = R"(
+RWStructuredBuffer<uint> src_buf : register(u0);
+RWStructuredBuffer<uint> dst_buf : register(u1);
+
+cbuffer ChannelSliceParams : register(b0) {
+    int push_constant_1_0;  // B
+    int push_constant_1_1;  // C_src
+    int push_constant_1_2;  // C_dst
+    int push_constant_1_3;  // HW
+    int push_constant_1_4;  // src_off
+    int push_constant_1_5;  // dst_off
+    int push_constant_1_6;  // count
+    int push_constant_1_7;  // total = B*C_dst*HW
+}
+
+float load_src(int i) {
+    uint w = src_buf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dst(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(dst_buf[wi], 0xFFFF0000u); InterlockedOr(dst_buf[wi], h); }
+    else              { InterlockedAnd(dst_buf[wi], 0x0000FFFFu); InterlockedOr(dst_buf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    if (gid >= uint(push_constant_1_7)) return;
+
+    int HW = push_constant_1_3;
+    int C_dst = push_constant_1_2;
+    int idx = int(gid);
+    int s = idx % HW;
+    int c_dst = (idx / HW) % C_dst;
+    int b = idx / (C_dst * HW);
+
+    int c_lo = push_constant_1_5;
+    int c_hi = c_lo + push_constant_1_6;
+    if (c_dst < c_lo || c_dst >= c_hi) {
+        store_dst(idx, 0.0);
+        return;
+    }
+
+    int c = c_dst - c_lo;
+    int src_idx = b * push_constant_1_1 * HW + (push_constant_1_4 + c) * HW + s;
+    store_dst(idx, load_src(src_idx));
+}
+)";
+
+inline const char* k_channel_slice_into_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Src { uint d[]; } src_buf;
+layout(std430, binding = 1) buffer Dst { uint d[]; } dst_buf;
+
+uniform int push_constant_1_0;  // B
+uniform int push_constant_1_1;  // C_src
+uniform int push_constant_1_2;  // C_dst
+uniform int push_constant_1_3;  // HW
+uniform int push_constant_1_4;  // src_off
+uniform int push_constant_1_5;  // dst_off
+uniform int push_constant_1_6;  // count
+uniform int push_constant_1_7;  // total = B*count*HW（仅写入区）
+
+float load_src(int i) {
+    uint w = src_buf.d[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dst(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dst_buf.d[wi], 0xFFFF0000u); atomicOr(dst_buf.d[wi], h); }
+    else              { atomicAnd(dst_buf.d[wi], 0x0000FFFFu); atomicOr(dst_buf.d[wi], h << 16); }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= uint(push_constant_1_7)) return;
+
+    int HW = push_constant_1_3;
+    int count = push_constant_1_6;
+    int idx = int(gid);
+    int s = idx % HW;
+    int c = (idx / HW) % count;
+    int b = idx / (count * HW);
+
+    int src_idx = b * push_constant_1_1 * HW
+                + (push_constant_1_4 + c) * HW + s;
+    int dst_idx = b * push_constant_1_2 * HW
+                + (push_constant_1_5 + c) * HW + s;
+    store_dst(dst_idx, load_src(src_idx));
+}
+)";
+
+inline const char* k_channel_slice_into_fp16_hlsl = R"(
+RWStructuredBuffer<uint> src_buf : register(u0);
+RWStructuredBuffer<uint> dst_buf : register(u1);
+
+cbuffer ChannelSliceIntoParams : register(b0) {
+    int push_constant_1_0;  // B
+    int push_constant_1_1;  // C_src
+    int push_constant_1_2;  // C_dst
+    int push_constant_1_3;  // HW
+    int push_constant_1_4;  // src_off
+    int push_constant_1_5;  // dst_off
+    int push_constant_1_6;  // count
+    int push_constant_1_7;  // total = B*count*HW
+}
+
+float load_src(int i) {
+    uint w = src_buf[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dst(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)i >> 1;
+    if ((i & 1) == 0) { InterlockedAnd(dst_buf[wi], 0xFFFF0000u); InterlockedOr(dst_buf[wi], h); }
+    else              { InterlockedAnd(dst_buf[wi], 0x0000FFFFu); InterlockedOr(dst_buf[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    if (gid >= uint(push_constant_1_7)) return;
+
+    int HW = push_constant_1_3;
+    int count = push_constant_1_6;
+    int idx = int(gid);
+    int s = idx % HW;
+    int c = (idx / HW) % count;
+    int b = idx / (count * HW);
+
+    int src_idx = b * push_constant_1_1 * HW
+                + (push_constant_1_4 + c) * HW + s;
+    int dst_idx = b * push_constant_1_2 * HW
+                + (push_constant_1_5 + c) * HW + s;
+    store_dst(dst_idx, load_src(src_idx));
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

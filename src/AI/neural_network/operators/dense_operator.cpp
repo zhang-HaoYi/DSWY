@@ -15,6 +15,8 @@
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/dense_shader.h"
+// P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 
 #include <cmath>
 #include <any>
@@ -219,23 +221,27 @@ bool DenseOperator::gpu_kernel_supported() const {
     return true;
 }
 
-// GPU 权重驻留：权重/偏置常驻 GPU，仅当版本号（优化器更新置脏）或尺寸变化时重传。
-// 首次使用或缓存失效时分配并上传一次；后续前向零传输复用。
-mylib::result<void> DenseOperator::ensure_params_on_gpu(LayoutKind layout) {
+// GPU 权重驻留：权重/偏置常驻 GPU，仅当版本号（优化器更新置脏）、尺寸、布局或
+// 存储精度（P2 dtype）变化时重传。首次使用或缓存失效时分配并上传一次；后续前向
+// 零传输复用。P2：dtype=fp16 时 GPU 缓存 packed half（主权重仍 fp32 + version 不动）。
+mylib::result<void> DenseOperator::ensure_params_on_gpu(
+    LayoutKind layout, gpu::GpuDType dtype) {
     auto& ctx = compute::compute_context::instance();
     const uint64_t cur_version = weight_.version() ^ (bias_.version() * 0x9E3779B97F4A7C15ULL);
 
-    // 缓存有效：版本号、尺寸、布局均未变 → 零重传
+    // 缓存有效：版本号、尺寸、布局、存储精度均未变 → 零重传
+    // （dtype 进有效性：OFF/ON 两轨切换后旧缓存不可复用，否则 fp32/fp16 错读）
     if (gpu_params_valid_ && gpu_params_version_ == cur_version &&
         gpu_weight_cache_.element_count() == weight_.value().size() &&
         gpu_bias_cache_.element_count() == bias_.value().size() &&
         gpu_weight_cache_.layout() == layout &&
+        gpu_weight_cache_.dtype() == dtype &&
         gpu_weight_cache_.has_gpu_buffer() && gpu_bias_cache_.has_gpu_buffer()) {
         return mylib::result<void>::success();
     }
 
-    // 权重上传
-    if (!ctx.allocate_gpu_tensor(gpu_weight_cache_, weight_.value().size(), layout)) {
+    // 权重上传（fp16 时 allocate 带 dtype，upload 内部转换）
+    if (!ctx.allocate_gpu_tensor(gpu_weight_cache_, weight_.value().size(), layout, dtype)) {
         gpu_params_valid_ = false;
         return mylib::result<void>::failure(
             mylib::error_code::internal_error, ctx.last_error());
@@ -251,7 +257,7 @@ mylib::result<void> DenseOperator::ensure_params_on_gpu(LayoutKind layout) {
     }
 
     // 偏置上传
-    if (!ctx.allocate_gpu_tensor(gpu_bias_cache_, bias_.value().size(), layout)) {
+    if (!ctx.allocate_gpu_tensor(gpu_bias_cache_, bias_.value().size(), layout, dtype)) {
         gpu_params_valid_ = false;
         return mylib::result<void>::failure(
             mylib::error_code::internal_error, ctx.last_error());
@@ -285,10 +291,13 @@ mylib::result<void> DenseOperator::ensure_params_on_gpu(LayoutKind layout) {
 }
 
 // T-P1A Prologue：批前预热（begin_batch 之前由 DAGTrainer 调用）
-// 委托 ensure_params_on_gpu：version/尺寸/布局未变时 0 字节；optimizer.step 后 version++ 才真传。
-// 失败不改控制流——Compute 段 forward/backward 内的 ensure 仍会再试。
+// 委托 ensure_params_on_gpu：version/尺寸/布局/dtype 未变时 0 字节；optimizer.step
+// 后 version++ 才真传。失败不改控制流——Compute 段 forward/backward 内的 ensure 仍会再试。
+// P2：预热时点无输入张量 ⇒ dtype 取 active_dtype()（OFF 恒 fp32）；前向输入 dtype
+// 不同时 ensure 按 dtype 失效重传（自愈）。
 void DenseOperator::warm_prologue_params(LayoutKind layout) {
-    (void)ensure_params_on_gpu(layout);
+    (void)ensure_params_on_gpu(
+        layout, compute::compute_context::instance().active_dtype());
 }
 
 // T-P1B Epilogue：批尾读回 GPU pending 的 dW/db 并累加到 Parameter。
@@ -347,15 +356,17 @@ mylib::result<gpu::GpuTensor> DenseOperator::forward_gpu_impl(
     }
 
     // 分配输出 GPU 缓冲 [batch, out_features]
+    // P2：输出存储随输入 dtype；权重缓存同轴（与着色器变体一致）
     gpu::GpuTensor out;
     size_t batch = input.element_count() / in_features_;
-    if (!ctx.allocate_gpu_tensor(out, batch * out_features_, input.layout())) {
+    if (!ctx.allocate_gpu_tensor(out, batch * out_features_, input.layout(),
+                                 input.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
 
     // 权重/偏置驻留 GPU：版本号未变则零重传（见 ensure_params_on_gpu）
-    auto params_r = ensure_params_on_gpu(input.layout());
+    auto params_r = ensure_params_on_gpu(input.layout(), input.dtype());
     if (!params_r.ok()) {
         return mylib::result<gpu::GpuTensor>::failure(
             params_r.error(), params_r.message());
@@ -379,10 +390,21 @@ mylib::result<gpu::GpuTensor> DenseOperator::forward_gpu_impl(
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = gpu::shaders::k_dense_forward_glsl;
+    {
+        // dense 调用点不分后端（GLSL 恒选，DX12 走既有 GLSL→HLSL 翻译）⇒
+        // hlsl 槽位沿用 glsl 源，保持改前行为；fp16 变体同理
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_dense_forward_glsl,
+            gpu::shaders::k_dense_forward_fp16_glsl,
+            gpu::shaders::k_dense_forward_glsl,
+            gpu::shaders::k_dense_forward_fp16_glsl,
+            "dense_forward",
+            /*dx12=*/false, input.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "dense_forward";
     cfg.push_constants = {
         static_cast<uint32_t>(batch),
         static_cast<uint32_t>(out_features_),
@@ -481,9 +503,11 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
     // 上传 grad_output；输入优先复用本算子前向的 GPU 输入缓存（零重传），
     // 仅当无 GPU 输入缓存时才从 cached_input_ 上传一次（CPU 单设备回退场景）。
     // 权重也需要上传（用于 grad_input 计算）
+    // P2：反向四缓冲（dy/x/w/dx）同一存储 = 反向锚（OFF 恒 fp32 零变化）
+    const gpu::GpuDType bdt = backward_anchor_dtype();
     gpu::GpuTensor gpu_dy, gpu_x, gpu_w;
     auto upload = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
-        if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image)) return false;
+        if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image, bdt)) return false;
         gt.set_host(t.values(), LayoutKind::image);
         diagnostics::upload_site_scope site("dense_bwd_cache");
         return ctx.upload_to_gpu(gt);
@@ -496,12 +520,18 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
         (cached_input_.size() == 0 ||
          gpu_input_cache_.element_count() == cached_input_.size())) {
         gpu_x = gpu_input_cache_.share_buffer();  // 前向 GPU 输入驻留，零传输
+        // P2 守卫：驻留缓存与锚（= dy）不一致 ⇒ 回退 CPU（防 fp32/fp16 错读）
+        if (gpu_x.dtype() != bdt) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::unavailable,
+                "Dense backward GPU: 前向输入缓存与 dy 存储精度不一致，回退 CPU");
+        }
     } else if (!upload(gpu_x, cached_input_)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 上传失败");
     }
     // 权重也需要上传（用于 grad_input 计算）
-    if (!ctx.allocate_gpu_tensor(gpu_w, weight_.value().size(), LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_w, weight_.value().size(), LayoutKind::image, bdt)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 权重分配失败");
     }
@@ -522,16 +552,25 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
 
     // Step 1: grad_input = dY * W（dY [batch,out] × W [out,in] → [batch,in]）
     gpu::GpuTensor gpu_dx;
-    if (!ctx.allocate_gpu_tensor(gpu_dx, batch * in_features_, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dx, batch * in_features_, LayoutKind::image, bdt)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU grad_input 分配失败");
     }
 
     rhi::compute_shader_config cfg1;
-    cfg1.shader_source = gpu::shaders::k_dense_backward_input_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_dense_backward_input_glsl,
+            gpu::shaders::k_dense_backward_input_fp16_glsl,
+            gpu::shaders::k_dense_backward_input_glsl,
+            gpu::shaders::k_dense_backward_input_fp16_glsl,
+            "dense_backward_input",
+            /*dx12=*/false, bdt);
+        cfg1.shader_source = pick.source;
+        cfg1.name = pick.name;
+    }
     cfg1.entry_point = "main";
     cfg1.local_size_x = 256;
-    cfg1.name = "dense_backward_input";
     cfg1.push_constants = {
         static_cast<uint32_t>(batch),
         static_cast<uint32_t>(out_features_),
@@ -558,17 +597,29 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
     }
 
     // Step 2: grad_weights = dY^T * X（dY [batch,out]^T × X [batch,in] → [out,in]）
+    // P2：dW = 参数梯度 scratch 保持 fp32（方案 §3.1 铁律，显式钉死）
     gpu::GpuTensor gpu_dw;
-    if (!ctx.allocate_gpu_tensor(gpu_dw, out_features_ * in_features_, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dw, out_features_ * in_features_, LayoutKind::image,
+                                 gpu::GpuDType::fp32)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU grad_weights 分配失败");
     }
 
     rhi::compute_shader_config cfg2;
-    cfg2.shader_source = gpu::shaders::k_dense_backward_weight_glsl;
+    {
+        // 变体按 bdt 轴选择（fp16 变体读 packed dy/x、写 plain fp32 dW）
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_dense_backward_weight_glsl,
+            gpu::shaders::k_dense_backward_weight_fp16_glsl,
+            gpu::shaders::k_dense_backward_weight_glsl,
+            gpu::shaders::k_dense_backward_weight_fp16_glsl,
+            "dense_backward_weight",
+            /*dx12=*/false, bdt);
+        cfg2.shader_source = pick.source;
+        cfg2.name = pick.name;
+    }
     cfg2.entry_point = "main";
     cfg2.local_size_x = 256;
-    cfg2.name = "dense_backward_weight";
     cfg2.push_constants = {
         static_cast<uint32_t>(batch),
         static_cast<uint32_t>(out_features_),
@@ -595,17 +646,28 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
     }
 
     // Step 3: grad_bias = sum_over_batch(dY)
+    // P2：db = 参数梯度 scratch 保持 fp32（同 Step 2）
     gpu::GpuTensor gpu_db;
-    if (!ctx.allocate_gpu_tensor(gpu_db, out_features_, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_db, out_features_, LayoutKind::image,
+                                 gpu::GpuDType::fp32)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU grad_bias 分配失败");
     }
 
     rhi::compute_shader_config cfg3;
-    cfg3.shader_source = gpu::shaders::k_dense_backward_bias_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_dense_backward_bias_glsl,
+            gpu::shaders::k_dense_backward_bias_fp16_glsl,
+            gpu::shaders::k_dense_backward_bias_glsl,
+            gpu::shaders::k_dense_backward_bias_fp16_glsl,
+            "dense_backward_bias",
+            /*dx12=*/false, bdt);
+        cfg3.shader_source = pick.source;
+        cfg3.name = pick.name;
+    }
     cfg3.entry_point = "main";
     cfg3.local_size_x = 256;
-    cfg3.name = "dense_backward_bias";
     cfg3.push_constants = {
         static_cast<uint32_t>(batch),
         static_cast<uint32_t>(out_features_)

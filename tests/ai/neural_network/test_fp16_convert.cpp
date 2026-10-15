@@ -348,10 +348,19 @@ DEBUG_TEST_F(fp16_fixture, size_bytes_dtype) {
     DEBUG_EXPECT_TRUE(gt.dtype() == gpu::GpuDType::fp32);
     DEBUG_EXPECT_EQ(gt.size_bytes(), size_t(64) * sizeof(float));
 
-    // ③ fp16 = element_count * 2（packed half）
+    // ③ fp16 = ceil(n/2)*4（packed half，按 word 取整）
     gt.set_dtype(gpu::GpuDType::fp16);
     DEBUG_EXPECT_EQ(gt.size_bytes(), size_t(64) * sizeof(uint16_t));
     DEBUG_EXPECT_EQ(gt.size_bytes(), size_t(128));
+
+    // ③b 奇数长度：末字高半字半空仍占整字 ⇒ ceil(101/2)*4 = 204（≠ 101*2=202）。
+    //     分配侧必须 word 取整，否则写端按 word 落盘越界 2 字节（P2 关键陷阱）
+    gpu::GpuTensor t_odd;
+    t_odd.set_buffer(nullptr, 101, LayoutKind::image, gpu::GpuDType::fp16);
+    DEBUG_EXPECT_EQ(t_odd.size_bytes(), size_t(204));
+    gpu::GpuTensor t_even;
+    t_even.set_buffer(nullptr, 100, LayoutKind::image, gpu::GpuDType::fp16);
+    DEBUG_EXPECT_EQ(t_even.size_bytes(), size_t(200));
 
     // ④ set_buffer 显式 dtype 透传
     gpu::GpuTensor t2;

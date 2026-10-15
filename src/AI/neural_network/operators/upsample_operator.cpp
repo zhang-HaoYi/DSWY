@@ -14,6 +14,8 @@
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/upsample_shader.h"
+// P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 // 静默回退可见化（spec S7）：回退台账
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 
@@ -429,19 +431,27 @@ mylib::result<gpu::GpuTensor> UpsampleOperator::forward_gpu_impl(
     }
 
     // ④ 分配输出 + dispatch
+    // P2：输出存储随输入 dtype（nearest 坐标在 int 域，与 half 无关）
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout(), input.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_upsample_forward_hlsl
-        : gpu::shaders::k_upsample_forward_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_upsample_forward_glsl,
+            gpu::shaders::k_upsample_forward_fp16_glsl,
+            gpu::shaders::k_upsample_forward_hlsl,
+            gpu::shaders::k_upsample_forward_fp16_hlsl,
+            "upsample_forward",
+            ctx.backend() == rhi::backend_type::directx12, input.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "upsample_forward";
     cfg.push_constants = {
         static_cast<uint32_t>(gpu_in_h_),
         static_cast<uint32_t>(gpu_in_w_),
@@ -546,7 +556,9 @@ mylib::result<gpu::GpuTensor> UpsampleOperator::backward_gpu_tensor(
     }
 
     gpu::GpuTensor gpu_dx;
-    if (!ctx.allocate_gpu_tensor(gpu_dx, in_elements, LayoutKind::image)) {
+    // P2：本核只读 dy、写 dx ⇒ 轴 = dy dtype（OFF 恒 fp32 零变化）
+    if (!ctx.allocate_gpu_tensor(gpu_dx, in_elements, LayoutKind::image,
+                                 grad_output.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -562,12 +574,19 @@ mylib::result<gpu::GpuTensor> UpsampleOperator::backward_gpu_tensor(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_upsample_backward_hlsl
-        : gpu::shaders::k_upsample_backward_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_upsample_backward_glsl,
+            gpu::shaders::k_upsample_backward_fp16_glsl,
+            gpu::shaders::k_upsample_backward_hlsl,
+            gpu::shaders::k_upsample_backward_fp16_hlsl,
+            "upsample_backward",
+            ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "upsample_backward";
     cfg.push_constants = {
         static_cast<uint32_t>(in_h),
         static_cast<uint32_t>(in_w),
@@ -604,7 +623,9 @@ mylib::result<Tensor> UpsampleOperator::backward_gpu_impl(const Tensor& grad_out
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
     gpu::GpuTensor gpu_dy;
-    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image)) {
+    // P2：dy 存储随反向锚（OFF 恒 fp32 零变化）
+    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image,
+                                 backward_anchor_dtype())) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }

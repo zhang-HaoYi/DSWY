@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <sstream>
 
+#include <nlohmann/json.hpp>
+
 #include "message/print.hpp"
 #include "UI/Terminal/control/interactive_menu.h"
 #include "UI/Terminal/control/text_input.h"
@@ -539,6 +541,110 @@ static void config_menu(TrainAppConfig& app_cfg) {
     }
 }
 
+// ==================== NetworkConfig 落盘（推理侧结构回读来源） ====================
+
+// 把 std::any 参数值转成 nlohmann::json（仅序列化 ConfigParser 支持回读的类型；
+// 其余类型告警跳过，保证写出的 JSON 一定能被 parse_network 完整读回）
+static nlohmann::json any_param_to_json(const std::string& key, const std::any& v) {
+    if (auto* p = std::any_cast<int>(&v))         return nlohmann::json(*p);
+    if (auto* p = std::any_cast<double>(&v))      return nlohmann::json(*p);
+    if (auto* p = std::any_cast<bool>(&v))        return nlohmann::json(*p);
+    if (auto* p = std::any_cast<std::string>(&v)) return nlohmann::json(*p);
+    if (auto* p = std::any_cast<std::vector<int>>(&v)) return nlohmann::json(*p);
+    LOG_WARN("网络配置参数 '{}' 类型不受 ConfigParser 支持，序列化时跳过", key);
+    return nullptr;
+}
+
+// 把 NetworkConfig 序列化为可被 ConfigParser::parse_network 完整回读的 JSON 字符串。
+// 库内无现成 NetworkConfig→json 序列化（BasicNetwork::serialize 不含 params/connections），
+// 故在 demo 内实现；字段口径与 config_parser.cpp 的 json_to_config 解析分支一一对应。
+static std::string serialize_network_config(const NetworkConfig& cfg) {
+    nlohmann::json j;
+    j["name"] = cfg.name;
+    j["version"] = cfg.version;
+
+    j["operators"] = nlohmann::json::array();
+    for (const auto& op : cfg.operators) {
+        nlohmann::json jo;
+        jo["type"] = op.type;
+        jo["name"] = op.name;
+        nlohmann::json jp = nlohmann::json::object();
+        for (const auto& [key, val] : op.params) {
+            jp[key] = any_param_to_json(key, val);
+        }
+        jo["params"] = std::move(jp);
+        j["operators"].push_back(std::move(jo));
+    }
+
+    j["connections"] = nlohmann::json::array();
+    for (const auto& conn : cfg.connections) {
+        j["connections"].push_back({
+            {"from", conn.from}, {"to", conn.to}, {"input_index", conn.input_index}});
+    }
+
+    nlohmann::json jl;
+    jl["type"] = cfg.loss.type;
+    nlohmann::json jlp = nlohmann::json::object();
+    for (const auto& [key, val] : cfg.loss.params) {
+        if (auto* p = std::any_cast<std::string>(&val))      jlp[key] = *p;
+        else if (auto* p = std::any_cast<bool>(&val))        jlp[key] = *p;
+        else if (auto* p = std::any_cast<double>(&val))      jlp[key] = *p;
+        else if (auto* p = std::any_cast<int>(&val))         jlp[key] = static_cast<double>(*p);
+        else LOG_WARN("损失函数参数 '{}' 类型不受 ConfigParser 支持，序列化时跳过", key);
+    }
+    jl["params"] = std::move(jlp);
+    j["loss"] = std::move(jl);
+
+    nlohmann::json jd;
+    jd["type"] = cfg.dataset.type;
+    jd["path"] = cfg.dataset.path;
+    jd["images_dir"] = cfg.dataset.images_dir;
+    jd["img_size"] = cfg.dataset.img_size;
+    jd["cache_size"] = cfg.dataset.cache_size;
+    jd["download_images"] = cfg.dataset.download_images;
+    jd["fallback"] = cfg.dataset.fallback;
+    j["dataset"] = std::move(jd);
+
+    // 注：operator_fusion 刻意不落盘——ConfigParser 无此解析分支；推理侧由 run_yolov8
+    // 硬置为 false（与训练导出时 net_config.operator_fusion==false 被关闭融合后的
+    // 算子序列一致），保证推理 build_dag 不再二次融合、算子数与 ONNX 导出对齐。
+
+    return j.dump(2);
+}
+
+// 解析 detect_head 的 num_classes 参数为整数（"auto"/-1/负数视为 auto 占位，返回 -1）
+static int read_detect_num_classes(const OperatorConfig& op) {
+    auto it = op.params.find("num_classes");
+    if (it == op.params.end()) return -1;
+    if (auto* p = std::any_cast<int>(&it->second))     return *p;
+    if (auto* p = std::any_cast<double>(&it->second))  return static_cast<int>(*p);
+    if (auto* p = std::any_cast<std::string>(&it->second)) {
+        if (*p == "auto") return -1;
+        try { return std::stoi(*p); } catch (...) { return -1; }
+    }
+    return -1;
+}
+
+// 把 detect_head 的 num_classes="auto" 替换为数据集实际类别数（resolve 语义与
+// DAGTrainer::build 内部一致：dag_trainer.cpp L115-144）。demo 侧独立实现，不动库。
+static void resolve_detect_num_classes(NetworkConfig& cfg, int actual_nc) {
+    for (auto& op : cfg.operators) {
+        if (op.type != "detect_head") continue;
+        auto it = op.params.find("num_classes");
+        if (it != op.params.end()) {
+            // nc="auto" 或 nc=-1 意为 auto：从数据集推断（与 DAGTrainer::build 同口径）
+            bool is_auto = false;
+            if (auto* i = std::any_cast<int>(&it->second))      is_auto = (*i == -1);
+            else if (auto* s = std::any_cast<std::string>(&it->second)) is_auto = (*s == "auto");
+            else if (auto* d = std::any_cast<double>(&it->second)) is_auto = (*d < 0);
+            if (is_auto) {
+                it->second = actual_nc;
+                LOG_INFO("网络配置 resolve: detect_head num_classes 'auto' → {} (从数据集推断)", actual_nc);
+            }
+        }
+    }
+}
+
 // ==================== 开始训练 ====================
 
 static void start_training(TrainAppConfig& app_cfg) {
@@ -733,6 +839,63 @@ static void start_training(TrainAppConfig& app_cfg) {
     if (!build_result.ok()) {
         LOG_ERROR("构建 DAG 训练器失败: {}", build_result.message());
         return;
+    }
+
+    // 落盘 resolved 的网络结构配置：<model_name>_config.json。
+    // 供推理侧（run_yolov8）读回 build_dag 还原网络结构——ONNX 只含权重不含结构，
+    // 无此文件则推理侧无法知道算子拓扑。resolve 语义与 DAGTrainer::build 内部一致
+    // （detect_head 的 num_classes="auto" → 数据集实际类别数）。
+    {
+        NetworkConfig resolved_cfg = net_config;
+        if (auto* detect_ds = dynamic_cast<const data::DetectDataset*>(dataset.value().get())) {
+            int actual_nc = detect_ds->num_classes();
+            if (actual_nc > 0) {
+                resolve_detect_num_classes(resolved_cfg, actual_nc);
+            } else {
+                LOG_WARN("数据集类别数为 0，detect_head num_classes 保持原值写出");
+            }
+        } else {
+            LOG_WARN("数据集非 DetectDataset，跳过 num_classes resolve，按原始配置写出");
+        }
+
+        const std::string cfg_path = app_cfg.checkpoint_dir + "/" + app_cfg.model_name + "_config.json";
+        {
+            std::ofstream ofs(cfg_path, std::ios::trunc | std::ios::binary);
+            if (ofs.is_open()) {
+                ofs << serialize_network_config(resolved_cfg);
+                LOG_INFO("网络结构配置已写出: {}", cfg_path);
+            } else {
+                LOG_ERROR("网络结构配置写出失败（无法打开）: {}（推理侧 run_yolov8 将无法加载该模型）", cfg_path);
+            }
+        }
+
+        // roundtrip 自证：写出后立即 parse_network 回读，比对算子数/连接数/num_classes，
+        // 保证训练侧写出的 JSON 能被推理侧完整还原（任务验收项）
+        auto rt = ConfigParser::parse_network(cfg_path);
+        if (!rt.ok()) {
+            LOG_ERROR("网络配置 roundtrip 回读失败: {}", rt.message());
+        } else {
+            const NetworkConfig& back = rt.value();
+            bool ops_ok = back.operators.size() == resolved_cfg.operators.size();
+            bool conns_ok = back.connections.size() == resolved_cfg.connections.size();
+            int orig_nc = -1, back_nc = -1;
+            for (const auto& op : resolved_cfg.operators) {
+                if (op.type == "detect_head") { orig_nc = read_detect_num_classes(op); break; }
+            }
+            for (const auto& op : back.operators) {
+                if (op.type == "detect_head") { back_nc = read_detect_num_classes(op); break; }
+            }
+            bool nc_ok = (orig_nc == back_nc);
+            if (ops_ok && conns_ok && nc_ok) {
+                LOG_INFO("网络配置 roundtrip 自证通过: 算子数={} 连接数={} num_classes={}",
+                         back.operators.size(), back.connections.size(), back_nc);
+            } else {
+                LOG_ERROR("网络配置 roundtrip 自证失败: 算子数 {}→{} 连接数 {}→{} num_classes {}→{}",
+                          resolved_cfg.operators.size(), back.operators.size(),
+                          resolved_cfg.connections.size(), back.connections.size(),
+                          orig_nc, back_nc);
+            }
+        }
     }
 
     LOG_INFO("开始训练: {} 轮, 批大小={}, log_every={}", train_cfg.epochs, train_cfg.batch_size, train_cfg.log_every);

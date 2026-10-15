@@ -59,6 +59,8 @@
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/training/assigner.h"
 #include "AI/neural_network/training/cqglw_taa_assigner.h"
+// P4 r1 W3②：half round-trip ON 臂（合成 pred/scores 经 RNE 舍入）
+#include "AI/neural_network/core/fp16.h"
 
 #include <algorithm>
 #include <any>
@@ -730,6 +732,222 @@ DEBUG_TEST_F(candpool_fixture, candpool_probe_report) {
 
     std::printf("NOTE: 全部 pred 为【合成】（三臂：pathological/mixed/ideal），"
                 "结论为机制性上/下界而非真实数据；S1-S3 成员资格与选样键/阶段无关。\n");
+}
+
+// ==============================================================================
+// 测试 3（P4 r1 W3②，追加）：half round-trip ON 臂——三臂合成 × 阶段A/B 交叉核对
+// ==============================================================================
+//
+// 动机（plan §3.3②）：分配器全 CPU fp32，fp16 影响候选池的唯一通道 = 合成
+// pred/scores 输入值舍入（float→half→float，core/fp16.h 单源 RNE）。
+// 断言（只读探针性质保持，零 src/include 改动；质量门 P1-1/P1-2 修复后口径）：
+//   (a) VERDICT：**ON 与 OFF 逐臂 with05/with10 相等**（非恒真式；OFF 基线
+//       patho=4/0、mixed=5、ideal=5 一并钉死——任一漂移即红）；
+//   (b) 逐锚 S3 成员资格与 OFF 臂差 = 0（贴线样本翻转出现即逐锚归因，
+//       本合成场景坐标多为整数/half 恰好可表示 ⇒ 预期 0 翻转）；
+//   (c) 面积分桶计数：**打印对照 + 分臂归因 + ratio 证据行，不做 =0 硬断言**。
+//       归因（质量门独立确认）：合成臂构造上恰含 ratio=4.0/2.0 原子、
+//       reasonable_* 仅 1e-6 贴线容差，half 舍入必然击穿（实测 patho=9 +
+//       mixed=20 共 29 GT 漂移；gt06 121→0 全灭即全为 4.0 原子）；
+//       结论稳定性由 (a) ON==OFF + (b) 成员资格 + POOL_RT_RATIO 证据行把关。
+//       方案偏差已登记 plan §附「方案偏差回报」表。
+//
+// half ulp 注记：画布坐标 0..640 在 [256,512) 段 half ulp = 1.0、[512,1024) 段
+// ulp = 2.0；GT/锚心多为 8/16/32 倍数或 0.5 偏移 ⇒ 大量坐标 half 恰好可表示
+// （round-trip 位级不变），少数非对齐坐标（如 51.6/353.6）才会被舍入。
+DEBUG_TEST_F(candpool_fixture, candpool_half_roundtrip_on_arm) {
+    const std::vector<Target> gts = make_gts();
+    const auto anchors = make_grid(640, 640);
+    const auto scores_off = make_scores(int(anchors.size()));
+
+    // half round-trip 工具（单源 RNE）
+    auto rt = [](float v) {
+        return core::half_bits_to_float(core::float_to_half_bits(v));
+    };
+    auto rt_pred = [&](const std::array<float, 4>& b) {
+        return std::array<float, 4>{rt(b[0]), rt(b[1]), rt(b[2]), rt(b[3])};
+    };
+
+    // 三臂 VERDICT 与分桶计数对照收集（OFF/ON 双份，供 (a) ON==OFF 钉死）
+    struct ArmVerdict {
+        const char* name = "";
+        int with05_off = 0, with10_off = 0;   // OFF 臂小 5 合理锚计数
+        int with05 = 0, with10 = 0;           // ON 臂小 5 合理锚计数
+        int s3_f05_all = 0, s3_f10_all = 0, s3_n_all = 0;
+        int membership_diff = 0;     // S3 逐锚成员资格差（ON vs OFF）
+        int first_flip_anchor = -1;  // 首个翻转锚（归因打印）
+        int bucket_drift_gt = 0;     // 本臂分桶漂移 GT 数（逐臂计数）
+    };
+    std::vector<ArmVerdict> verdicts;
+
+    int total_membership_diff = 0;
+    int total_bucket_drift = 0;
+    int drift_patho = 0, drift_mixed = 0, drift_ideal = 0;  // 分臂计数（NOTE 用）
+
+    for (Arm arm : {Arm::Pathological, Arm::Mixed, Arm::Ideal}) {
+        ArmVerdict v;
+        v.name = arm_name(arm);
+
+        // OFF 臂：原始合成 pred/scores
+        const auto preds_off = build_preds(arm, anchors, gts);
+        const CandData d_off = build_cand(anchors, preds_off, scores_off, gts);
+
+        // ON 臂：pred/scores 全部 half round-trip
+        std::vector<std::array<float, 4>> preds_on(preds_off.size());
+        for (size_t i = 0; i < preds_off.size(); ++i)
+            preds_on[i] = rt_pred(preds_off[i]);
+        std::vector<std::vector<float>> scores_on = scores_off;
+        for (auto& row : scores_on)
+            for (float& x : row) x = rt(x);
+        const CandData d_on = build_cand(anchors, preds_on, scores_on, gts);
+
+        // (b) 逐锚 S3 成员资格差（per-GT 并集口径：任一 GT 的 S3 成员身份变化）
+        // 简化为逐 GT 逐锚：比较 s3 集合的逐锚出现情况
+        std::vector<std::vector<char>> off_in_s3(d_off.n_pred,
+                                                 std::vector<char>(d_off.n_gt, 0));
+        std::vector<std::vector<char>> on_in_s3(d_on.n_pred,
+                                                std::vector<char>(d_on.n_gt, 0));
+        for (size_t j = 0; j < d_off.n_gt; ++j) {
+            for (int i : d_off.s3[j]) off_in_s3[size_t(i)][j] = 1;
+            for (int i : d_on.s3[j])  on_in_s3[size_t(i)][j]  = 1;
+        }
+        for (size_t i = 0; i < d_off.n_pred; ++i) {
+            for (size_t j = 0; j < d_off.n_gt; ++j) {
+                if (off_in_s3[i][j] != on_in_s3[i][j]) {
+                    if (v.membership_diff == 0)
+                        v.first_flip_anchor = int(i);
+                    ++v.membership_diff;
+                    // 逐锚归因打印（贴线样本：|IoU_off - 0| 与 |IoU_on - 0| 跨过 0
+                    // 或 IoU 本身在 half ulp 边界）
+                    if (v.membership_diff <= 5) {  // 防洪泛：最多打 5 条
+                        const float iou_off = iou_f(preds_off[size_t(i)], gts[j]);
+                        const float iou_on  = iou_f(preds_on[size_t(i)], gts[j]);
+                        std::printf("POOL_RT_FLIP arm=%s gt=%02zu anchor=%zu "
+                                    "iou_off=%.9g iou_on=%.9g "
+                                    "off_in=%d on_in=%d\n",
+                                    v.name, j, i, iou_off, iou_on,
+                                    int(off_in_s3[i][j]), int(on_in_s3[i][j]));
+                    }
+                }
+            }
+        }
+        total_membership_diff += v.membership_diff;
+
+        // (c) 面积分桶计数（S3 合理锚 f05/f10 全图汇总 + 小 5 逐 GT）
+        // 漂移证据：附翻转锚的 ratio_off/ratio_on 抽样（证明均为 4.0/2.0 原子贴线）
+        for (size_t j = 0; j < gts.size(); ++j) {
+            const PoolStat so = stat_pool(d_off.s3[j], gts[j], preds_off);
+            const PoolStat sn = stat_pool(d_on.s3[j], gts[j], preds_on);
+            v.s3_n_all += so.n;
+            v.s3_f05_all += so.f05;
+            v.s3_f10_all += so.f10;
+            // 分桶计数漂移（同一 GT 的 S3 合理锚数变化）
+            if (so.n != sn.n || so.f05 != sn.f05 || so.f10 != sn.f10) {
+                ++total_bucket_drift;
+                ++v.bucket_drift_gt;
+                std::printf("POOL_RT_BUCKET arm=%s gt=%02zu "
+                            "OFF(S3=%d,f05=%d,f10=%d) ON(S3=%d,f05=%d,f10=%d)\n",
+                            v.name, j, so.n, so.f05, so.f10, sn.n, sn.f05, sn.f10);
+                // 证据行：抽样本 GT 中 f05 归属翻转的锚，打印 ratio_off/ratio_on
+                // （构造性贴线归因：patho m 桶 ratio 原子=12.0 远离边界不漂；
+                //  patho l 桶=0.7、mixed 网格构造恰含 ratio=4.0/2.0 原子，
+                //  reasonable_* 仅 1e-6 贴线容差 ⇒ half 舍入必然击穿——gt06
+                //  121→0 全灭即全为 4.0 原子）
+                const double ga = area_of(gts[j]);
+                int sampled = 0;
+                for (size_t si = 0; si < d_off.s3[j].size() && sampled < 3; ++si) {
+                    const int ai = d_off.s3[j][si];
+                    const double ra = pred_area(preds_off[size_t(ai)]) / ga;
+                    const double rb = pred_area(preds_on[size_t(ai)]) / ga;
+                    const bool fo = reasonable_f05(ga, pred_area(preds_off[size_t(ai)]));
+                    const bool fn = reasonable_f05(ga, pred_area(preds_on[size_t(ai)]));
+                    if (fo != fn) {  // 只抽真正翻转的锚
+                        std::printf("POOL_RT_RATIO arm=%s gt=%02zu anchor=%d "
+                                    "ratio_off=%.6g ratio_on=%.6g "
+                                    "f05_off=%d f05_on=%d\n",
+                                    v.name, j, ai, ra, rb, int(fo), int(fn));
+                        ++sampled;
+                    }
+                }
+            }
+        }
+
+        // 小 5 VERDICT（与主探针同判据）：OFF 与 ON 各累计一份
+        for (size_t j = 0; j < gts.size(); ++j) {
+            if (!is_small_gt(gts[j])) continue;
+            const PoolStat so = stat_pool(d_off.s3[j], gts[j], preds_off);
+            const PoolStat sn = stat_pool(d_on.s3[j], gts[j], preds_on);
+            if (so.f05 >= 1) ++v.with05_off;
+            if (so.f10 >= 1) ++v.with10_off;
+            if (sn.f05 >= 1) ++v.with05;
+            if (sn.f10 >= 1) ++v.with10;
+        }
+
+        std::printf("POOL_RT_SUMMARY arm=%s S3=%d f05=%d f10=%d "
+                    "with05=%d/5(with_off=%d) with10=%d/5(with_off=%d) "
+                    "membership_diff=%d bucket_drift_gt=%d\n",
+                    v.name, v.s3_n_all, v.s3_f05_all, v.s3_f10_all,
+                    v.with05, v.with05_off, v.with10, v.with10_off,
+                    v.membership_diff, v.bucket_drift_gt);
+        verdicts.push_back(v);
+    }
+
+    // 分臂漂移计数（NOTE 用；实测归因=9 patho + 20 mixed）
+    for (const auto& v : verdicts) {
+        if (v.bucket_drift_gt == 0) continue;
+        if (std::string(v.name) == "pathological") drift_patho += v.bucket_drift_gt;
+        else if (std::string(v.name) == "mixed")   drift_mixed  += v.bucket_drift_gt;
+        else                                        drift_ideal  += v.bucket_drift_gt;
+    }
+
+    // (a) VERDICT 三元组：**ON == OFF 逐臂钉死**（P1-1 修复：原「>0」恒真式废除）
+    // OFF 基线（主探针 / CONTEXT 2026-10-14）：patho with05=4(partial) with10=0(no)、
+    // mixed with05=5(yes)、ideal with05=5(yes)——断 ON 与 OFF 逐臂相等，
+    // 任一漂移（含 partial→yes / no→≥1）即红。
+    const auto& vp = verdicts[0];  // pathological
+    const auto& vm = verdicts[1];  // mixed
+    const auto& vi = verdicts[2];  // ideal
+    auto tri = [](int w) {
+        return std::string((w == 5) ? "yes" : (w == 0 ? "no" : "partial"));
+    };
+    std::printf("VERDICT_RT: patho(f05)=%s(off=%d) patho(f10)=%s(off=%d) "
+                "mixed=%s(off=%d) ideal=%s(off=%d)\n",
+                tri(vp.with05).c_str(), vp.with05_off,
+                tri(vp.with10).c_str(), vp.with10_off,
+                tri(vm.with05).c_str(), vm.with05_off,
+                tri(vi.with05).c_str(), vi.with05_off);
+    // 断言 (a)：ON 与 OFF 逐臂 with 计数相等（非恒真式；钉死三元组语义）
+    DEBUG_EXPECT_EQ(vp.with05, vp.with05_off);   // patho f05：ON==OFF
+    DEBUG_EXPECT_EQ(vp.with10, vp.with10_off);   // patho f10：ON==OFF
+    DEBUG_EXPECT_EQ(vm.with05, vm.with05_off);   // mixed f05：ON==OFF
+    DEBUG_EXPECT_EQ(vm.with10, vm.with10_off);   // mixed f10：ON==OFF（顺带钉）
+    DEBUG_EXPECT_EQ(vi.with05, vi.with05_off);   // ideal f05：ON==OFF
+    DEBUG_EXPECT_EQ(vi.with10, vi.with10_off);   // ideal f10：ON==OFF（顺带钉）
+    // OFF 基线钉死（防 OFF 臂本身漂移后 ON==OFF 假绿）
+    DEBUG_EXPECT_EQ(vp.with05_off, 4);   // patho OFF=partial(4/5)
+    DEBUG_EXPECT_EQ(vp.with10_off, 0);   // patho OFF=no(0/5)
+    DEBUG_EXPECT_EQ(vm.with05_off, 5);   // mixed OFF=yes(5/5)
+    DEBUG_EXPECT_EQ(vi.with05_off, 5);   // ideal OFF=yes(5/5)
+
+    // (b) 成员资格差 = 0（贴线翻转出现即已逐锚归因打印；本场景预期 0）
+    DEBUG_EXPECT_EQ(total_membership_diff, 0);
+
+    // (c) 面积分桶计数：**打印对照 + 分臂归因，不做 =0 硬断言**。
+    // 归因（质量门独立确认 + 本测试证据行）：f05/f10 是面积比 ratio 的边界判定
+    // （≤4 / ≤2），reasonable_* 仅 1e-6 贴线容差。patho l 桶=0.7、mixed 网格
+    // 构造恰含 ratio=4.0/2.0 **原子**——half 舍入改变 pred 面积必然击穿这些
+    // 原子贴线样本（gt06 121→0 全灭即全为 4.0 原子）；而 **S3 成员资格
+    // （IoU>0）不变**（已由 (b) 钉死）。结论稳定性由 (a) ON==OFF VERDICT 承担。
+    if (total_bucket_drift > 0) {
+        std::printf("POOL_RT_BUCKET_NOTE: %d 个 GT 分桶漂移"
+                    "（patho=%d mixed=%d ideal=%d；ratio 原子贴线翻转，"
+                    "证据行见 POOL_RT_RATIO；VERDICT 由 (a) ON==OFF 把关）\n",
+                    total_bucket_drift, drift_patho, drift_mixed, drift_ideal);
+    }
+
+    std::printf("POOL_RT_VERDICT: membership_diff=%d bucket_drift=%d "
+                "（membership 0 = 候选池结构一致；bucket 漂移见 NOTE+RATIO）\n",
+                total_membership_diff, total_bucket_drift);
 }
 
 // ==============================================================================

@@ -73,7 +73,10 @@ public:
         if (in.has_gpu()) {
             gpu_in = in.gpu.share_buffer();          // 前层 GPU 输出，零传输
         } else if (in.has_cpu()) {
-            if (!ctx.allocate_gpu_tensor(gpu_in, in.cpu.size(), in.layout)) {
+            // P2：from_cpu 自传是链路入口之一 ⇒ 存储随精度状态（OFF 恒 fp32 逐位不变；
+            // ON 为 packed fp16，upload 内部转换，方案 §3.3 转换收口①）
+            if (!ctx.allocate_gpu_tensor(gpu_in, in.cpu.size(), in.layout,
+                                         ctx.active_dtype())) {
                 return mylib::result<GpuTensor>::failure(
                     mylib::error_code::internal_error, ctx.last_error());
             }
@@ -143,6 +146,17 @@ public:
     // 供 CPU 回退时从本层 GPU 输入读回 CPU 镜像（调用方掌握 shape 语义）
     const GpuTensor& gpu_input_cache() const { return gpu_input_cache_; }
     const GpuTensor& gpu_output_cache() const { return gpu_output_cache_; }
+
+    // ── P2 反向链存储精度锚（fp16/fp32 混合精度，方案 §10 P2；public：DAGTrainer
+    //    反向入口的 dy 预传与本算子 backward_gpu_tensor 必须取同一锚）──
+    // 反向的 dy/dx/权重缓存必须同一存储精度（着色器变体按单轴选择）。
+    // 锚 = 前向 GPU 输入缓存的 dtype（驻留时，保证与前向链一致）；
+    // 无驻留（前向走了 CPU / 尚无缓存）时取当前精度状态 active_dtype()。
+    // OFF 轨（autocast=0）两分支均返回 fp32 ⇒ 全部消费点与改前逐位一致（C1）。
+    GpuDType backward_anchor_dtype() const {
+        if (gpu_input_cache_.has_gpu_buffer()) return gpu_input_cache_.dtype();
+        return compute::compute_context::instance().active_dtype();
+    }
 
     // ── CPU 反向缓存按需取回（lazy 方案，最少传输）──
     // DAG 训练器在「GPU backward 失败 → 回退 CPU backward」前调用：

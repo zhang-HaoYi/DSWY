@@ -19,6 +19,8 @@
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/channel_slice_shader.h"
+// P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 
 #include <algorithm>
 
@@ -132,7 +134,9 @@ mylib::result<gpu::ComputeOutput> ChannelSliceOperator::forward_device(
     if (in.has_gpu()) {
         gpu_in = in.gpu.share_buffer();
     } else {
-        if (!ctx.allocate_gpu_tensor(gpu_in, in.cpu.size(), in.layout)) {
+        // P2：from_cpu 自传是链路入口 ⇒ 存储随精度状态（OFF 恒 fp32 零变化）
+        if (!ctx.allocate_gpu_tensor(gpu_in, in.cpu.size(), in.layout,
+                                     ctx.active_dtype())) {
             return mylib::result<gpu::ComputeOutput>::failure(
                 mylib::error_code::internal_error, ctx.last_error());
         }
@@ -185,7 +189,8 @@ mylib::result<gpu::ComputeOutput> ChannelSliceOperator::forward_device(
     }
 
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, total, in.layout)) {
+    // P2：输出存储随输入 dtype（混合链自洽）
+    if (!ctx.allocate_gpu_tensor(out, total, in.layout, gpu_in.dtype())) {
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -193,12 +198,19 @@ mylib::result<gpu::ComputeOutput> ChannelSliceOperator::forward_device(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_channel_slice_hlsl
-        : gpu::shaders::k_channel_slice_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_channel_slice_glsl,
+            gpu::shaders::k_channel_slice_fp16_glsl,
+            gpu::shaders::k_channel_slice_hlsl,
+            gpu::shaders::k_channel_slice_fp16_hlsl,
+            "channel_slice",
+            ctx.backend() == rhi::backend_type::directx12, gpu_in.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "channel_slice";
     cfg.push_constants = {
         static_cast<uint32_t>(B), static_cast<uint32_t>(C_src),
         static_cast<uint32_t>(C_dst), static_cast<uint32_t>(HW),
@@ -265,14 +277,28 @@ mylib::result<void> ChannelSliceOperator::copy_into_gpu(
     }
     const size_t total = batch * count * hw;  // 只扫要写的区域
 
+    // P2 存储一致性守卫：src/dst dtype 必须一致（同一次拷贝同一布局）
+    if (src.dtype() != dst.dtype()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "ChannelSlice::copy_into_gpu: src/dst 存储精度不一致");
+    }
+
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_channel_slice_into_hlsl
-        : gpu::shaders::k_channel_slice_into_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_channel_slice_into_glsl,
+            gpu::shaders::k_channel_slice_into_fp16_glsl,
+            gpu::shaders::k_channel_slice_into_hlsl,
+            gpu::shaders::k_channel_slice_into_fp16_hlsl,
+            "channel_slice_into",
+            ctx.backend() == rhi::backend_type::directx12, src.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "channel_slice_into";
     cfg.push_constants = {
         static_cast<uint32_t>(batch), static_cast<uint32_t>(C_src),
         static_cast<uint32_t>(C_dst), static_cast<uint32_t>(hw),

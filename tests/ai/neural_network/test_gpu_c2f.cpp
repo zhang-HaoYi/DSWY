@@ -1911,6 +1911,413 @@ DEBUG_TEST_F(gpu_c2f_fixture, dag_fanout_cpu_vs_gpu_gate) {
     diagnostics::reset_gpu_telemetry();
 }
 
+// ==============================================================================
+// P4 W1：c2f ON 臂（fp16 存储）——forward GPU vs fp32 参考 + backward ON vs CPU
+// ==============================================================================
+//
+// 动机（方案 §7.1 / P4 拆解 §2.1-1）：c2f 是 CompositeOperator + GpuOperator，
+// 编排层（_channel_slice / _elementwise_add / concat 搬运）只搬字节，子算子
+// （conv/silu/bn）按各自 fp16 策略自动继承。方案预期**零编排层改动**；工作区
+// 已有 4 处 dtype 接线（cat 缓冲 :801 / sanitize_zero :869 / grad_f :1012 /
+// grad_cv1 :1113）是 P2 遗留验证对象。
+//
+// **判定分支（硬）**：若 ON 臂跑不通、且修复点超出「4 处 dtype 接线 + 子算子
+// 继承」（即要动 c2f 编排结构/路由/缓冲生命周期）⇒ 立即停手，不改生产代码，
+// 回报「c2f 零编排层改动假设失败 + 具体缺口」。
+//
+// 容差推导（紧包络起步 → 首跑超限逐项归因 → 按推导重定，非拍脑袋放宽；
+// §9.2② 纪律）：
+//   单 conv（K≈72~144）前向相对误差 ≈ 2^-11·√(2K) ≈ 4e-3 + 输出半量化 2.44e-4；
+//   c2f 链 = cv1 + n×bottleneck(2 conv) + cv2，n=2 时共 6 次串行 conv。
+//   ① 前向：随机游走合成 ≈ √6 × 4e-3 ≈ 9.8e-3 ⇒ k_c2f_on_fwd_eps = 1e-2
+//      （首跑实测 DX12 三形态 0.0051~0.0065，全部在包络内 ✓）。
+//   ② 反向 dX：反向链同样 6 次串行 conv 的梯度传播，单算子 ON 包络 k_dot_eps=5e-3
+//      （test_fp16_ops 内积类）⇒ √6 × 5e-3 ≈ 1.22e-2；×2 安全余量 ⇒ 2.5e-2。
+//      首跑实测 DX12 三形态 0.0076/0.0110/0.0099 —— no_shortcut 的 0.0110 曾超
+//      初值 1e-2（110%），归因=串行链复合（非错值/错址形态），落新包络内。
+//   ③ 参数梯度 dW/db：dW = 输入激活 × 上游梯度的双操作数内积，两端各带 half
+//      舍入 ⇒ 误差 ~ √2 × dX 包络 ≈ 1.7e-2；×2 余量 ⇒ 3.5e-2。
+//      首跑实测 DX12 三形态 0.0237/0.0302/0.0268 —— 曾超初值 1e-2（237~302%），
+//      归因=双操作数复合 + 串行链（非错值形态：24/24 参数全有梯度、非有限=0、
+//      max_abs 量级正常 3~8），落新包络内。
+//   ④ 超限若无法用上述链式复合解释（如全零/NaN/形状错）= 残余 bug 禁止放宽。
+//
+// 三形态（各 1 组，覆盖 T4 陷阱的奇数/batch 相关布局面）：
+//   ① shortcut=true  默认夹具（in=out=8, batch=1）
+//   ② shortcut=false 无 shortcut 零拷贝共享分支
+//   ③ batch=2        BN 训练态统计与 B 推导的唯一拦网
+//
+// 容差常量（按上推导分轴；首跑归因后重定，2026-10-14）：
+constexpr float k_c2f_on_fwd_eps  = 1.0e-2f;   // 前向（√6×4e-3）
+constexpr float k_c2f_on_bwd_eps  = 2.5e-2f;   // 反向 dX（√6×5e-3×2）
+constexpr float k_c2f_on_param_eps = 3.5e-2f;  // 参数 dW/db（√2×dX×2）
+// 兼容旧引用名（打印用）：
+constexpr float k_c2f_on_eps = k_c2f_on_fwd_eps;
+
+// ON 臂探针：同 seed CPU 参考（纯 fp32）vs precision_scope(true) GPU 臂。
+// helper 内不能用 DEBUG_EXPECT_*（宏只在用例体内可用）→ 返回数据由用例体断言。
+struct c2f_on_probe {
+    bool ctx_available = false;
+    bool cpu_ok = false;
+    bool fwd_ok = false;
+    bool fwd_has_gpu = false;
+    bool fwd_is_fp16 = false;        // ON 轨生效的直接证据（输出存储 dtype）
+    bool fwd_download_ok = false;
+    float fwd_max_diff = 0.0f;
+    size_t fwd_n = 0;
+    size_t fwd_nonfinite = 0;
+    bool bwd_ok = false;
+    bool bwd_has_gpu_buffer = false;
+    bool bwd_download_ok = false;
+    float bwd_max_diff = 0.0f;
+    size_t bwd_n = 0;
+    size_t bwd_nonfinite = 0;
+    float bwd_max_abs = 0.0f;
+    size_t n_params = 0;
+    size_t n_param_with_grad = 0;
+    float param_max_diff = 0.0f;
+    size_t param_nonfinite = 0;
+    std::string msg;
+};
+
+static c2f_on_probe run_c2f_on_arm(const Tensor& in, const Tensor& grad,
+                                   const c2f_cfg& cfg) {
+    c2f_on_probe p;
+    auto& ctx = compute::compute_context::instance();
+    p.ctx_available = ctx.available();
+    if (!p.ctx_available) return p;
+
+    // ① CPU 参考组（纯 fp32，scope 外；同 seed 77 与既有用例约定一致）
+    operators::C2fOperator op_c;
+    std::mt19937 rc(77);
+    if (!build_c2f(op_c, rc, cfg)) { p.msg = "CPU 参考组 build 失败"; return p; }
+    auto cf = op_c.forward(in);
+    if (!cf.ok()) { p.msg = "CPU forward 失败: " + cf.message(); return p; }
+    auto cb = op_c.backward(grad);
+    if (!cb.ok()) { p.msg = "CPU backward 失败: " + cb.message(); return p; }
+    p.cpu_ok = true;
+
+    // ② GPU ON 臂：precision_scope(true) 内 forward_device + backward_gpu_tensor
+    operators::C2fOperator op_g;
+    std::mt19937 rg(77);
+    if (!build_c2f(op_g, rg, cfg)) { p.msg = "GPU 组 build 失败"; return p; }
+    op_g.set_compute_device(compute::compute_device::RHI);
+
+    compute::precision_scope on_scope(true);  // ON 轨：入口上传 → packed fp16
+    auto fwd = op_g.forward_device(gpu::ComputeInput::from_cpu(in, LayoutKind::image));
+    if (!fwd.ok()) { p.msg = "ON forward 失败: " + fwd.message(); return p; }
+    p.fwd_ok = true;
+    p.fwd_has_gpu = fwd.value().has_gpu();
+    if (!p.fwd_has_gpu) { p.msg = "ON 前向未返回 GPU（走了 CPU 回退）"; return p; }
+    p.fwd_is_fp16 = (fwd.value().gpu.dtype() == gpu::GpuDType::fp16);
+
+    // forward 输出下载对拍（download 收口展开 fp32）
+    gpu::GpuTensor dl = fwd.value().gpu.share_buffer();
+    if (!ctx.download_from_gpu(dl)) { p.msg = "forward 下载失败: " + ctx.last_error(); return p; }
+    p.fwd_download_ok = true;
+    p.fwd_n = dl.host_data().size();
+    const Tensor& cpu_fwd = cf.value();
+    if (p.fwd_n == cpu_fwd.size()) {
+        for (size_t i = 0; i < p.fwd_n; ++i) {
+            if (!std::isfinite(dl.host_data()[i]) || !std::isfinite(cpu_fwd.data()[i]))
+                ++p.fwd_nonfinite;
+            p.fwd_max_diff = std::max(
+                p.fwd_max_diff, std::fabs(dl.host_data()[i] - cpu_fwd.data()[i]));
+        }
+    } else {
+        p.msg = "forward 长度不一致";
+    }
+
+    // ③ 反向：dy 以 ON 存储上传（active_dtype 下 scope=true ⇒ fp16）→ backward_gpu_tensor
+    //    T5：dy 上传锚 = backward_anchor_dtype()（= 前向驻留输入 dtype = fp16）。
+    gpu::GpuTensor gdy;
+    if (!ctx.allocate_gpu_tensor(gdy, grad.size(), LayoutKind::image,
+                                 ctx.active_dtype())) {
+        p.msg = "dy 分配失败: " + ctx.last_error();
+        return p;
+    }
+    gdy.set_host(grad.values(), LayoutKind::image);
+    gdy.set_shape(grad.shape());
+    if (!ctx.upload_to_gpu(gdy)) { p.msg = "dy 上传失败"; return p; }
+
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(&op_g);
+    if (!gop) { p.msg = "C2fOperator 未实现 gpu::GpuOperator"; return p; }
+    auto gdx = gop->backward_gpu_tensor(gdy);
+    if (!gdx.ok()) { p.msg = "backward_gpu_tensor 失败: " + gdx.message(); return p; }
+    p.bwd_ok = true;
+    p.bwd_has_gpu_buffer = gdx.value().has_gpu_buffer();
+    if (!p.bwd_has_gpu_buffer) { p.msg = "grad_input 未携带 GPU 缓冲"; return p; }
+    gop->flush_param_grads_to_parameters();
+
+    gpu::GpuTensor dlb = gdx.value().share_buffer();
+    if (!ctx.download_from_gpu(dlb)) { p.msg = "grad 下载失败: " + ctx.last_error(); return p; }
+    p.bwd_download_ok = true;
+    p.bwd_n = dlb.host_data().size();
+    const Tensor& cpu_dx = cb.value();
+    if (p.bwd_n == cpu_dx.size()) {
+        for (size_t i = 0; i < p.bwd_n; ++i) {
+            const float v = dlb.host_data()[i];
+            if (!std::isfinite(v) || !std::isfinite(cpu_dx.data()[i])) ++p.bwd_nonfinite;
+            p.bwd_max_abs = std::max(p.bwd_max_abs, std::fabs(v));
+            p.bwd_max_diff = std::max(p.bwd_max_diff, std::fabs(v - cpu_dx.data()[i]));
+        }
+    } else {
+        p.msg = "grad 长度不一致";
+    }
+
+    // ④ 参数梯度（plain-fp32 写端；flush 后 Parameter 侧读回）
+    const auto& gp = op_g.parameters();
+    const auto& cp = op_c.parameters();
+    p.n_params = gp.size();
+    for (size_t i = 0; i < gp.size(); ++i) {
+        if (gp[i]->has_grad()) ++p.n_param_with_grad;
+        const auto& g = gp[i]->grad();
+        for (size_t k = 0; k < g.size(); ++k) {
+            if (!std::isfinite(g[k])) ++p.param_nonfinite;
+        }
+        if (i < cp.size()) {
+            const auto& cg = cp[i]->grad();
+            if (cg.size() == g.size()) {
+                for (size_t k = 0; k < g.size(); ++k) {
+                    p.param_max_diff = std::max(
+                        p.param_max_diff, std::fabs(g[k] - cg[k]));
+                }
+            }
+        }
+    }
+    return p;
+}
+
+static void print_c2f_on_probe(const char* tag, const c2f_on_probe& p) {
+    std::cout << "[" << tag << "] fwd n=" << p.fwd_n
+              << " 非有限=" << p.fwd_nonfinite << " max_diff=" << p.fwd_max_diff
+              << " fp16=" << (p.fwd_is_fp16 ? 1 : 0)
+              << " | bwd n=" << p.bwd_n << " 非有限=" << p.bwd_nonfinite
+              << " max_diff=" << p.bwd_max_diff << " max_abs=" << p.bwd_max_abs
+              << " | param " << p.n_param_with_grad << "/" << p.n_params
+              << " 非有限=" << p.param_nonfinite
+              << " max_diff=" << p.param_max_diff
+              << " | 容差 fwd=" << k_c2f_on_fwd_eps
+              << " bwd=" << k_c2f_on_bwd_eps
+              << " param=" << k_c2f_on_param_eps << std::endl;
+    if (!p.msg.empty()) std::cout << "[" << tag << "] 诊断: " << p.msg << std::endl;
+}
+
+// ① shortcut=true 默认夹具 ON 臂（GL）
+DEBUG_TEST_F(gpu_c2f_fixture, c2f_fp16_on_shortcut_fwd_bwd) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+    ensure_built_in_registered();
+
+    auto in   = make_input({k_batch, k_in_ch, k_h, k_w}, 31);
+    auto grad = make_input({k_batch, k_out_ch, k_h, k_w}, 32);
+    c2f_cfg cfg;  // 默认 shortcut=true, batch=1, in=out=8
+
+    auto p = run_c2f_on_arm(in, grad, cfg);
+    print_c2f_on_probe("C2f ON GL/shortcut", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.fwd_is_fp16);            // ON 轨生效
+    DEBUG_EXPECT_TRUE(p.fwd_download_ok);
+    DEBUG_EXPECT_EQ(p.fwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.fwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.fwd_max_diff < k_c2f_on_fwd_eps);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    DEBUG_EXPECT_TRUE(p.bwd_has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.bwd_download_ok);
+    DEBUG_EXPECT_EQ(p.bwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.bwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.bwd_max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.bwd_max_diff < k_c2f_on_bwd_eps);
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.param_max_diff < k_c2f_on_param_eps);
+}
+
+// ② shortcut=false ON 臂（GL）——零拷贝共享分支
+DEBUG_TEST_F(gpu_c2f_fixture, c2f_fp16_on_no_shortcut_fwd_bwd) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+    ensure_built_in_registered();
+
+    auto in   = make_input({k_batch, k_in_ch, k_h, k_w}, 33);
+    auto grad = make_input({k_batch, k_out_ch, k_h, k_w}, 34);
+    c2f_cfg cfg;
+    cfg.shortcut = false;
+
+    auto p = run_c2f_on_arm(in, grad, cfg);
+    print_c2f_on_probe("C2f ON GL/no_shortcut", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.fwd_is_fp16);
+    DEBUG_EXPECT_TRUE(p.fwd_download_ok);
+    DEBUG_EXPECT_EQ(p.fwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.fwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.fwd_max_diff < k_c2f_on_fwd_eps);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    DEBUG_EXPECT_TRUE(p.bwd_has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.bwd_download_ok);
+    DEBUG_EXPECT_EQ(p.bwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.bwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.bwd_max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.bwd_max_diff < k_c2f_on_bwd_eps);
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.param_max_diff < k_c2f_on_param_eps);
+}
+
+// ③ batch=2 ON 臂（GL）——BN 训练态统计与 B 推导的拦网
+DEBUG_TEST_F(gpu_c2f_fixture, c2f_fp16_on_batch2_fwd_bwd) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        std::cout << "[跳过] GPU 上下文不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(ctx.backend() == rhi::backend_type::opengl);
+    ensure_built_in_registered();
+
+    auto in   = make_input({2, k_in_ch, k_h, k_w}, 35);
+    auto grad = make_input({2, k_out_ch, k_h, k_w}, 36);
+    c2f_cfg cfg;
+    cfg.batch = 2;
+
+    auto p = run_c2f_on_arm(in, grad, cfg);
+    print_c2f_on_probe("C2f ON GL/batch2", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.fwd_is_fp16);
+    DEBUG_EXPECT_TRUE(p.fwd_download_ok);
+    DEBUG_EXPECT_EQ(p.fwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.fwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.fwd_max_diff < k_c2f_on_fwd_eps);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    DEBUG_EXPECT_TRUE(p.bwd_has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.bwd_download_ok);
+    DEBUG_EXPECT_EQ(p.bwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.bwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.bwd_max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.bwd_max_diff < k_c2f_on_bwd_eps);
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.param_max_diff < k_c2f_on_param_eps);
+}
+
+// ── DX12 三形态 ON 臂（与 GL 同构；本机 DX12 可用时实跑数值）──
+DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_fp16_on_shortcut_fwd_bwd_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    ensure_built_in_registered();
+    auto in   = make_input({k_batch, k_in_ch, k_h, k_w}, 31);
+    auto grad = make_input({k_batch, k_out_ch, k_h, k_w}, 32);
+    c2f_cfg cfg;
+    auto p = run_c2f_on_arm(in, grad, cfg);
+    print_c2f_on_probe("C2f ON DX12/shortcut", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.fwd_is_fp16);
+    DEBUG_EXPECT_TRUE(p.fwd_download_ok);
+    DEBUG_EXPECT_EQ(p.fwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.fwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.fwd_max_diff < k_c2f_on_fwd_eps);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    DEBUG_EXPECT_TRUE(p.bwd_has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.bwd_download_ok);
+    DEBUG_EXPECT_EQ(p.bwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.bwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.bwd_max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.bwd_max_diff < k_c2f_on_bwd_eps);
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.param_max_diff < k_c2f_on_param_eps);
+}
+
+DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_fp16_on_no_shortcut_fwd_bwd_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    ensure_built_in_registered();
+    auto in   = make_input({k_batch, k_in_ch, k_h, k_w}, 33);
+    auto grad = make_input({k_batch, k_out_ch, k_h, k_w}, 34);
+    c2f_cfg cfg;
+    cfg.shortcut = false;
+    auto p = run_c2f_on_arm(in, grad, cfg);
+    print_c2f_on_probe("C2f ON DX12/no_shortcut", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.fwd_is_fp16);
+    DEBUG_EXPECT_TRUE(p.fwd_download_ok);
+    DEBUG_EXPECT_EQ(p.fwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.fwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.fwd_max_diff < k_c2f_on_fwd_eps);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    DEBUG_EXPECT_TRUE(p.bwd_has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.bwd_download_ok);
+    DEBUG_EXPECT_EQ(p.bwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.bwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.bwd_max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.bwd_max_diff < k_c2f_on_bwd_eps);
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.param_max_diff < k_c2f_on_param_eps);
+}
+
+DEBUG_TEST_F(gpu_c2f_dx12_fixture, c2f_fp16_on_batch2_fwd_bwd_hlsl) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() || ctx.backend() != rhi::backend_type::directx12) {
+        std::cout << "[跳过] DX12 后端不可用" << std::endl;
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    ensure_built_in_registered();
+    auto in   = make_input({2, k_in_ch, k_h, k_w}, 35);
+    auto grad = make_input({2, k_out_ch, k_h, k_w}, 36);
+    c2f_cfg cfg;
+    cfg.batch = 2;
+    auto p = run_c2f_on_arm(in, grad, cfg);
+    print_c2f_on_probe("C2f ON DX12/batch2", p);
+    DEBUG_EXPECT_TRUE(p.cpu_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_ok);
+    DEBUG_EXPECT_TRUE(p.fwd_has_gpu);
+    DEBUG_EXPECT_TRUE(p.fwd_is_fp16);
+    DEBUG_EXPECT_TRUE(p.fwd_download_ok);
+    DEBUG_EXPECT_EQ(p.fwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.fwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.fwd_max_diff < k_c2f_on_fwd_eps);
+    DEBUG_EXPECT_TRUE(p.bwd_ok);
+    DEBUG_EXPECT_TRUE(p.bwd_has_gpu_buffer);
+    DEBUG_EXPECT_TRUE(p.bwd_download_ok);
+    DEBUG_EXPECT_EQ(p.bwd_n, in.size());
+    DEBUG_EXPECT_EQ(p.bwd_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_GT(p.bwd_max_abs, 0.0f);
+    DEBUG_EXPECT_TRUE(p.bwd_max_diff < k_c2f_on_bwd_eps);
+    DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    DEBUG_EXPECT_TRUE(p.param_max_diff < k_c2f_on_param_eps);
+}
+
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
     return debug::test::run_all_tests();

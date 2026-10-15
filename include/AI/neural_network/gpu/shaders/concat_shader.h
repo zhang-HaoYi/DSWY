@@ -200,4 +200,163 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P2 路线 A · fp16 packed 变体（约定同 conv2d_gemm_shader.h P2 块）。
+// 纯搬运：读端 unpack→float、写端原子 pack；**布局逻辑 [p][c][s] 与 fp32 版
+// 逐 token 相同**——1.14.27 前缀布局静默错值史 ⇒ ON 轨必须复跑
+// test_gpu_concat_layout 14 用例（方案 §10 P2 ⑤）。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_concat_forward_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer In0  { uint d[]; } in0;
+layout(std430, binding = 1) buffer In1  { uint d[]; } in1;
+layout(std430, binding = 2) buffer In2  { uint d[]; } in2;
+layout(std430, binding = 3) buffer In3  { uint d[]; } in3;
+layout(std430, binding = 4) buffer In4  { uint d[]; } in4;
+layout(std430, binding = 5) buffer In5  { uint d[]; } in5;
+layout(std430, binding = 6) buffer In6  { uint d[]; } in6;
+layout(std430, binding = 7) buffer In7  { uint d[]; } in7;
+layout(std430, binding = 8) buffer Out  { uint d[]; } out_buf;
+
+uniform int push_constant_1_0;   // total_elems
+uniform int push_constant_1_1;   // num_inputs
+uniform int push_constant_1_2;   // total_dim（= Σ dim_sizes）
+uniform int push_constant_1_3;   // suffix
+uniform int push_constant_1_4;   // dim_sizes[0]
+uniform int push_constant_1_5;   // dim_sizes[1]
+uniform int push_constant_1_6;   // dim_sizes[2]
+uniform int push_constant_1_7;   // dim_sizes[3]
+uniform int push_constant_1_8;   // dim_sizes[4]
+uniform int push_constant_1_9;   // dim_sizes[5]
+uniform int push_constant_1_10;  // dim_sizes[6]
+uniform int push_constant_1_11;  // dim_sizes[7]
+
+float load0(uint i) { uint w = in0.d[i >> 1]; return unpackHalf2x16((i & 1u) == 0u ? w : (w >> 16)).x; }
+float load1(uint i) { uint w = in1.d[i >> 1]; return unpackHalf2x16((i & 1u) == 0u ? w : (w >> 16)).x; }
+float load2(uint i) { uint w = in2.d[i >> 1]; return unpackHalf2x16((i & 1u) == 0u ? w : (w >> 16)).x; }
+float load3(uint i) { uint w = in3.d[i >> 1]; return unpackHalf2x16((i & 1u) == 0u ? w : (w >> 16)).x; }
+float load4(uint i) { uint w = in4.d[i >> 1]; return unpackHalf2x16((i & 1u) == 0u ? w : (w >> 16)).x; }
+float load5(uint i) { uint w = in5.d[i >> 1]; return unpackHalf2x16((i & 1u) == 0u ? w : (w >> 16)).x; }
+float load6(uint i) { uint w = in6.d[i >> 1]; return unpackHalf2x16((i & 1u) == 0u ? w : (w >> 16)).x; }
+float load7(uint i) { uint w = in7.d[i >> 1]; return unpackHalf2x16((i & 1u) == 0u ? w : (w >> 16)).x; }
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= uint(push_constant_1_0)) return;
+
+    int num_inputs = push_constant_1_1;
+    int total_dim  = push_constant_1_2;
+    int suffix     = push_constant_1_3;
+    if (num_inputs <= 0 || num_inputs > 8 || suffix <= 0 || total_dim <= 0) return;
+
+    int ds[8] = int[8](push_constant_1_4, push_constant_1_5, push_constant_1_6, push_constant_1_7,
+                       push_constant_1_8, push_constant_1_9, push_constant_1_10, push_constant_1_11);
+
+    // 输出布局 [p][c][s]（与 fp32 版/CPU 版逐 token 相同）
+    uint p = gid / (uint(total_dim) * uint(suffix));
+    uint c = (gid / uint(suffix)) % uint(total_dim);
+    uint s = gid % uint(suffix);
+
+    int cum = 0;
+    for (int i = 0; i < num_inputs; ++i) {
+        int dim_size = ds[i];
+        if (c < uint(cum + dim_size)) {
+            uint src = (p * uint(dim_size) + (c - uint(cum))) * uint(suffix) + s;
+            float val;
+            if (i == 0) val = load0(src);
+            else if (i == 1) val = load1(src);
+            else if (i == 2) val = load2(src);
+            else if (i == 3) val = load3(src);
+            else if (i == 4) val = load4(src);
+            else if (i == 5) val = load5(src);
+            else if (i == 6) val = load6(src);
+            else val = load7(src);
+            uint h = packHalf2x16(vec2(val, 0.0)) & 0xFFFFu;
+            uint wi = gid >> 1;
+            if ((gid & 1u) == 0u) { atomicAnd(out_buf.d[wi], 0xFFFF0000u); atomicOr(out_buf.d[wi], h); }
+            else                  { atomicAnd(out_buf.d[wi], 0x0000FFFFu); atomicOr(out_buf.d[wi], h << 16); }
+            return;
+        }
+        cum += dim_size;
+    }
+    // 不可达分支处置与 fp32 版相同：不兜底写 0（理由见 fp32 版注释）
+}
+)";
+
+inline const char* k_concat_forward_fp16_hlsl = R"(
+RWStructuredBuffer<uint> in0_buf : register(u0);
+RWStructuredBuffer<uint> in1_buf : register(u1);
+RWStructuredBuffer<uint> in2_buf : register(u2);
+RWStructuredBuffer<uint> in3_buf : register(u3);
+RWStructuredBuffer<uint> in4_buf : register(u4);
+RWStructuredBuffer<uint> in5_buf : register(u5);
+RWStructuredBuffer<uint> in6_buf : register(u6);
+RWStructuredBuffer<uint> in7_buf : register(u7);
+RWStructuredBuffer<uint> out_buf  : register(u8);
+
+cbuffer ConcatParams : register(b0) {
+    int push_constant_1_0;   // total_elems
+    int push_constant_1_1;   // num_inputs
+    int push_constant_1_2;   // total_dim
+    int push_constant_1_3;   // suffix
+    int push_constant_1_4;   // dim_sizes[0]
+    int push_constant_1_5;   // dim_sizes[1]
+    int push_constant_1_6;   // dim_sizes[2]
+    int push_constant_1_7;   // dim_sizes[3]
+    int push_constant_1_8;   // dim_sizes[4]
+    int push_constant_1_9;   // dim_sizes[5]
+    int push_constant_1_10;  // dim_sizes[6]
+    int push_constant_1_11;  // dim_sizes[7]
+}
+
+float unpack1(uint w, uint idx) {
+    return f16tof32(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_input(int i, uint src) {
+    if (i == 0) return unpack1(in0_buf[src >> 1], src);
+    else if (i == 1) return unpack1(in1_buf[src >> 1], src);
+    else if (i == 2) return unpack1(in2_buf[src >> 1], src);
+    else if (i == 3) return unpack1(in3_buf[src >> 1], src);
+    else if (i == 4) return unpack1(in4_buf[src >> 1], src);
+    else if (i == 5) return unpack1(in5_buf[src >> 1], src);
+    else if (i == 6) return unpack1(in6_buf[src >> 1], src);
+    else return unpack1(in7_buf[src >> 1], src);
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    if (gid >= uint(push_constant_1_0)) return;
+
+    int num_inputs = push_constant_1_1;
+    int total_dim  = push_constant_1_2;
+    int suffix     = push_constant_1_3;
+    if (num_inputs <= 0 || num_inputs > 8 || suffix <= 0 || total_dim <= 0) return;
+
+    int ds[8] = {push_constant_1_4, push_constant_1_5, push_constant_1_6, push_constant_1_7,
+                 push_constant_1_8, push_constant_1_9, push_constant_1_10, push_constant_1_11};
+
+    uint p = gid / (uint(total_dim) * uint(suffix));
+    uint c = (gid / uint(suffix)) % uint(total_dim);
+    uint s = gid % uint(suffix);
+
+    int cum = 0;
+    for (int i = 0; i < num_inputs; ++i) {
+        int dim_size = ds[i];
+        if (c < uint(cum + dim_size)) {
+            uint src = (p * uint(dim_size) + (c - uint(cum))) * uint(suffix) + s;
+            float val = load_input(i, src);
+            uint h = f32tof16(val) & 0xFFFFu;
+            uint wi = gid >> 1;
+            if ((gid & 1u) == 0u) { InterlockedAnd(out_buf[wi], 0xFFFF0000u); InterlockedOr(out_buf[wi], h); }
+            else                  { InterlockedAnd(out_buf[wi], 0x0000FFFFu); InterlockedOr(out_buf[wi], h << 16); }
+            return;
+        }
+        cum += dim_size;
+    }
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

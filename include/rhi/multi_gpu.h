@@ -140,7 +140,8 @@ namespace rhi {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_config = config;
             m_selection_cached = false;
-            print(MES::_inf, "<GPU_Selector> 配置已更新，模式: " + selection_mode_to_string(config.mode));
+            // 配置信息已折入 <DX12_Context> "GPU选择信息"块，降级为 _log（写盘保留可追溯）
+            print(MES::_log, "<GPU_Selector> 配置已更新，模式: " + selection_mode_to_string(config.mode));
         }
 
         const gpu_selection_config& get_config() const {
@@ -189,7 +190,8 @@ namespace rhi {
             if (result.success) {
                 m_selection_cached = true;
                 m_cached_result = result;
-                print(MES::_inf, "<GPU_Selector> 选择GPU: " + result.selected_name + 
+                // 选择结果已折入 <DX12_Context> "GPU选择信息"块，降级为 _log（写盘保留可追溯）
+                print(MES::_log, "<GPU_Selector> 选择GPU: " + result.selected_name + 
                       " (索引: " + std::to_string(result.selected_index) + ")");
             }
 
@@ -377,6 +379,7 @@ namespace rhi {
             return score;
         }
 
+    public:
         std::string selection_mode_to_string(gpu_selection_mode mode) {
             switch (mode) {
                 case gpu_selection_mode::default_gpu: return "默认";
@@ -389,6 +392,7 @@ namespace rhi {
             }
         }
 
+    private:
         gpu_selection_config m_config;
         gpu_selection_result m_cached_result;
         bool m_selection_cached = false;

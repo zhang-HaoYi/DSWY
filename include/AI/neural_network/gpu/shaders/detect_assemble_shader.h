@@ -213,4 +213,201 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P2 路线 A · fp16 packed 变体（约定同 conv2d_gemm_shader.h P2 块）。
+// 纯重排搬运：头缓冲与输出均为 packed half，索引/块序逻辑与 fp32 版逐 token
+// 相同；终端输出经 get_as_cpu 的转换收口②展开成 fp32 进 loss（方案 §3.1）。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_detect_assemble_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Cls0 { uint c0[]; };
+layout(std430, binding = 1) buffer Reg0 { uint r0[]; };
+layout(std430, binding = 2) buffer Cls1 { uint c1[]; };
+layout(std430, binding = 3) buffer Reg1 { uint r1[]; };
+layout(std430, binding = 4) buffer Cls2 { uint c2[]; };
+layout(std430, binding = 5) buffer Reg2 { uint r2[]; };
+layout(std430, binding = 6) buffer Cls3 { uint c3[]; };
+layout(std430, binding = 7) buffer Reg3 { uint r3[]; };
+layout(std430, binding = 8) buffer Out  { uint y[]; };
+
+uniform int push_constant_1_0;   // total_out
+uniform int push_constant_1_1;   // N
+uniform int push_constant_1_2;   // cls_out
+uniform int push_constant_1_3;   // reg_out
+uniform int push_constant_1_4;   // reg_first
+uniform int push_constant_1_5;   // num_scales
+uniform int push_constant_1_6;   // total_per_sample
+uniform int push_constant_1_7;   // sp0
+uniform int push_constant_1_8;   // sp1
+uniform int push_constant_1_9;   // sp2
+uniform int push_constant_1_10;  // sp3
+
+float uh(uint w, uint idx) {
+    return unpackHalf2x16((idx & 1u) == 0u ? w : (w >> 16)).x;
+}
+float load_head(int scale, int is_reg, uint idx) {
+    if (is_reg != 0) {
+        if (scale == 0) return uh(r0[idx >> 1], idx);
+        if (scale == 1) return uh(r1[idx >> 1], idx);
+        if (scale == 2) return uh(r2[idx >> 1], idx);
+        return uh(r3[idx >> 1], idx);
+    }
+    if (scale == 0) return uh(c0[idx >> 1], idx);
+    if (scale == 1) return uh(c1[idx >> 1], idx);
+    if (scale == 2) return uh(c2[idx >> 1], idx);
+    return uh(c3[idx >> 1], idx);
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    int total = push_constant_1_0;
+    int N     = push_constant_1_1;
+    int co    = push_constant_1_2;
+    int ro    = push_constant_1_3;
+    int rf    = push_constant_1_4;
+    int ns    = push_constant_1_5;
+    int tps   = push_constant_1_6;
+    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 4 || tps <= 0) return;
+    if (int(gid) >= total) return;
+
+    int sp[4];
+    sp[0] = push_constant_1_7;
+    sp[1] = push_constant_1_8;
+    sp[2] = push_constant_1_9;
+    sp[3] = push_constant_1_10;
+
+    int n   = int(gid) / tps;
+    int rem = int(gid) % tps;
+
+    int scale = 0;
+    int local = rem;
+    for (int s = 0; s < ns; ++s) {
+        int b = (co + ro) * sp[s];
+        if (b <= 0) return;
+        if (local < b) { scale = s; break; }
+        local -= b;
+        if (s == ns - 1) return;
+    }
+
+    int sps = sp[scale];
+    int cls_span = co * sps;
+    int reg_span = ro * sps;
+    int is_reg = 0;
+    int head_local = 0;
+    if (rf != 0) {
+        if (local < reg_span) { is_reg = 1; head_local = local; }
+        else { is_reg = 0; head_local = local - reg_span; }
+    } else {
+        if (local < cls_span) { is_reg = 0; head_local = local; }
+        else { is_reg = 1; head_local = local - cls_span; }
+    }
+
+    int ch = is_reg != 0 ? ro : co;
+    uint src = uint(n) * uint(ch * sps) + uint(head_local);
+    float val = load_head(scale, is_reg, src);
+    uint h = packHalf2x16(vec2(val, 0.0)) & 0xFFFFu;
+    uint wi = gid >> 1;
+    if ((gid & 1u) == 0u) { atomicAnd(y[wi], 0xFFFF0000u); atomicOr(y[wi], h); }
+    else                  { atomicAnd(y[wi], 0x0000FFFFu); atomicOr(y[wi], h << 16); }
+}
+)";
+
+inline const char* k_detect_assemble_fp16_hlsl = R"(
+RWStructuredBuffer<uint> c0 : register(u0);
+RWStructuredBuffer<uint> r0 : register(u1);
+RWStructuredBuffer<uint> c1 : register(u2);
+RWStructuredBuffer<uint> r1 : register(u3);
+RWStructuredBuffer<uint> c2 : register(u4);
+RWStructuredBuffer<uint> r2 : register(u5);
+RWStructuredBuffer<uint> c3 : register(u6);
+RWStructuredBuffer<uint> r3 : register(u7);
+RWStructuredBuffer<uint> y  : register(u8);
+
+cbuffer DetectAssembleParams : register(b0) {
+    int push_constant_1_0;    // total_out
+    int push_constant_1_1;    // N
+    int push_constant_1_2;    // cls_out
+    int push_constant_1_3;    // reg_out
+    int push_constant_1_4;    // reg_first
+    int push_constant_1_5;    // num_scales
+    int push_constant_1_6;    // total_per_sample
+    int push_constant_1_7;    // sp0
+    int push_constant_1_8;    // sp1
+    int push_constant_1_9;    // sp2
+    int push_constant_1_10;   // sp3
+}
+
+float uh(uint w, uint idx) {
+    return f16tof32(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_head(int scale, int is_reg, uint idx) {
+    if (is_reg != 0) {
+        if (scale == 0) return uh(r0[idx >> 1], idx);
+        if (scale == 1) return uh(r1[idx >> 1], idx);
+        if (scale == 2) return uh(r2[idx >> 1], idx);
+        return uh(r3[idx >> 1], idx);
+    }
+    if (scale == 0) return uh(c0[idx >> 1], idx);
+    if (scale == 1) return uh(c1[idx >> 1], idx);
+    if (scale == 2) return uh(c2[idx >> 1], idx);
+    return uh(c3[idx >> 1], idx);
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    int total = push_constant_1_0;
+    int N     = push_constant_1_1;
+    int co    = push_constant_1_2;
+    int ro    = push_constant_1_3;
+    int rf    = push_constant_1_4;
+    int ns    = push_constant_1_5;
+    int tps   = push_constant_1_6;
+    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 4 || tps <= 0) return;
+    if (int(gid) >= total) return;
+
+    int sp[4];
+    sp[0] = push_constant_1_7;
+    sp[1] = push_constant_1_8;
+    sp[2] = push_constant_1_9;
+    sp[3] = push_constant_1_10;
+
+    int n   = int(gid) / tps;
+    int rem = int(gid) % tps;
+
+    int scale = 0;
+    int local = rem;
+    for (int s = 0; s < ns; ++s) {
+        int b = (co + ro) * sp[s];
+        if (b <= 0) return;
+        if (local < b) { scale = s; break; }
+        local -= b;
+        if (s == ns - 1) return;
+    }
+
+    int sps = sp[scale];
+    int cls_span = co * sps;
+    int reg_span = ro * sps;
+    int is_reg = 0;
+    int head_local = 0;
+    if (rf != 0) {
+        if (local < reg_span) { is_reg = 1; head_local = local; }
+        else { is_reg = 0; head_local = local - reg_span; }
+    } else {
+        if (local < cls_span) { is_reg = 0; head_local = local; }
+        else { is_reg = 1; head_local = local - cls_span; }
+    }
+
+    int ch = is_reg != 0 ? ro : co;
+    uint src = uint(n) * uint(ch * sps) + uint(head_local);
+    float val = load_head(scale, is_reg, src);
+    uint h = f32tof16(val) & 0xFFFFu;
+    uint wi = gid >> 1;
+    if ((gid & 1u) == 0u) { InterlockedAnd(y[wi], 0xFFFF0000u); InterlockedOr(y[wi], h); }
+    else                  { InterlockedAnd(y[wi], 0x0000FFFFu); InterlockedOr(y[wi], h << 16); }
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

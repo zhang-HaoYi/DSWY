@@ -16,6 +16,8 @@
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/conv2d_shader.h"
 #include "AI/neural_network/gpu/shaders/conv2d_gemm_shader.h"
+// P2：fp16/fp32 变体三轴选择（name 独立纪律收口，CPU 可测）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 // 静默回退可见化（spec S7 / 计划 Task 7 Step 1）：回退台账
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 
@@ -468,23 +470,30 @@ bool Conv2dOperator::gpu_kernel_supported() const {
     return true;
 }
 
-// GPU 权重驻留：权重/偏置常驻 GPU，仅当版本号（优化器更新置脏）或尺寸变化时重传。
-// 首次使用或缓存失效时分配并上传一次；后续前向零传输复用。
-mylib::result<void> Conv2dOperator::ensure_params_on_gpu(LayoutKind layout) {
+// GPU 权重驻留：权重/偏置常驻 GPU，仅当版本号（优化器更新置脏）、尺寸、布局或
+// 存储精度（P2 dtype）变化时重传。首次使用或缓存失效时分配并上传一次；后续前向
+// 零传输复用。
+// P2：dtype=fp16 时 GPU 缓存为 packed half（上传边界转换），主权重仍 fp32、
+// Parameter::version 机制不动 —— optimizer.step → version++ → 下一前向 Prologue
+// 按 version 失效重传（禁多步复用旧缓存，方案 §3.3 #10）。
+mylib::result<void> Conv2dOperator::ensure_params_on_gpu(
+    LayoutKind layout, gpu::GpuDType dtype) {
     auto& ctx = compute::compute_context::instance();
     const uint64_t cur_version = weight_.version() ^ (bias_.version() * 0x9E3779B97F4A7C15ULL);
 
-    // 缓存有效：版本号、尺寸、布局均未变 → 零重传
+    // 缓存有效：版本号、尺寸、布局、存储精度均未变 → 零重传
+    // （dtype 进有效性：OFF/ON 两轨切换后旧缓存不可复用，否则 fp32/fp16 错读）
     if (gpu_params_valid_ && gpu_params_version_ == cur_version &&
         gpu_weight_cache_.element_count() == weight_.value().size() &&
         gpu_bias_cache_.element_count() == bias_.value().size() &&
         gpu_weight_cache_.layout() == layout &&
+        gpu_weight_cache_.dtype() == dtype &&
         gpu_weight_cache_.has_gpu_buffer() && gpu_bias_cache_.has_gpu_buffer()) {
         return mylib::result<void>::success();
     }
 
-    // 权重上传
-    if (!ctx.allocate_gpu_tensor(gpu_weight_cache_, weight_.value().size(), layout)) {
+    // 权重上传（fp16 时 allocate 带 dtype，upload 内部 host fp32 → packed 转换）
+    if (!ctx.allocate_gpu_tensor(gpu_weight_cache_, weight_.value().size(), layout, dtype)) {
         gpu_params_valid_ = false;
         return mylib::result<void>::failure(
             mylib::error_code::internal_error, ctx.last_error());
@@ -500,7 +509,7 @@ mylib::result<void> Conv2dOperator::ensure_params_on_gpu(LayoutKind layout) {
     }
 
     // 偏置上传
-    if (!ctx.allocate_gpu_tensor(gpu_bias_cache_, bias_.value().size(), layout)) {
+    if (!ctx.allocate_gpu_tensor(gpu_bias_cache_, bias_.value().size(), layout, dtype)) {
         gpu_params_valid_ = false;
         return mylib::result<void>::failure(
             mylib::error_code::internal_error, ctx.last_error());
@@ -535,10 +544,13 @@ mylib::result<void> Conv2dOperator::ensure_params_on_gpu(LayoutKind layout) {
 }
 
 // T-P1A Prologue：批前预热（begin_batch 之前由 DAGTrainer 调用）
-// 委托 ensure_params_on_gpu：version/尺寸/布局未变时 0 字节；optimizer.step 后 version++ 才真传。
-// 失败不改控制流——Compute 段 forward/backward 内的 ensure 仍会再试。
+// 委托 ensure_params_on_gpu：version/尺寸/布局/dtype 未变时 0 字节；optimizer.step
+// 后 version++ 才真传。失败不改控制流——Compute 段 forward/backward 内的 ensure 仍会再试。
+// P2：预热时点尚无输入张量 ⇒ dtype 取 active_dtype()（OFF 恒 fp32 与改前一致）；
+// 若后续前向输入 dtype 与此不同（混合链），ensure 按 dtype 失效重传，自愈。
 void Conv2dOperator::warm_prologue_params(LayoutKind layout) {
-    (void)ensure_params_on_gpu(layout);
+    (void)ensure_params_on_gpu(
+        layout, compute::compute_context::instance().active_dtype());
 }
 
 // T-P1B Epilogue：批尾读回 GPU pending 的 dW/db 并累加到 Parameter。
@@ -640,16 +652,17 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
         return forward_gpu_gemm_impl(input, IC, OC, k, s, p, H, W, OH, OW, B);
     }
 
-    // 分配输出 GPU 缓冲 [B, OC, OH, OW]
+    // 分配输出 GPU 缓冲 [B, OC, OH, OW]（P2：输出存储随输入 dtype，混合链自洽）
     gpu::GpuTensor out;
     size_t out_elements = B * OC * OH * OW;
-    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout(), input.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
 
     // 权重/偏置驻留 GPU：版本号未变则零重传（见 ensure_params_on_gpu）
-    auto params_r = ensure_params_on_gpu(input.layout());
+    // P2：缓存 dtype 随输入（与着色器变体选择同轴，防 fp32/fp16 错读）
+    auto params_r = ensure_params_on_gpu(input.layout(), input.dtype());
     if (!params_r.ok()) {
         return mylib::result<gpu::GpuTensor>::failure(
             params_r.error(), params_r.message());
@@ -660,13 +673,20 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
     auto* disp = ctx.dispatcher();
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_conv2d_forward_hlsl
-        : gpu::shaders::k_conv2d_forward_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_conv2d_forward_glsl,
+            gpu::shaders::k_conv2d_forward_fp16_glsl,
+            gpu::shaders::k_conv2d_forward_hlsl,
+            gpu::shaders::k_conv2d_forward_fp16_hlsl,
+            "conv2d_forward",
+            ctx.backend() == rhi::backend_type::directx12, input.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 16;
     cfg.local_size_y = 16;
-    cfg.name = "conv2d_forward";
     cfg.push_constants = {
         static_cast<uint32_t>(OC),    // [0]
         static_cast<uint32_t>(IC),    // [1]
@@ -762,16 +782,16 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
     const size_t S_total = B * OH * OW;                     // col 矩阵列数（所有 batch 展平）
     const int OH_OW = OH * OW;
 
-    // 分配输出 GPU 缓冲 [B, OC, OH, OW]
+    // 分配输出 GPU 缓冲 [B, OC, OH, OW]（P2：输出存储随输入 dtype）
     gpu::GpuTensor out;
     size_t out_elements = B * OC * OH * OW;
-    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout(), input.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
 
     // 权重/偏置驻留 GPU：版本号未变则零重传（见 ensure_params_on_gpu）
-    auto params_r = ensure_params_on_gpu(input.layout());
+    auto params_r = ensure_params_on_gpu(input.layout(), input.dtype());
     if (!params_r.ok()) {
         return mylib::result<gpu::GpuTensor>::failure(
             params_r.error(), params_r.message());
@@ -809,8 +829,10 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
     if (tile_max > max_tile_by_groups) tile_max = max_tile_by_groups;
 
     // col 缓冲只分配单个 tile 大小（各 tile 循环复用），不再全量分配 R*S_total
+    // P2：col 与输入同 dtype（收益之王——fp16 时 col 缓冲显存减半）；
+    // im2col 写端与 GEMM 读端由同一 dtype 选择（两阶段必须同批切换，R3）
     gpu::GpuTensor gpu_col;
-    if (!ctx.allocate_gpu_tensor(gpu_col, R * tile_max, input.layout())) {
+    if (!ctx.allocate_gpu_tensor(gpu_col, R * tile_max, input.layout(), input.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -826,13 +848,20 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
         // ── Stage A: im2col（input → col 矩阵本块切片） ──
         {
             rhi::compute_shader_config cfg;
-            cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-                ? gpu::shaders::k_conv2d_im2col_hlsl
-                : gpu::shaders::k_conv2d_im2col_glsl;
+            {
+                const auto pick = gpu::shaders::pick_shader(
+                    gpu::shaders::k_conv2d_im2col_glsl,
+                    gpu::shaders::k_conv2d_im2col_fp16_glsl,
+                    gpu::shaders::k_conv2d_im2col_hlsl,
+                    gpu::shaders::k_conv2d_im2col_fp16_hlsl,
+                    "conv2d_im2col",
+                    ctx.backend() == rhi::backend_type::directx12, input.dtype());
+                cfg.shader_source = pick.source;
+                cfg.name = pick.name;
+            }
             cfg.entry_point = "main";
             cfg.local_size_x = 8;
             cfg.local_size_y = 8;
-            cfg.name = "conv2d_im2col";
             cfg.push_constants = {
                 static_cast<uint32_t>(IC),            // [0]  IC
                 static_cast<uint32_t>(K),             // [1]  K (kernel size)
@@ -874,13 +903,20 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
         // ── Stage B: 共享内存分块 GEMM — C[OC, S] = W[OC, R] × col[R, S] ──
         {
             rhi::compute_shader_config cfg;
-            cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-                ? gpu::shaders::k_conv2d_gemm_tiled_hlsl
-                : gpu::shaders::k_conv2d_gemm_tiled_glsl;
+            {
+                const auto pick = gpu::shaders::pick_shader(
+                    gpu::shaders::k_conv2d_gemm_tiled_glsl,
+                    gpu::shaders::k_conv2d_gemm_tiled_fp16_glsl,
+                    gpu::shaders::k_conv2d_gemm_tiled_hlsl,
+                    gpu::shaders::k_conv2d_gemm_tiled_fp16_hlsl,
+                    "conv2d_gemm_tiled",
+                    ctx.backend() == rhi::backend_type::directx12, input.dtype());
+                cfg.shader_source = pick.source;
+                cfg.name = pick.name;
+            }
             cfg.entry_point = "main";
             cfg.local_size_x = 8;
             cfg.local_size_y = 8;
-            cfg.name = "conv2d_gemm_tiled";
             cfg.push_constants = {
                 static_cast<uint32_t>(OC),            // [0]  M = OC
                 static_cast<uint32_t>(S_total),       // [1]  N = S_total
@@ -1079,6 +1115,15 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
         }
     }
 
+    // P2 存储一致性守卫：前向驻留缓存与 dy 存储精度不一致（混合链 / 错误配对）
+    // ⇒ 明确失败交调用方回退 CPU（download/upload 边界自动转换），不静默错读
+    if (gpu_input_cache_.has_gpu_buffer() &&
+        grad_output.dtype() != gpu_input_cache_.dtype()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "Conv2d backward GPU: dy 与前向输入缓存存储精度不一致，回退 CPU");
+    }
+
     // 输入来源选择：仅当「无 CPU 输入镜像（纯 GPU 前向路径）或驻留缓存与镜像元素数一致」时
     // 复用驻留缓存（零传输），否则以 cached_input_ 为准重新上传；与 dense_operator.cpp 的既有
     // 先例同构。不能无条件复用驻留缓存：GPU 前向(A 尺寸) → CPU 前向(B 尺寸) 交错后，驻留缓存
@@ -1129,7 +1174,8 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     }
 
     // 复用前向 ensure_params_on_gpu 的版本缓存：版本号未变时零重传权重（H4）
-    auto params_r = ensure_params_on_gpu(LayoutKind::image);
+    // P2：缓存 dtype 随 dy（与反向着色器变体同轴；OFF 轨恒 fp32）
+    auto params_r = ensure_params_on_gpu(LayoutKind::image, grad_output.dtype());
     if (!params_r.ok()) {
         return mylib::result<gpu::GpuTensor>::failure(
             params_r.error(), params_r.message());
@@ -1140,8 +1186,10 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     gpu::GpuTensor gpu_dy = grad_output.share_buffer();
     gpu::GpuTensor gpu_x;
     // 注意：此 lambda 仍被下面的 gpu_x 回退分支使用，不可随 dy 上传一起删除
+    // P2：fresh 上传的存储随 dy（与反向着色器变体同轴；OFF 轨 fp32 不变）
     auto upload = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
-        if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image)) return false;
+        if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image,
+                                     grad_output.dtype())) return false;
         gt.set_host(t.values(), LayoutKind::image);
         diagnostics::upload_site_scope site("conv_bwd_cache");
         return ctx.upload_to_gpu(gt);
@@ -1157,19 +1205,28 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     size_t grad_input_elements = B * IC * H * W;
 
     // Step 1: grad_input（dx = W^T * dy，融合 col2im）
+    // P2：dx 存储随 dy（与反向着色器变体同轴）
     gpu::GpuTensor gpu_dx;
-    if (!ctx.allocate_gpu_tensor(gpu_dx, grad_input_elements, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dx, grad_input_elements, LayoutKind::image,
+                                 grad_output.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward grad_input 分配失败");
     }
 
     rhi::compute_shader_config cfg1;
-    cfg1.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_conv2d_backward_input_hlsl
-        : gpu::shaders::k_conv2d_backward_input_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_conv2d_backward_input_glsl,
+            gpu::shaders::k_conv2d_backward_input_fp16_glsl,
+            gpu::shaders::k_conv2d_backward_input_hlsl,
+            gpu::shaders::k_conv2d_backward_input_fp16_hlsl,
+            "conv2d_backward_input",
+            ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
+        cfg1.shader_source = pick.source;
+        cfg1.name = pick.name;
+    }
     cfg1.entry_point = "main";
     cfg1.local_size_x = 256;
-    cfg1.name = "conv2d_backward_input";
     cfg1.push_constants = {
         static_cast<uint32_t>(IC), static_cast<uint32_t>(OC), static_cast<uint32_t>(k),
         static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
@@ -1197,19 +1254,29 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     }
 
     // Step 2: grad_weights（dw = dy^T * x_im2col，融合 im2col）
+    // P2：dw = 参数梯度 scratch 保持 fp32（方案 §3.1 铁律；缺省即 fp32，显式钉死）
     gpu::GpuTensor gpu_dw;
-    if (!ctx.allocate_gpu_tensor(gpu_dw, OC * KK, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dw, OC * KK, LayoutKind::image,
+                                 gpu::GpuDType::fp32)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward grad_weights 分配失败");
     }
 
     rhi::compute_shader_config cfg2;
-    cfg2.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_conv2d_backward_weight_hlsl
-        : gpu::shaders::k_conv2d_backward_weight_glsl;
+    {
+        // 变体按 dy 轴选择（fp16 变体读 packed dy/x、写 plain fp32 dW）
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_conv2d_backward_weight_glsl,
+            gpu::shaders::k_conv2d_backward_weight_fp16_glsl,
+            gpu::shaders::k_conv2d_backward_weight_hlsl,
+            gpu::shaders::k_conv2d_backward_weight_fp16_hlsl,
+            "conv2d_backward_weight",
+            ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
+        cfg2.shader_source = pick.source;
+        cfg2.name = pick.name;
+    }
     cfg2.entry_point = "main";
     cfg2.local_size_x = 256;
-    cfg2.name = "conv2d_backward_weight";
     cfg2.push_constants = {
         static_cast<uint32_t>(OC), static_cast<uint32_t>(IC), static_cast<uint32_t>(k),
         static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
@@ -1237,19 +1304,28 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     }
 
     // Step 3: grad_bias（db = sum_spatial(dy)）
+    // P2：db = 参数梯度 scratch 保持 fp32（同 Step 2）
     gpu::GpuTensor gpu_db;
-    if (!ctx.allocate_gpu_tensor(gpu_db, OC, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_db, OC, LayoutKind::image,
+                                 gpu::GpuDType::fp32)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward grad_bias 分配失败");
     }
 
     rhi::compute_shader_config cfg3;
-    cfg3.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_conv2d_backward_bias_hlsl
-        : gpu::shaders::k_conv2d_backward_bias_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_conv2d_backward_bias_glsl,
+            gpu::shaders::k_conv2d_backward_bias_fp16_glsl,
+            gpu::shaders::k_conv2d_backward_bias_hlsl,
+            gpu::shaders::k_conv2d_backward_bias_fp16_hlsl,
+            "conv2d_backward_bias",
+            ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
+        cfg3.shader_source = pick.source;
+        cfg3.name = pick.name;
+    }
     cfg3.entry_point = "main";
     cfg3.local_size_x = 256;
-    cfg3.name = "conv2d_backward_bias";
     cfg3.push_constants = {
         static_cast<uint32_t>(OC), static_cast<uint32_t>(OH), static_cast<uint32_t>(OW),
         static_cast<uint32_t>(B)
@@ -1293,7 +1369,9 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
     gpu::GpuTensor gpu_dy;
-    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image)) {
+    // P2：dy 存储随反向锚（驻留前向缓存 dtype / 否则精度状态；OFF 恒 fp32）
+    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image,
+                                 backward_anchor_dtype())) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 上传失败");
     }

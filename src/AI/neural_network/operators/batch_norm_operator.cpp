@@ -9,11 +9,15 @@
 //         dx = gamma*inv_std*(g - sum(g) - xhat*sum(g*xhat))
 //         （纪律：梯度不除以 batch 数，与 GPU 经验一致，纯累积）
 // - init_params：gamma=1, beta=0，running_mean=0, running_var=1
+// - eps 可经配置 "eps" 键覆盖，缺省 1e-5（保持现值，位级保旧）；
+//   转置恒等 BN 场景（γ=1,β=0,mean=0,var=1）设 eps=0 达位级精确
 
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/batch_norm_shader.h"
+// P3：fp16/fp32 变体三轴选择（name 独立纪律收口，R6）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 // 静默回退可见化（spec S7 / 计划 Task 7 Step 1）：回退台账
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 
@@ -42,6 +46,26 @@ size_t get_uint_param(const OperatorConfig& config, const std::string& key, size
         }
         if (auto p = std::any_cast<float>(&it->second)) {
             return static_cast<size_t>(*p);
+        }
+    } catch (...) {}
+    return default_val;
+}
+
+// 从配置读取浮点参数（支持 float / double / int），缺失返回默认值
+float get_float_param(const OperatorConfig& config, const std::string& key, float default_val) {
+    auto it = config.params.find(key);
+    if (it == config.params.end()) {
+        return default_val;
+    }
+    try {
+        if (auto p = std::any_cast<float>(&it->second)) {
+            return *p;
+        }
+        if (auto p = std::any_cast<double>(&it->second)) {
+            return static_cast<float>(*p);
+        }
+        if (auto p = std::any_cast<int>(&it->second)) {
+            return static_cast<float>(*p);
         }
     } catch (...) {}
     return default_val;
@@ -86,7 +110,16 @@ mylib::result<void> BatchNormOperator::setup(const OperatorConfig& config) {
             mylib::error_code::invalid_argument,
             "BatchNormOperator::setup: 缺少有效的特征数");
     }
+    // 数值稳定项 eps 可经 "eps" 键覆盖（float/double/int 兼容读取），缺省 1e-5 位级保旧
+    // 转置恒等 BN 场景（γ=1,β=0,mean=0,var=1）设 eps=0 使 x/sqrt(1+0)=x 位级精确
+    const float eps = get_float_param(config, "eps", 1e-5f);
+    if (eps < 0.0f) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "BatchNormOperator::setup: eps 必须为非负数");
+    }
     allocate_params(nf);
+    eps_ = eps;
     return mylib::result<void>::success();
 }
 
@@ -310,6 +343,12 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
 
+    // ── P3：原 P2「fp16 ⇒ unavailable」守卫已由真 fp16 变体取代（方案 §5/§10 P3）——
+    // 变体按 input.dtype() 单轴选择（pick_shader：fp32 现状版 / fp16 packed 版），
+    // 两轴组合全覆盖 ⇒ 前向无需回退守卫；统计/参数小缓冲恒 plain fp32（§5.2），
+    // 与激活系 dtype 正交。分支隔离：OFF 轨输入恒 fp32 ⇒ 选中 fp32 版、分配字节与
+    // 改前逐位一致（C1 铁律）。──
+
     // 假设输入为 4D [B,C,H,W]
     if (input.element_count() == 0 || num_features_ == 0) {
         return mylib::result<gpu::GpuTensor>::failure(
@@ -344,18 +383,23 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         // Pass 1: batch_stats_forward → mean, var, std_dev, normalized
         // 统计/归一化结果驻留 GPU 成员缓冲，前向不做任何下载（最小传输）：
         //   GPU backward 直接绑定复用（零重传）；CPU backward 回退时才惰性下载一次。
-        if (!ctx.allocate_gpu_tensor(gpu_stats_mean_, C, input.layout()) ||
-            !ctx.allocate_gpu_tensor(gpu_stats_var_, C, input.layout()) ||
-            !ctx.allocate_gpu_tensor(gpu_xhat_, EC, input.layout())) {
+        // P3 分配口径（§5.2 存储分工）：mean/var/std 统计小缓冲恒显式 fp32；
+        // x̂（normalized）与输出为激活系，随输入 dtype（OFF=fp32 与改前逐位一致）
+        if (!ctx.allocate_gpu_tensor(gpu_stats_mean_, C, input.layout(),
+                                     gpu::GpuDType::fp32) ||
+            !ctx.allocate_gpu_tensor(gpu_stats_var_, C, input.layout(),
+                                     gpu::GpuDType::fp32) ||
+            !ctx.allocate_gpu_tensor(gpu_xhat_, EC, input.layout(), input.dtype())) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, "BN 中间缓冲分配失败");
         }
         gpu::GpuTensor& gpu_mean = gpu_stats_mean_;
         gpu::GpuTensor& gpu_var = gpu_stats_var_;
         gpu::GpuTensor& gpu_normalized = gpu_xhat_;
-        // std_dev 仅 shader 中间产物（binding 3），无需驻留
+        // std_dev 仅 shader 中间产物（binding 3），无需驻留；恒 plain fp32（§5.2）
         gpu::GpuTensor gpu_std_dev;
-        if (!ctx.allocate_gpu_tensor(gpu_std_dev, C, input.layout())) {
+        if (!ctx.allocate_gpu_tensor(gpu_std_dev, C, input.layout(),
+                                     gpu::GpuDType::fp32)) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, "BN 中间缓冲分配失败");
         }
@@ -365,12 +409,20 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         std::memcpy(&eps_bits, &eps_, sizeof(float));
 
         rhi::compute_shader_config cfg1;
-        cfg1.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-            ? gpu::shaders::k_bn_stats_forward_hlsl
-            : gpu::shaders::k_bn_stats_forward_glsl;
+        {
+            // P3：三轴选择（backend × 存储精度）；fp16 name 自动带 `_fp16` 后缀（R6）
+            const auto pick = gpu::shaders::pick_shader(
+                gpu::shaders::k_bn_stats_forward_glsl,
+                gpu::shaders::k_bn_stats_forward_fp16_glsl,
+                gpu::shaders::k_bn_stats_forward_hlsl,
+                gpu::shaders::k_bn_stats_forward_fp16_hlsl,
+                "bn_stats_forward",
+                ctx.backend() == rhi::backend_type::directx12, input.dtype());
+            cfg1.shader_source = pick.source;
+            cfg1.name = pick.name;
+        }
         cfg1.entry_point = "main";
         cfg1.local_size_x = 256;
-        cfg1.name = "bn_stats_forward";
         cfg1.push_constants = {
             static_cast<uint32_t>(C),
             static_cast<uint32_t>(EC),
@@ -408,19 +460,27 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         }
 
         // Pass 2: bn_output = gamma * normalized + beta
+        // P3：输出为激活系，随输入 dtype（gamma/beta 缓冲恒 plain fp32，§5.2）
         gpu::GpuTensor out;
-        if (!ctx.allocate_gpu_tensor(out, EC, input.layout())) {
+        if (!ctx.allocate_gpu_tensor(out, EC, input.layout(), input.dtype())) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, ctx.last_error());
         }
 
         rhi::compute_shader_config cfg2;
-        cfg2.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-            ? gpu::shaders::k_bn_output_hlsl
-            : gpu::shaders::k_bn_output_glsl;
+        {
+            const auto pick = gpu::shaders::pick_shader(
+                gpu::shaders::k_bn_output_glsl,
+                gpu::shaders::k_bn_output_fp16_glsl,
+                gpu::shaders::k_bn_output_hlsl,
+                gpu::shaders::k_bn_output_fp16_hlsl,
+                "bn_output",
+                ctx.backend() == rhi::backend_type::directx12, input.dtype());
+            cfg2.shader_source = pick.source;
+            cfg2.name = pick.name;
+        }
         cfg2.entry_point = "main";
         cfg2.local_size_x = 256;
-        cfg2.name = "bn_output";
         cfg2.push_constants = {
             static_cast<uint32_t>(C),
             static_cast<uint32_t>(EC),
@@ -480,7 +540,9 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         // 上传 running_mean / running_var（gamma/beta 已经 ensure_params_on_gpu 驻留）
         auto upload_vec = [&](const core::aligned_vector<float>& v) -> mylib::result<gpu::GpuTensor> {
             gpu::GpuTensor gt;
-            if (!ctx.allocate_gpu_tensor(gt, v.size(), input.layout())) {
+            // P3：running_* 统计小缓冲恒显式 fp32（§5.2，不随精度状态）
+            if (!ctx.allocate_gpu_tensor(gt, v.size(), input.layout(),
+                                         gpu::GpuDType::fp32)) {
                 return mylib::result<gpu::GpuTensor>::failure(
                     mylib::error_code::internal_error, ctx.last_error());
             }
@@ -499,9 +561,9 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         auto gpu_rv = upload_vec(running_var_);
         if (!gpu_rv.ok()) return mylib::result<gpu::GpuTensor>::failure(gpu_rv.error(), gpu_rv.message());
 
-        // 分配输出 GPU 缓冲
+        // 分配输出 GPU 缓冲（P3：输出为激活系，随输入 dtype）
         gpu::GpuTensor out;
-        if (!ctx.allocate_gpu_tensor(out, EC, input.layout())) {
+        if (!ctx.allocate_gpu_tensor(out, EC, input.layout(), input.dtype())) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, ctx.last_error());
         }
@@ -511,12 +573,19 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         std::memcpy(&eps_bits, &eps_, sizeof(float));
 
         rhi::compute_shader_config cfg;
-        cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-            ? gpu::shaders::k_bn_inference_forward_hlsl
-            : gpu::shaders::k_bn_inference_forward_glsl;
+        {
+            const auto pick = gpu::shaders::pick_shader(
+                gpu::shaders::k_bn_inference_forward_glsl,
+                gpu::shaders::k_bn_inference_forward_fp16_glsl,
+                gpu::shaders::k_bn_inference_forward_hlsl,
+                gpu::shaders::k_bn_inference_forward_fp16_hlsl,
+                "bn_inference_forward",
+                ctx.backend() == rhi::backend_type::directx12, input.dtype());
+            cfg.shader_source = pick.source;
+            cfg.name = pick.name;
+        }
         cfg.entry_point = "main";
         cfg.local_size_x = 256;
-        cfg.name = "bn_inference_forward";
         cfg.push_constants = {
             static_cast<uint32_t>(C),
             static_cast<uint32_t>(EC),
@@ -604,7 +673,9 @@ mylib::result<void> BatchNormOperator::ensure_params_on_gpu(LayoutKind layout) {
 
     {
         diagnostics::upload_site_scope site("bn_params");
-        if (!ctx.allocate_gpu_tensor(gpu_gamma_cache_, gamma_.value().size(), layout)) {
+        // P3：gamma/beta 为参数小缓冲，恒显式 fp32（§5.2，不随精度状态/dy 轴）
+        if (!ctx.allocate_gpu_tensor(gpu_gamma_cache_, gamma_.value().size(), layout,
+                                     gpu::GpuDType::fp32)) {
             gpu_params_valid_ = false;
             return mylib::result<void>::failure(
                 mylib::error_code::internal_error, ctx.last_error());
@@ -615,7 +686,8 @@ mylib::result<void> BatchNormOperator::ensure_params_on_gpu(LayoutKind layout) {
             return mylib::result<void>::failure(
                 mylib::error_code::internal_error, ctx.last_error());
         }
-        if (!ctx.allocate_gpu_tensor(gpu_beta_cache_, beta_.value().size(), layout)) {
+        if (!ctx.allocate_gpu_tensor(gpu_beta_cache_, beta_.value().size(), layout,
+                                     gpu::GpuDType::fp32)) {
             gpu_params_valid_ = false;
             return mylib::result<void>::failure(
                 mylib::error_code::internal_error, ctx.last_error());
@@ -659,6 +731,11 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::invalid_argument, "backward_gpu_tensor: grad_output 无有效 GPU 缓冲");
     }
+    // ── P3：原 P2「fp16 ⇒ unavailable」守卫由真 fp16 变体取代（方案 §5/§10 P3）——
+    // 变体按 dy 存储精度单轴选择，驻留 x̂ / 非驻留上传的 dtype 一致性在下方
+    // resident_ok 的 dtype 防线处校验（错配=fp32 声明读 packed 静默错值 ⇒ 响亮
+    // 失败回退 CPU，保留守卫作回退防线）。OFF 轨 dy 恒 fp32 ⇒ 选中 fp32 版、
+    // 分配字节与改前逐位一致（C1 铁律）。──
 
     // 张量形状交叉校验（与 CPU 路径 `BatchNormOperator::backward` 的形状校验同构）：
     // 通道维必须与 num_features_ 一致，否则归一化统计与梯度通道错位（CPU 路径会拒绝）。
@@ -691,14 +768,21 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
         spatial = grad_output.shape()[2] * grad_output.shape()[3];
     }
 
+    // P3：反向变体选择与激活系上传的存储精度轴 = dy（与驻留 x̂ 必须同轴）
+    const gpu::GpuDType bdt = grad_output.dtype();
+
+    // mean/var 上传恒显式 fp32（§5.2 统计小缓冲，与 dy 轴正交）
     auto upload = [&](gpu::GpuTensor& gt, const core::aligned_vector<float>& v) -> bool {
-        if (!ctx.allocate_gpu_tensor(gt, v.size(), LayoutKind::image)) return false;
+        if (!ctx.allocate_gpu_tensor(gt, v.size(), LayoutKind::image,
+                                     gpu::GpuDType::fp32)) return false;
         gt.set_host(v, LayoutKind::image);
         diagnostics::upload_site_scope site("bn_bwd_cache");
         return ctx.upload_to_gpu(gt);
     };
-    auto upload_tensor = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
-        if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image)) return false;
+    // x̂ 上传随 bdt（host fp32 → pack 转换在 upload 收口①内部完成）
+    auto upload_tensor = [&](gpu::GpuTensor& gt, const Tensor& t,
+                             gpu::GpuDType dt) -> bool {
+        if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image, dt)) return false;
         gt.set_host(t.values(), LayoutKind::image);
         diagnostics::upload_site_scope site("bn_bwd_cache");
         return ctx.upload_to_gpu(gt);
@@ -706,11 +790,23 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
 
     // 使用 batch 统计（由 forward 训练态驻留 GPU），而非 running 统计，保证归一化尺度与正向一致
     // 优先复用前向驻留的 x̂/mean/var GPU 缓冲（零重传）；无效时回退上传 CPU 缓存
-    const bool resident_ok = gpu_bwd_buffers_valid_ &&
+    const bool resident_shape_ok = gpu_bwd_buffers_valid_ &&
         gpu_xhat_.element_count() == EC &&
         gpu_stats_mean_.element_count() == C && gpu_stats_var_.element_count() == C &&
         gpu_xhat_.has_gpu_buffer() && gpu_stats_mean_.has_gpu_buffer() &&
         gpu_stats_var_.has_gpu_buffer();
+    // P3 dtype 防线（原 P2 守卫的回退防线角色保留）：驻留缓冲与 dy 存储精度错配
+    // ⇒ 变体（按 dy 单轴选）会以错误声明读缓冲 ⇒ 响亮失败回退 CPU，不静默错值。
+    // OFF 轨三方恒 fp32、ON 轨正常链路 x̂=dy=fp16 且 mean/var 恒 fp32 ⇒ 均通过。
+    if (resident_shape_ok &&
+        (gpu_xhat_.dtype() != bdt ||
+         gpu_stats_mean_.dtype() != gpu::GpuDType::fp32 ||
+         gpu_stats_var_.dtype() != gpu::GpuDType::fp32)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "BN backward GPU: 驻留缓冲与 dy 存储精度错配（fp16/fp32 混用），回退 CPU");
+    }
+    const bool resident_ok = resident_shape_ok;
     if (!resident_ok && (cached_batch_mean_.size() != C || cached_batch_var_.size() != C)) {
         // GPU 前向未产生 batch 统计（如未走 GPU 前向），回退 CPU backward
         return mylib::result<gpu::GpuTensor>::failure(
@@ -726,14 +822,14 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
 
     gpu::GpuTensor gpu_x, gpu_mean, gpu_var;
     if (resident_ok) {
-        // 驻留复用：直接共享前向产出的 GPU 缓冲（零传输）
+        // 驻留复用：直接共享前向产出的 GPU 缓冲（零传输；dtype 已过上方防线）
         gpu_x = gpu_xhat_.share_buffer();
         gpu_mean = gpu_stats_mean_.share_buffer();
         gpu_var = gpu_stats_var_.share_buffer();
     } else {
-        // CPU 前向链路：上传 CPU 反向缓存一次
+        // CPU 前向链路：上传 CPU 反向缓存一次（x̂ 随 bdt，mean/var 恒 fp32）
         gpu::GpuTensor tmp_x, tmp_mean, tmp_var;
-        if (!upload_tensor(tmp_x, cached_xhat_) ||
+        if (!upload_tensor(tmp_x, cached_xhat_, bdt) ||
             !upload(tmp_mean, cached_batch_mean_) || !upload(tmp_var, cached_batch_var_)) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, "backward GPU 上传失败");
@@ -743,11 +839,13 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
         gpu_var = std::move(tmp_var);
     }
 
-    // 分配输出
+    // 分配输出（P3 §5.2：dX 为激活系随 dy；dgamma/dbeta 参数梯度小缓冲恒显式 fp32）
     gpu::GpuTensor gpu_dx, gpu_dgamma, gpu_dbeta;
-    if (!ctx.allocate_gpu_tensor(gpu_dx, EC, LayoutKind::image) ||
-        !ctx.allocate_gpu_tensor(gpu_dgamma, C, LayoutKind::image) ||
-        !ctx.allocate_gpu_tensor(gpu_dbeta, C, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dx, EC, LayoutKind::image, bdt) ||
+        !ctx.allocate_gpu_tensor(gpu_dgamma, C, LayoutKind::image,
+                                 gpu::GpuDType::fp32) ||
+        !ctx.allocate_gpu_tensor(gpu_dbeta, C, LayoutKind::image,
+                                 gpu::GpuDType::fp32)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward GPU 输出分配失败");
     }
@@ -758,12 +856,20 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
     std::memcpy(&eps_bits, &eps_, sizeof(float));
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_bn_backward_hlsl
-        : gpu::shaders::k_bn_backward_glsl;
+    {
+        // P3：三轴选择（backend × dy 存储精度）；fp16 name 自动带 `_fp16` 后缀（R6）
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_bn_backward_glsl,
+            gpu::shaders::k_bn_backward_fp16_glsl,
+            gpu::shaders::k_bn_backward_hlsl,
+            gpu::shaders::k_bn_backward_fp16_hlsl,
+            "bn_backward",
+            ctx.backend() == rhi::backend_type::directx12, bdt);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "bn_backward";
     cfg.push_constants = {
         static_cast<uint32_t>(C), static_cast<uint32_t>(EC), eps_bits, static_cast<uint32_t>(spatial)
     };
@@ -861,7 +967,11 @@ mylib::result<Tensor> BatchNormOperator::backward_gpu_impl(const Tensor& grad_ou
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
     gpu::GpuTensor gpu_dy;
-    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image)) {
+    // P3：dy 上传按反向锚（=前向驻留缓存 dtype，无驻留取 active_dtype）——
+    // 保证 ON 轨选中 fp16 变体且与驻留 x̂ 同轴；OFF 轨锚恒 fp32 与改前逐位一致。
+    //（与 dense/conv2d 反向 dy 上传同约定，gpu_operator.h backward_anchor_dtype）
+    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image,
+                                 backward_anchor_dtype())) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }

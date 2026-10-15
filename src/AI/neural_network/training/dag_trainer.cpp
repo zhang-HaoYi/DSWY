@@ -23,6 +23,8 @@
 
 #include "AI/neural_network/training/optimizer.h"
 #include "AI/neural_network/training/lr_scheduler.h"
+// 混合精度 P1：动态 loss scaler（GradScaler 式，纯 fp32 可测；autocast=0 ⇒ S≡1 短路）
+#include "AI/neural_network/training/grad_scaler.h"
 #include "AI/neural_network/versioning/checkpoint_io.h"
 
 // ConcatOperator 有多输入接口
@@ -270,6 +272,16 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     }
     compute::precision_scope precision_scope(autocast_gpu);
 
+    // ── loss scaling 状态（P1，run 入口一次性初始化）──
+    // 门与 precision_scope 同源：仅 autocast 且非 CPU 生效；autocast=0（缺省）
+    // ⇒ enabled=false ⇒ S≡1 恒等 ⇒ 下方缩放两处 `if (S!=1)` 与解除点 `if (enabled)`
+    // 整段短路 ⇒ OFF 轨运算顺序与改前逐位一致、零额外浮点运算（C1 铁律）。
+    // autocast=1 && CPU：precision_scope 已打告警 no-op，scaler 同步不启用
+    // ⇒ 训练结果与 autocast=0 逐位一致（P2-③ 告警用例在盯）。
+    internal::GradScaler grad_scaler;
+    grad_scaler.configure(cfg.loss_scale_init, cfg.loss_scale_growth_interval,
+                          autocast_gpu);
+
     auto& operators = dag_state_->dag->operators;
 
     // 配置驱动分配器：将 cfg 的可选显式覆盖 + assigner_params 下发到 Yolov8Loss。
@@ -331,12 +343,17 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     Optimizer optimizer(ocfg);
 
     // 注册所有算子的可训练参数到 Optimizer
+    // P1：同一份指针同步收集进 train_params，供 loss scaler 解除点 ÷S/扫描/置零消费
+    //（与 optimizer.step 消费的注册表同源，防两清单漂移）
+    std::vector<Parameter*> train_params;
     for (auto& op : operators) {
-        auto added = optimizer.add_parameters(op->parameters());
+        const std::vector<Parameter*>& op_params = op->parameters();
+        auto added = optimizer.add_parameters(op_params);
         if (!added.ok()) {
             result.message = "DAGTrainer::run: 参数注册失败（" + added.message() + "）";
             return mylib::result<TrainResult>::success(std::move(result));
         }
+        train_params.insert(train_params.end(), op_params.begin(), op_params.end());
     }
 
     // ── 创建 LRScheduler ──
@@ -426,7 +443,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (disp && disp->is_batching()) return false;
             if (cpu_t.size() == 0 || cpu_t.ndim() == 0) return false;
             gpu::GpuTensor gt;
-            if (!ctx.allocate_gpu_tensor(gt, cpu_t.size(), layout)) return false;
+            // P2：预传 dep 是链路入口之一 ⇒ 存储随精度状态（OFF 恒 fp32 零变化）
+            if (!ctx.allocate_gpu_tensor(gt, cpu_t.size(), layout, ctx.active_dtype())) return false;
             gt.set_host(cpu_t.values(), layout);
             gt.set_shape(std::vector<size_t>(cpu_t.shape().begin(), cpu_t.shape().end()));
             {
@@ -474,8 +492,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         }
                     }
                     if (source_will_gpu && input_4d.size() > 0) {
+                        // P2：源输入上传是全链入口（转换收口①消费点）⇒ 存储随精度状态
                         if (ctx.allocate_gpu_tensor(input_gpu, input_4d.size(),
-                                                    LayoutKind::image)) {
+                                                    LayoutKind::image,
+                                                    ctx.active_dtype())) {
                             input_gpu.set_host(input_4d.values(), LayoutKind::image);
                             if (input_4d.ndim() > 0) {
                                 std::vector<size_t> shape(input_4d.shape().begin(),
@@ -859,7 +879,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     const Tensor& g_cpu = dag_state_->grad_router.get(last_name);
                     if (g_cpu.size() > 0 && g_cpu.ndim() > 0) {
                         gpu::GpuTensor g_gpu;
-                        if (ctx.allocate_gpu_tensor(g_gpu, g_cpu.size(), LayoutKind::image)) {
+                        // P2：终端梯度（fp32 清洗 + ×S 后）上传进反向链 ⇒ 存储随精度
+                        // 状态（ON 时转换收口①：fp32×S → packed fp16，方案 §3.1/§4）
+                        if (ctx.allocate_gpu_tensor(g_gpu, g_cpu.size(), LayoutKind::image,
+                                                    ctx.active_dtype())) {
                             g_gpu.set_host(g_cpu.values(), LayoutKind::image);
                             g_gpu.set_shape(
                                 std::vector<size_t>(g_cpu.shape().begin(),
@@ -949,7 +972,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 const Tensor up_cpu = dag_state_->grad_router.get_as_cpu(up);
                 if (up_cpu.size() == 0 || up_cpu.ndim() == 0) continue;
                 gpu::GpuTensor up_gpu;
-                if (!dctx.allocate_gpu_tensor(up_gpu, up_cpu.size(), LayoutKind::image)) continue;
+                // P2：drain 预传（消费者未定）⇒ 存储随精度状态；与某消费者锚不一致
+                // 时由该算子 backward_gpu_tensor 的 dtype 守卫回退 CPU（安全不静默）
+                if (!dctx.allocate_gpu_tensor(up_gpu, up_cpu.size(), LayoutKind::image,
+                                              dctx.active_dtype())) continue;
                 up_gpu.set_host(up_cpu.values(), LayoutKind::image);
                 up_gpu.set_shape(up_cpu.shape());
                 {
@@ -1043,8 +1069,11 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     // ② 设备一致性（自上传）：GPU 侧无 → **关批窗口**预上传（批外，P2-4）
                     if (!have_grad && ctx.available() && dag_state_->grad_router.has(op_name)) {
                         const Tensor& g_cpu = dag_state_->grad_router.get(op_name);
+                        // P2：dy 存储随本算子反向锚（与 backward_gpu_tensor 同轴——
+                        // 前向驻留缓存 dtype / 否则精度状态；OFF 恒 fp32 零变化）
+                        const gpu::GpuDType gdt = gop->backward_anchor_dtype();
                         if (g_cpu.size() > 0 && g_cpu.ndim() > 0 &&
-                            ctx.allocate_gpu_tensor(g_grad, g_cpu.size(), LayoutKind::image)) {
+                            ctx.allocate_gpu_tensor(g_grad, g_cpu.size(), LayoutKind::image, gdt)) {
                             g_grad.set_host(g_cpu.values(), LayoutKind::image);
                             g_grad.set_shape(g_cpu.shape());
                             // 先确保批关闭（Prologue 后未开批 / 上一算子关批后），上传不进 batch_io
@@ -1090,9 +1119,12 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                                 const Tensor up_cpu =
                                     dag_state_->grad_router.get_as_cpu(upstream_pre);
                                 gpu::GpuTensor up_gpu;
+                                // P2：预传的上游梯度将与本层 gpu_dx 在 add_gpu 配对累加
+                                // ⇒ 存储随 g_grad（=本层反向锚），防双操作数 dtype 错配
                                 if (up_cpu.size() > 0 && up_cpu.ndim() > 0 &&
                                     ctx.allocate_gpu_tensor(up_gpu, up_cpu.size(),
-                                                             LayoutKind::image)) {
+                                                             LayoutKind::image,
+                                                             g_grad.dtype())) {
                                     up_gpu.set_host(up_cpu.values(), LayoutKind::image);
                                     up_gpu.set_shape(up_cpu.shape());
                                     bool up_ok = false;
@@ -1153,8 +1185,12 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                                     return dag_state_->grad_router.get_as_cpu(upstream_name);
                                 }();
                                 gpu::GpuTensor up_gpu;
+                                // P2：case2 上传的上游梯度与 gpu_dx 在 add_gpu 配对
+                                // ⇒ 存储随 gpu_dx（防双操作数 dtype 错配）
                                 if (up_cpu.size() > 0 && up_cpu.ndim() > 0 &&
-                                    ctx.allocate_gpu_tensor(up_gpu, up_cpu.size(), LayoutKind::image)) {
+                                    ctx.allocate_gpu_tensor(up_gpu, up_cpu.size(),
+                                                             LayoutKind::image,
+                                                             gpu_dx.dtype())) {
                                     up_gpu.set_host(up_cpu.values(), LayoutKind::image);
                                     up_gpu.set_shape(up_cpu.shape());
                                     {
@@ -1660,6 +1696,15 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     }  // ← two_pass / 旧路径分支结束
                     }  // ← cpu_taa_loss 计时结束
 
+                    // ── loss scaling 缩放点①（P1，唯一）：grad_all 已完成 isfinite
+                    //    清洗 + ×1/nb 批均值化，store 前整块 ×S（fp32 一遍扫）。
+                    //    S==1（OFF 轨 autocast=0）⇒ if 分支整段短路、零运算，
+                    //    与改前逐位一致（C1 铁律）；ON 轨放大后的终端梯度经 Prologue
+                    //    上传进入反向链，下溢被 S 抬出 fp16 下溢区（方案 §4）。──
+                    if (grad_scaler.scale() != 1.0f) {
+                        grad_scaler.scale_buffer(grad_all);
+                    }
+
                     // ── 整批梯度一次反向（R1：grad_all 已乘 1/nb 为批均值梯度，
                     //    参数梯度纯累积语义不变，不再二次除 batch）──
                     dag_state_->grad_router.store(last_name, Tensor({total_all}, std::move(grad_all)));
@@ -1733,6 +1778,12 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             for (size_t i = 0; i < gn; ++i) gd[i] *= inv_nb;
                         }
                     }
+                    // ── loss scaling 缩放点②（P1，唯一，非检测分支）：×1/nb 块之后、
+                    //    store 前整块 ×S（fp32 一遍扫）。S==1（OFF 轨）⇒ if 分支
+                    //    整段短路、零运算，与改前逐位一致（C1 铁律）。──
+                    if (grad_scaler.scale() != 1.0f) {
+                        grad_scaler.scale_buffer(grad_4d.data(), grad_4d.size());
+                    }
                     dag_state_->grad_router.store(last_name, grad_4d);
                     if (!backward_once(last_name)) {
                         return mylib::result<TrainResult>::success(std::move(result));
@@ -1740,13 +1791,31 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 }
             }
 
+            // ── loss scaling 解除点（P1，唯一）：全部 backward_once 完成后、
+            //    optimizer.step() 之前——先 ÷S 再让 step 首部 compute_clip_scale_
+            //    做 NaN/inf 置零与 max_grad_norm 范数裁剪，否则裁剪阈值语义被放大
+            //    S 倍，且 step 内置零会毁掉 inf 信号（方案 §4.2 硬理由）。
+            //    enabled=false（OFF 轨 autocast=0，S≡1）⇒ 整段短路，step 路径
+            //    与改前逐位一致（C1 铁律）；ON 轨非有限 → 梯度已全置零 + S 减半，
+            //    本步跳过 step（直接 zero_grad）——丢步分支。──
+            bool scaler_skip_step = false;
+            if (grad_scaler.enabled()) {
+                if (!grad_scaler.unscale_and_check(train_params)) {
+                    scaler_skip_step = true;
+                }
+            }
+
             // ── 优化器更新 ──
             {
                 diagnostics::segment_timer seg("opt_step");
-                auto step_result = optimizer.step();
-                if (!step_result.ok()) {
-                    result.message = "DAGTrainer::run: 优化器 step 失败（" + step_result.message() + "）";
-                    return mylib::result<TrainResult>::success(std::move(result));
+                // scaler_skip_step 仅 ON 轨可能为真；OFF 轨恒 false ⇒ step 必执行，
+                // 与改前运算顺序逐位一致
+                if (!scaler_skip_step) {
+                    auto step_result = optimizer.step();
+                    if (!step_result.ok()) {
+                        result.message = "DAGTrainer::run: 优化器 step 失败（" + step_result.message() + "）";
+                        return mylib::result<TrainResult>::success(std::move(result));
+                    }
                 }
                 optimizer.zero_grad();
             }

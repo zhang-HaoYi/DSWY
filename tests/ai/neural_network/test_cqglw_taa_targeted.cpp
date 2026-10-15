@@ -30,6 +30,8 @@
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/training/assigner.h"
 #include "AI/neural_network/training/cqglw_taa_assigner.h"
+// P4 r1 W3③：half round-trip 贴线锚对照（F10 用例）
+#include "AI/neural_network/core/fp16.h"
 
 #include <vector>
 #include <array>
@@ -2200,6 +2202,173 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_f_min_pos_iou_filters_phase_b) {
     DEBUG_EXPECT_TRUE(rz.ok());
     DEBUG_EXPECT_TRUE(az.in_phase_b());
     DEBUG_EXPECT_EQ(rz.value().num_pos, 3);
+}
+
+// ==============================================================================
+// F10（P4 r1 W3③，追加；不动 F6-F9 既有四用例与金标）：
+// min_pos_iou=0.3 贴线锚经 half round-trip 后过滤归属对照
+// ==============================================================================
+//
+// 动机（plan §3.3③ 层(a)）：ON 轨分配器输入（pred boxes）经 float→half→float
+// 舍入后，IoU 恰在 min_pos_iou=0.3 阈值附近的贴线锚是否发生过滤归属翻转。
+// δ 取 half 在 IoU≈0.3 量级的 ulp 折算：坐标 [0.25,0.5) 段 half ulp=2^-12≈
+// 2.44e-4；box 边长 ~0.1-0.16 时面积相对扰动 ~2×ulp/边长 ≈ 3~5e-3 ⇒ IoU
+// 扰动量级 ~3e-3。构造 IoU ∈ {0.3±0.002, 0.3±0.005, 0.3±0.01} 六点带。
+//
+// 断言口径（紧容差纪律）：
+//   ① 全 fp32 OFF 臂：过滤归属按原始 IoU 与 0.3 比较（手算金标）；
+//   ② ON 臂（boxes half round-trip 后）：过滤归属与 OFF 一致，
+//      或差异**可归因**——即 OFF IoU 与 ON IoU 位于 0.3 阈值两侧
+//      （|IoU_off−0.3| 与 |IoU_on−0.3| 异号，且两侧距离均 ≤ 半 ulp 包络 5e-3）；
+//   ③ 远离边界（|IoU−0.3| > 2×ulp 包络 = 0.01）的锚必须无翻转。
+//
+// 几何：GT = (0.4,0.4,0.6,0.6)（面积 0.04），中心 (0.5,0.5)；
+// 居中框 (0.5−s, 0.5−s, 0.5+s, 0.5+s) ⇒ IoU = 4s²/0.04 = 100 s²（⊂GT 时）。
+// IoU=0.3 ⇒ s=√0.003≈0.05477226；用 s 微调生成六点带。
+DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_f_min_pos_iou_half_roundtrip_boundary) {
+    // half RNE round-trip（单源 core/fp16.h）
+    auto rt = [](float v) {
+        return core::half_bits_to_float(core::float_to_half_bits(v));
+    };
+
+    // GT 与锚心（与 F6 同款：中心 ∈ GT）
+    const std::vector<Target> gts_one = {
+        Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+    const std::vector<std::pair<float, float>> c = {{0.50f, 0.50f}};
+    const std::vector<std::vector<float>> s = {{0.0f}};
+
+    // IoU 目标带：0.3±{0.002, 0.005, 0.01} —— 用 s = sqrt(IoU/100) 生成
+    const double targets[] = {0.302, 0.298, 0.305, 0.295, 0.310, 0.290,
+                              0.250, 0.360};  // 远端对照（既有 F6 的 a1/a2 同值）
+    constexpr size_t kN = sizeof(targets) / sizeof(targets[0]);
+    constexpr float kMinPos = 0.3f;
+    // half ulp 包络：坐标 ulp≈2.44e-4、边长~0.1 ⇒ IoU 扰动 ≤5e-3（推导见头注）
+    constexpr float kUlpEnv = 5.0e-3f;
+
+    int n_flip_attributable = 0;
+    int n_flip_far = 0;
+    int n_same = 0;
+
+    for (size_t k = 0; k < kN; ++k) {
+        const double iou_target = targets[k];
+        const float s_len = static_cast<float>(std::sqrt(iou_target / 100.0));
+        // 居中框
+        const float l = 0.5f - s_len, t = 0.5f - s_len;
+        const float r = 0.5f + s_len, b = 0.5f + s_len;
+        const std::vector<std::array<float, 4>> boxes = {{l, t, r, b}};
+
+        // OFF 臂：原始 boxes（greedy_fallback=false：纯看过滤，不被兜底补入掩盖）
+        // 实测 IoU（与分配器同式 float 语义，测试内独立复算供归因）
+        auto iou_of = [&](const std::array<float, 4>& bx) {
+            const float ix1 = std::max(bx[0], 0.4f), iy1 = std::max(bx[1], 0.4f);
+            const float ix2 = std::min(bx[2], 0.6f), iy2 = std::min(bx[3], 0.6f);
+            const float inter = std::max(0.0f, ix2 - ix1) * std::max(0.0f, iy2 - iy1);
+            const float aa = std::max((bx[2] - bx[0]) * (bx[3] - bx[1]), 1e-9f);
+            const float ba = std::max((0.6f - 0.4f) * (0.6f - 0.4f), 1e-9f);
+            const float uni = aa + ba - inter;
+            return (uni > 1e-9f) ? (inter / uni) : 0.0f;
+        };
+        const float iou_off = iou_of(boxes[0]);
+
+        // ON 臂：boxes half round-trip
+        const std::array<float, 4> bx_on = {rt(l), rt(t), rt(r), rt(b)};
+        const std::vector<std::array<float, 4>> boxes_on = {bx_on};
+        const float iou_on = iou_of(bx_on);
+
+        // OFF 分配（greedy_fallback=false：唯一正样本路径 = min_pos_iou 过滤后选样）
+        CqglwTaaAssigner a_off;
+        std::map<std::string, std::any> p_off;
+        p_off["min_pos_iou"] = double(kMinPos);
+        p_off["greedy_fallback"] = false;
+        a_off.configure(p_off);
+        auto r_off = a_off.assign(c, boxes, s, gts_one);
+        DEBUG_EXPECT_TRUE(r_off.ok());
+        const bool pos_off = r_off.value().target_gt_inds[0] >= 0;
+
+        // ON 分配（同配置）
+        CqglwTaaAssigner a_on;
+        std::map<std::string, std::any> p_on;
+        p_on["min_pos_iou"] = double(kMinPos);
+        p_on["greedy_fallback"] = false;
+        a_on.configure(p_on);
+        auto r_on = a_on.assign(c, boxes_on, s, gts_one);
+        DEBUG_EXPECT_TRUE(r_on.ok());
+        const bool pos_on = r_on.value().target_gt_inds[0] >= 0;
+
+        // 归因判定
+        const bool flip = (pos_off != pos_on);
+        const bool off_above = (iou_off >= kMinPos);
+        const bool on_above  = (iou_on  >= kMinPos);
+        const bool straddle = (off_above != on_above);
+        const float d_off = std::fabs(iou_off - kMinPos);
+        const float d_on  = std::fabs(iou_on  - kMinPos);
+        const bool far_from_boundary =
+            (d_off > 2.0f * kUlpEnv) && (d_on > 2.0f * kUlpEnv);
+
+        std::printf("MPIOU_RT k=%zu target=%.3f s=%.7f iou_off=%.9g iou_on=%.9g "
+                    "d_off=%.3g d_on=%.3g pos_off=%d pos_on=%d flip=%d "
+                    "straddle=%d far=%d\n",
+                    k, iou_target, s_len, iou_off, iou_on,
+                    d_off, d_on, int(pos_off), int(pos_on), int(flip),
+                    int(straddle), int(far_from_boundary));
+
+        if (!flip) {
+            ++n_same;
+            // ③ 远离边界必须无翻转（已由 !flip 满足，此处额外断言远端过滤语义）
+            if (far_from_boundary) {
+                // 远端：过滤归属必须与 OFF IoU vs 0.3 的比较一致
+                DEBUG_EXPECT_EQ(pos_off, off_above);
+                DEBUG_EXPECT_EQ(pos_on,  off_above);
+            }
+        } else if (straddle && d_off <= kUlpEnv && d_on <= kUlpEnv) {
+            // ② 可归因翻转：IoU 跨阈值且两侧距离均在 half ulp 包络内
+            ++n_flip_attributable;
+        } else {
+            // 不可解释翻转 = 红
+            ++n_flip_far;
+            std::printf("MPIOU_RT_UNEXPLAINED k=%zu iou_off=%.9g iou_on=%.9g\n",
+                        k, iou_off, iou_on);
+        }
+    }
+
+    std::printf("MPIOU_RT_SUMMARY same=%d attributable_flip=%d unexplained=%d\n",
+                n_same, n_flip_attributable, n_flip_far);
+    // 不可解释翻转必须为 0
+    DEBUG_EXPECT_EQ(n_flip_far, 0);
+    // 至少覆盖到「有贴线点」（0.3±0.002 段）——若全部 half-exact 也允许，
+    // 但需打印归因说明（本构造的 s_len 多为非 half-exact，预期有舍入发生）
+    DEBUG_EXPECT_TRUE(n_same + n_flip_attributable == static_cast<int>(kN));
+
+    // ── 手算金标对照（远端两点，与 F6 既有几何同值）──
+    // IoU=0.25 < 0.3 ⇒ 被滤（num_pos 后经兜底仍可能=1，看 target_inds）
+    // IoU=0.36 ≥ 0.3 ⇒ 保留。此处只断言过滤方向（远端 half 恰好可表示或
+    // 舍入后不跨阈值）。
+    {
+        const float sl025 = std::sqrt(0.25f / 100.0f);
+        const std::vector<std::array<float, 4>> b025 = {
+            {0.5f - sl025, 0.5f - sl025, 0.5f + sl025, 0.5f + sl025}};
+        CqglwTaaAssigner a;
+        std::map<std::string, std::any> p;
+        p["min_pos_iou"] = 0.3;
+        p["greedy_fallback"] = false;  // 关兜底，纯看过滤
+        a.configure(p);
+        auto r = a.assign(c, b025, s, gts_one);
+        DEBUG_EXPECT_TRUE(r.ok());
+        DEBUG_EXPECT_EQ(r.value().target_gt_inds[0], -1);  // 0.25 被滤
+    }
+    {
+        const float sl036 = std::sqrt(0.36f / 100.0f);
+        const std::vector<std::array<float, 4>> b036 = {
+            {0.5f - sl036, 0.5f - sl036, 0.5f + sl036, 0.5f + sl036}};
+        CqglwTaaAssigner a;
+        std::map<std::string, std::any> p;
+        p["min_pos_iou"] = 0.3;
+        p["greedy_fallback"] = false;
+        a.configure(p);
+        auto r = a.assign(c, b036, s, gts_one);
+        DEBUG_EXPECT_TRUE(r.ok());
+        DEBUG_EXPECT_EQ(r.value().target_gt_inds[0], 0);   // 0.36 保留
+    }
 }
 
 // ==============================================================================

@@ -89,7 +89,8 @@ private:
     void allocate_params(size_t in_features, size_t out_features);
 
     // GPU 权重驻留：检查版本号/尺寸，未变则复用缓存（零重传），变化则重传
-    mylib::result<void> ensure_params_on_gpu(LayoutKind layout);
+    mylib::result<void> ensure_params_on_gpu(
+        LayoutKind layout, gpu::GpuDType dtype = gpu::GpuDType::fp32);
 
     size_t in_features_ = 0;        // 输入特征数
     size_t out_features_ = 0;       // 输出特征数

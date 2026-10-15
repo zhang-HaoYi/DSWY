@@ -92,7 +92,10 @@ namespace directx12 {
                             hr = D3D12CreateDevice(dxgi_adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&m_device));
                             if (SUCCEEDED(hr)) {
                                 m_selected_gpu_name = result.selected_name;
-                                print(MES::_inf, "<DX12_Context> 已选择GPU: " + result.selected_name);
+                                // GPU选择信息合并为多行块输出（格式对齐 <OpenGL_Context> 多行风格）
+                                print(MES::_inf, "<DX12_Context> GPU选择信息:");
+                                print(MES::_inf, "  - 模式: " + selector.selection_mode_to_string(config.mode));
+                                print(MES::_inf, "  - GPU: " + result.selected_name + " (索引: " + std::to_string(result.selected_index) + ")");
                             }
                         }
                     }
@@ -743,6 +746,12 @@ namespace directx12 {
                 return false;
             }
 
+            // 三队列全部创建成功后统一输出信息块（格式对齐 <OpenGL_Context> 多行风格）
+            print(MES::_inf, "<DX12_Context> 队列创建信息:");
+            print(MES::_inf, "  - 直接队列");
+            print(MES::_inf, "  - 计算队列");
+            print(MES::_inf, "  - 拷贝队列");
+
             return true;
         }
 
@@ -833,7 +842,8 @@ namespace directx12 {
                 return false;
             }
 
-            print(MES::_inf, std::string("<DX12_Context> 已创建") + name);
+            // 逐队列创建细节降级为 _log（默认过滤但写盘，控制台由"队列创建信息"块统一输出）
+            print(MES::_log, std::string("<DX12_Context> 已创建") + name);
             return true;
         }
 

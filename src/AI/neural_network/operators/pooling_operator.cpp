@@ -14,6 +14,8 @@
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/pooling_shader.h"
+// P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 
 #include <algorithm>
@@ -126,19 +128,27 @@ mylib::result<gpu::GpuTensor> pool_forward_gpu_impl(
     size_t out_elements = out_c * out_h * out_w;
 
     // 分配输出 GPU 缓冲（大图保护：分配失败静默回退）
+    // P2：输出存储随输入 dtype（混合链自洽；OFF 轨恒 fp32 零变化）
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout(), input.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_pooling_2x2_hlsl
-        : gpu::shaders::k_pooling_2x2_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_pooling_2x2_glsl,
+            gpu::shaders::k_pooling_2x2_fp16_glsl,
+            gpu::shaders::k_pooling_2x2_hlsl,
+            gpu::shaders::k_pooling_2x2_fp16_hlsl,
+            (mode == 0u) ? "max_pool_2x2" : "avg_pool_2x2",
+            ctx.backend() == rhi::backend_type::directx12, input.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = (mode == 0u) ? "max_pool_2x2" : "avg_pool_2x2";
     cfg.push_constants = {
         static_cast<uint32_t>(in_h),   // in_h：输入单图高
         static_cast<uint32_t>(in_w),   // in_w：输入单图宽
@@ -196,18 +206,26 @@ mylib::result<gpu::GpuTensor> pool_forward_general_gpu_impl(
     size_t out_elements = bc * out_h * out_w;
 
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+    // P2：输出存储随输入 dtype（同 2x2 快路径）
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout(), input.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_pooling_general_hlsl
-        : gpu::shaders::k_pooling_general_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_pooling_general_glsl,
+            gpu::shaders::k_pooling_general_fp16_glsl,
+            gpu::shaders::k_pooling_general_hlsl,
+            gpu::shaders::k_pooling_general_fp16_hlsl,
+            (mode == 0u) ? "max_pool_general" : "avg_pool_general",
+            ctx.backend() == rhi::backend_type::directx12, input.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = (mode == 0u) ? "max_pool_general" : "avg_pool_general";
     cfg.push_constants = {
         static_cast<uint32_t>(in_h),
         static_cast<uint32_t>(in_w),
@@ -261,8 +279,12 @@ mylib::result<Tensor> maxpool_backward_gpu_impl(
     size_t bc = input_cache.element_count() / (in_h * in_w);
     size_t in_elements = input_cache.element_count();
 
+    // P2：反向存储轴 = 前向输入缓存 dtype（本核读 x 作为 packed 的判据）；
+    // dy/dx 分配随轴（OFF 恒 fp32 零变化），x/dy 一致性由轴统一
+    const gpu::GpuDType bdt = input_cache.dtype();
+
     gpu::GpuTensor grad_input;
-    if (!ctx.allocate_gpu_tensor(grad_input, in_elements, grad_output.layout())) {
+    if (!ctx.allocate_gpu_tensor(grad_input, in_elements, grad_output.layout(), bdt)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -277,7 +299,7 @@ mylib::result<Tensor> maxpool_backward_gpu_impl(
     }
 
     gpu::GpuTensor gpu_grad_out;
-    if (!ctx.allocate_gpu_tensor(gpu_grad_out, grad_output.size(), grad_output.layout())) {
+    if (!ctx.allocate_gpu_tensor(gpu_grad_out, grad_output.size(), grad_output.layout(), bdt)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -292,12 +314,19 @@ mylib::result<Tensor> maxpool_backward_gpu_impl(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_maxpool_backward_hlsl
-        : gpu::shaders::k_maxpool_backward_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_maxpool_backward_glsl,
+            gpu::shaders::k_maxpool_backward_fp16_glsl,
+            gpu::shaders::k_maxpool_backward_hlsl,
+            gpu::shaders::k_maxpool_backward_fp16_hlsl,
+            "maxpool_backward",
+            ctx.backend() == rhi::backend_type::directx12, bdt);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "maxpool_backward";
     cfg.push_constants = {
         static_cast<uint32_t>(in_h),
         static_cast<uint32_t>(in_w),
@@ -351,8 +380,12 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
     size_t bc = grad_output.size() / (out_h * out_w);
     size_t in_elements = bc * in_h * in_w;
 
+    // P2：本核只读 dy、写 dx（无前向缓存参与）⇒ 轴 = 精度状态（OFF 恒 fp32）；
+    // dy 上传/下载边界各自转换，内部自洽即可
+    const gpu::GpuDType bdt = ctx.active_dtype();
+
     gpu::GpuTensor grad_input;
-    if (!ctx.allocate_gpu_tensor(grad_input, in_elements, grad_output.layout())) {
+    if (!ctx.allocate_gpu_tensor(grad_input, in_elements, grad_output.layout(), bdt)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -367,7 +400,7 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
     }
 
     gpu::GpuTensor gpu_grad_out;
-    if (!ctx.allocate_gpu_tensor(gpu_grad_out, grad_output.size(), grad_output.layout())) {
+    if (!ctx.allocate_gpu_tensor(gpu_grad_out, grad_output.size(), grad_output.layout(), bdt)) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -382,12 +415,19 @@ mylib::result<Tensor> avgpool_backward_gpu_impl(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_avgpool_backward_hlsl
-        : gpu::shaders::k_avgpool_backward_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_avgpool_backward_glsl,
+            gpu::shaders::k_avgpool_backward_fp16_glsl,
+            gpu::shaders::k_avgpool_backward_hlsl,
+            gpu::shaders::k_avgpool_backward_fp16_hlsl,
+            "avgpool_backward",
+            ctx.backend() == rhi::backend_type::directx12, bdt);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "avgpool_backward";
     cfg.push_constants = {
         static_cast<uint32_t>(in_h),
         static_cast<uint32_t>(in_w),
@@ -1063,8 +1103,17 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
     //   **绕过 `run_gpu_forward`** 的前向路径（如 `MaxPoolOperator::forward()` 这条纯 CPU 口 ——
     //   SPPF 的 CPU 前向正是直接调 `mp1_/mp2_/mp3_->forward(...)`）**仍不受**基类入口失效的约束。〕
     // dx 必须预置零（散射式反向：未被任何窗口命中的位置要保持 0）
+    // P2 存储一致性守卫：dy 与前向输入缓存 dtype 不一致（混合链）⇒ 回退 CPU；
+    // 一致时反向轴 = dy dtype（dx/zeros/dy 分配与着色器变体同轴，OFF 恒 fp32）
+    if (gpu_input_cache_.has_gpu_buffer() &&
+        grad_output.dtype() != gpu_input_cache_.dtype()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "MaxPool backward GPU: dy 与前向输入缓存存储精度不一致，回退 CPU");
+    }
+    const gpu::GpuDType bdt = grad_output.dtype();
     gpu::GpuTensor gpu_dx;
-    if (!ctx.allocate_gpu_tensor(gpu_dx, in_elements, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dx, in_elements, LayoutKind::image, bdt)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -1101,12 +1150,19 @@ mylib::result<gpu::GpuTensor> MaxPoolOperator::backward_gpu_tensor(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_maxpool_backward_hlsl
-        : gpu::shaders::k_maxpool_backward_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_maxpool_backward_glsl,
+            gpu::shaders::k_maxpool_backward_fp16_glsl,
+            gpu::shaders::k_maxpool_backward_hlsl,
+            gpu::shaders::k_maxpool_backward_fp16_hlsl,
+            "maxpool_backward",
+            ctx.backend() == rhi::backend_type::directx12, bdt);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "maxpool_backward";
     cfg.push_constants = {
         static_cast<uint32_t>(in_h),
         static_cast<uint32_t>(in_w),
@@ -1522,8 +1578,10 @@ mylib::result<gpu::GpuTensor> AvgPoolOperator::backward_gpu_tensor(
     const size_t in_elements = gpu_input_cache_.element_count();
     const size_t bc = in_elements / (in_h * in_w);
 
+    // P2：本入口只读 dy、写 dx（不绑 x/y）⇒ 轴 = dy dtype（dx/zeros 随轴，OFF 恒 fp32）
+    const gpu::GpuDType bdt = grad_output.dtype();
     gpu::GpuTensor gpu_dx;
-    if (!ctx.allocate_gpu_tensor(gpu_dx, in_elements, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dx, in_elements, LayoutKind::image, bdt)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -1554,12 +1612,19 @@ mylib::result<gpu::GpuTensor> AvgPoolOperator::backward_gpu_tensor(
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_avgpool_backward_hlsl
-        : gpu::shaders::k_avgpool_backward_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_avgpool_backward_glsl,
+            gpu::shaders::k_avgpool_backward_fp16_glsl,
+            gpu::shaders::k_avgpool_backward_hlsl,
+            gpu::shaders::k_avgpool_backward_fp16_hlsl,
+            "avgpool_backward",
+            ctx.backend() == rhi::backend_type::directx12, bdt);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "avgpool_backward";
     cfg.push_constants = {
         static_cast<uint32_t>(in_h),
         static_cast<uint32_t>(in_w),

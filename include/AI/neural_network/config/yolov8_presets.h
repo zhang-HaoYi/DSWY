@@ -119,6 +119,13 @@ namespace AI::neural_network::yolov8::presets {
 // ============================================================================
 // YOLOV8n 官方参数版 - w=0.25 d=0.33
 // channels=[16,32,64,128,256]  backbone repeats=[1,2,2,1] head repeats=[1,1,1,1]
+// 转置对齐增补：sppf mid_channels=128（官方 SPPF 内部中间通道 = c//2）；
+// detect branch_depth=3 + 分支通道 reg=[64,64,64] cls=[64,64,64]
+// （Ultralytics v8Detect 的 c2/c3 由 ch[0] 单次计算、三尺度共用：
+//   c2=max(16, ch[0]/4, reg_max*4)=max(16,64/4,64)=64、
+//   c3=max(ch[0], min(nc,100))=max(64,80)=64，
+//   `for x in ch` 仅改变各分支首层 Conv 输入通道；yolov8n ch=[64,128,256]
+//   故三尺度 reg/cls 分支通道均预设 64/64）—— 两处均为官方 yolov8n 对齐取值。
 //
 // Backbone (10 ops):
 //   0:conv_1(3→16,s2) 1:conv_2(16→32,s2) 2:c2f_1(32,n=1) 3:conv_3(32→64,s2)
@@ -156,7 +163,7 @@ inline constexpr char YOLOV8N_JSON[] = R"({
     {"type": "silu", "name": "silu_5"},
     {"type": "c2f", "name": "c2f_4", "params": {"in_channels": 256, "out_channels": 256, "n": 1, "shortcut": true}},
 
-    {"type": "sppf", "name": "sppf", "params": {"in_channels": 256, "out_channels": 256, "kernel_size": 5}},
+    {"type": "sppf", "name": "sppf", "params": {"in_channels": 256, "out_channels": 256, "kernel_size": 5, "mid_channels": 128}},
 
     {"type": "upsample", "name": "up_1", "params": {"scale_factor": 2, "mode": "nearest"}},
     {"type": "concat", "name": "concat_1", "params": {"dim": 1}},
@@ -178,7 +185,7 @@ inline constexpr char YOLOV8N_JSON[] = R"({
     {"type": "concat", "name": "concat_4", "params": {"dim": 1}},
     {"type": "c2f", "name": "c2f_8", "params": {"in_channels": 384, "out_channels": 256, "n": 1, "shortcut": false}},
 
-    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [64, 128, 256], "num_classes": "auto", "reg_max": 16}}
+    {"type": "detect_head", "name": "detect", "params": {"in_channels_list": [64, 128, 256], "num_classes": "auto", "reg_max": 16, "branch_depth": 3, "reg_branch_channels": [64, 64, 64], "cls_branch_channels": [64, 64, 64]}}
   ])" MYLIB_YOLOV8_SHARED_TAIL;
 
 // ============================================================================
