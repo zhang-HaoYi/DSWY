@@ -968,6 +968,29 @@ target_compile_options(test_gpu_cpu_benchmark_dx12 PRIVATE $<$<CXX_COMPILER_ID:M
 add_test(NAME test_gpu_cpu_benchmark_dx12 COMMAND test_gpu_cpu_benchmark_dx12)
 
 # ------------------------------------------------------------------------------
+# 训练期显存水位+缓冲池统计逐 epoch 基线探针（GL/DX12 各 30 轮，[vram-baseline] 行）
+# 补链照抄 test_gpu_cpu_benchmark 条目（含其口径）：
+#   - 库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号 → WHOLE_ARCHIVE mylib_rhi_opengl
+#   - RHI 全局存在性宏符号面补链（2026-10-10 口径，见 tests/rhi/CMakeLists.txt 注释段）：
+#     触达 backend_registry::instance()/create 的 TU 在 WIN32 须链全部已构建后端 → dx12
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_vram_pool_baseline
+    SOURCES test_vram_pool_baseline.cpp
+    DEPENDS ai_neural_network debug_test parser rhi
+)
+target_link_libraries(test_vram_pool_baseline PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_vram_pool_baseline PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_vram_pool_baseline PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_vram_pool_baseline COMMAND test_vram_pool_baseline)
+
+# ------------------------------------------------------------------------------
 # ModelManager 测试（header-only 模型管理：ONNX/JSON 保存加载 + 列表/存在/删除/验证目录）
 # ------------------------------------------------------------------------------
 mylib_add_executable(

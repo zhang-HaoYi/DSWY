@@ -1966,6 +1966,12 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
         }
 
+        // ── 纯观测钩子（TrainConfig::on_epoch_end，缺省 nullptr 零行为变化）：
+        // checkpoint/val/best 导出等 epoch 事件全部完成之后、下一轮开始之前回调 ──
+        if (cfg.on_epoch_end) {
+            cfg.on_epoch_end(epoch + 1);
+        }
+
     }
 
     // 计算高级指标

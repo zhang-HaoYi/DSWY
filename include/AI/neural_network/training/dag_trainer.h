@@ -21,6 +21,7 @@
 #include <map>
 #include <any>
 #include <optional>
+#include <functional>
 
 #include "mylib/result.hpp"
 #include "AI/neural_network/core/config.h"
@@ -156,6 +157,12 @@ struct TrainConfig {
         bool include_metrics = true;
         bool include_timing = true;
     } report_cfg;
+
+    // ── 纯观测钩子，缺省 nullptr 零行为变化 ──
+    // 每个 epoch 循环体末尾（checkpoint/验证/best 导出等 epoch 事件之后、下一 epoch
+    // 开始之前）调用一次，参数=已完成轮数（1-based）。仅观测（如逐 epoch 显存水位
+    // 采样），判空后调用，不改变任何既有控制流/时序语义。
+    std::function<void(int)> on_epoch_end;
 };
 
 // DAG 训练结果

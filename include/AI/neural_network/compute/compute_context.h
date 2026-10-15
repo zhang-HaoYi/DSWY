@@ -127,6 +127,11 @@ public:
     std::shared_ptr<rhi::device> device() const { return device_; }
     rhi::compute_shader_dispatcher* dispatcher() const { return dispatcher_.get(); }
 
+    // 缓冲池公开访问器（逐 epoch 显存水位探针读 stats_summary 用）：
+    // 池未接入时为空 shared_ptr；只返回副本不暴露可变引用（buffer_pool 前向声明，
+    // 调用方要触成员函数须自含 rhi/buffer_pool.h 完整类型）。
+    std::shared_ptr<rhi::buffer_pool> buffer_pool() const { return buffer_pool_; }
+
     // ── 混合精度状态（P0 管道；方案 §2.2）──
     // fp16 存储激活标志：缺省 false = OFF 轨（autocast=0）与现状位级一致（C1）。
     // 仅 DAGTrainer::run 生活期内经 compute::precision_scope 置位，析构复位 false；

@@ -1,0 +1,69 @@
+# GPU 负载与显存优化 · T1 基线记录
+
+日期：2026-10-15。基线提交：`e5aae40a`（checkpoint，含用户并行 fp16/文档重组改动）。
+目的：为「GPU 负载不均衡」与「显存占用」两份审查报告的优化项（任务 T2–T12）建立可对比的优化前基线。
+
+## 环境与工况
+
+- 机器：AMD Ryzen 9 9955HX（16C/32T），GL 后端显存总 8151MB，DX12 后端 7130MB。
+- 工况 A（墙钟/fence/拆批）：`test_gpu_cpu_benchmark` / `test_gpu_cpu_benchmark_dx12`，真实单图检测数据集（123.ndjson，1 图），YOLOV8N 预设，bs=1，img 640，lr 0.01 + warmup3 + cosine，seed 42，30 轮 GPU 训练 + 30 轮推理。
+- 工况 B（显存/池）：新增 `test_vram_pool_baseline`（同工况参数，GPU 单端，无 CPU 对照臂），经 `TrainConfig::on_epoch_end` 钩子逐 epoch 采样。
+- 原始日志（本地，未入库）：`build/_baseline_bench_gl.txt`、`build/_baseline_bench_dx12.txt`、`build/_baseline_vram_gl.txt`、`build/_baseline_vram_dx12.txt`。
+
+## 墙钟与分段（工况 A，30 轮 GPU 训练）
+
+| 指标 | OpenGL | DX12 |
+|---|---|---|
+| GPU 总墙钟 | 59,527 ms | 68,226 ms |
+| prologue_upload | 897 ms | 537 ms |
+| compute_batch | 8,782 ms | 10,853 ms |
+| close_drain | **9,557 ms** | **9,668 ms** |
+| terminal_dl | 188 ms | 41 ms |
+| grad_epilogue | 2,598 ms | 222 ms |
+| cpu_taa_loss | 409 ms | 440 ms |
+| opt_step | 260 ms | 238 ms |
+| 分段合计 | 22,699 ms（38.1%） | 21,999 ms（32.2%） |
+| 未计时段（总−分段） | **36,828 ms（61.9%）** | **46,227 ms（67.8%）** |
+| fence_wait 总 / batch_tail / transfer | 368 / 368 / 0 | 3,046 / 368 / 2,678 |
+| batch_split（site） | 150（全部 bwd_grad_in） | 150（全部 bwd_grad_in） |
+| weight_reupload | 3,600 次 / 361,947,240 B | 同左 |
+| bytes_up / bytes_down | 1,102,299,240 / 1,904,100,480 | 同左 |
+| dispatch / uav_barrier | 19,920 / 21,352 | 19,920 / 21,352 |
+| loss 首→末 | 28.88→**245.87（发散，见异常）** | 28.88→5.37 ✓ |
+
+逐 epoch GPU 耗时：GL 均值 ≈1.98 s（1.5–3.1）；DX12 均值 ≈2.27 s（1.6–4.3）。
+分段占比（占分段合计）：两端 close_drain 均为最大单项（GL 42.1% / DX12 44.0%），compute_batch 次之（38.7% / 49.3%）。
+
+## 显存与池（工况 B，31 点采样 epoch=0..30）
+
+| 指标 | OpenGL | DX12 |
+|---|---|---|
+| 水位 epoch=0 | 986.7 MB（12%） | 16.1 MB（0%） |
+| 水位 epoch=1 | 1,536.3 MB（18%） | 755.0 MB（10%） |
+| 水位 epoch=30 | 1,605.5 MB（19%） | 977.4 MB（13%） |
+| 池 created | ep2 后平台 1,606 | ep2 后平台 1,606 |
+| 池 pending / free（稳态） | 180 / 750 | 180 / 750 |
+| 池 bytes | 无该字段（`vram=%` 结尾） | 356 MB（ep1）→ 581 MB 平台 |
+| 探针分段合计（ep30 累计） | 18,172 ms（close_drain 9,742 最大） | 15,832 ms（close_drain 7,340 / compute 6,613） |
+| loss 首→末 | 28.88→5.23 ✓ | 28.88→5.37 ✓ |
+
+## 基线结论（对照审查报告假设）
+
+1. **close_drain（关批排空）是分段墙钟最大单项**（两端 ≈42–44%），与负载报告第 2 条「批尾全同步」吻合，是 T5（批尾同步收窄）的直接靶点。
+2. **未计时段占总墙钟 62–68%**（每 epoch 1.2–1.5 s）。分段计时器未覆盖的候选：epoch 内数据准备/样本 get、反向内未计时杂务、epoch 事件。属 T2/T6 探查项；若数据准备为大头则是独立廉价收益。
+3. **bs=1 单图工况下池与水位在 ep2 后即进平台，无单调爬升**——显存报告第 4 条「DX12 池只进不出→占用随训练爬升」在本工况未复现（形状种类少）。高形状多样性工况（多分辨率/batch 变化）仍待 T7 上限机制保护；T7 的验收工况应包含形状多样的训练。
+4. **权重每步全量重传坐实**：30 步 × ~120 算子 = 3,600 次、~345 MB/30 步（prologue_upload 为主窗口），与负载报告第 3 条一致（T3 靶点）。
+5. **拆批恒定位 bwd_grad_in**（150 = 30 步 × 5），两端一致（T5 靶点明确）。
+6. grad_epilogue GL 2,598 ms vs DX12 222 ms，相差 11.7 倍，GL 侧梯度读回路径值得 T3/T6 顺带核对。
+
+## 异常与注意
+
+- **GL benchmark 臂 loss 发散**（epoch1 即 245.8，测试断言红）而同参 DX12 与 GL 单独探针跑（工况 B GL 28.88→5.23）均正常收敛 ⇒ 发散疑似「同进程先跑 CPU 臂再跑 GPU 臂」的交叉污染或 run 间非确定性，非 GL 路径本身必现。计时数据仍可用（发散不改变段结构量级），但 T12 对比时须固定同一工况重跑。
+- GL/DX12 的 `stats_summary` 字段不同构（GL 无 bytes），跨端池对比只比趋势不比绝对字段。
+- 工况 B 探针日志中 GL compute_batch 累计 5,259 ms 明显低于工况 A 的 8,782 ms——两工况差异（无 CPU 臂交叉/loss 正常收敛路径）待 T12 统一工况后复核。
+
+## 配套改动（本轮入库）
+
+- `TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义变化）。
+- `compute_context::buffer_pool()` 公开访问器。
+- `tests/ai/neural_network/test_vram_pool_baseline.cpp` + CMake 注册（质量门 PASS，仅 P2 注记）。
