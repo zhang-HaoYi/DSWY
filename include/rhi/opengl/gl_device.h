@@ -458,24 +458,42 @@ namespace opengl {
             void* out_data,
             size_t size
         ) override {
+            // 非法入参先于全卡等待拒绝（错误路径不付同步成本）
             if (!staging || !out_data) return false;
-
-            auto* gl_buf = dynamic_cast<gl_buffer*>(staging);
-            if (!gl_buf) return false;
-
-            // 溢出缓冲可能处于「存储已释放」状态：先分配 VRAM 再读回
-            if (!gl_buf->ensure_storage()) return false;
-
-            // 确保 GPU 计算完成后再读取
+            // 确保 GPU 计算完成后再读取（旧序为 ensure_storage 在前；溢出重分配
+            // 不产生需等待的 GPU 写——存储释放发生在回池 GPU 确认完成之后——前移无语义差）
             glMemoryBarrier(GL_ALL_BARRIER_BITS);
             glFinish();
+            return download_one_mapped(staging, out_data, size);
+        }
 
-            const void* mapped = gl_buf->map();
-            if (!mapped) return false;
-
-            std::memcpy(out_data, mapped, size);
-            gl_buf->unmap();
-
+        // ===== T3-R0.5：多缓冲合并读回（对称 DX12 download_buffers_from_gpu）=====
+        // 原先 GL 未覆写本接口 ⇒ 走 device 基类默认实现（逐条调
+        // download_buffer_from_gpu），每条各一次 glMemoryBarrier+glFinish 全卡等待；
+        // Epilogue 全网参数梯度读回（~百级缓冲/步）退化为 N 次串行全同步。
+        // 修法：循环前一次 barrier+glFinish 即已保证此前全部 GPU 写（含本批全部
+        // 目标缓冲）就绪——循环内只 map/memcpy/unmap、不发射写入/新依赖的 GPU 工作，
+        // 单上下文同线程 + 调用方串行/已关批契约下无并发命令插入 ⇒ 后续每条映射
+        // 读到的必然是已完成数据（同步正确性与旧逐条路径等价，仅去掉冗余等待）。
+        // 失败语义与旧逐条一致：中途失败即 false，已成功者保持已下载状态。
+        bool download_buffers_from_gpu(
+            const std::vector<download_request>& reqs
+        ) override {
+            if (reqs.empty()) return true;
+            if (reqs.size() == 1) {
+                return download_buffer_from_gpu(reqs[0].staging, reqs[0].out_data,
+                                               reqs[0].size);
+            }
+            // 非法入参先于全卡等待拒绝（错误路径不付同步成本）
+            for (const auto& r : reqs) {
+                if (!r.staging || !r.out_data) return false;
+            }
+            // 一次性就绪等待：覆盖本批全部目标缓冲（与单条路径同一屏障口径）
+            glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            glFinish();
+            for (const auto& r : reqs) {
+                if (!download_one_mapped(r.staging, r.out_data, r.size)) return false;
+            }
             return true;
         }
 
@@ -512,6 +530,26 @@ namespace opengl {
         }
 
     private:
+        // 单缓冲 map→memcpy→unmap（不含就绪同步；调用方须已保证该缓冲 GPU 写完成：
+        // 单条路径在调用前已 barrier+glFinish，批量路径由循环前的一次同步覆盖）
+        bool download_one_mapped(buffer* staging, void* out_data, size_t size) {
+            if (!staging || !out_data) return false;
+
+            auto* gl_buf = dynamic_cast<gl_buffer*>(staging);
+            if (!gl_buf) return false;
+
+            // 溢出缓冲可能处于「存储已释放」状态：先分配 VRAM 再读回
+            if (!gl_buf->ensure_storage()) return false;
+
+            const void* mapped = gl_buf->map();
+            if (!mapped) return false;
+
+            std::memcpy(out_data, mapped, size);
+            gl_buf->unmap();
+
+            return true;
+        }
+
         gl_context* m_context;
     };
 

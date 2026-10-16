@@ -114,6 +114,16 @@
 **bs=20 结构差**：输入上传 ~98MB/步∝batch vs 权重恒 ~12MB/步 ⇒ 权重侧优化在 bs=20 只占 prologue 字节 ~11%，收益比例进一步缩水；输入上传双缓冲属另一议题。
 **修正待查**：T2 归因的 bwd_cpu_compute（18-19s/30轮）与 GL grad_epilogue 异常（11.7× 于 DX12）均为比 T3 更大的目标——T4（CPU 反向段）优先级最高。
 
+## T3-R0.5 落地结果（2026-10-15）
+
+GL 多缓冲读回批量化（`include/rhi/opengl/gl_device.h` 新增 `download_buffers_from_gpu` 覆写）：
+
+- 根因核实：GL 未覆写批量接口 ⇒ 静默退化为基类逐条循环（`rhi/device.h:246-251`），每条一次 `glMemoryBarrier+glFinish` 全卡等待；DX12 有覆写（三段式+transfer_fence，终点一次 wait）故快。
+- 修法：循环前一次 barrier+glFinish，循环内仅 map/memcpy/unmap；入参校验先于全卡等待；失败语义与旧逐条一致。质量门 PASS（0 P0/P1，2 处 P2 注释/校验顺序已修）。
+- 量化（工况 B 30 轮）：GL grad_epilogue **517→267ms（−48%）**；GL/DX12 比 2.15×→1.38×。loss 两后端与基线逐位一致（5.233958/5.366019）。R1（opt.step 边更边传，上界 ~0.4%）按 R0 门槛裁量后暂不实施。
+- **工况 A 疑团已解**：`_baseline_bench_gl.txt` 显示 benchmark GL 臂启动前 vram 92% 进溢出模式（同进程前置 CPU 臂占显存）且 loss 发散 245.87 ⇒ 工况 A 的 grad_epilogue 2598ms 等绝对值不可与工况 B 直接比；跨工况比 GL/DX12 比值更可靠。发散根因仍挂 T12。
+- **环境坑（重要）**：本机活动显示切换导致 GL ICD 漂移到 AMD iGPU（610M）——一切 GPU 墙钟对比前必须核对日志「渲染器」行；探针 exe 已设 HKCU `UserGpuPreferences` GpuPreference=2 锁定 RTX 5060（环境配置不入库）。
+
 ## 配套改动（本轮入库）
 
 - `TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义变化）。
