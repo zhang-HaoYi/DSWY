@@ -262,6 +262,14 @@ uint64_t gpu_prologue_upload_bytes();
 //                        与 bwd_drain，不计入本键）
 //   "bwd_old_channel"  — 旧通道段（run_gpu_backward + 失败回退 sync 缓存下载）
 //   "bwd_cpu_compute"  — CPU backward_multi 计算 + 上游梯度合并段
+// T4-R0 动态分桶键（2026-10-16；同样独占口径，嵌套于 bwd_cpu_compute 之内 ⇒
+// bwd_cpu_compute 自动降为残差、Σ全部分段键守恒，T2-D 11 键与旧 7 键位置零移动）：
+//   "bwd_cpu_multi_<op->type()>" — backward_multi 计算本体按算子类型分桶；命名规则
+//                        一句话：固定前缀 "bwd_cpu_multi_" + Operator::type() 原文
+//                        （如 bwd_cpu_multi_detect_head / bwd_cpu_multi_concat /
+//                          bwd_cpu_multi_upsample），键数 = 到达 CPU 反向段的算子类型数
+//   "bwd_cpu_merge"    — 该段上游梯度合并循环（backward_multi 之后的逐路 add/store；
+//                        与计算本体结构上可分离 ⇒ 单独成键）
 void note_segment_ms(const char* segment, uint64_t ms);
 std::map<std::string, uint64_t> gpu_segment_ms();
 

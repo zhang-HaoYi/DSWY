@@ -1417,41 +1417,54 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
               //（关注 DetectHead/Concat 等 CPU 算子的反向计算与梯度加和成本）
                 attr_segment_timer attr_cc("bwd_cpu_compute");
             // CPU backward 路径（精确，与 CPU 基线同算路）
-            auto multi_bwd = op->backward_multi(grad_in);
+            // T4-R0 归因（纯观测零语义）：backward_multi 计算本体按算子类型分桶——
+            // 动态键 "bwd_cpu_multi_<op->type()>"（如 bwd_cpu_multi_detect_head），
+            // 独占口径嵌套于 bwd_cpu_compute 内：本粗桶自动降为「原粗桶 − 分桶 − 合并」
+            // 的残差，Σ全部分段键守恒（remainder 不变），既有键计时器位置零移动。
+            // op_bucket 声明于外层作用域：attr_segment_timer::key_ 是裸指针，
+            // 字符串须存活至 attr_op 析构之后（本作用域结束晚于内层 lambda）。
+            const std::string op_bucket = "bwd_cpu_multi_" + op->type();
+            auto multi_bwd = [&]() {
+                attr_segment_timer attr_op(op_bucket.c_str());
+                return op->backward_multi(grad_in);
+            }();
             if (!multi_bwd.ok()) {
                 result.message = "DAGTrainer::run: " + op_name + " 反向传播失败（" + multi_bwd.message() + "）";
                 return false;
             }
-            size_t n_parts = std::min(multi_bwd.value().size(), deps.size());
-            for (size_t pi = 0; pi < n_parts; ++pi) {
-                const std::string& upstream_name = deps[pi];
-                if (dag_state_->grad_router.has(upstream_name)) {
-                    // D2 契约：CPU 优先取值、CPU 侧无则从 GPU 取回一次
-                    // T-P1C：已关批后取回（batch 外 download 不记 batch_io_dl）
-                    // DX2：仅当真需要下载才关批（CPU 已权威 ⇒ 与上层共用关批窗口、不重复拆）。
-                    if (dag_state_->grad_router.needs_gpu_download(upstream_name)) {
-                        end_batch_for_cpu_b("bwd_multi_upstream");
-                    }
-                    diagnostics::download_site_scope site("bwd_multi_upstream");
-                    auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(multi_bwd.value()[pi]);
-                    if (add_r.ok()) {
-                        dag_state_->grad_router.store(upstream_name, add_r.value());
-                        // D2「权威标记」：同上方 GPU backward 成功路径的说明
+            { // T4-R0：上游梯度合并循环与 backward_multi 计算结构上可分离 ⇒ 单独成键
+                attr_segment_timer attr_merge("bwd_cpu_merge");
+                size_t n_parts = std::min(multi_bwd.value().size(), deps.size());
+                for (size_t pi = 0; pi < n_parts; ++pi) {
+                    const std::string& upstream_name = deps[pi];
+                    if (dag_state_->grad_router.has(upstream_name)) {
+                        // D2 契约：CPU 优先取值、CPU 侧无则从 GPU 取回一次
+                        // T-P1C：已关批后取回（batch 外 download 不记 batch_io_dl）
+                        // DX2：仅当真需要下载才关批（CPU 已权威 ⇒ 与上层共用关批窗口、不重复拆）。
+                        if (dag_state_->grad_router.needs_gpu_download(upstream_name)) {
+                            end_batch_for_cpu_b("bwd_multi_upstream");
+                        }
+                        diagnostics::download_site_scope site("bwd_multi_upstream");
+                        auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(multi_bwd.value()[pi]);
+                        if (add_r.ok()) {
+                            dag_state_->grad_router.store(upstream_name, add_r.value());
+                            // D2「权威标记」：同上方 GPU backward 成功路径的说明
+                            if (use_gpu) {
+                                dag_state_->grad_router.store_compute(
+                                    upstream_name,
+                                    gpu::ComputeOutput::cpu_result(add_r.value()));
+                            }
+                        }
+                    } else {
+                        dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
                         if (use_gpu) {
                             dag_state_->grad_router.store_compute(
                                 upstream_name,
-                                gpu::ComputeOutput::cpu_result(add_r.value()));
+                                gpu::ComputeOutput::cpu_result(multi_bwd.value()[pi]));
                         }
                     }
-                } else {
-                    dag_state_->grad_router.store(upstream_name, multi_bwd.value()[pi]);
-                    if (use_gpu) {
-                        dag_state_->grad_router.store_compute(
-                            upstream_name,
-                            gpu::ComputeOutput::cpu_result(multi_bwd.value()[pi]));
-                    }
                 }
-            }
+            }  // ← T4-R0 bwd_cpu_merge 计时结束
             }  // ← R9 bwd_cpu_compute 计时结束
             // N3 合并：本 CPU 段写出的 cpu_result 上游 —— 批已关（或刚由
             // bwd_grad_in/bwd_multi_upstream 关掉）⇒ 立刻 drain 批量预传到 GPU，
@@ -2046,6 +2059,34 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             cfg.on_epoch_end(epoch + 1);
         }
 
+    }
+
+    // ── T4-R0 归因收口（纯观测零语义）：CPU 反向 backward_multi 按算子分桶一览 ──
+    // 动态键 "bwd_cpu_multi_<type>" 不进探针 [vram-attr] 的固定字段（探针测试文件
+    // 本轮不可改），训练结束一次性打印，供归因日志核对：
+    //   Σ分桶 + bwd_cpu_merge + bwd_cpu_compute残差 ≈ 原粗桶（独占口径 Σ守恒）。
+    // 无分桶键（如未进入 CPU 反向段的空跑）则不打印，避免纯前向测试多一行噪声。
+    {
+        const auto seg = diagnostics::gpu_segment_ms();
+        uint64_t op_sum = 0;
+        std::string buckets;
+        for (const auto& kv : seg) {
+            if (kv.first.rfind("bwd_cpu_multi_", 0) == 0) {
+                op_sum += kv.second;
+                if (!buckets.empty()) buckets += ' ';
+                buckets += kv.first + '=' + std::to_string(kv.second);
+            }
+        }
+        if (!buckets.empty()) {
+            auto get = [&seg](const char* k) -> uint64_t {
+                auto it = seg.find(k);
+                return it == seg.end() ? 0ull : it->second;
+            };
+            print(MES::_inf,
+                  "[t4-attr] bwd_cpu_multi_sum_ms={} bwd_cpu_merge_ms={} "
+                  "bwd_cpu_compute_residual_ms={} | {}",
+                  op_sum, get("bwd_cpu_merge"), get("bwd_cpu_compute"), buckets);
+        }
     }
 
     // 计算高级指标

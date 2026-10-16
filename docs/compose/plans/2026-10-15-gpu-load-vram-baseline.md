@@ -124,6 +124,21 @@ GL 多缓冲读回批量化（`include/rhi/opengl/gl_device.h` 新增 `download_
 - **工况 A 疑团已解**：`_baseline_bench_gl.txt` 显示 benchmark GL 臂启动前 vram 92% 进溢出模式（同进程前置 CPU 臂占显存）且 loss 发散 245.87 ⇒ 工况 A 的 grad_epilogue 2598ms 等绝对值不可与工况 B 直接比；跨工况比 GL/DX12 比值更可靠。发散根因仍挂 T12。
 - **环境坑（重要）**：本机活动显示切换导致 GL ICD 漂移到 AMD iGPU（610M）——一切 GPU 墙钟对比前必须核对日志「渲染器」行；探针 exe 已设 HKCU `UserGpuPreferences` GpuPreference=2 锁定 RTX 5060（环境配置不入库）。
 
+## T4-R0 归因结果（2026-10-16）
+
+`bwd_cpu_compute` 按算子类型分桶（新动态键 `bwd_cpu_multi_<op>` + `bwd_cpu_merge`，独占口径嵌套）：
+
+| 键 | GL ms | DX12 ms | 说明 |
+|---|---|---|---|
+| **bwd_cpu_multi_detect_head** | **15,854** | **16,503** | 占桶 99%，≈总墙钟 35-37% |
+| bwd_cpu_multi_concat | 21 | 21 | 忽略 |
+| bwd_cpu_merge（梯度合并循环） | 97 | 98 | 忽略（0.5%） |
+| 残差 | 45 | 57 | — |
+
+**结构结论**：只有多输入算子到达 CPU `backward_multi`（单输入全被 GPU 常驻反向/旧通道接走）；GPU 反向门 `deps==1` 使 3 输入 detect head 结构性走 CPU。preset `branch_depth=3` ⇒ detect head 反向每步 18 次 conv backward（3 尺度×2 分支×3 层）≈530ms/步。
+**R1 候选（按报告序）**：① detect head 内部二次打点选路；② 6 分支链独立可并行（仅末端 per-scale 求和汇合），预估收益 40-60% 桶 ≈14-23% 总墙钟，改动最小；③ backward GPU 化上界 35-37% 但立项级。
+锚点：loss 逐位一致（5.233958/5.366019）、remainder 0.1%、fence/reupload 不变；质量门 PASS（1 P2 缩进已修）。日志：`build/_t4_attr_gl.txt`、`build/_t4_attr_dx12.txt`。
+
 ## 配套改动（本轮入库）
 
 - `TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义变化）。
