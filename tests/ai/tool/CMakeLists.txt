@@ -28,16 +28,42 @@ mylib_add_executable(
 )
 add_test(NAME test_ai_tool COMMAND test_ai_tool)
 
-# 复制测试工具 res/tools/test_tool 到测试输出目录
-add_custom_command(TARGET test_ai_tool POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_SOURCE_DIR}/src/AI/tool/res/tools/test_tool"
-        "$<TARGET_FILE_DIR:test_ai_tool>/res/tools/test_tool"
-    COMMENT "复制 test_tool 到测试输出目录"
+# exe 格式测试工具 fixture（编译产物即入口，重命名为 main.exe 后放入 res/tools/test_tool_exe）
+add_executable(test_tool_exe_fixture test_tool_exe_fixture.cpp)
+set_target_properties(test_tool_exe_fixture PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/exe_fixture"
 )
-add_custom_command(TARGET test_ai_tool_init POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_SOURCE_DIR}/src/AI/tool/res/tools/test_tool"
-        "$<TARGET_FILE_DIR:test_ai_tool_init>/res/tools/test_tool"
-    COMMENT "复制 test_tool 到测试输出目录（init）"
+
+# 各格式 fixture 复制（bat / ps1 / conflict / exe）
+function(_ai_tool_copy_fixture target fixture)
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_SOURCE_DIR}/src/AI/tool/res/tools/${fixture}"
+            "$<TARGET_FILE_DIR:${target}>/res/tools/${fixture}"
+        COMMENT "复制 ${fixture} 到测试输出目录（${target}）"
+    )
+endfunction()
+
+foreach(_t test_ai_tool test_ai_tool_init)
+    _ai_tool_copy_fixture(${_t} test_tool)
+    _ai_tool_copy_fixture(${_t} test_tool_bat)
+    _ai_tool_copy_fixture(${_t} test_tool_ps1)
+    _ai_tool_copy_fixture(${_t} test_tool_conflict)
+endforeach()
+
+# exe fixture：构建后把 main.exe 复制进两个测试 exe 的 res/tools/test_tool_exe/
+add_custom_command(TARGET test_tool_exe_fixture POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:test_ai_tool>/res/tools/test_tool_exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:test_tool_exe_fixture>"
+        "$<TARGET_FILE_DIR:test_ai_tool>/res/tools/test_tool_exe/main.exe"
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:test_ai_tool_init>/res/tools/test_tool_exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:test_tool_exe_fixture>"
+        "$<TARGET_FILE_DIR:test_ai_tool_init>/res/tools/test_tool_exe/main.exe"
+    COMMENT "复制 exe fixture(main.exe) 到测试输出目录"
 )
+add_dependencies(test_ai_tool test_tool_exe_fixture)
+add_dependencies(test_ai_tool_init test_tool_exe_fixture)

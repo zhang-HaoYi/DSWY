@@ -4,6 +4,7 @@
 #include "AI/tool/tool_list.hpp"
 #include "AI/tool/venv.hpp"
 #include "message/print.hpp"
+#include <filesystem>
 
 // 测试 1：init_venv_list 不崩溃
 DEBUG_TEST(ai_tool, venv_init) {
@@ -39,6 +40,66 @@ DEBUG_TEST(ai_tool, tool_list_empty_dir) {
     std::vector<AI::tool::ToolList> tools;
     AI::tool::init_tool_list(tools);
     // 不崩溃即通过
+}
+
+// 测试 4：四格式入口均被发现，且字段填充正确
+// fixture 构成：test_tool(py) / test_tool_bat / test_tool_ps1 / test_tool_exe / test_tool_conflict(py)
+DEBUG_TEST(ai_tool, multiformat_discovery) {
+    std::vector<AI::tool::ToolList> tools;
+    AI::tool::init_tool_list(tools);
+
+    auto find_tool = [&](const std::string& name) -> const AI::tool::ToolList* {
+        for (const auto& t : tools) {
+            if (t.name == name) return &t;
+        }
+        return nullptr;
+    };
+
+    // bat 格式：扫到、format==bat、entry 指向 main.bat、call_word 非空、不建 venv
+    const auto* bat = find_tool("test_tool_bat");
+    DEBUG_ASSERT_TRUE(bat != nullptr);
+    if (bat) {
+        DEBUG_ASSERT_TRUE(bat->format == AI::tool::tool_format::bat);
+        DEBUG_ASSERT_TRUE(bat->entry.filename() == std::filesystem::path("main.bat"));
+        DEBUG_ASSERT_TRUE(bat->call_word != nullptr);
+        DEBUG_ASSERT_TRUE(bat->python_env.empty());
+    }
+
+    // ps1 格式
+    const auto* ps1 = find_tool("test_tool_ps1");
+    DEBUG_ASSERT_TRUE(ps1 != nullptr);
+    if (ps1) {
+        DEBUG_ASSERT_TRUE(ps1->format == AI::tool::tool_format::ps1);
+        DEBUG_ASSERT_TRUE(ps1->entry.filename() == std::filesystem::path("main.ps1"));
+        DEBUG_ASSERT_TRUE(ps1->call_word != nullptr);
+        DEBUG_ASSERT_TRUE(ps1->python_env.empty());
+    }
+
+    // exe 格式
+    const auto* exe = find_tool("test_tool_exe");
+    DEBUG_ASSERT_TRUE(exe != nullptr);
+    if (exe) {
+        DEBUG_ASSERT_TRUE(exe->format == AI::tool::tool_format::exe);
+        DEBUG_ASSERT_TRUE(exe->entry.filename() == std::filesystem::path("main.exe"));
+        DEBUG_ASSERT_TRUE(exe->call_word != nullptr);
+        DEBUG_ASSERT_TRUE(exe->python_env.empty());
+    }
+}
+
+// 测试 5：多入口冲突（main.py + main.bat 同目录）——按优先级取 py
+DEBUG_TEST(ai_tool, entry_conflict_prefers_py) {
+    std::vector<AI::tool::ToolList> tools;
+    AI::tool::init_tool_list(tools);
+
+    const AI::tool::ToolList* conflict = nullptr;
+    for (const auto& t : tools) {
+        if (t.name == "test_tool_conflict") { conflict = &t; break; }
+    }
+    DEBUG_ASSERT_TRUE(conflict != nullptr);
+    if (conflict) {
+        DEBUG_ASSERT_TRUE(conflict->format == AI::tool::tool_format::py);
+        DEBUG_ASSERT_TRUE(conflict->entry.filename() == std::filesystem::path("main.py"));
+    }
 }
 
 int main(int argc, char** argv) {
