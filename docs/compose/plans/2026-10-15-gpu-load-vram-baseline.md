@@ -206,6 +206,12 @@ close_drain 拆解（工况 B 30 轮）：**等待占 95%/83%**（GL 8,690ms=8,2
 顺带发现（挂账不修）：HEAD 已含 `test_fp16_perf_ab` 的 CMake 注册但其 cpp untracked ⇒ fresh clone configure 会失败（用户并行轨道欠账）；zhizhi 数据集在 res/（gitignore）依赖它的测试无法在干净克隆运行（既有模式）。
 质量门 PASS（1P1 旧 exe 日志已重跑闭环 + 3P2：头注已修/产物已清/并行欠账仅报备）。6.2GB 临时产物已删。
 
+## 现场观测记录（2026-10-16，用户 Task Manager 截图，按描述记档不读图）
+
+- **small 模型 · batch=20 · DX12 训练态 GPU 利用率**：3D 曲线持续忙碌（中高区间振荡，无明显跌到近零的深谷），Copy/编解码 0%，专用显存 8.0GB 平直——该工况下负载形态已接近「连续喂满」。
+- **n 模型（同批 bs=20 DX12）**：仍能看见利用率低的**深谷**（CPU 串行段残留）；**本轮优化（T3 读回批量化、T4 detect_head 六链并行等）在 n 上提速体现明显，small 上体现不多**。
+- 解读（假设，未在本机复跑证实）：模型规模决定 CPU 段与 GPU 段的相对占比——n 的 detect_head 反向/读回等 CPU 段绝对值大，既是深谷主因也是本轮优化的受益面；small 对应段本身很小，谷与收益都相应不显著。**含义**：后续若以 n 为目标继续压谷，剩余靶子 = 挂账中的 T13（流水填谷）/ T16（detect 反向 GPU 化）与 close_drain/prologue 残余；small 工况收益有限不必投入。
+
 ## 配套改动（本轮入库）
 
 - `TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义变化）。
