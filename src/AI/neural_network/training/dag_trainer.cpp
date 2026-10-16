@@ -2017,6 +2017,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         // ── 保存检查点 ──
         if (cfg.save_every > 0 && (epoch + 1) % cfg.save_every == 0
             && !cfg.checkpoint_dir.empty()) {
+            // T6-R0：epoch 级事件细键（嵌套于 epoch_misc，独占口径自动扣除）
+            attr_segment_timer attr_ckpt("epoch_ckpt_save");
             std::string path = cfg.checkpoint_dir + "/epoch_" +
                                std::to_string(epoch + 1) + ".json";
             auto saved = CheckpointIO::save(operators, path,
@@ -2045,21 +2047,27 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     val_idx.resize(static_cast<size_t>(cfg.val_samples));
 
                 // 纯推理评估（no_grad）取 val_loss
-                auto ev = evaluate_loss(dataset, val_idx);
-                if (ev.ok()) {
-                    result.val_losses.push_back(ev.value());
-                    result.val_epochs.push_back(epoch + 1);
-                    // 记录本轮 val_loss 供 best 跟踪判定（val 轮只看 val_loss 基准）
-                    has_val_loss = true;
-                    val_loss = ev.value();
-                    std::printf("[val] Epoch %d | val_loss= %.6f | %zu samples\n",
-                        epoch + 1, ev.value(), val_idx.size());
-                } else {
-                    result.message = "DAGTrainer::run: val 评估失败（" + ev.message() + "）";
+                {
+                    // T6-R0：epoch 级事件细键（嵌套于 epoch_misc）
+                    attr_segment_timer attr_val("epoch_val");
+                    auto ev = evaluate_loss(dataset, val_idx);
+                    if (ev.ok()) {
+                        result.val_losses.push_back(ev.value());
+                        result.val_epochs.push_back(epoch + 1);
+                        // 记录本轮 val_loss 供 best 跟踪判定（val 轮只看 val_loss 基准）
+                        has_val_loss = true;
+                        val_loss = ev.value();
+                        std::printf("[val] Epoch %d | val_loss= %.6f | %zu samples\n",
+                            epoch + 1, ev.value(), val_idx.size());
+                    } else {
+                        result.message = "DAGTrainer::run: val 评估失败（" + ev.message() + "）";
+                    }
                 }
 
                 // 可视化：绑死 image（检测）数据集，其余类型安全跳过
                 if (auto* dds = dynamic_cast<const data::DetectDataset*>(&dataset)) {
+                    // T6-R0：epoch 级事件细键（嵌套于 epoch_misc）
+                    attr_segment_timer attr_vis("epoch_vis");
                     // 确定保存路径：优先用户指定，其次用 ModelManager 标准路径
                     std::string save_dir = cfg.vis_dir;
                     if (save_dir.empty()) {
@@ -2084,6 +2092,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             float metric = has_val_loss ? val_loss : avg_loss;
             if (metric < best_metric) {
                 best_metric = metric;
+                // T6-R0：epoch 级事件细键（嵌套于 epoch_misc）
+                attr_segment_timer attr_best("epoch_best_export");
                 auto exported = exporter.export_all_formats(
                     operators, export_name + "_best", export_dir);
                 // best 是增量优化产物：导出失败仅告警不中断训练——中断会让已完成的

@@ -251,6 +251,12 @@ uint64_t gpu_prologue_upload_bytes();
 //                        准备/梯度写回 scaler/批日志等）
 //   "epoch_misc"       — 轮级杂务（epoch 体整墙钟减嵌套键：起点调度/汇总打印/
 //                        检查点 val best 导出/on_epoch_end 钩子等）
+// T6-R0 epoch 级事件细键（2026-10-16；同样独占口径，嵌套于 epoch_misc 自动扣除，
+// 旧 7 键与 T2-D 11 键位置零移动）：
+//   "epoch_ckpt_save"  — CheckpointIO::save 检查点写盘（save_every 门控）
+//   "epoch_val"        — evaluate_loss 纯推理评估（val_interval 门控）
+//   "epoch_vis"        — run_inference_vis_ 推理可视化+画图+保存（与 val 同门）
+//   "epoch_best_export"— best 模型 export_all_formats（export_cfg.enabled 且 metric 创新低）
 // R9 第二轮细拆（bwd_overhead 内部子键，嵌套于 bwd_overhead 自动扣除之）：
 //   "bwd_prologue"     — 反向启动准备段（清残批/终端梯度上行/权重再确认；消费者表
 //                        构建在本 scope 外，归 bwd_overhead）

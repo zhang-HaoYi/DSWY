@@ -991,6 +991,26 @@ target_compile_options(test_vram_pool_baseline PRIVATE $<$<CXX_COMPILER_ID:MSVC>
 add_test(NAME test_vram_pool_baseline COMMAND test_vram_pool_baseline)
 
 # ------------------------------------------------------------------------------
+# T6-R0：epoch 周期事件强制开启分项 + batch 摊薄对照（zhizhi 10 图）
+# 补链口径与 test_vram_pool_baseline 相同（WHOLE_ARCHIVE opengl + dx12 符号面）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_epoch_event_cost
+    SOURCES test_epoch_event_cost.cpp
+    DEPENDS ai_neural_network debug_test parser rhi
+)
+target_link_libraries(test_epoch_event_cost PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_epoch_event_cost PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_epoch_event_cost PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_epoch_event_cost COMMAND test_epoch_event_cost)
+
+# ------------------------------------------------------------------------------
 # ModelManager 测试（header-only 模型管理：ONNX/JSON 保存加载 + 列表/存在/删除/验证目录）
 # ------------------------------------------------------------------------------
 mylib_add_executable(

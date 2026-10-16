@@ -181,6 +181,31 @@ close_drain 拆解（工况 B 30 轮）：**等待占 95%/83%**（GL 8,690ms=8,2
 **真大头归位**：GPU 执行排空 + GPU 在 CPU 段空闲（数据依赖串行）→ 属 T13 亚批流水 / T16 GPU 化域，非 T5 可达。
 **本轮交付（仪器，长期价值）**：`rhi::fence_wait_us/ms(kind)` + `fence_wait_elapsed`（次数口径零改动，reset 一并清零）；`split_<site>` 站点耗时（刻意不入 segment_ms 保 remainder）；`[t5r0-attr]/[t5r0-fence]` 收口行；run 入口清 split 台账（P2 修复）。质量门 PASS（2 P2：跨 run 累计已修、DX12 计时含 Signal 已注释容忍）。日志：`build/_t5r1_gl.txt`、`build/_t5r1_dx12.txt`。
 
+## T6 周期事件与摊薄（2026-10-16，R0 评估 + 四子项裁定）
+
+**周期事件强制全开实测**（`test_epoch_event_cost`，zhizhi 10 图 8train/2val，30 轮，最终 exe 重跑日志 `build/_t6r0_rerun.txt`，P1 证据链含 ckpt_total_bytes）：
+
+| 键 | GL ms/轮 | DX12 ms/轮 | 病灶 |
+|---|---|---|---|
+| epoch_ckpt_save | 860.2 | 846.1 | **JSON 全量权重 97.62MiB/文件**（ckpt_total 3.07GB/30轮） |
+| epoch_val | 612.7 | 854.0 | 2 样本纯推理 |
+| epoch_best_export | 324.6 | 340.2 | json 97.6MB + onnx 12MB 双格式 |
+| epoch_vis | 502.6 | 748.5 | PNG 落盘 |
+| epoch_misc 残差 | 5.8 | 5.4 | 扣除后≈0，归因闭合 |
+
+全开合计 ≈2.3–2.8s/轮（真实工况 best 非每轮触发、val 隔轮 ⇒ 实际远低于此；T2-D 事件全关的 epoch_misc≈12/6ms 是合法残差）。
+
+**batch 摊薄**（同配置 3 轮 10 图，ms/样本）：GL 851.3→726.6(bs=2,−14.7%)→715.9(bs=4)；DX12 841.6→681.8(−19.0%)→596.8(−29.1%)。fence/reupload 严格 ∝ 步数。**推荐：GL 甜点 bs=2；DX12 可试 bs=4**（BN 跨样本语义变化需另验收敛）。
+
+**四子项裁定（全部不做代码改造）**：
+1. 导出移后台 **不做**——导出读参数 vs `dec_inplace` 写无互斥（需快照/锁），且真凶是 JSON 97MB：**配置层建议只导 onnx / 降频**即可消 ~60%。
+2. 验证移后台 **不做**——GL 单上下文硬约束（val 走 GPU 推理不可挪线程）；配置建议 val_interval≥5、val_samples 收紧。
+3. 可视化同 val 门，配置收紧。
+4. batch 增大 = 配置层建议（见曲线）。
+
+顺带发现（挂账不修）：HEAD 已含 `test_fp16_perf_ab` 的 CMake 注册但其 cpp untracked ⇒ fresh clone configure 会失败（用户并行轨道欠账）；zhizhi 数据集在 res/（gitignore）依赖它的测试无法在干净克隆运行（既有模式）。
+质量门 PASS（1P1 旧 exe 日志已重跑闭环 + 3P2：头注已修/产物已清/并行欠账仅报备）。6.2GB 临时产物已删。
+
 ## 配套改动（本轮入库）
 
 - `TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义变化）。
