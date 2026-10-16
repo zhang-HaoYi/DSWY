@@ -3,7 +3,37 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-14
+**更新日期**: 2026-10-16
+
+## [Unreleased] - 2026-10-16
+
+> 本段汇总「GPU 负载与显存优化任务序列」T1–T6 全流程（基线→归因→优化→评估→闭环）与 ONNX 保存格式审查。8 笔提交（`e5aae40a` 基线 checkpoint → `0e43793b` T1 探针 → `534ad53b` T2-D 归因 → `34fd1bc0` T2-A 延迟等待 → `c4c7bead` T3 选型 → `3aaf7de7` T3-R0.5 → `a51f946a`/`ec76551b`/`ebece03a` T4 三轮 → `8428ca52` T5 → `baa585fe` T6）。每轮均经「实现者→质量门（→修复轮）」子代理流程；loss 位级等价锚（GL 5.233958 / DX12 5.366019，30 轮逐位）贯穿全程。档案：`docs/compose/plans/2026-10-15-gpu-load-vram-baseline.md`。
+
+### ✨ Added
+
+- **feat(nn/train) · T1 显存水位探针三件套**：`TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义）+ `compute_context::buffer_pool()` 访问器 + `tests/ai/neural_network/test_vram_pool_baseline`（GL/DX12 各 30 轮逐 epoch 打 `[vram-baseline]` 行：水位/池统计/分段/fence/权传计数）
+- **feat(nn/train) · T2-D 未计时段归因（黑箱 61.9%/67.8%→0.1%）**：11 个独占口径分段键（`fwd_overhead`/`bwd_cpu_compute`/`bwd_old_channel` 等，旧 7 键位置零移动）+ 探针 `[vram-attr]` remainder 收口行；主去向锁定 `bwd_cpu_compute`（CPU 反向 18-19s/30 轮）
+- **feat(rhi) · T2-A 批延迟等待基建**：`end_batch_submit_deferred()`/`wait_deferred(token)` 双后端真延迟（DX12 按 fence 值精确等待 + GL glFenceSync/glClientWaitSync），旧 `end_batch_submit` 语义逐位不变；`tests/rhi/test_rhi_deferred_submit` 3 用例双后端绿；修复轮加固 GL 超时重试契约（成功才消费句柄）
+- **perf(rhi/opengl) · T3-R0.5 多缓冲读回批量化**：GL 未覆写 `download_buffers_from_gpu` 致静默退化基类逐缓冲 glFinish；新增覆写（循环前一次 barrier+glFinish）⇒ `grad_epilogue` 517→267ms（−48%）
+- **perf(nn/ops) · T4 detect_head 反向 6 链线程池并行**：R0 按算子分桶（detect_head 占桶 99%≈35% 总墙钟）→ R1 内部四阶段打点（branch_bwd 占 99.5%、6 链独立、GEMM 单线程无超订阅）→ R2 三段式并行（串行 split → `submit×6`+`task_token::get` 屏障 → 逐尺度串行 sum 原序装配）；**branch_bwd GL/DX12 各 −60%**，30 轮 loss 逐位全等，兜底=链数≤1/池未初始化/TLS 重入走原串行
+- **feat(runtime) · thread_pool submit 加固**：入队后扩容段 try/catch 降级（线程创建失败回滚计数、仅 _war 不外抛）——防按 submitted 计数收割的调用方漏孤儿任务（T4 质量门查获，`submit_lightweight` 同构）
+- **feat(rhi/nn) · T5 批尾与拆批归因仪器**：`rhi::fence_wait_us/ms(kind)` 按 batch_tail/transfer/other 计耗时（次数口径零改动）+ `split_<site>` 站点计时 + `[t5r0-attr]/[t5r0-fence]` 收口行
+- **feat(nn/train) · T6 周期事件四细键 + `test_epoch_event_cost`**：`epoch_ckpt_save/val/best_export/vis` 嵌套键；事件强制全开实测 2.3–2.8s/轮（**JSON 检查点 97.62MiB/文件为单项病灶**，ckpt_total 3.07GB/30 轮）；batch 摊薄曲线（ms/样本：GL 851→727@bs2→716@bs4；DX12 842→682→597）
+
+### 🔍 Audited
+
+- **审查 · ONNX 保存格式（用户命题「顺序展开无 DAG 信息」）**：定性为真——① 图线性链（input[0] 恒前序输出、concat/detect 父边丢失、**真 DAG 边=0**、零 attribute，字节级实证）；② NetworkConfig 不可从 ONNX 推导（三种检查点格式均只存权重，外部 `_config.json` 是唯一结构载体）；标准的是格式不是图保真。推荐 **方案 A（`mylib_config` 键入 metadata_props，仓内 `yolov8_onnx_io` 已有先例，体积 ~1%）+ D（附带修多输入父边）**，B（graph 全承载）/C（容器）不推荐。报告：`docs/compose/plans/2026-10-16-onnx-save-format-audit.md`
+
+### 📊 验证
+
+- 全程 loss 位级锚：GL `28.884293→5.233958` / DX12 `→5.366019`（30 行 avg_loss 逐位比对，R1→R2→T5→T6 均 0 diff）；fence_wait_batch_tail=368、weight_reupload=3600、remainder≈0.1% 恒等
+- 关键回归：test_dag_trainer 9/9、test_gpu_detect_head 10/10、test_gl_command_batch 双后端 7/8（batch_release_reacquire 预存）、test_rhi_deferred_submit 3/3、test_vram_pool_baseline 4/4、test_epoch_event_cost 4/4、test_thread_pool_lightweight 6/6
+
+### 📌 闭环裁定
+
+- T7–T12（DX12 池上限/权重复用/步末释放激活/预算生效/低风险回收/验收对比跑）经用户裁定**归档挂账**（后续为长跑与稳定优化向，加速收益有限），方案全量入基线档案；T13（真流水）/T16（detect 反向 GPU 化）维持 blocked 待立项
+- 配置层建议（不改码）：检查点只导 onnx 或降频（消 ~60% 导出耗时）；val_interval≥5；batch 甜点 GL=bs2、DX12 可试 bs4（BN 语义变化需另验收敛）
+- 环境规则入项目记忆：GPU 偏好**禁止永久写注册表**（临时写→跑→finally 删）；GPU 墙钟对比先核对日志「渲染器」行（ICD 随活动显示漂移）
 
 ## [Unreleased] - 2026-10-14
 

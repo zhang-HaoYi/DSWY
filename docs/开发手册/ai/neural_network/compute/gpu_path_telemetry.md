@@ -297,3 +297,12 @@ int main() {
 
 **遥测会不会拖慢训练？**
 热路径上每次事件是一次加锁的 map 查找，无竞争时开销可忽略。设计取舍在文件头注释中说明：宁可少打印，不可加控制流。
+
+## 8. 变更记录（2026-10-16 · GPU 负载与显存优化 T1–T6）
+
+- **R8 新增 11 个独占口径分段键（T2-D，`attr_segment_timer` 机制）**：口径 =「区域整墙钟 − 区间内其余各键增量」，嵌套不重复计、内层先析构；键 = `fwd_overhead` / `bwd_overhead` / `batch_cpu_misc` / `epoch_misc`（R1 粗桶）+ `bwd_prologue` / `bwd_gpu_core` / `bwd_cpu_path` / `bwd_drain`（R2）+ `bwd_grad_fetch` / `bwd_old_channel` / `bwd_cpu_compute`（R3）。**禁止同键嵌套**（会双计）。R8 旧 7 键（§4.8）位置与累计口径不变。
+- **T4 动态算子桶**：`bwd_cpu_multi_<op->type()>`（如 `bwd_cpu_multi_detect_head`）嵌套于 `bwd_cpu_compute` 内自动扣除；`bwd_cpu_merge` 独立。detect_head 反向 R2 并行后该桶残差化。
+- **T6 epoch 四细键**：`epoch_ckpt_save` / `epoch_val` / `epoch_best_export` / `epoch_vis` 嵌套于 `epoch_misc` 内；事件强制全开实测 2.3–2.8s/轮（JSON 检查点 97.62MiB 为病灶）。
+- **T5 拆批站点计时**：`split_<site>` 刻意**不入** `segment_ms`（`close_drain` 已完整包含，入图会双计破 remainder），归因在 `[t5r0-attr]` 打印侧做扣除；run 入口清静态台账。
+- **RHI fence 耗时（非本模块，配合理解）**：`rhi::fence_wait_us/ms(kind)` 按 batch_tail/transfer/other 累计，次数口径与 §4.9 计数完全一致，`reset_fence_wait_count` 一并清零。
+- **收口打印行**（探针/测试用，run 末一次性）：`[vram-attr]`（total_run − Σ全键 = remainder，验收 ≈0.1%）、`[t4-attr]`、`[t5r0-attr]/[t5r0-fence]`、`[t6r0-evt]`。等价验收标准手段 = 30 轮 `avg_loss` 序列逐位比对。

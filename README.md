@@ -3,13 +3,22 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.34
-**更新日期**: 2026-10-12
+**更新日期**: 2026-10-16
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
 ## 当前要点
+
+### GPU 负载与显存优化任务序列 T1–T6 闭环 + ONNX 保存格式审查（2026-10-16）
+- **T1 基线**：`test_vram_pool_baseline`（`TrainConfig::on_epoch_end` 钩子 + `buffer_pool()` 访问器）双后端 31 点采样；档案 `docs/compose/plans/2026-10-15-gpu-load-vram-baseline.md`
+- **T2 归因+基建**：未计时段黑箱 61.9%/67.8%→**0.1%**（主去向 `bwd_cpu_compute`）；RHI 批延迟等待 `end_batch_submit_deferred`/`wait_deferred` 双后端真延迟（旧语义逐位不变）
+- **T3**：GL 多缓冲读回批量化 `grad_epilogue` **517→267ms（−48%）**（根因=未覆写基类逐缓冲 glFinish）；双缓冲权传方案裁定弃、GPU 优化器搁置
+- **T4**：detect_head 反向=CPU 最大头（≈35% 总墙钟）→ **6 链线程池并行 branch_bwd −60%**，30 轮 loss 逐位全等；TAA 并行因 CQGLW 状态机裁定维持串行
+- **T5/T6 裁定（先归因后不动刀）**：批尾等待已最窄/deferred 无挪位窗口/拆批源不在场——均不做；周期事件四细键实测（JSON 检查点 97.6MB 病灶、事件全开 2.3-2.8s/轮）、batch 甜点 GL=bs2/DX12=bs4——四子项全走配置层不做线程化。T7–T12 归档挂账（长跑与稳定向），T13/T16 待立项
+- **ONNX 审查**：用户命题为真——图线性链（真 DAG 边=0、零 attribute）+ NetworkConfig 不可推导；推荐 `mylib_config` 入 metadata_props（方案 A+D），报告 `docs/compose/plans/2026-10-16-onnx-save-format-audit.md`
+- 新测试：test_vram_pool_baseline / test_rhi_deferred_submit / test_epoch_event_cost；回归锚=loss 位级 5.233958/5.366019 贯穿全程
 
 ### CV 相机探测 `enumerate_cameras` 提速（2026-10-14，真机验证）
 
