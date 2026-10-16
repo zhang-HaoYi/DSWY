@@ -278,6 +278,17 @@ uint64_t gpu_prologue_upload_bytes();
 //   "t4_dh_branch_bwd" — 6 条分支链逆序反向本体（depth=3 时 18 次 conv bwd/步）
 //   "t4_dh_sum"        — per-scale 汇合（dx_cls+dx_reg）+ 结果装配
 // 计时器实现见 detect_head_operator.cpp 的 t4_dh_watch（亚毫秒微秒携带跨 lap 累计）
+// T5-R0 归因键（2026-10-16；dag_trainer 独立累计 + run 末 [t5r0-attr]/[t5r0-fence] 打印）：
+//   "split_<site>"    — end_batch_for_cpu* 每站点窗口（end_batch_submit 整段）墙钟
+//                        + 窗口内 batch_tail fence 等待（close_drain 的站点级拆解；
+//                        <site> = note_batch_split 既有站点名原样，动态键数=真实关批站点数）
+// 口径说明（与上两类键的关键差异）：本键**不入 gpu_segment_ms**——close_drain（R8 纯累加
+//   稳定键）已完整包含站点窗口，入图会双计 ⇒ Σ分段键与探针 remainder 零影响；
+//   扣除发生在归因侧：close_drain = Σsplit_wall + 残差、Σsplit_wait = 关批窗口批尾阻塞
+//   （T4 独占口径「同一时间只装一处」的等价表述）。配套 rhi 侧耗时累计：
+//   types.h fence_wait_elapsed（µs，按既有 batch_tail/transfer/other kind 分桶，
+//   fence_wait_us/fence_wait_ms 读出；reset_fence_wait_count 与计数一并复位；
+//   **次数记账口径与位置零改动**）。
 void note_segment_ms(const char* segment, uint64_t ms);
 std::map<std::string, uint64_t> gpu_segment_ms();
 

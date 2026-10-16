@@ -132,6 +132,31 @@ struct attr_segment_timer {
     attr_segment_timer(const attr_segment_timer&) = delete;
     attr_segment_timer& operator=(const attr_segment_timer&) = delete;
 };
+
+// ── T5-R0 归因：拆批站点（动态键 "split_<site>"）耗时独立累计（纯观测）──
+// 口径：wall = 该站点 end_batch_submit 整段墙钟（与 close_drain 计时器同一窗口）；
+//       wait = 窗口内 batch_tail fence 等待 µs 增量（批尾阻塞部分，读 RHI 既有
+//       计数的耗时侧，次数口径零改动）。
+// **刻意不入 diagnostics::segment_ms**：close_drain（R8 纯累加稳定键）已完整包含
+// 本窗口，入图会双计 ⇒ 探针 Σ分段键与 remainder 零影响；归因侧按
+// "close_drain = Σsplit_wall + 残差、Σsplit_wait = 关批窗口批尾阻塞" 做扣除
+//（等价于 T4 独占口径的「同一时间只装一处」，只是扣除发生在分析侧而非键侧）。
+struct t5_split_stat {
+    uint64_t wall_us = 0;  // end_batch_submit 整段墙钟（µs）
+    uint64_t wait_us = 0;  // 窗口内 batch_tail fence 等待（µs）
+    uint64_t calls = 0;    // 该站点真实关批次数（≡ note_batch_split 同口径）
+};
+std::map<std::string, t5_split_stat>& t5_split_stats() {
+    static std::map<std::string, t5_split_stat> s;
+    return s;
+}
+// 单次入账（训练主线程调用；与 note_batch_split 同点、同「真实关批」守卫）
+void t5_note_split(const char* site, uint64_t wall_us, uint64_t wait_us) {
+    auto& st = t5_split_stats()[site];
+    st.wall_us += wall_us;
+    st.wait_us += wait_us;
+    ++st.calls;
+}
 } // anonymous namespace
 
 // ==============================================================================
@@ -295,6 +320,10 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         result.message = "DAGTrainer::run: DAG 无算子";
         return mylib::result<TrainResult>::success(std::move(result));
     }
+
+    // T5 归因台账是进程级静态（同进程多次 run 会跨轮累计）：run 入口清零，
+    // 使 [t5r0-attr] 始终报告「本次 run 的增量」（单跑探针本无感，防复用场景）
+    t5_split_stats().clear();
 
     // ── 混合精度精度 scope（P0）：autocast 仅 GPU 路径激活；CPU 设备打告警后 no-op ──
     // scope 生命周期覆盖整个 run（析构复位 fp16_storage_）；autocast=0（缺省）
@@ -460,7 +489,19 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
                 // R8：关批（含批尾 submit_and_wait）计入 close_drain
                 diagnostics::segment_timer seg("close_drain");
+                // T5-R0：拆批站点墙钟 + 窗口内 batch_tail 等待增量（独立累计，
+                // 不入 segment_ms ⇒ remainder 守恒；见 t5_split_stat 注释）
+                const uint64_t fw0 =
+                    rhi::fence_wait_us(rhi::fence_wait_kind::batch_tail);
+                const auto tw0 = std::chrono::steady_clock::now();
                 ctx.dispatcher()->end_batch_submit();
+                const auto tw1 = std::chrono::steady_clock::now();
+                const uint64_t fw1 =
+                    rhi::fence_wait_us(rhi::fence_wait_kind::batch_tail);
+                t5_note_split(site,
+                              static_cast<uint64_t>(std::chrono::duration_cast<
+                                  std::chrono::microseconds>(tw1 - tw0).count()),
+                              fw1 >= fw0 ? fw1 - fw0 : 0);
                 // DX2：一次真实关批 = 一次拆批（Prologue 防御关批不经本 lambda，不计）
                 // N3：split_site 分桶 —— 记录具体调用点（先测后改）
                 diagnostics::note_batch_split(site);
@@ -868,7 +909,18 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (ctx.available() && ctx.dispatcher() && ctx.dispatcher()->is_batching()) {
                 // R8：关批（含批尾 submit_and_wait）计入 close_drain
                 diagnostics::segment_timer seg("close_drain");
+                // T5-R0：拆批站点墙钟 + 窗口内 batch_tail 等待增量（同前向 lambda）
+                const uint64_t fw0 =
+                    rhi::fence_wait_us(rhi::fence_wait_kind::batch_tail);
+                const auto tw0 = std::chrono::steady_clock::now();
                 ctx.dispatcher()->end_batch_submit();
+                const auto tw1 = std::chrono::steady_clock::now();
+                const uint64_t fw1 =
+                    rhi::fence_wait_us(rhi::fence_wait_kind::batch_tail);
+                t5_note_split(site,
+                              static_cast<uint64_t>(std::chrono::duration_cast<
+                                  std::chrono::microseconds>(tw1 - tw0).count()),
+                              fw1 >= fw0 ? fw1 - fw0 : 0);
                 // DX2：与前向同口径记拆批；N3：split_site 分桶
                 diagnostics::note_batch_split(site);
                 batch_ended_early_b = true;
@@ -2102,6 +2154,55 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 print(MES::_inf, "[t4dh-attr] phase_sum_ms={} | {}",
                       phase_sum, phases);
             }
+        }
+    }
+
+    // ── T5-R0 归因收口（纯观测零语义）：close_drain 拆批站点 + fence 耗时分项 ──
+    // split_<site> 独立累计（不入 segment_ms ⇒ Σ分段键与探针 remainder 零影响）；
+    // 归因口径：close_drain ≈ Σsplit_wall + 残差（站点窗口与 close_drain 同窗，
+    // 残差=计时器 ms 截断/装配差），窗口内等待=Σsplit_wait（剩余=提交执行+批尾账本）。
+    // [t5r0-fence] 只读既有记账（次数口径零改动；µs 累计换算 ms），时点在 epoch 循环
+    // 之后、任何收尾评估之前 ⇒ 与探针 epoch=30 行的 fence 计数同刻可比。
+    // 无拆批键（如未进入 GPU 关批路径的空跑）不打印，避免纯前向测试多行噪声。
+    {
+        const auto& ss = t5_split_stats();
+        if (!ss.empty()) {
+            const auto seg = diagnostics::gpu_segment_ms();
+            auto seg_get = [&seg](const char* k) -> uint64_t {
+                auto it = seg.find(k);
+                return it == seg.end() ? 0ull : it->second;
+            };
+            uint64_t wall_us = 0, wait_us = 0;
+            std::string sites;
+            for (const auto& kv : ss) {
+                wall_us += kv.second.wall_us;
+                wait_us += kv.second.wait_us;
+                sites += " split_" + kv.first + "_ms=" +
+                         std::to_string(kv.second.wall_us / 1000) +
+                         " wait_ms=" + std::to_string(kv.second.wait_us / 1000) +
+                         " n=" + std::to_string(kv.second.calls);
+            }
+            const uint64_t wall_ms = wall_us / 1000;
+            const uint64_t wait_ms = wait_us / 1000;
+            const uint64_t close_ms = seg_get("close_drain");
+            // 残差按 int64 打（close_drain 逐事件 ms 截断 vs µs 汇总，允许 ±个位抖动）
+            const int64_t resid =
+                static_cast<int64_t>(close_ms) - static_cast<int64_t>(wall_ms);
+            print(MES::_inf,
+                  "[t5r0-attr] close_drain_ms={} split_sum_ms={} split_wait_ms={} "
+                  "split_nonwait_ms={} split_resid_ms={} |{}",
+                  close_ms, wall_ms, wait_ms,
+                  wall_ms > wait_ms ? wall_ms - wait_ms : 0ull, resid, sites);
+            print(MES::_inf,
+                  "[t5r0-fence] batch_tail={} batch_tail_ms={} transfer={} "
+                  "transfer_ms={} other={} other_ms={} total_ms={}",
+                  rhi::fence_wait_count(rhi::fence_wait_kind::batch_tail),
+                  rhi::fence_wait_ms(rhi::fence_wait_kind::batch_tail),
+                  rhi::fence_wait_count(rhi::fence_wait_kind::transfer),
+                  rhi::fence_wait_ms(rhi::fence_wait_kind::transfer),
+                  rhi::fence_wait_count(rhi::fence_wait_kind::other),
+                  rhi::fence_wait_ms(rhi::fence_wait_kind::other),
+                  rhi::fence_wait_ms());
         }
     }
 

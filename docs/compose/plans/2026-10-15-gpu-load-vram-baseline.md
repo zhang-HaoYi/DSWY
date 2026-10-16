@@ -169,6 +169,18 @@ detect_head 反向 6 链线程池并行（`detect_head_operator.cpp` 单文件�
 - **detect head 反向 GPU 化**：挂账 T16（全部预设任务完成后评估）。
 - 日志：`build/_t4r2_gl.txt`、`build/_t4r2_dx12.txt`（对照 `_t4r1_*.txt`）。
 
+## T5 归因与裁定（2026-10-16）
+
+close_drain 拆解（工况 B 30 轮）：**等待占 95%/83%**（GL 8,690ms=8,254 等待+510 非等待−74 粒度差；DX12 5,214=4,310+978−74），150 次拆批全部 `split_bwd_grad_in` 单站点。fence ms：GL batch_tail 12,878ms（368 次）、DX12 6,822ms + transfer 339ms（0.13ms/次）。
+
+**三项优化裁定（均不做，证据如下）**：
+1. **批尾同步收窄：不值得**。`compute_shader.h:1087` 既有「R5 目标2 评估结论」+ 本轮核实：DX12 wait_for_queue 已是「Signal 当前值并只等该值」（三队列独立 fence）；GL glFinish 虽结构上全上下文但无并行无关工作。等待大头 = consume 才发射的 GPU **执行排空本身**，收窄 fence 值不减执行时间。
+2. **deferred 接线挪位：收益≈0**。grad_in 读回/终端预测读/grad_epilogue 全部紧随关批、CPU 即刻消费——无「挪晚」窗口；两次等待间隔必需消费不可合一。（T2-A API 保留给 T13/T16 结构改变后重估。）
+3. **拆批消除（报告第 5 条）：源不在场**。YOLOV8N/SMALL upsample 全 `nearest`（有真 GPU 核）、SPPF 门禁 P4 后恒真（`pooling_operator.cpp:833`）；非 nearest 配置仓内 0 preset 且 CPU 前向同样响亮拒绝（无静默拆批运行态）。bwd_grad_in 150 次 = 5 个 GPU→CPU 梯度边界（concat×4 + conv_1 门禁有意保持），结构必需，无廉价攒批空间。
+
+**真大头归位**：GPU 执行排空 + GPU 在 CPU 段空闲（数据依赖串行）→ 属 T13 亚批流水 / T16 GPU 化域，非 T5 可达。
+**本轮交付（仪器，长期价值）**：`rhi::fence_wait_us/ms(kind)` + `fence_wait_elapsed`（次数口径零改动，reset 一并清零）；`split_<site>` 站点耗时（刻意不入 segment_ms 保 remainder）；`[t5r0-attr]/[t5r0-fence]` 收口行；run 入口清 split 台账（P2 修复）。质量门 PASS（2 P2：跨 run 累计已修、DX12 计时含 Signal 已注释容忍）。日志：`build/_t5r1_gl.txt`、`build/_t5r1_dx12.txt`。
+
 ## 配套改动（本轮入库）
 
 - `TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义变化）。

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -574,5 +575,38 @@ namespace rhi {
     // 分项
     uint64_t fence_wait_count(fence_wait_kind kind);
     void reset_fence_wait_count();
+
+    // ── T5-R0：在既有次数记账旁增加耗时累计（纯观测）──
+    // µs 精度原子累加（分桶与次数共用既有 fence_wait_kind；逐次截断到 ms 会丢
+    // 亚毫秒×数千次的量级，故内部存 µs、读接口同时提供 us/ms）。
+    // 次数口径零改动：只在 note_fence_wait（次数）之后由 fence_wait_elapsed 追加。
+    // reset_fence_wait_count() 与计数一并复位（同一测量段语义，见实现处注释）。
+    void add_fence_wait_us(fence_wait_kind kind, uint64_t us);
+    // 耗时·总计 / 分项（µs）
+    uint64_t fence_wait_us();
+    uint64_t fence_wait_us(fence_wait_kind kind);
+    // 耗时·总计 / 分项（ms = µs/1000 截断；分项之和 ≈ 总计，仅差截断余量）
+    uint64_t fence_wait_ms();
+    uint64_t fence_wait_ms(fence_wait_kind kind);
+
+    // T5-R0：fence 等待耗时累计 RAII —— 紧随 note_fence_wait()（次数）构造，
+    // 析构时把本作用域墙钟按「构造时线程当前 kind」入 µs 桶（guard 内构造保证
+    // kind 与同一次 note 一致；纯观测，不改控制流/次数）。
+    class fence_wait_elapsed {
+    public:
+        fence_wait_elapsed()
+            : kind_(current_fence_wait_kind()),
+              t0_(std::chrono::steady_clock::now()) {}
+        ~fence_wait_elapsed() {
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0_).count();
+            add_fence_wait_us(kind_, us > 0 ? static_cast<uint64_t>(us) : 0ull);
+        }
+        fence_wait_elapsed(const fence_wait_elapsed&) = delete;
+        fence_wait_elapsed& operator=(const fence_wait_elapsed&) = delete;
+    private:
+        fence_wait_kind kind_;
+        std::chrono::steady_clock::time_point t0_;
+    };
 
 }

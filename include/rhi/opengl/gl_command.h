@@ -641,6 +641,8 @@ namespace opengl {
         bool submit_and_wait() override {
             // N3 观测：与 DX12 wait_for_queue 对称记一次 fence/同步等待（glFinish）
             note_fence_wait();
+            // T5-R0：次数旁增加耗时累计（本作用域=glFinish 阻塞段；kind 取调用方 guard）
+            fence_wait_elapsed waited;
             glFinish();
             return true;
         }
@@ -664,6 +666,7 @@ namespace opengl {
                 // batch_tail 计数 guard，防止本次等待被错记 other 桶
                 fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
                 note_fence_wait();
+                fence_wait_elapsed waited;  // T5-R0：耗时入桶（析构早于 fg，kind 正确）
                 glFinish();
                 out_token = k_deferred_completed_token;
                 return true;
@@ -688,9 +691,14 @@ namespace opengl {
                 return false;
             }
             note_fence_wait();
-            // FLUSH_COMMANDS：确保本上下文未刷新命令进入驱动，fence 才可能被推进
-            // （不依赖调用方先行 flush）；超时 5s 与 DX12 submit_and_wait 对齐
-            GLenum st = glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 5ull * 1000 * 1000 * 1000);
+            GLenum st;
+            {
+                // T5-R0：耗时只圈住 glClientWaitSync 阻塞段（后续错误打印/删句柄不入桶）
+                fence_wait_elapsed waited;
+                // FLUSH_COMMANDS：确保本上下文未刷新命令进入驱动，fence 才可能被推进
+                // （不依赖调用方先行 flush）；超时 5s 与 DX12 submit_and_wait 对齐
+                st = glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 5ull * 1000 * 1000 * 1000);
+            }
             if (st == GL_TIMEOUT_EXPIRED || st == GL_WAIT_FAILED) {
                 // 超时/失败：**保留** sync 不删（compute_shader.h:1131 契约「失败不退役、
                 // 可原 token 重试」）——句柄由 m_pending_sync_ 随本对象保活，析构兜底释放
