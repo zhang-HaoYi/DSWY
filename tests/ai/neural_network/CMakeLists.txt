@@ -1712,3 +1712,32 @@ if(WIN32)
     )
 endif()
 add_test(NAME test_yolov8_fp16_e2e COMMAND test_yolov8_fp16_e2e)
+
+# ------------------------------------------------------------------------------
+# fp16/fp32 P5 性能 A/B（test_fp16_perf_ab，方案 §10 P5 + §9.2⑥）：路线 A
+# （存储 fp16+fp32 计算）OFF vs ON——同 exe 同构建逐 rep 配对交错双臂，三项分列
+# 测量（query_vram 显存 / note_batch_io 记账面 IO 字节 / 逐批行+汇总行+segment_ms
+# 步耗时），预期管理按方案修复轮⑤写死（A 收益在显存/IO/带宽，禁步耗时单项否定）。
+# add_test 只登记（无参=跳过绿）：性能跑超时敏感，显式 argv[1]=run 才执行
+#（可选 batch=/reps=/win=W:M/backend=dx12|gl/probe-md；固定批数窗口口径：
+#  epochs 恒 1、默认 batch=8 reps=3 win=5:30，计时窗=批 W+1..W+M）。
+# 补链口径同 test_yolov8_fp16_e2e（GLEW 符号 + RHI 全局存在性宏 WIN32 双后端）。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_fp16_perf_ab
+    SOURCES test_fp16_perf_ab.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_compile_definitions(test_fp16_perf_ab PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+target_link_libraries(test_fp16_perf_ab PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，见 tests/rhi/CMakeLists.txt 注释段）
+    target_link_libraries(test_fp16_perf_ab PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_fp16_perf_ab COMMAND test_fp16_perf_ab)

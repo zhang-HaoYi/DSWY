@@ -1940,6 +1940,10 @@ DEBUG_TEST_F(gpu_c2f_fixture, dag_fanout_cpu_vs_gpu_gate) {
 //      首跑实测 DX12 三形态 0.0237/0.0302/0.0268 —— 曾超初值 1e-2（237~302%），
 //      归因=双操作数复合 + 串行链（非错值形态：24/24 参数全有梯度、非有限=0、
 //      max_abs 量级正常 3~8），落新包络内。
+//      **2026-10-14 重标（一次）**：GL 后端本轴 r1 起从未标定（GL 三臂 r1 全
+//      SKIP）；r3 补跑 GL/no_shortcut param=0.0353613（×1.010 边际，两跑逐位
+//      稳定）⇒ 用户裁决放行微超，3.5e-2→3.6e-2；**禁止第二次放宽**，再超限须
+//      逐跑归因不许改数。
 //   ④ 超限若无法用上述链式复合解释（如全零/NaN/形状错）= 残余 bug 禁止放宽。
 //
 // 三形态（各 1 组，覆盖 T4 陷阱的奇数/batch 相关布局面）：
@@ -1950,7 +1954,12 @@ DEBUG_TEST_F(gpu_c2f_fixture, dag_fanout_cpu_vs_gpu_gate) {
 // 容差常量（按上推导分轴；首跑归因后重定，2026-10-14）：
 constexpr float k_c2f_on_fwd_eps  = 1.0e-2f;   // 前向（√6×4e-3）
 constexpr float k_c2f_on_bwd_eps  = 2.5e-2f;   // 反向 dX（√6×5e-3×2）
-constexpr float k_c2f_on_param_eps = 3.5e-2f;  // 参数 dW/db（√2×dX×2）
+// param 轴 3.5e-2 → 3.6e-2（2026-10-14 用户裁决重标一次）：① GL 后端本轴自 r1
+//    起从未标定（r1 时 GL 三臂因虚拟显示全 SKIP）；② r3 补跑实测 GL/no_shortcut
+//    param=0.0353613 > 0.035（×1.010 边际，两次独立全量跑逐位稳定，2026-10-14）；
+//    ③ 用户裁决 2026-10-14 放行微超、按实测重标一次；④ **禁止第二次放宽**——
+//    再超限须逐跑归因，不许改数。
+constexpr float k_c2f_on_param_eps = 3.6e-2f;  // 参数 dW/db（√2×dX×2；GL 重标见上）
 // 兼容旧引用名（打印用）：
 constexpr float k_c2f_on_eps = k_c2f_on_fwd_eps;
 
@@ -2175,6 +2184,9 @@ DEBUG_TEST_F(gpu_c2f_fixture, c2f_fp16_on_no_shortcut_fwd_bwd) {
     DEBUG_EXPECT_TRUE(p.bwd_max_diff < k_c2f_on_bwd_eps);
     DEBUG_EXPECT_GT(p.n_param_with_grad, static_cast<size_t>(0));
     DEBUG_EXPECT_EQ(p.param_nonfinite, static_cast<size_t>(0));
+    // param 轴 3.6e-2（2026-10-14 重标）：GL 本轴 r1 起从未标定（GL SKIP 史），
+    // r3 实测本臂 param=0.0353613（×1.010 边际，两跑逐位稳定）；用户裁决放行
+    // 微超重标一次；**禁止第二次放宽**——再超限须逐跑归因不许改数。
     DEBUG_EXPECT_TRUE(p.param_max_diff < k_c2f_on_param_eps);
 }
 

@@ -19,6 +19,8 @@
 #include <memory>
 #include <any>
 
+#include <nlohmann/json.hpp>
+
 #include "message/print.hpp"
 #include "UI/Terminal/control/interactive_menu.h"
 #include "UI/Terminal/control/text_input.h"
@@ -363,12 +365,31 @@ static void run_inference(RunAppConfig& app_cfg) {
     }
     NetworkConfig net_config = cfg_result.value();
 
-    // 关闭算子自动融合：与训练导出时的状态一致（train_yolov8 在 GPU 训练路径下已
-    // 置 net_config.operator_fusion=false 再构建 DAGTrainer，导出的 ONNX 算子序列
-    // 对应未融合的 conv/bn/silu 分离结构）。此处必须同样关闭，否则 build_dag 内部
-    // DAGBuilder 会二次融合（conv2d→bn→silu → conv_bn_silu），算子数与 ONNX 不一致，
-    // 导致 load_onnx_into 节点数校验失败或权重错位。
-    net_config.operator_fusion = false;
+    // operator_fusion：训练侧 serialize_network_config 已落盘训练时实际生效值
+    // （GPU 分支 false / CPU 分支 true），但 ConfigParser::parse_network 无该解析分支
+    // （回读恒默认 true），故此处直接用 nlohmann 读 config.json 中该键覆盖，保证
+    // build_dag 融合行为与训练构建 DAG 时一致，算子数与 ONNX 导出对齐：
+    // CPU 训练的模型 fusion=true（ONNX 23 节点），若硬置 false 会触发
+    // checkpoint_io 的节点数校验失败、无法加载。键缺失（旧版 config）则保持
+    // parse_network 默认 true 并告警。
+    {
+        std::ifstream jf(cfg_path, std::ios::binary);
+        bool key_seen = false;
+        if (jf.is_open()) {
+            auto j = nlohmann::json::parse(jf, nullptr, false);
+            if (!j.is_discarded() && j.is_object() && j.contains("operator_fusion") &&
+                j["operator_fusion"].is_boolean()) {
+                net_config.operator_fusion = j["operator_fusion"].get<bool>();
+                key_seen = true;
+                LOG_INFO("网络配置 operator_fusion={}（读自 config.json，与训练导出一致）",
+                         net_config.operator_fusion);
+            }
+        }
+        if (!key_seen) {
+            LOG_WARN("配置文件缺少 operator_fusion 键（属旧版 config），保持默认 true: {}",
+                     cfg_path);
+        }
+    }
 
     // 2. 构建推理引擎
     InferenceEngine engine;

@@ -208,6 +208,12 @@ constexpr int kBEpochs = 2;
 // 首跑 batch16 训练在 ~48 次 assign 处 fence 5000ms 超时 → device removed → 0xC0000409
 // 崩溃（卡点已取证）——smoke 取 4；层(b) 前置步窗口=首批 4 条全量记录仍成立。
 constexpr size_t kBBatch = 4;
+// 档B 冒烟 train 子采样：原序前 64（两臂同口径；val/test 透传原生 75/155）。
+// 实测本机（RTX 5060 + 并行负载）apple 640 batch4 ≈ 7s/批 ⇒ 全量 511 图 =
+// 903s/epoch ×（2 臂 ×2 epoch）≈ 60min 远超冒烟预算（2026-10-15 两轮 30min
+// 超时卡点）；子采样后 16 批/epoch ⇒ 全程 ~10min。数据仍是真实 apple 图（同源
+// 同解码同 letterbox），仅窗口缩小；任务对档B 的要求=「apple smoke 至少跑通」。
+constexpr size_t kTrainSmokeN = 64;
 constexpr size_t kImgSize = 640;
 constexpr size_t kCacheSize = 32;
 
@@ -946,6 +952,18 @@ std::string apple_root() {
            "/build/bin/Release/yolov8_demo/res/datasets/apple-forked-on-8-25-2026coco";
 }
 
+// 档B 冒烟数据集：train 原序前 kTrainSmokeN，val/test 透传原生
+// （TrainAttribDataset 覆写先例同法；口径依据见 kTrainSmokeN 注）
+class SmokeAppleDataset : public data::DetectDataset {
+public:
+    using data::DetectDataset::DetectDataset;
+    std::vector<size_t> indices_by_split(const std::string& split) const override {
+        std::vector<size_t> v = data::DetectDataset::indices_by_split(split);
+        if (split == "train" && v.size() > kTrainSmokeN) v.resize(kTrainSmokeN);
+        return v;
+    }
+};
+
 } // namespace
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1050,8 +1068,8 @@ DEBUG_TEST_F(fp16_e2e_fixture, e2e_three_gates_apple_B_layerb) {
 
     const std::string root = apple_root();
     const std::string coco = root + "/annotations/instances.json";
-    data::DetectDataset ds(coco, root + "/images",
-                           static_cast<size_t>(kImgSize), static_cast<size_t>(kCacheSize));
+    SmokeAppleDataset ds(coco, root + "/images",
+                         static_cast<size_t>(kImgSize), static_cast<size_t>(kCacheSize));
     // 显式 apple 模式下数据集缺席 = 真实卡点（硬红并打印路径，不静默跳）
     DEBUG_EXPECT_GT(ds.size(), static_cast<size_t>(0));
     if (ds.size() == 0) {
@@ -1061,9 +1079,11 @@ DEBUG_TEST_F(fp16_e2e_fixture, e2e_three_gates_apple_B_layerb) {
     const int nc = ds.num_classes();
     DEBUG_EXPECT_GT(nc, 0);
     if (nc <= 0) return;
-    print(MES::_inf, "[P4-E2E] 档B 数据集: size={} nc={} split_train={} split_val={}",
-          ds.size(), nc,
-          ds.indices_by_split("train").size(), ds.indices_by_split("val").size());
+    print(MES::_inf, "[P4-E2E] 档B 数据集: size={} nc={} train(冒烟取前{})={} val={} "
+          "（batch={} epochs={}）",
+          ds.size(), nc, kTrainSmokeN,
+          ds.indices_by_split("train").size(),
+          ds.indices_by_split("val").size(), kBBatch, kBEpochs);
 
     auto cfg_r = ConfigParser::parse_json(yolov8::presets::YOLOV8N_JSON);
     DEBUG_ASSERT_TRUE(cfg_r.ok());

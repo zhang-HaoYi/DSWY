@@ -605,9 +605,12 @@ static std::string serialize_network_config(const NetworkConfig& cfg) {
     jd["fallback"] = cfg.dataset.fallback;
     j["dataset"] = std::move(jd);
 
-    // 注：operator_fusion 刻意不落盘——ConfigParser 无此解析分支；推理侧由 run_yolov8
-    // 硬置为 false（与训练导出时 net_config.operator_fusion==false 被关闭融合后的
-    // 算子序列一致），保证推理 build_dag 不再二次融合、算子数与 ONNX 导出对齐。
+    // operator_fusion 落盘训练侧实际生效值（与 trainer.build(net_config) 传入值一致：
+    // GPU 分支置 false，CPU 分支保持默认 true）。ConfigParser 无此解析分支（回读恒 true），
+    // 推理侧 run_yolov8 直接用 nlohmann 读该键覆盖，保证 build_dag 融合行为与训练
+    // 构建 DAG 时一致，算子数与 ONNX 导出对齐（否则 CPU 训练模型推理硬 false 会
+    // 触发 checkpoint_io 节点数校验失败）。
+    j["operator_fusion"] = cfg.operator_fusion;
 
     return j.dump(2);
 }
@@ -869,7 +872,8 @@ static void start_training(TrainAppConfig& app_cfg) {
             }
         }
 
-        // roundtrip 自证：写出后立即 parse_network 回读，比对算子数/连接数/num_classes，
+        // roundtrip 自证：写出后立即 parse_network 回读，逐条比对 connections 三元组
+        // （from/to/input_index）+ 算子数 + detect_head num_classes + operator_fusion，
         // 保证训练侧写出的 JSON 能被推理侧完整还原（任务验收项）
         auto rt = ConfigParser::parse_network(cfg_path);
         if (!rt.ok()) {
@@ -878,6 +882,18 @@ static void start_training(TrainAppConfig& app_cfg) {
             const NetworkConfig& back = rt.value();
             bool ops_ok = back.operators.size() == resolved_cfg.operators.size();
             bool conns_ok = back.connections.size() == resolved_cfg.connections.size();
+            size_t bad_conn = static_cast<size_t>(-1);
+            if (conns_ok) {
+                for (size_t i = 0; i < back.connections.size(); ++i) {
+                    const auto& a = resolved_cfg.connections[i];
+                    const auto& b = back.connections[i];
+                    if (a.from != b.from || a.to != b.to || a.input_index != b.input_index) {
+                        conns_ok = false;
+                        bad_conn = i;
+                        break;
+                    }
+                }
+            }
             int orig_nc = -1, back_nc = -1;
             for (const auto& op : resolved_cfg.operators) {
                 if (op.type == "detect_head") { orig_nc = read_detect_num_classes(op); break; }
@@ -886,14 +902,42 @@ static void start_training(TrainAppConfig& app_cfg) {
                 if (op.type == "detect_head") { back_nc = read_detect_num_classes(op); break; }
             }
             bool nc_ok = (orig_nc == back_nc);
-            if (ops_ok && conns_ok && nc_ok) {
-                LOG_INFO("网络配置 roundtrip 自证通过: 算子数={} 连接数={} num_classes={}",
-                         back.operators.size(), back.connections.size(), back_nc);
+            // operator_fusion：ConfigParser 无解析分支（parse_network 回读恒 true），
+            // 故不经 parse_network，直接用 nlohmann 读刚写出的 JSON 中该键（与推理侧
+            // run_yolov8 同一访问路径）参与 roundtrip 比对
+            bool back_fusion = true, fusion_key_exists = false;
+            {
+                std::ifstream jf(cfg_path, std::ios::binary);
+                if (jf.is_open()) {
+                    auto j = nlohmann::json::parse(jf, nullptr, false);
+                    if (!j.is_discarded() && j.is_object() && j.contains("operator_fusion") &&
+                        j["operator_fusion"].is_boolean()) {
+                        back_fusion = j["operator_fusion"].get<bool>();
+                        fusion_key_exists = true;
+                    }
+                }
+            }
+            bool fusion_ok = fusion_key_exists && (back_fusion == resolved_cfg.operator_fusion);
+            if (ops_ok && conns_ok && nc_ok && fusion_ok) {
+                LOG_INFO("网络配置 roundtrip 自证通过: 算子数={} 连接数={} num_classes={} operator_fusion={}",
+                         back.operators.size(), back.connections.size(), back_nc, back_fusion);
             } else {
-                LOG_ERROR("网络配置 roundtrip 自证失败: 算子数 {}→{} 连接数 {}→{} num_classes {}→{}",
+                if (!conns_ok && bad_conn != static_cast<size_t>(-1)) {
+                    LOG_ERROR("config roundtrip 自证失败: 连接[{}]三元组不符 (from/to/input_index {}→{} {}→{} {}→{})",
+                              bad_conn,
+                              resolved_cfg.connections[bad_conn].from, back.connections[bad_conn].from,
+                              resolved_cfg.connections[bad_conn].to, back.connections[bad_conn].to,
+                              resolved_cfg.connections[bad_conn].input_index, back.connections[bad_conn].input_index);
+                }
+                if (!fusion_ok && !fusion_key_exists) {
+                    LOG_ERROR("config roundtrip 自证失败: 落盘 JSON 缺少 operator_fusion 键（写出 {})",
+                              resolved_cfg.operator_fusion);
+                }
+                LOG_ERROR("config roundtrip 自证失败: 算子数 {}→{} 连接数 {}→{} num_classes {}→{} operator_fusion {}→{}",
                           resolved_cfg.operators.size(), back.operators.size(),
                           resolved_cfg.connections.size(), back.connections.size(),
-                          orig_nc, back_nc);
+                          orig_nc, back_nc,
+                          resolved_cfg.operator_fusion, back_fusion);
             }
         }
     }
