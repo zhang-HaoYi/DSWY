@@ -153,6 +153,22 @@ detect_head 反向内部 4 阶段打点（`t4_dh_precheck/split/branch_bwd/sum`�
 锚点：loss 逐位一致、remainder 0.1%、fence/reupload 不变；质量门 PASS（1 P2 precheck 注记已补注释）。日志：`build/_t4r1_gl.txt`、`build/_t4r1_dx12.txt`。
 **注意**：本机墙钟波动大（同代码 48.5~63s），后续对比须背靠背跑并以行为锚点（fence/reupload/池/loss）判等价；`bwd_cpu_multi_detect_head` 因 t4_dh_* 嵌套扣除已降为残差（2/4ms），勿把该键骤降当回归。
 
+## T4-R2 落地结果（2026-10-16）
+
+detect_head 反向 6 链线程池并行（`detect_head_operator.cpp` 单文件三段式：串行 split → `thread::get_pool().submit()`×6 + `task_token::get()` 顺序收割屏障 → 逐尺度串行 sum 原序装配）：
+
+| 指标 | GL | DX12 |
+|---|---|---|
+| t4_dh_branch_bwd | 16,642→**6,565ms（−60.5%）** | 16,493→**6,629ms（−59.8%）** |
+| 30 轮 avg_loss 序列 | 与 R1 **逐位全等**（→5.233958） | 逐位全等（→5.366019） |
+| 总墙钟（参考，机器波动大） | 48,510→30,572ms | 46,400→31,206ms |
+
+- 兜底（用户口径：CPU 是兜底路径必须稳）：链数≤1/池未初始化/TLS 自嵌套重入/提交失败 → 完整串行内联；异常按原序原文案上抛。**位级等价硬门**：链体逐 token 未动、sum 同序、`sync_cpu_backward_cache` 预同步位置不变——质量门以 30 轮逐位比对确认（R1→R2 全等，后续 R 系列等价验收标准手段）。
+- 质量门 PASS，1×P2 → **修复轮**：`include/runtime/thread_pool.hpp` `submit`/`submit_lightweight` 扩容段 try/catch 降级（入队后不得向外抛，防 submitted 计数兜底收割漏孤儿任务致悬垂）；池测试 test_thread_pool + light 6/6、dag_trainer 9/9、detect_head 10/10 全绿。
+- **原 T4「TAA 逐样本多线程」项裁定**：CQGLW 分配器状态机按样本序推进（ema/last_neg_max/q_ema），并行化破坏语义 ⇒ 维持串行不并行（cpu_taa_loss 实测仅 ~0.7s/30 轮，无可争取量）。
+- **detect head 反向 GPU 化**：挂账 T16（全部预设任务完成后评估）。
+- 日志：`build/_t4r2_gl.txt`、`build/_t4r2_dx12.txt`（对照 `_t4r1_*.txt`）。
+
 ## 配套改动（本轮入库）
 
 - `TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义变化）。

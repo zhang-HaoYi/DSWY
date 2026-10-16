@@ -126,21 +126,37 @@ public:
         cv_.notify_one();
 
         // 检查是否需要创建临时线程
+        // 注意：任务已入队，此后不得再向外抛异常——否则调用方按 submitted
+        // 计数兜底收割时会遗漏孤儿任务（token 未返回但任务仍会执行）。
+        // 扩容失败仅降级：池用现有线程继续消化任务。
         if (allow_expand_) {
             // 优化：仅在所有核心线程都忙碌时才创建临时线程
             if (idle_core_count_ == 0 && busy_threads_ >= core_threads_) {
-                std::unique_lock<std::mutex> lock(mutex_);
-                // 再次检查任务队列和线程数限制
-                if (!tasks_.empty() && ((core_threads_ + temp_thread_count_) < max_threads_)) {
-                    lock.unlock();
-                    print(MES::_log, "<Thread_pool> 所有核心线程忙碌,创建临时线程");
-                    ++temp_thread_count_;
-                    ++active_thread_count_;  // 增加活跃线程计数
-                    std::thread temp_thread([this]() {
-                        this->worker_loop(false, 0);
-                        --temp_thread_count_;
-                    });
-                    temp_workers_.push_back(std::move(temp_thread));
+                try {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    // 再次检查任务队列和线程数限制
+                    if (!tasks_.empty() && ((core_threads_ + temp_thread_count_) < max_threads_)) {
+                        lock.unlock();
+                        print(MES::_log, "<Thread_pool> 所有核心线程忙碌,创建临时线程");
+                        ++temp_thread_count_;
+                        ++active_thread_count_;  // 增加活跃线程计数
+                        try {
+                            std::thread temp_thread([this]() {
+                                this->worker_loop(false, 0);
+                                --temp_thread_count_;
+                            });
+                            temp_workers_.push_back(std::move(temp_thread));
+                        } catch (...) {
+                            // 线程创建/入列失败：回滚计数（线程未启动，
+                            // worker 末尾的 --temp_thread_count_ 不会执行）
+                            --temp_thread_count_;
+                            --active_thread_count_;
+                            throw;
+                        }
+                    }
+                } catch (...) {
+                    // 扩容失败不影响本任务：已入队任务由现有核心线程消化
+                    print(MES::_war, "<Thread_pool> 临时线程扩容失败，任务交由现有线程处理");
                 }
             }
         }
@@ -172,19 +188,33 @@ public:
 
         // 检查是否需要创建临时线程
         // 注意：mutex 必须覆盖到 push_back 完成，防止多线程并发 push_back 破坏 vector
+        // 注意：任务已入队，此后不得再向外抛异常——扩容失败仅降级继续。
         if (allow_expand_) {
             if (idle_core_count_ == 0 && busy_threads_ >= core_threads_) {
-                std::unique_lock<std::mutex> lock(mutex_);
-                if (!tasks_.empty() && ((core_threads_ + temp_thread_count_) < max_threads_)) {
-                    print(MES::_log, "<Thread_pool> 所有核心线程忙碌,创建临时线程");
-                    ++temp_thread_count_;
-                    ++active_thread_count_;
-                    std::thread temp_thread([this]() {
-                        this->worker_loop(false, 0);
-                        --temp_thread_count_;
-                    });
-                    temp_workers_.push_back(std::move(temp_thread));
-                    lock.unlock();
+                try {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    if (!tasks_.empty() && ((core_threads_ + temp_thread_count_) < max_threads_)) {
+                        print(MES::_log, "<Thread_pool> 所有核心线程忙碌,创建临时线程");
+                        ++temp_thread_count_;
+                        ++active_thread_count_;
+                        try {
+                            std::thread temp_thread([this]() {
+                                this->worker_loop(false, 0);
+                                --temp_thread_count_;
+                            });
+                            temp_workers_.push_back(std::move(temp_thread));
+                        } catch (...) {
+                            // 线程创建/入列失败：回滚计数（线程未启动，
+                            // worker 末尾的 --temp_thread_count_ 不会执行）
+                            --temp_thread_count_;
+                            --active_thread_count_;
+                            throw;
+                        }
+                        lock.unlock();
+                    }
+                } catch (...) {
+                    // 扩容失败不影响本任务：已入队任务由现有核心线程消化
+                    print(MES::_war, "<Thread_pool> 临时线程扩容失败，任务交由现有线程处理");
                 }
             }
         }

@@ -26,13 +26,17 @@
 #include "AI/neural_network/gpu/shaders/detect_assemble_shader.h"
 // P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
 #include "AI/neural_network/gpu/shaders/fp16_select.h"
+// T4-R2：6 分支链线程并行（库内同款 runtime 线程池，禁止自建线程/async）
+#include "thread/pool.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <any>
+#include <exception>
 #include <map>
+#include <optional>
 #include <sstream>
 
 namespace AI::neural_network::operators {
@@ -591,6 +595,14 @@ struct t4_dh_watch {
     }
 };
 
+// 链任务 TLS 自嵌套守卫：worker 内若重入 backward_multi，入口据此改走串行，
+// 防「池任务内提交-等待」死锁；RAII 保证异常路径也复位（复位缺失只降级为常驻串行）。
+struct t_dh_chain_guard {
+    bool& flag;
+    explicit t_dh_chain_guard(bool& f) : flag(f) { flag = true; }
+    ~t_dh_chain_guard() { flag = false; }
+};
+
 } // anonymous namespace
 
 mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
@@ -633,8 +645,11 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
     }
     w.lap("t4_dh_precheck");  // T4-R1：前置校验 + 各尺度规模计算
 
-    std::vector<Tensor> result;
-    result.reserve(num_scales);
+    // ===== 阶段1（串行）：各尺度 1D 梯度拆分 → 4D cls/reg 输入梯度 =====
+    // 拆分只读 grad_output、只写各尺度私有缓冲 ⇒ 先全部拆完再进链阶段，与原
+    // 「逐尺度拆一条跑一条」位级等价（仅时序前移，计算值不变；split 合计 <0.5% 不动）。
+    std::vector<Tensor> cls4d_v(num_scales);
+    std::vector<Tensor> reg4d_v(num_scales);
     for (size_t s = 0; s < num_scales; ++s) {
         const size_t H = cached_input_shapes_[s][2];
         const size_t W = cached_input_shapes_[s][3];
@@ -663,26 +678,103 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
                 pos += (cls_out + reg_out) * qs;
             }
         }
-        w.lap("t4_dh_split");  // T4-R1：零填充分配 + 1D→各尺度 cls/reg 梯度提取拷贝
+        // 子头整 batch 反向的输入：[N, out_ch, H, W]（装配体与原实现逐 token 一致）
+        cls4d_v[s] = Tensor({N, cls_out, H, W}, std::move(cls_g));
+        reg4d_v[s] = Tensor({N, reg_out, H, W}, std::move(reg_g));
+    }
+    w.lap("t4_dh_split");  // T4-R1：零填充分配 + 1D→各尺度 cls/reg 梯度提取拷贝（全尺度合计）
 
-        // 子头整 batch 反向：更新子头权重梯度并得到上游 [N, in_ch, H, W] 梯度
-        Tensor cls4d({N, cls_out, H, W}, std::move(cls_g));
-        Tensor reg4d({N, reg_out, H, W}, std::move(reg_g));
-        auto dx_cls = cls_heads_[s]->backward(cls4d);
-        if (!dx_cls.ok()) {
-            return mylib::result<std::vector<Tensor>>::failure(dx_cls.error(),
+    // ===== 阶段2：6 条链反向（每尺度 cls 链 + reg 链）—— 池并行，条件不满足即串行兜底 =====
+    // 位级等价前提（T4-R1 静态核验）：6 链为完全独立实例、参数梯度私有、链间无共享可变
+    // 状态，core::gemm 单线程无内部并行 ⇒ 并行只改「何时跑」，每链计算代码逐 token 不动。
+    // 汇合约束：每尺度 dx_cls+dx_reg 求和全部推迟到阶段3（该尺度双链都完成后）串行执行，
+    // 顺序与 result 槽位与原实现一致；trainer 的 sync_cpu_backward_cache 预同步在本函数
+    // 之前（dag_trainer.cpp:1403），worker 内不会懒下载 GPU。
+    // 重入结构保证：本函数唯一调用链 = DAGTrainer::backward_once（主线程串行逆拓扑，
+    // dag_trainer.cpp:1429），不会从池 worker 进入；t_dh_in_chain 仅兜底链任务自嵌套重入。
+    static thread_local bool t_dh_in_chain = false;
+    auto& pool = thread::get_pool();
+    const size_t n_chains = num_scales * 2;  // 每尺度 2 链（cls + reg）
+    const bool use_parallel = n_chains > 1 && pool.is_initialized() && !t_dh_in_chain;
+
+    std::vector<std::optional<mylib::result<Tensor>>> outs(n_chains);
+    std::vector<std::exception_ptr> exs(n_chains);
+    size_t submitted = 0;
+    if (use_parallel) {
+        std::vector<thread::task_token<mylib::result<Tensor>>> tokens;
+        tokens.reserve(n_chains);
+        try {
+            for (size_t i = 0; i < n_chains; ++i) {
+                const size_t s = i >> 1;
+                const bool is_reg = (i & 1) != 0;
+                // 捕获指针而非 move：提交中途失败时输入槽仍可供串行兜底复用
+                tokens.push_back(pool.submit(
+                    [this, s, is_reg, &cls4d_v, &reg4d_v]() -> mylib::result<Tensor> {
+                        t_dh_chain_guard guard(t_dh_in_chain);
+                        return is_reg ? reg_heads_[s]->backward(reg4d_v[s])
+                                      : cls_heads_[s]->backward(cls4d_v[s]);
+                    }));
+                ++submitted;
+            }
+        } catch (...) {
+            // 提交失败兜底：已入队任务不可取消、其结果不得丢弃 ⇒ 先收割（防 worker
+            // 仍引用本帧局部变量时栈展开悬垂），未入队部分退回下方串行内联。
+        }
+        for (size_t i = 0; i < submitted; ++i) {
+            // 屏障：全部已入队链收割完才进汇合段；worker 异常经 promise 汇入 exs
+            // 不吞，按原序在汇合段上抛（原串行语义：异常直接传播出本函数）。
+            try {
+                outs[i].emplace(tokens[i].get());
+            } catch (...) {
+                exs[i] = std::current_exception();
+            }
+        }
+    }
+    // 串行内联（池未初始化 / 自嵌套重入 / 提交失败的未入队部分）：原序执行、即败即止
+    for (size_t i = submitted; i < n_chains; ++i) {
+        bool prior_bad = false;
+        for (size_t j = 0; j < i; ++j) {
+            if (exs[j] || (outs[j] && !outs[j]->ok())) { prior_bad = true; break; }
+        }
+        if (prior_bad) {
+            // 前序链已坏 ⇒ 后续链按原串行语义不再执行；占位仅为槽位完整，
+            // 汇合扫描必先命中前序坏槽，本占位分支结构上不可达
+            outs[i].emplace(mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, "未执行（前序链已失败）"));
+            continue;
+        }
+        const size_t s = i >> 1;
+        const bool is_reg = (i & 1) != 0;
+        try {
+            outs[i].emplace(is_reg ? reg_heads_[s]->backward(reg4d_v[s])
+                                   : cls_heads_[s]->backward(cls4d_v[s]));
+        } catch (...) {
+            exs[i] = std::current_exception();
+        }
+    }
+    w.lap("t4_dh_branch_bwd");  // T4-R1：6 条分支链逆序反向（并行=屏障墙钟；键与口径不变）
+
+    // ===== 阶段3：汇合 —— 逐尺度双链确认 + dx 求和 + result 装配（原序原槽位） =====
+    std::vector<Tensor> result;
+    result.reserve(num_scales);
+    for (size_t s = 0; s < num_scales; ++s) {
+        const size_t ic = s * 2;
+        const size_t ir = ic + 1;
+        // 错误优先序与原实现一致（按尺度升序、先 cls 后 reg，首个失败即报）
+        if (exs[ic]) std::rethrow_exception(exs[ic]);
+        if (!outs[ic]->ok()) {
+            return mylib::result<std::vector<Tensor>>::failure(outs[ic]->error(),
                 "DetectHeadOperator::backward_multi: cls_heads[" + std::to_string(s) +
-                "] backward 失败: " + dx_cls.error_string());
+                "] backward 失败: " + outs[ic]->error_string());
         }
-        auto dx_reg = reg_heads_[s]->backward(reg4d);
-        if (!dx_reg.ok()) {
-            return mylib::result<std::vector<Tensor>>::failure(dx_reg.error(),
+        if (exs[ir]) std::rethrow_exception(exs[ir]);
+        if (!outs[ir]->ok()) {
+            return mylib::result<std::vector<Tensor>>::failure(outs[ir]->error(),
                 "DetectHeadOperator::backward_multi: reg_heads[" + std::to_string(s) +
-                "] backward 失败: " + dx_reg.error_string());
+                "] backward 失败: " + outs[ir]->error_string());
         }
-        w.lap("t4_dh_branch_bwd");  // T4-R1：6 条分支链逆序反向（depth=3 时 18 次 conv bwd/步）
-        // 该尺度特征图同时是 cls 与 reg 头的输入，上游梯度为二者之和
-        auto sum = dx_cls.value().add(dx_reg.value());
+        // 该尺度特征图同时是 cls 与 reg 头的输入，上游梯度为二者之和（双链完成后串行）
+        auto sum = outs[ic]->value().add(outs[ir]->value());
         if (!sum.ok()) {
             return mylib::result<std::vector<Tensor>>::failure(sum.error(),
                 "DetectHeadOperator::backward_multi: dx 累加失败: " + sum.message());
