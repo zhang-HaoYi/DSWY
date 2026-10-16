@@ -28,9 +28,11 @@
 #include "AI/neural_network/gpu/shaders/fp16_select.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <any>
+#include <map>
 #include <sstream>
 
 namespace AI::neural_network::operators {
@@ -541,6 +543,56 @@ mylib::result<Tensor> DetectHeadOperator::backward(
 // 回传子头权重梯度 + 上游 4D 梯度。
 // ==============================================================================
 
+// T4-R1 阶段二次打点观察器（纯观测零语义，只加不改语义）：
+// 顺序 lap 记录「相邻两个 lap 点之间」的独占耗时，动态键 "t4_dh_<phase>"
+// （precheck / split / branch_bwd / sum），嵌套于外层
+// bwd_cpu_multi_detect_head（dag_trainer.cpp）之内 ⇒ 外层析构时自动把本键
+// 扣成自己的残差，Σ全部分段键守恒、[vram-attr] remainder 不变。
+// 口径与 dag_trainer.cpp 的 attr_segment_timer 一致：段墙钟 − 区间内其余
+// 分段键增量（本区间为纯 CPU 代码，实际增量恒 0，仍保留扣除以防未来嵌套）。
+// 亚毫秒按微秒携带跨 lap 累计（note_segment_ms 是 ms 口径），防止每步不足
+// 1ms 的小阶段（split/sum）被逐次截断成 0。注意：precheck 段恒 <1ms，
+// 携带值在 run 结束前不足 1ms 时不出现在日志（属预期，非漏账）。
+namespace {
+
+struct t4_dh_watch {
+    std::chrono::steady_clock::time_point t0_;
+    std::map<std::string, uint64_t> s0_;
+
+    t4_dh_watch()
+        : t0_(std::chrono::steady_clock::now()),
+          s0_(diagnostics::gpu_segment_ms()) {}
+
+    // 记录 [上次 lap, 现在] 区间到 key（独占口径 + 微秒携带）
+    void lap(const char* key) {
+        const auto t1 = std::chrono::steady_clock::now();
+        const auto s1 = diagnostics::gpu_segment_ms();
+        const uint64_t wall_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0_).count());
+        uint64_t inner_us = 0;
+        for (const auto& kv : s1) {
+            if (kv.first == key) continue;  // 本键自身历史累计不参与扣除
+            auto it = s0_.find(kv.first);
+            const uint64_t before = (it == s0_.end()) ? 0ull : it->second;
+            if (kv.second > before) inner_us += (kv.second - before) * 1000ull;
+        }
+        const uint64_t excl_us = wall_us > inner_us ? wall_us - inner_us : 0ull;
+        // 亚毫秒携带：整毫秒才落账 note_segment_ms，余数留待下一次同键 lap
+        static thread_local std::map<std::string, uint64_t> frac_us;
+        uint64_t& carry = frac_us[key];
+        carry += excl_us;
+        const uint64_t note = carry / 1000ull;
+        if (note > 0) {
+            diagnostics::note_segment_ms(key, note);
+            carry -= note * 1000ull;
+        }
+        t0_ = t1;
+        s0_ = diagnostics::gpu_segment_ms();  // 记账后再取快照：下一区间不误扣本键
+    }
+};
+
+} // anonymous namespace
+
 mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
     const Tensor& grad_output)
 {
@@ -554,6 +606,9 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
             mylib::error_code::invalid_argument,
             "DetectHeadOperator::backward_multi: 需先调用 forward_multi（未缓存输入形状）");
     }
+
+    // T4-R1 阶段打点起点（其上的两个前置校验错误路径不计，属零头）
+    t4_dh_watch w;
 
     const size_t num_scales = cached_input_shapes_.size();
     const size_t N = cached_input_shapes_[0][0];
@@ -576,6 +631,7 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
             "DetectHeadOperator::backward_multi: 梯度规模不一致（" +
             std::to_string(grad_size) + " < " + std::to_string(total) + "）");
     }
+    w.lap("t4_dh_precheck");  // T4-R1：前置校验 + 各尺度规模计算
 
     std::vector<Tensor> result;
     result.reserve(num_scales);
@@ -607,6 +663,7 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
                 pos += (cls_out + reg_out) * qs;
             }
         }
+        w.lap("t4_dh_split");  // T4-R1：零填充分配 + 1D→各尺度 cls/reg 梯度提取拷贝
 
         // 子头整 batch 反向：更新子头权重梯度并得到上游 [N, in_ch, H, W] 梯度
         Tensor cls4d({N, cls_out, H, W}, std::move(cls_g));
@@ -623,6 +680,7 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
                 "DetectHeadOperator::backward_multi: reg_heads[" + std::to_string(s) +
                 "] backward 失败: " + dx_reg.error_string());
         }
+        w.lap("t4_dh_branch_bwd");  // T4-R1：6 条分支链逆序反向（depth=3 时 18 次 conv bwd/步）
         // 该尺度特征图同时是 cls 与 reg 头的输入，上游梯度为二者之和
         auto sum = dx_cls.value().add(dx_reg.value());
         if (!sum.ok()) {
@@ -630,6 +688,7 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
                 "DetectHeadOperator::backward_multi: dx 累加失败: " + sum.message());
         }
         result.push_back(sum.value());
+        w.lap("t4_dh_sum");  // T4-R1：per-scale 汇合（dx_cls+dx_reg）+ 结果装配
     }
 
     return mylib::result<std::vector<Tensor>>::success(std::move(result));

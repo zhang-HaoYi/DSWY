@@ -139,6 +139,20 @@ GL 多缓冲读回批量化（`include/rhi/opengl/gl_device.h` 新增 `download_
 **R1 候选（按报告序）**：① detect head 内部二次打点选路；② 6 分支链独立可并行（仅末端 per-scale 求和汇合），预估收益 40-60% 桶 ≈14-23% 总墙钟，改动最小；③ backward GPU 化上界 35-37% 但立项级。
 锚点：loss 逐位一致（5.233958/5.366019）、remainder 0.1%、fence/reupload 不变；质量门 PASS（1 P2 缩进已修）。日志：`build/_t4_attr_gl.txt`、`build/_t4_attr_dx12.txt`。
 
+## T4-R1 选路结果（2026-10-16）
+
+detect_head 反向内部 4 阶段打点（`t4_dh_precheck/split/branch_bwd/sum`，纯观测）：
+
+| 阶段 | GL ms | DX12 ms | 占桶 |
+|---|---|---|---|
+| **branch_bwd（6 链×3 conv）** | **16,642** | **16,493** | **99.5%** |
+| split / sum / precheck | 80 / 合计 | 69 / 合计 | <0.5% |
+
+**静态核验（质量门独立抽查确认）**：6 分支链完全独立（每尺度独立 BranchCompositeOperator 实例、参数梯度私有）；`core::gemm` 单线程无内部并行（外层再并行不超订阅）；汇合点仅每尺度 add + trainer merge。**R2 前提成立**。
+**R2 选路**：a) 6 链线程并行（`thread::get_pool().submit_lightweight`）——现实预期 50-70% 桶 ≈ **17-24% 总墙钟**；位级等价前提=各链串行序不变、每尺度 sum 仍在双链完成后、trainer `sync_cpu_backward_cache` 预同步保持在并行区前。b) 拷贝消除类（0.5% 桶）不值得；c) 单 conv 优化缓议；d) GPU 化维持立项级。
+锚点：loss 逐位一致、remainder 0.1%、fence/reupload 不变；质量门 PASS（1 P2 precheck 注记已补注释）。日志：`build/_t4r1_gl.txt`、`build/_t4r1_dx12.txt`。
+**注意**：本机墙钟波动大（同代码 48.5~63s），后续对比须背靠背跑并以行为锚点（fence/reupload/池/loss）判等价；`bwd_cpu_multi_detect_head` 因 t4_dh_* 嵌套扣除已降为残差（2/4ms），勿把该键骤降当回归。
+
 ## 配套改动（本轮入库）
 
 - `TrainConfig::on_epoch_end` 观测钩子（缺省 nullptr 零语义变化）。

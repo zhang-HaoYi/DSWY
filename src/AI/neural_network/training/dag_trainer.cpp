@@ -2086,6 +2086,22 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                   "[t4-attr] bwd_cpu_multi_sum_ms={} bwd_cpu_merge_ms={} "
                   "bwd_cpu_compute_residual_ms={} | {}",
                   op_sum, get("bwd_cpu_merge"), get("bwd_cpu_compute"), buckets);
+            // T4-R1：detect head 反向内部阶段键（"t4_dh_*"，嵌套于
+            // bwd_cpu_multi_detect_head 之内 ⇒ 上方 buckets 里该桶值已降为残差，
+            // 阶段和 + 残差 ≈ T4-R0 桶值）。同为训练结束一次性打印（纯观测）。
+            std::string phases;
+            uint64_t phase_sum = 0;
+            for (const auto& kv : seg) {
+                if (kv.first.rfind("t4_dh_", 0) == 0) {
+                    phase_sum += kv.second;
+                    if (!phases.empty()) phases += ' ';
+                    phases += kv.first + '=' + std::to_string(kv.second);
+                }
+            }
+            if (!phases.empty()) {
+                print(MES::_inf, "[t4dh-attr] phase_sum_ms={} | {}",
+                      phase_sum, phases);
+            }
         }
     }
 

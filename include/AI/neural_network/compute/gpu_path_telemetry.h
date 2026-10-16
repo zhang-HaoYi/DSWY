@@ -270,6 +270,14 @@ uint64_t gpu_prologue_upload_bytes();
 //                          bwd_cpu_multi_upsample），键数 = 到达 CPU 反向段的算子类型数
 //   "bwd_cpu_merge"    — 该段上游梯度合并循环（backward_multi 之后的逐路 add/store；
 //                        与计算本体结构上可分离 ⇒ 单独成键）
+// T4-R1 detect head 反向内部阶段键（2026-10-16；动态 lap 口径，嵌套于
+// bwd_cpu_multi_detect_head 之内 ⇒ 该分桶值自动降为「桶 − 阶段和」的残差，
+// 阶段和 + 残差 ≈ T4-R0 桶值，Σ全部分段键守恒、remainder 不变）：
+//   "t4_dh_precheck"   — backward_multi 前置校验 + 各尺度规模计算
+//   "t4_dh_split"      — 零填充分配 + 1D flat 梯度 → 各尺度 cls/reg 4D 提取拷贝
+//   "t4_dh_branch_bwd" — 6 条分支链逆序反向本体（depth=3 时 18 次 conv bwd/步）
+//   "t4_dh_sum"        — per-scale 汇合（dx_cls+dx_reg）+ 结果装配
+// 计时器实现见 detect_head_operator.cpp 的 t4_dh_watch（亚毫秒微秒携带跨 lap 累计）
 void note_segment_ms(const char* segment, uint64_t ms);
 std::map<std::string, uint64_t> gpu_segment_ms();
 
