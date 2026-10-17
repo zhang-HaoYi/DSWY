@@ -14,19 +14,21 @@
 
 ## 1. 模块定位
 
-同一算子核在 GLSL/HLSL、fp32/fp16 两轴上有四份源码。手写三元嵌套容易漏项，本模块把选择逻辑收敛为纯函数 `pick_shader`，与四象限机械对应。
+同一算子核在 GLSL/HLSL、fp32/fp16 两轴上有四份源码；P6 阶段 B 起热路径算子另有 `_fp16_native` 原生 half 乘变体（第五轴：计算形态）。手写三元嵌套容易漏项，本模块把选择逻辑收敛为纯函数 `pick_shader`，与象限机械对应。
 
 | 与相邻模块的关系 | 说明 |
 |---|---|
-| 各 shader 头（如 [conv2d_gemm_shader.md](./conv2d_gemm_shader.md)） | 提供四份源码字面量 |
+| 各 shader 头（如 [conv2d_gemm_shader.md](./conv2d_gemm_shader.md)） | 提供四份源码字面量 +（部分）native 源 |
 | [../gpu_tensor.md](../gpu_tensor.md) | `GpuDType` 决定 fp16 轴 |
+| `rhi/fp16_env.h` | `RHI_FP16_LEGACY_FP32` 开关与后端 native 可用性惰性查询 |
 | `rhi/compute_shader.h` | `set_shader` 缓存键以 `cfg.name` 优先，name 必须区分变体 |
 
 设计要点：
 
-1. `fp16=false` 时 name 与源码与旧调用点逐字一致，缺省路径零变化（C1 铁律）。
-2. `fp16=true` 时 name 追加 `_fp16` 后缀，避免 fp32/fp16 共名导致 shader 缓存错命中。
-3. 纯字符串选择、零 GPU 依赖，可被 CPU 单测直接断言。
+1. `fp16=false` 时 name 与源码与旧调用点逐字一致，缺省路径零变化（C1 铁律）；短路位于一切 native/可用性求值之前（OFF 轨零探测）。
+2. `fp16=true` 且未选 native 时 name 追加 `_fp16` 后缀（路线 A：fp16 存储 + fp32 计算）。
+3. `fp16=true` 且 native 源非空 ∧ 非 LEGACY ∧ 后端可用时 name 追加 `_fp16_native`（路线 B：fp16 存储 + half 乘 + float 累加）；否则自动回退路线 A `_fp16`。
+4. 纯字符串选择、零 GPU 依赖（可用性查询仅在 native 分支内触发），可被 CPU 单测直接断言。
 
 ## 2. 引入方式与依赖
 
@@ -53,31 +55,33 @@
 
 ## 4. API 参考
 
-### 4.1 `pick_shader`（双布尔轴）
+### 4.1 `pick_shader`（存储精度 + 可选 native 轴）
 
 ```cpp
 inline ShaderPick pick_shader(const char* glsl, const char* fp16_glsl,
                               const char* hlsl, const char* fp16_hlsl,
                               const std::string& base_name,
-                              bool dx12, bool fp16);
+                              bool dx12, bool fp16,
+                              const char* native_glsl = nullptr,
+                              const char* native_hlsl = nullptr);
 ```
 
 | 参数 | 说明 |
 |---|---|
-| `glsl` / `fp16_glsl` | GLSL 的 fp32 / fp16 源码 |
-| `hlsl` / `fp16_hlsl` | HLSL 的 fp32 / fp16 源码 |
+| `glsl` / `fp16_glsl` | GLSL 的 fp32 / 路线 A fp16 源码 |
+| `hlsl` / `fp16_hlsl` | HLSL 的 fp32 / 路线 A fp16 源码 |
 | `base_name` | 基础 shader name |
 | `dx12` | 后端轴：true 选 HLSL，false 选 GLSL |
 | `fp16` | 存储精度轴 |
+| `native_glsl` / `native_hlsl` | 路线 B 原生 half 乘变体源码（缺省 nullptr=不启用 native） |
 
-选择矩阵：
+选择矩阵（native 源为空时退化为原四象限）：
 
-| `fp16` | `dx12` | `source` | `name` |
+| `fp16` | 条件 | `source` | `name` |
 |---|---|---|---|
-| false | false | `glsl` | `base_name` |
-| false | true | `hlsl` | `base_name` |
-| true | false | `fp16_glsl` | `base_name + "_fp16"` |
-| true | true | `fp16_hlsl` | `base_name + "_fp16"` |
+| false | — | `glsl`/`hlsl` | `base_name` |
+| true | native 空 / LEGACY=1 / 后端不可用 | `fp16_glsl`/`fp16_hlsl` | `base_name + "_fp16"` |
+| true | native 非空 ∧ 非 LEGACY ∧ 可用 | `native_glsl`/`native_hlsl` | `base_name + "_fp16_native"` |
 
 ### 4.2 `pick_shader`（dtype 便捷重载）
 
@@ -85,10 +89,14 @@ inline ShaderPick pick_shader(const char* glsl, const char* fp16_glsl,
 inline ShaderPick pick_shader(const char* glsl, const char* fp16_glsl,
                               const char* hlsl, const char* fp16_hlsl,
                               const std::string& base_name,
-                              bool dx12, gpu::GpuDType dtype);
+                              bool dx12, gpu::GpuDType dtype,
+                              const char* native_glsl = nullptr,
+                              const char* native_hlsl = nullptr);
 ```
 
 等价于双布尔版传 `fp16 = (dtype == gpu::GpuDType::fp16)`。
+
+> ⚠️ `dx12` 布尔**同时**决定源轴与可用性轴：凡「恒传 dx12=false 靠 GLSL→HLSL 翻译兜底」的调用点（如 dense），native 源应按真实 backend 条件传参，勿依赖 nullptr 的 native_hlsl 构成门。
 
 ## 5. 行为详解
 

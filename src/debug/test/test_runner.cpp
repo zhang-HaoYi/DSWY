@@ -84,11 +84,24 @@ void RunTestCase(test_case* tc, test_result& result) {
         ar.success = false;
         ar.message = std::string("Unexpected exception: ") + e.what();
         result.failures.push_back(ar);
+        // 补 tear_down：set_up 成功后 test_body 抛出的普通异常同样不得泄漏夹具
+        // 状态（compute_context 等单例若不 shutdown 会污染后续测试——2026-10-17
+        // test_fp16_ops DX12 反射异常泄漏到后续 GL 用例实测）。
+        try {
+            tc->tear_down();
+        } catch (...) {
+            // tear_down 再抛只记不崩（已在失败态）
+        }
     } catch (...) {
         assertion_result ar;
         ar.success = false;
         ar.message = "Unexpected non-standard exception";
         result.failures.push_back(ar);
+        try {
+            tc->tear_down();
+        } catch (...) {
+            // 同上：tear_down 再抛只记不崩
+        }
     }
 
     set_current_test_result(nullptr);

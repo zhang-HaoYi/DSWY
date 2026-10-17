@@ -674,13 +674,17 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
 
     rhi::compute_shader_config cfg;
     {
+        // 【P6-B R2】forward 直接核接 native 源（half 乘 + float 累加）；
+        // pick 门控：native 源非空 ∧ 非 LEGACY ∧ 后端 native 可用，否则回路线 A
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_conv2d_forward_glsl,
             gpu::shaders::k_conv2d_forward_fp16_glsl,
             gpu::shaders::k_conv2d_forward_hlsl,
             gpu::shaders::k_conv2d_forward_fp16_hlsl,
             "conv2d_forward",
-            ctx.backend() == rhi::backend_type::directx12, input.dtype());
+            ctx.backend() == rhi::backend_type::directx12, input.dtype(),
+            gpu::shaders::k_conv2d_forward_fp16_native_glsl,
+            gpu::shaders::k_conv2d_forward_fp16_native_hlsl);
         cfg.shader_source = pick.source;
         cfg.name = pick.name;
     }
@@ -849,13 +853,17 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
         {
             rhi::compute_shader_config cfg;
             {
+                // 【P6-B R2】im2col 接 native 源（纯 half 搬运）；与 Stage B GEMM
+                // 同批走同一 dtype 选择（col packed half 契约两阶段一致，R3）
                 const auto pick = gpu::shaders::pick_shader(
                     gpu::shaders::k_conv2d_im2col_glsl,
                     gpu::shaders::k_conv2d_im2col_fp16_glsl,
                     gpu::shaders::k_conv2d_im2col_hlsl,
                     gpu::shaders::k_conv2d_im2col_fp16_hlsl,
                     "conv2d_im2col",
-                    ctx.backend() == rhi::backend_type::directx12, input.dtype());
+                    ctx.backend() == rhi::backend_type::directx12, input.dtype(),
+                    gpu::shaders::k_conv2d_im2col_fp16_native_glsl,
+                    gpu::shaders::k_conv2d_im2col_fp16_native_hlsl);
                 cfg.shader_source = pick.source;
                 cfg.name = pick.name;
             }
@@ -904,13 +912,17 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
         {
             rhi::compute_shader_config cfg;
             {
+                // 【P6-B R2】GEMM 接 native 源（half 乘 + float 累加，C4）；与
+                // Stage A im2col 同批同 dtype（两阶段 native/路线 A 联动切换）
                 const auto pick = gpu::shaders::pick_shader(
                     gpu::shaders::k_conv2d_gemm_tiled_glsl,
                     gpu::shaders::k_conv2d_gemm_tiled_fp16_glsl,
                     gpu::shaders::k_conv2d_gemm_tiled_hlsl,
                     gpu::shaders::k_conv2d_gemm_tiled_fp16_hlsl,
                     "conv2d_gemm_tiled",
-                    ctx.backend() == rhi::backend_type::directx12, input.dtype());
+                    ctx.backend() == rhi::backend_type::directx12, input.dtype(),
+                    gpu::shaders::k_conv2d_gemm_tiled_fp16_native_glsl,
+                    gpu::shaders::k_conv2d_gemm_tiled_fp16_native_hlsl);
                 cfg.shader_source = pick.source;
                 cfg.name = pick.name;
             }

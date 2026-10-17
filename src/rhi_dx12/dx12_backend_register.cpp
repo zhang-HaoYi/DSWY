@@ -10,8 +10,10 @@
 // - 幂等：backend_registry::register_backend 为 emplace，重复调用无副作用。
 
 #include "rhi/backend_registry.h"
+#include "rhi/fp16_env.h"
 #include "rhi/directx12/dx12_context.h"
 #include "rhi/directx12/dx12_device.h"
+#include "rhi/directx12/dx12_shader.h"  // 【P6-B R2】probe_dx12_native_fp16（DXC 预检）
 
 namespace rhi {
 namespace directx12 {
@@ -24,6 +26,13 @@ void register_backend() {
             return std::make_unique<dx12_context>();
         }
     );
+
+    // 【P6-B R2】安装 DX12 native fp16 惰性探测钩子（幂等覆盖；探测本体 =
+    // probe_dx12_native_fp16——一次性 call_once + DXC cs_6_2 预检，延迟到
+    // pick_shader ON 轨首次需要时执行，OFF 轨零 LoadLibrary）。
+    rhi::dx12_native_fp16_probe_hook().store(+[]() -> bool {
+        return rhi::probe_dx12_native_fp16();
+    }, std::memory_order_relaxed);
 }
 
 // 兼容旧名称：等价于 register_backend()（历史调用方保留）

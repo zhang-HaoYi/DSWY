@@ -630,5 +630,336 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P6 阶段 B R2 · 路线 B 原生 half 计算变体（half 乘 + float 累加，C4/§6）
+//
+// 约定（全部 native 变体共用，本组不再重复）：
+// - 存储格式与路线 A 完全一致：packed 2×half/uint32（unpack 入口、pack 出口
+//   位置相同）；**只改中间乘法域**——A/B 操作数以原生 half 读入做乘，
+//   K 维累加器（及共享内存分块和，若有）恒 float（C4 铁律）。
+// - GL：`#extension GL_NV_gpu_shader5 : enable` + `float16_t` 乘（本轮 NV 路径；
+//   EXT_float16/AMD 本机不可用，后补）。DX12：DXC cs_6_2 -enable-16bit-types
+//   原生 `float16_t`（与路线 A f32tof16/f16tof32 手工打包、float 乘独立源码）。
+// - cfg.name 一律独立 `_fp16_native` 后缀（set_shader 缓存键 name 优先）；
+//   pick_shader 门 = native 源非空 ∧ 非 LEGACY ∧ 后端 native 可用（R1/R2 基建）。
+// - 数值形态：half×half 乘积舍入到 half（2^-11 相对）再 widen 到 float 累加——
+//   与路线 A（输入存储同 half、乘积 float 精确）差在乘积舍入一项，同量级。
+// - OFF 轨（autocast=0）永不选中本组变体（C1 分支隔离）。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Stage A: im2col 展开（native 变体）——纯 half 搬运（§6 纯搬运：B 路线 half 逐点），
+// 数值与路线 A 位级等价（half→float→half 往返精确）；binding/push_constants 同 fp32 版
+inline const char* k_conv2d_im2col_fp16_native_glsl = R"(
+#version 430
+#extension GL_NV_gpu_shader5 : enable
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) buffer Input { uint X[]; };
+layout(std430, binding = 1) buffer Col { uint col[]; };
+
+uniform int push_constant_1_0;  // IC
+uniform int push_constant_1_1;  // K (kernel size)
+uniform int push_constant_1_2;  // IH (input height)
+uniform int push_constant_1_3;  // IW (input width)
+uniform int push_constant_1_4;  // OH (output height)
+uniform int push_constant_1_5;  // OW (output width)
+uniform int push_constant_1_6;  // S (stride)
+uniform int push_constant_1_7;  // P (padding)
+uniform int push_constant_1_8;  // OH*OW
+uniform int push_constant_1_9;  // S_total（语义参考）
+uniform int push_constant_1_10; // tile_offset
+uniform int push_constant_1_11; // tile_count（兼 col 行 stride）
+uniform int push_constant_1_12; // col_rows = IC*K*K
+
+float16_t load_x(int idx) {
+    uint w = X[idx >> 1];
+    return float16_t(unpackHalf2x16((idx & 1) == 0 ? w : (w >> 16)).x);
+}
+void store_col(int idx, float16_t v) {
+    uint h = packHalf2x16(vec2(float(v), 0.0)) & 0xFFFFu;
+    uint wi = uint(idx >> 1);
+    if ((idx & 1) == 0) { atomicAnd(col[wi], 0xFFFF0000u); atomicOr(col[wi], h); }
+    else                { atomicAnd(col[wi], 0x0000FFFFu); atomicOr(col[wi], h << 16); }
+}
+
+void main() {
+    int IC  = push_constant_1_0;
+    int K   = push_constant_1_1;
+    int IH  = push_constant_1_2;
+    int IW  = push_constant_1_3;
+    int OH  = push_constant_1_4;
+    int OW  = push_constant_1_5;
+    int S   = push_constant_1_6;
+    int P   = push_constant_1_7;
+    int OH_OW = push_constant_1_8;
+    int offset = push_constant_1_10;
+    int count  = push_constant_1_11;
+    int col_rows = push_constant_1_12;
+
+    int c = int(gl_WorkGroupID.x) * 8 + int(gl_LocalInvocationID.x) + offset;
+    int row = int(gl_WorkGroupID.y) * 8 + int(gl_LocalInvocationID.y);
+
+    if (c >= offset + count || row >= col_rows) return;
+
+    int b  = c / OH_OW;
+    int hw = c % OH_OW;
+    int oy = hw / OW;
+    int ox = hw % OW;
+
+    int ic = row / (K * K);
+    int rem = row % (K * K);
+    int ky = rem / K;
+    int kx = rem % K;
+
+    int in_y = oy * S + ky - P;
+    int in_x = ox * S + kx - P;
+    float16_t v = float16_t(0.0);
+    if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
+        v = load_x(((b * IC + ic) * IH + in_y) * IW + in_x);
+    }
+    store_col(row * count + (c - offset), v);
+}
+)";
+
+// Stage B: 共享内存分块 GEMM（native 变体）——sW/sCol 共享内存 float16_t（操作数
+// 分块，非分块和）、K 累加器 acc 恒 float（C4）；内层 = half 乘 → widen → float 累加
+inline const char* k_conv2d_gemm_tiled_fp16_native_glsl = R"(
+#version 430
+#extension GL_NV_gpu_shader5 : enable
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) buffer Weight { uint W[]; };
+layout(std430, binding = 1) buffer Col { uint col[]; };
+layout(std430, binding = 2) buffer Bias { uint bias[]; };
+layout(std430, binding = 3) buffer Output { uint Y[]; };
+
+uniform int push_constant_1_0;  // M = OC
+uniform int push_constant_1_1;  // N = S_total（语义参考）
+uniform int push_constant_1_2;  // Kdim = IC*K*K
+uniform int push_constant_1_3;  // n_offset
+uniform int push_constant_1_4;  // n_count（兼 col 行 stride）
+uniform int push_constant_1_5;  // has_bias (0/1)
+uniform int push_constant_1_6;  // OH*OW
+
+shared float16_t sW[8][8];
+shared float16_t sCol[8][8];
+
+float16_t load_w(int idx) {
+    uint w = W[idx >> 1];
+    return float16_t(unpackHalf2x16((idx & 1) == 0 ? w : (w >> 16)).x);
+}
+float16_t load_col(int idx) {
+    uint w = col[idx >> 1];
+    return float16_t(unpackHalf2x16((idx & 1) == 0 ? w : (w >> 16)).x);
+}
+float load_bias(int idx) {
+    uint w = bias[idx >> 1];
+    return unpackHalf2x16((idx & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_y(int idx, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(idx >> 1);
+    if ((idx & 1) == 0) { atomicAnd(Y[wi], 0xFFFF0000u); atomicOr(Y[wi], h); }
+    else                { atomicAnd(Y[wi], 0x0000FFFFu); atomicOr(Y[wi], h << 16); }
+}
+
+void main() {
+    int M   = push_constant_1_0;
+    int N   = push_constant_1_1;
+    int Kdim = push_constant_1_2;
+    int offset = push_constant_1_3;
+    int count  = push_constant_1_4;
+    int has_bias = push_constant_1_5;
+    int OH_OW = push_constant_1_6;
+
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+
+    int row = int(gl_WorkGroupID.x) * 8 + lx;
+    int col_idx = int(gl_WorkGroupID.y) * 8 + ly + offset;
+
+    bool row_ok = row < M;
+    bool col_ok = col_idx < offset + count;
+    float acc = 0.0;   // C4：K 维累加器恒 float
+
+    for (int kk = 0; kk < Kdim; kk += 8) {
+        sW[lx][ly] = (row_ok && kk + ly < Kdim) ? load_w(row * Kdim + kk + ly) : float16_t(0.0);
+        sCol[lx][ly] = (col_ok && kk + lx < Kdim) ? load_col((kk + lx) * count + (col_idx - offset)) : float16_t(0.0);
+        barrier();
+
+        for (int i = 0; i < 8; i++) {
+            // half 乘（float16_t×float16_t）→ widen float → float 累加（SM6.2/NV 标准形态）
+            acc += float(sW[lx][i] * sCol[i][ly]);
+        }
+        barrier();
+    }
+
+    if (row_ok && col_ok) {
+        int b = col_idx / OH_OW;
+        int hw = col_idx % OH_OW;
+        float y = acc + (has_bias != 0 ? load_bias(row) : 0.0);
+        store_y((b * M + row) * OH_OW + hw, y);
+    }
+}
+)";
+
+// Stage A: im2col 展开 HLSL（native 变体，DXC cs_6_2）——纯 half 搬运，binding 同 fp32 版
+inline const char* k_conv2d_im2col_fp16_native_hlsl = R"(
+RWStructuredBuffer<uint> Xbuf : register(u0);
+RWStructuredBuffer<uint> col_buf : register(u1);
+
+cbuffer Im2colParams : register(b0) {
+    int push_constant_1_0;   // IC
+    int push_constant_1_1;   // K (kernel size)
+    int push_constant_1_2;   // IH (input height)
+    int push_constant_1_3;   // IW (input width)
+    int push_constant_1_4;   // OH (output height)
+    int push_constant_1_5;   // OW (output width)
+    int push_constant_1_6;   // S (stride)
+    int push_constant_1_7;   // P (padding)
+    int push_constant_1_8;   // OH*OW
+    int push_constant_1_9;   // S_total = N*OH*OW
+    int push_constant_1_10;  // tile_offset
+    int push_constant_1_11;  // tile_count
+    int push_constant_1_12;  // col_rows = IC*K*K
+    int push_constant_1_13;  // placeholder (alignment)
+    int push_constant_1_14;  // placeholder (alignment)
+    int push_constant_1_15;  // placeholder (alignment)
+}
+
+float16_t load_x(int idx) {
+    uint w = Xbuf[idx >> 1];
+    // packed half 位型 → float（精确）→ float16_t（精确，原值即 half）
+    return (float16_t)f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_col(int idx, float16_t v) {
+    uint h = f32tof16((float)v) & 0xFFFFu;   // float16_t → float 往返精确
+    uint wi = (uint)idx >> 1;
+    if ((idx & 1) == 0) { InterlockedAnd(col_buf[wi], 0xFFFF0000u); InterlockedOr(col_buf[wi], h); }
+    else                { InterlockedAnd(col_buf[wi], 0x0000FFFFu); InterlockedOr(col_buf[wi], h << 16); }
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int IC  = push_constant_1_0;
+    int K   = push_constant_1_1;
+    int IH  = push_constant_1_2;
+    int IW  = push_constant_1_3;
+    int OH  = push_constant_1_4;
+    int OW  = push_constant_1_5;
+    int S   = push_constant_1_6;
+    int P   = push_constant_1_7;
+    int OH_OW = push_constant_1_8;
+    int offset = push_constant_1_10;
+    int count  = push_constant_1_11;
+    int col_rows = push_constant_1_12;
+
+    int c = int(DTid.x) + offset;
+    int row = int(DTid.y);
+
+    if (c >= offset + count || row >= col_rows) return;
+
+    int b  = c / OH_OW;
+    int hw = c % OH_OW;
+    int oy = hw / OW;
+    int ox = hw % OW;
+
+    int ic = row / (K * K);
+    int rem = row % (K * K);
+    int ky = rem / K;
+    int kx = rem % K;
+
+    int in_y = oy * S + ky - P;
+    int in_x = ox * S + kx - P;
+    float16_t v = float16_t(0.0);
+    if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
+        v = load_x(((b * IC + ic) * IH + in_y) * IW + in_x);
+    }
+    store_col(row * count + (c - offset), v);
+}
+)";
+
+// Stage B: 共享内存分块 GEMM HLSL（native 变体，DXC cs_6_2）——groupshared
+// float16_t 操作数分块、acc 恒 float；内层 half 乘 → widen → float 累加
+inline const char* k_conv2d_gemm_tiled_fp16_native_hlsl = R"(
+RWStructuredBuffer<uint> Wbuf    : register(u0);
+RWStructuredBuffer<uint> col_buf : register(u1);
+RWStructuredBuffer<uint> bias_buf: register(u2);
+RWStructuredBuffer<uint> Ybuf    : register(u3);
+
+cbuffer GEMMTiledParams : register(b0) {
+    int push_constant_1_0;  // M = OC
+    int push_constant_1_1;  // N = S_total
+    int push_constant_1_2;  // Kdim = IC*K*K
+    int push_constant_1_3;  // n_offset
+    int push_constant_1_4;  // n_count
+    int push_constant_1_5;  // has_bias (0/1)
+    int push_constant_1_6;  // OH*OW
+    int push_constant_1_7;  // placeholder (alignment)
+}
+
+groupshared float16_t sW[8][8];
+groupshared float16_t sCol[8][8];
+
+float16_t load_w(int idx) {
+    uint w = Wbuf[idx >> 1];
+    return (float16_t)f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float16_t load_col(int idx) {
+    uint w = col_buf[idx >> 1];
+    return (float16_t)f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_bias(int idx) {
+    uint w = bias_buf[idx >> 1];
+    return f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_y(int idx, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)idx >> 1;
+    if ((idx & 1) == 0) { InterlockedAnd(Ybuf[wi], 0xFFFF0000u); InterlockedOr(Ybuf[wi], h); }
+    else                { InterlockedAnd(Ybuf[wi], 0x0000FFFFu); InterlockedOr(Ybuf[wi], h << 16); }
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int M    = push_constant_1_0;
+    int N    = push_constant_1_1;
+    int Kdim = push_constant_1_2;
+    int offset = push_constant_1_3;
+    int count = push_constant_1_4;
+    int has_bias = push_constant_1_5;
+    int OH_OW = push_constant_1_6;
+
+    int lx = int(DTid.x) & 7;
+    int ly = int(DTid.y) & 7;
+
+    int row = int(GroupID.x) * 8 + lx;
+    int col_idx = int(GroupID.y) * 8 + ly + offset;
+
+    bool row_ok = row < M;
+    bool col_ok = col_idx < offset + count;
+    float acc = 0.0;   // C4：K 维累加器恒 float
+
+    for (int kk = 0; kk < Kdim; kk += 8) {
+        sW[lx][ly] = (row_ok && kk + ly < Kdim) ? load_w(row * Kdim + kk + ly) : float16_t(0.0);
+        sCol[lx][ly] = (col_ok && kk + lx < Kdim) ? load_col((kk + lx) * count + (col_idx - offset)) : float16_t(0.0);
+        GroupMemoryBarrierWithGroupSync();
+
+        for (int i = 0; i < 8; i++) {
+            // half 乘（float16_t×float16_t）→ widen float → float 累加（SM6.2 标准形态）
+            acc += (float)(sW[lx][i] * sCol[i][ly]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (row_ok && col_ok) {
+        int b = col_idx / OH_OW;
+        int hw = col_idx % OH_OW;
+        float y = acc + (has_bias != 0 ? load_bias(row) : 0.0);
+        store_y((b * M + row) * OH_OW + hw, y);
+    }
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders
 

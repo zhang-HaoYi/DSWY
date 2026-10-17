@@ -982,7 +982,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | **模型支持** | MLP（ann_network）+ YOLOv8（CNN），从 YAML 加载配置 | Transformer 等更多模型；自定义网络结构注册 |
 | **数据集格式** | NDJSON（自动转换为 COCO） | COCO、VOC、YOLO 等格式直接加载 |
 | **验证策略** | val split 分流 + 随机抽全量 fallback | mAP 计算、混淆矩阵等评估指标 |
-| **GPU 训练** | CPU/DX12/GL 三后端，batch>1 已验证 | 混合精度训练、多 GPU 数据并行、分布式训练 |
+| **GPU 训练** | CPU/DX12/GL 三后端，batch>1 已验证；**fp16 混合精度路线 A+B 已落地**（autocast=1：显存/IO ≈−50%，原生 half 乘步耗时再 −7.6%，demo 默认开） | 多 GPU 数据并行、分布式训练；detect_head 反向 GPU 化（冲 1.6s 主路） |
 | **模型格式** | ONNX 导出（1.14.18）+ JSON 序列化 | PyTorch 权重转换、TensorRT 加速 |
 | **可视化** | BMP 损失曲线 + 标定图 | PNG（OpenCV）、TensorBoard 日志、交互式可视化 |
 

@@ -492,6 +492,118 @@ namespace directx12 {
             dx12_utils::check_hresult(hr, "创建计算管线状态");
         }
 
+        // 【P6-B R2】DXIL（DXC cs_6_2 native fp16 编译产物）不被 d3dcompiler 的
+        // D3DReflect 支持（实测 E_INVALIDARG）⇒ 走 DXC 容器反射
+        // （IDxcContainerReflection → DXIL part → ID3D12ShaderReflection）提取与
+        // D3DReflect 路径同构的布局字段（UAV 上界 / cbuffer register+size）。
+        // 成功填充并返回 true；任何一步失败返回 false（调用方按原错误上抛）。
+        // 仅 MYLIB_RHI_FP16_HAS_DXC 构建可用；fxc 字节码路径不触达（行为零变化）。
+        bool try_dxc_reflect_compute(const D3D12_SHADER_BYTECODE& bytecode,
+                                     bool& has_cbv, uint32_t& cbv_register,
+                                     uint32_t& cbv_size, uint32_t& max_uav_binding,
+                                     uint32_t& total_uav_count) {
+#ifdef MYLIB_RHI_FP16_HAS_DXC
+            auto& dxc_rt = rhi::dxc::load();
+            if (!dxc_rt.create) return false;
+            IDxcContainerReflection* container = nullptr;
+            if (FAILED(dxc_rt.create(CLSID_DxcContainerReflection,
+                                     IID_PPV_ARGS(&container))) || !container) {
+                return false;
+            }
+            bool ok = false;
+            do {
+                // 本机 SDK IDxcContainerReflection::Load 收 IDxcBlob*（非 (ptr,size) 旧式）——
+                // 栈上最小 IDxcBlob 视图零拷贝包装既有字节码（COM 约定：客户端只 Release
+                // 不 delete；栈对象 AddRef/Release 恒 1/0 安全）
+                struct byte_blob_view : IDxcBlob {
+                    const void* data;
+                    SIZE_T size;
+                    byte_blob_view(const void* d, SIZE_T s) : data(d), size(s) {}
+                    LPVOID GetBufferPointer() override {
+                        return const_cast<LPVOID>(data);
+                    }
+                    SIZE_T GetBufferSize() override { return size; }
+                    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override {
+                        return E_NOTIMPL;
+                    }
+                    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+                    ULONG STDMETHODCALLTYPE Release() override { return 0; }
+                } blob_view(bytecode.pShaderBytecode, bytecode.BytecodeLength);
+                if (FAILED(container->Load(&blob_view))) {
+                    break;
+                }
+                UINT32 part_count = 0;
+                if (FAILED(container->GetPartCount(&part_count))) break;
+                // DXIL part fourcc = 'DXIL'（dxcapi.h DXC_PART_DXIL；本地定义防旧 SDK 缺枚举）
+                constexpr UINT32 kDxilPart =
+                    static_cast<UINT32>('D') | (static_cast<UINT32>('X') << 8) |
+                    (static_cast<UINT32>('I') << 16) | (static_cast<UINT32>('L') << 24);
+                UINT32 dxil_index = 0;
+                bool found = false;
+                for (UINT32 i = 0; i < part_count; ++i) {
+                    UINT32 kind = 0;
+                    if (SUCCEEDED(container->GetPartKind(i, &kind)) && kind == kDxilPart) {
+                        dxil_index = i;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) break;
+                ID3D12ShaderReflection* reflector = nullptr;
+                if (FAILED(container->GetPartReflection(dxil_index,
+                                                        IID_PPV_ARGS(&reflector))) || !reflector) {
+                    break;
+                }
+                D3D12_SHADER_DESC desc{};
+                if (FAILED(reflector->GetDesc(&desc))) {
+                    reflector->Release();
+                    break;
+                }
+                for (UINT i = 0; i < desc.BoundResources; ++i) {
+                    D3D12_SHADER_INPUT_BIND_DESC bd{};
+                    if (FAILED(reflector->GetResourceBindingDesc(i, &bd))) continue;
+                    switch (bd.Type) {
+                        case D3D_SIT_CBUFFER: {
+                            has_cbv = true;
+                            cbv_register = bd.BindPoint;
+                            auto* cb = reflector->GetConstantBufferByName(bd.Name);
+                            if (cb) {
+                                D3D12_SHADER_BUFFER_DESC bdesc{};
+                                if (SUCCEEDED(cb->GetDesc(&bdesc))) cbv_size = bdesc.Size;
+                            }
+                            print(MES::_log, "<DX12_RS> [DXC] CBV: b" +
+                                  std::to_string(cbv_register) + " " + bd.Name +
+                                  " size=" + std::to_string(cbv_size));
+                            break;
+                        }
+                        case D3D_SIT_UAV_RWBYTEADDRESS:
+                        case D3D_SIT_UAV_RWSTRUCTURED:
+                        case D3D_SIT_UAV_RWTYPED:
+                        case D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER:
+                            if (bd.BindPoint + bd.BindCount > max_uav_binding) {
+                                max_uav_binding = bd.BindPoint + bd.BindCount;
+                            }
+                            total_uav_count += bd.BindCount;
+                            print(MES::_log, "<DX12_RS> [DXC] UAV: u" +
+                                  std::to_string(bd.BindPoint) + " (" + bd.Name +
+                                  ") cnt=" + std::to_string(bd.BindCount));
+                            break;
+                        default:
+                            break;
+                    }
+                }
+                reflector->Release();
+                ok = true;
+            } while (false);
+            container->Release();
+            return ok;
+#else
+            (void)bytecode; (void)has_cbv; (void)cbv_register;
+            (void)cbv_size; (void)max_uav_binding; (void)total_uav_count;
+            return false;
+#endif
+        }
+
         void create_compute_root_signature(dx12_pipeline_layout* layout) {
             print(MES::_log, "<DX12_RS> [DEBUG] 进入 create_compute_root_signature");
             print(MES::_log, "<DX12_RS> [DEBUG] m_shader=" + 
@@ -514,25 +626,36 @@ namespace directx12 {
             auto bytecode = m_shader->get_compute_bytecode();
             print(MES::_log, "<DX12_RS> [DEBUG] 字节码大小=" + std::to_string(bytecode.BytecodeLength));
 
+            bool has_cbv = false;
+            uint32_t cbv_register = 0;
+            uint32_t cbv_size = 0;
+            uint32_t max_uav_binding = 0;
+            uint32_t total_uav_count = 0;
+
             ComPtr<ID3D11ShaderReflection> reflector;
             print(MES::_log, "<DX12_RS> [DEBUG] 调用 D3DReflect");
             HRESULT hr = D3DReflect(bytecode.pShaderBytecode, bytecode.BytecodeLength,
                                     IID_PPV_ARGS(&reflector));
             print(MES::_log, "<DX12_RS> [DEBUG] D3DReflect 返回 hr=0x" + 
                   std::to_string(static_cast<unsigned long>(hr)));
-            dx12_utils::check_hresult(hr, "反射计算着色器");
+
+            if (FAILED(hr)) {
+                // 【P6-B R2】DXIL（DXC cs_6_2 native fp16 产物）不被 D3DReflect
+                // 支持（实测 E_INVALIDARG）⇒ 走 DXC 容器反射提取同构布局字段；
+                // 仍失败才按原错误上抛（fxc 路径 D3DReflect 恒成功 ⇒ 行为零变化）
+                const bool ok = try_dxc_reflect_compute(bytecode, has_cbv, cbv_register,
+                                                        cbv_size, max_uav_binding,
+                                                        total_uav_count);
+                if (!ok) {
+                    dx12_utils::check_hresult(hr, "反射计算着色器");
+                }
+            } else {
 
             print(MES::_log, "<DX12_RS> [DEBUG] 调用 GetDesc");
             D3D11_SHADER_DESC shader_desc;
             reflector->GetDesc(&shader_desc);
             print(MES::_log, "<DX12_RS> [DEBUG] BoundResources=" + 
                   std::to_string(shader_desc.BoundResources));
-
-            bool has_cbv = false;
-            uint32_t cbv_register = 0;
-            uint32_t cbv_size = 0;
-            uint32_t max_uav_binding = 0;
-            uint32_t total_uav_count = 0;
 
             print(MES::_log, "<DX12_RS> [DEBUG] 开始反射循环, BoundResources=" + 
                   std::to_string(shader_desc.BoundResources));
@@ -582,6 +705,7 @@ namespace directx12 {
                         break;
                 }
             }
+            }  // D3DReflect 成功分支结束（FAILED 走 DXC fallback）
 
             print(MES::_log, "<DX12_RS> [DEBUG] 反射完成: max_uav_binding=" + 
                   std::to_string(max_uav_binding) + " has_cbv=" + std::to_string(has_cbv) +

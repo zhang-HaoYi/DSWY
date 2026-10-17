@@ -59,11 +59,13 @@ inline ShaderPick pick_shader(const char* glsl, const char* fp16_glsl,
         return p;
     }
     // ON 轨：路线 B 门 = native 源非空 ∧ 非 LEGACY 回退 ∧ 后端 native 可用
-    //（DX12=DXC cs_6_2 预检；GL=原生 half 扩展缓存位，R2 接探测）
+    //（DX12=DXC cs_6_2 预检；GL=原生 half 扩展缓存位；
+    //  R2：惰性查询——首次 ON 轨才触发后端钩子探测，OFF 轨零 glGetString/LoadLibrary）
     const char* native_src = dx12 ? native_hlsl : native_glsl;
     if (native_src && native_src[0] != '\0' && !rhi::fp16_legacy_fp32) {
         const bool backend_native_ok =
-            dx12 ? rhi::dx12_native_fp16_available() : rhi::gl_native_fp16_available();
+            dx12 ? rhi::dx12_native_fp16_available_lazily()
+                 : rhi::gl_native_fp16_available_lazily();
         if (backend_native_ok) {
             p.source = native_src;
             p.name = base_name + "_fp16_native";

@@ -23,6 +23,10 @@
 #include "rhi/opengl/glew_init.h"
 #include "rhi/opengl/gl_context.h"
 #include "rhi/fp16_env.h"
+#ifdef _WIN32
+// DX12 native FP16 探测实现（LoadLibrary dxcompiler + 最小 cs_6_2 half 编译）
+#include "rhi/directx12/dx12_shader.h"
+#endif
 
 #include "debug/test.hpp"
 
@@ -84,7 +88,10 @@ DEBUG_TEST(fp16_ext_probe, gl_native_half_extension_matrix) {
     std::cout << "[fp16探针] GL native half 任一扩展 = " << (any ? 1 : 0) << std::endl;
 
     // 写入 pick_shader GL native 轴消费的缓存位（缺省 false=不可用；此处按真机矩阵置位）
+    // 【P6-B R2】同时置 probed 标志：惰性查询（gl_native_fp16_available_lazily）据此
+    // 区分「未探测」与「探测后不可用」，本探针结果直接被 ON 轨 pick 消费。
     rhi::g_gl_native_fp16_avail.store(any, std::memory_order_relaxed);
+    rhi::g_gl_native_fp16_probed.store(true, std::memory_order_relaxed);
     std::cout << "[fp16探针] g_gl_native_fp16_avail 已置 " << (any ? 1 : 0) << std::endl;
 
     // 矩阵是采集不是门禁：任何组合都合法（按最弱卡决定 R2 降级链）
@@ -98,8 +105,17 @@ DEBUG_TEST(fp16_ext_probe, gl_native_half_extension_matrix) {
 //    cs_6_2 half 编译；一次性线程安全缓存；不创建 DX12 设备）
 // ═══════════════════════════════════════════════════════════════════════════
 DEBUG_TEST(fp16_ext_probe, dx12_native_fp16_available) {
+#ifdef _WIN32
+    // 显式探测（幂等）：写 rhi::g_dx12_native_fp16_avail_cache；随后查询可用性
+    const bool probed = rhi::probe_dx12_native_fp16();
     const bool ok = rhi::dx12_native_fp16_available();
-    std::cout << "[fp16探针] DX12 native FP16 available = " << (ok ? 1 : 0) << std::endl;
+    std::cout << "[fp16探针] DX12 native FP16 probe = " << (probed ? 1 : 0)
+              << " available = " << (ok ? 1 : 0) << std::endl;
+#else
+    const bool ok = rhi::dx12_native_fp16_available();
+    std::cout << "[fp16探针] DX12 native FP16 available = " << (ok ? 1 : 0)
+              << "（非 WIN32 恒 0）" << std::endl;
+#endif
     // 采集不判门禁（无 DXC 的机器记 0，R2 DX12 native 轴自然回退路线 A）
     DEBUG_EXPECT_TRUE(true);
 }

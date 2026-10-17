@@ -1043,4 +1043,177 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P6 阶段 B R2 · 路线 B 原生 half 计算变体（约定同 conv2d_gemm_shader.h R2 块：
+// 存储 packed half 与路线 A 一致、只改中间乘法域——操作数 float16_t 读入做
+// half 乘、累加器 sum 恒 float（C4）、写端 pack 出口位置相同）。
+// 本轮仅 forward 直接核（backward 三核保持路线 A，按需后补）。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Conv2d Forward Direct（native 变体）：NV float16_t half 乘 + float 累加
+inline const char* k_conv2d_forward_fp16_native_glsl = R"(
+#version 430
+#extension GL_NV_gpu_shader5 : enable
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) buffer Weight  { uint W[]; };
+layout(std430, binding = 1) buffer Input   { uint X[]; };
+layout(std430, binding = 2) buffer Bias    { uint b[]; };
+layout(std430, binding = 3) buffer Output  { uint Y[]; };
+
+uniform int push_constant_1_0;  // OC
+uniform int push_constant_1_1;  // IC
+uniform int push_constant_1_2;  // K
+uniform int push_constant_1_3;  // OH
+uniform int push_constant_1_4;  // OW
+uniform int push_constant_1_5;  // IH
+uniform int push_constant_1_6;  // IW
+uniform int push_constant_1_7;  // S (stride)
+uniform int push_constant_1_8;  // P (padding)
+uniform int push_constant_1_12; // N (batch)
+
+// GLSL 约束：buffer block 成员不可作函数实参传递 ⇒ 每绑定一个全局辅助函数
+float16_t load_w(int idx) {
+    uint w = W[idx >> 1];
+    return float16_t(unpackHalf2x16((idx & 1) == 0 ? w : (w >> 16)).x);
+}
+float16_t load_x(int idx) {
+    uint w = X[idx >> 1];
+    return float16_t(unpackHalf2x16((idx & 1) == 0 ? w : (w >> 16)).x);
+}
+float load_b(int idx) {
+    uint w = b[idx >> 1];
+    return unpackHalf2x16((idx & 1) == 0 ? w : (w >> 16)).x;
+}
+
+void main() {
+    int ox = int(gl_GlobalInvocationID.x);
+    int oy = int(gl_GlobalInvocationID.y);
+    int plane = int(gl_GlobalInvocationID.z);
+    int N = push_constant_1_12;
+
+    int OC = push_constant_1_0;
+    int IC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int IH = push_constant_1_5;
+    int IW = push_constant_1_6;
+    int S  = push_constant_1_7;
+    int P  = push_constant_1_8;
+
+    int bidx = plane / OC;
+    int oc = plane % OC;
+
+    if (ox >= OW || oy >= OH || bidx >= N) return;
+
+    float sum = load_b(oc);   // C4：内积累加器恒 float
+
+    for (int ic = 0; ic < IC; ic++) {
+        for (int ky = 0; ky < K; ky++) {
+            for (int kx = 0; kx < K; kx++) {
+                int in_y = oy * S + ky - P;
+                int in_x = ox * S + kx - P;
+                if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
+                    float16_t input_val = load_x(((bidx * IC + ic) * IH + in_y) * IW + in_x);
+                    float16_t weight_val = load_w(((oc * IC + ic) * K + ky) * K + kx);
+                    // half 乘 → widen float → float 累加
+                    sum += float(input_val * weight_val);
+                }
+            }
+        }
+    }
+
+    int yidx = ((bidx * OC + oc) * OH + oy) * OW + ox;
+    uint h = packHalf2x16(vec2(sum, 0.0)) & 0xFFFFu;
+    uint wi = uint(yidx >> 1);
+    if ((yidx & 1) == 0) { atomicAnd(Y[wi], 0xFFFF0000u); atomicOr(Y[wi], h); }
+    else                 { atomicAnd(Y[wi], 0x0000FFFFu); atomicOr(Y[wi], h << 16); }
+}
+)";
+
+// Conv2d Forward Direct HLSL（native 变体，DXC cs_6_2）：float16_t half 乘 + float 累加
+inline const char* k_conv2d_forward_fp16_native_hlsl = R"(
+RWStructuredBuffer<uint> Wbuf : register(u0);
+RWStructuredBuffer<uint> Xbuf : register(u1);
+RWStructuredBuffer<uint> bbuf : register(u2);
+RWStructuredBuffer<uint> Ybuf : register(u3);
+
+cbuffer Conv2dForwardParams : register(b0) {
+    int push_constant_1_0;   // OC
+    int push_constant_1_1;   // IC
+    int push_constant_1_2;   // K
+    int push_constant_1_3;   // OH
+    int push_constant_1_4;   // OW
+    int push_constant_1_5;   // IH
+    int push_constant_1_6;   // IW
+    int push_constant_1_7;   // S (stride)
+    int push_constant_1_8;   // P (padding)
+    int push_constant_1_9;   // placeholder (alignment)
+    int push_constant_1_10;  // placeholder (alignment)
+    int push_constant_1_11;  // placeholder (alignment)
+    int push_constant_1_12;  // N (batch)
+    int push_constant_1_13;  // placeholder (alignment)
+    int push_constant_1_14;  // placeholder (alignment)
+    int push_constant_1_15;  // placeholder (alignment)
+}
+
+float16_t load1h(RWStructuredBuffer<uint> arr, int idx) {
+    uint w = arr[idx >> 1];
+    return (float16_t)f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load1f(RWStructuredBuffer<uint> arr, int idx) {
+    uint w = arr[idx >> 1];
+    return f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store1(RWStructuredBuffer<uint> arr, int idx, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)idx >> 1;
+    if ((idx & 1) == 0) { InterlockedAnd(arr[wi], 0xFFFF0000u); InterlockedOr(arr[wi], h); }
+    else                { InterlockedAnd(arr[wi], 0x0000FFFFu); InterlockedOr(arr[wi], h << 16); }
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int ox = int(DTid.x);
+    int oy = int(DTid.y);
+    int plane = int(DTid.z);
+    int N = push_constant_1_12;
+
+    int OC = push_constant_1_0;
+    int IC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int IH = push_constant_1_5;
+    int IW = push_constant_1_6;
+    int S  = push_constant_1_7;
+    int P  = push_constant_1_8;
+
+    int bidx = plane / OC;
+    int oc = plane % OC;
+
+    if (ox >= OW || oy >= OH || bidx >= N) return;
+
+    float sum = load1f(bbuf, oc);   // C4：内积累加器恒 float
+
+    [loop] for (int ic = 0; ic < IC; ic++) {
+        [loop] for (int ky = 0; ky < K; ky++) {
+            [loop] for (int kx = 0; kx < K; kx++) {
+                int in_y = oy * S + ky - P;
+                int in_x = ox * S + kx - P;
+                if (in_y >= 0 && in_y < IH && in_x >= 0 && in_x < IW) {
+                    float16_t xv = load1h(Xbuf, ((bidx * IC + ic) * IH + in_y) * IW + in_x);
+                    float16_t wv = load1h(Wbuf, ((oc * IC + ic) * K + ky) * K + kx);
+                    // half 乘 → widen float → float 累加（SM6.2 标准形态）
+                    sum += (float)(xv * wv);
+                }
+            }
+        }
+    }
+
+    store1(Ybuf, ((bidx * OC + oc) * OH + oy) * OW + ox, sum);
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

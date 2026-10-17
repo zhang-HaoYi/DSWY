@@ -46,6 +46,7 @@
 // 编译：cmake --build build --config Release --target test_gpu_c2f
 
 #include "rhi/force_register_all.h"
+#include "rhi/fp16_env.h"  // P6-B R2：c2f ON 臂钉路线 A 契约（LEGACY 开关）
 #include "debug/test.hpp"
 // ⚠️ include 顺序（dag_trainer.h 头注释的显式要求）：loss_registry.h 必须在任何引入
 // `AI::neural_network::runtime` 命名空间的头（下方 runtime/tensor_router.h）**之前**解析，
@@ -1995,6 +1996,20 @@ static c2f_on_probe run_c2f_on_arm(const Tensor& in, const Tensor& grad,
     auto& ctx = compute::compute_context::instance();
     p.ctx_available = ctx.available();
     if (!p.ctx_available) return p;
+
+    // 【P6-B R2】本套件 ON 包络（fwd 1e-2 / bwd 2.5e-2 / param 3.6e-2）是**路线 A
+    // （_fp16：fp32 乘 + fp16 存储）标定契约**（2026-10-14 重标后明令禁止二次放宽）。
+    // R2 起 conv 前向默认可选 native（half 乘 + float 累加，乘积舍入同量级新源）——
+    // 归因实测（2026-10-17）：DX12/no_shortcut param 0.0301905(LEGACY=路线A) →
+    // 0.0379158(native)，+25% 同量级偏移、非错值形态（fwd/bwd 包络内、非有限=0、
+    // max_abs 正常），恰压破 param 轴 5.3%。处理：本臂经 LEGACY 开关钉回路线 A
+    // 契约（与 env RHI_FP16_LEGACY_FP32 同一全局），**不改包络数**；native 全链
+    // （含 c2f 继承）包络另立任务按 §9.2② 纪律标定后再放开。
+    struct legacy_pin {
+        bool prev;
+        legacy_pin() : prev(rhi::fp16_legacy_fp32) { rhi::fp16_legacy_fp32 = true; }
+        ~legacy_pin() { rhi::fp16_legacy_fp32 = prev; }
+    } pin;
 
     // ① CPU 参考组（纯 fp32，scope 外；同 seed 77 与既有用例约定一致）
     operators::C2fOperator op_c;

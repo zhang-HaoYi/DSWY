@@ -392,14 +392,18 @@ mylib::result<gpu::GpuTensor> DenseOperator::forward_gpu_impl(
     rhi::compute_shader_config cfg;
     {
         // dense 调用点不分后端（GLSL 恒选，DX12 走既有 GLSL→HLSL 翻译）⇒
-        // hlsl 槽位沿用 glsl 源，保持改前行为；fp16 变体同理
+        // hlsl 槽位沿用 glsl 源，保持改前行为；fp16 变体同理。
+        // 【P6-B R2】forward 接 native 源（NV GLSL half 乘 + float 累加）；
+        // native_hlsl 传 nullptr —— DX12 翻译路径不识 NV 扩展 ⇒ 恒回路线 A（安全方向）。
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_dense_forward_glsl,
             gpu::shaders::k_dense_forward_fp16_glsl,
             gpu::shaders::k_dense_forward_glsl,
             gpu::shaders::k_dense_forward_fp16_glsl,
             "dense_forward",
-            /*dx12=*/false, input.dtype());
+            /*dx12=*/false, input.dtype(),
+            gpu::shaders::k_dense_forward_fp16_native_glsl,
+            /*native_hlsl=*/nullptr);
         cfg.shader_source = pick.source;
         cfg.name = pick.name;
     }

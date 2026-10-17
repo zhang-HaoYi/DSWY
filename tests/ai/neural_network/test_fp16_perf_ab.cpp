@@ -1,22 +1,36 @@
-// test_fp16_perf_ab.cpp - P5 性能 A/B：路线 A（存储 fp16 + fp32 计算）OFF vs ON
+// test_fp16_perf_ab.cpp - P5/P6 性能 A/B：OFF vs 路线A vs 路线B(native) 三臂
 //
 // ── 定位与依据 ──
 //   方案书 `docs/compose/plans/2026-10-11-fp16-fp32-mixed-precision.md` §10 P5
-//   + §9.2⑥ + §1（路线 A 收益定位）。预期管理（§10 P5 判据，修复轮⑤写死，
-//   本文件与报告照做）：
+//   + §9.2⑥ + §1（路线 A 收益定位）+ §8.2/§10 P6（路线 B native）。预期管理
+//   （§10 P5 判据，修复轮⑤写死；P6 延伸照做）：
 //     · 路线 A 的收益在显存 / IO / 带宽而非 GEMM 吞吐；
 //     · 「A 达不到 1.6s」是正常结论、不是失败；
 //     · 报告必须分列三项：①显存降幅 ②批内 IO 字节降幅 ③步耗时变化；
 //       禁止用步耗时单项否定 A 路线；
-//     · 冲 1.6s 归因给路线 B（P6，未开工）。
+//     · 冲 1.6s 主路=路线 B（native half 计算）——判据=计算段吞吐提升、向 1.6s
+//       收敛量化；如实报告，不造达标叙事。
+//
+// ── 三臂语义（P6-B R3）──
+//   · 臂 OFF：autocast=0（纯 fp32，OFF 轨零波及）。
+//   · 臂 A（路线 A）：autocast=1 + 进程内 rhi::fp16_legacy_fp32=true 强制回退
+//     （R1 的可变全局，pick_shader 恒选 `_fp16` = fp32 计算+fp16 存储）。
+//   · 臂 B（路线 B native）：autocast=1 + rhi::fp16_legacy_fp32=false（默认）
+//     且后端 native 可用（本机 RTX 5060 GL_NV_gpu_shader5=1 / DXC available=1
+//     惰性探测）⇒ pick 选 `_fp16_native`。若 native 探测不可用则 B 臂退化为
+//     路线 A 行为——RUN 行打印 native_avail 字段如实声明（不静默）。
+//   · LEGACY 是运行时可变全局（fp16_env.h:41，test_gpu_c2f/test_fp16_ops 的
+//     legacy_pin 同款 RAII）⇒ 三臂**同进程**交错，无需 env 子进程、无需
+//     override API 扩展。
 //
 // ── 协议（同 exe 同构建；生产零改动，全走既有公开测量面）──
-//   · 双臂顺序执行：OFF（autocast=false）先、ON（autocast=true）后——逐 rep
-//     配对交错（O1,N1,O2,N2,…；首跑恒 OFF，时间漂移在两臂间均摊，报告贴逐 rep
-//     原始数供判读）。两臂同 seed 同配置同数据同构建，仅 autocast 不同。
+//   · 三臂顺序执行逐 rep 配对交错（O1,A1,B1,O2,A2,B2,…；首跑恒 OFF，时间
+//     漂移在三臂间均摊，报告贴逐 rep 原始数供判读）。三臂同 seed 同配置同
+//     数据同构建，仅 autocast/legacy 不同。
 //     臂/rep 间资源释放重建（r3 教训「双臂并持 97-98% 显存」）：每 rep 的
 //     DAGTrainer 局部作用域析构后 compute_context::shutdown() → 下一 rep 重新
-//     initialize——池残留物理释放、每 rep 均为冷启动。
+//     initialize——池残留物理释放、每 rep 均为冷启动（着色器缓存一并清，
+//     `_fp16` / `_fp16_native` 名空间不跨臂串扰）。
 //   · **固定批数窗口口径（时长压缩版）**：epochs 恒 1（单轮跑完即窗口），计时
 //     由批序号切窗——批 1..W=暖机剔除（着色器编译/首次权重上传/升频，W 默认 5），
 //     批 W+1..W+M=测量主指标（M 默认 30，argv win=W:M 可调）；train 子采样 =
@@ -24,7 +38,7 @@
 //     性能计时不需要收敛/全数据集——实测口径如实入报告）。
 //   · 数据：apple（DetectDataset 4 参先例 test_yolov8_gen_gap_probe.cpp:240-243；
 //     根目录两段回退先例 test_yolov8_fp16_e2e.cpp:947-953）；子采样先例
-//     fp16_e2e SmokeAppleDataset——两臂同窗口公平；批加载在 epoch 循环前一次性
+//     fp16_e2e SmokeAppleDataset——三臂同窗口公平；批加载在 epoch 循环前一次性
 //     物化，逐批耗时行不含解码。
 //   · 网络 YOLOV8N_JSON + operator_fusion=false（demo GPU 分支同款）+
 //     build(config,&ds)（num_classes="auto" 由 build 从数据集解析）。
@@ -51,13 +65,13 @@
 //      bytes_down 总量 + 分项（prologue_upload / weight_reupload /
 //      multi_download）+ batch_io 事件计数（T-P1A 目标趋 0——note_batch_io 的
 //      字节并入 bytes_up/down，事件计数单独列）。**整 run 累计÷总批数=每步字节**
-//      （计数器无批窗快照面，含暖机批——两臂同窗口径互相公平，如实注明）。
+//      （计数器无批窗快照面，含暖机批——三臂同窗口径互相公平，如实注明）。
 //   ③ 步耗时 = 逐批「… | X.Xs」行（log_every=1，0.1s 打印粒度，**批 W+1..W+M
 //      窗口中位/均值/极值为主指标**，逐 rep 贴原始样本）+ 全轮均值
 //      （timing.total_seconds÷总批，含暖机，参照列）+ segment_ms 分项/步
 //      （prologue_upload / compute_batch / close_drain / terminal_dl /
 //      grad_epilogue / cpu_taa_loss / opt_step，gpu_observation_snapshot 直读，
-//      整 run÷总批含暖机）。
+//      整 run÷总批含暖机）。路线 B 判据看 compute_batch 段（计算吞吐）。
 //      【方案冲突实况】§9.2⑥ 指名 TrainResult.timing avg_batch_seconds/
 //      epoch_times——实读 dag_trainer.cpp：run() 只写 timing.total_seconds
 //      （:2061），epoch_times 从未 push、avg_batch_seconds/avg_epoch_seconds
@@ -65,32 +79,36 @@
 //
 // ── 环境记录与归因隔离 ──
 //   · 跑前打印 HEAD（.git/HEAD 只读解析）、后端、GPU 型号（RHI device_info
-//     device_name 探针）、协议参数；nvidia-smi 本机 PATH 不可得 → 利用率 N/A 如实。
-//   · 与 3.9→4.2 s/step 回退取证隔离：只报本进程内 ON−OFF 差值，不做跨 exe 归因。
-//   · 用户并行轮次干扰：两臂同构建同负载互相公平；绝对值含干扰，报告声明。
+//     device_name 探针）、协议参数、native 探测结果（dx12_native_fp16_available
+//     惰性查询后缓存）；nvidia-smi 本机 PATH 不可得 → 利用率 N/A 如实。
+//   · 与 3.9→4.2 s/step 回退取证隔离：只报本进程内 A−OFF / B−OFF / B−A 差值，
+//     不做跨 exe 归因。
+//   · 用户并行轮次干扰：三臂同构建同负载互相公平；绝对值含干扰，报告声明。
 //
 // ── 输出 ──
-//   · 控制台 [P5-AB] 结构化行（ENV/RUN/SEG/ARM/三项汇总/预期管理）。
-//   · 落盘 <exe目录>/p5_perf_ab_{backend}.md（= build/tests/Release/neural_network/
-//     产物不入 git），每 rep 完成即整文件重写（中途崩溃保留已完成数据），末尾
-//     三项分列汇总 + 预期管理声明。
+//   · 控制台 [P6-AB] 结构化行（ENV/RUN/SEG/ARM/三项汇总/预期管理）。
+//   · 落盘 <exe目录>/p6_perf_ab_{backend}.md（= build/tests/Release/neural_network/
+//     产物不入 git；**勿覆盖 P5 备份 p5_perf_ab_dx12.md**），每 rep 完成即整文件
+//     重写（中途崩溃保留已完成数据），末尾三项分列汇总 + 预期管理声明。
 //
 // ── 用例门槛（结构断言；不断言性能方向）──
 //   无参（CTest）：跳过绿——性能跑超时敏感，显式 argv[1]=run 才跑（add_test
-//   仅登记）。有参 run：各 rep 跑通 / ON 臂钩子实测 fp16_storage()==true（开启
-//   有效性——否则测的不是 ON）/ OFF 臂恒 false（OFF 纯度）/ fence_wait>0（GPU
-//   确在提交）/ 稳态样本非空。ON 更快/更慢、IO 降幅大小=测量结果不是测试判据
-//   （预期管理归方案 §10 P5，禁止用步耗时单项否定 A）。
+//   仅登记）。有参 run：各 rep 跑通 / A 与 B 臂钩子实测 fp16_storage()==true
+//   （开启有效性——否则测的不是 ON 语义）/ OFF 臂恒 false（OFF 纯度）/
+//   fence_wait>0（GPU 确在提交）/ 稳态样本非空。B 相对 A 更快/更慢、IO 降幅
+//   大小=测量结果不是测试判据（预期管理归方案 §10 P5/P6，禁止用步耗时单项
+//   否定任一路线）。
 //
 // ── 红线 ──
 //   生产 src/include 零改动；不 git add/commit；不开全局 log_enable（DX12
 //   [DEBUG] 洪流已知）；loss 白名单 / RHI 公有接口 / 方案与计划文档不动；
 //   用户并行文件（run_yolov8 / train_yolov8 / test_yolov8_fp16_e2e / h_list.txt）
-//   零触碰。
+//   零触碰；不改 ε（本文件无 ε）；不碰 c2f pin。
 
 #include "debug/test.hpp"
 #include "rhi/force_register_all.h"
 #include "rhi/buffer_pool.h"
+#include "rhi/fp16_env.h"   // P6-B R3：rhi::fp16_legacy_fp32 进程内 LEGACY pin
 
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
@@ -352,10 +370,12 @@ struct HookSample {
 };
 
 struct RunRec {
-    const char* arm = "OFF";           // "OFF" / "ON"
+    const char* arm = "OFF";           // "OFF" / "A"（路线A LEGACY pin）/ "B"（native）
     int rep = 0;
     bool ok = false;
     std::string err;
+    bool legacy_pinned = false;        // 臂内 rhi::fp16_legacy_fp32 实测
+    bool native_avail = false;         // 臂内后端 native 可用性（惰性查询后）
 
     // 轮次与步数
     int epochs_done = 0;
@@ -400,12 +420,25 @@ struct RunRec {
 
 // ── 每 rep：init/reset → sample pre → build+run（钩子采样）→ 析构 → sample post
 //      → 快照遥测 → 解析行 → shutdown（完整释放，下一 rep 冷启动）──────────
+// LEGACY pin RAII（test_gpu_c2f legacy_pin 同款；臂 A 设 true、臂 B 设 false）
+struct legacy_pin_guard {
+    explicit legacy_pin_guard(bool v) : prev(rhi::fp16_legacy_fp32) {
+        rhi::fp16_legacy_fp32 = v;
+    }
+    ~legacy_pin_guard() { rhi::fp16_legacy_fp32 = prev; }
+    legacy_pin_guard(const legacy_pin_guard&) = delete;
+    legacy_pin_guard& operator=(const legacy_pin_guard&) = delete;
+    bool prev;
+};
+
 RunRec run_one(const char* arm, int rep, const NetworkConfig& net,
                 const data::DetectDataset& ds) {
     RunRec rec;
     rec.arm = arm;
     rec.rep = rep;
-    const bool autocast = (std::string(arm) == "ON");
+    const std::string arm_s(arm);
+    const bool autocast = (arm_s != "OFF");           // A/B 均 autocast=1
+    const bool legacy = (arm_s == "A");               // 臂 A 钉 LEGACY；B 关
 
     auto& ctx = compute::compute_context::instance();
     // 单例跨 rep 复用：上一 rep 已 shutdown；若残留别的后端先关（vram baseline 同款）
@@ -413,13 +446,13 @@ RunRec run_one(const char* arm, int rep, const NetworkConfig& net,
     if (!ctx.available()) {
         if (!ctx.initialize(g_be)) {
             rec.err = std::string("GPU 上下文初始化失败(") + g_be_name + "): " + ctx.last_error();
-            print(MES::_err, "[P5-AB] arm={} rep={} {}", arm, rep, rec.err);
+            print(MES::_err, "[P6-AB] arm={} rep={} {}", arm, rep, rec.err);
             return rec;
         }
     }
     if (!ctx.available()) {
         rec.err = "GPU 上下文不可用（初始化后仍 available()==false）";
-        print(MES::_err, "[P5-AB] arm={} rep={} {}", arm, rep, rec.err);
+        print(MES::_err, "[P6-AB] arm={} rep={} {}", arm, rep, rec.err);
         return rec;
     }
 
@@ -435,12 +468,22 @@ RunRec run_one(const char* arm, int rep, const NetworkConfig& net,
     // 异常兜底：DXGI_ERROR_DEVICE_REMOVED 等设备级异常不得穿透丢弃已完成数据
     //（attempt1 batch20 实测会以 std::exception 形式冒出）——记录后继续走遥测/
     // shutdown；后续 rep 由 run_one 重新 initialize 自行恢复或如实失败。
+    // LEGACY pin 覆盖整个 build+run 窗口（pick_shader 在首次 dispatch 消费，
+    // 进程内全局可变——R1 语义；臂间经 guard 恢复，OFF 臂见缺省值）。
     try {
+        legacy_pin_guard pin(legacy);
+        rec.legacy_pinned = rhi::fp16_legacy_fp32;
+        // native 可用性（惰性探测；DX12=DXC 预检、GL=扩展查询）。臂 A/ OFF 也
+        // 查询一次以便报告声明「B 臂是否真走 native」——查询本身零副作用。
+        rec.native_avail = (g_be == rhi::backend_type::directx12)
+            ? rhi::dx12_native_fp16_available_lazily()
+            : rhi::gl_native_fp16_available_lazily();
+
         training::DAGTrainer trainer;
         auto built = trainer.build(net, &ds);
         if (!built.ok()) {
             rec.err = "build 失败: " + built.message();
-            print(MES::_err, "[P5-AB] arm={} rep={} {}", arm, rep, rec.err);
+            print(MES::_err, "[P6-AB] arm={} rep={} {}", arm, rep, rec.err);
             ctx.shutdown();
             return rec;
         }
@@ -461,8 +504,8 @@ RunRec run_one(const char* arm, int rep, const NetworkConfig& net,
         cfg.val_interval = 0;          // 只测稳态步耗时
         cfg.visualize = false;
         cfg.test_on_finish = false;
-        cfg.model_name = std::string("p5ab_") + arm + "_" + std::to_string(rep);
-        cfg.autocast = autocast;       // 唯一臂间差异
+        cfg.model_name = std::string("p6ab_") + arm + "_" + std::to_string(rep);
+        cfg.autocast = autocast;       // A/B 同 autocast=1，仅 legacy 不同
         // 逐 epoch 显存水位 + precision_scope 活跃性 + 钩子墙钟（0e43793b 钩子，纯观测）
         std::chrono::steady_clock::time_point hook_prev{};
         bool hook_have_prev = false;
@@ -484,29 +527,31 @@ RunRec run_one(const char* arm, int rep, const NetworkConfig& net,
             rec.hook.push_back(hs);
         };
 
-        print(MES::_inf, "[P5-AB] run start arm={} rep={} autocast={} batch={} epochs={} "
-              "backend={}", arm, rep, autocast ? 1 : 0, g_batch, g_epochs, g_be_name);
+        print(MES::_inf, "[P6-AB] run start arm={} rep={} autocast={} legacy={} "
+              "native_avail={} batch={} epochs={} backend={}",
+              arm, rep, autocast ? 1 : 0, legacy ? 1 : 0,
+              rec.native_avail ? 1 : 0, g_batch, g_epochs, g_be_name);
 
         auto r = trainer.run(ds, cfg);
         if (!r.ok()) {
             rec.err = "run 失败: " + r.message();
-            print(MES::_err, "[P5-AB] arm={} rep={} {}", arm, rep, rec.err);
+            print(MES::_err, "[P6-AB] arm={} rep={} {}", arm, rep, rec.err);
             // 继续走遥测快照与 shutdown（保留已采到的数据）
         } else if (!r.value().ok) {
             rec.err = "训练未成功: " + r.value().message;
-            print(MES::_err, "[P5-AB] arm={} rep={} {}", arm, rep, rec.err);
+            print(MES::_err, "[P6-AB] arm={} rep={} {}", arm, rep, rec.err);
         } else {
             rec.ok = true;
             rec.final_loss = r.value().final_loss;
             rec.run_total_s = r.value().timing.total_seconds;
         }
-    } // DAGTrainer 析构：全部 GpuTensor 回池（臂间不并持，r3 教训）
+    } // DAGTrainer 析构：全部 GpuTensor 回池（臂间不并持，r3 教训）；pin 恢复缺省
     catch (const std::exception& e) {
         rec.err = std::string("训练异常(设备移除/内部): ") + e.what();
-        print(MES::_err, "[P5-AB] arm={} rep={} {}", arm, rep, rec.err);
+        print(MES::_err, "[P6-AB] arm={} rep={} {}", arm, rep, rec.err);
     } catch (...) {
         rec.err = "训练异常(非 std::exception)";
-        print(MES::_err, "[P5-AB] arm={} rep={} {}", arm, rep, rec.err);
+        print(MES::_err, "[P6-AB] arm={} rep={} {}", arm, rep, rec.err);
     }
 
     rec.post = sample_vram();          // trainer 析构后、池残留态
@@ -683,14 +728,16 @@ std::string fmt_pct(double p) {
 std::filesystem::path report_path() {
     // 全程 path（宽字符）：仓库路径含中文，任何「path→窄串→fopen」往返都会撞
     // 编码（attempt-batch8 窄串打开 ENOENT；probe EILSEQ "No mapping…"）。
-    return g_exe_path_dir / ("p5_perf_ab_" + std::string(g_be_short) + ".md");
+    // P6：新名 p6_perf_ab_*.md，勿覆盖 P5 备份 p5_perf_ab_dx12.md。
+    return g_exe_path_dir / ("p6_perf_ab_" + std::string(g_be_short) + ".md");
 }
 
 void write_report(const std::vector<RunRec>& recs, const ArmAgg& off,
-                  const ArmAgg& on, const std::string& ds_info) {
+                  const ArmAgg& arm_a, const ArmAgg& arm_b,
+                  const std::string& ds_info) {
     std::ofstream f(report_path(), std::ios::trunc);   // path 重载 → 宽字符打开
     if (!f.is_open()) {
-        print(MES::_err, "[P5-AB] 报告打开失败: {}", path_u8(report_path()));
+        print(MES::_err, "[P6-AB] 报告打开失败: {}", path_u8(report_path()));
         return;
     }
     const auto now_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
@@ -699,16 +746,33 @@ void write_report(const std::vector<RunRec>& recs, const ArmAgg& off,
 #ifdef _WIN32
     localtime_s(&tm_buf, &now_t);
 #else
-    localtime_r(&now_t, &tm_buf);
+    localtime_r(&tm_buf, &now_t);
 #endif
     std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_buf);
 
-    f << "# P5 性能 A/B 报告 — 路线 A（存储 fp16 + fp32 计算）OFF vs ON\n\n";
+    // native 探测声明（任一成功 rep 的字段；空 recs 时 unknown）
+    bool any_native = false, any_legacy = false;
+    for (const auto& r : recs) {
+        if (r.native_avail) any_native = true;
+        if (r.legacy_pinned) any_legacy = true;
+    }
+
+    f << "# P6 性能 A/B 报告 — 三臂：OFF vs 路线A(LEGACY) vs 路线B(native)\n\n";
     f << "- 后端: " << g_be_name << "（device=RHI）  生成时间: " << tbuf << "\n";
     f << "- GPU: " << (g_dev_name.empty() ? "unknown（初始化探针失败，见首跑日志）" : g_dev_name)
       << (g_dev_vram_mb > 0 ? " | dedicated=" + std::to_string(g_dev_vram_mb) + "MB" : "")
       << "\n";
     f << "- HEAD: " << git_head(SOURCE_DIR) << "（.git/HEAD 只读解析，best-effort）\n";
+    f << "- 臂语义: OFF=autocast=0 | A=autocast=1+`rhi::fp16_legacy_fp32=true`（强制回退"
+         "路线 A `_fp16`=fp32 计算+fp16 存储）| B=autocast=1+legacy=false+native 可用"
+         "（惰性探测）⇒ pick `_fp16_native`；native_avail="
+      << (any_native ? 1 : 0)
+      << "（本机 RTX 5060 预期 GL_NV_gpu_shader5=1/DXC available=1；若 0 则 B 退化为"
+         "路线 A 行为，如实声明不静默）\n";
+    f << "- LEGACY 切换口径: 进程内可变全局 `rhi::fp16_legacy_fp32`（R1 语义，"
+         "test_gpu_c2f/test_fp16_ops 的 legacy_pin 同款 RAII）——三臂同进程交错，"
+         "无需 env 子进程；env `RHI_FP16_LEGACY_FP32` 仍为进程启动缺省，本测试用"
+         "进程内 pin 覆盖臂窗口\n";
     f << "- 协议（固定批数窗口口径）: 数据=apple train 原序前 " << g_train_n
       << "（=(暖机W " << g_warmup_batches << "+测量M " << g_measure_batches << ")×batch"
       << g_batch << "，恰好 W+M=" << (g_warmup_batches + g_measure_batches)
@@ -721,27 +785,30 @@ void write_report(const std::vector<RunRec>& recs, const ArmAgg& off,
     f << "- 窗口径说明: 步耗时=计时窗中位/均值（主指标）；**显存**=epoch 钩子采样"
          "（epochs=1 即单轮末、trainer 在场、步末态含池驻留高水位）+臂前/臂后——"
          "无批级钩子，属既有公开面限制（如实注明）；**IO/分段字节与毫秒=整 run "
-         "累计÷总批数**（note_batch_io/segment 计数无批窗快照面，含暖机批，两臂同窗"
+         "累计÷总批数**（note_batch_io/segment 计数无批窗快照面，含暖机批，三臂同窗"
          "口径互相公平）；全轮均值(run_total/总批)单列参照（含暖机，与计时窗不同口径）\n";
-    f << "- 臂序: 逐 rep 配对交错 O1,N1,O2,N2,…（首跑恒 OFF；两臂同进程同构建同数据，"
-         "仅 autocast 不同）；每 rep 间 DAGTrainer 析构 + compute_context shutdown→"
-         "re-initialize（池残留物理释放，r3「双臂并持 97-98% 显存」教训）\n";
+    f << "- 臂序: 逐 rep 配对交错 O1,A1,B1,O2,A2,B2,…（首跑恒 OFF；三臂同进程同构建"
+         "同数据，仅 autocast/legacy 不同）；每 rep 间 DAGTrainer 析构 + "
+         "compute_context shutdown→re-initialize（池残留物理释放 + 着色器缓存清，"
+         "`_fp16`/`_fp16_native` 名空间不跨臂串扰）\n";
     f << "- 数据集: " << ds_info << "\n";
-    f << "- 干扰声明: 两臂同构建同负载互比公平；**绝对值含跑机并行负载干扰**（用户并行"
+    f << "- 干扰声明: 三臂同构建同负载互比公平；**绝对值含跑机并行负载干扰**（用户并行"
          "轮次窗口内）；nvidia-smi 本机不可得 ⇒ GPU 利用率 N/A；**与 3.9→4.2 s/step "
-         "跨 exe 取证隔离——本报告只给本进程内 ON−OFF 差值**\n";
+         "跨 exe 取证隔离——本报告只给本进程内 A−OFF / B−OFF / B−A 差值**\n";
     f << "- 显存口径: DX12 = DXGI QueryVideoMemoryInfo（本进程）；GL = NVX（全卡，含"
          "其他进程）——跨后端不可比\n";
     f << "- 步耗时粒度: 逐批行打印 0.1s；中位数为主指标，均值/极值同列\n\n";
 
     // ── 逐 rep 原始数 ──
     f << "## 逐 rep 原始数\n\n";
-    f << "| arm | rep | ok | spe | epochs | n_warm | n_steady | step中位s | step均值s | step min/max "
+    f << "| arm | rep | ok | legacy | native | spe | epochs | n_warm | n_steady | step中位s | step均值s | step min/max "
          "| 全轮均值s(含暖) | vram_pre MB | vram_peak MB(%) | vram_post MB | up MB/步 "
          "| down MB/步 | batch_io事件 | fence总/bt | fbΔ | fp16钩子 | loss | 解析失败/窗外 |\n";
-    f << "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n";
+    f << "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n";
     for (const auto& r : recs) {
         f << "| " << r.arm << " | " << r.rep << " | " << (r.ok ? 1 : 0)
+          << " | " << (r.legacy_pinned ? 1 : 0)
+          << " | " << (r.native_avail ? 1 : 0)
           << " | " << r.steps_per_epoch << " | " << r.epochs_done
           << " | " << r.step_warmup.size()
           << " | " << r.step_steady.size()
@@ -755,7 +822,6 @@ void write_report(const std::vector<RunRec>& recs, const ArmAgg& off,
             f << srt.front() << "/" << srt.back();
         }
         f << " | ";
-        // 全轮均值参照（run_total/总批，含暖机；epochs=1 时汇总行无法给轮均——此列是它）
         f << (r.total_steps > 0 && r.run_total_s > 0.0f
                   ? static_cast<double>(r.run_total_s) / r.total_steps
                   : -1.0);
@@ -776,7 +842,6 @@ void write_report(const std::vector<RunRec>& recs, const ArmAgg& off,
         if (!r.err.empty()) f << "\n> run 错误: " << r.err << "\n\n";
     }
 
-    // 稳态样本明细（逐 rep 原始数——任务要求贴原始数）
     f << "\n### 逐批原始样本（s；warm=批1.." << g_warmup_batches
       << " 剔除，steady=批" << g_warmup_batches + 1 << ".."
       << g_warmup_batches + g_measure_batches << " 计时窗）\n\n";
@@ -791,103 +856,158 @@ void write_report(const std::vector<RunRec>& recs, const ArmAgg& off,
         f << "]\n";
     }
 
-    // 分段对比
+    // 分段对比（三列）
     f << "\n### 分段每步耗时（ms/步，跨 rep 中位；segment_ms 直读）\n\n";
-    f << "| 分段 | OFF | ON | 变化(OFF→ON) |\n|---|---|---|---|\n";
+    f << "| 分段 | OFF | A(路线A) | B(native) | ΔA/OFF | ΔB/OFF | ΔB/A |\n"
+         "|---|---|---|---|---|---|---|\n";
     for (int i = 0; i < kNSeg; ++i) {
-        f << "| " << kSegKeys[i] << " | " << off.seg_step[i] << " | " << on.seg_step[i]
-          << " | " << (off.seg_step[i] > 0 && on.seg_step[i] >= 0
-                           ? fmt_pct(drop_pct(off.seg_step[i], on.seg_step[i]))
-                           : std::string("N/A"))
+        f << "| " << kSegKeys[i] << " | " << off.seg_step[i] << " | "
+          << arm_a.seg_step[i] << " | " << arm_b.seg_step[i] << " | "
+          << (off.seg_step[i] > 0 && arm_a.seg_step[i] >= 0
+                  ? fmt_pct(drop_pct(off.seg_step[i], arm_a.seg_step[i]))
+                  : std::string("N/A"))
+          << " | "
+          << (off.seg_step[i] > 0 && arm_b.seg_step[i] >= 0
+                  ? fmt_pct(drop_pct(off.seg_step[i], arm_b.seg_step[i]))
+                  : std::string("N/A"))
+          << " | "
+          << (arm_a.seg_step[i] > 0 && arm_b.seg_step[i] >= 0
+                  ? fmt_pct(drop_pct(arm_a.seg_step[i], arm_b.seg_step[i]))
+                  : std::string("N/A"))
           << " |\n";
     }
-    f << "\n（变化列为降幅%：正 = ON 更小；cpu_taa_loss/opt_step 为 CPU 段，"
-         "路线 A 预期基本不变——变与不变均如实列）\n";
+    f << "\n（变化列为降幅%：正 = 目标臂更小；cpu_taa_loss/opt_step 为 CPU 段，"
+         "路线 A/B 预期基本不变——变与不变均如实列。**路线 B 判据看 compute_batch**"
+         "（计算段吞吐））\n";
 
-    // 全分段键表（含用户 T2-D 提交 534ad53b 新增 11 独占键——旧 7 键仅覆盖步
-    // 墙钟的一部分，本表把未计时黑箱逐键显式化；按 max(OFF,ON) 降序）
+    // 全分段键表（按 max(OFF,A,B) 降序）
     {
         std::vector<std::pair<std::string, double>> rows;
-        for (const auto& kv : off.seg_all_step) {
-            auto it = on.seg_all_step.find(kv.first);
-            rows.emplace_back(kv.first, std::max(kv.second,
-                it != on.seg_all_step.end() ? it->second : 0.0));
-        }
-        for (const auto& kv : on.seg_all_step) {
-            if (off.seg_all_step.count(kv.first) == 0) {
-                rows.emplace_back(kv.first, kv.second);
+        auto add_max = [&](const std::map<std::string, double>& m) {
+            for (const auto& kv : m) {
+                double mx = kv.second;
+                auto ia = arm_a.seg_all_step.find(kv.first);
+                auto ib = arm_b.seg_all_step.find(kv.first);
+                if (ia != arm_a.seg_all_step.end()) mx = std::max(mx, ia->second);
+                if (ib != arm_b.seg_all_step.end()) mx = std::max(mx, ib->second);
+                rows.emplace_back(kv.first, mx);
             }
-        }
+        };
+        add_max(off.seg_all_step);
+        add_max(arm_a.seg_all_step);
+        add_max(arm_b.seg_all_step);
         std::sort(rows.begin(), rows.end(),
                   [](const auto& x, const auto& y) { return x.second > y.second; });
+        // 去重（按键；sort 后同键不保证相邻——用 seen 集合）
+        std::vector<std::pair<std::string, double>> uniq;
+        {
+            std::map<std::string, double> seen;
+            for (const auto& kv : rows) {
+                auto it = seen.find(kv.first);
+                if (it == seen.end()) {
+                    seen.emplace(kv.first, kv.second);
+                    uniq.push_back(kv);
+                }
+            }
+        }
         f << "\n### 全分段键每步耗时（ms/步，跨 rep 中位；Σ_all=循环覆盖墙钟，"
              "T2-D 口径）\n\n";
-        f << "| 分段键 | OFF | ON | 变化(OFF→ON) |\n|---|---|---|---|\n";
-        for (const auto& kv : rows) {
-            const double o = off.seg_all_step.count(kv.first)
-                ? off.seg_all_step.at(kv.first) : -1.0;
-            const double n = on.seg_all_step.count(kv.first)
-                ? on.seg_all_step.at(kv.first) : -1.0;
-            f << "| " << kv.first << " | " << o << " | " << n << " | "
-              << (o >= 0 && n >= 0 ? fmt_pct(drop_pct(o, n)) : std::string("N/A"))
+        f << "| 分段键 | OFF | A | B | ΔA/OFF | ΔB/OFF | ΔB/A |\n"
+             "|---|---|---|---|---|---|---|\n";
+        auto lookup = [](const std::map<std::string, double>& m, const std::string& k) {
+            auto it = m.find(k);
+            return it == m.end() ? -1.0 : it->second;
+        };
+        for (const auto& kv : uniq) {
+            const double o = lookup(off.seg_all_step, kv.first);
+            const double a = lookup(arm_a.seg_all_step, kv.first);
+            const double b = lookup(arm_b.seg_all_step, kv.first);
+            f << "| " << kv.first << " | " << o << " | " << a << " | " << b << " | "
+              << (o >= 0 && a >= 0 ? fmt_pct(drop_pct(o, a)) : std::string("N/A"))
+              << " | "
+              << (o >= 0 && b >= 0 ? fmt_pct(drop_pct(o, b)) : std::string("N/A"))
+              << " | "
+              << (a >= 0 && b >= 0 ? fmt_pct(drop_pct(a, b)) : std::string("N/A"))
               << " |\n";
         }
         f << "| **Σ_all（覆盖合计）** | " << off.seg_sum_step << " | "
-          << on.seg_sum_step << " | "
-          << (off.seg_sum_step > 0 ? fmt_pct(drop_pct(off.seg_sum_step, on.seg_sum_step))
+          << arm_a.seg_sum_step << " | " << arm_b.seg_sum_step << " | "
+          << (off.seg_sum_step > 0 ? fmt_pct(drop_pct(off.seg_sum_step, arm_a.seg_sum_step))
                                    : std::string("N/A"))
+          << " | "
+          << (off.seg_sum_step > 0 ? fmt_pct(drop_pct(off.seg_sum_step, arm_b.seg_sum_step))
+                                   : std::string("N/A"))
+          << " | "
+          << (arm_a.seg_sum_step > 0 ? fmt_pct(drop_pct(arm_a.seg_sum_step, arm_b.seg_sum_step))
+                                     : std::string("N/A"))
           << " |\n";
-        // 口径校验：全轮均值(s)×1000 − Σ_all/步(ms) ≈ 残差 ms/步（≈0 ⇒ 覆盖 100%）
         f << "\n（口径校验: 残差/步 = 全轮均值×1000 − Σ_all = OFF "
-          << (off.runavg_med * 1000.0 - off.seg_sum_step) << " / ON "
-          << (on.runavg_med * 1000.0 - on.seg_sum_step)
+          << (off.runavg_med * 1000.0 - off.seg_sum_step) << " / A "
+          << (arm_a.runavg_med * 1000.0 - arm_a.seg_sum_step) << " / B "
+          << (arm_b.runavg_med * 1000.0 - arm_b.seg_sum_step)
           << " ms（≈0 ⇒ 分段覆盖≈100%%，T2-D 新键收口））\n";
     }
 
-    // ── 三项分列汇总 ──
-    f << "\n## 三项分列汇总（方案 §10 P5；OFF→ON，跨 rep 中位数）\n\n";
+    // ── 三项分列汇总（三臂） ──
+    f << "\n## 三项分列汇总（方案 §10 P5/P6；跨 rep 中位数）\n\n";
     f << "### ① 显存降幅（vram_peak，逐 epoch 钩子峰值中位）\n\n";
-    f << "- OFF = " << off.vram_peak_med << " MB → ON = " << on.vram_peak_med
-      << " MB，**降幅 = " << fmt_pct(drop_pct(off.vram_peak_med, on.vram_peak_med)) << "**\n";
+    f << "- OFF = " << off.vram_peak_med << " MB → A = " << arm_a.vram_peak_med
+      << " MB（Δ=" << fmt_pct(drop_pct(off.vram_peak_med, arm_a.vram_peak_med))
+      << "）→ B = " << arm_b.vram_peak_med
+      << " MB（Δ vs OFF=" << fmt_pct(drop_pct(off.vram_peak_med, arm_b.vram_peak_med))
+      << "，Δ vs A=" << fmt_pct(drop_pct(arm_a.vram_peak_med, arm_b.vram_peak_med))
+      << "）\n";
     f << "- 逐 rep: OFF [" << [&]{
           std::string s; for (size_t i = 0; i < off.rep_vram_peak.size(); ++i)
               s += (i ? ", " : "") + std::to_string(off.rep_vram_peak[i]); return s; }()
-      << "] / ON [" << [&]{
-          std::string s; for (size_t i = 0; i < on.rep_vram_peak.size(); ++i)
-              s += (i ? ", " : "") + std::to_string(on.rep_vram_peak[i]); return s; }()
+      << "] / A [" << [&]{
+          std::string s; for (size_t i = 0; i < arm_a.rep_vram_peak.size(); ++i)
+              s += (i ? ", " : "") + std::to_string(arm_a.rep_vram_peak[i]); return s; }()
+      << "] / B [" << [&]{
+          std::string s; for (size_t i = 0; i < arm_b.rep_vram_peak.size(); ++i)
+              s += (i ? ", " : "") + std::to_string(arm_b.rep_vram_peak[i]); return s; }()
       << "] MB\n\n";
 
     f << "### ② 批内 IO 字节降幅（note_batch_io 记账面，按步归一）\n\n";
-    f << "- 合计/步: OFF = " << off.io_step_med << " MB → ON = " << on.io_step_med
-      << " MB，**降幅 = " << fmt_pct(drop_pct(off.io_step_med, on.io_step_med)) << "**\n";
-    f << "- upload/步: OFF = " << off.up_step_med << " → ON = " << on.up_step_med
-      << " MB，降幅 = " << fmt_pct(drop_pct(off.up_step_med, on.up_step_med)) << "\n";
-    f << "- download/步: OFF = " << off.down_step_med << " → ON = " << on.down_step_med
-      << " MB，降幅 = " << fmt_pct(drop_pct(off.down_step_med, on.down_step_med)) << "\n";
+    f << "- 合计/步: OFF = " << off.io_step_med << " MB → A = " << arm_a.io_step_med
+      << " MB（Δ=" << fmt_pct(drop_pct(off.io_step_med, arm_a.io_step_med))
+      << "）→ B = " << arm_b.io_step_med
+      << " MB（Δ vs OFF=" << fmt_pct(drop_pct(off.io_step_med, arm_b.io_step_med))
+      << "，Δ vs A=" << fmt_pct(drop_pct(arm_a.io_step_med, arm_b.io_step_med))
+      << "）\n";
+    f << "- upload/步: OFF = " << off.up_step_med << " → A = " << arm_a.up_step_med
+      << " → B = " << arm_b.up_step_med << " MB\n";
+    f << "- download/步: OFF = " << off.down_step_med << " → A = " << arm_a.down_step_med
+      << " → B = " << arm_b.down_step_med << " MB\n";
     f << "- batch_io 事件数（批内违规 IO，T-P1A 目标 0；字节已并入 up/down）: OFF = "
-      << off.batch_io_events << " / ON = " << on.batch_io_events << "\n\n";
+      << off.batch_io_events << " / A = " << arm_a.batch_io_events
+      << " / B = " << arm_b.batch_io_events << "\n\n";
 
     f << "### ③ 步耗时变化（计时窗逐批样本=批 " << (g_warmup_batches + 1) << ".."
       << (g_warmup_batches + g_measure_batches) << "，跨 rep 合并中位）\n\n";
-    f << "- OFF = " << off.step_med << " s → ON = " << on.step_med
-      << " s，**降幅 = " << fmt_pct(drop_pct(off.step_med, on.step_med))
-      << "**（负值 = ON 变慢）；窗内均值 OFF = " << off.step_mean
-      << " / ON = " << on.step_mean
-      << " s；全轮均值(含暖机,参照) OFF = " << off.runavg_med << " / ON = "
-      << on.runavg_med << " s；汇总行每步中位(仅 epochs≥2 有,本轮 N/A)= OFF "
-      << off.epoch_step_med << " / ON " << on.epoch_step_med << "\n";
+    f << "- OFF = " << off.step_med << " s → A = " << arm_a.step_med
+      << " s（Δ=" << fmt_pct(drop_pct(off.step_med, arm_a.step_med))
+      << "）→ B = " << arm_b.step_med
+      << " s（Δ vs OFF=" << fmt_pct(drop_pct(off.step_med, arm_b.step_med))
+      << "，Δ vs A=" << fmt_pct(drop_pct(arm_a.step_med, arm_b.step_med))
+      << "）；窗内均值 OFF/A/B = " << off.step_mean << " / " << arm_a.step_mean
+      << " / " << arm_b.step_mean
+      << " s；全轮均值(含暖机,参照) OFF/A/B = " << off.runavg_med << " / "
+      << arm_a.runavg_med << " / " << arm_b.runavg_med << " s\n";
+    f << "- **路线 B 判据=计算段吞吐提升**（compute_batch 降幅）+ 向 1.6s 收敛量化；"
+         "本报告如实列数，不造达标叙事。\n";
     f << "- 分项见上表（分段每步 ms）；逐 rep 原始数见逐 rep 表\n\n";
 
     // ── 预期管理 ──
-    f << "## 预期管理声明（方案 §10 P5，修复轮⑤写死，照做）\n\n";
+    f << "## 预期管理声明（方案 §10 P5/P6，修复轮⑤写死，照做）\n\n";
     f << "- 路线 A 的收益在**显存 / IO / 带宽**而非 GEMM 吞吐——**「A 路线达不到 1.6s」"
          "是正常结论、不是失败**；\n";
     f << "- 报告分列三项：显存降幅 / 批内 IO 字节降幅 / 步耗时变化——**禁止用步耗时单项"
          "否定 A 路线**；\n";
-    f << "- 冲 1.6s 的主路是路线 B（原生 fp16 计算，P6，未开工）——步耗时与 1.6s 的剩余"
-         "差距按本条归因给 B 待承接，不触发返工；\n";
-    f << "- 本报告全程同 exe 同构建，只做进程内 ON−OFF 差值，与 3.9→4.2 s/step 跨 exe "
-         "取证互不污染。\n\n";
+    f << "- 冲 1.6s 的主路是**路线 B（原生 fp16 计算）**——判据=compute_batch 段吞吐"
+         "提升、向 1.6s 收敛量化；如实报告，**不造达标叙事**；\n";
+    f << "- 本报告全程同 exe 同构建，只做进程内 A−OFF / B−OFF / B−A 差值，与 3.9→4.2 "
+         "s/step 跨 exe 取证互不污染。\n\n";
 
     // ── 方案冲突 / 实况差异 ──
     f << "## 方案冲突 / 实况差异（如实登记）\n\n";
@@ -901,52 +1021,77 @@ void write_report(const std::vector<RunRec>& recs, const ArmAgg& off,
          "bytes_up/down（含 Prologue/批外全部传输）承担并对拍；batch_io 事件数单列。\n";
     f << "- **nvidia-smi 不可得** ⇒ 跑中 GPU 利用率 N/A（不造数）。\n";
     f << "- GL 后端若跑：NVX 显存口径=全卡（含并行进程），与 DX12 进程口径不可比。\n";
+    f << "- **LEGACY 臂与 native 臂同进程可行性**：`rhi::fp16_legacy_fp32` 是 inline 可变"
+         "全局（fp16_env.h:41），非仅 env 初始化 ⇒ 进程内 pin 即可切换，无需子进程/"
+         "分两次 exe；着色器缓存按 name（`_fp16` vs `_fp16_native`）隔离且每 rep "
+         "shutdown 清空，无跨臂串扰。\n";
     f.close();
-    print(MES::_inf, "[P5-AB] 报告已写: {}", path_u8(report_path()));
+    print(MES::_inf, "[P6-AB] 报告已写: {}", path_u8(report_path()));
 }
 
 // ── 控制台汇总（三项分列 + 预期管理）──────────────────────────────────────
-void print_summary(const ArmAgg& off, const ArmAgg& on) {
-    std::printf("[P5-AB] ====== 三项分列汇总（方案 §10 P5；OFF→ON，跨 rep 中位） ======\n");
-    std::printf("[P5-AB] SUM1 显存: vram_peak OFF=%.1fMB -> ON=%.1fMB | 降幅=%s | reps=%d/%d\n",
-                off.vram_peak_med, on.vram_peak_med,
-                fmt_pct(drop_pct(off.vram_peak_med, on.vram_peak_med)).c_str(),
-                off.reps_ok, on.reps_ok);
-    std::printf("[P5-AB] SUM2 批内IO字节: 合计/步 OFF=%.3fMB -> ON=%.3fMB | 降幅=%s | "
-                "up/步 %.3f->%.3f | down/步 %.3f->%.3f | batch_io事件 OFF=%llu ON=%llu\n",
-                off.io_step_med, on.io_step_med,
-                fmt_pct(drop_pct(off.io_step_med, on.io_step_med)).c_str(),
-                off.up_step_med, on.up_step_med, off.down_step_med, on.down_step_med,
+void print_summary(const ArmAgg& off, const ArmAgg& arm_a, const ArmAgg& arm_b) {
+    std::printf("[P6-AB] ====== 三项分列汇总（方案 §10 P5/P6；跨 rep 中位） ======\n");
+    std::printf("[P6-AB] SUM1 显存: vram_peak OFF=%.1fMB A=%.1fMB B=%.1fMB | "
+                "ΔA=%s ΔB/OFF=%s ΔB/A=%s | reps=%d/%d/%d\n",
+                off.vram_peak_med, arm_a.vram_peak_med, arm_b.vram_peak_med,
+                fmt_pct(drop_pct(off.vram_peak_med, arm_a.vram_peak_med)).c_str(),
+                fmt_pct(drop_pct(off.vram_peak_med, arm_b.vram_peak_med)).c_str(),
+                fmt_pct(drop_pct(arm_a.vram_peak_med, arm_b.vram_peak_med)).c_str(),
+                off.reps_ok, arm_a.reps_ok, arm_b.reps_ok);
+    std::printf("[P6-AB] SUM2 批内IO字节: 合计/步 OFF=%.3fMB A=%.3fMB B=%.3fMB | "
+                "ΔA=%s ΔB/OFF=%s ΔB/A=%s | up/步 %.3f/%.3f/%.3f | "
+                "down/步 %.3f/%.3f/%.3f | batch_io事件 OFF=%llu A=%llu B=%llu\n",
+                off.io_step_med, arm_a.io_step_med, arm_b.io_step_med,
+                fmt_pct(drop_pct(off.io_step_med, arm_a.io_step_med)).c_str(),
+                fmt_pct(drop_pct(off.io_step_med, arm_b.io_step_med)).c_str(),
+                fmt_pct(drop_pct(arm_a.io_step_med, arm_b.io_step_med)).c_str(),
+                off.up_step_med, arm_a.up_step_med, arm_b.up_step_med,
+                off.down_step_med, arm_a.down_step_med, arm_b.down_step_med,
                 static_cast<unsigned long long>(off.batch_io_events),
-                static_cast<unsigned long long>(on.batch_io_events));
-    std::printf("[P5-AB] SUM3 步耗时: 计时窗(批%d..%d)中位 OFF=%.3fs -> ON=%.3fs | 降幅=%s | "
-                "窗内均值 %.3f->%.3f | 全轮均值(含暖,参照) %.3f->%.3f\n",
+                static_cast<unsigned long long>(arm_a.batch_io_events),
+                static_cast<unsigned long long>(arm_b.batch_io_events));
+    std::printf("[P6-AB] SUM3 步耗时: 计时窗(批%d..%d)中位 OFF=%.3fs A=%.3fs B=%.3fs | "
+                "ΔA=%s ΔB/OFF=%s ΔB/A=%s | 窗内均值 %.3f/%.3f/%.3f | "
+                "全轮均值(含暖,参照) %.3f/%.3f/%.3f\n",
                 g_warmup_batches + 1, g_warmup_batches + g_measure_batches,
-                off.step_med, on.step_med,
-                fmt_pct(drop_pct(off.step_med, on.step_med)).c_str(),
-                off.step_mean, on.step_mean, off.runavg_med, on.runavg_med);
+                off.step_med, arm_a.step_med, arm_b.step_med,
+                fmt_pct(drop_pct(off.step_med, arm_a.step_med)).c_str(),
+                fmt_pct(drop_pct(off.step_med, arm_b.step_med)).c_str(),
+                fmt_pct(drop_pct(arm_a.step_med, arm_b.step_med)).c_str(),
+                off.step_mean, arm_a.step_mean, arm_b.step_mean,
+                off.runavg_med, arm_a.runavg_med, arm_b.runavg_med);
     for (int i = 0; i < kNSeg; ++i) {
-        const double o = off.seg_step[i], n = on.seg_step[i];
-        if (o < 0 || n < 0) {
-            std::printf("[P5-AB] SUM3-SEG %-16s OFF=N/A ON=N/A\n", kSegKeys[i]);
+        const double o = off.seg_step[i], a = arm_a.seg_step[i], b = arm_b.seg_step[i];
+        if (o < 0 || a < 0 || b < 0) {
+            std::printf("[P6-AB] SUM3-SEG %-16s OFF=N/A A=N/A B=N/A\n", kSegKeys[i]);
         } else {
-            std::printf("[P5-AB] SUM3-SEG %-16s OFF=%8.2fms ON=%8.2fms 降幅=%s\n",
-                        kSegKeys[i], o, n, fmt_pct(drop_pct(o, n)).c_str());
+            std::printf("[P6-AB] SUM3-SEG %-16s OFF=%8.2fms A=%8.2fms B=%8.2fms "
+                        "ΔA=%s ΔB/OFF=%s ΔB/A=%s\n",
+                        kSegKeys[i], o, a, b,
+                        fmt_pct(drop_pct(o, a)).c_str(),
+                        fmt_pct(drop_pct(o, b)).c_str(),
+                        fmt_pct(drop_pct(a, b)).c_str());
         }
     }
-    std::printf("[P5-AB] SUM3-SEGALL Σ_all/step OFF=%.1fms ON=%.1fms 降幅=%s | "
-                "OFF 覆盖率≈%.0f%% / ON ≈%.0f%%（对全轮均值；全键表见 md）\n",
-                off.seg_sum_step, on.seg_sum_step,
-                fmt_pct(drop_pct(off.seg_sum_step, on.seg_sum_step)).c_str(),
+    std::printf("[P6-AB] SUM3-SEGALL Σ_all/step OFF=%.1fms A=%.1fms B=%.1fms | "
+                "ΔA=%s ΔB/OFF=%s ΔB/A=%s | 覆盖率≈OFF %.0f%% A %.0f%% B %.0f%%\n",
+                off.seg_sum_step, arm_a.seg_sum_step, arm_b.seg_sum_step,
+                fmt_pct(drop_pct(off.seg_sum_step, arm_a.seg_sum_step)).c_str(),
+                fmt_pct(drop_pct(off.seg_sum_step, arm_b.seg_sum_step)).c_str(),
+                fmt_pct(drop_pct(arm_a.seg_sum_step, arm_b.seg_sum_step)).c_str(),
                 (off.runavg_med > 0 && off.seg_sum_step >= 0)
                     ? off.seg_sum_step / (off.runavg_med * 1000.0) * 100.0 : -1.0,
-                (on.runavg_med > 0 && on.seg_sum_step >= 0)
-                    ? on.seg_sum_step / (on.runavg_med * 1000.0) * 100.0 : -1.0);
-    std::printf("[P5-AB] EXPECT 方案§10 P5 预期管理：路线A收益在显存/IO/带宽而非GEMM吞吐；"
-                "「A达不到1.6s」是正常结论不是失败；禁止用步耗时单项否定A；冲1.6s归因路线B"
-                "(P6未开工)。\n");
-    std::printf("[P5-AB] EXPECT 同exe同构建、只报本进程ON−OFF，与3.9→4.2跨exe取证隔离；"
-                "绝对值含跑机并行负载干扰。\n");
+                (arm_a.runavg_med > 0 && arm_a.seg_sum_step >= 0)
+                    ? arm_a.seg_sum_step / (arm_a.runavg_med * 1000.0) * 100.0 : -1.0,
+                (arm_b.runavg_med > 0 && arm_b.seg_sum_step >= 0)
+                    ? arm_b.seg_sum_step / (arm_b.runavg_med * 1000.0) * 100.0 : -1.0);
+    std::printf("[P6-AB] EXPECT 方案§10 预期管理：路线A收益在显存/IO/带宽而非GEMM吞吐；"
+                "「A达不到1.6s」是正常结论不是失败；禁止用步耗时单项否定A；冲1.6s主路="
+                "路线B(native)——判据=compute_batch段吞吐提升+向1.6s收敛量化，如实不造"
+                "达标叙事。\n");
+    std::printf("[P6-AB] EXPECT 同exe同构建、只报本进程A−OFF/B−OFF/B−A，与3.9→4.2跨exe"
+                "取证隔离；绝对值含跑机并行负载干扰。\n");
     std::fflush(stdout);
 }
 
@@ -968,11 +1113,11 @@ protected:
 } // namespace
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 主用例：apple OFF/ON 双臂 × reps（显式 argv[1]=run 才跑；CTest 无参=跳过绿）
+// 主用例：apple 三臂 OFF/A/B × reps（显式 argv[1]=run 才跑；CTest 无参=跳过绿）
 // ═══════════════════════════════════════════════════════════════════════════
 DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
     if (!g_run && !g_probe_md) {
-        std::printf("[P5-AB] 跳过（性能跑超时敏感；显式 argv[1]=run 才执行，"
+        std::printf("[P6-AB] 跳过（性能跑超时敏感；显式 argv[1]=run 才执行，"
                     "可选 batch=/reps=/win=W:M/backend=；probe-md=路径秒级自检）\n");
         DEBUG_EXPECT_TRUE(true);
         return;
@@ -982,7 +1127,7 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
     {
         auto& ctx = compute::compute_context::instance();
         if (!ctx.available() && !ctx.initialize(g_be)) {
-            print(MES::_war, "[P5-AB] 设备探针初始化失败（首跑将重试并按 G-2 口径判读）: {}",
+            print(MES::_war, "[P6-AB] 设备探针初始化失败（首跑将重试并按 G-2 口径判读）: {}",
                   ctx.last_error());
         }
         if (ctx.available() && ctx.device()) {
@@ -998,14 +1143,14 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
             }
         }
     }
-    std::printf("[P5-AB] ENV head=%s backend=%s batch=%zu epochs=%d reps=%d "
+    std::printf("[P6-AB] ENV head=%s backend=%s batch=%zu epochs=%d reps=%d "
                 "trainN=%zu (=(W%d+M%d)xbatch) window=批%d..%d seed=%u "
                 "img=640 fusion=off val=0 log_every=1\n",
                 git_head(SOURCE_DIR).c_str(), g_be_name, g_batch, g_epochs, g_reps,
                 g_train_n, g_warmup_batches, g_measure_batches,
                 g_warmup_batches + 1, g_warmup_batches + g_measure_batches, kSeed);
-    std::printf("[P5-AB] ENV gpu=%s%s | nvidia-smi=不可得(利用率N/A) | "
-                "干扰声明: 两臂同构建同负载互比公平, 绝对值含并行负载; "
+    std::printf("[P6-AB] ENV gpu=%s%s | nvidia-smi=不可得(利用率N/A) | "
+                "干扰声明: 三臂同构建同负载互比公平, 绝对值含并行负载; "
                 "3.9→4.2跨exe取证隔离\n",
                 g_dev_name.empty() ? "unknown" : g_dev_name.c_str(),
                 g_dev_vram_mb > 0
@@ -1021,14 +1166,14 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
                         static_cast<size_t>(kImgSize), static_cast<size_t>(kCacheSize));
     DEBUG_EXPECT_GT(ds.size(), static_cast<size_t>(0));
     if (ds.size() == 0) {
-        print(MES::_err, "[P5-AB] 卡点：apple 数据集加载失败: {}", coco);
+        print(MES::_err, "[P6-AB] 卡点：apple 数据集加载失败: {}", coco);
         return;
     }
     const int nc = ds.num_classes();
     DEBUG_EXPECT_GT(nc, 0);
     if (nc <= 0) return;
     const auto train_idx = ds.indices_by_split("train");
-    std::printf("[P5-AB] ENV dataset size=%zu nc=%d train(sub)=%zu val=%zu root=%s\n",
+    std::printf("[P6-AB] ENV dataset size=%zu nc=%d train(sub)=%zu val=%zu root=%s\n",
                 ds.size(), nc, train_idx.size(),
                 ds.indices_by_split("val").size(), root.c_str());
     const std::string ds_info = "size=" + std::to_string(ds.size()) +
@@ -1036,17 +1181,17 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
         " root=" + root;
 
     // ── 网络（stage 标记：EILSEQ 抛点定位用，见 probe 实测）──
-    std::printf("[P5-AB] stage=cfg begin\n");
+    std::printf("[P6-AB] stage=cfg begin\n");
     std::fflush(stdout);
     auto cfg_r = ConfigParser::parse_json(yolov8::presets::YOLOV8N_JSON);
     DEBUG_ASSERT_TRUE(cfg_r.ok());
     if (!cfg_r.ok()) {
-        print(MES::_err, "[P5-AB] 预设解析失败: {}", cfg_r.message());
+        print(MES::_err, "[P6-AB] 预设解析失败: {}", cfg_r.message());
         return;
     }
     NetworkConfig net = cfg_r.value();
     net.operator_fusion = false;   // demo GPU 分支（train_yolov8.cpp 同款）
-    std::printf("[P5-AB] stage=cfg ok\n");
+    std::printf("[P6-AB] stage=cfg ok\n");
     std::fflush(stdout);
 
     // ── 双臂逐 rep 配对交错：O1,N1,O2,N2,…（首跑恒 OFF）──
@@ -1055,32 +1200,33 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
 
     // 路径自检：跑任何臂之前先落一版空报告（batch8 attempt 的 md 全败=中文路径
     // 窄串打开 ENOENT——本调用数秒内暴露同类问题，不等首臂跑完才发现）
-    std::printf("[P5-AB] stage=report begin\n");
+    std::printf("[P6-AB] stage=report begin\n");
     std::fflush(stdout);
-    write_report(recs, aggregate(recs, "OFF"), aggregate(recs, "ON"), ds_info);
-    std::printf("[P5-AB] stage=report ok\n");
+    write_report(recs, aggregate(recs, "OFF"), aggregate(recs, "A"),
+                     aggregate(recs, "B"), ds_info);
+    std::printf("[P6-AB] stage=report ok\n");
     std::fflush(stdout);
 
     if (g_probe_md) {
         const bool md_ok = std::filesystem::exists(report_path());
-        std::printf("[P5-AB] probe-md: report=%s exists=%d\n",
+        std::printf("[P6-AB] probe-md: report=%s exists=%d\n",
                     path_u8(report_path()).c_str(), md_ok ? 1 : 0);
         std::fflush(stdout);
         DEBUG_EXPECT_TRUE(md_ok);
         return;   // 秒级预检：数据/配置/md 路径全过即绿，不进重负载
     }
     for (int rep = 1; rep <= g_reps; ++rep) {
-        for (const char* arm : {"OFF", "ON"}) {
+        for (const char* arm : {"OFF", "A", "B"}) {
             RunRec r = run_one(arm, rep, net, ds);
             // 首跑初始化失败 = 环境阻塞（G-2 口径：后端不可用不判代码失败）
             if (!r.ok && recs.empty() &&
                 r.err.rfind("GPU 上下文初始化失败", 0) == 0) {
                 env_blocked = true;
-                std::printf("[P5-AB] 后端不可用（显示/驱动环境阻塞，不判代码失败）：%s\n",
+                std::printf("[P6-AB] 后端不可用（显示/驱动环境阻塞，不判代码失败）：%s\n",
                             r.err.c_str());
                 break;
             }
-            // 控制台 [P5-AB] 结构化行
+            // 控制台 [P6-AB] 结构化行
             const double smed = median_of(r.step_steady);
             const double sme = mean_of(r.step_steady);
             double smin = -1, smax = -1;
@@ -1092,13 +1238,16 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
             int h_on = 0, h_all = 0;
             for (const auto& hs : r.hook) { ++h_all; if (hs.fp16_flag) ++h_on; }
             std::printf(
-                "[P5-AB] RUN arm=%s rep=%d ok=%d spe=%d epochs=%d steps=%d "
+                "[P6-AB] RUN arm=%s rep=%d ok=%d legacy=%d native=%d "
+                "spe=%d epochs=%d steps=%d "
                 "step_med=%.3f mean=%.3f min=%.3f max=%.3f n=%zu warm=%zu ovf=%d "
                 "vram_pre=%.1f peak=%.1f(%.0f%%) post=%.1f "
                 "up=%.0fB down=%.0fB up_step=%.3fMB down_step=%.3fMB "
                 "batch_io_ev=%llu fence=%llu/%llu fb_delta=%llu "
                 "fp16_hook=%d/%d parse_fail=%d loss=%.4f total_s=%.1f\n",
-                r.arm, r.rep, r.ok ? 1 : 0, r.steps_per_epoch, r.epochs_done,
+                r.arm, r.rep, r.ok ? 1 : 0, r.legacy_pinned ? 1 : 0,
+                r.native_avail ? 1 : 0,
+                r.steps_per_epoch, r.epochs_done,
                 r.total_steps, smed, sme, smin, smax, r.step_steady.size(),
                 r.step_warmup.size(), r.window_overflow,
                 r.pre.used_mb, r.vram_peak_mb, static_cast<double>(r.vram_peak_pct),
@@ -1118,7 +1267,7 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
                     ? static_cast<double>(r.seg_ms[i]) / r.total_steps : -1.0;
             }
             std::printf(
-                "[P5-AB] SEG arm=%s rep=%d per-step_ms: prologue=%.1f compute=%.1f "
+                "[P6-AB] SEG arm=%s rep=%d per-step_ms: prologue=%.1f compute=%.1f "
                 "close_drain=%.1f terminal_dl=%.1f grad_epi=%.1f taa_loss=%.1f opt=%.1f "
                 "| seg_sum_all=%.1f (nkeys=%zu, 全键表见 md)\n",
                 r.arm, r.rep, segs[0], segs[1], segs[2], segs[3], segs[4], segs[5],
@@ -1127,14 +1276,15 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
                     ? static_cast<double>(r.seg_sum_all_ms) / r.total_steps : -1.0,
                 r.seg_all.size());
             if (!r.err.empty())
-                std::printf("[P5-AB] RUN-ERR arm=%s rep=%d %s\n", r.arm, r.rep,
+                std::printf("[P6-AB] RUN-ERR arm=%s rep=%d %s\n", r.arm, r.rep,
                             r.err.c_str());
             std::fflush(stdout);   // 中途崩溃（fence 超时/设备移除已知风险）不丢已打印行
             recs.push_back(std::move(r));
             // 每 rep 落盘（中途崩溃保留已完成数据）
             const ArmAgg tmp_off = aggregate(recs, "OFF");
-            const ArmAgg tmp_on = aggregate(recs, "ON");
-            write_report(recs, tmp_off, tmp_on, ds_info);
+            const ArmAgg tmp_a = aggregate(recs, "A");
+            const ArmAgg tmp_b = aggregate(recs, "B");
+            write_report(recs, tmp_off, tmp_a, tmp_b, ds_info);
         }
         if (env_blocked) break;
     }
@@ -1145,13 +1295,14 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
     }
 
     const ArmAgg off = aggregate(recs, "OFF");
-    const ArmAgg on = aggregate(recs, "ON");
+    const ArmAgg arm_a = aggregate(recs, "A");
+    const ArmAgg arm_b = aggregate(recs, "B");
 
     // ── 结构断言（不断言性能方向）──
     size_t n_ok = 0;
     for (const auto& r : recs) {
         if (r.ok) ++n_ok;
-        if (!r.ok) print(MES::_err, "[P5-AB] rep 未成功: arm={} rep={} err={}",
+        if (!r.ok) print(MES::_err, "[P6-AB] rep 未成功: arm={} rep={} err={}",
                          r.arm, r.rep, r.err);
         if (!r.ok) continue;
         // 计时窗样本非空（批 W+1..W+M 必须存在）+ 暖机批样本非空（批 1..W）
@@ -1167,18 +1318,25 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
         if (std::string(r.arm) == "OFF") {
             for (const auto& hs : r.hook) {
                 if (hs.fp16_flag) {
-                    std::printf("[P5-AB] OFF 纯度破绽: epoch=%d fp16_storage=1\n", hs.epoch);
+                    std::printf("[P6-AB] OFF 纯度破绽: epoch=%d fp16_storage=1\n", hs.epoch);
                 }
                 DEBUG_EXPECT_TRUE(!hs.fp16_flag);
             }
         } else {
-            // ON 有效性：至少一个钩子采样 fp16_storage()==true（否则测的不是 ON）
+            // A/B 有效性：至少一个钩子采样 fp16_storage()==true（否则测的不是 ON 语义）
             bool any_on = false;
             for (const auto& hs : r.hook) if (hs.fp16_flag) any_on = true;
             if (!any_on) {
-                std::printf("[P5-AB] ON 未生效: 全部钩子 fp16_storage=0（autocast 未接入？）\n");
+                std::printf("[P6-AB] 臂未生效: arm=%s 全部钩子 fp16_storage=0（autocast 未接入？）\n",
+                            r.arm);
             }
             DEBUG_EXPECT_TRUE(any_on);
+            // 臂 A 必须 LEGACY pin=true；臂 B 必须 pin=false（结构断言，防 pin 失灵）
+            if (std::string(r.arm) == "A") {
+                DEBUG_EXPECT_TRUE(r.legacy_pinned);
+            } else {
+                DEBUG_EXPECT_TRUE(!r.legacy_pinned);
+            }
         }
         // loss 有限
         DEBUG_EXPECT_TRUE(std::isfinite(r.final_loss));
@@ -1186,18 +1344,17 @@ DEBUG_TEST_F(fp16_perf_ab_fixture, perf_ab_off_on_apple) {
     DEBUG_EXPECT_TRUE(n_ok == recs.size());   // 全部 rep 跑通
 
     // 三臂聚合行 + 汇总
-    std::printf("[P5-AB] ARM arm=OFF reps_ok=%d step_med=%.3f epoch_step=%.3f "
-                "vram_peak_med=%.1f io_step_med=%.3fMB batch_io_ev=%llu\n",
-                off.reps_ok, off.step_med, off.epoch_step_med, off.vram_peak_med,
-                off.io_step_med,
-                static_cast<unsigned long long>(off.batch_io_events));
-    std::printf("[P5-AB] ARM arm=ON  reps_ok=%d step_med=%.3f epoch_step=%.3f "
-                "vram_peak_med=%.1f io_step_med=%.3fMB batch_io_ev=%llu\n",
-                on.reps_ok, on.step_med, on.epoch_step_med, on.vram_peak_med,
-                on.io_step_med,
-                static_cast<unsigned long long>(on.batch_io_events));
-    print_summary(off, on);
-    write_report(recs, off, on, ds_info);
+    for (const auto* name : {"OFF", "A", "B"}) {
+        const ArmAgg& ag = (std::string(name) == "OFF") ? off
+                          : (std::string(name) == "A") ? arm_a : arm_b;
+        std::printf("[P6-AB] ARM arm=%-3s reps_ok=%d step_med=%.3f epoch_step=%.3f "
+                    "vram_peak_med=%.1f io_step_med=%.3fMB batch_io_ev=%llu\n",
+                    name, ag.reps_ok, ag.step_med, ag.epoch_step_med, ag.vram_peak_med,
+                    ag.io_step_med,
+                    static_cast<unsigned long long>(ag.batch_io_events));
+    }
+    print_summary(off, arm_a, arm_b);
+    write_report(recs, off, arm_a, arm_b, ds_info);
 }
 
 int main(int argc, char** argv) {

@@ -5,7 +5,32 @@
 **最新版本**: 1.14.34
 **更新日期**: 2026-10-17
 
-## [Unreleased] - 2026-10-17
+## [Unreleased] - 2026-10-17（fp16 收口）
+
+> 本段汇总 fp16/fp32 混合精度 **P5 性能验收 + P6 阶段 B（路线 B 原生 half 计算）R1–R3**。上游：方案书 `docs/compose/plans/2026-10-11-fp16-fp32-mixed-precision.md`；P0–P4 见 2026-10-12~15 段与交接文档。每轮「实现者→质量门」子代理流程，最终全 PASS。
+
+### ✨ Added
+
+- **feat(rhi) · P6-R1 基建**：`include/rhi/fp16_env.h`（`RHI_FP16_LEGACY_FP32` env + 进程内可变全局、native 可用性缓存位与惰性探测钩子）；`dx12_shader.h` DXC 编译分支（name 含 `_fp16_native` ⇒ cs_6_2 `-enable-16bit-types`，LoadLibrary 三段搜索 dxcompiler/dxil，失败响亮抛错不静默回 fxc）；`Platform.cmake` dxcompiler 链接声明；`tests/rhi/test_rhi_fp16_ext_probe` 扩展矩阵探针。真机矩阵（RTX 5060）：`GL_NV_gpu_shader5=1`、EXT_float16/AMD=0、DXC available=1
+- **feat(nn/gpu) · P6-R2 原生 half 计算变体（half 乘 + float 累加，C4）**：conv2d 直接核 forward / im2col+GEMM / dense forward 共 7 份 `_fp16_native` 着色器（GLSL `GL_NV_gpu_shader5` + HLSL `float16_t`）；存储仍 packed half 与路线 A 同构；调用点接线 `conv2d_operator`/`dense_operator`；DX12 **DXIL 容器反射 fallback**（`dx12_pipeline.h`，D3DReflect 不支持 DXIL 实测 E_INVALIDARG）；`debug::test` runner `std::exception` 分支补 `tear_down()`（修夹具异常泄漏 compute_context）
+- **feat(nn/gpu) · pick_shader native 轴**：`fp16_select.h` 四参 `native_glsl/native_hlsl` 缺省 nullptr；门 = 源非空 ∧ 非 LEGACY ∧ 后端可用 ⇒ name=`base+"_fp16_native"`，否则回路线 A `_fp16`；`fp16=false` 短路在前（OFF 轨零探测零波及）
+- **test · P6-R3 三臂性能 A/B**：`test_fp16_perf_ab` 扩 OFF/路线A（LEGACY pin）/路线B（native）同进程交错；报告 `p6_perf_ab_dx12.md`
+
+### 📊 验收数字（DX12 / RTX 5060 / apple batch8 / reps=2）
+
+- **e2e 三闸（native 路径，ε 未动）**：ⓐ max_rel=0.143 < ε₁=0.539；ⓑ cum=0.027 < ε₂=0.157；ⓒ N/A；地板 D0=0；比路线 A 校准值余量更大
+- **三臂性能**：显存 OFF 6814→A/B 3430 MB（**−49.7%**）；IO/步 623→316 MB（**−49.3%**）；步耗时 6.00→5.90（A）→**5.45 s**（B，vs A **−7.6%**、vs OFF **−9.2%**）；`t4_dh_branch_bwd` B vs A **−21.3%**、`bwd_gpu_core` −6.0%
+- **距 1.6s 仍差 ~3.45s**：用户任务管理器取证（3D 尖峰+长间隙、瞬时利用率 1%、专用显存 4.1GB 平台）证实瓶颈=**CPU 反向段/等待**，非 GPU 算力；下一段主路=detect_head 反向 GPU 化或 CPU/GPU 流水重叠（已派生会话，不在本段实施）
+- **OFF 轨**：`test_fp16_ops` 33/33（28 既有+native 对拍 5）、`test_gpu_c2f` 28/28（ON 臂 LEGACY pin 回路线 A，c2f param 对 native 前向 +25% 敏感已归因）、`test_batch_grad_scale` 4/4 + FNV `0xf14b8c5450fc0b08`；LEGACY 位级反证 5 臂 mismatch=0
+- **P5 路线 A 验收**：用户裁决通过（显存 −49.7% / IO −49.3% / 步耗时 ≈持平属预期）；权威报告备份 `p5_perf_ab_dx12_final_reps2_20261015.md`
+
+### 📌 挂账
+
+- c2f（复合算子）native 全链包络待 §9.2② 标定（现测试 pin 路线 A；生产/demo 默认 native 已由 e2e 三闸把关）
+- GL EXT_float16/AMD 变体后补；Radeon 610M 臂未实测（预期降级路线 A）
+- dense DX12 仍排除（GLSL 翻译不识 NV 扩展，既有口径）；`mylib_link_directx` 零调用死代码（DXC 运行时靠三级 LoadLibrary）
+
+## [Unreleased] - 2026-10-17（engine）
 
 > 本段汇总游戏引擎基建 r1「世界坐标层」（未提交，游戏引擎大前期基建 r1/r4 中的第一轮）。r2=引擎 rhi 上下文宿主层、r3=ui 画布承接通路、r4=runtime 接线与文档收尾，方案均已批准、尚未实施。
 

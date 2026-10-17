@@ -10,6 +10,8 @@
 // - 幂等：backend_registry::register_backend 为 emplace，重复调用无副作用。
 
 #include "rhi/backend_registry.h"
+#include "rhi/fp16_env.h"
+#include "rhi/opengl/glew_init.h"
 #include "rhi/opengl/gl_context.h"
 #include "rhi/opengl/gl_device.h"
 
@@ -24,6 +26,20 @@ void register_backend() {
             return std::make_unique<gl_context>();
         }
     );
+
+    // 【P6-B R2】安装 GL native fp16 惰性探测钩子（幂等覆盖；探测本体延迟到
+    // pick_shader ON 轨首次需要时执行——彼时 GL 上下文已初始化、GLEW 已就绪）。
+    // 本轮仅 NV 路径（GL_NV_gpu_shader5；EXT_float16/AMD 本机不可用，后补）。
+    // GLEW 未初始化（无 current context，如纯 CPU pick 测试）⇒ 不探测不改缓存，
+    // 保持「未探测=不可用」安全方向。
+    rhi::gl_native_fp16_probe_hook().store(+[]() -> bool {
+        auto& glew_mgr = rhi::opengl::glew_manager::get_instance();
+        if (!glew_mgr.is_initialized()) return false;
+        const bool ok = glew_mgr.is_extension_supported("GL_NV_gpu_shader5");
+        rhi::g_gl_native_fp16_avail.store(ok, std::memory_order_relaxed);
+        rhi::g_gl_native_fp16_probed.store(true, std::memory_order_relaxed);
+        return ok;
+    }, std::memory_order_relaxed);
 }
 
 // 兼容旧名称：等价于 register_backend()（历史调用方保留）

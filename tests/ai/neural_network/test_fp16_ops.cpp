@@ -28,6 +28,10 @@
 //   组4（GPU）：零散守卫 —— add 双操作数 dtype 错配响亮失败（不静默）；
 //       另含 half 写出舍入普查探针 half_roundtrip_rounding_probe_{gl,dx12}
 //       （P1-1 超限归因产物，位型无损硬断言 + 舍入模式打印）。
+//   组5（P6-B R2）：native half 计算变体（_fp16_native）三臂对拍 ——
+//       臂N（native half 乘 + float 累加）/ 臂A（路线 A _fp16）/ 臂L（LEGACY=1
+//       反证，与臂A 位级一致）+ CPU fp32 参考；含真源 pick name/source 断言
+//       （纯 CPU）与性能探针计时（不设门槛只记录）。
 //
 // 后端：GL 夹具跑全量；DX12 夹具跑 HLSL 原生子集（dense 为 GLSL 恒选 + GLSL→HLSL
 // 翻译路径，fp16 半精度内建大概率不可译 ⇒ 刻意排除，报告登记）。
@@ -65,6 +69,7 @@
 #include <algorithm>
 #include <any>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -313,14 +318,17 @@ DEBUG_TEST_F(fp16_ops_fixture, pick_shader_native_axis_cpu) {
     struct global_guard {
         bool legacy;
         bool gl_avail;
+        bool gl_probed;   // 【P6-B R2】惰性探测已探测标志
         int dx12_ov;
         global_guard()
             : legacy(rhi::fp16_legacy_fp32),
               gl_avail(rhi::g_gl_native_fp16_avail.load(std::memory_order_relaxed)),
+              gl_probed(rhi::g_gl_native_fp16_probed.load(std::memory_order_relaxed)),
               dx12_ov(rhi::g_dx12_native_fp16_avail_override.load(std::memory_order_relaxed)) {}
         ~global_guard() {
             rhi::fp16_legacy_fp32 = legacy;
             rhi::g_gl_native_fp16_avail.store(gl_avail, std::memory_order_relaxed);
+            rhi::g_gl_native_fp16_probed.store(gl_probed, std::memory_order_relaxed);
             rhi::g_dx12_native_fp16_avail_override.store(dx12_ov, std::memory_order_relaxed);
         }
     } guard;
@@ -408,7 +416,19 @@ DEBUG_TEST_F(fp16_ops_fixture, pick_shader_native_axis_cpu) {
         DEBUG_EXPECT_TRUE(p32.source == g32);
     }
 
-    std::cout << "[pick] native 轴/LEGACY 开关 6 象限断言完成（纯 CPU）" << std::endl;
+    // ⑦ env 解析纯函数（进程启动读取逻辑本体）：fp16_env_on 值首字符 '1' 判真
+    {
+        _putenv_s("RHI_FP16_ENV_PARSE_PROBE", "1");
+        DEBUG_EXPECT_TRUE(rhi::fp16_env_on("RHI_FP16_ENV_PARSE_PROBE"));
+        _putenv_s("RHI_FP16_ENV_PARSE_PROBE", "0");
+        DEBUG_EXPECT_FALSE(rhi::fp16_env_on("RHI_FP16_ENV_PARSE_PROBE"));
+        _putenv_s("RHI_FP16_ENV_PARSE_PROBE", "10");  // 首字符 '1' 即真（同 gl_env_on 口径）
+        DEBUG_EXPECT_TRUE(rhi::fp16_env_on("RHI_FP16_ENV_PARSE_PROBE"));
+        _putenv_s("RHI_FP16_ENV_PARSE_PROBE", "");    // MSVC CRT：空串 = 摘除变量
+        DEBUG_EXPECT_FALSE(rhi::fp16_env_on("RHI_FP16_ENV_PARSE_PROBE"));
+    }
+
+    std::cout << "[pick] native 轴/LEGACY 开关 6 象限 + env 解析断言完成（纯 CPU）" << std::endl;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1241,6 +1261,303 @@ DEBUG_TEST_F(gpu_fp16_gl_fixture, terminal_logits_lowconf_preflight) {
     DEBUG_EXPECT_TRUE(envelope_ok);
     // 业务级「显著偏移」判读由用户按分桶表过 P2-前置 闸门（表即交付物）；
     // 真实 YOLOv8 数据集双臂对拍 = 待用户执行（BN P3 变体落地后全链才可 ON 跑）
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 组5（P6-B R2）：native half 计算变体 ON 轨对拍 —— _fp16_native vs 路线 A
+// _fp16 vs fp32 参考；含 LEGACY=1 反证（位级）与 native 不可用回退臂。
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// 三臂语义（同输入同权重，逐臂独立算子实例）：
+//   臂A（路线 A）：可用性强制 0 ⇒ pick 选 base+"_fp16"（fp32 乘 + fp16 存储）
+//   臂N（native）：可用性强制 1 ⇒ pick 选 base+"_fp16_native"（half 乘 + float 累加）
+//   臂L（LEGACY 反证）：可用性 1 + RHI_FP16_LEGACY_FP32=1 ⇒ pick 强制回 base+"_fp16"
+//     ⇒ 臂L 输出与臂A **位级一致**（同名同源同输入；R6 name 缓存键下亦同着色器）
+//   参考：CPU fp32 forward。
+//
+// 容差推导（紧包络起步、逐超限归因、禁二次放宽）：
+//   臂N vs 参考 / 臂A vs 参考：与既有内积包络同源——输入存储同为 packed half
+//   （RNE 2^-11），native 侧乘积 half 舍入（2^-11 相对）×√K 随机游走 + 输出半量化
+//   ⇒ 复合仍落 k_dot_eps=5e-3 带内（首跑实测若贴边须逐元素归因，不放宽）。
+//   臂N vs 臂A：两者共享同一存储舍入，差仅乘积舍入一项 ⇒ 同 k_dot_eps 更紧余量。
+// 性能探针（不设门槛只记录）：臂N/臂A 各计一次 on_forward 墙钟并打印。
+namespace {
+
+// GL/DX12 可用性强制（测试臂控制；probed 置真防惰性钩子覆盖测试意图）
+void force_native_avail(bool is_dx12, bool avail) {
+    if (is_dx12) {
+        rhi::g_dx12_native_fp16_avail_override.store(avail ? 1 : 0, std::memory_order_relaxed);
+    } else {
+        rhi::g_gl_native_fp16_avail.store(avail, std::memory_order_relaxed);
+        rhi::g_gl_native_fp16_probed.store(true, std::memory_order_relaxed);
+    }
+}
+
+// 源码/选择断言（CPU 级）：真源 + 可用性强制下 pick 必须命中 _fp16_native
+//（钉死「调用点接的 native 源非空且独立」——算子内接线由 diff 审查 + GPU 臂覆盖）
+void native_pick_source_asserts() {
+    // GL 轴（NV 源）
+    force_native_avail(/*is_dx12=*/false, true);
+    rhi::fp16_legacy_fp32 = false;
+    {
+        auto p = shaders::pick_shader(shaders::k_conv2d_forward_glsl,
+                                      shaders::k_conv2d_forward_fp16_glsl,
+                                      shaders::k_conv2d_forward_hlsl,
+                                      shaders::k_conv2d_forward_fp16_hlsl,
+                                      "conv2d_forward", /*dx12=*/false,
+                                      gpu::GpuDType::fp16,
+                                      shaders::k_conv2d_forward_fp16_native_glsl,
+                                      shaders::k_conv2d_forward_fp16_native_hlsl);
+        DEBUG_EXPECT_TRUE(p.name == "conv2d_forward_fp16_native");
+        DEBUG_EXPECT_TRUE(p.source == shaders::k_conv2d_forward_fp16_native_glsl);
+        DEBUG_EXPECT_TRUE(p.source != shaders::k_conv2d_forward_fp16_glsl);
+    }
+    {
+        auto p = shaders::pick_shader(shaders::k_conv2d_im2col_glsl,
+                                      shaders::k_conv2d_im2col_fp16_glsl,
+                                      shaders::k_conv2d_im2col_hlsl,
+                                      shaders::k_conv2d_im2col_fp16_hlsl,
+                                      "conv2d_im2col", /*dx12=*/false,
+                                      gpu::GpuDType::fp16,
+                                      shaders::k_conv2d_im2col_fp16_native_glsl,
+                                      shaders::k_conv2d_im2col_fp16_native_hlsl);
+        DEBUG_EXPECT_TRUE(p.name == "conv2d_im2col_fp16_native");
+        DEBUG_EXPECT_TRUE(p.source == shaders::k_conv2d_im2col_fp16_native_glsl);
+    }
+    {
+        auto p = shaders::pick_shader(shaders::k_conv2d_gemm_tiled_glsl,
+                                      shaders::k_conv2d_gemm_tiled_fp16_glsl,
+                                      shaders::k_conv2d_gemm_tiled_hlsl,
+                                      shaders::k_conv2d_gemm_tiled_fp16_hlsl,
+                                      "conv2d_gemm_tiled", /*dx12=*/false,
+                                      gpu::GpuDType::fp16,
+                                      shaders::k_conv2d_gemm_tiled_fp16_native_glsl,
+                                      shaders::k_conv2d_gemm_tiled_fp16_native_hlsl);
+        DEBUG_EXPECT_TRUE(p.name == "conv2d_gemm_tiled_fp16_native");
+        DEBUG_EXPECT_TRUE(p.source == shaders::k_conv2d_gemm_tiled_fp16_native_glsl);
+    }
+    {
+        // dense：GLSL 恒选 + native_hlsl=nullptr（DX12 翻译不识 NV 扩展 ⇒ 安全方向）
+        auto p = shaders::pick_shader(shaders::k_dense_forward_glsl,
+                                      shaders::k_dense_forward_fp16_glsl,
+                                      shaders::k_dense_forward_glsl,
+                                      shaders::k_dense_forward_fp16_glsl,
+                                      "dense_forward", /*dx12=*/false,
+                                      gpu::GpuDType::fp16,
+                                      shaders::k_dense_forward_fp16_native_glsl,
+                                      /*native_hlsl=*/nullptr);
+        DEBUG_EXPECT_TRUE(p.name == "dense_forward_fp16_native");
+        DEBUG_EXPECT_TRUE(p.source == shaders::k_dense_forward_fp16_native_glsl);
+    }
+    // DX12 轴（HLSL native 源）
+    force_native_avail(/*is_dx12=*/true, true);
+    {
+        auto p = shaders::pick_shader(shaders::k_conv2d_forward_glsl,
+                                      shaders::k_conv2d_forward_fp16_glsl,
+                                      shaders::k_conv2d_forward_hlsl,
+                                      shaders::k_conv2d_forward_fp16_hlsl,
+                                      "conv2d_forward", /*dx12=*/true,
+                                      gpu::GpuDType::fp16,
+                                      shaders::k_conv2d_forward_fp16_native_glsl,
+                                      shaders::k_conv2d_forward_fp16_native_hlsl);
+        DEBUG_EXPECT_TRUE(p.name == "conv2d_forward_fp16_native");
+        DEBUG_EXPECT_TRUE(p.source == shaders::k_conv2d_forward_fp16_native_hlsl);
+        DEBUG_EXPECT_TRUE(p.source != shaders::k_conv2d_forward_fp16_hlsl);
+    }
+    {
+        auto p = shaders::pick_shader(shaders::k_conv2d_gemm_tiled_glsl,
+                                      shaders::k_conv2d_gemm_tiled_fp16_glsl,
+                                      shaders::k_conv2d_gemm_tiled_hlsl,
+                                      shaders::k_conv2d_gemm_tiled_fp16_hlsl,
+                                      "conv2d_gemm_tiled", /*dx12=*/true,
+                                      gpu::GpuDType::fp16,
+                                      shaders::k_conv2d_gemm_tiled_fp16_native_glsl,
+                                      shaders::k_conv2d_gemm_tiled_fp16_native_hlsl);
+        DEBUG_EXPECT_TRUE(p.name == "conv2d_gemm_tiled_fp16_native");
+        DEBUG_EXPECT_TRUE(p.source == shaders::k_conv2d_gemm_tiled_fp16_native_hlsl);
+    }
+    std::cout << "[native pick] 真源 name/source 断言完成（GL 4 组 + DX12 2 组）" << std::endl;
+}
+
+// 三臂 GPU 对拍驱动：臂A（路线A）/ 臂N（native）/ 臂L（LEGACY 反证）+ fp32 参考
+template <typename OpFactory>
+void native_pair_case(OpFactory make_op, const Tensor& in, float eps, const char* tag) {
+    auto& ctx = compute::compute_context::instance();
+    FP16_SKIP_IF_NO_GPU(ctx);
+    const bool is_dx12 = ctx.backend() == rhi::backend_type::directx12;
+
+    // 全局保存-恢复（RAII；失败路径也须还原）
+    struct global_guard {
+        bool legacy;
+        bool gl_avail;
+        bool gl_probed;
+        int dx12_ov;
+        global_guard()
+            : legacy(rhi::fp16_legacy_fp32),
+              gl_avail(rhi::g_gl_native_fp16_avail.load(std::memory_order_relaxed)),
+              gl_probed(rhi::g_gl_native_fp16_probed.load(std::memory_order_relaxed)),
+              dx12_ov(rhi::g_dx12_native_fp16_avail_override.load(std::memory_order_relaxed)) {}
+        ~global_guard() {
+            rhi::fp16_legacy_fp32 = legacy;
+            rhi::g_gl_native_fp16_avail.store(gl_avail, std::memory_order_relaxed);
+            rhi::g_gl_native_fp16_probed.store(gl_probed, std::memory_order_relaxed);
+            rhi::g_dx12_native_fp16_avail_override.store(dx12_ov, std::memory_order_relaxed);
+        }
+    } guard;
+    rhi::fp16_legacy_fp32 = false;
+
+    // CPU fp32 参考臂
+    auto ref_op = make_op();
+    auto ref = ref_op.forward(in);
+    DEBUG_EXPECT_TRUE(ref.ok());
+    if (!ref.ok()) return;
+
+    auto run_on = [&](bool native_avail, bool legacy,
+                      std::vector<float>& out, double& ms) -> bool {
+        force_native_avail(is_dx12, native_avail);
+        rhi::fp16_legacy_fp32 = legacy;
+        auto op = make_op();   // 独立实例：权重同种子、缓存互不污染
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = on_forward(op, in, out, err);
+        const auto t1 = std::chrono::steady_clock::now();
+        ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (!ok) {
+            std::cout << "[" << tag << "] ON 臂失败(native_avail=" << native_avail
+                      << " legacy=" << legacy << "): " << err << std::endl;
+        }
+        return ok;
+    };
+
+    std::vector<float> out_a, out_n, out_l;
+    double ms_a = 0.0, ms_n = 0.0, ms_l = 0.0;
+    // 臂A：路线 A（亦兼「native 不可用回退」臂——可用性强制 0）
+    if (!run_on(/*native_avail=*/false, /*legacy=*/false, out_a, ms_a)) {
+        DEBUG_EXPECT_TRUE(false);
+        return;
+    }
+    // 臂N：native（可用性强制 1；本后端 native 源在场 ⇒ pick 命中 _fp16_native，
+    //      GL=NV 扩展真机编译 / DX12=DXC cs_6_2 编译——失败会响亮红在此处）
+    if (!run_on(/*native_avail=*/true, /*legacy=*/false, out_n, ms_n)) {
+        DEBUG_EXPECT_TRUE(false);
+        return;
+    }
+    // 臂L：LEGACY 反证（可用性 1 + LEGACY=1 ⇒ pick 强制回路线 A）
+    if (!run_on(/*native_avail=*/true, /*legacy=*/true, out_l, ms_l)) {
+        DEBUG_EXPECT_TRUE(false);
+        return;
+    }
+
+    DEBUG_EXPECT_EQ(out_a.size(), ref.value().size());
+    DEBUG_EXPECT_EQ(out_n.size(), ref.value().size());
+    DEBUG_EXPECT_EQ(out_l.size(), ref.value().size());
+
+    // ① LEGACY 反证：臂L 与 臂A 位级一致（同名 `_fp16`、同源、同输入 ⇒ 同着色器确定性输出）
+    size_t leg_mismatch = 0;
+    uint32_t first_bad = 0;
+    for (size_t i = 0; i < out_a.size() && i < out_l.size(); ++i) {
+        uint32_t ba, bl;
+        std::memcpy(&ba, &out_a[i], sizeof(ba));
+        std::memcpy(&bl, &out_l[i], sizeof(bl));
+        if (ba != bl) {
+            if (leg_mismatch == 0) first_bad = static_cast<uint32_t>(i);
+            ++leg_mismatch;
+        }
+    }
+    std::cout << "[" << tag << "] LEGACY反证 臂L vs 臂A mismatch=" << leg_mismatch
+              << "/" << out_a.size() << " first=" << first_bad << std::endl;
+    DEBUG_EXPECT_EQ(leg_mismatch, size_t(0));
+
+    // ② 臂N vs 臂A：共享存储舍入、差仅乘积舍入 ⇒ k_dot_eps 带内
+    const Tensor ta({out_a.size()}, out_a);
+    float r_na = compare_with_tol(out_n, ta, eps, (std::string(tag) + "_N_vs_A").c_str());
+    DEBUG_EXPECT_TRUE(r_na <= 1.0f);
+    // ③ 臂N vs fp32 参考
+    float r_nr = compare_with_tol(out_n, ref.value(), eps, (std::string(tag) + "_N_vs_fp32").c_str());
+    DEBUG_EXPECT_TRUE(r_nr <= 1.0f);
+    // ④ 臂A vs fp32 参考（既有包络复核）
+    float r_ar = compare_with_tol(out_a, ref.value(), eps, (std::string(tag) + "_A_vs_fp32").c_str());
+    DEBUG_EXPECT_TRUE(r_ar <= 1.0f);
+
+    // ⑤ 性能探针（不设硬门槛，只记录）
+    std::cout << "[" << tag << "] perf probe: routeA=" << ms_a << "ms native=" << ms_n
+              << "ms legacy=" << ms_l << "ms (n=" << in.size() << ")" << std::endl;
+}
+
+}  // namespace
+
+// 纯 CPU：真源 name/source 独立性（不需 GPU；钉死接线源非空且与路线 A 独立）
+DEBUG_TEST_F(fp16_ops_fixture, native_pick_sources_cpu) {
+    struct global_guard {
+        bool legacy; bool gl_avail; bool gl_probed; int dx12_ov;
+        global_guard()
+            : legacy(rhi::fp16_legacy_fp32),
+              gl_avail(rhi::g_gl_native_fp16_avail.load(std::memory_order_relaxed)),
+              gl_probed(rhi::g_gl_native_fp16_probed.load(std::memory_order_relaxed)),
+              dx12_ov(rhi::g_dx12_native_fp16_avail_override.load(std::memory_order_relaxed)) {}
+        ~global_guard() {
+            rhi::fp16_legacy_fp32 = legacy;
+            rhi::g_gl_native_fp16_avail.store(gl_avail, std::memory_order_relaxed);
+            rhi::g_gl_native_fp16_probed.store(gl_probed, std::memory_order_relaxed);
+            rhi::g_dx12_native_fp16_avail_override.store(dx12_ov, std::memory_order_relaxed);
+        }
+    } guard;
+    native_pick_source_asserts();
+}
+
+// GL 臂：conv2d 直接核（batch>1 + 奇数通道 IC=5）/ conv2d GEMM 小图（R=IC*K*K 奇数）
+// / dense（in_features=7 奇数、batch=3）
+DEBUG_TEST_F(gpu_fp16_gl_fixture, native_pair_conv2d_direct_gl) {
+    native_pair_case(
+        []() {
+            ops::Conv2dOperator op(5, 8, 3, 1, 1);   // IC=5 奇数（R8 packed 半字奇偶）
+            std::mt19937 rng(141);
+            op.init_params(rng);
+            return op;
+        },
+        make_input({2, 5, 4, 4}, 141), k_dot_eps, "native_conv2d_direct_gl");
+}
+DEBUG_TEST_F(gpu_fp16_gl_fixture, native_pair_conv2d_gemm_gl) {
+    // IC=5,K=3 ⇒ R=45 奇数；batch=2、6×6 ⇒ S_total=72；compute_volume=45*36=1620>1024 ⇒ GEMM
+    native_pair_case(
+        []() {
+            ops::Conv2dOperator op(5, 8, 3, 1, 1);
+            std::mt19937 rng(142);
+            op.init_params(rng);
+            return op;
+        },
+        make_input({2, 5, 6, 6}, 142), k_dot_eps, "native_conv2d_gemm_gl");
+}
+DEBUG_TEST_F(gpu_fp16_gl_fixture, native_pair_dense_gl) {
+    native_pair_case(
+        []() {
+            ops::DenseOperator op(7, 5);   // in=7 奇数、batch=3
+            std::mt19937 rng(143);
+            op.init_params(rng);
+            return op;
+        },
+        make_input({3, 7}, 143), k_dot_eps, "native_dense_gl");
+}
+
+// DX12 臂：conv2d 直接核 + GEMM（HLSL native = DXC cs_6_2；dense 排除——
+// GLSL 恒选 + 翻译路径不识 NV 扩展，与既有 DX12 子集口径一致）
+DEBUG_TEST_F(gpu_fp16_dx12_fixture, native_pair_conv2d_dx12) {
+    native_pair_case(
+        []() {
+            ops::Conv2dOperator op(5, 8, 3, 1, 1);
+            std::mt19937 rng(151);
+            op.init_params(rng);
+            return op;
+        },
+        make_input({2, 5, 4, 4}, 151), k_dot_eps, "native_conv2d_direct_dx12");
+    native_pair_case(
+        []() {
+            ops::Conv2dOperator op(5, 8, 3, 1, 1);
+            std::mt19937 rng(152);
+            op.init_params(rng);
+            return op;
+        },
+        make_input({2, 5, 6, 6}, 152), k_dot_eps, "native_conv2d_gemm_dx12");
 }
 
 // ── 组4 取证：half 写出舍入规则直接探针（P1-1 超限归因产物，永久保留）──

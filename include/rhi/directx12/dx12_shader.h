@@ -2,7 +2,7 @@
 
 #include "../resources.h"
 #include "../types.h"
-#include "../fp16_env.h"  // P6-B R1：_fp16_native 标记 + DXC 动态加载编译助手
+#include "../fp16_env.h"  // P6-B R1：_fp16_native 标记 / name 提示 / 可用性缓存
 #include "dx12_utils.h"
 #include "dx12_shader_reflection.h"
 #include "../../message/print.hpp"
@@ -14,10 +14,207 @@
 #include <vector>
 #include <unordered_map>
 #include <cstring>
+#include <mutex>
+
+#ifdef MYLIB_RHI_FP16_HAS_DXC
+#include <dxcapi.h>
+#include <objbase.h>
+#include <filesystem>
+#include <algorithm>
+#include <cstdint>
+#endif
 
 #pragma comment(lib, "d3dcompiler.lib")
 
 namespace rhi {
+
+#ifdef MYLIB_RHI_FP16_HAS_DXC
+namespace dxc {
+
+// dxcompiler.dll 动态加载结果（进程级一次，函数局部静态 ⇒ C++11 线程安全初始化）。
+// 无链接期硬依赖：缺席 ⇒ 探测 unavailable，fxc 路线 A 编译路径零影响。
+struct runtime {
+    HMODULE module = nullptr;
+    DxcCreateInstanceProc create = nullptr;
+    std::string error;
+};
+
+inline runtime& load() {
+    static runtime r = []() {
+        runtime rt;
+        std::vector<std::wstring> candidates;
+        // ① exe 目录
+        wchar_t exe_path[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+        const std::filesystem::path exe_dir =
+            std::filesystem::path(exe_path).parent_path();
+        candidates.push_back((exe_dir / L"dxcompiler.dll").wstring());
+        // ③ Windows Kits bin 枚举（两棵常见安装树；目录名 10.0.x.x 字典序≈版本序，倒序取最新）
+        for (const wchar_t* root :
+             {LR"(C:\Program Files (x86)\Windows Kits\10\bin)",
+              LR"(C:\Program Files\Windows Kits\10\bin)"}) {
+            std::error_code ec;
+            if (!std::filesystem::exists(root, ec)) continue;
+            std::vector<std::filesystem::path> vers;
+            for (const auto& e : std::filesystem::directory_iterator(root, ec)) {
+                if (e.is_directory(ec)) vers.push_back(e.path());
+            }
+            std::sort(vers.begin(), vers.end());
+            for (auto it = vers.rbegin(); it != vers.rend(); ++it) {
+                const auto dll = *it / L"x64" / L"dxcompiler.dll";
+                if (std::filesystem::exists(dll, ec)) candidates.push_back(dll.wstring());
+            }
+        }
+        // 全路径优先 LOAD_WITH_ALTERED_SEARCH_PATH（同目录 dxil.dll 依赖可解析），失败普通加载兜底
+        for (const auto& c : candidates) {
+            HMODULE m = LoadLibraryExW(c.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (!m) m = LoadLibraryW(c.c_str());
+            if (m) {
+                rt.module = m;
+                break;
+            }
+        }
+        // ② 标准搜索序兜底（exe 目录 → System32 → PATH；本机 System32 无 dxcompiler.dll）
+        if (!rt.module) {
+            rt.module = LoadLibraryW(L"dxcompiler.dll");
+        }
+        if (!rt.module) {
+            rt.error =
+                "dxcompiler.dll 加载失败（exe 目录 / System32 / Windows Kits bin 均未命中）";
+            return rt;
+        }
+        auto proc = reinterpret_cast<DxcCreateInstanceProc>(
+            GetProcAddress(rt.module, "DxcCreateInstance"));
+        if (!proc) {
+            rt.error = "DxcCreateInstance 符号未找到";
+            FreeLibrary(rt.module);
+            rt.module = nullptr;
+            return rt;
+        }
+        rt.create = proc;
+        return rt;
+    }();
+    return r;
+}
+
+// 编译一条 compute HLSL（UTF-8 源，entry 固定 main，profile 固定 cs_6_2——与
+// fxc 路径的 entry 硬编码口径一致）到 DXIL 字节码。
+// 调用方负责按需附加 -enable-16bit-types。失败返回 false 并写 error（含 DXC 错误输出）。
+inline bool compile(const std::string& source_utf8,
+                    const std::vector<LPCWSTR>& extra_args,
+                    std::vector<uint8_t>& out_bytecode,
+                    std::string& error) {
+    out_bytecode.clear();
+    error.clear();
+    runtime& rt = load();
+    if (!rt.create) {
+        error = rt.error.empty() ? "DXC 未加载" : rt.error;
+        return false;
+    }
+
+    IDxcCompiler3* compiler = nullptr;
+    HRESULT hr = rt.create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler));
+    if (FAILED(hr) || !compiler) {
+        error = "DxcCreateInstance(CLSID_DxcCompiler) 失败 hr=0x" +
+                std::to_string(static_cast<unsigned long>(hr));
+        return false;
+    }
+
+    DxcBuffer buffer{};
+    buffer.Ptr = source_utf8.data();
+    buffer.Size = source_utf8.size();
+    buffer.Encoding = DXC_CP_UTF8;
+
+    std::vector<LPCWSTR> args = {L"-T", L"cs_6_2", L"-E", L"main"};
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
+
+    IDxcResult* result = nullptr;
+    hr = compiler->Compile(&buffer, args.data(), static_cast<UINT32>(args.size()),
+                           nullptr, IID_PPV_ARGS(&result));
+    if (FAILED(hr) || !result) {
+        error = "IDxcCompiler3::Compile 调用失败 hr=0x" +
+                std::to_string(static_cast<unsigned long>(hr));
+        if (result) result->Release();
+        compiler->Release();
+        return false;
+    }
+
+    HRESULT status = E_FAIL;
+    result->GetStatus(&status);
+    if (FAILED(status)) {
+        IDxcBlobEncoding* errors = nullptr;
+        if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr)) &&
+            errors) {
+            error.assign(static_cast<const char*>(errors->GetBufferPointer()),
+                         errors->GetBufferSize());
+            errors->Release();
+        }
+        if (error.empty()) {
+            error = "DXC 编译失败 hr=0x" + std::to_string(static_cast<unsigned long>(status));
+        }
+        result->Release();
+        compiler->Release();
+        return false;
+    }
+
+    IDxcBlob* blob = nullptr;
+    hr = result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&blob), nullptr);
+    if (FAILED(hr) || !blob) {
+        error = "DXC 输出对象获取失败 hr=0x" +
+                std::to_string(static_cast<unsigned long>(hr));
+        result->Release();
+        compiler->Release();
+        return false;
+    }
+    const auto* p = static_cast<const uint8_t*>(blob->GetBufferPointer());
+    out_bytecode.assign(p, p + blob->GetBufferSize());
+    blob->Release();
+    result->Release();
+    compiler->Release();
+    return true;
+}
+
+} // namespace dxc
+
+// 【P6-B R1】DX12 native fp16 可用性一次性探测：dxcompiler 可加载 且 可编译一条
+// 最小 cs_6_2 native half 测试 ⇒ 缓存 1；失败/异常 ⇒ 缓存 0（此后不再重试）。
+// 结果写入 rhi::g_dx12_native_fp16_avail_cache，rhi::dx12_native_fp16_available()
+// 读取（AI pick 层消费）。探针测试 / R2 接线显式调用；重复调用幂等。
+// 返回值 = available。
+inline bool probe_dx12_native_fp16() {
+    if (g_dx12_native_fp16_avail_override.load(std::memory_order_relaxed) >= 0) {
+        return g_dx12_native_fp16_avail_override.load(std::memory_order_relaxed) == 1;
+    }
+    static std::once_flag once;
+    static bool ok = false;
+    std::call_once(once, []() {
+        try {
+            std::vector<uint8_t> bc;
+            std::string err;
+            // 最小 native half 测试：float16_t 需要 -enable-16bit-types + cs_6_2；
+            // fxc（cs_5_1）编译此源必失败 ⇒ 区分「真 DXC native」与「fxc 误编」
+            static const char* k_probe_src =
+                "[numthreads(8, 1, 1)]\n"
+                "void main(uint3 id : SV_DispatchThreadID) {\n"
+                "    float16_t v = float16_t(id.x);\n"
+                "    (void)v;\n"
+                "}\n";
+            ok = rhi::dxc::compile(k_probe_src, {L"-enable-16bit-types"}, bc, err) && !bc.empty();
+        } catch (...) {
+            ok = false;
+        }
+        g_dx12_native_fp16_avail_cache.store(ok ? 1 : 0, std::memory_order_relaxed);
+    });
+    return ok;
+}
+#else
+// 无 dxcapi.h（MinGW/非 SDK 工具链）：探测直接写 0，available 恒 false
+inline bool probe_dx12_native_fp16() {
+    g_dx12_native_fp16_avail_cache.store(0, std::memory_order_relaxed);
+    return false;
+}
+#endif // MYLIB_RHI_FP16_HAS_DXC
+
 namespace directx12 {
 
     class dx12_shader : public shader {

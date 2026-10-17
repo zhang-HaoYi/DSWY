@@ -322,4 +322,62 @@ void main() {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// P6 阶段 B R2 · 路线 B 原生 half 计算变体（约定同 conv2d_gemm_shader.h R2 块）。
+// dense 调用点不分后端（GLSL 恒选，DX12 经既有 GLSL→HLSL 翻译）⇒ 本轮 native
+// 仅 GLSL（NV float16_t）；DX12 侧 native_hlsl 槽位由调用点传 nullptr（翻译
+// 不识 NV 扩展 ⇒ 保持路线 A，安全方向）。本轮仅 forward。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_dense_forward_fp16_native_glsl = R"(
+#version 430
+#extension GL_NV_gpu_shader5 : enable
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Input  { uint X[]; };
+layout(std430, binding = 1) buffer Weight { uint W[]; };
+layout(std430, binding = 2) buffer Bias   { uint b[]; };
+layout(std430, binding = 3) buffer Output { uint Y[]; };
+
+uniform int push_constant_1_0;  // batch
+uniform int push_constant_1_1;  // out_features
+uniform int push_constant_1_2;  // in_features
+
+float16_t load_x(int i) {
+    uint w = X[i >> 1];
+    return float16_t(unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x);
+}
+float16_t load_w(int i) {
+    uint w = W[i >> 1];
+    return float16_t(unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x);
+}
+float load_b(int i) {
+    uint w = b[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_y(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(Y[wi], 0xFFFF0000u); atomicOr(Y[wi], h); }
+    else              { atomicAnd(Y[wi], 0x0000FFFFu); atomicOr(Y[wi], h << 16); }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int OF = push_constant_1_1;
+    int IF = push_constant_1_2;
+    if (int(idx) >= B * OF) return;
+
+    int row = int(idx) / OF;
+    int col = int(idx) % OF;
+
+    float sum = load_b(col);   // C4：内积累加器恒 float
+    for (int k = 0; k < IF; k++) {
+        // half 乘 → widen float → float 累加
+        sum += float(load_x(row * IF + k) * load_w(col * IF + k));
+    }
+    store_y(int(idx), sum);
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders
