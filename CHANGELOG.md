@@ -3,7 +3,19 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-16
+**更新日期**: 2026-10-17
+
+## [Unreleased] - 2026-10-17
+
+> 本段汇总游戏引擎基建 r1「世界坐标层」（未提交，游戏引擎大前期基建 r1/r4 中的第一轮）。r2=引擎 rhi 上下文宿主层、r3=ui 画布承接通路、r4=runtime 接线与文档收尾，方案均已批准、尚未实施。
+
+### ✨ Added
+
+- **feat(engine/core) · 游戏引擎基建 r1「世界坐标层」（`include/engine/core/coordinate.h`，namespace `engine::core`，未提交）**：
+  - **权威坐标约定**（全引擎唯一口径）：右手系、+Y 上、+Z 朝屏幕外（相机默认 -Z）、单位米、右手定则、欧拉角 YXZ 内禀顺序
+  - **数学库（手写，无全局 GLM 宏）**：`clip_space{opengl,directx12}` 手写 perspective/ortho（GL 深度 -1→1 / DX12 0→1）、`look_at`、`euler_yxz_to_matrix`、`unproject` / `unproject_screen` / `screen_to_ray` 系列
+  - **测试**：新增 `tests/engine/`（`test_coordinate.cpp` 12 用例全过 + CMakeLists，glm 缺失时 WARNING 跳过），`tests/CMakeLists.txt` +1 行挂载
+  - **已知偏差**：`rhi/scene/transform_node.h` 的 `set_rotation_euler` 用反向 yaw（游戏惯例），与右手定则相反——r1 未改 rhi，留待后续适配层处理
 
 ## [Unreleased] - 2026-10-16
 

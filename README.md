@@ -3,13 +3,20 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.34
-**更新日期**: 2026-10-16
+**更新日期**: 2026-10-17
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
 ## 当前要点
+
+### 游戏引擎基建 r1「世界坐标层」（2026-10-17，未提交）
+- **权威坐标约定**：新增 `include/engine/core/coordinate.h`（`engine::core`）——全引擎世界坐标唯一口径：右手系、+Y 上、+Z 朝屏幕外（相机默认 -Z）、单位米、右手定则、欧拉角 YXZ 内禀顺序。
+- **数学库（手写，无全局 GLM 宏）**：`clip_space{opengl,directx12}` 手写 perspective/ortho（GL 深度 -1→1 / DX12 0→1）、`look_at`、`euler_yxz_to_matrix`、`unproject` / `unproject_screen` / `screen_to_ray` 系列。
+- **测试**：新增 `tests/engine/`（`test_coordinate.cpp` 12 用例全过 + CMakeLists，glm 缺失时 WARNING 跳过），`tests/CMakeLists.txt` +1 行挂载。
+- **已知偏差**：`rhi/scene/transform_node.h` 的 `set_rotation_euler` 用反向 yaw（游戏惯例），与右手定则相反——r1 未改 rhi，留待后续适配层处理。
+- **后续**：游戏引擎大前期基建 r2（引擎 rhi 上下文宿主层）/ r3（ui 画布承接通路）/ r4（runtime 接线与文档收尾）方案均已批准、尚未实施。
 
 ### GPU 负载与显存优化任务序列 T1–T6 闭环 + ONNX 保存格式审查（2026-10-16）
 - **T1 基线**：`test_vram_pool_baseline`（`TrainConfig::on_epoch_end` 钩子 + `buffer_pool()` 访问器）双后端 31 点采样；档案 `docs/compose/plans/2026-10-15-gpu-load-vram-baseline.md`
@@ -461,6 +468,12 @@ cmake --preset x64-debug-manifest
 |------|------|--------|------|
 | [rhi](include/rhi/README.md) | 渲染硬件接口抽象层：OpenGL 4.6 / DirectX 12、**后端显式注册**（唯一入口 `force_register_all()` + `backend_registry::instance()` 首用防御兜底 + `MYLIB_RHI_HAS_*` 全局存在性宏，见「当前要点 · RHI 后端注册机制显式化」）、PBR 材质、场景图、后处理、WebUI（HTTP/WebSocket服务器、WebGL 2.0命令翻译、资源管理）、调试工具、资产加载、字形图集（glyph_atlas）、SDF 圆角矩形/文本渲染、字体 fallback 链 | STATIC | — |
 
+### 游戏引擎模块
+
+| 模块 | 说明 | 库类型 | 文档 |
+|------|------|--------|------|
+| [engine](include/engine/) | 游戏引擎基建（大前期，r1 已落地）：世界坐标层 `engine::core`（`core/coordinate.h`——全引擎权威约定：右手系、+Y 上、+Z 朝屏幕外（相机默认 -Z）、单位米、右手定则、欧拉角 YXZ 内禀顺序；手写 `clip_space{opengl,directx12}` perspective/ortho（GL 深度 -1→1 / DX12 0→1，无全局 GLM 宏）、`look_at`、`euler_yxz_to_matrix`、`unproject`/`unproject_screen`/`screen_to_ray`）；后续 r2=引擎 rhi 上下文宿主层、r3=ui 画布承接通路、r4=runtime 接线与文档收尾（方案已批准、尚未实施）；测试 `tests/engine/test_coordinate.cpp` 12 用例 | HEADER_ONLY | — |
+
 ### 用户界面模块
 
 | 模块 | 说明 | 库类型 | 文档 |
@@ -597,6 +610,7 @@ My_lib/
 │   ├── config/                     # JSON 配置管理
 │   ├── CV/                         # 计算机视觉模块（algo/capture/camera/concepts/gpu/hash/interpolation/io/scaling）
 │   ├── debug/                      # 调试工具集与测试框架（debug::test 单元测试框架）
+│   ├── engine/                     # 游戏引擎基建（core/coordinate 世界坐标层，header-only）
 │   ├── file/                       # 跨平台文件/路径操作
 │   ├── id/                         # 唯一标识符生成
 │   ├── message/                    # 日志/通知/进度条/Node 子系统（api/core/fmt/node）
@@ -620,6 +634,7 @@ My_lib/
 ├── src/                            # 源文件实现（与 include 模块对应，另含 ai_network/ai_network_gpu/ui_core/ui_rhi/ui_sdl2/rhi_dx12/rhi_opengl）
 ├── tests/                          # 单元/集成测试（debug::test 框架，按模块分目录）
 │   ├── ai/                         # AI 网络/GPU/卷积/YOLOv8/训练/DAG 测试
+│   ├── engine/                     # 游戏引擎测试（coordinate 世界坐标层）
 │   ├── message/                    # 消息系统测试
 │   ├── runtime/                    # 运行时/线程池/内存池测试
 │   ├── network/                    # 网络库测试
