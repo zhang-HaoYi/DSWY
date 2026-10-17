@@ -2,6 +2,7 @@
 
 #include "../resources.h"
 #include "../types.h"
+#include "../fp16_env.h"  // P6-B R1：_fp16_native 标记 + DXC 动态加载编译助手
 #include "dx12_utils.h"
 #include "dx12_shader_reflection.h"
 #include "../../message/print.hpp"
@@ -12,6 +13,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <cstring>
 
 #pragma comment(lib, "d3dcompiler.lib")
 
@@ -23,8 +25,18 @@ namespace directx12 {
         dx12_shader(const std::string& shader_code, [[maybe_unused]] const std::string& entry_point)
             : m_vertex_shader(nullptr), m_pixel_shader(nullptr), m_geometry_shader(nullptr),
               m_compute_shader(nullptr), m_is_valid(false) {
-            
+
             print(MES::_log, "<DX12_Shader> 开始编译着色器...");
+
+            // 【P6-B R1】name 标记经 set_shader 写入的 thread_local 提示送达
+            // （create_shader 公有虚接口不含 name，不动接口的前提下最小传递）；
+            // 含 `_fp16_native` ⇒ compute 阶段走 DXC（cs_6_2 -enable-16bit-types），
+            // 其余一切照旧 D3DCompile/fxc（分支隔离 C1）。提示读后即清（本实例一次性消费）。
+            m_native_fp16 = rhi::name_is_fp16_native(rhi::pending_shader_name_hint());
+            rhi::pending_shader_name_hint().clear();
+            if (m_native_fp16) {
+                print(MES::_log, "<DX12_Shader> 检测到 _fp16_native 标记，compute 阶段将走 DXC cs_6_2");
+            }
 
             std::vector<std::pair<shader_stage, std::string>> shader_sources = parse_shader_code(shader_code);
 
@@ -599,6 +611,19 @@ namespace directx12 {
         }
 
         void compile_shader(shader_stage stage, const std::string& source) {
+            // 【P6-B R1】_fp16_native 标记分支：仅 compute 阶段走 DXC（cs_6_2 +
+            // -enable-16bit-types，原生 float16_t 计算）。DXC 缺席/编译失败 ⇒
+            // 明确抛错，**不静默回 fxc 半吊子**（是否尝试 native 由 AI 层
+            // dx12_native_fp16_available 预检决定，RHI 只忠实执行）。
+            // 非 native（含全部既有 name）照旧 D3DCompile/fxc cs_5_1——零变化。
+            if (m_native_fp16) {
+                if (stage != shader_stage::compute) {
+                    throw rhi_error("_fp16_native 标记着色器仅支持 compute 阶段");
+                }
+                compile_shader_dxc_native(source);
+                return;
+            }
+
             const char* target = nullptr;
             const char* entry = "main";
 
@@ -673,11 +698,43 @@ namespace directx12 {
             }
         }
 
+        // 【P6-B R1】DXC 原生 half 编译（cs_6_2 -enable-16bit-types）。
+        // dxcompiler 经 rhi::dxc 动态加载（无链接期硬依赖）；失败抛明确 rhi_error。
+        // 产物 IDxcBlob 拷入 D3DCreateBlob 的 ID3DBlob（成员类型不变，下游
+        // get_compute_bytecode / CreateComputePipelineState 消费面零变化）。
+        void compile_shader_dxc_native(const std::string& source) {
+#ifndef MYLIB_RHI_FP16_HAS_DXC
+            (void)source;
+            throw rhi_error("着色器 DXC 编译失败（native fp16）: 本构建无 dxcapi.h（MinGW/无 SDK），DXC 不可用");
+#else
+            print(MES::_log, "<DX12_Shader> HLSL 源码（DXC native fp16）:\n" + source);
+
+            std::vector<uint8_t> bytecode;
+            std::string error;
+            if (!rhi::dxc::compile(source, {L"-enable-16bit-types"}, bytecode, error)) {
+                throw rhi_error("着色器 DXC 编译失败（native fp16, cs_6_2）: " + error);
+            }
+
+            ComPtr<ID3DBlob> blob;
+            HRESULT hr = D3DCreateBlob(bytecode.size(), &blob);
+            if (FAILED(hr) || !blob) {
+                throw rhi_error("DXC native fp16 字节码封装失败（D3DCreateBlob hr=0x" +
+                                std::to_string(static_cast<unsigned long>(hr)) + "）");
+            }
+            std::memcpy(blob->GetBufferPointer(), bytecode.data(), bytecode.size());
+            blob.CopyTo(&m_compute_shader);
+            print(MES::_log, "<DX12_Shader> 计算着色器 DXC 编译成功（cs_6_2 native fp16, " +
+                      std::to_string(bytecode.size()) + " 字节）");
+#endif
+        }
+
         ComPtr<ID3DBlob> m_vertex_shader;
         ComPtr<ID3DBlob> m_pixel_shader;
         ComPtr<ID3DBlob> m_geometry_shader;
         ComPtr<ID3DBlob> m_compute_shader;
         bool m_is_valid;
+        // 【P6-B R1】name 含 `_fp16_native` ⇒ compute 走 DXC；由构造时 name 提示置位
+        bool m_native_fp16 = false;
     };
 
 }

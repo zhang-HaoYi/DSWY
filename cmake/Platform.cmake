@@ -191,6 +191,50 @@ function(mylib_link_directx target)
             dxguid    # DirectX GUIDs
             d3dcompiler  # D3D编译器
         )
+        # 【P6-B R1】DXC（原生 fp16 SM6.2 cs_6_2 编译，include/rhi/fp16_env.h 动态加载
+        # dxcompiler.dll；此处链接 import lib 仅为可选静态解析 DxcCreateInstance 的
+        # 工具链可达性声明——运行时不依赖：fp16_env.h 经 LoadLibrary 搜索
+        # exe 目录 → System32 → Windows Kits bin，缺席即 unavailable 不破构建）。
+        find_library(MYLIB_DXCOMPILER_LIB NAMES dxcompiler)
+        if(NOT MYLIB_DXCOMPILER_LIB)
+            # SDK lib 目录不在工具链搜索路径时：GLOB Windows Kits lib/*/um/x64 选最新
+            file(GLOB _MYLIB_DXC_LIB_CANDIDATES
+                "C:/Program Files (x86)/Windows Kits/10/Lib/*/um/x64/dxcompiler.lib"
+                "C:/Program Files/Windows Kits/10/Lib/*/um/x64/dxcompiler.lib")
+            if(_MYLIB_DXC_LIB_CANDIDATES)
+                list(SORT _MYLIB_DXC_LIB_CANDIDATES)
+                list(REVERSE _MYLIB_DXC_LIB_CANDIDATES)  # 目录名 10.0.x.x 字典序≈版本序，倒序取最新
+                list(GET _MYLIB_DXC_LIB_CANDIDATES 0 MYLIB_DXCOMPILER_LIB)
+            endif()
+            unset(_MYLIB_DXC_LIB_CANDIDATES)
+        endif()
+        if(MYLIB_DXCOMPILER_LIB)
+            target_link_libraries(${target} PRIVATE ${MYLIB_DXCOMPILER_LIB})
+            # POST_BUILD：把 dxcompiler.dll（+校验依赖 dxil.dll）复制到目标输出目录，
+            # 保证运行时 LoadLibrary 首查 exe 目录即可命中（找不到时 fp16_env.h
+            # 仍会兜底搜 System32 / Windows Kits bin——运行时可加载性双保险）
+            get_filename_component(_MYLIB_DXC_LIB_DIR "${MYLIB_DXCOMPILER_LIB}" DIRECTORY)
+            # import lib 在 Lib/<ver>/um/x64，DLL 在 bin/<ver>/x64——由 lib 路径反推 bin
+            string(REPLACE "/Lib/" "/bin/" _MYLIB_DXC_BIN_DIR "${_MYLIB_DXC_LIB_DIR}")
+            if(EXISTS "${_MYLIB_DXC_BIN_DIR}/dxcompiler.dll")
+                add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${_MYLIB_DXC_BIN_DIR}/dxcompiler.dll"
+                        "$<TARGET_FILE_DIR:${target}>/dxcompiler.dll"
+                    COMMENT "复制 dxcompiler.dll 到 $<TARGET_FILE_DIR:${target}>")
+                if(EXISTS "${_MYLIB_DXC_BIN_DIR}/dxil.dll")
+                    add_custom_command(TARGET ${target} POST_BUILD
+                        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                            "${_MYLIB_DXC_BIN_DIR}/dxil.dll"
+                            "$<TARGET_FILE_DIR:${target}>/dxil.dll"
+                        COMMENT "复制 dxil.dll 到 $<TARGET_FILE_DIR:${target}>")
+                endif()
+            endif()
+            unset(_MYLIB_DXC_LIB_DIR)
+            unset(_MYLIB_DXC_BIN_DIR)
+        else()
+            message(STATUS "mylib_link_directx(${target}): 未找到 dxcompiler.lib——DXC 原生 fp16 走运行时动态加载（缺席则 unavailable）")
+        endif()
     endif()
 endfunction()
 

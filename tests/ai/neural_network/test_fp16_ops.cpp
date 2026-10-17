@@ -301,6 +301,117 @@ DEBUG_TEST_F(fp16_ops_fixture, pick_shader_independent_names_cpu) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// P6-B R1（纯 CPU）：pick_shader native 轴 + RHI_FP16_LEGACY_FP32 回退开关
+// ═══════════════════════════════════════════════════════════════════════════
+DEBUG_TEST_F(fp16_ops_fixture, pick_shader_native_axis_cpu) {
+    // 合成源（指针同一批次 ⇒ 可用 source 指针相等做位级同一性断言）
+    const char* g32 = "G32"; const char* g16 = "G16"; const char* gn = "GN";
+    const char* h32 = "H32"; const char* h16 = "H16"; const char* hn = "HN";
+    const std::string base = "unit_op";
+
+    // 可变全局保存-恢复（失败路径也须还原 ⇒ RAII）
+    struct global_guard {
+        bool legacy;
+        bool gl_avail;
+        int dx12_ov;
+        global_guard()
+            : legacy(rhi::fp16_legacy_fp32),
+              gl_avail(rhi::g_gl_native_fp16_avail.load(std::memory_order_relaxed)),
+              dx12_ov(rhi::g_dx12_native_fp16_avail_override.load(std::memory_order_relaxed)) {}
+        ~global_guard() {
+            rhi::fp16_legacy_fp32 = legacy;
+            rhi::g_gl_native_fp16_avail.store(gl_avail, std::memory_order_relaxed);
+            rhi::g_dx12_native_fp16_avail_override.store(dx12_ov, std::memory_order_relaxed);
+        }
+    } guard;
+
+    // ① OFF 轨（fp16=false）：native 源在场 + 后端可用 + 非 LEGACY ⇒ 仍恒 base（零波及）
+    rhi::fp16_legacy_fp32 = false;
+    rhi::g_gl_native_fp16_avail.store(true, std::memory_order_relaxed);
+    rhi::g_dx12_native_fp16_avail_override.store(1, std::memory_order_relaxed);
+    {
+        const auto p = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/false,
+                                            /*fp16=*/false, gn, hn);
+        DEBUG_EXPECT_TRUE(p.name == base);
+        DEBUG_EXPECT_TRUE(p.source == g32);
+        const auto pd = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/true,
+                                             /*fp16=*/false, gn, hn);
+        DEBUG_EXPECT_TRUE(pd.name == base);
+        DEBUG_EXPECT_TRUE(pd.source == h32);
+    }
+
+    // ② ON 轨 native=nullptr ⇒ 恒回 _fp16（调用点未接 native 时与改前逐位一致）
+    {
+        const auto p = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/false,
+                                            /*fp16=*/true);
+        DEBUG_EXPECT_TRUE(p.name == base + "_fp16");
+        DEBUG_EXPECT_TRUE(p.source == g16);
+        const auto pd = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/true,
+                                             /*fp16=*/true);
+        DEBUG_EXPECT_TRUE(pd.name == base + "_fp16");
+        DEBUG_EXPECT_TRUE(pd.source == h16);
+    }
+
+    // ③ ON 轨 native 非空 + 后端可用 + 非 LEGACY ⇒ 选 native，name 独立（R6）
+    {
+        const auto p = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/false,
+                                            /*fp16=*/true, gn, hn);
+        DEBUG_EXPECT_TRUE(p.name == base + "_fp16_native");
+        DEBUG_EXPECT_TRUE(p.name != base + "_fp16");
+        DEBUG_EXPECT_TRUE(p.source == gn);
+        const auto pd = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/true,
+                                             /*fp16=*/true, gn, hn);
+        DEBUG_EXPECT_TRUE(pd.name == base + "_fp16_native");
+        DEBUG_EXPECT_TRUE(pd.source == hn);
+    }
+
+    // ④ ON 轨 native 非空但后端不可用 ⇒ 回退 _fp16（DX12 轴用 override=0；GL 轴清缓存位）
+    rhi::g_dx12_native_fp16_avail_override.store(0, std::memory_order_relaxed);
+    rhi::g_gl_native_fp16_avail.store(false, std::memory_order_relaxed);
+    {
+        const auto p = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/false,
+                                            /*fp16=*/true, gn, hn);
+        DEBUG_EXPECT_TRUE(p.name == base + "_fp16");
+        DEBUG_EXPECT_TRUE(p.source == g16);
+        const auto pd = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/true,
+                                             /*fp16=*/true, gn, hn);
+        DEBUG_EXPECT_TRUE(pd.name == base + "_fp16");
+        DEBUG_EXPECT_TRUE(pd.source == h16);
+    }
+
+    // ⑤ RHI_FP16_LEGACY_FP32=1（进程内赋值，模式同 gl_env_on 运行时开关）：
+    //    即使 native 非空 + 后端可用 ⇒ 强制回 _fp16（路线 B 分钟级回退）
+    rhi::fp16_legacy_fp32 = true;
+    rhi::g_gl_native_fp16_avail.store(true, std::memory_order_relaxed);
+    rhi::g_dx12_native_fp16_avail_override.store(1, std::memory_order_relaxed);
+    {
+        const auto p = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/false,
+                                            /*fp16=*/true, gn, hn);
+        DEBUG_EXPECT_TRUE(p.name == base + "_fp16");
+        DEBUG_EXPECT_TRUE(p.source == g16);
+        const auto pd = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/true,
+                                             /*fp16=*/true, gn, hn);
+        DEBUG_EXPECT_TRUE(pd.name == base + "_fp16");
+        DEBUG_EXPECT_TRUE(pd.source == h16);
+    }
+    rhi::fp16_legacy_fp32 = false;  // 显式复位（guard 亦会复位，此处让 ⑥ 与 ⑤ 解耦）
+
+    // ⑥ dtype 便捷重载同语义（fp16 dtype + native 非空 + 可用 ⇒ native）
+    {
+        const auto p = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/false,
+                                            gpu::GpuDType::fp16, gn, hn);
+        DEBUG_EXPECT_TRUE(p.name == base + "_fp16_native");
+        DEBUG_EXPECT_TRUE(p.source == gn);
+        const auto p32 = shaders::pick_shader(g32, g16, h32, h16, base, /*dx12=*/false,
+                                              gpu::GpuDType::fp32, gn, hn);
+        DEBUG_EXPECT_TRUE(p32.name == base);
+        DEBUG_EXPECT_TRUE(p32.source == g32);
+    }
+
+    std::cout << "[pick] native 轴/LEGACY 开关 6 象限断言完成（纯 CPU）" << std::endl;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // GPU 夹具（GL 全量 / DX12 子集共用检测；无 GPU 打印跳过保持绿）
 // ═══════════════════════════════════════════════════════════════════════════
 class gpu_fp16_gl_fixture : public debug::test::test_fixture {

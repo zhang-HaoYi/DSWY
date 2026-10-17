@@ -1,4 +1,4 @@
-﻿# test_tool_ps1 - PowerShell 格式测试工具
+﻿﻿# test_tool_ps1 - PowerShell 格式测试工具
 # 协议：--requirements / --help / 参数文件路径（UTF-8）
 # PowerShell -File 传参：普通路径绑定到 $Arg1，"--xxx" 形式无法绑定而落入 $args，两处合并取值
 param([string]$Arg1)

@@ -1710,7 +1710,8 @@ add_test(NAME test_fp16_lowconf_realdataset COMMAND test_fp16_lowconf_realdatase
 # 首轮 ×2 校准纪律）+ 附加 NaN/PR 低阈值不塌；档B apple smoke（argv[1]=apple，
 # 不进默认 CTest）含探针层(b) min_pos_iou 过滤带 OFF/ON 同数据对照（测试内注册
 # fp16_e2e_capture 分配器 + MONITOR 回调捕获）。
-# add_test 只登记档A（无参；档B 2×apple 741 图 smoke 会超时）。
+# add_test 只登记档A（无参；档B smoke 为 apple 64 图子采样 / batch4 / epochs2，
+# 非全量 741——r3 实测 ~33s 双臂可跑，但仍不进默认 CTest 以免拖慢门禁）。
 # ------------------------------------------------------------------------------
 mylib_add_executable(
     NAME test_yolov8_fp16_e2e

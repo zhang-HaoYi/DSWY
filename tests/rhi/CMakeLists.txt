@@ -58,6 +58,11 @@ if(OpenGL_FOUND AND glfw3_FOUND)
     # mylib_rhi_opengl 的 PRIVATE 定义，不传递给消费者 ⇒ 本目标须自行定义。
     mylib_add_simple_test(test_gl_bind_state rhi_opengl debug_test)
     target_compile_definitions(test_gl_bind_state PRIVATE USE_GLFW)
+
+    # P6-B R1：GL 原生 half 扩展矩阵 + DX12 DXC 可用性探针（无参秒级；GL 65542
+    # 按 G-2 口径真空跑 SKIP 绿——同 test_gl_bind_state 的 GLFW 隐藏窗口夹具）
+    mylib_add_simple_test(test_rhi_fp16_ext_probe rhi_opengl debug_test)
+    target_compile_definitions(test_rhi_fp16_ext_probe PRIVATE USE_GLFW)
 else()
     mylib_add_simple_test(test_rhi_opengl message)
 endif()
@@ -131,7 +136,7 @@ set(_RHI_ALL_TESTS
     test_command_queue test_command_bridge test_rhi_web
     test_rhi_dx12 test_rhi_register_fallback test_rhi_opengl test_gl_bind_state
     test_dx12_buffer_pool test_command_queue_triple test_copy_isolate
-    test_rhi_deferred_submit)
+    test_rhi_deferred_submit test_rhi_fp16_ext_probe)
 foreach(_t ${_RHI_ALL_TESTS})
     if(TARGET ${_t})
         if(TARGET mylib_rhi_opengl)

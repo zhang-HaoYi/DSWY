@@ -2121,6 +2121,14 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             cfg.on_epoch_end(epoch + 1);
         }
 
+        // T4-1：本轮全程墙钟入 timing.epoch_times——本处为唯一 push 点（轮体无
+        // continue/break，仅存整函数 early-return；中途 return 不经此点，与
+        // total_seconds 只在 run 末尾写入的旧行为一致）。起点取轮头 epoch_start，
+        // 覆盖含 checkpoint/val/best 导出/on_epoch_end 钩子在内的全部轮内事件
+        result.timing.epoch_times.push_back(
+            std::chrono::duration<float>(
+                std::chrono::steady_clock::now() - epoch_start).count());
+
     }
 
     // ── T4-R0 归因收口（纯观测零语义）：CPU 反向 backward_multi 按算子分桶一览 ──
@@ -2305,6 +2313,11 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
         float total_epoch_time = 0;
         for (float t : result.timing.epoch_times) total_epoch_time += t;
         result.timing.avg_epoch_seconds = total_epoch_time / result.timing.epoch_times.size();
+        // 每批均摊 = total_seconds / (完成轮数 × 每轮批数)；口径：含 epoch 事件/
+        // 验证等全部墙钟的每批均摊（epoch_times 空集时整块跳过，保持 0 旧行为）
+        result.timing.avg_batch_seconds = result.timing.total_seconds /
+            (static_cast<float>(result.timing.epoch_times.size()) *
+             static_cast<float>(batch_count));
     }
 
     return mylib::result<TrainResult>::success(std::move(result));

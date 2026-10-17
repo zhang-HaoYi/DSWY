@@ -1,15 +1,21 @@
-// fp16_select.h - fp16/fp32 着色器变体三轴选择（backend × 存储精度）
+// fp16_select.h - fp16/fp32 着色器变体多轴选择（backend × 存储精度 × native 计算）
 //
-// 职责（方案 §3.3 #8 / R6）：
-// - 每个 fp16 变体的 cfg.name 必须独立（后缀 `_fp16`）—— set_shader 缓存键
-//   name 优先（rhi/compute_shader.h:256-258），fp32/fp16 共名会错命中缓存。
-// - 选择逻辑收口为纯函数 pick_shader：调用点只传四份源 + 基名 + 两个布尔轴，
-//   与「fp32 源 / fp16 源 × GLSL / HLSL」四象限机械对应，杜绝手写三元嵌套漏项。
-// - 纯字符串选择、零 GPU 依赖 ⇒ 可被 CPU 单测直接断言（P2-E 层②「独立 name
-//   断言」落点：name 含 `_fp16`、双变体 name/source 必不相同）。
+// 职责（方案 §3.3 #8 / R6 / §8.2 路线 B）：
+// - 每个变体的 cfg.name 必须独立（后缀 `_fp16` / `_fp16_native`）—— set_shader 缓存键
+//   name 优先（rhi/compute_shader.h V7 键规则），共名会错命中缓存。
+// - 选择逻辑收口为纯函数 pick_shader：调用点只传源 + 基名 + 布尔轴，
+//   与「fp32 / fp16 路线 A / native 路线 B × GLSL / HLSL」各象限机械对应。
+// - 纯字符串选择 + 可用性查询、零 GPU 上下文依赖 ⇒ 可被 CPU 单测直接断言。
+//
+// 轴语义（P6 阶段 B R1）：
+//   fp16=false ⇒ name ≡ base_name、source ≡ GLSL/HLSL 原版（与改前调用点逐字一致）
+//   fp16=true 且 native 源非空 且 非 RHI_FP16_LEGACY_FP32 且后端 native 可用
+//             ⇒ name ≡ base_name + "_fp16_native"、source ≡ native 变体（路线 B）
+//   其余 fp16=true ⇒ name ≡ base_name + "_fp16"、source ≡ 路线 A 变体（回退）
+//   native 形参缺省 nullptr ⇒ 调用点未接 native 时行为与 R1 改前逐位一致。
 //
 // 分支隔离（C1 铁律）：autocast=0 时调用点的 fp16 轴恒 false ⇒ name/source 与
-// 改前逐字相同，缺省路径零变化。
+// 改前逐字相同，缺省路径零变化（native 轴/可用性查询在 fp16=false 时不触达）。
 
 #pragma once
 
@@ -27,6 +33,7 @@
 #include "AI/neural_network/gpu/shaders/upsample_shader.h"
 #include "AI/neural_network/gpu/shaders/detect_assemble_shader.h"
 #include "AI/neural_network/gpu/shaders/dense_shader.h"
+#include "rhi/fp16_env.h"  // RHI_FP16_LEGACY_FP32 / native 可用性预检
 
 namespace AI::neural_network::gpu::shaders {
 
@@ -36,27 +43,48 @@ struct ShaderPick {
     std::string name;
 };
 
-// 三轴选择核心：
-//   fp16=false ⇒ name ≡ base_name、source ≡ GLSL/HLSL 原版（与改前调用点逐字一致）
-//   fp16=true  ⇒ name ≡ base_name + "_fp16"、source ≡ 对应 fp16 变体
+// 多轴选择核心：
+//   native 源缺省 nullptr ⇒ 恒走既有二轴逻辑（行为与 R1 改前逐位一致）
 inline ShaderPick pick_shader(const char* glsl, const char* fp16_glsl,
                               const char* hlsl, const char* fp16_hlsl,
                               const std::string& base_name,
-                              bool dx12, bool fp16) {
+                              bool dx12, bool fp16,
+                              const char* native_glsl = nullptr,
+                              const char* native_hlsl = nullptr) {
     ShaderPick p;
-    p.source = fp16 ? (dx12 ? fp16_hlsl : fp16_glsl)
-                    : (dx12 ? hlsl : glsl);
-    p.name = fp16 ? (base_name + "_fp16") : base_name;
+    if (!fp16) {
+        // OFF 轨（autocast=0 / dtype=fp32）：与改前逐字一致，不触达 native/可用性
+        p.source = dx12 ? hlsl : glsl;
+        p.name = base_name;
+        return p;
+    }
+    // ON 轨：路线 B 门 = native 源非空 ∧ 非 LEGACY 回退 ∧ 后端 native 可用
+    //（DX12=DXC cs_6_2 预检；GL=原生 half 扩展缓存位，R2 接探测）
+    const char* native_src = dx12 ? native_hlsl : native_glsl;
+    if (native_src && native_src[0] != '\0' && !rhi::fp16_legacy_fp32) {
+        const bool backend_native_ok =
+            dx12 ? rhi::dx12_native_fp16_available() : rhi::gl_native_fp16_available();
+        if (backend_native_ok) {
+            p.source = native_src;
+            p.name = base_name + "_fp16_native";
+            return p;
+        }
+    }
+    // 路线 A 回退（缺省路径）：fp32 计算 + fp16 存储变体
+    p.source = dx12 ? fp16_hlsl : fp16_glsl;
+    p.name = base_name + "_fp16";
     return p;
 }
 
-// dtype 轴便捷封装：张量存储为 fp16 时选 fp16 变体
+// dtype 轴便捷封装：张量存储为 fp16 时选 fp16 变体（native 源缺省不接 ⇒ 行为不变）
 inline ShaderPick pick_shader(const char* glsl, const char* fp16_glsl,
                               const char* hlsl, const char* fp16_hlsl,
                               const std::string& base_name,
-                              bool dx12, gpu::GpuDType dtype) {
+                              bool dx12, gpu::GpuDType dtype,
+                              const char* native_glsl = nullptr,
+                              const char* native_hlsl = nullptr) {
     return pick_shader(glsl, fp16_glsl, hlsl, fp16_hlsl, base_name, dx12,
-                       dtype == gpu::GpuDType::fp16);
+                       dtype == gpu::GpuDType::fp16, native_glsl, native_hlsl);
 }
 
 } // namespace AI::neural_network::gpu::shaders

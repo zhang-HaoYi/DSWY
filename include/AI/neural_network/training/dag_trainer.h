@@ -199,10 +199,10 @@ struct TrainResult {
         float best_threshold = 0.0f;
     } f1_curve;
     struct TimingStats {
-        float total_seconds = 0.0f;
-        float avg_epoch_seconds = 0.0f;
-        float avg_batch_seconds = 0.0f;
-        std::vector<float> epoch_times;
+        float total_seconds = 0.0f;        ///< run 全程墙钟（train_start→导出收尾）
+        float avg_epoch_seconds = 0.0f;    ///< epoch_times 均值（轮头→轮末含验证/导出/钩子）
+        float avg_batch_seconds = 0.0f;    ///< 每批均摊 = total_seconds / (完成轮数×每轮批数)；含 epoch 事件/验证等全部墙钟的每批均摊
+        std::vector<float> epoch_times;    ///< 每完成一轮的全程墙钟秒（轮头 epoch_start→轮末）
     } timing;
     std::vector<std::string> exported_files;
 };

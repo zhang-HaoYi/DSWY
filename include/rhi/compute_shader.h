@@ -14,6 +14,7 @@
 #include "resources.h"
 #include "descriptor_set.h"
 #include "command_queue.h"
+#include "fp16_env.h"  // P6-B R1：name 提示（_fp16_native 标记传给 dx12_shader）
 #include "../message/print.hpp"
 #include <string>
 #include <memory>
@@ -376,6 +377,10 @@ namespace rhi {
             print(MES::_log, "<ComputeDispatcher> 编译计算着色器: " + cache_key);
 
             // 创建着色器（unique_ptr -> shared_ptr）
+            // 【P6-B R1】name 经 thread_local 提示传给后端（create_shader 公有虚接口
+            // 不含 name）：dx12_shader 据 `_fp16_native` 标记选 DXC 分支；GL 后端忽略。
+            // guard 保证异常路径也清空提示（不留跨着色器污染）。
+            rhi::shader_name_hint_guard _name_hint(config.name);
             auto shader_unique = device_->create_shader(config.shader_source, config.entry_point);
             if (!shader_unique) {
                 print(MES::_err, "<ComputeDispatcher> 创建计算着色器失败");
