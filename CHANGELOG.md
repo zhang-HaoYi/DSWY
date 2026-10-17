@@ -5,6 +5,37 @@
 **最新版本**: 1.14.34
 **更新日期**: 2026-10-17
 
+## [Unreleased] - 2026-10-17（T7 DX12 池 LRU）
+
+> 本段汇总 GPU 负载与显存优化序列 **T7：DX12 缓冲池 2 幂分桶 + LRU 驻留上限 + OOM 跨桶救援**（用户授权高优先级立修：n 系列模型训练显存贴边崩溃）。实现→质量门 FAIL（P0 OOM 同桶 no-op、P1 跨调度器悬垂）→修复轮→复审 PASS。未与 ONNX A+D / 算子并行改动混提。
+
+### ✨ Added
+
+- **feat(rhi/dx12) · T7 DX12 缓冲池驻留上限 + LRU + OOM 救援**（`include/rhi/directx12/dx12_staging_buffer.h`）：
+  - **2 幂分桶**：`bucket_key` 最小 1KB，同 GL 口径；替换旧「精确尺寸 4 字节对齐」——高形状多样性下同桶复用，治唯一尺寸堆积
+  - **LRU 驻留预算**：默认 `k_bucket_vram_budget=64MB/桶`（`set_bucket_vram_budget` 可调）、`max_resident = max(2, budget/key)`；`m_use_seq`/`m_last_use` 在复用/新建/归还三处 `touch`；`retire_until` 超 cap 物理 delete 最久未用 free（device 缓冲无 `release_storage` 语义，析构释放 ID3D12Resource）；pending 永不驱逐
+  - **空闲对象总数上限** `k_max_total_free=2048`，超限走 `evict_global_lru` 跨桶补驱逐
+  - **OOM 跨桶救援**：新建失败 → `emergency_evict_bucket` 按全局 LRU 清**全部桶** free 至释放≥请求桶大小 → 重试一次 → 仍失败返回空 buffer（不抛穿公共 API）；`delete_free_at` 为池内唯一物理 delete 收敛点
+  - **拷贝夹取 P0**：`copy_from_upload`/`copy_to_readback` 拷贝范围 `min(m_size, 外部暂存 Width)`——2 幂放大 DEFAULT 后，512 对齐暂存按逻辑 size 分配时旧 `CopyBufferRegion(num=m_size)` 源越界 → DEVICE_REMOVED
+  - **stats** 追加 `evicted=N`
+- **feat(rhi) · 池纪元 generation 入描述符缓存**（`buffer_pool.h` 非虚 `generation()` + `compute_shader.h` 第 4 回调）：物理 delete 推进纪元；指纹混入 + `key_matches` 比对；共池双调度器任一端驱逐后另一端 miss 重建（防同址假命中绑悬垂 VA）；6 处 `set_pool_linkage` 接线（forward/backward/NN compute_context/gpu_backend GL+DX12/test）；GL 池恒 0 零行为变化
+- **test · `test_dx12_buffer_pool` 7 用例**：既有 4 + `power_of_two_bucket_sharing` / `lru_evict_over_budget` / `oom_rescue_evicts_free`（真跨桶）
+
+### 📊 验证
+
+- `test_dx12_buffer_pool` **7/7**（RTX 5060 真机）
+- `test_gpu_c2f` **28/28**（GL+DX12，含 1536B 非 2 幂逻辑尺寸=夹取 e2e 探针）
+- `test_gl_command_batch --dx12` **7/8**（唯一失败=`batch_release_reacquire` 预存，非 T7）
+- FORCE/SKIP 描述符缓存反证链在纪元键下仍成立
+- DX12 30 轮 benchmark 末轮 loss **5.3660 = T6 锚 5.366019** 逐位（数值零回归）
+- 质量门：首轮 FAIL（P0 OOM 同桶 no-op、P1 悬垂窗口）→修复轮→复审 **PASS**
+
+### 📌 挂账 / 注意
+
+- `emergency_evict_bucket` 函数名仍带 `_bucket`，语义已是跨桶全局 LRU（命名陈旧，可选改名）
+- 新增 `set_pool_linkage` 调用方**必须传第 4 回调** `pool->generation()`，漏接=该端恒 0（失去跨池防线但不崩溃）
+- 后续任何给池加尺寸放大/销毁路径的改动须复查 `copy_from_upload`/`copy_to_readback` 夹取与 `delete_free_at` 收敛点
+
 ## [Unreleased] - 2026-10-17（fp16 收口）
 
 > 本段汇总 fp16/fp32 混合精度 **P5 性能验收 + P6 阶段 B（路线 B 原生 half 计算）R1–R3**。上游：方案书 `docs/compose/plans/2026-10-11-fp16-fp32-mixed-precision.md`；P0–P4 见 2026-10-12~15 段与交接文档。每轮「实现者→质量门」子代理流程，最终全 PASS。

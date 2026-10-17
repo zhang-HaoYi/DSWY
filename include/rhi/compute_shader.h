@@ -167,6 +167,7 @@ namespace rhi {
             on_pool_advance_ = nullptr;
             on_pool_retire_all_ = nullptr;
             on_pool_retire_batch_ = nullptr;
+            on_pool_generation_ = nullptr;
             device_.reset();
             initialized_ = false;
         }
@@ -314,12 +315,19 @@ namespace rhi {
         //   retire_all : 单算子同步后退役全部（当前序号全量确认）
         //   retire_batch: 批尾同步后退役本批（序号-1 及以前）；**返回本次实际退役数**
         //                （0 = 无退役 ⇒ 池未放行复用、句柄未因本次 retire 失效 ⇒ P2-1 可保留描述符缓存）
+        //   generation_query（可选，T7 P1-1）: 查询缓冲池纪元（rhi::buffer_pool::generation()），
+        //                池每次物理驱逐（delete 空闲缓冲）递增；描述符缓存完整键与指纹
+        //                混入该值 ⇒ 兄弟调度器共池时，任一端物理驱逐后另一端缓存条目
+        //                一律 miss 重建，消除「缓存持悬垂资源地址、同址同桶复用假命中」
+        //                窗口。未接线视作恒 0（旧行为：无按纪元失效）。
         void set_pool_linkage(std::function<void()> advance,
                               std::function<void()> retire_all,
-                              std::function<size_t()> retire_batch) {
+                              std::function<size_t()> retire_batch,
+                              std::function<uint64_t()> generation_query = {}) {
             on_pool_advance_ = std::move(advance);
             on_pool_retire_all_ = std::move(retire_all);
             on_pool_retire_batch_ = std::move(retire_batch);
+            on_pool_generation_ = std::move(generation_query);
             // 每批提交推进提交序号（command_queue → buffer_pool 联动）
             batch_queue_.set_batch_submit_callback(on_pool_advance_);
         }
@@ -838,19 +846,25 @@ namespace rhi {
         };
 
         // ==================== 描述符集缓存（Task 9 / V5 指纹化） ====================
-        // 按 (shader 键 + 资源指纹) 复用已创建的 descriptor_set：相同组合的后续 dispatch
-        // 直接复用 set（跳过逐 buffer write 与分配）。
+        // 按 (shader 键 + 资源指纹 + 池纪元) 复用已创建的 descriptor_set：相同组合的
+        // 后续 dispatch 直接复用 set（跳过逐 buffer write 与分配）。
         // 生命周期安全：缓存 set 内保存的是资源指针，仅在 dispatch 时被解引用——此时调用方
         // 必然持有对应 buffer/texture 的活引用（shared_ptr/unique_ptr 存活于调用栈），
-        // 池化缓冲被回收复用（代次变化）后，GL 按对象句柄绑定，内容更新无需重建 set；
-        // 因此无需按代次显式失效。缓存容量有上限，超限整体清空，避免无界增长。
+        // 池化缓冲被回收复用（代次变化）后，GL 按对象句柄绑定，内容更新无需重建 set
+        // （GL 池不推进纪元，generation 恒 0，行为与改前一致）；
+        // 【T7 P1-1】DX12 池物理驱逐（LRU/总数超限/OOM 救援 delete）会推进池纪元：
+        // 兄弟调度器（AI 兼容层 forward/backward 双调度器共池）的缓存条目可能持悬垂
+        // 资源地址，同址同桶复用时假命中 ⇒ 绑定悬垂 VA。故完整键与指纹混入当前池
+        // generation（经 set_pool_linkage 的 generation 回调查询），纪元不一致即 miss
+        // 重建。缓存容量有上限，超限整体清空，避免无界增长。
         //
         // 【V5】查找分两层：
-        //   1) 64 位 FNV-1a 指纹（按 binding 序，零 string 构造）——unordered_map 桶定位；
-        //   2) 桶内完整键二次比对——逐字段（含身份增强 discriminant）全等才允许复用。
-        // 指纹只混「地址级字段」：地址复用场景下新旧资源指纹可能相同（正是旧
+        //   1) 64 位 FNV-1a 指纹（按 binding 序 + 池纪元，零 string 构造）——unordered_map 桶定位；
+        //   2) 桶内完整键二次比对——逐字段（含身份增强 discriminant + 池纪元）全等才允许复用。
+        // 指纹混「地址级字段 + 池纪元」：地址复用场景下新旧资源指纹可能相同（正是旧
         // 裸指针键的错命中隐患），完整键的 discriminant（buffer 字节数 / texture
-        // 原生句柄）负责把它拦下。反证注入：RHI_DESC_CACHE_FORCE_HASH_COLLISION=1
+        // 原生句柄）+ 池纪元负责把它拦下（纪元入指纹只为快速 miss，完整键比对才是
+        // 正确性兜底——FORCE 注入收敛同桶时仍按纪元拒绝）。反证注入：RHI_DESC_CACHE_FORCE_HASH_COLLISION=1
         // 强制全部指纹恒同 + RHI_DESC_CACHE_NO_BUCKET_COMPARE=1 跳过二次比对可复现错命中。
         struct descriptor_write_key {
             uint32_t binding = 0;
@@ -864,6 +878,7 @@ namespace rhi {
             std::string shader_id;                          // shader 缓存键（name 或源码头）
             std::vector<descriptor_binding> bindings;       // 布局绑定快照（按 binding 序）
             std::vector<descriptor_write_key> writes;       // 资源写入快照（按 binding 全序）
+            uint64_t pool_generation = 0;                   // 池纪元快照（P1-1）：插入时池纪元，查找期不一致即 miss
         };
         struct descriptor_set_cache_entry {
             descriptor_cache_key key;                       // 完整键快照（插入时一次，V5 桶内二次比对）
@@ -1207,9 +1222,15 @@ namespace rhi {
             return ok && (!error_out || error_out->empty());
         }
 
+        // 当前池纪元（P1-1）：generation 回调未接线视作恒 0（旧行为，无按纪元失效）
+        uint64_t pool_generation_now() const {
+            return on_pool_generation_ ? on_pool_generation_() : 0ull;
+        }
+
         // dispatch 前确保描述符集就绪：缓存命中复用，未命中分配 + 写入全部 pending 绑定
         // 【V5】查找零 string 构造：小 N 索引插入排序（栈上）→ 64 位 FNV-1a 指纹 →
-        //       桶内完整键二次比对（跳过 vector 全拷贝与十余次 to_string 拼接）
+        //       桶内完整键二次比对（跳过 vector 全拷贝与十余次 to_string 拼接）；
+        //       指纹与完整键均含池纪元（P1-1：物理驱逐后跨调度器缓存一律 miss 重建）
         void ensure_descriptor_set() {
             if (!descriptor_set_pending_) return;
             if (enable_debug_log) {
@@ -1234,9 +1255,13 @@ namespace rhi {
             sort_binding_indices(current_bindings_, bi, nb);
             sort_write_indices(pending_writes_, wi, nw);
 
+            // ---- 池纪元（P1-1）：本 dispatch 时刻的池纪元，入指纹与完整键 ----
+            const uint64_t pool_gen = pool_generation_now();
+
             // ---- 1) 64 位指纹定位桶（FORCE 注入时全部收敛同桶，模拟地址复用恒同指纹） ----
             uint64_t fp = compute_fingerprint(shader_cache_key_, current_bindings_, bi, nb,
                                               pending_writes_, wi, nw);
+            fp = fnv1a_mix(fp, pool_gen);  // 池纪元入指纹：物理驱逐后整体 miss（快速路径）
             if (desc_cache_force_hash_collision) fp = k_forced_fingerprint;
 
             // ---- 2) 桶内完整键二次比对（SKIP 注入时跳过＝反证臂，应能复现错命中） ----
@@ -1250,11 +1275,11 @@ namespace rhi {
                         break;
                     }
                     if (key_matches(cand.key, shader_cache_key_, current_bindings_, bi, nb,
-                                    pending_writes_, wi, nw)) {
+                                    pending_writes_, wi, nw, pool_gen)) {
                         hit = &cand;
                         break;
                     }
-                    // 指纹相同但完整键不同（真碰撞 / 地址复用）——拒绝复用，重建
+                    // 指纹相同但完整键不同（真碰撞 / 地址复用 / 池纪元漂移）——拒绝复用，重建
                     print(MES::_log,
                           "<ComputeDispatcher> 描述符指纹碰撞：桶内完整键不匹配，拒绝复用 set");
                 }
@@ -1291,6 +1316,7 @@ namespace rhi {
             // bindings 按指纹同序（bi 排序序）写入，与查找期 key_matches 的比对序严格一致
             descriptor_set_cache_entry entry;
             entry.key.shader_id = shader_cache_key_;
+            entry.key.pool_generation = pool_gen;  // 池纪元快照（P1-1：查找期不一致即 miss）
             entry.key.bindings.reserve(nb);
             for (size_t i = 0; i < nb; ++i) {
                 entry.key.bindings.push_back(current_bindings_[bi[i]]);
@@ -1425,14 +1451,18 @@ namespace rhi {
             return h;
         }
 
-        // 桶内完整键二次比对：shader 键 + 布局绑定 + 写入（含 discriminant）逐字段全等
+        // 桶内完整键二次比对：shader 键 + 布局绑定 + 写入（含 discriminant）+ 池纪元
+        // 逐字段全等（池纪元：物理驱逐后不一致即拒——P1-1 跨调度器悬垂防线，
+        // FORCE 收敛同桶时该比对是唯一正确性兜底）
         static bool key_matches(const descriptor_cache_key& key,
                                 const std::string& shader_id,
                                 const std::vector<descriptor_binding>& bindings,
                                 const uint32_t* bi, size_t nb,
                                 const std::vector<descriptor_write>& writes,
-                                const uint32_t* wi, size_t nw) {
+                                const uint32_t* wi, size_t nw,
+                                uint64_t pool_gen) {
             if (key.shader_id != shader_id ||
+                key.pool_generation != pool_gen ||
                 key.bindings.size() != nb || key.writes.size() != nw) {
                 return false;
             }
@@ -1560,6 +1590,8 @@ namespace rhi {
         std::function<void()> on_pool_advance_;
         std::function<void()> on_pool_retire_all_;
         std::function<size_t()> on_pool_retire_batch_;
+        // 池纪元查询回调（P1-1，可选）：未接线视作恒 0
+        std::function<uint64_t()> on_pool_generation_;
 
         // 【T-P2/P2-1 观测】批尾描述符缓存 clear/keep 次数（有池联动且无退役时 keep）
         size_t desc_cache_clear_count_ = 0;

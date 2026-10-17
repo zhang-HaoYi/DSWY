@@ -86,7 +86,9 @@ result<void> gpu_backend::initialize(gpu_backend_type preferred) {
                 uint64_t seq = pool->current_submit_seq();
                 if (seq > 0) return pool->retire_until(seq - 1);
                 return 0;
-            });
+            },
+            // T7 P1-1：池纪元入描述符缓存完整键（GL 池不推进纪元，恒 0 零行为变化）
+            [pool = m_buffer_pool]() -> uint64_t { return pool->generation(); });
     }
 #ifdef _WIN32
     // DX12 后端：同样创建显存缓冲池并联动 dispatcher（与 GL 分支对称）。
@@ -104,7 +106,9 @@ result<void> gpu_backend::initialize(gpu_backend_type preferred) {
                     uint64_t seq = pool->current_submit_seq();
                     if (seq > 0) return pool->retire_until(seq - 1);
                     return 0;
-                });
+                },
+                // T7 P1-1：池纪元入描述符缓存完整键（DX12 物理驱逐后跨调度器防线）
+                [pool = m_buffer_pool]() -> uint64_t { return pool->generation(); });
         } else {
             print(MES::_war, "<AI_GPU_Backend> DX12 上下文无可用设备，缓冲池未创建，回退直接创建");
         }

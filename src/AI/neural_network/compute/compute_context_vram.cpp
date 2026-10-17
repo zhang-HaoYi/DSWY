@@ -114,7 +114,9 @@ void compute_context::setup_buffer_pool() {
             uint64_t seq = pool->current_submit_seq();
             if (seq > 0) return pool->retire_until(seq - 1);
             return 0;
-        });
+        },
+        // T7 P1-1：池纪元入描述符缓存完整键（物理驱逐后缓存 miss 重建）
+        [pool]() -> uint64_t { return pool->generation(); });
     print(MES::_log, "<NN_Compute> 缓冲池已接入 dispatcher 池联动: {}",
           pool->stats_summary());
 }

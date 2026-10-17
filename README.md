@@ -11,6 +11,13 @@
 
 ## 当前要点
 
+### T7 DX12 缓冲池 LRU 驻留上限（2026-10-17，已提交）
+- **背景**：n 系列模型训练显存贴边崩溃（高危立修）；旧池精确尺寸分组且 free 只进不出，高形状多样性工况 DEFAULT 驻留单调累积。
+- **机制**：2 幂分桶（min 1KB，同 GL）+ 每桶 LRU 驻留预算（默认 64MB，`set_bucket_vram_budget` 可调）+ 空闲对象总数 ≤2048 + OOM **跨桶**全局 LRU 救援（`delete_free_at` 唯一物理 delete 收敛点）。
+- **拷贝夹取 P0**：2 幂放大 DEFAULT 后 `copy_from_upload`/`copy_to_readback` 按 `min(m_size, 暂存宽)` 拷，防 `CopyBufferRegion` 越界 DEVICE_REMOVED。
+- **池纪元 generation**：物理 delete 推进纪元并入描述符缓存完整键，共池双调度器驱逐后另一端 miss 重建（防同址假命中）；6 处 `set_pool_linkage` 第 4 回调接线，GL 恒 0。
+- **验证**：test_dx12_buffer_pool 7/7、test_gpu_c2f 28/28、gl_command_batch --dx12 7/8（预存失败）、DX12 30 轮 loss 5.3660=T6 锚逐位；质量门 FAIL→修复→复审 PASS。
+
 ### 游戏引擎基建 r1「世界坐标层」（2026-10-17，未提交）
 - **权威坐标约定**：新增 `include/engine/core/coordinate.h`（`engine::core`）——全引擎世界坐标唯一口径：右手系、+Y 上、+Z 朝屏幕外（相机默认 -Z）、单位米、右手定则、欧拉角 YXZ 内禀顺序。
 - **数学库（手写，无全局 GLM 宏）**：`clip_space{opengl,directx12}` 手写 perspective/ortho（GL 深度 -1→1 / DX12 0→1）、`look_at`、`euler_yxz_to_matrix`、`unproject` / `unproject_screen` / `screen_to_ray` 系列。

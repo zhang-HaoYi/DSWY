@@ -327,7 +327,10 @@ inline bool gpu_backward_dispatcher::initialize(gpu_device_manager& device_mgr) 
                 uint64_t seq = pool->current_submit_seq();
                 if (seq > 0) return pool->retire_until(seq - 1);
                 return 0;
-            });
+            },
+            // T7 P1-1：池纪元入描述符缓存完整键——与 forward 共池时任一端物理
+            // 驱逐后，另一端缓存条目因纪元不一致 miss 重建（悬垂地址假命中防线）
+            [pool]() -> uint64_t { return pool->generation(); });
     }
 
     ready_ = true;

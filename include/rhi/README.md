@@ -452,7 +452,7 @@ RHI 模块持续推进头文件依赖瘦身，减少编译时间与模块耦合�
 
 ### v1.2.1 (2026-08-21) — DX12 显存缓冲池落地
 
-- **`dx12_buffer_pool` 真实实现**（`directx12/dx12_staging_buffer.h`）：用 DX12 原生机制实现统一 `rhi::buffer_pool` 接口——精确尺寸分组（4 字节对齐）、pending 延迟退役（提交序号门控，GPU 完成确认由调用方 dispatcher 联动保证）、gpu_tensor 自定义删除器自动回池、`stats_summary()` 统计摘要。**不照搬 GL 的分桶/LRU/溢出卸载/代次标记**
+- **`dx12_buffer_pool` 真实实现**（`directx12/dx12_staging_buffer.h`）：用 DX12 原生机制实现统一 `rhi::buffer_pool` 接口——**2 幂分桶**（同桶复用，消除精确尺寸分组的唯一尺寸桶）、pending 延迟退役（提交序号门控，GPU 完成确认由调用方 dispatcher 联动保证）、**LRU 驻留上限**（每桶 64MB 预算物理驱逐 + 空闲总数上限 2048 全局 LRU 补驱逐）、**OOM 跨桶紧急救援**（新建失败按全局 LRU 从全部桶驱逐至累计释放 ≥ 请求桶大小后重试）、**拷贝夹取**（copy 范围夹到两侧资源实际宽度，防 `CopyBufferRegion` 越界 DEVICE_REMOVED）、池纪元 generation（描述符缓存假命中防线）、gpu_tensor 自定义删除器自动回池、`stats_summary()` 统计摘要
 - **gpu_backend 接入**：`src/ai_network_gpu/gpu_backend.cpp` directx12 分支创建池并 `set_pool_linkage`（与 GL 分支对称）
 - **测试**：`tests/rhi/test_dx12_buffer_pool.cpp` 3/3 用例真实 GPU 通过（无窗口初始化，失败回退 WARP/SKIP）
 - **已知**：DX12 GLSL→HLSL 自动翻译器不完善（`uniform`/`layout(std430...)` 行报 DXC X3000）——DX12 计算着色器测试直接写 HLSL

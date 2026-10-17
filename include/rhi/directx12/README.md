@@ -136,11 +136,16 @@ class dx12_staging_buffer : public buffer {
 
 实现统一 `rhi::buffer_pool` 接口（`buffer_pool.h`），用 DX12 原生机制：
 
-- **精确尺寸分组**：空闲表按「4 字节对齐后的缓冲字节数」分组（D3D12 缓冲宽度要求 4 字节对齐），同尺寸稳定复用、跨尺寸不互借（不照搬 GL 的 2 幂分桶/LRU/溢出卸载/代次标记）
+- **2 幂分桶 + LRU 驻留上限 + OOM 跨桶救援 + 拷贝夹取**（T7 对齐 GL 已验证的分桶/LRU 机制、按 DX12 自身语义落地）：
+  - **2 幂分桶**：空闲表按「≥ 请求字节数的最小 2 幂（最小桶 1KB）」分组，同桶任何 ≤ 桶大小的请求均可复用（消除精确尺寸分组在高形状多样性工况下的大量唯一尺寸桶）
+  - **LRU 驻留上限**：每桶空闲驻留字节预算（默认 64MB，`set_bucket_vram_budget` 可调）超限按 LRU 物理驱逐（`delete` 释放 `ID3D12Resource`）；空闲对象总数上限 2048，超限按【全局 LRU】跨桶补驱逐
+  - **OOM 跨桶救援**：`obtain_raw` 新建失败（如 E_OUTOFMEMORY）时按全局 LRU 从【全部桶】的 free 驱逐空闲缓冲，直到累计释放 ≥ 请求桶大小（或 free 全空），打印 `_war` 后重试一次，仍失败转空 buffer 告警（不抛穿公共 API）
+  - **拷贝夹取**：`copy_from_upload` / `copy_to_readback` 把拷贝范围夹到两侧资源实际宽度（桶大小 ≥ 逻辑尺寸），防 `CopyBufferRegion` 源越界 → GPU 页错误 → `DEVICE_REMOVED`
+  - **池纪元（generation）**：每次物理驱逐递增（`rhi::buffer_pool::generation()` 非虚访问），描述符缓存完整键混入该值——跨调度器共池时驱逐后兄弟调度器缓存一律 miss 重建，消除悬垂资源地址假命中
 - **延迟退役**：release/gpu_tensor 析构 → 自定义删除器 → 入 pending 队列标记提交序号；`retire_until(submit_seq)` 由调用方（compute dispatcher 联动）在 GPU 提交确认完成后调用，把 `release_seq <= submit_seq` 的缓冲退回空闲表可复用
 - **COM 生命周期**：池以裸指针持有 `dx12_staging_buffer`，销毁时由析构释放 `ID3D12Resource`
-- `stats_summary()`：`created/reused/pending/free/bytes` 摘要串
-- 接入：`gpu_backend::initialize` directx12 分支创建池并 `set_pool_linkage`（与 GL 分支对称）
+- `stats_summary()`：`created/reused/pending/free/bytes/evicted` 摘要串
+- 接入：`gpu_backend::initialize` directx12 分支创建池并 `set_pool_linkage`（advance / retire_all / retire_batch / generation 四回调，与 GL 分支对称）
 
 ### 7. dx12_shader_reflection - 着色器反射独立封装
 
