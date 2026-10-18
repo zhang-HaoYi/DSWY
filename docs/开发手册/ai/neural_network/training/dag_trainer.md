@@ -370,4 +370,4 @@ _best 是历史最优 metric 的快照，创新低就覆盖；_final 是训练�
 - **`TrainConfig::on_epoch_end`（`dag_trainer.h`）**：`std::function<void(int)>`，缺省 nullptr 零语义。每个 epoch 循环体末尾（checkpoint/验证/导出之后、下一 epoch 之前）调用一次，参数 = 已完成轮数（1-based）。纯观测钩子；回调不得抛异常（抛出会中断 run）；epoch 中途 early-return 会跳过当轮钩子。典型消费：探针逐 epoch 采显存水位/池统计（`test_vram_pool_baseline`）。
 - **分段计时扩展（R8 之外全部为叠加，既有 7 键位置不变）**：T2-D 11 个独占口径键、T4 算子分桶与 detect_head 内部 `t4_dh_*` 四阶段、T5 `split_<site>`（不入 segment_ms）、T6 epoch 四细键；键语义详见 `compute/gpu_path_telemetry.md` §8。
 - **detect_head 反向 6 链并行（`detect_head_operator.cpp`，非本文件但强相关）**：`backward_multi` 三段式 = 串行 split → `thread::get_pool().submit()`×6 + `task_token::get()` 顺序收割屏障 → 逐尺度串行 sum 原序装配；位级等价前提 = 链体不动、sum 同序、`sync_cpu_backward_cache` 预同步在并行区之前；兜底（链数≤1/池未初始化/TLS 重入）走原串行。branch_bwd 两端 −60%。
-- **空验证集行为**：`val_interval` 命中但 val 集为空时**回退 train 抽样**（不早退，`dag_trainer.cpp:2038` 附近），配置层建议 val_interval≥5 控制周期事件成本。
+- **空验证集行为**：`val_interval` 命中但 val 集为空时**回退 train 抽样**（不早退，`dag_trainer.cpp:2197` 附近），配置层建议 val_interval≥5 控制周期事件成本。

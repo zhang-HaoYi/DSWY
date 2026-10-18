@@ -2,6 +2,7 @@
 //
 // 职责：
 // - 沿指定维度拼接多个输入张量（每线程一个输出元素）
+// - 反向把输出梯度按同一 [p][c][s] 分解拆回各输入梯度（每线程一个梯度元素）
 // - 支持最多 8 个输入（超出回退 CPU）
 //
 // 算法（必须与 CPU 版 concat_operator.cpp 的 [p][c][s] 布局逐字对齐）：
@@ -12,6 +13,16 @@
 //   再由 c 定位所属输入 i（cum_i <= c < cum_i + ds_i），输入内索引：
 //     src = (p * ds_i + (c - cum_i)) * suffix + s
 //   ⇒ out[gid] = in_i[src]
+//
+// 反向算法（前向的精确逆，k_concat_backward_*）：
+//   同一条 [p][c][s] 分解作用在传入梯度 grad 上（grad 布局=前向输出布局），
+//   由 c 定位所属输入 i 后改为**写侧变多输出**：
+//     dst = (p * ds_i + (c - cum_i)) * suffix + s
+//   ⇒ out_i[dst] = grad[gid]
+//   写侧与前向同为双射（宿主保证 total_dim == Σ dim_sizes ⇒ 每线程恰写一个输出元素，
+//   每个输出元素恰被一个线程写一次），fp16 写侧因此可按 dst 直接 pack 落盘；
+//   但相邻 odd/even 线程可写同一 packed word 的两半（dst 与 dst+1 同字）⇒ 仍须原子
+//   半字写（与前向 fp16 写侧纪律相同）。
 //
 // 【注意】早期版本按「每个输入占一段连续 gid（[i][p][c_i][s]）」枚举，并用
 // `src = row * prefix + col` 取源 —— 两者在 prefix == 1 时都还看不太出来，
@@ -356,6 +367,355 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         }
         cum += dim_size;
     }
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Concat 反向 fp32 GLSL：把输出梯度按 [p][c][s] 分解拆回各输入梯度
+// 前向的精确逆（算法见文件头「反向算法」节）
+// binding: [0..7]=各输入的梯度输出（最多8个，未用的绑到 grad 缓冲避免 validation error）,
+//          [8]=传入梯度 grad
+// push_constants 与前向**同布局**：
+//   [0]=total_elems(=B*total_dim*suffix 即 grad 元素数), [1]=num_inputs,
+//   [2]=total_dim, [3]=suffix, [4..11]=dim_sizes[0..7]
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_concat_backward_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Out0 { float d[]; } out0;
+layout(std430, binding = 1) buffer Out1 { float d[]; } out1;
+layout(std430, binding = 2) buffer Out2 { float d[]; } out2;
+layout(std430, binding = 3) buffer Out3 { float d[]; } out3;
+layout(std430, binding = 4) buffer Out4 { float d[]; } out4;
+layout(std430, binding = 5) buffer Out5 { float d[]; } out5;
+layout(std430, binding = 6) buffer Out6 { float d[]; } out6;
+layout(std430, binding = 7) buffer Out7 { float d[]; } out7;
+layout(std430, binding = 8) buffer Grad { float d[]; } grad_buf;
+
+uniform int push_constant_1_0;   // total_elems（grad 元素数）
+uniform int push_constant_1_1;   // num_inputs
+uniform int push_constant_1_2;   // total_dim（= Σ dim_sizes，宿主算好；核内不再求和）
+uniform int push_constant_1_3;   // suffix
+uniform int push_constant_1_4;   // dim_sizes[0]
+uniform int push_constant_1_5;   // dim_sizes[1]
+uniform int push_constant_1_6;   // dim_sizes[2]
+uniform int push_constant_1_7;   // dim_sizes[3]
+uniform int push_constant_1_8;   // dim_sizes[4]
+uniform int push_constant_1_9;   // dim_sizes[5]
+uniform int push_constant_1_10;  // dim_sizes[6]
+uniform int push_constant_1_11;  // dim_sizes[7]
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= uint(push_constant_1_0)) return;
+
+    int num_inputs = push_constant_1_1;
+    int total_dim  = push_constant_1_2;
+    int suffix     = push_constant_1_3;
+    if (num_inputs <= 0 || num_inputs > 8 || suffix <= 0 || total_dim <= 0) return;
+
+    // 各输入在 concat 维上的大小（i < num_inputs 才有意义）
+    int ds[8] = int[8](push_constant_1_4, push_constant_1_5, push_constant_1_6, push_constant_1_7,
+                       push_constant_1_8, push_constant_1_9, push_constant_1_10, push_constant_1_11);
+
+    // grad 布局 [p][c][s]（= 前向输出布局，与 CPU 版一致）
+    uint p = gid / (uint(total_dim) * uint(suffix));
+    uint c = (gid / uint(suffix)) % uint(total_dim);
+    uint s = gid % uint(suffix);
+
+    // 由 c 定位所属输入：cum <= c < cum + ds（与前向同一分解）
+    int cum = 0;
+    for (int i = 0; i < num_inputs; ++i) {
+        int dim_size = ds[i];
+        if (c < uint(cum + dim_size)) {
+            // 写侧变多输出：dst = 输入内线性下标（前向 src 的逆映射）
+            uint dst = (p * uint(dim_size) + (c - uint(cum))) * uint(suffix) + s;
+            float val = grad_buf.d[gid];
+            if (i == 0) out0.d[dst] = val;
+            else if (i == 1) out1.d[dst] = val;
+            else if (i == 2) out2.d[dst] = val;
+            else if (i == 3) out3.d[dst] = val;
+            else if (i == 4) out4.d[dst] = val;
+            else if (i == 5) out5.d[dst] = val;
+            else if (i == 6) out6.d[dst] = val;
+            else out7.d[dst] = val;
+            return;
+        }
+        cum += dim_size;
+    }
+
+    // 循环后不收尾（不可达）：同前向 —— 宿主唯一打包点保证 total_dim == Σ dim_sizes
+    // 且 num_inputs <= 8、c ∈ [0, total_dim) ⇒ 每线程恰好写一次。不兜底写 0（理由同前向）。
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Concat 反向 HLSL（DX12 原生）：与 GLSL 版逐字同构
+// binding: u0..u7=各输入的梯度输出（最多8个），u8=传入梯度 grad
+// push_constants: 与前向同布局（[0]=total_elems,[1]=num_inputs,[2]=total_dim,
+//                 [3]=suffix,[4..11]=dim_sizes[0..7]）
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_concat_backward_hlsl = R"(
+RWStructuredBuffer<float> out0_buf : register(u0);
+RWStructuredBuffer<float> out1_buf : register(u1);
+RWStructuredBuffer<float> out2_buf : register(u2);
+RWStructuredBuffer<float> out3_buf : register(u3);
+RWStructuredBuffer<float> out4_buf : register(u4);
+RWStructuredBuffer<float> out5_buf : register(u5);
+RWStructuredBuffer<float> out6_buf : register(u6);
+RWStructuredBuffer<float> out7_buf : register(u7);
+RWStructuredBuffer<float> grad_buf  : register(u8);
+
+cbuffer ConcatParams : register(b0) {
+    int push_constant_1_0;   // total_elems（grad 元素数）
+    int push_constant_1_1;   // num_inputs
+    int push_constant_1_2;   // total_dim（= Σ dim_sizes，宿主算好；核内不再求和）
+    int push_constant_1_3;   // suffix
+    int push_constant_1_4;   // dim_sizes[0]
+    int push_constant_1_5;   // dim_sizes[1]
+    int push_constant_1_6;   // dim_sizes[2]
+    int push_constant_1_7;   // dim_sizes[3]
+    int push_constant_1_8;   // dim_sizes[4]
+    int push_constant_1_9;   // dim_sizes[5]
+    int push_constant_1_10;  // dim_sizes[6]
+    int push_constant_1_11;  // dim_sizes[7]
+}
+
+void store_input(int i, uint dst, float val) {
+    if (i == 0) out0_buf[dst] = val;
+    else if (i == 1) out1_buf[dst] = val;
+    else if (i == 2) out2_buf[dst] = val;
+    else if (i == 3) out3_buf[dst] = val;
+    else if (i == 4) out4_buf[dst] = val;
+    else if (i == 5) out5_buf[dst] = val;
+    else if (i == 6) out6_buf[dst] = val;
+    else out7_buf[dst] = val;
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    if (gid >= uint(push_constant_1_0)) return;
+
+    int num_inputs = push_constant_1_1;
+    int total_dim  = push_constant_1_2;
+    int suffix     = push_constant_1_3;
+    if (num_inputs <= 0 || num_inputs > 8 || suffix <= 0 || total_dim <= 0) return;
+
+    int ds[8] = {push_constant_1_4, push_constant_1_5, push_constant_1_6, push_constant_1_7,
+                 push_constant_1_8, push_constant_1_9, push_constant_1_10, push_constant_1_11};
+
+    // grad 布局 [p][c][s]（= 前向输出布局）
+    uint p = gid / (uint(total_dim) * uint(suffix));
+    uint c = (gid / uint(suffix)) % uint(total_dim);
+    uint s = gid % uint(suffix);
+
+    int cum = 0;
+    for (int i = 0; i < num_inputs; ++i) {
+        int dim_size = ds[i];
+        if (c < uint(cum + dim_size)) {
+            uint dst = (p * uint(dim_size) + (c - uint(cum))) * uint(suffix) + s;
+            store_input(i, dst, grad_buf[gid]);
+            return;
+        }
+        cum += dim_size;
+    }
+    // 不可达分支处置与 GLSL 版相同：不兜底写 0
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Concat 反向 fp16 packed 变体（约定同前向 fp16 块 / conv2d_gemm_shader.h P2 块）。
+// 纯搬运：读端（grad）unpack→float、写端（out_i）原子 pack。
+// **布局逻辑 [p][c][s] 与 fp32 反向版逐 token 相同**。
+// 写侧纪律：每个输出元素恰被一个线程写一次（双射同前向）⇒ 无跨线程覆盖；
+// 但相邻 dst 与 dst+1 落同一 packed word 的 odd/even 两半 ⇒ 仍须原子半字写。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_concat_backward_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Out0 { uint d[]; } out0;
+layout(std430, binding = 1) buffer Out1 { uint d[]; } out1;
+layout(std430, binding = 2) buffer Out2 { uint d[]; } out2;
+layout(std430, binding = 3) buffer Out3 { uint d[]; } out3;
+layout(std430, binding = 4) buffer Out4 { uint d[]; } out4;
+layout(std430, binding = 5) buffer Out5 { uint d[]; } out5;
+layout(std430, binding = 6) buffer Out6 { uint d[]; } out6;
+layout(std430, binding = 7) buffer Out7 { uint d[]; } out7;
+layout(std430, binding = 8) buffer Grad { uint d[]; } grad_buf;
+
+uniform int push_constant_1_0;   // total_elems（grad 元素数）
+uniform int push_constant_1_1;   // num_inputs
+uniform int push_constant_1_2;   // total_dim（= Σ dim_sizes）
+uniform int push_constant_1_3;   // suffix
+uniform int push_constant_1_4;   // dim_sizes[0]
+uniform int push_constant_1_5;   // dim_sizes[1]
+uniform int push_constant_1_6;   // dim_sizes[2]
+uniform int push_constant_1_7;   // dim_sizes[3]
+uniform int push_constant_1_8;   // dim_sizes[4]
+uniform int push_constant_1_9;   // dim_sizes[5]
+uniform int push_constant_1_10;  // dim_sizes[6]
+uniform int push_constant_1_11;  // dim_sizes[7]
+
+// 读端：从 grad unpack（纪律同前向 fp16 load*）
+float load_grad(uint i) {
+    uint w = grad_buf.d[i >> 1];
+    return unpackHalf2x16((i & 1u) == 0u ? w : (w >> 16)).x;
+}
+// 写端：向 out_i 原子 pack 半字（纪律同前向 fp16 写侧：odd/even 同字两半须原子）
+void store_packed(int i, uint dst, float val) {
+    uint h = packHalf2x16(vec2(val, 0.0)) & 0xFFFFu;
+    uint wi = dst >> 1;
+    if (i == 0) {
+        if ((dst & 1u) == 0u) { atomicAnd(out0.d[wi], 0xFFFF0000u); atomicOr(out0.d[wi], h); }
+        else                  { atomicAnd(out0.d[wi], 0x0000FFFFu); atomicOr(out0.d[wi], h << 16); }
+    } else if (i == 1) {
+        if ((dst & 1u) == 0u) { atomicAnd(out1.d[wi], 0xFFFF0000u); atomicOr(out1.d[wi], h); }
+        else                  { atomicAnd(out1.d[wi], 0x0000FFFFu); atomicOr(out1.d[wi], h << 16); }
+    } else if (i == 2) {
+        if ((dst & 1u) == 0u) { atomicAnd(out2.d[wi], 0xFFFF0000u); atomicOr(out2.d[wi], h); }
+        else                  { atomicAnd(out2.d[wi], 0x0000FFFFu); atomicOr(out2.d[wi], h << 16); }
+    } else if (i == 3) {
+        if ((dst & 1u) == 0u) { atomicAnd(out3.d[wi], 0xFFFF0000u); atomicOr(out3.d[wi], h); }
+        else                  { atomicAnd(out3.d[wi], 0x0000FFFFu); atomicOr(out3.d[wi], h << 16); }
+    } else if (i == 4) {
+        if ((dst & 1u) == 0u) { atomicAnd(out4.d[wi], 0xFFFF0000u); atomicOr(out4.d[wi], h); }
+        else                  { atomicAnd(out4.d[wi], 0x0000FFFFu); atomicOr(out4.d[wi], h << 16); }
+    } else if (i == 5) {
+        if ((dst & 1u) == 0u) { atomicAnd(out5.d[wi], 0xFFFF0000u); atomicOr(out5.d[wi], h); }
+        else                  { atomicAnd(out5.d[wi], 0x0000FFFFu); atomicOr(out5.d[wi], h << 16); }
+    } else if (i == 6) {
+        if ((dst & 1u) == 0u) { atomicAnd(out6.d[wi], 0xFFFF0000u); atomicOr(out6.d[wi], h); }
+        else                  { atomicAnd(out6.d[wi], 0x0000FFFFu); atomicOr(out6.d[wi], h << 16); }
+    } else {
+        if ((dst & 1u) == 0u) { atomicAnd(out7.d[wi], 0xFFFF0000u); atomicOr(out7.d[wi], h); }
+        else                  { atomicAnd(out7.d[wi], 0x0000FFFFu); atomicOr(out7.d[wi], h << 16); }
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= uint(push_constant_1_0)) return;
+
+    int num_inputs = push_constant_1_1;
+    int total_dim  = push_constant_1_2;
+    int suffix     = push_constant_1_3;
+    if (num_inputs <= 0 || num_inputs > 8 || suffix <= 0 || total_dim <= 0) return;
+
+    int ds[8] = int[8](push_constant_1_4, push_constant_1_5, push_constant_1_6, push_constant_1_7,
+                       push_constant_1_8, push_constant_1_9, push_constant_1_10, push_constant_1_11);
+
+    // grad 布局 [p][c][s]（与 fp32 反向版/CPU 版逐 token 相同）
+    uint p = gid / (uint(total_dim) * uint(suffix));
+    uint c = (gid / uint(suffix)) % uint(total_dim);
+    uint s = gid % uint(suffix);
+
+    int cum = 0;
+    for (int i = 0; i < num_inputs; ++i) {
+        int dim_size = ds[i];
+        if (c < uint(cum + dim_size)) {
+            uint dst = (p * uint(dim_size) + (c - uint(cum))) * uint(suffix) + s;
+            store_packed(i, dst, load_grad(gid));
+            return;
+        }
+        cum += dim_size;
+    }
+    // 不可达分支处置与 fp32 版相同：不兜底写 0
+}
+)";
+
+inline const char* k_concat_backward_fp16_hlsl = R"(
+RWStructuredBuffer<uint> out0_buf : register(u0);
+RWStructuredBuffer<uint> out1_buf : register(u1);
+RWStructuredBuffer<uint> out2_buf : register(u2);
+RWStructuredBuffer<uint> out3_buf : register(u3);
+RWStructuredBuffer<uint> out4_buf : register(u4);
+RWStructuredBuffer<uint> out5_buf : register(u5);
+RWStructuredBuffer<uint> out6_buf : register(u6);
+RWStructuredBuffer<uint> out7_buf : register(u7);
+RWStructuredBuffer<uint> grad_buf  : register(u8);
+
+cbuffer ConcatParams : register(b0) {
+    int push_constant_1_0;   // total_elems（grad 元素数）
+    int push_constant_1_1;   // num_inputs
+    int push_constant_1_2;   // total_dim
+    int push_constant_1_3;   // suffix
+    int push_constant_1_4;   // dim_sizes[0]
+    int push_constant_1_5;   // dim_sizes[1]
+    int push_constant_1_6;   // dim_sizes[2]
+    int push_constant_1_7;   // dim_sizes[3]
+    int push_constant_1_8;   // dim_sizes[4]
+    int push_constant_1_9;   // dim_sizes[5]
+    int push_constant_1_10;  // dim_sizes[6]
+    int push_constant_1_11;  // dim_sizes[7]
+}
+
+// 读端：从 grad unpack（纪律同前向 fp16）
+float unpack_grad(uint w, uint idx) {
+    return f16tof32(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_grad(uint i) { return unpack_grad(grad_buf[i >> 1], i); }
+// 写端：向 out_i 原子 pack 半字（纪律同前向 fp16 写侧）
+void store_packed(int i, uint dst, float val) {
+    uint h = f32tof16(val) & 0xFFFFu;
+    uint wi = dst >> 1;
+    if (i == 0) {
+        if ((dst & 1u) == 0u) { InterlockedAnd(out0_buf[wi], 0xFFFF0000u); InterlockedOr(out0_buf[wi], h); }
+        else                  { InterlockedAnd(out0_buf[wi], 0x0000FFFFu); InterlockedOr(out0_buf[wi], h << 16); }
+    } else if (i == 1) {
+        if ((dst & 1u) == 0u) { InterlockedAnd(out1_buf[wi], 0xFFFF0000u); InterlockedOr(out1_buf[wi], h); }
+        else                  { InterlockedAnd(out1_buf[wi], 0x0000FFFFu); InterlockedOr(out1_buf[wi], h << 16); }
+    } else if (i == 2) {
+        if ((dst & 1u) == 0u) { InterlockedAnd(out2_buf[wi], 0xFFFF0000u); InterlockedOr(out2_buf[wi], h); }
+        else                  { InterlockedAnd(out2_buf[wi], 0x0000FFFFu); InterlockedOr(out2_buf[wi], h << 16); }
+    } else if (i == 3) {
+        if ((dst & 1u) == 0u) { InterlockedAnd(out3_buf[wi], 0xFFFF0000u); InterlockedOr(out3_buf[wi], h); }
+        else                  { InterlockedAnd(out3_buf[wi], 0x0000FFFFu); InterlockedOr(out3_buf[wi], h << 16); }
+    } else if (i == 4) {
+        if ((dst & 1u) == 0u) { InterlockedAnd(out4_buf[wi], 0xFFFF0000u); InterlockedOr(out4_buf[wi], h); }
+        else                  { InterlockedAnd(out4_buf[wi], 0x0000FFFFu); InterlockedOr(out4_buf[wi], h << 16); }
+    } else if (i == 5) {
+        if ((dst & 1u) == 0u) { InterlockedAnd(out5_buf[wi], 0xFFFF0000u); InterlockedOr(out5_buf[wi], h); }
+        else                  { InterlockedAnd(out5_buf[wi], 0x0000FFFFu); InterlockedOr(out5_buf[wi], h << 16); }
+    } else if (i == 6) {
+        if ((dst & 1u) == 0u) { InterlockedAnd(out6_buf[wi], 0xFFFF0000u); InterlockedOr(out6_buf[wi], h); }
+        else                  { InterlockedAnd(out6_buf[wi], 0x0000FFFFu); InterlockedOr(out6_buf[wi], h << 16); }
+    } else {
+        if ((dst & 1u) == 0u) { InterlockedAnd(out7_buf[wi], 0xFFFF0000u); InterlockedOr(out7_buf[wi], h); }
+        else                  { InterlockedAnd(out7_buf[wi], 0x0000FFFFu); InterlockedOr(out7_buf[wi], h << 16); }
+    }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    if (gid >= uint(push_constant_1_0)) return;
+
+    int num_inputs = push_constant_1_1;
+    int total_dim  = push_constant_1_2;
+    int suffix     = push_constant_1_3;
+    if (num_inputs <= 0 || num_inputs > 8 || suffix <= 0 || total_dim <= 0) return;
+
+    int ds[8] = {push_constant_1_4, push_constant_1_5, push_constant_1_6, push_constant_1_7,
+                 push_constant_1_8, push_constant_1_9, push_constant_1_10, push_constant_1_11};
+
+    uint p = gid / (uint(total_dim) * uint(suffix));
+    uint c = (gid / uint(suffix)) % uint(total_dim);
+    uint s = gid % uint(suffix);
+
+    int cum = 0;
+    for (int i = 0; i < num_inputs; ++i) {
+        int dim_size = ds[i];
+        if (c < uint(cum + dim_size)) {
+            uint dst = (p * uint(dim_size) + (c - uint(cum))) * uint(suffix) + s;
+            store_packed(i, dst, load_grad(gid));
+            return;
+        }
+        cum += dim_size;
+    }
+    // 不可达分支处置与 GLSL 版相同：不兜底写 0
 }
 )";
 

@@ -493,76 +493,82 @@ mylib::result<gpu::ComputeOutput> DenseOperator::forward_device(
         gpu::ComputeOutput::cpu_result(r.value(), in.layout));
 }
 
-// GPU backward：计算 grad_input + 累积 grad_weights/grad_biases
-// grad_input: dX = dY * W
-// grad_weights: dW = dY^T * X（累积到 weight_）
-// grad_bias: db = sum_over_batch(dY)（累积到 bias_）
-mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output) {
+// GPU 张量反向核（dX 不出 GPU）：dy 已在 GPU（零传输），3 步 dispatch（grad_input /
+// grad_weights / grad_bias），复用前向的 GPU 输入缓存做零重传。
+// 参数梯度（dW/db）只写 GPU scratch pending（T-P1B），批尾 Epilogue flush 读回累加；
+// dX 直接以 GPU 缓冲返回，本函数内不下传。
+mylib::result<gpu::GpuTensor> DenseOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
     auto& ctx = compute::compute_context::instance();
+    // 守卫 1：GPU 上下文可用
     if (!ctx.available()) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
-
-    // 上传 grad_output；输入优先复用本算子前向的 GPU 输入缓存（零重传），
-    // 仅当无 GPU 输入缓存时才从 cached_input_ 上传一次（CPU 单设备回退场景）。
-    // 权重也需要上传（用于 grad_input 计算）
-    // P2：反向四缓冲（dy/x/w/dx）同一存储 = 反向锚（OFF 恒 fp32 零变化）
-    const gpu::GpuDType bdt = backward_anchor_dtype();
-    gpu::GpuTensor gpu_dy, gpu_x, gpu_w;
-    auto upload = [&](gpu::GpuTensor& gt, const Tensor& t) -> bool {
-        if (!ctx.allocate_gpu_tensor(gt, t.size(), LayoutKind::image, bdt)) return false;
-        gt.set_host(t.values(), LayoutKind::image);
-        diagnostics::upload_site_scope site("dense_bwd_cache");
-        return ctx.upload_to_gpu(gt);
-    };
-    if (!upload(gpu_dy, grad_output)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 上传失败");
+    // 守卫 2：dy 持有有效 GPU 缓冲且非空
+    // （set_host 能构造出「有 host、有 element_count、但无 buffer」的合法对象，
+    //  若放行会让下面的 bind_buffer 拿到空 shared_ptr）
+    const size_t n = grad_output.element_count();
+    if (!grad_output.has_gpu_buffer() || n == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "Dense backward: grad_output 无有效 GPU 缓冲");
     }
-    if (gpu_input_cache_.has_gpu_buffer() &&
-        (cached_input_.size() == 0 ||
-         gpu_input_cache_.element_count() == cached_input_.size())) {
-        gpu_x = gpu_input_cache_.share_buffer();  // 前向 GPU 输入驻留，零传输
-        // P2 守卫：驻留缓存与锚（= dy）不一致 ⇒ 回退 CPU（防 fp32/fp16 错读）
-        if (gpu_x.dtype() != bdt) {
-            return mylib::result<Tensor>::failure(
-                mylib::error_code::unavailable,
-                "Dense backward GPU: 前向输入缓存与 dy 存储精度不一致，回退 CPU");
-        }
-    } else if (!upload(gpu_x, cached_input_)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 上传失败");
+    // 守卫 3：反向所需输入必须来自前向的 GPU 输入缓存（零重传）；缺失则回退 CPU
+    if (!gpu_input_cache_.has_gpu_buffer()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "Dense backward GPU: 缺少前向 GPU 输入缓存");
     }
-    // 权重也需要上传（用于 grad_input 计算）
-    if (!ctx.allocate_gpu_tensor(gpu_w, weight_.value().size(), LayoutKind::image, bdt)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU 权重分配失败");
+    // 守卫 4：尺寸一致性——dy 元素数须为 out_features 整数倍（推出 batch），
+    // 且输入缓存元素数须等于 batch*in_features。不等说明驻留缓存陈旧/误配，
+    // 继续算会越界读或把陈旧输入算出的梯度静默当成本次结果。
+    if (out_features_ == 0 || in_features_ == 0 || n % out_features_ != 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "Dense backward GPU: 梯度元素数与算子输出结构不匹配");
     }
-    gpu_w.set_host(weight_.value().values(), LayoutKind::image);
-    {
-        diagnostics::upload_site_scope site("dense_bwd_w");
-        if (!ctx.upload_to_gpu(gpu_w)) {
-            return mylib::result<Tensor>::failure(
-                mylib::error_code::internal_error, "backward GPU 权重上传失败");
-        }
+    const size_t batch = n / out_features_;
+    if (gpu_input_cache_.element_count() != batch * in_features_) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "Dense backward GPU: 前向输入缓存元素数与梯度推出的 batch 不一致");
+    }
+    // 守卫 5：P2 存储一致性——dy 与前向输入缓存 dtype 不一致（混合链）⇒ 回退 CPU，
+    // 不静默错读 packed half/plain float。
+    if (gpu_input_cache_.dtype() != grad_output.dtype()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "Dense backward GPU: dy 与前向输入缓存存储精度不一致，回退 CPU");
     }
 
-    // batch 推断：优先 CPU 缓存形状，from_gpu 驻留链路则从 GPU 输入元素数推算
-    size_t batch = cached_input_.ndim() == 2 ? cached_input_.dim(0)
-                                             : gpu_x.element_count() / in_features_;
+    // 权重来源：复用前向 ensure_params_on_gpu 的版本缓存（version 未变零重传）。
+    // 对齐 Conv2d 的 H4 零重传模式；比旧通道「每反向重传 weight」更省。
+    // P2：缓存 dtype 随 dy（与反向着色器变体同轴；OFF 轨恒 fp32）。
+    const auto params_r = ensure_params_on_gpu(LayoutKind::image, grad_output.dtype());
+    if (!params_r.ok()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            params_r.error(), params_r.message());
+    }
 
+    // dy / x 共享既有 GPU 缓冲，零传输；dX 分配随 dy 存储精度（P2）
+    const gpu::GpuDType bdt = grad_output.dtype();
+    gpu::GpuTensor gpu_dy = grad_output.share_buffer();
+    gpu::GpuTensor gpu_x = gpu_input_cache_.share_buffer();
     auto* disp = ctx.dispatcher();
 
     // Step 1: grad_input = dY * W（dY [batch,out] × W [out,in] → [batch,in]）
+    // P2：dx 存储随 dy（与反向着色器变体同轴）
     gpu::GpuTensor gpu_dx;
     if (!ctx.allocate_gpu_tensor(gpu_dx, batch * in_features_, LayoutKind::image, bdt)) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward GPU grad_input 分配失败");
     }
 
     rhi::compute_shader_config cfg1;
     {
+        // 变体按 dy 轴选择；dense 调用点不分后端（GLSL 恒选，DX12 走既有
+        // GLSL→HLSL 翻译）⇒ hlsl 槽位沿用 glsl 源（与旧通道/前向一致）
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_dense_backward_input_glsl,
             gpu::shaders::k_dense_backward_input_fp16_glsl,
@@ -587,17 +593,18 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
         {2, rhi::descriptor_type::storage_buffer, 1, 0}
     };
     if (!disp->set_shader(cfg1) || !disp->create_and_bind_descriptor_set(bindings1)) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward grad_input 着色器设置失败");
     }
     disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(1, &gpu_w.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_weight_cache_.buffer(), rhi::descriptor_type::storage_buffer);
     disp->bind_buffer(2, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
 
     auto dr1 = disp->dispatch_global(static_cast<uint32_t>(batch * in_features_), 1, 1);
     if (!dr1.success) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward grad_input 调度失败: " + dr1.error_message);
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "backward grad_input 调度失败: " + dr1.error_message);
     }
 
     // Step 2: grad_weights = dY^T * X（dY [batch,out]^T × X [batch,in] → [out,in]）
@@ -605,13 +612,13 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
     gpu::GpuTensor gpu_dw;
     if (!ctx.allocate_gpu_tensor(gpu_dw, out_features_ * in_features_, LayoutKind::image,
                                  gpu::GpuDType::fp32)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU grad_weights 分配失败");
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "backward grad_weights 分配失败");
     }
 
     rhi::compute_shader_config cfg2;
     {
-        // 变体按 bdt 轴选择（fp16 变体读 packed dy/x、写 plain fp32 dW）
+        // 变体按 dy 轴选择（fp16 变体读 packed dy/x、写 plain fp32 dW）
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_dense_backward_weight_glsl,
             gpu::shaders::k_dense_backward_weight_fp16_glsl,
@@ -636,7 +643,7 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
         {2, rhi::descriptor_type::storage_buffer, 1, 0}
     };
     if (!disp->set_shader(cfg2) || !disp->create_and_bind_descriptor_set(bindings2)) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward grad_weights 着色器设置失败");
     }
     disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
@@ -645,8 +652,9 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
 
     auto dr2 = disp->dispatch_global(static_cast<uint32_t>(out_features_ * in_features_), 1, 1);
     if (!dr2.success) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward grad_weights 调度失败: " + dr2.error_message);
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "backward grad_weights 调度失败: " + dr2.error_message);
     }
 
     // Step 3: grad_bias = sum_over_batch(dY)
@@ -654,8 +662,8 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
     gpu::GpuTensor gpu_db;
     if (!ctx.allocate_gpu_tensor(gpu_db, out_features_, LayoutKind::image,
                                  gpu::GpuDType::fp32)) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward GPU grad_bias 分配失败");
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "backward grad_bias 分配失败");
     }
 
     rhi::compute_shader_config cfg3;
@@ -682,7 +690,7 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
         {1, rhi::descriptor_type::storage_buffer, 1, 0}
     };
     if (!disp->set_shader(cfg3) || !disp->create_and_bind_descriptor_set(bindings3)) {
-        return mylib::result<Tensor>::failure(
+        return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward grad_bias 着色器设置失败");
     }
     disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
@@ -690,24 +698,68 @@ mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output
 
     auto dr3 = disp->dispatch_global(static_cast<uint32_t>(out_features_), 1, 1);
     if (!dr3.success) {
-        return mylib::result<Tensor>::failure(
-            mylib::error_code::internal_error, "backward grad_bias 调度失败: " + dr3.error_message);
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "backward grad_bias 调度失败: " + dr3.error_message);
     }
 
-    // T-P1B：参数梯度只写 GPU scratch，批内禁止 download。Epilogue 批尾 flush 读回累加。
+    // T-P1B：参数梯度只写 GPU scratch，批内禁止 download（否则下载即 flush 拆批）。
+    // Epilogue 在 end_batch_submit 之后经 flush_param_grads_to_parameters 统一读回累加。
+    // 本函数成功返回 ⇒ pending 已就绪；失败路径不设 pending（调用方回退 CPU 时自行累加）。
     gpu_pending_dw_ = std::move(gpu_dw);
     gpu_pending_db_ = std::move(gpu_db);
     has_pending_param_grads_ = true;
 
-    // 下载 grad_input（激活梯度 dX，与参数梯度 readback 解耦；旧 CPU 通道需要 CPU 张量）
-    if (!ctx.download_from_gpu(gpu_dx)) {
+    // dX 不下载：带上自己的形状 [batch, in_features] 直接返回（调用方按需读回）
+    gpu_dx.set_shape({batch, in_features_});
+    return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
+}
+
+// GPU backward（CPU 梯度通道）薄包装：上传 dy → 调 GPU 张量反向核 → 下载 dX。
+// 核代码唯一实现于 backward_gpu_tensor；本通道只负责 CPU↔GPU 边界转换（消除双份核代码）。
+// 失败时 pending 清理：backward_gpu_tensor 仅在成功路径末尾设 pending（失败路径不设，
+// 无需重复 clear）；dX 下载失败时清 pending，防调用方回退 CPU 后双重累加（对齐旧通道
+// :704-708 失败清理语义）。
+mylib::result<Tensor> DenseOperator::backward_gpu_impl(const Tensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::unavailable, "GPU 上下文不可用");
+    }
+    // 上传 dy（存储随反向锚：驻留前向缓存 dtype / 否则精度状态；OFF 恒 fp32 零变化）
+    gpu::GpuTensor gpu_dy;
+    if (!ctx.allocate_gpu_tensor(gpu_dy, grad_output.size(), LayoutKind::image,
+                                 backward_anchor_dtype())) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error, "backward GPU 上传失败");
+    }
+    gpu_dy.set_host(grad_output.values(), LayoutKind::image);
+    if (grad_output.ndim() > 0) gpu_dy.set_shape(grad_output.shape());
+    {
+        diagnostics::upload_site_scope site("dense_bwd_dy");
+        if (!ctx.upload_to_gpu(gpu_dy)) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::internal_error, "backward GPU 上传失败");
+        }
+    }
+
+    auto dx = backward_gpu_tensor(gpu_dy);
+    if (!dx.ok()) {
+        return mylib::result<Tensor>::failure(dx.error(), dx.message());
+    }
+
+    // 下载 dX（激活梯度，与参数梯度 pending readback 解耦；旧 CPU 通道需要 CPU 张量）
+    gpu::GpuTensor dl = dx.value().share_buffer();
+    if (!ctx.download_from_gpu(dl)) {
         // T-P1B：dX 下载失败 ⇒ 本层将回退 CPU；丢弃已写入的参数梯度 pending，防双重累加
         clear_pending_param_grads();
         return mylib::result<Tensor>::failure(
             mylib::error_code::internal_error, "backward GPU 下载 grad_input 失败");
     }
-    Tensor result({batch, in_features_});
-    std::copy(gpu_dx.host_data().begin(), gpu_dx.host_data().end(), result.data());
+    // 形状优先取 dX 自带 shape（[batch, in_features]，由 backward_gpu_tensor 设置）
+    Tensor result(dl.has_shape() ? dl.shape()
+                                 : std::vector<size_t>{dl.host_data().size()});
+    std::copy(dl.host_data().begin(), dl.host_data().end(), result.data());
     return mylib::result<Tensor>::success(std::move(result));
 }
 

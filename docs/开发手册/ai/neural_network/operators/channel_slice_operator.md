@@ -13,6 +13,7 @@
 - [5. 行为详解](#5-行为详解)
 - [6. 完整示例](#6-完整示例)
 - [7. 常见问题](#7-常见问题)
+- [8. 反向 GPU 通道（backward_gpu_tensor）](#8-反向-gpu-通道backward_gpu_tensor)
 
 ## 1. 模块定位
 
@@ -300,3 +301,73 @@ if (!fr.success) {
 **fp16 数据能走这个算子吗？**
 
 能。GPU 侧经 fp16_select 选 packed half 变体，前提是 src 与 dst 存储精度一致，不一致报 `invalid_argument`（"src/dst 存储精度不一致"）。
+
+## 8. 反向 GPU 通道（backward_gpu_tensor）
+
+GPU 常驻反向：dy 入 GPU、dX 不出 GPU，全程零回读。与 CPU `backward`（.cpp :73-110）语义等价，复用前向同一对 shader（`k_channel_slice_{glsl,fp16_glsl,hlsl,fp16_hlsl}`），经 push 常量读写侧互换实现梯度回填。
+
+```cpp
+mylib::result<gpu::GpuTensor> backward_gpu_tensor(const gpu::GpuTensor& grad_output) override;
+```
+
+### 8.1 依赖与守卫链
+
+- **唯一前向依赖 = `cached_src_channels_`**（`forward_device` :180 写入，与 CPU backward 同一依赖）。`forward_device` 不走 `run_gpu_forward` ⇒ `gpu_input_cache_` 恒空，因此本反向**不得**用「gpu_input_cache_ 缺失」作回退守卫（那会恒失败）；同理不需要 override `sync_cpu_backward_cache_from_gpu`（CPU backward 只需该 size_t 标量，保持基类默认 true）。
+- 无参数 ⇒ 不涉 pending，失败路径无需 `clear_pending_param_grads`。
+
+守卫表（前缀 `ChannelSlice backward`，按实现顺序）：
+
+| # | 条件（失败即拒） | 错误码 | 消息 |
+|---|---|---|---|
+| 1 | `!ctx.available()` | `unavailable` | ChannelSlice backward: GPU 上下文不可用 |
+| 2 | `!grad_output.has_gpu_buffer() \|\| n == 0` | `invalid_argument` | ChannelSlice backward: grad_output 无有效 GPU 缓冲 |
+| 3 | `!grad_output.has_shape() \|\| shape.size() != 4` | `invalid_argument` | ChannelSlice backward: grad_output 缺 4D 形状 |
+| 4 | `count_ == 0` | `invalid_argument` | ChannelSlice backward: count 未设置 |
+| 5 | `cached_src_channels_ == 0` | `invalid_argument` | ChannelSlice backward: 前向未执行，无法确定梯度宽度 |
+| 6a | `dst_off_ + count_ > grad.shape[1]` | `invalid_argument` | ChannelSlice backward: dst 通道区间越界 |
+| 6b | `src_off_ + count_ > cached_src_channels_` | `invalid_argument` | ChannelSlice backward: src 通道区间越界 |
+| 6c | `total == 0`（`B * cached_src_channels_ * HW`） | `invalid_argument` | ChannelSlice backward: 元素总数为 0 |
+| 7 | `n != B * C_dst * HW` | `invalid_argument` | ChannelSlice backward: 梯度元素数与 4D 形状不自洽 |
+| 8 | 分配失败 | `internal_error` | `ctx.last_error()` |
+| 9 | 着色器设置失败 | `internal_error` | ChannelSlice backward 着色器设置失败 |
+| 10 | 调度失败 | `internal_error` | ChannelSlice backward 调度失败: + 调度器错误消息 |
+
+守卫 5 与 CPU :78-83 同语义：宽度不能由 `src_off_ + count_` 猜——切片不达源尾部时该式偏小，会静默丢掉尾部通道梯度。
+
+### 8.2 push 映射表（读写侧互换）
+
+shader 语义不变（`dst[b, dst_off+c] = src[b, src_off+c]`，区间外 dst 写 0，线程数 = `total`），反向把**梯度当 src、新输出当 dst**并互换偏移：
+
+| push 槽 | shader 语义 | 反向注入值 |
+|---|---|---|
+| [0] | B | `grad.shape[0]` |
+| [1] | shader C_src（读侧宽） | `grad.shape[1]`（= C_dst） |
+| [2] | shader C_dst（写侧宽） | `cached_src_channels_` |
+| [3] | HW | `shape[2] * shape[3]` |
+| [4] | shader src_off（读偏移） | `dst_off_` |
+| [5] | shader dst_off（写偏移） | `src_off_` |
+| [6] | count | `count_` |
+| [7] | total（写侧全量） | `B * cached_src_channels_ * HW` |
+
+bindings：`[0] = grad_output`（作 shader src，const_cast 绑定与 copy_into_gpu 既有写法一致）、`[1] = 新输出`（作 shader dst）。dispatch 组数 = `total`。选核：四变体 + name `"channel_slice"`（与 forward 同名合法——shader 缓存键 = name + 变体轴）+ dtype 轴 = `grad_output.dtype()`；输出按 `grad_output.dtype()` 分配、`set_shape({B, cached_src_channels_, H, W})`，dispatch 成功后**不下载**直接返回。
+
+### 8.3 与 CPU backward 的等价性论证
+
+CPU backward（:100-108）：
+
+```
+out = zeros([B, C_src, H, W])，C_src = cached_src_channels_
+∀c ∈ [0, count)：out[b, src_off_+c, :] = grad[b, dst_off_+c, :]
+```
+
+GPU 侧，对写侧线程 `idx`（分解为 `b, c_dst ∈ [0, C_src), s`）：
+
+- `c_dst ∉ [src_off_, src_off_+count)` → shader 写 0 ≡ CPU 的零填充区间；
+- `c_dst ∈ [src_off_, src_off_+count)`，令 `c = c_dst - src_off_ ∈ [0, count)`，shader 读
+  `src_idx = b*C_dst*HW + (dst_off_ + c)*HW + s`（由映射 [1]=C_dst、[4]=dst_off_ 代入），
+  即 `out[b, src_off_+c, s] = grad[b, dst_off_+c, s]` ≡ CPU 拷贝行。
+
+逐分支一一对应：写侧覆盖范围 = `B * cached_src_channels_ * HW` = CPU 输出体积（守卫 7 保证读侧 `n = B * C_dst * HW` 恰为梯度体积，读不越界）；守卫 6a/6b 保证两侧区间均在各自通道维内。区间外（含 `[0, src_off_)` 与 `[src_off_+count, C_src)`）shader 显式写 0，与 CPU `std::fill` 零填充一致。∎
+
+守卫 5（前向未执行）两侧同拒；守卫 3/4/6 为 CPU 路径校验的 GPU 等价物（CPU 按 `ndim` 校验，GPU 无 ndim 概念改查 shape.size()==4）。差异仅在校验措辞与错误前缀，数值语义零差异。
+

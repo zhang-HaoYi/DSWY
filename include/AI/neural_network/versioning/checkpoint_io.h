@@ -21,6 +21,7 @@
 
 #include "mylib/result.hpp"
 #include "AI/neural_network/core/operator.h"
+#include "AI/neural_network/core/config.h"
 #include <nlohmann/json.hpp>
 
 namespace parser {
@@ -35,6 +36,18 @@ namespace AI::neural_network {
 struct CheckpointMetadata {
     int epoch = 0;          // 保存时的轮次编号（1 基）
     float avg_loss = 0.0f;  // 该轮平均损失
+};
+
+// ONNX 保存可选上下文：携带结构信息，供 A 方案（metadata mylib_config）与
+// D 方案（多输入节点按 connections 写真实父边）使用。
+// 三个字段均可空，缺省行为与旧版一致：
+// - config 空            → 不写 mylib_config 键（旧 onnx 读取方零破坏）
+// - operator_names/connections 空 → 图仍写线性链（旧版行为）
+// 传入 operator_names 时必须与 connections 成对、且与 ops 等长（拓扑序）
+struct OnnxSaveContext {
+    const NetworkConfig* config = nullptr;                  // resolved NetworkConfig（融合前结构 + 已 resolve 的 nc）
+    const std::vector<std::string>* operator_names = nullptr; // 与 ops 等长，融合后拓扑序（dag->operator_names）
+    const std::vector<Connection>* connections = nullptr;     // 融合后生效连接（dag_state->connections）
 };
 
 // 检查点读写器（静态接口）
@@ -55,21 +68,34 @@ public:
         const CheckpointMetadata* metadata = nullptr);
 
     // save_onnx：写标准 ONNX protobuf（复用 parser/onnx，graph 节点=算子、initializer=权重）
+    // ctx 非空且 config 非空 → 追加 metadata_props 键 mylib_config（resolved NetworkConfig
+    // JSON，可被 ConfigParser::parse_json 回读）；ctx->operator_names/connections 非空 →
+    // 多输入节点按 connections 写真实父边（D）；ctx 为空 → 与旧版逐字节一致（线性链、无 mylib_config）
     static mylib::result<void> save_onnx(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
         const std::string& path,
-        const CheckpointMetadata* metadata = nullptr);
+        const CheckpointMetadata* metadata = nullptr,
+        const OnnxSaveContext* ctx = nullptr);
 
     // ── 通用保存：按扩展名路由到上述三格式之一 ──
+    // ctx 仅对 .onnx 生效（json/yaml 忽略），缺省 nullptr 行为与旧版一致
     static mylib::result<void> save(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
-        const std::string& path);
+        const std::string& path,
+        const OnnxSaveContext* ctx = nullptr);
 
     // ── 通用保存（携带训练元数据）：按扩展名路由，metadata 写入根节点 ──
     static mylib::result<void> save(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
         const std::string& path,
         const CheckpointMetadata& metadata);
+
+    // ── 通用保存（训练元数据 + 结构上下文）：ctx 仅对 .onnx 生效 ──
+    static mylib::result<void> save(
+        const std::vector<std::shared_ptr<OperatorBase>>& ops,
+        const std::string& path,
+        const CheckpointMetadata& metadata,
+        const OnnxSaveContext* ctx);
 
     // ── 回读：按扩展名/魔数路由，回填各算子的 weight 参数 ──
     // 注意：ops 内的算子须已按相同结构与顺序创建（setup 过）

@@ -3,13 +3,20 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.34
-**更新日期**: 2026-10-17
+**更新日期**: 2026-10-18
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
 ## 当前要点
+
+### 异步推理流水线 AsyncInferenceEngine（2026-10-18，未提交）
+- **动机**：`run_yolov8` 实时推理原为采集→letterbox→predict→绘制严格串行，推理忙时画面冻结跳帧。
+- **`AsyncInferenceEngine`**（`include/AI/neural_network/inference/async_inference_engine.h`）：接管已构建 `InferenceEngine`，单 worker 串行 `predict`（`TensorRouter` 无锁禁并发）；输入有界 FIFO 默认深度 2、队满丢最旧（吸收抖动）；结果单槽最新覆盖 + `AsyncResult{result, frame_id}`（不改公共 `InferenceResult`）；`update_postprocess_config` 帧间热更新；`predict` try/catch 防 terminate。
+- **RHI 纯加法**：`context::make_current_on_thread()` 虚方法（GL override `glfwMakeContextCurrent`，DX12 默认 true）——worker 线程切绑 GL 上下文。
+- **demo 最新框表模式**（用户裁定）：不做帧配对，`last_detections` 成功空结果立刻清框、失败保留旧框，每迭代画在当前帧（固定分辨率 letterbox meta 每帧相同）；画面永不冻结，框滞后约一个推理周期（~40ms）。质量门 FAIL→修复→复审 PASS→真机回归→删配对；用户验收「效果很好」。
+- **硬约束**：`InferenceEngine`/`dag_trainer`/`evaluate_loss`/`run_inference_vis_` 零改动（训练器验证侧不经异步封装）。
 
 ### T7 DX12 缓冲池 LRU 驻留上限（2026-10-17，已提交）
 - **背景**：n 系列模型训练显存贴边崩溃（高危立修）；旧池精确尺寸分组且 free 只进不出，高形状多样性工况 DEFAULT 驻留单调累积。
@@ -459,7 +466,7 @@ cmake --preset x64-debug-manifest
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
 | [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考、SSE 解析器（4 格式自动识别）、LRU+TTL+磁盘持久化缓存、多后端并发池 | STATIC | [docs](docs/ai/client/) |
-| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，配置驱动）：**布局抽象**（`LayoutKind` image/sequence，注册时声明布局，DAG 构建时校验兼容性）；13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）+ **融合算子 `conv_bn_silu`**（推理态 conv→bn→silu 单 pass 融合，GPU 已生效）；**DAG 自动推导**（`fuse_conv_bn_silu` pass）+ **路由一致性**（`DAGBuildResult.connections` 保存融合后生效连接）；**注册根治**（`ensure_built_in_registered()` 幂等入口，消除 45+ 处 force_register 冗余）；**CMake 拆分**（`mylib_ai_neural_network` 独立目标）；YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器、DAGTrainer（按 connections 拓扑执行前向/反向，检测损失走整批 [B,C,H,W] 一次前向 + 逐样本损失/梯度切片 + 整批一次反向；val/test 评估走 Dataset 基类统一 `indices_by_split` 接口）、TaskAlignedAssigner 目标分配、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset、InferenceEngine DAG 模式+DFL decode+NMS、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler；**GPU 权重驻留**（Parameter 版本号置脏、conv2d/dense 权重 GPU 驻留零重传、BN 训练态统计驻留 GPU、SPPF 整链 GPU 驻留前向）；**GPU 大图切分保护**（RHI `device_info` 设备限制 + `max_tile_elements()` 16M 兜底）；**显存监控 + GL 错误链路**（`query_vram()`、大缓冲分配落盘、dispatch 错误经 `take_last_error()` 传播） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
+| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，配置驱动）：**布局抽象**（`LayoutKind` image/sequence，注册时声明布局，DAG 构建时校验兼容性）；13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）+ **融合算子 `conv_bn_silu`**（推理态 conv→bn→silu 单 pass 融合，GPU 已生效）；**DAG 自动推导**（`fuse_conv_bn_silu` pass）+ **路由一致性**（`DAGBuildResult.connections` 保存融合后生效连接）；**注册根治**（`ensure_built_in_registered()` 幂等入口，消除 45+ 处 force_register 冗余）；**CMake 拆分**（`mylib_ai_neural_network` 独立目标）；YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器、DAGTrainer（按 connections 拓扑执行前向/反向，检测损失走整批 [B,C,H,W] 一次前向 + 逐样本损失/梯度切片 + 整批一次反向；val/test 评估走 Dataset 基类统一 `indices_by_split` 接口）、TaskAlignedAssigner 目标分配、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset、InferenceEngine DAG 模式+DFL decode+NMS、**AsyncInferenceEngine 异步流水线**（单 worker 串行 predict + 有界输入队列深度 2 DropOldest + 结果单槽最新覆盖 + AsyncResult frame_id，demo 最新框表模式消费）、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler；**GPU 权重驻留**（Parameter 版本号置脏、conv2d/dense 权重 GPU 驻留零重传、BN 训练态统计驻留 GPU、SPPF 整链 GPU 驻留前向）；**GPU 大图切分保护**（RHI `device_info` 设备限制 + `max_tile_elements()` 16M 兜底）；**显存监控 + GL 错误链路**（`query_vram()`、大缓冲分配落盘、dispatch 错误经 `take_last_error()` 传播） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
 | [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
 

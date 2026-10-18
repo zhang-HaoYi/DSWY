@@ -12,6 +12,7 @@
 #include "AI/neural_network/versioning/checkpoint_io.h"
 #include "AI/neural_network/core/aligned_allocator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/runtime/dag_builder.h"   // D 方案：get_dependencies 复用父边排序口径
 #include "parser/onnx/onnx_parser.h"
 #include "parser/onnx/onnx_writer.h"
 
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <limits>
 
 namespace AI::neural_network {
 
@@ -283,7 +285,38 @@ mylib::result<void> CheckpointIO::save_yaml(
 mylib::result<void> CheckpointIO::save_onnx(
     const std::vector<std::shared_ptr<OperatorBase>>& ops,
     const std::string& path,
-    const CheckpointMetadata* metadata) {
+    const CheckpointMetadata* metadata,
+    const OnnxSaveContext* ctx) {
+    // ── A 方案 + D 方案：上下文校验与 mylib_config 序列化 ──
+    std::string mylib_config_json;   // 非空才写入 metadata_props（A）
+    if (ctx) {
+        const bool have_names = ctx->operator_names != nullptr;
+        const bool have_conns = ctx->connections != nullptr;
+        if (have_names != have_conns) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "CheckpointIO: OnnxSaveContext 不完整（operator_names 与 connections 必须成对提供）");
+        }
+        if (have_names && ctx->operator_names->size() != ops.size()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "CheckpointIO: OnnxSaveContext operator_names 数目与 ops 不一致（" +
+                std::to_string(ctx->operator_names->size()) + " / " +
+                std::to_string(ops.size()) + "）");
+        }
+        if (ctx->config) {
+            // A（主）：resolved NetworkConfig 序列化入 metadata_props 键 mylib_config，
+            // 推理侧缺外部 _config.json 时经 ConfigParser::parse_json 重建 DAG
+            auto js = ConfigParser::to_json(*ctx->config);
+            if (!js.ok()) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: mylib_config 序列化失败: " + js.message());
+            }
+            mylib_config_json = std::move(js.value());
+        }
+    }
+
     // 标准 ONNX ModelProto：节点=算子、initializer=权重、metadata_props=训练元数据
     parser::onnx::model m;
     m.ir_version = 7;
@@ -303,6 +336,10 @@ mylib::result<void> CheckpointIO::save_onnx(
 
     m.metadata_props.emplace_back("format", "mylib_ckpt");
     m.metadata_props.emplace_back("checkpoint_version", std::to_string(kVersion));
+    // A 方案：内嵌 resolved NetworkConfig（键 mylib_config，与旧分支 yolov8_onnx_io 同名先例）
+    if (!mylib_config_json.empty()) {
+        m.metadata_props.emplace_back("mylib_config", mylib_config_json);
+    }
     // 训练元数据：非空才写，保证无 metadata 时与 JSON 分支"缺省不写"语义一致
     if (metadata) {
         m.metadata_props.emplace_back("epoch", std::to_string(metadata->epoch));
@@ -313,14 +350,42 @@ mylib::result<void> CheckpointIO::save_onnx(
 
     auto g = std::make_shared<parser::onnx::graph>();
     g->name = "checkpoint";
+    // D 方案：按 connections 写真实父边时需要 names 引用（校验已保证非空且等长）
+    const bool use_real_edges = ctx && ctx->connections && ctx->operator_names;
     for (size_t i = 0; i < ops.size(); ++i) {
         const auto& op = ops[i];
         auto n = std::make_shared<parser::onnx::node>();
         n->name = "op_" + std::to_string(i);
         n->op_type = op->type();
         n->domain = "mylib";
-        // 数据输入在第 0 位，其后按参数顺序追加各 initializer 名
-        n->input.push_back(i == 0 ? "input" : "op_" + std::to_string(i - 1) + "_out");
+        if (use_real_edges) {
+            // D：数据输入 = 按 input_index 排序的真实父边（复用 DAGBuilder::get_dependencies
+            // 口径：-1 排最后、按出现序稳定）；权重 initializer 仍追加在数据输入之后
+            const auto& names = *ctx->operator_names;
+            const auto deps = runtime::DAGBuilder::get_dependencies(names[i], *ctx->connections);
+            if (deps.empty()) {
+                n->input.push_back("input");   // 无父边节点吃图唯一外部输入
+            } else {
+                for (const auto& parent : deps) {
+                    if (parent == "input") {
+                        n->input.push_back("input");
+                        continue;
+                    }
+                    auto it = std::find(names.begin(), names.end(), parent);
+                    if (it == names.end()) {
+                        return mylib::result<void>::failure(
+                            mylib::error_code::invalid_argument,
+                            "CheckpointIO: 连接引用的父算子不在导出算子列表（op_" +
+                            std::to_string(i) + " ← " + parent + "）");
+                    }
+                    n->input.push_back("op_" +
+                        std::to_string(static_cast<size_t>(it - names.begin())) + "_out");
+                }
+            }
+        } else {
+            // 旧版线性链（无上下文）：数据输入在第 0 位
+            n->input.push_back(i == 0 ? "input" : "op_" + std::to_string(i - 1) + "_out");
+        }
         const auto& params = op->parameters();
         for (size_t p = 0; p < params.size(); ++p) {
             const std::string iname =
@@ -340,7 +405,8 @@ mylib::result<void> CheckpointIO::save_onnx(
             g->initializer.push_back(std::move(ten));
         }
         // BN 推理统计（running_mean/running_var 不是 Parameter，不走 param initializer，
-        // 也不挂进节点 input——否则会破坏 load_onnx_into 的 input[k≥1] 参数对应校验）
+        // 也不挂进节点 input——load_onnx_into 对"带 initializer 的 input"按参数段
+        // op_{i}_param_{p} 校验，running 名字不合约定会触发报错）
         if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(op.get())) {
             const auto push_running = [&g](const std::string& iname,
                                            const core::aligned_vector<float>& vals) {
@@ -387,10 +453,12 @@ mylib::result<void> CheckpointIO::save_onnx(
 
 mylib::result<void> CheckpointIO::save(
     const std::vector<std::shared_ptr<OperatorBase>>& ops,
-    const std::string& path) {
+    const std::string& path,
+    const OnnxSaveContext* ctx) {
+    // ctx 仅 .onnx 生效：json/yaml 无结构上下文语义，缺省 nullptr 与旧版一致
     if (ends_with(path, ".json"))       return save_json(ops, path);
     if (ends_with(path, ".yaml") || ends_with(path, ".yml")) return save_yaml(ops, path);
-    if (ends_with(path, ".onnx"))       return save_onnx(ops, path);
+    if (ends_with(path, ".onnx"))       return save_onnx(ops, path, nullptr, ctx);
     // 未知扩展名默认按 JSON
     return save_json(ops, path);
 }
@@ -402,6 +470,18 @@ mylib::result<void> CheckpointIO::save(
     if (ends_with(path, ".json"))       return save_json(ops, path, &metadata);
     if (ends_with(path, ".yaml") || ends_with(path, ".yml")) return save_yaml(ops, path, &metadata);
     if (ends_with(path, ".onnx"))       return save_onnx(ops, path, &metadata);
+    // 未知扩展名默认按 JSON
+    return save_json(ops, path, &metadata);
+}
+
+mylib::result<void> CheckpointIO::save(
+    const std::vector<std::shared_ptr<OperatorBase>>& ops,
+    const std::string& path,
+    const CheckpointMetadata& metadata,
+    const OnnxSaveContext* ctx) {
+    if (ends_with(path, ".json"))       return save_json(ops, path, &metadata);
+    if (ends_with(path, ".yaml") || ends_with(path, ".yml")) return save_yaml(ops, path, &metadata);
+    if (ends_with(path, ".onnx"))       return save_onnx(ops, path, &metadata, ctx);
     // 未知扩展名默认按 JSON
     return save_json(ops, path, &metadata);
 }
@@ -489,21 +569,51 @@ mylib::result<void> CheckpointIO::load_onnx_into(
                 ": 文件 " + n->op_type + " / 当前 " + ops[i]->type() + "）");
         }
         auto& params = ops[i]->parameters();
-        size_t filled = 0;
-        // 下标 0 是数据输入，其后每个名字对应一个权重 initializer
-        for (size_t k = 1; k < n->input.size(); ++k) {
-            const size_t p = k - 1;
+        // D 改动后的输入布局：[数据输入0, 数据输入1, ..., 权重0, 权重1, ...]（多数据输入）
+        // 或 [数据输入, 权重...]（旧线性链）——参数回填一律按约定名 op_{i}_param_{p}
+        // 直取 initializer，不依赖 input 顺序/下标：数据边（无对应 initializer）自然跳过，
+        // 旧线性链文件的 initializer 名相同 ⇒ 向后兼容
+        const std::string param_prefix = "op_" + std::to_string(i) + "_param_";
+        // 1) 校验"带 initializer 的输入"必为参数段且下标不越界（BN running 不挂 input，
+        //    其他非参数名 initializer 挂进 input 视为文件语义非法）
+        for (const auto& in_name : n->input) {
+            if (!g.get_initializer(in_name)) continue;   // 数据边：无 initializer，跳过
+            if (in_name.rfind(param_prefix, 0) != 0) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX 输入引用了非参数 initializer: " + in_name);
+            }
+            const std::string suffix = in_name.substr(param_prefix.size());
+            size_t p = 0;
+            bool digits_ok = !suffix.empty();
+            for (char c : suffix) {
+                if (c < '0' || c > '9') { digits_ok = false; break; }
+                const size_t digit = static_cast<size_t>(c - '0');
+                if (p > (std::numeric_limits<size_t>::max() - digit) / 10) {
+                    digits_ok = false; break;
+                }
+                p = p * 10 + digit;
+            }
+            if (!digits_ok) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX 参数 initializer 命名非法: " + in_name);
+            }
             if (p >= params.size()) {
                 return mylib::result<void>::failure(
                     mylib::error_code::serialization_error,
                     "CheckpointIO: ONNX 算子参数数多于当前算子（op_" +
                     std::to_string(i) + "）");
             }
-            const auto* t = g.get_initializer(n->input[k]);
+        }
+        // 2) 按约定名逐参数回填（与 apply_json 同语义：元数一致才拷贝）
+        for (size_t p = 0; p < params.size(); ++p) {
+            const std::string iname = param_prefix + std::to_string(p);
+            const auto* t = g.get_initializer(iname);
             if (!t) {
                 return mylib::result<void>::failure(
                     mylib::error_code::serialization_error,
-                    "CheckpointIO: ONNX 缺少 initializer: " + n->input[k]);
+                    "CheckpointIO: ONNX 缺少 initializer: " + iname);
             }
             std::vector<float> vals;
             if (!t->to_floats(vals)) {
@@ -512,7 +622,6 @@ mylib::result<void> CheckpointIO::load_onnx_into(
                     "CheckpointIO: ONNX 参数无法读取为 float（op_" + std::to_string(i) +
                     " param_" + std::to_string(p) + "）");
             }
-            // 校验元数一致后回填（与 apply_json 同语义）
             auto& dst = params[p]->value().values();
             if (vals.size() != dst.size()) {
                 return mylib::result<void>::failure(
@@ -521,13 +630,6 @@ mylib::result<void> CheckpointIO::load_onnx_into(
                     " param_" + std::to_string(p) + "）");
             }
             std::copy(vals.begin(), vals.end(), dst.begin());
-            ++filled;
-        }
-        if (filled != params.size()) {
-            return mylib::result<void>::failure(
-                mylib::error_code::serialization_error,
-                "CheckpointIO: ONNX 算子参数数与当前算子不一致（op_" +
-                std::to_string(i) + "）");
         }
         // BN 推理统计回填：op_{i}_running_mean / op_{i}_running_var（与 save_onnx 对齐）
         if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(ops[i].get())) {

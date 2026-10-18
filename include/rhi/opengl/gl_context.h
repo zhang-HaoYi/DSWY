@@ -136,6 +136,19 @@ namespace opengl {
             return finish_initialization();
         }
 
+        // GL 上下文线程亲和：跨线程（如推理 worker）使用前调用，切绑到当前线程
+        bool make_current_on_thread() override {
+#ifdef USE_GLFW
+            if (!m_initialized || !m_window) {
+                return false;
+            }
+            glfwMakeContextCurrent(m_window);
+            return true;
+#else
+            return false;
+#endif
+        }
+
         void shutdown() override {
             if (!m_initialized) {
                 return;

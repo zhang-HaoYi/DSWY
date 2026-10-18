@@ -239,6 +239,167 @@ mylib::result<std::vector<Tensor>> ConcatOperator::backward_multi(const Tensor& 
 }
 
 // ==============================================================================
+// GPU 多输出常驻反向：把输出梯度按前向同一 [p][c][s] 分解拆回各输入 GPU 梯度
+// 前向的精确逆：单次 dispatch，写侧变多输出（binding 0..7=各输入梯度，8=传入梯度）
+// 成功返回的各 GpuTensor 已持 GPU 缓冲、不下载；失败（守卫/分配/dispatch）返回
+// failure，已分配的部分输出随局部 vector 析构自然释放（无 pending）。
+// ==============================================================================
+
+mylib::result<std::vector<gpu::GpuTensor>>
+ConcatOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output) {
+    // ── 守卫（前缀 "Concat backward"）──
+    auto& ctx = compute::compute_context::instance();
+    // 1. GPU 上下文不可用
+    if (!ctx.available()) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::unavailable, "Concat backward: GPU 上下文不可用");
+    }
+    // 2. 传入梯度必须持 GPU 缓冲且非空
+    const size_t n = grad_output.element_count();
+    if (!grad_output.has_gpu_buffer() || n == 0) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::invalid_argument,
+            "Concat backward: grad_output 未持 GPU 缓冲或元素数为 0");
+    }
+    // 3. 前向缓存缺失（对齐 CPU backward_multi 的同名守卫）
+    if (cached_split_sizes_.empty() || cached_input_shape_.empty()) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::invalid_argument,
+            "Concat backward: 未找到前向缓存，请先调用 forward_multi");
+    }
+    // 4. 输入数约束（对齐前向 ≤8 约束；cached_split_sizes_.size() 非空故 ≥1）
+    const size_t n_inputs = cached_split_sizes_.size();
+    if (n_inputs == 0 || n_inputs > 8) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::invalid_argument,
+            "Concat backward: 输入数超出 GPU 路径约束（1..8）");
+    }
+    // 5. dim 越界 / 元素数自洽：total_dim=Σds、total_elems=prefix*total_dim*suffix 必须 == n
+    if (dim_ < 0 || static_cast<size_t>(dim_) >= cached_input_shape_.size()) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::invalid_argument, "Concat backward: dim 超出维度范围");
+    }
+    size_t prefix = 1;
+    for (int d = 0; d < dim_; ++d) prefix *= cached_input_shape_[d];
+    size_t suffix = 1;
+    for (size_t d = static_cast<size_t>(dim_) + 1; d < cached_input_shape_.size(); ++d) {
+        suffix *= cached_input_shape_[d];
+    }
+    size_t total_dim = 0;
+    for (const auto& sz : cached_split_sizes_) total_dim += sz;
+    const size_t total_elems = prefix * total_dim * suffix;
+    if (total_elems != n) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::invalid_argument,
+            "Concat backward: 梯度元素数与前向缓存形状不自洽");
+    }
+
+    // ── 分配各输入的梯度输出（6. dtype 统一随 grad_output）──
+    const gpu::GpuDType dt = grad_output.dtype();
+    std::vector<gpu::GpuTensor> outs;
+    outs.reserve(n_inputs);
+    for (size_t i = 0; i < n_inputs; ++i) {
+        const size_t ds = cached_split_sizes_[i];
+        gpu::GpuTensor g;
+        if (!ctx.allocate_gpu_tensor(g, prefix * ds * suffix, LayoutKind::image, dt)) {
+            return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+                mylib::error_code::internal_error,
+                "Concat backward: 第 " + std::to_string(i) + " 份梯度分配失败");
+        }
+        std::vector<size_t> inp_shape = cached_input_shape_;
+        inp_shape[dim_] = ds;
+        g.set_shape(inp_shape);
+        outs.push_back(std::move(g));
+    }
+
+    // ── 一次 dispatch（与前向对称）──
+    auto* disp = ctx.dispatcher();
+    if (!disp) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::unavailable, "Concat backward: 无 GPU 调度器");
+    }
+    rhi::compute_shader_config cfg;
+    {
+        // 基名沿用后端分名旧约定（shader 缓存键只认 name），fp16 变体再加后缀；
+        // "concat_backward_*" 与前向 "concat_forward_*" 独立，勿混
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_concat_backward_glsl,
+            gpu::shaders::k_concat_backward_fp16_glsl,
+            gpu::shaders::k_concat_backward_hlsl,
+            gpu::shaders::k_concat_backward_fp16_hlsl,
+            (ctx.backend() == rhi::backend_type::directx12)
+                ? "concat_backward_hlsl" : "concat_backward_gl",
+            ctx.backend() == rhi::backend_type::directx12, dt);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    // push_constants 与前向同布局：total_dim 宿主算好（见 shader 注释）
+    const uint32_t total_dim_u = static_cast<uint32_t>(total_dim);
+    const uint32_t total_elems_u = static_cast<uint32_t>(total_elems);
+    const uint32_t suffix_u = static_cast<uint32_t>(suffix);
+    cfg.push_constants = {
+        total_elems_u,                          // [0]（grad 元素数）
+        static_cast<uint32_t>(n_inputs),        // [1]
+        total_dim_u,                            // [2]
+        suffix_u,                               // [3]
+        // [4..11]：dim_sizes[0..7]
+        static_cast<uint32_t>(cached_split_sizes_[0]),
+        n_inputs > 1 ? static_cast<uint32_t>(cached_split_sizes_[1]) : 0,
+        n_inputs > 2 ? static_cast<uint32_t>(cached_split_sizes_[2]) : 0,
+        n_inputs > 3 ? static_cast<uint32_t>(cached_split_sizes_[3]) : 0,
+        n_inputs > 4 ? static_cast<uint32_t>(cached_split_sizes_[4]) : 0,
+        n_inputs > 5 ? static_cast<uint32_t>(cached_split_sizes_[5]) : 0,
+        n_inputs > 6 ? static_cast<uint32_t>(cached_split_sizes_[6]) : 0,
+        n_inputs > 7 ? static_cast<uint32_t>(cached_split_sizes_[7]) : 0
+    };
+
+    // 描述符绑定：0-7=各输入梯度输出, 8=传入梯度
+    std::vector<rhi::descriptor_binding> bindings;
+    for (int i = 0; i < 8; ++i) {
+        bindings.push_back({static_cast<uint32_t>(i), rhi::descriptor_type::storage_buffer, 1, 0});
+    }
+    bindings.push_back({8, rhi::descriptor_type::storage_buffer, 1, 0});
+
+    if (!disp->set_shader(cfg)) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::internal_error, "Concat backward: 设置着色器失败");
+    }
+    if (!disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::internal_error, "Concat backward: 创建描述符集失败");
+    }
+
+    // 绑定输出梯度（未用的槽位绑到 grad 缓冲本体，避免 validation error——与前向
+    // 「未用输入绑输出」同型纪律）
+    for (int i = 0; i < 8; ++i) {
+        if (i < static_cast<int>(n_inputs)) {
+            disp->bind_buffer(static_cast<uint32_t>(i),
+                &outs[i].buffer(), rhi::descriptor_type::storage_buffer);
+        } else {
+            disp->bind_buffer(static_cast<uint32_t>(i),
+                &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+                rhi::descriptor_type::storage_buffer);
+        }
+    }
+    disp->bind_buffer(8,
+        &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+        rhi::descriptor_type::storage_buffer);
+
+    // dispatch：组数 = grad 元素数（每线程一个梯度元素）
+    auto dr = disp->dispatch_global(total_elems_u, 1, 1);
+    if (!dr.success) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::internal_error,
+            "Concat backward: dispatch 失败: " + dr.error_message);
+    }
+
+    // 成功：返回各 GPU 梯度（不下载）
+    return mylib::result<std::vector<gpu::GpuTensor>>::success(std::move(outs));
+}
+
+// ==============================================================================
 // GPU 多输入前向：使用 concat shader 保持 GPU 零传输拼接
 // ==============================================================================
 

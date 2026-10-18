@@ -66,6 +66,7 @@ set(AI_NEURAL_NETWORK_SOURCES
     training/training_metrics_collector.cpp
     training/training_visualizer.cpp
     inference/inference_engine.cpp
+    inference/async_inference_engine.cpp
     inference/post_processor.cpp
     data/dataset.cpp
     data/ndjson_dataset.cpp

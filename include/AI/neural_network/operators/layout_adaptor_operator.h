@@ -83,6 +83,9 @@ public:
     mylib::result<gpu::ComputeOutput>
     forward_device(const gpu::ComputeInput& in) override;
 
+    // GPU 常驻反向：复用对向 layout shader（零新 shader），dX 不出 GPU
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(const gpu::GpuTensor& grad_output) override;
+
     // 方向访问 / 设置（供 DAGBuilder 定制）
     LayoutAdaptorKind kind() const { return kind_; }
     void set_kind(LayoutAdaptorKind k) { kind_ = k; }

@@ -410,4 +410,440 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// Detect 拆分 Backward（GLSL 430）—— assemble 的严格逆映射
+// ═══════════════════════════════════════════════════════════════════════════
+// 职责：读 flat 梯度 [N, Σ(cls+reg)*sp]，按与 assemble 完全相同的
+//   gid → (n, scale, is_reg, head_local) 映射写回各头缓冲：
+//   head_buf[dst] = flat[gid]，dst = n*(is_reg?ro:co)*sp + head_local
+// 绑定：u0=flat 梯度（读）、u1..u6=cls0,reg0,cls1,reg1,cls2,reg2（写）、
+//   u7=备用（绑 flat 防 validation）。ns<3 时未用头槽由宿主绑 flat，
+//   且 scale>=ns 的写在映射循环内不可达（与 assemble 对称）。
+// 双射：assemble 每输出元素恰读一个头元素 ⇒ 逆向每 flat 元素恰写一个头
+//   元素；Σ_{s<ns} N*(co+ro)*sp[s] == total_out ⇒ 全量覆盖、无未写槽。
+// push_constants 与 assemble 完全同 11 槽布局（[0..10]，无第 12 槽）。
+// 线程数 = total_out（每 flat 元素一线程）。
+inline const char* k_detect_disassemble_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Flat { float flat_g[]; };
+layout(std430, binding = 1) buffer Cls0 { float c0[]; };
+layout(std430, binding = 2) buffer Reg0 { float r0[]; };
+layout(std430, binding = 3) buffer Cls1 { float c1[]; };
+layout(std430, binding = 4) buffer Reg1 { float r1[]; };
+layout(std430, binding = 5) buffer Cls2 { float c2[]; };
+layout(std430, binding = 6) buffer Reg2 { float r2[]; };
+layout(std430, binding = 7) buffer Spare { float spare[]; };
+
+// 【约束】uniform必须命名为push_constant_1_N，全部为int类型
+uniform int push_constant_1_0;   // total_out
+uniform int push_constant_1_1;   // N
+uniform int push_constant_1_2;   // cls_out
+uniform int push_constant_1_3;   // reg_out
+uniform int push_constant_1_4;   // reg_first
+uniform int push_constant_1_5;   // num_scales
+uniform int push_constant_1_6;   // total_per_sample
+uniform int push_constant_1_7;   // sp0
+uniform int push_constant_1_8;   // sp1
+uniform int push_constant_1_9;   // sp2
+uniform int push_constant_1_10;  // sp3
+
+void store_head(int scale, int is_reg, uint idx, float val) {
+    if (is_reg != 0) {
+        if (scale == 0) { r0[idx] = val; return; }
+        if (scale == 1) { r1[idx] = val; return; }
+        if (scale == 2) { r2[idx] = val; return; }
+        return;
+    }
+    if (scale == 0) { c0[idx] = val; return; }
+    if (scale == 1) { c1[idx] = val; return; }
+    if (scale == 2) { c2[idx] = val; return; }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    int total = push_constant_1_0;
+    int N     = push_constant_1_1;
+    int co    = push_constant_1_2;
+    int ro    = push_constant_1_3;
+    int rf    = push_constant_1_4;
+    int ns    = push_constant_1_5;
+    int tps   = push_constant_1_6;
+    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 3 || tps <= 0) return;
+    if (int(gid) >= total) return;
+
+    int sp[4];
+    sp[0] = push_constant_1_7;
+    sp[1] = push_constant_1_8;
+    sp[2] = push_constant_1_9;
+    sp[3] = push_constant_1_10;
+
+    int n   = int(gid) / tps;
+    int rem = int(gid) % tps;
+
+    int scale = 0;
+    int local = rem;
+    for (int s = 0; s < ns; ++s) {
+        int b = (co + ro) * sp[s];
+        if (b <= 0) return;
+        if (local < b) { scale = s; break; }
+        local -= b;
+        if (s == ns - 1) return;
+    }
+
+    int sps = sp[scale];
+    int cls_span = co * sps;
+    int reg_span = ro * sps;
+    int is_reg = 0;
+    int head_local = 0;
+    if (rf != 0) {
+        if (local < reg_span) { is_reg = 1; head_local = local; }
+        else { is_reg = 0; head_local = local - reg_span; }
+    } else {
+        if (local < cls_span) { is_reg = 0; head_local = local; }
+        else { is_reg = 1; head_local = local - cls_span; }
+    }
+
+    int ch = is_reg != 0 ? ro : co;
+    uint dst = uint(n) * uint(ch * sps) + uint(head_local);
+    store_head(scale, is_reg, dst, flat_g[gid]);
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Detect 拆分 Backward（DX12/HLSL）：与 GLSL 语义逐字一致
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_detect_disassemble_hlsl = R"(
+RWStructuredBuffer<float> flat_g : register(u0);
+RWStructuredBuffer<float> c0 : register(u1);
+RWStructuredBuffer<float> r0 : register(u2);
+RWStructuredBuffer<float> c1 : register(u3);
+RWStructuredBuffer<float> r1 : register(u4);
+RWStructuredBuffer<float> c2 : register(u5);
+RWStructuredBuffer<float> r2 : register(u6);
+RWStructuredBuffer<float> spare : register(u7);
+
+cbuffer DetectDisassembleParams : register(b0) {
+    int push_constant_1_0;    // total_out
+    int push_constant_1_1;    // N
+    int push_constant_1_2;    // cls_out
+    int push_constant_1_3;    // reg_out
+    int push_constant_1_4;    // reg_first
+    int push_constant_1_5;    // num_scales
+    int push_constant_1_6;    // total_per_sample
+    int push_constant_1_7;    // sp0
+    int push_constant_1_8;    // sp1
+    int push_constant_1_9;    // sp2
+    int push_constant_1_10;   // sp3
+}
+
+void store_head(int scale, int is_reg, uint idx, float val) {
+    if (is_reg != 0) {
+        if (scale == 0) { r0[idx] = val; return; }
+        if (scale == 1) { r1[idx] = val; return; }
+        if (scale == 2) { r2[idx] = val; return; }
+        return;
+    }
+    if (scale == 0) { c0[idx] = val; return; }
+    if (scale == 1) { c1[idx] = val; return; }
+    if (scale == 2) { c2[idx] = val; return; }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    int total = push_constant_1_0;
+    int N     = push_constant_1_1;
+    int co    = push_constant_1_2;
+    int ro    = push_constant_1_3;
+    int rf    = push_constant_1_4;
+    int ns    = push_constant_1_5;
+    int tps   = push_constant_1_6;
+    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 3 || tps <= 0) return;
+    if (int(gid) >= total) return;
+
+    int sp[4];
+    sp[0] = push_constant_1_7;
+    sp[1] = push_constant_1_8;
+    sp[2] = push_constant_1_9;
+    sp[3] = push_constant_1_10;
+
+    int n   = int(gid) / tps;
+    int rem = int(gid) % tps;
+
+    int scale = 0;
+    int local = rem;
+    for (int s = 0; s < ns; ++s) {
+        int b = (co + ro) * sp[s];
+        if (b <= 0) return;
+        if (local < b) { scale = s; break; }
+        local -= b;
+        if (s == ns - 1) return;
+    }
+
+    int sps = sp[scale];
+    int cls_span = co * sps;
+    int reg_span = ro * sps;
+    int is_reg = 0;
+    int head_local = 0;
+    if (rf != 0) {
+        if (local < reg_span) { is_reg = 1; head_local = local; }
+        else { is_reg = 0; head_local = local - reg_span; }
+    } else {
+        if (local < cls_span) { is_reg = 0; head_local = local; }
+        else { is_reg = 1; head_local = local - cls_span; }
+    }
+
+    int ch = is_reg != 0 ? ro : co;
+    uint dst = uint(n) * uint(ch * sps) + uint(head_local);
+    store_head(scale, is_reg, dst, flat_g[gid]);
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Detect 拆分 Backward · fp16 packed 变体（约定同 assemble P2 块）
+// 读端 unpack half、写端原子半字 pack——多头写不同缓冲无跨头竞争；
+// 同一缓冲内 odd/even 相邻共享 word，须 atomicAnd/Or（与 assemble 写端同型）。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_detect_disassemble_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Flat { uint flat_g[]; };
+layout(std430, binding = 1) buffer Cls0 { uint c0[]; };
+layout(std430, binding = 2) buffer Reg0 { uint r0[]; };
+layout(std430, binding = 3) buffer Cls1 { uint c1[]; };
+layout(std430, binding = 4) buffer Reg1 { uint r1[]; };
+layout(std430, binding = 5) buffer Cls2 { uint c2[]; };
+layout(std430, binding = 6) buffer Reg2 { uint r2[]; };
+layout(std430, binding = 7) buffer Spare { uint spare[]; };
+
+uniform int push_constant_1_0;   // total_out
+uniform int push_constant_1_1;   // N
+uniform int push_constant_1_2;   // cls_out
+uniform int push_constant_1_3;   // reg_out
+uniform int push_constant_1_4;   // reg_first
+uniform int push_constant_1_5;   // num_scales
+uniform int push_constant_1_6;   // total_per_sample
+uniform int push_constant_1_7;   // sp0
+uniform int push_constant_1_8;   // sp1
+uniform int push_constant_1_9;   // sp2
+uniform int push_constant_1_10;  // sp3
+
+float uh(uint w, uint idx) {
+    return unpackHalf2x16((idx & 1u) == 0u ? w : (w >> 16)).x;
+}
+float load_flat(uint idx) {
+    return uh(flat_g[idx >> 1], idx);
+}
+void store_head(int scale, int is_reg, uint idx, float val) {
+    uint h = packHalf2x16(vec2(val, 0.0)) & 0xFFFFu;
+    uint wi = idx >> 1;
+    bool even = (idx & 1u) == 0u;
+    if (is_reg != 0) {
+        if (scale == 0) {
+            if (even) { atomicAnd(r0[wi], 0xFFFF0000u); atomicOr(r0[wi], h); }
+            else      { atomicAnd(r0[wi], 0x0000FFFFu); atomicOr(r0[wi], h << 16); }
+            return;
+        }
+        if (scale == 1) {
+            if (even) { atomicAnd(r1[wi], 0xFFFF0000u); atomicOr(r1[wi], h); }
+            else      { atomicAnd(r1[wi], 0x0000FFFFu); atomicOr(r1[wi], h << 16); }
+            return;
+        }
+        if (scale == 2) {
+            if (even) { atomicAnd(r2[wi], 0xFFFF0000u); atomicOr(r2[wi], h); }
+            else      { atomicAnd(r2[wi], 0x0000FFFFu); atomicOr(r2[wi], h << 16); }
+            return;
+        }
+        return;
+    }
+    if (scale == 0) {
+        if (even) { atomicAnd(c0[wi], 0xFFFF0000u); atomicOr(c0[wi], h); }
+        else      { atomicAnd(c0[wi], 0x0000FFFFu); atomicOr(c0[wi], h << 16); }
+        return;
+    }
+    if (scale == 1) {
+        if (even) { atomicAnd(c1[wi], 0xFFFF0000u); atomicOr(c1[wi], h); }
+        else      { atomicAnd(c1[wi], 0x0000FFFFu); atomicOr(c1[wi], h << 16); }
+        return;
+    }
+    if (scale == 2) {
+        if (even) { atomicAnd(c2[wi], 0xFFFF0000u); atomicOr(c2[wi], h); }
+        else      { atomicAnd(c2[wi], 0x0000FFFFu); atomicOr(c2[wi], h << 16); }
+        return;
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    int total = push_constant_1_0;
+    int N     = push_constant_1_1;
+    int co    = push_constant_1_2;
+    int ro    = push_constant_1_3;
+    int rf    = push_constant_1_4;
+    int ns    = push_constant_1_5;
+    int tps   = push_constant_1_6;
+    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 3 || tps <= 0) return;
+    if (int(gid) >= total) return;
+
+    int sp[4];
+    sp[0] = push_constant_1_7;
+    sp[1] = push_constant_1_8;
+    sp[2] = push_constant_1_9;
+    sp[3] = push_constant_1_10;
+
+    int n   = int(gid) / tps;
+    int rem = int(gid) % tps;
+
+    int scale = 0;
+    int local = rem;
+    for (int s = 0; s < ns; ++s) {
+        int b = (co + ro) * sp[s];
+        if (b <= 0) return;
+        if (local < b) { scale = s; break; }
+        local -= b;
+        if (s == ns - 1) return;
+    }
+
+    int sps = sp[scale];
+    int cls_span = co * sps;
+    int reg_span = ro * sps;
+    int is_reg = 0;
+    int head_local = 0;
+    if (rf != 0) {
+        if (local < reg_span) { is_reg = 1; head_local = local; }
+        else { is_reg = 0; head_local = local - reg_span; }
+    } else {
+        if (local < cls_span) { is_reg = 0; head_local = local; }
+        else { is_reg = 1; head_local = local - cls_span; }
+    }
+
+    int ch = is_reg != 0 ? ro : co;
+    uint dst = uint(n) * uint(ch * sps) + uint(head_local);
+    store_head(scale, is_reg, dst, load_flat(gid));
+}
+)";
+
+inline const char* k_detect_disassemble_fp16_hlsl = R"(
+RWStructuredBuffer<uint> flat_g : register(u0);
+RWStructuredBuffer<uint> c0 : register(u1);
+RWStructuredBuffer<uint> r0 : register(u2);
+RWStructuredBuffer<uint> c1 : register(u3);
+RWStructuredBuffer<uint> r1 : register(u4);
+RWStructuredBuffer<uint> c2 : register(u5);
+RWStructuredBuffer<uint> r2 : register(u6);
+RWStructuredBuffer<uint> spare : register(u7);
+
+cbuffer DetectDisassembleParams : register(b0) {
+    int push_constant_1_0;    // total_out
+    int push_constant_1_1;    // N
+    int push_constant_1_2;    // cls_out
+    int push_constant_1_3;    // reg_out
+    int push_constant_1_4;    // reg_first
+    int push_constant_1_5;    // num_scales
+    int push_constant_1_6;    // total_per_sample
+    int push_constant_1_7;    // sp0
+    int push_constant_1_8;    // sp1
+    int push_constant_1_9;    // sp2
+    int push_constant_1_10;   // sp3
+}
+
+float uh(uint w, uint idx) {
+    return f16tof32(((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_flat(uint idx) {
+    return uh(flat_g[idx >> 1], idx);
+}
+void store_head(int scale, int is_reg, uint idx, float val) {
+    uint h = f32tof16(val) & 0xFFFFu;
+    uint wi = idx >> 1;
+    bool even = (idx & 1u) == 0u;
+    if (is_reg != 0) {
+        if (scale == 0) {
+            if (even) { InterlockedAnd(r0[wi], 0xFFFF0000u); InterlockedOr(r0[wi], h); }
+            else      { InterlockedAnd(r0[wi], 0x0000FFFFu); InterlockedOr(r0[wi], h << 16); }
+            return;
+        }
+        if (scale == 1) {
+            if (even) { InterlockedAnd(r1[wi], 0xFFFF0000u); InterlockedOr(r1[wi], h); }
+            else      { InterlockedAnd(r1[wi], 0x0000FFFFu); InterlockedOr(r1[wi], h << 16); }
+            return;
+        }
+        if (scale == 2) {
+            if (even) { InterlockedAnd(r2[wi], 0xFFFF0000u); InterlockedOr(r2[wi], h); }
+            else      { InterlockedAnd(r2[wi], 0x0000FFFFu); InterlockedOr(r2[wi], h << 16); }
+            return;
+        }
+        return;
+    }
+    if (scale == 0) {
+        if (even) { InterlockedAnd(c0[wi], 0xFFFF0000u); InterlockedOr(c0[wi], h); }
+        else      { InterlockedAnd(c0[wi], 0x0000FFFFu); InterlockedOr(c0[wi], h << 16); }
+        return;
+    }
+    if (scale == 1) {
+        if (even) { InterlockedAnd(c1[wi], 0xFFFF0000u); InterlockedOr(c1[wi], h); }
+        else      { InterlockedAnd(c1[wi], 0x0000FFFFu); InterlockedOr(c1[wi], h << 16); }
+        return;
+    }
+    if (scale == 2) {
+        if (even) { InterlockedAnd(c2[wi], 0xFFFF0000u); InterlockedOr(c2[wi], h); }
+        else      { InterlockedAnd(c2[wi], 0x0000FFFFu); InterlockedOr(c2[wi], h << 16); }
+        return;
+    }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    int total = push_constant_1_0;
+    int N     = push_constant_1_1;
+    int co    = push_constant_1_2;
+    int ro    = push_constant_1_3;
+    int rf    = push_constant_1_4;
+    int ns    = push_constant_1_5;
+    int tps   = push_constant_1_6;
+    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 3 || tps <= 0) return;
+    if (int(gid) >= total) return;
+
+    int sp[4];
+    sp[0] = push_constant_1_7;
+    sp[1] = push_constant_1_8;
+    sp[2] = push_constant_1_9;
+    sp[3] = push_constant_1_10;
+
+    int n   = int(gid) / tps;
+    int rem = int(gid) % tps;
+
+    int scale = 0;
+    int local = rem;
+    for (int s = 0; s < ns; ++s) {
+        int b = (co + ro) * sp[s];
+        if (b <= 0) return;
+        if (local < b) { scale = s; break; }
+        local -= b;
+        if (s == ns - 1) return;
+    }
+
+    int sps = sp[scale];
+    int cls_span = co * sps;
+    int reg_span = ro * sps;
+    int is_reg = 0;
+    int head_local = 0;
+    if (rf != 0) {
+        if (local < reg_span) { is_reg = 1; head_local = local; }
+        else { is_reg = 0; head_local = local - reg_span; }
+    } else {
+        if (local < cls_span) { is_reg = 0; head_local = local; }
+        else { is_reg = 1; head_local = local - cls_span; }
+    }
+
+    int ch = is_reg != 0 ? ro : co;
+    uint dst = uint(n) * uint(ch * sps) + uint(head_local);
+    store_head(scale, is_reg, dst, load_flat(gid));
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

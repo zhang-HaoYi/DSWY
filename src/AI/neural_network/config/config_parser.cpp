@@ -4,6 +4,7 @@
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/registry/builtin_registry.h"
+#include "message/print.hpp"
 #include <fstream>
 #include <sstream>
 #include <set>
@@ -139,6 +140,13 @@ static mylib::result<NetworkConfig> json_to_config(const nlohmann::json& j) {
         if (ds_json.contains("download_images") && ds_json["download_images"].is_boolean()) {
             config.dataset.download_images = ds_json["download_images"].get<bool>();
         }
+    }
+
+    // operator_fusion（可选，缺省 true）：算子自动融合开关。
+    // 序列化侧（to_json）恒写出该键；旧配置缺键时保持结构体默认 true，
+    // 保证推理侧回读的融合行为与训练侧一致（否则 ONNX 节点数校验可能失败）
+    if (j.contains("operator_fusion") && j["operator_fusion"].is_boolean()) {
+        config.operator_fusion = j["operator_fusion"].get<bool>();
     }
 
     return mylib::result<NetworkConfig>::success(std::move(config));
@@ -278,6 +286,91 @@ mylib::result<void> ConfigParser::validate(const NetworkConfig& config) {
     }
 
     return mylib::result<void>::success();
+}
+
+// ──────────────────────────────────────────────
+// ConfigParser::to_json —— NetworkConfig → JSON（json_to_config 的逆操作）
+// 字段口径与上方 json_to_config 各解析分支一一对应；只写出回读端支持的类型，
+// 其余类型告警跳过，保证输出一定能被 parse_json 完整读回。
+// ──────────────────────────────────────────────
+
+// 算子结构参数（std::any）→ json：与 json_to_config 的 params 解析分支对偶
+static nlohmann::json op_param_to_json(const std::string& key, const std::any& v) {
+    if (auto* p = std::any_cast<int>(&v))         return nlohmann::json(*p);
+    if (auto* p = std::any_cast<double>(&v))      return nlohmann::json(*p);
+    if (auto* p = std::any_cast<float>(&v))       return nlohmann::json(static_cast<double>(*p));
+    if (auto* p = std::any_cast<bool>(&v))        return nlohmann::json(*p);
+    if (auto* p = std::any_cast<std::string>(&v)) return nlohmann::json(*p);
+    if (auto* p = std::any_cast<std::vector<int>>(&v)) return nlohmann::json(*p);
+    print(MES::_war, "ConfigParser::to_json: 算子参数 '{}' 类型不受 parse_json 支持，序列化时跳过", key);
+    return nullptr;
+}
+
+// 损失函数参数（std::any）→ json：与 json_to_config 的 loss.params 解析分支对偶
+static nlohmann::json loss_param_to_json(const std::string& key, const std::any& v) {
+    if (auto* p = std::any_cast<std::string>(&v)) return nlohmann::json(*p);
+    if (auto* p = std::any_cast<bool>(&v))        return nlohmann::json(*p);
+    if (auto* p = std::any_cast<double>(&v))      return nlohmann::json(*p);
+    if (auto* p = std::any_cast<float>(&v))       return nlohmann::json(static_cast<double>(*p));
+    if (auto* p = std::any_cast<int>(&v))         return nlohmann::json(static_cast<double>(*p));
+    print(MES::_war, "ConfigParser::to_json: 损失参数 '{}' 类型不受 parse_json 支持，序列化时跳过", key);
+    return nullptr;
+}
+
+mylib::result<std::string> ConfigParser::to_json(const NetworkConfig& config) {
+    try {
+        nlohmann::json j;
+        j["name"] = config.name;
+        j["version"] = config.version;
+
+        j["operators"] = nlohmann::json::array();
+        for (const auto& op : config.operators) {
+            nlohmann::json jo;
+            jo["type"] = op.type;
+            jo["name"] = op.name;
+            nlohmann::json jp = nlohmann::json::object();
+            for (const auto& [key, val] : op.params) {
+                jp[key] = op_param_to_json(key, val);
+            }
+            jo["params"] = std::move(jp);
+            j["operators"].push_back(std::move(jo));
+        }
+
+        j["connections"] = nlohmann::json::array();
+        for (const auto& conn : config.connections) {
+            j["connections"].push_back({
+                {"from", conn.from}, {"to", conn.to}, {"input_index", conn.input_index}});
+        }
+
+        nlohmann::json jl;
+        jl["type"] = config.loss.type;
+        nlohmann::json jlp = nlohmann::json::object();
+        for (const auto& [key, val] : config.loss.params) {
+            jlp[key] = loss_param_to_json(key, val);
+        }
+        jl["params"] = std::move(jlp);
+        j["loss"] = std::move(jl);
+
+        nlohmann::json jd;
+        jd["type"] = config.dataset.type;
+        jd["path"] = config.dataset.path;
+        jd["images_dir"] = config.dataset.images_dir;
+        jd["img_size"] = config.dataset.img_size;
+        jd["cache_size"] = config.dataset.cache_size;
+        jd["download_images"] = config.dataset.download_images;
+        jd["fallback"] = config.dataset.fallback;
+        j["dataset"] = std::move(jd);
+
+        // 融合开关恒写出（回读端缺省 true，见 json_to_config 的 operator_fusion 分支）
+        j["operator_fusion"] = config.operator_fusion;
+
+        return mylib::result<std::string>::success(j.dump(2));
+    } catch (const std::exception& e) {
+        // nlohmann::dump 对非法 UTF-8 等可抛异常——转错误码，不穿透公共 API
+        return mylib::result<std::string>::failure(
+            mylib::error_code::serialization_error,
+            std::string("ConfigParser::to_json: 序列化失败: ") + e.what());
+    }
 }
 
 } // namespace AI::neural_network

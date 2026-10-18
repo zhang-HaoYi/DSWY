@@ -11,6 +11,7 @@
 - [3. 类型定义](#3-类型定义)
 - [4. API 参考](#4-api-参考)
 - [5. 行为详解](#5-行为详解)
+- [5.5 反向 GPU 多输出通道](#55-反向-gpu-多输出通道)
 - [6. 完整示例](#6-完整示例)
 - [7. 常见问题](#7-常见问题)
 
@@ -211,9 +212,11 @@ void collect_pending_param_grads(std::vector<gpu::GpuTensor*>& out) override;
 void finish_pending_param_grads(bool ok) override;
 void clear_pending_param_grads() override;
 bool sync_cpu_backward_cache_from_gpu() override;
+mylib::result<std::vector<gpu::GpuTensor>>
+backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output) override;
 ```
 
-`forward_multi_device` 全 GPU 输入时 6 个（或 depth=3 的分支链）头经 `forward_device` 驻留前向，再用 [../gpu/shaders/detect_assemble_shader.md](../gpu/shaders/detect_assemble_shader.md) 的组装核拼成与 CPU 同布局的 1D logits，不下载。非全 GPU 或任一环节失败走唯一出口回退纯 CPU `forward_multi`。反向阶段 1 仍走 CPU `backward_multi`，`sync_cpu_backward_cache_from_gpu` 先补各头 CPU 反向缓存。
+`forward_multi_device` 全 GPU 输入时 6 个（或 depth=3 的分支链）头经 `forward_device` 驻留前向，再用 [../gpu/shaders/detect_assemble_shader.md](../gpu/shaders/detect_assemble_shader.md) 的组装核拼成与 CPU 同布局的 1D logits，不下载。非全 GPU 或任一环节失败走唯一出口回退纯 CPU `forward_multi`。反向可走 GPU 常驻多输出通道（`backward_gpu_multi_tensor`，见 §5.5）；失败由 dag_trainer `clear_pending` 后回退 CPU `backward_multi`，`sync_cpu_backward_cache_from_gpu` 负责回退前补各头 CPU 反向缓存。
 
 GPU 路径典型错误：
 
@@ -265,6 +268,48 @@ scale2: [reg 或 cls 块][另一块] * H2*W2
 ### 5.4 backward 兼容接口语义
 
 `backward(const Tensor&)` 返回全零梯度占位，不报错也不回传。DAG 训练链调 `backward_multi`。误用兼容接口不会崩，但上游拿不到梯度。
+
+### 5.5 反向 GPU 多输出通道
+
+`backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)` 覆写 `GpuOperator` 虚接口，承接 dag_trainer R4 的 `bwd_gpu_multi` 块：flat 梯度在 GPU 上拆回各头 → 6 链 GPU 反向 → 逐尺度求和，全程不出 GPU。失败返回 `failure`，trainer `clear_pending_param_grads` 下沉清理已写 pending 后回退 CPU `backward_multi`。
+
+#### 三阶段流程
+
+| 阶段 | 内容 | 关键点 |
+|---|---|---|
+| A 拆分 | 分配 `ns` 对头梯度 GPU 张量（`N*co*sp` / `N*ro*sp`），`k_detect_disassemble_*` 单次 dispatch | 与 assemble 同 11 槽 push_constants；绑定 u0=flat、u1..u6=六头、u7=备用绑 flat |
+| B 链反向 | 逐尺度 `cls_heads_[s]` / `reg_heads_[s]` 的 `backward_gpu_tensor`（串行提交） | depth=1 为 Conv2d；depth=3 为 BranchComposite 逆序子链委托；任一失败整体失败 |
+| C 求和 | `ElementwiseAddOperator::add_gpu(dx_cls, dx_reg)` → `result[s]` | 输出 `set_shape(cached_input_shapes_[s])`，与 CPU result 同形 |
+
+#### 守卫（前缀 `"DetectHead backward"`）
+
+| 失败点 | 错误码 | 消息要点 |
+|---|---|---|
+| GPU 上下文不可用 | `unavailable` | GPU 上下文不可用 |
+| grad 无 GPU 缓冲 / 元素数 0 | `invalid_argument` | grad_output 未持 GPU 缓冲或元素数为 0 |
+| `cached_input_shapes_` 空 | `invalid_argument` | 未找到前向缓存，请先调用 forward_multi |
+| heads 空 | `invalid_argument` | 算子未 setup |
+| 尺度数 0 或 >3 | `invalid_argument` | GPU 多输出反向支持尺度数 1..3（disassemble 绑定仅 6 头槽） |
+| `grad_size < total` | `invalid_argument` | 梯度规模不一致（与 CPU :640-645 同构） |
+| 头梯度分配 / set_shader / 描述符 / dispatch 失败 | `internal_error` / `unavailable` | 对应阶段消息 |
+| 子头 `backward_gpu_tensor` 失败或降级 | 透传 / `invalid_argument` | cls_heads[s] / reg_heads[s] 失败 |
+| `add_gpu` 失败 | 透传 | 第 s 尺度 dx 累加失败 |
+
+dtype 不单独拒绝：fp16 走 assemble 同款 `pick_shader` 变体轴（路线 A packed half + 原子半字 pack）。
+
+#### 拆分双射论证
+
+assemble 前向：每输出元素 `y[gid]` 恰读一个头元素 `head[scale,is_reg][n*(ch*sps)+head_local]`。  
+disassemble 逆向：同一 `gid→(n,scale,is_reg,head_local)` 映射，改为 `head_buf[dst] = flat[gid]`。  
+尺寸守恒：`Σ_{s<ns} N*(co+ro)*sp[s] == total_out`（与 `total` 同式）⇒ 每 flat 元素恰写一个头槽位、每个已用头缓冲元素恰被写一次，**双射全量覆盖**，分配后无需预清零。`ns<3` 时未用头槽由宿主绑 flat，且映射循环内 `scale` 恒 `< ns`，shader 不写未用槽。
+
+#### 与 CPU 等价性
+
+拆分布局与 CPU `backward_multi` 阶段 1 完全同构（样本外层 + 尺度内层 + `[reg|cls]` 块序）；阶段 B 每头输入梯度与 CPU 子头 `backward` 语义对应（GPU 常驻实现）；阶段 C 求和与 CPU `add` 同形。子头参数梯度经 GPU pending → 既有 `flush_param_grads_to_parameters` 钩子批尾读回，与 trainer Epilogue 接线一致。
+
+#### 钩子下沉与 BranchComposite
+
+`BranchCompositeOperator`（cpp 匿名 ns，depth=3 分支容器）补 `backward_gpu_tensor`：逆序子链委托（末层 Conv1x1 → CBS → CBS），照 `ConvBnSiLUOperator::backward_gpu_tensor` 模式；不需自身 `gpu_input_cache_`（子链各自持有前向缓存）。GPU 钩子（prologue/flush/collect/finish/clear/sync）已递归下沉各带参层，DetectHead 侧钩子继续逐 sub 转发。
 
 ## 6. 完整示例
 

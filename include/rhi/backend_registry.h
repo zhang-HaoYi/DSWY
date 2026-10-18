@@ -38,6 +38,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <functional>
+#include <vector>
 
 namespace rhi {
 

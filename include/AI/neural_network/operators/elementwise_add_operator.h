@@ -70,6 +70,13 @@ public:
     mylib::result<gpu::ComputeOutput>
     forward_multi_device(const std::vector<gpu::ComputeInput>& inputs) override;
 
+    // GPU 多输出反向：两支路梯度均为传入梯度本身。零 dispatch 共享缓冲返回
+    //（两份 GpuTensor share 同一底层 buffer）——GPU 侧梯度累加全为 add_gpu 函数式
+    // 非原地（分配新 out、输入只读），共享不会互污；CPU 版深拷贝因 CPU 侧存在
+    // 就地累加路径，语义差异已在手册注明。
+    mylib::result<std::vector<gpu::GpuTensor>> backward_gpu_multi_tensor(
+        const gpu::GpuTensor& grad_output) override;
+
     // GPU 逐元素相加助手：out = sanitize(a + b)，全程不出 GPU（零下载/上传）
     // 供 DAGTrainer 反向梯度累加复用（无需算子实例）；校验上下文可用、两输入均有 GPU 缓冲、
     // 元素数非 0 且一致，失败返回 failure 而非静默

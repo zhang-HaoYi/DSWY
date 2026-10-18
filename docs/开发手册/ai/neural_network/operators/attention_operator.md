@@ -1,8 +1,8 @@
 # attention_operator
 
 > 模块文件：include/AI/neural_network/operators/attention_operator.h（声明）+ src/AI/neural_network/operators/attention_operator.cpp（实现）
-> 职责：多头自注意力算子，完成 QKV 投影、缩放点积注意力、输出投影的前向与反向，带 4 个可训练参数和 dropout。
-> 交叉链接：[../README.md](../README.md)、[../core/operator.md](../core/operator.md)、[../basic/parameter.md](../basic/parameter.md)、[../core/gemm.md](../core/gemm.md)、[../registry/operator_registry.md](../registry/operator_registry.md)
+> 职责：多头自注意力算子，完成 QKV 投影、缩放点积注意力、输出投影的前向与反向，带 4 个可训练参数和 dropout；支持 GPU 常驻前向/反向（fp32）。
+> 交叉链接：[../README.md](../README.md)、[../core/operator.md](../core/operator.md)、[../basic/parameter.md](../basic/parameter.md)、[../core/gemm.md](../core/gemm.md)、[../registry/operator_registry.md](../registry/operator_registry.md)、[../gpu/gpu_operator.md](../gpu/gpu_operator.md)、[../gpu/shaders/](../gpu/shaders/)
 
 ## 目录
 
@@ -13,6 +13,7 @@
 - [5. 行为详解](#5-行为详解)
 - [6. 完整示例](#6-完整示例)
 - [7. 常见问题](#7-常见问题)
+- [8. GPU 前向/反向通道](#8-gpu-前向反向通道)
 
 ## 1. 模块定位
 
@@ -32,7 +33,7 @@ AttentionOperator 是有状态可训练算子，按 sequence 布局处理 `[B, T
 1. 可训练参数 4 个：`qkv_weight_` 形状 `[3E, E]`、`qkv_bias_` 形状 `[3E]`、`out_weight_` 形状 `[E, E]`、`out_bias_` 形状 `[E]`，其中 `E = embed_dim`。
 2. 前向缓存输入、q/k/v 头视图、softmax 输出 A、合并头上下文与 dropout 掩码，反向直接消费这些缓存。
 3. dropout 施加在 softmax 输出上，训练态且 `dropout > 0` 时启用，掩码为固定种子生成，数值可复现。
-4. 头文件注明不支持 GPU，未声明 `forward_device`。
+4. 多继承 `OperatorBase + gpu::GpuOperator`：`supports_gpu()==true`，提供 `forward_device` / `backward_gpu_tensor` 全链 GPU 驻留（fp32；详见 §8）。
 5. 全程 `mylib::result`，不抛异常。
 
 ## 2. 引入方式与依赖
@@ -48,6 +49,7 @@ attention_operator.h
 ├── #include "AI/neural_network/core/operator.h"      → OperatorBase / OperatorConfig / LayoutKind
 ├── #include "AI/neural_network/core/tensor.h"        → Tensor
 ├── #include "AI/neural_network/basic/parameter.h"    → Parameter
+├── #include "AI/neural_network/gpu/gpu_operator.h"   → GpuOperator / GpuTensor / ComputeInput/Output
 ├── #include <vector>
 └── #include <random>
 ```
@@ -58,10 +60,15 @@ attention_operator.h
 attention_operator.cpp
 ├── #include "AI/neural_network/operators/attention_operator.h"
 ├── #include "AI/neural_network/core/gemm.h"          → core::gemm
+├── #include "AI/neural_network/compute/compute_context.h"
+├── #include "AI/neural_network/compute/gpu_path_telemetry.h"
+├── #include "AI/neural_network/gpu/shaders/attention_shader.h"
+├── #include "AI/neural_network/gpu/shaders/dense_shader.h"
+├── #include "AI/neural_network/gpu/shaders/fp16_select.h"
 ├── #include <algorithm> <any> <cmath> <limits> <random>
 ```
 
-链接目标为静态库 `mylib_ai_neural_network`。模块不依赖 OpenCV、GPU 运行时或着色器头。
+链接目标为静态库 `mylib_ai_neural_network`。GPU 路径依赖 RHI 上下文与 attention/dense 着色器头（header-only）。
 
 ## 3. 类型定义
 
@@ -322,3 +329,111 @@ auto br = attn.backward(g);
 **参数梯度会自动清零吗？**
 
 不会。`add_grad_inplace` 纯累积，每个 batch 的梯度加到上一次之上。清零用 `Parameter::zero_grad`，注意其语义细节见 [../basic/parameter.md](../basic/parameter.md)。
+
+## 8. GPU 前向/反向通道
+
+### 8.1 入口与继承
+
+`AttentionOperator` 多继承 `OperatorBase + gpu::GpuOperator`：
+
+| 钩子 | 行为 |
+|---|---|
+| `supports_gpu()` | 恒 `true`（核可用性由 `gpu_kernel_supported()` 按结构参数判断） |
+| `forward_device(in)` | `run_gpu_forward` → 成功返回 GPU 结果；失败 `note_gpu_fallback` + CPU `forward` |
+| `forward_gpu_impl` | 全链 GPU 前向（QKV/输出投影 dense GEMM + scores/softmax/context 专属 kernel） |
+| `backward_gpu_tensor` | 全链 GPU 反向（dX 不出 GPU；4 参数梯度写 pending） |
+| `warm_prologue_params` | 批前 `ensure_params_on_gpu`（version 未变零字节） |
+| `flush_param_grads_to_parameters` | 批尾下载 4 个 pending 并 `add_grad_inplace` |
+| `collect/finish_pending_param_grads` | N3 全网 multi 下载协作 |
+| `clear_pending_param_grads` | 失败回退前丢弃 pending（防双重累加） |
+| `sync_cpu_backward_cache_from_gpu` | CPU 回退时下载 GPU 中间量重建 `cached_x_/q_/k_/v_/attn_/merged_` |
+
+### 8.2 守卫清单（失败 → `forward_device` 回退 CPU / `backward_gpu_tensor` 交调用方回退）
+
+**前向 `forward_gpu_impl`**：
+
+1. GPU 上下文可用
+2. 输入带 3D shape `[B,T,C]`，`C==embed_dim`，`element_count==B*T*C`
+3. 仅 fp32 存储（fp16 变体后补，守卫拒绝）
+4. 非「训练态且 dropout>0」（GPU 未实现掩码，回退 CPU）
+5. `ensure_params_on_gpu` 成功
+
+**反向 `backward_gpu_tensor`**：
+
+1. GPU 上下文可用
+2. `grad_output` 持有效 GPU 缓冲且非空
+3. `gpu_input_cache_` + `gpu_qkv_cache_` + `gpu_attn_cache_` + `gpu_merged_cache_` 齐全
+4. 梯度元素数与 embed_dim / 前向缓存一致；`B*T` 可从输入 shape 恢复
+5. 仅 fp32 存储（dy 与前向输入缓存）
+6. 非训练态 dropout
+
+### 8.3 Kernel 列表与映射
+
+着色器头：`include/AI/neural_network/gpu/shaders/attention_shader.h`（GLSL + HLSL 双份）。
+
+| Kernel | 阶段 | 绑定 | 语义 |
+|---|---|---|---|
+| `k_dense_forward_*`（复用 dense） | 前向 | X/W/b/Y | QKV 投影与输出投影：`Y = X@W^T+b`，batch=`B*T` |
+| `k_attn_scores_*` | 前向 | qkv, scores | `S[b,h,t,t']=scale·Σ_d Q·K`，scale=`1/sqrt(hd)` |
+| `k_attn_softmax_*` | 前向 | scores, attn | 行 softmax，**减 max 数值稳定**（与 CPU 对齐） |
+| `k_attn_context_*` | 前向 | attn, qkv, merged | `M[b,t,h·hd+d]=Σ A·V`，直接写合并头布局 |
+| `k_dense_backward_input_*`（复用） | 反向 | dY, W → dX | `dMerged=dOut@W_out`；`dX=dQKV@W_qkv` |
+| 内联 `dctx_scatter` | 反向 | dMerged, dCtx | 通道布局 → 多头视图 |
+| `k_attn_bwd_dattn_*` | 反向 | dCtx, qkv, dAttn | `dA=dCtx@V^T` |
+| `k_attn_bwd_dv_*` | 反向 | attn, dCtx, dV | `dV=A^T@dCtx` |
+| `k_attn_bwd_dsoftmax_*` | 反向 | attn, dAttn, dScores | `dS=scale·A⊙(dA−Σ(A⊙dA))` |
+| `k_attn_bwd_dq_*` | 反向 | dScores, qkv, dQ | `dQ=dS@K` |
+| `k_attn_bwd_dk_*` | 反向 | dScores, qkv, dK | `dK=dS^T@Q` |
+| `k_attn_bwd_scatter_dqkv_*` | 反向 | dQ/dK/dV, dQKV | 多头 → 通道段拼接 |
+| `k_dense_backward_weight_*`（复用） | 反向 | dY, X → dW | `dW_qkv=dQKV^T@X`；`dW_out=Merged^T@dOut` |
+| `k_dense_backward_bias_*`（复用） | 反向 | dY → db | `db_qkv=sum dQKV`；`db_out=sum dOut` |
+
+多头 reshape 在 scores/context/scatter kernel 内按 `feat=h·hd+d` 隐式完成，无独立 permute kernel。
+
+### 8.4 权重驻留与 pending 生命周期
+
+**`ensure_params_on_gpu(layout, dtype)`**：四参数（qkv_w/qkv_b/out_w/out_b）版本联合键；version/尺寸/dtype 未变则零重传。`warm_prologue_params` 在批前调用。
+
+**pending（T-P1B）**：
+
+```
+backward_gpu_tensor 成功末尾：
+  gpu_pending_dwqkv_ / dbqkv_ / dwo_ / dbo_ ← move；has_pending_ = true
+  （批内禁止 download）
+
+批尾 Epilogue：
+  flush_param_grads_to_parameters() → 逐个 download → finish(true)
+  collect_pending → 4 指针 → 全网 multi download → finish(ok)
+
+失败回退：
+  clear_pending_param_grads() 在 GPU 失败、调用方回退 CPU 之前调用
+  （防「GPU 已 pending + CPU 再 add_grad」双重累加）
+```
+
+### 8.5 `sync_cpu_backward_cache_from_gpu`
+
+GPU 前向不填 `cached_q_/k_/v_/attn_/merged_`（仅 `cached_x_` 在 from_cpu 时免费拷贝）。CPU 回退时：
+
+1. 下载 `gpu_input_cache_` / `gpu_qkv_cache_` / `gpu_attn_cache_` / `gpu_merged_cache_`
+2. 由 QKV 按 `feat=h·hd+d` 重建多头 q/k/v
+3. 原样拷贝 attn / merged / x；`cached_mask_` 清空（GPU 路径无 dropout）
+
+### 8.6 数学等价性（与 CPU 对齐）
+
+| 步骤 | CPU | GPU | 等价性 |
+|---|---|---|---|
+| QKV/输出投影 | `core::gemm` + 转置 | dense `Y=X@W^T+b` | 同一公式；W 行主序 `[out,in]` 与 dense 约定一致 |
+| scores | gemm 后乘 scale | kernel 内 `scale·Σ Q·K` | 乘法结合律；`scale=1/sqrt(hd)` 同源 |
+| softmax | 减 max → exp → 归一 | 同结构（k_attn_softmax） | 逐 token 对齐；GPU 用 `inversesqrt` |
+| context | `A@v` 后 scatter | kernel 直写 `merged[t,h·hd+d]` | 同一索引公式 |
+| dS | `A⊙(dA−dot)·scale` | `k_attn_bwd_dsoftmax` | 同式；dropout≡1（GPU 无掩码） |
+| dQ/dK/dV | gemm + 转置 | 四个 attention kernel | 矩阵乘定义一致 |
+| 参数梯度 | 累积批 | dense bwd_weight/bias（batch=`B*T`） | sum_batch 口径一致 |
+
+浮点求和顺序可能造成 ULP 级差异；训练态 dropout 与 fp16 走 CPU 保证位级路径。
+
+### 8.7 已知边界
+
+- fp16 存储变体未实现（守卫拒绝 → 回退 CPU），后续按 dense 的 `pick_shader` 四变体扩展。
+- 训练态 dropout 未实现 GPU 掩码，守卫拒绝 → 回退 CPU。
+- `sync` 重建 CPU 头视图为 O(B·T·E) 下载+拷贝，仅在真正 CPU 回退时发生一次。

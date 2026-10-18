@@ -123,6 +123,13 @@ public:
     // 当前后端类型
     rhi::backend_type backend() const { return backend_; }
 
+    // 将 GPU 上下文 make_current 到当前线程（GL 线程亲和；DX12 基类默认 no-op true）。
+    // 跨线程消费 GPU（如 AsyncInferenceEngine worker）前在目标线程调用一次。
+    // 未初始化或切绑失败返回 false。
+    bool make_current_on_thread() {
+        return context_ && context_->make_current_on_thread();
+    }
+
     // 访问设备与调度器
     std::shared_ptr<rhi::device> device() const { return device_; }
     rhi::compute_shader_dispatcher* dispatcher() const { return dispatcher_.get(); }

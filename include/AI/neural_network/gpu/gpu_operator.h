@@ -193,6 +193,15 @@ public:
             mylib::error_code::unavailable, "算子无 GPU 张量反向实现");
     }
 
+    // 多输出 GPU 常驻反向：单输入梯度进、按输入数拆成多份 GPU 梯度出。
+    // 多输入算子（concat/elementwise_add 等）覆写；默认失败→调用方回退 CPU backward_multi。
+    // 契约：返回 vector.size() 必须与前向输入数一致；各 GpuTensor 已持 GPU 缓冲、不下载。
+    virtual mylib::result<std::vector<GpuTensor>> backward_gpu_multi_tensor(
+        const GpuTensor& /*grad_output*/) {
+        return mylib::result<std::vector<GpuTensor>>::failure(
+            mylib::error_code::unavailable, "算子无 GPU 多输出反向实现");
+    }
+
 protected:
     // 子类是否提供 GPU 核
     virtual bool gpu_kernel_supported() const { return false; }

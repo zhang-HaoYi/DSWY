@@ -233,6 +233,7 @@ private:
     std::unique_ptr<DAGState> dag_state_;   ///< DAG 构建结果
     std::shared_ptr<LossBase> loss_fn_;     ///< 损失函数
     NetworkConfig config_;                  ///< 保存的网络配置（供 run(cfg) 自动创建数据集）
+    NetworkConfig resolved_config_;         ///< build() 内 resolve 后的配置（nc 实测值/detect_head 移除，融合前结构）——ONNX 导出 mylib_config（A 方案）来源
     bool inference_mode_ = false;           ///< 推理模式开关（控制 forward_once 是否清 router）
     std::string dataset_root_;              ///< 数据集根目录（COCO 路径推导，供 vis_dir 默认值使用）
     compute::compute_device device_ = compute::compute_device::CPU;  ///< 当前训练设备（供 forward_impl_ GPU 路由）

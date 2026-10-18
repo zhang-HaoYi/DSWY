@@ -425,4 +425,193 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
         gpu::ComputeOutput::gpu_result(std::move(gpu_out), LayoutKind::image));
 }
 
+// ==============================================================================
+// GPU 常驻反向：复用对向 layout shader（零新 shader），dX 不出 GPU
+// ==============================================================================
+//
+// 关键洞察：两个方向互为精确逆置换 ⇒ 反向直接复用对向前向 shader：
+//   IMAGE_TO_SEQ 反向（grad[B,T,C]→dx[B,C,H,W]）= k_layout_seq_to_image 语义
+//   SEQ_TO_IMAGE 反向（grad[B,C,H,W]→dx[B,T,C]）= k_layout_image_to_seq 语义
+//
+// 等价性论证（对齐 CPU backward :181-220）：
+//   CPU IMAGE_TO_SEQ backward：o[b*C*T + c*T + t] += g[b*T*C + t*C + c]
+//   —— 因置换无重复映射（每 (b,c,t) 恰一个原像），+= 等价 =；
+//   k_layout_seq_to_image 的 out[b,c,h,w]=in[b,t,c]（t=h*W+w）与之逐 token 对应
+//   （T=H*W）。SEQ_TO_IMAGE 同理对偶。
+//
+// 反向不依赖 gpu_input_cache_（forward_device 不走 run_gpu_forward ⇒ 该缓存恒空），
+// 只依赖前向标量缓存 cached_b_/c_/h_/w_/t_（forward_device :334-338/:416-420 写入）。
+// 无参数无 pending；不覆写 sync——CPU backward 依赖标量缓存 + cached_input_
+// （batchless 判定）；GPU 前向后 cached_input_ 为空的回退残余为既有已知问题
+// （质量门 P2 挂账），sync 覆写留后续轮。
+mylib::result<gpu::GpuTensor> LayoutAdaptorOperator::backward_gpu_tensor(
+    const gpu::GpuTensor& grad_output) {
+    auto& ctx = compute::compute_context::instance();
+
+    // 守卫 1：GPU 上下文不可用
+    if (!ctx.available()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "LayoutAdaptor backward GPU: GPU 上下文不可用");
+    }
+
+    // 守卫 2：无有效 GPU 缓冲或空元素（对齐 silu/channel_slice 同款契约校验）
+    const size_t n = grad_output.element_count();
+    if (!grad_output.has_gpu_buffer() || n == 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "LayoutAdaptor backward GPU: grad_output 无有效 GPU 缓冲");
+    }
+
+    // 守卫 3：缺少前向标量缓存（对齐 CPU backward :172-175）
+    if (cached_c_ == 0 || cached_t_ <= 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "LayoutAdaptor backward GPU: 缺少前向缓存");
+    }
+
+    // 守卫 4：fp16 存储输入明确失败回退（对齐 forward_device :248-252，无 fp16 变体）
+    if (grad_output.dtype() == gpu::GpuDType::fp16) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "LayoutAdaptor backward GPU: fp16 存储输入（变体属 P3），回退 CPU");
+    }
+
+    const size_t B = cached_b_;
+    const size_t C = cached_c_;
+    const size_t H = static_cast<size_t>(cached_h_);
+    const size_t W = static_cast<size_t>(cached_w_);
+    const size_t T = static_cast<size_t>(cached_t_);
+
+    // 守卫 4b：空间尺寸（CPU 前向 seq→image 不写 cached_h_/w_（:133-134 恒 0）；
+    // 该情形 cached_input_ 必在（CPU 前向产物）⇒ 拒绝后回退 CPU 必然正确）
+    if (cached_h_ <= 0 || cached_w_ <= 0) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "LayoutAdaptor backward GPU: 缺少空间尺寸缓存，回退 CPU");
+    }
+
+    // 守卫 5：元素数校验（B*T*C = B*C*H*W，两方向同一校验式）
+    if (n != B * T * C) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "LayoutAdaptor backward GPU: 梯度元素数与前向缓存不一致");
+    }
+
+    // 守卫 6：形状秩校验——按 kind_ 定反向梯度应有的布局秩
+    //   IMAGE_TO_SEQ 反向 grad 应为 3D [B,T,C]；SEQ_TO_IMAGE 反向 grad 应为 4D [B,C,H,W]
+    if (!grad_output.has_shape()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "LayoutAdaptor backward GPU: grad_output 缺形状信息");
+    }
+    const size_t expect_rank = (kind_ == LayoutAdaptorKind::IMAGE_TO_SEQ) ? 3u : 4u;
+    if (grad_output.shape().size() != expect_rank) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "LayoutAdaptor backward GPU: grad_output 形状秩与方向不匹配");
+    }
+
+    auto* disp = ctx.dispatcher();
+    const bool is_dx12 = (ctx.backend() == rhi::backend_type::directx12);
+
+    if (kind_ == LayoutAdaptorKind::IMAGE_TO_SEQ) {
+        // ── IMAGE_TO_SEQ 反向：grad[B,T,C] → dx[B,C,H,W]，复用 k_layout_seq_to_image ──
+        const uint32_t total = static_cast<uint32_t>(B * C * H * W);
+
+        gpu::GpuTensor gpu_dx;
+        if (!ctx.allocate_gpu_tensor(gpu_dx, total, LayoutKind::image)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "LayoutAdaptor backward GPU: 输出分配失败");
+        }
+
+        rhi::compute_shader_config cfg;
+        cfg.shader_source = is_dx12
+            ? gpu::shaders::k_layout_seq_to_image_hlsl
+            : gpu::shaders::k_layout_seq_to_image_glsl;
+        cfg.entry_point = "main";
+        cfg.local_size_x = 256;
+        // 同源同名合法：与前向 SEQ_TO_IMAGE 共用管线缓存
+        cfg.name = "layout_seq_to_image";
+        cfg.push_constants = {
+            static_cast<uint32_t>(B), static_cast<uint32_t>(C),
+            static_cast<uint32_t>(H), static_cast<uint32_t>(W),
+            total
+        };
+
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, 0},
+            {1, rhi::descriptor_type::storage_buffer, 1, 0}
+        };
+        if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "LayoutAdaptor backward GPU: 设置着色器失败");
+        }
+        // binding[0]=grad（作 shader src）、[1]=新分配 dx
+        disp->bind_buffer(0,
+            &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+            rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+
+        auto dr = disp->dispatch_global(total, 1, 1);
+        if (!dr.success) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error,
+                "LayoutAdaptor backward GPU: dispatch 失败: " + dr.error_message);
+        }
+
+        gpu_dx.set_layout(LayoutKind::image);
+        gpu_dx.set_shape({B, C, H, W});
+        return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
+    }
+
+    // ── SEQ_TO_IMAGE 反向：grad[B,C,H,W] → dx[B,T,C]，复用 k_layout_image_to_seq ──
+    const uint32_t total = static_cast<uint32_t>(B * T * C);
+
+    gpu::GpuTensor gpu_dx;
+    if (!ctx.allocate_gpu_tensor(gpu_dx, total, LayoutKind::sequence)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "LayoutAdaptor backward GPU: 输出分配失败");
+    }
+
+    rhi::compute_shader_config cfg;
+    cfg.shader_source = is_dx12
+        ? gpu::shaders::k_layout_image_to_seq_hlsl
+        : gpu::shaders::k_layout_image_to_seq_glsl;
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    // 同源同名合法：与前向 IMAGE_TO_SEQ 共用管线缓存
+    cfg.name = "layout_image_to_seq";
+    cfg.push_constants = {
+        static_cast<uint32_t>(B), static_cast<uint32_t>(C),
+        static_cast<uint32_t>(H), static_cast<uint32_t>(W),
+        total
+    };
+
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0}
+    };
+    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error, "LayoutAdaptor backward GPU: 设置着色器失败");
+    }
+    // binding[0]=grad（作 shader src）、[1]=新分配 dx
+    disp->bind_buffer(0,
+        &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+        rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(total, 1, 1);
+    if (!dr.success) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::internal_error,
+            "LayoutAdaptor backward GPU: dispatch 失败: " + dr.error_message);
+    }
+
+    gpu_dx.set_layout(LayoutKind::sequence);
+    gpu_dx.set_shape({B, T, C});
+    return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
+}
+
 } // namespace AI::neural_network::operators

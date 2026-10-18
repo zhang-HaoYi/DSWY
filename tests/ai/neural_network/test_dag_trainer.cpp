@@ -9,6 +9,9 @@
 #include "AI/neural_network/registry/loss_operators.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/config/yolov8_presets.h"
+#include "AI/neural_network/runtime/dag_builder.h"   // e2e：重建同构 DAG 承接 load 回读
+#include "AI/neural_network/versioning/checkpoint_io.h"
+#include "parser/onnx/onnx_parser.h"                 // e2e：解析导出产物 metadata/父边
 // P2-③：MES::set_output_callback 捕获 autocast@CPU no-op 告警
 #include "message/print.hpp"
 
@@ -732,6 +735,116 @@ DEBUG_TEST_F(dag_trainer_fixture, autocast_cpu_warns_and_matches_off) {
               << " | off[0]=" << (losses_off.empty() ? -1.0f : losses_off[0])
               << " on[0]=" << (losses_on.empty() ? -1.0f : losses_on[0])
               << " | 期望 war_on>=1 且 loss 逐位相等" << std::endl;
+}
+
+// ==============================================================================
+// A+D 方案 e2e：DAGTrainer 导出 ONNX 携带 mylib_config（A）+ connections 真实父边（D）
+// 判据：
+//   ① t_export_final.onnx metadata 含 mylib_config，ConfigParser::parse_json 重建后
+//      name/operators/connections/operator_fusion 与传入 build 的配置等价；
+//   ② 图父边来自 connections（dense1→relu1 ⇒ op_1 数据输入=op_0_out，非线性链臆写）；
+//   ③ 用 DAGBuilder 重建同构 DAG 承接 load_into 回读成功且权重非零
+//      （D 改动后 load 按约定名回填，在真实导出产物上仍然兼容）。
+// ==============================================================================
+DEBUG_TEST_F(dag_trainer_fixture, export_onnx_embeds_config_and_parent_edges) {
+    auto config = make_dense_relu_config();   // operator_fusion=false，2 算子线性链
+
+    training::DAGTrainer trainer;
+    auto build_result = trainer.build(config);
+    DEBUG_EXPECT_TRUE(build_result.ok());
+    if (!build_result.ok()) return;
+
+    VectorDataset ds(4, 4, 8);
+
+    scoped_temp_dir out_guard("mylib_test_dag_export_");
+    DEBUG_EXPECT_TRUE(out_guard.ok());
+    if (!out_guard.ok()) return;
+
+    training::TrainConfig cfg;
+    cfg.epochs = 1;
+    cfg.batch_size = 4;
+    cfg.device = compute::compute_device::CPU;
+    cfg.log_every = 0;
+    cfg.seed = 42;
+    cfg.optimizer = "sgd";
+    cfg.learning_rate = 0.01f;
+    cfg.lr_scheduler_type = "none";
+    cfg.save_every = 0;                        // 只测 onnx 导出（best+final 两点）
+    cfg.checkpoint_dir = out_guard.path().string();
+    cfg.model_name = "t_export";
+    cfg.export_cfg.enabled = true;
+    cfg.export_cfg.formats = {"onnx"};
+
+    auto run_result = trainer.run(ds, cfg);
+    DEBUG_EXPECT_TRUE(run_result.ok());
+    if (!run_result.ok()) return;
+    DEBUG_EXPECT_TRUE(run_result.value().ok);
+
+    const auto onnx_path = out_guard.path() / "t_export_final.onnx";
+    DEBUG_EXPECT_TRUE(std::filesystem::exists(onnx_path));
+    if (!std::filesystem::exists(onnx_path)) return;
+
+    auto parsed = parser::onnx::parse_from_file(onnx_path.string());
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok()) return;
+
+    // ① mylib_config 内嵌 + parse_json 等价回读
+    const std::string* jc = parsed.value().get_metadata("mylib_config");
+    DEBUG_EXPECT_TRUE(jc != nullptr && !jc->empty());
+    if (!jc || jc->empty()) return;
+    auto back = ConfigParser::parse_json(*jc);
+    DEBUG_EXPECT_TRUE(back.ok());
+    if (!back.ok()) return;
+    const NetworkConfig& b = back.value();
+    DEBUG_EXPECT_EQ(b.name, config.name);
+    DEBUG_EXPECT_EQ(b.operators.size(), config.operators.size());
+    DEBUG_EXPECT_EQ(b.connections.size(), config.connections.size());
+    if (b.operators.size() == config.operators.size()) {
+        for (size_t k = 0; k < config.operators.size(); ++k) {
+            DEBUG_EXPECT_EQ(b.operators[k].name, config.operators[k].name);
+            DEBUG_EXPECT_EQ(b.operators[k].type, config.operators[k].type);
+        }
+    }
+    if (b.connections.size() == config.connections.size()) {
+        for (size_t k = 0; k < config.connections.size(); ++k) {
+            DEBUG_EXPECT_EQ(b.connections[k].from, config.connections[k].from);
+            DEBUG_EXPECT_EQ(b.connections[k].to, config.connections[k].to);
+            DEBUG_EXPECT_EQ(b.connections[k].input_index, config.connections[k].input_index);
+        }
+    }
+    DEBUG_EXPECT_TRUE(b.operator_fusion == config.operator_fusion);
+
+    // ② 父边来自 connections：op_0 吃外部 input、op_1 吃 op_0_out
+    const auto* g = parsed.value().graph.get();
+    DEBUG_EXPECT_TRUE(g != nullptr && g->node.size() == config.operators.size());
+    if (g && g->node.size() == 2 && g->node[0] && g->node[1]) {
+        DEBUG_EXPECT_EQ(g->node[0]->input[0], std::string("input"));
+        DEBUG_EXPECT_EQ(g->node[1]->input[0], std::string("op_0_out"));
+        // 数据边计数：各节点恰 1 条（relu 无参、dense 权重挂 input 但均有 initializer）
+        DEBUG_EXPECT_EQ(g->node[1]->input.size(), static_cast<size_t>(1));
+        DEBUG_EXPECT_EQ(g->node[0]->input.size(), static_cast<size_t>(3)); // 1 数据 + 2 权重
+    }
+
+    // ③ 重建同构 DAG 承接 load 回读，权重非零（回填真实生效）
+    // （全限定避免 runtime 与 mylib::runtime 命名空间撞名歧义）
+    auto dag2 = AI::neural_network::runtime::DAGBuilder::build(config);
+    DEBUG_EXPECT_TRUE(dag2.ok());
+    if (!dag2.ok()) return;
+    auto lr = CheckpointIO::load_into(onnx_path.string(), dag2.value()->operators);
+    DEBUG_EXPECT_TRUE(lr.ok());
+    if (!lr.ok()) return;
+    bool any_nonzero = false;
+    for (auto& op : dag2.value()->operators) {
+        for (auto* p : op->parameters()) {
+            for (float v : p->value().values()) {
+                if (v != 0.0f) { any_nonzero = true; break; }
+            }
+        }
+    }
+    DEBUG_EXPECT_TRUE(any_nonzero);
+    std::cout << "[A+D] export: mylib_config=" << (jc ? jc->size() : 0)
+              << "B ops=" << b.operators.size() << " conns=" << b.connections.size()
+              << " load_ok weights_nonzero=" << any_nonzero << std::endl;
 }
 
 // ==============================================================================

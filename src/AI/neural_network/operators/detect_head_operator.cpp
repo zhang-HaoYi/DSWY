@@ -14,12 +14,15 @@
 // - forward_multi_device（N2 阶段 1）：全 GPU 输入时 6 个 1x1 头经
 //   forward_device 驻留 + detect_assemble shader 组装；非全 GPU / GPU 失败
 //   回退纯 CPU 多输入（C1），不改 loss 公式 / TAA 语义
+// - backward_gpu_multi_tensor：GPU 常驻多输出反向——disassemble 拆分 +
+//   6 链 GPU 反向 + add_gpu 求和；失败回退 CPU backward_multi
 // - dfl_decode：对 reg_max 维分布做 softmax 加权求和，解码为 bbox 坐标
 // - nms：标准非极大值抑制（按 class_id 分组，IoU 抑制）
 // - 全程 mylib::result，不抛异常
 
 #include "AI/neural_network/operators/detect_head_operator.h"
 #include "AI/neural_network/operators/conv_bn_silu_operator.h"
+#include "AI/neural_network/operators/elementwise_add_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
@@ -189,6 +192,58 @@ public:
             }
         }
         return true;
+    }
+
+    // ── GPU 常驻反向：逆序子链委托（照 ConvBnSiLU 模式）──
+    // 不需自身 gpu_input_cache_：子链各自持有前向缓存；参数梯度由各层写 GPU
+    // pending，经本容器钩子递归 collect/flush。任一层无 GPU 或失败即整体失败。
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override {
+        auto& ctx = compute::compute_context::instance();
+        if (!ctx.available()) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::unavailable, "DetectBranch GPU 反向: 上下文不可用");
+        }
+        if (!grad_output.has_gpu_buffer() || grad_output.element_count() == 0) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::invalid_argument,
+                "DetectBranch GPU 反向: grad_output 无有效 GPU 缓冲");
+        }
+        const auto& subs = sub_operators();
+        if (subs.empty()) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::invalid_argument, "DetectBranch GPU 反向: 算子未构建");
+        }
+        // 设备一致性：与 forward_device 同向下发（反向入口不过 gpu_enabled() 门）
+        for (auto& sub : subs) {
+            if (auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get())) {
+                gop->set_compute_device(compute_device());
+            }
+        }
+        // 逆序委托：末层 → 首层；返回最终 g = 分支输入侧梯度
+        auto g = grad_output;
+        for (size_t ri = subs.size(); ri-- > 0;) {
+            auto* gop = dynamic_cast<gpu::GpuOperator*>(subs[ri].get());
+            if (!gop) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::unavailable,
+                    "DetectBranch GPU 反向: 层[" + std::to_string(ri) + "] 不支持 GPU");
+            }
+            auto r = gop->backward_gpu_tensor(g);
+            if (!r.ok()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    r.error(), "DetectBranch GPU 反向: 层[" + std::to_string(ri) +
+                    "] 失败: " + r.message());
+            }
+            if (!r.value().has_gpu_buffer()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::invalid_argument,
+                    "DetectBranch GPU 反向: 层[" + std::to_string(ri) +
+                    "] 返回非 GPU 张量");
+            }
+            g = std::move(r).value();
+        }
+        return mylib::result<gpu::GpuTensor>::success(std::move(g));
     }
 };
 
@@ -784,6 +839,239 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
     }
 
     return mylib::result<std::vector<Tensor>>::success(std::move(result));
+}
+
+// ==============================================================================
+// backward_gpu_multi_tensor：GPU 常驻多输出反向（三阶段）
+// 阶段 A：disassemble shader 把 flat 梯度拆回各尺度 cls/reg 头梯度（双射全量覆盖）
+// 阶段 B：逐尺度 cls/reg 子链 GPU 反向（depth=1 Conv2d / depth=3 BranchComposite）
+// 阶段 C：ElementwiseAddOperator::add_gpu 逐尺度求和 → result[s]
+// 失败即整体失败（trainer clear_pending 下沉清理已写 pending）；成功返回 ns 份
+// 持 GPU 缓冲的输入侧梯度（不下载）。
+// ==============================================================================
+
+mylib::result<std::vector<gpu::GpuTensor>>
+DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output) {
+    auto fail = [](mylib::error_code ec, const std::string& msg)
+        -> mylib::result<std::vector<gpu::GpuTensor>> {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(ec, msg);
+    };
+
+    // ── 守卫（前缀 "DetectHead backward"）──
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return fail(mylib::error_code::unavailable,
+                    "DetectHead backward: GPU 上下文不可用");
+    }
+    if (!grad_output.has_gpu_buffer() || grad_output.element_count() == 0) {
+        return fail(mylib::error_code::invalid_argument,
+                    "DetectHead backward: grad_output 未持 GPU 缓冲或元素数为 0");
+    }
+    if (cached_input_shapes_.empty()) {
+        return fail(mylib::error_code::invalid_argument,
+                    "DetectHead backward: 未找到前向缓存，请先调用 forward_multi");
+    }
+    if (cls_heads_.empty() || reg_heads_.empty()) {
+        return fail(mylib::error_code::invalid_argument,
+                    "DetectHead backward: 算子未 setup");
+    }
+    const size_t n_inputs = cached_input_shapes_.size();
+    // disassemble 绑定仅 6 头槽（3 尺度）；assemble 前向支持 ns<=4，但本反向
+    // 路径按任务绑定面限 3 尺度——4 尺度仍走 CPU backward_multi
+    if (n_inputs == 0 || n_inputs > 3) {
+        return fail(mylib::error_code::invalid_argument,
+                    "DetectHead backward: GPU 多输出反向支持尺度数 1..3，当前 " +
+                    std::to_string(n_inputs));
+    }
+
+    // 与 CPU backward_multi 同构的几何计算
+    const size_t N = cached_input_shapes_[0][0];
+    const size_t cls_out = static_cast<size_t>(num_classes_);
+    const size_t reg_out = static_cast<size_t>(reg_max_) * 4;
+    const bool reg_first = (block_order_ == "reg_first");
+    std::vector<size_t> sp(n_inputs);
+    size_t total = 0;
+    for (size_t s = 0; s < n_inputs; ++s) {
+        sp[s] = cached_input_shapes_[s][2] * cached_input_shapes_[s][3];
+        total += N * (cls_out + reg_out) * sp[s];
+    }
+    const size_t grad_size = grad_output.element_count();
+    if (grad_size < total) {
+        return fail(mylib::error_code::invalid_argument,
+                    "DetectHead backward: 梯度规模不一致（" +
+                    std::to_string(grad_size) + " < " + std::to_string(total) + "）");
+    }
+    size_t total_per_sample = 0;
+    for (size_t s = 0; s < n_inputs; ++s) {
+        total_per_sample += (cls_out + reg_out) * sp[s];
+    }
+    if (total > 0x7fffffffull) {
+        return fail(mylib::error_code::invalid_argument,
+                    "DetectHead backward: 梯度总长非法");
+    }
+
+    // ── 阶段 A：分配 6 个头梯度 + dispatch disassemble ──
+    // 双射：assemble 每输出元素恰读一个头元素 ⇒ 逆向每 flat 元素恰写一个头
+    // 元素；Σ_{s<ns} N*(co+ro)*sp[s] == total_out ⇒ 头缓冲全量覆盖，无需预清零。
+    const gpu::GpuDType dt = grad_output.dtype();
+    std::vector<gpu::GpuTensor> cls_g(n_inputs), reg_g(n_inputs);
+    for (size_t s = 0; s < n_inputs; ++s) {
+        if (!ctx.allocate_gpu_tensor(cls_g[s], N * cls_out * sp[s],
+                                     LayoutKind::image, dt)) {
+            return fail(mylib::error_code::internal_error,
+                        "DetectHead backward: 第 " + std::to_string(s) +
+                        " 尺度 cls 头梯度分配失败");
+        }
+        if (!ctx.allocate_gpu_tensor(reg_g[s], N * reg_out * sp[s],
+                                     LayoutKind::image, dt)) {
+            return fail(mylib::error_code::internal_error,
+                        "DetectHead backward: 第 " + std::to_string(s) +
+                        " 尺度 reg 头梯度分配失败");
+        }
+    }
+
+    auto* disp = ctx.dispatcher();
+    if (!disp) {
+        return fail(mylib::error_code::unavailable, "DetectHead backward: 无 dispatcher");
+    }
+
+    rhi::compute_shader_config cfg;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_detect_disassemble_glsl,
+            gpu::shaders::k_detect_disassemble_fp16_glsl,
+            gpu::shaders::k_detect_disassemble_hlsl,
+            gpu::shaders::k_detect_disassemble_fp16_hlsl,
+            (ctx.backend() == rhi::backend_type::directx12)
+                ? "detect_disassemble_hlsl" : "detect_disassemble_gl",
+            ctx.backend() == rhi::backend_type::directx12, dt);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    std::vector<uint32_t> sp_pc(4, 0);
+    for (size_t i = 0; i < n_inputs && i < 4; ++i) {
+        sp_pc[i] = static_cast<uint32_t>(sp[i]);
+    }
+    // push_constants 与 assemble 完全同 11 槽布局
+    cfg.push_constants = {
+        static_cast<uint32_t>(total),              // [0]
+        static_cast<uint32_t>(N),                  // [1]
+        static_cast<uint32_t>(cls_out),            // [2]
+        static_cast<uint32_t>(reg_out),            // [3]
+        reg_first ? 1u : 0u,                       // [4]
+        static_cast<uint32_t>(n_inputs),           // [5]
+        static_cast<uint32_t>(total_per_sample),   // [6]
+        sp_pc[0], sp_pc[1], sp_pc[2], sp_pc[3]     // [7..10]
+    };
+
+    // 绑定：u0=flat（读）、u1..u6=cls0,reg0,cls1,reg1,cls2,reg2（写）、u7=备用
+    std::vector<rhi::descriptor_binding> bindings;
+    for (int i = 0; i < 8; ++i) {
+        bindings.push_back({static_cast<uint32_t>(i),
+                            rhi::descriptor_type::storage_buffer, 1, 0});
+    }
+    if (!disp->set_shader(cfg)) {
+        return fail(mylib::error_code::internal_error,
+                    "DetectHead backward: 设置拆分着色器失败");
+    }
+    if (!disp->create_and_bind_descriptor_set(bindings)) {
+        return fail(mylib::error_code::internal_error,
+                    "DetectHead backward: 创建拆分描述符集失败");
+    }
+
+    // u0 = flat 梯度（只读语义，仍绑 storage_buffer）
+    disp->bind_buffer(0,
+        &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+        rhi::descriptor_type::storage_buffer);
+    // u1..u6 = 各头梯度；ns<3 的未用槽绑 flat 防 validation（shader 映射不写）
+    for (int slot = 1; slot <= 6; ++slot) {
+        const size_t scale = static_cast<size_t>(slot - 1) / 2;
+        const bool is_reg = ((slot - 1) % 2) == 1;
+        gpu::GpuTensor* dst = nullptr;
+        if (scale < n_inputs) {
+            dst = is_reg ? &reg_g[scale] : &cls_g[scale];
+        }
+        if (dst && dst->has_gpu_buffer()) {
+            disp->bind_buffer(static_cast<uint32_t>(slot),
+                &dst->buffer(), rhi::descriptor_type::storage_buffer);
+        } else {
+            disp->bind_buffer(static_cast<uint32_t>(slot),
+                &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+                rhi::descriptor_type::storage_buffer);
+        }
+    }
+    // u7 = 备用
+    disp->bind_buffer(7,
+        &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
+        rhi::descriptor_type::storage_buffer);
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(total), 1, 1);
+    if (!dr.success) {
+        return fail(mylib::error_code::internal_error,
+                    "DetectHead backward: 拆分 dispatch 失败: " + dr.error_message);
+    }
+
+    // ── 阶段 B：逐尺度 6 链 GPU 反向（串行提交；GPU 批内 dispatch 本身并行）──
+    // depth=1 头为 Conv2d（有 backward_gpu_tensor）；depth=3 为 BranchComposite
+    // （本文件内补的逆序子链委托）。任一失败整体失败，trainer 会 clear_pending。
+    for (size_t s = 0; s < n_inputs; ++s) {
+        auto run_head = [&](OperatorBase* head, const gpu::GpuTensor& g,
+                            const char* tag) -> mylib::result<gpu::GpuTensor> {
+            auto* gop = dynamic_cast<gpu::GpuOperator*>(head);
+            if (!gop) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::unavailable,
+                    "DetectHead backward: " + std::string(tag) + "[" +
+                    std::to_string(s) + "] 不支持 GPU");
+            }
+            // 设备一致性：与 forward_multi_device 同向下发
+            gop->set_compute_device(compute_device());
+            auto r = gop->backward_gpu_tensor(g);
+            if (!r.ok()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    r.error(), "DetectHead backward: " + std::string(tag) + "[" +
+                    std::to_string(s) + "] 失败: " + r.message());
+            }
+            if (!r.value().has_gpu_buffer()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::invalid_argument,
+                    "DetectHead backward: " + std::string(tag) + "[" +
+                    std::to_string(s) + "] 返回非 GPU 张量");
+            }
+            return r;
+        };
+        auto rc = run_head(cls_heads_[s].get(), cls_g[s], "cls_heads");
+        if (!rc.ok()) {
+            return fail(rc.error(), rc.message());
+        }
+        auto rr = run_head(reg_heads_[s].get(), reg_g[s], "reg_heads");
+        if (!rr.ok()) {
+            return fail(rr.error(), rr.message());
+        }
+        // 暂存回向量（阶段 C 求和）——move 到局部保持缓冲保活
+        cls_g[s] = std::move(rc).value();
+        reg_g[s] = std::move(rr).value();
+    }
+
+    // ── 阶段 C：逐尺度 dx_cls + dx_reg → result[s] ──
+    std::vector<gpu::GpuTensor> result;
+    result.reserve(n_inputs);
+    for (size_t s = 0; s < n_inputs; ++s) {
+        auto sum = ElementwiseAddOperator::add_gpu(cls_g[s], reg_g[s]);
+        if (!sum.ok()) {
+            return fail(sum.error(),
+                        "DetectHead backward: 第 " + std::to_string(s) +
+                        " 尺度 dx 累加失败: " + sum.message());
+        }
+        gpu::GpuTensor out = std::move(sum).value();
+        // 输出形状与 CPU result 同形（cached_input_shapes_[s]）
+        out.set_shape(cached_input_shapes_[s]);
+        result.push_back(std::move(out));
+    }
+
+    return mylib::result<std::vector<gpu::GpuTensor>>::success(std::move(result));
 }
 
 // ==============================================================================

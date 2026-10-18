@@ -254,6 +254,10 @@ mylib::result<void> DAGTrainer::build(const NetworkConfig& config,
     for (int i = 0; i < static_cast<int>(dag_state_->dag->operator_names.size()); ++i) {
         dag_state_->name_to_index[dag_state_->dag->operator_names[i]] = i;
     }
+    // 保存 resolve 后配置（nc 实测值 + detect_head 移除，融合前结构）——
+    // ONNX 导出时经 OnnxSaveContext 写入 mylib_config（A 方案），供推理侧缺
+    // 外部 _config.json 时重建 DAG；与 config_（原始配置）区分
+    resolved_config_ = resolved_config;
 
     // 3. 从 config.loss 通过 LossRegistry 创建 loss_fn
     if (resolved_config.loss.type.empty()) {
@@ -345,6 +349,14 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                           autocast_gpu);
 
     auto& operators = dag_state_->dag->operators;
+
+    // ── ONNX 导出结构上下文（A+D）：config = resolve 后配置（融合前结构 + nc 实测值），
+    // operator_names/connections = 融合后生效拓扑（与 operators 向量一一对应）——
+    // 导出图连线必须用融合后序，不能用原始 config.operators 序（融合/移除会错位）──
+    OnnxSaveContext onnx_ctx;
+    onnx_ctx.config = &resolved_config_;
+    onnx_ctx.operator_names = &dag_state_->dag->operator_names;
+    onnx_ctx.connections = &dag_state_->connections;
 
     // 配置驱动分配器：将 cfg 的可选显式覆盖 + assigner_params 下发到 Yolov8Loss。
     // 优先级 = cfg.assigner_params（程序最高）> cfg 可选字段（显式覆盖，仅本次）
@@ -1351,7 +1363,9 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
 
             { // R9 归因（第二轮细拆）：CPU 反向路径独占计时——grad_in 取回/旧
               // run_gpu_backward 通道/CPU backward_multi 与上游梯度合并（内部
-              // bwd_drain/close_drain 自动扣除）
+              // bwd_drain/close_drain 自动扣除）。R4 P2-④：其间的 GPU 多输出常驻
+              // 反向段已另立独占键 bwd_gpu_multi（本作用域内嵌套，析构自动扣除
+              // ⇒ 本桶残差不再吞 GPU 多输出段；既有键零挪动）。
                 attr_segment_timer attr_cpu("bwd_cpu_path");
             // CPU 侧取值：CPU 优先，CPU 侧无则自行从 GPU 侧取回一次（get_as_cpu）。
             // 值语义（非引用）：get_as_cpu 可能返回下载得到的临时张量。
@@ -1465,6 +1479,149 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             }
             }  // ← R9 bwd_old_channel 计时结束
 
+            // ── GPU 多输出常驻反向尝试（concat 等多输入算子）──
+            // 位置：CPU backward_multi 块之前；失败（基类默认接口/守卫/dispatch）落到
+            // 下方 CPU 路径从头算（GPU 侧未写出任何上游 ⇒ 无双重累加）。
+            // use_gpu==false 时整段不执行 ⇒ 纯 CPU 训练行为零变化。
+            bool gpu_multi_done = false;
+            { // R4 P2-④ 归因桶纯度：GPU 多输出常驻反向段独占计时键 bwd_gpu_multi
+              //（嵌套于 bwd_cpu_path 内、析构自动扣除 ⇒ 本桶残差不再吞 GPU 多输出段；
+              // 纯观测零语义，既有键位置零挪动，R9 纪律）。
+                attr_segment_timer attr_multi("bwd_gpu_multi");
+            if (use_gpu && op->supports_gpu()) {
+                if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                    auto& ctx = compute::compute_context::instance();
+                    gpu::GpuTensor g_grad;
+                    bool have_grad = false;
+
+                    // ① 设备一致性（复用）：本层梯度已在 GPU 上 → 零传输共享
+                    //（与单输入路径 ① 同构；多输入算子 deps>1，但本层自身梯度仍是单份）
+                    if (ctx.available() && dag_state_->grad_router.has_compute(op_name)) {
+                        const auto& co = dag_state_->grad_router.get_compute(op_name);
+                        if (co.has_gpu()) {
+                            g_grad = co.gpu.share_buffer();
+                            have_grad = true;
+                        }
+                    }
+                    // ② 设备一致性（自上传）：GPU 侧无 → **关批窗口**预上传（对齐单输入路径 ②）
+                    // P2-① 台账噪声门：仅多输入（deps>1）才自上传——单输入双通道失败者
+                    // 仍可试 backward_gpu_multi_tensor（基类默认失败零成本），但不再做
+                    // 白白自上传（单输入的梯度自上传已由单输入路径 ② 负责）。
+                    if (deps.size() > 1 && !have_grad && ctx.available() &&
+                        dag_state_->grad_router.has(op_name)) {
+                        const Tensor& g_cpu = dag_state_->grad_router.get(op_name);
+                        const gpu::GpuDType gdt = gop->backward_anchor_dtype();
+                        if (g_cpu.size() > 0 && g_cpu.ndim() > 0 &&
+                            ctx.allocate_gpu_tensor(g_grad, g_cpu.size(), LayoutKind::image, gdt)) {
+                            g_grad.set_host(g_cpu.values(), LayoutKind::image);
+                            g_grad.set_shape(g_cpu.shape());
+                            end_batch_for_cpu_b("bwd_multi_grad");
+                            {
+                                compute::compute_context::upload_batch_scope one(ctx);
+                                diagnostics::upload_site_scope site("bwd_multi_grad");
+                                have_grad = ctx.upload_to_gpu(g_grad);
+                            }
+                            if (have_grad) {
+                                // 驻留到 grad_router.compute，后续同名梯度零传输复用；
+                                // 保留 CPU 侧（与单输入路径 ② 同型，不 erase）
+                                dag_state_->grad_router.store_compute(
+                                    op_name,
+                                    gpu::ComputeOutput::gpu_result(g_grad, LayoutKind::image));
+                            }
+                        }
+                    }
+                    // ③ 两侧皆无 ⇒ 落到下方 CPU backward_multi，不 continue、不报错
+                    if (have_grad) {
+                        ensure_batch_for_gpu_b();
+                        auto gbm = gop->backward_gpu_multi_tensor(g_grad);
+                        diagnostics::note_gpu_resident_backward(
+                            (op->type() + "_multi").c_str(), gbm.ok());
+                        if (gbm.ok()) {
+                            // 逐份写回上游：三态同单输入路径，但全部走 GPU 权威写回
+                            //（store_gpu_authoritative = store_compute + erase_cpu，X1 成对不变量）
+                            auto& parts = gbm.value();
+                            const size_t n_parts = std::min(parts.size(), deps.size());
+                            for (size_t pi = 0; pi < n_parts; ++pi) {
+                                const std::string& upstream_name = deps[pi];
+                                auto& part = parts[pi];
+                                bool accumulated = false;
+                                if (dag_state_->grad_router.has_compute(upstream_name) &&
+                                    dag_state_->grad_router.get_compute(upstream_name).has_gpu()) {
+                                    const auto& prev =
+                                        dag_state_->grad_router.get_compute(upstream_name);
+                                    auto sum = operators::ElementwiseAddOperator::add_gpu(
+                                        prev.gpu, part);
+                                    if (sum.ok()) {
+                                        store_gpu_authoritative(upstream_name,
+                                            gpu::ComputeOutput::gpu_result(sum.value(), prev.layout));
+                                        accumulated = true;
+                                    }
+                                }
+                                if (!accumulated && dag_state_->grad_router.has(upstream_name)) {
+                                    // 上游仅 CPU 权威：关批取回 + 上传 + GPU 累加（同单输入 case2）
+                                    end_batch_for_cpu_b("bwd_multi_accum");
+                                    // R4 P2-③：下载站点台账对齐单输入对应点（:1299-1301 的
+                                    // bwd_case2_accum 惯例），记为 bwd_multi_case2。
+                                    const Tensor up_cpu = [&]() {
+                                        diagnostics::download_site_scope site("bwd_multi_case2");
+                                        return dag_state_->grad_router.get_as_cpu(upstream_name);
+                                    }();
+                                    gpu::GpuTensor up_gpu;
+                                    if (up_cpu.size() > 0 && up_cpu.ndim() > 0 &&
+                                        ctx.allocate_gpu_tensor(up_gpu, up_cpu.size(),
+                                                                 LayoutKind::image, part.dtype())) {
+                                        up_gpu.set_host(up_cpu.values(), LayoutKind::image);
+                                        up_gpu.set_shape(up_cpu.shape());
+                                        {
+                                            compute::compute_context::upload_batch_scope one(ctx);
+                                            diagnostics::upload_site_scope site("bwd_multi_accum");
+                                            if (ctx.upload_to_gpu(up_gpu)) {
+                                                auto sum = operators::ElementwiseAddOperator::add_gpu(
+                                                    up_gpu, part);
+                                                if (sum.ok()) {
+                                                    store_gpu_authoritative(upstream_name,
+                                                        gpu::ComputeOutput::gpu_result(
+                                                            sum.value(), LayoutKind::image));
+                                                    accumulated = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!accumulated) {
+                                    // ④ 首次写入：仅当两侧皆无梯度才写；已有梯度而累加
+                                    // 失败则保留旧值 + 告警（同单输入路径；本份数贡献丢弃）
+                                    if (!dag_state_->grad_router.has(upstream_name)) {
+                                        store_gpu_authoritative(upstream_name,
+                                            gpu::ComputeOutput::gpu_result(part, LayoutKind::image));
+                                    } else {
+                                        print(MES::_war, "DAGTrainer: " + upstream_name +
+                                              " GPU 多输出梯度累加失败（既有梯度保留，本层贡献未合并）");
+                                    }
+                                }
+                            }
+                            // gbm 成功即提交（与单输入路径同：累加失败只丢该份贡献、不回退
+                            // CPU —— 部分份数可能已写出，回退会造成双重累加）
+                            gpu_multi_done = true;
+                        } else {
+                            // T-P1B C1（对齐单输入路径 :1347/:1450 的失败清理语义）：
+                            // 丢弃本层已写入的 pending 参数梯度，防「GPU 部分成功
+                            // pending + 随后 CPU 再累加」双重累加。当前仅 Concat 覆写
+                            // 且无参 ⇒ no-op，护住后续 elementwise_add 等带参实现。
+                            gop->clear_pending_param_grads();
+                            // 失败：未写出任何上游 ⇒ 落到下方 CPU backward_multi
+                            // 从头算（无双重累加）
+                            diagnostics::note_gpu_fallback(
+                                op->type().c_str(),
+                                "backward_once: backward_gpu_multi_tensor 失败 → CPU backward_multi",
+                                gbm.message());
+                        }
+                    }
+                }
+            }
+            }  // ← R4 bwd_gpu_multi 计时结束
+
+            if (!gpu_multi_done) { // GPU 多输出反向未完成 ⇒ 走原 CPU backward_multi 路径
             { // R9 归因（第三轮细拆）：CPU backward_multi 计算 + 上游梯度合并段
               //（关注 DetectHead/Concat 等 CPU 算子的反向计算与梯度加和成本）
                 attr_segment_timer attr_cc("bwd_cpu_compute");
@@ -1518,6 +1675,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 }
             }  // ← T4-R0 bwd_cpu_merge 计时结束
             }  // ← R9 bwd_cpu_compute 计时结束
+            }  // ← gpu_multi_done 回退包裹结束（GPU 多输出成功时整块跳过）
             // N3 合并：本 CPU 段写出的 cpu_result 上游 —— 批已关（或刚由
             // bwd_grad_in/bwd_multi_upstream 关掉）⇒ 立刻 drain 批量预传到 GPU，
             // 使随后 GPU 常驻链命中 case1，不再逐算子 bwd_accum_pre 拆批。
@@ -2095,7 +2253,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 // T6-R0：epoch 级事件细键（嵌套于 epoch_misc）
                 attr_segment_timer attr_best("epoch_best_export");
                 auto exported = exporter.export_all_formats(
-                    operators, export_name + "_best", export_dir);
+                    operators, export_name + "_best", export_dir, &onnx_ctx);
                 // best 是增量优化产物：导出失败仅告警不中断训练——中断会让已完成的
                 // epoch 全部作废，而后续更低 metric 的轮次仍有机会覆盖出正确的 best
                 if (exported.ok()) {
@@ -2297,7 +2455,7 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     // 训练结束时导出最终模型（_final，与训练中的 _best 最优快照区分）
     if (cfg.export_cfg.enabled && cfg.export_cfg.export_on_finish) {
         auto exported = exporter.export_all_formats(
-            operators, export_name + "_final", export_dir);
+            operators, export_name + "_final", export_dir, &onnx_ctx);
         if (exported.ok()) {
             result.exported_files.insert(
                 result.exported_files.end(),

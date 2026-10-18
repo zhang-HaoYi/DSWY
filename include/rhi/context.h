@@ -116,6 +116,17 @@ namespace rhi {
         virtual bool attach_to_window(void* native_window_handle, uint32_t width, uint32_t height) {
             return false;
         }
+
+        /**
+         * @brief 将 GPU 上下文 make_current 到当前线程（GL 上下文线程亲和）
+         * @return true  切绑成功（或后端无上下文亲和约束）
+         * @return false 切绑失败（上下文未初始化 / 无窗口可绑）
+         *
+         * OpenGL 上下文同一时刻只能绑定一个线程；跨线程使用（如推理 worker
+         * 线程消费主线程 initialize 的上下文）前须在目标线程调用一次本方法。
+         * DX12/Vulkan 无上下文亲和约束，基类默认实现直接返回 true。
+         */
+        virtual bool make_current_on_thread() { return true; }
     };
 
     /**

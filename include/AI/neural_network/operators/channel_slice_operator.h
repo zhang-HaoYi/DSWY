@@ -62,6 +62,12 @@ public:
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // GPU 常驻反向：dy 入 GPU、dX 不出 GPU。复用前向同一 shader（k_channel_slice_*），
+    // 经 push 常量读写侧互换实现梯度回填：新输出宽 = cached_src_channels_（与 CPU
+    // backward 同一依赖），输出 [src_off_+c] = 梯度 [dst_off_+c]，区间外写 0。
+    // 无参数 ⇒ 不涉 pending；前向未执行（cached_src_channels_==0）显式失败不猜宽度。
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(const gpu::GpuTensor& grad_output) override;
+
     // 部分写：把 src 的 [src_off, src_off+count) 通道拷贝进**已分配**的目标缓冲 dst 的
     // [dst_off, dst_off+count) 区间；**区间外不碰**（保留 dst 原值）。
     // dst 的通道维必须 ≥ dst_off + count；通道维由 dst.element_count() / (batch*hw) 反推，

@@ -3,6 +3,7 @@
 
 #include "debug/test.hpp"
 #include "AI/neural_network/versioning/checkpoint_io.h"
+#include "AI/neural_network/core/config.h"
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/core/operator.h"
@@ -349,7 +350,214 @@ DEBUG_TEST_F(checkpoint_fixture, onnx_metadata_save_and_load) {
             DEBUG_EXPECT_TRUE(std::fabs(std::stof(*avg_loss) - 0.25f) < 1e-6f);
         }
     }
-    run_metadata_roundtrip(path, &CheckpointIO::save_onnx);
+    // save_onnx 现为 4 参（末位 ctx 默认）——函数指针类型不再匹配 std::function，
+    // 经 lambda 收窄回 3 参（ctx=nullptr，与旧版行为一致）
+    run_metadata_roundtrip(path, [](const std::vector<std::shared_ptr<OperatorBase>>& ops,
+                                    const std::string& p,
+                                    const CheckpointMetadata* m) {
+        return CheckpointIO::save_onnx(ops, p, m);
+    });
+}
+
+// ── A+D 方案：OnnxSaveContext（mylib_config 内嵌 + connections 真实父边）──
+
+// 计算节点的数据输入数（无对应 initializer 的 input，即数据边而非权重）
+size_t count_data_inputs(const parser::onnx::node& n, const parser::onnx::graph& g) {
+    size_t cnt = 0;
+    for (const auto& in : n.input) {
+        if (!g.get_initializer(in)) ++cnt;
+    }
+    return cnt;
+}
+
+// 用例 a)：save_onnx 带 ctx → metadata 含 mylib_config，ConfigParser::parse_json
+// 重建后 operators/connections/loss/dataset/operator_fusion 等价；权重回读不回归
+DEBUG_TEST_F(checkpoint_fixture, onnx_ctx_mylib_config_roundtrip) {
+    const std::string path = "tmp_ckpt_ctx.onnx";
+    auto src = make_dense_ops();
+    fill_distinct_weights(src);
+
+    // resolved 风格 NetworkConfig（与 ops 对应的 2 个 dense + 连接/loss/dataset/融合开关）
+    NetworkConfig cfg;
+    cfg.name = "ctx_net";
+    cfg.version = "1.2.3";
+    OperatorConfig o0;
+    o0.type = "dense";
+    o0.name = "d0";
+    o0.params["in_features"] = 3;
+    o0.params["out_features"] = 4;
+    o0.params["bias"] = true;
+    OperatorConfig o1;
+    o1.type = "dense";
+    o1.name = "d1";
+    o1.params["in_features"] = 4;
+    o1.params["out_features"] = 2;
+    cfg.operators = {o0, o1};
+    cfg.connections = {{"input", "d0", -1}, {"d0", "d1", -1}};
+    cfg.loss.type = "mse";
+    cfg.loss.params["eps"] = 1e-7;
+    cfg.dataset.type = "ndjson";
+    cfg.dataset.img_size = 640;
+    cfg.dataset.path = "data/train.ndjson";
+    cfg.operator_fusion = false;
+
+    std::vector<std::string> names = {"d0", "d1"};
+    std::vector<Connection> conns = cfg.connections;
+    OnnxSaveContext ctx;
+    ctx.config = &cfg;
+    ctx.operator_names = &names;
+    ctx.connections = &conns;
+
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path, nullptr, &ctx).ok());
+
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        const std::string* jc = parsed.value().get_metadata("mylib_config");
+        DEBUG_EXPECT_TRUE(jc != nullptr && !jc->empty());
+        if (jc) {
+            auto back = ConfigParser::parse_json(*jc);
+            DEBUG_EXPECT_TRUE(back.ok());
+            if (back.ok()) {
+                const NetworkConfig& b = back.value();
+                DEBUG_EXPECT_EQ(b.name, cfg.name);
+                DEBUG_EXPECT_EQ(b.version, cfg.version);
+                DEBUG_EXPECT_EQ(b.operators.size(), cfg.operators.size());
+                if (b.operators.size() == cfg.operators.size()) {
+                    for (size_t k = 0; k < cfg.operators.size(); ++k) {
+                        DEBUG_EXPECT_EQ(b.operators[k].name, cfg.operators[k].name);
+                        DEBUG_EXPECT_EQ(b.operators[k].type, cfg.operators[k].type);
+                        DEBUG_EXPECT_EQ(b.operators[k].params.size(),
+                                        cfg.operators[k].params.size());
+                    }
+                    // 关键字段抽查：int / bool 参数回读类型与值一致
+                    auto it0 = b.operators[0].params.find("out_features");
+                    DEBUG_EXPECT_TRUE(it0 != b.operators[0].params.end());
+                    if (it0 != b.operators[0].params.end()) {
+                        auto* v = std::any_cast<int>(&it0->second);
+                        DEBUG_EXPECT_TRUE(v != nullptr && *v == 4);
+                    }
+                    auto it1 = b.operators[0].params.find("bias");
+                    DEBUG_EXPECT_TRUE(it1 != b.operators[0].params.end());
+                    if (it1 != b.operators[0].params.end()) {
+                        auto* vb = std::any_cast<bool>(&it1->second);
+                        DEBUG_EXPECT_TRUE(vb != nullptr && *vb == true);
+                    }
+                }
+                DEBUG_EXPECT_EQ(b.connections.size(), cfg.connections.size());
+                if (b.connections.size() == cfg.connections.size()) {
+                    for (size_t k = 0; k < cfg.connections.size(); ++k) {
+                        DEBUG_EXPECT_EQ(b.connections[k].from, cfg.connections[k].from);
+                        DEBUG_EXPECT_EQ(b.connections[k].to, cfg.connections[k].to);
+                        DEBUG_EXPECT_EQ(b.connections[k].input_index,
+                                        cfg.connections[k].input_index);
+                    }
+                }
+                DEBUG_EXPECT_EQ(b.loss.type, cfg.loss.type);
+                DEBUG_EXPECT_EQ(b.dataset.type, cfg.dataset.type);
+                DEBUG_EXPECT_EQ(b.dataset.img_size, cfg.dataset.img_size);
+                DEBUG_EXPECT_EQ(b.dataset.path, cfg.dataset.path);
+                // operator_fusion 落盘 + 回读（json_to_config 新增分支）
+                DEBUG_EXPECT_TRUE(b.operator_fusion == false);
+            }
+        }
+        // D 同时生效：两节点线性连接下 d1 的数据边 = op_0_out（父边来自 connections）
+        const auto* g = parsed.value().graph.get();
+        DEBUG_EXPECT_TRUE(g != nullptr && g->node.size() == 2);
+        if (g && g->node.size() == 2 && g->node[0] && g->node[1]) {
+            DEBUG_EXPECT_EQ(g->node[0]->input[0], std::string("input"));
+            DEBUG_EXPECT_EQ(g->node[1]->input[0], std::string("op_0_out"));
+        }
+    }
+
+    // 权重回读不回归
+    auto dst = make_dense_ops();
+    DEBUG_EXPECT_TRUE(CheckpointIO::load_into(path, dst).ok());
+    DEBUG_EXPECT_TRUE(weights_equal(src, dst));
+}
+
+// 用例 b)：多输入图（3 算子：input→d0, input→d1, d0→d2(idx0), d1→d2(idx1)）→
+// concat 类节点 op_2 的数据边数量为 2（非仅 1）；load 按约定名回填兼容
+DEBUG_TEST_F(checkpoint_fixture, onnx_multi_input_parent_edges) {
+    const std::string path = "tmp_ckpt_multi.onnx";
+    std::vector<std::shared_ptr<OperatorBase>> src;
+    src.push_back(std::make_shared<operators::DenseOperator>(3, 4));   // op_0 d0
+    src.push_back(std::make_shared<operators::DenseOperator>(3, 4));   // op_1 d1
+    src.push_back(std::make_shared<operators::DenseOperator>(4, 2));   // op_2 d2（两路输入）
+    fill_distinct_weights(src);
+
+    std::vector<std::string> names = {"d0", "d1", "d2"};
+    std::vector<Connection> conns = {
+        {"input", "d0", -1},
+        {"input", "d1", -1},
+        {"d0", "d2", 0},
+        {"d1", "d2", 1},
+    };
+    OnnxSaveContext ctx;
+    ctx.config = nullptr;          // 只测 D（父边），不写 mylib_config
+    ctx.operator_names = &names;
+    ctx.connections = &conns;
+
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path, nullptr, &ctx).ok());
+
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        // 无 config → 不写 mylib_config 键（A 与 D 独立）
+        DEBUG_EXPECT_TRUE(parsed.value().get_metadata("mylib_config") == nullptr);
+        const auto* g = parsed.value().graph.get();
+        DEBUG_EXPECT_TRUE(g != nullptr && g->node.size() == 3);
+        if (g && g->node.size() == 3 && g->node[0] && g->node[1] && g->node[2]) {
+            // 首层两节点：各 1 条数据边（外部 input）
+            DEBUG_EXPECT_EQ(count_data_inputs(*g->node[0], *g), static_cast<size_t>(1));
+            DEBUG_EXPECT_EQ(count_data_inputs(*g->node[1], *g), static_cast<size_t>(1));
+            DEBUG_EXPECT_EQ(g->node[0]->input[0], std::string("input"));
+            DEBUG_EXPECT_EQ(g->node[1]->input[0], std::string("input"));
+            // 汇合节点 op_2：2 条数据边，按 input_index 升序 = op_0_out, op_1_out
+            DEBUG_EXPECT_EQ(count_data_inputs(*g->node[2], *g), static_cast<size_t>(2));
+            DEBUG_EXPECT_EQ(g->node[2]->input.size(), static_cast<size_t>(4)); // 2 数据 + 2 权重
+            DEBUG_EXPECT_EQ(g->node[2]->input[0], std::string("op_0_out"));
+            DEBUG_EXPECT_EQ(g->node[2]->input[1], std::string("op_1_out"));
+            DEBUG_EXPECT_EQ(g->node[2]->input[2], std::string("op_2_param_0"));
+            DEBUG_EXPECT_EQ(g->node[2]->input[3], std::string("op_2_param_1"));
+        }
+    }
+
+    // load 兼容：参数回填按约定名、不依赖 input 下标，权重回读一致
+    std::vector<std::shared_ptr<OperatorBase>> dst;
+    dst.push_back(std::make_shared<operators::DenseOperator>(3, 4));
+    dst.push_back(std::make_shared<operators::DenseOperator>(3, 4));
+    dst.push_back(std::make_shared<operators::DenseOperator>(4, 2));
+    DEBUG_EXPECT_TRUE(CheckpointIO::load_into(path, dst).ok());
+    DEBUG_EXPECT_TRUE(weights_equal(src, dst));
+}
+
+// 用例 c)：无 ctx 时行为与旧版一致（线性链、无 mylib_config 键）——旧文件兼容
+DEBUG_TEST_F(checkpoint_fixture, onnx_no_ctx_is_legacy_linear) {
+    const std::string path = "tmp_ckpt_noctx.onnx";
+    auto src = make_dense_ops();
+    fill_distinct_weights(src);
+
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path).ok());
+
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        DEBUG_EXPECT_TRUE(parsed.value().get_metadata("mylib_config") == nullptr);
+        const auto* g = parsed.value().graph.get();
+        DEBUG_EXPECT_TRUE(g != nullptr && g->node.size() == 2);
+        if (g && g->node.size() == 2 && g->node[0] && g->node[1]) {
+            // 线性链：op_0 吃 input、op_1 吃 op_0_out；每节点恰 1 条数据边
+            DEBUG_EXPECT_EQ(g->node[0]->input[0], std::string("input"));
+            DEBUG_EXPECT_EQ(g->node[1]->input[0], std::string("op_0_out"));
+            DEBUG_EXPECT_EQ(count_data_inputs(*g->node[0], *g), static_cast<size_t>(1));
+            DEBUG_EXPECT_EQ(count_data_inputs(*g->node[1], *g), static_cast<size_t>(1));
+        }
+    }
+
+    auto dst = make_dense_ops();
+    DEBUG_EXPECT_TRUE(CheckpointIO::load_into(path, dst).ok());
+    DEBUG_EXPECT_TRUE(weights_equal(src, dst));
 }
 
 int main(int argc, char** argv) {

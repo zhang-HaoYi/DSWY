@@ -3,7 +3,44 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-17
+**更新日期**: 2026-10-18
+
+## [Unreleased] - 2026-10-18（异步推理流水线）
+
+> 本段汇总 YOLOv8 实时推理 demo 的**异步重叠流水线**：单 worker 串行 `predict` + 有界输入队列（深度 2、DropOldest），采集/letterbox/绘制与推理重叠。实现→质量门 FAIL（P0 结果/帧永久错配 + P1 渲染节流）→修复轮（frame_id 对齐）→复审 PASS→真机「框被刷没了」回归（提交侧过度清 pending）→按用户裁定改为**最新框表模式**（不做帧配对，框滞后约一个推理周期换流畅显示）。训练器推理侧零接触。
+
+### ✨ Added
+
+- **feat(ai/nn) · `AsyncInferenceEngine`**（`include/AI/neural_network/inference/async_inference_engine.h` + `src/.../async_inference_engine.cpp`）：
+  - 接管已构建完成的 `InferenceEngine`（所有权移交），专用工作线程串行执行 `predict`（`TensorRouter` 裸 map 无锁，禁止并发）
+  - 输入侧有界 FIFO（默认深度 2，队满丢最旧 DropOldest）：吸收推理耗时抖动；`submit(Tensor, frame_id=0)` 返回丢弃数
+  - 结果槽单槽最新覆盖 + `AsyncResult{result, frame_id}` 包装（不改公共 `InferenceResult`）；`try_take_result`/`wait_take_result`
+  - `update_postprocess_config` 帧间热更新（pending 快照，worker 帧前应用）；`stats()` 原子计数；`stop()` 幂等
+  - worker 内 `predict` try/catch 兜底（异常转 `ok=false`，防 terminate）
+  - GL 线程亲和：worker 启动时 `compute_context::make_current_on_thread()` 切绑
+- **feat(rhi) · `context::make_current_on_thread()` 虚接口**（`include/rhi/context.h` 默认 `return true` 纯加法；`gl_context.h` override `glfwMakeContextCurrent`；`compute_context.h` 转发）——跨线程消费 GL 上下文的最小公有面
+- **fix(rhi) · `backend_registry.h` 补 `#include <vector>`**（此前靠传递包含掩盖）
+
+### 🔄 Changed
+
+- **refactor(yolov8_demo) · `run_yolov8.cpp` 推理循环改异步最新框表模式**：
+  - 引擎 `unique_ptr` 移交 `AsyncInferenceEngine`；主循环 letterbox → `submit` → `try_take_result` 覆盖 `last_detections` → 每迭代在**当前帧**上绘制 → `imshow`（画面永不因等待推理冻结）
+  - 语义：成功空结果立刻清框（诚实）；失败结果保留上一份框表；固定分辨率下 letterbox meta 每帧相同，归一化框用当前 meta 映射
+  - 中间版本曾用 `pending_frames` + frame_id 逐帧配对（绘制在配对原帧上）——持续过载下提交侧过度清 pending 导致结果永远对不上 front、检测框永画不上；按用户裁定删除配对，接受框滞后 ~40ms 换流畅
+
+### 📊 验证
+
+- `run_yolov8.exe` Release 构建 0 error（多轮）
+- 质量门：初审 FAIL（P0 配对错位 + P1 渲染节流）→ 修复轮 → 复审 PASS（id 链闭合、锁/回归全过）
+- 用户真机验收：「效果很好」（最新框表模式）
+- 硬约束核验：`InferenceEngine`/`dag_trainer`/`evaluate_loss`/`run_inference_vis_` 零改动；RHI 虚方法纯加法
+
+### 📌 挂账 / 注意
+
+- `submit` 的 `frame_id`/`AsyncResult` 保留（引擎 API 完整），demo 最新框表模式不消费——后续若做「框钉帧」显示可直接启用
+- 吞吐硬上限：推理 ≥40ms vs 采集 33ms 时输入队列稳态满、DropOldest 持续丢帧——预期语义，降推理耗时或降采集 fps 才能消
+- 相机层覆盖式缓存（`CameraBase` 后台线程）本身也丢中间帧，与本改动无关
+- 质量门 P2 残留（最新框表模式下已不适用）：`dropped>0` 时 pending 弹出过宽——配对删除后该路径不存在
 
 ## [Unreleased] - 2026-10-17（T7 DX12 池 LRU）
 

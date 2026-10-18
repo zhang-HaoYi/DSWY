@@ -177,13 +177,27 @@ mylib::result<void> deserialize(const std::string& data) override;
 
 > ⚠️ 序列化不携带 `activation_type_` 与 `negative_slope_`，反序列化也不恢复任何状态。算子类型需由构造与注册链路另行保存。
 
-### 4.7 GpuOperator 核接口（protected）
+### 4.7 GPU 接口（含 GpuOperator 核接口）
 
 ```cpp
+// 公有（声明区与 Silu 头文件对齐；dX 不出 GPU）
+bool sync_cpu_backward_cache_from_gpu() override;
+mylib::result<gpu::GpuTensor> backward_gpu_tensor(const gpu::GpuTensor& grad_output) override;
+
+// protected 核接口
 bool gpu_kernel_supported() const override;                                   // 返回 true
 mylib::result<gpu::GpuTensor> forward_gpu_impl(const gpu::GpuTensor& input) override;
 mylib::result<Tensor> backward_gpu_impl(const Tensor& grad_output) override;
 ```
+
+#### sync_cpu_backward_cache_from_gpu（回退 CPU 前取回输入镜像）
+
+`dag_trainer` 在双 GPU 通道（`backward_gpu_tensor` 与 `backward_gpu_impl`）皆失败、准备回退 CPU backward 前调用本接口。基类默认返回 `true`（= 无需同步）；Activation 的 CPU backward 四种激活导数全部依赖 `cached_input_`，而 GPU 前向成功时 CPU `forward` 从未跑过 ⇒ `cached_input_` 恒空 ⇒ 不取回则 CPU 以 `xi=0` 静默算错梯度（见 [§5.4](#54-缓存缺失时的反向行为)）。因此本算子覆写之，镜像 `SiluOperator::sync_cpu_backward_cache_from_gpu` 的流程（唯一差异：无需 `build_cpu_backward_cache_` 步，Activation 反向按需现场求导）：
+
+1. `cached_input_.size() > 0`（CPU 前向已填充）→ 早退 `true`，无需下载。
+2. `!gpu_input_cache_.has_gpu_buffer()`（无 GPU 输入源可取回）→ 返回 `false`。
+3. `share_buffer()` + `download_from_gpu`（仅回退路径这一次下载）→ 失败返回 `false`。
+4. 按驻留 shape（无 shape 则退化为元素数）重建 `cached_input_`，拷贝 min(镜像, 下载) 个元素 → 返回 `true`。
 
 #### forward_gpu_impl
 
@@ -200,35 +214,49 @@ mylib::result<Tensor> backward_gpu_impl(const Tensor& grad_output) override;
 
 成功返回持有 GPU 缓冲的输出，不下载。输出 dtype 随输入 dtype，混合链自洽。
 
-#### backward_gpu_impl
+#### backward_gpu_tensor（GPU 张量反向，dX 不出 GPU）
 
-dX = dY × activation_derivative(X)。处理流程：
+结构对齐 `SiluOperator::backward_gpu_tensor`：守卫链 → 分配 → dispatch → 不下载返回。反向所需的输入零重传地取自前向的 `gpu_input_cache_`。守卫与错误（顺序与实现一致）：
+
+| 顺序 | 失败点 | 返回 |
+|---|---|---|
+| 1 | GPU 上下文不可用 | `unavailable`（"Activation backward: GPU 上下文不可用"） |
+| 2 | `grad_output` 无 GPU 缓冲或元素数为 0 | `invalid_argument` |
+| 3 | 缺少前向 GPU 输入缓存 `gpu_input_cache_` | `unavailable` |
+| 4 | 输入缓存元素数与梯度不一致 | `invalid_argument` |
+| 5 | dy 与输入缓存 dtype 不一致（混合精度链） | `unavailable`（消息注明回退 CPU） |
+| — | dX 分配失败 / set_shader 或描述符集失败 / 调度失败 | `internal_error` |
+
+流程要点：`gpu_x = gpu_input_cache_.share_buffer()`（零重传）；`gpu_dx` 按 `grad_output.dtype()` 分配（`LayoutKind::image`），有 shape 时传播；选核 `pick_shader(..., "activation_backward", is_dx12, grad_output.dtype())`，push 常量 `{n, (uint32_t)activation_type_}`（与 Silu 的唯一结构差异：额外携带 act）；绑定 0 = x、1 = dy（const 共享）、2 = dx；dispatch 成功后 **dX 不下载**，直接 `success(move(gpu_dx))`。
+
+#### backward_gpu_impl（CPU 梯度通道薄包装）
+
+重构为「上传 dy → 调 `backward_gpu_tensor` → 下载 dX」的薄包装，对齐 `SiluOperator::backward_gpu_impl` 模式；核代码唯一实现于 `backward_gpu_tensor`，两条通道共用同一反向着色器与 push 常量。处理流程：
 
 1. 入口打印诊断日志 `print(MES::_inf, "<Activation> [DIAG] entering backward_gpu_impl")`。
 2. `ctx.available()` 检查，失败返回 unavailable。
-3. 以 `backward_anchor_dtype()` 为统一存储精度 bdt，分配 `gpu_x`、`gpu_dy`，失败返回 internal_error（"backward GPU 缓冲分配失败"）。
-4. `gpu_x.set_host(cached_input_.values(), ...)`、`gpu_dy.set_host(grad_output.values(), ...)`，在 `diagnostics::upload_site_scope site("act_bwd_cache")` 内上传，失败返回 internal_error（"backward GPU 上传失败"）。
-5. 分配 `gpu_dx`，失败返回 internal_error（"backward GPU 输出分配失败"）。
-6. `pick_shader(..., "activation_backward", is_dx12, bdt)` 选核，push 常量 `{n, (uint32_t)activation_type_}`，`local_size_x=256`。
-7. 绑定 0 = x、1 = dy、2 = dx。set_shader 失败（"设置 backward 着色器失败"）、描述符集失败（"创建 backward 描述符集失败"）均返回 internal_error。
-8. `dispatch_global(n, 1, 1)`，失败返回 internal_error（"backward GPU 调度失败: " + 错误消息）。
-9. `download_from_gpu(gpu_dx)`，失败返回 internal_error（"backward GPU 下载失败"）。
-10. 把 `gpu_dx.host_data()` 拷入与 `grad_output` 同形状的 Tensor 返回。
+3. 以 `backward_anchor_dtype()` 为存储精度分配 `gpu_dy`（失败 internal_error，`ctx.last_error()`），`set_host(grad_output.values(), ...)`，`ndim>0` 时 set_shape，在 `diagnostics::upload_site_scope site("act_bwd_dy")` 内上传（遥测站点对齐 Silu 的 `"silu_bwd_dy"` 惯例），失败返回 internal_error（"Activation backward GPU 上传失败"）。
+4. 驻留复用判定（与 silu 先例同构）：`gpu_input_cache_` 持有 buffer 且（无 CPU 镜像 `cached_input_` 或元素数一致）→ 复用驻留；否则若 `cached_input_` 非空则重新上传为 fresh 驻留（无 scope，对齐 Silu 输入补传惯例，失败 internal_error，"Activation backward GPU 输入上传失败"）——把陈旧驻留当成本次输入会静默产出错梯度。
+5. 调 `backward_gpu_tensor(gpu_dy)`，失败原样透传错误码与消息。
+6. `share_buffer()` 后 `download_from_gpu`，失败 internal_error（"Activation backward GPU 下载 grad_input 失败"）。
+7. 把 host 数据拷入与 `grad_output` 同形状（无形状则按元素数）的 Tensor 返回。
+
+> ⚠️ 相对重构前的行为收窄（与 Silu 同语义）：`cached_input_` 与驻留缓存皆缺失时不再把空镜像上传后静默计算，而是由张量反向守卫失败响亮透传、交由调用方回退 CPU backward（CPU 侧对空缓存的 xi=0 行为见 [§5.4](#54-缓存缺失时的反向行为)）。
 
 ## 5. 行为详解
 
 ### 5.1 GPU dispatch 参数一览
 
-| 项 | forward_gpu_impl | backward_gpu_impl |
-|---|---|---|
-| 着色器名 | `elementwise_activation` | `activation_backward` |
-| push 常量 | `[n, act]` | `[n, act]` |
-| local_size_x | 256 | 256 |
-| dispatch | `(n, 1, 1)` | `(n, 1, 1)` |
-| binding 0 | 输入 x | 缓存输入 x |
-| binding 1 | 输出 y | 上游梯度 dy |
-| binding 2 | 无 | 输出 dx |
-| 精度轴 | 随输入 `input.dtype()` | `backward_anchor_dtype()` |
+| 项 | forward_gpu_impl | backward_gpu_tensor | backward_gpu_impl（薄包装） |
+|---|---|---|---|
+| 着色器名 | `elementwise_activation` | `activation_backward` | 同 `backward_gpu_tensor`（委托） |
+| push 常量 | `[n, act]` | `[n, act]` | 同左 |
+| local_size_x | 256 | 256 | 同左 |
+| dispatch | `(n, 1, 1)` | `(n, 1, 1)` | 同左 |
+| binding 0 | 输入 x | 驻留输入 x（`gpu_input_cache_` 共享） | 同左 |
+| binding 1 | 输出 y | 上游梯度 dy（GPU 共享） | 同左 |
+| binding 2 | 无 | 输出 dx | 同左 |
+| 精度轴 | 随输入 `input.dtype()` | dX 随 `grad_output.dtype()`（守卫 5 保证与驻留一致） | dy 随 `backward_anchor_dtype()` |
 
 着色器四变体（glsl/hlsl × fp32/fp16）的核语义见 [../gpu/shaders/elementwise_shader.md](../gpu/shaders/elementwise_shader.md)。act 编码与 ActivationType 枚举顺序一致，其它取值在着色器里兜底为 LeakyReLU。
 
@@ -250,11 +278,17 @@ dX = dY × activation_derivative(X)。处理流程：
 | 描述符集创建失败 | internal_error | "创建激活描述符集失败" |
 | dispatch 失败 | internal_error | "激活 GPU 调度失败: " + 错误消息 |
 | 回退缺 CPU 输入 | internal_error | "激活 GPU 回退缺少 CPU 输入" |
-| 反向上传失败 | internal_error | "backward GPU 上传失败" |
-| 反向分配失败 | internal_error | "backward GPU 缓冲分配失败" / "backward GPU 输出分配失败" |
-| 反向着色器失败 | internal_error | "设置 backward 着色器失败" / "创建 backward 描述符集失败" |
-| 反向调度失败 | internal_error | "backward GPU 调度失败: " + 错误消息 |
-| 反向下载失败 | internal_error | "backward GPU 下载失败" |
+| GPU 上下文不可用（张量反向） | unavailable | "Activation backward: GPU 上下文不可用" |
+| 张量反向 grad_output 无缓冲/空 | invalid_argument | "Activation backward: grad_output 无有效 GPU 缓冲" |
+| 张量反向缺输入驻留 | unavailable | "Activation backward GPU: 缺少前向 GPU 输入缓存" |
+| 张量反向元素数不一致 | invalid_argument | "Activation backward GPU: 前向输入缓存元素数与梯度不一致" |
+| 张量反向 dtype 不一致 | unavailable | "Activation backward GPU: dy 与前向输入缓存存储精度不一致，回退 CPU" |
+| 张量反向 dX 分配失败 | internal_error | `ctx.last_error()` |
+| 张量反向着色器/描述符集失败 | internal_error | "Activation backward 着色器设置失败" |
+| 张量反向调度失败 | internal_error | "Activation backward 调度失败: " + 错误消息 |
+| 旧通道 dy 上传失败 | internal_error | "Activation backward GPU 上传失败" |
+| 旧通道输入补传失败 | internal_error | "Activation backward GPU 输入上传失败" |
+| 旧通道 dX 下载失败 | internal_error | "Activation backward GPU 下载 grad_input 失败" |
 
 ### 5.4 缓存缺失时的反向行为
 
@@ -268,6 +302,16 @@ CPU `backward` 取 `cached_input_.data()`，指针为空时每元素 `xi` 按 0 
 | LEAKY_RELU | `0.01f × g` |
 
 > ⚠️ 该路径不报错，静默给出上表数值。训练链路应保证前向在反向之前执行。
+
+#### 触发面：GPU 前向后双通道失败回退
+
+除「未 forward 直接 backward」外，还有一条更隐蔽的触发链（Quality Gate R1 修复目标）：
+
+1. `forward_device` 走 GPU 成功 ⇒ 只填充 `gpu_input_cache_`，CPU `forward` 从未跑 ⇒ `cached_input_` **恒空**。
+2. 反向时 `backward_gpu_tensor` 与 `backward_gpu_impl` 两条 GPU 通道**皆失败**（如上下文失效、缓存被驱逐、dtype/元素数失配等）。
+3. `dag_trainer` 回退 CPU `backward` 前调用 `sync_cpu_backward_cache_from_gpu()`。基类默认 `true`（= 无需同步）；若本算子不覆写，CPU 侧将以 `xi=0` **静默算错梯度**（上表数值，无任何报错）。
+
+修复后：本算子覆写 `sync_cpu_backward_cache_from_gpu`（见 [§4.7](#47-gpu-接口含-gpuoperator-核接口)），在回退前从 `gpu_input_cache_` 下载取回输入镜像填充 `cached_input_`，CPU backward 得以按真实输入求导；取回失败（无驻留 buffer 或下载失败）返回 `false`，调用方按契约处理。
 
 ### 5.5 negative_slope_ 未接入计算
 

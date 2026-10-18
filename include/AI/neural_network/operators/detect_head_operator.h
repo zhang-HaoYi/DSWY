@@ -18,7 +18,9 @@
 // - forward_multi_device：全 GPU 输入时 6 个 1x1 头经 forward_device 驻留前向 +
 //   detect_assemble shader 组装为与 CPU 同布局的 1D logits（store_compute 不下载）
 // - 非全 GPU / GPU 失败：唯一出口回退纯 CPU 多输入（C1）；调用方已关批时批外下载
-// - 反向仍走 CPU backward_multi（阶段 1）：sync 先补各头 CPU 反向缓存
+// - 反向：backward_gpu_multi_tensor 三阶段 GPU 常驻（disassemble → 6 链 GPU
+//   反向 → add_gpu 求和）；失败 trainer clear_pending 后回退 CPU backward_multi，
+//   sync 先补各头 CPU 反向缓存
 // - 不改 loss 公式 / TAA 切片；NMS/DFL 解码不在训练前向路径
 
 #pragma once
@@ -94,6 +96,12 @@ public:
 
     // 回退 CPU backward 前按需补各头 CPU 反向缓存（阶段 1：sync 下载在批外）
     bool sync_cpu_backward_cache_from_gpu() override;
+
+    // GPU 多输出常驻反向：flat 梯度经 disassemble 拆回各头 → 6 链 GPU 反向
+    // → add_gpu 逐尺度求和。覆写 GpuOperator::backward_gpu_multi_tensor；
+    // 失败由调用方（dag_trainer）clear_pending 后回退 CPU backward_multi。
+    mylib::result<std::vector<gpu::GpuTensor>>
+    backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output) override;
 
     // ─── 推理辅助方法（不在 forward 中调用） ───
 

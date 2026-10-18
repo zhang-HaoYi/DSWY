@@ -27,8 +27,10 @@
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/inference/inference_engine.h"
+#include "AI/neural_network/inference/async_inference_engine.h"
 #include "AI/neural_network/inference/post_processor.h"
 #include "AI/neural_network/models/model_manager.h"
+#include "parser/onnx/onnx_parser.h"   // 配置回退：从 ONNX metadata mylib_config 重建（A 方案）
 #include "AI/neural_network/data/letterbox.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/compute_device.h"
@@ -350,62 +352,79 @@ static void run_inference(RunAppConfig& app_cfg) {
 
     ModelManager mgr;
 
-    // 1. 读取 <name>_config.json（训练侧落盘的 resolved NetworkConfig）
+    // 1. 读取 <name>_config.json（训练侧落盘的 resolved NetworkConfig）；
+    //    缺失时回退：从 ONNX 内嵌 metadata 键 mylib_config 经 ConfigParser::parse_json
+    //    重建（A 方案加载回退）；两者皆无才报错（旧 onnx 零破坏——回退只在缺 json 时走）
     const std::string cfg_path = mgr.get_model_dir(app_cfg.model_name).string()
         + "/" + app_cfg.model_name + "_config.json";
-    if (!std::filesystem::exists(cfg_path)) {
-        LOG_ERROR("该模型无结构配置，请重新训练: {}（ONNX 只含权重不含网络结构，"
-                  "无法从中还原算子拓扑）", cfg_path);
-        return;
+    NetworkConfig net_config;
+    bool have_config = false;
+    if (std::filesystem::exists(cfg_path)) {
+        auto cfg_result = ConfigParser::parse_network(cfg_path);
+        if (!cfg_result.ok()) {
+            LOG_ERROR("解析网络配置失败: {} ({})", cfg_path, cfg_result.message());
+            return;
+        }
+        net_config = cfg_result.value();
+        have_config = true;
+        // operator_fusion 已由 ConfigParser 的 json_to_config 分支直接解析
+        // （训练侧序列化恒写出该键，缺省 true 保持旧配置兼容），无需再手工覆盖：
+        // 保证 build_dag 融合行为与训练构建 DAG 时一致，算子数与 ONNX 导出对齐
+        LOG_INFO("网络配置已读取: {} (operator_fusion={})", cfg_path,
+                 net_config.operator_fusion ? "true" : "false");
     }
-    auto cfg_result = ConfigParser::parse_network(cfg_path);
-    if (!cfg_result.ok()) {
-        LOG_ERROR("解析网络配置失败: {} ({})", cfg_path, cfg_result.message());
-        return;
-    }
-    NetworkConfig net_config = cfg_result.value();
 
-    // operator_fusion：训练侧 serialize_network_config 已落盘训练时实际生效值
-    // （GPU 分支 false / CPU 分支 true），但 ConfigParser::parse_network 无该解析分支
-    // （回读恒默认 true），故此处直接用 nlohmann 读 config.json 中该键覆盖，保证
-    // build_dag 融合行为与训练构建 DAG 时一致，算子数与 ONNX 导出对齐：
-    // CPU 训练的模型 fusion=true（ONNX 23 节点），若硬置 false 会触发
-    // checkpoint_io 的节点数校验失败、无法加载。键缺失（旧版 config）则保持
-    // parse_network 默认 true 并告警。
-    {
-        std::ifstream jf(cfg_path, std::ios::binary);
-        bool key_seen = false;
-        if (jf.is_open()) {
-            auto j = nlohmann::json::parse(jf, nullptr, false);
-            if (!j.is_discarded() && j.is_object() && j.contains("operator_fusion") &&
-                j["operator_fusion"].is_boolean()) {
-                net_config.operator_fusion = j["operator_fusion"].get<bool>();
-                key_seen = true;
-                LOG_INFO("网络配置 operator_fusion={}（读自 config.json，与训练导出一致）",
-                         net_config.operator_fusion);
+    // ONNX 权重路径（resolve_model_file: _best > 无后缀 > _final）——
+    // 配置缺失的回退路径需先拿到 onnx 才能读 metadata，故提前解析；此处只查不报错
+    auto model_file = mgr.resolve_model_file(app_cfg.model_name, "onnx");
+
+    if (!have_config) {
+        LOG_WARN("该模型无结构配置文件，尝试从 ONNX 内嵌 mylib_config 重建: {}", cfg_path);
+        if (!model_file.ok()) {
+            LOG_ERROR("该模型无结构配置，且未找到 ONNX 权重可供回退: {}（{}）",
+                      cfg_path, model_file.message());
+            return;
+        }
+        auto parsed = parser::onnx::parse_from_file(model_file.value().string());
+        const std::string* embedded = nullptr;
+        if (parsed.ok() && parsed.value().graph) {
+            embedded = parsed.value().get_metadata("mylib_config");
+        }
+        if (embedded && !embedded->empty()) {
+            auto er = ConfigParser::parse_json(*embedded);
+            if (er.ok()) {
+                net_config = er.value();
+                have_config = true;
+                LOG_INFO("已从 ONNX 内嵌 mylib_config 重建网络配置 (operator_fusion={})",
+                         net_config.operator_fusion ? "true" : "false");
+            } else {
+                LOG_ERROR("ONNX 内嵌 mylib_config 解析失败: {}", er.message());
             }
+        } else {
+            LOG_WARN("ONNX 缺少 mylib_config 键（属旧版导出，无内嵌结构）: {}",
+                     model_file.value().string());
         }
-        if (!key_seen) {
-            LOG_WARN("配置文件缺少 operator_fusion 键（属旧版 config），保持默认 true: {}",
-                     cfg_path);
+        if (!have_config) {
+            LOG_ERROR("该模型无结构配置，无法还原算子拓扑：既无 {}，ONNX 也无可用 "
+                      "mylib_config；请重新训练导出", cfg_path);
+            return;
         }
     }
 
-    // 2. 构建推理引擎
-    InferenceEngine engine;
-    auto build_res = engine.build_dag(net_config);
+    // 2. 构建推理引擎（unique_ptr：配置完成后移交 AsyncInferenceEngine）
+    auto engine = std::make_unique<InferenceEngine>();
+    auto build_res = engine->build_dag(net_config);
     if (!build_res.ok()) {
         LOG_ERROR("构建 DAG 推理引擎失败: {}", build_res.message());
         return;
     }
 
     // 3. 加载权重（resolve_model_file: _best > 无后缀 > _final）
-    auto model_file = mgr.resolve_model_file(app_cfg.model_name, "onnx");
     if (!model_file.ok()) {
         LOG_ERROR("未找到模型权重文件: {}", model_file.message());
         return;
     }
-    auto load_res = engine.load(model_file.value().string());
+    auto load_res = engine->load(model_file.value().string());
     if (!load_res.ok()) {
         LOG_ERROR("加载模型权重失败: {}", load_res.message());
         return;
@@ -413,7 +432,7 @@ static void run_inference(RunAppConfig& app_cfg) {
     LOG_INFO("模型加载成功: {} (权重: {})", app_cfg.model_name, model_file.value().string());
 
     // 4. 推理态 + 计算设备（GPU 初始化失败回退 CPU）
-    engine.set_training(false);
+    engine->set_training(false);
     if (app_cfg.gpu_backend != GpuBackendType::None) {
         rhi::backend_type backend = (app_cfg.gpu_backend == GpuBackendType::DirectX12)
             ? rhi::backend_type::directx12
@@ -429,7 +448,7 @@ static void run_inference(RunAppConfig& app_cfg) {
             }
         }
     }
-    engine.set_device(app_cfg.gpu_backend == GpuBackendType::None
+    engine->set_device(app_cfg.gpu_backend == GpuBackendType::None
         ? compute::compute_device::CPU : compute::compute_device::RHI);
 
     // 5. 加载类别名（非空显示标签；空表/越界显示 cls<id>）
@@ -455,7 +474,13 @@ static void run_inference(RunAppConfig& app_cfg) {
                   "无法配置检测解码器", pcfg.num_classes, pcfg.feat_h_list.size());
         return;
     }
-    engine.set_postprocess_config(pcfg);
+    engine->set_postprocess_config(pcfg);
+
+    // 6.5 异步推理引擎：单 worker 串行 predict + 有界输入队列（深度 2，
+    //     队满丢最旧），采集/letterbox/绘制与推理重叠；引擎所有权移交
+    AsyncInferenceEngine::Options async_opts;
+    async_opts.input_queue_depth = 2;
+    AsyncInferenceEngine async_engine(std::move(engine), async_opts);
 
     // 7. 打开相机
     std::unique_ptr<CV::CameraBase> camera;
@@ -479,10 +504,18 @@ static void run_inference(RunAppConfig& app_cfg) {
         camera = std::move(rgb);
     }
 
-    // 8. 推理循环
+    // 8. 推理循环（异步流水线 · 最新框表模式）：
+    //    主线程 采集 → letterbox → submit → 取最新结果覆盖 last_detections；
+    //    worker 串行 predict（独占引擎）→ 结果槽（单槽最新覆盖）。
+    //    绘制：每迭代在当前帧上画 last_detections（固定分辨率下 letterbox meta
+    //    每帧相同，归一化框可直接用当前 meta 映射）——不做帧配对。
+    //    语义：成功空结果立刻清框（诚实）；失败结果保留上一份框表；
+    //    代价=框滞后约一个推理周期（~40ms），换画面永不阻塞、不冻结。
     const std::string win_name = "YOLOv8 实时推理 - " + app_cfg.model_name;
-    LOG_INFO("推理循环启动（ESC 退出）...");
+    LOG_INFO("推理循环启动（ESC 退出，异步流水线 queue_depth=2，最新框表模式）...");
     cv::namedWindow(win_name, cv::WINDOW_AUTOSIZE);
+    std::vector<Detection> last_detections;  // 最近一次成功解码的框表（0~1 画布系）
+    std::string last_pred_error;             // 失败结果去重日志（防每帧刷屏）
     while (true) {
         cv::Mat frame;
         if (!camera->get_color_image(frame) || frame.empty()) {
@@ -500,22 +533,34 @@ static void run_inference(RunAppConfig& app_cfg) {
         Tensor input({static_cast<size_t>(1), static_cast<size_t>(3),
                       k_input_size, k_input_size}, lb.value());
 
-        // 推理 + 解码
-        auto pred = engine.predict(input);
-        if (!pred.ok()) {
-            LOG_ERROR("推理失败: {}", pred.message());
-            break;
+        // 提交异步推理（demo 不消费 frame_id，用默认 0）
+        (void)async_engine.submit(std::move(input));
+
+        // 取最新完成结果（非阻塞）：成功覆盖框表（空结果=清框）；失败保留旧框
+        auto pred = async_engine.try_take_result();
+        if (pred) {
+            if (!pred->result.ok) {
+                if (pred->result.error != last_pred_error) {
+                    LOG_WARN("推理失败: {}", pred->result.error);
+                    last_pred_error = pred->result.error;
+                }
+            } else {
+                last_detections = pred->result.detections.empty()
+                    ? std::vector<Detection>{}
+                    : std::move(pred->result.detections[0]);
+                last_pred_error.clear();
+            }
         }
-        const auto& result = pred.value();
 
-        // 双目：取视差图做框内中位数后处理
-        cv::Mat disparity;
-        const bool use_disparity = (stereo_ptr != nullptr) && stereo_ptr->get_depth_image(disparity);
+        // 每迭代在当前帧上绘制最新框表并显示（画面永不因等待推理而冻结）
+        if (!last_detections.empty()) {
+            // 双目：取视差图做框内中位数后处理
+            cv::Mat disparity;
+            const bool use_disparity =
+                (stereo_ptr != nullptr) && stereo_ptr->get_depth_image(disparity);
 
-        // 绘制检测框 + 标签 + 置信度（+ 双目视差中位数）
-        if (!result.detections.empty()) {
-            for (const auto& det : result.detections[0]) {
-                // 画布系归一化 ltrb → 原图像素框（unletterbox 逆变换）
+            for (const auto& det : last_detections) {
+                // 画布系归一化 ltrb → 原图像素框（固定分辨率下 meta 每帧相同）
                 int x1, y1, x2, y2;
                 map_box_back(meta, det.l, det.t, det.r, det.b, x1, y1, x2, y2);
 
@@ -554,12 +599,19 @@ static void run_inference(RunAppConfig& app_cfg) {
                             cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 0), 1);
             }
         }
-
         cv::imshow(win_name, frame);
+
         if (cv::waitKey(1) == 27) break;   // ESC 退出
     }
+    async_engine.stop();
     cv::destroyWindow(win_name);
-    LOG_INFO("推理循环已退出");
+    {
+        auto st = async_engine.stats();
+        LOG_INFO("推理循环已退出（submitted={} accepted={} dropped_in={} "
+                 "completed={} dropped_out={}）",
+                 st.submitted, st.accepted, st.dropped_input,
+                 st.completed, st.dropped_output);
+    }
 }
 
 // ==================== 主菜单 ====================

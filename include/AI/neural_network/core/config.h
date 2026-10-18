@@ -60,6 +60,13 @@ public:
 
     // 验证配置
     static mylib::result<void> validate(const NetworkConfig& config);
+
+    // 把 NetworkConfig 序列化为 JSON 字符串（parse_json 的逆操作）
+    // 字段口径与 json_to_config 解析分支一一对应（name/version/operators+params/
+    // connections/loss/dataset/operator_fusion），保证写出的字符串能被 parse_json
+    // 完整回读。供 ONNX metadata mylib_config（A 方案）与训练侧 _config.json 落盘共用。
+    // 全程 mylib::result：不抛异常穿透（nlohmann dump 异常在此捕获转错误码）。
+    static mylib::result<std::string> to_json(const NetworkConfig& config);
 };
 
 // 模型版本信息（版本路由器使用）

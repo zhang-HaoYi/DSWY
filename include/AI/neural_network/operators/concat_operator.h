@@ -51,6 +51,11 @@ public:
     // 多输出反向传播：按原尺寸沿 dim split 梯度，返回所有输入的梯度
     mylib::result<std::vector<Tensor>> backward_multi(const Tensor& grad_output) override;
 
+    // GPU 多输出常驻反向：单输入梯度进、按输入数拆成多份 GPU 梯度出（不下载）
+    // 覆写 GpuOperator::backward_gpu_multi_tensor；失败由调用方回退 CPU backward_multi
+    mylib::result<std::vector<gpu::GpuTensor>>
+    backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output) override;
+
     // 参数列表（concat 无参数，返回空）
     const std::vector<Parameter*>& parameters() override;
 

@@ -34,6 +34,13 @@ public:
     bool supports_gpu() const override { return true; }
     mylib::result<gpu::ComputeOutput> forward_device(const gpu::ComputeInput& in) override;
 
+    // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
+    bool sync_cpu_backward_cache_from_gpu() override;
+
+    // GPU 张量反向（dX 不出 GPU；声明区与 Silu 头文件对齐，公有入口）
+    mylib::result<gpu::GpuTensor> backward_gpu_tensor(
+        const gpu::GpuTensor& grad_output) override;
+
     // 参数列表（激活无参数，返回空）
     const std::vector<Parameter*>& parameters() override;
 

@@ -33,27 +33,31 @@ public:
     // 导出单一格式：调用 CheckpointIO::save 写出 model_name.output_dir 下的文件
     // format 必须是 supported_formats() 中的值之一
     // 生成文件名规则：output_dir / model_name + format_extension(format)
+    // onnx_ctx：ONNX 结构上下文（mylib_config + 父边），仅 .onnx 生效，缺省 nullptr 与旧版一致
     mylib::result<void> export_model(
         const std::vector<std::shared_ptr<neural_network::OperatorBase>>& ops,
         const std::string& model_name,
         const std::string& output_dir,
-        const std::string& format) const
+        const std::string& format,
+        const neural_network::OnnxSaveContext* onnx_ctx = nullptr) const
     {
         std::string path = output_dir + "/" + model_name + format_extension(format);
-        return neural_network::CheckpointIO::save(ops, path);
+        return neural_network::CheckpointIO::save(ops, path, onnx_ctx);
     }
 
     // 导出所有配置格式：遍历 export_cfg_.formats，逐个调用 export_model
     // 返回成功导出的文件路径列表；单个格式失败则整体返回错误
+    // onnx_ctx：ONNX 结构上下文（mylib_config + 父边），仅 .onnx 生效，缺省 nullptr 与旧版一致
     mylib::result<std::vector<std::string>> export_all_formats(
         const std::vector<std::shared_ptr<neural_network::OperatorBase>>& ops,
         const std::string& model_name,
-        const std::string& output_dir) const
+        const std::string& output_dir,
+        const neural_network::OnnxSaveContext* onnx_ctx = nullptr) const
     {
         std::vector<std::string> exported;
         for (const auto& fmt : export_cfg_.formats) {
             std::string path = output_dir + "/" + model_name + format_extension(fmt);
-            auto result = neural_network::CheckpointIO::save(ops, path);
+            auto result = neural_network::CheckpointIO::save(ops, path, onnx_ctx);
             if (!result.ok()) {
                 return mylib::result<std::vector<std::string>>::failure(
                     mylib::error_code::io_error, result.message());

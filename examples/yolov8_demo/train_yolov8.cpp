@@ -543,76 +543,16 @@ static void config_menu(TrainAppConfig& app_cfg) {
 
 // ==================== NetworkConfig 落盘（推理侧结构回读来源） ====================
 
-// 把 std::any 参数值转成 nlohmann::json（仅序列化 ConfigParser 支持回读的类型；
-// 其余类型告警跳过，保证写出的 JSON 一定能被 parse_network 完整读回）
-static nlohmann::json any_param_to_json(const std::string& key, const std::any& v) {
-    if (auto* p = std::any_cast<int>(&v))         return nlohmann::json(*p);
-    if (auto* p = std::any_cast<double>(&v))      return nlohmann::json(*p);
-    if (auto* p = std::any_cast<bool>(&v))        return nlohmann::json(*p);
-    if (auto* p = std::any_cast<std::string>(&v)) return nlohmann::json(*p);
-    if (auto* p = std::any_cast<std::vector<int>>(&v)) return nlohmann::json(*p);
-    LOG_WARN("网络配置参数 '{}' 类型不受 ConfigParser 支持，序列化时跳过", key);
-    return nullptr;
-}
-
-// 把 NetworkConfig 序列化为可被 ConfigParser::parse_network 完整回读的 JSON 字符串。
-// 库内无现成 NetworkConfig→json 序列化（BasicNetwork::serialize 不含 params/connections），
-// 故在 demo 内实现；字段口径与 config_parser.cpp 的 json_to_config 解析分支一一对应。
+// 薄封装：序列化已下沉库内 ConfigParser::to_json（json_to_config 的逆操作，
+// 字段口径一一对应，含 operator_fusion；同时供 ONNX mylib_config 共用）。
+// 保留本函数避免改动 demo 内多处调用面。
 static std::string serialize_network_config(const NetworkConfig& cfg) {
-    nlohmann::json j;
-    j["name"] = cfg.name;
-    j["version"] = cfg.version;
-
-    j["operators"] = nlohmann::json::array();
-    for (const auto& op : cfg.operators) {
-        nlohmann::json jo;
-        jo["type"] = op.type;
-        jo["name"] = op.name;
-        nlohmann::json jp = nlohmann::json::object();
-        for (const auto& [key, val] : op.params) {
-            jp[key] = any_param_to_json(key, val);
-        }
-        jo["params"] = std::move(jp);
-        j["operators"].push_back(std::move(jo));
+    auto r = ConfigParser::to_json(cfg);
+    if (!r.ok()) {
+        LOG_ERROR("网络结构配置序列化失败: {}", r.message());
+        return "";
     }
-
-    j["connections"] = nlohmann::json::array();
-    for (const auto& conn : cfg.connections) {
-        j["connections"].push_back({
-            {"from", conn.from}, {"to", conn.to}, {"input_index", conn.input_index}});
-    }
-
-    nlohmann::json jl;
-    jl["type"] = cfg.loss.type;
-    nlohmann::json jlp = nlohmann::json::object();
-    for (const auto& [key, val] : cfg.loss.params) {
-        if (auto* p = std::any_cast<std::string>(&val))      jlp[key] = *p;
-        else if (auto* p = std::any_cast<bool>(&val))        jlp[key] = *p;
-        else if (auto* p = std::any_cast<double>(&val))      jlp[key] = *p;
-        else if (auto* p = std::any_cast<int>(&val))         jlp[key] = static_cast<double>(*p);
-        else LOG_WARN("损失函数参数 '{}' 类型不受 ConfigParser 支持，序列化时跳过", key);
-    }
-    jl["params"] = std::move(jlp);
-    j["loss"] = std::move(jl);
-
-    nlohmann::json jd;
-    jd["type"] = cfg.dataset.type;
-    jd["path"] = cfg.dataset.path;
-    jd["images_dir"] = cfg.dataset.images_dir;
-    jd["img_size"] = cfg.dataset.img_size;
-    jd["cache_size"] = cfg.dataset.cache_size;
-    jd["download_images"] = cfg.dataset.download_images;
-    jd["fallback"] = cfg.dataset.fallback;
-    j["dataset"] = std::move(jd);
-
-    // operator_fusion 落盘训练侧实际生效值（与 trainer.build(net_config) 传入值一致：
-    // GPU 分支置 false，CPU 分支保持默认 true）。ConfigParser 无此解析分支（回读恒 true），
-    // 推理侧 run_yolov8 直接用 nlohmann 读该键覆盖，保证 build_dag 融合行为与训练
-    // 构建 DAG 时一致，算子数与 ONNX 导出对齐（否则 CPU 训练模型推理硬 false 会
-    // 触发 checkpoint_io 节点数校验失败）。
-    j["operator_fusion"] = cfg.operator_fusion;
-
-    return j.dump(2);
+    return r.value();
 }
 
 // 解析 detect_head 的 num_classes 参数为整数（"auto"/-1/负数视为 auto 占位，返回 -1）

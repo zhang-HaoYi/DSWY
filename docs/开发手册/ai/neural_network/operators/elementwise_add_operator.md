@@ -13,6 +13,7 @@
 - [5. 行为详解](#5-行为详解)
 - [6. 完整示例](#6-完整示例)
 - [7. 常见问题](#7-常见问题)
+- [8. 反向 GPU 多输出通道](#8-反向-gpu-多输出通道)
 
 ## 1. 模块定位
 
@@ -274,3 +275,59 @@ auto r = add.forward_device(in);
 **backward_multi 的两份梯度会互相影响吗？**
 
 不会。实现各拷一份独立张量。共享同一份时下游的就地累加会互相污染，这正是分开拷贝的原因。
+
+> 上述结论针对 **CPU 路径**。GPU 路径的多输出反向刻意改为共享缓冲返回，见 §8。
+
+## 8. 反向 GPU 多输出通道
+
+### 8.1 接口契约
+
+覆写 `GpuOperator::backward_gpu_multi_tensor`（基类 `gpu_operator.h` 默认返回 `unavailable`，调用方失败即回退 CPU `backward_multi`）：
+
+```cpp
+mylib::result<std::vector<gpu::GpuTensor>> backward_gpu_multi_tensor(
+    const gpu::GpuTensor& grad_output) override;
+```
+
+输入单份 GPU 梯度，输出恰好 2 份 `GpuTensor`（与前向输入数一致），均持 GPU 缓冲、不下载。`y = a + b` 对任一支路的偏导为 1，故两支路梯度都是 `grad_output` 本身。
+
+### 8.2 守卫清单
+
+守卫消息前缀统一 `"ElementwiseAdd backward"`：
+
+| 序 | 失败点 | 返回错误码 | 消息 |
+|---|---|---|---|
+| 1 | GPU 上下文不可用（`!ctx.available()`） | `unavailable` | ElementwiseAdd backward: GPU 上下文不可用 |
+| 2 | `!grad_output.has_gpu_buffer()` 或 `element_count()==0` | `invalid_argument` | ElementwiseAdd backward: grad_output 未持 GPU 缓冲或元素数为 0 |
+
+无前向缓存依赖（backward 不读输入、只复制梯度），故无 Concat 式的「前向缓存缺失」守卫，也不需要 `sync_cpu_backward_cache_from_gpu` 覆写。
+
+### 8.3 零拷贝（共享缓冲）论证
+
+成功路径返回两份 `grad_output.share_buffer()`——`buffer_`（`shared_ptr`）/`element_count_`/`layout_`/`shape_`/`dtype_` 全随源传播、不拷 host 数据，**零分配、零 dispatch**。
+
+共享不会互污的依据：GPU 侧梯度累加全部走本模块静态助手 `add_gpu(prev, part)`（函数式——分配全新 `out` 缓冲、两输入只读绑定）；`dag_trainer.cpp` bwd_gpu_multi 块的首次写入 `store_gpu_authoritative` 之后，对该上游梯度的后续累加同样分配新缓冲、只读旧值。且已 grep 全 `AI/neural_network` 分支核实**不存在任何原地写梯度缓冲的路径**：
+
+- 各算子 backward dispatch 中 `grad_output.buffer()` 恒以只读输入 binding 绑定（binding 0/1），输出恒为独立缓冲；
+- C2f 的 `sanitize_grad_gpu` 是 `add_gpu(g, zero)` 函数式（全零加数 `gpu_sanitize_zero_` 只作输入绑定）；
+- `Parameter::add_grad_inplace` 只作用于 CPU `std::vector<float>`（参数梯度，与层间梯度缓冲无关）；
+- 最大范数裁剪发生在 `optimizer.step()` 的 CPU 参数梯度上（`compute_clip_scale_`），不在 GPU 层间梯度缓冲上。
+
+### 8.4 与 CPU 深拷贝的差异与等价性
+
+| 维度 | CPU `backward_multi` | GPU `backward_gpu_multi_tensor` |
+|---|---|---|
+| 两份梯度 | 独立深拷贝张量 | 共享同一底层 buffer（`share_buffer` ×2） |
+| 拷贝/调度开销 | 2 次张量拷贝 | 零 |
+| 深拷贝的理由 | CPU 侧存在**就地累加**路径，共享会互相覆盖 | GPU 侧无原地写路径（见 §8.3），无需拷贝 |
+
+等价性：下游对每份 part 的全部消费——`add_gpu` 只读加数、`store_gpu_authoritative` 共享保活、`download` 回读——均为只读，故共享返回与两份独立拷贝产出的上游梯度数值逐位一致。
+
+### 8.5 trainer 接线（R4，零改动）
+
+`dag_trainer.cpp` 的 `bwd_gpu_multi` 独占计时块（约 :1486-1622）：
+
+1. ① 梯度已在 GPU → `share_buffer` 零传输；② 仅多输入（`deps.size()>1`）且 GPU 无 → 关批自上传；③ 两侧皆无 → 落 CPU `backward_multi`；
+2. 调 `gop->backward_gpu_multi_tensor(g_grad)`（:1536），记 `note_gpu_resident_backward((type()+"_multi"), ok)`；
+3. 成功则逐份写回上游：已有 GPU 梯度 → `add_gpu(prev.gpu, part)` 累加（:1552）；仅 CPU 权威 → 下载上传后 `add_gpu`（:1579）；两侧皆无 → `store_gpu_authoritative` 首次写入（:1595）；任一份失败只丢该份贡献、不回退 CPU（防双重累加）；
+4. 失败 → `clear_pending_param_grads()` 后落到下方 CPU `backward_multi`（GPU 侧未写出任何上游，无双重累加）。

@@ -13,6 +13,7 @@
 - [5. 行为详解](#5-行为详解)
 - [6. 完整示例](#6-完整示例)
 - [7. 常见问题](#7-常见问题)
+- [8. 反向 GPU 多输出通道](#8-反向-gpu-多输出通道)
 
 ## 1. 模块定位
 
@@ -279,3 +280,62 @@ CPU 路径可以。GPU shader 只有 8 个输入槽，超过 8 个自动 CPU 回
 **dim 可以是 0 或负数吗？**
 
 构造函数不校验。`forward_multi` 在 dim 越界时报 `invalid_argument`，`forward` 兼容接口读 `input.dim(dim_)` 时的行为由 Tensor 实现决定。生产配置走通道维 dim=1。
+
+## 8. 反向 GPU 多输出通道
+
+### 8.1 接口契约
+
+`GpuOperator` 基类新增虚接口 `backward_gpu_multi_tensor`（默认返回 `unavailable`，调用方回退 CPU `backward_multi`）：
+
+```cpp
+mylib::result<std::vector<gpu::GpuTensor>>
+backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output) override;
+```
+
+契约：
+
+1. 返回 `vector.size()` 必须与前向输入数一致（`cached_split_sizes_.size()`）。
+2. 各 `GpuTensor` 已持 GPU 缓冲、不下载（GPU 常驻反向链，梯度不出 GPU）。
+3. 算法是 `forward_multi_device` 的精确逆：同一条 `[p][c][s]` 分解作用在传入梯度上（其布局 = 前向输出布局），由 `c` 定位所属输入后写 `out_i[(p*ds_i + (c-cum))*suffix + s] = grad[gid]`。写侧与前向同为双射（宿主保证 `total_dim == Σ dim_sizes` ⇒ 每线程恰写一个输出元素）。
+4. 着色器四变体 `k_concat_backward_{glsl,hlsl,fp16_glsl,fp16_hlsl}` 位于 [../gpu/shaders/concat_shader.md](../gpu/shaders/concat_shader.md) 同名头文件；fp16 写侧照搬前向 fp16 的原子半字 pack 纪律（相邻 dst 与 dst+1 落同一 packed word 的 odd/even 两半，须原子）。
+5. shader 缓存键 `concat_backward_*` 与前向 `concat_forward_*` 独立（`pick_shader` 基名不同），勿混。
+
+### 8.2 守卫表
+
+守卫失败一律返回 failure（前缀 `Concat backward`），已分配的部分输出随局部 vector 析构自然释放（无 pending、无双重累加——失败时未写出任何上游）：
+
+| # | 条件 | 错误码 | 消息要点 |
+|---|---|---|---|
+| 1 | `!ctx.available()` | `unavailable` | GPU 上下文不可用 |
+| 2 | `!grad.has_gpu_buffer() \|\| element_count()==0` | `invalid_argument` | grad_output 未持 GPU 缓冲或元素数为 0 |
+| 3 | `cached_split_sizes_` 或 `cached_input_shape_` 为空 | `invalid_argument` | 未找到前向缓存（对齐 CPU `backward_multi`） |
+| 4 | 输入数 0 或 >8 | `invalid_argument` | 超出 GPU 路径约束（对齐前向 ≤8） |
+| 5 | `dim_` 越界 / `prefix*total_dim*suffix != grad.element_count()` | `invalid_argument` | dim 越界 / 元素数与前向缓存不自洽 |
+| 6 | 任一份输出分配 / 着色器 / 描述符 / dispatch 失败 | `internal_error` | 具体失败点 |
+
+各输出 dtype 统一随 `grad_output.dtype()`；形状 = `cached_input_shape_` 把 dim 维换成对应 `ds_i`。
+
+### 8.3 push 映射
+
+与前向**同布局**（12 个 int 槽）：
+
+| 槽 | 前向 | 反向 |
+|---|---|---|
+| [0] | total_elems（输出元素数） | total_elems（= grad 元素数，同值） |
+| [1] | num_inputs | num_inputs |
+| [2] | total_dim（Σ dim_sizes，宿主算好） | 同 |
+| [3] | suffix | suffix |
+| [4..11] | dim_sizes[0..7] | 同 |
+
+binding：前向 `[0..7]=输入, [8]=输出`；反向 `[0..7]=各输入梯度输出（未用槽绑 grad 缓冲本体，避免 validation error）, [8]=传入梯度`。dispatch 组数 = total_elems。
+
+### 8.4 trainer 接线（DAGTrainer）
+
+`dag_trainer.cpp` 反向循环内、CPU `backward_multi` 块（`attr_segment_timer attr_cc("bwd_cpu_compute")`）**之前**插入 GPU 多输出尝试：
+
+1. 门：`use_gpu && op->supports_gpu()` 且 `dynamic_cast<gpu::GpuOperator*>` 成功；`use_gpu==false` 零行为变化。
+2. 梯度解析复用单输入路径 ①②：① compute 侧已有 GPU 梯度 → `share_buffer` 零传输；② 否则从 CPU map 取值、关批窗口（`end_batch_for_cpu_b` + `upload_batch_scope`）上传后 `store_compute` 驻留。
+3. 调用 `backward_gpu_multi_tensor`，记 `note_gpu_resident_backward((type()+"_multi"), ok)`。
+4. 成功 → 逐份写回上游：三态同单输入路径（已有 GPU → `add_gpu` 累加；仅 CPU → 关批取回+上传+累加；两侧皆无 → 首次写入），**全部走 `store_gpu_authoritative`**（X1 成对不变量：`store_compute` + `erase_cpu`），置 `gpu_multi_done = true` 跳过 CPU 块。
+5. 失败 → `note_gpu_fallback` 台账后落到下方 CPU `backward_multi`（GPU 侧未写出任何上游 ⇒ CPU 从头算，无双重累加）。`gbm.ok()` 后单份累加失败只丢该份贡献 + 告警、**不**回退 CPU（部分份数可能已写出，回退会双重累加）。
+6. CPU 块整体包在 `if (!gpu_multi_done)` 内；其后的 N3 关批 + drain 段保持在包裹外（GPU 成功路径同样受益于批窗收口）。

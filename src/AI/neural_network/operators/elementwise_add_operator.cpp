@@ -80,6 +80,48 @@ mylib::result<std::vector<Tensor>> ElementwiseAddOperator::backward_multi(
     return mylib::result<std::vector<Tensor>>::success(std::move(out));
 }
 
+// ==============================================================================
+// GPU 多输出常驻反向：y = a + b 对任一支路的偏导均为 1，两支路梯度都是传入梯度本身
+// 成功路径零分配、零 dispatch——两份 GpuTensor 经 share_buffer() 共享同一底层 buffer。
+//
+// 为什么共享不会互污（与 CPU 版深拷贝的语义差异及等价性论证）：
+// - CPU 版 backward_multi 深拷贝两份，是因为 CPU 侧下游存在**就地累加**路径
+//   （元素写回原张量），共享同一份会让两条支路的梯度互相覆盖。
+// - GPU 侧则不存在任何原地写梯度缓冲的路径（已 grep 全分支核实：neural_network 下
+//   无 clip/sanitize 类原地核，backward 各 dispatch 中 grad_output 恒以只读输入
+//   binding 绑定，c2f 的 sanitize_grad_gpu 也是 add_gpu(g, zero) 函数式）：
+//   trainer 的全部 GPU 梯度累加走本类静态助手 add_gpu(prev, part)
+//   （dag_trainer.cpp:1552/1579，bwd_gpu_multi 块）——分配全新 out 缓冲、两输入
+//   只读；首次写入 store_gpu_authoritative（dag_trainer.cpp:1595）后，后续对该
+//   上游梯度的累加同样经 add_gpu 分配新缓冲，只读旧值。
+// - 等价性：下游对 part 的全部消费（add_gpu 只读加数、store 共享保活、下载回读）
+//   均为只读，两份共享同一缓冲与两份独立拷贝产出的上游梯度数值逐位一致。
+// ==============================================================================
+
+mylib::result<std::vector<gpu::GpuTensor>>
+ElementwiseAddOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output) {
+    // ── 守卫（前缀 "ElementwiseAdd backward"）──
+    auto& ctx = compute::compute_context::instance();
+    // 1. GPU 上下文不可用
+    if (!ctx.available()) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::unavailable, "ElementwiseAdd backward: GPU 上下文不可用");
+    }
+    // 2. 传入梯度必须持 GPU 缓冲且非空（元素数为 0 无梯度可传）
+    if (!grad_output.has_gpu_buffer() || grad_output.element_count() == 0) {
+        return mylib::result<std::vector<gpu::GpuTensor>>::failure(
+            mylib::error_code::invalid_argument,
+            "ElementwiseAdd backward: grad_output 未持 GPU 缓冲或元素数为 0");
+    }
+    // 成功路径：两份 share_buffer（buffer/element_count/layout/shape/dtype 全随源，
+    // 不拷 host 数据）——零分配、零 dispatch
+    std::vector<gpu::GpuTensor> out;
+    out.reserve(2);
+    out.push_back(grad_output.share_buffer());
+    out.push_back(grad_output.share_buffer());
+    return mylib::result<std::vector<gpu::GpuTensor>>::success(std::move(out));
+}
+
 mylib::result<gpu::GpuTensor> ElementwiseAddOperator::add_gpu(
     const gpu::GpuTensor& a, const gpu::GpuTensor& b) {
     auto& ctx = compute::compute_context::instance();
