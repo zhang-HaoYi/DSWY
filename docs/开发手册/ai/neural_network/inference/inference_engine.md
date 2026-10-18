@@ -2,7 +2,7 @@
 
 > **模块文件**：`include/AI/neural_network/inference/inference_engine.h` + `src/AI/neural_network/inference/inference_engine.cpp`
 > **职责**：推理引擎，自持算子链或 DAG 做前向，统一预测接口串接后处理解码，并复用 CheckpointIO 保存/加载权重。
-> **相关手册**：[post_processor.md](./post_processor.md)、[../versioning/checkpoint_io.md](../versioning/checkpoint_io.md)、[../operators/detect_head_operator.md](../operators/detect_head_operator.md)
+> **相关手册**：[post_processor.md](./post_processor.md)、[async_inference_engine.md](./async_inference_engine.md)（异步流水线封装，2026-10-18）、[../versioning/checkpoint_io.md](../versioning/checkpoint_io.md)、[../operators/detect_head_operator.md](../operators/detect_head_operator.md)
 
 ## 目录
 

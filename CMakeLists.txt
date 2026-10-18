@@ -138,7 +138,8 @@ set(_MYLIB_UMBRELLA_SUBTARGETS
     mylib_ai_client     mylib_ai_neural_network
     mylib_ai_network    mylib_ai_network_gpu
     mylib_CV        mylib_rhi       mylib_rhi_dx12      mylib_rhi_opengl
-    mylib_UI        mylib_ui_sdl2       mylib_ui_rhi      mylib_ui_core
+    mylib_engine
+    mylib_UI        mylib_ui_sdl2   mylib_ui_rhi        mylib_ui_core
     mylib_ui_terminal
     mylib_module_loader
     mylib_python    mylib_aria2        mylib_ffmpeg    mylib_docker

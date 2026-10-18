@@ -15,7 +15,7 @@
 - **DAG 构建器**：从配置的 connections 构建拓扑序 + 张量路由表
 - **DAGTrainer**：按 DAG 拓扑执行前向/反向，支持 skip connection 多输入；检测损失（yolov8）走整批 [B,C,H,W] 一次前向（标准 BN 语义）+ 逐样本损失/梯度切片 + 整批一次反向（Phase4 批化）；val/test 纯推理评估（no_grad `forward_impl_` + `evaluate_loss` 取 val_loss/test_loss，索引走 Dataset 基类统一 `indices_by_split`，空则回退 train）
 - **目标分配器**：AssignerBase + TaskAlignedAssigner（配置驱动注册；TAA `align=score^α×IoU^β`，α=0.5/β=6.0/topk=13 官方默认，已接入 Yolov8Loss 令 CIoU/DFL 真值梯度在正样本生效；可选中心距离权重——默认关闭，`w=clamp(exp(-d²/2σ²), w_min, 1)` 只调制损失、不改变分配结果，经 `AssignerResult.target_weights` 传递）
-- **训练/推理框架**：Optimizer/LRScheduler/DataLoader/InferenceEngine DAG 模式+DFL decode+NMS
+- **训练/推理框架**：Optimizer/LRScheduler/DataLoader/InferenceEngine DAG 模式+DFL decode+NMS；AsyncInferenceEngine 异步流水线（单 worker 串行 predict + 有界输入队列，demo 最新框表模式）
 - **版本路由与运行时调度**、GEMM 优化与 CPU 能力检测
 - **YOLOv8 预设**：yolov8n/s/m/l/x 五种规模的 JSON 配置（含 connections）
 - **内存对齐**：运行时动态对齐分配器（AVX-512=64B, AVX2=32B, SSE=16B），Tensor 全面使用 `aligned_vector<float>`
@@ -93,6 +93,7 @@ AI/neural_network/
 │   └── dataset_registry.h       # 配置驱动数据集注册（见 registry/）
 ├── inference/
 │   ├── inference_engine.h       # 推理引擎（GPU forward 接入 + 线性链 + DAG 模式 + DFL decode + NMS；load 支持 DAG 检查点 load_into，save 仅线性链）
+│   ├── async_inference_engine.h # 异步推理（单 worker 串行 predict + 有界输入队列深度 2 DropOldest + 结果单槽最新覆盖；GL worker 切绑 make_current_on_thread）
 │   └── post_processor.h         # PostProcessor 抽象 + PostProcessorRegistry（none/classify_softmax_topk/detect_dfl_nms 可插拔解码）
 ├── models/
 │   └── model_manager.h          # 模型目录管理（list_models 扫描 <name>/_best/_final 三候选，_best > 无后缀 > _final；resolve_model_file；load_class_names 读 class_name.txt）

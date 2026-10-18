@@ -1,10 +1,16 @@
 // gl_vram_monitor.h - OpenGL 显存（VRAM）容量与当前使用量查询
 //
 // 设计要点：
-//   - 优先 NVIDIA 扩展 GL_NVX_gpu_memory_info（运行时检测，不硬编码厂商）：
-//       glGetIntegerv(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX)    → 总容量（单位 KB）
-//       glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX)  → 当前可用（单位 KB）
-//     已用显存 = 总量 - 当前可用；扩展可用性用 glewIsSupported 运行时判定
+//   - 优先 NVIDIA 扩展 GL_NVX_gpu_memory_info（运行时检测，不硬编码厂商）。
+//     三枚举真实语义（单位均为 KB）：
+//       GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX            → 专用显存总容量（基本静态）
+//       GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX      → 当前可用的 dedicated+shared（非总容量！）
+//       GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX    → 当前可用的 dedicated only
+//     公式：已用 = DEDICATED_VIDMEM - CURRENT_AVAILABLE_VIDMEM（两边同为 dedicated 口径）。
+//     口径说明：NVX 为「该 GPU 全系统 dedicated 占用」（含其他进程），非进程级；
+//     与 dx12_vram_monitor（DXGI 进程级 CurrentUsage/Budget）不同，笔记本 shared 池
+//     很大时若误用 TOTAL_AVAILABLE 作总容量会把 used 虚高。
+//     扩展可用性用 glewIsSupported 运行时判定
 //   - 扩展不可用时回退 DXGI（Windows 专用）：IDXGIAdapter3::QueryVideoMemoryInfo
 //     （DXGI 1.4，DXGI_MEMORY_SEGMENT_GROUP_LOCAL）→ Budget（总容量）/ CurrentUsage（当前使用），
 //     适配器选择「显存最大的非软件适配器」（笔记本场景即独显，与 GL 渲染设备一致）
@@ -40,12 +46,13 @@ public:
         if (!ensure_initialized()) return false;
 
         if (m_use_nvx) {
-            // GL_NVX_gpu_memory_info：查询「当前可用」（KB），已用 = 总量 - 可用
+            // NVX：查询「当前可用 dedicated」（KB），已用 = 缓存的 dedicated 总容量 - 可用
+            // （两边同为 dedicated 口径；avail 超 total 时钳 used=0）
             GLint avail_kb = 0;
             glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, &avail_kb);
             total_bytes = m_total_bytes;
             const size_t avail = (avail_kb > 0) ? static_cast<size_t>(avail_kb) * 1024 : 0;
-            used_bytes = (avail < m_total_bytes) ? m_total_bytes - avail : m_total_bytes;
+            used_bytes = (avail < m_total_bytes) ? m_total_bytes - avail : 0;
             return true;
         }
 
@@ -85,14 +92,16 @@ private:
 
         // 1) NVIDIA 扩展 GL_NVX_gpu_memory_info：glewIsSupported 运行时检测
         if (glewIsSupported("GL_NVX_gpu_memory_info")) {
-            GLint total_kb = 0;
-            glGetIntegerv(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX, &total_kb);
-            if (total_kb > 0) {
+            // 缓存专用显存总容量（KB→字节）；勿用 TOTAL_AVAILABLE（那是 ded+shared 当前可用）
+            GLint dedicated_kb = 0;
+            glGetIntegerv(GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, &dedicated_kb);
+            if (dedicated_kb > 0) {
                 m_use_nvx = true;
-                m_total_bytes = static_cast<size_t>(total_kb) * 1024;  // KB → 字节
+                m_total_bytes = static_cast<size_t>(dedicated_kb) * 1024;
                 m_available = true;
                 return true;
             }
+            // dedicated 查询无效 → 视 NVX 不可用，继续 DXGI 回退
         }
 
 #ifdef _WIN32

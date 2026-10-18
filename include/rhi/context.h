@@ -36,6 +36,8 @@
 #include "device.h"
 #include "types.h"
 #include "backend_registry.h"
+#include <atomic>
+#include <functional>
 #include <memory>
 
 namespace rhi {
@@ -130,6 +132,63 @@ namespace rhi {
     };
 
     /**
+     * @brief 上下文宿主提供器（r2 透明钩子，默认空 = 旧行为）
+     *
+     * 宿主层（engine::core::contextHost）激活时把本提供器安装到
+     * context_provider_slot()；此后 context_factory::create 先经注册检查
+     * （语义与旧路径逐字一致），再把创建交给提供器——由宿主返回归并/共享后
+     * 的逻辑上下文（物理 GPU 资源一份、逻辑句柄多个）。提供器对不接管的
+     * 后端自行回退 backend_registry 旧路径，调用方（rhi::create_context /
+     * context_factory::create 及其上层 ui、CV、AI、tests）一行不改。
+     *
+     * 未安装（默认）/ 已卸载 ⇒ create 内快照读得到空指针，走原 registry
+     * 路径——这同时是回滚开关：deactivate() 即回旧行为。
+     *
+     * @warning 槽位为原子共享快照（std::atomic<std::shared_ptr<...>>，P1-①）：
+     *          写侧原子换槽、读侧先取快照再调用——读到的恒为完整构造的函数
+     *          对象，卸载/替换后旧读者仍持有旧对象直至调用结束，与并发
+     *          set/清空无数据竞争。提供器内容侧（宿主物理池等）仍建议
+     *          activate/deactivate 在启动/停机阶段调用（与 backend_registry::
+     *          clear() 同款语义口径）。
+     */
+    using context_provider = std::function<std::unique_ptr<context>(backend_type)>;
+
+    /**
+     * @brief 上下文宿主提供器槽位（全进程唯一；原子共享快照）
+     *
+     * inline 函数局部静态：跨 TU 同址、无静态初始化顺序问题、无 ODR 分裂
+     * （与 backend_registry::ensure_backends_registered 的闸门静态量同款手法）。
+     * 槽体为 std::atomic<std::shared_ptr<const context_provider>>：安装/卸载
+     * 与 context_factory::create 的读取并发安全（写侧换指针、读侧取快照）。
+     */
+    inline std::atomic<std::shared_ptr<const context_provider>>& context_provider_slot() {
+        static std::atomic<std::shared_ptr<const context_provider>> slot{};
+        return slot;
+    }
+
+    /**
+     * @brief 快照读取当前提供器（线程安全）
+     * @return 共享指针副本：非空 = 已安装（调用方持强引用直至用完）；空 = 未安装
+     *
+     * context_factory::create 用本函数取快照后解引用调用——与 set_context_provider
+     * 并发时读到的要么是完整构造的旧对象（仍存活）、要么是新对象，无撕裂读。
+     */
+    inline std::shared_ptr<const context_provider> get_context_provider() {
+        return context_provider_slot().load(std::memory_order_acquire);
+    }
+
+    /// 安装宿主提供器（传空函数即卸载 = 回滚到旧创建路径）；线程安全原子换槽
+    inline void set_context_provider(context_provider provider) {
+        std::shared_ptr<context_provider> next;
+        if (provider) {
+            next = std::make_shared<context_provider>(std::move(provider));
+        }
+        context_provider_slot().store(
+            std::shared_ptr<const context_provider>(std::move(next)),
+            std::memory_order_release);
+    }
+
+    /**
      * @brief 上下文工厂
      * 
      * 根据后端类型自动创建对应的 context 实例。
@@ -146,10 +205,17 @@ namespace rhi {
          *
          * 使用 backend_registry 查找已注册的后端工厂并创建实例；
          * instance() 首用时已确保全部已构建后端完成注册（防御性兜底）。
+         * 宿主提供器已安装时改经提供器创建（透明接入归并/共享）；
+         * 未安装时本函数与旧路径逐位一致。
          */
         static std::unique_ptr<context> create(backend_type type) {
             if (!backend_registry::instance().is_backend_registered(type)) {
                 throw rhi_error("后端未注册，请确保链接了对应后端的注册代码");
+            }
+            // r2 宿主透明钩子：仅当 contextHost::activate() 安装了提供器才生效
+            // （P1-① 原子快照读：持强引用调用，与并发安装/卸载无数据竞争）
+            if (auto provider = get_context_provider(); provider) {
+                return (*provider)(type);
             }
             return backend_registry::instance().create_context(type);
         }

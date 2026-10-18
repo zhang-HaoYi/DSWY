@@ -102,6 +102,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | gpu/shaders | layout_adaptor_shader | layout_adaptor_shader.h | [layout_adaptor_shader.md](./gpu/shaders/layout_adaptor_shader.md) |
 | gpu/shaders | pooling_shader | pooling_shader.h | [pooling_shader.md](./gpu/shaders/pooling_shader.md) |
 | gpu/shaders | upsample_shader | upsample_shader.h | [upsample_shader.md](./gpu/shaders/upsample_shader.md) |
+| inference | async_inference_engine | async_inference_engine.h + .cpp | [async_inference_engine.md](./inference/async_inference_engine.md) |
 | inference | inference_engine | inference_engine.h + .cpp | [inference_engine.md](./inference/inference_engine.md) |
 | inference | post_processor | post_processor.h + .cpp | [post_processor.md](./inference/post_processor.md) |
 | loss | yolov8_loss | yolov8_loss.h + .cpp | [yolov8_loss.md](./loss/yolov8_loss.md) |
@@ -183,7 +184,7 @@ AI/neural_network/
 │                 conv2d_shader.h  dense_shader.h  detect_assemble_shader.h
 │                 elementwise_add_shader.h  elementwise_shader.h  fp16_select.h
 │                 layout_adaptor_shader.h  pooling_shader.h  upsample_shader.h
-├── inference/    inference_engine.h  post_processor.h
+├── inference/    inference_engine.h  async_inference_engine.h  post_processor.h
 ├── loss/         yolov8_loss.h
 ├── models/       model_manager.h
 ├── operators/    activation_operator.h  attention_operator.h  batch_norm_operator.h
@@ -268,7 +269,8 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 | 指标与可视化 | [training/training_metrics_collector.md](./training/training_metrics_collector.md)、[training/training_visualizer.md](./training/training_visualizer.md) |
 | 检查点与导出 | [versioning/checkpoint_io.md](./versioning/checkpoint_io.md)、[training/model_exporter.md](./training/model_exporter.md) |
 | 模型文件管理 | [models/model_manager.md](./models/model_manager.md) |
-| 推理与解码 | [inference/inference_engine.md](./inference/inference_engine.md)、[inference/post_processor.md](./inference/post_processor.md) |
+| Ultralytics ONNX 转载 | [ultralytics_model_loading.md](./ultralytics_model_loading.md)（官方权重映射进本库：目录约定、权重重排、BN 恒等、连接序） |
+| 推理与解码 | [inference/inference_engine.md](./inference/inference_engine.md)、[inference/async_inference_engine.md](./inference/async_inference_engine.md)、[inference/post_processor.md](./inference/post_processor.md) |
 | GPU 加速 | [gpu/gpu_operator.md](./gpu/gpu_operator.md)、[gpu/shaders/](./gpu/shaders/conv2d_shader.md)；常驻反向两接口：单输入 `backward_gpu_tensor` / 多输入 `backward_gpu_multi_tensor`（R1–R8 全算子已覆写，trainer `bwd_gpu_multi` 接线见 [training/dag_trainer.md](./training/dag_trainer.md)） |
 
 ## 7. 依赖与平台

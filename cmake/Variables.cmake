@@ -201,6 +201,7 @@ set(MYLIB_MODULES_ADVANCED
     rhi
     rhi_dx12
     rhi_opengl
+    engine
     UI
     ui_core
     ui_sdl2

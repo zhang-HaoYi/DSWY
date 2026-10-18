@@ -40,6 +40,7 @@ set(MYLIB_ALL_TARGETS
     mylib_rhi
     mylib_rhi_dx12
     mylib_rhi_opengl
+    mylib_engine
     mylib_UI
     mylib_ui_sdl2
     mylib_ui_rhi

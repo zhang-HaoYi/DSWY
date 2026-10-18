@@ -908,6 +908,18 @@ namespace directx12 {
         }
 
         bool create_swap_chain() {
+            // r2 宿主：经 initialize_with_device 加入共享设备的逻辑上下文可能尚无
+            // DXGI 工厂（该路径不建工厂），交换链创建依赖工厂——按需补齐。
+            // 已有工厂时本分支不触发，既有调用方（UI 适配器等）零行为变化。
+            if (!m_factory) {
+                HRESULT factory_hr = CreateDXGIFactory1(IID_PPV_ARGS(&m_factory));
+                if (FAILED(factory_hr)) {
+                    print(MES::_err, "<DX12_Context> 创建DXGI工厂失败（交换链前置）, HR=" +
+                          std::to_string(static_cast<unsigned long>(factory_hr)));
+                    return false;
+                }
+            }
+
             DXGI_SWAP_CHAIN_DESC1 swap_chain_desc = {};
             swap_chain_desc.Width = m_width;
             swap_chain_desc.Height = m_height;

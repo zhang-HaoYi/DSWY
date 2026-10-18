@@ -86,6 +86,24 @@
 - 相机层覆盖式缓存（`CameraBase` 后台线程）本身也丢中间帧，与本改动无关
 - 质量门 P2 残留（最新框表模式下已不适用）：`dropped>0` 时 pending 弹出过宽——配对删除后该路径不存在
 
+## [Unreleased] - 2026-10-18（游戏引擎 r2 上下文宿主层）
+
+> 本段汇总游戏引擎基建 **r2「rhi 上下文宿主层」**（未提交，r1 世界坐标层之后第二轮）：物理上下文池 + 逻辑上下文引用计数 + rhi 工厂透明接入——现有上下文接口签名零变化，外部调用一行不改即享宿主红利；spike 实测固化共享模型。r3（ui 画布承接通路）、r4（runtime 接线与文档收尾）仍待实施。
+
+### ✨ Added
+
+- **feat(engine/core) · 上下文宿主 `contextHost`**（`include/engine/core/context_host.h` + `src/engine/context_host.cpp`，新静态库 target `mylib_engine`）：
+  - **物理上下文池**：GL 同适配器 share group（组内纹理/程序/缓冲共享）、DX12 按适配器 LUID 归并单 device（判据 `GetAdapterLuid`）——多逻辑上下文共享一份物理 GPU 资源
+  - **逻辑上下文引用计数**：物理条目在最后一个逻辑上下文 shutdown/析构时才销毁，乱序析构不悬空（`m_joined`/`m_physical_id` 原子化）
+  - **GL 线程独占纪律**：绑定线程登记，他线程抢占返回 false 并累计 `gl_thread_violation_count`（不静默窃取），`release_gl_claim` 显式交接
+  - **coexist 共存告警**：宿主激活期观测到未走宿主的 GL 上下文即计数 + WAR（`coexist_warning_count`，只观测不阻断）
+- **feat(rhi) · 透明接入钩子（纯新增，现有上下文接口签名零变化）**：`include/rhi/context.h` 纯新增 `context_provider` 槽（`atomic<shared_ptr>` 快照，质量门 P1-①）+ `context_factory::create` 4 行空判分支——槽未激活 = 旧路径逐位一致；宿主不接管的后端回退 registry；调用方一行不改。**回滚开关**：`MYLIB_RHI_CONTEXT_HOST=0/off/false/no` 拒绝激活（部署级回滚）+ `deactivate()` 运行时回滚（已创建上下文不受影响）
+- **test(engine) · 三测试目标**：`test_coordinate` 12 用例 + `test_context_spike` 5 实测探针 + `test_context_host` 9 用例
+
+### 📊 验证
+
+- ctest `tests/engine` 3/3 全过（坐标 12 + spike 5 + 宿主 9，宿主含槽并发回归、宿主提交通道压测、回滚两态、DX12 双交换链防御）；rhi 冒烟 `test_rhi_register_fallback` / `test_rhi_opengl` 通过；质量门 PASS-with-fixes 已修（槽原子化、glfwTerminate 共存路径防御与告警、失败路径悬空停放方案、`m_joined`/`m_physical_id` 原子化）
+
 ## [Unreleased] - 2026-10-17（T7 DX12 池 LRU）
 
 > 本段汇总 GPU 负载与显存优化序列 **T7：DX12 缓冲池 2 幂分桶 + LRU 驻留上限 + OOM 跨桶救援**（用户授权高优先级立修：n 系列模型训练显存贴边崩溃）。实现→质量门 FAIL（P0 OOM 同桶 no-op、P1 跨调度器悬垂）→修复轮→复审 PASS。未与 ONNX A+D / 算子并行改动混提。

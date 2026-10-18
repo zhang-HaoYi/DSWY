@@ -18,6 +18,14 @@
 - **demo 最新框表模式**（用户裁定）：不做帧配对，`last_detections` 成功空结果立刻清框、失败保留旧框，每迭代画在当前帧（固定分辨率 letterbox meta 每帧相同）；画面永不冻结，框滞后约一个推理周期（~40ms）。质量门 FAIL→修复→复审 PASS→真机回归→删配对；用户验收「效果很好」。
 - **硬约束**：`InferenceEngine`/`dag_trainer`/`evaluate_loss`/`run_inference_vis_` 零改动（训练器验证侧不经异步封装）。
 
+### 游戏引擎基建 r2「RHI 上下文宿主层」（2026-10-18，未提交）
+- **宿主 `engine::core::contextHost`**：新增 `include/engine/core/context_host.h` + `src/engine/context_host.cpp`（新静态库 target `mylib_engine`）——物理上下文池（GL 同适配器 share group 共享纹理/程序/缓冲；DX12 按适配器 LUID 归并单 device，判据 `GetAdapterLuid`）+ 逻辑上下文引用计数（最后一个 shutdown/析构才销毁物理条目，乱序析构不悬空）+ GL 线程独占违规计数（`gl_thread_violation_count`，他线程抢占不静默窃取）+ coexist 共存告警（`coexist_warning_count`，只观测不阻断）。
+- **透明接入**：`include/rhi/context.h` 纯新增 `context_provider` 槽（`atomic<shared_ptr>` 快照）+ `context_factory::create` 4 行空判分支——**现有上下文接口签名零变化，外部调用一行不改即享宿主红利**；槽未激活 = 旧路径逐位一致；宿主不接管的后端回退 registry。
+- **回滚开关**：`MYLIB_RHI_CONTEXT_HOST=0/off/false/no` 拒绝激活（部署级回滚）+ `deactivate()` 运行时回滚（已创建上下文不受影响）。
+- **spike 实测固化**：GL 独立上下文不共享 vs share group 共享（纹理/程序 `glIsTexture` 实证）、线程独占（他线程 `glfwMakeContextCurrent` 抢占失败）、DX12 本机双造同 LUID(115662)、单 device 双交换链 S_OK、`ID3D12Device`→`IDXGIDevice` QI 返回 `E_NOINTERFACE`（改用 `GetAdapterLuid`）。
+- **验证**：tests/engine ctest 3/3（坐标 12 + spike 5 + 宿主 9，宿主含槽并发回归、宿主提交通道压测、回滚两态、DX12 双交换链防御）；rhi 冒烟 `test_rhi_register_fallback` / `test_rhi_opengl` 通过；质量门 PASS-with-fixes 已修。
+- **共存约束（宿主激活期）**：禁止创建/销毁未走宿主（context_provider）的无窗口 GL 上下文——旧路径 `gl_context` 析构会 `glfwTerminate()` 连坐销毁宿主 share group 全部窗口；此类操作须整体落在 `activate()` 之前或 `deactivate()` 之后。
+
 ### T7 DX12 缓冲池 LRU 驻留上限（2026-10-17，已提交）
 - **背景**：n 系列模型训练显存贴边崩溃（高危立修）；旧池精确尺寸分组且 free 只进不出，高形状多样性工况 DEFAULT 驻留单调累积。
 - **机制**：2 幂分桶（min 1KB，同 GL）+ 每桶 LRU 驻留预算（默认 64MB，`set_bucket_vram_budget` 可调）+ 空闲对象总数 ≤2048 + OOM **跨桶**全局 LRU 救援（`delete_free_at` 唯一物理 delete 收敛点）。
@@ -30,7 +38,7 @@
 - **数学库（手写，无全局 GLM 宏）**：`clip_space{opengl,directx12}` 手写 perspective/ortho（GL 深度 -1→1 / DX12 0→1）、`look_at`、`euler_yxz_to_matrix`、`unproject` / `unproject_screen` / `screen_to_ray` 系列。
 - **测试**：新增 `tests/engine/`（`test_coordinate.cpp` 12 用例全过 + CMakeLists，glm 缺失时 WARNING 跳过），`tests/CMakeLists.txt` +1 行挂载。
 - **已知偏差**：`rhi/scene/transform_node.h` 的 `set_rotation_euler` 用反向 yaw（游戏惯例），与右手定则相反——r1 未改 rhi，留待后续适配层处理。
-- **后续**：游戏引擎大前期基建 r2（引擎 rhi 上下文宿主层）/ r3（ui 画布承接通路）/ r4（runtime 接线与文档收尾）方案均已批准、尚未实施。
+- **后续**：r2（引擎 rhi 上下文宿主层）已于 2026-10-18 完成（见上「游戏引擎基建 r2」）；r3（ui 画布承接通路）/ r4（runtime 接线与文档收尾）方案已批准、尚未实施。
 
 ### GPU 负载与显存优化任务序列 T1–T6 闭环 + ONNX 保存格式审查（2026-10-16）
 - **T1 基线**：`test_vram_pool_baseline`（`TrainConfig::on_epoch_end` 钩子 + `buffer_pool()` 访问器）双后端 31 点采样；档案 `docs/compose/plans/2026-10-15-gpu-load-vram-baseline.md`
@@ -413,6 +421,7 @@ cmake --preset x64-debug-manifest
 | `mylib_rhi` | 渲染硬件接口 | STATIC |
 | `mylib_rhi_dx12` | DX12 后端 | STATIC |
 | `mylib_rhi_opengl` | OpenGL 后端 | STATIC |
+| `mylib_engine` | 游戏引擎基建（r2 上下文宿主层；r1 坐标层仍 header-only） | STATIC |
 | `mylib_UI` | 窗口 UI 核心 | STATIC |
 | `mylib_ui_sdl2` | SDL2 UI 适配 | STATIC |
 | `mylib_ui_rhi` | RHI UI 适配 | STATIC |
@@ -486,7 +495,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [engine](include/engine/) | 游戏引擎基建（大前期，r1 已落地）：世界坐标层 `engine::core`（`core/coordinate.h`——全引擎权威约定：右手系、+Y 上、+Z 朝屏幕外（相机默认 -Z）、单位米、右手定则、欧拉角 YXZ 内禀顺序；手写 `clip_space{opengl,directx12}` perspective/ortho（GL 深度 -1→1 / DX12 0→1，无全局 GLM 宏）、`look_at`、`euler_yxz_to_matrix`、`unproject`/`unproject_screen`/`screen_to_ray`）；后续 r2=引擎 rhi 上下文宿主层、r3=ui 画布承接通路、r4=runtime 接线与文档收尾（方案已批准、尚未实施）；测试 `tests/engine/test_coordinate.cpp` 12 用例 | HEADER_ONLY | — |
+| [engine](include/engine/) | 游戏引擎基建（大前期，r1+r2 已落地）：世界坐标层 `engine::core`（`core/coordinate.h`——全引擎权威约定：右手系、+Y 上、+Z 朝屏幕外（相机默认 -Z）、单位米、右手定则、欧拉角 YXZ 内禀顺序；手写 `clip_space{opengl,directx12}` perspective/ortho（GL 深度 -1→1 / DX12 0→1，无全局 GLM 宏）、`look_at`、`euler_yxz_to_matrix`、`unproject`/`unproject_screen`/`screen_to_ray`）；**r2 上下文宿主层 `engine::core::contextHost`**（`core/context_host.h` + `src/engine/context_host.cpp`，静态库 `mylib_engine`——物理上下文池 GL share group / DX12 单 device LUID 归并、逻辑上下文引用计数与乱序析构防御、GL 线程独占违规计数、coexist 共存告警；经 `rhi/context.h` `context_provider` 槽透明接入外部零改动，回滚开关 `MYLIB_RHI_CONTEXT_HOST=0`）；后续 r3=ui 画布承接通路、r4=runtime 接线与文档收尾（待实施）；测试 `tests/engine/test_coordinate.cpp` 12 + `test_context_spike.cpp` 5 + `test_context_host.cpp` 9 用例 | STATIC（`mylib_engine`；coordinate.h 仍 header-only） | [docs](docs/开发手册/engine/) |
 
 ### 用户界面模块
 
@@ -624,7 +633,7 @@ My_lib/
 │   ├── config/                     # JSON 配置管理
 │   ├── CV/                         # 计算机视觉模块（algo/capture/camera/concepts/gpu/hash/interpolation/io/scaling）
 │   ├── debug/                      # 调试工具集与测试框架（debug::test 单元测试框架）
-│   ├── engine/                     # 游戏引擎基建（core/coordinate 世界坐标层，header-only）
+│   ├── engine/                     # 游戏引擎基建（core/coordinate 世界坐标层 header-only + core/context_host 上下文宿主层）
 │   ├── file/                       # 跨平台文件/路径操作
 │   ├── id/                         # 唯一标识符生成
 │   ├── message/                    # 日志/通知/进度条/Node 子系统（api/core/fmt/node）
@@ -648,7 +657,7 @@ My_lib/
 ├── src/                            # 源文件实现（与 include 模块对应，另含 ai_network/ai_network_gpu/ui_core/ui_rhi/ui_sdl2/rhi_dx12/rhi_opengl）
 ├── tests/                          # 单元/集成测试（debug::test 框架，按模块分目录）
 │   ├── ai/                         # AI 网络/GPU/卷积/YOLOv8/训练/DAG 测试
-│   ├── engine/                     # 游戏引擎测试（coordinate 世界坐标层）
+│   ├── engine/                     # 游戏引擎测试（coordinate 世界坐标层 + context_host/spike 上下文宿主层）
 │   ├── message/                    # 消息系统测试
 │   ├── runtime/                    # 运行时/线程池/内存池测试
 │   ├── network/                    # 网络库测试
