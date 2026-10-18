@@ -5,6 +5,50 @@
 **最新版本**: 1.14.34
 **更新日期**: 2026-10-18
 
+## [Unreleased] - 2026-10-18（未 GPU 化算子常驻反向全线补齐 + 缺口补全 + demo 混合精度开关）
+
+> 本段汇总「找出未 gpu 化的算子 → 按优先级逐个补 GPU 常驻（gpu 能力对齐 CPU）」全任务：R1 Activation → R2 Dense → R3 ChannelSlice → R4 Concat（含 trainer 多输出接线）→ R5 ElementwiseAdd → R6 LayoutAdaptor → R7 DetectHead → R8 Attention 全链；R-Q 综合质量轮（全链路接线 + fp16/32 混合态审计）；缺口补全 T2 Layout fp16 变体 / T3 Detect 4 尺度 / T4 Attention fp16+dropout GPU。每轮均走「实现者→质量门→（修复轮）→复审」流程。收尾：run_yolov8 终端 UI 混合精度开关（缺省开启）。
+
+### ✨ Added
+
+- **feat(ai/nn) · 单输入算子 GPU 常驻反向 `backward_gpu_tensor`**（R1/R2/R3/R6/R8）：
+  - **R1 Activation**（relu/sigmoid/leaky_relu/tanh）：五守卫链 + `sync_cpu_backward_cache_from_gpu`（对齐 silu 四步）+ `backward_gpu_impl` 薄包装（核代码唯一于张量通道）；修旧通道「cached_input_ 空仍上传空镜像→垃圾计算」
+  - **R2 Dense**：常驻反向（ensure_params_on_gpu 零重传 + dW/db 恒 fp32 pending + dX 不下载）+ 薄包装；对齐 Conv2d pending 生命周期
+  - **R3 ChannelSlice**：对向 push 互换复用前向 shader（`[1]=grad宽/[2]=cached_src/[4]=dst_off/[5]=src_off` 四槽互换），零新 shader；不依赖 gpu_input_cache_（forward_device 自实现、缓存恒空）
+  - **R6 LayoutAdaptor**：对向 shader 复用（i2s 反向=seq_to_image 核）+ 守卫 4b（H/W≤0 拦 CPU seq→image 前向残留的除零 UB）+ GPU 前向写 shape-only 占位 `cached_input_`（修 CPU 回退 hard-fail P1）
+  - **R8 Attention** 全链：9 kernel（QKV 复用 dense GEMM + scores/softmax/context + 反向 dA/dV/dS/dQ/dK/scatter）+ 4 参数 pending + sync 重建中间缓存；QKV 布局 `[q|k|v]` 三段 E、scale 仅 dS 处乘一次
+- **feat(ai/nn) · 多输入算子 GPU 常驻多输出反向 `backward_gpu_multi_tensor`**（R4/R5/R7 + trainer 接线）：
+  - **基类新虚接口** `GpuOperator::backward_gpu_multi_tensor`（默认 unavailable→回退 CPU backward_multi）
+  - **R4 Concat**：四反向 shader（assemble 精确逆 + fp16 原子半字）+ trainer `bwd_gpu_multi` 块（梯度解析①②/写回三态/`store_gpu_authoritative` X1 成对/`gpu_multi_done` 单闸防双重累加/失败 clear_pending）+ 新归因键 `bwd_gpu_multi`
+  - **R5 ElementwiseAdd**：零 dispatch 共享缓冲（`share_buffer`×2）——GPU 侧梯度全函数式（add_gpu 分配新缓冲、shader 只读输入）安全性经独立 grep 论证
+  - **R7 DetectHead**：`k_detect_disassemble` 四 shader（与 assemble 逐 token 逆、双射免预清零）+ BranchComposite 逆序链式反向 + 三阶段（拆分→ns 对链→add_gpu 求和）
+- **feat(ai/nn) · 缺口补全**：
+  - **T2 Layout fp16**：四 packed 变体 + pick_shader 接线（前/反向删 fp16 拒绝）——消除 layout 节点 fp16 轨驻留断裂
+  - **T3 Detect 4 尺度**：disassemble 绑定面 8→9 头槽（u7/u8 补 cls3/reg3 + scale==3 分支），守卫 1..4，ns≤3 零行为变化
+  - **T4 Attention fp16+dropout**：9 kernel fp16 packed 路线 A（累加全 float、写回 packed 原子）+ dense 复用 fp16 轴 + 训练态 dropout CPU 生成掩码（同 RNG 序列位级对拍）+ GPU mask_mul（前向 A_drop/反向 dA⊙mask）
+- **feat(yolov8_demo) · run_yolov8 混合精度开关**（终端 UI，缺省开启）：
+  - `RunAppConfig::mixed_precision=true`；配置菜单新增「混合精度 (Mixed Precision)」子菜单（开/关，与 train_yolov8 同款 interactive_menu）
+  - `run_inference` 内 `compute::precision_scope` RAII 包住整个推理会话（含异步 worker）；CPU 设备 no-op 告警
+
+### 🔄 Changed
+
+- **refactor(ai/nn) · 旧通道薄包装化**：R1 Activation / R2 Dense 的 `backward_gpu_impl` 改为「上传 dy→调张量核→下载 dX」薄包装，核代码唯一实现于 `backward_gpu_tensor`
+- **refactor(ai/nn) · R7 内联 dctx_scatter 迁命名 kernel**（`k_attn_bwd_dctx_scatter_*` 四变体）
+
+### 📊 验证
+
+- 每轮 `mylib_ai_neural_network` Release 构建 0 error；run_yolov8 链接产出含「Mixed Precision」字符串
+- 质量门（11 轮）：R1 FAIL(P1 sync)→修复→PASS；R2 FAIL(手册 P1)→修复→PASS；R3/R5/R7/R8(代码)/T2/T3 首轮 PASS；R4 PASS+4×P2→修复→PASS；R6 FAIL(P0 H/W)→修复→PASS；R-Q PASS-with-notes(P1)→修复→PASS；T4 FAIL(手册§5.5)→一行修复
+- R-Q 综合审计结论：trainer 单/多输入接线闭环、P2 混合态守卫齐全、参数梯度 fp32 铁律双处显式、OFF 轨 C1 零行为变化成立
+
+### 📌 挂账 / 注意
+
+- dV 在 dropout 下用纯 A（CPU/GPU 共享存量偏差，非本轮引入；如修须双侧同改）
+- DetectHead forward 侧无 `n_scales>4` 拒绝（≥5 尺度 assemble 早退静默垃圾——既存前向缺口，反向已正确拒绝 >4）
+- shader 手册 `layout_adaptor_shader.md` / `detect_assemble_shader.md` 未同步新增 fp16/disassemble 常量
+- `test_attention_operator` 链接需 GLEW 补链（attention GPU 化引入 compute_context 符号，tests 按「用完即弃」口径未动）
+- 工作树并行混有 engine r2 / async_inference / ONNX A+D 改动——提交按文件归属切分
+
 ## [Unreleased] - 2026-10-18（异步推理流水线）
 
 > 本段汇总 YOLOv8 实时推理 demo 的**异步重叠流水线**：单 worker 串行 `predict` + 有界输入队列（深度 2、DropOldest），采集/letterbox/绘制与推理重叠。实现→质量门 FAIL（P0 结果/帧永久错配 + P1 渲染节流）→修复轮（frame_id 对齐）→复审 PASS→真机「框被刷没了」回归（提交侧过度清 pending）→按用户裁定改为**最新框表模式**（不做帧配对，框滞后约一个推理周期换流畅显示）。训练器推理侧零接触。

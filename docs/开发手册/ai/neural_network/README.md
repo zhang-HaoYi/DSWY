@@ -269,7 +269,7 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 | 检查点与导出 | [versioning/checkpoint_io.md](./versioning/checkpoint_io.md)、[training/model_exporter.md](./training/model_exporter.md) |
 | 模型文件管理 | [models/model_manager.md](./models/model_manager.md) |
 | 推理与解码 | [inference/inference_engine.md](./inference/inference_engine.md)、[inference/post_processor.md](./inference/post_processor.md) |
-| GPU 加速 | [gpu/gpu_operator.md](./gpu/gpu_operator.md)、[gpu/shaders/](./gpu/shaders/conv2d_shader.md) |
+| GPU 加速 | [gpu/gpu_operator.md](./gpu/gpu_operator.md)、[gpu/shaders/](./gpu/shaders/conv2d_shader.md)；常驻反向两接口：单输入 `backward_gpu_tensor` / 多输入 `backward_gpu_multi_tensor`（R1–R8 全算子已覆写，trainer `bwd_gpu_multi` 接线见 [training/dag_trainer.md](./training/dag_trainer.md)） |
 
 ## 7. 依赖与平台
 
@@ -327,3 +327,4 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 - 编写过程只读取证 include/AI/neural_network 与 src/AI/neural_network 源码，未修改、未新增、未删除 include/ 与 src/ 下任何文件。
 - 修正既有手册 gpu/shaders/cbs_shader.md 中的错字一处（"DX12 反影"改为"DX12 反射"），属文档内勘误。
 - 手册内注释与代码冲突处以代码为准，均以 ⚠️ 标注并在 §9 汇总。
+- 2026-10-18 未 GPU 化算子常驻反向任务：operators/ 下 activation/dense/channel_slice/concat/elementwise_add/layout_adaptor/detect_head/attention 八本手册增补「反向 GPU 通道」节；gpu/shaders/ 下 attention/detect_assemble/layout_adaptor/concat 四本增补 fp16/disassemble 变体说明；training/dag_trainer.md 同步 `bwd_gpu_multi` 多输出接线。

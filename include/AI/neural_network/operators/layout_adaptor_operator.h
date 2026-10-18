@@ -8,7 +8,8 @@
 //
 // 设计说明：
 // - 内部算子，由 DAGBuilder 在布局不兼容的边上自动插入，不在用户 config 中出现
-// - 无参数（parameters() 为空），不支持 GPU（supports_gpu 默认 false）
+// - 无参数（parameters() 为空），支持 GPU（layout shader 前向 + 对向复用反向）
+// - P2：fp16 存储走 packed 变体（pick_shader），混合精度轨不再打断 GPU 驻留
 // - 全程 mylib::result，不抛异常
 
 #pragma once

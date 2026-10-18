@@ -273,11 +273,13 @@ scale2: [reg 或 cls 块][另一块] * H2*W2
 
 `backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)` 覆写 `GpuOperator` 虚接口，承接 dag_trainer R4 的 `bwd_gpu_multi` 块：flat 梯度在 GPU 上拆回各头 → 6 链 GPU 反向 → 逐尺度求和，全程不出 GPU。失败返回 `failure`，trainer `clear_pending_param_grads` 下沉清理已写 pending 后回退 CPU `backward_multi`。
 
+能力边界：尺度数 **1..4 已支持**（disassemble 绑定面 8 头槽，与 assemble 前向 ns<=4 对称）；`n_inputs == 0` 或 `> 4` 才拒绝并回退 CPU。
+
 #### 三阶段流程
 
 | 阶段 | 内容 | 关键点 |
 |---|---|---|
-| A 拆分 | 分配 `ns` 对头梯度 GPU 张量（`N*co*sp` / `N*ro*sp`），`k_detect_disassemble_*` 单次 dispatch | 与 assemble 同 11 槽 push_constants；绑定 u0=flat、u1..u6=六头、u7=备用绑 flat |
+| A 拆分 | 分配 `ns` 对头梯度 GPU 张量（`N*co*sp` / `N*ro*sp`），`k_detect_disassemble_*` 单次 dispatch | 与 assemble 同 11 槽 push_constants；绑定 u0=flat、u1..u8=八头（cls0,reg0,...,cls3,reg3，4 尺度）、ns<4 未用槽绑 flat |
 | B 链反向 | 逐尺度 `cls_heads_[s]` / `reg_heads_[s]` 的 `backward_gpu_tensor`（串行提交） | depth=1 为 Conv2d；depth=3 为 BranchComposite 逆序子链委托；任一失败整体失败 |
 | C 求和 | `ElementwiseAddOperator::add_gpu(dx_cls, dx_reg)` → `result[s]` | 输出 `set_shape(cached_input_shapes_[s])`，与 CPU result 同形 |
 
@@ -289,7 +291,7 @@ scale2: [reg 或 cls 块][另一块] * H2*W2
 | grad 无 GPU 缓冲 / 元素数 0 | `invalid_argument` | grad_output 未持 GPU 缓冲或元素数为 0 |
 | `cached_input_shapes_` 空 | `invalid_argument` | 未找到前向缓存，请先调用 forward_multi |
 | heads 空 | `invalid_argument` | 算子未 setup |
-| 尺度数 0 或 >3 | `invalid_argument` | GPU 多输出反向支持尺度数 1..3（disassemble 绑定仅 6 头槽） |
+| 尺度数 0 或 >4 | `invalid_argument` | GPU 多输出反向支持尺度数 1..4（disassemble 绑定 8 头槽，与 assemble ns<=4 对称） |
 | `grad_size < total` | `invalid_argument` | 梯度规模不一致（与 CPU :640-645 同构） |
 | 头梯度分配 / set_shader / 描述符 / dispatch 失败 | `internal_error` / `unavailable` | 对应阶段消息 |
 | 子头 `backward_gpu_tensor` 失败或降级 | 透传 / `invalid_argument` | cls_heads[s] / reg_heads[s] 失败 |
@@ -301,7 +303,7 @@ dtype 不单独拒绝：fp16 走 assemble 同款 `pick_shader` 变体轴（路�
 
 assemble 前向：每输出元素 `y[gid]` 恰读一个头元素 `head[scale,is_reg][n*(ch*sps)+head_local]`。  
 disassemble 逆向：同一 `gid→(n,scale,is_reg,head_local)` 映射，改为 `head_buf[dst] = flat[gid]`。  
-尺寸守恒：`Σ_{s<ns} N*(co+ro)*sp[s] == total_out`（与 `total` 同式）⇒ 每 flat 元素恰写一个头槽位、每个已用头缓冲元素恰被写一次，**双射全量覆盖**，分配后无需预清零。`ns<3` 时未用头槽由宿主绑 flat，且映射循环内 `scale` 恒 `< ns`，shader 不写未用槽。
+尺寸守恒：`Σ_{s<ns} N*(co+ro)*sp[s] == total_out`（与 `total` 同式）⇒ 每 flat 元素恰写一个头槽位、每个已用头缓冲元素恰被写一次，**双射全量覆盖**，分配后无需预清零。`ns<4` 时未用头槽由宿主绑 flat，且映射循环内 `scale` 恒 `< ns`，`store_head` 的 `scale==3` 分支不可达，shader 不写未用槽——`ns<=3` 调用路径行为与 6 头槽时代零变化。
 
 #### 与 CPU 等价性
 

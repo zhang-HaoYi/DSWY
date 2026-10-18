@@ -876,11 +876,11 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
                     "DetectHead backward: 算子未 setup");
     }
     const size_t n_inputs = cached_input_shapes_.size();
-    // disassemble 绑定仅 6 头槽（3 尺度）；assemble 前向支持 ns<=4，但本反向
-    // 路径按任务绑定面限 3 尺度——4 尺度仍走 CPU backward_multi
-    if (n_inputs == 0 || n_inputs > 3) {
+    // disassemble 绑定面 8 头槽（4 尺度，u0=flat + u1..u8），与 assemble 前向
+    // ns<=4 对称——本反向路径支持 1..4 尺度，>4 仍回退 CPU backward_multi
+    if (n_inputs == 0 || n_inputs > 4) {
         return fail(mylib::error_code::invalid_argument,
-                    "DetectHead backward: GPU 多输出反向支持尺度数 1..3，当前 " +
+                    "DetectHead backward: GPU 多输出反向支持尺度数 1..4，当前 " +
                     std::to_string(n_inputs));
     }
 
@@ -910,7 +910,7 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
                     "DetectHead backward: 梯度总长非法");
     }
 
-    // ── 阶段 A：分配 6 个头梯度 + dispatch disassemble ──
+    // ── 阶段 A：按 n_inputs 分配 ns 对头梯度 + dispatch disassemble ──
     // 双射：assemble 每输出元素恰读一个头元素 ⇒ 逆向每 flat 元素恰写一个头
     // 元素；Σ_{s<ns} N*(co+ro)*sp[s] == total_out ⇒ 头缓冲全量覆盖，无需预清零。
     const gpu::GpuDType dt = grad_output.dtype();
@@ -966,9 +966,10 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
         sp_pc[0], sp_pc[1], sp_pc[2], sp_pc[3]     // [7..10]
     };
 
-    // 绑定：u0=flat（读）、u1..u6=cls0,reg0,cls1,reg1,cls2,reg2（写）、u7=备用
+    // 绑定：u0=flat（读）、u1..u8=cls0,reg0,cls1,reg1,cls2,reg2,cls3,reg3（写，
+    // 共 8 头槽 = 4 尺度；与 assemble u0..u7 头 + u8 输出的 9 绑定面对称）
     std::vector<rhi::descriptor_binding> bindings;
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 9; ++i) {
         bindings.push_back({static_cast<uint32_t>(i),
                             rhi::descriptor_type::storage_buffer, 1, 0});
     }
@@ -985,8 +986,8 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
     disp->bind_buffer(0,
         &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
         rhi::descriptor_type::storage_buffer);
-    // u1..u6 = 各头梯度；ns<3 的未用槽绑 flat 防 validation（shader 映射不写）
-    for (int slot = 1; slot <= 6; ++slot) {
+    // u1..u8 = 各头梯度；ns<4 的未用槽绑 flat 防 validation（shader 映射不写）
+    for (int slot = 1; slot <= 8; ++slot) {
         const size_t scale = static_cast<size_t>(slot - 1) / 2;
         const bool is_reg = ((slot - 1) % 2) == 1;
         gpu::GpuTensor* dst = nullptr;
@@ -1002,10 +1003,6 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
                 rhi::descriptor_type::storage_buffer);
         }
     }
-    // u7 = 备用
-    disp->bind_buffer(7,
-        &const_cast<std::shared_ptr<rhi::buffer>&>(grad_output.buffer()),
-        rhi::descriptor_type::storage_buffer);
 
     auto dr = disp->dispatch_global(static_cast<uint32_t>(total), 1, 1);
     if (!dr.success) {
@@ -1013,7 +1010,7 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
                     "DetectHead backward: 拆分 dispatch 失败: " + dr.error_message);
     }
 
-    // ── 阶段 B：逐尺度 6 链 GPU 反向（串行提交；GPU 批内 dispatch 本身并行）──
+    // ── 阶段 B：逐尺度 ns 对链 GPU 反向（串行提交；GPU 批内 dispatch 本身并行）──
     // depth=1 头为 Conv2d（有 backward_gpu_tensor）；depth=3 为 BranchComposite
     // （本文件内补的逆序子链委托）。任一失败整体失败，trainer 会 clear_pending。
     for (size_t s = 0; s < n_inputs; ++s) {

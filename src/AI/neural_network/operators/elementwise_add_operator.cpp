@@ -222,8 +222,15 @@ mylib::result<gpu::ComputeOutput> ElementwiseAddOperator::forward_multi_device(
     // GPU 分支里缺 GPU 数据的输入由本层上传一次（与 GpuOperator::run_gpu_forward 一致）。
     // 理由：若这里要求输入已在 GPU，"前层仍是 CPU 路径"时本层只会退回 CPU，
     // C2f 子链的 GPU 覆盖率会被每次前层回退吃掉，而上传一次的开销远小于整层 CPU 计算。
-    const bool want_gpu = (compute_device() == compute::compute_device::RHI)
+    bool want_gpu = (compute_device() == compute::compute_device::RHI)
         && ctx.available();
+    // P2-4（R-Q 审计）：两输入皆 GPU 时前置校验 dtype 一致（对齐 concat :602 / 本算子
+    // add_gpu :143 后置拒绝）—— 不一致直接落下方 CPU 回退路径（下载重算），避免
+    // GPU 分支中途失败语义含糊。仅两源皆 GPU 才可比；单侧 GPU 走自传 target_dt 无冲突。
+    if (want_gpu && inputs[0].has_gpu() && inputs[1].has_gpu() &&
+        inputs[0].gpu.dtype() != inputs[1].gpu.dtype()) {
+        want_gpu = false;
+    }
     if (!want_gpu) {
         // CPU 分支的**对称语义**（"cpu 同理"）：优先取 CPU 数据；该输入只有 GPU 数据时，
         // 本层自行下载一次转成 CPU Tensor，一路传 CPU 数据（照 ConcatOperator 的回退写法）。

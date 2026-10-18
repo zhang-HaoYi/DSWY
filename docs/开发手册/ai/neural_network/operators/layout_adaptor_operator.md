@@ -39,7 +39,7 @@ LayoutAdaptorOperator 是 DAGBuilder 在布局不兼容的边上自动插入的�
 4. 无参数，序列化恒为 `"{}"`。
 5. 全程 `mylib::result`，不抛异常。
 
-> ⚠️ 头文件顶部注释写“不支持 GPU（supports_gpu 默认 false）”，与类内 `supports_gpu() override { return true; }` 及 `forward_device` 实现冲突。以代码为准：本算子支持 GPU layout shader 路径。
+头注与实现一致：本算子支持 GPU layout shader 路径（`supports_gpu()` 返回 true，`forward_device` / `backward_gpu_tensor` 完整实现）。
 
 ## 2. 引入方式与依赖
 
@@ -171,7 +171,7 @@ void set_kind(LayoutAdaptorKind k);
 void set_spatial(int h, int w);
 ```
 
-`forward_device` 用 [../gpu/shaders/layout_adaptor_shader.md](../gpu/shaders/layout_adaptor_shader.md) 的置换核保持 GPU 零传输。失败分支：
+`forward_device` 用 [../gpu/shaders/layout_adaptor_shader.md](../gpu/shaders/layout_adaptor_shader.md) 的置换核保持 GPU 零传输。P2 起 fp16 存储输入走 packed 变体（`pick_shader` 按 `in.gpu.dtype()` 选 `*_fp16_{glsl,hlsl}`），不再拒绝回退 CPU。失败分支：
 
 | 失败点 | 返回 | 附带消息 |
 |---|---|---|
@@ -195,7 +195,7 @@ mylib::result<gpu::GpuTensor> backward_gpu_tensor(const gpu::GpuTensor& grad_out
 
 GPU 常驻反向入口：`grad_output` 已在 GPU 上时全程不出 GPU，返回 GPU 上的 dX。与 `forward_device` 对称，但**零新 shader**——直接复用对向前向 shader（见下方复用映射）。
 
-反向不依赖 `gpu_input_cache_`（`forward_device` 不走 `run_gpu_forward` ⇒ 该缓存恒空），只依赖前向标量缓存 `cached_b_` / `cached_c_` / `cached_h_` / `cached_w_` / `cached_t_`。无参数、无 pending 梯度；不覆写 `sync_cpu_backward_cache_from_gpu`——CPU backward 依赖标量缓存 + `cached_input_`（batchless 判定）；GPU 前向后 `cached_input_` 为空的回退残余为既有已知问题（质量门 P2 挂账），sync 覆写留后续轮。
+反向不依赖 `gpu_input_cache_`（`forward_device` 不走 `run_gpu_forward` ⇒ 该缓存恒空），依赖前向标量缓存 `cached_b_` / `cached_c_` / `cached_h_` / `cached_w_` / `cached_t_` 与 `cached_input_`（batchless 判定）。无参数、无 pending 梯度；不覆写 `sync_cpu_backward_cache_from_gpu`。GPU 前向两个成功分支会写入 shape-only 占位 `cached_input_`（`Tensor({1,1,1,1})` / `Tensor({1,1,1})`——CPU backward 只读 ndim 与非空判定、不读数据），因此「GPU 前向成功 + 反向失败回退 CPU」不再因 `cached_input_` 为空 hard-fail（R-Q P1-1 已修复）。
 
 #### 4.5.1 守卫链
 
@@ -206,21 +206,25 @@ GPU 常驻反向入口：`grad_output` 已在 GPU 上时全程不出 GPU，返�
 | 1 | `!ctx.available()` | `unavailable` | GPU 上下文不可用 |
 | 2 | `!grad_output.has_gpu_buffer() \|\| element_count()==0` | `invalid_argument` | grad_output 无有效 GPU 缓冲 |
 | 3 | `cached_c_==0 \|\| cached_t_<=0` | `unavailable` | 缺少前向缓存（对齐 CPU backward） |
-| 4 | `grad_output.dtype()==fp16` | `unavailable` | fp16 存储输入（变体属 P3），回退 CPU（对齐 forward_device） |
+| ~~4~~ | ~~`grad_output.dtype()==fp16` 拒绝~~ | — | **已删除（P2）**：fp16 走 packed 变体（`pick_shader` 按梯度 dtype 选 `*_fp16` 变体），不再回退 CPU |
 | 4b | `cached_h_<=0 \|\| cached_w_<=0` | `unavailable` | 缺少空间尺寸缓存，回退 CPU（CPU 前向 seq→image 不写 H/W；IMAGE_TO_SEQ 必写 H/W>0，不误拒正常路径） |
 | 5 | `n != B*T*C` | `invalid_argument` | 梯度元素数与前向缓存不一致（`B*T*C = B*C*H*W`，两方向同一校验式） |
 | 6 | `!grad_output.has_shape()` 或 `shape().size()` 与 kind_ 不匹配 | `invalid_argument` | 缺形状信息 / 形状秩与方向不匹配（IMAGE_TO_SEQ 反向 grad 应为 3D `[B,T,C]`；SEQ_TO_IMAGE 反向 grad 应为 4D `[B,C,H,W]`） |
 
-#### 4.5.2 复用映射（零新 shader）
+守卫编号：原「守卫 4 fp16 拒绝」已删，后续编号（4b/5/6）不顺延重排（保持历史引用可对照）。
 
-关键洞察：两个方向互为精确逆置换 ⇒ 反向直接复用对向前向 shader，无需新增任何着色器。
+#### 4.5.2 复用映射（零新 shader）与 pick_shader 四变体
 
-| kind_（前向方向） | 反向变换 | 复用 shader | binding[0]（src） | binding[1]（dx） | dx 形状 | dx 布局 | 管线缓存名 |
+关键洞察：两个方向互为精确逆置换 ⇒ 反向直接复用对向前向 shader，无需为反向新增着色器。
+
+| kind_（前向方向） | 反向变换 | 复用 shader（fp32 / fp16 packed） | binding[0]（src） | binding[1]（dx） | dx 形状 | dx 布局 | 管线缓存名基名 |
 |---|---|---|---|---|---|---|---|
-| `IMAGE_TO_SEQ` | grad `[B,T,C]` → dx `[B,C,H,W]` | `k_layout_seq_to_image_{glsl,hlsl}` | grad | 新分配 dx | `[B,C,H,W]` | `image` | `"layout_seq_to_image"` |
-| `SEQ_TO_IMAGE` | grad `[B,C,H,W]` → dx `[B,T,C]` | `k_layout_image_to_seq_{glsl,hlsl}` | grad | 新分配 dx | `[B,T,C]` | `sequence` | `"layout_image_to_seq"` |
+| `IMAGE_TO_SEQ` | grad `[B,T,C]` → dx `[B,C,H,W]` | `k_layout_seq_to_image_{glsl,hlsl}` / `k_layout_seq_to_image_fp16_{glsl,hlsl}` | grad | 新分配 dx | `[B,C,H,W]` | `image` | `"layout_seq_to_image"` |
+| `SEQ_TO_IMAGE` | grad `[B,C,H,W]` → dx `[B,T,C]` | `k_layout_image_to_seq_{glsl,hlsl}` / `k_layout_image_to_seq_fp16_{glsl,hlsl}` | grad | 新分配 dx | `[B,T,C]` | `sequence` | `"layout_image_to_seq"` |
 
-push constants 两方向相同：`{B=cached_b_, C=cached_c_, H=cached_h_, W=cached_w_, total}`；`total` = dx 元素数（`B*C*H*W` 或 `B*T*C`，数值相等）。dtype 仅 fp32（守卫 4 拦 fp16）⇒ 直接选 glsl/hlsl，无需 `pick_shader` 四变体。同源同名合法：管线缓存键 = name（非空时；`compute_shader.h` `set_shader` 实现，两方向 name 不同、同名必同源），本调用只是同一批 shader 的另一次参数化使用，与前向共用缓存。
+push constants 两方向相同：`{B=cached_b_, C=cached_c_, H=cached_h_, W=cached_w_, total}`；`total` = dx 元素数（`B*C*H*W` 或 `B*T*C`，数值相等）。
+
+**pick_shader 四变体（P2）**：前向/反向均经 `gpu::shaders::pick_shader` 按存储 dtype 选变体——基名按方向（`layout_image_to_seq` / `layout_seq_to_image`），dtype 轴 = 输入（前向）/ 梯度（反向）存储。OFF 轨（fp32）name ≡ 基名、源 ≡ 原版 glsl/hlsl，与改前逐字一致；ON 轨（fp16）name ≡ 基名 + `"_fp16"`、源 ≡ packed 变体。输出 `allocate_gpu_tensor` 显式下传同一 dtype。同源同名合法：管线缓存键 = name（非空时；`compute_shader.h` `set_shader` 实现，两方向 name 不同、同名必同源），本调用只是同一批 shader 的另一次参数化使用，与前向共用缓存。
 
 #### 4.5.3 等价性论证
 
@@ -228,6 +232,7 @@ CPU `backward` 的 `+=` 在 GPU 路径退化为 `=`，因为置换无重复映�
 
 - **IMAGE_TO_SEQ 反向**：CPU 实现 `o[b*C*T + c*T + t] += g[b*T*C + t*C + c]`（`:189-197`）。`k_layout_seq_to_image` 的 `out[b,c,h,w]=in[b,t,c]`（`t=h*W+w`）与之逐 token 对应（`T=H*W`）。grad 作 shader 的 `in`，dx 作 `out`。
 - **SEQ_TO_IMAGE 反向**：CPU 实现 `o[b*T*C + t*C + c] += g[b*C*T + c*T + t]`（`:210-218`）。`k_layout_image_to_seq` 的 `out[b,t,c]=in[b,c,h,w]`（`t=h*W+w`）与之逐 token 对应。grad 作 shader 的 `in`，dx 作 `out`。
+- **fp16 packed 路径**：布局逻辑与 fp32 逐 token 相同；读端 `unpackHalf2x16`/`f16tof32`、写端 odd/even 原子半字 pack（置换双射保证每输出元素恰被一线程写，但 packed word 的 odd/even 两半仍由相邻 dst 共享 ⇒ 需 `atomicAnd`+`atomicOr` / `InterlockedAnd`+`InterlockedOr`，约定同 `concat_shader.h` fp16 块）。
 
 #### 4.5.4 失败分支
 
@@ -236,7 +241,6 @@ CPU `backward` 的 `+=` 在 GPU 路径退化为 `=`，因为置换无重复映�
 | GPU 上下文不可用 | `unavailable` | LayoutAdaptor backward GPU: GPU 上下文不可用 |
 | 无有效 GPU 缓冲 / 空元素 | `invalid_argument` | LayoutAdaptor backward GPU: grad_output 无有效 GPU 缓冲 |
 | 缺少前向缓存 | `unavailable` | LayoutAdaptor backward GPU: 缺少前向缓存 |
-| fp16 存储输入 | `unavailable` | LayoutAdaptor backward GPU: fp16 存储输入（变体属 P3），回退 CPU |
 | 缺少空间尺寸缓存（守卫 4b） | `unavailable` | LayoutAdaptor backward GPU: 缺少空间尺寸缓存，回退 CPU |
 | 元素数不匹配 | `invalid_argument` | LayoutAdaptor backward GPU: 梯度元素数与前向缓存不一致 |
 | 缺形状 / 形状秩不匹配 | `invalid_argument` | LayoutAdaptor backward GPU: grad_output 缺形状信息 / 形状秩与方向不匹配 |
@@ -253,7 +257,7 @@ CPU `backward` 的 `+=` 在 GPU 路径退化为 `=`，因为置换无重复映�
 | backward 缺前向缓存 | `unavailable` |
 | GPU 形状与 spatial 校验 | `invalid_argument` |
 | GPU 分配、着色器、描述符、调度失败 | `internal_error` |
-| backward_gpu_tensor 守卫 1/3/4/4b（上下文、缺缓存、fp16、缺空间尺寸） | `unavailable` |
+| backward_gpu_tensor 守卫 1/3/4b（上下文、缺缓存、缺空间尺寸） | `unavailable` |
 | backward_gpu_tensor 守卫 2/5/6（缓冲、元素数、形状秩） | `invalid_argument` |
 | backward_gpu_tensor 分配、着色器、调度失败 | `internal_error` |
 | setup / init_params / serialize | 无失败路径 |
@@ -338,7 +342,7 @@ auto fr = adapt.forward(seq);
 
 **头注释说不支持 GPU？**
 
-头文件顶部注释与类内实现冲突，以代码为准：`supports_gpu()` 返回 true，`forward_device` 有完整 shader 路径。
+已同步修正：头注与实现一致声明支持 GPU（layout shader 前向 + 对向复用反向）。
 
 **batchless 输入输出什么形状？**
 

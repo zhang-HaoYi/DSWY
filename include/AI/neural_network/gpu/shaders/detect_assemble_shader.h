@@ -416,9 +416,10 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 // 职责：读 flat 梯度 [N, Σ(cls+reg)*sp]，按与 assemble 完全相同的
 //   gid → (n, scale, is_reg, head_local) 映射写回各头缓冲：
 //   head_buf[dst] = flat[gid]，dst = n*(is_reg?ro:co)*sp + head_local
-// 绑定：u0=flat 梯度（读）、u1..u6=cls0,reg0,cls1,reg1,cls2,reg2（写）、
-//   u7=备用（绑 flat 防 validation）。ns<3 时未用头槽由宿主绑 flat，
-//   且 scale>=ns 的写在映射循环内不可达（与 assemble 对称）。
+// 绑定：u0=flat 梯度（读）、u1..u8=cls0,reg0,cls1,reg1,cls2,reg2,cls3,reg3
+//   （写，共 8 头槽 = 4 尺度；与 assemble u0..u7 头 + u8 输出的 9 绑定面对称）。
+//   ns<4 时未用头槽由宿主绑 flat 防 validation，且 scale>=ns 的写在映射循环内
+//   不可达（store_head 的 scale==3 分支同理不可达，ns<=3 调用方零行为变化）。
 // 双射：assemble 每输出元素恰读一个头元素 ⇒ 逆向每 flat 元素恰写一个头
 //   元素；Σ_{s<ns} N*(co+ro)*sp[s] == total_out ⇒ 全量覆盖、无未写槽。
 // push_constants 与 assemble 完全同 11 槽布局（[0..10]，无第 12 槽）。
@@ -434,7 +435,8 @@ layout(std430, binding = 3) buffer Cls1 { float c1[]; };
 layout(std430, binding = 4) buffer Reg1 { float r1[]; };
 layout(std430, binding = 5) buffer Cls2 { float c2[]; };
 layout(std430, binding = 6) buffer Reg2 { float r2[]; };
-layout(std430, binding = 7) buffer Spare { float spare[]; };
+layout(std430, binding = 7) buffer Cls3 { float c3[]; };
+layout(std430, binding = 8) buffer Reg3 { float r3[]; };
 
 // 【约束】uniform必须命名为push_constant_1_N，全部为int类型
 uniform int push_constant_1_0;   // total_out
@@ -454,11 +456,12 @@ void store_head(int scale, int is_reg, uint idx, float val) {
         if (scale == 0) { r0[idx] = val; return; }
         if (scale == 1) { r1[idx] = val; return; }
         if (scale == 2) { r2[idx] = val; return; }
-        return;
+        r3[idx] = val; return;
     }
     if (scale == 0) { c0[idx] = val; return; }
     if (scale == 1) { c1[idx] = val; return; }
     if (scale == 2) { c2[idx] = val; return; }
+    c3[idx] = val;
 }
 
 void main() {
@@ -470,7 +473,7 @@ void main() {
     int rf    = push_constant_1_4;
     int ns    = push_constant_1_5;
     int tps   = push_constant_1_6;
-    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 3 || tps <= 0) return;
+    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 4 || tps <= 0) return;
     if (int(gid) >= total) return;
 
     int sp[4];
@@ -522,7 +525,8 @@ RWStructuredBuffer<float> c1 : register(u3);
 RWStructuredBuffer<float> r1 : register(u4);
 RWStructuredBuffer<float> c2 : register(u5);
 RWStructuredBuffer<float> r2 : register(u6);
-RWStructuredBuffer<float> spare : register(u7);
+RWStructuredBuffer<float> c3 : register(u7);
+RWStructuredBuffer<float> r3 : register(u8);
 
 cbuffer DetectDisassembleParams : register(b0) {
     int push_constant_1_0;    // total_out
@@ -543,11 +547,12 @@ void store_head(int scale, int is_reg, uint idx, float val) {
         if (scale == 0) { r0[idx] = val; return; }
         if (scale == 1) { r1[idx] = val; return; }
         if (scale == 2) { r2[idx] = val; return; }
-        return;
+        r3[idx] = val; return;
     }
     if (scale == 0) { c0[idx] = val; return; }
     if (scale == 1) { c1[idx] = val; return; }
     if (scale == 2) { c2[idx] = val; return; }
+    c3[idx] = val;
 }
 
 [numthreads(256, 1, 1)]
@@ -560,7 +565,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     int rf    = push_constant_1_4;
     int ns    = push_constant_1_5;
     int tps   = push_constant_1_6;
-    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 3 || tps <= 0) return;
+    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 4 || tps <= 0) return;
     if (int(gid) >= total) return;
 
     int sp[4];
@@ -617,7 +622,8 @@ layout(std430, binding = 3) buffer Cls1 { uint c1[]; };
 layout(std430, binding = 4) buffer Reg1 { uint r1[]; };
 layout(std430, binding = 5) buffer Cls2 { uint c2[]; };
 layout(std430, binding = 6) buffer Reg2 { uint r2[]; };
-layout(std430, binding = 7) buffer Spare { uint spare[]; };
+layout(std430, binding = 7) buffer Cls3 { uint c3[]; };
+layout(std430, binding = 8) buffer Reg3 { uint r3[]; };
 
 uniform int push_constant_1_0;   // total_out
 uniform int push_constant_1_1;   // N
@@ -657,6 +663,8 @@ void store_head(int scale, int is_reg, uint idx, float val) {
             else      { atomicAnd(r2[wi], 0x0000FFFFu); atomicOr(r2[wi], h << 16); }
             return;
         }
+        if (even) { atomicAnd(r3[wi], 0xFFFF0000u); atomicOr(r3[wi], h); }
+        else      { atomicAnd(r3[wi], 0x0000FFFFu); atomicOr(r3[wi], h << 16); }
         return;
     }
     if (scale == 0) {
@@ -674,6 +682,8 @@ void store_head(int scale, int is_reg, uint idx, float val) {
         else      { atomicAnd(c2[wi], 0x0000FFFFu); atomicOr(c2[wi], h << 16); }
         return;
     }
+    if (even) { atomicAnd(c3[wi], 0xFFFF0000u); atomicOr(c3[wi], h); }
+    else      { atomicAnd(c3[wi], 0x0000FFFFu); atomicOr(c3[wi], h << 16); }
 }
 
 void main() {
@@ -685,7 +695,7 @@ void main() {
     int rf    = push_constant_1_4;
     int ns    = push_constant_1_5;
     int tps   = push_constant_1_6;
-    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 3 || tps <= 0) return;
+    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 4 || tps <= 0) return;
     if (int(gid) >= total) return;
 
     int sp[4];
@@ -734,7 +744,8 @@ RWStructuredBuffer<uint> c1 : register(u3);
 RWStructuredBuffer<uint> r1 : register(u4);
 RWStructuredBuffer<uint> c2 : register(u5);
 RWStructuredBuffer<uint> r2 : register(u6);
-RWStructuredBuffer<uint> spare : register(u7);
+RWStructuredBuffer<uint> c3 : register(u7);
+RWStructuredBuffer<uint> r3 : register(u8);
 
 cbuffer DetectDisassembleParams : register(b0) {
     int push_constant_1_0;    // total_out
@@ -776,6 +787,8 @@ void store_head(int scale, int is_reg, uint idx, float val) {
             else      { InterlockedAnd(r2[wi], 0x0000FFFFu); InterlockedOr(r2[wi], h << 16); }
             return;
         }
+        if (even) { InterlockedAnd(r3[wi], 0xFFFF0000u); InterlockedOr(r3[wi], h); }
+        else      { InterlockedAnd(r3[wi], 0x0000FFFFu); InterlockedOr(r3[wi], h << 16); }
         return;
     }
     if (scale == 0) {
@@ -793,6 +806,8 @@ void store_head(int scale, int is_reg, uint idx, float val) {
         else      { InterlockedAnd(c2[wi], 0x0000FFFFu); InterlockedOr(c2[wi], h << 16); }
         return;
     }
+    if (even) { InterlockedAnd(c3[wi], 0xFFFF0000u); InterlockedOr(c3[wi], h); }
+    else      { InterlockedAnd(c3[wi], 0x0000FFFFu); InterlockedOr(c3[wi], h << 16); }
 }
 
 [numthreads(256, 1, 1)]
@@ -805,7 +820,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     int rf    = push_constant_1_4;
     int ns    = push_constant_1_5;
     int tps   = push_constant_1_6;
-    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 3 || tps <= 0) return;
+    if (total <= 0 || N <= 0 || co <= 0 || ro <= 0 || ns <= 0 || ns > 4 || tps <= 0) return;
     if (int(gid) >= total) return;
 
     int sp[4];

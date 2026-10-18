@@ -72,6 +72,7 @@ struct RunAppConfig {
     float conf_threshold = 0.25f;          // 置信度阈值
     float iou_threshold = 0.45f;           // NMS IoU 阈值
     GpuBackendType gpu_backend = GpuBackendType::None;  // 计算设备（缺省 CPU，GPU 失败回退）
+    bool mixed_precision = true;             // 混合精度（fp16 存储，demo 缺省开启；仅 GPU 路径生效）
 };
 
 // ==================== 辅助工具函数 ====================
@@ -233,6 +234,8 @@ static void config_menu(RunAppConfig& app_cfg) {
             "当前: " + std::to_string(app_cfg.iou_threshold)));
         menu.add_item(ui::menu_item(6, "计算设备 (Device)",
             "当前: " + device_to_string(app_cfg.gpu_backend)));
+        menu.add_item(ui::menu_item(7, "混合精度 (Mixed Precision)",
+            app_cfg.mixed_precision ? "当前: 开启 (fp16)" : "当前: 关闭"));
         menu.add_item(ui::menu_item(0, "[返回主菜单]"));
 
         auto result = menu.run();
@@ -334,6 +337,27 @@ static void config_menu(RunAppConfig& app_cfg) {
                 if (dev_result.selected_id == 1) app_cfg.gpu_backend = GpuBackendType::None;
                 else if (dev_result.selected_id == 2) app_cfg.gpu_backend = GpuBackendType::OpenGL;
                 else if (dev_result.selected_id == 3) app_cfg.gpu_backend = GpuBackendType::DirectX12;
+            }
+        }
+        else if (choice == 7) {
+            // 混合精度开关（与 train_yolov8 同款子菜单）：fp16 存储，仅 GPU 路径生效
+            ui::interactive_menu mp_menu;
+            mp_menu.set_title("混合精度 (Mixed Precision)");
+            mp_menu.set_subtitle("fp16 存储加速推理，权重与参数梯度保持 fp32；仅 GPU 路径生效");
+            mp_menu.add_item(ui::menu_item(1, "开启",
+                app_cfg.mixed_precision ? "当前: 开启 (fp16)" : ""));
+            mp_menu.add_item(ui::menu_item(2, "关闭",
+                app_cfg.mixed_precision ? "" : "当前: 关闭"));
+            mp_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto mp_result = mp_menu.run();
+            if (mp_result.action == ui::menu_action::selected) {
+                if (mp_result.selected_id == 1) app_cfg.mixed_precision = true;
+                else if (mp_result.selected_id == 2) app_cfg.mixed_precision = false;
+                LOG_INFO("混合精度 (Mixed Precision): {}", app_cfg.mixed_precision ? "开启" : "关闭");
+                if (app_cfg.mixed_precision && app_cfg.gpu_backend == GpuBackendType::None) {
+                    LOG_WARN("当前计算设备为 CPU，混合精度将 no-op（库层仅 GPU 路径生效）");
+                }
             }
         }
     }
@@ -450,6 +474,16 @@ static void run_inference(RunAppConfig& app_cfg) {
     }
     engine->set_device(app_cfg.gpu_backend == GpuBackendType::None
         ? compute::compute_device::CPU : compute::compute_device::RHI);
+
+    // 4.5 混合精度（fp16 存储）：RAII scope 包住整个推理会话（含异步 worker 预测，
+    //     单例标志跨线程可见）；CPU 设备 no-op（库层仅 GPU 路径消费 active_dtype）。
+    const bool mp_on = app_cfg.mixed_precision
+        && app_cfg.gpu_backend != GpuBackendType::None;
+    if (app_cfg.mixed_precision && !mp_on) {
+        LOG_WARN("当前计算设备为 CPU，混合精度 no-op（库层仅 GPU 路径生效）");
+    }
+    compute::precision_scope mp_scope(mp_on);
+    LOG_INFO("推理混合精度: {}", mp_on ? "开启 (fp16 存储)" : "关闭 (fp32)");
 
     // 5. 加载类别名（非空显示标签；空表/越界显示 cls<id>）
     std::vector<std::string> class_names;

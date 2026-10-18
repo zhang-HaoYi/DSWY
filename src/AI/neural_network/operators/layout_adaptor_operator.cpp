@@ -10,11 +10,14 @@
 // - 反向：两者互为转置（置换），梯度按同一索引规则 scatter-add 回填
 //
 // 设计约束：
-// - 全程 mylib::result，不抛异常；不支持 GPU
+// - 全程 mylib::result，不抛异常；支持 GPU（layout shader 前向 + 对向复用反向）
+// - P2：fp16 存储走 packed 变体（pick_shader 四变体，dtype 轴=输入/梯度存储）
 
 #include "AI/neural_network/operators/layout_adaptor_operator.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/layout_adaptor_shader.h"
+// P2：fp16/fp32 变体多轴选择（name 独立纪律收口）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 
 #include <algorithm>
 #include <any>
@@ -242,14 +245,8 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
             gpu::ComputeOutput::cpu_result(r.value(), in.layout));
     }
 
-    // ── P2 精度守卫：layout_adaptor 的 fp16 变体属 P3（方案 §7.2 随需）——
-    // packed fp16 输入会让 fp32 声明的核静默错读 ⇒ 明确失败，调用方经
-    // get_as_cpu 下载（转换收口②）走 CPU 前向。OFF 轨守卫永不触发（C1）。──
-    if (in.gpu.dtype() == gpu::GpuDType::fp16) {
-        return mylib::result<gpu::ComputeOutput>::failure(
-            mylib::error_code::unavailable,
-            "layout_adaptor forward_device: fp16 存储输入（变体属 P3），回退 CPU");
-    }
+    // P2：fp16 存储走 packed 变体（pick_shader 按输入 dtype 选 glsl/hlsl/fp16 四变体），
+    // 不再拒绝回退 CPU——混合精度轨下 layout 节点保持 GPU 驻留。
 
     // 从 GPU 输入获取形状
     const auto& gpu_in = in.gpu;
@@ -269,6 +266,7 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
 
     const auto& shape = gpu_in.shape();
     auto* disp = ctx.dispatcher();
+    const bool is_dx12 = (ctx.backend() == rhi::backend_type::directx12);
 
     if (kind_ == LayoutAdaptorKind::IMAGE_TO_SEQ) {
         // image→seq: [B,C,H,W] → [B, H*W, C]
@@ -283,21 +281,28 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
         int T = H * W;
         uint32_t total_elems = static_cast<uint32_t>(B * T * C);
 
-        // 分配输出
+        // 分配输出：存储随输入 dtype（fp16 轨自洽；OFF 轨恒 fp32 零变化）
         gpu::GpuTensor gpu_out;
-        if (!ctx.allocate_gpu_tensor(gpu_out, total_elems, LayoutKind::sequence)) {
+        if (!ctx.allocate_gpu_tensor(gpu_out, total_elems, LayoutKind::sequence,
+                                     gpu_in.dtype())) {
             return mylib::result<gpu::ComputeOutput>::failure(
                 mylib::error_code::internal_error, "layout_adaptor GPU: 输出分配失败");
         }
 
-        // 设置 shader
+        // 设置 shader：基名按方向、dtype 轴=输入 dtype（对齐 silu/channel_slice 模式）
         rhi::compute_shader_config cfg;
-        cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-            ? gpu::shaders::k_layout_image_to_seq_hlsl
-            : gpu::shaders::k_layout_image_to_seq_glsl;
+        {
+            const auto pick = gpu::shaders::pick_shader(
+                gpu::shaders::k_layout_image_to_seq_glsl,
+                gpu::shaders::k_layout_image_to_seq_fp16_glsl,
+                gpu::shaders::k_layout_image_to_seq_hlsl,
+                gpu::shaders::k_layout_image_to_seq_fp16_hlsl,
+                "layout_image_to_seq", is_dx12, gpu_in.dtype());
+            cfg.shader_source = pick.source;
+            cfg.name = pick.name;
+        }
         cfg.entry_point = "main";
         cfg.local_size_x = 256;
-        cfg.name = "layout_image_to_seq";
         cfg.push_constants = {
             static_cast<uint32_t>(B), static_cast<uint32_t>(C),
             static_cast<uint32_t>(H), static_cast<uint32_t>(W),
@@ -336,6 +341,11 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
         cached_h_ = H;
         cached_w_ = W;
         cached_t_ = T;
+        // 占位 shape 缓存（R-Q P1-1）：GPU 前向成功后若反向失败回退 CPU backward，
+        // 其守卫（:172）要求 cached_input_ 非空、batchless 判定只读 ndim —— 不读数据。
+        // GPU 前向仅处理批式 4D ⇒ 占位 4D（ndim=4）使 batchless=false；用最小同秩
+        // 张量（size=1）避免整型尺寸零填充的内存/耗时开销。
+        cached_input_ = Tensor({1, 1, 1, 1});
 
         gpu_out.set_shape({static_cast<size_t>(B), static_cast<size_t>(T), static_cast<size_t>(C)});
         return mylib::result<gpu::ComputeOutput>::success(
@@ -365,21 +375,28 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
 
     uint32_t total_elems = static_cast<uint32_t>(B * C * H * W);
 
-    // 分配输出
+    // 分配输出：存储随输入 dtype（P2，同 image→seq）
     gpu::GpuTensor gpu_out;
-    if (!ctx.allocate_gpu_tensor(gpu_out, total_elems, LayoutKind::image)) {
+    if (!ctx.allocate_gpu_tensor(gpu_out, total_elems, LayoutKind::image,
+                                 gpu_in.dtype())) {
         return mylib::result<gpu::ComputeOutput>::failure(
             mylib::error_code::internal_error, "layout_adaptor GPU: 输出分配失败");
     }
 
-    // 设置 shader
+    // 设置 shader：基名按方向、dtype 轴=输入 dtype
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_layout_seq_to_image_hlsl
-        : gpu::shaders::k_layout_seq_to_image_glsl;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_layout_seq_to_image_glsl,
+            gpu::shaders::k_layout_seq_to_image_fp16_glsl,
+            gpu::shaders::k_layout_seq_to_image_hlsl,
+            gpu::shaders::k_layout_seq_to_image_fp16_hlsl,
+            "layout_seq_to_image", is_dx12, gpu_in.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = "layout_seq_to_image";
     cfg.push_constants = {
         static_cast<uint32_t>(B), static_cast<uint32_t>(C),
         static_cast<uint32_t>(H), static_cast<uint32_t>(W),
@@ -418,6 +435,9 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
     cached_h_ = H;
     cached_w_ = W;
     cached_t_ = T;
+    // 占位 shape 缓存（R-Q P1-1）：同上——CPU backward seq→image 分支（:204）
+    // batchless 判定只读 ndim；GPU 前向仅处理批式 3D ⇒ 占位 3D（ndim=3）⇒ batchless=false。
+    cached_input_ = Tensor({1, 1, 1});
 
     gpu_out.set_shape({static_cast<size_t>(B), static_cast<size_t>(C),
                        static_cast<size_t>(H), static_cast<size_t>(W)});
@@ -440,10 +460,9 @@ LayoutAdaptorOperator::forward_device(const gpu::ComputeInput& in) {
 //   （T=H*W）。SEQ_TO_IMAGE 同理对偶。
 //
 // 反向不依赖 gpu_input_cache_（forward_device 不走 run_gpu_forward ⇒ 该缓存恒空），
-// 只依赖前向标量缓存 cached_b_/c_/h_/w_/t_（forward_device :334-338/:416-420 写入）。
-// 无参数无 pending；不覆写 sync——CPU backward 依赖标量缓存 + cached_input_
-// （batchless 判定）；GPU 前向后 cached_input_ 为空的回退残余为既有已知问题
-// （质量门 P2 挂账），sync 覆写留后续轮。
+// 只依赖前向标量缓存 cached_b_/c_/h_/w_/t_ 与占位 cached_input_（forward_device
+// 两成功分支写入；R-Q P1-1 已修——占位 shape 使 GPU 前向后回退 CPU backward 不再
+// 因「cached_input_ 为空」hard-fail）。无参数无 pending；不覆写 sync。
 mylib::result<gpu::GpuTensor> LayoutAdaptorOperator::backward_gpu_tensor(
     const gpu::GpuTensor& grad_output) {
     auto& ctx = compute::compute_context::instance();
@@ -470,12 +489,8 @@ mylib::result<gpu::GpuTensor> LayoutAdaptorOperator::backward_gpu_tensor(
             "LayoutAdaptor backward GPU: 缺少前向缓存");
     }
 
-    // 守卫 4：fp16 存储输入明确失败回退（对齐 forward_device :248-252，无 fp16 变体）
-    if (grad_output.dtype() == gpu::GpuDType::fp16) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::unavailable,
-            "LayoutAdaptor backward GPU: fp16 存储输入（变体属 P3），回退 CPU");
-    }
+    // P2：fp16 存储梯度不再拒绝——pick_shader 按 grad dtype 选 packed 变体
+    //（复用对向 shader，name 同前向基名；对齐 forward_device 已删守卫）。
 
     const size_t B = cached_b_;
     const size_t C = cached_c_;
@@ -519,20 +534,29 @@ mylib::result<gpu::GpuTensor> LayoutAdaptorOperator::backward_gpu_tensor(
         // ── IMAGE_TO_SEQ 反向：grad[B,T,C] → dx[B,C,H,W]，复用 k_layout_seq_to_image ──
         const uint32_t total = static_cast<uint32_t>(B * C * H * W);
 
+        // 分配输出：存储随梯度 dtype（P2，与前向对称）
         gpu::GpuTensor gpu_dx;
-        if (!ctx.allocate_gpu_tensor(gpu_dx, total, LayoutKind::image)) {
+        if (!ctx.allocate_gpu_tensor(gpu_dx, total, LayoutKind::image,
+                                     grad_output.dtype())) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, "LayoutAdaptor backward GPU: 输出分配失败");
         }
 
         rhi::compute_shader_config cfg;
-        cfg.shader_source = is_dx12
-            ? gpu::shaders::k_layout_seq_to_image_hlsl
-            : gpu::shaders::k_layout_seq_to_image_glsl;
+        {
+            // 对向复用：name 同前向 SEQ_TO_IMAGE 基名，与 fp32 反向同款共管线缓存；
+            // dtype 轴=梯度存储（fp16 轨选 packed 变体）
+            const auto pick = gpu::shaders::pick_shader(
+                gpu::shaders::k_layout_seq_to_image_glsl,
+                gpu::shaders::k_layout_seq_to_image_fp16_glsl,
+                gpu::shaders::k_layout_seq_to_image_hlsl,
+                gpu::shaders::k_layout_seq_to_image_fp16_hlsl,
+                "layout_seq_to_image", is_dx12, grad_output.dtype());
+            cfg.shader_source = pick.source;
+            cfg.name = pick.name;
+        }
         cfg.entry_point = "main";
         cfg.local_size_x = 256;
-        // 同源同名合法：与前向 SEQ_TO_IMAGE 共用管线缓存
-        cfg.name = "layout_seq_to_image";
         cfg.push_constants = {
             static_cast<uint32_t>(B), static_cast<uint32_t>(C),
             static_cast<uint32_t>(H), static_cast<uint32_t>(W),
@@ -568,20 +592,28 @@ mylib::result<gpu::GpuTensor> LayoutAdaptorOperator::backward_gpu_tensor(
     // ── SEQ_TO_IMAGE 反向：grad[B,C,H,W] → dx[B,T,C]，复用 k_layout_image_to_seq ──
     const uint32_t total = static_cast<uint32_t>(B * T * C);
 
+    // 分配输出：存储随梯度 dtype（P2，与前向对称）
     gpu::GpuTensor gpu_dx;
-    if (!ctx.allocate_gpu_tensor(gpu_dx, total, LayoutKind::sequence)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dx, total, LayoutKind::sequence,
+                                 grad_output.dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "LayoutAdaptor backward GPU: 输出分配失败");
     }
 
     rhi::compute_shader_config cfg;
-    cfg.shader_source = is_dx12
-        ? gpu::shaders::k_layout_image_to_seq_hlsl
-        : gpu::shaders::k_layout_image_to_seq_glsl;
+    {
+        // 对向复用：name 同前向 IMAGE_TO_SEQ 基名；dtype 轴=梯度存储
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_layout_image_to_seq_glsl,
+            gpu::shaders::k_layout_image_to_seq_fp16_glsl,
+            gpu::shaders::k_layout_image_to_seq_hlsl,
+            gpu::shaders::k_layout_image_to_seq_fp16_hlsl,
+            "layout_image_to_seq", is_dx12, grad_output.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    // 同源同名合法：与前向 IMAGE_TO_SEQ 共用管线缓存
-    cfg.name = "layout_image_to_seq";
     cfg.push_constants = {
         static_cast<uint32_t>(B), static_cast<uint32_t>(C),
         static_cast<uint32_t>(H), static_cast<uint32_t>(W),

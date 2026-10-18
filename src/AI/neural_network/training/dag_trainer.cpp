@@ -1541,6 +1541,14 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             //（store_gpu_authoritative = store_compute + erase_cpu，X1 成对不变量）
                             auto& parts = gbm.value();
                             const size_t n_parts = std::min(parts.size(), deps.size());
+                            // R-Q P2-2：份数被 min 截断说明算子返回梯度份数与上游数不符，
+                            // 未覆盖的上游将静默无梯度 —— 告警可见化（CPU 路径 :1646 同语义为既有行为）。
+                            if (parts.size() < deps.size()) {
+                                print(MES::_war,
+                                      "DAGTrainer: " + op_name + " GPU 多输出反向返回梯度份数(" +
+                                      std::to_string(parts.size()) + ") < 上游数(" +
+                                      std::to_string(deps.size()) + ")，部分上游未写入梯度");
+                            }
                             for (size_t pi = 0; pi < n_parts; ++pi) {
                                 const std::string& upstream_name = deps[pi];
                                 auto& part = parts[pi];

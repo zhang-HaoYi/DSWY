@@ -18,7 +18,12 @@
 // softmax 数值稳定：行内减 max（与 CPU 对齐）。
 //
 // 【约束】uniform 必须命名为 push_constant_1_N，全部 int 类型
-// 【精度】阶段 A/B 仅 fp32；fp16 变体后补（守卫层拒绝 fp16 存储）
+// 【精度】fp32 18 常量 + fp16 packed 变体（路线 A：读写 packed half、
+//         计算升 float 累加，对齐仓内「shader 内累加 FP32」铁律 / R15）。
+//         写端 odd/even 原子半字（atomicAnd+atomicOr / InterlockedAnd+Or，
+//         对照 dense/concat fp16 模式）。参数梯度 dW/db 恒 fp32 plain
+//         （复用 dense fp16 变体，本文件不含 GEMM fp16 kernel）。
+// 【dropout】训练态掩码乘法走 k_attn_mask_mul_*（mask 恒 fp32 plain）。
 
 #pragma once
 
@@ -820,6 +825,1248 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 
     float v = (which == 0) ? dq[hoff] : ((which == 1) ? dk[hoff] : dv[hoff]);
     dqkv[idx] = v;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// P2 路线 A · fp16 packed 存储变体（约定同 dense/concat fp16 块）。
+// 读端 unpack→float、中间量与累加全程 float、写端原子 pack 半字。
+// 参数梯度不在本文件（GEMM 复用 dense fp16，dW/db 保持 fp32 plain）。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ── scores fp16 ──
+inline const char* k_attn_scores_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Qkv   { uint qkv[]; };
+layout(std430, binding = 1) buffer Scores{ uint s[]; };
+
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+
+float load_qkv(int i) {
+    uint w = qkv[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_s(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(s[wi], 0xFFFF0000u); atomicOr(s[wi], h); }
+    else              { atomicAnd(s[wi], 0x0000FFFFu); atomicOr(s[wi], h << 16); }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = H * hd;
+    int total = B * H * T * T;
+    if (int(idx) >= total) return;
+
+    int tt = int(idx) % T;
+    int t  = (int(idx) / T) % T;
+    int h  = (int(idx) / (T * T)) % H;
+    int b  = int(idx) / (T * T * H);
+
+    float scale = inversesqrt(float(hd));
+    float sum = 0.0;
+    for (int d = 0; d < hd; ++d) {
+        int feat = h * hd + d;
+        float qv = load_qkv((b * T + t) * (3 * E) + feat);
+        float kv = load_qkv((b * T + tt) * (3 * E) + E + feat);
+        sum += qv * kv;
+    }
+    store_s(int(idx), sum * scale);
+}
+)";
+
+// ── softmax fp16 ──
+inline const char* k_attn_softmax_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Scores { uint s[]; };
+layout(std430, binding = 1) buffer Attn   { uint a[]; };
+
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+
+float load_s(int i) {
+    uint w = s[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_a(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(a[wi], 0xFFFF0000u); atomicOr(a[wi], h); }
+    else              { atomicAnd(a[wi], 0x0000FFFFu); atomicOr(a[wi], h << 16); }
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int rows = B * H * T;
+    if (int(row) >= rows) return;
+
+    int base = int(row) * T;
+    float mx = load_s(base);
+    for (int c = 1; c < T; ++c) {
+        mx = max(mx, load_s(base + c));
+    }
+    float sum = 0.0;
+    for (int c = 0; c < T; ++c) {
+        float ex = exp(load_s(base + c) - mx);
+        store_a(base + c, ex);
+        sum += ex;
+    }
+    float inv = 1.0 / sum;
+    for (int c = 0; c < T; ++c) {
+        float ex = unpackHalf2x16(((base + c) & 1) == 0
+            ? a[(base + c) >> 1] : (a[(base + c) >> 1] >> 16)).x;
+        store_a(base + c, ex * inv);
+    }
+}
+)";
+
+// ── context fp16 ──
+inline const char* k_attn_context_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Attn   { uint a[]; };
+layout(std430, binding = 1) buffer Qkv    { uint qkv[]; };
+layout(std430, binding = 2) buffer Merged { uint m[]; };
+
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+uniform int push_constant_1_4;
+
+float load_a(int i) {
+    uint w = a[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_qkv(int i) {
+    uint w = qkv[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_m(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(m[wi], 0xFFFF0000u); atomicOr(m[wi], h); }
+    else              { atomicAnd(m[wi], 0x0000FFFFu); atomicOr(m[wi], h << 16); }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = push_constant_1_4;
+    if (int(idx) >= B * T * E) return;
+
+    int feat = int(idx) % E;
+    int t    = (int(idx) / E) % T;
+    int b    = int(idx) / (T * E);
+    int h    = feat / hd;
+    int d    = feat % hd;
+
+    float sum = 0.0;
+    for (int tp = 0; tp < T; ++tp) {
+        float av = load_a(((b * H + h) * T + t) * T + tp);
+        float vv = load_qkv((b * T + tp) * (3 * E) + 2 * E + h * hd + d);
+        sum += av * vv;
+    }
+    store_m(int(idx), sum);
+}
+)";
+
+// ── bwd dAttn fp16 ──
+inline const char* k_attn_bwd_dattn_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer DCtx  { uint dc[]; };
+layout(std430, binding = 1) buffer Qkv   { uint qkv[]; };
+layout(std430, binding = 2) buffer DAttn { uint da[]; };
+
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+
+float load_dc(int i) {
+    uint w = dc[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_qkv(int i) {
+    uint w = qkv[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_da(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(da[wi], 0xFFFF0000u); atomicOr(da[wi], h); }
+    else              { atomicAnd(da[wi], 0x0000FFFFu); atomicOr(da[wi], h << 16); }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = H * hd;
+    int total = B * H * T * T;
+    if (int(idx) >= total) return;
+
+    int tp = int(idx) % T;
+    int t  = (int(idx) / T) % T;
+    int h  = (int(idx) / (T * T)) % H;
+    int b  = int(idx) / (T * T * H);
+
+    float sum = 0.0;
+    for (int d = 0; d < hd; ++d) {
+        float dv = load_dc(((b * H + h) * T + t) * hd + d);
+        float vv = load_qkv((b * T + tp) * (3 * E) + 2 * E + h * hd + d);
+        sum += dv * vv;
+    }
+    store_da(int(idx), sum);
+}
+)";
+
+// ── bwd dV fp16 ──
+inline const char* k_attn_bwd_dv_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Attn { uint a[]; };
+layout(std430, binding = 1) buffer DCtx { uint dc[]; };
+layout(std430, binding = 2) buffer DV   { uint dv[]; };
+
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+
+float load_a(int i) {
+    uint w = a[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_dc(int i) {
+    uint w = dc[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dv(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dv[wi], 0xFFFF0000u); atomicOr(dv[wi], h); }
+    else              { atomicAnd(dv[wi], 0x0000FFFFu); atomicOr(dv[wi], h << 16); }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int total = B * H * T * hd;
+    if (int(idx) >= total) return;
+
+    int d = int(idx) % hd;
+    int t = (int(idx) / hd) % T;
+    int h = (int(idx) / (hd * T)) % H;
+    int b = int(idx) / (hd * T * H);
+
+    float sum = 0.0;
+    for (int tp = 0; tp < T; ++tp) {
+        float av = load_a(((b * H + h) * T + tp) * T + t);
+        float dv_ = load_dc(((b * H + h) * T + tp) * hd + d);
+        sum += av * dv_;
+    }
+    store_dv(int(idx), sum);
+}
+)";
+
+// ── bwd dsoftmax fp16 ──
+inline const char* k_attn_bwd_dsoftmax_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Attn    { uint a[]; };
+layout(std430, binding = 1) buffer DAttn   { uint da[]; };
+layout(std430, binding = 2) buffer DScores { uint ds[]; };
+
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+
+float load_a(int i) {
+    uint w = a[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_da(int i) {
+    uint w = da[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_ds(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(ds[wi], 0xFFFF0000u); atomicOr(ds[wi], h); }
+    else              { atomicAnd(ds[wi], 0x0000FFFFu); atomicOr(ds[wi], h << 16); }
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int rows = B * H * T;
+    if (int(row) >= rows) return;
+
+    float scale = inversesqrt(float(hd));
+    int base = int(row) * T;
+    float dot = 0.0;
+    for (int c = 0; c < T; ++c) {
+        dot += load_a(base + c) * load_da(base + c);
+    }
+    for (int c = 0; c < T; ++c) {
+        float av = load_a(base + c);
+        float dav = load_da(base + c);
+        store_ds(base + c, av * (dav - dot) * scale);
+    }
+}
+)";
+
+// ── bwd dQ fp16 ──
+inline const char* k_attn_bwd_dq_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer DScores { uint ds[]; };
+layout(std430, binding = 1) buffer Qkv     { uint qkv[]; };
+layout(std430, binding = 2) buffer DQ      { uint dq[]; };
+
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+
+float load_ds(int i) {
+    uint w = ds[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_qkv(int i) {
+    uint w = qkv[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dq(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dq[wi], 0xFFFF0000u); atomicOr(dq[wi], h); }
+    else              { atomicAnd(dq[wi], 0x0000FFFFu); atomicOr(dq[wi], h << 16); }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = H * hd;
+    int total = B * H * T * hd;
+    if (int(idx) >= total) return;
+
+    int d = int(idx) % hd;
+    int t = (int(idx) / hd) % T;
+    int h = (int(idx) / (hd * T)) % H;
+    int b = int(idx) / (hd * T * H);
+
+    float sum = 0.0;
+    for (int tp = 0; tp < T; ++tp) {
+        float sv = load_ds(((b * H + h) * T + t) * T + tp);
+        float kv = load_qkv((b * T + tp) * (3 * E) + E + h * hd + d);
+        sum += sv * kv;
+    }
+    store_dq(int(idx), sum);
+}
+)";
+
+// ── bwd dK fp16 ──
+inline const char* k_attn_bwd_dk_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer DScores { uint ds[]; };
+layout(std430, binding = 1) buffer Qkv     { uint qkv[]; };
+layout(std430, binding = 2) buffer DK      { uint dk[]; };
+
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+
+float load_ds(int i) {
+    uint w = ds[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_qkv(int i) {
+    uint w = qkv[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dk(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dk[wi], 0xFFFF0000u); atomicOr(dk[wi], h); }
+    else              { atomicAnd(dk[wi], 0x0000FFFFu); atomicOr(dk[wi], h << 16); }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = H * hd;
+    int total = B * H * T * hd;
+    if (int(idx) >= total) return;
+
+    int d = int(idx) % hd;
+    int tp = (int(idx) / hd) % T;
+    int h  = (int(idx) / (hd * T)) % H;
+    int b  = int(idx) / (hd * T * H);
+
+    float sum = 0.0;
+    for (int t = 0; t < T; ++t) {
+        float sv = load_ds(((b * H + h) * T + t) * T + tp);
+        float qv = load_qkv((b * T + t) * (3 * E) + h * hd + d);
+        sum += sv * qv;
+    }
+    store_dk(int(idx), sum);
+}
+)";
+
+// ── bwd scatter dQKV fp16 ──
+inline const char* k_attn_bwd_scatter_dqkv_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer DQ    { uint dq[]; };
+layout(std430, binding = 1) buffer DK    { uint dk[]; };
+layout(std430, binding = 2) buffer DV    { uint dv[]; };
+layout(std430, binding = 3) buffer DQkv  { uint dqkv[]; };
+
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+uniform int push_constant_1_4;
+
+float load_dq(int i) {
+    uint w = dq[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_dk(int i) {
+    uint w = dk[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+float load_dv(int i) {
+    uint w = dv[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dqkv(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dqkv[wi], 0xFFFF0000u); atomicOr(dqkv[wi], h); }
+    else              { atomicAnd(dqkv[wi], 0x0000FFFFu); atomicOr(dqkv[wi], h << 16); }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = push_constant_1_4;
+    if (int(idx) >= B * T * 3 * E) return;
+
+    int e3 = int(idx) % (3 * E);
+    int t  = (int(idx) / (3 * E)) % T;
+    int b  = int(idx) / (3 * E * T);
+
+    int feat;
+    int which;
+    if (e3 < E) { feat = e3; which = 0; }
+    else if (e3 < 2 * E) { feat = e3 - E; which = 1; }
+    else { feat = e3 - 2 * E; which = 2; }
+    int h = feat / hd;
+    int d = feat % hd;
+    int hoff = ((b * H + h) * T + t) * hd + d;
+
+    float v = (which == 0) ? load_dq(hoff) : ((which == 1) ? load_dk(hoff) : load_dv(hoff));
+    store_dqkv(int(idx), v);
+}
+)";
+
+// ── bwd dCtx scatter（通道→多头）fp32 / fp16 ──
+inline const char* k_attn_bwd_dctx_scatter_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer DM { float dm[]; };
+layout(std430, binding = 1) buffer DC { float dc[]; };
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+uniform int push_constant_1_4;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = push_constant_1_4;
+    int total = B * H * T * hd;
+    if (int(idx) >= total) return;
+    int d = int(idx) % hd;
+    int t = (int(idx) / hd) % T;
+    int h = (int(idx) / (hd * T)) % H;
+    int b = int(idx) / (hd * T * H);
+    int feat = h * hd + d;
+    dc[idx] = dm[(b * T + t) * E + feat];
+}
+)";
+
+inline const char* k_attn_bwd_dctx_scatter_hlsl = R"(
+RWStructuredBuffer<float> dm : register(u0);
+RWStructuredBuffer<float> dc : register(u1);
+cbuffer AttnDctxParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = push_constant_1_4;
+    int total = B * H * T * hd;
+    if ((int)idx >= total) return;
+    int d = (int)idx % hd;
+    int t = ((int)idx / hd) % T;
+    int h = ((int)idx / (hd * T)) % H;
+    int b = ((int)idx / (hd * T * H));
+    int feat = h * hd + d;
+    dc[idx] = dm[(b * T + t) * E + feat];
+}
+)";
+
+inline const char* k_attn_bwd_dctx_scatter_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer DM { uint dm[]; };
+layout(std430, binding = 1) buffer DC { uint dc[]; };
+uniform int push_constant_1_0;
+uniform int push_constant_1_1;
+uniform int push_constant_1_2;
+uniform int push_constant_1_3;
+uniform int push_constant_1_4;
+float load_dm(int i) {
+    uint w = dm[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_dc(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(dc[wi], 0xFFFF0000u); atomicOr(dc[wi], h); }
+    else              { atomicAnd(dc[wi], 0x0000FFFFu); atomicOr(dc[wi], h << 16); }
+}
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = push_constant_1_4;
+    int total = B * H * T * hd;
+    if (int(idx) >= total) return;
+    int d = int(idx) % hd;
+    int t = (int(idx) / hd) % T;
+    int h = (int(idx) / (hd * T)) % H;
+    int b = int(idx) / (hd * T * H);
+    int feat = h * hd + d;
+    store_dc(int(idx), load_dm((b * T + t) * E + feat));
+}
+)";
+
+inline const char* k_attn_bwd_dctx_scatter_fp16_hlsl = R"(
+RWStructuredBuffer<uint> dm : register(u0);
+RWStructuredBuffer<uint> dc : register(u1);
+cbuffer AttnDctxParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+float load_dm(int i) {
+    uint w = dm[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dc(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(dc[wi], 0xFFFF0000u); InterlockedOr(dc[wi], h); }
+    else              { InterlockedAnd(dc[wi], 0x0000FFFFu); InterlockedOr(dc[wi], h << 16); }
+}
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = push_constant_1_4;
+    int total = B * H * T * hd;
+    if ((int)idx >= total) return;
+    int d = (int)idx % hd;
+    int t = ((int)idx / hd) % T;
+    int h = ((int)idx / (hd * T)) % H;
+    int b = ((int)idx / (hd * T * H));
+    int feat = h * hd + d;
+    store_dc((int)idx, load_dm((b * T + t) * E + feat));
+}
+)";
+
+// ── dropout 掩码乘法（前向 A_drop = A·m；反向 dA·m 可原地）──
+// mask 恒 fp32 plain；act/out 随 dtype（fp32 plain / fp16 packed）
+inline const char* k_attn_mask_mul_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Act  { float x[]; };
+layout(std430, binding = 1) buffer Mask { float m[]; };
+layout(std430, binding = 2) buffer Out  { float y[]; };
+uniform int push_constant_1_0;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (int(i) >= push_constant_1_0) return;
+    y[i] = x[i] * m[i];
+}
+)";
+
+inline const char* k_attn_mask_mul_hlsl = R"(
+RWStructuredBuffer<float> x  : register(u0);
+RWStructuredBuffer<float> m  : register(u1);
+RWStructuredBuffer<float> y  : register(u2);
+cbuffer AttnMaskParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if ((int)i >= push_constant_1_0) return;
+    y[i] = x[i] * m[i];
+}
+)";
+
+inline const char* k_attn_mask_mul_fp16_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Act  { uint x[]; };
+layout(std430, binding = 1) buffer Mask { float m[]; };
+layout(std430, binding = 2) buffer Out  { uint y[]; };
+uniform int push_constant_1_0;
+float load_x(int i) {
+    uint w = x[i >> 1];
+    return unpackHalf2x16((i & 1) == 0 ? w : (w >> 16)).x;
+}
+void store_y(int i, float v) {
+    uint h = packHalf2x16(vec2(v, 0.0)) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { atomicAnd(y[wi], 0xFFFF0000u); atomicOr(y[wi], h); }
+    else              { atomicAnd(y[wi], 0x0000FFFFu); atomicOr(y[wi], h << 16); }
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (int(i) >= push_constant_1_0) return;
+    store_y(int(i), load_x(int(i)) * m[int(i)]);
+}
+)";
+
+inline const char* k_attn_mask_mul_fp16_hlsl = R"(
+RWStructuredBuffer<uint> x  : register(u0);
+RWStructuredBuffer<float> m : register(u1);
+RWStructuredBuffer<uint> y  : register(u2);
+cbuffer AttnMaskParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+float load_x(int i) {
+    uint w = x[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_y(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(y[wi], 0xFFFF0000u); InterlockedOr(y[wi], h); }
+    else              { InterlockedAnd(y[wi], 0x0000FFFFu); InterlockedOr(y[wi], h << 16); }
+}
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint i = DTid.x;
+    if ((int)i >= push_constant_1_0) return;
+    store_y((int)i, load_x((int)i) * m[(int)i]);
+}
+)";
+
+// ── HLSL fp16 变体（f16tof32/f32tof16 + InterlockedAnd/Or，对照 concat）──
+
+inline const char* k_attn_scores_fp16_hlsl = R"(
+RWStructuredBuffer<uint> qkv : register(u0);
+RWStructuredBuffer<uint> s   : register(u1);
+
+cbuffer AttnScoresParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+
+float load_qkv(int i) {
+    uint w = qkv[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_s(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(s[wi], 0xFFFF0000u); InterlockedOr(s[wi], h); }
+    else              { InterlockedAnd(s[wi], 0x0000FFFFu); InterlockedOr(s[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = H * hd;
+    int total = B * H * T * T;
+    if ((int)idx >= total) return;
+
+    int tt = (int)idx % T;
+    int t  = ((int)idx / T) % T;
+    int h  = ((int)idx / (T * T)) % H;
+    int b  = (int)idx / (T * T * H);
+
+    float scale = rsqrt((float)hd);
+    float sum = 0.0;
+    for (int d = 0; d < hd; ++d) {
+        int feat = h * hd + d;
+        float qv = load_qkv((b * T + t) * (3 * E) + feat);
+        float kv = load_qkv((b * T + tt) * (3 * E) + E + feat);
+        sum += qv * kv;
+    }
+    store_s((int)idx, sum * scale);
+}
+)";
+
+inline const char* k_attn_softmax_fp16_hlsl = R"(
+RWStructuredBuffer<uint> s : register(u0);
+RWStructuredBuffer<uint> a : register(u1);
+
+cbuffer AttnSoftmaxParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+
+float load_s(int i) {
+    uint w = s[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_a(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(a[wi], 0xFFFF0000u); InterlockedOr(a[wi], h); }
+    else              { InterlockedAnd(a[wi], 0x0000FFFFu); InterlockedOr(a[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint row = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int rows = B * H * T;
+    if ((int)row >= rows) return;
+
+    int base = (int)row * T;
+    float mx = load_s(base);
+    for (int c = 1; c < T; ++c) {
+        mx = max(mx, load_s(base + c));
+    }
+    float sum = 0.0;
+    for (int c = 0; c < T; ++c) {
+        float ex = exp(load_s(base + c) - mx);
+        store_a(base + c, ex);
+        sum += ex;
+    }
+    float inv = 1.0 / sum;
+    for (int c = 0; c < T; ++c) {
+        int i = base + c;
+        float ex = f16tof32(((i & 1) == 0) ? (a[i >> 1] & 0xFFFFu) : (a[i >> 1] >> 16));
+        store_a(i, ex * inv);
+    }
+}
+)";
+
+inline const char* k_attn_context_fp16_hlsl = R"(
+RWStructuredBuffer<uint> a   : register(u0);
+RWStructuredBuffer<uint> qkv : register(u1);
+RWStructuredBuffer<uint> m   : register(u2);
+
+cbuffer AttnContextParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+
+float load_a(int i) {
+    uint w = a[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_qkv(int i) {
+    uint w = qkv[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_m(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(m[wi], 0xFFFF0000u); InterlockedOr(m[wi], h); }
+    else              { InterlockedAnd(m[wi], 0x0000FFFFu); InterlockedOr(m[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = push_constant_1_4;
+    if ((int)idx >= B * T * E) return;
+
+    int feat = (int)idx % E;
+    int t    = ((int)idx / E) % T;
+    int b    = (int)idx / (T * E);
+    int h    = feat / hd;
+    int d    = feat % hd;
+
+    float sum = 0.0;
+    for (int tp = 0; tp < T; ++tp) {
+        float av = load_a(((b * H + h) * T + t) * T + tp);
+        float vv = load_qkv((b * T + tp) * (3 * E) + 2 * E + h * hd + d);
+        sum += av * vv;
+    }
+    store_m((int)idx, sum);
+}
+)";
+
+inline const char* k_attn_bwd_dattn_fp16_hlsl = R"(
+RWStructuredBuffer<uint> dc  : register(u0);
+RWStructuredBuffer<uint> qkv : register(u1);
+RWStructuredBuffer<uint> da  : register(u2);
+
+cbuffer AttnBwdDAttnParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+
+float load_dc(int i) {
+    uint w = dc[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_qkv(int i) {
+    uint w = qkv[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_da(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(da[wi], 0xFFFF0000u); InterlockedOr(da[wi], h); }
+    else              { InterlockedAnd(da[wi], 0x0000FFFFu); InterlockedOr(da[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = H * hd;
+    int total = B * H * T * T;
+    if ((int)idx >= total) return;
+
+    int tp = (int)idx % T;
+    int t  = ((int)idx / T) % T;
+    int h  = ((int)idx / (T * T)) % H;
+    int b  = (int)idx / (T * T * H);
+
+    float sum = 0.0;
+    for (int d = 0; d < hd; ++d) {
+        float dv = load_dc(((b * H + h) * T + t) * hd + d);
+        float vv = load_qkv((b * T + tp) * (3 * E) + 2 * E + h * hd + d);
+        sum += dv * vv;
+    }
+    store_da((int)idx, sum);
+}
+)";
+
+inline const char* k_attn_bwd_dv_fp16_hlsl = R"(
+RWStructuredBuffer<uint> a  : register(u0);
+RWStructuredBuffer<uint> dc : register(u1);
+RWStructuredBuffer<uint> dv : register(u2);
+
+cbuffer AttnBwdDVParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+
+float load_a(int i) {
+    uint w = a[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_dc(int i) {
+    uint w = dc[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dv(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(dv[wi], 0xFFFF0000u); InterlockedOr(dv[wi], h); }
+    else              { InterlockedAnd(dv[wi], 0x0000FFFFu); InterlockedOr(dv[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int total = B * H * T * hd;
+    if ((int)idx >= total) return;
+
+    int d = (int)idx % hd;
+    int t = ((int)idx / hd) % T;
+    int h = ((int)idx / (hd * T)) % H;
+    int b = (int)idx / (hd * T * H);
+
+    float sum = 0.0;
+    for (int tp = 0; tp < T; ++tp) {
+        float av = load_a(((b * H + h) * T + tp) * T + t);
+        float dv_ = load_dc(((b * H + h) * T + tp) * hd + d);
+        sum += av * dv_;
+    }
+    store_dv((int)idx, sum);
+}
+)";
+
+inline const char* k_attn_bwd_dsoftmax_fp16_hlsl = R"(
+RWStructuredBuffer<uint> a  : register(u0);
+RWStructuredBuffer<uint> da : register(u1);
+RWStructuredBuffer<uint> ds : register(u2);
+
+cbuffer AttnBwdDSoftmaxParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+
+float load_a(int i) {
+    uint w = a[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_da(int i) {
+    uint w = da[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_ds(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(ds[wi], 0xFFFF0000u); InterlockedOr(ds[wi], h); }
+    else              { InterlockedAnd(ds[wi], 0x0000FFFFu); InterlockedOr(ds[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint row = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int rows = B * H * T;
+    if ((int)row >= rows) return;
+
+    float scale = rsqrt((float)hd);
+    int base = (int)row * T;
+    float dot_ = 0.0;
+    for (int c = 0; c < T; ++c) {
+        dot_ += load_a(base + c) * load_da(base + c);
+    }
+    for (int c = 0; c < T; ++c) {
+        float av = load_a(base + c);
+        float dav = load_da(base + c);
+        store_ds(base + c, av * (dav - dot_) * scale);
+    }
+}
+)";
+
+inline const char* k_attn_bwd_dq_fp16_hlsl = R"(
+RWStructuredBuffer<uint> ds  : register(u0);
+RWStructuredBuffer<uint> qkv : register(u1);
+RWStructuredBuffer<uint> dq  : register(u2);
+
+cbuffer AttnBwdDQParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+
+float load_ds(int i) {
+    uint w = ds[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_qkv(int i) {
+    uint w = qkv[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dq(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(dq[wi], 0xFFFF0000u); InterlockedOr(dq[wi], h); }
+    else              { InterlockedAnd(dq[wi], 0x0000FFFFu); InterlockedOr(dq[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = H * hd;
+    int total = B * H * T * hd;
+    if ((int)idx >= total) return;
+
+    int d = (int)idx % hd;
+    int t = ((int)idx / hd) % T;
+    int h = ((int)idx / (hd * T)) % H;
+    int b = (int)idx / (hd * T * H);
+
+    float sum = 0.0;
+    for (int tp = 0; tp < T; ++tp) {
+        float sv = load_ds(((b * H + h) * T + t) * T + tp);
+        float kv = load_qkv((b * T + tp) * (3 * E) + E + h * hd + d);
+        sum += sv * kv;
+    }
+    store_dq((int)idx, sum);
+}
+)";
+
+inline const char* k_attn_bwd_dk_fp16_hlsl = R"(
+RWStructuredBuffer<uint> ds  : register(u0);
+RWStructuredBuffer<uint> qkv : register(u1);
+RWStructuredBuffer<uint> dk  : register(u2);
+
+cbuffer AttnBwdDKParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+
+float load_ds(int i) {
+    uint w = ds[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_qkv(int i) {
+    uint w = qkv[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dk(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(dk[wi], 0xFFFF0000u); InterlockedOr(dk[wi], h); }
+    else              { InterlockedAnd(dk[wi], 0x0000FFFFu); InterlockedOr(dk[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = H * hd;
+    int total = B * H * T * hd;
+    if ((int)idx >= total) return;
+
+    int d  = (int)idx % hd;
+    int tp = ((int)idx / hd) % T;
+    int h  = ((int)idx / (hd * T)) % H;
+    int b  = (int)idx / (hd * T * H);
+
+    float sum = 0.0;
+    for (int t = 0; t < T; ++t) {
+        float sv = load_ds(((b * H + h) * T + t) * T + tp);
+        float qv = load_qkv((b * T + t) * (3 * E) + h * hd + d);
+        sum += sv * qv;
+    }
+    store_dk((int)idx, sum);
+}
+)";
+
+inline const char* k_attn_bwd_scatter_dqkv_fp16_hlsl = R"(
+RWStructuredBuffer<uint> dq   : register(u0);
+RWStructuredBuffer<uint> dk   : register(u1);
+RWStructuredBuffer<uint> dv   : register(u2);
+RWStructuredBuffer<uint> dqkv : register(u3);
+
+cbuffer AttnBwdScatterParams : register(b0) {
+    int push_constant_1_0;
+    int push_constant_1_1;
+    int push_constant_1_2;
+    int push_constant_1_3;
+    int push_constant_1_4;
+    int push_constant_1_5;
+    int push_constant_1_6;
+    int push_constant_1_7;
+}
+
+float load_dq(int i) {
+    uint w = dq[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_dk(int i) {
+    uint w = dk[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_dv(int i) {
+    uint w = dv[i >> 1];
+    return f16tof32(((i & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_dqkv(int i, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = uint(i >> 1);
+    if ((i & 1) == 0) { InterlockedAnd(dqkv[wi], 0xFFFF0000u); InterlockedOr(dqkv[wi], h); }
+    else              { InterlockedAnd(dqkv[wi], 0x0000FFFFu); InterlockedOr(dqkv[wi], h << 16); }
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint idx = DTid.x;
+    int B = push_constant_1_0;
+    int H = push_constant_1_1;
+    int T = push_constant_1_2;
+    int hd = push_constant_1_3;
+    int E = push_constant_1_4;
+    if ((int)idx >= B * T * 3 * E) return;
+
+    int e3 = (int)idx % (3 * E);
+    int t  = ((int)idx / (3 * E)) % T;
+    int b  = (int)idx / (3 * E * T);
+
+    int feat;
+    int which;
+    if (e3 < E) { feat = e3; which = 0; }
+    else if (e3 < 2 * E) { feat = e3 - E; which = 1; }
+    else { feat = e3 - 2 * E; which = 2; }
+    int h = feat / hd;
+    int d = feat % hd;
+    int hoff = ((b * H + h) * T + t) * hd + d;
+
+    float v = (which == 0) ? load_dq(hoff) : ((which == 1) ? load_dk(hoff) : load_dv(hoff));
+    store_dqkv((int)idx, v);
 }
 )";
 

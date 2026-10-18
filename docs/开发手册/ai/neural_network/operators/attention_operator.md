@@ -1,7 +1,7 @@
 # attention_operator
 
 > 模块文件：include/AI/neural_network/operators/attention_operator.h（声明）+ src/AI/neural_network/operators/attention_operator.cpp（实现）
-> 职责：多头自注意力算子，完成 QKV 投影、缩放点积注意力、输出投影的前向与反向，带 4 个可训练参数和 dropout；支持 GPU 常驻前向/反向（fp32）。
+> 职责：多头自注意力算子，完成 QKV 投影、缩放点积注意力、输出投影的前向与反向，带 4 个可训练参数和 dropout；支持 GPU 常驻前向/反向（fp32 + fp16 packed 路线 A；训练态 dropout 走 CPU 生成掩码 + GPU mask 乘）。
 > 交叉链接：[../README.md](../README.md)、[../core/operator.md](../core/operator.md)、[../basic/parameter.md](../basic/parameter.md)、[../core/gemm.md](../core/gemm.md)、[../registry/operator_registry.md](../registry/operator_registry.md)、[../gpu/gpu_operator.md](../gpu/gpu_operator.md)、[../gpu/shaders/](../gpu/shaders/)
 
 ## 目录
@@ -33,7 +33,7 @@ AttentionOperator 是有状态可训练算子，按 sequence 布局处理 `[B, T
 1. 可训练参数 4 个：`qkv_weight_` 形状 `[3E, E]`、`qkv_bias_` 形状 `[3E]`、`out_weight_` 形状 `[E, E]`、`out_bias_` 形状 `[E]`，其中 `E = embed_dim`。
 2. 前向缓存输入、q/k/v 头视图、softmax 输出 A、合并头上下文与 dropout 掩码，反向直接消费这些缓存。
 3. dropout 施加在 softmax 输出上，训练态且 `dropout > 0` 时启用，掩码为固定种子生成，数值可复现。
-4. 多继承 `OperatorBase + gpu::GpuOperator`：`supports_gpu()==true`，提供 `forward_device` / `backward_gpu_tensor` 全链 GPU 驻留（fp32；详见 §8）。
+4. 多继承 `OperatorBase + gpu::GpuOperator`：`supports_gpu()==true`，提供 `forward_device` / `backward_gpu_tensor` 全链 GPU 驻留（fp32 + fp16 packed；详见 §8）。
 5. 全程 `mylib::result`，不抛异常。
 
 ## 2. 引入方式与依赖
@@ -242,7 +242,7 @@ forward 输出与 backward 返回的 `dx` 都显式 `set_layout(LayoutKind::sequ
 
 ### 5.5 平台与并发
 
-模块纯 CPU 实现，无平台分支。`training_`、`dropout_` 与各缓存都是实例成员，单实例不支持并发 forward/backward 交错调用。
+模块支持 GPU 常驻前向/反向（fp32 + fp16 packed 路线 A；训练态 dropout 为 CPU 生成掩码 + GPU mask 乘，详见 §8）。`training_`、`dropout_` 与各缓存都是实例成员，单实例不支持并发 forward/backward 交错调用。
 
 ## 6. 完整示例
 
@@ -354,9 +354,9 @@ auto br = attn.backward(g);
 
 1. GPU 上下文可用
 2. 输入带 3D shape `[B,T,C]`，`C==embed_dim`，`element_count==B*T*C`
-3. 仅 fp32 存储（fp16 变体后补，守卫拒绝）
-4. 非「训练态且 dropout>0」（GPU 未实现掩码，回退 CPU）
-5. `ensure_params_on_gpu` 成功
+3. 存储精度 ∈ {fp32, fp16}（fp16 走 packed 路线 A 变体；中间缓存 dtype 单轴=输入）
+4. `ensure_params_on_gpu` 成功
+5. 训练态 dropout：CPU 生成掩码（`mt19937(0)`）→ 分配/上传 `gpu_mask_cache_`（恒 fp32 plain）失败则回退
 
 **反向 `backward_gpu_tensor`**：
 
@@ -364,29 +364,31 @@ auto br = attn.backward(g);
 2. `grad_output` 持有效 GPU 缓冲且非空
 3. `gpu_input_cache_` + `gpu_qkv_cache_` + `gpu_attn_cache_` + `gpu_merged_cache_` 齐全
 4. 梯度元素数与 embed_dim / 前向缓存一致；`B*T` 可从输入 shape 恢复
-5. 仅 fp32 存储（dy 与前向输入缓存）
-6. 非训练态 dropout
+5. dtype 单轴：`grad_output` 与前向输入/中间缓存同轴（fp32 或 fp16）
+6. 训练态 dropout 需 `gpu_mask_cache_` 有缓冲（正常由前向建立，缺失防御回退）
 
 ### 8.3 Kernel 列表与映射
 
-着色器头：`include/AI/neural_network/gpu/shaders/attention_shader.h`（GLSL + HLSL 双份）。
+着色器头：`include/AI/neural_network/gpu/shaders/attention_shader.h`（GLSL + HLSL；每 kernel 另有 `_fp16_*` packed 路线 A 变体）。
 
 | Kernel | 阶段 | 绑定 | 语义 |
 |---|---|---|---|
-| `k_dense_forward_*`（复用 dense） | 前向 | X/W/b/Y | QKV 投影与输出投影：`Y = X@W^T+b`，batch=`B*T` |
+| `k_dense_forward_*`（复用 dense） | 前向 | X/W/b/Y | QKV 投影与输出投影：`Y = X@W^T+b`，batch=`B*T`；fp16 走 dense 已有 packed/native 变体 |
 | `k_attn_scores_*` | 前向 | qkv, scores | `S[b,h,t,t']=scale·Σ_d Q·K`，scale=`1/sqrt(hd)` |
 | `k_attn_softmax_*` | 前向 | scores, attn | 行 softmax，**减 max 数值稳定**（与 CPU 对齐） |
-| `k_attn_context_*` | 前向 | attn, qkv, merged | `M[b,t,h·hd+d]=Σ A·V`，直接写合并头布局 |
+| `k_attn_mask_mul_*`（dropout） | 前向 | A, mask, A_drop | `A_drop = A ⊙ m`；mask 恒 fp32 plain，act 随 dtype；A_drop 写 scores 槽，attn 缓存保留纯 A |
+| `k_attn_context_*` | 前向 | attn/A_drop, qkv, merged | `M[b,t,h·hd+d]=Σ A·V`，直接写合并头布局 |
 | `k_dense_backward_input_*`（复用） | 反向 | dY, W → dX | `dMerged=dOut@W_out`；`dX=dQKV@W_qkv` |
-| 内联 `dctx_scatter` | 反向 | dMerged, dCtx | 通道布局 → 多头视图 |
+| `k_attn_bwd_dctx_scatter_*` | 反向 | dMerged, dCtx | 通道布局 → 多头视图 |
 | `k_attn_bwd_dattn_*` | 反向 | dCtx, qkv, dAttn | `dA=dCtx@V^T` |
-| `k_attn_bwd_dv_*` | 反向 | attn, dCtx, dV | `dV=A^T@dCtx` |
-| `k_attn_bwd_dsoftmax_*` | 反向 | attn, dAttn, dScores | `dS=scale·A⊙(dA−Σ(A⊙dA))` |
+| `k_attn_mask_mul_*`（dropout） | 反向 | dA, mask, dA | 原地 `dA ⊙ m` 后进 dsoftmax |
+| `k_attn_bwd_dv_*` | 反向 | attn, dCtx, dV | `dV=A^T@dCtx`（读纯 A） |
+| `k_attn_bwd_dsoftmax_*` | 反向 | attn, dAttn(·m), dScores | `dS=scale·A⊙(dA−Σ(A⊙dA))` |
 | `k_attn_bwd_dq_*` | 反向 | dScores, qkv, dQ | `dQ=dS@K` |
 | `k_attn_bwd_dk_*` | 反向 | dScores, qkv, dK | `dK=dS^T@Q` |
 | `k_attn_bwd_scatter_dqkv_*` | 反向 | dQ/dK/dV, dQKV | 多头 → 通道段拼接 |
-| `k_dense_backward_weight_*`（复用） | 反向 | dY, X → dW | `dW_qkv=dQKV^T@X`；`dW_out=Merged^T@dOut` |
-| `k_dense_backward_bias_*`（复用） | 反向 | dY → db | `db_qkv=sum dQKV`；`db_out=sum dOut` |
+| `k_dense_backward_weight_*`（复用） | 反向 | dY, X → dW | `dW_qkv=dQKV^T@X`；`dW_out=Merged^T@dOut`；dW 恒 fp32 plain |
+| `k_dense_backward_bias_*`（复用） | 反向 | dY → db | `db_qkv=sum dQKV`；`db_out=sum dOut`；db 恒 fp32 plain |
 
 多头 reshape 在 scores/context/scatter kernel 内按 `feat=h·hd+d` 隐式完成，无独立 permute kernel。
 
@@ -416,7 +418,7 @@ GPU 前向不填 `cached_q_/k_/v_/attn_/merged_`（仅 `cached_x_` 在 from_cpu 
 
 1. 下载 `gpu_input_cache_` / `gpu_qkv_cache_` / `gpu_attn_cache_` / `gpu_merged_cache_`
 2. 由 QKV 按 `feat=h·hd+d` 重建多头 q/k/v
-3. 原样拷贝 attn / merged / x；`cached_mask_` 清空（GPU 路径无 dropout）
+3. 原样拷贝 attn / merged / x；`cached_mask_` 优先保留前向已生成的掩码，必要时从 `gpu_mask_cache_` 下载一次，无 GPU 掩码则清空
 
 ### 8.6 数学等价性（与 CPU 对齐）
 
@@ -426,14 +428,14 @@ GPU 前向不填 `cached_q_/k_/v_/attn_/merged_`（仅 `cached_x_` 在 from_cpu 
 | scores | gemm 后乘 scale | kernel 内 `scale·Σ Q·K` | 乘法结合律；`scale=1/sqrt(hd)` 同源 |
 | softmax | 减 max → exp → 归一 | 同结构（k_attn_softmax） | 逐 token 对齐；GPU 用 `inversesqrt` |
 | context | `A@v` 后 scatter | kernel 直写 `merged[t,h·hd+d]` | 同一索引公式 |
-| dS | `A⊙(dA−dot)·scale` | `k_attn_bwd_dsoftmax` | 同式；dropout≡1（GPU 无掩码） |
+| dS | `A⊙(dA−dot)·scale` | `k_attn_bwd_dsoftmax` | 同式；训练 dropout 时 dA 先原地乘 mask（与 CPU 同 RNG 掩码） |
 | dQ/dK/dV | gemm + 转置 | 四个 attention kernel | 矩阵乘定义一致 |
-| 参数梯度 | 累积批 | dense bwd_weight/bias（batch=`B*T`） | sum_batch 口径一致 |
+| 参数梯度 | 累积批 | dense bwd_weight/bias（batch=`B*T`） | sum_batch 口径一致；dW/db 恒 fp32 |
 
-浮点求和顺序可能造成 ULP 级差异；训练态 dropout 与 fp16 走 CPU 保证位级路径。
+浮点求和顺序可能造成 ULP 级差异。fp16 存储为路线 A（读写 packed half、累加 float）；dropout 掩码与 CPU 共用 `std::mt19937 rng(0)` 同一生成序列，mask 元素位级一致。
 
-### 8.7 已知边界
+### 8.7 已知边界与残余回退点
 
-- fp16 存储变体未实现（守卫拒绝 → 回退 CPU），后续按 dense 的 `pick_shader` 四变体扩展。
-- 训练态 dropout 未实现 GPU 掩码，守卫拒绝 → 回退 CPU。
 - `sync` 重建 CPU 头视图为 O(B·T·E) 下载+拷贝，仅在真正 CPU 回退时发生一次。
+- **无**因 fp16 / 训练态 dropout 的强制回退。GPU 路径覆盖：fp32、fp16 packed、训练态 dropout（CPU 生成掩码 + GPU 乘）。
+- 仍可能触发的通用回退：GPU 上下文不可用、形状/dtype 单轴不一致、缓冲分配/上传失败、dropout 前向未建立掩码缓存时的反向防御。

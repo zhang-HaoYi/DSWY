@@ -6,7 +6,8 @@
 // - 可训练参数：qkv_weight [3E, E]、qkv_bias [3E]、out_weight [E, E]、out_bias [E]
 // - 前向：QKV 投影 → 多头 reshape → 缩放点积注意力(softmax) → 合并头 → 输出投影
 // - 反向：完整链式法则回填 4 个参数梯度并返回输入侧梯度
-// - GPU：前向/反向均可驻留（fp32；dropout 训练态与 fp16 存储走 CPU 回退）
+// - GPU：前向/反向均可驻留（fp32 + fp16 packed 路线 A；训练态 dropout 走
+//   CPU 生成掩码 + GPU mask 乘 kernel，见 attention_shader.h）
 // - 全程 mylib::result，不抛异常
 
 #pragma once
@@ -137,10 +138,13 @@ private:
     uint64_t gpu_params_version_ = 0;
     bool gpu_params_valid_ = false;
 
-    // ── GPU 中间激活缓存（前向驻留，供反向零重算） ──
+    // ── GPU 中间激活缓存（前向驻留，供反向零重算；dtype 随前向输入单轴） ──
     gpu::GpuTensor gpu_qkv_cache_;    // [B, T, 3E]
-    gpu::GpuTensor gpu_attn_cache_;   // [B, H, T, T]
+    gpu::GpuTensor gpu_attn_cache_;   // [B, H, T, T]（纯 A，未乘 dropout 掩码）
     gpu::GpuTensor gpu_merged_cache_; // [B, T, E]
+    // dropout 掩码 GPU 驻留（训练态前向由 CPU 生成上传，恒 fp32 plain；
+    // 掩码值 0 或 1/(1-p)，与 CPU 路径同 mt19937(0) 序列 ⇒ 位级可对拍）
+    gpu::GpuTensor gpu_mask_cache_;   // [B, H, T, T]
 
     // ── T-P1B：参数梯度 GPU scratch（批内不 download） ──
     gpu::GpuTensor gpu_pending_dwqkv_;

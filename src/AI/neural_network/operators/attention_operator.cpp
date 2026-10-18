@@ -12,12 +12,15 @@
 //
 // 矩阵乘约定（core::gemm）：C[M,N] = A[M,K]*B[K,N]，跳步 lda/ldb/ldc。
 //
-// GPU 常驻（阶段 A/B，fp32）：
-//   前向：QKV/输出投影复用 dense GEMM 着色器（batch=B*T）；scores/softmax/context
-//         走 attention 专属 kernel；中间 QKV/A/Merged 驻留 GPU 供反向。
-//   反向：dA+dV / dsoftmax_jac / dQ+dK / scatter 四段 attention kernel +
-//         dense 反向三式（dMerged/dW_out/db_out/dX/dW_qkv/db_qkv）。
-//   dropout 训练态与 fp16 存储在守卫层拒绝 → forward_device 回退 CPU。
+// GPU 常驻（fp32 + fp16 packed 路线 A）：
+//   前向：QKV/输出投影复用 dense GEMM 着色器（batch=B*T，dtype 轴=pick_shader）；
+//         scores/softmax/context 走 attention 专属 kernel（含 fp16 packed 变体）；
+//         中间 QKV/A/Merged 驻留 GPU 供反向（dtype 与输入单轴一致）。
+//   反向：dCtx scatter / dA+dV / dsoftmax_jac / dQ+dK / scatter 五段 attention kernel
+//         + dense 反向三式（dMerged/dW_out/db_out/dX/dW_qkv/db_qkv）。
+//         参数梯度 dW/db 恒 fp32 plain（dense fp16 变体约定）。
+//   dropout 训练态：CPU 生成掩码（mt19937(0) 与 CPU 路径同序列）→ 上传 GPU →
+//         mask 乘 kernel（前向 A→A_drop 写 scores 槽；反向 dA 原地乘）。
 //
 // 设计约束：全程 mylib::result，不抛异常。
 
@@ -81,13 +84,13 @@ float get_float_param(const OperatorConfig& config, const std::string& key, floa
 
 // ── GPU 辅助：按 dense 约定派发一次「Y = X @ W^T + b」GEMM ──
 // X [batch, in]、W [out, in]、b [out]、Y [batch, out]
-// 复用 k_dense_forward_glsl/hlsl（dense 调用点恒 GLSL + DX12 翻译路径；
-// 本算子同样传 dx12=false 使 pick 恒取 GLSL 源，与 dense 行为一致）。
+// 复用 dense 着色器（dense 调用点恒 GLSL + DX12 翻译路径；dx12=false）。
+// dtype 轴：fp16 时 pick 路线 A packed 变体；forward 接 native（与 dense_operator 对齐）。
 mylib::result<void> dispatch_dense_fwd(
     compute::compute_context& ctx,
     gpu::GpuTensor& x, gpu::GpuTensor& w, gpu::GpuTensor& b, gpu::GpuTensor& y,
     uint32_t batch, uint32_t out_f, uint32_t in_f,
-    const char* tag) {
+    const char* tag, gpu::GpuDType dtype = gpu::GpuDType::fp32) {
     auto* disp = ctx.dispatcher();
     if (!disp) {
         return mylib::result<void>::failure(
@@ -102,7 +105,9 @@ mylib::result<void> dispatch_dense_fwd(
             gpu::shaders::k_dense_forward_glsl,
             gpu::shaders::k_dense_forward_fp16_glsl,
             std::string(tag) + "_fwd",
-            /*dx12=*/false, /*fp16=*/false);
+            /*dx12=*/false, dtype,
+            gpu::shaders::k_dense_forward_fp16_native_glsl,
+            /*native_hlsl=*/nullptr);
         cfg.shader_source = pick.source;
         cfg.name = pick.name;
     }
@@ -144,7 +149,7 @@ mylib::result<void> dispatch_dense_bwd_input(
     compute::compute_context& ctx,
     gpu::GpuTensor& dy, gpu::GpuTensor& w, gpu::GpuTensor& dx,
     uint32_t batch, uint32_t out_f, uint32_t in_f,
-    const char* tag) {
+    const char* tag, gpu::GpuDType dtype = gpu::GpuDType::fp32) {
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
     {
@@ -154,7 +159,7 @@ mylib::result<void> dispatch_dense_bwd_input(
             gpu::shaders::k_dense_backward_input_glsl,
             gpu::shaders::k_dense_backward_input_fp16_glsl,
             std::string(tag) + "_bin",
-            /*dx12=*/false, /*fp16=*/false);
+            /*dx12=*/false, dtype);
         cfg.shader_source = pick.source;
         cfg.name = pick.name;
     }
@@ -190,17 +195,18 @@ mylib::result<void> dispatch_dense_bwd_weight(
     compute::compute_context& ctx,
     gpu::GpuTensor& dy, gpu::GpuTensor& x, gpu::GpuTensor& dw,
     uint32_t batch, uint32_t out_f, uint32_t in_f,
-    const char* tag) {
+    const char* tag, gpu::GpuDType dtype = gpu::GpuDType::fp32) {
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
     {
+        // dW 输出恒 fp32 plain（参数梯度 scratch 铁律，dense fp16 变体已内建）
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_dense_backward_weight_glsl,
             gpu::shaders::k_dense_backward_weight_fp16_glsl,
             gpu::shaders::k_dense_backward_weight_glsl,
             gpu::shaders::k_dense_backward_weight_fp16_glsl,
             std::string(tag) + "_bwt",
-            /*dx12=*/false, /*fp16=*/false);
+            /*dx12=*/false, dtype);
         cfg.shader_source = pick.source;
         cfg.name = pick.name;
     }
@@ -236,18 +242,19 @@ mylib::result<void> dispatch_dense_bwd_bias(
     compute::compute_context& ctx,
     gpu::GpuTensor& dy, gpu::GpuTensor& db,
     uint32_t batch, uint32_t out_f,
-    const char* tag) {
+    const char* tag, gpu::GpuDType dtype = gpu::GpuDType::fp32) {
     (void)batch;
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
     {
+        // db 输出恒 fp32 plain（参数梯度 scratch 铁律）
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_dense_backward_bias_glsl,
             gpu::shaders::k_dense_backward_bias_fp16_glsl,
             gpu::shaders::k_dense_backward_bias_glsl,
             gpu::shaders::k_dense_backward_bias_fp16_glsl,
             std::string(tag) + "_bbi",
-            /*dx12=*/false, /*fp16=*/false);
+            /*dx12=*/false, dtype);
         cfg.shader_source = pick.source;
         cfg.name = pick.name;
     }
@@ -275,25 +282,32 @@ mylib::result<void> dispatch_dense_bwd_bias(
     return mylib::result<void>::success();
 }
 
-// ── GPU 辅助：attention 专属 kernel 派发（GLSL/HLSL 双源）──
+// ── GPU 辅助：attention 专属 kernel 派发（GLSL/HLSL × fp32/fp16 四变体）──
 mylib::result<void> dispatch_attn_kernel(
     compute::compute_context& ctx,
-    const char* glsl, const char* hlsl,
+    const char* glsl, const char* fp16_glsl,
+    const char* hlsl, const char* fp16_hlsl,
     const std::string& name,
     std::vector<uint32_t> push,
     std::vector<rhi::descriptor_binding> bindings,
     std::vector<std::pair<int, std::shared_ptr<rhi::buffer>*>> binds,
-    uint32_t grid_x) {
+    uint32_t grid_x,
+    gpu::GpuDType dtype = gpu::GpuDType::fp32) {
     auto* disp = ctx.dispatcher();
     if (!disp) {
         return mylib::result<void>::failure(
             mylib::error_code::internal_error, name + ": 无 dispatcher");
     }
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12) ? hlsl : glsl;
+    {
+        const bool dx12 = (ctx.backend() == rhi::backend_type::directx12);
+        const auto pick = gpu::shaders::pick_shader(
+            glsl, fp16_glsl, hlsl, fp16_hlsl, name, dx12, dtype);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 256;
-    cfg.name = name;
     cfg.push_constants = std::move(push);
     if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
         return mylib::result<void>::failure(
@@ -309,6 +323,30 @@ mylib::result<void> dispatch_attn_kernel(
             name + ": 调度失败: " + dr.error_message);
     }
     return mylib::result<void>::success();
+}
+
+// ── GPU 辅助：dropout 掩码乘法 out[i] = act[i] * mask[i] ──
+// mask 恒 fp32 plain；act/out 随 dtype（fp16 时 packed half）。可原地（act 与 out 同缓冲）。
+mylib::result<void> dispatch_mask_mul(
+    compute::compute_context& ctx,
+    gpu::GpuTensor& act, gpu::GpuTensor& mask, gpu::GpuTensor& out,
+    uint32_t n, gpu::GpuDType dtype,
+    const char* tag) {
+    return dispatch_attn_kernel(
+        ctx,
+        gpu::shaders::k_attn_mask_mul_glsl,
+        gpu::shaders::k_attn_mask_mul_fp16_glsl,
+        gpu::shaders::k_attn_mask_mul_hlsl,
+        gpu::shaders::k_attn_mask_mul_fp16_hlsl,
+        std::string(tag),
+        { n },
+        { {0, rhi::descriptor_type::storage_buffer, 1, 0},
+          {1, rhi::descriptor_type::storage_buffer, 1, 0},
+          {2, rhi::descriptor_type::storage_buffer, 1, 0} },
+        { {0, &act.buffer()},
+          {1, &mask.buffer()},
+          {2, &out.buffer()} },
+        n, dtype);
 }
 
 // 辅助：B 的 uint32（避免重复 static_cast）
@@ -337,6 +375,7 @@ void AttentionOperator::allocate_params(size_t embed_dim, size_t num_heads) {
     gpu_qkv_cache_ = gpu::GpuTensor();
     gpu_attn_cache_ = gpu::GpuTensor();
     gpu_merged_cache_ = gpu::GpuTensor();
+    gpu_mask_cache_ = gpu::GpuTensor();
     clear_pending_param_grads();
 }
 
@@ -1008,20 +1047,15 @@ mylib::result<gpu::GpuTensor> AttentionOperator::forward_gpu_impl(
             mylib::error_code::invalid_argument,
             "Attention GPU 前向: 输入形状与算子结构不匹配");
     }
-    // fp16 存储：阶段 A/B 仅 fp32（fp16 变体后补）
-    if (input.dtype() != gpu::GpuDType::fp32) {
+    // fp16 / fp32 单轴：dtype 随输入，中间缓存与 kernel 变体同轴
+    const gpu::GpuDType dt = input.dtype();
+    if (dt != gpu::GpuDType::fp32 && dt != gpu::GpuDType::fp16) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable,
-            "Attention GPU 前向: fp16 存储变体未实现，回退 CPU");
-    }
-    // dropout 训练态：GPU 路径不实现掩码 → 回退 CPU
-    if (dropout_ > 0.0f && training_) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::unavailable,
-            "Attention GPU 前向: 训练态 dropout 未实现，回退 CPU");
+            "Attention GPU 前向: 不支持的存储精度，回退 CPU");
     }
 
-    auto pr = ensure_params_on_gpu(input.layout(), input.dtype());
+    auto pr = ensure_params_on_gpu(input.layout(), dt);
     if (!pr.ok()) {
         return mylib::result<gpu::GpuTensor>::failure(pr.error(), pr.message());
     }
@@ -1032,15 +1066,44 @@ mylib::result<gpu::GpuTensor> AttentionOperator::forward_gpu_impl(
     const uint32_t uT = static_cast<uint32_t>(T);
     const uint32_t uhd = static_cast<uint32_t>(hd);
 
-    // 中间缓冲：QKV [B,T,3E]、Scores/Attn [B,H,T,T]、Merged [B,T,E]
-    gpu::GpuTensor gpu_qkv, gpu_scores, gpu_attn, gpu_merged;
     const size_t qkv_n = B * T * 3 * E;
     const size_t attn_n = B * H * T * T;
     const size_t merged_n = B * T * E;
-    if (!ctx.allocate_gpu_tensor(gpu_qkv, qkv_n, input.layout(), gpu::GpuDType::fp32) ||
-        !ctx.allocate_gpu_tensor(gpu_scores, attn_n, LayoutKind::image, gpu::GpuDType::fp32) ||
-        !ctx.allocate_gpu_tensor(gpu_attn, attn_n, LayoutKind::image, gpu::GpuDType::fp32) ||
-        !ctx.allocate_gpu_tensor(gpu_merged, merged_n, input.layout(), gpu::GpuDType::fp32)) {
+
+    // 训练态 dropout：CPU 生成掩码（与 CPU 路径同 mt19937(0) 序列）并上传 GPU
+    const bool use_dropout = (dropout_ > 0.0f) && training_;
+    const float keep = 1.0f - dropout_;
+    if (use_dropout) {
+        cached_mask_.resize(attn_n);
+        std::mt19937 rng(0);
+        std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+        for (auto& m : cached_mask_) {
+            m = (ud(rng) < keep) ? (1.0f / keep) : 0.0f;
+        }
+        if (!ctx.allocate_gpu_tensor(gpu_mask_cache_, attn_n, LayoutKind::image,
+                                     gpu::GpuDType::fp32) ||
+            !gpu_mask_cache_.has_gpu_buffer()) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error,
+                "Attention GPU 前向: dropout 掩码缓冲分配失败");
+        }
+        gpu_mask_cache_.set_host(cached_mask_, LayoutKind::image);
+        if (!ctx.upload_to_gpu(gpu_mask_cache_)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error,
+                "Attention GPU 前向: dropout 掩码上传失败");
+        }
+    } else {
+        gpu_mask_cache_ = gpu::GpuTensor();
+        cached_mask_.clear();
+    }
+
+    // 中间缓冲：QKV [B,T,3E]、Scores/Attn [B,H,T,T]、Merged [B,T,E]（dtype 单轴）
+    gpu::GpuTensor gpu_qkv, gpu_scores, gpu_attn, gpu_merged;
+    if (!ctx.allocate_gpu_tensor(gpu_qkv, qkv_n, input.layout(), dt) ||
+        !ctx.allocate_gpu_tensor(gpu_scores, attn_n, LayoutKind::image, dt) ||
+        !ctx.allocate_gpu_tensor(gpu_attn, attn_n, LayoutKind::image, dt) ||
+        !ctx.allocate_gpu_tensor(gpu_merged, merged_n, input.layout(), dt)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -1048,11 +1111,10 @@ mylib::result<gpu::GpuTensor> AttentionOperator::forward_gpu_impl(
     gpu_merged.set_shape({B, T, E});
 
     // 1) QKV 投影：dense Y = X @ W_qkv^T + b（batch=B*T, out=3E, in=E）
-    //    共享输入缓冲（dense 读 X 不写）
     {
         gpu::GpuTensor x_view = input.share_buffer();
         auto r = dispatch_dense_fwd(ctx, x_view, gpu_qkv_w_cache_, gpu_qkv_b_cache_, gpu_qkv,
-                                    bT, 3 * uE, uE, "attn_qkv");
+                                    bT, 3 * uE, uE, "attn_qkv", dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1063,52 +1125,69 @@ mylib::result<gpu::GpuTensor> AttentionOperator::forward_gpu_impl(
         auto r = dispatch_attn_kernel(
             ctx,
             gpu::shaders::k_attn_scores_glsl,
+            gpu::shaders::k_attn_scores_fp16_glsl,
             gpu::shaders::k_attn_scores_hlsl,
+            gpu::shaders::k_attn_scores_fp16_hlsl,
             "attn_scores",
             { uB_from(B), uH, uT, uhd },
             { {0, rhi::descriptor_type::storage_buffer, 1, 0},
               {1, rhi::descriptor_type::storage_buffer, 1, 0} },
             { {0, &const_cast<std::shared_ptr<rhi::buffer>&>(gpu_qkv.buffer())},
               {1, &gpu_scores.buffer()} },
-            static_cast<uint32_t>(attn_n));
+            static_cast<uint32_t>(attn_n), dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
     }
 
-    // 3) 行 softmax（数值稳定减 max）
+    // 3) 行 softmax（数值稳定减 max）→ 纯 A 入 gpu_attn
     {
         auto r = dispatch_attn_kernel(
             ctx,
             gpu::shaders::k_attn_softmax_glsl,
+            gpu::shaders::k_attn_softmax_fp16_glsl,
             gpu::shaders::k_attn_softmax_hlsl,
+            gpu::shaders::k_attn_softmax_fp16_hlsl,
             "attn_softmax",
             { uB_from(B), uH, uT, 0u },
             { {0, rhi::descriptor_type::storage_buffer, 1, 0},
               {1, rhi::descriptor_type::storage_buffer, 1, 0} },
             { {0, &gpu_scores.buffer()},
               {1, &gpu_attn.buffer()} },
-            static_cast<uint32_t>(B * H * T));
+            static_cast<uint32_t>(B * H * T), dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
     }
 
-    // 4) context → merged [B,T,E]
+    // 3.5) 训练 dropout：A_drop = A * mask 写 scores 槽（attn 缓存保留纯 A）
+    gpu::GpuTensor* ctx_src = &gpu_attn;
+    if (use_dropout) {
+        auto r = dispatch_mask_mul(ctx, gpu_attn, gpu_mask_cache_, gpu_scores,
+                                   static_cast<uint32_t>(attn_n), dt, "attn_drop");
+        if (!r.ok()) {
+            return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
+        }
+        ctx_src = &gpu_scores;
+    }
+
+    // 4) context → merged [B,T,E]（dropout 时读 A_drop）
     {
         auto r = dispatch_attn_kernel(
             ctx,
             gpu::shaders::k_attn_context_glsl,
+            gpu::shaders::k_attn_context_fp16_glsl,
             gpu::shaders::k_attn_context_hlsl,
+            gpu::shaders::k_attn_context_fp16_hlsl,
             "attn_context",
             { uB_from(B), uH, uT, uhd, uE },
             { {0, rhi::descriptor_type::storage_buffer, 1, 0},
               {1, rhi::descriptor_type::storage_buffer, 1, 0},
               {2, rhi::descriptor_type::storage_buffer, 1, 0} },
-            { {0, &gpu_attn.buffer()},
+            { {0, &ctx_src->buffer()},
               {1, &const_cast<std::shared_ptr<rhi::buffer>&>(gpu_qkv.buffer())},
               {2, &gpu_merged.buffer()} },
-            static_cast<uint32_t>(merged_n));
+            static_cast<uint32_t>(merged_n), dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1116,20 +1195,20 @@ mylib::result<gpu::GpuTensor> AttentionOperator::forward_gpu_impl(
 
     // 5) 输出投影：dense Y = merged @ W_out^T + b
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, merged_n, input.layout(), gpu::GpuDType::fp32)) {
+    if (!ctx.allocate_gpu_tensor(out, merged_n, input.layout(), dt)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
     out.set_shape({B, T, E});
     {
         auto r = dispatch_dense_fwd(ctx, gpu_merged, gpu_out_w_cache_, gpu_out_b_cache_, out,
-                                    bT, uE, uE, "attn_outproj");
+                                    bT, uE, uE, "attn_outproj", dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
     }
 
-    // 驻留中间缓存（供反向）；scores 用后即弃
+    // 驻留中间缓存（供反向）；scores 用后即弃（dropout 时 scores=A_drop 已被 context 消费）
     gpu_qkv_cache_ = std::move(gpu_qkv);
     gpu_attn_cache_ = std::move(gpu_attn);
     gpu_merged_cache_ = std::move(gpu_merged);
@@ -1148,7 +1227,7 @@ mylib::result<gpu::GpuTensor> AttentionOperator::forward_gpu_impl(
         cached_v_ = Tensor();
         cached_attn_ = Tensor();
         cached_merged_ = Tensor();
-        cached_mask_.clear();
+        // cached_mask_ 已在上方训练态分支填充（与 CPU 同 RNG），非训练态清空
     } else {
         cached_x_ = Tensor();
         cached_q_ = Tensor();
@@ -1156,7 +1235,6 @@ mylib::result<gpu::GpuTensor> AttentionOperator::forward_gpu_impl(
         cached_v_ = Tensor();
         cached_attn_ = Tensor();
         cached_merged_ = Tensor();
-        cached_mask_.clear();
     }
 
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
@@ -1247,18 +1325,32 @@ mylib::result<gpu::GpuTensor> AttentionOperator::backward_gpu_tensor(
             mylib::error_code::invalid_argument,
             "Attention backward GPU: attn 缓存元素数不一致");
     }
-    // 守卫 6：dtype 一致性 + 仅 fp32
-    if (grad_output.dtype() != gpu::GpuDType::fp32 ||
-        gpu_input_cache_.dtype() != gpu::GpuDType::fp32) {
+    // 守卫 6：dtype 一致性（fp32/fp16 单轴；grad 与前向输入缓存必须同轴）
+    const gpu::GpuDType dt = gpu_input_cache_.dtype();
+    if (grad_output.dtype() != dt) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable,
-            "Attention backward GPU: 仅支持 fp32 存储，回退 CPU");
+            "Attention backward GPU: 梯度与前向缓存 dtype 不一致，回退 CPU");
     }
-    // 守卫 7：dropout 训练态（GPU 前向不会产生，但防御）
-    if (dropout_ > 0.0f && training_) {
+    if (dt != gpu::GpuDType::fp32 && dt != gpu::GpuDType::fp16) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable,
-            "Attention backward GPU: 训练态 dropout 未实现，回退 CPU");
+            "Attention backward GPU: 不支持的存储精度，回退 CPU");
+    }
+    // 中间缓存 dtype 单轴一致（P2：前向建立的 qkv/attn/merged 与输入同轴）
+    if (gpu_qkv_cache_.dtype() != dt ||
+        gpu_attn_cache_.dtype() != dt ||
+        gpu_merged_cache_.dtype() != dt) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "Attention backward GPU: 中间缓存 dtype 与前向输入不一致，回退 CPU");
+    }
+    // 守卫 7：训练态 dropout 需掩码 GPU 驻留（正常由前向建立；缺失则防御回退）
+    const bool use_dropout = (dropout_ > 0.0f) && training_;
+    if (use_dropout && !gpu_mask_cache_.has_gpu_buffer()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::unavailable,
+            "Attention backward GPU: 缺少 dropout 掩码缓存，回退 CPU");
     }
 
     const uint32_t uB = static_cast<uint32_t>(B);
@@ -1272,7 +1364,7 @@ mylib::result<gpu::GpuTensor> AttentionOperator::backward_gpu_tensor(
     const size_t threeE = 3 * E;
 
     // 权重 ensure（version 未变零重传）
-    auto pr = ensure_params_on_gpu(LayoutKind::sequence, grad_output.dtype());
+    auto pr = ensure_params_on_gpu(LayoutKind::sequence, dt);
     if (!pr.ok()) {
         return mylib::result<gpu::GpuTensor>::failure(pr.error(), pr.message());
     }
@@ -1282,16 +1374,16 @@ mylib::result<gpu::GpuTensor> AttentionOperator::backward_gpu_tensor(
     gpu::GpuTensor gpu_qkv = gpu_qkv_cache_.share_buffer();
     gpu::GpuTensor gpu_a = gpu_attn_cache_.share_buffer();
 
-    // 分配中间梯度
+    // 分配中间梯度（dtype 随链路单轴）
     gpu::GpuTensor gpu_dmerged, gpu_dctx, gpu_dattn, gpu_dscores, gpu_dv, gpu_dq, gpu_dk, gpu_dqkv;
-    if (!ctx.allocate_gpu_tensor(gpu_dmerged, n, LayoutKind::sequence, gpu::GpuDType::fp32) ||
-        !ctx.allocate_gpu_tensor(gpu_dctx, head_n, LayoutKind::image, gpu::GpuDType::fp32) ||
-        !ctx.allocate_gpu_tensor(gpu_dattn, attn_n, LayoutKind::image, gpu::GpuDType::fp32) ||
-        !ctx.allocate_gpu_tensor(gpu_dscores, attn_n, LayoutKind::image, gpu::GpuDType::fp32) ||
-        !ctx.allocate_gpu_tensor(gpu_dv, head_n, LayoutKind::image, gpu::GpuDType::fp32) ||
-        !ctx.allocate_gpu_tensor(gpu_dq, head_n, LayoutKind::image, gpu::GpuDType::fp32) ||
-        !ctx.allocate_gpu_tensor(gpu_dk, head_n, LayoutKind::image, gpu::GpuDType::fp32) ||
-        !ctx.allocate_gpu_tensor(gpu_dqkv, bT * threeE, LayoutKind::sequence, gpu::GpuDType::fp32)) {
+    if (!ctx.allocate_gpu_tensor(gpu_dmerged, n, LayoutKind::sequence, dt) ||
+        !ctx.allocate_gpu_tensor(gpu_dctx, head_n, LayoutKind::image, dt) ||
+        !ctx.allocate_gpu_tensor(gpu_dattn, attn_n, LayoutKind::image, dt) ||
+        !ctx.allocate_gpu_tensor(gpu_dscores, attn_n, LayoutKind::image, dt) ||
+        !ctx.allocate_gpu_tensor(gpu_dv, head_n, LayoutKind::image, dt) ||
+        !ctx.allocate_gpu_tensor(gpu_dq, head_n, LayoutKind::image, dt) ||
+        !ctx.allocate_gpu_tensor(gpu_dk, head_n, LayoutKind::image, dt) ||
+        !ctx.allocate_gpu_tensor(gpu_dqkv, bT * threeE, LayoutKind::sequence, dt)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
@@ -1302,85 +1394,27 @@ mylib::result<gpu::GpuTensor> AttentionOperator::backward_gpu_tensor(
     // Step A: dMerged = dOut @ W_out（dense bwd_input：out=E, in=E）
     {
         auto r = dispatch_dense_bwd_input(ctx, gpu_dy, gpu_out_w_cache_, gpu_dmerged,
-                                          uBT, uE, uE, "attn_dm");
+                                          uBT, uE, uE, "attn_dm", dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
     }
 
     // Step B: dCtx[b,h,t,d] = dMerged[b,t,h*hd+d]（scatter 通道→多头）
-    // 与 k_attn_context 逆映射；每线程一个 dCtx 元素。
     {
         auto r = dispatch_attn_kernel(
             ctx,
-            // 内联小 kernel：dCtx[hoff] = dMerged[b,t,feat]
-            // 用 scatter 变体思路：重用 k_attn_bwd_scatter 结构不完全匹配，
-            // 此处直接用 context 的索引公式逆向的专用 GLSL/HLSL 字符串。
-            R"(
-#version 430
-layout(local_size_x = 256) in;
-layout(std430, binding = 0) buffer DM { float dm[]; };
-layout(std430, binding = 1) buffer DC { float dc[]; };
-uniform int push_constant_1_0;  // B
-uniform int push_constant_1_1;  // H
-uniform int push_constant_1_2;  // T
-uniform int push_constant_1_3;  // hd
-uniform int push_constant_1_4;  // E
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    int B = push_constant_1_0;
-    int H = push_constant_1_1;
-    int T = push_constant_1_2;
-    int hd = push_constant_1_3;
-    int E = push_constant_1_4;
-    int total = B * H * T * hd;
-    if (int(idx) >= total) return;
-    int d = int(idx) % hd;
-    int t = (int(idx) / hd) % T;
-    int h = (int(idx) / (hd * T)) % H;
-    int b = int(idx) / (hd * T * H);
-    int feat = h * hd + d;
-    dc[idx] = dm[(b * T + t) * E + feat];
-}
-)",
-            R"(
-RWStructuredBuffer<float> dm : register(u0);
-RWStructuredBuffer<float> dc : register(u1);
-cbuffer AttnDctxParams : register(b0) {
-    int push_constant_1_0;
-    int push_constant_1_1;
-    int push_constant_1_2;
-    int push_constant_1_3;
-    int push_constant_1_4;
-    int push_constant_1_5;
-    int push_constant_1_6;
-    int push_constant_1_7;
-}
-[numthreads(256, 1, 1)]
-void main(uint3 DTid : SV_DispatchThreadID) {
-    uint idx = DTid.x;
-    int B = push_constant_1_0;
-    int H = push_constant_1_1;
-    int T = push_constant_1_2;
-    int hd = push_constant_1_3;
-    int E = push_constant_1_4;
-    int total = B * H * T * hd;
-    if ((int)idx >= total) return;
-    int d = (int)idx % hd;
-    int t = ((int)idx / hd) % T;
-    int h = ((int)idx / (hd * T)) % H;
-    int b = (int)idx / (hd * T * H);
-    int feat = h * hd + d;
-    dc[idx] = dm[(b * T + t) * E + feat];
-}
-)",
+            gpu::shaders::k_attn_bwd_dctx_scatter_glsl,
+            gpu::shaders::k_attn_bwd_dctx_scatter_fp16_glsl,
+            gpu::shaders::k_attn_bwd_dctx_scatter_hlsl,
+            gpu::shaders::k_attn_bwd_dctx_scatter_fp16_hlsl,
             "attn_dctx_scatter",
             { uB, uH, uT, uhd, uE },
             { {0, rhi::descriptor_type::storage_buffer, 1, 0},
               {1, rhi::descriptor_type::storage_buffer, 1, 0} },
             { {0, &gpu_dmerged.buffer()},
               {1, &gpu_dctx.buffer()} },
-            static_cast<uint32_t>(head_n));
+            static_cast<uint32_t>(head_n), dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1391,7 +1425,9 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         auto r = dispatch_attn_kernel(
             ctx,
             gpu::shaders::k_attn_bwd_dattn_glsl,
+            gpu::shaders::k_attn_bwd_dattn_fp16_glsl,
             gpu::shaders::k_attn_bwd_dattn_hlsl,
+            gpu::shaders::k_attn_bwd_dattn_fp16_hlsl,
             "attn_bwd_dattn",
             { uB, uH, uT, uhd },
             { {0, rhi::descriptor_type::storage_buffer, 1, 0},
@@ -1400,7 +1436,16 @@ void main(uint3 DTid : SV_DispatchThreadID) {
             { {0, &gpu_dctx.buffer()},
               {1, &const_cast<std::shared_ptr<rhi::buffer>&>(gpu_qkv.buffer())},
               {2, &gpu_dattn.buffer()} },
-            static_cast<uint32_t>(attn_n));
+            static_cast<uint32_t>(attn_n), dt);
+        if (!r.ok()) {
+            return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
+        }
+    }
+
+    // Step C.5: 训练 dropout 反向：dA_masked = dA * mask（原地写回 gpu_dattn）
+    if (use_dropout) {
+        auto r = dispatch_mask_mul(ctx, gpu_dattn, gpu_mask_cache_, gpu_dattn,
+                                   static_cast<uint32_t>(attn_n), dt, "attn_bwd_drop");
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1411,7 +1456,9 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         auto r = dispatch_attn_kernel(
             ctx,
             gpu::shaders::k_attn_bwd_dv_glsl,
+            gpu::shaders::k_attn_bwd_dv_fp16_glsl,
             gpu::shaders::k_attn_bwd_dv_hlsl,
+            gpu::shaders::k_attn_bwd_dv_fp16_hlsl,
             "attn_bwd_dv",
             { uB, uH, uT, uhd },
             { {0, rhi::descriptor_type::storage_buffer, 1, 0},
@@ -1420,7 +1467,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
             { {0, &const_cast<std::shared_ptr<rhi::buffer>&>(gpu_a.buffer())},
               {1, &gpu_dctx.buffer()},
               {2, &gpu_dv.buffer()} },
-            static_cast<uint32_t>(head_n));
+            static_cast<uint32_t>(head_n), dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1431,7 +1478,9 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         auto r = dispatch_attn_kernel(
             ctx,
             gpu::shaders::k_attn_bwd_dsoftmax_glsl,
+            gpu::shaders::k_attn_bwd_dsoftmax_fp16_glsl,
             gpu::shaders::k_attn_bwd_dsoftmax_hlsl,
+            gpu::shaders::k_attn_bwd_dsoftmax_fp16_hlsl,
             "attn_bwd_dsoftmax",
             { uB, uH, uT, uhd },
             { {0, rhi::descriptor_type::storage_buffer, 1, 0},
@@ -1440,7 +1489,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
             { {0, &const_cast<std::shared_ptr<rhi::buffer>&>(gpu_a.buffer())},
               {1, &gpu_dattn.buffer()},
               {2, &gpu_dscores.buffer()} },
-            static_cast<uint32_t>(B * H * T));
+            static_cast<uint32_t>(B * H * T), dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1451,7 +1500,9 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         auto r = dispatch_attn_kernel(
             ctx,
             gpu::shaders::k_attn_bwd_dq_glsl,
+            gpu::shaders::k_attn_bwd_dq_fp16_glsl,
             gpu::shaders::k_attn_bwd_dq_hlsl,
+            gpu::shaders::k_attn_bwd_dq_fp16_hlsl,
             "attn_bwd_dq",
             { uB, uH, uT, uhd },
             { {0, rhi::descriptor_type::storage_buffer, 1, 0},
@@ -1460,7 +1511,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
             { {0, &gpu_dscores.buffer()},
               {1, &const_cast<std::shared_ptr<rhi::buffer>&>(gpu_qkv.buffer())},
               {2, &gpu_dq.buffer()} },
-            static_cast<uint32_t>(head_n));
+            static_cast<uint32_t>(head_n), dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1471,7 +1522,9 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         auto r = dispatch_attn_kernel(
             ctx,
             gpu::shaders::k_attn_bwd_dk_glsl,
+            gpu::shaders::k_attn_bwd_dk_fp16_glsl,
             gpu::shaders::k_attn_bwd_dk_hlsl,
+            gpu::shaders::k_attn_bwd_dk_fp16_hlsl,
             "attn_bwd_dk",
             { uB, uH, uT, uhd },
             { {0, rhi::descriptor_type::storage_buffer, 1, 0},
@@ -1480,7 +1533,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
             { {0, &gpu_dscores.buffer()},
               {1, &const_cast<std::shared_ptr<rhi::buffer>&>(gpu_qkv.buffer())},
               {2, &gpu_dk.buffer()} },
-            static_cast<uint32_t>(head_n));
+            static_cast<uint32_t>(head_n), dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1491,7 +1544,9 @@ void main(uint3 DTid : SV_DispatchThreadID) {
         auto r = dispatch_attn_kernel(
             ctx,
             gpu::shaders::k_attn_bwd_scatter_dqkv_glsl,
+            gpu::shaders::k_attn_bwd_scatter_dqkv_fp16_glsl,
             gpu::shaders::k_attn_bwd_scatter_dqkv_hlsl,
+            gpu::shaders::k_attn_bwd_scatter_dqkv_fp16_hlsl,
             "attn_bwd_scatter",
             { uB, uH, uT, uhd, uE },
             { {0, rhi::descriptor_type::storage_buffer, 1, 0},
@@ -1502,7 +1557,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
               {1, &gpu_dk.buffer()},
               {2, &gpu_dv.buffer()},
               {3, &gpu_dqkv.buffer()} },
-            static_cast<uint32_t>(bT * threeE));
+            static_cast<uint32_t>(bT * threeE), dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1519,13 +1574,13 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     }
     {
         auto r = dispatch_dense_bwd_weight(ctx, gpu_dqkv, gpu_x, gpu_dwqkv,
-                                           uBT, 3 * uE, uE, "attn_dwqkv");
+                                           uBT, 3 * uE, uE, "attn_dwqkv", dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
     }
     {
-        auto r = dispatch_dense_bwd_bias(ctx, gpu_dqkv, gpu_dbqkv, uBT, 3 * uE, "attn_dbqkv");
+        auto r = dispatch_dense_bwd_bias(ctx, gpu_dqkv, gpu_dbqkv, uBT, 3 * uE, "attn_dbqkv", dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1534,13 +1589,13 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     // Step J: dW_out = Merged^T @ dOut；db_out = sum dOut
     {
         auto r = dispatch_dense_bwd_weight(ctx, gpu_dy, gpu_merged_cache_, gpu_dwo,
-                                           uBT, uE, uE, "attn_dwo");
+                                           uBT, uE, uE, "attn_dwo", dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
     }
     {
-        auto r = dispatch_dense_bwd_bias(ctx, gpu_dy, gpu_dbo, uBT, uE, "attn_dbo");
+        auto r = dispatch_dense_bwd_bias(ctx, gpu_dy, gpu_dbo, uBT, uE, "attn_dbo", dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1555,7 +1610,7 @@ void main(uint3 DTid : SV_DispatchThreadID) {
     gpu_dx.set_shape({B, T, E});
     {
         auto r = dispatch_dense_bwd_input(ctx, gpu_dqkv, gpu_qkv_w_cache_, gpu_dx,
-                                          uBT, 3 * uE, uE, "attn_dx");
+                                          uBT, 3 * uE, uE, "attn_dx", dt);
         if (!r.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(r.error(), r.message());
         }
@@ -1678,7 +1733,15 @@ bool AttentionOperator::rebuild_cpu_caches_from_gpu_() {
               dmerged_dl.host_data().begin() + static_cast<std::ptrdiff_t>(n_m),
               cached_merged_.data());
 
-    cached_mask_.clear();  // GPU 路径无 dropout
+    // 保留已随 GPU 前向缓存的 dropout 掩码；无 GPU 掩码时清空
+    if (cached_mask_.empty() && gpu_mask_cache_.has_gpu_buffer()) {
+        gpu::GpuTensor m = gpu_mask_cache_.share_buffer();
+        if (ctx.download_from_gpu(m)) {
+            cached_mask_.assign(m.host_data().begin(), m.host_data().end());
+        }
+    } else if (!gpu_mask_cache_.has_gpu_buffer()) {
+        cached_mask_.clear();
+    }
     return true;
 }
 
