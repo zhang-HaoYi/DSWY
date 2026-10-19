@@ -1,15 +1,39 @@
 # ==============================================================================
 # 游戏引擎基建模块构建配置（engine/core；r1 坐标层为 header-only，r2 起建库）
 # r2 上下文宿主层：物理上下文池 + rhi 工厂透明接入提供器（context_host.cpp）
+# r3 ui 画布承接层：canvas 模式 A 承接渐变三角形（ui_canvas_bridge.cpp）
 # ==============================================================================
+
+# SDL2 仅作为桥接层（r3）的编译期头依赖（include 路径注入，不进链接接口）：
+# 链接面全部由 test_ui_canvas_bridge 目标携带，避免 LINK_ONLY 把 SDL 拖进
+# coordinate/spike/host 等其它 engine 消费者。缺失时 r3 源不编入（告警降级）。
+find_package(SDL2 QUIET)
+set(_ENGINE_SOURCES context_host.cpp)
+if(TARGET SDL2::SDL2)
+    list(APPEND _ENGINE_SOURCES ui_canvas_bridge.cpp)
+else()
+    message(WARNING
+        "SDL2 未找到（find_package(SDL2) 未找到 SDL2::SDL2），"
+        "engine r3 桥接层（ui_canvas_bridge.cpp）不编入 mylib_engine。")
+endif()
 
 # 引擎核心库：r1 仅头文件层未建 target；r2 宿主带物理池状态与宿主上下文类，
 # 收敛为静态库 mylib_engine（暴露头仍为 include/engine/core/context_host.h）。
 mylib_add_library(
     NAME engine
-    SOURCES context_host.cpp
+    SOURCES ${_ENGINE_SOURCES}
     DEPENDS rhi message
 )
+unset(_ENGINE_SOURCES)
+
+# SDL2 头路径（编译期 PRIVATE 注入；target 创建后挂载，不链接、不传播）
+if(TARGET SDL2::SDL2)
+    get_target_property(_ENGINE_SDL2_INCLUDE SDL2::SDL2 INTERFACE_INCLUDE_DIRECTORIES)
+    if(_ENGINE_SDL2_INCLUDE)
+        target_include_directories(mylib_engine PRIVATE ${_ENGINE_SDL2_INCLUDE})
+    endif()
+    unset(_ENGINE_SDL2_INCLUDE)
+endif()
 
 # ── 后端补链与 USE_GLFW（与 tests/rhi 同款口径）──────────────────────────────
 # 1) 触达 backend_registry::instance() 的 TU 在全局存在性宏下引用「本构建全部

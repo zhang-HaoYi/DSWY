@@ -60,6 +60,8 @@ tmp_test_dataset.*
 tmp_trainer_ckpt.*
 tmp_inference_ckpt.*
 tmp_yolov8_ckpt.*
+# 测试截图产物（ui 画布承接通路 BMP；build/ 下副本已随 build/ 忽略，防源码树误入库）
+tests/**/ui_canvas_bridge_shots/
 
 # Runtime logs / counters generated at workspace root (LogFileManager etc.)
 log_manager.txt

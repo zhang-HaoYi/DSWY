@@ -3,13 +3,23 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.34
-**更新日期**: 2026-10-18
+**更新日期**: 2026-10-19
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
 ## 当前要点
+
+### 游戏引擎基建 r3「ui 画布承接通路」（2026-10-19，未提交）
+- **承接桥 `engine::core::uiCanvasBridge`**：新增 `include/engine/core/ui_canvas_bridge.h` + `src/engine/ui_canvas_bridge.cpp`（编入静态库 `mylib_engine`，SDL2 门禁）——引擎绘制经 ui 库**自绘画布**（canvas 控件，模式 A `set_paint`）承接、由 ui 提交直出；**PIMPL 轻头**（SDL/GL/UI 重头仅实现 TU 引入）⇒ 测试 TU 不含 SDL/GL/UI 头、普通 `int main` 不链 SDL2main。
+- **承接原理**：`sdl2::window` → `create_opengl_adapter`/`create_dx12_adapter`（`owns_window=false`）→ `window_manager::register_window` → scene 挂 canvas（全窗口 bounds）→ `set_paint` 装模式 A 回调（回调内立即经 rhi 录制三角形并 `submit_and_wait`）；**承接成立关键 = canvas 模式 A 不向 ui 批次塞顶点 ⇒ ui 批恒空 ⇒ `end_frame` 早退不清屏、不覆盖引擎绘制**。
+- **交付物**：不断变换颜色的渐变色三角形，呈现时长 **91 帧 × 60ms 驻留 ≈ 5.5 秒**（GL 与 DX12 两路对齐，用户要求「太短看不清」后加长）；观测面 `canvasBridgeStats`（created/is_gl/宽高/frame_count/draw_count/error_count）+ GL 首末帧 BMP 截图自写落盘。
+- **测试**：新增 `tests/engine/test_ui_canvas_bridge.cpp` 3 用例（目标门禁 SDL2+ui 目标+OpenGL/GLEW，链接配方对齐 tests/ui：WHOLE_ARCHIVE ui 后端 + SDL2_image/ttf 兼容式），exe 输出 `build/tests/{Release,Debug}/engine/`；截图产物 `build/tests/engine/ui_canvas_bridge_shots/`（`.gitignore` 已防入库）。
+- **验证**：ctest `tests/engine` **4/4**（坐标 12 + spike 5 + 宿主 9 + 桥 3）。① 宿主激活期建桥 `is_hosted()==false`（ui 适配器直造上下文、不经 `context_factory` 钩子，「同一物理 device」红利不适用——**事实断言非缺陷**）+ 共存计数 0 + 关窗物理池归零；② GL 91 帧无错 + `glReadPixels` 像素断言（顶点/质心非背景 (16,16,16)、三顶点异色=渐变、首末同点色差>40=变色；实测 A'=(187,33,34) 红/B'=(34,187,34) 绿/C'=(34,33,187) 蓝、首末色差 290.6）+ 首/末帧 BMP；③ DX12 链路冒烟（呈现时长对齐 GL）。
+- **质量门两轮修复**：根因 = VAO 顶点属性配置先于 VBO 绑定，`glVertexAttribPointer` 把残留 `GL_ARRAY_BUFFER` 固化进 VAO ⇒ 三角形**静默不上屏**（GL 无报错）；修为「先建 vbuf→绑定→配置→解绑」。另修：create 失败按 message 分环境/代码类（代码类判 FAIL 不掩盖）、DX12 submit 全败留痕跳过、shutdown 前后 `make_current`/`done_current`、SDL2_image/ttf 链接口径对齐 tests/ui、`glReadPixels` 降为仅首末帧、`canvasBridgeStats` camelCase。
+- **DX12 定性更正（用户复核裁定）**：此前把 DX12「渲染内容不可见」判为【预存失败/历史遗留】——**经用户复核确认系早期测试写法有误，DX12 管线实际正常（目测管线正常）**；按裁定**不改代码**（测试预存失败留痕口径保持现状），文档定性一律以本条为准（见 `docs/开发手册/engine/core/ui_canvas_bridge.md` §6）。
+- **后续**：r1 坐标层✓、r2 上下文宿主层✓、r3 ui 画布承接✓，**仅剩 r4（runtime 接线与文档收尾）**。
 
 ### BN running 统计全链修复：导出推理「全 100% 废框」病根闭环（2026-10-18，未提交）
 - **病根三重盲区**：① GPU(GL/DX12) 训练分支从不更新 BN running（EMA 仅 CPU 前向有，生产缺省 DX12 ⇒ running 恒 0/1 初值）；② 融合拓扑（conv_bn_silu/C2f/SPPF）下 ONNX 保存/加载不携带统计；③ 训练侧验证从不 `set_training(false)`（全吃 batch=1 统计）——只有 run_yolov8 真 eval 暴露：BN 用 0/1 → 激活失归一化 → logit 饱和 → **全部 1.00 置信度废框**。官方 yolov8n 无此病（统计有效/已折叠）。
@@ -46,7 +56,7 @@
 - **数学库（手写，无全局 GLM 宏）**：`clip_space{opengl,directx12}` 手写 perspective/ortho（GL 深度 -1→1 / DX12 0→1）、`look_at`、`euler_yxz_to_matrix`、`unproject` / `unproject_screen` / `screen_to_ray` 系列。
 - **测试**：新增 `tests/engine/`（`test_coordinate.cpp` 12 用例全过 + CMakeLists，glm 缺失时 WARNING 跳过），`tests/CMakeLists.txt` +1 行挂载。
 - **已知偏差**：`rhi/scene/transform_node.h` 的 `set_rotation_euler` 用反向 yaw（游戏惯例），与右手定则相反——r1 未改 rhi，留待后续适配层处理。
-- **后续**：r2（引擎 rhi 上下文宿主层）已于 2026-10-18 完成（见上「游戏引擎基建 r2」）；r3（ui 画布承接通路）/ r4（runtime 接线与文档收尾）方案已批准、尚未实施。
+- **后续**：r2（引擎 rhi 上下文宿主层）已于 2026-10-18 完成（见上「游戏引擎基建 r2」）；r3（ui 画布承接通路）已于 2026-10-19 完成（见上「游戏引擎基建 r3」）；仅剩 r4（runtime 接线与文档收尾）。
 
 ### GPU 负载与显存优化任务序列 T1–T6 闭环 + ONNX 保存格式审查（2026-10-16）
 - **T1 基线**：`test_vram_pool_baseline`（`TrainConfig::on_epoch_end` 钩子 + `buffer_pool()` 访问器）双后端 31 点采样；档案 `docs/compose/plans/2026-10-15-gpu-load-vram-baseline.md`
@@ -429,7 +439,7 @@ cmake --preset x64-debug-manifest
 | `mylib_rhi` | 渲染硬件接口 | STATIC |
 | `mylib_rhi_dx12` | DX12 后端 | STATIC |
 | `mylib_rhi_opengl` | OpenGL 后端 | STATIC |
-| `mylib_engine` | 游戏引擎基建（r2 上下文宿主层；r1 坐标层仍 header-only） | STATIC |
+| `mylib_engine` | 游戏引擎基建（r3 ui 画布承接 + r2 上下文宿主层；r1 坐标层仍 header-only；r3 源需 SDL2 门禁） | STATIC |
 | `mylib_UI` | 窗口 UI 核心 | STATIC |
 | `mylib_ui_sdl2` | SDL2 UI 适配 | STATIC |
 | `mylib_ui_rhi` | RHI UI 适配 | STATIC |
@@ -503,7 +513,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [engine](include/engine/) | 游戏引擎基建（大前期，r1+r2 已落地）：世界坐标层 `engine::core`（`core/coordinate.h`——全引擎权威约定：右手系、+Y 上、+Z 朝屏幕外（相机默认 -Z）、单位米、右手定则、欧拉角 YXZ 内禀顺序；手写 `clip_space{opengl,directx12}` perspective/ortho（GL 深度 -1→1 / DX12 0→1，无全局 GLM 宏）、`look_at`、`euler_yxz_to_matrix`、`unproject`/`unproject_screen`/`screen_to_ray`）；**r2 上下文宿主层 `engine::core::contextHost`**（`core/context_host.h` + `src/engine/context_host.cpp`，静态库 `mylib_engine`——物理上下文池 GL share group / DX12 单 device LUID 归并、逻辑上下文引用计数与乱序析构防御、GL 线程独占违规计数、coexist 共存告警；经 `rhi/context.h` `context_provider` 槽透明接入外部零改动，回滚开关 `MYLIB_RHI_CONTEXT_HOST=0`）；后续 r3=ui 画布承接通路、r4=runtime 接线与文档收尾（待实施）；测试 `tests/engine/test_coordinate.cpp` 12 + `test_context_spike.cpp` 5 + `test_context_host.cpp` 9 用例 | STATIC（`mylib_engine`；coordinate.h 仍 header-only） | [docs](docs/开发手册/engine/) |
+| [engine](include/engine/) | 游戏引擎基建（大前期，r1+r2+r3 已落地）：世界坐标层 `engine::core`（`core/coordinate.h`——全引擎权威约定：右手系、+Y 上、+Z 朝屏幕外（相机默认 -Z）、单位米、右手定则、欧拉角 YXZ 内禀顺序；手写 `clip_space{opengl,directx12}` perspective/ortho（GL 深度 -1→1 / DX12 0→1，无全局 GLM 宏）、`look_at`、`euler_yxz_to_matrix`、`unproject`/`unproject_screen`/`screen_to_ray`）；**r2 上下文宿主层 `engine::core::contextHost`**（`core/context_host.h` + `src/engine/context_host.cpp`，静态库 `mylib_engine`——物理上下文池 GL share group / DX12 单 device LUID 归并、逻辑上下文引用计数与乱序析构防御、GL 线程独占违规计数、coexist 共存告警；经 `rhi/context.h` `context_provider` 槽透明接入外部零改动，回滚开关 `MYLIB_RHI_CONTEXT_HOST=0`）；**r3 ui 画布承接 `engine::core::uiCanvasBridge`**（`core/ui_canvas_bridge.h` PIMPL 轻头 + `src/engine/ui_canvas_bridge.cpp`，SDL2 门禁条件编译——引擎绘制经 ui 自绘画布 canvas（模式 A `set_paint`）承接直出，交付=变色渐变三角形 91 帧×60ms 驻留；承接关键：模式 A 不塞 ui 批 ⇒ `end_frame` 早退不覆盖）；后续仅剩 r4=runtime 接线与文档收尾（待实施）；测试 `tests/engine/test_coordinate.cpp` 12 + `test_context_spike.cpp` 5 + `test_context_host.cpp` 9 + `test_ui_canvas_bridge.cpp` 3 用例（ctest 4/4，exe 输出 `build/tests/{Release,Debug}/engine/`，截图产物 `build/tests/engine/ui_canvas_bridge_shots/` 不入库） | STATIC（`mylib_engine`；coordinate.h 仍 header-only） | [docs](docs/开发手册/engine/) |
 
 ### 用户界面模块
 
@@ -641,7 +651,7 @@ My_lib/
 │   ├── config/                     # JSON 配置管理
 │   ├── CV/                         # 计算机视觉模块（algo/capture/camera/concepts/gpu/hash/interpolation/io/scaling）
 │   ├── debug/                      # 调试工具集与测试框架（debug::test 单元测试框架）
-│   ├── engine/                     # 游戏引擎基建（core/coordinate 世界坐标层 header-only + core/context_host 上下文宿主层）
+│   ├── engine/                     # 游戏引擎基建（core/coordinate 世界坐标层 header-only + core/context_host 上下文宿主层 + core/ui_canvas_bridge ui 画布承接桥 PIMPL）
 │   ├── file/                       # 跨平台文件/路径操作
 │   ├── id/                         # 唯一标识符生成
 │   ├── message/                    # 日志/通知/进度条/Node 子系统（api/core/fmt/node）
@@ -665,7 +675,7 @@ My_lib/
 ├── src/                            # 源文件实现（与 include 模块对应，另含 ai_network/ai_network_gpu/ui_core/ui_rhi/ui_sdl2/rhi_dx12/rhi_opengl）
 ├── tests/                          # 单元/集成测试（debug::test 框架，按模块分目录）
 │   ├── ai/                         # AI 网络/GPU/卷积/YOLOv8/训练/DAG 测试
-│   ├── engine/                     # 游戏引擎测试（coordinate 世界坐标层 + context_host/spike 上下文宿主层）
+│   ├── engine/                     # 游戏引擎测试（coordinate 世界坐标层 + context_host/spike 上下文宿主层 + ui_canvas_bridge 画布承接，exe 输出 build/tests/<配置>/engine）
 │   ├── message/                    # 消息系统测试
 │   ├── runtime/                    # 运行时/线程池/内存池测试
 │   ├── network/                    # 网络库测试

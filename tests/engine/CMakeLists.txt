@@ -77,3 +77,50 @@ if(TARGET mylib_rhi_opengl AND glfw3_FOUND)
     target_compile_definitions(test_context_host PRIVATE USE_GLFW)
 endif()
 add_test(NAME test_context_host COMMAND test_context_host)
+
+# ------------------------------------------------------------------------------
+# r3 ui 画布承接通路：canvas 模式 A 承接「变色渐变三角形」（GL 真验证 + DX12
+# 预存失败仅链路级）。链接配方对齐 tests/ui（rhi_ui_context 翻译单元引用
+# OpenGL/GLEW，ui_rhi 中为 PRIVATE 链接需在此补链）与 examples/大庚剑阵
+# （WHOLE_ARCHIVE ui 后端保静态注册器 + SDL2 兼容式 image/ttf）。
+# 本测试 TU 不含 SDL/GL/UI 头（桥接头 PIMPL）⇒ 普通 main，不链 SDL2main；
+# 亦不定义 USE_GLFW（TU 不含 gl_context.h，无口径分裂面）。
+# ------------------------------------------------------------------------------
+if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
+   TARGET mylib_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
+    set(_ENGINE_BRIDGE_DEPS engine rhi debug_test message ui_core)
+    if(TARGET mylib_rhi_opengl)
+        list(APPEND _ENGINE_BRIDGE_DEPS rhi_opengl)
+    endif()
+    if(WIN32 AND TARGET mylib_rhi_dx12)
+        list(APPEND _ENGINE_BRIDGE_DEPS rhi_dx12)
+    endif()
+    mylib_add_executable(
+        NAME test_ui_canvas_bridge
+        SOURCES test_ui_canvas_bridge.cpp
+        DEPENDS ${_ENGINE_BRIDGE_DEPS}
+    )
+    unset(_ENGINE_BRIDGE_DEPS)
+    # ui 后端整库链接（静态注册器不被剥除）+ rhi_ui_context 引用的 OpenGL/GLEW
+    # 补链 + SDL2 图像/字体（目标存在才链，兼容式同 tests/ui）
+    target_link_libraries(test_ui_canvas_bridge PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+        SDL2::SDL2
+        OpenGL::GL
+        GLEW::GLEW
+        # SDL2_image / SDL2_ttf 目标名口径同 tests/ui（vcpkg 静态库 -static 后缀回退）
+        $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,$<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image-static>,SDL2_image::SDL2_image-static,>>
+        $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,$<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf-static>,SDL2_ttf::SDL2_ttf-static,>>
+    )
+    if(WIN32)
+        target_link_libraries(test_ui_canvas_bridge PRIVATE d3d12 dxgi dxguid)
+    endif()
+    # 截图产物统一落 build/tests/engine/ui_canvas_bridge_shots/（相对 cwd=build）
+    add_test(NAME test_ui_canvas_bridge COMMAND test_ui_canvas_bridge
+             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+else()
+    message(WARNING
+        "SDL2/ui 后端目标或 OpenGL/GLEW 未齐备，"
+        "engine r3 ui 画布承接测试（test_ui_canvas_bridge）被跳过。")
+endif()

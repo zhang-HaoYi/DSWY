@@ -3,7 +3,38 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-18
+**更新日期**: 2026-10-19
+
+## [Unreleased] - 2026-10-19（游戏引擎 r3 ui 画布承接通路）
+
+> 本段汇总游戏引擎基建 **r3「ui 画布承接通路」**（未提交，r2 上下文宿主层之后第三轮）：引擎绘制经 ui 库自绘画布（canvas 控件，模式 A `set_paint`）承接、由 ui 提交直出——交付物 = 一个不断变换颜色的渐变色三角形，呈现时长 91 帧 × 60ms 驻留 ≈ 5.5 秒（GL 与 DX12 两路对齐；用户要求「太短看不清」后由 8 帧无驻留加长）。r1 坐标层✓、r2 上下文宿主层✓、r3 ui 画布承接✓，剩 r4（runtime 接线与文档收尾）待实施。
+
+### ✨ Added
+
+- **feat(engine/core) · ui 画布承接桥 `uiCanvasBridge`**（`include/engine/core/ui_canvas_bridge.h` + `src/engine/ui_canvas_bridge.cpp`，编入静态库 `mylib_engine`，需 SDL2 门禁）：
+  - **PIMPL 轻头**：SDL/GL/UI 重头仅实现 TU（.cpp）引入，对外头只带 `mylib::result` 与标准库 ⇒ 测试 TU 不含任何 SDL/GL/UI 头、保持普通 `int main`（不链 SDL2main 入口替换）
+  - **承接链路（create 八步）**：`sdl2::window` 原生窗口 RAII → `create_opengl_adapter` / `create_dx12_adapter`（`owns_window=false`）→ `window_manager::register_window` → scene 补尺寸 + `on_enter` → 挂 canvas（全窗口 bounds）→ 取 rhi device（GL = 适配器 gl_context 自建轻量 device；DX12 = `get_active_device`）→ 一次建好 rhi 管线资源 → `set_paint` 装模式 A 回调（回调内立即经 rhi 录制三角形并 `submit_and_wait`）
+  - **承接成立关键**：canvas 模式 A 不向 ui 批次塞顶点、场景内无其它控件 ⇒ ui 批恒空 ⇒ `end_frame` 早退、不清屏、不覆盖引擎绘制
+  - **观测面 `canvasBridgeStats`**（camelCase 对齐 engine 类型口径）：`created / is_gl / width / height / frame_count / draw_count / error_count`；GL 首末帧截屏 RGBA8（y=0 底行）+ 自写 24bpp BMP 落盘；`native_context()` 供 r2 宿主 `is_hosted` 判定
+  - **呈现驻留 `dwell_ms`**：每帧 present 后 sleep 加长画面在屏可见时长（渲染本身不加速/减速）
+- **test(engine) · `test_ui_canvas_bridge` 3 用例**（`tests/engine/test_ui_canvas_bridge.cpp` + `tests/engine/CMakeLists.txt` 新增目标，风格与既有一致）：门禁 = SDL2 + `mylib_ui_rhi`/`mylib_ui_sdl2`/`mylib_ui_core` 目标 + OpenGL/GLEW 齐备；链接配方对齐 tests/ui（`$<LINK_LIBRARY:WHOLE_ARCHIVE,...>` 整库链 ui 后端保静态注册器 + SDL2_image/ttf 兼容式目标名回退）；exe 统一输出 `build/tests/{Release,Debug}/engine/`
+- **build · `src/engine/CMakeLists.txt` SDL2 门禁 + 条件编译（r3 必需改动）**：`find_package(SDL2 QUIET)`，`SDL2::SDL2` 在场才把 `ui_canvas_bridge.cpp` 编入 `mylib_engine`，缺失告警降级不阻断 r2 目标；SDL2 仅 PRIVATE 注入头路径、不进链接接口（避免把 SDL 拖进 coordinate/spike/host 消费者）
+- **chore**：`.gitignore` 加 `tests/**/ui_canvas_bridge_shots/`（截图产物防入库）
+
+### 📊 验证
+
+- ctest `tests/engine` **4/4 全过**：coordinate 12 + spike 5 + host 9 + **bridge 3**
+- **用例① 链路建立 + r2 宿主衔接如实断言**：宿主激活期建桥 → `is_hosted()==false`（ui 窗口适配器内部直造 rhi 上下文、不经 `context_factory` 钩子 ⇒「注入同一物理 device」的宿主红利不适用——**事实断言，非缺陷**）+ 共存观测 `coexist_warning_count==0`、线程违规 0 + 关窗后宿主物理池归零
+- **用例② GL 真验证**：91 帧无错误 + `glReadPixels` 像素断言（三角形顶点/质心非背景 `(16,16,16)`、三顶点区互相异色 = 渐变、首末帧同点色差 >40 = 逐帧变色；实测 A'=(187,33,34) 红 / B'=(34,187,34) 绿 / C'=(34,33,187) 蓝、首→末 A' 色差 **290.6**）+ 首/末帧 BMP 截图落 `build/tests/engine/ui_canvas_bridge_shots/`
+- **用例③ DX12 链路冒烟**：能创建、帧循环跑完（呈现时长已对齐 GL 91 帧 × 60ms）
+- **质量门两轮修复**：根因 = VAO 顶点属性配置先于 VBO 绑定，`glVertexAttribPointer` 在调用时刻把残留 `GL_ARRAY_BUFFER` 固化进 VAO ⇒ `glDrawArrays` 读垃圾数据、三角形**静默不上屏**（GL 无任何报错）；修为「先建 vbuf → 绑定 → 配置属性 → 解绑」。另修：create 失败按 message 区分环境/代码类（代码类判 FAIL 不掩盖）、DX12 submit 全败留痕跳过语义、shutdown 释放 GL 对象前后 `make_current`/`done_current`、SDL2_image/ttf 链接口径对齐 tests/ui、每帧 `glReadPixels` 降为仅首末帧、`canvasBridgeStats` 命名 camelCase
+- **DX12 定性更正（用户复核裁定，以此为准）**：此前测试与文档把 DX12「渲染内容不可见」判为【预存失败/历史遗留】——**经用户复核确认系早期测试写法有误，DX12 管线实际正常（目测管线正常）**。按裁定**不改代码**：测试中的【预存失败】留痕口径保持现状，文档相关定性一律按本条更正（详见 `docs/开发手册/engine/core/ui_canvas_bridge.md` §6）
+
+### 📌 挂账 / 注意
+
+- **r4 = runtime 接线与文档收尾**（r1/r2/r3 已完成，唯一待办）
+- 测试与桥接头注释中的【预存失败】字样属历史留痕，按用户裁定不改代码——引用定性时以上方更正为准
+- 工作树并行混有 AI（neural_network 等）在途改动——提交按文件归属切分
 
 ## [Unreleased] - 2026-10-18（BN running 统计全链修复：导出推理「全 100% 废框」病根闭环）
 
@@ -126,7 +157,7 @@
 
 ## [Unreleased] - 2026-10-18（游戏引擎 r2 上下文宿主层）
 
-> 本段汇总游戏引擎基建 **r2「rhi 上下文宿主层」**（未提交，r1 世界坐标层之后第二轮）：物理上下文池 + 逻辑上下文引用计数 + rhi 工厂透明接入——现有上下文接口签名零变化，外部调用一行不改即享宿主红利；spike 实测固化共享模型。r3（ui 画布承接通路）、r4（runtime 接线与文档收尾）仍待实施。
+> 本段汇总游戏引擎基建 **r2「rhi 上下文宿主层」**（未提交，r1 世界坐标层之后第二轮）：物理上下文池 + 逻辑上下文引用计数 + rhi 工厂透明接入——现有上下文接口签名零变化，外部调用一行不改即享宿主红利；spike 实测固化共享模型。r3（ui 画布承接通路）、r4（runtime 接线与文档收尾）仍待实施（后注：r3 已于 2026-10-19 完成，见上方 r3 条目；仅剩 r4）。
 
 ### ✨ Added
 
@@ -200,7 +231,7 @@
 
 ## [Unreleased] - 2026-10-17（engine）
 
-> 本段汇总游戏引擎基建 r1「世界坐标层」（未提交，游戏引擎大前期基建 r1/r4 中的第一轮）。r2=引擎 rhi 上下文宿主层、r3=ui 画布承接通路、r4=runtime 接线与文档收尾，方案均已批准、尚未实施。
+> 本段汇总游戏引擎基建 r1「世界坐标层」（未提交，游戏引擎大前期基建 r1/r4 中的第一轮）。r2=引擎 rhi 上下文宿主层、r3=ui 画布承接通路、r4=runtime 接线与文档收尾，方案均已批准、尚未实施（后注：r2 于 2026-10-18、r3 于 2026-10-19 先后完成，见对应条目；仅剩 r4）。
 
 ### ✨ Added
 
