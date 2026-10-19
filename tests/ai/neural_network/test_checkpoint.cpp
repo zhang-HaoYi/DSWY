@@ -6,6 +6,9 @@
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/operators/conv_bn_silu_operator.h"
+#include "AI/neural_network/operators/c2f_operator.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
 #include "parser/onnx/onnx_parser.h"
@@ -15,10 +18,12 @@
 #include <string>
 #include <memory>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <functional>
 #include <algorithm>
+#include <filesystem>
 
 using namespace AI::neural_network;
 
@@ -41,10 +46,27 @@ void fill_distinct_weights(std::vector<std::shared_ptr<OperatorBase>>& ops) {
     }
 }
 
+// 清理本测试文件产出的 tmp_ckpt* 临时文件（写在 CWD；不清理会残留仓库根/build）
+static void cleanup_tmp_ckpt_files() {
+    std::error_code ec;
+    std::vector<std::filesystem::path> victims;
+    for (const auto& e : std::filesystem::directory_iterator(".", ec)) {
+        std::error_code ec2;
+        if (e.is_regular_file(ec2)) {
+            const std::string name = e.path().filename().string();
+            if (name.rfind("tmp_ckpt", 0) == 0) victims.push_back(e.path());
+        }
+    }
+    for (const auto& p : victims) {
+        std::error_code rc;
+        std::filesystem::remove(p, rc);
+    }
+}
+
 class checkpoint_fixture : public debug::test::test_fixture {
 protected:
     void set_up() override {}
-    void tear_down() override {}
+    void tear_down() override { cleanup_tmp_ckpt_files(); }
 };
 
 // 对比两链对应参数是否一致
@@ -132,7 +154,7 @@ core::aligned_vector<float> bn_running_var() {
     return core::aligned_vector<float>{2.5f, 3.25f, 0.75f, 1.5f};
 }
 
-// 用例：save 后 ONNX 里能找到 op_1_running_mean/_var 且值一致；load 回新实例后恢复
+// 用例：save 后 ONNX 里能找到 op_1_bn_0_running_mean/_var（新名，树内 1 BN ⇒ k=0）且值一致；load 回新实例后恢复
 DEBUG_TEST_F(checkpoint_fixture, onnx_bn_running_roundtrip) {
     const std::string path = "tmp_ckpt_bn.onnx";
     auto src = make_bn_ops();
@@ -152,8 +174,8 @@ DEBUG_TEST_F(checkpoint_fixture, onnx_bn_running_roundtrip) {
         const auto* g = parsed.value().graph.get();
         DEBUG_EXPECT_TRUE(g != nullptr);
         if (g) {
-            const auto* t_mean = g->get_initializer("op_1_running_mean");
-            const auto* t_var = g->get_initializer("op_1_running_var");
+            const auto* t_mean = g->get_initializer("op_1_bn_0_running_mean");
+            const auto* t_var = g->get_initializer("op_1_bn_0_running_var");
             DEBUG_EXPECT_TRUE(t_mean != nullptr);
             DEBUG_EXPECT_TRUE(t_var != nullptr);
             if (t_mean && t_var) {
@@ -248,9 +270,10 @@ DEBUG_TEST_F(checkpoint_fixture, onnx_bn_partial_running_fails) {
     if (parsed.ok()) {
         auto& m = parsed.value();
         auto& inits = m.graph->initializer;
+        // 本版 save 对顶层 BN（树内 1 个）写新名 op_1_bn_0_running_*——删 var 模拟独缺
         inits.erase(std::remove_if(inits.begin(), inits.end(),
                                    [](const parser::onnx::tensor& t) {
-                                       return t.name == "op_1_running_var";
+                                       return t.name == "op_1_bn_0_running_var";
                                    }),
                     inits.end());
         DEBUG_EXPECT_TRUE(parser::onnx::to_file(m, path).ok());
@@ -260,6 +283,379 @@ DEBUG_TEST_F(checkpoint_fixture, onnx_bn_partial_running_fails) {
         DEBUG_EXPECT_TRUE(!loaded.ok());
         DEBUG_EXPECT_TRUE(loaded.error() == mylib::error_code::serialization_error);
     }
+}
+
+// ── 复合算子（conv_bn_silu）内部 BN 的 running 统计 ONNX 往返 ──
+
+// 需要注册表（CBS 的 setup 经 create_sub 从注册表建 conv/bn/silu 子算子）
+class checkpoint_cbs_fixture : public debug::test::test_fixture {
+protected:
+    void set_up() override { ensure_built_in_registered(); }
+    void tear_down() override { cleanup_tmp_ckpt_files(); }
+};
+
+// 单节点复合算子链：conv_bn_silu(in=3,out=4,k=3) —— 内部 BN 通道数 4
+std::vector<std::shared_ptr<OperatorBase>> make_cbs_ops() {
+    OperatorConfig cfg;
+    cfg.type = "conv2d";   // CBS setup 只读结构 key，type 字段本身不参与
+    cfg.params["in_channels"] = 3;
+    cfg.params["out_channels"] = 4;
+    cfg.params["kernel_size"] = 3;
+    cfg.params["stride"] = 1;
+    cfg.params["padding"] = 1;
+    std::vector<std::shared_ptr<OperatorBase>> ops;
+    auto cbs = std::make_shared<operators::ConvBnSiLUOperator>();
+    auto r = cbs->setup(cfg);
+    DEBUG_EXPECT_TRUE(r.ok());
+    ops.push_back(std::move(cbs));
+    return ops;
+}
+
+// 取复合算子内部 BN 子算子（subs 顺序 conv/bn/silu，setup 固定）
+operators::BatchNormOperator* inner_bn(const std::shared_ptr<OperatorBase>& op) {
+    auto* cbs = dynamic_cast<operators::ConvBnSiLUOperator*>(op.get());
+    if (!cbs) return nullptr;
+    const auto& subs = cbs->sub_operators();
+    return subs.size() >= 2 ? dynamic_cast<operators::BatchNormOperator*>(subs[1].get())
+                            : nullptr;
+}
+
+// ── C2f（多 BN 复合）测试构件 ──
+// C2f n=1 结构：cv1(conv,bn,silu) + 1×bottleneck(conv,bn,silu,conv,bn,silu) + cv2(conv,bn,silu)
+// ⇒ 树内 4 个 BN（cv1_bn + bn1_1 + bn1_2 + cv2_bn），通道数依次 out=6 / hidden=3×3
+std::vector<std::shared_ptr<OperatorBase>> make_c2f_ops() {
+    OperatorConfig cfg;
+    cfg.type = "c2f";
+    cfg.params["in_channels"] = 8;
+    cfg.params["out_channels"] = 6;   // 须偶数（chunk(2)）
+    cfg.params["n"] = 1;
+    std::vector<std::shared_ptr<OperatorBase>> ops;
+    auto c2f = std::make_shared<operators::C2fOperator>();
+    auto r = c2f->setup(cfg);
+    DEBUG_EXPECT_TRUE(r.ok());
+    ops.push_back(std::move(c2f));
+    return ops;
+}
+
+// 按 sub_operators 扁平序收集 C2f 内部 BN——C2f 子算子全为扁平序列（无嵌套复合），
+// 该序与 save/load 的 collect_bn_in_tree DFS 序逐一同序（k 对位依赖此等价性）
+std::vector<operators::BatchNormOperator*> c2f_inner_bns(
+    const std::shared_ptr<OperatorBase>& op) {
+    std::vector<operators::BatchNormOperator*> bns;
+    auto* c2f = dynamic_cast<operators::C2fOperator*>(op.get());
+    if (!c2f) return bns;
+    for (const auto& sub : c2f->sub_operators()) {
+        if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(sub.get())) {
+            bns.push_back(bn);
+        }
+    }
+    return bns;
+}
+
+// 非平凡 running 值生成器（按 k、通道 j 区分，mean/var 量纲不同）
+core::aligned_vector<float> c2f_bn_mean(size_t k, size_t ch) {
+    core::aligned_vector<float> v(ch);
+    for (size_t j = 0; j < ch; ++j) v[j] = 0.05f * static_cast<float>((k + 1) * (j + 3));
+    return v;
+}
+core::aligned_vector<float> c2f_bn_var(size_t k, size_t ch) {
+    core::aligned_vector<float> v(ch);
+    for (size_t j = 0; j < ch; ++j) v[j] = 1.0f + 0.02f * static_cast<float>((k + 1) * (j + 5));
+    return v;
+}
+
+// 复合算子内部 BN running 往返：set_running 塞非平凡统计 → save_onnx →
+// 同构新实例 load_onnx_into → 内部 BN running 与写入逐位一致；且统计不挂节点 input
+DEBUG_TEST_F(checkpoint_cbs_fixture, onnx_composite_bn_running_roundtrip) {
+    const std::string path = "tmp_ckpt_cbs_bn.onnx";
+    auto src = make_cbs_ops();
+    DEBUG_EXPECT_EQ(src.size(), static_cast<size_t>(1));
+    fill_distinct_weights(src);
+    auto* src_bn = inner_bn(src[0]);
+    DEBUG_EXPECT_TRUE(src_bn != nullptr);
+    if (!src_bn) return;
+    DEBUG_EXPECT_TRUE(src_bn->set_running(bn_running_mean(), bn_running_var()).ok());
+
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path).ok());
+
+    // 标准解析：新名 op_0_bn_0_running_*（树内 1 BN ⇒ k=0）存在且值相等、不挂节点 input
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        const auto* g = parsed.value().graph.get();
+        DEBUG_EXPECT_TRUE(g != nullptr);
+        if (g) {
+            const auto* t_mean = g->get_initializer("op_0_bn_0_running_mean");
+            const auto* t_var = g->get_initializer("op_0_bn_0_running_var");
+            DEBUG_EXPECT_TRUE(t_mean != nullptr);
+            DEBUG_EXPECT_TRUE(t_var != nullptr);
+            if (t_mean && t_var) {
+                std::vector<float> mean_vals, var_vals;
+                DEBUG_EXPECT_TRUE(t_mean->to_floats(mean_vals));
+                DEBUG_EXPECT_TRUE(t_var->to_floats(var_vals));
+                DEBUG_EXPECT_EQ(mean_vals.size(), static_cast<size_t>(4));
+                DEBUG_EXPECT_EQ(var_vals.size(), static_cast<size_t>(4));
+                for (size_t k = 0; k < 4 && k < mean_vals.size(); ++k) {
+                    DEBUG_EXPECT_FLOAT_EQ(mean_vals[k], bn_running_mean()[k], 1e-6f);
+                }
+                for (size_t k = 0; k < 4 && k < var_vals.size(); ++k) {
+                    DEBUG_EXPECT_FLOAT_EQ(var_vals[k], bn_running_var()[k], 1e-6f);
+                }
+            }
+            // running 统计不得挂进节点 input（否则破坏参数段校验）
+            if (!g->node.empty() && g->node[0]) {
+                bool has_running_input = false;
+                for (const auto& in : g->node[0]->input) {
+                    if (in.find("running_") != std::string::npos) has_running_input = true;
+                }
+                DEBUG_EXPECT_TRUE(!has_running_input);
+            }
+        }
+    }
+
+    // load 回同构新实例：权重与内部 BN running 均恢复
+    auto dst = make_cbs_ops();
+    DEBUG_EXPECT_TRUE(CheckpointIO::load_into(path, dst).ok());
+    DEBUG_EXPECT_TRUE(weights_equal(src, dst));
+    auto* dst_bn = inner_bn(dst[0]);
+    DEBUG_EXPECT_TRUE(dst_bn != nullptr);
+    if (dst_bn) {
+        const auto& rm = dst_bn->running_mean();
+        const auto& rv = dst_bn->running_var();
+        DEBUG_EXPECT_EQ(rm.size(), static_cast<size_t>(4));
+        DEBUG_EXPECT_EQ(rv.size(), static_cast<size_t>(4));
+        for (size_t k = 0; k < 4 && k < rm.size(); ++k) {
+            DEBUG_EXPECT_FLOAT_EQ(rm[k], bn_running_mean()[k], 1e-6f);
+        }
+        for (size_t k = 0; k < 4 && k < rv.size(); ++k) {
+            DEBUG_EXPECT_FLOAT_EQ(rv[k], bn_running_var()[k], 1e-6f);
+        }
+    }
+}
+
+// 旧文件兼容（复合算子版）：无 running initializer（两者皆缺）→ 静默跳过，
+// 加载成功、权重一致、内部 BN running 保持默认 0/1
+DEBUG_TEST_F(checkpoint_cbs_fixture, onnx_composite_bn_missing_running_skips) {
+    const std::string path = "tmp_ckpt_cbs_bn_legacy.onnx";
+    auto src = make_cbs_ops();
+    fill_distinct_weights(src);
+
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path).ok());
+
+    // 手工剔除 running initializer 模拟旧文件，再用 writer 回写
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        auto& m = parsed.value();
+        auto& inits = m.graph->initializer;
+        inits.erase(std::remove_if(inits.begin(), inits.end(),
+                                   [](const parser::onnx::tensor& t) {
+                                       return t.name.find("_running_") != std::string::npos;
+                                   }),
+                    inits.end());
+        DEBUG_EXPECT_TRUE(parser::onnx::to_file(m, path).ok());
+
+        auto dst = make_cbs_ops();
+        auto loaded = CheckpointIO::load_into(path, dst);
+        DEBUG_EXPECT_TRUE(loaded.ok());
+        DEBUG_EXPECT_TRUE(weights_equal(src, dst));
+        auto* dst_bn = inner_bn(dst[0]);
+        DEBUG_EXPECT_TRUE(dst_bn != nullptr);
+        if (dst_bn) {
+            DEBUG_EXPECT_FLOAT_EQ(dst_bn->running_mean()[0], 0.0f, 1e-6f);
+            DEBUG_EXPECT_FLOAT_EQ(dst_bn->running_var()[0], 1.0f, 1e-6f);
+        }
+    }
+}
+
+// ── C2f 多 BN 正向往返（症状闭环锚）：4 对新名写出 → 载回逐 BN 回填逐位一致 ──
+DEBUG_TEST_F(checkpoint_cbs_fixture, onnx_multibn_composite_running_roundtrip) {
+    const std::string path = "tmp_ckpt_c2f_bn.onnx";
+    auto src = make_c2f_ops();
+    auto src_bns = c2f_inner_bns(src[0]);
+    // 前提断言：C2f n=1 ⇒ 树内 4 个 BN（结构若变此断言先红，防用例失去区分力）
+    DEBUG_EXPECT_EQ(src_bns.size(), static_cast<size_t>(4));
+    if (src_bns.size() != 4) return;
+    // 按 DFS（=sub 扁平）序逐 BN set_running 非平凡统计
+    for (size_t k = 0; k < src_bns.size(); ++k) {
+        const size_t ch = src_bns[k]->running_mean().size();
+        DEBUG_EXPECT_TRUE(ch > 0);
+        DEBUG_EXPECT_TRUE(src_bns[k]->set_running(c2f_bn_mean(k, ch),
+                                                  c2f_bn_var(k, ch)).ok());
+    }
+    fill_distinct_weights(src);
+
+    auto saved = CheckpointIO::save_onnx(src, path);
+    DEBUG_EXPECT_TRUE(saved.ok());
+    if (!saved.ok()) {
+        std::cout << "[C2f] save_onnx 失败: " << saved.message() << std::endl;
+        return;
+    }
+
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        const auto* g = parsed.value().graph.get();
+        DEBUG_EXPECT_TRUE(g != nullptr);
+        if (g) {
+            // 4 对新名 initializer 逐对存在且值 = 设入值
+            for (size_t k = 0; k < 4; ++k) {
+                const std::string ks = std::to_string(k);
+                const auto* tm = g->get_initializer("op_0_bn_" + ks + "_running_mean");
+                const auto* tv = g->get_initializer("op_0_bn_" + ks + "_running_var");
+                DEBUG_EXPECT_TRUE(tm != nullptr);
+                DEBUG_EXPECT_TRUE(tv != nullptr);
+                if (tm && tv) {
+                    std::vector<float> mv, vv;
+                    DEBUG_EXPECT_TRUE(tm->to_floats(mv));
+                    DEBUG_EXPECT_TRUE(tv->to_floats(vv));
+                    const size_t ch = src_bns[k]->running_mean().size();
+                    DEBUG_EXPECT_EQ(mv.size(), ch);
+                    DEBUG_EXPECT_EQ(vv.size(), ch);
+                    for (size_t j = 0; j < ch && j < mv.size(); ++j) {
+                        DEBUG_EXPECT_FLOAT_EQ(mv[j], src_bns[k]->running_mean()[j], 1e-6f);
+                    }
+                    for (size_t j = 0; j < ch && j < vv.size(); ++j) {
+                        DEBUG_EXPECT_FLOAT_EQ(vv[j], src_bns[k]->running_var()[j], 1e-6f);
+                    }
+                }
+            }
+            // 本版 save 不再写旧名：断言无 op_0_running_* 残留
+            DEBUG_EXPECT_TRUE(g->get_initializer("op_0_running_mean") == nullptr);
+            DEBUG_EXPECT_TRUE(g->get_initializer("op_0_running_var") == nullptr);
+        }
+    }
+
+    // 载回同构 C2f：权重一致 + 按 DFS 序逐 BN running 逐位一致
+    auto dst = make_c2f_ops();
+    auto loaded = CheckpointIO::load_into(path, dst);
+    DEBUG_EXPECT_TRUE(loaded.ok());
+    DEBUG_EXPECT_TRUE(weights_equal(src, dst));
+    auto dst_bns = c2f_inner_bns(dst[0]);
+    DEBUG_EXPECT_EQ(dst_bns.size(), static_cast<size_t>(4));
+    for (size_t k = 0; k < 4 && k < dst_bns.size(); ++k) {
+        const auto& rm = dst_bns[k]->running_mean();
+        const auto& rv = dst_bns[k]->running_var();
+        const size_t ch = src_bns[k]->running_mean().size();
+        DEBUG_EXPECT_EQ(rm.size(), ch);
+        DEBUG_EXPECT_EQ(rv.size(), ch);
+        for (size_t j = 0; j < ch && j < rm.size(); ++j) {
+            DEBUG_EXPECT_FLOAT_EQ(rm[j], src_bns[k]->running_mean()[j], 1e-6f);
+        }
+        for (size_t j = 0; j < ch && j < rv.size(); ++j) {
+            DEBUG_EXPECT_FLOAT_EQ(rv[j], src_bns[k]->running_var()[j], 1e-6f);
+        }
+    }
+}
+
+// ── 旧名回兼容（1）：单 BN 树仅含旧名 op_0_running_* → load 回填成功 ──
+// 覆盖 HEAD 历史导出（顶层 BN 用旧名）与上一轮未发布单 BN 复合文件。
+DEBUG_TEST_F(checkpoint_cbs_fixture, onnx_legacy_single_bn_name_backcompat) {
+    const std::string path = "tmp_ckpt_legacy_single.onnx";
+    auto src = make_cbs_ops();
+    fill_distinct_weights(src);
+    auto* src_bn = inner_bn(src[0]);
+    DEBUG_EXPECT_TRUE(src_bn != nullptr);
+    if (!src_bn) return;
+    DEBUG_EXPECT_TRUE(src_bn->set_running(bn_running_mean(), bn_running_var()).ok());
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path).ok());
+
+    // 把新名改回旧名，模拟历史导出文件
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok()) return;
+    {
+        auto& inits = parsed.value().graph->initializer;
+        bool ren_mean = false, ren_var = false;
+        for (auto& t : inits) {
+            if (t.name == "op_0_bn_0_running_mean") {
+                t.name = "op_0_running_mean"; ren_mean = true;
+            } else if (t.name == "op_0_bn_0_running_var") {
+                t.name = "op_0_running_var"; ren_var = true;
+            }
+        }
+        DEBUG_EXPECT_TRUE(ren_mean && ren_var);
+        DEBUG_EXPECT_TRUE(parser::onnx::to_file(parsed.value(), path).ok());
+    }
+
+    auto dst = make_cbs_ops();
+    DEBUG_EXPECT_TRUE(CheckpointIO::load_into(path, dst).ok());
+    DEBUG_EXPECT_TRUE(weights_equal(src, dst));
+    auto* dst_bn = inner_bn(dst[0]);
+    DEBUG_EXPECT_TRUE(dst_bn != nullptr);
+    if (dst_bn) {
+        for (size_t k = 0; k < 4; ++k) {
+            DEBUG_EXPECT_FLOAT_EQ(dst_bn->running_mean()[k], bn_running_mean()[k], 1e-6f);
+            DEBUG_EXPECT_FLOAT_EQ(dst_bn->running_var()[k], bn_running_var()[k], 1e-6f);
+        }
+    }
+}
+
+// ── 旧名回兼容（2）：旧名 + 树内 4 BN → 报错（防御手造坏文件，语义同上一轮）──
+DEBUG_TEST_F(checkpoint_cbs_fixture, onnx_legacy_multi_bn_name_fails) {
+    const std::string path = "tmp_ckpt_legacy_multi.onnx";
+    auto src = make_c2f_ops();
+    fill_distinct_weights(src);
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path).ok());
+
+    // 删全部新名 running，改挂一对旧名（手造：旧名 + 多 BN 树）
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok()) return;
+    {
+        auto& inits = parsed.value().graph->initializer;
+        inits.erase(std::remove_if(inits.begin(), inits.end(),
+                                   [](const parser::onnx::tensor& t) {
+                                       return t.name.find("_running_") != std::string::npos;
+                                   }),
+                    inits.end());
+        parser::onnx::tensor tm;
+        tm.dims.push_back(1);
+        tm.data_type = static_cast<int32_t>(parser::onnx::data_type::float_);
+        tm.name = "op_0_running_mean";
+        tm.has_raw = true;
+        tm.raw_data.resize(sizeof(float));
+        const float v = 0.5f;
+        std::memcpy(tm.raw_data.data(), &v, sizeof(float));
+        parser::onnx::tensor tv = tm;
+        tv.name = "op_0_running_var";
+        inits.push_back(std::move(tm));
+        inits.push_back(std::move(tv));
+        DEBUG_EXPECT_TRUE(parser::onnx::to_file(parsed.value(), path).ok());
+    }
+
+    auto dst = make_c2f_ops();
+    auto loaded = CheckpointIO::load_into(path, dst);
+    DEBUG_EXPECT_TRUE(!loaded.ok());
+    DEBUG_EXPECT_TRUE(loaded.error() == mylib::error_code::serialization_error);
+}
+
+// ── 新名缺 k 报错：4 BN 树只留 k=0,1,2 → 缺 bn_3 → 报错且消息含 bn_3 ──
+DEBUG_TEST_F(checkpoint_cbs_fixture, onnx_multibn_missing_k_fails) {
+    const std::string path = "tmp_ckpt_c2f_missing_k.onnx";
+    auto src = make_c2f_ops();
+    fill_distinct_weights(src);
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(src, path).ok());
+
+    auto parsed = parser::onnx::parse_from_file(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok()) return;
+    {
+        auto& inits = parsed.value().graph->initializer;
+        inits.erase(std::remove_if(inits.begin(), inits.end(),
+                                   [](const parser::onnx::tensor& t) {
+                                       return t.name == "op_0_bn_3_running_mean" ||
+                                              t.name == "op_0_bn_3_running_var";
+                                   }),
+                    inits.end());
+        DEBUG_EXPECT_TRUE(parser::onnx::to_file(parsed.value(), path).ok());
+    }
+
+    auto dst = make_c2f_ops();
+    auto loaded = CheckpointIO::load_into(path, dst);
+    DEBUG_EXPECT_TRUE(!loaded.ok());
+    DEBUG_EXPECT_TRUE(loaded.error() == mylib::error_code::serialization_error);
+    DEBUG_EXPECT_TRUE(loaded.message().find("bn_3") != std::string::npos);
 }
 
 // ── R2：检查点携带训练元数据 {epoch, avg_loss} ──

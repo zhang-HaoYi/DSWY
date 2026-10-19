@@ -1,7 +1,7 @@
 // compute_context.h - 神经网络分支 GPU 计算上下文（单例）
 //
 // 职责：
-// - 选择并初始化最优 RHI 后端（Win 优先 DX12 → GL，后备选已注册后端）
+// - 初始化 GPU 上下文（后端选择与回退由 RHI context_factory::create_with_fallback 承担）
 // - 持有 rhi::device 与 compute_shader_dispatcher，供各 GPU 算子分发
 // - 统一封装 GPU 缓冲分配与上传/读回
 // - 显存预算检查（大图保护，见方案 1.4）
@@ -49,30 +49,23 @@ public:
         return ctx;
     }
 
-    // 初始化：按 preferred 优先，否则自动选最优后端；已初始化则忽略
+    // 初始化：统一走 RHI create_with_fallback（指定后端失败时自动回退 / auto 按平台优先级）
+    // 已初始化则忽略；全败时 available()==false，算子自动走 CPU
     // @return true 成功且 GPU 可用；false 初始化失败（算子应回退 CPU）
     bool initialize(rhi::backend_type preferred = rhi::backend_type::none) {
         if (initialized_) return true;
 
-        rhi::backend_type bt = (preferred != rhi::backend_type::none)
-            ? preferred : select_best_backend();
-        if (bt == rhi::backend_type::none) {
-            last_error_ = "没有可用的 GPU 后端";
+        // RHI 层负责：注册检查 / create 异常捕获 / initialize 失败回退（Win: dx12→gl）
+        // 为空 = 指定（或 auto）后端及回退候选均不可用
+        context_ = rhi::context_factory::create_with_fallback(preferred);
+        if (!context_) {
+            last_error_ = (preferred != rhi::backend_type::none)
+                ? "指定后端不可用（含回退）"
+                : "自动后端均不可用（含回退）";
             return false;
         }
 
-        try {
-            context_ = rhi::context_factory::create(bt);
-        } catch (const std::exception& e) {
-            last_error_ = std::string("创建上下文失败: ") + e.what();
-            return false;
-        }
-        if (!context_ || !context_->initialize()) {
-            last_error_ = "上下文初始化失败";
-            return false;
-        }
-
-        backend_ = bt;
+        backend_ = context_->get_backend_type();
         auto raw = context_->get_device();
         if (!raw) {
             last_error_ = "创建设备失败";
@@ -525,22 +518,8 @@ private:
     // RAII 精度状态可置位/复位私有成员 fp16_storage_
     friend class precision_scope;
 
-    // 选择最优后端：Win 优先 DX12 → GL，其次按已注册顺序兜底
-    rhi::backend_type select_best_backend() {
-        std::vector<rhi::backend_type> priority;
-        const auto& reg = rhi::backend_registry::instance();
-#if defined(_WIN32) || defined(_WIN64)
-        priority = { rhi::backend_type::directx12, rhi::backend_type::opengl };
-#else
-        priority = { rhi::backend_type::opengl };
-#endif
-        for (auto bt : priority) {
-            if (reg.is_backend_registered(bt)) return bt;
-        }
-        // 兜底：取第一个已注册后端
-        auto types = reg.get_registered_types();
-        return types.empty() ? rhi::backend_type::none : types.front();
-    }
+    // （已删除）本地 select_best_backend：后端选择与回退已下沉 RHI
+    // context_factory::create_with_fallback（见文件头职责注释）
 
     bool initialized_ = false;
     rhi::backend_type backend_ = rhi::backend_type::none;

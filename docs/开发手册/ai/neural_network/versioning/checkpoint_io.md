@@ -151,15 +151,18 @@ save_json 经 build_json 生成结构后 `doc.dump(2)` 两空格缩进写出。a
 
 save_onnx 产出标准 ModelProto：ir_version=7、producer="mylib_neural_network"、opset 标准域 13 + 自定义域 "mylib" v1。graph 名 "checkpoint"，节点线性串联（第 0 个输入 "input"，其后接上一节点输出），每个权重是一个 float raw_data initializer（名 `op_i_param_p`）。metadata_props 写 format/checkpoint_version，传入 metadata 时再写 epoch/avg_loss。
 
-BatchNorm 算子额外序列化 `op_i_running_mean` / `op_i_running_var`（running 统计不是 Parameter，不挂节点 input，避免破坏参数对应校验）。
+算子树内的 BatchNorm 额外序列化推理统计（running 统计不是 Parameter，不挂节点 input，避免破坏参数对应校验）。**2026-10-18 起命名与范围**：
 
-load_onnx_into 的校验比 JSON 更严：节点数、节点类型（op_type 与算子 type() 必须一致）、每节点 input[1..] 与 Parameter 一一对应、initializer 存在且可读 float、元数一致。BN 统计回填规则：
+- **新名（save 唯一写出形态）**：`op_{i}_bn_{k}_running_mean` / `op_{i}_bn_{k}_running_var`——i=顶层算子索引，k=该算子树内 BN 的 `collect_bn_in_tree` DFS 首次命中序（save/load 共用同一函数同序，禁止另写遍历）。树内 BN 数 n≥1 全套写出（k=0..n-1）：顶层独立 BN、conv_bn_silu（n=1）、**C2f/SPPF 等多 BN 复合（n>1）一并覆盖**；n=0 不写。多于 1 个 BN 的树在 save 侧不再失败（历史修复轮裁定：跳过会打爆主模型导出，必须全量写）。
+- **旧名（load 只读兼容）**：`op_{i}_running_mean/_var`——2026-10-12 R1 形态，仅供历史导出文件回填。
+
+load_onnx_into 的校验比 JSON 更严：节点数、节点类型（op_type 与算子 type() 必须一致）、每节点 input[1..] 与 Parameter 一一对应、initializer 存在且可读 float、元数一致。BN 统计回填规则（纯增量，param 回填循环/格式嗅探/JSON·YAML 分支零触碰）：
 
 | 情况 | 行为 |
 |------|------|
-| running_mean 与 running_var 都缺 | 静默跳过（兼容旧 ONNX 文件） |
-| 只缺一个 | serialization_error（文件损坏语义） |
-| 都有 | 校验长度==BN 通道数后 set_running 回填 |
+| 存在任一新名 `op_{i}_bn_{k}_running_*`（新名优先，旧名并存时忽略） | 解析树：树内无 BN→报错；k 越界/命名非法→报错；k=0..n-1 恰好齐全→逐 BN 按**该内部 BN 自身 gamma 元数**校验长度后 set_running；缺 k 或独缺 mean/var→serialization_error（消息含具体名） |
+| 无新名但有旧名 `op_{i}_running_*` | 树内恰 1 BN→校验回填；>1 BN→报错（防手造坏文件）；无 BN→忽略；独缺→报错 |
+| 新旧名两缺 | 静默跳过（与历史逐位同——官方 yolov8n 等无 running 名的文件零影响） |
 
 ### 5.5 元数据与回环约束
 
@@ -227,7 +230,7 @@ A：一样，都按 float 精确回环。YAML 写出用 9 位有效数字（floa
 A：不能，本阶段只写不读。checkpoint 文件里的 metadata 需要调用方自行解析（JSON 直接读 "metadata" 节点）。
 
 **Q：BN 的 running_mean/running_var 在 JSON/YAML 里有吗？**
-A：没有。JSON/YAML 只序列化 Parameter；BN 推理统计仅 ONNX 路径额外保存（initializer 形式）。用 JSON 检查点恢复推理态 BN 统计需要走训练侧的其他通道。
+A：没有。JSON/YAML 只序列化 Parameter；BN 推理统计仅 ONNX 路径额外保存（`op_{i}_bn_{k}_running_*` initializer，见 §5.4）。用 JSON 检查点恢复推理态 BN 统计需要走训练侧的其他通道（或改用 ONNX 导出）。
 
 **Q：未知扩展名的文件 save 会报错吗？**
 A：不会，默认按 JSON 写出。load_into 的格式判定看内容不看扩展名，仍能读回。

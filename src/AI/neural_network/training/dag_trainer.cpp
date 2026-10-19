@@ -157,6 +157,37 @@ void t5_note_split(const char* site, uint64_t wall_us, uint64_t wait_us) {
     st.wait_us += wait_us;
     ++st.calls;
 }
+
+// ── 验证期 eval 数值口径守卫（evaluate_loss / run_inference_vis_ 专用，RAII）──
+// WHY：训练中验证此前从未切 eval——全仓无 DAGTrainer 侧 set_training 调用，BN 以
+// training_ 缺省 true + batch=1 统计前向，与生产推理（run_yolov8 / InferenceEngine
+// 统一 set_training(false)、用 running 统计）不同口径 ⇒ val_loss / VAL-VIS 系统性
+// 失真（把模型泛化冤枉成死刑）。构造时整表 set_training(false)，析构恢复
+// set_training(true)——前提：现有生产代码从未在训练器侧置过 false（训练缺省即 true），
+// 恢复 true 即回到训练状态；所有退出路径（含 early return）由 RAII 保证成对。
+// 与 inference_mode_（no_grad：不清 router、不累积梯度）职责不同，两者并存。
+// 已知暖机效应（不加开关，YAGNI）：running 统计以 momentum=0.1 的 EMA 洗掉初值 0/1
+// 需数十轮——小数据集（如 12 batch/epoch）下**早期 epoch 的 val 数字仍可能偏怪**，
+// 属 BN 标准语义、与官方一致，随训练推进收敛。
+class eval_training_guard {
+public:
+    explicit eval_training_guard(std::vector<std::shared_ptr<OperatorBase>>& ops)
+        : ops_(ops) {
+        for (auto& op : ops_) {
+            if (op) op->set_training(false);
+        }
+    }
+    ~eval_training_guard() {
+        for (auto& op : ops_) {
+            if (op) op->set_training(true);
+        }
+    }
+    eval_training_guard(const eval_training_guard&) = delete;
+    eval_training_guard& operator=(const eval_training_guard&) = delete;
+
+private:
+    std::vector<std::shared_ptr<OperatorBase>>& ops_;
+};
 } // anonymous namespace
 
 // ==============================================================================
@@ -2654,6 +2685,10 @@ mylib::result<float> DAGTrainer::evaluate_loss(
     if (yolov8_loss) yolov8_loss->set_eval_mode(true);
 
     inference_mode_ = true;  // no_grad：不清 router，前向不累积梯度
+    // eval 数值口径守卫（RAII）：与生产推理（run_yolov8/InferenceEngine 的
+    // set_training(false)、running 统计）同口径；职责区别于上面 inference_mode_
+    // （no_grad），析构（含循环内 early return）恢复训练缺省 true（见类注释）
+    eval_training_guard eval_guard(dag_state_->dag->operators);
     // [VAL-STRATA] 按样本 GT 数分桶累计 val_loss（仅 detect；分层=用户长跑验收口径：
     // 单框 nGT=1 不回退 / 多框 nGT=2-4、nGT≥5 抬起）。非 detect 样本不入桶。
     double strata_sum[3] = {0.0, 0.0, 0.0};   // 桶：nGT=1 / 2-4 / >=5
@@ -2823,6 +2858,10 @@ void DAGTrainer::run_inference_vis_(
     std::vector<size_t> used_indices;
 
     inference_mode_ = true;
+    // eval 数值口径守卫（RAII，同 evaluate_loss）：VAL-VIS/PR/F1/混淆矩阵的前向
+    // 与生产推理同口径用 running 统计；析构（含循环内 continue 后的各退出路径）
+    // 恢复训练缺省 true（见 eval_training_guard 类注释的暖机效应说明）
+    eval_training_guard eval_guard(dag_state_->dag->operators);
     for (auto idx : indices) {
         auto sample = ds.get(idx);
         if (!sample.ok()) continue;

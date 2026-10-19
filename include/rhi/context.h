@@ -36,9 +36,11 @@
 #include "device.h"
 #include "types.h"
 #include "backend_registry.h"
+#include "../message/print.hpp"
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace rhi {
 
@@ -218,6 +220,118 @@ namespace rhi {
                 return (*provider)(type);
             }
             return backend_registry::instance().create_context(type);
+        }
+
+        /**
+         * @brief 自动后端选择：preferred 非 none 原样返回；none 时按平台优先级选第一个已注册后端
+         * @param preferred 期望的后端类型；默认 none 表示由本函数决定
+         * @return 建议使用的后端类型；全未注册时返回 backend_type::none
+         *
+         * 平台优先级（只查注册表，不试 initialize）：
+         * - Win：directx12 → opengl
+         * - 其他平台：opengl
+         * 全部未注册时返回 none。
+         */
+        static backend_type select_backend(backend_type preferred = backend_type::none) {
+            if (preferred != backend_type::none) return preferred;
+            const auto& reg = backend_registry::instance();
+#if defined(_WIN32) || defined(_WIN64)
+            const backend_type priority[] = { backend_type::directx12, backend_type::opengl };
+#else
+            const backend_type priority[] = { backend_type::opengl };
+#endif
+            for (auto bt : priority) {
+                if (reg.is_backend_registered(bt)) return bt;
+            }
+            return backend_type::none;
+        }
+
+        /**
+         * @brief 带回退的上下文创建（不抛异常）
+         * @param preferred 期望后端；默认 none 表示 auto
+         * @return 成功时返回已 initialize() 的 context；全部候选失败时返回 nullptr
+         *
+         * 候选列表构造规则：
+         * - preferred == directx12：候选 = {directx12, opengl}（GL 不在注册表时第二项自然跳过）
+         * - preferred == opengl：候选 = {opengl}（不回退——回退语义仅限「指定 DX12 失败 → GL」与 auto）
+         * - preferred == none：候选 = select_backend 展开的平台优先级列表
+         *   （Win: {dx12, gl}；其他: {gl}），再把平台优先级里未覆盖但已注册的其他后端
+         *   按注册顺序追加在尾部（保守：先试主流，再试其余）
+         * - preferred 是其他未注册类型（如 vulkan）：候选 = {preferred}（不回退）
+         *
+         * 每个候选依次：①未注册跳过；②create 包 try/catch；③成功后 initialize()
+         * ——false 则释放并继续下一个。失败路径只记日志不抛出。
+         */
+        static std::unique_ptr<context> create_with_fallback(
+            backend_type preferred = backend_type::none) {
+            const auto& reg = backend_registry::instance();
+            std::vector<backend_type> candidates;
+            candidates.reserve(8);
+
+            if (preferred == backend_type::none) {
+                // auto：先按平台优先级展开，再把其余已注册类型按注册顺序追加尾部
+                //（平台优先级里未注册的项在下方循环中自然跳过）
+#if defined(_WIN32) || defined(_WIN64)
+                candidates = { backend_type::directx12, backend_type::opengl };
+#else
+                candidates = { backend_type::opengl };
+#endif
+                for (auto bt : reg.get_registered_types()) {
+                    bool covered = false;
+                    for (auto c : candidates) {
+                        if (c == bt) { covered = true; break; }
+                    }
+                    if (!covered) candidates.push_back(bt);
+                }
+            } else if (preferred == backend_type::directx12) {
+                // 指定 DX12：失败（未注册/create 抛/initialize 失败）时回退 GL
+                candidates = { backend_type::directx12, backend_type::opengl };
+            } else {
+                // 指定 opengl 或其他未注册类型：只试 preferred 本身，不回退
+                candidates = { preferred };
+            }
+
+            for (auto bt : candidates) {
+                if (!reg.is_backend_registered(bt)) {
+                    // 未注册：静默跳过（例如 DX12 已请求但 GL 不在本构建中，或反之）
+                    continue;
+                }
+                std::unique_ptr<context> ctx;
+                try {
+                    ctx = create(bt);
+                } catch (const std::exception& e) {
+                    print(MES::_war, "<RHI> 后端 ", backend_name(bt),
+                          " 创建失败，继续尝试下一个候选: ", e.what());
+                    continue;
+                }
+                if (!ctx) {
+                    print(MES::_war, "<RHI> 后端 ", backend_name(bt),
+                          " 返回空上下文，继续尝试下一个候选");
+                    continue;
+                }
+                if (!ctx->initialize()) {
+                    print(MES::_war, "<RHI> 后端 ", backend_name(bt),
+                          " initialize 失败，继续尝试下一个候选");
+                    ctx->shutdown();  // 释放已创建但未初始化成功的资源
+                    ctx.reset();
+                    continue;
+                }
+                return ctx;  // 成功路径：已 initialize，交由调用方管理生命周期
+            }
+            return nullptr;  // 全部候选失败
+        }
+
+    private:
+        /// 后端类型转中文名（仅用于日志，避免调用方各自硬编码）
+        static const char* backend_name(backend_type bt) {
+            switch (bt) {
+                case backend_type::opengl:    return "OpenGL";
+                case backend_type::directx12: return "DirectX12";
+                case backend_type::vulkan:    return "Vulkan";
+                case backend_type::metal:     return "Metal";
+                case backend_type::webui:     return "WebUI";
+                default:                      return "none";
+            }
         }
     };
 

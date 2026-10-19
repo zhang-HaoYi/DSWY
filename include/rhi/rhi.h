@@ -57,4 +57,17 @@ namespace rhi {
     inline std::unique_ptr<context> create_context(backend_type type) {
         return context_factory::create(type);
     }
+
+    /**
+     * @brief 带回退的上下文创建（不抛异常）
+     * @param type 期望后端；默认 none 表示 auto（按平台优先级选已注册后端）
+     * @return 成功时返回已 initialize() 的 context；全部候选失败时返回 nullptr
+     *
+     * 内部走 context_factory::create_with_fallback：指定 DX12 失败时回退 GL；
+     * auto 模式按 Win: dx12→gl、其他: gl 顺序尝试已注册后端。
+     */
+    inline std::unique_ptr<context> create_context_with_fallback(
+        backend_type type = backend_type::none) {
+        return context_factory::create_with_fallback(type);
+    }
 }

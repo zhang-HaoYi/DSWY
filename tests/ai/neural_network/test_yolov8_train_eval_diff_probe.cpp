@@ -484,8 +484,9 @@ ArmRun run_arm(const data::Dataset* ds) {
     }
 
     // val 对拍：注意两套口径——
-    //  ① val_loss（evaluate_loss）：与 collapse 探针 lr0005 臂逐位一致
-    //    （e15=21.612371 / e25=21.560305，同 seed 同条件确定性复现）
+    //  ① val_loss（evaluate_loss）：与 collapse 探针 lr0005 臂逐位一致（同 dag_trainer
+    //    同守卫口径；注：21.612371/21.560305 是 2026-10-05 训练态口径历史值，
+    //    第四轮切 eval 口径后两探针同变，窗口以本轮实测重标见下方断言注释）
     //  ② [VAL-VIS] meanBestIoU：已知 e15=0.2137 / e25=0.0181（collapse console
     //    的 summary 行）——该值是 val 侧评估口径，测试内无法读自己的 stdout，
     //    留给 console（build/_train_eval_diff_console.txt）事后提取对拍。
@@ -603,10 +604,12 @@ void probe_one(AI::neural_network::runtime::DAGBuildResult& dag,
           raw_f1.size(), out_name, det_max, f_max, f_mean);
     // 判据①打印：前向模式差（若 F1 重复不为 0 先暴露非确定性）
     // caveat：F2 的 running stats = ckpt 未保存 + 被 F1 两次前向滚动过的值（非训练末态）
+    // 口径变更记录（2026-10-18 第四轮）：生产评估已切 eval——evaluate_loss/
+    // run_inference_vis_ 入口套 eval_training_guard（dag_trainer.cpp）整表
+    // set_training(false)；本 F1/F2 对照保留，量化「训练态 vs eval 态」前向差。
     print(MES::_inf, "[te-diff] VERDICT_F1 F1_vs_F2_maxdiff={:.6f} "
-          "(F1_repeat≈0 ⇒ 前向确定；生产评估从不 set_training(false)（代码证据："
-          "dag_trainer.cpp 全文无 set_training 调用），此 diff 仅量化「若按标准 eval "
-          "切 BN 模式会差多少」——且 F2 的 running stats 非训练末态，偏大)",
+          "(F1_repeat≈0 ⇒ 前向确定；生产评估已同 eval 口径切 BN 模式（eval_training_guard），"
+          "此 diff 量化「训练态 vs eval 态」差——且 F2 的 running stats 非训练末态，偏大)",
           f_max);
 
     // BN 状态证据（此处在 F1/F2 前向之后：running stats 已被 training 态前向更新过，
@@ -978,16 +981,19 @@ DEBUG_TEST_F(te_diff_fixture, train_eval_diff_probe) {
     for (size_t j = 0; j < ar.val_epochs.size(); ++j) {
         DEBUG_EXPECT_EQ(ar.val_epochs[j], static_cast<int>((j + 1) * kValInterval));
     }
-    // val_loss 对拍（2026-10-05 窗口更新：旧 ±0.15 紧窗对拍「collapse lr0005 臂
-    // 逐位值 e15=21.612371 / e25=21.560305」已随三处已裁决语义变化失效——
-    // neg_cls_denom 缺省÷max(num_pos,1)（954c691f）+ reg 梯度链四处修复
-    // （488b745b）+ clamped DFL 照算（170c1e4d）叠加改变训练轨迹；
-    // 新实测 e15=23.396 / e25=19.6989（seed 固定确定性），窗口改为轨迹合理性
-    // 护栏 ±0.9；若需严格跨进程逐位对拍，应以 collapse 探针重采新基线。
-    DEBUG_EXPECT_GT(ar.val_e15, 22.5f);
-    DEBUG_EXPECT_LT(ar.val_e15, 24.3f);
-    DEBUG_EXPECT_GT(ar.val_e25, 19.0f);
-    DEBUG_EXPECT_LT(ar.val_e25, 20.4f);
+    // val_loss 对拍窗口（2026-10-18 第四轮更新：evaluate_loss/run_inference_vis_ 切
+    // eval 口径——eval_training_guard 整表 set_training(false)、用 running 统计，
+    // 与生产推理同口径）。同 seed 同条件单机前后对照：
+    //   改前（BN training 态 + batch=1 统计，含 10-05→今存量漂移：窗口在改前就已红，
+    //         e15=22.1218 / e25=24.6481）；
+    //   改后（eval 口径 + running 暖机：momentum=0.1 洗初值需数十轮 ⇒ 早期 e5~e20
+    //         反而偏高，曲线由「起伏 26→21」变为「e15 峰后单调降至 ~22.7」）
+    //         e15=26.2138 / e25=24.8924，窗口 = 实测 ±0.9 轨迹合理性护栏。
+    // 若需严格跨进程逐位对拍，应以 collapse 探针（同守卫口径）重采新基线。
+    DEBUG_EXPECT_GT(ar.val_e15, 25.3f);
+    DEBUG_EXPECT_LT(ar.val_e15, 27.1f);
+    DEBUG_EXPECT_GT(ar.val_e25, 24.0f);
+    DEBUG_EXPECT_LT(ar.val_e25, 25.8f);
     // 每 val 点拼图存在（证明 run_inference_vis_ 生产路径跑过，[VAL-VIS] 行入 console）
     int png_ok = 0;
     for (int ep = kValInterval; ep <= kEpochs; ep += kValInterval) {

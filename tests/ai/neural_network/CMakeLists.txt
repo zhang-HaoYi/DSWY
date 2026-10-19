@@ -173,12 +173,22 @@ add_test(NAME test_conv2d_op COMMAND test_conv2d_op)
 
 # ------------------------------------------------------------------------------
 # BatchNorm 有状态算子数值测试（前反向 + 训练/推理模式）
+# 补链 GL 后端解析 GLEW 符号（compute_context_vram TU，存量 LNK2001×10，HEAD 对照
+# 确认非 BN running 任务引入）——同 test_conv_bn_silu_fusion 先例
 # ------------------------------------------------------------------------------
 mylib_add_executable(
     NAME test_bn_op
     SOURCES test_bn_op.cpp
     DEPENDS ai_neural_network debug_test
 )
+target_link_libraries(test_bn_op PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_bn_op PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_bn_op COMMAND test_bn_op)
 
 # ------------------------------------------------------------------------------
@@ -1481,6 +1491,12 @@ target_compile_definitions(test_yolov8_train_eval_diff_probe PRIVATE SOURCE_DIR=
 target_link_libraries(test_yolov8_train_eval_diff_probe PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# RHI 全局存在性宏符号面补链（2026-10-10 口径）：opengl 须配 dx12 否则 LNK2001 register_backend
+if(WIN32)
+    target_link_libraries(test_yolov8_train_eval_diff_probe PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_yolov8_train_eval_diff_probe COMMAND test_yolov8_train_eval_diff_probe)
 
 # ------------------------------------------------------------------------------

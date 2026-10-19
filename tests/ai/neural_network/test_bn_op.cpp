@@ -101,10 +101,13 @@ DEBUG_TEST_F(bn_op_fixture, backward_gradients) {
         DEBUG_EXPECT_FLOAT_EQ(exp_beta, dbeta[c], 1e-5f);
 
         float sum_g = exp_beta, sum_gx = exp_gamma;
-        // dx = gamma*inv_std*(g - sum_g - xhat*sum_gx)，不除以 batch 数
+        // dx = gamma*inv_std*(g - mean(g) - xhat*mean(g*xhat))
+        //（算子实现对 sum 除以 per_chan=N·spatial——与官方 BN 反向一致；
+        //  本用例旧期望未除，系长期未可跑（链接断+2D 除零）期间算子演进后的陈旧值）
+        const float inv_n = 1.0f / 2.0f;
         for (size_t n = 0; n < 2; ++n) {
             size_t idx = n * C + c;
-            float expected = inv_std[c] * (gdata[idx] - sum_g - xhat[idx] * sum_gx);
+            float expected = inv_std[c] * (gdata[idx] - sum_g * inv_n - xhat[idx] * sum_gx * inv_n);
             DEBUG_EXPECT_FLOAT_EQ(expected, dx.data()[idx], 1e-4f);
         }
     }

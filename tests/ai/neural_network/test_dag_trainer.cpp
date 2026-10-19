@@ -4,6 +4,7 @@
 #include "debug/test.hpp"
 #include "AI/neural_network/training/dag_trainer.h"
 #include "AI/neural_network/registry/builtin_registry.h"
+#include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/data/dataset.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/registry/loss_operators.h"
@@ -100,6 +101,74 @@ private:
 };
 
 // ==============================================================================
+// eval 口径守卫探针：记录 set_training 调用序列与前向时的训练态快照
+//（全局记录器：探针算子写、断言读——算子实例被 trainer 私有持有，测试无法直取）
+// ==============================================================================
+namespace {
+struct EvalGuardRecorder {
+    std::vector<char> seq;   // set_training 调用序列（'F'/'T'，按发生序）
+    int n_eval_fwd = 0;      // training_==false 时的前向次数（eval 态前向）
+    int n_train_fwd = 0;     // training_==true  时的前向次数
+    void clear() { seq.clear(); n_eval_fwd = 0; n_train_fwd = 0; }
+};
+EvalGuardRecorder& eval_guard_rec() {
+    static EvalGuardRecorder r;
+    return r;
+}
+
+class ProbeEvalGuardOp : public OperatorBase {
+public:
+    void set_training(bool t) override {
+        training_ = t;
+        eval_guard_rec().seq.push_back(t ? 'T' : 'F');
+    }
+    mylib::result<Tensor> forward(const Tensor& input) override {
+        if (training_) ++eval_guard_rec().n_train_fwd;
+        else           ++eval_guard_rec().n_eval_fwd;
+        // 恒等透传（深拷贝，避免与 router 持有的输入别名）
+        Tensor out(input.shape());
+        std::copy(input.data(), input.data() + input.size(), out.data());
+        return mylib::result<Tensor>::success(std::move(out));
+    }
+    mylib::result<Tensor> backward(const Tensor& grad_output) override {
+        Tensor out(grad_output.shape());
+        std::copy(grad_output.data(), grad_output.data() + grad_output.size(), out.data());
+        return mylib::result<Tensor>::success(std::move(out));
+    }
+    const std::vector<Parameter*>& parameters() override {
+        static std::vector<Parameter*> none;
+        return none;
+    }
+    std::string type() const override { return "probe_eval_guard"; }
+    mylib::result<void> init_params(std::mt19937&) override {
+        return mylib::result<void>::success();
+    }
+    mylib::result<std::string> serialize() const override {
+        return mylib::result<std::string>::success("{}");
+    }
+    mylib::result<void> deserialize(const std::string&) override {
+        return mylib::result<void>::success();
+    }
+
+private:
+    bool training_ = true;   // 守卫/外部经 set_training 驱动；记录当前态
+};
+
+// 全划分索引数据集：indices_by_split 基类默认返回空（SimpleDataset 未 override）
+// ⇒ val_idx 恒空、evaluate_loss 永不触发；本子类让 train/val 划分都返回全量索引，
+// 使 val_interval 生效（train 侧 load_batches(dataset, train_idx) 同为全量，语义等价）
+class ValSplitSimpleDataset : public SimpleDataset {
+public:
+    using SimpleDataset::SimpleDataset;
+    std::vector<size_t> indices_by_split(const std::string&) const override {
+        std::vector<size_t> idx(size());
+        for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+        return idx;
+    }
+};
+} // namespace
+
+// ==============================================================================
 // 构建 Conv→BN→SiLU 配置
 // ==============================================================================
 static NetworkConfig make_conv_bn_relu_config() {
@@ -121,6 +190,26 @@ static NetworkConfig make_conv_bn_relu_config() {
     // 损失函数配置（MSE 用于回归测试）
     config.loss.type = "mse";
 
+    return config;
+}
+
+// 构建 Conv→BN→探针 配置（探针顶替 silu 作终端，恒等透传，loss 形状语义不变）
+static NetworkConfig make_probe_eval_guard_config() {
+    NetworkConfig config;
+    config.name = "probe_eval_guard_net";
+    config.version = "1.0";
+
+    config.operators = {
+        {"conv2d",     {{"in_channels", 3}, {"out_channels", 16}, {"kernel_size", 3},
+                        {"stride", 1}, {"padding", 1}}, "conv1"},
+        {"batch_norm", {{"num_features", 16}}, "bn1"},
+        {"probe_eval_guard", {}, "probe1"}
+    };
+    config.connections = {
+        {"conv1", "bn1"},
+        {"bn1",   "probe1"}
+    };
+    config.loss.type = "mse";
     return config;
 }
 
@@ -237,6 +326,64 @@ DEBUG_TEST_F(dag_trainer_fixture, multi_epoch_loss_recorded) {
     for (float l : run_result.value().losses) {
         DEBUG_EXPECT_TRUE(l > 0.0f);
     }
+}
+
+// ==============================================================================
+// eval 口径守卫（第四轮）：evaluate_loss 期间整表 set_training(false)、退出恢复 true；
+// eval 态前向次数 = val_calls × val_samples；训练前向不受守卫影响
+// ==============================================================================
+DEBUG_TEST_F(dag_trainer_fixture, eval_guard_val_forward_uses_eval_mode) {
+    // 注册探针算子（进程级注册幂等）
+    if (!registry::OperatorRegistry::is_registered("probe_eval_guard")) {
+        auto r = registry::OperatorRegistry::register_operator("probe_eval_guard",
+            []() { return std::make_unique<ProbeEvalGuardOp>(); });
+        DEBUG_EXPECT_TRUE(r.ok());
+        if (!r.ok()) return;
+    }
+
+    auto config = make_probe_eval_guard_config();
+    training::DAGTrainer trainer;
+    auto build_result = trainer.build(config);
+    DEBUG_EXPECT_TRUE(build_result.ok());
+    if (!build_result.ok()) return;
+
+    // 清记录：只断言 run() 期间（守卫）产生的调用；DAGBuilder 不调 set_training，
+    // 此处清空是双保险
+    eval_guard_rec().clear();
+
+    ValSplitSimpleDataset ds(8, 3, 16, 4, 4);
+    training::TrainConfig cfg;
+    cfg.epochs = 2;
+    cfg.batch_size = 4;
+    cfg.log_every = 0;
+    cfg.seed = 42;
+    cfg.val_interval = 1;    // 每 epoch 一次 evaluate_loss
+    cfg.val_samples = 2;     // 每次 val 前向 2 个样本
+
+    auto run_result = trainer.run(ds, cfg);
+    DEBUG_EXPECT_TRUE(run_result.ok());
+    if (!run_result.ok()) return;
+    DEBUG_EXPECT_TRUE(run_result.value().ok);
+    const int val_calls = static_cast<int>(run_result.value().val_losses.size());
+    DEBUG_EXPECT_EQ(val_calls, cfg.epochs);   // interval=1 ⇒ 每轮一个 val 点
+    for (float v : run_result.value().val_losses) {
+        DEBUG_EXPECT_TRUE(std::isfinite(v));
+    }
+
+    const auto& rec = eval_guard_rec();
+    // 调用序列：守卫是唯一 set_training 调用方 ⇒ 每次 evaluate_loss 恰一对 "FT"
+    const std::string seq(rec.seq.begin(), rec.seq.end());
+    std::string expect;
+    for (int i = 0; i < val_calls; ++i) expect += "FT";
+    DEBUG_EXPECT_EQ(seq, expect);
+    // eval 态前向 = val_calls × val_samples（evaluate_loss 逐样本前向）
+    DEBUG_EXPECT_EQ(rec.n_eval_fwd, val_calls * cfg.val_samples);
+    // 训练前向照常（守卫只在 val 窗口内生效，不吞训练前向）
+    DEBUG_EXPECT_TRUE(rec.n_train_fwd > 0);
+    std::cout << "[eval-guard] seq=" << seq
+              << " eval_fwd=" << rec.n_eval_fwd
+              << " train_fwd=" << rec.n_train_fwd
+              << " val_losses=" << run_result.value().val_losses.size() << std::endl;
 }
 
 // ==============================================================================

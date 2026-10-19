@@ -145,7 +145,9 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
     }
 
     // ── 统一为 4D [N,C,H,W] 处理 ──
-    // 3D [C,H,W] → 视作 N=1，包装为 [1,C,H,W]
+    // 3D [C,H,W] → 视作 N=1，包装为 [1,C,H,W]；2D [N,C] → 空间维按 1 处理
+    //（否则 dim(2)/dim(3)=0 ⇒ spatial=0 ⇒ (idx/spatial) 整数除零；[N,C] 属公有规格
+    // 且 sync_cpu_backward_cache 重建路径对 2D 同为 spatial=1，两处口径一致）
     const bool was_3d = (input.ndim() == 3);
     Tensor x_4d = was_3d ? input.unsqueeze(0) : input;
 
@@ -162,7 +164,7 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
             + ", ndim=" + std::to_string(input.ndim()) + ")");
     }
 
-    const size_t spatial = H * W;            // 每通道空间元素数
+    const size_t spatial = (x_4d.ndim() == 2) ? size_t{1} : H * W;   // 每通道空间元素数
     const size_t per_chan = N * spatial;     // 每通道统计元素总数
 
     const float* x = x_4d.data();
@@ -256,7 +258,8 @@ mylib::result<Tensor> BatchNormOperator::backward(const Tensor& grad_output) {
     const size_t N = g_4d.dim(0);
     const size_t H = g_4d.dim(2);
     const size_t W = g_4d.dim(3);
-    const size_t spatial = H * W;
+    // 2D [N,C]：空间维按 1（与 forward 的 2D 防护同口径，防 (idx/spatial) 整数除零）
+    const size_t spatial = (g_4d.ndim() == 2) ? size_t{1} : H * W;
 
     const float* g = g_4d.data();
     const float* xhat = cached_xhat_.data();
@@ -531,6 +534,20 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         cached_inv_std_.clear();
         cached_batch_mean_.clear();
         cached_batch_var_.clear();
+
+        // ── running EMA 挂起/回写（修复 GPU 训练路径从不更新 running）──
+        // 本批 batch 统计驻留 gpu_stats_mean_/var_（下一步前向会覆写它们），宿主侧
+        // running 必须在覆写前完成 EMA：批录制中挂起 pending（由 epilogue 的
+        // collect/finish 与参数梯度一并 multi 下载、或 flush_param_grads_to_parameters
+        // 批尾读回——批内禁止 GPU→CPU 下载的铁律不破）；非批录制（单算子直调/测试）
+        // 立即读回。公式与 CPU 训练态 running 更新逐位同式；本分支只在 training_ 走到，
+        // eval 前向绝不更新；GPU 失败回退 CPU 时由 CPU 自己更新（pending 只在成功路径置位，
+        // 不会双更新）。
+        pending_running_stats_ = true;
+        running_stats_host_ready_ = false;
+        if (!disp || !disp->is_batching()) {
+            flush_pending_running_stats();
+        }
 
         // 输出携带形状，供 GPU→GPU 链后算子解析
         out.set_shape(input.shape());
@@ -913,8 +930,58 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
     return mylib::result<gpu::GpuTensor>::success(std::move(gpu_dx));
 }
 
+// ── running EMA 公式本体：与 CPU forward 的训练态 running 更新逐位同式 ──
+//（先完成本批前向，再 running = (1-momentum)*running + momentum*batch_stats）
+void BatchNormOperator::apply_running_ema(const float* batch_mean, const float* batch_var) {
+    const size_t C = running_mean_.size();
+    for (size_t c = 0; c < C; ++c) {
+        running_mean_[c] = (1.0f - momentum_) * running_mean_[c] + momentum_ * batch_mean[c];
+        running_var_[c] = (1.0f - momentum_) * running_var_[c] + momentum_ * batch_var[c];
+    }
+}
+
+// 读回本步 GPU 训练统计并做宿主侧 running EMA（每次 training_ GPU 前向恰一次）。
+// 批录制中拒绝返回（批内 GPU→CPU 下载会 flush 拆批——仓库铁律），留给 epilogue；
+// 下载/校验失败丢弃本步 pending（与参数梯度丢弃同型，告警不中断训练）。
+bool BatchNormOperator::flush_pending_running_stats() {
+    if (!pending_running_stats_) return true;
+    auto& ctx = compute::compute_context::instance();
+    auto* disp = ctx.dispatcher();
+    if (disp && disp->is_batching()) return false;   // 批录制中禁止读回，待 epilogue
+    if (!ctx.available()) return false;
+    // 终态（丢弃/完成）一律收口 ready，防陈旧 host 数据后续被 finish 误用
+    running_stats_host_ready_ = false;
+    if (gpu_stats_mean_.element_count() != num_features_ ||
+        gpu_stats_var_.element_count() != num_features_ ||
+        !gpu_stats_mean_.has_gpu_buffer() || !gpu_stats_var_.has_gpu_buffer()) {
+        print(MES::_war, "<BatchNorm> flush_running_stats: 驻留统计缓冲无效，本步 running 更新丢弃");
+        pending_running_stats_ = false;
+        return false;
+    }
+    // 恒 fp32 统计小缓冲（P3 §5.2），按 fp32 读回；download 不改 GPU 侧内容，
+    // 后续 GPU backward 仍可驻留复用同一批统计
+    if (!ctx.download_from_gpu(gpu_stats_mean_) || !ctx.download_from_gpu(gpu_stats_var_)) {
+        print(MES::_war, "<BatchNorm> flush_running_stats: 统计读回失败，本步 running 更新丢弃");
+        pending_running_stats_ = false;
+        return false;
+    }
+    const auto& m = gpu_stats_mean_.host_data();
+    const auto& v = gpu_stats_var_.host_data();
+    if (m.size() != num_features_ || v.size() != num_features_) {
+        print(MES::_war, "<BatchNorm> flush_running_stats: 统计长度与通道数不符，本步 running 更新丢弃");
+        pending_running_stats_ = false;
+        return false;
+    }
+    apply_running_ema(m.data(), v.data());
+    pending_running_stats_ = false;
+    return true;
+}
+
 // T-P1B Epilogue：批尾读回 GPU pending 的 dgamma/dbeta 并累加到 Parameter。
 void BatchNormOperator::flush_param_grads_to_parameters() {
+    // running 统计 pending 与参数梯度共用本逐算子批尾收尾点（本钩子契约= end_batch_submit
+    // 之后调用，批录制已关，下载不拆批）；失败/批录制中时 pending 保留或已丢弃，互不干扰。
+    if (pending_running_stats_) flush_pending_running_stats();
     if (!has_pending_param_grads_) return;
     auto& ctx = compute::compute_context::instance();
     if (!ctx.available()) return;
@@ -928,13 +995,46 @@ void BatchNormOperator::flush_param_grads_to_parameters() {
 
 // N3：收集 pending 指针供全网一次 multi 下载
 void BatchNormOperator::collect_pending_param_grads(std::vector<gpu::GpuTensor*>& out) {
-    if (!has_pending_param_grads_) return;
-    out.push_back(&gpu_pending_dgamma_);
-    out.push_back(&gpu_pending_dbeta_);
+    if (has_pending_param_grads_) {
+        out.push_back(&gpu_pending_dgamma_);
+        out.push_back(&gpu_pending_dbeta_);
+    }
+    // running 统计与参数梯度一并入列：与梯度读回同点合并（multi 下载 fence 3N→3，
+    // 2×C float/层的小缓冲不产生新的每步大传输）；批录制中不可达（epilogue 已关批）
+    if (pending_running_stats_ &&
+        gpu_stats_mean_.has_gpu_buffer() && gpu_stats_var_.has_gpu_buffer() &&
+        gpu_stats_mean_.element_count() == num_features_ &&
+        gpu_stats_var_.element_count() == num_features_) {
+        out.push_back(&gpu_stats_mean_);
+        out.push_back(&gpu_stats_var_);
+        running_stats_host_ready_ = true;   // multi 下载将覆盖宿主侧 → finish 可 EMA
+    }
 }
 
 // N3：multi 下载完成后累加；ok=false 时丢弃
 void BatchNormOperator::finish_pending_param_grads(bool ok) {
+    // running 统计：collect 阶段已入列 multi 下载（ready 置位），此处从宿主侧做
+    // EMA（恰一次）；下载失败（ok=false）或缓冲无效 → 丢弃本步统计，与梯度丢弃同型。
+    // ready 未置位（统计未走本通道，如仅走 flush 直读路径）→ 不动 pending，留给后续钩子。
+    // 【已知契约风险·挂账 P2-2，不动实现】ready 只表示「collect 已入列」，依赖调用方
+    // 确实执行了 multi 下载并写入 host；若调用方 collect 后未下载即 finish(ok=true)，
+    // 会拿旧 host 数据做 EMA。当前调用方（dag_trainer epilogue 三步序 / 逐算子 flush
+    // 先自下载）均满足顺序；后续新增调用方须保持「collect→下载→finish」，或改为下载代数判定。
+    if (pending_running_stats_ && running_stats_host_ready_) {
+        const bool ok_stats = ok &&
+            gpu_stats_mean_.element_count() == num_features_ &&
+            gpu_stats_var_.element_count() == num_features_ &&
+            gpu_stats_mean_.host_data().size() == num_features_ &&
+            gpu_stats_var_.host_data().size() == num_features_;
+        if (ok_stats) {
+            apply_running_ema(gpu_stats_mean_.host_data().data(),
+                              gpu_stats_var_.host_data().data());
+        } else {
+            print(MES::_war, "<BatchNorm> finish_pending: running 统计未完成读回，本步 running 更新丢弃");
+        }
+        pending_running_stats_ = false;
+        running_stats_host_ready_ = false;
+    }
     if (!has_pending_param_grads_) return;
     if (!ok ||
         gpu_pending_dgamma_.host_data().empty() ||

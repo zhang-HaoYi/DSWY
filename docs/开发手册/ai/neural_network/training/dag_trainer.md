@@ -249,7 +249,7 @@ optional 全空时注入 map 为空，Yolov8Loss::setup 的累积语义保证 JS
 
 ### 5.5 评估、指标与可视化
 
-val：每 val_interval epoch 取 indices_by_split("val")（空回退 train），打乱后按 val_samples 截断，evaluate_loss 求平均写入 val_losses/val_epochs。evaluate_loss 期间 Yolov8Loss 进 eval 模式（分配器浅拷贝，评估不推进状态机），inference_mode_ 置位不清 router，收尾恢复。检测损失按 nGT 分层打 `[VAL-STRATA]` 日志（nGT=1、2-4、>=5 三桶）。
+val：每 val_interval epoch 取 indices_by_split("val")（空回退 train），打乱后按 val_samples 截断，evaluate_loss 求平均写入 val_losses/val_epochs。evaluate_loss 期间 Yolov8Loss 进 eval 模式（分配器浅拷贝，评估不推进状态机），inference_mode_ 置位不清 router，收尾恢复。**`eval_training_guard`（RAII，2026-10-18）**：`evaluate_loss` 与 `run_inference_vis_` 入口对全部 DAG 算子 `set_training(false)`、析构恢复 true——验证前向改用 BN running 统计，与生产推理（run_yolov8/InferenceEngine）同口径；此前验证吃 BN training+batch=1 统计、系统性低估泛化（val_loss 虚高/VAL-VIS conf 被压）。训练前向路径不套守卫（FNV 金标原值不动）；`inference_mode_` 与守卫职责不同（no_grad vs 算子模式）并存。已知暖机：小数据集 running 洗 0/1 初值需数十轮，早期 val 数字仍可能偏怪（BN 标准语义，随训练收敛）。检测损失按 nGT 分层打 `[VAL-STRATA]` 日志（nGT=1、2-4、>=5 三桶）。
 
 val/test 的推理可视化只对 DetectDataset 生效：PostProcessor 用 "yolov8_decode"（conf_threshold 取 val_conf/test_conf，IoU 0.45，max_detections 300），保存路径 val 优先 vis_dir，空则 ModelManager 的验证目录；test 保存到模型根目录。metrics_collector 非空时同步收集检测结果供混淆矩阵/PR/F1 使用。
 

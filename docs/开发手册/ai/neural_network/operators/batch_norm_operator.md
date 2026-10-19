@@ -30,7 +30,7 @@ BatchNormOperator 沿通道维（dim 1）归一化，输入输出接受 `[N, C, 
 设计要点：
 
 1. 可训练参数只有 gamma 与 beta，`running_mean_` / `running_var_` 是推理统计存储，不进 `parameters()`。
-2. 训练态 batch 方差为有偏估计（除以 `N*H*W`），running 统计按 `momentum_ = 0.1` 滑动平均。
+2. 训练态 batch 方差为有偏估计（除以 `N*H*W`），running 统计按 `momentum_ = 0.1` 滑动平均：**CPU 路径在 `forward` 内即时更新；GPU 路径经 pending→grad epilogue（collect→multi 下载→finish）延迟更新**（批内零 GPU→CPU 同步，2026-10-18 修复前 GPU 训练从不更新——running 恒 0/1 是导出推理「全 100% 废框」病根之一，细节见 §5.6）。
 3. 参数梯度纯累积，不除 batch 数。
 4. 训练态 GPU 前向不填充 CPU 反向缓存，回退 CPU 反向时才惰性取回一次，细节见 §5.4。
 5. 全程 `mylib::result`，不抛异常。
@@ -128,7 +128,7 @@ mylib::result<Tensor> forward(const Tensor& input) override;
 1. 内部统一为 4D `[N, C, H, W]`，3D 输入在返回时 squeeze 回 3D。
 2. 训练态逐通道算 batch 均值与有偏方差；推理态取 `running_mean_` / `running_var_`。
 3. 归一化 `xhat = (x - mean) / sqrt(var + eps)`，输出 `y = gamma * xhat + beta`，同时缓存 `cached_xhat_` 与 `cached_inv_std_`。
-4. 训练态滑动更新 running 统计：`running = 0.9 * running + 0.1 * batch`。
+4. 训练态滑动更新 running 统计：`running = 0.9 * running + 0.1 * batch`。**CPU 路径在本函数内即时完成；GPU 路径只置 `pending_running_stats_`，实际读回与 EMA 在每步 grad epilogue（collect→multi 下载→finish）执行**（非批录制场景立即 flush；批内禁止热路径同步，见 §5.6）。
 5. 返回与输入同 rank 的输出。
 
 ### 4.3 backward
@@ -229,7 +229,7 @@ bool sync_cpu_backward_cache_from_gpu() override;
 | 项 | 训练态 | 推理态 |
 |---|---|---|
 | 均值/方差来源 | 当前 batch，有偏方差 | `running_mean_` / `running_var_` |
-| running 更新 | 滑动平均 momentum=0.1 | 不更新 |
+| running 更新 | 滑动平均 momentum=0.1（CPU 即时；GPU 经 epilogue 延迟，见 §5.6） | 不更新 |
 | 缓存填充 | `cached_xhat_` + `cached_inv_std_` | 同样填充 |
 
 `eps=0` 时恒等 BN（gamma=1, beta=0, mean=0, var=1）位级精确，转置对拍场景依赖这一点。
@@ -257,6 +257,17 @@ forward 先过 `check_layout(input)` 运行期布局断言，失败透传其错�
 ### 5.5 并发与内存
 
 `training_`、running 统计、反向缓存、GPU 驻留缓冲都是实例成员，单实例不支持并发 forward/backward 交错。GPU 驻留缓冲含 `gpu_stats_mean_`、`gpu_stats_var_`、`gpu_xhat_`、`gpu_gamma_cache_`、`gpu_beta_cache_` 与两个 pending 梯度 scratch，生命周期随算子。
+
+### 5.6 GPU 训练 running EMA 的延迟更新（2026-10-18）
+
+修复前 GPU 训练分支只算 batch 统计驻留给反向，**从不写回 `running_mean_` / `running_var_`**——GPU 训练的模型 running 恒为构造初值 0/1，eval/导出即「全 100% 废框」。现行机制：
+
+1. **置位**：GPU 训练分支成功末尾置 `pending_running_stats_`（并强制 `running_stats_host_ready_=false` 防粘滞）；eval 分支与失败路径不置。
+2. **挂起/立即二分**：批录制中（`is_batching()`）只置位——批内禁止热路径 GPU→CPU 同步；非批录制（单算子直调/测试）立即 `flush_pending_running_stats()` 读回并 EMA。
+3. **收尾**：搭既有梯度读回通道——`collect_pending_param_grads` 把 `gpu_stats_mean_/var_`（2×C fp32）与参数梯度一并入列 → `download_from_gpu_multi_ptrs` 同点合并下载 → `finish_pending_param_grads(ok)` 在 ok 且尺寸匹配时 `apply_running_ema()`（与 CPU :220-224 逐位同式 `(1-m)·r + m·batch`，恰一次）；失败丢弃本步统计（与梯度丢弃同型）。
+4. **契约（P2-2 挂账）**：`ready` 只表示已入列，依赖调用方真正执行 collect→下载→finish 顺序；`clear_pending_param_grads` 特意**不清**统计 pending（反向起始的防御清理不得误杀本步前向已挂起的统计）。
+5. 复合算子（ConvBnSiLU/C2f/SPPF/DetectHead）的 collect/finish/flush 经 `sub_operators()` 递归转发，修复自动全覆盖。
+6. 已知暖机：小数据集下 running 以 momentum=0.1 洗掉 0/1 初值需数十轮，早期 eval 数字可能偏怪——BN 标准语义、随训练收敛。
 
 ## 6. 完整示例
 
@@ -350,4 +361,4 @@ if (!fr.success) {
 
 **serialize 能保存 running 统计吗？**
 
-不能。`serialize` 恒返回 `"{}"`，running 统计经 `set_running` / `running_mean` / `running_var` 显式搬运。
+算子自身的 `serialize` 不能（恒返回 `"{}"`）。持久化走 `CheckpointIO::save_onnx`：以 `op_{i}_bn_{k}_running_mean/_var` initializer 写出（i=顶层算子索引、k=算子树内 BN 的 `collect_bn_in_tree` DFS 序），`load_onnx_into` 回填 `set_running`；旧名 `op_{i}_running_*` 只读兼容（细节见 [../versioning/checkpoint_io.md](../versioning/checkpoint_io.md)）。单测/链内搬运仍可用 `set_running` / `running_mean` / `running_var` 显式拷贝。

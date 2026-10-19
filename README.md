@@ -11,6 +11,14 @@
 
 ## 当前要点
 
+### BN running 统计全链修复：导出推理「全 100% 废框」病根闭环（2026-10-18，未提交）
+- **病根三重盲区**：① GPU(GL/DX12) 训练分支从不更新 BN running（EMA 仅 CPU 前向有，生产缺省 DX12 ⇒ running 恒 0/1 初值）；② 融合拓扑（conv_bn_silu/C2f/SPPF）下 ONNX 保存/加载不携带统计；③ 训练侧验证从不 `set_training(false)`（全吃 batch=1 统计）——只有 run_yolov8 真 eval 暴露：BN 用 0/1 → 激活失归一化 → logit 饱和 → **全部 1.00 置信度废框**。官方 yolov8n 无此病（统计有效/已折叠）。
+- **修复① GPU running EMA**（`batch_norm_operator.{h,cpp}`）：训练分支置 `pending_running_stats_`；批录制中挂起、非批立即读回；统计搭既有梯度读回通道（grad epilogue：collect→multi 下载→finish 恰一次 EMA，与 CPU 逐位同式）；eval 不更新、回退不双更新；复合算子递归钩子全覆盖；顺带修 2D 输入 `spatial=0` 除零。
+- **修复② ONNX 多 BN 持久化**（`checkpoint_io.cpp`）：新命名 `op_{i}_bn_{k}_running_mean/_var`（k=`collect_bn_in_tree` DFS 序，save/load 共用）；树内 n≥1 全套写出（**C2f/SPPF 多 BN 亦覆盖**）；load 纯增量三级：新名优先（缺 k 报错）→ 旧名 `op_{i}_running_*` 只读回兼容 → 两缺静默（官方零影响）；param 回填/嗅探/JSON 零触碰。
+- **修复③ val 切 eval 口径**（`dag_trainer.cpp`）：`eval_training_guard`（RAII）套 `evaluate_loss`/`run_inference_vis_`——训练侧验证首次与生产推理同口径；训练路径 FNV 金标原值不动；暖机效应注释登记（小数据集 running 洗 0/1 初值需数十轮，早期 val 仍可能偏怪，不加开关）。
+- **验收**：test_checkpoint 18 / test_gpu_batch_norm 9（GL+DX12 EMA 金标 diff=0）/ test_dag_trainer 11（守卫 `seq=FTFT eval_fwd=4`）/ FNV `0xf14b…` 原值 / test_yolov8_e2e 6；**用户真机**：face 重训 50ep 导出 run——无杂框、位置尺寸正确、conf 0.33~0.66，全 1.00 病消失。⚠️ 旧模型 running 全程 0/1 不可救，须重训；头文件布局变更两轮，发布前整库重编。
+- **后续**：CQGLW 软目标 conf 天花板（0.33~0.66=校准到 `t=soft×w`）审查由用户自办——核心文件 `cqglw_taa_assigner.{h,cpp}` / `yolov8_loss.cpp`（:595 记忆切换、:667 eval 切片）/ `ciou_geometry.h`，手册 `docs/开发手册/ai/neural_network/training/cqglw_taa_assigner.md`。
+
 ### 异步推理流水线 AsyncInferenceEngine（2026-10-18，未提交）
 - **动机**：`run_yolov8` 实时推理原为采集→letterbox→predict→绘制严格串行，推理忙时画面冻结跳帧。
 - **`AsyncInferenceEngine`**（`include/AI/neural_network/inference/async_inference_engine.h`）：接管已构建 `InferenceEngine`，单 worker 串行 `predict`（`TensorRouter` 无锁禁并发）；输入有界 FIFO 默认深度 2、队满丢最旧（吸收抖动）；结果单槽最新覆盖 + `AsyncResult{result, frame_id}`（不改公共 `InferenceResult`）；`update_postprocess_config` 帧间热更新；`predict` try/catch 防 terminate。

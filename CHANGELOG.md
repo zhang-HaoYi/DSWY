@@ -5,6 +5,44 @@
 **最新版本**: 1.14.34
 **更新日期**: 2026-10-18
 
+## [Unreleased] - 2026-10-18（BN running 统计全链修复：导出推理「全 100% 废框」病根闭环）
+
+> 病根三重盲区：① GPU(GL/DX12) 训练分支从不更新 BN running 统计（EMA 只在 CPU 前向）；② 融合拓扑（conv_bn_silu/C2f/SPPF）下 ONNX 保存/加载不携带统计；③ 训练侧验证从不切 eval（全吃 batch 统计）⇒ 只有 run_yolov8 真 eval 暴露：running=初值 0/1 → 激活失归一化 → logit 饱和 → **全部 1.00 置信度废框**。四轮修复（R1–R2 实现+质量门 FAIL(P0)→修复→复审 PASS；R3 多 BN 持久化→复审 PASS；R4 val 切 eval 口径，质量门按用户裁定剥离）。**用户真机验收**：face 数据集重训 50ep 导出 run_yolov8——无杂框、位置尺寸正确、conf 0.33~0.66，全 1.00 病消失。
+
+### ✨ Added
+
+- **feat(nn) · GPU 训练 BN running EMA**（`batch_norm_operator.{h,cpp}`）：
+  - GPU 训练分支成功末尾置 `pending_running_stats_`；批录制中只挂起（批内零 GPU→CPU 同步），非批录制立即读回
+  - 统计（2×C fp32）搭既有梯度读回通道：grad epilogue 三步 `collect_pending_param_grads`（入列 gpu_stats_mean_/var_）→ multi 下载 → `finish_pending_param_grads` 恰一次宿主侧 EMA——与 CPU `forward` 逐位同式 `(1-m)·r+m·batch`；eval 不更新；GPU→CPU 回退不双更新；复合算子（CBS/C2f/SPPF/DetectHead）经递归钩子全覆盖
+  - 两状态 bool 放私有段尾部（降 ODR 混链面）；`clear_pending_param_grads` 特意不清统计 pending；顺带存量修复：2D `[N,C]` 输入 `spatial=0` 整数除零
+- **feat(nn) · ONNX BN running 多 BN 持久化**（`checkpoint_io.cpp`）：
+  - 新命名 `op_{i}_bn_{k}_running_mean/_var`（k=`collect_bn_in_tree` DFS 首次命中序，save/load 共用同一函数钉死序号）；树内 n≥1 全套写出——顶层 BN / conv_bn_silu / **C2f·SPPF 多 BN** 一并覆盖
+  - load 纯增量三级语义：新名优先（缺 k/越界/无 BN 防御报错，长度校验用各内部 BN 自身 gamma）→ 旧名 `op_{i}_running_*` 只读回兼容（n=1 回填/n>1 报错）→ 两缺静默（与 HEAD 逐位同，官方 yolov8n 零影响）；param 回填循环/格式嗅探/JSON·YAML 分支零触碰
+- **feat(nn) · 训练侧验证切 eval 口径**（`dag_trainer.cpp`）：
+  - `eval_training_guard`（RAII）套 `evaluate_loss` / `run_inference_vis_`：进验证全算子 `set_training(false)`（running 统计=生产推理口径），析构恢复 true；`inference_mode_`（no_grad）职责不变；训练前向路径零触碰（FNV 金标原值）
+  - 注释登记暖机效应：小数据集 running 以 momentum=0.1 洗掉 0/1 初值需数十轮，早期 epoch val 数字仍可能偏怪——BN 标准语义、随训练收敛、不加开关（YAGNI）
+- **test**：`test_checkpoint` 15→18（CBS 往返/C2f 4-BN 正向往返/旧名回兼容/旧名+多 BN 报错/缺 k 报错/两缺静默；tear_down 清理 `tmp_ckpt*`）；`test_gpu_batch_norm` +4（手工 EMA 金标 + 批 epilogue 三步模拟，GL/DX12 双后端真跑）；`test_dag_trainer` +1 守卫断言（`seq=FTFT eval_fwd=4 train_fwd=16`）；`test_bn_op` 存量三债修复（GLEW 补链 + 2D 除零 + `backward_gradients` 期望 sum→mean 对齐官方 BN）
+
+### 🔄 Changed
+
+- `save_onnx` 顶层 BN 旧名写入改为新名 `op_{i}_bn_{0}_running_*`（旧名仅 load 只读兼容）
+- `train_eval_diff` 探针：val 窗口按「改前/改后双基线 + ±0.9 + 归因注释」重标（10-05 先例）；修正「生产评估从不 set_training(false)」失真叙述
+
+### 📊 验证
+
+- 金标不移动：`test_batch_grad_scale` 4/4（FNV `0xf14b8c5450fc0b08` 原值）、`test_yolov8_e2e` 6/6——train 模式前向数值逐位不变的实证
+- 全量回归（Release 亲跑，两轮质量门独立复跑一致）：test_checkpoint 18/18、test_gpu_batch_norm 9/9（GL+DX12 EMA 对手工金标 diff=0）、test_bn_op 6/6、test_conv_bn_silu_fusion 3/3、test_dag_trainer 11/11、test_yolov8_e2e 6/6、test_onnx 4/4（官方资产）
+- val_loss 口径切换曲线形状（te_diff 探针 12 点留档）：改前起伏无序（26→22→回弹→21），改后 e15 峰后单调收敛 ~22.7——「running 暖机 + eval 同口径」的标准 BN val 形状
+- **用户真机验收**：重编译重训后导出推理「泛化了，没有杂框，位置大小都对，conf 0.33~0.66」——推理侧与训练侧首次同口径诚实输出
+
+### 📌 挂账 / 注意
+
+- **已训旧模型不可救**：其 running 全程 0/1（修复前训练），须重训才能获得有效统计
+- 小数据集早期 val 偏怪属暖机（momentum=0.1），看中后期 val 点
+- P2-2：`finish_pending_param_grads` 的 ready 依赖调用方真执行 collect→下载→finish 顺序（注释已钉，新调用方须守约）
+- CQGLW 软目标 conf 天花板审查（0.33~0.66 = 校准到 `t=soft×w`）——用户自办；相关文件地图已交付
+- 工作树并行混有 engine r2 / async_inference / 用户新改 CMakeLists/Variables.cmake/train_yolov8.cpp——提交按文件归属切分；头文件类布局变更两轮，发布前须整库重编
+
 ## [Unreleased] - 2026-10-18（未 GPU 化算子常驻反向全线补齐 + 缺口补全 + demo 混合精度开关）
 
 > 本段汇总「找出未 gpu 化的算子 → 按优先级逐个补 GPU 常驻（gpu 能力对齐 CPU）」全任务：R1 Activation → R2 Dense → R3 ChannelSlice → R4 Concat（含 trainer 多输出接线）→ R5 ElementwiseAdd → R6 LayoutAdaptor → R7 DetectHead → R8 Attention 全链；R-Q 综合质量轮（全链路接线 + fp16/32 混合态审计）；缺口补全 T2 Layout fp16 变体 / T3 Detect 4 尺度 / T4 Attention fp16+dropout GPU。每轮均走「实现者→质量门→（修复轮）→复审」流程。收尾：run_yolov8 终端 UI 混合精度开关（缺省开启）。

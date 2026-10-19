@@ -93,6 +93,8 @@ public:
     void finish_pending_param_grads(bool ok) override;
 
     // T-P1B：丢弃尚未 readback 的 GPU 参数梯度（GPU 失败回退 CPU 前调用）
+    // ⚠️ 只清参数梯度 pending；running 统计 pending（pending_running_stats_）不受影响——
+    // 本函数在 backward 起始的防御性清理中先于本步 epilogue 调用，若连带清统计会丢 EMA。
     void clear_pending_param_grads() override;
 
     // 回退 CPU backward 前按需取回 CPU 反向缓存（lazy，见 GpuOperator 基类注释）
@@ -122,6 +124,15 @@ protected:
 private:
     // 分配 gamma/beta 参数并初始化 running 统计（带参构造或 setup 中调用）
     void allocate_params(size_t num_features);
+
+    // ── GPU 训练前向的 running EMA 回写（修复：GPU 路径此前从不更新 running）──
+    // 训练态 GPU 前向（Pass1 产出的 batch mean/var 驻留 gpu_stats_mean_/var_）后：
+    // 批录制中挂起 pending_running_stats_，由既有 epilogue 钩子（collect/finish 一并
+    // 入列 multi 下载 / flush_param_grads_to_parameters）批尾读回；非批录制立即读回。
+    // 语义与 CPU forward 的 running 更新逐位同式：先完成本批前向，再 EMA；eval 绝不更新。
+    //（两个状态 bool 放在类尾部——避免在类布局中部插入成员放大 ODR 混链面）
+    bool flush_pending_running_stats();   // 下载驻留统计并 EMA，清 pending；批录制中拒绝（返回 false）
+    void apply_running_ema(const float* batch_mean, const float* batch_var);  // EMA 公式本体（与 CPU 同式）
 
     size_t num_features_ = 0;               // 通道数（结构参数）
     Parameter gamma_;                       // 可学习缩放 [C]
@@ -163,6 +174,12 @@ private:
     gpu::GpuTensor gpu_beta_cache_;
     uint64_t gpu_params_version_ = 0;  // gamma^version XOR beta^version 混合
     bool gpu_params_valid_ = false;
+
+    // ── running EMA 挂起状态（类尾部：不插布局中部，见上方 EMA 段注释）──
+    bool pending_running_stats_ = false;  // 本步 GPU 训练统计已产出、宿主 running 尚未 EMA
+    // host 侧统计已由本轮读回覆盖的就绪门：finish 只对它置位（=collect 已入列且下载
+    // 走本通道）的统计做 EMA，防止把上一轮遗留的陈旧 host 数据当本批统计用
+    bool running_stats_host_ready_ = false;
 
     // 惰性取回 CPU 反向缓存：从 GPU 驻留统计缓冲下载 mean/var/x̂ 并补齐 inv_std。
     // 缓存已就绪或 GPU 缓冲无效时返回 false（不产生传输）。

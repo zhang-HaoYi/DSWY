@@ -12,6 +12,7 @@
 #include "AI/neural_network/versioning/checkpoint_io.h"
 #include "AI/neural_network/core/aligned_allocator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/operators/composite_operator.h"   // 复合算子树内查找内部 BN（running 统计往返）
 #include "AI/neural_network/runtime/dag_builder.h"   // D 方案：get_dependencies 复用父边排序口径
 #include "parser/onnx/onnx_parser.h"
 #include "parser/onnx/onnx_writer.h"
@@ -175,6 +176,24 @@ void ensure_param_slot(nlohmann::json& jops, size_t i, size_t j) {
     }
 }
 
+// 递归收集算子树内全部 BatchNorm（conv_bn_silu 单 BN / C2f·SPPF 多 BN 的 running 统计
+// 都在内部 BN 子算子里）。BN 自身非复合，命中即停；复合按 sub_operators 顺序 DFS 递归。
+// 【遍历序钉死】新名统计序号 k = 本函数**首次命中 BN 的次序**（0 起）——save 与 load
+// 必须共用本函数、同序取数，两侧都不得各自另写遍历（否则 k 与 BN 错位即静默串统计）。
+void collect_bn_in_tree(OperatorBase* op,
+                        std::vector<operators::BatchNormOperator*>& out) {
+    if (!op) return;
+    if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(op)) {
+        out.push_back(bn);
+        return;
+    }
+    if (auto* comp = dynamic_cast<operators::CompositeOperator*>(op)) {
+        for (auto& sub : comp->sub_operators()) {
+            collect_bn_in_tree(sub.get(), out);
+        }
+    }
+}
+
 } // namespace
 
 // ==============================================================================
@@ -198,6 +217,7 @@ void CheckpointIO::build_json(
         const auto& op = ops[i];
         nlohmann::json jop;
         // OperatorBase 不暴露名字，用位置索引标识，加载按顺序回填
+        //（JSON/YAML 结构本就不携带 BN running 统计——维持现状，只有 ONNX 侧做统计往返）
         jop["name"] = "op_" + std::to_string(i);
         jop["type"] = op->type();
         nlohmann::json jparams = nlohmann::json::array();
@@ -404,10 +424,18 @@ mylib::result<void> CheckpointIO::save_onnx(
             }
             g->initializer.push_back(std::move(ten));
         }
-        // BN 推理统计（running_mean/running_var 不是 Parameter，不走 param initializer，
-        // 也不挂进节点 input——load_onnx_into 对"带 initializer 的 input"按参数段
-        // op_{i}_param_{p} 校验，running 名字不合约定会触发报错）
-        if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(op.get())) {
+        // BN 推理统计持久化——新名 op_{i}_bn_{k}_running_mean/_var
+        //（running 不是 Parameter，不走 param initializer、不挂节点 input——
+        //  load_onnx_into 对"带 initializer 的 input"按 op_{i}_param_{p} 校验）。
+        // i=顶层算子索引；k=collect_bn_in_tree 的 DFS 遍历序（0 起，序号契约见该函数注释，
+        // save/load 共用同一函数同序）。凡树内 BN 数 n≥1 即写 k=0..n-1 全套新名对：
+        // 顶层独立 BN（n=1）/ conv_bn_silu（n=1）/ C2f·SPPF（n≥2）一并覆盖——症状闭环轮
+        // 取代上一轮「仅单 BN 写旧名、多 BN 跳过」（否则多 BN 复合导出后 eval 仍吃 0/1 统计）。
+        // n=0 不写。旧名 op_{i}_running_* 自本版起不再写出（读侧仍兼容，见 load 分支）。
+        {
+            std::vector<operators::BatchNormOperator*> bns;
+            collect_bn_in_tree(op.get(), bns);
+            const std::string pre = "op_" + std::to_string(i) + "_bn_";
             const auto push_running = [&g](const std::string& iname,
                                            const core::aligned_vector<float>& vals) {
                 parser::onnx::tensor ten;
@@ -421,8 +449,11 @@ mylib::result<void> CheckpointIO::save_onnx(
                 }
                 g->initializer.push_back(std::move(ten));
             };
-            push_running("op_" + std::to_string(i) + "_running_mean", bn->running_mean());
-            push_running("op_" + std::to_string(i) + "_running_var", bn->running_var());
+            for (size_t k = 0; k < bns.size(); ++k) {
+                const std::string ks = std::to_string(k);
+                push_running(pre + ks + "_running_mean", bns[k]->running_mean());
+                push_running(pre + ks + "_running_var", bns[k]->running_var());
+            }
         }
         n->output.push_back("op_" + std::to_string(i) + "_out");
         g->node.push_back(std::move(n));
@@ -631,14 +662,128 @@ mylib::result<void> CheckpointIO::load_onnx_into(
             }
             std::copy(vals.begin(), vals.end(), dst.begin());
         }
-        // BN 推理统计回填：op_{i}_running_mean / op_{i}_running_var（与 save_onnx 对齐）
-        if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(ops[i].get())) {
-            const std::string mean_name = "op_" + std::to_string(i) + "_running_mean";
-            const std::string var_name = "op_" + std::to_string(i) + "_running_var";
-            const auto* t_mean = g.get_initializer(mean_name);
-            const auto* t_var = g.get_initializer(var_name);
-            if (!t_mean && !t_var) {
-                // 两者皆缺：旧 ONNX 文件，静默跳过保持兼容
+        // ── BN running 统计回填：新名优先，旧名回兼容（均为纯增量激活）──
+        // 新名 op_{i}_bn_{k}_running_*：k = collect_bn_in_tree 的 DFS 遍历序（save/load
+        // 共用该函数同序，见其注释）；新旧名并存 → **新名优先、旧名忽略**。
+        // 旧名 op_{i}_running_*（历史导出：HEAD 顶层 BN / 上一轮单 BN 复合）→ 仅当无任何
+        // 新名时走旧语义。两类名都不存在（官方 yolov8n、无统计导出）→ 两缺静默跳过，
+        // 与 HEAD 逐位同——新回填只在名实际存在时激活，统一加载器向后兼容红线不破。
+        const std::string new_pre = "op_" + std::to_string(i) + "_bn_";
+        bool has_new_name = false;
+        for (const auto& init : g.initializer) {
+            if (init.name.rfind(new_pre, 0) == 0 &&
+                init.name.find("_running_") != std::string::npos) {
+                has_new_name = true;
+                break;
+            }
+        }
+        const std::string mean_name = "op_" + std::to_string(i) + "_running_mean";
+        const std::string var_name = "op_" + std::to_string(i) + "_running_var";
+        const auto* t_mean = g.get_initializer(mean_name);
+        const auto* t_var = g.get_initializer(var_name);
+
+        // 新旧分支共用回填体：to_floats → 长度校验（**该 BN 自身 gamma 元数**，
+        // 复合算子顶层参数首项是 conv 权重不可当通道数）→ set_running
+        auto fill_bn_running = [&](operators::BatchNormOperator* bn,
+                                   const parser::onnx::tensor* tm,
+                                   const parser::onnx::tensor* tv,
+                                   const std::string& tag) -> mylib::result<void> {
+            std::vector<float> mean_vals;
+            std::vector<float> var_vals;
+            if (!tm->to_floats(mean_vals) || !tv->to_floats(var_vals)) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX BN 推理统计无法读取为 float（" + tag + "）");
+            }
+            const auto& bn_params = bn->parameters();
+            const size_t channels =
+                bn_params.empty() ? 0 : bn_params[0]->value().values().size();
+            if (mean_vals.size() != channels || var_vals.size() != channels) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX BN 推理统计长度与通道数不一致（" + tag +
+                    " 期望 " + std::to_string(channels) +
+                    " mean " + std::to_string(mean_vals.size()) +
+                    " var " + std::to_string(var_vals.size()) + "）");
+            }
+            core::aligned_vector<float> mean_vec(mean_vals.begin(), mean_vals.end());
+            core::aligned_vector<float> var_vec(var_vals.begin(), var_vals.end());
+            auto set_res = bn->set_running(mean_vec, var_vec);
+            if (!set_res.ok()) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX BN 推理统计回填失败（" + tag +
+                    "）: " + set_res.message());
+            }
+            return mylib::result<void>::success();
+        };
+
+        if (has_new_name) {
+            // ── 新名分支：k=0..n-1 恰好齐全（缺一/超范围/命名非法均报错，含具体 k）──
+            std::vector<operators::BatchNormOperator*> bns;
+            collect_bn_in_tree(ops[i].get(), bns);
+            if (bns.empty()) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX 存在 BN 统计新名但算子树内无 BatchNorm（op_" +
+                    std::to_string(i) + "）");
+            }
+            const size_t n_bn = bns.size();
+            // 越界/非法 k 防御（「恰好齐全」= 不缺也不多）
+            for (const auto& init : g.initializer) {
+                if (init.name.rfind(new_pre, 0) == 0 &&
+                    init.name.find("_running_") != std::string::npos) {
+                    const std::string rest = init.name.substr(new_pre.size());
+                    const size_t endp = rest.find('_');
+                    size_t kval = 0;
+                    bool digits = (endp != std::string::npos && endp > 0);
+                    for (size_t p = 0; digits && p < endp; ++p) {
+                        if (rest[p] < '0' || rest[p] > '9') { digits = false; break; }
+                        kval = kval * 10 + static_cast<size_t>(rest[p] - '0');
+                    }
+                    if (!digits) {
+                        return mylib::result<void>::failure(
+                            mylib::error_code::serialization_error,
+                            "CheckpointIO: ONNX BN 统计新名命名非法（" + init.name + "）");
+                    }
+                    if (kval >= n_bn) {
+                        return mylib::result<void>::failure(
+                            mylib::error_code::serialization_error,
+                            "CheckpointIO: ONNX BN 统计新名越界（" + init.name +
+                            "，超出 op_" + std::to_string(i) + " 树内 BN 数 " +
+                            std::to_string(n_bn) + "）");
+                    }
+                }
+            }
+            for (size_t k = 0; k < n_bn; ++k) {
+                const std::string ks = std::to_string(k);
+                const std::string mn = new_pre + ks + "_running_mean";
+                const std::string vn = new_pre + ks + "_running_var";
+                const auto* tm = g.get_initializer(mn);
+                const auto* tv = g.get_initializer(vn);
+                if (!tm || !tv) {
+                    return mylib::result<void>::failure(
+                        mylib::error_code::serialization_error,
+                        "CheckpointIO: ONNX BN 统计新名不齐全（op_" + std::to_string(i) +
+                        " 缺 " + std::string(tm ? vn : mn) + "）");
+                }
+                auto r = fill_bn_running(bns[k], tm, tv,
+                                         "op_" + std::to_string(i) + " 的 bn_" + ks);
+                if (!r.ok()) return r;
+            }
+            // 新名分支结束——旧名即使并存也忽略（新名优先，上方注释）
+        } else if (t_mean || t_var) {
+            // ── 旧名回兼容分支（历史导出语义原样）──
+            std::vector<operators::BatchNormOperator*> bns;
+            collect_bn_in_tree(ops[i].get(), bns);
+            if (bns.size() > 1) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::serialization_error,
+                    "CheckpointIO: ONNX 算子树内存在多个 BatchNorm（op_" +
+                    std::to_string(i) + "），旧名 running 统计回填仅支持单 BN 算子树");
+            }
+            if (bns.empty()) {
+                // 非 BN 算子树却带旧名 running initializer：维持旧版忽略语义
             } else if (!t_mean || !t_var) {
                 // 只存在一个：文件损坏语义
                 return mylib::result<void>::failure(
@@ -646,35 +791,12 @@ mylib::result<void> CheckpointIO::load_onnx_into(
                     "CheckpointIO: ONNX BN 推理统计不完整（op_" + std::to_string(i) +
                     " 仅有 " + std::string(t_mean ? mean_name : var_name) + "）");
             } else {
-                std::vector<float> mean_vals;
-                std::vector<float> var_vals;
-                if (!t_mean->to_floats(mean_vals) || !t_var->to_floats(var_vals)) {
-                    return mylib::result<void>::failure(
-                        mylib::error_code::serialization_error,
-                        "CheckpointIO: ONNX BN 推理统计无法读取为 float（op_" +
-                        std::to_string(i) + "）");
-                }
-                // 校验元素数 == channels（gamma 长度，即 BN 特征数）
-                const size_t channels =
-                    params.empty() ? 0 : params[0]->value().values().size();
-                if (mean_vals.size() != channels || var_vals.size() != channels) {
-                    return mylib::result<void>::failure(
-                        mylib::error_code::serialization_error,
-                        "CheckpointIO: ONNX BN 推理统计长度与通道数不一致（op_" +
-                        std::to_string(i) + " 期望 " + std::to_string(channels) +
-                        " mean " + std::to_string(mean_vals.size()) +
-                        " var " + std::to_string(var_vals.size()) + "）");
-                }
-                core::aligned_vector<float> mean_vec(mean_vals.begin(), mean_vals.end());
-                core::aligned_vector<float> var_vec(var_vals.begin(), var_vals.end());
-                auto set_res = bn->set_running(mean_vec, var_vec);
-                if (!set_res.ok()) {
-                    return mylib::result<void>::failure(
-                        mylib::error_code::serialization_error,
-                        "CheckpointIO: ONNX BN 推理统计回填失败（op_" +
-                        std::to_string(i) + "）: " + set_res.message());
-                }
+                auto r = fill_bn_running(bns[0], t_mean, t_var,
+                                         "op_" + std::to_string(i));
+                if (!r.ok()) return r;
             }
+        } else {
+            // 新旧名皆缺：静默跳过（旧 ONNX / 官方模型文件，与 HEAD 逐位同）
         }
     }
     return mylib::result<void>::success();
