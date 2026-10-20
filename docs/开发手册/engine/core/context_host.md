@@ -281,7 +281,7 @@ GLFW/WGL 规则：一个 GL 上下文同一时刻只能绑定一个线程（驱�
 
 验收口径：
 
-- ctest `tests/engine` **3/3 全过**（坐标 12 + spike 5 + 宿主 9）；rhi 冒烟 `test_rhi_register_fallback` / `test_rhi_opengl` 通过。
+- ctest `tests/engine` **3/3 全过**（r2 时点：坐标 12 + spike 5 + 宿主 9）；rhi 冒烟 `test_rhi_register_fallback` / `test_rhi_opengl` 通过。**r3/r4 后扩为 5/5**（+ `test_ui_canvas_bridge` 3 + `test_engine_runtime` 9，见 [../README.md §9](../README.md)），r2 用例全部回归通过。
 - 真空跑口径：环境不可用（无 D3D12 设备 / 无 GL ICD）⇒ 用例提前清理返回记「真空跑」，`main` 末尾打印自描述汇总行，判覆盖必须连汇总一起读。
 - 用例间互不串扰：每条用例自带 activate/deactivate 生命周期，结束态恒为「宿主未激活、物理池排空、逻辑计数归零」。
 - 质量门 PASS-with-fixes 已修：槽原子化（`atomic<shared_ptr>`）、`glfwTerminate` 共存路径防御与告警、失败路径悬空停放方案、`m_joined`/`m_physical_id` 原子化。

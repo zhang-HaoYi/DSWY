@@ -3,13 +3,30 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.34
-**更新日期**: 2026-10-19
+**更新日期**: 2026-10-20
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
 
 ## 当前要点
+
+### 游戏引擎基建 r4「runtime 接线与文档收尾」（2026-10-20，未提交）—— r1–r4 全阶段收口
+- **引擎子系统注册表接线 `engine::core::register_engine_types()`**（新增 `include/engine/core/engine_registry.h` + `src/engine/engine_registry.cpp`，编入 `mylib_engine`）：幂等权威入口（宿主 + 渲染管线 + ECS 预留三分组），把引擎条目登记进全局共享表 `runtime::registry::type_registry_index()`——条目 `engine.context_host`（`contextHostSubsystem` 包装静态门面，生命周期/查询/观测判别面 12/12 方法全量委托、零自有状态）、`engine.ui_canvas_bridge`（`uiCanvasBridge` 本体，`MYLIB_ENGINE_HAS_UI_BRIDGE` 宏门禁、无 SDL2 构建不登记）；`coordinate.h` 无状态留白不注册；`register_engine_ecs_types()` 恒成功占位 = 后续 ECS 扩展点；`engine.` 点分前缀 = 全局表命名空间防撞（`already_exists` 归一为幂等成功、类型指纹缺失如实挂账）。
+- **引擎主循环脚手架 `engine::core::engineLoop`**（新增 `include/engine/core/engine_loop.h` + `src/engine/engine_loop.cpp`）：`start/stop` 幂等（**外部串行口径【重要】**注释；宿主认领归属：start 前判 `contextHost::is_active()`，他方激活不认领、stop 不动他方）；`register_update`/`update`/`run` 每帧回调快照 → 线程池 submit → `task_token` 逐个收齐（单回调异常不中断收割、成功才推进帧号）；`load_async` 异步加载；`load_asset_async` 走 `Runtime::token("engine")` 内存池真实分配 → loader 填充 → 归还（异常当场归还）；**不 shut_down 全局单例线程池**（只清自家状态）、不擅自调 `Runtime::init`（非幂等）。
+- **测试 `tests/engine/test_engine_runtime.cpp` 9 用例 + 真空 0/9**：注册幂等不覆盖（计数 creator 钉死）· 条目创建与 names · 宿主条目激活/回收与他方激活不动 · 渲染条目初始态 · 8 回调并行 ≥2 线程 · load_async 结果取回 · 内存 token 分配→0x5A 写入→读回/超预算拒绝 · 线程池两态生命周期 · 宿主认领正反路径。
+- **构建**：`src/engine/CMakeLists.txt` +2 源、`DEPENDS` +runtime、桥接门禁宏；`tests/engine/CMakeLists.txt` 新目标（创建条件与补链条件对齐，不足则 WARNING 跳过）。
+- **验证**：ctest `tests/engine` **5/5 全过**——`test_coordinate(12) | test_context_spike(5) | test_context_host(9) | test_ui_canvas_bridge(3) | test_engine_runtime(9)`（含 r1–r3 回归）；质量门 PASS-with-fixes（1×P1 + 5×P2）→ 修复轮 6 项全闭环。
+- **挂账（如实）**：① runtime TypeRegistry 无类型指纹、同名冲突靠 `engine.` 前缀规避（runtime 改动另轮）；② engineLoop start/stop 外部串行口径；③ transform_node 反向 yaw 已知偏差（r1 记录）；④ 后续 ECS 走 `register_engine_ecs_types()` 扩展点。
+- **开发手册**：新增 `docs/开发手册/engine/core/engine_registry.md`、`core/engine_loop.md`，`engine/README.md` 已按 r1–r4 更新。
+
+### run_yolov8 推理延迟优化：letterbox 移入 worker + 运动补偿（2026-10-20）
+- **R4 `submit_frame` 裸帧提交**（`async_inference_engine.{h,cpp}`）：主线程只交 BGR 像素指针（拷贝入队即返），worker 内 letterbox → Tensor → predict；画布边长从 `postprocess_config()` 推导（要求方图 >0，读画布持 `config_mutex_` 独立锁域防热更新竞争）；`submit(Tensor)` 旧语义零变化。配套 `data::compute_letterbox_meta` 纯算术助手——与 `letterbox_bgr_to_nchw` **单一事实源**（位级一致契约），demo 主循环用它推导画框映射。
+- **R3 运动补偿 `motion_compensator`**（命名空间级可单测组件）：取结果侧（try/wait 共用 `take_result_locked_`，在 `result_mutex_` 下）按「框速度 × 实测延迟（submit→take）」线性外推——同 class IoU 贪心匹配（0.3）+ 速度 EMA（α=0.5，中心 2 分量平移）+ 轨迹 TTL=2 + 延迟钳 0.25s + 单轴位移钳 0.5×边长 + 逐边钳 [0,1]；失败不碰轨迹、成功空结果清轨迹、开关关=位级不变；仅处理 detections[0]（batch=1 语义）；`Options::motion_compensation` **默认开** + `Stats::motion_compensated` 计数。
+- **demo 终端菜单开关**：配置菜单编号 8「运动补偿」二级子菜单（照混合精度样式），`RunAppConfig` 默认 true；主循环改 `submit_frame` + `compute_letterbox_meta`，主线程热路径去掉 letterbox 像素变换。
+- **P0 真机取证与修复**：首版用户实测「一出框即崩」——根因 = process() TTL 老化循环在 push 新轨迹后按变更后 `tracks_.size()` 索引 push 前分配的 `track_matched`（`vector<bool>` 越界 UB）；修为「先 age → erase 超 TTL → 再 push」（新建 age 恒 0），崩溃现场入回归用例。
+- **验证**：`test_async_inference` 新增 **14/14 绿**（meta 单源位级 / 裸帧 vs Tensor 位级一致 / 补偿关=直接 predict 位级一致 / 开=合成序列全分支 + P0 回归）+ `test_inference` 17/17 回归绿 + run_yolov8 Release 构建通过；质量门 PASS-with-fixes（2×P1：latency 钳测试区分力、submit_frame 画布读数据竞争）→ 修复轮 → 独立复审 PASS。
+- **外推参数可调**：`motion_compensator::config` 具名常量（IoU/α/TTL/延迟钳/位移钳），真机手感过冲或抖动时调参即可。
 
 ### 游戏引擎基建 r3「ui 画布承接通路」（2026-10-19，未提交）
 - **承接桥 `engine::core::uiCanvasBridge`**：新增 `include/engine/core/ui_canvas_bridge.h` + `src/engine/ui_canvas_bridge.cpp`（编入静态库 `mylib_engine`，SDL2 门禁）——引擎绘制经 ui 库**自绘画布**（canvas 控件，模式 A `set_paint`）承接、由 ui 提交直出；**PIMPL 轻头**（SDL/GL/UI 重头仅实现 TU 引入）⇒ 测试 TU 不含 SDL/GL/UI 头、普通 `int main` 不链 SDL2main。
@@ -19,7 +36,7 @@
 - **验证**：ctest `tests/engine` **4/4**（坐标 12 + spike 5 + 宿主 9 + 桥 3）。① 宿主激活期建桥 `is_hosted()==false`（ui 适配器直造上下文、不经 `context_factory` 钩子，「同一物理 device」红利不适用——**事实断言非缺陷**）+ 共存计数 0 + 关窗物理池归零；② GL 91 帧无错 + `glReadPixels` 像素断言（顶点/质心非背景 (16,16,16)、三顶点异色=渐变、首末同点色差>40=变色；实测 A'=(187,33,34) 红/B'=(34,187,34) 绿/C'=(34,33,187) 蓝、首末色差 290.6）+ 首/末帧 BMP；③ DX12 链路冒烟（呈现时长对齐 GL）。
 - **质量门两轮修复**：根因 = VAO 顶点属性配置先于 VBO 绑定，`glVertexAttribPointer` 把残留 `GL_ARRAY_BUFFER` 固化进 VAO ⇒ 三角形**静默不上屏**（GL 无报错）；修为「先建 vbuf→绑定→配置→解绑」。另修：create 失败按 message 分环境/代码类（代码类判 FAIL 不掩盖）、DX12 submit 全败留痕跳过、shutdown 前后 `make_current`/`done_current`、SDL2_image/ttf 链接口径对齐 tests/ui、`glReadPixels` 降为仅首末帧、`canvasBridgeStats` camelCase。
 - **DX12 定性更正（用户复核裁定）**：此前把 DX12「渲染内容不可见」判为【预存失败/历史遗留】——**经用户复核确认系早期测试写法有误，DX12 管线实际正常（目测管线正常）**；按裁定**不改代码**（测试预存失败留痕口径保持现状），文档定性一律以本条为准（见 `docs/开发手册/engine/core/ui_canvas_bridge.md` §6）。
-- **后续**：r1 坐标层✓、r2 上下文宿主层✓、r3 ui 画布承接✓，**仅剩 r4（runtime 接线与文档收尾）**。
+- **后续**：r1 坐标层✓、r2 上下文宿主层✓、r3 ui 画布承接✓、r4 runtime 接线✓——**r1–r4 全部完成**（r4 见上方「游戏引擎基建 r4」小节）。
 
 ### BN running 统计全链修复：导出推理「全 100% 废框」病根闭环（2026-10-18，未提交）
 - **病根三重盲区**：① GPU(GL/DX12) 训练分支从不更新 BN running（EMA 仅 CPU 前向有，生产缺省 DX12 ⇒ running 恒 0/1 初值）；② 融合拓扑（conv_bn_silu/C2f/SPPF）下 ONNX 保存/加载不携带统计；③ 训练侧验证从不 `set_training(false)`（全吃 batch=1 统计）——只有 run_yolov8 真 eval 暴露：BN 用 0/1 → 激活失归一化 → logit 饱和 → **全部 1.00 置信度废框**。官方 yolov8n 无此病（统计有效/已折叠）。
@@ -56,7 +73,7 @@
 - **数学库（手写，无全局 GLM 宏）**：`clip_space{opengl,directx12}` 手写 perspective/ortho（GL 深度 -1→1 / DX12 0→1）、`look_at`、`euler_yxz_to_matrix`、`unproject` / `unproject_screen` / `screen_to_ray` 系列。
 - **测试**：新增 `tests/engine/`（`test_coordinate.cpp` 12 用例全过 + CMakeLists，glm 缺失时 WARNING 跳过），`tests/CMakeLists.txt` +1 行挂载。
 - **已知偏差**：`rhi/scene/transform_node.h` 的 `set_rotation_euler` 用反向 yaw（游戏惯例），与右手定则相反——r1 未改 rhi，留待后续适配层处理。
-- **后续**：r2（引擎 rhi 上下文宿主层）已于 2026-10-18 完成（见上「游戏引擎基建 r2」）；r3（ui 画布承接通路）已于 2026-10-19 完成（见上「游戏引擎基建 r3」）；仅剩 r4（runtime 接线与文档收尾）。
+- **后续**：r2（引擎 rhi 上下文宿主层）已于 2026-10-18 完成（见上「游戏引擎基建 r2」）；r3（ui 画布承接通路）已于 2026-10-19 完成（见上「游戏引擎基建 r3」）；r4（runtime 接线与文档收尾）已于 2026-10-20 完成（见上「游戏引擎基建 r4」）——r1–r4 全部完成。
 
 ### GPU 负载与显存优化任务序列 T1–T6 闭环 + ONNX 保存格式审查（2026-10-16）
 - **T1 基线**：`test_vram_pool_baseline`（`TrainConfig::on_epoch_end` 钩子 + `buffer_pool()` 访问器）双后端 31 点采样；档案 `docs/compose/plans/2026-10-15-gpu-load-vram-baseline.md`
@@ -440,7 +457,7 @@ cmake --preset x64-debug-manifest
 | `mylib_rhi` | 渲染硬件接口 | STATIC |
 | `mylib_rhi_dx12` | DX12 后端 | STATIC |
 | `mylib_rhi_opengl` | OpenGL 后端 | STATIC |
-| `mylib_engine` | 游戏引擎基建（r3 ui 画布承接 + r2 上下文宿主层；r1 坐标层仍 header-only；r3 源需 SDL2 门禁） | STATIC |
+| `mylib_engine` | 游戏引擎基建（r4 注册表接线 engine_registry + 主循环 engine_loop + r3 ui 画布承接 + r2 上下文宿主层；r1 坐标层仍 header-only；r3 源需 SDL2 门禁；r4 起 DEPENDS +runtime） | STATIC |
 | `mylib_UI` | 窗口 UI 核心 | STATIC |
 | `mylib_ui_sdl2` | SDL2 UI 适配 | STATIC |
 | `mylib_ui_rhi` | RHI UI 适配 | STATIC |
@@ -494,7 +511,7 @@ cmake --preset x64-debug-manifest
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
 | [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考、SSE 解析器（4 格式自动识别）、LRU+TTL+磁盘持久化缓存、多后端并发池 | STATIC | [docs](docs/ai/client/) |
-| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，配置驱动）：**布局抽象**（`LayoutKind` image/sequence，注册时声明布局，DAG 构建时校验兼容性）；13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）+ **融合算子 `conv_bn_silu`**（推理态 conv→bn→silu 单 pass 融合，GPU 已生效）；**DAG 自动推导**（`fuse_conv_bn_silu` pass）+ **路由一致性**（`DAGBuildResult.connections` 保存融合后生效连接）；**注册根治**（`ensure_built_in_registered()` 幂等入口，消除 45+ 处 force_register 冗余）；**CMake 拆分**（`mylib_ai_neural_network` 独立目标）；YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器、DAGTrainer（按 connections 拓扑执行前向/反向，检测损失走整批 [B,C,H,W] 一次前向 + 逐样本损失/梯度切片 + 整批一次反向；val/test 评估走 Dataset 基类统一 `indices_by_split` 接口）、TaskAlignedAssigner 目标分配、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset、InferenceEngine DAG 模式+DFL decode+NMS、**AsyncInferenceEngine 异步流水线**（单 worker 串行 predict + 有界输入队列深度 2 DropOldest + 结果单槽最新覆盖 + AsyncResult frame_id，demo 最新框表模式消费）、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler；**GPU 权重驻留**（Parameter 版本号置脏、conv2d/dense 权重 GPU 驻留零重传、BN 训练态统计驻留 GPU、SPPF 整链 GPU 驻留前向）；**全算子 GPU 常驻反向**（2026-10-18：R1–R8 补齐 Activation/Dense/ChannelSlice/Concat/ElementwiseAdd/LayoutAdaptor/DetectHead/Attention 的 backward_gpu_tensor 或 backward_gpu_multi_tensor；trainer bwd_gpu_multi 多输出接线 + X1 权威写回；fp16 packed 变体全链 + fp16/32 混合态审计）；**GPU 大图切分保护**（RHI `device_info` 设备限制 + `max_tile_elements()` 16M 兜底）；**显存监控 + GL 错误链路**（`query_vram()`、大缓冲分配落盘、dispatch 错误经 `take_last_error()` 传播） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
+| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络框架（模块化，配置驱动）：**布局抽象**（`LayoutKind` image/sequence，注册时声明布局，DAG 构建时校验兼容性）；13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）+ **融合算子 `conv_bn_silu`**（推理态 conv→bn→silu 单 pass 融合，GPU 已生效）；**DAG 自动推导**（`fuse_conv_bn_silu` pass）+ **路由一致性**（`DAGBuildResult.connections` 保存融合后生效连接）；**注册根治**（`ensure_built_in_registered()` 幂等入口，消除 45+ 处 force_register 冗余）；**CMake 拆分**（`mylib_ai_neural_network` 独立目标）；YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器、DAGTrainer（按 connections 拓扑执行前向/反向，检测损失走整批 [B,C,H,W] 一次前向 + 逐样本损失/梯度切片 + 整批一次反向；val/test 评估走 Dataset 基类统一 `indices_by_split` 接口）、TaskAlignedAssigner 目标分配、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset、InferenceEngine DAG 模式+DFL decode+NMS、**AsyncInferenceEngine 异步流水线**（单 worker 串行 predict + 有界输入队列深度 2 DropOldest + 结果单槽最新覆盖 + AsyncResult frame_id，demo 最新框表模式消费；2026-10-20：**submit_frame 裸帧提交** worker 内 letterbox + **motion_compensator 运动补偿**取结果侧速度×延迟外推框，默认开）、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler；**GPU 权重驻留**（Parameter 版本号置脏、conv2d/dense 权重 GPU 驻留零重传、BN 训练态统计驻留 GPU、SPPF 整链 GPU 驻留前向）；**全算子 GPU 常驻反向**（2026-10-18：R1–R8 补齐 Activation/Dense/ChannelSlice/Concat/ElementwiseAdd/LayoutAdaptor/DetectHead/Attention 的 backward_gpu_tensor 或 backward_gpu_multi_tensor；trainer bwd_gpu_multi 多输出接线 + X1 权威写回；fp16 packed 变体全链 + fp16/32 混合态审计）；**GPU 大图切分保护**（RHI `device_info` 设备限制 + `max_tile_elements()` 16M 兜底）；**显存监控 + GL 错误链路**（`query_vram()`、大缓冲分配落盘、dispatch 错误经 `take_last_error()` 传播） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
 | [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
 
@@ -514,7 +531,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [engine](include/engine/) | 游戏引擎基建（大前期，r1+r2+r3 已落地）：世界坐标层 `engine::core`（`core/coordinate.h`——全引擎权威约定：右手系、+Y 上、+Z 朝屏幕外（相机默认 -Z）、单位米、右手定则、欧拉角 YXZ 内禀顺序；手写 `clip_space{opengl,directx12}` perspective/ortho（GL 深度 -1→1 / DX12 0→1，无全局 GLM 宏）、`look_at`、`euler_yxz_to_matrix`、`unproject`/`unproject_screen`/`screen_to_ray`）；**r2 上下文宿主层 `engine::core::contextHost`**（`core/context_host.h` + `src/engine/context_host.cpp`，静态库 `mylib_engine`——物理上下文池 GL share group / DX12 单 device LUID 归并、逻辑上下文引用计数与乱序析构防御、GL 线程独占违规计数、coexist 共存告警；经 `rhi/context.h` `context_provider` 槽透明接入外部零改动，回滚开关 `MYLIB_RHI_CONTEXT_HOST=0`）；**r3 ui 画布承接 `engine::core::uiCanvasBridge`**（`core/ui_canvas_bridge.h` PIMPL 轻头 + `src/engine/ui_canvas_bridge.cpp`，SDL2 门禁条件编译——引擎绘制经 ui 自绘画布 canvas（模式 A `set_paint`）承接直出，交付=变色渐变三角形 91 帧×60ms 驻留；承接关键：模式 A 不塞 ui 批 ⇒ `end_frame` 早退不覆盖）；后续仅剩 r4=runtime 接线与文档收尾（待实施）；测试 `tests/engine/test_coordinate.cpp` 12 + `test_context_spike.cpp` 5 + `test_context_host.cpp` 9 + `test_ui_canvas_bridge.cpp` 3 用例（ctest 4/4，exe 输出 `build/tests/{Release,Debug}/engine/`，截图产物 `build/tests/engine/ui_canvas_bridge_shots/` 不入库） | STATIC（`mylib_engine`；coordinate.h 仍 header-only） | [docs](docs/开发手册/engine/) |
+| [engine](include/engine/) | 游戏引擎基建（大前期，r1+r2+r3+r4 已落地）：世界坐标层 `engine::core`（`core/coordinate.h`——全引擎权威约定：右手系、+Y 上、+Z 朝屏幕外（相机默认 -Z）、单位米、右手定则、欧拉角 YXZ 内禀顺序；手写 `clip_space{opengl,directx12}` perspective/ortho（GL 深度 -1→1 / DX12 0→1，无全局 GLM 宏）、`look_at`、`euler_yxz_to_matrix`、`unproject`/`unproject_screen`/`screen_to_ray`）；**r2 上下文宿主层 `engine::core::contextHost`**（`core/context_host.h` + `src/engine/context_host.cpp`，静态库 `mylib_engine`——物理上下文池 GL share group / DX12 单 device LUID 归并、逻辑上下文引用计数与乱序析构防御、GL 线程独占违规计数、coexist 共存告警；经 `rhi/context.h` `context_provider` 槽透明接入外部零改动，回滚开关 `MYLIB_RHI_CONTEXT_HOST=0`）；**r3 ui 画布承接 `engine::core::uiCanvasBridge`**（`core/ui_canvas_bridge.h` PIMPL 轻头 + `src/engine/ui_canvas_bridge.cpp`，SDL2 门禁条件编译——引擎绘制经 ui 自绘画布 canvas（模式 A `set_paint`）承接直出，交付=变色渐变三角形 91 帧×60ms 驻留；承接关键：模式 A 不塞 ui 批 ⇒ `end_frame` 早退不覆盖）；**r4 runtime 接线**（`core/engine_registry.h` + `src/engine/engine_registry.cpp`——`register_engine_types()` 幂等权威入口，条目 `engine.context_host`（`contextHostSubsystem` 12/12 方法全量委托）+ `engine.ui_canvas_bridge`（`MYLIB_ENGINE_HAS_UI_BRIDGE` 门禁）+ `register_engine_ecs_types()` ECS 预留占位，`engine.` 前缀防撞、already_exists 归一幂等；`core/engine_loop.h` + `src/engine/engine_loop.cpp`——`engineLoop` 主循环：start/stop 幂等（外部串行口径 + 宿主认领归属）、每帧回调线程池并行、`load_async`/`load_asset_async` 引擎内存令牌记账、不关全局线程池不擅调 `Runtime::init`；DEPENDS +runtime）；r1–r4 全部完成；测试 `tests/engine/test_coordinate.cpp` 12 + `test_context_spike.cpp` 5 + `test_context_host.cpp` 9 + `test_ui_canvas_bridge.cpp` 3 + `test_engine_runtime.cpp` 9 用例（ctest 5/5，exe 输出 `build/tests/{Release,Debug}/engine/`，截图产物 `build/tests/engine/ui_canvas_bridge_shots/` 不入库） | STATIC（`mylib_engine`；coordinate.h 仍 header-only） | [docs](docs/开发手册/engine/) |
 
 ### 用户界面模块
 
@@ -616,6 +633,7 @@ My_lib/
 │   ├── 开发手册/
 │   │   ├── ai/                     # AI 模块手册（client / network）
 │   │   ├── debug/
+│   │   ├── engine/                 # 游戏引擎基建手册（r1 坐标 / r2 上下文宿主 / r3 ui 画布承接 / r4 注册表与主循环）
 │   │   ├── message/
 │   │   ├── network/
 │   │   ├── parser/
@@ -652,7 +670,7 @@ My_lib/
 │   ├── config/                     # JSON 配置管理
 │   ├── CV/                         # 计算机视觉模块（algo/capture/camera/concepts/gpu/hash/interpolation/io/scaling）
 │   ├── debug/                      # 调试工具集与测试框架（debug::test 单元测试框架）
-│   ├── engine/                     # 游戏引擎基建（core/coordinate 世界坐标层 header-only + core/context_host 上下文宿主层 + core/ui_canvas_bridge ui 画布承接桥 PIMPL）
+│   ├── engine/                     # 游戏引擎基建（core/coordinate 世界坐标层 header-only + core/context_host 上下文宿主层 + core/ui_canvas_bridge ui 画布承接桥 PIMPL + core/engine_registry 注册表接线 + core/engine_loop 主循环脚手架）
 │   ├── file/                       # 跨平台文件/路径操作
 │   ├── id/                         # 唯一标识符生成
 │   ├── message/                    # 日志/通知/进度条/Node 子系统（api/core/fmt/node）
@@ -676,7 +694,7 @@ My_lib/
 ├── src/                            # 源文件实现（与 include 模块对应，另含 ai_network/ai_network_gpu/ui_core/ui_rhi/ui_sdl2/rhi_dx12/rhi_opengl）
 ├── tests/                          # 单元/集成测试（debug::test 框架，按模块分目录）
 │   ├── ai/                         # AI 网络/GPU/卷积/YOLOv8/训练/DAG 测试
-│   ├── engine/                     # 游戏引擎测试（coordinate 世界坐标层 + context_host/spike 上下文宿主层 + ui_canvas_bridge 画布承接，exe 输出 build/tests/<配置>/engine）
+│   ├── engine/                     # 游戏引擎测试（coordinate 世界坐标层 + context_host/spike 上下文宿主层 + ui_canvas_bridge 画布承接 + engine_runtime 注册表与主循环 r4，exe 输出 build/tests/<配置>/engine）
 │   ├── message/                    # 消息系统测试
 │   ├── runtime/                    # 运行时/线程池/内存池测试
 │   ├── network/                    # 网络库测试

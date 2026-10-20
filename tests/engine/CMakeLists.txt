@@ -2,6 +2,7 @@
 # 游戏引擎基建测试（engine/core）
 #   r1：坐标层 test_coordinate（header-only + glm）
 #   r2：上下文宿主层 test_context_host（宿主功能）+ test_context_spike（实测探针）
+#   r4：runtime 接线 test_engine_runtime（注册表条目 + 引擎主循环）
 # 可执行程序统一输出至 build/tests/<构建类型>/engine
 # ==============================================================================
 
@@ -124,3 +125,81 @@ else()
         "SDL2/ui 后端目标或 OpenGL/GLEW 未齐备，"
         "engine r3 ui 画布承接测试（test_ui_canvas_bridge）被跳过。")
 endif()
+
+# ------------------------------------------------------------------------------
+# r4 runtime 接线：引擎子系统注册表条目（TypeRegistry）+ 引擎主循环脚手架
+# （线程池更新任务 / 异步资源加载 / 内存令牌记账）。纯 CPU 路径（注册表、
+# 线程池、MemoryToken），宿主激活仅装 rhi 提供器钩子，不触 GPU/GL 窗口；
+# 渲染管线条目创建 uiCanvasBridge 默认实例（PIMPL，未 create 不开窗口）。
+# 补链口径：触达 contextHost::activate/计数（backend_registry 符号面）按
+# test_context_host 先例补链已构建后端；触达 ui_canvas_bridge.o（引擎注册表
+# 条目）按 test_ui_canvas_bridge 先例携带 ui/SDL/GL 链接面。
+# 本 TU 不含 gl_context.h ⇒ 不定义 USE_GLFW（同 bridge 口径，无分裂面）。
+#
+# 【P2-2 修复】目标创建条件与测试自身补链条件对齐（择「条件不足不建目标」）：
+# mylib_engine 侧桥接门禁（MYLIB_ENGINE_HAS_UI_BRIDGE）=仅 SDL2::SDL2，一旦
+# 桥接源编入，engine_registry.o 即引用 uiCanvasBridge 符号 ⇒ 本测试必须携带
+# 完整 ui/SDL/GL 链接面；SDL2 有而 ui 后端/OpenGL/GLEW 不齐的构型下无法补链，
+# 若仍创建目标必然链接失败——故参照 r3 bridge 的 else WARNING 模式，条件
+# 不足时整体跳过本目标（含 add_test），使「建目标」与「补链」两条件自洽。
+# ------------------------------------------------------------------------------
+set(_ENGINE_RT_CAN_BUILD TRUE)
+if(TARGET SDL2::SDL2)
+    # 补链条件（与下方 target_link_libraries 的 if 逐字同源）：四项齐备才算完整
+    set(_ENGINE_RT_FULL_UI FALSE)
+    if(TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND TARGET mylib_ui_core AND
+       OpenGL_FOUND AND GLEW_FOUND)
+        set(_ENGINE_RT_FULL_UI TRUE)
+    endif()
+    if(NOT _ENGINE_RT_FULL_UI)
+        set(_ENGINE_RT_CAN_BUILD FALSE)
+    endif()
+    unset(_ENGINE_RT_FULL_UI)
+endif()
+
+if(_ENGINE_RT_CAN_BUILD)
+    set(_ENGINE_RT_DEPS engine rhi runtime debug_test message)
+    if(TARGET mylib_rhi_opengl)
+        list(APPEND _ENGINE_RT_DEPS rhi_opengl)
+    endif()
+    if(WIN32 AND TARGET mylib_rhi_dx12)
+        list(APPEND _ENGINE_RT_DEPS rhi_dx12)
+    endif()
+    if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
+       TARGET mylib_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
+        list(APPEND _ENGINE_RT_DEPS ui_core)
+    endif()
+    mylib_add_executable(
+        NAME test_engine_runtime
+        SOURCES test_engine_runtime.cpp
+        DEPENDS ${_ENGINE_RT_DEPS}
+    )
+    unset(_ENGINE_RT_DEPS)
+    # 渲染管线条目（MYLIB_ENGINE_HAS_UI_BRIDGE，随 mylib_engine PUBLIC 传播）触达
+    # ui_canvas_bridge.o ⇒ 与 test_ui_canvas_bridge 同款携带 ui/SDL/GL 链接面
+    # （WHOLE_ARCHIVE 保 ui 静态注册器 + SDL2 图像/字体兼容式目标名）。
+    if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
+       TARGET mylib_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
+        target_link_libraries(test_engine_runtime PRIVATE
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+            SDL2::SDL2
+            OpenGL::GL
+            GLEW::GLEW
+            $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,$<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image-static>,SDL2_image::SDL2_image-static,>>
+            $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,$<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf-static>,SDL2_ttf::SDL2_ttf-static,>>
+        )
+        if(WIN32)
+            target_link_libraries(test_engine_runtime PRIVATE d3d12 dxgi dxguid)
+        endif()
+    endif()
+    # WORKING_DIRECTORY 按 bridge 先例（相对 cwd=build，自描述汇总行口径一致）
+    add_test(NAME test_engine_runtime COMMAND test_engine_runtime
+             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+else()
+    message(WARNING
+        "SDL2 已找到但 ui 后端目标或 OpenGL/GLEW 未齐备："
+        "engine r4 runtime 接线测试（test_engine_runtime）被跳过"
+        "（桥接条目符号无法补链，目标创建条件 = 补链条件）。")
+endif()
+unset(_ENGINE_RT_CAN_BUILD)

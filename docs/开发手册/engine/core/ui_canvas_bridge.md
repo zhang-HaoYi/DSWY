@@ -333,7 +333,7 @@ r3 质量门两轮的根因级缺陷：
 
 ### 7.4 验收口径
 
-- ctest `tests/engine` **4/4 全过**：`test_coordinate` 12 + `test_context_spike` 5 + `test_context_host` 9 + `test_ui_canvas_bridge` 3。
+- ctest `tests/engine` **4/4 全过**（r3 时点）：`test_coordinate` 12 + `test_context_spike` 5 + `test_context_host` 9 + `test_ui_canvas_bridge` 3。**r4 后（2026-10-20）扩为 5/5**：+ `test_engine_runtime` 9（见 [../README.md §9](../README.md)）。
 - 真空跑口径（同 `test_context_spike.cpp`）：环境不可用（无 GL ICD / 无 GPU / 宿主被 `MYLIB_RHI_CONTEXT_HOST=0` 回滚 / 未构建对应后端）⇒ 提前返回记「真空跑」，`main` 末尾打印自描述汇总行 `真空跑 N/3`——**N>0 ⇒ 对应 PASSED 不计覆盖**。
 - 用例①须在 `contextHost::activate()` 成功后运行（失败典型 = 环境变量回滚）。
 

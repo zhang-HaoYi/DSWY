@@ -3,7 +3,70 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-19
+**更新日期**: 2026-10-20
+
+## [Unreleased] - 2026-10-20（游戏引擎 r4 runtime 接线与文档收尾）
+
+> 本段汇总游戏引擎基建 **r4「runtime 接线」**（未提交，r3 ui 画布承接之后第四轮，用户批准范围：①引擎子系统统一走 TypeRegistry 注册；②线程池/内存池接入引擎主循环；③文档收尾）：`engine::core::register_engine_types()` 幂等权威入口把引擎子系统登记进全局共享表 `runtime::registry::type_registry_index()`，`engine::core::engineLoop` 引擎主循环脚手架把每帧更新与资源加载统一走 runtime 线程池 + 「engine」内存令牌记账。质量门 PASS-with-fixes（1×P1 宿主认领归属 + 5×P2）→ 修复轮 6 项全闭环；ctest `tests/engine` **5/5 全过**（含 r1–r3 回归）。**游戏引擎基建 r1–r4 全阶段收口**：r1 坐标层（2026-10-17）→ r2 上下文宿主层（2026-10-18）→ r3 ui 画布承接（2026-10-19）→ r4 runtime 接线与文档收尾（2026-10-20），四轮全部完成、文档同步收尾。
+
+### ✨ Added
+
+- **feat(engine/core) · 引擎子系统注册表接线 `engine_registry`**（`include/engine/core/engine_registry.h` + `src/engine/engine_registry.cpp`，编入 `mylib_engine`）：
+  - `register_engine_types()` 一站式幂等权威入口（宿主 + 渲染管线 + ECS 预留三分组，任一组失败即停、分组内已幂等重跑安全），把引擎条目登记进全局共享表 `runtime::registry::type_registry_index()`
+  - 条目 `engine.context_host`：`contextHostSubsystem` 包装静态门面 `contextHost`（r2 本体不可构造 ⇒ 登记可构造视图，生命周期 + 查询 + 观测/判别面 **12/12 方法全量委托**、签名逐字对齐 `context_host.h`、零自有状态、析构无副作用）
+  - 条目 `engine.ui_canvas_bridge`：`uiCanvasBridge` 本体（可默认构造 ⇒ `create_typed` 创建即得「未 create」初始态）；`MYLIB_ENGINE_HAS_UI_BRIDGE` 宏门禁（`src/engine/CMakeLists.txt` 在 `SDL2::SDL2` 在场时 PUBLIC 定义），无 SDL2 构建不编入桥接源 ⇒ 条目不登记
+  - `coordinate.h`（r1）无状态留白不注册（纯头常量/函数无可判定实例语义，注释载明理由）；`register_engine_ecs_types()` 恒成功占位 = 后续 ECS 扩展点（`engine.ecs_*`，不造假条目）；`engine.` 点分前缀 = 全局表命名空间防撞
+  - 幂等口径：`register_once` 辅助把 `already_exists` 归一为幂等成功（不覆盖既有条目）；类型指纹缺失如实挂账（runtime TypeRegistry 只存 creator_fn、无类型指纹，「同名不同类型」本层不可识别，由 `engine.` 前缀规避）；`has_engine_type` 薄封装 `type_registry_index().has()`
+- **feat(engine/core) · 引擎主循环脚手架 `engine_loop`**（`include/engine/core/engine_loop.h` + `src/engine/engine_loop.cpp`，编入 `mylib_engine`）：
+  - `start/stop` 幂等（【重要】外部串行口径注释：二者自身无并发保护，并发责任在调用方，同 `contextHost activate` 口径）；start：线程池未初始化才 `init`（进程他方先拉起则复用、绝不重复 init）、引擎令牌已存在则复用不覆盖预算、可选 `activate_host` 激活 r2 宿主；**宿主认领归属（P1）**：激活前先判 `contextHost::is_active()`，他方已激活则不认领、`stop` 不动他方宿主，认领在案才对称回收
+  - `register_update` / `clear_updates` / `update_count`（`update_mutex_` 保护注册表）；`update()` = 快照 → 全部回调并行 `submit` 进线程池 → 帧末逐 `task_token` 收齐（单回调异常不中断收割、首个异常计本帧失败、**成功才推进 `frame_index`**）；`run(n)` 连跑；`frame_index()` 单调递增、stop 不复位
+  - `load_async(fn)` 模板：任意加载器进线程池返回 `task_token`（未 start/池不可用返回 `not_initialized`，不抛）
+  - `load_asset_async(size, loader)`：调用线程先经 `Runtime::token("engine")` 内存池**真实分配**（预算不足即时失败）→ 工作线程 loader 填充 → `{data,size}` 经 token 交还、调用方 `engine_deallocate` 归还（异常当场归还，不留悬空活跃分配）
+  - 生命周期边界如实：**不 shut_down 全局单例线程池**（只清自家状态，池为进程级共享）；**不擅自调 `Runtime::init`**（非幂等会清整个令牌表，注释载明）；引擎令牌只经 `Runtime::create_token` 单独创建
+- **test(engine) · `test_engine_runtime` 9 用例**（`tests/engine/test_engine_runtime.cpp` + `tests/engine/CMakeLists.txt` 新目标）：注册幂等不覆盖（**计数 creator 钉死** already_exists 路径，names 判等区分不了覆盖/保留）、条目创建与 names、宿主条目激活/回收与观测面委托断言、渲染条目初始态（无 SDL2 构建编译期跳过）、8 回调并行 ≥2 线程、load_async 结果取回、内存 token 分配→0x5A 写入→读回/超预算拒绝、线程池两态生命周期（已 init 不重复 init / shut_down 后按新配置拉起 / stop 不关池）、宿主认领正反路径
+- **build · `src/engine/CMakeLists.txt`**：+2 源（`engine_registry.cpp` `engine_loop.cpp`）、`DEPENDS` +`runtime`、桥接门禁宏 `MYLIB_ENGINE_HAS_UI_BRIDGE`（PUBLIC 仅传播宏本身，SDL 链接面仍归测试目标携带）；**`tests/engine/CMakeLists.txt`**：新目标 `test_engine_runtime`，创建条件与补链条件对齐（SDL2+ui 后端+OpenGL/GLEW 不齐则 WARNING 跳过，目标创建 = 补链条件自洽）、触达注册表条目按 `test_ui_canvas_bridge` 先例携带 ui/SDL/GL 链接面
+- **docs · 开发手册收尾（r1–r4 文档同步）**：新增 `docs/开发手册/engine/core/engine_registry.md` 与 `core/engine_loop.md`（定位/引入依赖/概念模型/API/行为详解/测试清单/常见问题），更新 `engine/README.md`（导航、适用范围 r1–r4、速查、依赖树、约定、建议）
+
+### 📊 验证
+
+- 质量门 **PASS-with-fixes**（1×P1 宿主认领归属 + 5×P2）→ 修复轮 6 项全闭环
+- ctest `tests/engine` **5/5 全过**：`test_coordinate(12) | test_context_spike(5) | test_context_host(9) | test_ui_canvas_bridge(3) | test_engine_runtime(9)`（含 r1–r3 全量回归）
+- `test_engine_runtime` 真空 0/9（宿主被 `MYLIB_RHI_CONTEXT_HOST` 强制回滚/无 SDL2 时用例记「真空跑」，main 末尾自描述汇总行；纯 CPU 路径真跑不真空）
+
+### 📌 挂账 / 注意
+
+- **r4 = runtime 接线与文档收尾完成 ⇒ 游戏引擎基建 r1–r4 全阶段收口**（r1 2026-10-17 坐标层 → r2 2026-10-18 上下文宿主层 → r3 2026-10-19 ui 画布承接 → r4 2026-10-20 本条）
+- ① runtime `TypeRegistry` 无类型指纹、同名类型冲突靠 `engine.` 前缀规避（runtime 改动另轮）；② `engineLoop` start/stop 外部串行口径；③ `transform_node` 反向 yaw 已知偏差（r1 记录，留待适配层）；④ 后续 ECS 走 `register_engine_ecs_types()` 扩展点（恒成功占位，不造假条目）
+- **未提交**——r4 全部改动在工作树，待用户审阅后提交；工作树并行混有用户在途改动（docs/开发手册/parser、ai、include/AI、tests/ai 等）——提交按文件归属切分
+
+## [Unreleased] - 2026-10-20（run_yolov8 推理延迟优化：letterbox 移入 worker + 运动补偿）
+
+> 针对 run_yolov8 实时推理「画面流畅但框延迟偏大」（用户实测延迟在推理环节）的两项优化，全部压进 `AsyncInferenceEngine`：**R4** 把 letterbox 像素变换从主线程移入 worker（主线程只提交裸帧），**R3** 在取结果侧按检测框速度 × 实测延迟做线性外推（运动补偿），抵消感知滞后。运动补偿带开关，demo 终端配置菜单二级项配置、默认开。流程：实现轮 → 用户真机实测 P0 崩溃（一出框即崩）→ 同轮定根修复 → 质量门 PASS-with-fixes（2×P1+3×P2）→ 修复轮 → 独立复审 PASS。
+
+### ✨ Added
+
+- **feat(nn/inference) · `submit_frame` 裸帧提交**（`async_inference_engine.{h,cpp}`）：主线程交 BGR 像素指针即返（拷贝入队），worker 内 `letterbox_bgr_to_nchw` → Tensor → predict；letterbox 画布边长从接管引擎 `postprocess_config()` 推导（要求 input_h==input_w>0，不满足拒入队 + 一次性 `_war`，读画布持 `config_mutex_` 独立锁域防与热更新竞争）；letterbox/predict 失败均转 ok=false 结果；`submit(Tensor)` 旧语义/计数零变化，两形态可混用
+- **feat(nn/data) · `compute_letterbox_meta` 纯算术助手**（`letterbox.h/.cpp`）：画布映射 meta 单一事实源，`letterbox_bgr_to_nchw` 内部改调此函数回填 meta（数值位级不变，采样/填充循环零改动）；demo 主循环用它推导画框映射
+- **feat(nn/inference) · 运动补偿 `motion_compensator`**（命名空间级可单测组件）：取结果侧（try/wait 共用 `take_result_locked_`，在 `result_mutex_` 下）按速度×延迟外推框——同 class IoU 贪心匹配（阈值 0.3）+ 速度 EMA（α=0.5，框中心 2 分量平移模型）+ 轨迹 TTL=2 + 延迟钳 0.25s + 单轴位移钳 0.5×边长 + 逐边钳 [0,1]；失败结果不碰轨迹、成功空结果清轨迹、开关关=位级不变；`Options::motion_compensation` **默认开**（用户要求）；`Stats::motion_compensated` 计数；仅处理 detections[0]（batch=1 语义）
+- **feat(demo) · run_yolov8 运动补偿开关**：`RunAppConfig::motion_compensation`（默认 true）+ 配置菜单编号 8 二级子菜单（照混合精度样式）；主循环改 `submit_frame` + `compute_letterbox_meta`，启动日志打印开关状态
+- **test(nn) · `test_async_inference` 14 用例**（`tests/ai/neural_network/test_async_inference.cpp` + CMake 注册，链接配方对齐 `test_inference`）：meta 单源位级一致（多组尺寸含非方图）/ 裸帧 vs Tensor 路径位级一致 / 补偿关=直接 predict 位级一致 / 补偿开合成序列全分支（方向/EMA/位移钳/TTL/latency 钳/空结果清轨迹/失败不碰）/ **P0 崩溃现场回归（空轨迹+首帧非空）** + 混合帧 aging 只作用旧轨迹 / submit_frame 守卫
+
+### 🔄 Changed
+
+- 取结果路径由两处重复实现收敛为共用 `take_result_locked_`；结果槽 take 后显式 `reset()`（旧版 moved-from 仍 engaged 致 `dropped_output` 虚高，顺带修正为符合头注语义）
+- demo 推理循环：主线程热路径去掉 letterbox 像素变换（~640×640×3 逐像素 BGR→RGB+NCHW 转换移入 worker），与采集/绘制重叠
+
+### 📊 验证
+
+- **P0 真机取证**：首版运动补偿用户实测「一旦开始出框程序直接崩溃」——根因 = `motion_compensator::process` TTL 老化循环在 push 新轨迹**之后**按变更后 `tracks_.size()` 索引 push **前**按旧尺寸分配的 `track_matched`（`vector<bool>` 位压缩近空分配）→ 首帧出框旧轨迹数 0 即越界 UB；修为「先 age 旧未匹配 → erase 超 TTL → 再 push 新轨迹」（新建轨迹 age 恒 0），standalone 先复现（exit 0xC0000019）后修复转绿
+- 质量门独立审查 PASS-with-fixes（2×P1+3×P2）：P1-① latency 钳制测试改宽框获区分力（删钳制必红）、P1-② `submit_frame` 画布读改持 `config_mutex_` 消数据竞争；修复轮六项全修，独立复审 PASS（复核锁序无嵌套死锁、断言算术手推全对）
+- `test_async_inference` **14/14 绿**；`test_inference` 回归 **17/17 绿**（尾部 0xC0000005 退出 AV 为已知挂账非本回归）；`run_yolov8` Release 构建通过
+
+### 📌 挂账 / 注意
+
+- 运动补偿未覆盖多目标交叉换位（IoU 贪心固有局限，实时 demo 可接受）；速度 EMA 首帧 α 折半（vel=α·raw_v）为规格行为
+- 外推参数（IoU 0.3 / α 0.5 / TTL 2 / 延迟钳 0.25s / 位移钳 0.5×边长）为 `motion_compensator::config` 具名常量，真机手感过冲/抖动可调
+- 工作树并行混有 CQGLW R-Geo / engine 等在途改动——提交按文件归属切分
 
 ## [Unreleased] - 2026-10-19（CQGLW_TAA R-Geo：w_geo 压入选样与阶段B conf 顶升）
 
@@ -46,7 +109,7 @@
 
 ## [Unreleased] - 2026-10-19（游戏引擎 r3 ui 画布承接通路）
 
-> 本段汇总游戏引擎基建 **r3「ui 画布承接通路」**（未提交，r2 上下文宿主层之后第三轮）：引擎绘制经 ui 库自绘画布（canvas 控件，模式 A `set_paint`）承接、由 ui 提交直出——交付物 = 一个不断变换颜色的渐变色三角形，呈现时长 91 帧 × 60ms 驻留 ≈ 5.5 秒（GL 与 DX12 两路对齐；用户要求「太短看不清」后由 8 帧无驻留加长）。r1 坐标层✓、r2 上下文宿主层✓、r3 ui 画布承接✓，剩 r4（runtime 接线与文档收尾）待实施。
+> 本段汇总游戏引擎基建 **r3「ui 画布承接通路」**（未提交，r2 上下文宿主层之后第三轮）：引擎绘制经 ui 库自绘画布（canvas 控件，模式 A `set_paint`）承接、由 ui 提交直出——交付物 = 一个不断变换颜色的渐变色三角形，呈现时长 91 帧 × 60ms 驻留 ≈ 5.5 秒（GL 与 DX12 两路对齐；用户要求「太短看不清」后由 8 帧无驻留加长）。r1 坐标层✓、r2 上下文宿主层✓、r3 ui 画布承接✓（后注：r4 已于 2026-10-20 完成，见上方 r4 条目——游戏引擎基建 r1–r4 全阶段收口）。
 
 ### ✨ Added
 
@@ -71,7 +134,7 @@
 
 ### 📌 挂账 / 注意
 
-- **r4 = runtime 接线与文档收尾**（r1/r2/r3 已完成，唯一待办）
+- **r4 = runtime 接线与文档收尾已于 2026-10-20 完成**（后注：见上方 r4 条目——r1/r2/r3/r4 全部完成）
 - 测试与桥接头注释中的【预存失败】字样属历史留痕，按用户裁定不改代码——引用定性时以上方更正为准
 - 工作树并行混有 AI（neural_network 等）在途改动——提交按文件归属切分
 
@@ -196,7 +259,7 @@
 
 ## [Unreleased] - 2026-10-18（游戏引擎 r2 上下文宿主层）
 
-> 本段汇总游戏引擎基建 **r2「rhi 上下文宿主层」**（未提交，r1 世界坐标层之后第二轮）：物理上下文池 + 逻辑上下文引用计数 + rhi 工厂透明接入——现有上下文接口签名零变化，外部调用一行不改即享宿主红利；spike 实测固化共享模型。r3（ui 画布承接通路）、r4（runtime 接线与文档收尾）仍待实施（后注：r3 已于 2026-10-19 完成，见上方 r3 条目；仅剩 r4）。
+> 本段汇总游戏引擎基建 **r2「rhi 上下文宿主层」**（未提交，r1 世界坐标层之后第二轮）：物理上下文池 + 逻辑上下文引用计数 + rhi 工厂透明接入——现有上下文接口签名零变化，外部调用一行不改即享宿主红利；spike 实测固化共享模型。r3（ui 画布承接通路）、r4（runtime 接线与文档收尾）仍待实施（后注：r3 已于 2026-10-19、r4 已于 2026-10-20 先后完成，见对应条目——游戏引擎基建 r1–r4 全阶段收口）。
 
 ### ✨ Added
 
@@ -270,7 +333,7 @@
 
 ## [Unreleased] - 2026-10-17（engine）
 
-> 本段汇总游戏引擎基建 r1「世界坐标层」（未提交，游戏引擎大前期基建 r1/r4 中的第一轮）。r2=引擎 rhi 上下文宿主层、r3=ui 画布承接通路、r4=runtime 接线与文档收尾，方案均已批准、尚未实施（后注：r2 于 2026-10-18、r3 于 2026-10-19 先后完成，见对应条目；仅剩 r4）。
+> 本段汇总游戏引擎基建 r1「世界坐标层」（未提交，游戏引擎大前期基建 r1/r4 中的第一轮）。r2=引擎 rhi 上下文宿主层、r3=ui 画布承接通路、r4=runtime 接线与文档收尾，方案均已批准、尚未实施（后注：r2 于 2026-10-18、r3 于 2026-10-19、r4 于 2026-10-20 先后完成，见对应条目——游戏引擎基建 r1–r4 全阶段收口）。
 
 ### ✨ Added
 
