@@ -767,12 +767,15 @@ DEBUG_TEST_F(assigner_fixture, cqglw_ema_transition_switches_key) {
 //       轮1 soft=min(1,0/0.6)=0      → q=0.5
 //       轮2 soft=min(1,0.5/0.6)=0.833 → q=0.75
 //       轮3 soft=min(1,0.75/0.6)=1    → q=0.875（顶升达成）
+//     R2 双路径：默认 w_geo_boost_enable=true 时路径2（w_geo≥0.8∧q≥0.1）会把居中
+//     锚 soft 轮2 就顶成 1 遮蔽路径1 爬升——本用例关路径2 专测 q_ema 顶升金标。
 DEBUG_TEST_F(assigner_fixture, cqglw_phase_b_boost_reaches_one) {
     CqglwTaaAssigner a;
     std::map<std::string, std::any> p;
     p["top_boost_negmax"] = 1.01;   // 首次 assign 即阶段B（ema 初值 1.0 < 1.01 恒真）
     p["boost_ema"] = 0.5;           // β=0.5 → 记忆 3 轮内可起
     p["top_boost_gtmin"] = 0.6;     // 质量门槛 0.6
+    p["w_geo_boost_enable"] = false;  // 关路径2，专测路径1 q_ema 顶升（R2）
     a.configure(p);
 
     // pred 与 GT 完全重合：iou=1、w_geo=1、唯一候选 align/best=1
@@ -848,12 +851,15 @@ DEBUG_TEST_F(assigner_fixture, cqglw_phase_b_gtmin_blocks_bad_match) {
 //       轮4 soft=min(1,0.875/0.6)=1（记忆滞后一轮）→ q=0.5×0.875+0.5×0.1=0.4875
 //       轮5 soft=0.4875/0.6=0.8125 → q=0.29375
 //       轮6 soft=0.29375/0.6≈0.4896（继续下降）
+//     R2 双路径：默认 w_geo_boost_enable=true 时路径2（w_geo≥0.8∧q≥0.1）会把居中
+//     锚 soft 恒顶 1 遮蔽路径1 衰减——本用例关路径2 专测 q_ema 衰减金标。
 DEBUG_TEST_F(assigner_fixture, cqglw_phase_b_q_ema_decays_when_quality_drops) {
     CqglwTaaAssigner a;
     std::map<std::string, std::any> p;
     p["top_boost_negmax"] = 1.01;   // 首轮即阶段B
     p["boost_ema"] = 0.5;
     p["top_boost_gtmin"] = 0.6;
+    p["w_geo_boost_enable"] = false;  // 关路径2，专测路径1 q_ema 衰减（R2）
     a.configure(p);
 
     std::vector<std::pair<float, float>> centers = {{0.5f, 0.5f}};

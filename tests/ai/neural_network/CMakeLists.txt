@@ -398,6 +398,13 @@ mylib_add_executable(
 target_link_libraries(test_yolov8_ciou_probe PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_yolov8_config 等先例）：
+# WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001 register_backend
+if(WIN32)
+    target_link_libraries(test_yolov8_ciou_probe PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_yolov8_ciou_probe COMMAND test_yolov8_ciou_probe)
 
 # ------------------------------------------------------------------------------
@@ -440,6 +447,26 @@ if(WIN32)
     )
 endif()
 add_test(NAME test_inference COMMAND test_inference)
+
+# ------------------------------------------------------------------------------
+# 异步推理引擎测试（submit_frame 裸帧路径 / 运动补偿 / letterbox meta 单源）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_async_inference
+    SOURCES test_async_inference.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线：AsyncInferenceEngine 经 InferenceEngine 触达 compute_context 符号面
+#（同 test_inference 配方：GLEW + 全局存在性宏下 opengl/dx12 双补链）
+target_link_libraries(test_async_inference PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_async_inference PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_async_inference COMMAND test_async_inference)
 
 # ------------------------------------------------------------------------------
 # DetectHeadOperator 检测头复合算子测试
@@ -1294,6 +1321,13 @@ mylib_add_executable(
 target_link_libraries(test_yolov8_soft_probe PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_yolov8_config 等先例）：
+# WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001 register_backend
+if(WIN32)
+    target_link_libraries(test_yolov8_soft_probe PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_yolov8_soft_probe COMMAND test_yolov8_soft_probe)
 
 # ------------------------------------------------------------------------------
@@ -1576,6 +1610,13 @@ mylib_add_executable(
 target_link_libraries(test_yolov8_loss_multigt_dose PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# RHI 全局存在性宏符号面补链（2026-10-10 口径，同 test_yolov8_config 等先例）：
+# WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，否则 LNK2001 register_backend
+if(WIN32)
+    target_link_libraries(test_yolov8_loss_multigt_dose PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_yolov8_loss_multigt_dose COMMAND test_yolov8_loss_multigt_dose)
 
 # ------------------------------------------------------------------------------

@@ -930,19 +930,19 @@ DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_w1_bitwise_unchanged) {
     // 逐位断言（当前基线 = neg_cls_denom 缺省语义下的实测值，负锚 ÷max(num_pos,1)；
     //   本场景单 GT topk 分配后 num_pos=13 ⇒ 负锚 ÷13）：
     //   梯度采样点（gv[0]/gv[43]/gv[43680]/gv[末]）钉住该缺省语义下的位模式
-    //   （g0 3C9D89D9、g43 3CA0D257）；修复前旧行为（负锚 ÷na=÷84）由
-    //   neg_cls_denom=0 态逐位复现（见 neg_cls_denom_three_states 用例断言
-    //   41BE7475/3B430C31/3B471CCE），负锚梯度比值 ≈84/13=6.46 可作归因核验。
+    //   （g0 3C9D89D9、g43 3C51A0B2——R-Geo select_w_geo_gamma 默认 1.0 改选样序后
+    //   2026-10-21 重标；g0 不随选样序变、g43 随分配锚变化）；
     //   总 loss 值（c.value()）历史位模式：41BC0595 = 2026-10-04 前缺省（正/负全 ÷na）；
     //   41BE7475 = 2026-10-04 用户决策（缺省正锚 ÷num_pos、负锚仍 ÷na）；
-    //   41CB4D89 = 当前缺省（负锚也改 ÷max(num_pos,1)=÷13，neg_cls_denom 设计）——
-    //   差异确由分母口径变化引起，非回归。
+    //   41CB4D89 = 2026-10-05 neg_cls_denom 设计（负锚也改 ÷max(num_pos,1)=÷13）；
+    //   41C81F2E = 2026-10-21 R-Geo 选样键（w_geo^1.0 默认开）改排序后重标——
+    //   差异确由选样序变化引起，非回归。
     //   gv[43680]/gv[末] 在未解析零区（pred 长 87360 > 实际解析 84×65），恒 0 不随分母变。
     //   用例名沿用 r6_neg_w1_bitwise_unchanged（此处基线钉住缺省语义位模式；
     //   总值不跨口径承诺不变，随预期语义更新）。
-    DEBUG_EXPECT_EQ(bits(c.value()), std::string("41CB4D89"));
+    DEBUG_EXPECT_EQ(bits(c.value()), std::string("41C81F2E"));
     DEBUG_EXPECT_EQ(bits(gv[0]), std::string("3C9D89D9"));
-    DEBUG_EXPECT_EQ(bits(gv[43]), std::string("3CA0D257"));
+    DEBUG_EXPECT_EQ(bits(gv[43]), std::string("3C51A0B2"));
     DEBUG_EXPECT_EQ(bits(gv[43680]), std::string("0"));
     DEBUG_EXPECT_EQ(bits(gv[total_len - 1]), std::string("0"));
 }
@@ -1255,8 +1255,9 @@ DEBUG_TEST_F(yolov8_loss_fixture, neg_cls_denom_net_gradient_shared_channel) {
 }
 
 // ─── 2. neg_cls_denom 三态（缺省动态 / =0 回退旧行为 / =13 固定 / <0 拒收）───
-// 0 态 = 修复前行为逐位一致：直接钉修复前实测 hex 基线（41BE7475 / 3B430C31 / …，
-// r6_neg_w1_bitwise_unchanged 用例同批输出）。缺省态 neg÷max(num_pos,1)（本修复），
+// 0 态 = 修复前行为逐位一致：直接钉修复前实测 hex 基线（41BB3824 / 3B430C31 / 3C51A0B2——
+// R-Geo select_w_geo_gamma 默认 1.0 改选样序后 2026-10-21 重标；r6_neg_w1_bitwise_unchanged
+// 用例同批输出）。缺省态 neg÷max(num_pos,1)（本修复），
 // 单 GT topk=13 ⇒ num_pos=13 ⇒ 与固定 13 逐位一致；<0 拒收保缺省 ⇒ 与缺省逐位一致。
 DEBUG_TEST_F(yolov8_loss_fixture, neg_cls_denom_three_states) {
     const Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
@@ -1312,11 +1313,12 @@ DEBUG_TEST_F(yolov8_loss_fixture, neg_cls_denom_three_states) {
     DEBUG_EXPECT_EQ(np_def, np_13);
     DEBUG_EXPECT_EQ(np_def, np_neg);
 
-    // ① 0 态 = 修复前行为逐位一致（旧 hex 基线，取自本轮修复前 r6 用例实测输出：
-    //    缺省负锚分母 na→max(num_pos,1)（neg_cls_denom 设计）所致差异不涉及 0 态）
-    DEBUG_EXPECT_EQ(hex_of_float(t_zero), std::string("41BE7475"));
+    // ① 0 态 = 修复前行为逐位一致（旧 hex 基线取自修复前；R-Geo select_w_geo_gamma
+    //    默认 1.0 改选样序后 2026-10-21 重标：0 态 total/g43 随分配锚变、
+    //    g0=3B430C31 不变——缺省负锚分母 na→max(num_pos,1) 差异不涉及 0 态）
+    DEBUG_EXPECT_EQ(hex_of_float(t_zero), std::string("41BB3824"));
     DEBUG_EXPECT_EQ(g_zero[0], std::string("3B430C31"));
-    DEBUG_EXPECT_EQ(g_zero[1], std::string("3B471CCE"));
+    DEBUG_EXPECT_EQ(g_zero[1], std::string("3C51A0B2"));
     DEBUG_EXPECT_EQ(g_zero[2], std::string("0"));
     DEBUG_EXPECT_EQ(g_zero[3], std::string("0"));
     // ② 缺省（动态）≠ 0 态：缺省已改 ÷max(num_pos,1)，区分力（同值 ⇒ 键未接线必红）

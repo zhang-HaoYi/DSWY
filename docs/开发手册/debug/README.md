@@ -1,283 +1,221 @@
-# Debug 模块开发手册
+# debug 分支开发手册
 
-> **版本**: v1.2.0 | **最后更新**: 2026-07-09 | **状态**: 生产就绪
+> 适用范围：`My_lib/include/debug/`（声明）与 `My_lib/src/debug/`（实现）。本手册树以源码为唯一事实来源整理。本次交付范围收窄为 debug 分支，`message` 等依赖模块不在范围内。示例代码经 MinGW g++ 15.2（-std=c++17）编译核对，测试框架示例的运行输出按源码推导（原因见 [test/test_runner.md §5.4](test/test_runner.md)）。文中路径自仓库根相对。
 
-## 概述
+**目录**
 
-debug 模块提供跨编译器的调试工具集：断言钩子框架、栈回溯捕获、符号解析、崩溃安全输出，以及 **debug::test 单元测试框架**。
+1. [分支职责](#1-分支职责)
+2. [文件清单](#2-文件清单)
+3. [引入关系](#3-引入关系)
+4. [公共约定](#4-公共约定)
+5. [最小开始](#5-最小开始)
+6. [模块分工速查](#6-模块分工速查)
+7. [依赖与平台](#7-依赖与平台)
+8. [手册使用建议](#8-手册使用建议)
 
-**核心特性**：
-- 跨编译器统一 API（MSVC / MinGW / GCC / Clang）
-- Debug 下完整功能，Release 下无开销（空实现）
-- 断言钩子框架：拦截标准 `assert()`，自定义处理器
-- `stack_trace` 惰性符号解析：只存地址，使用时按需解析
-- 崩溃安全输出：raw `WriteFile` / `write(2)`，无堆分配
-- 易用的 `crash_safe_print` / `crash_safe_vprintf` 工具
-- **debug::test 测试框架**：自动注册、`EXPECT_*` / `ASSERT_*` 宏族、断言失败自动附带调用栈、全局崩溃拦截、死亡测试
+## 1 分支职责
 
-## 目录结构
+debug 分支提供两组能力。第一组是运行期调试设施：断言钩子注册与拦截、调用栈捕获与打印、地址符号解析，以及断言、信号处理器可用的崩溃安全输出。第二组是 `debug::test` 单元测试框架：用例定义与自动注册、夹具、EXPECT 与 ASSERT 两档断言、命令行过滤与结果汇总、Windows 下的 SEH 崩溃拦截。
 
+各模块共同遵守的硬约定：
+
+| 约定 | 说明 |
+|---|---|
+| 命名空间 | 类型与函数在 `debug`，测试框架在 `debug::test`，崩溃安全输出在 `debug::detail` |
+| Release 行为 | `DEBUG_ASSERT` 与栈捕获在 `NDEBUG` 下为空实现，其余 API 照常工作 |
+| 输出目标 | 断言现场与失败详情写 `stderr`，用例状态与汇总行写 `stdout` |
+| 断言处理器 | 全局单槽位，返回 `true` 继续执行、`false` 中断 |
+| 失败档位 | `DEBUG_EXPECT_*` 记录后继续，`DEBUG_ASSERT_*` 抛 `fatal_exception` 终止用例体 |
+
+## 2 文件清单
+
+### 2.1 声明文件（include/debug）
+
+| 源文件 | 手册 | 说明 |
+|---|---|---|
+| `debug.hpp` | [debug.md](debug.md) | 调试设施胖接口，聚合 assert、stacktrace、symbol |
+| `assert.hpp` + `src/debug/assert.cpp` | [assert.md](assert.md) | 断言处理器、`debug_assertion_failed`、`DEBUG_ASSERT` |
+| `stacktrace.hpp` + `src/debug/stacktrace*.cpp` | [stacktrace.md](stacktrace.md) | 调用栈捕获、格式化、崩溃安全输出 |
+| `symbol.hpp` + `src/debug/symbol*.cpp` | [symbol.md](symbol.md) | 地址到函数名、文件、行号的解析 |
+| `test.hpp` | [test.md](test.md) | 测试框架胖接口，聚合 `debug/test/` 四件套 |
+| `test/test_case.h` + `src/debug/test/test_registry.cpp` | [test/test_case.md](test/test_case.md) | 用例基类、注册表、`DEBUG_TEST` |
+| `test/test_fixture.h` | [test/test_fixture.md](test/test_fixture.md) | 夹具基类、`DEBUG_TEST_F`（header-only） |
+| `test/test_assertions.h` + `src/debug/test/test_macros.cpp` | [test/test_assertions.md](test/test_assertions.md) | 断言宏族、失败记录、异常与死亡断言 |
+| `test/test_runner.h` + `src/debug/test/test_runner.cpp` | [test/test_runner.md](test/test_runner.md) | 命令行解析、运行循环、崩溃拦截 |
+
+`include/debug/README.md` 是源码自带说明文档，属背景资料，不生成模块手册。它与实现有两处出入：其一，"Release 下内部逻辑自动为空"只对栈捕获和 `DEBUG_ASSERT` 宏成立；其二，"详细开发手册见 `docs/debug/`"指向的路径已过时，手册实际在 `docs/开发手册/debug/`。两处均以本手册为准。
+
+### 2.2 实现与构建（src/debug）
+
+| 源文件 | 归属 |
+|---|---|
+| `assert.cpp` | 并入 [assert.md](assert.md) |
+| `stacktrace.cpp`、`stacktrace_win.cpp`、`stacktrace_posix.cpp` | 并入 [stacktrace.md](stacktrace.md)（平台捕获分文件） |
+| `symbol.cpp`（空桩）、`symbol_win.cpp`、`symbol_posix.cpp` | 并入 [symbol.md](symbol.md) |
+| `test/test_registry.cpp` | 并入 [test/test_case.md](test/test_case.md) |
+| `test/test_macros.cpp` | 并入 [test/test_assertions.md](test/test_assertions.md) |
+| `test/test_runner.cpp` | 并入 [test/test_runner.md](test/test_runner.md) |
+| `src/debug/CMakeLists.txt` | 目标 `mylib_debug`，平台源选择与链接配置 |
+| `src/debug/test/CMakeLists.txt` | 目标 `mylib_debug_test`，测试框架可选组件 |
+
+`src/debug/CMakeLists.txt` 用 `mylib_add_library(NAME debug ...)` 建目标，`DEPENDS message`，Windows 加链 `dbghelp`，UNIX 加链 `${CMAKE_DL_LIBS}`。测试框架由选项 `DEBUG_BUILD_TESTING`（默认 `OFF`）或 `MYLIB_BUILD_TESTS` 控制是否 `add_subdirectory(test)`。
+
+### 2.3 手册文件
+
+共 10 个文件：本 README 加 9 本模块手册，目录树与源码树同构（`debug/` 根加 `debug/test/` 子目录）。
+
+## 3 引入关系
+
+```text
+assert.hpp / stacktrace.hpp / symbol.hpp     运行期调试设施：断言、栈、符号
+        ↓
+debug.hpp                                    调试设施胖接口
+
+test/test_case.h ─→ test/test_fixture.h      用例与夹具
+test/test_assertions.h ─→ <debug/assert.hpp> 断言宏族（依赖断言钩子）
+test/test_runner.h                           运行器
+        ↓
+test.hpp                                     测试框架胖接口
 ```
-include/debug/
-├── debug.hpp                # 胖接口：include 全部
-├── assert.hpp               # 断言钩子框架
-├── stacktrace.hpp           # 栈回溯捕获 + crash-safe 输出
-├── symbol.hpp               # 符号解析
-└── test/                    # debug::test 单元测试框架
-    ├── test_assertions.h    # 断言宏与测试用例注册
-    ├── test_case.h          # 测试用例结构
-    ├── test_registry.h      # 全局测试注册表
-    ├── test_runner.h        # 运行器与结果汇总
-    ├── test_death.h         # 死亡测试支持
-    └── test_crash_handler.h # 崩溃拦截支持
 
-src/debug/
-├── CMakeLists.txt           # 模块构建配置
-├── assert.cpp               # 断言钩子（MSVC _CrtSetReportHook2）
-├── stacktrace.cpp           # 平台无关：stack_trace + crash_safe_write
-├── stacktrace_win.cpp       # Win32: CaptureStackBackTrace
-├── stacktrace_posix.cpp     # POSIX: backtrace()
-├── symbol.cpp               # 平台分发桩
-├── symbol_win.cpp           # Win32: SymFromAddr / SymGetLineFromAddr64 (dbghelp)
-├── symbol_posix.cpp         # POSIX: dladdr + __cxa_demangle
-└── test/
-    ├── test_macros.cpp      # 宏实现与断言失败输出
-    ├── test_registry.cpp    # 注册表实现
-    ├── test_runner.cpp      # 运行器实现
-    └── test_death.cpp       # 死亡测试实现
+用户侧引入（`include/` 需在包含路径上）：
 
-docs/debug/
-├── README.md                            # ← 本文件（完整开发手册）
-├── 01_architecture_and_design.md        # 架构设计与跨编译器策略
-├── 02_api_reference.md                  # API 参考与使用示例
-└── 03_crash_safety_and_ndebug.md        # 崩溃安全 & 条件编译行为
+```cpp
+#include <debug/debug.hpp>   // 断言 + 栈回溯 + 符号解析
+#include <debug/test.hpp>    // 单元测试框架（内部已带 <debug/assert.hpp>）
 ```
 
-## 构建配置
+## 4 公共约定
+
+断言处理器签名与返回语义（定义位置 `include/debug/assert.hpp`）：
+
+| 项 | 取值 | 说明 |
+|---|---|---|
+| `assert_callback` | `bool(const char*, const char*, int, const char*)` | 参数依次为表达式、文件、行号、消息 |
+| 返回 `true` | 继续执行 | 默认处理器返回此值 |
+| 返回 `false` | 中断 | MSVC `__debugbreak()`，其他平台 `std::abort()` |
+
+构建模式对照（跨模块一致）：
+
+| API | Debug（无 `NDEBUG`） | Release（`NDEBUG`） |
+|---|---|---|
+| `DEBUG_ASSERT` | 失败进处理器 | 编译为空 |
+| `debug_assertion_failed` | 进处理器 | 照常进处理器 |
+| `stack_trace` 捕获 | 真实帧 | 0 帧，输出为空 |
+| `resolve_symbol` | 正常 | 正常 |
+| `DEBUG_EXPECT_*` 等测试宏 | 正常 | 正常（无 `NDEBUG` 分支） |
+
+输出目标：
+
+| 输出 | 目标 | 时机 |
+|---|---|---|
+| 断言默认处理器的现场与堆栈 | `stderr` | 断言触发时 |
+| 测试失败消息与堆栈 | `stderr` | 记录时与汇总时各一次 |
+| `[ RUN      ]`、`[       OK ]` 等状态行 | `stdout` | 用例执行各阶段 |
+| 汇总行 `[==========]` | `stdout` | 运行结束 |
+
+线程约定：测试结果上下文与堆栈开关是 thread_local；断言处理器槽位是无锁全局指针；崩溃安全输出不加锁不分配堆。
+
+## 5 最小开始
+
+CMake（目标名以 `src/debug/CMakeLists.txt` 为准）：
 
 ```cmake
-# 自动集成到 mylib 伞状目标
-# 通过 MYLIB_MODULES_BASE 注册，cmake 自动处理：
+target_link_libraries(your_app PRIVATE
+    mylib_debug)          # 断言、栈回溯、符号解析
 
-mylib_add_library(
-    NAME debug
-    SOURCES
-        assert.cpp
-        stacktrace.cpp  stacktrace_win.cpp   # 或 stacktrace_posix.cpp
-        symbol.cpp      symbol_win.cpp       # 或 symbol_posix.cpp
-    DEPENDS
-        message
-)
-
-if(WIN32)
-    target_link_libraries(mylib_debug PRIVATE dbghelp)
-endif()
-if(UNIX)
-    target_link_libraries(mylib_debug PRIVATE ${CMAKE_DL_LIBS})
-endif()
+# 测试框架需 DEBUG_BUILD_TESTING 或 MYLIB_BUILD_TESTS 打开构建
+target_link_libraries(your_test PRIVATE
+    mylib_debug_test)     # 内部依赖 mylib_debug
 ```
 
-用户项目只需 `target_link_libraries(my_app PRIVATE mylib)` 即可使用。
+语言标准：源码使用嵌套命名空间 `namespace debug::test`（C++17 起），`mylib_add_library` 实际设定的标准未核对（见待确认清单）。
 
-## 快速开始
+最小示例（已编译运行）：
 
 ```cpp
 #include <debug/debug.hpp>
+#include <iostream>
 
 int main() {
-    // 安装默认断言处理器（拦截 assert，打印栈回溯到 stderr，继续执行）
+    // ① 安装默认断言处理器，失败时打印现场与调用栈
     debug::install_default_assert_handler();
 
-    // 触发 assert 时将打印完整调用栈
-    assert(1 == 2);
+    // ② 业务检查失败时触发断言，程序继续执行
+    int fd = -1;
+    DEBUG_ASSERT(fd >= 0, "open failed");
 
-    // 手动打印调用栈
-    debug::print_stack_trace(1); // 跳过本函数
-
-    // 使用 DEBUG_ASSERT 宏（Release 下展开为空）
-    DEBUG_ASSERT(ptr != nullptr, "null pointer");
-
+    // ③ 随时打印调用栈
+    debug::print_stack_trace(1);
+    std::cout << "still running\n";
     return 0;
 }
 ```
 
-### debug::test 快速开始
+预期输出（Debug 构建，栈内容随环境变化）：
 
-```cpp
-#include <debug/test.hpp>
-
-DEBUG_TEST(math, add) {
-    EXPECT_EQ(1 + 1, 2);
-    EXPECT_TRUE(true);
-}
-
-DEBUG_TEST(math, death) {
-    EXPECT_DEATH([] { int* p = nullptr; *p = 42; }, "");
-}
-
-int main(int argc, char* argv[]) {
-    debug::test::init(&argc, argv);
-    return debug::test::run_all_tests();
-}
+```text
+[ASSERT] open failed (fd >= 0)
+         at main.cpp:9
+[STACKTRACE]
+  ...
+still running
 ```
 
-## API 一览
+易错点：
 
-### 断言钩子
+- 不装处理器直接调 `debug_assertion_failed` 不会打印也不会中断，处理器槽位为空时函数直接返回。
+- Release 构建下第 ③ 步无输出，`DEBUG_ASSERT` 也消失；要保留的检查显式调 `debug_assertion_failed`。
+- POSIX 上标准 `assert()` 不经过本框架，拦截点是留白的扩展点。
 
-| 函数 | 说明 |
-|------|------|
-| `install_default_assert_handler()` | 安装默认处理器：打印栈回溯 + 继续执行 |
-| `set_assert_handler(callback*)` | 安装自定义处理器，返回旧处理器用于链式调用 |
-| `debug_assertion_failed(expr, file, line, msg)` | 手动触发断言检查 |
-| `DEBUG_ASSERT(expr, msg)` | 仅在 Debug 下生效的便捷宏 |
+## 6 模块分工速查
 
-处理器签名：
+| 需求 | 去哪 |
+|---|---|
+| 断言拦截、自定义断言处理 | [assert.md](assert.md) |
+| 打印或格式化调用栈 | [stacktrace.md](stacktrace.md) |
+| 地址解析成函数名、源码位置 | [symbol.md](symbol.md) |
+| 断言或信号处理器里的安全输出 | [stacktrace.md §4.4](stacktrace.md) |
+| 写单元测试用例 | [test/test_case.md](test/test_case.md) |
+| 多用例共享准备清理逻辑 | [test/test_fixture.md](test/test_fixture.md) |
+| 断言、异常与死亡断言 | [test/test_assertions.md](test/test_assertions.md) |
+| 测试入口、命令行过滤、结果汇总 | [test/test_runner.md](test/test_runner.md) |
 
-```cpp
-using assert_callback = bool(const char* expression,
-                              const char* file,
-                              int         line,
-                              const char* message);
-// 返回 true  → 继续执行
-// 返回 false → __debugbreak() / std::abort()
+## 7 依赖与平台
+
+依赖树：
+
+```text
+mylib_debug_test ──── mylib_debug ──── message（CMake DEPENDS）
+    │                     │
+    │                     ├─ Windows：dbghelp（符号解析）
+    │                     └─ POSIX：dl（dladdr）
+    └─ Windows：dbghelp
 ```
 
-### 栈回溯
+平台差异：
 
-| 类 / 函数 | 说明 |
-|------------|------|
-| `stack_trace(skip, max)` | 构造调用栈快照 |
-| `frames()` | 获取帧列表（`vector<stack_frame>`） |
-| `to_string()` | 惰性解析符号并格式化为文本 |
-| `print()` | 输出到 stderr |
-| `print_stack_trace(skip)` | 单行便利函数 |
+| 能力 | Windows | Linux / macOS |
+|---|---|---|
+| 栈捕获 | `CaptureStackBackTrace`，上限 64 帧 | `backtrace()`，上限 128 帧 |
+| 符号解析 | `SymFromAddr` 加 `SymGetLineFromAddr64`，有 PDB 时给源码行号 | `dladdr` 加 `__cxa_demangle`，行号恒 0，文件名是模块路径 |
+| 标准 `assert()` 拦截 | MSVC CRT 报告钩子（`_CRT_ASSERT`） | 未实现，扩展点 |
+| 测试崩溃拦截 | SEH，崩溃记为 `CRASHED` 后进程继续 | 无拦截，信号直接终止进程 |
+| 测试崩溃拦截的编译器要求 | MSVC（`__try` / `__except`），MinGW g++ 编译报错 | 不适用 |
+| 崩溃安全输出 | `WriteFile(STD_ERROR_HANDLE)` | `write(STDERR_FILENO)` |
+| 崩溃安全输出的链接 | 无额外依赖 | 无额外依赖 |
 
-帧结构：
+## 8 手册使用建议
 
-```cpp
-struct stack_frame {
-    void*       address;        // 返回地址
-    std::string function_name;  // 惰性填充
-    std::string file_name;      // 惰性填充
-    unsigned    line;           // 惰性填充
-};
-```
+- 写业务调试代码：第 5 节起步，断言细节看 [assert.md §4](assert.md)，栈与符号看 [stacktrace.md §4](stacktrace.md) 与 [symbol.md §4](symbol.md)。
+- 写单元测试：[test/test_case.md §4](test/test_case.md) 定义用例，[test/test_assertions.md §4](test/test_assertions.md) 查断言宏，[test/test_runner.md §4](test/test_runner.md) 配置入口。
+- 排查测试与断言的怪行为：各手册第 5 章是行为矩阵与易错点，`> ⚠️` 是实现核对过的坑，`> 💡` 是用法提示。手册签名逐字取自源码，改源码后以源码为准。
 
-### 符号解析
+交付说明：按用户最高约束，本次以"无既有样例手册"为前提，采用默认体例编写，体例与 `docs/开发手册/ui` 下既有手册一致。事实来源为 `include/debug/`（只读）与其衍生实现、构建文件 `src/debug/`。手册树未覆盖范围为 `message` 等分支与 `mylib_add_library` 的定义。
 
-| 函数 | 说明 |
-|------|------|
-| `resolve_symbol(addr, info)` | 解析地址到 `symbol_info`（函数名 / 文件 / 行号） |
-| `resolve_symbol(frame)` | 直接填充 `stack_frame` 的字符串字段 |
-
-### 崩溃安全输出
-
-| 函数 | 说明 |
-|------|------|
-| `detail::crash_safe_print(msg)` | raw 写 stderr，无堆分配 |
-| `detail::crash_safe_vprintf(fmt, ...)` | 格式化 + crash-safe 输出 |
-
-### debug::test 测试框架
-
-| 宏 / 函数 | 说明 |
-|-----------|------|
-| `DEBUG_TEST(套件, 用例)` | 自动注册测试用例 |
-| `EXPECT_EQ(a, b)` | 非致命相等断言 |
-| `EXPECT_TRUE(expr)` | 非致命真值断言 |
-| `EXPECT_FALSE(expr)` | 非致命假值断言 |
-| `EXPECT_NE(a, b)` / `EXPECT_LT` / `EXPECT_LE` / `EXPECT_GT` / `EXPECT_GE` | 比较断言 |
-| `ASSERT_EQ(a, b)` | 致命相等断言，失败立即终止当前用例 |
-| `ASSERT_TRUE(expr)` / `ASSERT_FALSE(expr)` | 致命真值/假值断言 |
-| `EXPECT_DEATH(stmt, regex)` | 死亡测试：期望语句以特定崩溃信息退出 |
-| `debug::test::init(&argc, argv)` | 初始化运行器，解析命令行参数 |
-| `debug::test::run_all_tests()` | 执行所有已注册测试 |
-
-### 测试报告生成（v1.2 新增）
-
-`test_report_generator` 位于 `tests/misc/test_report_generator.h`，支持生成文本和 HTML 格式的测试报告：
-
-```cpp
-#include "test_report_generator.h"
-
-debug::test::report_generator rpt;
-
-// 添加测试结果
-report_entry e;
-e.suite_name = "math";
-e.test_name = "add";
-e.passed = true;
-e.elapsed_ms = 1.5;
-rpt.add_entry(e);
-
-// 生成报告
-std::string text = rpt.generate_text();  // 文本格式
-std::string html = rpt.generate_html();  // HTML 格式
-
-// 写入文件
-rpt.write_text("report.txt");
-rpt.write_html("report.html");
-
-// 打印到控制台
-rpt.print();
-
-// 统计信息
-auto stats = rpt.get_stats();
-// stats.total, stats.passed, stats.failed, stats.crashed
-```
-
-## 平台 / 编译器支持
-
-| 编译器 | 栈捕获 | 符号解析 | 断言钩子 |
-|--------|--------|----------|----------|
-| MSVC (Windows) | `CaptureStackBackTrace` | `SymFromAddr` / `SymGetLineFromAddr64` | `_CrtSetReportHook2` |
-| MinGW GCC (Windows) | `CaptureStackBackTrace` (WinAPI) | `SymFromAddr` / `SymGetLineFromAddr64` | — |
-| GCC (Linux) | `backtrace()` | `dladdr` + `__cxa_demangle` | — |
-| Clang (Linux) | `backtrace()` | `dladdr` + `__cxa_demangle` | — |
-| Apple Clang (macOS) | `backtrace()` | `dladdr` + `__cxa_demangle` | — |
-
-> MinGW / POSIX 平台的 `_CrtSetReportHook2` 钩子暂未实现，`DEBUG_ASSERT` 和 `debug_assertion_failed()` 可正常使用。
-
-## NDEBUG 条件编译
-
-| 层面 | Debug（无 NDEBUG） | Release（有 NDEBUG） |
-|------|-------------------|---------------------|
-| 头文件声明 | 完整暴露 | 完整暴露（不变） |
-| 符号导出 | 可链接 | 可链接 |
-| 栈捕获 | 真实捕获 | 空向量 |
-| 符号解析 | 真实解析 | 返回 false |
-| 断言钩子 | 安装 OS 钩子 | 不安装 |
-| `to_string()` | 格式化含帧 | 返回空字符串 |
-| `print()` | 输出到 stderr | 无输出 |
-
-实现方式：所有平台实现文件使用 `#ifdef NDEBUG` / `#endif` 包裹真实逻辑，Release 下编译为空。
-
-## 依赖
-
-| 依赖 | 类型 | 说明 |
-|------|------|------|
-| `message` (mylib) | 公开 | 断言处理器正常路径使用 `print` |
-| `dbghelp.lib` (Windows) | 外部 | `SymFromAddr` / `SymGetLineFromAddr64` |
-| `libdl` (POSIX) | 外部 | `dladdr` 动态符号解析 |
-
-## 扩展指南
-
-- **支持 MinGW 断言钩子**：包装 `_CrtSetReportHook2`（MinGW-w64 可通过 `ucrtbase.dll` 使用）
-- **POSIX 行号解析**：通过 `addr2line` 子进程或 `libbfd` / `libdwfl` 添加行号支持
-- **Android NDK**：使用 `libunwind` 或 `__libc_get_stack` 添加 Android 支持
-- **SEH 信号集成**：将 `crash_safe_print` 注册为 `SIGSEGV` / `SIGABRT` 处理器
-
-## 版本历史
-
-| 版本 | 日期 | 主要变更 |
-|------|------|----------|
-| **v1.2** | 2026-07-09 | 新增 test_report_generator（文本/HTML格式测试报告），补充 debug::test 断言宏说明 |
-| **v1.1** | 2026-07-07 | 新增 debug::test 单元测试框架：自动注册、`EXPECT_*` / `ASSERT_*` 宏族、断言失败自动附带调用栈、全局崩溃拦截、死亡测试 |
-| **v1.0** | 2026-06-18 | 初始版本：跨编译器栈回溯 / 符号解析 / 断言钩子 / 崩溃安全输出 / 惰性解析 / NDEBUG 条件编译 |
-
----
-
-> 详细参考：
-> - [架构设计与跨编译器策略](01_architecture_and_design.md)
-> - [API 参考与使用示例](02_api_reference.md)
-> - [崩溃安全 & 条件编译行为](03_crash_safety_and_ndebug.md)
+> 待确认清单（全分支汇总）：
+> 1. `mylib_add_library` 的实现、产物类型与语言标准未核对（不在授权读取范围）；目标名 `mylib_debug`、`mylib_debug_test` 取自构建文件中的显式引用。
+> 2. CMake `DEPENDS message` 指向的 `message` 模块交叉行为未核对。
+> 3. 示例已用 MinGW g++ 15.2 编译核对；assert、stacktrace、symbol、test_case、debug 的示例已运行验证。test、test_assertions、test_runner 与 test_fixture 的示例因 `test_runner.cpp` 的 MSVC SEH 语法在 MinGW 下无法链接运行，输出按源码推导。
+> 4. `include/debug/README.md` 与实现的差异（Release 行为描述、手册路径）已按实现写，见 §2.1。
+> 5. POSIX 的 `__assert_fail` 拦截与信号级崩溃拦截是源码注释中的扩展点，现状不生效。

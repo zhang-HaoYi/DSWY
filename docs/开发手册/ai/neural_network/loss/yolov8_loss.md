@@ -58,14 +58,16 @@ Yolov8Loss 是检测训练的损失端，输入是 detect head 拍平的一维�
 
 类型不匹配的值被 try/catch 静默忽略，保留原值。
 
-### 3.2 白名单键（assigner_keys，24 键，累积语义）
+### 3.2 白名单键（assigner_keys，29 键，累积语义）
 
 setup 可被多次调用（DAGTrainer build 期注入 JSON loss.params、run 期覆盖注入），白名单键存入 `setup_assigner_params_`，同名新值覆盖旧值，缺键保留旧值。每次 setup 都用合并结果新建并 configure 分配器。
 
 | 分组 | 键 |
 |------|-----|
-| 分配器键（19，透传 configure） | topk、alpha、beta、eps、top_boost_negmax、top_boost_ema、top_boost_gtmin、boost_ema、soft_gamma、soft_floor、align_ema、falloff_boost、greedy_fallback、falloff_skip_starved_gt、monitor_interval、stage_a_score_ema、conflict_rule、min_pos_iou、size_select_gamma |
+| 分配器键（24，透传 configure） | topk、alpha、beta、eps、top_boost_negmax、top_boost_ema、top_boost_gtmin、boost_ema、soft_gamma、soft_floor、align_ema、falloff_boost、greedy_fallback、falloff_skip_starved_gt、monitor_interval、stage_a_score_ema、conflict_rule、min_pos_iou、size_select_gamma、**select_w_geo_gamma、w_geo_boost_enable、w_geo_boost_min、w_geo_boost_qmin、boost_no_align_dilute**（末 5 键 = R-Geo 2026-10-19） |
 | loss 侧键（5，解析到成员） | cls_monitor_interval、pos_cls_denom、neg_cls_denom、denom_scope、size_weighted_loss |
+
+R-Geo 5 分配器键的缺省（详见 [cqglw_taa_assigner.md](../training/cqglw_taa_assigner.md)）：`select_w_geo_gamma=1.0`（开）、`w_geo_boost_enable=true`、`w_geo_boost_min=0.8`、`w_geo_boost_qmin=0.1`、`boost_no_align_dilute=true`。
 
 loss 侧五键的合法性规则（非法值一律拒收保缺省）：
 
@@ -238,7 +240,7 @@ int size_weighted_loss() const;
 
 `cls_monitor_interval > 0` 时每 N 次训练态 loss 计算打一条 `[YOLO-CLS] MONITOR`（_log 级）：健康正锚（IoU≥0.4）/低质正锚（IoU<0.4）/废负锚（高 conf>0.5 与低 IoU<0.2 两口径）三组的 t、soft、conf、BCE 均值与 neg 占比。纯观测，不参与数值。
 
-`serialize_config()` 输出 JSON：核心六键（type/box_weight/cls_weight/dfl_weight/num_classes/reg_max）+ 运行键（cls_loss_on_negatives/block_order/assigner_type）+ 五成员白名单键 + 19 个 map 键（有才写，未知类型整键跳过）。定位是 checkpoint 配置回环，恢复后行为等价。
+`serialize_config()` 输出 JSON：核心六键（type/box_weight/cls_weight/dfl_weight/num_classes/reg_max）+ 运行键（cls_loss_on_negatives/block_order/assigner_type）+ 五成员白名单键 + 24 个 map 键（有才写，未知类型整键跳过）。定位是 checkpoint 配置回环，恢复后行为等价。
 
 ## 6. 完整示例
 

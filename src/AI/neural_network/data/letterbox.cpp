@@ -12,6 +12,26 @@
 
 namespace AI::neural_network::data {
 
+letterbox_meta compute_letterbox_meta(int width, int height, size_t img_size) {
+    letterbox_meta meta;
+    if (width <= 0 || height <= 0 || img_size == 0) return meta;  // 非法输入返回占位 0
+
+    // letterbox：等比缩放后居中，四周灰色 padding（与 detect_dataset 旧实现逐位一致）
+    float lb_scale = static_cast<float>(img_size) / static_cast<float>(std::max(width, height));
+    int new_w = static_cast<int>(width * lb_scale);
+    int new_h = static_cast<int>(height * lb_scale);
+    int pad_x = static_cast<int>((static_cast<int>(img_size) - new_w) / 2);
+    int pad_y = static_cast<int>((static_cast<int>(img_size) - new_h) / 2);
+
+    meta.scale = lb_scale;
+    meta.pad_x = static_cast<float>(pad_x);
+    meta.pad_y = static_cast<float>(pad_y);
+    meta.orig_w = width;
+    meta.orig_h = height;
+    meta.canvas_size = static_cast<int>(img_size);
+    return meta;
+}
+
 mylib::result<core::aligned_vector<float>> letterbox_bgr_to_nchw(
     const uint8_t* bgr,
     int width,
@@ -25,20 +45,12 @@ mylib::result<core::aligned_vector<float>> letterbox_bgr_to_nchw(
             "letterbox_bgr_to_nchw: 非法输入（空指针或宽高/目标尺寸 <= 0）");
     }
 
-    // letterbox：等比缩放后居中，四周灰色 padding（与 detect_dataset 旧实现一致）
-    float lb_scale = static_cast<float>(img_size) / static_cast<float>(std::max(width, height));
-    int new_w = static_cast<int>(width * lb_scale);
-    int new_h = static_cast<int>(height * lb_scale);
-    int pad_x = static_cast<int>((static_cast<int>(img_size) - new_w) / 2);
-    int pad_y = static_cast<int>((static_cast<int>(img_size) - new_h) / 2);
-
-    // 回填元数据（供逆变换）
-    meta.scale = lb_scale;
-    meta.pad_x = static_cast<float>(pad_x);
-    meta.pad_y = static_cast<float>(pad_y);
-    meta.orig_w = width;
-    meta.orig_h = height;
-    meta.canvas_size = static_cast<int>(img_size);
+    // letterbox 几何元数据统一由 compute_letterbox_meta 推导（单一事实源，位级一致契约）
+    meta = compute_letterbox_meta(width, height, img_size);
+    const int new_w = static_cast<int>(meta.scale * static_cast<float>(width));
+    const int new_h = static_cast<int>(meta.scale * static_cast<float>(height));
+    const int pad_x = static_cast<int>(meta.pad_x);
+    const int pad_y = static_cast<int>(meta.pad_y);
 
     size_t flat_size = 3u * img_size * img_size;
     core::aligned_vector<float> out(flat_size, 114.0f / 255.0f);  // 灰色 padding

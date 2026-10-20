@@ -13,6 +13,7 @@
 - [5. 行为详解](#5-行为详解)
 - [6. 完整示例](#6-完整示例)
 - [7. 常见问题](#7-常见问题)
+- [8. 基线固化（R-Geo）](#8-基线固化r-geo-2026-10-19)
 
 ## 1. 模块定位
 
@@ -26,7 +27,7 @@ CqglwTaaAssigner 派生自 [assigner.md](./assigner.md) 的 AssignerBase，类�
 | 分配接口与结果结构 | [assigner.md](./assigner.md) | Target、AssignerResult |
 | ρ² 计算 | core/ciou_geometry.h 的 ciou_center_dist2 | 与 loss 侧 CIoU 同一纯函数 |
 | 记忆切仓触发 | [../loss/yolov8_loss.md](../loss/yolov8_loss.md) | 按 target 的 FNV-1a 指纹调 switch_sample_memory |
-| 配置下发 | [../loss/yolov8_loss.md](../loss/yolov8_loss.md) 的 assigner_keys 白名单 | 19 个分配器键 |
+| 配置下发 | [../loss/yolov8_loss.md](../loss/yolov8_loss.md) 的 assigner_keys 白名单 | 24 个分配器键 |
 
 ⚠️ pred_boxes 的坐标口径与 [task_aligned_assigner.md](./task_aligned_assigner.md) 相同：四个值按 ltrb 边界使用（IoU、中心、面积都按角点解释），与 [assigner.md](./assigner.md) 注释的 xcycwh 口径冲突，以代码为准。
 
@@ -59,7 +60,7 @@ cqglw_taa_assigner.h
 
 | 组 | 成员 | 可变性 |
 |---|---|---|
-| 超参 19 键 | topk_、alpha_、beta_、eps_、negmax_threshold_、ema_alpha_、gtmin_、boost_ema_、soft_gamma_、soft_floor_、align_ema_、stage_a_score_ema_、conflict_rule_、falloff_boost_、greedy_fallback_、falloff_skip_starved_gt_、monitor_interval_、min_pos_iou_、size_select_gamma_ | 经 configure 修改 |
+| 超参 24 键 | topk_、alpha_、beta_、eps_、negmax_threshold_、ema_alpha_、gtmin_、boost_ema_、soft_gamma_、soft_floor_、align_ema_、stage_a_score_ema_、conflict_rule_、falloff_boost_、greedy_fallback_、falloff_skip_starved_gt_、monitor_interval_、min_pos_iou_、size_select_gamma_、select_w_geo_gamma_、w_geo_boost_enable_、w_geo_boost_min_、w_geo_boost_qmin_、boost_no_align_dilute_ | 经 configure 修改 |
 | 状态机与记忆 | ema_、last_neg_max_、q_ema_、q_align_、score_ema_、mem_store_、current_sample_key_、has_current_key_ | mutable，assign() 为 const 也更新 |
 | 诊断计数 | phase_switch_count_、phase_a_calls_、phase_b_calls_、fallback_calls_ 等 | mutable，只影响日志 |
 
@@ -83,7 +84,7 @@ mylib::result<AssignerResult> assign(
 void configure(const std::map<std::string, std::any>& params) override;
 ```
 
-19 个键的取值与校验（非法值拒收保默认）：
+24 个键的取值与校验（非法值拒收保默认）：
 
 | 键 | 默认 | 值域与非法处理 |
 |---|---|---|
@@ -106,6 +107,11 @@ void configure(const std::map<std::string, std::any>& params) override;
 | monitor_interval | 0 | >=0；<0 保 0 |
 | min_pos_iou | 0.0 | [0,1]；NaN 一并拒收保 0 |
 | size_select_gamma | 0.0 | >=0；NaN 一并拒收保 0 |
+| select_w_geo_gamma | 1.0 | >=0；NaN 一并拒收保 0；R-Geo 选样键 w_geo 幂次 γ；0 合法=关闭（选样键不乘 w_geo，调用点早退位级保旧）；默认 1.0=线性乘；<0 会使 w_geo^γ>1 反向放大偏心锚故拒收 |
+| w_geo_boost_enable | true | bool；R-Geo 阶段B soft=1 的 w_geo 门开关，false=关闭走原 q_ema 路径（R2 消费，R1 仅接入配置） |
+| w_geo_boost_min | 0.8 | [0,1]；越界拒收保 0.8；R-Geo w_geo 顶升门槛（居中程度）（R2 消费，R1 仅接入配置） |
+| w_geo_boost_qmin | 0.1 | [0,1)；>=1 使路径 2 永不命中无意义，越界拒收保 0.1；R-Geo w_geo 顶升最低 q_ema（须有正样本历史）（R2 消费，R1 仅接入配置） |
+| boost_no_align_dilute | true | bool；R-Geo q_ema 达标锚去 align_ratio 折损，false=保持折损（R2 消费，R1 仅接入配置） |
 
 读取方式与 [task_aligned_assigner.md](./task_aligned_assigner.md) §4.3 相同：int/double、double/float、bool/int/double 三类 any_cast，类型不符静默忽略。缺键不动原值。
 
@@ -115,7 +121,7 @@ void configure(const std::map<std::string, std::any>& params) override;
 std::string type() const override;   // "cqglw_taa"
 ```
 
-访问器两组。超参组：topk、alpha、beta、eps、negmax_threshold、ema_alpha、gtmin、boost_ema、soft_gamma、soft_floor、align_ema、stage_a_score_ema、conflict_rule、falloff_boost、greedy_fallback、falloff_skip_starved_gt、monitor_interval、min_pos_iou、size_select_gamma。诊断组：phase_switch_count、phase_a_calls、in_phase_b、ema_value、q_ema_at、q_align_at、score_ema_at（记忆读数，未挂载或越界返回 -1）。无失败分支。
+访问器两组。超参组：topk、alpha、beta、eps、negmax_threshold、ema_alpha、gtmin、boost_ema、soft_gamma、soft_floor、align_ema、stage_a_score_ema、conflict_rule、falloff_boost、greedy_fallback、falloff_skip_starved_gt、monitor_interval、min_pos_iou、size_select_gamma、select_w_geo_gamma、w_geo_boost_enable、w_geo_boost_min、w_geo_boost_qmin、boost_no_align_dilute。诊断组：phase_switch_count、phase_a_calls、in_phase_b、ema_value、q_ema_at、q_align_at、score_ema_at（记忆读数，未挂载或越界返回 -1）。无失败分支。
 
 ### 4.4 switch_sample_memory
 
@@ -158,7 +164,7 @@ void reset_anchor_memory();
 | 阶段 | 选样键 | soft | 权重 w |
 |---|---|---|---|
 | A（门关） | score_ema_[i][j]（更新后读） | max((iou/best)^γ × best, floor×iou) | w_geo |
-| B（门开） | q_align_[i]（更新后读） | min(1, q_ema_i/gtmin) | w_geo × min(1, align_i/best_align_gt) |
+| B（门开） | q_align_[i]（更新后读） | 双路径：路径1 q_ema≥gtmin → 1；路径2 enable 且 w_geo≥boost_min 且 q≥boost_qmin → 1；否则 min(1, q_ema_i/gtmin) | 路径1 且 boost_no_align_dilute → w_geo（去 align_ratio 折损）；其余 w_geo × min(1, align_i/best_align_gt) |
 
 一步滞后是刻意设计：本轮的 negMax 只影响下一轮的门状态。
 
@@ -173,6 +179,7 @@ void reset_anchor_memory();
 | 每 GT 名额 | topk_ 个，按选样键降序（std::sort，不加 tiebreak） |
 | min_pos_iou | 只过滤选样集成员资格（iou < 阈值的候选不进），不改 is_cand、不影响记忆更新与兜底 |
 | 尺寸因子 | size_select_gamma > 0 时键乘 f = min(1, (gt_area/pred_area)^γ)，面积取绝对值，退化框 f=1；只改排序键 |
+| w_geo 乘子 | select_w_geo_gamma > 0 时键再乘 w_geo^γ（geo_weight 现场算，居中锚优先入选、偏心废框更难进 topk）；0=关闭早退位级保旧；默认 1.0=线性乘；只改排序键，soft/w 消费公式不动 |
 | conflict "order" | 按 GT 序号升序先到先得，已占跳过（缺省，位级保旧） |
 | conflict "iou" | 每 GT 独立取 topk 允许重叠；被多 GT 选中的锚归 iou_m 最大者（严格 > 才换，平局保序号小者），随后填充结果与后续流程复用 |
 
@@ -185,6 +192,16 @@ soft = max( (iou_i / iou_best_gt)^γ × iou_best_gt , floor × iou_i )
 ```
 
 iou_best_gt 是该 GT 本轮已选正样本中的最大 IoU，兜底补入不参与基准。基准 `!(best_gt > 0)`（含 NaN）时 soft=0。最佳锚 soft = 自身 IoU，次优锚按比值幂次压沉，floor 项把可见锚的下限抬到 floor×iou，交叉点 r* = floor^(1/(γ-1))（floor=0.5、γ=6 时约 0.87）。floor=0 合法，关闭下限退化纯幂律。
+
+阶段B soft 双路径（R-Geo R2）：
+
+```text
+路径1（原）：q_ema_i ≥ gtmin                                    → soft = 1，w = w_geo（boost_no_align_dilute 开时去 align_ratio 折损）
+路径2（新）：w_geo_boost_enable 且 w_geo ≥ boost_min 且 q_ema_i ≥ boost_qmin → soft = 1，w 保持 w_geo × align_ratio
+未达标：soft = min(1, q_ema_i/gtmin)，w = w_geo × align_ratio（双重折损）
+```
+
+路径1 是持续质量证明（gtmin 关闭即 gtmin ≤ eps 时恒顶，且同样享受折损豁免）；路径2 解锁「几何居中但 q_ema 差一口气」的 conf 天花板锚，qmin 门槛防纯新面孔噪声顶升。折损豁免只给路径1：路径2 虽 soft=1 但 w 保持 align_ratio 折损，防多锚满值重新引入共享特征抬升、废框塌陷变慢。
 
 几何门控（两阶段相同）：
 
@@ -217,7 +234,7 @@ w_geo = clamp(1 − ρ² / gt_diag², 0, 1)
 | num_gt、num_pred 或 num_classes 为 0 | 全负样本；negMax 照常更新（无负样本记 0）；q_ema/q_align/score_ema 按各自 λ 衰减或重挂；target_weights 保持全 1（不填 falloff） |
 | topk_ <= 0 | 正常选择取不到人，饥饿 GT 走兜底 |
 | 类别越界 | score=0，但 (0+eps)^α 非零，候选对齐度极小仍可能被选中 |
-| q_ema 未挂载 | 阶段B soft 按 0 处理（拿不到顶升），负样本 w 全 1 |
+| q_ema 未挂载 | 阶段B soft 按 0 处理（路径1 拿不到顶升；路径2 还需 q≥boost_qmin，q=0 时仅 qmin=0 可命中），负样本 w 全 1 |
 | 该 GT 对全部锚点 IoU=0 | 兜底补不进，保持零正样本 |
 
 ### 5.8 诊断插桩（只读）
@@ -302,7 +319,7 @@ float observe_quality(const CqglwTaaAssigner& assigner, size_t anchor) {
 
 **Q：阶段A 和阶段B 到底差在哪？**
 
-门由 negMax 的 EMA 决定：ema_ 降到 top_boost_negmax 以下进阶段B。阶段A 选样看置信度记忆（score_ema），软标签用相对 IoU 分层压制废框；阶段B 选样看对齐度记忆（q_align），持续质量 q_ema 达标的锚点软标签顶到 1。
+门由 negMax 的 EMA 决定：ema_ 降到 top_boost_negmax 以下进阶段B。阶段A 选样看置信度记忆（score_ema），软标签用相对 IoU 分层压制废框；阶段B 选样看对齐度记忆（q_align），持续质量 q_ema 达标（路径1）或几何居中且有正样本历史（路径2）的锚点软标签顶到 1。
 
 **Q：assign 是 const，记忆怎么会变？**
 
@@ -314,7 +331,7 @@ float observe_quality(const CqglwTaaAssigner& assigner, size_t anchor) {
 
 **Q：为什么最佳锚的 soft 不是 1？**
 
-阶段A 的 soft 上限是该 GT 已选正样本的最大 IoU，公式表达的是"相对质量分层加线性下限"。想要 soft=1 的顶升语义要等阶段B 且 q_ema 达到 gtmin。
+阶段A 的 soft 上限是该 GT 已选正样本的最大 IoU，公式表达的是"相对质量分层加线性下限"。想要 soft=1 的顶升语义要等阶段B 且 q_ema 达到 gtmin（路径1），或 w_geo 与 q_ema 同时过门槛（路径2，见 §5.4）。
 
 **Q：记忆会跨样本串吗？**
 
@@ -327,3 +344,76 @@ float observe_quality(const CqglwTaaAssigner& assigner, size_t anchor) {
 **Q：topk 是越大越好吗？**
 
 不是。topk 决定每 GT 的正样本上限，过大时废框也会进正样本集，靠阶段A 的 soft 分层压梯度。配合 min_pos_iou 过滤低 IoU 候选、greedy_fallback 防饥饿 GT，三者要一起看。
+
+## 8. 基线固化（R-Geo 2026-10-19）
+
+> 本节固化 R-Geo 差分后的测试基线，供开发者对照与回归。R-Geo 缺省开启（`select_w_geo_gamma=1.0`、`w_geo_boost_enable=true`、`boost_no_align_dilute=true`），选样排序与阶段 B soft/w 行为相对 R-Geo 前**有意变更**。
+
+### 8.1 测试用例数基线（2026-10-19 全量质量门实测）
+
+| 测试 | 用例数 | 备注 |
+|------|--------|------|
+| `test_cqglw_taa_targeted` | **55** | A9 关路径2 专测路径1 三档 |
+| `test_cqglw_taa_size_select_probe` | **9** | γ=0 臂位级保旧 |
+| `test_cqglw_taa_cand_pool_probe` | **3** | 复刻已补 w_geo^γ |
+| `test_assigner_multigt_dose` | **15** | |
+| `test_yolov8_loss_targeted` | **38** | |
+| `test_yolov8_loss_multigt_dose` | **11** | |
+| `test_batch_grad_scale` | **4** | FNV 主金标 |
+| `test_yolov8_soft_probe` | **2** | |
+| `test_yolov8_assign_state` | **6** | |
+| `test_yolov8_config` | **8** | |
+| `test_assigner` | **40** | 5a/5c 关路径2 |
+| `test_yolov8_loss` | **34** | hex 已重标 |
+| `test_yolov8_ciou_probe` | **7** | |
+| `test_cqglw_taa_churn_probe` | **10** | S2 关 R-Geo |
+| `test_yolov8_e2e` | **6** | |
+| **合计** | **248** | 全绿 |
+
+### 8.2 FNV 金标（未漂移，原值有效）
+
+| 键 | 值 | 测试 |
+|----|-----|------|
+| `test_batch_grad_scale` bs1_golden_checksum | **`0xf14b8c5450fc0b08`** | 检测臂 FNV（SMALL 绑定，2026-10-12 重采后 R-Geo 仍未漂） |
+| `test_cqglw_taa_size_select_probe` T3 双臂互等 | 同上（γ=0 臂位级） | R-Geo 未触碰 size_select γ=0 语义 |
+
+> 旁证：R-Geo 只改选样排序键（乘 w_geo^γ），不改分母语义、不改负锚 BCE、不改 FNV 采样路径上的梯度公式——故 FNV 主金标稳定。
+
+### 8.3 hex 金标重标（test_yolov8_loss，选样序变更）
+
+R-Geo 使部分锚入选序改变 → 依赖具体分配结果的 hex 基线漂移。以下为 2026-10-19 重标值：
+
+| 用例 | 位置 | 旧值（R-Geo 前） | 新值（R-Geo 后） |
+|------|------|------------------|------------------|
+| `r6_neg_w1_bitwise_unchanged` | total | `41CB4D89` | **`41C81F2E`** |
+| `r6_neg_w1_bitwise_unchanged` | gv[43] | `3CA0D257` | **`3C51A0B2`** |
+| `neg_cls_denom_three_states` | t_zero | `41BE7475` | **`41BB3824`** |
+| `neg_cls_denom_three_states` | g_zero[1] (g43) | `3B471CCE` | **`3C51A0B2`** |
+
+**不变项（旁证「只动选样不动分母语义」）**：
+
+| 项 | 值 | 含义 |
+|----|-----|------|
+| gv[0] 缺省态 | `3C9D89D9` | 不随分配锚变的采样点 |
+| gv[0] neg_cls_denom=0 态 | `3B430C31` | 同上 |
+| num_pos | **13** | topk=13 仍取满 |
+| t_def ≠ t_zero | 区分力保持 | 三态语义未破坏 |
+
+### 8.4 测试适配口径（开发者须知）
+
+R-Geo 缺省开会对旧路径 1 金标产生遮蔽效应。新增/维护 soft 路径金标时：
+
+| 场景 | 适配 |
+|------|------|
+| 专测路径 1（q_ema 三档公式） | 显式 `w_geo_boost_enable=false` |
+| 专测冲突翻转 / 选样序敏感金标 | 显式 `select_w_geo_gamma=0` |
+| 探针复刻 assign 选样 | 复刻键须同步乘 `pow(w_geo, select_w_geo_gamma)`（γ>0 时） |
+| 回退 R-Geo 前行为 | `select_w_geo_gamma=0` + `w_geo_boost_enable=false` + `boost_no_align_dilute=false` |
+
+### 8.5 键计数口径（防文档漂移）
+
+| 口径 | 数值 | 说明 |
+|------|------|------|
+| loss 白名单 `assigner_keys` | **29 键** | 前 24 分配器 + 末 5 loss 侧 |
+| 分配器键 | **24 键** | 19 键 R-Geo 前 + 5 键 R-Geo（select_w_geo_gamma / w_geo_boost_enable / w_geo_boost_min / w_geo_boost_qmin / boost_no_align_dilute） |
+| `k_map_only_keys`（serialize） | **24 键** | 与分配器键一致 |

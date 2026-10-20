@@ -7,6 +7,9 @@
 //
 // 数值语义：与 detect_dataset.cpp 原 load_and_letterbox 逐位一致
 //（scale = img_size / max(w,h)，new_w/new_h 取整截断，pad 居中取整，padding 值 114/255）
+// 单一事实源：letterbox 几何元数据（scale/pad/orig/canvas）统一由
+// compute_letterbox_meta 推导，letterbox_bgr_to_nchw 内部调用该助手回填 meta——
+// 两者对同一输入的 meta 必须逐字段位级一致（见 compute_letterbox_meta 契约）。
 //
 // 设计约束：
 // - 不依赖 OpenCV（裸指针输入），USE_OPENCV 未启用时也可编译
@@ -39,6 +42,16 @@ struct pixel_box {
     float r = 0.0f;
     float b = 0.0f;
 };
+
+// 纯算术推导 letterbox 元数据（不接触像素，供无像素持有方——如异步推理的主线程
+// 提交侧——在 worker 侧做变换前先算出画布→原图映射供绘制，避免重复持帧）。
+// @param width    原图宽（像素）
+// @param height   原图高（像素）
+// @param img_size letterbox 目标尺寸（正方形画布边长）
+// @return 元数据；非法输入（宽高/目标尺寸 <= 0）返回填 0 的占位 meta
+// 契约：letterbox_bgr_to_nchw 回填的 meta 必须与本函数对同一 (width,height,img_size)
+// 的返回值逐字段位级一致（实现侧单一事实源：letterbox 内部调用本助手）。
+letterbox_meta compute_letterbox_meta(int width, int height, size_t img_size);
 
 // 正向 letterbox：HWC uint8 BGR 图 → NCHW float [0,1]（RGB、等比缩放、灰 114 居中 padding）
 // @param bgr      HWC 布局的 uint8 BGR 像素数据（行优先，长度 width*height*3）

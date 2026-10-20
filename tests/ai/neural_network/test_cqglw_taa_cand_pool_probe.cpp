@@ -21,6 +21,9 @@
 //                      阶段A 键=score_ema_[i][j]（A2，stage_a_score_ema λ 缺省 0 ⇒
 //                      逐位=本轮 score=sigmoid(pred_logit[class])）；阶段B 键=q_align_[i]
 //                      （对齐记忆滑窗，:369-388 先更新后选样；fresh 实例 =0.1×rep_align）。
+//                      R-Geo（select_w_geo_gamma 默认 1.0=线性乘）：键再 × w_geo^γ
+//                      （geo_weight=clamp(1−ρ²/gt_diag²,0,1)，居中锚优先）；
+//                      R1 size_select_gamma 默认 0 关闭 ⇒ 键不乘尺寸因子。
 //                      键只【排序】不筛人——topk 恒取满 min(13,|S3|)；
 //   S5 冲突归属     : :444（"order" 缺省：序号小的 GT 先到先得、已占跳过）⇒ |sel|≤|S4|；
 //   S6 贪心兜底     : :762-787  该 GT 正常选择后零正样本（gt_pos_count==0，:497-502）
@@ -59,6 +62,7 @@
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/training/assigner.h"
 #include "AI/neural_network/training/cqglw_taa_assigner.h"
+#include "AI/neural_network/core/ciou_geometry.h"
 // P4 r1 W3②：half round-trip ON 臂（合成 pred/scores 经 RNE 舍入）
 #include "AI/neural_network/core/fp16.h"
 
@@ -425,6 +429,18 @@ PhaseRep replicate(const CandData& d, bool phase_b,
     r.sel.assign(d.n_gt, {});
     r.fb.assign(d.n_gt, 0);
 
+    // R-Geo 选样键 w_geo 乘子（select_w_geo_gamma 默认 1.0=线性乘）：
+    // clamp(1 − ρ²/gt_diag², 0, 1)，ρ² 走 core::ciou_center_dist2 单源（同 assigner）。
+    auto geo_weight = [](const std::array<float, 4>& pb, const Target& gt) -> float {
+        const float pcx = (pb[0] + pb[2]) * 0.5f, pcy = (pb[1] + pb[3]) * 0.5f;
+        const float gcx = (gt.l + gt.r) * 0.5f, gcy = (gt.t + gt.b) * 0.5f;
+        const float rho2 = core::ciou_center_dist2(pcx, pcy, gcx, gcy);
+        const float gdx = gt.r - gt.l, gdy = gt.b - gt.t;
+        const float gt_diag2 = gdx * gdx + gdy * gdy;
+        if (gt_diag2 <= 1e-9f) return 1.0f;
+        return std::min(1.0f, std::max(0.0f, 1.0f - rho2 / gt_diag2));
+    };
+
     // 阶段B 选样键：fresh 实例 q_align_ 全 0 → 更新 = (1-λ)·rep_align，λ=0.9f
     // （表达式与 :386 位级同式，保证与 assign() 排序位级一致）
     std::vector<float> q_align(d.n_pred, 0.0f);
@@ -439,13 +455,16 @@ PhaseRep replicate(const CandData& d, bool phase_b,
     }
 
     // S4+S5：'order' 分支（:426-451）——GT 升序、键降序、已占跳过、取满 topk
+    // R-Geo：键再 × w_geo^1.0（默认 select_w_geo_gamma=1.0；size_select_gamma 默认 0 不乘）
     std::vector<int> gt_pos(d.n_gt, 0);
     for (size_t j = 0; j < d.n_gt; ++j) {
         std::vector<std::pair<float, size_t>> cand;
         cand.reserve(d.s3[j].size());
-        for (int i : d.s3[j])
-            cand.emplace_back(phase_b ? q_align[size_t(i)] : d.score[size_t(i)][j],
-                              size_t(i));
+        for (int i : d.s3[j]) {
+            float key = phase_b ? q_align[size_t(i)] : d.score[size_t(i)][j];
+            key *= geo_weight(preds[size_t(i)], gts[j]);  // select_w_geo_gamma 默认 1.0
+            cand.emplace_back(key, size_t(i));
+        }
         std::sort(cand.begin(), cand.end(),
                   [](const auto& a, const auto& b) { return a.first > b.first; });
 

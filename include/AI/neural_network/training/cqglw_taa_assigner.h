@@ -4,7 +4,9 @@
 //                  但 soft 改**相对质量分层 IoU**（(iou/best)^γ×best）——废框与次优
 //                  样本被幂次压沉拿不到梯度，正样本总质量回落（自然退化）；
 //   阶段B（门开）：negMax EMA 降下来后引入对齐得分 align 做 Top-K 选择与损失加权，
-//                  并对**持续高质量**（per-anchor q_ema ≥ gtmin）的锚点做置信度顶升。
+//                  并对**持续高质量**（per-anchor q_ema ≥ gtmin，路径1）或**几何居中且
+//                  有正样本历史**（w_geo ≥ boost_min 且 q ≥ boost_qmin，路径2，R-Geo R2）
+//                  的锚点做置信度顶升。
 //
 // ─── 状态机（assign() 为 const，mutable 成员沿用旧 top_boost 的一步滞后语义）───
 //   成员：ema_ = 1.0、last_neg_max_ = 1.0（初值 1.0 = 门关，保护前期训练）。
@@ -30,6 +32,10 @@
 //     乘（阶段B 键 q_align 虽是 per-anchor，f 依赖 (pred_i, gt_j) 对故仍在 GT 循环内
 //     乘）；**只改 S4 排序**，不动成员资格（S1-S3）、贪心兜底、记忆状态机、
 //     w_geo/soft/t、min_pos_iou 过滤；γ≤0 调用点早退 ⇒ 热路径零运算。
+//   选样键 w_geo 乘子（select_w_geo_gamma，R-Geo；默认 1.0 = 线性乘）：上述键
+//     再 × w_geo^γ（w_geo 现场算，geo_weight 单源）——居中锚优先入选、偏心废框
+//     更难进 topk；0 = 关闭（调用点早退，不调 geo_weight/pow 位级保旧）；
+//     同样**只改 S4 排序**，soft/w 消费公式不动。
 //   冲突归属（键 conflict_rule，缺省 "order"）：
 //     "order"：已分配跳过（序号小的 GT 先到先得——现行为，位级保旧）；
 //     "iou"：每 GT 独立按选样键取 topk（不做已占跳过，允许集合重叠），被 ≥2 个
@@ -102,10 +108,16 @@
 //          全程无 A→B 切换日志），已弃用；选样键（score）不变——废框进得来，
 //          但进来拿不到梯度。
 //          w_i    = w_geo
-//   阶段B：soft_i = min(1, q_ema_i/gtmin)（per-anchor **持续质量 EMA**，跨步记忆：
-//          先用截至上一轮的记忆算 soft，本轮 IoU 再进记忆供下轮用；
-//          新面孔单轮 align 再高也顶不上去，两个持续好框换人时按当轮 align 平滑过渡）
-//          w_i    = w_geo · (align_i / best_align_gt)
+//   阶段B：soft_i = 双路径（R-Geo R2）：
+//          路径1（原）：q_ema_i ≥ gtmin → soft = 1（per-anchor **持续质量 EMA**，跨步记忆：
+//             先用截至上一轮的记忆算 soft，本轮 IoU 再进记忆供下轮用；
+//             新面孔单轮 align 再高也顶不上去，两个持续好框换人时按当轮 align 平滑过渡）
+//          路径2（新）：w_geo_boost_enable 且 w_geo ≥ w_geo_boost_min 且 q_ema_i ≥ w_geo_boost_qmin
+//             → soft = 1（几何居中 + 有正样本历史；qmin 门槛防纯新面孔噪声顶升）；
+//          未达标锚 soft_i = min(1, q_ema_i/gtmin)（gtmin ≤ eps 关闭时恒 1 走路径1）
+//          w_i    = 路径1 且 boost_no_align_dilute → w_geo（去 align_ratio 折损，只受几何门控）；
+//                   路径2 / 未达标 → w_geo · (align_i / best_align_gt)（保持双重折损，
+//                   防多锚满值重新引入共享特征抬升→废框塌陷变慢）
 //
 // ─── 持续质量记忆 q_ema（mutable；assign() 为 const）───
 //   每 anchor 一条：正样本 q_ema_i = β·q_ema_i + (1−β)·iou_i（贪心兜底补入的也算正样本），
@@ -143,7 +155,11 @@
 //          仍拿不到顶格梯度；中心漂远的框另有 w_geo 下压（t = soft×w、box/DFL×w
 //          同步衰减）。
 //   阶段B：持续质量达标（q_ema≥gtmin）的 anchor → t = 1 × w_geo × align比（顶升；
-//          恰好完美居中且 ρ=0 时 = 1；中心偏出时随 w_geo 同步封顶）。
+//          恰好完美居中且 ρ=0 时 = 1；中心偏出时随 w_geo 同步封顶）；
+//          路径1 且 boost_no_align_dilute 时 t = 1 × w_geo（去 align_ratio 折损——
+//          多锚持续好框不再被 align 比稀释，只受几何门控）；路径2（w_geo≥boost_min
+//          且 q≥boost_qmin，开关 w_geo_boost_enable）soft=1 但 w 保持 align_ratio
+//          双重折损（居中新锚拿到 soft=1 又不引入多锚满值抬升）。
 //
 // ─── 贪心兜底（替代曾删掉的 loss 侧兜底；R3a 逐 GT 化）───
 //   阶段选择后逐 GT 检查：该 GT 自己一个正样本都没有（正常选择里其候选全被序号
@@ -179,7 +195,7 @@
 //     落选」的零监督区负样本（is_cand 额外要求 IoU>0 ⇒ 恰把目标负样本排除）。
 //     只影响 6b 步负样本权重填充，正样本/兜底/状态机一律不动。
 //
-// 参数（configure 键，19 键全开）：
+// 参数（configure 键，24 键全开）：
 //   topk(13) alpha(0.5) beta(6.0) eps(1e-9)
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
 //   boost_ema(0.9) soft_gamma(6.0)（阶段A soft 质量分层幂次 γ）
@@ -217,6 +233,21 @@
 //     （S1-S3）、min_pos_iou 过滤、贪心兜底、w_geo/soft/t、记忆状态机；
 //     0 = 关闭（缺省，调用点早退 ⇒ 热路径零运算位级保旧；实验臂 0/0.5/1.0）；
 //     <0 或 NaN 拒收保 0（负 γ 使 f>1 反向放大超尺寸 pred，语义颠倒），上限不设）
+//   select_w_geo_gamma(1.0)（R-Geo 选样键 w_geo 幂次 γ：两阶段选样键（阶段A =
+//     score_ema、阶段B = q_align）在尺寸因子之后再乘 w_geo^γ（w_geo 现场算，
+//     geo_weight 单源）——居中锚优先入选、偏心废框更难进 topk；**只改 S4 排序键**，
+//     不动成员资格/兜底/记忆/soft/w 消费；0 = 关闭（调用点早退 ⇒ 不调 geo_weight
+//     与 pow，热路径零运算位级保旧）；<0 或 NaN 拒收保 0（负 γ 使 w_geo^γ>1 反向
+//     放大偏心锚，排序颠倒），上限不设；默认 1.0 = 线性乘）
+//   w_geo_boost_enable(true)（R-Geo 阶段B soft=1 的 w_geo 门开关：false = 关闭走
+//     原 q_ema 路径；**R2 消费，R1 仅接入配置**）
+//   w_geo_boost_min(0.8)（R-Geo w_geo 顶升门槛——居中程度下限，值域 [0,1]，
+//     非法拒收保 0.8；**R2 消费，R1 仅接入配置**）
+//   w_geo_boost_qmin(0.1)（R-Geo w_geo 顶升最低 q_ema——风险规避：须有正样本历史，
+//     值域 [0,1)（>=1 使路径 2 永不命中无意义），非法拒收保 0.1；
+//     **R2 消费，R1 仅接入配置**）
+//   boost_no_align_dilute(true)（R-Geo q_ema 达标锚去 align_ratio 折损：false =
+//     保持折损；**R2 消费，R1 仅接入配置**）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -275,6 +306,11 @@ public:
     int monitor_interval() const { return monitor_interval_; }                  // 分配聚合监控节流（0=关闭，默认）
     float min_pos_iou() const { return min_pos_iou_; }                          // 正样本 IoU 下限（0=关闭）
     float size_select_gamma() const { return size_select_gamma_; }              // R1 选样键尺寸因子幂次 γ（0=关闭缺省位级保旧）
+    float select_w_geo_gamma() const { return select_w_geo_gamma_; }            // R-Geo 选样键 w_geo 幂次 γ（1.0=线性乘；0=关闭位级保旧）
+    bool w_geo_boost_enable() const { return w_geo_boost_enable_; }             // R-Geo 阶段B soft=1 的 w_geo 门开关（R2 消费；默认 true）
+    float w_geo_boost_min() const { return w_geo_boost_min_; }                  // R-Geo w_geo 顶升门槛（居中程度；默认 0.8）
+    float w_geo_boost_qmin() const { return w_geo_boost_qmin_; }                // R-Geo w_geo 顶升最低 q_ema（须有正样本历史；默认 0.1）
+    bool boost_no_align_dilute() const { return boost_no_align_dilute_; }       // R-Geo q_ema 达标锚去 align_ratio 折损（R2 消费；默认 true）
     // A→B 阶段切换累计次数（诊断插桩用；每次 ema_ 由「门关」跨到「门开」+1）
     int phase_switch_count() const { return phase_switch_count_; }
     // 阶段A 内 assign 累计次数（废框普查心跳计数；供测试断言计数增长）
@@ -382,6 +418,11 @@ private:
     int monitor_interval_ = 0;       // 分配聚合监控节流：每 N 次 assign 打一条 MONITOR；0=完全关闭（默认，零日志零行为变化）
     float min_pos_iou_ = 0.0f;       // 正样本 IoU 下限：阶段A/B 选样时 IoU<该值的候选不进正样本集（order/iou 两分支同）；贪心兜底不受此键过滤；0=关闭（缺省位级保旧）；[0,1]，非法拒收保 0
     float size_select_gamma_ = 0.0f; // R1 选样键尺寸因子幂次 γ：两阶段选样键乘 f=min(1,(gt_area/pred_area)^γ)（只改 S4 排序，per-(anchor,GT) 在 GT 选样循环内乘）；0=关闭（缺省位级保旧，调用点早退热路径零运算）；<0/NaN 拒收保 0，上限不设
+    float select_w_geo_gamma_ = 1.0f;   // R-Geo 选样键 w_geo 幂次 γ（默认 1.0=线性乘；0=关闭位级保旧）
+    bool w_geo_boost_enable_ = true;    // R-Geo 阶段B soft=1 的 w_geo 门开关（默认 true；false=关闭走原 q_ema 路径）
+    float w_geo_boost_min_ = 0.8f;      // R-Geo w_geo 顶升门槛（居中程度；默认 0.8）
+    float w_geo_boost_qmin_ = 0.1f;     // R-Geo w_geo 顶升最低 q_ema（风险规避：须有正样本历史；默认 0.1）
+    bool boost_no_align_dilute_ = true; // R-Geo q_ema 达标锚去 align_ratio 折损（默认 true；false=保持折损）
 
     // ─── 状态机（mutable：assign() 为 const）───
     mutable float ema_ = 1.0f;           // negMax 的 EMA；初值 1.0 = 门关，保护前期

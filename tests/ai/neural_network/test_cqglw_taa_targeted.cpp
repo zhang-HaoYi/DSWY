@@ -280,12 +280,15 @@ DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_a_w_geo_degenerate_gt_returns_one) {
 //   段2 换 box=GT(iou=1)：轮4 soft=0.4375/0.5=0.875 → 轮5 q=0.71875>gtmin
 //              ⇒ ratio 1.4375 → 封顶 1.0（>gtmin 档）
 //   单锚 w 恒 = w_geo(ρ=0)=1 × align/best(=1) = 1
+//   R2 双路径：默认 w_geo_boost_enable=true 时路径2（w_geo≥0.8∧q≥0.1）会把
+//   本例居中锚 soft 恒顶为 1，遮蔽路径1 三档公式——本金标关路径2 专测路径1。
 DEBUG_TEST_F(cqglw_targeted_fixture, cqglw_a_phase_b_soft_three_tiers) {
     CqglwTaaAssigner a;
     std::map<std::string, std::any> p;
     p["top_boost_negmax"] = 1.01;   // ema 初值 1.0 < 1.01 恒真 ⇒ 首轮阶段B
     p["boost_ema"] = 0.5;           // β=0.5
     p["top_boost_gtmin"] = 0.5;
+    p["w_geo_boost_enable"] = false;  // 关路径2，专测路径1 三档公式（R2）
     a.configure(p);
 
     std::vector<std::pair<float, float>> c = {{0.5f, 0.5f}};

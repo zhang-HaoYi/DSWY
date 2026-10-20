@@ -9,6 +9,8 @@
 //    q_align 在 align 算完后、选样前先更新（λ=align_ema 默认 0.9），选样键由历史主导），
 //    两阶段选样键均可再乘尺寸因子 f = min(1, (gt_area/pred_area)^γ)（键
 //    size_select_gamma，缺省 0=关闭早退位级保旧——只改排序，不动成员资格/兜底/记忆），
+//    选样键可再乘 w_geo^γ（键 select_w_geo_gamma，默认 1.0=线性乘，0=关闭早退
+//    位级保旧——只改排序，居中锚优先入选、偏心废框更难进 topk），
 //    每 GT 取 topk（min_pos_iou>0 时 IoU<该阈值的候选不进选样集——order/iou 两
 //    conflict 分支同；贪心兜底不过滤，饥饿 GT 照常补 1 锚防零正样本）；冲突归属按
 //    conflict_rule（"order"=先到先得已占跳过缺省保旧、
@@ -18,7 +20,11 @@
 //    （相对质量分层 + 线性下限——压正样本总质量回落旧版量级、同时抬住可见锚不跌破
 //    检测线；γ=soft_gamma 默认 6.0、floor=soft_floor 默认 0.5（0=关闭下限退化 R4）；
 //    兜底在其后单独给 soft=iou（R3a，不经 soft 公式），w = w_geo
-//    阶段B soft = min(1, q_ema_i/gtmin)（per-anchor 持续质量 EMA），w = w_geo × align/best_align_gt
+//    阶段B soft 双路径 = 路径1 q_ema_i≥gtmin → 1（per-anchor 持续质量 EMA）∨
+//    路径2 w_geo_boost_enable 且 w_geo≥w_geo_boost_min 且 q_ema_i≥w_geo_boost_qmin → 1
+//    （几何居中+有正样本历史，qmin 门槛防新面孔噪声；其余 min(1, q_ema_i/gtmin)），
+//    w：路径1 且 boost_no_align_dilute → w_geo（去 align_ratio 折损，只受几何门控），
+//    路径2/未达标 → w_geo × align/best_align_gt（保持双重折损防多锚满值）
 //    w_geo = GT 对角线归一 clamp(1 − ρ²/gt_diag², 0, 1)（stop-gradient，反向当常量）
 // 4. 贪心兜底（R3a 逐 GT）：正常选择后【该 GT 自身】零正样本（不再要求全局
 //    num_pos==0）且有 GT 且开关开 → 为它单独取 IoU 最大未占用 anchor（soft=iou、w=1）
@@ -40,11 +46,12 @@ namespace AI::neural_network::training {
 // ─── configure：从参数 map 读取配置 ───
 //
 // 【可调常量审计（配置驱动完备性，逐项结论）】
-// 用户可调参数（下列 19 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发
-// （R2 2026-10-07 白名单已补齐 = 24 键中的 19 个分配器键，与本清单逐项一致；
-//  +min_pos_iou 为第 18 个分配器键，+size_select_gamma 为第 19 个（R1），白名单/
-//  序列化两数组同步 +1）：
-//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / stage_a_score_ema / conflict_rule / falloff_boost / falloff_skip_starved_gt / monitor_interval / min_pos_iou / size_select_gamma
+// 用户可调参数（下列 24 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发
+// （R2 2026-10-07 白名单已补齐 = 29 键中的 24 个分配器键，与本清单逐项一致；
+//  +min_pos_iou 为第 18 个分配器键，+size_select_gamma 为第 19 个（R1），
+//  +select_w_geo_gamma/w_geo_boost_enable/w_geo_boost_min/w_geo_boost_qmin/
+//  boost_no_align_dilute 为第 20-24 个（R-Geo R1），白名单/序列化两数组同步 +5）：
+//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / stage_a_score_ema / conflict_rule / falloff_boost / falloff_skip_starved_gt / monitor_interval / min_pos_iou / size_select_gamma / select_w_geo_gamma / w_geo_boost_enable / w_geo_boost_min / w_geo_boost_qmin / boost_no_align_dilute
 // 源码内其余字面量逐一判定为**不开放**（理由如下，勿改）：
 //   • geo_weight 的 gt_diag² ≤ eps_ 退化判断 —— 复用可配置成员 eps_（非字面量）✓
 //   • 阶段A soft 基准门 `!(best_gt > 0.0f)`（assign 内）—— 数学护栏·不开放：
@@ -158,6 +165,19 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     // 超尺寸 pred 键值，排序语义颠倒）；NaN 经 !(a>=0) 模式一并拒收保 0；上限不设
     //（γ 越大对超尺寸 pred 压制越强，pow 下溢为 0 只是排序垫底，无越界风险）。
     if (!(size_select_gamma_ >= 0.0f)) size_select_gamma_ = 0.0f;
+    read_float("select_w_geo_gamma", select_w_geo_gamma_);   // R-Geo 选样键 w_geo 幂次 γ（默认 1.0=线性乘）
+    // 值域 [0,+∞)：0 合法=关闭（选样键不乘 w_geo，调用点早退位级保旧）；
+    // <0 非法拒收保 0（负 γ 使 w_geo^γ>1 反向放大偏心锚，排序颠倒）；
+    // NaN 经 !(a>=0) 一并拒收；默认 1.0=线性乘。
+    if (!(select_w_geo_gamma_ >= 0.0f)) select_w_geo_gamma_ = 0.0f;
+    read_bool("w_geo_boost_enable", w_geo_boost_enable_);   // 默认 true
+    read_float("w_geo_boost_min", w_geo_boost_min_);        // R-Geo w_geo 顶升门槛（居中程度）
+    // 值域 [0,1]：非法拒收保 0.8
+    if (!(w_geo_boost_min_ >= 0.0f && w_geo_boost_min_ <= 1.0f)) w_geo_boost_min_ = 0.8f;
+    read_float("w_geo_boost_qmin", w_geo_boost_qmin_);      // R-Geo w_geo 顶升最低 q_ema（须有正样本历史）
+    // 值域 [0,1)：非法拒收保 0.1（>=1 使路径 2 永不命中，无意义）
+    if (!(w_geo_boost_qmin_ >= 0.0f && w_geo_boost_qmin_ < 1.0f)) w_geo_boost_qmin_ = 0.1f;
+    read_bool("boost_no_align_dilute", boost_no_align_dilute_);   // 默认 true（R2 消费）
 }
 
 // ─── 内部 sigmoid（数值稳定）───
@@ -447,6 +467,10 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     // min(1, (gt_area/pred_area)^γ)——per-(anchor,GT) 对在本 GT 循环内乘（阶段B 键
     // 虽是 per-anchor，f 依赖 (pred_i, gt_j) 对故仍在 GT 循环内乘）；只改排序键，
     // γ≤0 调用点早退（乘法与 f 计算零发生 ⇒ 位级保旧），不动成员资格/兜底/记忆。
+    // R-Geo w_geo 乘子（select_w_geo_gamma，默认 1.0=线性乘，0=关闭）：尺寸因子之后
+    // 上述键再 × w_geo^γ（geo_weight 现场算，per-(anchor,GT) 对故同样在 GT 循环内乘）
+    // ——居中锚优先入选、偏心废框更难进 topk；γ=0 调用点早退（geo_weight 与 pow 零
+    // 发生 ⇒ 位级保旧）；**只改 S4 排序键**，soft/w 消费公式一字不动。
     // w/soft 消费仍用本轮 align（下方第 3 步），只有选样键换。
     // min_pos_iou 过滤（缺省 0 = 关闭，候选 iou>0 ⇒ `iou < 0` 恒假 = 空操作位级保旧）：
     // 只作用于下方两分支的**选样集成员资格**（cand 构建行），绝不改 is_cand——
@@ -467,6 +491,11 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                 // R1 尺寸因子：只乘排序键（γ≤0 早退 ⇒ 键与旧值逐位同 ⇒ 位级保旧）
                 if (size_select_gamma_ > 0.0f)
                     key *= size_select_factor(pred_boxes[i], gt_targets[j]);
+                // R-Geo 选样键 w_geo 乘子：居中锚优先入选、偏心废框更难进 topk；
+                // γ=0 调用点早退（热路径零运算位级保旧）；w_geo 现场算（轻量：数次浮点运算）。
+                if (select_w_geo_gamma_ > 0.0f) {
+                    key *= std::pow(geo_weight(pred_boxes[i], gt_targets[j]), select_w_geo_gamma_);
+                }
                 cand.emplace_back(key, i);
             }
             std::sort(cand.begin(), cand.end(),
@@ -501,6 +530,11 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                 // R1 尺寸因子：只乘排序键（γ≤0 早退 ⇒ 键与旧值逐位同 ⇒ 位级保旧）
                 if (size_select_gamma_ > 0.0f)
                     key *= size_select_factor(pred_boxes[i], gt_targets[j]);
+                // R-Geo 选样键 w_geo 乘子：居中锚优先入选、偏心废框更难进 topk；
+                // γ=0 调用点早退（热路径零运算位级保旧）；w_geo 现场算（轻量：数次浮点运算）。
+                if (select_w_geo_gamma_ > 0.0f) {
+                    key *= std::pow(geo_weight(pred_boxes[i], gt_targets[j]), select_w_geo_gamma_);
+                }
                 cand.emplace_back(key, i);
             }
             std::sort(cand.begin(), cand.end(),
@@ -683,21 +717,44 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                 pa_waste_sum_t += t_a;
             }
         } else {
-            // 阶段B：soft = per-anchor 持续质量标量 min(1, q_ema_i/gtmin)。
-            // 语义：该 anchor 自己的历史质量 EMA ≥ gtmin 才拿 soft=1 —— 新面孔单轮
-            // align 再高也顶不上去（顶废框不可能）；两个持续好框换人时双方 q_ema 都高，
-            // t 按当轮 align 平滑过渡（顶框换人的飘逸消失）。
+            // 阶段B soft 双路径（R-Geo R2）：
+            //   路径1（原）：q_ema ≥ gtmin → soft=1（持续质量证明——该 anchor 自己的
+            //     历史质量 EMA 达标；新面孔单轮 align 再高也顶不上去，两个持续好框
+            //     换人时双方 q_ema 都高，t 按当轮 align 平滑过渡）。
+            //   路径2（新）：w_geo_boost_enable 且 w_geo ≥ boost_min 且 q ≥ boost_qmin
+            //     → soft=1（几何居中 + 有正样本历史——qmin 门槛防纯新面孔噪声顶升；
+            //     解锁「居中但 q_ema 尚差一口气」的 conf 天花板锚）。
+            // 路径1 的 w 去 align_ratio 折损（boost_no_align_dilute 开时）：只受几何
+            // 门控；路径2 / 未达标锚保持 w = w_geo × align_ratio 双重折损（防多锚满值
+            // 重新引入共享特征抬升→废框塌陷变慢——折损豁免只给路径1 防多锚满值）。
             // q_ema_ 更新在本 assign 结尾（soft 之后）：本处用截至上一轮的记忆算 soft，
-            // 本轮 IoU 进记忆供下轮用。首帧/记忆未挂载按 0（记忆未起，soft<1）。
-            float soft_b = 1.0f;
-            if (gtmin_ > eps_) {
-                const float q = (q_ema_.size() == num_pred) ? q_ema_[i] : 0.0f;
-                soft_b = std::min(1.0f, q / gtmin_);
+            // 本轮 IoU 进记忆供下轮用。首帧/记忆未挂载按 0（记忆未起 soft<1；
+            // 例外：用户配 qmin=0 时路径2 仍可命中——见手册边界表）。
+            const float q = (q_ema_.size() == num_pred) ? q_ema_[i] : 0.0f;
+            float soft_b;
+            bool path_q = false;   // 路径1：q_ema 达标（兼管 gtmin 关闭时的恒顶语义）
+            if (gtmin_ <= eps_) {
+                soft_b = 1.0f;     // gtmin 关闭 → 恒顶（现行为，位级保旧）
+                path_q = true;
+            } else {
+                path_q = (q >= gtmin_);
+                // 路径2 三门槛：开关开 且 几何居中达标 且 有正样本历史（防新面孔噪声）
+                const bool path_geo = w_geo_boost_enable_
+                                   && (w_geo >= w_geo_boost_min_)
+                                   && (q >= w_geo_boost_qmin_);
+                soft_b = (path_q || path_geo) ? 1.0f : std::min(1.0f, q / gtmin_);
             }
             result.target_scores[i] = soft_b;
-            // w = w_geo × (align_i / best_align_gt)（最佳 anchor 因子 = 1；不变）
+            // w：路径1（含 gtmin 关闭恒顶）且 boost_no_align_dilute → 只受 w_geo 门控
+            // （去 align_ratio 折损）；路径2 / 未达标锚保持 w_geo × align_ratio 双重折损。
+            // w_geo 复用循环体开头已算值（CIoU 中心距门控单源），不重复计算。
             const float denom = std::max(best_align_gt[j], eps_);
-            result.target_weights[i] = w_geo * std::min(1.0f, align[i][j] / denom);
+            const float align_ratio = std::min(1.0f, align[i][j] / denom);
+            if (boost_no_align_dilute_ && path_q) {
+                result.target_weights[i] = w_geo;
+            } else {
+                result.target_weights[i] = w_geo * align_ratio;
+            }
             // MONITOR 聚合（mon_print 才动；w_geo 记 CIoU 门控现场值——align 比不计入，
             // t 记最终有效目标 soft×w 即 target_scores×target_weights）
             if (mon_print) {
@@ -734,28 +791,41 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         }
     }
 
-    // ── 诊断插桩 ④：阶段B 顶升观察（仅日志；任一正样本 soft_B==1.0 即 q_ema≥gtmin 触发顶升）──
-    // 判据用**新 per-anchor soft_B 公式**（读 q_ema_，与上方 soft 计算同源同记忆时刻）；
+    // ── 诊断插桩 ④：阶段B 顶升观察（仅日志；任一正样本 soft_B==1.0 即顶升——路径1
+    //    q_ema≥gtmin 或 路径2 w_geo≥boost_min 且 q≥boost_qmin，与主路径同判据）──
+    // 判据用**新 per-anchor soft_B 双路径公式**（读 q_ema_，与上方 soft 计算同源同
+    // 记忆时刻、同 w_geo 门槛——经 phase_b_soft 局部镜像共享，防两处逻辑漂移）；
     // 首次出现顶升的阶段B assign 打一条 _log（D3 修复：_inf 不落盘）列出被顶 anchor 的
     // q_ema/gtmin/soft 与网格中心（cx/cy）、所分配 GT 的 IoU，之后不再打。
     // [P2-6] detail 字符串只在**将要打印**时才拼：未顶升的 phase-B 轮次（占绝大多数）
     // 只做标量判定就退出，避免每轮都白拼一次 detail。
     if (phase_b && !boost_logged_) {
-        const bool q_valid = (q_ema_.size() == num_pred);   // 首帧记忆未挂载 → 全 0 → 不可能顶升
+        const bool q_valid = (q_ema_.size() == num_pred);   // 首帧记忆未挂载 → 全 0 → 通常不顶升（qmin=0 时路径2 仍可命中）
+        // 阶段B soft 双路径的诊断镜像（与主路径 3. 段完全同式：gtmin 关闭恒顶 /
+        // 路径1 q_ema≥gtmin / 路径2 三门槛 enable 且 w_geo≥min 且 q≥qmin；
+        // 正样本恒有有效 gt_inds，防御越界时 w_geo 门控按不命中处理）
+        auto phase_b_soft = [&](size_t i) -> float {
+            const float q = (q_valid ? q_ema_[i] : 0.0f);
+            if (gtmin_ <= eps_) return 1.0f;   // gtmin 关闭 → 恒顶（现行为）
+            const bool path_q = (q >= gtmin_);
+            const size_t j = static_cast<size_t>(result.target_gt_inds[i]);
+            const bool path_geo = w_geo_boost_enable_
+                               && (j < num_gt)
+                               && (geo_weight(pred_boxes[i], gt_targets[j]) >= w_geo_boost_min_)
+                               && (q >= w_geo_boost_qmin_);
+            return (path_q || path_geo) ? 1.0f : std::min(1.0f, q / gtmin_);
+        };
         bool any_boost = false;
         for (size_t i = 0; i < num_pred && !any_boost; ++i) {
             if (!is_pos[i]) continue;
-            float soft_b = 1.0f;
-            if (gtmin_ > eps_) soft_b = std::min(1.0f, (q_valid ? q_ema_[i] : 0.0f) / gtmin_);
-            if (soft_b == 1.0f) any_boost = true;
+            if (phase_b_soft(i) == 1.0f) any_boost = true;
         }
         if (any_boost) {
             std::string detail;   // 确认要打印了才拼
             for (size_t i = 0; i < num_pred; ++i) {
                 if (!is_pos[i]) continue;
                 const float q = (q_valid ? q_ema_[i] : 0.0f);
-                float soft_b = 1.0f;
-                if (gtmin_ > eps_) soft_b = std::min(1.0f, q / gtmin_);
+                const float soft_b = phase_b_soft(i);   // 与主路径一致的双路径 soft
                 // anchor 网格中心（与候选判定同口径：缺省回退 pred_box 中点）
                 float cx, cy;
                 if (i < anchor_centers.size()) {

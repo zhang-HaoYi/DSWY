@@ -5,6 +5,45 @@
 **最新版本**: 1.14.34
 **更新日期**: 2026-10-19
 
+## [Unreleased] - 2026-10-19（CQGLW_TAA R-Geo：w_geo 压入选样与阶段B conf 顶升）
+
+> 本段汇总 CQGLW_TAA 分配器 **R-Geo 差分**（R1 5 键+选样 w_geo^γ → R2 阶段B soft 双路径+路径1 折损豁免）：针对「软目标教出来的置信度天花板」（推理 conf 0.33~0.66 = 校准到 `t=soft×w`）的结构性修复。设计审查结论：阶段 A soft≤IoU 是压废框的有意设计；阶段 B soft=1 顶升是配套逃逸口但条件苛刻（三条件链 + 每 GT 仅 1 锚满值 + align_ratio 多锚稀释）。R-Geo 用中心距几何权重 w_geo 同时改善 A 选样与 B 顶升。两轮「实现者→静态质量门」+ 全量质量门 15 套件 248 用例绿，无真 bug。
+
+### ✨ Added
+
+- **feat(nn) · R-Geo 5 配置键**（`cqglw_taa_assigner.{h,cpp}` + `yolov8_loss.cpp` 白名单 24→**29 键**）：
+  - `select_w_geo_gamma`（默认 **1.0**=线性乘开，0=关闭位级保旧）——选样键再乘 `w_geo^γ`；A/B 两阶段 order/iou 两分支对称；γ=0 调用点早退热路径零运算
+  - `w_geo_boost_enable`（默认 true）/ `w_geo_boost_min`（默认 0.8）/ `w_geo_boost_qmin`（默认 0.1）——阶段 B soft=1 的 w_geo 门三件套（R2 消费）
+  - `boost_no_align_dilute`（默认 true）——路径 1（q_ema≥gtmin）去 align_ratio 折损（R2 消费）
+  - ⚠️ **`select_w_geo_gamma` 缺省 1.0=开**（与 `size_select_gamma` 缺省 0 先例相反）——缺省即改选样排序，属有意行为变更
+- **feat(nn) · 阶段 B soft 双路径 + 路径 1 折损豁免**（R2）：
+  - 路径 1（原）：`q_ema ≥ gtmin` → soft=1，且 `boost_no_align_dilute` 开时 **w=w_geo**（去 align_ratio 折损，多锚可达 t=w_geo≈0.75-1.0）
+  - 路径 2（新）：`w_geo_boost_enable ∧ w_geo≥boost_min ∧ q≥qmin` → soft=1，但 w 保持 `w_geo×align_ratio` 折损——qmin=0.1 要求正样本历史防纯新面孔噪声顶升
+  - 风险规避：折损豁免只给路径 1（防多锚满值→共享特征抬升→废框塌陷变慢）；路径 2 顶升面受 boost_min=0.8 收紧
+  - 顶升观察日志经局部 lambda `phase_b_soft` 与主路径单源收敛（防两处逻辑漂移）
+
+### 🔄 Changed
+
+- 选样键（A=score_ema / B=q_align）缺省再乘 `w_geo^1.0`——居中锚优先入选、偏心废框更难进 topk；阶段 A 专职压废框语义不变（soft 公式零改动），好框靠惯性不致过低
+- loss 白名单 `assigner_keys` 24→29 键、`k_map_only_keys` 19→24 键（+5 R-Geo 键）；serialize 回环同步
+- 手册 `cqglw_taa_assigner.md`：键表 +5、阶段 B 双路径 §5.4、**基线固化节**（FNV/hex 新旧值与旁证）
+
+### 📊 验证
+
+- 静态质量门两轮：R1 21 项 PASS（零 P0/P1）、R2 20 项 PASS（零 P0/P1）
+- **全量质量门 15 套件 248 用例全绿**（Release）：targeted 55 / size_select 9 / cand_pool 3 / multigt_dose 15+11 / loss_targeted 38 / batch_grad_scale 4 / soft_probe 2 / assign_state 6 / config 8 / assigner 40 / yolov8_loss 34 / ciou_probe 7 / churn 10 / e2e 6
+- **FNV 主金标未漂移**：`test_cqglw_taa_size_select_probe` FNV 与 `test_batch_grad_scale` FNV `0xf14b8c5450fc0b08` 原值（γ=0 臂位级保旧仍成立）
+- **hex 金标重标 4 处**（`test_yolov8_loss`，选样序变更非公式错）：`r6_neg_w1` total `41CB4D89→41C81F2E`、gv[43] `3CA0D257→3C51A0B2`；`neg_cls_denom_three_states` t_zero `41BE7475→41BB3824`、g_zero[1] `3B471CCE→3C51A0B2`；旁证 gv[0]/num_pos 不变
+- 5 处测试适配预期行为变更（显式开关隔离路径 1 金标 / 探针复刻补 w_geo^γ）
+- 构建顺带：3 目标补链 dx12（RHI 符号面）、`async_inference_engine.cpp` 预存编译错误小修
+
+### 📌 挂账 / 注意
+
+- **未提交**——R1+R2+质量门适配均在工作树，待用户审阅后提交
+- R2 路径 2 默认开对旧 soft 路径 1 金标有遮蔽效应——后续新增 soft 金标须显式 `w_geo_boost_enable=false` 保覆盖
+- 相邻文档白名单计数漂移：`yolov8_loss.md`/`README.md`/`yolov8_presets.md` 仍记 24（19+5），正确口径现为 **29 键 = 24 分配器 + 5 loss 侧**（本轮已改 README 主段，其余待同步）
+- 训练验收待用户：R-Geo 默认开下 apple/zhizhi 实训的 conf 分布与废框塌陷速度
+
 ## [Unreleased] - 2026-10-19（游戏引擎 r3 ui 画布承接通路）
 
 > 本段汇总游戏引擎基建 **r3「ui 画布承接通路」**（未提交，r2 上下文宿主层之后第三轮）：引擎绘制经 ui 库自绘画布（canvas 控件，模式 A `set_paint`）承接、由 ui 提交直出——交付物 = 一个不断变换颜色的渐变色三角形，呈现时长 91 帧 × 60ms 驻留 ≈ 5.5 秒（GL 与 DX12 两路对齐；用户要求「太短看不清」后由 8 帧无驻留加长）。r1 坐标层✓、r2 上下文宿主层✓、r3 ui 画布承接✓，剩 r4（runtime 接线与文档收尾）待实施。

@@ -572,6 +572,10 @@ DEBUG_TEST(churn_probe, churn_s2_conflict_flip_golden) {
     CqglwTaaAssigner asg;
     std::map<std::string, std::any> p;
     p["topk"] = 1;   // 每 GT 恰 1 正（已公开键）
+    p["select_w_geo_gamma"] = 0.0f;  // 关 R-Geo 选样键：默认 1.0 时 a0 居中 w_geo≈1
+                                     // 恒压 a2，冲突翻转场景消失（R-Geo 只改排序）；
+                                     // 本金标专测「score 微扰触发 conflict 翻转」，
+                                     // 关 R-Geo 保原语义
     asg.configure(p);
 
     // 步1：a0 {0,0}、a1 {0,0.5}、a2 {−0.5,0}（列0=类0、列1=类1）

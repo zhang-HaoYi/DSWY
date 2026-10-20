@@ -73,6 +73,7 @@ struct RunAppConfig {
     float iou_threshold = 0.45f;           // NMS IoU 阈值
     GpuBackendType gpu_backend = GpuBackendType::None;  // 计算设备（缺省 CPU，GPU 失败回退）
     bool mixed_precision = true;             // 混合精度（fp16 存储，demo 缺省开启；仅 GPU 路径生效）
+    bool motion_compensation = true;         // 运动补偿（取结果侧按框速度×延迟外推，缺省开启）
 };
 
 // ==================== 辅助工具函数 ====================
@@ -236,6 +237,8 @@ static void config_menu(RunAppConfig& app_cfg) {
             "当前: " + device_to_string(app_cfg.gpu_backend)));
         menu.add_item(ui::menu_item(7, "混合精度 (Mixed Precision)",
             app_cfg.mixed_precision ? "当前: 开启 (fp16)" : "当前: 关闭"));
+        menu.add_item(ui::menu_item(8, "运动补偿 (Motion Compensation)",
+            app_cfg.motion_compensation ? "当前: 开启" : "当前: 关闭"));
         menu.add_item(ui::menu_item(0, "[返回主菜单]"));
 
         auto result = menu.run();
@@ -358,6 +361,25 @@ static void config_menu(RunAppConfig& app_cfg) {
                 if (app_cfg.mixed_precision && app_cfg.gpu_backend == GpuBackendType::None) {
                     LOG_WARN("当前计算设备为 CPU，混合精度将 no-op（库层仅 GPU 路径生效）");
                 }
+            }
+        }
+        else if (choice == 8) {
+            // 运动补偿开关（与混合精度同款子菜单样式）：按最近检测框速度线性外推
+            ui::interactive_menu mc_menu;
+            mc_menu.set_title("运动补偿 (Motion Compensation)");
+            mc_menu.set_subtitle("按最近检测框速度线性外推抵消推理延迟，默认开启");
+            mc_menu.add_item(ui::menu_item(1, "开启",
+                app_cfg.motion_compensation ? "当前: 开启" : ""));
+            mc_menu.add_item(ui::menu_item(2, "关闭",
+                app_cfg.motion_compensation ? "" : "当前: 关闭"));
+            mc_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto mc_result = mc_menu.run();
+            if (mc_result.action == ui::menu_action::selected) {
+                if (mc_result.selected_id == 1) app_cfg.motion_compensation = true;
+                else if (mc_result.selected_id == 2) app_cfg.motion_compensation = false;
+                LOG_INFO("运动补偿 (Motion Compensation): {}",
+                         app_cfg.motion_compensation ? "开启" : "关闭");
             }
         }
     }
@@ -511,9 +533,11 @@ static void run_inference(RunAppConfig& app_cfg) {
     engine->set_postprocess_config(pcfg);
 
     // 6.5 异步推理引擎：单 worker 串行 predict + 有界输入队列（深度 2，
-    //     队满丢最旧），采集/letterbox/绘制与推理重叠；引擎所有权移交
+    //     队满丢最旧），采集/绘制与推理重叠（letterbox 移入 worker）；
+    //     引擎所有权移交
     AsyncInferenceEngine::Options async_opts;
     async_opts.input_queue_depth = 2;
+    async_opts.motion_compensation = app_cfg.motion_compensation;
     AsyncInferenceEngine async_engine(std::move(engine), async_opts);
 
     // 7. 打开相机
@@ -538,15 +562,20 @@ static void run_inference(RunAppConfig& app_cfg) {
         camera = std::move(rgb);
     }
 
-    // 8. 推理循环（异步流水线 · 最新框表模式）：
-    //    主线程 采集 → letterbox → submit → 取最新结果覆盖 last_detections；
-    //    worker 串行 predict（独占引擎）→ 结果槽（单槽最新覆盖）。
+    // 8. 推理循环（异步流水线 · 最新框表模式 · 裸帧提交 + 运动补偿）：
+    //    主线程 采集 → submit_frame（裸 BGR 像素拷贝入队，letterbox 在 worker 内
+    //    完成，主线程零像素变换）→ 取最新结果覆盖 last_detections；
+    //    worker 串行 letterbox+predict（独占引擎）→ 结果槽（单槽最新覆盖）。
     //    绘制：每迭代在当前帧上画 last_detections（固定分辨率下 letterbox meta
-    //    每帧相同，归一化框可直接用当前 meta 映射）——不做帧配对。
+    //    纯算术推导每帧相同，归一化框可直接用当前 meta 映射）——不做帧配对。
+    //    运动补偿（可选，默认开）：取结果侧按检测框速度×实测延迟线性外推框位置，
+    //    抵消推理管线感知滞后；开关关时位级同旧行为。
     //    语义：成功空结果立刻清框（诚实）；失败结果保留上一份框表；
-    //    代价=框滞后约一个推理周期（~40ms），换画面永不阻塞、不冻结。
+    //    画面永不阻塞、不冻结（框最多滞后一个推理周期）。
     const std::string win_name = "YOLOv8 实时推理 - " + app_cfg.model_name;
-    LOG_INFO("推理循环启动（ESC 退出，异步流水线 queue_depth=2，最新框表模式）...");
+    LOG_INFO("推理循环启动（ESC 退出，异步流水线 queue_depth={}，最新框表模式）...",
+             async_opts.input_queue_depth);
+    LOG_INFO("运动补偿: {}", app_cfg.motion_compensation ? "开启" : "关闭");
     cv::namedWindow(win_name, cv::WINDOW_AUTOSIZE);
     std::vector<Detection> last_detections;  // 最近一次成功解码的框表（0~1 画布系）
     std::string last_pred_error;             // 失败结果去重日志（防每帧刷屏）
@@ -557,18 +586,12 @@ static void run_inference(RunAppConfig& app_cfg) {
             continue;
         }
 
-        // letterbox 前向：HWC BGR → NCHW float [0,1] RGB，640×640
-        letterbox_meta meta;
-        auto lb = letterbox_bgr_to_nchw(frame.data, frame.cols, frame.rows, k_input_size, meta);
-        if (!lb.ok()) {
-            LOG_ERROR("letterbox 失败: {}", lb.message());
-            break;
-        }
-        Tensor input({static_cast<size_t>(1), static_cast<size_t>(3),
-                      k_input_size, k_input_size}, lb.value());
+        // 裸帧提交：像素拷贝入队，letterbox 在 worker 内做（主线程零像素变换）
+        (void)async_engine.submit_frame(frame.data, frame.cols, frame.rows);
 
-        // 提交异步推理（demo 不消费 frame_id，用默认 0）
-        (void)async_engine.submit(std::move(input));
+        // 纯算术推导画布→原图映射供绘制（与 worker 内 letterbox 共享同一
+        // compute_letterbox_meta 单一事实源，meta 位级一致）
+        letterbox_meta meta = compute_letterbox_meta(frame.cols, frame.rows, k_input_size);
 
         // 取最新完成结果（非阻塞）：成功覆盖框表（空结果=清框）；失败保留旧框
         auto pred = async_engine.try_take_result();
