@@ -261,4 +261,16 @@ private:
  */
 MYLIB_API thread_pool& get_pool();
 
+/**
+ * @brief 当前线程是否正在池任务上下文中执行
+ *
+ * worker_loop 在执行任务期间置位、任务结束后复位（线程级，经函数访问
+ * 以保证动态库构建下 TLS 单拷贝语义）。
+ *
+ * 用途：嵌套防过载——池任务内再向本池「提交 + 同步等待」会过载甚至死锁
+ * （worker 占线等待，新任务无人消化）。消费方（如 GEMM 行块并行 gemm_mt）
+ * 据此在池任务内强制串行回退。
+ */
+MYLIB_API bool in_pool_task();
+
 }

@@ -161,8 +161,12 @@ public:
     }
 
     // 逐元素加法（原地）
+    // P1-B（2026-10-20）：守卫收紧为与 add 完全同条件（仅 shape_ 不同即拒绝）——
+    // 旧条件「形状不同 且 元数不同」会放行同元数异形状（如 {2,3}+{3,2}），与 add
+    // 的拒绝行为分叉；merge 点以「add_inplace 失败 ≡ add 失败」为位级正确前提。
+    // 累加式 data_[i] += rhs.data_[i] 与 add 的 data_[i] + rhs.data_[i] 逐元素同序。
     mylib::result<void> add_inplace(const Tensor& rhs) {
-        if (shape_ != rhs.shape_ && data_.size() != rhs.data_.size()) {
+        if (shape_ != rhs.shape_) {
             return mylib::result<void>::failure(
                 mylib::error_code::invalid_argument,
                 "add_inplace: 形状不一致");

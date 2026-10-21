@@ -1192,13 +1192,20 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             // ⚠️ deps 必须在**本块内**自行声明：既有 `deps` 的声明位于本插入点之后（run_gpu_backward
             //    分支前），直接引用会 C2065；故此处命名 deps_g 以区分。
             auto deps_g = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
-            // T-P3-1：保持 `== 1`（与改前一致；`<= 1` 会让源算子改走常驻反向，
-            // 实测打红 test_gpu_c2f fan-out 门禁 —— 源层仍走下方 run_gpu_backward/CPU，
-            // 对 fusion=true 的源 CBS 会记 run_gpu_backward 回退，参数梯度由 CPU 累加，可接受）。
+            // P1-A G1（2026-10-20）：条件 `== 1` → `<= 1`，deps==0 的**源算子**也走 GPU
+            // 常驻反向。旧 T-P3-1 曾以 `==1` 避开 deps_g 空下标与 fan-out 计数门：
+            // ① 空下标——本刀在下方两处 deps_g[0] 消费点补 `size()==1` 守卫；
+            // ② 源算子语义——dX 无上游可写，旧通道 deps==0 分支本就直接丢弃 dX；
+            //    常驻路径跳过上游累加即同语义（gpu_dx 随局部量释放）。参数梯度两侧
+            //    同为 pending→epilogue 读回（conv2d 的 backward_gpu_impl 本就是
+            //    upload dy + backward_gpu_tensor + download dX 的包装，源层改常驻 =
+            //    纯删除 dy 往返上传与「算完即弃」的 dX 下载，同核位级一致）；
+            // ③ fan-out 计数门期望 64→96（源层 c1 也进新块，精确值断言语义不变）。
+            // Phase 0 取证：源层 run_gpu_backward = bwd_oc_run_conv2d 186.5 ms/步（A 轨）。
             { // R9 归因（第二轮细拆）：GPU 常驻反向路径独占计时（dy 解析/自上传/
               // backward_gpu_tensor 录制/上游累加；内部 bwd_drain/close_drain 自动扣除）
                 attr_segment_timer attr_gpu("bwd_gpu_core");
-            if (use_gpu && deps_g.size() == 1 && op->supports_gpu()) {
+            if (use_gpu && deps_g.size() <= 1 && op->supports_gpu()) {
                 if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
                     auto& ctx = compute::compute_context::instance();
                     gpu::GpuTensor g_grad;
@@ -1247,7 +1254,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     drain_preupload_cpu_upstream_grads();
 
                     // 单算子兜底：drain 未覆盖（批曾开 / drain 之后才出现的 CPU 梯度）
-                    if (have_grad) {
+                    // P1-A G1：deps_g 空（源算子）无上游可预传，整段跳过（deps_g[0] 守卫）
+                    if (have_grad && deps_g.size() == 1) {
                         const std::string& upstream_pre = deps_g[0];
                         const bool upstream_gpu =
                             dag_state_->grad_router.has_compute(upstream_pre) &&
@@ -1301,6 +1309,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         diagnostics::note_gpu_resident_backward(op->type().c_str(), gb.ok());
                         if (gb.ok()) {
                             auto gpu_dx = gb.value();
+                            if (deps_g.empty()) {
+                                // P1-A G1：源算子（deps==0）——dX 无上游可写，与旧通道
+                                // deps==0 分支同语义（dX 直接丢弃，GPU 缓冲随局部量释放）；
+                                // 参数梯度已写 pending，由 Epilogue 统一读回。批保持开启
+                                // 交还主循环（与 deps==1 成功路径不拆批同型）。
+                                continue;
+                            }
                             const std::string& upstream_name = deps_g[0];
 
                             // 上游累加（反向是**累加**语义：一个名字可被多条路径消费），按设备方向三态：
@@ -1428,13 +1443,22 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             //       ≈9.8 vs 8.68）；这是异构浮点路径的固有精度差异，非崩溃/功能缺陷。
             auto deps = runtime::DAGBuilder::get_dependencies(op_name, dag_state_->connections);
             { // R9 归因（第三轮细拆）：旧通道段——run_gpu_backward（GPU 算完 dX 下载
-              // 回 CPU + 上游合并）与失败回退 sync_cpu_backward_cache 段
+              // 回 CPU + 上游合并）。P1-A（2026-10-20）后本段客源收口：G1 使 deps==0
+              // 源算子改走 bwd_gpu_core 常驻（成功即 continue 不再进本段）；G2 把
+              // sync_cpu_backward_cache_from_gpu 迁至下方 !gpu_multi_done 真回退点
+              // ⇒ 生产全 GPU 命中时本键趋 0；仅 run_gpu_backward 失败回退型残留。
                 attr_segment_timer attr_old("bwd_old_channel");
             if (use_gpu && deps.size() <= 1 && op->supports_gpu()) {
                 auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
                 if (gop) {
+                    // P1-A 取证分桶（动态键，纯增量，T4-R0 同款）：旧通道客源按算子类型
+                    // 拆耗时 —— "bwd_oc_run_<type>" 装 run_gpu_backward 本体（GPU 算 +
+                    // 下载），嵌套于 bwd_old_channel 自动扣除 ⇒ 父键降为残差、
+                    // Σ分段键守恒。桶串须活到 attr 析构之后（裸指针 key_ 约定）。
+                    const std::string oc_run_bucket = "bwd_oc_run_" + op->type();
                     // T-P1C：旧通道 run_gpu_backward 的 dX download 已在上方关批后执行
                     auto gpu_bwd = [&]() {
+                        attr_segment_timer attr_oc(oc_run_bucket.c_str());
                         diagnostics::download_site_scope site("bwd_run_gpu");
                         return gop->run_gpu_backward(grad_in);
                     }();
@@ -1446,20 +1470,35 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             if (dag_state_->grad_router.has(upstream_name)) {
                                 // D2 契约：CPU 优先取值、CPU 侧无则从 GPU 取回一次
                                 diagnostics::download_site_scope site("bwd_upstream_add");
-                                auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(grad_input);
-                                if (add_r.ok()) {
-                                    dag_state_->grad_router.store(upstream_name, add_r.value());
-                                    // D2「权威标记」：一个上游名字的梯度可能被 GPU 算子与 CPU 算子
-                                    // 同时累加（yolov8 head 区的 Concat/C2f 混合即此结构）。CPU 侧
-                                    // store 只写 CPU map，compute 侧的旧 GPU 值仍在 ⇒ 后续 GPU 算子
-                                    // 读该上游会命中 has_gpu() 分支、拿到不含本次 CPU 贡献的旧值
-                                    // ⇒ 少累加。故写 CPU 的同时把同一张量标为 compute 侧权威值
-                                    // （后续 GPU 读取走"从 CPU 上传后累加"的分支，得到正确合并值）。
-                                    // use_gpu == false 时不执行 ⇒ 纯 CPU 训练逐位不变。
-                                    if (use_gpu) {
-                                        dag_state_->grad_router.store_compute(
-                                            upstream_name,
-                                            gpu::ComputeOutput::cpu_result(add_r.value()));
+                                // D2「权威标记」：一个上游名字的梯度可能被 GPU 算子与 CPU 算子
+                                // 同时累加（yolov8 head 区的 Concat/C2f 混合即此结构）。CPU 侧
+                                // store 只写 CPU map，compute 侧的旧 GPU 值仍在 ⇒ 后续 GPU 算子
+                                // 读该上游会命中 has_gpu() 分支、拿到不含本次 CPU 贡献的旧值
+                                // ⇒ 少累加。故写 CPU 的同时把同一张量标为 compute 侧权威值
+                                // （后续 GPU 读取走"从 CPU 上传后累加"的分支，得到正确合并值）。
+                                // use_gpu == false 时不执行 ⇒ 纯 CPU 训练逐位不变。
+                                // P1-B（2026-10-20）merge 去深拷贝：upstream 已在 CPU map
+                                //（get_cpu_mut 命中）⇒ 原地 add_inplace 消 get_as_cpu 按值
+                                // 拷贝 + add 临时分配；store 回写省略（map 条目即权威、
+                                // 同值覆盖等价）。位级前提与失败语义同 bwd_cpu_merge；
+                                // 未命中（仅 compute 侧 / size()==0 空条目）走下方旧路径。
+                                if (auto* up_mut = dag_state_->grad_router.get_cpu_mut(upstream_name)) {
+                                    if (up_mut->add_inplace(grad_input).ok()) {
+                                        if (use_gpu) {
+                                            dag_state_->grad_router.store_compute(
+                                                upstream_name,
+                                                gpu::ComputeOutput::cpu_result(*up_mut));
+                                        }
+                                    }
+                                } else {
+                                    auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(grad_input);
+                                    if (add_r.ok()) {
+                                        dag_state_->grad_router.store(upstream_name, add_r.value());
+                                        if (use_gpu) {
+                                            dag_state_->grad_router.store_compute(
+                                                upstream_name,
+                                                gpu::ComputeOutput::cpu_result(add_r.value()));
+                                        }
                                     }
                                 }
                             } else {
@@ -1488,26 +1527,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         gpu_bwd.message());
                 }
             }
-
-            // 回退 CPU backward 前：若本算子前向走了 GPU（CPU 反向缓存为空）、且持有
-            // 本层 GPU 输入缓存，则从 GPU 输入缓存取回一次填充 CPU 反向缓存（lazy，最少传输）。
-            // 严格语义：仅在此「GPU backward 失败 → 回退 CPU backward」路径触发这一次下载，
-            // 上方 GPU backward 成功路径 continue，绝不触发。
-            if (use_gpu && op->supports_gpu()) {
-                if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
-                    // T-P1C：sync 会 download GPU 输入缓存 —— 已关批（上方 end_batch_for_cpu_b）
-                    diagnostics::download_site_scope site("bwd_sync_cache");
-                    if (!gop->sync_cpu_backward_cache_from_gpu()) {
-                        print(MES::_war, "DAGTrainer: " + op_name + " sync_cpu_backward_cache_from_gpu 失败，跳过该算子 backward");
-                        // 台账口径与本条 `_war` 一致（Task 7「执行口径」要求确认两处口径统一）：
-                        // 该分支是「静默丢弃整个算子反向」（比回退 CPU 更严重）⇒ 一并计数，可被测试断言。
-                        diagnostics::note_gpu_fallback(
-                            op->type().c_str(),
-                            "backward_once: sync_cpu_backward_cache_from_gpu 失败（跳过该算子 backward）");
-                        continue;
-                    }
-                }
-            }
+            // P1-A G2（2026-10-20）：sync_cpu_backward_cache_from_gpu 已从本处迁出。
+            // 旧位置在 gpu_multi 尝试**之前**无条件执行，违反 gpu_operator.h 契约
+            //（「仅在真正回退 CPU backward 时才发生这一次下载」）：多输入算子
+            //（detect_head/concat 等）每步都先同步整棵子树 CPU 反向缓存、随后
+            // backward_gpu_multi_tensor 成功又根本不用 —— Phase 0 取证
+            // bwd_oc_sync_detect_head = 463.8 ms/步（A 轨，旧通道窗口 70.5%），100% 白传。
+            // 新落点见下方 `if (!gpu_multi_done)` 内（真正回退 CPU backward 之前）。
             }  // ← R9 bwd_old_channel 计时结束
 
             // ── GPU 多输出常驻反向尝试（concat 等多输入算子）──
@@ -1664,6 +1690,30 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             { // R9 归因（第三轮细拆）：CPU backward_multi 计算 + 上游梯度合并段
               //（关注 DetectHead/Concat 等 CPU 算子的反向计算与梯度加和成本）
                 attr_segment_timer attr_cc("bwd_cpu_compute");
+            // ── P1-A G2（2026-10-20）：CPU 反向缓存取回（sync）新落点 ──
+            // gpu_operator.h 契约：「仅在真正回退 CPU backward 时才发生这一次下载」。
+            // 本块 = 真回退点（gpu_multi 未命中/失败/不适用）⇒ 此处 sync 后再
+            // backward_multi；gpu_multi 成功则整块跳过、sync 不执行（Phase 0 实测
+            // detect_head 提前 sync 463.8 ms/步 A 轨即由此消灭）。
+            // 失败语义与旧位置一致：war + 回退台账 + continue 跳过本算子反向。
+            if (use_gpu && op->supports_gpu()) {
+                if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                    // T-P1C/C2：sync 会 download GPU 输入缓存 —— gpu_multi 失败路径可能
+                    // 已开批录制（②自上传/ensure_batch），先关批再取回（新拆批站点）。
+                    end_batch_for_cpu_b("bwd_cpu_sync");
+                    diagnostics::segment_timer seg_sync("bwd_cpu_sync_cache");
+                    diagnostics::download_site_scope site("bwd_sync_cache");
+                    if (!gop->sync_cpu_backward_cache_from_gpu()) {
+                        print(MES::_war, "DAGTrainer: " + op_name + " sync_cpu_backward_cache_from_gpu 失败，跳过该算子 backward");
+                        // 台账口径与本条 `_war` 一致（Task 7「执行口径」要求确认两处口径统一）：
+                        // 该分支是「静默丢弃整个算子反向」（比回退 CPU 更严重）⇒ 一并计数，可被测试断言。
+                        diagnostics::note_gpu_fallback(
+                            op->type().c_str(),
+                            "backward_once: sync_cpu_backward_cache_from_gpu 失败（跳过该算子 backward）");
+                        continue;
+                    }
+                }
+            }
             // CPU backward 路径（精确，与 CPU 基线同算路）
             // T4-R0 归因（纯观测零语义）：backward_multi 计算本体按算子类型分桶——
             // 动态键 "bwd_cpu_multi_<op->type()>"（如 bwd_cpu_multi_detect_head），
@@ -1693,14 +1743,34 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             end_batch_for_cpu_b("bwd_multi_upstream");
                         }
                         diagnostics::download_site_scope site("bwd_multi_upstream");
-                        auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(multi_bwd.value()[pi]);
-                        if (add_r.ok()) {
-                            dag_state_->grad_router.store(upstream_name, add_r.value());
-                            // D2「权威标记」：同上方 GPU backward 成功路径的说明
-                            if (use_gpu) {
-                                dag_state_->grad_router.store_compute(
-                                    upstream_name,
-                                    gpu::ComputeOutput::cpu_result(add_r.value()));
+                        // P1-B（2026-10-20）merge 去深拷贝：upstream 已在 CPU map
+                        //（get_cpu_mut 命中，谓词同 get_as_cpu 的 CPU 分支）⇒ 原地
+                        // add_inplace——消旧路径 get_as_cpu 按值整张量拷贝 + add 临时
+                        // 分配 + store 回写三份拷贝；map 条目即权威 ⇒ store（语义=
+                        // 覆盖为同值）省略、位级等价。位级前提：add_inplace 与 add
+                        // 同形状守卫（不符拒绝）、逐元素同序累加；失败零变异、静默
+                        // 丢本份贡献同旧 add 失败。未命中（仅 compute 侧 / size()==0
+                        // 空条目）→ 下方旧值语义路径（取回 → add → store）。
+                        const Tensor& part = multi_bwd.value()[pi];
+                        if (auto* up_mut = dag_state_->grad_router.get_cpu_mut(upstream_name)) {
+                            if (up_mut->add_inplace(part).ok()) {
+                                // D2「权威标记」：同上方 GPU backward 成功路径的说明
+                                if (use_gpu) {
+                                    dag_state_->grad_router.store_compute(
+                                        upstream_name,
+                                        gpu::ComputeOutput::cpu_result(*up_mut));
+                                }
+                            }
+                        } else {
+                            auto add_r = dag_state_->grad_router.get_as_cpu(upstream_name).add(part);
+                            if (add_r.ok()) {
+                                dag_state_->grad_router.store(upstream_name, add_r.value());
+                                // D2「权威标记」：同上方 GPU backward 成功路径的说明
+                                if (use_gpu) {
+                                    dag_state_->grad_router.store_compute(
+                                        upstream_name,
+                                        gpu::ComputeOutput::cpu_result(add_r.value()));
+                                }
                             }
                         }
                     } else {

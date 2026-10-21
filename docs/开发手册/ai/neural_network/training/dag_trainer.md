@@ -236,6 +236,12 @@ mylib::result<TrainResult> run(const TrainConfig& cfg);
 
 GPU 路径（device=RHI）按 T-P1A 三段式组织前向：Prologue 在开批前完成输入与权重上行，Compute 段只做 GPU↔GPU 数据交换、禁止 PCIe IO，Epilogue 在关批后取终端预测。中间层需要 CPU 数据时先关批下载再重开批（拆批计数进诊断），前层只有 CPU 时支持关批窗口内批量预上传。GPU 算子失败自动回退 CPU forward。
 
+反向段（`backward_once` 内）三条 GPU 路径按序择一，**2026-10-20 P1-A 收口后**的完整语义：
+
+1. **GPU 常驻首选（`bwd_gpu_core`）**：`deps_g.size() <= 1 && supports_gpu && GpuOperator` 即进入——P1-A G1 起 **deps==0 的源算子也走本路径**（dX 无上游可写，与旧通道 deps==0 分支同为直接丢弃；参数梯度同为 pending→Epilogue 读回；源层旧 `run_gpu_backward` 的 dy 往返上传与「算完即弃」dX 下载因此纯删除）。`backward_gpu_tensor` 成功即 GPU 权威写回（`store_gpu_authoritative`）并 `continue`。
+2. **旧通道（`bwd_old_channel`）**：仅剩「常驻失败后的 `run_gpu_backward`」型残留——GPU 算 dX 下载回 CPU 后与上游 add 再 store（deps==0 只跑参数梯度、dX 丢弃）。**P1-A G2 起本段不再包含 `sync_cpu_backward_cache_from_gpu`**（见 3）。生产全 GPU 命中时本键趋 0。
+3. **CPU 回退（`bwd_cpu_compute`，`!gpu_multi_done` 内）**：`backward_gpu_multi_tensor` 未命中/失败才到达；**`sync_cpu_backward_cache_from_gpu` 固定在此、`backward_multi` 之前执行**——落实 `gpu_operator.h` 契约「仅在真正回退 CPU backward 时才发生这一次下载」（旧位置在 gpu_multi 尝试**之前**无条件执行，多输入算子每步白下载整棵子树 CPU 缓存而随后 multi 成功根本不用）。sync 失败 = war + 回退台账 + `continue` 跳过该算子反向；sync 计入新键 `bwd_cpu_sync_cache`（嵌套于 `bwd_cpu_compute` 自动扣除）。
+
 ### 5.4 分配器注入优先级
 
 仅对 loss::Yolov8Loss 生效，优先级从高到低：
@@ -371,3 +377,18 @@ _best 是历史最优 metric 的快照，创新低就覆盖；_final 是训练�
 - **分段计时扩展（R8 之外全部为叠加，既有 7 键位置不变）**：T2-D 11 个独占口径键、T4 算子分桶与 detect_head 内部 `t4_dh_*` 四阶段、T5 `split_<site>`（不入 segment_ms）、T6 epoch 四细键；键语义详见 `compute/gpu_path_telemetry.md` §8。
 - **detect_head 反向 6 链并行（`detect_head_operator.cpp`，非本文件但强相关）**：`backward_multi` 三段式 = 串行 split → `thread::get_pool().submit()`×6 + `task_token::get()` 顺序收割屏障 → 逐尺度串行 sum 原序装配；位级等价前提 = 链体不动、sum 同序、`sync_cpu_backward_cache` 预同步在并行区之前；兜底（链数≤1/池未初始化/TLS 重入）走原串行。branch_bwd 两端 −60%。
 - **空验证集行为**：`val_interval` 命中但 val 集为空时**回退 train 抽样**（不早退，`dag_trainer.cpp:2197` 附近），配置层建议 val_interval≥5 控制周期事件成本。
+
+## 9. 变更记录（2026-10-20 · Phase 1-P1-A 旧通道收口）
+
+方案：`docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md` §4.1 P1-A；基线：`2026-10-20-cpu-hotpath-rebaseline.md`（`bwd_old_channel` A 轨锚 870.96 ms/步）。
+
+- **根因取证（动态分段桶，改后保留为观测面）**：fb=0（回退台账全 0）下旧通道客源仅两类——`bwd_oc_sync_detect_head` = 463.8 ms/步（A 轨，窗口 70.5%，多输入算子在 gpu_multi 尝试**之前的提前 sync**）+ `bwd_oc_run_conv2d` = 186.5 ms/步（28.4%，deps==0 源算子被 gpu_core `deps==1` 守卫排除）+ 父键残差 7.2。见 `compute/gpu_path_telemetry.md` 键登记。
+- **G1（常驻守卫放宽，`dag_trainer.cpp` gpu_core 条件 `==1`→`<=1`）**：源算子（deps==0）改走 `backward_gpu_tensor` 常驻反向；`deps_g[0]` 两处消费点补 `size()==1`/`empty()` 守卫，dX 无上游直接丢弃（与旧通道 deps==0 分支同语义）。位级依据：`Conv2dOperator::backward_gpu_impl` 本就是「upload dy + backward_gpu_tensor + download dX」包装 ⇒ 源层改常驻 = 纯删 dy 往返与 dX 下载，同核同参（参数梯度两侧均 pending→Epilogue）。旧 T-P3-1 的 `==1` 排除解除，`test_gpu_c2f` fan-out 计数门期望 64→**96**（源层 c1 也进新块，精确值断言语义不变）。
+- **G2（sync 迁至真回退点）**：`sync_cpu_backward_cache_from_gpu` 从旧通道（gpu_multi **之前**无条件执行）迁入 `if (!gpu_multi_done)` 内、`backward_multi` 之前；前置 `end_batch_for_cpu_b("bwd_cpu_sync")` 关批（C2 批内禁 IO）。gpu_multi 成功 ⇒ sync 整段不执行（消灭 100% 白传）；失败语义（war + 台账 + continue）原样保持；新键 `bwd_cpu_sync_cache`。
+- **验收（同协议 test_fp16_perf_ab：batch=8、DX12、apple、seed=42、epochs=1、窗 6..25、reps=1）**：`bwd_old_channel` A 轨 **870.96 → 0**（−100%，门 ≥−50% 达标）；`bwd_gpu_core` A 270.4（M1）→ 369.6（源层反向常驻录制 + 终末批等待归位，vs Phase0 358.2 持平）；Σ_all A 4214.7→4152.3；fb_delta 三臂全 0；三臂 final loss 与改前逐位同值（30.6378/29.7169/30.3190）。**注意口径**：源层关批点从 `bwd_grad_in`（close_drain）改由 Epilogue 收尾（compute_batch）——compute_batch↑/close_drain↓ 为同键域内搬运（均观测键，无黑洞）。
+- **OFF 轨回归**：test_gpu_c2f 28/28（fan-out 96/96、回退台账 conv2d=0、CPU vs RHI loss 轨迹 <1e-4）、test_dag_trainer 11/11、test_gpu_training_e2e 1/1、test_yolov8_e2e 6/6、test_yolov8_loss_targeted 38/38（FNV）。
+- **残留**：`bwd_old_channel` 保留 run-fail 回退型残余路径（deps==1 常驻失败→run→CPU 合并）未动；`bwd_oc_run_*`/`bwd_cpu_sync_cache` 键保留观测；无 `TrainConfig` 新字段、无 RHI 公有接口改动（C5/C7 合规）。
+
+## 10. 变更记录（2026-10-20 · Phase 1-P1-B merge 去深拷贝）
+
+方案：`docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md` §4.2 P1-B。CPU 合并点（`bwd_cpu_merge` 与旧通道 deps==1 成功路径）语义修订一句：upstream 已在 CPU map 时由 `get_as_cpu(upstream).add(part) → store` 改为 `get_cpu_mut → add_inplace` **原地累加**（map 条目即权威，省 get_as_cpu 拷贝 + add 临时分配 + store 回写；D2 `store_compute` 权威标记原样保留）；位级前提 = `add_inplace` 守卫收紧至与 `add` 同条件、逐元素同序累加，失败（形状不符）零变异、静默丢本份贡献同旧；未命中（仅 compute 侧 / 空条目）走原值语义路径。GPU 常驻路径 / gpu_multi 写回 / D2 标记语义零改动；生产 GPU 轨该段 P1-A 后 fb=0 ⇒ 本刀为结构清理 + 回退路径健壮性（非吞吐刀）。单测：`tests/ai/neural_network/test_tensor_add_inplace.cpp` 4 用例；回归 test_dag_trainer 11/11、test_gpu_c2f 28/28。

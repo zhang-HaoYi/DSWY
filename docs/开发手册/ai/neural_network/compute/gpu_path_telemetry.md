@@ -306,3 +306,10 @@ int main() {
 - **T5 拆批站点计时**：`split_<site>` 刻意**不入** `segment_ms`（`close_drain` 已完整包含，入图会双计破 remainder），归因在 `[t5r0-attr]` 打印侧做扣除；run 入口清静态台账。
 - **RHI fence 耗时（非本模块，配合理解）**：`rhi::fence_wait_us/ms(kind)` 按 batch_tail/transfer/other 累计，次数口径与 §4.9 计数完全一致，`reset_fence_wait_count` 一并清零。
 - **收口打印行**（探针/测试用，run 末一次性）：`[vram-attr]`（total_run − Σ全键 = remainder，验收 ≈0.1%）、`[t4-attr]`、`[t5r0-attr]/[t5r0-fence]`、`[t6r0-evt]`。等价验收标准手段 = 30 轮 `avg_loss` 序列逐位比对。
+
+## 9. 变更记录（2026-10-20 · Phase 1-P1-A 旧通道收口）
+
+- **新分段键（纯增量，Σ守恒）**：`bwd_oc_run_<op->type()>`（旧通道 run_gpu_backward 本体，嵌套于 `bwd_old_channel` 自动扣除；M1 取证客源=deps==0 源算子 `bwd_oc_run_conv2d` 186.5ms A 轨，G1 修复后生产趋 0、键保留观测 run-fail 残留）；`bwd_cpu_sync_cache`（`sync_cpu_backward_cache_from_gpu` 新落点，嵌套于 `bwd_cpu_compute` 自动扣除；G2 迁移后仅真回退 CPU 时执行，生产全 GPU multi 命中 ⇒ 零执行零键）。
+- **取证桶收口后不再生成**：`bwd_oc_sync_<op->type()>` 为 Phase 0 临时取证桶（从未进 git HEAD）；随 G2 把 sync 迁出旧通道后不再产生（M1 实测 `bwd_oc_sync_detect_head` 463.8ms A 轨 = 旧通道窗口 70.5%，提前 sync 100% 白传）；`bwd_old_channel` 键**位置不动**，P1-A 后仅装 run-fail 回退型残留，生产趋 0。
+- **新拆批站点**：`split_bwd_cpu_sync`（sync 前关批，仅 CPU 回退路径触发）；配套 `end_batch_for_cpu_b` 观测面口径不变。
+- 语义变更详情见 `training/dag_trainer.md` §5.3 反向三路径与 §9。

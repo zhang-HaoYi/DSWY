@@ -193,7 +193,7 @@ Tensor sqrt_add_eps(float eps = 1e-8f) const;
 | `add` | 形状完全相同 | `invalid_argument`，`add: 形状不一致` | 逐元素 `a+b` |
 | `mul` | 形状完全相同 | `invalid_argument`，`mul: 形状不一致` | 逐元素 `a*b` |
 | `scale` | 无 | 不失败 | 逐元素 `a*s` |
-| `add_inplace` | 见 §5.2 | `invalid_argument`，`add_inplace: 形状不一致` | 原地 `a+=b` |
+| `add_inplace` | 形状完全相同（与 `add` 同条件，P1-B 收紧） | `invalid_argument`，`add_inplace: 形状不一致` | 原地 `a+=b`，逐元素与 `add` 同序累加 |
 | `mul_inplace` | 见 §5.2 | `invalid_argument`，`mul_inplace: 形状不一致` | 原地 `a*=b` |
 | `dot` | 元素个数相等 | `invalid_argument`，`dot: 长度不一致` | Σ `a_i*b_i`，返回 `float` |
 | `sum` | 无 | 不失败 | 全元素求和（`std::accumulate` 初值 0） |
@@ -223,18 +223,20 @@ void set_layout(LayoutKind lk);
 | `set_grad(Tensor)` 形状不一致 | `mylib::error_code::invalid_argument` | `set_grad: 梯度形状与张量不一致` |
 | `reshape` 元数不一致 | `mylib::error_code::invalid_argument` | `reshape: 元数不一致` |
 | `add` / `mul` 形状不一致 | `mylib::error_code::invalid_argument` | `add: 形状不一致` / `mul: 形状不一致` |
-| `add_inplace` / `mul_inplace` 形状与元数均不一致 | `mylib::error_code::invalid_argument` | `add_inplace: 形状不一致` / `mul_inplace: 形状不一致` |
+| `add_inplace` 形状不一致（与 `add` 同条件） | `mylib::error_code::invalid_argument` | `add_inplace: 形状不一致` |
+| `mul_inplace` 形状与元数均不一致 | `mylib::error_code::invalid_argument` | `mul_inplace: 形状不一致` |
 | `dot` 长度不一致 | `mylib::error_code::invalid_argument` | `dot: 长度不一致` |
 
 ### 5.2 原地运算的形状判定
 
-`add_inplace`/`mul_inplace` 的拒绝条件是 `形状不同 且 元数不同`，两者只差一个即放行：
+**P1-B（2026-10-20）修订**：`add_inplace` 的拒绝条件已收紧为与 `add` 完全一致（`形状不同` 即拒绝）——梯度合并点以「`add_inplace` 失败 ≡ `add` 失败」为位级正确前提，同元数异形状（如 `[2,3]` vs `[3,2]`）必须同样拒绝，失败时左值零变异。`mul_inplace` 仍保持旧条件 `形状不同 且 元数不同`：
 
-| 本张量形状 | rhs 形状 | 元数 | 行为 |
-|---|---|---|---|
-| `[2,3]` | `[2,3]` | 6 / 6 | 正常逐元素运算 |
-| `[2,3]` | `[6]` | 6 / 6 | 放行，按元数逐元素运算 |
-| `[2,3]` | `[2,4]` | 6 / 8 | 拒绝，`invalid_argument` |
+| 本张量形状 | rhs 形状 | 元数 | `add_inplace`（P1-B 后） | `mul_inplace`（旧条件不变） |
+|---|---|---|---|---|
+| `[2,3]` | `[2,3]` | 6 / 6 | 正常逐元素 `+=` | 正常逐元素 `*=` |
+| `[2,3]` | `[6]` | 6 / 6 | 拒绝，`invalid_argument` | 放行，按元数逐元素运算 |
+| `[2,3]` | `[3,2]` | 6 / 6 | 拒绝，`invalid_argument`（旧守卫会放行的回归锚） | 放行，按元数逐元素运算 |
+| `[2,3]` | `[2,4]` | 6 / 8 | 拒绝，`invalid_argument` | 拒绝，`invalid_argument` |
 
 ### 5.3 构造与 reshape 的元数规则
 

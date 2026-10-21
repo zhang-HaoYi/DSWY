@@ -117,6 +117,21 @@ Tensor get_as_cpu(const std::string& name) const;
 
 > ⚠️ CPU map 里 `size() == 0` 的条目在 `get_as_cpu` 里被跳过（继续走 compute 侧），但 `has()` 仍为真。空张量残留会让 `has` 与 `get_as_cpu` 的判定不一致。
 
+### 4.3.1 get_cpu_mut（P1-B，2026-10-20）
+
+```cpp
+Tensor* get_cpu_mut(const std::string& name);
+```
+
+仅查 CPU map 并返回**可变指针**，供梯度合并点（`dag_trainer.cpp` 的 `bwd_cpu_merge` / 旧通道 deps==1）做 `add_inplace` 原地累加——消 `get_as_cpu` 按值返回的整张量拷贝 + `Tensor::add` 临时分配 + `store` 回写三份拷贝。**注意**：调用方随后的 `store_compute(cpu_result)` 仍会按值拷入 compute 侧 1 次（D2 权威标记语义必需），非零拷贝路径。
+
+| 要点 | 说明 |
+|---|---|
+| 命中谓词 | 与 `get_as_cpu` 的 CPU 分支**逐字一致**（条目存在且 `size() > 0`）——空条目同样返回 nullptr，调用方回退 `get_as_cpu` 值语义路径（下载/取回 → add → store） |
+| 未命中 | 返回 nullptr（缺失或 size()==0 空条目） |
+| 指针稳定性 | 指向 map 节点，在 `clear` / `erase_cpu` / 进程内重哈希（std::map 无重哈希）前稳定；不触发任何插入，调用后 `has()`/`get()`/`get_as_cpu()` 语义零变化 |
+| 侵入性 | 纯新增接口，既有方法（store/get/get_as_cpu/has/erase_cpu）语义零改动 |
+
 ### 4.4 needs_gpu_download
 
 ```cpp

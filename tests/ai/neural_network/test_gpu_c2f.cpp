@@ -1802,7 +1802,7 @@ static fanout_train_result run_fanout_train(compute::compute_device dev,
 
     training::TrainConfig tc;
     tc.epochs = epochs;
-    tc.batch_size = 4;              // 8 样本 / 4 = 2 个 batch；反向按**逐样本**执行（`dag_trainer.cpp:896-898` 的 mse 分支）⇒ 每 epoch 8 次反向（门禁计数 64 = 4 epochs × 8 samples × 2 个单输入 GPU 算子）
+    tc.batch_size = 4;              // 8 样本 / 4 = 2 个 batch；反向按**逐样本**执行（`dag_trainer.cpp:896-898` 的 mse 分支）⇒ 每 epoch 8 次反向（门禁计数 96 = 4 epochs × 8 samples × 3 个单输入 GPU 算子；P1-A 后源算子 c1 也进常驻块）
     tc.learning_rate = 0.01f;
     tc.seed = 42;
     tc.log_every = 0;               // 关闭逐 batch 日志（数值行由本用例自己打印）
@@ -1830,11 +1830,14 @@ DEBUG_TEST_F(gpu_c2f_fixture, dag_fanout_cpu_vs_gpu_gate) {
 
     constexpr int kEpochs = 4;
     constexpr size_t kSamples = 8;
-    // 每个样本的反向中，进入新块的算子数 = 「单输入 + supports_gpu + GpuOperator」的算子数
-    // = c2（4→4）与 c3（11→2）：恰好 2 个。⇒ 期望尝试数 = epochs × samples × 2（精确值断言：
-    //   「每一个」都进了新块，而不是"至少进了一次"，否则静默回退仍能糊过去）
+    // 每个样本的反向中，进入新块的算子数 = 「单输入（P1-A G1 起含 deps==0 源层）+
+    // supports_gpu + GpuOperator」的算子数 = c1（3->4，源）、c2（4->4）、c3（11->2）：
+    // 恰好 3 个。⇒ 期望尝试数 = epochs × samples × 3（精确值断言语义不变：
+    //   「每一个」都进了新块，而不是"至少进了一次"，否则静默回退仍能糊过去）。
+    // 2026-10-20 P1-A G1：gpu_core 条件 `==1`→`<=1`（源层也走常驻反向，dX 无上游
+    // 与旧通道 deps==0 丢弃语义一致）⇒ 计数 2→3；旧 T-P3-1 的 `==1` 排除已解除。
     constexpr uint64_t kExpectedAttempts =
-        static_cast<uint64_t>(kEpochs) * static_cast<uint64_t>(kSamples) * 2ull;
+        static_cast<uint64_t>(kEpochs) * static_cast<uint64_t>(kSamples) * 3ull;
     // 容差：GPU 侧 conv 前向/反向与 CPU 的逐元素差实测约 5e-7（`test_gpu_conv2d`），
     // 4 轮 loss 量级约 1e-1 ⇒ 1e-4 留有 2 个数量级余量，同时远小于"错值/错链路"的偏差。
     constexpr float kLossTol = 1e-4f;

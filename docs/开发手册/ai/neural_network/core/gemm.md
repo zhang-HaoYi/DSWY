@@ -159,6 +159,44 @@ void matrix_scale(int M, int N,
 | `detail::gemm_micro_kernel_sse/avx2/avx512` | 微核：K 展开 4，B 行加载按对齐检测选 load/loadu，累加后 store 回 C |
 | `detail::gemm_sse/avx2/avx512` | 微核铺 MxN 块，N/M 余数走标量累加，见 §5.2 |
 
+### 4.6 `gemm_mt`（行块并行入口，Phase 2-P2-A）
+
+```cpp
+gemm_result gemm_mt(int M, int N, int K,
+    const float* A, int lda, const float* B, int ldb,
+    float* C, int ldc, float alpha = 1.0f, float beta = 0.0f,
+    int* out_blocks = nullptr);
+```
+
+按 **M 行块**切分到 `runtime::thread_pool` 并行执行；路由实现与 `gemm()` 同源
+（同一 `best_gemm_impl()` 快照）。**位级等价于单线程版**（见 §5.5）。
+
+| 参数 | 说明 |
+|---|---|
+| 其余参数 | 与 `gemm()` 完全一致（同一校验 `validate_gemm_params`） |
+| `out_blocks` | 观测面（测试/诊断）：计划并行块数；`1` = 回退单线程，`0` = 校验失败；提交中途失败走内联兜底时仍记计划 `blocks`（异常路径，无生产消费）；不关心可传空 |
+
+**三层回退（任一命中即单线程同序执行，`out_blocks=1`）**：
+
+1. `runtime::in_pool_task()` 为真——当前线程已在池任务上下文（detect_head 链任务 /
+   调度器子任务 / 本函数自己的块任务）⇒ 嵌套提交并等待会过载甚至死锁，强制单线程；
+2. 线程池未初始化；
+3. `M*N*K < 64³`（内部常量 `kGemmMtMinWork`，不进配置面）——小矩阵不值得池开销。
+
+另有故障回退 env：`MYLIB_GEMM_MT=0` 关闭并行（`RHI_*` 同款进程级开关，首次调用缓存）。
+
+**块划分**：块大小 = `round_up(ceil(M / core_threads), micro_M)`（`micro_M` 取自
+实现微核常量：AVX-512=8 / AVX2=4 / SSE=2 / NAIVE=1），末块可余；块数 < 2 时回退单线程。
+
+**路由现状**（显式接入，不改 `gemm()` 缺省）：
+
+- `Conv2dOperator::backward` 的 dW/dX 两个 GEMM 走 `gemm_mt`（CPU 反向热路径）；
+- detect_head 6 链并行任务体内的 conv 反向经 `in_pool_task` 守卫自动回退单线程
+  （粗粒度算子并行 + 细粒度 GEMM 串行，方案 §5.1 R2 裁定）；
+- 其余调用方（前向、attention 等）仍走 `gemm()` 单线程缺省。
+
+不新增 `TrainConfig` 字段（C1b 同口径：并行启发式用内部阈值 + env 故障回退）。
+
 ## 5. 行为详解
 
 ### 5.1 参数校验与错误消息
@@ -201,6 +239,27 @@ void matrix_scale(int M, int N,
 ### 5.4 并发与内存
 
 全部函数无内部状态、无线程安全保护。同一 `C` 缓冲不能被并发写；不同输出缓冲可并行调用。微核不分配内存。
+
+`gemm_mt` 例外：块间对 `C` 的行区间互不相交（只按 M 切），`A`/`B` 只读共享；
+提交与收割由本函数完成，调用方阻塞至全部块结束（池任务内调用则整体回退单线程，见 §4.6）。
+
+### 5.5 `gemm_mt` 位级等价论证（mt vs 同实现 st 逐 token 相同）
+
+行块并行**只改「何时算」，不改任何一行的计算指令序**：
+
+| 环节 | 单线程 | 行块并行 | 为何逐位一致 |
+|---|---|---|---|
+| 执行代码体 | `gemm_with_impl(impl, 全矩阵)` | 每块 `gemm_with_impl(impl, 子行区间)` | 同一 TU 单实例化函数体，非复制代码 |
+| K 循环顺序 | 每行 k=0..K-1 | 同左（块只切 M，K 全长） | 行点积累加序不变 |
+| 微核对齐判定 | `&B[j]`、`&C[i*ldc+j]` 绝对地址 | 同一绝对地址 | load/loadu 分支选择相同 |
+| 微核铺放集合 | i = 0,8,16,… ≤ M-8（整微核） | 块起点为微核整倍 ⇒ 各块微核铺放并集 = 单线程集合 | 末块余行与单线程 M 余数走同一标量序 |
+| N 余数标量 | 逐行 `sum += a*b`（k 升序） | 同左，与行所在块无关 | 行局部 |
+| alpha/beta | 全矩阵先 beta 后算后 alpha | 每块对其行区间先 beta 后算后 alpha | beta/alpha 均为**行局部**运算，行间无序依赖（含 §5.2 记录的 SIMD beta 行为差异——两路径同源复现，对拍仍逐位一致） |
+
+> 即 `mt vs 同实现 st` 满足 `max_diff=0`（逐位）；`mt vs naive` 只保证与
+> `st vs naive` 相同的容差（SIMD FMA 与标量累加舍入路径本就不同，不追求位级）。
+> 与 detect_head T4-R1 的链并行论证同款：并行只改调度，计算代码逐 token 不动。
+> 单测锚：`tests/ai/neural_network/test_gemm_mt.cpp`（四实现 × 多形状 × alpha/beta 变体）。
 
 ## 6. 完整示例
 

@@ -1,301 +1,283 @@
-# Parser 文本解析模块开发手册
+# parser 分支开发手册
 
-parser 模块是项目的统一文本解析层，将命令行参数、HTML、JSON、YAML、标准 ONNX 等格式的解析功能收拢于此。
+> 适用范围：My_lib/include/parser/ 与 My_lib/src/parser/
+> 模块总数：18 个模块，覆盖统一错误、文本流、HTML DOM 与 JS 桥、JSON、YAML、ONNX、命令行解析。
+> 手册拆分：按源码目录同构拆成 6 个子目录 18 本手册，入口为本文件的 [§2 文件清单与归属](#2-文件清单与归属)。
 
-## 架构概览
+## 1. 这个分支是什么
 
+parser 是文本与数据结构的统一解析分支，解决四件事：
+
+1. 把外部文本（HTML、YAML、JSON、ONNX、命令行）转成 C++ 数据结构。
+2. 用统一的错误枚举与结果包装向调用方报告失败。
+3. 提供反向输出（DOM 序列化、ONNX 写出、JSON 序列化）。
+4. 为 JS 脚本执行留出可替换的引擎接口。
+
+各模块共同遵守的硬约定：
+
+| 约定 | 说明 |
+|---|---|
+| 错误类型 | 解析失败统一用 `parser::error` 与 `parser_result<T>`，见 [parser_error.md](parser_error.md) |
+| 异常边界 | 解析入口不抛异常；值访问器（`as_*`）类型不符抛 `std::runtime_error`；argparse 两套实现用异常报错 |
+| 命名空间 | 顶层 `parser`，二级按子目录 `core`、`html`、`json`、`yaml`、`onnx`、`argparse` |
+| 路径写法 | 文档内路径自仓库根开始，如 `include/parser/yaml/yaml_parser.h` |
+| 编译单元 | header-only 模块直接包含即可；带 `.cpp` 的模块编译进 `mylib_parser` 目标 |
+
+## 2. 文件清单与归属
+
+### 2.1 对外头文件
+
+| 相对路径 | 归属模块 | 作用 |
+|---|---|---|
+| `include/parser/parser_error.hpp` | [parser_error.md](parser_error.md) | 错误枚举、错误描述、`parser_result<T>` |
+| `include/parser/core/text_stream.h` | [core/text_stream.md](core/text_stream.md) | 文本游标与词法辅助 |
+| `include/parser/html/dom_node.h` | [html/dom_node.md](html/dom_node.md) | DOM 节点与树操作 |
+| `include/parser/html/html_parser.h` | [html/html_parser.md](html/html_parser.md) | HTML 文本与文件解析 |
+| `include/parser/html/serializer.h` | [html/serializer.md](html/serializer.md) | DOM 序列化为 HTML |
+| `include/parser/html/js_bridge.h` | [html/js_bridge.md](html/js_bridge.md) | JS 上下文抽象与工厂 |
+| `include/parser/html/quickjs_ng_context.h` | [html/quickjs_ng_context.md](html/quickjs_ng_context.md) | QuickJS-ng 实现（条件编译） |
+| `include/parser/json/json_value.h` | [json/json_value.md](json/json_value.md) | JSON 值、解析与序列化 |
+| `include/parser/json/json_parser.h` | [json/json_parser.md](json/json_parser.md) | JSON 解析抽象接口（预留，无实现） |
+| `include/parser/json/model_json_parser.h` | [json/model_json_parser.md](json/model_json_parser.md) | 模型 JSON 与伴生 .bin 读写 |
+| `include/parser/json/nlohmann_compat.h` | [json/nlohmann_compat.md](json/nlohmann_compat.md) | nlohmann::json 兼容转换（宏开关） |
+| `include/parser/yaml/yaml_value.h` | [yaml/yaml_value.md](yaml/yaml_value.md) | YAML 值（保序映射） |
+| `include/parser/yaml/yaml_parser.h` | [yaml/yaml_parser.md](yaml/yaml_parser.md) | YAML 文本与文件解析 |
+| `include/parser/onnx/onnx_proto.h` | [onnx/onnx_proto.md](onnx/onnx_proto.md) | ONNX 消息结构与枚举 |
+| `include/parser/onnx/onnx_parser.h` | [onnx/onnx_parser.md](onnx/onnx_parser.md) | ONNX wire-format 读取 |
+| `include/parser/onnx/onnx_writer.h` | [onnx/onnx_writer.md](onnx/onnx_writer.md) | ONNX wire-format 写出 |
+| `include/parser/argparse/argparse.hpp` | [argparse/argparse.md](argparse/argparse.md) | 命令行解析实现 A |
+| `include/parser/argparse/argument_parser.hpp` | [argparse/argument_parser.md](argparse/argument_parser.md) | 命令行解析实现 B |
+
+特殊情况：
+
+| 文件 | 性质 |
+|---|---|
+| `include/parser/README.md` | 源码内背景说明，不单独成册；与实现或本手册冲突时以实现为准 |
+| `include/parser/.vscode/launch.json` | 开发环境配置，不属于模块 |
+| `include/parser/argparse/*.hpp` | 两套实现同名类冲突，只能选一套包含，见 [argparse/argparse.md §1](argparse/argparse.md#1-模块定位) |
+| `include/parser/json/json_parser.h` | 预留接口，授权范围内无实现类 |
+
+### 2.2 实现与构建
+
+| 相对路径 | 说明 |
+|---|---|
+| `src/parser/dom_node.cpp` | dom_node 实现 |
+| `src/parser/html_parser.cpp` | html_parser 实现 |
+| `src/parser/serializer.cpp` | serializer 实现 |
+| `src/parser/js_bridge.cpp` | JS 工厂与 null 实现 |
+| `src/parser/quickjs_ng_context.cpp` | QuickJS-ng 实现（条件编译） |
+| `src/parser/json_value.cpp` | json_value 实现 |
+| `src/parser/yaml_parser.cpp` | yaml_value 与 yaml_parser 实现 |
+| `src/parser/onnx_parser.cpp` | ONNX 解析实现 |
+| `src/parser/onnx_writer.cpp` | ONNX 序列化实现 |
+| `src/parser/CMakeLists.txt` | 库目标 `mylib_parser`、源文件列表、JS 引擎开关 |
+
+### 2.3 本手册文件
+
+| 相对链接 | 内容 |
+|---|---|
+| [README.md](README.md) | 本文件，分支总览与导航 |
+| [parser_error.md](parser_error.md) | 错误枚举与结果包装 |
+| [core/text_stream.md](core/text_stream.md) | 文本流工具 |
+| [html/dom_node.md](html/dom_node.md) | DOM 节点 |
+| [html/html_parser.md](html/html_parser.md) | HTML 解析 |
+| [html/serializer.md](html/serializer.md) | DOM 序列化 |
+| [html/js_bridge.md](html/js_bridge.md) | JS 抽象接口 |
+| [html/quickjs_ng_context.md](html/quickjs_ng_context.md) | QuickJS-ng 后端 |
+| [json/json_value.md](json/json_value.md) | JSON 值与解析 |
+| [json/json_parser.md](json/json_parser.md) | JSON 抽象接口 |
+| [json/model_json_parser.md](json/model_json_parser.md) | 模型 JSON 读写 |
+| [json/nlohmann_compat.md](json/nlohmann_compat.md) | nlohmann 兼容层 |
+| [yaml/yaml_value.md](yaml/yaml_value.md) | YAML 值 |
+| [yaml/yaml_parser.md](yaml/yaml_parser.md) | YAML 解析 |
+| [onnx/onnx_proto.md](onnx/onnx_proto.md) | ONNX 结构定义 |
+| [onnx/onnx_parser.md](onnx/onnx_parser.md) | ONNX 解析 |
+| [onnx/onnx_writer.md](onnx/onnx_writer.md) | ONNX 写出 |
+| [argparse/argparse.md](argparse/argparse.md) | 命令行解析实现 A |
+| [argparse/argument_parser.md](argparse/argument_parser.md) | 命令行解析实现 B |
+
+## 3. 文件引入方式
+
+源码内部相对引入（箭头后是解析后的真实路径）：
+
+```text
+include/parser/parser_error.hpp
+└── #include "../mylib/result.hpp"        → include/mylib/result.hpp（mylib::error_code、mylib::result）
+
+include/parser/html/html_parser.h
+├── #include "dom_node.h"                 → include/parser/html/dom_node.h
+└── #include "../parser_error.hpp"        → include/parser/parser_error.hpp
+
+include/parser/yaml/yaml_parser.h
+├── #include "../parser_error.hpp"        → include/parser/parser_error.hpp
+└── #include "yaml_value.h"               → include/parser/yaml/yaml_value.h
+
+include/parser/onnx/onnx_parser.h
+├── #include "../parser_error.hpp"        → include/parser/parser_error.hpp
+└── #include "onnx_proto.h"               → include/parser/onnx/onnx_proto.h
+
+src/parser/onnx_parser.cpp
+├── #include "parser/onnx/onnx_parser.h"  → include/parser/onnx/onnx_parser.h
+└── #include "file/file.hpp"              → include/file/file.hpp（宽路径读取）
+
+include/parser/json/model_json_parser.h
+├── #include <nlohmann/json.hpp>          → 第三方 nlohmann-json
+└── #include "mylib/result.hpp"           → include/mylib/result.hpp
 ```
-parser/
-├── core/
-│   └── text_stream.h        # 通用文本流 / 词法分析辅助工具
-├── argparse/
-│   └── argparse.hpp         # 命令行参数解析器（完整实现）
-├── html/
-│   ├── dom_node.h           # DOM 节点抽象（树形结构）
-│   ├── html_parser.h        # HTML 宽容模式解析器
-│   ├── js_bridge.h          # JS 接口抽象层（纯虚，不依赖引擎）
-│   └── serializer.h         # DOM 树序列化为 HTML 字符串
-├── json/
-│   ├── json_value.h         # JSON 值类型（预留，未来替换 nlohmann-json）
-│   └── json_parser.h        # JSON 解析器（预留接口）
-├── yaml/
-│   ├── yaml_value.h         # 通用 YAML 值类型（保序映射）
-│   └── yaml_parser.h        # 通用 YAML 解析器
-├── onnx/                    # 标准 ONNX（protobuf wire-format，自研零依赖）
-│   ├── onnx_proto.h         # 与官方 onnx.proto 字段编号一致的 C++ 数据结构
-│   ├── onnx_parser.h        # parse_from_buffer / parse_from_file / is_onnx_buffer
-│   └── onnx_writer.h        # to_buffer / to_file 标准导出
-└── parser_error.hpp         # 统一错误类型 + parser_result<T>
+
+用户侧引入（把 `include` 目录加入头文件搜索路径后）：
+
+```cpp
+#include <parser/parser_error.hpp>       // 错误与结果包装
+#include <parser/yaml/yaml_parser.h>     // YAML 解析
+#include <parser/json/json_value.h>      // JSON 解析
+#include <parser/html/html_parser.h>     // HTML 解析
+#include <parser/onnx/onnx_parser.h>     // ONNX 解析
+#include <parser/argparse/argparse.hpp>  // 命令行解析（与 argument_parser.hpp 二选一）
 ```
 
-### 依赖
+## 4. 公共约定
 
-- onnx 子模块的 `parse_from_file` 经 **`mylib_file`** 模块读文件（`read_bytes(sf::u8path)` 宽路径），保证 UTF-8 中文路径在 MSVC 窄字符 ANSI 页（如 ACP=936）下也能正确打开——CMake `DEPENDS file`（file→message，无依赖环）。注意：`to_file` 仍为窄字符 `ofstream`，写中文绝对路径存在同样的 ANSI 页问题（当前调用方均为相对路径，未触发；如需写中文路径需对称改造）。
-- 其余子模块纯头/自包含，无跨模块依赖。
+### 4.1 错误枚举
 
-### 相关文件
+完整取值与含义见 [parser_error.md §3.1](parser_error.md#31-enum-class-error)。
 
-| 文件 | 职责 |
-|------|------|
-| `onnx_proto.h` | ModelProto/GraphProto/NodeProto/TensorProto 等中间表示 |
-| `onnx_parser.cpp` | wire-format 读取（varint/tag/length-delimited，越界保护） |
-| `onnx_writer.cpp` | 标准 ONNX 写出 |
+| 用途 | 接口 | 定义位置 |
+|---|---|---|
+| 枚举文字 | `error_message(error)` | `include/parser/parser_error.hpp` |
+| 跨模块映射 | `to_mylib_error(error)` | 同上 |
+| 结果包装 | `parser_result<T>` | 同上 |
+| YAML 结果别名 | `yaml_result = parser_result<yaml_value>` | `include/parser/yaml/yaml_parser.h` |
 
-## yaml 子模块
+### 4.2 返回值风格
 
-自研、纯 C++ 的**通用 YAML 解析器**（`parser::yaml`），Zero 第三方依赖。
+| 风格 | 使用模块 | 失败方式 |
+|---|---|---|
+| `parser_result<T>` | yaml、html、onnx | 错误码 + 描述 |
+| 抛 `std::runtime_error` | json_value 的 `parse` 与 `as_*` | 异常 |
+| `mylib::result` | model_json_parser、json_parser 接口 | 错误码 |
+| 异常分层 | argparse 两套实现 | `argument_error` / `conversion_error` |
 
-- `yaml_value`：与 `json_value` 风格一致，`std::variant` 存储 `null/boolean/number/string/sequence/mapping`；映射用保序容器保留源文件键顺序。
-- `yaml_parser`：`parse(text)` / `parse_file(path)` 返回 `parser_result<yaml_value>`，失败返回 `parser::error` 与行号提示，不抛异常。
-- 支持：标量自动类型识别、映射、序列、缩进嵌套块、内联 `[...]`/`{...}`、注释/空行/文档标记（`---`/`...`）跳过、引号字符串与行内注释剥离。
+### 4.3 编码与线程
 
-### 使用示例
+| 约定 | 说明 |
+|---|---|
+| 文本编码 | 字符串接口按字节处理，不做 UTF-8 校验；ONNX 文件路径要求 UTF-8 |
+| 线程 | 各解析器无共享可变状态，不同实例可并行使用；同一实例不加锁 |
+| 日志 | dom_node、html_parser、serializer、js_bridge 通过 `message/print.hpp` 写日志 |
+
+## 5. 最小开始
+
+### 5.1 构建与链接
+
+库目标由 `src/parser/CMakeLists.txt` 定义，名字 `mylib_parser`，依赖 `file` 模块（ONNX 宽路径读取）。业务目标链接：
+
+```cmake
+target_link_libraries(my_app PRIVATE mylib_parser)
+```
+
+可选 JS 引擎：
+
+```cmake
+set(MYLIB_PARSER_ENABLE_JS ON)   # 启用 QuickJS-ng，定义 MYLIB_PARSER_JS_ENABLED=1
+```
+
+找不到 quickjs-ng 时 CMake 告警并退回 null 实现，见 [html/js_bridge.md §5](html/js_bridge.md#5-行为详解)。
+
+### 5.2 最小示例
 
 ```cpp
 #include <parser/yaml/yaml_parser.h>
+#include <iostream>
 
-auto r = parser::yaml::parse_file("res/model.yaml");
-if (r.is_success()) {
-    const auto& root = r.value();
-    auto name = root["name"].as_string();      // 标量
-    auto layers = root["head"];                // 序列
-    auto nc = root["model"]["nc"].as_int();    // 嵌套映射
-}
-```
+int main() {
+    // ① 解析 YAML 文本
+    auto r = parser::yaml::parse("name: my_lib\ncount: 2\n");
 
-### 相关文件
-
-| 文件 | 职责 |
-|------|------|
-| `yaml_value.h` | YAML 值类型：类型查询/访问器/运算符 |
-| `yaml_parser.cpp` | 行级缩进解析 + 内联流解析实现 |
-
-## argparse 子模块
-
-### 功能特性
-
-`parser::argparse` 提供类似 Python argparse 的 API 风格，支持：
-
-- **位置参数**：按顺序解析必选参数
-- **命名选项**：长选项（`--option`）和短选项（`-o`）
-- **类型转换**：自动类型转换（int、double、bool、string）
-- **默认值**：支持设置参数默认值
-- **必选检查**：自动检查必选参数是否存在
-- **布尔标志**：支持无参数值的布尔标志
-- **帮助信息**：自动生成 `-h/--help` 帮助信息
-- **长选项缩写**：支持长选项的前缀匹配
-- **分隔符支持**：`--` 后的参数强制作为位置参数
-
-### 使用示例
-
-```cpp
-#include "parser/argparse/argparse.hpp"
-
-int main(int argc, char* argv[]) {
-    parser::argparse::ArgumentParser parser("my_program");
-    parser.set_description("一个示例程序");
-    
-    // 添加位置参数
-    parser.add_argument("input")
-        .set_required(true)
-        .set_help("输入文件路径");
-    
-    // 添加命名选项
-    parser.add_argument("--output", "-o")
-        .set_default(std::string("out.txt"))
-        .set_help("输出文件路径");
-    
-    parser.add_argument("--threads", "-t")
-        .set_type<int>()
-        .set_default(4)
-        .set_help("线程数");
-    
-    parser.add_argument("--verbose", "-v")
-        .set_boolean()
-        .set_help("启用详细输出");
-    
-    try {
-        auto args = parser.parse_args(argc, argv);
-        
-        std::string input = args.get<std::string>("input");
-        std::string output = args.get<std::string>("--output");
-        int threads = args.get<int>("--threads");
-        bool verbose = args.has("--verbose") && args.get<bool>("--verbose");
-        
-        // 使用参数...
-    } catch (const std::runtime_error& e) {
-        std::cerr << "错误: " << e.what() << std::endl;
+    // ② 检查结果
+    if (!r.is_success()) {
+        std::cout << r.error_string() << "\n";
         return 1;
     }
-    
-    return 0;
+
+    // ③ 取值
+    std::cout << r.value()["name"].as_string() << "\n";
+    std::cout << r.value()["count"].as_int() << "\n";
 }
 ```
 
-### 向后兼容
+预期输出：
 
-旧代码可以继续使用 `argparse::` 命名空间：
-
-```cpp
-#include "argparse/argparse.hpp"  // 转发头文件
-
-argparse::ArgumentParser parser("program");  // 等同于 parser::argparse::ArgumentParser
+```text
+my_lib
+2
 ```
 
-## 文件职责
+### 5.3 易错点
 
-| 文件 | 职责 | 修改频率 |
-|------|------|---------|
-| `parser_error.hpp` | 错误枚举、结果类型别名 | 极少 |
-| `core/text_stream.h` | 词法分析基础操作 | 极少 |
-| `html/dom_node.h` | DOM 树节点模型 | 偶尔 |
-| `html/html_parser.h` | HTML → DOM 树解析 | 偶尔 |
-| `html/js_bridge.h` | JS 引擎抽象接口 | 极少 |
-| `html/serializer.h` | DOM 树 → HTML 字符串 | 偶尔 |
-| `json/json_value.h` | JSON 值存储 | 预留 |
+| 易错点 | 正确做法 |
+|---|---|
+| 两个 argparse 头文件、两个 json 头文件同名类冲突 | 一个编译单元只包含其中一个，见 [§2.1](#21-对外头文件) |
+| `parser_result` 默认构造没有值 | 取值前用 `value_or` 或只对 `success(...)` 的结果调 `value()` |
+| DOM 节点挂接子节点 | 节点必须由 `shared_ptr` 管理，否则 `append_child` 抛 `std::bad_weak_ptr` |
+| YAML、HTML、ONNX 写文件用窄路径 | 含中文的 Windows 路径优先走 ONNX 的宽路径方案或自行转换 |
+| ONNX 子图属性导出丢失 | 导出前确认模型不含子图属性，见 [onnx/onnx_writer.md §5.1](onnx/onnx_writer.md#51-字段覆盖) |
 
-## 核心特性
+> 示例未在本次任务环境中编译运行，依据源码签名与分支行为写成。
 
-1. **统一错误处理**：所有解析器返回 `parser_result<T>`，基于 `mylib::result`，支持 ADL 错误描述
-2. **宽容模式**：HTML 解析器遇到格式错误时尝试恢复，而非直接失败
-3. **JS 引擎隔离**：通过 CMake 选项 `MYLIB_PARSER_ENABLE_JS` 控制是否链接 JS 引擎，公有头文件无第三方依赖
-4. **零外部依赖**：parser 模块本身不依赖 nlohmann-json 等外部库
+## 6. 模块分工速查
 
-## 使用示例
+| 能力 | 模块 | 入口 API | 详见 |
+|---|---|---|---|
+| 错误与结果 | parser_error | `parser_result<T>` | [parser_error.md §4](parser_error.md#4-api-参考) |
+| 文本游标 | core/text_stream | `text_stream` | [core/text_stream.md §4](core/text_stream.md#4-api-参考) |
+| HTML 解析 | html/html_parser | `html_parser::parse` | [html/html_parser.md §4.2](html/html_parser.md#42-parse) |
+| DOM 操作 | html/dom_node | `create_element`、`find_by_*` | [html/dom_node.md §4](html/dom_node.md#4-api-参考) |
+| HTML 输出 | html/serializer | `serializer::serialize` | [html/serializer.md §4.2](html/serializer.md#42-serialize) |
+| JS 执行 | html/js_bridge、quickjs_ng_context | `create_js_context` | [html/js_bridge.md §4.5](html/js_bridge.md#45-create_js_context) |
+| JSON 解析 | json/json_value | `json_value::parse` | [json/json_value.md §4.1](json/json_value.md#41-parse) |
+| 模型 JSON | json/model_json_parser | `ModelJsonParser::save/load` | [json/model_json_parser.md §4](json/model_json_parser.md#4-api-参考) |
+| nlohmann 兼容 | json/nlohmann_compat | `adl_serializer` | [json/nlohmann_compat.md §4](json/nlohmann_compat.md#4-api-参考) |
+| YAML 解析 | yaml/yaml_parser | `parse`、`parse_file` | [yaml/yaml_parser.md §4](yaml/yaml_parser.md#4-api-参考) |
+| ONNX 解析 | onnx/onnx_parser | `parse_from_buffer/file` | [onnx/onnx_parser.md §4](onnx/onnx_parser.md#4-api-参考) |
+| ONNX 导出 | onnx/onnx_writer | `to_buffer`、`to_file` | [onnx/onnx_writer.md §4](onnx/onnx_writer.md#4-api-参考) |
+| 命令行解析 | argparse（二选一） | `ArgumentParser::parse_args` | [argparse/argparse.md §4.4](argparse/argparse.md#44-argumentparser)、[argparse/argument_parser.md §4.3](argparse/argument_parser.md#43-argumentparser) |
 
-### HTML 解析
+## 7. 依赖与平台
 
-```cpp
-#include "parser/html/html_parser.h"
-#include "parser/html/serializer.h"
+依赖树：
 
-parser::html::html_parser parser;
-auto result = parser.parse(R"(
-    <html>
-        <body>
-            <div id="app">
-                <span>hello</span>
-            </div>
-        </body>
-    </html>
-)");
-
-if (result.is_success()) {
-    auto doc = result.value();
-    auto span = doc->find_by_tag("span");
-    // span->text_content() == "hello"
-
-    auto app = doc->find_by_id("app");
-    // app->get_attribute("id") == "app"
-}
+```text
+mylib_parser
+├── include/mylib/result.hpp     错误码与结果包装
+├── include/file/file.hpp        ONNX 宽路径读取（仅 onnx_parser.cpp）
+├── message/print.hpp            日志输出
+├── nlohmann/json.hpp            仅 model_json_parser、nlohmann_compat
+└── quickjs-ng（可选）            仅 quickjs_ng_context，CMake 选项 MYLIB_PARSER_ENABLE_JS
 ```
 
-### DOM 序列化
+| 平台或场景 | 差异 | 后端或限制 |
+|---|---|---|
+| Windows 含中文路径 | ONNX 读取安全 | `parse_from_file` 走 `file` 模块宽路径 |
+| Windows 含中文路径 | YAML、HTML、ONNX 写出不保证 | 窄字符 `ifstream` / `ofstream`，见各模块行为详解 |
+| 未启用 JS | JS 接口全失败 | null 实现，返回 false 或 nullopt |
+| 启用 JS | 真实执行 | QuickJS-ng，目标 `qjs` |
+| 字节序 | ONNX 浮点按本机序 | 跨字节序数据需调用方转换 |
 
-```cpp
-#include "parser/html/serializer.h"
+## 8. 手册使用建议
 
-parser::html::serializer ser;
-std::string html = ser.serialize(doc);
-```
+| 目标 | 阅读路径 |
+|---|---|
+| 快速上手 | 本文件 [§5 最小开始](#5-最小开始) → 对应模块手册的 §4 API 参考 |
+| 查接口细节 | 模块手册 §3 类型定义 → §4 API 参考 → §5 行为详解 |
+| 排错 | 模块手册 §5 行为详解的错误对照表 → [parser_error.md §5](parser_error.md#5-行为详解) → 本文件 [§5.3 易错点](#53-易错点) |
 
-### JS 桥接（需启用 MYLIB_PARSER_ENABLE_JS）
+## 9. 待确认清单
 
-```cpp
-#include "parser/html/js_bridge.h"
-
-auto ctx = parser::html::create_js_context();
-ctx->evaluate_script("var x = 42;");
-auto val = ctx->get_global_string("x");
-```
-
-## 相关文档
-
-- [新增解析器类型](adding-parser.md) — 如何添加新的解析器
-- [最佳实践](best-practices.md) — 使用规范与常见场景
-
----
-
-## JSON 子模块
-
-### 功能特性
-
-`parser::json` 提供完整的 JSON 解析与序列化功能，替代 nlohmann-json：
-
-- **json_value**：完整的 JSON 值类型，支持 null/boolean/number/string/array/object
-- **json_parser**：递归下降解析器，支持 UTF-8、转义字符、宽容模式
-- **序列化**：`json_value::serialize()` 输出标准 JSON 字符串
-- **便捷访问**：`operator[]`、`get<T>()`、`is_*()` 等接口
-
-### 使用示例
-
-```cpp
-#include <parser/json/json_value.h>
-
-// 解析 JSON
-auto value = parser::json::json_value::parse(R"({"name": "test", "count": 42})");
-
-// 访问数据
-std::string name = value["name"].as_string();
-int count = value["count"].as_int();
-
-// 序列化
-std::string json = value.serialize();
-
-// 创建 JSON 对象
-parser::json::json_value obj;
-obj["key"] = parser::json::json_value("value");
-```
-
----
-
-## JS 引擎集成（QuickJS-ng）
-
-### 启用条件
-
-通过 CMake 选项启用：
-
-```bash
-cmake -DMYLIB_PARSER_ENABLE_JS=ON ..
-```
-
-### 架构
-
-```
-js_bridge.h (纯虚接口)
-    └── quickjs_ng_context (QuickJS-ng 实现)
-            ├── evaluate_script()   执行 JS 脚本
-            ├── bind_function()     绑定 C++ 函数到 JS
-            ├── get_global_string() 获取全局变量
-            └── execute_pending_jobs() 执行微任务
-```
-
-### 使用示例
-
-```cpp
-#include <parser/html/js_bridge.h>
-
-// 创建 JS 上下文
-auto ctx = parser::html::create_js_context();
-
-// 执行脚本
-ctx->evaluate_script("var x = 42;");
-
-// 绑定 C++ 函数
-ctx->bind_function("log", []() {
-    std::cout << "Hello from C++!" << std::endl;
-});
-
-// 获取全局变量
-auto val = ctx->get_global_string("x");
-
-// 执行微任务（每帧调用）
-ctx->execute_pending_jobs();
-```
-
-### 注意事项
-
-- QuickJS-ng 包名在 vcpkg 中为 `qjs`（非 `quickjs-ng`）
-- Debug 库路径：`debug/lib/qjs.lib`
-- CMake 需显式链接：`target_link_libraries(... qjs)`
-- `JS_NewClassID` 参数顺序：`(JSRuntime*, JSClassID*)`
+| 事项 | 原因 | 影响 |
+|---|---|---|
+| `mylib::result` 的完整接口 | `include/mylib/result.hpp` 不在授权读取范围，手册只按源码出现的调用写 | 示例中 `mylib::result` 的构造写法需集成时复核 |
+| 编译标准设置 | 根 `CMakeLists.txt` 不在授权范围；`text_stream::read_while(auto)` 语法要求 C++20 | 构建时若为 C++17，text_stream 需调整或不使用该接口 |
+| 是否有外部类继承 `parser::json::json_parser` | 实现可能在授权范围外 | 该接口的错误码约定需集成方确认 |
+| `ModelJsonParser::save` 传无目录的相对路径 | `create_directories` 对空路径的行为依赖标准库实现 | 建议传带目录的路径 |
+| 示例编译运行 | 本任务为只读源码环境，未构建 | 交付说明标注未运行验证 |

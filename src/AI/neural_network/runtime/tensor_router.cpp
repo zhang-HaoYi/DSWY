@@ -77,6 +77,16 @@ Tensor TensorRouter::get_as_cpu(const std::string& name) const {
     return empty;
 }
 
+Tensor* TensorRouter::get_cpu_mut(const std::string& name) {
+    // 谓词与 get_as_cpu 的 CPU 命中分支一致（存在且 size()>0）：
+    // size()==0 空条目同样视为未命中，调用方据此回退 get_as_cpu 旧路径。
+    auto it = tensors_.find(name);
+    if (it != tensors_.end() && it->second.size() > 0) {
+        return &it->second;
+    }
+    return nullptr;
+}
+
 bool TensorRouter::needs_gpu_download(const std::string& name) const {
     auto it = tensors_.find(name);
     if (it != tensors_.end() && it->second.size() > 0) return false;

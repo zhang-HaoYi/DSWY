@@ -13,6 +13,18 @@
 
 namespace runtime
 {
+    namespace
+    {
+        // 池任务上下文标志（线程级）：worker_loop 执行任务期间置位。
+        // 经 in_pool_task() 函数访问——动态库构建下函数体与 TLS 同处本模块，
+        // 调用方（其他模块）经导出函数读取，避免 thread_local 变量跨 DLL 双拷贝。
+        thread_local bool t_in_pool_task = false;
+    }
+
+    bool in_pool_task()
+    {
+        return t_in_pool_task;
+    }
 
     /**
      * @brief 获取线程池单例实例
@@ -233,6 +245,9 @@ namespace runtime
             }
             ++busy_threads_;
 
+            // 池任务上下文：任务执行期间置位（嵌套防过载的判据）。
+            // 置位/复位夹住整个 try/catch——任务抛异常也不残留。
+            t_in_pool_task = true;
             try
             {
                 // 析构期不打印任务执行日志（同上防静态析构竞态）
@@ -265,6 +280,7 @@ namespace runtime
                         print(MES::_err, "<Thread_pool> 发生未捕获的异常(非std::exception)");
                 }
             }
+            t_in_pool_task = false;
 
             // 执行任务后，更新状态位图（仅核心线程）
             --busy_threads_;

@@ -22,6 +22,15 @@ public:
     // 获取 CPU 版本：如果有 GPU 数据则下载，返回 CPU Tensor
     Tensor get_as_cpu(const std::string& name) const;
 
+    // P1-B（2026-10-20）：仅查 CPU map 并返回**可变指针**，供梯度合并点做
+    // `add_inplace` 原地累加（消 `get_as_cpu` 按值返回的整张量拷贝 + `add` 的
+    // 临时分配）。命中谓词与 `get_as_cpu` 的 CPU 分支**逐字一致**（存在且
+    // `size()>0`）；未命中（含 size()==0 空条目）返回 nullptr，调用方回退
+    // `get_as_cpu` 值语义路径（下载/取回 → add → store）。
+    // 纯新增接口：不改变 store/get/get_as_cpu/has/erase_cpu 任何既有语义，
+    // 返回的指针指向 map 节点，条目在 clear/erase_cpu 前稳定有效。
+    Tensor* get_cpu_mut(const std::string& name);
+
     // DX2：是否会触发 GPU→CPU 下载（与 get_as_cpu 取数顺序一致：
     // CPU map 命中 → false；仅 compute 侧有 GPU → true；否则 false）。
     // 供 dag_trainer「仅当真要下载才关批」判断，避免空拆批。

@@ -270,6 +270,17 @@ uint64_t gpu_prologue_upload_bytes();
 //   "bwd_cpu_compute"  — CPU backward_multi 计算 + 上游梯度合并段
 //   "bwd_gpu_multi"    — GPU 多输出常驻反向尝试段（R4 concat 等；2026-10-17 P2-④
 //                        从 bwd_cpu_path 残差独立成键，嵌套于 bwd_cpu_path 自动扣除）
+// P1-A 旧通道收口（2026-10-20；独占口径，Σ分段键守恒）：
+//   "bwd_oc_run_<op->type()>"  — 旧通道 run_gpu_backward 本体（GPU 算 dX + 下载回 CPU）。
+//                        取证定格客源 = deps==0 源算子（Phase 0 A 轨 186.5ms）；G1 修复后
+//                        源算子改走 bwd_gpu_core 常驻 ⇒ 生产趋 0，键保留观测 run-fail 残留
+//                        （嵌套于 bwd_old_channel 自动扣除）
+//   "bwd_oc_sync_<op->type>"   — Phase 0 临时取证桶（提前 sync 本体，detect_head 463.8ms A 轨；
+//                        从未进 git HEAD）；随 sync 迁出旧通道（P1-A G2）收口时不再生成
+//   "bwd_cpu_sync_cache"      — sync_cpu_backward_cache_from_gpu 新落点（P1-A G2）：
+//                        位于 !gpu_multi_done 真回退点、backward_multi 之前（gpu_operator.h
+//                        「仅真正回退 CPU 时下载」契约的结构落地）；嵌套于 bwd_cpu_compute
+//                        自动扣除，生产全 GPU multi 命中 ⇒ 零执行
 // T4-R0 动态分桶键（2026-10-16；同样独占口径，嵌套于 bwd_cpu_compute 之内 ⇒
 // bwd_cpu_compute 自动降为残差、Σ全部分段键守恒，T2-D 11 键与旧 7 键位置零移动）：
 //   "bwd_cpu_multi_<op->type()>" — backward_multi 计算本体按算子类型分桶；命名规则

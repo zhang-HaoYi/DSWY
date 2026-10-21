@@ -3,13 +3,15 @@
 // 从旧 AI::network::core::gemm 迁移至 AI::neural_network::core，
 // 并扩展为支持多级 SIMD 自动路由（AVX-512 / AVX2 / SSE / NAIVE）。
 //
-// 优化策略（单线程，手写，无第三方库）：
+// 优化策略（单线程手写 + 可选行块并行，无第三方库）：
 // 1. SIMD 向量化（AVX-512 / AVX2 / SSE）- 利用处理器向量指令集
 // 2. 循环展开 - 减少循环开销，提高指令级并行
 // 3. 缓存分块 - 提高缓存命中率，减少内存延迟
 // 4. 数据预取 - 减少内存访问延迟
 // 5. 内存布局优化 - 连续访问提高带宽利用率
 // 6. 运行时对齐检测 - 根据数据对齐状态选择 load/store 指令
+// 7. gemm_mt 行块并行（Phase 2-P2-A）- 按 M 行块切线程池，
+//    位级等价单线程（见 gemm_mt 声明处论证与 §5.5 手册节）
 //
 // 路由机制：
 //   通过 CPUDispatch::instance().best_gemm_impl() 获取初始化时选定的
@@ -735,6 +737,36 @@ gemm_result gemm_avx512(
     float* C, int ldc,
     float alpha = 1.0f,
     float beta = 0.0f);
+
+// ==============================================================================
+// 行块并行 GEMM（Phase 2-P2-A）—— 位级等价于单线程版
+// ==============================================================================
+//
+// 按 M 行块切分到 runtime::thread_pool 并行，块大小为微核 M 的整数倍
+// （末块可余），每个块调用与单线程入口【同一份】 gemm_with_impl 代码体
+// （同一 TU 单实例化）——每行点积的 K 循环顺序、N 余数标量序、alpha/beta
+// 行局部后处理、微核对齐判定（B+j / C+i*ldc+j 绝对地址）全部不变，
+// 仅改「何时算」⇒ mt vs 同实现 st 逐位一致（detect_head T4-R1 同款论证）。
+//
+// 嵌套防过载（三层回退，任一命中即走单线程同序执行）：
+//   1. runtime::in_pool_task() —— 池任务内（detect_head 链任务 / 调度器子任务 /
+//      本函数自己的块任务）再提交并等待会过载甚至死锁 ⇒ 强制单线程；
+//   2. 线程池未初始化 ⇒ 单线程；
+//   3. M*N*K < 64³ 内部阈值 ⇒ 单线程（避免小矩阵池开销）。
+// 另有故障回退 env：MYLIB_GEMM_MT=0 关闭并行（RHI_* 同款，不进 TrainConfig）。
+//
+// 路由：gemm() 缺省仍单线程；本入口为显式 MT，选择性接入 CPU 反向热路径
+// （conv2d backward 的 dW/dX GEMM；detect_head 链体内经守卫自动回退单线程）。
+//
+// out_blocks：观测面（测试/诊断）——本调用实际并行块数，1 即回退单线程。
+gemm_result gemm_mt(
+    int M, int N, int K,
+    const float* A, int lda,
+    const float* B, int ldb,
+    float* C, int ldc,
+    float alpha = 1.0f,
+    float beta = 0.0f,
+    int* out_blocks = nullptr);
 
 // ==============================================================================
 // 辅助矩阵运算

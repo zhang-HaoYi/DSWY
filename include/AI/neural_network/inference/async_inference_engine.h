@@ -202,7 +202,8 @@ public:
     std::optional<AsyncResult> wait_take_result(std::chrono::milliseconds timeout);
 
     // 帧间热更新后处理配置（置信度/NMS 阈值等）。加锁写 pending，
-    // worker 每帧 predict 前快照应用——引擎方法仍仅 worker 线程调用。
+    // worker 每帧 predict 前快照应用——除 submit_frame 在 config_mutex_ 内
+    // 只读 postprocess_config 画布字段（见类头例外段）外，引擎方法仅 worker 调用。
     void update_postprocess_config(const PostProcessConfig& config);
 
     // 统计快照（last_elapsed_ms 为 relaxed 读，允许轻微陈旧）
@@ -240,7 +241,9 @@ private:
     // 返回槽内结果（已 move），或 nullopt（无新结果）；内部在需要时做运动补偿。
     std::optional<AsyncResult> take_result_locked_();
 
-    std::unique_ptr<InferenceEngine> engine_;  ///< 仅 worker 线程触碰（stop/join 后析构）
+    std::unique_ptr<InferenceEngine> engine_;  ///< predict/热更新仅 worker 触碰
+    ///<（stop/join 后析构）；例外：submit_frame 在 config_mutex_ 内只读
+    ///< postprocess_config 画布字段
     Options opts_;
 
     // 输入队列（mutex 保护；worker 弹出，调用方 push）

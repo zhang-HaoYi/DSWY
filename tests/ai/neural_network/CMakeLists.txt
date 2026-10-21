@@ -158,6 +158,14 @@ mylib_add_executable(
 target_link_libraries(test_operators PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# 符号面补链（全局存在性宏口径，同 test_async_inference）：WHOLE_ARCHIVE opengl 的
+# ensure_backends_registered 引本构建全部后端 register_backend，WIN32 需 dx12 解析
+# （2026-10-10 RHI 注册显式化的存量 LNK2001，本刀跑 conv2d CPU 反向回归时恢复）
+if(WIN32)
+    target_link_libraries(test_operators PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_operators COMMAND test_operators)
 
 # ------------------------------------------------------------------------------
@@ -259,6 +267,16 @@ mylib_add_executable(
     DEPENDS debug_test ai_neural_network
 )
 add_test(NAME test_gemm COMMAND test_gemm)
+
+# ------------------------------------------------------------------------------
+# GEMM 行块并行测试（Phase 2-P2-A：mt vs st 位级 / 池未初始化回退 / 嵌套强制单线程）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gemm_mt
+    SOURCES test_gemm_mt.cpp
+    DEPENDS debug_test ai_neural_network
+)
+add_test(NAME test_gemm_mt COMMAND test_gemm_mt)
 
 # ------------------------------------------------------------------------------
 # 集成测试（ConfigParser + NetworkBuilder + OperatorRegistry + LossRegistry + BasicNetwork）
@@ -481,6 +499,13 @@ mylib_add_executable(
 target_link_libraries(test_detect_head PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# 符号面补链（全局存在性宏口径，同 test_async_inference）：WHOLE_ARCHIVE opengl 的
+# ensure_backends_registered 引本构建全部后端 register_backend，WIN32 需 dx12 解析
+if(WIN32)
+    target_link_libraries(test_detect_head PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_detect_head COMMAND test_detect_head)
 
 # ------------------------------------------------------------------------------
@@ -1819,3 +1844,39 @@ if(WIN32)
     )
 endif()
 add_test(NAME test_fp16_perf_ab COMMAND test_fp16_perf_ab)
+
+# ------------------------------------------------------------------------------
+# CPUID AVX512-FP16 扩展矩阵探针（cpu_fp16_probe，CPU 混合精度方案 §5.5 P2-E）：
+# __cpuid/__cpuidex 探测 AVX512F / AVX512_FP16 / F16C / AVX2 / FMA + xcr0 OS 支持
+# 位，打印 brand/hw_threads 与 [CPUID] 矩阵行 + P2-E VERDICT 判据行（Phase 0 只读
+# 探针，纯 CPU 零 GPU 依赖 ⇒ 仅 debug_test，不链 ai_neural_network/RHI）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME cpu_fp16_probe
+    SOURCES cpu_fp16_probe.cpp
+    DEPENDS debug_test
+)
+add_test(NAME cpu_fp16_probe COMMAND cpu_fp16_probe)
+
+# ------------------------------------------------------------------------------
+# P1-B merge 去深拷贝单测（test_tensor_add_inplace）：
+# add_inplace vs add 位级相等 + 形状不符拒绝（同元数异形状回归锚）+ 零变异
+# + TensorRouter::get_cpu_mut 谓词与 get_as_cpu CPU 分支对齐（生产 merge 分支选择）
+# 依赖 ai_neural_network（tensor_router 实现）——仅 CPU 语义，不触 GPU 后端
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_tensor_add_inplace
+    SOURCES test_tensor_add_inplace.cpp
+    DEPENDS ai_neural_network debug_test
+)
+add_test(NAME test_tensor_add_inplace COMMAND test_tensor_add_inplace)
+# 补接线（tensor_router → compute_context 链触达 GLEW/RHI 符号）：同
+# test_dag_trainer 口径——WHOLE_ARCHIVE opengl + WIN32 dx12 符号面补链
+target_link_libraries(test_tensor_add_inplace PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_tensor_add_inplace PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()

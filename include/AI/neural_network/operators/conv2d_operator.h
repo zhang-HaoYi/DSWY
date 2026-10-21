@@ -134,6 +134,25 @@ private:
     // 基于 cached_input_（非空）重建 im2col 列缓存 cached_col_（越界防护：空输入不填充）
     void build_cached_col_();
 
+    // ── P2-D（2026-10-21）：CPU 反向缓存 half 存储（门控=compute::fp16_storage，
+    //    即既有 TrainConfig::autocast 经 precision_scope 置位；C1b 零新增配置键）──
+    // 约定（存储 half、计算 fp32——路线 A 同构，C4）：
+    //   OFF 轨（autocast=0 缺省）= cache_half_=false，所有 half 字为空，新路径
+    //     零触达、与改前位级一致（C1）；
+    //   ON 轨 = 下列缓存的**数据**改存 packed half 字（每 uint32 存 2 元素，布局
+    //     同 core/fp16.h pack_half2x16；RNE 单源、F16C 快路径与标量对拍）。
+    //     · cached_col_words_ = cached_col_ 的 half 字（col 是最大头，backward
+    //       入口 unpack 到 fp32 临时缓冲后 GEMM/colT/db 全 fp32 计算）；
+    //     · cached_input_words_ = cached_input_ 的 half 字（内存收益——ON 轨真正
+    //       被 half 化保存的数据）；
+    //     · dy = grad_output 在 backward 入口按 half 位型 round-trip 后计算
+    //       （复刻「dy 存 half」的舍入；字存于 dy_words_，见 backward 注释）。
+    // dW/dB 累加、BN、optimizer 均不进本刀（C3/C4 不动）。
+    bool cache_half_ = false;   // 本缓存是否 half 存储（仅填充时 fp16_storage==true）
+    core::aligned_vector<uint32_t> cached_input_words_;  // cached_input_ 的 half 字
+    core::aligned_vector<uint32_t> cached_col_words_;    // cached_col_ 的 half 字
+    core::aligned_vector<uint32_t> dy_words_;            // dy round-trip 的 half 字（backward 内）
+
     size_t in_channels_ = 0;    // 输入通道数
     size_t out_channels_ = 0;   // 输出通道数
     size_t kernel_size_ = 0;    // 卷积核边长（正方形 k×k）

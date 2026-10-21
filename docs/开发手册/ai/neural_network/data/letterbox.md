@@ -87,7 +87,15 @@ mylib::result<core::aligned_vector<float>> letterbox_bgr_to_nchw(
 |---|---|
 | bgr 为空、宽或高 <=0、img_size==0 | `invalid_argument`，消息 `letterbox_bgr_to_nchw: 非法输入（空指针或宽高/目标尺寸 <= 0）` |
 
-### 4.2 unletterbox
+### 4.2 compute_letterbox_meta
+
+```cpp
+letterbox_meta compute_letterbox_meta(int width, int height, size_t img_size);
+```
+
+纯算术推导画布映射 meta（不触碰像素），2026-10-20 为「letterbox 移入 worker」场景新增：`AsyncInferenceEngine::submit_frame` 消费方（如 run_yolov8）在主线程用它拿到与 worker 内实际变换完全一致的 meta 画框，无需持有 letterbox 输出。**与 `letterbox_bgr_to_nchw` 回填的 meta 构成单一事实源、位级一致契约**（正向函数内部即调用本助手）。非法输入（宽高 <=0 或 img_size==0）返回占位默认 meta（scale=1、pad=0、orig/canvas=0），不报错。无失败分支。
+
+### 4.3 unletterbox
 
 ```cpp
 pixel_box unletterbox(const letterbox_meta& meta,
@@ -101,7 +109,7 @@ pixel_box unletterbox(const letterbox_meta& meta,
 
 还原公式（与实现一致）：`原图坐标 = (归一化值 × canvas_size − pad) / scale`，随后钳制到 [0,orig_w]×[0,orig_h]。scale <= 0 时按 1.0 处理。无失败分支。
 
-### 4.3 map_box_back
+### 4.4 map_box_back
 
 ```cpp
 void map_box_back(const letterbox_meta& meta,
@@ -118,13 +126,14 @@ unletterbox 的整数版：四舍五入（+0.5 后截断）输出 x1/y1/x2/y2。
 | 接口 | 失败分支 |
 |---|---|
 | letterbox_bgr_to_nchw | `invalid_argument`（非法输入） |
+| compute_letterbox_meta | 无（非法输入返回占位默认 meta） |
 | unletterbox / map_box_back | 无 |
 
 ### 5.2 正向变换数值口径
 
 | 步骤 | 口径 |
 |---|---|
-| 缩放 | `scale = img_size / max(width, height)` |
+| 缩放 | `scale = img_size / max(width, height)`（**几何三行由 `compute_letterbox_meta` 单源推导**） |
 | 有效区 | `new_w = int(width × scale)`、`new_h = int(height × scale)`，截断取整 |
 | 居中 | `pad_x = int((img_size − new_w) / 2)`、pad_y 同理，截断取整 |
 | padding | 预填 114/255 灰色 |
@@ -194,7 +203,7 @@ YOLOv8 的约定灰底值 114（uint8），归一化后写入输出的是 114/25
 
 **Q：meta 从哪来？**
 
-letterbox_bgr_to_nchw 的输出参数。逆变换必须配同一次正向的 meta，换图要重新回填。
+letterbox_bgr_to_nchw 的输出参数。逆变换必须配同一次正向的 meta，换图要重新回填。只想拿 meta 不做像素变换时用 `compute_letterbox_meta`（与正向变换位级一致）；letterbox 在异构线程执行（如 AsyncInferenceEngine worker 内）时，绘制侧可用它独立推导映射。
 
 **Q：输入必须是 BGR 吗？**
 

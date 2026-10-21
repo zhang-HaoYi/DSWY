@@ -31,6 +31,18 @@
 #include <cstdint>
 #include <cstring>
 
+// ── P2-D（2026-10-21）：可选 F16C 快速路径 ──
+// 转换语义仍以本头标量 RNE 实现为**单源权威**；F16C 仅是同一语义的向量化
+// 加速候选，且必须经 test_fp16_f16c 与标量实现**位级对拍**（含 NaN/inf/
+// denormal/舍入边界样本，见方案 §9.2① 与 R8）。MSVC 上以 /arch:AVX2 门控
+// （F16C 随 AVX2 启用，CPUID leaf1 ECX bit29 另校验）；未启用时一律走标量。
+#if defined(_MSC_VER) && defined(__AVX2__)
+#include <immintrin.h>
+#define MYLIB_FP16_HAS_F16C 1
+#else
+#define MYLIB_FP16_HAS_F16C 0
+#endif
+
 namespace AI::neural_network::core {
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -164,6 +176,69 @@ inline void unpack_half2x16(const uint32_t* src, size_t count, float* dst) {
         dst[i] = half_bits_to_float(
             static_cast<uint16_t>((word >> shift) & 0xFFFFu));
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// P2-D（2026-10-21）：F16C 数组级 pack/unpack（可选加速，语义=上方标量单源）
+//
+// 契约：本组函数与标量 pack_half2x16 / unpack_half2x16 **位级一致**
+// （含 RNE 舍入、denormal、inf/NaN——`_MM_F_ROUND_TO_NEAREST_INT` 即 RNE，
+// 由 MXCSR 决定且编译器不得假设其被改写）。不一致即弃用 F16C（R8：
+// 正确性优先），对拍由 tests/ai/neural_network/test_fp16_f16c.cpp 钉死。
+// 布局与标量版同：偶→低半字、奇→高半字；奇数长度末字高半字补 +0。
+// MYLIB_FP16_HAS_F16C==0（非 MSVC 或未开 /arch:AVX2）⇒ 退回标量实现，
+// 调用点无需分支。
+// ─────────────────────────────────────────────────────────────────────────────
+
+#if MYLIB_FP16_HAS_F16C
+inline void pack_half2x16_f16c(const float* src, size_t count, uint32_t* dst) {
+    size_t i = 0;
+    const size_t vec_end = count & ~size_t{7};   // 8 元素/轮（8×f32 → 8×u16 → 2×u32）
+    for (; i < vec_end; i += 8) {
+        const __m256 v = _mm256_loadu_ps(src + i);
+        const __m128i h = _mm256_cvtps_ph(v, _MM_F_ROUND_TO_NEAREST_INT);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i / 2), h);
+    }
+    for (; i + 1 < count; i += 2) {              // 余量逐对标量（与字级版同式）
+        dst[i / 2] = pack_half2x16(src[i], src[i + 1]);
+    }
+    if (i < count) {                              // 奇数末元素：高半字补 +0
+        dst[i / 2] = pack_half2x16(src[i], 0.0f);
+    }
+}
+
+inline void unpack_half2x16_f16c(const uint32_t* src, size_t count, float* dst) {
+    size_t i = 0;
+    const size_t vec_end = count & ~size_t{7};
+    for (; i < vec_end; i += 8) {
+        const __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i / 2));
+        const __m256 v = _mm256_cvtph_ps(w);
+        _mm256_storeu_ps(dst + i, v);
+    }
+    for (; i < count; ++i) {
+        const uint32_t word = src[i / 2];
+        const uint32_t shift = (i % 2) * 16u;
+        dst[i] = half_bits_to_float(
+            static_cast<uint16_t>((word >> shift) & 0xFFFFu));
+    }
+}
+#endif // MYLIB_FP16_HAS_F16C
+
+// 统一入口：有 F16C 走 F16C，否则标量。语义恒等于标量单源（对拍保证）。
+inline void pack_half2x16_fast(const float* src, size_t count, uint32_t* dst) {
+#if MYLIB_FP16_HAS_F16C
+    pack_half2x16_f16c(src, count, dst);
+#else
+    pack_half2x16(src, count, dst);
+#endif
+}
+
+inline void unpack_half2x16_fast(const uint32_t* src, size_t count, float* dst) {
+#if MYLIB_FP16_HAS_F16C
+    unpack_half2x16_f16c(src, count, dst);
+#else
+    unpack_half2x16(src, count, dst);
+#endif
 }
 
 } // namespace AI::neural_network::core

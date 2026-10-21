@@ -20,6 +20,7 @@
 #include "AI/neural_network/operators/c2f_operator.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/runtime/tensor_router.h"
+#include "AI/neural_network/registry/builtin_registry.h"
 #include <cmath>
 
 using namespace AI::neural_network;
@@ -30,7 +31,13 @@ using namespace AI::neural_network;
 
 class operators_fixture : public debug::test::test_fixture {
 protected:
-    void set_up() override {}
+    void set_up() override {
+        // 内置算子注册收敛为显式惰性注册（builtin_registry，幂等）——
+        // 本文件旧依赖「静态 registrar 自动注册」的 upsample/c2f/batch_norm/silu
+        // 在该收敛后失联（目标自 2026-10-10 RHI 注册宏起不可链接故未暴露）；
+        // 与 R3「ensure_built_in_registered 3 处」同款测试侧修复
+        ensure_built_in_registered();
+    }
     void tear_down() override {}
 };
 
