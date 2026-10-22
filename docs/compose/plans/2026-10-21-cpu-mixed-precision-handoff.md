@@ -32,6 +32,10 @@
 - `bwd_cpu_compute` **键零执行**（R4/R7 GPU multi 全命中）——P5「49%Σ」失效。
 - 旧通道根因双客源：G2 提前 sync（464ms）+ G1 deps==0 源算子（186ms）；P1-A 两刀已消。
 - 回退台账全 0；本机 AVX512-FP16 生效=1；`opt_step`≤0.2%Σ、`cpu_taa_loss`≤2.7%Σ。
+  > 【2026-10-21 更正注 · T2 P2-E 修复轮】本行「AVX512-FP16 生效=1」为假——P0 探针
+  > `cpu_fp16_probe.cpp` 原读 leaf7 EBX.23（=OSPKE），正确位 EDX.23 实测=0，且
+  > VFMADD231PH 执行 #UD ⇒ 本机硬件**无** AVX512-FP16（探针源已修，重跑=0）。原文保留
+  > 作接续快照存档，读数以本更正注为准；详见 rebaseline §6 更正注。
 
 ### 2.2 各刀交付（全部未 git add/commit）
 
@@ -61,6 +65,11 @@
 ### T-next-2 · P2-E · AVX512-FP16 GEMM（切片 S3 后半）
 
 - 探针已证 AVX512-FP16=1；方案 §5.5 `_mm512_madd_ph` 路线。
+  > 【2026-10-21 更正注 · T2 P2-E 修复轮】上句「探针已证 AVX512-FP16=1」为假（探针
+  > EBX/EDX 位误读，实测 EDX.23=0 + #UD）——P2-E 实际按方案 §5.5「不支持」分支实现：
+  > F16C/vcvtph2ps 流式转换 + fp32 AVX-512 FMA（本机唯一合法分支）；`_mm512_madd_ph`
+  > 原生路线另被 MSVC 工具链阻断（无 intrinsic，C3861）。挂回需硬件+工具链双具备。
+  > 原文保留作快照存档，详见 T2-p2e 检查点与 rebaseline §6 更正注。
 - **门控=autocast**（half 操作数路径仅 ON 轨）；OFF 轨保持现有 AVX-512 fp32 内核逐位。
 - 可基于 gemm_mt 架构加 half 入口；与 P2-A 位级对拍体系同款（half 路径 vs fp32 参考进容差，不追求与 fp32 位级）。
 - 手册 gemm.md 补节。

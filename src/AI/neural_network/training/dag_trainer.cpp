@@ -59,9 +59,13 @@
 #include "AI/neural_network/training/confusion_matrix_calculator.h"
 #include "AI/neural_network/training/training_visualizer.h"
 #include "AI/neural_network/training/model_exporter.h"
+// P3-A 批预取双缓冲：工作线程（runtime::thread_pool 单例；注意本文件处于
+// AI::neural_network::training 内，引用全局池须写 ::runtime::）
+#include "runtime/thread_pool.hpp"
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <random>
 #include <algorithm>
@@ -70,6 +74,7 @@
 #include <sstream>
 #include <iomanip>
 #include <limits>
+#include <atomic>
 
 namespace AI::neural_network::training {
 
@@ -195,6 +200,203 @@ private:
 // ==============================================================================
 DAGTrainer::DAGTrainer() = default;
 DAGTrainer::~DAGTrainer() = default;
+
+// ==============================================================================
+// P3-A 批预取双缓冲（切片 S4）：BatchPrefetcher + 开关判据 + 堆叠单源核心
+// 方案：docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md §6.1
+// ==============================================================================
+namespace {
+// ── 整批堆叠核心（stack_batch_inputs 与预取工作线程**单源共用**）──
+// 检查语义、拷贝序、Tensor 构造完全一致 ⇒ 预取/同步两路产物位级同源（C1）。
+// 工作线程路径不触碰任何共享状态：错误信息经 err 返回，由主线程消费后写入
+// result.message（worker 绝不并发改写 run() 的共享 result）。
+bool stack_batch_core(const data::Batch& batch, Tensor& out, std::string& err) {
+    const size_t B = batch.inputs.size();
+    if (B == 0) { out = Tensor(); return true; }
+    const Tensor& first = batch.inputs[0];
+    if (first.ndim() != 3) {
+        err = "DAGTrainer::run: 整批前向要求输入为 3D [C,H,W]";
+        return false;
+    }
+    const size_t C = first.dim(0), H = first.dim(1), W = first.dim(2);
+    const size_t chw = C * H * W;
+    for (size_t s = 0; s < B; ++s) {
+        const Tensor& t = batch.inputs[s];
+        if (t.ndim() != 3 || t.dim(0) != C || t.dim(1) != H || t.dim(2) != W) {
+            err = "DAGTrainer::run: 批内输入形状不一致，无法整批堆叠";
+            return false;
+        }
+    }
+    core::aligned_vector<float> buf(B * chw);
+    for (size_t s = 0; s < B; ++s) {
+        std::copy(batch.inputs[s].data(), batch.inputs[s].data() + chw,
+                  buf.data() + s * chw);
+    }
+    out = Tensor({B, C, H, W}, std::move(buf));
+    return true;
+}
+}  // anonymous namespace
+
+bool batch_prefetch_allowed() {
+    // env 故障回退键（MYLIB_GEMM_MT 同款，不进 TrainConfig —— C1b）：
+    // 精确匹配 {"0","off","OFF"} 才关闭；其余值（含未设/on/未知值）不干预内部启发式
+    // （首字符匹配会把 on/ON 误判为 OFF，与"其余值不干预"注释相悖 —— RHI_* 精确匹配同款）
+    const char* e = std::getenv("MYLIB_BATCH_PREFETCH");
+    if (e && (std::string(e) == "0" || std::string(e) == "off" ||
+              std::string(e) == "OFF")) {
+        return false;
+    }
+    if (::runtime::in_pool_task()) return false;  // 嵌套防过载（同 gemm_mt 降级先例）
+    if (!::runtime::get_pool().is_initialized()) return false;  // 池未初始化
+    return true;
+}
+
+struct BatchPrefetcher::Impl {
+    const std::vector<data::Batch>* batches = nullptr;
+    bool enabled = false;
+    // 单影子槽双缓冲：同刻至多一个在途任务（消费批 bi 时预取 bi+1）。
+    // worker 写 shadow/pending_err；主线程仅在 token 阻塞取得同步（future 的
+    // happens-before）之后读二者 —— 无数据竞争。
+    Tensor shadow;
+    std::string pending_err;
+    std::unique_ptr<::runtime::task_token<void>> token;
+    static constexpr size_t kNone = static_cast<size_t>(-1);
+    size_t pending = kNone;
+};
+
+BatchPrefetcher::BatchPrefetcher(const std::vector<data::Batch>& batches, bool enabled)
+    : impl_(std::make_unique<Impl>()) {
+    impl_->batches = &batches;
+    // 构造期再核一次池态（防调用方在池未初始化/in_pool 上下文误开）
+    impl_->enabled = enabled && ::runtime::get_pool().is_initialized()
+                     && !::runtime::in_pool_task();
+}
+
+BatchPrefetcher::~BatchPrefetcher() {
+    // 收尾守卫：析构前必须等待在途任务（不得留下悬挂 shadow 写者）
+    if (impl_ && impl_->token) {
+        try { impl_->token->wait(); } catch (...) {}
+        impl_->token.reset();
+    }
+}
+
+bool BatchPrefetcher::active() const { return impl_ && impl_->enabled; }
+
+bool BatchPrefetcher::submit(size_t index) {
+    if (!active()) return false;
+    auto& im = *impl_;
+    if (index >= im.batches->size()) {
+        return false;  // 越界（含 epoch 末批 bi+1）：不做跨轮预取，调用方同步兜底
+    }
+    // 契约外防御：上一任务尚未收割 ⇒ 先等其完成再复用影子槽（结果丢弃）
+    if (im.token) {
+        try { im.token->wait(); } catch (...) {}
+        im.token.reset();
+        im.pending = Impl::kNone;
+    }
+    const data::Batch* batch = &(*im.batches)[index];
+    Tensor* shadow = &im.shadow;
+    std::string* perr = &im.pending_err;
+    try {
+        im.token = std::make_unique<::runtime::task_token<void>>(
+            ::runtime::get_pool().submit([batch, shadow, perr]() {
+                perr->clear();
+                std::string err;
+                if (!stack_batch_core(*batch, *shadow, err)) {
+                    *perr = err;  // 失败信息主线程消费（同步兜底将重放同款错误）
+                }
+            }));
+    } catch (...) {
+        im.token.reset();
+        return false;  // 提交异常 ⇒ 调用方同步兜底（正确性优先）
+    }
+    im.pending = index;
+    return true;
+}
+
+bool BatchPrefetcher::wait_take(size_t index, Tensor& out) {
+    if (!active()) return false;
+    auto& im = *impl_;
+    if (!im.token || im.pending == Impl::kNone) return false;  // 无在途任务
+    const size_t want = im.pending;
+    bool ok = false;
+    try {
+        im.token->get();  // 阻塞至完成（future 同步 ⇒ 之后读 shadow/perr 合法）
+        ok = (want == index) && im.pending_err.empty();
+    } catch (...) {
+        ok = false;  // 任务异常 ⇒ 调用方同步兜底
+    }
+    im.token.reset();
+    im.pending = Impl::kNone;
+    if (!ok) return false;
+    out = std::move(im.shadow);
+    im.shadow = Tensor();
+    return true;
+}
+
+// ─── P3-B 区（自 P3-A 区移出；批内 TAA 前半流水，切片 S4 后半）───
+// 内部启发式/故障回退面（不进 TrainConfig —— C1b）：env MYLIB_TAA_PIPELINE 精确
+// 匹配 {"0","off","OFF"} 才关（MYLIB_BATCH_PREFETCH 同款逐字符口径）；缺省 =
+// 池可用即开（P3-A 先例；位级中性是前提——流水只改「何时算」，逐元素表达式
+// 形状、样本序、compute/assign 串行节拍完全不变）。
+bool taa_pipeline_allowed() {
+    const char* e = std::getenv("MYLIB_TAA_PIPELINE");
+    if (e && (std::string(e) == "0" || std::string(e) == "off" ||
+              std::string(e) == "OFF")) {
+        return false;
+    }
+    if (::runtime::in_pool_task()) return false;  // 嵌套防过载（gemm_mt/P3-A 同款降级）
+    if (!::runtime::get_pool().is_initialized()) return false;  // 池未初始化
+    return true;
+}
+
+// P3-B 流水激活观测钩子（测试/诊断用，非 TrainConfig 键、非分段计时键 —— C1b/C7）：
+// 池任务路径真实执行梯度清洗的次数（relaxed 原子 fetch_add，与数值路径无关 ⇒ 位级
+// 中性 C1）；缺省 0。复位钩子仅供单测 ON/OFF 臂间隔离，不进任何生产数值路径。
+static std::atomic<size_t> g_taa_pool_clean_count{0};
+size_t taa_pipeline_pool_clean_count() {
+    return g_taa_pool_clean_count.load(std::memory_order_relaxed);
+}
+void taa_pipeline_pool_clean_reset() {
+    g_taa_pool_clean_count.store(0, std::memory_order_relaxed);
+}
+// 池任务清洗计数点：仅在池任务 lambda 内 fetch_add；同步兜底/收割重放不计。
+inline void taa_count_pool_clean() {
+    g_taa_pool_clean_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+// P3-B 逐元素阈值（内部启发式）：样本切片元素数低于阈值时，池任务开销
+// （submit + future 同步 ≈ 数 µs）超过可重叠的拷贝/清洗成本 ⇒ 保持串行旧路径
+// （nb==1 走既有零拷贝路径，零改动面在调用点判据之外）。
+constexpr size_t kTaaPipeMinElems = 4096;
+
+// P3-B 梯度清洗单源 helper：同步串行路径与池流水路径**共用同一份源码形态**
+// （保 codegen 一致）。NaN/inf 置 0 防污染整批；×1/nb 批均值化（mul_nb=false
+// ⇔ nb==1，不乘保单样本位级）。逐元素表达式形状与 R8/T-P3-3 旧内联循环逐语句
+// 同款：无重结合、无 FMA 改写 ⇒ 位级中性（C1）。
+inline void taa_clean_grad_slot(const float* gsrc, float* gdst,
+                                size_t total_per, float inv_nb, bool mul_nb) {
+    for (size_t k = 0; k < total_per; ++k) {
+        float v = gsrc[k];
+        if (!std::isfinite(v)) {
+            v = 0.0f;
+        } else if (mul_nb) {
+            v *= inv_nb;
+        }
+        gdst[k] = v;
+    }
+}
+
+// P3-B 测量门（MYLIB_TAA_PIPELINE_DEBUG，debug-only 观测面）：stderr 打印无状态段
+// （pred 切片拷贝 / isfinite+×1/nb 清洗）µs/批——不新增任何分段计时键（C7）。
+bool taa_pipeline_debug() {
+    static const bool on = []() {
+        const char* e = std::getenv("MYLIB_TAA_PIPELINE_DEBUG");
+        return e && !(std::string(e) == "0" || std::string(e) == "off" ||
+                      std::string(e) == "OFF");
+    }();
+    return on;
+}
 
 // ==============================================================================
 // DAGTrainer::build
@@ -1834,31 +2036,38 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
     };
 
     // ── 复用步骤：批内样本堆叠为整批 4D [B,C,H,W]（各样本须同 [C,H,W]）──
+    // P3-A：检查+拷贝体下沉 stack_batch_core（与预取工作线程单源共用，位级同源）；
+    // 失败语义不变（错误字面量原样，写入 result.message 后返回 false）。
     auto stack_batch_inputs = [&](const data::Batch& batch, Tensor& out) -> bool {
-        const size_t B = batch.inputs.size();
-        if (B == 0) { out = Tensor(); return true; }
-        const Tensor& first = batch.inputs[0];
-        if (first.ndim() != 3) {
-            result.message = "DAGTrainer::run: 整批前向要求输入为 3D [C,H,W]";
+        std::string err;
+        if (!stack_batch_core(batch, out, err)) {
+            result.message = err;
             return false;
         }
-        const size_t C = first.dim(0), H = first.dim(1), W = first.dim(2);
-        const size_t chw = C * H * W;
-        for (size_t s = 0; s < B; ++s) {
-            const Tensor& t = batch.inputs[s];
-            if (t.ndim() != 3 || t.dim(0) != C || t.dim(1) != H || t.dim(2) != W) {
-                result.message = "DAGTrainer::run: 批内输入形状不一致，无法整批堆叠";
-                return false;
-            }
-        }
-        core::aligned_vector<float> buf(B * chw);
-        for (size_t s = 0; s < B; ++s) {
-            std::copy(batch.inputs[s].data(), batch.inputs[s].data() + chw,
-                      buf.data() + s * chw);
-        }
-        out = Tensor({B, C, H, W}, std::move(buf));
         return true;
     };
+
+    // ── P3-A 批预取双缓冲（切片 S4）：批 N+1 堆叠与批 N 计算重叠 ──
+    // 方案 §6.1；裁决①–⑥（实读证据见检查点 T3-p3a-batch-prefetch 与手册 §P3-A）：
+    // ① 插桩点：batches 已在 epoch 前一次性全量入内存（DataLoader::load_batches
+    //    eager；shuffle 仅在加载期发生一次）⇒ 批循环内可预取面 = 整批堆叠段
+    //    （仅 is_detect 路径存在 stack；非检测逐样本路径直接消费 batch.inputs，
+    //    无可预取工作，预取器对其关闭）；dataset IO/解码/shuffle 不在预取面。
+    // ② 线程安全：工作线程只读 batches[bi+1]（load 后 run() 全程只读）+ 写自有
+    //    影子 Tensor；不触碰 dataset/loader/loss/optimizer/diagnostics 任何共享
+    //    状态；错误信息不并发改写 result（经 token 同步后主线程消费）。
+    // ③ 确定性：堆叠为确定性拷贝（无 RNG；消费序仍 bi=0..N−1；不触碰 TAA/assign
+    //    调用序）⇒ 同 seed 与同步路径位级一致（C1，OFF/ON 轨同理）。
+    // ④ 双缓冲：单影子槽（同刻至多一个在途任务）；任一失败回退同步堆叠（正确性
+    //    优先，两路共用 stack_batch_core 位级同源）；epoch 边界不跨轮预取
+    //    （末批 submit 越界被拒 → 下轮首批同步堆叠）。
+    // ⑤ 开关：batch_prefetch_allowed() 内部启发式（池可用即开）+ env 故障回退键
+    //    MYLIB_BATCH_PREFETCH=0；零新增 TrainConfig/NetworkConfig 键（C1b）。
+    // ⑥ 嵌套防护：run() 入口在池任务上下文（in_pool_task）时整段关闭（同 gemm_mt
+    //    降级先例）；预取任务体为纯拷贝、不向池再提交任何任务（零嵌套面）。
+    BatchPrefetcher prefetch(
+        batches,
+        batch_prefetch_allowed() && loss_fn_ && loss_fn_->type() == "yolov8");
 
     // 初始化指标收集器和可视化器
     std::unique_ptr<TrainingMetricsCollector> metrics_collector;
@@ -1927,8 +2136,22 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
             if (is_detect) {
                 // ── 整批输入堆叠 [B,C,H,W]，DAG 一次前向 ──
                 Tensor batch_4d;
-                if (!stack_batch_inputs(batch, batch_4d)) {
+                // ── P3-A 批预取双缓冲：优先消费影子缓冲（批 bi−1 计算期间工作
+                //    线程已堆叠好的批 bi）；未命中/失败 ⇒ 同步堆叠兜底（正确性
+                //    优先，两路产物位级同源——同一 stack_batch_core）。──
+                bool stacked = false;
+                if (prefetch.active()) {
+                    // C7：新观测键纯增量（嵌套于 batch_cpu_misc，独占口径自动扣除）
+                    diagnostics::segment_timer seg_pf("batch_prefetch");
+                    stacked = prefetch.wait_take(bi, batch_4d);
+                }
+                if (!stacked && !stack_batch_inputs(batch, batch_4d)) {
                     return mylib::result<TrainResult>::success(std::move(result));
+                }
+                // ── P3-A：提交批 bi+1 堆叠（与本批 forward/backward/opt 重叠）；
+                //    epoch 末批提交越界被拒 ⇒ 下轮首批同步堆叠（不跨轮预取）──
+                if (prefetch.active()) {
+                    prefetch.submit(bi + 1);
                 }
                 std::string last_name;
                 if (!forward_once(batch_4d, last_name)) {
@@ -1970,6 +2193,13 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     if (nb > 1) {
                         pred_slice = Tensor({total_per});
                     }
+                    // ── P3-B 测量探针（MYLIB_TAA_PIPELINE_DEBUG 门控，debug-only 观测；
+                    //    缺省不打印、不新增任何分段计时键（C7）；批级至多 2 次时钟读取）──
+                    const bool p3b_dbg = taa_pipeline_debug();
+                    double p3b_copy_us = 0.0, p3b_clean_us = 0.0;
+                    bool p3b_two_pass = false;   // 仅供段外测量打印（块内同值）
+                    const auto p3b_t0 = p3b_dbg ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
                     {
                     // R8：CPU TAA loss/grad 段（不含下方 backward_once）
                     diagnostics::segment_timer seg_loss("cpu_taa_loss");
@@ -1986,6 +2216,66 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     auto* yl_batch = dynamic_cast<loss::Yolov8Loss*>(loss_fn_.get());
                     const bool two_pass = (yl_batch != nullptr &&
                                            yl_batch->denom_scope() == "batch");
+                    p3b_two_pass = two_pass;
+                    // ── P3-B 批内 TAA 前半流水（切片 S4 后半，选型 A：仅清洗段池化
+                    //    流水）——并行面 = isfinite+×1/nb 清洗（无状态逐元素段），
+                    //    按 index 槽位交接任务、主线程按样本序收割；compute/assign/
+                    //    Σ 累加与 gradient 调用**保持主线程串行**（C6+C2 红线：
+                    //    CQGLW 状态机跨样本串行推进，每样本每步恰 1 次 assign）。
+                    //    位级中性：清洗共用 taa_clean_grad_slot 单源（逐元素表达式
+                    //    形状不变，无重结合/FMA 改写）；并行只改「何时算」。任务只
+                    //    读各自梯度槽（gv 保活于 taa_grads[s]）+ 写 grad_all 不相
+                    //    交区间，与主线程无共享可变状态（yolov8_loss 审计：gradient
+                    //    返回新分配 Tensor，其缓冲归调用方所有）。
+                    //    启用判据（内部启发式，C1b 零新增 TrainConfig 键）：nb>1
+                    //    （nb==1 走既有零拷贝路径零改动）∧ 切片 ≥ kTaaPipeMinElems
+                    //    （池任务开销数 µs，小于该规模清洗不值得并行）∧
+                    //    taa_pipeline_allowed()（env 故障回退 + 池态/嵌套降级）。
+                    const bool taa_pipe = nb > 1 &&
+                                          total_per >= kTaaPipeMinElems &&
+                                          taa_pipeline_allowed();
+                    std::vector<Tensor> taa_grads;   // pass2/旧路径梯度按槽保活
+                    std::vector<std::unique_ptr<::runtime::task_token<void>>> taa_tokens;
+                    if (taa_pipe) {
+                        taa_grads.resize(nb);
+                        taa_tokens.resize(nb);
+                    }
+                    // 收割守卫（RAII）：正常路径循环后显式收割；任何早退（compute/
+                    // gradient 失败 return）由析构等待在途任务 —— 保证读 taa_grads/
+                    // 写 grad_all 的任务不会在缓冲析构后仍运行（声明于全部缓冲之后
+                    // ⇒ 析构最先执行）。
+                    struct TaaPipeWaiter {
+                        std::vector<std::unique_ptr<::runtime::task_token<void>>>& toks;
+                        ~TaaPipeWaiter() {
+                            for (auto& t : toks) {
+                                if (t) { try { t->wait(); } catch (...) {} t.reset(); }
+                            }
+                        }
+                    } taa_waiter{taa_tokens};
+                    // P3-B 测量（debug-only）：pred 切片拷贝 / 梯度清洗无状态段计时
+                    // 包装（缺省分支零时钟读取，行为位级不变）
+                    auto p3b_copy1 = [&](const float* src, float* dst, size_t n) {
+                        if (p3b_dbg) {
+                            const auto a = std::chrono::steady_clock::now();
+                            std::copy(src, src + n, dst);
+                            p3b_copy_us += std::chrono::duration<double, std::micro>(
+                                std::chrono::steady_clock::now() - a).count();
+                        } else {
+                            std::copy(src, src + n, dst);
+                        }
+                    };
+                    auto p3b_copy2 = p3b_copy1;
+                    auto p3b_clean = [&](const float* gsrc, float* gdst, size_t n,
+                                         float inv_nb, bool mul_nb) {
+                        if (p3b_dbg) {
+                            const auto a = std::chrono::steady_clock::now();
+                            taa_clean_grad_slot(gsrc, gdst, n, inv_nb, mul_nb);
+                            p3b_clean_us += std::chrono::duration<double, std::micro>(
+                                std::chrono::steady_clock::now() - a).count();
+                        } else {
+                            taa_clean_grad_slot(gsrc, gdst, n, inv_nb, mul_nb);
+                        }
+                    };
                     if (two_pass) {
                         yl_batch->begin_batch_denoms();
                         // pass1：逐样本 compute —— 真实 assign（写多槽）+ 自动累加 Σ
@@ -1994,9 +2284,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             if (nb == 1) {
                                 pred_ptr = &pred_all;   // 零拷贝：整批 = 单样本
                             } else {
-                                std::copy(pred_all.data() + s * total_per,
-                                          pred_all.data() + (s + 1) * total_per,
-                                          pred_slice.data());
+                                p3b_copy1(pred_all.data() + s * total_per,  // P3-B
+                                          pred_slice.data(), total_per);
                                 pred_ptr = &pred_slice;
                             }
                             const Tensor& target = batch.targets[s];
@@ -2019,9 +2308,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             if (nb == 1) {
                                 pred_ptr = &pred_all;
                             } else {
-                                std::copy(pred_all.data() + s * total_per,
-                                          pred_all.data() + (s + 1) * total_per,
-                                          pred_slice.data());
+                                p3b_copy2(pred_all.data() + s * total_per,  // P3-B
+                                          pred_slice.data(), total_per);
                                 pred_ptr = &pred_slice;
                             }
                             const Tensor& target = batch.targets[s];
@@ -2038,16 +2326,47 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                             }
                             // NaN/inf 清洗 + ×1/nb 批均值化（与旧路径逐语句同款：
                             // 非法梯度置 0 防污染整批；nb==1 不乘保单样本位级）
-                            const float* gsrc = gv.data();
-                            float* gdst = grad_all.data() + s * total_per;
-                            for (size_t k = 0; k < total_per; ++k) {
-                                float v = gsrc[k];
-                                if (!std::isfinite(v)) {
-                                    v = 0.0f;
-                                } else if (nb > 1) {
-                                    v *= inv_nb;
+                            if (taa_pipe) {
+                                // P3-B 流水：梯度所有权按槽移交 taa_grads[s]，清洗
+                                // 任务异步执行（只读该槽 + 写 grad_all 不相交区间），
+                                // 主线程继续 s+1 的 gradient；循环后按样本序收割
+                                taa_grads[s] = std::move(gs.value());
+                                const float* gsrc = taa_grads[s].data();
+                                float* gdst = grad_all.data() + s * total_per;
+                                try {
+                                    taa_tokens[s] = std::make_unique<
+                                        ::runtime::task_token<void>>(
+                                        ::runtime::get_pool().submit(
+                                            [gsrc, gdst, total_per, inv_nb]() {
+                                                taa_clean_grad_slot(gsrc, gdst,
+                                                                    total_per,
+                                                                    inv_nb, true);
+                                                taa_count_pool_clean();  // P3-B 激活计数
+                                            }));
+                                } catch (...) {
+                                    taa_tokens[s].reset();
+                                    taa_clean_grad_slot(gsrc, gdst, total_per,
+                                                        inv_nb, true);  // 同步兜底
                                 }
-                                gdst[k] = v;
+                            } else {
+                                p3b_clean(gv.data(), grad_all.data() + s * total_per,
+                                          total_per, inv_nb, nb > 1);
+                            }
+                        }
+                        if (taa_pipe) {
+                            // P3-B 收割：按样本序 get（future happens-before ⇒
+                            // grad_all 全槽写完才进 scaling/store）；任务异常 ⇒
+                            // 同步重放该槽清洗（逐元素全量覆写，位级同源）
+                            for (size_t s = 0; s < nb; ++s) {
+                                if (!taa_tokens[s]) continue;
+                                bool ok = true;
+                                try { taa_tokens[s]->get(); } catch (...) { ok = false; }
+                                taa_tokens[s].reset();
+                                if (!ok) {
+                                    taa_clean_grad_slot(taa_grads[s].data(),
+                                                        grad_all.data() + s * total_per,
+                                                        total_per, inv_nb, true);
+                                }
                             }
                         }
                     } else {
@@ -2057,9 +2376,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         if (nb == 1) {
                             pred_ptr = &pred_all;   // 零拷贝：整批 = 单样本
                         } else {
-                            std::copy(pred_all.data() + s * total_per,
-                                      pred_all.data() + (s + 1) * total_per,
-                                      pred_slice.data());
+                            p3b_copy1(pred_all.data() + s * total_per,  // P3-B
+                                      pred_slice.data(), total_per);
                             pred_ptr = &pred_slice;
                         }
                         const Tensor& target = batch.targets[s];
@@ -2086,21 +2404,63 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                         // 同循环乘批均值化因子 1/nb（R1）：整批 backward 是各样本梯度之
                         // 和，乘 1/nb 后参数梯度 = 批均值梯度，有效步长与 batch 无关。
                         // nb==1 不乘：单样本路径与改前逐位一致（回归口径）。
-                        const float* gsrc = gv.data();
-                        float* gdst = grad_all.data() + s * total_per;
-                        const float inv_nb = 1.0f / static_cast<float>(nb);
-                        for (size_t k = 0; k < total_per; ++k) {
-                            float v = gsrc[k];
-                            if (!std::isfinite(v)) {
-                                v = 0.0f;
-                            } else if (nb > 1) {
-                                v *= inv_nb;
+                        if (taa_pipe) {
+                            // P3-B 流水（同 pass2 模式）：梯度按槽移交 + 清洗任务
+                            // 异步；主线程继续 s+1 的 copy→compute→gradient（compute/
+                            // assign 仍主线程串行，C6）；循环后按样本序收割
+                            taa_grads[s] = std::move(gs.value());
+                            const float* gsrc = taa_grads[s].data();
+                            float* gdst = grad_all.data() + s * total_per;
+                            const float inv_nb = 1.0f / static_cast<float>(nb);
+                            try {
+                                taa_tokens[s] = std::make_unique<
+                                    ::runtime::task_token<void>>(
+                                    ::runtime::get_pool().submit(
+                                        [gsrc, gdst, total_per, inv_nb]() {
+                                            taa_clean_grad_slot(gsrc, gdst,
+                                                                total_per,
+                                                                inv_nb, true);
+                                            taa_count_pool_clean();  // P3-B 激活计数
+                                        }));
+                            } catch (...) {
+                                taa_tokens[s].reset();
+                                taa_clean_grad_slot(gsrc, gdst, total_per,
+                                                    inv_nb, true);  // 同步兜底
                             }
-                            gdst[k] = v;
+                        } else {
+                            p3b_clean(gv.data(), grad_all.data() + s * total_per,
+                                      total_per, 1.0f / static_cast<float>(nb), nb > 1);
+                        }
+                    }
+                    if (taa_pipe) {
+                        // P3-B 收割（与 two_pass pass2 同款：样本序 get + 异常同步重放）
+                        for (size_t s = 0; s < nb; ++s) {
+                            if (!taa_tokens[s]) continue;
+                            bool ok = true;
+                            try { taa_tokens[s]->get(); } catch (...) { ok = false; }
+                            taa_tokens[s].reset();
+                            if (!ok) {
+                                taa_clean_grad_slot(taa_grads[s].data(),
+                                                    grad_all.data() + s * total_per,
+                                                    total_per,
+                                                    1.0f / static_cast<float>(nb), true);
+                            }
                         }
                     }
                     }  // ← two_pass / 旧路径分支结束
                     }  // ← cpu_taa_loss 计时结束
+
+                    // P3-B 测量打印（MYLIB_TAA_PIPELINE_DEBUG 门控；位于 seg_loss 之外
+                    // ⇒ 不污染 cpu_taa_loss 键口径，也不新增分段键（C7））
+                    if (p3b_dbg) {
+                        const double loop_us = std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - p3b_t0).count();
+                        std::fprintf(stderr,
+                            "[P3-B][taa-meas] nb=%zu total_per=%zu two_pass=%d "
+                            "loop_us=%.1f copy_us=%.1f clean_us=%.1f\n",
+                            nb, total_per, p3b_two_pass ? 1 : 0,
+                            loop_us, p3b_copy_us, p3b_clean_us);
+                    }
 
                     // ── loss scaling 缩放点①（P1，唯一）：grad_all 已完成 isfinite
                     //    清洗 + ×1/nb 批均值化，store 前整块 ×S（fp32 一遍扫）。

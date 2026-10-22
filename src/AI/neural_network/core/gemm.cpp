@@ -317,6 +317,224 @@ gemm_result gemm_mt(
 }
 
 // ==============================================================================
+// P2-E（2026-10-21）：half 操作数 GEMM 入口（B 为 IEEE binary16）
+// ==============================================================================
+
+namespace {
+
+// 故障回退 env：MYLIB_GEMM_F16=0 强制走回退路线（B_h 解包 fp32 + 既有 fp32
+// 内核；MYLIB_GEMM_MT 同款，不进 TrainConfig 面）。首调读取一次并缓存。
+bool gemm_f16_env_enabled()
+{
+    static const bool enabled = []() {
+        const char* e = std::getenv("MYLIB_GEMM_F16");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return enabled;
+}
+
+// 测试/诊断钩子状态（gemm_f16_set_force_fallback 写、gemm_f16_native_available 读）
+bool g_gemm_f16_force_fallback = false;
+
+bool validate_gemm_f16_params(
+    int M, int N, int K,
+    const float* A, int lda,
+    const uint16_t* Bh, int ldb,
+    float* C, int ldc,
+    gemm_result& out)
+{
+    if (M <= 0 || N <= 0 || K <= 0) {
+        out = gemm_result::error("矩阵维度必须为正数: M=" + std::to_string(M) +
+                                 ", N=" + std::to_string(N) + ", K=" + std::to_string(K));
+        return false;
+    }
+    if (!A || !Bh || !C) {
+        out = gemm_result::error("矩阵指针不能为空");
+        return false;
+    }
+    if (lda < K) {
+        out = gemm_result::error("A的前导维度lda必须 >= K: lda=" + std::to_string(lda) +
+                                 ", K=" + std::to_string(K));
+        return false;
+    }
+    if (ldb < N) {
+        out = gemm_result::error("B_h的前导维度ldb(half元素)必须 >= N: ldb=" +
+                                 std::to_string(ldb) + ", N=" + std::to_string(N));
+        return false;
+    }
+    if (ldc < N) {
+        out = gemm_result::error("C的前导维度ldc必须 >= N: ldc=" + std::to_string(ldc) +
+                                 ", N=" + std::to_string(N));
+        return false;
+    }
+    return true;
+}
+
+// 回退路线：B_h 解包成 fp32（行距 N 紧排）后走既有路由。行内容与 native 读取的
+// 位级同值（half→fp32 精确）⇒ 输出与 native 逐位一致（test_gemm_f16 钉死）。
+gemm_result gemm_f16_fallback(
+    int M, int N, int K,
+    const float* A, int lda,
+    const uint16_t* Bh, int ldb,
+    float* C, int ldc,
+    float alpha, float beta)
+{
+    std::vector<float> Bf(static_cast<size_t>(K) * static_cast<size_t>(N));
+    for (int k = 0; k < K; ++k) {
+        for (int j = 0; j < N; ++j) {
+            Bf[static_cast<size_t>(k) * N + j] =
+                half_bits_to_float(Bh[static_cast<size_t>(k) * ldb + j]);
+        }
+    }
+    GemmImpl impl = GemmImpl::AUTO;
+    if (CPUDispatch::instance().is_initialized()) {
+        impl = CPUDispatch::instance().best_gemm_impl();
+    }
+    return gemm_with_impl(impl, M, N, K, A, lda, Bf.data(), N, C, ldc, alpha, beta);
+}
+
+} // anonymous namespace
+
+bool gemm_f16_native_available()
+{
+    // native 判据与 best_gemm_impl==AVX512 同源（vcvtph2ps/FMA 均为 AVX512F 级，
+    // CPUDispatch::has_avx512 = avx512f+vl+bw+dq）——保证 native 内核与 fp32 路由
+    // 在同一机器走同一指令集档位，「native == unpack+fp32」位级契约成立。
+    // 原生 _mm512_madd_ph 需要 AVX512-FP16：本机硬件无（CPUID EDX.23=0 + #UD 实测）
+    // 且 MSVC 工具链未声明该 intrinsic（详见 gemm.h 内核头注/检查点 T2-p2e；2026-10-21
+    // 修复轮更正，早期「硬件有」为探针位误读）⇒ 本判据不含 AVX512-FP16。
+    return gemm_f16_env_enabled() && !g_gemm_f16_force_fallback &&
+           CPUDispatch::instance().is_initialized() &&
+           CPUDispatch::instance().has_avx512();
+}
+
+void gemm_f16_set_force_fallback(bool force) {
+    g_gemm_f16_force_fallback = force;
+}
+
+gemm_result gemm_f16(
+    int M, int N, int K,
+    const float* A, int lda,
+    const uint16_t* Bh, int ldb,
+    float* C, int ldc,
+    float alpha, float beta)
+{
+    gemm_result validate_result;
+    if (!validate_gemm_f16_params(M, N, K, A, lda, Bh, ldb, C, ldc, validate_result)) {
+        return validate_result;
+    }
+
+    if (gemm_f16_native_available()) {
+        detail::gemm_f16_avx512(M, N, K, A, lda, Bh, ldb, C, ldc, alpha, beta);
+        return gemm_result::ok();
+    }
+    return gemm_f16_fallback(M, N, K, A, lda, Bh, ldb, C, ldc, alpha, beta);
+}
+
+gemm_result gemm_mt_f16(
+    int M, int N, int K,
+    const float* A, int lda,
+    const uint16_t* Bh, int ldb,
+    float* C, int ldc,
+    float alpha, float beta,
+    int* out_blocks)
+{
+    // 参数校验（与 gemm_f16 同源）；失败时块数记 0
+    gemm_result validate_result;
+    if (!validate_gemm_f16_params(M, N, K, A, lda, Bh, ldb, C, ldc, validate_result)) {
+        if (out_blocks) *out_blocks = 0;
+        return validate_result;
+    }
+
+    // 单线程回退（同一 gemm_f16 代码体 ⇒ 与 MT 路径位级同源）
+    auto st_single = [&]() -> gemm_result {
+        if (out_blocks) *out_blocks = 1;
+        return gemm_f16(M, N, K, A, lda, Bh, ldb, C, ldc, alpha, beta);
+    };
+
+    // ── 三层回退判据（与 gemm_mt 完全同源）──
+    if (!gemm_mt_env_enabled()) {
+        return st_single();  // env 故障回退（MYLIB_GEMM_MT）
+    }
+    if (runtime::in_pool_task()) {
+        return st_single();  // 嵌套防过载
+    }
+    auto& pool = runtime::get_pool();
+    if (!pool.is_initialized()) {
+        return st_single();  // 池未初始化
+    }
+    if (static_cast<long long>(M) * N * K < kGemmMtMinWork) {
+        return st_single();  // 小矩阵不值得池开销
+    }
+
+    // ── 块划分：块大小为微核 M 整数倍（round-up），末块可余 ──
+    // native 档位用 AVX512 微核 M=8；回退档位与 fp32 路由同源（gemm_micro_m）。
+    int micro = GEMM_MICRO_M_AVX512;
+    if (!gemm_f16_native_available()) {
+        GemmImpl impl = GemmImpl::AUTO;
+        if (CPUDispatch::instance().is_initialized()) {
+            impl = CPUDispatch::instance().best_gemm_impl();
+        }
+        micro = gemm_micro_m(impl);
+    }
+    size_t nt = pool.core_threads();
+    if (nt == 0) nt = 1;
+    int raw_rows = static_cast<int>((static_cast<size_t>(M) + nt - 1) / nt);
+    if (raw_rows < 1) raw_rows = 1;
+    int block_rows = ((raw_rows + micro - 1) / micro) * micro;
+    if (block_rows < micro) block_rows = micro;
+    const int blocks = (M + block_rows - 1) / block_rows;
+    if (blocks < 2) {
+        return st_single();  // 单块无并行收益
+    }
+
+    // ── 提交 + 屏障收割（结构与 gemm_mt 逐行同构）──
+    std::vector<runtime::task_token<gemm_result>> tokens;
+    tokens.reserve(static_cast<size_t>(blocks));
+    size_t submitted = 0;
+    try {
+        for (int b = 0; b < blocks; ++b) {
+            const int i0 = b * block_rows;
+            const int i1 = (std::min)(i0 + block_rows, M);
+            tokens.push_back(pool.submit([i0, i1, N, K, A, lda, Bh, ldb, C, ldc,
+                                          alpha, beta]() {
+                return gemm_f16(i1 - i0, N, K,
+                                A + static_cast<size_t>(i0) * lda, lda,
+                                Bh, ldb,
+                                C + static_cast<size_t>(i0) * ldc, ldc,
+                                alpha, beta);
+            }));
+            ++submitted;
+        }
+    } catch (...) {
+        // 提交中途失败：已入队任务先收割（防悬垂），未入队块内联执行
+    }
+
+    gemm_result outcome = gemm_result::ok();
+    for (size_t i = 0; i < submitted; ++i) {
+        try {
+            gemm_result r = tokens[i].get();
+            if (!r.success && outcome.success) outcome = r;
+        } catch (...) {
+            if (outcome.success) outcome = gemm_result::error("gemm_mt_f16: 块任务异常");
+        }
+    }
+    for (int b = static_cast<int>(submitted); b < blocks; ++b) {
+        const int i0 = b * block_rows;
+        const int i1 = (std::min)(i0 + block_rows, M);
+        gemm_result r = gemm_f16(i1 - i0, N, K,
+                                  A + static_cast<size_t>(i0) * lda, lda,
+                                  Bh, ldb,
+                                  C + static_cast<size_t>(i0) * ldc, ldc,
+                                  alpha, beta);
+        if (!r.success && outcome.success) outcome = r;
+    }
+
+    if (out_blocks) *out_blocks = blocks;
+    return outcome;
+}
+
+// ==============================================================================
 // 辅助矩阵运算
 // ==============================================================================
 

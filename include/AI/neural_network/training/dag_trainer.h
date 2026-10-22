@@ -165,6 +165,46 @@ struct TrainConfig {
     std::function<void(int)> on_epoch_end;
 };
 
+// ── P3-A 批预取双缓冲辅助（切片 S4；实现在 dag_trainer.cpp）──
+// 语义：submit(i) 把 batches[i] 的整批堆叠（[B,C,H,W] 打包拷贝）异步提交到
+// runtime::thread_pool；wait_take(i, out) 阻塞收割并 move 进 out。
+// 任何不可用/失败均返回 false，调用方必须回退同步堆叠（正确性优先——
+// 两路产物位级同源，共用同一 stack_batch_core）。
+// 暴露为公有类仅为单测可直测确定性契约（同 seed 位级/边界/回退）；
+// 不属于 TrainConfig 配置面（C1b：零新增训练配置键）。
+class BatchPrefetcher {
+public:
+    BatchPrefetcher(const std::vector<data::Batch>& batches, bool enabled);
+    ~BatchPrefetcher();
+    BatchPrefetcher(const BatchPrefetcher&) = delete;
+    BatchPrefetcher& operator=(const BatchPrefetcher&) = delete;
+
+    bool active() const;                 // 预取是否启用
+    bool submit(size_t index);           // 异步堆叠 batches[index]；不可用/越界 → false
+    bool wait_take(size_t index, Tensor& out);  // 收割 index 批堆叠结果；未命中/失败 → false
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// P3-A 预取开关判据（run() 与单测共用纯函数）：
+// env MYLIB_BATCH_PREFETCH=0 → 关（仅故障回退面，不进 TrainConfig —— C1b）；
+// 线程池未初始化 → 关；当前已在池任务上下文（嵌套防过载，同 gemm_mt 降级先例）→ 关。
+// 缺省（正常进程池已初始化）= 开。
+bool batch_prefetch_allowed();
+
+// ── P3-B 批内 TAA 前半流水开关判据（切片 S4 后半；run() 与单测共用纯函数）──
+// env MYLIB_TAA_PIPELINE=0|off|OFF → 关（精确匹配，仅故障回退面，不进
+// TrainConfig —— C1b）；线程池未初始化/嵌套池任务上下文 → 关；缺省 = 开
+// （位级中性是前提：流水只重排无状态段的执行时机，不改逐元素表达式与样本序）。
+bool taa_pipeline_allowed();
+
+// ── P3-B 流水激活观测钩子（测试/诊断用；非 TrainConfig 键、非分段计时键 —— C1b/C7）──
+// 池任务路径真实执行梯度清洗的次数（线程安全原子计数，fetch_add 与数值路径无关
+// ⇒ 位级中性 C1）；缺省 0。reset 仅供单测 ON/OFF 臂间隔离，不进任何生产数值路径。
+size_t taa_pipeline_pool_clean_count();
+void taa_pipeline_pool_clean_reset();
+
 // DAG 训练结果
 struct TrainResult {
     bool ok = false;                    ///< 是否成功

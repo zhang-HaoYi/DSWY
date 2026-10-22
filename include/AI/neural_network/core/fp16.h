@@ -43,6 +43,16 @@
 #define MYLIB_FP16_HAS_F16C 0
 #endif
 
+// ── P2-D 补全（2026-10-21 实现轮）：cvtps_ph 舍入立即数兜底 ──
+// _mm256_cvtps_ph/_mm256_cvtph_ps 的 RNE 舍入常量 _MM_F_ROUND_TO_NEAREST_INT
+// 在部分 MSVC/immintrin 组合下未定义（本机 VS2026 /arch:AVX2 即报 C2065），
+// 致 F16C 路径无法编译。其硬件语义恒为 0x00（vcvtps2ph imm8[1:0]=00 = round
+// to nearest even，且不依赖 MXCSR 当前方向，比 _MM_F_ROUND_CUR_DIRECTION 更稳），
+// 与本头标量 RNE 单源一致 ⇒ 缺失时兜底定义为 0x00。
+#if MYLIB_FP16_HAS_F16C && !defined(_MM_F_ROUND_TO_NEAREST_INT)
+#define _MM_F_ROUND_TO_NEAREST_INT 0x00
+#endif
+
 namespace AI::neural_network::core {
 
 // ─────────────────────────────────────────────────────────────────────────────

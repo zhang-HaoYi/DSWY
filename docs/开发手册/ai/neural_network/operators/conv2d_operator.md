@@ -244,7 +244,41 @@ batching 期间的上传字节计入 `diagnostics::note_batch_io("weight_upload"
 
 ### 5.4 并发与内存
 
-结构参数与缓存都是实例成员，单实例不支持并发 forward/backward 交错。`cached_col_` 是最大的 CPU 侧内存占用，量级 `N * C*k*k * Hout*Wout` 个 float。
+结构参数与缓存都是实例成员，单实例不支持并发 forward/backward 交错。`cached_col_` 是最大的 CPU 侧内存占用，量级 `N * C*k*k * Hout*Wout` 个 float；P2-D ON 轨该缓存改存 packed half 字并真释放 fp32 数据，**收益窗口 =「前向完成 → backward 开始」的驻留期**（col 4E_col→2E_col，省一半）；backward 期间（P2-E 之前的口径）会 unpack 出瞬态 fp32 col 缓冲（4E_col）——P2-E f16_route 生效时该瞬态消失（§5.6，换成 half 域 colT 缓冲 2E_col），回退/OFF 轨仍为 4E_col。
+
+### 5.5 P2-D：CPU 反向缓存 half 存储
+
+> 方案：`docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md` §5.4 P2-D。
+> 门控：`compute::compute_context::instance().fp16_storage()`（`TrainConfig::autocast` 经 `precision_scope` 置位，C1b 零新增配置键）；成员标记 `cache_half_` 在**每个填充点**（CPU forward、两处 GPU forward 填充、`sync_cpu_backward_cache_from_gpu`）重置，backward 读取点按标记走（scope 可能已析构）。转换单源见 [../core/fp16.md](../core/fp16.md) §3.7/§3.8/§8。
+
+**约定（存储 half、计算 fp32——路线 A 同构 C4）**：ON 轨只 half 化 `cached_col_`（im2col 列缓存，CPU backward 唯一数据源、最大缓冲）——`p2d_pack`（= `pack_half2x16_fast`，F16C 可用走 F16C）打包为 packed half 字后**真释放** fp32 数据（置空赋值归还容量；`clear()` 只置 size=0 不还容量，不释放——修复轮 F-1 修正）；backward 入口 `p2d_unpack` 到 fp32 临时缓冲后 GEMM/colT/db 全 fp32 计算。
+
+**收益边界（如实，修复轮 F-1 更正；P2-E §5.6 增补）**：收益窗口 =「前向完成 → backward 开始」的驻留期——`cached_col_` 从 4·E_col 降到 2·E_col（省一半，E_col = N·C·k²·Hout·Wout）；`cached_input_` 仍占 4·E_in（不 half 化）。**回退/OFF 轨的 backward 窗口内仍有瞬态 `col_fp32` unpack 缓冲（4·E_col），backward 期间峰值可能仍高于 OFF 轨**——P2-D 的收益是驻留窗口期的带宽/容量节省；backward 峰值削减由 §5.6 的 P2-E f16_route 兑现（仅 native 档位）。
+
+**范围裁决（如实）**：
+
+| 缓存 | 是否 half 化 | 原因 |
+|---|---|---|
+| `cached_col_` | ✅ 是 | CPU backward 唯一数据源、最大缓冲；pack 后**真释放** fp32（置空赋值归还容量）⇒ 驻留期 4E_col→2E_col 省一半（窗口=前向完成到 backward 开始；backward 内仍有瞬态 unpack fp32 缓冲，见上「收益边界」） |
+| `cached_input_` | ❌ 否 | fp32 数据是 im2col 重建源（`build_cached_col_`）与 GPU 重传源（backward GPU `upload`），Tensor 无「保形状释数据」机制 ⇒ 保留 fp32、不存 words（words 会是纯开销） |
+| `dy`（`grad_output`） | ❌ 否 | backward 瞬态入参、非算子自有缓存，无持久缓冲可 half 化；round-trip 仿真不省内存且仅注入舍入误差 ⇒ 恒 fp32 参与 |
+
+**OFF 轨（`fp16_storage=false` 缺省）**：`cache_half_` 恒 false，half 字恒空，pack/unpack 整段不进，backward 直取 fp32 `cached_col_`，与改前逐位一致（C1）。backward 越界守卫放宽为「`cached_input_` 非空 且（`cached_col_` 非空 或 `cached_col_words_` 非空）」——ON 轨 `cached_col_` fp32 已释放，判据认 half 字；OFF 轨 half 字恒空，判据等价改前。
+
+**门控落点（全部受 `cache_half_` 护住）**：CPU forward 填充点、两处 GPU forward 填充点（`forward_gpu_impl` / `forward_gpu_gemm_impl` 的 `build_cached_col_` 前）、`build_cached_col_`（pack+释放）、`sync_cpu_backward_cache_from_gpu`、backward unpack 入口。GPU 无 host 镜像分支同时清 `cached_col_words_` 并置 `cache_half_=false` 防陈旧。
+
+**验证**：`tests/ai/neural_network/test_conv2d_half_cache.cpp`（登记于 `tests/ai/neural_network/CMakeLists.txt` 尾部）——ON 轨前向/dX/dB 与 fp32 逐位相同（dX/dB 不触 col）、仅 dW 受 col half-ulp 包络；OFF 轨与朴素 fp32 参考紧容差一致 + 确定性。GPU 生产链路（sync 下载 / GPU 填充点）本机无显示环境无法单测，见检查点登记。
+
+### 5.6 P2-E：dW 的 half 操作数 GEMM 路线（f16_route）
+
+> 方案：`docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md` §5.5 P2-E；GEMM 侧入口/分派/回退契约见 [../core/gemm.md](../core/gemm.md) §4.7/§5.6。
+
+ON 轨（`cache_half_`）且 `core::gemm_f16_native_available()`（AVX-512 档位，env `MYLIB_GEMM_F16` 故障回退）时，backward dW 改走 `core::gemm_mt_f16`：colT 在 **half 域转置**（packed 字按元素索引读，样本基址 `n*col_size` 可奇；写入 `colT_words` [col_spatial, K]），GEMM B 侧直接消费 half 字（内核流式转换 + fp32 FMA），**不再 unpack `col_fp32`**——backward 窗口瞬态由 4·E_col（col_fp32）+ 4·E_col（fp32 colT）降为 2·E_col（half colT）。
+
+- **dY 边界不变（裁决③ / C2）**：`gemm_f16` 的 A 侧恒 fp32——dY 不做任何 half 转换（连瞬态寄存器转换也没有），P2-D「dy 不进 half」裁决与 loss fp32 面（C2）零触碰。
+- **dW 位级不变**：f16_route 与 P2-D unpack+fp32 路径位级一致（gemm.md §5.6 构造性论证 + test_gemm_f16 对拍），P2-D dW half-ulp 包络零风险（回归 4/4 绿）。
+- **回退与 OFF 轨**：无 AVX-512 / env 关断 / `autocast=0` 时 `f16_route` 恒 false，走 P2-D unpack+fp32 / 原 fp32 路径（C1）。
+- **dX 不接**：`grad_col = Wᵀ·dy` 的操作数是权重与 dY（均无 half 存储），half 路线无收益且引入权重/dY 量化，保持 fp32 `gemm_mt` 不动。
 
 ## 6. 完整示例
 

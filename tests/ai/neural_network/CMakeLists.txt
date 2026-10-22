@@ -1880,3 +1880,99 @@ if(WIN32)
         $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
     )
 endif()
+
+# ------------------------------------------------------------------------------
+# P2-D CPU 反向缓存 half 存储单测（test_conv2d_half_cache，方案 §5.4）：
+#   ① fp16 标量 pack_half2x16 vs F16C pack_half2x16_f16c 位级对拍（边界样本 +
+#      生产 pack_half2x16_fast == 标量单源锁死）；
+#   ② ON 轨 half 缓存 vs fp32 参考（单测直调 Conv2dOperator::forward/backward
+#      绕过 GPU）：前向/dX/dB 逐位相同，仅 dW 受 col half-ulp 包络；
+#   ③ OFF 轨（缺省/显式）与朴素 fp32 参考紧容差一致 + 确定性（C1 位级保旧）。
+# 纯 CPU（compute_context::precision_scope 置位 fp16_storage，无 GPU 依赖）。
+# 补接线：conv2d_operator/compute_context 触达 GLEW 符号（同 test_fp16_convert）。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_conv2d_half_cache
+    SOURCES test_conv2d_half_cache.cpp
+    DEPENDS ai_neural_network debug_test
+)
+target_link_libraries(test_conv2d_half_cache PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏，见 tests/rhi/CMakeLists 注释段）
+    target_link_libraries(test_conv2d_half_cache PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_conv2d_half_cache COMMAND test_conv2d_half_cache)
+
+# ------------------------------------------------------------------------------
+# P2-E half 操作数 GEMM 单测（test_gemm_f16，方案 §5.5 + handoff §3 T-next-2）：
+#   ① double 金标紧包络（γ_K = K·u/(1−K·u)，u=2^-24，FMA 标准误差模型；硬断言）；
+#   ② native（AVX-512F vcvtph2ps 流式转换 + fp32 FMA）vs 强制回退（钩子注入）vs
+#      显式 unpack+gemm_with_impl 参考——三者位级一致；
+#   ③ 边界形状（1×1×1 / K<UNROLL / 全奇 / 奇 ldb 加宽 stride）+ 非法参数拒绝；
+#   ⑤ gemm_mt_f16 mt vs st 位级 + 块数独立复算 + 池任务内嵌套降级不死锁。
+# 纯 CPU（gemm.cpp 实现 + 线程池），无 GPU 依赖。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gemm_f16
+    SOURCES test_gemm_f16.cpp
+    DEPENDS debug_test ai_neural_network
+)
+add_test(NAME test_gemm_f16 COMMAND test_gemm_f16)
+
+# ------------------------------------------------------------------------------
+# P3-A 批预取双缓冲单测（test_batch_prefetch，方案 §6.1 + handoff §3 T-next-3）：
+#   ① 预取产物 vs 同步参考堆叠逐元素位级一致（C1；含尾批 batch_count 不整除）；
+#   ② 预取开两跑位级确定性；③ 边界（bs=1/单批/越界提交/未提交收割/错序/禁用态）；
+#   ④ 坏批失败回退（wait_take=false ⇒ 同步兜底，同款失败语义）；
+#   ⑤ env 故障回退键 MYLIB_BATCH_PREFETCH=0 门控 batch_prefetch_allowed()；
+#   ⑥ e2e（CPU device，YOLOv8N 5 样本 bs=2 尾批 1 epoch）：ON 两跑 vs OFF 两跑
+#      losses/learning_rates/final_loss 逐位一致 + batch_prefetch 分段键增量证据。
+# 线程面：runtime::thread_pool 单例 + BatchPrefetcher（dag_trainer.h）。
+# 补接线口径同 test_yolov8_batch_train（库内 GPU 专属 TU 引 GLEW 符号）。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_batch_prefetch
+    SOURCES test_batch_prefetch.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_link_libraries(test_batch_prefetch PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_batch_prefetch PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_batch_prefetch COMMAND test_batch_prefetch)
+
+# ------------------------------------------------------------------------------
+# P3-B 批内 TAA 前半流水单测（test_taa_pipeline，方案 §6.2 + handoff R2 §3.1）：
+#   ① 流水开（env 缺省）两跑 vs 关（MYLIB_TAA_PIPELINE=0）两跑 losses/learning_rates/
+#      final_loss 逐位 memcmp 一致（C1；选型 A=清洗段池化流水位级中性）；
+#   ② sample 缺省路径与 two_pass 路径（loss 白名单既有键 denom_scope="batch"）都过位级门；
+#   ③ nb==1（batch_size=1 零拷贝路径）ON vs OFF 零变化；
+#   ④ env 故障回退键 MYLIB_TAA_PIPELINE 精确匹配 {"0","off","OFF"} 门控
+#      taa_pipeline_allowed()（on/未知值不干预）；
+#   ⑤ 池面降级：池任务内（in_pool_task）→ false；进程启动池未初始化 → false；
+#   ⑥ e2e（CPU device，YOLOv8N 5 样本 bs=2 尾批 1 epoch）ON/OFF 全位级门。
+#  线程面：runtime::thread_pool 单例 + taa_pipeline_allowed()（dag_trainer.h）。
+#  补接线口径同 test_batch_prefetch（库内 GPU 专属 TU 引 GLEW 符号）。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_taa_pipeline
+    SOURCES test_taa_pipeline.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_link_libraries(test_taa_pipeline PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_taa_pipeline PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_taa_pipeline COMMAND test_taa_pipeline)

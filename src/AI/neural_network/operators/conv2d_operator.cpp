@@ -176,17 +176,13 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
     cached_batch_n_ = N;
     out_h_ = Hout;
     out_w_ = Wout;
-    // P2-D：本缓存的存储精度由填充时的精度状态决定（ON 轨 half；OFF 恒 fp32）。
+    // P2-D：本缓存的存储精度由填充时的精度状态决定（ON 轨 col 半存；OFF 恒 fp32）。
     // cache_half_ 只在**填充点**统一重置，backward 读取点按标记走（scope 可能已析构）。
     cache_half_ = p2d_half_storage();
-    if (!cache_half_) { cached_col_words_.clear(); cached_input_words_.clear(); dy_words_.clear(); }
-    else {
-        // ON 轨：cached_input_ 的数据改存 half 字（Tensor data 保留 fp32 形状
-        // 基准与 im2col/GPU 重传源；内存收益由 cached_input_words_ 承担）。
-        // CPU 前向路径的输入恒 fp32（host 镜像），此处按 half 位型打包即路线 A
-        // 「存储 half、计算 fp32」——im2col/GEMM 仍读原 fp32（前向不进本刀范围）。
-        p2d_pack(input.data(), input.size(), cached_input_words_);
-    }
+    if (!cache_half_) cached_col_words_.clear();
+    // ON 轨内存收益落在 cached_col_（最大缓冲，下方 col 打包为 half 字后**释放 fp32**）。
+    // cached_input_ 的 fp32 因需作 im2col 重建源（build_cached_col_）与 GPU 重传源
+    // 保留，本刀不 half 化其数据（Tensor 无「保形状释数据」机制，words 会是纯开销）。
     size_t cnk = in_channels_ * kernel_size_ * kernel_size_;
     size_t col_size = cnk * static_cast<size_t>(Hout) * static_cast<size_t>(Wout);
 
@@ -242,11 +238,17 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
     Tensor out({N, out_channels_, static_cast<size_t>(Hout), static_cast<size_t>(Wout)});
     std::copy(out_buf.begin(), out_buf.end(), out.data());
 
-    // ── P2-D：ON 轨把 col 缓存转 half 存（OFF 轨 cache_half_=false 零触达）──
-    // im2col 逐样本算完后统一打包；cached_col_ 的 fp32 数据保留作尺寸基准
-    //（元素数=N*col_size，backward 的越界守卫仍读它），实际计算读 packed。
+    // ── P2-D：ON 轨把 col 缓存转 half 存并释放 fp32（OFF 轨 cache_half_=false 零触达）──
+    // im2col 逐样本算完后统一打包；ON 轨打包完即**真释放** cached_col_ 的 fp32
+    //（置空赋值释放容量——clear() 只置 size=0 不还容量，驻留不会下降）。
+    // 收益窗口 =「前向完成 → backward 开始」：驻留省 col 一半（4E_col→2E_col）；
+    // 但 backward 期间仍会 unpack 出瞬态 fp32 col 缓冲（4E_col），backward 窗口
+    // 峰值可能高于 OFF 轨（详见开发手册 conv2d_operator.md §5.4/§5.5，如实声明）。
+    // backward 入口从 words unpack 回 fp32 计算（C4）。
+    // OFF 轨不进此分支，cached_col_ 保留原 fp32，backward 直读，位级保旧（C1）。
     if (cache_half_) {
         p2d_pack(cached_col_.data(), N * col_size, cached_col_words_);
+        cached_col_ = {};   // ON 轨：真释放 fp32（归还容量，驻留 4E_col→0）；guard 改认 words
     }
 
     // 如果输入是 3D [C,H,W]，输出也 squeeze 回 3D [Cout,Hout,Wout]
@@ -257,8 +259,11 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
 }
 
 mylib::result<Tensor> Conv2dOperator::backward(const Tensor& grad_output) {
-    // 越界防护（W2）：CPU backward 依赖 cached_input_/cached_col_，任一无则无法反向
-    if (cached_input_.size() == 0 || cached_col_.size() == 0) {
+    // 越界防护（W2）：CPU backward 依赖 cached_input_/cached_col_，任一无则无法反向。
+    // P2-D：ON 轨 cached_col_ 的 fp32 已释放（只存 half 字），故 col 的“有缓存”
+    // 判据放宽为「fp32 非空 或 half 字非空」；OFF 轨 half 字恒空，判据等价改前。
+    if (cached_input_.size() == 0 ||
+        (cached_col_.size() == 0 && cached_col_words_.empty())) {
         return mylib::result<Tensor>::failure(
             mylib::error_code::unavailable,
             "Conv2dOperator::backward: 缺少前向缓存（cached_input_/cached_col_），无法反向");
@@ -337,39 +342,42 @@ mylib::result<Tensor> Conv2dOperator::backward(const Tensor& grad_output) {
     // ── P2-D（2026-10-21）：half 存储 unpack → fp32 计算（路线 A 同构，C4）──
     // cache_half_==true 仅当本缓存在 ON 轨（autocast=1 → precision_scope →
     // fp16_storage）填充；此后即使 scope 已析构仍须按标记 unpack（缓存是 half
-    // 就按 half 读）。OFF 轨恒 false ⇒ 下方三段整段不进，指针仍直取原 fp32
-    // 缓冲，与改前逐位一致（C1）。
+    // 就按 half 读）。OFF 轨恒 false ⇒ 下方整段不进，指针仍直取原 fp32 缓冲
+    //（cached_col_ 此时非空），与改前逐位一致（C1）。
+    // dy 不进 half：grad_output 是 backward 瞬态入参、非算子自有缓存，无持久
+    // 缓冲可 half 化；round-trip 仿真既不省内存又注入舍入误差 ⇒ 恒 fp32 参与。
+    // ── P2-E（2026-10-21）：half 操作数 GEMM 原生路线（设计裁决③）──
+    // ON 轨且 gemm_f16 native 档位可用时，dW 的 GEMM 直接消费 col half 字：
+    //   · 省去 col_fp32 全量 unpack 瞬态（P2-D 遗留风险「4E_col 瞬态」）；
+    //   · colT 在 half 域转置（2E_col，替代 fp32 colT 的 4E_col）；
+    //   · dY（grad_n）保持 fp32 零量化——native 内核 A 侧本就 fp32（B 侧才 half），
+    //     C2 与 P2-D「dy 不进 half」裁决均不破；dW 与 P2-D unpack+fp32 路径
+    //     **位级一致**（内核镜像累加序 + half→fp32 转换精确，test_gemm_f16 对拍）。
+    // 回退（无 AVX-512 / env MYLIB_GEMM_F16=0）与 OFF 轨：f16_route 恒 false，
+    // 整段不进，走 P2-D unpack+fp32 / 原 fp32 路径（C1）。
     const bool unpack_cache = cache_half_;
-    core::aligned_vector<float> col_fp32;      // cached_col_ 的 unpack 结果
-    core::aligned_vector<float> dy_fp32;       // grad_output 的 unpack 结果
-    const float* grad_base = grad_output.data();  // 默认直接读（fp32 原值）
-    if (unpack_cache) {
+    const bool f16_route = unpack_cache && core::gemm_f16_native_available();
+    core::aligned_vector<float> col_fp32;      // cached_col_ 的 unpack 结果（仅 P2-D 回退路径）
+    if (unpack_cache && !f16_route) {
         // col：packed words → fp32（元素数 = batch_n * col_size）
         const size_t col_elems = batch_n * col_size;
         col_fp32.resize(col_elems);
         p2d_unpack(cached_col_words_, col_elems, col_fp32.data());
-        // dy：本刀「dy 存 half」的取用点（ON 轨；OFF 轨恒不进）。
-        // grad_output 入参本身是 fp32（trainer 取回值）——按 half 位型
-        // round-trip 后参与计算，等价于「dy 曾以 half 存储、现 unpack」的
-        // 舍入语义（路线 A 同构；loss scale 已在上游 ×S 抬出下溢区，
-        // C2/C4 边界不动）。dy_words_ 保留 round-trip 的 half 字作内存面证据。
-        const size_t dy_elems = grad_output.size();
-        p2d_pack(grad_output.data(), dy_elems, dy_words_);
-        dy_fp32.resize(dy_elems);
-        p2d_unpack(dy_words_, dy_elems, dy_fp32.data());
-        grad_base = dy_fp32.data();
     }
+    // f16_route：colT 的 half 域转置缓冲 [col_spatial, K]（跨样本复用）
+    core::aligned_vector<uint16_t> colT_words;
+    if (f16_route) {
+        colT_words.resize(static_cast<size_t>(col_spatial) * static_cast<size_t>(K));
+    }
+    const float* grad_base = grad_output.data();  // dy 恒读 fp32 原值（见上）
 
     // 逐样本计算
     for (size_t n = 0; n < batch_n; ++n) {
-        // 定位当前样本的梯度和 col（P2-D：half 存储时读 unpack 后的 fp32 缓冲，
-        // 计算路径与 fp32 原版逐指令相同——dW/dB 累加仍 fp32（C4））
+        // 定位当前样本的梯度（col 定位下沉到 dW 分支：f16_route 直读 half 字、
+        // 回退路径读 unpack 后的 fp32 缓冲）
         const float* grad_n = is3d
             ? grad_base
             : grad_base + n * out_channels_ * static_cast<size_t>(col_spatial);
-        const float* col_n = unpack_cache
-            ? col_fp32.data() + n * col_size
-            : cached_col_.data() + n * col_size;
 
         // ---- 计算 db：沿空间求和 ----
         for (int co = 0; co < M; ++co) {
@@ -382,19 +390,45 @@ mylib::result<Tensor> Conv2dOperator::backward(const Tensor& grad_output) {
 
         // ---- 计算 dw = grad * col^T，形状 [M, K] ----
         // col^T：[col_spatial, K]
-        for (int r = 0; r < K; ++r) {
-            for (int sp = 0; sp < col_spatial; ++sp) {
-                colT[static_cast<size_t>(sp) * K + r] = col_n[static_cast<size_t>(r) * col_spatial + sp];
-            }
-        }
-        // gemm: dw[M,K] = grad[M,col_spatial] * colT[col_spatial,K]
-        // 行块并行（P2-A）：M 行按块切池，位级等价单线程；池任务内经
-        // in_pool_task 守卫自动回退单线程（detect_head 链体内即此路径）
         std::fill(dw.begin(), dw.end(), 0.0f);
-        auto gr_dw = core::gemm_mt(M, K, col_spatial,
-                                   grad_n, col_spatial,
-                                   colT.data(), K,
-                                   dw.data(), K);
+        core::gemm_result gr_dw;
+        if (f16_route) {
+            // P2-E：colT 在 half 域转置——packed 字按元素索引读（偶→低半字、
+            // 奇→高半字，样本基址 n*col_size 可奇），值与 p2d_unpack 后位级同源
+            const size_t base = n * col_size;
+            for (int r = 0; r < K; ++r) {
+                for (int sp = 0; sp < col_spatial; ++sp) {
+                    const size_t idx = base + static_cast<size_t>(r) * col_spatial + sp;
+                    const uint32_t word = cached_col_words_[idx / 2];
+                    colT_words[static_cast<size_t>(sp) * K + r] =
+                        static_cast<uint16_t>((word >> ((idx % 2) * 16u)) & 0xFFFFu);
+                }
+            }
+            // gemm: dw[M,K] = grad[M,col_spatial] * colT_h[col_spatial,K]
+            // 行块并行（P2-E）：gemm_mt_f16 块体与单线程位级同源；池任务内经
+            // in_pool_task 守卫自动回退单线程（detect_head 链体内即此路径）
+            gr_dw = core::gemm_mt_f16(M, K, col_spatial,
+                                      grad_n, col_spatial,
+                                      colT_words.data(), K,
+                                      dw.data(), K);
+        } else {
+            // P2-D 既有路径：colT fp32 转置 + gemm_mt（位级不变，C1）
+            const float* col_n = unpack_cache
+                ? col_fp32.data() + n * col_size
+                : cached_col_.data() + n * col_size;
+            for (int r = 0; r < K; ++r) {
+                for (int sp = 0; sp < col_spatial; ++sp) {
+                    colT[static_cast<size_t>(sp) * K + r] =
+                        col_n[static_cast<size_t>(r) * col_spatial + sp];
+                }
+            }
+            // 行块并行（P2-A）：M 行按块切池，位级等价单线程；池任务内经
+            // in_pool_task 守卫自动回退单线程（detect_head 链体内即此路径）
+            gr_dw = core::gemm_mt(M, K, col_spatial,
+                                  grad_n, col_spatial,
+                                  colT.data(), K,
+                                  dw.data(), K);
+        }
         if (!gr_dw.success) {
             return mylib::result<Tensor>::failure(
                 mylib::error_code::invalid_argument,
@@ -837,11 +871,17 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
                   input.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
                   cached_input_.data());
         // 补齐 CPU backward 需要 im2col 列缓存（越界防护见 build_cached_col_）
+        // P2-D：GPU 填充点同样置精度标记（build_cached_col_ 据此决定是否转 half），
+        // 否则 cache_half_ 会残留上一轮填充的陈旧值（C1 门控须每填充点重置）。
+        cache_half_ = p2d_half_storage();
+        if (!cache_half_) cached_col_words_.clear();
         build_cached_col_();
     } else {
         // 无 CPU 镜像：清空 CPU 反向缓存，防止上轮陈旧数据污染本轮回退/反向
         cached_input_ = Tensor();
         cached_col_.clear();
+        cached_col_words_.clear();   // P2-D：无输入亦清 half 字，防陈旧
+        cache_half_ = false;
     }
 
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
@@ -1057,10 +1097,15 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
         std::copy(input.host_data().begin(),
                   input.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
                   cached_input_.data());
+        // P2-D：GPU 填充点同样置精度标记（防 cache_half_ 残留上轮陈旧值，C1 门控）
+        cache_half_ = p2d_half_storage();
+        if (!cache_half_) cached_col_words_.clear();
         build_cached_col_();
     } else {
         cached_input_ = Tensor();
         cached_col_.clear();
+        cached_col_words_.clear();   // P2-D：无输入亦清 half 字，防陈旧
+        cache_half_ = false;
     }
 
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
@@ -1104,9 +1149,12 @@ void Conv2dOperator::build_cached_col_() {
         std::memcpy(cached_col_.data() + n * col_size,
                     col_buf.data(), col_size * sizeof(float));
     }
-    // ── P2-D：ON 轨重建的 col 同样转 half 存（OFF 轨 cache_half_=false 零触达）──
+    // ── P2-D：ON 轨重建的 col 同样转 half 存并**真释放** fp32（OFF 轨零触达，C1）──
+    // 置空赋值释放容量（clear() 不还容量）；收益窗口=前向到 backward 的驻留期
+    //（省 2E_col），backward 内仍有瞬态 unpack fp32 缓冲（见 forward 处注释）。
     if (cache_half_) {
         p2d_pack(cached_col_.data(), B * col_size, cached_col_words_);
+        cached_col_ = {};   // ON 轨：真释放 fp32（归还容量）；backward 从 words unpack
     }
 }
 
@@ -1125,23 +1173,18 @@ bool Conv2dOperator::sync_cpu_backward_cache_from_gpu() {
 
     const auto& shp = gpu_input_cache_.shape();
     cached_batch_n_ = shp[0];
-    // ── P2-D（sync 下载点）：ON 轨下载后按 half 存（门控=fp16_storage，C1b）──
-    // OFF 轨 cache_half_=false ⇒ 下方整段不进，cached_input_ 仍存原 fp32，
-    // 与改前位级一致（C1）。half 存储只作用于「填进 cached_input_ 的数据」；
-    // shape/size 语义不变（Tensor 形状照旧），计算时由 backward unpack。
+    // ── P2-D（sync 下载点）：ON 轨 col 由 build_cached_col_ 转 half 存（门控=fp16_storage，C1b）──
+    // OFF 轨 cache_half_=false ⇒ build_cached_col_ 不转 half，cached_col_ 存原 fp32，
+    // 与改前位级一致（C1）。cached_input_ 的 fp32 保留（im2col 重建源 + GPU 重传源），
+    // 本刀不 half 化其数据（见头文件范围裁决）。
     cache_half_ = p2d_half_storage();
-    if (!cache_half_) { cached_col_words_.clear(); cached_input_words_.clear(); dy_words_.clear(); }
+    if (!cache_half_) cached_col_words_.clear();
     cached_input_ = Tensor({shp[0], shp[1], shp[2], shp[3]});
     const size_t n_in = std::min(cached_input_.size(), copy.host_data().size());
     std::copy(copy.host_data().begin(),
               copy.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
               cached_input_.data());
-    if (cache_half_) {
-        // cached_input_ 的 half 字单独存（Tensor data 仍留 fp32 镜像供形状/im2col
-        // 与 GPU 重传复用；half 字是本层实际省内存的那份——见 build_cached_col_）。
-        p2d_pack(cached_input_.data(), cached_input_.size(), cached_input_words_);
-    }
-    build_cached_col_();   // 重建 CPU 反向所需的 im2col 列缓存
+    build_cached_col_();   // 重建 CPU 反向所需的 im2col 列缓存（ON 轨此内转 half 并释 fp32）
     return true;
 }
 

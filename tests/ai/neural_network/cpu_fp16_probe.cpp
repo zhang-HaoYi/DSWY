@@ -10,7 +10,13 @@
 //
 // ── 探测面 ──
 //   leaf1 ECX：AVX(bit28) / OSXSAVE(bit27) / FMA(bit12) / F16C(bit29)
-//   leaf7 EBX(subleaf=0)：AVX2(bit5) / AVX512F(bit16) / AVX512_FP16(bit23)
+//   leaf7 EBX(subleaf=0)：AVX2(bit5) / AVX512F(bit16)
+//   leaf7 EDX(subleaf=0)：AVX512_FP16(bit23)
+//     [2026-10-21 更正] 原注释把 AVX512_FP16 写在 EBX(bit23)，且 probe() 据此
+//     读 bit(r7.ebx,23)——EBX.23 是 OSPKE（本机=1），造成 P0 打印 avx512_fp16=1
+//     假阳性（经 rebaseline §6 → 方案 §0/§8 → handoff §2.2 逐级传播）。实际
+//     AVX512_FP16 在 EDX.23：本机 CPUID.7.0 EDX=0x00000110 ⇒ EDX.23=0，且
+//     VFMADD231PH 执行实测 0xC000001D（#UD）。本轮按 Intel SDM 更正读取寄存器。
 //   xcr0（经 xgetbv）OS 支持：XMM(bit1) / YMM(bit2) / opmask+ZMM(bit5..7)
 //   brand：leaf 0x80000002..0x80000004；hw_threads：std::thread::hardware_concurrency
 //
@@ -80,7 +86,7 @@ struct CpuMatrix {
     bool leaf7_ok = false;
     // leaf1 ECX 特性
     bool avx = false, osxsave = false, fma = false, f16c = false;
-    // leaf7 EBX 特性
+    // leaf7 EBX 特性（avx2/avx512f）；avx512_fp16 在 leaf7 EDX（见 probe 内更正注）
     bool avx2 = false, avx512f = false, avx512_fp16 = false;
     // xcr0 OS 支位（前提：osxsave）
     bool os_ymm = false, os_zmm = false;
@@ -106,7 +112,7 @@ CpuMatrix probe() {
         m.leaf7_ok = true;
         m.avx2 = bit(r7.ebx, 5);
         m.avx512f = bit(r7.ebx, 16);
-        m.avx512_fp16 = bit(r7.ebx, 23);
+        m.avx512_fp16 = bit(r7.edx, 23);  // [2026-10-21 更正] AVX512_FP16 在 EDX.23（原误读 EBX.23=OSPKE）
     }
 
     if (m.osxsave) {

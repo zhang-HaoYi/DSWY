@@ -3,7 +3,41 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-20
+**更新日期**: 2026-10-22
+
+## [Unreleased] - 2026-10-22（CPU 混合精度扩展 + CPU 反向/流水优化：P0→P3-B 八刀闭环，未提交）
+
+> 在 GPU 侧 fp16/fp32 混合精度（P0–P6）已闭环的前提下，把混合精度延伸到 **CPU 残余热路径**，并对 **CPU 反向段** 与 **批内/批间流水** 做重叠优化（方案 `docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md`，接续 `2026-10-21-cpu-mixed-precision-handoff-r2.md`）。八刀 **P0 重测归因 → P1-A 旧通道收口 → P1-B merge in-place → P2-A GEMM 行块并行 → P2-D CPU 反向 half 缓存 → P2-E GEMM half 操作数 → P3-A 批预取双缓冲 → P3-B 批内 TAA 前半流水**，全部四轮质量闭环；P1-C/P2-B/P2-C/P3-C 按 P0 归因除名（回退台账 0 / `opt_step`≤0.2%Σ / `cpu_taa_loss`≤2.7%Σ）。精度开关一律复用既有 `TrainConfig::autocast`（C1b 零新增配置键），`autocast=0` OFF 轨位级保旧（C1）。最终全量质量轮验收 **PASS**（未提交）。
+
+### ✨ Added
+
+- **feat(nn/training) · P1-A 旧通道收口 / 梯度不出 GPU**（`dag_trainer.cpp` 反向循环）：`run_gpu_backward` 旧通道（P0 锚 871ms / 16.9%Σ）收口，梯度常驻 GPU、不再下载回 CPU 合并。
+- **feat(nn) · P1-B merge in-place**（`tensor` + merge 点）：反向梯度合并去深拷贝 / 原地化。
+- **feat(nn/core) · P2-A GEMM 行块并行 `gemm_mt`**（`core/gemm.{h,cpp}` + CPUDispatch）：行块线程池并行、与单线程逐 token 位级等价（gemm.md §5.5）；env `MYLIB_GEMM_MT` 故障回退；池嵌套 `in_pool_task()` 降级。
+- **feat(nn/operators) · P2-D CPU 反向 half 缓存**（`conv2d_operator.{h,cpp}`）：ON 轨（`fp16_storage()`=`autocast` 门控）`cached_col_` 打包 packed half 字后**真释放** fp32，backward 从 words unpack 回 fp32 计算（存储 half、计算 fp32，路线 A 同构 C4）；`cached_input_`/`dy` 恒 fp32。新测试 `test_conv2d_half_cache` 4/4（F16C≡标量位级、dW 紧容差包络）。
+- **feat(nn/core) · P2-E GEMM half 操作数 `gemm_f16`/`gemm_mt_f16`**（`core/gemm.{h,cpp}` + conv2d dW 接线）：B 侧 IEEE binary16 行主序、A/C 恒 fp32；**本机无 AVX512-FP16** ⇒ 走 F16C/`vcvtph2ps` 流式转换 + fp32 FMA 唯一合法分支；native 与 unpack+fp32 **位级一致**（max_diff=0）。新测试 `test_gemm_f16` 5/5（γ_K 双精度金标紧包络）。
+- **feat(nn/training) · P3-A 批预取双缓冲 `BatchPrefetcher`**（`dag_trainer.{h,cpp}`）：单影子槽双缓冲，批 N 计算期工作线程预取批 N+1 整批堆叠段（`stack_batch_core` 单源位级同源）；env `MYLIB_BATCH_PREFETCH` 故障回退。新测试 `test_batch_prefetch` 6/6。
+- **feat(nn/training) · P3-B 批内 TAA 前半流水（选型 A 仅清洗段池化）**（`dag_trainer.cpp` loss 环）：`cpu_taa_loss` 无状态清洗段（isfinite + ×1/nb）池化流水，与主线程 compute/assign 重叠；assign/compute/gradient/Σ 累加保持主线程串行（C6 红线）；env `MYLIB_TAA_PIPELINE` 故障回退。新测试 `test_taa_pipeline` 5 组。
+- **feat(nn/tests) · CPUID 探针 `cpu_fp16_probe`**（P0）：探测 AVX512F / **AVX512_FP16** / F16C / AVX2 / FMA + xcr0；AVX512_FP16 判据位修正为 leaf7 EDX.23。
+
+### 🔄 Changed
+
+- CPU 反向由「旧通道下载回 CPU 合并」收口为梯度常驻 GPU；conv2d 反向内存面下降（`cached_col_` 驻留 4E_col→2E_col；P2-E native 档 backward 瞬态 4E_col+4E_col→2E_col half colT）。
+- env 故障回退键统一「精确匹配 `{0,off,OFF}`」口径（`MYLIB_GEMM_MT` / `MYLIB_BATCH_PREFETCH` / `MYLIB_TAA_PIPELINE`），仅故障回退面、不进 `TrainConfig` 公共面（C1b）。
+
+### 📊 验证
+
+- **最终全量质量轮 PASS**：ctest **18/18 全绿**（15+ 任务套件含 FNV/hex 双金标）；全量构建预存失败面 **65 目标**分组定性全为预存/环境/并发（A≈39 rhi `register_backend` 缺 dx12 补链 / B GLEW 4 / C error C20 20 / D main·SDL_main 5 / E ansi_optimizer 3 / F TypeRegistry·`ensure_built_in_registered` 1 / G LNK1181 mylib_thread 2），**本任务引入=0**（符号级+文件级双证，18 核心 exe 全建成）。
+- **OFF 轨位级证据链（C1）**：P2-D/P2-E/P3-A/P3-B 四刀对 `autocast=0` 轨零行为变化；e2e 位级锚 P3-A `24.881001`、P3-B sample `24.881001` / two_pass `24.821482`（ON==OFF）。
+- **关键事实更正**：**AVX512-FP16 本机=0**——探针原读 EBX.23=OSPKE 位误读；真判据 leaf7 EDX.23=0 + VFMADD231PH 执行 0xC000001D #UD 双阻断实证；全链更正 7 处+1 尾点（probe / gemm.h / gemm.cpp / gemm.md §5.6 / rebaseline §6 / 方案书 / 第一份 handoff / fp16.md）。
+- P3-B 先测量后动手：无状态段实测仅占 `cpu_taa_loss` 环 0.5–3.5% ⇒ 证据化**低收益**结论（如实记录，不夸大）。
+
+### 📌 挂账 / 注意
+
+- **未提交**：八刀全部改动在工作树，待用户审阅后提交；工作树并行混有并发 ECS 任务线改动，提交按文件归属切分（`tests/ai/neural_network/CMakeLists.txt` 注意 N-2 行尾翻转）。
+- **GPU 性能臂（C9）未跑**（本机无 GPU 显示环境）：P2-D/P2-E/P3-A 分段键性能对比待真机。
+- **P2-E 吞吐挂账**：原生 `_mm512_madd_ph` 路线待硬件（真 FP16 机器）+ 工具链双具备后在 `gemm_f16_native_available` 同分派点挂回（契约不动，判据位用 EDX.23）。
+- **e2e 0xC0000005**（线程池×日志析构）间歇挂账，多轮未复现。
 
 ## [Unreleased] - 2026-10-20（游戏引擎 r4 runtime 接线与文档收尾）
 

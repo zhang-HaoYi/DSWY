@@ -137,21 +137,27 @@ private:
     // ── P2-D（2026-10-21）：CPU 反向缓存 half 存储（门控=compute::fp16_storage，
     //    即既有 TrainConfig::autocast 经 precision_scope 置位；C1b 零新增配置键）──
     // 约定（存储 half、计算 fp32——路线 A 同构，C4）：
-    //   OFF 轨（autocast=0 缺省）= cache_half_=false，所有 half 字为空，新路径
+    //   OFF 轨（autocast=0 缺省）= cache_half_=false，half 字恒空，新路径
     //     零触达、与改前位级一致（C1）；
-    //   ON 轨 = 下列缓存的**数据**改存 packed half 字（每 uint32 存 2 元素，布局
-    //     同 core/fp16.h pack_half2x16；RNE 单源、F16C 快路径与标量对拍）。
-    //     · cached_col_words_ = cached_col_ 的 half 字（col 是最大头，backward
-    //       入口 unpack 到 fp32 临时缓冲后 GEMM/colT/db 全 fp32 计算）；
-    //     · cached_input_words_ = cached_input_ 的 half 字（内存收益——ON 轨真正
-    //       被 half 化保存的数据）；
-    //     · dy = grad_output 在 backward 入口按 half 位型 round-trip 后计算
-    //       （复刻「dy 存 half」的舍入；字存于 dy_words_，见 backward 注释）。
+    //   ON 轨 = **只 half 化 cached_col_**（最大缓冲，CPU backward 唯一数据源）：
+    //     col 打包为 packed half 字（每 uint32 存 2 元素，布局同 core/fp16.h
+    //     pack_half2x16；RNE 单源、F16C 快路径与标量对拍）后**真释放** fp32 数据
+    //    （置空赋值归还容量——clear() 只置 size=0 不还容量）。
+    //     收益窗口（如实）=「前向完成 → backward 开始」的驻留期：col 从 4E_col
+    //     降到 2E_col（省一半）；但 backward 期间仍会 unpack 出瞬态 fp32 col
+    //     缓冲（4E_col），故 backward 窗口峰值可能仍高于 OFF 轨（详见开发手册
+    //     conv2d_operator.md §5.4/§5.5）。backward 入口 unpack 到 fp32 临时缓冲后
+    //     GEMM/colT/db 全 fp32 计算（C4）。
+    //   范围裁决（如实，不假装收益）：
+    //     · cached_input_ 不 half 化——其 fp32 数据是 im2col 重建源
+    //       （build_cached_col_）与 GPU 重传源（backward GPU upload），Tensor 无
+    //       「保形状释数据」机制，words 会是纯开销 ⇒ 本刀保留 fp32、不存 words；
+    //     · dy 不 half 化——grad_output 是 backward 入参（瞬态），非算子自有
+    //       缓存，无持久缓冲可 half 化；round-trip 仿真不省内存且仅注入舍入误差
+    //       ⇒ 删除，dy 参与计算恒 fp32（与 C2/C4 一致）。
     // dW/dB 累加、BN、optimizer 均不进本刀（C3/C4 不动）。
-    bool cache_half_ = false;   // 本缓存是否 half 存储（仅填充时 fp16_storage==true）
-    core::aligned_vector<uint32_t> cached_input_words_;  // cached_input_ 的 half 字
-    core::aligned_vector<uint32_t> cached_col_words_;    // cached_col_ 的 half 字
-    core::aligned_vector<uint32_t> dy_words_;            // dy round-trip 的 half 字（backward 内）
+    bool cache_half_ = false;   // 本缓存是否 half 存储（填充点置位；GPU 填充点亦置，防陈旧）
+    core::aligned_vector<uint32_t> cached_col_words_;    // cached_col_ 的 half 字（ON 轨唯一 col 存储）
 
     size_t in_channels_ = 0;    // 输入通道数
     size_t out_channels_ = 0;   // 输出通道数

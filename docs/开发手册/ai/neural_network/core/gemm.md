@@ -183,7 +183,7 @@ gemm_result gemm_mt(int M, int N, int K,
 2. 线程池未初始化；
 3. `M*N*K < 64³`（内部常量 `kGemmMtMinWork`，不进配置面）——小矩阵不值得池开销。
 
-另有故障回退 env：`MYLIB_GEMM_MT=0` 关闭并行（`RHI_*` 同款进程级开关，首次调用缓存）。
+另有故障回退 env：`MYLIB_GEMM_MT=0` 关闭并行（`RHI_*` 同款进程级开关，首调读取一次并缓存——判关语义为**首字符 `'0'`**，非精确匹配；进程内无 reset 途径，改 env 只对「尚未发生首次 `gemm_mt` 调用」的进程生效。测试锚：test_gemm_mt 的 env 子进程臂——父用例注入 env=0 后拉起自身 exe 只跑探针用例）。
 
 **块划分**：块大小 = `round_up(ceil(M / core_threads), micro_M)`（`micro_M` 取自
 实现微核常量：AVX-512=8 / AVX2=4 / SSE=2 / NAIVE=1），末块可余；块数 < 2 时回退单线程。
@@ -196,6 +196,33 @@ gemm_result gemm_mt(int M, int N, int K,
 - 其余调用方（前向、attention 等）仍走 `gemm()` 单线程缺省。
 
 不新增 `TrainConfig` 字段（C1b 同口径：并行启发式用内部阈值 + env 故障回退）。
+
+### 4.7 `gemm_f16` / `gemm_mt_f16`（half 操作数入口，Phase 2-P2-E）
+
+```cpp
+bool gemm_f16_native_available();
+void gemm_f16_set_force_fallback(bool force);   // 测试/诊断钩子（CPUDispatch::set_gemm_impl 同款先例）
+
+gemm_result gemm_f16(int M, int N, int K,
+    const float* A, int lda, const uint16_t* Bh, int ldb,
+    float* C, int ldc, float alpha = 1.0f, float beta = 0.0f);
+
+gemm_result gemm_mt_f16(int M, int N, int K,
+    const float* A, int lda, const uint16_t* Bh, int ldb,
+    float* C, int ldc, float alpha = 1.0f, float beta = 0.0f,
+    int* out_blocks = nullptr);
+```
+
+语义：`C = alpha * A * B_h + beta * C`，A/C 恒 fp32，**B_h 为 IEEE binary16 行主序**。
+
+| 参数 | 约束 | 说明 |
+|---|---|---|
+| `A` | `lda >= K`，元素计 | fp32（conv2d backward 的 dY 保持 fp32 零量化） |
+| `B_h` | `ldb >= N`，**half 元素计** | packed uint32 字流（[fp16.md](./fp16.md) 布局：偶→低半字、奇→高半字）在行距为偶数时可 `reinterpret_cast<const uint16_t*>` 直喂；**奇数 ldb 合法**（生产 dW 传 `ldb=K` 可奇） |
+| `C` | `ldc >= N`，元素计 | fp32 输出；**累加器恒 fp32**（C3/C4） |
+| `out_blocks` | 观测面 | 同 `gemm_mt`（1=单线程，0=校验失败） |
+
+`gemm_mt_f16` 的三层回退（env `MYLIB_GEMM_MT=0` / `in_pool_task` 嵌套守卫 / 池未初始化 / `64³` 阈值）、块划分与位级等价论证与 `gemm_mt` 完全同源（块体调用同一份 `gemm_f16`，见 §5.5）。
 
 ## 5. 行为详解
 
@@ -243,6 +270,20 @@ gemm_result gemm_mt(int M, int N, int K,
 `gemm_mt` 例外：块间对 `C` 的行区间互不相交（只按 M 切），`A`/`B` 只读共享；
 提交与收割由本函数完成，调用方阻塞至全部块结束（池任务内调用则整体回退单线程，见 §4.6）。
 
+> **登记（2026-10-22 收尾修复轮，P2-A 关联、非本模块代码）**：`runtime/thread_pool`
+> `worker_loop` 的任务异常 catch 块内（`src/runtime/thread_pool.cpp` 约 :271-281）调用
+> `print(MES::_err, …)` 上报异常——`print` 并非 noexcept：消息字符串拼接可抛
+> `bad_alloc`，控制台互斥 `lock_guard` 可抛 `system_error`，日志文件路径亦有异常面。
+> 若 catch 内 print 再抛，异常从 `worker_loop` 逃逸 ⇒ std::thread 顶层无 catch ⇒
+> **std::terminate 进程级崩溃**（`t_in_pool_task` 复位语句 :283 亦被跳过）。
+> **本轮判定：登记不改**，依据：①触发条件为双重故障（任务先抛异常 ∧ 异常上报再抛），
+> 纯防御缝，无观测性回归可钉；②gemm_mt 侧已有第二道防线——块任务体不抛（校验已过，
+> 内核仅 assert），提交/收割异常均被 `gemm_mt` 自身 try/catch 收敛为 `gemm_result`
+> 错误返回（见 §4.6 提交中途失败兜底），该缝影响面止于「块任务体未来若引入可抛代码」
+> 的假设变化；③最小修法（catch 内两处 print 各包 `try{…}catch(…){}` noexcept 化）
+> 属 runtime 共享面改动，爆炸半径覆盖全部池消费方（detect_head/调度器/prefetch 等），
+> 按 R2 §3.3「登记即可类」口径留待 runtime 面统一收口，不在 P2-A 刀内单独打补丁。
+
 ### 5.5 `gemm_mt` 位级等价论证（mt vs 同实现 st 逐 token 相同）
 
 行块并行**只改「何时算」，不改任何一行的计算指令序**：
@@ -260,6 +301,56 @@ gemm_result gemm_mt(int M, int N, int K,
 > `st vs naive` 相同的容差（SIMD FMA 与标量累加舍入路径本就不同，不追求位级）。
 > 与 detect_head T4-R1 的链并行论证同款：并行只改调度，计算代码逐 token 不动。
 > 单测锚：`tests/ai/neural_network/test_gemm_mt.cpp`（四实现 × 多形状 × alpha/beta 变体）。
+
+### 5.6 P2-E：half 操作数 GEMM 的分派、回退与位级契约
+
+**入口形态**：`gemm_f16` / `gemm_mt_f16`（§4.7）——B 为 IEEE binary16 行主序（半字元素计
+`ldb`），A/C 恒 fp32。生产消费点 = [conv2d_operator.md](../operators/conv2d_operator.md)
+§5.6 的 ON 轨 dW（直接吃 P2-D 的 `cached_col_words_` half 字，省 unpack 瞬态）。
+
+**分派**（`gemm_f16_native_available()` = env `MYLIB_GEMM_F16≠0` ∧ 非强制回退 ∧
+`CPUDispatch::has_avx512()`）：
+
+| 档位 | 路径 | 说明 |
+|---|---|---|
+| native | `detail::gemm_f16_avx512` | B_h 行经 AVX-512F `_mm512_cvtph_ps` **流式转换**为 `__m512` 后走 fp32 FMA 累加；不物化 fp32 B 大缓冲 |
+| 回退（无 AVX-512 / env `MYLIB_GEMM_F16=0` / 钩子强制） | B_h 解包 fp32（行距 N 紧排）→ `gemm_with_impl(best)` | 任何机器正确；仅多一次瞬态转换 |
+
+**位级契约（构造性，非容差妥协）**：native 内核逐指令镜像 `gemm_avx512`——K 循环序、
+UNROLL=4 展开、逐行 FMA 链、N/M 余数标量序、alpha/beta 后处理全部同构；唯一差异是
+B 行由「fp32 直载」变「half 载入 + 精确转换」（binary16 ⊂ binary32，转换零误差）⇒
+`gemm_f16 == unpack + gemm_with_impl(best)` **逐位一致**（含奇 ldb、全奇形状、
+K<4 尾、alpha/beta 变体）；`gemm_mt_f16` 的块划分/回退论证与 §5.5 同源，mt vs st
+亦逐位一致。单测锚：`tests/ai/neural_network/test_gemm_f16.cpp`（5 用例，另含
+double 金标 γ_K 紧包络硬断言，γ_K = K·u/(1−K·u)，u=2^-24）。
+
+**为何不是原生 `_mm512_madd_ph`（如实登记；2026-10-21 修复轮更正口径）**：本机硬件
+**无** AVX512-FP16——独立 CPUID 探针 `CPUID.7.0 EDX=0x00000110 ⇒ AVX512_FP16(EDX.23)=0`，
+且 `_mm512_fmadd_ph`（VFMADD231PH）执行实测 **0xC000001D 非法指令**；同时 MSVC 工具链
+14.44 与 14.51 的 `zmmintrin.h` **均未声明** `_mm512_madd_ph`（实测 `/arch:AVX2` 与
+`/arch:AVX512` 下均 C3861；头文件仅有累加器为 fp16 的 `_mm512_fmadd_ph`，累加器 fp16
+违反 C3/C4 不可用）⇒ **硬件+工具链双阻断**，原生路线不可达，按方案 §5.5 明示降级为
+「F16C/AVX512F 转换 + fp32 AVX-512 乘加」——该分支是本机**唯一合法分支**。未来挂回需
+硬件（真 FP16 机器）与工具链双具备，届时 native 路线可作为本内核「B 加载+乘加」原语的
+局部替换挂回同一分派点（入口/回退/测试契约均不用动）。
+
+> **探针根因说明（2026-10-21 修复轮补）**：早期「本机硬件 AVX512-FP16=1（P0 CPUID 探针
+> 已证）」为**位误读假阳性**——P0 探针 `tests/ai/neural_network/cpu_fp16_probe.cpp` 原读
+> `bit(r7.ebx, 23)`，而 EBX.23 是 **OSPKE**（本机=1）；AVX512_FP16 实际在 leaf7
+> **EDX.23**（本机=0）。该假阳性经 rebaseline §6 → 方案 §0/§8 → handoff §2.2 逐级传播，
+> 各处已在 2026-10-21 修复轮更正；探针源已修（读 EDX.23）并重跑验证 `avx512_fp16=0`。
+> 对工程结论零影响：native 判据只用 AVX512F 级 `has_avx512()`（不含 FP16 位）。
+
+**收益边界（如实）**：
+
+- ON 轨 dW 消费 half 字：消掉 P2-D 遗留的 backward 瞬态 `col_fp32`（4·E_col）与 fp32
+  `colT`（4·E_col），换成 half 域转置缓冲 `colT_words`（2·E_col）——backward 窗口
+  瞬态净减 6·E_col 字节；B 操作数内存流量减半。
+- A 侧（dY）**保持 fp32 零量化**：native 内核只有 B 侧 half，C2 与 P2-D「dy 不进
+  half」裁决均不破，dW 数值与 P2-D unpack+fp32 路径位级一致（P2-D 包络零风险）。
+- 生产 GPU 全命中时 CPU 反向路径可能零执行（P0 实证）——P2-E 收益在 CPU 回退/混合
+  场景；本机无 GPU 环境未做 e2e 吞吐验证（检查点登记）。
+- OFF 轨（`autocast=0`）：`f16_route` 恒 false，整段零执行（C1）。
 
 ## 6. 完整示例
 

@@ -4,7 +4,7 @@
 >
 > 决策来源：全链 GPU 化 + 混合加速后加速比仍小；实测瓶颈在 CPU 侧。结论分【已核实】（file:line 实读）与【待验证】两类。
 >
-> **实施状态**：P0 ✅ → P1-A ✅ → P1-B ✅ → P2-A ✅（均质量门过）；当前暂停，接续见 `2026-10-21-cpu-mixed-precision-handoff.md`。基线改锚 `2026-10-20-cpu-hotpath-rebaseline.md` + P1-A 后 M2 数字。
+> **实施状态**：P0 ✅ → P1-A ✅ → P1-B ✅ → P2-A ✅ → P2-D ✅ → P2-E ✅ → P3-A ✅ → P3-B ✅（均四轮质量闭环）；全部八刀完成，最终全量质量轮验收 **PASS**（ctest 18/18 全绿、全量构建预存失败面 65 目标全为预存/环境/并发·本任务引入=0、OFF 轨四刀位级证据链完整），任务完成**待提交**；接续见 `2026-10-21-cpu-mixed-precision-handoff-r2.md`（取代第一份 handoff）。基线改锚 `2026-10-20-cpu-hotpath-rebaseline.md` + P1-A 后 M2 数字；**AVX512-FP16 本机=0（假阳性已全链更正，见 R2 §2.3）**。
 
 ### 用户裁定（2026-10-20，不得推翻）
 
@@ -18,7 +18,7 @@
 | `bwd_cpu_compute` | **键零执行**（R4/R7 GPU multi 全命中，回退台账 0） | P5「49%Σ」论断失效；P1-C **不做** |
 | `bwd_old_channel` A/B | **871 / 1312 ms/步**（16.9% / 20.5%Σ） | **Phase 1-P1-A 主攻锚** |
 | `cpu_taa_loss` / `opt_step` | ≤2.7% / ≤0.2%Σ | P2-B / P2-C / P3-C **降级** |
-| AVX512-FP16 | 本机生效=1（xcr0 zmm） | P2-E 可走 `_mm512_madd_ph` |
+| AVX512-FP16 | ~~本机生效=1（xcr0 zmm）~~ **本机生效=0**（【2026-10-21 更正】CPUID.7.0 EDX.23=0 + VFMADD231PH #UD 实测；原=1 系探针读 EBX.23=OSPKE 位误读） | ~~P2-E 可走 `_mm512_madd_ph`~~ P2-E 走 §5.5「不支持」分支：F16C/vcvtph2ps 流式转换 + fp32 FMA（本机唯一合法分支，P2-E 实际实现形态） |
 
 ---
 
@@ -285,6 +285,14 @@ P5/P6 数字是 R7 前或早期 HEAD；detect_head GPU 反向、R-Geo、异步�
 - 支持 ⇒ GEMM 内核加 `_mm512_madd_ph` 路线（half 乘 fp32 累加），吞吐再上台阶；
 - 不支持 ⇒ 停在 F16C 转换 + fp32 AVX-512 乘加（路线 A CPU 版），如实预期。
 
+> **【2026-10-21 更正 · 验证结果】本机实际走「不支持」分支**：CPUID.7.0
+> `EDX=0x00000110 ⇒ AVX512_FP16(EDX.23)=0`，且 `_mm512_fmadd_ph`（VFMADD231PH）
+> 执行实测 0xC000001D 非法指令；工具链（MSVC 14.44/14.51）亦无 `_mm512_madd_ph`
+> intrinsic（C3861）——硬件+工具链双阻断。故 **P2-E 实际实现 = 第二分支**
+> 「F16C/vcvtph2ps 流式转换 + fp32 AVX-512 FMA」，为本机唯一合法分支。
+> （注：Phase 0 探针曾打印 avx512_fp16=1，系探针位误读——读了 leaf7 EBX.23=OSPKE，
+>  正确位在 EDX.23；详见 rebaseline §6 更正注与 `cpu_fp16_probe.cpp` 修正。）
+
 ---
 
 ## 6. Phase 3 · 批间流水重叠
@@ -356,7 +364,7 @@ P5/P6 数字是 R7 前或早期 HEAD；detect_head GPU 反向、R-Geo、异步�
 | **P2-B** | optimizer 并行+SIMD | `optimizer.*` | 收敛带状 | — | **降级**（opt_step≤0.2%Σ） |
 | **P2-C** | TAA 无状态段并行 | `dag_trainer` loss 环 | assigner 全套 | — | **降级**（cpu_taa_loss≤2.7%Σ） |
 | **P2-D** | CPU 反向 half 缓存 | conv2d CPU 反向 + sync | ON 容差包络；**门控=autocast** | 必须 | 顺序执行（P1 后） |
-| **P2-E** | AVX512-FP16 GEMM | gemm 内核 | 对拍+吞吐；**门控=autocast** | 可 CPU | 顺序执行（探针已过） |
+| **P2-E** | AVX512-FP16 GEMM | gemm 内核 | 对拍+吞吐；**门控=autocast** | 可 CPU | 顺序执行（~~探针已过~~ **【2026-10-21 更正】探针误报 avx512_fp16=1（EBX.23 位误读）；实测硬件无 AVX512-FP16，实际按 §5.5「不支持」分支实现 F16C/vcvtph2ps+fp32 FMA**） |
 | **P3-A** | 批预取双缓冲 | dataset + 批循环 | 输入位级 | 必须 | 顺序执行 |
 | **P3-B** | 批内 TAA 前半流水 | loss 环 | C6 + 三闸 | 必须 | 顺序执行（收益待 P1 后复测） |
 | **P3-C** | Opt/Fwd 重叠（条件） | parameter 发布 | 收敛+时序 | — | **降级不做**（opt_step≤0.2%Σ） |

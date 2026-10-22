@@ -392,3 +392,65 @@ _best 是历史最优 metric 的快照，创新低就覆盖；_final 是训练�
 ## 10. 变更记录（2026-10-20 · Phase 1-P1-B merge 去深拷贝）
 
 方案：`docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md` §4.2 P1-B。CPU 合并点（`bwd_cpu_merge` 与旧通道 deps==1 成功路径）语义修订一句：upstream 已在 CPU map 时由 `get_as_cpu(upstream).add(part) → store` 改为 `get_cpu_mut → add_inplace` **原地累加**（map 条目即权威，省 get_as_cpu 拷贝 + add 临时分配 + store 回写；D2 `store_compute` 权威标记原样保留）；位级前提 = `add_inplace` 守卫收紧至与 `add` 同条件、逐元素同序累加，失败（形状不符）零变异、静默丢本份贡献同旧；未命中（仅 compute 侧 / 空条目）走原值语义路径。GPU 常驻路径 / gpu_multi 写回 / D2 标记语义零改动；生产 GPU 轨该段 P1-A 后 fb=0 ⇒ 本刀为结构清理 + 回退路径健壮性（非吞吐刀）。单测：`tests/ai/neural_network/test_tensor_add_inplace.cpp` 4 用例；回归 test_dag_trainer 11/11、test_gpu_c2f 28/28。
+
+## 11. 变更记录（2026-10-21 · Phase 3-P3-A 批预取双缓冲）
+
+方案：`docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md` §6.1；接续 `2026-10-21-cpu-mixed-precision-handoff.md` §3 T-next-3。目标：批循环内把「批 N+1 的整批堆叠」与「批 N 的计算」重叠。
+
+### 11.1 双缓冲形态与插桩点
+
+- **插桩点裁决（实读）**：`DataLoader::load_batches` 在 epoch 循环**之前**一次性把全部批次深拷贝进内存（`std::vector<Batch>`；shuffle 仅在加载期按 `cfg.seed` 发生一次），批循环内唯一可预取的工作 = **整批堆叠段**（`stack_batch_inputs`，[B,C,H,W] 打包拷贝，仅 `is_detect`（yolov8）路径存在）。dataset IO / 解码 / 增强 / shuffle **不在预取面**；非检测逐样本路径直接消费 `batch.inputs[si]`，无可预取工作，预取器对其构造为关闭态。
+- **形态**：`BatchPrefetcher`（`dag_trainer.h` 公开，实现 PIMPL 在 `dag_trainer.cpp`）——单影子槽双缓冲，同刻至多一个在途任务：批 N 计算期间工作线程堆叠批 N+1 进影子 `Tensor`；批循环在 `wait_take(bi)` 收割后立即 `submit(bi+1)`。收割用 `task_token` 阻塞取（future 的 happens-before 保证 worker 写 shadow/err 与主线程读之间无竞争）。
+- **单源位级同源**：检查 + 拷贝体下沉 `stack_batch_core`（文件内匿名命名空间），同步 `stack_batch_inputs` lambda 与预取 worker 共用 ⇒ 两路产物逐位一致；worker 失败信息经 err 返回主线程消费（**worker 绝不并发改写 run() 的共享 result**）。
+- **epoch 边界**：不跨轮预取——末批 `submit(bi+1)` 越界被拒，下一 epoch 首批同步堆叠。
+
+### 11.2 线程安全论证
+
+- worker 只读 `batches[bi+1]`（load 后 run() 全程只读、与主循环读互不冲突）+ 写自有影子 Tensor/err；不触碰 dataset/loader/loss/optimizer/diagnostics/TAA 任何共享状态。
+- `Dataset` 接口本身（`get()` 为 const）不进 worker——预取完全不读 dataset（batches 已全量在内存），数据集实现无需线程安全承诺。
+- 嵌套防护（同 gemm_mt 降级先例）：`batch_prefetch_allowed()` 在 `in_pool_task()`（run() 被包在池任务内）或池未初始化时整段关闭；预取任务体为纯拷贝，**不向池再提交任何任务**（零嵌套面）。
+
+### 11.3 确定性契约（C1）
+
+- 堆叠是确定性拷贝（无 RNG、无共享状态消费）；消费序仍 bi=0..N−1；TAA/assign 调用序与样本序零扰动（C6）；同 seed 输入张量与同步路径**位级一致** ⇒ OFF/ON autocast 轨训练轨迹均逐位不变。单测门：`test_batch_prefetch`（单元臂逐元素 memcmp + e2e 臂 ON 两跑 vs OFF 两跑 losses/learning_rates/final_loss 逐位一致）。
+
+### 11.4 开关与配置面（C1b）/ 回退路径
+
+- **零新增 TrainConfig/NetworkConfig 键**。缺省开（内部启发式 = 线程池已初始化且不在池任务上下文）；env 故障回退键 `MYLIB_BATCH_PREFETCH` **精确匹配** `{"0","off","OFF"}` 才关闭（`on`/未知值/未设一律不干预；精确匹配口径同 `RHI_*`，仅故障回退面，不进 TrainConfig；每次 run() 现读不缓存）。
+- 回退优先级：env 关 → 池未初始化 → in_pool_task → 提交/收割异常 → 任一失败调用方**同步堆叠兜底**（错误语义与改前逐字面量一致：非 3D 输入 / 批内形状不一致时 result.message 不变、run() 照旧失败返回）。
+- 观测：新增分段键 `batch_prefetch`（wait_take 收割等待，嵌套于 `batch_cpu_misc` 内、独占口径自动扣除；C7 纯增量，既有键零挪位）。
+
+### 11.5 覆盖面边界与性能观测（如实）
+
+- **覆盖面**：仅 is_detect 路径的整批堆叠段（含每 epoch 首批与末批之后的同步兜底路径）。非检测路径、可视化预览绘制、dataset IO/解码（本就发生在加载期）均**不在**预取面。
+- **性能**：本机无 GPU 显示环境，DX12 性能臂（batch=8，方案 C9）未跑，收益未实测；`batch_cpu_misc` 中堆叠段的理论重叠窗口 = 单批 memcpy（相对 fwd/bwd 量级小）。如需取证，须在 GPU 真机按同 exe 同构建（C8）复测 `batch_prefetch` 与 `batch_cpu_misc` 两键。
+- 单测：`tests/ai/neural_network/test_batch_prefetch.cpp`（位级/确定性/边界/回退/env/e2e 六组）。
+
+## 12. 变更记录（2026-10-22 · Phase 3-P3-B 批内 TAA 前半流水）
+
+方案：`docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md` §6.2；接续 `2026-10-21-cpu-mixed-precision-handoff-r2.md` §3.1。目标：批内 `cpu_taa_loss` 段的**无状态前半**（pred 切片拷贝、isfinite+×1/nb 清洗）与主线程 compute/assign 重叠；**assign/compute/gradient/Σ 累加保持主线程串行**（C6 红线）。
+
+### 12.1 选型（先测量后动手）与形态
+
+- **测量（MYLIB_TAA_PIPELINE_DEBUG=1 门控 stderr，不新增分段键——C7）**：真实 e2e 负载（YOLOv8N 64×64，nb=2，total_per=5460）实测无状态段占比：**copy ≈ 0.3–2.2 µs/批、clean ≈ 3.9–6.3 µs/批 vs loss 环 loop ≈ 125–590 µs/批** ⇒ 无状态段合计 ≈ **1–3.5%** 环内占比（clean ≈ 10× copy）。
+- **选型 A（最小）**：仅清洗段（isfinite+×1/nb）池化流水——per-sample 梯度所有权移交（`gradient()` 实读确认返回**新分配 Tensor**，缓冲归调用方所有，任务读之无共享风险）；pred 切片拷贝保持串行（占比 0.3–2µs，池任务开销即吞掉收益，不值得并行/不引入 per-sample pred 缓存的 +1 份 pred_all 峰值内存）。方案 B（per-sample pred 缓冲 + pass2 免二次 copy）被否：其收益面（拷贝段）恰是测量中最小的一段，且需审计 compute/gradient 是否保留 pred 指针（R2a 缓存判据 = pred/target 指针——缓冲生命周期须覆盖到槽消费终点），风险/收益不成比例。
+- **形态**：清洗循环体抽单源 `taa_clean_grad_slot()`（同步串行路径与池任务**共用同一份源码形态**，保 codegen 一致；逐元素表达式形状不变：无重结合、无 FMA 改写）。流水态：主线程逐样本 gradient → 梯度按槽移交 `taa_grads[s]` → 清洗任务异步（只读该槽 + 写 `grad_all` 不相交区间）→ 循环后**按样本序** `token->get()` 收割（future happens-before ⇒ grad_all 全槽写完才进 scaling/store）。two_pass pass2 与 sample 缺省路径同款。
+- **启用判据（内部启发式，C1b 零新增 TrainConfig 键）**：`nb>1`（nb==1 走既有零拷贝路径零改动）∧ `total_per ≥ kTaaPipeMinElems = 4096`（池任务 submit+future 开销数 µs，小于该规模清洗不值得并行）∧ `taa_pipeline_allowed()`。
+
+### 12.2 线程安全论证（C6+C2）
+
+- compute/assign/Σ 累加（`begin_batch_denoms`/`set_batch_denom_ready`/槽写入消费）与 gradient 调用**全部保持主线程串行**、样本序不变 ⇒ CQGLW 状态机跨样本串行推进，每样本每步恰 1 次 assign（`assign_invoke_count`/test_assigner_multigt_dose 15 例 + test_cqglw_taa_targeted 55 例全绿佐证）。
+- 清洗任务无共享可变状态：读 `taa_grads[s]`（该样本独占、主线程移交后不再触碰）+ 写 `grad_all[s*total_per .. (s+1)*total_per)`（槽间不相交）；loss/assigner/diagnostics 零接触。
+- 早退安全：`TaaPipeWaiter`（RAII，声明于全部缓冲之后 ⇒ 析构最先）在 compute/gradient 失败早退时等待全部在途任务，杜绝任务在缓冲析构后仍运行。
+- 与 P3-A 批间预取层次区分：P3-A worker 只动批 N+1 的 `batch_4d` 影子 Tensor；本刀任务只动批 N 的 `taa_grads`/`grad_all`——无共享缓冲，互不扰动；池嵌套 `in_pool_task()` 降级同款。
+- 失败兜底（⑥）：submit 异常 ⇒ 该样本同步清洗（同款 helper，位级同源）；token->get() 异常 ⇒ 同步重放该槽清洗（逐元素全量覆写，幂等）。错误字面量与既有完全一致。
+
+### 12.3 开关与配置面（C1b）/ 确定性（C1）
+
+- **零新增 TrainConfig 键**。缺省开（池已初始化且非池任务上下文）；env 故障回退键 `MYLIB_TAA_PIPELINE` **精确匹配** `{"0","off","OFF"}` 才关（`on`/未知值/未设不干预；逐字符镜像 P3-A 口径）。
+- 位级中性：并行只改「何时算」，清洗表达式单源同形态、梯度值零改动、样本序/compute/gradient 调用序零扰动 ⇒ autocast=0 OFF 轨与流水开/关全组合逐位一致（e2e memcmp 门）。测量门 `MYLIB_TAA_PIPELINE_DEBUG` 为 debug-only stderr 观测（缺省零时钟读取），不新增任何分段计时键（C7；`cpu_taa_loss` 键位不动）。
+- 单测：`tests/ai/neural_network/test_taa_pipeline.cpp` 五组——env 精确匹配门控 / in_pool_task 降级 + 启动池未初始化头检 / sample 路径 e2e ON-OFF 全位级 / two_pass（`denom_scope="batch"` 白名单既有键）e2e ON-OFF 全位级 / nb==1（bs=1）零变化。
+
+### 12.4 收益预期（如实，不夸大）
+
+- 测量显示无状态段仅占 loss 环 1–3.5%；流水理论收益上限 ≈ clean 段耗时（µs 量级/批，测试负载）。P0 锚 `cpu_taa_loss` 92.66ms（1.8%Σ）按同比例外推，键下降远低于 10% 且绝对值低于 10ms/批 ⇒ **证据化「低收益」结论**：本刀价值在正确性面（并行安全模式 + 单测门）与大 batch/大分辨率负载的前瞻（clean 段随 total_per 线性增长，640×640 输入 total_per≈5×test 负载，届时 clean ≈ 20–30µs/批仍属小头）。真机 GPU 性能臂（C9）未跑；如实记录 CPU-only 口径。
