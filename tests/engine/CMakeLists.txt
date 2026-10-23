@@ -3,6 +3,7 @@
 #   r1：坐标层 test_coordinate（header-only + glm）
 #   r2：上下文宿主层 test_context_host（宿主功能）+ test_context_spike（实测探针）
 #   r4：runtime 接线 test_engine_runtime（注册表条目 + 引擎主循环）
+#   r5：ECS 全阶段 test_ecs（实体/存储/视图/系统调度/注册表条目，8 金标，纯 CPU 无门禁）
 # 可执行程序统一输出至 build/tests/<构建类型>/engine
 # ==============================================================================
 
@@ -203,3 +204,36 @@ else()
         "（桥接条目符号无法补链，目标创建条件 = 补链条件）。")
 endif()
 unset(_ENGINE_RT_CAN_BUILD)
+
+# ------------------------------------------------------------------------------
+# r5 ECS 全阶段测试（test_ecs）：实体生命周期 / 组件 add-get-remove 迁移 /
+# archetype 签名分组 / 组合查询视图 / 规模冒烟 / 系统调度 / loop 打通 /
+# 注册表条目，共 8 金标。纯 CPU（实体/桶/行迁移/系统表），无 SDL/GUI/GPU
+# 门禁——与 r1–r2 同款无条件配置（区别于 r4 的 _ENGINE_RT_CAN_BUILD 补链门禁）。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_ecs
+    SOURCES test_ecs.cpp
+    DEPENDS engine runtime debug_test message
+)
+add_test(NAME test_ecs COMMAND test_ecs)
+# r5.4 链接面注：test_ecs ⑧ 触达 engine_registry.o（engine.ecs_world 登记），
+# 而桥接源编入时（MYLIB_ENGINE_HAS_UI_BRIDGE）该对象引用 uiCanvasBridge 符号
+# ⇒ 按 test_engine_runtime 先例条件携带 ui/SDL/GL 链接面。测试代码本身仍为
+# 纯 CPU、无运行期 GUI/GPU 门禁（区别于 r4 的「条件不足不建目标」）。
+if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
+   TARGET mylib_ui_core AND OpenGL_FOUND AND GLEW_FOUND)
+    target_link_libraries(test_ecs PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
+        mylib_ui_core
+        SDL2::SDL2
+        OpenGL::GL
+        GLEW::GLEW
+        $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,$<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image-static>,SDL2_image::SDL2_image-static,>>
+        $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,$<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf-static>,SDL2_ttf::SDL2_ttf-static,>>
+    )
+    if(WIN32)
+        target_link_libraries(test_ecs PRIVATE d3d12 dxgi dxguid)
+    endif()
+endif()

@@ -7,7 +7,9 @@
 //   · 渲染管线条目 = uiCanvasBridge 本体（可默认构造；创建即「未 create」
 //     初始态）。SDL2 缺失构建不编入桥接源 ⇒ 条目不登记（编译期门禁，
 //     避免引用未入库符号）；
-//   · ECS = register_engine_ecs_types() 占位（结构预留，不实现空壳类型）；
+//   · ECS 条目 = engine::ecs::world 本体（默认构造、非拷贝非移动）：登记为
+//     engine.ecs_world，create_typed 每次得到**独立世界实例**（实例隔离，
+//     与宿主条目「多实例操作同一静态门面」不同）；
 //   · 坐标层不登记：纯头无状态约定，无可构造实例语义（如实留白）。
 //
 // 幂等：register_* 统一走 register_once 辅助——重名 already_exists 归一为
@@ -17,6 +19,7 @@
 #include "engine/core/engine_registry.h"
 
 #include "engine/core/context_host.h"
+#include "engine/ecs/world.h"
 #include "runtime/registry/type_registry.hpp"
 
 #ifdef MYLIB_ENGINE_HAS_UI_BRIDGE
@@ -125,11 +128,10 @@ mylib::result<void> register_engine_render_types() {
 }
 
 mylib::result<void> register_engine_ecs_types() {
-    // 【ECS 预留扩展点】后续 ECS（世界/实体/系统）落地时在此按
-    // engine.ecs_* 命名登记条目（同一 register_once 幂等口径）。
-    // r4 不提供空壳 ECS 类型：当前为恒成功占位，register_engine_types()
-    // 的分组结构即最终形态，ECS 接入无需改动既有条目与调用方。
-    return mylib::result<void>::success();
+    // world 默认构造（非拷贝非移动）⇒ register_type<world> 的 make_shared<world>()
+    // 可直接登记；create_typed<world> 每次创建独立世界（条目实例即独立世界）。
+    // 幂等口径同 register_once：重名 already_exists 归一为成功、不覆盖。
+    return register_once<engine::ecs::world>(kEcsWorldEntry);
 }
 
 mylib::result<void> register_engine_types() {

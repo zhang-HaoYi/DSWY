@@ -11,6 +11,15 @@
 
 ## 当前要点
 
+### 游戏引擎基建 r5「ECS 组件全阶段 r5.1–r5.4」（2026-10-23，未提交）—— r1–r5 全阶段收口
+- **Archetype/Chunk 数据层**（新增 `include/engine/ecs/{entity,storage,view,system,world}.h` + `src/engine/ecs/{storage,view,system,world}.cpp`，编入 `mylib_engine`，纯 CPU 无新增 DEPENDS）：实体句柄 `entity{index, generation}`（index 0 保留 + 代数防悬挂）、组件类型 ID/操作表 + 512 行 SoA chunk + archetype 桶链 + 签名→桶映射、增删组件即迁移（尾行 swap-remove 回填，失败目标行回滚完备/源行 moved-from）、`view_of<Ts...>` 桶集驱动查询（空查询自然退化，`exclude`/`any` 仅占位且实例化编译失败）、`systemTable` 稳定序串行执行、`world` 唯一对外主入口 + `bind_loop` 打通 engineLoop；**不建 `ecs.h` 聚合头**。
+- **注册表条目 `engine.ecs_world`**（`register_engine_ecs_types()` 占位体替换为 `register_once<engine::ecs::world>`）：幂等不覆盖、`register_engine_types()` 三分组总入口结构未改；`create_typed<world>` 每次得到**独立世界**（实例型，区别于 `contextHostSubsystem` 多实例操作同一静态门面）。
+- **测试 `tests/engine/test_ecs.cpp` 8 金标 + 真空 0/8**：实体生命周期/代数防悬挂（invalid 1→9）· 组件迁移与回填（migration 4→12）· 桶分组（migration 1..7）· 多组件视图（`view<A,B>` 产出集逐名相等）· 10 万实体规模冒烟（archetype 4 / migration 150000）· 系统稳定序（`{a,c,d,b}`）· loop 帧打通（`run(3)` / 计数 3）· `engine.ecs_world` 幂等 + 实例隔离 + 未登记名 `not_found`。
+- **构建**：`src/engine/CMakeLists.txt` 源列表 +4（`ecs/*.cpp`）；`tests/engine/CMakeLists.txt` 无条件建 `test_ecs`，第 ⑧ 例触达 `engine_registry.o` 时按 `test_engine_runtime` 先例条件携带 ui/SDL/GL 链接面（partial-UI 构型链接限制已在 `engine/README.md` §5.3/§9 披露）。
+- **验证**：定向构建 0 错；ctest `tests/engine` **6/6 全过**——`test_coordinate(12) | test_context_spike(5) | test_context_host(9) | test_ui_canvas_bridge(3) | test_engine_runtime(9) | test_ecs(8)`；`test_ecs` 直跑 **8/8**、真空 **0/8**、编号 **#251**（ctest 总量 251）；最终质量门 **PASS-with-risks**（交付面无阻断；风险仅证据面：全量 251 未跑 + 历史检查点缺失）。
+- **开发手册**：新增 `docs/开发手册/engine/ecs/{entity,storage,view,system,world}.md` 五本七章式手册，更新 `engine/README.md` 与 `core/engine_registry.md`；文件↔手册严格同构（5 头 / 4 cpp / 5 手册）。
+- **挂账（如实）**：① runtime TypeRegistry 无类型指纹（沿用 `engine.` 前缀规避，runtime 改动另轮）；② world 实体/组件变更**外部串行**、`bind_loop` 每 world 至多一次且 world 须比 loop 长寿；③ `exclude`/`any` 仅前向声明占位，并行 system 调度/空桶回收/场景树迁移留后续轮次。
+
 ### CPU 混合精度扩展 + CPU 反向/流水优化：P0→P3-B 八刀闭环（2026-10-22，未提交）
 - **背景与范围**：GPU 侧 fp16/fp32 混合精度（P0–P6）闭环后，把混合精度延伸到 **CPU 残余热路径**并对 **CPU 反向段 / 批内批间流水** 做重叠优化（方案 `docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md`，接续 `2026-10-21-cpu-mixed-precision-handoff-r2.md`）。八刀 **P0 重测归因 → P1-A 旧通道收口（梯度不出 GPU）→ P1-B merge in-place → P2-A GEMM 行块并行 `gemm_mt` → P2-D CPU 反向 half 缓存（`cached_col_` 打包 half 真释放）→ P2-E GEMM half 操作数 `gemm_f16`/`gemm_mt_f16` → P3-A 批预取双缓冲 `BatchPrefetcher` → P3-B 批内 TAA 前半流水（选型 A 仅清洗段池化）**，全部四轮质量闭环；P1-C/P2-B/P2-C/P3-C 按 P0 归因除名。
 - **精度/流水开关**：一律复用既有 `TrainConfig::autocast`（C1b 零新增配置键）；env 故障回退键 `MYLIB_GEMM_MT` / `MYLIB_BATCH_PREFETCH` / `MYLIB_TAA_PIPELINE` 走「精确匹配 `{0,off,OFF}`」口径；`autocast=0` OFF 轨位级保旧（C1）。

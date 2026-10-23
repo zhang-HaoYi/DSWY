@@ -18,8 +18,10 @@
 //     默认构造，create_typed 创建即得「未 create」初始态（is_created()
 //     == false），语义为可创建的渲染承接通路句柄。SDL2 缺失的构建不编入
 //     桥接源 ⇒ 本条目不登记（MYLIB_ENGINE_HAS_UI_BRIDGE 门禁）。
-//   · （预留）engine.ecs_* —— 后续 ECS 子系统将作为注册表条目加入，
-//     登记入口 = register_engine_ecs_types()（当前占位，不提供空壳 ECS 类型）。
+//   · engine.ecs_world —— ECS 世界条目（r5 实况）：登记 `engine::ecs::world`
+//     实例型条目，create_typed 每次创建**独立世界**（有状态实例，互不干扰；
+//     与 contextHostSubsystem 操作同一静态门面不同）。登记入口 =
+//     register_engine_ecs_types()（幂等，register_once 口径）。
 //   · 坐标层（r1 coordinate.h）不登记：纯头无状态常量/函数约定，无可判定
 //     的实例语义，按「无意义就不注册」口径如实留白（引用一律 include 头文件）。
 //
@@ -55,6 +57,8 @@ namespace engine::core {
 inline constexpr const char* kContextHostEntry = "engine.context_host";
 /// 渲染管线（ui 画布承接桥）条目名（SDL2 缺失的构建不登记）
 inline constexpr const char* kUiCanvasBridgeEntry = "engine.ui_canvas_bridge";
+/// ECS 世界条目名（实例型：每个条目实例是独立世界，r5.4 起登记）
+inline constexpr const char* kEcsWorldEntry = "engine.ecs_world";
 
 // ==============================================================================
 // contextHostSubsystem —— 上下文宿主子系统的可构造注册表条目
@@ -123,15 +127,17 @@ mylib::result<void> register_engine_host_types();
 mylib::result<void> register_engine_render_types();
 
 /**
- * @brief 登记 ECS 子系统条目（预留扩展点）
+ * @brief 登记 ECS 子系统条目（engine.ecs_world）
  *
- * 游戏引擎基建 r4 仅预留：后续 ECS（世界/实体/系统）落地时在此登记
- * engine.ecs_* 条目。当前不实现空壳 ECS 类型——本函数为恒成功占位，
- * 保证 register_engine_types() 的分组结构从 r4 起即为最终形态。
+ * 实现为 `register_once<engine::ecs::world>(kEcsWorldEntry)`：幂等
+ * （already_exists 归一为成功、不覆盖既有条目），登记类型 =
+ * `engine::ecs::world`（默认构造、非拷贝非移动）。create_typed 每次创建
+ * **独立世界实例**——条目实例彼此隔离，与 contextHostSubsystem 操作同一
+ * 静态门面的语义不同。头文件不引入 world.h（常量只是字符串，保持轻头）。
  */
 mylib::result<void> register_engine_ecs_types();
 
-/// 一站式登记全部引擎子系统条目（宿主 + 渲染管线 + ECS 预留；幂等）
+/// 一站式登记全部引擎子系统条目（宿主 + 渲染管线 + ECS；幂等）
 mylib::result<void> register_engine_types();
 
 /// 查询引擎条目是否存在（薄封装 type_registry_index().has()，不重复造轮子）

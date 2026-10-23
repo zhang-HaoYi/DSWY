@@ -1,8 +1,8 @@
 # engine_registry 开发手册
 
 > 模块文件：`include/engine/core/engine_registry.h`（声明）+ `src/engine/engine_registry.cpp`（实现，编入静态库 target `mylib_engine`，r4 起新增）
-> 职责：引擎子系统类型注册表接线（游戏引擎基建 r4）——`engine::core::register_engine_types()` 是引擎条目进入 runtime 通用类型注册表 `runtime::registry::type_registry_index()`（全局共享表）的唯一权威入口，外部按名创建引擎子系统。
-> 交叉链接：[../README.md](../README.md)（engine 分支总览）、被包装门面 [context_host.md](context_host.md)（r2）、被登记类型 [ui_canvas_bridge.md](ui_canvas_bridge.md)（r3）、runtime 侧 `include/runtime/registry/type_registry.hpp`、验收测试 `tests/engine/test_engine_runtime.cpp`
+> 职责：引擎子系统类型注册表接线（游戏引擎基建 r4；r5.4 起含 ECS world 条目）——`engine::core::register_engine_types()` 是引擎条目进入 runtime 通用类型注册表 `runtime::registry::type_registry_index()`（全局共享表）的唯一权威入口，外部按名创建引擎子系统。
+> 交叉链接：[../README.md](../README.md)（engine 分支总览）、被包装门面 [context_host.md](context_host.md)（r2）、被登记类型 [ui_canvas_bridge.md](ui_canvas_bridge.md)（r3）与 [../ecs/world.md](../ecs/world.md)（r5 ECS 世界条目）、runtime 侧 `include/runtime/registry/type_registry.hpp`、验收测试 `tests/engine/test_engine_runtime.cpp` 与 `tests/engine/test_ecs.cpp`
 
 目录
 
@@ -21,6 +21,7 @@
 | `runtime/registry/type_registry.hpp` | 通用类型注册表（creator_fn 按名存储） | 本模块是它的**引擎侧唯一写入口**：引擎条目一律经 `register_engine_types()` 登记，不散装调 `register_type` |
 | `engine/core/context_host.h`（r2） | 上下文宿主静态门面 | 本体全静态、不可构造 ⇒ 登记其**可构造包装** `contextHostSubsystem`（12/12 方法全量委托，语义真实指向静态门面） |
 | `engine/core/ui_canvas_bridge.h`（r3） | 承接桥（可默认构造） | 直接以 `uiCanvasBridge` 本体作条目：`create_typed` 创建即得「未 create」初始态 |
+| `engine/ecs/world.h`（r5） | ECS 世界门面（默认构造、非拷贝非移动） | 直接以 `engine::ecs::world` 本体作条目：`engine.ecs_world`，**每次 create 得到独立世界**（实例隔离） |
 | `engine/core/coordinate.h`（r1） | 坐标层纯头约定 | **不登记**：无状态常量/函数无可判定实例语义，按「无意义就不注册」口径如实留白（引用一律 include 头文件） |
 | `engine/core/engine_loop.h`（r4） | 主循环脚手架 | 消费方视角：主循环装配时按名取引擎条目（本模块登记，engine_loop 不重复登记） |
 
@@ -34,7 +35,7 @@
    ```
 2. **`engine.` 点分前缀 = 全局表命名空间**。注册表进程内共享，前缀防跨模块撞名；前缀内小写下划线对齐子系统文件名（`context_host` / `ui_canvas_bridge`）。
 3. **幂等**。`register_*_types()` 可任意次调用：重名（含本函数上次登记的结果）按 `already_exists` 归一为成功返回，不覆盖既有条目。
-4. **如实留白**。`coordinate.h` 不注册、ECS 不造假条目（`register_engine_ecs_types()` 为恒成功占位的后续扩展点）、类型指纹缺失如实挂账——三条口径均在头注载明。
+4. **如实留白**。`coordinate.h` 不注册（无状态纯头，无可判定实例语义）；ECS 自 r5.4 起**已真登记**（`engine.ecs_world`，不再是占位）；类型指纹缺失如实挂账——三条口径均在头注载明。
 5. **API 口径对齐 engine 既有约定**：操作类返回 `mylib::result`，谓词/查询返回裸 `bool`；类名 camelCase，函数与变量 snake_case。
 
 ## 2. 引入方式与依赖
@@ -52,7 +53,7 @@ engine_registry.h
 └── namespace rhi { class context; } → 仅前置声明（指针参数，同 context_host.h）
 ```
 
-实现 TU（`src/engine/engine_registry.cpp`）才引入：`engine/core/context_host.h`（委托目标）、`runtime/registry/type_registry.hpp`（`type_registry_index`）、`engine/core/ui_canvas_bridge.h`（**仅 `MYLIB_ENGINE_HAS_UI_BRIDGE` 宏在场时**）。
+实现 TU（`src/engine/engine_registry.cpp`）才引入：`engine/core/context_host.h`（委托目标）、`runtime/registry/type_registry.hpp`（`type_registry_index`）、`engine/ecs/world.h`（r5.4 ECS 条目类型）、`engine/core/ui_canvas_bridge.h`（**仅 `MYLIB_ENGINE_HAS_UI_BRIDGE` 宏在场时**）。头文件本身**不引入** world.h 或任何 ECS 头（常量只是字符串，功能声明无需完整类型，保持轻头）。
 
 | 依赖 | 来源 | 用途 |
 |---|---|---|
@@ -80,7 +81,7 @@ target_link_libraries(demo PRIVATE mylib_engine)   # 连带 runtime / rhi / mess
 |---|---|---|---|
 | `engine.context_host` | `contextHostSubsystem` | 上下文宿主子系统的可构造视图（操作同一 r2 静态门面） | 无 |
 | `engine.ui_canvas_bridge` | `uiCanvasBridge` | 可创建的渲染承接通路句柄（创建即「未 create」初始态） | `MYLIB_ENGINE_HAS_UI_BRIDGE`（SDL2 在场） |
-| （预留）`engine.ecs_*` | 后续 ECS 子系统 | 登记入口 = `register_engine_ecs_types()` | 当前恒成功占位，**不提供空壳 ECS 类型** |
+| `engine.ecs_world` | `engine::ecs::world` | ECS 世界实例（默认构造；**每个条目实例是独立世界**，实例间状态隔离） | 无（纯 CPU） |
 | —（不登记） | `coordinate.h`（r1） | 纯头无状态约定，无可构造实例语义 | 如实留白 |
 
 ### 3.2 分组注册拓扑
@@ -90,10 +91,11 @@ register_engine_types()            ← 一站式幂等权威入口
 ├── register_engine_host_types()    → register_once<contextHostSubsystem>("engine.context_host")
 ├── register_engine_render_types()  → register_once<uiCanvasBridge>("engine.ui_canvas_bridge")
 │                                     （无 SDL2 构建 = 空成功，不引用未入库符号）
-└── register_engine_ecs_types()     → 恒成功占位（ECS 扩展点，结构从 r4 起即最终形态）
+└── register_engine_ecs_types()     → register_once<engine::ecs::world>("engine.ecs_world")
+                                      （r5.4 起真登记；每次 create 独立世界）
 ```
 
-任一组失败即停（分组内已幂等，重跑安全）；前缀命名与分组结构保证 ECS 接入无需改动既有条目与调用方。
+任一组失败即停（分组内已幂等，重跑安全）；前缀命名与三分组结构自 r4 起未变，ECS 接入只替换了末组的占位体，既有条目与调用方零改动。
 
 ### 3.3 静态门面 → 可构造视图
 
@@ -118,6 +120,7 @@ register_engine_types()            ← 一站式幂等权威入口
 |---|---|---|
 | `kContextHostEntry` | `"engine.context_host"` | 宿主子系统条目名（`inline constexpr const char*`） |
 | `kUiCanvasBridgeEntry` | `"engine.ui_canvas_bridge"` | 渲染管线（承接桥）条目名（无 SDL2 构建不登记） |
+| `kEcsWorldEntry` | `"engine.ecs_world"` | ECS 世界条目名（r5.4；实例型，每实例独立世界） |
 
 ### 4.2 注册入口（均可重复调用，幂等）
 
@@ -125,8 +128,8 @@ register_engine_types()            ← 一站式幂等权威入口
 |---|---|---|
 | `register_engine_host_types()` | `mylib::result<void>` | 登记宿主条目 |
 | `register_engine_render_types()` | `mylib::result<void>` | 登记渲染管线条目；**无 SDL2 构建为空成功** |
-| `register_engine_ecs_types()` | `mylib::result<void>` | **ECS 预留扩展点**：当前恒成功占位，后续 ECS（世界/实体/系统）在此按 `engine.ecs_*` 登记 |
-| `register_engine_types()` | `mylib::result<void>` | 一站式登记全部引擎子系统（宿主 + 渲染管线 + ECS 预留）；任一组失败即停，失败 message 带分组前缀（「宿主条目登记失败: …」/「渲染管线条目登记失败: …」） |
+| `register_engine_ecs_types()` | `mylib::result<void>` | 登记 ECS 世界条目：`register_once<engine::ecs::world>(kEcsWorldEntry)`——幂等、不覆盖；`create_typed<world>` 每次得到**独立世界实例** |
+| `register_engine_types()` | `mylib::result<void>` | 一站式登记全部引擎子系统（宿主 + 渲染管线 + ECS）；任一组失败即停，失败 message 带分组前缀（「宿主条目登记失败: …」/「渲染管线条目登记失败: …」） |
 | `has_engine_type(name)` | `bool` | 查询引擎条目是否存在（薄封装 `type_registry_index().has()`，不重复造轮子） |
 
 ### 4.3 contextHostSubsystem（宿主条目类型）
@@ -147,6 +150,20 @@ register_engine_types()            ← 一站式幂等权威入口
 | 共存观测 | `coexist_warning_count()` | `uint64_t`（只观测不阻断） |
 
 > 按名创建用 `create_typed<contextHostSubsystem>(kContextHostEntry)`；条目实例彼此独立但操作同一静态门面，析构无副作用。
+
+### 4.4 ECS world（世界条目类型）
+
+`engine.ecs_world` 登记类型为 `engine::ecs::world`（r5.4 起）：
+
+| 维度 | 语义 |
+|---|---|
+| 创建 | `create_typed<engine::ecs::world>(kEcsWorldEntry)` → `std::shared_ptr<world>`；默认构造，创建即空世界（`entity_count()==0`、`archetype_count()==0`） |
+| 实例隔离 | **每个条目实例是独立世界**：槽位表/桶表/系统表均属实例，两次创建互不干扰（w1 建实体不影响 w2） |
+| 与宿主条目对比 | `contextHostSubsystem` 多实例操作**同一静态门面**；`world` 多实例各持**独立状态** |
+| 类型约束 | 非拷贝非移动；`register_type<T>` 用 `std::make_shared<T>()` 默认构造，可直接登记 |
+| 完整 API | 见 [../ecs/world.md](../ecs/world.md)（本文不复制 ECS 世界内部 API） |
+
+> 不要把 `engine.ecs_world` 当全局单例：需要共享一个世界时，保存同一个 `shared_ptr<world>`，不要重复 `create_typed` 后误以为操作同一世界。
 
 ## 5. 行为详解
 
@@ -184,6 +201,15 @@ find_package(SDL2 QUIET) 命中 SDL2::SDL2
 | 无 SDL2 构建调 `register_engine_render_types()` | 空成功（条目不存在，`has_engine_type(kUiCanvasBridgeEntry)` 为 false） |
 | 他人强占 `engine.*` 同名异类型条目 | 本层**不察觉**、按已登记处理（类型指纹缺失挂账，见 §3.4） |
 | `coordinate.h` 想按名创建 | 无此条目（不登记是设计口径，不是遗漏） |
+| `engine.ecs_world` 两次创建 | 得到两个**独立世界**（状态隔离）；不是同一世界的两个句柄 |
+| 未注册 `engine.ecs_missing` | `create` / `create_typed` 均失败 `not_found`（r5.4 测试 ⑧ 钉死） |
+
+### 5.5 ECS 条目实例隔离
+
+- `create_typed<world>(kEcsWorldEntry)` 的 creator 是 `[] { return std::make_shared<world>(); }`，每次调用新建实例。
+- 实例隔离的直接证据（`test_ecs` ⑧）：w1 `create_entity()` 后 `w1->entity_count()==1`、`w2->entity_count()==0`；两指针不同。
+- 登记本身不持有 world 实例：注册表只存 creator，实例生命周期由调用方的 `shared_ptr` 管理。
+- 与 `contextHostSubsystem` 的差异已在 §3.1 / §4.4 写明：宿主条目是「多视图同一全局门面」，ECS 条目是「一实例一世界」。
 
 ## 6. 测试清单
 
@@ -196,9 +222,15 @@ find_package(SDL2 QUIET) 命中 SDL2::SDL2
 | `engine_registry.host_entry_activate_and_query` | 宿主条目语义可判定：activate → is_active/计数 → 幂等再激活 → deactivate 回落（环境变量强制回滚时记「真空跑」）；**【P2-4】观测/判别面委托断言**——空指针口径与静态门面逐字一致（`is_hosted/physical_id_of/ref_count_of/is_thread_owner` 空指针、`gl_thread_violation_count/coexist_warning_count` 与门面相等、`release_gl_claim(nullptr)` 返回 `null_pointer` 暴露错接） |
 | `engine_registry.render_entry_initial_state` | 渲染管线条目 `create_typed<uiCanvasBridge>` → `is_created()==false` + stats 归零 + `shutdown()` 幂等空操作（**无 SDL2 构建编译期跳过 ⇒ 真空跑**） |
 
+ECS 条目另由 `tests/engine/test_ecs.cpp`（目标 `test_ecs`）第 ⑧ 例覆盖：
+
+| 用例 | 覆盖点 |
+|---|---|
+| `ecs.registry_world_entry`（r5.4） | `register_engine_ecs_types()` 两次均 ok；`names()` 首次恰新增 `engine.ecs_world`（contains + 大小差 1）、第二次无新增；`has_engine_type(kEcsWorldEntry)` 为真；`create_typed<world>` 创建即空世界（entity/archetype 均 0）；两次 create 为不同实例且状态隔离（w1 建实体后 w1=1、w2=0）；未登记名 `create`/`create_typed` → `not_found` |
+
 口径（与 r2/r3 engine 测试一致）：环境不可用（宿主被 `MYLIB_RHI_CONTEXT_HOST` 强制回滚 / 无 SDL2）⇒ 用例提前清理返回记「真空跑」，`main` 末尾打印自描述汇总行（N>0 ⇒ 对应 PASSED 不计覆盖）；纯 CPU 路径（注册表）不需要 GUI/GPU，真跑不真空。
 
-验收结果：ctest `tests/engine` **5/5 全过**（coordinate 12 + spike 5 + host 9 + bridge 3 + **engine_runtime 9**），含 r1–r3 回归；质量门 PASS-with-fixes（1×P1 宿主认领 + 5×P2）→ 修复轮 6 项全闭环。
+验收结果（2026-10-22 实测）：`tests/engine` **6/6** 全过——r1–r4 回归 5/5（coordinate 12 + spike 5 + host 9 + bridge 3 + engine_runtime 9）+ **test_ecs 8/8**（真空 0/8，ctest 编号 #251，ctest 总量 251）；注册表新增条目未破坏 r4 幂等/names 断言。r4 质量门 PASS-with-fixes（1×P1 宿主认领 + 5×P2）→ 修复轮 6 项全闭环。
 
 ## 7. 常见问题
 
@@ -212,4 +244,4 @@ find_package(SDL2 QUIET) 命中 SDL2::SDL2
 
 **同名不同类型会怎样？** runtime `TypeRegistry` 只存 `creator_fn`、无类型指纹，本层识别不了「同名不同类型」；风险由 `engine.` 前缀做命名空间规避（若他人强占 `engine.*` 同名异类型条目，本层按已登记处理）。此为**如实挂账**——类型核验需改 runtime，另轮处理。
 
-**ECS 什么时候接？** 后续 ECS（世界/实体/系统）落地时在 `register_engine_ecs_types()` 内按 `engine.ecs_*` 登记（同一 `register_once` 幂等口径）；r4 不提供空壳 ECS 类型，`register_engine_types()` 的三分组结构即最终形态，接入无需改既有条目与调用方。
+**ECS 什么时候接？** r5.4 已接：`register_engine_ecs_types()` 实登记 `engine::ecs::world`（常量 `kEcsWorldEntry = "engine.ecs_world"`），幂等口径不变；`create_typed<world>` 每次创建**独立世界**。完整 API 见 [../ecs/world.md](../ecs/world.md)。`register_engine_types()` 三分组结构自 r4 起未变，接入只替换了末组占位体。

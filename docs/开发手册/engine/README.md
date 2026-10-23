@@ -1,7 +1,7 @@
 # engine 分支开发手册
 
-> 适用范围：My_lib/include/engine/ + src/engine/（r1 坐标层 header-only；r2 上下文宿主层起建静态库 target `mylib_engine`；r3 ui 画布承接桥同编入 `mylib_engine`，需 SDL2 门禁；r4 注册表接线与主循环同编入 `mylib_engine`，起 DEPENDS +runtime）
-> 模块总数：5 个头文件（coordinate.h / context_host.h / ui_canvas_bridge.h / engine_registry.h / engine_loop.h）、5 本模块手册，承担世界坐标、旋转与裁剪空间深度口径的统一约定，RHI 上下文物理共享的宿主与透明接入，引擎绘制经 ui 自绘画布的承接通路，以及引擎子系统进 runtime 类型注册表的接线与主循环脚手架（r4）。
+> 适用范围：My_lib/include/engine/ + src/engine/（r1 坐标层 header-only；r2 上下文宿主层起建静态库 target `mylib_engine`；r3 ui 画布承接桥同编入 `mylib_engine`，需 SDL2 门禁；r4 注册表接线与主循环同编入 `mylib_engine`，起 DEPENDS +runtime；r5 ECS 组件全阶段——实体/存储/视图/系统调度 + `engine.ecs_world` 注册表条目，纯 CPU 无门禁）
+> 模块总数：10 个头文件（core/ 5：coordinate.h / context_host.h / ui_canvas_bridge.h / engine_registry.h / engine_loop.h；ecs/ 5：entity.h / storage.h / view.h / system.h / world.h）、10 本模块手册，承担世界坐标、旋转与裁剪空间深度口径的统一约定，RHI 上下文物理共享的宿主与透明接入，引擎绘制经 ui 自绘画布的承接通路，引擎子系统进 runtime 类型注册表的接线与主循环脚手架（r4），以及 Archetype/Chunk 架构的 ECS 数据/查询/系统层（r5）。
 > 手册拆分方案：手册树与 include/engine/ 目录同构，一个头文件对应一本同名 .md，导航见 §2.3。
 
 ## 目录
@@ -14,11 +14,11 @@
 - [6 模块分工速查](#6-模块分工速查)
 - [7 依赖与平台](#7-依赖与平台)
 - [8 手册使用建议](#8-手册使用建议)
-- [9 验收口径（r1–r4 全阶段收口）](#9-验收口径r1-r4-全阶段收口)
+- [9 验收口径（r1–r5 全阶段收口）](#9-验收口径r1-r5-全阶段收口)
 
 ## 1 这个分支是什么
 
-engine 分支是游戏引擎基建的坐标与变换口径层，把散落在各模块的坐标约定收敛到一处；r2 起追加上下文宿主层（物理共享与透明接入），r3 起追加 ui 画布承接通路（引擎绘制经自绘画布直出），r4 起追加 runtime 接线（子系统注册表 + 主循环脚手架）：
+engine 分支是游戏引擎基建的坐标与变换口径层，把散落在各模块的坐标约定收敛到一处；r2 起追加上下文宿主层（物理共享与透明接入），r3 起追加 ui 画布承接通路（引擎绘制经自绘画布直出），r4 起追加 runtime 接线（子系统注册表 + 主循环脚手架），r5 起追加 ECS 组件层（Archetype/Chunk 数据、查询、系统调度与 `engine.ecs_world` 条目）：
 
 1. 世界坐标轴向：右手系，`+X` 向右、`+Y` 向上、`+Z` 朝屏幕外，单位米。
 2. 旋转口径：正方向按右手定则，欧拉角顺序固定 YXZ，换算只走 `euler_yxz_to_matrix`。
@@ -26,8 +26,9 @@ engine 分支是游戏引擎基建的坐标与变换口径层，把散落在各�
 4. 逆变换与拾取：窗口深度到 NDC 的换算、NDC 到世界坐标、屏幕像素到世界射线。
 5. 上下文物理共享（r2）：多逻辑上下文归并到一份物理 GPU 资源（GL share group / DX12 单 device 按 LUID 归并），入口唯一为 `engine::core::contextHost`，经 `rhi/context.h` 提供器槽**透明接入**（外部创建路径一行不改）。
 6. ui 画布承接（r3）：引擎绘制经 ui 自绘画布（canvas 控件，模式 A `set_paint`）承接、由 ui 提交直出——入口 `engine::core::uiCanvasBridge`（PIMPL 轻头），验收交付物 = 变色渐变三角形（91 帧 × 60ms 驻留呈现）。
-7. 引擎子系统注册表接线（r4）：`engine::core::register_engine_types()` 为引擎条目进入 runtime 全局类型注册表 `runtime::registry::type_registry_index()` 的**唯一权威入口**——条目 `engine.context_host`（`contextHostSubsystem` 全量委托包装）+ `engine.ui_canvas_bridge`（门禁宏）+ `engine.ecs_*` 预留占位；`engine.` 点分前缀防撞、`already_exists` 归一幂等、`coordinate.h` 无状态留白不注册。
+7. 引擎子系统注册表接线（r4）：`engine::core::register_engine_types()` 为引擎条目进入 runtime 全局类型注册表 `runtime::registry::type_registry_index()` 的**唯一权威入口**——条目 `engine.context_host`（`contextHostSubsystem` 全量委托包装）+ `engine.ui_canvas_bridge`（门禁宏）+ `engine.ecs_world`（r5.4 起实例型世界条目）；`engine.` 点分前缀防撞、`already_exists` 归一幂等、`coordinate.h` 无状态留白不注册。
 8. 引擎主循环脚手架（r4）：`engine::core::engineLoop`——每帧回调快照并行进 runtime 线程池、帧末逐 `task_token` 收齐（成功才推进帧号），资源加载与缓冲走「engine」内存令牌记账；start/stop 幂等（**外部串行口径**）+ 宿主认领归属（只回收自己激活的宿主）；**不关全局线程池、不擅调 `Runtime::init`**。
+9. ECS 组件层（r5）：`engine::ecs::world` 为唯一对外主入口——实体生命周期（index 0 保留 + 代数防悬挂）、组件 add/remove/get（Archetype/Chunk 迁移）、`view_of<Ts...>` 桶集驱动查询、系统注册/稳定序串行执行、`bind_loop` 打通 engineLoop；`engine.ecs_world` 注册表条目**每次 create 得到独立世界**。纯 CPU、无 SDL/rhi/UI 依赖，**不建 `ecs.h` 聚合头**。
 
 各模块共同遵守的硬约定：
 
@@ -41,8 +42,9 @@ engine 分支是游戏引擎基建的坐标与变换口径层，把散落在各�
 | 路径自仓库根 | 手册内路径写作 include/engine/... 形式 |
 | 透明接入 + 可回滚 | 上下文归并只经宿主提供器（rhi 工厂 4 行空判钩子），槽未激活 = 旧路径逐位一致；回滚开关 `MYLIB_RHI_CONTEXT_HOST=0` |
 | PIMPL 轻头 + 单 canvas 承接（r3） | `ui_canvas_bridge.h` 不含 SDL/GL/UI 类型（重头仅实现 TU 引入，使用方 TU 普通 `int main`）；承接场景只挂一个 canvas（ui 批恒空才不覆盖引擎绘制）；DX12 定性以 `core/ui_canvas_bridge.md` §6.2 的用户复核更正为准 |
-| 注册唯一入口 + `engine.` 前缀（r4） | 引擎条目一律经 `register_engine_types()` 登记（不散装调 `register_type`）；`engine.` 点分前缀 = 全局表命名空间防撞；`already_exists` 归一为幂等成功不覆盖；类型指纹缺失如实挂账（runtime 改动另轮）；`coordinate.h`/空壳 ECS 一律不造假条目 |
+| 注册唯一入口 + `engine.` 前缀（r4） | 引擎条目一律经 `register_engine_types()` 登记（不散装调 `register_type`）；`engine.` 点分前缀 = 全局表命名空间防撞；`already_exists` 归一为幂等成功不覆盖；类型指纹缺失如实挂账（runtime 改动另轮）；`coordinate.h` 无状态留白不注册 |
 | 主循环外部串行 + 三不原则（r4） | `engineLoop::start/stop` 自身无并发保护、串行责任在调用方（同 `contextHost::activate` 口径）；不 shut_down 全局单例线程池、不擅自调 `Runtime::init`（非幂等）、不代收割调用方持有的加载令牌；宿主认领归属 = 只回收本循环激活的宿主 |
+| ECS 外部串行 + 代数防悬挂 + SoA 迁移（r5） | world 的实体/组件变更**外部串行**（engineLoop 每回调独立并行 task，多回调触同一 world 须调用方串行）；句柄 `{index, generation}` 代数防悬挂、index 0 保留；组件存储为 512 行 SoA chunk、增删组件即 archetype 迁移（尾行 swap-remove，失败目标行回滚/源行 moved-from）；`exclude`/`any` 仅占位不可用；细节见 [ecs/world.md](ecs/world.md) |
 
 ## 2 文件清单与归属
 
@@ -55,10 +57,20 @@ core/（include/engine/core/）：
 | core/coordinate.h | [core/coordinate.md](core/coordinate.md) | 世界坐标、旋转、裁剪空间深度口径的唯一权威，含投影/视图矩阵与屏幕拾取换算 |
 | core/context_host.h | [core/context_host.md](core/context_host.md) | RHI 上下文宿主 `engine::core::contextHost`：物理上下文池、逻辑引用计数、透明接入开关、GL 线程纪律 |
 | core/ui_canvas_bridge.h | [core/ui_canvas_bridge.md](core/ui_canvas_bridge.md) | ui 画布承接桥 `engine::core::uiCanvasBridge`（r3，PIMPL 轻头）：canvas 模式 A 承接引擎绘制、变色渐变三角形验收、GL 截屏与观测面 `canvasBridgeStats` |
-| core/engine_registry.h | [core/engine_registry.md](core/engine_registry.md) | 引擎子系统注册表接线（r4）：`register_engine_types()` 幂等权威入口、`contextHostSubsystem` 委托包装、条目名常量、ECS 预留占位 |
+| core/engine_registry.h | [core/engine_registry.md](core/engine_registry.md) | 引擎子系统注册表接线（r4；r5.4 起含 ECS world 条目）：`register_engine_types()` 幂等权威入口、`contextHostSubsystem` 委托包装、条目名常量、`engine.ecs_world` 实例型条目 |
 | core/engine_loop.h | [core/engine_loop.md](core/engine_loop.md) | 引擎主循环脚手架（r4）：`engineLoop` 帧循环与线程池并行、`load_async`/`load_asset_async` 资源加载、引擎内存令牌记账、宿主认领归属 |
 
-分支内没有散落的根层头文件，也没有聚合入口头文件。
+ecs/（include/engine/ecs/）：
+
+| 相对路径 | 归属模块 | 作用 |
+|---|---|---|
+| ecs/entity.h | [ecs/entity.md](ecs/entity.md) | 实体句柄 `entity{index, generation}` + `k_null_entity`：index 0 保留、代数防悬挂、全序比较 |
+| ecs/storage.h | [ecs/storage.md](ecs/storage.md) | 组件存储核心：类型 ID/操作表、组件签名、512 行 SoA chunk、archetype 桶链、签名→桶映射与迁移 |
+| ecs/view.h | [ecs/view.md](ecs/view.md) | 组合查询 `view<Ts...>`：签名包含匹配、桶集驱动、行产出 `tuple<entity, Ts*...>`；`exclude`/`any` 占位 |
+| ecs/system.h | [ecs/system.md](ecs/system.md) | 系统元数据 `systemInfo` + `systemTable`：注册去重、稳定序插入、按序串行执行 |
+| ecs/world.h | [ecs/world.md](ecs/world.md) | ECS 对外主入口 `engine::ecs::world`：实体/组件/查询/系统/观测面 + `bind_loop` 帧打通 |
+
+分支内没有散落的根层头文件，也没有聚合入口头文件（**不建 `ecs.h`**）。
 
 ### 2.2 实现与构建
 
@@ -68,13 +80,18 @@ core/（include/engine/core/）：
 | src/engine/ui_canvas_bridge.cpp | r3 实现 | 承接桥 PIMPL 实现（窗口/适配器/rhi 管线资源/模式 A 回调/GL 截屏与 BMP 落盘/驻留帧循环），SDL/GL/UI 重头仅本 TU 引入；编译进 `mylib_engine`（SDL2 门禁） |
 | src/engine/engine_registry.cpp | r4 实现 | 注册表接线实现（`contextHostSubsystem` 12 方法全量委托、`register_once` 幂等辅助、三分组登记、桥接条目按 `MYLIB_ENGINE_HAS_UI_BRIDGE` 门禁），编译进 `mylib_engine` |
 | src/engine/engine_loop.cpp | r4 实现 | 主循环实现（start/stop 生命周期与宿主认领、帧快照并行收割、load_asset 分配先行与异常归还、令牌实时解析），编译进 `mylib_engine` |
-| src/engine/CMakeLists.txt | 构建脚本 | `mylib_add_library(NAME engine ... DEPENDS rhi message runtime)`——**r4 起 +runtime**（线程池/内存令牌/注册表实现）；**r3 SDL2 门禁**（`find_package(SDL2 QUIET)`，`SDL2::SDL2` 在场才编入 `ui_canvas_bridge.cpp` 并 PUBLIC 定义 `MYLIB_ENGINE_HAS_UI_BRIDGE=1`，缺失告警降级；SDL2 仅 PRIVATE 头路径不进链接接口）；按符号面补链口径逐个补链已存在的 rhi 后端，`glfw3` 找到才定义 `USE_GLFW`（与 `mylib_rhi_opengl` 条件严格一致） |
-| tests/engine/CMakeLists.txt | 衍生构建脚本 | find_package(glm CONFIG)，建 test_coordinate 测试目标并 add_test；glm 缺失时告警跳过，不阻断全仓配置。r2 另建 test_context_spike（原始 API 探针）与 test_context_host（按符号面补链全部已构建后端）；r3 建 test_ui_canvas_bridge（SDL2+ui 目标+OpenGL/GLEW 门禁，WHOLE_ARCHIVE ui 后端 + SDL2_image/ttf 兼容式链接，`add_test` WORKING_DIRECTORY=build）；r4 建 test_engine_runtime（**创建条件与补链条件对齐**：SDL2 有而 ui 后端/OpenGL/GLEW 不齐则整体跳过目标含 add_test，理由见脚本内【P2-2 修复】注释；DEPS +runtime，桥接条目符号按 bridge 先例携带 ui/SDL/GL 链接面） |
+| src/engine/ecs/storage.cpp | r5 实现 | ECS 存储核心（组件类型登记簿/操作表、chunk SoA 行列操作与回填、archetype 桶链、签名→桶映射、add/remove 迁移与失败回滚），纯 CPU，编译进 `mylib_engine` |
+| src/engine/ecs/view.cpp | r5 实现 | 查询筛选核心（签名包含匹配、匹配桶按签名升序排序、匹配行计数），纯 CPU |
+| src/engine/ecs/system.cpp | r5 实现 | 系统表实现（稳定序插入、按序串行执行、按名查找），纯 CPU |
+| src/engine/ecs/world.cpp | r5 实现 | world 门面非模板内核（槽位表/自由链、实体生命周期、组件 erased 内核与迁移记账、系统委托、`bind_loop`），纯 CPU |
+| src/engine/CMakeLists.txt | 构建脚本 | `mylib_add_library(NAME engine ... DEPENDS rhi message runtime)`——**r4 起 +runtime**（线程池/内存令牌/注册表实现）；r5 起源列表追加 `ecs/{storage,view,system,world}.cpp`（头源分离，纯 CPU 无门禁）；**r3 SDL2 门禁**（`find_package(SDL2 QUIET)`，`SDL2::SDL2` 在场才编入 `ui_canvas_bridge.cpp` 并 PUBLIC 定义 `MYLIB_ENGINE_HAS_UI_BRIDGE=1`，缺失告警降级；SDL2 仅 PRIVATE 头路径不进链接接口）；按符号面补链口径逐个补链已存在的 rhi 后端，`glfw3` 找到才定义 `USE_GLFW`（与 `mylib_rhi_opengl` 条件严格一致） |
+| tests/engine/CMakeLists.txt | 衍生构建脚本 | find_package(glm CONFIG)，建 test_coordinate 测试目标并 add_test；glm 缺失时告警跳过，不阻断全仓配置。r2 另建 test_context_spike（原始 API 探针）与 test_context_host（按符号面补链全部已构建后端）；r3 建 test_ui_canvas_bridge（SDL2+ui 目标+OpenGL/GLEW 门禁，WHOLE_ARCHIVE ui 后端 + SDL2_image/ttf 兼容式链接，`add_test` WORKING_DIRECTORY=build）；r4 建 test_engine_runtime（**创建条件与补链条件对齐**：SDL2 有而 ui 后端/OpenGL/GLEW 不齐则整体跳过目标含 add_test，理由见脚本内【P2-2 修复】注释；DEPS +runtime，桥接条目符号按 bridge 先例携带 ui/SDL/GL 链接面）；r5 建 **test_ecs（无条件创建、8 金标纯 CPU 无门禁）**——第 ⑧ 例触达 `engine_registry.o`，桥接源在场时该对象引用 uiCanvasBridge 符号，故按 test_engine_runtime 先例**条件携带 ui/SDL/GL 链接面**（partial-UI 构型会链接失败，主说明见 §5.3、§9 一句带过） |
 | tests/engine/test_coordinate.cpp | 衍生验收测试 | 5 组验收项：叉积口径、两后端投影与 glm 对照、投影往返、相机默认轴、rhi 场景层符合性 |
 | tests/engine/test_context_spike.cpp | r2 实测探针 | 5 用例：GL 独立不共享 / share group 共享 / 线程独占；DX12 双 device 同适配器 / 单 device 双交换链 |
 | tests/engine/test_context_host.cpp | r2 验收测试 | 9 用例：DX12/GL 归并、引用计数与乱序析构、并发提交压测、回滚两态与环境变量回滚、GL 线程独占、槽并发回归、DX12 双交换链工厂补齐 |
 | tests/engine/test_ui_canvas_bridge.cpp | r3 验收测试 | 3 用例：链路建立 + r2 宿主衔接如实断言（`is_hosted==false`、共存计数 0、关窗物理池归零）/ GL 91 帧像素断言（渐变 + 逐帧变色 + BMP 截图）/ DX12 链路冒烟（定性更正见 core/ui_canvas_bridge.md §6.2） |
 | tests/engine/test_engine_runtime.cpp | r4 验收测试 | 9 用例 + 真空 0/9：注册幂等不覆盖（计数 creator 钉死）/ 条目创建与 names / 宿主条目激活与观测面委托断言 / 渲染条目初始态 / 8 回调并行 ≥2 线程 / load_async 结果取回 / 内存令牌分配写读回与超预算拒绝 / 线程池两态生命周期 / 宿主认领正反路径（清单见 core/engine_registry.md §6 与 core/engine_loop.md §6） |
+| tests/engine/test_ecs.cpp | r5 验收测试 | 8 用例 + 真空 0/8：实体生命周期/代数防悬挂 / 组件迁移与回填 / 桶分组 / 多组件视图 / 10 万实体规模冒烟 / 系统稳定序执行 / loop 帧打通 / `engine.ecs_world` 注册表条目（幂等 + 实例隔离 + 未登记名 `not_found`），纯 CPU 无门禁 |
 
 r1 坐标层仍为 header-only（不建 target、编译不产生链接产物）；r2 起本分支产出静态库 `mylib_engine`。
 
@@ -88,6 +105,11 @@ r1 坐标层仍为 header-only（不建 target、编译不产生链接产物）�
 | [core/ui_canvas_bridge.md](core/ui_canvas_bridge.md) | uiCanvasBridge 承接原理（模式 A / PIMPL）、API、GL 渲染链路与 VAO/VBO 教训、DX12 定性更正、呈现参数、测试清单与截图产物 |
 | [core/engine_registry.md](core/engine_registry.md) | engine_registry 条目清单与分组拓扑、contextHostSubsystem 委托、幂等与类型安全口径、注册 API、桥接门禁、测试清单 |
 | [core/engine_loop.md](core/engine_loop.md) | engineLoop 生命周期（复用/回滚/认领）、帧执行时序、资源加载与令牌记账、config 默认值、行为边界、测试清单 |
+| [ecs/entity.md](ecs/entity.md) | entity.h 句柄模型：index 0 保留、代数防悬挂、全序比较、指针失效与 invalid_handle_count 口径 |
+| [ecs/storage.md](ecs/storage.md) | 组件 ID/操作表、签名与哈希、512 行 SoA chunk、archetype 桶链、迁移原子性与失败语义、空桶保留 |
+| [ecs/view.md](ecs/view.md) | `view_of<Ts...>` 签名包含匹配、桶集驱动、确定性遍历序、空查询退化、构造/遍历期禁结构变更、exclude/any 占位 |
+| [ecs/system.md](ecs/system.md) | systemInfo/systemTable、稳定序插入、串行执行、异常传播、运行期注册禁令、bind_loop 生命周期约束 |
+| [ecs/world.md](ecs/world.md) | world 门面全 API、实体/组件/查询/系统/观测面、外部串行与 loop 打通、注册表条目实例隔离、8 用例金标 |
 
 ## 3 文件引入方式
 
@@ -123,6 +145,13 @@ engine_loop.h
 ├── runtime/thread_pool.hpp → 线程池完整定义（load_async 模板内 submit 需要）
 └── <atomic> / <mutex> / <vector> / <functional> … → 运行态与回调表
     （context_host / runtime.hpp 仅实现 TU src/engine/engine_loop.cpp 引入）
+
+ecs/world.h
+├── ../../mylib/result.hpp → mylib::result
+├── entity.h / storage.h / system.h / view.h → 句柄 / 桶存储 / 系统表 / 视图
+├── <cstddef> / <cstdint> / <functional> / <string> / <utility> / <vector>
+└── namespace engine::core { class engineLoop; } → bind_loop 入参前置声明
+    （engine/core/engine_loop.h 仅实现 TU src/engine/ecs/world.cpp 引入）
 ```
 
 用户侧只需一行：
@@ -133,11 +162,12 @@ engine_loop.h
 #include <engine/core/ui_canvas_bridge.h> // r3 ui 画布承接（同 mylib_engine，SDL2 门禁）
 #include <engine/core/engine_registry.h>   // r4 注册表接线（同 mylib_engine，+runtime）
 #include <engine/core/engine_loop.h>       // r4 主循环脚手架（同 mylib_engine，+runtime）
+#include <engine/ecs/world.h>              // r5 ECS 主入口（同 mylib_engine，纯 CPU；连带 entity/storage/system/view）
 ```
 
 ## 4 公共约定
 
-以下约定定义位置为 include/engine/core/coordinate.h（4.1–4.4）、include/engine/core/context_host.h（4.5）、include/engine/core/ui_canvas_bridge.h（4.6）与 include/engine/core/engine_registry.h / engine_loop.h（4.7–4.8），细节与推导分别见 [core/coordinate.md](core/coordinate.md)、[core/context_host.md](core/context_host.md)、[core/ui_canvas_bridge.md](core/ui_canvas_bridge.md)、[core/engine_registry.md](core/engine_registry.md) 与 [core/engine_loop.md](core/engine_loop.md)。
+以下约定定义位置为 include/engine/core/coordinate.h（4.1–4.4）、include/engine/core/context_host.h（4.5）、include/engine/core/ui_canvas_bridge.h（4.6）、include/engine/core/engine_registry.h / engine_loop.h（4.7–4.8）与 include/engine/ecs/（4.9），细节与推导分别见 [core/coordinate.md](core/coordinate.md)、[core/context_host.md](core/context_host.md)、[core/ui_canvas_bridge.md](core/ui_canvas_bridge.md)、[core/engine_registry.md](core/engine_registry.md)、[core/engine_loop.md](core/engine_loop.md) 与 [ecs/world.md](ecs/world.md)。
 
 ### 4.1 坐标系与单位
 
@@ -202,12 +232,12 @@ engine_loop.h
 
 | 约定 | 说明 |
 |---|---|
-| 唯一权威入口 | 引擎条目一律经 `register_engine_types()` 登记（宿主 + 渲染管线 + ECS 预留三分组），不散装调 `register_type` |
+| 唯一权威入口 | 引擎条目一律经 `register_engine_types()` 登记（宿主 + 渲染管线 + ECS 三分组），不散装调 `register_type` |
 | `engine.` 点分前缀 | 全局表进程内共享 ⇒ 引擎条目名带 `engine.` 前缀防跨模块撞名（前缀内小写下划线对齐文件名） |
 | 幂等不覆盖 | `register_*_types()` 可任意次调用：`already_exists` 归一为幂等成功，**不覆盖既有条目**（含本次上次登记结果） |
 | 类型指纹如实挂账 | runtime `TypeRegistry` 只存 creator_fn、无类型指纹 ⇒ 同名异类型风险由 `engine.` 前缀规避，本层不察觉（零侵入 runtime，runtime 改动另轮） |
-| 如实留白 | `coordinate.h`（无状态纯头）不注册；`register_engine_ecs_types()` 恒成功占位、**不提供空壳 ECS 类型**；无 SDL2 构建不登记桥接条目（空成功） |
-| 条目语义可判定 | `engine.context_host` = `contextHostSubsystem`（12/12 方法全量委托静态门面、零自有状态、析构无副作用）；`engine.ui_canvas_bridge` = `uiCanvasBridge` 本体（创建即「未 create」初始态） |
+| 如实留白 | `coordinate.h`（无状态纯头）不注册；`engine.ecs_world` 自 r5.4 起**已实登记**（每次 create 独立世界）；无 SDL2 构建不登记桥接条目（空成功） |
+| 条目语义可判定 | `engine.context_host` = `contextHostSubsystem`（12/12 方法全量委托静态门面、零自有状态、析构无副作用）；`engine.ui_canvas_bridge` = `uiCanvasBridge` 本体（创建即「未 create」初始态）；`engine.ecs_world` = `engine::ecs::world` 实例（空世界，实例隔离） |
 
 ### 4.8 引擎主循环（r4）
 
@@ -219,6 +249,22 @@ engine_loop.h
 | 三不原则 | 不 shut_down 全局单例线程池（只清自家状态）、不擅自调 `Runtime::init`（非幂等）、不代收割调用方持有的加载令牌 |
 | 成功才推进帧号 | `update()` 帧末逐 task_token 收齐，单回调异常不中断收割、首个异常计本帧失败且 `frame_index` 不推进 |
 | 令牌记账闭环 | `load_asset_async` 分配在调用线程先行（预算不足即时失败）→ loader 工作线程填充 → 调用方 `engine_deallocate` 归还；异常当场归还 |
+
+### 4.9 ECS 组件层（r5）
+
+| 约定 | 说明 |
+|---|---|
+| 外部串行（硬约束） | world 的实体/组件变更同一时刻至多一个调用方；engineLoop 每回调是**独立并行 task**，多回调触同一 world 时由调用方串行。world/systemTable 均**不加锁** |
+| 代数防悬挂 | 句柄 `entity{index, generation}`；index 0 保留为 null、`create_entity` 不产出；销毁 → `generation++` + 槽位回收，旧句柄 `is_valid==false` |
+| 指针失效 | 组件 `T*` 在 add/remove 迁移、任意 destroy 的尾行回填、world 析构后失效，须重新 `get_component`；句柄本身迁移不变 |
+| SoA + 迁移 | 512 行 chunk SoA 列存储；增删组件 = archetype 迁移（尾行 swap-remove 回填）；失败时目标行回滚完备、源行已 move 列呈 moved-from |
+| 查询窗口 | `view` 构造与整轮遍历期间世界不得**结构变更**；空查询 `view_of<>()` 匹配全部桶、只产句柄 |
+| 系统执行 | 按 order 升序、同 order 注册序**串行**；系统异常不捕获（经 loop future 传播）；执行期间禁 `register_system`；每 world 至多 `bind_loop` 一次且 world 须比 loop 长寿 |
+| 注册表条目 | `engine.ecs_world` 每次 `create_typed<world>` 得到**独立世界**（非全局单例）；与 `contextHostSubsystem` 的「同一静态门面」语义不同 |
+| 预留口径 | `systemInfo` 的 read/write 是**注释占位**；`view.querySpec` 的 excluded/any_groups 是**结构位预留**；`exclude`/`any` 仅前向声明，实例化即编译失败（均不可用） |
+| 无聚合头 | 不建 `ecs.h`；`world.h` 即主入口 |
+
+细节见 [ecs/world.md](ecs/world.md)、[ecs/storage.md](ecs/storage.md)、[ecs/view.md](ecs/view.md)、[ecs/system.md](ecs/system.md)。
 
 ## 5 最小开始
 
@@ -257,6 +303,25 @@ engine::core::engineLoop loop;
 ```
 
 消费方若触达 `engine.ui_canvas_bridge` 条目（`uiCanvasBridge` 符号面），链接面须按 r3 配方携带 ui/SDL/GL（门禁宏随 `mylib_engine` PUBLIC 传播，宏在而链接面缺则链接失败），详见 [core/engine_registry.md §2](core/engine_registry.md)。
+
+r5 ECS 同样编入 `mylib_engine`（纯 CPU，无新增 DEPENDS）；`test_ecs` 因第 ⑧ 例触达 `engine_registry.o`，在桥接源编入时按 `test_engine_runtime` 先例条件携带 ui/SDL/GL 链接面（测试代码本身无运行期 GUI/GPU 门禁）。使用方只需：
+
+```cpp
+#include <engine/ecs/world.h>
+
+struct position { float x = 0.0f, y = 0.0f, z = 0.0f; };  // 组件：可拷贝/可移动、POD-ish
+struct velocity { float x = 0.0f, y = 0.0f, z = 0.0f; };
+
+engine::ecs::world w;                       // 或经注册表 create_typed<world>("engine.ecs_world")
+auto e = w.create_entity();                 // result<entity>
+w.add_component<position>(e.value(), position{0.0f, 0.0f, 0.0f});
+auto* p = w.get_component<position>(e.value());
+for (auto [ev, pv, vv] : w.view_of<position, velocity>()) { (void)ev; /* … */ }
+w.register_system("move", [](engine::ecs::world& ww, uint64_t) { /* … */ }, 0);
+(void)w.update(0);                           // 或 bind_loop(engineLoop&)
+```
+
+完整约束（外部串行、指针失效、loop 生命周期）见 [ecs/world.md](ecs/world.md)。
 
 ### 5.2 最小示例
 
@@ -318,7 +383,11 @@ clip.w > 0      = true
 
 > ⚠️ `load_asset_async` 的缓冲必须由调用方 `engine_deallocate(ptr, size)` 归还且 size 与分配一致（MemoryToken 按 size 归还预算）；loader 抛异常时实现已当场归还，调用方不要再归还一次。
 
-> ⚠️ 注册表条目只认 `engine.` 前缀内名字：`coordinate.h` 无条目（不注册是设计口径非遗漏）、ECS 走 `register_engine_ecs_types()` 预留占位；`already_exists` 归一为幂等成功意味着「同名条目已存在」无法从返回值区分是自己上次登记还是他人注册（类型指纹缺失挂账，见 [core/engine_registry.md §3.4](core/engine_registry.md)）。
+> ⚠️ 注册表条目只认 `engine.` 前缀内名字：`coordinate.h` 无条目（不注册是设计口径非遗漏）、ECS 条目为 `engine.ecs_world`（r5.4 已实登记，每次 create 独立世界）；`already_exists` 归一为幂等成功意味着「同名条目已存在」无法从返回值区分是自己上次登记还是他人注册（类型指纹缺失挂账，见 [core/engine_registry.md §3.4](core/engine_registry.md)）。
+
+> ⚠️ ECS（r5）：world 的实体/组件变更必须外部串行（engineLoop 每个回调是独立并行 task，多回调触同一 world 须调用方串行）；`view` 构造与整轮遍历期间不得做结构变更（add/remove/destroy）；组件指针在迁移/回填后失效，须重新 `get_component`；`bind_loop` 捕获 world 的 `this`（world 须比 loop 长寿）且每 world 至多绑定一次。`exclude`/`any` 只是前向声明占位，实例化即编译失败，不是可用接口。
+
+> ⚠️ 构型限制（r5.4，`test_ecs` 链接面）：`test_ecs` 目标**无条件创建**（8 金标纯 CPU，无运行期 GUI/GPU 门禁）；但第 ⑧ 例引用 `engine_registry.o`，桥接源编入时（`MYLIB_ENGINE_HAS_UI_BRIDGE`）该对象引用 `uiCanvasBridge` 符号 ⇒ 测试目标按 `test_engine_runtime` 先例条件携带 ui/SDL/GL 链接面。因此 **SDL2 在场而 ui 后端/OpenGL/GLEW 不齐（partial-UI）时 test_ecs 会链接失败**——目标仍无条件创建，区别于 r4 `test_engine_runtime` 的「条件不足不建目标」skip 策略；完整构型（SDL2 + ui 后端 + OpenGL/GLEW 齐备）或完全无 SDL2 的构型不受影响。
 
 ## 6 模块分工速查
 
@@ -347,6 +416,13 @@ clip.w > 0      = true
 | 每帧回调与帧推进 | core/engine_loop.h | `register_update` / `clear_updates` / `update_count` / `update` / `run` / `frame_index` | [core/engine_loop.md §4.3](core/engine_loop.md) |
 | 异步资源加载 | core/engine_loop.h | `load_async` / `load_asset_async` | [core/engine_loop.md §4.4](core/engine_loop.md) |
 | 引擎内存令牌记账 | core/engine_loop.h | `engine_allocate` / `engine_deallocate` / `token` / `kEngineTokenName` | [core/engine_loop.md §4.5](core/engine_loop.md) |
+| 实体生命周期 | ecs/world.h | `create_entity` / `destroy_entity` / `is_valid` | [ecs/world.md §4.1](ecs/world.md) |
+| 组件增删查 | ecs/world.h | `add_component` / `remove_component` / `get_component` / `has_component` | [ecs/world.md §4.2](ecs/world.md) |
+| 组合查询 | ecs/world.h | `view_of<Ts...>` | [ecs/view.md §4](ecs/view.md) |
+| 系统注册与执行 | ecs/world.h | `register_system` / `run_systems` / `update` / `has_system` | [ecs/system.md §4](ecs/system.md) |
+| ECS 帧打通 | ecs/world.h | `bind_loop` | [ecs/world.md §5.3](ecs/world.md) |
+| ECS 观测面 | ecs/world.h | `entity_count` / `archetype_count` / `migration_count` / `invalid_handle_count` | [ecs/world.md §4.5](ecs/world.md) |
+| ECS 注册表条目 | core/engine_registry.h | `kEcsWorldEntry` / `register_engine_ecs_types` | [core/engine_registry.md §4.4](core/engine_registry.md) |
 
 ## 7 依赖与平台
 
@@ -368,13 +444,16 @@ clip.w > 0      = true
 ├── include/engine/core/engine_registry.h   （r4，同编 mylib_engine，DEPENDS +runtime）
 │   ├── mylib/result.hpp + <cstddef>/<cstdint>/<string> + rhi::context 前置声明
 │   └── 实现 TU 才引入：runtime/registry/type_registry.hpp + context_host.h + ui_canvas_bridge.h（MYLIB_ENGINE_HAS_UI_BRIDGE 门禁）
-└── include/engine/core/engine_loop.h       （r4，同编 mylib_engine，DEPENDS +runtime）
-    ├── mylib/result.hpp
-    ├── runtime/memory/memory_token.hpp + runtime/task_token.hpp + runtime/thread_pool.hpp（模板内 submit 需完整定义）
-    └── 实现 TU 才引入：runtime/runtime.hpp（Runtime::token / create_token）+ context_host.h（宿主认领）
+├── include/engine/core/engine_loop.h       （r4，同编 mylib_engine，DEPENDS +runtime）
+│   ├── mylib/result.hpp
+│   ├── runtime/memory/memory_token.hpp + runtime/task_token.hpp + runtime/thread_pool.hpp（模板内 submit 需完整定义）
+│   └── 实现 TU 才引入：runtime/runtime.hpp（Runtime::token / create_token）+ context_host.h（宿主认领）
+└── include/engine/ecs/world.h              （r5，同编 mylib_engine，纯 CPU 无 SDL/rhi/UI 依赖）
+    ├── mylib/result.hpp + entity.h / storage.h / system.h / view.h + 标准库
+    └── 实现 TU 才引入：engine/core/engine_loop.h（bind_loop 的 register_update）
 ```
 
-坐标层没有平台专属头文件，没有 `#ifdef` 平台分支，后端差异全部走 `clip_space` 参数；r2 宿主实现（src/engine/context_host.cpp）与 r3 桥实现（src/engine/ui_canvas_bridge.cpp）按构建条件分支（`MYLIB_RHI_HAS_OPENGL`/`MYLIB_RHI_HAS_DX12`/`USE_GLFW`，条件与 rhi 后端目标存在性严格一致），r3 另有 **SDL2 编译期门禁**（`find_package(SDL2 QUIET)` 未命中则该 .cpp 不编入）。r4 两个实现（src/engine/engine_registry.cpp、src/engine/engine_loop.cpp）无平台分支——纯 CPU 路径（注册表/线程池/内存令牌）不依赖 GUI/GPU；仅注册表经 `MYLIB_ENGINE_HAS_UI_BRIDGE` 宏门禁决定桥接条目是否登记（宏与桥接源编入条件逐字一致）。
+坐标层没有平台专属头文件，没有 `#ifdef` 平台分支，后端差异全部走 `clip_space` 参数；r2 宿主实现（src/engine/context_host.cpp）与 r3 桥实现（src/engine/ui_canvas_bridge.cpp）按构建条件分支（`MYLIB_RHI_HAS_OPENGL`/`MYLIB_RHI_HAS_DX12`/`USE_GLFW`，条件与 rhi 后端目标存在性严格一致），r3 另有 **SDL2 编译期门禁**（`find_package(SDL2 QUIET)` 未命中则该 .cpp 不编入）。r4 两个实现（src/engine/engine_registry.cpp、src/engine/engine_loop.cpp）无平台分支——纯 CPU 路径（注册表/线程池/内存令牌）不依赖 GUI/GPU；仅注册表经 `MYLIB_ENGINE_HAS_UI_BRIDGE` 宏门禁决定桥接条目是否登记（宏与桥接源编入条件逐字一致）。r5 ECS 四个实现（src/engine/ecs/*.cpp）纯 CPU、无平台分支、无 SDL/rhi/UI 依赖；`engine.ecs_world` 条目无条件登记。
 
 | 后端 | NDC z | NDC y | 实现方式 |
 |---|---|---|---|
@@ -395,10 +474,11 @@ clip.w > 0      = true
 5. 接入 ui 画布承接看 [core/ui_canvas_bridge.md](core/ui_canvas_bridge.md)：承接原理与帧时序见 §1/§3，链接配方见 §2，GL 渲染链路与「三角形不上屏」排查见 §5，DX12 定性更正见 §6，测试与截图产物见 §7，常见问题见 §8。
 6. 接入引擎子系统注册表看 [core/engine_registry.md](core/engine_registry.md)：条目清单与分组拓扑见 §3，注册 API 与幂等口径见 §4/§5.2，桥接门禁宏见 §5.3，同名异类型挂账与 FAQ 见 §3.4/§7。
 7. 搭引擎主循环看 [core/engine_loop.md](core/engine_loop.md)：生命周期与进程级资源共享见 §3.1，帧执行时序见 §3.2，config 默认值见 §3.4，宿主认领与串行口径见 §5.2/§5.3，「三不原则」边界见 §5.4，测试覆盖见 §6。
+8. 接入 ECS 看 [ecs/world.md](ecs/world.md)：实体/组件生命周期与指针失效见 §5.1/§5.2，系统与 loop 打通见 §5.3，线程与生命周期硬约束见 §5.5；存储与迁移语义见 [ecs/storage.md](ecs/storage.md)，查询窗口见 [ecs/view.md](ecs/view.md)，系统序见 [ecs/system.md](ecs/system.md)。
 
-## 9 验收口径（r1–r4 全阶段收口）
+## 9 验收口径（r1–r5 全阶段收口）
 
-ctest `tests/engine` **5/5 全过**（游戏引擎基建 r1–r4 全阶段收口，2026-10-20）：
+ctest `tests/engine` **6/6 全过**（游戏引擎基建 r1–r5 全阶段收口，2026-10-22；r5.4 轮实测）：
 
 | 目标 | 用例数 | 归属 |
 |---|---|---|
@@ -407,5 +487,8 @@ ctest `tests/engine` **5/5 全过**（游戏引擎基建 r1–r4 全阶段收口
 | `test_context_host` | 9 | r2 宿主 |
 | `test_ui_canvas_bridge` | 3 | r3 承接桥 |
 | `test_engine_runtime` | 9 | r4 注册表 + 主循环（真空 0/9；纯 CPU 路径真跑不真空） |
+| `test_ecs` | 8 | r5 ECS 全阶段（实体/存储/视图/系统调度/注册表条目；真空 **0/8**，ctest 编号 **#251**，ctest 总量 **251**） |
 
-质量门：r4 轮 PASS-with-fixes（1×P1 宿主认领归属 + 5×P2）→ 修复轮 6 项全闭环。挂账（如实）：① runtime `TypeRegistry` 无类型指纹、同名冲突靠 `engine.` 前缀规避（runtime 改动另轮）；② `engineLoop` start/stop 外部串行口径；③ `transform_node` 反向 yaw 已知偏差（r1 记录，留待适配层）；④ 后续 ECS 走 `register_engine_ecs_types()` 扩展点。
+质量门：r4 轮 PASS-with-fixes（1×P1 宿主认领归属 + 5×P2）→ 修复轮 6 项全闭环；r5.3 质量轮闭环后，r5.4 注册表接线 + 文档收口轮实测 `test_ecs` **8/8**、r1–r4 回归 **5/5**，注册表新增条目未破坏 r4 幂等/names 断言。挂账（如实）：① runtime `TypeRegistry` 无类型指纹、同名冲突靠 `engine.` 前缀规避（runtime 改动另轮）；② `engineLoop` start/stop 外部串行口径；③ `transform_node` 反向 yaw 已知偏差（r1 记录，留待适配层）；④ ECS 的 `exclude`/`any` 修饰词、并行 system 调度、空桶回收、场景树迁移均为后续轮次（接口/结构位已预留，不锁死设计）。
+
+构型注：`test_ecs` 无条件创建；partial-UI 构型（SDL2 在场而 ui 后端/OpenGL/GLEW 不齐）下会链接失败，详见 §5.3。

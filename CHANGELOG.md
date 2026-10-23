@@ -5,6 +5,35 @@
 **最新版本**: 1.14.34
 **更新日期**: 2026-10-22
 
+## [Unreleased] - 2026-10-23（游戏引擎 r5 ECS 组件全阶段 r5.1–r5.4，未提交）
+
+> 本段汇总游戏引擎基建 **r5「ECS 组件」**（承接 r1 坐标 / r2 宿主 / r3 承接桥 / r4 注册表+主循环，用户批准范围：实体/存储/视图/系统调度四层全做 + 注册表接线 + 文档收口）：Archetype/Chunk 数据层、`view_of` 查询层、系统稳定序调度、`engine.ecs_world` 实例型注册表条目与五本 ECS 开发手册。纯 CPU、无新增 DEPENDS；**不建 `ecs.h` 聚合头**。最终质量门 **PASS-with-risks**（交付面无阻断；风险仅证据面：全量 251 未跑、历史检查点缺失）。**游戏引擎基建 r1–r5 全阶段收口**。
+
+### ✨ Added
+
+- **feat(engine/ecs) · 实体/存储/视图/系统/世界门面**（新增 `include/engine/ecs/{entity,storage,view,system,world}.h` + `src/engine/ecs/{storage,view,system,world}.cpp`，编入 `mylib_engine`）：
+  - `entity{index, generation}` + `k_null_entity`：index 0 保留、代数防悬挂、全序比较
+  - `storage`：组件类型 ID/操作表（type-erased construct/move/destroy）、升序签名与哈希、512 行 SoA chunk、archetype 桶链、签名→桶映射；add/remove 即迁移（尾行 swap-remove 回填；失败目标行回滚完备、源行 moved-from），空桶保留
+  - `view`：`view_of<Ts...>` 签名包含匹配、匹配桶按签名升序（确定性遍历序）、`tuple<entity, Ts*...>` 裸值产出、空查询退化；`exclude`/`any` 仅前向声明（实例化即编译失败）
+  - `system`：`systemInfo{name, order}` + `systemTable`（重名 `already_exists`、空 fn `invalid_argument`、稳定序插入、按序**串行**执行）；read/write 为注释占位
+  - `world`：唯一对外主入口（实体生命周期/组件增删查/查询/系统/观测面）+ `bind_loop` 打通 `engineLoop`；非拷贝非移动、外部串行、不加锁
+- **feat(engine/core) · 注册表条目 `engine.ecs_world`**（`include/engine/core/engine_registry.h` + `src/engine/engine_registry.cpp`）：`register_engine_ecs_types()` 由恒成功占位改为 `register_once<engine::ecs::world>(kEcsWorldEntry)`——幂等不覆盖、`engine.` 前缀与 `register_engine_types()` 三分组总入口结构零变化；`create_typed<world>` 每次创建**独立世界**（实例隔离），与 `contextHostSubsystem` 同一静态门面语义明确区分
+- **test(engine) · `test_ecs` 8 金标**（`tests/engine/test_ecs.cpp`，真空 0/8）：① 实体生命周期/代数防悬挂（invalid 1→9）② 组件迁移与回填（migration 4→12）③ 桶分组（migration 1..7）④ 多组件视图（集合逐名相等/匹配桶 2/4/1/2/3）⑤ 10 万实体冒烟（archetype 4 / migration 150000）⑥ 系统稳定序（`{a,c,d,b}`）⑦ loop 帧打通（`run(3)` / 计数 3）⑧ `engine.ecs_world` 幂等 + names 恰 +1 + 实例隔离 + 未登记名 `not_found`
+- **build · 引擎构建接入**：`src/engine/CMakeLists.txt` 源列表 +4（`ecs/storage.cpp` `system.cpp` `view.cpp` `world.cpp`，纯 CPU 无门禁）；`tests/engine/CMakeLists.txt` 无条件建 `test_ecs`，第 ⑧ 例触达 `engine_registry.o`，桥接源在场时按 `test_engine_runtime` 先例条件携带 ui/SDL/GL 链接面（partial-UI 构型链接限制已在手册 §5.3/§9 披露）
+- **docs · ECS 手册五本 + 分支 README 收口**：新增 `docs/开发手册/engine/ecs/{entity,storage,view,system,world}.md`（七章式），更新 `engine/README.md`（§1/§2.1/§2.2/§2.3/§4.9/§5/§6/§7/§9）与 `core/engine_registry.md`（条目清单/分组拓扑/实例隔离/测试清单）；文件↔手册严格同构（5 头 / 4 cpp / 5 手册）
+
+### 📊 验证
+
+- 定向构建 engine 6 目标 **EXITCODE=0**（27s）；`mylib_engine` + `test_ecs` / `test_engine_runtime` / `test_coordinate` / `test_context_spike` / `test_context_host` / `test_ui_canvas_bridge` 全部产出
+- ctest `tests/engine` **6/6 全过**：`test_coordinate(12) | test_context_spike(5) | test_context_host(9) | test_ui_canvas_bridge(3) | test_engine_runtime(9) | test_ecs(8)`（含 r1–r4 全量回归）
+- `test_ecs` 直跑 **8/8 PASSED**、真空 **0/8**（纯 CPU 无环境依赖，用例真跑）；ctest 编号 **#251**、总量 **251**
+
+### 📌 挂账 / 注意
+
+- **未提交**——r5 全部交付在工作树；根 README/CONTEXT/CHANGELOG 于收尾工序同步更新
+- ① runtime `TypeRegistry` 无类型指纹、同名类型冲突靠 `engine.` 前缀规避（runtime 改动另轮）；② world 实体/组件变更**外部串行**、`bind_loop` 每 world 至多一次且 world 须比 loop 长寿、执行期禁 `register_system`；③ `exclude`/`any` 仅前向声明占位，并行 system 调度/空桶回收/场景树迁移留后续轮次
+- 全量 ctest 251 未作为本任务门禁执行：仓内并行 AI/UI 废弃 test 目标存在预存编译/链接失败（按用户「用完即弃」口径属预期），engine 6/6 为本任务有效实测面
+
 ## [Unreleased] - 2026-10-22（CPU 混合精度扩展 + CPU 反向/流水优化：P0→P3-B 八刀闭环，未提交）
 
 > 在 GPU 侧 fp16/fp32 混合精度（P0–P6）已闭环的前提下，把混合精度延伸到 **CPU 残余热路径**，并对 **CPU 反向段** 与 **批内/批间流水** 做重叠优化（方案 `docs/compose/plans/2026-10-20-cpu-mixed-precision-pipeline-overlap.md`，接续 `2026-10-21-cpu-mixed-precision-handoff-r2.md`）。八刀 **P0 重测归因 → P1-A 旧通道收口 → P1-B merge in-place → P2-A GEMM 行块并行 → P2-D CPU 反向 half 缓存 → P2-E GEMM half 操作数 → P3-A 批预取双缓冲 → P3-B 批内 TAA 前半流水**，全部四轮质量闭环；P1-C/P2-B/P2-C/P3-C 按 P0 归因除名（回退台账 0 / `opt_step`≤0.2%Σ / `cpu_taa_loss`≤2.7%Σ）。精度开关一律复用既有 `TrainConfig::autocast`（C1b 零新增配置键），`autocast=0` OFF 轨位级保旧（C1）。最终全量质量轮验收 **PASS**（未提交）。
