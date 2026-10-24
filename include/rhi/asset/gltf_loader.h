@@ -1,5 +1,13 @@
 #pragma once
 
+/**
+ * @file gltf_loader.h
+ * @deprecated 模型解析职责已移交 engine::asset 模型层（`engine::asset::modelDispatcher` 分发 +
+ * engine 自研 glTF/GLB 解析 `gltf_model`，见 `docs/开发手册/engine/asset/model/`；D11 裁决
+ * 「不复用本加载器」）。本头保留不删不迁；「rhi/asset 退役/回归后端抽象层」另立 backlog
+ * （2026-10-23 用户裁决），勿在新代码使用。本次仅加注，代码逻辑零改动。
+ */
+
 #include "mesh_data.h"
 #include "material_data.h"
 #include <string>

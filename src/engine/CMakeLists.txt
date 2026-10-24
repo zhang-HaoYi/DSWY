@@ -6,6 +6,8 @@
 # r5 ECS 全阶段：实体/存储/视图/系统调度/世界门面（ecs/storage.cpp、
 #      ecs/view.cpp、ecs/system.cpp、ecs/world.cpp；头源分离——模板薄封装在
 #      include/engine/ecs/，非模板核心落 .cpp，纯 CPU 无门禁）
+# asset/model 模型层：engine 自研 glTF/GLB/OBJ/PMX 解析 + 懒加载共享缓存分发器
+#      （asset/model/*.cpp 六个 TU；模型层零 rhi 依赖 D11；DEPENDS 按 D12 追加 parser）
 # ==============================================================================
 
 # SDL2 仅作为桥接层（r3）的编译期头依赖（include 路径注入，不进链接接口）：
@@ -13,7 +15,10 @@
 # coordinate/spike/host 等其它 engine 消费者。缺失时 r3 源不编入（告警降级）。
 find_package(SDL2 QUIET)
 set(_ENGINE_SOURCES context_host.cpp engine_registry.cpp engine_loop.cpp
-                     ecs/storage.cpp ecs/system.cpp ecs/view.cpp ecs/world.cpp)
+                     ecs/storage.cpp ecs/system.cpp ecs/view.cpp ecs/world.cpp
+                     asset/model/model_format.cpp asset/model/model.cpp
+                     asset/model/gltf_model.cpp asset/model/obj_model.cpp
+                     asset/model/pmx_model.cpp asset/model/model_dispatcher.cpp)
 if(TARGET SDL2::SDL2)
     list(APPEND _ENGINE_SOURCES ui_canvas_bridge.cpp)
 else()
@@ -25,10 +30,12 @@ endif()
 # 引擎核心库：r1 仅头文件层未建 target；r2 宿主带物理池状态与宿主上下文类，
 # 收敛为静态库 mylib_engine（暴露头仍为 include/engine/core/context_host.h）。
 # r4 起新增 runtime（线程池/内存令牌/注册表实现）为直接依赖。
+# asset/model 模型层起 +parser（D12：glTF 的 JSON 走自研 parser::json::json_value；
+# 用户授权豁免「DEPENDS 不变」，仅此一项）。
 mylib_add_library(
     NAME engine
     SOURCES ${_ENGINE_SOURCES}
-    DEPENDS rhi message runtime
+    DEPENDS rhi message runtime parser
 )
 unset(_ENGINE_SOURCES)
 

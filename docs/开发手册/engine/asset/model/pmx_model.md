@@ -1,0 +1,361 @@
+# pmx_model 开发手册
+
+> 模块文件：`include/engine/asset/model/pmx_model.h` + `src/engine/asset/model/pmx_model.cpp`
+> 职责：定义 PMX 内容结构（`pmxVertex` / `pmxMaterial` / `pmxDocument`）与两个派生类——单模型 `engine::asset::pmxModel`（D13）与目录模型组 `engine::asset::pmxGroupModel`（D14），并提供解析入口 `parse_pmx` / `parse_pmx_group`——**engine 自研 PMX 2.0/2.1 二进制解析器**（D11：模型解析归 engine，零 rhi 依赖、零 nlohmann）。
+> 交叉链接：[../README.md](../README.md)（engine 分支总览）、[./model.md](./model.md)（基类格式/位置口径）、[./model_format.md](./model_format.md)（`modelFormat::pmx` 枚举）、[./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md)（同轮派生类形态）、[./model_dispatcher.md](./model_dispatcher.md)（loader 调用方与禁重入，T4）
+
+目录
+
+1. [模块定位](#1-模块定位)
+2. [引入方式与依赖](#2-引入方式与依赖)
+3. [类结构与状态](#3-类结构与状态)
+4. [API 参考](#4-api-参考)
+5. [行为详解](#5-行为详解)
+6. [验收点对照（计划 §8 T3 PMX 条目）](#6-验收点对照计划-t3-pmx-条目)
+7. [常见问题](#7-常见问题)
+
+## 1. 模块定位
+
+| 相邻模块 | 分工 | 与本模块的关系 |
+|---|---|---|
+| [./model.md](./model.md) | 基类 `model`（格式 + 位置） | `pmxModel` / `pmxGroupModel` 继承它；`byte_size()` 在此实现、`document()` 只加在派生类 |
+| [./model_format.md](./model_format.md) | 格式枚举 `modelFormat` | 两个派生类 `format_` 恒为 `modelFormat::pmx`（第四轮 D13 追加，见该手册 §3） |
+| [./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) | 同轮 T3 派生类 | 同构的「内容结构 + 派生类 + 解析入口」形态；本模块多一个**目录组**类（D14 独有） |
+| [./model_dispatcher.md](./model_dispatcher.md) | 懒加载共享缓存分发器（T4） | loader 在其单 mutex **锁内**调用 `parse_pmx` / `parse_pmx_group` 并构造本类；**本模块禁止回调其公开接口** |
+| [../README.md](../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
+
+**分工边界（计划 §2 边界 1、D11、D13/D14/D16）：**
+
+1. 基类只存格式与位置；**PMX 顶点/面/材质/纹理路径只存在于 `pmxDocument`**，随 `pmxModel` 实例持有；目录组内容 = 组内 `pmxModel` 成员集合，随 `pmxGroupModel` 持有。
+2. **解析归 engine 自研**（D11）：PMX 是二进制格式，自写游标解析器，不复用、不改 `rhi/asset/**`，不 include 任何 rhi 头与 nlohmann（无 JSON，D12 不适用）。
+3. **D13 r1 支持子集写死**：头（版本/模型名/注释）/ 顶点（位置/法线/UV/边缩放）/ 面（三角索引）/ 材质（颜色因子+绘制标志+纹理引用下标）/ 材质纹理路径（全局纹理路径表）。**骨骼、IK、morph、显示帧、刚体、关节（2.1 另有软体）不实现**——解析时整体跳过但偏移正确推进，条目数记入 `pmxDocument` 的 `*_count` 扩展点字段（r2+ 在此追加内容容器，即预留接口形态）。顶点的追加 UV 与蒙皮 deform 数据同样跳过不存。
+4. **D14 目录=组**：单文件 → `parse_pmx`；目录 → `parse_pmx_group` 装配组（组 = 分发器的一个缓存条目）。文件与目录的路由判定归 T4（`is_directory` 分流）。
+5. **D16 UTF-8**：字符串按头部 encoding 标志（0=UTF-16LE、1=UTF-8）读取并**统一转 UTF-8**；路径经 `file` 模块宽路径读取（中文目录「茜特拉莉_夏日」+ 中文文件名安全）。
+6. fbx/dae 不建头（D7 路由表缺项 + `unsupported`）；glTF/OBJ 见各自手册。
+
+## 2. 引入方式与依赖
+
+```cpp
+#include <engine/asset/model/pmx_model.h>
+```
+
+头文件内部引入：
+
+```text
+pmx_model.h
+├── model.h                    → 基类（构造入参格式 + 路径）
+├── ../../../mylib/result.hpp  → mylib::result（parse_pmx / parse_pmx_group 返回类型）
+└── <array> / <cstdint> / <memory> / <string> / <vector>
+    → 内容结构成员、unique_ptr（组成员）、返回类型
+    （file / message 重依赖不进本头——仅实现 TU 引入）
+
+src/engine/asset/model/pmx_model.cpp（实现 TU）
+├── engine/asset/model/pmx_model.h → 本头
+├── file/file.hpp                  → read_bytes 宽路径/UTF-8 读取 + io_error + sf::path 别名
+├── message/print.hpp              → `_war` 警告输出（宽松恢复授权，见 §5.3）
+└── <algorithm> / <bit> / <cmath> / <cstdint> / <filesystem> / <memory> /
+    <string> / <system_error> / <utility> / <vector>
+```
+
+| 依赖 | 用途 |
+|---|---|
+| `model.h` / `model_format.h` | 基类与 `modelFormat::pmx`（D13 追加） |
+| `mylib/result.hpp` | 两个解析入口的操作类返回（§7.3 API 口径） |
+| `file/file.hpp` | 宽路径读取（`read_bytes`；路径经 `std::u8string` → `fs::path`，中文路径安全） |
+| `message/print.hpp` | 宽松恢复路径的 `_war` 警告（用户授权；**仅实现 TU**，头不引） |
+| parser / rhi / nlohmann | **不需要**（二进制格式无 JSON；零 rhi，D11/D12） |
+
+编译标准 C++20（`std::bit_cast` 需要）。头源分离：游标解析、尾部块跳过、UTF-16 转码、目录装配与全部实现落 `pmx_model.cpp`。
+
+## 3. 类结构与状态
+
+```cpp
+namespace engine::asset {
+
+struct pmxVertex {                 // 36 字节 = 9 个 float，无对齐填充 POD
+    std::array<float, 3> position; // 坐标 XYZ
+    std::array<float, 3> normal;   // 法线 XYZ
+    std::array<float, 2> uv;       // UV
+    float edge_scale;              // 描边缩放（1.0 ≈ 1 像素）
+};
+
+struct pmxMaterial {
+    std::string name, name_en;              // 材质名（local / universal）
+    std::array<float, 4> diffuse;           // RGBA（A<1 = 半透明）
+    std::array<float, 3> specular; float specular_strength;
+    std::array<float, 3> ambient;
+    uint8_t flags;                          // 绘制标志位（bit0 双面 / bit4 描边…）
+    std::array<float, 4> edge_color; float edge_scale;
+    int32_t texture_index;                  // → pmxDocument.textures；-1 = 无
+    int32_t sphere_index;                   // 球面贴图 → textures；-1 = 无
+    uint8_t sphere_mode;                    // 0=关 1=乘算 2=加算 3=追加UV
+    uint8_t toon_flag;                      // 0 = 引用纹理表，1 = 内置卡通
+    int32_t toon_index;                     // 按 toon_flag 解读；-1 = 无
+    std::string meta;                       // 脚本附加数据（原文）
+    int32_t surface_count;                  // 本材质覆盖的面顶点数（= 索引数）
+};
+
+struct pmxDocument {
+    float version;                          // 2.0f / 2.1f
+    std::string name, name_en, comment, comment_en;  // 模型名与注释（local/universal）
+    std::vector<pmxVertex> vertices;
+    std::vector<uint32_t> indices;          // 三角面索引（每 3 个一角）
+    std::vector<std::string> textures;      // 纹理路径表（UTF-8，相对 PMX 所在目录）
+    std::vector<pmxMaterial> materials;
+    // ── 扩展点占位（D13 r1 不实现；解析已正确跳过对应块并记录条目数）──
+    uint32_t bone_count, ik_bone_count, morph_count, display_frame_count,
+             rigid_body_count, joint_count, soft_body_count;
+};
+
+class pmxModel final : public model {
+public:
+    pmxModel(std::string path, pmxDocument doc);
+    size_t byte_size() const noexcept override;
+    const pmxDocument& document() const noexcept;
+private:
+    pmxDocument document_;
+};
+
+class pmxGroupModel final : public model {
+public:
+    pmxGroupModel(std::string path, std::vector<std::unique_ptr<pmxModel>> members);
+    size_t byte_size() const noexcept override;   // = 各成员 byte_size() 之和
+    size_t member_count() const noexcept;
+    const pmxModel* member(size_t index) const noexcept;  // 越界 → nullptr
+    const std::vector<std::unique_ptr<pmxModel>>& members() const noexcept;
+private:
+    std::vector<std::unique_ptr<pmxModel>> members_;
+};
+
+mylib::result<pmxDocument> parse_pmx(const std::string& path);
+mylib::result<std::unique_ptr<pmxGroupModel>> parse_pmx_group(const std::string& dir_path);
+
+} // namespace engine::asset
+```
+
+| 成员 | 语义 | 可变性 |
+|---|---|---|
+| `document_`（private） | 解析产物文档（`pmxModel` 唯一自有状态） | 构造后只读 |
+| `members_`（private） | 组内成员（**unique_ptr 持有**——`model` 禁拷贝禁移动，成员不能值存在组内；组本身也经 `unique_ptr` 传递，不走拷贝/移动） | 构造后只读（不增删） |
+| `format_`（protected，基类） | 恒为 `modelFormat::pmx`（单模型与组相同） | 构造后只读 |
+| `path_`（protected，基类） | 单模型 = 文件路径；组 = **目录路径**（原样接管，不归一） | 构造后只读 |
+
+**扩展点（D13「骨骼不是当前阶段，但注意留接口」的落地形态）：** `pmxDocument` 末尾的 `*_count` 七个 `uint32_t` 字段即预留接口锚点——r1 解析把骨骼/morph/显示帧/刚体/关节/软体块**整体跳过但偏移正确推进**（逐条目按规格步进到块尾，不读崩不越界），只把条目数如实记进这些字段；r2+ 骨骼轮在这些字段旁追加内容容器（如 `std::vector<pmxBone> bones`），解析侧由「跳过」改「解析」。顶点的追加 UV（0..4 组）与蒙皮 deform（BDEF/SDEF/QDEF 权重）同为此类扩展点：r1 按头部标志跳过不存，届时 `pmxVertex` 追加字段（`byte_size` 同步改）。
+
+**`texture_index` 引用口径：** PMX 用全局纹理路径表 + 材质下标引用；消费方拿 `materials[i].texture_index` 去 `document().textures` 取路径，再与 PMX 文件所在目录拼接。`-1` = 无纹理。球面/卡通引用同理（`toon_flag==0` 时 `toon_index` 也是纹理表下标）。
+
+## 4. API 参考
+
+**API 口径总则（计划 §7.3）：** 查询类返回裸值（`const pmxDocument&` / `size_t` / `const pmxModel*` / 容器 const 引用），操作类（解析/装配）返回 `mylib::result`；公开接口不抛异常、不打日志——**例外**：宽松恢复的 `_war` 警告由实现 TU 输出（2026-10-24 用户授权，见 §5.3），失败日志仍归分发器。
+
+### 4.1 `pmxModel(std::string path, pmxDocument doc)`
+
+| 项 | 口径 |
+|---|---|
+| 参数 | `path` 按值接管（`format_` 恒为 `pmx`，不做扩展名推断）；`doc` 按值接管进 `document_` |
+| 可见性 | 公开（分发器 loader 在锁内构造，T4；组装配在 `parse_pmx_group` 内构造；测试可直接构造） |
+
+### 4.2 `size_t byte_size() const noexcept override`（两个类）
+
+见 §5.4 公式；`noexcept` 只读估算，无分配。
+
+### 4.3 `const pmxDocument& document() const noexcept`
+
+返回文档 const 引用（有效期 = 实例生命周期）；调用方通常经 `dynamic_cast<pmxModel*>` 后调用。
+
+### 4.4 `pmxGroupModel` 组访问器
+
+| 方法 | 口径 |
+|---|---|
+| `member_count()` | 成员数（裸 `size_t`） |
+| `member(index)` | 按序取成员；**越界返回 `nullptr`**（不抛异常） |
+| `members()` | 成员表 const 引用（只读；有效期 = 实例生命周期） |
+
+### 4.5 `mylib::result<pmxDocument> parse_pmx(const std::string& path)`
+
+| 项 | 口径 |
+|---|---|
+| 参数 | UTF-8 路径字符串（分发器规范化路径原样传入） |
+| 成功 | `ok()==true`；**PMX 无「空文档」语义**——空文件/核心块损坏 → 失败（不同于 OBJ 空文件成功） |
+| 失败错误码 | `invalid_argument`（空路径）；`io_error`（读取失败/路径非 UTF-8，含 not_found 语义）；`parse_error`（magic 不是 "PMX"/核心块截断或计数非法/未知顶点 deform 类型，message 含**块名+偏移**）；`unsupported`（版本不在 [2,3)） |
+| 恢复语义 | 可恢复的不规范处打 `_war` 后**继续成功返回**（清单见 §5.3） |
+| 异常 | **不抛**：装配/转码可能抛出的 `std::exception` 在实现内捕获转 `parse_error`（计划 §5.8 口径） |
+| 线程 | 无共享态，可并发调用（各自独立读文件） |
+| T4 映射 | 按计划 §5.6：文件不存在由分发器**存在性预检**先判 `not_found`；本函数任何失败 → `unavailable`，message 带本层详情 |
+
+### 4.6 `mylib::result<std::unique_ptr<pmxGroupModel>> parse_pmx_group(const std::string& dir_path)`
+
+| 项 | 口径 |
+|---|---|
+| 参数 | UTF-8 **目录**路径（T4 以 `is_directory` 分流后传入） |
+| 扫描 | 目录**直接子项**（非递归）中普通文件、扩展名 `.pmx` **ASCII 大小写不敏感**（`.PMX`/`.PmX` 同收）；子目录忽略；成员按 UTF-8 路径字节序**升序**（确定性装配，目录枚举顺序不承诺） |
+| 成功 | 返回就地构造的组（`model` 禁拷贝禁移动 ⇒ 经 `unique_ptr` 传递）；成员各自持有其**文件**路径 |
+| 失败错误码 | `invalid_argument`（空路径）；`io_error`（路径非 UTF-8 / 目录不存在 / 非目录 / 扫描失败——T4 §5.6 预检 `not_found`）；**`unavailable`（目录存在但无任何 .pmx，D14 写死；或全部成员解析失败）** |
+| 部分失败 | **单成员解析失败 → `_war` 警告后抛弃该成员继续装配**（宽松恢复）；仅当一个成员都没剩下才 `unavailable` |
+| 异常 | 不抛（同 4.5）；组装配异常 → `parse_error` |
+
+## 5. 行为详解
+
+### 5.1 解析通路（单文件）
+
+```text
+parse_pmx(path)
+ ① UTF-8 路径 → std::u8string → fs::path（宽路径；非法 UTF-8 → io_error）
+ ② file::read_bytes 读字节（失败 → io_error；空文件 → parse_error）
+ ③ 头部：magic 前 3 字节必须 "PMX"（否则 parse_error「不是 PMX 文件」）；
+        第 4 字节非空格 → _war 继续；version ∈ [2,3) 否则 unsupported；
+        2.0/2.1 之外的 2.x 小版本 → _war 继续；globals ≥ 8 否则 parse_error，
+        > 8 → _war 忽略多出部分；encoding 0=UTF-16LE / 1=UTF-8，越界 → _war
+        回退 UTF-8；追加 UV 数 > 4 → _war 但按实际值推进偏移；
+        六个索引宽度 ∈ {1,2,4} 否则 parse_error
+ ④ 模型信息 4 文本（名 local/universal、注释 local/universal）→ UTF-8
+ ⑤ 顶点块：最小步长预检截断（防巨值 reserve）→ 逐条：
+      pos12 + normal12 + uv8 + 追加UV(addUV×16) + deform 类型 1 +
+      deform 数据（BDEF1=bidx / BDEF2=2bidx+4 / BDEF4=4bidx+16 /
+                   SDEF=2bidx+40 / QDEF=4bidx+16）+ edge scale 4
+      —— edge scale 在 deform **之后**（规范 + mmd-parser + 5 真样本 EOF 三重验证）；
+      未知 deform 类型 → parse_error（无法推进偏移）
+ ⑥ 面块：vidx 宽度索引 → uint32；越界钳 0（_war 聚合计数）；非 3 倍数保留+警告
+ ⑦ 纹理表：文本路径（UTF-8，原样不拼接）
+ ⑧ 材质块：2 文本 + 颜色/标志 65 字节 + 纹理/球面引用（**有符号**读，nil=-1）+
+      环境模式 + toon 标志（0=纹理下标宽 / 1=1 字节内置号）+ meta 文本 + 面数；
+      引用越界 → _war 置 -1；面数为负 → _war 置 0；材质面数和 ≠ 索引数 → _war
+ ⑨ 尾部块跳过（skip_trailing）：骨骼(+IK) → morph(11 类偏移表) → 显示帧 →
+      刚体 → 关节 → [2.1 软体]；逐条目步进偏移、只记 `*_count` 计数不存内容；
+      任何失败 → _war 停走（核心内容已完整，继续加载）；成功但有剩余字节 → _war 忽略
+```
+
+### 5.2 r1 支持子集与跳过清单（D13 写死）
+
+| 支持（存入 `pmxDocument`） | 语义细节 | 不在 r1（跳过但偏移正确推进 / 扩展点） |
+|---|---|---|
+| 头：版本 / 模型名 / 注释 | local + universal 两套文本，统一 UTF-8 | — |
+| 顶点：位置 / 法线 / UV / 边缩放 | 36 字节 POD；**蒙皮 deform 数据跳过不存**（骨骼缺席无消费方） | 追加 UV（0..4 组）、蒙皮 deform（BDEF1/2/4/SDEF/QDEF）→ `pmxVertex` 扩展点 |
+| 面：三角索引 | 每 3 个一角，恒 `uint32`；顺时针为正面（DirectX 口径） | — |
+| 材质：颜色因子 / 绘制标志 / 纹理引用下标 | 含球面/卡通引用与材质面数（元数据） | 材质**参数的运行时应用**归渲染侧（本层只存） |
+| 纹理路径表 | UTF-8 原样，相对 PMX 所在目录；**不校验文件存在** | — |
+| — | — | **骨骼 / IK / morph / 显示帧 / 刚体 / 关节 / 软体(2.1)**：整体跳过 + `*_count` 计数 = `pmxDocument` 扩展点锚点（r2+ 追加容器，解析改「入库」） |
+
+**尾部块跳过布局依据**：felixjones PMX 2.1 规范 gist + mmd-parser（three.js MMDLoader 引用的权威实现）仲裁 + **5 个真样本全量走到文件尾 EOF delta=0** 实测验证。关键仲裁点：外部父（骨骼标志 bit13）为 **uint32 key 而非骨骼索引**（mmd-parser `key: getUint32()`；5 样本均无 bit13 覆盖，故以权威实现为准）；继承块（bit8|bit9 任一）只读**一个** `父索引+影响率` 对。
+
+### 5.3 宽松校验与 `_war` 恢复清单（2026-10-24 用户授权）
+
+> 用户授权原话：「允许选择性抛弃不规范的地方，抛 war 警告，然后继续加载，只有完全错误才报错返回」「更宽松的文件头校验，更强大的错误恢复机制」。
+
+**`_war` 后继续加载（不阻断）：**
+
+| 不规范处 | 恢复动作 |
+|---|---|
+| magic 首 3 字节 "PMX" 但第 4 字节非空格 | 警告 + 继续 |
+| 版本是 2.x 但非恰好 2.0/2.1 | 警告 + 按 2.x 布局继续 |
+| globals 长度 > 8 | 警告 + 忽略多出字节 |
+| encoding 标志越界（非 0/1） | 警告 + 回退按 UTF-8 解码（文本长度按字节，结构不受影响） |
+| 追加 UV 数 > 4 | 警告 + **按实际值推进顶点偏移**（结构优先） |
+| UTF-16 非法代理对 / 奇数长度 | U+FFFD 替换 / 丢尾字节（聚合计数一次警告） |
+| 面索引越界 | 钳 0（保索引流与材质面数分段一致；聚合计数一次警告） |
+| 面索引数非 3 倍数 | 警告 + 多余索引保留原样 |
+| 材质纹理/球面/卡通引用越界 | 置 -1（聚合计数一次警告） |
+| 材质面数为负 / 材质面数和 ≠ 索引数 | 置 0 / 警告（均仅元数据） |
+| 尾部块截断或未知 morph 类型（跳不过去） | 警告 + **停走**，已解析核心内容照常返回成功 |
+| 文件尾多余字节 | 警告 + 忽略 |
+| 组内单个成员解析失败 | 警告 + **抛弃该成员**继续装配其余 |
+
+**完全错误（返回失败，不崩）：** 空路径 → `invalid_argument`；读取失败/路径非 UTF-8 → `io_error`；空文件、magic 前 3 字节不是 "PMX"、版本 ∉ [2,3)（→`unsupported`）、globals < 8、索引宽度 ∉ {1,2,4}、核心块（模型信息/顶点/面/纹理/材质）截断或计数为负、未知顶点 deform 类型 → `parse_error`（message 带块名+偏移）。**恢复边界**：核心块完整即可加载；核心块不完整 = 完全错误。
+
+> ⚠️ `_war` 与 gltf/obj 的「不打日志」是**有意差异**：PMX 二进制生态文件质量参差，用户明确授权恢复类警告落地在解析 TU（`message/print.hpp`）；失败日志仍归分发器，本层失败值只带 message 不打 `_err`。
+
+### 5.4 禁重入与线程口径（计划 §5.2 第 4 条、§7.6，逐字写死）
+
+> **本 TU 的解析/装配函数（loader）禁止回调 `modelDispatcher` 的任何公开接口**（`acquire`/`release`/`unload`/`clear`/`set_budget`/`stats`）——loader 在分发器单 mutex **锁内**执行，锁内重入 = 死锁。该禁令同时写在 `pmx_model.cpp` 头注与本手册。
+
+| 项 | 口径 |
+|---|---|
+| `parse_pmx` / `parse_pmx_group` | 无全局态、无可变静态（目录扫描亦无缓存），可并发调用 |
+| `pmxModel` / `pmxGroupModel` 实例 | 构造后只读；`document()`/`member*()`/`byte_size()` 可多线程并发读 |
+| 构造/析构 | 由分发器单 mutex 锁内管理（D9，T4 落地） |
+| 失效口径 | 归分发器（§5.3 借出/失效，T4）；本类不提供存活校验 |
+
+### 5.5 `byte_size()` 计量（计划 §5.4 公式，测试可复算）
+
+```text
+pmxModel.byte_size =
+    vertices.size() * sizeof(pmxVertex)          // 36，POD 无填充，整块计
+  + indices.size()  * sizeof(uint32_t)
+  + Σ textures[i].size()                          // string 按 size()（非 capacity）
+  + Σ materials[j].(name + name_en + meta).size() // 递归字符串
+  + Σ materials[j].(diffuse + specular + ambient + edge_color).size() * 4  // 数组计 size()*4
+  + (name + name_en + comment + comment_en).size()
+  // 行内标量不计：version、specular_strength、edge_scale、flags、各下标、
+  //               surface_count、*_count 扩展点计数
+
+pmxGroupModel.byte_size = Σ 成员 pmxModel::byte_size()
+  // 不含成员 unique_ptr 指针与 vector 容器自身开销（§5.4「不含指针」）
+```
+
+真样本手算核对（冒烟钉死）：主模型 `58927×36 + 205476×4 + Σ纹理 + Σ材质(字符串+56) + Σ文档字符串 = 2946163`；组 = 5 成员之和 `3313037`。
+
+### 5.6 目录组装配语义（D14）
+
+| 规则 | 定义 |
+|---|---|
+| 组 = 缓存条目 | 组的 `path()` 是**目录路径**；成员各自持有文件路径；两者 `format()` 均为 `pmx`（缓存 key 格式半区同一个 `pmx`，路径半区区分单模型与组） |
+| 扫描范围 | 目录**直接子项**，非递归（`*.pmx` glob 语义；嵌套子目录不入组——扩展点：如需递归另议） |
+| 扩展名匹配 | ASCII 大小写不敏感（与 `from_extension` 口径一致）；仅普通文件（子目录忽略） |
+| 成员顺序 | UTF-8 路径字节序**升序**（目录枚举顺序 OS 不承诺，排序保证确定性装配） |
+| 空目录 / 无 .pmx | **`unavailable`（D14 写死）** |
+| 单成员失败 | `_war` + 抛弃继续（宽松恢复）；**全部失败 → `unavailable`** |
+| 成员路径拼接 | 目录路径去尾分隔符 + `/` + 文件名（统一正斜杠；不另行规范化，跟随 T4 传入的规范目录路径） |
+
+### 5.7 边界行为
+
+| 情形 | 行为 |
+|---|---|
+| 路径为空 | `invalid_argument`（先于一切文件系统访问） |
+| 文件/目录不存在 | `io_error`（message 含「不存在」语义；T4 预检时归 `not_found`） |
+| 目录路径传给 `parse_pmx` | `io_error`（read_bytes 打开目录失败） |
+| 文件路径传给 `parse_pmx_group` | `io_error`「路径不是目录」 |
+| 空文件 | `parse_error`（PMX 无空文档语义） |
+| 顶点/面/材质计数为负 | `parse_error`（结构损坏） |
+| 顶点 deform 类型 ≥ 5 | `parse_error`（无法推进偏移） |
+| 0 顶点但有面 | 面索引全部越界 → 钳 0 + 警告（加载成功，几何为空） |
+| 纹理路径指向不存在的文件 | **不校验**（本层只存路径；存在性归消费方/资源层） |
+| 同目录两个仅大小写不同的 .pmx | Windows 上为同一文件（枚举一次）；Linux 上均收录 |
+
+## 6. 验收点对照（计划 §8 T3 PMX 条目）
+
+T3 验收点原文（PMX 部分）：`PMX（第四轮 D13/D14/D16 新增）：engine 自研 PMX 2.0/2.1 解析（二进制；字符串块按头部 encoding 标志 UTF-16LE 或 UTF-8，统一转 UTF-8；中文路径经 file 模块宽路径读取）；r1 支持子集写死 = 头 / 顶点 / 面 / 材质 / 材质纹理路径，骨骼、IK、morph、刚体、关节不实现但结构预留接口（如实标注扩展点）；format=pmx 且路径为目录 → 扫描目录下全部 .pmx 装配 pmxGroupModel（组 = 一个缓存条目；目录存在但无任何 .pmx → unavailable）；format=pmx 且路径为文件 → 单模型 pmxModel；各解析 TU 头注写明「禁止回调 modelDispatcher」。`
+
+| 验收点 | 本模块对应口径 | 手册/头注位置 |
+|---|---|---|
+| `pmx_model.h` / `.cpp` / `.md` 三件套 | 头源分离，游标解析/转码/装配全落 `.cpp` | §2 引入方式与依赖 |
+| engine 自研 PMX 2.0/2.1 二进制解析（D11） | 自写游标（小端手写解码）；零 rhi、零 nlohmann | §1 边界 2 + §2 依赖表 |
+| encoding 标志 UTF-16LE/UTF-8 → 统一 UTF-8（D16） | `utf16le_to_utf8`（代理对/U+FFFD），encoding=1 原样接管 | §5.1 步骤 ③④ |
+| 中文路径经 file 模块宽路径读取（D16） | `std::u8string` → `fs::path` → `file::read_bytes`；5 真样本中文目录/文件名实测 | §2 + §5.1 步骤 ①② |
+| r1 子集写死 = 头/顶点/面/材质/材质纹理路径 | `pmxDocument` 七字段内容 + §5.2 支持表 | §3 + §5.2 |
+| 骨骼/IK/morph/刚体/关节不实现但**结构预留接口** | 尾部块跳过 + `*_count` 七个扩展点字段（锚点形态）+ `pmxVertex` 扩展点注释 | §3 扩展点段 + §5.2 跳过清单 |
+| 目录 → 扫描全部 .pmx 装配 `pmxGroupModel`（组=一个缓存条目） | `parse_pmx_group`：直接子项、大小写不敏感、路径升序、组 path=目录 | §4.6 + §5.6 |
+| 目录存在但无任何 .pmx → `unavailable` | 空目录与仅非 pmx 文件均 `unavailable`；全成员失败同 | §4.6 + §5.6 |
+| 文件 → 单模型 `pmxModel` | `parse_pmx` → `pmxModel(path, doc)`；路由归 T4 | §4.1 + §4.5 |
+| 头注写明「禁止回调 modelDispatcher」 | `pmx_model.h` / `pmx_model.cpp` 头注 + 本手册 §5.4 逐字 | §5.4 |
+| `byte_size()` §5.4 | 单模型公式 + 组=成员之和；手算核对 2946163 / 3313037 | §5.5 |
+| 中文四段式头注 | 用途 / 语义要点 / 线程口径 / API 口径 | `pmx_model.h` 头部横幅 |
+
+**验证方式**：`g++ -std=c++20 -fsyntax-only -I include src/engine/asset/model/pmx_model.cpp` exit 0；%TEMP% 行为冒烟（真样本主+4 配件、错误样本坏 magic/截断/空/版本/缺失/空路径、目录组空/无 pmx/真 5 成员/混合丢坏/大写后缀/不存在/传文件、宽松恢复 magic4、model_format pmx 回归）——**113 checks ALL PASS**。本轮不建测试、不动 CMake（归 T5/T6），fixture 只读。
+
+## 7. 常见问题
+
+> ⚠️ 解析/装配函数（loader）**禁止回调 `modelDispatcher` 公开接口**：它在分发器单 mutex 锁内执行，重入 `acquire`/`release`/`unload`/`clear` = 死锁（计划 §5.2 第 4 条）。见 §5.4。
+
+> ⚠️ 拿到 `model*` 后先看 `format() == modelFormat::pmx` 再 `dynamic_cast<pmxModel*>` 或 `dynamic_cast<pmxGroupModel*>`——**单模型与目录组是两个不同的类**（D14），`dynamic_cast` 错了会拿到 `nullptr`。组内成员用 `member(i)` / `members()` 取（越界返回 `nullptr`，不抛）。
+
+> ⚠️ `*_count` 扩展点字段只是**跳过时记录的条目数**，不含内容——不要拿 `bone_count > 0` 当「骨骼数据可用」；骨骼内容要等 r2+ 骨骼轮在该字段旁追加容器（§3 扩展点段）。
+
+> ⚠️ 宽松恢复的边界是**核心块完整性**：头/顶点/面/纹理/材质任一截断或计数非法 → 失败返回（不崩）；核心块完整而尾部块（骨骼之后）损坏 → `_war` 警告 + **成功加载**。依赖「文件截断必然失败」的上层逻辑请截断点落在核心块内，或改判 message。
+
+> ⚠️ `_war` 警告经 `message/print.hpp` 直接输出（用户授权的与 gltf/obj「不打日志」的差异）；**失败仍然不打日志**（错误日志归分发器，失败值只带 message）。要接管警告输出走 message 模块的回调（`set_output_callback`）。
+
+> ⚠️ 纹理路径是**原样存储**的字符串：可能带 `\` 分隔符、可能指向不存在的文件、可能是绝对路径——本层不拼接不校验。消费方用 `fs::path(PMX所在目录) / textures[i]` 自行解析（`std::filesystem` 对 `\`/`/` 均接受）。
+
+> ⚠️ 组成员顺序是**路径字节序升序**（确定性），不是目录枚举序也不是文件名语言排序；依赖成员顺序的逻辑请用 `member(i)` 的下标而不是假设「主模型在第一个」（真目录组实测顺序由 UTF-8 字节序决定）。
+
+> ⚠️ `byte_size()` 是 LRU 预算的内容字节估算（§5.5 公式），**不含**对象自身开销/指针/对齐填充，别拿它对 RSS；改了 `pmxVertex`/`pmxMaterial` 字段（如 r2 加骨骼容器）必须同步改公式与本手册。

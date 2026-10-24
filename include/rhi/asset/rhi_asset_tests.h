@@ -7,6 +7,14 @@
  * 测试 asset_manager、gltf_loader、mesh_node 等功能
  */
 
+/**
+ * @deprecated 模型解析与共享缓存职责已移交 engine::asset 模型层（`engine::asset::modelDispatcher`
+ * 懒加载共享缓存分发器 + engine 自研 glTF/GLB/OBJ/PMX 解析，见
+ * `docs/开发手册/engine/asset/model/`；模型层正式验收测试另立于 tests/engine）。
+ * 本头保留不删不迁；「rhi/asset 退役/回归后端抽象层」另立 backlog（D11，
+ * 2026-10-23 用户裁决），勿在新代码使用。本次仅加注，代码逻辑零改动。
+ */
+
 #include "asset_manager.h"
 #include "gltf_loader.h"
 #include "../scene/mesh_node.h"

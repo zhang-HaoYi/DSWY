@@ -15,6 +15,7 @@
 - [7 依赖与平台](#7-依赖与平台)
 - [8 手册使用建议](#8-手册使用建议)
 - [9 验收口径（r1–r5 全阶段收口）](#9-验收口径r1-r5-全阶段收口)
+- [10 asset 模型层（模型解析与分发）](#10-asset-模型层模型解析与分发)
 
 ## 1 这个分支是什么
 
@@ -492,3 +493,49 @@ ctest `tests/engine` **6/6 全过**（游戏引擎基建 r1–r5 全阶段收口
 质量门：r4 轮 PASS-with-fixes（1×P1 宿主认领归属 + 5×P2）→ 修复轮 6 项全闭环；r5.3 质量轮闭环后，r5.4 注册表接线 + 文档收口轮实测 `test_ecs` **8/8**、r1–r4 回归 **5/5**，注册表新增条目未破坏 r4 幂等/names 断言。挂账（如实）：① runtime `TypeRegistry` 无类型指纹、同名冲突靠 `engine.` 前缀规避（runtime 改动另轮）；② `engineLoop` start/stop 外部串行口径；③ `transform_node` 反向 yaw 已知偏差（r1 记录，留待适配层）；④ ECS 的 `exclude`/`any` 修饰词、并行 system 调度、空桶回收、场景树迁移均为后续轮次（接口/结构位已预留，不锁死设计）。
 
 构型注：`test_ecs` 无条件创建；partial-UI 构型（SDL2 在场而 ui 后端/OpenGL/GLEW 不齐）下会链接失败，详见 §5.3。
+
+## 10 asset 模型层（模型解析与分发）
+
+> 适用范围：include/engine/asset/model/ + src/engine/asset/model/（6 头 + 6 源，同编 `mylib_engine`，纯 CPU 无 SDL/GUI 门禁）；手册树与目录同构（一头一本 .md），交叉链接见 §10.3。
+
+### 10.1 模块定位
+
+模型层 = **engine 自研 3D 模型解析**（glTF/GLB、OBJ、PMX 2.0/2.1；D11：模型层**零 rhi 依赖**，不复用 `rhi/asset` 任何加载器，glTF 的 JSON 走自研 `parser::json::json_value` 不用 nlohmann，D12）+ **懒加载共享缓存分发器** `engine::asset::modelDispatcher`——对外只发**非拥有裸指针**，缓存以 `unique_ptr` 持有模型唯一实例，多外部实例经**同一分发器实例**共享同一份实际模型（同 key 恒同指针），跨分发器实例不共享（D2/D8）；借出计数 + LRU + 字节预算（默认 512 MiB，`0` = 不限制，D5）、单锁锁内含加载（D9）、编译期固定路由表（D7）、弱一致观测面 `modelCacheStats`。基类 `model` 只存「格式 + 规范化路径」，格式内容只在派生类（`gltfModel` / `objModel` / `pmxModel` + 目录组 `pmxGroupModel`，D14：`format=pmx` + 目录 = 一个缓存条目）。`rhi/asset` 的加载器/缓存三头（`asset_manager.h`/`gltf_loader.h`/`rhi_asset_tests.h`）已加 deprecated 头注——职责移交本层，代码不删不迁，「rhi/asset 退役」另立 backlog（D11）。
+
+### 10.2 依赖树（头文件内部引入）
+
+```text
+model_format.h        — modelFormat 枚举 + from_extension / to_string（仅 STL）
+model.h               — 基类 model（格式 + 规范化路径，非拷贝非移动、byte_size 纯虚）
+├── model_format.h + <cstddef>/<string>
+gltf_model.h / obj_model.h / pmx_model.h — 三派生类 + 各自内容结构 + parse_* 入口
+├── model.h + mylib/result.hpp + STL（内容结构为 engine 自有轻量布局；**零 rhi、零 parser 进头**）
+model_dispatcher.h    — 分发器 modelDispatcher + 观测面 modelCacheStats（cacheEntry 头内完整定义）
+├── mylib/result.hpp + <atomic>/<cstddef>/<cstdint>/<list>/<memory>/<mutex>/
+│   <string>/<string_view>/<unordered_map>
+└── class model; enum class modelFormat : uint32_t;   ← 前置声明（不 include model.h / model_format.h）
+
+src/engine/asset/model/*.cpp（实现 TU）
+├── gltf_model.cpp → parser/json/json_value（自研 JSON，D12；只进本 TU，不进头）
+├── obj_model.cpp / pmx_model.cpp → file/file.hpp（宽路径读取，中文路径 UTF-8 安全，D16）
+├── model_dispatcher.cpp → 三派生类头 + file/path.hpp（cwd 现场绝对化）+ message/print.hpp
+└── 六个 TU 经 mylib_engine 携带 parser 依赖（D12：engine DEPENDS = rhi message runtime parser）
+```
+
+**对外入口一行速查：**
+
+- 解析入口（各派生类头）：`parse_gltf(path)` / `parse_obj(path)` / `parse_pmx(path)` / `parse_pmx_group(path)` → `mylib::result<对应内容/模型>`，错误详情进 message；**loader 禁止回调 `modelDispatcher` 公开接口**（锁内重入 = 死锁）。
+- 分发器（`model_dispatcher.h`）：`acquire(path, format) → result<model*>`、`release(model*) → result<void>`、`unload(path, format) → result<void>`、`clear() → size_t`、`set_budget(size_t)`、`stats() → modelCacheStats`；每次 `acquire` 成功必须恰好配对一次 `release`（跨帧/跨系统持有必须重新 acquire，不缓存裸指针）。
+
+### 10.3 模块分工速查
+
+| 能力 | 模块 | 入口 API | 详见 |
+|---|---|---|---|
+| 格式枚举与扩展名推断 | asset/model/model_format.h | `modelFormat` / `from_extension` / `to_string` | [asset/model/model_format.md](asset/model/model_format.md) |
+| 模型基类（格式 + 位置） | asset/model/model.h | `format` / `path` / `byte_size` | [asset/model/model.md](asset/model/model.md) |
+| glTF/GLB 解析与内容结构 | asset/model/gltf_model.h | `parse_gltf` / `gltfModel::scene` | [asset/model/gltf_model.md](asset/model/gltf_model.md) |
+| OBJ 解析与内容结构 | asset/model/obj_model.h | `parse_obj` / `objModel::document` | [asset/model/obj_model.md](asset/model/obj_model.md) |
+| PMX 解析与内容结构（单模型 / 目录组） | asset/model/pmx_model.h | `parse_pmx` / `parse_pmx_group` / `pmxModel::document` / `pmxGroupModel::member` | [asset/model/pmx_model.md](asset/model/pmx_model.md) |
+| 懒加载共享缓存分发器 | asset/model/model_dispatcher.h | `acquire` / `release` / `unload` / `clear` / `set_budget` / `stats` | [asset/model/model_dispatcher.md](asset/model/model_dispatcher.md) |
+
+构建：六个 `.cpp` 已编入 `mylib_engine`（`src/engine/CMakeLists.txt` SOURCES 追加 + 按 D12 在 `rhi message runtime` 基础上追加 `parser`，其余不变）；使用方 `#include <engine/asset/model/model_dispatcher.h>` 并链接 `mylib_engine` 即可。

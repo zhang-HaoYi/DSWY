@@ -21,3 +21,4 @@ add_subdirectory(yolov8_demo)
 
 # 脚本管理器 —— AI::tool 多格式工具统一前端（三区终端客户端 / --server MCP stdio 服务）
 add_subdirectory(脚本管理器)
+add_subdirectory(云杼)

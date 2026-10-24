@@ -4,6 +4,7 @@
 #   r2：上下文宿主层 test_context_host（宿主功能）+ test_context_spike（实测探针）
 #   r4：runtime 接线 test_engine_runtime（注册表条目 + 引擎主循环）
 #   r5：ECS 全阶段 test_ecs（实体/存储/视图/系统调度/注册表条目，8 金标，纯 CPU 无门禁）
+#   r6：模型层 T6 test_model_dispatcher（分发器 13 基线 + pmx 增补 4 例，纯 CPU 无门禁）
 # 可执行程序统一输出至 build/tests/<构建类型>/engine
 # ==============================================================================
 
@@ -237,3 +238,28 @@ if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
         target_link_libraries(test_ecs PRIVATE d3d12 dxgi dxguid)
     endif()
 endif()
+
+# ------------------------------------------------------------------------------
+# r6 模型层 T6 验收测试（test_model_dispatcher）：模型分发器 13 条基线用例 +
+# 第四轮 pmx 增补（单模型 / 目录组 / 中文路径 UTF-8 / 空目录组）。纯 CPU
+# （模型解析 + 缓存分发），无 SDL/GUI/GPU 门禁——与 r1–r2/r5 同款无条件配置。
+# 链接口径：触达 modelDispatcher（engine 库内）+ file 模块路径工具（exe 旁
+# res 定位），engine 已 PUBLIC 传递 rhi message runtime parser，无需补链后端。
+# D15：构建后把 tests/engine/res/ 复制到 exe 旁 res/（与 config/language.h 的
+# exe_dir/res 惯例一致）；测试经 <exe_dir>/res/models 定位 fixture，中文目录
+# 名随 copy_directory 原样复制。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_model_dispatcher
+    SOURCES test_model_dispatcher.cpp
+    DEPENDS engine debug_test message
+)
+add_test(NAME test_model_dispatcher COMMAND test_model_dispatcher)
+# D15 res 复制规则：tests/engine/res → exe 旁 res/（仅追加，贴 tests/ai/tool
+# 的 add_custom_command(TARGET ... POST_BUILD copy_directory) 先例）
+add_custom_command(TARGET test_model_dispatcher POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/res"
+        "$<TARGET_FILE_DIR:test_model_dispatcher>/res"
+    COMMENT "复制 tests/engine/res 到测试输出目录（test_model_dispatcher）"
+)

@@ -37,6 +37,10 @@ res/
 !examples/docker-helper/res/docker-web.html
 # AI Tool 内联测试工具（测试目标用 file(COPY) 需要它；`res/` 规则无锚定会连带忽略 src/AI/tool/res/）
 !src/AI/tool/res/
+# engine 模型层测试资源（T6/D15 + 用户裁决 R-Q4-1：例外重包含、全部入库）；`res/` 规则无锚定会连带忽略 tests/engine/res/
+!tests/engine/res/
+# 自写 fixture cube.obj 被 `*.obj`（Compiled files）规则连带忽略，按名例外重包含
+!tests/engine/res/models/cube.obj
 
 # Backup files
 *.bak
