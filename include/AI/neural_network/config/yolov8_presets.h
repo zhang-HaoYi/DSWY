@@ -57,6 +57,10 @@ namespace AI::neural_network::yolov8::presets {
 // R1 选样键尺寸因子 size_select_gamma：预设**不预置该键**（缺省不配 = 0 关闭位级
 // 保旧）；demo 长跑实验臂经本 JSON 的 loss.params 加 "size_select_gamma": 0/0.5/1.0
 // 切换（经白名单透传分配器 configure，回环 serialize 同通路）。
+// behavior_rev 是本预设的语义锚点（2026-10-25 显式钉 "V1"，见 cqglw_taa_assigner.md
+// §5.9）：改任何分配器默认值前，先确认验收结论属于哪个 rev——默认值一变，未写该键的
+// 存量模型/配置行为即静默漂移；rev 把"没说的地方用哪套默认"钉成唯一版本号。V1 与今天
+// 的库默认逐值相同（显式写 V1 位级等价已由 15 套件金标证实），故本行是零行为纯锚点。
 // ============================================================================
 
 // ── 共享尾字面量：version + loss + connections（与通道无关，两版共用）──
@@ -64,7 +68,7 @@ namespace AI::neural_network::yolov8::presets {
 // 定义后紧接两份预设使用并立即 #undef，避免宏泄漏到包含方。
 #define MYLIB_YOLOV8_SHARED_TAIL R"(,
   "version": "1.0",
-  "loss": {"type": "yolov8", "params": {"assigner_type": "cqglw_taa", "beta": 2, "stage_a_score_ema": 0.9, "conflict_rule": "order", "min_pos_iou": 0.2, "denom_scope": "sample", "size_weighted_loss": 1}},
+  "loss": {"type": "yolov8", "params": {"assigner_type": "cqglw_taa", "behavior_rev": "V1", "beta": 2, "stage_a_score_ema": 0.9, "conflict_rule": "order", "min_pos_iou": 0.2, "denom_scope": "sample", "size_weighted_loss": 1}},
   "connections": [
     {"from": "conv_1", "to": "bn_1"},
     {"from": "bn_1", "to": "silu_1"},

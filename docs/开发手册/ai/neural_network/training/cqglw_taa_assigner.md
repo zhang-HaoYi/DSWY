@@ -27,7 +27,7 @@ CqglwTaaAssigner 派生自 [assigner.md](./assigner.md) 的 AssignerBase，类�
 | 分配接口与结果结构 | [assigner.md](./assigner.md) | Target、AssignerResult |
 | ρ² 计算 | core/ciou_geometry.h 的 ciou_center_dist2 | 与 loss 侧 CIoU 同一纯函数 |
 | 记忆切仓触发 | [../loss/yolov8_loss.md](../loss/yolov8_loss.md) | 按 target 的 FNV-1a 指纹调 switch_sample_memory |
-| 配置下发 | [../loss/yolov8_loss.md](../loss/yolov8_loss.md) 的 assigner_keys 白名单 | 24 个分配器键 |
+| 配置下发 | 本模块 `config_keys()` 权威键表（键表归位 C1，2026-10-25）；[../loss/yolov8_loss.md](../loss/yolov8_loss.md) 只按表透传/序列化，不再持有键名清单 | **25 键** = 24 分配器键 + behavior_rev |
 
 ⚠️ pred_boxes 的坐标口径与 [task_aligned_assigner.md](./task_aligned_assigner.md) 相同：四个值按 ltrb 边界使用（IoU、中心、面积都按角点解释），与 [assigner.md](./assigner.md) 注释的 xcycwh 口径冲突，以代码为准。
 
@@ -60,7 +60,7 @@ cqglw_taa_assigner.h
 
 | 组 | 成员 | 可变性 |
 |---|---|---|
-| 超参 24 键 | topk_、alpha_、beta_、eps_、negmax_threshold_、ema_alpha_、gtmin_、boost_ema_、soft_gamma_、soft_floor_、align_ema_、stage_a_score_ema_、conflict_rule_、falloff_boost_、greedy_fallback_、falloff_skip_starved_gt_、monitor_interval_、min_pos_iou_、size_select_gamma_、select_w_geo_gamma_、w_geo_boost_enable_、w_geo_boost_min_、w_geo_boost_qmin_、boost_no_align_dilute_ | 经 configure 修改 |
+| 超参 25 键 | topk_、alpha_、beta_、eps_、negmax_threshold_、ema_alpha_、gtmin_、boost_ema_、soft_gamma_、soft_floor_、align_ema_、stage_a_score_ema_、conflict_rule_、falloff_boost_、greedy_fallback_、falloff_skip_starved_gt_、monitor_interval_、min_pos_iou_、size_select_gamma_、select_w_geo_gamma_、w_geo_boost_enable_、w_geo_boost_min_、w_geo_boost_qmin_、boost_no_align_dilute_、behavior_rev_ | 经 configure 修改 |
 | 状态机与记忆 | ema_、last_neg_max_、q_ema_、q_align_、score_ema_、mem_store_、current_sample_key_、has_current_key_ | mutable，assign() 为 const 也更新 |
 | 诊断计数 | phase_switch_count_、phase_a_calls_、phase_b_calls_、fallback_calls_ 等 | mutable，只影响日志 |
 
@@ -84,7 +84,7 @@ mylib::result<AssignerResult> assign(
 void configure(const std::map<std::string, std::any>& params) override;
 ```
 
-24 个键的取值与校验（非法值拒收保默认）：
+25 个键的取值与校验（非法值拒收保默认）。权威键表 = 类内 `kKeySpecs`（`config_keys()` 返回，供 loss 过滤透传与序列化回环，键序即 serialize 输出序）：
 
 | 键 | 默认 | 值域与非法处理 |
 |---|---|---|
@@ -112,8 +112,9 @@ void configure(const std::map<std::string, std::any>& params) override;
 | w_geo_boost_min | 0.8 | [0,1]；越界拒收保 0.8；R-Geo w_geo 顶升门槛（居中程度）（R2 消费，R1 仅接入配置） |
 | w_geo_boost_qmin | 0.1 | [0,1)；>=1 使路径 2 永不命中无意义，越界拒收保 0.1；R-Geo w_geo 顶升最低 q_ema（须有正样本历史）（R2 消费，R1 仅接入配置） |
 | boost_no_align_dilute | true | bool；R-Geo q_ema 达标锚去 align_ratio 折损，false=保持折损（R2 消费，R1 仅接入配置） |
+| behavior_rev | "V1" | 默认值版本锚（§5.9）。只收 "V1"/"V2"（std::string 或 C 字面量），缺键 = "V1"；其余值（含 "v1"/"V3"/空串/类型不符）一律拒收保 "V1"，不报错不 panic |
 
-读取方式与 [task_aligned_assigner.md](./task_aligned_assigner.md) §4.3 相同：int/double、double/float、bool/int/double 三类 any_cast，类型不符静默忽略。缺键不动原值。
+读取方式与 [task_aligned_assigner.md](./task_aligned_assigner.md) §4.3 相同：int/double、double/float、bool/int/double 三类 any_cast，类型不符静默忽略。缺键不动原值（唯一例外见 behavior_rev：它显式出现时按 §5.9 播种未显式键）。
 
 ### 4.3 type 与参数访问器
 
@@ -121,7 +122,7 @@ void configure(const std::map<std::string, std::any>& params) override;
 std::string type() const override;   // "cqglw_taa"
 ```
 
-访问器两组。超参组：topk、alpha、beta、eps、negmax_threshold、ema_alpha、gtmin、boost_ema、soft_gamma、soft_floor、align_ema、stage_a_score_ema、conflict_rule、falloff_boost、greedy_fallback、falloff_skip_starved_gt、monitor_interval、min_pos_iou、size_select_gamma、select_w_geo_gamma、w_geo_boost_enable、w_geo_boost_min、w_geo_boost_qmin、boost_no_align_dilute。诊断组：phase_switch_count、phase_a_calls、in_phase_b、ema_value、q_ema_at、q_align_at、score_ema_at（记忆读数，未挂载或越界返回 -1）。无失败分支。
+访问器两组。超参组：topk、alpha、beta、eps、negmax_threshold、ema_alpha、gtmin、boost_ema、soft_gamma、soft_floor、align_ema、stage_a_score_ema、conflict_rule、falloff_boost、greedy_fallback、falloff_skip_starved_gt、monitor_interval、min_pos_iou、size_select_gamma、select_w_geo_gamma、w_geo_boost_enable、w_geo_boost_min、w_geo_boost_qmin、boost_no_align_dilute、behavior_rev（const std::string&，当前生效版本号）。诊断组：phase_switch_count、phase_a_calls、in_phase_b、ema_value、q_ema_at、q_align_at、score_ema_at（记忆读数，未挂载或越界返回 -1）。无失败分支。
 
 ### 4.4 switch_sample_memory
 
@@ -284,6 +285,41 @@ MONITOR 字段含 num_pos、IoU/soft/w_geo/t 均值、废框数、wgeo<0.25 死�
 
 **新增观测字段的落点**：只动 DiagCtx（成员 + note_* 内累加 + report 内格式串），assign() 主体不新增语句；既有探针需要读新字段时走 getter，不改日志格式。
 
+### 5.9 behavior_rev：默认值版本锚
+
+**动机（稀疏 config + 变化默认 = 静默漂移）**。一份模型 config 只记录「用户显式写的那几个键」，其余全靠库的当下默认值。外部官方模型（如 yolov8n-office）的 `loss.params` 甚至整个为空；现网训练产物也只记 7 个稀疏键。库默认值一改，同一个模型文件跑出来的行为就**静默变了**，而没有任何字段记录「没说的地方用的是哪套默认」。behavior_rev 就是给这件事钉版本号。
+
+**语义**：
+
+| 规则 | 内容 |
+|---|---|
+| 缺省（E2） | `behavior_rev` 缺键 = `"V1"`；V1 = 2026-10-19 R-Geo 定稿默认（冻结）。**不得改成"缺省最新"**——那会让所有历史模型静默漂移 |
+| 值域 | 只收 `"V1"`/`"V2"`（std::string 或 C 字面量）；其余（"v1"/"V3"/空串/类型不符）一律拒收保 `"V1"`，不报错不 panic |
+| 优先级链（E6，高→低） | cfg.assigner_params > TrainConfig 显式 > JSON loss.params 显式键 > **behavior_rev 展开** > 模块内建默认。实现上：configure 先按 rev 展开表播种「params 未显式给出」的键，再走既有 read_* 逐键覆盖——**显式键永远赢 rev** |
+| 播种时机 | **只在 behavior_rev 显式出现时播种**。缺键时不播种 ⇒ §4.2「缺键不动原值」的既有契约原样成立，且等效 rev=V1（成员内建默认即 V1 展开值）——这是 V1 位级保旧的关键：无 rev 键路径与本键引入前逐位相同 |
+| 只对 cqglw_taa 生效（E7） | task_aligned 的键表无此键 ⇒ loss 键表过滤后根本不透传：静默忽略、不报错、不半生效（不进累积 map、不进序列化） |
+| 选择哪个分配器不管（E8） | 默认 `assigner_type` 冻结，rev 管不到分配器选择；要动单独走显式变更，不许藏进 rev |
+| 序列化回环 | behavior_rev 在 params 显式出现过才写出（map-only 有才写）；写出后 parse→setup→serialize 逐字节回环，**V2 模型存盘不丢版本**（丢版本 = 读回退 V1，最隐蔽的倒退）。缺省不写：不写即缺省 V1，回环后仍缺省 V1 |
+| V2 现状（E3） | V2 为**占位未测试**：展开表与 V1 逐值相同，当前代码下 V1 与 V2 行为**逐位相同**（测试钉死）。等实验定型改值时必须同步改本节清单、§8.4 与预设置 |
+
+**V1 展开清单**（= 成员内建默认，cpp 内 `kRevV1Entries` 一处事实源；V2 占位记录与此逐值相同）：
+
+| 键 | V1 值 | 键 | V1 值 |
+|---|---|---|---|
+| topk | 13 | falloff_boost | 5.0 |
+| alpha | 0.5 | greedy_fallback | true |
+| beta | 6.0 | falloff_skip_starved_gt | false |
+| eps | 1e-9 | monitor_interval | 0 |
+| top_boost_negmax | 0.5 | stage_a_score_ema | 0.0 |
+| top_boost_ema | 0.9 | conflict_rule | "order" |
+| top_boost_gtmin | 0.5 | min_pos_iou | 0.0 |
+| boost_ema | 0.9 | size_select_gamma | 0.0 |
+| soft_gamma | 6.0 | select_w_geo_gamma | 1.0 |
+| soft_floor | 0.5 | w_geo_boost_enable | true |
+| align_ema | 0.9 | w_geo_boost_min / w_geo_boost_qmin / boost_no_align_dilute | 0.8 / 0.1 / true |
+
+**rev 与 E5 键表归位的关系**：rev 需要一个"属于自己的键表"当落点——25 键权威表（`kKeySpecs`）因此归位本模块；[../loss/yolov8_loss.md](../loss/yolov8_loss.md) 只按 `config_keys()` 透传与序列化，不再持有键名清单。behavior_rev 随该表自动进白名单/回环，无需 loss 侧特判。
+
 ## 6. 完整示例
 
 示例未在本环境编译，属源码推导。
@@ -433,6 +469,8 @@ R-Geo 使部分锚入选序改变 → 依赖具体分配结果的 hex 基线漂�
 
 ### 8.4 测试适配口径（开发者须知）
 
+历史基线现在有了唯一入口：`behavior_rev=V1`（§5.9）——复现"验收时刻的默认语义"不再靠记忆罗列开关。但注意 **V1 内部仍需显式关路径 2**（E2/E3：V1 就是 R-Geo 默认开的那套，遮蔽效应是 V1 语义的一部分，下表原样保留）。
+
 R-Geo 缺省开会对旧路径 1 金标产生遮蔽效应。新增/维护 soft 路径金标时：
 
 | 场景 | 适配 |
@@ -446,9 +484,11 @@ R-Geo 缺省开会对旧路径 1 金标产生遮蔽效应。新增/维护 soft �
 
 | 口径 | 数值 | 说明 |
 |------|------|------|
-| loss 白名单 `assigner_keys` | **29 键** | 前 24 分配器 + 末 5 loss 侧 |
-| 分配器键 | **24 键** | 19 键 R-Geo 前 + 5 键 R-Geo（select_w_geo_gamma / w_geo_boost_enable / w_geo_boost_min / w_geo_boost_qmin / boost_no_align_dilute） |
-| `k_map_only_keys`（serialize） | **24 键** | 与分配器键一致 |
+| 分配器键（本模块 `kKeySpecs` / `config_keys()`） | **25 键** | 19 键 R-Geo 前 + 5 键 R-Geo（select_w_geo_gamma / w_geo_boost_enable / w_geo_boost_min / w_geo_boost_qmin / boost_no_align_dilute）+ behavior_rev（2026-10-25 版本锚）。loss 侧透传白名单 = 分配器键表 + loss 5 键（cls_monitor_interval / pos_cls_denom / neg_cls_denom / denom_scope / size_weighted_loss），cqglw_taa 口径下即 **30 键**；task_aligned 自己的键表 = 4 键（topk/alpha/beta/eps） |
+| loss 侧 5 键 | **5 键** | 不属任何分配器键表，由 yolov8_loss 显式处理（读回成员 + 序列化成员值） |
+| 序列化分配器键 | 遍历 `assigner_->config_keys()` | 原硬编码 `k_map_only_keys`（24 键）已删；map_only 标志决定"由成员写"还是"从 map 取"（当前全部 map_only=true） |
+
+> 键表归位（C1）后，键名清单的唯一事实源 = 各分配器类内 `kKeySpecs`；本节数字随表走，改表必须同步本节。
 
 ### 8.6 诊断外提（2026-10-25，零行为重构）验证基线
 
@@ -474,4 +514,19 @@ test_yolov8_loss_multigt_dose test_yolov8_config test_yolov8_ciou_probe test_yol
 > 已知环境噪声：进程退出阶段线程池与日志管理存在间歇竞态，`test_yolov8_e2e` 偶发**用例全绿之后**在退出时 AV（0xC0000005）。判定只看 `[  PASSED  ]` 计数与用例级结果，**退出码不作判据**。
 >
 > 该重构后，新增诊断字段/新探针的成本从"改 assign() 主体 4 处 + 追时序"降到"只改 DiagCtx"；同时 §5.6 的时序表替代了原来需要通读 assign() 才能复原的跨步推理。
+
+### 8.7 behavior_rev + 键表归位（2026-10-25）验证基线
+
+改动范围：① 键表归位（C1）——24+1 键权威表 `kKeySpecs` 归位本模块（loss 硬编码 `assigner_keys[]`/`k_map_only_keys[]` 两数组删除，`AssignerBase` 增 `config_keys()` 自述接口，TaskAlignedAssigner 同步 4 键表）；② behavior_rev 版本锚（B1，§5.9）；③ 预设显式钉 V1。**分配算法、日志文本、状态机语句时序一字未动**。
+
+| 项 | 结果 |
+|---|---|
+| 15 套件用例数 | **260 / 260 绿** = §8.1 基线 248 + 新增 12（`test_assigner` 40→**48**：键表形状 / task_aligned 键表 / 缺省≡显式V1 / V2占位≡V1 / 显式覆盖 / 非法拒收 / 播种语义 / 三臂位级；`test_yolov8_config` 8→**12**：office 真实夹具 / 序列化回环 / task_aligned 忽略 / 预设钉 V1）。其余 13 套件与 §8.1 逐项一致（55/15/10/9/3/6/38/34/4/2/11/7/6） |
+| FNV 主金标 | `0xf14b8c5450fc0b08` 未漂移（test_batch_grad_scale 断言内含；mse_bs1 臂 `0x2d49d79615b0ae3d` 同绿 = 哈希机器旁证） |
+| hex 金标 | §8.3 四值原样通过（**未重标**：`41C81F2E` / `3C51A0B2`×2 / `41BB3824`） |
+| 探针源码 | **零改动**——13 个非宿主套件原文件直接编译运行；新增用例只进 `test_assigner.cpp` / `test_yolov8_config.cpp`（T5 指定宿主，未新建测试目标、未动 CMake） |
+| V1 位级守护口径 | FNV/hex 金标臂本身即**缺省 rev=V1 臂**（金标原值通过 = 缺省臂未变）；新增用例补「显式 V1 ≡ 缺省」「V2 ≡ V1」的分配器参数面 + 6 轮 assign 结果/状态逐位比对，构成完整证据链 |
+| 预设行为 | `YOLOV8N_JSON`/`YOLOV8_SMALL_JSON` 共享尾加 `"behavior_rev":"V1"` 后零行为（V1 播种值 = 内建默认，位级等价已证）；e2e 6/6 绿 |
+
+复跑清单与 §8.6 相同（可执行文件在 `build/tests/<Config>/neural_network/`）。
 

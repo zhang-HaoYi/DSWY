@@ -159,7 +159,25 @@ Ultralytics head 在 bottom-up 两处 concat 的第二入，与本库 `YOLOV8N_J
 
 ---
 
-## 7. 转化侧已踩坑（供复现排障）
+## 7. 外部模型的配置约定
+
+转化（或引入）外部官方模型时，config 的 `loss` 段有一组与库内预设不同的既成约定，**属外部约定不是缺陷**，排障时不要按预设口径误判：
+
+| 项 | 约定 | 含义 |
+|----|------|------|
+| `loss.params` | 通常为空 `{}`（如 `examples/yolov8_demo/res/models/yolov8n-office/yolov8n-office_config.json`） | `assigner_type` 与全部分配器键都落库默认；`behavior_rev` 因此缺省 = **"V1"**（转化时刻的库默认语义，见 [training/cqglw_taa_assigner.md](./training/cqglw_taa_assigner.md) §5.9） |
+| `operator_fusion` | 例：`false`（预设不写、默认 true） | 外部拓扑保持原样，不做库内融合折叠 |
+| `num_classes` / `dataset` | 例：`80` / 空 | 跟随外部模型自身口径，非预设的 `auto` |
+
+**behavior_rev 与外部模型的关系**：
+
+- **纯推理不受影响**：推理路径不构造 loss（`LossRegistry::create` 只有 `dag_trainer.cpp` / `trainer.cpp` 两个训练侧调用点，`src/AI/neural_network/inference/` 零命中），分配器根本不实例化 ⇒ 升级库不会改变纯推理结果。
+- **续训/微调会受影响**：续训走训练路径构造 loss，空 `loss.params` 意味着全部键落**当下**库默认。`behavior_rev` 缺省 V1 把这个"当下"钉成"转化时刻的默认语义"，升级库不会让续训行为静默漂移。
+- **复现某次历史续训**：在该模型 config 的 `loss.params` 里显式补 `"behavior_rev": "V1"`（或对应历史 rev），即可把"没说的地方用哪套默认"固定下来随模型走（config 会随 `*_config.json` 与 ONNX metadata `mylib_config` 两种落盘产物携带该键）。
+
+---
+
+## 8. 转化侧已踩坑（供复现排障）
 
 | # | 症状 | 原因 | 处理 |
 |---|------|------|------|
@@ -169,7 +187,7 @@ Ultralytics head 在 bottom-up 两处 concat 的第二入，与本库 `YOLOV8N_J
 
 ---
 
-## 8. 源码索引
+## 9. 源码索引
 
 | 主题 | 位置 |
 |------|------|

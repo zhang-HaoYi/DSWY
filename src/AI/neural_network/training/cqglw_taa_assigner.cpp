@@ -45,18 +45,111 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace AI::neural_network::training {
+
+namespace {
+
+// ─── behavior_rev 展开表（T2）───
+// V1 = 2026-10-19 R-Geo 定稿默认（冻结，逐值 = 成员内建默认）；作为"V1 到底等于什么"
+// 的可读凭证。V2 = 占位未测试：**与 V1 完全同值**（E3：当前代码下 V1 与 V2 行为必须
+// 逐位相同），等实验定型改值时必须同时改手册 §8.4 与预设置。
+// t 类型标签与 configure 的读型一一对应：0=float（read_float 兼容 double/float）、
+// 1=bool、2=int、3=std::string（conflict_rule 同款字符串读法）。
+struct RevKV { const char* key; int t; double f; bool b; int i; const char* s; };
+struct RevDefaults { const char* rev; const RevKV* kv; size_t count; };
+
+constexpr RevKV kRevV1Entries[] = {
+    // 顺序与 kKeySpecs 前 24 键一致（behavior_rev 自身不入展开表）
+    {"topk", 2, 0.0, false, 13, nullptr},
+    {"alpha", 0, 0.5, false, 0, nullptr},
+    {"beta", 0, 6.0, false, 0, nullptr},
+    {"eps", 0, 1e-9, false, 0, nullptr},
+    {"top_boost_negmax", 0, 0.5, false, 0, nullptr},
+    {"top_boost_ema", 0, 0.9, false, 0, nullptr},
+    {"top_boost_gtmin", 0, 0.5, false, 0, nullptr},
+    {"boost_ema", 0, 0.9, false, 0, nullptr},
+    {"soft_gamma", 0, 6.0, false, 0, nullptr},
+    {"soft_floor", 0, 0.5, false, 0, nullptr},
+    {"align_ema", 0, 0.9, false, 0, nullptr},
+    {"falloff_boost", 0, 5.0, false, 0, nullptr},
+    {"greedy_fallback", 1, 0.0, true, 0, nullptr},
+    {"falloff_skip_starved_gt", 1, 0.0, false, 0, nullptr},
+    {"monitor_interval", 2, 0.0, false, 0, nullptr},
+    {"stage_a_score_ema", 0, 0.0, false, 0, nullptr},
+    {"conflict_rule", 3, 0.0, false, 0, "order"},
+    {"min_pos_iou", 0, 0.0, false, 0, nullptr},
+    {"size_select_gamma", 0, 0.0, false, 0, nullptr},
+    {"select_w_geo_gamma", 0, 1.0, false, 0, nullptr},
+    {"w_geo_boost_enable", 1, 0.0, true, 0, nullptr},
+    {"w_geo_boost_min", 0, 0.8, false, 0, nullptr},
+    {"w_geo_boost_qmin", 0, 0.1, false, 0, nullptr},
+    {"boost_no_align_dilute", 1, 0.0, true, 0, nullptr},
+};
+
+// V2 占位记录：与 V1 逐值相同（未测试，不得引入任何行为改动）。改值时同步手册 §8.4。
+constexpr RevKV kRevV2Entries[] = {
+    {"topk", 2, 0.0, false, 13, nullptr},
+    {"alpha", 0, 0.5, false, 0, nullptr},
+    {"beta", 0, 6.0, false, 0, nullptr},
+    {"eps", 0, 1e-9, false, 0, nullptr},
+    {"top_boost_negmax", 0, 0.5, false, 0, nullptr},
+    {"top_boost_ema", 0, 0.9, false, 0, nullptr},
+    {"top_boost_gtmin", 0, 0.5, false, 0, nullptr},
+    {"boost_ema", 0, 0.9, false, 0, nullptr},
+    {"soft_gamma", 0, 6.0, false, 0, nullptr},
+    {"soft_floor", 0, 0.5, false, 0, nullptr},
+    {"align_ema", 0, 0.9, false, 0, nullptr},
+    {"falloff_boost", 0, 5.0, false, 0, nullptr},
+    {"greedy_fallback", 1, 0.0, true, 0, nullptr},
+    {"falloff_skip_starved_gt", 1, 0.0, false, 0, nullptr},
+    {"monitor_interval", 2, 0.0, false, 0, nullptr},
+    {"stage_a_score_ema", 0, 0.0, false, 0, nullptr},
+    {"conflict_rule", 3, 0.0, false, 0, "order"},
+    {"min_pos_iou", 0, 0.0, false, 0, nullptr},
+    {"size_select_gamma", 0, 0.0, false, 0, nullptr},
+    {"select_w_geo_gamma", 0, 1.0, false, 0, nullptr},
+    {"w_geo_boost_enable", 1, 0.0, true, 0, nullptr},
+    {"w_geo_boost_min", 0, 0.8, false, 0, nullptr},
+    {"w_geo_boost_qmin", 0, 0.1, false, 0, nullptr},
+    {"boost_no_align_dilute", 1, 0.0, true, 0, nullptr},
+};
+
+constexpr RevDefaults kRevs[] = {
+    {"V1", kRevV1Entries, std::size(kRevV1Entries)},
+    {"V2", kRevV2Entries, std::size(kRevV2Entries)},
+};
+
+// rev → 展开 map（typed std::any，喂给 configure 既有 read_int/read_float/read_bool/
+// conflict_rule 读型）。调用前 behavior_rev 已被拒收到 "V1"/"V2"，查不到返回空表兜底。
+std::map<std::string, std::any> rev_defaults(const std::string& rev) {
+    std::map<std::string, std::any> m;
+    for (const auto& r : kRevs) {
+        if (rev != r.rev) continue;
+        for (size_t k = 0; k < r.count; ++k) {
+            const RevKV& e = r.kv[k];
+            switch (e.t) {
+                case 0:  m[e.key] = static_cast<float>(e.f); break;
+                case 1:  m[e.key] = e.b; break;
+                case 2:  m[e.key] = e.i; break;
+                default: m[e.key] = std::string(e.s ? e.s : ""); break;
+            }
+        }
+        break;
+    }
+    return m;
+}
+
+} // namespace
 
 // ─── configure：从参数 map 读取配置 ───
 //
 // 【可调常量审计（配置驱动完备性，逐项结论）】
-// 用户可调参数（下列 24 键）全部经 configure + yolov8_loss 白名单 assigner_keys 下发
-// （R2 2026-10-07 白名单已补齐 = 29 键中的 24 个分配器键，与本清单逐项一致；
-//  +min_pos_iou 为第 18 个分配器键，+size_select_gamma 为第 19 个（R1），
-//  +select_w_geo_gamma/w_geo_boost_enable/w_geo_boost_min/w_geo_boost_qmin/
-//  boost_no_align_dilute 为第 20-24 个（R-Geo R1），白名单/序列化两数组同步 +5）：
-//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / stage_a_score_ema / conflict_rule / falloff_boost / falloff_skip_starved_gt / monitor_interval / min_pos_iou / size_select_gamma / select_w_geo_gamma / w_geo_boost_enable / w_geo_boost_min / w_geo_boost_qmin / boost_no_align_dilute
+// 用户可调参数（下列 25 键 = 24 分配器键 + behavior_rev）权威表已归位到类内
+// kKeySpecs（T1 C1，2026-10-25）——loss 只按 config_keys() 透传/序列化，不再持有
+// 键名清单；键名清单不再由 yolov8_loss.cpp 硬编码数组给出：
+//   topk / alpha / beta / eps / top_boost_negmax / top_boost_ema / top_boost_gtmin / greedy_fallback / boost_ema / soft_gamma / soft_floor / align_ema / stage_a_score_ema / conflict_rule / falloff_boost / falloff_skip_starved_gt / monitor_interval / min_pos_iou / size_select_gamma / select_w_geo_gamma / w_geo_boost_enable / w_geo_boost_min / w_geo_boost_qmin / boost_no_align_dilute / behavior_rev
 // 源码内其余字面量逐一判定为**不开放**（理由如下，勿改）：
 //   • geo_weight 的 gt_diag² ≤ eps_ 退化判断 —— 复用可配置成员 eps_（非字面量）✓
 //   • 阶段A soft 基准门 `!(best_gt > 0.0f)`（assign 内）—— 数学护栏·不开放：
@@ -75,8 +168,36 @@ namespace AI::neural_network::training {
 //   • soft_b == 1.0f 顶升判定 —— 诊断插桩的精确相等比较，非阈值；
 //   • w_geo 的 clamp(0,1)、EMA 初值 1.0（门关语义）—— 数学/状态机定义本身。
 void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) {
+    // ─── behavior_rev：默认值版本锚（T2；生效顺序 = E6 优先级链）───
+    // ① 解析新键：缺键 = "V1"；值域只收 "V1"/"V2"，其余（含类型不符）拒收保 "V1"。
+    // ② rev 播种**只在 behavior_rev 显式出现时**发生：把展开表里「params 未显式给出」
+    //    的键播成该 rev 的默认值（显式键后由下方 read_* 覆盖 —— 显式键永远赢 rev）。
+    //    缺键不播种 ⇒ 保持"缺键不动原值"的既有契约，等效 rev=V1（内建默认即 V1 展开
+    //    值）——这是 V1 位级保旧的关键：无 rev 键路径与本键引入前逐位相同。
+    //    非法 rev 按拒收后的 "V1" 播种（"拒收保 V1" 含播种语义）。
+    const std::map<std::string, std::any>* src = &params;
+    std::map<std::string, std::any> rev_seeded;
+    {
+        auto it = params.find("behavior_rev");
+        std::string v;
+        bool got = false;
+        if (it != params.end()) {
+            try { v = std::any_cast<std::string>(it->second); got = true; } catch (...) {
+                try {
+                    const char* s = std::any_cast<const char*>(it->second);
+                    if (s) { v = s; got = true; }
+                } catch (...) {}
+            }
+        }
+        behavior_rev_ = (got && (v == "V1" || v == "V2")) ? v : std::string("V1");
+        if (it != params.end()) {   // 显式出现（含非法值）才播种
+            rev_seeded = rev_defaults(behavior_rev_);
+            for (const auto& kv : params) rev_seeded[kv.first] = kv.second;   // 显式键覆盖 rev
+            src = &rev_seeded;   // 下方全部 read_* 改从合并表读（显式值原样在内）
+        }
+    }
     auto read_int = [&](const std::string& key, int& out) {
-        auto it = params.find(key);
+        auto it = src->find(key);
         if (it != params.end()) {
             try {
                 if (auto p = std::any_cast<int>(&it->second)) out = *p;
@@ -85,7 +206,7 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
         }
     };
     auto read_float = [&](const std::string& key, float& out) {
-        auto it = params.find(key);
+        auto it = src->find(key);
         if (it != params.end()) {
             // 兼容 double（config_parser 存 JSON number 为 double）与 float（代码路径）
             try { out = (float)std::any_cast<double>(it->second); } catch (...) {
@@ -94,7 +215,7 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
         }
     };
     auto read_bool = [&](const std::string& key, bool& out) {
-        auto it = params.find(key);
+        auto it = src->find(key);
         if (it != params.end()) {
             try {
                 if (auto p = std::any_cast<bool>(&it->second)) out = *p;
@@ -135,7 +256,7 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     {
         // conflict_rule：仅收 "order"/"iou"（std::string 与 C 字面量两型）；
         // 键缺失不动；非法值（含类型不符/拒收态）一律保 "order"。
-        auto it = params.find("conflict_rule");
+        auto it = src->find("conflict_rule");
         if (it != params.end()) {
             std::string v;
             bool got = false;
@@ -1179,6 +1300,14 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     }
 
     return mylib::result<AssignerResult>::success(std::move(result));
+}
+
+// ─── 配置键权威表（T1 C1：config_keys() 由类内 kKeySpecs 一次性转换）───
+// 调用侧（Yolov8Loss）用它做过滤累积与 serialize 回环，不再持有键名清单。
+
+const std::vector<AssignerKeySpec>& CqglwTaaAssigner::config_keys() const {
+    static const std::vector<AssignerKeySpec> v(std::begin(kKeySpecs), std::end(kKeySpecs));
+    return v;
 }
 
 // ─── 类型标识 ───

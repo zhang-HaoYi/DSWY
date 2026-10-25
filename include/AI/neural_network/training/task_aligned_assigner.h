@@ -47,6 +47,11 @@ public:
 
     std::string type() const override;
 
+    // ─── 配置键权威表（键表归位 C1：本分配器 configure 实际认 4 键）───
+    // 调用方（Yolov8Loss）只按此表透传/序列化，不再持有键名清单；behavior_rev
+    // 不在表内 ⇒ loss 键表过滤后静默忽略该键（E7：rev 只对 cqglw_taa 生效）。
+    const std::vector<AssignerKeySpec>& config_keys() const override;
+
     // ─── 参数访问 ───
     int topk() const { return topk_; }
     float alpha() const { return alpha_; }
@@ -56,6 +61,16 @@ public:
     static std::vector<Target> parse_tensor_targets(const Tensor& target_tensor);
 
 private:
+    // ─── 配置键权威表（T1 C1；config_keys() 由此转换）───
+    // 与 configure 实际读取的键逐字一致（read_int topk / read_float alpha,beta,eps）；
+    // map_only 恒 true：调用方无对应成员，只经累积 map 透传与回环。
+    static constexpr AssignerKeySpec kKeySpecs[] = {
+        {"topk", true, "每 GT 正样本上限；int 或 double 截断"},
+        {"alpha", true, "分类分数指数（align = score^α · iou^β）"},
+        {"beta", true, "IoU 指数"},
+        {"eps", true, "数值稳定常量"},
+    };
+
     int topk_ = 13;      // 每个 GT 选取的 top-k 正样本数
     float alpha_ = 0.5f; // 分类分数指数
     float beta_ = 6.0f;  // IoU 指数

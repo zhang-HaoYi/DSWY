@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace AI::neural_network::training {
 
@@ -225,6 +226,13 @@ std::vector<Target> TaskAlignedAssigner::parse_tensor_targets(const Tensor& targ
         targets.push_back(t);
     }
     return targets;
+}
+
+// ─── 配置键权威表（T1 C1：config_keys() 由类内 kKeySpecs 一次性转换）───
+
+const std::vector<AssignerKeySpec>& TaskAlignedAssigner::config_keys() const {
+    static const std::vector<AssignerKeySpec> v(std::begin(kKeySpecs), std::end(kKeySpecs));
+    return v;
 }
 
 // ─── 类型标识 ───

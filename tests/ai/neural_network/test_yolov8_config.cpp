@@ -13,6 +13,9 @@
 #include "AI/neural_network/builder/network_builder.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/registry/builtin_registry.h"
+#include "AI/neural_network/loss/yolov8_loss.h"
+#include "AI/neural_network/training/cqglw_taa_assigner.h"
+#include "AI/neural_network/training/task_aligned_assigner.h"
 #include "AI/neural_network/operators/conv2d_operator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/silu_operator.h"
@@ -33,6 +36,10 @@
 #include <random>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <any>
+
+#include <nlohmann/json.hpp>
 
 using namespace AI::neural_network;
 using namespace AI::neural_network::operators;
@@ -348,6 +355,201 @@ DEBUG_TEST_F(yolov8_config_fixture, forward_propagation_detect_head) {
 
     auto out = detect->forward_multi(inputs);
     DEBUG_EXPECT_TRUE(out.ok());
+}
+
+// ==============================================================================
+// behavior_rev 配置面（T2/T3/T5；loss 层）——office 夹具 / 序列化回环 /
+// task_aligned 静默忽略（E7）/ 预设钉 V1 守护
+// 依据：手册 cqglw_taa_assigner.md §5.9；E2 缺省 V1、E3 V1≡V2、E6 显式键永远赢。
+// ==============================================================================
+
+namespace {
+
+using AI::neural_network::loss::Yolov8Loss;
+using AI::neural_network::training::CqglwTaaAssigner;
+using AI::neural_network::training::Target;
+
+// 一轮 assign 的位级比对（两分配器各自全新、调用序列相同 ⇒ 结果必须逐位一致）
+void expect_assign_bitwise_identical(AI::neural_network::training::AssignerBase& a,
+                                     AI::neural_network::training::AssignerBase& b) {
+    std::vector<std::pair<float, float>> centers = {{0.45f, 0.45f}, {0.55f, 0.55f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.42f, 0.42f, 0.48f, 0.48f}, {0.405f, 0.405f, 0.595f, 0.595f}};
+    std::vector<std::vector<float>> scores = {{2.1f}, {-1.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f}};
+    auto ra = a.assign(centers, boxes, scores, gts);
+    auto rb = b.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(ra.ok() && rb.ok());
+    const auto& A = ra.value();
+    const auto& B = rb.value();
+    DEBUG_EXPECT_TRUE(A.num_pos == B.num_pos);
+    for (size_t i = 0; i < A.target_classes.size(); ++i) {
+        DEBUG_EXPECT_TRUE(A.target_classes[i] == B.target_classes[i]);
+        DEBUG_EXPECT_TRUE(A.target_gt_inds[i] == B.target_gt_inds[i]);
+        DEBUG_EXPECT_TRUE(A.target_scores[i] == B.target_scores[i]);    // 精确 ==（位级）
+        DEBUG_EXPECT_TRUE(A.target_weights[i] == B.target_weights[i]);
+    }
+}
+
+// 核对 cqglw_taa 分配器全部键落在 V1 缺省（与全新实例逐值精确相等）
+void expect_cqglw_assigner_is_v1_defaults(CqglwTaaAssigner& a) {
+    CqglwTaaAssigner fresh;
+    DEBUG_EXPECT_TRUE(a.topk() == fresh.topk());
+    DEBUG_EXPECT_TRUE(a.alpha() == fresh.alpha());
+    DEBUG_EXPECT_TRUE(a.beta() == fresh.beta());
+    DEBUG_EXPECT_TRUE(a.eps() == fresh.eps());
+    DEBUG_EXPECT_TRUE(a.negmax_threshold() == fresh.negmax_threshold());
+    DEBUG_EXPECT_TRUE(a.ema_alpha() == fresh.ema_alpha());
+    DEBUG_EXPECT_TRUE(a.gtmin() == fresh.gtmin());
+    DEBUG_EXPECT_TRUE(a.boost_ema() == fresh.boost_ema());
+    DEBUG_EXPECT_TRUE(a.soft_gamma() == fresh.soft_gamma());
+    DEBUG_EXPECT_TRUE(a.soft_floor() == fresh.soft_floor());
+    DEBUG_EXPECT_TRUE(a.align_ema() == fresh.align_ema());
+    DEBUG_EXPECT_TRUE(a.stage_a_score_ema() == fresh.stage_a_score_ema());
+    DEBUG_EXPECT_TRUE(a.conflict_rule() == fresh.conflict_rule());
+    DEBUG_EXPECT_TRUE(a.falloff_boost() == fresh.falloff_boost());
+    DEBUG_EXPECT_TRUE(a.greedy_fallback() == fresh.greedy_fallback());
+    DEBUG_EXPECT_TRUE(a.falloff_skip_starved_gt() == fresh.falloff_skip_starved_gt());
+    DEBUG_EXPECT_TRUE(a.monitor_interval() == fresh.monitor_interval());
+    DEBUG_EXPECT_TRUE(a.min_pos_iou() == fresh.min_pos_iou());
+    DEBUG_EXPECT_TRUE(a.size_select_gamma() == fresh.size_select_gamma());
+    DEBUG_EXPECT_TRUE(a.select_w_geo_gamma() == fresh.select_w_geo_gamma());
+    DEBUG_EXPECT_TRUE(a.w_geo_boost_enable() == fresh.w_geo_boost_enable());
+    DEBUG_EXPECT_TRUE(a.w_geo_boost_min() == fresh.w_geo_boost_min());
+    DEBUG_EXPECT_TRUE(a.w_geo_boost_qmin() == fresh.w_geo_boost_qmin());
+    DEBUG_EXPECT_TRUE(a.boost_no_align_dilute() == fresh.boost_no_align_dilute());
+    DEBUG_EXPECT_STREQ(a.behavior_rev().c_str(), "V1");
+}
+
+} // namespace
+
+// 9. office 夹具（外部官方模型，真实文件）：yolov8n-office_config.json 的 loss.params
+//    是空的（assigner_type 与 25 键一个都没写）⇒ 一切落默认 = behavior_rev V1。
+//    断言：setup 后分配器参数面 ≡ V1 缺省臂 + 一轮 assign 结果与 V1 臂逐位一致。
+//    （这正是 rev 要保护的对象：稀疏 config + 变化默认 = 静默漂移，见 §5.9）
+DEBUG_TEST_F(yolov8_config_fixture, loss_office_config_defaults_to_v1) {
+    const std::string office = std::string(SOURCE_DIR) +
+        "/examples/yolov8_demo/res/models/yolov8n-office/yolov8n-office_config.json";
+    auto parsed = ConfigParser::parse_network(office);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok()) return;
+    auto& cfg = parsed.value();
+    DEBUG_EXPECT_STREQ(cfg.loss.type.c_str(), "yolov8");
+    DEBUG_EXPECT_TRUE(cfg.loss.params.empty());   // 外部官方模型：空 params 通例（事实 3）
+
+    Yolov8Loss office_loss;
+    DEBUG_EXPECT_TRUE(office_loss.setup(cfg.loss.params).ok());
+    auto* oa = dynamic_cast<CqglwTaaAssigner*>(office_loss.assigner().get());
+    DEBUG_EXPECT_TRUE(oa != nullptr);
+    if (!oa) return;
+    DEBUG_EXPECT_STREQ(office_loss.assigner_type().c_str(), "cqglw_taa");
+    expect_cqglw_assigner_is_v1_defaults(*oa);
+
+    // 一轮 assign 与 V1 缺省臂逐位一致
+    CqglwTaaAssigner v1_arm;
+    expect_assign_bitwise_identical(*oa, v1_arm);
+}
+
+// 10. 序列化回环（最隐蔽倒退的守护）：rev="V2" 存 serialize_config → parse → 新实例
+//     setup → 二次 serialize 逐字节一致 + 读回仍 "V2"。缺省实例反向钉子：未注入
+//     behavior_rev 时 serialize 不含该键（缺省 V1 无需写出，回环后仍缺省 V1）。
+DEBUG_TEST_F(yolov8_config_fixture, loss_behavior_rev_serialize_roundtrip) {
+    AI::neural_network::ensure_built_in_registered();
+    std::map<std::string, std::any> p;
+    p["assigner_type"] = std::string("cqglw_taa");
+    p["behavior_rev"] = std::string("V2");
+    Yolov8Loss l;
+    DEBUG_EXPECT_TRUE(l.setup(p).ok());
+    auto s1 = l.serialize_config();
+    DEBUG_EXPECT_TRUE(s1.ok());
+    DEBUG_EXPECT_TRUE(s1.value().find("\"behavior_rev\":\"V2\"") != std::string::npos);
+    auto* cq = dynamic_cast<CqglwTaaAssigner*>(l.assigner().get());
+    DEBUG_EXPECT_TRUE(cq != nullptr);
+    if (cq) DEBUG_EXPECT_STREQ(cq->behavior_rev().c_str(), "V2");
+
+    // parse（nlohmann 真 JSON 解析，模拟 checkpoint 恢复路径）→ 重建 → 逐字节一致
+    auto j = nlohmann::json::parse(s1.value(), nullptr, false);
+    DEBUG_EXPECT_TRUE(j.is_object());
+    std::map<std::string, std::any> rp;
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        if (it.value().is_string())       rp[it.key()] = it.value().get<std::string>();
+        else if (it.value().is_boolean()) rp[it.key()] = it.value().get<bool>();
+        else if (it.value().is_number_integer()) rp[it.key()] = it.value().get<int>();
+        else if (it.value().is_number_float())   rp[it.key()] = it.value().get<double>();
+    }
+    DEBUG_EXPECT_EQ(rp.count("behavior_rev"), size_t(1));
+    Yolov8Loss l2;
+    DEBUG_EXPECT_TRUE(l2.setup(rp).ok());
+    auto s2 = l2.serialize_config();
+    DEBUG_EXPECT_TRUE(s2.ok());
+    DEBUG_EXPECT_TRUE(s2.value() == s1.value());   // 逐字节一致（V2 不丢版本）
+    auto* cq2 = dynamic_cast<CqglwTaaAssigner*>(l2.assigner().get());
+    DEBUG_EXPECT_TRUE(cq2 != nullptr);
+    if (cq2) DEBUG_EXPECT_STREQ(cq2->behavior_rev().c_str(), "V2");
+
+    // 缺省反向钉子：不带 rev 的实例 serialize 不含 behavior_rev（map-only 有才写）
+    Yolov8Loss ldef;
+    std::map<std::string, std::any> pd;
+    pd["assigner_type"] = std::string("cqglw_taa");
+    DEBUG_EXPECT_TRUE(ldef.setup(pd).ok());
+    auto sd = ldef.serialize_config();
+    DEBUG_EXPECT_TRUE(sd.ok());
+    DEBUG_EXPECT_TRUE(sd.value().find("\"behavior_rev\"") == std::string::npos);
+}
+
+// 11. E7：assigner_type=task_aligned 时 behavior_rev 静默忽略——不报错、不半生效
+//     （键表过滤：task_aligned 的 config_keys() 无此键 ⇒ 不透传、不序列化）。
+DEBUG_TEST_F(yolov8_config_fixture, loss_task_aligned_ignores_behavior_rev) {
+    AI::neural_network::ensure_built_in_registered();
+    std::map<std::string, std::any> p;
+    p["assigner_type"] = std::string("task_aligned");
+    p["behavior_rev"] = std::string("V2");
+    p["topk"] = 7;
+    Yolov8Loss l;
+    DEBUG_EXPECT_TRUE(l.setup(p).ok());   // 不报错
+    DEBUG_EXPECT_STREQ(l.assigner_type().c_str(), "task_aligned");
+    auto* ta = dynamic_cast<AI::neural_network::training::TaskAlignedAssigner*>(
+        l.assigner().get());
+    DEBUG_EXPECT_TRUE(ta != nullptr);
+    if (ta) DEBUG_EXPECT_EQ(ta->topk(), 7);   // 显式键照常生效（rev 不干扰其它键）
+
+    // 不半生效：序列化里不得出现 behavior_rev（未被任何键表认领 ⇒ 不进累积 map）
+    auto s = l.serialize_config();
+    DEBUG_EXPECT_TRUE(s.ok());
+    DEBUG_EXPECT_TRUE(s.value().find("\"behavior_rev\"") == std::string::npos);
+}
+
+// 12. T3 预设钉 V1 守护：YOLOV8N_JSON 预设的 loss.params 必须显式带
+//     behavior_rev="V1"（语义锚点，防有人误删）；经 ConfigParser 解析后 setup
+//     读回 behavior_rev()=="V1"（预设 → 白名单透传 → configure 全链路通）。
+DEBUG_TEST_F(yolov8_config_fixture, loss_preset_pins_behavior_rev_v1) {
+    auto j = nlohmann::json::parse(AI::neural_network::yolov8::presets::YOLOV8N_JSON,
+                                   nullptr, false);
+    DEBUG_EXPECT_TRUE(j.is_object());
+    if (!j.is_object()) return;
+    DEBUG_EXPECT_TRUE(j.contains("loss"));
+    DEBUG_EXPECT_TRUE(j["loss"].contains("params"));
+    DEBUG_EXPECT_TRUE(j["loss"]["params"].contains("behavior_rev"));
+    if (j["loss"]["params"].contains("behavior_rev")) {
+        DEBUG_EXPECT_STREQ(j["loss"]["params"]["behavior_rev"].get<std::string>().c_str(),
+                           "V1");
+    }
+
+    // 全链路：预设 JSON → 临时文件 → ConfigParser → loss.params → setup → 读回 V1
+    const std::string path = write_temp_config();
+    DEBUG_EXPECT_FALSE(path.empty());
+    auto parsed = ConfigParser::parse_network(path);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (parsed.ok()) {
+        AI::neural_network::ensure_built_in_registered();
+        Yolov8Loss loss;
+        DEBUG_EXPECT_TRUE(loss.setup(parsed.value().loss.params).ok());
+        auto* cq = dynamic_cast<CqglwTaaAssigner*>(loss.assigner().get());
+        DEBUG_EXPECT_TRUE(cq != nullptr);
+        if (cq) DEBUG_EXPECT_STREQ(cq->behavior_rev().c_str(), "V1");
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 
 // ==============================================================================

@@ -70,7 +70,8 @@ public:
 
     // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
     // 核心六键 + 非分母运行键（assigner_type/cls_loss_on_negatives/block_order）
-    // + setup 白名单 assigner_keys 24 键（成员键写当前生效值、map 键有才写）
+    // + loss 侧 5 成员键（写当前生效值）+ 分配器键（按 assigner_->config_keys()
+    // 权威表遍历，map_only 键从累积 map 有才写——键表归位 C1，本文件不持有键名清单）
     mylib::result<std::string> serialize_config() const override;
 
     // ─── 尺寸加权乘子（前向/梯度两路共同单一源；mode = size_weighted_loss 键值）───
@@ -265,10 +266,13 @@ private:
     // 缺键保留旧值——与白名单键 setup_assigner_params_ 的累积语义一致。
     // 配置驱动：JSON build 期设的类型不会被后续不带该键的 setup 打回内建默认。
     std::string setup_assigner_type_ = "cqglw_taa";
-    // 分配器白名单参数的**累积**结果（跨 setup 调用保留，同名键新值覆盖旧值）。
+    // 分配器参数的**累积**结果（跨 setup 调用保留，同名键新值覆盖旧值）。
     // setup 可被多次调用（DAGTrainer::build 注入 JSON loss.params → run() 再覆盖注入），
     // 而每次都新建分配器；不累积则二次调用不带的 JSON 键（alpha/topk/eps/greedy_fallback…）
     // 会被静默丢弃。每次创建分配器后用本成员（合并后）configure。
+    // 过滤口径（键表归位 C1）：分配器键按当前生效分配器 config_keys() 权威表 +
+    // loss 侧 5 键（cls_monitor_interval/pos_cls_denom/neg_cls_denom/denom_scope/
+    // size_weighted_loss）累积，本文件不持有分配器键名清单。
     std::map<std::string, std::any> setup_assigner_params_;
 
     // ─── 分配链路可观测事件计数（累计不复位；对外只读 getter 见 public）───

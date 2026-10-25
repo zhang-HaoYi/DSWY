@@ -81,7 +81,7 @@ inline constexpr char YOLOV8_SMALL_JSON[];
 | 段 | 内容 |
 |---|---|
 | `version` | `"1.0"` |
-| `loss` | `{"type": "yolov8", "params": {"assigner_type": "cqglw_taa", "beta": 2, "stage_a_score_ema": 0.9, "conflict_rule": "order", "min_pos_iou": 0.2, "denom_scope": "sample", "size_weighted_loss": 1}}` |
+| `loss` | `{"type": "yolov8", "params": {"assigner_type": "cqglw_taa", "behavior_rev": "V1", "beta": 2, "stage_a_score_ema": 0.9, "conflict_rule": "order", "min_pos_iou": 0.2, "denom_scope": "sample", "size_weighted_loss": 1}}` |
 | `connections` | 42 条连接，含 backbone 链 19 条与 head 23 条 |
 
 loss 参数注释（预设校准结论）：
@@ -89,6 +89,7 @@ loss 参数注释（预设校准结论）：
 | 参数 | 预设值 | 说明 |
 |---|---|---|
 | `assigner_type` | `cqglw_taa` | 经 [../registry/assigner_registry.md](../registry/assigner_registry.md) 下发分配器 `configure` |
+| `behavior_rev` | `"V1"` | **语义锚点**（2026-10-25）：钉"没说的地方用哪套默认"= 2026-10-19 R-Geo 定稿默认，见 [../training/cqglw_taa_assigner.md](../training/cqglw_taa_assigner.md) §5.9。改任何分配器默认值前先确认验收结论属于哪个 rev；V1 与库内建默认逐值相同，本键是零行为纯锚点 |
 | `beta` | `2` | 分配器模块默认 6，预设校准为 2，减缓阶段 B 换人 |
 | `stage_a_score_ema` | `0.9` | 缺省 0 = 关；阶段 A 选样键 EMA |
 | `conflict_rule` | `"order"` | 缺省 `order`（序号先到先得）；`iou` 为诊断臂 |
@@ -96,7 +97,7 @@ loss 参数注释（预设校准结论）：
 | `denom_scope` | `"sample"` | 缺省 `sample`（位级保旧）；`batch` 为批级共享分母两遍协议 |
 | `size_weighted_loss` | `1` | 缺省 0 = 关（位级保旧）；1 温和 sqrt 尺寸加权，2 激进 area |
 
-未预置的键 `size_select_gamma`（缺省不配 = 0 关闭）可在 `loss.params` 中按需添加，经白名单透传分配器 `configure`。白名单 24 键（19 分配器键 + 5 个 loss 侧键）与 `yolov8_loss.cpp` 的 `assigner_keys` 白名单逐字一致。
+未预置的键 `size_select_gamma`（缺省不配 = 0 关闭）可在 `loss.params` 中按需添加，经白名单透传分配器 `configure`。键名权威表（键表归位 C1，2026-10-25）= 各分配器类内 `kKeySpecs`：cqglw_taa **25 键**（24 分配器键 + `behavior_rev`）+ loss 侧 5 键（cls_monitor_interval / pos_cls_denom / neg_cls_denom / denom_scope / size_weighted_loss），cqglw 口径透传白名单即 30 键；`yolov8_loss.cpp` 只按 `config_keys()` 透传/序列化，不再持有键名清单。
 
 > ⚠️ 预设三键 `stage_a_score_ema`、`min_pos_iou`、`size_weighted_loss` 是 demo 长跑验收口径，改任一值即离开该口径。
 

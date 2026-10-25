@@ -195,7 +195,7 @@
 //     落选」的零监督区负样本（is_cand 额外要求 IoU>0 ⇒ 恰把目标负样本排除）。
 //     只影响 6b 步负样本权重填充，正样本/兜底/状态机一律不动。
 //
-// 参数（configure 键，24 键全开）：
+// 参数（configure 键，25 键全开：24 分配器键 + behavior_rev；权威表见类内 kKeySpecs）：
 //   topk(13) alpha(0.5) beta(6.0) eps(1e-9)
 //   top_boost_negmax(0.5) top_boost_ema(0.9) top_boost_gtmin(0.5) greedy_fallback(true)
 //   boost_ema(0.9) soft_gamma(6.0)（阶段A soft 质量分层幂次 γ）
@@ -248,6 +248,14 @@
 //     **R2 消费，R1 仅接入配置**）
 //   boost_no_align_dilute(true)（R-Geo q_ema 达标锚去 align_ratio 折损：false =
 //     保持折损；**R2 消费，R1 仅接入配置**）
+//   behavior_rev("V1")（默认值版本锚：给"没说的地方用哪套默认"钉版本号，防稀疏
+//     config + 库默认值漂移的静默行为变更。值域只收 "V1"/"V2"，缺键 = "V1"，
+//     其余（含类型不符）拒收保 "V1"。生效顺序 = E6 优先级链：显式键 > rev 展开 >
+//     内建默认——configure 先按 rev 展开表播种「params 未显式给出」的键，再走既有
+//     read_*（显式键永远赢）。**缺键不播种**：保持"缺键不动原值"的既有契约，
+//     等效 rev=V1（内建默认即 V1 展开值）。V1 = 2026-10-19 R-Geo 定稿默认（冻结）；
+//     V2 = 占位未测试，当前与 V1 逐值相同（E3：当前代码下两 rev 行为逐位相同）。
+//     serialize 必须回环写出（否则 V2 模型存盘后丢版本，读回退 V1）。详见手册 §5.9）
 //
 // 设计约束：
 // - 全程 mylib::result，不抛异常
@@ -285,6 +293,15 @@ public:
     void configure(const std::map<std::string, std::any>& params) override;
 
     std::string type() const override;
+
+    // ─── 配置键权威表（键表归位 C1：25 键 = 24 分配器键 + behavior_rev）───
+    // loss 只按此表透传/序列化，不再持有键名清单（E5：cqglw_taa 的配置只属于它自己）。
+    // 顺序与历史 yolov8_loss.cpp 的 assigner_keys[] 白名单前 24 键逐字一致
+    // （behavior_rev 追加在末尾），serialize 输出序由此决定（存量键逐字节兼容）。
+    const std::vector<AssignerKeySpec>& config_keys() const override;
+
+    // ─── behavior_rev 访问（默认值版本锚；缺省 "V1"，见 §5.9）───
+    const std::string& behavior_rev() const { return behavior_rev_; }
 
     // ─── 参数访问（供测试断言）───
     int topk() const { return topk_; }
@@ -402,6 +419,39 @@ private:
     // 输出文本、打印顺序、计数器语义与拆分前逐字节一致（探针不改即用）。
     struct DiagCtx;
 
+    // ─── 配置键权威表（T1 C1；config_keys() 由此转换，供 loss 透传/序列化与手册核对）───
+    // map_only 恒 true：Yolov8Loss 不持有这些键的成员，只经 setup_assigner_params_
+    // 累积并由 serialize_config「有才写」回环。顺序 = 历史 assigner_keys[] 前 24 键
+    // 逐字一致 + behavior_rev 末尾追加（保 serialize 逐字节兼容）。doc 列 = 手册 §4.2
+    // 一处事实源；校验逻辑不在表内（仍留 configure 原有分支，避免"搬家变重构"）。
+    static constexpr AssignerKeySpec kKeySpecs[] = {
+        {"topk", true, "每 GT 正样本上限；int 或 double 截断，不校验"},
+        {"alpha", true, "分类分数指数（align = score^α · iou^β）"},
+        {"beta", true, "IoU 指数"},
+        {"eps", true, "数值稳定常量（亦作 gt_diag² 退化阈值）"},
+        {"top_boost_negmax", true, "阶段B 开门阈值（ema_ < 此值进阶段B）"},
+        {"top_boost_ema", true, "negMax EMA 惯性 α"},
+        {"top_boost_gtmin", true, "阶段B 顶升门槛 gtmin（soft = min(1, q/gtmin)）"},
+        {"boost_ema", true, "q_ema 持续质量记忆惯性 β"},
+        {"soft_gamma", true, "阶段A soft 质量分层幂次 γ（<=0 拒收保 6.0）"},
+        {"soft_floor", true, "阶段A soft 线性下限系数（[0,1]；0=关闭下限）"},
+        {"align_ema", true, "阶段B 选样键滑窗惯性 λ（[0,1)；0=关闭滑窗）"},
+        {"falloff_boost", true, "负样本 q_ema 加权系数 k（>=1；1=关闭）"},
+        {"greedy_fallback", true, "逐 GT 贪心兜底开关"},
+        {"falloff_skip_starved_gt", true, "R3b 饥饿 GT 中心区负样本豁免 falloff 加权"},
+        {"monitor_interval", true, "分配聚合监控节流（>=0；0=关闭零日志）"},
+        {"stage_a_score_ema", true, "阶段A 选样键 score EMA 惯性 λ（[0,1)；0=关闭）"},
+        {"conflict_rule", true, "冲突归属规则（只收 order/iou；非法拒收保 order）"},
+        {"min_pos_iou", true, "正样本 IoU 下限（[0,1]；0=关闭）"},
+        {"size_select_gamma", true, "R1 选样键尺寸因子幂次 γ（>=0；0=关闭）"},
+        {"select_w_geo_gamma", true, "R-Geo 选样键 w_geo 幂次 γ（>=0；1.0=线性乘）"},
+        {"w_geo_boost_enable", true, "R-Geo 阶段B soft=1 的 w_geo 门开关（路径2）"},
+        {"w_geo_boost_min", true, "R-Geo w_geo 顶升门槛——居中程度（[0,1]）"},
+        {"w_geo_boost_qmin", true, "R-Geo w_geo 顶升最低 q_ema（[0,1)）"},
+        {"boost_no_align_dilute", true, "R-Geo 路径1 达标锚去 align_ratio 折损"},
+        {"behavior_rev", true, "默认值版本锚：只收 V1/V2，缺省 V1，非法拒收保 V1"},
+    };
+
     // ─── 选择阶段参数 ───
     int topk_ = 13;             // 每 GT 选取的 top-k 正样本数
     float alpha_ = 0.5f;        // 分类分数指数（align = score^α · iou^β）
@@ -429,6 +479,12 @@ private:
     float w_geo_boost_min_ = 0.8f;      // R-Geo w_geo 顶升门槛（居中程度；默认 0.8）
     float w_geo_boost_qmin_ = 0.1f;     // R-Geo w_geo 顶升最低 q_ema（风险规避：须有正样本历史；默认 0.1）
     bool boost_no_align_dilute_ = true; // R-Geo q_ema 达标锚去 align_ratio 折损（默认 true；false=保持折损）
+    // ─── behavior_rev：默认值版本锚（T2；E6 优先级链 cfg.assigner_params > TrainConfig
+    // 显式 > JSON loss.params 显式键 > behavior_rev 展开 > 模块内建默认——显式键永远赢
+    // rev）。"V1" = 2026-10-19 R-Geo 定稿默认（冻结，与本组内建默认逐值相同）；
+    // "V2" = 占位未测试（当前与 V1 同值，E3 要求两 rev 行为逐位相同）。只对本分配器
+    // 生效：键表过滤使 task_aligned 臂静默忽略该键（E7）。行为详解见手册 §5.9。
+    std::string behavior_rev_ = "V1";
 
     // ─── 状态机（mutable：assign() 为 const）───
     mutable float ema_ = 1.0f;           // negMax 的 EMA；初值 1.0 = 门关，保护前期

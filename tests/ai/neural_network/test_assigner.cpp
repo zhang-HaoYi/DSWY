@@ -1371,6 +1371,288 @@ DEBUG_TEST_F(assigner_fixture, cqglw_neg_falloff_weights_by_q_ema) {
 }
 
 // ==============================================================================
+// behavior_rev：默认值版本锚（T2；E2 缺省 V1 / E3 V1≡V2 / E6 显式键永远赢）
+// ==============================================================================
+
+namespace {
+
+// 全部 25 键访问器逐一比对（精确 ==：两条路径都来自同一组 float/bool/int 字面量，
+// any_cast 链保位 ⇒ 精确相等即位级相等，不用容差掩盖漂移）
+void expect_assigner_params_identical(const CqglwTaaAssigner& a, const CqglwTaaAssigner& b) {
+    DEBUG_EXPECT_TRUE(a.topk() == b.topk());
+    DEBUG_EXPECT_TRUE(a.alpha() == b.alpha());
+    DEBUG_EXPECT_TRUE(a.beta() == b.beta());
+    DEBUG_EXPECT_TRUE(a.eps() == b.eps());
+    DEBUG_EXPECT_TRUE(a.negmax_threshold() == b.negmax_threshold());
+    DEBUG_EXPECT_TRUE(a.ema_alpha() == b.ema_alpha());
+    DEBUG_EXPECT_TRUE(a.gtmin() == b.gtmin());
+    DEBUG_EXPECT_TRUE(a.boost_ema() == b.boost_ema());
+    DEBUG_EXPECT_TRUE(a.soft_gamma() == b.soft_gamma());
+    DEBUG_EXPECT_TRUE(a.soft_floor() == b.soft_floor());
+    DEBUG_EXPECT_TRUE(a.align_ema() == b.align_ema());
+    DEBUG_EXPECT_TRUE(a.stage_a_score_ema() == b.stage_a_score_ema());
+    DEBUG_EXPECT_TRUE(a.conflict_rule() == b.conflict_rule());
+    DEBUG_EXPECT_TRUE(a.falloff_boost() == b.falloff_boost());
+    DEBUG_EXPECT_TRUE(a.greedy_fallback() == b.greedy_fallback());
+    DEBUG_EXPECT_TRUE(a.falloff_skip_starved_gt() == b.falloff_skip_starved_gt());
+    DEBUG_EXPECT_TRUE(a.monitor_interval() == b.monitor_interval());
+    DEBUG_EXPECT_TRUE(a.min_pos_iou() == b.min_pos_iou());
+    DEBUG_EXPECT_TRUE(a.size_select_gamma() == b.size_select_gamma());
+    DEBUG_EXPECT_TRUE(a.select_w_geo_gamma() == b.select_w_geo_gamma());
+    DEBUG_EXPECT_TRUE(a.w_geo_boost_enable() == b.w_geo_boost_enable());
+    DEBUG_EXPECT_TRUE(a.w_geo_boost_min() == b.w_geo_boost_min());
+    DEBUG_EXPECT_TRUE(a.w_geo_boost_qmin() == b.w_geo_boost_qmin());
+    DEBUG_EXPECT_TRUE(a.boost_no_align_dilute() == b.boost_no_align_dilute());
+    // 注：behavior_rev 不在参数面比对内——V1 臂与 V2 臂的 rev 标识本身不同（V1 vs V2
+    // 是预期），E3 要求相同的是**参数与行为**；rev 标识相等与否由各用例单独断言。
+}
+
+// 全部访问器 == 全新实例内建默认（= V1 展开值的可执行核对）
+void expect_assigner_params_are_v1_defaults(const CqglwTaaAssigner& a) {
+    CqglwTaaAssigner fresh;
+    expect_assigner_params_identical(a, fresh);
+    DEBUG_EXPECT_STREQ(a.behavior_rev().c_str(), "V1");
+}
+
+// 状态机+记忆读数逐一比对（位级：assign 调用序列相同 ⇒ 状态演化必须逐位一致）
+void expect_assigner_state_identical(const CqglwTaaAssigner& a, const CqglwTaaAssigner& b,
+                                     size_t n) {
+    DEBUG_EXPECT_TRUE(a.phase_switch_count() == b.phase_switch_count());
+    DEBUG_EXPECT_TRUE(a.phase_a_calls() == b.phase_a_calls());
+    DEBUG_EXPECT_TRUE(a.in_phase_b() == b.in_phase_b());
+    DEBUG_EXPECT_TRUE(a.ema_value() == b.ema_value());
+    for (size_t i = 0; i < n; ++i) {
+        DEBUG_EXPECT_TRUE(a.q_ema_at(i) == b.q_ema_at(i));
+        DEBUG_EXPECT_TRUE(a.q_align_at(i) == b.q_align_at(i));
+    }
+}
+
+// 6 轮状态演化场景（4 锚 2 GT：两锚在 GT0、一锚在 GT1、一锚在外——覆盖候选/落选/
+// 负样本衰减/兜底不触发的常规路径；第 4 轮起把 anchor2 中心移出 GT1 诱发记忆衰减）
+void run_state_evolution(CqglwTaaAssigner& a) {
+    std::vector<std::pair<float, float>> centers = {
+        {0.45f, 0.45f}, {0.55f, 0.55f}, {0.80f, 0.80f}, {0.10f, 0.10f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.42f, 0.42f, 0.48f, 0.48f},    // GT0 内小框（低 IoU 高 conf 臂见 scores）
+        {0.405f, 0.405f, 0.595f, 0.595f},// GT0 内大框（高 IoU）
+        {0.70f, 0.70f, 0.95f, 0.95f},    // GT1 内
+        {0.05f, 0.05f, 0.15f, 0.15f},    // 两 GT 外（恒负样本）
+    };
+    std::vector<std::vector<float>> scores = {{2.1f}, {-1.0f}, {0.7f}, {3.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f},
+                               Target{1, 0.7f, 0.7f, 0.95f, 0.95f}};
+    for (int r = 0; r < 6; ++r) {
+        if (r == 3) centers[2] = {0.10f, 0.10f};   // anchor2 移出 GT1 → 掉出正样本集
+        auto rr = a.assign(centers, boxes, scores, gts);
+        DEBUG_EXPECT_TRUE(rr.ok());
+    }
+}
+
+} // namespace
+
+// 1. 键表形状：25 键（24 分配器键 + behavior_rev 末尾）、顺序固定、map_only 恒 true。
+//    顺序是 serialize 输出序的事实源——被意外重排会改变回环 JSON 逐字节形态，此处钉死。
+DEBUG_TEST_F(assigner_fixture, cqglw_config_keys_table_shape) {
+    CqglwTaaAssigner a;
+    const auto& keys = a.config_keys();
+    DEBUG_EXPECT_EQ(keys.size(), static_cast<size_t>(25));
+    const char* expect_order[] = {
+        "topk", "alpha", "beta", "eps", "top_boost_negmax", "top_boost_ema",
+        "top_boost_gtmin", "boost_ema", "soft_gamma", "soft_floor", "align_ema",
+        "falloff_boost", "greedy_fallback", "falloff_skip_starved_gt",
+        "monitor_interval", "stage_a_score_ema", "conflict_rule", "min_pos_iou",
+        "size_select_gamma", "select_w_geo_gamma", "w_geo_boost_enable",
+        "w_geo_boost_min", "w_geo_boost_qmin", "boost_no_align_dilute",
+        "behavior_rev"};
+    for (size_t i = 0; i < 25; ++i) {
+        DEBUG_EXPECT_STREQ(keys[i].name, expect_order[i]);
+        DEBUG_EXPECT_TRUE(keys[i].map_only);      // loss 无对应成员，序列化从累积 map 取
+        DEBUG_EXPECT_TRUE(keys[i].doc != nullptr && keys[i].doc[0] != '\0');
+    }
+}
+
+// 2. TaskAlignedAssigner 自己的键表 = configure 实际认的 4 键；behavior_rev 不在表内
+//    ⇒ loss 键表过滤后静默忽略该键（E7 的键表侧证据）。
+DEBUG_TEST_F(assigner_fixture, task_aligned_config_keys_four_and_no_rev) {
+    TaskAlignedAssigner t;
+    const auto& keys = t.config_keys();
+    DEBUG_EXPECT_EQ(keys.size(), static_cast<size_t>(4));
+    DEBUG_EXPECT_STREQ(keys[0].name, "topk");
+    DEBUG_EXPECT_STREQ(keys[1].name, "alpha");
+    DEBUG_EXPECT_STREQ(keys[2].name, "beta");
+    DEBUG_EXPECT_STREQ(keys[3].name, "eps");
+    for (const auto& k : keys) DEBUG_EXPECT_TRUE(k.map_only);
+
+    // E7 分配器侧：configure 收到 behavior_rev 静默忽略、不报错、不半生效
+    std::map<std::string, std::any> p;
+    p["behavior_rev"] = std::string("V2");
+    p["topk"] = 7;
+    t.configure(p);
+    DEBUG_EXPECT_EQ(t.topk(), 7);                        // 显式键照常生效
+    DEBUG_EXPECT_TRUE(t.alpha() == TaskAlignedAssigner().alpha());   // 其余不动
+    DEBUG_EXPECT_TRUE(t.beta() == TaskAlignedAssigner().beta());
+}
+
+// 3. 缺省 = V1；显式 "V1" 与缺省逐位相同（E2：缺省不得改成"缺省最新"）
+DEBUG_TEST_F(assigner_fixture, cqglw_behavior_rev_default_and_explicit_v1_equal) {
+    CqglwTaaAssigner def;
+    DEBUG_EXPECT_STREQ(def.behavior_rev().c_str(), "V1");   // 缺省 V1
+
+    CqglwTaaAssigner v1;
+    std::map<std::string, std::any> p;
+    p["behavior_rev"] = std::string("V1");
+    v1.configure(p);
+    expect_assigner_params_are_v1_defaults(v1);
+    expect_assigner_params_identical(def, v1);              // 参数面：显式 V1 ≡ 缺省（位级）
+    DEBUG_EXPECT_TRUE(def.behavior_rev() == v1.behavior_rev());   // rev 标识同为 "V1"
+}
+
+// 4. E3：V2 占位记录与 V1 逐值相同 ⇒ 当前代码下两 rev 行为必须逐位相同
+DEBUG_TEST_F(assigner_fixture, cqglw_behavior_rev_v2_placeholder_equals_v1) {
+    CqglwTaaAssigner v1, v2;
+    std::map<std::string, std::any> p1;
+    p1["behavior_rev"] = std::string("V1");
+    v1.configure(p1);
+    std::map<std::string, std::any> p2;
+    p2["behavior_rev"] = std::string("V2");
+    v2.configure(p2);
+    DEBUG_EXPECT_STREQ(v2.behavior_rev().c_str(), "V2");    // rev 本身被接受并记录
+    expect_assigner_params_identical(v1, v2);               // 参数面逐位相同
+
+    // 行为面：同调用序列 6 轮 assign（含状态机/记忆演化）结果与状态逐位相同
+    run_state_evolution(v1);
+    run_state_evolution(v2);
+    DEBUG_EXPECT_TRUE(v1.phase_a_calls() == 6);             // 场景确实跑了 6 轮
+    expect_assigner_state_identical(v1, v2, 4);
+}
+
+// 5. E6 显式覆盖优先：rev 播种后显式键永远赢（显式值经 read_* + 值域校验落地）
+DEBUG_TEST_F(assigner_fixture, cqglw_behavior_rev_explicit_key_wins) {
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p;
+    p["behavior_rev"] = std::string("V2");
+    p["w_geo_boost_enable"] = false;      // bool 显式键
+    p["topk"] = 5;                        // int 显式键
+    p["soft_gamma"] = 3.5;                // double 显式键
+    p["conflict_rule"] = std::string("iou");   // 字符串显式键
+    a.configure(p);
+    DEBUG_EXPECT_TRUE(!a.w_geo_boost_enable());   // 显式值赢 rev 展开（V2 展开为 true）
+    DEBUG_EXPECT_EQ(a.topk(), 5);
+    DEBUG_EXPECT_TRUE(a.soft_gamma() == 3.5f);
+    DEBUG_EXPECT_STREQ(a.conflict_rule().c_str(), "iou");
+    // 未显式给出的键落 rev 展开值（= V1/V2 默认）
+    DEBUG_EXPECT_TRUE(a.select_w_geo_gamma() == 1.0f);
+    DEBUG_EXPECT_TRUE(a.boost_no_align_dilute());
+}
+
+// 6. 非法 rev 拒收保 "V1"：大小写/未知版本/空串/类型不符一律拒收，且不 panic
+DEBUG_TEST_F(assigner_fixture, cqglw_behavior_rev_illegal_rejected) {
+    for (const char* bad : {"v1", "V3", "", "v2", "1"}) {
+        CqglwTaaAssigner a;
+        std::map<std::string, std::any> p;
+        p["behavior_rev"] = std::string(bad);
+        a.configure(p);
+        DEBUG_EXPECT_STREQ(a.behavior_rev().c_str(), "V1");   // 拒收保 V1
+        expect_assigner_params_are_v1_defaults(a);
+    }
+    // 类型不符（int）同样拒收保 V1，不抛异常
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> pi;
+    pi["behavior_rev"] = 42;
+    a.configure(pi);
+    DEBUG_EXPECT_STREQ(a.behavior_rev().c_str(), "V1");
+    // std::string / const char* 两型均可收（conflict_rule 同款先例）
+    CqglwTaaAssigner b;
+    std::map<std::string, std::any> pc;
+    pc["behavior_rev"] = "V2";
+    b.configure(pc);
+    DEBUG_EXPECT_STREQ(b.behavior_rev().c_str(), "V2");
+}
+
+// 7. rev 播种语义：显式 rev 出现时，展开表把「params 未显式给出」的键拨回该 rev 默认
+//    ——陈旧成员值被覆盖（这正是"给没说的地方钉默认"的可执行定义；与 §4.2「缺键不动
+//    原值」的既有契约不冲突：缺 behavior_rev 键时根本不播种）。
+DEBUG_TEST_F(assigner_fixture, cqglw_behavior_rev_seeds_stale_members) {
+    CqglwTaaAssigner a;
+    std::map<std::string, std::any> p1;
+    p1["topk"] = 9;
+    p1["soft_gamma"] = 2.0;
+    a.configure(p1);
+    DEBUG_EXPECT_EQ(a.topk(), 9);
+    DEBUG_EXPECT_TRUE(a.soft_gamma() == 2.0f);
+
+    // 不带 behavior_rev 的二次 configure：未提及键保持旧值（既有契约不变）
+    std::map<std::string, std::any> p2;
+    p2["greedy_fallback"] = false;
+    a.configure(p2);
+    DEBUG_EXPECT_EQ(a.topk(), 9);                          // 跨调用存活
+    DEBUG_EXPECT_TRUE(a.soft_gamma() == 2.0f);
+    DEBUG_EXPECT_TRUE(!a.greedy_fallback());
+
+    // 显式 rev：未提及键播回 rev 展开值（陈旧 9/2.0 被覆盖），显式键仍赢
+    std::map<std::string, std::any> p3;
+    p3["behavior_rev"] = std::string("V1");
+    a.configure(p3);
+    DEBUG_EXPECT_EQ(a.topk(), 13);                         // 播回 V1 默认
+    DEBUG_EXPECT_TRUE(a.soft_gamma() == 6.0f);
+    DEBUG_EXPECT_TRUE(a.greedy_fallback());                // 播回 V1 默认 true
+    DEBUG_EXPECT_STREQ(a.behavior_rev().c_str(), "V1");
+}
+
+// 8. V1 位级守护（分配器层）：缺省臂 / 显式 V1 臂 / 显式 V2 臂——同调用序列下
+//    assign 结果向量与状态机/记忆读数逐位相同。loss 链路的 FNV/hex 金标臂即缺省臂
+//    本身（15 套件原样跑），本用例补上"显式 V1 ≡ 缺省"的直接位级证据。
+DEBUG_TEST_F(assigner_fixture, cqglw_behavior_rev_arms_bitwise_identical) {
+    CqglwTaaAssigner def, v1, v2;
+    std::map<std::string, std::any> p1;
+    p1["behavior_rev"] = std::string("V1");
+    v1.configure(p1);
+    std::map<std::string, std::any> p2;
+    p2["behavior_rev"] = std::string("V2");
+    v2.configure(p2);
+    expect_assigner_params_identical(def, v1);
+    expect_assigner_params_identical(def, v2);
+
+    run_state_evolution(def);
+    run_state_evolution(v1);
+    run_state_evolution(v2);
+    DEBUG_EXPECT_TRUE(def.phase_a_calls() == 6);           // 三臂都真跑了 6 轮
+
+    // 场景有区分力：状态确实演化了（记忆挂载、非全零），不是"空转比空转"
+    DEBUG_EXPECT_TRUE(def.q_ema_at(0) > 0.0f);
+    expect_assigner_state_identical(def, v1, 4);
+    expect_assigner_state_identical(def, v2, 4);
+
+    // 结果向量逐位比对（几何/分数再跑一轮取结果；三臂状态已同步 ⇒ 结果必须一致）
+    std::vector<std::pair<float, float>> centers = {
+        {0.45f, 0.45f}, {0.55f, 0.55f}, {0.80f, 0.80f}, {0.10f, 0.10f}};
+    std::vector<std::array<float, 4>> boxes = {
+        {0.42f, 0.42f, 0.48f, 0.48f}, {0.405f, 0.405f, 0.595f, 0.595f},
+        {0.70f, 0.70f, 0.95f, 0.95f}, {0.05f, 0.05f, 0.15f, 0.15f}};
+    std::vector<std::vector<float>> scores = {{2.1f}, {-1.0f}, {0.7f}, {3.0f}};
+    std::vector<Target> gts = {Target{0, 0.4f, 0.4f, 0.6f, 0.6f},
+                               Target{1, 0.7f, 0.7f, 0.95f, 0.95f}};
+    auto rd = def.assign(centers, boxes, scores, gts);
+    auto r1 = v1.assign(centers, boxes, scores, gts);
+    auto r2 = v2.assign(centers, boxes, scores, gts);
+    DEBUG_EXPECT_TRUE(rd.ok() && r1.ok() && r2.ok());
+    const auto& ad = rd.value();
+    const auto& a1 = r1.value();
+    const auto& a2 = r2.value();
+    DEBUG_EXPECT_TRUE(ad.num_pos == a1.num_pos && ad.num_pos == a2.num_pos);
+    for (size_t i = 0; i < ad.target_classes.size(); ++i) {
+        DEBUG_EXPECT_TRUE(ad.target_classes[i] == a1.target_classes[i]);
+        DEBUG_EXPECT_TRUE(ad.target_classes[i] == a2.target_classes[i]);
+        DEBUG_EXPECT_TRUE(ad.target_gt_inds[i] == a1.target_gt_inds[i]);
+        DEBUG_EXPECT_TRUE(ad.target_gt_inds[i] == a2.target_gt_inds[i]);
+        DEBUG_EXPECT_TRUE(ad.target_scores[i] == a1.target_scores[i]);   // 精确 ==（位级）
+        DEBUG_EXPECT_TRUE(ad.target_scores[i] == a2.target_scores[i]);
+        DEBUG_EXPECT_TRUE(ad.target_weights[i] == a1.target_weights[i]);
+        DEBUG_EXPECT_TRUE(ad.target_weights[i] == a2.target_weights[i]);
+    }
+}
+
+// ==============================================================================
 // main 入口
 // ==============================================================================
 

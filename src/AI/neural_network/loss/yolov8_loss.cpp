@@ -106,6 +106,30 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
         } catch (...) {}
     }
     const std::string& assigner_type = setup_assigner_type_;   // 将要使用的类型（告警里同用）
+    // ── 分配器创建（键表归位 C1 后上移：先有分配器，才知道它认哪些键）──
+    // 告警文本、失败分支与拆分前逐字一致；后续 5 个 loss 侧键读回不打印任何东西 ⇒
+    // 告警打印的相对次序不受重排影响。创建失败沿用旧分配器的语义不变（[P2-4]）。
+    bool assigner_created = false;
+    if (registry::AssignerRegistry::has_assigner(assigner_type)) {
+        auto created = registry::AssignerRegistry::create(assigner_type);
+        if (created.ok()) {
+            assigner_ = created.value();
+            assigner_created = true;
+        } else {
+            // [P2-4] 创建失败不再静默沿用上一个分配器：响亮告警并报出实际回退类型
+            print(MES::_war,
+                  "[yolov8_loss] 分配器 '{}' 创建失败（{}），沿用当前分配器 '{}'——"
+                  "实际生效分配器与请求不一致，分配语义已静默回退",
+                  assigner_type, created.message(),
+                  assigner_ ? assigner_->type() : std::string("<空>"));
+        }
+    } else {
+        // [P2-4] 类型未注册：构造默认是 task_aligned（或上次 setup 留下的分配器）
+        print(MES::_war,
+              "[yolov8_loss] 分配器类型 '{}' 未注册，回退实际分配器 '{}'——"
+              "请确认 builtin_registry 已注册该类型，否则分配语义与配置不符",
+              assigner_type, assigner_ ? assigner_->type() : std::string("<空>"));
+    }
     // 收集分配器专用参数（选择/对齐 + CQGLW_TAA 状态机；不读裸 top_boost —— 行为开关 = 换 assigner_type）
     //
     // 【累积语义，勿改回局部 map】setup 可能被多次调用（DAGTrainer::build 用 JSON
@@ -114,33 +138,28 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
     // 二次调用不带的 JSON 键（alpha/topk/eps/greedy_fallback…）会被静默丢弃。
     // 故累积到成员 setup_assigner_params_（同名键新值覆盖旧值），每次创建后用合并结果
     // configure，build 期 JSON 键与 run 期覆盖键同时生效。
-    const char* assigner_keys[] = {"topk", "alpha", "beta", "eps",
-                                   "top_boost_negmax", "top_boost_ema", "top_boost_gtmin",
-                                   "boost_ema", "soft_gamma", "soft_floor",
-                                   "align_ema", "falloff_boost",
-                                   "greedy_fallback", "falloff_skip_starved_gt",
-                                   "monitor_interval",
-                                   "stage_a_score_ema", "conflict_rule",
-                                   "min_pos_iou",
-                                   "size_select_gamma",
-                                   "select_w_geo_gamma",
-                                   "w_geo_boost_enable",
-                                   "w_geo_boost_min",
-                                   "w_geo_boost_qmin",
-                                   "boost_no_align_dilute",
-                                   "cls_monitor_interval",
-                                   "pos_cls_denom",
-                                   "neg_cls_denom",
-                                   "denom_scope",
-                                   "size_weighted_loss"};   // 29 键：前 24 键为分配器键（仅透传 configure，loss 不读回；R2 2026-10-07 补
-                                                     // stage_a_score_ema/conflict_rule、补 min_pos_iou，与 cqglw 审计 19 键对齐；
-                                                     // R1 +size_select_gamma 为第 19 个分配器键；R-Geo R1 +5 键（select_w_geo_gamma/
-                                                     // w_geo_boost_enable/w_geo_boost_min/w_geo_boost_qmin/boost_no_align_dilute）为第 20-24 个）、
-                                                     // 末五键为 loss 侧键
-                                                     //（accumulate 供下方读回；分配器 configure 忽略未知键）
-    for (const char* kv : assigner_keys) {
-        auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
-        if (aw != params.end()) setup_assigner_params_[kv] = aw->second;   // 累积：新值覆盖旧值
+    //
+    // 【键表归位 C1，2026-10-25】白名单不再由本文件硬编码数组给出：分配器键按当前生效
+    // 分配器的 config_keys() 权威表过滤累积（表在各分配器派生类，loss 只透传，E5）；
+    // loss 侧 5 键不属任何分配器键表，仍由本文件显式处理。behavior_rev 随 cqglw_taa
+    // 键表自动透传（task_aligned 键表无此键 ⇒ 静默忽略，E7）。
+    {
+        // loss 侧 5 键（accumulate 供下方读回；分配器 configure 忽略未知键）
+        static const char* kLossSideKeys[] = {"cls_monitor_interval", "pos_cls_denom",
+                                              "neg_cls_denom", "denom_scope",
+                                              "size_weighted_loss"};
+        for (const char* kv : kLossSideKeys) {
+            auto aw = params.find(kv);   // 注意：不复用外层 it，避免遮蔽
+            if (aw != params.end()) setup_assigner_params_[kv] = aw->second;   // 累积：新值覆盖旧值
+        }
+        // 分配器键：按当前生效分配器的权威键表过滤累积（创建失败且从未有过分配器时
+        // 无键可累积——与旧行为的差异仅限"从未创建过分配器 + 类型非法"这一错误配置场景）
+        if (assigner_) {
+            for (const auto& ks : assigner_->config_keys()) {
+                auto aw = params.find(ks.name);
+                if (aw != params.end()) setup_assigner_params_[ks.name] = aw->second;
+            }
+        }
     }
     // cls 逐锚监控节流（从白名单累积结果读回：build 期 JSON 与 run 期覆盖注入都生效，
     // 缺键保留旧值——与其余白名单键同款累积语义）。0=关闭（默认）；<0 非法拒收保 0。
@@ -229,26 +248,9 @@ mylib::result<void> Yolov8Loss::setup(const std::map<std::string, std::any>& par
             size_weighted_loss_ = (v < 0 || v > 2) ? 0 : v;   // 枚举外拒收保 0（0/1/2 合法）
         }
     }
-    if (registry::AssignerRegistry::has_assigner(assigner_type)) {
-        auto created = registry::AssignerRegistry::create(assigner_type);
-        if (created.ok()) {
-            assigner_ = created.value();
-            assigner_->configure(setup_assigner_params_);
-        } else {
-            // [P2-4] 创建失败不再静默沿用上一个分配器：响亮告警并报出实际回退类型
-            print(MES::_war,
-                  "[yolov8_loss] 分配器 '{}' 创建失败（{}），沿用当前分配器 '{}'——"
-                  "实际生效分配器与请求不一致，分配语义已静默回退",
-                  assigner_type, created.message(),
-                  assigner_ ? assigner_->type() : std::string("<空>"));
-        }
-    } else {
-        // [P2-4] 类型未注册：构造默认是 task_aligned（或上次 setup 留下的分配器）
-        print(MES::_war,
-              "[yolov8_loss] 分配器类型 '{}' 未注册，回退实际分配器 '{}'——"
-              "请确认 builtin_registry 已注册该类型，否则分配语义与配置不符",
-              assigner_type, assigner_ ? assigner_->type() : std::string("<空>"));
-    }
+    // 分配器已在上方创建（键表归位 C1 上移）；此处用累积合并结果 configure。
+    // 创建失败不 configure（沿用旧分配器现状，与拆分前一致——只在创建成功时下发）。
+    if (assigner_created) assigner_->configure(setup_assigner_params_);
 
     // 分配器/配置可能已更换：旧分配结果缓存一律失效（防陈旧结果跨配置复用）；
     // 批协议状态同理整体复位（槽位里的 res 是旧分配器产物、Σ 是旧分母量）
@@ -1755,8 +1757,9 @@ void Yolov8Loss::push_loss_report(const LossReportRecord& rec) const {
 }
 
 // 序列化配置 —— 定位 = 配置回环（checkpoint 恢复完整状态）：
-// 除核心六键外，补齐 setup 白名单运行键（assigner_keys 24 键）与非分母运行键
-//（assigner_type/cls_loss_on_negatives/block_order），避免恢复后静默回缺省。
+// 除核心六键外，补齐分配器键（按 assigner_->config_keys() 权威表遍历，键表归位 C1——
+// 本文件不再持有键名清单）与非分母运行键（assigner_type/cls_loss_on_negatives/
+// block_order）+ loss 侧 5 成员键，避免恢复后静默回缺省。
 // 已有六键的写法/顺序不动，新键追加在其后（修复②）。
 mylib::result<std::string> Yolov8Loss::serialize_config() const {
     std::ostringstream oss;
@@ -1769,41 +1772,35 @@ mylib::result<std::string> Yolov8Loss::serialize_config() const {
         << R"(,"cls_loss_on_negatives":)" << (cls_loss_on_negatives_ ? "true" : "false")
         << R"(,"block_order":")" << block_order_ << R"(")"
         << R"(,"assigner_type":")" << setup_assigner_type_ << R"(")"
-        // ── 白名单 29 键中已解析到成员的五键：序列化成员当前生效值 ──
+        // ── loss 侧 5 键（已解析到成员）：序列化成员当前生效值 ──
         //（缺省态原值照写：neg=-1/pos=0/monitor=0/scope=sample/size_weighted_loss=0
-        // 回环 setup 后行为等价；白名单末键 = size_weighted_loss）
+        // 回环 setup 后行为等价）
         << R"(,"cls_monitor_interval":)" << cls_monitor_interval_
         << R"(,"pos_cls_denom":)" << pos_cls_denom_
         << R"(,"neg_cls_denom":)" << neg_cls_denom_
         << R"(,"denom_scope":")" << denom_scope_ << R"(")"
         << R"(,"size_weighted_loss":)" << size_weighted_loss_;
-    // ── 白名单 29 键中无对应成员、仅存于累积 map 的 24 键：有才写，缺失不写 ──
-    //（顺序与 setup 内 assigner_keys 数组一致，键名不臆造）
-    static const char* k_map_only_keys[] = {
-        "topk", "alpha", "beta", "eps",
-        "top_boost_negmax", "top_boost_ema", "top_boost_gtmin",
-        "boost_ema", "soft_gamma", "soft_floor",
-        "align_ema", "falloff_boost",
-        "greedy_fallback", "falloff_skip_starved_gt",
-        "monitor_interval",
-        "stage_a_score_ema", "conflict_rule", "min_pos_iou",
-        "size_select_gamma",
-        "select_w_geo_gamma", "w_geo_boost_enable", "w_geo_boost_min",
-        "w_geo_boost_qmin", "boost_no_align_dilute"};
-    for (const char* key : k_map_only_keys) {
-        auto it = setup_assigner_params_.find(key);
-        if (it == setup_assigner_params_.end()) continue;
-        // 标量任意类型 → JSON token；未知类型整键跳过（不产出残缺 "key": 均无效 JSON）
-        std::string token;
-        const std::any& v = it->second;
-        if (auto p = std::any_cast<bool>(&v))       token = *p ? "true" : "false";
-        else if (auto p = std::any_cast<int>(&v))   token = std::to_string(*p);
-        else if (auto p = std::any_cast<float>(&v)) { std::ostringstream t; t << *p; token = t.str(); }
-        else if (auto p = std::any_cast<double>(&v)) { std::ostringstream t; t << *p; token = t.str(); }
-        else if (auto p = std::any_cast<std::string>(&v)) {
-            token = '"' + *p + '"';   // 白名单键预期为标量，字符串值按 JSON 字符串写出
+    // ── 分配器键（键表归位 C1）：按当前分配器 config_keys() 遍历，map_only 决定来源 ──
+    //（当前全部 map_only = true：loss 不持有分配器键成员，一律从累积 map 取——有才写、
+    //  缺失不写；顺序 = 键表顺序（behavior_rev 末尾追加），与历史 k_map_only_keys 逐字节兼容；
+    //  behavior_rev 在 params 显式出现过才写出，缺省 V1 不写 = 回环后仍缺省 V1）
+    if (assigner_) {
+        for (const auto& ks : assigner_->config_keys()) {
+            if (!ks.map_only) continue;   // 非 map-only 键由上方成员段写出（当前无此类键）
+            auto it = setup_assigner_params_.find(ks.name);
+            if (it == setup_assigner_params_.end()) continue;
+            // 标量任意类型 → JSON token；未知类型整键跳过（不产出残缺 "key": 均无效 JSON）
+            std::string token;
+            const std::any& v = it->second;
+            if (auto p = std::any_cast<bool>(&v))       token = *p ? "true" : "false";
+            else if (auto p = std::any_cast<int>(&v))   token = std::to_string(*p);
+            else if (auto p = std::any_cast<float>(&v)) { std::ostringstream t; t << *p; token = t.str(); }
+            else if (auto p = std::any_cast<double>(&v)) { std::ostringstream t; t << *p; token = t.str(); }
+            else if (auto p = std::any_cast<std::string>(&v)) {
+                token = '"' + *p + '"';   // 分配器键预期为标量，字符串值按 JSON 字符串写出
+            }
+            if (!token.empty()) oss << R"(,")" << ks.name << R"(":)" << token;
         }
-        if (!token.empty()) oss << R"(,")" << key << R"(":)" << token;
     }
     oss << R"(})";
     return mylib::result<std::string>::success(oss.str());

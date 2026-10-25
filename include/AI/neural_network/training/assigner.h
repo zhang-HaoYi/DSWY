@@ -53,6 +53,17 @@ struct AssignerResult {
     int num_neg = 0;                      // 负样本数量
 };
 
+// ─── 分配器配置键规格（键表归位 C1：权威表归各分配器派生类）───
+// 调用方（Yolov8Loss）只按表透传/序列化，不再持有键名清单（设计哲学：配置驱动网络，
+// cqglw_taa 的配置只属于它自己）。loss 经 config_keys() 取表做两件事：
+//   ① setup 过滤累积：params 里属于本分配器的键才进 setup_assigner_params_；
+//   ② serialize_config 回环：map_only 决定该键「由调用方成员写出」还是「从累积 map 取」。
+struct AssignerKeySpec {
+    const char* name;   // 键名（与派生类 configure 读取的字符串逐字一致，不臆造）
+    bool map_only;      // true = 调用方无对应成员、只存累积 map（序列化从 map 取值写出）
+    const char* doc;    // 一行摘要（供开发手册核对，一处事实源）
+};
+
 // ─── 目标分配器抽象基类 ───
 class AssignerBase {
 public:
@@ -67,6 +78,15 @@ public:
 
     // 从参数 map 读取配置（可重写；默认无操作）
     virtual void configure(const std::map<std::string, std::any>& /*params*/) {}
+
+    // 本分配器认的配置键（权威表在派生类；调用方只透传，不再持有键名清单）。
+    // 缺省空表 = 该分配器无专用配置键（既有派生类零改动）。
+    // 返回引用：实现侧用类内 static constexpr 表 + 函数局部静态 vector 一次性转换，
+    // 调用方零分配、无悬垂风险（C++11 魔法静态线程安全）。
+    virtual const std::vector<AssignerKeySpec>& config_keys() const {
+        static const std::vector<AssignerKeySpec> kEmpty;
+        return kEmpty;
+    }
 
     // 获取分配器类型字符串
     virtual std::string type() const = 0;
