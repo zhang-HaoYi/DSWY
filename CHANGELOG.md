@@ -5,6 +5,28 @@
 **最新版本**: 1.14.34
 **更新日期**: 2026-10-22
 
+## [Unreleased] - 2026-10-25（CQGLW_TAA 诊断插桩外提：零行为重构）
+
+> 把 `CqglwTaaAssigner::assign()` 内 5 处诊断插桩（约 400 行，含 106 行 MONITOR 输出块）外提为 cpp 内私有 `DiagCtx`；分配算法、配置键、状态机语句时序、日志文本**一字未动**。目的：降低该组件的外部认知负荷（读一条 soft 公式要先跨过 30 行诊断累加；新增一个观测字段要改 4 处）。
+
+### ✨ Changed
+
+- **refactor(ai) · `DiagCtx` 上下文**（`src/AI/neural_network/training/cqglw_taa_assigner.cpp` + 头文件一行 `struct DiagCtx;` 前向声明）：`begin()`（① 阶段切换沿 / ② 心跳计数 / ⑤ MONITOR 节流 + ⑤b 预分配）、`note_pos()` / `note_fallback()`（②b 废框普查 + ⑤b 聚合）、`observe_boost()`（④ 顶升观察）、`report_fallback()`（③ 兜底日志）、`report()`（②b 整百心跳 + ⑤c MONITOR 输出）。assign() 主体只留 6 个调用点，**907 行 → 526 行**（-42%），DiagCtx 独立 390 行
+- **docs · 手册三处**（`docs/开发手册/ai/neural_network/training/cqglw_taa_assigner.md`）：§5.6 改为**状态与记忆时序速查表**（6 项状态 × 作用域/写入点/读取点/时间关系 + 三条硬性约定），单步行为不再需要跨步推理；§5.8 补 DiagCtx 调用点表与**对外契约**（文本逐字节 / 打印顺序 / 计数器语义 / 时序）；新增 §8.6 记录本次验证基线
+
+### 📊 验证
+
+- 15 套件 **248/248 全绿**，与手册 §8.1 逐项一致（40/55/15/10/9/3/6/38/34/4/2/11/8/7 + e2e 6）
+- FNV 主金标 `0xf14b8c5450fc0b08` 未漂移；§8.3 四个 hex 金标原样通过（**未重标**）
+- **探针源码零改动**（churn / size_select / cand_pool / soft_probe 等原文件直接编译运行）
+- MONITOR 格式串外提前后逐行比对一致（唯一差异是参数表达式 `ema_` → `self->ema_`）
+
+### 📌 挂账 / 注意
+
+- `test_yolov8_e2e` 退出阶段偶发 AV（线程池 × 日志管理已知竞态，**用例全绿之后**才崩）——退出码不作判据，只看 `[  PASSED  ]`
+- 记忆逐出仍是 `mem_store_.erase(begin())` 任意淘汰（容量 1024，数据集 ≪ 容量时不可达）——按用户口径本轮不动，后续单独议
+- 24 键默认组合对旧路径 1 金标的遮蔽效应（§8.4 靠显式关开关复原）——本轮不涉，`behavior_rev` 设想未落地
+
 ## [Unreleased] - 2026-10-23（游戏引擎 r5 ECS 组件全阶段 r5.1–r5.4，未提交）
 
 > 本段汇总游戏引擎基建 **r5「ECS 组件」**（承接 r1 坐标 / r2 宿主 / r3 承接桥 / r4 注册表+主循环，用户批准范围：实体/存储/视图/系统调度四层全做 + 注册表接线 + 文档收口）：Archetype/Chunk 数据层、`view_of` 查询层、系统稳定序调度、`engine.ecs_world` 实例型注册表条目与五本 ECS 开发手册。纯 CPU、无新增 DEPENDS；**不建 `ecs.h` 聚合头**。最终质量门 **PASS-with-risks**（交付面无阻断；风险仅证据面：全量 251 未跑、历史检查点缺失）。**游戏引擎基建 r1–r5 全阶段收口**。

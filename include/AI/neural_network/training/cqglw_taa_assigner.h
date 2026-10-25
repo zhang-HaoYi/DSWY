@@ -396,6 +396,12 @@ public:
     }
 
 private:
+    // ─── 诊断插桩上下文（定义在 .cpp；只读观测面，不参与分配计算）───
+    // 2026-10-25 自 assign() 主体外提：阶段切换/心跳/MONITOR/顶升观察/兜底日志的
+    // 全部文本与计数逻辑收敛到此结构，assign() 只保留 begin/note_*/report 调用点。
+    // 输出文本、打印顺序、计数器语义与拆分前逐字节一致（探针不改即用）。
+    struct DiagCtx;
+
     // ─── 选择阶段参数 ───
     int topk_ = 13;             // 每 GT 选取的 top-k 正样本数
     float alpha_ = 0.5f;        // 分类分数指数（align = score^α · iou^β）

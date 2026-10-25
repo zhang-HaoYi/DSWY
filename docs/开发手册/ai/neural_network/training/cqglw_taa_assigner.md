@@ -217,15 +217,27 @@ w_geo = clamp(1 − ρ² / gt_diag², 0, 1)
 
 正常选择后逐 GT 检查 gt_pos_count（兜底前口径）：该 GT 零正样本且 greedy_fallback 开，则在全部未占用锚点里取 IoU 最大者补入（要求 IoU > 0，全零则补不进）。补入锚 target_scores = clamp(iou,0,1)、target_weights = 1.0，min_pos_iou 不过滤兜底。每 GT 每次 assign 至多补 1 个，补完重算正负统计。
 
-### 5.6 记忆的更新时机
+### 5.6 状态与记忆的时序（单步行为速查表）
 
-| 记忆 | 更新时机 | 公式 |
-|---|---|---|
-| q_align_ | align 算完、选样前（两阶段都更新） | 候选 λ·旧+(1−λ)·本轮代表 align（对各候选 GT 取最大）；非候选 λ·旧 |
-| score_ema_ | score 算完、选样前（两阶段都更新） | 候选 λ·旧+(1−λ)·本轮 score[i][j]；非候选 λ·旧 |
-| q_ema_ | assign 结尾（soft 之后） | 正样本（含兜底）β·旧+(1−β)·iou；非正样本 β·旧 |
+认读这一张表就能推出单步行为，不必回溯 assign() 的语句顺序——"时间关系"列就是规格。
 
-三者尺寸不匹配（图尺寸、anchor 数或 GT 数变化）时整列重挂全 0。λ=0 的滑窗关闭、β 等取值都按 §4.2 的值域生效。阶段B soft 与负样本权重都用更新前的 q_ema，本轮 IoU 下一轮才可见。
+| 状态 | 作用域 | 写入点（assign 内） | 本次读取点 | 时间关系 |
+|---|---|---|---|---|
+| `ema_` | 模型全局 | 函数开头：α·ema + (1−α)·last_neg_max_ | 同一行判阶段 `phase_b = ema_ < negmax_threshold_` | 吞**上一步**的负样本收敛度 |
+| `last_neg_max_` | 模型全局 | 函数结尾：负样本 max_c sigmoid（无负样本记 0） | 下一步开头的 ema_ 更新 | **滞后一步** |
+| `in_phase_b_` | 诊断（阶段沿） | 阶段判定之后立即写入 | 下一步算沿 / 对外 getter | 滞后一步 |
+| `q_align_` | 样本局部 | 候选矩阵算完、选样循环之前（两阶段都更新） | 同一步的阶段B 选样键 | **先写后读** |
+| `score_ema_` | 样本局部 | 同上（与 q_align_ 平行，两阶段都更新） | 同一步的阶段A 选样键 | **先写后读** |
+| `q_ema_`（soft） | 样本局部 | 函数结尾 | 第 3 步阶段B soft 计算 | **先读后写**：软标签用截至上一轮的记忆 |
+| `q_ema_`（负样本 w） | 样本局部 | 函数结尾 | 第 6b 步负样本权重 | **先读后写**（与 soft 同款时序） |
+
+三条硬性约定（改动前先核对）：
+
+1. `q_ema_` 的更新必须在第 3 步 soft 与第 6b 步负样本权重**之后**。提前到 soft 之前会让"持续质量"退化成当轮质量，阶段B 顶升与 falloff 加权同时失真，而单步单测可能仍绿。
+2. `q_align_`、`score_ema_` 的更新必须在选样循环**之前**；λ=0 时选样键与本轮值逐位等价（位级保旧靠数值等价实现，不靠早退分支）。
+3. `ema_`、`last_neg_max_` 是**模型全局**（有意跨样本共享），`q_ema_`/`q_align_`/`score_ema_` 是**样本局部**（随 mem_store_ 切仓）；两套作用域不可混用。
+
+公式与参数：候选 λ·旧+(1−λ)·本轮值、非候选 λ·旧（q_align_ 的"本轮值"为对各候选 GT 取最大 align）；q_ema_ 正样本（含兜底）β·旧+(1−β)·iou、非正样本 β·旧。λ=0 的滑窗关闭、β 等取值按 §4.2 的值域生效。三者尺寸不匹配（图尺寸、anchor 数或 GT 数变化）时整列重挂全 0。
 
 ### 5.7 空输入与退化路径
 
@@ -251,6 +263,26 @@ w_geo = clamp(1 − ρ² / gt_diag², 0, 1)
 | MONITOR 聚合 | 每 monitor_interval 次 assign 一条 | _log |
 
 MONITOR 字段含 num_pos、IoU/soft/w_geo/t 均值、废框数、wgeo<0.25 死正样本数、GT 对角线 min/med/max、小/中/大三桶（对角线 <50、50-150、>150 像素）的 GT 数/正样本/废框/t 和、兜底补入数 fbk、pred/GT 面积比 pgrs 与六箱直方 pgrh、锚点前 5 指纹。monitor_interval=0（默认）时全部关闭，零日志零行为变化。
+
+**实现位置（2026-10-25 外提）**：全部插桩收敛在 cpp 内的 `CqglwTaaAssigner::DiagCtx`（头文件只留前向声明），assign() 主体只保留 6 个调用点：
+
+| 调用点 | 位置 | 职责 |
+|---|---|---|
+| `dg.begin()` | 函数开头（早退之前） | ① 阶段切换沿、② 阶段心跳计数、⑤ MONITOR 节流 + ⑤b 预分配 |
+| `dg.note_pos()` | 第 3 步 soft 循环内 | ②b 废框普查累计 + ⑤b MONITOR 聚合（逐正样本） |
+| `dg.note_fallback()` | 第 4 步兜底内 | 同两个口径（逐补入锚） |
+| `dg.observe_boost()` | 第 3 步之后 | ④ 阶段B 顶升观察（首次打印） |
+| `dg.report_fallback()` | 第 4 步之后 | ③ 兜底触发日志 + 累计补入计数 |
+| `dg.report()` | 第 5 步之后、第 6 步之前 | ②b 整百心跳 + ⑤c MONITOR 输出 |
+
+**对外契约（探针依赖，不得随口改动）**：
+
+- 文本逐字节：`[CQGLW-TAA]` 各级日志的格式串、字段顺序、分隔符。
+- 打印顺序：① → ② → （③ 在兜底段）④ → ②b → ⑤c 的相对次序。
+- 计数器语义：`phase_switch_count()`（A→B 沿计数，B→A 不计）、`phase_a_calls()`（阶段A 每次 assign +1，reset_anchor_memory 不清）、`in_phase_b()`（上一次 assign 所处阶段）、`ema_value()`。
+- 时序：②b 打的 `neg=` 是**上一轮**写下的 `last_neg_max_`（第 6 步尚未执行）。
+
+**新增观测字段的落点**：只动 DiagCtx（成员 + note_* 内累加 + report 内格式串），assign() 主体不新增语句；既有探针需要读新字段时走 getter，不改日志格式。
 
 ## 6. 完整示例
 
@@ -417,3 +449,29 @@ R-Geo 缺省开会对旧路径 1 金标产生遮蔽效应。新增/维护 soft �
 | loss 白名单 `assigner_keys` | **29 键** | 前 24 分配器 + 末 5 loss 侧 |
 | 分配器键 | **24 键** | 19 键 R-Geo 前 + 5 键 R-Geo（select_w_geo_gamma / w_geo_boost_enable / w_geo_boost_min / w_geo_boost_qmin / boost_no_align_dilute） |
 | `k_map_only_keys`（serialize） | **24 键** | 与分配器键一致 |
+
+### 8.6 诊断外提（2026-10-25，零行为重构）验证基线
+
+改动范围：assign() 内的 5 处诊断插桩（约 400 行，含 106 行 MONITOR 输出块）外提为 `DiagCtx`（§5.8）。**分配算法、配置键、状态机语句时序、日志文本一字未动**；头文件仅新增一行 `struct DiagCtx;` 前向声明。
+
+| 项 | 结果 |
+|---|---|
+| 15 套件用例数 | **248 / 248 绿**，与 §8.1 逐项一致（40+55+15+10+9+3+6+38+34+4+2+11+8+7 + e2e 6） |
+| FNV 主金标 | `0xf14b8c5450fc0b08` 未漂移 |
+| hex 金标 | §8.3 四值原样通过（**未重标**） |
+| 探针源码 | **零改动**——churn / size_select / cand_pool / soft_probe 等原文件直接编译运行 |
+| MONITOR 格式串 | 外提前后逐行比对一致（唯一差异是参数表达式由 `ema_` 变 `self->ema_`） |
+
+复跑清单（可执行文件在 `build/tests/<Config>/neural_network/`）：
+
+```text
+test_assigner test_cqglw_taa_targeted test_assigner_multigt_dose test_cqglw_taa_churn_probe
+test_cqglw_taa_size_select_probe test_cqglw_taa_cand_pool_probe test_yolov8_assign_state
+test_yolov8_loss_targeted test_yolov8_loss test_batch_grad_scale test_yolov8_soft_probe
+test_yolov8_loss_multigt_dose test_yolov8_config test_yolov8_ciou_probe test_yolov8_e2e
+```
+
+> 已知环境噪声：进程退出阶段线程池与日志管理存在间歇竞态，`test_yolov8_e2e` 偶发**用例全绿之后**在退出时 AV（0xC0000005）。判定只看 `[  PASSED  ]` 计数与用例级结果，**退出码不作判据**。
+>
+> 该重构后，新增诊断字段/新探针的成本从"改 assign() 主体 4 处 + 追时序"降到"只改 DiagCtx"；同时 §5.6 的时序表替代了原来需要通读 assign() 才能复原的跨步推理。
+

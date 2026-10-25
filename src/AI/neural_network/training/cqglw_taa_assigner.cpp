@@ -32,6 +32,11 @@
 //    负样本 w = 1+(k−1)·q_ema 先填（R6 特性 C-soft，用更新前的 q_ema；R3b 开关
 //    falloff_skip_starved_gt 可豁免饥饿 GT 中心区负样本），随后
 //    q_ema_ 按 β 更新（正样本 += 本轮 iou、非正样本纯衰减——在 soft 计算之后）
+//
+// 诊断插桩（只读观测，不参与任何选择/权重/状态机计算）全部收敛在 CqglwTaaAssigner::DiagCtx
+// ——定义见本文件「诊断插桩上下文」一节，assign() 内只留 begin/note_*/report 调用点。
+// 输出文本、打印顺序、计数器语义与探针（test_cqglw_taa_churn_probe 等）的既有约定
+// 逐字节不变；手册 docs/开发手册/ai/neural_network/training/cqglw_taa_assigner.md §5.8 为准。
 
 #include "AI/neural_network/training/cqglw_taa_assigner.h"
 #include "AI/neural_network/core/ciou_geometry.h"
@@ -243,6 +248,411 @@ float CqglwTaaAssigner::size_select_factor(const std::array<float, 4>& pb, const
     return std::pow(r, size_select_gamma_);                      // r<1、γ>0 ⇒ f∈(0,1) 压键
 }
 
+// ─── 诊断插桩上下文 DiagCtx（2026-10-25 自 assign() 主体外提）───────────────
+// 定位不变：只读观测面，不参与任何选择/权重/状态机计算。assign() 内只保留
+// begin/note_pos/note_fallback/observe_boost/report 几个调用点；
+// **输出文本、打印顺序、计数器与累加语义与拆分前逐字节/逐位一致**——
+// 探针（test_cqglw_taa_churn_probe / test_yolov8_fp16_e2e / test_cqglw_taa_targeted
+// 等）不修改即用。计数器是类成员（跨 assign 累计、测试经 getter 断言），
+// 本结构只经 self 指针读写（成员均为 mutable，const assign 内合法）。
+//
+// 时间线（与拆分前 assign() 的执行序一一对应，勿调换）：
+//   begin()          ① 阶段切换沿 / ② 阶段心跳计数 / ⑤ MONITOR 节流 + ⑤b 预分配
+//   note_pos()       在第 3 步 soft 循环内逐正样本累计（②b 废框普查 + ⑤b 聚合）
+//   note_fallback()  在第 4 步贪心兜底内逐补入锚累计（同上两个口径）
+//   observe_boost()  第 3 步软标签循环之后：阶段B 顶升观察（首次打印）
+//   report_fallback()第 4 步循环之后：③ 兜底触发日志 + 累计补入计数
+//   report()         第 5 步正负统计之后、第 6 步 update_neg_max 之前：
+//                    ②b 阶段A 整百心跳（读上一轮 last_neg_max_）+ ⑤c MONITOR 输出
+struct CqglwTaaAssigner::DiagCtx {
+    const CqglwTaaAssigner* self = nullptr;
+
+    // 本次 assign 的只读输入（不拥有）
+    const std::vector<std::pair<float, float>>* anchor_centers = nullptr;
+    const std::vector<std::array<float, 4>>* pred_boxes = nullptr;
+    const std::vector<Target>* gt_targets = nullptr;
+    size_t num_pred = 0;
+    size_t num_gt = 0;
+    bool phase_b = false;
+    bool mon_print = false;   // 本次 assign 是否落在 MONITOR 打印节拍上（interval>0 且整除）
+
+    // ③ 本次 assign 实际兜底补入的 GT 数（per-GT 口径）
+    int fallback_added = 0;
+
+    // ②b 阶段A 废框普查累加器（整百心跳消费；阶段B 不累计）
+    float pa_sum_t = 0.0f;        // 全部正样本 t 之和
+    int   pa_pos = 0;             // 正样本计数
+    int   pa_waste = 0;           // IoU<0.2 正样本（废框）计数
+    float pa_waste_sum_t = 0.0f;  // 废框 t 之和
+
+    // ⑤b MONITOR 聚合累加器（窗口 = 本次 assign）
+    float mon_iou_sum = 0.0f, mon_soft_sum = 0.0f;
+    float mon_wgeo_sum = 0.0f, mon_t_sum = 0.0f;
+    int mon_n = 0;         // 已聚合正样本数
+    int mon_waste = 0;     // iou<0.2 废框计数（与阶段A 普查同口径 0.2）
+    int mon_wgeo_low = 0;  // 死正样本：w_geo<0.25（回拉梯度不足满值四分之一）
+    std::vector<int> mon_gt_pos, mon_gt_waste, mon_gt_fb;
+    std::vector<float> mon_gt_tsum;
+    std::vector<unsigned char> mon_gt_bk;   // 每 GT 桶下标 0小/1中/2大
+    float mon_pgr_sum[3] = {0.0f, 0.0f, 0.0f};   // pred/GT 面积比和（按桶）
+    int   mon_pgr_hist[18] = {0};                // [桶*6 + 箱]，箱界 [1,2,3,5,10)
+
+    // GT 尺度桶界（单源；⑤b 预分桶与 ⑤c 打印块共用，防两处字面量漂移）
+    static constexpr float kMonBkS = 50.0f;    // 小：对角线 < 50 px
+    static constexpr float kMonBkM = 150.0f;   // 中：50 ≤ d ≤ 150 px（大：> 150）
+
+    void begin();
+    void note_pos(size_t i, size_t j, float iou, float soft, float w_geo, float t);
+    void note_fallback(size_t j, size_t pred_i, float iou, float soft);
+    void observe_boost(const std::vector<char>& is_pos,
+                       const std::vector<int>& gt_inds,
+                       const std::vector<std::vector<float>>& iou_m);
+    void report_fallback(float ema);
+    void report(int num_pos, const std::vector<char>& is_pos);
+};
+
+void CqglwTaaAssigner::DiagCtx::begin() {
+    // ── ① 阶段切换 A→B：in_phase_b_ 的 false→true 沿；首次 _log 详版，其后 _log 计数 ──
+    // （D3 修复：用户训练日志只留 _log 级，原 _inf 不落盘 = 观测盲）
+    if (phase_b && !self->in_phase_b_) {
+        ++self->phase_switch_count_;
+        if (!self->logged_phase_b_) {
+            self->logged_phase_b_ = true;
+            print(MES::_log,
+                  "[CQGLW-TAA] 阶段切换 A→B（首次）: ema={} 阈值={} num_gt={} num_pred={} 切换序号={}",
+                  self->ema_, self->negmax_threshold_, num_gt, num_pred,
+                  self->phase_switch_count_);
+        } else {
+            print(MES::_log,
+                  "[CQGLW-TAA] 阶段切换 A→B: ema={} 阈值={} 切换序号={}",
+                  self->ema_, self->negmax_threshold_, self->phase_switch_count_);
+        }
+    }
+    self->in_phase_b_ = phase_b;   // 记录本次所处阶段，供下次沿检测（时序不变）
+
+    // ── ② 阶段B 心跳（阶段A 不打，避免前期刷屏）；阶段A 计数另作废框普查 ──
+    if (phase_b) {
+        ++self->phase_b_calls_;
+        if (self->phase_b_calls_ % 100 == 0) {   // 整百心跳
+            print(MES::_log,
+                  "[CQGLW-TAA] 阶段B 心跳: 第{}次 assign, ema={}, 切换序号={}",
+                  self->phase_b_calls_, self->ema_, self->phase_switch_count_);
+        }
+    } else {
+        ++self->phase_a_calls_;   // 阶段A 废框普查计数（心跳在兜底与正负统计后按整百打出）
+    }
+
+    // ── ⑤ MONITOR 聚合节流：monitor_interval>0 才递增；0 = 完全关闭零成本 ──
+    // 聚合窗口 = 单次 assign 内；节拍不因空 GT 提前返回跳变（计数已在此递增）
+    if (self->monitor_interval_ > 0) {
+        ++self->monitor_assign_count_;
+        mon_print = (self->monitor_assign_count_ % self->monitor_interval_) == 0;
+    }
+
+    // ── ⑤b 预分配（仅 mon_print 那次 assign；monitor_interval=0 时零分配零日志）──
+    if (mon_print && num_gt > 0) {
+        mon_gt_pos.assign(num_gt, 0);
+        mon_gt_waste.assign(num_gt, 0);
+        mon_gt_tsum.assign(num_gt, 0.0f);
+        mon_gt_fb.assign(num_gt, 0);
+        // 每 GT 预分桶（与 ⑤c b_gt 判定同值同常量，防面积比累计与打印桶错位）
+        mon_gt_bk.assign(num_gt, 0);
+        for (size_t j = 0; j < num_gt; ++j) {
+            const Target& g = (*gt_targets)[j];
+            const float dx = g.r - g.l, dy = g.b - g.t;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            mon_gt_bk[j] = static_cast<unsigned char>(d < kMonBkS ? 0 : (d <= kMonBkM ? 1 : 2));
+        }
+    }
+}
+
+void CqglwTaaAssigner::DiagCtx::note_pos(
+    size_t i, size_t j, float iou, float soft, float w_geo, float t) {
+
+    // ── ②b 废框普查累计（只统计阶段A；t = soft×w 消费式现场值）──
+    if (!phase_b) {
+        pa_sum_t += t;
+        ++pa_pos;
+        if (iou < 0.2f) {   // IoU<0.2 废框判定阈值（诊断性，不开放）
+            ++pa_waste;
+            pa_waste_sum_t += t;
+        }
+    }
+
+    if (!mon_print) return;
+    // ── ⑤b MONITOR 聚合（只读诊断：iou/soft/w_geo/t 来自本次已算值，不重算任何选择/权重）──
+    mon_iou_sum += iou;
+    mon_soft_sum += soft;
+    mon_wgeo_sum += w_geo;
+    if (w_geo < 0.25f) ++mon_wgeo_low;   // 死正样本（w_geo<0.25 判据见 apply 侧注释）
+    mon_t_sum += t;
+    ++mon_n;
+    if (iou < 0.2f) ++mon_waste;
+    // topk 假说 GT 尺度分桶：记入所分配 GT
+    if (j < num_gt) {
+        ++mon_gt_pos[j];
+        mon_gt_tsum[j] += t;
+        if (iou < 0.2f) ++mon_gt_waste[j];
+        // pred/GT 面积比（尺度失配）——与 mon_gt_pos 同守卫同刻累计
+        if (j < mon_gt_bk.size()) {
+            const auto& pb = (*pred_boxes)[i];
+            const Target& g = (*gt_targets)[j];
+            const float pga = std::max(0.0f, pb[2] - pb[0])
+                            * std::max(0.0f, pb[3] - pb[1]);
+            const float gta = std::max(0.0f, g.r - g.l)
+                            * std::max(0.0f, g.b - g.t);
+            if (gta > 0.0f) {
+                const float pgr = pga / gta;
+                const int bk = mon_gt_bk[j];
+                mon_pgr_sum[bk] += pgr;
+                const int hb = pgr < 1.0f ? 0 : pgr < 2.0f ? 1 : pgr < 3.0f ? 2
+                             : pgr < 5.0f ? 3 : pgr < 10.0f ? 4 : 5;
+                ++mon_pgr_hist[bk * 6 + hb];
+            }
+        }
+    }
+}
+
+void CqglwTaaAssigner::DiagCtx::note_fallback(
+    size_t j, size_t pred_i, float iou, float soft) {
+
+    // ── ②b 同步补入（兜底不经 soft 循环，不补则已移到兜底后的心跳与最终正样本集不符）──
+    // 仅阶段A 心跳消费（阶段B 不打印，累计无影响）；t = soft×w = soft（兜底 w=1）
+    pa_sum_t += soft;
+    ++pa_pos;
+    if (iou < 0.2f) {
+        ++pa_waste;
+        pa_waste_sum_t += soft;
+    }
+
+    if (!mon_print) return;
+    // ── ⑤b MONITOR 聚合同步补入：兜底不走 w_geo 门控，当次实际生效 w=1.0 ──
+    mon_iou_sum += iou;
+    mon_soft_sum += soft;
+    mon_wgeo_sum += 1.0f;
+    mon_t_sum += soft;
+    ++mon_n;
+    if (iou < 0.2f) ++mon_waste;
+    if (j < num_gt) {
+        ++mon_gt_pos[j];
+        mon_gt_tsum[j] += soft;
+        if (iou < 0.2f) ++mon_gt_waste[j];
+        ++mon_gt_fb[j];   // fb：该 GT 本窗口被贪心兜底补入（每 GT 每次 assign 至多 1）
+        if (j < mon_gt_bk.size()) {
+            const auto& pb = (*pred_boxes)[pred_i];   // 兜底锚 pred 索引为 pred_i（非循环 i）
+            const Target& g = (*gt_targets)[j];
+            const float pga = std::max(0.0f, pb[2] - pb[0])
+                            * std::max(0.0f, pb[3] - pb[1]);
+            const float gta = std::max(0.0f, g.r - g.l)
+                            * std::max(0.0f, g.b - g.t);
+            if (gta > 0.0f) {
+                const float pgr = pga / gta;
+                const int bk = mon_gt_bk[j];
+                mon_pgr_sum[bk] += pgr;
+                const int hb = pgr < 1.0f ? 0 : pgr < 2.0f ? 1 : pgr < 3.0f ? 2
+                             : pgr < 5.0f ? 3 : pgr < 10.0f ? 4 : 5;
+                ++mon_pgr_hist[bk * 6 + hb];
+            }
+        }
+    }
+}
+
+void CqglwTaaAssigner::DiagCtx::observe_boost(
+    const std::vector<char>& is_pos,
+    const std::vector<int>& gt_inds,
+    const std::vector<std::vector<float>>& iou_m) {
+
+    // ── 诊断插桩 ④：阶段B 顶升观察（任一正样本 soft_B==1.0 即顶升，与主路径同判据）──
+    // 判据用新 per-anchor soft_B 双路径公式（读 q_ema_，与本轮 soft 计算同源同记忆时刻、
+    // 同 w_geo 门槛——经下方 lambda 共享，防两处逻辑漂移）。只打一次。
+    if (!phase_b || self->boost_logged_) return;
+    const bool q_valid = (self->q_ema_.size() == num_pred);   // 首帧未挂载 → 全 0
+    auto phase_b_soft = [&](size_t i) -> float {
+        const float q = (q_valid ? self->q_ema_[i] : 0.0f);
+        if (self->gtmin_ <= self->eps_) return 1.0f;   // gtmin 关闭 → 恒顶（现行为）
+        const bool path_q = (q >= self->gtmin_);
+        const size_t j = static_cast<size_t>(gt_inds[i]);
+        const bool path_geo = self->w_geo_boost_enable_
+                           && (j < num_gt)
+                           && (self->geo_weight((*pred_boxes)[i], (*gt_targets)[j])
+                               >= self->w_geo_boost_min_)
+                           && (q >= self->w_geo_boost_qmin_);
+        return (path_q || path_geo) ? 1.0f : std::min(1.0f, q / self->gtmin_);
+    };
+    bool any_boost = false;
+    for (size_t i = 0; i < num_pred && !any_boost; ++i) {
+        if (!is_pos[i]) continue;
+        if (phase_b_soft(i) == 1.0f) any_boost = true;
+    }
+    if (!any_boost) return;
+
+    // [P2-6] detail 字符串只在**将要打印**时才拼：未顶升的 phase-B 轮次（占绝大多数）
+    // 只做标量判定就退出，避免每轮都白拼一次 detail。
+    std::string detail;
+    for (size_t i = 0; i < num_pred; ++i) {
+        if (!is_pos[i]) continue;
+        const float q = (q_valid ? self->q_ema_[i] : 0.0f);
+        const float soft_b = phase_b_soft(i);   // 与主路径一致的双路径 soft
+        // anchor 网格中心（与候选判定同口径：缺省回退 pred_box 中点）
+        float cx, cy;
+        if (i < anchor_centers->size()) {
+            cx = (*anchor_centers)[i].first;
+            cy = (*anchor_centers)[i].second;
+        } else {
+            cx = ((*pred_boxes)[i][0] + (*pred_boxes)[i][2]) * 0.5f;
+            cy = ((*pred_boxes)[i][1] + (*pred_boxes)[i][3]) * 0.5f;
+        }
+        // 与所分配 GT 的 IoU（正样本恒有有效 gt_inds；防御越界写 0）
+        float iou_i = 0.0f;
+        {
+            const size_t j = static_cast<size_t>(gt_inds[i]);
+            if (j < num_gt) iou_i = iou_m[i][j];
+        }
+        detail += " anchor" + std::to_string(i) + "(gt=" +
+                  std::to_string(gt_inds[i]) + " q_ema=" +
+                  std::to_string(q) + " gtmin=" + std::to_string(self->gtmin_) +
+                  " soft=" + std::to_string(soft_b) +
+                  " cx=" + std::to_string(cx) +
+                  " cy=" + std::to_string(cy) +
+                  " iou=" + std::to_string(iou_i) + ")";
+    }
+    self->boost_logged_ = true;
+    print(MES::_log, "[CQGLW-TAA] 阶段B 顶升观察（首次）: ema={}{}", self->ema_, detail);
+}
+
+void CqglwTaaAssigner::DiagCtx::report_fallback(float ema) {
+    // ── 诊断插桩 ③：实际补了才打；fallback_calls_ = 累计补入 GT 次数（R3a per-GT 口径）；
+    // 首次 _war 详版，其后跨过整百打 _log（补入数 ≥1/次，按「区间跨百」判定防跳节拍）──
+    if (fallback_added <= 0) return;
+    const int calls_before = self->fallback_calls_;   // 等价于循环前的值（本 assign 只在此处累加）
+    self->fallback_calls_ += fallback_added;
+    if (!self->fallback_logged_) {
+        self->fallback_logged_ = true;
+        print(MES::_war,
+              "[CQGLW-TAA] 贪心兜底触发（首次）: per-GT 饥饿补入={} gt数={} ema={} 累计补入={}",
+              fallback_added, num_gt, ema, self->fallback_calls_);
+    } else if (self->fallback_calls_ / 100 > calls_before / 100) {
+        print(MES::_log,
+              "[CQGLW-TAA] 贪心兜底触发: 本轮补入={} gt数={} ema={} 累计补入={}",
+              fallback_added, num_gt, ema, self->fallback_calls_);
+    }
+}
+
+void CqglwTaaAssigner::DiagCtx::report(int num_pos, const std::vector<char>& is_pos) {
+    // ── 诊断插桩 ②b：阶段A 废框普查心跳（整百周期与 IoU<0.2 阈值均诊断性，不开放）──
+    // 位置：贪心兜底与正负统计之后、update_neg_max 之前 ⇒ 心跳反映本轮最终正样本集；
+    // neg=上轮结尾写入值（update_neg_max 尚未执行），即本次开头 ema 更新的输入。
+    if (!phase_b && self->phase_a_calls_ % 100 == 0) {
+        const float avg_t = pa_pos > 0 ? pa_sum_t / static_cast<float>(pa_pos) : 0.0f;
+        const float avg_waste_t =
+            pa_waste > 0 ? pa_waste_sum_t / static_cast<float>(pa_waste) : 0.0f;
+        print(MES::_log,
+              "[CQGLW-TAA] 阶段A 废框普查心跳: 第{}次 assign, 正样本={}, 平均t={:.6f}, "
+              "IoU<0.2 废框数={}, 废框平均t={:.6f}, ema={:.6f}, neg={:.6f}, thr={:.6f}",
+              self->phase_a_calls_, pa_pos, avg_t, pa_waste, avg_waste_t, self->ema_,
+              self->last_neg_max_, self->negmax_threshold_);
+    }
+
+    // ── 诊断插桩 ⑤c：MONITOR 分配时刻聚合输出（mon_print 那次 assign 打一条）──
+    // 字段全部来自本窗口（该次 assign）内已算值：IoU=分配时刻 pred vs assigned GT 的
+    // iou_m 现场值；soft=阶段公式后 target_scores；w_geo=CIoU 中心距门控现场值
+    //（兜底补入者不走门控记实际生效 w=1.0）；t=最终有效目标 soft×w。
+    // num_gt=该样本 GT 数（供密集度分桶诊断）；wgeo<0.25=死正样本计数/聚合正样本数。
+    // gt_diag=该样本全部 GT 对角线（像素）的 min/med/max（med=排序后中间，
+    // 偶数个取上中位 diags[size/2]）；gts/gtm/gtl=小/中/大 GT 尺寸桶的
+    // {GT数, 正样本总数, 废框数(iou<0.2), t和}；桶不变式 Σ桶GT数==num_gt、Σ桶pos==mon_n。
+    // fbk=小/中/大桶贪心兜底补入 GT 数（本窗口，per-GT 按桶聚合）；不变式
+    // 0≤fbk[k]≤gt数[k]；判据用途：兜底率=Σfbk/Σgt数——识别「min_pos_iou 过滤后
+    // 小 GT 全靠兜底补入」（13 垃圾换 1 垃圾），是三臂对照判据树的第三要素。
+    // pgrs=每桶 pred/GT 面积比和（均值=pgrs/Σ箱，Σ箱≤该桶 pos 因退化GT跳过）；
+    // pgrh[sml]=各桶 6 箱直方，箱序 [<1,1-2,2-3,3-5,5-10,≥10]（箱界 [1,2,3,5,10)
+    // 覆盖判据阈值 2/3——中位箱落 [3,5) 即「预测框面积 ≥3 倍 GT」）。
+    // 锚点指纹=正样本索引升序前 5 个 + 网格中心归一化 cx/cy（除以该次 assign 全体
+    // anchor 中心的最大坐标，近似 [0,1]——assigner 不知图尺寸，用 anchor 最大中心做基准）。
+    if (!mon_print) return;
+    {
+        const float inv_n = mon_n > 0 ? 1.0f / static_cast<float>(mon_n) : 0.0f;
+        // 归一基准：全图 anchor 中心最大坐标（防 0 除）
+        float max_cx = 0.0f, max_cy = 0.0f;
+        for (const auto& ac : *anchor_centers) {
+            if (ac.first > max_cx) max_cx = ac.first;
+            if (ac.second > max_cy) max_cy = ac.second;
+        }
+        const float inv_cx = max_cx > 0.0f ? 1.0f / max_cx : 1.0f;
+        const float inv_cy = max_cy > 0.0f ? 1.0f / max_cy : 1.0f;
+        // topk 假说 GT 尺度三桶（桶界单源 kMonBkS/kMonBkM——与 ⑤b 预分桶同值）
+        int b_gt[3] = {0, 0, 0}, b_pos[3] = {0, 0, 0}, b_waste[3] = {0, 0, 0};
+        int b_fb[3] = {0, 0, 0};   // 各桶兜底补入 GT 数（fbk；与 gts/gtm/gtl 同桶序）
+        float b_tsum[3] = {0.0f, 0.0f, 0.0f};
+        std::vector<float> diags;
+        diags.reserve(num_gt);
+        for (size_t j = 0; j < num_gt; ++j) {
+            const Target& g = (*gt_targets)[j];
+            const float dx = g.r - g.l, dy = g.b - g.t;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            diags.push_back(d);
+            const int bk = d < kMonBkS ? 0 : (d <= kMonBkM ? 1 : 2);
+            ++b_gt[bk];
+            // mon_gt_fb 与 mon_gt_pos 同门同尺寸一起 assign，共用同一守卫
+            if (j < mon_gt_pos.size()) {
+                b_pos[bk] += mon_gt_pos[j];
+                b_waste[bk] += mon_gt_waste[j];
+                b_tsum[bk] += mon_gt_tsum[j];
+                b_fb[bk] += mon_gt_fb[j];
+            }
+        }
+        // min/med/max（med=排序后中间，偶数个取上中位 diags[size/2]）
+        std::sort(diags.begin(), diags.end());
+        const float d_min = diags.front(), d_max = diags.back();
+        const float d_med = diags[diags.size() / 2];
+        std::string anchors;   // 只在将要打印时才拼
+        int shown = 0;
+        for (size_t i = 0; i < num_pred && shown < 5; ++i) {
+            if (!is_pos[i]) continue;
+            float cx, cy;   // 网格中心（与候选判定同口径：缺省回退 pred_box 中点）
+            if (i < anchor_centers->size()) {
+                cx = (*anchor_centers)[i].first;
+                cy = (*anchor_centers)[i].second;
+            } else {
+                cx = ((*pred_boxes)[i][0] + (*pred_boxes)[i][2]) * 0.5f;
+                cy = ((*pred_boxes)[i][1] + (*pred_boxes)[i][3]) * 0.5f;
+            }
+            if (!anchors.empty()) anchors += " ";
+            anchors += "#" + std::to_string(i) + "(" +
+                       std::to_string(cx * inv_cx) + "," + std::to_string(cy * inv_cy) + ")";
+            ++shown;
+        }
+        print(MES::_log,
+              "[CQGLW-TAA] MONITOR: 第{}次 assign, phase={}, num_pos={}, iou均={:.6f}, "
+              "soft均={:.6f}, w_geo均={:.6f}, t均={:.6f}, 废框数(iou<0.2)={}, "
+              "num_gt={}, wgeo<0.25={}/{}, "
+              "gt_diag={:.1f}/{:.1f}/{:.1f}, gts={}/{}/{}/{:.6f}, "
+              "gtm={}/{}/{}/{:.6f}, gtl={}/{}/{}/{:.6f}, "
+              "fbk={}/{}/{}, "
+              "pgrs={:.3f}/{:.3f}/{:.3f}, "
+              "pgrhs={}/{}/{}/{}/{}/{}, "
+              "pgrhm={}/{}/{}/{}/{}/{}, "
+              "pgrhl={}/{}/{}/{}/{}/{}, "
+              "锚点前5=[{}]",
+              self->monitor_assign_count_, phase_b ? "B" : "A", num_pos,
+              mon_iou_sum * inv_n, mon_soft_sum * inv_n, mon_wgeo_sum * inv_n,
+              mon_t_sum * inv_n, mon_waste, num_gt, mon_wgeo_low, mon_n,
+              d_min, d_med, d_max,
+              b_gt[0], b_pos[0], b_waste[0], b_tsum[0],
+              b_gt[1], b_pos[1], b_waste[1], b_tsum[1],
+              b_gt[2], b_pos[2], b_waste[2], b_tsum[2],
+              b_fb[0], b_fb[1], b_fb[2],
+              mon_pgr_sum[0], mon_pgr_sum[1], mon_pgr_sum[2],
+              mon_pgr_hist[0], mon_pgr_hist[1], mon_pgr_hist[2],
+              mon_pgr_hist[3], mon_pgr_hist[4], mon_pgr_hist[5],
+              mon_pgr_hist[6], mon_pgr_hist[7], mon_pgr_hist[8],
+              mon_pgr_hist[9], mon_pgr_hist[10], mon_pgr_hist[11],
+              mon_pgr_hist[12], mon_pgr_hist[13], mon_pgr_hist[14],
+              mon_pgr_hist[15], mon_pgr_hist[16], mon_pgr_hist[17],
+              anchors);
+    }
+}
+
 // ─── 分配主流程 ───
 
 mylib::result<AssignerResult> CqglwTaaAssigner::assign(
@@ -262,47 +672,18 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     const size_t num_classes = pred_scores.empty() || pred_scores[0].empty()
                                ? 0 : pred_scores[0].size();
 
-    // ── 诊断插桩 ①：阶段切换 A→B（仅日志，不参与任何计算）──
-    // 用 in_phase_b_ 检测 false→true 沿：首次打 _log 详版（D3 修复：用户训练日志只留
-    // _log 级，原 _inf 不落盘 = 观测盲），其后每次切换打 _log 计数。
-    if (phase_b && !in_phase_b_) {
-        ++phase_switch_count_;
-        if (!logged_phase_b_) {
-            logged_phase_b_ = true;
-            print(MES::_log,
-                  "[CQGLW-TAA] 阶段切换 A→B（首次）: ema={} 阈值={} num_gt={} num_pred={} 切换序号={}",
-                  ema_, negmax_threshold_, num_gt, num_pred, phase_switch_count_);
-        } else {
-            print(MES::_log,
-                  "[CQGLW-TAA] 阶段切换 A→B: ema={} 阈值={} 切换序号={}",
-                  ema_, negmax_threshold_, phase_switch_count_);
-        }
-    }
-    in_phase_b_ = phase_b;   // 记录本次所处阶段，供下次沿检测
-
-    // ── 诊断插桩 ②：阶段B 心跳（阶段A 不打，避免前期刷屏）；阶段A 计数另作废框普查 ──
-    if (phase_b) {
-        ++phase_b_calls_;
-        if (phase_b_calls_ % 100 == 0) {   // 整百心跳
-            print(MES::_log,
-                  "[CQGLW-TAA] 阶段B 心跳: 第{}次 assign, ema={}, 切换序号={}",
-                  phase_b_calls_, ema_, phase_switch_count_);
-        }
-    } else {
-        ++phase_a_calls_;   // 阶段A 废框普查计数（心跳在兜底与正负统计后按整百打出）
-    }
-
-    // ── 诊断插桩 ⑤：MONITOR 聚合监控节流计数（monitor_interval>0 才递增；0=完全关闭零成本）──
-    // 聚合窗口 = 单次 assign 内（每次 assign 各算一套均值），每 monitor_interval 次
-    // assign 在正负统计后打一条 [CQGLW-TAA] MONITOR。只读诊断：不参与任何选择/权重/
-    // 状态机计算（与阶段切换/心跳/废框普查同款定位）。空 GT 提前返回路径不打（与
-    // 阶段A 心跳同款「提前返回不打」口径），但计数已递增——节拍不因空 GT 跳变。
-    const bool mon_on = (monitor_interval_ > 0);
-    bool mon_print = false;
-    if (mon_on) {
-        ++monitor_assign_count_;
-        mon_print = (monitor_assign_count_ % monitor_interval_) == 0;
-    }
+    // ── 诊断插桩（① 阶段切换沿 / ② 阶段心跳计数 / ⑤ MONITOR 节流 + ⑤b 预分配）──
+    // 外提至 DiagCtx（定义见上）：只读观测，不参与任何选择/权重/状态机计算。
+    // 位置不变——仍在空 GT / 空预测提前返回之前（① ② ⑤ 计数不因早退跳变）。
+    DiagCtx dg;
+    dg.self = this;
+    dg.anchor_centers = &anchor_centers;
+    dg.pred_boxes = &pred_boxes;
+    dg.gt_targets = &gt_targets;
+    dg.num_pred = num_pred;
+    dg.num_gt = num_gt;
+    dg.phase_b = phase_b;
+    dg.begin();
 
     result.target_gt_inds.assign(num_pred, -1);
     result.target_classes.assign(num_pred, -1);
@@ -575,58 +956,8 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     }
 
     // ── 3. soft 与权重（w_geo 两阶段相同；stop-gradient 反向当常量）──
-    // 阶段A 废框普查累计（诊断用；此处只累计，心跳块在兜底与正负统计后按整百打出，
-    // t = soft×w_geo 现场算；兜底补入的在补入处另行累计）
-    float pa_sum_t = 0.0f;      // 全部正样本 t 之和
-    int pa_pos = 0;             // 正样本计数
-    int pa_waste = 0;           // IoU<0.2 的正样本（废框）计数（没废框 = 0 照打）
-    float pa_waste_sum_t = 0.0f;
-
-    // 诊断桶界（与审计清单 50/150 同值）——函数内命名常量作桶界唯一源：
-    // ⑤b 的 mon_gt_bk 分桶与 ⑤c 打印块的 b_gt 分桶共用，防两处字面量漂移
-    constexpr float kMonBkS = 50.0f, kMonBkM = 150.0f;   // 小<50px / 中50-150 / 大>150（GT 对角线 px）
-
-    // ── 诊断插桩 ⑤b：MONITOR 分配时刻聚合（仅 mon_print 那次 assign 累积；窗口=该次 assign 内）──
-    // 只读诊断：iou/soft/w_geo/t 均值来自本次已算值（阶段公式后的 target、geo_weight 现场值），
-    // 不重算任何选择/权重；mon_print=false 时零累积零日志（默认 monitor_interval=0 恒 false）。
-    float mon_iou_sum = 0.0f, mon_soft_sum = 0.0f, mon_wgeo_sum = 0.0f, mon_t_sum = 0.0f;
-    int mon_n = 0;        // 已聚合正样本数
-    int mon_waste = 0;    // 聚合内 iou<0.2 废框计数（与阶段A 废框普查同口径 0.2）
-    int mon_wgeo_low = 0; // 死正样本计数：w_geo<0.25（回拉梯度不足满值四分之一，
-                          // 视作死正样本——占 topk 槽但梯度被门控压零/近零；
-                          // 仅 mon_print 窗口内累计，与其余 mon_* 同门；贪心兜底
-                          // 补入者 w=1.0 不经门控，不计入本计数）
-
-    // ── 诊断插桩 ⑤b'：topk=13 固定值假说的 GT 尺度分桶（纯诊断，仅 mon_print 分配；
-    //    monitor_interval=0 缺省时零分配零日志）──
-    // 按用户判据分小(<50px diag)/中(50-150)/大(>150) 三桶回收 per-GT 正样本质量，
-    // 验证「小 GT 密集场景 topk 强取拉入 IoU<0.2 垃圾锚」——字段语义见打印块 ⑤c。
-    std::vector<int> mon_gt_pos, mon_gt_waste;
-    std::vector<float> mon_gt_tsum;
-    // fb=该 GT 本窗口是否被贪心兜底补入（每 GT 每次 assign 至多 1）——
-    // 供 ⑤c fbk 桶聚合算兜底率（判据用途：识别「min_pos_iou 过滤后小 GT
-    // 靠兜底补入撑数」分支，即 13 垃圾换 1 垃圾的度量）
-    std::vector<int> mon_gt_fb;
-    // pred/GT 面积比（尺度失配证据）：正样本锚的预测框面积 / 所分配 GT 面积，
-    // 按 GT 尺度桶聚合。和 + 6 箱直方（箱界 [1,2,3,5,10)，含 <1 与 ≥10 两开放箱）。
-    // 仅 mon_print 分配/累计；GT 面积 ≤0（退化）跳过（直方总数 ≤ 该桶 pos）。
-    std::vector<unsigned char> mon_gt_bk;   // 每 GT 桶下标 0小/1中/2大（桶界与 ⑤c 同源常量）
-    float mon_pgr_sum[3] = {0.0f, 0.0f, 0.0f};
-    int   mon_pgr_hist[18] = {0};           // [桶*6 + 箱]
-    if (mon_print && num_gt > 0) {
-        mon_gt_pos.assign(num_gt, 0);
-        mon_gt_waste.assign(num_gt, 0);
-        mon_gt_tsum.assign(num_gt, 0.0f);
-        mon_gt_fb.assign(num_gt, 0);
-        // 每 GT 预分桶（与 ⑤c b_gt 判定同值同常量，防面积比累计与打印桶错位）
-        mon_gt_bk.assign(num_gt, 0);
-        for (size_t j = 0; j < num_gt; ++j) {
-            const Target& g = gt_targets[j];
-            const float dx = g.r - g.l, dy = g.b - g.t;
-            const float d = std::sqrt(dx * dx + dy * dy);
-            mon_gt_bk[j] = static_cast<unsigned char>(d < kMonBkS ? 0 : (d <= kMonBkM ? 1 : 2));
-        }
-    }
+    // 诊断累加器（②b 废框普查 / ⑤b MONITOR 聚合）已外提至 DiagCtx；
+    // 本节只留公式与 target 写入，逐正样本经 dg.note_pos() 上报观测值（只读）。
 
     // ── 阶段A soft 分层基准：per-GT【已选正样本】的 max IoU ──
     // （一轮预扫描；贪心兜底在下方 soft 循环之后才补入，不参与基准——
@@ -677,45 +1008,8 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                            soft_floor_ * iou_m[i][j]);   // 退化基准 → soft=0；否则 分层∨线性下限 取大
             result.target_scores[i] = soft_a;
             result.target_weights[i] = w_geo;
-            // MONITOR 聚合（mon_print 才动；w_geo 即 CIoU 中心距门控现场值）
-            if (mon_print) {
-                mon_iou_sum += iou_m[i][j];
-                mon_soft_sum += soft_a;
-                mon_wgeo_sum += w_geo;
-                if (w_geo < 0.25f) ++mon_wgeo_low;   // 死正样本（w_geo<0.25 判据见声明处）
-                mon_t_sum += soft_a * w_geo;
-                ++mon_n;
-                if (iou_m[i][j] < 0.2f) ++mon_waste;
-                // topk 假说 GT 尺度分桶：与上面 mon_t_sum 同值同时刻记入所分配 GT
-                if (j < num_gt) {
-                    ++mon_gt_pos[j];
-                    mon_gt_tsum[j] += soft_a * w_geo;
-                    if (iou_m[i][j] < 0.2f) ++mon_gt_waste[j];
-                    // pred/GT 面积比（尺度失配）——与 mon_gt_pos 同守卫同刻累计
-                    if (j < mon_gt_bk.size()) {
-                        const float pga = std::max(0.0f, pred_boxes[i][2] - pred_boxes[i][0])
-                                        * std::max(0.0f, pred_boxes[i][3] - pred_boxes[i][1]);
-                        const float gta = std::max(0.0f, gt_targets[j].r - gt_targets[j].l)
-                                        * std::max(0.0f, gt_targets[j].b - gt_targets[j].t);
-                        if (gta > 0.0f) {
-                            const float pgr = pga / gta;
-                            const int bk = mon_gt_bk[j];
-                            mon_pgr_sum[bk] += pgr;
-                            const int hb = pgr < 1.0f ? 0 : pgr < 2.0f ? 1 : pgr < 3.0f ? 2
-                                         : pgr < 5.0f ? 3 : pgr < 10.0f ? 4 : 5;
-                            ++mon_pgr_hist[bk * 6 + hb];
-                        }
-                    }
-                }
-            }
-            // 废框普查累计（仅诊断；t = soft×w 消费式现场值）
-            const float t_a = soft_a * w_geo;
-            pa_sum_t += t_a;
-            ++pa_pos;
-            if (iou_m[i][j] < 0.2f) {   // IoU<0.2 废框判定阈值（诊断性，不开放）
-                ++pa_waste;
-                pa_waste_sum_t += t_a;
-            }
+            // 诊断（②b 废框普查 + ⑤b MONITOR 聚合；t = soft×w 消费式现场值）
+            dg.note_pos(i, j, iou_m[i][j], soft_a, w_geo, soft_a * w_geo);
         } else {
             // 阶段B soft 双路径（R-Geo R2）：
             //   路径1（原）：q_ema ≥ gtmin → soft=1（持续质量证明——该 anchor 自己的
@@ -755,104 +1049,16 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
             } else {
                 result.target_weights[i] = w_geo * align_ratio;
             }
-            // MONITOR 聚合（mon_print 才动；w_geo 记 CIoU 门控现场值——align 比不计入，
-            // t 记最终有效目标 soft×w 即 target_scores×target_weights）
-            if (mon_print) {
-                mon_iou_sum += iou_m[i][j];
-                mon_soft_sum += soft_b;
-                mon_wgeo_sum += w_geo;
-                if (w_geo < 0.25f) ++mon_wgeo_low;   // 死正样本（w_geo<0.25 判据见声明处；
-                                                      // 记门控纯值——align 比不计入）
-                mon_t_sum += soft_b * result.target_weights[i];
-                ++mon_n;
-                if (iou_m[i][j] < 0.2f) ++mon_waste;
-                // topk 假说 GT 尺度分桶：与上面 mon_t_sum 同值同时刻记入所分配 GT
-                if (j < num_gt) {
-                    ++mon_gt_pos[j];
-                    mon_gt_tsum[j] += soft_b * result.target_weights[i];
-                    if (iou_m[i][j] < 0.2f) ++mon_gt_waste[j];
-                    // pred/GT 面积比（尺度失配）——与 mon_gt_pos 同守卫同刻累计
-                    if (j < mon_gt_bk.size()) {
-                        const float pga = std::max(0.0f, pred_boxes[i][2] - pred_boxes[i][0])
-                                        * std::max(0.0f, pred_boxes[i][3] - pred_boxes[i][1]);
-                        const float gta = std::max(0.0f, gt_targets[j].r - gt_targets[j].l)
-                                        * std::max(0.0f, gt_targets[j].b - gt_targets[j].t);
-                        if (gta > 0.0f) {
-                            const float pgr = pga / gta;
-                            const int bk = mon_gt_bk[j];
-                            mon_pgr_sum[bk] += pgr;
-                            const int hb = pgr < 1.0f ? 0 : pgr < 2.0f ? 1 : pgr < 3.0f ? 2
-                                         : pgr < 5.0f ? 3 : pgr < 10.0f ? 4 : 5;
-                            ++mon_pgr_hist[bk * 6 + hb];
-                        }
-                    }
-                }
-            }
+            // 诊断（⑤b MONITOR 聚合；w_geo 记 CIoU 门控现场值、t 记最终有效目标
+            // soft×w 即 target_scores×target_weights——align 比不计入 w_geo）
+            dg.note_pos(i, j, iou_m[i][j], soft_b, w_geo,
+                        soft_b * result.target_weights[i]);
         }
     }
 
-    // ── 诊断插桩 ④：阶段B 顶升观察（仅日志；任一正样本 soft_B==1.0 即顶升——路径1
-    //    q_ema≥gtmin 或 路径2 w_geo≥boost_min 且 q≥boost_qmin，与主路径同判据）──
-    // 判据用**新 per-anchor soft_B 双路径公式**（读 q_ema_，与上方 soft 计算同源同
-    // 记忆时刻、同 w_geo 门槛——经 phase_b_soft 局部镜像共享，防两处逻辑漂移）；
-    // 首次出现顶升的阶段B assign 打一条 _log（D3 修复：_inf 不落盘）列出被顶 anchor 的
-    // q_ema/gtmin/soft 与网格中心（cx/cy）、所分配 GT 的 IoU，之后不再打。
-    // [P2-6] detail 字符串只在**将要打印**时才拼：未顶升的 phase-B 轮次（占绝大多数）
-    // 只做标量判定就退出，避免每轮都白拼一次 detail。
-    if (phase_b && !boost_logged_) {
-        const bool q_valid = (q_ema_.size() == num_pred);   // 首帧记忆未挂载 → 全 0 → 通常不顶升（qmin=0 时路径2 仍可命中）
-        // 阶段B soft 双路径的诊断镜像（与主路径 3. 段完全同式：gtmin 关闭恒顶 /
-        // 路径1 q_ema≥gtmin / 路径2 三门槛 enable 且 w_geo≥min 且 q≥qmin；
-        // 正样本恒有有效 gt_inds，防御越界时 w_geo 门控按不命中处理）
-        auto phase_b_soft = [&](size_t i) -> float {
-            const float q = (q_valid ? q_ema_[i] : 0.0f);
-            if (gtmin_ <= eps_) return 1.0f;   // gtmin 关闭 → 恒顶（现行为）
-            const bool path_q = (q >= gtmin_);
-            const size_t j = static_cast<size_t>(result.target_gt_inds[i]);
-            const bool path_geo = w_geo_boost_enable_
-                               && (j < num_gt)
-                               && (geo_weight(pred_boxes[i], gt_targets[j]) >= w_geo_boost_min_)
-                               && (q >= w_geo_boost_qmin_);
-            return (path_q || path_geo) ? 1.0f : std::min(1.0f, q / gtmin_);
-        };
-        bool any_boost = false;
-        for (size_t i = 0; i < num_pred && !any_boost; ++i) {
-            if (!is_pos[i]) continue;
-            if (phase_b_soft(i) == 1.0f) any_boost = true;
-        }
-        if (any_boost) {
-            std::string detail;   // 确认要打印了才拼
-            for (size_t i = 0; i < num_pred; ++i) {
-                if (!is_pos[i]) continue;
-                const float q = (q_valid ? q_ema_[i] : 0.0f);
-                const float soft_b = phase_b_soft(i);   // 与主路径一致的双路径 soft
-                // anchor 网格中心（与候选判定同口径：缺省回退 pred_box 中点）
-                float cx, cy;
-                if (i < anchor_centers.size()) {
-                    cx = anchor_centers[i].first;
-                    cy = anchor_centers[i].second;
-                } else {
-                    cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
-                    cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
-                }
-                // 与所分配 GT 的 IoU（正样本恒有有效 gt_inds；防御越界写 0）
-                float iou_i = 0.0f;
-                {
-                    const size_t j = static_cast<size_t>(result.target_gt_inds[i]);
-                    if (j < num_gt) iou_i = iou_m[i][j];
-                }
-                detail += " anchor" + std::to_string(i) + "(gt=" +
-                          std::to_string(result.target_gt_inds[i]) + " q_ema=" +
-                          std::to_string(q) + " gtmin=" + std::to_string(gtmin_) +
-                          " soft=" + std::to_string(soft_b) +
-                          " cx=" + std::to_string(cx) +
-                          " cy=" + std::to_string(cy) +
-                          " iou=" + std::to_string(iou_i) + ")";
-            }
-            boost_logged_ = true;
-            print(MES::_log, "[CQGLW-TAA] 阶段B 顶升观察（首次）: ema={}{}", ema_, detail);
-        }
-    }
+    // ── 诊断插桩 ④：阶段B 顶升观察（外提至 DiagCtx；只读，首次顶升打一条 _log）──
+    // 与主路径同判据（q_ema≥gtmin 路径1 / w_geo≥boost_min 且 q≥boost_qmin 路径2）
+    dg.observe_boost(is_pos, result.target_gt_inds, iou_m);
 
     // ── 4. 贪心兜底（R3a 逐 GT）：正常选择后【该 GT 自身】零正样本（gt_pos_count
     //    ==0，不再要求全局 num_pos==0——旧全局路径是本逻辑的子集）且开关开时，
@@ -866,8 +1072,6 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
     // w：保持 1.0 —— 兜底锚由全局最大 IoU 选出，几何质量已由 soft=iou 表达；
     //   再叠 w_geo（中心可在 GT 外 → 可深压至 0）会把本就极低的监督压到消失，
     //   与「补一个错监督锚」的初衷冲突；且不动 w 使行为面最小（改动只在 soft）。
-    int fallback_added = 0;               // 诊断插桩③：本次 assign 实际补入的 GT 数
-    const int fallback_calls_before = fallback_calls_;
     if (!gt_targets.empty() && greedy_fallback_) {
         for (size_t j = 0; j < num_gt; ++j) {
             if (gt_pos_count[j] > 0) continue;   // 该 GT 正常选择已有正样本（非饥饿）
@@ -893,49 +1097,10 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
             result.target_boxes[best_i] = gt;
             result.target_scores[best_i] = soft_fb;   // R3a：随 IoU 单调（旧 soft=1 已废）
             result.target_weights[best_i] = 1.0f;     // 固定 w=1（理由见上方选型注释）
-            ++fallback_added;                         // 补入 1 个饥饿 GT
-            // 心跳累计同步补入（兜底不经 soft 循环，不补则已移到兜底后的心跳与最终
-            // 正样本集不符）：t = soft×w = soft_fb；IoU 已知 best_iou，废框阈值同 0.2。
-            // 仅阶段A 心跳消费（阶段B 不打印，累计无影响）。
-            pa_sum_t += soft_fb;
-            ++pa_pos;
-            if (best_iou < 0.2f) {
-                ++pa_waste;
-                pa_waste_sum_t += soft_fb;
-            }
-            // MONITOR 聚合同步补入（mon_print 才动）：兜底不走 w_geo 门控，
-            // 当次实际生效 w=1.0（记 1.0），t = soft_fb × 1.0。
-            if (mon_print) {
-                mon_iou_sum += best_iou;
-                mon_soft_sum += soft_fb;
-                mon_wgeo_sum += 1.0f;
-                mon_t_sum += soft_fb;
-                ++mon_n;
-                if (best_iou < 0.2f) ++mon_waste;
-                // topk 假说 GT 尺度分桶（j 为循环变量恒 <num_gt，守卫与 A/B 块口径一致）
-                if (j < num_gt) {
-                    ++mon_gt_pos[j];
-                    mon_gt_tsum[j] += soft_fb;
-                    if (best_iou < 0.2f) ++mon_gt_waste[j];
-                    ++mon_gt_fb[j];   // fb：该 GT 本窗口被贪心兜底补入（每 GT 每次 assign 至多 1）
-                    // pred/GT 面积比（尺度失配）——与 mon_gt_pos 同守卫同刻累计；
-                    // 兜底锚 pred 索引为 best_i（非循环 i）
-                    if (j < mon_gt_bk.size()) {
-                        const float pga = std::max(0.0f, pred_boxes[best_i][2] - pred_boxes[best_i][0])
-                                        * std::max(0.0f, pred_boxes[best_i][3] - pred_boxes[best_i][1]);
-                        const float gta = std::max(0.0f, gt.r - gt.l)
-                                        * std::max(0.0f, gt.b - gt.t);
-                        if (gta > 0.0f) {
-                            const float pgr = pga / gta;
-                            const int bk = mon_gt_bk[j];
-                            mon_pgr_sum[bk] += pgr;
-                            const int hb = pgr < 1.0f ? 0 : pgr < 2.0f ? 1 : pgr < 3.0f ? 2
-                                         : pgr < 5.0f ? 3 : pgr < 10.0f ? 4 : 5;
-                            ++mon_pgr_hist[bk * 6 + hb];
-                        }
-                    }
-                }
-            }
+            ++dg.fallback_added;                      // 补入 1 个饥饿 GT
+            // 心跳累计（②b）与 MONITOR 聚合（⑤b）同步补入——兜底不经 soft 循环，
+            // 不补则已移到兜底后的心跳与最终正样本集不符。
+            dg.note_fallback(j, best_i, best_iou, soft_fb);
             // 首次详版：逐 GT 记录补入 anchor 的 IoU 与 soft（量级 = GT 数，可接受）
             if (!fallback_logged_) {
                 print(MES::_log,
@@ -943,22 +1108,8 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
                       j, best_i, best_iou, soft_fb);
             }
         }
-        // ── 诊断插桩 ③：实际补了才打；fallback_calls_ = 累计补入 GT 次数（R3a per-GT
-        // 口径）；首次 _war 详版，其后跨过整百打 _log（补入数 ≥1/次，按「区间跨百」
-        // 判定防一次补多个跳过节拍）──
-        if (fallback_added > 0) {
-            fallback_calls_ += fallback_added;
-            if (!fallback_logged_) {
-                fallback_logged_ = true;
-                print(MES::_war,
-                      "[CQGLW-TAA] 贪心兜底触发（首次）: per-GT 饥饿补入={} gt数={} ema={} 累计补入={}",
-                      fallback_added, num_gt, ema_, fallback_calls_);
-            } else if (fallback_calls_ / 100 > fallback_calls_before / 100) {
-                print(MES::_log,
-                      "[CQGLW-TAA] 贪心兜底触发: 本轮补入={} gt数={} ema={} 累计补入={}",
-                      fallback_added, num_gt, ema_, fallback_calls_);
-            }
-        }
+        // ── 诊断插桩 ③：兜底触发日志 + 累计补入计数（外提至 DiagCtx）──
+        dg.report_fallback(ema_);
     }
 
     // ── 5. 统计正负样本 ──
@@ -969,129 +1120,10 @@ mylib::result<AssignerResult> CqglwTaaAssigner::assign(
         else ++result.num_neg;
     }
 
-    // ── 诊断插桩 ②b：阶段A 废框普查心跳（_log 落盘；整百周期与 IoU<0.2 阈值均诊断性，不开放）──
-    // 位置：贪心兜底与正负统计之后、update_neg_max 之前 ⇒ 心跳反映本轮最终正样本集
-    // （含兜底补入的；兜底不经 soft 循环，补入时已同步累计 pa_*，非兜底轮次内容与
-    // 移动前逐字一致，仅执行序变化）。正样本平均 t、IoU<0.2 废框计数及其平均 t
-    // （没废框时计数 0 照打）。空 GT/空分数提前返回路径不打心跳（错过整百可容忍——
-    // 诊断性插桩）；空 GT 提前返回不计次（罕见边界，可接受）。
-    if (!phase_b && phase_a_calls_ % 100 == 0) {
-        const float avg_t = pa_pos > 0 ? pa_sum_t / static_cast<float>(pa_pos) : 0.0f;
-        const float avg_waste_t =
-            pa_waste > 0 ? pa_waste_sum_t / static_cast<float>(pa_waste) : 0.0f;
-        // neg=上轮结尾写入值（update_neg_max 尚未执行），即本次开头 ema 更新的输入
-        print(MES::_log,
-              "[CQGLW-TAA] 阶段A 废框普查心跳: 第{}次 assign, 正样本={}, 平均t={:.6f}, "
-              "IoU<0.2 废框数={}, 废框平均t={:.6f}, ema={:.6f}, neg={:.6f}, thr={:.6f}",
-              phase_a_calls_, pa_pos, avg_t, pa_waste, avg_waste_t, ema_,
-              last_neg_max_, negmax_threshold_);
-    }
-
-    // ── 诊断插桩 ⑤c：MONITOR 分配时刻聚合输出（mon_print 那次 assign 打一条；默认关闭零日志）──
-    // 字段全部来自本窗口（该次 assign）内已算值：IoU=分配时刻 pred vs assigned GT 的
-    // iou_m 现场值；soft=阶段公式后 target_scores；w_geo=CIoU 中心距门控现场值
-    //（兜底补入者不走门控记实际生效 w=1.0）；t=最终有效目标 soft×w。
-    // num_gt=该样本 GT 数（供密集度分桶诊断）；wgeo<0.25=死正样本计数/聚合正样本数
-    //（w_geo<0.25 即回拉梯度不足满值四分之一，视作死正样本）。
-    // gt_diag=该样本全部 GT 对角线（像素）的 min/med/max（med=排序后中间，
-    // 偶数个取上中位 diags[size/2]）；gts/gtm/gtl=小/中/大 GT 尺寸桶的
-    // {GT数, 正样本总数, 废框数(iou<0.2), t和}（桶口径=用户判据的 topk=13 固定值
-    // 假说分桶，诊断常量不开放配置）；桶不变式 Σ桶GT数==num_gt、Σ桶pos==mon_n。
-    // fbk=小/中/大桶贪心兜底补入 GT 数（本窗口，per-GT 按桶聚合）；不变式
-    // 0≤fbk[k]≤gt数[k]（每 GT 每次 assign 至多兜底 1 次）；判据用途：兜底率=
-    // Σfbk/Σgt数——识别「min_pos_iou 过滤后小 GT 全靠兜底补入」（13 垃圾换 1 垃圾）
-    // 分支，是三臂对照判据树的第三要素。
-    // pgrs=每桶 pred/GT 面积比和（均值=pgrs/Σ箱，Σ箱≤该桶 pos 因退化GT跳过）；
-    // pgrh[sml]=各桶 6 箱直方，箱序 [<1,1-2,2-3,3-5,5-10,≥10]（箱界 [1,2,3,5,10)
-    // 覆盖判据阈值 2/3——中位箱落 [3,5) 即「预测框面积 ≥3 倍 GT」）；
-    // 用途=尺度失配假说（小桶中位箱 ≥[3,5) 跨epoch稳定→坐实：预测被大目标主导、
-    // 小 GT 周围预测框普遍过大）。
-    // 锚点指纹=正样本索引升序前 5 个 + 网格中心归一化 cx/cy（除以该次 assign 全体
-    // anchor 中心的最大坐标，近似 [0,1]——anchor_centers 为像素坐标，assigner 不知图尺寸，
-    // 用全图 anchor 最大中心做归一基准；不足 5 取全部）。
-    if (mon_print) {
-        const float inv_n = mon_n > 0 ? 1.0f / static_cast<float>(mon_n) : 0.0f;
-        // 归一基准：全图 anchor 中心最大坐标（防 0 除）
-        float max_cx = 0.0f, max_cy = 0.0f;
-        for (const auto& ac : anchor_centers) {
-            if (ac.first > max_cx) max_cx = ac.first;
-            if (ac.second > max_cy) max_cy = ac.second;
-        }
-        const float inv_cx = max_cx > 0.0f ? 1.0f / max_cx : 1.0f;
-        const float inv_cy = max_cy > 0.0f ? 1.0f / max_cy : 1.0f;
-        // topk 假说 GT 尺度三桶（桶口径=用户判据的诊断常量，不开放配置：
-        // d<50 → 小桶、50≤d≤150 → 中桶、d>150 → 大桶；diag 口径与 geo_weight 同源；
-        // 桶界单源 kMonBkS/kMonBkM——与 ⑤b mon_gt_bk 预分桶同值，防两处漂移）
-        int b_gt[3] = {0, 0, 0}, b_pos[3] = {0, 0, 0}, b_waste[3] = {0, 0, 0};
-        int b_fb[3] = {0, 0, 0};   // 各桶兜底补入 GT 数（fbk；与 gts/gtm/gtl 同桶序）
-        float b_tsum[3] = {0.0f, 0.0f, 0.0f};
-        std::vector<float> diags;
-        diags.reserve(num_gt);
-        for (size_t j = 0; j < num_gt; ++j) {
-            const Target& g = gt_targets[j];
-            const float dx = g.r - g.l, dy = g.b - g.t;
-            const float d = std::sqrt(dx * dx + dy * dy);
-            diags.push_back(d);
-            const int bk = d < kMonBkS ? 0 : (d <= kMonBkM ? 1 : 2);
-            ++b_gt[bk];
-            // mon_gt_fb 与 mon_gt_pos 同门同尺寸一起 assign，共用同一守卫
-            if (j < mon_gt_pos.size()) {
-                b_pos[bk] += mon_gt_pos[j];
-                b_waste[bk] += mon_gt_waste[j];
-                b_tsum[bk] += mon_gt_tsum[j];
-                b_fb[bk] += mon_gt_fb[j];
-            }
-        }
-        // min/med/max（med=排序后中间，偶数个取上中位 diags[size/2]）
-        std::sort(diags.begin(), diags.end());
-        const float d_min = diags.front(), d_max = diags.back();
-        const float d_med = diags[diags.size() / 2];
-        std::string anchors;   // 只在将要打印时才拼
-        int shown = 0;
-        for (size_t i = 0; i < num_pred && shown < 5; ++i) {
-            if (!is_pos[i]) continue;
-            float cx, cy;   // 网格中心（与候选判定同口径：缺省回退 pred_box 中点）
-            if (i < anchor_centers.size()) {
-                cx = anchor_centers[i].first;
-                cy = anchor_centers[i].second;
-            } else {
-                cx = (pred_boxes[i][0] + pred_boxes[i][2]) * 0.5f;
-                cy = (pred_boxes[i][1] + pred_boxes[i][3]) * 0.5f;
-            }
-            if (!anchors.empty()) anchors += " ";
-            anchors += "#" + std::to_string(i) + "(" +
-                       std::to_string(cx * inv_cx) + "," + std::to_string(cy * inv_cy) + ")";
-            ++shown;
-        }
-        print(MES::_log,
-              "[CQGLW-TAA] MONITOR: 第{}次 assign, phase={}, num_pos={}, iou均={:.6f}, "
-              "soft均={:.6f}, w_geo均={:.6f}, t均={:.6f}, 废框数(iou<0.2)={}, "
-              "num_gt={}, wgeo<0.25={}/{}, "
-              "gt_diag={:.1f}/{:.1f}/{:.1f}, gts={}/{}/{}/{:.6f}, "
-              "gtm={}/{}/{}/{:.6f}, gtl={}/{}/{}/{:.6f}, "
-              "fbk={}/{}/{}, "
-              "pgrs={:.3f}/{:.3f}/{:.3f}, "
-              "pgrhs={}/{}/{}/{}/{}/{}, "
-              "pgrhm={}/{}/{}/{}/{}/{}, "
-              "pgrhl={}/{}/{}/{}/{}/{}, "
-              "锚点前5=[{}]",
-              monitor_assign_count_, phase_b ? "B" : "A", result.num_pos,
-              mon_iou_sum * inv_n, mon_soft_sum * inv_n, mon_wgeo_sum * inv_n,
-              mon_t_sum * inv_n, mon_waste, num_gt, mon_wgeo_low, mon_n,
-              d_min, d_med, d_max,
-              b_gt[0], b_pos[0], b_waste[0], b_tsum[0],
-              b_gt[1], b_pos[1], b_waste[1], b_tsum[1],
-              b_gt[2], b_pos[2], b_waste[2], b_tsum[2],
-              b_fb[0], b_fb[1], b_fb[2],
-              mon_pgr_sum[0], mon_pgr_sum[1], mon_pgr_sum[2],
-              mon_pgr_hist[0], mon_pgr_hist[1], mon_pgr_hist[2],
-              mon_pgr_hist[3], mon_pgr_hist[4], mon_pgr_hist[5],
-              mon_pgr_hist[6], mon_pgr_hist[7], mon_pgr_hist[8],
-              mon_pgr_hist[9], mon_pgr_hist[10], mon_pgr_hist[11],
-              mon_pgr_hist[12], mon_pgr_hist[13], mon_pgr_hist[14],
-              mon_pgr_hist[15], mon_pgr_hist[16], mon_pgr_hist[17],
-              anchors);
-    }
+    // ── 诊断插桩 ②b（阶段A 整百心跳）+ ⑤c（MONITOR 聚合输出）——已外提至 DiagCtx ──
+    // 位置不变：兜底与正负统计之后、update_neg_max 之前（心跳的 neg= 读上一轮
+    // last_neg_max_，即本次开头 ema 更新的输入）；空 GT/空分数提前返回路径不打。
+    dg.report(result.num_pos, is_pos);
 
     // ── 6. 状态机结尾：负样本最高 sigmoid（无负样本 = 0.0）──
     update_neg_max(is_pos);
