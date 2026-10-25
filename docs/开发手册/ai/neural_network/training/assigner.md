@@ -57,7 +57,8 @@ assigner.h
 |---|---|---|
 | Target | 本模块 | 单个 GT 框，ltrb 边距表示 |
 | AssignerResult | 本模块 | 逐锚点分配结果 |
-| AssignerBase | 本模块 | 抽象基类，纯虚 `assign` / `type` |
+| AssignerBase | 本模块 | 抽象基类，纯虚 `assign` / `type`；含可重写 `configure` 与 `config_keys` |
+| AssignerKeySpec | 本模块 | 配置键规格（键名 + map_only + 一行摘要），键表归位 C1 的表结构 |
 | AssignerFactory | 本模块 | `std::function<std::unique_ptr<AssignerBase>()>`，供注册表插件化 |
 
 ### 3.1 Target
@@ -101,6 +102,24 @@ struct AssignerResult {
 
 四个逐锚点向量（target_gt_inds、target_classes、target_boxes、target_scores）在实现中按同一长度填充，下标一一对应锚点顺序。
 
+### 3.3 AssignerKeySpec
+
+```cpp
+struct AssignerKeySpec {
+    const char* name;   // 键名（与派生类 configure 读取的字符串逐字一致）
+    bool map_only;      // true = 调用方无对应成员、只存累积 map（序列化从 map 取值写出）
+    const char* doc;    // 一行摘要（供开发手册核对）
+};
+```
+
+| 字段 | 说明 |
+|---|---|
+| name | 键名，权威表在派生类（如 cqglw_taa 的 `kKeySpecs`），不臆造 |
+| map_only | 调用方（Yolov8Loss）序列化该键时的取值来源开关：true = 从累积 map「有才写」；false = 由调用方成员写出（当前所有键均为 true） |
+| doc | 一行语义摘要，供开发手册核对，一处事实源 |
+
+用途（键表归位 C1，2026-10-25）：调用方只按 `config_keys()` 返回的规格表透传/序列化，不再持有键名清单（设计哲学：配置驱动网络，各分配器的配置只属于它自己）。
+
 ## 4. API 参考
 
 ### 4.1 assign
@@ -142,6 +161,19 @@ virtual std::string type() const = 0;
 
 返回分配器类型字符串，与注册表中的类型名对应。纯虚，无失败分支。
 
+### 4.4 config_keys
+
+```cpp
+virtual const std::vector<AssignerKeySpec>& config_keys() const {
+    static const std::vector<AssignerKeySpec> kEmpty;
+    return kEmpty;
+}
+```
+
+本分配器认的配置键（权威表在派生类；调用方只透传，不持有键名清单）。缺省返回空表 = 该分配器无专用配置键（既有派生类零改动）。返回引用：实现侧用类内 `static constexpr` 表 + 函数局部静态 vector 一次性转换，调用方零分配、无悬垂。
+
+调用方（[../loss/yolov8_loss.md](../loss/yolov8_loss.md)）用它做两件事：① setup 过滤累积——params 里属于本分配器的键才进累积 map；② serialize_config 回环——按 `map_only` 决定取值来源。已实现该接口的派生类：cqglw_taa 25 键（含 behavior_rev）、task_aligned 4 键（topk/alpha/beta/eps），见各自手册。
+
 ## 5. 行为详解
 
 ### 5.1 错误码对照
@@ -151,6 +183,7 @@ virtual std::string type() const = 0;
 | assign | 由派生类定义，返回 `mylib::result<AssignerResult>`；本模块不定义错误码 |
 | configure | 无（void） |
 | type | 无（std::string） |
+| config_keys | 无（const 引用，恒成功） |
 | 虚析构 `~AssignerBase() = default` | 无 |
 
 派生类的错误码取值见 [task_aligned_assigner.md](./task_aligned_assigner.md)、[cqglw_taa_assigner.md](./cqglw_taa_assigner.md)。

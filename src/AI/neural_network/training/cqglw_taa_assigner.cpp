@@ -198,7 +198,8 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     }
     auto read_int = [&](const std::string& key, int& out) {
         auto it = src->find(key);
-        if (it != params.end()) {
+        if (it != src->end()) {   // 边界必须与 find 同容器（rev 播种时 src=&rev_seeded，
+                                  // 拿 params.end() 比较属跨容器迭代器比较 UB）
             try {
                 if (auto p = std::any_cast<int>(&it->second)) out = *p;
                 else if (auto p = std::any_cast<double>(&it->second)) out = (int)*p;  // JSON number
@@ -207,7 +208,7 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     };
     auto read_float = [&](const std::string& key, float& out) {
         auto it = src->find(key);
-        if (it != params.end()) {
+        if (it != src->end()) {   // 同容器边界（见 read_int 处注释）
             // 兼容 double（config_parser 存 JSON number 为 double）与 float（代码路径）
             try { out = (float)std::any_cast<double>(it->second); } catch (...) {
                 try { out = std::any_cast<float>(it->second); } catch (...) {}
@@ -216,7 +217,7 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
     };
     auto read_bool = [&](const std::string& key, bool& out) {
         auto it = src->find(key);
-        if (it != params.end()) {
+        if (it != src->end()) {   // 同容器边界（见 read_int 处注释）
             try {
                 if (auto p = std::any_cast<bool>(&it->second)) out = *p;
                 else if (auto p = std::any_cast<int>(&it->second)) out = (*p != 0);
@@ -257,7 +258,7 @@ void CqglwTaaAssigner::configure(const std::map<std::string, std::any>& params) 
         // conflict_rule：仅收 "order"/"iou"（std::string 与 C 字面量两型）；
         // 键缺失不动；非法值（含类型不符/拒收态）一律保 "order"。
         auto it = src->find("conflict_rule");
-        if (it != params.end()) {
+        if (it != src->end()) {   // 同容器边界（见 read_int 处注释）
             std::string v;
             bool got = false;
             try { v = std::any_cast<std::string>(it->second); got = true; } catch (...) {
