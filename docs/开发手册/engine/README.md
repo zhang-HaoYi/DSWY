@@ -1,8 +1,8 @@
 # engine 分支开发手册
 
 > 适用范围：My_lib/include/engine/ + src/engine/（r1 坐标层 header-only；r2 上下文宿主层起建静态库 target `mylib_engine`；r3 ui 画布承接桥同编入 `mylib_engine`，需 SDL2 门禁；r4 注册表接线与主循环同编入 `mylib_engine`，起 DEPENDS +runtime；r5 ECS 组件全阶段——实体/存储/视图/系统调度 + `engine.ecs_world` 注册表条目，纯 CPU 无门禁）
-> 模块总数：10 个头文件（core/ 5：coordinate.h / context_host.h / ui_canvas_bridge.h / engine_registry.h / engine_loop.h；ecs/ 5：entity.h / storage.h / view.h / system.h / world.h）、10 本模块手册，承担世界坐标、旋转与裁剪空间深度口径的统一约定，RHI 上下文物理共享的宿主与透明接入，引擎绘制经 ui 自绘画布的承接通路，引擎子系统进 runtime 类型注册表的接线与主循环脚手架（r4），以及 Archetype/Chunk 架构的 ECS 数据/查询/系统层（r5）。
-> 手册拆分方案：手册树与 include/engine/ 目录同构，一个头文件对应一本同名 .md，导航见 §2.3。
+> 模块总数：16 个头文件（core/ 5、ecs/ 5、asset/model/ 6）加 1 个纯实现 TU，共 17 本模块手册。core 承担坐标口径、RHI 上下文共享、ui 画布承接、注册表接线与主循环；ecs 承担 Archetype/Chunk 数据、查询与系统调度；asset/model 承担 glTF/GLB、OBJ、PMX 解析与模型缓存分发。
+> 手册拆分方案：手册树镜像 include/engine/ 与 src/engine/；一个头文件对应一本同名 .md，无头文件的纯实现 TU 单独成册，导航见 §2.3。
 
 ## 目录
 
@@ -71,6 +71,17 @@ ecs/（include/engine/ecs/）：
 | ecs/system.h | [ecs/system.md](ecs/system.md) | 系统元数据 `systemInfo` + `systemTable`：注册去重、稳定序插入、按序串行执行 |
 | ecs/world.h | [ecs/world.md](ecs/world.md) | ECS 对外主入口 `engine::ecs::world`：实体/组件/查询/系统/观测面 + `bind_loop` 帧打通 |
 
+asset/model/（include/engine/asset/model/）：
+
+| 相对路径 | 归属模块 | 作用 |
+|---|---|---|
+| asset/model/model_format.h | [asset/model/model_format.md](asset/model/model_format.md) | `modelFormat` 枚举、扩展名推断与字符串转换 |
+| asset/model/model.h | [asset/model/model.md](asset/model/model.md) | 模型抽象基类：格式、路径与 `byte_size()` 契约 |
+| asset/model/gltf_model.h | [asset/model/gltf_model.md](asset/model/gltf_model.md) | glTF/GLB 内容结构与 `parse_gltf` |
+| asset/model/obj_model.h | [asset/model/obj_model.md](asset/model/obj_model.md) | OBJ 内容结构与 `parse_obj` |
+| asset/model/pmx_model.h | [asset/model/pmx_model.md](asset/model/pmx_model.md) | PMX 内容结构、单模型/目录组、解析入口与贴图 API 声明 |
+| asset/model/model_dispatcher.h | [asset/model/model_dispatcher.md](asset/model/model_dispatcher.md) | 模型懒加载缓存分发器与 `modelCacheStats` |
+
 分支内没有散落的根层头文件，也没有聚合入口头文件（**不建 `ecs.h`**）。
 
 ### 2.2 实现与构建
@@ -85,7 +96,14 @@ ecs/（include/engine/ecs/）：
 | src/engine/ecs/view.cpp | r5 实现 | 查询筛选核心（签名包含匹配、匹配桶按签名升序排序、匹配行计数），纯 CPU |
 | src/engine/ecs/system.cpp | r5 实现 | 系统表实现（稳定序插入、按序串行执行、按名查找），纯 CPU |
 | src/engine/ecs/world.cpp | r5 实现 | world 门面非模板内核（槽位表/自由链、实体生命周期、组件 erased 内核与迁移记账、系统委托、`bind_loop`），纯 CPU |
-| src/engine/CMakeLists.txt | 构建脚本 | `mylib_add_library(NAME engine ... DEPENDS rhi message runtime)`——**r4 起 +runtime**（线程池/内存令牌/注册表实现）；r5 起源列表追加 `ecs/{storage,view,system,world}.cpp`（头源分离，纯 CPU 无门禁）；**r3 SDL2 门禁**（`find_package(SDL2 QUIET)`，`SDL2::SDL2` 在场才编入 `ui_canvas_bridge.cpp` 并 PUBLIC 定义 `MYLIB_ENGINE_HAS_UI_BRIDGE=1`，缺失告警降级；SDL2 仅 PRIVATE 头路径不进链接接口）；按符号面补链口径逐个补链已存在的 rhi 后端，`glfw3` 找到才定义 `USE_GLFW`（与 `mylib_rhi_opengl` 条件严格一致） |
+| src/engine/asset/model/model_format.cpp | asset 实现 | `modelFormat` 枚举工具与扩展名推断 |
+| src/engine/asset/model/model.cpp | asset 实现 | 模型基类构造、只读查询与虚析构 |
+| src/engine/asset/model/gltf_model.cpp | asset 实现 | glTF/GLB 解析、场景装配与 JSON 读取 |
+| src/engine/asset/model/obj_model.cpp | asset 实现 | OBJ 文本解析与内容装配 |
+| src/engine/asset/model/pmx_model.cpp | asset 实现 | PMX 2.0/2.1 二进制解析、目录组装配与纹理基目录计算 |
+| src/engine/asset/model/pmx_texture.cpp | asset 纯实现 TU | PMX 贴图路径解析与 stb 图像解码；声明在 `pmx_model.h`，手册单独成册 |
+| src/engine/asset/model/model_dispatcher.cpp | asset 实现 | 模型懒加载缓存、LRU、预算、统计与路由 |
+| src/engine/CMakeLists.txt | 构建脚本 | `mylib_add_library(NAME engine ... DEPENDS rhi message runtime parser)`——**r4 起 +runtime**（线程池/内存令牌/注册表实现）；r5 起源列表追加 `ecs/{storage,view,system,world}.cpp`；asset/model 起追加 7 个源（含 `pmx_texture.cpp`）并携带 `parser` 依赖；**r3 SDL2 门禁**（`find_package(SDL2 QUIET)`，`SDL2::SDL2` 在场才编入 `ui_canvas_bridge.cpp` 并 PUBLIC 定义 `MYLIB_ENGINE_HAS_UI_BRIDGE=1`，缺失告警降级；SDL2 仅 PRIVATE 头路径不进链接接口）；按符号面补链口径逐个补链已存在的 rhi 后端，`glfw3` 找到才定义 `USE_GLFW`（与 `mylib_rhi_opengl` 条件严格一致） |
 | tests/engine/CMakeLists.txt | 衍生构建脚本 | find_package(glm CONFIG)，建 test_coordinate 测试目标并 add_test；glm 缺失时告警跳过，不阻断全仓配置。r2 另建 test_context_spike（原始 API 探针）与 test_context_host（按符号面补链全部已构建后端）；r3 建 test_ui_canvas_bridge（SDL2+ui 目标+OpenGL/GLEW 门禁，WHOLE_ARCHIVE ui 后端 + SDL2_image/ttf 兼容式链接，`add_test` WORKING_DIRECTORY=build）；r4 建 test_engine_runtime（**创建条件与补链条件对齐**：SDL2 有而 ui 后端/OpenGL/GLEW 不齐则整体跳过目标含 add_test，理由见脚本内【P2-2 修复】注释；DEPS +runtime，桥接条目符号按 bridge 先例携带 ui/SDL/GL 链接面）；r5 建 **test_ecs（无条件创建、8 金标纯 CPU 无门禁）**——第 ⑧ 例触达 `engine_registry.o`，桥接源在场时该对象引用 uiCanvasBridge 符号，故按 test_engine_runtime 先例**条件携带 ui/SDL/GL 链接面**（partial-UI 构型会链接失败，主说明见 §5.3、§9 一句带过） |
 | tests/engine/test_coordinate.cpp | 衍生验收测试 | 5 组验收项：叉积口径、两后端投影与 glm 对照、投影往返、相机默认轴、rhi 场景层符合性 |
 | tests/engine/test_context_spike.cpp | r2 实测探针 | 5 用例：GL 独立不共享 / share group 共享 / 线程独占；DX12 双 device 同适配器 / 单 device 双交换链 |
@@ -111,6 +129,13 @@ r1 坐标层仍为 header-only（不建 target、编译不产生链接产物）�
 | [ecs/view.md](ecs/view.md) | `view_of<Ts...>` 签名包含匹配、桶集驱动、确定性遍历序、空查询退化、构造/遍历期禁结构变更、exclude/any 占位 |
 | [ecs/system.md](ecs/system.md) | systemInfo/systemTable、稳定序插入、串行执行、异常传播、运行期注册禁令、bind_loop 生命周期约束 |
 | [ecs/world.md](ecs/world.md) | world 门面全 API、实体/组件/查询/系统/观测面、外部串行与 loop 打通、注册表条目实例隔离、8 用例金标 |
+| [asset/model/model_format.md](asset/model/model_format.md) | `modelFormat` 枚举、扩展名推断与字符串转换 |
+| [asset/model/model.md](asset/model/model.md) | 模型基类、格式与路径口径、`byte_size()` 计量契约 |
+| [asset/model/gltf_model.md](asset/model/gltf_model.md) | glTF/GLB 内容结构、JSON/二进制解析与错误恢复 |
+| [asset/model/obj_model.md](asset/model/obj_model.md) | OBJ 文本解析、内容结构与 `parse_obj` |
+| [asset/model/pmx_model.md](asset/model/pmx_model.md) | PMX 内容结构、单模型/目录组、二进制解析与贴图 API 声明 |
+| [asset/model/pmx_texture.md](asset/model/pmx_texture.md) | PMX 贴图路径解析、宽路径读取与 stb RGBA8 解码实现 |
+| [asset/model/model_dispatcher.md](asset/model/model_dispatcher.md) | 模型懒加载缓存、借出计数、LRU、预算与观测面 |
 
 ## 3 文件引入方式
 
@@ -164,6 +189,8 @@ ecs/world.h
 #include <engine/core/engine_registry.h>   // r4 注册表接线（同 mylib_engine，+runtime）
 #include <engine/core/engine_loop.h>       // r4 主循环脚手架（同 mylib_engine，+runtime）
 #include <engine/ecs/world.h>              // r5 ECS 主入口（同 mylib_engine，纯 CPU；连带 entity/storage/system/view）
+#include <engine/asset/model/model_dispatcher.h> // asset 模型分发器（同 mylib_engine）
+#include <engine/asset/model/pmx_model.h>        // PMX 解析与 T9 贴图 API（同 mylib_engine）
 ```
 
 ## 4 公共约定
@@ -496,7 +523,7 @@ ctest `tests/engine` **6/6 全过**（游戏引擎基建 r1–r5 全阶段收口
 
 ## 10 asset 模型层（模型解析与分发）
 
-> 适用范围：include/engine/asset/model/ + src/engine/asset/model/（6 头 + 6 源，同编 `mylib_engine`，纯 CPU 无 SDL/GUI 门禁）；手册树与目录同构（一头一本 .md），交叉链接见 §10.3。
+> 适用范围：include/engine/asset/model/ + src/engine/asset/model/（6 头 + 7 源，同编 `mylib_engine`，纯 CPU 无 SDL/GUI 门禁）；6 个头文件各成一本手册，`pmx_texture.cpp` 无独立头文件，按纯实现 TU 单独成册，交叉链接见 §10.3。
 
 ### 10.1 模块定位
 
@@ -510,16 +537,18 @@ model.h               — 基类 model（格式 + 规范化路径，非拷贝非
 ├── model_format.h + <cstddef>/<string>
 gltf_model.h / obj_model.h / pmx_model.h — 三派生类 + 各自内容结构 + parse_* 入口
 ├── model.h + mylib/result.hpp + STL（内容结构为 engine 自有轻量布局；**零 rhi、零 parser 进头**）
+└── pmx_model.h 另含 T9：pmxImage / resolve_pmx_texture_path / load_pmx_texture（贴图路径与解码契约）
 model_dispatcher.h    — 分发器 modelDispatcher + 观测面 modelCacheStats（cacheEntry 头内完整定义）
 ├── mylib/result.hpp + <atomic>/<cstddef>/<cstdint>/<list>/<memory>/<mutex>/
 │   <string>/<string_view>/<unordered_map>
 └── class model; enum class modelFormat : uint32_t;   ← 前置声明（不 include model.h / model_format.h）
 
-src/engine/asset/model/*.cpp（实现 TU）
+src/engine/asset/model/*.cpp（7 个实现 TU）
 ├── gltf_model.cpp → parser/json/json_value（自研 JSON，D12；只进本 TU，不进头）
 ├── obj_model.cpp / pmx_model.cpp → file/file.hpp（宽路径读取，中文路径 UTF-8 安全，D16）
+├── pmx_texture.cpp → stb_image.h + file/file.hpp（内存解码与宽路径读取；stb 符号 TU 内私有）
 ├── model_dispatcher.cpp → 三派生类头 + file/path.hpp（cwd 现场绝对化）+ message/print.hpp
-└── 六个 TU 经 mylib_engine 携带 parser 依赖（D12：engine DEPENDS = rhi message runtime parser）
+└── 7 个 TU 经 mylib_engine 携带 parser 依赖（D12：engine DEPENDS = rhi message runtime parser）
 ```
 
 **对外入口一行速查：**
@@ -535,7 +564,8 @@ src/engine/asset/model/*.cpp（实现 TU）
 | 模型基类（格式 + 位置） | asset/model/model.h | `format` / `path` / `byte_size` | [asset/model/model.md](asset/model/model.md) |
 | glTF/GLB 解析与内容结构 | asset/model/gltf_model.h | `parse_gltf` / `gltfModel::scene` | [asset/model/gltf_model.md](asset/model/gltf_model.md) |
 | OBJ 解析与内容结构 | asset/model/obj_model.h | `parse_obj` / `objModel::document` | [asset/model/obj_model.md](asset/model/obj_model.md) |
-| PMX 解析与内容结构（单模型 / 目录组） | asset/model/pmx_model.h | `parse_pmx` / `parse_pmx_group` / `pmxModel::document` / `pmxGroupModel::member` | [asset/model/pmx_model.md](asset/model/pmx_model.md) |
+| PMX 解析与内容结构（单模型 / 目录组） | asset/model/pmx_model.h | `parse_pmx` / `parse_pmx_group` / `pmxModel::document` / `pmxGroupModel::member` / `texture_base_dir` | [asset/model/pmx_model.md](asset/model/pmx_model.md) |
+| PMX 主贴图路径解析与 RGBA8 解码 | asset/model/pmx_model.h（声明） + src/engine/asset/model/pmx_texture.cpp（实现） | `resolve_pmx_texture_path` / `load_pmx_texture` | [asset/model/pmx_texture.md](asset/model/pmx_texture.md) |
 | 懒加载共享缓存分发器 | asset/model/model_dispatcher.h | `acquire` / `release` / `unload` / `clear` / `set_budget` / `stats` | [asset/model/model_dispatcher.md](asset/model/model_dispatcher.md) |
 
-构建：六个 `.cpp` 已编入 `mylib_engine`（`src/engine/CMakeLists.txt` SOURCES 追加 + 按 D12 在 `rhi message runtime` 基础上追加 `parser`，其余不变）；使用方 `#include <engine/asset/model/model_dispatcher.h>` 并链接 `mylib_engine` 即可。
+构建：7 个 `.cpp` 已编入 `mylib_engine`（`src/engine/CMakeLists.txt` SOURCES 包含 `pmx_texture.cpp`，DEPENDS 为 `rhi message runtime parser`）；使用方按需包含 `engine/asset/model/` 下的头并链接 `mylib_engine`。

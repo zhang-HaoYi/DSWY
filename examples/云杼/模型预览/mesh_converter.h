@@ -22,7 +22,9 @@
 // API 口径：入参 const 引用，返回值（mesh_data / vector）按值产出，不抛异常。
 // ==============================================================================
 
+#include <array>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "rhi/asset/mesh_data.h"
@@ -44,5 +46,30 @@ namespace model_preview {
 
     /// PMX 目录模型组 → 各成员逐个转换（vector 按成员序）
     std::vector<rhi::asset::mesh_data> convert(const engine::asset::pmxGroupModel& group);
+
+    // ==========================================================================
+    // T9：PMX 材质绑定表（材质 → 贴图 + diffuse 因子）
+    // ==========================================================================
+
+    /// 单条 PMX 材质绑定（example 层的上传/绑定依据）
+    ///
+    /// 分工口径（E2）：**路径解析与图像解码归 engine**（`resolve_pmx_texture_path`
+    /// / `load_pmx_texture`）；example 只负责「按路径取到像素 → 上传 → 绑定 →
+    /// 采样」。本结构承载 engine 解析出的路径 + 材质自身的 diffuse 因子。
+    struct pmx_material_binding {
+        int32_t material_index = -1;   ///< 材质序号（= pmxDocument.materials 下标）
+        int32_t texture_index = -1;    ///< → pmxDocument.textures；-1 = 无贴图
+        std::string texture_path;      ///< 已解析的贴图路径（UTF-8）；空 = 无贴图或解析失败
+        std::array<float, 4> diffuse{1.0f, 1.0f, 1.0f, 1.0f};  ///< 材质 diffuse（RGBA）
+    };
+
+    /// 构建 PMX 材质绑定表（长度 = doc.materials.size()；顺序与材质表一致）
+    ///
+    /// `model_path` 为该 PMX 文件的路径（目录组的每个成员传**各自**的文件路径），
+    /// 贴图相对路径据此解析为可打开的实际路径。解析失败的材质其 `texture_path`
+    /// 为空 ⇒ 消费方回退到「纯 diffuse 色」。
+    std::vector<pmx_material_binding> build_pmx_material_bindings(
+        const engine::asset::pmxDocument& doc,
+        const std::string& model_path);
 
 } // namespace model_preview

@@ -2,7 +2,7 @@
 
 > 模块文件：`include/engine/asset/model/gltf_model.h` + `src/engine/asset/model/gltf_model.cpp`
 > 职责：定义 glTF 内容结构（`gltfMesh` / `gltfMaterial` / `gltfTexture` / `gltfImage` / `gltfNode` / `gltfScene`）与派生类 `engine::asset::gltfModel`，并提供 **engine 自有 glTF 2.0 / GLB 解析入口 `parse_gltf`**（D11 模型解析归 engine、D12 JSON 走自研 parser，零 rhi 依赖）。
-> 交叉链接：[../README.md](../README.md)（engine 分支总览）、[./model.md](./model.md)（基类格式/位置口径）、[./model_format.md](./model_format.md)（`modelFormat::gltf/glb` 枚举）、[./obj_model.md](./obj_model.md)（同轮 OBJ 派生类）、[./model_dispatcher.md](./model_dispatcher.md)（loader 调用方与禁重入，T4）
+> 交叉链接：[../README.md](../../README.md)（engine 分支总览）、[./model.md](./model.md)（基类格式/位置口径）、[./model_format.md](./model_format.md)（`modelFormat::gltf/glb` 枚举）、[./obj_model.md](./obj_model.md)（同轮 OBJ 派生类）、[./model_dispatcher.md](./model_dispatcher.md)（loader 调用方与禁重入，T4）
 
 目录
 
@@ -22,7 +22,7 @@
 | [./model_format.md](./model_format.md) | 格式枚举 `modelFormat` | `format_` 取值 `gltf`/`glb`；扩展名推断复用 `from_extension` |
 | [./obj_model.md](./obj_model.md) | OBJ 派生类（同轮 T3 前半） | 同构的「内容结构 + 派生类 + 解析入口」形态 |
 | [./model_dispatcher.md](./model_dispatcher.md) | 懒加载共享缓存分发器（T4） | loader 在其单 mutex **锁内**调用 `parse_gltf` 并构造本类；**本模块禁止回调其公开接口** |
-| [../README.md](../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
+| [../README.md](../../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
 
 **分工边界（计划 §2 边界 1、D11、D12）：**
 

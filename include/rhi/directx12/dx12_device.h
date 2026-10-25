@@ -709,6 +709,25 @@ namespace directx12 {
             return m_context->get_current_rtv_handle();
         }
 
+        // ===== T9：回缓冲深度附件便捷入口 =====
+        // 深度资源归上下文持有（调用方零 new/delete）；此处只做透传，
+        // 供 example 少写 dynamic_cast。
+
+        /// 确保回缓冲深度附件就绪（幂等；返回 false 表示不可用 ⇒ 按无深度降级）
+        bool enable_backbuffer_depth() const {
+            return m_context ? m_context->ensure_backbuffer_depth() : false;
+        }
+
+        /// 深度视图描述符（未建好返回空句柄）
+        D3D12_CPU_DESCRIPTOR_HANDLE get_back_buffer_dsv() const {
+            return m_context ? m_context->get_backbuffer_depth_dsv() : D3D12_CPU_DESCRIPTOR_HANDLE{};
+        }
+
+        /// 深度附件是否已就绪
+        bool has_back_buffer_depth() const {
+            return m_context ? m_context->has_backbuffer_depth() : false;
+        }
+
     private:
         // 独立有界暂存池（上传/读回），惰性初始化一次：计算 buffer 只持 DEFAULT 显存，
         // 上传/读回暂存不内建于 buffer，由这两个池按尺寸复接管。

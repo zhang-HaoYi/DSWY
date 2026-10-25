@@ -149,6 +149,11 @@ public:
     /// 格式特有内容：解析产物文档（只读；实例构造后不变，可并发读）
     const pmxDocument& document() const noexcept;
 
+    /// 【T9】纹理基目录 = 本 PMX 文件所在目录（纯路径运算，无 IO；不含尾分隔符）
+    /// 用于把 document().textures[i] 的相对路径解析为可打开的实际路径。
+    /// 目录路径为空（模型路径无父目录）时返回空串。
+    std::string texture_base_dir() const noexcept;
+
 private:
     pmxDocument document_;
 };
@@ -192,5 +197,48 @@ mylib::result<pmxDocument> parse_pmx(const std::string& path);
 /// 成功返回就地构造的组（model 禁移动 ⇒ 经 unique_ptr 传递）。
 /// 公开接口不抛异常；禁止回调 modelDispatcher 公开接口（锁内重入死锁）。
 mylib::result<std::unique_ptr<pmxGroupModel>> parse_pmx_group(const std::string& dir_path);
+
+// ============================================================================
+// T9：PMX 贴图（路径解析 + 图像解码）——归 engine 的 pmx 加载器
+// ============================================================================
+
+/// PMX 主贴图像素（RGBA8 紧密打包，**top-first / 不翻转**）
+///
+/// 方向口径（D10）：首行 = 图像**顶**行。PMX 的 v 向下（v=0 = 图像顶），
+/// 而 DX12 `Texture2D(0,0)` 与 GL `glTexImage2D` 的首个 texel 都对应图像左上
+/// ⇒ 两后端上传 top-first 即**天然同向，零翻转**（与 `rhi_ui_texture_impl.cpp`
+/// 的 `flip=false` 一致）。若实测发现某一侧上下颠倒，修法为单侧着色器
+/// `1.0 - v`（不改 CPU 数据、不改 engine 契约）。
+struct pmxImage {
+    uint32_t width = 0;   ///< 宽（像素）
+    uint32_t height = 0;  ///< 高（像素）
+    std::vector<uint8_t> rgba8;  ///< RGBA8 紧密打包，大小 = width*height*4
+};
+
+/// 解析 PMX 主贴图路径（**不读文件、不解码**）
+///
+/// 口径（D11）：`doc.textures[index]` 原样存储、可能带 `\` 分隔符、可能相对
+/// PMX 所在目录 ⇒ 本函数做 `\`→`/` 归一 + 与 `model_path` 父目录拼接 +
+/// UTF-8 合法性校验，产出可交给 `file::read_bytes` 的 UTF-8 路径。
+/// 存在性**不校验**（读取失败归 `load_pmx_texture` 报 io_error）。
+///
+/// 失败错误码：`invalid_argument`（index 越界 / 路径为空 / 非 UTF-8）。
+/// 不抛异常。
+mylib::result<std::string> resolve_pmx_texture_path(const pmxDocument& doc,
+                                                     const std::string& model_path,
+                                                     int32_t index);
+
+/// 读取并解码 PMX 主贴图（路径解析 + 字节读取 + 图像解码，三合一）
+///
+/// 口径（D7）：**禁止** `stbi_load(filename)`（内部 fopen，MSVC 下 UTF-8 窄串
+/// 对中文/日文路径必然失败）⇒ 必须 `file::read_bytes`（宽路径）+
+/// `stbi_load_from_memory`。解码恒定 4 通道 RGBA8、**不翻转**。
+///
+/// 失败错误码：`invalid_argument`（index 越界）；`io_error`（读取失败/不存在）；
+/// `parse_error`（解码失败 / 非图像数据）。不抛异常。
+/// 不驻留 `pmxDocument`（D9）：按需加载，缓存责任在调用方。
+mylib::result<pmxImage> load_pmx_texture(const pmxDocument& doc,
+                                          const std::string& model_path,
+                                          int32_t index);
 
 } // namespace engine::asset

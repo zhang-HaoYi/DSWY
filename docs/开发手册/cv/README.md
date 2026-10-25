@@ -1,471 +1,330 @@
-# CV 模块开发手册
+# cv 分支开发手册
 
-## 模块概述
+> 适用范围：`My_lib/include/CV/` 与 `My_lib/src/CV/`
+> 职责分工：CV 分支提供图像处理（缩放/锐化）、光流帧插值、图像哈希检索、特征检测与匹配、图像分割、图表绘制、图像 IO、相机采集、屏幕捕获与 GPU 加速计算后端，共 9 个子模块群 43 个源模块。
+> 手册拆分方案：每个 `.h` 模块对应一本手册，目录与源码树同构。根级入口见 [cv.md](./cv.md) 与 [error.md](./error.md)；`concepts/` 类型约束、`scaling/` 缩放、`interpolation/` 插帧、`hash/` 哈希、`algo/` 算法、`io/` 读写、`plot/` 绘图、`camera/` 相机、`capture/` 捕获、`gpu/`（含 `gpu/shaders/`）GPU 后端各成子目录。
 
-CV（计算机视觉）模块提供图像处理、特征检测、帧插值、图像哈希、屏幕捕获等功能。模块从 `CV_frame` 重构而来，统一命名规范、错误处理和头源分离。
+## 1. 这个分支是什么
 
-## 架构
+CV 分支解决以下几件事：
 
+1. **图像尺寸变换**：Lanczos 上采样、CAS 自适应锐化、INTER_AREA 下采样，全程带亮度保持（`scaling/`）。
+2. **帧率提升**：Farneback 光流（CPU）与块匹配光流（GPU）驱动的中间帧插值，含场景切换检测与快速运动回退（`interpolation/`、`gpu/`）。
+3. **以图搜图**：aHash/dHash/pHash/颜色直方图四种感知哈希 + 汉明距离检索 + 二进制持久化数据库与 JSON 素材库（`hash/`）。
+4. **特征与分割**：ORB 特征检测/描述/匹配（BF、Good、FLANN-LSH）与 Felzenszwalb 图像分割（`algo/`）。
+5. **图像采集**：单目 / 双目 USB 相机（后端候选 + 实测帧率验收 + 兜底回退）、Windows 屏幕捕获（DXGI Desktop Duplication）、窗口枚举（`camera/`、`capture/`）。
+6. **辅助能力**：不依赖 highgui 的 stb_image 读写、基于 OpenCV 绘图原语的轻量图表（`io/`、`plot/`）、图像容器 concept 与 RHI 零拷贝桥接（`concepts/`）。
+
+各模块共同遵守的硬约定：
+
+| 约定 | 说明 |
+|---|---|
+| 命名空间 | 全部包在 `namespace CV` 下，子模块逐级嵌套（`CV::scaling`、`CV::gpu::shaders` 等） |
+| 返回值 | 除 GPU 后端与相机采集类外，处理函数一律返回 `mylib::result<T, cv_error>`（见 [error.md](./error.md)），不抛异常 |
+| 错误枚举 | 统一使用 `CV::cv_error`，描述文本由 `cv_error_message()` 提供 |
+| 图像容器 | 8 位 `cv::Mat` 是默认载体；泛型接口经 `ReadableImage`/`ContiguousImage` concept 约束（见 [concepts/image_concepts.md](./concepts/image_concepts.md)） |
+| 颜色约定 | `cv::Mat` 按 OpenCV BGR/BGRA 语义；仅 `io/stb_image` 边界做 RGB↔BGR 转换（stb 内部是 RGB） |
+| 线程池 | 相机采集（`CameraBase::start`）、哈希并行计算/检索依赖 `thread::get_pool()`，使用前必须已初始化 |
+| GPU 回退 | GPU 路径失败一律可回退 CPU（`cas_sharpen` 例外：无 CPU 回退，失败返回空 Mat） |
+| 路径写法 | 本手册路径一律自仓库根，如 `include/CV/scaling/lanczos.h` |
+
+## 2. 文件清单与归属
+
+### 对外头文件（include/CV/）
+
+| 相对路径 | 归属模块 | 作用 |
+|---|---|---|
+| `include/CV/cv.h` | 聚合入口 | 引入全部常用子模块；提供 `set_num_threads`、`cuda_device_count` |
+| `include/CV/error.h` | 公共错误 | `cv_error` 枚举与 `cv_error_message()` |
+| `include/CV/README.md` | —（历史遗留） | 源码内模块级 README，内容较新但与实现细节存在出入，**以本手册为准**，不单独成册 |
+| `include/CV/concepts/image_concepts.h` | concepts | `ReadableImage`/`ContiguousImage` concept 定义 |
+| `include/CV/concepts/gpu_image.h` | concepts | `GpuImage<Pixel>`：持有 `rhi::buffer` 的图像容器 |
+| `include/CV/concepts/cv_mat_adapter.h` | concepts | `CvMatAdapter` 适配器 + cv::Mat 的 static_assert 验证 |
+| `include/CV/concepts/rhi_allocator.h` | concepts | `RHIBufferAllocator`（cv::MatAllocator 派生）与 `gpu_image_to_mat` |
+| `include/CV/scaling/scaling_config.h` | scaling | 缩放配置 `CV::scaling::config` |
+| `include/CV/scaling/lanczos.h` | scaling | Lanczos 核函数 / 上采样 / 亮度保持 |
+| `include/CV/scaling/cas_sharpen.h` | scaling | CAS 锐化（CPU） |
+| `include/CV/scaling/image_scaling.h` | scaling | `scale`/`scale_by_ratio`/`downscale` 的 Mat 层与模板层 |
+| `include/CV/interpolation/interpolation_config.h` | interpolation | 插帧配置 `CV::interpolation::config`（10 字段） |
+| `include/CV/interpolation/scene_change_detect.h` | interpolation | 场景切换检测（直方图/像素差分，header-only） |
+| `include/CV/interpolation/frame_interpolation.h` | interpolation | 光流/补偿/混合/生成中间帧/插帧的 Mat 层 + 模板层 |
+| `include/CV/hash/hash_types.h` | hash | `hash_value`、`hash_type`、`HashEntry`、`CombinedHash` 等 |
+| `include/CV/hash/hash_algorithms.h` | hash | 四种哈希算法与 `compute_all` |
+| `include/CV/hash/hash_utils.h` | hash | 汉明距离/相似度（header-only） |
+| `include/CV/hash/image_hash.h` | hash | 门面头（仅聚合 include，header-only） |
+| `include/CV/hash/hash_database.h` | hash | `HashDatabase`：内存索引 + 二进制持久化 |
+| `include/CV/hash/hash_library.h` | hash | `HashLibrary`：素材库（JSON 元数据 + 图片归档） |
+| `include/CV/algo/orb.h` | algo | `OrbDetector`、ORB 便捷函数与三种匹配 |
+| `include/CV/algo/felzenszwalb.h` | algo | Felzenszwalb 图像分割与区域裁剪 |
+| `include/CV/io/stb_image.h` | io | `load_image` / `save_image`（stb，不依赖 highgui） |
+| `include/CV/plot/plot.h` | plot | 折线图/混淆矩阵/分布图/多图拼版数据结构与接口 |
+| `include/CV/camera/camera_base.h` | camera | `CameraBase` 采集框架 + `enumerate_cameras` 设备枚举 |
+| `include/CV/camera/camera_backend_utils.h` | camera | `CV::camera_backend` 打开提速/帧率验收/兜底（header-only inline） |
+| `include/CV/camera/rgb_camera.h` | camera | `RgbCamera`（`Camera` 为其别名） |
+| `include/CV/camera/stereo_camera.h` | camera | `StereoCamera`：拼接帧拆分 + GPU/CPU 深度 |
+| `include/CV/capture/com_ptr.h` | capture | RAII COM 指针（仅 `_WIN32`） |
+| `include/CV/capture/screen_capture.h` | capture | `ScreenCapture`：DXGI Desktop Duplication（仅 `_WIN32`） |
+| `include/CV/capture/window_manager.h` | capture | `WindowManager` 静态窗口枚举/查找（Win32） |
+| `include/CV/gpu/compute_shaders.h` | gpu | 着色器门面：`gpu_backend_type` 枚举 + 11 个后端选择器 |
+| `include/CV/gpu/gpu_backend_decl.h` | gpu | `GpuBackend`/`ComputeManager` 声明（库模式） |
+| `include/CV/gpu/gpu_backend.h` | gpu | 双模式头：定义 `CV_FRAME_GPU_COMPILATION` 走 decl，否则 header-only |
+| `include/CV/gpu/gpu.h` | gpu | 便捷入口（header-only inline 转发 + CPU 回退） |
+| `include/CV/gpu/shaders/lanczos_upscale_shader.h` | gpu/shaders | Lanczos 放大着色器（GLSL+HLSL） |
+| `include/CV/gpu/shaders/cas_sharpen_shader.h` | gpu/shaders | CAS 锐化着色器（GLSL+HLSL） |
+| `include/CV/gpu/shaders/optical_flow_shader.h` | gpu/shaders | 块匹配光流：full-search + refine 两对着色器 |
+| `include/CV/gpu/shaders/flow_upsample_shader.h` | gpu/shaders | 光流初值上采样：2× 版 + 倍率自适应版 |
+| `include/CV/gpu/shaders/flow_median_shader.h` | gpu/shaders | rg16f 向量场 3×3 中值滤波 |
+| `include/CV/gpu/shaders/flow_consistency_shader.h` | gpu/shaders | 前后向流一致性可见性图 |
+| `include/CV/gpu/shaders/motion_compensate_shader.h` | gpu/shaders | 光流扭曲（含软有效性 alpha 标记） |
+| `include/CV/gpu/shaders/frame_blend_shader.h` | gpu/shaders | 固定权重帧混合（含空洞填充分支） |
+| `include/CV/gpu/shaders/frame_blend_occlusion_shader.h` | gpu/shaders | 遮挡感知帧混合 |
+| `include/CV/gpu/shaders/stereo_depth_shader.h` | gpu/shaders | 双目 SAD 视差 + combine（仅 GLSL） |
+
+### 实现与构建（src/CV/）
+
+| 相对路径 | 归属模块 | 说明 |
+|---|---|---|
+| `src/CV/CMakeLists.txt` | 构建 | 库目标 `mylib_CV`（STATIC），列出全部参与编译的 .cpp |
+| `src/CV/cv.cpp` | cv.md | `set_num_threads` 实现（转调 `cv::setNumThreads`） |
+| `src/CV/scaling/lanczos.cpp` | scaling/lanczos.md | `lanczos`、`preserve_luminance` |
+| `src/CV/scaling/cas_sharpen.cpp` | scaling/cas_sharpen.md | CPU CAS 实现 |
+| `src/CV/scaling/image_scaling.cpp` | scaling/image_scaling.md | Mat 层 `scale`/`scale_by_ratio`/`downscale` |
+| `src/CV/interpolation/frame_interpolation.cpp` | interpolation/frame_interpolation.md | Mat 层六个函数 |
+| `src/CV/hash/hash_algorithms.cpp` | hash/hash_algorithms.md | 四哈希与 `compute_all` |
+| `src/CV/hash/hash_database.cpp` | hash/hash_database.md | CRUD、并行检索、二进制存取 |
+| `src/CV/hash/hash_library.cpp` | hash/hash_library.md | 素材库、JSON 序列化 |
+| `src/CV/algo/orb.cpp` | algo/orb.md | 检测、网格筛选、三种匹配 |
+| `src/CV/algo/felzenszwalb.cpp` | algo/felzenszwalb.md | 分割与区域裁剪 |
+| `src/CV/io/stb_image.cpp` | io/stb_image.md | stb 实现展开单元（唯一一份 IMPLEMENTATION 宏） |
+| `src/CV/plot/plot.cpp` | plot/plot.md | 渲染核心与公开接口 |
+| `src/CV/camera/stereo_camera.cpp` | camera/stereo_camera.md | 双目初始化、深度线程、GPU/CPU 深度管线 |
+| `src/CV/capture/screen_capture.cpp` | capture/screen_capture.md | DXGI 捕获实现（整文件包在 `#ifdef _WIN32`） |
+| `src/CV/gpu/gpu_backend.cpp` | gpu/gpu_backend.md | GL/DX12 两后端全部 impl、缓存、tile、push constants |
+
+以下模块**无配套 .cpp**（header-only，手册内注明）：`error.h`、`concepts/*` 全部、`scaling/scaling_config.h`、`scaling/image_scaling.h` 模板层（Mat 层在 cpp）、`interpolation/interpolation_config.h`、`interpolation/scene_change_detect.h`、`hash/hash_types.h`、`hash/hash_utils.h`、`hash/image_hash.h`、`camera/camera_base.h`、`camera/camera_backend_utils.h`、`camera/rgb_camera.h`、`capture/com_ptr.h`、`capture/window_manager.h`、`gpu/compute_shaders.h`、`gpu/gpu.h`、`gpu/gpu_backend_decl.h`、`gpu/shaders/*` 全部 10 本。其中 `gpu/gpu_backend.h` 的 header-only 分支内联了 `ComputeManager`，声明的库实现由 `gpu_backend_decl.h` + `gpu_backend.cpp` 承担。
+
+### 本手册文件
+
+| 相对链接 | 内容 |
+|---|---|
+| [cv.md](./cv.md) | 聚合入口与全局函数 |
+| [error.md](./error.md) | `cv_error` 全枚举 + `cv_error_message` |
+| [concepts/image_concepts.md](./concepts/image_concepts.md) | 两层 concept 定义与用法 |
+| [concepts/gpu_image.md](./concepts/gpu_image.md) | `GpuImage` 容器 |
+| [concepts/cv_mat_adapter.md](./concepts/cv_mat_adapter.md) | `CvMatAdapter` 与 static_assert |
+| [concepts/rhi_allocator.md](./concepts/rhi_allocator.md) | `RHIBufferAllocator`、`gpu_image_to_mat` |
+| [scaling/scaling_config.md](./scaling/scaling_config.md) | 缩放配置字段 |
+| [scaling/lanczos.md](./scaling/lanczos.md) | Lanczos 核/上采样/亮度保持 |
+| [scaling/cas_sharpen.md](./scaling/cas_sharpen.md) | CPU CAS 锐化 |
+| [scaling/image_scaling.md](./scaling/image_scaling.md) | scale/scale_by_ratio/downscale 双层 API |
+| [interpolation/interpolation_config.md](./interpolation/interpolation_config.md) | 插帧配置 10 字段 |
+| [interpolation/scene_change_detect.md](./interpolation/scene_change_detect.md) | 两个场景切换检测 |
+| [interpolation/frame_interpolation.md](./interpolation/frame_interpolation.md) | 光流插帧 Mat 层 + 模板层 |
+| [hash/hash_types.md](./hash/hash_types.md) | 哈希类型与读写辅助 |
+| [hash/hash_algorithms.md](./hash/hash_algorithms.md) | 四种哈希算法 |
+| [hash/hash_utils.md](./hash/hash_utils.md) | 距离与相似度 |
+| [hash/image_hash.md](./hash/image_hash.md) | 门面头 |
+| [hash/hash_database.md](./hash/hash_database.md) | `HashDatabase` |
+| [hash/hash_library.md](./hash/hash_library.md) | `HashLibrary` |
+| [algo/orb.md](./algo/orb.md) | `OrbDetector` 与匹配 |
+| [algo/felzenszwalb.md](./algo/felzenszwalb.md) | 图像分割 |
+| [io/stb_image.md](./io/stb_image.md) | 图像读写 |
+| [plot/plot.md](./plot/plot.md) | 图表绘制 |
+| [camera/camera_base.md](./camera/camera_base.md) | `CameraBase` + `enumerate_cameras` |
+| [camera/camera_backend_utils.md](./camera/camera_backend_utils.md) | 后端打开工具 |
+| [camera/rgb_camera.md](./camera/rgb_camera.md) | `RgbCamera` |
+| [camera/stereo_camera.md](./camera/stereo_camera.md) | `StereoCamera` |
+| [capture/com_ptr.md](./capture/com_ptr.md) | `ComPtr` |
+| [capture/screen_capture.md](./capture/screen_capture.md) | `ScreenCapture` |
+| [capture/window_manager.md](./capture/window_manager.md) | `WindowManager` |
+| [gpu/compute_shaders.md](./gpu/compute_shaders.md) | 后端枚举与着色器选择器 |
+| [gpu/gpu_backend_decl.md](./gpu/gpu_backend_decl.md) | 两各类声明（库模式） |
+| [gpu/gpu_backend.md](./gpu/gpu_backend.md) | 编译模式双身份头 + 后端实现要点 |
+| [gpu/gpu.md](./gpu/gpu.md) | 便捷入口 |
+| [gpu/shaders/lanczos_upscale_shader.md](./gpu/shaders/lanczos_upscale_shader.md) | 放大着色器 |
+| [gpu/shaders/cas_sharpen_shader.md](./gpu/shaders/cas_sharpen_shader.md) | 锐化着色器 |
+| [gpu/shaders/optical_flow_shader.md](./gpu/shaders/optical_flow_shader.md) | 光流着色器对 |
+| [gpu/shaders/flow_upsample_shader.md](./gpu/shaders/flow_upsample_shader.md) | 光流上采样着色器对 |
+| [gpu/shaders/flow_median_shader.md](./gpu/shaders/flow_median_shader.md) | 中值滤波着色器 |
+| [gpu/shaders/flow_consistency_shader.md](./gpu/shaders/flow_consistency_shader.md) | 一致性可见性着色器 |
+| [gpu/shaders/motion_compensate_shader.md](./gpu/shaders/motion_compensate_shader.md) | 扭曲着色器 |
+| [gpu/shaders/frame_blend_shader.md](./gpu/shaders/frame_blend_shader.md) | 混合着色器 |
+| [gpu/shaders/frame_blend_occlusion_shader.md](./gpu/shaders/frame_blend_occlusion_shader.md) | 遮挡混合着色器 |
+| [gpu/shaders/stereo_depth_shader.md](./gpu/shaders/stereo_depth_shader.md) | 双目深度着色器 |
+
+## 3. 文件引入方式
+
+聚合入口 `cv.h` 的内部引入树（只列一级）：
+
+```text
+include/CV/cv.h
+├── #include "concepts/image_concepts.h"    → include/CV/concepts/image_concepts.h（concept 定义）
+├── #include "scaling/image_scaling.h"      → include/CV/scaling/image_scaling.h
+│   ├── #include "CV/scaling/scaling_config.h"
+│   ├── #include "CV/scaling/lanczos.h"
+│   ├── #include "CV/scaling/cas_sharpen.h"
+│   └── #include "CV/concepts/image_concepts.h"
+├── #include "interpolation/frame_interpolation.h" → include/CV/interpolation/frame_interpolation.h
+│   ├── #include "../../mylib/result.hpp"   → include/mylib/result.hpp（返回值包装）
+│   ├── #include "../error.h"               → include/CV/error.h
+│   ├── #include "../concepts/image_concepts.h"
+│   ├── #include "interpolation_config.h"
+│   └── #include "scene_change_detect.h"
+├── #include "interpolation/scene_change_detect.h"
+├── #include "hash/hash_types.h"            → include/CV/hash/hash_types.h（依赖 ../../id/uid.hpp）
+├── #include "hash/hash_database.h"
+├── #include "hash/hash_library.h"          → 依赖 <nlohmann/json.hpp>
+├── #include "algo/felzenszwalb.h"
+├── #include "io/stb_image.h"
+├── #include "plot/plot.h"
+├── #include "camera/rgb_camera.h"          → 经 camera_base.h 传递 camera_backend_utils.h
+└── #include "error.h"
 ```
-include/CV/
-├── cv.h                     # 模块入口（聚合所有子模块）
-├── error.h                  # cv_error 错误码枚举
-├── concepts/                # 图像 Concept 定义
-│   ├── image_concepts.h     # ReadableImage / ContiguousImage
-│   ├── gpu_image.h          # GpuImage<T> 容器
-│   ├── cv_mat_adapter.h     # cv::Mat 适配器
-│   └── rhi_allocator.h      # RHI Buffer 零拷贝绑定
-├── scaling/                 # 图像缩放
-│   ├── scaling_config.h     # 缩放配置
-│   ├── lanczos.h/.cpp       # Lanczos 插值
-│   ├── cas_sharpen.h/.cpp   # CAS 锐化
-│   └── image_scaling.h/.cpp # 缩放 API（Mat层+Concept泛型层）
-├── interpolation/           # 帧插值
-│   ├── interpolation_config.h
-│   ├── scene_change_detect.h # 场景切换检测（inline）
-│   └── frame_interpolation.h/.cpp
-├── hash/                    # 图像哈希
-│   ├── hash_types.h         # 类型定义
-│   ├── hash_utils.h         # 汉明距离等工具
-│   ├── hash_algorithms.h/.cpp # aHash/dHash/pHash/颜色直方图
-│   ├── hash_database.h/.cpp # 哈希数据库 CRUD
-│   └── hash_library.h/.cpp  # 素材库管理
-├── algo/                    # 算法
-│   ├── felzenszwalb.h/.cpp  # Felzenszwalb 图像分割
-│   └── orb.h/.cpp           # ORB 特征检测（OrbDetector）与匹配（BF/Good/FLANN）
-├── gpu/                     # GPU 加速后端（GL/DX12 双后端 5 算子全支持）
-│   ├── shaders/             # 着色器按文件拆分（namespace CV::gpu::shaders，k_ 前缀常量，AI 神经网络风格文档头）
-│   │   ├── lanczos_upscale_shader.h   # Lanczos 放大（GLSL+HLSL，tile_offset/tile_end 切分）
-│   │   ├── cas_sharpen_shader.h       # CAS 锐化（GLSL+HLSL，tile_offset/tile_end 切分）
-│   │   ├── optical_flow_shader.h      # 光流法（GLSL+HLSL；含 k_optical_flow_refine_* 金字塔细化变体）
-│   │   ├── flow_upsample_shader.h     # 光流初值上采样（GLSL+HLSL，双线性×2 + 倍率自适应变体 k_flow_upsample_scale_*，R5 新增 / R14 扩展）
-│   │   ├── flow_consistency_shader.h  # 前后向流一致性检测（GLSL+HLSL，软坡度可靠度，单 dispatch 产出正反两张 r32_float 可见性图，遮挡感知混合 R10 新增）
-│   │   ├── frame_blend_occlusion_shader.h # 遮挡感知帧混合（GLSL+HLSL，5 绑定，按可见性自适应 blend 权重，R10 新增）
-│   │   ├── motion_compensate_shader.h # 运动补偿（GLSL+HLSL，tile_offset/tile_end 切分）
-│   │   ├── frame_blend_shader.h       # 帧混合（GLSL+HLSL，tile_offset/tile_end 切分）
-│   │   └── stereo_depth_shader.h      # 双目深度四段管线（GLSL）：主匹配 SAD 块匹配（tile 16×16 + 共享内存，Pass A/B 滚动 1-2-1 视差轴平滑 + 亚像素）+ k_stereo_combine_glsl 左右一致性合成 + k_stereo_ema_glsl 时域 EMA 平滑（α=0.6/跳变 4.0 固化着色器内）
-│   ├── compute_shaders.h    # 门面：gpu_backend_type 枚举 + get_xxx_shader 选择器转发（对外路径不变）
-│   ├── gpu_backend.h/.cpp   # GpuBackend 类（实现 src/CV/gpu/gpu_backend.cpp：Dx12ComputeFramework 三段式提交 / tile 切分 / gpu_texture_cache 双 LRU / 金字塔光流 / 插帧合并提交——RHI 批模式分组合并 + view_keepalive 保活 / 遮挡感知混合——流一致性批 + blend 分支）
-│   ├── gpu_backend_decl.h   # 编译库模式声明（API 面：GpuBackend / ComputeManager）
-│   └── gpu.h                # 便捷入口（initialize / upscale / upscale_by_ratio / cas_sharpen / interpolate_frame(s)），2026-10-02 修复陈旧引用并经 demo 目标验证可编译
-├── camera/                  # 相机采集
-│   ├── camera_base.h        # CameraBase 基类 + enumerate_cameras 相机探测提速实现（2026-10-14：MSMF 提速补调 + MF 预筛 + DSHOW 优先候选 + detach 线程 3s 超时保险 + 全程 cv::Exception 捕获 + 回滚开关 k_use_fast_probe，详见下方「Camera — enumerate_cameras 探测提速」节）
-│   ├── camera_backend_utils.h # 打开提速/验收/兜底权威实现（CV::camera_backend，header-only inline：MSMF 提速 env（须含 HW_ 且在任何 VideoCapture 前）/ 候选序列 DSHOW→CAP_ANY / DSHOW MJPG 唯一 set / 探测+验收帧 cv::Exception 捕获 / 6帧丢2实测 fps / 0.8×验收门 / 兜底重开 / 全败 reset+false；RgbCamera 消费，stereo_camera.cpp 保留本地同源实现——两处语义须保持一致）
-│   ├── rgb_camera.h         # RgbCamera（OpenCV VideoCapture；init 走 camera_backend 候选+验收+兜底，仍不 set 分辨率/帧率，成功日志含后端名+实测 fps）
-│   └── stereo_camera.h      # StereoCamera（双目拼接布局自动判定 + 深度图，实现 src/CV/camera/stereo_camera.cpp）
-├── capture/                 # 屏幕捕获
-│   ├── com_ptr.h            # RAII COM 智能指针
-│   ├── screen_capture.h/.cpp # ScreenCapture（DXGI Desktop Duplication）
-│   └── window_manager.h     # WindowManager（窗口枚举）
-├── io/                      # 图像 IO
-│   └── stb_image.h/.cpp     # load_image / save_image（png/jpg/bmp 落盘）
-└── plot/                    # 绘图
-    └── plot.h/.cpp          # 折线图/混淆矩阵/分布图/多图拼版（纯函数）
-```
 
-## 设计原则
+`cv.h` **不引入** `gpu/*` 与 `capture/*`：GPU 便捷入口与屏幕捕获需显式包含。
 
-### 双层 API
-
-每个子模块提供两层 API：
-
-| 层级 | 入参 | 返回值 | 说明 |
-|------|------|--------|------|
-| Mat 层 | `cv::Mat` | `mylib::result<T, cv_error>` | 声明在 .h，实现在 .cpp |
-| Concept 泛型层 | `ReadableImage` | `mylib::result<Dst, cv_error>` | template inline 在 .h |
+用户侧引入：
 
 ```cpp
-// Mat 层
-auto r = CV::scaling::scale(mat, 1920, 1080);
+#include "CV/cv.h"                       // 缩放 / 插帧 / 哈希 / Felzenszwalb / IO / plot / RgbCamera
 
-// Concept 泛型层
-auto r = CV::scaling::scale(my_custom_image, 1920, 1080);
+#include "CV/gpu/gpu.h"                  // GPU 便捷入口（upscale / cas_sharpen / interpolate_frame(s)）
+#include "CV/algo/orb.h"                 // cv.h 未含 orb.h，用 ORB 需单独引入
+#include "CV/capture/screen_capture.h"   // 屏幕捕获（Windows）
+#include "CV/capture/window_manager.h"   // 窗口枚举（Windows）
 ```
 
-### 错误处理
+## 4. 公共约定
 
-公共 API 统一返回 `mylib::result<T, cv_error>`，不抛异常：
+| 项 | 定义位置 | 说明 |
+|---|---|---|
+| 返回值包装 | `include/mylib/result.hpp` | `mylib::result<T, E>`：`result::success(v)` / `result::failure(e, msg)`；查询 `ok()`、`explicit operator bool`、`value()`、`value_or(d)`、`error()`、`message()`。`result<void, E>` 无 value 侧 |
+| 错误枚举 | `include/CV/error.h` | `CV::cv_error`：`success=0`、`empty_input`、`invalid_param`、`gpu_failure`、`device_not_found`、`io_failure`、`not_initialized`、`already_initialized`、`platform_unsupported`；描述函数 `CV::cv_error_message(cv_error)` 返回中文 `const char*`。全表见 [error.md](./error.md) |
+| 未使用的枚举值 | `include/CV/error.h` | `device_not_found`、`not_initialized`、`already_initialized` 在当前 CV 源码中由 API 声明但不作为返回值出现（相机类失败返回 `bool`），检索到时应按"平台/状态类错误"理解 |
+| 日志 | `include/message/print.hpp` | 各模块经 `print(MES::_err/_war/_log/_inf, ...)` 输出；失败路径普遍带日志，返回值不重复承载文本（`result::message()` 为准） |
+| 线程池 | `include/thread/pool.hpp` | `thread::get_pool()`；`hash` 的 `compute_all`/相似检索、`CameraBase::start` 依赖。使用前必须已初始化 |
+| 线程数 | `include/CV/cv.h` + `src/CV/cv.cpp` | `CV::set_num_threads(n)` 转调 OpenCV；`n<=0` 或 `n>=CPU 数` 时取满 CPU 数 |
+| CUDA 设备数 | `include/CV/cv.h` | `CV::cuda_device_count()` 当前恒返回 `0`（未接入 CUDA） |
+| UID | `include/id/uid.hpp` | `uid::UID`，`hash` 模块的条目主键；持久化时按 `long long` 落盘 |
+| RHI | `include/rhi/*` | GPU 后端与零拷贝桥接的底座；`rhi::buffer`、`rhi::texture`、`rhi::compute_shader_dispatcher`、`rhi::backend_registry` |
+| 平台隔离 | 各头文件 | `capture/com_ptr.h`、`capture/screen_capture.*`、`camera` 的 MF 预筛、`gpu` 的 DX12 路径全部包在 `#ifdef _WIN32`；非 Windows 下这些接口不存在或空实现 |
+| GPU 着色器常量约定 | `include/CV/gpu/shaders/*` | GLSL uniform 命名 `push_constant_1_N`，全 int（float 以 uint32 位表示），N 与 HLSL cbuffer b0 字段顺序严格一致，GL/DX12 共用同一套 `make_xxx_push_constants` |
+
+## 5. 最小开始
+
+构建与链接（`src/CV/CMakeLists.txt`）：
+
+```cmake
+# 库目标：add_library(mylib_CV STATIC ...)，源码级 PUBLIC 依赖
+target_link_libraries(mylib_CV PUBLIC mylib_message mylib_rhi)
+# OpenCV 与 nlohmann_json 均 QUIET 探测：未找到时目标仍可配置，
+# 但依赖 OpenCV 的模块无法编译（本手册所有 API 都以 OpenCV 存在为前提）
+if(OpenCV_FOUND)
+    target_link_libraries(mylib_CV PUBLIC ${OpenCV_LIBS})
+endif()
+# Windows 额外链接：d3d11 dxgi mfplat mfuuid mf（相机枚举与屏幕捕获）
+```
+
+最小可运行示例（缩放 + 哈希检索）：
 
 ```cpp
-auto r = CV::scaling::scale(empty_mat, 100, 100);
-if (!r.ok()) {
-    // r.error() == cv_error::empty_input
-    // r.message() == "输入图像为空"
+#include "CV/cv.h"                 // ① 聚合入口
+#include <opencv2/imgproc.hpp>     // 仅测试用：造一张输入图
+#include <cstdio>
+
+int main() {
+    CV::set_num_threads(4);                                   // ② 可选：限制 OpenCV 线程数
+
+    cv::Mat img = cv::Mat::zeros(480, 640, CV_8UC3);          // ③ 构造输入（演示用）
+    cv::rectangle(img, {50, 50}, {300, 250}, {0, 255, 0}, -1);
+
+    auto scaled = CV::scaling::scale(img, 1280, 720);         // ④ Lanczos 放大 + 亮度保持
+    if (!scaled.ok()) {
+        std::printf("缩放失败: %s\n", CV::cv_error_message(scaled.error()));
+        return 1;
+    }
+    std::printf("放大后: %dx%d\n",                           // ⑤ 预期输出
+                scaled.value().cols, scaled.value().rows);    //    放大后: 1280x720
+
+    CV::hash::HashDatabase db("demo");                        // ⑥ 建库（落盘 res/hash_data/demo）
+    auto id = db.add(scaled.value());
+    auto hits = db.find_similar(img, 5, CV::hash::hash_type::perceptual);
+    std::printf("检索命中 %zu 条\n", hits.size());            // ⑦ 预期输出：检索命中 1 条
+
+    db.save();                                                 // ⑧ 持久化 entries.dat
+    return 0;
 }
 ```
 
-### 命名规范
+易错点：
 
-| 类型 | 规范 | 示例 |
-|------|------|------|
-| 类名 | CamelCase | `GpuBackend`, `RgbCamera`, `ScreenCapture` |
-| 函数名 | snake_case | `scale()`, `orb_detect()` |
-| 成员变量 | m_ 前缀 | `m_buffer`, `m_is_initialized` |
-| 命名空间 | CV::子模块 | `CV::scaling`, `CV::algo` |
+> ⚠️ `CV::scaling::scale` 有两个重载：`cv::Mat` 层（`src/CV/scaling/image_scaling.cpp`）和 concept 模板层（`image_scaling.h` 内联）。传 `cv::Mat` 时走 Mat 层，**空 Mat 返回 `empty_input`**；模板层不校验 `channels()`，非 3/4 通道元素类型会在 `image_to_mat` 处按 `cv::Vec3b` 分支强转。
 
-## 子模块 API 速查
+> ⚠️ GPU 便捷入口 `CV::gpu::cas_sharpen` **没有 CPU 回退**，失败返回空 `cv::Mat`；`upscale` / `upscale_by_ratio` / `interpolate_frames` 才有回退（见 [gpu/gpu.md](./gpu/gpu.md)）。
 
-### Scaling（图像缩放）
+> ⚠️ `HashDatabase` / `HashLibrary` 的构造会立即读盘并 `fs::create_directories`，落盘根目录取 `file::get_executable_path().parent_path()/res/hash_data/<name>`，不是当前工作目录。
 
-```cpp
-#include "CV/scaling/image_scaling.h"
+> ⚠️ `CameraBase::start()` 与 `compute_all` 依赖线程池已初始化；未初始化时 `start()` 返回 false 并打错误日志。
 
-auto r = CV::scaling::scale(src, 200, 200);           // 按目标尺寸
-auto r = CV::scaling::scale_by_ratio(src, 2.0f);      // 按比例
-auto r = CV::scaling::downscale(src, 0.5f);            // 下采样
-auto r = CV::scaling::lanczos(src, 200, 200);          // Lanczos
-auto r = CV::scaling::cas_sharpen(img, 0.5f, 0.3f);   // CAS 锐化
+> ⚠️ **highgui 窗口标题的中文显示（Windows）**：`cv::namedWindow` / `cv::imshow` / `cv::createTrackbar` 的标题字符串在 Win32 后端直接传给 `CreateWindowA`（OpenCV 4.12 `modules/highgui/src/window_w32.cpp` L1066，工程未定义 `UNICODE`），按**系统 ANSI 代码页**解释——简中 Windows 即 GBK/CP936。本仓库统一 `/utf-8` 编译（根 `CMakeLists.txt`），字面量字节是 UTF-8，直接传中文标题会**乱码**。正确做法：传入 HighGUI 前把 UTF-8 转成本地代码页（`MultiByteToWideChar(CP_UTF8,…) → WideCharToMultiByte(CP_ACP,…)`），且同一窗口的 `namedWindow`/`imshow`/`destroyWindow` 必须使用**同一个转换后字符串**（窗口身份键一致，否则窗口重复创建/销毁失败）；`createTrackbar` 标题同理。Linux GTK 后端原生 UTF-8，无需转换。参考实现：`examples/yolov8_demo/run_yolov8.cpp` 的 `win_title_to_ansi`。注意与 `cv::putText` 中文绘制（Hershey 不支持非 ASCII，见 §7 plot 行）区分——那是另一问题，需 FreeType/自绘。
+
+## 6. 模块分工速查
+
+| 能力 | 模块 | 入口 API | 详见 |
+|---|---|---|---|
+| 按尺寸/比例放大 + 锐化 | scaling | `CV::scaling::scale`、`scale_by_ratio` | [scaling/image_scaling.md](./scaling/image_scaling.md) |
+| 下采样（INTER_AREA） | scaling | `CV::scaling::downscale` | 同上 |
+| 纯锐化 | scaling | `CV::scaling::cas_sharpen` | [scaling/cas_sharpen.md](./scaling/cas_sharpen.md) |
+| 插帧（CPU） | interpolation | `CV::interpolation::interpolate`、`generate_intermediate` | [interpolation/frame_interpolation.md](./interpolation/frame_interpolation.md) |
+| 自适应倍率插帧 | interpolation | `CV::interpolation::interpolate_adaptive` | 同上 |
+| 场景切换判定 | interpolation | `detect_scene_change` / `detect_scene_change_fast` | [interpolation/scene_change_detect.md](./interpolation/scene_change_detect.md) |
+| 以图搜图 | hash | `HashDatabase::find_similar/find_combined`、`HashLibrary::search` | [hash/hash_database.md](./hash/hash_database.md)、[hash/hash_library.md](./hash/hash_library.md) |
+| 算一张图的所有哈希 | hash | `CV::hash::compute_all` | [hash/hash_algorithms.md](./hash/hash_algorithms.md) |
+| ORB 特征与匹配 | algo | `OrbDetector::detect_and_compute`、`orb_match_good` | [algo/orb.md](./algo/orb.md) |
+| 图像分割（超像素） | algo | `CV::algo::felzenszwalb` | [algo/felzenszwalb.md](./algo/felzenszwalb.md) |
+| 图像读写（免 highgui） | io | `CV::io::load_image` / `save_image` | [io/stb_image.md](./io/stb_image.md) |
+| 训练图表 | plot | `draw_line_chart` / `draw_confusion_matrix` / `draw_dataset_distribution` / `draw_charts` | [plot/plot.md](./plot/plot.md) |
+| 单目采集 | camera | `CV::RgbCamera`（别名 `CV::Camera`） | [camera/rgb_camera.md](./camera/rgb_camera.md) |
+| 双目 + 深度 | camera | `CV::StereoCamera` | [camera/stereo_camera.md](./camera/stereo_camera.md) |
+| 枚举相机 | camera | `CV::enumerate_cameras` | [camera/camera_base.md](./camera/camera_base.md) |
+| 屏幕捕获 | capture | `CV::capture::ScreenCapture` | [capture/screen_capture.md](./capture/screen_capture.md) |
+| 窗口查找 | capture | `CV::capture::WindowManager` | [capture/window_manager.md](./capture/window_manager.md) |
+| GPU 加速放大/锐化/插帧 | gpu | `CV::gpu::initialize` + `upscale`/`cas_sharpen`/`interpolate_frames` | [gpu/gpu.md](./gpu/gpu.md)、[gpu/gpu_backend.md](./gpu/gpu_backend.md) |
+| GPU 光流（中间表示，非公开入口） | gpu | `GpuBackend::compute_optical_flow` | [gpu/gpu_backend.md](./gpu/gpu_backend.md) §4.4 |
+| GPU 图像容器 | concepts | `CV::GpuImage<Pixel>` | [concepts/gpu_image.md](./concepts/gpu_image.md) |
+
+## 7. 依赖与平台
+
+```text
+mylib_CV (STATIC)
+├── mylib_message        （日志 print）
+├── mylib_rhi            （GPU 后端、纹理/缓冲、DX12 staging）
+├── OpenCV 4.x           （QUIET 探测；核心依赖：core/imgproc/features2d/videoio/highgui）
+├── nlohmann_json        （QUIET 探测；仅 hash/hash_library 需要）
+├── thread::pool         （include/thread/pool.hpp，来自 mylib 其他分支）
+├── file::path           （include/file/path.hpp，hash 落盘定位可执行目录）
+├── id::uid              （include/id/uid.hpp，hash 主键）
+├── runtime::memory      （buffer_pool.hpp，StereoCamera 中间缓冲池）
+├── stb_image / stb_image_write （include/stb_image.h，仅 io/stb_image.cpp 展开实现）
+└── Windows 系统库：d3d11、dxgi、mfplat、mfuuid、mf
 ```
 
-### ORB（特征检测）
-
-```cpp
-#include "CV/algo/orb.h"
-
-// ── 推荐：OrbDetector 复用实例（内部复用 cv::ORB 与灰度缓冲，逐帧调用零重复构建） ──
-CV::algo::OrbConfig cfg;
-cfg.n_features = 500;
-cfg.fast_threshold = 10;      // 低纹理场景降低 FAST 阈值（默认 10）
-cfg.score_type = cv::ORB::HARRIS_SCORE;
-cfg.uniform_grid = true;      // 网格分桶均匀筛选，特征点不扎堆（默认开）
-cfg.uniform_grid_cell = 32;   // 网格尺寸（像素）
-// cfg.clahe_clip = 2.0f;     // >0 启用 CLAHE 预处理（低纹理增益，默认关闭）
-// cfg.enable_lsd = true;     // 启用 LSD 线特征（OpenCV 4.5.4+，默认关闭）
-
-CV::algo::OrbDetector det(cfg);
-auto r = det.detect_and_compute(image);   // 第二参数 mask 默认空 = 全图有效
-// r.value().key_points / descriptors / detected_count
-// r.value().line_segments  // enable_lsd 时输出 (x1,y1,x2,y2)
-
-auto kps = det.detect(image);             // 仅关键点（不计算描述子）
-
-// ── 便捷自由函数（内部转发 OrbDetector，每次独立实例，原签名向后兼容） ──
-auto r2 = CV::algo::orb_detect_and_compute(image, cfg);
-auto r3 = CV::algo::orb_detect(image);
-
-// ── 匹配 ──
-auto m_bf    = CV::algo::orb_match(desc1, desc2);              // BFMatcher（Hamming + 交叉检查）
-auto m_good  = CV::algo::orb_match_good(desc1, desc2, 0.75f);  // KNN + Lowe ratio test
-auto m_flann = CV::algo::orb_match_flann(desc1, desc2);        // FLANN+LSH（要求 CV_8U，大规模特征更快）
-```
-
-**OrbConfig 关键配置**：
-
-| 配置项 | 默认值 | 说明 |
-|--------|--------|------|
-| `fast_threshold` | 10 | FAST 角点阈值（原 20，面向低纹理调优） |
-| `score_type` | HARRIS_SCORE | 打分方式（HARRIS / FAST） |
-| `uniform_grid` / `uniform_grid_cell` | true / 32 | 网格分桶均匀筛选（桶内 response 降序 + 贪心 NMS），避免特征扎堆 |
-| `clahe_clip` / `clahe_tile` | 0 / 8 | `clahe_clip > 0` 启用 CLAHE 预处理 |
-| `enable_lsd` | false | LSD 线特征，结果写入 `OrbResult.line_segments` |
-| `nms_threshold` | 4.0f | 网格内 NMS 距离阈值（像素），<=0 禁用 |
-
-- `OrbDetector` 复用 `cv::ORB` 实例与灰度 Mat 缓冲；检出数量变化时才打印日志（逐帧调用不刷屏）
-- 大规模特征匹配优先 `orb_match_flann`（LSH 索引近似最近邻，KNN k=2 + Lowe ratio test），小规模用 `orb_match` / `orb_match_good`
-
-### Interpolation（帧插值）
-
-```cpp
-#include "CV/interpolation/frame_interpolation.h"
-
-auto frames = CV::interpolation::interpolate(prev, curr, 2);  // 2x 插帧
-auto [frames, ratios] = CV::interpolation::interpolate_adaptive(prev, curr, 2, 4);
-```
-
-### Hash（图像哈希）
-
-```cpp
-#include "CV/hash/hash_database.h"
-
-CV::hash::HashDatabase db("my_lib");
-uid::UID id = db.add(image);
-auto results = db.find_similar(query_image, 5);
-```
-
-### Camera（相机）
-
-```cpp
-#include "CV/camera/rgb_camera.h"
-
-CV::RgbCamera cam;
-cam.init(0, 30, false);
-cam.start();
-cv::Mat frame;
-cam.get_color_image(frame);
-cam.stop();
-```
-
-### Camera — enumerate_cameras 探测提速（2026-10-14，真机验证「快多了」）
-
-`include/CV/camera/camera_base.h`（纯头 inline，无 .cpp）：`CV::enumerate_cameras(max_probe=10, refresh=false)` 返回可用相机索引列表（static 缓存，mutex 保护）。原实现三缺陷：
-
-| 缺陷 | 后果 |
-|------|------|
-| 逐索引 `VideoCapture(index, CAP_ANY)` 串行探测且**漏调 `ensure_msmf_fast_open()`** | 每个索引走 MSMF 21s/设备级慢路径（`camera_backend_utils.h` 早有权威提速方案，探测函数漏了） |
-| 读帧 `cap.read(frame)` 未接 `cv::Exception` | 流死掉时 OpenCV 抛断言异常，直接 `std::terminate` 崩进程 |
-| 无超时控制 | 单索引卡死（设备被占用/驱动挂起）无限阻塞整个枚举 |
-
-**四层提速（接口与语义完全不变）**：
-
-| 层 | 机制 | 说明 |
-|----|------|------|
-| ① MSMF 提速 | 探测循环前调用 `camera_backend::ensure_msmf_fast_open()` | 幂等，进程内首次 VideoCapture 创建前生效（真机教训：变量名必须含 `HW_`） |
-| ② MF 预筛 | `count_video_inputs_win_mf()`（`MFEnumDeviceSources`，毫秒级无句柄打开）数出系统视频输入设备数 n，探测上界收缩为 `min(max_probe, n+1)`（n>0 时才收缩，+1 余量防 MF/DSHOW 计数差异） | 不存在的索引不再逐个走 MSMF 秒级枚举路径；非 Windows/失败时返回 0，保守不收缩 |
-| ③ 后端候选 | 复用 `camera_backend::backend_candidates()`（Windows 下 `{CAP_DSHOW, CAP_ANY}`，DSHOW 打开数百 ms 优先）；探测**不再 set 分辨率**（stereo 真机教训：分辨率 set 触发流重协商，FOURCC 被重置回 YUY2 掉档甚至 initStream 失败） | 每索引探测限一次打开尝试链 |
-| ④ 超时保险 | 单索引探测包 detach 线程 + shared promise，`k_probe_timeout_ms=3000` 超时即 `_war` 告警并跳过该索引 | **禁用 `std::async`**——其 future 析构会阻塞等待任务完成，超时保护完全失效；detach 线程超时后自主完成并释放资源 |
-
-**异常安全**：`VideoCapture` 构造/打开与读帧全程接 `cv::Exception`（构造抛异常视同"该后端打开失败"继续下一候选）；`probe_index_with_timeout` 的 lambda 主体整体 `try{...}catch(...){}` 兜底，杜绝异常逃逸出线程入口触发 `std::terminate`（`std::thread` 入口函数未捕获异常直接 terminate，项目真机已证实 OpenCV 构造与读帧均可抛）。
-
-**回滚开关**：`inline bool k_use_fast_probe = true`（namespace CV 下，非 constexpr，可运行时/调试器翻转）——置 false 仅关闭 MF 预筛（探测上界回到 `max_probe`），MSMF 提速/异常接/超时保险仍生效（预筛误漏设备时的兜底手段）。
-
-**语义不变**：打开成功即记录索引、读不出帧仍记录并 `_war`、失败索引静默不刷屏、static 缓存 + mutex、`refresh=true` 强制重探、返回引用语义，全部保留。每索引 `_log` 探测结果+耗时、完成时 `_inf` 总耗时（`camera_backend::elapsed_ms` 打点）。
-
-**配套**：`src/CV/CMakeLists.txt` WIN32 补链 `mfplat mfuuid mf`（`MFEnumDeviceSources` 实测在 `mf.lib`，SDK 10.0.26100 无 `mfidl.lib`；`camera_base.h` 内同步 `#pragma comment` 双保险）；include `windows.h` 前加 `NOMINMAX`/`WIN32_LEAN_AND_MEAN` 守卫（public header，外部使用方未定义时 `std::min` 会被宏破坏）。
-
-**调用方**：`tests/cv/camera_probe.h`（`probe_available_cameras` 薄转发，按值拷贝消费），两个实时相机 demo 经此探测；质量门审查发现 1 阻断项（VideoCapture 构造与 lambda 主体未接异常 → terminate）已修复复验。
-
-### Camera — StereoCamera（双目相机）
-
-`include/CV/camera/stereo_camera.h` + `src/CV/camera/stereo_camera.cpp`（登记于 `src/CV/CMakeLists.txt`），`StereoCamera : public CV::CameraBase`。
-
-```cpp
-#include "CV/camera/stereo_camera.h"
-
-CV::StereoCamera stereo;
-stereo.init(0, CV::StereoCamera::stereo_layout::automatic, cv::Size(640, 480));  // 按单目分辨率 2 倍请求，读回实际值自动判定方向
-// stereo.init(0, CV::StereoCamera::stereo_layout::top_bottom, cv::Size(640, 480));  // 显式布局则 init 时强制校验，不符即失败
-stereo.start();
-
-cv::Mat left, right, depth;
-stereo.get_left_image(left);      // 左目帧
-stereo.get_right_image(right);    // 右目帧
-stereo.get_depth_image(depth);    // 深度视差图（CV_32FC1，像素值 = 视差）
-
-CV::StereoCamera::stereo_depth_params p;  // 深度参数可运行中动态调整（加锁快照，下一次计算生效）
-p.block_size = 9;                 // 奇数且 >=3（<3 钳到 3，偶数自动 +1）；GPU 路径 ≤16
-stereo.set_depth_params(p);
-
-stereo.stop();
-```
-
-**拼接布局**（`stereo_layout`，init 第二参指定）：`automatic`（默认）/ `top_bottom` / `left_right` / `dual_device`（仅预留接口，对应 `init_dual`）。`automatic` 先按单目分辨率的宽×2 请求、失败再试高×2，读回实际分辨率自动判定拼接方向；显式布局则强制校验，实际分辨率与预期不符即失败。
-
-**架构说明**（三条线程 + 一个内存池）：
-
-| 组件 | 职责 |
-|------|------|
-| 采集线程 | 沿用 `CameraBase` 采集循环，将拼接帧拆分为左右目——成对缓存由**单 mutex** 保护，保证左右帧成对无撕裂 |
-| 深度线程 | 自持专用线程（条件变量唤醒，GL 上下文线程独占）：异步消费最新左右帧对计算深度图，不阻塞取图 |
-| 内存池 | runtime `BufferPool` + `MemoryToken` 承载左右拆分与深度中间缓冲，减少逐帧分配；对外交付 `cv::Mat` 拷贝 |
-| RHI 回退链 | GPU 路径为 RHI OpenGL compute（着色器 `gpu/shaders/stereo_depth_shader.h`，SAD 块匹配，tile 16×16 + 共享内存，`push_constant_1_N` 全 int，block_size≤16、视差范围≤96，四段管线见下表）→ GL 不可用或 dispatch 失败自动回退 `cv::StereoSGBM`（CPU）→ 失败日志仅首次打印；DX12 路径预留分支待实现 |
-
-**启动提速（R1）**：Windows 下后端候选序列 `{CAP_DSHOW, CAP_ANY}`，逐候选走「打开 → 分辨率协商 → 探测帧验证 → **实测帧率验收**」完整流程，第一个通过者胜出，全败回退最后一个协商成功的候选（CAP_ANY 兜底 = 旧基线行为）。帧率验收门：共读 6 帧、前 2 帧曝光/自动参数预热丢弃，实测 fps ≥ 0.8×请求帧率才通过（`k_fps_probe_frames=6` / `k_fps_warmup_frames=2` / `k_fps_accept_ratio=0.8`）——DSHOW 打开快（数百 ms）但高分辨率拼接流常协商到低帧率模式，故以实测帧率把关而非「能否打开」。配套：MJPG 请求 + FOURCC 出局诊断日志、单维度 set 优先（省一次流重启）、MSMF 提速环境变量 `OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0`（须在任何 VideoCapture 创建前设置）、GPU 管线预热移出深度线程锁外、初始化异常转 CPU 回退（修 `std::terminate`）。
-
-**FOURCC 时机（fix `418619ec`）**：先 FOURCC 后 `set(W/H)` 会被分辨率协商重置回 YUY2（5fps）——MJPG 请求必须放在分辨率协商之后并保证是最后一次 `set`；切格式若重置分辨率则重协商 + 再切一次。生效后 DSHOW 秒级启动 + 满帧率胜出，跳过 MSMF 慢路径（打开常需 1~3 秒）。
-
-**打开提速推广到 RgbCamera（`84b2e1a3`）**：上述「MSMF 提速 env + 候选序列 + 帧率验收 + 兜底」的权威实现收敛到 **`camera/camera_backend_utils.h`**（命名空间 `CV::camera_backend`，header-only inline，入口 `open_with_backend_fallback` / `ensure_msmf_fast_open`）；`RgbCamera::init` 消费该工具——原 `VideoCapture(device_id)` CAP_ANY 裸开（MSMF 慢路径 ~21s）改为与双目同源的候选+验收+兜底，**仍不 set 分辨率/帧率（行为兼容）**，成功日志含后端名 + 实测 fps，并修 `m_frame_interval` 除零（fps<=0 按 30）。`stereo_camera.cpp` / `camera_base.h` **零改动**（真机三轮回归稳定代码），stereo 本地同源实现保留——**两处语义（候选序列/验收门参数/MJPG 时机/兜底策略/MSMF env）须保持一致，改任一处须同步另一处对照复查**。
-
-**GPU 深度四段管线（R2.1/R2.2/R2.3 + EMA）**：
-
-| 段 | 内容 |
-|----|------|
-| ① 正向匹配 | 主着色器（`stereo_depth_shader.h` 主体）：SAD 块匹配 tile 16×16 + 共享内存；raw SAD 曲线沿视差轴滚动三元组 **1-2-1 平滑**（每步只新算 1 次 SAD，Pass A/B 总量仍 2N，端点半窗 0.75/0.25 显式评估）；**两遍法唯一性**——Pass A 求平滑最优、Pass B 排除最优邻域（\|d−best_d\|≤1）取次优，次优 < 最优×(1+ratio/100) 判歧义输出无效，判定全在平滑域（`ratio<=0` 时 Pass B 整遍跳过）；亚像素=平滑曲线 d−1/d/d+1 三点二次拟合（delta clamp ±0.5，best 落域端点退化整数）；无效哨兵 **-1000**（原 -1 会与 `min_disparity≤-1` 合法视差撞值） |
-| ② 反向匹配 | 同一着色器第二遍，交换左右目、视差域取负（CPU 侧传参控制），产出 `rwd_disp` |
-| ③ 左右一致性 | `k_stereo_combine_glsl`：逐像素把 df 映射到右图坐标取 dr，\|dr+df\| 超容差 / 任一侧无效 / 映射出界（遮挡）则输出无效哨兵；容差 `k_lr_tol` 固化着色器内（R2.3 由 1.5→2.0）；`lr_check=false` 时跳过反向匹配与本段、直接输出正向视差 |
-| ④ EMA 时域平滑 | `k_stereo_ema_glsl`：`final = 0.6·cur + 0.4·hist`，ping-pong 双 r32f 纹理轮换历史；cur/hist 任一无效（-999 阈值）直接取 cur（不拿旧值填洞）；\|Δ\|>4.0 直接采纳 cur 防运动拖影；**α=0.6（`k_ema_alpha`）与跳变阈值 4.0（`k_ema_max_jump`）固化着色器内，无新增公有参数** |
-
-**资源与调度器结构**：`ensure_depth_textures(w,h)` 常驻 **7 张深度纹理**（r8 左右灰度×2 每帧 upload、r32f 正向/反向/合成视差×3、r32f EMA ping-pong×2），尺寸不变时零 `create_texture`——消除原「每帧建/销 5 张纹理」的 GL 对象开销（主循环 14FPS 的瓶颈项）；整批重建时 ema_a/b 上传 **-1000 哨兵**，EMA 首帧按「无历史」分支正确起步。一个 dispatcher 只绑一个着色器 ⇒ **三 dispatcher**：`m_depth_dispatcher`（段①②共用主着色器）+ `m_combine_dispatcher`（段③）+ `m_ema_dispatcher`（段④）；`ensure_gpu_pipeline` 六步进度日志 **1/6~6/6**（步 6 = EMA 调度器编译）；`shutdown_gpu_pipeline` 按 dispatcher → 纹理 → device → context 顺序释放。**readback 源为 EMA 输出，readback 成功后才翻转 flip**——失败帧历史保持有效，不被未验证输出污染。
-
-**参数与调试（demo `tests/cv/test_cv_stereo_camera.cpp`）**：
-
-| 项 | 说明 |
-|----|------|
-| demo 启动默认参数（`3b718119`） | demo init 后**显式 `set_depth_params` 覆盖库默认**为 **uniqueness=0 / speckle=100 / lr_check=1**（启动即真机 A/B 最佳视觉状态：关唯一性检验、散斑过滤开、左右一致性开）；注意**库默认仍为 u=5**（下表），仅 demo 覆盖 |
-| `uniqueness_ratio` | 库默认 **5**（R2.3 由 10 下调——真机 A/B：raw 曲线噪声使唯一性过严，u=10 过度剔除；平滑后 5% 已足够；demo 启动覆盖为 0） |
-| `lr_check` | 库默认 true；诊断开关，关闭即跳过段②③（仅 GPU 路径消费；demo 启动显式置 1） |
-| 热键（画布左下 OSD 实时显示四项状态） | `1` 唯一性 5↔0（`3b718119` 后 demo 启动即 0，首按切到 5）、`2` 散斑过滤 100↔0、`3` lr_check 开关、`4` GPU↔CPU SGBM 对照；ESC 退出。热键以本帧 `depth_params()` 快照为基底改单字段后整体写回（`set_depth_params` 是整结构覆盖） |
-| 匹配窗口 | 闭区间 `[-half, half]`（half=block_size/2）——奇数块恰为 block×block 点；R2.3 修复了原「声明 9×9 实际 8×8」的开区间偏差 |
-| 遗留待办 | 见根 CONTEXT.md「CV 双目深度」节：真机重测 S:100/LR:1 在新参数环境下的收益、公制深度/Q 矩阵、DX12 深度路径预留 |
-
-### Plot（绘图）
-
-纯面向过程的轻量图表绘制（基于 OpenCV 绘图原语，不依赖第三方绘图库）。用户只传数据，其余（轴范围/刻度/颜色/图例/计数）自动推导。注意：Hershey 字体无法渲染中文，遇到中文标签会 `_war` 提示并以序号降级。
-
-```cpp
-#include "CV/plot/plot.h"
-
-// ── POD 配置 ──
-struct line_series            { std::string name; std::vector<double> x, y; };            // name 可空；x 空 -> 0..n-1
-struct line_chart             { std::string title, x_label, y_label; std::vector<line_series> series; };
-struct confusion_matrix_chart { std::string title; std::vector<std::vector<int>> matrix; std::vector<std::string> class_names; };
-struct distribution_chart     { std::string title, x_label, y_label; std::vector<int> labels; std::vector<std::string> class_names; };
-struct plot_config            { int width = 800; int height = 600; int margin = 60; };
-
-// ── 4 个自由函数，均返回 mylib::result<cv::Mat, cv_error> ──
-auto r1 = CV::plot::draw_line_chart(chart, config);                 // 单张折线图（多条 series 叠加）
-auto r2 = CV::plot::draw_confusion_matrix(cm_chart, config);        // 单张混淆矩阵（蓝白渐变）
-auto r3 = CV::plot::draw_dataset_distribution(dist_chart, config);  // 单张标签分布柱状图
-auto r4 = CV::plot::draw_charts(charts, cols, config);              // 多图拼版（std::variant 混合三种图表；cols<=0 自动 ceil(sqrt(n)) 网格）
-
-// ── 落盘（CV::io::save_image，返回 mylib::result<bool, cv_error>） ──
-CV::io::save_image(r4.value(), "out/report.png");   // 按扩展名分发 png/jpg/jpeg/bmp（jpg 质量 95）；自动建父目录
-```
-
-**自动推导规则**：
-
-| 规则 | 行为 |
-|------|------|
-| 轴范围 | 数据范围外扩 5% padding；`min==max` 时 ±1 |
-| 刻度 | nice 刻度 `{1,2,5}×10^n`，取 4~8 个 |
-| 颜色 | 10 色调色板，按子图内序列序号取色 |
-| 图例 | ≥2 序列时自动绘制（取非空 `name`） |
-| 折线 | 点数 ≤50 时叠加数据点标记 |
-| 混淆矩阵 | 蓝白单色渐变，强度 >0.5 文字反白 |
-| 分布图 | 自动统计 `labels` 计数，柱顶标注数值 |
-
-- 错误处理遵循模块统一约定：公共 API 返回 `mylib::result<T, cv_error>`，不抛异常
-- 测试：`tests/cv/test_cv_plot.cpp`（19 用例，含 save_image 落盘与错误分支）
-
-### GPU 加速后端（GpuBackend / ComputeManager）
-
-`include/CV/gpu/gpu_backend_decl.h`（API 面）+ `src/CV/gpu/gpu_backend.cpp`（实现），RHI OpenGL/DX12 双后端 compute 加速；便捷入口 `CV/gpu/gpu.h`。实现细节（`Dx12ComputeFramework`、tile 规划、缓存、金字塔）均在实现编译单元内，公有头仅前置声明。
-
-```cpp
-#include "CV/gpu/gpu.h"
-
-CV::gpu::initialize();                        // 后端自动选择（可显式 CV::gpu::gpu_backend_type::directx12/opengl）
-CV::gpu::get_current_backend();               // 查询当前后端
-CV::gpu::get_backend_info();                  // 设备摘要
-
-CV::gpu::upscale(input, 1920, 1080, cfg);     // Lanczos 放大（GPU 失败自动回退 CPU）
-CV::gpu::cas_sharpen(input, cfg);             // CAS 锐化（cfg.sharpness∈[0,2]、contrast∈[0,1]，GPU 内夹取对齐 CPU；无 CPU 回退，失败返回空 Mat）
-CV::gpu::interpolate_frame(prev, curr, 0.5f); // 单帧插值：光流 → 双向 warp → 帧混合
-CV::gpu::interpolate_frames(prev, curr, 2);   // 2x 插帧（GPU 全败回退 CPU CV::interpolation::interpolate）
-
-// 类接口（compute_optical_flow / motion_compensate / blend_frames 仅在 GpuBackend 上）
-auto& backend = CV::gpu::ComputeManager::instance().get_backend();
-backend.compute_optical_flow(prev, curr);   // CV_32FC2 光流
-backend.motion_compensate(frame, flow, t);  // 按光流扭曲
-backend.blend_frames(f1, f2, t);            // 帧混合
-```
-
-**DX12 支持矩阵**：5 个算子（upscale / compute_optical_flow / motion_compensate / blend_frames / cas_sharpen）GL 与 DX12 双路径全支持；`generate_interpolated_frame` 插帧链路 DX12 首次可用（R1 前 DX12 仅 upscale 可用）。DX12 侧公共脚手架 `Dx12ComputeFramework`（RAII，命令缓冲经 GpuBackend 成员级 command pool 复用创建）。
-
-**DX12 三段式提交**（为何不分一段）：`dispatch_global` 非批模式内部自建命令缓冲立即执行，若与上传/读回混录同一段，GPU 上 dispatch 将先于上传执行（读回垃圾）。故固定三段——① 上传 staging 拷贝 + UAV 过渡 → 提交等待（输入就绪）；② dispatch；③ 输入 staging 归位 COMMON（缓存复用前提）+ 读回拷贝 → 提交等待后 map 读回。输入纹理契约：storage_image 在 DX12 按 UAV 语义绑定（HLSL `RWTexture2D`），上传后保持 UAV 状态而非 SRV。
-
-**大图 tile 切分**：5 个着色器 GLSL+HLSL 均带 `tile_offset`/`tile_end` 尾部参数，整图纹理常驻（避免按 tile 创建纹理），按 tile 多次 dispatch：
-
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| 保守 tile 边长上限 | 2048 | 16×16 本地组下单 tile 仅 128 组，设备组数上限未知（0）时亦安全 |
-| 设备收紧 | `max_compute_work_group_count` 非零时取 min(上限, 组数×本地组) | X/Y 两轴都检查 |
-| 纹理尺寸硬上限 | `GL_MAX_TEXTURE_SIZE`（GL 实时查询）/ 16384（共用兜底） | **tile 切分不解决纹理创建上限**，超限硬拒绝返回空 Mat（upscale 类调用方回退 CPU） |
-
-**资源缓存 `gpu_texture_cache`**（R3）：双 LRU——GL 侧缓存 RHI `texture`（`create_texture` storage 用途），DX12 侧缓存 `dx12_texture_staging`（upload/readback），各容量 8；键 `w(20位)|h(20位)|format(8位)|slot(4位)` 64 位编码。槽位区分同一次调用内并存的资源：GL 槽位=绑定点（0/1 通用输入/输出，光流 refine 另用 2/3）；DX12 槽位=绑定点<<1|读回位。跨调用/跨算子同槽位复用安全（输出已读回、输入重新上传覆盖；DX12 upload staging 复用前提是上次已归位 COMMON）。当前单线程使用不加锁。
-
-**插帧合并提交与批模式（R5/R6）**：GL 路径 warp×2 两次 dispatch 录入 `begin_batch`/`end_batch_submit` 一次提交，同步次数 5→4；DX12 插帧链路（`generate_interpolated_frame_dx12_impl`，R5）同样走 RHI 批模式，但**只合批无 image 依赖的 dispatch 组**——正/反向光流互不依赖合批、warp×2 合批，同一纹理跨 dispatch 读写（upsample→refine 等）以 `end_batch_submit` 批间全同步为界（RHI 批内 image 级 UAV barrier 仍缺，批内不跨 dispatch 读写同一纹理），levels==2 同步 21→7 次、levels==3 共 9 次。
-
-**批模式 view 保活（关键维护陷阱，P0 教训）**：批内多 pass 的 texture view 若为局部对象，pass1 析构后 pass2 新建恰好同地址（`make_unique` 堆 LIFO），而 RHI 描述符缓存指纹用 view 对象指针 ⇒ pass2 错误复用 pass1 的描述符集（反向纹理永不写入，静默垃圾输出，无任何报错）。约束：**批内多 pass 的 view 创建即入 `view_keepalive` 容器保活至批尾**（`run_batch` 内，析构晚于 `end_batch_submit` 的 `submit_and_wait`）；同理插帧中间纹理 8 个局部持有不走 `gpu_texture_cache`（容量 8 不够并存，避免驱逐悬垂）。
-
-**遮挡感知混合（R10，R10b 勘误）**：DX12 合并多帧插帧新增遮挡感知 blend，消除运动边缘拖尾伪影（面条）。原理：运动边缘处像素在一帧可见、在另一帧被遮挡，固定 (1−t, t) 权重混合会把不该出现的补偿内容拉进边缘形成拖尾——流一致性检测以「沿前向流投影 → 沿后向流折返」的往返误差计算可靠度 vis=clamp((k_vis_err_high−err)/(k_vis_err_high−k_vis_err_low),0,1)（`k_vis_err_low`=0.5、`k_vis_err_high`=2.0：err<0.5 全可靠、>2.0 全不可靠、中间线性过渡；R10b 由二值硬阈值 1.0 像素改为软坡度——二值 vis 在边缘逐帧 0/1 跳变产生果冻感），单 dispatch 一次产出正反两张可见性图（新着色器 `shaders/flow_consistency_shader.h`）；遮挡 blend（新着色器 `shaders/frame_blend_occlusion_shader.h`，5 绑定：双补偿帧 + 双 vis + 输出，R10b 起不读光流场）按 w1=(1−t)·vis1、w2=t·vis2 归一化加权（sum<1e-4 回退固定权重；vis 在 coord 直读——warp 用的就是 coord 处的流，可靠度同定义于 coord 像素上，R10b 弃用经 warp 目标点的间接采样：边缘错位 1~2px 致门控与内容错配 → 碎片化）。**R12 确认根因为 warp 方向**：上述面条/碎片化最终根因是 warp 符号方向（前向流 gather 须传负 ratio，见下「warp 符号方向修复」节），R8~R11 各轮属症状缓解。
-
-| 项 | 说明 |
-|----|------|
-| 管线位置 | ⑦½ 一致性批插在 median 批（R8）后、warp 批前——levels==3 全开批次序列：①上传 → ②full-search(L2 正反) → ③~⑥[upsample 批+refine 批]×2 → ⑦median 批 → ⑦½一致性批 → ⑧warp 批 → ⑨blend 批（R10 分支化）→ ⑩读回；一致性批读 ⑦/⑥流、写正反 vis，批内无写读依赖，blend 读 vis 为跨批依赖（批间 end 同步保障） |
-| 同步次数 | levels==3 合并路径 10→11 次（`occlusion_aware=true` 再 +1）；`apply_median=false` 或遮挡关闭时逐项减 1 |
-| blend 分支 | `config.occlusion_aware` 为真走 `m_blend_occlusion_dispatcher`（每时刻 1 dispatch，5 view/pass——R10b 起绑定 7→5，不读光流场，C++ 侧 `bindings_5`、reserve=5×帧数）；为假走原 `m_blend_dispatcher`（3 view/pass，与 R9 完全一致）；新增 dispatcher `m_flow_consistency_dispatcher` / `m_blend_occlusion_dispatcher` |
-| 门控 | `occlusion_aware`（`interpolation_config.h` 新增字段，默认 true）&& DX12 `m_dx12_uav_load_additional_formats`——关闭或设备不支持时一致性批/遮挡 blend 整体跳过，**零新增开销**；GL 路径忽略该字段、行为不变 |
-| vis 图格式 | r32_float——DX12 typed UAV load 仅保证 R32_*（单通道）与 R32G32B32A32_*，不用 rg8/rg32f（非保证行为，老设备静默返 0） |
-| 缓存槽位 | `make_layer_slot` 的 kind 位段（4 位段 × 2 位）已满（kind=4 与 direction 碰撞），新增独立可见性段 `make_vis_slot(dir)` = 160（正向）/161（反向）；levels==3 + N 帧最大并存键 32 < LRU 容量 64 |
-
-**金字塔光流**（R4，`k_optical_flow_refine_glsl/hlsl`）：粗到细金字塔，顶层（最粗层）全搜索块匹配，其余各层以「上层 flow ×2 上采样」为初值、±2 像素局部搜索取 SAD 最小（`m_flow_refine_dispatcher` 与顶层 `m_flow_dispatcher` 配对；R5 起上采样由 GPU `flow_upsample_shader.h`（rg32f 双线性）完成，不再回 CPU resize）。配置 `CV::interpolation::config::pyramid_levels`：默认 2，clamp[1,4]，最粗层任一维 <32px 自动减层；`pyramid_levels==1` 行为与旧版纯全搜索完全一致；R6 合并提交泛化支持 levels==3（顶层 160×120，较 levels=2 顶层 320×240 全搜索 ±16 穷举 ≈540 亿次 SAD 运算量降 30 倍；实时相机 demo 显式 `pyramid_levels=3`，库默认仍 2；levels≤2/1 回归不变）。DX12 检测 `TypedUAVLoadAdditionalFormats`（initialize 时检测一次并缓存），不支持时 refine 层对 initial_flow 的 R32G32_FLOAT UAV load 非保证行为（老设备静默返 0）⇒ 自动回退 levels=1 并 `_war` 告警。R14 起反向流可整体降采样（`low_res_backward`，默认 true，仅 DX12 合并插帧 multi_level 生效）：反向流只在金字塔最粗层做 full-search，再经 1 个整图倍率自适应 upsample 批（`k_flow_upsample_scale_*`，新槽位 164/165）上采样到全分辨率，省掉反向链 (levels−1) 个 upsample 批 + (levels−1) 个 refine 批；apply_median 时反向整图流复用 median 算子，一致性/warp 反向分支输入随之切换。
-
-**亚像素光流**（R11，`flow_subpixel`）：整数格点光流使双向 warp 边缘错位 ±0.5px，遮挡门控切换时运动边缘碎片化（当时归因于流精度，**R12 确认根因为 warp 方向**，见下节）→ `optical_flow_shader.h` 四个着色器（full-search/refine × GLSL/HLSL）在 argmin 后对 x/y 两轴独立抛物线拟合，输出流=(整数 argmin+delta)：
-
-| 项 | 说明 |
-|----|------|
-| 拟合公式 | `denom=sad_m−2·sad0+sad_p`，`denom > k_sad_parabola_epsilon`（1e-3，着色器内部常量）时 `delta=clamp(0.5·(sad_m−sad_p)/denom,−0.5,0.5)`，否则 delta=0（denom 过小 = 邻域无曲率信息，保留整数解） |
-| 边界策略 | ±1 邻域越界先 clamp 回搜索范围再算 SAD——边界处退化为有界单侧外推，无 NaN、不丢弃边界像素 |
-| SAD 重构 | 内联 SAD 循环提取为共享 `block_sad()`（主搜索与邻域拟合共用，语义逐位一致） |
-| 参数传递 | push constant 新增第 9 个 int：GLSL `push_constant_1_8` / HLSL cbuffer 末位 `flow_subpixel`（0/1），GL/DX12 共用构造函数，字段序严格一致 |
-| 开关与等价性 | `interpolation_config.h` 新增 `flow_subpixel`（默认 true）；关闭时跳过 4 次额外 SAD、行为与 R10 完全一致 |
-| 调用点 | 6 处全部传 `config.flow_subpixel`（GL 单帧×2、DX12 单帧×2、DX12 合并×2），GL/DX12 行为一致 |
-| 下游兼容 | 零改动——flow_upsample 双线性、flow_median 分数中值、R10 一致性软坡度对分数流天然兼容 |
-
-**warp 符号方向修复**（R12，Fixed · P0 语义缺陷，根因级）：R8~R11 各轮边缘伪影修复（中值滤波/相邻对/遮挡门控/亚像素）均为症状治疗，根因在 warp 符号方向——光流为**前向流**（GPU block_sad 与 CPU Farneback 均满足 flow(x)≈curr(x+f(x))），插帧的 gather（读取式）反向重构正确采样点为 s=x−t·F_fwd(x)；而公共 warp 原语（`motion_compensate_shader.h`）实现为 `target=coord+flow·ratio`（加号），插帧调用点传正 ratio ⇒ warp(prev) 内容沿运动反向偏移 2t·d、warp(curr) 偏移 2(1−t)·d，t=0.5 时两副本相距 2d 且随 t 发散 → 面条/碎片化。
-
-| 项 | 说明 |
-|----|------|
-| 为何长期未被发现 | 静态区域位移 d=0，warp 恒等不受影响 ⇒ 画面整体可用、仅运动内容出鬼影；编译与静态对拍均无法暴露 |
-| 修复方式 | **调用点传负 ratio，公共 warp 原语语义不动**——原语另有非插帧调用者，改原语符号会破坏其语义契约 |
-| 受影响调用点 | GPU 侧 7 处：DX12 合并插帧 2 处（−t / −(1−t)）、GL 单帧插帧 1 处、levels==4 回退与其他后端路径 4 处；CPU 侧 2 处（`frame_interpolation.cpp` 正反向分支）；DX12 单帧 API 转发合并 impl 自动修复 |
-| 验证方式 | 质量门 PASS；CPU 流方向核实——`cv::calcOpticalFlowFarneback(prev, curr)` 为前向约定（flow(x)≈curr(x+f(x))），取负正确（frame_interpolation.cpp:41-50） |
-| 维护约束 | 新增/修改 warp 类调用时，必须以「内容从哪帧的哪个坐标来」推一遍符号；任何静态验证手段均无法暴露此错误，只有运动内容可见（ADR 已登记） |
-
-**levels==4 泛化 + vis 空间中值**（R13）：R12 修符号后慢动作已好，快速移动仍有边缘碎片化——两机制：①levels=3 全分辨率有效搜索仅 ±64px（顶层 1/4 分辨率 ±16），快速位移撞上限；②遮挡带加宽时 vis 图逐像素跳变，blend 权重沿遮挡边界碎片切换。两条线收尾：
-
-| 项 | 说明 |
-|----|------|
-| levels==4 泛化 | `generate_interpolated_frames_dx12_impl` 数组/循环/拒绝阈值泛化到 4 层——顶层 1/8 分辨率 full-search ±16 ⇒ **全分辨率有效 ±128px**；单帧入口门控同步 ≤4；`make_pyramid_levels` 既有 clamp[1,4] 与小图降层保护（`k_flow_min_level_dim`=32）复用；批序列基准 12 段（levels==4 occlusion=false）+ occlusion ⑦½⑦¾ 共 14 段（全同步次数 levels==4 为 12/14） |
-| vis 空间稳定 | `flow_consistency_shader` 输出由两张 r32f 合并为**单张 rg32f**（x=vis_fwd/y=vis_bwd）；新增 ⑦¾ vis 中值批——复用 `flow_median` 着色器（rg32f 二维向量场语义泛化，x/y 分量独立 3×3 中值）对 vis 图做空间中值，消除遮挡边界逐像素权重碎片切换 |
-| blend 流转 | 遮挡 blend 读 ⑦¾ 中值后 vis（绑定 5→4，每 pass 4 view，reserve=4×帧数）；vis 状态闭环：⑦½ 写原始（槽位 160）→ ⑦¾ 读写（160→161）→ ⑨ blend 读 161 |
-| 槽位语义（R13 更新） | `make_vis_slot` 160=**visMap 原始**（⑦½ 一致性批写）/ 161=**visMap 中值**（⑦¾ vis 中值批写、遮挡 blend 读）；levels==4 + N=4 最坏并存键 38 < LRU 容量 64 |
-| demo 配置 | `test_cv_camera_interpolation.cpp` `k_pyramid_levels` 3→**4**（库默认 2 不动） |
-| 验证 | 质量门 PASS（批数 12/14 注释自洽、槽位 160/161 无碰撞、vis 状态闭环 ✓）；编译 0 error |
-
-> 注：R10/R11/R12 各节中「同步次数 10→11」「并存键 32<64」「两张 r32f 正反 vis」等表述为 R13 之前的状态，以本节为准（levels==3 时为 10/11 段、R13 起 levels==4 为 12/14 段；vis 自 R13 起为单张 rg32f 打包正反两分量）。
-
-**减计算量**（R14，DX12 合并插帧 + 全路径 shader 优化）：`interpolation_config.h` 新增三字段 + shader 两处优化：
-
-| 项 | 说明 |
-|----|------|
-| `block_size` | 默认 8，clamp [4,16] 偶数——GL/DX12 单算与合并路径 6 处硬编码调用点全部下传 |
-| `refine_static_skip` | 默认 true——refine shader 追加 push constant（GLSL 1_9 / cbuffer 末位），\|init.x\|+\|init.y\|<0.25 时直接输出初值，跳过 25 次块 SAD 与拟合 |
-| `low_res_backward` | 默认 true，仅 DX12 合并插帧 multi_level 生效——反向流只在金字塔最粗层 full-search + 1 个整图倍率自适应 upsample 批（新槽位 164/165），省掉反向链 (levels−1) 个 upsample 批 + (levels−1) 个 refine 批；apply_median 时反向整图流复用 median 算子，一致性/warp 反向分支输入随之切换 |
-| SAD 早退 | 四份 shader（full-search/refine × GLSL/HLSL）`block_sad()` 增加 `sad_limit` 参数，累加中 `sad>=limit` 立即返回（返回值 ≥ 当前 min_sad，严格 `<` 比较下 argmin 逐位等价）；主循环传当前 min_sad，亚像素拟合段传 1e10 不早退 |
-| 倍率自适应 upsample | `flow_upsample_shader.h` 新增 `k_flow_upsample_scale_glsl/_hlsl`（采样 `s=(coord+0.5)·src/dst−0.5` 中心对齐双线性、幅值 ×(dst/src) 逐维缩放），专供反向整图批（levels≥3 时 4×/8× 正确）；原 2× 算子逐位不变；新增 dispatcher `m_flow_upsample_scale_dispatcher` |
-| 验证 | 质量门 1 个 P0（levels≥3 反向 upsample 复用 2× 算子坐标/幅值错倍）→ 修复轮（独立倍率算子）→ 复审 PASS；两测试目标 Release 编译 0 error |
-
-**光流链 FP16 化 + DX12 单算路径 GPU 内金字塔**（R15，减内存/带宽/同步）：
-
-| 项 | 说明 |
-|----|------|
-| RHI 格式补齐 | `rhi` types/gl_utils/dx12_utils/dx12_texture_staging 新增 `r16g16_float` 映射（GL_RG16F/GL_RG/GL_HALF_FLOAT、DXGI_FORMAT_R16G16_FLOAT、format_bytes=4） |
-| 全链切换 | 着色器 14 处 GLSL 声明（refine 初值、upsample 2×/scale、median、consistency、blend_occlusion vis）+ gpu_backend.cpp 21 处 staging 格式；**shader 内累加（SAD/中值/一致性 err）保持 FP32**——半精度尾数 10bit 对 ±128px 位移误差 <0.01px |
-| UAV load 门控 | R16G16_FLOAT UAV load 与原 rg32f 同属 `TypedUAVLoadAdditionalFormats` 门控，零新增回归面 |
-| CPU 边界转换 | bit 级 half↔float 工具（RNE，denormal/inf/NaN 全处理）+ 转换点配对（GL/DX12 上传 half ×5、读回 float ×2）；合并插帧路径流全程 GPU 内零转换；公共 API 语义不变（CV_32FC2） |
-| DX12 单算路径 GPU 内金字塔 | `compute_optical_flow_dx12_impl` 重构四段结构（顶层 full-search → 逐层 upsample+refine 批 GPU 内流转 → L0 一次回读），消除 2×(levels−1) 次 CPU 回读+resize+上传；新槽位 44/48+l/52+l（16..63 空闲带），LRU 总键 55<64；GL 单算路径保持 CPU 上采样 |
-| 验证 | 质量门 1 个 P0（float→half denormal 分支移位数错，5e-6→NaN / 3e-5→-3167px 垃圾值污染 warp）→ 修复轮（shift=14−e + RNE 进位边界 + isContinuous 防御）→ 复审 PASS（独立重推公式 + round-trip 实测表）；两测试目标 Release 编译 0 error |
-
-**插帧质量补偿**（R16，warp 空洞标记 + 空洞填充归一混合 + 边缘感知软切换）：
-
-| 项 | 说明 |
-|----|------|
-| warp 软有效性标记 | `motion_compensate_shader.h`（GLSL+HLSL，**恒开启**）：双线性 4 邻域 clamp 前在图内计数 n，输出 alpha=n·255/4——遮挡/出界区软空洞标记（rgb 仍为 clamp 后插值，rgba8 通道语义扩展） |
-| `hole_filling`（默认 true） | frame_blend / frame_blend_occlusion 追加 push constant，混合权重乘采样有效性后归一化——单侧空洞自动由另一侧填充，双侧空洞（sum<1e-3）回退原样混合；顺带修复 occlusion 分支 vis 全零时 w 归一 NaN 隐患 |
-| `edge_aware_blend`（默认 true，仅遮挡 blend） | 两补偿帧色差 `d=\|c1−c2\|/255` 经 smoothstep(0.10, 0.25) 得 conf，`color=mix(dominant, mixed, conf)`——平滑区归一混合、跨物体边缘区（色差大）偏向 vis 胜者避免混色、中间过渡 |
-| 红线 | 两开关关闭时输出与改动前逐位一致（frame_blend 关闭分支不读 alpha、occlusion 关闭分支运算顺序回退旧序）；独立 blend_frames/motion_compensate API 传 false 行为不变；生效范围=合并插帧 GL/DX12 |
-| 验证 | 质量门 PASS（warp alpha 下游消费点全核、push constant 四方一致、红线逐 token 对照）；两测试目标 Release 编译 0 error |
-
-**Push constant 约定**：GLSL uniform 一律命名 `push_constant_1_N`（全 int，N 与 HLSL cbuffer b0 字段顺序严格一致；float 参数以 uint32 位表示传入，着色器侧按位还原）。GL/DX12 共用同一套 `make_xxx_push_constants` 构造（与 AI 模块约定一致）——新增着色器参数时两份着色器文本与构造函数三处须同步。
-
-## 编译与测试
-
-```bash
-# 编译 CV 模块
-cmake --build build --target mylib_CV
-
-# 编译并运行全部 CV 测试
-cmake --build build --target test_cv_scaling test_cv_hash test_cv_interpolation test_cv_algo test_cv_orb test_cv_io test_cv_plot
-ctest -C Debug -R test_cv_
-
-# ORB 实时摄像头演示
-cmake --build build --target test_cv_orb
-build/tests/Debug/cv/test_cv_orb.exe
-
-# 实时相机 GPU demo ×2（交互式 GUI，需摄像头硬件；无摄像头时打印提示后正常退出）
-# 经 CV/gpu/gpu.h 真实 include 编译（gpu.h 修复后的可编译性验证载体），链接补 GLEW::GLEW + OpenGL::GL
-cmake --build build --target test_cv_camera_interpolation test_cv_camera_upscale
-build/tests/Debug/cv/test_cv_camera_interpolation.exe   # 3x 插帧对比（argv[1] 可指定相机 id，ESC 退出）
-build/tests/Debug/cv/test_cv_camera_upscale.exe         # 2x 超分对比（argv[1] 可指定相机 id，退出打印 FPS 统计）
-```
+| 平台 | 模块 | 实现方式 / 限制 |
+|---|---|---|
+| Windows | camera 枚举 | MF 预筛（`MFEnumDeviceSources`）+ DSHOW 优先 + CAP_ANY 兜底；`enumerate_cameras` 单索引 3s 超时保险 |
+| Windows | camera 打开 | MSMF 提速：`_putenv("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0")`，须在任何 `VideoCapture` 前 |
+| Windows | capture | DXGI Desktop Duplication 屏幕捕获；`WindowManager` 依赖 Win32 `EnumWindows`/`FindWindowA`（头文件无条件 include `<windows.h>`） |
+| Windows | gpu | DX12 优先（`select_backend`），`TypedUAVLoadAdditionalFormats` 不支持时金字塔层数强制为 1、遮挡混合与中值批跳过 |
+| Windows | highgui 窗口标题 | 中文标题须先 UTF-8→ACP 转码（`CreateWindowA` 按 CP_ACP 解释），见 §5 易错点 |
+| Linux/macOS | camera | 后端候选仅 `CAP_ANY`；无 MF 预筛（`count_video_inputs_win_mf()` 返回 0，不收缩探测上界） |
+| Linux/macOS | capture | `com_ptr.h`、`screen_capture.cpp` 整体被 `#ifdef _WIN32` 排除；`window_manager.h` 无平台保护，在非 Windows 下不可编译 |
+| Linux/macOS | gpu | 仅 OpenGL 后端可用（`is_dx12_available()` 恒 false）；`occlusion_aware` 被 GL 路径忽略 |
+| 全平台 | plot | Hershey 字体不支持非 ASCII，中文标题/标签被忽略或以序号代替（带警告） |
+| 全平台 | hash | 无平台分支；`color_hist_hash` 的位打包方式在 64 位内循环写入（实现细节见其手册） |
+
+## 8. 手册使用建议
+
+1. **快速上手**：先读本文件 §5 最小开始，再按能力跳读对应模块手册的 §1 模块定位 + §5/§7 示例（`scaling/image_scaling.md`、`hash/hash_database.md`、`algo/orb.md`、`camera/rgb_camera.md`）。
+2. **查 API 与参数**：直接看各模块手册 §3 类型定义与 §4 API 参考；跨模块共享的配置结构在 `scaling/scaling_config.md` 与 `interpolation/interpolation_config.md`，两份配置的字段被 GPU 后端完全消费。
+3. **排错**：先看 [error.md](./error.md) 的错误码全表与"典型触发场景"列；GPU 问题查 [gpu/gpu_backend.md](./gpu/gpu_backend.md) §5（后端选择、`TypedUAVLoadAdditionalFormats` 门控、tile 与缓存）；相机问题查 [camera/camera_backend_utils.md](./camera/camera_backend_utils.md) §5（帧率验收、MJPG、MSMF 提速）与 [camera/camera_base.md](./camera/camera_base.md) §5（枚举超时与预筛）。
+4. **着色器参数改动**：任何 shader push constant 变更须同步三处——`gpu/shaders/*.h` 的 GLSL `push_constant_1_N` 与 HLSL cbuffer 字段顺序、`gpu_backend.cpp` 的 `make_xxx_push_constants`、调用点参数；GL/DX12 共用同一构造，序号错位不会报错只会静默取错值。

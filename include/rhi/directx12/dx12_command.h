@@ -767,8 +767,17 @@ namespace directx12 {
         // 回缓冲「当前跟踪态 → RENDER_TARGET」+ 清色 + 设为渲染目标。
         // 状态取自 dx12_context 的回缓冲状态跟踪（首帧 COMMON，后续帧 PRESENT），
         // 与驱动实际状态严格一致，避免非法转换触发设备移除。
+        //
+        // 【T9 深度扩展】use_depth 默认 false ⇒ 现有三个调用方零改动、行为逐位不变。
+        // 传 true 时（仅当调用方已开深度测试且 PSO 的 depth_attachment_format 与
+        // 深度资源格式一致）：
+        //   ① ensure_backbuffer_depth()：确保深度附件存在（尺寸跟随回缓冲）；
+        //   ② 按上下文跟踪状态发起 **一次** COMMON→DEPTH_WRITE 转换（重复转换 = 非法屏障）；
+        //   ③ ClearDepthStencilView(1.0f, 0) 清深度；
+        //   ④ set_render_targets(1, &rtv, FALSE, &dsv) 绑上深度视图。
+        // end_ui_render_pass 不动深度状态（深度跨帧保持 DEPTH_WRITE，每帧只清不重建）。
         void begin_ui_render_pass(ID3D12Resource* backbuffer, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
-                                  const float clear_color[4]) {
+                                  const float clear_color[4], bool use_depth = false) {
             if (!backbuffer) return;
             const UINT frame = m_context ? m_context->get_current_frame_index() : 0;
             static int s_last_frame = -1;
@@ -779,7 +788,8 @@ namespace directx12 {
                       " backbuffer=" +
                       std::to_string(static_cast<long long>(reinterpret_cast<uintptr_t>(backbuffer))) +
                       " rtv.ptr=" + std::to_string(static_cast<long long>(rtv.ptr)) +
-                      " has_clear=" + std::to_string(static_cast<int>(clear_color != nullptr)));
+                      " has_clear=" + std::to_string(static_cast<int>(clear_color != nullptr)) +
+                      " use_depth=" + std::to_string(static_cast<int>(use_depth)));
             }
             const D3D12_RESOURCE_STATES before =
                 m_context ? m_context->get_backbuffer_state(frame) : D3D12_RESOURCE_STATE_COMMON;
@@ -788,12 +798,50 @@ namespace directx12 {
             if (clear_color) {
                 clear_render_target_view(rtv, clear_color);
             }
+
+            // ===== T9：深度分支 =====
+            if (use_depth && m_context) {
+                if (!m_context->ensure_backbuffer_depth()) {
+                    print(MES::_war, "<DX12_Cmd> begin_ui_render_pass: 深度附件不可用，本次按无深度渲染");
+                    set_render_targets(1, &rtv, FALSE, nullptr);
+                    return;
+                }
+                ID3D12Resource* depth_res = m_context->get_backbuffer_depth();
+                const D3D12_RESOURCE_STATES depth_before = m_context->get_backbuffer_depth_state();
+                if (depth_res && depth_before != D3D12_RESOURCE_STATE_DEPTH_WRITE) {
+                    // 唯一一次状态转换（COMMON→DEPTH_WRITE）；之后跨帧保持，不重复转换
+                    transition_resource(depth_res, depth_before, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    m_context->set_backbuffer_depth_state(D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                }
+                // 清深度（1.0 = 远平面；DSV 格式为 D32_FLOAT，纯深度无模板 ⇒ 只清深度位）
+                flush_uav_barriers();
+                m_command_list->ClearDepthStencilView(
+                    m_context->get_backbuffer_depth_dsv(),
+                    D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+                const D3D12_CPU_DESCRIPTOR_HANDLE dsv = m_context->get_backbuffer_depth_dsv();
+                set_render_targets(1, &rtv, FALSE, &dsv);
+                return;
+            }
+
             set_render_targets(1, &rtv, FALSE, nullptr);
         }
 
         // 渲染目标 PRESENT 归还（供 swapchain::present），并更新跟踪状态
+        //
+        // 【T9 深度扩展】开深度时（use_depth=true 的那一趟）**必须先解绑 DSV**：
+        // D3D12 规定「回缓冲要转 PRESENT 状态时，深度视图不得仍绑定在 OM 上」
+        // —— 交换链 Present 会对回缓冲做内部拷贝，DSV 仍绑定 ⇒ 驱动侧状态不一致
+        // ⇒ 进程退出/Present 阶段偶发 0xC0000005（无深度时不需要，因为本就没绑 DSV）。
+        // 解绑用 OMSetRenderTargets(1, &rtv, FALSE, nullptr)（rtv 仍绑，颜色附件不变）。
         void end_ui_render_pass(ID3D12Resource* backbuffer) {
             if (!backbuffer) return;
+            // T9：解绑深度视图（仅当本趟确实绑过深度时）
+            if (m_context && m_context->has_backbuffer_depth() &&
+                m_context->get_backbuffer_depth_state() == D3D12_RESOURCE_STATE_DEPTH_WRITE) {
+                // 用当前 RTV 解绑 DSV：颜色附件保持绑定不变
+                D3D12_CPU_DESCRIPTOR_HANDLE rtv = m_context->get_current_rtv_handle();
+                set_render_targets(1, &rtv, FALSE, nullptr);
+            }
             transition_resource(backbuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
                                 D3D12_RESOURCE_STATE_PRESENT);
             if (m_context) {

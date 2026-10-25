@@ -927,6 +927,21 @@ pmxModel::pmxModel(std::string path, pmxDocument doc)
 
 const pmxDocument& pmxModel::document() const noexcept { return document_; }
 
+// ---------------------------------------------------------------------------
+// T9：纹理基目录（纯路径运算，无 IO；不含尾分隔符）
+// ---------------------------------------------------------------------------
+
+std::string pmxModel::texture_base_dir() const noexcept {
+    try {
+        const std::string& p = path();
+        const size_t pos = p.find_last_of("/\\");
+        if (pos == std::string::npos) return std::string();
+        return p.substr(0, pos);
+    } catch (...) {
+        return std::string();
+    }
+}
+
 size_t pmxModel::byte_size() const noexcept {
     // 计划 §5.4 公式：容器 size()*sizeof（非 capacity）、string 按 size()、
     // 行内标量不计；pmxVertex 为 36 字节无填充 POD 可整块计（objVertex 先例），

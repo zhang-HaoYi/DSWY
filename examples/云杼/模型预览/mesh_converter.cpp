@@ -151,4 +151,31 @@ std::vector<rhi::asset::mesh_data> convert(const engine::asset::pmxGroupModel& g
     return out;
 }
 
+// ── T9：PMX 材质绑定表（材质 → 贴图路径 + diffuse）─────────────────────────
+// 路径解析归 engine（resolve_pmx_texture_path）；本 TU 只消费其结果，
+// 并把材质自身的 diffuse 因子一并带出（着色器侧做 diffuse × albedo 乘算）。
+std::vector<pmx_material_binding> build_pmx_material_bindings(
+    const engine::asset::pmxDocument& doc,
+    const std::string& model_path) {
+    std::vector<pmx_material_binding> out;
+    out.reserve(doc.materials.size());
+    for (size_t i = 0; i < doc.materials.size(); ++i) {
+        const auto& mat = doc.materials[i];
+        pmx_material_binding b;
+        b.material_index = static_cast<int32_t>(i);
+        b.texture_index  = mat.texture_index;
+        b.diffuse = mat.diffuse;
+        if (mat.texture_index >= 0) {
+            // 路径解析失败 ⇒ texture_path 留空 ⇒ 消费方回退纯 diffuse 色
+            auto resolved = engine::asset::resolve_pmx_texture_path(
+                doc, model_path, mat.texture_index);
+            if (resolved.ok()) {
+                b.texture_path = resolved.value();
+            }
+        }
+        out.push_back(std::move(b));
+    }
+    return out;
+}
+
 } // namespace model_preview

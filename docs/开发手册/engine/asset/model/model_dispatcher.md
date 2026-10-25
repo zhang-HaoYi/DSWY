@@ -2,7 +2,7 @@
 
 > 模块文件：`include/engine/asset/model/model_dispatcher.h` + `src/engine/asset/model/model_dispatcher.cpp`
 > 职责：定义 `engine::asset::modelDispatcher`（**懒加载 + 共享缓存**的模型分发器）与观测面 `engine::asset::modelCacheStats`——对外只发**非拥有裸指针**，缓存以 `unique_ptr` 持有模型唯一实例，多外部实例经同一分发器共享同一份实际模型（D2/D8）；单 mutex 锁内含加载（D9）、借出记账 + LRU + 字节预算（D5）、编译期固定路由表（D7）、弱一致观测（§5.5）。
-> 交叉链接：[../README.md](../README.md)（engine 分支总览）、[./model.md](./model.md)（基类与失效铺垫）、[./model_format.md](./model_format.md)（`modelFormat` 与 `from_extension`）、[./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md)（三条 loader 通路与禁重入）
+> 交叉链接：[../README.md](../../README.md)（engine 分支总览）、[./model.md](./model.md)（基类与失效铺垫）、[./model_format.md](./model_format.md)（`modelFormat` 与 `from_extension`）、[./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md)（三条 loader 通路与禁重入）
 
 目录
 
@@ -21,7 +21,7 @@
 | [./model.md](./model.md) | 基类 `model`（格式 + 位置，非拷贝非移动） | 本模块缓存其派生实例的唯一 owner；`release` 按裸指针身份反查条目 |
 | [./model_format.md](./model_format.md) | 格式枚举 + `from_extension` | 缓存 key 的格式半区；`format==unknown` 的推断入口 |
 | [./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md) | 三条格式解析通路（T3 交付） | 本模块 loader 在**锁内**调用 `parse_gltf`/`parse_obj`/`parse_pmx`/`parse_pmx_group` 并构造派生类；**loader 禁止回调本模块公开接口** |
-| [../README.md](../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
+| [../README.md](../../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
 
 **分工边界（计划 §2、D2/D6/D7/D8/D11）：**
 

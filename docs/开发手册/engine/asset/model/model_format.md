@@ -2,7 +2,7 @@
 
 > 模块文件：`include/engine/asset/model/model_format.h` + `src/engine/asset/model/model_format.cpp`
 > 职责：定义模型层的格式标识 `engine::asset::modelFormat`（枚举）与两个自由函数——`from_extension`（扩展名推断格式）/ `to_string`（取格式名）；扩展名推断的大小写口径在此定稿。
-> 交叉链接：[../README.md](../README.md)（engine 分支总览）、[./model.md](./model.md)（基类 format_ 字段）、[./model_dispatcher.md](./model_dispatcher.md)（缓存 key 格式半区 + D7 路由表 + §5.6 unknown 推断）
+> 交叉链接：[../README.md](../../README.md)（engine 分支总览）、[./model.md](./model.md)（基类 format_ 字段）、[./model_dispatcher.md](./model_dispatcher.md)（缓存 key 格式半区 + D7 路由表 + §5.6 unknown 推断）
 
 目录
 
@@ -21,7 +21,7 @@
 | [./model.md](./model.md) | 模型基类（格式 + 位置） | `model::format()` 存取的就是本枚举值 |
 | [./model_dispatcher.md](./model_dispatcher.md) | 懒加载共享缓存分发器 | 缓存 key = `(规范化路径, modelFormat)`（D10）；`format == unknown` 时经 `from_extension` 推断；内部路由表以本枚举为键（D7） |
 | [./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md) | 各格式内容派生类 | 路由表把 `gltf/glb` 指向 glTF 解析、`obj` 指向 OBJ 解析、`pmx` 指向 PMX 解析（文件=单模型、目录=组）；`fbx/dae` 无派生类 |
-| [../README.md](../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
+| [../README.md](../../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
 
 设计要点：
 

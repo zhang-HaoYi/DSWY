@@ -2,7 +2,7 @@
 
 > 模块文件：`include/engine/asset/model/model.h` + `src/engine/asset/model/model.cpp`
 > 职责：定义模型层抽象基类 `engine::asset::model`——**只存「什么格式、在哪」**（`format_` + `path_`），不持有格式内容；提供通用查询 `format()` / `path()` / `byte_size()`（纯虚），并以「非拷贝非移动」钉死实例地址稳定性。
-> 交叉链接：[../README.md](../README.md)（engine 分支总览）、[./model_format.md](./model_format.md)（format_ 字段的枚举口径）、[./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md)（格式内容派生类）、[./model_dispatcher.md](./model_dispatcher.md)（唯一 owner 与借出/失效口径，T4）
+> 交叉链接：[../README.md](../../README.md)（engine 分支总览）、[./model_format.md](./model_format.md)（format_ 字段的枚举口径）、[./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md)（格式内容派生类）、[./model_dispatcher.md](./model_dispatcher.md)（唯一 owner 与借出/失效口径，T4）
 
 目录
 
@@ -21,7 +21,7 @@
 | [./model_format.md](./model_format.md) | 格式枚举 `modelFormat` + 扩展名推断 | 本类 `format_` 字段的类型与取值口径（`unknown/gltf/glb/obj/fbx/dae/pmx`） |
 | [./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md) | 各格式**内容**派生类（T3） | 继承本类，`byte_size()` 在此实现、格式特有访问器只加在派生类 |
 | [./model_dispatcher.md](./model_dispatcher.md) | 懒加载共享缓存分发器（T4） | 以 `unique_ptr<model>` 作缓存唯一 owner、构造/析构在锁内、对外发非拥有裸指针 |
-| [../README.md](../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
+| [../README.md](../../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
 
 **分工边界（计划 §2 边界 1，用户设计原话）：**
 

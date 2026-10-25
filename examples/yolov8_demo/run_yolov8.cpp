@@ -98,6 +98,35 @@ static std::string camera_kind_to_string(CameraKind kind) {
     }
 }
 
+// ==================== 窗口标题编码转换 ====================
+
+/// highgui 窗口标题 UTF-8 → 系统 ANSI 代码页。
+/// Windows 的 Win32 后端把标题直接传给 CreateWindowA（window_w32.cpp L1066，
+/// 工程未定义 UNICODE），按 CP_ACP（简中 = GBK）解释；本工程 /utf-8 编译，
+/// 字面量是 UTF-8，直接传中文标题会乱码，故传入 HighGUI 前转码。
+/// 非 Windows（GTK 后端原生 UTF-8）原样返回。
+/// 注意：同一窗口的 namedWindow/imshow/destroyWindow 必须使用同一转换结果。
+static std::string win_title_to_ansi(const std::string& utf8) {
+#ifdef _WIN32
+    if (utf8.empty()) return utf8;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                                   static_cast<int>(utf8.size()), nullptr, 0);
+    if (wlen <= 0) return utf8;
+    std::wstring wstr(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                        static_cast<int>(utf8.size()), wstr.data(), wlen);
+    int alen = WideCharToMultiByte(CP_ACP, 0, wstr.c_str(), wlen,
+                                   nullptr, 0, nullptr, nullptr);
+    if (alen <= 0) return utf8;
+    std::string astr(static_cast<size_t>(alen), '\0');
+    WideCharToMultiByte(CP_ACP, 0, wstr.c_str(), wlen,
+                        astr.data(), alen, nullptr, nullptr);
+    return astr;
+#else
+    return utf8;
+#endif
+}
+
 // ==================== 模型选择 ====================
 
 /// 扫描可用模型（ModelManager::list_models，_best 优先）
@@ -572,7 +601,10 @@ static void run_inference(RunAppConfig& app_cfg) {
     //    抵消推理管线感知滞后；开关关时位级同旧行为。
     //    语义：成功空结果立刻清框（诚实）；失败结果保留上一份框表；
     //    画面永不阻塞、不冻结（框最多滞后一个推理周期）。
-    const std::string win_name = "YOLOv8 实时推理 - " + app_cfg.model_name;
+    // 窗口标题含中文：highgui 走 CreateWindowA（ANSI 代码页），传入前统一转码防乱码；
+    // namedWindow/imshow/destroyWindow 共用此同一字符串，保证窗口身份键一致
+    const std::string win_name =
+        win_title_to_ansi("YOLOv8 实时推理 - " + app_cfg.model_name);
     LOG_INFO("推理循环启动（ESC 退出，异步流水线 queue_depth={}，最新框表模式）...",
              async_opts.input_queue_depth);
     LOG_INFO("运动补偿: {}", app_cfg.motion_compensation ? "开启" : "关闭");

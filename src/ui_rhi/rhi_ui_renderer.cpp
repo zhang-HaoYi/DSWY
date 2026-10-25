@@ -421,9 +421,9 @@ namespace ui {
 
     void rhi_ui_renderer::end_frame() {
         if (m_rhi_only_mode) {
-            print(MES::_inf, "<RHI_Renderer> end_frame: 总顶点=" +
+            /*print(MES::_inf, "<RHI_Renderer> end_frame: 总顶点=" +
                   std::to_string(m_vertex_count) + " drawCalls=" +
-                  std::to_string(m_draw_call_count));
+                  std::to_string(m_draw_call_count));*/
         }
         if (m_vertices.empty()) {
             return;

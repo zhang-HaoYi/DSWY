@@ -18,7 +18,8 @@ set(_ENGINE_SOURCES context_host.cpp engine_registry.cpp engine_loop.cpp
                      ecs/storage.cpp ecs/system.cpp ecs/view.cpp ecs/world.cpp
                      asset/model/model_format.cpp asset/model/model.cpp
                      asset/model/gltf_model.cpp asset/model/obj_model.cpp
-                     asset/model/pmx_model.cpp asset/model/model_dispatcher.cpp)
+                     asset/model/pmx_model.cpp asset/model/pmx_texture.cpp
+                     asset/model/model_dispatcher.cpp)
 if(TARGET SDL2::SDL2)
     list(APPEND _ENGINE_SOURCES ui_canvas_bridge.cpp)
 else()

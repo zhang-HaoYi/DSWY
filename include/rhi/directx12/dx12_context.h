@@ -299,6 +299,11 @@ namespace directx12 {
             for (auto& buffer : m_render_targets) {
                 buffer.Reset();
             }
+            // T9：深度资源随上下文一同释放（状态复位为 COMMON，重建时再转）
+            m_depth_stencil.Reset();
+            m_depth_state = D3D12_RESOURCE_STATE_COMMON;
+            m_depth_width = 0;
+            m_depth_height = 0;
             // L2-A：释放三队列及各自 fence（DIRECT / COMPUTE / COPY）
             m_command_queue.Reset();
             m_compute_queue.Reset();
@@ -441,16 +446,20 @@ namespace directx12 {
                 m_swap_chain->Present(1, 0);
                 UINT old_idx = m_current_frame_index;
                 m_current_frame_index = m_swap_chain->GetCurrentBackBufferIndex();
+                // T9：深度附件在 Present 前后保持 DEPTH_WRITE（每帧只清不重建），
+                // 跨帧复用同一张深度是合法的（D3D12 允许同一资源跨帧保持 DEPTH_WRITE，
+                // 前提是每帧清深度）。此处**不重置深度状态**（重置会导致下一帧重复
+                // 发起 COMMON→DEPTH_WRITE 转换而资源实际已是 DEPTH_WRITE = 非法屏障）。
                 // 诊断：比较 m_render_targets[index] 与 swapchain GetBuffer 是否为同一资源
                 ComPtr<ID3D12Resource> cur;
                 if (SUCCEEDED(m_swap_chain->GetBuffer(m_current_frame_index, IID_PPV_ARGS(&cur)))) {
                     uintptr_t tracked = 0;
                     if (m_current_frame_index < m_render_targets.size() && m_render_targets[m_current_frame_index])
                         tracked = reinterpret_cast<uintptr_t>(m_render_targets[m_current_frame_index].Get());
-                    print(MES::_inf, "<DX12_Context> present 后 idx=" +
+                    /*print(MES::_inf, "<DX12_Context> present 后 idx=" +
                           std::to_string(m_current_frame_index) +
                           " tracked=" + std::to_string(static_cast<long long>(tracked)) +
-                          " swapBuf=" + std::to_string(static_cast<long long>(reinterpret_cast<uintptr_t>(cur.Get()))));
+                          " swapBuf=" + std::to_string(static_cast<long long>(reinterpret_cast<uintptr_t>(cur.Get()))));*/
                 }
             }
         }
@@ -610,6 +619,59 @@ namespace directx12 {
 
         uint32_t get_current_frame_index() const {
             return m_current_frame_index;
+        }
+
+        // ===== T9：回缓冲深度附件（交换链深度资源，rhi 侧持有）=====
+        // 归属口径（E1）：GL 的深度由默认帧缓冲隐式持有、调用方从不管资源；
+        // DX12 交换链不自带深度 ⇒ 由本上下文建一张与回缓冲同尺寸的
+        // D32_FLOAT 深度 + 1 个 DSV 描述符（复用 m_dsv_heap 的 1 个槽位）。
+        // 生命周期：create_render_targets() 内建（首建与 resize 共用同一条路径，
+        // 天然跟随尺寸）→ resize() 经同路径重建 → shutdown() 内 Reset。
+        // 状态纪律（D4）：初态 COMMON；开深度时按跟踪值发起 **一次**
+        // COMMON→DEPTH_WRITE 转换，之后跨帧保持 DEPTH_WRITE（每帧只清不重建）；
+        // resize 后资源重建 ⇒ 状态复位 COMMON。**禁止每帧重复转换**
+        // （重复转换 = 非法屏障 ⇒ debug layer 报错甚至设备移除）。
+        // 格式纪律（D2）：深度格式恒为 D32_FLOAT；PSO 的
+        // rendering.depth_attachment_format 必须严格一致（不一致 ⇒ 校验层报错）。
+        // 已知限制：m_dsv_heap 只有 1 个描述符（单张深度够用）；m_frame_count=2
+        // 但本示例每帧 submit_and_wait ⇒ 单张深度安全（将来改异步双帧需每回缓冲一张）。
+
+        /// 确保回缓冲深度附件已按当前尺寸建好（幂等；尺寸变化时重建）
+        bool ensure_backbuffer_depth() {
+            if (!m_device || !m_dsv_heap) return false;
+            const UINT w = static_cast<UINT>(m_width);
+            const UINT h = static_cast<UINT>(m_height);
+            if (w == 0 || h == 0) return false;
+            if (m_depth_stencil && m_depth_width == w && m_depth_height == h) {
+                return true;   // 已存在且尺寸一致
+            }
+            return create_backbuffer_depth(w, h);
+        }
+
+        /// 深度资源（未建好返回 nullptr）
+        ID3D12Resource* get_backbuffer_depth() const {
+            return m_depth_stencil.Get();
+        }
+
+        /// 深度视图描述符（未建好返回空句柄）
+        D3D12_CPU_DESCRIPTOR_HANDLE get_backbuffer_depth_dsv() const {
+            if (!m_depth_stencil || !m_dsv_heap) return {};
+            return m_dsv_heap->GetCPUDescriptorHandleForHeapStart();
+        }
+
+        /// 深度资源当前状态（供命令侧发起转换）
+        D3D12_RESOURCE_STATES get_backbuffer_depth_state() const {
+            return m_depth_state;
+        }
+
+        /// 更新深度资源状态跟踪（命令侧转换后回写）
+        void set_backbuffer_depth_state(D3D12_RESOURCE_STATES state) {
+            m_depth_state = state;
+        }
+
+        /// 深度附件是否已就绪
+        bool has_backbuffer_depth() const {
+            return m_depth_stencil != nullptr;
         }
 
         int get_width() const { return m_width; }
@@ -983,6 +1045,65 @@ namespace directx12 {
             return true;
         }
 
+        // ===== T9：回缓冲深度附件创建（内部）=====
+        // 同尺寸 D32_FLOAT 深度纹理 + 1 个 DSV 描述符（复用 m_dsv_heap 唯一槽位）。
+        // 资源状态初态 COMMON（与 D3D12 规范一致，命令侧按跟踪值发起唯一一次转换）。
+        bool create_backbuffer_depth(UINT width, UINT height) {
+            if (!m_device || !m_dsv_heap) return false;
+
+            // 尺寸变化 ⇒ 先释放旧资源（描述符槽位复用，重建视图）
+            m_depth_stencil.Reset();
+
+            D3D12_HEAP_PROPERTIES heap_props = {};
+            heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+            heap_props.CreationNodeMask = 1;
+            heap_props.VisibleNodeMask = 1;
+
+            D3D12_RESOURCE_DESC desc = {};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Alignment = 0;
+            desc.Width = width;
+            desc.Height = height;
+            desc.DepthOrArraySize = 1;
+            desc.MipLevels = 1;
+            desc.Format = DXGI_FORMAT_D32_FLOAT;      // 纯深度无模板（D2）
+            desc.SampleDesc.Count = 1;
+            desc.SampleDesc.Quality = 0;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+            D3D12_CLEAR_VALUE clear_value = {};
+            clear_value.Format = DXGI_FORMAT_D32_FLOAT;
+            clear_value.DepthStencil.Depth = 1.0f;
+            clear_value.DepthStencil.Stencil = 0;
+
+            HRESULT hr = m_device->CreateCommittedResource(
+                &heap_props, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, &clear_value,
+                IID_PPV_ARGS(&m_depth_stencil));
+            if (FAILED(hr)) {
+                print(MES::_err, "<DX12_Context> 创建回缓冲深度资源失败, HR=" +
+                      std::to_string(static_cast<unsigned long>(hr)));
+                m_depth_stencil.Reset();
+                return false;
+            }
+
+            // DSV 视图（m_dsv_heap 唯一描述符槽位 ⇒ 每次重建覆盖同一槽）
+            m_device->CreateDepthStencilView(m_depth_stencil.Get(), nullptr,
+                m_dsv_heap->GetCPUDescriptorHandleForHeapStart());
+
+            m_depth_width = width;
+            m_depth_height = height;
+            m_depth_state = D3D12_RESOURCE_STATE_COMMON;   // 重建 ⇒ 状态复位
+            m_depth_descriptor_size = m_device->GetDescriptorHandleIncrementSize(
+                D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+
+            print(MES::_inf, "<DX12_Context> 回缓冲深度附件已创建: " +
+                  std::to_string(width) + "x" + std::to_string(height) +
+                  " D32_FLOAT");
+            return true;
+        }
+
         bool create_render_targets() {
             m_render_targets.resize(m_frame_count);
 
@@ -1003,6 +1124,10 @@ namespace directx12 {
             // 由渲染链路按「跟踪状态 → RENDER_TARGET → PRESENT」逐帧转换，
             // 状态记录在 m_backbuffer_states（初值 COMMON，与驱动实际状态一致）。
             m_backbuffer_states.assign(m_frame_count, D3D12_RESOURCE_STATE_COMMON);
+
+            // T9：深度附件与回缓冲同尺寸（首建与 resize 共用本路径 ⇒ 天然跟随尺寸）。
+            // 失败不阻断渲染（无深度降级不崩），由调用方按 has_backbuffer_depth() 判断。
+            ensure_backbuffer_depth();
 
             return true;
         }
@@ -1031,6 +1156,13 @@ namespace directx12 {
         std::vector<D3D12_RESOURCE_STATES> m_backbuffer_states;
 
         UINT m_rtv_descriptor_size = 0;
+
+        // ===== T9：回缓冲深度附件（rhi 侧持有；调用方零资源管理）=====
+        ComPtr<ID3D12Resource> m_depth_stencil;   ///< D32_FLOAT 深度纹理（与回缓冲同尺寸）
+        D3D12_RESOURCE_STATES m_depth_state = D3D12_RESOURCE_STATE_COMMON;  ///< 深度状态跟踪
+        UINT m_depth_width = 0;                  ///< 已建深度的宽度（尺寸比对用）
+        UINT m_depth_height = 0;                 ///< 已建深度的高度
+        UINT m_depth_descriptor_size = 0;        ///< DSV 描述符步长（m_dsv_heap 复用）
 
         // L2-A：DIRECT / COMPUTE / COPY 各自独立 fence + 值 + 事件
         ComPtr<ID3D12Fence> m_fence;
