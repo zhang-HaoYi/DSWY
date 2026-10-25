@@ -11,6 +11,13 @@
 
 ## 当前要点
 
+### CQGLW_TAA behavior_rev 版本锚 + 配置键表归位（2026-10-25，已提交）
+- **动机**：模型 config 只记「用户显式写的那几个键」（外部官方模型 `loss.params` 甚至全空），其余全靠库当下默认值——默认一改，同一模型文件的行为就**静默变了**。`behavior_rev` 给「没说的地方用哪套默认」钉版本号：缺省 `"V1"` = 2026-10-19 R-Geo 定稿默认（冻结，**不得改成缺省最新**）；`"V2"` 空占位与 V1 逐值相同（当前代码下两 rev 行为逐位相同，测试钉死）。优先级链：显式键 > rev 展开 > 内建默认（显式键永远赢）；播种只在 `behavior_rev` 显式出现时发生（缺键路径与引入前逐位相同）；只对 cqglw_taa 生效（task_aligned 键表无此键 ⇒ 静默忽略）；serialize 回环写出（V2 模型存盘不丢版本）。
+- **键表归位 C1**：`AssignerBase::config_keys()` 自述接口 + cqglw **25 键** / task_aligned **4 键**权威表 `kKeySpecs`（键序 = serialize 输出序，存量键逐字节兼容）；`yolov8_loss.cpp` 删硬编码 `assigner_keys[]`/`k_map_only_keys[]`，setup 先创建分配器再按表过滤累积、serialize 按 `map_only` 取值——loss 只透传不再持有键名清单。预设共享尾显式钉 `"behavior_rev":"V1"`（语义锚点，零行为）。
+- **验证**：15 套件 **260/260 绿** = §8.1 基线 248 + 新增 12（test_assigner 40→48 / test_yolov8_config 8→12，含 office 真实空 params 夹具、回环逐字节、三臂位级）；FNV `0xf14b8c5450fc0b08` 未漂移、§8.3 四 hex 未重标；**探针源码零改动**。质量轮（只读独立）FAIL→修复轮→修复审查轮 PASS。
+- **挂账**：V2 待实验定型改值（须同步手册 §5.9/§8.4/预设）；A1（λ=0 不存 score_ema）未裁决、A2 记忆逐出不动。
+- **手册**：`cqglw_taa_assigner.md` 新增 §5.9（版本锚全文+V1 展开清单）与 §8.7；`ultralytics_model_loading.md` 新增 §7「外部模型的配置约定」；`yolov8_loss.md`/`assigner.md`/`yolov8_presets.md` 同步。
+
 ### 游戏引擎基建 r5「ECS 组件全阶段 r5.1–r5.4」（2026-10-23，未提交）—— r1–r5 全阶段收口
 - **Archetype/Chunk 数据层**（新增 `include/engine/ecs/{entity,storage,view,system,world}.h` + `src/engine/ecs/{storage,view,system,world}.cpp`，编入 `mylib_engine`，纯 CPU 无新增 DEPENDS）：实体句柄 `entity{index, generation}`（index 0 保留 + 代数防悬挂）、组件类型 ID/操作表 + 512 行 SoA chunk + archetype 桶链 + 签名→桶映射、增删组件即迁移（尾行 swap-remove 回填，失败目标行回滚完备/源行 moved-from）、`view_of<Ts...>` 桶集驱动查询（空查询自然退化，`exclude`/`any` 仅占位且实例化编译失败）、`systemTable` 稳定序串行执行、`world` 唯一对外主入口 + `bind_loop` 打通 engineLoop；**不建 `ecs.h` 聚合头**。
 - **注册表条目 `engine.ecs_world`**（`register_engine_ecs_types()` 占位体替换为 `register_once<engine::ecs::world>`）：幂等不覆盖、`register_engine_types()` 三分组总入口结构未改；`create_typed<world>` 每次得到**独立世界**（实例型，区别于 `contextHostSubsystem` 多实例操作同一静态门面）。
