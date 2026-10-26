@@ -948,6 +948,59 @@ DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_w1_bitwise_unchanged) {
 }
 
 // ==============================================================================
+// r6_neg_w1_bitwise_unchanged 显式 V1 臂：params 只差 behavior_rev="V1"，
+// 四处 hex 与缺省臂同值（V1 位级守护：等价推断 → 直接金标臂，2026-10-25）。
+// 机制：behavior_rev 显式出现时 configure 播种 V1 展开表（逐值 = 内建默认），
+// 结果与缺省（不播种）逐位相同。断言 41C81F2E / 3C9D89D9 / 3C51A0B2 / 0 / 0。
+// ==============================================================================
+DEBUG_TEST_F(yolov8_loss_fixture, r6_neg_w1_bitwise_unchanged_explicit_v1) {
+    Yolov8Loss loss;
+    std::map<std::string, std::any> params;
+    params["num_classes"] = 1;
+    params["reg_max"] = 16;
+    params["scale_sizes"] = std::vector<std::pair<int, int>>{{8, 8}, {4, 4}, {2, 2}};
+    params["block_order"] = std::string("cls_first");
+    params["assigner_type"] = std::string("cqglw_taa");
+    params["falloff_boost"] = 1.0;
+    params["behavior_rev"] = std::string("V1");   // 唯一差异：显式 V1
+    DEBUG_EXPECT_TRUE(loss.setup(params).ok());
+
+    // 确定性 pred（同 r6 场景，1344 anchors × 65 = 87360）
+    const size_t S = 64;
+    const int per_anchor = 1 + 16 * 4;
+    std::vector<size_t> hw = {(S / 8) * (S / 8), (S / 4) * (S / 4), (S / 2) * (S / 2)};
+    size_t total_len = 0;
+    for (size_t h : hw) total_len += h * static_cast<size_t>(per_anchor);
+    std::vector<float> pred(total_len, 0.0f);
+    for (size_t i = 0; i < pred.size(); ++i) {
+        pred[i] = 0.1f * std::sin(static_cast<float>(i) * 0.01f);
+    }
+    Tensor predict({total_len}, pred);
+    Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
+
+    auto c = loss.compute(predict, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    auto g = loss.gradient(predict, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    DEBUG_EXPECT_EQ(g.value().size(), total_len);
+
+    auto bits = [](float v) {
+        uint32_t u; std::memcpy(&u, &v, sizeof(u));
+        std::ostringstream os; os << std::hex << std::uppercase << u; return os.str();
+    };
+    const auto& gv = g.value().values();
+    std::cout << "[R6-NEGW1][V1] total=0x" << bits(c.value())
+              << " grad0=0x" << bits(gv[0])
+              << " grad43=0x" << bits(gv[43]) << std::endl;
+    // 与 r6_neg_w1_bitwise_unchanged 缺省臂同值（V1 播种 = 内建默认，位级等价）
+    DEBUG_EXPECT_EQ(bits(c.value()), std::string("41C81F2E"));
+    DEBUG_EXPECT_EQ(bits(gv[0]), std::string("3C9D89D9"));
+    DEBUG_EXPECT_EQ(bits(gv[43]), std::string("3C51A0B2"));
+    DEBUG_EXPECT_EQ(bits(gv[43680]), std::string("0"));
+    DEBUG_EXPECT_EQ(bits(gv[total_len - 1]), std::string("0"));
+}
+
+// ==============================================================================
 // 分配链路可观测事件：assign 失败 / 成功但零正样本 的计数与告警（纯观测回归）
 //
 // 背景：分配链路曾存在静默降级——assigner 为空 / assign 失败时防御 resize 把全部
@@ -1332,6 +1385,41 @@ DEBUG_TEST_F(yolov8_loss_fixture, neg_cls_denom_three_states) {
     // ④ <0 拒收保缺省：与缺省臂逐位一致
     DEBUG_EXPECT_EQ(hex_of_float(t_neg), hex_of_float(t_def));
     DEBUG_EXPECT_EQ(g_neg[0], g_def[0]);
+}
+
+// ==============================================================================
+// neg_cls_denom_three_states 显式 V1 臂：params 只差 behavior_rev="V1"，
+// 0 态四处 hex 与缺省臂同值（V1 位级守护：等价推断 → 直接金标臂，2026-10-25）。
+// 只跑 0 态（neg_cls_denom=0）——三态中唯一带 hex 金标断言的臂；
+// 缺省/13/<0 三态的位级等价已由 test_assigner 三臂用例覆盖。
+// 断言 41BB3824 / 3B430C31 / 3C51A0B2 / 0 / 0。
+// ==============================================================================
+DEBUG_TEST_F(yolov8_loss_fixture, neg_cls_denom_three_states_explicit_v1) {
+    const Tensor target({1, 5}, {0.0f, 0.1f, 0.1f, 0.9f, 0.9f});
+    const Tensor pred = make_r6_scene_pred();
+
+    Yolov8Loss loss;
+    auto p = make_denom_params("cqglw_taa");
+    p["falloff_boost"] = 1.0;
+    p["neg_cls_denom"] = 0;                        // 0 态（与原用例 mode==1 同）
+    p["behavior_rev"] = std::string("V1");         // 唯一差异：显式 V1
+    DEBUG_EXPECT_TRUE(loss.setup(p).ok());
+    DEBUG_EXPECT_FLOAT_EQ(loss.neg_cls_denom(), 0.0f, 0.0f);
+
+    auto c = loss.compute(pred, target);
+    DEBUG_EXPECT_TRUE(c.ok());
+    auto g = loss.gradient(pred, target);
+    DEBUG_EXPECT_TRUE(g.ok());
+    const auto& gv = g.value().values();
+
+    std::cout << "[NEG-DENOM-3S][V1] 0态 total=0x" << hex_of_float(c.value())
+              << " g0=0x" << hex_of_float(gv[0]) << " g43=0x" << hex_of_float(gv[43]) << std::endl;
+    // 与 neg_cls_denom_three_states 缺省 0 态臂同值（V1 播种 = 内建默认，位级等价）
+    DEBUG_EXPECT_EQ(hex_of_float(c.value()), std::string("41BB3824"));
+    DEBUG_EXPECT_EQ(hex_of_float(gv[0]), std::string("3B430C31"));
+    DEBUG_EXPECT_EQ(hex_of_float(gv[43]), std::string("3C51A0B2"));
+    DEBUG_EXPECT_EQ(hex_of_float(gv[43680]), std::string("0"));
+    DEBUG_EXPECT_EQ(hex_of_float(gv[k_denom_total - 1]), std::string("0"));
 }
 
 // ─── 3. pos_cls_denom=0 回退不受影响（neg 键不得触碰 pos 路径，无位级漂移）───

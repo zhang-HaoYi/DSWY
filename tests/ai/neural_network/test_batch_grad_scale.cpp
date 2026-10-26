@@ -19,6 +19,9 @@
 //  4) bs1_golden_* —— bs=1 单图 1 epoch 全权重 FNV-1a 校验和 == 基线。
 //     2026-10-12：YOLOV8N 官方参数化后检测臂改绑 YOLOV8_SMALL（金标采集基线=
 //     窄通道=现 SMALL，215,331），预存红金标 0x7eef06dda455951e 重采更新。
+//  4b) bs1_golden_checksum_explicit_v1 —— behavior_rev="V1" 显式臂：loss.params
+//      显式写 V1 后 FNV 与 4) ② 检测臂同值（V1 位级守护：等价推断 → 直接金标臂，
+//      2026-10-25）。
 //
 // 注：梯度裁剪（max_grad_norm）在 optimizer.step() 内对 Parameter::grad() 求范数，
 //     本修复的缩放发生在梯度写回（step 之前）⇒ 裁剪天然作用于缩放后的梯度，
@@ -587,6 +590,47 @@ DEBUG_TEST_F(batch_grad_scale_fixture, bs1_golden_checksum) {
         // test_cqglw_taa_size_select_probe 金标、质量门实测三方逐位一致 ⇒ 断言更新。
         DEBUG_EXPECT_TRUE(h == 0xf14b8c5450fc0b08ull);
     }
+}
+
+// ==============================================================================
+// 4b) bs=1 逐位回归金标显式臂：behavior_rev="V1" 显式写入 NetworkConfig.loss.params
+//     后 FNV 与缺省臂同值（V1 位级守护：等价推断 → 直接金标臂）。
+//     机制：YOLOV8_SMALL_JSON 预设共享尾已钉 behavior_rev="V1"（语义锚点）；
+//     本臂在 parse 后再显式覆写一次，确保「loss.params 路径收到 V1」的全链路
+//     与 bs1_golden_checksum ② 检测臂逐位等价。断言 FNV == 0xf14b8c5450fc0b08。
+// ==============================================================================
+DEBUG_TEST_F(batch_grad_scale_fixture, bs1_golden_checksum_explicit_v1) {
+    auto cfg_r = make_detect_config();
+    DEBUG_EXPECT_TRUE(cfg_r.ok());
+    if (!cfg_r.ok()) return;
+    // 显式覆写 behavior_rev="V1"（预设已钉；此处 belt-and-suspenders，不依赖预设）
+    cfg_r.value().loss.params["behavior_rev"] = std::string("V1");
+
+    nn::training::DAGTrainer trainer;
+    auto br = trainer.build(cfg_r.value());
+    DEBUG_EXPECT_TRUE(br.ok());
+    if (!br.ok()) return;
+    RepeatDataset ds(make_detect_sample(), 1);
+    nn::training::TrainConfig cfg;
+    base_train_cfg(cfg, 1);
+    cfg.epochs = 1;
+    cfg.learning_rate = 0.001f;
+    cfg.momentum = 0.937f;
+    scoped_temp_dir dir("mylib_r1_gold_det_v1_");
+    DEBUG_EXPECT_TRUE(dir.ok());
+    if (!dir.ok()) return;
+    cfg.checkpoint_dir = dir.path().string();
+    auto rr = trainer.run(ds, cfg);
+    DEBUG_EXPECT_TRUE(rr.ok() && rr.value().ok);
+    if (!rr.ok() || !rr.value().ok) return;
+    std::vector<float> w;
+    DEBUG_EXPECT_TRUE(read_all_params(dir.path() / "epoch_1.json", w));
+    if (w.empty()) { DEBUG_EXPECT_TRUE(false); return; }
+    const uint64_t h = fnv1a64(w);
+    std::cout << "[R1][GOLDEN][V1] detect_bs1_explicit_v1 = 0x" << std::hex << h << std::dec
+              << " (n=" << w.size() << ")" << std::endl;
+    // 与 bs1_golden_checksum ② 检测臂同值：V1 显式臂 ≡ 缺省臂（预设已钉 V1，路径等价）
+    DEBUG_EXPECT_TRUE(h == 0xf14b8c5450fc0b08ull);
 }
 
 int main(int argc, char** argv) {

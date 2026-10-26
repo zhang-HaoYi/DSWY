@@ -517,15 +517,15 @@ test_yolov8_loss_multigt_dose test_yolov8_config test_yolov8_ciou_probe test_yol
 
 ### 8.7 behavior_rev + 键表归位（2026-10-25）验证基线
 
-改动范围：① 键表归位（C1）——24+1 键权威表 `kKeySpecs` 归位本模块（loss 硬编码 `assigner_keys[]`/`k_map_only_keys[]` 两数组删除，`AssignerBase` 增 `config_keys()` 自述接口，TaskAlignedAssigner 同步 4 键表）；② behavior_rev 版本锚（B1，§5.9）；③ 预设显式钉 V1。**分配算法、日志文本、状态机语句时序一字未动**。
+改动范围：① 键表归位（C1）——24+1 键权威表 `kKeySpecs` 归位本模块（loss 硬编码 `assigner_keys[]`/`k_map_only_keys[]` 两数组删除，`AssignerBase` 增 `config_keys()` 自述接口，TaskAlignedAssigner 同步 4 键表）；② behavior_rev 版本锚（B1，§5.9）；③ 预设显式钉 V1；④ **显式 V1 臂直建**（2026-10-25 补齐，见下「V1 位级守护口径」行）。**分配算法、日志文本、状态机语句时序一字未动**。
 
 | 项 | 结果 |
 |---|---|
-| 15 套件用例数 | **260 / 260 绿** = §8.1 基线 248 + 新增 12（`test_assigner` 40→**48**：键表形状 / task_aligned 键表 / 缺省≡显式V1 / V2占位≡V1 / 显式覆盖 / 非法拒收 / 播种语义 / 三臂位级；`test_yolov8_config` 8→**12**：office 真实夹具 / 序列化回环 / task_aligned 忽略 / 预设钉 V1）。其余 13 套件与 §8.1 逐项一致（55/15/10/9/3/6/38/34/4/2/11/7/6） |
-| FNV 主金标 | `0xf14b8c5450fc0b08` 未漂移（test_batch_grad_scale 断言内含；mse_bs1 臂 `0x2d49d79615b0ae3d` 同绿 = 哈希机器旁证） |
-| hex 金标 | §8.3 四值原样通过（**未重标**：`41C81F2E` / `3C51A0B2`×2 / `41BB3824`） |
-| 探针源码 | **零改动**——13 个非宿主套件原文件直接编译运行；新增用例只进 `test_assigner.cpp` / `test_yolov8_config.cpp`（T5 指定宿主，未新建测试目标、未动 CMake） |
-| V1 位级守护口径 | FNV/hex 金标臂本身即**缺省 rev=V1 臂**（金标原值通过 = 缺省臂未变）；新增用例补「显式 V1 ≡ 缺省」「V2 ≡ V1」的分配器参数面 + 6 轮 assign 结果/状态逐位比对，构成完整证据链 |
+| 15 套件用例数 | **263 / 263 绿** = §8.1 基线 248 + 键表归位轮 12 + 显式臂轮 3。本轮改动：`test_batch_grad_scale` 4→**5**（`bs1_golden_checksum_explicit_v1` FNV 同值）、`test_yolov8_loss` 34→**36**（`r6_neg_w1_bitwise_unchanged_explicit_v1` + `neg_cls_denom_three_states_explicit_v1` 四 hex 同值）。键表归位轮已改（不变）：`test_assigner` 48、`test_yolov8_config` 12。其余 11 套件与 §8.1 逐项一致（55/15/10/9/3/6/38/2/11/7/6） |
+| FNV 主金标 | `0xf14b8c5450fc0b08` 未漂移（test_batch_grad_scale 缺省臂 + 显式 V1 臂双断言同值；mse_bs1 臂 `0x2d49d79615b0ae3d` 同绿 = 哈希机器旁证） |
+| hex 金标 | §8.3 四值原样通过（**未重标**：`41C81F2E` / `3C51A0B2`×2 / `41BB3824`）——缺省臂 + 显式 V1 臂双断言同值 |
+| 探针源码 | **零改动**——13 个非宿主套件原文件直接编译运行；新增用例只进 `test_assigner.cpp` / `test_yolov8_config.cpp` / `test_batch_grad_scale.cpp` / `test_yolov8_loss.cpp`（未新建测试目标、未动 CMake） |
+| V1 位级守护口径 | **直接臂已建**（2026-10-25 补齐）：`test_batch_grad_scale` 显式 V1 臂 FNV 同值 + `test_yolov8_loss` 显式 V1 臂四 hex 同值 + `test_assigner` 三臂位级（缺省≡显式V1≡V2）。键表归位轮的「等价推断链」（FNV/hex 金标臂本身即缺省 rev=V1 臂）仍成立，本轮把推断升级为直接金标臂 |
 | 预设行为 | `YOLOV8N_JSON`/`YOLOV8_SMALL_JSON` 共享尾加 `"behavior_rev":"V1"` 后零行为（V1 播种值 = 内建默认，位级等价已证）；e2e 6/6 绿 |
 
 复跑清单与 §8.6 相同（可执行文件在 `build/tests/<Config>/neural_network/`）。

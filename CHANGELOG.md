@@ -7,7 +7,7 @@
 
 ## [Unreleased] - 2026-10-25（CQGLW_TAA behavior_rev 版本锚 + 配置键表归位）
 
-> 给「没说的地方用哪套默认」钉版本号：新增 `behavior_rev`（缺省 `"V1"` = 2026-10-19 R-Geo 定稿默认，冻结）；同批把 24+1 键权威表从 `yolov8_loss.cpp` 硬编码数组归位到分配器类内（裁决 E4：rev 需要一个属于自己的键表当落点）。**行为零变化**（15 套件 260/260 绿 = 基线 248 + 新增 12，FNV/hex 金标原值未重标）。
+> 给「没说的地方用哪套默认」钉版本号：新增 `behavior_rev`（缺省 `"V1"` = 2026-10-19 R-Geo 定稿默认，冻结）；同批把 24+1 键权威表从 `yolov8_loss.cpp` 硬编码数组归位到分配器类内（裁决 E4：rev 需要一个属于自己的键表当落点）；**显式 V1 臂直建**（V1 位级守护从等价推断升级为直接金标臂）。**行为零变化**（15 套件 263/263 绿 = 基线 248 + 键表归位 12 + 显式臂 3，FNV/hex 金标原值未重标）。
 
 ### ✨ Added
 
@@ -15,13 +15,14 @@
 - **refactor(ai) · 键表归位 C1**（`assigner.h` + `cqglw_taa_assigner.h` + `task_aligned_assigner.{h,cpp}` + `yolov8_loss.{cpp,h}`）：`AssignerBase` 增 `config_keys()` 自述接口（缺省空表，既有派生类零改动）；cqglw **25 键** / task_aligned **4 键**权威表 `kKeySpecs`（键序 = serialize 输出序，存量键逐字节兼容；doc 列供手册核对）；loss 删除 `assigner_keys[]`（29 键）与 `k_map_only_keys[]`（24 键）两个硬编码数组，setup 重排为「先创建分配器 → 按 `config_keys()` 过滤累积 → 5 个 loss 侧键读回 → configure」（告警文本与失败分支逐字不变），serialize 遍历键表用 `map_only` 决定取值来源；loss 侧 5 键（cls_monitor_interval/pos_cls_denom/neg_cls_denom/denom_scope/size_weighted_loss）仍由 loss 显式处理
 - **feat(config) · 预设显式钉 V1**（`yolov8_presets.h` 共享尾宏，两版共用一份改一处）：`"behavior_rev": "V1"` 语义锚点 + 注释（改默认值前先确认验收结论属于哪个 rev）；零行为（V1 展开值 = 内建默认，位级等价）
 - **test(ai) · +12 守卫用例**（`test_assigner.cpp` 40→48、`test_yolov8_config.cpp` 8→12；未新建测试目标、未动 CMake、既有探针零改动）：键表形状/顺序钉死、task_aligned 键表恰 4 键、缺省 ≡ 显式 V1、V2 占位 ≡ V1（参数面 + 6 轮 assign 结果/状态逐位）、显式覆盖优先、非法 rev 拒收、播种语义双向（显式 rev 覆盖陈旧成员 / 无 rev 键跨 configure 调用存活）、**office 真实夹具**（yolov8n-office 空 params → 全 V1 + 一轮 assign 逐位一致）、behavior_rev 序列化回环逐字节 + 缺省反向钉子、task_aligned 静默忽略（不序列化）、预设钉 V1 守护
-- **docs · 手册五本 + 项目记录两份**：`cqglw_taa_assigner.md`（§1/§3 计数、§4.2 键表 + behavior_rev 行、§4.3 访问器、**新增 §5.9**「behavior_rev：默认值版本锚」含 V1 展开清单与优先级链、§8.4 加 rev 入口句、§8.5 键计数 24→25 / 29→30、**新增 §8.7** 验证基线）；`yolov8_loss.md`（§3.2 白名单口径改写为「按 `config_keys()` 权威表过滤」+ 25/30/9 键计数 + 行为差异角落注记、serialize 段与 FAQ 同步）；`assigner.md`（§3 类型表 + **§3.3 AssignerKeySpec**、**§4.4 config_keys** 接口契约、§5.1 错误码表）；`ultralytics_model_loading.md` **新增 §7「外部模型的配置约定」**（旧 §7/§8 顺延为 §8/§9：外部空 `loss.params` ⇒ 缺省 V1；推理不构造 loss ⇒ 升级库不影响纯推理；续训会 ⇒ 复现历史行为补显式 rev）；`yolov8_presets.md`（JSON 摘录同步 + behavior_rev 行 + 键表口径改「权威表在 `kKeySpecs`」）；项目记录两份 = CHANGELOG 本段 + CONTEXT 里程碑行
+- **test(ai) · +3 显式 V1 臂直建**（2026-10-25 补齐，`test_batch_grad_scale.cpp` 4→5、`test_yolov8_loss.cpp` 34→36；仅新增用例、既有代码零 diff）：`bs1_golden_checksum_explicit_v1`（loss.params 显式写 `behavior_rev="V1"` 后 FNV 同 `0xf14b8c5450fc0b08`）+ `r6_neg_w1_bitwise_unchanged_explicit_v1`（四 hex 同值）+ `neg_cls_denom_three_states_explicit_v1`（0 态四 hex 同值）——把「V1 位级守护」从等价推断升级为直接金标臂
+- **docs · 手册五本 + 项目记录两份**：`cqglw_taa_assigner.md`（§1/§3 计数、§4.2 键表 + behavior_rev 行、§4.3 访问器、**新增 §5.9**「behavior_rev：默认值版本锚」含 V1 展开清单与优先级链、§8.4 加 rev 入口句、§8.5 键计数 24→25 / 29→30、**新增 §8.7** 验证基线，**显式臂轮补记 §8.7**）；`yolov8_loss.md`（§3.2 白名单口径改写为「按 `config_keys()` 权威表过滤」+ 25/30/9 键计数 + 行为差异角落注记、serialize 段与 FAQ 同步）；`assigner.md`（§3 类型表 + **§3.3 AssignerKeySpec**、**§4.4 config_keys** 接口契约、§5.1 错误码表）；`ultralytics_model_loading.md` **新增 §7「外部模型的配置约定」**（旧 §7/§8 顺延为 §8/§9：外部空 `loss.params` ⇒ 缺省 V1；推理不构造 loss ⇒ 升级库不影响纯推理；续训会 ⇒ 复现历史行为补显式 rev）；`yolov8_presets.md`（JSON 摘录同步 + behavior_rev 行 + 键表口径改「权威表在 `kKeySpecs`」）；项目记录两份 = CHANGELOG 本段 + CONTEXT 里程碑行
 
 ### 📊 验证
 
-- 15 套件 **260/260 全绿** = §8.1 基线 248 + 新增 12；其余 13 套件用例数与基线逐项一致（55/15/10/9/3/6/38/34/4/2/11/7/6）
-- FNV 主金标 `0xf14b8c5450fc0b08` 未漂移（`test_batch_grad_scale` 断言内含；mse_bs1 臂 `0x2d49d79615b0ae3d` 同绿 = 哈希机器旁证）；§8.3 四 hex 原样通过**未重标**
-- **探针源码零改动**（13 个非宿主套件原文件直接编译运行）
+- 15 套件 **263/263 全绿** = §8.1 基线 248 + 键表归位轮 12 + 显式臂轮 3；本轮改动 `test_batch_grad_scale` 4→5、`test_yolov8_loss` 34→36，键表归位轮已改 `test_assigner` 48 / `test_yolov8_config` 12，其余 11 套件与基线逐项一致（55/15/10/9/3/6/38/2/11/7/6）
+- FNV 主金标 `0xf14b8c5450fc0b08` 未漂移（缺省臂 + 显式 V1 臂双断言同值；mse_bs1 臂 `0x2d49d79615b0ae3d` 同绿 = 哈希机器旁证）；§8.3 四 hex 原样通过**未重标**（缺省臂 + 显式 V1 臂双断言同值）
+- **探针源码零改动**（13 个非宿主套件原文件直接编译运行）；显式臂只进 `test_batch_grad_scale.cpp` / `test_yolov8_loss.cpp`（仅新增用例、既有代码零 diff）
 
 ### 📌 挂账 / 注意
 
