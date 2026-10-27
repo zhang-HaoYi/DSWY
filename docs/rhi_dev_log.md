@@ -474,3 +474,81 @@ RHI-only 模式下全面守卫裸 GL 调用（clear/blend/scissor/SDF 文本分�
 
 ### 验证
 window_ui_demo 与 test_rhi_dx12 编译通过；非交互回归（声明式/主题/无边框/dock）通过；GL 路径逐行等价。test_rhi_dx12 的 2 个 dx12_compute_fixture 失败为既有 GLSL→HLSL 翻译器问题（X3000，已挂起），与本次无关。
+
+## T9：DX12 回缓冲深度 + PMX 贴图 + 交互（2026-10-27 记录，T3 手册同步）
+
+> 范围：T9 三项功能已实现并通过 8 条 `--list`/`--smoke` 冒烟（交接
+> `docs/compose/plans/2026-10-25-t9-handoff-prompt.md` §3/§6）。本节只做**如实记录**，
+> 不新增代码；行号为 2026-10-27 工作区现状。
+
+### 1. DX12 回缓冲深度（rhi 侧，裁决 E1：深度归 `dx12_context` 持有）
+
+- **资源与成员**：`dx12_context.h:1161-1165` 持有 `m_depth_stencil`（`DXGI_FORMAT_D32_FLOAT`，
+  `ALLOW_DEPTH_STENCIL`）、`m_depth_state`、`m_depth_width/height`、`m_depth_descriptor_size`。
+  创建在私有 `create_backbuffer_depth(w,h)`（`:1051-1105`）：DEFAULT heap、初态 `COMMON`
+  （`:1082`）、clear value `Depth=1.0f/Stencil=0`、**DSV 写入既有 `m_dsv_heap` 的唯一槽**
+  （堆 `NumDescriptors=1`，`:1035-1040`；视图 `:1091-1093`）⇒ **未新建描述符堆**。
+- **幂等与 resize**：`ensure_backbuffer_depth()`（`:640-649`）已存在且尺寸一致直接返回 true；
+  尺寸变化才重建（重建先 `Reset` 旧资源，状态复位 `COMMON`）。挂载点为
+  `create_render_targets()` 末尾（`:1130`）⇒ **首建与 resize 共用同一路径、跟随回缓冲尺寸**；
+  失败不阻断渲染，调用方按 `has_backbuffer_depth()` 降级（`dx12_device.h:728` 透传）。
+- **命令侧**：`begin_ui_render_pass(backbuffer, rtv, clear_color[4], bool use_depth = false)`
+  （`dx12_command.h:779-780`）——**新形参带默认值**，既有调用方
+  （`src/engine/ui_canvas_bridge.cpp:433`、`src/ui_rhi/rhi_ui_renderer.cpp:1750`）零改动。
+  `use_depth` 分支（`:803-823`）：ensure → **按跟踪状态发起一次** `COMMON→DEPTH_WRITE`
+  （`:811-815`）→ `ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr)`
+  （`:818-820`）→ `set_render_targets(1, &rtv, FALSE, &dsv)`（`:822`）；附件不可用降级为
+  无深度渲染并打 `_war`（`:804-808`）。
+- **状态纪律（跨帧保持 DEPTH_WRITE）**：`present()` **不重置深度状态**（`dx12_context.h:449-452`）；
+  完整纪律注释在 `:624-637`。**每帧只清深度、不重建、不重置**；重置会让下一帧对实际已处于
+  `DEPTH_WRITE` 的资源再发 `COMMON→DEPTH_WRITE` = **非法屏障**。格式恒 `D32_FLOAT`，必须与 PSO
+  `rendering.depth_attachment_format` 严格一致（`preview_app.cpp:812`）。
+- **资源归属**：example **不 new/delete 任何 `ID3D12Resource`**（`preview_app.cpp:1134` 只借
+  回缓冲裸指针）；深度生命周期完全在 rhi（`shutdown()` 内 Reset）。
+- **z 口径**：D3D12 裁剪空间 `z ∈ [0,w]` ⇒ HLSL VS 输出
+  `float4(pos.xy, pos.z*0.5+0.5, 1.0)`（`preview_app.cpp:244`）；**GLSL 不动**（GL 已是 `[-1,1]`）。
+  不改这条会把 `z<0` 的半边几何裁掉。
+- **`end_ui_render_pass` 的 DSV 解绑段（交接 §8b.2「未验证改动」，以代码现状为准）**：
+  **当前仍在位**（`dx12_command.h:836-844`）：开过深度的那一趟先 `set_render_targets(1, &rtv, FALSE, nullptr)`
+  解绑 DSV（颜色附件保持），再做 `RENDER_TARGET→PRESENT` 屏障。**保留理由**（`:831-835` 注释）：
+  D3D12 规定回缓冲转 `PRESENT` 前 OM 上不应仍绑 DSV，交换链 Present 会拷贝回缓冲、DSV 仍绑 ⇒
+  驱动侧状态不一致。**实测状态：既未证明必要、也未证明有害**（交接记录的「无深度时崩溃率反而更高
+  7/10 vs 2/10」后续已定性为环境完整性问题，见 §4）⇒ 结论：**如实记录为「已保留 + 合规理由 +
+  未被实测证实必要」**，是否回退留给后续裁决。
+
+### 2. PMX 贴图与交互（rhi 之外，仅列与本日志相关的边界）
+
+贴图路径解析 + 图像解码归 engine（`src/engine/asset/model/pmx_texture.cpp`，`STB_IMAGE_STATIC`
+隔离；`file::read_bytes` + `stbi_load_from_memory`，**禁 `stbi_load(filename)`**），example 只做
+上传/绑定/采样；鼠标操控与目录组横向排布归 example 层（不改 rhi 事件头、不引 MVP uniform）。
+完整口径见 `docs/开发手册/engine/asset/model/pmx_model.md` §5.8 与
+`docs/开发手册/examples/云杼/模型预览.md` §9–§11。
+
+### 3. 计划 vs 实际偏差（交接 §9 四条，逐条如实标注）
+
+| # | 计划 | 实际（代码为准） | 落点 |
+|---|---|---|---|
+| 1 | §八 风险 1：「DX12 **恒置** `m_enable_debug_layer = true`」 | 实际由 **`#ifdef _DEBUG` 包裹**：初值 `dx12_context.h:45 = false`，三处置 true（`:63-64`、`:188-189`、`:227-228`）全在 `#ifdef _DEBUG` 内 ⇒ **Release 不开 debug layer**（着色器 flags 同款：`dx12_shader.h:845`、`dx12_shader_variant.h:147`） | `include/rhi/directx12/README.md` §12 + 「调试支持」；本节表 |
+| 2 | 「24 材质 / 11 纹理」易被读成「贴图 24 张」 | **「贴图就绪 24 张」= 按材质槽展开的上传张数**：收集循环的按路径去重检查在该表回填前执行 ⇒ 去重不生效，多材质共用 `texture_index` 会重复上传；≠ 纹理表 11 条。实测 24 / 32 / 31 | `docs/开发手册/examples/云杼/模型预览.md` §8（口径「一」+ 四张核对表）与 §9、§12 |
+| 3 | 把 `enable_depth_test` 当作深度开关 | **在 DX12 适配器空转**：`include/UI/Window/adapter/dx12_window_adapter.h:40` 存 `m_config` 后**该文件再无引用**（GL 适配器 `opengl_window_adapter.h:131`、`:160` 才读）⇒ **对 DX12 无效**；example 侧 `cfg.enable_depth_test = false`（`preview_app.cpp:667`），深度由命令侧 `use_depth` 自管。**本轮不修适配器**（方案 §3 明确不做） | DX12 README 注意事项 11；`模型预览.md` §6 第 1 条与 §12 |
+| 4 | 深度状态跨帧保持需如实说明 | **跨帧保持 `DEPTH_WRITE`，每帧只清不重建**；`present()` 不重置（`dx12_context.h:449-452`），重置 = 下一帧非法屏障。手工核对 D3D12 允许同资源跨帧 `DEPTH_WRITE`（前提每帧清深度） | DX12 README §12 + 注意事项 12；本节 §1 |
+
+### 4. 环境教训：交接 §5.7 的旧 `icacls` 建议**作废**（2026-10-27 用户裁决）
+
+- **作废的旧表述**（`docs/compose/plans/2026-10-25-t9-handoff-prompt.md` §5.7，历史交接稿**保持原样不改**，
+  仅在此声明作废）：原文称「`build/` 目录若缺 Low 完整性标签 ⇒ CMake configure 会失败」，并给出
+  用 `icacls … /setintegritylevel` 给 build 目录**打 Low 完整性标签**的具体命令——
+  **该建议作废，禁止执行，本日志不复述可执行的命令行**。
+- **为什么作废（实测根因）**：**build 目录被误改成低完整性，正是本次「鼠标事件一传入即 0xC0000005」
+  的根因**——低完整性 ⇒ 覆盖层 `GPP64.dll`（GamePP SDK）在空帧挂载时崩溃；完整性改回正常后
+  该崩溃**不再复现**（用户确认）。也就是说这条旧建议不是「避免失败的技巧」，而是**制造崩溃的
+  操作**。VEH 精确栈（`ep->ContextRecord`）显示故障指令地址 `0x0`、栈上 0 帧属本项目、
+  `#0–#5` 全在 `GPP64.dll`、`#15` 落在 `USER32` 窗口消息路径，与「低完整性覆盖层挂载崩」自洽。
+- **现行硬约束**（与全局 AGENTS 硬性约束一致，优先于任何历史交接稿的规避写法）：
+  1. **构建 / 输出 / 运行目录不得设为低完整性**（不得 `setintegritylevel`、不得降级标签）；
+  2. 程序因权限或完整性被拒时，**只能向用户申请提权**（说明被拒的程序、目录、错误信息，由用户决定）；
+  3. **禁止** `icacls`/`setintegritylevel`、**禁止**改 ACL 或取得所有权、**禁止**改用其他构建目录
+     规避、**禁止**关闭防病毒或安全策略。
+- **同类退出期崩溃的定性（不修）**：另一类**进程退出阶段**的 0xC0000005 已定性为
+  **线程池与日志模块的退出竞态**，属**良性**，与深度/贴图链路无关，按方案 §3「明确不做」处理，
+  后续轮次见退出期异常勿误判为回归。

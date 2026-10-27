@@ -45,7 +45,7 @@
   #define WIN32_LEAN_AND_MEAN
   #endif
   #include <windows.h>
-  #include <dbghelp.h>
+  #include <dbghelp.h>   // T9 临时诊断件（VEH 栈符号化，T9_DIAG=1 时才走）
 #endif
 
 // ── RHI 基础（device / context / 资源公开虚接口）────────────────────────────
@@ -89,7 +89,7 @@ using rhi::asset::mesh_data;
 namespace {
 
 #ifdef _WIN32
-// ===== T9 临时诊断：捕获访问违例并打印故障点 + 符号化调用栈 =====
+// ===== T9 临时诊断件（T9 定位用，受 T9_DIAG/T9_SIMULATE_INPUT/T9_NO_DEPTH 门控，默认不生效）：捕获访问违例并打印故障点 + 符号化调用栈 =====
 LONG WINAPI t9_veh(EXCEPTION_POINTERS* ep) {
     if (ep && ep->ExceptionRecord &&
         ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
@@ -171,7 +171,7 @@ void t9_install_veh() {}
 // 着色器源码（内嵌；两后端各自一套）
 //   GL：组合源码 "#vertex\n"+vs+"\n#fragment\n"+fs（gl_shader::parse_shader_code 按标记切分）
 //   DX12：VS/PS 独立 HLSL，入口 "main"，语义 POSITION0/NORMAL0/TEXCOORD0
-// 着色：法线 Lambert + 环境项，输出恒非纯白（基色×[0.15,0.90]），背景为暗色 ⇒ 上屏非纯白。
+// 着色：法线 Lambert + 环境项，输出恒非纯白（基色×[0.30,1.00]），背景为暗色 ⇒ 上屏非纯白。
 // 顶点已在 CPU 侧归一到 NDC（fit_to_view）⇒ 无 MVP uniform，规避 DX12 根常量复杂度。
 //
 // ===== T9：贴图与材质色 =====
@@ -922,7 +922,7 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
                 textures.push_back(std::move(tex));
             }
             print(MES::_inf, "<模型预览> 贴图就绪: " + std::to_string(textures.size() - 1) +
-                  " 张（含 1×1 白纹理回退）");
+                  " 张（不含槽 0 的 1×1 白纹理回退）");
         }
 
         // 绘制范围 → 纹理槽（材质 → 贴图路径 → 槽位；无贴图 → 槽 0 白纹理）

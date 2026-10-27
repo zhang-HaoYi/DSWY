@@ -33,7 +33,7 @@
 4. **D14 目录=组**：单文件 → `parse_pmx`；目录 → `parse_pmx_group` 装配组（组 = 分发器的一个缓存条目）。文件与目录的路由判定归 T4（`is_directory` 分流）。
 5. **D16 UTF-8**：字符串按头部 encoding 标志（0=UTF-16LE、1=UTF-8）读取并**统一转 UTF-8**；路径经 `file` 模块宽路径读取（中文目录「茜特拉莉_夏日」+ 中文文件名安全）。
 6. fbx/dae 不建头（D7 路由表缺项 + `unsupported`）；glTF/OBJ 见各自手册。
-7. **T9 主贴图归 engine 加载器**：路径解析与图像解码由 `pmx_texture.cpp` 实现，返回 RGBA8 后由 example 或渲染侧上传采样；本层不引入 rhi 类型，也不负责纹理缓存。
+7. **T9 主贴图归 engine 加载器（T9 契约，2026-10-27 手册同步改写）**：**engine 提供解析/解码入口（`texture_base_dir` / `resolve_pmx_texture_path` / `load_pmx_texture`），消费方只负责上传 / 绑定 / 采样**——旧表述「本层不拼接不校验，消费方自行解析」**已作废**（T9 起解析与拼接归 `pmx_texture.cpp`，消费方不再自己 `parent_dir / textures[i]`）。本层仍不引入 rhi 类型，也不负责纹理缓存、GPU 上传与 mipmap。分工细节见 §5.8，example 侧消费链路见 [../../../examples/云杼/模型预览.md](../../../examples/云杼/模型预览.md) §9。
 
 ## 2. 引入方式与依赖
 
@@ -165,7 +165,7 @@ mylib::result<pmxImage> load_pmx_texture(const pmxDocument& doc,
 
 **扩展点（D13「骨骼不是当前阶段，但注意留接口」的落地形态）：** `pmxDocument` 末尾的 `*_count` 七个 `uint32_t` 字段即预留接口锚点——r1 解析把骨骼/morph/显示帧/刚体/关节/软体块**整体跳过但偏移正确推进**（逐条目按规格步进到块尾，不读崩不越界），只把条目数如实记进这些字段；r2+ 骨骼轮在这些字段旁追加内容容器（如 `std::vector<pmxBone> bones`），解析侧由「跳过」改「解析」。顶点的追加 UV（0..4 组）与蒙皮 deform（BDEF/SDEF/QDEF 权重）同为此类扩展点：r1 按头部标志跳过不存，届时 `pmxVertex` 追加字段（`byte_size` 同步改）。
 
-**`texture_index` 引用口径：** PMX 用全局纹理路径表 + 材质下标引用；消费方拿 `materials[i].texture_index` 去 `document().textures` 取路径，再与 PMX 文件所在目录拼接。`-1` = 无纹理。球面/卡通引用同理（`toon_flag==0` 时 `toon_index` 也是纹理表下标）。
+**`texture_index` 引用口径（T9 改写，2026-10-27）：** PMX 用全局纹理路径表 + 材质下标引用。消费方拿到 `materials[i].texture_index`（`-1` = 无纹理）后**交给 engine 的解析/解码入口**：要可打开路径用 `resolve_pmx_texture_path`，要像素直接用 `load_pmx_texture`（三合一）；**消费方不再自己 `parent_dir / textures[i]` 拼接**（旧契约「本层不拼接不校验，消费方自行解析」作废）。球面/卡通引用同理（`toon_flag==0` 时 `toon_index` 也是纹理表下标），但 r1 只消费主贴图 `texture_index`（sphere/toon/mipmap 排除，E3）。上传张数与去重口径见 [../../../examples/云杼/模型预览.md](../../../examples/云杼/模型预览.md) §8。
 
 ## 4. API 参考
 
@@ -368,12 +368,71 @@ pmxGroupModel.byte_size = Σ 成员 pmxModel::byte_size()
 | 顶点/面/材质计数为负 | `parse_error`（结构损坏） |
 | 顶点 deform 类型 ≥ 5 | `parse_error`（无法推进偏移） |
 | 0 顶点但有面 | 面索引全部越界 → 钳 0 + 警告（加载成功，几何为空） |
-| 纹理路径指向不存在的文件 | **不校验**（本层只存路径；存在性归消费方/资源层） |
+| 纹理路径指向不存在的文件 | 解析入口**不校验存在性**（只推导路径）；真正打开由 `load_pmx_texture` 报 `io_error`（§5.8），消费方无需自行探测 |
 | 同目录两个仅大小写不同的 .pmx | Windows 上为同一文件（枚举一次）；Linux 上均收录 |
 | 贴图下标越界或贴图路径为空 | `resolve_pmx_texture_path` / `load_pmx_texture` 返回 `invalid_argument` |
 | 贴图路径含 `\` 或相对路径 | 先归一为 `/`，再与 PMX 父目录拼接；绝对路径原样返回 |
 | 贴图文件为空或不是图像 | `load_pmx_texture` 返回 `parse_error`；空文件在解码前拦截 |
 | 贴图路径是中文或日文 | 走 `file::read_bytes` 宽路径读取；不要改用 `stbi_load(filename)` |
+
+### 5.8 T9 主贴图：解析 / 解码入口与消费分工（T9 章节，2026-10-27 手册同步）
+
+> **分工契约（本节即 §1 边界 7、§3 引用口径、§7 FAQ 的统一落点）**：
+> **engine 提供路径解析与图像解码入口，消费方只负责 GPU 上传、逐 draw 绑定与片元采样。**
+> 本层不出现任何 rhi 类型，不持有像素缓存，不做 mipmap / 色彩空间处理。
+
+**三个入口 + 一个数据结构（声明 `include/engine/asset/model/pmx_model.h`）：**
+
+| 入口 | 声明 / 实现 | 职责 |
+|---|---|---|
+| `struct pmxImage` | `pmx_model.h:212` | `width` / `height` / `rgba8`；`rgba8.size() == width*height*4`，**top-first（首行 = 图像顶行），不翻转** |
+| `pmxModel::texture_base_dir()` | `pmx_model.h:155` / `pmx_model.cpp:934` | 取 PMX 所在目录：`path().find_last_of("/\\")` 截取，**纯路径运算无 IO**，无父目录返回空串、不带尾分隔符 |
+| `resolve_pmx_texture_path(doc, model_path, index)` | `pmx_model.h:227` / `pmx_texture.cpp:106` | 只算可打开路径，不读文件、不校验存在性 |
+| `load_pmx_texture(doc, model_path, index)` | `pmx_model.h:240` / `pmx_texture.cpp:140` | 三合一：解析 → `file::read_bytes` 读字节 → `stbi_load_from_memory` 解码出 RGBA8 |
+
+**路径解析规则（`pmx_texture.cpp:106-134`，逐条对应实现）：**
+
+1. `index` 越界 → `invalid_argument`（`:111`）；`doc.textures[index]` 为空 → `invalid_argument`（`:117`）。
+2. 贴图原始串与拼接结果各做一次合法 UTF-8 校验，不合法 → `invalid_argument`（`:120`、`:129`）。
+3. `normalize_separators` 把 `\` 全部换成 `/`（`:68`，调用点 `:125`）。
+4. `parent_dir_of(model_path)` 取 `model_path` 归一后最后一个分隔符之前的部分（`:79`，调用点 `:126`）。
+5. `join_base`：**Windows 盘符路径或前导 `/` 的绝对路径原样返回**，否则「父目录 + `/` + 相对路径」（`:88`，调用点 `:127`）。
+6. 路径存在性**不在这里校验**（存在性问题在 `load_pmx_texture` 读取阶段报 `io_error`）。
+
+**解码通路（`pmx_texture.cpp:140-196`）：**
+
+```text
+load_pmx_texture
+ ① resolve_pmx_texture_path            → 失败原样透传错误码与 message
+ ② to_fs_path（UTF-8 → fs::path 宽路径） → 失败 io_error（:154）
+ ③ file::read_bytes                     → 失败 io_error（:158-163）
+ ④ 字节为空 → parse_error（:165）
+ ⑤ stbi_load_from_memory(…, 4)          → 恒解码为 4 通道 RGBA8（:174）
+    失败 → parse_error + stbi_failure_reason()（:177-182）
+ ⑥ 拷入 pmxImage.rgba8 → stbi_image_free → success（:184-195）
+```
+
+> ⚠️ **禁止 `stbi_load(filename)`**：它内部走窄串 `fopen`，MSVC 下中文/日文贴图路径必挂；
+> 必须 `file::read_bytes`（宽路径）+ `stbi_load_from_memory`（本 TU `:152-176` 即此口径）。
+
+**错误映射（`mylib::result`，与解析入口同口径 —— 全程不抛异常）：**
+
+| 失败点 | 错误码 |
+|---|---|
+| `index` 越界 / 贴图串为空 / 拼接结果非 UTF-8 | `invalid_argument` |
+| 路径转宽失败 / 读取失败 / 文件不存在 | `io_error` |
+| 空文件 / stb 解码失败 | `parse_error`（message 带 `stbi_failure_reason()`） |
+
+**stb 符号隔离口径（`pmx_texture.cpp:27-29`）：** 本 TU 同时 `#define STB_IMAGE_STATIC` +
+`#define STB_IMAGE_IMPLEMENTATION`，`STBIDEF` 退化为 `static` ⇒ stb 实现符号仅本编译单元私有，
+不与其他 stb 实现撞符号。**展开点统计口径（静态验收第 4 项「`STB_IMAGE_IMPLEMENTATION` 展开点仍为
+2 处」的读法）**：该项的「2 处」指**既有链路** `src/CV/io/stb_image.cpp` + `src/ui_rhi/stb_impl.cpp`；
+T9 另在 `src/engine/asset/model/pmx_texture.cpp` 新增 **1 处**（带 `STB_IMAGE_STATIC`，符号 TU 内私有，
+与前两处并存不冲突），**在验收表里按此口径单列说明，不计入该「2 处」**；`tests/**`、`examples/**`
+各自独立目标 TU 的展开同样不计入本口径。本模块不引入 `mylib_CV` 或任何新图像库依赖。
+
+**消费方侧（example）对照**：上传/绑定/采样与「按材质槽展开的上传张数」口径见
+[../../../examples/云杼/模型预览.md](../../../examples/云杼/模型预览.md) §8（24/32/31）与 §9（贴图链路）。
 
 ## 6. 验收点对照（计划 §8 T3 PMX 条目）
 
@@ -391,7 +450,7 @@ T3 验收点原文（PMX 部分）：`PMX（第四轮 D13/D14/D16 新增）：en
 | 目录存在但无任何 .pmx → `unavailable` | 空目录与仅非 pmx 文件均 `unavailable`；全成员失败同 | §4.7 + §5.6 |
 | 文件 → 单模型 `pmxModel` | `parse_pmx` → `pmxModel(path, doc)`；路由归 T4 | §4.1 + §4.6 |
 | 头注写明「禁止回调 modelDispatcher」 | `pmx_model.h` / `pmx_model.cpp` 头注 + 本手册 §5.4 逐字 | §5.4 |
-| T9 贴图路径与解码归 engine | `texture_base_dir` / `resolve_pmx_texture_path` / `load_pmx_texture`；`pmx_texture.cpp` 内存解码、RGBA8 top-first | §4.4、§4.8–§4.9 |
+| T9 贴图路径与解码归 engine | `texture_base_dir` / `resolve_pmx_texture_path` / `load_pmx_texture`；`pmx_texture.cpp` 内存解码、RGBA8 top-first；**分工契约 = engine 解析/解码，消费方只上传/绑定/采样** | §4.4、§4.8–§4.9 + §5.8 |
 | `byte_size()` §5.4 | 单模型公式 + 组=成员之和；手算核对 2946163 / 3313037 | §5.5 |
 | 中文四段式头注 | 用途 / 语义要点 / 线程口径 / API 口径 | `pmx_model.h` 头部横幅 |
 
@@ -409,7 +468,7 @@ T3 验收点原文（PMX 部分）：`PMX（第四轮 D13/D14/D16 新增）：en
 
 > ⚠️ `_war` 警告经 `message/print.hpp` 直接输出（用户授权的与 gltf/obj「不打日志」的差异）；**失败仍然不打日志**（错误日志归分发器，失败值只带 message）。要接管警告输出走 message 模块的回调（`set_output_callback`）。
 
-> ⚠️ `document().textures[i]` 仍是原始字符串，可能带 `\`、可能指向不存在的文件。需要可打开路径时调用 `resolve_pmx_texture_path`；它负责分隔符归一、父目录拼接和 UTF-8 校验，但不检查文件是否存在。`pmxModel::texture_base_dir()` 只返回父目录，不替调用方拼接贴图路径。
+> ⚠️ **T9 后的贴图契约（原 §7 表述「本层不拼接不校验，消费方用 `fs::path(PMX所在目录) / textures[i]` 自行解析」已作废）**：`document().textures[i]` 仍是原始字符串（可能带 `\`、可能指向不存在的文件），但**拼接与解码归 engine**——要可打开路径调用 `resolve_pmx_texture_path`（分隔符归一 + 基于 `model_path` 父目录拼接 + UTF-8 校验；**不**检查存在性），要像素直接调用 `load_pmx_texture`（读取 + 解码，错误映射 `invalid_argument`/`io_error`/`parse_error`，不抛异常）。**消费方只负责上传 / 绑定 / 采样**，不要再自己拼贴图路径；`pmxModel::texture_base_dir()` 只返回父目录（无 IO），供诊断或自定义拼接，不是推荐入口。完整口径见 §5.8。
 
 > ⚠️ 组成员顺序是**路径字节序升序**（确定性），不是目录枚举序也不是文件名语言排序；依赖成员顺序的逻辑请用 `member(i)` 的下标而不是假设「主模型在第一个」（真目录组实测顺序由 UTF-8 字节序决定）。
 

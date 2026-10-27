@@ -14,7 +14,7 @@
 //     中文/日文路径**必然失败**（fixture 全是「茜特拉莉_夏日/tex/颜.png」这类）。
 //     必须：`file::read_bytes`（宽路径）→ `stbi_load_from_memory`。
 //   · D8  符号隔离用 `STB_IMAGE_STATIC`：本 TU 定义它 + `STB_IMAGE_IMPLEMENTATION`
-//     ⇒ 全部符号 TU 内私有，与 src/ui_rhi/stb_impl.cpp、src/CV/io/stb_image.cpp
+//     ⇒ 全部符号 TU 内私有，与 UI 层 stb 实现文件、src/CV/io/stb_image.cpp
 //     的既有实现**互不冲突**（规避手册记录的 LNK2005）。**不新增 mylib_CV 依赖**。
 //   · D10 恒定 4 通道 RGBA8、**不翻转**（top-first）：DX12 Texture2D(0,0) 与
 //     GL glTexImage2D 的首个 texel 都对应图像左上，而 PMX 的 v 向下

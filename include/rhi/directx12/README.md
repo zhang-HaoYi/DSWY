@@ -195,6 +195,66 @@ SV_* 签名 → vertex/fragment 输入输出、push_constant_size）。
 - RHI 侧 `command_queue` 已抽象接口化（`command_queue.h`）+ `submitter` 提交通道按 active backend 自动路由，
   纯 CPU 排队逻辑沉入 `gl_submitter` 软实现（就繁原则：DX 直接实现，GL 软映射）。
 
+### 12. 回缓冲深度附件（T9，2026-10-27）
+
+**归属（E1，与 GL「默认帧缓冲自带深度」对称）**：深度资源**只由 `dx12_context` 持有**，
+调用方/example 不建、不持有、**不 new/delete 任何 `ID3D12Resource`**（example 只借回缓冲裸指针）。
+
+**成员与创建**（`dx12_context.h`）：
+
+| 项 | 取证位置 | 口径 |
+|---|---|---|
+| `m_depth_stencil` / `m_depth_state` / `m_depth_width/height` / `m_depth_descriptor_size` | `:1161-1165` | 深度资源与状态跟踪，均在 context 私有区 |
+| `create_backbuffer_depth(w, h)`（私有） | `:1051-1105` | `DXGI_FORMAT_D32_FLOAT` + `ALLOW_DEPTH_STENCIL`（`:1069`、`:1073`），**初态 `COMMON`**（`:1082`），clear value Depth=`1.0f`/Stencil=`0`（`:1075-1078`）；DSV 写入**既有 `m_dsv_heap` 的唯一槽**（堆 `NumDescriptors = 1`，`:1035-1040`；视图 `:1091-1093`）——**未新建堆** |
+| `ensure_backbuffer_depth()` | `:640-649` | **幂等**：已存在且尺寸一致直接返回 true；尺寸变化才重建（先 `Reset` 旧资源 `:1055`，状态随之复位 `COMMON` `:1097`） |
+| 挂载点 | `:1130`（`create_render_targets()` 末尾） | 首建与 resize 共用同一路径 ⇒ **resize 自动跟随**；失败**不阻断渲染**，由调用方按 `has_backbuffer_depth()` 降级（`:1129-1130`；`dx12_device.h:728` 透传） |
+| 释放 | `shutdown()`（`dx12_context.h:287`）内 `m_depth_stencil.Reset()` + 状态/尺寸复位（`:303-305`） | — |
+
+**`begin_ui_render_pass(..., bool use_depth = false)` 新形参（`dx12_command.h:779-780`）**：
+
+- 形参**带默认值** ⇒ 既有调用方（`src/engine/ui_canvas_bridge.cpp:433`、`src/ui_rhi/rhi_ui_renderer.cpp:1750`）
+  零改动、行为逐位不变。
+- `use_depth = true` 分支（`:803-823`）：① `ensure_backbuffer_depth()` → ② 按上下文跟踪状态发起
+  **一次** `COMMON → DEPTH_WRITE`（`:811-815`，已处于 DEPTH_WRITE 则不发）→ ③
+  `ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr)`（`:818-820`，
+  D32 纯深度无模板 ⇒ 只清深度位）→ ④ `set_render_targets(1, &rtv, FALSE, &dsv)`（`:822`）。
+- 附件不可用 ⇒ `_war` 提示后按**无深度**渲染降级，不崩（`:804-808`）。
+- `end_ui_render_pass` **不动深度状态**（`:778`）。
+
+**深度资源状态纪律（跨帧保持 DEPTH_WRITE）**：
+
+- 初态 `COMMON`；**每帧只清深度、不重建资源**；首次开深度后状态跨帧保持 `DEPTH_WRITE`。
+- **`present()` 明确不重置深度状态**（`dx12_context.h:449-452`）：D3D12 允许同一资源跨帧保持
+  `DEPTH_WRITE`（前提每帧清深度）；若 present 重置，下一帧会对**实际已处于 DEPTH_WRITE** 的资源
+  再发 `COMMON → DEPTH_WRITE` ⇒ **非法屏障**（debug layer 报错甚至设备移除）。
+- resize ⇒ 资源重建 ⇒ 状态复位 `COMMON`，下趟重新转换。
+- 状态纪律与格式纪律的完整注释见 `dx12_context.h:624-637`（**格式恒 `D32_FLOAT`**，
+  必须与 PSO 的 `rendering.depth_attachment_format` 严格一致）。
+
+**`end_ui_render_pass` 的 DSV 解绑段（交接 §8b.2「未验证改动」，本轮以代码现状为准）**：
+
+- **现状：保留，在位**（`dx12_command.h:836-844`）——开过深度的那一趟，先把 OM 上的 DSV 解绑
+  （`set_render_targets(1, &rtv, FALSE, nullptr)`，颜色附件保持绑定），再做
+  `RENDER_TARGET → PRESENT` 屏障。
+- **理由（写在 `:831-835` 注释）**：D3D12 规定回缓冲转 `PRESENT` 前 OM 上不应仍绑着 DSV，
+  交换链 Present 会对回缓冲做内部拷贝，DSV 仍绑定 ⇒ 驱动侧状态不一致。
+- **实测状态：既未被证实必要、也未被证实有害**（交接 §8b.2 记录「无深度时崩溃率反而更高 7/10 vs 2/10」，
+  该崩溃后续已定性为环境完整性问题，见 `docs/rhi_dev_log.md` T9 段）⇒ 如实标注为
+  **「已保留 + 合规理由 + 未被实测证实必要」**，回退与否留给后续裁决。
+
+**z 口径（配套，落在 example 而非本模块）**：D3D12 裁剪空间 `z ∈ [0, w]`（NDC `z ∈ [-1,1]` ⇒ 映射
+`[0,1]`），故 HLSL VS 输出 `float4(pos.xy, pos.z*0.5+0.5, 1.0)`
+（`examples/云杼/模型预览/preview_app.cpp:244`）；**GLSL 不动**（GL 已是 `[-1,1]`）。
+不改这条会把 `z<0` 的那半几何裁掉。
+
+**已知限制**：`m_dsv_heap` 仅 1 个描述符（单张深度够用）；`m_frame_count = 2` 但示例每帧
+`submit_and_wait` ⇒ 单张深度安全；将来改异步双帧需每回缓冲一张（`dx12_context.h:636-637`）。
+
+**⚠️ 与适配器配置项的关系**：UI 适配器配置的 `enable_depth_test` **在 DX12 适配器空转**
+（`include/UI/Window/adapter/dx12_window_adapter.h:40` 存 `m_config` 后本文件无任何引用；
+GL 适配器 `opengl_window_adapter.h:131`、`:160` 才真正读取）⇒ **该配置项对 DX12 无效**，
+DX12 深度只由调用方在命令侧 `begin_ui_render_pass(..., true)` 开启。本轮不修适配器（计划 §3 明确不做）。
+
 ---
 
 ## 使用示例
@@ -525,6 +585,13 @@ dx12_command.h
 #endif
 ```
 
+> **⚠️ 计划 vs 实际偏差 1（如实标注，交接 §9 第 1 条）**：计划 §八 风险 1 曾写「DX12 **恒置**
+> `m_enable_debug_layer = true`」，**实际代码是 `#ifdef _DEBUG` 包裹**——构造初值
+> `dx12_context.h:45` 为 `false`，三处置 `true`（`:63-64`、`:188-189`、`:227-228`）全在
+> `#ifdef _DEBUG` 内 ⇒ **Release 构建不开 debug layer**，上面的示例即实际形态。
+> 同源的还有着色器编译 flags（`dx12_shader.h:845-846`、`dx12_shader_variant.h:147-148`）、
+> `dx12_multi_gpu.h:157`。**以本节为准，别按「恒置 true」理解。**
+
 ---
 
 ## 注意事项
@@ -538,6 +605,9 @@ dx12_command.h
 7. **根常量对齐**：HLSL `cbuffer` 按 16 字节对齐（4 × 32-bit），`SetComputeRoot32BitConstants` 必须传入完整 4 个值。无 cbuffer 的着色器不应调用 `SetComputeRoot32BitConstants`。
 8. **GLSL→HLSL 自动翻译器不完善**（2026-08-21 确认）：`uniform` / `layout(std430...)` 等行翻译报 DXC error X3000（`test_rhi_dx12` 的 `vector_add`/`grayscale_conversion` 因比失败）。DX12 计算着色器**直接写 HLSL**（`RWStructuredBuffer` + `[numthreads(...)]` + `SV_DispatchThreadID`，参照 `tests/rhi/test_rhi_dx12.cpp` 的 `direct_hlsl` / `write_constant_only`）。
 9. **计算 buffer 为 DX 原生形态（`device` 角色）**（2026-08-24）：`staging_buffer_type::device` 仅建 DEFAULT-heap 显存一份，**不内建 UPLOAD/READBACK**。上传/读回由 `dx12_transfer_staging_pool`（独立有界暂存池，UPLOAD/READBACK 单角色、常驻映射、按尺寸复用、软上限 256MB 驱逐释放）承接，见 `dx12_device.h` 的 `upload/download_buffer_from_gpu`。（旧 `bidirectional` 每个计算 buffer 白搭 2 倍系统内存，训练伊始触发 READBACK E_OUTOFMEMORY。）
+10. **回缓冲深度（T9）**：深度资源由 `dx12_context` 持有（`D32_FLOAT` + 复用既有 `m_dsv_heap` 唯一槽，**未新建堆**），调用方/example **不得 new/delete 任何 `ID3D12Resource`**；开深度只经 `begin_ui_render_pass(..., use_depth = true)`，详见 §12。
+11. **`enable_depth_test` 配置项对 DX12 无效（计划 vs 实际偏差 3）**：`include/UI/Window/adapter/dx12_window_adapter.h:40` 存下 `m_config` 后**本文件再无任何引用**（GL 适配器才在 `:131`、`:160` 读取）⇒ 该开关在 DX12 适配器**空转**，DX12 深度只看命令侧 `use_depth` 形参。本轮只如实标注，不修适配器（计划 §3 明确不做）。
+12. **深度资源状态跨帧保持 `DEPTH_WRITE`（计划 vs 实际偏差 4）**：每帧只 `ClearDepthStencilView(1.0f, 0)`，**不重建、不重置**；`present()` 不重置深度状态——重置会让下一帧对已处于 `DEPTH_WRITE` 的资源再发 `COMMON→DEPTH_WRITE` = **非法屏障**。取证见 §12 与 `dx12_context.h:449-452`。
 
 ---
 
