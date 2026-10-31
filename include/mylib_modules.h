@@ -125,6 +125,20 @@ namespace modules {
 }
 }
 
+// AI agent 模块 - 自流转长跑智能体预设框架，依赖 message, config, AI
+namespace mylib {
+namespace modules {
+    inline void register_ai_agent_module() {
+        module_meta meta;
+        meta.name = "ai_agent";
+        meta.version = "1.0.0";
+        meta.priority = 650;
+        meta.deps = {"message", "config", "AI"};
+        module_loader::instance().register_module(meta);
+    }
+}
+}
+
 // CV 模块 - 计算机视觉，依赖 message, config, file
 namespace mylib {
 namespace modules {
@@ -297,6 +311,7 @@ inline void register_all_modules() {
     
     // AI/CV 模块
     register_ai_module();
+    register_ai_agent_module();
     register_cv_module();
     
     // RHI 模块

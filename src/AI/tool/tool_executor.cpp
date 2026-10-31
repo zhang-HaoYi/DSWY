@@ -3,9 +3,13 @@
 #include "parser/json/json_value.h"
 #include "communication/shell.hpp"
 
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
+#include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #include <process.h>
@@ -114,9 +118,39 @@ namespace AI::tool {
     ToolExecutor::ToolExecutor() {
         init_tool_list(tool_list_info);
     }
+
+    // 接受已扫描列表的构造：清单只扫一次，本构造不再调用 init_tool_list
+    ToolExecutor::ToolExecutor(std::vector<ToolList> tools)
+        : tool_list_info(std::move(tools)) {}
+
     ToolExecutor::~ToolExecutor() = default;
 
-    // 执行工具
+    // 注册内嵌工具：同名覆盖（后注册者生效），全程持锁保证表状态一致
+    void ToolExecutor::register_embedded_tool(EmbeddedTool tool) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto& existing : m_embedded_tools) {
+            if (existing.name == tool.name) {
+                print(MES::_war, "<ToolExecutor>内嵌工具 {} 重复注册，后者覆盖前者", tool.name);
+                existing = std::move(tool);
+                return;
+            }
+        }
+        print(MES::_log, "<ToolExecutor>注册内嵌工具 {}", tool.name);
+        m_embedded_tools.push_back(std::move(tool));
+    }
+
+    const std::vector<EmbeddedTool>& ToolExecutor::list_embedded_tools() const {
+        // 仅用于在返回引用前建立一次锁内同步：迭代该引用期间不得并发注册（见头文件并发策略）
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_embedded_tools;
+    }
+
+    const std::vector<ToolList>& ToolExecutor::list_tools() const {
+        // 脚本清单构造完成后只读，无需加锁
+        return tool_list_info;
+    }
+
+    // 执行工具：内嵌通道优先，未命中落回脚本通道
     ToolResult<std::shared_ptr<parser::json::json_value>> ToolExecutor::execute(
         std::shared_ptr<parser::json::json_value> args)
     {
@@ -132,6 +166,98 @@ namespace AI::tool {
         }
         const auto& tool_name = name_val.as_string();
 
+        // ── 内嵌通道优先 ──────────────────────────────────────────────
+        // 锁内只做查找与 handler 拷贝，出锁后再调用：回调耗时不影响注册，回调内再次访问执行器也不死锁
+        bool embedded_hit = false;
+        embedded_tool_handler embedded_handler;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const auto& embedded : m_embedded_tools) {
+                if (embedded.name == tool_name) {
+                    embedded_hit = true;
+                    embedded_handler = embedded.handler;
+                    break;
+                }
+            }
+        }
+
+        if (embedded_hit) {
+            // 同名冲突：内嵌优先，明确告警
+            for (const auto& script_tool : tool_list_info) {
+                if (script_tool.name == tool_name) {
+                    print(MES::_war,
+                        "<ToolExecutor>工具名 {} 同时存在于内嵌表与脚本表，已优先使用内嵌工具",
+                        tool_name);
+                    break;
+                }
+            }
+
+            // 构造 args JSON（与脚本通道同规则：非 object 用 "{}"）
+            std::string args_json;
+            const auto& embedded_args = (*args)["args"];
+            if (embedded_args.is_object()) {
+                args_json = embedded_args.serialize();
+            } else {
+                args_json = "{}";
+            }
+
+            // 参数 JSON 非法：直接失败，不调用 handler
+            try {
+                auto parsed_args = parser::json::json_value::parse(args_json);
+                if (parsed_args.is_null()) {
+                    return ToolResult<std::shared_ptr<parser::json::json_value>>::failure(
+                        error::fail, "内嵌工具参数JSON非法: " + args_json);
+                }
+            } catch (const std::exception& e) {
+                return ToolResult<std::shared_ptr<parser::json::json_value>>::failure(
+                    error::fail, "内嵌工具参数JSON非法: " + std::string(e.what()));
+            } catch (...) {
+                return ToolResult<std::shared_ptr<parser::json::json_value>>::failure(
+                    error::fail, "内嵌工具参数JSON非法: " + args_json);
+            }
+
+            // 调用 handler：异常一律兜住，绝不穿透到调用方
+            // 空 handler（注册时未提供回调）视同执行异常，避免 std::bad_function_call 语义外泄
+            if (!embedded_handler) {
+                return ToolResult<std::shared_ptr<parser::json::json_value>>::failure(
+                    error::fail, "内嵌工具执行异常: 回调未设置");
+            }
+            std::string embedded_output;
+            try {
+                embedded_output = embedded_handler(args_json);
+            } catch (const std::exception& e) {
+                return ToolResult<std::shared_ptr<parser::json::json_value>>::failure(
+                    error::fail, "内嵌工具执行异常: " + std::string(e.what()));
+            } catch (...) {
+                return ToolResult<std::shared_ptr<parser::json::json_value>>::failure(
+                    error::fail, "内嵌工具执行异常: 未知异常");
+            }
+
+            if (embedded_output.empty()) {
+                return ToolResult<std::shared_ptr<parser::json::json_value>>::failure(
+                    error::fail, "内嵌工具无输出");
+            }
+
+            // 结果必须是与脚本 stdout 同形状的合法 JSON
+            parser::json::json_value embedded_result;
+            try {
+                embedded_result = parser::json::json_value::parse(embedded_output);
+            } catch (...) {
+                return ToolResult<std::shared_ptr<parser::json::json_value>>::failure(
+                    error::fail, "内嵌工具结果不是有效JSON: " + embedded_output);
+            }
+            if (embedded_result.is_null()) {
+                return ToolResult<std::shared_ptr<parser::json::json_value>>::failure(
+                    error::fail, "内嵌工具结果不是有效JSON: " + embedded_output);
+            }
+
+            print(MES::_inf, "<ToolExecutor>内嵌工具 {} 执行成功", tool_name);
+
+            return ToolResult<std::shared_ptr<parser::json::json_value>>::success(
+                std::make_shared<parser::json::json_value>(std::move(embedded_result)));
+        }
+
+        // ── 脚本通道（内嵌未命中时原样沿用）──────────────────────────
         for (auto& tool : tool_list_info) {
             if (tool.name == tool_name) {
                 // 构造 args JSON

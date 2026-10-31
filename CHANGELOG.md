@@ -3,7 +3,31 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.34
-**更新日期**: 2026-10-22
+**更新日期**: 2026-10-31
+
+## [Unreleased] - 2026-10-31（智能体预设框架 AI/agent T1–T9 收口）
+
+> 新子模块 `AI/agent`（静态库 `mylib_ai_agent`）：自流转长跑智能体预设框架——预设装载 → 确定性上下文装配 → 主 LLM 调用（指数退避）→ 标记协议为主 / JSON 封底的双协议输出解析 → 内嵌/脚本工具执行 → 原始事实与记忆摘要**双通道回灌** → 无条件轮转，唯一退出 = 宿主 `stop()`（轮次边界）或模型侧硬错故障停；配套 `AI::tool` 的 `EmbeddedTool` C++ 内嵌工具通道（五个内置工具）、感知纯抽象 + 单文件 CV 隔离、`examples/智能体陪伴/` 控制台 demo、32 用例测试集与全套开发手册。T1–T8 每任务「实现轮 + 只读质量轮」全 PASS，T9 实现轮 PASS；**两级质量轮（T9 + 最终）经用户裁定（2026-10-31）免做**，以文档更新直接收尾。
+
+### ✨ Added
+
+- **feat(ai-agent) · 自流转长跑智能体预设框架**（新增 `include/AI/agent/` 六头 + `src/AI/agent/` 七源，静态库 `mylib_ai_agent`，命名空间 `AI::agent`）：预设装载（exe 目录 `config/character setting.md` + `rule.md` + `example.md`，缺失兜底）→ 上下文装配（渲染逐字节确定性、工具文本按名排序）→ 主 LLM 调用（失败指数退避）→ 双协议输出解析（标记协议为主、JSON 封底、皆败按空输出续转）→ 内嵌/脚本工具执行（内嵌优先、`_war` 提示）→ [工具结果]/[外援回复] 原始事实与 [记忆] 摘要双通道回灌 → 无条件轮转；唯一退出 = 宿主 `stop()`（轮次边界生效）或模型侧硬错故障停（LLM 退避耗尽 / 空摘要重试 3 次耗尽）；单工作线程 + 无界输入队列；主/外援双 `llm_client` 实例（外援可空，未配置一次性 `_war`）；工具块一次流转上限 2、超限强制收束；sleep 内嵌工具自控速（上限钳制）
+- **feat(ai-tool) · 内嵌工具扩展通道**（`include/AI/tool/embedded_tool.hpp` + `tool_executor.{hpp,cpp}` 扩展）：`EmbeddedTool` C++ 内嵌工具与脚本工具并列、同返回形状；`ToolExecutor` 只读清单访问器 + 接受已初始化列表的构造重载（框架构造期 `init_tool_list` 恰一次、全程不重扫）；**脚本工具路径零行为变更**；五个内嵌工具 `user_profile` / `task_list` / `focus_window` / `screen_capture` / `sleep`；感知走 `screen_grabber` / `foreground_prober` 纯抽象，默认适配器单文件 `perception_cv.cpp` 隔离 CV 依赖（focus 默认空 + 一次性 `_war`），screen_capture 图像经 image part 传输、base64 不进文本
+- **feat(examples) · 智能体陪伴控制台 demo**（新增 `examples/智能体陪伴/`，`MYLIB_BUILD_EXAMPLES` 默认 ON）：stdin 插话、每轮回调打印
+- **build · T8 构建接入**：`src/AI/agent/CMakeLists.txt`（条件依赖 CV）+ 根伞状目标 `mylib` 补 `mylib_ai_agent`（顺带补 `mylib_ai_tool`）+ `cmake/InstallRules.cmake` 导出集 + `mylib_modules.h` 登记
+- **test(ai-agent) · 32 用例**（新增 `tests/ai/agent/`：`test_ai_agent` 31 + `test_ai_agent_bridge` 1，FakeClient 注入驱动 agent_loop）：渲染确定性 / 脏输出矩阵 / 工具块上限 / 摘要重试→故障停 / 双通道同渲染 / 记忆滚动 / stop 边界 / 桥接文件唯一性 / min_interval 与 sleep 夹取 / 外援语义 / bat 脚本工具端到端 / 图像 part
+- **docs · 手册全套**：新增 `docs/开发手册/ai/agent/` 八份（README、01_architecture、preset、context_builder、output_parser、perception、embedded_tools、agent，按 ui/Window 八节结构）+ `docs/开发手册/ai/tool/03_embedded_tools.md`，并同步 `ai/tool` 架构与 README 两处
+
+### 📊 验证
+
+- T1–T8 每任务「实现轮 + 只读质量轮」**全 PASS**；T9 实现轮 PASS（库源码零改动，改动仅 `tests/ai/agent/*` 七个新文件 + `tests/ai/CMakeLists.txt` 的 `add_subdirectory(agent)`）
+- 实测 `test_ai_agent` **[PASSED] 31**、`test_ai_agent_bridge` **[PASSED] 1**；回归 `test_ai_tool` **[PASSED] 10**、`test_ai_tool_init` **[PASSED] 5**；`mylib_ai_agent` 编译通过
+- **两级质量轮（T9 + 最终）经用户裁定（2026-10-31）免做**——父会话通道确认，以本段文档更新直接收尾
+
+### 📌 挂账 / 注意
+
+- T9 三条未完成项：① py 格式脚本工具 agent 端到端未跑（`init_tool_list` 对 py 要建 venv + pip，重且可能联网；执行链路由 bat 用例端到端覆盖）；② sleep 默认上限 60000 未做 60 秒实测（改用注入 cap=100 验证夹取语义与回报值）；③ 默认 focus_window 适配器一次性 `_war` 未单测（用例统一注入 fake prober）
+- 另有一份内容级 P2 台账（T4–T7 手册措辞、`examples/智能体陪伴` `clip()` substr 按字节截断破坏 UTF-8、mylib_office 残留三处）留后续批次处理
 
 ## [Unreleased] - 2026-10-25（CQGLW_TAA behavior_rev 版本锚 + 配置键表归位）
 

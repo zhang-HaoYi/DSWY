@@ -36,6 +36,8 @@ set(MYLIB_ALL_TARGETS
     mylib_ai_neural_network
     mylib_ai_network
     mylib_ai_network_gpu
+    mylib_ai_tool
+    mylib_ai_agent
     mylib_CV
     mylib_rhi
     mylib_rhi_dx12
