@@ -3,7 +3,7 @@
 > **模块文件**：`include/AI/neural_network/versioning/onnx/graph_ir.h` + `src/AI/neural_network/versioning/onnx/graph_ir.cpp`（中间图表示 + 内部算子⇄标准算子映射表）与 `include/AI/neural_network/versioning/onnx/standard_exporter.h` + `src/AI/neural_network/versioning/onnx/standard_exporter.cpp`（标准子图展开与落盘）；出口在 [../checkpoint_io.md §5.7](../checkpoint_io.md)。
 > **职责**：把**内部融合图**（一算子一节点、`domain=mylib`）另行展开成一张**纯标准 ONNX 算子图**：`c2f`/`sppf`/`detect_head`/`conv_bn_silu` 拆成标准子图、完成权重重排（含 BN 恒等化）与 DFL 表达、写出 float/int/string/ints 属性，并保证 `graph.input/graph.output` 带 dims 与 elem_type。
 > **相关手册**：[../checkpoint_io.md](../checkpoint_io.md)（双形态出口与 metadata 键）、[onnx_selfdesc.md](onnx_selfdesc.md)（属性映射表，本模块的属性取值同源）、[onnx_network_config.md](onnx_network_config.md)（融合图的单 onnx 重建）、[../../ultralytics_model_loading.md](../../ultralytics_model_loading.md)（官方权重转载约定：BN 恒等、DFL 丢弃、权重重排）
-> **验收用例**：`tests/ai/neural_network/test_onnx_standard_export.cpp`（6 个用例）
+> **验收用例**：`tests/ai/neural_network/test_onnx_standard_export.cpp`（7 个用例；其中依赖真实模型的 2 个在资产缺失时显式 skip，见 §10）
 
 ## 目录
 
@@ -25,7 +25,7 @@ T1 补全了**内部融合图**的自描述（每个节点写属性、图输入�
 
 三条纪律：
 
-1. **只读算子**（方案 C1）：所有结构参数取活算子的公开访问器，权重取 `Parameter`，BN 统计取 `running_mean()/running_var()`；不调用 `forward/backward`、不写任何算子成员 ⇒ 对推理/训练数值行为零影响；
+1. **只读算子**（方案 C1）：结构参数优先取活算子的公开访问器（`kernel_size/stride/padding` 等），权重取 `Parameter`，BN 统计取 `running_mean()/running_var()`；活算子没有访问器的字段（`c2f.shortcut`、`activation.negative_slope`）按规则 2 只认 `OperatorConfig`。不调用 `forward/backward`、不写任何算子成员 ⇒ 对推理/训练数值行为零影响；
 2. **不猜**：活算子没有访问器的字段（`c2f.shortcut`、`activation.negative_slope`）只认同名 `OperatorConfig`，缺失时**拒绝导出**（`invalid_argument`）而不是填默认值 —— 猜错 `shortcut` 会让标准图多/少一个 `Add`，产出"看起来成功、拓扑却与融合图不同"的产物，比报错危险得多；
 3. **不静默丢弃**：未登记的内部类型、无法静态展开的类型（`attention`/`composite`/`_channel_slice`/布局适配器）一律返回 `error_code::unsupported`（消息含类型名与登记入口），绝不写半张图。
 
@@ -80,7 +80,7 @@ T1 补全了**内部融合图**的自描述（每个节点写属性、图输入�
 
 | op_type | form | 展开涉及的标准算子 | 需 config | T3 可识别 | 说明 |
 |---------|------|--------------------|-----------|-----------|------|
-| `conv2d` | direct | `Conv` | 否 | 是 | 权重库内 `[O,I*K*K]` → 标准 `[O,I,K,K]` + 偏置 `[O]`；`kernel_shape/strides/pads/dilations/group` 取活算子 |
+| `conv2d` | direct | `Conv` | 否 | 是 | 权重库内 `[O,I*K*K]` → 标准 `[O,I,K,K]` + 偏置 `[O]`；`kernel_shape/strides/pads` **取自活算子**；`dilations` 恒 `{1,1}`、`group` 恒 `1` —— 库内 `Conv2dOperator` 只有 `in/out/kernel/stride/padding` 五个字段，没有 dilation/group，不支持膨胀/分组卷积 |
 | `batch_norm` | direct | `BatchNormalization` | 否 | 是 | `(X, γ, β, μ, σ²)`；`epsilon/momentum` 取活算子 |
 | `max_pool2d` | direct | `MaxPool` | 否 | 是 | `kernel_shape/strides/pads/ceil_mode=0` |
 | `avg_pool2d` | direct | `AveragePool` | 否 | 是 | 另带 `count_include_pad=0`（分母只计窗口内有效元素） |
@@ -99,6 +99,14 @@ T1 补全了**内部融合图**的自描述（每个节点写属性、图输入�
 | `_channel_slice` | unsupported | — | — | 否 | 切片区间由 `forward` 期 `set_slice` 下发，不在算子状态里，无法静态写 `Slice` 参数 |
 | `_layout_adaptor_image_to_seq` | unsupported | — | — | 否 | `Reshape` 需要上游通道数 C，活算子不保存 |
 | `_layout_adaptor_seq_to_image` | unsupported | — | — | 否 | `Reshape` 需要目标 H/W，活算子不保存 |
+
+**关于 `需 config` / `T3 可识别` 两列**：它们对应 `op_expand_rule::required_config` 与 `recognisable`，是**导出侧声明、T3 识别侧将消费**的元数据（T3 按 `recognisable` 决定是否按该行规则反向匹配，并据此选择规则入口）。当前这两个字段**不由运行期代码读取**，其与真实行为的一致性靠**断言绑定**而非运行期驱动：`test_onnx_standard_export::config_requirement_matches_real_export_behavior` 用「人工期望表 ⇄ 表字段」+「对每类 direct 算子实测无 config 上下文能否导出」双向钉死（`onnx_export.md §8.5`）。
+
+`required_config` 是**三值枚举**而不是布尔，因为需求随激活种类而变：
+
+- `never`：展开所需字段全部来自活算子，config 可有可无；
+- `always`：任何结构下缺同名 `OperatorConfig` 都拒绝展开（`c2f.shortcut`）；
+- `activation_leaky`：**仅** `activation(leaky_relu)` 需要 `negative_slope`，`relu/sigmoid/tanh` 不需要 —— 用布尔会把「按种类区分」压成「整类需要/整类不需要」，T3 按字段驱动识别时判错。
 
 ### 3.2 `detect_head` 的展开（官方语义）
 
@@ -225,16 +233,16 @@ Concat(dbox, cls, axis=1)                        = output0 [N, 4+nc, ΣHW]
 | `Softmax` | 1 | 1 | ✅ 单份 DFL |
 | `Split` | 8 | 8 | ✅ 8 个 C2f 的 chunk(2) |
 | `MaxPool` | 3 | 3 | ✅ SPPF 三连池化 |
-| `Reshape` | 8 | 8 | 巧合相等（构成不同：本图 = 每尺度 reg/cls 展平 6 + reg 重排 1 + dfl 出 1；源侧另有 anchor 生成段） |
+| `Reshape` | 8 | 8 | ✅ **两侧构成相同**：每尺度 reg/cls 展平 6（源 #181/#189/#197 + #209/#217/#225）+ DFL 入 #228 + DFL 出 #234；官方 anchor 生成段**不含** `Reshape` |
 | `Resize` | 2 | 2 | ✅ 两次上采样 |
-| `Mul` | 57 | 60 | 差 3 = 官方 decode 段逐尺度 `dbox × stride` |
-| `Concat` | 16 | 17 | 差 1 = 官方先按尺度拼 `dbox|cls` 再跨尺度拼 |
-| `Add` | 6 | 9 | 差 3 = 官方 anchor/dist2bbox 段的加法 |
-| `Transpose` | 1 | 2 | 差 1 = 官方 anchor 生成的转置 |
+| `Mul` | 57 | 60 | 差 3 = 官方 decode 段三个 `Mul`：#244 `/model.22/Mul`、#247 `/model.22/Mul_1`（**Slice 起止索引算术**，喂 #245/#248 的 `Slice`）+ #259 `/model.22/Mul_2`（dist2bbox 结果 × stride 常量）；本图不做 decode 段 |
+| `Concat` | 16 | 17 | 差 1 = #257 `/model.22/Concat_2`（dist2bbox 的 `cat(c_xy, wh)`）；本图的 3 次在检测头内：reg 跨尺度拼接、cls 跨尺度拼接、`dbox` 与 `cls` 拼接 |
+| `Add` | 6 | 9 | 差 3 = 官方 anchor/dist2bbox 段：#240 `/model.22/Add`（`Shape`/`Gather` 后的 +1 索引算术，算出 `Slice` 起点）、#252 `Add_1`（anchor 网格常量 + 切片距离）、#253 `Add_2`（dist2bbox 的 x1+x2 / y1+y2 分子） |
+| `Transpose` | 1 | 2 | 差 1 = **两个 Transpose 都在 DFL 段**（#229 `/model.22/dfl/Transpose` 与 #231 `Transpose_1`）；本图用**一个**等价表达（`Reshape→Transpose([0,2,1,3])→Softmax(axis=1)`，把 `reg_max` 直接放到通道位，省掉第二次转置） |
 | `BatchNormalization` | 57 | 0 | 源侧 BN 已熔进 `Conv`；本图写恒等四元组（§6） |
 | `Constant`/`Div`/`Gather`/`Shape`/`Slice`/`Sub` | 0 | 22/2/1/1/2/2 | 官方 anchor/stride 生成段（纯常量推导），本模块不产出 |
 
-硬断言：`Conv` / `Sigmoid` / `Softmax` / `Split` / `MaxPool` 五项**与源逐项相等**；其余差异项只打印、并入上表台账。两侧直方图都必须 ⊆ §3.4 的允许集合。
+硬断言（2026-11-01 修复轮起，全部逐项断言，不再"只打印"）：`Conv`/`Sigmoid`/`Softmax`/`Split`/`MaxPool` 与源逐项相等；`Mul`/`Add`/`Concat`/`Transpose` 分别为源 −3 / −3 / −1 / −1，`Reshape` 与源相等，`BatchNormalization` = 本模型 BN 个数，`Constant/Div/Gather/Shape/Slice/Sub` 恒 0；总量满足「源节点 = 本图 − 恒等 BN + anchor 生成段 + decode 差额」。此外，本表引用的源节点号（#228/#229/#231/#234/#240/#244/#247/#252/#253/#257/#259）由同一用例逐条断言 `op_type` 与节点名，手册与图一旦脱节即红。两侧直方图都必须 ⊆ §3.4 的允许集合。
 
 ### 8.2 参数量逐项差额账
 
@@ -282,6 +290,19 @@ Concat(dbox, cls, axis=1)                        = output0 [N, 4+nc, ΣHW]
 - 5,796 = `(4×16 + 5) × (8² + 4² + 2²)`，与 T1「声明 dims == 真实前向元素数」的断言一致；
 - 标准图同时落地且可被自家 parser 读回、拓扑有序。
 
+### 8.5 映射表 config 字段的断言绑定（不是运行期驱动）
+
+质量轮观察③：`op_expand_rule::required_config` / `recognisable` 全仓无代码读取，且 `activation` 曾被标成布尔 `false`，而实现里 `leaky_relu` 必须读 `negative_slope`。修复口径（不引入"读表驱动导出"的新机制）：把字段改成**准确的声明**并用用例绑定真实行为：
+
+| 层 | 内容 | 机制 |
+|----|------|------|
+| 声明 | `required_config` 改三值枚举 `config_requirement{never, always, activation_leaky}`；`activation` 取 `activation_leaky`，`c2f` 取 `always`，其余 `never` | `graph_ir.h/.cpp` 的 `op_expand_table()` |
+| 语义判定 | `expand_needs_config(rule, kind)` / `expand_needs_config(op_type, kind)`：把声明与 `activation` 具体种类结合成布尔；T3 识别侧应消费本函数，不要自己按 form/类型名猜 | `graph_ir.h/.cpp`；**导出实现不读它** |
+| 绑定（人工期望） | 人工期望表（不读被测表）逐类型+激活种类对照 `expand_needs_config`；表里每个已登记展开类型都必须出现在期望表中 | `config_requirement_matches_real_export_behavior` |
+| 绑定（真实行为） | 对**全部 direct 类型**做单算子导出（`ctx=nullptr`）：`conv2d/batch_norm/max_pool2d/avg_pool2d/concat/upsample/dense/_elementwise_add` 与 `activation(relu/sigmoid/tanh)` 必须成功；`activation(leaky_relu)` 必须 `invalid_argument`（消息含 `negative_slope`），补上 config 后成功且写出 `alpha`；`c2f` 无 config 必须 `invalid_argument`（消息含 `shortcut`），补上 config 后成功 | 同上用例 |
+
+因此：**导出侧行为没有变**（仍按各分支自己取 config），字段一致性由用例机器校验 —— 将来谁把 `activation` 改回布尔语义、或让某 direct 类型偷偷依赖 config，都会立刻红。`recognisable` 的当前判据是「已登记展开（form ≠ unsupported） ⇔ true」；unsupported 类型同时断言 `required_config == never`。
+
 ## 9. API 参考
 
 ```cpp
@@ -322,6 +343,14 @@ mylib::result<std::string> export_standard_graph(
 ```cpp
 const std::vector<op_expand_rule>& op_expand_table();
 const op_expand_rule* find_op_expand_rule(const std::string& op_type);
+
+// required_config 的三值语义（T3 识别侧消费；导出实现不读）
+const char* config_requirement_name(config_requirement r);
+bool expand_needs_config(const op_expand_rule& rule,
+                         activation_kind kind = activation_kind::none);
+bool expand_needs_config(const std::string& op_type,
+                         activation_kind kind = activation_kind::none);
+
 mylib::result<std::vector<std::string>> expand_sequence(const std::string& op_type,
                                                        const expand_shape& shape);
 const std::vector<std::string>& allowed_std_ops();
@@ -370,14 +399,17 @@ auto r = CheckpointIO::save_onnx(dag->operators, "model.onnx", nullptr, &ctx);
 5. **`c2f.shortcut` 依赖 config**：同上，缺则 `invalid_argument`；
 6. **`block_order` 只影响融合图**：标准图固定 `dbox | cls` 顺序，`cls_first/reg_first` 不下发；
 7. **标准图的 `value_info` 只写图输入/输出**：中间张量不补（外部工具按算子 shape inference 自行推导；本模块不做 shape inference）；
-8. **非 float 权重不支持**：本轮 initializer 只写 float32（库内权重/统计/锚点全是 float），int64 仅用于 `Reshape` 形状参数这类结构张量。
+8. **非 float 权重不支持**：本轮 initializer 只写 float32（库内权重/统计/锚点全是 float），int64 仅用于 `Reshape` 形状参数这类结构张量；
+9. **真实模型资产不在库内 ⇒ 相关用例显式 skip**：`tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx`（源 ultralytics，12.8 MB）与 `examples/yolov8_demo/res/models/yolov8n-office/`（本模型）都被 `.gitignore` 的 `res/` 规则忽略，**clean clone 必然缺失**。`test_onnx_standard_export` 中 `ultralytics_histogram_param_accounting_and_dfl_anchor` 与 `weights_bit_equal_to_source_ultralytics` 依赖它们：资产缺失时打印
+   `[SKIP] 真实模型不存在：<路径>（该文件未入库，需要时从备份/训练产物放入）` 后正常返回 —— **不硬红、也不伪造断言通过**（该用例的断言未执行）；资产就位时跑完全部断言。需要完整验收时，把上述文件（或其目录）放回原路径即可，不需改代码。
 
 ## 11. 维护须知
 
 改「内部 → 标准」规则的**唯一入口**是 `graph_ir.cpp` 的 `op_expand_table()` 与 `expand_sequence()`：
 
-1. 新算子类型：先在 `op_expand_table()` 登记（`form` + `std_ops` + `note`），再到 `expand_sequence()` 加序列分支，最后在 `standard_exporter.cpp` 的 `expand_one()` 加实现分支；
+1. 新算子类型：先在 `op_expand_table()` 登记（`form` + `std_ops` + `required_config` + `note`），再到 `expand_sequence()` 加序列分支，最后在 `standard_exporter.cpp` 的 `expand_one()` 加实现分支；
 2. 改展开序列必须同时递增 `kStdExportSchemaVersion`（它随标准图 metadata `mylib_std_schema` 落盘）；
 3. 新引入的标准算子必须加进 `allowed_std_ops()`，否则用例会判"越界算子"；
-4. 跑 `test_onnx_standard_export`：`expand_sequence_matches_every_emitted_node`（导出与表逐项一致）、`rule_table_covers_all_types_and_unsupported_fail_loudly`（覆盖 + 报错）、`standard_graph_parses_and_is_topological`（读回 + 拓扑）会立刻抓到漂移；
+4. 跑 `test_onnx_standard_export`：`expand_sequence_matches_every_emitted_node`（导出与表逐项一致）、`rule_table_covers_all_types_and_unsupported_fail_loudly`（覆盖 + 报错）、`config_requirement_matches_real_export_behavior`（`required_config` 声明 ⇄ 真实导出行为）、`standard_graph_parses_and_is_topological`（读回 + 拓扑）会立刻抓到漂移；
 5. 涉及权重布局变化时，同步 `conv_weight_to_onnx()` / `conv_weight_from_onnx()`，并跑 `weights_bit_equal_to_source_ultralytics`（逐位对拍，不会漏）。
+6. 新增内部算子类型时还要同步 `config_requirement_matches_real_export_behavior` 的人工期望表 —— 该用例会要求「表里每个已登记展开类型都在期望表出现」，漏了即红。

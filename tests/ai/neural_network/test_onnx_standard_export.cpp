@@ -11,14 +11,19 @@
 //    → `ultralytics_histogram_param_accounting_and_dfl_anchor`：与仓内真实
 //      `tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx` 对拍；允许集合的依据写
 //      在 `graph_ir::allowed_std_ops()` 与 `onnx_export.md §3.4`；参数量断言写成对**本模型
-//      自己**的结构恒等式（不是把数字调松），并逐项打印与源 3,151,904 的差额账；
+//      自己**的结构恒等式（不是把数字调松），并逐项断言与源的差额账（§8.1 的每个 delta
+//      与引用的源节点号都在这里机器校验）；
 // 3. **权重重排后与源 ultralytics 张量逐位相等**
 //    → `weights_bit_equal_to_source_ultralytics`：用自家 parser 读源 initializer，
 //      与本模型标准图按名字抽样逐位（std::memcmp）比对；
-// 4. **双形态并存不破坏 T1 断言**
+// 4. **映射表 config 声明与真实导出行为绑定**（质量轮观察③）
+//    → `config_requirement_matches_real_export_behavior`：人工期望表 vs
+//      `op_expand_rule::required_config`；并对 direct 类型真实调用导出（ctx=nullptr）
+//      证明只有 activation(leaky_relu) 与 c2f 必须读 config，其余不读；
+// 5. **双形态并存不破坏 T1 断言**
 //    → `dual_form_keeps_fused_form_and_forward`：融合图仍可 `load_network_config_from_onnx`
 //      重建 → 建网 → 载权重 → 前向；与「直接用原 config」的前向输出 ≤1e-5；
-// 5. **展开规则不漂移**（T2 自身的一致性要求，非质量门原文）
+// 6. **展开规则不漂移**（T2 自身的一致性要求，非质量门原文）
 //    → `expand_sequence_matches_every_emitted_node`：逐内部算子比对实际产出的标准算子
 //      序列与 `graph_ir::expand_sequence`；
 //    → `rule_table_covers_all_types_and_unsupported_fail_loudly`：映射表覆盖 T1 属性表的
@@ -26,6 +31,11 @@
 //
 // 全部用例只读仓内样板文件、零外部依赖（方案 C6：不引入 onnxruntime），临时产物写在
 // CWD（`tmp_onnx_std*`），tear_down 清理。
+//
+// **真实模型依赖与 skip 语义**：上面第 2、3 条用例读的 `yolov8n.onnx` 与 office 模型目录
+// 位于 `.gitignore` 的 `res/` 规则下，**不入库**（clean clone 必然没有）。缺失时这两个用例
+// 打印 `[SKIP] 真实模型不存在：<路径>（该文件未入库，需要时从备份/训练产物放入）` 后正常
+// 返回：不硬红、也不算"通过"（不执行任何断言）。资产就位时照旧跑完全部断言。
 
 #include "debug/test.hpp"
 
@@ -34,12 +44,19 @@
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/inference/inference_engine.h"
+#include "AI/neural_network/operators/activation_operator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/c2f_operator.h"
 #include "AI/neural_network/operators/channel_slice_operator.h"
 #include "AI/neural_network/operators/composite_operator.h"
+#include "AI/neural_network/operators/concat_operator.h"
+#include "AI/neural_network/operators/conv2d_operator.h"
+#include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
+#include "AI/neural_network/operators/elementwise_add_operator.h"
+#include "AI/neural_network/operators/pooling_operator.h"
 #include "AI/neural_network/operators/silu_operator.h"
+#include "AI/neural_network/operators/upsample_operator.h"
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/runtime/dag_builder.h"
 #include "AI/neural_network/versioning/checkpoint_io.h"
@@ -99,11 +116,36 @@ std::string source_path(const std::string& rel) {
     return std::string(SOURCE_DIR) + "/" + rel;
 }
 
-// 仓内真实 ultralytics 样板（只读）
+// 仓内真实 ultralytics 样板（只读；**不在库内**：`.gitignore` 的 `res/` 规则忽略，
+// clean clone 必然缺失 ⇒ 依赖它的用例显式 skip，不硬红也不伪造断言）
 const char* kSourceUltralytics =
     "tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx";
-// 库内已转载的 yolov8n（外部官方模型，只读；权重即源权重，BN 已恒等化）
+// 库内已转载的 yolov8n（外部官方模型，只读；同样被 `res/` 忽略）
 const char* kOfficeDir = "examples/yolov8_demo/res/models/yolov8n-office";
+
+// 真实模型依赖探测（本仓既有 skip 口径：打印明确原因后 return，不计失败）。
+// 返回 true = 全部依赖就位，用例照常跑完；false = 已打印缺失路径，调用方直接 return。
+bool require_real_models() {
+    const std::string needed[] = {
+        source_path(kSourceUltralytics),
+        source_path(std::string(kOfficeDir) + "/yolov8n-office.onnx"),
+        source_path(std::string(kOfficeDir) + "/yolov8n-office_config.json"),
+    };
+    bool all_present = true;
+    for (const auto& p : needed) {
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec)) {
+            std::cout << "[SKIP] 真实模型不存在：" << p
+                      << "（该文件未入库，需要时从备份/训练产物放入）" << std::endl;
+            all_present = false;
+        }
+    }
+    if (!all_present) {
+        std::cout << "[SKIP] 本用例的断言未执行（真实模型资产缺失，不是通过、也不是失败）"
+                  << std::endl;
+    }
+    return all_present;
+}
 
 // 张量元素数
 size_t tensor_elems(const parser::onnx::tensor& t) {
@@ -599,9 +641,187 @@ DEBUG_TEST_F(onnx_std_fixture, rule_table_covers_all_types_and_unsupported_fail_
 }
 
 // ==============================================================================
-// 4. 与源 ultralytics 对拍：直方图允许集 / 参数量差额账 / DFL 锚点
+// 4. 映射表的 config 声明与真实导出行为绑定（required_config / recognisable）
+// ==============================================================================
+// 质量轮观察③：`required_config` / `recognisable` 全仓无运行期读取，且 activation 的
+// `required_config=false` 与实现（leaky_relu 必须读 config 的 negative_slope）矛盾。
+// 本用例把三件事钉死：
+//   ① 人工期望表（不读被测表）→ 表字段若再退化成布尔/写错种类，立刻红；
+//   ② 真实导出行为：**全部 direct 类型**在无 config 上下文（ctx=nullptr）下必须能导出，
+//      唯 activation(leaky_relu) 必须 invalid_argument，补上 config 后成功；
+//   ③ c2f：无 config → invalid_argument（shortcut 无法派生），补上 config 后成功。
+// 这样「表说不需要、实现却要」或反之的漂移都能被抓到，而不是靠字段自证。
+DEBUG_TEST_F(onnx_std_fixture, config_requirement_matches_real_export_behavior) {
+    using onnx_std::activation_kind;
+    using onnx_std::config_requirement;
+    using onnx_std::expand_form;
+
+    // ── ① 人工期望（按类型 + 激活种类；表漂移即红）──
+    struct expected_rule {
+        const char* type;
+        bool need_config;
+        activation_kind kind;   // 仅 activation 有意义
+    };
+    const expected_rule expected[] = {
+        {"conv2d", false, activation_kind::none},
+        {"batch_norm", false, activation_kind::none},
+        {"max_pool2d", false, activation_kind::none},
+        {"avg_pool2d", false, activation_kind::none},
+        {"concat", false, activation_kind::none},
+        {"upsample", false, activation_kind::none},
+        {"dense", false, activation_kind::none},
+        {"_elementwise_add", false, activation_kind::none},
+        {"silu", false, activation_kind::none},
+        {"activation", false, activation_kind::relu},
+        {"activation", false, activation_kind::sigmoid},
+        {"activation", false, activation_kind::tanh},
+        {"activation", true, activation_kind::leaky_relu},
+        {"conv_bn_silu", false, activation_kind::none},
+        {"c2f", true, activation_kind::none},
+        {"sppf", false, activation_kind::none},
+        {"detect_head", false, activation_kind::none},
+    };
+    for (const auto& e : expected) {
+        const auto* rule = onnx_std::find_op_expand_rule(e.type);
+        if (!rule) {
+            std::cout << "[期望类型未登记] " << e.type << std::endl;
+            DEBUG_EXPECT_TRUE(false);
+            continue;
+        }
+        const bool table_need = onnx_std::expand_needs_config(*rule, e.kind);
+        if (table_need != e.need_config) {
+            std::cout << "[config 声明漂移] " << e.type
+                      << " kind=" << static_cast<int>(e.kind)
+                      << " 表=" << onnx_std::config_requirement_name(rule->required_config)
+                      << " 期望 need=" << (e.need_config ? "true" : "false") << std::endl;
+        }
+        DEBUG_EXPECT_EQ(table_need, e.need_config);
+    }
+    // 表里每个「已登记展开」类型都必须在人工期望表出现：新增类型忘声明 config 语义即红。
+    // unsupported 类型不参与展开，恒 never 且不可识别。
+    for (const auto& rule : onnx_std::op_expand_table()) {
+        if (rule.form == expand_form::unsupported) {
+            DEBUG_EXPECT_TRUE(rule.required_config == config_requirement::never);
+            DEBUG_EXPECT_TRUE(!rule.recognisable);
+            continue;
+        }
+        DEBUG_EXPECT_TRUE(rule.recognisable);   // 已登记展开 = 计划可反向识别（T3 侧消费）
+        bool covered = false;
+        for (const auto& e : expected) {
+            if (std::string(e.type) == rule.op_type) covered = true;
+        }
+        if (!covered) std::cout << "[人工期望表缺类型] " << rule.op_type << std::endl;
+        DEBUG_EXPECT_TRUE(covered);
+    }
+
+    // ── ② 真实导出行为：direct 类型（无 config 上下文）──
+    auto expect_no_config_ok = [](const char* label, std::shared_ptr<OperatorBase> op) {
+        auto built = onnx_std::build_standard_graph({op}, nullptr);
+        if (!built.ok()) {
+            std::cout << "[direct 无 config 导出失败] " << label << "：" << built.message()
+                      << std::endl;
+        }
+        DEBUG_EXPECT_TRUE(built.ok());
+    };
+    expect_no_config_ok("conv2d", std::make_shared<operators::Conv2dOperator>(3, 8, 3, 1, 1));
+    expect_no_config_ok("batch_norm", std::make_shared<operators::BatchNormOperator>(8));
+    expect_no_config_ok("max_pool2d", std::make_shared<operators::MaxPoolOperator>(3, 1, 1));
+    expect_no_config_ok("avg_pool2d", std::make_shared<operators::AvgPoolOperator>(3, 1, 1));
+    expect_no_config_ok("concat", std::make_shared<operators::ConcatOperator>(1));
+    expect_no_config_ok("upsample", std::make_shared<operators::UpsampleOperator>(2, "nearest"));
+    expect_no_config_ok("dense", std::make_shared<operators::DenseOperator>(8, 4));
+    expect_no_config_ok("_elementwise_add", std::make_shared<operators::ElementwiseAddOperator>());
+    expect_no_config_ok("activation(relu)",
+                        std::make_shared<operators::ActivationOperator>(
+                            operators::ActivationType::RELU));
+    expect_no_config_ok("activation(sigmoid)",
+                        std::make_shared<operators::ActivationOperator>(
+                            operators::ActivationType::SIGMOID));
+    expect_no_config_ok("activation(tanh)",
+                        std::make_shared<operators::ActivationOperator>(
+                            operators::ActivationType::TANH));
+
+    // ── ③ activation(leaky_relu)：无 config 必须拒绝，补上 config 必须成功 ──
+    auto leaky = std::make_shared<operators::ActivationOperator>(
+        operators::ActivationType::LEAKY_RELU);
+    auto leaky_no_cfg = onnx_std::build_standard_graph({leaky}, nullptr);
+    DEBUG_EXPECT_TRUE(!leaky_no_cfg.ok());
+    DEBUG_EXPECT_TRUE(leaky_no_cfg.error() == mylib::error_code::invalid_argument);
+    if (leaky_no_cfg.ok() || leaky_no_cfg.message().find("negative_slope") == std::string::npos) {
+        std::cout << "[leaky 缺 config 的错误消息] " << leaky_no_cfg.message() << std::endl;
+    }
+    DEBUG_EXPECT_TRUE(leaky_no_cfg.message().find("negative_slope") != std::string::npos);
+    {
+        NetworkConfig cfg;
+        OperatorConfig act_cfg = oc("activation", "act_leaky");
+        act_cfg.params["negative_slope"] = 0.1f;
+        cfg.operators.push_back(act_cfg);
+        std::vector<std::string> names{"act_leaky"};
+        std::vector<Connection> conns;
+        OnnxSaveContext ctx;
+        ctx.config = &cfg;
+        ctx.operator_names = &names;
+        ctx.connections = &conns;
+
+        auto leaky_ok = onnx_std::build_standard_graph({leaky}, &ctx);
+        DEBUG_EXPECT_TRUE(leaky_ok.ok());
+        if (leaky_ok.ok()) {
+            bool found = false;
+            float alpha = -1.0f;
+            for (const auto& n : leaky_ok.value().nodes) {
+                if (n.op_type != "LeakyRelu") continue;
+                found = true;
+                for (const auto& a : n.attributes) {
+                    if (a.name == "alpha") alpha = a.f;
+                }
+            }
+            DEBUG_EXPECT_TRUE(found);
+            DEBUG_EXPECT_FLOAT_EQ(alpha, 0.1f, 1e-6f);
+        }
+    }
+
+    // ── ④ c2f：required_config=always 的两面（缺 config 拒绝 / 有 config 成功）──
+    auto c2f = std::make_shared<operators::C2fOperator>();
+    OperatorConfig c2f_cfg = oc("c2f", "c2f_x");
+    c2f_cfg.params["in_channels"] = 8;
+    c2f_cfg.params["out_channels"] = 8;
+    c2f_cfg.params["n"] = 1;
+    c2f_cfg.params["shortcut"] = true;
+    DEBUG_EXPECT_TRUE(c2f->setup(c2f_cfg).ok());
+    auto c2f_no_cfg = onnx_std::build_standard_graph({c2f}, nullptr);
+    DEBUG_EXPECT_TRUE(!c2f_no_cfg.ok());
+    DEBUG_EXPECT_TRUE(c2f_no_cfg.error() == mylib::error_code::invalid_argument);
+    DEBUG_EXPECT_TRUE(c2f_no_cfg.message().find("shortcut") != std::string::npos);
+    {
+        NetworkConfig cfg;
+        cfg.operators.push_back(c2f_cfg);
+        std::vector<std::string> names{"c2f_x"};
+        std::vector<Connection> conns;
+        OnnxSaveContext ctx;
+        ctx.config = &cfg;
+        ctx.operator_names = &names;
+        ctx.connections = &conns;
+        auto c2f_ok = onnx_std::build_standard_graph({c2f}, &ctx);
+        DEBUG_EXPECT_TRUE(c2f_ok.ok());
+        if (!c2f_ok.ok()) std::cout << "[c2f 有 config 仍失败] " << c2f_ok.message() << std::endl;
+        if (c2f_ok.ok()) {
+            // shortcut=true ⇒ 每 block 一个 Add（n=1 ⇒ Add×1）
+            size_t adds = 0;
+            for (const auto& n : c2f_ok.value().nodes) {
+                if (n.op_type == "Add") ++adds;
+            }
+            DEBUG_EXPECT_EQ(adds, static_cast<size_t>(1));
+        }
+    }
+}
+
+// ==============================================================================
+// 5. 与源 ultralytics 对拍：直方图允许集 / 参数量差额账 / DFL 锚点
 // ==============================================================================
 DEBUG_TEST_F(onnx_std_fixture, ultralytics_histogram_param_accounting_and_dfl_anchor) {
+    // 依赖真实模型（源 ultralytics + 已转载 office 模型）：缺失时显式 skip（见 require_real_models）
+    if (!require_real_models()) return;
+
     office_model m;
     DEBUG_EXPECT_TRUE(m.load());
     if (!m.dag) return;
@@ -642,21 +862,111 @@ DEBUG_TEST_F(onnx_std_fixture, ultralytics_histogram_param_accounting_and_dfl_an
     DEBUG_EXPECT_EQ(hget(ours, "Sigmoid"), hget(src_hist, "Sigmoid"));
     DEBUG_EXPECT_EQ(hget(ours, "Split"), hget(src_hist, "Split"));
     DEBUG_EXPECT_EQ(hget(ours, "MaxPool"), hget(src_hist, "MaxPool"));
-    // 只做记录、不做断言的差异项（官方 decode 段多出的算子）
-    std::cout << "[直方图对照] Mul 本图=" << hget(ours, "Mul") << " 源=" << hget(src_hist, "Mul")
-              << " | Concat 本图=" << hget(ours, "Concat") << " 源=" << hget(src_hist, "Concat")
-              << " | Reshape 本图=" << hget(ours, "Reshape") << " 源=" << hget(src_hist, "Reshape")
-              << " | Add 本图=" << hget(ours, "Add") << " 源=" << hget(src_hist, "Add")
-              << " | BatchNormalization 本图=" << hget(ours, "BatchNormalization") << " 源=0"
-              << std::endl;
 
-    // ── ③ 参数量：对「本模型自己」的结构恒等式 + 与源的逐项差额账 ──
-    const size_t param_elems = model_param_elements(m.dag->operators);
+    // ── ②' 差异项也写成断言（质量轮观察①：手册 §8.1 的数字一漂移就红）──
+    // 已知差额逐项归因到源图 decode/anchor 段（节点号见 onnx_export.md §8.1 与本用例 ②''）：
+    //   Mul       −3 = #244/#247（Slice 起止索引算术）+ #259（dbox × strides）
+    //   Add       −3 = #240/#252（anchor 索引算术）+ #253（dist2bbox 中心 x1+x2 / y1+y2）
+    //   Concat    −1 = #257（dist2bbox 的 cat(c_xy|wh)）
+    //   Transpose −1 = #231（DFL 段第二个 Transpose；本图只用一次转置）
+    //   Reshape    0（两侧构成相同：6 展平 + DFL 入 #228 + DFL 出 #234）
+    // 另加 57 个恒等 BN（源侧 BN 已熔进 Conv，源直方图里 BN 为 0）。
     size_t bn_channels = 0, bn_count = 0;
     for (const auto& op : m.dag->operators) {
         if (op) walk_bn(*op, bn_channels, bn_count);
     }
     DEBUG_EXPECT_TRUE(bn_count > 0);
+
+    size_t ours_total = 0;
+    for (const auto& kv : ours) ours_total += kv.second;
+    const size_t src_total_nodes = sgp->node.size();
+    const size_t src_anchor_family = hget(src_hist, "Constant") + hget(src_hist, "Div") +
+                                     hget(src_hist, "Gather") + hget(src_hist, "Shape") +
+                                     hget(src_hist, "Slice") + hget(src_hist, "Sub");
+    const size_t kMulDelta = 3;
+    const size_t kAddDelta = 3;
+    const size_t kConcatDelta = 1;
+    const size_t kTransposeDelta = 1;
+    const size_t kDecodeDeltas = kMulDelta + kAddDelta + kConcatDelta + kTransposeDelta;
+
+    DEBUG_EXPECT_EQ(hget(ours, "Mul"), hget(src_hist, "Mul") - kMulDelta);
+    DEBUG_EXPECT_EQ(hget(ours, "Add"), hget(src_hist, "Add") - kAddDelta);
+    DEBUG_EXPECT_EQ(hget(ours, "Concat"), hget(src_hist, "Concat") - kConcatDelta);
+    DEBUG_EXPECT_EQ(hget(ours, "Transpose"), hget(src_hist, "Transpose") - kTransposeDelta);
+    DEBUG_EXPECT_EQ(hget(ours, "Reshape"), hget(src_hist, "Reshape"));
+    DEBUG_EXPECT_EQ(hget(ours, "BatchNormalization"), bn_count);
+    // 源侧 anchor/stride 生成段本模块不产出 ⇒ 逐个为 0
+    DEBUG_EXPECT_EQ(hget(ours, "Constant"), static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(hget(ours, "Div"), static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(hget(ours, "Gather"), static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(hget(ours, "Shape"), static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(hget(ours, "Slice"), static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(hget(ours, "Sub"), static_cast<size_t>(0));
+    // 总量账：源 = 本图 − 恒等 BN + anchor 生成段 + decode 差额
+    DEBUG_EXPECT_EQ(ours_total + src_anchor_family + kDecodeDeltas, src_total_nodes + bn_count);
+    std::cout << "[直方图差额账] 源节点 " << src_total_nodes << " = 本图 " << ours_total
+              << " − 恒等 BN " << bn_count << " + anchor 生成段 " << src_anchor_family
+              << " + decode 差额 " << kDecodeDeltas << "\n"
+              << "  Mul 本图=" << hget(ours, "Mul") << " 源=" << hget(src_hist, "Mul")
+              << "（−3 = #244/#247 Slice 索引算术 + #259 dbox×stride）\n"
+              << "  Add 本图=" << hget(ours, "Add") << " 源=" << hget(src_hist, "Add")
+              << "（−3 = #240/#252/#253）\n"
+              << "  Concat 本图=" << hget(ours, "Concat") << " 源=" << hget(src_hist, "Concat")
+              << "（−1 = #257 cat(c_xy|wh)）\n"
+              << "  Transpose 本图=" << hget(ours, "Transpose")
+              << " 源=" << hget(src_hist, "Transpose") << "（−1 = #231 DFL 第二转置）\n"
+              << "  Reshape 本图=" << hget(ours, "Reshape")
+              << " 源=" << hget(src_hist, "Reshape") << "（两侧构成相同）\n"
+              << "  BatchNormalization 本图=" << hget(ours, "BatchNormalization")
+              << " 源=0（源 BN 已熔进 Conv）" << std::endl;
+
+    // ②'' 手册 §8.1 引用的源节点号：逐条断言 op_type/name（图一换即红，防文档与图脱节）
+    struct cited_node {
+        size_t index;
+        const char* op;
+        const char* name;
+    };
+    const cited_node cited[] = {
+        {228, "Reshape", "/model.22/dfl/Reshape"},
+        {229, "Transpose", "/model.22/dfl/Transpose"},
+        {231, "Transpose", "/model.22/dfl/Transpose_1"},
+        {234, "Reshape", "/model.22/dfl/Reshape_1"},
+        {240, "Add", "/model.22/Add"},
+        {244, "Mul", "/model.22/Mul"},
+        {247, "Mul", "/model.22/Mul_1"},
+        {252, "Add", "/model.22/Add_1"},
+        {253, "Add", "/model.22/Add_2"},
+        {257, "Concat", "/model.22/Concat_2"},
+        {259, "Mul", "/model.22/Mul_2"},
+    };
+    for (const auto& c : cited) {
+        if (c.index >= sgp->node.size() || !sgp->node[c.index]) {
+            std::cout << "[源节点号越界] #" << c.index << std::endl;
+            DEBUG_EXPECT_TRUE(false);
+            continue;
+        }
+        const auto& sn = *sgp->node[c.index];
+        if (sn.op_type != c.op || sn.name != c.name) {
+            std::cout << "[源节点号漂移] #" << c.index << " 实际 " << sn.op_type << " " << sn.name
+                      << "，手册/断言期望 " << c.op << " " << c.name << std::endl;
+        }
+        DEBUG_EXPECT_EQ(sn.op_type, std::string(c.op));
+        DEBUG_EXPECT_EQ(sn.name, std::string(c.name));
+    }
+    // 两侧 Reshape 构成相同：源 8 个全在 /model.22/（6 展平 + DFL 入 #228 / 出 #234），
+    // anchor 生成段无 Reshape；本图也恰为 8。
+    size_t src_reshape_inside = 0, src_reshape_outside = 0;
+    for (const auto& sn : sgp->node) {
+        if (sn->op_type != "Reshape") continue;
+        if (sn->name.rfind("/model.22/", 0) == 0) ++src_reshape_inside;
+        else ++src_reshape_outside;
+    }
+    DEBUG_EXPECT_EQ(src_reshape_inside, static_cast<size_t>(8));
+    DEBUG_EXPECT_EQ(src_reshape_outside, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(hget(ours, "Reshape"), src_reshape_inside);
+
+    // ── ③ 参数量：对「本模型自己」的结构恒等式 + 与源的逐项差额账 ──
+    const size_t param_elems = model_param_elements(m.dag->operators);
 
     size_t conv_w = 0, conv_b = 0, bn_tensors = 0, dfl = 0, aux_tensors = 0;
     for (const auto& t : g.initializers) {
@@ -754,9 +1064,12 @@ DEBUG_TEST_F(onnx_std_fixture, ultralytics_histogram_param_accounting_and_dfl_an
 }
 
 // ==============================================================================
-// 5. 权重重排后与源 ultralytics 张量逐位相等（含 BN 恒等化判据）
+// 6. 权重重排后与源 ultralytics 张量逐位相等（含 BN 恒等化判据）
 // ==============================================================================
 DEBUG_TEST_F(onnx_std_fixture, weights_bit_equal_to_source_ultralytics) {
+    // 依赖真实模型（源 ultralytics + 已转载 office 模型）：缺失时显式 skip（见 require_real_models）
+    if (!require_real_models()) return;
+
     office_model m;
     DEBUG_EXPECT_TRUE(m.load());
     if (!m.dag) return;
@@ -882,7 +1195,7 @@ DEBUG_TEST_F(onnx_std_fixture, weights_bit_equal_to_source_ultralytics) {
 }
 
 // ==============================================================================
-// 6. 双形态并存：融合图仍可重建 NetworkConfig 并前向（≤1e-5），标准图同时掉落
+// 7. 双形态并存：融合图仍可重建 NetworkConfig 并前向（≤1e-5），标准图同时掉落
 // ==============================================================================
 DEBUG_TEST_F(onnx_std_fixture, dual_form_keeps_fused_form_and_forward) {
     const std::string fused = "tmp_onnx_std_dual.onnx";

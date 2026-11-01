@@ -260,59 +260,75 @@ mylib::result<void> write_standard_graph(const std_graph& g, const std::string& 
 // 内部算子 ⇄ 标准算子映射表
 // ==============================================================================
 
+const char* config_requirement_name(config_requirement r) {
+    switch (r) {
+        case config_requirement::never: return "never";
+        case config_requirement::always: return "always";
+        case config_requirement::activation_leaky: return "activation_leaky";
+    }
+    return "unknown";
+}
+
 const std::vector<op_expand_rule>& op_expand_table() {
     static const std::vector<op_expand_rule> table = {
         // ── 一对一：属性直译 ──
-        {"conv2d", expand_form::direct, "Conv", false, true,
+        {"conv2d", expand_form::direct, "Conv", config_requirement::never, true,
          "Conv，权重库内 [O,I*K*K] 重排为标准 [O,I,K,K] + 偏置 [O]；"
-         "kernel_shape/strides/pads/dilations/group 取自活算子"},
-        {"batch_norm", expand_form::direct, "BatchNormalization", false, true,
+         "kernel_shape/strides/pads 取自活算子；dilations 恒 {1,1}、group 恒 1"
+         "（活算子 Conv2dOperator 没有这两个字段，库内不支持膨胀/分组卷积）"},
+        {"batch_norm", expand_form::direct, "BatchNormalization", config_requirement::never, true,
          "BatchNormalization(scale=γ, B=β, mean=running_mean, var=running_var)；"
          "epsilon/momentum 取自活算子（恒等 BN 约定见 bn_identity_*）"},
-        {"max_pool2d", expand_form::direct, "MaxPool", false, true,
+        {"max_pool2d", expand_form::direct, "MaxPool", config_requirement::never, true,
          "MaxPool，kernel_shape/strides/pads/ceil_mode=0 直译"},
-        {"avg_pool2d", expand_form::direct, "AveragePool", false, true,
+        {"avg_pool2d", expand_form::direct, "AveragePool", config_requirement::never, true,
          "AveragePool，另带 count_include_pad=0（分母只计窗口内有效元素）"},
-        {"concat", expand_form::direct, "Concat", false, true,
+        {"concat", expand_form::direct, "Concat", config_requirement::never, true,
          "Concat，axis 取活算子 dim()；全部数据输入按序成为节点输入"},
-        {"upsample", expand_form::direct, "Resize", false, true,
+        {"upsample", expand_form::direct, "Resize", config_requirement::never, true,
          "Resize（opset 13：X, roi=\"\", scales），mode 取活算子、坐标变换 asymmetric"},
-        {"dense", expand_form::direct, "Gemm", false, true,
+        {"dense", expand_form::direct, "Gemm", config_requirement::never, true,
          "Gemm(transB=1, alpha=1, beta=1)：库内 weight [out,in] 恰为 B 的标准形状"},
-        {"_elementwise_add", expand_form::direct, "Add", false, true,
+        {"_elementwise_add", expand_form::direct, "Add", config_requirement::never, true,
          "Add（内部两输入原语，逐元素相加）"},
         // ── 激活 ──
-        {"silu", expand_form::silu_pair, "Sigmoid,Mul", false, true,
+        {"silu", expand_form::silu_pair, "Sigmoid,Mul", config_requirement::never, true,
          "SiLU = x·σ(x)：Sigmoid 得 σ(x)，再与原输入 Mul"},
-        {"activation", expand_form::direct, "Relu,Sigmoid,Tanh,LeakyRelu", false, true,
+        {"activation", expand_form::direct, "Relu,Sigmoid,Tanh,LeakyRelu",
+         config_requirement::activation_leaky, true,
          "按 activation 属性（relu/sigmoid/tanh/leaky_relu）直译为同名标准算子；"
-         "leaky_relu 的 alpha 取 config（活算子无访问器）"},
+         "relu/sigmoid/tanh 无需 config，只有 leaky_relu 的 alpha 必须取同名 config 的 "
+         "negative_slope（活算子无访问器），缺失即拒绝"},
         // ── 复合算子展开 ──
-        {"conv_bn_silu", expand_form::conv_bn_silu, "Conv,BatchNormalization,Sigmoid,Mul", false,
-         true, "Conv → BatchNormalization → Sigmoid → Mul（推理态融合前向的标准等价展开）"},
+        {"conv_bn_silu", expand_form::conv_bn_silu, "Conv,BatchNormalization,Sigmoid,Mul",
+         config_requirement::never, true,
+         "Conv → BatchNormalization → Sigmoid → Mul（推理态融合前向的标准等价展开）"},
         {"c2f", expand_form::c2f,
-         "Conv,BatchNormalization,Sigmoid,Mul,Split,Concat,Add", true, true,
+         "Conv,BatchNormalization,Sigmoid,Mul,Split,Concat,Add", config_requirement::always, true,
          "cv1 CBS → Split(2) → n×[Bottleneck CBS×2 (+Add)] → Concat((n+2)×hidden) → cv2 CBS；"
          "shortcut 活算子无访问器，必须由同名 OperatorConfig 提供"},
-        {"sppf", expand_form::sppf, "Conv,BatchNormalization,Sigmoid,Mul,MaxPool,Concat", false,
-         true,
+        {"sppf", expand_form::sppf, "Conv,BatchNormalization,Sigmoid,Mul,MaxPool,Concat",
+         config_requirement::never, true,
          "cv1 CBS → MaxPool×3 串行（kernel=k, stride=1, pad=k/2）→ Concat(x0..x3) → cv2 CBS"},
         {"detect_head", expand_form::detect_head,
-         "Conv,BatchNormalization,Sigmoid,Mul,Reshape,Transpose,Softmax,Concat", false, true,
+         "Conv,BatchNormalization,Sigmoid,Mul,Reshape,Transpose,Softmax,Concat",
+         config_requirement::never, true,
          "三尺度 cls/reg 分支（depth=1 单层 1x1；depth=3 为 CBS×2+1x1）→ 逐尺度 DFL "
          "（Reshape/Transpose/Softmax/Conv(anchor 0..reg_max-1)/Reshape）+ cls Sigmoid → "
          "三次 Concat 成 output0 [N, 4+nc, Σanchors]（官方语义；与融合图 raw 输出不同值）"},
         // ── 明确不支持（确定性报错，不许静默丢弃）──
-        {"attention", expand_form::unsupported, "", false, false,
+        {"attention", expand_form::unsupported, "", config_requirement::never, false,
          "多头注意力尚未登记标准展开规则（需 MatMul/Softmax/Reshape 多段子图）；"
          "导出标准图时返回 unsupported"},
-        {"composite", expand_form::unsupported, "", false, false,
+        {"composite", expand_form::unsupported, "", config_requirement::never, false,
          "裸 CompositeOperator 容器无自描述语义（不知道按序链式还是分支），拒绝展开"},
-        {"_channel_slice", expand_form::unsupported, "", false, false,
+        {"_channel_slice", expand_form::unsupported, "", config_requirement::never, false,
          "切片区间由 forward 期 set_slice 下发、不在算子状态里，无法静态写出 Slice 参数"},
-        {"_layout_adaptor_image_to_seq", expand_form::unsupported, "", false, false,
+        {"_layout_adaptor_image_to_seq", expand_form::unsupported, "",
+         config_requirement::never, false,
          "Reshape 需要上游通道数 C，活算子不保存该值；本轮拒绝展开而非猜形状"},
-        {"_layout_adaptor_seq_to_image", expand_form::unsupported, "", false, false,
+        {"_layout_adaptor_seq_to_image", expand_form::unsupported, "",
+         config_requirement::never, false,
          "Reshape 需要目标 H/W，活算子不保存该值；本轮拒绝展开而非猜形状"},
     };
     return table;
@@ -323,6 +339,21 @@ const op_expand_rule* find_op_expand_rule(const std::string& op_type) {
         if (op_type == r.op_type) return &r;
     }
     return nullptr;
+}
+
+bool expand_needs_config(const op_expand_rule& rule, activation_kind kind) {
+    switch (rule.required_config) {
+        case config_requirement::never: return false;
+        case config_requirement::always: return true;
+        case config_requirement::activation_leaky:
+            return kind == activation_kind::leaky_relu;
+    }
+    return false;
+}
+
+bool expand_needs_config(const std::string& op_type, activation_kind kind) {
+    const op_expand_rule* rule = find_op_expand_rule(op_type);
+    return rule ? expand_needs_config(*rule, kind) : false;
 }
 
 // ==============================================================================

@@ -171,13 +171,28 @@ enum class expand_form {
     unsupported,        // 明确报错（不静默丢弃）
 };
 
+// 展开所需的 **config 字段需求**（导出侧声明、T3 识别侧消费）。
+// 活算子没有访问器的字段只能由同名 OperatorConfig 提供；本枚举就是把这个事实写成声明。
+// 不能用 bool：`activation` 只有 leaky_relu 一种需要 `negative_slope`，其余三种激活
+// 不需要 config —— 布尔值会把「按种类区分」压成「整类需要/整类不需要」，T3 按字段驱动
+// 识别时就会判错。
+enum class config_requirement {
+    never,             // 展开所需字段全部能从活算子读出，config 可有可无
+    always,            // 任何结构下缺同名 OperatorConfig 都拒绝展开（c2f.shortcut）
+    activation_leaky,  // 仅当 activation 的具体种类是 leaky_relu 时需要
+                       // （negative_slope）；relu / sigmoid / tanh 不需要
+};
+
+// 枚举名（落日志 / 断言消息用）
+const char* config_requirement_name(config_requirement r);
+
 // 一条映射表登记项
 struct op_expand_rule {
     const char* op_type;      // 内部算子类型（OperatorBase::type()）
     expand_form form;         // 展开形态
     const char* std_ops;      // 展开涉及的标准算子（逗号分隔；与 expand_sequence 同源，文档同步）
-    bool required_config;     // true = 缺同名 OperatorConfig 即拒绝展开（活算子无该字段访问器）
-    bool recognisable;        // T3 是否计划反向识别该形态
+    config_requirement required_config;  // 见 config_requirement；**不是布尔**
+    bool recognisable;        // T3 是否计划反向识别该形态（导出侧声明，T3 消费）
     const char* note;         // 展开规则的结构说明（手册同源）
 };
 
@@ -204,6 +219,19 @@ enum class activation_kind : int {
     tanh = 3,
     leaky_relu = 4,
 };
+
+// 把表里的 `required_config` 声明与 activation 的具体种类结合 →
+// 该类型在当前结构下是否**必须**读到同名 OperatorConfig 的字段。
+// - `always`            → 恒 true（c2f.shortcut）
+// - `activation_leaky`  → 仅 `kind == leaky_relu` 为 true（negative_slope）
+// - `never`             → 恒 false
+// 导出侧按表实现；T3 识别侧按本函数判定，不要自己按 form / 类型名猜。
+bool expand_needs_config(const op_expand_rule& rule,
+                         activation_kind kind = activation_kind::none);
+
+// 按内部类型查表后的同义判定；未登记类型返回 false（「未登记」由 find_op_expand_rule 负责报错）
+bool expand_needs_config(const std::string& op_type,
+                         activation_kind kind = activation_kind::none);
 
 // 该 activation 种类对应的标准算子名（未登记种类返回 nullptr）
 const char* std_op_of_activation(activation_kind kind);
