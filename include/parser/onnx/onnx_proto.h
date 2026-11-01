@@ -42,23 +42,34 @@ enum class data_type : int32_t {
     bfloat16      = 16,
 };
 
-// AttributeProto.AttributeType（与官方 onnx 枚举一致）
+// AttributeProto.AttributeType（数值与官方 onnx.proto 的 AttributeProto.AttributeType 一致）
+//
+// 官方出处：ONNX 官方仓库 onnx.proto，message AttributeProto 内 enum AttributeType：
+//   UNDEFINED=0  FLOAT=1  INT=2  STRING=3  TENSOR=4  GRAPH=5
+//   FLOATS=6  INTS=7  STRINGS=8  TENSORS=9  GRAPHS=10
+//   SPARSE_TENSOR=11  SPARSE_TENSORS=12  TYPE_PROTO=13  TYPE_PROTOS=14
+//
+// 枚举名沿用仓内历史拼写（float_/int_/string_/graph_ 等带下划线后缀），仅为避免大范围改名；
+// 数值一律以上方官方值为准。仓内曾把 sparse_tensor/type_proto 写成 6/7、把复数型写成
+// 11..17，与官方错位：解析侧按 protobuf 字段号分派故不受影响，但写出侧的 type 字段会被
+// 外部 ONNX 工具误读（例如真实 yolov8n.onnx 的 kernel_shape 类型字段是 7=INTS，旧值会把
+// 它标成 TYPE_PROTO）。修改数值时须同步 tests/parser/test_onnx.cpp 的官方值回归断言。
 enum class attribute_type : int32_t {
-    undefined          = 0,
-    float_             = 1,
-    int_               = 2,
-    string_            = 3,
-    tensor             = 4,
-    graph_             = 5,
-    sparse_tensor      = 6,
-    type_proto         = 7,
-    floats             = 11,
-    ints               = 12,
-    strings            = 13,
-    tensors            = 14,
-    graphs             = 15,
-    sparse_tensors     = 16,
-    type_protos        = 17,
+    undefined          = 0,    // UNDEFINED
+    float_             = 1,    // FLOAT
+    int_               = 2,    // INT
+    string_            = 3,    // STRING
+    tensor             = 4,    // TENSOR
+    graph_             = 5,    // GRAPH
+    sparse_tensor      = 11,   // SPARSE_TENSOR
+    type_proto         = 13,   // TYPE_PROTO
+    floats             = 6,    // FLOATS
+    ints               = 7,    // INTS
+    strings            = 8,    // STRINGS
+    tensors            = 9,    // TENSORS
+    graphs             = 10,   // GRAPHS
+    sparse_tensors     = 12,   // SPARSE_TENSORS
+    type_protos        = 14,   // TYPE_PROTOS
 };
 
 // 前向声明

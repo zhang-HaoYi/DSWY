@@ -310,11 +310,11 @@ DEBUG_TEST(onnx, floats_sequence_attribute_no_trailing_scalar) {
     DEBUG_EXPECT_TRUE(bytes.ok());
     if (!bytes.ok()) return;
 
-    // 协议级：writer 先写 type（field 20，varint 11 ⇒ 0xA0 0x01 0x0B）再写 floats
-    // （field 7 打包，tag 0x3A + 长度 16 + 16 字节）；旧实现会在两者之间插入标量 f
-    // （0x15 + 00000000），因此「type 字段紧跟 packed floats」这一邻接断言即可证明
-    // 没有额外标量。payload 逐字节固定，避免浮点打印/舍入造成的假绿。
-    std::vector<uint8_t> tail = {0xA0, 0x01, 0x0B, 0x3A, 0x10};
+    // 协议级：writer 先写 type（field 20，varint 6 = 官方 FLOATS ⇒ 0xA0 0x01 0x06）
+    // 再写 floats（field 7 打包，tag 0x3A + 长度 16 + 16 字节）；旧实现会在两者之间
+    // 插入标量 f（0x15 + 00000000），因此「type 字段紧跟 packed floats」这一邻接断言
+    // 即可证明没有额外标量。payload 逐字节固定，避免浮点打印/舍入造成的假绿。
+    std::vector<uint8_t> tail = {0xA0, 0x01, 0x06, 0x3A, 0x10};
     for (float v : expect_vals) {
         const uint32_t bits = float_bits(v);
         tail.push_back(static_cast<uint8_t>(bits & 0xFFu));
@@ -339,6 +339,125 @@ DEBUG_TEST(onnx, floats_sequence_attribute_no_trailing_scalar) {
         DEBUG_EXPECT_EQ(float_bits(a->floats[i]), float_bits(expect_vals[i]));
     // 没有协议外标量 f ⇒ parser 不该从 field 2 读到任何值
     DEBUG_EXPECT_EQ(float_bits(a->f), float_bits(0.0f));
+}
+
+// ═══════════════════════════════════════════════════
+// attribute_type 数值与官方 onnx.proto 对齐（T2-Pre 回归网）
+//
+// 官方 AttributeProto.AttributeType：
+//   UNDEFINED=0  FLOAT=1  INT=2  STRING=3  TENSOR=4  GRAPH=5
+//   FLOATS=6  INTS=7  STRINGS=8  TENSORS=9  GRAPHS=10
+//   SPARSE_TENSOR=11  SPARSE_TENSORS=12  TYPE_PROTO=13  TYPE_PROTOS=14
+// 仓内曾把 sparse_tensor/type_proto 写成 6/7、把复数型写成 11..17：解析侧按 protobuf
+// 字段号分派故读回无感，但写出侧会把错值写进 AttributeProto.type（field 20），外部
+// ONNX 工具据此解释属性。本组用例逐值断言 枚举值 == 官方值，并断言 writer 字节流与
+// parser 读回三方自洽（往返自洽，不是只比枚举常量）。
+// ═══════════════════════════════════════════════════
+
+DEBUG_TEST(onnx, attribute_type_enum_official_values) {
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::undefined), 0);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::float_), 1);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::int_), 2);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::string_), 3);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::tensor), 4);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::graph_), 5);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::floats), 6);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::ints), 7);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::strings), 8);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::tensors), 9);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::graphs), 10);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::sparse_tensor), 11);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::sparse_tensors), 12);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::type_proto), 13);
+    DEBUG_EXPECT_EQ(static_cast<int32_t>(attribute_type::type_protos), 14);
+}
+
+DEBUG_TEST(onnx, attribute_type_writer_uses_official_values) {
+    // 覆盖四种对外最常见的类型：FLOAT→1、INTS→7（kernel_shape 类复数型）、
+    // FLOATS→6（scales）、STRINGS→8。
+    attribute af;
+    af.name = "epsilon";
+    af.type = static_cast<int32_t>(attribute_type::float_);
+    af.f = 1e-5f;
+    attribute ai;
+    ai.name = "kernel_shape";
+    ai.type = static_cast<int32_t>(attribute_type::ints);
+    ai.ints = {3, 3};
+    attribute as;
+    as.name = "scales";
+    as.type = static_cast<int32_t>(attribute_type::floats);
+    as.floats = {1.0f, 2.0f};
+    attribute ass;
+    ass.name = "names";
+    ass.type = static_cast<int32_t>(attribute_type::strings);
+    ass.strings = {"a", "b"};
+
+    model m = make_single_attr_model("Conv", af);
+    m.graph->node[0]->attribute.push_back(ai);
+    m.graph->node[0]->attribute.push_back(as);
+    m.graph->node[0]->attribute.push_back(ass);
+
+    auto bytes = to_buffer(m);
+    DEBUG_EXPECT_TRUE(bytes.ok());
+    if (!bytes.ok()) return;
+
+    // 协议级：属性字节流是「name(field 1，tag 0x0A) 紧跟 type(field 20，tag 0xA0 0x01)
+    // 紧跟官方数值」，四类值的官方数值均 < 128 ⇒ 单字节 varint。邻接 needle 同时证明
+    // 类型字段没写错位置、也没写错数值。
+    struct probe {
+        const char* name;
+        int32_t official;
+    };
+    const probe probes[4] = {{"epsilon", 1}, {"kernel_shape", 7}, {"scales", 6}, {"names", 8}};
+    for (const auto& pr : probes) {
+        std::vector<uint8_t> needle;
+        const size_t len = std::strlen(pr.name);
+        needle.push_back(0x0A);                       // field 1（name）, wire type 2
+        needle.push_back(static_cast<uint8_t>(len));
+        needle.insert(needle.end(), pr.name, pr.name + len);
+        needle.push_back(0xA0);                       // field 20（type）, wire type 0：tag varint 低字节
+        needle.push_back(0x01);                       // tag varint 高字节 ⇒ 20<<3 = 160
+        needle.push_back(static_cast<uint8_t>(pr.official));
+        DEBUG_EXPECT_TRUE(contains_bytes(bytes.value(), needle));
+    }
+
+    auto parsed = parse_from_buffer(bytes.value());
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok() || !parsed.value().graph || parsed.value().graph->node.empty()) return;
+    const node& n = *parsed.value().graph->node[0];
+
+    // 往返自洽：parser 读回的 a.type 等于同一官方值（不是等于被改坏的枚举常量）
+    const attribute* p_f = n.find_attribute("epsilon");
+    DEBUG_EXPECT_TRUE(p_f != nullptr);
+    if (p_f) {
+        DEBUG_EXPECT_EQ(p_f->type, 1);   // 官方 FLOAT
+        DEBUG_EXPECT_EQ(p_f->type, static_cast<int32_t>(attribute_type::float_));
+    }
+    const attribute* p_i = n.find_attribute("kernel_shape");
+    DEBUG_EXPECT_TRUE(p_i != nullptr);
+    if (p_i) {
+        DEBUG_EXPECT_EQ(p_i->type, 7);   // 官方 INTS
+        DEBUG_EXPECT_EQ(p_i->type, static_cast<int32_t>(attribute_type::ints));
+        DEBUG_EXPECT_EQ(p_i->ints.size(), 2u);
+        if (p_i->ints.size() == 2u) {
+            DEBUG_EXPECT_EQ(p_i->ints[0], 3);
+            DEBUG_EXPECT_EQ(p_i->ints[1], 3);
+        }
+    }
+    const attribute* p_s = n.find_attribute("scales");
+    DEBUG_EXPECT_TRUE(p_s != nullptr);
+    if (p_s) {
+        DEBUG_EXPECT_EQ(p_s->type, 6);   // 官方 FLOATS
+        DEBUG_EXPECT_EQ(p_s->type, static_cast<int32_t>(attribute_type::floats));
+        DEBUG_EXPECT_EQ(p_s->floats.size(), 2u);
+    }
+    const attribute* p_ss = n.find_attribute("names");
+    DEBUG_EXPECT_TRUE(p_ss != nullptr);
+    if (p_ss) {
+        DEBUG_EXPECT_EQ(p_ss->type, 8);  // 官方 STRINGS
+        DEBUG_EXPECT_EQ(p_ss->type, static_cast<int32_t>(attribute_type::strings));
+        DEBUG_EXPECT_EQ(p_ss->strings.size(), 2u);
+    }
 }
 
 // ═══════════════════════════════════════════════════
@@ -561,6 +680,32 @@ DEBUG_TEST(onnx, parse_real_yolov8n) {
         }
         for (const auto& out : n->output) known.insert(out);
     }
+
+    // ── attribute 类型值对齐官方 onnx.proto（T2-Pre 回归网，只读断言）──
+    // 真实 ultralytics 产物的 kernel_shape/strides/pads/dilations 类型字段都是官方
+    // INTS=7；旧枚举把 7 当 TYPE_PROTO，写出侧据此标注会被外部 ONNX 工具误读。
+    size_t n_attrs = 0, n_ints_attrs = 0, n_kernel_shape = 0;
+    for (const auto& n : g.node) {
+        if (!n) continue;
+        for (const auto& a : n->attribute) {
+            ++n_attrs;
+            DEBUG_EXPECT_TRUE(a.type >= 0 && a.type <= 14);   // 官方值域 0..14
+            if (a.name == "kernel_shape") {
+                ++n_kernel_shape;
+                DEBUG_EXPECT_EQ(a.type, 7);                   // 官方 INTS
+                DEBUG_EXPECT_TRUE(!a.ints.empty());
+            }
+            if (a.name == "kernel_shape" || a.name == "strides" ||
+                a.name == "pads" || a.name == "dilations") {
+                ++n_ints_attrs;
+                DEBUG_EXPECT_EQ(a.type, 7);                   // 官方 INTS
+            }
+        }
+    }
+    printf("[yolov8n] attribute 类型口径: attrs=%zu INTS=%zu kernel_shape=%zu\n",
+           n_attrs, n_ints_attrs, n_kernel_shape);
+    DEBUG_EXPECT_TRUE(n_kernel_shape > 0u);
+    DEBUG_EXPECT_TRUE(n_ints_attrs >= n_kernel_shape);
 }
 
 // ═══════════════════════════════════════════════════

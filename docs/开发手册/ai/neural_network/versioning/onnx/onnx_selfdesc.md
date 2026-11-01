@@ -41,6 +41,8 @@
 | `operators/*_operator.h` | 各算子的公开访问器（kernel/stride/padding/dim/scale/num_classes/…）与子算子结构 |
 
 > 序列化层注意：`parser::onnx` 的 FLOAT attribute 走 wire type 5（fixed32）。`src/parser/onnx_parser.cpp` 的 `read_attribute` case 2 旧实现误判为 `w == 1`，会在读回时静默丢掉 FLOAT 属性；T1 已修正（详见 [../checkpoint_io.md §2](../checkpoint_io.md) 的能力约束说明）。
+>
+> 另：属性的 `type` 字段（field 20）取**官方 onnx.proto 数值**（`parser::onnx::attribute_type` 于 T2-Pre 与官方对齐：FLOAT=1、INT=2、STRING=3、FLOATS=6、INTS=7、STRINGS=8）。写出侧对 `kernel_shape/strides/pads/dilations` 这类 INTS 属性标注 7，外部 ONNX 工具可正确解释；解析侧按字段号分派、不依赖该数值。
 
 ## 3. 属性映射表
 

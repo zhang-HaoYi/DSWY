@@ -49,10 +49,11 @@ ONNX 侧的三层自描述（T1 补齐，详见 [onnx/onnx_selfdesc.md](onnx/onn
 | `operators/batch_norm_operator.h` | BN running 统计的额外序列化（cpp 内） |
 | `versioning/onnx/onnx_selfdesc.h` | 属性映射表 + 图输入/输出维度推断（cpp 内） |
 
-⚠️ 序列化层的两处能力约束（T1 实际踩到并修正，改动都在 parser 层、语义不变）：
+⚠️ 序列化层的三处能力约束（T1/T2-Pre 实际踩到并修正，改动都在 parser 层、语义不变）：
 
 - **FLOAT attribute 的 wire type 必须是 5（fixed32）**：`src/parser/onnx_parser.cpp` 的 `read_attribute` case 2 旧实现误判为 `w == 1`，任何标准 FLOAT 属性都会被静默跳过（旧代码从未写过 FLOAT 属性，故是死分支）。T1 起 `epsilon/momentum/scale` 会写，故修正为接受 `w == 5`（并兼容历史 `w == 1`）。
 - **FLOATS attribute 不再附带标量 f**：`src/parser/onnx_writer.cpp` 旧实现按 `attribute::has_f()`（FLOAT 或 FLOATS 都为真）写 field 2，会给 FLOATS 属性多写一个协议里不该有的标量。现改为仅 `type == FLOAT` 时写。
+- **AttributeProto.type 必须是官方枚举数值**：`parser::onnx::attribute_type` 数值与官方 onnx.proto 的 `AttributeProto.AttributeType` 一一对应（FLOAT=1、INT=2、STRING=3、TENSOR=4、GRAPH=5、FLOATS=6、INTS=7、STRINGS=8、TENSORS=9、GRAPHS=10、SPARSE_TENSOR=11、SPARSE_TENSORS=12、TYPE_PROTO=13、TYPE_PROTOS=14）。解析侧按 protobuf 字段号分派、不读 type 值，故旧数值不影响读回；但写出侧会把枚举值写进 field 20，外部 ONNX 工具据此解释属性。T2-Pre 已把仓内错位的 `sparse_tensor/type_proto = 6/7` 与序列型 `11..17` 修正为官方值；`tests/parser/test_onnx.cpp` 有逐值回归断言（含真实 `yolov8n.onnx` 的 `kernel_shape` 类型 == INTS(7) 只读断言）。
 
 ## 3. 类型定义
 

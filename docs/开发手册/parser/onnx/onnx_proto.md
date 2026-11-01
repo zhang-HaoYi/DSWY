@@ -56,18 +56,19 @@ TensorProto.DataType，与官方枚举一致：
 
 ### 3.2 `enum class attribute_type`
 
-AttributeProto.AttributeType，与官方枚举一致：
+AttributeProto.AttributeType，数值与官方 onnx.proto 的 `AttributeProto.AttributeType` 逐一对应（官方 0..14 连续；枚举名沿用历史拼写 `float_`/`graph_` 等，仅数值对齐）：
 
 | 枚举值 | 底层值 | 枚举值 | 底层值 |
 |---|---|---|---|
-| `undefined` | 0 | `floats` | 11 |
-| `float_` | 1 | `ints` | 12 |
-| `int_` | 2 | `strings` | 13 |
-| `string_` | 3 | `tensors` | 14 |
-| `tensor` | 4 | `graphs` | 15 |
-| `graph_` | 5 | `sparse_tensors` | 16 |
-| `sparse_tensor` | 6 | `type_protos` | 17 |
-| `type_proto` | 7 | | |
+| `undefined` | 0 | `floats` | 6 |
+| `float_` | 1 | `ints` | 7 |
+| `int_` | 2 | `strings` | 8 |
+| `string_` | 3 | `tensors` | 9 |
+| `tensor` | 4 | `graphs` | 10 |
+| `graph_` | 5 | `sparse_tensor` | 11 |
+| | | `sparse_tensors` | 12 |
+| | | `type_proto` | 13 |
+| | | `type_protos` | 14 |
 
 ### 3.3 基础结构
 
@@ -249,5 +250,7 @@ my_lib
 **`data_type::float_` 为什么带下划线？** `float` 是 C++ 关键字，枚举名加下划线避免冲突。`double_`、`bool_` 同理。
 
 **`to_floats` 对 float16 有效吗？** 无效。只有表中列出的五类数据类型有转换分支，其余返回 false。float16 需自行解码 raw_data。
+
+**`attribute_type` 的数值为什么要和官方 onnx.proto 对齐？** 解析侧按 protobuf 字段号分派（field 20 读 type、field 7 读 floats、field 8 读 ints），不看 type 值，所以旧数值不影响读回；但写出侧会把枚举值直接写进 `AttributeProto.type`，外部 ONNX 工具据此解释属性。仓内曾用 6/7 表示 `sparse_tensor`/`type_proto`、11..17 表示序列型，与官方错位——真实 `yolov8n.onnx` 的 `kernel_shape` 类型字段是 7（官方 INTS），旧值会被标成 TYPE_PROTO。现数值与官方完全一致，枚举名仅为历史拼写保留；`tests/parser/test_onnx.cpp` 有逐值回归断言（FLOAT→1/INTS→7/FLOATS→6/STRINGS→8，含真实模型只读断言）。
 
 **`get_initializer` 找不到返回什么？** `nullptr`。解引用前先判空，这是本模块所有查找接口的统一约定。
