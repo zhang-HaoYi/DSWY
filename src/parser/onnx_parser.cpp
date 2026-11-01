@@ -231,7 +231,11 @@ bool read_attribute(wire_reader& r, attribute& a) {
         if (!r.read_tag(f, w)) return false;
         switch (f) {
             case 1: if (w != 2) { if (!r.skip(w)) return false; break; } { const uint8_t* p; size_t l; if (!r.read_bytes(p, l)) return false; a.name.assign(reinterpret_cast<const char*>(p), l); } break;
-            case 2: if (w != 1) { if (!r.skip(w)) return false; break; } { uint32_t v; if (!r.read_fixed32(v)) return false; std::memcpy(&a.f, &v, 4); } break;
+            // 标量 f（field 2）：官方 onnx.proto 里是 float，wire type = 5（fixed32）。
+            // 旧实现误判为 w == 1（fixed64），故任何标准 FLOAT 属性都会被静默跳过
+            // （T1 起属性映射表开始写 epsilon/momentum/scale，本分支才第一次被走到）。
+            // 兼容历史误写：w == 1 时也按 fixed32 读前 4 字节（旧 writer 不会产生这种流）。
+            case 2: if (w != 5 && w != 1) { if (!r.skip(w)) return false; break; } { uint32_t v; if (!r.read_fixed32(v)) return false; std::memcpy(&a.f, &v, 4); } break;
             case 3: if (w != 0) { if (!r.skip(w)) return false; break; } { uint64_t v; if (!r.read_varint(v)) return false; a.i = static_cast<int64_t>(v); } break;
             case 4: if (w != 2) { if (!r.skip(w)) return false; break; } { const uint8_t* p; size_t l; if (!r.read_bytes(p, l)) return false; a.s.assign(reinterpret_cast<const char*>(p), l); } break;
             case 5: if (w != 2) { if (!r.skip(w)) return false; break; } { wire_reader sub; if (!r.read_message(sub)) return false; auto t = std::make_shared<tensor>(); if (!read_tensor(sub, *t)) return false; a.t = t; } break;

@@ -529,6 +529,28 @@ endif()
 add_test(NAME test_checkpoint COMMAND test_checkpoint)
 
 # ------------------------------------------------------------------------------
+# ONNX 自描述格式测试（T1）：属性映射表覆盖全部注册算子类型 / 逐节点 attribute
+# 写出与 parser 读回 / graph.input dims=[1,3,640,640]+elem_type / graph.output dims /
+# metadata 格式键 / 未登记类型确定性错误 / 声明维度与真实前向一致
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_onnx_format
+    SOURCES test_onnx_format.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+# 补接线（同 test_checkpoint）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_onnx_format PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，同文件 test_checkpoint 先例）
+    target_link_libraries(test_onnx_format PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_onnx_format COMMAND test_onnx_format)
+
+# ------------------------------------------------------------------------------
 # YOLOv8 新模块测试（使用新的 neural_network 模块）
 # 验证网络构建、配置解析、注册表等功能
 # 依赖 AI 库（含全部算子/损失实现与注册框架），无需手动编入 cpp

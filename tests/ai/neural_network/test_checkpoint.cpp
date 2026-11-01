@@ -3,7 +3,11 @@
 
 #include "debug/test.hpp"
 #include "AI/neural_network/versioning/checkpoint_io.h"
+#include "AI/neural_network/versioning/onnx/onnx_network_config.h"   // T1：单 onnx 重建入口
 #include "AI/neural_network/core/config.h"
+#include "AI/neural_network/config/yolov8_presets.h"                 // T1：整图重建用例的配置源
+#include "AI/neural_network/inference/inference_engine.h"             // T1：重建后前向一致性
+#include "AI/neural_network/runtime/dag_builder.h"                    // T1：与训练导出同路径建 DAG
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/conv_bn_silu_operator.h"
@@ -24,8 +28,12 @@
 #include <functional>
 #include <algorithm>
 #include <filesystem>
+#include <random>
 
 using namespace AI::neural_network;
+
+// 顶层存在同名 runtime 命名空间：显式限定避免与 ::runtime 歧义（T1 单 onnx 重建用例）
+namespace nn_runtime = AI::neural_network::runtime;
 
 // 用一个 dense(3,4)+dense(4,2) 的算子链，权重填非平凡值（用具体类型构造，无需 setup）
 std::vector<std::shared_ptr<OperatorBase>> make_dense_ops() {
@@ -954,6 +962,142 @@ DEBUG_TEST_F(checkpoint_fixture, onnx_no_ctx_is_legacy_linear) {
     auto dst = make_dense_ops();
     DEBUG_EXPECT_TRUE(CheckpointIO::load_into(path, dst).ok());
     DEBUG_EXPECT_TRUE(weights_equal(src, dst));
+}
+
+// ── T1：单 onnx 重建 NetworkConfig（无外部 _config.json）与带 json 路径的一致性 ──
+
+// 构造一份 resolved 风格的 yolov8 小网配置（融合前后结构完整、nc 已解析）
+NetworkConfig make_rebuild_config(int img_size, int nc) {
+    auto parsed = ConfigParser::parse_json(yolov8::presets::YOLOV8_SMALL_JSON);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    NetworkConfig cfg = parsed.ok() ? parsed.value() : NetworkConfig{};
+    cfg.dataset.img_size = img_size;
+    for (auto& op : cfg.operators) {
+        if (op.type == "detect_head") op.params["num_classes"] = nc;
+    }
+    return cfg;
+}
+
+// 用固定种子给算子链填非平凡权重（避免全零输出让一致性断言形同虚设）
+void seed_operator_weights(const std::vector<std::shared_ptr<OperatorBase>>& ops,
+                           unsigned seed) {
+    std::mt19937 rng(seed);
+    for (auto& op : ops) DEBUG_EXPECT_TRUE(op->init_params(rng).ok());
+}
+
+// 一致性比对：逐元素 |a-b| ≤ 1e-5
+bool tensors_close(const Tensor& a, const Tensor& b, float tol) {
+    if (a.size() != b.size()) return false;
+    const auto& va = a.values();
+    const auto& vb = b.values();
+    for (size_t i = 0; i < va.size(); ++i) {
+        if (std::fabs(va[i] - vb[i]) > tol) return false;
+    }
+    return true;
+}
+
+// 删除外部 _config.json 后：单 onnx → load_network_config_from_onnx 重建 → 建图 →
+// 加载权重 → 前向；与"带 json 路径"的输出逐元素 ≤1e-5
+DEBUG_TEST_F(checkpoint_cbs_fixture, onnx_self_rebuild_without_external_json) {
+    const std::string onnx_path = "tmp_ckpt_rebuild.onnx";
+    const std::string json_path = "tmp_ckpt_rebuild_config.json";
+    const int img_size = 64;
+    const int nc = 5;
+
+    // 1. resolved 配置 → 建 DAG（与训练导出同路径）→ 填权重 → 带 ctx 导出 onnx
+    NetworkConfig cfg = make_rebuild_config(img_size, nc);
+    auto dag_res = nn_runtime::DAGBuilder::build(cfg);
+    DEBUG_EXPECT_TRUE(dag_res.ok());
+    if (!dag_res.ok()) { std::cout << dag_res.message() << std::endl; return; }
+    const auto& dag = *dag_res.value();
+    seed_operator_weights(dag.operators, 20261101u);
+
+    OnnxSaveContext ctx;
+    ctx.config = &cfg;
+    ctx.operator_names = &dag.operator_names;
+    ctx.connections = &dag.connections;
+    auto saved = CheckpointIO::save_onnx(dag.operators, onnx_path, nullptr, &ctx);
+    DEBUG_EXPECT_TRUE(saved.ok());
+    if (!saved.ok()) { std::cout << saved.message() << std::endl; return; }
+
+    // 2. 外部结构配置落盘（模拟训练侧 <name>_config.json）
+    auto json_res = ConfigParser::to_json(cfg);
+    DEBUG_EXPECT_TRUE(json_res.ok());
+    if (!json_res.ok()) return;
+    {
+        std::ofstream out(json_path, std::ios::binary);
+        out << json_res.value();
+        out.flush();
+        DEBUG_EXPECT_TRUE(out.good());
+    }
+
+    // 3. 路径 A：带 json 建图 → 载 onnx 权重 → 前向
+    auto cfg_a = ConfigParser::parse_network(json_path);
+    DEBUG_EXPECT_TRUE(cfg_a.ok());
+    if (!cfg_a.ok()) { std::cout << cfg_a.message() << std::endl; return; }
+    inference::InferenceEngine engine_a;
+    DEBUG_EXPECT_TRUE(engine_a.build_dag(cfg_a.value()).ok());
+    engine_a.set_training(false);
+    DEBUG_EXPECT_TRUE(engine_a.load(onnx_path).ok());
+    Tensor input({1, 3, static_cast<size_t>(img_size), static_cast<size_t>(img_size)});
+    auto out_a = engine_a.forward_dag({input});
+    DEBUG_EXPECT_TRUE(out_a.ok());
+    if (!out_a.ok()) { std::cout << out_a.message() << std::endl; return; }
+    DEBUG_EXPECT_EQ(out_a.value().size(), static_cast<size_t>(1));
+
+    // 4. 删除外部 json —— 之后只剩单 onnx
+    {
+        std::error_code ec;
+        DEBUG_EXPECT_TRUE(std::filesystem::remove(json_path, ec));
+    }
+    DEBUG_EXPECT_TRUE(!std::filesystem::exists(json_path));
+
+    // 5. 路径 B：单 onnx 重建配置 → 建图 → 载权重 → 前向
+    auto rebuilt = versioning::onnx::load_network_config_from_onnx(onnx_path);
+    DEBUG_EXPECT_TRUE(rebuilt.ok());
+    if (!rebuilt.ok()) { std::cout << rebuilt.message() << std::endl; return; }
+    DEBUG_EXPECT_EQ(rebuilt.value().operators.size(), cfg.operators.size());
+    DEBUG_EXPECT_EQ(rebuilt.value().connections.size(), cfg.connections.size());
+    DEBUG_EXPECT_EQ(rebuilt.value().name, cfg.name);
+
+    inference::InferenceEngine engine_b;
+    DEBUG_EXPECT_TRUE(engine_b.build_dag(rebuilt.value()).ok());
+    engine_b.set_training(false);
+    DEBUG_EXPECT_TRUE(engine_b.load(onnx_path).ok());
+    auto out_b = engine_b.forward_dag({input});
+    DEBUG_EXPECT_TRUE(out_b.ok());
+    if (!out_b.ok()) { std::cout << out_b.message() << std::endl; return; }
+    DEBUG_EXPECT_EQ(out_b.value().size(), static_cast<size_t>(1));
+    if (out_a.value().empty() || out_b.value().empty()) return;
+
+    // 6. 两路径输出一致（≤1e-5）且非平凡（防全零假通过）
+    std::cout << "[单 onnx 重建] A.size=" << out_a.value()[0].size()
+              << " B.size=" << out_b.value()[0].size() << std::endl;
+    DEBUG_EXPECT_TRUE(tensors_close(out_a.value()[0], out_b.value()[0], 1e-5f));
+    const auto& va = out_a.value()[0].values();
+    bool non_trivial = false;
+    for (float v : va) {
+        if (std::fabs(v) > 1e-6f) { non_trivial = true; break; }
+    }
+    DEBUG_EXPECT_TRUE(non_trivial);
+}
+
+// 无内嵌 mylib_config（旧版/外部导出）→ 确定性错误，不返回"看似可用"的空配置
+DEBUG_TEST_F(checkpoint_cbs_fixture, onnx_load_config_without_embedded_fails) {
+    const std::string path = "tmp_ckpt_noconfig.onnx";
+    auto ops = make_dense_ops();
+    fill_distinct_weights(ops);
+    DEBUG_EXPECT_TRUE(CheckpointIO::save_onnx(ops, path).ok());   // 无 ctx ⇒ 无 mylib_config 键
+
+    auto rebuilt = versioning::onnx::load_network_config_from_onnx(path);
+    DEBUG_EXPECT_TRUE(!rebuilt.ok());
+    DEBUG_EXPECT_TRUE(rebuilt.error() == mylib::error_code::serialization_error);
+    DEBUG_EXPECT_TRUE(rebuilt.message().find("mylib_config") != std::string::npos);
+
+    // 文件本身不存在时走 parse_error，而不是崩溃/静默成功
+    auto missing = versioning::onnx::load_network_config_from_onnx("tmp_ckpt_no_such_file.onnx");
+    DEBUG_EXPECT_TRUE(!missing.ok());
+    DEBUG_EXPECT_TRUE(missing.error() == mylib::error_code::parse_error);
 }
 
 int main(int argc, char** argv) {

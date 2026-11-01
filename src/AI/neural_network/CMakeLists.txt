@@ -75,6 +75,9 @@ set(AI_NEURAL_NETWORK_SOURCES
     data/letterbox.cpp
     data/batch_visualizer.cpp
     versioning/checkpoint_io.cpp
+    # T1：ONNX 自描述补全（属性映射表 + 图输入/输出维度推断）与单 onnx 重建入口
+    versioning/onnx/onnx_selfdesc.cpp
+    versioning/onnx/onnx_network_config.cpp
 )
 
 mylib_add_library(

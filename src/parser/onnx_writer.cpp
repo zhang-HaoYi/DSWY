@@ -130,7 +130,13 @@ void write_attribute(wire_writer& w, const attribute& a, int depth) {
     if (!a.name.empty()) w.str(1, a.name);
     if (!a.ref_attr_name.empty()) w.str(21, a.ref_attr_name);
     w.key(20, 0); w.varint(static_cast<uint64_t>(a.type));
-    if (a.has_f()) { w.key(2, 5); uint32_t v; std::memcpy(&v, &a.f, 4); w.fixed32(v); }
+    // 标量 f（field 2）只在 AttributeProto.type == FLOAT 时写出：
+    // 旧实现用 attribute::has_f()（FLOAT 或 FLOATS 都为真）判定，导致 FLOATS 属性
+    // 额外附带一个协议里不该存在的标量 f=0 字段。T1 起属性映射表会写出序列型
+    // attribute（INTS/STRINGS 等），这类"类型字段与实际字段不匹配"的残留必须去掉。
+    if (a.type == static_cast<int32_t>(attribute_type::float_)) {
+        w.key(2, 5); uint32_t v; std::memcpy(&v, &a.f, 4); w.fixed32(v);
+    }
     if (a.type == static_cast<int32_t>(attribute_type::int_)) { w.key(3, 0); w.varint(static_cast<uint64_t>(a.i)); }
     if (a.type == static_cast<int32_t>(attribute_type::string_)) w.str(4, a.s);
     if (a.t) { wire_writer sub; write_tensor(sub, *a.t); w.msg(5, sub); }

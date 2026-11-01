@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <cstdint>
 
 #include "mylib/result.hpp"
 #include "AI/neural_network/core/operator.h"
@@ -38,16 +39,24 @@ struct CheckpointMetadata {
     float avg_loss = 0.0f;  // 该轮平均损失
 };
 
-// ONNX 保存可选上下文：携带结构信息，供 A 方案（metadata mylib_config）与
-// D 方案（多输入节点按 connections 写真实父边）使用。
-// 三个字段均可空，缺省行为与旧版一致：
+// ONNX 保存可选上下文：携带结构信息，供 A 方案（metadata mylib_config）、
+// D 方案（多输入节点按 connections 写真实父边）与 T1 自描述（attribute + dims）使用。
+// 字段均可空，缺省行为与旧版一致：
 // - config 空            → 不写 mylib_config 键（旧 onnx 读取方零破坏）
 // - operator_names/connections 空 → 图仍写线性链（旧版行为）
 // 传入 operator_names 时必须与 connections 成对、且与 ops 等长（拓扑序）
+//
+// T1 新增（均为可选，缺省 nullptr = 自动推断）：
+// - input_dims/output_dims 显式维度覆盖（<=0 的元素写成符号维度 dim_param="dynamic"）；
+//   缺省时 input 由「首算子输入通道 + config->dataset.img_size」推断（推导不出则写
+//   符号维度），output 由图内形状传播推断。attribute 一律按
+//   versioning/onnx/onnx_selfdesc.h 的属性映射表写出。
 struct OnnxSaveContext {
     const NetworkConfig* config = nullptr;                  // resolved NetworkConfig（融合前结构 + 已 resolve 的 nc）
     const std::vector<std::string>* operator_names = nullptr; // 与 ops 等长，融合后拓扑序（dag->operator_names）
     const std::vector<Connection>* connections = nullptr;     // 融合后生效连接（dag_state->connections）
+    const std::vector<int64_t>* input_dims = nullptr;         // 图输入维度覆盖（可空；-1 = 符号维度）
+    const std::vector<int64_t>* output_dims = nullptr;        // 图输出维度覆盖（可空；-1 = 符号维度）
 };
 
 // 检查点读写器（静态接口）
@@ -71,6 +80,15 @@ public:
     // ctx 非空且 config 非空 → 追加 metadata_props 键 mylib_config（resolved NetworkConfig
     // JSON，可被 ConfigParser::parse_json 回读）；ctx->operator_names/connections 非空 →
     // 多输入节点按 connections 写真实父边（D）；ctx 为空 → 与旧版逐字节一致（线性链、无 mylib_config）
+    //
+    // T1 自描述（无论 ctx 是否为空都生效）：
+    // - 每个节点按 versioning/onnx/onnx_selfdesc.h 的属性映射表写 ONNX attribute
+    //   （通用 layout + 算子结构超参）；未登记类型 → unsupported 错误，不静默忽略；
+    // - graph.input / graph.output 带 dims 与 elem_type=float（input 可由
+    //   「首算子输入通道 + config->dataset.img_size」推出 [1,C,H,W]）；
+    // - metadata_props 追加格式键 mylib_graph_form / mylib_attr_schema /
+    //   mylib_operator_count / mylib_input_layout（既有 format / checkpoint_version /
+    //   mylib_config / epoch / avg_loss 语义不变）。
     static mylib::result<void> save_onnx(
         const std::vector<std::shared_ptr<OperatorBase>>& ops,
         const std::string& path,

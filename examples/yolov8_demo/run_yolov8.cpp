@@ -30,7 +30,8 @@
 #include "AI/neural_network/inference/async_inference_engine.h"
 #include "AI/neural_network/inference/post_processor.h"
 #include "AI/neural_network/models/model_manager.h"
-#include "parser/onnx/onnx_parser.h"   // 配置回退：从 ONNX metadata mylib_config 重建（A 方案）
+// 配置回退：单 onnx 重建 NetworkConfig（库内公共入口，替代此前写在 demo 里的内联逻辑）
+#include "AI/neural_network/versioning/onnx/onnx_network_config.h"
 #include "AI/neural_network/data/letterbox.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/compute_device.h"
@@ -460,24 +461,17 @@ static void run_inference(RunAppConfig& app_cfg) {
                       cfg_path, model_file.message());
             return;
         }
-        auto parsed = parser::onnx::parse_from_file(model_file.value().string());
-        const std::string* embedded = nullptr;
-        if (parsed.ok() && parsed.value().graph) {
-            embedded = parsed.value().get_metadata("mylib_config");
-        }
-        if (embedded && !embedded->empty()) {
-            auto er = ConfigParser::parse_json(*embedded);
-            if (er.ok()) {
-                net_config = er.value();
-                have_config = true;
-                LOG_INFO("已从 ONNX 内嵌 mylib_config 重建网络配置 (operator_fusion={})",
-                         net_config.operator_fusion ? "true" : "false");
-            } else {
-                LOG_ERROR("ONNX 内嵌 mylib_config 解析失败: {}", er.message());
-            }
+        // 库内公共入口（versioning/onnx/onnx_network_config.h）：读盘 → metadata
+        // mylib_config → ConfigParser::parse_json。重建逻辑已下沉，demo 不再内联实现。
+        auto rebuilt = versioning::onnx::load_network_config_from_onnx(
+            model_file.value().string());
+        if (rebuilt.ok()) {
+            net_config = std::move(rebuilt.value());
+            have_config = true;
+            LOG_INFO("已从 ONNX 内嵌 mylib_config 重建网络配置 (operator_fusion={})",
+                     net_config.operator_fusion ? "true" : "false");
         } else {
-            LOG_WARN("ONNX 缺少 mylib_config 键（属旧版导出，无内嵌结构）: {}",
-                     model_file.value().string());
+            LOG_ERROR("从 ONNX 重建网络配置失败: {}", rebuilt.message());
         }
         if (!have_config) {
             LOG_ERROR("该模型无结构配置，无法还原算子拓扑：既无 {}，ONNX 也无可用 "

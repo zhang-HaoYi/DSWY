@@ -14,6 +14,7 @@
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/composite_operator.h"   // 复合算子树内查找内部 BN（running 统计往返）
 #include "AI/neural_network/runtime/dag_builder.h"   // D 方案：get_dependencies 复用父边排序口径
+#include "AI/neural_network/versioning/onnx/onnx_selfdesc.h"  // T1：属性映射表 + 图输入/输出维度推断
 #include "parser/onnx/onnx_parser.h"
 #include "parser/onnx/onnx_writer.h"
 
@@ -24,8 +25,12 @@
 #include <cctype>
 #include <cstring>
 #include <limits>
+#include <map>
 
 namespace AI::neural_network {
+
+// T1 自描述子模块（属性映射表 + 图输入/输出维度推断）的短别名
+namespace selfdesc = versioning::onnx;
 
 namespace {
 
@@ -356,6 +361,18 @@ mylib::result<void> CheckpointIO::save_onnx(
 
     m.metadata_props.emplace_back("format", "mylib_ckpt");
     m.metadata_props.emplace_back("checkpoint_version", std::to_string(kVersion));
+    // T1 格式键（纯增量，既有键语义不变）：
+    // - mylib_graph_form：图形态（本轮恒 "fused" 内部融合图；T2 标准图形态另行取值）
+    // - mylib_attr_schema：节点 attribute 的 Schema 版本（映射表版本）
+    // - mylib_operator_count：节点数（读侧可先校验规模再看 mylib_config）
+    // - mylib_input_layout：图输入布局（image / sequence）
+    m.metadata_props.emplace_back("mylib_graph_form", selfdesc::kGraphFormFused);
+    m.metadata_props.emplace_back("mylib_attr_schema",
+                                  std::to_string(selfdesc::kAttrSchemaVersion));
+    m.metadata_props.emplace_back("mylib_operator_count", std::to_string(ops.size()));
+    m.metadata_props.emplace_back(
+        "mylib_input_layout",
+        (ops.empty() || !ops.front()) ? "unknown" : layout_name(ops.front()->layout()));
     // A 方案：内嵌 resolved NetworkConfig（键 mylib_config，与旧分支 yolov8_onnx_io 同名先例）
     if (!mylib_config_json.empty()) {
         m.metadata_props.emplace_back("mylib_config", mylib_config_json);
@@ -372,12 +389,38 @@ mylib::result<void> CheckpointIO::save_onnx(
     g->name = "checkpoint";
     // D 方案：按 connections 写真实父边时需要 names 引用（校验已保证非空且等长）
     const bool use_real_edges = ctx && ctx->connections && ctx->operator_names;
+    // T1：节点名 → 同名 OperatorConfig（attr_source::config 的属性回落来源；缺则省略该类属性）
+    std::map<std::string, const OperatorConfig*> config_ops;
+    if (ctx && ctx->config && ctx->operator_names) {
+        for (const auto& oc : ctx->config->operators) {
+            if (!oc.name.empty()) config_ops.emplace(oc.name, &oc);
+        }
+    }
     for (size_t i = 0; i < ops.size(); ++i) {
         const auto& op = ops[i];
         auto n = std::make_shared<parser::onnx::node>();
         n->name = "op_" + std::to_string(i);
         n->op_type = op->type();
         n->domain = "mylib";
+        // T1：自描述属性（映射表驱动）。未登记类型在此处得到确定性错误，绝不静默留空。
+        {
+            selfdesc::attr_context attr_ctx;
+            attr_ctx.config = ctx ? ctx->config : nullptr;
+            attr_ctx.operator_names = ctx ? ctx->operator_names : nullptr;
+            if (ctx && ctx->operator_names &&
+                i < ctx->operator_names->size()) {
+                auto cit = config_ops.find((*ctx->operator_names)[i]);
+                if (cit != config_ops.end()) attr_ctx.config_op = cit->second;
+            }
+            auto attrs = selfdesc::collect_attributes(*op, attr_ctx);
+            if (!attrs.ok()) {
+                return mylib::result<void>::failure(
+                    attrs.error(),
+                    "CheckpointIO: ONNX 属性写出失败（op_" + std::to_string(i) +
+                    " type=" + op->type() + "）: " + attrs.message());
+            }
+            n->attribute = std::move(attrs.value());
+        }
         if (use_real_edges) {
             // D：数据输入 = 按 input_index 排序的真实父边（复用 DAGBuilder::get_dependencies
             // 口径：-1 排最后、按出现序稳定）；权重 initializer 仍追加在数据输入之后
@@ -459,17 +502,40 @@ mylib::result<void> CheckpointIO::save_onnx(
         g->node.push_back(std::move(n));
     }
 
-    // 输入输出描述：float、维度未知（IR v7 下 initializer 不需出现在 graph.input）
-    parser::onnx::value_info in_vi;
-    in_vi.name = "input";
-    in_vi.type = std::make_shared<parser::onnx::type_proto>();
-    in_vi.type->tensor = std::make_shared<parser::onnx::type_tensor>();
-    in_vi.type->tensor->elem_type = static_cast<int32_t>(parser::onnx::data_type::float_);
-    g->input.push_back(in_vi);
+    // 输入输出描述：elem_type=float，dim(s) 按 T1 自描述推断（推断不出则写符号维度；
+    // 秩也未知时保持旧行为：只写 elem_type 不写 shape）
+    selfdesc::shape_hint in_shape;
+    if (ctx && ctx->input_dims) {
+        in_shape = selfdesc::shape_from_dims(*ctx->input_dims);
+    } else {
+        in_shape = selfdesc::infer_graph_input_shape(ops, ctx ? ctx->config : nullptr);
+    }
+    g->input.push_back(selfdesc::make_value_info(
+        "input", in_shape, static_cast<int32_t>(parser::onnx::data_type::float_)));
     if (!ops.empty()) {
-        parser::onnx::value_info out_vi = in_vi;
-        out_vi.name = "op_" + std::to_string(ops.size() - 1) + "_out";
-        g->output.push_back(out_vi);
+        selfdesc::shape_hint out_shape;
+        if (ctx && ctx->output_dims) {
+            out_shape = selfdesc::shape_from_dims(*ctx->output_dims);
+        } else {
+            // 逐节点形状传播（仅取末端节点结果；中间节点 value_info 本轮不补全）
+            const std::vector<std::string> no_names;
+            const std::vector<Connection> no_conns;
+            const std::vector<std::string>& names_ref =
+                (ctx && ctx->operator_names) ? *ctx->operator_names : no_names;
+            const std::vector<Connection>& conns_ref =
+                (ctx && ctx->connections) ? *ctx->connections : no_conns;
+            auto hints = selfdesc::infer_graph_shapes(
+                ops, names_ref, conns_ref, in_shape, ctx ? ctx->config : nullptr);
+            if (!hints.ok()) {
+                return mylib::result<void>::failure(
+                    hints.error(),
+                    "CheckpointIO: ONNX 图输出维度推断失败: " + hints.message());
+            }
+            if (!hints.value().empty()) out_shape = hints.value().back();
+        }
+        g->output.push_back(selfdesc::make_value_info(
+            "op_" + std::to_string(ops.size() - 1) + "_out", out_shape,
+            static_cast<int32_t>(parser::onnx::data_type::float_)));
     }
     m.graph = g;
 
