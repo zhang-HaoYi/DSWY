@@ -6,9 +6,9 @@
 //      `predict` 出框；「合理」的判据在用例里逐条写明（分数 ∈ (0,1]、坐标有限且落在
 //      [-0.5,1.5]（DFL 允许出界半个画布）、类别 id ∈ [0, nc)、框数 ≤ max_detections）。
 // 2. **与现有 convert_yolov8n.py 产物在同输入下检测框集合一致、分数差 ≤1e-5**
-//    → 同一用例第二臂：`examples/.../yolov8n-office/{yolov8n-office.onnx,_config.json}`
-//      是离线脚本的产物；两臂同输入逐元素比对 **raw 输出**（更严于只比框）+ 逐框比对
-//      （类别相同、坐标与分数差 ≤1e-5）。
+//    → 同一用例第二臂：`examples/.../yolov8n-office-old/`（`yolov8n-office-old.onnx` +
+//      `yolov8n-office-old_config.json`）是离线脚本的配对产物；两臂同输入逐元素比对
+//      **raw 输出**（更严于只比框）+ 逐框比对（类别相同、坐标与分数差 ≤1e-5）。
 // 3. **识别失败的图给出明确错误码与未识别节点清单，不静默降级**
 //    → `recognize_rejects_*` 三个用例：库内融合图（invalid_argument / fused_graph_input）、
 //      未知标准算子（unsupported / unsupported_op）、合法算子但不成检测头形态
@@ -114,26 +114,22 @@ bool read_text_file(const std::string& path, std::string& out) {
 // 仓内真实 ultralytics 样板（只读；`res/` 被 .gitignore 忽略 ⇒ clean clone 缺失）
 const char* kSourceUltralytics =
     "tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx";
-// 离线脚本 convert_yolov8n.py 的产物目录（库内融合图 + config + 权重）。
-// `res/` 目录属"不入库的外部资产"，外部整理可能把转换产物移到 `-old` 子目录（本仓 2026-11-01
-// 出现过一次：`yolov8n-office/` 只留 onnx + class_name，config 与脚本进了 `-old/`）。
-// 故按"目录里同时存在 onnx 与 _config.json"来配对挑选，不写死单一路径。
-const char* kOfficeDirs[] = {
-    "examples/yolov8_demo/res/models/yolov8n-office",
-    "examples/yolov8_demo/res/models/yolov8n-office-old",
-};
+// 离线脚本 convert_yolov8n.py 的产物目录（库内融合图 + 库内排序的 config + 权重）。
+// `res/` 目录属"不入库的外部资产"（被 .gitignore 忽略）。注意配对口径：同级的
+// `yolov8n-office/` 现为官方模型直出，只有 `yolov8n-office.onnx`、**没有 config**，
+// 不能用于本用例的 A/B 两臂配对；只有 `-old/` 是 onnx + config 齐备的配对产物。
+const char* kOfficeDir = "examples/yolov8_demo/res/models/yolov8n-office-old";
+// 配对的两件套（转换后的 onnx + 库内排序的 config），文件名与目录名同前缀
+const char* kOfficeOnnx = "yolov8n-office-old.onnx";
+const char* kOfficeCfg = "yolov8n-office-old_config.json";
 
-// 选一个"自带 onnx + config"的产物目录；都没有则返回空串（用例 skip）
+// 返回"自带 onnx + config"的产物目录；两件套不齐则返回空串（用例 skip）
 std::string pick_office_dir() {
-    for (const char* d : kOfficeDirs) {
-        const std::string dir = source_path(d);
-        const std::string onnx = dir + "/yolov8n-office.onnx";
-        const std::string cfg = dir + "/yolov8n-office_config.json";
-        std::error_code e1, e2;
-        if (std::filesystem::exists(fs_path_utf8(onnx), e1) &&
-            std::filesystem::exists(fs_path_utf8(cfg), e2)) {
-            return dir;
-        }
+    const std::string dir = source_path(kOfficeDir);
+    std::error_code e1, e2;
+    if (std::filesystem::exists(fs_path_utf8(dir + "/" + kOfficeOnnx), e1) &&
+        std::filesystem::exists(fs_path_utf8(dir + "/" + kOfficeCfg), e2)) {
+        return dir;
     }
     return std::string();
 }
@@ -151,11 +147,9 @@ bool require_real_models() {
         }
     }
     if (pick_office_dir().empty()) {
-        for (const char* d : kOfficeDirs) {
-            std::cout << "[SKIP] 真实模型不存在：" << source_path(d)
-                      << "（该目录需同时含 yolov8n-office.onnx 与 yolov8n-office_config.json；"
-                         "未入库，需要时从备份/训练产物放入）" << std::endl;
-        }
+        std::cout << "[SKIP] 真实模型不存在：" << source_path(kOfficeDir)
+                  << "（该目录需同时含 " << kOfficeOnnx << " 与 " << kOfficeCfg
+                  << "；未入库，需要时从备份/训练产物放入）" << std::endl;
         all_present = false;
     }
     if (!all_present) {
@@ -312,8 +306,8 @@ DEBUG_TEST_F(ultra_fixture, recognize_real_yolov8n_and_detect) {
     const std::string office_dir = pick_office_dir();
     DEBUG_EXPECT_TRUE(!office_dir.empty());
     if (office_dir.empty()) return;
-    const std::string office_onnx = office_dir + "/yolov8n-office.onnx";
-    const std::string office_cfg = office_dir + "/yolov8n-office_config.json";
+    const std::string office_onnx = office_dir + "/" + kOfficeOnnx;
+    const std::string office_cfg = office_dir + "/" + kOfficeCfg;
     std::cout << "[B 臂产物目录] " << office_dir << std::endl;
     const std::string recognized_onnx = "tmp_ultra_recognized.onnx";
     // 320 而非 640：只做正确性对拍，4× 更省时；模型对输入尺寸无硬约束（stride 32 整除即可）

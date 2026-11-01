@@ -120,16 +120,21 @@ std::string source_path(const std::string& rel) {
 // clean clone 必然缺失 ⇒ 依赖它的用例显式 skip，不硬红也不伪造断言）
 const char* kSourceUltralytics =
     "tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx";
-// 库内已转载的 yolov8n（外部官方模型，只读；同样被 `res/` 忽略）
-const char* kOfficeDir = "examples/yolov8_demo/res/models/yolov8n-office";
+// 离线脚本 convert_yolov8n.py 的**配对**产物目录（库内融合图 + 库内排序的 config；只读，
+// 同样被 `res/` 忽略）。配对口径：同级的 `yolov8n-office/` 现为官方模型直出，只有
+// `yolov8n-office.onnx`、没有 config ⇒ 不能配对；只有 `-old/` 两件套齐备。
+const char* kOfficeDir = "examples/yolov8_demo/res/models/yolov8n-office-old";
+// 配对的两件套，文件名与目录名同前缀
+const char* kOfficeOnnx = "yolov8n-office-old.onnx";
+const char* kOfficeCfg = "yolov8n-office-old_config.json";
 
 // 真实模型依赖探测（本仓既有 skip 口径：打印明确原因后 return，不计失败）。
 // 返回 true = 全部依赖就位，用例照常跑完；false = 已打印缺失路径，调用方直接 return。
 bool require_real_models() {
     const std::string needed[] = {
         source_path(kSourceUltralytics),
-        source_path(std::string(kOfficeDir) + "/yolov8n-office.onnx"),
-        source_path(std::string(kOfficeDir) + "/yolov8n-office_config.json"),
+        source_path(std::string(kOfficeDir) + "/" + kOfficeOnnx),
+        source_path(std::string(kOfficeDir) + "/" + kOfficeCfg),
     };
     bool all_present = true;
     for (const auto& p : needed) {
@@ -308,7 +313,7 @@ NetworkConfig make_small_cfg(int img_size, int nc) {
 }
 
 // ==============================================================================
-// 已转载的 yolov8n（office）模型：config + DAG + 权重
+// 离线脚本产物 yolov8n-office-old（配对：config + 融合图 + 权重）
 // ==============================================================================
 
 struct office_model {
@@ -318,7 +323,7 @@ struct office_model {
 
     bool load() {
         dir = source_path(kOfficeDir);
-        auto cfg_res = ConfigParser::parse_network(dir + "/yolov8n-office_config.json");
+        auto cfg_res = ConfigParser::parse_network(dir + "/" + kOfficeCfg);
         if (!cfg_res.ok()) {
             std::cout << "[office config 解析失败] " << cfg_res.message() << std::endl;
             return false;
@@ -330,7 +335,7 @@ struct office_model {
             return false;
         }
         dag = std::move(dag_res.value());
-        auto loaded = CheckpointIO::load_into(dir + "/yolov8n-office.onnx", dag->operators);
+        auto loaded = CheckpointIO::load_into(dir + "/" + kOfficeOnnx, dag->operators);
         if (!loaded.ok()) {
             std::cout << "[office 权重加载失败] " << loaded.message() << std::endl;
             return false;
