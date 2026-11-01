@@ -287,7 +287,7 @@ MONITOR 字段含 num_pos、IoU/soft/w_geo/t 均值、废框数、wgeo<0.25 死�
 
 ### 5.9 behavior_rev：默认值版本锚
 
-**动机（稀疏 config + 变化默认 = 静默漂移）**。一份模型 config 只记录「用户显式写的那几个键」，其余全靠库的当下默认值。外部官方模型（如 yolov8n-office）的 `loss.params` 甚至整个为空；现网训练产物也只记 7 个稀疏键。库默认值一改，同一个模型文件跑出来的行为就**静默变了**，而没有任何字段记录「没说的地方用的是哪套默认」。behavior_rev 就是给这件事钉版本号。
+**动机（稀疏 config + 变化默认 = 静默漂移）**。一份模型 config 只记录「用户显式写的那几个键」，其余全靠库的当下默认值。外部官方模型（如 `examples/yolov8_demo/res/models/yolov8n-office-old/yolov8n-office-old_config.json`，离线脚本转换后的配对产物；官方直出的 `yolov8n-office/` 只有 `.onnx`、不带 config）的 `loss.params` 甚至整个为空；现网训练产物也只记 7 个稀疏键。库默认值一改，同一个模型文件跑出来的行为就**静默变了**，而没有任何字段记录「没说的地方用的是哪套默认」。behavior_rev 就是给这件事钉版本号。
 
 **语义**：
 
