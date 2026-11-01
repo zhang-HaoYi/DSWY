@@ -215,7 +215,7 @@ save_onnx 产出标准 ModelProto：ir_version=7、producer="mylib_neural_networ
 |------|------|
 | `ctx->input_dims` 提供 | 原样按该向量写（`<=0` 的元素写成 `dim_param="dynamic"`） |
 | 推断（默认） | 首算子 `dense` → `[1, in_features]`；`attention` → `[1, "sequence_length", embed_dim]`；其余 image 算子 → `[1, in_channels, H, W]`，其中 `H=W=config->dataset.img_size`（>0 时；与训练侧 letterbox 目标尺寸同源），否则写 `dim_param="height"/"width"`；`in_channels` 派生不出时写 `dim_param="in_channels"` |
-| 无 ops | 秩未知：只写 elem_type，不写 shape（与旧版一致） |
+| 无 ops | 秩未知：只写 elem_type；`shape` 字段**仍然写出**，但内容是空 `TensorShapeProto`（`dim` 个数 0 ⇒ rank 0），不是省略 shape 字段。这是预存的 writer 行为（`onnx_writer.cpp` 的 `write_type_tensor` 无条件写 shape 嵌套 message，非 T1 引入）；外部工具据此会读成 rank 0 而非「未知秩」 |
 | `ctx->output_dims` 提供 | 原样写 |
 | 推断（默认） | 沿 connections 逐节点做形状传播（conv/pooling/upsample/concat/c2f/sppf/dense/detect_head/… 各有规则），取末端节点结果；能定值就定值，定不出写符号维度。yolov8 全图在 640 输入下得到 `[(4*reg_max+nc)*(80²+40²+20²)]` 的 1D 形状 |
 

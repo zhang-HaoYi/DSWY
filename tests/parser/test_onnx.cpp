@@ -196,6 +196,152 @@ DEBUG_TEST(onnx, file_roundtrip) {
 }
 
 // ═══════════════════════════════════════════════════
+// AttributeProto 数值类型往返（T1 回归网）
+//
+// T1 修了属性序列化层的两处缺陷，此前 parser 侧没有任何用例覆盖：
+//   1) parser 把 FLOAT 标量（field 2）的 wire type 判成 1（fixed64），于是任何标准
+//      FLOAT 属性都被静默跳过（epsilon/momentum/scale 读成 0）；现按 5（fixed32）读；
+//   2) writer 曾用 attribute::has_f()（FLOAT 与 FLOATS 皆真）判定标量 f 是否写出，
+//      导致 FLOATS 序列属性额外带一个协议外的 f=0 字段；现仅 type==FLOAT 时写。
+// 两处都用最小模型（单节点、单属性、极短字符串、无权重张量）覆盖，并附协议级
+// 字节断言，避免「读回值恰好等于 0」这类假绿。
+// ═══════════════════════════════════════════════════
+
+namespace {
+
+// 最小单节点模型：只有一个节点、一个属性、无 initializer。
+model make_single_attr_model(const char* op_type, const attribute& attr0) {
+    model m;
+    m.ir_version = 7;
+    m.ir_version_set = true;
+    m.producer_name = "t";
+    auto g = std::make_shared<graph>();
+    g->name = "g";
+    m.graph = g;
+    auto n = std::make_shared<node>();
+    n->op_type = op_type;
+    n->name = "n";
+    n->input = {"x"};
+    n->output = {"y"};
+    n->attribute.push_back(attr0);
+    g->node.push_back(n);
+    return m;
+}
+
+uint32_t float_bits(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, 4);
+    return u;
+}
+
+// 标量 f：AttributeProto field 2 + wire type 5（fixed32）⇒ tag (2<<3)|5 = 0x15。
+// 旧 parser 误按 wire type 1（fixed64，tag 0x11）解析，旧 writer 也只在 has_f() 时写。
+constexpr uint8_t kScalarFloatTag = 0x15;
+
+bool contains_bytes(const std::vector<uint8_t>& buf, const std::vector<uint8_t>& needle) {
+    if (needle.empty() || buf.size() < needle.size()) return false;
+    return std::search(buf.begin(), buf.end(), needle.begin(), needle.end()) != buf.end();
+}
+
+} // namespace
+
+DEBUG_TEST(onnx, float_scalar_attribute_roundtrip) {
+    // 映射表里 conv_bn_silu / batch_norm 会写 epsilon、momentum 这类实值标量
+    attribute eps;
+    eps.name = "epsilon";
+    eps.type = static_cast<int32_t>(attribute_type::float_);
+    eps.f = 1e-5f;
+    attribute mom;
+    mom.name = "momentum";
+    mom.type = static_cast<int32_t>(attribute_type::float_);
+    mom.f = 0.9f;
+
+    model m = make_single_attr_model("BatchNorm", eps);
+    m.graph->node[0]->attribute.push_back(mom);
+
+    auto bytes = to_buffer(m);
+    DEBUG_EXPECT_TRUE(bytes.ok());
+    if (!bytes.ok()) return;
+
+    // 协议级：标量必须落在 field 2 上、以 fixed32 紧密写出的 4 字节（tag 0x15 + payload）
+    const float expect_vals[2] = {1e-5f, 0.9f};
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t bits = float_bits(expect_vals[k]);
+        const std::vector<uint8_t> needle = {
+            kScalarFloatTag,
+            static_cast<uint8_t>(bits & 0xFFu),
+            static_cast<uint8_t>((bits >> 8) & 0xFFu),
+            static_cast<uint8_t>((bits >> 16) & 0xFFu),
+            static_cast<uint8_t>((bits >> 24) & 0xFFu)};
+        DEBUG_EXPECT_TRUE(contains_bytes(bytes.value(), needle));
+    }
+
+    auto parsed = parse_from_buffer(bytes.value());
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok() || !parsed.value().graph || parsed.value().graph->node.empty()) return;
+    const node& n = *parsed.value().graph->node[0];
+
+    const attribute* a_eps = n.find_attribute("epsilon");
+    DEBUG_EXPECT_TRUE(a_eps != nullptr);
+    if (a_eps) {
+        DEBUG_EXPECT_EQ(a_eps->type, static_cast<int32_t>(attribute_type::float_));
+        DEBUG_EXPECT_EQ(float_bits(a_eps->f), float_bits(1e-5f));  // 逐位相等：旧实现读成 0
+        DEBUG_EXPECT_FLOAT_EQ(a_eps->f, 1e-5f, 1e-12);
+    }
+    const attribute* a_mom = n.find_attribute("momentum");
+    DEBUG_EXPECT_TRUE(a_mom != nullptr);
+    if (a_mom) {
+        DEBUG_EXPECT_EQ(a_mom->type, static_cast<int32_t>(attribute_type::float_));
+        DEBUG_EXPECT_EQ(float_bits(a_mom->f), float_bits(0.9f));
+        DEBUG_EXPECT_FLOAT_EQ(a_mom->f, 0.9f, 1e-12);
+    }
+}
+
+DEBUG_TEST(onnx, floats_sequence_attribute_no_trailing_scalar) {
+    // FLOATS 序列属性（如 Resize 的 scales）：既要完整读回，也不得夹带协议外的标量 f
+    const float expect_vals[4] = {1e-5f, 0.9f, 0.1f, -1.0f};
+    attribute sc;
+    sc.name = "scales";
+    sc.type = static_cast<int32_t>(attribute_type::floats);
+    sc.floats.assign(expect_vals, expect_vals + 4);
+
+    model m = make_single_attr_model("Resize", sc);
+    auto bytes = to_buffer(m);
+    DEBUG_EXPECT_TRUE(bytes.ok());
+    if (!bytes.ok()) return;
+
+    // 协议级：writer 先写 type（field 20，varint 11 ⇒ 0xA0 0x01 0x0B）再写 floats
+    // （field 7 打包，tag 0x3A + 长度 16 + 16 字节）；旧实现会在两者之间插入标量 f
+    // （0x15 + 00000000），因此「type 字段紧跟 packed floats」这一邻接断言即可证明
+    // 没有额外标量。payload 逐字节固定，避免浮点打印/舍入造成的假绿。
+    std::vector<uint8_t> tail = {0xA0, 0x01, 0x0B, 0x3A, 0x10};
+    for (float v : expect_vals) {
+        const uint32_t bits = float_bits(v);
+        tail.push_back(static_cast<uint8_t>(bits & 0xFFu));
+        tail.push_back(static_cast<uint8_t>((bits >> 8) & 0xFFu));
+        tail.push_back(static_cast<uint8_t>((bits >> 16) & 0xFFu));
+        tail.push_back(static_cast<uint8_t>((bits >> 24) & 0xFFu));
+    }
+    DEBUG_EXPECT_TRUE(contains_bytes(bytes.value(), tail));
+    // 更宽的一层：该最小流的字符串都短于 21 字节、负载字节里也没有 0x15，
+    // 因此整条流里出现 0x15 就只可能是「FLOATS 属性夹带的标量 f」——旧实现正是如此。
+    DEBUG_EXPECT_FALSE(contains_bytes(bytes.value(), {kScalarFloatTag}));
+
+    auto parsed = parse_from_buffer(bytes.value());
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok() || !parsed.value().graph || parsed.value().graph->node.empty()) return;
+    const attribute* a = parsed.value().graph->node[0]->find_attribute("scales");
+    DEBUG_EXPECT_TRUE(a != nullptr);
+    if (!a) return;
+    DEBUG_EXPECT_EQ(a->type, static_cast<int32_t>(attribute_type::floats));
+    DEBUG_EXPECT_EQ(a->floats.size(), 4u);
+    for (size_t i = 0; i < a->floats.size() && i < 4u; ++i)
+        DEBUG_EXPECT_EQ(float_bits(a->floats[i]), float_bits(expect_vals[i]));
+    // 没有协议外标量 f ⇒ parser 不该从 field 2 读到任何值
+    DEBUG_EXPECT_EQ(float_bits(a->f), float_bits(0.0f));
+}
+
+// ═══════════════════════════════════════════════════
 // 真实模型：Ultralytics YOLOv8n 标准 ONNX 结构与权重排布
 // ═══════════════════════════════════════════════════
 

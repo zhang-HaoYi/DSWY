@@ -43,16 +43,16 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | config | 2 | 1 | 2 |
 | core | 11 | 3 | 11 |
 | data | 6 | 6 | 6 |
-| gpu（含 shaders） | 18 | 0 | 18 |
-| inference | 2 | 2 | 2 |
+| gpu（含 shaders） | 19 | 0 | 18 |
+| inference | 3 | 3 | 3 |
 | loss | 1 | 1 | 1 |
 | models | 1 | 0 | 1 |
 | operators | 17 | 17 | 17 |
 | registry | 7 | 7 | 7 |
 | runtime | 4 | 4 | 4 |
 | training | 12 | 8 | 12 |
-| versioning | 5 | 4 | 5 |
-| 合计 | 93 | 56 | 93 |
+| versioning | 7 | 6 | 7 |
+| 合计 | 97 | 60 | 96 |
 
 ### 表 2：模块与手册对照（手册即导航）
 
@@ -152,6 +152,8 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | versioning | v1_handler | v1_handler.h + .cpp | [v1_handler.md](./versioning/v1_handler.md) |
 | versioning | v2_handler | v2_handler.h + .cpp | [v2_handler.md](./versioning/v2_handler.md) |
 | versioning | version_router | version_router.h + .cpp | [version_router.md](./versioning/version_router.md) |
+| versioning/onnx | onnx_network_config | onnx_network_config.h + .cpp | [onnx_network_config.md](./versioning/onnx/onnx_network_config.md) |
+| versioning/onnx | onnx_selfdesc | onnx_selfdesc.h + .cpp | [onnx_selfdesc.md](./versioning/onnx/onnx_selfdesc.md) |
 
 特殊配对：core/operator.md 同时覆盖 `src/core/operator_base.cpp`；compute/compute_context.md 同时覆盖 `src/compute/compute_context_vram.cpp`。
 
@@ -184,6 +186,7 @@ AI/neural_network/
 │                 conv2d_shader.h  dense_shader.h  detect_assemble_shader.h
 │                 elementwise_add_shader.h  elementwise_shader.h  fp16_select.h
 │                 layout_adaptor_shader.h  pooling_shader.h  upsample_shader.h
+│                 attention_shader.h
 ├── inference/    inference_engine.h  async_inference_engine.h  post_processor.h
 ├── loss/         yolov8_loss.h
 ├── models/       model_manager.h
@@ -201,6 +204,7 @@ AI/neural_network/
 │                 optimizer.h  task_aligned_assigner.h  trainer.h
 │                 training_metrics_collector.h  training_visualizer.h
 └── versioning/   checkpoint_io.h  model_handler.h  v1_handler.h  v2_handler.h  version_router.h
+    └── onnx/     onnx_network_config.h  onnx_selfdesc.h
 ```
 
 ## 4. 公共约定
@@ -325,7 +329,7 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 
 ## 10. 变更说明
 
-- 本目录（docs/开发手册/AI/neural_network/）下全部 93 本模块手册与本 README 为本次任务新建，未找到 docs/开发手册 下的既有样例手册，采用 dev-manual-writer 默认体例（分支 README 骨架 + 模块手册骨架），特此标注。
+- 本目录（docs/开发手册/AI/neural_network/）下全部 96 本模块手册与本 README 为本次任务新建，未找到 docs/开发手册 下的既有样例手册，采用 dev-manual-writer 默认体例（分支 README 骨架 + 模块手册骨架），特此标注。
 - 编写过程只读取证 include/AI/neural_network 与 src/AI/neural_network 源码，未修改、未新增、未删除 include/ 与 src/ 下任何文件。
 - 修正既有手册 gpu/shaders/cbs_shader.md 中的错字一处（"DX12 反影"改为"DX12 反射"），属文档内勘误。
 - 手册内注释与代码冲突处以代码为准，均以 ⚠️ 标注并在 §9 汇总。

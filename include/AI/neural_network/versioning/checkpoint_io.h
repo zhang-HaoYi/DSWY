@@ -55,8 +55,8 @@ struct OnnxSaveContext {
     const NetworkConfig* config = nullptr;                  // resolved NetworkConfig（融合前结构 + 已 resolve 的 nc）
     const std::vector<std::string>* operator_names = nullptr; // 与 ops 等长，融合后拓扑序（dag->operator_names）
     const std::vector<Connection>* connections = nullptr;     // 融合后生效连接（dag_state->connections）
-    const std::vector<int64_t>* input_dims = nullptr;         // 图输入维度覆盖（可空；-1 = 符号维度）
-    const std::vector<int64_t>* output_dims = nullptr;        // 图输出维度覆盖（可空；-1 = 符号维度）
+    const std::vector<int64_t>* input_dims = nullptr;         // 图输入维度覆盖（可空；<=0 的元素写符号维度 dim_param="dynamic"）
+    const std::vector<int64_t>* output_dims = nullptr;        // 图输出维度覆盖（可空；<=0 的元素写符号维度 dim_param="dynamic"）
 };
 
 // 检查点读写器（静态接口）
