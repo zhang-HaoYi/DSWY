@@ -33,14 +33,19 @@ ultralytics 权重与库内算子的对齐约定见 [ultralytics_model_loading.m
 | 不干的事 | 执行图（不引入 onnxruntime）、改算子、改推理数值行为、修改输入模型 |
 | 与 T2 的关系 | T2 是展开器（内部 → 标准），本模块是识别器（标准 → 内部）；**两侧共用 `graph_ir` 的同一张映射表与同一批结构常量**，见 §5 |
 
-它把离线脚本 `convert_yolov8n.py` 的职责搬到库内：脚本仍保留（可作为人工核对/对照资料），
-但**不再是唯一路径**——现在一行 `load_ultralytics_onnx()` 就能把仓内真实 `yolov8n.onnx`
-变成可推理的网络。
+它把离线脚本 `convert_yolov8n.py` 的职责搬到库内：脚本已不在源树（仅历史构建产物 `build/bin/**`
+里留存副本，可作人工核对/对照资料），但**不再是唯一路径**——现在一行 `load_ultralytics_onnx()`
+就能把仓内真实 `yolov8n.onnx` 变成可推理的网络。
 
-> 路径提示：脚本与转换产物在 `examples/yolov8_demo/res/models/yolov8n-office{,-old}/`，
-> 两目录都在 `.gitignore` 的 `res/` 规则下、**不入库**，且会随外部整理移动（2026-11-01 就出现过一次：
-> 转换产物被移到 `yolov8n-office-old/`）。本模块不依赖这些路径，测试按"目录里同时有 onnx 与
-> `_config.json`"来配对挑选（见 §9）。
+> 路径提示：资产在 `examples/yolov8_demo/res/models/` 下，两个目录职责不同（都在 `.gitignore` 的
+> `res/` 规则下、**不入库**）：
+> - `yolov8n-office/` —— **官方模型直出**：只有 `class_name.txt` + `yolov8n-office.onnx`
+>   （12,823,984 B），**没有 config json** ⇒ 归本模块（T3 识别器）直读；
+> - `yolov8n-office-old/` —— **转换后、库内排序的配对产物**：`class_name.txt` +
+>   `yolov8n-office-old.onnx`（12,677,104 B）+ `yolov8n-office-old_config.json`（9,874 B）
+>   ⇒ 测试里唯一被配对的目录与文件名（见 §9）。
+>
+> 本模块不依赖这些路径：识别器只读 `.onnx`，不读 config。
 
 ## 2. 引入与依赖
 
@@ -359,9 +364,9 @@ raw 分布。识别器只还原到 raw 语义，其后的解码交给 `post_proc
 
 夹具：`tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx`（262 节点 / 127 initializer /
 3,151,904 参数 / opset 12 / ir 7 / `images [1,3,640,640]` / `output0`），对照产物为离线脚本的
-转换结果（`examples/yolov8_demo/res/models/` 下同时含 `yolov8n-office.onnx` 与
-`yolov8n-office_config.json` 的那个目录；本仓实测时是 `yolov8n-office/`，外部整理后位于
-`yolov8n-office-old/`）。
+转换结果，即 `examples/yolov8_demo/res/models/yolov8n-office-old/` 的配对两件套
+（`yolov8n-office-old.onnx` + `yolov8n-office-old_config.json`）；同级的 `yolov8n-office/` 是
+官方模型直出（只有 `yolov8n-office.onnx`、没有 config），走 T3 识别器直读、不参与两臂对拍。
 
 | 指标 | 实测值 |
 |------|--------|
@@ -391,9 +396,9 @@ raw 分布。识别器只还原到 raw 语义，其后的解码交给 `post_proc
 | `standard_form_roundtrip_matches_fused_forward` | §5 对称性：T2 标准图 → 识别 → 前向 ≤1e-5（**不依赖真实模型**） |
 
 「真实模型缺失时显式 skip」：`yolov8n.onnx` 与 office 目录都在 `.gitignore` 的 `res/` 规则下、
-**不入库**（clean clone 必然没有）。B 臂产物目录不写死：用例在
-`yolov8n-office/`、`yolov8n-office-old/` 里挑**同时含** `yolov8n-office.onnx` 与
-`yolov8n-office_config.json` 的那个（外部整理移动目录时不会误判）。缺失时用例打印
+**不入库**（clean clone 必然没有）。B 臂产物目录与文件名**固定**为配对产物
+`yolov8n-office-old/`（`yolov8n-office-old.onnx` + `yolov8n-office-old_config.json`）；
+同级的 `yolov8n-office/` 是官方模型直出、无 config，不能配对。缺失时用例打印
 
 ```
 [SKIP] 真实模型不存在：<绝对路径>（该文件未入库，需要时从备份/训练产物放入）
@@ -463,8 +468,9 @@ engine.load("yolov8n_mylib.onnx");
 
 ### 10.2 与离线脚本的关系
 
-`convert_yolov8n.py` 仍可用于"一次性把官方权重转成库内产物目录"（`.onnx` + `_config.json` +
-`class_name.txt`）。库内直读只需 `.onnx`；`class_name.txt` 属于部署清单，不在本模块职责内。
+离线脚本 `convert_yolov8n.py`（源树已不含，仅历史构建产物 `build/bin/**` 里留存副本）仍可用于
+"一次性把官方权重转成库内产物目录"（`.onnx` + `_config.json` + `class_name.txt`）。库内直读只需
+`.onnx`；`class_name.txt` 属于部署清单，不在本模块职责内。
 
 ## 11. 已知限制与维护须知
 

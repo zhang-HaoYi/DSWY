@@ -8,8 +8,10 @@
 > 自动完成本节的手工约定并产出 `NetworkConfig` + 权重，见 [§10](#10-库内直读t3-识别器)；
 > ② **离线脚本**——本文档 §2–§9 描述的 `convert_yolov8n.py` 流程（保留，可作对照与一次性转换）。
 
-参考实现：离线脚本 `convert_yolov8n.py`（2026-10-19，COCO 80 类 yolov8n 真机验收；当前仓内副本在
-`examples/yolov8_demo/res/models/yolov8n-office{,-old}/`，该目录不进库、位置可能随外部整理移动）。
+参考实现：离线脚本 `convert_yolov8n.py`（2026-10-19，COCO 80 类 yolov8n 真机验收；**已不在源树**，
+仅历史构建产物 `build/bin/**/yolov8_demo/res/models/yolov8n-office/` 里留存副本）。模型资产在
+`examples/yolov8_demo/res/models/yolov8n-office{,-old}/`（`-office/` 为官方模型直出、`-old/` 为
+转换后配对产物），该目录不进库。
 库内直读参考实现：`src/AI/neural_network/versioning/onnx/ultralytics_recognizer.cpp`（见 [versioning/onnx/onnx_recognizer.md](./versioning/onnx/onnx_recognizer.md)）。
 
 ---
@@ -171,7 +173,7 @@ Ultralytics head 在 bottom-up 两处 concat 的第二入，与本库 `YOLOV8N_J
 
 | 项 | 约定 | 含义 |
 |----|------|------|
-| `loss.params` | 通常为空 `{}`（如 `examples/yolov8_demo/res/models/yolov8n-office/yolov8n-office_config.json`） | `assigner_type` 与全部分配器键都落库默认；`behavior_rev` 因此缺省 = **"V1"**（转化时刻的库默认语义，见 [training/cqglw_taa_assigner.md](./training/cqglw_taa_assigner.md) §5.9） |
+| `loss.params` | 通常为空 `{}`（如 `examples/yolov8_demo/res/models/yolov8n-office-old/yolov8n-office-old_config.json`） | `assigner_type` 与全部分配器键都落库默认；`behavior_rev` 因此缺省 = **"V1"**（转化时刻的库默认语义，见 [training/cqglw_taa_assigner.md](./training/cqglw_taa_assigner.md) §5.9） |
 | `operator_fusion` | 例：`false`（预设不写、默认 true） | 外部拓扑保持原样，不做库内融合折叠 |
 | `num_classes` / `dataset` | 例：`80` / 空 | 跟随外部模型自身口径，非预设的 `auto` |
 
@@ -204,7 +206,7 @@ Ultralytics head 在 bottom-up 两处 concat 的第二入，与本库 `YOLOV8N_J
 | BN ε | `src/AI/neural_network/operators/batch_norm_operator.cpp` |
 | 本库 YOLO 预设 | `include/AI/neural_network/config/yolov8_presets.h` |
 | demo 加载 | `examples/yolov8_demo/run_yolov8.cpp` |
-| 参考脚本 | `examples/yolov8_demo/res/models/yolov8n-office/convert_yolov8n.py` |
+| 参考脚本 | 已不在源树，仅历史构建产物 `build/bin/**/yolov8_demo/res/models/yolov8n-office` 目录下留存副本 |
 | **库内直读（识别器）** | `src/AI/neural_network/versioning/onnx/ultralytics_recognizer.cpp`；手册 [versioning/onnx/onnx_recognizer.md](./versioning/onnx/onnx_recognizer.md) |
 | 映射表 / 恒等 BN / 卷积重排 / DFL 锚点 | `src/AI/neural_network/versioning/onnx/graph_ir.cpp`；手册 [versioning/onnx/onnx_export.md](./versioning/onnx/onnx_export.md) |
 

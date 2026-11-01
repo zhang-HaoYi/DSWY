@@ -10,8 +10,8 @@
 //   `load_ultralytics_onnx(path)` → `recognized_network{config, 权重}`
 //   → `apply_recognized_weights(net, dag.operators)` 或
 //     `save_recognized_onnx(net, path)` + `InferenceEngine::load(path)`。
-// 它是离线脚本 `examples/yolov8_demo/res/models/yolov8n-office/convert_yolov8n.py` 的
-// **库内替代**（脚本保留，但不再是唯一路径）。
+// 它是离线脚本 `convert_yolov8n.py` 的**库内替代**（脚本已不在源树，仅历史构建产物
+// `build/bin/**` 里留存副本；不再是唯一路径）。
 //
 // 识别规则（与导出侧同源，细则见 `docs/开发手册/ai/neural_network/versioning/onnx/
 // onnx_recognizer.md`）：

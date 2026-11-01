@@ -207,7 +207,7 @@ Concat(dbox, cls, axis=1)                        = output0 [N, 4+nc, ΣHW]
 要点：
 
 - **恒等化不改算子**：它只影响**标准图里写出的四个常量张量**，融合图与推理行为完全不变；
-- 官方转载模型（如仓内 `yolov8n-office`）在融合图里本来就是 γ=`√(1+1e-5)`、β=0、μ=0、σ²=1 ⇒ `as_is` 与 `identity` 两策略产出**同一组张量**（用例按逐元素 ≤1e-6 断言两策略等价）；
+- 官方转载模型（如仓内 `yolov8n-office-old`，离线脚本转换后的库内配对产物）在融合图里本来就是 γ=`√(1+1e-5)`、β=0、μ=0、σ²=1 ⇒ `as_is` 与 `identity` 两策略产出**同一组张量**（用例按逐元素 ≤1e-6 断言两策略等价）；
 - `is_identity_bn(scale, shift, mean, var)` 是这段约定的**唯一判据**，T3 反向识别"官方已熔融 BN"时复用它，不要另写比较。
 
 ## 7. 图级自证与拓扑排序保证
@@ -228,7 +228,7 @@ Concat(dbox, cls, axis=1)                        = output0 [N, 4+nc, ΣHW]
 
 ## 8. 与仓内真实 yolov8n.onnx 的实测对拍
 
-夹具：`examples/yolov8_demo/res/models/yolov8n-office/`（库内已转载的官方 yolov8n，82 类以外同构）作为"本模型"，`tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx` 作为源。实测结果（`test_onnx_standard_export` 打印，2026-11-01 Release）：
+夹具：`examples/yolov8_demo/res/models/yolov8n-office-old/`（离线脚本转换后的库内配对产物：`yolov8n-office-old.onnx` + `yolov8n-office-old_config.json`）作为"本模型"，`tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx` 作为源。实测结果（`test_onnx_standard_export` 打印，2026-11-01 Release）：
 
 ### 8.1 算子直方图
 
@@ -406,7 +406,7 @@ auto r = CheckpointIO::save_onnx(dag->operators, "model.onnx", nullptr, &ctx);
 6. **`block_order` 只影响融合图**：标准图固定 `dbox | cls` 顺序，`cls_first/reg_first` 不下发；
 7. **标准图的 `value_info` 只写图输入/输出**：中间张量不补（外部工具按算子 shape inference 自行推导；本模块不做 shape inference）；
 8. **非 float 权重不支持**：本轮 initializer 只写 float32（库内权重/统计/锚点全是 float），int64 仅用于 `Reshape` 形状参数这类结构张量；
-9. **真实模型资产不在库内 ⇒ 相关用例显式 skip**：`tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx`（源 ultralytics，12.8 MB）与 `examples/yolov8_demo/res/models/yolov8n-office/`（本模型）都被 `.gitignore` 的 `res/` 规则忽略，**clean clone 必然缺失**。`test_onnx_standard_export` 中 `ultralytics_histogram_param_accounting_and_dfl_anchor` 与 `weights_bit_equal_to_source_ultralytics` 依赖它们：资产缺失时打印
+9. **真实模型资产不在库内 ⇒ 相关用例显式 skip**：`tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx`（源 ultralytics，12.8 MB）与 `examples/yolov8_demo/res/models/yolov8n-office-old/`（本模型，配对两件套 `yolov8n-office-old.onnx` + `yolov8n-office-old_config.json`）都被 `.gitignore` 的 `res/` 规则忽略，**clean clone 必然缺失**。`test_onnx_standard_export` 中 `ultralytics_histogram_param_accounting_and_dfl_anchor` 与 `weights_bit_equal_to_source_ultralytics` 依赖它们：资产缺失时打印
    `[SKIP] 真实模型不存在：<路径>（该文件未入库，需要时从备份/训练产物放入）` 后正常返回 —— **不硬红、也不伪造断言通过**（该用例的断言未执行）；资产就位时跑完全部断言。需要完整验收时，把上述文件（或其目录）放回原路径即可，不需改代码。
 
 ## 11. 维护须知

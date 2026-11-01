@@ -571,7 +571,7 @@ if(WIN32)
         $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
     )
 endif()
-# 仓内样板路径定位（examples/…/yolov8n-office 与 tests/ai/demo/…/yolov8n.onnx 只读）
+# 仓内样板路径定位（examples/…/yolov8n-office-old 配对产物与 tests/ai/demo/…/yolov8n.onnx 只读）
 target_compile_definitions(test_onnx_standard_export PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_onnx_standard_export COMMAND test_onnx_standard_export)
 
@@ -596,7 +596,7 @@ if(WIN32)
         $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
     )
 endif()
-# 仓内样板路径定位（tests/ai/demo/…/yolov8n.onnx 与 examples/…/yolov8n-office 只读）
+# 仓内样板路径定位（tests/ai/demo/…/yolov8n.onnx 与 examples/…/yolov8n-office-old 配对产物只读）
 target_compile_definitions(test_ultralytics_recognizer PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_ultralytics_recognizer COMMAND test_ultralytics_recognizer)
 
