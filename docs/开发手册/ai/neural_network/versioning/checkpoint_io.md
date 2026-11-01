@@ -93,6 +93,8 @@ struct OnnxSaveContext {
     const std::vector<Connection>* connections = nullptr;     // 融合后生效连接（dag_state->connections）
     const std::vector<int64_t>* input_dims = nullptr;         // 图输入维度覆盖（可空；<=0 ⇒ 符号维度）
     const std::vector<int64_t>* output_dims = nullptr;        // 图输出维度覆盖（可空；<=0 ⇒ 符号维度）
+    bool write_standard_form = false;                         // T2：同时导出标准算子图（<base>_standard.onnx）
+    std::string* standard_path_out = nullptr;                 // T2：输出标准图实际落盘路径（可空）
 };
 ```
 
@@ -101,6 +103,8 @@ struct OnnxSaveContext {
 | `config` | 写 metadata `mylib_config`（resolved NetworkConfig JSON），并向属性映射表提供 `attr_source::config` 的回落来源 | 不写 `mylib_config`，条件属性省略 |
 | `operator_names` + `connections` | 多输入节点按 connections 写**真实父边**（D 方案）；同时用于图输出形状传播 | 退化为旧版线性链 |
 | `input_dims` / `output_dims` | 显式维度覆盖（demo/推理固定 640 画布时可直接给死） | 自动推断（见 §5.4） |
+| `write_standard_form`（T2） | 额外展开并写出**标准算子图** `<base>_standard.onnx`（见 §5.7） | `false` ⇒ 产物与 T1 逐字节一致 |
+| `standard_path_out`（T2） | 回传标准图实际路径（调用方不必自己拼文件名） | 不回传 |
 
 `operator_names` 与 `connections` 必须成对提供且与 `ops` 等长，否则 `save_onnx` 返回 `invalid_argument`。
 
@@ -110,11 +114,12 @@ struct OnnxSaveContext {
 |----|----|---------|------|
 | `format` | `"mylib_ckpt"` | 恒写 | 检查点格式标识（既有，不变） |
 | `checkpoint_version` | `"1"` | 恒写 | 检查点版本（既有，不变） |
-| `mylib_graph_form` | `"fused"` | 恒写（T1 新增） | 图形态：本轮恒为内部融合图；T2 标准算子图另取值 |
+| `mylib_graph_form` | `"fused"` | 恒写（T1 新增） | 图形态：**本文件**是内部融合图；标准算子图形态取值 `"standard"`，写在另一个文件里（T2） |
 | `mylib_attr_schema` | `"1"` | 恒写（T1 新增） | 节点 attribute 的 Schema 版本（= `onnx_selfdesc::kAttrSchemaVersion`） |
 | `mylib_operator_count` | 节点数文本 | 恒写（T1 新增） | 读侧可先校验规模再解析 `mylib_config` |
 | `mylib_input_layout` | `"image"` / `"sequence"` / `"unknown"` | 恒写（T1 新增） | 图输入布局（首算子 `layout()`） |
 | `mylib_config` | resolved `NetworkConfig` JSON | `ctx->config` 非空 | 单 onnx 重建结构的权威来源（既有，语义不变） |
+| `mylib_standard_form` | 标准图**文件名**（不含路径） | `ctx->write_standard_form` 为真（T2 新增） | 交叉引用：本融合图对应的标准算子图产物；缺此键 = 未做双形态导出 |
 | `epoch` / `avg_loss` | 训练元数据 | `metadata` 非空 | 训练轮次/损失（既有，只写不读） |
 
 ## 4. API 参考
@@ -256,6 +261,26 @@ if (!cfg.ok()) { /* 旧版导出/外部模型：无 mylib_config，确定性报�
 ```
 
 细节见 [onnx/onnx_network_config.md](onnx/onnx_network_config.md)。`save_onnx` 带 `ctx->config` 导出的产物即自足：删掉外部 json 后重建的配置与 json 路径完全一致，前向输出逐元素 ≤1e-5（`test_checkpoint` 的 `onnx_self_rebuild_without_external_json` 用例盯这条）。
+
+### 5.7 双形态导出（T2：融合图 + 标准算子图）
+
+`ctx->write_standard_form = true` 时，`save_onnx` 一次调用产出**两个文件**：
+
+| 产物 | 路径 | 内容 | 用途 |
+|------|------|------|------|
+| 内部融合图 | `path`（调用方给的路径，语义与 T1 完全一致） | `op_type` = 内部算子名（`conv2d`/`c2f`/…）、`domain="mylib"`、一算子一节点 | 库内自用：`load_network_config_from_onnx` 重建、`load_into` 回填权重、推理 |
+| 标准算子图 | `standard_form_path(path)` = `<base>_standard.onnx` | `op_type` 全是标准 ONNX 算子（`Conv`/`BatchNormalization`/`Sigmoid`/`Mul`/`Split`/`Concat`/`MaxPool`/`Resize`/`Gemm`/`Softmax`/`Reshape`/`Transpose`），`domain` 空 | 对外互操作：外部执行器/可视化工具可直接打开 |
+
+执行顺序与失败语义（有意设计）：
+
+1. **先构建标准图**（`build_standard_graph`，纯内存）——内部类型不支持展开、算子未 setup、缺必需 config 字段时**在此失败**，此时融合图还没写，磁盘上不留"半成品"；
+2. 再写融合图；3. 最后写标准图。
+
+融合图 side 只多一个 metadata 键 `mylib_standard_form`（值为标准图**文件名**），用于把两个产物关联起来；其余键与节点/权重布局与 T1 逐字节一致（不做双形态导出时连这个键都不写）。标准图的形态与语义见 [onnx/onnx_export.md](onnx/onnx_export.md)。
+
+> ⚠️ **为什么是两个文件而不是"一个文件多 graph"**：ONNX `ModelProto` 只有**一个** `graph` 字段，没有同构多图容器；把标准图塞进 `graph.attribute`（GraphProto 属性）或子图会被外部工具当成「某个算子的属性」而不是模型，还会污染融合图字节。两文件方案同时满足三件事：融合图产物零变化（T1 重建路径一字不动）、标准图可被外部工具直接打开、两形态靠 metadata 互指。
+
+`standard_form_path` 的命名规则：`"a/model.onnx"` → `"a/model_standard.onnx"`；不以 `.onnx` 结尾时直接追加 `_standard.onnx`。
 
 ## 6. 完整示例
 

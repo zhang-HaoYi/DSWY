@@ -51,12 +51,29 @@ struct CheckpointMetadata {
 //   缺省时 input 由「首算子输入通道 + config->dataset.img_size」推断（推导不出则写
 //   符号维度），output 由图内形状传播推断。attribute 一律按
 //   versioning/onnx/onnx_selfdesc.h 的属性映射表写出。
+//
+// T2 新增（双形态导出，纯增量；缺省 false ⇒ 既有行为与产物逐字节不变）：
+// - write_standard_form = true 时，除原本的**内部融合图**（写到 path，语义不动）外，
+//   再在 `versioning/onnx/standard_exporter.h` 的 `standard_form_path(path)`
+//   （即 `<base>_standard.onnx`）写出一张**纯标准算子图**（内部融合算子展开为
+//   Conv/BatchNormalization/Sigmoid/Mul/Split/Concat/MaxPool/Resize/Gemm/Softmax…）；
+//   融合图 metadata 追加 `mylib_standard_form`（值为标准产物文件名）作交叉引用；
+// - 为什么是**两个文件**而不是一个文件多 graph：ONNX ModelProto 只有一个 `graph`
+//   字段，没有同构多图容器；把标准图塞进 graph.attribute/子图会让外部工具当成
+//   算子属性而非模型，且会污染融合图的字节。两文件方案让融合图产物**逐字节不受影响**
+//   （T1 的重建路径照旧），外部工具也能直接打开标准文件。详见
+//   `docs/开发手册/ai/neural_network/versioning/onnx/onnx_export.md` §2。
+// - 构建标准图在写融合图**之前**完成：结构不支持/算子未 setup 时直接失败，
+//   不留半成品。
 struct OnnxSaveContext {
     const NetworkConfig* config = nullptr;                  // resolved NetworkConfig（融合前结构 + 已 resolve 的 nc）
     const std::vector<std::string>* operator_names = nullptr; // 与 ops 等长，融合后拓扑序（dag->operator_names）
     const std::vector<Connection>* connections = nullptr;     // 融合后生效连接（dag_state->connections）
     const std::vector<int64_t>* input_dims = nullptr;         // 图输入维度覆盖（可空；<=0 的元素写符号维度 dim_param="dynamic"）
     const std::vector<int64_t>* output_dims = nullptr;        // 图输出维度覆盖（可空；<=0 的元素写符号维度 dim_param="dynamic"）
+
+    bool write_standard_form = false;     // T2：同时导出标准算子图（<base>_standard.onnx）
+    std::string* standard_path_out = nullptr;  // T2：输出实际写出的标准图路径（可空）
 };
 
 // 检查点读写器（静态接口）

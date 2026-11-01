@@ -78,6 +78,9 @@ set(AI_NEURAL_NETWORK_SOURCES
     # T1：ONNX 自描述补全（属性映射表 + 图输入/输出维度推断）与单 onnx 重建入口
     versioning/onnx/onnx_selfdesc.cpp
     versioning/onnx/onnx_network_config.cpp
+    # T2：标准算子图双形态导出（IR + 内部算子⇄标准算子映射表 + 标准子图展开器）
+    versioning/onnx/graph_ir.cpp
+    versioning/onnx/standard_exporter.cpp
 )
 
 mylib_add_library(

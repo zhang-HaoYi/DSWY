@@ -178,6 +178,8 @@ struct op_attr_mapping { const char* op_type; std::vector<attr_spec> attrs; cons
 inline constexpr int kAttrSchemaVersion = 1;          // 随 metadata_props["mylib_attr_schema"] 落盘
 inline constexpr const char* kLayoutAttrName = "layout";
 inline constexpr const char* kGraphFormFused = "fused";
+// 标准算子图形态取值 "standard" 在 graph_ir.h 的 kGraphFormStandard（T2），
+// 写在另一个产物 <base>_standard.onnx 里，见 [onnx_export.md](onnx_export.md) §2
 
 // ── 属性采集 ──
 mylib::result<std::vector<parser::onnx::attribute>>

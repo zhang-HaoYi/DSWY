@@ -551,6 +551,31 @@ endif()
 add_test(NAME test_onnx_format COMMAND test_onnx_format)
 
 # ------------------------------------------------------------------------------
+# ONNX 标准算子图双形态导出测试（T2）：标准图 parser 读回 + 拓扑序 /
+# 内部⇄标准展开序列不漂移 / 映射表双向覆盖与 unsupported 明确报错 /
+# 与仓内真实 yolov8n.onnx 对拍（直方图允许集 + 参数量差额账 + DFL 锚点）/
+# 权重重排逐位相等（含 BN 恒等化）/ 双形态并存不破坏 T1 重建与前向（≤1e-5）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_onnx_standard_export
+    SOURCES test_onnx_standard_export.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+# 补接线（同 test_onnx_format）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_onnx_standard_export PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，同文件 test_checkpoint 先例）
+    target_link_libraries(test_onnx_standard_export PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+# 仓内样板路径定位（examples/…/yolov8n-office 与 tests/ai/demo/…/yolov8n.onnx 只读）
+target_compile_definitions(test_onnx_standard_export PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME test_onnx_standard_export COMMAND test_onnx_standard_export)
+
+# ------------------------------------------------------------------------------
 # YOLOv8 新模块测试（使用新的 neural_network 模块）
 # 验证网络构建、配置解析、注册表等功能
 # 依赖 AI 库（含全部算子/损失实现与注册框架），无需手动编入 cpp

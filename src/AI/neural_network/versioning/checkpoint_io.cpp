@@ -15,6 +15,7 @@
 #include "AI/neural_network/operators/composite_operator.h"   // 复合算子树内查找内部 BN（running 统计往返）
 #include "AI/neural_network/runtime/dag_builder.h"   // D 方案：get_dependencies 复用父边排序口径
 #include "AI/neural_network/versioning/onnx/onnx_selfdesc.h"  // T1：属性映射表 + 图输入/输出维度推断
+#include "AI/neural_network/versioning/onnx/standard_exporter.h"  // T2：标准算子图（双形态出口）
 #include "parser/onnx/onnx_parser.h"
 #include "parser/onnx/onnx_writer.h"
 
@@ -33,6 +34,12 @@ namespace AI::neural_network {
 namespace selfdesc = versioning::onnx;
 
 namespace {
+
+// 取路径的文件名部分（兼容 '/' 与 '\\'）；用于 metadata 里记录标准图产物名（不写绝对路径）
+std::string file_name_of(const std::string& path) {
+    const size_t pos = path.find_last_of("/\\");
+    return pos == std::string::npos ? path : path.substr(pos + 1);
+}
 
 // 读取整个文件为字节（标准 ONNX 为二进制 protobuf，统一按字节读入再分流）
 mylib::result<std::vector<uint8_t>> read_file_bytes(const std::string& path) {
@@ -342,6 +349,22 @@ mylib::result<void> CheckpointIO::save_onnx(
         }
     }
 
+    // ── T2 双形态：先把标准算子图**构建**出来（结构不支持 / 算子未 setup / 缺必需
+    //    config 字段时直接失败，如此不会留下"融合图写了、标准图没写"的半成品），
+    //    真正落盘在融合图写出成功之后 ──
+    const bool dual_form = (ctx != nullptr) && ctx->write_standard_form;
+    std::string standard_path;
+    versioning::onnx::std_graph standard_graph;
+    if (dual_form) {
+        auto built = versioning::onnx::build_standard_graph(ops, ctx);
+        if (!built.ok()) {
+            return mylib::result<void>::failure(
+                built.error(), "CheckpointIO: 标准算子图构建失败: " + built.message());
+        }
+        standard_graph = std::move(built.value());
+        standard_path = versioning::onnx::standard_form_path(path);
+    }
+
     // 标准 ONNX ModelProto：节点=算子、initializer=权重、metadata_props=训练元数据
     parser::onnx::model m;
     m.ir_version = 7;
@@ -376,6 +399,11 @@ mylib::result<void> CheckpointIO::save_onnx(
     // A 方案：内嵌 resolved NetworkConfig（键 mylib_config，与旧分支 yolov8_onnx_io 同名先例）
     if (!mylib_config_json.empty()) {
         m.metadata_props.emplace_back("mylib_config", mylib_config_json);
+    }
+    // T2 双形态：融合图侧记录标准形态产物文件名（不写绝对路径；纯增量，缺省不写）
+    if (dual_form) {
+        m.metadata_props.emplace_back(selfdesc::kStdFormMetadataKey,
+                                      file_name_of(standard_path));
     }
     // 训练元数据：非空才写，保证无 metadata 时与 JSON 分支"缺省不写"语义一致
     if (metadata) {
@@ -544,6 +572,18 @@ mylib::result<void> CheckpointIO::save_onnx(
         return mylib::result<void>::failure(
             mylib::error_code::serialization_error,
             "CheckpointIO: ONNX 写出失败: " + wres.error_string());
+    }
+
+    // ── T2 双形态：融合图写成功后，再落标准算子图（另一个文件，互不改写）──
+    if (dual_form) {
+        auto swr = versioning::onnx::write_standard_graph(standard_graph, standard_path);
+        if (!swr.ok()) {
+            return mylib::result<void>::failure(
+                swr.error(),
+                "CheckpointIO: 标准算子图写出失败（融合图已写出 " + file_name_of(path) +
+                "）: " + swr.message());
+        }
+        if (ctx->standard_path_out) *ctx->standard_path_out = standard_path;
     }
     return mylib::result<void>::success();
 }
