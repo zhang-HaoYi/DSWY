@@ -423,13 +423,13 @@ void expect_cqglw_assigner_is_v1_defaults(CqglwTaaAssigner& a) {
 
 } // namespace
 
-// 9. office 夹具（外部官方模型，真实文件）：yolov8n-office_config.json 的 loss.params
+// 9. office 夹具（外部官方模型，真实文件）：yolov8n-office-old_config.json 的 loss.params
 //    是空的（assigner_type 与 25 键一个都没写）⇒ 一切落默认 = behavior_rev V1。
 //    断言：setup 后分配器参数面 ≡ V1 缺省臂 + 一轮 assign 结果与 V1 臂逐位一致。
 //    （这正是 rev 要保护的对象：稀疏 config + 变化默认 = 静默漂移，见 §5.9）
 DEBUG_TEST_F(yolov8_config_fixture, loss_office_config_defaults_to_v1) {
     const std::string office = std::string(SOURCE_DIR) +
-        "/examples/yolov8_demo/res/models/yolov8n-office/yolov8n-office_config.json";
+        "/examples/yolov8_demo/res/models/yolov8n-office-old/yolov8n-office-old_config.json";
     auto parsed = ConfigParser::parse_network(office);
     DEBUG_EXPECT_TRUE(parsed.ok());
     if (!parsed.ok()) return;
