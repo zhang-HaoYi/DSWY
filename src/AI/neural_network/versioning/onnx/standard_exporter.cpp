@@ -195,11 +195,11 @@ mylib::result<void> emit_conv(emitter& e, OperatorBase& op, const std::string& s
     e.add_init(make_float_tensor(bn, {static_cast<int64_t>(out_c)}, std::move(b.value())));
 
     std::vector<parser::onnx::attribute> attrs;
-    attrs.push_back(make_ints_attr("kernel_shape", square(k)));
-    attrs.push_back(make_ints_attr("strides", square(s)));
-    attrs.push_back(make_ints_attr("pads", sym_pads(p)));
-    attrs.push_back(make_ints_attr("dilations", {1, 1}));
-    attrs.push_back(make_int_attr("group", 1));
+    attrs.push_back(make_ints_attr(std_attr::kKernelShape, square(k)));
+    attrs.push_back(make_ints_attr(std_attr::kStrides, square(s)));
+    attrs.push_back(make_ints_attr(std_attr::kPads, sym_pads(p)));
+    attrs.push_back(make_ints_attr(std_attr::kDilations, {1, 1}));
+    attrs.push_back(make_int_attr(std_attr::kGroup, 1));
     e.add_node("Conv", {in, wn, bn}, {out}, std::move(attrs), origin_name, origin_type);
     return mylib::result<void>::success();
 }
@@ -253,8 +253,8 @@ mylib::result<void> emit_bn(emitter& e, OperatorBase& op, const std::string& sco
     e.add_init(make_float_tensor(vn, dims, std::move(var)));
 
     std::vector<parser::onnx::attribute> attrs;
-    attrs.push_back(make_float_attr("epsilon", bnop->eps()));
-    attrs.push_back(make_float_attr("momentum", bnop->momentum()));
+    attrs.push_back(make_float_attr(std_attr::kEpsilon, bnop->eps()));
+    attrs.push_back(make_float_attr(std_attr::kMomentum, bnop->momentum()));
     e.add_node("BatchNormalization", {in, sn, tn, mn, vn}, {out}, std::move(attrs),
                origin_name, origin_type);
     return mylib::result<void>::success();
@@ -304,12 +304,12 @@ mylib::result<void> emit_pool(emitter& e, OperatorBase& op, const std::string& s
                     "standard_exporter: 池化几何参数为 0（" + scope + "）");
     }
     std::vector<parser::onnx::attribute> attrs;
-    attrs.push_back(make_ints_attr("kernel_shape", square(k)));
-    attrs.push_back(make_ints_attr("strides", square(s)));
-    attrs.push_back(make_ints_attr("pads", sym_pads(p)));
-    attrs.push_back(make_int_attr("ceil_mode", 0));
+    attrs.push_back(make_ints_attr(std_attr::kKernelShape, square(k)));
+    attrs.push_back(make_ints_attr(std_attr::kStrides, square(s)));
+    attrs.push_back(make_ints_attr(std_attr::kPads, sym_pads(p)));
+    attrs.push_back(make_int_attr(std_attr::kCeilMode, 0));
     const bool is_avg = (type == "avg_pool2d");
-    if (is_avg) attrs.push_back(make_int_attr("count_include_pad", 0));
+    if (is_avg) attrs.push_back(make_int_attr(std_attr::kCountIncludePad, 0));
     e.add_node(is_avg ? "AveragePool" : "MaxPool", {in}, {out}, std::move(attrs),
                origin_name, origin_type);
     return mylib::result<void>::success();
@@ -329,15 +329,21 @@ mylib::result<void> emit_resize(emitter& e, OperatorBase& op, const std::string&
         return fail(mylib::error_code::serialization_error,
                     "standard_exporter: upsample 的 scale_factor 非正（" + scope + "）");
     }
-    const float sc = static_cast<float>(up->scale_factor());
     const std::string sn = emitter::t(scope, std_naming::kScaleIn);
-    e.add_init(make_float_tensor(sn, {4}, {1.0f, 1.0f, sc, sc}));
+    {
+        // scales 的形状不变量由 graph_ir 与识别侧共用（`upsample_scales`）
+        const auto dims = upsample_scales(static_cast<size_t>(up->scale_factor()));
+        std::vector<float> scales_f;
+        scales_f.reserve(dims.size());
+        for (int64_t v : dims) scales_f.push_back(static_cast<float>(v));
+        e.add_init(make_float_tensor(sn, dims, std::move(scales_f)));
+    }
     std::vector<parser::onnx::attribute> attrs;
-    attrs.push_back(make_string_attr("mode", up->mode()));
+    attrs.push_back(make_string_attr(std_attr::kMode, up->mode()));
     // 与库内最近邻「取 (int)(x / scale)」口径对齐的坐标变换：asymmetric
-    attrs.push_back(make_string_attr("coordinate_transformation_mode", "asymmetric"));
+    attrs.push_back(make_string_attr(std_attr::kCoordTransform, "asymmetric"));
     if (up->mode() == "nearest") {
-        attrs.push_back(make_string_attr("nearest_mode", "floor"));
+        attrs.push_back(make_string_attr(std_attr::kNearestMode, "floor"));
     }
     e.add_node("Resize", {in, "", sn}, {out}, std::move(attrs), origin_name, origin_type);
     return mylib::result<void>::success();
@@ -375,9 +381,9 @@ mylib::result<void> emit_gemm(emitter& e, OperatorBase& op, const std::string& s
                                  std::move(w.value())));
     e.add_init(make_float_tensor(bn, {static_cast<int64_t>(out_f)}, std::move(b.value())));
     std::vector<parser::onnx::attribute> attrs;
-    attrs.push_back(make_float_attr("alpha", 1.0f));
-    attrs.push_back(make_float_attr("beta", 1.0f));
-    attrs.push_back(make_int_attr("transB", 1));
+    attrs.push_back(make_float_attr(std_attr::kAlpha, 1.0f));
+    attrs.push_back(make_float_attr(std_attr::kBeta, 1.0f));
+    attrs.push_back(make_int_attr(std_attr::kTransB, 1));
     e.add_node("Gemm", {in, wn, bn}, {out}, std::move(attrs), origin_name, origin_type);
     return mylib::result<void>::success();
 }
@@ -424,7 +430,7 @@ mylib::result<void> emit_activation(emitter& e, OperatorBase& op, const std::str
                         "且同名 OperatorConfig 未提供（node=" + origin_name +
                         "）——拒绝猜默认值，否则标准图与库内前向不一致");
         }
-        attrs.push_back(make_float_attr("alpha", static_cast<float>(alpha)));
+        attrs.push_back(make_float_attr(std_attr::kAlpha, static_cast<float>(alpha)));
     }
     e.add_node(std_op, {in}, {out}, std::move(attrs), origin_name, origin_type);
     return mylib::result<void>::success();
@@ -482,7 +488,7 @@ mylib::result<void> expand_c2f(emitter& e, OperatorBase& op, const std::string& 
     // chunk(2)
     const std::string c0 = emitter::t(prefix, "split", 0);
     const std::string c1 = emitter::t(prefix, "split", 1);
-    e.add_node("Split", {cv1_out}, {c0, c1}, {make_int_attr("axis", 1)}, origin_name, "c2f");
+    e.add_node("Split", {cv1_out}, {c0, c1}, {make_int_attr(std_attr::kAxis, 1)}, origin_name, "c2f");
 
     std::vector<std::string> flows = {c0, c1};
     for (size_t j = 0; j < n; ++j) {
@@ -513,7 +519,7 @@ mylib::result<void> expand_c2f(emitter& e, OperatorBase& op, const std::string& 
 
     // Concat((n+2) 路, axis=1)
     const std::string cat = emitter::t(prefix, "cat");
-    e.add_node("Concat", flows, {cat}, {make_int_attr("axis", 1)}, origin_name, "c2f");
+    e.add_node("Concat", flows, {cat}, {make_int_attr(std_attr::kAxis, 1)}, origin_name, "c2f");
 
     // cv2
     const size_t cv2_base = subs->size() - 3;
@@ -571,7 +577,7 @@ mylib::result<void> expand_sppf(emitter& e, OperatorBase& op, const std::string&
     }
 
     const std::string cat = emitter::t(prefix, "cat");
-    e.add_node("Concat", cat_inputs, {cat}, {make_int_attr("axis", 1)}, origin_name, "sppf");
+    e.add_node("Concat", cat_inputs, {cat}, {make_int_attr(std_attr::kAxis, 1)}, origin_name, "sppf");
 
     return emit_cbs(e, *(*subs)[6], *(*subs)[7], prefix + ".cv2", cat, out,
                     origin_name, "sppf");
@@ -675,9 +681,9 @@ mylib::result<void> expand_detect_head(emitter& e, OperatorBase& op, const std::
     std::vector<std::string> cls_flat(scales);
     const std::string reg_flat_shape = emitter::t(prefix, "regflat_shape");
     const std::string cls_flat_shape = emitter::t(prefix, "clsflat_shape");
-    e.add_init(make_int64_tensor(reg_flat_shape, {3},
-                                 {0, static_cast<int64_t>(reg_max * kDflSides), -1}));
-    e.add_init(make_int64_tensor(cls_flat_shape, {3}, {0, static_cast<int64_t>(nc), -1}));
+    // 展平目标形状与识别侧的匹配常量同源（graph_ir::detect_*_flat_shape）
+    e.add_init(make_int64_tensor(reg_flat_shape, {3}, detect_reg_flat_shape(reg_max)));
+    e.add_init(make_int64_tensor(cls_flat_shape, {3}, detect_cls_flat_shape(nc)));
     for (size_t s = 0; s < scales; ++s) {
         const std::string sscope = prefix + ".s" + std::to_string(s);
         reg_flat[s] = emitter::t(sscope, "reg_flat");
@@ -694,7 +700,7 @@ mylib::result<void> expand_detect_head(emitter& e, OperatorBase& op, const std::
     //   → Softmax(axis=1) → Conv(1x1, weight = arange(0..reg_max-1) 形状 [1,reg_max,1,1])
     //   → [N,1,4,ΣHW] → Reshape [N,4,-1]（= dbox）
     const std::string reg_cat = emitter::t(prefix, "reg_cat");
-    e.add_node("Concat", reg_flat, {reg_cat}, {make_int_attr("axis", 2)}, origin_name,
+    e.add_node("Concat", reg_flat, {reg_cat}, {make_int_attr(std_attr::kAxis, 2)}, origin_name,
                "detect_head");
 
     const std::string dscope = prefix + ".dfl";
@@ -705,37 +711,35 @@ mylib::result<void> expand_detect_head(emitter& e, OperatorBase& op, const std::
     const std::string dbox = emitter::t(dscope, std_naming::kOut);
     {
         const std::string shape1 = emitter::t(dscope, "shape1");
-        e.add_init(make_int64_tensor(shape1, {4},
-                                     {0, static_cast<int64_t>(kDflSides),
-                                      static_cast<int64_t>(reg_max), -1}));
+        e.add_init(make_int64_tensor(shape1, {4}, dfl_reshape_in_shape(reg_max)));
         e.add_node("Reshape", {reg_cat, shape1}, {r1}, {}, origin_name, "detect_head");
-        e.add_node("Transpose", {r1}, {tr}, {make_ints_attr("perm", {0, 2, 1, 3})},
+        e.add_node("Transpose", {r1}, {tr}, {make_ints_attr(std_attr::kPerm, {0, 2, 1, 3})},
                    origin_name, "detect_head");
-        e.add_node("Softmax", {tr}, {sm}, {make_int_attr("axis", 1)}, origin_name, "detect_head");
+        e.add_node("Softmax", {tr}, {sm}, {make_int_attr(std_attr::kAxis, 1)}, origin_name, "detect_head");
 
         const std::string wn = emitter::t(dscope, std_naming::kWeight);
         e.add_init(make_float_tensor(wn, {1, static_cast<int64_t>(reg_max), 1, 1},
                                      dfl_anchor(reg_max)));
         std::vector<parser::onnx::attribute> cattrs;
-        cattrs.push_back(make_ints_attr("kernel_shape", {1, 1}));
-        cattrs.push_back(make_ints_attr("strides", {1, 1}));
-        cattrs.push_back(make_ints_attr("pads", {0, 0, 0, 0}));
-        cattrs.push_back(make_ints_attr("dilations", {1, 1}));
-        cattrs.push_back(make_int_attr("group", 1));
+        cattrs.push_back(make_ints_attr(std_attr::kKernelShape, {1, 1}));
+        cattrs.push_back(make_ints_attr(std_attr::kStrides, {1, 1}));
+        cattrs.push_back(make_ints_attr(std_attr::kPads, {0, 0, 0, 0}));
+        cattrs.push_back(make_ints_attr(std_attr::kDilations, {1, 1}));
+        cattrs.push_back(make_int_attr(std_attr::kGroup, 1));
         e.add_node("Conv", {sm, wn}, {anchor_out}, std::move(cattrs), origin_name, "detect_head");
 
         const std::string shape2 = emitter::t(dscope, "shape2");
-        e.add_init(make_int64_tensor(shape2, {3}, {0, static_cast<int64_t>(kDflSides), -1}));
+        e.add_init(make_int64_tensor(shape2, {3}, dfl_reshape_out_shape()));
         e.add_node("Reshape", {anchor_out, shape2}, {dbox}, {}, origin_name, "detect_head");
     }
 
     // ── 4) cls 跨尺度拼接 → Sigmoid → [dbox ; cls] ──
     const std::string cls_cat = emitter::t(prefix, "cls_cat");
     const std::string cls_prob = emitter::t(prefix, "cls_prob");
-    e.add_node("Concat", cls_flat, {cls_cat}, {make_int_attr("axis", 2)}, origin_name,
+    e.add_node("Concat", cls_flat, {cls_cat}, {make_int_attr(std_attr::kAxis, 2)}, origin_name,
                "detect_head");
     e.add_node("Sigmoid", {cls_cat}, {cls_prob}, {}, origin_name, "detect_head");
-    e.add_node("Concat", {dbox, cls_prob}, {out}, {make_int_attr("axis", 1)}, origin_name,
+    e.add_node("Concat", {dbox, cls_prob}, {out}, {make_int_attr(std_attr::kAxis, 1)}, origin_name,
                "detect_head");
     return mylib::result<void>::success();
 }

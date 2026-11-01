@@ -51,8 +51,8 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | registry | 7 | 7 | 7 |
 | runtime | 4 | 4 | 4 |
 | training | 12 | 8 | 12 |
-| versioning | 9 | 8 | 8 |
-| 合计 | 99 | 62 | 97 |
+| versioning | 10 | 9 | 9 |
+| 合计 | 100 | 63 | 98 |
 
 ### 表 2：模块与手册对照（手册即导航）
 
@@ -156,6 +156,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | versioning/onnx | onnx_selfdesc | onnx_selfdesc.h + .cpp | [onnx_selfdesc.md](./versioning/onnx/onnx_selfdesc.md) |
 | versioning/onnx | graph_ir | graph_ir.h + .cpp | [onnx_export.md](./versioning/onnx/onnx_export.md) |
 | versioning/onnx | standard_exporter | standard_exporter.h + .cpp | [onnx_export.md](./versioning/onnx/onnx_export.md) |
+| versioning/onnx | ultralytics_recognizer | ultralytics_recognizer.h + .cpp | [onnx_recognizer.md](./versioning/onnx/onnx_recognizer.md) |
 
 特殊配对：core/operator.md 同时覆盖 `src/core/operator_base.cpp`；compute/compute_context.md 同时覆盖 `src/compute/compute_context_vram.cpp`。
 
@@ -207,6 +208,7 @@ AI/neural_network/
 │                 training_metrics_collector.h  training_visualizer.h
 └── versioning/   checkpoint_io.h  model_handler.h  v1_handler.h  v2_handler.h  version_router.h
     └── onnx/     onnx_network_config.h  onnx_selfdesc.h  graph_ir.h  standard_exporter.h
+                  ultralytics_recognizer.h
 ```
 
 ## 4. 公共约定
@@ -275,6 +277,7 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 | 指标与可视化 | [training/training_metrics_collector.md](./training/training_metrics_collector.md)、[training/training_visualizer.md](./training/training_visualizer.md) |
 | 检查点与导出 | [versioning/checkpoint_io.md](./versioning/checkpoint_io.md)、[training/model_exporter.md](./training/model_exporter.md) |
 | 标准算子图导出（双形态 / 内部⇄标准映射 / BN 恒等 / DFL） | [versioning/onnx/onnx_export.md](./versioning/onnx/onnx_export.md)；属性映射表见 [versioning/onnx/onnx_selfdesc.md](./versioning/onnx/onnx_selfdesc.md) |
+| 标准算子图反向识别（ultralytics 检测图 → 融合 DAG，库内直读） | [versioning/onnx/onnx_recognizer.md](./versioning/onnx/onnx_recognizer.md)；手工对照见 [ultralytics_model_loading.md §10](./ultralytics_model_loading.md) |
 | 模型文件管理 | [models/model_manager.md](./models/model_manager.md) |
 | Ultralytics ONNX 转载 | [ultralytics_model_loading.md](./ultralytics_model_loading.md)（官方权重映射进本库：目录约定、权重重排、BN 恒等、连接序） |
 | 推理与解码 | [inference/inference_engine.md](./inference/inference_engine.md)、[inference/async_inference_engine.md](./inference/async_inference_engine.md)、[inference/post_processor.md](./inference/post_processor.md) |
@@ -338,3 +341,4 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 - 手册内注释与代码冲突处以代码为准，均以 ⚠️ 标注并在 §9 汇总。
 - 2026-10-18 未 GPU 化算子常驻反向任务：operators/ 下 activation/dense/channel_slice/concat/elementwise_add/layout_adaptor/detect_head/attention 八本手册增补「反向 GPU 通道」节；gpu/shaders/ 下 attention/detect_assemble/layout_adaptor/concat 四本增补 fp16/disassemble 变体说明；training/dag_trainer.md 同步 `bwd_gpu_multi` 多输出接线。
 - 2026-11-01 ONNX 协议补全：新增 `versioning/onnx/onnx_export.md`（标准算子图双形态导出，覆盖 `graph_ir` + `standard_exporter` 两个模块），`versioning/checkpoint_io.md` 增补 §3.2 双形态字段、§3.4 metadata 键 `mylib_standard_form`、§5.7 双形态导出。**表 1 与表 2 的计数已按 `include/` `src/` `docs/开发手册/ai/neural_network/` 三处实际文件重新核对**：versioning 行 7/6/7 → 9/8/8，合计 97/60/96 → 99/62/97（表 2 数据行 96 → 98）。口径不变：`.cpp` 列只计被 CMake 收录的实现文件，故 `src/AI/neural_network/operators/operator_registry.cpp`（旧 API 遗留、未收录）不计入——这是表 1 里 operators 行 17 与物理文件数 18 的既有差异，非本次改动引入。
+- 2026-11-01（T3）标准图反向识别：新增 `versioning/onnx/onnx_recognizer.md`（覆盖 `ultralytics_recognizer` 模块：识别规则、与导出侧的对称性、支持面、错误码、skip 语义），`ultralytics_model_loading.md` 增补 §10「库内直读」并更新开头两条路径说明与 §9 源码索引。**表 1 与表 2 计数按实际文件重新盘点**：versioning 行 9/8/8 → 10/9/9，合计 99/62/97 → 100/63/98（表 2 数据行 98 → 99）；§3 文件引入树补 `ultralytics_recognizer.h`，§6 速查表补「标准算子图反向识别」一行。口径不变（`.cpp` 只计 CMake 收录文件）。

@@ -30,8 +30,9 @@
 // 标准节点上（例如 Conv 的 `kernel_shape/strides/pads/dilations/group`）。
 //
 // 与 T3 的关系：`ultralytics_recognizer`（T3）反向识别时，用本文件的
-// `expand_sequence()` / `op_expand_table()` / `bn_identity_*` / `conv_weight_from_onnx()`
-// 做「标准子图 → 内部算子」的还原，禁止在识别器里另写一套展开规则。
+// `expand_sequence()` / `op_expand_table()` / `bn_identity_*` / `conv_weight_from_onnx()` /
+// `dfl_anchor()` / `std_attr` / 结构形状常量做「标准子图 → 内部算子」的还原，禁止在识别器里
+// 另写一套展开规则；识别侧每次还原后还要经 `verify_sequence()` 与映射表逐项自证。
 
 #pragma once
 
@@ -289,5 +290,63 @@ std::vector<float> dfl_anchor(size_t reg_max);
 
 // Reg_max 分配：detect_head 的 reg 分支输出通道数 = 4 * reg_max
 inline constexpr size_t kDflSides = 4;
+
+// ==============================================================================
+// 识别方向（T3）：与导出侧共用的属性名、结构形状与序列自证
+// ==============================================================================
+//
+// 为什么放在这里：导出（`standard_exporter`）与识别（`ultralytics_recognizer`）读写的
+// 是**同一份协议**——属性名、DFL 表达的形状常量、展开序列。任何一侧另写一份字面量都会
+// 让两侧悄悄漂移（导出改成 `axis=-1`、识别仍认 `axis=2` 之类）。所以：
+// - 属性名集中成 `std_attr`，导出写、识别读都用这里的常量；
+// - `detect_head` 的 DFL 表达形状集中成下面四个函数，导出按此写、识别按此匹配；
+// - 识别侧把「实际观察到的标准算子序列」交给 `verify_sequence()`，由 `expand_sequence()`
+//   逐项比对（同一张表），不一致即确定性失败——与 T2 的导出侧序列自证同一条判据。
+
+namespace std_attr {
+
+inline constexpr const char* kKernelShape = "kernel_shape";
+inline constexpr const char* kStrides = "strides";
+inline constexpr const char* kPads = "pads";
+inline constexpr const char* kDilations = "dilations";
+inline constexpr const char* kGroup = "group";
+inline constexpr const char* kCeilMode = "ceil_mode";
+inline constexpr const char* kCountIncludePad = "count_include_pad";
+inline constexpr const char* kAxis = "axis";
+inline constexpr const char* kSplit = "split";
+inline constexpr const char* kPerm = "perm";
+inline constexpr const char* kEpsilon = "epsilon";
+inline constexpr const char* kMomentum = "momentum";
+inline constexpr const char* kMode = "mode";
+inline constexpr const char* kCoordTransform = "coordinate_transformation_mode";
+inline constexpr const char* kNearestMode = "nearest_mode";
+inline constexpr const char* kAlpha = "alpha";
+inline constexpr const char* kBeta = "beta";
+inline constexpr const char* kTransB = "transB";
+inline constexpr const char* kValue = "value";   // Constant 节点的张量属性名
+
+} // namespace std_attr
+
+// detect_head 逐尺度展平目标形状（`{0, 4*reg_max, -1}` / `{0, nc, -1}`）
+std::vector<int64_t> detect_reg_flat_shape(size_t reg_max);
+std::vector<int64_t> detect_cls_flat_shape(size_t num_classes);
+
+// DFL 表达的形状：入口 `{0, 4, reg_max, -1}`、出口 `{0, 4, -1}`
+std::vector<int64_t> dfl_reshape_in_shape(size_t reg_max);
+std::vector<int64_t> dfl_reshape_out_shape();
+
+// Resize 的 scales 初始值（NCHW：`{1,1,f,f}`）
+std::vector<int64_t> upsample_scales(size_t factor);
+
+// 识别侧序列自证：observed 为识别器认定的「该内部算子展开后的标准算子名有序序列」
+// （拓扑序，与导出侧发射顺序同口径）。内部转调 `expand_sequence(op_type, shape)`，
+// 不一致返回 serialization_error（消息含两串），把导出与识别钉成同一份规则。
+// 失败：op_type 未登记 / 形态 unsupported / 序列不一致。
+mylib::result<void> verify_sequence(const std::vector<std::string>& observed,
+                                    const std::string& op_type,
+                                    const expand_shape& shape);
+
+// 标准算子序列拼接（报错/日志用，逗号分隔）
+std::string join_op_sequence(const std::vector<std::string>& ops);
 
 } // namespace AI::neural_network::versioning::onnx

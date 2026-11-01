@@ -81,6 +81,8 @@ set(AI_NEURAL_NETWORK_SOURCES
     # T2：标准算子图双形态导出（IR + 内部算子⇄标准算子映射表 + 标准子图展开器）
     versioning/onnx/graph_ir.cpp
     versioning/onnx/standard_exporter.cpp
+    # T3：标准算子图反向识别（ultralytics 检测图 → 内部融合 DAG + 权重）
+    versioning/onnx/ultralytics_recognizer.cpp
 )
 
 mylib_add_library(

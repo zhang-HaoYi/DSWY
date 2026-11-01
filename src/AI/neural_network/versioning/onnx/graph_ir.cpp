@@ -600,4 +600,54 @@ std::vector<float> dfl_anchor(size_t reg_max) {
     return out;
 }
 
+// ==============================================================================
+// 识别方向（T3）：结构形状常量 + 序列自证（与导出侧同一套，见 graph_ir.h 该段注释）
+// ==============================================================================
+
+std::vector<int64_t> detect_reg_flat_shape(size_t reg_max) {
+    return {0, static_cast<int64_t>(reg_max * kDflSides), -1};
+}
+
+std::vector<int64_t> detect_cls_flat_shape(size_t num_classes) {
+    return {0, static_cast<int64_t>(num_classes), -1};
+}
+
+std::vector<int64_t> dfl_reshape_in_shape(size_t reg_max) {
+    return {0, static_cast<int64_t>(kDflSides), static_cast<int64_t>(reg_max), -1};
+}
+
+std::vector<int64_t> dfl_reshape_out_shape() {
+    return {0, static_cast<int64_t>(kDflSides), -1};
+}
+
+std::vector<int64_t> upsample_scales(size_t factor) {
+    return {1, 1, static_cast<int64_t>(factor), static_cast<int64_t>(factor)};
+}
+
+std::string join_op_sequence(const std::vector<std::string>& ops) {
+    std::string s;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        if (i) s += ",";
+        s += ops[i];
+    }
+    return s;
+}
+
+mylib::result<void> verify_sequence(const std::vector<std::string>& observed,
+                                    const std::string& op_type,
+                                    const expand_shape& shape) {
+    auto want = expand_sequence(op_type, shape);
+    if (!want.ok()) {
+        return mylib::result<void>::failure(want.error(), want.message());
+    }
+    if (observed != want.value()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::serialization_error,
+            "graph_ir: 识别出的标准算子序列与映射表不一致（type=" + op_type +
+                "）映射表=[" + join_op_sequence(want.value()) + "] 识别=[" +
+                join_op_sequence(observed) + "]——导出与识别不得各写一套规则");
+    }
+    return mylib::result<void>::success();
+}
+
 } // namespace AI::neural_network::versioning::onnx

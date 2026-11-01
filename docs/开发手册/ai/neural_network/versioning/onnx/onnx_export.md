@@ -31,6 +31,12 @@ T1 补全了**内部融合图**的自描述（每个节点写属性、图输入�
 
 零第三方依赖（方案 C6）：只用自家 `parser::onnx` 的 protobuf 结构，落盘走 `parser::onnx::to_file`，验收靠 `parser::onnx::parse_from_file` 读回 —— **不引入 onnxruntime**。
 
+**反向方向**（标准算子图 → 内部融合算子 + 权重）见 [onnx_recognizer.md](./onnx_recognizer.md)：
+`ultralytics_recognizer` 与本文档共用同一张 `op_expand_table()` / 同一批结构常量
+（`std_attr`、`detect_*_flat_shape`、`dfl_reshape_*`、`upsample_scales`），并在每还原一个内部
+算子后调用 `graph_ir::verify_sequence()` 与本文件 §3 的展开序列逐项自证；`op_expand_rule::recognisable`
+是识别侧的**门禁**（标 false 的形态识别器直接拒绝）。
+
 ## 2. 双形态产物与落盘选择
 
 ### 2.1 产物对照
@@ -100,7 +106,7 @@ T1 补全了**内部融合图**的自描述（每个节点写属性、图输入�
 | `_layout_adaptor_image_to_seq` | unsupported | — | — | 否 | `Reshape` 需要上游通道数 C，活算子不保存 |
 | `_layout_adaptor_seq_to_image` | unsupported | — | — | 否 | `Reshape` 需要目标 H/W，活算子不保存 |
 
-**关于 `需 config` / `T3 可识别` 两列**：它们对应 `op_expand_rule::required_config` 与 `recognisable`，是**导出侧声明、T3 识别侧将消费**的元数据（T3 按 `recognisable` 决定是否按该行规则反向匹配，并据此选择规则入口）。当前这两个字段**不由运行期代码读取**，其与真实行为的一致性靠**断言绑定**而非运行期驱动：`test_onnx_standard_export::config_requirement_matches_real_export_behavior` 用「人工期望表 ⇄ 表字段」+「对每类 direct 算子实测无 config 上下文能否导出」双向钉死（`onnx_export.md §8.5`）。
+**关于 `需 config` / `T3 可识别` 两列**：它们对应 `op_expand_rule::required_config` 与 `recognisable`，是**导出侧声明、T3 识别侧消费**的元数据。`recognisable` 自 T3 起由识别器**运行期读取**（`ultralytics_recognizer.cpp` 的 `recognisable_form()` 门禁：标 false 的形态识别时直接拒绝，不让识别器"硬认"）；`required_config` 仍不由运行期代码读取，其与真实行为的一致性靠**断言绑定**：`test_onnx_standard_export::config_requirement_matches_real_export_behavior` 用「人工期望表 ⇄ 表字段」+「对每类 direct 算子实测无 config 上下文能否导出」双向钉死（`onnx_export.md §8.5`）。
 
 `required_config` 是**三值枚举**而不是布尔，因为需求随激活种类而变：
 
@@ -413,3 +419,4 @@ auto r = CheckpointIO::save_onnx(dag->operators, "model.onnx", nullptr, &ctx);
 4. 跑 `test_onnx_standard_export`：`expand_sequence_matches_every_emitted_node`（导出与表逐项一致）、`rule_table_covers_all_types_and_unsupported_fail_loudly`（覆盖 + 报错）、`config_requirement_matches_real_export_behavior`（`required_config` 声明 ⇄ 真实导出行为）、`standard_graph_parses_and_is_topological`（读回 + 拓扑）会立刻抓到漂移；
 5. 涉及权重布局变化时，同步 `conv_weight_to_onnx()` / `conv_weight_from_onnx()`，并跑 `weights_bit_equal_to_source_ultralytics`（逐位对拍，不会漏）。
 6. 新增内部算子类型时还要同步 `config_requirement_matches_real_export_behavior` 的人工期望表 —— 该用例会要求「表里每个已登记展开类型都在期望表出现」，漏了即红。
+7. 改**展开序列**或**结构形状常量**（`detect_*_flat_shape` / `dfl_reshape_*` / `std_attr` / `upsample_scales`）时必须同时跑 `test_ultralytics_recognizer`：识别侧按同一批常量匹配，`verify_sequence()` 会用 `expand_sequence()` 的期望串把漂移变成红（错误消息里打印「映射表=[…] 识别=[…]」）。

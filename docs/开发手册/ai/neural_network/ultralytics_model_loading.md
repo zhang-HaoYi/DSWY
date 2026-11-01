@@ -4,7 +4,13 @@
 
 **本库架构是唯一目标形态**。Ultralytics 只是权重来源；库内 `YOLOV8N_JSON`、算子语义、连接约定均以本库为准。官方权重与本库拓扑不一致处，须在转化配置里**显式对齐到本库一侧**，不能反过来改库去迁就权重。
 
-参考实现：`examples/yolov8_demo/res/models/yolov8n-office/convert_yolov8n.py`（2026-10-19，COCO 80 类 yolov8n 真机验收）。
+> **两条路径**：① **库内直读**（推荐，2026-11-01 起）——`versioning/onnx/ultralytics_recognizer` 直接读官方 `.onnx`，
+> 自动完成本节的手工约定并产出 `NetworkConfig` + 权重，见 [§10](#10-库内直读t3-识别器)；
+> ② **离线脚本**——本文档 §2–§9 描述的 `convert_yolov8n.py` 流程（保留，可作对照与一次性转换）。
+
+参考实现：离线脚本 `convert_yolov8n.py`（2026-10-19，COCO 80 类 yolov8n 真机验收；当前仓内副本在
+`examples/yolov8_demo/res/models/yolov8n-office{,-old}/`，该目录不进库、位置可能随外部整理移动）。
+库内直读参考实现：`src/AI/neural_network/versioning/onnx/ultralytics_recognizer.cpp`（见 [versioning/onnx/onnx_recognizer.md](./versioning/onnx/onnx_recognizer.md)）。
 
 ---
 
@@ -199,3 +205,70 @@ Ultralytics head 在 bottom-up 两处 concat 的第二入，与本库 `YOLOV8N_J
 | 本库 YOLO 预设 | `include/AI/neural_network/config/yolov8_presets.h` |
 | demo 加载 | `examples/yolov8_demo/run_yolov8.cpp` |
 | 参考脚本 | `examples/yolov8_demo/res/models/yolov8n-office/convert_yolov8n.py` |
+| **库内直读（识别器）** | `src/AI/neural_network/versioning/onnx/ultralytics_recognizer.cpp`；手册 [versioning/onnx/onnx_recognizer.md](./versioning/onnx/onnx_recognizer.md) |
+| 映射表 / 恒等 BN / 卷积重排 / DFL 锚点 | `src/AI/neural_network/versioning/onnx/graph_ir.cpp`；手册 [versioning/onnx/onnx_export.md](./versioning/onnx/onnx_export.md) |
+
+---
+
+## 10. 库内直读（T3 识别器）
+
+2026-11-01 起，**同样的产物可以不再经过 Python 脚本**：`versioning/onnx/ultralytics_recognizer`
+直接读官方 `.onnx`，识别标准子图并还原成内部融合 DAG（`c2f`/`sppf`/`detect_head`/
+`conv2d`+`batch_norm`+`silu`/`concat`/`upsample`），自动处理本手册 §3–§4 的全部手工约定。
+
+```cpp
+#include "AI/neural_network/versioning/onnx/ultralytics_recognizer.h"
+
+using namespace AI::neural_network;                 // 命名空间：AI::neural_network::versioning::onnx
+
+ensure_built_in_registered();                       // 建图前置
+versioning::onnx::recognizer_report report;
+auto rec = versioning::onnx::load_ultralytics_onnx("yolov8n.onnx", &report);
+if (!rec.ok()) { /* report.unrecognized 逐节点给出 name/op_type/reason */ }
+
+versioning::onnx::save_recognized_onnx(rec.value(), "yolov8n_mylib.onnx");
+inference::InferenceEngine engine;
+engine.build_dag(rec.value().config);               // 融合前结构：与脚本产物同构
+engine.set_training(false);
+engine.load("yolov8n_mylib.onnx");
+```
+
+### 10.1 自动完成的手工约定（与 §3/§4 逐条对应）
+
+| 本手册章节 | 手工约定 | 识别器怎么自动做 |
+|-----------|----------|------------------|
+| §3.1 Conv | `[O,I,K,K]` → `[O, I*K*K]` | `graph_ir::conv_weight_from_onnx()`，同一套下标映射（与导出侧互逆） |
+| §3.2 BN 恒等 | γ=√(1+ε)、β=0、μ=0、σ²=1 | 官方图里没有 BN 节点 ⇒ 识别时补一组恒等 BN（`detect.identity_bn_synthesized=true`）；若图里确有恒等 BN 走同一组参数、非恒等则如实搬运 |
+| §3.3 复合算子参数序 | 递归序 | 直接产出与 `parameters()` 同序的权重；`apply_recognized_weights` 逐参数校验元数 |
+| §3.4 分支中间通道 | 手工写 `cls/reg_branch_channels` | 由权重形状逐尺度反推 |
+| §3.5 DFL 丢弃 | 不写 `model.22.dfl.conv.weight` | DFL 表达（Reshape/Transpose/Softmax/Conv(anchor)/Reshape）识别后丢弃，只留 raw 语义 |
+| §3.6 结构参数 | stride=2 等 | 从 `strides/pads/kernel_shape` 属性取；非法组合直接报错 |
+| §4 连接 | 全 `input_index=-1`，靠出现序 | 由**图边**还原跳连，`connections` 全 `-1`，顺序 = 图里的入边序 |
+| §4.1 bottom-up skip | 手工接 `c2f_5`/`sppf` | 完全由图结构还原（不按名字、不抄参考拓扑） |
+
+### 10.2 与离线脚本产物的对拍（实测）
+
+同一个 `yolov8n.onnx`，两臂同输入（320×320）对拍（`test_ultralytics_recognizer`
+的 `recognize_real_yolov8n_and_detect`，2026-11-01 Release）：
+
+| 指标 | 结果 |
+|------|------|
+| 识别出的内部算子 | 37 个（`conv2d×7, batch_norm×7, silu×7, c2f×8, sppf×1, concat×4, upsample×2, detect_head×1`） |
+| 丢弃的官方解码段 | 15 节点（DFL 之后的 dist2bbox×stride） |
+| raw 输出 | 各 302,400 元素，**最大差 0** |
+| 检测框 | 各 1 个，类别/坐标/分数**差 0**（最高分 0.123716） |
+
+> 结论：库内直读与离线脚本产物**数值等价**（不是"看起来差不多"）。
+
+### 10.3 何时仍需脚本
+
+- 需要 `class_name.txt`（每行一类，`ModelManager::load_class_names` 只认它）与
+  `<name>_config.json` 的部署目录清单——这两样属部署产物，不在识别器职责内；
+- 需要把官方权重"固化"成一份可入库的库内产物（本仓 `res/` 不入库）；
+- 做人工对照/排障时，脚本的显式映射表比识别器的结构还原更直观。
+
+### 10.4 支持面提醒
+
+识别器**只保证 yolov8 检测系列**（三尺度 8/16/32、C2f、SPPF、nearest×2）。yolov8-seg/pose、
+其他 backbone、四尺度（P2）头、动态 batch、多输入/多输出图一律**确定性报错 + 未识别节点清单**，
+不静默降级。完整规则、错误码与限制见 [versioning/onnx/onnx_recognizer.md](./versioning/onnx/onnx_recognizer.md)。

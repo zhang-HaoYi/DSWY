@@ -576,6 +576,31 @@ target_compile_definitions(test_onnx_standard_export PRIVATE SOURCE_DIR="${CMAKE
 add_test(NAME test_onnx_standard_export COMMAND test_onnx_standard_export)
 
 # ------------------------------------------------------------------------------
+# ONNX 标准图反向识别测试（T3）：仓内真实 yolov8n.onnx 直读建网 → 前向出框，
+# 与离线脚本 convert_yolov8n.py 的产物两臂对拍（raw ≤1e-5 + 逐框一致）/
+# 与本库 T2 标准图导出往返对称（前向 ≤1e-5）/ 三条失败路径的确定性错误码与
+# 未识别节点清单（融合图、未知算子、非检测头形态）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_ultralytics_recognizer
+    SOURCES test_ultralytics_recognizer.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+# 补接线（同 test_onnx_standard_export）：库内 GPU 专属 TU（compute_context_vram）引 GLEW 符号
+target_link_libraries(test_ultralytics_recognizer PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    # 符号面补链口径（RHI 全局存在性宏 2026-10-10，同文件 test_checkpoint 先例）
+    target_link_libraries(test_ultralytics_recognizer PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+# 仓内样板路径定位（tests/ai/demo/…/yolov8n.onnx 与 examples/…/yolov8n-office 只读）
+target_compile_definitions(test_ultralytics_recognizer PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME test_ultralytics_recognizer COMMAND test_ultralytics_recognizer)
+
+# ------------------------------------------------------------------------------
 # YOLOv8 新模块测试（使用新的 neural_network 模块）
 # 验证网络构建、配置解析、注册表等功能
 # 依赖 AI 库（含全部算子/损失实现与注册框架），无需手动编入 cpp
