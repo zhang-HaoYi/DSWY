@@ -201,6 +201,40 @@ shader 的 binding 约束是 8 个输入槽（binding 0-7）加输出（binding 
 
 `serialize` 产出 `{"dim":N}`。`deserialize` 不是完整 JSON 解析，只查找 `"dim"` 冒号后的整数（支持负号），格式不符或字段缺失时保持原 `dim_` 并返回成功。
 
+### 5.5 T4b：算子内多线程内核（按输出行切分）
+
+> 方案 §6 T4b；公共块执行器 [../core/intraop_parallel.md](../core/intraop_parallel.md)。
+
+**触发条件**：`core::intraop_subtasks() > 1`（V2 帧执行器按 `DAGNode::num_subtasks` 置位；
+V1/训练链缺省 0 ⇒ 本段整段不进，C1 零变化；`forward` 单输入兼容口不涉及）。
+
+**切分方式**（`src/AI/neural_network/operators/concat_operator.cpp:35-95` 论证 + 内核，
+`:228-266` 接线）：把输出按「行」展开——一行 = 在拼接维 `dim` 上取定 `(p, d)` 后的一整段
+连续 `suffix` 个元素（`suffix` = `dim` 之后各维乘积），输出行数 `rows = prefix * total_dim`。
+块 = 一段连续输出行，块内逐行做**一次 `memcpy`**：
+输入 `i` 起点 `= (p*dim_size[i] + d) * suffix`，输出起点 `= r * suffix`。
+
+| 参数 | 位置 | 含义 |
+|---|---|---|
+| `kConcatMinElemsPerBlock = 16384` | `:55` | 每块最小输出元素数 ⇒ `min_rows = max(1, 16384/suffix)` |
+| `row_blocks = choose_intraop_blocks(rows, min_rows, hint)` | `:232-240` | 块数 >= 2 才并行 |
+| 块体 `block_hint = 0` | `:260` | 块内不再派生并行 |
+
+**累加顺序**：concat 是纯搬运、**没有任何归约**——每个输出字节只来自唯一一个输入元素，
+`memcpy` 与原逐元素 `=` 赋值的字节完全相同 ⇒ 与单线程**逐位一致**。
+维度校验与反向缓存（`cached_input_shape_` / `cached_split_sizes_`）仍在派发**前**完成
+（单线程语义），块体只写输出缓冲、不碰算子成员。
+
+**池任务上下文退化（死锁防护）**：块执行器在 `runtime::in_pool_task()` 内**退化为单线程内联
+执行**并计 `intraop_op_stats.fallback_in_pool`，绝不「提交 + 同步等待」
+（`src/AI/neural_network/core/intraop_parallel.cpp:116-127`）。数值不变。
+
+**线程局部提示**：块体以 `block_hint = 0` 显式置位（与 conv2d/pooling 同口径）。
+
+**实测**：与 conv2d/pooling 共享受益（同一整帧口径）；完整表格与判读见
+[conv2d_operator.md](conv2d_operator.md) §5.7。**观测面**：
+`core::get_intraop_op_stats(core::intraop_op_kind::concat)`。
+
 ## 6. 完整示例
 
 示例未在本环境编译，属源码推导。

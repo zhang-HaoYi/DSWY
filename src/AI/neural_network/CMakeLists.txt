@@ -11,11 +11,12 @@ set(AI_NN_RUNTIME_SOURCES
     runtime/dag_builder.cpp
 )
 
-# Neural Network 核心计算模块（GEMM + CPU 路由）
+# Neural Network 核心计算模块（GEMM + CPU 路由 + 算子内多线程块执行器）
 set(AI_NN_CORE_SOURCES
     core/gemm.cpp
     core/cpu_dispatch.cpp
     core/operator_base.cpp
+    core/intraop_parallel.cpp
 )
 
 # Neural Network 版本路由模块

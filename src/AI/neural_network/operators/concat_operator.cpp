@@ -11,18 +11,88 @@
 
 #include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/core/intraop_parallel.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/concat_shader.h"
+// intra-op 提示（core::intraop_subtasks，线程局部）
+#include "AI/neural_network/core/gemm.h"
 // P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
 #include "AI/neural_network/gpu/shaders/fp16_select.h"
 #include "mylib/result.hpp"
 
+#include <cstring>
 #include <sstream>
+#include <vector>
 #include <algorithm>
 #include <numeric>
 
 namespace AI::neural_network::operators {
+
+namespace {
+
+// ==============================================================================
+// T4b：concat 算子内多线程内核（按输出行切分）
+// ==============================================================================
+//
+// 切分方式：把输出按「行」展开 —— 一行 = 在拼接维 dim 上取定一个 (p, d) 之后的一整段
+// 连续 suffix 个元素（suffix = dim 之后各维乘积；p = dim 之前各维的扁平下标）。
+// 输出行数 rows = prefix * total_dim。块 = 一段连续输出行；块内逐行做**一次 memcpy**：
+//   输入 i 的起点 = (p * dim_size[i] + d) * suffix，输出起点 = r * suffix。
+// 行与行在输出上互不重叠（本来就是逐切片复制），块间因此没有任何共享写。
+//
+// 累加顺序：concat 是纯搬运、**没有任何归约**——每个输出字节都只来自唯一一个输入元素，
+// memcpy 与原逐元素 `=` 赋值的字节完全相同 ⇒ 与单线程**逐位一致**（比 ≤1e-5 更强）。
+// 不变量：维度校验/缓存更新（cached_input_shape_ / cached_split_sizes_）仍全部在
+// 派发前完成（单线程语义），块体只写输出缓冲，不碰算子成员。
+//
+// 池任务上下文（`runtime::in_pool_task()`）：块执行器检测到即退化为单线程内联执行并
+// 计入 `intraop_op_stats::fallback_in_pool`；绝不「提交 + 同步等待」（死锁防护）。
+//
+// 线程局部 intra-op 提示：concat 不调 gemm，但块体仍以 block_hint=0 显式置位
+// （与 conv2d/pooling 同口径），保证「块内不再派生并行」这条不变量在三类算子上一致。
+
+constexpr long long kConcatMinElemsPerBlock = 16384;  ///< 每块至少 16384 个输出元素
+
+struct ConcatRowBlockCtx {
+    std::vector<const float*> src;      ///< 每个输入的只读基址
+    std::vector<long long> off;         ///< 每个输入在 dim 维上的输出起始偏移（累积）
+    std::vector<long long> dim_size;    ///< 每个输入在 dim 维上的大小
+    float* out = nullptr;               ///< 输出基址
+    long long suffix = 1;               ///< dim 之后各维的元素数（一行的长度）
+    long long total_dim = 0;            ///< 拼接后 dim 维总长
+    long long rows = 0;                 ///< 输出行数 = prefix * total_dim
+    int blocks = 1;                     ///< 本次切分的块数
+};
+
+// 单行：定位来源输入与偏移后整段 memcpy
+void concat_row(const ConcatRowBlockCtx& c, long long r) {
+    const long long p = r / c.total_dim;
+    const long long rem = r % c.total_dim;
+    // 定位输入 i（输入个数通常 2~8，线性扫描比二分更快且无分支预测代价）
+    size_t i = 0;
+    for (; i + 1 < c.dim_size.size(); ++i) {
+        if (rem < c.off[i] + c.dim_size[i]) break;
+    }
+    const long long d = rem - c.off[i];
+    const long long in_start = (p * c.dim_size[i] + d) * c.suffix;
+    const long long out_start = r * c.suffix;
+    std::memcpy(c.out + static_cast<size_t>(out_start),
+                c.src[i] + static_cast<size_t>(in_start),
+                static_cast<size_t>(c.suffix) * sizeof(float));
+}
+
+// 块体：块号区间 [begin, end) → 行区间（按块号均分 rows，末块吃余数）
+void concat_row_block(void* raw, int begin, int end) {
+    auto& c = *static_cast<ConcatRowBlockCtx*>(raw);
+    for (int b = begin; b < end; ++b) {
+        const long long r0 = c.rows * b / c.blocks;
+        const long long r1 = c.rows * (b + 1) / c.blocks;
+        for (long long r = r0; r < r1; ++r) concat_row(c, r);
+    }
+}
+
+} // namespace
 
 // ==============================================================================
 // 构造函数
@@ -154,6 +224,43 @@ mylib::result<Tensor> ConcatOperator::forward_multi(const std::vector<Tensor>& i
 
     // 创建输出张量
     Tensor output(out_shape);
+
+    // ── T4b：算子内多线程内核（按输出行切分；论证见本文件「T4b：concat 算子内
+    //    多线程内核」段）。提示 <= 1（缺省 0 = V1 / 训练链）时整段走下面的原单线程
+    //    逐元素复制，零开销、零行为变化（C1）──
+    const long long out_rows = static_cast<long long>(prefix) * static_cast<long long>(total_dim);
+    int row_blocks = 1;
+    {
+        const int hint = static_cast<int>(core::intraop_subtasks());
+        if (hint > 1) {
+            const long long suffix_ll = static_cast<long long>(suffix);
+            const long long min_rows = (std::max)(1LL, kConcatMinElemsPerBlock /
+                                                            (std::max)(1LL, suffix_ll));
+            row_blocks = core::choose_intraop_blocks(out_rows, min_rows, hint);
+        }
+    }
+
+    if (row_blocks >= 2) {
+        ConcatRowBlockCtx ctx;
+        ctx.out = output.data();
+        ctx.suffix = static_cast<long long>(suffix);
+        ctx.total_dim = static_cast<long long>(total_dim);
+        ctx.rows = out_rows;
+        ctx.blocks = row_blocks;
+        ctx.src.resize(inputs.size());
+        ctx.off.resize(inputs.size());
+        ctx.dim_size.resize(inputs.size());
+        long long acc = 0;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            ctx.src[i] = inputs[i].data();
+            ctx.off[i] = acc;
+            ctx.dim_size[i] = static_cast<long long>(cached_split_sizes_[i]);
+            acc += ctx.dim_size[i];
+        }
+        core::run_intraop_blocks(row_blocks, /*block_hint=*/0,
+                                 core::intraop_op_kind::concat, &concat_row_block, &ctx);
+        return mylib::result<Tensor>::success(std::move(output));
+    }
 
     // 拼接数据：逐 "切片" 复制
     // 对于每个前缀索引 p 和每个后缀索引 s，

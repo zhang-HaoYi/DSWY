@@ -535,6 +535,30 @@ target_include_directories(test_parallel_inference PRIVATE ${CMAKE_SOURCE_DIR}/s
 add_test(NAME test_parallel_inference COMMAND test_parallel_inference)
 
 # ------------------------------------------------------------------------------
+# 算子内多线程内核测试（T4b）：conv2d / pooling(max+avg) / concat 三类算子的
+# 算子内多线程内核与单线程路径逐位一致（hint 0/1/2/4/8/16 多档 × 小中大形状 ×
+# stride/padding × batch × concat 的 dim=1/2/3 多输入），池任务内调用退化为单线程
+# 且不崩不死锁（90s 看门狗），观测计数自证「并行真的发生 / 池内退化被计入」。
+# 全部用合成确定性数据，不依赖 res/ 资产 ⇒ 不需要 SKIP_RETURN_CODE。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_intra_op_parallel
+    SOURCES test_intra_op_parallel.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_operators）：算子 forward 经 compute_context 触达 GPU 符号面
+target_link_libraries(test_intra_op_parallel PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_intra_op_parallel PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_include_directories(test_intra_op_parallel PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_intra_op_parallel COMMAND test_intra_op_parallel)
+
+# ------------------------------------------------------------------------------
 # V1/V2 两臂基准（T4a）：3 帧在途吞吐 / 单帧延迟（在途 1，单独成档）/ dropped，
 # 两档到达节奏（真实相机周期 vs 零间隔），必须打印实际后端与并行度 / 适配器与驱动版本。
 #

@@ -41,7 +41,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | common | 1 | 0 | 1 |
 | compute | 3 | 2 | 3 |
 | config | 2 | 1 | 2 |
-| core | 11 | 3 | 11 |
+| core | 12 | 4 | 12 |
 | data | 6 | 6 | 6 |
 | gpu（含 shaders） | 19 | 0 | 18 |
 | inference | 7 | 6 | 6 |
@@ -52,7 +52,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | runtime | 4 | 4 | 4 |
 | training | 12 | 8 | 12 |
 | versioning | 10 | 9 | 9 |
-| 合计 | 104 | 66 | 101 |
+| 合计 | 105 | 67 | 102 |
 
 ### 表 2：模块与手册对照（手册即导航）
 
@@ -73,6 +73,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | core | cpu_dispatch | cpu_dispatch.h + .cpp | [cpu_dispatch.md](./core/cpu_dispatch.md) |
 | core | fp16 | fp16.h | [fp16.md](./core/fp16.md) |
 | core | gemm | gemm.h + .cpp | [gemm.md](./core/gemm.md) |
+| core | intraop_parallel | intraop_parallel.h + .cpp | [intraop_parallel.md](./core/intraop_parallel.md) |
 | core | layout | layout.h | [layout.md](./core/layout.md) |
 | core | loss | loss.h | [loss.md](./core/loss.md) |
 | core | network | network.h | [network.md](./core/network.md) |

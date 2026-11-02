@@ -280,6 +280,71 @@ ON 轨（`cache_half_`）且 `core::gemm_f16_native_available()`（AVX-512 档�
 - **回退与 OFF 轨**：无 AVX-512 / env 关断 / `autocast=0` 时 `f16_route` 恒 false，走 P2-D unpack+fp32 / 原 fp32 路径（C1）。
 - **dX 不接**：`grad_col = Wᵀ·dy` 的操作数是权重与 dY（均无 half 存储），half 路线无收益且引入权重/dY 量化，保持 fp32 `gemm_mt` 不动。
 
+### 5.7 T4b：算子内多线程内核（按输出空间列切分）
+
+> 方案：`docs/compose/plans/2026-11-01-infer-v1v2-parallel-and-onnx-protocol.md` §6 T4b。
+> 公共块执行器：[../core/intraop_parallel.md](../core/intraop_parallel.md)（`core::run_intraop_blocks`）。
+
+**触发条件**：`core::intraop_subtasks() > 1`。该值是**线程局部**提示，由 V2 帧执行器按
+`DAGNode::num_subtasks` 用 `core::intraop_subtask_scope` 包住节点 forward（`src/AI/neural_network/inference/parallel_inference_engine.cpp:315`）；
+V1 推理链与训练链缺省 0 ⇒ 本段整段不进，**零开销、零行为变化**（C1）。
+
+**切分方式**（`src/AI/neural_network/operators/conv2d_operator.cpp:83-205` 论证 + 内核，
+`:332-377` 接线）：把本批 `N` 个样本 × `Hout` 行的输出展开成 `N*Hout` 个**行单元**
+（每单元 = 一整行输出 = `Wout` 个空间列），块 = 一段连续行单元；每个块在自己的**列区间**
+`[oh0*Wout, oh1*Wout)` 内完成 im2col → GEMM → +bias 三段（`conv_col_slice`，`:136`）。
+块间输出列区间互不重叠 ⇒ 无共享写、无归约、无汇总步骤。
+
+| 参数 | 位置 | 含义 |
+|---|---|---|
+| `kConvColMinColsPerBlock = 256` | `:116` | 每块最小空间列数（压过池提交/收割开销） |
+| `col_blocks = choose_intraop_blocks(N*Hout, min_units, hint)` | `:339-344` | `min_units = max(1, 256/Wout)` |
+| 块数 >= 2 ⇒ 并行；否则走原单线程路径 | `:346-379` | 切不出块时把提示留给 `gemm_mt` 的 M 行块 |
+
+**为什么按空间列（GEMM 的 N 维）切**：推理卷积的 `M = out_channels` 常常只有 16~64，
+M 维切分块数被 M 卡死（`gemm_mt` 的行块还受微核 M=8 对齐下限约束）；而空间维动辄上万列。
+
+**累加顺序**：每个输出元素 `(co, j) = Σ_k W[co][k]·col[k][j]`，再 `+ bias[co]`；`k` 的累加
+顺序由与单线程**同一份** `gemm_with_impl` 内核决定，块只改「哪些 `j` 在哪个线程算」。
+⇒ 与单线程路径**逐位一致**（`test_intra_op_parallel` 用 `memcmp` 钉死，非「误差在容差内」）。
+
+**与 `gemm_mt` 的双重并行（二选一，绝不叠加）**：
+
+- 块数 >= 2：块体以 `block_hint = 0` 运行 ⇒ 块内 `core::gemm()` 走单线程内核，不再二次切 M（`:370`）；
+- 块数 == 1：整段走原单线程路径，提示保持 ⇒ `gemm()` → `gemm_mt` 按 M 行块切分。
+
+**池任务上下文退化（死锁防护）**：块执行器检测到 `runtime::in_pool_task()`（V2 帧内
+inter-op 把节点投进池里跑）时**退化为单线程内联执行**并计 `intraop_op_stats.fallback_in_pool`，
+**绝不「提交 + 同步等待」**（worker 占线等自己派发的任务 ⇒ 死锁）。数值不变。
+落点：`src/AI/neural_network/core/intraop_parallel.cpp:116-127`。
+
+**线程局部提示在子线程重新置位**：池 worker 看不到调用线程的提示，故块体入口一律
+`intraop_subtask_scope(block_hint)`（`src/AI/neural_network/core/intraop_parallel.cpp` 派发段），
+否则会出现「并行度静默丢失」或「块内再并行」两种错误。
+
+**实测**（CPU = AMD Ryzen 9 9955HX 16C/32T、AVX-512、池 32 线程；官方直出 yolov8n
+（T3 识别，R8 主档），V2 引擎、在途 1、逐轮交替测两档；`bench_inference_v1v2 --tiers intraop`）：
+
+| 输入 | intraop 宽 | 帧数×轮 | p50 base→wide | ratio（<1 = 净收益） | 采样时刻 |
+|---|---|---|---|---|---|
+| 160 | 4 | 60×3 | 139.52 → 147.72 ms | 1.059（**退步 5.9%**） | 22:51:20 |
+| 160 | 8 | 60×2 | 143.56 → 147.44 ms | 1.027（退步 2.7%） | 22:52:23 |
+| 160 | 16 | 60×3 | 139.95 → 146.09 ms | 1.044（退步 4.4%） | 22:49:50 |
+| 320 | 8 | 20×2 | 541.15 → 534.96 ms | 0.989（**省 1.1%**） | 22:53:12 |
+| 320 | 16 | 20×2 | 540.10 → 534.88 ms | 0.990（省 1.0%） | 22:54:19 |
+| 640 | 8 | 6×1（验证档） | 2216.79 → 2105.13 ms | 0.950（**省 5.0%**） | 23:08:50 |
+| 合成小图（对照档） | 4 | 4×1 | 11.14 → 6.29 ms | **0.565（省 43.5%）** | 23:10:45 |
+
+**判读（如实）**：净收益随「每算子工作量 / 每帧节点数」单调改善 —— @160 每节点仅 ~3.8 ms、
+每块仅 1600 列 × `M≤128`，块投池+收割的**临界路径开销**（每块约 10~27 µs × 块数）盖过计算节省
+⇒ 小图上退步 3~6%；@320 转正（≈1%）；@640（原生分辨率、高压力档）净省 5.0%；
+合成对照图（节点少、每算子工作量大）净省 **43.5%**（1.77×）。
+**结论：CPU 后端下 intraop 宽度应与输入尺寸/每算子工作量匹配，@160 不建议开启**；
+DX12 主战场的判定留 T5。
+
+**观测面**：`core::get_intraop_op_stats(core::intraop_op_kind::conv2d)`
+→ `parallel_calls / fallback_calls / fallback_in_pool / peak_blocks`。
+
 ## 6. 完整示例
 
 示例未在本环境编译，属源码推导。

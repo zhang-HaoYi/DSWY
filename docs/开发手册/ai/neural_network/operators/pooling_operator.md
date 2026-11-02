@@ -292,6 +292,51 @@ CPU `forward` 用 size_t 计算 `H + 2p - k`，输入过小时发生无符号回
 
 实例内的 `cached_input_`、`cached_max_indices_`、`out_h_`/`out_w_`、`gpu_in_h_`/`gpu_in_w_` 都是普通成员，没有锁。同一算子实例不能并发跑前向或反向；不同实例之间互不影响。
 
+### 5.7 T4b：算子内多线程内核（按输出行切分）
+
+> 方案 §6 T4b；公共块执行器 [../core/intraop_parallel.md](../core/intraop_parallel.md)。
+
+**触发条件**：`core::intraop_subtasks() > 1`（V2 帧执行器按 `DAGNode::num_subtasks` 用
+`core::intraop_subtask_scope` 包住节点 forward；V1/训练链缺省 0 ⇒ 本段整段不进，C1 零变化）。
+
+**切分方式**（`src/AI/neural_network/operators/pooling_operator.cpp:626-737` 论证 + 内核；
+MaxPool 接线 `:802-861`，AvgPool 接线 `:1431-1491`）：把输出按「行」展开——一行 =
+`(n, c, oh)` 定下来后的 `out_w` 个输出元素，行数 `rows = N*C*out_h`；块 = 一段连续行。
+块内逐行调用**与单线程完全相同的那段循环**（同 `kh/kw` 顺序、同 `val > max_val` 取
+first-max、同 `sum/count` 累加）。
+
+| 参数 | 位置 | 含义 |
+|---|---|---|
+| `kPoolMinElemsPerBlock = 2048` | `:650` | 每块最小输出元素数 ⇒ `min_rows = max(1, 2048/out_w)` |
+| `row_blocks = choose_intraop_blocks(rows, min_rows, hint)` | `:805-815`（Max）/ `:1433-1443`（Avg） | 块数 >= 2 才并行 |
+| 块体 `block_hint = 0` | `:833` / `:1461` | 块内不再派生并行 |
+
+**累加顺序**：`MaxPool` 每个输出元素按 `(kh,kw)` 字典序扫描、严格 `>` 取 first-max ⇒ 输出与
+`cached_max_indices_`（argmax 扁平索引）都与单线程**逐位相同**，反向因此同样逐位一致；
+`AvgPool` 每个元素按同序累加 `sum`、`count` 后 `sum/count` ⇒ 逐位一致。块只决定「哪些行在
+哪个线程算」。
+
+**池任务上下文退化（死锁防护）**：块执行器在 `runtime::in_pool_task()` 内**退化为单线程内联
+执行**并计 `intraop_op_stats.fallback_in_pool`，绝不「提交 + 同步等待」
+（`src/AI/neural_network/core/intraop_parallel.cpp:116-127`）。数值不变。
+
+**线程局部提示**：池化自身不调 gemm，但块体仍以 `block_hint = 0` 显式置位（与 conv2d 同口径），
+保证「块内不再派生并行」这条不变量在三类算子上一致。
+
+**实测**：算子内并行的净收益在高压力档才显形（同一 CPU 上官方直出 yolov8n、V2 引擎、在途 1、
+同进程逐轮交替测 intraop=1 vs N）：
+
+| 输入 | intraop 宽 | p50 base→wide | ratio | 采样时刻 |
+|---|---|---|---|---|
+| 160 | 16 | 139.95 → 146.09 ms | 1.044（退步） | 2026-11-02 22:49:50 |
+| 320 | 8 | 541.15 → 534.96 ms | 0.989（省 1.1%） | 22:53:12 |
+| 640 | 8 | 2216.79 → 2105.13 ms | 0.950（省 5.0%，6 帧验证档） | 23:08:50 |
+
+完整表格与判读见 [conv2d_operator.md](conv2d_operator.md) §5.7（该档测的是整帧，三类算子
+共同受益，无法在整帧口径下拆开归因）。
+
+**观测面**：`core::get_intraop_op_stats(core::intraop_op_kind::pooling)`。
+
 ## 6. 完整示例
 
 示例未在本环境编译，属源码推导。

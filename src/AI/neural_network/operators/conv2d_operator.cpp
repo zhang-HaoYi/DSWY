@@ -13,6 +13,7 @@
 #include "AI/neural_network/operators/conv2d_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/core/gemm.h"
+#include "AI/neural_network/core/intraop_parallel.h"
 #include "AI/neural_network/core/fp16.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/conv2d_shader.h"
@@ -22,6 +23,8 @@
 // 静默回退可见化（spec S7 / 计划 Task 7 Step 1）：回退台账
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <any>
 #include <random>
@@ -74,6 +77,133 @@ void p2d_pack(const float* src, size_t n, core::aligned_vector<uint32_t>& words)
 void p2d_unpack(const core::aligned_vector<uint32_t>& words, size_t n, float* dst) {
     if (n == 0) return;
     core::unpack_half2x16_fast(words.data(), n, dst);
+}
+
+// ==============================================================================
+// T4b：conv2d 算子内多线程内核（按输出空间列切分）
+// ==============================================================================
+//
+// 切分方式：把「本批 N 个样本 × Hout 行输出」展开成 N*Hout 个**行单元**（每单元 =
+// 一整行输出 = Wout 个空间列），块 = 一段连续行单元。每个块在**自己的列区间**内
+// 完成 im2col → GEMM → +bias 三段，块与块之间没有任何共享写（列区间互不重叠），
+// 因此不存在跨块归约，也不需要汇总步骤。
+//
+// 为什么按“空间列（GEMM 的 N 维）”切，而不是按“输出通道（M 维）”切：
+// 推理卷积的 M = out_channels 常常只有 16~64，M 维即使切也只能切出 2~8 块（gemm_mt
+// 的行块还受微核 M=8 的对齐下限约束），吃不满 16~32 核；而空间维动辄上万列，块数充足。
+//
+// 累加顺序（结果一致性依据）：
+//   每个输出元素 (co, j) = Σ_k W[co][k] * col[k][j]，再 + bias[co]；
+//   k 的累加顺序由与单线程**同一份** gemm_with_impl 内核决定（块只改「哪些 j 在哪个
+//   线程算」，不改 k 的顺序、不改 N 余数的标量序）⇒ 与单线程路径**逐位一致**，
+//   强于方案要求的 ≤1e-5（实测见 tests/ai/neural_network/test_intra_op_parallel.cpp）。
+//
+// 与 gemm_mt 的双重并行（方案 §6 T4b 明确要求「选一种一致策略」）：
+//   **二选一，绝不叠加**。
+//   · 块数 >= 2（空间维够切）：块内把线程局部 intra-op 提示显式置 **0**
+//     （`run_intraop_blocks(..., block_hint = 0, ...)`），块内的 `core::gemm()`
+//     因此走单线程内核，不会再触发 gemm_mt 的 M 行块切分 ⇒ 本算子只占一层并行；
+//   · 块数 == 1（空间维太小，如 1×1 卷积 / 极小特征图）：**整段走原单线程路径**，
+//     把提示留给 `gemm()` → `gemm_mt` 的 M 行块切分 ⇒ 也只占一层并行。
+//   两条路覆盖的规模互补，合起来在任意形状上都不会出现「外层 m 块 × 内层 n 块」的
+//   超额订阅（那会把池线程数乘性放大，既慢又抖）。
+//
+// 池任务上下文（`runtime::in_pool_task()`，例如 V2 帧内 inter-op 把节点投进池里跑）：
+//   块执行器检测到池任务即**退化为单线程内联执行**并计数（intraop_op_stats::
+//   fallback_in_pool），绝不“提交 + 同步等待”（那会 worker 占线等自己派发的任务 ⇒
+//   死锁）。退化后数值结果不变（同一切分、只是串行算完）。
+
+constexpr long long kConvColMinColsPerBlock = 256;  ///< 每块至少 256 个空间列
+
+struct ConvColBlockCtx {
+    const float* in = nullptr;      ///< 输入 [N, C, H, W]（连续）
+    float* out = nullptr;           ///< 输出 [N, M, out_spatial]
+    float* col = nullptr;           ///< im2col 列缓冲 [N, K, out_spatial]
+    const float* wmat = nullptr;    ///< 权重 [M, K]
+    const float* bias = nullptr;    ///< 偏置 [M]
+    int C = 0, H = 0, W = 0;        ///< 输入通道/高/宽
+    int k = 0, s = 0, p = 0;        ///< 卷积核/步长/填充
+    int Hout = 0, Wout = 0;         ///< 输出高/宽
+    int out_spatial = 0;            ///< Hout * Wout
+    int M = 0, K = 0;               ///< 输出通道数 / 每列元素数（Cin*k*k）
+    size_t col_size = 0;            ///< 单样本列缓冲元素数（K * out_spatial）
+    int units = 0;                  ///< 行单元总数（N * Hout）
+    int blocks = 1;                 ///< 本次切分的块数
+    std::atomic<bool>* failed = nullptr;  ///< gemm 失败旗标（块内不抛异常）
+};
+
+// 单样本、「行区间 [oh0, oh1) → 列区间 [oh0*Wout, oh1*Wout)」的 im2col + GEMM + bias
+void conv_col_slice(const ConvColBlockCtx& c, int n, int oh0, int oh1) {
+    const int j0 = oh0 * c.Wout;
+    const int ncols = (oh1 - oh0) * c.Wout;
+    float* col = c.col + static_cast<size_t>(n) * c.col_size + static_cast<size_t>(j0);
+    const float* sample_in = c.in + static_cast<size_t>(n) *
+                                       static_cast<size_t>(c.C) *
+                                       static_cast<size_t>(c.H) * static_cast<size_t>(c.W);
+
+    // ── im2col（只写本块的列区间；行步长恒为 out_spatial）──
+    for (int ci = 0; ci < c.C; ++ci) {
+        for (int kh = 0; kh < c.k; ++kh) {
+            for (int kw = 0; kw < c.k; ++kw) {
+                const int col_row = (ci * c.k + kh) * c.k + kw;
+                float* dst = col + static_cast<size_t>(col_row) * static_cast<size_t>(c.out_spatial);
+                for (int oh = oh0; oh < oh1; ++oh) {
+                    const int im_h = oh * c.s + kh - c.p;
+                    float* dst_row = dst + static_cast<size_t>(oh - oh0) * static_cast<size_t>(c.Wout);
+                    if (im_h < 0 || im_h >= c.H) {
+                        std::memset(dst_row, 0, sizeof(float) * static_cast<size_t>(c.Wout));
+                        continue;
+                    }
+                    const float* src = sample_in +
+                        (static_cast<size_t>(ci) * static_cast<size_t>(c.H) +
+                         static_cast<size_t>(im_h)) * static_cast<size_t>(c.W);
+                    for (int ow = 0; ow < c.Wout; ++ow) {
+                        const int im_w = ow * c.s + kw - c.p;
+                        dst_row[ow] = (im_w >= 0 && im_w < c.W) ? src[im_w] : 0.0f;
+                    }
+                }
+            }
+        }
+    }
+
+    // ── GEMM（块内单线程：block_hint=0 已把提示清零，不会二次切 M）──
+    float* sample_out = c.out + static_cast<size_t>(n) * static_cast<size_t>(c.M) *
+                                    static_cast<size_t>(c.out_spatial);
+    float* out_slice = sample_out + static_cast<size_t>(j0);
+    auto gr = core::gemm(c.M, ncols, c.K,
+                         c.wmat, c.K,
+                         col, c.out_spatial,
+                         out_slice, c.out_spatial);
+    if (!gr.success) {
+        if (c.failed) c.failed->store(true, std::memory_order_relaxed);
+        return;
+    }
+
+    // ── +bias（同一列区间；每行独立 ⇒ 无跨块归约）──
+    for (int co = 0; co < c.M; ++co) {
+        const float bval = c.bias[co];
+        float* row = out_slice + static_cast<size_t>(co) * static_cast<size_t>(c.out_spatial);
+        for (int t = 0; t < ncols; ++t) row[t] += bval;
+    }
+}
+
+// 块体：块号区间 [begin, end) → 行单元区间（按块号均分 units，末块吃到余数）
+void conv_col_block(void* raw, int begin, int end) {
+    auto& c = *static_cast<ConvColBlockCtx*>(raw);
+    for (int b = begin; b < end; ++b) {
+        const int u0 = static_cast<int>(static_cast<long long>(c.units) * b / c.blocks);
+        const int u1 = static_cast<int>(static_cast<long long>(c.units) * (b + 1) / c.blocks);
+        int u = u0;
+        while (u < u1) {
+            const int n = u / c.Hout;
+            const int oh0 = u % c.Hout;
+            int oh1 = u1 - n * c.Hout;         // 本样本内的结束行（不含）
+            if (oh1 > c.Hout) oh1 = c.Hout;
+            if (oh1 <= oh0) break;
+            conv_col_slice(c, n, oh0, oh1);
+            u = n * c.Hout + oh1;
+        }
+    }
 }
 
 } // namespace
@@ -192,7 +322,6 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
 
     // 输出缓冲 [N, Cout, Hout*Wout]
     core::aligned_vector<float> out_buf(N * out_channels_ * static_cast<size_t>(out_spatial), 0.0f);
-    core::aligned_vector<float> col_buf(col_size, 0.0f);
 
     // 缓存每个样本的 im2col 数据 [N * Cin*k*k * Hout*Wout]
     cached_col_.resize(N * col_size);
@@ -200,36 +329,86 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
     const float* Wmat = weight_.value().data();
     const float* bias = bias_.value().data();
 
-    // 逐样本 im2col + GEMM
-    for (size_t n = 0; n < N; ++n) {
-        // 定位当前样本输入 [C, H, W]
-        const float* sample_in = input.data() + n * C * H * W;
+    // ── T4b：算子内多线程内核（按输出空间列切分；论证见本文件「T4b：conv2d 算子内
+    //    多线程内核」段）──
+    // 判据：只有提示 > 1 且空间维能切出 ≥2 块才进并行路径；否则**整段走下面的原单线程
+    // 路径**（把提示留给 gemm() → gemm_mt 的 M 行块切分）。提示 <= 1（缺省 0 =
+    // V1 / 训练链）时这里零开销、零行为变化（C1）。
+    const int intraop_hint = static_cast<int>(core::intraop_subtasks());
+    int col_blocks = 1;
+    if (intraop_hint > 1) {
+        const long long units = static_cast<long long>(N) * static_cast<long long>(Hout);
+        const long long min_units = (std::max)(
+            1LL, kConvColMinColsPerBlock / static_cast<long long>((std::max)(1, Wout)));
+        col_blocks = core::choose_intraop_blocks(units, min_units, intraop_hint);
+    }
 
-        // im2col
-        im2col(sample_in, static_cast<int>(C), H, W,
-               k, k, p, p, s, s,
-               col_buf.data(), Hout, Wout);
+    if (col_blocks >= 2) {
+        ConvColBlockCtx ctx;
+        ctx.in = input.data();
+        ctx.out = out_buf.data();
+        ctx.col = cached_col_.data();
+        ctx.wmat = Wmat;
+        ctx.bias = bias;
+        ctx.C = static_cast<int>(C);
+        ctx.H = H;
+        ctx.W = W;
+        ctx.k = k;
+        ctx.s = s;
+        ctx.p = p;
+        ctx.Hout = Hout;
+        ctx.Wout = Wout;
+        ctx.out_spatial = out_spatial;
+        ctx.M = M;
+        ctx.K = K;
+        ctx.col_size = col_size;
+        ctx.units = static_cast<int>(N) * Hout;
+        ctx.blocks = col_blocks;
+        std::atomic<bool> gemm_failed{false};
+        ctx.failed = &gemm_failed;
 
-        // 缓存当前样本的 col 数据
-        std::memcpy(cached_col_.data() + n * col_size, col_buf.data(), col_size * sizeof(float));
-
-        // GEMM: out = W * col + bias
-        float* sample_out = out_buf.data() + n * out_channels_ * out_spatial;
-        auto gr = core::gemm(M, out_spatial, K,
-                             Wmat, K,
-                             col_buf.data(), out_spatial,
-                             sample_out, out_spatial);
-        if (!gr.success) {
+        core::run_intraop_blocks(col_blocks, /*block_hint=*/0,
+                                 core::intraop_op_kind::conv2d, &conv_col_block, &ctx);
+        if (gemm_failed.load(std::memory_order_relaxed)) {
             return mylib::result<Tensor>::failure(
                 mylib::error_code::invalid_argument,
-                "Conv2dOperator::forward: gemm 失败: " + gr.error_msg);
+                "Conv2dOperator::forward: gemm 失败（算子内多线程内核）");
         }
+    } else {
+        // ── 原单线程路径（V1 / 训练链 / 空间维太小；逐位不变）──
+        core::aligned_vector<float> col_buf(col_size, 0.0f);
 
-        // 加偏置
-        for (int co = 0; co < M; ++co) {
-            float bval = bias[co];
-            for (int j = 0; j < out_spatial; ++j) {
-                sample_out[co * out_spatial + j] += bval;
+        // 逐样本 im2col + GEMM
+        for (size_t n = 0; n < N; ++n) {
+            // 定位当前样本输入 [C, H, W]
+            const float* sample_in = input.data() + n * C * H * W;
+
+            // im2col
+            im2col(sample_in, static_cast<int>(C), H, W,
+                   k, k, p, p, s, s,
+                   col_buf.data(), Hout, Wout);
+
+            // 缓存当前样本的 col 数据
+            std::memcpy(cached_col_.data() + n * col_size, col_buf.data(), col_size * sizeof(float));
+
+            // GEMM: out = W * col + bias
+            float* sample_out = out_buf.data() + n * out_channels_ * out_spatial;
+            auto gr = core::gemm(M, out_spatial, K,
+                                 Wmat, K,
+                                 col_buf.data(), out_spatial,
+                                 sample_out, out_spatial);
+            if (!gr.success) {
+                return mylib::result<Tensor>::failure(
+                    mylib::error_code::invalid_argument,
+                    "Conv2dOperator::forward: gemm 失败: " + gr.error_msg);
+            }
+
+            // 加偏置
+            for (int co = 0; co < M; ++co) {
+                float bval = bias[co];
+                for (int j = 0; j < out_spatial; ++j) {
+                    sample_out[co * out_spatial + j] += bval;
+                }
             }
         }
     }

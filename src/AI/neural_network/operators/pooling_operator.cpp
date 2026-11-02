@@ -12,13 +12,18 @@
 
 #include "AI/neural_network/operators/pooling_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/core/intraop_parallel.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/pooling_shader.h"
+// intra-op 提示（core::intraop_subtasks，线程局部）
+#include "AI/neural_network/core/gemm.h"
 // P2：fp16/fp32 变体三轴选择（name 独立纪律收口）
 #include "AI/neural_network/gpu/shaders/fp16_select.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <nlohmann/json.hpp>
@@ -617,6 +622,120 @@ inline const char* k_pooling_backward_backend_gate_msg =
     "池化 GPU 反向在当前后端上被门禁关闭（历史 D5：散射核 CAS 路径；gather 修复后已开闸），"
     "拒绝走 GPU";
 
+// ==============================================================================
+// T4b：pooling 算子内多线程内核（按输出行切分）
+// ==============================================================================
+//
+// 切分方式：把输出按「行」展开 —— 一行 = (n, c, oh) 定下来后的一整排 out_w 个输出元素，
+// 行数 rows = N*C*out_h。块 = 一段连续行；块内逐行调用**与单线程完全相同的那段循环**
+// （同一 kh/kw 顺序、同一 `val > max_val` 判据、同一 sum/count 累加）。
+//
+// 为什么按行切：池化没有 GEMM，窗口计算天然按输出元素独立；行是「连续 out_w 个元素」，
+// 同一行的窗口在内存上相邻（缓存友好），行间完全独立（不同 (n,c,oh) 之间无共享输入位置
+// 的写冲突——池化是 gather 不写输入）。
+//
+// 累加顺序（结果一致性依据）：
+//   MaxPool：每个输出元素按 (kh,kw) 字典序扫描、严格 `>` 取 first-max ⇒ 与单线程逐位一致，
+//            且 `cached_max_indices_`（argmax 扁平索引）也逐元素相同（反向因此同样一致）；
+//   AvgPool：每个输出元素按 (kh,kw) 字典序累加 sum、count 计数后 sum/count ⇒ 逐位一致。
+//   块只决定「哪些行在哪个线程算」，不改任何元素内部的扫描顺序。
+//
+// 池任务上下文（`runtime::in_pool_task()`）：块执行器检测到即退化为单线程内联执行并
+// 计入 `intraop_op_stats::fallback_in_pool`；绝不「提交 + 同步等待」（死锁防护）。
+// 数值不变（同一切分、串行算完）。
+//
+// 线程局部 intra-op 提示：池化自身不调 gemm，但块体仍以 block_hint=0 显式置位
+// （与 conv2d 同口径），保证「块内不再派生并行」这条不变量在三类算子上一致。
+
+constexpr long long kPoolMinElemsPerBlock = 2048;  ///< 每块至少 2048 个输出元素
+
+struct PoolRowBlockCtx {
+    const float* in = nullptr;      ///< 输入 [N, C, H, W]
+    float* out = nullptr;           ///< 输出 [N, C, out_h, out_w]
+    size_t* max_idx = nullptr;      ///< MaxPool 的 argmax 索引表（AvgPool 为 nullptr）
+    size_t C = 0, H = 0, W = 0;     ///< 通道/高/宽
+    int out_h = 0, out_w = 0;       ///< 输出高/宽
+    int k = 0, s = 0, p = 0;        ///< 池化核/步长/填充
+    long long rows = 0;             ///< 行数 = N * C * out_h
+    int blocks = 1;                 ///< 本次切分的块数
+};
+
+// MaxPool：单行 [ch 通道, oh 行] 的 out_w 个输出
+void maxpool_row(const PoolRowBlockCtx& c, long long r) {
+    const long long ch = r / c.out_h;                    // = n*C + c
+    const int oh = static_cast<int>(r % c.out_h);
+    const int h_start = oh * c.s - c.p;
+    const size_t base = static_cast<size_t>(ch) * c.H * c.W;
+    const size_t out_base = static_cast<size_t>(r) * static_cast<size_t>(c.out_w);
+    const int H = static_cast<int>(c.H);
+    const int W = static_cast<int>(c.W);
+    for (int ow = 0; ow < c.out_w; ++ow) {
+        const int w_start = ow * c.s - c.p;
+        float max_val = -std::numeric_limits<float>::max();
+        size_t max_idx = SIZE_MAX;
+        for (int kh = 0; kh < c.k; ++kh) {
+            const int ih = h_start + kh;
+            if (ih < 0 || ih >= H) continue;
+            const size_t row_base = base + static_cast<size_t>(ih) * c.W;
+            for (int kw = 0; kw < c.k; ++kw) {
+                const int iw = w_start + kw;
+                if (iw < 0 || iw >= W) continue;
+                const size_t flat_idx = row_base + static_cast<size_t>(iw);
+                const float val = c.in[flat_idx];
+                if (val > max_val) {
+                    max_val = val;
+                    max_idx = flat_idx;
+                }
+            }
+        }
+        if (max_idx == SIZE_MAX) max_val = 0.0f;
+        c.out[out_base + static_cast<size_t>(ow)] = max_val;
+        if (c.max_idx) c.max_idx[out_base + static_cast<size_t>(ow)] = max_idx;
+    }
+}
+
+// AvgPool：单行 [ch 通道, oh 行] 的 out_w 个输出
+void avgpool_row(const PoolRowBlockCtx& c, long long r) {
+    const long long ch = r / c.out_h;
+    const int oh = static_cast<int>(r % c.out_h);
+    const int h_start = oh * c.s - c.p;
+    const size_t base = static_cast<size_t>(ch) * c.H * c.W;
+    const size_t out_base = static_cast<size_t>(r) * static_cast<size_t>(c.out_w);
+    const int H = static_cast<int>(c.H);
+    const int W = static_cast<int>(c.W);
+    for (int ow = 0; ow < c.out_w; ++ow) {
+        const int w_start = ow * c.s - c.p;
+        float sum = 0.0f;
+        int count = 0;
+        for (int kh = 0; kh < c.k; ++kh) {
+            const int ih = h_start + kh;
+            if (ih < 0 || ih >= H) continue;
+            const size_t row_base = base + static_cast<size_t>(ih) * c.W;
+            for (int kw = 0; kw < c.k; ++kw) {
+                const int iw = w_start + kw;
+                if (iw < 0 || iw >= W) continue;
+                sum += c.in[row_base + static_cast<size_t>(iw)];
+                ++count;
+            }
+        }
+        c.out[out_base + static_cast<size_t>(ow)] =
+            (count > 0) ? (sum / static_cast<float>(count)) : 0.0f;
+    }
+}
+
+// 块体：块号区间 [begin, end) → 行区间（按块号均分 rows，末块吃余数）
+void pooling_row_block(void* raw, int begin, int end) {
+    auto& c = *static_cast<PoolRowBlockCtx*>(raw);
+    for (int b = begin; b < end; ++b) {
+        const long long r0 = c.rows * b / c.blocks;
+        const long long r1 = c.rows * (b + 1) / c.blocks;
+        for (long long r = r0; r < r1; ++r) {
+            if (c.max_idx) maxpool_row(c, r);
+            else            avgpool_row(c, r);
+        }
+    }
+}
+
 } // namespace
 
 // ==============================================================================
@@ -680,46 +799,82 @@ mylib::result<Tensor> MaxPoolOperator::forward(const Tensor& input) {
     const float* in_data = x_4d.data();
     float* out_data = output.data();
 
-    for (size_t n = 0; n < N; ++n) {
-        for (size_t c = 0; c < C; ++c) {
-            for (int oh = 0; oh < out_h; ++oh) {
-                for (int ow = 0; ow < out_w; ++ow) {
-                    int h_start = static_cast<int>(oh * s) - static_cast<int>(p);
-                    int w_start = static_cast<int>(ow * s) - static_cast<int>(p);
+    // ── T4b：算子内多线程内核（按输出行切分；论证见本文件「T4b：pooling 算子内
+    //    多线程内核」段）。提示 <= 1（缺省 0 = V1 / 训练链）时整段走原单线程循环，
+    //    零开销、零行为变化（C1）──
+    int row_blocks = 1;
+    {
+        const int hint = static_cast<int>(core::intraop_subtasks());
+        if (hint > 1) {
+            const long long rows = static_cast<long long>(N) * static_cast<long long>(C) *
+                                   static_cast<long long>(out_h);
+            const long long min_rows =
+                (std::max)(1LL, kPoolMinElemsPerBlock / static_cast<long long>((std::max)(1, out_w)));
+            row_blocks = core::choose_intraop_blocks(rows, min_rows, hint);
+        }
+    }
 
-                    float max_val = -std::numeric_limits<float>::max();
-                    size_t max_idx = SIZE_MAX;
+    if (row_blocks >= 2) {
+        PoolRowBlockCtx ctx;
+        ctx.in = in_data;
+        ctx.out = out_data;
+        ctx.max_idx = cached_max_indices_.data();
+        ctx.C = C;
+        ctx.H = H;
+        ctx.W = W;
+        ctx.out_h = out_h;
+        ctx.out_w = out_w;
+        ctx.k = static_cast<int>(k);
+        ctx.s = static_cast<int>(s);
+        ctx.p = static_cast<int>(p);
+        ctx.rows = static_cast<long long>(N) * static_cast<long long>(C) *
+                   static_cast<long long>(out_h);
+        ctx.blocks = row_blocks;
+        core::run_intraop_blocks(row_blocks, /*block_hint=*/0,
+                                 core::intraop_op_kind::pooling, &pooling_row_block, &ctx);
+    } else {
+        // ── 原单线程路径（V1 / 训练链 / 输出太小；逐位不变）──
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t c = 0; c < C; ++c) {
+                for (int oh = 0; oh < out_h; ++oh) {
+                    for (int ow = 0; ow < out_w; ++ow) {
+                        int h_start = static_cast<int>(oh * s) - static_cast<int>(p);
+                        int w_start = static_cast<int>(ow * s) - static_cast<int>(p);
 
-                    for (size_t kh = 0; kh < k; ++kh) {
-                        for (size_t kw = 0; kw < k; ++kw) {
-                            int ih = h_start + static_cast<int>(kh);
-                            int iw = w_start + static_cast<int>(kw);
+                        float max_val = -std::numeric_limits<float>::max();
+                        size_t max_idx = SIZE_MAX;
 
-                            if (ih < 0 || ih >= static_cast<int>(H) ||
-                                iw < 0 || iw >= static_cast<int>(W)) {
-                                continue;
-                            }
+                        for (size_t kh = 0; kh < k; ++kh) {
+                            for (size_t kw = 0; kw < k; ++kw) {
+                                int ih = h_start + static_cast<int>(kh);
+                                int iw = w_start + static_cast<int>(kw);
 
-                            size_t flat_idx = (n * C + c) * H * W
-                                            + static_cast<size_t>(ih) * W
-                                            + static_cast<size_t>(iw);
-                            float val = in_data[flat_idx];
-                            if (val > max_val) {
-                                max_val = val;
-                                max_idx = flat_idx;
+                                if (ih < 0 || ih >= static_cast<int>(H) ||
+                                    iw < 0 || iw >= static_cast<int>(W)) {
+                                    continue;
+                                }
+
+                                size_t flat_idx = (n * C + c) * H * W
+                                                + static_cast<size_t>(ih) * W
+                                                + static_cast<size_t>(iw);
+                                float val = in_data[flat_idx];
+                                if (val > max_val) {
+                                    max_val = val;
+                                    max_idx = flat_idx;
+                                }
                             }
                         }
-                    }
 
-                    if (max_idx == SIZE_MAX) {
-                        max_val = 0.0f;
-                    }
+                        if (max_idx == SIZE_MAX) {
+                            max_val = 0.0f;
+                        }
 
-                    size_t out_idx = (n * C + c) * static_cast<size_t>(out_h) * static_cast<size_t>(out_w)
-                                   + static_cast<size_t>(oh) * static_cast<size_t>(out_w)
-                                   + static_cast<size_t>(ow);
-                    out_data[out_idx] = max_val;
-                    cached_max_indices_[out_idx] = max_idx;
+                        size_t out_idx = (n * C + c) * static_cast<size_t>(out_h) * static_cast<size_t>(out_w)
+                                       + static_cast<size_t>(oh) * static_cast<size_t>(out_w)
+                                       + static_cast<size_t>(ow);
+                        out_data[out_idx] = max_val;
+                        cached_max_indices_[out_idx] = max_idx;
+                    }
                 }
             }
         }
@@ -1273,38 +1428,73 @@ mylib::result<Tensor> AvgPoolOperator::forward(const Tensor& input) {
     const float* in_data = x_4d.data();
     float* out_data = output.data();
 
-    for (size_t n = 0; n < N; ++n) {
-        for (size_t c = 0; c < C; ++c) {
-            for (int oh = 0; oh < out_h; ++oh) {
-                for (int ow = 0; ow < out_w; ++ow) {
-                    int h_start = static_cast<int>(oh * s) - static_cast<int>(p);
-                    int w_start = static_cast<int>(ow * s) - static_cast<int>(p);
+    // ── T4b：算子内多线程内核（按输出行切分，与 MaxPool 同构；论证见本文件
+    //    「T4b：pooling 算子内多线程内核」段）。提示 <= 1 时整段走原单线程循环（C1）──
+    int row_blocks = 1;
+    {
+        const int hint = static_cast<int>(core::intraop_subtasks());
+        if (hint > 1) {
+            const long long rows = static_cast<long long>(N) * static_cast<long long>(C) *
+                                   static_cast<long long>(out_h);
+            const long long min_rows =
+                (std::max)(1LL, kPoolMinElemsPerBlock / static_cast<long long>((std::max)(1, out_w)));
+            row_blocks = core::choose_intraop_blocks(rows, min_rows, hint);
+        }
+    }
 
-                    float sum = 0.0f;
-                    int count = 0;
+    if (row_blocks >= 2) {
+        PoolRowBlockCtx ctx;
+        ctx.in = in_data;
+        ctx.out = out_data;
+        ctx.max_idx = nullptr;   // AvgPool 不产 argmax
+        ctx.C = C;
+        ctx.H = H;
+        ctx.W = W;
+        ctx.out_h = out_h;
+        ctx.out_w = out_w;
+        ctx.k = static_cast<int>(k);
+        ctx.s = static_cast<int>(s);
+        ctx.p = static_cast<int>(p);
+        ctx.rows = static_cast<long long>(N) * static_cast<long long>(C) *
+                   static_cast<long long>(out_h);
+        ctx.blocks = row_blocks;
+        core::run_intraop_blocks(row_blocks, /*block_hint=*/0,
+                                 core::intraop_op_kind::pooling, &pooling_row_block, &ctx);
+    } else {
+        // ── 原单线程路径（V1 / 训练链 / 输出太小；逐位不变）──
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t c = 0; c < C; ++c) {
+                for (int oh = 0; oh < out_h; ++oh) {
+                    for (int ow = 0; ow < out_w; ++ow) {
+                        int h_start = static_cast<int>(oh * s) - static_cast<int>(p);
+                        int w_start = static_cast<int>(ow * s) - static_cast<int>(p);
 
-                    for (size_t kh = 0; kh < k; ++kh) {
-                        for (size_t kw = 0; kw < k; ++kw) {
-                            int ih = h_start + static_cast<int>(kh);
-                            int iw = w_start + static_cast<int>(kw);
+                        float sum = 0.0f;
+                        int count = 0;
 
-                            if (ih < 0 || ih >= static_cast<int>(H) ||
-                                iw < 0 || iw >= static_cast<int>(W)) {
-                                continue;
+                        for (size_t kh = 0; kh < k; ++kh) {
+                            for (size_t kw = 0; kw < k; ++kw) {
+                                int ih = h_start + static_cast<int>(kh);
+                                int iw = w_start + static_cast<int>(kw);
+
+                                if (ih < 0 || ih >= static_cast<int>(H) ||
+                                    iw < 0 || iw >= static_cast<int>(W)) {
+                                    continue;
+                                }
+
+                                size_t flat_idx = (n * C + c) * H * W
+                                                + static_cast<size_t>(ih) * W
+                                                + static_cast<size_t>(iw);
+                                sum += in_data[flat_idx];
+                                count++;
                             }
-
-                            size_t flat_idx = (n * C + c) * H * W
-                                            + static_cast<size_t>(ih) * W
-                                            + static_cast<size_t>(iw);
-                            sum += in_data[flat_idx];
-                            count++;
                         }
-                    }
 
-                    size_t out_idx = (n * C + c) * static_cast<size_t>(out_h) * static_cast<size_t>(out_w)
-                                   + static_cast<size_t>(oh) * static_cast<size_t>(out_w)
-                                   + static_cast<size_t>(ow);
-                    out_data[out_idx] = (count > 0) ? (sum / static_cast<float>(count)) : 0.0f;
+                        size_t out_idx = (n * C + c) * static_cast<size_t>(out_h) * static_cast<size_t>(out_w)
+                                       + static_cast<size_t>(oh) * static_cast<size_t>(out_w)
+                                       + static_cast<size_t>(ow);
+                        out_data[out_idx] = (count > 0) ? (sum / static_cast<float>(count)) : 0.0f;
+                    }
                 }
             }
         }

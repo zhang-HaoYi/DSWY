@@ -15,6 +15,11 @@
 //   —— **结论以本档为准**；② 零间隔（submit 背靠背、**不施加背压**）—— **只作下限观察**，
 //   不据此判红绿；该档会让「满队列丢最旧」真实发生，故吞吐会被丢帧钳住，
 //   只报数（连同 dropped）不下结论。
+// - **intraop 成对档（T4b）**：`--tiers intraop` —— 同进程、在途 1、**逐轮交替**测
+//   `intraop=1`（T4a 基线：算子内多线程内核不激活）与 `intraop=N`（T4b 新内核），
+//   报两档 p50/p95/p99 与吞吐之比 ⇒ 度量「算子内并行对单帧延迟的净收益」。
+//   **该档不参与**下面的 2.5× 与单帧断言（阈值原样），且只允许在同一进程内看比值
+//   （方案 R12：禁止跨窗口比较）。
 //
 // 测量协议（必须落实，否则数据不可用）：
 // 1. **预热**：每臂每图在正式采样前丢弃 ≥10 帧（`--warmup`，缺省 12，解析时下限钉 10）；
@@ -73,6 +78,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -129,7 +135,7 @@ struct BenchArgs {
     // ── 图与输入 ──
     int input_hw = 640;         // 真实模型的输入边长（yolov8n 原生 640；320 仅加速验证）
     std::vector<std::string> graphs = {kGraphOffice, kGraphOfficial, kGraphSynthetic};
-    std::vector<std::string> tiers = {"real", "zero", "latency"};
+    std::vector<std::string> tiers = {"real", "zero", "latency", "intraop"};
     // ── 其他 ──
     bool device_rhi = false;    // --device rhi（本轮不跑 GPU，保留打印/退化路径）
     bool do_assert = false;     // --assert 启用性能验收断言
@@ -210,12 +216,12 @@ BenchArgs parse_args(int argc, char** argv) {
         else if (s == "--help" || s == "-h") {
             std::printf(
                 "用法: bench_inference_v1v2 [--graphs office,official,synthetic] "
-                "[--tiers real,zero,latency] [--frames N] [--latency-frames N] "
+                "[--tiers real,zero,latency,intraop] [--frames N] [--latency-frames N] "
                 "[--rounds N] [--warmup N] [--round-warmup N] [--interval-us US] "
                 "[--max-inflight N] "
                 "[--intraop N] [--max-frames N] [--input-hw N] [--device cpu|rhi] "
                 "[--assert]\n"
-                "  缺省: --graphs office,official,synthetic --tiers real,zero,latency "
+                "  缺省: --graphs office,official,synthetic --tiers real,zero,latency,intraop "
                 "--frames 200 --latency-frames 200 --rounds 3 --warmup 12 "
                 "--round-warmup 6 --interval-us 3000 --max-inflight 3 --input-hw 640\n"
                 "  环境变量: MYLIB_BENCH_FRAMES / MYLIB_BENCH_INTERVAL_US / "
@@ -225,7 +231,7 @@ BenchArgs parse_args(int argc, char** argv) {
         }
     }
     if (a.graphs.empty()) a.graphs = {kGraphOffice, kGraphOfficial, kGraphSynthetic};
-    if (a.tiers.empty()) a.tiers = {"real", "zero", "latency"};
+    if (a.tiers.empty()) a.tiers = {"real", "zero", "latency", "intraop"};
     return a;
 }
 
@@ -1008,13 +1014,17 @@ bool run_warmup(const Graph& g, const InputPool& pool, const BenchArgs& args, bo
 // - tier == "latency"：在途 1（提交 1 帧 → 等结果），端到端延迟档（**不与流水线档混算**）
 // - tier == "real"   ：真实到达间隔（interval_us） + 背压（在途恒定 = max_inflight）
 // - tier == "zero"   ：零间隔、**不背压**（满队列丢最旧真实发生）⇒ 只作下限观察
+// - print_tier：打印用的档名（T4b 的 intraop 成对档复用 latency 的测量体，但日志要能
+//   区分「intraop=1 基线」与「intraop=N」两臂；为空则与 tier 同名）
 RoundMetrics run_round(const Graph& g, const InputPool& pool, const BenchArgs& args,
-                       bool v2, const std::string& tier, int inflight, int frames) {
+                       bool v2, const std::string& tier, int inflight, int frames,
+                       const char* print_tier = nullptr) {
+    const std::string label = print_tier ? std::string(print_tier) : tier;
     RoundMetrics m;
     auto engine = make_engine(g, v2, args);
     if (!engine) {
         std::printf("[BENCH] 引擎构建失败 graph=%s tier=%s arm=%s\n", g.tag.c_str(),
-                    tier.c_str(), v2 ? "V2" : "V1");
+                    label.c_str(), v2 ? "V2" : "V1");
         return m;
     }
     auto* raw_engine = engine.get();   // async 接管所有权后仍存活于本作用域内
@@ -1022,7 +1032,7 @@ RoundMetrics run_round(const Graph& g, const InputPool& pool, const BenchArgs& a
                               AsyncParallelEngine::Options{static_cast<size_t>(inflight)});
     if (!async.valid()) {
         std::printf("[BENCH] 引擎无效 graph=%s tier=%s arm=%s\n", g.tag.c_str(),
-                    tier.c_str(), v2 ? "V2" : "V1");
+                    label.c_str(), v2 ? "V2" : "V1");
         return m;
     }
 
@@ -1045,8 +1055,8 @@ RoundMetrics run_round(const Graph& g, const InputPool& pool, const BenchArgs& a
     }
 
     const auto t0 = std::chrono::steady_clock::now();
+    // 单帧延迟档：严格「提交 1 → 取 1」，在途恒 1
     if (tier == "latency") {
-        // 单帧延迟档：严格「提交 1 → 取 1」，在途恒 1
         for (int i = 0; i < frames; ++i) {
             const size_t dropped =
                 async.submit(pool.at(i), static_cast<uint64_t>(i));
@@ -1151,6 +1161,116 @@ void print_median(const Graph& g, const std::string& tier, const std::string& ar
                 m.e2e_avg_ms, m.e2e_p50_ms, m.e2e_p95_ms, m.e2e_p99_ms,
                 static_cast<unsigned long long>(m.dropped),
                 static_cast<unsigned long long>(m.failed));
+}
+
+// ==============================================================================
+// T4b：单帧延迟成对档 —— intraop=1（T4a 基线）vs intraop=N（T4b 算子内多线程）
+//
+// 为什么单独成档、且必须**同进程交替**测：
+// 方案 R12 已明确禁止跨窗口比较——本机同晚 V1 读数可漂 69%，跨进程/跨时段的比值完全
+// 不可信。故这里在同一进程里，把两档（intraop=1 与 intraop=N）**逐轮交替**各测一遍
+// （round i 内先 1 后 N），两臂在时间上相邻、机器状态相近；仍按臂聚合各轮取中位数。
+//
+// 两臂的语义差异（判读要点）：
+//   · intraop=1：线程局部提示被置 0 ⇒ conv2d/pooling/concat 的算子内多线程内核**不激活**
+//     （走原单线程路径），gemm 也不做行块并行 ⇒ 与 T4a 的 hint<=1 路径逐字同构，
+//     等价于「T4b 之前」的单帧延迟基线；
+//   · intraop=N：新内核激活（conv2d 按输出空间列、pooling 按输出行、concat 按输出行段）。
+//   ⇒ frame_p50_v2_over_base < 1.0 即「算子内并行对单帧延迟的净收益」。
+//
+// 本档**不参与** real 档 2.5× 与 latency 档断言（阈值原样，一行不动）。
+// ==============================================================================
+
+// 采样时刻（人读；R12 要求一切性能读数带日期与机器负载说明）
+std::string sampling_stamp() {
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+#if defined(_WIN32)
+    localtime_s(&tm_buf, &t);
+#else
+    localtime_r(&t, &tm_buf);
+#endif
+    char buf[64] = {};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tm_buf);
+    return std::string(buf);
+}
+
+// intraop 成对档：两臂都是 V2 引擎、都在途 1（单帧延迟语义），只差 intraop 宽度
+bool run_intraop_tier(const Graph& g, const InputPool& pool, const BenchArgs& args) {
+    const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    int n_val = args.intraop;
+    if (n_val <= 0) {
+        // 与 ParallelInferenceEngine 的自动宽度同源（hw / 帧并发上限），并保证 N>=2
+        n_val = hw / std::max(1, args.max_frames);
+    }
+    if (n_val < 2) n_val = 2;
+
+    BenchArgs a_base = args;
+    a_base.intraop = 1;
+    BenchArgs a_wide = args;
+    a_wide.intraop = n_val;
+
+    const int frames = args.latency_frames;
+    std::printf("[BENCH-INTRAOP] graph=%s tier=intraop inflight=1 frames=%d rounds=%d "
+                "intraop_base=1 intraop_wide=%d sampling_time=%s "
+                "note=\"同进程逐轮交替测两档；仅比值可比，禁止跨窗口比较\"\n",
+                g.tag.c_str(), frames, args.rounds, n_val, sampling_stamp().c_str());
+
+    std::vector<RoundMetrics> base_rounds, wide_rounds;
+    base_rounds.reserve(static_cast<size_t>(args.rounds));
+    wide_rounds.reserve(static_cast<size_t>(args.rounds));
+
+    for (int round = 1; round <= args.rounds; ++round) {
+        // 逐轮交替：round i 内先 baseline（intraop=1）后 wide（intraop=N）
+        RoundMetrics m_base = run_round(g, pool, a_base, /*v2=*/true, "latency", 1, frames,
+                                        "intraop1");
+        if (!m_base.valid) return false;
+        print_round(g, "intraop1", "V2", 1, 0, round, m_base);
+        base_rounds.push_back(m_base);
+
+        RoundMetrics m_wide = run_round(g, pool, a_wide, /*v2=*/true, "latency", 1, frames,
+                                        "intraopN");
+        if (!m_wide.valid) return false;
+        print_round(g, "intraopN", "V2", 1, 0, round, m_wide);
+        wide_rounds.push_back(m_wide);
+    }
+
+    const RoundMetrics mb = median_of_rounds(base_rounds);
+    const RoundMetrics mw = median_of_rounds(wide_rounds);
+
+    std::printf("[BENCH-INTRAOP-MED] graph=%s inflight=1 rounds=%zu intraop=1 "
+                "throughput_fps=%.2f frame_avg_ms=%.3f frame_p50_ms=%.3f frame_p95_ms=%.3f "
+                "frame_p99_ms=%.3f e2e_p50_ms=%.3f e2e_p95_ms=%.3f e2e_p99_ms=%.3f\n",
+                g.tag.c_str(), base_rounds.size(), mb.throughput_fps, mb.frame_avg_ms,
+                mb.frame_p50_ms, mb.frame_p95_ms, mb.frame_p99_ms, mb.e2e_p50_ms,
+                mb.e2e_p95_ms, mb.e2e_p99_ms);
+    std::printf("[BENCH-INTRAOP-MED] graph=%s inflight=1 rounds=%zu intraop=%d "
+                "throughput_fps=%.2f frame_avg_ms=%.3f frame_p50_ms=%.3f frame_p95_ms=%.3f "
+                "frame_p99_ms=%.3f e2e_p50_ms=%.3f e2e_p95_ms=%.3f e2e_p99_ms=%.3f\n",
+                g.tag.c_str(), wide_rounds.size(), n_val, mw.throughput_fps, mw.frame_avg_ms,
+                mw.frame_p50_ms, mw.frame_p95_ms, mw.frame_p99_ms, mw.e2e_p50_ms,
+                mw.e2e_p95_ms, mw.e2e_p99_ms);
+
+    const double frame_p50_ratio =
+        (mb.frame_p50_ms > 0.0) ? (mw.frame_p50_ms / mb.frame_p50_ms) : 0.0;
+    const double frame_p95_ratio =
+        (mb.frame_p95_ms > 0.0) ? (mw.frame_p95_ms / mb.frame_p95_ms) : 0.0;
+    const double frame_p99_ratio =
+        (mb.frame_p99_ms > 0.0) ? (mw.frame_p99_ms / mb.frame_p99_ms) : 0.0;
+    const double e2e_p50_ratio = (mb.e2e_p50_ms > 0.0) ? (mw.e2e_p50_ms / mb.e2e_p50_ms) : 0.0;
+    const double e2e_p95_ratio = (mb.e2e_p95_ms > 0.0) ? (mw.e2e_p95_ms / mb.e2e_p95_ms) : 0.0;
+    const double e2e_p99_ratio = (mb.e2e_p99_ms > 0.0) ? (mw.e2e_p99_ms / mb.e2e_p99_ms) : 0.0;
+    const double tp_ratio =
+        (mb.throughput_fps > 0.0) ? (mw.throughput_fps / mb.throughput_fps) : 0.0;
+
+    std::printf("[BENCH-INTRAOP-RATIO] graph=%s intraop_wide=%d frame_p50_v2_over_base=%.3f "
+                "frame_p95=%.3f frame_p99=%.3f e2e_p50=%.3f e2e_p95=%.3f e2e_p99=%.3f "
+                "throughput_v2_over_base=%.3f (<1.0=延迟净收益) sampling_time=%s\n",
+                g.tag.c_str(), n_val, frame_p50_ratio, frame_p95_ratio, frame_p99_ratio,
+                e2e_p50_ratio, e2e_p95_ratio, e2e_p99_ratio, tp_ratio,
+                sampling_stamp().c_str());
+    return true;
 }
 
 // ==============================================================================
@@ -1341,6 +1461,15 @@ int main(int argc, char** argv) {
         }
 
         for (const auto& tier : args.tiers) {
+            // T4b：intraop 成对档走独立测量体（两臂都是 V2，只差 intraop 宽度；
+            // 不参与 real/latency 的断言，阈值原样）
+            if (tier == "intraop") {
+                if (!run_intraop_tier(g, pool, args)) {
+                    std::printf("[BENCH] intraop 成对档失败 graph=%s\n", tag.c_str());
+                    return 1;
+                }
+                continue;
+            }
             const bool is_latency = (tier == "latency");
             const int inflight = is_latency ? 1 : args.max_inflight;
             const int interval_us = (tier == "real") ? std::max(1, args.interval_us) : 0;
