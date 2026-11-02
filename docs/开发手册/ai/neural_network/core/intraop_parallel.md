@@ -18,8 +18,8 @@
 | `enum class intraop_fallback` | `:52` | 未并行原因：`hint_off / env_off / in_pool_task / pool_uninit / too_small / submit_failed` |
 | `int choose_intraop_blocks(total_units, min_units_per_block, hint)` | `:80` | `clamp(total_units / min_units, 1, hint)` |
 | `intraop_run_report run_intraop_blocks(blocks, block_hint, kind, fn, ctx)` | `:91` | 执行 `blocks` 个块；返回实际块数与原因 |
-| `intraop_op_stats get_intraop_op_stats(kind)` / `reset_intraop_op_stats()` | `:98` / `:101` | 观测：`parallel_calls / fallback_calls / fallback_in_pool / peak_blocks` |
-| `bool intraop_env_enabled()` | `:104` | env `MYLIB_INTRAOP=0` 是否关断了算子内多线程内核（首调缓存） |
+| `intraop_op_stats get_intraop_op_stats(kind)` / `reset_intraop_op_stats()` | `:105` / `:106` | 观测：`parallel_calls / fallback_calls / fallback_in_pool / peak_blocks` |
+| `bool intraop_env_enabled()` | `:109` | env `MYLIB_INTRAOP=0` 是否关断了算子内多线程内核（首调缓存） |
 
 块体签名是裸函数指针 + `void* ctx`（`using intraop_block_fn = void(*)(void*, int begin, int end)`），
 不用 `std::function`：避免每次 forward 一次堆分配。

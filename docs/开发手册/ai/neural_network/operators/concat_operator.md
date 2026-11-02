@@ -231,9 +231,21 @@ V1/训练链缺省 0 ⇒ 本段整段不进，C1 零变化；`forward` 单输入
 
 **线程局部提示**：块体以 `block_hint = 0` 显式置位（与 conv2d/pooling 同口径）。
 
-**实测**：与 conv2d/pooling 共享受益（同一整帧口径）；完整表格与判读见
-[conv2d_operator.md](conv2d_operator.md) §5.7。**观测面**：
-`core::get_intraop_op_stats(core::intraop_op_kind::concat)`。
+**实测**：与 conv2d/pooling 共享受益（同一整帧口径，**采样日期 2026-11-02、机器负载约 8~11%**）；
+完整表格与判读见 [conv2d_operator.md](conv2d_operator.md) §5.7。
+
+> 口径（R12）：性能读数须带采样日期与机器负载；禁止跨窗口比较。
+
+**已知限制（待 T4c）**：@160 这类小块净退步 **2.7~5.9%**（1.059 / 1.027 / 1.044，整帧口径，
+见 conv2d §5.7）是如实登记的限制——每块工作量过小、块派发/收割临界路径开销盖过节省。
+T4b 用的是**静态经验阈值**：concat 侧为 `concat_operator.cpp:55` 的
+`kConcatMinElemsPerBlock = 16384` 元素（另两处：conv2d 256 列 / pooling 2048 元素）。**T4c** 将在
+`AI/neural_network` 内新写「线程池薄封装 + 负载滑窗」的并行宽度决策器（**不复用**旧
+`AI::network::core::bitmap_manager`，只借鉴其构造：算子内/间共用同一 runtime 池、高负载按窗口
+均值削减并行度、空闲时用瞬时值激进恢复，并纳入算子规模与在途帧数），**取代静态阈值**。
+@320/@640/合成档的收益（0.989 / 0.990 / 0.950 / 0.565）作为 T4c 的对照基线。
+
+**观测面**：`core::get_intraop_op_stats(core::intraop_op_kind::concat)`。
 
 ## 6. 完整示例
 
