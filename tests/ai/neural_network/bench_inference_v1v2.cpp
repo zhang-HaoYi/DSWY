@@ -1,0 +1,1490 @@
+// bench_inference_v1v2.cpp - V1 / V2 推理两臂基准（真实 yolov8n + 合成图对照）
+//
+// 测什么（测量协议，T4a 修复轮：合成小图的 2.27× 不足以作性能结论，改用真实 yolov8n）：
+// - **图的三档**（`--graphs office,official,synthetic`）：
+//   ① office   —— `examples/yolov8_demo/res/models/yolov8n-office-old/` 的**配对产物**
+//                  （`*_config.json` 走 `ConfigParser::parse_json` → `build_dag`；
+//                   `*.onnx` 走 `engine->load`）。**结论以本档为准**（真实模型主力档）。
+//   ② official —— `tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx` 官方直出：
+//                  `versioning::onnx::load_ultralytics_onnx` 识别 → `save_recognized_onnx`
+//                  写**临时**库内融合形态（RAII 清理，不留垃圾）→ `engine->load`。
+//   ③ synthetic —— 合成确定性小图（无外部资产），只作对照，不据此下结论。
+// - **吞吐档**：在途 3（`--max-inflight`），两臂各自跑同一串确定性帧，墙钟吞吐（帧/秒）之比。
+// - **单帧延迟档**：在途恒 1（提交 1 帧 → 取走 1 帧）**单独成档**，不与流水线档混算。
+// - **两档到达节奏**：① 真实到达间隔（`--interval-us`，缺省 3000µs = 3ms，**非 0**）
+//   —— **结论以本档为准**；② 零间隔（submit 背靠背、**不施加背压**）—— **只作下限观察**，
+//   不据此判红绿；该档会让「满队列丢最旧」真实发生，故吞吐会被丢帧钳住，
+//   只报数（连同 dropped）不下结论。
+//
+// 测量协议（必须落实，否则数据不可用）：
+// 1. **预热**：每臂每图在正式采样前丢弃 ≥10 帧（`--warmup`，缺省 12，解析时下限钉 10）；
+//    并且**每轮计时前**再用同一台引擎丢弃 `--round-warmup` 帧（缺省 6）——每轮都重建引擎，
+//    冷启动（算子缓存首分配 / 池线程首次计算 / 页错误 / CPU 频率爬升）会让「同一档三轮」
+//    出现逐轮上扬的伪趋势，轮内预热就是为消除它（否则中位数会被冷启动污染）。
+// 2. **样本**：每轮正式采样 ≥200 帧（`--frames` / `--latency-frames` 缺省 200）。
+// 3. **重复 3 轮取中位数**（`--rounds`，缺省 3）；每轮报 p50 / p95 / p99 与平均帧耗时。
+// 4. **两臂同输入**：同一份确定性张量（固定 LCG 种子，8 帧轮转池），并做 C3 对拍
+//    （V1/V2 同输入 predict：原始输出最大绝对差 + 检测框集合一致），口径同
+//    `test_parallel_inference.cpp` 的 C3 用例。对拍单独用 conf_threshold=0.01
+//    （同 test_ultralytics_recognizer 口径）——噪声输入在 0.25 下几乎全滤空，
+//    框集合比较会退化成「0 框对 0 框」；**该阈值只用于对拍，不影响计时档**。
+// 5. **必须打印**：实际后端、CPU 型号 / 并行度 / SIMD 实现（GPU 档打适配器名 + 驱动版本；
+//    本轮只跑 CPU）、图规模（算子数、参数量）、在途数、间隔、intra-op 设置。
+//
+// 输入分辨率（`--input-hw`，缺省 640 = yolov8n 原生）：
+// - 同一份真实权重与图结构，只改输入边长；耗时随像素数近线性（实测 640: V1 ≈2649ms/帧、
+//   320: ≈651ms/帧、160: ≈169ms/帧）。**CPU 后端在本机跑不满「640 + 200 帧 × 3 轮」**
+//   （单臂单轮就要 ≈9 分钟），故正式采样协议（200 帧 × 3 轮）用 `--input-hw 160` 落地，
+//   640 原生分辨率的结论以少帧诊断档补充（见检查点「未完成项/遗留风险」）。
+//   这是**分辨率口径的取舍**，不是把结论建立在合成图上：图与权重都是真实 yolov8n。
+//
+// 断言（`--assert`，阈值**原样**，不允许放宽）：
+// - 真实模型 real 档 3 帧在途吞吐 **≥2.5×V1**；
+// - 真实模型单帧延迟档 **V2 ≤ V1**（p50，e2e）；
+// - 两臂输出一致（C3，≤1e-5 且框集合一致）。
+// 不通过就如实报数字（退出码 2），不得改阈值、不得删断言。短跑（frames<20 或未加
+// `--assert`）只自检框架跑通，不做性能断言。
+//
+// 纪律：只跑 CPU 后端；不碰 GPU/DX12 探针；不跑 test_yolov8* / run_yolov8.exe；不改阈值。
+
+#include "AI/neural_network/inference/i_inference_engine.h"
+#include "AI/neural_network/inference/inference_engine.h"
+#include "AI/neural_network/inference/parallel_inference_engine.h"
+#include "AI/neural_network/inference/async_parallel_engine.h"
+#include "AI/neural_network/inference/post_processor.h"
+#include "AI/neural_network/core/config.h"
+#include "AI/neural_network/core/gemm.h"
+#include "AI/neural_network/core/cpu_dispatch.h"
+#include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/registry/builtin_registry.h"
+#include "AI/neural_network/versioning/checkpoint_io.h"
+#include "AI/neural_network/versioning/onnx/ultralytics_recognizer.h"
+#include "AI/neural_network/compute/compute_context.h"
+
+#include "asset_skip.h"          // 真实模型资产缺失的统一跳过语义（缺 → 77；严格 → 1）
+#include "runtime/thread_pool.hpp"
+#include "message/print.hpp"
+
+#include <algorithm>
+#include <any>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#ifndef SOURCE_DIR
+#define SOURCE_DIR "."
+#endif
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dxgi.h>
+#include <d3d12.h>
+#endif
+
+using namespace AI::neural_network;
+using namespace AI::neural_network::inference;
+
+namespace onnx_std = AI::neural_network::versioning::onnx;
+
+namespace {
+
+// ==============================================================================
+// 参数
+// ==============================================================================
+
+// 图档名（与 --graphs 取值一致）
+const char* const kGraphOffice = "office";
+const char* const kGraphOfficial = "official";
+const char* const kGraphSynthetic = "synthetic";
+
+struct BenchArgs {
+    // ── 测量协议（缺省即正式采样口径：≥200 帧 × 3 轮取中位数，预热 ≥10 帧）──
+    int frames = 200;           // 吞吐档每臂每轮帧数
+    int latency_frames = 200;   // 单帧延迟档每臂每轮帧数
+    int rounds = 3;             // 重复轮数（取中位数）
+    int warmup = 12;            // 预热帧数（每臂每图一次；丢弃；解析时下限 10）
+    int round_warmup = 6;       // 轮内预热帧数（每轮计时前用**同一台引擎**丢弃，消除冷启动趋势）
+    // ── 节奏与并发 ──
+    int interval_us = 3000;     // real 档到达间隔（3ms；**非 0**）
+    int max_inflight = 3;       // 吞吐档在途上限（方案 C4 缺省 3）
+    int intraop = 0;            // V2 算子内并行宽度；0 = 引擎自动
+    int max_frames = 4;         // V2 引擎内帧并发上限（同 ParallelInferenceEngine 缺省）
+    // ── 图与输入 ──
+    int input_hw = 640;         // 真实模型的输入边长（yolov8n 原生 640；320 仅加速验证）
+    std::vector<std::string> graphs = {kGraphOffice, kGraphOfficial, kGraphSynthetic};
+    std::vector<std::string> tiers = {"real", "zero", "latency"};
+    // ── 其他 ──
+    bool device_rhi = false;    // --device rhi（本轮不跑 GPU，保留打印/退化路径）
+    bool do_assert = false;     // --assert 启用性能验收断言
+};
+
+std::vector<std::string> split_list(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (const char c : s) {
+        if (c == ',' || c == ' ') {
+            if (!cur.empty()) out.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+bool has_entry(const std::vector<std::string>& v, const std::string& key) {
+    return std::find(v.begin(), v.end(), key) != v.end();
+}
+
+BenchArgs parse_args(int argc, char** argv) {
+    BenchArgs a;
+    // 环境变量优先于缺省（便于 CI/脚本控制短跑）
+    if (const char* e = std::getenv("MYLIB_BENCH_FRAMES")) {
+        const int v = std::atoi(e);
+        if (v > 0) a.frames = v;
+    }
+    if (const char* e = std::getenv("MYLIB_BENCH_INTERVAL_US")) {
+        const int v = std::atoi(e);
+        if (v >= 0) a.interval_us = v;
+    }
+    if (const char* e = std::getenv("MYLIB_BENCH_DEVICE")) {
+        a.device_rhi = (std::strcmp(e, "rhi") == 0);
+    }
+    if (const char* e = std::getenv("MYLIB_BENCH_ASSERT")) {
+        a.do_assert = (std::strcmp(e, "1") == 0);
+    }
+    if (const char* e = std::getenv("MYLIB_BENCH_ROUNDS")) {
+        const int v = std::atoi(e);
+        if (v > 0) a.rounds = v;
+    }
+    if (const char* e = std::getenv("MYLIB_BENCH_GRAPHS")) {
+        a.graphs = split_list(e);
+    }
+    if (const char* e = std::getenv("MYLIB_BENCH_TIERS")) {
+        a.tiers = split_list(e);
+    }
+    for (int i = 1; i < argc; ++i) {
+        const std::string s = argv[i];
+        auto next_int = [&](int fallback) {
+            if (i + 1 < argc) return std::atoi(argv[++i]);
+            return fallback;
+        };
+        auto next_str = [&](const std::string& fallback) {
+            if (i + 1 < argc) return std::string(argv[++i]);
+            return fallback;
+        };
+        if (s == "--frames") a.frames = std::max(1, next_int(a.frames));
+        else if (s == "--latency-frames")
+            a.latency_frames = std::max(1, next_int(a.latency_frames));
+        else if (s == "--rounds") a.rounds = std::max(1, next_int(a.rounds));
+        else if (s == "--warmup") a.warmup = std::max(10, next_int(a.warmup));
+        else if (s == "--round-warmup") a.round_warmup = std::max(0, next_int(a.round_warmup));
+        else if (s == "--interval-us") a.interval_us = std::max(0, next_int(a.interval_us));
+        else if (s == "--max-inflight") a.max_inflight = std::max(1, next_int(a.max_inflight));
+        else if (s == "--intraop") a.intraop = std::max(0, next_int(a.intraop));
+        else if (s == "--max-frames") a.max_frames = std::max(1, next_int(a.max_frames));
+        else if (s == "--input-hw") a.input_hw = std::max(32, next_int(a.input_hw));
+        else if (s == "--graphs") a.graphs = split_list(next_str(""));
+        else if (s == "--tiers") a.tiers = split_list(next_str(""));
+        else if (s == "--device") {
+            if (i + 1 < argc) a.device_rhi = (std::string(argv[++i]) == "rhi");
+        } else if (s == "--assert") a.do_assert = true;
+        else if (s == "--help" || s == "-h") {
+            std::printf(
+                "用法: bench_inference_v1v2 [--graphs office,official,synthetic] "
+                "[--tiers real,zero,latency] [--frames N] [--latency-frames N] "
+                "[--rounds N] [--warmup N] [--round-warmup N] [--interval-us US] "
+                "[--max-inflight N] "
+                "[--intraop N] [--max-frames N] [--input-hw N] [--device cpu|rhi] "
+                "[--assert]\n"
+                "  缺省: --graphs office,official,synthetic --tiers real,zero,latency "
+                "--frames 200 --latency-frames 200 --rounds 3 --warmup 12 "
+                "--round-warmup 6 --interval-us 3000 --max-inflight 3 --input-hw 640\n"
+                "  环境变量: MYLIB_BENCH_FRAMES / MYLIB_BENCH_INTERVAL_US / "
+                "MYLIB_BENCH_DEVICE / MYLIB_BENCH_ASSERT / MYLIB_BENCH_ROUNDS / "
+                "MYLIB_BENCH_GRAPHS / MYLIB_BENCH_TIERS\n");
+            std::exit(0);
+        }
+    }
+    if (a.graphs.empty()) a.graphs = {kGraphOffice, kGraphOfficial, kGraphSynthetic};
+    if (a.tiers.empty()) a.tiers = {"real", "zero", "latency"};
+    return a;
+}
+
+// ==============================================================================
+// 适配器与驱动信息（自证）
+// ==============================================================================
+
+const char* backend_name(rhi::backend_type t) {
+    switch (t) {
+        case rhi::backend_type::directx12: return "DX12";
+        case rhi::backend_type::opengl:    return "OpenGL";
+        case rhi::backend_type::vulkan:    return "Vulkan";
+        case rhi::backend_type::none:      return "none";
+        default:                           return "unknown";
+    }
+}
+
+#if defined(_WIN32)
+// 按适配器名匹配 DXGI 适配器，取其 UMD 驱动版本（CheckInterfaceSupport(ID3D12Device)）。
+// 匹配不到时退回第一张适配器并标注。取不到返回 "unknown"。
+std::string dxgi_driver_version_for(const std::string& want_name) {
+    IDXGIFactory* factory = nullptr;
+    if (FAILED(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&factory))) ||
+        !factory) {
+        return "unknown";
+    }
+    std::string result = "unknown";
+    std::string first_name;
+    std::string first_version;
+    IDXGIAdapter* adapter = nullptr;
+    for (UINT i = 0;
+         factory->EnumAdapters(i, &adapter) != DXGI_ERROR_NOT_FOUND && adapter; ++i) {
+        DXGI_ADAPTER_DESC desc{};
+        if (SUCCEEDED(adapter->GetDesc(&desc))) {
+            char name[256] = {};
+            WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name,
+                                static_cast<int>(sizeof(name) - 1), nullptr, nullptr);
+            std::string version = "unknown";
+            LARGE_INTEGER umd{};
+            if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(ID3D12Device), &umd))) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
+                              static_cast<unsigned>(HIWORD(umd.HighPart)),
+                              static_cast<unsigned>(LOWORD(umd.HighPart)),
+                              static_cast<unsigned>(HIWORD(umd.LowPart)),
+                              static_cast<unsigned>(LOWORD(umd.LowPart)));
+                version = buf;
+            }
+            if (first_name.empty()) {
+                first_name = name;
+                first_version = version;
+            }
+            if (want_name == name) {
+                result = version;
+                adapter->Release();
+                break;
+            }
+        }
+        adapter->Release();
+        adapter = nullptr;
+    }
+    factory->Release();
+    // 未按名字命中：退回首张适配器版本（并在调用处标注来源）
+    if (result == "unknown" && !first_version.empty()) {
+        result = first_version + "(" + first_name + ")";
+    }
+    return result;
+}
+#endif
+
+// 打印实际执行后端与并行度 / 适配器与驱动（方案质量门要求）
+void print_environment(const BenchArgs& args) {
+    if (args.device_rhi) {
+        auto& ctx = compute::compute_context::instance();
+        const bool ok = ctx.available();
+        const std::string adapter =
+            ok ? ctx.device_limits().device_name : std::string("unavailable");
+#if defined(_WIN32)
+        const std::string driver = dxgi_driver_version_for(adapter);
+#else
+        const std::string driver = "unknown";
+#endif
+        std::printf(
+            "[BENCH-ENV] backend=RHI(%s) available=%d adapter=\"%s\" driver=\"%s\" "
+            "hw_concurrency=%u\n",
+            ok ? backend_name(ctx.backend()) : "unavailable", ok ? 1 : 0,
+            adapter.c_str(), driver.c_str(),
+            static_cast<unsigned>(std::thread::hardware_concurrency()));
+        if (!ok) {
+            std::printf("[BENCH-ENV] 警告：GPU 后端不可用 ⇒ 两臂都将落到 CPU 路径，"
+                        "结论只反映 CPU 性能（显式标注，不假装 GPU）。\n");
+        }
+    } else {
+        auto& pool = runtime::get_pool();
+        auto& dispatch = core::CPUDispatch::instance();
+        if (!dispatch.is_initialized()) dispatch.init();
+        const char* simd = dispatch.is_initialized()
+                               ? core::gemm_impl_to_string(dispatch.best_gemm_impl())
+                               : "cpudispatch-uninit";
+        // CPU 档必须打印：CPU 型号 / 并行度（硬件线程、物理核、池核心线程）/ SIMD 实现
+        std::printf(
+            "[BENCH-ENV] backend=CPU cpu_brand=\"%s\" hw_threads=%u physical_cores=%u "
+            "pool_core_threads=%u simd_gemm=%s avx512=%d\n",
+            dispatch.cpu_brand().c_str(),
+            static_cast<unsigned>(dispatch.hw_thread_count()),
+            static_cast<unsigned>(dispatch.physical_core_count()),
+            static_cast<unsigned>(pool.is_initialized() ? pool.core_threads() : 0),
+            simd, dispatch.has_avx512() ? 1 : 0);
+    }
+    std::string graphs;
+    for (const auto& g : args.graphs) {
+        if (!graphs.empty()) graphs += ",";
+        graphs += g;
+    }
+    std::string tiers;
+    for (const auto& t : args.tiers) {
+        if (!tiers.empty()) tiers += ",";
+        tiers += t;
+    }
+    std::printf("[BENCH-ENV] graphs=%s tiers=%s frames=%d latency_frames=%d rounds=%d "
+                "warmup=%d round_warmup=%d interval_us=%d max_inflight=%d input_hw=%d "
+                "v2_max_frames=%d v2_intraop=%d(%s) assert=%d short=%d\n",
+                graphs.c_str(), tiers.c_str(), args.frames, args.latency_frames,
+                args.rounds, args.warmup, args.round_warmup, args.interval_us,
+                args.max_inflight, args.input_hw, args.max_frames, args.intraop,
+                args.intraop == 0 ? "auto" : "explicit", args.do_assert ? 1 : 0,
+                (args.frames < 20) ? 1 : 0);
+}
+
+// ==============================================================================
+// 路径工具（工作区路径含中文：UTF-8 / ANSI 两种窄形态各有消费方）
+// ==============================================================================
+
+std::filesystem::path fs_path_utf8(const std::string& p) {
+    return test_assets::fs_path_utf8(p);
+}
+
+// 宽字符路径 → UTF-8 窄串（parser::onnx 等按 UTF-8 解释路径的入口用）
+std::string to_utf8(const std::filesystem::path& p) {
+    const std::u8string u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+// 宽字符路径 → 本地 ANSI 窄串（CheckpointIO / engine->load 内部用窄 ifstream，
+// 按 ANSI 代码页解释 ⇒ 必须用 path::string()，不能用 UTF-8 字节）
+std::string to_native(const std::filesystem::path& p) {
+    return p.string();
+}
+
+// 读文本文件（宽字符路径，避开窄 ifstream 的代码页问题）
+bool read_text_file(const std::filesystem::path& path, std::string& out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.good()) return false;
+    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+}
+
+// ==============================================================================
+// 合成基准图（对照档；无外部资产）
+//
+// 刻意做成**深流水线 + 节点耗时均衡**：
+//   input[1,32,96,96]
+//     → conv01(32→32,3x3,s2) [48x48]
+//     → conv02(32→64,3x3,s2) [24x24]
+//     → conv03 … conv12(64→64,3x3,s1) [24x24]（10 个等耗时节点，链式）
+//     → detect_head(in={conv01[48x48,32c], conv12[24x24,64c]})
+//
+// 为什么这样设计（3 帧在途的理论上限，供判读）：
+//   引擎内每个算子被守卫独占，3 帧并发时同一算子只能一帧接一帧地算 ⇒ 这是**流水线**
+//   而不是「3 倍并行」：n 帧在 d 个等耗时阶段的加速比上限 ≈ n / (1 + (n-1)/d)。
+//   n=3 时 d≈12 → ≈2.57×。本档只作对照（合成图参数仅 18200，不代表真实模型）。
+// ==============================================================================
+
+constexpr size_t kSynInC = 32;
+constexpr size_t kSynHW = 96;
+constexpr int kSynNumClasses = 8;
+constexpr int kSynRegMax = 16;
+constexpr int kChainConvs = 10;   // conv03 … conv12
+constexpr int kChainChannels = 64;
+
+NetworkConfig make_synthetic_graph() {
+    NetworkConfig cfg;
+    cfg.name = "v1v2_bench_graph";
+    cfg.version = "1.0";
+    cfg.operator_fusion = false;
+
+    auto conv = [](const std::string& name, int in_c, int out_c, int s) {
+        OperatorConfig o;
+        o.type = "conv2d";
+        o.name = name;
+        o.params["in_channels"] = in_c;
+        o.params["out_channels"] = out_c;
+        o.params["kernel_size"] = 3;
+        o.params["stride"] = s;
+        o.params["padding"] = 1;
+        return o;
+    };
+
+    OperatorConfig head;
+    head.type = "detect_head";
+    head.name = "head";
+    head.params["in_channels_list"] = std::vector<int>{32, kChainChannels};
+    head.params["num_classes"] = kSynNumClasses;
+    head.params["reg_max"] = kSynRegMax;
+
+    cfg.operators.push_back(conv("conv01", static_cast<int>(kSynInC), 32, 2));   // 96→48
+    cfg.operators.push_back(conv("conv02", 32, kChainChannels, 2));              // 48→24
+    cfg.connections.push_back({"conv01", "conv02", 0});
+
+    std::string prev = "conv02";
+    for (int i = 3; i < 3 + kChainConvs; ++i) {
+        char name[16];
+        std::snprintf(name, sizeof(name), "conv%02d", i);
+        cfg.operators.push_back(conv(name, kChainChannels, kChainChannels, 1));
+        cfg.connections.push_back({prev, std::string(name), 0});
+        prev = std::string(name);
+    }
+    cfg.operators.push_back(head);
+
+    // 两尺度接入 detect_head：浅层 conv01（48x48, 32c）与链末（24x24, kChainChannels）
+    cfg.connections.push_back({"conv01", "head", 0});
+    cfg.connections.push_back({prev, "head", 1});
+    return cfg;
+}
+
+PostProcessConfig make_synthetic_post_config() {
+    PostProcessConfig pc;
+    pc.decoder = "detect_dfl_nms";
+    pc.conf_threshold = 0.25f;
+    pc.iou_threshold = 0.45f;
+    pc.max_detections = 100;
+    pc.num_classes = kSynNumClasses;
+    pc.reg_max = kSynRegMax;
+    pc.feat_h_list = {48, 24};
+    pc.feat_w_list = {48, 24};
+    pc.input_h = kSynHW;
+    pc.input_w = kSynHW;
+    pc.block_order = "cls_first";
+    pc.batch_size = 1;
+    return pc;
+}
+
+// 真实 yolov8 检测图的后处理配置（口径同 test_ultralytics_recognizer 的 fill_postprocess：
+// 元数据全部来自 NetworkConfig 的 detect_head 参数 + 输入尺寸，不依赖运行时 router）
+PostProcessConfig make_real_post_config(const NetworkConfig& cfg, size_t input_hw) {
+    PostProcessConfig pc;
+    pc.decoder = "detect_dfl_nms";
+    pc.conf_threshold = 0.25f;
+    pc.iou_threshold = 0.45f;
+    pc.max_detections = 300;
+    pc.batch_size = 1;
+    pc.input_h = input_hw;
+    pc.input_w = input_hw;
+    for (const auto& op : cfg.operators) {
+        if (op.type != "detect_head") continue;
+        auto nc_it = op.params.find("num_classes");
+        if (nc_it != op.params.end()) {
+            if (auto* p = std::any_cast<int>(&nc_it->second)) pc.num_classes = *p;
+        }
+        auto rm_it = op.params.find("reg_max");
+        if (rm_it != op.params.end()) {
+            if (auto* p = std::any_cast<int>(&rm_it->second)) pc.reg_max = *p;
+        }
+        auto bo_it = op.params.find("block_order");
+        if (bo_it != op.params.end()) {
+            if (auto* s = std::any_cast<std::string>(&bo_it->second)) pc.block_order = *s;
+        }
+        // 尺度数由 detect_head 的 in_channels_list 个数决定；yolov8 三尺度 stride 8/16/32
+        auto ic_it = op.params.find("in_channels_list");
+        if (ic_it != op.params.end()) {
+            if (auto* v = std::any_cast<std::vector<int>>(&ic_it->second)) {
+                static const int kStrides[3] = {8, 16, 32};
+                for (size_t s = 0; s < v->size() && s < 3; ++s) {
+                    pc.feat_h_list.push_back(input_hw / static_cast<size_t>(kStrides[s]));
+                    pc.feat_w_list.push_back(input_hw / static_cast<size_t>(kStrides[s]));
+                }
+            }
+        }
+        break;
+    }
+    return pc;
+}
+
+size_t first_in_channels(const NetworkConfig& cfg, size_t fallback) {
+    for (const auto& op : cfg.operators) {
+        if (op.type != "conv2d") continue;
+        auto it = op.params.find("in_channels");
+        if (it == op.params.end()) continue;
+        if (auto* p = std::any_cast<int>(&it->second)) {
+            if (*p > 0) return static_cast<size_t>(*p);
+        }
+    }
+    return fallback;
+}
+
+// ==============================================================================
+// 临时文件（RAII：官方直出识别结果的库内融合形态）
+// ==============================================================================
+
+class TempDir {
+public:
+    TempDir() = default;
+    ~TempDir() { cleanup(); }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+
+    // 创建唯一临时子目录
+    bool create(const std::string& tag, std::string& err) {
+        std::error_code ec;
+        const auto root = std::filesystem::temp_directory_path(ec);
+        if (ec) {
+            err = "无法获取系统临时目录: " + ec.message();
+            return false;
+        }
+        const auto stamp =
+            static_cast<long long>(std::chrono::system_clock::now().time_since_epoch().count());
+        std::error_code dec;
+        const auto dir = root / (tag + "_" + std::to_string(stamp));
+        std::filesystem::create_directories(dir, dec);
+        if (dec) {
+            err = "无法创建临时子目录: " + dec.message();
+            return false;
+        }
+        dir_ = dir;
+        return true;
+    }
+
+    const std::filesystem::path& path() const { return dir_; }
+
+    void cleanup() {
+        if (dir_.empty()) return;
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);   // 失败只告警（不影响测量结论）
+        if (ec) {
+            std::printf("[BENCH] 警告：临时目录清理失败 %s（%s）\n",
+                        dir_.string().c_str(), ec.message().c_str());
+        }
+        dir_.clear();
+    }
+
+private:
+    std::filesystem::path dir_;
+};
+
+// ==============================================================================
+// 图档（真实模型 / 合成对照）
+// ==============================================================================
+
+struct Graph {
+    std::string tag;                  // office / official / synthetic
+    std::string desc;                 // 人读描述（打印用）
+    NetworkConfig cfg;
+    PostProcessConfig post;
+    std::string weights;              // 两臂共同加载的权重文件（库内融合形态 onnx / 合成 ckpt）
+    std::string weights_label;        // 打印用的权重路径（UTF-8，避免中文路径乱码）
+    size_t in_c = 3;
+    size_t in_h = 0, in_w = 0;
+    // 建好 DAG 后实测的图规模（打印 + 判读用）
+    size_t dag_ops = 0;
+    size_t param_elems = 0;
+    size_t intraop_effective = 0;
+    std::string temp_ckpt;            // 合成档的临时检查点（清理用）
+    TempDir temp_dir;                 // 官方直出档的临时目录（RAII 清理）
+};
+
+bool build_office_graph(Graph& g, const BenchArgs& a, std::string& err) {
+    const auto dir = fs_path_utf8(std::string(SOURCE_DIR) +
+        "/examples/yolov8_demo/res/models/yolov8n-office-old");
+    const auto cfg_path = dir / "yolov8n-office-old_config.json";
+    const auto onnx_path = dir / "yolov8n-office-old.onnx";
+    std::error_code e1, e2;
+    if (!std::filesystem::exists(cfg_path, e1) || !std::filesystem::exists(onnx_path, e2)) {
+        err = "missing";
+        return false;
+    }
+    std::string text;
+    if (!read_text_file(cfg_path, text)) {
+        err = "读取配对 config 失败: " + to_utf8(cfg_path);
+        return false;
+    }
+    auto parsed = ConfigParser::parse_json(text);
+    if (!parsed.ok()) {
+        err = "ConfigParser::parse_json 失败: " + parsed.message();
+        return false;
+    }
+    g.cfg = std::move(parsed.value());
+    g.post = make_real_post_config(g.cfg, static_cast<size_t>(a.input_hw));
+    if (g.post.num_classes <= 0 || g.post.feat_h_list.empty()) {
+        err = "detect_head 元数据不完整（num_classes/feat 尺度）";
+        return false;
+    }
+    g.weights = to_native(onnx_path);   // 引擎 load 内部用窄 ifstream（ANSI 形态）
+    g.weights_label = to_utf8(onnx_path);
+    g.in_c = first_in_channels(g.cfg, 3);
+    g.in_h = g.in_w = static_cast<size_t>(a.input_hw);
+    g.desc = "配对产物 onnx+config（ConfigParser::parse_json → build_dag → load）";
+    return true;
+}
+
+bool build_official_graph(Graph& g, const BenchArgs& a, std::string& err) {
+    const auto src = fs_path_utf8(std::string(SOURCE_DIR) +
+        "/tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx");
+    std::error_code e1;
+    if (!std::filesystem::exists(src, e1)) {
+        err = "missing";
+        return false;
+    }
+    onnx_std::recognizer_report report;
+    auto rec = onnx_std::load_ultralytics_onnx(to_utf8(src), &report);   // 读盘入口吃 UTF-8
+    if (!rec.ok()) {
+        std::string detail = rec.message();
+        if (!report.unrecognized.empty()) {
+            detail += "；未识别节点=" + std::to_string(report.unrecognized.size());
+        }
+        err = "T3 识别失败（status=" +
+              std::string(onnx_std::recognizer_status_name(report.status)) + "）: " + detail;
+        return false;
+    }
+    std::string tmp_err;
+    if (!g.temp_dir.create("mylib_bench_official", tmp_err)) {
+        err = tmp_err;
+        return false;
+    }
+    const auto fused = g.temp_dir.path() / "yolov8n_mylib_fused.onnx";
+    auto saved = onnx_std::save_recognized_onnx(rec.value(), to_native(fused));
+    if (!saved.ok()) {
+        err = "save_recognized_onnx 失败: " + saved.message();
+        return false;
+    }
+    g.cfg = rec.value().config;
+    g.post = make_real_post_config(g.cfg, static_cast<size_t>(a.input_hw));
+    if (g.post.num_classes <= 0 || g.post.feat_h_list.empty()) {
+        err = "detect_head 元数据不完整（num_classes/feat 尺度）";
+        return false;
+    }
+    g.weights = to_native(fused);
+    g.weights_label = to_utf8(fused);
+    g.in_c = first_in_channels(g.cfg, 3);
+    g.in_h = g.in_w = static_cast<size_t>(a.input_hw);
+    g.desc = "官方直出 onnx（load_ultralytics_onnx → save_recognized_onnx 临时融合图 → load）";
+    std::printf("[BENCH-GRAPH] graph=official T3 识别: 节点=%zu 全部消费=%d 内部算子=%zu "
+                "融合图=%s\n",
+                report.node_count, report.consumed_nodes == report.node_count ? 1 : 0,
+                rec.value().operators.size(), g.weights_label.c_str());
+    return true;
+}
+
+bool build_synthetic_graph(Graph& g, std::string& err) {
+    (void)err;
+    g.cfg = make_synthetic_graph();
+    g.post = make_synthetic_post_config();
+    g.in_c = kSynInC;
+    g.in_h = g.in_w = kSynHW;
+    g.desc = "合成确定性小图（对照档；参数少，不代表真实模型）";
+    return true;
+}
+
+// ==============================================================================
+// 输入（确定性；两臂同一份）
+// ==============================================================================
+
+// 固定 LCG 种子生成的确定性张量池（8 帧轮转）。
+// 为什么用池而不是每帧生成：生成 640×640×3 的 LCG 序列本身要 ~1ms，会混进墙钟；
+// 池化后两臂看到**完全相同**的输入序列（同一 seed 同一内容），且生成成本只在建池时付一次。
+class InputPool {
+public:
+    void build(size_t c, size_t h, size_t w) {
+        frames_.clear();
+        frames_.reserve(kPoolSize);
+        for (uint32_t i = 0; i < kPoolSize; ++i) {
+            frames_.push_back(make_tensor(c, h, w, i + 1));
+        }
+    }
+    const Tensor& at(int frame_index) const {
+        return frames_[static_cast<size_t>(frame_index) % frames_.size()];
+    }
+    size_t size() const { return frames_.size(); }
+
+private:
+    static constexpr uint32_t kPoolSize = 8;
+    static Tensor make_tensor(size_t c, size_t h, size_t w, uint32_t seed) {
+        uint32_t s = seed * 2654435761u + 7u;
+        std::vector<float> data(c * h * w);
+        for (size_t i = 0; i < data.size(); ++i) {
+            s = s * 1664525u + 1013904223u;
+            data[i] = static_cast<float>((s >> 8) & 0xFFFF) / 65535.0f;   // [0,1] 图像值域
+        }
+        return Tensor({1, c, h, w}, data);
+    }
+    std::vector<Tensor> frames_;
+};
+
+// ==============================================================================
+// 权重来源（两臂逐字节相同）
+//
+// - 真实模型：两臂都 `load` 同一个库内融合形态 onnx（同一文件 ⇒ 权重逐字节相同）。
+// - 合成图  ：无外部权重 ⇒ V2 填确定性权重后经 CheckpointIO 落临时检查点，V1 回填
+//             （沿用上一子轮的 C3 口径）。
+// ==============================================================================
+
+void fill_deterministic_weights(IInferenceEngine& eng) {
+    uint32_t s = 0x12345678u;
+    for (auto& op : eng.operators()) {
+        if (!op) continue;
+        for (auto* p : op->parameters()) {
+            if (!p) continue;
+            auto& v = p->value();
+            for (size_t i = 0; i < v.size(); ++i) {
+                s = s * 1664525u + 1013904223u;
+                const float f = static_cast<float>((s >> 8) & 0xFFFF) / 65535.0f;
+                v.data()[i] = (f - 0.5f) * 0.4f;
+            }
+        }
+    }
+}
+
+size_t total_param_elements(const IInferenceEngine& eng) {
+    size_t total = 0;
+    for (const auto& op : eng.operators()) {
+        if (!op) continue;
+        for (const auto* p : op->parameters()) {
+            if (p) total += p->value().size();
+        }
+    }
+    return total;
+}
+
+std::string temp_checkpoint_path() {
+    std::error_code ec;
+    auto dir = std::filesystem::temp_directory_path(ec);
+    if (ec) dir = std::filesystem::current_path();
+    const auto stamp = static_cast<long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    return (dir / ("mylib_bench_v1v2_" + std::to_string(stamp) + ".json")).string();
+}
+
+// 两臂引擎工厂（同一 cfg / 同一 post / 同一份权重）
+// @param post_override 非空时覆盖 g.post（C3 对拍用更低 conf 阈值，见 run_parity；
+//        计时档不用覆盖，保持 g.post 与两臂一致）
+std::unique_ptr<IInferenceEngine> make_engine(const Graph& g, bool v2, const BenchArgs& args,
+                                              const PostProcessConfig* post_override = nullptr) {
+    const PostProcessConfig& post = post_override ? *post_override : g.post;
+    if (v2) {
+        ParallelInferenceEngine::Options opts;
+        opts.max_concurrent_frames = static_cast<size_t>(args.max_frames);
+        opts.intraop_subtasks = static_cast<size_t>(args.intraop);  // 0 = 引擎自动
+        opts.enable_interop = true;
+        auto eng = std::make_unique<ParallelInferenceEngine>(opts);
+        if (!eng->build_dag(g.cfg).ok()) return nullptr;
+        eng->set_training(false);   // 推理态（BatchNorm 用 running 统计）
+        if (!g.weights.empty() && !eng->load(g.weights).ok()) return nullptr;
+        eng->set_postprocess_config(post);
+        return eng;
+    }
+    auto eng = std::make_unique<InferenceEngine>();
+    if (!eng->build_dag(g.cfg).ok()) return nullptr;
+    eng->set_training(false);
+    if (!g.weights.empty() && !eng->load(g.weights).ok()) return nullptr;
+    eng->set_postprocess_config(post);
+    return eng;
+}
+
+// 图档准备：建图 → 定权 → 实测图规模（算子数 / 参数量 / 生效 intra-op）
+bool prepare_graph(Graph& g, const BenchArgs& a, std::string& err) {
+    if (g.tag == kGraphOffice) {
+        if (!build_office_graph(g, a, err)) return false;
+    } else if (g.tag == kGraphOfficial) {
+        if (!build_official_graph(g, a, err)) return false;
+    } else {
+        if (!build_synthetic_graph(g, err)) return false;
+    }
+
+    // 用一台一次性 V2 引擎定权 + 量图规模（真实模型直接 load 同一文件；合成图先落检查点）
+    auto probe = make_engine(g, /*v2=*/true, a);
+    if (!probe) {
+        err = "图档探测引擎构建失败（build_dag/load）";
+        return false;
+    }
+    if (g.weights.empty()) {
+        fill_deterministic_weights(*probe);
+        g.temp_ckpt = temp_checkpoint_path();
+        auto save_res = CheckpointIO::save(probe->operators(), g.temp_ckpt);
+        if (!save_res.ok()) {
+            err = "合成图权重落检查点失败: " + save_res.message();
+            return false;
+        }
+        g.weights = g.temp_ckpt;
+        g.weights_label = g.temp_ckpt;
+    }
+    g.dag_ops = probe->operators().size();
+    g.param_elems = total_param_elements(*probe);
+    if (auto* v2 = dynamic_cast<ParallelInferenceEngine*>(probe.get())) {
+        g.intraop_effective = v2->stats().intraop_subtasks;
+    }
+    std::printf("[BENCH-GRAPH] graph=%s cfg_ops=%zu dag_ops=%zu params=%zu in=%zux%zux%zu "
+                "classes=%d reg_max=%d feat=%zu scales intraop_effective=%zu weights=%s\n",
+                g.tag.c_str(), g.cfg.operators.size(), g.dag_ops, g.param_elems, g.in_c,
+                g.in_h, g.in_w, g.post.num_classes, g.post.reg_max,
+                g.post.feat_h_list.size(), g.intraop_effective,
+                g.weights_label.c_str());
+    std::printf("[BENCH-GRAPH] graph=%s desc=%s\n", g.tag.c_str(), g.desc.c_str());
+    return true;
+}
+
+// ==============================================================================
+// 统计
+// ==============================================================================
+
+double percentile(const std::vector<double>& sorted, double p) {
+    if (sorted.empty()) return 0.0;
+    const size_t idx = static_cast<size_t>(std::min<double>(
+        static_cast<double>(sorted.size() - 1),
+        std::floor(p * static_cast<double>(sorted.size()))));
+    return sorted[idx];
+}
+
+double mean_of(const std::vector<double>& v) {
+    if (v.empty()) return 0.0;
+    double sum = 0.0;
+    for (const double x : v) sum += x;
+    return sum / static_cast<double>(v.size());
+}
+
+double median_of(const std::vector<double>& v) {
+    if (v.empty()) return 0.0;
+    std::vector<double> s = v;
+    std::sort(s.begin(), s.end());
+    return s[s.size() / 2];   // 3 轮取中位数
+}
+
+struct RoundMetrics {
+    bool valid = false;
+    double throughput_fps = 0.0;
+    double elapsed_ms = 0.0;
+    double frame_avg_ms = 0.0, frame_p50_ms = 0.0, frame_p95_ms = 0.0, frame_p99_ms = 0.0;
+    double e2e_avg_ms = 0.0, e2e_p50_ms = 0.0, e2e_p95_ms = 0.0, e2e_p99_ms = 0.0;
+    int requested = 0, accepted = 0, taken = 0;
+    uint64_t dropped = 0, failed = 0;
+    // V2 引擎统计（仅 V2 臂有效；判读 inter-op / 守卫 / 帧并发用）
+    size_t v2_peak_frames = 0, v2_peak_nodes = 0, v2_serial_frames = 0;
+    uint64_t v2_interop_tasks = 0, v2_guard_contentions = 0;
+};
+
+RoundMetrics median_of_rounds(const std::vector<RoundMetrics>& rounds) {
+    RoundMetrics m;
+    if (rounds.empty()) return m;
+    std::vector<double> fps, avg, p50, p95, p99, e_avg, e_p50, e_p95, e_p99;
+    for (const auto& r : rounds) {
+        fps.push_back(r.throughput_fps);
+        avg.push_back(r.frame_avg_ms);
+        p50.push_back(r.frame_p50_ms);
+        p95.push_back(r.frame_p95_ms);
+        p99.push_back(r.frame_p99_ms);
+        e_avg.push_back(r.e2e_avg_ms);
+        e_p50.push_back(r.e2e_p50_ms);
+        e_p95.push_back(r.e2e_p95_ms);
+        e_p99.push_back(r.e2e_p99_ms);
+    }
+    m.valid = true;
+    m.throughput_fps = median_of(fps);
+    m.frame_avg_ms = median_of(avg);
+    m.frame_p50_ms = median_of(p50);
+    m.frame_p95_ms = median_of(p95);
+    m.frame_p99_ms = median_of(p99);
+    m.e2e_avg_ms = median_of(e_avg);
+    m.e2e_p50_ms = median_of(e_p50);
+    m.e2e_p95_ms = median_of(e_p95);
+    m.e2e_p99_ms = median_of(e_p99);
+    m.requested = rounds.front().requested;
+    m.accepted = rounds.front().accepted;
+    m.taken = rounds.front().taken;
+    m.dropped = rounds.front().dropped;
+    m.failed = rounds.front().failed;
+    m.v2_peak_frames = rounds.front().v2_peak_frames;
+    m.v2_peak_nodes = rounds.front().v2_peak_nodes;
+    m.v2_serial_frames = rounds.front().v2_serial_frames;
+    m.v2_interop_tasks = rounds.front().v2_interop_tasks;
+    m.v2_guard_contentions = rounds.front().v2_guard_contentions;
+    return m;
+}
+
+struct TierArmResult {
+    std::string graph, tier, arm;
+    int inflight = 0, interval_us = 0;
+    std::vector<RoundMetrics> rounds;
+    RoundMetrics median;
+};
+
+const TierArmResult* find_result(const std::vector<TierArmResult>& v, const std::string& graph,
+                                 const std::string& tier, const std::string& arm) {
+    const TierArmResult* hit = nullptr;
+    for (const auto& r : v) {
+        if (r.graph == graph && r.tier == tier && r.arm == arm) hit = &r;
+    }
+    return hit;
+}
+
+// ==============================================================================
+// 测量
+// ==============================================================================
+
+// 轮内预热帧的 frame_id 基址（只用于区分，不参与统计）
+constexpr uint64_t kRoundWarmupFrameId = 1'000'000'000ull;
+
+struct Collected {
+    std::vector<double> frame_ms;   // 引擎内单帧耗时（result.elapsed_ms）
+    std::vector<double> e2e_ms;     // submit → 取走（含排队；单帧档即端到端延迟）
+    int accepted = 0, taken = 0;
+    uint64_t dropped = 0, failed = 0;
+};
+
+void collect_one(Collected& c, const AsyncParallelEngine::AsyncResult& got) {
+    if (!got.result.ok) {
+        ++c.failed;
+    }
+    c.frame_ms.push_back(static_cast<double>(got.result.elapsed_ms));
+    const auto now = std::chrono::steady_clock::now();
+    c.e2e_ms.push_back(
+        std::chrono::duration<double, std::milli>(now - got.submit_tp).count());
+}
+
+RoundMetrics summarise(const Collected& c, double elapsed_ms) {
+    RoundMetrics m;
+    m.valid = true;
+    m.elapsed_ms = elapsed_ms;
+    m.requested = 0;   // 由调用方填
+    m.accepted = c.accepted;
+    m.taken = c.taken;
+    m.dropped = c.dropped;
+    m.failed = c.failed;
+    m.throughput_fps = (elapsed_ms > 0.0 && c.taken > 0)
+                           ? (static_cast<double>(c.taken) * 1000.0 / elapsed_ms)
+                           : 0.0;
+    m.frame_avg_ms = mean_of(c.frame_ms);
+    std::vector<double> sorted_frame = c.frame_ms;
+    std::sort(sorted_frame.begin(), sorted_frame.end());
+    m.frame_p50_ms = percentile(sorted_frame, 0.50);
+    m.frame_p95_ms = percentile(sorted_frame, 0.95);
+    m.frame_p99_ms = percentile(sorted_frame, 0.99);
+    m.e2e_avg_ms = mean_of(c.e2e_ms);
+    std::vector<double> sorted_e2e = c.e2e_ms;
+    std::sort(sorted_e2e.begin(), sorted_e2e.end());
+    m.e2e_p50_ms = percentile(sorted_e2e, 0.50);
+    m.e2e_p95_ms = percentile(sorted_e2e, 0.95);
+    m.e2e_p99_ms = percentile(sorted_e2e, 0.99);
+    return m;
+}
+
+// 预热：丢弃前 warmup 帧（≥10），把代码页/池线程/算子缓存/分配器预热掉
+bool run_warmup(const Graph& g, const InputPool& pool, const BenchArgs& args, bool v2) {
+    auto engine = make_engine(g, v2, args);
+    if (!engine) return false;
+    AsyncParallelEngine async(std::move(engine),
+                              AsyncParallelEngine::Options{
+                                  static_cast<size_t>(args.max_inflight)});
+    if (!async.valid()) return false;
+    int accepted = 0, taken = 0;
+    const int n = std::max(10, args.warmup);
+    for (int i = 0; i < n; ++i) {
+        while (accepted - taken >= args.max_inflight) {
+            auto got = async.wait_take_result(std::chrono::milliseconds(60000));
+            if (!got.has_value()) break;
+            ++taken;
+        }
+        if (async.submit(pool.at(i), static_cast<uint64_t>(i)) == 0) ++accepted;
+        while (auto got = async.try_take_result()) {
+            (void)got;
+            ++taken;
+        }
+    }
+    while (taken < accepted) {
+        auto got = async.wait_take_result(std::chrono::milliseconds(60000));
+        if (!got.has_value()) break;
+        ++taken;
+    }
+    return taken > 0;
+}
+
+// 单轮测量
+// - tier == "latency"：在途 1（提交 1 帧 → 等结果），端到端延迟档（**不与流水线档混算**）
+// - tier == "real"   ：真实到达间隔（interval_us） + 背压（在途恒定 = max_inflight）
+// - tier == "zero"   ：零间隔、**不背压**（满队列丢最旧真实发生）⇒ 只作下限观察
+RoundMetrics run_round(const Graph& g, const InputPool& pool, const BenchArgs& args,
+                       bool v2, const std::string& tier, int inflight, int frames) {
+    RoundMetrics m;
+    auto engine = make_engine(g, v2, args);
+    if (!engine) {
+        std::printf("[BENCH] 引擎构建失败 graph=%s tier=%s arm=%s\n", g.tag.c_str(),
+                    tier.c_str(), v2 ? "V2" : "V1");
+        return m;
+    }
+    auto* raw_engine = engine.get();   // async 接管所有权后仍存活于本作用域内
+    AsyncParallelEngine async(std::move(engine),
+                              AsyncParallelEngine::Options{static_cast<size_t>(inflight)});
+    if (!async.valid()) {
+        std::printf("[BENCH] 引擎无效 graph=%s tier=%s arm=%s\n", g.tag.c_str(),
+                    tier.c_str(), v2 ? "V2" : "V1");
+        return m;
+    }
+
+    Collected c;
+    c.frame_ms.reserve(static_cast<size_t>(frames));
+    c.e2e_ms.reserve(static_cast<size_t>(frames));
+
+    // ── 轮内预热（测量正确性的关键）──
+    // 每轮都会重建引擎（AsyncParallelEngine 接管所有权），冷启动成本（算子侧缓存首分配、
+    // 池线程首次真正参与计算、页错误、CPU 频率爬升）会压在前若干帧上，造成「同一档三轮
+    // 逐轮上扬」的伪趋势（官方直出档实测 V2 三轮 12.94→14.66→17.27 fps）。
+    // 故在**计时开始前**用同一台引擎丢弃 round_warmup 帧（submit→wait 成对，保证计时
+    // 起点时在途为 0、且预热帧不进统计）。
+    for (int i = 0; i < args.round_warmup; ++i) {
+        if (async.submit(pool.at(i), kRoundWarmupFrameId + static_cast<uint64_t>(i)) != 0) {
+            break;   // 队列满（正常不会发生在 submit→wait 成对时）
+        }
+        auto warm = async.wait_take_result(std::chrono::milliseconds(60000));
+        if (!warm.has_value()) break;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    if (tier == "latency") {
+        // 单帧延迟档：严格「提交 1 → 取 1」，在途恒 1
+        for (int i = 0; i < frames; ++i) {
+            const size_t dropped =
+                async.submit(pool.at(i), static_cast<uint64_t>(i));
+            if (dropped != 0) {
+                ++c.dropped;
+                continue;
+            }
+            ++c.accepted;
+            auto got = async.wait_take_result(std::chrono::milliseconds(60000));
+            if (!got.has_value()) break;
+            ++c.taken;
+            collect_one(c, *got);
+        }
+    } else {
+        const bool backpressure = (tier == "real");
+        const int interval_us = (tier == "real") ? std::max(1, args.interval_us) : 0;
+        for (int i = 0; i < frames; ++i) {
+            if (interval_us > 0 && i > 0) {
+                const auto due = t0 + std::chrono::microseconds(
+                                           static_cast<long long>(interval_us) * i);
+                std::this_thread::sleep_until(due);
+            }
+            if (backpressure) {
+                // 在途满 → 先取一个结果（可阻塞等待），使在途恒定保持 max_inflight：
+                // 这样测到的是**容量**（帧/秒），而不是被「满队列丢最旧」钳住的数字。
+                while (c.accepted - c.taken >= inflight) {
+                    auto got = async.wait_take_result(std::chrono::milliseconds(60000));
+                    if (!got.has_value()) break;
+                    ++c.taken;
+                    collect_one(c, *got);
+                }
+            }
+            const size_t dropped = async.submit(pool.at(i), static_cast<uint64_t>(i));
+            if (dropped == 0) {
+                ++c.accepted;
+            } else {
+                ++c.dropped;
+            }
+            while (auto got = async.try_take_result()) {
+                ++c.taken;
+                collect_one(c, *got);
+            }
+        }
+    }
+
+    // 收尾：等待剩余已接受帧交付
+    while (c.taken < c.accepted) {
+        auto got = async.wait_take_result(std::chrono::milliseconds(60000));
+        if (!got.has_value()) break;
+        ++c.taken;
+        collect_one(c, *got);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    m = summarise(c, elapsed_ms);
+    m.requested = frames;
+    if (v2) {
+        if (auto* par = dynamic_cast<ParallelInferenceEngine*>(raw_engine)) {
+            const auto st = par->stats();
+            m.v2_peak_frames = st.peak_concurrent_frames;
+            m.v2_peak_nodes = st.peak_nodes_in_flight;
+            m.v2_serial_frames = static_cast<size_t>(st.serial_frames);
+            m.v2_interop_tasks = st.interop_node_tasks;
+            m.v2_guard_contentions = st.guard_contentions;
+        }
+    }
+    return m;
+}
+
+void print_round(const Graph& g, const std::string& tier, const std::string& arm,
+                 int inflight, int interval_us, int round, const RoundMetrics& m) {
+    std::printf("[BENCH] graph=%s tier=%s arm=%s inflight=%d interval_us=%d round=%d "
+                "frames_req=%d accepted=%d taken=%d dropped=%llu failed=%llu "
+                "elapsed_ms=%.1f throughput_fps=%.2f frame_avg_ms=%.3f frame_p50_ms=%.3f "
+                "frame_p95_ms=%.3f frame_p99_ms=%.3f e2e_p50_ms=%.3f e2e_p95_ms=%.3f "
+                "e2e_p99_ms=%.3f v2_peak_frames=%zu v2_peak_nodes=%zu v2_interop=%llu "
+                "v2_guard=%llu v2_serial=%zu\n",
+                g.tag.c_str(), tier.c_str(), arm.c_str(), inflight, interval_us, round,
+                m.requested, m.accepted, m.taken,
+                static_cast<unsigned long long>(m.dropped),
+                static_cast<unsigned long long>(m.failed), m.elapsed_ms,
+                m.throughput_fps, m.frame_avg_ms, m.frame_p50_ms, m.frame_p95_ms,
+                m.frame_p99_ms, m.e2e_p50_ms, m.e2e_p95_ms, m.e2e_p99_ms,
+                m.v2_peak_frames, m.v2_peak_nodes,
+                static_cast<unsigned long long>(m.v2_interop_tasks),
+                static_cast<unsigned long long>(m.v2_guard_contentions), m.v2_serial_frames);
+}
+
+void print_median(const Graph& g, const std::string& tier, const std::string& arm,
+                  int inflight, int interval_us, const std::vector<RoundMetrics>& rounds) {
+    const RoundMetrics m = median_of_rounds(rounds);
+    std::printf("[BENCH-MED] graph=%s tier=%s arm=%s inflight=%d interval_us=%d "
+                "rounds=%zu throughput_fps=%.2f (per-round:",
+                g.tag.c_str(), tier.c_str(), arm.c_str(), inflight, interval_us,
+                rounds.size(), m.throughput_fps);
+    for (const auto& r : rounds) std::printf(" %.2f", r.throughput_fps);
+    std::printf(") frame_avg_ms=%.3f frame_p50_ms=%.3f frame_p95_ms=%.3f frame_p99_ms=%.3f "
+                "e2e_avg_ms=%.3f e2e_p50_ms=%.3f e2e_p95_ms=%.3f e2e_p99_ms=%.3f "
+                "dropped=%llu failed=%llu\n",
+                m.frame_avg_ms, m.frame_p50_ms, m.frame_p95_ms, m.frame_p99_ms,
+                m.e2e_avg_ms, m.e2e_p50_ms, m.e2e_p95_ms, m.e2e_p99_ms,
+                static_cast<unsigned long long>(m.dropped),
+                static_cast<unsigned long long>(m.failed));
+}
+
+// ==============================================================================
+// C3 对拍（两臂同输入 ⇒ 原始输出 ≤1e-5 且检测框集合一致）
+// 口径复用 test_parallel_inference.cpp 的 C3 用例。
+// ==============================================================================
+
+struct ParityResult {
+    bool ran = false;
+    bool shapes_equal = false;
+    float output_max_abs_diff = -1.0f;
+    bool boxes_equal = false;
+    float box_max_coord_diff = -1.0f;
+    size_t boxes_v1 = 0, boxes_v2 = 0;
+    size_t compared_elems = 0;
+    float conf_threshold = 0.0f;   // 对拍用的 conf 阈值（打印以便判读框集合是否空跑）
+    std::string error;
+};
+
+bool max_abs_diff(const Tensor& a, const Tensor& b, float& diff_out) {
+    if (a.size() != b.size()) return false;
+    const auto& av = a.values();
+    const auto& bv = b.values();
+    float d = 0.0f;
+    for (size_t i = 0; i < av.size(); ++i) {
+        const float cur = std::fabs(av[i] - bv[i]);
+        if (!(cur == cur)) return false;   // NaN
+        if (cur > d) d = cur;
+    }
+    diff_out = d;
+    return true;
+}
+
+bool detections_equal(const std::vector<std::vector<Detection>>& a,
+                      const std::vector<std::vector<Detection>>& b, float tol,
+                      float& worst_out) {
+    if (a.size() != b.size()) return false;
+    float worst = 0.0f;
+    for (size_t s = 0; s < a.size(); ++s) {
+        if (a[s].size() != b[s].size()) return false;
+        for (size_t i = 0; i < a[s].size(); ++i) {
+            if (a[s][i].class_id != b[s][i].class_id) return false;
+            worst = std::max({worst, std::fabs(a[s][i].l - b[s][i].l),
+                              std::fabs(a[s][i].t - b[s][i].t),
+                              std::fabs(a[s][i].r - b[s][i].r),
+                              std::fabs(a[s][i].b - b[s][i].b),
+                              std::fabs(a[s][i].confidence - b[s][i].confidence)});
+        }
+    }
+    worst_out = worst;
+    return worst <= tol;
+}
+
+ParityResult run_parity(const Graph& g, const InputPool& pool, const BenchArgs& args) {
+    ParityResult pr;
+    // C3 对拍取更低 conf 阈值（0.01，同 test_ultralytics_recognizer 的口径）：真实模型
+    // 吃到确定性噪声输入时 0.25 会几乎滤空，框集合比较就退化成「0 框对 0 框」；
+    // 0.01 才能让「框数/类别/坐标」的比较真正有内容。**只用于对拍，不影响计时档**。
+    PostProcessConfig parity_post = g.post;
+    parity_post.conf_threshold = 0.01f;
+    pr.conf_threshold = parity_post.conf_threshold;
+    auto v1 = make_engine(g, /*v2=*/false, args, &parity_post);
+    auto v2 = make_engine(g, /*v2=*/true, args, &parity_post);
+    if (!v1 || !v2) {
+        pr.error = "对拍引擎构建失败";
+        return pr;
+    }
+    const Tensor& input = pool.at(0);
+    auto r1 = v1->predict(input);
+    auto r2 = v2->predict(input);
+    if (!r1.ok() || !r2.ok()) {
+        pr.error = std::string("predict 失败: ") + (r1.ok() ? r2.message() : r1.message());
+        return pr;
+    }
+    if (!r1.value().ok || !r2.value().ok) {
+        pr.error = std::string("predict 内部失败: ") +
+                   (r1.value().ok ? r2.value().error : r1.value().error);
+        return pr;
+    }
+    pr.shapes_equal = (r1.value().outputs.size() == r2.value().outputs.size());
+    float worst = 0.0f;
+    bool diff_ok = pr.shapes_equal;
+    for (size_t o = 0; o < r1.value().outputs.size() && o < r2.value().outputs.size(); ++o) {
+        float d = 0.0f;
+        if (!max_abs_diff(r1.value().outputs[o], r2.value().outputs[o], d)) {
+            diff_ok = false;
+            break;
+        }
+        pr.compared_elems += r1.value().outputs[o].size();
+        worst = std::max(worst, d);
+    }
+    pr.output_max_abs_diff = diff_ok ? worst : -1.0f;
+    float box_diff = 0.0f;
+    pr.boxes_equal = detections_equal(r1.value().detections, r2.value().detections,
+                                      1e-5f, box_diff);
+    pr.box_max_coord_diff = pr.boxes_equal ? box_diff : -1.0f;
+    for (const auto& sample : r1.value().detections) pr.boxes_v1 += sample.size();
+    for (const auto& sample : r2.value().detections) pr.boxes_v2 += sample.size();
+    pr.ran = true;
+    return pr;
+}
+
+void print_parity(const Graph& g, const ParityResult& pr) {
+    if (!pr.ran) {
+        std::printf("[BENCH-PARITY] graph=%s ran=0 error=%s\n", g.tag.c_str(),
+                    pr.error.c_str());
+        return;
+    }
+    std::printf("[BENCH-PARITY] graph=%s ran=1 conf_threshold=%.3f output_max_abs_diff=%.3e "
+                "elems=%zu shapes_equal=%d boxes_equal=%d box_max_coord_diff=%.3e "
+                "boxes_v1=%zu boxes_v2=%zu\n",
+                g.tag.c_str(), static_cast<double>(pr.conf_threshold),
+                static_cast<double>(pr.output_max_abs_diff),
+                pr.compared_elems, pr.shapes_equal ? 1 : 0, pr.boxes_equal ? 1 : 0,
+                static_cast<double>(pr.box_max_coord_diff), pr.boxes_v1, pr.boxes_v2);
+}
+
+} // namespace
+
+// ==============================================================================
+// main
+// ==============================================================================
+
+int main(int argc, char** argv) {
+    const BenchArgs args = parse_args(argc, argv);
+    ensure_built_in_registered();
+
+    // 两臂必须看到同一套线程池：显式以硬件并发初始化（绝不重复 init）
+    {
+        auto& pool = runtime::get_pool();
+        if (!pool.is_initialized()) {
+            unsigned hw = std::thread::hardware_concurrency();
+            if (hw == 0) hw = 4;
+            pool.init(hw, true, hw * 2);
+        }
+    }
+
+    // ── 资产探测：请求的图档需要真实模型时，缺失按统一跳过语义退出 ──
+    {
+        std::vector<std::string> needed;
+        for (const auto& tag : args.graphs) {
+            if (tag == kGraphOffice) {
+                const std::string dir = std::string(SOURCE_DIR) +
+                    "/examples/yolov8_demo/res/models/yolov8n-office-old";
+                needed.push_back(dir + "/yolov8n-office-old.onnx");
+                needed.push_back(dir + "/yolov8n-office-old_config.json");
+            } else if (tag == kGraphOfficial) {
+                needed.push_back(std::string(SOURCE_DIR) +
+                    "/tests/ai/demo/yolov8/res/models/models/yolov8n/yolov8n.onnx");
+            }
+        }
+        const auto missing = test_assets::missing_assets(needed, /*verbose=*/true);
+        if (!missing.empty()) {
+            // 缺资产：77（CTest 记 Skipped）/ MYLIB_REQUIRE_ASSETS 置位时 1（Failed）
+            return test_assets::missing_assets_exit_code(missing);
+        }
+    }
+
+    print_environment(args);
+
+    std::vector<TierArmResult> results;
+    std::vector<ParityResult> parities;
+
+    for (const auto& tag : args.graphs) {
+        Graph g;
+        g.tag = tag;
+        std::string err;
+        if (!prepare_graph(g, args, err)) {
+            std::printf("[BENCH] 图档准备失败 graph=%s: %s\n", tag.c_str(), err.c_str());
+            return 1;
+        }
+
+        InputPool pool;
+        pool.build(g.in_c, g.in_h, g.in_w);
+
+        // C3：两臂同输入一致性（无条件报数；--assert 时作为断言之一）
+        ParityResult pr = run_parity(g, pool, args);
+        print_parity(g, pr);
+        parities.push_back(pr);
+
+        // 预热：每臂每图一次（丢弃前 ≥10 帧；之后各轮共享已预热的池/代码/分配器）
+        for (int v2 = 0; v2 < 2; ++v2) {
+            if (!run_warmup(g, pool, args, v2 == 1)) {
+                std::printf("[BENCH] 预热失败 graph=%s arm=%s\n", tag.c_str(),
+                            v2 ? "V2" : "V1");
+                return 1;
+            }
+        }
+
+        for (const auto& tier : args.tiers) {
+            const bool is_latency = (tier == "latency");
+            const int inflight = is_latency ? 1 : args.max_inflight;
+            const int interval_us = (tier == "real") ? std::max(1, args.interval_us) : 0;
+            const int frames = is_latency ? args.latency_frames : args.frames;
+
+            // 两臂**逐轮交替**（round i：先 V1 后 V2）——此前是「先跑完全部 V1 轮次、
+            // 再跑全部 V2 轮次」，后跑的那一臂整体处于更高的 CPU 频率/温度区间，存在
+            // 系统性漂移偏差（比值会被高估或低估，取决于哪一臂先跑）。交替后两臂在时间上
+            // 相邻、机器状态相近；**中位数口径不变**（仍按臂聚合各轮后取中位数）。
+            std::vector<TierArmResult> arms(2);
+            for (int v2 = 0; v2 < 2; ++v2) {
+                TierArmResult& tr = arms[static_cast<size_t>(v2)];
+                tr.graph = tag;
+                tr.tier = tier;
+                tr.arm = v2 ? "V2" : "V1";
+                tr.inflight = inflight;
+                tr.interval_us = interval_us;
+            }
+            for (int round = 1; round <= args.rounds; ++round) {
+                for (int v2 = 0; v2 < 2; ++v2) {
+                    TierArmResult& tr = arms[static_cast<size_t>(v2)];
+                    const RoundMetrics m =
+                        run_round(g, pool, args, v2 == 1, tier, inflight, frames);
+                    if (!m.valid) return 1;
+                    print_round(g, tier, tr.arm, inflight, interval_us, round, m);
+                    tr.rounds.push_back(m);
+                }
+            }
+            for (int v2 = 0; v2 < 2; ++v2) {
+                TierArmResult& tr = arms[static_cast<size_t>(v2)];
+                tr.median = median_of_rounds(tr.rounds);
+                print_median(g, tier, tr.arm, inflight, interval_us, tr.rounds);
+                results.push_back(std::move(tr));
+            }
+
+            // 每档立即打印比值（便于机器判读）
+            const auto* r1 = find_result(results, tag, tier, "V1");
+            const auto* r2 = find_result(results, tag, tier, "V2");
+            if (r1 && r2) {
+                std::printf("[BENCH-RATIO] graph=%s tier=%s throughput_v2_over_v1=%.3f "
+                            "frame_p50_v2_over_v1=%.3f e2e_p50_v2_over_v1=%.3f\n",
+                            tag.c_str(), tier.c_str(),
+                            (r1->median.throughput_fps > 0.0)
+                                ? r2->median.throughput_fps / r1->median.throughput_fps
+                                : 0.0,
+                            (r1->median.frame_p50_ms > 0.0)
+                                ? r2->median.frame_p50_ms / r1->median.frame_p50_ms
+                                : 0.0,
+                            (r1->median.e2e_p50_ms > 0.0)
+                                ? r2->median.e2e_p50_ms / r1->median.e2e_p50_ms
+                                : 0.0);
+            }
+        }
+        // 本图档跑完：清理合成档的临时检查点（官方档临时目录由 TempDir 析构清理）
+        if (!g.temp_ckpt.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(g.temp_ckpt, ec);
+            if (ec) {
+                std::printf("[BENCH] 警告：临时检查点清理失败 %s（%s）\n",
+                            g.temp_ckpt.c_str(), ec.message().c_str());
+            }
+            g.temp_ckpt.clear();
+        }
+    }
+
+    // ── 汇总表（3 轮中位数；机器可读 + 人读均可用）──
+    std::printf("[BENCH-TABLE-BEGIN]\n");
+    for (const auto& r : results) {
+        const TierArmResult* peer = find_result(
+            results, r.graph, r.tier, (r.arm == "V1") ? "V2" : "V1");
+        const double ratio = (r.arm == "V2" && peer && peer->median.throughput_fps > 0.0)
+                                 ? r.median.throughput_fps / peer->median.throughput_fps
+                                 : 0.0;
+        std::printf("[BENCH-TABLE] tier=%s graph=%s inflight=%d interval_us=%d arm=%s "
+                    "throughput_fps=%.2f frame_p50_ms=%.3f frame_p95_ms=%.3f "
+                    "frame_p99_ms=%.3f throughput_ratio_v2_over_v1=%.3f\n",
+                    r.tier.c_str(), r.graph.c_str(), r.inflight, r.interval_us,
+                    r.arm.c_str(), r.median.throughput_fps, r.median.frame_p50_ms,
+                    r.median.frame_p95_ms, r.median.frame_p99_ms, ratio);
+    }
+    std::printf("[BENCH-TABLE-END]\n");
+
+    // ── 短跑自检 / 断言 ──
+    if (args.frames < 20 || args.rounds < 1 || !args.do_assert) {
+        std::printf("[BENCH-SHORT] 短跑自检模式：框架各图各档两臂均已跑通，"
+                    "性能目标（real 档吞吐 ≥2.5×V1 且单帧延迟不劣于 V1）不在本轮断言。\n");
+        return 0;
+    }
+
+    // 主判据图：真实模型优先（office > official）；只有合成图时退化为对照并明确告警
+    std::string primary;
+    for (const char* cand : {kGraphOffice, kGraphOfficial, kGraphSynthetic}) {
+        if (has_entry(args.graphs, cand)) {
+            primary = cand;
+            break;
+        }
+    }
+    if (primary == kGraphSynthetic) {
+        std::printf("[BENCH-VERDICT] 警告：本次只跑了合成对照图，断言不构成真实模型性能结论\n");
+    }
+    const auto* rt_v1 = find_result(results, primary, "real", "V1");
+    const auto* rt_v2 = find_result(results, primary, "real", "V2");
+    const auto* lt_v1 = find_result(results, primary, "latency", "V1");
+    const auto* lt_v2 = find_result(results, primary, "latency", "V2");
+
+    if (!rt_v1 || !rt_v2 || rt_v1->median.throughput_fps <= 0.0) {
+        std::printf("[BENCH-FAIL] graph=%s real 档结果缺失，无法判定吞吐\n", primary.c_str());
+        return 2;
+    }
+    const double tp_ratio = rt_v2->median.throughput_fps / rt_v1->median.throughput_fps;
+    const bool tp_ok = tp_ratio >= 2.5;   // 阈值原样：3 帧在途吞吐 ≥2.5×V1
+
+    bool lat_ok = false;
+    double lat_ratio = 0.0;
+    if (lt_v1 && lt_v2 && lt_v1->median.e2e_p50_ms > 0.0) {
+        lat_ratio = lt_v2->median.e2e_p50_ms / lt_v1->median.e2e_p50_ms;
+        lat_ok = lat_ratio <= 1.0;        // 阈值原样：单帧延迟 V2 ≤ V1
+    } else {
+        std::printf("[BENCH-FAIL] graph=%s 单帧延迟档（在途 1）结果缺失，"
+                    "无法判定单帧延迟（请确认 --tiers 含 latency）\n", primary.c_str());
+    }
+
+    // C3：两臂输出一致（主判据图）
+    const ParityResult* prim_parity = nullptr;
+    {
+        size_t idx = 0;
+        for (const auto& tag : args.graphs) {
+            if (tag == primary && idx < parities.size()) prim_parity = &parities[idx];
+            ++idx;
+        }
+    }
+    const bool parity_ok = (prim_parity != nullptr) && prim_parity->ran &&
+                           prim_parity->shapes_equal &&
+                           prim_parity->output_max_abs_diff >= 0.0f &&
+                           prim_parity->output_max_abs_diff <= 1e-5f &&
+                           prim_parity->boxes_equal;
+
+    std::printf("[BENCH-VERDICT] graph=%s cadence=real throughput_v2_over_v1=%.3f (需 ≥2.5) "
+                "%s | latency_e2e_p50_v2_over_v1=%.3f (需 ≤1.0) %s | "
+                "c3_output_diff=%.3e (需 ≤1e-5) boxes_equal=%d %s\n",
+                primary.c_str(), tp_ratio, tp_ok ? "PASS" : "FAIL", lat_ratio,
+                lat_ok ? "PASS" : "FAIL",
+                prim_parity ? static_cast<double>(prim_parity->output_max_abs_diff) : -1.0,
+                (prim_parity && prim_parity->boxes_equal) ? 1 : 0,
+                parity_ok ? "PASS" : "FAIL");
+    return (tp_ok && lat_ok && parity_ok) ? 0 : 2;
+}

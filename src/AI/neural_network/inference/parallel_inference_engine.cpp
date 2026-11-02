@@ -1,0 +1,993 @@
+// parallel_inference_engine.cpp - 并行推理引擎（V2）实现
+//
+// 实现要点（详细设计见开发手册 inference/parallel_inference_engine.md）：
+// - DAG 只构建一次：单套算子对象 + 单份只读权重（C5），算子不按帧复制。
+// - 每帧独立执行状态：FrameState 自带 TensorRouter / 依赖计数 / 就绪队列 / 完成计数；
+//   不共用 DAGBuildResult::router（裸 map、入口 clear()）与 RuntimeScheduler::st_（无锁）。
+// - 帧内 inter-op：驱动线程把「除自己以外」的就绪节点 fire-and-forget 投到既有
+//   runtime::thread_pool（绝不 init），自己内联执行一个就绪节点（work-sharing）。
+//   驱动线程必须不是池任务（否则嵌套「提交+等待」触发死锁防护）——由
+//   IInferenceEngine::requires_dedicated_driver_thread() 声明、AsyncParallelEngine 落实；
+//   万一仍在池任务里（直接调用方），本帧帧内 inter-op 显式退化为串行并计数。
+// - 每算子守卫：节点执行全程持该算子互斥量（含 forward + 输出交接），
+//   前向结果级缓存（gpu_input_cache_ / gpu_output_cache_ / cached_input_ / cached_col_ /
+//   gpu_weight_cache_）不会被另一帧踩踏；输出在守卫内交接进本帧 router
+//   （CPU：Tensor 值拷贝；GPU：ComputeOutput 持 shared_ptr<rhi::buffer>，引用计数保活），
+//   守卫释放后另一帧覆写算子成员缓存也不会破坏已交接数据。
+// - 算子内并行：节点声明的 num_subtasks 作为线程局部 intra-op 提示包住该节点 forward，
+//   core::gemm() 据此改走 gemm_mt（按 M 行块、累加顺序固定 ⇒ 与单线程逐位一致）。
+//   池任务上下文内 gemm_mt 自行回落单线程（嵌套防过载），本类计入 intraop_degraded_nodes。
+// - 显式退化：RHI 设备下帧级串行（T5 前逐算子 submit_and_wait 不能多帧交错）；
+//   池未就绪/池任务上下文下帧内 inter-op 串行；池拒绝提交时节点内联兜底。
+//   全部进 Stats + 各报一次日志，不静默降级。
+
+#include "AI/neural_network/inference/parallel_inference_engine.h"
+#include "AI/neural_network/inference/post_processor.h"
+
+// 注意：operator_registry.h 必须在 dag_builder.h 之前包含（命名空间冲突）
+#include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/runtime/dag_builder.h"
+#include "AI/neural_network/versioning/checkpoint_io.h"
+
+#include "AI/neural_network/operators/dense_operator.h"
+#include "AI/neural_network/operators/conv2d_operator.h"
+#include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/operators/silu_operator.h"
+#include "AI/neural_network/operators/upsample_operator.h"
+#include "AI/neural_network/operators/concat_operator.h"
+#include "AI/neural_network/operators/c2f_operator.h"
+#include "AI/neural_network/operators/sppf_operator.h"
+#include "AI/neural_network/operators/detect_head_operator.h"
+
+#include "AI/neural_network/gpu/gpu_operator.h"
+#include "AI/neural_network/core/gemm.h"          // intra-op 提示（intraop_subtask_scope）
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
+
+#include "runtime/thread_pool.hpp"
+#include "message/print.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <deque>
+#include <map>
+#include <set>
+#include <thread>
+
+namespace AI::neural_network::inference {
+
+namespace {
+
+// 依据配置配置具体算子（与 V1 同名助手同源：setup 不在 OperatorBase 接口中）
+mylib::result<void> configure_operator(const std::shared_ptr<OperatorBase>& op,
+                                       const OperatorConfig& cfg) {
+    if (auto* d = dynamic_cast<operators::DenseOperator*>(op.get())) return d->setup(cfg);
+    if (auto* c = dynamic_cast<operators::Conv2dOperator*>(op.get())) return c->setup(cfg);
+    if (auto* b = dynamic_cast<operators::BatchNormOperator*>(op.get())) return b->setup(cfg);
+    if (auto* s = dynamic_cast<operators::SiluOperator*>(op.get())) {
+        (void)s;
+        return mylib::result<void>::success();
+    }
+    if (auto* u = dynamic_cast<operators::UpsampleOperator*>(op.get())) {
+        (void)u;
+        return mylib::result<void>::success();
+    }
+    if (auto* co = dynamic_cast<operators::ConcatOperator*>(op.get())) {
+        (void)co;
+        return mylib::result<void>::success();
+    }
+    if (auto* c2 = dynamic_cast<operators::C2fOperator*>(op.get())) return c2->setup(cfg);
+    if (auto* sp = dynamic_cast<operators::SPPFOperator*>(op.get())) return sp->setup(cfg);
+    if (auto* dh = dynamic_cast<operators::DetectHeadOperator*>(op.get())) return dh->setup(cfg);
+    return mylib::result<void>::success();
+}
+
+// 依据 V1 的排序规则算前置列表（input_index 升序，-1 排最后，stable）
+// 与 InferenceEngine::execute_dag_forward_ 的 indexed_deps 排序逐条一致 ⇒ 执行语义一致。
+std::vector<std::pair<int, std::string>> ordered_deps(
+    const std::string& name, const std::vector<Connection>& connections) {
+    std::vector<std::pair<int, std::string>> indexed_deps;
+    for (const auto& conn : connections) {
+        if (conn.to == name) indexed_deps.emplace_back(conn.input_index, conn.from);
+    }
+    std::stable_sort(indexed_deps.begin(), indexed_deps.end(),
+        [](const auto& a, const auto& b) {
+            if (a.first == -1 && b.first == -1) return false;
+            if (a.first == -1) return false;
+            if (b.first == -1) return true;
+            return a.first < b.first;
+        });
+    return indexed_deps;
+}
+
+} // namespace
+
+// ==============================================================================
+// DAGState：单套算子 + 单份权重 + 每帧复用的静态拓扑信息
+// ==============================================================================
+struct ParallelInferenceEngine::DAGState {
+    std::unique_ptr<runtime::DAGBuildResult> dag;  // 单套算子对象与权重（不按帧复制）
+    NetworkConfig config;
+    size_t node_count = 0;
+    std::vector<std::vector<int>> deps;          // 每节点前置索引（V1 同序）
+    std::vector<std::vector<int>> dependents;    // 反向依赖
+    std::vector<int> sources;                    // 无入边节点索引（拓扑序）
+};
+
+// ==============================================================================
+// FrameState：**每帧独立**的路由与执行状态（不与其它帧共享任何可变状态）
+// ==============================================================================
+struct ParallelInferenceEngine::FrameState {
+    runtime::TensorRouter router;                // 本帧中间张量路由（每帧独立实例）
+    std::vector<int> pending_deps;               // 未满足前置数
+    std::vector<std::vector<int>> dependents;    // 反向依赖
+    std::vector<char> started;                   // 已派发（含已完成）
+    std::vector<char> done;                      // 已完成
+    std::deque<int> ready;                       // 就绪节点 FIFO
+    std::mutex m;                                // 保护下列可变状态
+    std::condition_variable cv;                  // 就绪/完成唤醒
+    int outstanding = 0;                         // 未完成节点数（归零 ⇒ 本帧结束）
+    bool failed = false;
+    std::string error;
+    // ── 帧内 router 互斥（修复轮 v2-core-race-fix，问题 1）──────────────────
+    // 「每帧独立 router」只解决**跨帧**互踩，解决不了**帧内** inter-op：同一帧的多个
+    // 就绪节点会在不同线程上并发执行（驱动线程内联 1 个 + 池任务若干），
+    // 而 TensorRouter 是两个裸 std::map。并发 `store`/`store_compute`（插入会改红黑树
+    // 结构与再平衡）与并发 `find`（get/has/get_as_cpu/get_compute）同时发生即数据竞争
+    // ⇒ 未定义行为（潜伏型：实测连跑不崩，但 UB 不能靠「不可复现」判绿）。
+    // 故本帧 router 的**每一次**访问（读与写）都必须在 router_m 内做。
+    //
+    // 锁序（全局唯一，不许反向）：
+    //     op_guards_[i]（算子守卫）　→　router_m（本帧路由）
+    // 即：先取算子守卫、再取本帧路由锁；任何路径都不得「先持 router_m 再取算子守卫」。
+    // 由于守卫是**每节点**一把（单套算子对象，一算子一节点），同一帧内两个线程各持
+    // 不同的守卫，最多在 router_m 上短暂排队，不构成环 ⇒ 无死锁。
+    // router_m 与 frame->m（帧状态锁）**从不嵌套**：节点执行只持 router_m，
+    // complete_node_/驱动循环只持 frame->m，没有「同时持两把」的区间。
+    // 代价：CPU 路径上是 map 查找 + 张量值拷贝（微秒级）；GPU 路径的 get_as_cpu 下载
+    // 也在锁内（下载路径内部有 compute_context 自己的锁，不会回取 router_m），
+    // 而 RHI 下帧级已被 frame_serial_m_ 串行（T5 前），故不额外损失并行度。
+    std::mutex router_m;
+};
+
+// ==============================================================================
+// 构造 / 析构
+// ==============================================================================
+
+ParallelInferenceEngine::ParallelInferenceEngine(Options opts) : opts_(opts) {
+    if (opts_.max_concurrent_frames == 0) opts_.max_concurrent_frames = 1;
+    if (opts_.intraop_subtasks == 0) {
+        size_t hw = std::thread::hardware_concurrency();
+        if (hw == 0) hw = 1;
+        // 在途帧数 × 每帧宽度 ≈ 硬件并发：避免多帧各自占满全核而互相拖慢
+        const size_t per = hw / std::max<size_t>(1, opts_.max_concurrent_frames);
+        intraop_subtasks_ = (per < 1) ? 1 : per;
+    } else {
+        intraop_subtasks_ = opts_.intraop_subtasks;
+    }
+    print(MES::_inf,
+          "<ParallelInferenceEngine> V2 就绪：帧并发上限={}，算子内并行宽度={}，帧内 inter-op={}",
+          opts_.max_concurrent_frames, intraop_subtasks_,
+          opts_.enable_interop ? "启用" : "关闭");
+}
+
+ParallelInferenceEngine::ParallelInferenceEngine(const std::vector<OperatorConfig>& cfgs,
+                                                 Options opts)
+    : ParallelInferenceEngine(opts) {
+    // 线性链模式：create + setup，权重保持分配初值（可复现），可被 load() 覆盖
+    for (const auto& cfg : cfgs) {
+        auto created = registry::OperatorRegistry::create(cfg.type);
+        if (!created.ok()) continue;
+        auto op = created.value();
+        if (configure_operator(op, cfg).ok()) ops_.push_back(std::move(op));
+    }
+}
+
+ParallelInferenceEngine::~ParallelInferenceEngine() = default;
+
+// ==============================================================================
+// 设备下发（单线程上下文：build_dag / 改设备时）
+// ==============================================================================
+
+void ParallelInferenceEngine::apply_device_to_operators_() {
+    auto apply = [this](std::vector<std::shared_ptr<OperatorBase>>& list) {
+        for (auto& op : list) {
+            if (auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get())) {
+                gop->set_compute_device(device_);
+            }
+        }
+    };
+    apply(ops_);
+    if (dag_ && dag_->dag) apply(dag_->dag->operators);
+}
+
+// ==============================================================================
+// DAG 构建：单套算子 + 静态拓扑预计算
+// ==============================================================================
+
+mylib::result<void> ParallelInferenceEngine::build_dag(const NetworkConfig& config) {
+    if (!ops_.empty()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "ParallelInferenceEngine::build_dag: 线性链模式的引擎不能再构建 DAG");
+    }
+
+    // T4a：让节点声明 num_subtasks（算子内并行宽度上限）；V1 走缺省不声明
+    runtime::DAGBuilder::BuildOptions bopts;
+    bopts.declare_intraop_subtasks = true;
+    bopts.intraop_subtask_cap = intraop_subtasks_;
+
+    auto built = runtime::DAGBuilder::build(config, bopts);
+    if (!built.ok()) {
+        return mylib::result<void>::failure(
+            built.error(), "ParallelInferenceEngine::build_dag: " + built.message());
+    }
+
+    auto state = std::make_unique<DAGState>();
+    state->dag = std::move(built.value());
+    state->config = config;
+    state->node_count = state->dag->operators.size();
+
+    const auto& names = state->dag->operator_names;
+    const auto& connections = state->dag->connections;
+
+    // 名称 → 拓扑索引
+    std::map<std::string, int> name_to_index;
+    for (int i = 0; i < static_cast<int>(names.size()); ++i) name_to_index[names[i]] = i;
+
+    // 每节点前置索引（V1 同序）
+    state->deps.assign(state->node_count, {});
+    state->dependents.assign(state->node_count, {});
+    for (size_t i = 0; i < names.size(); ++i) {
+        for (const auto& [idx, from] : ordered_deps(names[i], connections)) {
+            (void)idx;
+            auto it = name_to_index.find(from);
+            if (it == name_to_index.end()) continue;  // 虚拟 input 节点：不在算子表内
+            state->deps[i].push_back(it->second);
+            state->dependents[static_cast<size_t>(it->second)].push_back(static_cast<int>(i));
+        }
+    }
+
+    // 源算子（无入边），按拓扑序（与 V1 的 source_names 同序）
+    {
+        std::set<std::string> has_incoming;
+        for (const auto& conn : connections) has_incoming.insert(conn.to);
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (has_incoming.find(names[i]) == has_incoming.end()) {
+                state->sources.push_back(static_cast<int>(i));
+            }
+        }
+    }
+
+    // 每算子守卫（单套算子对象 ⇒ 一算子一把锁）
+    op_guards_.clear();
+    op_guards_.reserve(state->node_count);
+    for (size_t i = 0; i < state->node_count; ++i) {
+        op_guards_.push_back(std::make_unique<std::mutex>());
+    }
+
+    // 节点声明的算子内并行宽度（DAGNode::num_subtasks；未声明时为 0 ⇒ 单线程）
+    declared_subtasks_.assign(state->node_count, 0);
+    for (size_t i = 0; i < state->node_count; ++i) {
+        auto node = state->dag->scheduler ? state->dag->scheduler->node(static_cast<int>(i))
+                                          : nullptr;
+        if (node) declared_subtasks_[i] = node->num_subtasks();
+    }
+
+    dag_ = std::move(state);
+    apply_device_to_operators_();
+
+    print(MES::_inf,
+          "<ParallelInferenceEngine> DAG 构建完成：{} 个节点、{} 个源、算子内并行宽度上限={}",
+          dag_->node_count, dag_->sources.size(), intraop_subtasks_);
+    return mylib::result<void>::success();
+}
+
+// ==============================================================================
+// 单节点执行（每算子守卫 + intra-op 提示 + 输出句柄交接）
+//
+// 与 V1 InferenceEngine::execute_dag_forward_ 的节点体**成对同构**（同样的
+// get/get_as_cpu/store/store_compute 顺序、同样的 GPU→CPU 回退判据）——这是
+// C3（≤1e-5 + 框集合一致）的实现依据。V1 是语义锚点：改这里必须同步复核 V1。
+//
+// 帧内并发安全（修复轮 v2-core-race-fix）：本函数会被驱动线程与池任务**同时**执行
+// （同一帧的不同节点），所有 router 访问都经下面的四个小闭包在 frame.router_m 内完成
+// （锁序：op_guards_[i] → router_m，见 FrameState 的注释）。读路径一律取**值**
+// （get/get_as_cpu 的返回值、ComputeOutput 拷贝持 shared_ptr），不在锁外长期持有
+// router 内部的引用——另一个线程插入新条目会让 map 结构变化。
+// ==============================================================================
+
+mylib::result<void> ParallelInferenceEngine::run_node_(FrameState& frame, int idx) {
+    auto& op = dag_->dag->operators[static_cast<size_t>(idx)];
+    const std::string& name = dag_->dag->operator_names[static_cast<size_t>(idx)];
+    const std::vector<int>& deps = dag_->deps[static_cast<size_t>(idx)];
+
+    // ── 每算子使用守卫：forward 期间独占 ──
+    // 用 try_lock 先探一次：未抢到即计入守卫争用（观测「帧间重叠发生了」与「谁在等」）。
+    std::unique_lock<std::mutex> guard(*op_guards_[static_cast<size_t>(idx)], std::try_to_lock);
+    if (!guard.owns_lock()) {
+        stat_guard_contentions_.fetch_add(1, std::memory_order_relaxed);
+        guard.lock();
+    }
+
+    // ── 算子内并行（intra-op）提示：包住本节点整个 forward ──
+    const int subtasks = declared_subtasks_[static_cast<size_t>(idx)];
+    core::intraop_subtask_scope hint(subtasks);
+    if (subtasks > 1 && ::runtime::in_pool_task()) {
+        // 池任务上下文：gemm_mt 的嵌套防过载会回落单线程 ⇒ 如实计入退化
+        stat_intraop_degraded_nodes_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const bool rhi = (device_ == compute::compute_device::RHI);
+
+    // 输出交接计数：GPU 输出以 shared_ptr<rhi::buffer> 句柄交接（引用计数保活）
+    auto note_handoff = [this](const gpu::ComputeOutput& co) {
+        if (co.has_gpu()) stat_gpu_handoffs_.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    // ── 本帧 router 的三个访问口（全部在 router_m 内；读路径取值/取拷贝）──
+    auto router_store = [&frame](const std::string& n, const Tensor& t) {
+        std::lock_guard<std::mutex> lk(frame.router_m);
+        frame.router.store(n, t);
+    };
+    auto router_store_compute = [&frame](const std::string& n, const gpu::ComputeOutput& co) {
+        std::lock_guard<std::mutex> lk(frame.router_m);
+        frame.router.store_compute(n, co);
+    };
+    auto router_cpu = [&frame](const std::string& n) {
+        std::lock_guard<std::mutex> lk(frame.router_m);
+        return frame.router.get_as_cpu(n);
+    };
+    auto router_cpu_value = [&frame](const std::string& n) {
+        std::lock_guard<std::mutex> lk(frame.router_m);
+        return frame.router.get(n);   // 值拷贝：relock 后引用可能失效
+    };
+
+    // ── ① 源算子：input 已由本帧持有并存在本帧 router 的该名下 ──
+    if (deps.empty()) {
+        const Tensor input = router_cpu_value(name);
+        if (rhi && op->supports_gpu()) {
+            auto ci = gpu::ComputeInput::from_cpu(input, LayoutKind::image);
+            auto fwd_r = op->forward_device(ci);
+            if (fwd_r.ok()) {
+                note_handoff(fwd_r.value());
+                router_store_compute(name, fwd_r.value());
+                return mylib::result<void>::success();
+            }
+        }
+        auto fwd = op->forward(input);
+        if (!fwd.ok()) {
+            return mylib::result<void>::failure(
+                fwd.error(), "ParallelInferenceEngine: 算子 [" + name +
+                             "] forward 失败: " + fwd.message());
+        }
+        router_store(name, fwd.value());
+        return mylib::result<void>::success();
+    }
+
+    // ── ② 单输入算子 ──
+    if (deps.size() == 1) {
+        const std::string& dep_name = dag_->dag->operator_names[static_cast<size_t>(deps[0])];
+        const bool try_gpu = (rhi && op->supports_gpu());
+        if (try_gpu) {
+            // 构造 ComputeInput：前层有 GPU → 零传输共享；前层仅 CPU → 本层自上传
+            gpu::ComputeInput ci;
+            {
+                std::lock_guard<std::mutex> lk(frame.router_m);
+                if (frame.router.has_compute(dep_name)) {
+                    const auto& prev_co = frame.router.get_compute(dep_name);
+                    if (prev_co.has_gpu()) {
+                        ci = gpu::ComputeInput::from_gpu(prev_co.gpu, prev_co.layout);
+                    } else {
+                        ci = gpu::ComputeInput::from_cpu(prev_co.cpu, prev_co.layout);
+                    }
+                } else {
+                    ci = gpu::ComputeInput::from_cpu(frame.router.get(dep_name),
+                                                     LayoutKind::image);
+                }
+            }
+            auto fwd_r = op->forward_device(ci);
+            if (fwd_r.ok()) {
+                note_handoff(fwd_r.value());
+                router_store_compute(name, fwd_r.value());
+                return mylib::result<void>::success();
+            }
+            // GPU 失败 → 回退 CPU（与 V1 同；静默回退可见化：按 (算子, 类别) 去重）
+            diagnostics::note_gpu_fallback(
+                op->type().c_str(),
+                "V2 forward: forward_device 失败 → CPU forward", fwd_r.message());
+        }
+        Tensor fwd_input = router_cpu(dep_name);
+        auto fwd = op->forward(fwd_input);
+        if (!fwd.ok()) {
+            return mylib::result<void>::failure(
+                fwd.error(), "ParallelInferenceEngine: 算子 [" + name +
+                             "] forward 失败: " + fwd.message());
+        }
+        router_store(name, fwd.value());
+        return mylib::result<void>::success();
+    }
+
+    // ── ③ 多输入算子（DetectHead / Concat 走 forward_multi；其它取第一个输入）──
+    std::vector<Tensor> multi_inputs;
+    multi_inputs.reserve(deps.size());
+    for (int d : deps) {
+        multi_inputs.push_back(
+            router_cpu(dag_->dag->operator_names[static_cast<size_t>(d)]));
+    }
+
+    const bool is_detect =
+        (dynamic_cast<operators::DetectHeadOperator*>(op.get()) != nullptr);
+    const bool is_concat =
+        (dynamic_cast<operators::ConcatOperator*>(op.get()) != nullptr);
+
+    mylib::result<Tensor> fwd = [&]() -> mylib::result<Tensor> {
+        if (is_detect) {
+            return dynamic_cast<operators::DetectHeadOperator*>(op.get())
+                ->forward_multi(multi_inputs);
+        }
+        if (is_concat) {
+            return dynamic_cast<operators::ConcatOperator*>(op.get())
+                ->forward_multi(multi_inputs);
+        }
+        return op->forward(multi_inputs[0]);
+    }();
+
+    if (!fwd.ok()) {
+        return mylib::result<void>::failure(
+            fwd.error(), "ParallelInferenceEngine: 算子 [" + name +
+                         "] forward_multi 失败: " + fwd.message());
+    }
+    router_store(name, fwd.value());
+    return mylib::result<void>::success();
+}
+
+// ==============================================================================
+// 节点收尾（驱动线程与池任务共用）：记完成 → 派生就绪下游 / 失败作废未开始节点
+// ==============================================================================
+
+void ParallelInferenceEngine::complete_node_(const std::shared_ptr<FrameState>& frame,
+                                             int idx) {
+    stat_node_executions_.fetch_add(1, std::memory_order_relaxed);
+
+    // 在飞节点计数（观测 inter-op：>1 即同引擎内有节点重叠执行）
+    const size_t now = stat_nodes_in_flight_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    size_t peak = stat_peak_nodes_.load(std::memory_order_relaxed);
+    while (now > peak &&
+           !stat_peak_nodes_.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+    }
+
+    auto res = run_node_(*frame, idx);
+
+    stat_nodes_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+
+    {
+        std::lock_guard<std::mutex> lk(frame->m);
+        frame->done[static_cast<size_t>(idx)] = 1;
+        --frame->outstanding;
+
+        if (!res.ok()) {
+            if (!frame->failed) {
+                frame->failed = true;
+                frame->error = res.message();
+            }
+            // 失败即作废所有「尚未派发」的节点：它们的前置永远不会满足，
+            // 若不在这里出清，outstanding 永不归零（驱动线程会死等）。
+            for (size_t j = 0; j < frame->started.size(); ++j) {
+                if (!frame->started[j]) {
+                    frame->started[j] = 1;   // 标记：不会再执行（区别于成功完成由 failed 表达）
+                    frame->done[j] = 1;
+                    --frame->outstanding;
+                }
+            }
+            frame->ready.clear();
+        } else {
+            for (int d : frame->dependents[static_cast<size_t>(idx)]) {
+                auto& cnt = frame->pending_deps[static_cast<size_t>(d)];
+                if (cnt > 0 && --cnt == 0) {
+                    frame->ready.push_back(d);
+                }
+            }
+        }
+    }
+    frame->cv.notify_all();
+}
+
+// ==============================================================================
+// 单帧执行：帧内 inter-op 驱动循环
+// ==============================================================================
+
+mylib::result<std::vector<Tensor>> ParallelInferenceEngine::run_frame_(
+    const std::vector<Tensor>& inputs,
+    std::vector<Tensor>* out_detect_deps) {
+    if (!dag_ || !dag_->dag) {
+        return mylib::result<std::vector<Tensor>>::failure(
+            mylib::error_code::not_initialized,
+            "ParallelInferenceEngine: DAG 未构建（请先调用 build_dag）");
+    }
+
+    // ── 帧级并发门：超过 max_concurrent_frames 阻塞（直接调用方多线程 predict 的背压）──
+    {
+        std::unique_lock<std::mutex> lk(frame_m_);
+        frame_cv_.wait(lk, [this]() {
+            return active_frames_ < opts_.max_concurrent_frames;
+        });
+        ++active_frames_;
+        const size_t now = active_frames_;
+        size_t peak = stat_peak_frames_.load(std::memory_order_relaxed);
+        while (now > peak &&
+               !stat_peak_frames_.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
+        }
+    }
+    struct frame_lease {
+        ParallelInferenceEngine* self;
+        explicit frame_lease(ParallelInferenceEngine* p) : self(p) {}
+        ~frame_lease() {
+            {
+                std::lock_guard<std::mutex> lk(self->frame_m_);
+                --self->active_frames_;
+            }
+            self->frame_cv_.notify_one();
+        }
+    } lease(this);
+
+    stat_frames_.fetch_add(1, std::memory_order_relaxed);
+
+    // ── RHI：帧级串行（T5 前如实退化，不假称并行）──
+    std::unique_lock<std::mutex> rhi_serial(frame_serial_m_, std::defer_lock);
+    if (device_ == compute::compute_device::RHI) {
+        rhi_serial.lock();
+        stat_serial_frames_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    const size_t n = dag_->node_count;
+    if (inputs.size() != dag_->sources.size()) {
+        stat_frames_failed_.fetch_add(1, std::memory_order_relaxed);
+        return mylib::result<std::vector<Tensor>>::failure(
+            mylib::error_code::invalid_argument,
+            "ParallelInferenceEngine: 输入数量(" + std::to_string(inputs.size()) +
+            ")与 source 算子数量(" + std::to_string(dag_->sources.size()) + ")不匹配");
+    }
+
+    // ── 每帧独立的执行状态（router / 依赖计数 / 就绪队列 / 完成计数）──
+    auto frame = std::make_shared<FrameState>();
+    frame->pending_deps.assign(n, 0);
+    frame->dependents = dag_->dependents;
+    frame->started.assign(n, 0);
+    frame->done.assign(n, 0);
+    frame->outstanding = static_cast<int>(n);
+    for (size_t i = 0; i < n; ++i) {
+        frame->pending_deps[i] = static_cast<int>(dag_->deps[i].size());
+    }
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        // 此时本帧尚无任何节点在跑（未派发）⇒ 独占访问，不必取 frame->router_m
+        frame->router.store(dag_->dag->operator_names[static_cast<size_t>(dag_->sources[i])],
+                            inputs[i]);
+    }
+    for (int s : dag_->sources) frame->ready.push_back(s);
+
+    // ── 帧内 inter-op 可行性：需池就绪且驱动线程不是池任务 ──
+    const bool pool_ready = ::runtime::get_pool().is_initialized();
+    const bool in_pool = ::runtime::in_pool_task();
+    const bool use_interop = (opts_.enable_interop && pool_ready && !in_pool);
+    if (!use_interop) {
+        stat_interop_degraded_frames_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // ── 驱动循环：投池「其余就绪节点」+ 内联执行「一个就绪节点」（work-sharing）──
+    while (true) {
+        int mine = -1;
+        std::vector<int> submit;
+        {
+            std::unique_lock<std::mutex> lk(frame->m);
+            while (frame->ready.empty() && frame->outstanding > 0) {
+                frame->cv.wait(lk);
+            }
+            if (frame->ready.empty() && frame->outstanding == 0) break;
+
+            mine = frame->ready.front();
+            frame->ready.pop_front();
+            frame->started[static_cast<size_t>(mine)] = 1;
+            if (use_interop) {
+                while (!frame->ready.empty()) {
+                    const int d = frame->ready.front();
+                    frame->ready.pop_front();
+                    frame->started[static_cast<size_t>(d)] = 1;
+                    submit.push_back(d);
+                }
+            }
+        }
+
+        // 投池：fire-and-forget（**不阻塞等待**；嵌套防过载只禁止「提交+等待」）
+        if (!submit.empty()) {
+            auto& pool = ::runtime::get_pool();
+            for (int idx : submit) {
+                try {
+                    pool.submit_lightweight([this, frame, idx]() {
+                        complete_node_(frame, idx);
+                    });
+                    stat_interop_tasks_.fetch_add(1, std::memory_order_relaxed);
+                } catch (...) {
+                    // 池拒绝（极端情形）：内联兜底，不丢节点、不改语义
+                    stat_inline_nodes_.fetch_add(1, std::memory_order_relaxed);
+                    complete_node_(frame, idx);
+                }
+            }
+        }
+
+        // 驱动线程自己也执行一个节点：intra-op 只在非池线程上真正生效
+        stat_inline_nodes_.fetch_add(1, std::memory_order_relaxed);
+        complete_node_(frame, mine);
+    }
+
+    if (frame->failed) {
+        stat_frames_failed_.fetch_add(1, std::memory_order_relaxed);
+        return mylib::result<std::vector<Tensor>>::failure(
+            mylib::error_code::internal_error, frame->error);
+    }
+
+    // ── 收集输出（与 V1 forward_dag 同序：先 detect_head，再返回叶节点）──
+    // 此时 outstanding 已归零 ⇒ 本帧所有节点都已返回（驱动循环在 frame->m 内观测），
+    // 与各节点的 store 之间有 frame->m 的 release/acquire 边 ⇒ 独占访问，不必取 router_m。
+    std::vector<Tensor> outputs;
+    for (size_t i = 0; i < n; ++i) {
+        if (dynamic_cast<operators::DetectHeadOperator*>(
+                dag_->dag->operators[i].get())) {
+            const std::string& nm = dag_->dag->operator_names[i];
+            if (frame->router.has(nm)) outputs.push_back(frame->router.get(nm));
+        }
+    }
+    if (outputs.empty()) {
+        std::set<std::string> has_outgoing;
+        for (const auto& conn : dag_->dag->connections) has_outgoing.insert(conn.from);
+        for (size_t i = 0; i < n; ++i) {
+            const std::string& nm = dag_->dag->operator_names[i];
+            if (has_outgoing.find(nm) == has_outgoing.end() && frame->router.has(nm)) {
+                outputs.push_back(frame->router.get(nm));
+            }
+        }
+    }
+
+    // detect() 用：第一张 detect_head 的各尺度输入（供 fill_detect_config 取 H/W）
+    if (out_detect_deps) {
+        out_detect_deps->clear();
+        for (size_t i = 0; i < n; ++i) {
+            if (!dynamic_cast<operators::DetectHeadOperator*>(
+                    dag_->dag->operators[i].get())) {
+                continue;
+            }
+            for (int d : dag_->deps[i]) {
+                const std::string& dn = dag_->dag->operator_names[static_cast<size_t>(d)];
+                if (frame->router.has(dn)) {
+                    out_detect_deps->push_back(frame->router.get_as_cpu(dn));
+                }
+            }
+            break;
+        }
+    }
+
+    return mylib::result<std::vector<Tensor>>::success(std::move(outputs));
+}
+
+// ==============================================================================
+// 前向 / DAG 前向
+// ==============================================================================
+
+mylib::result<Tensor> ParallelInferenceEngine::forward(const Tensor& input) {
+    if (!dag_ || !dag_->dag) {
+        if (ops_.empty()) {
+            return mylib::result<Tensor>::failure(
+                mylib::error_code::not_initialized,
+                "ParallelInferenceEngine: 无算子可执行（请先 build_dag 或提供算子链）");
+        }
+        // 线性链：无 DAG 分支可并行 ⇒ 逐算子串行（语义与 V1 相同）
+        apply_device_to_operators_();
+        Tensor x = input;
+        for (auto& op : ops_) {
+            auto fwd = op->forward(x);
+            if (!fwd.ok()) {
+                return mylib::result<Tensor>::failure(fwd.error(), fwd.message());
+            }
+            x = std::move(fwd.value());
+        }
+        return mylib::result<Tensor>::success(std::move(x));
+    }
+    auto fwd = run_frame_({input});
+    if (!fwd.ok()) {
+        return mylib::result<Tensor>::failure(fwd.error(), fwd.message());
+    }
+    if (fwd.value().size() != 1) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error,
+            "ParallelInferenceEngine::forward: DAG 有 " +
+                std::to_string(fwd.value().size()) + " 个输出，单输出取用请用 forward_dag");
+    }
+    return mylib::result<Tensor>::success(std::move(fwd.value()[0]));
+}
+
+mylib::result<std::vector<Tensor>> ParallelInferenceEngine::forward_dag(
+    const std::vector<Tensor>& inputs) {
+    return run_frame_(inputs);
+}
+
+mylib::result<std::vector<Tensor>> ParallelInferenceEngine::forward_batch(
+    const std::vector<Tensor>& inputs) {
+    std::vector<Tensor> outputs;
+    outputs.reserve(inputs.size());
+    for (const auto& in : inputs) {
+        auto fwd = forward(in);
+        if (!fwd.ok()) {
+            return mylib::result<std::vector<Tensor>>::failure(fwd.error(), fwd.message());
+        }
+        outputs.push_back(std::move(fwd.value()));
+    }
+    return mylib::result<std::vector<Tensor>>::success(std::move(outputs));
+}
+
+// ==============================================================================
+// 后处理（与 V1 同构：softmax + 取最大）
+// ==============================================================================
+
+mylib::result<ParallelInferenceEngine::PostResult> ParallelInferenceEngine::postprocess(
+    const Tensor& output) {
+    core::aligned_vector<float> vals(output.values());
+
+    PostResult pr;
+    if (vals.empty()) {
+        pr.top_class = -1;
+        pr.confidence = 0.0f;
+        return mylib::result<PostResult>::success(std::move(pr));
+    }
+
+    float m = *std::max_element(vals.begin(), vals.end());
+    pr.probabilities.resize(vals.size());
+    double sum = 0.0;
+    for (size_t i = 0; i < vals.size(); ++i) {
+        float e = std::exp(vals[i] - m);
+        pr.probabilities[i] = e;
+        sum += e;
+    }
+    size_t best = 0;
+    for (size_t i = 0; i < vals.size(); ++i) {
+        pr.probabilities[i] = static_cast<float>(pr.probabilities[i] / sum);
+        if (pr.probabilities[i] > pr.probabilities[best]) best = i;
+    }
+    pr.top_class = static_cast<int>(best);
+    pr.confidence = pr.probabilities[best];
+    return mylib::result<PostResult>::success(std::move(pr));
+}
+
+// ==============================================================================
+// 权重
+// ==============================================================================
+
+mylib::result<void> ParallelInferenceEngine::save(const std::string& path) const {
+    // 与 V1 同语义：线性链写 ops_；DAG 模式 ops_ 为空（DAG 存盘用 CheckpointIO::save）
+    return CheckpointIO::save(ops_, path);
+}
+
+mylib::result<void> ParallelInferenceEngine::load(const std::string& path) {
+    if (dag_ && dag_->dag) {
+        return CheckpointIO::load_into(path, dag_->dag->operators);
+    }
+    return CheckpointIO::load_into(path, ops_);
+}
+
+// ==============================================================================
+// 配置与状态
+// ==============================================================================
+
+const std::vector<std::shared_ptr<OperatorBase>>& ParallelInferenceEngine::operators() const {
+    static const std::vector<std::shared_ptr<OperatorBase>> kEmpty;
+    if (dag_ && dag_->dag) return dag_->dag->operators;
+    return ops_.empty() ? kEmpty : ops_;
+}
+
+void ParallelInferenceEngine::set_training(bool training) {
+    for (auto& op : ops_) {
+        if (op) op->set_training(training);
+    }
+    if (dag_ && dag_->dag) {
+        for (auto& op : dag_->dag->operators) {
+            if (op) op->set_training(training);
+        }
+    }
+}
+
+void ParallelInferenceEngine::set_device(compute::compute_device d) {
+    device_ = d;
+    apply_device_to_operators_();
+    // RHI 下帧级串行是当前实现的诚实边界（T5 解除）
+    if (d == compute::compute_device::RHI) {
+        print(MES::_war,
+              "<ParallelInferenceEngine> 设备=RHI：帧内 inter-op 关闭且帧级串行"
+              "（当前 RHI 提交仍逐算子同步；多槽批提交/按帧 fence 属 T5，V2 不做假并行）");
+    }
+}
+
+void ParallelInferenceEngine::set_postprocess_config(const PostProcessConfig& config) {
+    post_config_ = config;
+}
+
+// ==============================================================================
+// 统一预测接口（前向 + 解码；解码**留在调用线程**，方案 C1）
+// ==============================================================================
+
+mylib::result<InferenceResult> ParallelInferenceEngine::predict(const Tensor& input) {
+    auto t0 = std::chrono::high_resolution_clock::now();
+    InferenceResult result;
+
+    if (dag_ && dag_->dag) {
+        std::vector<Tensor> input_vec = {input};
+        auto fwd = run_frame_(input_vec);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        result.elapsed_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+
+        if (!fwd.ok()) {
+            result.ok = false;
+            result.error = fwd.message();
+            return mylib::result<InferenceResult>::failure(fwd.error(), result.error);
+        }
+        result.outputs = std::move(fwd.value());
+    } else {
+        auto fwd = forward(input);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        result.elapsed_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+
+        if (!fwd.ok()) {
+            result.ok = false;
+            result.error = fwd.message();
+            return mylib::result<InferenceResult>::failure(fwd.error(), result.error);
+        }
+        result.outputs.push_back(std::move(fwd.value()));
+    }
+    result.ok = true;
+
+    // 查找并调用解码器（与 V1 同源；解码在调用线程）
+    const auto& cfg = post_config_;
+    if (cfg.decoder != "none") {
+        auto decoder_result = PostProcessorRegistry::instance().create(cfg.decoder, cfg);
+        if (decoder_result.ok()) {
+            auto decode_result = decoder_result.value()->decode(result.outputs, cfg);
+            if (decode_result.ok()) {
+                result.detections = std::move(decode_result.value().detections);
+            }
+        }
+    }
+
+    return mylib::result<InferenceResult>::success(std::move(result));
+}
+
+mylib::result<InferenceResult> ParallelInferenceEngine::predict_batch(
+    const std::vector<Tensor>& inputs) {
+    return predict_batch_with_config_(inputs, post_config_);
+}
+
+mylib::result<InferenceResult> ParallelInferenceEngine::predict_batch_with_config_(
+    const std::vector<Tensor>& inputs, const PostProcessConfig& config) {
+    auto t0 = std::chrono::high_resolution_clock::now();
+    mylib::result<std::vector<Tensor>> fwd;
+    if (dag_ && dag_->dag) {
+        fwd = run_frame_(inputs);
+    } else {
+        fwd = forward_batch(inputs);
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+
+    InferenceResult result;
+    result.elapsed_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+
+    if (!fwd.ok()) {
+        result.ok = false;
+        result.error = fwd.message();
+        return mylib::result<InferenceResult>::failure(fwd.error(), result.error);
+    }
+
+    result.outputs = std::move(fwd.value());
+    result.ok = true;
+
+    if (config.decoder != "none") {
+        auto decoder_result = PostProcessorRegistry::instance().create(
+            config.decoder, config);
+        if (decoder_result.ok()) {
+            auto decode_result = decoder_result.value()->decode(result.outputs, config);
+            if (decode_result.ok()) {
+                result.detections = std::move(decode_result.value().detections);
+            }
+        }
+    }
+
+    return mylib::result<InferenceResult>::success(std::move(result));
+}
+
+// ==============================================================================
+// 检测后处理（DFL decode + NMS）
+//
+// 与 V1 detect() 的差别（如实登记）：V1 在**前向之前**用共享 router 里上一次前向的
+// 残留张量填 feat_h/w；V2 的 router 是每帧独立且帧结束即回收 ⇒ 改为用**本帧实际产出**
+// 的 detect_head 输入尺寸填元数据（更准，且首次调用即有值）。解码口径不变。
+// ==============================================================================
+
+mylib::result<std::vector<Detection>> ParallelInferenceEngine::detect(
+    const std::vector<Tensor>& inputs, const NMSConfig& nms_cfg) {
+    PostProcessConfig detect_cfg;
+    detect_cfg.decoder = "yolov8_decode";
+    detect_cfg.conf_threshold = nms_cfg.conf_threshold;
+    detect_cfg.iou_threshold = nms_cfg.iou_threshold;
+    detect_cfg.max_detections = nms_cfg.max_detections;
+
+    if (!dag_ || !dag_->dag) {
+        return mylib::result<std::vector<Detection>>::failure(
+            mylib::error_code::not_initialized,
+            "ParallelInferenceEngine::detect: DAG 未构建（请先调用 build_dag）");
+    }
+
+    // 先跑一帧，同时收集本帧 detect_head 的各尺度输入（只此一次前向）
+    std::vector<Tensor> detect_deps;
+    auto fwd = run_frame_(inputs, &detect_deps);
+    if (!fwd.ok()) {
+        return mylib::result<std::vector<Detection>>::failure(fwd.error(), fwd.message());
+    }
+
+    // 用配置 + 算子 + 本帧尺度特征填检测元数据
+    auto get_tensor = [](const std::string&, Tensor&) { return false; };
+    fill_detect_config(detect_cfg, dag_->config, dag_->dag->operators,
+                       dag_->dag->operator_names, get_tensor, inputs);
+    if (!detect_deps.empty()) {
+        detect_cfg.feat_h_list.clear();
+        detect_cfg.feat_w_list.clear();
+        for (const auto& t : detect_deps) {
+            if (t.ndim() == 4) {
+                detect_cfg.feat_h_list.push_back(t.dim(2));
+                detect_cfg.feat_w_list.push_back(t.dim(3));
+            }
+        }
+    }
+
+    InferenceResult result;
+    result.outputs = std::move(fwd.value());
+    result.ok = true;
+
+    if (detect_cfg.decoder != "none") {
+        auto decoder_result = PostProcessorRegistry::instance().create(
+            detect_cfg.decoder, detect_cfg);
+        if (decoder_result.ok()) {
+            auto decode_result = decoder_result.value()->decode(result.outputs, detect_cfg);
+            if (decode_result.ok()) {
+                result.detections = std::move(decode_result.value().detections);
+            }
+        }
+    }
+
+    std::vector<Detection> flat;
+    for (const auto& sample : result.detections) {
+        flat.insert(flat.end(), sample.begin(), sample.end());
+    }
+    return mylib::result<std::vector<Detection>>::success(std::move(flat));
+}
+
+// ==============================================================================
+// 统计快照
+// ==============================================================================
+
+ParallelInferenceEngine::Stats ParallelInferenceEngine::stats() const {
+    Stats s;
+    s.frames = stat_frames_.load(std::memory_order_relaxed);
+    s.frames_failed = stat_frames_failed_.load(std::memory_order_relaxed);
+    s.peak_concurrent_frames = stat_peak_frames_.load(std::memory_order_relaxed);
+    s.max_concurrent_frames = opts_.max_concurrent_frames;
+    s.node_executions = stat_node_executions_.load(std::memory_order_relaxed);
+    s.interop_node_tasks = stat_interop_tasks_.load(std::memory_order_relaxed);
+    s.inline_node_executions = stat_inline_nodes_.load(std::memory_order_relaxed);
+    s.peak_nodes_in_flight = stat_peak_nodes_.load(std::memory_order_relaxed);
+    s.guard_contentions = stat_guard_contentions_.load(std::memory_order_relaxed);
+    s.gpu_handoffs = stat_gpu_handoffs_.load(std::memory_order_relaxed);
+    s.interop_degraded_frames = stat_interop_degraded_frames_.load(std::memory_order_relaxed);
+    s.intraop_degraded_nodes = stat_intraop_degraded_nodes_.load(std::memory_order_relaxed);
+    s.serial_frames = stat_serial_frames_.load(std::memory_order_relaxed);
+    s.intraop_subtasks = intraop_subtasks_;
+    s.max_inflight_hint = opts_.max_concurrent_frames;
+    return s;
+}
+
+} // namespace AI::neural_network::inference

@@ -8,6 +8,7 @@
 #include "runtime/thread_pool.hpp"
 
 #include <cstdlib>
+#include <atomic>
 #include <vector>
 
 namespace AI::neural_network::core {
@@ -147,6 +148,67 @@ gemm_result gemm_with_impl(
     }
 }
 
+namespace {
+
+// ==============================================================================
+// T4a：推理路径算子内并行提示（intra-op hint）——线程局部状态
+// ==============================================================================
+//
+// 只由 ParallelInferenceEngine 的帧执行器置位（包住一次算子 forward），
+// 缺省 0 = 关闭 ⇒ 训练链、V1 推理链、任何未接线的调用点与改前逐位一致（C1）。
+thread_local int t_intraop_subtasks = 0;
+
+// 观测计数（原子；测试/诊断读，进程级累加）
+std::atomic<uint64_t> g_intraop_parallel_calls{0};
+std::atomic<uint64_t> g_intraop_fallback_calls{0};
+std::atomic<uint64_t> g_intraop_peak_blocks{0};
+
+void note_intraop_blocks(int blocks) {
+    if (blocks > 1) {
+        g_intraop_parallel_calls.fetch_add(1, std::memory_order_relaxed);
+        uint64_t peak = g_intraop_peak_blocks.load(std::memory_order_relaxed);
+        const uint64_t want = static_cast<uint64_t>(blocks);
+        while (want > peak &&
+               !g_intraop_peak_blocks.compare_exchange_weak(
+                   peak, want, std::memory_order_relaxed)) {
+        }
+    } else {
+        g_intraop_fallback_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+} // anonymous namespace
+
+void set_intraop_subtasks(int n) {
+    t_intraop_subtasks = (n > 1) ? n : 0;
+}
+
+int intraop_subtasks() {
+    return t_intraop_subtasks;
+}
+
+intraop_subtask_scope::intraop_subtask_scope(int n) noexcept : prev_(t_intraop_subtasks) {
+    t_intraop_subtasks = (n > 1) ? n : 0;
+}
+
+intraop_subtask_scope::~intraop_subtask_scope() noexcept {
+    t_intraop_subtasks = prev_;
+}
+
+intraop_gemm_stats get_intraop_gemm_stats() {
+    intraop_gemm_stats s;
+    s.parallel_calls = g_intraop_parallel_calls.load(std::memory_order_relaxed);
+    s.fallback_calls = g_intraop_fallback_calls.load(std::memory_order_relaxed);
+    s.peak_blocks = g_intraop_peak_blocks.load(std::memory_order_relaxed);
+    return s;
+}
+
+void reset_intraop_gemm_stats() {
+    g_intraop_parallel_calls.store(0, std::memory_order_relaxed);
+    g_intraop_fallback_calls.store(0, std::memory_order_relaxed);
+    g_intraop_peak_blocks.store(0, std::memory_order_relaxed);
+}
+
 // ==============================================================================
 // 主入口：自动路由 GEMM
 // ==============================================================================
@@ -160,6 +222,16 @@ gemm_result gemm(
     const char* phase)
 {
     (void)phase;
+
+    // T4a：算子内并行提示（仅当前线程）生效时改走行块并行入口。
+    // 位级等价论证见 gemm.h「intra-op hint」段；三层回退（env / in_pool_task /
+    // 池未初始化 / 规模阈值）全部由 gemm_mt 自身判定，本处不复刻，避免两处判据漂移。
+    if (t_intraop_subtasks > 1) {
+        int blocks = 1;
+        gemm_result r = gemm_mt(M, N, K, A, lda, B, ldb, C, ldc, alpha, beta, &blocks);
+        note_intraop_blocks(blocks);
+        return r;
+    }
 
     // 获取 CPUDispatch 路由结果
     GemmImpl impl = GemmImpl::AUTO;
@@ -254,6 +326,13 @@ gemm_result gemm_mt(
     const int micro = gemm_micro_m(impl);
     size_t nt = pool.core_threads();
     if (nt == 0) nt = 1;
+    // T4a：intra-op 提示同时是**并行宽度上限**——多帧重叠推进时每帧只占
+    // 「声明子任务数」个块，避免 3 帧 × 全核把池/内存带宽占满（宽度由
+    // ParallelInferenceEngine::Options::intraop_subtasks 按 硬件并发/在途帧数 定）。
+    const int hint_subtasks = intraop_subtasks();
+    if (hint_subtasks > 1 && static_cast<size_t>(hint_subtasks) < nt) {
+        nt = static_cast<size_t>(hint_subtasks);
+    }
     int raw_rows = static_cast<int>((static_cast<size_t>(M) + nt - 1) / nt);
     if (raw_rows < 1) raw_rows = 1;
     int block_rows = ((raw_rows + micro - 1) / micro) * micro;

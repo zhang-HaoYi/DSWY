@@ -95,12 +95,19 @@ dag_builder.cpp
 ### 4.1 build
 
 ```cpp
-static mylib::result<std::unique_ptr<DAGBuildResult>> build(const NetworkConfig& config);
+struct BuildOptions {                          // T4a（2026-11-02）
+    bool declare_intraop_subtasks = false;      // 缺省 false = 历史行为逐位不变
+    size_t intraop_subtask_cap = 0;             // 0 = 池核心线程数（池未初始化取硬件并发）
+};
+
+static mylib::result<std::unique_ptr<DAGBuildResult>> build(
+    const NetworkConfig& config, BuildOptions opts = {});
 ```
 
 | 参数 | 说明 |
 |---|---|
 | config | 网络配置：算子列表 + 连接 + `operator_fusion` 开关 |
+| opts | 构建选项。**缺省 = 历史行为**：`declare_intraop_subtasks=false` ⇒ 各 `DAGNode::num_subtasks` 恒 0（V1 与训练链零变化，方案 C1）。V2 `ParallelInferenceEngine` 传 `true`：含 GEMM 的算子（conv2d / conv_bn_silu / c2f / sppf / detect_head / dense）声明 `num_subtasks = intraop_subtask_cap`，其余声明 0；声明值由 V2 帧执行器作为线程局部 intra-op 提示传给算子内 GEMM（见 [gemm.md](../core/gemm.md) §4.6.1 与 [parallel_inference_engine.md](../inference/parallel_inference_engine.md) §4） |
 
 成功值：`DAGBuildResult` 的 unique_ptr。
 

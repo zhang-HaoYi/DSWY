@@ -2,7 +2,7 @@
 
 > **模块文件**：`include/AI/neural_network/inference/async_inference_engine.h` + `src/AI/neural_network/inference/async_inference_engine.cpp`
 > **职责**：异步推理引擎——单工作线程串行消费 `InferenceEngine::predict`，输入有界队列 + 结果单槽最新覆盖，使采集/绘制与推理重叠；裸帧提交（worker 内 letterbox）与取结果侧运动补偿（框速度×延迟外推）。
-> **相关手册**：[inference_engine.md](./inference_engine.md)、[post_processor.md](./post_processor.md)
+> **相关手册**：[inference_engine.md](./inference_engine.md)、[post_processor.md](./post_processor.md)、[async_parallel_engine.md](./async_parallel_engine.md)（多帧在途 + 保序交付的另一种异步外壳，2026-11-02）
 > **日期**：2026-10-20（未提交；2026-10-18 首版 + 2026-10-20 R3/R4 延迟优化）
 
 ## 目录

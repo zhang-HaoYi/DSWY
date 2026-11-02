@@ -111,6 +111,11 @@ void set_num_subtasks(int num);
 
 直接赋值，负数与 0 都照单全收，不做校验。
 
+> **T4a（2026-11-02）起 `num_subtasks` 的消费方（重要）**：
+> - **V1 / 训练链**（`RuntimeScheduler`）：仍按「子任务 → 池任务」解释（`submit_node` 按 `num_subtasks` 分发 intra-op 子任务）；`DAGBuilder` 缺省**不声明**（恒 0），行为不变。
+> - **V2 推理**（`ParallelInferenceEngine`）：`DAGBuilder::BuildOptions::declare_intraop_subtasks=true` 时由 builder 声明（含 GEMM 的算子 = 并行宽度上限，其余 0），V2 帧执行器把它作为**线程局部 intra-op 提示**包住该节点 `forward`，由 `core::gemm()` → `gemm_mt` 按 **M 行块**消费（位级等价单线程）。语义与「子任务函数」不同：V2 不按 `subtask_fn` 切分，而是让算子内部的 GEMM 自己切块。
+> 详见 [gemm.md](../core/gemm.md) §4.6.1、[parallel_inference_engine.md](../inference/parallel_inference_engine.md) §4、[dag_builder.md](./dag_builder.md) §4.1。
+
 ### 4.5 set_subtasks_by_bitmap
 
 ```cpp

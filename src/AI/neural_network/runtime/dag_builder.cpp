@@ -27,8 +27,11 @@
 
 #include "message/print.hpp"  // LOG_WARN
 
+#include "runtime/thread_pool.hpp"  // T4a：intra-op 声明上限取池核心线程数（只读，不 init）
+
 #include <queue>
 #include <set>
+#include <thread>
 #include <algorithm>
 #include <optional>
 
@@ -77,6 +80,39 @@ mylib::result<void> try_setup_operator(
     }
     // Silu, Concat, Upsample, Pooling 等无需 setup
     return mylib::result<void>::success();
+}
+
+/**
+ * @brief 声明某节点的算子内并行子任务数（T4a）
+ *
+ * 语义：**声明上限**，不是「一定会并行」。V2 的帧执行器把声明值作为线程局部
+ * intra-op 提示传给算子内 GEMM（core::intraop_subtask_scope → gemm() → gemm_mt）；
+ * 是否真的切块、切几块由 gemm_mt 自身的规模阈值（M*N*K ≥ 64³）、池上下文
+ * （in_pool_task 嵌套防过载）与池是否就绪共同决定。
+ *
+ * 覆盖范围（本轮 = 算子内并行第一步，只接 GEMM 热路径）：
+ * - 含 GEMM 的算子（conv2d / conv_bn_silu / c2f / sppf / detect_head / dense）：
+ *   声明 cap ⇒ 其 forward 内的 core::gemm 调用按行块并行；
+ * - 其余算子（silu / concat / upsample / pooling / activation 等）：声明 0
+ *   （无 GEMM 或本轮尚未写算子内多线程内核，见 T4b）。
+ *
+ * 为什么不按实际张量形状精确算块数：构建期没有 H/W（输入尺寸运行期才知），
+ * 精确块数会漂移；这里只声明「本节点允许并行的上限」，实际块数留运行期由
+ * GEMM 按真实 M/N/K 与线程数决定，并被 out_blocks 观测（不静默）。
+ */
+int intraop_subtasks_for_operator(const std::shared_ptr<OperatorBase>& op, size_t cap) {
+    if (!op || cap <= 1) return 0;
+    // 含 GEMM 的算子：允许算子内并行（实际块数运行期决定）
+    if (dynamic_cast<operators::Conv2dOperator*>(op.get()) ||
+        dynamic_cast<operators::ConvBnSiLUOperator*>(op.get()) ||
+        dynamic_cast<operators::C2fOperator*>(op.get()) ||
+        dynamic_cast<operators::SPPFOperator*>(op.get()) ||
+        dynamic_cast<operators::DetectHeadOperator*>(op.get()) ||
+        dynamic_cast<operators::DenseOperator*>(op.get())) {
+        return static_cast<int>(cap);
+    }
+    // 无 GEMM / 本轮未写算子内多线程内核：声明 0（保持单线程）
+    return 0;
 }
 
 /**
@@ -399,7 +435,7 @@ mylib::result<std::vector<std::string>> DAGBuilder::topological_sort(
 // ==============================================================================
 
 mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
-    const NetworkConfig& config)
+    const NetworkConfig& config, BuildOptions opts)
 {
     // ── Step 0: 算子自动融合 pass（conv2d→bn→silu 三连 → conv_bn_silu）──
     // 由 config.operator_fusion 控制：开启则自动折叠（推理态 CBS 快路径）；
@@ -549,10 +585,27 @@ mylib::result<std::unique_ptr<DAGBuildResult>> DAGBuilder::build(
     // router 指针在 lambda 中使用，生命周期由 DAGBuildResult 保证（同构）
     TensorRouter* router_ptr = &result->router;
 
+    // T4a：intra-op 声明上限（仅在显式要求时计算；缺省路径零额外开销）
+    size_t intraop_cap = 0;
+    if (opts.declare_intraop_subtasks) {
+        intraop_cap = opts.intraop_subtask_cap;
+        if (intraop_cap == 0) {
+            auto& pool = ::runtime::get_pool();
+            intraop_cap = pool.is_initialized() ? pool.core_threads()
+                                                : std::thread::hardware_concurrency();
+        }
+        if (intraop_cap < 1) intraop_cap = 1;
+    }
+
     for (int i = 0; i < static_cast<int>(sorted_names.size()); ++i) {
         const std::string node_name = sorted_names[i];
         auto node = std::make_shared<DAGNode>();
         auto op = result->operators[i];
+
+        // T4a：为本节点声明 num_subtasks（缺省路径不写 ⇒ 保持历史恒 0）
+        if (opts.declare_intraop_subtasks) {
+            node->set_num_subtasks(intraop_subtasks_for_operator(op, intraop_cap));
+        }
 
         // 获取该算子的所有输入依赖名称
         auto deps = get_dependencies(node_name, cfg.connections);

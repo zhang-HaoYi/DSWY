@@ -52,11 +52,31 @@ struct DAGBuildResult {
 class DAGBuilder {
 public:
     /**
+     * @brief 构建选项（T4a）
+     *
+     * 缺省值 = 历史行为**逐位不变**（V1 定锚 / 训练链零影响）：
+     * - declare_intraop_subtasks=false ⇒ 各 DAGNode 的 num_subtasks 恒 0（历史语义）
+     * - intraop_subtask_cap=0        ⇒ 上限由线程池核心线程数推导（实际是否并行仍由
+     *                                    gemm_mt 的规模阈值/池上下文判定）
+     */
+    struct BuildOptions {
+        // 是否为本 DAG 的各节点声明 num_subtasks（算子内并行子任务数上限）。
+        // 只有 V2 ParallelInferenceEngine 传 true：节点声明值由 V2 帧执行器作为
+        // 线程局部 intra-op 提示传给算子内 GEMM（core::intraop_subtask_scope）。
+        // V1 InferenceEngine 走缺省 false ⇒ num_subtasks 保持 0，行为零变化（方案 C1）。
+        bool declare_intraop_subtasks = false;
+        // 声明上限（0 = 自动：优先取线程池核心线程数，池未初始化取硬件并发数）
+        size_t intraop_subtask_cap = 0;
+    };
+
+    /**
      * @brief 从 NetworkConfig 构建 DAG
      * @param config 网络配置（含算子列表和连接关系）
+     * @param opts 构建选项（缺省 = 历史行为）
      * @return 构建结果（调度器 + 路由表 + 算子列表）
      */
-    static mylib::result<std::unique_ptr<DAGBuildResult>> build(const NetworkConfig& config);
+    static mylib::result<std::unique_ptr<DAGBuildResult>> build(
+        const NetworkConfig& config, BuildOptions opts = {});
 
     /**
      * @brief 从 connections 构建邻接表

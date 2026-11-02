@@ -68,6 +68,12 @@ set(AI_NEURAL_NETWORK_SOURCES
     inference/inference_engine.cpp
     inference/async_inference_engine.cpp
     inference/post_processor.cpp
+    # T4a：推理引擎抽象接口的工厂（缺省 V1 / V2 = ParallelInferenceEngine）+ 多帧在途异步封装
+    inference/inference_factory.cpp
+    inference/async_parallel_engine.cpp
+    # T4a 第 2 子轮：V2 并行推理引擎本体（单引擎单套算子单权重 + 每帧独立路由/执行状态
+    # + 每算子守卫 + 帧内 inter-op + 算子内 GEMM 并行接线）
+    inference/parallel_inference_engine.cpp
     data/dataset.cpp
     data/ndjson_dataset.cpp
     data/ndjson_converter.cpp

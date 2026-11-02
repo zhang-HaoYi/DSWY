@@ -193,9 +193,35 @@ gemm_result gemm_mt(int M, int N, int K,
 - `Conv2dOperator::backward` 的 dW/dX 两个 GEMM 走 `gemm_mt`（CPU 反向热路径）；
 - detect_head 6 链并行任务体内的 conv 反向经 `in_pool_task` 守卫自动回退单线程
   （粗粒度算子并行 + 细粒度 GEMM 串行，方案 §5.1 R2 裁定）；
+- **T4a（2026-11-02）：推理 V2 路径经 intra-op 提示让 `gemm()` 前向也走 `gemm_mt`**（见 §4.6.1）；
 - 其余调用方（前向、attention 等）仍走 `gemm()` 单线程缺省。
 
 不新增 `TrainConfig` 字段（C1b 同口径：并行启发式用内部阈值 + env 故障回退）。
+
+### 4.6.1 intra-op 提示（T4a：推理路径算子内并行接线）
+
+```cpp
+void set_intraop_subtasks(int n);        // n<=1 关闭；仅当前线程生效（缺省 0）
+int  intraop_subtasks();                 // 当前线程提示值
+class intraop_subtask_scope { ... };     // RAII：保存/恢复上一值（支持嵌套）
+struct intraop_gemm_stats { uint64_t parallel_calls, fallback_calls, peak_blocks; };
+intraop_gemm_stats get_intraop_gemm_stats();
+void reset_intraop_gemm_stats();
+```
+
+- **语义**：把「本线程接下来执行的算子内 GEMM 最多并行到多少个子任务」做成**线程局部**提示。
+  `gemm()` 在提示 > 1 时改走 `gemm_mt`（`src/AI/neural_network/core/gemm.cpp:229-233`）；
+  `gemm_mt` 同时把提示作为**并行宽度上限**（`nt = min(pool.core_threads(), hint)`，`:332-335`），
+  避免多帧重叠时每帧各占满全核而互相拖慢。
+- **谁置位**：只有 `ParallelInferenceEngine` 的帧执行器（`parallel_inference_engine.cpp:290`），
+  包住一次算子的整个 `forward`；作用域由 `DAGNode::num_subtasks` 的声明值决定。
+  训练链 / V1 推理链 / 任何未接线的调用点提示恒 0 ⇒ 与改前逐位一致（C1）。
+- **算术一致性**：mt 与 st **逐位一致**（§5.5 的论证），因此 intra-op 开启前后结果位级相同，
+  不是「误差在容差内」。`test_parallel_inference.t5_gemm_intraop_hint_bit_exact` 直接断言这一点。
+- **回退不变**：三层回退（env / `in_pool_task` / 池未初始化 / 64³ 阈值）仍由 `gemm_mt` 自身判定；
+  池任务上下文内本提示不生效，`ParallelInferenceEngine` 计入 `intraop_degraded_nodes` 如实上报。
+- **观测**：`parallel_calls` = 提示生效且实际并行块数 >1 的次数；`fallback_calls` = 提示生效但被
+  回退的次数；`peak_blocks` = 观测到的并行块数峰值（1 表示从未真正并行）。
 
 ### 4.7 `gemm_f16` / `gemm_mt_f16`（half 操作数入口，Phase 2-P2-E）
 

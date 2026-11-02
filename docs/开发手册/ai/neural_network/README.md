@@ -44,7 +44,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | core | 11 | 3 | 11 |
 | data | 6 | 6 | 6 |
 | gpu（含 shaders） | 19 | 0 | 18 |
-| inference | 3 | 3 | 3 |
+| inference | 7 | 6 | 6 |
 | loss | 1 | 1 | 1 |
 | models | 1 | 0 | 1 |
 | operators | 17 | 17 | 17 |
@@ -52,7 +52,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | runtime | 4 | 4 | 4 |
 | training | 12 | 8 | 12 |
 | versioning | 10 | 9 | 9 |
-| 合计 | 100 | 63 | 98 |
+| 合计 | 104 | 66 | 101 |
 
 ### 表 2：模块与手册对照（手册即导航）
 
@@ -103,7 +103,11 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | gpu/shaders | pooling_shader | pooling_shader.h | [pooling_shader.md](./gpu/shaders/pooling_shader.md) |
 | gpu/shaders | upsample_shader | upsample_shader.h | [upsample_shader.md](./gpu/shaders/upsample_shader.md) |
 | inference | async_inference_engine | async_inference_engine.h + .cpp | [async_inference_engine.md](./inference/async_inference_engine.md) |
+| inference | async_parallel_engine | async_parallel_engine.h + .cpp | [async_parallel_engine.md](./inference/async_parallel_engine.md) |
+| inference | i_inference_engine | i_inference_engine.h（契约 + 共享值类型） | [inference_engine.md](./inference/inference_engine.md) §5.0 |
+| inference | infer_rev | infer_rev.h（+ 工厂 inference_factory.cpp） | [infer_rev.md](./inference/infer_rev.md) |
 | inference | inference_engine | inference_engine.h + .cpp | [inference_engine.md](./inference/inference_engine.md) |
+| inference | parallel_inference_engine | parallel_inference_engine.h + .cpp | [parallel_inference_engine.md](./inference/parallel_inference_engine.md) |
 | inference | post_processor | post_processor.h + .cpp | [post_processor.md](./inference/post_processor.md) |
 | loss | yolov8_loss | yolov8_loss.h + .cpp | [yolov8_loss.md](./loss/yolov8_loss.md) |
 | models | model_manager | model_manager.h | [model_manager.md](./models/model_manager.md) |
@@ -191,6 +195,7 @@ AI/neural_network/
 │                 layout_adaptor_shader.h  pooling_shader.h  upsample_shader.h
 │                 attention_shader.h
 ├── inference/    inference_engine.h  async_inference_engine.h  post_processor.h
+│                 i_inference_engine.h（V1/V2 共同契约）  infer_rev.h  async_parallel_engine.h  parallel_inference_engine.h
 ├── loss/         yolov8_loss.h
 ├── models/       model_manager.h
 ├── operators/    activation_operator.h  attention_operator.h  batch_norm_operator.h
@@ -280,7 +285,9 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 | 标准算子图反向识别（ultralytics 检测图 → 融合 DAG，库内直读） | [versioning/onnx/onnx_recognizer.md](./versioning/onnx/onnx_recognizer.md)；手工对照见 [ultralytics_model_loading.md §10](./ultralytics_model_loading.md) |
 | 模型文件管理 | [models/model_manager.md](./models/model_manager.md) |
 | Ultralytics ONNX 转载 | [ultralytics_model_loading.md](./ultralytics_model_loading.md)（官方权重映射进本库：目录约定、权重重排、BN 恒等、连接序） |
-| 推理与解码 | [inference/inference_engine.md](./inference/inference_engine.md)、[inference/async_inference_engine.md](./inference/async_inference_engine.md)、[inference/post_processor.md](./inference/post_processor.md) |
+| 推理与解码 | [inference/inference_engine.md](./inference/inference_engine.md)（含 §5.0 **V1 定锚语义：三处强制同步**）、[inference/async_inference_engine.md](./inference/async_inference_engine.md)、[inference/post_processor.md](./inference/post_processor.md) |
+| 推理版本选型与在途语义 | [inference/infer_rev.md](./inference/infer_rev.md)（rev 只经初始化参数、缺省 V1）、[inference/async_parallel_engine.md](./inference/async_parallel_engine.md)（max_inflight / 保序交付 / 丢最旧 / dropped） |
+| V2 并行推理 | [inference/parallel_inference_engine.md](./inference/parallel_inference_engine.md)（单引擎单套算子单权重 / 每帧独立路由 / 每算子守卫 / 帧内 inter-op / num_subtasks+gemm_mt / V1-V2 对拍 / 基准两档节奏） |
 | GPU 加速 | [gpu/gpu_operator.md](./gpu/gpu_operator.md)、[gpu/shaders/](./gpu/shaders/conv2d_shader.md)；常驻反向两接口：单输入 `backward_gpu_tensor` / 多输入 `backward_gpu_multi_tensor`（R1–R8 全算子已覆写，trainer `bwd_gpu_multi` 接线见 [training/dag_trainer.md](./training/dag_trainer.md)） |
 
 ## 7. 依赖与平台

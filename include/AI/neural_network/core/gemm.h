@@ -1010,6 +1010,54 @@ gemm_result gemm_mt(
     int* out_blocks = nullptr);
 
 // ==============================================================================
+// T4a：推理路径算子内并行接线（intra-op hint）
+// ==============================================================================
+//
+// 语义：把「本线程接下来执行的算子内 GEMM 最多并行到多少个子任务」做成**线程局部**
+// 提示；`gemm()` 在提示 > 1 时改走 `gemm_mt`（按 M 行块切分到全局线程池）。
+//
+// 为什么算术结果不变（C3 ≤1e-5 的落地依据）：
+//   gemm_mt 的块体调用与单线程入口**同一份** gemm_with_impl 代码体，块边界取微核
+//   M 的整数倍 ⇒ 每行点积的 K 循环顺序、N 余数标量序、alpha/beta 行局部后处理、
+//   微核对齐判定全部逐位不变，只有「何时算」变了。故 intra-op 开启前后**逐位一致**，
+//   不是「误差在容差内」，而是位级相同（论证同 gemm_mt 声明处，交 test_parallel_inference
+//   的 V1/V2 对拍与 test_gemm_mt 的 mt-vs-st 对拍双钉）。
+//
+// 三层回退仍由 gemm_mt 自身负责（env MYLIB_GEMM_MT=0 / in_pool_task 嵌套防过载 /
+// 池未初始化 / M*N*K < 64³）：本提示只表达「允许并行的子任务数上限」，不改变任何回退判据。
+// 嵌套防过载是硬约束——池任务上下文内本提示**不生效**（gemm_mt 会落单线程），
+// 该退化由 ParallelInferenceEngine 统计（intraop_degraded_nodes）如实上报。
+//
+// 作用域必须包住整个算子 forward：提示按线程生效，同一个 forward 内的多段 GEMM 共享它。
+void set_intraop_subtasks(int n);   // n<=1 关闭；仅对当前线程生效
+int  intraop_subtasks();            // 当前线程的提示值（缺省 0）
+
+// RAII 作用域（保存/恢复上一值，支持嵌套；析构后线程回到进入前的提示）
+class intraop_subtask_scope {
+public:
+    explicit intraop_subtask_scope(int n) noexcept;
+    ~intraop_subtask_scope() noexcept;
+    intraop_subtask_scope(const intraop_subtask_scope&) = delete;
+    intraop_subtask_scope& operator=(const intraop_subtask_scope&) = delete;
+    intraop_subtask_scope(intraop_subtask_scope&&) = delete;
+    intraop_subtask_scope& operator=(intraop_subtask_scope&&) = delete;
+private:
+    int prev_;
+};
+
+// 观测面（测试/诊断）：提示生效的累计次数与并行块数峰值。
+// parallel_calls：因提示 >1 且实际并行块数 >1 的次数（= 真的用了算子内多线程）；
+// fallback_calls：因提示 >1 但被回退（池上下文/池未初始化/规模不足）的次数；
+// peak_blocks：观测到的并行块数峰值（1 表示从未真正并行）。
+struct intraop_gemm_stats {
+    uint64_t parallel_calls = 0;
+    uint64_t fallback_calls = 0;
+    uint64_t peak_blocks = 0;
+};
+intraop_gemm_stats get_intraop_gemm_stats();
+void reset_intraop_gemm_stats();
+
+// ==============================================================================
 // P2-E（2026-10-21）：half 操作数 GEMM 入口（B 为 IEEE binary16，A/C 恒 fp32）
 // ==============================================================================
 //

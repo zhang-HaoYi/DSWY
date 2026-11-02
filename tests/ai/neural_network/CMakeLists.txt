@@ -487,6 +487,100 @@ endif()
 add_test(NAME test_async_inference COMMAND test_async_inference)
 
 # ------------------------------------------------------------------------------
+# 多帧在途异步推理引擎测试（T4a）：假引擎验证 max_inflight 上限 / 保序交付 /
+# 满队列丢最旧 + dropped 计数 / 缺省上限 3 且可配 / 单帧失败不破序不死锁 /
+# 线程池复用（绝不二次 init）/ InferRev 工厂：缺省 V1、V2 已转正（ParallelInferenceEngine）、
+# 未知 rev 返回 nullptr（不静默退化）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_async_parallel
+    SOURCES test_async_parallel.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_async_inference）：AsyncParallelEngine 经 IInferenceEngine 触达
+# compute_context 符号面（GLEW + 全局存在性宏下 opengl/dx12 双补链）
+target_link_libraries(test_async_parallel PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_async_parallel PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+# 引擎工厂头按方案落在 src/AI/neural_network/inference/（内部头），测试需 src 根
+target_include_directories(test_async_parallel PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_async_parallel COMMAND test_async_parallel)
+
+# ------------------------------------------------------------------------------
+# V2 并行推理引擎测试（T4a 第 2 子轮）：V1/V2 同输入 ≤1e-5 + 检测框集合一致（C3）、
+# 单引擎单套算子单权重（C5 结构断言）、帧内 inter-op 与显式退化、帧隔离、
+# AsyncParallelEngine 不把 V2 压成串行、intra-op 行块并行与单线程逐位一致
+# （合成确定性小图，无外部模型资产 ⇒ 不需要 SKIP_RETURN_CODE）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_parallel_inference
+    SOURCES test_parallel_inference.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_inference）：V2 引擎经算子触达 compute_context 符号面
+target_link_libraries(test_parallel_inference PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_parallel_inference PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_include_directories(test_parallel_inference PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_parallel_inference COMMAND test_parallel_inference)
+
+# ------------------------------------------------------------------------------
+# V1/V2 两臂基准（T4a）：3 帧在途吞吐 / 单帧延迟（在途 1，单独成档）/ dropped，
+# 两档到达节奏（真实相机周期 vs 零间隔），必须打印实际后端与并行度 / 适配器与驱动版本。
+#
+# 图档（`--graphs`）：
+#   office    真实 yolov8n 配对产物（onnx + _config.json，**结论以本档为准**）
+#   official  真实官方直出 yolov8n.onnx（T3 识别 → 临时融合图 → load）
+#   synthetic 合成小图（对照档，无外部资产）
+# 真实档需要 `res/` 下的外部资产（`.gitignore` 忽略、不入库）⇒ 缺失时基准返回 77，
+# CTest 记 Skipped（`MYLIB_REQUIRE_ASSETS` 置位时返回 1 ⇒ Failed），语义同 asset_skip.h。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME bench_inference_v1v2
+    SOURCES bench_inference_v1v2.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+target_link_libraries(bench_inference_v1v2 PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(bench_inference_v1v2 PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+        dxgi   # 打印适配器驱动版本（DXGI CheckInterfaceSupport）
+    )
+endif()
+target_include_directories(bench_inference_v1v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+# 仓内真实模型路径定位（office 配对产物 / 官方直出 yolov8n.onnx，只读）
+target_compile_definitions(bench_inference_v1v2 PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# 短跑自检（合成档）：只验证「框架两臂两档跑通」，不做性能断言（frames<20 ⇒ SHORT 出口）
+add_test(NAME bench_inference_v1v2_smoke
+         COMMAND bench_inference_v1v2 --graphs synthetic --tiers real,zero,latency
+                 --frames 4 --latency-frames 2 --interval-us 2000)
+set_tests_properties(bench_inference_v1v2_smoke PROPERTIES
+    TIMEOUT 300
+    SKIP_RETURN_CODE 77)
+# 短跑自检（真实模型档）：确认真实 yolov8n 的载入/建图/两臂两档链路能跑通；
+# 资产缺失返回 77 ⇒ Skipped（不把基准当性能门禁，性能断言只在手工 --assert 长跑里做）。
+# 输入边长压到 160、轮内预热 2 帧：只为链路自检，跑得快（640 原生在 CPU 上 ≈2637ms/帧）。
+add_test(NAME bench_inference_v1v2_real_smoke
+         COMMAND bench_inference_v1v2 --graphs office --tiers real,latency
+                 --frames 3 --latency-frames 2 --rounds 1 --warmup 10 --round-warmup 2
+                 --input-hw 160 --interval-us 3000)
+set_tests_properties(bench_inference_v1v2_real_smoke PROPERTIES
+    TIMEOUT 600
+    SKIP_RETURN_CODE 77)
+
+# ------------------------------------------------------------------------------
 # DetectHeadOperator 检测头复合算子测试
 # 验证 forward_multi、dfl_decode、nms、setup 等功能
 # ------------------------------------------------------------------------------
