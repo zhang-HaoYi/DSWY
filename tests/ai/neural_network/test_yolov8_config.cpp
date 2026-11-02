@@ -8,6 +8,7 @@
 // - 从配置构建算子链，用小尺寸输入验证前向传播不崩溃
 
 #include "debug/test.hpp"
+#include "asset_skip.h"
 #include "AI/neural_network/config/config_parser.h"
 #include "AI/neural_network/config/yolov8_presets.h"
 #include "AI/neural_network/builder/network_builder.h"
@@ -36,6 +37,7 @@
 #include <random>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <any>
 
@@ -427,9 +429,26 @@ void expect_cqglw_assigner_is_v1_defaults(CqglwTaaAssigner& a) {
 //    是空的（assigner_type 与 25 键一个都没写）⇒ 一切落默认 = behavior_rev V1。
 //    断言：setup 后分配器参数面 ≡ V1 缺省臂 + 一轮 assign 结果与 V1 臂逐位一致。
 //    （这正是 rev 要保护的对象：稀疏 config + 变化默认 = 静默漂移，见 §5.9）
-DEBUG_TEST_F(yolov8_config_fixture, loss_office_config_defaults_to_v1) {
-    const std::string office = std::string(SOURCE_DIR) +
+//
+//    资产语义（与 test_onnx_standard_export / test_ultralytics_recognizer 同一口径）：
+//    该 config 位于 `.gitignore` 的 `res/` 规则下、不入库（clean clone 必然缺失）。
+//    缺失时本用例打印 [SKIP] 后 return（不执行断言），main 统一返回资产缺失跳过码 77；
+//    MYLIB_REQUIRE_ASSETS 置位时改为失败码 1。资产就位时照旧跑完全部断言。
+namespace {
+const std::string& office_config_path_ref() {
+    static const std::string p = std::string(SOURCE_DIR) +
         "/examples/yolov8_demo/res/models/yolov8n-office-old/yolov8n-office-old_config.json";
+    return p;
+}
+} // namespace
+
+DEBUG_TEST_F(yolov8_config_fixture, loss_office_config_defaults_to_v1) {
+    const std::string& office = office_config_path_ref();
+    if (!test_assets::exists(office)) {
+        std::cout << "[SKIP] 真实模型配置不存在：" << office
+                  << "（该文件未入库，需要时从备份/训练产物放入）" << std::endl;
+        return;
+    }
     auto parsed = ConfigParser::parse_network(office);
     DEBUG_EXPECT_TRUE(parsed.ok());
     if (!parsed.ok()) return;
@@ -566,5 +585,12 @@ int main(int argc, char** argv) {
     print(MES::_inf, "  YOLOv8n 配置驱动端到端测试");
     print(MES::_inf, "============================================");
 
-    return debug::test::run_all_tests();
+    const int rc = debug::test::run_all_tests();
+    if (rc != 0) return rc;   // 真实断言失败优先，绝不被资产跳过码掩盖
+
+    // 资产缺失：默认 → 77（CTest 依据 SKIP_RETURN_CODE 记 Skipped）；
+    // MYLIB_REQUIRE_ASSETS 置位 → 1（记 Failed，并打印 [REQUIRE-ASSETS] 原因）
+    const std::vector<std::string> needed{office_config_path_ref()};
+    return test_assets::missing_assets_exit_code(
+        test_assets::missing_assets(needed, /*verbose=*/false));
 }

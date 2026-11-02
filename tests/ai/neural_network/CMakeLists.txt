@@ -574,6 +574,10 @@ endif()
 # 仓内样板路径定位（examples/…/yolov8n-office-old 配对产物与 tests/ai/demo/…/yolov8n.onnx 只读）
 target_compile_definitions(test_onnx_standard_export PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_onnx_standard_export COMMAND test_onnx_standard_export)
+# 资产缺失统一跳过语义（T0b，见 asset_skip.h）：真实模型不在库（`res/` 被 .gitignore 忽略）
+# 时该测试 main 返回 77 ⇒ CTest 记 Skipped（而不是"0 断言却 Passed"）。
+# 置位 MYLIB_REQUIRE_ASSETS 时同一情形返回 1 ⇒ Failed。
+set_tests_properties(test_onnx_standard_export PROPERTIES SKIP_RETURN_CODE 77)
 
 # ------------------------------------------------------------------------------
 # ONNX 标准图反向识别测试（T3）：仓内真实 yolov8n.onnx 直读建网 → 前向出框，
@@ -599,6 +603,8 @@ endif()
 # 仓内样板路径定位（tests/ai/demo/…/yolov8n.onnx 与 examples/…/yolov8n-office-old 配对产物只读）
 target_compile_definitions(test_ultralytics_recognizer PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_ultralytics_recognizer COMMAND test_ultralytics_recognizer)
+# 资产缺失统一跳过语义（T0b，见 asset_skip.h）：main 返回 77 ⇒ CTest 记 Skipped
+set_tests_properties(test_ultralytics_recognizer PROPERTIES SKIP_RETURN_CODE 77)
 
 # ------------------------------------------------------------------------------
 # YOLOv8 新模块测试（使用新的 neural_network 模块）
@@ -663,6 +669,9 @@ endif()
     target_include_directories(test_yolov8_config PRIVATE ${CMAKE_SOURCE_DIR}/include)
     target_compile_definitions(test_yolov8_config PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     add_test(NAME test_yolov8_config COMMAND test_yolov8_config)
+    # 资产缺失统一跳过语义（T0b，见 asset_skip.h）：office 外部模型 config 缺失时
+    # main 返回 77 ⇒ CTest 记 Skipped（此前同类情形是 FAILED，口径已统一）。
+    set_tests_properties(test_yolov8_config PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # ------------------------------------------------------------------------------

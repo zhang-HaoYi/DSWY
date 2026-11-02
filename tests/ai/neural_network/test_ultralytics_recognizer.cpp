@@ -21,12 +21,17 @@
 // 真实模型依赖与 skip 语义（与 `test_onnx_standard_export.cpp` 同一口径）：用到的
 // `yolov8n.onnx` 与 office 模型目录位于 `.gitignore` 的 `res/` 规则下、**不入库**，
 // clean clone 必然没有。缺失时打印 `[SKIP] 真实模型不存在：<路径>（该文件未入库，需要时
-// 从备份/训练产物放入）` 后正常返回：不硬红、也不算通过（不执行任何断言）。
+// 从备份/训练产物放入）` 后 return（不执行断言），并由 `main` 统一返回「资产缺失跳过码」
+// 77（见 asset_skip.h）：`tests/ai/neural_network/CMakeLists.txt` 对本目标设了
+// `SKIP_RETURN_CODE 77` ⇒ CTest 记 **Skipped**（既非 Passed 也非 Failed）。
+// 置位 `MYLIB_REQUIRE_ASSETS`（任意非空值）时同一缺失情形改为返回失败码 1 并打印
+// `[REQUIRE-ASSETS]` 原因 ⇒ CTest 记 **Failed**。
 //
 // 全部用例只读仓内文件、零外部依赖（方案 C6：不引入 onnxruntime），临时产物写在 CWD
 // （`tmp_ultra_*`），tear_down 清理。
 
 #include "debug/test.hpp"
+#include "asset_skip.h"
 
 #include "AI/neural_network/config/yolov8_presets.h"
 #include "AI/neural_network/core/config.h"
@@ -134,29 +139,20 @@ std::string pick_office_dir() {
     return std::string();
 }
 
-// 真实模型依赖探测（本仓既有 skip 口径：打印明确原因后 return，不计失败）。
+// 真实模型依赖集合（`res/` 被 `/.gitignore` 忽略 ⇒ clean clone 必然缺失；office 目录
+// 要求 onnx + config 两件套齐备）
+std::vector<std::string> real_model_paths() {
+    return {
+        source_path(kSourceUltralytics),
+        source_path(std::string(kOfficeDir) + "/" + kOfficeOnnx),
+        source_path(std::string(kOfficeDir) + "/" + kOfficeCfg),
+    };
+}
+
+// 真实模型依赖探测：缺失项由 test_assets::missing_assets 逐条打印后返回 false，
+// 调用用例直接 return。进程级跳过/严格失败语义统一在 main 出口决定。
 bool require_real_models() {
-    bool all_present = true;
-    const std::string src = source_path(kSourceUltralytics);
-    {
-        std::error_code ec;
-        if (!std::filesystem::exists(fs_path_utf8(src), ec)) {
-            std::cout << "[SKIP] 真实模型不存在：" << src
-                      << "（该文件未入库，需要时从备份/训练产物放入）" << std::endl;
-            all_present = false;
-        }
-    }
-    if (pick_office_dir().empty()) {
-        std::cout << "[SKIP] 真实模型不存在：" << source_path(kOfficeDir)
-                  << "（该目录需同时含 " << kOfficeOnnx << " 与 " << kOfficeCfg
-                  << "；未入库，需要时从备份/训练产物放入）" << std::endl;
-        all_present = false;
-    }
-    if (!all_present) {
-        std::cout << "[SKIP] 本用例的断言未执行（真实模型资产缺失，不是通过、也不是失败）"
-                  << std::endl;
-    }
-    return all_present;
+    return test_assets::missing_assets(real_model_paths()).empty();
 }
 
 // 算子类型直方图（内部算子名 → 个数）
@@ -716,5 +712,10 @@ DEBUG_TEST_F(ultra_fixture, standard_form_roundtrip_matches_fused_forward) {
 
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
-    return debug::test::run_all_tests();
+    const int rc = debug::test::run_all_tests();
+    if (rc != 0) return rc;   // 真实断言失败优先，绝不被资产跳过码掩盖
+    // 资产缺失：默认 → 77（CTest 依据 SKIP_RETURN_CODE 记 Skipped）；
+    // MYLIB_REQUIRE_ASSETS 置位 → 1（记 Failed，并打印 [REQUIRE-ASSETS] 原因）
+    return test_assets::missing_assets_exit_code(
+        test_assets::missing_assets(real_model_paths(), /*verbose=*/false));
 }
