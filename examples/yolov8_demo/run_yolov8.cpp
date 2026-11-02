@@ -14,10 +14,17 @@
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <memory>
 #include <any>
+#ifdef _WIN32
+#  include <process.h>
+#else
+#  include <unistd.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -32,6 +39,7 @@
 #include "AI/neural_network/models/model_manager.h"
 // 配置回退：单 onnx 重建 NetworkConfig（库内公共入口，替代此前写在 demo 里的内联逻辑）
 #include "AI/neural_network/versioning/onnx/onnx_network_config.h"
+#include "AI/neural_network/versioning/onnx/ultralytics_recognizer.h"
 #include "AI/neural_network/data/letterbox.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/compute_device.h"
@@ -207,6 +215,90 @@ static void fill_feature_map_sizes(PostProcessConfig& pcfg,
         break;
     }
 }
+
+// ==================== 临时融合形态文件（RAII） ====================
+
+/// 当前进程号（仅用于临时路径唯一化，跨平台取法）
+static long long current_process_id() {
+#ifdef _WIN32
+    return static_cast<long long>(::_getpid());
+#else
+    return static_cast<long long>(::getpid());
+#endif
+}
+
+/// 进程内单调计数器（同一毫秒内多次调用也不重名）
+static unsigned long long next_temp_seq() {
+    static std::atomic<unsigned long long> seq{0};
+    return seq.fetch_add(1, std::memory_order_relaxed);
+}
+
+/// 官方直出 ONNX 经 T3 识别器还原后，要落一份「库内融合形态」临时文件再复用
+/// engine->load 的既有校验路径。这里一次处理三个隐患：
+/// 1) **文件名唯一化**：pid + 系统时钟 + 进程内单调计数器，并放进独立临时子目录，
+///    并发/重复运行不会互相覆盖；
+/// 2) **RAII 清理**：析构时删除文件与子目录（正常/异常/早退路径统一走析构），
+///    删除失败只告警不抛（不影响本次推理结论）；
+/// 3) **`temp_directory_path` 的 error_code 必须检查**：取不到临时目录时给出明确
+///    原因，绝不把空/无效路径交给 save_recognized_onnx。
+class TempFusedOnnx {
+public:
+    TempFusedOnnx() = default;
+    ~TempFusedOnnx() { cleanup(); }
+
+    TempFusedOnnx(const TempFusedOnnx&) = delete;
+    TempFusedOnnx& operator=(const TempFusedOnnx&) = delete;
+
+    /// 创建唯一临时子目录并给出 <dir>/<model>_mylib_fused.onnx。
+    /// @return false 表示临时目录不可用（err 写明原因），调用方走失败出口
+    bool create(const std::string& model_name, std::string& out_path, std::string& err) {
+        std::error_code tmp_ec;
+        const auto tmp_root = std::filesystem::temp_directory_path(tmp_ec);
+        if (tmp_ec) {
+            err = "无法获取系统临时目录: " + tmp_ec.message();
+            return false;
+        }
+        const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
+        const std::string tag = "mylib_yolov8_fused_" + std::to_string(current_process_id())
+            + "_" + std::to_string(stamp) + "_" + std::to_string(next_temp_seq());
+        std::error_code dir_ec;
+        const auto dir = tmp_root / tag;
+        std::filesystem::create_directories(dir, dir_ec);
+        if (dir_ec) {
+            err = "无法创建临时子目录 " + dir.string() + ": " + dir_ec.message();
+            return false;
+        }
+        dir_ = dir;
+        path_ = dir / (model_name + "_mylib_fused.onnx");
+        out_path = path_.string();
+        return true;
+    }
+
+private:
+    void cleanup() {
+        if (dir_.empty() && path_.empty()) return;
+        std::error_code file_ec;
+        if (!path_.empty()) std::filesystem::remove(path_, file_ec);
+        if (file_ec) {
+            LOG_WARN("临时融合形态文件清理失败（不影响本次推理）: {}（{}）",
+                     path_.string(), file_ec.message());
+        }
+        // 子目录是**本对象独占**的唯一路径（pid + 时钟 + 进程内单调计数），因此用
+        // remove_all 兜底：写盘失败可能留下半成品/旁路临时文件，单纯 remove(空目录)
+        // 会因目录非空而失败、把垃圾留在 %TEMP%。成功/失败/早退路径都由本析构统一收尾。
+        std::error_code dir_ec;
+        if (!dir_.empty()) std::filesystem::remove_all(dir_, dir_ec);
+        if (dir_ec) {
+            LOG_WARN("临时融合形态子目录清理失败（不影响本次推理）: {}（{}）",
+                     dir_.string(), dir_ec.message());
+        }
+        path_.clear();
+        dir_.clear();
+    }
+
+    std::filesystem::path dir_;   // 唯一子目录
+    std::filesystem::path path_;  // 融合形态临时文件
+};
 
 // ==================== 双目视差中位数后处理 ====================
 
@@ -426,6 +518,9 @@ static void run_inference(RunAppConfig& app_cfg) {
     // 注册内置算子/解码器（必须在解析配置之前）
     ensure_built_in_registered();
 
+    // 官方直出 ONNX 的融合形态临时文件（RAII：本函数任何出口都会清理；未用到时是空对象）
+    TempFusedOnnx fused_tmp;
+
     ModelManager mgr;
 
     // 1. 读取 <name>_config.json（训练侧落盘的 resolved NetworkConfig）；
@@ -435,6 +530,9 @@ static void run_inference(RunAppConfig& app_cfg) {
         + "/" + app_cfg.model_name + "_config.json";
     NetworkConfig net_config;
     bool have_config = false;
+    // 非空 ⇒ 本次跑的是"官方直出 ONNX"，权重用 T3 识别器还原后落盘的库内融合形态文件
+    //（官方图没有 op_{i}_param_{p} initializer，不能直接 engine->load 官方文件）
+    std::string recognized_fused;
     if (std::filesystem::exists(cfg_path)) {
         auto cfg_result = ConfigParser::parse_network(cfg_path);
         if (!cfg_result.ok()) {
@@ -474,8 +572,51 @@ static void run_inference(RunAppConfig& app_cfg) {
             LOG_ERROR("从 ONNX 重建网络配置失败: {}", rebuilt.message());
         }
         if (!have_config) {
+            // 官方直出（ultralytics）模型：既无外部 _config.json，也无内嵌 mylib_config。
+            // 走 T3 识别器（versioning/onnx/ultralytics_recognizer）把标准算子图还原成
+            // 内部融合 DAG + 权重；官方图没有库内 initializer 命名，故把识别结果落成
+            // 「库内融合形态」临时文件，再复用 engine->load 的既有校验路径。
+            LOG_WARN("该模型不是库内导出（无 mylib_config），尝试用 T3 识别器还原官方标准图: {}",
+                     model_file.value().string());
+            versioning::onnx::recognizer_report rec_report;
+            auto rec = versioning::onnx::load_ultralytics_onnx(
+                model_file.value().string(), &rec_report);
+            if (rec.ok()) {
+                net_config = rec.value().config;
+                std::string fused_path;
+                std::string tmp_err;
+                // 临时目录不可用时明确报错并走失败出口：不把空/无效路径交给写盘
+                if (!fused_tmp.create(app_cfg.model_name, fused_path, tmp_err)) {
+                    LOG_ERROR("T3 识别结果的库内融合形态无处落盘: {}", tmp_err);
+                    return;
+                }
+                auto save_res = versioning::onnx::save_recognized_onnx(
+                    rec.value(), fused_path);
+                if (save_res.ok()) {
+                    have_config = true;
+                    recognized_fused = fused_path;
+                    LOG_INFO("T3 识别成功：内部算子 {} 个、{} 类、reg_max={}、branch_depth={}；"
+                             "库内融合形态已写出 {}",
+                             rec.value().config.operators.size(),
+                             rec.value().detect.num_classes, rec.value().detect.reg_max,
+                             rec.value().detect.branch_depth, recognized_fused);
+                } else {
+                    LOG_ERROR("T3 识别结果的库内融合形态写出失败: {}", save_res.message());
+                    have_config = false;
+                }
+            } else {
+                LOG_ERROR("T3 识别器无法还原该 ONNX（状态={}）: {}", 
+                          versioning::onnx::recognizer_status_name(rec_report.status),
+                          rec.message());
+                for (const auto& u : rec_report.unrecognized) {
+                    LOG_ERROR("  未识别节点: {} ({}) — {}", u.name, u.op_type, u.reason);
+                }
+            }
+        }
+        if (!have_config) {
             LOG_ERROR("该模型无结构配置，无法还原算子拓扑：既无 {}，ONNX 也无可用 "
-                      "mylib_config；请重新训练导出", cfg_path);
+                      "mylib_config，且 T3 识别器不支持该图；请重新训练导出或改用支持的"
+                      "yolov8 检测 ONNX", cfg_path);
             return;
         }
     }
@@ -489,16 +630,19 @@ static void run_inference(RunAppConfig& app_cfg) {
     }
 
     // 3. 加载权重（resolve_model_file: _best > 无后缀 > _final）
+    //    官方直出模型由 T3 识别器还原并落成库内融合形态（recognized_fused）后再加载
     if (!model_file.ok()) {
         LOG_ERROR("未找到模型权重文件: {}", model_file.message());
         return;
     }
-    auto load_res = engine->load(model_file.value().string());
+    const std::string weights_path =
+        recognized_fused.empty() ? model_file.value().string() : recognized_fused;
+    auto load_res = engine->load(weights_path);
     if (!load_res.ok()) {
-        LOG_ERROR("加载模型权重失败: {}", load_res.message());
+        LOG_ERROR("加载模型权重失败: {} ({})", weights_path, load_res.message());
         return;
     }
-    LOG_INFO("模型加载成功: {} (权重: {})", app_cfg.model_name, model_file.value().string());
+    LOG_INFO("模型加载成功: {} (权重: {})", app_cfg.model_name, weights_path);
 
     // 4. 推理态 + 计算设备（GPU 初始化失败回退 CPU）
     engine->set_training(false);
