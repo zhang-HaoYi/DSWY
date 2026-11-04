@@ -2,8 +2,37 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.34
-**更新日期**: 2026-10-31
+**最新版本**: 1.14.35
+**更新日期**: 2026-11-04
+
+## [Unreleased] - 2026-11-04（runtime 线程池全大核计算位图 + 物理核优先定向投递）
+
+> runtime 线程池从「全 LP 均分 + 共享队列」升级为「全大核计算位图 + 物理核优先定向投递 + 亲和性绑定」，并补 runtime/device 硬件能力查询：新增 `runtime::device::cpu_topology`（LP→物理核、处理器组、NUMA、`EfficiencyClass`、异构判定、`logical_thread_count()` 单源头）；线程池公开只读 `compute_bitmap`（`lp_class` + `lp_order`，16C32T = 0,2,…,30,1,3,…,31）、`init` 末尾 `enable_affinity=true`、主核心上限夹紧 + 核心线程单 LP 绑定 + 单线程失败重试 3 次后整机回退；任务投递改三态单原子槽分层定向（`core_load==0 → ==1 → 溢出/扩容`），旧共享队列路径完整保留为退化；每任务日志默认关闭。本机 16C32T 同二进制 ABBA 10 对配对**无劣化项**，前 16 任务落 16 个不同物理核（off 为 6）。提交 `98a5c65`（19 files，+7731/−154，本地未 push）。
+
+### ✨ Added
+
+- **feat(runtime-device) · `cpu_topology` 硬件能力查询**（新增 `include/runtime/device/cpu_topology.hpp` + `src/runtime/device/cpu_topology.cpp`）：LP→物理核映射、处理器组、NUMA 节点、`EfficiencyClass`、异构判定；`logical_thread_count()` 收敛为单源头（Windows `GetLogicalProcessorInformationEx`）；顺修 Linux `physical_cores` 恒 1 的解析 bug，`cpu_info` 接入
+- **feat(runtime) · 计算位图 + 物理核优先序 + 亲和性绑定**（`thread_pool.hpp` / `thread_pool.cpp`）：公开只读 `compute_bitmap`（`lp_class` 异构字段 + `lp_order` 物理核优先序，16C32T 实测 0,2,…,30,1,3,…,31）；`init` 末尾默认 `enable_affinity=true`，主核心上限按计算位图夹紧、`max` 按夹紧后 core 推导；核心线程经 `SetThreadGroupAffinity` 单 LP 绑定
+- **feat(runtime) · 两处退化路径**：① 单线程绑定失败重试 3 次后触发**整机回退**（位图清零 + 已绑定线程复位全核），不因亲和性拒服务；② 亲和性不可用/被禁时任务投递退回**旧共享队列路径**，旧路径完整保留（原子计数与唤醒语义逐位不变）
+- **feat(runtime) · 三态单原子任务槽分层定向投递**：按 `core_load==0 → ==1 → 溢出/扩容` 三态分层，空闲物理核优先接收，忙核与超出计算位图的提交走扩容/溢出
+- **feat(runtime) · 每任务日志默认关闭**：原逐任务日志改由 `MYLIB_THREAD_POOL_LOG` 门控，默认零日志开销
+- **bench(runtime) · `bench_thread_pool`**（`tests/runtime/bench_thread_pool.cpp`）：四场景（仅提交吞吐 / 提交延迟 / 并行墙钟 / 物理核落点）+ 停摆探针 + 同二进制 **ABBA 配对**（同进程 on/off 交替，消除跨 exe 漂移）
+- **test(runtime) · 4 项测试**：新增 `test_cpu_topology` / `test_thread_pool_affinity` / `test_thread_pool_dispatch`，并修复 `test_runtime_integration`
+- **docs · 手册同步**：`docs/开发手册/runtime/03_api_thread_pool.md` 重写、`05_api_device.md` 补拓扑、`01_architecture_and_design.md` 架构接线、`runtime/README.md` 升 v1.2.0、`thread/03_api_thread_pool.md` 加迁移横幅
+
+### 📊 验证
+
+- 10 个相关目标构建 **exit 0**；ctest **9/9 passed** = `test_thread` / `test_thread_pool` / `test_thread_pool_lightweight` / `test_thread_pool_affinity` / `test_thread_pool_dispatch` / `test_cpu_topology` / `test_device` / `test_runtime` / `test_runtime_integration`
+- 本机 AMD Ryzen 9 9955HX（16C32T）：`lp_order` = 0,2,…,30,1,3,…,31；提交序前 16 任务落 **16 个不同物理核**、17–32 为 SMT 兄弟；32 任务闭环 **tier1=16 / tier2=16 / overflow=0**；忙池 1e6 提交 **84.8–91.3 ns/任务**
+- 同二进制 ABBA 10 对配对差：①仅提交吞吐 **+5.57%**、①端到端 **+3.33%**、②提交延迟 **−5.27%**（on 更优）、③并行墙钟 **+2.53%**（门限 4.70%，剔除异态对后 +2.67%/门限 2.94%）、④前 16 任务不同物理核 **16 vs 6** —— **无劣化项**
+- 真并发关闭：6 线程持续提交 + 关池 **20/20 绿**
+
+### 📌 挂账 / 注意
+
+- **最终质量轮经用户裁定跳过**，以相关目标构建 + ctest 替代；同日**未做全量构建**（仅相关目标）
+- T0 基线冻结遗留：LAN-1（~30ms 慢轮）未闭合；LAN-2/3/4/6/7/8 口径与探针分辨力待办
+- 验证面：**非 Windows / >64 LP / 异构机均未验证**（本机为单组 16C32T 同构 AMD）
+- 已知边界：`temp_workers_` 只增不减；`dispatch_stats()` 为诊断 API 非稳定契约；`MYLIB_POOL_FORCE_TOPOLOGY` / `MYLIB_POOL_FORCE_BIND_FAIL` 为仅测试钩子
 
 ## [Unreleased] - 2026-10-31（智能体预设框架 AI/agent T1–T9 收口）
 

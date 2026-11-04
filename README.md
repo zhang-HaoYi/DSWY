@@ -2,14 +2,24 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.34
-**更新日期**: 2026-10-31
+**版本**: 1.14.35
+**更新日期**: 2026-11-04
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
-最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.34）。
+最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.35）。
 
 ## 当前要点
+
+### runtime 线程池全大核计算位图 + 物理核优先定向投递（2026-11-04，提交 98a5c65）
+- **硬件能力查询**：新增 `runtime::device::cpu_topology`（`include/runtime/device/cpu_topology.hpp` + `src/runtime/device/cpu_topology.cpp`）——LP→物理核映射、处理器组、NUMA 节点、`EfficiencyClass`、异构判定，`logical_thread_count()` 作为全库单源头（Windows 走 `GetLogicalProcessorInformationEx`）；顺修 Linux `physical_cores` 恒 1 的解析 bug，`cpu_info` 同步接入。
+- **计算位图与亲和性**：`thread_pool` 新增公开只读 `compute_bitmap`（`lp_class` 异构字段 + `lp_order` 物理核优先序，16C32T = 0,2,…,30,1,3,…,31）；`init` 末尾 `enable_affinity=true`、主核心上限按计算位图夹紧、`max` 按夹紧后 core 推导；核心线程经 `SetThreadGroupAffinity` 单 LP 绑定；单线程绑定失败重试 3 次后整机回退（位图清零 + 已绑定线程复位全核），不因亲和性拒服务。
+- **三态槽分层定向投递**：单个原子任务槽按 `core_load==0 → ==1 → 溢出/扩容` 三态分层定向，优先落到空闲物理核；旧共享队列路径完整保留为退化路径（绑定不可用或被禁时逐位回退）。
+- **诊断与开关**：每任务日志默认关闭（`MYLIB_THREAD_POOL_LOG` 打开）；`dispatch_stats()` 为诊断 API；`MYLIB_POOL_FORCE_TOPOLOGY` / `MYLIB_POOL_FORCE_BIND_FAIL` 为仅测试钩子。
+- **基准与测试**：新增 `bench_thread_pool`（四场景 + 停摆探针 + ABBA 配对）与 `test_cpu_topology` / `test_thread_pool_affinity` / `test_thread_pool_dispatch`，并修复 `test_runtime_integration`；10 个相关目标构建 exit 0、ctest 9/9 绿。
+- **关键实测**（本机 AMD Ryzen 9 9955HX，16C32T）：`lp_order`=0,2,…,30,1,3,…,31；提交序前 16 任务落 16 个不同物理核、17–32 为 SMT 兄弟；32 任务闭环 tier1=16 / tier2=16 / overflow=0；忙池 1e6 提交 84.8–91.3 ns/任务；同二进制 ABBA 10 对配对差 ①仅提交吞吐 +5.57%、①端到端 +3.33%、②提交延迟 −5.27%（on 更优）、③并行墙钟 +2.53%（门限 4.70%，剔除异态对后 +2.67%/门限 2.94%）、④前 16 任务不同物理核 16 vs 6 —— **无劣化项**；关闭期并发提交（6 线程持续提交 + 关池）20/20 绿。
+- **手册**：`docs/开发手册/runtime/03_api_thread_pool.md` 重写、`05_api_device.md` 补拓扑、`01_architecture_and_design.md` 架构接线、`runtime/README.md` 升 v1.2.0、`thread/03_api_thread_pool.md` 加迁移横幅。
+- **挂账**：T0 基线冻结遗留 LAN-1（~30ms 慢轮）未闭合、LAN-2/3/4/6/7/8 口径与探针分辨力待办；**最终质量轮经用户裁定跳过**（以相关目标构建 + ctest 替代）；未做全量构建；非 Windows / >64 LP / 异构机未验证；`temp_workers_` 只增不减；`dispatch_stats()` 为诊断 API 非稳定契约、两个 `MYLIB_POOL_*` 为仅测试钩子。
 
 ### 智能体预设框架 AI/agent T1–T9 收口（2026-10-31，已提交）
 - **模块本体**：新子模块 `AI/agent`（静态库 `mylib_ai_agent`，`include/AI/agent` 六头 + `src/AI/agent` 七源，命名空间 `AI::agent`）——自流转长跑智能体预设框架：预设装载（exe 目录 `config/character setting.md` + `rule.md` + `example.md`，缺失兜底）→ 上下文装配（渲染逐字节确定性、工具文本按名排序）→ 主 LLM 调用（失败指数退避）→ 双协议输出解析（标记协议为主、JSON 封底，皆败按空输出续转）→ 内嵌/脚本工具执行 → **原始事实与摘要双通道回灌**（[工具结果]/[外援回复] 原始事实 + [记忆] 摘要）→ 无条件轮转；唯一退出 = 宿主 `stop()`（轮次边界生效）或模型侧硬错故障停（LLM 退避耗尽 / 空摘要重试 3 次耗尽）；单工作线程 + 无界输入队列；主/外援双 `llm_client` 实例（外援可空，未配置一次性 `_war`）；工具块一次流转上限 2、超限强制收束；sleep 内嵌工具自控速（上限钳制）。
