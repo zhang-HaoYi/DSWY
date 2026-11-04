@@ -292,24 +292,28 @@ CPU `forward` 用 size_t 计算 `H + 2p - k`，输入过小时发生无符号回
 
 实例内的 `cached_input_`、`cached_max_indices_`、`out_h_`/`out_w_`、`gpu_in_h_`/`gpu_in_w_` 都是普通成员，没有锁。同一算子实例不能并发跑前向或反向；不同实例之间互不影响。
 
-### 5.7 T4b：算子内多线程内核（按输出行切分）
+### 5.7 T4b/T4c：算子内多线程内核（按输出行切分）+ 宽度决策器
 
-> 方案 §6 T4b；公共块执行器 [../core/intraop_parallel.md](../core/intraop_parallel.md)。
+> 方案 §6 T4b / T4c；公共块执行器 [../core/intraop_parallel.md](../core/intraop_parallel.md)；
+> 宽度决策器 [../core/intraop_scheduler.md](../core/intraop_scheduler.md)（T4c 取代静态阈值）。
 
 **触发条件**：`core::intraop_subtasks() > 1`（V2 帧执行器按 `DAGNode::num_subtasks` 用
 `core::intraop_subtask_scope` 包住节点 forward；V1/训练链缺省 0 ⇒ 本段整段不进，C1 零变化）。
 
-**切分方式**（`src/AI/neural_network/operators/pooling_operator.cpp:626-737` 论证 + 内核；
-MaxPool 接线 `:802-834`，AvgPool 接线 `:1431-1462`）：把输出按「行」展开——一行 =
+**切分方式**（`src/AI/neural_network/operators/pooling_operator.cpp:626-741` 论证 + 内核）：
+把输出按「行」展开——一行 =
 `(n, c, oh)` 定下来后的 `out_w` 个输出元素，行数 `rows = N*C*out_h`；块 = 一段连续行。
 块内逐行调用**与单线程完全相同的那段循环**（同 `kh/kw` 顺序、同 `val > max_val` 取
 first-max、同 `sum/count` 累加）。
 
-| 参数 | 位置 | 含义 |
+**切几块 / 要不要并行（T4c：静态阈值已删除）**：
+
+| 步骤 | 位置 | 含义 |
 |---|---|---|
-| `kPoolMinElemsPerBlock = 2048` | `:650` | 每块最小输出元素数 ⇒ `min_rows = max(1, 2048/out_w)` |
-| `row_blocks = choose_intraop_blocks(rows, min_rows, hint)` | `:805-815`（Max）/ `:1433-1443`（Avg） | 块数 >= 2 才并行 |
-| 块体 `block_hint = 0` | `:833` / `:1461` | 块内不再派生并行 |
+| `decide_intraop(wd)` | `:829`（Max）/ `:1466`（Avg） | `work_units = 输出元素数 × k·k`、`total_units = rows = N·C·out_h`、`hint`；hint <= 1 时**不询问决策器**（C1 零开销面） |
+| `sched.blocks >= 2` ⇒ 并行 | `:850` / `:1487` | `run_intraop_decided(sched, block_hint=0, …)`：按行切块 + 计时 + 学习加速比 |
+| 否则 ⇒ 单线程 | `:852-854` / `:1489-1491` | `note_intraop_decision` 记账 → `intraop_serial_timer` 采真实单线程成本 → 原单线程循环 |
+| 旧静态阈值 | **已删除** | `kPoolMinElemsPerBlock = 2048` 元素（原 `:650`）与 `choose_intraop_blocks` 调用一并移除 |
 
 **累加顺序**：`MaxPool` 每个输出元素按 `(kh,kw)` 字典序扫描、严格 `>` 取 first-max ⇒ 输出与
 `cached_max_indices_`（argmax 扁平索引）都与单线程**逐位相同**，反向因此同样逐位一致；
@@ -337,14 +341,17 @@ first-max、同 `sum/count` 累加）。
 完整表格与判读见 [conv2d_operator.md](conv2d_operator.md) §5.7（该档测的是整帧，三类算子
 共同受益，无法在整帧口径下拆开归因）。
 
-**已知限制（待 T4c）**：@160 这类小块净退步 **2.7~5.9%**（完整三档 1.059 / 1.027 / 1.044，
-见 conv2d §5.7）是如实登记的限制——每块工作量过小、块派发/收割临界路径开销盖过节省。
-T4b 用的是**静态经验阈值**：pooling 侧为 `pooling_operator.cpp:650` 的
-`kPoolMinElemsPerBlock = 2048` 元素（另两处：conv2d 256 列 / concat 16384 元素）。**T4c** 将在
-`AI/neural_network` 内新写「线程池薄封装 + 负载滑窗」的并行宽度决策器（**不复用**旧
-`AI::network::core::bitmap_manager`，只借鉴其构造：算子内/间共用同一 runtime 池、高负载按窗口
-均值削减并行度、空闲时用瞬时值激进恢复，并纳入算子规模与在途帧数），**取代静态阈值**。
-@320/@640/合成档的收益（0.989 / 0.990 / 0.950 / 0.565）作为 T4c 的对照基线。
+> 上表为 **T4b 静态阈值时代**（2026-11-02 窗口）的历史读数，@160 的退步已由 T4c 修复；
+> **T4c 后的成对读数（2026-11-03 窗口）见 conv2d §5.7**，两组数字分属不同窗口，按 R12
+> 禁止直接相减比较。
+
+**T4c 验证结论**：@160 这类小块不再并行（pooling 的 `serial` 只有几十 µs，被判 `grain`
+拒绝），@160 整帧由 T4b 的 1.059/1.027/1.044（退步）变为 **0.996/0.995/0.994**（不退步），
+@320/@640/合成档的收益保留在同一量级。整帧口径的完整表与采样日期/机器负载见
+[conv2d_operator.md](conv2d_operator.md) §5.7（三类算子共同贡献，整帧口径无法拆开归因）。
+**已知限制（如实登记）**：决策器靠「单线程探针 + 实测加速比」学习，学习发生在预热帧内；
+若把 `MYLIB_INTRAOP_TUNE` 的 `minspeedup` 调到 1.3 以上，@640 的既有收益会被一并关掉
+（实测 0.950 → 0.995），调参口径见 [../core/intraop_scheduler.md](../core/intraop_scheduler.md) §5.7。
 
 **观测面**：`core::get_intraop_op_stats(core::intraop_op_kind::pooling)`。
 

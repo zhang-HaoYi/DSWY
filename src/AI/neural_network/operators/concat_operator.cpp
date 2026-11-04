@@ -12,6 +12,9 @@
 #include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/core/intraop_parallel.h"
+// T4c：算子内并行宽度由「负载/规模感知决策器」给出（decide_intraop/run_intraop_decided/
+// note_intraop_decision），取代旧的静态元素阈值
+#include "AI/neural_network/core/intraop_scheduler.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/concat_shader.h"
@@ -52,7 +55,13 @@ namespace {
 // 线程局部 intra-op 提示：concat 不调 gemm，但块体仍以 block_hint=0 显式置位
 // （与 conv2d/pooling 同口径），保证「块内不再派生并行」这条不变量在三类算子上一致。
 
-constexpr long long kConcatMinElemsPerBlock = 16384;  ///< 每块至少 16384 个输出元素
+// T4c：旧的静态阈值 `kConcatMinElemsPerBlock = 16384`（每块至少 16384 个输出元素）已
+// 删除——它只看形状、不看负载与实测开销，@160 下 suffix一大就切出「每块几 µs」的碎片块
+// （纯 memcpy 的块根本压不过派发/收割开销），是单帧延迟净退步的根因之一。切块数现由
+// `core::decide_intraop` 给出：
+//   归一化工作量 work_units = 输出元素数（纯搬运，一次 copy 一个 float）；
+//   可切分单元 total_units  = 输出行数 prefix*total_dim（切分方式仍按输出行，逐位同源）。
+// 见 core/intraop_scheduler.h 与 docs/开发手册/ai/neural_network/core/intraop_scheduler.md。
 
 struct ConcatRowBlockCtx {
     std::vector<const float*> src;      ///< 每个输入的只读基址
@@ -225,20 +234,26 @@ mylib::result<Tensor> ConcatOperator::forward_multi(const std::vector<Tensor>& i
     // 创建输出张量
     Tensor output(out_shape);
 
-    // ── T4b：算子内多线程内核（按输出行切分；论证见本文件「T4b：concat 算子内
-    //    多线程内核」段）。提示 <= 1（缺省 0 = V1 / 训练链）时整段走下面的原单线程
-    //    逐元素复制，零开销、零行为变化（C1）──
+    // ── T4c：算子内并行宽度由「负载/规模感知决策器」给出（按输出行切分；论证见
+    //    本文件「concat 算子内多线程内核」段）。提示 <= 1（缺省 0 = V1 / 训练链 /
+    //    num_subtasks 缺省 0）时**整段不询问决策器**，直接走下面的原单线程逐元素
+    //    复制，零开销、零行为变化（C1）。blocks >= 2 才切块并行（块内 block_hint=0），
+    //    blocks == 1 则记账后走原单线程路径 ──
     const long long out_rows = static_cast<long long>(prefix) * static_cast<long long>(total_dim);
-    int row_blocks = 1;
+    core::intraop_decision sched;
     {
         const int hint = static_cast<int>(core::intraop_subtasks());
         if (hint > 1) {
-            const long long suffix_ll = static_cast<long long>(suffix);
-            const long long min_rows = (std::max)(1LL, kConcatMinElemsPerBlock /
-                                                            (std::max)(1LL, suffix_ll));
-            row_blocks = core::choose_intraop_blocks(out_rows, min_rows, hint);
+            core::intraop_work_desc wd;
+            wd.kind = core::intraop_op_kind::concat;
+            // 归一化工作量 = 输出元素数 = 输出行数 × suffix（每行一次整段 memcpy）
+            wd.work_units = out_rows * static_cast<long long>(suffix);
+            wd.total_units = out_rows;
+            wd.hint = hint;
+            sched = core::decide_intraop(wd);
         }
     }
+    const int row_blocks = sched.blocks;
 
     if (row_blocks >= 2) {
         ConcatRowBlockCtx ctx;
@@ -257,10 +272,13 @@ mylib::result<Tensor> ConcatOperator::forward_multi(const std::vector<Tensor>& i
             ctx.dim_size[i] = static_cast<long long>(cached_split_sizes_[i]);
             acc += ctx.dim_size[i];
         }
-        core::run_intraop_blocks(row_blocks, /*block_hint=*/0,
-                                 core::intraop_op_kind::concat, &concat_row_block, &ctx);
+        core::run_intraop_decided(sched, /*block_hint=*/0, &concat_row_block, &ctx);
         return mylib::result<Tensor>::success(std::move(output));
     }
+
+    core::note_intraop_decision(sched);   // 拒绝路径记账（hint <= 1 时 sched 保持缺省、不计）
+    // T4c：单线程成本采样（hint>1 才计时；V1 零开销）——决策器算真加速比的唯一来源
+    core::intraop_serial_timer serial_time(sched);
 
     // 拼接数据：逐 "切片" 复制
     // 对于每个前缀索引 p 和每个后缀索引 s，

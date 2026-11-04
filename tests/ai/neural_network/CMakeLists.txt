@@ -559,6 +559,32 @@ target_include_directories(test_intra_op_parallel PRIVATE ${CMAKE_SOURCE_DIR}/sr
 add_test(NAME test_intra_op_parallel COMMAND test_intra_op_parallel)
 
 # ------------------------------------------------------------------------------
+# 算子内并行宽度决策器测试（T4c）：负载/规模感知的 decide_intraop/note/run 三件套——
+# 决策字段与观测面计数、高负载削减（feed_load_sample 与 set_frame_context 两条路径）、
+# 空闲恢复（load_effective 用瞬时值、宽度立刻恢复）、小块判不值得（grain /
+# not_worthwhile / load_saturated 拒绝原因分布）、hint<=1 不计决策（V1 零开销面）、
+# 池任务内退化单线程（fallback_in_pool + in_pool_task + 90s 看门狗）、
+# conv2d/pooling(max+avg)/concat 走决策路径的逐位对拍、并发 decide/feed 计数守恒。
+# 全部用合成确定性数据，不依赖 res/ 资产 ⇒ 不需要 SKIP_RETURN_CODE。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_intraop_scheduler
+    SOURCES test_intraop_scheduler.cpp
+    DEPENDS ai_neural_network debug_test
+)
+# 补接线（同 test_intra_op_parallel）：算子 forward 经 compute_context 触达 GPU 符号面
+target_link_libraries(test_intraop_scheduler PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_intraop_scheduler PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_include_directories(test_intraop_scheduler PRIVATE ${CMAKE_SOURCE_DIR}/src)
+add_test(NAME test_intraop_scheduler COMMAND test_intraop_scheduler)
+
+# ------------------------------------------------------------------------------
 # V1/V2 两臂基准（T4a）：3 帧在途吞吐 / 单帧延迟（在途 1，单独成档）/ dropped，
 # 两档到达节奏（真实相机周期 vs 零间隔），必须打印实际后端与并行度 / 适配器与驱动版本。
 #

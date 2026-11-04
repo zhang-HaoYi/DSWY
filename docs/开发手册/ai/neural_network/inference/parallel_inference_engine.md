@@ -107,6 +107,13 @@ run_frame_(inputs)                                   // parallel_inference_engin
 ```
 
 - 只**提交**不等待：池任务内绝不「提交 + 阻塞等待」（`in_pool_task` 死锁防护，方案明令禁止）。
+- **T4c 帧上下文注入**：驱动循环在跑本轮就绪节点**之前**构造
+  `core::intraop_frame_context_scope(inflight, ready)`——`inflight` = `active_frames_`
+  （引擎当前并发执行中的帧数，`std::atomic` 读，见 `parallel_inference_engine.h`）、
+  `ready` = 本轮调度的就绪节点数（`1 + submit.size()`）；投池的节点任务在 lambda 内
+  各自再注入一份（线程局部上下文，池 worker 看不到驱动线程的值）。这只是把「在途帧数 /
+  就绪节点数」告诉算子内并行宽度决策器（[../core/intraop_scheduler.md](../core/intraop_scheduler.md)
+  §5.5），RAII 作用域结束即恢复，不跨池等待、不改 `op_guards_[i] → router_m` 锁序。
 - 失败即作废所有未派发节点（`:476-483`），避免 `outstanding` 永不归零而让驱动线程死等。
 - 池未初始化 / 驱动线程本身就是池任务（`runtime::in_pool_task()`）⇒ 本帧帧内 inter-op **退化串行**并计 `interop_degraded_frames`；池拒绝提交时节点内联兜底。
 

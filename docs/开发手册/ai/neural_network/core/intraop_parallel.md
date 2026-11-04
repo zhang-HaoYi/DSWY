@@ -16,7 +16,7 @@
 |---|---|---|
 | `enum class intraop_op_kind {conv2d, pooling, concat, kinds}` | `include/.../intraop_parallel.h:44` | 计数分桶（新增算子在此追加，不改已有值） |
 | `enum class intraop_fallback` | `:52` | 未并行原因：`hint_off / env_off / in_pool_task / pool_uninit / too_small / submit_failed` |
-| `int choose_intraop_blocks(total_units, min_units_per_block, hint)` | `:80` | `clamp(total_units / min_units, 1, hint)` |
+| `int choose_intraop_blocks(total_units, min_units_per_block, hint)` | `:80` | `clamp(total_units / min_units, 1, hint)`。**T4c 起三算子不再调用它**（切块数改由 [intraop_scheduler.md](./intraop_scheduler.md) 的 `decide_intraop` 给出，静态阈值已删），本函数保留为公共工具、当前无生产调用方 |
 | `intraop_run_report run_intraop_blocks(blocks, block_hint, kind, fn, ctx)` | `:91` | 执行 `blocks` 个块；返回实际块数与原因 |
 | `intraop_op_stats get_intraop_op_stats(kind)` / `reset_intraop_op_stats()` | `:105` / `:106` | 观测：`parallel_calls / fallback_calls / fallback_in_pool / peak_blocks` |
 | `bool intraop_env_enabled()` | `:109` | env `MYLIB_INTRAOP=0` 是否关断了算子内多线程内核（首调缓存） |

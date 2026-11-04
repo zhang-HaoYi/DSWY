@@ -61,6 +61,8 @@
 #include "AI/neural_network/core/gemm.h"
 #include "AI/neural_network/core/cpu_dispatch.h"
 #include "AI/neural_network/core/tensor.h"
+// T4c：intraop 成对档跑完打印决策器观测面（get_intraop_sched_stats）
+#include "AI/neural_network/core/intraop_scheduler.h"
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/versioning/checkpoint_io.h"
 #include "AI/neural_network/versioning/onnx/ultralytics_recognizer.h"
@@ -1269,6 +1271,39 @@ bool run_intraop_tier(const Graph& g, const InputPool& pool, const BenchArgs& ar
                 "throughput_v2_over_base=%.3f (<1.0=延迟净收益) sampling_time=%s\n",
                 g.tag.c_str(), n_val, frame_p50_ratio, frame_p95_ratio, frame_p99_ratio,
                 e2e_p50_ratio, e2e_p95_ratio, e2e_p99_ratio, tp_ratio,
+                sampling_stamp().c_str());
+
+    // ── T4c 观测面：本档跑完后决策器的计数 / 拒绝原因分布 / 三个滑窗 ──
+    // （决策数、并行数、拒绝原因分布、滑窗均值——成对档判读时的可观测依据）
+    const auto ss = core::get_intraop_sched_stats();
+    std::printf("[BENCH-INTRAOP-SCHED] graph=%s decisions=%llu parallel_calls=%llu "
+                "rejected=%llu rejected_degraded=%llu "
+                "rej_hint_off=%llu rej_env=%llu rej_pool_uninit=%llu rej_in_pool=%llu "
+                "rej_grain=%llu rej_load_sat=%llu rej_not_worth=%llu "
+                "peak_blocks=%llu peak_width_budget=%llu "
+                "unit_conv_ns=%.4f unit_pool_ns=%.4f unit_concat_ns=%.4f unit_samples=%llu "
+                "overhead_ns=%.0f overhead_samples=%llu "
+                "load_mean=%.2f load_instant=%d load_samples=%llu sampling_time=%s\n",
+                g.tag.c_str(),
+                static_cast<unsigned long long>(ss.decisions),
+                static_cast<unsigned long long>(ss.parallel_calls),
+                static_cast<unsigned long long>(ss.rejected_calls),
+                static_cast<unsigned long long>(ss.rejected_degraded),
+                static_cast<unsigned long long>(ss.reject_reason[1]),   // hint_off
+                static_cast<unsigned long long>(ss.reject_reason[2]),   // env_off
+                static_cast<unsigned long long>(ss.reject_reason[3]),   // pool_uninit
+                static_cast<unsigned long long>(ss.reject_reason[4]),   // in_pool_task
+                static_cast<unsigned long long>(ss.reject_reason[5]),   // grain
+                static_cast<unsigned long long>(ss.reject_reason[6]),   // load_saturated
+                static_cast<unsigned long long>(ss.reject_reason[7]),   // not_worthwhile
+                static_cast<unsigned long long>(ss.peak_blocks),
+                static_cast<unsigned long long>(ss.peak_width_budget),
+                ss.unit_cost_ns[0], ss.unit_cost_ns[1], ss.unit_cost_ns[2],
+                static_cast<unsigned long long>(ss.unit_samples),
+                ss.overhead_ns,
+                static_cast<unsigned long long>(ss.overhead_samples),
+                ss.load_mean, ss.load_instant,
+                static_cast<unsigned long long>(ss.load_samples),
                 sampling_stamp().c_str());
     return true;
 }

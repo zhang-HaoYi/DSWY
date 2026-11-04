@@ -32,6 +32,10 @@
 #include "AI/neural_network/inference/async_parallel_engine.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/core/gemm.h"
+// T4c：决策器（feed_work_sample / feed_speedup_sample / reset_intraop_sched_stats）
+// 与块执行器观测面（get_intraop_op_stats）
+#include "AI/neural_network/core/intraop_parallel.h"
+#include "AI/neural_network/core/intraop_scheduler.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/versioning/checkpoint_io.h"
@@ -314,11 +318,11 @@ std::string temp_checkpoint_path() {
     return (dir / ("mylib_v2_parity_" + std::to_string(stamp) + ".json")).string();
 }
 
-// 确保线程池以 ≥4 核心线程就绪（测试 1 的幂等兜底；绝不重复 init）
+// 确保线程池以无参 init()（本机硬件并发数）就绪（测试 1 的幂等兜底；绝不重复 init）
 bool ensure_pool() {
     auto& pool = runtime::get_pool();
     if (!pool.is_initialized()) {
-        pool.init(4, true, 8);
+        pool.init();
     }
     return pool.is_initialized();
 }
@@ -503,7 +507,18 @@ DEBUG_TEST_F(parallel_inference_fixture, t3_interop_degradation_and_intraop_effe
     v2.set_postprocess_config(make_detect_post_config());
     DEBUG_EXPECT_EQ(v2.intraop_subtasks(), static_cast<size_t>(4));
 
+    // T4c：切块数改由 core::decide_intraop 决策（静态阈值已删），且「不并行」时整节点
+    // 走真单线程（连 gemm_mt 也关，见 conv2d_operator.cpp 拒绝分支）。本用例要的是
+    // 「intra-op 接线真的生效」⇒ 喂单位成本 + 实测加速比样本让它稳定走决策并行路径，
+    // 观测面相应改用 intraop_op_stats（块执行器）而不是 intraop_gemm_stats
+    // （gemm_mt 只在 blocks==1 的旧语义下才会出现，T4c 已不再走那条路）。
     AI::neural_network::core::reset_intraop_gemm_stats();
+    AI::neural_network::core::reset_intraop_sched_stats();
+    AI::neural_network::core::reset_intraop_op_stats();
+    AI::neural_network::core::feed_work_sample(
+        AI::neural_network::core::intraop_op_kind::conv2d, 1000, 100000);
+    AI::neural_network::core::feed_speedup_sample(
+        AI::neural_network::core::intraop_op_kind::conv2d, 3.0);
 
     auto res = v2.predict(make_input(7));
     DEBUG_EXPECT_TRUE(res.ok());
@@ -516,13 +531,14 @@ DEBUG_TEST_F(parallel_inference_fixture, t3_interop_degradation_and_intraop_effe
     DEBUG_EXPECT_EQ(st.inline_node_executions, static_cast<uint64_t>(4));
     DEBUG_EXPECT_EQ(st.intraop_subtasks, static_cast<size_t>(4));
 
-    // intra-op 接线生效：驱动线程上的卷积 GEMM 走了行块并行
-    const auto gs = AI::neural_network::core::get_intraop_gemm_stats();
-    DEBUG_EXPECT_TRUE(gs.parallel_calls > 0);
-    DEBUG_EXPECT_TRUE(gs.peak_blocks >= 2);
+    // intra-op 接线生效：驱动线程上的卷积走了算子内并行（决策器 → 块执行器）
+    const auto os = AI::neural_network::core::get_intraop_op_stats(
+        AI::neural_network::core::intraop_op_kind::conv2d);
+    DEBUG_EXPECT_TRUE(os.parallel_calls > 0);
+    DEBUG_EXPECT_TRUE(os.peak_blocks >= 2);
     print(MES::_inf,
           "<test_parallel_inference> intra-op：并行调用={}，回退={}，块数峰值={}",
-          gs.parallel_calls, gs.fallback_calls, gs.peak_blocks);
+          os.parallel_calls, os.fallback_calls, os.peak_blocks);
 }
 
 // ==============================================================================

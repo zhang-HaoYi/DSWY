@@ -98,7 +98,7 @@ double golden_f16(const float* A, int lda,
 runtime::thread_pool& ensure_pool() {
     auto& pool = runtime::get_pool();
     if (!pool.is_initialized()) {
-        pool.init(4, true, 8);
+        pool.init();
     }
     return pool;
 }

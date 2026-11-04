@@ -280,26 +280,30 @@ ON 轨（`cache_half_`）且 `core::gemm_f16_native_available()`（AVX-512 档�
 - **回退与 OFF 轨**：无 AVX-512 / env 关断 / `autocast=0` 时 `f16_route` 恒 false，走 P2-D unpack+fp32 / 原 fp32 路径（C1）。
 - **dX 不接**：`grad_col = Wᵀ·dy` 的操作数是权重与 dY（均无 half 存储），half 路线无收益且引入权重/dY 量化，保持 fp32 `gemm_mt` 不动。
 
-### 5.7 T4b：算子内多线程内核（按输出空间列切分）
+### 5.7 T4b/T4c：算子内多线程内核（按输出空间列切分）+ 宽度决策器
 
-> 方案：`docs/compose/plans/2026-11-01-infer-v1v2-parallel-and-onnx-protocol.md` §6 T4b。
+> 方案：`docs/compose/plans/2026-11-01-infer-v1v2-parallel-and-onnx-protocol.md` §6 T4b / T4c。
 > 公共块执行器：[../core/intraop_parallel.md](../core/intraop_parallel.md)（`core::run_intraop_blocks`）。
+> 宽度决策器（T4c 取代静态阈值）：[../core/intraop_scheduler.md](../core/intraop_scheduler.md)。
 
 **触发条件**：`core::intraop_subtasks() > 1`。该值是**线程局部**提示，由 V2 帧执行器按
 `DAGNode::num_subtasks` 用 `core::intraop_subtask_scope` 包住节点 forward（`src/AI/neural_network/inference/parallel_inference_engine.cpp:315`）；
 V1 推理链与训练链缺省 0 ⇒ 本段整段不进，**零开销、零行为变化**（C1）。
 
-**切分方式**（`src/AI/neural_network/operators/conv2d_operator.cpp:83-205` 论证 + 内核，
-`:332-377` 接线）：把本批 `N` 个样本 × `Hout` 行的输出展开成 `N*Hout` 个**行单元**
+**切分方式**（`src/AI/neural_network/operators/conv2d_operator.cpp:83-215` 论证 + 内核）：
+把本批 `N` 个样本 × `Hout` 行的输出展开成 `N*Hout` 个**行单元**
 （每单元 = 一整行输出 = `Wout` 个空间列），块 = 一段连续行单元；每个块在自己的**列区间**
-`[oh0*Wout, oh1*Wout)` 内完成 im2col → GEMM → +bias 三段（`conv_col_slice`，`:136`）。
+`[oh0*Wout, oh1*Wout)` 内完成 im2col → GEMM → +bias 三段（`conv_col_slice`，`:142`）。
 块间输出列区间互不重叠 ⇒ 无共享写、无归约、无汇总步骤。
 
-| 参数 | 位置 | 含义 |
+**切几块 / 要不要并行（T4c：静态阈值已删除）**：由决策器给出，接线在 `:341-399`：
+
+| 步骤 | 位置 | 含义 |
 |---|---|---|
-| `kConvColMinColsPerBlock = 256` | `:116` | 每块最小空间列数（压过池提交/收割开销） |
-| `col_blocks = choose_intraop_blocks(N*Hout, min_units, hint)` | `:339-344` | `min_units = max(1, 256/Wout)` |
-| 块数 >= 2 ⇒ 并行；否则走原单线程路径 | `:346-379` | 切不出块时把提示留给 `gemm_mt` 的 M 行块 |
+| `decide_intraop(wd)` | `:358` | `work_units = N·M·Hout·Wout·K`（MAC 数）、`total_units = N·Hout`、`hint = intraop_subtasks()`；hint <= 1 时**不询问决策器**（零开销面，C1） |
+| `sched.blocks >= 2` ⇒ 并行 | `:385` | `run_intraop_decided(sched, block_hint=0, …)`：按列切块 + 逐块计时 + 学习实测加速比 |
+| 否则 ⇒ 单线程 | `:392-399` | `note_intraop_decision` 记账 → `intraop_serial_timer` 采**真实单线程成本** → `intraop_subtask_scope(0)` 清零提示 → 原单线程路径 |
+| 旧静态阈值 | **已删除** | `kConvColMinColsPerBlock = 256` 列（原 `:116`）与 `choose_intraop_blocks` 调用一并移除 |
 
 **为什么按空间列（GEMM 的 N 维）切**：推理卷积的 `M = out_channels` 常常只有 16~64，
 M 维切分块数被 M 卡死（`gemm_mt` 的行块还受微核 M=8 对齐下限约束）；而空间维动辄上万列。
@@ -310,8 +314,12 @@ M 维切分块数被 M 卡死（`gemm_mt` 的行块还受微核 M=8 对齐下限
 
 **与 `gemm_mt` 的双重并行（二选一，绝不叠加）**：
 
-- 块数 >= 2：块体以 `block_hint = 0` 运行 ⇒ 块内 `core::gemm()` 走单线程内核，不再二次切 M（`:370`）；
-- 块数 == 1：整段走原单线程路径，提示保持 ⇒ `gemm()` → `gemm_mt` 按 M 行块切分。
+- 块数 >= 2：块体以 `block_hint = 0` 运行 ⇒ 块内 `core::gemm()` 走单线程内核，不再二次切 M（`:385`）；
+- 块数 == 1（T4c：决策判「不值得并行」）：整段走原单线程路径，拒绝分支用
+  `intraop_subtask_scope(0)` **把提示一并清零** ⇒ `gemm_mt` 也不开。
+  依据是实测：@160 上「全拒绝但保留 `gemm_mt`」为 **1.070**（M 行块在小图上净亏 7%），
+  清零后回到 ≈1.000。V1 / 训练链（hint <= 1）本就走该路径且提示恒 0，行为与 T4b 之前
+  逐字相同（C1）。
 
 **池任务上下文退化（死锁防护）**：块执行器检测到 `runtime::in_pool_task()`（V2 帧内
 inter-op 把节点投进池里跑）时**退化为单线程内联执行**并计 `intraop_op_stats.fallback_in_pool`，
@@ -345,15 +353,44 @@ inter-op 把节点投进池里跑）时**退化为单线程内联执行**并计 
 **结论：CPU 后端下 intraop 宽度应与输入尺寸/每算子工作量匹配，@160 不建议开启**；
 DX12 主战场的判定留 T5。
 
-**已知限制（待 T4c）**：@160 的净退步 **2.7~5.9%**（1.059 / 1.027 / 1.044）是如实登记的限制，
-而非可忽略的噪声——这类小块因**每块工作量过小、块派发/收割临界路径开销盖过节省**而净退步。
-T4b 用的是**静态经验阈值**（`conv2d_operator.cpp:116` 的
-`kConvColMinColsPerBlock = 256` 列 / `pooling_operator.cpp:650` 的 `kPoolMinElemsPerBlock = 2048`
-元素 / `concat_operator.cpp:55` 的 `kConcatMinElemsPerBlock = 16384` 元素）。**T4c** 将在
-`AI/neural_network` 内新写「线程池薄封装 + 负载滑窗」的并行宽度决策器（**不复用**旧
-`AI::network::core::bitmap_manager`，只借鉴其构造：算子内/间共用同一 runtime 池、高负载按窗口
-均值削减并行度、空闲时用瞬时值激进恢复，并纳入算子规模与在途帧数），**取代静态阈值**。
-@320/@640/合成档的收益（0.989 / 0.990 / 0.950 / 0.565）作为 T4c 的对照基线。
+**T4c 成对实测（本轮验收，官方直出 yolov8n / R8 主档，V2 引擎、在途 1、同进程逐轮交替）**：
+**采样日期 2026-11-03 22:23–22:29、机器负载 6.8~8.3%**、CPU = AMD Ryzen 9 9955HX 16C/32T、
+AVX-512、池 32 线程；命令 `bench_inference_v1v2 --graphs official --tiers intraop
+--input-hw <H> --latency-frames <F> --rounds <R> --intraop <N>`。
+
+> 口径（R12）：性能读数须带采样日期与机器负载；禁止跨窗口比较——下表与上面 T4b 表
+> 分属 2026-11-03 与 2026-11-02 两个窗口，只各自与自己窗口内的 1.0 比，不相减。
+
+| 输入 | intraop 宽 | 帧数×轮 | p50 base→wide | ratio（<1 = 净收益） | 采样日期 + 时刻 |
+|---|---|---|---|---|---|
+| 160 | 4 | 60×3 | 141.13 → 140.57 ms | **0.996**（T4b 对照 1.059） | 2026-11-03 22:23:29 |
+| 160 | 8 | 60×3 | 140.37 → 139.67 ms | **0.995**（对照 1.027） | 2026-11-03 22:24:30 |
+| 160 | 16 | 60×3 | 140.82 → 139.97 ms | **0.994**（对照 1.044） | 2026-11-03 22:25:29 |
+| 320 | 8 | 20×2 | 544.33 → 544.33 ms | **1.000**（对照 0.989） | 2026-11-03 22:26:37 |
+| 320 | 16 | 20×2 | 544.73 → 543.80 ms | **0.998**（对照 0.990） | 2026-11-03 22:27:45 |
+| 640 | 8 | 6×1（验证档） | 2267.12 → 2237.9 ms | **0.987**（对照 0.950） | 2026-11-03 22:29:20 |
+| 合成小图（对照档） | 4 | 4×1 | 11.22 → 4.44 ms | **0.396（省 60.4%）**（对照 0.565） | 2026-11-03 22:29:22 |
+
+**判读（如实）**：
+
+- **@160 头号验收达成**：三档 0.996 / 0.995 / 0.994 全部 ≤ 1.0（T4b 是 1.059 / 1.027 / 1.044
+  的净退步）。@160 的决策分布：`decisions=13926`、`parallel_calls=182/326/127`、
+  `rej_grain≈9800`、`rej_not_worth≈3900` —— 小块被判 `grain`、加速比不够的被判
+  `not_worthwhile`，正是「不该并行时别并行」。
+- **@640 仍是净省**（0.987，T4b 0.950）：`parallel_calls=550/1650`，大层的实测加速比过门槛
+  被保留；比 T4b 少赚约 1.7pp，是 `kMinSpeedup=1.25` 门槛的取舍（取 1.3 会掉到 0.995）。
+- **@320 与 1.0 打平**（1.000 / 0.998，T4b 0.989 / 0.990）：该档加速比正好落在门槛附近，
+  部分调用被关；净效应是「不赚不亏」，无退步。
+- **合成档反而更好**（0.396，T4b 0.565）：小图的实测加速比 3~8×，闸门不干预，
+  且拒绝分支不再空跑 `gemm_mt`。
+- **观测依据**：每档末尾的 `[BENCH-INTRAOP-SCHED]` 行给出决策数/并行数/拒绝原因分布/
+  三个滑窗均值（见 [../core/intraop_scheduler.md](../core/intraop_scheduler.md) §6）。
+- **过程留档**：决策器第一版（单位成本取自并行路径）@160 是 1.145；加「单线程探针 +
+  实测加速比闸门」后才达标，标定组与前后数字见 intraop_scheduler.md §6.4。
+
+**T4c 后的边界（如实登记）**：@320 的 0.989→1.000 与 @640 的 0.950→0.987 属于门槛取舍下的
+收益让渡（两档都仍 ≤1.0 或净省）；若要两头都要，需要按档位/形状分层的门槛（非目标，留待后续）。
+DX12 主战场的判定仍留 T5。
 
 **观测面**：`core::get_intraop_op_stats(core::intraop_op_kind::conv2d)`
 → `parallel_calls / fallback_calls / fallback_in_pool / peak_blocks`。

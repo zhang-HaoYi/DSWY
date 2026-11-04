@@ -203,11 +203,11 @@ static Tensor make_frame_input(uint64_t frame_id) {
     return Tensor({1u}, {static_cast<float>(frame_id)});
 }
 
-// 确保池以 4 核心线程就绪（测试 1 会先以未初始化态跑；此处兜底幂等）
+// 确保池就绪（无参 init() = 本机硬件并发数；测试 1 会先以未初始化态跑，此处兜底幂等）
 static bool ensure_pool() {
     auto& pool = runtime::get_pool();
     if (!pool.is_initialized()) {
-        pool.init(4, true, 8);
+        pool.init();
     }
     return pool.is_initialized();
 }

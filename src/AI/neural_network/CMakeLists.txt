@@ -11,12 +11,14 @@ set(AI_NN_RUNTIME_SOURCES
     runtime/dag_builder.cpp
 )
 
-# Neural Network 核心计算模块（GEMM + CPU 路由 + 算子内多线程块执行器）
+# Neural Network 核心计算模块（GEMM + CPU 路由 + 算子内多线程块执行器 + T4c 宽度决策器）
 set(AI_NN_CORE_SOURCES
     core/gemm.cpp
     core/cpu_dispatch.cpp
     core/operator_base.cpp
     core/intraop_parallel.cpp
+    # T4c：负载/规模感知的算子内并行宽度决策器（取代 conv2d/pooling/concat 三处静态阈值）
+    core/intraop_scheduler.cpp
 )
 
 # Neural Network 版本路由模块

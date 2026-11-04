@@ -14,6 +14,9 @@
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/core/gemm.h"
 #include "AI/neural_network/core/intraop_parallel.h"
+// T4c：算子内并行宽度由「负载/规模感知决策器」给出（decide_intraop/run_intraop_decided/
+// note_intraop_decision），取代旧的静态列阈值
+#include "AI/neural_network/core/intraop_scheduler.h"
 #include "AI/neural_network/core/fp16.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/conv2d_shader.h"
@@ -113,7 +116,10 @@ void p2d_unpack(const core::aligned_vector<uint32_t>& words, size_t n, float* ds
 //   fallback_in_pool），绝不“提交 + 同步等待”（那会 worker 占线等自己派发的任务 ⇒
 //   死锁）。退化后数值结果不变（同一切分、只是串行算完）。
 
-constexpr long long kConvColMinColsPerBlock = 256;  ///< 每块至少 256 个空间列
+// T4c：旧的静态阈值 `kConvColMinColsPerBlock = 256`（每块至少 256 个空间列）已删除——
+// 它只看形状、不看负载与实测开销，是 @160 单帧延迟净退步的根因之一。切块数现由
+// `core::decide_intraop` 按「实测单位工作量耗时 + 实测派发/收割开销 + 当前负载」给出
+// （见 core/intraop_scheduler.h 与 docs/开发手册/ai/neural_network/core/intraop_scheduler.md）。
 
 struct ConvColBlockCtx {
     const float* in = nullptr;      ///< 输入 [N, C, H, W]（连续）
@@ -329,21 +335,30 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
     const float* Wmat = weight_.value().data();
     const float* bias = bias_.value().data();
 
-    // ── T4b：算子内多线程内核（按输出空间列切分；论证见本文件「T4b：conv2d 算子内
-    //    多线程内核」段）──
-    // 判据：只有提示 > 1 且空间维能切出 ≥2 块才进并行路径；否则**整段走下面的原单线程
-    // 路径**（把提示留给 gemm() → gemm_mt 的 M 行块切分）。提示 <= 1（缺省 0 =
-    // V1 / 训练链）时这里零开销、零行为变化（C1）。
+    // ── T4c：算子内并行宽度由「负载/规模感知决策器」给出（按输出空间列切分；论证见
+    //    本文件「conv2d 算子内多线程内核」段）──
+    // 判据：只有提示 > 1 才询问决策器（hint <= 1 = V1 / 训练链 / num_subtasks 缺省 0
+    // ⇒ 零开销、零行为变化，C1）；决策器给出 blocks（1 = 不值得并行）后：
+    //   · blocks >= 2：按输出空间列切块跑并行内核（块内 block_hint = 0，不与 gemm_mt
+    //     叠加）；
+    //   · blocks == 1：整段走下面的拒绝分支，intraop_subtask_scope(0) 关掉线程局部提示 ⇒ 连 gemm_mt 一并关（二选一：T4c 后 gemm_mt 无入口）。
+    // 旧的静态阈值（每块 ≥256 空间列）已删除，阈值语义内化为决策器的
+    // 「每块最少工作量 + 实测派发/收割开销」判据（见 core/intraop_scheduler.h）。
     const int intraop_hint = static_cast<int>(core::intraop_subtasks());
-    int col_blocks = 1;
+    core::intraop_decision sched;
     if (intraop_hint > 1) {
         const long long units = static_cast<long long>(N) * static_cast<long long>(Hout);
-        const long long min_units = (std::max)(
-            1LL, kConvColMinColsPerBlock / static_cast<long long>((std::max)(1, Wout)));
-        col_blocks = core::choose_intraop_blocks(units, min_units, intraop_hint);
+        core::intraop_work_desc wd;
+        wd.kind = core::intraop_op_kind::conv2d;
+        // 归一化工作量 = MAC 数：N * M * Hout * Wout * K（K = Cin*k*k）
+        wd.work_units = units * static_cast<long long>(Wout) * static_cast<long long>(M) *
+                        static_cast<long long>(K);
+        wd.total_units = units;
+        wd.hint = intraop_hint;
+        sched = core::decide_intraop(wd);
     }
 
-    if (col_blocks >= 2) {
+    if (sched.blocks >= 2) {
         ConvColBlockCtx ctx;
         ctx.in = input.data();
         ctx.out = out_buf.data();
@@ -363,19 +378,26 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
         ctx.K = K;
         ctx.col_size = col_size;
         ctx.units = static_cast<int>(N) * Hout;
-        ctx.blocks = col_blocks;
+        ctx.blocks = sched.blocks;
         std::atomic<bool> gemm_failed{false};
         ctx.failed = &gemm_failed;
 
-        core::run_intraop_blocks(col_blocks, /*block_hint=*/0,
-                                 core::intraop_op_kind::conv2d, &conv_col_block, &ctx);
+        core::run_intraop_decided(sched, /*block_hint=*/0, &conv_col_block, &ctx);
         if (gemm_failed.load(std::memory_order_relaxed)) {
             return mylib::result<Tensor>::failure(
                 mylib::error_code::invalid_argument,
                 "Conv2dOperator::forward: gemm 失败（算子内多线程内核）");
         }
     } else {
-        // ── 原单线程路径（V1 / 训练链 / 空间维太小；逐位不变）──
+        core::note_intraop_decision(sched);   // 拒绝路径记账（hint <= 1 时 sched 保持缺省、不计）
+        // ── T4c 两条拒绝分支语义（hint <= 1 时两者都是空操作 / 无副作用，C1 不变）──
+        // ① 单线程成本采样：这是决策器**唯一**的真实单线程成本来源（并行路径测出的
+        //    单位成本被并发争用污染，不能用来估单线程），用于算实测加速比；
+        // ② 决策判「不值得并行」⇒ 本节点整段真单线程，连 gemm_mt 也一并关掉——
+        //    实测 hint>1 时 gemm_mt 在小图上净亏 ~7%（@160 全拒绝档 1.070），见手册。
+        core::intraop_serial_timer serial_time(sched);
+        core::intraop_subtask_scope no_inner(0);
+        // ── 原单线程路径（V1 / 训练链 / 决策器判定不值得并行；逐位不变）──
         core::aligned_vector<float> col_buf(col_size, 0.0f);
 
         // 逐样本 im2col + GEMM

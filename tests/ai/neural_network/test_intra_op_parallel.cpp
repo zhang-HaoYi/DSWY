@@ -23,6 +23,9 @@
 #include "AI/neural_network/operators/concat_operator.h"
 #include "AI/neural_network/core/gemm.h"
 #include "AI/neural_network/core/intraop_parallel.h"
+// T4c：切块数由 core::decide_intraop 决策（静态阈值已删）；用例用它的采样钩子
+// （feed_work_sample / reset_intraop_sched_stats）把形状稳定推进决策并行路径
+#include "AI/neural_network/core/intraop_scheduler.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/registry/builtin_registry.h"
 
@@ -105,11 +108,11 @@ bool bitwise_equal(const Tensor& a, const Tensor& b) {
                        a.size() * sizeof(float)) == 0;
 }
 
-// 确保线程池已以 ≥4 核心线程初始化（幂等；绝不二次 init）
+// 确保线程池已初始化（无参 init() = 本机硬件并发数；幂等；绝不二次 init）
 bool ensure_pool() {
     auto& pool = runtime::get_pool();
     if (!pool.is_initialized()) {
-        pool.init(4, true, 8);
+        pool.init();
     }
     return pool.is_initialized();
 }
@@ -216,6 +219,12 @@ DEBUG_TEST_F(intraop_fixture, conv2d_intraop_matches_single_thread) {
         if (ref.size() == 0) continue;
 
         float case_worst = 0.0f;
+        // T4c 适配：切块数改由 core::decide_intraop 给出（旧静态阈值已删）。默认引导
+        // 常量下这些形状会被判「不值得并行」，故每个形状进 hint 循环前用测试钩子喂一个
+        // 单位成本样本并清空滑窗 ⇒ 本形状稳定走决策并行路径（逐位对拍必须真的在并行
+        // 路径上跑才有意义）。hint 0/1 仍走原单线程路径，照常参与对拍。
+        core::reset_intraop_sched_stats();
+        core::feed_work_sample(core::intraop_op_kind::conv2d, 1000, 100000);
         for (const int hint : kHints) {
             Tensor out;
             with_hint(hint, [&] {
@@ -304,6 +313,10 @@ DEBUG_TEST_F(intraop_fixture, pooling_intraop_matches_single_thread) {
         if (ref.size() == 0) continue;
 
         float case_worst = 0.0f;
+        // T4c 适配：切块数由决策器给出（静态阈值已删）；喂单位成本样本 + 清空滑窗，
+        // 让本形状稳定走决策并行路径（理由同 conv2d 用例的同名注释）。
+        core::reset_intraop_sched_stats();
+        core::feed_work_sample(core::intraop_op_kind::pooling, 1000, 100000);
         for (const int hint : kHints) {
             const Tensor out = forward_once(hint);
             float d = 0.0f;
@@ -403,6 +416,11 @@ DEBUG_TEST_F(intraop_fixture, concat_intraop_matches_single_thread) {
         if (ref.size() == 0) continue;
 
         float case_worst = 0.0f;
+        // T4c 适配：切块数由决策器给出（静态阈值已删）。concat 的默认单位成本是
+        // 0.2 ns/元素，这批形状（≤131k 元素）serial 只有 1.6~26 µs ⇒ 必被判 grain；
+        // 喂单位成本样本 + 清空滑窗后才能稳定走决策并行路径（理由同 conv2d 用例）。
+        core::reset_intraop_sched_stats();
+        core::feed_work_sample(core::intraop_op_kind::concat, 1000, 100000);
         for (const int hint : kHints) {
             const Tensor out = forward_once(hint);
             float d = 0.0f;

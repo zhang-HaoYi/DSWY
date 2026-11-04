@@ -13,6 +13,9 @@
 #include "AI/neural_network/operators/pooling_operator.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/core/intraop_parallel.h"
+// T4c：算子内并行宽度由「负载/规模感知决策器」给出（decide_intraop/run_intraop_decided/
+// note_intraop_decision），取代旧的静态元素阈值
+#include "AI/neural_network/core/intraop_scheduler.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/pooling_shader.h"
 // intra-op 提示（core::intraop_subtasks，线程局部）
@@ -647,7 +650,13 @@ inline const char* k_pooling_backward_backend_gate_msg =
 // 线程局部 intra-op 提示：池化自身不调 gemm，但块体仍以 block_hint=0 显式置位
 // （与 conv2d 同口径），保证「块内不再派生并行」这条不变量在三类算子上一致。
 
-constexpr long long kPoolMinElemsPerBlock = 2048;  ///< 每块至少 2048 个输出元素
+// T4c：旧的静态阈值 `kPoolMinElemsPerBlock = 2048`（每块至少 2048 个输出元素）已删除——
+// 它只看形状、不看负载与实测开销，@160 下会切出「每块工作量 ≈ 几 µs」的碎片块（派发/
+// 收割开销盖过节省），是单帧延迟净退步的根因之一。切块数现由 `core::decide_intraop`
+// 按「实测单位工作量耗时 + 实测派发/收割开销 + 当前负载」给出：
+//   归一化工作量 work_units = 输出元素数 × k*k（每次输出要扫的窗口元素）；
+//   可切分单元 total_units  = 输出行数 N*C*out_h（切分方式仍按输出行，逐位同源不变）。
+// 见 core/intraop_scheduler.h 与 docs/开发手册/ai/neural_network/core/intraop_scheduler.md。
 
 struct PoolRowBlockCtx {
     const float* in = nullptr;      ///< 输入 [N, C, H, W]
@@ -799,20 +808,28 @@ mylib::result<Tensor> MaxPoolOperator::forward(const Tensor& input) {
     const float* in_data = x_4d.data();
     float* out_data = output.data();
 
-    // ── T4b：算子内多线程内核（按输出行切分；论证见本文件「T4b：pooling 算子内
-    //    多线程内核」段）。提示 <= 1（缺省 0 = V1 / 训练链）时整段走原单线程循环，
-    //    零开销、零行为变化（C1）──
-    int row_blocks = 1;
+    // ── T4c：算子内并行宽度由「负载/规模感知决策器」给出（按输出行切分；论证见
+    //    本文件「pooling 算子内多线程内核」段）。提示 <= 1（缺省 0 = V1 / 训练链 /
+    //    num_subtasks 缺省 0）时**整段不询问决策器**，直接走下面的原单线程循环，
+    //    零开销、零行为变化（C1）。blocks >= 2 才切块并行（块内 block_hint=0），
+    //    blocks == 1 则记账后走原单线程路径 ──
+    core::intraop_decision sched;
     {
         const int hint = static_cast<int>(core::intraop_subtasks());
         if (hint > 1) {
             const long long rows = static_cast<long long>(N) * static_cast<long long>(C) *
                                    static_cast<long long>(out_h);
-            const long long min_rows =
-                (std::max)(1LL, kPoolMinElemsPerBlock / static_cast<long long>((std::max)(1, out_w)));
-            row_blocks = core::choose_intraop_blocks(rows, min_rows, hint);
+            core::intraop_work_desc wd;
+            wd.kind = core::intraop_op_kind::pooling;
+            // 归一化工作量 = 输出元素数 × k*k（每次输出要扫的窗口元素）
+            wd.work_units = rows * static_cast<long long>(out_w) *
+                            static_cast<long long>(k) * static_cast<long long>(k);
+            wd.total_units = rows;
+            wd.hint = hint;
+            sched = core::decide_intraop(wd);
         }
     }
+    const int row_blocks = sched.blocks;
 
     if (row_blocks >= 2) {
         PoolRowBlockCtx ctx;
@@ -830,10 +847,12 @@ mylib::result<Tensor> MaxPoolOperator::forward(const Tensor& input) {
         ctx.rows = static_cast<long long>(N) * static_cast<long long>(C) *
                    static_cast<long long>(out_h);
         ctx.blocks = row_blocks;
-        core::run_intraop_blocks(row_blocks, /*block_hint=*/0,
-                                 core::intraop_op_kind::pooling, &pooling_row_block, &ctx);
+        core::run_intraop_decided(sched, /*block_hint=*/0, &pooling_row_block, &ctx);
     } else {
-        // ── 原单线程路径（V1 / 训练链 / 输出太小；逐位不变）──
+        core::note_intraop_decision(sched);   // 拒绝路径记账（hint <= 1 时 sched 保持缺省、不计）
+        // T4c：单线程成本采样（hint>1 才计时；V1 零开销）——决策器算真加速比的唯一来源
+        core::intraop_serial_timer serial_time(sched);
+        // ── 原单线程路径（V1 / 训练链 / 决策器判定不值得并行；逐位不变）──
         for (size_t n = 0; n < N; ++n) {
             for (size_t c = 0; c < C; ++c) {
                 for (int oh = 0; oh < out_h; ++oh) {
@@ -1428,19 +1447,26 @@ mylib::result<Tensor> AvgPoolOperator::forward(const Tensor& input) {
     const float* in_data = x_4d.data();
     float* out_data = output.data();
 
-    // ── T4b：算子内多线程内核（按输出行切分，与 MaxPool 同构；论证见本文件
-    //    「T4b：pooling 算子内多线程内核」段）。提示 <= 1 时整段走原单线程循环（C1）──
-    int row_blocks = 1;
+    // ── T4c：算子内并行宽度由「负载/规模感知决策器」给出（按输出行切分，与 MaxPool
+    //    同构；论证见本文件「pooling 算子内多线程内核」段）。提示 <= 1 时整段不询问
+    //    决策器、直接走下面的原单线程循环（C1 零开销面）──
+    core::intraop_decision sched;
     {
         const int hint = static_cast<int>(core::intraop_subtasks());
         if (hint > 1) {
             const long long rows = static_cast<long long>(N) * static_cast<long long>(C) *
                                    static_cast<long long>(out_h);
-            const long long min_rows =
-                (std::max)(1LL, kPoolMinElemsPerBlock / static_cast<long long>((std::max)(1, out_w)));
-            row_blocks = core::choose_intraop_blocks(rows, min_rows, hint);
+            core::intraop_work_desc wd;
+            wd.kind = core::intraop_op_kind::pooling;
+            // 归一化工作量 = 输出元素数 × k*k（每次输出要扫的窗口元素）
+            wd.work_units = rows * static_cast<long long>(out_w) *
+                            static_cast<long long>(k) * static_cast<long long>(k);
+            wd.total_units = rows;
+            wd.hint = hint;
+            sched = core::decide_intraop(wd);
         }
     }
+    const int row_blocks = sched.blocks;
 
     if (row_blocks >= 2) {
         PoolRowBlockCtx ctx;
@@ -1458,10 +1484,12 @@ mylib::result<Tensor> AvgPoolOperator::forward(const Tensor& input) {
         ctx.rows = static_cast<long long>(N) * static_cast<long long>(C) *
                    static_cast<long long>(out_h);
         ctx.blocks = row_blocks;
-        core::run_intraop_blocks(row_blocks, /*block_hint=*/0,
-                                 core::intraop_op_kind::pooling, &pooling_row_block, &ctx);
+        core::run_intraop_decided(sched, /*block_hint=*/0, &pooling_row_block, &ctx);
     } else {
-        // ── 原单线程路径（V1 / 训练链 / 输出太小；逐位不变）──
+        core::note_intraop_decision(sched);   // 拒绝路径记账（hint <= 1 时 sched 保持缺省、不计）
+        // T4c：单线程成本采样（hint>1 才计时；V1 零开销）——决策器算真加速比的唯一来源
+        core::intraop_serial_timer serial_time(sched);
+        // ── 原单线程路径（V1 / 训练链 / 决策器判定不值得并行；逐位不变）──
         for (size_t n = 0; n < N; ++n) {
             for (size_t c = 0; c < C; ++c) {
                 for (int oh = 0; oh < out_h; ++oh) {

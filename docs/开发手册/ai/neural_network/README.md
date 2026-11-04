@@ -41,7 +41,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | common | 1 | 0 | 1 |
 | compute | 3 | 2 | 3 |
 | config | 2 | 1 | 2 |
-| core | 12 | 4 | 12 |
+| core | 13 | 5 | 13 |
 | data | 6 | 6 | 6 |
 | gpu（含 shaders） | 19 | 0 | 18 |
 | inference | 7 | 6 | 6 |
@@ -52,7 +52,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | runtime | 4 | 4 | 4 |
 | training | 12 | 8 | 12 |
 | versioning | 10 | 9 | 9 |
-| 合计 | 105 | 67 | 102 |
+| 合计 | 106 | 68 | 103 |
 
 ### 表 2：模块与手册对照（手册即导航）
 
@@ -74,6 +74,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | core | fp16 | fp16.h | [fp16.md](./core/fp16.md) |
 | core | gemm | gemm.h + .cpp | [gemm.md](./core/gemm.md) |
 | core | intraop_parallel | intraop_parallel.h + .cpp | [intraop_parallel.md](./core/intraop_parallel.md) |
+| core | intraop_scheduler | intraop_scheduler.h + .cpp | [intraop_scheduler.md](./core/intraop_scheduler.md) |
 | core | layout | layout.h | [layout.md](./core/layout.md) |
 | core | loss | loss.h | [loss.md](./core/loss.md) |
 | core | network | network.h | [network.md](./core/network.md) |
@@ -185,7 +186,8 @@ AI/neural_network/
 ├── compute/      compute_context.h  compute_device.h  gpu_path_telemetry.h
 ├── config/       config_parser.h  yolov8_presets.h
 ├── core/         aligned_allocator.h  ciou_geometry.h  config.h  cpu_dispatch.h
-│                 fp16.h  gemm.h  layout.h  loss.h  network.h  operator.h  tensor.h
+│                 fp16.h  gemm.h  intraop_parallel.h  intraop_scheduler.h
+│                 layout.h  loss.h  network.h  operator.h  tensor.h
 ├── data/         batch_visualizer.h  dataset.h  detect_dataset.h  letterbox.h
 │                 ndjson_converter.h  ndjson_dataset.h
 ├── gpu/          compute_io.h  gpu_operator.h  gpu_tensor.h
@@ -350,3 +352,4 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 - 2026-10-18 未 GPU 化算子常驻反向任务：operators/ 下 activation/dense/channel_slice/concat/elementwise_add/layout_adaptor/detect_head/attention 八本手册增补「反向 GPU 通道」节；gpu/shaders/ 下 attention/detect_assemble/layout_adaptor/concat 四本增补 fp16/disassemble 变体说明；training/dag_trainer.md 同步 `bwd_gpu_multi` 多输出接线。
 - 2026-11-01 ONNX 协议补全：新增 `versioning/onnx/onnx_export.md`（标准算子图双形态导出，覆盖 `graph_ir` + `standard_exporter` 两个模块），`versioning/checkpoint_io.md` 增补 §3.2 双形态字段、§3.4 metadata 键 `mylib_standard_form`、§5.7 双形态导出。**表 1 与表 2 的计数已按 `include/` `src/` `docs/开发手册/ai/neural_network/` 三处实际文件重新核对**：versioning 行 7/6/7 → 9/8/8，合计 97/60/96 → 99/62/97（表 2 数据行 96 → 98）。口径不变：`.cpp` 列只计被 CMake 收录的实现文件，故 `src/AI/neural_network/operators/operator_registry.cpp`（旧 API 遗留、未收录）不计入——这是表 1 里 operators 行 17 与物理文件数 18 的既有差异，非本次改动引入。
 - 2026-11-01（T3）标准图反向识别：新增 `versioning/onnx/onnx_recognizer.md`（覆盖 `ultralytics_recognizer` 模块：识别规则、与导出侧的对称性、支持面、错误码、skip 语义），`ultralytics_model_loading.md` 增补 §10「库内直读」并更新开头两条路径说明与 §9 源码索引。**表 1 与表 2 计数按实际文件重新盘点**：versioning 行 9/8/8 → 10/9/9，合计 99/62/97 → 100/63/98（表 2 数据行 98 → 99）；§3 文件引入树补 `ultralytics_recognizer.h`，§6 速查表补「标准算子图反向识别」一行。口径不变（`.cpp` 只计 CMake 收录文件）。
+- 2026-11-03（T4c）算子内并行宽度决策器：新增 `core/intraop_scheduler.md`（覆盖 `intraop_scheduler` 模块：决策模型公式、四个滑窗、常量与理由、拒绝原因表、帧上下文自动注入、`MYLIB_INTRAOP_TUNE` 标定、16/32 线程与异构核行为、本轮实测验证结论）。**表 1 与表 2 计数按 `include/`、`src/`、`docs/开发手册/ai/neural_network/` 三处物理清点**：core 行 12/4/12 → 13/5/13，合计 105/67/102 → 106/68/103；§3 引入树 core 行补 `intraop_parallel.h`（T4b 漏记）与 `intraop_scheduler.h`；`operators/{conv2d,pooling,concat}_operator.md` 的静态阈值章节改写为决策器（三处 `k*MinElemsPerBlock` 常量已从源码删除）。口径不变（`.cpp` 只计 CMake 收录文件）。

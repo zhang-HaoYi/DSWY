@@ -190,7 +190,10 @@ private:
     // 帧级并发门（超过 max_concurrent_frames 则阻塞，形成背压）
     mutable std::mutex frame_m_;
     std::condition_variable frame_cv_;
-    size_t active_frames_ = 0;
+    // 在引擎内推进的帧数（含正在跑 run_frame_ 的自己）。原子：T4c 的帧上下文注入要在
+    // **不取 frame_m_** 的情况下读它（驱动循环已持 frame->m，不能在锁内再套 frame_m_
+    // ⇒ 新增锁序面）；增减点仍全部在 frame_m_ 保护下，语义不变。
+    std::atomic<size_t> active_frames_{0};
     // RHI 帧级串行门（T5 前的诚实退化：RHI 下逐算子 submit_and_wait 不能多帧交错）
     std::mutex frame_serial_m_;
 

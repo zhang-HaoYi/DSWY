@@ -41,6 +41,9 @@
 
 #include "AI/neural_network/gpu/gpu_operator.h"
 #include "AI/neural_network/core/gemm.h"          // intra-op 提示（intraop_subtask_scope）
+// T4c：帧上下文注入（intraop_frame_context_scope）——把「在途帧数 + 本轮就绪节点数」
+// 告诉算子内并行宽度决策器（core/intraop_scheduler.h）
+#include "AI/neural_network/core/intraop_scheduler.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 
 #include "runtime/thread_pool.hpp"
@@ -598,12 +601,24 @@ mylib::result<std::vector<Tensor>> ParallelInferenceEngine::run_frame_(
             }
         }
 
+        // ── T4c：帧上下文注入（在跑本轮就绪节点之前）──
+        //   inflight = 引擎当前并发执行中的帧数（active_frames_，含本帧自己；决策器里
+        //              「第 1 帧自身不算负载」⇒ other_frames = inflight-1）；
+        //   ready    = 本轮调度的就绪节点数（自己内联的这一块 + 投池的那些）。
+        // 只是线程局部上下文（RAII：作用域结束即恢复上一层），不跨池等待、不碰
+        // op_guards_[i] → router_m 的锁序；池 worker 在自己的任务里重新注入一份
+        // （线程局部，池 worker 看不到驱动线程的值）。
+        const int inflight = static_cast<int>(active_frames_.load(std::memory_order_relaxed));
+        const int ready_batch = 1 + static_cast<int>(submit.size());
+        core::intraop_frame_context_scope frame_ctx(inflight, ready_batch);
+
         // 投池：fire-and-forget（**不阻塞等待**；嵌套防过载只禁止「提交+等待」）
         if (!submit.empty()) {
             auto& pool = ::runtime::get_pool();
             for (int idx : submit) {
                 try {
-                    pool.submit_lightweight([this, frame, idx]() {
+                    pool.submit_lightweight([this, frame, idx, inflight, ready_batch]() {
+                        core::intraop_frame_context_scope worker_ctx(inflight, ready_batch);
                         complete_node_(frame, idx);
                     });
                     stat_interop_tasks_.fetch_add(1, std::memory_order_relaxed);

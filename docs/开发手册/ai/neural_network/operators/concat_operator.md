@@ -201,24 +201,28 @@ shader 的 binding 约束是 8 个输入槽（binding 0-7）加输出（binding 
 
 `serialize` 产出 `{"dim":N}`。`deserialize` 不是完整 JSON 解析，只查找 `"dim"` 冒号后的整数（支持负号），格式不符或字段缺失时保持原 `dim_` 并返回成功。
 
-### 5.5 T4b：算子内多线程内核（按输出行切分）
+### 5.5 T4b/T4c：算子内多线程内核（按输出行切分）+ 宽度决策器
 
-> 方案 §6 T4b；公共块执行器 [../core/intraop_parallel.md](../core/intraop_parallel.md)。
+> 方案 §6 T4b / T4c；公共块执行器 [../core/intraop_parallel.md](../core/intraop_parallel.md)；
+> 宽度决策器 [../core/intraop_scheduler.md](../core/intraop_scheduler.md)（T4c 取代静态阈值）。
 
 **触发条件**：`core::intraop_subtasks() > 1`（V2 帧执行器按 `DAGNode::num_subtasks` 置位；
 V1/训练链缺省 0 ⇒ 本段整段不进，C1 零变化；`forward` 单输入兼容口不涉及）。
 
-**切分方式**（`src/AI/neural_network/operators/concat_operator.cpp:35-95` 论证 + 内核，
-`:228-266` 接线）：把输出按「行」展开——一行 = 在拼接维 `dim` 上取定 `(p, d)` 后的一整段
+**切分方式**（`src/AI/neural_network/operators/concat_operator.cpp:34-98` 论证 + 内核）：
+把输出按「行」展开——一行 = 在拼接维 `dim` 上取定 `(p, d)` 后的一整段
 连续 `suffix` 个元素（`suffix` = `dim` 之后各维乘积），输出行数 `rows = prefix * total_dim`。
 块 = 一段连续输出行，块内逐行做**一次 `memcpy`**：
 输入 `i` 起点 `= (p*dim_size[i] + d) * suffix`，输出起点 `= r * suffix`。
 
-| 参数 | 位置 | 含义 |
+**切几块 / 要不要并行（T4c：静态阈值已删除）**：
+
+| 步骤 | 位置 | 含义 |
 |---|---|---|
-| `kConcatMinElemsPerBlock = 16384` | `:55` | 每块最小输出元素数 ⇒ `min_rows = max(1, 16384/suffix)` |
-| `row_blocks = choose_intraop_blocks(rows, min_rows, hint)` | `:232-240` | 块数 >= 2 才并行 |
-| 块体 `block_hint = 0` | `:260` | 块内不再派生并行 |
+| `decide_intraop(wd)` | `:253` | `work_units = 输出元素数 = rows × suffix`、`total_units = rows = prefix·total_dim`、`hint`；hint <= 1 时**不询问决策器**（C1 零开销面） |
+| `sched.blocks >= 2` ⇒ 并行 | `:275` | `run_intraop_decided(sched, block_hint=0, …)`：按行切块 + 计时 + 学习加速比 |
+| 否则 ⇒ 单线程 | `:279-281` | `note_intraop_decision` 记账 → `intraop_serial_timer` 采真实单线程成本 → 逐切片单线程复制 |
+| 旧静态阈值 | **已删除** | `kConcatMinElemsPerBlock = 16384` 元素（原 `:55`）与 `choose_intraop_blocks` 调用一并移除 |
 
 **累加顺序**：concat 是纯搬运、**没有任何归约**——每个输出字节只来自唯一一个输入元素，
 `memcpy` 与原逐元素 `=` 赋值的字节完全相同 ⇒ 与单线程**逐位一致**。
@@ -231,19 +235,18 @@ V1/训练链缺省 0 ⇒ 本段整段不进，C1 零变化；`forward` 单输入
 
 **线程局部提示**：块体以 `block_hint = 0` 显式置位（与 conv2d/pooling 同口径）。
 
-**实测**：与 conv2d/pooling 共享受益（同一整帧口径，**采样日期 2026-11-02、机器负载约 8~11%**）；
-完整表格与判读见 [conv2d_operator.md](conv2d_operator.md) §5.7。
+**实测**：与 conv2d/pooling 共享受益（同一整帧口径）。**T4c 后（2026-11-03 窗口）@160 整帧
+0.996/0.995/0.994（intraop 4/8/16），不再退步**；完整表格、采样日期与机器负载见
+[conv2d_operator.md](conv2d_operator.md) §5.7。上一窗口（2026-11-02，T4b 静态阈值）
+的 1.059/1.027/1.044 仅作历史对照，按 R12 禁止跨窗口相减比较。
 
 > 口径（R12）：性能读数须带采样日期与机器负载；禁止跨窗口比较。
 
-**已知限制（待 T4c）**：@160 这类小块净退步 **2.7~5.9%**（1.059 / 1.027 / 1.044，整帧口径，
-见 conv2d §5.7）是如实登记的限制——每块工作量过小、块派发/收割临界路径开销盖过节省。
-T4b 用的是**静态经验阈值**：concat 侧为 `concat_operator.cpp:55` 的
-`kConcatMinElemsPerBlock = 16384` 元素（另两处：conv2d 256 列 / pooling 2048 元素）。**T4c** 将在
-`AI/neural_network` 内新写「线程池薄封装 + 负载滑窗」的并行宽度决策器（**不复用**旧
-`AI::network::core::bitmap_manager`，只借鉴其构造：算子内/间共用同一 runtime 池、高负载按窗口
-均值削减并行度、空闲时用瞬时值激进恢复，并纳入算子规模与在途帧数），**取代静态阈值**。
-@320/@640/合成档的收益（0.989 / 0.990 / 0.950 / 0.565）作为 T4c 的对照基线。
+**T4c 验证结论**：@160 上 concat 的 `serial` 只有几十 µs（0.2 ns/元素），恒被判 `grain`
+拒绝——这正是 T4b 静态阈值（16384 元素就切块）导致的「碎片块」退步根因；@640 上元素数
+够大时仍会并行。整帧口径无法把 concat 单独归因，判据分布见
+[../core/intraop_scheduler.md](../core/intraop_scheduler.md) §6 的 `[BENCH-INTRAOP-SCHED]`
+行（`rej_grain` / `rej_not_worth` 分布）。
 
 **观测面**：`core::get_intraop_op_stats(core::intraop_op_kind::concat)`。
 

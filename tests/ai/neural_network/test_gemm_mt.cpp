@@ -75,11 +75,11 @@ bool near_equal(const float* a, const float* b, size_t n, float tol) {
     return true;
 }
 
-// 确保池以 4 核心线程就绪（测试 1 会先以未初始化态跑；此处兜底幂等）
+// 确保池就绪（无参 init() = 本机硬件并发数；测试 1 会先以未初始化态跑，此处兜底幂等）
 runtime::thread_pool& ensure_pool() {
     auto& pool = runtime::get_pool();
     if (!pool.is_initialized()) {
-        pool.init(4, true, 8);
+        pool.init();
     }
     return pool;
 }
@@ -142,9 +142,9 @@ DEBUG_TEST_F(gemm_mt_fixture, pool_not_initialized_fallback) {
                   << blocks << std::endl;
     }
 
-    // 本用例后为 MT 用例武装池（4 核心线程，块数口径确定）
+    // 本用例后为 MT 用例武装池（无参 init()，块数期望一律按 pool.core_threads() 复算）
     if (!pool.is_initialized()) {
-        pool.init(4, true, 8);
+        pool.init();
     }
     DEBUG_EXPECT_TRUE(runtime::get_pool().is_initialized());
 }
