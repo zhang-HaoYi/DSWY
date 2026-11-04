@@ -18,8 +18,17 @@ protected:
                 {"thread_pool", 128 * 1024}
             }
         });
+
+        // Runtime::init 不接线 RuntimeConfig::core_threads（方案 §3：死配置不接线），
+        // 因此这里显式初始化线程池，供 concurrent_allocation 使用。
+        auto& pool = thread::thread_pool::get_instance();
+        if (!pool.is_initialized()) {
+            pool.init(4, true, 8);
+        }
     }
     void tear_down() override {
+        // 先关线程池（等待任务完成），再关 Runtime 的内存分配器
+        thread::thread_pool::get_instance().shut_down();
         runtime::Runtime::shutdown();
     }
 };

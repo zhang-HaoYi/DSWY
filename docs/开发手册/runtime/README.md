@@ -1,6 +1,6 @@
 # Runtime 模块 开发者手册
 
-> 版本：v1.1.0 | 最后更新：2026-08-29 | 状态：维护中（新增 device / registry 子模块）
+> 版本：v1.2.0 | 最后更新：2026-11-04 | 状态：维护中（线程池计算位图 / 物理核优先定向投递 / 亲和性绑定；新增 CPU 拓扑查询）
 
 ## 📖 文档导航
 
@@ -8,9 +8,9 @@
 |---|------|----------|----------|
 | 1 | [架构与设计哲学](./01_architecture_and_design.md) | 三层架构、模块划分、数据流向 | 架构评审、新人入职 |
 | 2 | [内存池 API 字典](./02_api_memory.md) | MemoryToken / MemoryAllocator / BufferPool / Arena / TypedPool | 所有开发者 |
-| 3 | [线程池 API 字典](./03_api_thread_pool.md) | thread_pool 单例完整接口与初始化参数 | 所有开发者 |
+| 3 | [线程池 API 字典](./03_api_thread_pool.md) | thread_pool 单例完整接口：init 新签名、compute_bitmap、三层定向投递、退化条件表、关闭语义、日志开关 | 所有开发者 |
 | 4 | [集成指南](./04_integration_guide.md) | 模块依赖、CMake 配置、向后兼容 | 高级用户、模块集成 |
-| 5 | [设备能力检测 API 字典](./05_api_device.md) | types / CpuProbe / GpuProbe / GpuProbeService / PerformanceMonitor / query_device | 所有开发者 |
+| 5 | [设备能力检测 API 字典](./05_api_device.md) | types / CpuProbe / cpu_topology / GpuProbe / GpuProbeService / PerformanceMonitor / query_device | 所有开发者 |
 | 6 | [通用注册表 API 字典](./06_api_registry.md) | RegistryValue / KeyValueRegistry / TypeRegistry / registry / thread_registry | 所有开发者 |
 
 ## 🏗️ 快速开始
@@ -29,7 +29,7 @@ int main() {
     });
 
     // 2. 使用线程池
-    auto& pool = runtime::thread::get_pool();
+    auto& pool = runtime::get_pool();   // 兼容旧写法：thread::get_pool()
     auto future = pool.submit([] { return 42; });
     int result = future.get();
 
@@ -63,6 +63,7 @@ include/runtime/
 ├── device/                  # 设备能力检测子模块
 │   ├── types.hpp            # 枚举 + cpu_info / gpu_info / device_info
 │   ├── cpu_info.hpp         # CpuProbe 类
+│   ├── cpu_topology.hpp     # cpu_core_info / cpu_topology / query_topology() / logical_thread_count()
 │   ├── gpu_info.hpp         # GpuProbe / GpuProbeService
 │   ├── performance_monitor.hpp # PerformanceMonitor 性能监视
 │   └── device.hpp           # query_device() / cached_device()
@@ -79,7 +80,8 @@ src/runtime/
 │   ├── buffer_pool.cpp      # 缓冲区池实现
 │   └── arena.cpp            # Arena 实现
 ├── device/                  # 设备能力检测实现（编译目标 runtime_device）
-│   ├── cpu_info.cpp         # CPU 指令集检测
+│   ├── cpu_info.cpp         # CPU 指令集检测 + Linux 物理核数解析
+│   ├── cpu_topology.cpp     # Windows 拓扑（GetLogicalProcessorInformationEx）+ 单源逻辑线程数
 │   ├── gpu_info.cpp         # GPU 可插拔探测服务
 │   ├── performance_monitor.cpp # 性能监视实现
 │   └── device.cpp           # 统一入口实现
@@ -112,10 +114,16 @@ mylib_add_library(
 | 能力 | 状态 | 说明 |
 |------|:----:|------|
 | 线程池核心线程 | ✅ | 条件变量阻塞等待，零 CPU 空转 |
-| 线程池临时扩展 | ✅ | 仅核心线程满载时创建 |
+| 线程池临时扩展 | ✅ | 仅无空闲核心线程时创建；临时线程不绑核，只消费溢出/共享队列，空闲自杀 |
 | 模板化任务提交 | ✅ | 支持任意函数 + 任意参数 |
 | 异步结果获取 | ✅ | task_token<T> 封装 std::future |
 | 轻量级提交 | ✅ | submit_lightweight() 无 promise/future 开销 |
+| 计算位图（物理核优先） | ✅ | compute_bitmap：lp_order 物理核优先序 + lp_class；16C32T 即 0,2,…,30,1,3,…,31 |
+| 核心线程亲和性绑定 | ✅ | 核心线程 i 绑定 lp_order[i]（Windows SetThreadGroupAffinity 单 LP）；任一持久失败整机回退 |
+| 三层定向投递 | ✅ | 物理核空闲 → SMT 兄弟空闲 → 共享溢出 FIFO；提交不阻塞、不拒绝（关闭期除外） |
+| 每任务日志开关 | ✅ | MYLIB_THREAD_POOL_LOG=1/true 恢复；默认关闭，初始化/关闭/异常日志保留 |
+| CPU 拓扑查询 | ✅ | cpu_topology：LP→物理核 / 处理器组 / NUMA / EfficiencyClass，进程内缓存 + 单源逻辑线程数 |
+| 非 Windows 拓扑与绑定 | 🟡 | 接口保留、valid=false 走旧路径；Linux/macOS 实现为 TODO |
 | 内存预算控制 | ✅ | MemoryToken 分层预算管理 |
 | 固定大小块池 | ✅ | BufferPool 适用于 AI 训练缓冲区 |
 | 作用域分配 | ✅ | Arena 批量分配-批量释放 |
@@ -137,5 +145,6 @@ mylib_add_library(
 
 | 版本 | 日期 | 主要变更 |
 |------|------|----------|
+| v1.2.0 | 2026-11-04 | 线程池：新增计算位图 `compute_bitmap`（物理核优先 `lp_order`）、核心线程单 LP 亲和性绑定（Windows）、三层定向投递 + 共享溢出 FIFO、退化路径（拓扑无效/异构/关闭亲和性/任一绑定持久失败）；`init` 追加 `enable_affinity` 参数、无参默认值改为单源 `logical_thread_count()` 并夹紧 + warn、`max_threads=0` 改为按夹紧后 core 推导；每任务日志默认关闭（`MYLIB_THREAD_POOL_LOG`）；device：新增 `cpu_topology`（`query_topology()` / `logical_thread_count()`）并修复 Linux `physical_cores` 恒 1 的解析 bug |
 | v1.1.0 | 2026-08-29 | 新增 device（设备能力检测）与 registry（通用注册表）两个子模块；CMake 集成与导出目标；安装规则更新 |
 | v1.0.0 | 2026-07-26 | 初始发布：内存池 + 线程池统一架构 |

@@ -1,6 +1,6 @@
 # 设备能力检测 API 字典
 
-设备能力检测子模块（`runtime/device`，编译目标 `mylib_runtime_device`）用于跨平台获取 CPU / GPU 能力画像与性能监视参数。CPU 检测依赖 CPUID 与系统运行时特征，GPU 采用可插拔探测抽象（默认无后端不探测，不依赖 RHI），性能监视基于 `std::chrono` 全平台可用。
+设备能力检测子模块（`runtime/device`，编译目标 `mylib_runtime_device`）用于跨平台获取 CPU / GPU 能力画像与性能监视参数。CPU 检测依赖 CPUID 与系统运行时特征，GPU 采用可插拔探测抽象（默认无后端不探测，不依赖 RHI），性能监视基于 `std::chrono` 全平台可用；另有 CPU 拓扑查询（`cpu_topology.hpp`，Windows 实现、非 Windows 返回 invalid），是线程池逻辑线程数与亲和性绑定的单一取数口。
 
 ## 统一入口
 
@@ -144,6 +144,7 @@ public:
 - **ARM / AArch64**：编译器预定义宏（`__ARM_NEON`、`__ARM_FEATURE_SVE` 等）+ Linux `/proc/cpuinfo` 运行时特征位（NEON、FP16、SVE、DotProd 等）。
 - **其它架构**：尽力而为，仅返回基础信息。
 - **物理核心数 / 基准频率 / 硬件线程数**：尽量探测，未知时返回 0。
+- **Linux `physical_cores` 解析修复**：旧实现用 `atol(line + 11)` 直接截取 `/proc/cpuinfo` 的 `physical id` / `core id`，遇 `':'` 即停，两者恒为 0，导致 `physical_cores` 恒为 1。现改为按处理器块解析两个字段、统计去重后的 `(physical id, core id)` 组合数（纯函数 `runtime::device::detail::parse_linux_cpuinfo_physical_cores`，可在 Windows 上单测）；字段缺失时返回 0（表示未知，不再是错误的 1）。只修计数，不做 Linux 拓扑。
 
 ### 使用示例
 
@@ -157,6 +158,132 @@ auto info = dv::CpuProbe::query();
 // info.features 含 dv::cpu_feature::avx2 等
 
 bool has_avx512 = dv::CpuProbe::supports(dv::cpu_feature::avx512f);
+```
+
+---
+
+## CPU 拓扑查询（cpu_topology.hpp）
+
+### 头文件
+
+```cpp
+#include "runtime/device/cpu_topology.hpp"
+```
+
+### 说明
+
+提供线程池所需的硬件拓扑「单一取数口」：逻辑处理器 → 物理核 / 处理器组 / NUMA 节点 / 效率等级，以及全机逻辑处理器总数。
+
+- 依赖仅标准库 + Windows SDK，**不依赖 message / runtime 其它模块**（`runtime_device` 不得反向依赖 `runtime`），因此 `thread_pool.hpp` 不包含本头文件，只通过 `default_core_threads()` 间接取数。
+- 查询结果**进程内缓存一次**（函数内 `static`），后续调用零开销；失败/非 Windows 不抛异常，返回 `valid=false` 的结构。
+
+### 数据结构
+
+```cpp
+namespace runtime::device {
+
+struct cpu_core_info {
+    std::uint32_t core_id = 0;              // 物理核编号（核按最小 LP 升序，0 起连续，等于 cores 下标）
+    std::uint16_t group = 0;                // 处理器组号（非 Windows 恒为 0）
+    std::uint32_t numa_node = 0xFFFFFFFFu;  // 所属 NUMA 节点；未知为 0xFFFFFFFF
+    std::uint8_t efficiency_class = 0;      // Windows EfficiencyClass（值越大性能越高）；未知为 0
+    std::vector<std::uint32_t> lps;         // 组内逻辑处理器下标（升序，范围 [0,64)）
+};
+
+struct cpu_topology {
+    bool valid = false;                     // 查询是否成功（非 Windows / 失败 = false）
+    std::uint32_t logical_threads = 0;      // 全机逻辑处理器总数（跨组求和）
+    std::uint32_t physical_cores = 0;       // 物理核数（= cores.size()）
+    std::uint16_t processor_groups = 1;     // 处理器组数
+    bool heterogeneous = false;             // 不同 efficiency_class 取值种类 > 1
+    std::vector<cpu_core_info> cores;       // 按最小 LP（组内下标）升序
+};
+
+cpu_topology query_topology();              // 进程内缓存；失败/非 Windows 返回 valid=false，不抛异常
+std::uint32_t logical_thread_count();       // 单源逻辑线程数，保证 > 0
+
+}  // namespace runtime::device
+```
+
+### 字段说明
+
+| 字段 | 说明 |
+|------|------|
+| `valid` | Windows 下查询成功且 `logical_threads > 0`、`physical_cores > 0` 时为 true；非 Windows / API 失败为 false（此时 `cores` 为空，`logical_threads` 仍尽力给出） |
+| `logical_threads` | 全机逻辑处理器总数（Windows 为 `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)` 的跨组求和） |
+| `physical_cores` | 物理核数，恒等于 `cores.size()`；16C32T 为 16 |
+| `processor_groups` | Windows 处理器组数（`GetActiveProcessorGroupCount`）；非 Windows 恒为 1 |
+| `heterogeneous` | `cores[].efficiency_class` 的取值种类 > 1 时为 true（大小核判据）；本机全 0 → false |
+| `cores` | 物理核列表，按「最小 LP（组内下标）」升序；16C32T 的 `lps` 形如 `[0,1],[2,3],…,[30,31]` |
+
+`cpu_core_info` 各字段：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `core_id` | `uint32_t` | 物理核编号，按最小 LP 升序，0 起连续，等于 `cores` 下标 |
+| `group` | `uint16_t` | 处理器组号 |
+| `numa_node` | `uint32_t` | 所属 NUMA 节点；未知填 `0xFFFFFFFF` |
+| `efficiency_class` | `uint8_t` | Windows `EfficiencyClass`，值越大性能越高；未知/本机为 0 |
+| `lps` | `vector<uint32_t>` | 该核在所属组内的 LP 下标（升序，`[0,64)`） |
+
+> `lp` 是**组内下标**，不是全局编号。跨组比较/去重时必须用全局键 `group * 64 + lp`（Windows 处理器组恒 64 LP）。
+
+### 数据来源
+
+| 平台 | 数据来源 |
+|------|----------|
+| Windows 物理核 | `GetLogicalProcessorInformationEx(RelationProcessorCore)`：每条记录含 `EfficiencyClass` 与组亲和掩码 |
+| Windows NUMA | `GetLogicalProcessorInformationEx(RelationNumaNode)`：节点号 + 组亲和掩码 → 映射到每个 LP |
+| Windows 逻辑线程 | `GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)`（跨组求和） |
+| Windows 处理器组 | `GetActiveProcessorGroupCount()` |
+| Linux / macOS | `logical_threads` 回退 `std::thread::hardware_concurrency()`（为 0 时兜底 1）；拓扑 `valid=false`、`cores` 为空，实现留 TODO |
+
+### `logical_thread_count()` 的单源语义
+
+全仓逻辑线程总数只从这里取：
+
+- Windows：`GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)`，包含 >64 LP 的多处理器组，比 `std::thread::hardware_concurrency()` 更准；
+- 其它平台 / API 失败：`std::thread::hardware_concurrency()`，为 0 时兜底 1；
+- 保证返回值 > 0，可直接作为线程池无参 `init()` 的默认核心线程数与主核心上限。
+
+线程池侧 `runtime::default_core_threads()` 只是对本函数的转发，不另算一份。
+
+### 异构判定
+
+`heterogeneous = (efficiency_class 的取值种类 > 1)`：
+
+- 只要出现两种及以上 `EfficiencyClass` 即判为异构（大小核），线程池整体退化、不绑核；
+- 单一取值（含全 0）按均质机处理；
+- Win11 24H2+ 部分平台可能统一返回同一值，导致异构漏判——此时按均质机处理，行为安全但不区分大小核；
+- 本机（AMD Ryzen 9 9955HX）实测全部为 0，`heterogeneous=false`。
+
+### 处理器组与 NUMA
+
+- Windows 每个处理器组最多 64 LP；`lps` 与位图 `lp` 一律使用组内下标；
+- `processor_groups > 1` 时 worker 只在自己组内绑定，跨组负载均衡不做优化；
+- NUMA 节点仅记录（`numa_node`），本期不做 NUMA 感知调度；NUMA 映射使用 `RelationNumaNode`（旧式）而非 `RelationNumaNodeEx`，>64 LP / 多 NUMA 节点机上映射可能不完整（本机单节点不受影响）。
+
+### 非 Windows TODO
+
+```cpp
+// TODO(Linux)：解析 /sys/devices/system/cpu/cpuN/topology/thread_siblings_list
+// TODO(macOS)：sysctlbyname("hw.physicalcpu") 取物理核数
+```
+
+非 Windows 分支保留同名接口但返回 `valid=false`、不绑定、线程池走改造前共享队列；本期不实现。
+
+### 使用示例
+
+```cpp
+#include "runtime/device/cpu_topology.hpp"
+
+const auto topo = runtime::device::query_topology();
+if (topo.valid) {
+    // topo.logical_threads / topo.physical_cores / topo.processor_groups
+    // topo.cores[i].lps / .numa_node / .efficiency_class
+}
+
+const std::uint32_t threads = runtime::device::logical_thread_count();  // 恒 > 0
 ```
 
 ---

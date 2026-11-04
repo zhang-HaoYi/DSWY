@@ -13,6 +13,13 @@ mylib_add_simple_test(test_thread       runtime)
 mylib_add_simple_test(test_thread_pool  runtime)
 mylib_add_simple_test(test_thread_pool_lightweight runtime debug_test)
 
+# 线程池计算位图 / 主核心上限 / 亲和性绑定 / 退化路径（T2）
+mylib_add_simple_test(test_thread_pool_affinity runtime runtime_device debug_test)
+
+# 线程池位图分层定向投递（T3）：16 核/SMT 兄弟序列、忙池 1e6 提交、边提交边关、
+# enable_affinity=false 共享队列路径、in_pool_task 嵌套回退
+mylib_add_simple_test(test_thread_pool_dispatch runtime runtime_device debug_test)
+
 # 内存池测试
 mylib_add_simple_test(test_memory_token    runtime_memory runtime debug_test)
 mylib_add_simple_test(test_memory_allocator runtime_memory runtime debug_test)
@@ -34,5 +41,27 @@ add_test(NAME test_runtime_integration COMMAND test_runtime_integration)
 # 设备能力检测测试
 mylib_add_simple_test(test_device runtime runtime_device debug_test)
 
+# CPU 拓扑查询测试（runtime/device/cpu_topology + Linux physical_cores 纯函数）
+mylib_add_simple_test(test_cpu_topology runtime runtime_device debug_test)
+
 # 通用注册表测试
 mylib_add_simple_test(test_registry runtime_registry debug_test)
+
+# ------------------------------------------------------------------------------
+# 线程池基准（T0 基线 / T4 对比）
+# 有意不注册 add_test：基准默认不进 ctest 测试集，避免拖慢常规回归。
+# 手动运行（Release）：
+#   cmake --build build --config Release --target bench_thread_pool
+#   build/tests/Release/runtime/bench_thread_pool.exe
+# 口径：
+#   默认（不设环境变量）        → 每任务日志关闭 = T4 对比的「新默认口径」
+#   MYLIB_THREAD_POOL_LOG=1     → 恢复每任务日志（写入日志文件，非控制台；MES::_log
+#                                 默认仅落盘，控制台需 set_log_enable(true)，且受 MES
+#                                 异步队列上限影响可能丢弃） = 「改造前等价口径」（仅参考）
+#                                 日志文件目录：build/tests/Release/runtime/log
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME bench_thread_pool
+    SOURCES bench_thread_pool.cpp
+    DEPENDS runtime runtime_device
+)

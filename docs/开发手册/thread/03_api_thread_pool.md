@@ -1,3 +1,9 @@
+> **已迁移至 [`runtime/03_api_thread_pool.md`](../runtime/03_api_thread_pool.md)，本页为历史版本。**
+>
+> 线程池已迁到 `runtime` 模块，本页描述的是迁移前（`thread/pool.hpp` + `pool.cpp`）的旧接口，
+> 与现行实现不一致（无 `submit_lightweight`、`init` 参数/默认值不同、无计算位图与亲和性）。
+> 新代码请以 `runtime/03_api_thread_pool.md` 与 `include/runtime/thread_pool.hpp` 为准；本页仅存档供追溯。
+
 # 03 — API 核心字典：线程池
 
 > `pool.hpp` / `pool.cpp` — 单例线程池完整接口

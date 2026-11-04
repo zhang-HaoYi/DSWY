@@ -6,6 +6,7 @@
 //   其它架构                              —— 返回基础信息
 
 #include "runtime/device/cpu_info.hpp"
+#include "runtime/device/cpu_topology.hpp"
 
 #include <thread>
 #include <cstring>
@@ -14,7 +15,6 @@
 #include <string>
 #include <vector>
 #include <algorithm>
-#include <unordered_set>
 #include <cstdint>
 
 #if defined(_WIN32)
@@ -66,27 +66,21 @@ std::size_t detect_physical_cores() {
     }
     return cores;
 #elif defined(__linux__) || defined(__gnu_linux__)
-    // 解析 /proc/cpuinfo，统计唯一的 physical id + core id 组合
+    // 解析 /proc/cpuinfo，统计唯一的 physical id + core id 组合。
+    // 解析逻辑抽成纯函数（runtime::device::detail），可在任意平台单测；
+    // 修复点：旧实现 atol(line + 11) 从字段名后直接取值、遇 ':' 即停，
+    // 导致 physical id / core id 恒为 0 → physical_cores 恒为 1。
     static const char* k_cpuinfo = "/proc/cpuinfo";
     FILE* f = std::fopen(k_cpuinfo, "r");
     if (!f) return 0;
-    char line[256];
-    long phys_id = -1, core_id = -1;
-    std::unordered_set<long long> seen;
-    while (std::fgets(line, sizeof(line), f)) {
-        if (std::strncmp(line, "physical id", 11) == 0) {
-            phys_id = std::atol(line + 11);
-        } else if (std::strncmp(line, "core id", 7) == 0) {
-            core_id = std::atol(line + 7);
-        } else if (line[0] == '\n') {
-            if (phys_id >= 0 && core_id >= 0) {
-                seen.insert((((long long)phys_id) << 32) | (core_id & 0xffffffffLL));
-            }
-            phys_id = core_id = -1;
-        }
+    std::string text;
+    char chunk[4096];
+    std::size_t got = 0;
+    while ((got = std::fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        text.append(chunk, got);
     }
     std::fclose(f);
-    return seen.empty() ? 0 : seen.size();
+    return static_cast<std::size_t>(detail::parse_linux_cpuinfo_physical_cores(text));
 #elif defined(__APPLE__) || defined(__MACH__)
     int count = 0;
     size_t sz = sizeof(count);
