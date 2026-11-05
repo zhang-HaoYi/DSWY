@@ -22,11 +22,18 @@
 #include "AI/neural_network/data/letterbox.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/core/config.h"
+// T4d：异步路径吃算子内并行的取证面（决策器统计 + 块执行器观测 + 线程池就绪）
+#include "AI/neural_network/core/intraop_parallel.h"
+#include "AI/neural_network/core/intraop_scheduler.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/registry/builtin_registry.h"
 
+#include "runtime/thread_pool.hpp"
+#include "message/print.hpp"
+
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -484,6 +491,115 @@ DEBUG_TEST_F(async_fixture, submit_frame_guard_after_stop) {
     async.stop();
     const auto px = make_test_bgr(16, 16);
     DEBUG_EXPECT_EQ(async.submit_frame(px.data(), 16, 16), static_cast<size_t>(0));
+}
+
+// ==============================================================================
+// T6（T4d）：AsyncInferenceEngine 的专用 worker 线程同样吃到算子内并行
+//   取证口径（方案 R13-(4)/(5) 的「异步路径」）：worker 是专用 std::thread
+//   （async_inference_engine.cpp:154），不是池任务 ⇒ 线程局部 intra-op 提示在
+//   worker 上生效、不会被 in_pool_task 判据内联退化；决策器统计 parallel_calls>0。
+//   线性链模式（predict 的非 DAG 分支）——与 T8 的 DAG 分支互补。
+//   断言只增不减：本用例是 T4d 新增，不改动本文件任何既有断言。
+// ==============================================================================
+
+DEBUG_TEST_F(async_fixture, async_worker_thread_eats_intraop) {
+    // 池就绪是「真并行」的前提（未初始化 ⇒ 块执行器如实退化 pool_uninit，
+    // parallel_calls 恒 0）；本文件此前不初始化池，这里只在未初始化时置一次。
+    auto& pool = runtime::get_pool();
+    if (!pool.is_initialized()) {
+        pool.init();
+    }
+    DEBUG_EXPECT_TRUE(pool.is_initialized());
+
+    // ── @320 类形状线性链：conv 3→16 k3s2（320→160）→ conv 16→32 k3s2（160→80）──
+    std::vector<OperatorConfig> cfgs;
+    {
+        OperatorConfig c1;
+        c1.type = "conv2d";
+        c1.params["in_channels"] = 3;
+        c1.params["out_channels"] = 16;
+        c1.params["kernel_size"] = 3;
+        c1.params["stride"] = 2;
+        c1.params["padding"] = 1;
+        cfgs.push_back(c1);
+
+        OperatorConfig c2;
+        c2.type = "conv2d";
+        c2.params["in_channels"] = 16;
+        c2.params["out_channels"] = 32;
+        c2.params["kernel_size"] = 3;
+        c2.params["stride"] = 2;
+        c2.params["padding"] = 1;
+        cfgs.push_back(c2);
+    }
+
+    auto eng = std::make_unique<InferenceEngine>(cfgs);
+    // 确定性权重（可复现；本用例只看「并行真的发生了」，不比对数值基线）
+    {
+        uint32_t s = 0x5EEDu;
+        for (auto& op : eng->operators()) {
+            if (!op) continue;
+            for (auto* p : op->parameters()) {
+                if (!p) continue;
+                auto& v = p->value();
+                for (size_t i = 0; i < v.size(); ++i) {
+                    s = s * 1664525u + 1013904223u;
+                    v.data()[i] =
+                        (static_cast<float>((s >> 8) & 0xFFFF) / 65535.0f - 0.5f) * 0.4f;
+                }
+            }
+        }
+    }
+    PostProcessConfig pcfg;
+    pcfg.decoder = "none";
+    eng->set_postprocess_config(pcfg);
+
+    // ── 确定性输入 1×3×320×320 ──
+    constexpr size_t kC = 3, kHW = 320;
+    uint32_t seed = 4242u;
+    std::vector<float> data(kC * kHW * kHW);
+    for (size_t i = 0; i < data.size(); ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        data[i] = (static_cast<float>((seed >> 8) & 0xFFFF) / 65535.0f - 0.5f) * 2.0f;
+    }
+    const Tensor input({1, kC, kHW, kHW}, data);
+
+    core::reset_intraop_sched_stats();
+    core::reset_intraop_op_stats();
+
+    AsyncInferenceEngine async(std::move(eng), {});
+    DEBUG_EXPECT_TRUE(async.valid());
+
+    int taken = 0;
+    for (int i = 0; i < 3; ++i) {
+        (void)async.submit(input, static_cast<uint64_t>(i));
+        auto got = async.wait_take_result(std::chrono::milliseconds(60000));
+        if (got.has_value() && got->result.ok) ++taken;
+    }
+    DEBUG_EXPECT_EQ(taken, 3);
+
+    const auto st = core::get_intraop_sched_stats();
+    DEBUG_EXPECT_GT(st.decisions, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_GT(st.parallel_calls, static_cast<uint64_t>(0));
+    // worker 非池任务：不得出现 in_pool_task 退化（R13-(4) 的「不内联退化」）
+    DEBUG_EXPECT_EQ(st.reject_reason[static_cast<size_t>(core::intraop_reject::in_pool_task)],
+                    static_cast<uint64_t>(0));
+    const auto os = core::get_intraop_op_stats(core::intraop_op_kind::conv2d);
+    DEBUG_EXPECT_GT(os.parallel_calls, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(os.fallback_in_pool, static_cast<uint64_t>(0));
+
+    print(MES::_inf,
+          "<test_async_inference> T6（T4d 异步路径）AsyncInferenceEngine worker @320："
+          "decisions={} parallel_calls={} rejected={} degraded={} in_pool_reject={} "
+          "peak_blocks={} op_parallel={}",
+          static_cast<unsigned long long>(st.decisions),
+          static_cast<unsigned long long>(st.parallel_calls),
+          static_cast<unsigned long long>(st.rejected_calls),
+          static_cast<unsigned long long>(st.rejected_degraded),
+          static_cast<unsigned long long>(
+              st.reject_reason[static_cast<size_t>(core::intraop_reject::in_pool_task)]),
+          static_cast<unsigned long long>(st.peak_blocks),
+          static_cast<unsigned long long>(os.parallel_calls));
 }
 
 // main 入口（邻测惯例：init 后 ensure_built_in_registered）

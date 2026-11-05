@@ -184,6 +184,12 @@ mylib::result<void> build_dag(const NetworkConfig& config);
 `InferenceEngine` 是 V1 的**语义锚点**。方案 C1 允许重构文件结构（加基类、拆内部实现、整理工具函数），
 但**三处强制同步的语义位置**必须原样保留——它们决定 V1 的延迟、吞吐与可观测行为：
 
+> **C1 修订（R13，2026-11-03 用户裁定，T4d 落地）**：原「`inference_engine.cpp` 零改动、`num_subtasks` 缺省 0」
+> 改为「三锚点 + 输出逐位一致（memcmp）+ 提交/读回次数不变；**允许为算子内并行接线改动 inference_engine.cpp**，
+> 仅限接线所需」。T4d 的接线形态与实测见下方 §5.7。
+> **三锚点不变（2026-11-05 实测）**：工作副本 vs `git show HEAD:` 逐行核对，总行数 **610 = 610**，
+> 下表 7 处 file:line 与内容分毫一致（:293 / :322 / :363 / :373 / :391 / :552 / :600，HEAD = `ec36faef`）。
+
 | # | 强制同步位置 | 代码位置 | 语义（不得改变） |
 |---|--------------|----------|------------------|
 | 1 | **逐算子 `submit_and_wait`** | `src/AI/neural_network/inference/inference_engine.cpp:249`（`execute_dag_forward_`）的**单线程逐算子 for** `:293`；GPU 路径在 `:322` / `:363` 调 `op->forward_device()` | 每个算子一次 GPU 提交并**同步等待**。V1 不开 `begin_batch`，故 RHI `dispatch()` 保持"立即执行 + submit_and_wait"旧语义（`include/rhi/compute_shader.h:196`，单算子同步在 `:733`）。**不得**改成每帧一次批提交 |
@@ -196,7 +202,8 @@ mylib::result<void> build_dag(const NetworkConfig& config);
   的事，**不得**在 V1 路径上做。
 - 基类挂接（`IInferenceEngine`）只抽契约：三处位置、错误文案、输出数值一律不变；因此
   `supports_concurrent_predict()` 对 V1 恒 `false`，`AsyncParallelEngine` 接到 V1 时会把引擎内并发压到 1。
-- V1 的回归网：`test_inference`（17 例）、`test_async_inference`（14 例）——既有断言不得放宽。
+- V1 的回归网：`test_inference`（17 例）、`test_parallel_inference`（**9 例**，含 T4d 新增 T8/T9）、
+  `test_async_inference`（**15 例**，含 T4d 新增 T6；改动前为 14 例，2026-11-05 直跑实测 7→9 / 14→15）——既有断言不得放宽。
 
 > 进程退出期偶发 `0xC0000005`（线程池 × 日志析构竞态）是**既有噪声**，与用例内容无关：
 > 只看 `[  PASSED  ]` 计数判红绿，退出码不作判据（台账：`docs/compose/plans/2026-10-14-fp16-p4-r3-handoff-prompt.md:52`）。
@@ -238,7 +245,7 @@ forward_dag 执行完成后优先收集全部 detect_head 输出；没有 detect
 
 ### 5.4 统一预测与解码
 
-predict / predict_batch / detect 都收敛到 `predict_batch_with_config`：计时（仅前向）→ 按模式前向 → `PostProcessorRegistry` 创建解码器 → decode → 填 detections。
+predict / predict_batch / detect 都走「计时（仅前向）→ 按模式前向 → `PostProcessorRegistry` 创建解码器 → decode → 填 detections」这条链。收敛关系按代码实测（2026-11-05，`inference_engine.cpp`）：**predict_batch**（`:562-566`）与 **detect**（`:494`）转调 `predict_batch_with_config`（`:569` 起）；**predict 单样本**（`:516` 起）**自己**完成 DAG/线性两分支前向与解码（解码在 `:549-557`），不经 `predict_batch_with_config`。
 
 | 细节 | 行为 |
 |------|------|
@@ -257,6 +264,72 @@ save 只面向线性链（DAG 模式 ops_ 为空，直接 save 会写出空算�
 ### 5.6 postprocess 的语义边界
 
 postprocess 把整个 Tensor 拉平当一维类别概率做 softmax。对分类输出（[N] 或 [1,N]）语义正确；对检测特征图也会整体拉平，源码注释注明"本轮以可跑通为准"。⚠️ 检测输出请走 detect/predict + 检测解码器，不要用 postprocess。空张量返回 top_class=-1、confidence=0 且 success。
+
+### 5.7 V1 缺省吃算子内并行（T4d / R13，2026-11-05）
+
+R13-(1)：V1 生产路径**缺省**开启算子内并行，宽度由 T4c 决策器裁剪。以下 file:line 均为 2026-11-05 质量轮逐行打开核对（HEAD `ec36faef1fedaa5c0625e929b17f2faba2272c06`）。
+
+#### 接线形态（`inference_engine.cpp` 仅 2 hunk，6+/6−，总行数 610→610）
+
+| 位置 | 内容 |
+|------|------|
+| `:27` | `#include "AI/neural_network/core/gemm.h"`（`core::intraop_subtask_scope`） |
+| `:28` | `#include <thread>`（`std::thread::hardware_concurrency()` 宽度上限） |
+| `:517`（predict 入口，函数起于 `:516`） | `const core::intraop_subtask_scope v1_hint(static_cast<int>(std::thread::hardware_concurrency()));`，行尾注明 T4d/R13-(1) |
+
+hunk1 是 include 块（两条既有独立注释行内化为行尾注释，腾 2 行，行号零漂移），hunk2 是 predict 入口注释行→hint 行（原注释内移到 `:518` t0 行尾，净 +0 行）。`execute_dag_forward_`（`:249` 起）与 `predict_batch_with_config`（`:569` 起）**零 diff**；两个测试文件纯新增（+116 / +170，0 删除，既有 ASSERT 一行未动）。
+
+#### 作用域与行为边界
+
+- 覆盖：predict 全程 `:516-560` —— DAG 分支 `:521-532`、线性分支 `:533-544`、调用线程内解码 `:549-557` 均在作用域内。
+- 析构恢复：`src/AI/neural_network/core/gemm.cpp:190-196`（ctor 存 `prev_`、dtor 写回），提示是线程局部 `gemm.cpp:159`。
+- `hw==0`（或 1）⇒ `gemm.cpp:191` `(n > 1) ? n : 0` ⇒ **hint=0，等价改动前行为**。
+- 范围边界（如实声明）：`predict_batch`（`:562`）、`predict_batch_with_config`（`:569`）、`detect`（`:494` 转调）**不在**该作用域内——R13 只点名 predict 路径，其余路径仍为 hint=0 旧行为。
+- 宽度裁剪在决策器：算子仅在 `hint>1` 时询问（`conv2d_operator.cpp:347-359`），`decide_intraop`（`core/intraop_scheduler.cpp:477` 起）依次按负载（`:509-528`）、规模/每块最少工作量（`:530-558`）、单线程探针与实测加速比闸门（`:560-586`）裁剪；池任务上下文走**名义宽度**分支（`intraop_scheduler.cpp:498-507`，判据 `nominal_width_context` `:256-260`）。
+
+#### 执行载体实测（bench 两臂，2026-11-05 日志）
+
+bench 两臂均经 `AsyncParallelEngine`（`bench_inference_v1v2.cpp:989`、`:1033`）。V1 `supports_concurrent_predict()==false`（`inference_engine.h:114`）⇒ `dedicated_driver_==false`（`async_parallel_engine.cpp:42-43`）⇒ 帧在**池任务**内执行（`async_parallel_engine.cpp:160-163`）；V2 声明双 true（`parallel_inference_engine.h:140/:143`）⇒ 专用帧线程（日志 `<AsyncParallelEngine> 引擎要求非池驱动线程…`，打印点 `async_parallel_engine.cpp:44-48`；两段日志中该行只出现在 V2 轮次前，V1 轮次前无）。
+
+#### 同步 / 异步两路径实测（2026-11-05 直跑，ASCII CWD=build）
+
+| 用例 | 位置 | 实测原文（2026-11-05，两次运行） |
+|------|------|----------------------------------|
+| T8 同步 V1 predict @320 | `tests/ai/neural_network/test_parallel_inference.cpp:949` | `decisions=6 parallel_calls=4 rejected=2 degraded=0 peak_blocks=23 op_parallel=4 op_fallback_in_pool=0`（两次 parallel_calls 均 4，peak_blocks 23/25） |
+| T6 异步 worker @320 | `tests/ai/neural_network/test_async_inference.cpp:505`（worker `async_inference_engine.cpp:154`） | 首跑 `parallel_calls=1 rejected=5 … in_pool_reject=0 peak_blocks=32 op_parallel=1`，重跑 `parallel_calls=5 rejected=1 … in_pool_reject=0 peak_blocks=32 op_parallel=5` |
+| T9 逐位对拍 @320 | `test_parallel_inference.cpp:997` | 两次 `memcmp_fail=0 elems=204800 max_abs_diff=0.000` |
+
+- `parallel_calls>0`（R13 同步+异步两路径都吃到）与 `in_pool_reject=0`（R13-(4)：worker 是专用线程非池任务，无内联退化）**成立**；计数存在运行间波动（实现轮 11-04 记 T8=5、T6=5，本轮 T8=4/4、T6=1/5），以 `>0` 判据不影响结论。
+- 改动前基线（同日 `qr_prechange_*.log`，HEAD 状态二进制）：`[PASSED] 7 / 14`，无 T8/T6/T9 行；改动后 `[PASSED] 9 / 15`。ctest 8 目标精确锚定两次均 100%（18:43:15 与 19:06:29）。
+
+#### @160 两段式硬门实测（R13-(5)，2026-11-05 干净窗口）
+
+命令两段完全相同：`bench_inference_v1v2 --graphs official --tiers real,latency --input-hw 160`（ASCII CWD=build，未加 `--assert`）。负载 = `Get-Counter '\Processor(_Total)\% Processor Time'` 1s×5 采样（前后各一组）；两段采样窗口内 **无** cmake/MSBuild/bench_thread_pool 等用户重型进程。
+
+| 段 | 状态 | 窗口（2026-11-05） | 负载（前→后，%） | real V1 中位吞吐 | real V1 frame_p50 | latency V1 中位吞吐 | latency V1 frame_p50 |
+|----|------|--------------------|------------------|------------------|-------------------|---------------------|----------------------|
+| seg1 | 改动前（HEAD） | 18:50:35–18:55:45（310s） | 4.3/1.9/6.2/28.4/8.3 → 2.6/1.0/2.9/10.2/5.4 | **6.94**（6.71 6.95 6.94） | 145.770 ms | **6.96**（6.85 6.96 6.97） | 145.751 ms |
+| seg2 | 改动后（工作副本） | 18:59:16–19:04:23（307s） | 3.0/6.1/2.3/4.8/4.3 → 7.5/5.0/4.0/1.7/1.8 | **6.96**（6.83 6.96 6.96） | 145.728 ms | **6.94**（6.94 6.94 6.94） | 145.822 ms |
+
+**seg2/seg1 比值**：real V1 吞吐 **1.0029（+0.29%）**、frame_p50 **0.9997（−0.03%）**；latency V1 吞吐 **0.9971（−0.29%）**、frame_p50 **1.0005（+0.05%）**。对照 V2：real 中位 20.84→21.12（+1.34%，seg1 第 3 轮 17.43 为离群）、latency 7.19→7.17（−0.28%）。段内轮间抖动 seg1 ±1.8% / seg2 ±0.9%。**全部 |Δ| ≤1.4% < ±2% 噪声带 ⇒ 硬门「@160 real 档 V1 读数实测不变」通过。**
+
+> **R12 声明**：上表只在 2026-11-05 18:50–19:04、负载 ≤8.3%（单点 28.4%）窗口内有效。2026-11-04 实现轮窗口（seg1 7.03 → seg2 5.25 fps，−25.3%，与 runtime 基线标定进程重叠）**仅作参照，不与本窗口相减**；本干净窗口未复现该跌落。
+
+#### 真实图一致性（C3 ≤1e-5 逐指标口径，裁决②）
+
+| 指标 | seg1（HEAD，2026-11-05） | seg2（改动后，2026-11-05） | 11-04 窗口（参照） | 判定 |
+|------|--------------------------|----------------------------|--------------------|------|
+| shapes_equal / boxes_equal | 1 / 1 | 1 / 1 | 1 / 1 | **过**（框集合一致，全部窗口成立） |
+| box_max_coord_diff | 9.593e-08 | 0.000e+00 | 1.192e-07 / 1.788e-07 | **过**（均 ≤1e-5） |
+| output_max_abs_diff | **1.717e-05 > 1e-5** | 0.000e+00 | **1.907e-05 / 2.289e-05 均 >1e-5** | **seg1 不过（HEAD 既有基线即超阈）**；seg2 过；该指标跨窗口不稳定 |
+
+原文（`build/T4d_sampling/qr_seg1_official_160.log` / `qr_seg2_official_160.log`）：
+`[BENCH-PARITY] graph=official ran=1 conf_threshold=0.010 output_max_abs_diff=1.717e-05 elems=75600 shapes_equal=1 boxes_equal=1 box_max_coord_diff=9.593e-08 boxes_v1=2 boxes_v2=2`（seg1）；seg2 同行 `output_max_abs_diff=0.000e+00 … box_max_coord_diff=0.000e+00`。实现轮称「均在 C3 内」在 11-04 数字上**算术不成立**（1.907e-05、2.289e-05 均大于 1e-5）；按裁决②如实登记为「HEAD 既有 + 跨窗口不稳」，不改口径。
+
+#### runtime 基线说明
+
+本节全部数据采自 HEAD `ec36faef`（已含 runtime 线程池**全大核位图定向投递**改造 `98a5c65c` 与文档同步 `ec36faef`）。线程池口径按 `docs/开发手册/runtime/03_api_thread_pool.md`（只读）：无参 `init()` 核心线程 = `logical_thread_count()`（本机 32）、亲和性开启、三层定向投递；`in_pool_task()` 在 worker 执行任务期间为 true，消费方据此在池任务内强制串行回退（该手册「任务提交」段）。抽查该手册与 `src/runtime/thread_pool.cpp` 一致（`:95` `default_core_threads` 转 `logical_thread_count()`、`:606` 超限夹紧、`:343/:602` 两条异常文案），**未发现矛盾**；runtime 手册属用户领地，本任务只读不改。
+
 
 ## 6. 完整示例
 

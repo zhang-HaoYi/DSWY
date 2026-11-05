@@ -50,6 +50,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -892,6 +893,175 @@ DEBUG_TEST_F(parallel_inference_fixture, t7_multibranch_concurrent_stress) {
           expected + kInputs, expected, kInputs, kThreads, kRounds, elapsed_ms,
           static_cast<double>(worst_diff), failures.load(), st.peak_nodes_in_flight,
           static_cast<unsigned long long>(st.interop_node_tasks), st.guard_contentions);
+}
+
+// ==============================================================================
+// T8（T4d）：V1 生产路径缺省吃到算子内并行 —— 同步 engine->predict 直跑
+//   取证口径（方案 R13-(5) 的「同步路径」）：InferenceEngine::predict 自己置线程局部
+//   intra-op 提示 ⇒ 算子问 T4c 决策器（decide/note/run_intraop_decided）；
+//   @320 类形状两层 stride2 卷积（320→160→80）在决策器默认常量下应判并行 ⇒
+//   decisions > 0 且 parallel_calls > 0。@160 小块由决策器判「不值得」，不在本用例。
+//   断言只增不减：本用例是 T4d 新增，不改动任何既有断言。
+// ==============================================================================
+
+// @320 类形状线性两层卷积链（decoder=none ⇒ 只比 raw 输出）
+NetworkConfig make_t4d_chain_graph() {
+    NetworkConfig cfg;
+    cfg.name = "t4d_intraop_chain";
+    cfg.version = "1.0";
+    cfg.operator_fusion = false;   // 无 bn/silu：算子集合与配置一一对应
+
+    OperatorConfig c1;
+    c1.type = "conv2d";
+    c1.name = "conv1";
+    c1.params["in_channels"] = 3;
+    c1.params["out_channels"] = 16;
+    c1.params["kernel_size"] = 3;
+    c1.params["stride"] = 2;
+    c1.params["padding"] = 1;
+
+    OperatorConfig c2;
+    c2.type = "conv2d";
+    c2.name = "conv2";
+    c2.params["in_channels"] = 16;
+    c2.params["out_channels"] = 32;
+    c2.params["kernel_size"] = 3;
+    c2.params["stride"] = 2;
+    c2.params["padding"] = 1;
+
+    cfg.operators = {c1, c2};
+    cfg.connections = {{"conv1", "conv2", 0}};
+    return cfg;
+}
+
+// @320 确定性输入（1×3×320×320；LCG，同一 seed 两次调用完全一致）
+Tensor make_t4d_input(uint32_t seed) {
+    constexpr size_t kC = 3, kHW = 320;
+    uint32_t s = seed * 2654435761u + 7u;
+    std::vector<float> data(kC * kHW * kHW);
+    for (size_t i = 0; i < data.size(); ++i) {
+        s = s * 1664525u + 1013904223u;
+        data[i] = (static_cast<float>((s >> 8) & 0xFFFF) / 65535.0f - 0.5f) * 2.0f;
+    }
+    return Tensor({1, kC, kHW, kHW}, data);
+}
+
+DEBUG_TEST_F(parallel_inference_fixture, t8_v1_sync_predict_eats_intraop) {
+    DEBUG_EXPECT_TRUE(ensure_pool());
+
+    InferenceEngine v1;
+    DEBUG_EXPECT_TRUE(v1.build_dag(make_t4d_chain_graph()).ok());
+    PostProcessConfig pc;
+    pc.decoder = "none";
+    v1.set_postprocess_config(pc);
+    fill_deterministic_weights(v1);
+
+    const Tensor input = make_t4d_input(41u);
+    core::reset_intraop_sched_stats();
+    core::reset_intraop_op_stats();
+
+    int ok_frames = 0;
+    for (int i = 0; i < 3; ++i) {
+        auto r = v1.predict(input);
+        DEBUG_EXPECT_TRUE(r.ok());
+        if (r.ok() && r.value().ok) ++ok_frames;
+    }
+    DEBUG_EXPECT_EQ(ok_frames, 3);
+
+    const auto st = core::get_intraop_sched_stats();
+    DEBUG_EXPECT_GT(st.decisions, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_GT(st.parallel_calls, static_cast<uint64_t>(0));
+    const auto os = core::get_intraop_op_stats(core::intraop_op_kind::conv2d);
+    DEBUG_EXPECT_GT(os.parallel_calls, static_cast<uint64_t>(0));
+
+    print(MES::_inf,
+          "<test_parallel_inference> T8（T4d 同步路径）V1 predict @320：decisions={} "
+          "parallel_calls={} rejected={} degraded={} peak_blocks={} op_parallel={} "
+          "op_fallback_in_pool={}",
+          static_cast<unsigned long long>(st.decisions),
+          static_cast<unsigned long long>(st.parallel_calls),
+          static_cast<unsigned long long>(st.rejected_calls),
+          static_cast<unsigned long long>(st.rejected_degraded),
+          static_cast<unsigned long long>(st.peak_blocks),
+          static_cast<unsigned long long>(os.parallel_calls),
+          static_cast<unsigned long long>(os.fallback_in_pool));
+}
+
+// ==============================================================================
+// T9（T4d）：V1 / V2 @320 类形状同输入 —— 原始输出 memcmp 逐位一致
+//   取证口径（R13-(5) 的「V1/V2 输出逐位一致」）：两臂权重由同一检查点回填（逐字节
+//   相同），各跑一次 predict，对 raw 输出张量做 std::memcmp（强于 C3 的 ≤1e-5）。
+//   本用例只增断言、不动 C3 的既有断言。
+// ==============================================================================
+
+DEBUG_TEST_F(parallel_inference_fixture, t9_v1_v2_outputs_memcmp_identical) {
+    DEBUG_EXPECT_TRUE(ensure_pool());
+
+    const NetworkConfig cfg = make_t4d_chain_graph();
+
+    // ── V2：构建 + 填确定性权重 + 落检查点（口径同 C3）──
+    ParallelInferenceEngine v2;
+    DEBUG_EXPECT_TRUE(v2.build_dag(cfg).ok());
+    PostProcessConfig pc;
+    pc.decoder = "none";
+    v2.set_postprocess_config(pc);
+    fill_deterministic_weights(v2);
+    DEBUG_EXPECT_TRUE(total_param_elements(v2) > 0);
+
+    const std::string ckpt = temp_checkpoint_path();
+    DEBUG_EXPECT_TRUE(CheckpointIO::save(v2.operators(), ckpt).ok());
+
+    // ── V1：同配置构建 + 同一份权重回填（逐字节相同）──
+    InferenceEngine v1;
+    DEBUG_EXPECT_TRUE(v1.build_dag(cfg).ok());
+    v1.set_postprocess_config(pc);
+    DEBUG_EXPECT_TRUE(v1.load(ckpt).ok());
+
+    const Tensor input = make_t4d_input(77u);
+    core::reset_intraop_sched_stats();
+
+    auto r1 = v1.predict(input);
+    auto r2 = v2.predict(input);
+    DEBUG_EXPECT_TRUE(r1.ok() && r1.value().ok);
+    DEBUG_EXPECT_TRUE(r2.ok() && r2.value().ok);
+    DEBUG_EXPECT_TRUE(r1.ok() && r2.ok() &&
+                      r1.value().outputs.size() == r2.value().outputs.size());
+
+    size_t compared_elems = 0;
+    size_t memcmp_fail = 0;
+    float worst = 0.0f;
+    if (r1.ok() && r2.ok() && r1.value().ok && r2.value().ok) {
+        for (size_t o = 0; o < r1.value().outputs.size() &&
+                           o < r2.value().outputs.size(); ++o) {
+            const Tensor& a = r1.value().outputs[o];
+            const Tensor& b = r2.value().outputs[o];
+            DEBUG_EXPECT_TRUE(a.size() == b.size());
+            if (a.size() != b.size()) continue;
+            compared_elems += a.size();
+            if (a.size() == 0) continue;
+            if (std::memcmp(static_cast<const void*>(a.data()),
+                            static_cast<const void*>(b.data()),
+                            a.size() * sizeof(float)) != 0) {
+                ++memcmp_fail;
+            }
+            float d = 0.0f;
+            if (max_abs_diff(a, b, d)) worst = std::max(worst, d);
+        }
+    }
+
+    DEBUG_EXPECT_GT(compared_elems, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(memcmp_fail, static_cast<size_t>(0));   // 逐位一致（memcmp == 0）
+
+    const auto st = core::get_intraop_sched_stats();
+    print(MES::_inf,
+          "<test_parallel_inference> T9（T4d 逐位对拍）V1 vs V2 @320：memcmp_fail={} "
+          "elems={} max_abs_diff={:.3e} decisions={} parallel_calls={}",
+          memcmp_fail, compared_elems, static_cast<double>(worst),
+          static_cast<unsigned long long>(st.decisions),
+          static_cast<unsigned long long>(st.parallel_calls));
+
+    std::error_code ec;
+    std::filesystem::remove(ckpt, ec);
 }
 
 // main 入口

@@ -22,10 +22,10 @@
 #include "AI/neural_network/operators/c2f_operator.h"
 #include "AI/neural_network/operators/sppf_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
-// GPU 算子基类：用于 dynamic_cast 下发计算设备（gpu::GpuOperator）
-#include "AI/neural_network/gpu/gpu_operator.h"
-// 静默回退可见化（spec S7 / 计划 Task 7 Step 1）：回退台账
-#include "AI/neural_network/compute/gpu_path_telemetry.h"
+#include "AI/neural_network/gpu/gpu_operator.h"            // GPU 算子基类：用于 dynamic_cast 下发计算设备（gpu::GpuOperator）
+#include "AI/neural_network/compute/gpu_path_telemetry.h"  // 静默回退可见化（spec S7 / 计划 Task 7 Step 1）：回退台账
+#include "AI/neural_network/core/gemm.h"                   // T4d：V1 线程局部算子内并行提示（core::intraop_subtask_scope）
+#include <thread>                                           // T4d：提示宽度上限 = std::thread::hardware_concurrency()
 
 #include <cmath>
 #include <algorithm>
@@ -514,8 +514,8 @@ void InferenceEngine::set_postprocess_config(const PostProcessConfig& config) {
 }
 
 mylib::result<InferenceResult> InferenceEngine::predict(const Tensor& input) {
-    // 前向（DAG 模式用 forward_dag，线性链模式用 forward）
-    auto t0 = std::chrono::high_resolution_clock::now();
+    const core::intraop_subtask_scope v1_hint(static_cast<int>(std::thread::hardware_concurrency()));   // T4d/R13-(1)：V1 生产路径缺省算子内并行（宽度=硬件并发；块数由 T4c 决策器裁剪，三锚点与输出逐位不变）
+    auto t0 = std::chrono::high_resolution_clock::now();   // 前向（DAG 模式用 forward_dag，线性链模式用 forward）
     InferenceResult result;
 
     if (dag_state_ && dag_state_->dag) {
