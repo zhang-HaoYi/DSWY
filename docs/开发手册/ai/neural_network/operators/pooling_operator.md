@@ -323,6 +323,9 @@ first-max、同 `sum/count` 累加）。
 **池任务上下文退化（死锁防护）**：块执行器在 `runtime::in_pool_task()` 内**退化为单线程内联
 执行**并计 `intraop_op_stats.fallback_in_pool`，绝不「提交 + 同步等待」
 （`src/AI/neural_network/core/intraop_parallel.cpp:116-127`）。数值不变。
+> T4d 修复轮（2026-11-05）：池内 hint>1 的**生产调用**已在决策器 `decide_intraop` ②a 判
+> `blocks=1` ⇒ 走算子原单线程路径，不再进执行器；本防线保留给直接调用方（见
+> `../core/intraop_scheduler.md` §6.5）。
 
 **线程局部提示**：池化自身不调 gemm，但块体仍以 `block_hint = 0` 显式置位（与 conv2d 同口径），
 保证「块内不再派生并行」这条不变量在三类算子上一致。

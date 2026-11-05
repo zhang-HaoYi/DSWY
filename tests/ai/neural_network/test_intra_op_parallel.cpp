@@ -7,11 +7,15 @@
 // 2. **形状覆盖**：小/中/大特征图、多通道、多 batch、stride/padding 组合、1×1 卷积、
 //    max/avg 两种池化、concat 的 dim=1/2/3 与多输入（含不等长切片）。
 // 3. **并行档位覆盖**：hint = 0（关闭）/1（缺省单线程）/2/4/8/16，每个算子多档对拍。
-// 4. **池任务内调用不崩不死锁**：在 `runtime::thread_pool` 的任务里以 hint>1 调 forward
-//    ——块执行器检测到 `in_pool_task()` 必须退化为单线程（不得嵌套「提交 + 等待」），
-//    用例带 90s 看门狗，死锁即 `std::_Exit(3)` 而不是挂住 CI。
+// 4. **池任务内调用不崩不死锁**（两面，T4d 修复轮起分工）：
+//    ① 生产路径面：在 `runtime::thread_pool` 的任务里以 hint>1 调 forward ——
+//    决策器第一道闸判 blocks=1、回原单线程路径（不进块执行器、绝不并行）；
+//    ② 块执行器直调面：在池任务里直接调 `run_intraop_blocks(blocks>=2)` ——
+//    块执行器检测到 `in_pool_task()` 必须退化为单线程（不得嵌套「提交 + 等待」）。
+//    两面都带 90s 看门狗，死锁即 `std::_Exit(3)` 而不是挂住 CI。
 // 5. **观测计数自证**：`core::get_intraop_op_stats()` 证明「并行真的发生了」
-//    （peak_blocks ≥ 2）与「池内退化真的被计入」（fallback_in_pool > 0）。
+//    （peak_blocks ≥ 2）与「池内退化真的被计入」（fallback_in_pool > 0，由 ② 的
+//    执行器直调面提供——决策层收口后生产路径不再进执行器，见用例 T4 注释）。
 // 6. **与 AssetSkip 语义无关**：全部用 LCG 合成确定性数据，不依赖 res/ 任何资产。
 //
 // 只跑 CPU，不碰 GPU / RHI（算子 forward 是纯 CPU 路径）。
@@ -457,8 +461,14 @@ DEBUG_TEST_F(intraop_fixture, concat_intraop_matches_single_thread) {
 // ==============================================================================
 // T4：池任务内调用（in_pool_task）—— 不崩、不死锁、结果一致、退化被计数
 //
-// 这是硬约束的运行时证据：块执行器在池任务上下文内**必须**退化为单线程；
-// 若改成「提交 + 同步等待」，worker 会等自己派发的任务 ⇒ 看门狗 90s 后 _Exit(3)。
+// 这是硬约束的运行时证据，T4d 修复轮起分两面（缺一不可）：
+//   ① 生产路径面：池任务内 hint=8 调三个算子 —— 决策器第一道闸判 blocks=1 ⇒
+//      回原单线程路径、根本不进块执行器（fallback_in_pool==0、parallel_calls==0）；
+//   ② 块执行器直调面：池任务内直接调 run_intraop_blocks(8) —— 执行器在池任务
+//      上下文内**必须**退化为单线程（reason=in_pool_task、fallback_in_pool 计入、
+//      块体全量跑完）。若有人把执行器改成「提交 + 同步等待」，worker 会等自己派发的
+//      任务 ⇒ 看门狗 90s 后 _Exit(3)。
+// 决策面（in_pool_task 拒绝计数）由 test_intraop_scheduler T6 单独钉死。
 // ==============================================================================
 
 DEBUG_TEST_F(intraop_fixture, in_pool_task_degenerates_and_never_deadlocks) {
@@ -495,7 +505,7 @@ DEBUG_TEST_F(intraop_fixture, in_pool_task_degenerates_and_never_deadlocks) {
 
     core::reset_intraop_op_stats();
 
-    // ── 池任务内以 hint=8 调用三个算子（池任务上下文 ⇒ 必须退化单线程）──
+    // ── ① 池任务内以 hint=8 调用三个算子（T4d 修复轮：决策层拦下 ⇒ 回原单线程路径）──
     float conv_diff = -1.0f, pool_diff = -1.0f, concat_diff = -1.0f;
     const bool ran = run_in_pool_task_with_watchdog([&]() -> bool {
         bool ok = true;
@@ -519,23 +529,69 @@ DEBUG_TEST_F(intraop_fixture, in_pool_task_degenerates_and_never_deadlocks) {
     DEBUG_EXPECT_GE(concat_diff, 0.0f);
     DEBUG_EXPECT_LE(concat_diff, 1e-5f);
 
-    // 退化确实被计入（死锁防护的可观测证据）
+    // ① 生产路径面：池内 hint=8 由决策器第一道闸拦下（blocks=1 ⇒ 不进块执行器）
     const auto sc = core::get_intraop_op_stats(core::intraop_op_kind::conv2d);
     const auto sp = core::get_intraop_op_stats(core::intraop_op_kind::pooling);
     const auto sk = core::get_intraop_op_stats(core::intraop_op_kind::concat);
-    DEBUG_EXPECT_GT(sc.fallback_in_pool, static_cast<uint64_t>(0));
-    DEBUG_EXPECT_GT(sp.fallback_in_pool, static_cast<uint64_t>(0));
-    DEBUG_EXPECT_GT(sk.fallback_in_pool, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(sc.fallback_in_pool, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(sp.fallback_in_pool, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(sk.fallback_in_pool, static_cast<uint64_t>(0));
     DEBUG_EXPECT_EQ(sc.parallel_calls, static_cast<uint64_t>(0));   // 池内绝不并行
     DEBUG_EXPECT_EQ(sp.parallel_calls, static_cast<uint64_t>(0));
     DEBUG_EXPECT_EQ(sk.parallel_calls, static_cast<uint64_t>(0));
 
+    // ② 块执行器直调面：池任务内直接调 run_intraop_blocks(8) —— T4b 硬约束的运行时
+    //    证据（决策层收口后，执行器的池内防线只服务直接调用方，覆盖不丢）：
+    //    必须退化为单线程内联、fallback_in_pool 计入、全部块在调用线程各跑一次。
+    constexpr int kRawBlocks = 8;
+    std::vector<int> out_c(kRawBlocks, 0), out_p(kRawBlocks, 0), out_k(kRawBlocks, 0);
+    auto raw_body = [](void* raw, int begin, int end) {
+        auto* v = static_cast<std::vector<int>*>(raw);
+        for (int b = begin; b < end; ++b) (*v)[static_cast<size_t>(b)] = b + 1;
+    };
+    core::intraop_run_report rep_c, rep_p, rep_k;
+    const bool ran_direct = run_in_pool_task_with_watchdog([&]() -> bool {
+        rep_c = core::run_intraop_blocks(kRawBlocks, 0, core::intraop_op_kind::conv2d,
+                                         raw_body, &out_c);
+        rep_p = core::run_intraop_blocks(kRawBlocks, 0, core::intraop_op_kind::pooling,
+                                         raw_body, &out_p);
+        rep_k = core::run_intraop_blocks(kRawBlocks, 0, core::intraop_op_kind::concat,
+                                         raw_body, &out_k);
+        return true;
+    }, "T4 池任务内直调块执行器");
+    DEBUG_EXPECT_TRUE(ran_direct);
+    DEBUG_EXPECT_EQ(static_cast<int>(rep_c.reason),
+                    static_cast<int>(core::intraop_fallback::in_pool_task));
+    DEBUG_EXPECT_EQ(static_cast<int>(rep_p.reason),
+                    static_cast<int>(core::intraop_fallback::in_pool_task));
+    DEBUG_EXPECT_EQ(static_cast<int>(rep_k.reason),
+                    static_cast<int>(core::intraop_fallback::in_pool_task));
+    DEBUG_EXPECT_EQ(rep_c.blocks, 1);
+    DEBUG_EXPECT_EQ(rep_p.blocks, 1);
+    DEBUG_EXPECT_EQ(rep_k.blocks, 1);
+    for (int b = 0; b < kRawBlocks; ++b) {
+        DEBUG_EXPECT_EQ(out_c[static_cast<size_t>(b)], b + 1);   // 块体一个不漏
+        DEBUG_EXPECT_EQ(out_p[static_cast<size_t>(b)], b + 1);
+        DEBUG_EXPECT_EQ(out_k[static_cast<size_t>(b)], b + 1);
+    }
+    const auto sc2 = core::get_intraop_op_stats(core::intraop_op_kind::conv2d);
+    const auto sp2 = core::get_intraop_op_stats(core::intraop_op_kind::pooling);
+    const auto sk2 = core::get_intraop_op_stats(core::intraop_op_kind::concat);
+    DEBUG_EXPECT_GT(sc2.fallback_in_pool, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_GT(sp2.fallback_in_pool, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_GT(sk2.fallback_in_pool, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(sc2.parallel_calls, static_cast<uint64_t>(0));   // 池内绝不并行
+    DEBUG_EXPECT_EQ(sp2.parallel_calls, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(sk2.parallel_calls, static_cast<uint64_t>(0));
+
     print(MES::_inf,
           "<test_intra_op_parallel> T4 池任务内调用：conv_diff={:.3e} pool_diff={:.3e} "
-          "concat_diff={:.3e}；退化计数 conv={}/pooling={}/concat={}（0 次并行 ⇒ 无嵌套提交）",
+          "concat_diff={:.3e}；①生产路径 fallback_in_pool=0（决策层拦下）"
+          "②执行器直调 reason={} blocks={} 计入 conv={}/pooling={}/concat={}"
+          "（0 次并行 ⇒ 无嵌套提交）",
           static_cast<double>(conv_diff), static_cast<double>(pool_diff),
-          static_cast<double>(concat_diff), sc.fallback_in_pool, sp.fallback_in_pool,
-          sk.fallback_in_pool);
+          static_cast<double>(concat_diff), core::intraop_fallback_name(rep_c.reason),
+          rep_c.blocks, sc2.fallback_in_pool, sp2.fallback_in_pool, sk2.fallback_in_pool);
 }
 
 // ==============================================================================

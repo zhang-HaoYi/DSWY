@@ -49,36 +49,36 @@ T4b 给 conv2d / pooling / concat 接上算子内多线程内核时，「切几�
 
 | 类型 | 位置 | 说明 |
 |---|---|---|
-| `intraop_work_desc` | `intraop_scheduler.h:86` | 决策输入：`kind` + `work_units`（归一化工作量）+ `total_units`（可切分单元数）+ `hint` |
-| `intraop_reject` | `:97` | 拒绝原因枚举（见 §5.4），`kinds = 9` 为计数哨兵 |
-| `intraop_decision` | `:116` | 决策结果：`blocks` / `reject` / 规模 / 负载 / 预计收益（`serial_ns`、`save_ns`、`overhead_ns`…） |
-| `intraop_serial_timer` | `:211` | RAII：拒绝分支的单线程计时器（唯一真实单线程成本来源；hint<=1 构造即空操作） |
-| `intraop_frame_context_scope` | `:174` | RAII：注入线程局部帧上下文（在途帧数 + 本轮就绪节点数） |
-| `intraop_sched_stats` | `:227` | 观测面快照 |
-| `intraop_sched_tuning` | `:269` | 常量面（手册与测试共用同一份数值） |
+| `intraop_work_desc` | `intraop_scheduler.h:91` | 决策输入：`kind` + `work_units`（归一化工作量）+ `total_units`（可切分单元数）+ `hint` |
+| `intraop_reject` | `:102` | 拒绝原因枚举（见 §5.4），`kinds = 9` 为计数哨兵 |
+| `intraop_decision` | `:122` | 决策结果：`blocks` / `reject` / 规模 / 负载 / 预计收益（`serial_ns`、`save_ns`、`overhead_ns`…） |
+| `intraop_serial_timer` | `:217` | RAII：拒绝分支的单线程计时器（唯一真实单线程成本来源；hint<=1 构造即空操作） |
+| `intraop_frame_context_scope` | `:180` | RAII：注入线程局部帧上下文（在途帧数 + 本轮就绪节点数） |
+| `intraop_sched_stats` | `:233` | 观测面快照 |
+| `intraop_sched_tuning` | `:275` | 常量面（手册与测试共用同一份数值） |
 
 ## 4. API
 
 | 签名 | 位置 | 语义 |
 |---|---|---|
-| `intraop_decision decide_intraop(const intraop_work_desc&)` | `intraop_scheduler.h:143` | **只读**决策：不写统计、不加样本，可反复调用且结果稳定 |
-| `void note_intraop_decision(const intraop_decision&)` | `:147` | 拒绝路径记账（决策数 / 拒绝原因分布 / 负载样本）。**hint<=1 直接返回，不加锁不计数** |
-| `intraop_run_report run_intraop_decided(d, block_hint, fn, ctx)` | `:161` | 记账 + 经 `run_intraop_blocks` 派发 + 逐块计时 + 成功时学加速比；`d.blocks < 2` 时只记账不执行 |
-| `void set_frame_context(int inflight, int ready)` / `frame_context_inflight/ready` | `:169` | 直接读写线程局部帧上下文（测试用） |
-| `class intraop_frame_context_scope(inflight, ready)` | `:174` | RAII 注入，支持嵌套；退出恢复上一层 |
-| `void feed_work_sample(kind, work, elapsed_ns)` | `:192` | 喂**单线程**单位成本样本（`intraop_serial_timer` 析构时也走它） |
-| `void feed_overhead_sample(elapsed_ns)` | `:195` | 喂一次并行调用的派发+收割开销 |
-| `void feed_load_sample(int)` | `:198` | 喂负载瞬时值（测试钩子；生产路径由 `note` 自动喂） |
-| `void feed_speedup_sample(kind, double)` | `:203` | 喂实测加速比（测试钩子；生产路径由 `run_intraop_decided` 自动学习） |
-| `class intraop_serial_timer(d)` | `:211` | 拒绝分支计时：析构时把 `work/elapsed` 喂进该算子成本滑窗 |
-| `intraop_sched_stats get_intraop_sched_stats()` | `:261` | 观测面快照（任意线程可读，加锁取） |
-| `void reset_intraop_sched_stats()` | `:264` | 清空统计**与全部滑窗**（测试确定性复现用；运行期不调） |
-| `const intraop_sched_tuning& intraop_sched_tuning()` | `:278` | 常量面访问器 |
+| `intraop_decision decide_intraop(const intraop_work_desc&)` | `intraop_scheduler.h:149` | **只读**决策：不写统计、不加样本，可反复调用且结果稳定 |
+| `void note_intraop_decision(const intraop_decision&)` | `:153` | 拒绝路径记账（决策数 / 拒绝原因分布 / 负载样本）。**hint<=1 直接返回，不加锁不计数** |
+| `intraop_run_report run_intraop_decided(d, block_hint, fn, ctx)` | `:167` | 记账 + 经 `run_intraop_blocks` 派发 + 逐块计时 + 成功时学加速比；`d.blocks < 2` 时只记账不执行 |
+| `void set_frame_context(int inflight, int ready)` / `frame_context_inflight/ready` | `:175` | 直接读写线程局部帧上下文（测试用） |
+| `class intraop_frame_context_scope(inflight, ready)` | `:180` | RAII 注入，支持嵌套；退出恢复上一层 |
+| `void feed_work_sample(kind, work, elapsed_ns)` | `:198` | 喂**单线程**单位成本样本（`intraop_serial_timer` 析构时也走它） |
+| `void feed_overhead_sample(elapsed_ns)` | `:201` | 喂一次并行调用的派发+收割开销 |
+| `void feed_load_sample(int)` | `:204` | 喂负载瞬时值（测试钩子；生产路径由 `note` 自动喂） |
+| `void feed_speedup_sample(kind, double)` | `:209` | 喂实测加速比（测试钩子；生产路径由 `run_intraop_decided` 自动学习） |
+| `class intraop_serial_timer(d)` | `:217` | 拒绝分支计时：析构时把 `work/elapsed` 喂进该算子成本滑窗 |
+| `intraop_sched_stats get_intraop_sched_stats()` | `:267` | 观测面快照（任意线程可读，加锁取） |
+| `void reset_intraop_sched_stats()` | `:270` | 清空统计**与全部滑窗**（测试确定性复现用；运行期不调） |
+| `const intraop_sched_tuning& intraop_sched_tuning()` | `:284` | 常量面访问器 |
 
 > ⚠️ 名字共存：结构体 `intraop_sched_tuning` 与同名访问器函数 `intraop_sched_tuning()`
 > 共存。头文件里函数声明之后，普通查找里函数名遮蔽同名类型名，.cpp 定义处必须写
 > `const struct intraop_sched_tuning& ...`（elaborated-type-specifier）取回类型
-> （`intraop_scheduler.cpp:382`）。调用方用 `auto` 接返回值即可，不受影响。
+> （`intraop_scheduler.cpp:388`）。调用方用 `auto` 接返回值即可，不受影响。
 
 ## 5. 行为详解
 
@@ -95,13 +95,24 @@ T4b 给 conv2d / pooling / concat 接上算子内多线程内核时，「切几�
 > 落点列的 work_units 指归一化口径语句本身，decide 指同一函数里的 `decide_intraop`
 > 调用行（pooling Max 的 decide 调用在 `pooling_operator.cpp:829`）。
 
-决策顺序（`decide_intraop`，`intraop_scheduler.cpp:477` 起）：
+决策顺序（`decide_intraop`，`intraop_scheduler.cpp:483` 起）：
 
 ```
 ① hint <= 1                     → reject=hint_off，直接返回（不读窗、不加锁；零开销面）
    work<=0 或 total_units<2     → reject=grain
-② 退化上下文（env 关 / 池任务内 / 池未初始化）
-                                 → 给名义宽度 min(hint, total_units)，交给块执行器如实分类
+② 退化上下文
+   ②a 池任务内（in_pool_task 且 env 开）
+                                 → reject=in_pool_task、blocks=1、width_budget=1
+                                   **并行执行不可用是决策的第一道闸**：调用方走拒绝分支
+                                   回原单线程路径（intraop_scheduler.cpp:503-520）。
+                                   T4d 修复轮（2026-11-05）起生效——修前这里也给名义
+                                   宽度，让块执行器在池内单线程内联切块（只有切块开销、
+                                   没有并行收益，且绕过 ③~⑥ 价值闸门，bench @160 V1 臂
+                                   实测 −25.8% 吞吐 / +35% p50）
+   ②b env 关闭 / 池未初始化      → 给名义宽度 min(hint, total_units)，交给块执行器如实
+                                   分类（env_off / pool_uninit；:521-531，判据
+                                   `nominal_width_context` :263-267。env 先于池内，与
+                                   块执行器「env → 池内 → 池未初始化」的判据顺序一致）
 ③ 负载：load_effective = (瞬时 >= 窗口均值) ? ceil(均值) : 瞬时     ← 削减求稳 / 恢复求快
    width_budget = clamp(池线程数 − load_effective, 1, hint)
 ④ 规模：serial_ns = work_units × unit_cost_ns[kind]               ← 单线程成本滑窗均值（或冷启动常量）
@@ -113,15 +124,15 @@ T4b 给 conv2d / pooling / concat 接上算子内多线程内核时，「切几�
    加速比闸门：speedup_mean < min_speedup
                                  → reject=not_worthwhile、blocks=1
    ⑤-机制1 冷启动保护（gate_ready）：加速比窗非空 且 speedup_attempts >= 3 才开闸
-                                 （intraop_scheduler.cpp:580；前 3 次并行尝试不参与闸门，
+                                 （intraop_scheduler.cpp:604；前 3 次并行尝试不参与闸门，
                                    这 3 次只积累样本、不许它们把均值当结论）
    ⑤-机制2 跳过第 1 次冷池唤醒样本：speedup_attempts 计到 1 时不入库
-                                 （intraop_scheduler.cpp:674-684，跳过条件在 :678；
+                                 （intraop_scheduler.cpp:699-709，跳过条件在 :702；
                                    进程首次派块要唤醒沉睡的池线程，ms 级样本会把
                                    kMinSpeedup 闸门一击焊死——2026-11-03 合成档 1 个冷
                                    样本 0.577 → 1.079）
    ⑤-机制3 关闭态每 256 次决策再探索：closed_probe 计满 256 放行一次并行尝试后清零
-                                 （intraop_scheduler.cpp:582-588；防判死后永久锁死，
+                                 （intraop_scheduler.cpp:606-614；防判死后永久锁死，
                                    结论见 §6.4）
 ⑥ 收益闸门：save = serial_ns × (1 − 1/blocks) > safety_factor × overhead_ns
                                  → 否则 reject=not_worthwhile、blocks=1
@@ -181,14 +192,17 @@ speedup = (work_units × 单线程成本滑窗均值) / 实测并行墙钟(total
 | 1 | `hint_off` | hint <= 1（V1 / 训练链 / 未声明 num_subtasks） | `decide` ①（防御；算子侧已跳过） |
 | 2 | `env_off` | `MYLIB_INTRAOP=0` 故障回退 | 名义宽度 → 块执行器回记 |
 | 3 | `pool_uninit` | 线程池未初始化 | 同上 |
-| 4 | `in_pool_task` | 池任务上下文：并行会过载/死锁 ⇒ 退化单线程 | 同上（90s 看门狗用例钉死） |
+| 4 | `in_pool_task` | 池任务上下文：并行会过载/死锁 ⇒ **宽度判 1** | `decide` ②a（`intraop_scheduler.cpp:514-520`；T4d 修复轮起决策层直接判 blocks=1、回原单线程路径，**不再**给名义宽度交块执行器回记；90s 看门狗用例钉死） |
 | 5 | `grain` | 切不出 ≥2 块（每块不足 `min_block_work_ns`） | `decide` ④ |
 | 6 | `load_saturated` | 负载把预算压到 1 条线程 | `decide` ④ |
 | 7 | `not_worthwhile` | 收益闸门不通过，**或**实测加速比 < `kMinSpeedup` | `decide` ⑤/⑥ |
 | 8 | `probe` | 单线程探针：先测一次单线程成本（1 次/算子/进程） | `decide` ⑤ |
 
 `rejected_calls` 统计「判不并行」，`rejected_degraded` 统计「判并行但块执行器退化」
-（两者互斥）；`reject_reason[]` 只累加前者。
+（两者互斥）；`reject_reason[]` 在前者由 `note_intraop_decision` 累加、在后者由
+`run_intraop_decided` 回记累加。T4d 修复轮（2026-11-05）后**池内不再产生
+`rejected_degraded`**——`in_pool_task` 在决策层就判 blocks=1（走前者），`rejected_degraded`
+只剩 env 关闭 / 池未初始化两条名义宽度路径（②b）与「派发中途失败」会产生。
 
 ### 5.5 帧上下文注入（负载是**自动**的）
 
@@ -244,7 +258,10 @@ hardware_concurrency()`、`allow_expand=true`、`max = 2×core`；本机 bench �
 **一次并行调用的走法**（块执行器，`intraop_parallel.cpp`）：调用线程跑块 0（work-sharing，
 少一次往返），块 1..n−1 投池，调用线程阻塞收割；块体入口统一 `intraop_subtask_scope
 (block_hint)`（conv2d/pooling/concat 一律 0 ⇒ 块内不再派生并行）。池任务上下文内**绝不
-提交+等待**，一律内联退化（`fallback_in_pool`），90s 看门狗用例钉死。
+提交+等待**——这是**块执行器层防线**（`intraop_parallel.cpp` in_pool 分支，服务直接
+调用 `run_intraop_blocks` 的调用方与测试），内联退化计入 `fallback_in_pool`，90s 看门狗
+用例钉死；**决策器层**（T4d 修复轮 2026-11-05 起）在 `decide_intraop` ②a 就把池内判成
+blocks=1，生产路径因此根本不再进这条执行器分支（见 §6.5）。
 
 **宽度怎么定**：`width_budget = clamp(core_threads − load_effective, 1, hint)`，
 `blocks = min(grain, total_units, width_budget, hint)`。所以：
@@ -275,13 +292,14 @@ hardware_concurrency()`、`allow_expand=true`、`max = 2×core`；本机 bench �
 | `high_load_compresses_width_budget` | `feed_load_sample(9)` 路径与 `set_frame_context(inflight>1)` 路径都把 budget 从 `threads` 压到 `threads−9`，`peak_width_budget` 留证 |
 | `idle_load_recovers_immediately_from_instant` | 窗口均值仍 2 但瞬时回落 0 ⇒ `load_effective=0`、budget 立刻恢复；尖峰时按 `ceil(mean)` 削减 |
 | `hint_le_1_is_not_counted` | hint 0/1 与默认 `sched` 的 `decisions` 恒 0；hint=8 后 ≥1（V1 零开销面，C1） |
-| `in_pool_task_degenerates_and_never_deadlocks` | 池任务内 hint=8：结果与单线程一致、`fallback_in_pool>0`、`rejected_degraded>0`、`reject_reason[in_pool_task]>0`、`parallel_calls==0`；90s 看门狗 |
+| `in_pool_task_degenerates_and_never_deadlocks` | 池任务内 hint=8：结果与单线程一致（≤1e-5）、决策层 `rejected_calls>0` + `reject_reason[in_pool_task]>0` + **`rejected_degraded==0`**、块执行器 **`fallback_in_pool==0`** / `parallel_calls==0`（根本没要求切块）；90s 看门狗。断言为 T4d 修复轮（②a 语义）改写：修前是「名义宽度 → 执行器回记」的 `rejected_degraded>0` + `fallback_in_pool>0`，执行器层防线改由 T4b T4 用例直调 `run_intraop_blocks` 钉死 |
 | `three_ops_bit_exact_through_decision_path` | conv2d / pooling(max+avg) / concat 各若干形状，喂样本强制并行后与 hint=1 **memcmp 逐位一致**（22 次对拍、非逐位档数 0），且 `parallel_calls>0`、`peak_blocks≥2` |
 | `concurrent_decide_and_feed_are_conserved` | 4 线程 × 200 轮 decide/note/feed：`decisions == rejected == grain == unit_samples == overhead_samples == 800`、`load_samples == 1600`（计数守恒） |
 
-定向 ctest（8 目标，2026-11-03 实测）**100% passed**，`[PASSED]` 计数：
-test_inference 17、test_async_inference 14、test_async_parallel 8、test_parallel_inference 7、
-test_intra_op_parallel 5、test_intraop_scheduler 9、两个 bench smoke 通过。
+定向 ctest（8 目标）**100% passed** 两次留档：T4c 轮 2026-11-03（`[PASSED]` 17 / 14 / 8 /
+7 / 5 / 9）；**T4d 修复轮 2026-11-05**（`[PASSED]` test_inference 17、test_async_inference
+15、test_async_parallel 8、test_parallel_inference 9、test_intra_op_parallel 5、
+test_intraop_scheduler 9，两个 bench smoke 通过）。
 
 > 既有环境噪声：`test_inference` 偶发退出期 `0xC0000005`（线程池×日志析构竞态，改动前
 > 二进制同样复现），判红绿以 `[PASSED]` 计数为准。
@@ -292,6 +310,8 @@ test_intra_op_parallel 5、test_intraop_scheduler 9、两个 bench smoke 通过�
 |---|---|---|
 | `test_intra_op_parallel` T1/T2/T3 | 每个形状进 hint 循环前 `reset_intraop_sched_stats()` + `feed_work_sample(kind,1000,100000)` | 切块数已由决策器给出（静态阈值删除）。默认常量下这些形状会被判「不值得」，喂样本是把它们**稳定推进决策并行路径**的测试钩子；hint 0/1 仍走原单线程路径参与对拍，逐位一致断言一字未动 |
 | `test_parallel_inference` t3 | 观测面由 `intraop_gemm_stats` 改为 `intraop_op_stats`，并喂 cost+speedup 样本 | T4c 后「拒绝 ⇒ 整节点真单线程（连 `gemm_mt` 也关）」「并行 ⇒ `block_hint=0`」，`gemm_mt` 在引擎图里不再出现（二选一的直接后果）；t3 要证明的仍是「intra-op 接线生效」，块执行器统计是同一事实的正确观测面 |
+| `test_intraop_scheduler` T6 | 断言由「执行器回记：`fallback_in_pool>0`、`rejected_degraded>0`」改为「决策层拦下：`rejected_calls>0`、`reject_reason[in_pool_task]>0`、`rejected_degraded==0`、`fallback_in_pool==0`、`parallel_calls==0`」 | **语义修正的跟随意图**（T4d 修复轮 ②a）：池内宽度现在由决策器直接判 1 ⇒ 不再产生「判并行再退化」；新增的两条 `==0` 是比修前**更强**的不切块证据，不是放宽 |
+| `test_intra_op_parallel` T4 | 拆成两面：① 生产路径面（池内 hint=8 调三算子）断言 `fallback_in_pool==0`、`parallel_calls==0`；② **新增**块执行器直调面（池内 `run_intraop_blocks(8)` × 三 kind）断言 `reason==in_pool_task`、`blocks==1`、块体全覆盖、三 kind `fallback_in_pool>0` | 保住 T4b「执行器池内必须退化单线程、绝不提交+等待」的原始意图与覆盖——决策层收口后生产路径不再进执行器分支，该防线只能由直调面钉死；属意图保留而非放宽 |
 
 ### 6.3 成对基准（R12：同进程逐轮交替、带采样日期与机器负载，**禁止跨窗口比较**）
 
@@ -329,6 +349,18 @@ rej_not_worth=1020`；合成 `decisions=368 / parallel_calls=321 / rej_not_worth
 | `minspeedup=1.1` | 1.002 | 0.961 | — | @640 保住，@160 漏进 1.002 |
 | `minspeedup=1.2` | 1.002 | 0.960 | 0.559 | 同上 |
 | **`kMinSpeedup=1.25`（定值）+ 冷启动保护** | 见 §6.3 | 见 §6.3 | 见 §6.3 | 三档折中，写回常量；冷启动保护修掉「1 个冷样本焊死闸门」 |
+
+### 6.5 T4d 修复轮：池内第一道闸（2026-11-05）
+
+**机制修正**：bench 的 V1 臂帧走**池任务**（`async_parallel_engine.cpp:160-163`；V1 `supports_concurrent_predict()==false` ⇒ `dedicated_driver_==false`）⇒ 修前 `decide_intraop` ② 的名义宽度分支（旧 `intraop_scheduler.cpp:498-507`，判据 `nominal_width_context`）在池内直接给 `min(hint, unit_cap)` 块，绕过 ③ 负载 / ④ grain / ⑤ 探针与加速比 / ⑥ 收益全部价值闸门 ⇒ 块执行器在池内**单线程内联切块**（`intraop_parallel.cpp:116-126`，不提交、不等待，但把块体切成 N 段顺序跑完，只有切块开销没有并行收益）⇒ bench official@160 V1 臂 **6.94→5.15 fps（−25.8%）、p50 145.77→196.6 ms（+35%）**（2026-11-05 真二进制实测，两跑自重复 ≤0.12%）。修复 = ②a（`intraop_scheduler.cpp:503-520`）：池内（且 env 开）直接 `blocks=1、width_budget=1、reject=in_pool_task`，调用方走拒绝分支回**原单线程路径**；`nominal_width_context`（`:263-267`）只剩 env 关闭 / 池未初始化两条（②b，行为保持原样）。
+
+**考古结论**：`nominal_width_context` 由 T4c（提交 `eb0b85f8`，2026-11-04）随决策器一起引入，原注释自述「退化上下文……不做收益判定，直接给名义宽度，由块执行器 `run_intraop_blocks` 如实分类（fallback_in_pool / env_off / pool_uninit）」——**纯粹为观测归因服务**；不存在「帧线程预决策后把宽度移交池内执行」的正当用途（`decide_intraop` 与 `run_intraop_decided` 由算子在**同一线程**成对调用，无跨线程移交面）。头文件 `intraop_reject::in_pool_task` 的契约自 T4c 起就写着「并行会过载/死锁 ⇒ **宽度判 1**」（`intraop_scheduler.h` 枚举注释），名义宽度实现与自家文档相悖 ⇒ 本次修复是**契约回归**，不是语义变更。
+
+**测试跟随意图的两处改写**（详见 §6.2 表末两行）：`test_intraop_scheduler` T6 断言改为决策层拦下（新增 `rejected_degraded==0`、`fallback_in_pool==0` 两条**更强**的不切块证据）；`test_intra_op_parallel` T4 拆两面，**新增**块执行器直调面（池内 `run_intraop_blocks(8)`）保住 T4b「执行器池内必须退化单线程」的原始覆盖。
+
+**边界（明确不改）**：池内绝不「提交+等待」的死锁防线留在块执行器（服务直接调用方与 T4 直调面）；env 关闭 / 池未初始化名义宽度保持原样（不在量测面内、无实测退步证据）；锁序、conv2d `block_hint=0` 与 gemm_mt 二选一、V2 帧线程真决策路径不变。**V2 池内节点**（帧内 inter-op 投池的节点，hint=声明值）修后同样在池内判 `blocks=1` ⇒ 走算子原单线程路径（修前是名义宽度内联块体）；两者都是单线程，修后与 V1 语义锚点同路径，`test_parallel_inference` t3/t6/t7 与 ctest 8 目标全绿。
+
+**验证与读数**：ctest 8 目标精确锚定 100%（2026-11-05 两次留档，`[PASSED]` 9/15/9/5/8/17）；A/B 硬门读数（带日期负载）见 `docs/开发手册/ai/neural_network/inference/inference_engine.md` §5.7「机制修正与 A/B 硬门」小节。
 
 ## 7. 常见问题
 

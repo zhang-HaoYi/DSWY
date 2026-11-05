@@ -285,7 +285,7 @@ hunk1 是 include 块（两条既有独立注释行内化为行尾注释，腾 2
 - 析构恢复：`src/AI/neural_network/core/gemm.cpp:190-196`（ctor 存 `prev_`、dtor 写回），提示是线程局部 `gemm.cpp:159`。
 - `hw==0`（或 1）⇒ `gemm.cpp:191` `(n > 1) ? n : 0` ⇒ **hint=0，等价改动前行为**。
 - 范围边界（如实声明）：`predict_batch`（`:562`）、`predict_batch_with_config`（`:569`）、`detect`（`:494` 转调）**不在**该作用域内——R13 只点名 predict 路径，其余路径仍为 hint=0 旧行为。
-- 宽度裁剪在决策器：算子仅在 `hint>1` 时询问（`conv2d_operator.cpp:347-359`），`decide_intraop`（`core/intraop_scheduler.cpp:477` 起）依次按负载（`:509-528`）、规模/每块最少工作量（`:530-558`）、单线程探针与实测加速比闸门（`:560-586`）裁剪；池任务上下文走**名义宽度**分支（`intraop_scheduler.cpp:498-507`，判据 `nominal_width_context` `:256-260`）。
+- 宽度裁剪在决策器：算子仅在 `hint>1` 时询问（`conv2d_operator.cpp:347-359`），`decide_intraop`（`core/intraop_scheduler.cpp:483` 起）依次按**池内第一道闸（②a，`:503-520`）**、负载（`:533-552`）、规模/每块最少工作量（`:554-582`）、单线程探针与实测加速比闸门（`:584-616`）、收益闸门（`:618-630`）裁剪。**T4d 修复轮（2026-11-05，本轮）**：池任务上下文（`in_pool_task()`，bench V1 臂即此）不再走名义宽度分支——`②a` 直接判 `blocks=1`、`reject=in_pool_task`，调用方回**原单线程路径**；名义宽度分支只剩 env 关闭 / 池未初始化（②b，`:521-531`，判据 `nominal_width_context` `:263-267`）。理由与 A/B 硬门实测见下面「机制修正与 A/B 硬门」小节；机制考古与测试改写见 `core/intraop_scheduler.md` §6.5/§6.2。
 
 #### 执行载体实测（bench 两臂，2026-11-05 日志）
 
@@ -300,9 +300,66 @@ bench 两臂均经 `AsyncParallelEngine`（`bench_inference_v1v2.cpp:989`、`:10
 | T9 逐位对拍 @320 | `test_parallel_inference.cpp:997` | 两次 `memcmp_fail=0 elems=204800 max_abs_diff=0.000` |
 
 - `parallel_calls>0`（R13 同步+异步两路径都吃到）与 `in_pool_reject=0`（R13-(4)：worker 是专用线程非池任务，无内联退化）**成立**；计数存在运行间波动（实现轮 11-04 记 T8=5、T6=5，本轮 T8=4/4、T6=1/5），以 `>0` 判据不影响结论。
-- 改动前基线（同日 `qr_prechange_*.log`，HEAD 状态二进制）：`[PASSED] 7 / 14`，无 T8/T6/T9 行；改动后 `[PASSED] 9 / 15`。ctest 8 目标精确锚定两次均 100%（18:43:15 与 19:06:29）。
+- **修复轮直跑（fix 后二进制，2026-11-05 21:10 起，`build/T4d_sampling/fix_test_*.log`）**：T8 `decisions=6 parallel_calls=5 rejected=1 degraded=0 peak_blocks=22 op_parallel=5 op_fallback_in_pool=0`（`peak_blocks` 引自该日志原文，复跑轮间波动 19~22；池内第一道闸不影响同步生产路径：仍走真闸门且真并行）；T6 异步 `decisions=6 parallel_calls=5 rejected=1 degraded=0 in_pool_reject=0 peak_blocks=32 op_parallel=5`；T9 `memcmp_fail=0 elems=204800 max_abs_diff=0.000`。
+- 改动前基线（同日 `qr_prechange_*.log`，HEAD 状态二进制）：`[PASSED] 7 / 14`，无 T8/T6/T9 行；改动后 `[PASSED] 9 / 15`。ctest 8 目标精确锚定：11-05 18:43:15 与 19:06:29 各 100%（后者为陈旧二进制重跑，见防复发规程），**修复轮 2026-11-05 复核 100%**（`fix_ctest8.log`）。
 
-#### @160 两段式硬门实测（R13-(5)，2026-11-05 干净窗口）
+#### 机制修正与 A/B 硬门（T4d 修复轮，2026-11-05）
+
+##### 修了什么（fix 设计，file:line 实开核对）
+
+- **病因**：bench V1 臂帧走**池任务**（`async_parallel_engine.cpp:160-163`；V1 `supports_concurrent_predict()==false` `inference_engine.h:114` ⇒ `dedicated_driver_==false` `async_parallel_engine.cpp:42-43`）⇒ 修前 `decide_intraop` ② 的**名义宽度**分支（旧 `intraop_scheduler.cpp:498-507`，判据 `nominal_width_context`）按 `min(hint, total_units)` 直接给块，绕过③ 负载 / ④ grain / ⑤ 探针与加速比 / ⑥ 收益全部价值闸门 ⇒ `run_intraop_blocks` 池内分支（`intraop_parallel.cpp:116-126`）**单线程内联切块执行**（只有切块开销、没有并行收益）⇒ official@160 V1 臂 **6.94→5.15 fps（−25.8%）、p50 145.77→196.6 ms（+35%）**（2026-11-05 真二进制，两跑自重复 ≤0.12%）。
+- **修法（②a 第一道闸）**：`src/AI/neural_network/core/intraop_scheduler.cpp:503-520` —— 池内（且 env 开）直接 `blocks=1、width_budget=1、reject=in_pool_task`，调用方走拒绝分支回**原单线程路径**；`nominal_width_context`（`:263-267`）只剩 env 关闭 / 池未初始化两条（②b，`:521-531`，行为保持原样）。**名义宽度考古**（T4c `eb0b85f8` 引入、纯为执行器归因服务、头文件 `in_pool_task` 契约本就写「宽度判 1」⇒ 契约回归）、边界与 V2 池内节点影响论证见 `core/intraop_scheduler.md` §6.5。
+- **改动面**：`intraop_scheduler.{h,cpp}` + `test_intraop_scheduler.cpp`（T6）+ `test_intra_op_parallel.cpp`（T4，新增执行器直调面）+ 手册 6 篇；**3 个 T4d 文件与 HEAD 逐字节一致**（`git hash-object` == HEAD blob），`bench_inference_v1v2.cpp` 零改动、断言一字未动。
+
+##### 背靠背 A/B 实测（R12：同日相邻窗口；命令/负载/重型进程随读数）
+
+命令：`bench_inference_v1v2 --graphs official --tiers real,latency --input-hw 160`（@320 抽查 `--tiers real --input-hw 320`；ASCII CWD=build，**未加 `--assert`**）。负载 = `Get-Counter '\Processor(_Total)\% Processor Time'` 3×400ms 均值（段前后各一组）；重型进程正则 `^(cmake|MSBuild|bench_thread_pool|cl|link|devenv|ninja)(\.exe)?$`（区分大小写、锚定），四段均 `heavy_procs=0`。两状态 exe 冻结后直接运行，避免来回重建引入第二变量：`bench_stateA.exe`（21:07:09，sha256 `0969190C…`）、`bench_stateB.exe`（21:12:45，`1F6DD3E6…`）。日志：`build/T4d_sampling/fix_segA.log`、`fix_segB.log`、`fix_segA320.log`、`fix_segB320.log`（头尾各带起止时刻/负载/重型进程行）。
+
+**@160（real,latency；状态 A=pre-T4d 基线、状态 B=T4d+fix，均删 obj→重建→行为自证）**
+
+| 段 | 状态与自证 | 窗口（2026-11-05） | 负载前→后 | real V1 中位吞吐（3 轮） | real V1 p50 | latency V1 中位吞吐 | latency V1 p50 | real V2 中位吞吐 | latency V2 中位吞吐 |
+|----|-----------|--------------------|-----------|--------------------------|-------------|----------------------|-----------------|------------------|---------------------|
+| A | pre-T4d（3 个 T4d 文件←`HEAD~1`、scheduler←pre-fix；自证 `test_parallel_inference` **7** 用例无 T8/T9、`test_async_inference` **14** 用例） | 21:16:31–21:21:32（300.7s） | 4.5%→3% | **6.88**（6.85 6.94 6.88） | 145.935 ms | **6.96**（6.97 6.95 6.96） | 145.626 ms | 20.90（20.90 21.04 20.76） | 7.18（7.18 7.19 7.17） |
+| B | T4d+fix（3 个 T4d 文件←`HEAD`、scheduler←fix；自证 **9/15** 用例 + T8/T6/T9 特征行） | 21:22:33–21:27:47（314.2s） | 3.4%→5.3% | **6.53**（6.88 6.53 6.53） | 147.790 ms | **6.94**（6.92 6.95 6.94） | 145.909 ms | 20.69（11.08 20.69 20.99） | 7.18（7.17 7.18 7.18） |
+
+**比值（B/A）**：real V1 吞吐 **0.949（−5.1%）✗>2%**；real V1 p50 **1.0127（+1.27%）✓**；latency V1 吞吐 0.9971（−0.29%）✓、p50 1.0019（+0.19%）✓；real V2 吞吐 0.9900（−1.00%）✓、p50 1.0064（+0.64%）✓；latency V2 吞吐 1.0000（0.00%）✓、p50 1.0015（+0.15%）✓。对照坏态：修前真 T4d 二进制 real V1 5.15 / p50 196.6 ms（−25.8% / +35%）⇒ 修复把主症候收敛到 −5.1% / +1.3%。parity（结果级门，两边都过）：A `output=1.717e-05 box=9.593e-08 boxes 2/2`；B `output=2.480e-05 box=9.546e-08 boxes 2/2`。
+
+**@320 抽查（`--tiers real --input-hw 320`，防新退步）**
+
+| 段 | 窗口（2026-11-05） | 负载前→后 | V1 中位吞吐（3 轮） | V1 p50 | V2 中位吞吐 | V2 p50 |
+|----|--------------------|-----------|---------------------|--------|-------------|--------|
+| A | 21:29:20–21:37:17（476.7s） | 5.1%→5.2% | **1.80**（1.79 1.80 1.80） | 561.907 ms | **5.41**（5.41 5.41 5.41） | 547.245 ms |
+| B（重跑，见下注） | 21:45:43–21:53:43（479.9s） | 3.6%→3.2% | **1.79**（1.79 1.78 1.81） | 561.537 ms | **5.37**（5.35 5.37 5.45） | 550.859 ms |
+
+比值（B/A）：V1 吞吐 0.9944（−0.56%）、V1 p50 0.9993（−0.07%）、V2 吞吐 0.9926（−0.74%）、V2 p50 1.0066（+0.66%）⇒ **四项全部 |Δ|≤2% 带内**。parity：A `2.289e-05 / box 1.192e-07`、B `4.005e-05 / box 1.192e-07`（框集合均 2/2）。
+> 注：首次 B320 采样随会话结束被终止（后台任务丢失、日志仅存头行）；按防复发三步核验二进制与工作区一致（源 21:09:25 < obj 21:09:52–21:10:54 < exe 21:12:45、scheduler 源 == fix 备份、3 个 T4d 文件 == HEAD blob、自证 9 用例 + 特征行）后原样重跑，即上表 B 段。
+
+##### 硬门判定（R13/R12；**未调整任何断言**）
+
+- **@160 real 档 V1 吞吐 0.949（−5.1%）> ±2% ⇒ 该项硬门未通过 → 按用户裁定（2026-11-05 21:3x）挂起、问题未知、不再背靠背复采**，留待后续（最终质量轮或专项）再查。**其余 @160 七项**（real p50、latency 吞吐+p50、real V2 吞吐+p50、latency V2 吞吐+p50）**与 @320 四项**（V1/V2 吞吐+p50）比值**全部带内**。
+- 线索（并列登记，**不作结论**）：① B 第 1 轮 6.88 与 A 同档、第 2/3 轮 6.53；② 尾部变差（real V1 p95 152→165、p99 154→200，B 单轮 p99 358 ms / e2e p99 1115 ms；B real V2 第 1 轮 11.08 fps / p95 580 ms 离群）；③ latency 档与 V2 各档带内；④ B 窗口紧接 A 与 21:09 构建形成连续负载，疑热/尾部事件但未验证；⑤ **用户推测（未验证，问题未定位）**：可能与 runtime 线程池不成熟有关（长时负载未测 + 已知「尾部并行能力回退」问题）——属 runtime 领域，**本任务不插手、不排查，仅记录**。
+- 机制面（供后续排查参照，非结论）：fix 对每次算子调用只增加 1 次只读决策 + 2 次无竞争互斥锁 + 2 次时钟读（µs 级）与池内 TLS 判据；池内与非池路径的**算术与执行载体均与 pre-T4d 相同**（同走原单线程路径），不足以解释每帧 +7 ms。
+
+##### 生产 V1 影响论证（代码级：@160 走真闸门判拒绝，非池路径不受本修复影响）
+
+- 入口 hint：`src/AI/neural_network/inference/inference_engine.cpp:517`（predict 全程 `:516-560`）。
+- ②a 的触发判据 = `runtime::in_pool_task()`（`intraop_scheduler.cpp:514`）：
+  - **同步直调 predict**（用户线程，非池任务）⇒ 不触发 ⇒ 依次走③ 负载 `:533-552`、④ grain `:554-582`、⑤ 探针与实测加速比闸门 `:584-616`（`kMinSpeedup=1.25`；@160 官方小层实测加速比 0.8~1.0）、⑥ 收益闸门 `:618-630` ⇒ @160 判 `grain/not_worthwhile` ⇒ `blocks=1` ⇒ **原单线程路径（= T4d 前行为）**；@320 判并行由 T8 实测 `parallel_calls=5>0` 印证（`fix_test_parallel_inference.log`）。
+  - **AsyncInferenceEngine**：worker 是专用 `std::thread`（`async_inference_engine.cpp:154`）⇒ 非池 ⇒ 同上；T6 实测 `in_pool_reject=0`、`parallel_calls=5`（`fix_test_async_inference.log`）。
+- 对照（本修复的**唯一直接受影响面**）：bench V1 臂 = AsyncParallelEngine 池任务（`async_parallel_engine.cpp:160-163`）⇒ 池内 ⇒ ②a `blocks=1`。
+- 竞态面：`in_pool_task()` 在**算子调用线程**上求值，`decide_intraop` 与 `run_intraop_decided` 由算子在同线程成对调用 ⇒ 不存在「决策时非池、执行时入池」的窗口。
+
+##### 防复发规程（陈旧 obj 三步；采样/验证小节必做）
+
+任何文件切换/还原（`git show … > file`、`Copy-Item`、手工回写）之后，必须走满三步才允许采样或采读数：
+
+1. **删受影响 TU 的 obj**（或 touch 源）——还原操作会重置/保留 mtime，MSBuild 按 mtime 判 up-to-date 会**只重链不重编**；
+2. **用 build 工具重建**：`cmake --build build --config Release --target <t>`；
+3. **行为自证**：CL tlog / obj / exe 时刻 > 源文件时刻，**且**用例数与特征打印证明状态正确（pre-T4d = `test_parallel_inference` 7 用例、无 T8/T9 行，`test_async_inference` 14 用例；T4d = 9/15 用例且含 T8/T6/T9 特征行）。
+
+本规程由 11-05 诊断轮确立（19:06 的 ctest 与 18:50–19:04 两段读数因陈旧 obj 作废），本轮 A/B 每次状态切换均按此执行并留证（A：源 21:06:05 → obj 21:06:45-47 → exe 21:07:09、自证 7/14；B：源 21:09:25 → obj 21:09:52–21:10:54 → exe 21:10:11–21:12:45、自证 9/15 + 特征行）。
+
+#### 【作废】@160 两段式硬门旧表（11-05 18:50/18:59 段，陈旧 obj）
 
 命令两段完全相同：`bench_inference_v1v2 --graphs official --tiers real,latency --input-hw 160`（ASCII CWD=build，未加 `--assert`）。负载 = `Get-Counter '\Processor(_Total)\% Processor Time'` 1s×5 采样（前后各一组）；两段采样窗口内 **无** cmake/MSBuild/bench_thread_pool 等用户重型进程。
 
@@ -311,20 +368,25 @@ bench 两臂均经 `AsyncParallelEngine`（`bench_inference_v1v2.cpp:989`、`:10
 | seg1 | 改动前（HEAD） | 18:50:35–18:55:45（310s） | 4.3/1.9/6.2/28.4/8.3 → 2.6/1.0/2.9/10.2/5.4 | **6.94**（6.71 6.95 6.94） | 145.770 ms | **6.96**（6.85 6.96 6.97） | 145.751 ms |
 | seg2 | 改动后（工作副本） | 18:59:16–19:04:23（307s） | 3.0/6.1/2.3/4.8/4.3 → 7.5/5.0/4.0/1.7/1.8 | **6.96**（6.83 6.96 6.96） | 145.728 ms | **6.94**（6.94 6.94 6.94） | 145.822 ms |
 
-**seg2/seg1 比值**：real V1 吞吐 **1.0029（+0.29%）**、frame_p50 **0.9997（−0.03%）**；latency V1 吞吐 **0.9971（−0.29%）**、frame_p50 **1.0005（+0.05%）**。对照 V2：real 中位 20.84→21.12（+1.34%，seg1 第 3 轮 17.43 为离群）、latency 7.19→7.17（−0.28%）。段内轮间抖动 seg1 ±1.8% / seg2 ±0.9%。**全部 |Δ| ≤1.4% < ±2% 噪声带 ⇒ 硬门「@160 real 档 V1 读数实测不变」通过。**
+> ⚠️ **本段判读作废**：诊断轮证实 18:50（seg1）与 18:59（seg2）两段二进制**均为 pre-T4d 陈旧 obj**（Copy-Item 保留旧 mtime ⇒ MSBuild 只重链），「seg2=改动后」标签不成立，比值 ≈1 实为同态自比。原判读照录留档，正式硬门以「机制修正与 A/B 硬门」小节为准；`qr_seg1/qr_seg2_official_160.log` 保留。
+
+**seg2/seg1 比值（作废）**：real V1 吞吐 **1.0029（+0.29%）**、frame_p50 **0.9997（−0.03%）**；latency V1 吞吐 **0.9971（−0.29%）**、frame_p50 **1.0005（+0.05%）**。对照 V2：real 中位 20.84→21.12（+1.34%，seg1 第 3 轮 17.43 为离群）、latency 7.19→7.17（−0.28%）。段内轮间抖动 seg1 ±1.8% / seg2 ±0.9%。**全部 |Δ| ≤1.4% < ±2% 噪声带 ⇒ 硬门「@160 real 档 V1 读数实测不变」通过。（此结论作废，见上方更正）**
 
 > **R12 声明**：上表只在 2026-11-05 18:50–19:04、负载 ≤8.3%（单点 28.4%）窗口内有效。2026-11-04 实现轮窗口（seg1 7.03 → seg2 5.25 fps，−25.3%，与 runtime 基线标定进程重叠）**仅作参照，不与本窗口相减**；本干净窗口未复现该跌落。
 
-#### 真实图一致性（C3 ≤1e-5 逐指标口径，裁决②）
+#### 真实图一致性（C3 **结果级**口径，2026-11-05 用户裁定 a；R15③a 不改 gemm）
 
-| 指标 | seg1（HEAD，2026-11-05） | seg2（改动后，2026-11-05） | 11-04 窗口（参照） | 判定 |
-|------|--------------------------|----------------------------|--------------------|------|
-| shapes_equal / boxes_equal | 1 / 1 | 1 / 1 | 1 / 1 | **过**（框集合一致，全部窗口成立） |
-| box_max_coord_diff | 9.593e-08 | 0.000e+00 | 1.192e-07 / 1.788e-07 | **过**（均 ≤1e-5） |
-| output_max_abs_diff | **1.717e-05 > 1e-5** | 0.000e+00 | **1.907e-05 / 2.289e-05 均 >1e-5** | **seg1 不过（HEAD 既有基线即超阈）**；seg2 过；该指标跨窗口不稳定 |
+**门（结果级）**：框集合一致（`shapes_equal=1`、`boxes_equal=1`、`boxes_v1 == boxes_v2`）**且** box 坐标/置信度差 ≤1e-5。**实测 `box_max_coord_diff` 全部 ≤1.788e-07**（11-04/11-05 各窗口、本轮 A/B 两状态：9.593e-08 / 9.546e-08）⇒ C3 在结果级**恒过**，与原始张量差无关。
 
-原文（`build/T4d_sampling/qr_seg1_official_160.log` / `qr_seg2_official_160.log`）：
-`[BENCH-PARITY] graph=official ran=1 conf_threshold=0.010 output_max_abs_diff=1.717e-05 elems=75600 shapes_equal=1 boxes_equal=1 box_max_coord_diff=9.593e-08 boxes_v1=2 boxes_v2=2`（seg1）；seg2 同行 `output_max_abs_diff=0.000e+00 … box_max_coord_diff=0.000e+00`。实现轮称「均在 C3 内」在 11-04 数字上**算术不成立**（1.907e-05、2.289e-05 均大于 1e-5）；按裁决②如实登记为「HEAD 既有 + 跨窗口不稳」，不改口径。
+**原始张量差定性（不设门；`gemm_mt`/Pooling/Concat 位级无贡献）**——file:line 均为 2026-11-05 实开核对：
+
+1. **内核舍入两态**：满 8×16 微核走 `_mm512_fmadd_ps`（单累加器 FMA 链，一次收缩，`include/AI/neural_network/core/gemm.h:545-592`）；**N 余数列**（`gemm.h:650-659`）与 **M 余数行**（`gemm.h:662-671`）走标量 `sum += a*b`（两次舍入）。项目无 `/fp:fast`、无收缩开关 ⇒ 同一元素落「整块列」还是「余数列」即不同舍入，gemm 对 (M,N,K) **不位级等价**。
+2. **两路径 N 不同**：conv2d 块路径以 `N = ncols = 行块×Wout` 调 gemm（`src/AI/neural_network/operators/conv2d_operator.cpp:179-182`）vs 串行原路径 `N = out_spatial`（同文件 `:418-421`）⇒ 只要块划分不同，余数列归属就不同。
+3. **两臂块划分不同**：V1 hint=32（`inference_engine.cpp:517`，`hardware_concurrency()`）、V2 auto hint=8（bench `bench_inference_v1v2.cpp:1203-1207` = hw/max_frames=4；引擎侧 `parallel_inference_engine.cpp:162-167`），叠加决策器冷启动/闸门（`intraop_scheduler.cpp:483` 起）⇒ 两臂块数不同 ⇒ 真实图原始输出差 **1.6~5.5e-5**（@160 实测 1.717e-05~5.531e-05），@320 5.341e-05；合成@640 因输出幅值大达 0.266（框集合仍 100/100 全等）。
+4. **可复现的充分条件**：**两臂等宽**（`MYLIB_INTRAOP=0 --intraop 32`，两臂均块内联且块数相同）⇒ `output_max_abs_diff = 0.000e+00`（同窗口六次读数一致）。`MYLIB_GEMM_MT=0` 不改变读数 ⇒ `gemm_mt` 的 M 行块切分级位等价、非本差来源；pooling/concat 无跨块归约、c2f/sppf/upsample/DetectHead 无块路径 ⇒ **位级无贡献**。
+5. **本轮（fix 后）A/B parity 原文**：状态 A `output_max_abs_diff=1.717e-05 … box_max_coord_diff=9.593e-08 boxes_v1=2 boxes_v2=2`（`build/T4d_sampling/fix_segA.log`）；状态 B `2.480e-05 … 9.546e-08 boxes_v1=2 boxes_v2=2`（`fix_segB.log`）——原始差跨状态变化正是「路径依赖」的表现，结果级门两边都过。
+6. **覆盖边界（如实声明）**：「块路径与单线程逐位一致」只在**切块后 N 为 16 倍数**的形状域被测试覆盖（`test_intra_op_parallel` T1 的 Wout∈{32,48,4,24}）；官方@160（Wout=20/10/5）与 @320（Wout=40）的切块普遍非 16 对齐，落在覆盖之外。
+7. **更正登记**：本节旧表（`qr_seg1/qr_seg2`，18:50/18:59 标注「改动后 0.000e+00」）经诊断轮证实两段二进制**均为 pre-T4d 陈旧 obj**，作废重采；旧文「实现轮称均在 C3 内在 11-04 数字上算术不成立（1.907e-05、2.289e-05 > 1e-5）」的登记**保留有效**，并由本裁定收口：原始张量差不设门。
 
 #### runtime 基线说明
 

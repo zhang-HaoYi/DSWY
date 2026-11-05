@@ -21,10 +21,13 @@
 //
 // ── 三条硬约束 ────────────────────────────────────────────────────────────
 // 1. **薄**：只做「性能滑窗 + 榨干池并行度」的**宽度决策**。真正的块派发/收割仍然走
-//    `core::run_intraop_blocks`（`intraop_parallel.h`），因此池任务上下文退化
-//    （`runtime::in_pool_task()` ⇒ 单线程内联）、`MYLIB_INTRAOP=0` 回退、池未初始化
-//    回退、派发中途失败兜底等**既有语义全部保持**，本模块不复制它们、也不引入
-//    「提交 + 等待」的新路径。
+//    `core::run_intraop_blocks`（`intraop_parallel.h`），因此 `MYLIB_INTRAOP=0` 回退、
+//    池未初始化回退、池任务上下文死锁防线（`runtime::in_pool_task()` ⇒ 单线程内联）、
+//    派发中途失败兜底等**既有语义全部保持**，本模块不复制它们、也不引入
+//    「提交 + 等待」的新路径。池任务上下文的**宽度**由本模块第一道闸给出
+//    （T4d 修复轮：`decide_intraop` ②a 直接判 blocks=1 ⇒ 调用方回原单线程路径，
+//    不再给名义宽度让执行器在池内单线程内联切块——那只有切块开销、没有并行收益，
+//    且绕过负载/grain/加速比全部价值闸门，见 .cpp `nominal_width_context` 注释）。
 // 2. **不新增线程池**：算子内（intra-op）与算子间（inter-op）共用同一个
 //    `runtime::get_pool()`。`thread_pool.hpp/.cpp` 一个字节都不改（busy/idle 计数是
 //    private ⇒ 本模块自己记账「在飞块数」）。
@@ -45,6 +48,8 @@
 //   · `load_window`         ：负载样本 = 在途帧数-1 + 帧内同批就绪节点数 + 在飞块数。
 //
 // 宽度决策：
+//   ②a 池任务上下文（in_pool_task）⇒ blocks=1、reject=in_pool_task（第一道闸，
+//       不读窗不比收益；调用方回原单线程路径）——见文件头硬约束 1
 //   load_effective = (瞬时 >= 均值) ? ceil(均值) : 瞬时   ← 削减求稳 / 恢复求快
 //   width_budget   = clamp(池线程数 − load_effective, 1, hint)
 //   serial_ns      = work_units × unit_cost_ns[kind]        ← 预计单线程耗时
@@ -100,6 +105,7 @@ enum class intraop_reject : int {
     env_off = 2,        ///< MYLIB_INTRAOP=0 故障回退
     pool_uninit = 3,    ///< 线程池未初始化
     in_pool_task = 4,   ///< 池任务上下文：并行会过载/死锁 ⇒ 宽度判 1
+                        ///< （T4d 修复轮起由 `decide_intraop` ②a 直接判，不再给名义宽度交块执行器回记）
     grain = 5,          ///< 切不出 >= 2 块（总工作量不足以每块 kMinBlockWorkNs）
     load_saturated = 6, ///< 负载预算只剩 1 条线程
     not_worthwhile = 7, ///< 预计节省 <= 实测开销 × 安全系数（@160 小块即此档）

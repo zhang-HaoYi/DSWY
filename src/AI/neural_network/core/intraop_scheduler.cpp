@@ -251,11 +251,17 @@ int pool_threads() {
     return (n > 0) ? static_cast<int>(n) : 0;
 }
 
-/// 退化上下文（池任务内 / env 关闭 / 池未初始化）：不做收益判定，直接给「名义宽度」，
-/// 由块执行器 `run_intraop_blocks` 如实分类（fallback_in_pool / env_off / pool_uninit）。
+/// 退化上下文（env 关闭 / 池未初始化）：不做收益判定，直接给「名义宽度」，
+/// 由块执行器 `run_intraop_blocks` 如实分类（env_off / pool_uninit）。
+///
+/// **池任务内已不在本函数**（T4d 修复轮，2026-11-05）：池内并行执行不可用本身就是决策
+/// 的第一道闸 ⇒ `decide_intraop` ②a 在进入本函数之前就以 blocks=1 拒绝、调用方回原
+/// 单线程路径。旧实现（池内也给名义宽度）会让块执行器在池内**单线程内联切块执行**
+/// （只有切块开销、没有并行收益），同时绕过负载预算 / grain / 探针与加速比闸门
+/// （R13-(1)「宽度由 T4c 决策器统一给出」对池内同样成立）——bench @160 V1 臂
+/// −25.8% 吞吐 / +35% p50（2026-11-05 真二进制实测）即此路径。
 bool nominal_width_context() {
     if (!intraop_env_enabled()) return true;
-    if (::runtime::in_pool_task()) return true;
     return pool_threads() == 0;
 }
 
@@ -494,7 +500,25 @@ intraop_decision decide_intraop(const intraop_work_desc& desc) {
     }
     const long long unit_cap = desc.total_units;
 
-    // ── ② 退化上下文：给名义宽度，让块执行器如实分类（不参与收益判定）──
+    // ── ② 退化上下文 ──
+    // ②a 池任务内：**并行执行不可用是决策的第一道闸** ⇒ 直接判「不可并行」blocks=1
+    //    （`intraop_reject::in_pool_task` 的文档契约本来就是「宽度判 1」），调用方走
+    //    拒绝分支回**原单线程路径**。若给名义宽度，块执行器会在池内单线程内联切块
+    //    执行（`intraop_parallel.cpp` 的 in_pool 分支：不提交、不等待，但把块体切成
+    //    N 段顺序跑完），只有切块开销、没有并行收益，并且绕过 ③ 负载预算 / ④ grain /
+    //    ⑤ 探针与加速比闸门 / ⑥ 收益闸门 —— bench @160 V1 臂（帧走池任务）实测
+    //    −25.8% 吞吐 / +35% p50（2026-11-05）。env 关闭时仍归因 env_off（先查 env，
+    //    与块执行器「env → 池内 → 池未初始化」的退化判据顺序一致）。
+    //    池内绝不「提交 + 等待」的死锁防线仍在块执行器（直接调用者/测试的防线），
+    //    本分支只是让这条生产路径不再走到它。
+    if (::runtime::in_pool_task() && intraop_env_enabled()) {
+        d.blocks = 1;
+        d.width_budget = 1;
+        d.grain_blocks = 1;
+        d.reject = intraop_reject::in_pool_task;
+        return d;
+    }
+    // ②b env 关闭 / 池未初始化：给名义宽度，让块执行器如实分类（不参与收益判定）
     if (nominal_width_context()) {
         int blocks = static_cast<int>(std::min<long long>(desc.hint, unit_cap));
         if (blocks < 2) blocks = 1;

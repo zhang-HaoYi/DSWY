@@ -325,6 +325,10 @@ M 维切分块数被 M 卡死（`gemm_mt` 的行块还受微核 M=8 对齐下限
 inter-op 把节点投进池里跑）时**退化为单线程内联执行**并计 `intraop_op_stats.fallback_in_pool`，
 **绝不「提交 + 同步等待」**（worker 占线等自己派发的任务 ⇒ 死锁）。数值不变。
 落点：`src/AI/neural_network/core/intraop_parallel.cpp:116-127`。
+> T4d 修复轮（2026-11-05）：池内 hint>1 的**生产调用**已在决策器 `decide_intraop` ②a 判
+> `blocks=1` ⇒ 走上面 blocks==1 的原单线程路径，不再进执行器（池内名义宽度曾绕过价值
+> 闸门，@160 V1 臂 −25.8% 吞吐）；本条防线保留给直接调用方与执行器直调用例，
+> 机制见 `../core/intraop_scheduler.md` §6.5。
 
 **线程局部提示在子线程重新置位**：池 worker 看不到调用线程的提示，故块体入口一律
 `intraop_subtask_scope(block_hint)`（`src/AI/neural_network/core/intraop_parallel.cpp` 派发段），

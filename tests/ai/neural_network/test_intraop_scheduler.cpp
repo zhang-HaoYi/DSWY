@@ -11,8 +11,12 @@
 // 4. **小块判不值得**：@160 量级的小 `work_units` ⇒ reject 为 grain / not_worthwhile、
 //    `reject_reason` 计数增加（这是修 2.7~5.9% 单帧延迟退步的根因证据）。
 // 5. **hint <= 1 ⇒ decisions 不计**（V1 / 训练链零开销面，C1）。
-// 6. **池任务内执行 ⇒ 退化单线程**：`fallback_in_pool` / `in_pool_task` 计数 +
-//    90s 看门狗防死锁（仿 T4b T4 用例）。
+// 6. **池任务内执行 ⇒ 决策层第一道闸判 blocks=1、回原单线程路径**：`in_pool_task`
+//    拒绝计数 + `rejected_degraded==0`（不再「先判并行再退化」）+ 块执行器
+//    `fallback_in_pool==0`/`parallel_calls==0`（根本没要求切块）+ 90s 看门狗防死锁。
+//    T4d 修复轮起语义如此：池内并行执行不可用是决策的第一道闸，宽度由 T4c 决策器
+//    统一给出（R13-(1)）；执行器层的池内退化防线（单线程内联、绝不提交+等待）由
+//    T4b T4 用例 `test_intra_op_parallel` 直调 `run_intraop_blocks` 单独钉死。
 // 7. **三算子走决策路径的逐位对拍**：conv2d / pooling(max+avg) / concat 各若干形状，
 //    强制并行（feed 样本）后与 hint=1 单线程路径 memcmp 逐位一致。
 // 8. **并发 decide/feed 多线程冒烟**：无竞争、计数守恒。
@@ -559,7 +563,7 @@ DEBUG_TEST_F(sched_fixture, hint_le_1_is_not_counted) {
 }
 
 // ==============================================================================
-// T6：池任务内执行 ⇒ 退化单线程 + fallback_in_pool / in_pool_task 计数 + 90s 看门狗
+// T6：池任务内执行 ⇒ 决策层第一道闸判 blocks=1（in_pool_task 拒绝不切块）+ 90s 看门狗
 // ==============================================================================
 
 DEBUG_TEST_F(sched_fixture, in_pool_task_degenerates_and_never_deadlocks) {
@@ -581,8 +585,8 @@ DEBUG_TEST_F(sched_fixture, in_pool_task_degenerates_and_never_deadlocks) {
     float worst = -1.0f;
     const bool ran = run_in_pool_task_with_watchdog([&]() -> bool {
         bool ok = true;
-        // 池任务内以 hint=8 调用：决策器给名义宽度 → 块执行器必须退化为单线程内联
-        // （绝不「提交 + 同步等待」），结果与单线程逐位一致。
+        // 池任务内以 hint=8 调用：池内并行执行不可用是决策第一道闸 ⇒ 决策器直接判
+        // blocks=1、走原单线程路径（绝不「提交 + 同步等待」），结果与单线程参考一致。
         with_hint(8, [&] {
             auto r = conv.forward(input);
             if (!r.ok()) {
@@ -598,25 +602,32 @@ DEBUG_TEST_F(sched_fixture, in_pool_task_degenerates_and_never_deadlocks) {
     DEBUG_EXPECT_GE(worst, 0.0f);
     DEBUG_EXPECT_LE(worst, 1e-5f);
 
-    // 决策面：真的走了决策（hint>1 ⇒ 计数），但执行退化 ⇒ rejected_degraded + in_pool_task
+    // 决策面（T4d 修复轮语义）：hint>1 ⇒ 计数；池内第一道闸在**决策层**判不并行
+    // ⇒ rejected_calls 与 reject_reason[in_pool_task] 由 note_intraop_decision 直接
+    // 累加，rejected_degraded 恒 0 —— 不再存在「先判并行、再让块执行器退化」的旁路
+    // （那条旁路会把名义宽度的切块开销塞进池内单线程执行，@160 实测 −25.8% 吞吐）。
     const auto st = core::get_intraop_sched_stats();
     DEBUG_EXPECT_GE(st.decisions, static_cast<uint64_t>(1));
-    DEBUG_EXPECT_GT(st.rejected_degraded, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_GT(st.rejected_calls, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(st.rejected_degraded, static_cast<uint64_t>(0));
     DEBUG_EXPECT_GT(st.reject_reason[static_cast<size_t>(core::intraop_reject::in_pool_task)],
                     static_cast<uint64_t>(0));
     DEBUG_EXPECT_EQ(st.parallel_calls, static_cast<uint64_t>(0));   // 池内绝不真并行
 
-    // 块执行器面：T4b 的死锁防护计数
+    // 块执行器面：决策 blocks=1 ⇒ 根本没要求切块（比旧断言更强的「不切块」证据）；
+    // 执行器自己的池内死锁防线（单线程内联、绝不提交+等待）由 T4b T4 用例
+    // test_intra_op_parallel::in_pool_task_degenerates_and_never_deadlocks 直调
+    // run_intraop_blocks 钉死，不在本用例重复。
     const auto ops = core::get_intraop_op_stats(core::intraop_op_kind::conv2d);
-    DEBUG_EXPECT_GT(ops.fallback_in_pool, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(ops.fallback_in_pool, static_cast<uint64_t>(0));
     DEBUG_EXPECT_EQ(ops.parallel_calls, static_cast<uint64_t>(0));
 
     print(MES::_inf,
-          "<test_intraop_scheduler> T6 池任务内：diff={:.3e}，fallback_in_pool={}，"
-          "sched rejected_degraded={} in_pool={} parallel_calls=0（无嵌套提交）",
+          "<test_intraop_scheduler> T6 池任务内：diff={:.3e}，"
+          "sched rejected={} rejected_degraded=0 in_pool={} parallel_calls=0，"
+          "op fallback_in_pool=0（决策层拦下，未切块、无嵌套提交）",
           static_cast<double>(worst),
-          static_cast<unsigned long long>(ops.fallback_in_pool),
-          static_cast<unsigned long long>(st.rejected_degraded),
+          static_cast<unsigned long long>(st.rejected_calls),
           static_cast<unsigned long long>(
               st.reject_reason[static_cast<size_t>(core::intraop_reject::in_pool_task)]));
 }
