@@ -22,6 +22,11 @@
 //     注意：释放点必须在 retire_until 而非 retire_raw——pending 期间缓冲仍可能
 //     被「已录制未执行」的批命令引用，提前释放 VRAM 会破坏数据有效性。
 //     不可获取显存信息时（扩展与 DXGI 均不可用）整体退化为原有行为。
+//   - 池加锁（2026-11-01）：acquire（推理线程）与 gpu_tensor 删除器归还
+//     （retire_raw，可能任意线程）并发触碰 free/pending/代次/LRU 表，互斥保护；
+//     提交序号（基类 m_submit_seq）为原子。溢出状态转移收敛为纯函数
+//     next_overflow_state（采样失败 pct<0 状态保持——防 monitor 失败脉冲
+//     借 85/80 滞回自激振荡），单测直接驱动，无需真实显存/上下文。
 //
 // 依赖 GL 上下文：gl_buffer 构造/析构使用 glGenBuffers/glBufferData/glDeleteBuffers，
 // 必须在 GL 上下文激活期间使用（与 gpu_device_manager 生命周期一致）。
@@ -37,6 +42,7 @@
 #include <string>
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
 
 namespace rhi {
 namespace opengl {
@@ -62,6 +68,10 @@ public:
     // ---- rhi::buffer_pool 接口实现 ----
 
     AI::network::gpu::gpu_tensor acquire(size_t size_bytes) override {
+        // 池加锁：与 retire_raw（删除器线程归还）互斥。update_overflow_state
+        // （虚，测试可覆写）在锁内执行——覆写实现不得重入本池加锁接口（自死锁）
+        std::lock_guard<std::mutex> lock(m_mutex);
+
         AI::network::gpu::gpu_tensor t;
         t.element_count = size_bytes / sizeof(float);
         t.host_data.resize(t.element_count, 0.0f);
@@ -91,6 +101,7 @@ public:
     }
 
     size_t retire_until(uint64_t submit_seq) override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         size_t retired = 0;
         while (!m_pending.empty() && m_pending.front().release_seq <= submit_seq) {
             rhi::buffer* buf = m_pending.front().buf;
@@ -130,7 +141,7 @@ public:
 
             // 对象总数上限（max_total_free）：池内空闲对象总数超限才物理 delete。
             // 此时对象必已 release_storage（无 VRAM 挂账），delete 不产生 churn 泄漏。
-            if (free_count() > m_max_total_free) {
+            if (free_count_unlocked() > m_max_total_free) {
                 rhi::buffer* victim = free_list.back();
                 free_list.pop_back();
                 victim->release_storage();  // 确保 delete 时无 VRAM 挂账
@@ -147,6 +158,7 @@ public:
     // 清空池内全部缓冲并复位统计（测试隔离 / 重建用）
     // 注：仍在用户侧存活的缓冲不受影响（其删除器持有池 shared_ptr，归还时正常入队）
     void reset() {
+        std::lock_guard<std::mutex> lock(m_mutex);
         for (auto& [key, list] : m_free) {
             for (rhi::buffer* b : list) delete b;
         }
@@ -174,14 +186,17 @@ public:
     size_t reused_count() const { return m_reused_count; }
     // 当前空闲表缓冲总数（可复用）
     size_t free_count() const {
-        size_t n = 0;
-        for (auto& [key, list] : m_free) n += list.size();
-        return n;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return free_count_unlocked();
     }
     // 当前 pending 延迟退役队列长度（未确认，不可复用）
-    size_t pending_count() const { return m_pending.size(); }
+    size_t pending_count() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_pending.size();
+    }
     // 查询缓冲代次（未池化的缓冲返回 0）
     uint32_t get_generation(const rhi::buffer* buf) const {
+        std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_generation.find(buf);
         return it == m_generation.end() ? 0u : it->second;
     }
@@ -191,6 +206,7 @@ public:
     // 用于定位 GL 训练显存泄漏：若 created_count 每轮单调增长，说明有 buffer
     // 从未回池（引用计数/生命周期问题）。定位后可保留或移除。
     void dump_stats(const std::string& label) {
+        std::lock_guard<std::mutex> lock(m_mutex);
         std::string buckets;
         for (const auto& [key, list] : m_free) {
             if (!list.empty())
@@ -208,12 +224,13 @@ public:
         }
         print(MES::_inf,
               "[POOL-DUMP][{}] created={} reused={} pending={} free={} | buckets[{}] | held[{}] | vram={}% (used {}MB/total {}MB)",
-              label, m_created_count, m_reused_count, m_pending.size(), free_count(),
+              label, m_created_count, m_reused_count, m_pending.size(), free_count_unlocked(),
               buckets, held, pct, used >> 20, total >> 20);
     }
 
     // 紧凑统计摘要（供训练每 epoch 健康输出融合）：created/reused/pending/free + 显存使用率
     std::string stats_summary() override {
+        std::lock_guard<std::mutex> lock(m_mutex);
         size_t total = 0, used = 0;
         int pct = -1;
         if (m_vram.query_usage(total, used) && total > 0) {
@@ -222,7 +239,7 @@ public:
         std::string s = "created=" + std::to_string(m_created_count)
             + " reused=" + std::to_string(m_reused_count)
             + " pending=" + std::to_string(m_pending.size())
-            + " free=" + std::to_string(free_count());
+            + " free=" + std::to_string(free_count_unlocked());
         if (pct >= 0) s += " vram=" + std::to_string(pct) + "%";
         return s;
     }
@@ -303,14 +320,19 @@ private:
 
     // 归还底层缓冲到 pending 延迟退役队列（标记当前提交序号）
     void retire_raw(rhi::buffer* raw) {
+        // 删除器可能在任意线程触发（最后一个 gpu_tensor 引用在哪释放就在哪跑），
+        // 与 acquire 侧并发 ⇒ 入口自加锁
+        std::lock_guard<std::mutex> lock(m_mutex);
         m_pending.push_back({raw, m_submit_seq});
         --m_held_per_bucket[bucket_key(raw->get_size())];  // [临时诊断] 池外存活计数
     }
 
     // ===== 显存溢出模式（VRAM 卸载）=====
 
+protected:
     // 查询当前显存使用率（0-100 整数百分比）；返回 -1 表示无法获取
-    int vram_usage_pct() {
+    // virtual：测试子类可覆写以脚本化驱动溢出路径（无需真实显存/上下文）
+    virtual int vram_usage_pct() {
         size_t total = 0, used = 0;
         if (!m_vram.query_usage(total, used) || total == 0) return -1;
         const size_t u = (used > total) ? total : used;
@@ -320,29 +342,32 @@ private:
     // 刷新溢出模式状态：按当前使用率决定进入/退出，并节流打印告警日志
     // （使用率首次 >=85% 打印进入；回落 <80% 打印退出；进行中变化 >=5% 再打，
     //   避免每次 acquire 刷屏）
+    // 转移判定收敛在纯函数 next_overflow_state（单测直接驱动，语义见其注释）
     // protected + virtual：允许测试子类覆写以确定性驱动溢出路径（行为对正常用户无影响）
     virtual void update_overflow_state() {
         const int pct = vram_usage_pct();
-        if (pct < 0) return;  // 无法获取显存信息：保持现状（不进入也不退出）
-
-        if (!m_overflow_active) {
-            if (pct >= k_overflow_pct) {
-                m_overflow_active = true;
-                m_last_log_pct = pct;
-                print(MES::_war, "<rhi_buffer> vram已使用{}% 显存使用率超阈值({}%)，"
-                      "缓冲池进入溢出模式：新缓冲驻留主机内存，使用时上传、用完释放",
-                      pct, k_overflow_pct);
-            }
-        } else {
-            if (pct < k_exit_pct) {
-                m_overflow_active = false;
-                m_last_log_pct = -1;
-                print(MES::_war, "<rhi_buffer> vram已使用{}% 显存使用率回落({}%)，退出溢出模式",
-                      pct, k_exit_pct);
-            } else if (pct >= m_last_log_pct + k_log_step_pct) {
+        const bool before = m_overflow_active;
+        const bool after = next_overflow_state(before, pct);
+        if (after == before) {
+            // 状态未变：溢出模式进行中告警日志节流（使用率较上次日志变化 >=5% 再打）。
+            // pct<0（采样失败）亦落此分支：状态保持，不进不退——防失败脉冲借
+            // 85/80 滞回自激振荡（2026-11-01 假告警事故）
+            if (after && pct >= 0 && pct >= m_last_log_pct + k_log_step_pct) {
                 m_last_log_pct = pct;
                 print(MES::_war, "<rhi_buffer> vram已使用{}% 溢出模式进行中", pct);
             }
+            return;
+        }
+        m_overflow_active = after;
+        if (after) {
+            m_last_log_pct = pct;
+            print(MES::_war, "<rhi_buffer> vram已使用{}% 显存使用率超阈值({}%)，"
+                  "缓冲池进入溢出模式：新缓冲驻留主机内存，使用时上传、用完释放",
+                  pct, k_overflow_pct);
+        } else {
+            m_last_log_pct = -1;
+            print(MES::_war, "<rhi_buffer> vram已使用{}% 显存使用率回落({}%)，退出溢出模式",
+                  pct, k_exit_pct);
         }
     }
 
@@ -353,6 +378,21 @@ private:
     // 日志节流：溢出模式进行中，使用率较上次日志变化 >= 5% 才再次打印
     static constexpr int k_log_step_pct = 5;
 
+public:
+    // ===== 溢出模式状态机（纯函数，公开供单测直接驱动）=====
+    // 转移语义（2026-11-01 显存假告警事故后收紧）：
+    //   pct < 0（采样失败/不可得）→ 状态保持：既不进入也不退出。
+    //     事故链：monitor 在无当前 GL 上下文的线程采样失败，被旧实现伪装成
+    //     used=total=100% ⇒ 误入溢出模式；下次真实采样又回落退出 ⇒ 85/80
+    //     滞回被失败脉冲自激振荡。采样失败必须中性处理。
+    //   未激活 + pct >= k_overflow_pct → 进入；
+    //   激活中 + pct <  k_exit_pct     → 退出；80..84 滞回带内保持原状态。
+    static bool next_overflow_state(bool active, int pct) {
+        if (pct < 0) return active;
+        if (!active) return pct >= k_overflow_pct;
+        return pct >= k_exit_pct;
+    }
+
 protected:
     // 当前是否处于溢出模式（protected：测试子类可覆写 update_overflow_state 后强制）
     bool m_overflow_active = false;
@@ -360,6 +400,19 @@ protected:
     int m_last_log_pct = -1;
 
 private:
+
+    // 池状态互斥（2026-11-01 池加锁）：保护 free/pending/代次/LRU/统计计数/溢出状态。
+    // 持锁方：acquire / retire_until / reset / dump_stats / stats_summary / 诊断访问器；
+    // retire_raw（gpu_tensor 删除器，可能任意线程）在入口自加锁。
+    // 注意：update_overflow_state 在锁内执行，其测试覆写实现不得重入本池加锁接口。
+    mutable std::mutex m_mutex;
+
+    // free_count 的无锁内部版（供已持锁路径使用，防自死锁）
+    size_t free_count_unlocked() const {
+        size_t n = 0;
+        for (auto& [key, list] : m_free) n += list.size();
+        return n;
+    }
 
     // LRU 驻留预算：该桶最多保留（占有 VRAM）的空闲缓冲数。
     // 按字节预算分配：小桶（1K/2K/4K）峰值需求大但字节少，近乎全保留（复用零替换）；

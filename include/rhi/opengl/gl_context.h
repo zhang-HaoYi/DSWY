@@ -6,6 +6,7 @@
 #include "glew_init.h"
 #include "gl_utils.h"
 #include "gl_descriptor_set.h"  // reset_gl_bind_state（绑定镜像随上下文重建失效）
+#include "gl_vram_monitor.h"     // capture_gl_context_identity（显存适配器绑定的身份快照）
 #include "../../message/print.hpp"
 
 // GLFW支持条件编译
@@ -264,6 +265,33 @@ namespace opengl {
             print(MES::_inf, "  - 渲染器: " + std::string(glew_manager::get_opengl_renderer() ? glew_manager::get_opengl_renderer() : "未知"));
             print(MES::_inf, "  - 版本: " + std::string(glew_manager::get_opengl_version() ? glew_manager::get_opengl_version() : "未知"));
             print(MES::_inf, "  - GLSL版本: " + std::string(glew_manager::get_glsl_version() ? glew_manager::get_glsl_version() : "未知"));
+
+            // 显存信息（NVX 扩展三枚举原始值，KB）：决定性诊断输出——
+            //   DEDICATED_VIDMEM        = 本 GPU 专用显存物理容量（monitor 分母应取此口径）
+            //   TOTAL_AVAILABLE         = ded+shared 当前可用（不是容量！误用即错口径）
+            //   CURRENT_AVAILABLE_VIDEM = dedicated 当前可用（已用 = DEDICATED - 此值）
+            // 若 DEDICATED 与渲染器对应的独显容量吻合而显存告警分母却远小于此，
+            // 即可判定 monitor 的 DXGI 回退选错了适配器（未与本上下文按 LUID 对齐）。
+            if (glewIsSupported("GL_NVX_gpu_memory_info")) {
+                GLint nvx_dedicated_kb = 0, nvx_total_avail_kb = 0, nvx_avail_kb = 0;
+                glGetIntegerv(GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, &nvx_dedicated_kb);
+                glGetIntegerv(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX, &nvx_total_avail_kb);
+                glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, &nvx_avail_kb);
+                print(MES::_inf, "<OpenGL_Context> 显存(NVX): 专用容量=" +
+                      std::to_string(nvx_dedicated_kb / 1024) + "MB, ded+shared可用=" +
+                      std::to_string(nvx_total_avail_kb / 1024) + "MB, 专用可用=" +
+                      std::to_string(nvx_avail_kb / 1024) + "MB");
+            } else {
+                print(MES::_war, "<OpenGL_Context> 显存: GL_NVX_gpu_memory_info 不可用" +
+                      std::string("（非 NVIDIA 驱动或扩展被禁），NVX 口径诊断跳过"));
+            }
+
+            // 采集上下文身份快照（渲染器 + 所在 GPU 的 LUID）：此刻上下文必然当前，
+            // 是全进程唯一可靠的采集点。gl_vram_monitor 在任意线程（含无当前
+            // 上下文的推理线程）初始化时，凭此快照把 DXGI 适配器绑定到本上下文
+            // 真实所在 GPU（LUID 精确匹配），修掉「按显存最大猜 → 绑到核显」的
+            // 假告警根因（2026-11-01）。
+            capture_gl_context_identity();
 
             // 启用一些默认状态
             glEnable(GL_DEPTH_TEST);

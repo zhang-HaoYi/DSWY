@@ -9,6 +9,7 @@
 #include "gl_pipeline.h"
 #include "gl_command.h"
 #include "gl_descriptor_set.h"
+#include "gl_vram_monitor.h"   // NVX 不可用时经 monitor 取物理专用显存（绑定适配器口径）
 #include "../../message/print.hpp"
 #include <memory>
 #include <string>
@@ -390,10 +391,21 @@ namespace opengl {
                 info.max_storage_buffer_size = static_cast<size_t>(max_ssbo);
             }
 
-            GLint memory_info[4] = {0, 0, 0, 0};
-            glGetIntegerv(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX, memory_info);
-            if (memory_info[0] > 0) {
-                info.dedicated_video_memory = static_cast<size_t>(memory_info[0]) * 1024;
+            // 专用显存物理容量：NVX DEDICATED_VIDMEM（本 GPU 专用容量，静态）。
+            // 修复（2026-11-01）：此前误用 GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX
+            // ——那是 ded+shared 的「当前可用量」，把「可用」当容量上报，口径全错。
+            GLint dedicated_kb = 0;
+            glGetIntegerv(GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, &dedicated_kb);
+            if (dedicated_kb > 0) {
+                info.dedicated_video_memory = static_cast<size_t>(dedicated_kb) * 1024;
+            } else {
+                // NVX 不可用（非 NVIDIA 驱动 / 本线程无当前上下文）：走 monitor 的
+                // 绑定口径（DXGI 适配器物理专用显存，已按 LUID 对齐 GL 上下文）
+                gl_vram_monitor mon;
+                size_t total = 0, used = 0;
+                if (mon.query_usage(total, used) && total > 0) {
+                    info.dedicated_video_memory = total;
+                }
             }
             
             return info;

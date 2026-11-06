@@ -81,17 +81,32 @@ namespace opengl {
             return gpu_vendor::unknown;
         }
 
+        // 估算当前 GL 上下文所在 GPU 的【物理专用显存容量】。
+        // 修复（2026-11-01）：此前依次查 TOTAL_AVAILABLE_MEMORY_NVX（ded+shared
+        // 当前可用）与 GL_TEXTURE_FREE_MEMORY_ATI（当前空闲）——把「可用/空闲」
+        // 当容量上报，采样时机不同结果漂移，且与 device_info 口径互相矛盾。
         static size_t estimate_vram() {
+            // ① NVX：专用显存物理容量（本 GPU，静态）
             GLint vram_kb = 0;
-            
-            glGetIntegerv(GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX, &vram_kb);
+            glGetIntegerv(GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, &vram_kb);
             if (vram_kb > 0) {
                 return static_cast<size_t>(vram_kb) * 1024;
             }
 
-            glGetIntegerv(GL_TEXTURE_FREE_MEMORY_ATI, &vram_kb);
+#ifdef GL_MEM_TOTAL_VIDEO_MEMORY_ATI
+            // ② ATI：GL_MEM_TOTAL_VIDEO_MEMORY_ATI 才是总容量
+            //（GL_TEXTURE_FREE_MEMORY_ATI 是「当前空闲」，不能当容量）
+            glGetIntegerv(GL_MEM_TOTAL_VIDEO_MEMORY_ATI, &vram_kb);
             if (vram_kb > 0) {
                 return static_cast<size_t>(vram_kb) * 1024;
+            }
+#endif
+
+            // ③ monitor 兜底：DXGI 绑定适配器（LUID 对齐 GL 上下文）的物理专用显存
+            gl_vram_monitor mon;
+            size_t total = 0, used = 0;
+            if (mon.query_usage(total, used) && total > 0) {
+                return total;
             }
 
             return 0;

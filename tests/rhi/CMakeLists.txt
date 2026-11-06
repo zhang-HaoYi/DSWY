@@ -63,6 +63,10 @@ if(OpenGL_FOUND AND glfw3_FOUND)
     # 按 G-2 口径真空跑 SKIP 绿——同 test_gl_bind_state 的 GLFW 隐藏窗口夹具）
     mylib_add_simple_test(test_rhi_fp16_ext_probe rhi_opengl debug_test)
     target_compile_definitions(test_rhi_fp16_ext_probe PRIVATE USE_GLFW)
+
+    # GL 缓冲池溢出模式状态机单测（纯逻辑，无需 GL 上下文；回归 2026-11-01
+    # 显存假告警：采样失败不得借 85/80 滞回自激振荡）
+    mylib_add_simple_test(test_gl_buffer_pool_overflow rhi_opengl debug_test)
 else()
     mylib_add_simple_test(test_rhi_opengl message)
 endif()
@@ -136,7 +140,7 @@ set(_RHI_ALL_TESTS
     test_command_queue test_command_bridge test_rhi_web
     test_rhi_dx12 test_rhi_register_fallback test_rhi_opengl test_gl_bind_state
     test_dx12_buffer_pool test_command_queue_triple test_copy_isolate
-    test_rhi_deferred_submit test_rhi_fp16_ext_probe)
+    test_rhi_deferred_submit test_rhi_fp16_ext_probe test_gl_buffer_pool_overflow)
 foreach(_t ${_RHI_ALL_TESTS})
     if(TARGET ${_t})
         if(TARGET mylib_rhi_opengl)
