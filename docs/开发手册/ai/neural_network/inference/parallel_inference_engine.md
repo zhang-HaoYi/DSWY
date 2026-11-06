@@ -46,7 +46,7 @@
 现有 `TensorRouter` 是裸 `std::map` 且 `execute_dag_forward_` 入口无条件 `clear()`；`RuntimeScheduler` 的 `st_` 无锁且 ready 全量 drain——**同一引擎多帧共用任一个都会互踩**。V2 因此不复用二者：
 
 ```cpp
-struct ParallelInferenceEngine::FrameState {     // src/.../parallel_inference_engine.cpp:120
+struct ParallelInferenceEngine::FrameState {     // src/.../parallel_inference_engine.cpp:183
     runtime::TensorRouter router;                 // 本帧独立路由表（每帧新实例）
     std::vector<int> pending_deps;                // 每节点未满足前置数
     std::vector<std::vector<int>> dependents;     // 反向依赖
@@ -55,23 +55,23 @@ struct ParallelInferenceEngine::FrameState {     // src/.../parallel_inference_e
     std::mutex m; std::condition_variable cv;     // 帧内状态保护
     int outstanding = 0;                          // 未完成节点数（归零 ⇒ 本帧结束）
     bool failed; std::string error;
-    std::mutex router_m;                          // 帧内 router 互斥（`:150`，见 §2.2.1）
+    std::mutex router_m;                          // 帧内 router 互斥（`:213`，见 §2.2.1）
 };
 ```
 
-静态拓扑（`deps` / `dependents` / `sources`）在 `build_dag` 时算一次并复用；**每帧只新建可变状态**（`run_frame_`，`:500`）。
+静态拓扑（`deps` / `dependents` / `sources`）在 `build_dag` 时算一次并复用；**每帧只新建可变状态**（`run_frame_`，`:589`）。
 
 #### 2.2.1 帧内 router 互斥（修复轮 v2-core-race-fix，问题 1）
 
-「每帧一个独立 `TensorRouter`」只解决**跨帧**互踩，**不解决帧内**：同一帧的多个就绪节点会在不同线程上并发执行（驱动线程内联 1 个 + 池任务若干），而 `TensorRouter` 是两个裸 `std::map`——并发 `store`/`store_compute`（插入会改红黑树结构并再平衡）与并发 `find`（`get`/`has`/`get_as_cpu`/`get_compute`）同时发生即**数据竞争（UB）**。故本帧 router 的**每一次**访问（读与写）都在 `router_m` 内完成（`parallel_inference_engine.cpp:329-343` 的四个小闭包；GPU 直取 `ComputeOutput` 的分支在 `:375-388`）：
+「每帧一个独立 `TensorRouter`」只解决**跨帧**互踩，**不解决帧内**：同一帧的多个就绪节点会在不同线程上并发执行（驱动线程内联 1 个 + 池任务若干），而 `TensorRouter` 是两个裸 `std::map`——并发 `store`/`store_compute`（插入会改红黑树结构并再平衡）与并发 `find`（`get`/`has`/`get_as_cpu`/`get_compute`）同时发生即**数据竞争（UB）**。故本帧 router 的**每一次**访问（读与写）都在 `router_m` 内完成（`parallel_inference_engine.cpp:397-411` 的四个小闭包；GPU 直取 `ComputeOutput` 的分支在 `:443-456`）：
 
 | 要点 | 说明 |
 |------|------|
 | 锁序（唯一、不许反向） | `op_guards_[i]`（算子守卫） → `router_m`（本帧路由）。守卫是**每节点**一把，同一帧两个线程各持不同守卫、最多在 `router_m` 上短暂排队，不成环 ⇒ 无死锁 |
 | 与帧状态锁不嵌套 | 节点执行只持 `router_m`；`complete_node_`/驱动循环只持 `frame->m`，没有「同时持两把」的区间 |
 | 读路径取值 | `get`/`get_as_cpu` 一律返回值拷贝、`ComputeOutput` 按值拷贝（内部共享 `shared_ptr`），不在锁外长期持有 router 内部引用 |
-| 独占点 | 帧开始时写源输入（`:562-566`，尚未派发）、帧结束后收集输出（`:629-667`，`outstanding==0` 时经 `frame->m` 的 release/acquire 边与各节点的 store 同步）⇒ 这两处不必取锁，均已在代码注释里写明 |
-| 代价 | CPU 路径是 map 查找 + 张量值拷贝（微秒级）；GPU 路径的 `get_as_cpu` 下载也在锁内（其内部有 compute_context 自己的锁，不回取 `router_m`），而 RHI 下帧级已被 `frame_serial_m_` 串行（T5 前），故不额外损失并行度 |
+| 独占点 | 帧开始时写源输入（`:672-676`，尚未派发）、帧结束后收集输出（`:752-772`，`outstanding==0` 时经 `frame->m` 的 release/acquire 边与各节点的 store 同步）⇒ 这两处不必取锁，均已在代码注释里写明 |
+| 代价 | CPU 路径是 map 查找 + 张量值拷贝（微秒级）；GPU 路径的 `get_as_cpu` 下载也在锁内（其内部有 compute_context 自己的锁，不回取 `router_m`）。**现势（T5 后）**：DX12 已解除帧级串行（多帧并发、`serial_frames` 恒 0）⇒ 下载持锁期间其它帧可能在 `router_m` 上短暂排队，这是锁粒度代价、不构成帧级串行；仅 GL 后端仍被 `frame_serial_m_` 帧级串行，本就无额外并行度损失（见 §8） |
 
 A/B 实测（同一台机器、office@160、60 帧 × 3 轮、real 档）：**加锁 14.63–15.42 fps vs 去掉锁 14.57 fps** ⇒ 锁本身无可测开销（§7.4 的读数差异来自机器状态，不是本锁）。
 
@@ -81,13 +81,13 @@ A/B 实测（同一台机器、office@160、60 帧 × 3 轮、real 档）：**�
 
 | 位置 | 说明 |
 |------|------|
-| `parallel_inference_engine.cpp:307-311` | `try_lock` 先探一次，未抢到即计 `guard_contentions` 再阻塞 `lock()`（观测帧间重叠与等待） |
-| `parallel_inference_engine.cpp:300` | `run_node_` 是唯一的节点执行入口；守卫覆盖 `forward` + `router.store/store_compute`（router 访问另经 `router_m`，锁序 `op_guards_ → router_m`，见 §2.2.1） |
-| 生成 | `build_dag`（`:263-275`）按节点数创建 `op_guards_`；`declared_subtasks_` 同时取 `DAGNode::num_subtasks()` |
+| `parallel_inference_engine.cpp:374-379` | `try_lock` 先探一次，未抢到即计 `guard_contentions` 再阻塞 `lock()`（观测帧间重叠与等待） |
+| `parallel_inference_engine.cpp:368` | `run_node_` 是唯一的节点执行入口；守卫覆盖 `forward` + `router.store/store_compute`（router 访问另经 `router_m`，锁序 `op_guards_ → router_m`，见 §2.2.1） |
+| 生成 | `build_dag`（`:326-338`：守卫 `:326-330`、`num_subtasks` 读取 `:334-338`）按节点数创建 `op_guards_`；`declared_subtasks_` 同时取 `DAGNode::num_subtasks()` |
 
 ### 2.4 输出以句柄交接
 
-- **GPU**：`gpu::ComputeOutput::gpu` 持 `gpu::GpuTensor`，其内部是 `std::shared_ptr<rhi::buffer>`。节点在守卫内把 `ComputeOutput` 交接进本帧 router（`store_compute`，`:354`/`:392`，经 `router_m`），引用计数保证：**守卫释放后即使另一帧覆写算子成员缓存（`gpu_output_cache_ = ...`），已交接的缓冲仍然有效**。
+- **GPU**：`gpu::ComputeOutput::gpu` 持 `gpu::GpuTensor`，其内部是 `std::shared_ptr<rhi::buffer>`。节点在守卫内把 `ComputeOutput` 交接进本帧 router（`store_compute`，`:422`/`:460`，经 `router_m`），引用计数保证：**守卫释放后即使另一帧覆写算子成员缓存（`gpu_output_cache_ = ...`），已交接的缓冲仍然有效**。
 - **CPU**：交接到 router 的是 `Tensor` 值拷贝（与 V1 同），守卫释放后算子内部 `cached_*` 被覆写也不影响已交接数据。
 - 观测：`stats().gpu_handoffs` 统计以句柄交接的 GPU 输出次数。
 
@@ -96,10 +96,10 @@ A/B 实测（同一台机器、office@160、60 帧 × 3 轮、real 档）：**�
 ### 3.1 驱动循环
 
 ```
-run_frame_(inputs)                                   // parallel_inference_engine.cpp:500
+run_frame_(inputs)                                   // parallel_inference_engine.cpp:589
   ├─ 帧级并发门（active_frames_ < max_concurrent_frames，否则阻塞 = 背压）
   ├─ 新建 FrameState，源算子输入存入**本帧** router
-  ├─ 若 设备=RHI → 取 frame_serial_m_（帧级串行，见 §8）
+  ├─ 若 设备=RHI 且后端=GL → 取 frame_serial_m_（帧级串行，仅 GL；DX12 不取锁，见 §8）
   └─ while (未全部完成):
        取 1 个就绪节点给自己、其余就绪节点 fire-and-forget 投池
        自己执行那 1 个节点（work-sharing：intra-op 只在非池线程上真正生效）
@@ -114,7 +114,7 @@ run_frame_(inputs)                                   // parallel_inference_engin
   各自再注入一份（线程局部上下文，池 worker 看不到驱动线程的值）。这只是把「在途帧数 /
   就绪节点数」告诉算子内并行宽度决策器（[../core/intraop_scheduler.md](../core/intraop_scheduler.md)
   §5.5），RAII 作用域结束即恢复，不跨池等待、不改 `op_guards_[i] → router_m` 锁序。
-- 失败即作废所有未派发节点（`:476-483`），避免 `outstanding` 永不归零而让驱动线程死等。
+- 失败即作废所有未派发节点（`:565-572`），避免 `outstanding` 永不归零而让驱动线程死等。
 - 池未初始化 / 驱动线程本身就是池任务（`runtime::in_pool_task()`）⇒ 本帧帧内 inter-op **退化串行**并计 `interop_degraded_frames`；池拒绝提交时节点内联兜底。
 
 ### 3.2 为什么需要「非池驱动线程」
@@ -136,7 +136,7 @@ run_frame_(inputs)                                   // parallel_inference_engin
 | 段 | 位置 | 内容 |
 |----|------|------|
 | ① 节点声明 | `runtime/dag_builder.cpp:103-121,589-607` | `BuildOptions::declare_intraop_subtasks=true` 时，为含 GEMM 的算子（conv2d / conv_bn_silu / c2f / sppf / detect_head / dense）`set_num_subtasks(cap)`；其余声明 0。**缺省 false ⇒ `num_subtasks` 恒 0，V1 与训练链零变化（C1）** |
-| ② 帧执行器置提示 | `parallel_inference_engine.cpp:314-315` | `core::intraop_subtask_scope hint(declared_subtasks_[idx])` 包住该节点整个 `forward`（线程局部） |
+| ② 帧执行器置提示 | `parallel_inference_engine.cpp:382-383` | `core::intraop_subtask_scope hint(declared_subtasks_[idx])` 包住该节点整个 `forward`（线程局部） |
 | ③ GEMM 消费 | `core/gemm.cpp:159,229-233,332-335` | `gemm()` 在提示 >1 时改走 `gemm_mt`；`gemm_mt` 把提示作为**并行宽度上限**（`nt = min(pool.core_threads, hint)`） |
 
 ### 4.2 算术一致性（C3 ≤1e-5 的实现依据）
@@ -201,7 +201,7 @@ auto r = async.wait_take_result(std::chrono::milliseconds(100));
 | `gpu_handoffs` | 以 `shared_ptr<rhi::buffer>` 句柄交接的 GPU 输出次数 |
 | `interop_degraded_frames` | 帧内 inter-op 退化为串行的帧数（池任务 / 池未就绪 / 开关关闭） |
 | `intraop_degraded_nodes` | 算子内并行因池任务上下文回落的节点数 |
-| `serial_frames` | 因设备=RHI 而帧级串行的帧数（T5 前） |
+| `serial_frames` | 帧级串行的帧数——**仅 GL 后端**累计（DX12 恒 0；T5 后 RHI 不再整体串行，见 §8） |
 | `intraop_subtasks` / `max_inflight_hint` | 生效的算子内并行宽度 / 帧并发上限（便于与 `AsyncParallelEngine::max_inflight` 对齐） |
 
 ## 6. V1/V2 对拍口径（方案 C3）
@@ -230,7 +230,7 @@ auto r = async.wait_take_result(std::chrono::milliseconds(100));
 
 | 档 | 参数 | 用途 |
 |----|------|------|
-| **真实到达间隔** | `--interval-us N`（缺省 3000µs，非 0；`bench_inference_v1v2.cpp:125`） | **结论以本档为准**。投帧按相机周期，在途满时先取结果（背压），使在途恒 = `max_inflight` ⇒ 测到的是**容量**而不是被「丢最旧」或到达率钳住的数字 |
+| **真实到达间隔** | `--interval-us N`（缺省 3000µs，非 0；`bench_inference_v1v2.cpp:157`） | **结论以本档为准**。投帧按相机周期，在途满时先取结果（背压），使在途恒 = `max_inflight` ⇒ 测到的是**容量**而不是被「丢最旧」或到达率钳住的数字 |
 | **零间隔** | `--interval-us 0` | **只作下限观察**。submit 背靠背、**不背压** ⇒ 满队列丢最旧真实发生，`dropped` 有值；不据此判红绿 |
 
 ### 7.2 断言（仅在 `--assert` 且 `--frames ≥20` 时启用；完整验收留最终质量轮）
@@ -243,7 +243,8 @@ auto r = async.wait_take_result(std::chrono::milliseconds(100));
 ### 7.3 必须打印的内容
 
 - CPU 档：`backend=CPU`、`hw_concurrency`、`pool_core_threads`、`simd_gemm`（实际选中的 GEMM 实现）；
-- GPU 档：`backend=RHI(<后端名>)`、`adapter`（`device_info.device_name`）、`driver`（DXGI `CheckInterfaceSupport(ID3D12Device)` 取 UMD 版本；取不到打 `unknown`）；
+- GPU 档：`backend=RHI(<后端名>)`、`adapter`（`device_info.device_name`）、`driver`（DXGI `CheckInterfaceSupport(ID3D12Device)` 取 UMD 版本；取不到打 `unknown`）、**`debug_layer`（T5 R10：D3D12 调试层三态 ON/OFF/未知，探测方式见 [../../rhi/command_queue.md](../../rhi/command_queue.md) §7.4；`--device rhi` 启动即初始化计算上下文使设备侧探测生效）**；
+- 逐臂状态行：`[BENCH-ARM-STATE] graph=… tier=… arm=V1|V2 debug_layer="…"`（T5 R11：同进程两臂同状态；**ON ⇒ 2.5×/单帧断言标注「测量无效（带调试层）」并跳过、两臂数字同时作废**；两臂状态不一致同样不判；阈值不改，状态门只决定判不判）；
 - 两臂数字：`throughput_fps / latency_avg|p50|p95 / dropped / elapsed_ms`，以及 `[BENCH-RATIO]` 比值行。
 
 ### 7.4 实测（真实 yolov8n；CPU=AMD Ryzen 9 9955HX 16C/32T、AVX-512、池 32 线程、V2 帧并发上限 4、intraop 自动=8、interop 开、CPU 后端）
@@ -268,7 +269,8 @@ auto r = async.wait_take_result(std::chrono::milliseconds(100));
 
 | 情形 | 行为 | 观测 |
 |------|------|------|
-| 设备=**RHI**（DX12/GL） | **帧级串行**（`frame_serial_m_`）+ 帧内 inter-op 关闭：当前 RHI 提交仍需逐算子 `submit_and_wait`，多槽批提交/按帧 fence/buffer epoch 回收属 **T5**。V2 在 RHI 下**如实报告串行**，不假称并行 | `stats().serial_frames`、`set_device(RHI)` 时一条 `_war` 日志 |
+| 设备=**RHI**（DX12） | **T5 后解除帧级串行**：帧入口 acquire `compute_shader_dispatcher` 多帧槽 → 每帧一次 `begin_batch→end_batch_submit` + 按帧 fence 等待 + 缓冲池在途帧 epoch 回收；DetectHead 多输入 `get_as_cpu_multi` 合并读回。帧内 inter-op **不因 RHI 关闭**（F 收口裁定=覆盖路线：多槽批状态 + 每线程绑定态 + 槽互斥 + 线程私有 fence 等待事件保障，证据用例 `test_v2_dx12_parallel`） | `stats().serial_frames`（DX12 恒 0）、`set_device(RHI)` 一条 `_log` |
+| 设备=**RHI**（GL 后端） | **仍帧级串行**（`frame_serial_m_`：GL 单上下文线程亲和、并发正确性未验，T6 挂起） | `stats().serial_frames`（仅 GL 累计） |
 | 驱动线程是池任务 | 帧内 inter-op 退化串行（绝不嵌套「提交+等待」） | `stats().interop_degraded_frames` |
 | 池未初始化 | 同上（不 `init` 池） | 同上 |
 | 算子内并行在池任务内 | `gemm_mt` 回落单线程 | `stats().intraop_degraded_nodes` + `intraop_gemm_stats().fallback_calls` |
@@ -281,14 +283,14 @@ auto r = async.wait_take_result(std::chrono::milliseconds(100));
 | 语义 | 位置 |
 |------|------|
 | Options / Stats / 能力声明 | `include/AI/neural_network/inference/parallel_inference_engine.h` |
-| 构造（帧上限归一 + intraop 宽度推导 + 就绪日志） | `src/.../parallel_inference_engine.cpp:157-172` |
-| `build_dag`：单套算子 + `BuildOptions::declare_intraop_subtasks` + 静态拓扑预计算 + 守卫创建 | `:208-284`（守卫 `:263-267`，`num_subtasks` 读取 `:270-275`） |
-| `run_node_`：每算子守卫 / intra-op 提示 / 与 V1 成对同构的节点体 / 句柄交接 | `:300-443`（守卫 `:307-311`，intra-op 提示 `:314-315`，router 访问闭包 `:329-343`） |
-| `complete_node_`：完成记账、派生就绪、失败作废未派发节点 | `:449-494`（失败作废 `:476-483`） |
-| `run_frame_`：帧级并发门、每帧 `FrameState`、驱动循环、投池、RHI 帧级串行、输出收集 | `:500-670` |
-| `forward` / `forward_dag` / `predict` / `predict_batch` / `detect` | `:676-967` |
-| `stats()` | `:973-991` |
-| **帧内 router 互斥**（问题 1 修复） | `FrameState::router_m` `:150`；四个访问闭包 `:329-343`；GPU 直取 `ComputeOutput` 块 `:375-388`；帧首写源输入（独占，无需锁）`:562-566` |
+| 构造（帧上限归一 + intraop 宽度推导 + 就绪日志） | `src/.../parallel_inference_engine.cpp:220-235` |
+| `build_dag`：单套算子 + `BuildOptions::declare_intraop_subtasks` + 静态拓扑预计算 + 守卫创建 | `:271-350`（守卫 `:326-330`，`num_subtasks` 读取 `:334-338`） |
+| `run_node_`：每算子守卫 / intra-op 提示 / 与 V1 成对同构的节点体 / 句柄交接 | `:368-532`（守卫 `:375`，intra-op 提示 `:383`，router 访问闭包 `:397-411`，**T5 DetectHead 合并读回** `:487-511`） |
+| `complete_node_`：完成记账、派生就绪、失败作废未派发节点 | `:538-583`（失败作废 `:565-572`） |
+| `run_frame_`：帧级并发门、**T5 帧级 GPU 作用域（槽/批/epoch）**、每帧 `FrameState`、驱动循环、投池（TLS 槽继承）、RHI 串行判定（仅 GL）、输出收集 | `:589-800`（作用域 `:634-649`，投池槽继承 TLS 绑定 `:729`、投池块 `:720-739`，`out_detect_deps` 合并读回 `:775-797`） |
+| `forward` / `forward_dag` / `predict` / `predict_batch` / `detect` | `:806-1105` |
+| `stats()` | `:1111-1129` |
+| **帧内 router 互斥**（问题 1 修复） | `FrameState::router_m` `:213`；四个访问闭包 `:397-411`；GPU 直取 `ComputeOutput` 块 `:443-456`；帧首写源输入（独占，无需锁）`:672-676` |
 | intra-op 提示 API（gemm 侧） | `include/AI/neural_network/core/gemm.h`（hint 段）、`src/.../core/gemm.cpp:159-240,332-335` |
 | 节点 `num_subtasks` 声明 | `src/.../runtime/dag_builder.cpp:103-121,589-607` |
 | 专用帧线程（AsyncParallelEngine 侧） | `src/.../inference/async_parallel_engine.cpp:42-48,132-158,329-333` |
@@ -296,7 +298,7 @@ auto r = async.wait_take_result(std::chrono::milliseconds(100));
 
 ## 10. 已知边界与后续
 
-- **T5 才能真并行 RHI**：每帧一次批提交、合并读回（`get_as_cpu_multi`）、按帧 fence 与 buffer epoch 回收都在 T5；本轮 V2 在 RHI 下是「正确但串行」，并已如实计入 `serial_frames`。
+- **T5 已在 DX12 真并行**：每帧一次批提交、合并读回（`get_as_cpu_multi`）、按帧 fence 与 buffer epoch 回收均已落地，V2 在 RHI(DX12) 下多帧并发（`serial_frames` 恒 0）；仅 GL 后端仍帧级串行并计入 `serial_frames`（T6 挂起，见 §8）。
 - **在途 3 的 2.5× 余量很小**（流水线上限 2.57×）：最终质量轮若仍不达标，可调的是调度（在途深度需用户裁定、基准图深度、intra-op 宽度、守卫交接开销），**不是断言**。
 - **帧内 inter-op 的粒度是节点**：单节点算子（如一次大 conv）内部只有 intra-op 一条并行来源；T4b 写算子内多线程内核后，`num_subtasks` 会接上更细的分块。
 - **并发与压力覆盖**：确定性时序（多线程并发 + 多帧）+ **多分支 DAG 并发压力用例**（`t7_multibranch_concurrent_stress`：4 支路 × 2 层、72 帧在飞、与串行基线对拍、90s 死锁看门狗）已入库；**长时间 soak / 随机抢占**仍留后续。

@@ -20,9 +20,12 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 // gpu_tensor 是 AI 网络层在 RHI 缓冲之上的语义封装（shared_ptr<rhi::buffer> +
 // 元素计数 + 主机镜像），池化接口直接复用该类型以保持 AI 网络路径 API 不变
@@ -46,6 +49,8 @@ public:
     // 确认 submit_seq 及以前标记的提交均已由 GPU 完成
     // 实现应把对应 pending 缓冲退回空闲表供 acquire 复用；超出驻留上限的
     // 缓冲在此处物理回收（GL: glDeleteBuffers）
+    // T5：多帧在飞时调用方须以 retire_watermark() 封顶本参数（见 epoch_begin 注释），
+    // 否则可能放行仍被活动帧句柄引用的缓冲。
     // 返回本次实际退役（pending→free）的缓冲数：0 = 无退役 ⇒ 句柄/地址未因
     // 本次调用失效（供 P2-1 描述符缓存「无退役则保留」判据）。
     virtual size_t retire_until(uint64_t submit_seq) = 0;
@@ -55,6 +60,70 @@ public:
 
     // 推进提交序号：在每次 dispatch submit 完成后调用
     void advance_submit_seq() { ++m_submit_seq; }
+
+    // ==================== T5：在途帧 epoch（多帧在飞的退役水位） ====================
+    // 问题（方案 §5 风险原文）：池按全局 submit_seq 退役，多帧在飞时会放行「仍被
+    // 他帧 router/句柄引用」的缓冲（retire_all/retire_batch 拿到的是全局当前序号，
+    // GPU 全量同步只证明「提交完成」，不证明「没有活着的帧还持有句柄」）。
+    //
+    // 口径：帧入口 epoch_begin() 登记「本帧开始时的提交序号 start_seq」，帧出口
+    // epoch_end() 撤销。任何 pending 缓冲的 stamp s 都在它被 release 的那一刻打上
+    // 当前全局序号；放行条件 = s < min(活动帧 start_seq)：
+    //   · 持有性：帧 F 活跃于 stamp 时刻 ⇒ F.start_seq ≤ s ⇒ 水位 > s 时 F 必已结束
+    //     （且帧出口在结束前已 drop 全部句柄），活动帧（start>s）在 stamp 后才启动，
+    //     不可能持有该缓冲 ⇒ 无 use-after-recycle；
+    //   · GPU 完成：能推进到「水位 > s」意味着所有 start ≤ s 的帧都已结束，而每帧
+    //     出口都有 end_batch_submit / wait（Signal+Wait）全量同步 ⇒ 其 GPU 工作完成。
+    // 无活动帧（V1 / 训练单帧路径，从不调 epoch_begin）时水位 = UINT64_MAX ⇒
+    // retire 口径与旧实现逐字一致（C1「V1/训练行为不变」）。
+    // 注意与 generation() 区分：generation 是**物理驱逐**纪元（描述符缓存假命中防线），
+    // 本值是**在途帧**水位（回收放行防线），两者互不替代。
+    uint64_t epoch_begin() {
+        uint64_t start_seq = m_submit_seq.load(std::memory_order_acquire);
+        uint64_t token = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_epoch_mutex);
+            token = ++m_epoch_seq;
+            m_active_epochs_.push_back({token, start_seq});
+            uint64_t wm = UINT64_MAX;
+            for (const auto& e : m_active_epochs_) {
+                if (e.start_seq < wm) wm = e.start_seq;
+            }
+            m_epoch_watermark.store(wm, std::memory_order_release);
+        }
+        return token;
+    }
+
+    // 帧出口：撤销一个活动 epoch（按 token；重复/未知 token 静默忽略）
+    void epoch_end(uint64_t token) {
+        std::lock_guard<std::mutex> lk(m_epoch_mutex);
+        for (auto it = m_active_epochs_.begin(); it != m_active_epochs_.end(); ++it) {
+            if (it->token == token) {
+                m_active_epochs_.erase(it);
+                break;
+            }
+        }
+        uint64_t wm = UINT64_MAX;
+        for (const auto& e : m_active_epochs_) {
+            if (e.start_seq < wm) wm = e.start_seq;
+        }
+        m_epoch_watermark.store(wm, std::memory_order_release);
+    }
+
+    // 有效退役水位 = min(当前提交序号, 在途帧水位)：
+    // retire 调用方一律先取本值再 retire_until(...)，即可同时满足
+    // 「GPU 已确认 ≤ 该序号的提交完成」与「无活动帧仍持有该序号段的句柄」。
+    uint64_t retire_watermark() const {
+        const uint64_t wm = m_epoch_watermark.load(std::memory_order_acquire);
+        const uint64_t seq = m_submit_seq.load(std::memory_order_acquire);
+        return (wm < seq) ? wm : seq;
+    }
+
+    // 活动帧数（观测/测试用）
+    size_t active_epoch_count() const {
+        std::lock_guard<std::mutex> lk(m_epoch_mutex);
+        return m_active_epochs_.size();
+    }
 
     // 池纪元（非虚，T7 P1-1 描述符缓存假命中防线）：
     // 实现每次【物理驱逐】（delete 空闲缓冲——LRU 超预算 / 空闲总数超限 / OOM 跨桶救援）
@@ -72,9 +141,22 @@ public:
     virtual std::string stats_summary() { return {}; }
 
 protected:
-    uint64_t m_submit_seq = 0;
+    // 原子化（2026-11-01 池加锁配套）：advance 在提交线程、读取在推理/退役线程，
+    // 普通 uint64_t 是数据竞争；对齐 64 位原子读改写在目标平台零额外开销。
+    std::atomic<uint64_t> m_submit_seq{0};
     // 池纪元计数（见 generation() 注释）：实现于物理驱逐点递增
-    uint64_t m_generation_ = 0;
+    std::atomic<uint64_t> m_generation_{0};
+
+    // ===== T5：在途帧 epoch 状态（见 epoch_begin 注释）=====
+    struct inflight_epoch {
+        uint64_t token = 0;
+        uint64_t start_seq = 0;
+    };
+    mutable std::mutex m_epoch_mutex;                 // 保护下两行（帧并发 begin/end）
+    std::vector<inflight_epoch> m_active_epochs_;
+    uint64_t m_epoch_seq = 0;                         // token 单调分配
+    // 活动帧 start_seq 最小值（无活动帧 = UINT64_MAX）；retire 水位读它
+    std::atomic<uint64_t> m_epoch_watermark{UINT64_MAX};
 };
 
 } // namespace rhi

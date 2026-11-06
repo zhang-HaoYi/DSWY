@@ -300,7 +300,7 @@ CPU `forward` 用 size_t 计算 `H + 2p - k`，输入过小时发生无符号回
 **触发条件**：`core::intraop_subtasks() > 1`（V2 帧执行器按 `DAGNode::num_subtasks` 用
 `core::intraop_subtask_scope` 包住节点 forward；V1/训练链缺省 0 ⇒ 本段整段不进，C1 零变化）。
 
-**切分方式**（`src/AI/neural_network/operators/pooling_operator.cpp:626-741` 论证 + 内核）：
+**切分方式**（`src/AI/neural_network/operators/pooling_operator.cpp:628-746` 论证 + 内核）：
 把输出按「行」展开——一行 =
 `(n, c, oh)` 定下来后的 `out_w` 个输出元素，行数 `rows = N*C*out_h`；块 = 一段连续行。
 块内逐行调用**与单线程完全相同的那段循环**（同 `kh/kw` 顺序、同 `val > max_val` 取
@@ -322,7 +322,7 @@ first-max、同 `sum/count` 累加）。
 
 **池任务上下文退化（死锁防护）**：块执行器在 `runtime::in_pool_task()` 内**退化为单线程内联
 执行**并计 `intraop_op_stats.fallback_in_pool`，绝不「提交 + 同步等待」
-（`src/AI/neural_network/core/intraop_parallel.cpp:116-127`）。数值不变。
+（`src/AI/neural_network/core/intraop_parallel.cpp:116-126`）。数值不变。
 > T4d 修复轮（2026-11-05）：池内 hint>1 的**生产调用**已在决策器 `decide_intraop` ②a 判
 > `blocks=1` ⇒ 走算子原单线程路径，不再进执行器；本防线保留给直接调用方（见
 > `../core/intraop_scheduler.md` §6.5）。

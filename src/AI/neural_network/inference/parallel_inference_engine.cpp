@@ -17,9 +17,14 @@
 // - 算子内并行：节点声明的 num_subtasks 作为线程局部 intra-op 提示包住该节点 forward，
 //   core::gemm() 据此改走 gemm_mt（按 M 行块、累加顺序固定 ⇒ 与单线程逐位一致）。
 //   池任务上下文内 gemm_mt 自行回落单线程（嵌套防过载），本类计入 intraop_degraded_nodes。
-// - 显式退化：RHI 设备下帧级串行（T5 前逐算子 submit_and_wait 不能多帧交错）；
-//   池未就绪/池任务上下文下帧内 inter-op 串行；池拒绝提交时节点内联兜底。
-//   全部进 Stats + 各报一次日志，不静默降级。
+// - 显式退化（T5 后收窄）：设备=RHI(GL 后端) 时**帧级串行**（GL 单上下文线程亲和，
+//   并发正确性未验，T6 挂起）；DX12 后端已由 T5 多槽批提交 + 按帧 fence 解除帧级串行
+//   （serial_frames 只在 GL 串行时累计，DX12 恒 0）。池未就绪/池任务上下文下帧内
+//   inter-op 串行；池拒绝提交时节点内联兜底。全部进 Stats + 各报一次日志，不静默降级。
+// - T5：RHI(DX12) 帧入口 acquire 一个 compute_shader 多帧槽 → 本帧一次
+//   begin_batch→end_batch_submit（每帧一次批提交+批尾等待，而非逐算子 submit_and_wait），
+//   帧内 inter-op 各线程经 TLS 槽绑定录到同一帧槽；DetectHead 多输入改 get_as_cpu_multi
+//   合并读回（顺序=录制→end 批→再读回）；帧出口释放槽并收口缓冲池在途帧 epoch。
 
 #include "AI/neural_network/inference/parallel_inference_engine.h"
 #include "AI/neural_network/inference/post_processor.h"
@@ -45,6 +50,9 @@
 // 告诉算子内并行宽度决策器（core/intraop_scheduler.h）
 #include "AI/neural_network/core/intraop_scheduler.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
+// T5：RHI 多槽批提交（compute_context 访问调度器/缓冲池；buffer_pool 在途帧 epoch）
+#include "AI/neural_network/compute/compute_context.h"
+#include "rhi/buffer_pool.h"
 
 #include "runtime/thread_pool.hpp"
 #include "message/print.hpp"
@@ -102,6 +110,58 @@ std::vector<std::pair<int, std::string>> ordered_deps(
         });
     return indexed_deps;
 }
+
+// ── T5：compute_shader 帧槽 TLS 作用域（异常安全；slot<0 = 不切换，析构恒还原）──
+// 池任务（帧内 inter-op）与帧驱动线程都用它把「本帧的帧槽」绑定到当前线程，
+// 保证录制落到同一 frame_slot、is_batching/批尾账本读到本帧状态。
+struct dispatcher_slot_scope {
+    int prev;
+    explicit dispatcher_slot_scope(int slot)
+        : prev(rhi::compute_shader_dispatcher::current_slot()) {
+        if (slot >= 0) rhi::compute_shader_dispatcher::set_current_slot(slot);
+    }
+    ~dispatcher_slot_scope() { rhi::compute_shader_dispatcher::set_current_slot(prev); }
+    dispatcher_slot_scope(const dispatcher_slot_scope&) = delete;
+    dispatcher_slot_scope& operator=(const dispatcher_slot_scope&) = delete;
+};
+
+// ── T5：帧级 GPU 作用域（DX12）──
+// 帧入口：acquire 槽 + TLS 绑定 + 缓冲池在途帧 epoch_begin + begin_batch（每帧一次批）；
+// 析构逆序收口：end_batch（早退/失败兜底）→ epoch_end → release_frame_slot → 还原 TLS。
+// 声明在 FrameState 之前 ⇒ 析构在 FrameState 之后（先放本帧句柄、后退 epoch/槽）。
+struct frame_gpu_scope {
+    rhi::compute_shader_dispatcher* disp = nullptr;
+    std::shared_ptr<rhi::buffer_pool> pool;
+    int slot = -1;
+    int prev_slot = 0;
+    uint64_t epoch = 0;
+    bool batch_open = false;
+
+    // 槽 + TLS 绑定（epoch/batch 由调用方在绑定成功后继续初始化）
+    void init(rhi::compute_shader_dispatcher* d, std::shared_ptr<rhi::buffer_pool> p) {
+        disp = d;
+        pool = std::move(p);
+        if (!disp) return;
+        prev_slot = rhi::compute_shader_dispatcher::current_slot();
+        slot = disp->acquire_frame_slot();
+        rhi::compute_shader_dispatcher::set_current_slot(slot);
+    }
+
+    ~frame_gpu_scope() {
+        if (disp && batch_open) {
+            // 早退/异常兜底：仍开着的批在此提交收口（正常路径已关 ⇒ 空转免费）
+            disp->end_batch_submit();
+        }
+        if (pool && epoch != 0) pool->epoch_end(epoch);
+        if (disp && slot >= 0) {
+            disp->release_frame_slot(slot);
+            rhi::compute_shader_dispatcher::set_current_slot(prev_slot);
+        }
+    }
+    frame_gpu_scope() = default;
+    frame_gpu_scope(const frame_gpu_scope&) = delete;
+    frame_gpu_scope& operator=(const frame_gpu_scope&) = delete;
+};
 
 } // namespace
 
@@ -279,6 +339,11 @@ mylib::result<void> ParallelInferenceEngine::build_dag(const NetworkConfig& conf
 
     dag_ = std::move(state);
     apply_device_to_operators_();
+    // T5：帧数可配 ≥ max_inflight（设备在 build 后才设的情况由 set_device 再请求一次）
+    if (device_ == compute::compute_device::RHI) {
+        (void)compute::compute_context::instance().request_frame_count(
+            static_cast<unsigned>(opts_.max_concurrent_frames));
+    }
 
     print(MES::_inf,
           "<ParallelInferenceEngine> DAG 构建完成：{} 个节点、{} 个源、算子内并行宽度上限={}",
@@ -412,17 +477,38 @@ mylib::result<void> ParallelInferenceEngine::run_node_(FrameState& frame, int id
     }
 
     // ── ③ 多输入算子（DetectHead / Concat 走 forward_multi；其它取第一个输入）──
-    std::vector<Tensor> multi_inputs;
-    multi_inputs.reserve(deps.size());
-    for (int d : deps) {
-        multi_inputs.push_back(
-            router_cpu(dag_->dag->operator_names[static_cast<size_t>(d)]));
-    }
-
     const bool is_detect =
         (dynamic_cast<operators::DetectHeadOperator*>(op.get()) != nullptr);
     const bool is_concat =
         (dynamic_cast<operators::ConcatOperator*>(op.get()) != nullptr);
+
+    std::vector<Tensor> multi_inputs;
+    multi_inputs.reserve(deps.size());
+    if (is_detect && rhi) {
+        // T5：DetectHead 多尺度输入改 get_as_cpu_multi 合并读回（仅 V2/RHI 路径；
+        // V1 锚点 inference_engine.cpp:387-392 逐次 get_as_cpu 不动）：
+        //   ① 顺序铁律 = 录制 → end 批 → 再读回：先把本帧已录制命令一次提交
+        //     （批尾 submit_and_wait），避免 get_as_cpu_multi 内部触发批内 flush
+        //     把「每帧一次提交」拆成两次；detect 是图末节点 ⇒ 批在本节点收口即
+        //     等价于帧尾提交（批无后续录制者时 end 后为空批，免费）。
+        //   ② 三（多）张量一次三段 fence 合并下载（替代逐个 get_as_cpu 的每张 3 次）。
+        auto* disp = compute::compute_context::instance().dispatcher();
+        if (disp && disp->is_batching()) {
+            disp->end_batch_submit();
+        }
+        std::vector<std::string> dep_names;
+        dep_names.reserve(deps.size());
+        for (int d : deps) {
+            dep_names.push_back(dag_->dag->operator_names[static_cast<size_t>(d)]);
+        }
+        std::lock_guard<std::mutex> lk(frame.router_m);
+        multi_inputs = frame.router.get_as_cpu_multi(dep_names);
+    } else {
+        for (int d : deps) {
+            multi_inputs.push_back(
+                router_cpu(dag_->dag->operator_names[static_cast<size_t>(d)]));
+        }
+    }
 
     mylib::result<Tensor> fwd = [&]() -> mylib::result<Tensor> {
         if (is_detect) {
@@ -536,11 +622,30 @@ mylib::result<std::vector<Tensor>> ParallelInferenceEngine::run_frame_(
 
     stat_frames_.fetch_add(1, std::memory_order_relaxed);
 
-    // ── RHI：帧级串行（T5 前如实退化，不假称并行）──
+    // ── RHI 帧级串行（T5 后仅 GL 后端保留：GL 单上下文线程亲和 + 并发正确性未验，
+    //    T6 挂起不碰；DX12 由 T5 多槽批提交 + 按帧 fence 解除，serial_frames 恒 0）──
     std::unique_lock<std::mutex> rhi_serial(frame_serial_m_, std::defer_lock);
-    if (device_ == compute::compute_device::RHI) {
+    if (device_ == compute::compute_device::RHI &&
+        compute::compute_context::instance().backend() == rhi::backend_type::opengl) {
         rhi_serial.lock();
         stat_serial_frames_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // ── T5：帧级 GPU 作用域（DX12）——多帧槽 + 每帧一次批提交 + 缓冲池在途帧 epoch ──
+    // 必须先于 FrameState 声明：析构（收口）晚于 FrameState（句柄先放、epoch 后退）。
+    frame_gpu_scope gpu_scope;
+    if (device_ == compute::compute_device::RHI &&
+        compute::compute_context::instance().available()) {
+        auto& gctx = compute::compute_context::instance();
+        gpu_scope.init(gctx.dispatcher(), gctx.buffer_pool());
+        if (gpu_scope.slot >= 0) {
+            if (gpu_scope.pool) {
+                gpu_scope.epoch = gpu_scope.pool->epoch_begin();
+            }
+            // 每帧一次 begin_batch（帧内全部算子 dispatch 只录制；批尾一次提交/等待）
+            gctx.dispatcher()->begin_batch();
+            gpu_scope.batch_open = gctx.dispatcher()->is_batching();
+        }
     }
 
     const size_t n = dag_->node_count;
@@ -615,10 +720,13 @@ mylib::result<std::vector<Tensor>> ParallelInferenceEngine::run_frame_(
         // 投池：fire-and-forget（**不阻塞等待**；嵌套防过载只禁止「提交+等待」）
         if (!submit.empty()) {
             auto& pool = ::runtime::get_pool();
+            const int frame_slot = gpu_scope.slot;   // T5：池任务继承本帧帧槽
             for (int idx : submit) {
                 try {
-                    pool.submit_lightweight([this, frame, idx, inflight, ready_batch]() {
+                    pool.submit_lightweight([this, frame, idx, inflight, ready_batch, frame_slot]() {
                         core::intraop_frame_context_scope worker_ctx(inflight, ready_batch);
+                        // T5：TLS 绑定本帧槽 ⇒ 录制/is_batching/批尾读到同一 frame_slot
+                        dispatcher_slot_scope slot_scope(frame_slot);
                         complete_node_(frame, idx);
                     });
                     stat_interop_tasks_.fetch_add(1, std::memory_order_relaxed);
@@ -671,10 +779,17 @@ mylib::result<std::vector<Tensor>> ParallelInferenceEngine::run_frame_(
                     dag_->dag->operators[i].get())) {
                 continue;
             }
-            for (int d : dag_->deps[i]) {
-                const std::string& dn = dag_->dag->operator_names[static_cast<size_t>(d)];
-                if (frame->router.has(dn)) {
-                    out_detect_deps->push_back(frame->router.get_as_cpu(dn));
+            // T5：多尺度输入合并读回（与 run_node_ 同源 get_as_cpu_multi；run_node_
+            // 已下载过 ⇒ 命中 host 缓存，不再产生第二次 fence 等待）
+            std::vector<std::string> names;
+            {
+                std::lock_guard<std::mutex> lk(frame->router_m);
+                for (int d : dag_->deps[i]) {
+                    const std::string& dn = dag_->dag->operator_names[static_cast<size_t>(d)];
+                    if (frame->router.has(dn)) names.push_back(dn);
+                }
+                if (!names.empty()) {
+                    *out_detect_deps = frame->router.get_as_cpu_multi(names);
                 }
             }
             break;
@@ -812,11 +927,19 @@ void ParallelInferenceEngine::set_training(bool training) {
 void ParallelInferenceEngine::set_device(compute::compute_device d) {
     device_ = d;
     apply_device_to_operators_();
-    // RHI 下帧级串行是当前实现的诚实边界（T5 解除）
+    // T5 收口：RHI(DX12) 不再帧级串行——多槽批提交 + 按帧 fence 由 dispatcher 保障；
+    // GL 后端仍帧级串行（run_frame_ 内按后端判定，serial_frames 只在 GL 累计）。
+    // inter-op 不因 RHI 关闭（F 收口裁定：文档/日志原「关闭且串行」措辞与代码不符，
+    // 由 T5 多槽+fence 保障正确性，改为如实描述；见 parallel_inference_engine.md §8）。
     if (d == compute::compute_device::RHI) {
-        print(MES::_war,
-              "<ParallelInferenceEngine> 设备=RHI：帧内 inter-op 关闭且帧级串行"
-              "（当前 RHI 提交仍逐算子同步；多槽批提交/按帧 fence 属 T5，V2 不做假并行）");
+        auto& ctx = compute::compute_context::instance();
+        // 帧数可配 ≥ max_inflight（DX12 交换链/帧槽；GL 等后端返回 false 忽略）
+        (void)ctx.request_frame_count(static_cast<unsigned>(opts_.max_concurrent_frames));
+        print(MES::_log,
+              "<ParallelInferenceEngine> 设备=RHI：T5 多槽批提交已启用（每帧一次"
+              " begin_batch→end_batch_submit + 按帧 fence 等待；帧内 inter-op 按"
+              " use_interop 条件生效）；帧数配置={}（≥max_inflight 口径，后端支持时生效）",
+              ctx.frame_count());
     }
 }
 

@@ -535,6 +535,29 @@ target_include_directories(test_parallel_inference PRIVATE ${CMAKE_SOURCE_DIR}/s
 add_test(NAME test_parallel_inference COMMAND test_parallel_inference)
 
 # ------------------------------------------------------------------------------
+# T5：V2 DX12 并发提交测试（多槽批提交 / 按帧 fence / 在途帧 epoch 回收 /
+# DetectHead get_as_cpu_multi 合并读回 + F 收口证据：RHI 下 inter-op 并发提交
+# 无 fence 串行化残留）。合成多分支小图，无外部资产 ⇒ 不设 SKIP_RETURN_CODE；
+# DX12 不可用时进程内打印 [跳过] 返回 0（GPU 后端门禁先例）。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_v2_dx12_parallel
+    SOURCES test_v2_dx12_parallel.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_v2_dx12_parallel PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_v2_dx12_parallel PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_include_directories(test_v2_dx12_parallel PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_options(test_v2_dx12_parallel PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_v2_dx12_parallel COMMAND test_v2_dx12_parallel)
+
+# ------------------------------------------------------------------------------
 # 算子内多线程内核测试（T4b）：conv2d / pooling(max+avg) / concat 三类算子的
 # 算子内多线程内核与单线程路径逐位一致（hint 0/1/2/4/8/16 多档 × 小中大形状 ×
 # stride/padding × batch × concat 的 dim=1/2/3 多输入），池任务内调用退化为单线程

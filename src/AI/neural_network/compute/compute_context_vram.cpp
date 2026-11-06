@@ -109,10 +109,13 @@ void compute_context::setup_buffer_pool() {
     auto pool = buffer_pool_;
     dispatcher_->set_pool_linkage(
         [pool]() { pool->advance_submit_seq(); },
-        [pool]() { pool->retire_until(pool->current_submit_seq()); },
+        // T5：退役水位 = min(当前提交序号, 在途帧 epoch 水位)——多帧在飞时不放行
+        // 仍被活动帧句柄引用的缓冲（方案 §5 风险）；无活动帧（V1/训练）时水位=序号，
+        // 与旧口径逐字一致。
+        [pool]() { pool->retire_until(pool->retire_watermark()); },
         [pool]() -> size_t {
-            uint64_t seq = pool->current_submit_seq();
-            if (seq > 0) return pool->retire_until(seq - 1);
+            const uint64_t cap = pool->retire_watermark();
+            if (cap > 0) return pool->retire_until(cap - 1);
             return 0;
         },
         // T7 P1-1：池纪元入描述符缓存完整键（物理驱逐后缓存 miss 重建）
@@ -141,9 +144,10 @@ std::shared_ptr<rhi::buffer> compute_context::create_gpu_buffer(size_t size_byte
 
     if (buffer_pool_) {
         // 批处理安全：仅退役更早批次确认完成的缓冲；批内复用禁止（见 gpu_backend 注释）
-        uint64_t seq = buffer_pool_->current_submit_seq();
-        if (seq > 0) {
-            buffer_pool_->retire_until(seq - 1);
+        // T5：以在途帧 epoch 水位封顶（多帧在飞时不放行他帧仍持有的缓冲）
+        const uint64_t cap = buffer_pool_->retire_watermark();
+        if (cap > 0) {
+            buffer_pool_->retire_until(cap - 1);
         }
         // acquire 会为旧 AI gpu_tensor 路径预填 host_data（本 NN 路径不用，随临时对象释放）
         auto t = buffer_pool_->acquire(size_bytes);

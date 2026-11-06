@@ -287,22 +287,22 @@ ON 轨（`cache_half_`）且 `core::gemm_f16_native_available()`（AVX-512 档�
 > 宽度决策器（T4c 取代静态阈值）：[../core/intraop_scheduler.md](../core/intraop_scheduler.md)。
 
 **触发条件**：`core::intraop_subtasks() > 1`。该值是**线程局部**提示，由 V2 帧执行器按
-`DAGNode::num_subtasks` 用 `core::intraop_subtask_scope` 包住节点 forward（`src/AI/neural_network/inference/parallel_inference_engine.cpp:315`）；
+`DAGNode::num_subtasks` 用 `core::intraop_subtask_scope` 包住节点 forward（`src/AI/neural_network/inference/parallel_inference_engine.cpp:383`）；
 V1 推理链与训练链缺省 0 ⇒ 本段整段不进，**零开销、零行为变化**（C1）。
 
-**切分方式**（`src/AI/neural_network/operators/conv2d_operator.cpp:83-215` 论证 + 内核）：
+**切分方式**（`src/AI/neural_network/operators/conv2d_operator.cpp:85-215` 论证 + 内核）：
 把本批 `N` 个样本 × `Hout` 行的输出展开成 `N*Hout` 个**行单元**
 （每单元 = 一整行输出 = `Wout` 个空间列），块 = 一段连续行单元；每个块在自己的**列区间**
 `[oh0*Wout, oh1*Wout)` 内完成 im2col → GEMM → +bias 三段（`conv_col_slice`，`:142`）。
 块间输出列区间互不重叠 ⇒ 无共享写、无归约、无汇总步骤。
 
-**切几块 / 要不要并行（T4c：静态阈值已删除）**：由决策器给出，接线在 `:341-399`：
+**切几块 / 要不要并行（T4c：静态阈值已删除）**：由决策器给出，接线在 `:347-399`：
 
 | 步骤 | 位置 | 含义 |
 |---|---|---|
 | `decide_intraop(wd)` | `:358` | `work_units = N·M·Hout·Wout·K`（MAC 数）、`total_units = N·Hout`、`hint = intraop_subtasks()`；hint <= 1 时**不询问决策器**（零开销面，C1） |
 | `sched.blocks >= 2` ⇒ 并行 | `:385` | `run_intraop_decided(sched, block_hint=0, …)`：按列切块 + 逐块计时 + 学习实测加速比 |
-| 否则 ⇒ 单线程 | `:392-399` | `note_intraop_decision` 记账 → `intraop_serial_timer` 采**真实单线程成本** → `intraop_subtask_scope(0)` 清零提示 → 原单线程路径 |
+| 否则 ⇒ 单线程 | `:391-399` | `note_intraop_decision` 记账 → `intraop_serial_timer` 采**真实单线程成本** → `intraop_subtask_scope(0)` 清零提示 → 原单线程路径 |
 | 旧静态阈值 | **已删除** | `kConvColMinColsPerBlock = 256` 列（原 `:116`）与 `choose_intraop_blocks` 调用一并移除 |
 
 **为什么按空间列（GEMM 的 N 维）切**：推理卷积的 `M = out_channels` 常常只有 16~64，
@@ -324,7 +324,7 @@ M 维切分块数被 M 卡死（`gemm_mt` 的行块还受微核 M=8 对齐下限
 **池任务上下文退化（死锁防护）**：块执行器检测到 `runtime::in_pool_task()`（V2 帧内
 inter-op 把节点投进池里跑）时**退化为单线程内联执行**并计 `intraop_op_stats.fallback_in_pool`，
 **绝不「提交 + 同步等待」**（worker 占线等自己派发的任务 ⇒ 死锁）。数值不变。
-落点：`src/AI/neural_network/core/intraop_parallel.cpp:116-127`。
+落点：`src/AI/neural_network/core/intraop_parallel.cpp:116-126`。
 > T4d 修复轮（2026-11-05）：池内 hint>1 的**生产调用**已在决策器 `decide_intraop` ②a 判
 > `blocks=1` ⇒ 走上面 blocks==1 的原单线程路径，不再进执行器（池内名义宽度曾绕过价值
 > 闸门，@160 V1 臂 −25.8% 吞吐）；本条防线保留给直接调用方与执行器直调用例，

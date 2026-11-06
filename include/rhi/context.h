@@ -131,6 +131,19 @@ namespace rhi {
          * DX12/Vulkan 无上下文亲和约束，基类默认实现直接返回 true。
          */
         virtual bool make_current_on_thread() { return true; }
+
+        /**
+         * @brief 配置上下文帧数（T5：帧槽/交换链回缓冲数量；DX12 原硬编码 2 改可配）
+         * @param n 请求帧数（DX12 侧会 clamp 到 ≥1；调用方应给 ≥ 自身 max_inflight）
+         * @return true  已生效
+         * @return false 后端不支持 / 时机不合适（如交换链已创建）——调用方按旧值继续
+         *
+         * 默认实现返回 false（无帧槪念的后端），既有后端行为零变化。
+         */
+        virtual bool set_frame_count(unsigned /*n*/) { return false; }
+
+        /// 当前帧数（无帧槪念的后端返回 0）
+        virtual unsigned frame_count() const { return 0; }
     };
 
     /**

@@ -16,6 +16,7 @@
 #include <vector>
 #include <functional>
 #include <cstdlib>
+#include <mutex>
 
 namespace rhi {
 namespace directx12 {
@@ -915,6 +916,7 @@ namespace directx12 {
         }
 
         ~dx12_command_pool() override {
+            std::lock_guard<std::mutex> lk(m_allocator_mutex);
             print(MES::_log, "<DX12_Command_Pool> 销毁命令池，回收 {} 个命令分配器",
                   m_allocator_pool.size());
         }
@@ -928,28 +930,39 @@ namespace directx12 {
 
         // L2-A：按目标队列类型创建命令缓冲区（DIRECT/COMPUTE/COPY）。
         // COPY 列表仅承载复制/屏障命令（上传/读回走 COPY 队列专用）。
+        // T5：allocator 池加锁——多帧并发 create/归还（V2 每帧独立 recorder）会对
+        // 同一 m_allocator_pool 做 pop_back/push_back，无锁即数据竞争。
         std::unique_ptr<command_buffer> create_command_buffer_of_type(D3D12_COMMAND_LIST_TYPE list_type) {
             ComPtr<ID3D12CommandAllocator> allocator;
-            if (!m_allocator_pool.empty()) {
-                allocator = std::move(m_allocator_pool.back());
-                m_allocator_pool.pop_back();
-            } else {
+            {
+                std::lock_guard<std::mutex> lk(m_allocator_mutex);
+                if (!m_allocator_pool.empty()) {
+                    allocator = std::move(m_allocator_pool.back());
+                    m_allocator_pool.pop_back();
+                }
+            }
+            if (!allocator) {
                 HRESULT hr = m_device->CreateCommandAllocator(list_type,
                                                               IID_PPV_ARGS(&allocator));
                 dx12_utils::check_hresult(hr, "创建命令分配器");
             }
 
             // 归还回调：command_buffer 析构时把 allocator 归还池（生命周期：池必须
-            // 比其创建的 buffer 存活更久——device 生命周期约束保证这一点）
+            // 比其创建的 buffer 存活更久——device 生命周期约束保证这一点）。
+            // T5：归还同样在锁内（多帧并发析构路径）。
             auto self = this;
             return std::make_unique<dx12_command_buffer>(
                 m_device, allocator.Get(), m_context,
-                [self, allocator]() { self->m_allocator_pool.push_back(allocator); },
+                [self, allocator]() {
+                    std::lock_guard<std::mutex> lk(self->m_allocator_mutex);
+                    self->m_allocator_pool.push_back(allocator);
+                },
                 list_type);
         }
 
         // 空闲分配器数量（诊断/测试用）
         size_t free_allocator_count() const {
+            std::lock_guard<std::mutex> lk(m_allocator_mutex);
             return m_allocator_pool.size();
         }
 
@@ -960,6 +973,7 @@ namespace directx12 {
                 HRESULT hr = m_device->CreateCommandAllocator(m_list_type,
                                                               IID_PPV_ARGS(&allocator));
                 dx12_utils::check_hresult(hr, "预分配命令分配器");
+                std::lock_guard<std::mutex> lk(m_allocator_mutex);
                 m_allocator_pool.push_back(std::move(allocator));
             }
         }
@@ -968,6 +982,8 @@ namespace directx12 {
         ID3D12Device* m_device;
         dx12_context* m_context;
         D3D12_COMMAND_LIST_TYPE m_list_type;    ///< 命令池默认命令列表类型（L2-A）
+        // T5：allocator 池互斥（取用 / 归还 / 诊断读 / 预分配；多帧并发录制）
+        mutable std::mutex m_allocator_mutex;
         std::vector<ComPtr<ID3D12CommandAllocator>> m_allocator_pool;  ///< 空闲命令分配器池
     };
 

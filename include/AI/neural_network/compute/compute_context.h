@@ -127,6 +127,14 @@ public:
     std::shared_ptr<rhi::device> device() const { return device_; }
     rhi::compute_shader_dispatcher* dispatcher() const { return dispatcher_.get(); }
 
+    // ── T5：帧数配置（DX12 帧槽数从硬编码 2 改可配，应 ≥ V2 max_inflight）──
+    // 后端不支持（GL 等返回 false）/ 时机不合适（交换链已建）时返回 false，
+    // 调用方按旧值（2）继续，不视为错误。
+    bool request_frame_count(unsigned n) {
+        return context_ && context_->set_frame_count(n);
+    }
+    unsigned frame_count() const { return context_ ? context_->frame_count() : 0u; }
+
     // 缓冲池公开访问器（逐 epoch 显存水位探针读 stats_summary 用）：
     // 池未接入时为空 shared_ptr；只返回副本不暴露可变引用（buffer_pool 前向声明，
     // 调用方要触成员函数须自含 rhi/buffer_pool.h 完整类型）。

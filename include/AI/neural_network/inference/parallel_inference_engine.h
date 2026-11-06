@@ -26,9 +26,10 @@
 // 能力边界（**显式退化，不静默降级**，全部进 `Stats` 并在日志里各报一次）：
 // - 驱动线程是池任务（`runtime::in_pool_task()`）或池未初始化 ⇒ 本帧帧内 inter-op
 //   退化为串行（`interop_degraded_frames`），绝不嵌套「提交+等待」（死锁防护）。
-// - 设备=RHI（DX12/GL）⇒ 帧级串行（`serial_frames`）：当前 RHI 提交仍需逐算子同步，
-//   多槽批提交/按帧 fence/buffer epoch 回收属 T5；V2 在 RHI 下**如实报告串行**，
-//   不假称并行。
+// - 设备=RHI：**T5 后**帧级串行只保留在 GL 后端（`serial_frames` 仅 GL 累计，
+//   上下文线程亲和 + 并发正确性未验）；DX12 由 T5 多槽批提交 + 按帧 fence 解除——
+//   每帧 acquire 一个 compute_shader 帧槽、帧内一次 begin_batch→end_batch_submit、
+//   DetectHead 多输入 get_as_cpu_multi 合并读回、缓冲池按在途帧 epoch 回收。
 // - GL 后端不适用（上下文线程亲和）；工厂/调用方应在 GL 下选择 V1（T6 接线）。
 //
 // 设计约束：
@@ -92,7 +93,7 @@ public:
         // ── 显式退化（诚实报告，不静默） ──
         uint64_t interop_degraded_frames = 0; ///< 帧内 inter-op 退化为串行的帧数（池任务/池未就绪/开关关闭）
         uint64_t intraop_degraded_nodes = 0;  ///< 算子内并行因池任务上下文而回落的节点数
-        uint64_t serial_frames = 0;           ///< 因设备=RHI 而帧级串行的帧数（T5 前）
+        uint64_t serial_frames = 0;           ///< 因帧级串行而串行执行的帧数（T5 后仅 GL 后端累计，DX12 恒 0）
         // ── 配置 ──
         size_t intraop_subtasks = 0;          ///< 生效的算子内并行宽度（声明上限）
         size_t max_inflight_hint = 0;         ///< = max_concurrent_frames（便于与 AsyncParallelEngine 对齐）

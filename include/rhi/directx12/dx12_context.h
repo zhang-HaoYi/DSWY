@@ -40,6 +40,89 @@ namespace directx12 {
         std::unique_ptr<gpu_adapter_info> m_info;
     };
 
+    // ===== T5 R10：D3D12 调试层探测（进程级，头内联）=====
+    // 探测方式（方案 §6 T5 质量门原文照做）：
+    //   ① D3D12GetDebugInterface 拿 ID3D12Debug / ID3D12Debug1（调试层可查询）；
+    //   ② 设备 QueryInterface(ID3D12InfoQueue) —— 调试层对该设备生效的实证
+    //      （InfoQueue 属调试层，启用后才能从设备取到），由 dx12_context 建设备时
+    //      写入进程级状态 dx12_debug_device_state()。
+    //   仅①成功但进程内未建 DX12 设备 ⇒ 结论为「未知」（按 OFF 口径记录，见 label）。
+    // 用途：DX12 初始化日志 + 基准 [BENCH-ENV]/逐臂状态打印；调试层带来 2–3 倍
+    // 性能开销 ⇒ 基准按「同状态两臂」判定，ON 时两臂数字同时作废（R10/R11）。
+    struct dx12_debug_layer_status {
+        bool interface_present = false;    // ① ID3D12Debug 可查询
+        bool interface1_present = false;   // ① ID3D12Debug1 可查询
+        bool device_probed = false;        // 进程内已建 DX12 设备并完成 ② 探测
+        bool device_info_queue = false;    // ② 设备侧 InfoQueue 可用（= 层对该设备 ON）
+        enum class state { off, on, unknown };
+        state value() const {
+            if (device_probed) return device_info_queue ? state::on : state::off;
+            if (!interface_present) return state::off;   // 接口都查不到 ⇒ 层不可能开
+            return state::unknown;
+        }
+        bool enabled() const { return value() == state::on; }
+        const char* label() const {
+            switch (value()) {
+                case state::on:      return "ON（带调试层，2–3 倍开销，测量无效）";
+                case state::off:     return "OFF";
+                default:             return "未知（按 OFF 口径记录）";
+            }
+        }
+    };
+
+    // 设备侧探测状态（-1 未知 / 0 OFF / 1 ON）：dx12_context 建设备后写入
+    inline std::atomic<int>& dx12_debug_device_state() {
+        static std::atomic<int> s{-1};
+        return s;
+    }
+
+    // 探测调试层（① 接口层 + ② 设备侧结论读取；不创建设备、无副作用）
+    inline dx12_debug_layer_status probe_dx12_debug_layer() {
+        dx12_debug_layer_status st;
+        ID3D12Debug* dbg = nullptr;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg))) && dbg) {
+            st.interface_present = true;
+            dbg->Release();
+        }
+        ID3D12Debug1* dbg1 = nullptr;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg1))) && dbg1) {
+            st.interface1_present = true;
+            dbg1->Release();
+        }
+        const int dev = dx12_debug_device_state().load(std::memory_order_relaxed);
+        st.device_probed = (dev >= 0);
+        st.device_info_queue = (dev == 1);
+        return st;
+    }
+
+    // ===== T5：线程私有 fence CPU 等待事件 =====
+    // 解除既有硬契约「同一时刻至多一次 DIRECT fence CPU 等待」（V2 多帧并发提交
+    // 要求每队列 fence 多值在飞 + 按帧等待）：每次 CPU wait 使用**调用线程私有**的
+    // 手动复位事件，ResetEvent / SetEventOnCompletion / WaitForSingleObject 全部落
+    // 在同一私有句柄上——多线程并发等待同一 fence 的不同值互不干扰（fence 侧
+    // SetEventOnCompletion 本就支持多事件、多值单调在飞）。私有性由 `static thread_local`
+    // 存储保证（修复轮 P1：原先漏写 thread_local ⇒ 进程级共享单事件，多线程打同一
+    // 句柄会互相提前唤醒/漏信号）；线程退出时 thread_local 对象析构 RAII CloseHandle；
+    // 从不等待的线程不创建句柄。V1 / 训练路径（单线程等待）语义与次数不变。
+    struct thread_fence_wait_event {
+        HANDLE handle = nullptr;
+        HANDLE get() {
+            if (!handle) handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            return handle;
+        }
+        ~thread_fence_wait_event() {
+            if (handle) CloseHandle(handle);
+        }
+    };
+    inline HANDLE current_fence_wait_event() {
+        // T5 修复轮 P1：必须 thread_local——否则本函数返回进程级共享单事件，
+        // 多线程并发 ResetEvent/SetEventOnCompletion/WaitForSingleObject 打同一句柄
+        // 会互相提前唤醒/漏信号（B-3 单等待契约并未真正解除）。thread_local 下每个
+        // 调用线程独享一份，线程退出时本对象析构自动 CloseHandle。
+        static thread_local thread_fence_wait_event ev;
+        return ev.get();
+    }
+
     class dx12_context : public context {
     public:
         dx12_context() : m_initialized(false), m_enable_debug_layer(false) {
@@ -108,6 +191,24 @@ namespace directx12 {
                 if (!create_device()) {
                     print(MES::_err, "<DX12_Context> 创建设备失败");
                     return false;
+                }
+            }
+
+            // T5 R10：探测并打印 D3D12 调试层状态（实证口径 = 设备 QI(ID3D12InfoQueue)，
+            // 调试层开启有 2–3 倍性能开销 ⇒ 基准/性能结论必须带该字段，ON 时测量无效）
+            {
+                ComPtr<ID3D12InfoQueue> info_queue;
+                const bool iq_ok = m_device &&
+                    SUCCEEDED(m_device.As(&info_queue)) && info_queue;
+                dx12_debug_device_state().store(iq_ok ? 1 : 0, std::memory_order_relaxed);
+                const auto st = probe_dx12_debug_layer();
+                if (st.enabled()) {
+                    print(MES::_war, "<DX12_Context> D3D12 调试层: {}",
+                          st.label());
+                    print(MES::_war, "<DX12_Context> 提示：调试层按 dispatch 计开销，"
+                          "本进程的性能断言须标注「测量无效（带调试层）」并跳过");
+                } else {
+                    print(MES::_inf, "<DX12_Context> D3D12 调试层: {}", st.label());
                 }
             }
 
@@ -518,20 +619,40 @@ namespace directx12 {
             return handle;
         }
 
+        static const UINT k_min_frame_count = 1;
+        // T5：帧数从硬编码 2 改为可配（默认 2 = 旧行为）。调用方（V2 引擎经
+        // compute_context::request_frame_count）应传 ≥ 自身 max_inflight 的值；
+        // 交换链已创建后拒绝修改（需 resize 重建，交 attach 路径处理）。
+        bool set_frame_count(unsigned n) override {
+            if (m_swap_chain) {
+                print(MES::_war, "<DX12_Context> set_frame_count: 交换链已创建，忽略（需先释放窗口关联）");
+                return false;
+            }
+            const UINT want = (n < k_min_frame_count) ? k_min_frame_count : static_cast<UINT>(n);
+            if (want != m_frame_count) {
+                print(MES::_log, "<DX12_Context> 帧数配置: {} -> {}（≥max_inflight 口径，T5）",
+                      m_frame_count, want);
+                m_frame_count = want;
+            }
+            return true;
+        }
+
+        unsigned frame_count() const override { return m_frame_count; }
+
         bool wait_for_gpu(DWORD timeout_ms = 5000) {
             return wait_for_queue(m_command_queue.Get(), m_fence.Get(), m_fence_value,
-                                  m_fence_event, timeout_ms, "Direct");
+                                  timeout_ms, "Direct");
         }
 
         // ===== L2-A：按队列等待（COMPUTE / COPY 硬件队列独立 fence） =====
         bool wait_for_compute_gpu(DWORD timeout_ms = 5000) {
             return wait_for_queue(m_compute_queue.Get(), m_fence_compute.Get(), m_fence_value_compute,
-                                  m_fence_event_compute, timeout_ms, "Compute");
+                                  timeout_ms, "Compute");
         }
 
         bool wait_for_copy_gpu(DWORD timeout_ms = 5000) {
             return wait_for_queue(m_copy_queue.Get(), m_fence_copy.Get(), m_fence_value_copy,
-                                  m_fence_event_copy, timeout_ms, "Copy");
+                                  timeout_ms, "Copy");
         }
 
         // ===== T2-A：延迟提交的 Signal / 按值等待（批尾同步收窄 T5 / 亚批流水 T13 基建）=====
@@ -555,11 +676,13 @@ namespace directx12 {
         }
 
         // 等待 signal_direct_no_wait 返回的值（不新发 Signal；已完成值 ≥ 目标 → 快速路径）。
-        // 与 wait_for_queue 共用 m_fence_event —— 契约：同一时刻至多一次 DIRECT fence CPU 等待
-        // （批消费在调用线程串行执行，与 wait_for_gpu 不并发，沿用既有单消费者模型）。
+        // T5：等待事件改为**调用线程私有**（current_fence_wait_event），与 wait_for_queue
+        // 共用的 m_fence_event 契约「同一时刻至多一次 DIRECT fence CPU 等待」已解除——
+        // V2 多帧并发提交下多线程可同时按各自帧的 fence 值等待（多值在飞、互不干扰）。
+        // 既有调用方（V1 逐算子批尾 / 训练批尾 / 测试 wait_deferred）语义不变。
         bool wait_for_direct_fence_value(UINT64 value, DWORD timeout_ms = 5000) {
             if (value == 0) return true;  // 无待等（调用方按 0 过滤后仍防御性放行）
-            if (!m_fence || !m_fence_event) {
+            if (!m_fence) {
                 print(MES::_err, "<DX12_Context> wait_for_direct_fence_value: fence为空");
                 return false;
             }
@@ -568,13 +691,14 @@ namespace directx12 {
             // T5-R0：次数旁增加耗时累计（快速路径析构 ≈0；成功路径=SetEvent+Wait 阻塞段）
             fence_wait_elapsed waited;
             if (m_fence->GetCompletedValue() >= value) return true;
-            ResetEvent(m_fence_event);
-            HRESULT hr = m_fence->SetEventOnCompletion(value, m_fence_event);
+            HANDLE fence_event = current_fence_wait_event();
+            ResetEvent(fence_event);
+            HRESULT hr = m_fence->SetEventOnCompletion(value, fence_event);
             if (FAILED(hr)) {
                 print(MES::_err, "<DX12_Context> wait_for_direct_fence_value: SetEventOnCompletion失败");
                 return false;
             }
-            DWORD ret = WaitForSingleObject(m_fence_event, timeout_ms);
+            DWORD ret = WaitForSingleObject(fence_event, timeout_ms);
             if (ret != WAIT_OBJECT_0) {
                 if (FAILED(m_device->GetDeviceRemovedReason())) {
                     print(MES::_err, "<DX12_Context> GPU设备已被移除(TDR)，延迟等待GPU超时");
@@ -878,8 +1002,10 @@ namespace directx12 {
 
         // 泛化按队列等待：对指定硬件队列插入 Signal，再 CPU 等待其 fence 完成。
         // 用于 wait_for_gpu / wait_for_compute_gpu / wait_for_copy_gpu（三队列独立同步）。
+        // T5：等待事件用调用线程私有的 current_fence_wait_event()（多线程并发等待
+        // 同一/不同队列 fence 均安全；m_fence_*_event 成员保留创建但不再参与等待）。
         bool wait_for_queue(ID3D12CommandQueue* queue, ID3D12Fence* fence,
-                            std::atomic<UINT64>& fence_value, HANDLE fence_event,
+                            std::atomic<UINT64>& fence_value,
                             DWORD timeout_ms, const char* name) {
             if (!queue || !fence) {
                 print(MES::_err, std::string("<DX12_Context> wait_for_") + name + ": 命令队列或fence为空");
@@ -906,8 +1032,9 @@ namespace directx12 {
                 return true;
             }
 
-            // 重置事件状态，然后设置 fence 完成回调
-            // 手动重置事件不会在 Wait 成功后自动清除，必须显式 Reset
+            // 线程私有事件：重置后再注册完成回调（手动复位；Wait 成功后不自动清除，
+            // 同线程下次等待前显式 Reset）。多线程并发等待同一 fence 的不同值互不干扰。
+            HANDLE fence_event = current_fence_wait_event();
             ResetEvent(fence_event);
             hr = fence->SetEventOnCompletion(fence_value_now, fence_event);
             if (FAILED(hr)) {
@@ -1139,7 +1266,8 @@ namespace directx12 {
         int m_width = 800;
         int m_height = 600;
 
-        static const UINT m_frame_count = 2;
+        // T5：可配帧数（原硬编码 static const 2；默认值保持 2 = 旧行为，见 set_frame_count）
+        UINT m_frame_count = 2;
         UINT m_current_frame_index = 0;
 
         ComPtr<IDXGIFactory4> m_factory;

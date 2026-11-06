@@ -542,13 +542,21 @@ namespace directx12 {
         }
 
         // ---- rhi::buffer_pool 接口实现 ----
+        // T5：池互斥——V2 多帧并发下 acquire / 归还（gpu_tensor 删除器）/ retire /
+        // 统计读会对 m_free / m_pending / m_last_use 做并发读改写，无锁即数据竞争
+        // （实测 0xC0000374 堆损坏）。锁序：本池 m_pool_mutex 单层，不与其它锁嵌套
+        //（obtain_raw 内部 OOM 救援走 *_locked 变体，避免同一线程重入）。
 
         AI::network::gpu::gpu_tensor acquire(size_t size_bytes) override {
             AI::network::gpu::gpu_tensor t;
             t.element_count = size_bytes / sizeof(float);
             t.host_data.resize(t.element_count, 0.0f);
 
-            dx12_staging_buffer* raw = obtain_raw(size_bytes);
+            dx12_staging_buffer* raw = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(m_pool_mutex);
+                raw = obtain_raw(size_bytes);
+            }
             if (!raw) {
                 // 显存分配失败：返回空 buffer 并显式告警，不得静默继续
                 print(MES::_war, "<DX12_Buffer_Pool> acquire 失败：{} 字节显存分配失败，返回空 buffer",
@@ -574,6 +582,7 @@ namespace directx12 {
 
         // 返回本次实际退役（pending→free）的缓冲数（P2-1 描述符缓存「无退役则保留」判据）
         size_t retire_until(uint64_t submit_seq) override {
+            std::lock_guard<std::mutex> lk(m_pool_mutex);
             size_t retired = 0;
             while (!m_pending.empty() && m_pending.front().release_seq <= submit_seq) {
                 dx12_staging_buffer* buf = m_pending.front().buf;
@@ -609,6 +618,7 @@ namespace directx12 {
         // 紧凑统计摘要（供训练每 epoch 健康输出融合）：created/reused/pending/free/bytes
         // + evicted（累计 LRU/OOM 救援物理回收数，便于训练日志观察卸载是否发生）
         std::string stats_summary() override {
+            std::lock_guard<std::mutex> lk(m_pool_mutex);
             return "created=" + std::to_string(m_created_count)
                 + " reused=" + std::to_string(m_reused_count)
                 + " pending=" + std::to_string(m_pending.size())
@@ -643,6 +653,12 @@ namespace directx12 {
         // 同桶 ⇒ 真实 OOM 路径下驱逐恒 {0,0}、释放 0 字节后重试注定复败（no-op）。
         // 返回 {实际驱逐数, 释放字节数}。obtain_raw 新建失败分支即调用本函数后重试。
         std::pair<size_t, size_t> emergency_evict_bucket(size_t size_bytes) {
+            std::lock_guard<std::mutex> lk(m_pool_mutex);
+            return emergency_evict_bucket_locked(size_bytes);
+        }
+
+        // T5：obtain_raw 的 OOM 救援内调用版（acquire 已持 m_pool_mutex ⇒ 不得重入）
+        std::pair<size_t, size_t> emergency_evict_bucket_locked(size_t size_bytes) {
             const size_t target = bucket_key(size_bytes);
             size_t evicted = 0;
             size_t bytes = 0;
@@ -732,7 +748,8 @@ namespace directx12 {
                 // 显存分配失败（如 E_OUTOFMEMORY，check_hresult 抛 rhi_error）：
                 // 1) 按全局 LRU 跨桶紧急驱逐空闲缓冲（进本分支即请求桶 free 已空，
                 //    只清同桶恒 {0,0}——必须跨桶释放显存重试才有意义）
-                const auto rescued = emergency_evict_bucket(size_bytes);
+                // T5：acquire 已持池锁 ⇒ 走 _locked 变体（不重入）
+                const auto rescued = emergency_evict_bucket_locked(size_bytes);
                 if (rescued.first > 0) {
                     print(MES::_war, "<DX12_Buffer_Pool> OOM 救援：驱逐 {} 个空闲缓冲释放 {} 字节后重试",
                           rescued.first, rescued.second);
@@ -755,6 +772,7 @@ namespace directx12 {
 
         // 归还底层缓冲到 pending 延迟退役队列（标记当前提交序号）
         void retire_raw(dx12_staging_buffer* raw) {
+            std::lock_guard<std::mutex> lk(m_pool_mutex);
             // 归还前解除映射，保证池内缓冲状态干净（未 map 时 unmap 为幂等空操作）
             raw->unmap();
             m_pending.push_back({raw, m_submit_seq});
@@ -869,6 +887,10 @@ namespace directx12 {
         size_t m_created_count = 0;
         size_t m_reused_count = 0;
         size_t m_evicted_count = 0;
+        // T5：池互斥（acquire / retire_raw 归还 / retire_until / stats_summary /
+        // emergency_evict_bucket 公共入口持锁；内部 *_locked 变体不重入；
+        // 诊断访问器 created_count/free_count 等在静默期调用，不持锁）
+        mutable std::mutex m_pool_mutex;
     };
 
     // =====================================================================

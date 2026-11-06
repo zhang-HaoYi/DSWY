@@ -104,6 +104,8 @@
 #include <windows.h>
 #include <dxgi.h>
 #include <d3d12.h>
+// T5 R10：DX 调试层探测（D3D12GetDebugInterface + 设备侧 ID3D12InfoQueue 结论）
+#include "rhi/directx12/dx12_context.h"
 #endif
 
 using namespace AI::neural_network;
@@ -121,6 +123,28 @@ namespace {
 const char* const kGraphOffice = "office";
 const char* const kGraphOfficial = "official";
 const char* const kGraphSynthetic = "synthetic";
+
+// ── T5 R10：D3D12 调试层状态（两臂同进程同状态；探测方式见 dx12_context.h 注释）──
+// 有 SDK 探测失败 ⇒ 记 OFF/未知口径（R10）；状态 ON ⇒ 性能断言不作为结论（R10/R11）。
+std::string debug_layer_state() {
+#if defined(_WIN32)
+    auto& ctx = AI::neural_network::compute::compute_context::instance();
+    if (ctx.available() && ctx.backend() != rhi::backend_type::directx12) {
+        return "N/A(非DX12后端)";   // 调试层探测只对 DX12 有意义
+    }
+    return rhi::directx12::probe_dx12_debug_layer().label();
+#else
+    return "N/A(非 Windows)";
+#endif
+}
+
+bool debug_layer_enabled() {
+#if defined(_WIN32)
+    return rhi::directx12::probe_dx12_debug_layer().enabled();
+#else
+    return false;
+#endif
+}
 
 struct BenchArgs {
     // ── 测量协议（缺省即正式采样口径：≥200 帧 × 3 轮取中位数，预热 ≥10 帧）──
@@ -318,10 +342,11 @@ void print_environment(const BenchArgs& args) {
 #endif
         std::printf(
             "[BENCH-ENV] backend=RHI(%s) available=%d adapter=\"%s\" driver=\"%s\" "
-            "hw_concurrency=%u\n",
+            "hw_concurrency=%u debug_layer=\"%s\"\n",
             ok ? backend_name(ctx.backend()) : "unavailable", ok ? 1 : 0,
             adapter.c_str(), driver.c_str(),
-            static_cast<unsigned>(std::thread::hardware_concurrency()));
+            static_cast<unsigned>(std::thread::hardware_concurrency()),
+            debug_layer_state().c_str());
         if (!ok) {
             std::printf("[BENCH-ENV] 警告：GPU 后端不可用 ⇒ 两臂都将落到 CPU 路径，"
                         "结论只反映 CPU 性能（显式标注，不假装 GPU）。\n");
@@ -918,6 +943,9 @@ RoundMetrics median_of_rounds(const std::vector<RoundMetrics>& rounds) {
 struct TierArmResult {
     std::string graph, tier, arm;
     int inflight = 0, interval_us = 0;
+    // T5 R11：本臂测量时的 DX 调试层状态（逐臂打印 + 断言段两臂一致性比对；
+    // 两臂同进程 ⇒ 结构上同状态，字段留证）
+    std::string debug_state;
     std::vector<RoundMetrics> rounds;
     RoundMetrics median;
 };
@@ -1443,6 +1471,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ── T5 R10：--device rhi 时显式初始化计算上下文——否则 [BENCH-ENV] 与逐臂
+    // 调试层探测只能拿到「未知」、两臂静默落到 CPU 路径（既有的 available=0 告警）。
+    // 初始化失败不致命：保持既有告警与 CPU 退化路径逐字不变；绝不设 SKIP/改阈值。
+    if (args.device_rhi) {
+        (void)compute::compute_context::instance().initialize();
+    }
+
     // ── 资产探测：请求的图档需要真实模型时，缺失按统一跳过语义退出 ──
     {
         std::vector<std::string> needed;
@@ -1522,6 +1557,11 @@ int main(int argc, char** argv) {
                 tr.arm = v2 ? "V2" : "V1";
                 tr.inflight = inflight;
                 tr.interval_us = interval_us;
+                // T5 R11：逐臂打印调试层状态（同进程两臂同状态；ON ⇒ 两臂同时作废）
+                tr.debug_state = debug_layer_state();
+                std::printf("[BENCH-ARM-STATE] graph=%s tier=%s arm=%s debug_layer=\"%s\"\n",
+                            tag.c_str(), tier.c_str(), tr.arm.c_str(),
+                            tr.debug_state.c_str());
             }
             for (int round = 1; round <= args.rounds; ++round) {
                 for (int v2 = 0; v2 < 2; ++v2) {
@@ -1615,7 +1655,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const double tp_ratio = rt_v2->median.throughput_fps / rt_v1->median.throughput_fps;
-    const bool tp_ok = tp_ratio >= 2.5;   // 阈值原样：3 帧在途吞吐 ≥2.5×V1
+    const bool tp_ok = tp_ratio >= 2.5;   // 阈值原样：3 帧在途吞吐 ≥2.5×V1（R10/R11 只加状态门，阈值不动）
 
     bool lat_ok = false;
     double lat_ratio = 0.0;
@@ -1625,6 +1665,28 @@ int main(int argc, char** argv) {
     } else {
         std::printf("[BENCH-FAIL] graph=%s 单帧延迟档（在途 1）结果缺失，"
                     "无法判定单帧延迟（请确认 --tiers 含 latency）\n", primary.c_str());
+    }
+
+    // ── T5 R10/R11：两臂调试层状态门（本节只决定「判不判」，不改任何阈值）──
+    // R10：调试层开启按 dispatch 计 2–3 倍开销 ⇒ ON 时 2.5×/单帧断言**不作为结论**，
+    //       标注「测量无效（带调试层）」并跳过；两臂数字同时作废（不是只作废 V2）。
+    // R11：两臂必须同状态——同进程逐臂打印 [BENCH-ARM-STATE]，状态不一致同样不判。
+    // 无 SDK/探测失败按 OFF/未知口径记录（R10），不拦截判定。
+    const std::string dbg_v1 = rt_v1->debug_state;
+    const std::string dbg_v2 = rt_v2->debug_state;
+    const bool arms_same_state = (dbg_v1 == dbg_v2);
+    const bool debug_on = debug_layer_enabled();
+    bool skip_perf = false;
+    if (debug_on) {
+        skip_perf = true;
+        std::printf("[BENCH-VERDICT] 测量无效（带调试层）：V1=\"%s\" V2=\"%s\" —— "
+                    "2.5×/单帧断言跳过；关闭调试层后重采 V1 基线再判（R10/R11）\n",
+                    dbg_v1.c_str(), dbg_v2.c_str());
+    } else if (!arms_same_state) {
+        skip_perf = true;
+        std::printf("[BENCH-VERDICT] 两臂调试层状态不一致：V1=\"%s\" V2=\"%s\" —— "
+                    "无同状态证据，2.5×/单帧断言不判（R11）\n",
+                    dbg_v1.c_str(), dbg_v2.c_str());
     }
 
     // C3：两臂输出一致（主判据图）
@@ -1642,13 +1704,17 @@ int main(int argc, char** argv) {
                            prim_parity->output_max_abs_diff <= 1e-5f &&
                            prim_parity->boxes_equal;
 
+    const char* tp_verdict = skip_perf ? "SKIP(测量无效)" : (tp_ok ? "PASS" : "FAIL");
+    const char* lat_verdict = skip_perf ? "SKIP(测量无效)" : (lat_ok ? "PASS" : "FAIL");
     std::printf("[BENCH-VERDICT] graph=%s cadence=real throughput_v2_over_v1=%.3f (需 ≥2.5) "
                 "%s | latency_e2e_p50_v2_over_v1=%.3f (需 ≤1.0) %s | "
                 "c3_output_diff=%.3e (需 ≤1e-5) boxes_equal=%d %s\n",
-                primary.c_str(), tp_ratio, tp_ok ? "PASS" : "FAIL", lat_ratio,
-                lat_ok ? "PASS" : "FAIL",
+                primary.c_str(), tp_ratio, tp_verdict, lat_ratio,
+                lat_verdict,
                 prim_parity ? static_cast<double>(prim_parity->output_max_abs_diff) : -1.0,
                 (prim_parity && prim_parity->boxes_equal) ? 1 : 0,
                 parity_ok ? "PASS" : "FAIL");
-    return (tp_ok && lat_ok && parity_ok) ? 0 : 2;
+    const bool tp_effective_ok = skip_perf || tp_ok;      // 状态门跳过 ⇒ 不作为失败
+    const bool lat_effective_ok = skip_perf || lat_ok;
+    return (tp_effective_ok && lat_effective_ok && parity_ok) ? 0 : 2;
 }

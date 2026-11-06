@@ -209,7 +209,7 @@ shader 的 binding 约束是 8 个输入槽（binding 0-7）加输出（binding 
 **触发条件**：`core::intraop_subtasks() > 1`（V2 帧执行器按 `DAGNode::num_subtasks` 置位；
 V1/训练链缺省 0 ⇒ 本段整段不进，C1 零变化；`forward` 单输入兼容口不涉及）。
 
-**切分方式**（`src/AI/neural_network/operators/concat_operator.cpp:34-98` 论证 + 内核）：
+**切分方式**（`src/AI/neural_network/operators/concat_operator.cpp:37-104` 论证 + 内核）：
 把输出按「行」展开——一行 = 在拼接维 `dim` 上取定 `(p, d)` 后的一整段
 连续 `suffix` 个元素（`suffix` = `dim` 之后各维乘积），输出行数 `rows = prefix * total_dim`。
 块 = 一段连续输出行，块内逐行做**一次 `memcpy`**：
@@ -231,7 +231,7 @@ V1/训练链缺省 0 ⇒ 本段整段不进，C1 零变化；`forward` 单输入
 
 **池任务上下文退化（死锁防护）**：块执行器在 `runtime::in_pool_task()` 内**退化为单线程内联
 执行**并计 `intraop_op_stats.fallback_in_pool`，绝不「提交 + 同步等待」
-（`src/AI/neural_network/core/intraop_parallel.cpp:116-127`）。数值不变。
+（`src/AI/neural_network/core/intraop_parallel.cpp:116-126`）。数值不变。
 > T4d 修复轮（2026-11-05）：池内 hint>1 的**生产调用**已在决策器 `decide_intraop` ②a 判
 > `blocks=1` ⇒ 走算子原单线程路径，不再进执行器；本防线保留给直接调用方（见
 > `../core/intraop_scheduler.md` §6.5）。
