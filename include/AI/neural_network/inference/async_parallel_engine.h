@@ -30,6 +30,12 @@
 // - 引擎内并发上限 = max_inflight（引擎声明 supports_concurrent_predict()==true）
 //   或 1（缺省 false，如 V1 InferenceEngine——其 TensorRouter 裸 map 无锁，并发
 //   predict 会互踩）。是否真并行由引擎实现声明，本类只做上限约束与调度。
+// - **错峰派发（staggered dispatch）**：只改「派发时机」，准入/交付/统计/接口全不动。
+//   派发间隔下限 = 滚动估计的单帧服务时长 / max_inflight（service/N）——多槽同时空出
+//   或首轮准入时按该间隔错峰起跑，避免慢服务下完成聚成「连发 + 长空窗」；槽空出自
+//   补位（距上次派发已达间隔则完成即派，不人为制造延迟）。事件驱动（条件变量通知 +
+//   定时等待），无 sleep 轮询、无新增线程。bootstrap 细节（估计未知时的首轮先验、
+//   快服务不被先验拖慢的原因）见 async_parallel_engine.cpp 的 dispatcher_loop()。
 // - GL 上下文线程亲和：池任务/专用帧线程都不固定，本类不支持 GL 后端（T6 口径下 GL 下
 //   V2 显式退化为 V1）；DX12/CPU 无亲和约束。
 //
@@ -149,6 +155,7 @@ private:
         uint64_t frame_id = 0;     ///< 调用方帧身份
         Tensor input;              ///< 网络输入（派发后仍持有，供引擎读取）
         std::chrono::steady_clock::time_point submit_tp{};  ///< 入队时刻
+        std::chrono::steady_clock::time_point dispatch_tp{};  ///< 派发时刻（服务估计的起点）
         state st = state::pending;
         InferenceResult result;    ///< 完成后的结果（st==done 有效）
     };
@@ -162,6 +169,9 @@ private:
     void release_locked_();
     // 取结果共用逻辑（调用方须已持 mutex_）
     std::optional<AsyncResult> take_locked_();
+    // 当前错峰派发的间隔下限（调用方须已持 mutex_）：
+    // = 滚动估计的单帧服务时长 / max_inflight；估计未知时用 bootstrap 先验。
+    std::chrono::milliseconds dispatch_interval_locked_() const;
 
     std::unique_ptr<IInferenceEngine> engine_;  ///< 单引擎（不复制权重/算子）
     Options opts_;
@@ -186,6 +196,12 @@ private:
     uint64_t next_seq_ = 0;              ///< 下一个发出序号
     uint64_t next_deliver_seq_ = 0;      ///< 下一个应交出的序号
     size_t executing_ = 0;               ///< 当前在引擎 predict 内的帧数
+
+    // —— 错峰派发状态（只影响派发时机；准入/交付/统计不读它们）——
+    // 上次派发时刻：默认 epoch ⇒ 与任何真实时刻的差恒大于间隔 ⇒ 首帧立即派发。
+    std::chrono::steady_clock::time_point last_dispatch_tp_{};
+    // 滚动估计的单帧服务时长(ms)；<0 表示尚无首帧完成、估计未知（用 bootstrap 先验）。
+    float service_est_ms_ = -1.f;
 
     // 统计（全部在 mutex_ 下读写，stats() 加锁快照）
     uint64_t stat_submitted_ = 0;

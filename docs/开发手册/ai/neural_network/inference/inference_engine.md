@@ -192,7 +192,7 @@ mylib::result<void> build_dag(const NetworkConfig& config);
 
 | # | 强制同步位置 | 代码位置 | 语义（不得改变） |
 |---|--------------|----------|------------------|
-| 1 | **逐算子 `submit_and_wait`** | `src/AI/neural_network/inference/inference_engine.cpp:249`（`execute_dag_forward_`）的**单线程逐算子 for** `:293`；GPU 路径在 `:322` / `:363` 调 `op->forward_device()` | 每个算子一次 GPU 提交并**同步等待**。V1 不开 `begin_batch`，故 RHI `dispatch()` 保持"立即执行 + submit_and_wait"旧语义（`include/rhi/compute_shader.h:196`，单算子同步在 `:733`）。**不得**改成每帧一次批提交 |
+| 1 | **逐算子 `submit_and_wait`** | `src/AI/neural_network/inference/inference_engine.cpp:249`（`execute_dag_forward_`）的**单线程逐算子 for** `:293`；GPU 路径在 `:324` / `:363` 调 `op->forward_device()` | 每个算子一次 GPU 提交并**同步等待**。V1 不开 `begin_batch`，故 RHI `dispatch()` 保持"立即执行 + submit_and_wait"旧语义（`include/rhi/compute_shader.h:240`，单算子同步在 `:819`）。**不得**改成每帧一次批提交 |
 | 2 | **逐次 `get_as_cpu` 读回** | 单依赖 `:373`；多依赖 `:391`（`for (const auto& d : deps)` 每输入读回一次） | 每个消费算子在 CPU 入口各读回一次；**不合并读回**、不改读回发生的层 |
 | 3 | **调用线程内解码** | `predict` 的解码在 `:552`；`predict_batch_with_config` 在 `:600` | 解码（DFL / softmax / NMS）发生在**调用 predict 的那条线程**，不在引擎内部线程；**不得移出调用线程**（会破坏运动补偿时序） |
 
@@ -285,11 +285,11 @@ hunk1 是 include 块（两条既有独立注释行内化为行尾注释，腾 2
 - 析构恢复：`src/AI/neural_network/core/gemm.cpp:190-196`（ctor 存 `prev_`、dtor 写回），提示是线程局部 `gemm.cpp:159`。
 - `hw==0`（或 1）⇒ `gemm.cpp:191` `(n > 1) ? n : 0` ⇒ **hint=0，等价改动前行为**。
 - 范围边界（如实声明）：`predict_batch`（`:562`）、`predict_batch_with_config`（`:569`）、`detect`（`:494` 转调）**不在**该作用域内——R13 只点名 predict 路径，其余路径仍为 hint=0 旧行为。
-- 宽度裁剪在决策器：算子仅在 `hint>1` 时询问（`conv2d_operator.cpp:347-359`），`decide_intraop`（`core/intraop_scheduler.cpp:483` 起）依次按**池内第一道闸（②a，`:503-520`）**、负载（`:533-552`）、规模/每块最少工作量（`:554-582`）、单线程探针与实测加速比闸门（`:584-616`）、收益闸门（`:618-630`）裁剪。**T4d 修复轮（2026-11-05，本轮）**：池任务上下文（`in_pool_task()`，bench V1 臂即此）不再走名义宽度分支——`②a` 直接判 `blocks=1`、`reject=in_pool_task`，调用方回**原单线程路径**；名义宽度分支只剩 env 关闭 / 池未初始化（②b，`:521-531`，判据 `nominal_width_context` `:263-267`）。理由与 A/B 硬门实测见下面「机制修正与 A/B 硬门」小节；机制考古与测试改写见 `core/intraop_scheduler.md` §6.5/§6.2。
+- 宽度裁剪在决策器：算子仅在 `hint>1` 时询问（`conv2d_operator.cpp:347-359`），`decide_intraop`（`core/intraop_scheduler.cpp:483` 起）依次按**池内第一道闸（②a，`:503-520`）**、负载（`:533-552`）、规模/每块最少工作量（`:554-582`）、单线程探针与实测加速比闸门（`:584-616`）、收益闸门（`:618-630`）裁剪。**T4d 修复轮（2026-11-05，本轮）**：池任务上下文（`in_pool_task()`，bench V1 臂即此）不再走名义宽度分支——`②a` 直接判 `blocks=1`、`reject=in_pool_task`，调用方回**原单线程路径**；名义宽度分支只剩 env 关闭 / 池未初始化（②b，`:521-531`，判据 `nominal_width_context` `:263-266`）。理由与 A/B 硬门实测见下面「机制修正与 A/B 硬门」小节；机制考古与测试改写见 `core/intraop_scheduler.md` §6.5/§6.2。
 
 #### 执行载体实测（bench 两臂，2026-11-05 日志）
 
-bench 两臂均经 `AsyncParallelEngine`（`bench_inference_v1v2.cpp:989`、`:1033`）。V1 `supports_concurrent_predict()==false`（`inference_engine.h:114`）⇒ `dedicated_driver_==false`（`async_parallel_engine.cpp:42-43`）⇒ 帧在**池任务**内执行（`async_parallel_engine.cpp:160-163`）；V2 声明双 true（`parallel_inference_engine.h:140/:143`）⇒ 专用帧线程（日志 `<AsyncParallelEngine> 引擎要求非池驱动线程…`，打印点 `async_parallel_engine.cpp:44-48`；两段日志中该行只出现在 V2 轮次前，V1 轮次前无）。
+bench 两臂均经 `AsyncParallelEngine`（`bench_inference_v1v2.cpp:1040`、`:1089`）。V1 `supports_concurrent_predict()==false`（`inference_engine.h:114`）⇒ `dedicated_driver_==false`（`async_parallel_engine.cpp:56-57`）⇒ 帧在**池任务**内执行（`async_parallel_engine.cpp:204-207`）；V2 声明双 true（`parallel_inference_engine.h:141/:144`）⇒ 专用帧线程（日志 `<AsyncParallelEngine> 引擎要求非池驱动线程…`，打印点 `async_parallel_engine.cpp:58-62`；两段日志中该行只出现在 V2 轮次前，V1 轮次前无）。
 
 #### 同步 / 异步两路径实测（2026-11-05 直跑，ASCII CWD=build）
 
@@ -307,8 +307,8 @@ bench 两臂均经 `AsyncParallelEngine`（`bench_inference_v1v2.cpp:989`、`:10
 
 ##### 修了什么（fix 设计，file:line 实开核对）
 
-- **病因**：bench V1 臂帧走**池任务**（`async_parallel_engine.cpp:160-163`；V1 `supports_concurrent_predict()==false` `inference_engine.h:114` ⇒ `dedicated_driver_==false` `async_parallel_engine.cpp:42-43`）⇒ 修前 `decide_intraop` ② 的**名义宽度**分支（旧 `intraop_scheduler.cpp:498-507`，判据 `nominal_width_context`）按 `min(hint, total_units)` 直接给块，绕过③ 负载 / ④ grain / ⑤ 探针与加速比 / ⑥ 收益全部价值闸门 ⇒ `run_intraop_blocks` 池内分支（`intraop_parallel.cpp:116-126`）**单线程内联切块执行**（只有切块开销、没有并行收益）⇒ official@160 V1 臂 **6.94→5.15 fps（−25.8%）、p50 145.77→196.6 ms（+35%）**（2026-11-05 真二进制，两跑自重复 ≤0.12%）。
-- **修法（②a 第一道闸）**：`src/AI/neural_network/core/intraop_scheduler.cpp:503-520` —— 池内（且 env 开）直接 `blocks=1、width_budget=1、reject=in_pool_task`，调用方走拒绝分支回**原单线程路径**；`nominal_width_context`（`:263-267`）只剩 env 关闭 / 池未初始化两条（②b，`:521-531`，行为保持原样）。**名义宽度考古**（T4c `eb0b85f8` 引入、纯为执行器归因服务、头文件 `in_pool_task` 契约本就写「宽度判 1」⇒ 契约回归）、边界与 V2 池内节点影响论证见 `core/intraop_scheduler.md` §6.5。
+- **病因**：bench V1 臂帧走**池任务**（`async_parallel_engine.cpp:204-207`；V1 `supports_concurrent_predict()==false` `inference_engine.h:114` ⇒ `dedicated_driver_==false` `async_parallel_engine.cpp:56-57`）⇒ 修前 `decide_intraop` ② 的**名义宽度**分支（旧 `intraop_scheduler.cpp:498-507`，判据 `nominal_width_context`）按 `min(hint, total_units)` 直接给块，绕过③ 负载 / ④ grain / ⑤ 探针与加速比 / ⑥ 收益全部价值闸门 ⇒ `run_intraop_blocks` 池内分支（`intraop_parallel.cpp:116-126`）**单线程内联切块执行**（只有切块开销、没有并行收益）⇒ official@160 V1 臂 **6.94→5.15 fps（−25.8%）、p50 145.77→196.6 ms（+35%）**（2026-11-05 真二进制，两跑自重复 ≤0.12%）。
+- **修法（②a 第一道闸）**：`src/AI/neural_network/core/intraop_scheduler.cpp:503-520` —— 池内（且 env 开）直接 `blocks=1、width_budget=1、reject=in_pool_task`，调用方走拒绝分支回**原单线程路径**；`nominal_width_context`（`:263-266`）只剩 env 关闭 / 池未初始化两条（②b，`:521-531`，行为保持原样）。**名义宽度考古**（T4c `eb0b85f8` 引入、纯为执行器归因服务、头文件 `in_pool_task` 契约本就写「宽度判 1」⇒ 契约回归）、边界与 V2 池内节点影响论证见 `core/intraop_scheduler.md` §6.5。
 - **改动面**：`intraop_scheduler.{h,cpp}` + `test_intraop_scheduler.cpp`（T6）+ `test_intra_op_parallel.cpp`（T4，新增执行器直调面）+ 手册 6 篇；**3 个 T4d 文件与 HEAD 逐字节一致**（`git hash-object` == HEAD blob），`bench_inference_v1v2.cpp` 零改动、断言一字未动。
 
 ##### 背靠背 A/B 实测（R12：同日相邻窗口；命令/负载/重型进程随读数）
@@ -346,7 +346,7 @@ bench 两臂均经 `AsyncParallelEngine`（`bench_inference_v1v2.cpp:989`、`:10
 - ②a 的触发判据 = `runtime::in_pool_task()`（`intraop_scheduler.cpp:514`）：
   - **同步直调 predict**（用户线程，非池任务）⇒ 不触发 ⇒ 依次走③ 负载 `:533-552`、④ grain `:554-582`、⑤ 探针与实测加速比闸门 `:584-616`（`kMinSpeedup=1.25`；@160 官方小层实测加速比 0.8~1.0）、⑥ 收益闸门 `:618-630` ⇒ @160 判 `grain/not_worthwhile` ⇒ `blocks=1` ⇒ **原单线程路径（= T4d 前行为）**；@320 判并行由 T8 实测 `parallel_calls=5>0` 印证（`fix_test_parallel_inference.log`）。
   - **AsyncInferenceEngine**：worker 是专用 `std::thread`（`async_inference_engine.cpp:154`）⇒ 非池 ⇒ 同上；T6 实测 `in_pool_reject=0`、`parallel_calls=5`（`fix_test_async_inference.log`）。
-- 对照（本修复的**唯一直接受影响面**）：bench V1 臂 = AsyncParallelEngine 池任务（`async_parallel_engine.cpp:160-163`）⇒ 池内 ⇒ ②a `blocks=1`。
+- 对照（本修复的**唯一直接受影响面**）：bench V1 臂 = AsyncParallelEngine 池任务（`async_parallel_engine.cpp:204-207`）⇒ 池内 ⇒ ②a `blocks=1`。
 - 竞态面：`in_pool_task()` 在**算子调用线程**上求值，`decide_intraop` 与 `run_intraop_decided` 由算子在同线程成对调用 ⇒ 不存在「决策时非池、执行时入池」的窗口。
 
 ##### 防复发规程（陈旧 obj 三步；采样/验证小节必做）
@@ -382,7 +382,7 @@ bench 两臂均经 `AsyncParallelEngine`（`bench_inference_v1v2.cpp:989`、`:10
 
 1. **内核舍入两态**：满 8×16 微核走 `_mm512_fmadd_ps`（单累加器 FMA 链，一次收缩，`include/AI/neural_network/core/gemm.h:545-592`）；**N 余数列**（`gemm.h:650-659`）与 **M 余数行**（`gemm.h:662-671`）走标量 `sum += a*b`（两次舍入）。项目无 `/fp:fast`、无收缩开关 ⇒ 同一元素落「整块列」还是「余数列」即不同舍入，gemm 对 (M,N,K) **不位级等价**。
 2. **两路径 N 不同**：conv2d 块路径以 `N = ncols = 行块×Wout` 调 gemm（`src/AI/neural_network/operators/conv2d_operator.cpp:179-182`）vs 串行原路径 `N = out_spatial`（同文件 `:418-421`）⇒ 只要块划分不同，余数列归属就不同。
-3. **两臂块划分不同**：V1 hint=32（`inference_engine.cpp:517`，`hardware_concurrency()`）、V2 auto hint=8（bench `bench_inference_v1v2.cpp:1203-1207` = hw/max_frames=4；引擎侧 `parallel_inference_engine.cpp:162-167`），叠加决策器冷启动/闸门（`intraop_scheduler.cpp:483` 起）⇒ 两臂块数不同 ⇒ 真实图原始输出差 **1.6~5.5e-5**（@160 实测 1.717e-05~5.531e-05），@320 5.341e-05；合成@640 因输出幅值大达 0.266（框集合仍 100/100 全等）。
+3. **两臂块划分不同**：V1 hint=32（`inference_engine.cpp:517`，`hardware_concurrency()`）、V2 auto hint=8（bench `bench_inference_v1v2.cpp:1260-1264` = hw/max_frames=4；引擎侧 `parallel_inference_engine.cpp:222-227`），叠加决策器冷启动/闸门（`intraop_scheduler.cpp:483` 起）⇒ 两臂块数不同 ⇒ 真实图原始输出差 **1.6~5.5e-5**（@160 实测 1.717e-05~5.531e-05），@320 5.341e-05；合成@640 因输出幅值大达 0.266（框集合仍 100/100 全等）。
 4. **可复现的充分条件**：**两臂等宽**（`MYLIB_INTRAOP=0 --intraop 32`，两臂均块内联且块数相同）⇒ `output_max_abs_diff = 0.000e+00`（同窗口六次读数一致）。`MYLIB_GEMM_MT=0` 不改变读数 ⇒ `gemm_mt` 的 M 行块切分级位等价、非本差来源；pooling/concat 无跨块归约、c2f/sppf/upsample/DetectHead 无块路径 ⇒ **位级无贡献**。
 5. **本轮（fix 后）A/B parity 原文**：状态 A `output_max_abs_diff=1.717e-05 … box_max_coord_diff=9.593e-08 boxes_v1=2 boxes_v2=2`（`build/T4d_sampling/fix_segA.log`）；状态 B `2.480e-05 … 9.546e-08 boxes_v1=2 boxes_v2=2`（`fix_segB.log`）——原始差跨状态变化正是「路径依赖」的表现，结果级门两边都过。
 6. **覆盖边界（如实声明）**：「块路径与单线程逐位一致」只在**切块后 N 为 16 倍数**的形状域被测试覆盖（`test_intra_op_parallel` T1 的 Wout∈{32,48,4,24}）；官方@160（Wout=20/10/5）与 @320（Wout=40）的切块普遍非 16 对齐，落在覆盖之外。

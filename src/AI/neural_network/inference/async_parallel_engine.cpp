@@ -6,6 +6,8 @@
 //   next_deliver_seq_ 起按序搬进 delivery_，被丢弃的 seq 直接越过。
 // - 满队列丢最旧：在途（in_flight_）达到 max_inflight 时，丢 pending_ 队首；
 //   若 pending_ 为空（在途帧全部已进入引擎、不可取消），则丢本次提交。
+// - **错峰派发**：派发间隔下限 = 滚动估计的单帧服务时长 / max_inflight（service/N），
+//   只推后派发时刻、不动准入/交付/统计；机制与 bootstrap 见 dispatcher_loop() 注释。
 // - 池复用：绝不 init()；池未就绪时在派发线程内联执行。
 
 #include "AI/neural_network/inference/async_parallel_engine.h"
@@ -19,6 +21,18 @@
 
 namespace AI::neural_network {
 namespace inference {
+
+namespace {
+using Clock = std::chrono::steady_clock;
+
+// bootstrap 先验：首帧完成前（服务估计未知）把单帧服务时长猜成 450ms——
+// 即 V2 ParallelInferenceEngine 的实测典型单帧服务时长（诊断轮基线负载同款）。
+// 它只在「真实服务时长 > 先验」时才会推迟派发（慢服务下把 2/3 号帧与首帧的起跑
+// 错开，避免三车道相位被首轮准入钉死）；首帧一旦完成就被真实滚动估计取代——
+// 快服务（如测试 mock 服务≈0ms）下首帧完成通知先于先验 deadline 到达，唤醒后按
+// 新估计重算 deadline ⇒ 先验不产生任何固定延迟，用例不会被拖慢/拖挂。
+constexpr float kBootstrapServiceMs = 450.0f;
+} // namespace
 
 AsyncParallelEngine::AsyncParallelEngine(std::unique_ptr<IInferenceEngine> engine,
                                          Options opts)
@@ -109,20 +123,50 @@ size_t AsyncParallelEngine::submit(Tensor input, uint64_t frame_id) {
 // 派发线程
 // ==============================================================================
 
+std::chrono::milliseconds AsyncParallelEngine::dispatch_interval_locked_() const {
+    // 错峰间隔下限 = 滚动估计的单帧服务时长 / max_inflight（service/N）：
+    // 让多槽同时空出/首轮准入的派发按 service/N 错峰起跑 ⇒ 完成在时间轴上均匀铺开，
+    // 而不是三车道同起同落聚成「连发 + 长空窗」。
+    const float est = (service_est_ms_ < 0.f) ? kBootstrapServiceMs : service_est_ms_;
+    const size_t n = opts_.max_inflight ? opts_.max_inflight : 1;
+    const float ms = est / static_cast<float>(n);
+    return std::chrono::milliseconds(ms <= 0.f ? 0 : static_cast<long long>(ms));
+}
+
 void AsyncParallelEngine::dispatcher_loop() {
     while (true) {
         std::shared_ptr<frame_slot> slot;
         {
             std::unique_lock lock(mutex_);
-            dispatch_cv_.wait(lock, [this]() {
-                return stop_.load(std::memory_order_acquire)
-                    || (!pending_.empty() && executing_ < concurrency_limit_);
-            });
+            // 错峰等待（事件驱动，无 sleep 轮询/忙等）：
+            // ① 无可派帧或无空槽：普通谓词等待，由「新帧提交 / 帧完成（槽空出）/ stop」
+            //    的 dispatch_cv_ 通知唤醒；
+            // ② 有可派帧与空槽但距上次派发未达错峰间隔：wait_until 到 deadline——期间
+            //    同样只被上述事件唤醒（无事件时不醒），每次唤醒都在本循环用**最新**
+            //    估计重算 deadline：首帧完成后估计就绪（快服务下远早于先验 deadline），
+            //    deadline 随之缩短 ⇒ bootstrap 先验立即失效、不会拖慢快服务；
+            // ③ 到达/超过 deadline ⇒ 派发。稳态下槽空出节奏 ≥ 间隔时（deadline 已过）
+            //    走到这里即立即补位，不人为制造延迟。
+            while (true) {
+                if (stop_.load(std::memory_order_acquire)) break;
+                if (pending_.empty() || executing_ >= concurrency_limit_) {
+                    dispatch_cv_.wait(lock, [this]() {
+                        return stop_.load(std::memory_order_acquire)
+                            || (!pending_.empty() && executing_ < concurrency_limit_);
+                    });
+                    continue;
+                }
+                const auto deadline = last_dispatch_tp_ + dispatch_interval_locked_();
+                if (Clock::now() >= deadline) break;  // 错峰间隔已满足：可派
+                dispatch_cv_.wait_until(lock, deadline);  // 未到间隔：到点或被事件唤醒后重算
+            }
             if (stop_.load(std::memory_order_acquire)) break;
 
             slot = pending_.front();
             pending_.pop_front();
             slot->st = frame_slot::state::executing;
+            slot->dispatch_tp = Clock::now();   // 服务估计起点（派发→完成的墙钟时长）
+            last_dispatch_tp_ = slot->dispatch_tp;  // 错峰间隔基准
             ++executing_;
             if (executing_ > stat_peak_concurrent_) stat_peak_concurrent_ = executing_;
         }
@@ -201,6 +245,14 @@ void AsyncParallelEngine::execute_frame_(const std::shared_ptr<frame_slot>& slot
         std::lock_guard lock(mutex_);
         // 收尾记账必须在所有退出路径上发生：否则 stop() 等 executing_==0 会永久挂住
         if (executing_ > 0) --executing_;
+        // 滚动服务估计：本帧「派发→完成」的墙钟时长就是它的实际服务时长（含池排队/
+        // 帧线程启动开销，正是决定完成间隔的部分）。EMA 半衰平滑单帧抖动；首帧完成
+        // 时直接取样（估计由未知变就绪，错峰间隔随即从 bootstrap 先验切到 service/N）。
+        const float sample_ms = std::chrono::duration<float, std::milli>(
+            Clock::now() - slot->dispatch_tp).count();
+        service_est_ms_ = (service_est_ms_ < 0.f)
+                              ? sample_ms
+                              : 0.5f * service_est_ms_ + 0.5f * sample_ms;
         slot->result = std::move(result);
         slot->st = frame_slot::state::done;
         ++stat_completed_;

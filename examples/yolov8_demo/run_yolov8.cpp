@@ -17,8 +17,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <any>
 #ifdef _WIN32
 #  include <process.h>
@@ -35,6 +39,15 @@
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/inference/inference_engine.h"
 #include "AI/neural_network/inference/async_inference_engine.h"
+// [T7] V2 引擎与版本选型：异步在途层 AsyncParallelEngine + InferRev 枚举
+#include "AI/neural_network/inference/async_parallel_engine.h"
+#include "AI/neural_network/inference/infer_rev.h"
+// [T7] InferRev 工厂是库内部头（src/ 下；库的 include 路径只暴露 include/，
+// 仓内消费方如 test_async_parallel 均以 target_include_directories 显式加 src）。
+// 本 demo 的 CMakeLists.txt 只读不改 ⇒ 用相对路径引入，头内自含的 "AI/..." 引用
+// 仍由既有 include/ 解析。rev 只经 create_inference_engine(InferRev) 传入引擎
+// 初始化参数（方案 C2：不写 NetworkConfig、不写配置文件、无 CMake 宏、无环境变量开关）。
+#include "../../src/AI/neural_network/inference/inference_factory.h"
 #include "AI/neural_network/inference/post_processor.h"
 #include "AI/neural_network/models/model_manager.h"
 // 配置回退：单 onnx 重建 NetworkConfig（库内公共入口，替代此前写在 demo 里的内联逻辑）
@@ -83,6 +96,10 @@ struct RunAppConfig {
     GpuBackendType gpu_backend = GpuBackendType::None;  // 计算设备（缺省 CPU，GPU 失败回退）
     bool mixed_precision = true;             // 混合精度（fp16 存储，demo 缺省开启；仅 GPU 路径生效）
     bool motion_compensation = true;         // 运动补偿（取结果侧按框速度×延迟外推，缺省开启）
+    // [T7] 推理引擎版本：缺省 V1（串行定锚，行为与既有版本一致）。本字段只是 demo 层的
+    // 选择载体，取值只经 create_inference_engine(InferRev) 作为引擎初始化参数传入
+    // （方案 C2：不写 NetworkConfig、不写配置文件、无 CMake 宏、无环境变量开关）。
+    InferRev infer_rev = InferRev::V1;
 };
 
 // ==================== 辅助工具函数 ====================
@@ -361,6 +378,10 @@ static void config_menu(RunAppConfig& app_cfg) {
             app_cfg.mixed_precision ? "当前: 开启 (fp16)" : "当前: 关闭"));
         menu.add_item(ui::menu_item(8, "运动补偿 (Motion Compensation)",
             app_cfg.motion_compensation ? "当前: 开启" : "当前: 关闭"));
+        // [T7] 引擎选择入口（demo 层唯一选择面；缺省 V1）
+        menu.add_item(ui::menu_item(9, "推理引擎 (InferRev)",
+            std::string("当前: ") + infer_rev_name(app_cfg.infer_rev) +
+            (app_cfg.infer_rev == InferRev::V1 ? " (缺省)" : "")));
         menu.add_item(ui::menu_item(0, "[返回主菜单]"));
 
         auto result = menu.run();
@@ -504,14 +525,251 @@ static void config_menu(RunAppConfig& app_cfg) {
                          app_cfg.motion_compensation ? "开启" : "关闭");
             }
         }
+        else if (choice == 9) {
+            // [T7] 推理引擎选择：这是 rev 的唯一选择入口（菜单），选定值随后只经
+            // create_inference_engine(InferRev) 作为引擎初始化参数传入（方案 C2）。
+            ui::interactive_menu rev_menu;
+            rev_menu.set_title("选择推理引擎 (InferRev)");
+            rev_menu.set_subtitle("V1=串行定锚（缺省，行为与既有版本一致）；"
+                                  "V2=并行流水线（多帧在途，相机场景对比用）");
+            rev_menu.add_item(ui::menu_item(1, "V1 串行定锚",
+                app_cfg.infer_rev == InferRev::V1 ? "[已选]" : "缺省"));
+            rev_menu.add_item(ui::menu_item(2, "V2 并行流水线",
+                app_cfg.infer_rev == InferRev::V2 ? "[已选]" : ""));
+            rev_menu.add_item(ui::menu_item(0, "[返回]"));
+
+            auto rev_result = rev_menu.run();
+            if (rev_result.action == ui::menu_action::selected) {
+                if (rev_result.selected_id == 1) app_cfg.infer_rev = InferRev::V1;
+                else if (rev_result.selected_id == 2) app_cfg.infer_rev = InferRev::V2;
+                LOG_INFO("推理引擎 (InferRev): {}", infer_rev_name(app_cfg.infer_rev));
+            }
+        }
     }
 }
+
+// ==================== V1/V2 在途层统一适配（T7） ====================
+//
+// 为什么需要它：推理循环（采集 → 提交 → 取回 → 绘制）对两条在途语义是同构的，
+// 把差异收敛在这个薄适配层里，循环体中 V1 的既有语句（submit_frame /
+// try_take_result / stop / stats）得以逐字保留，V2 分支只出现在本类内部与
+// 引擎构造处（diff 对缺省路径为纯增量）。
+//
+// 在途语义（读 async_inference_engine.h 与 async_parallel_engine.h 后的结论）：
+// - V1 = AsyncInferenceEngine：单 worker 串行 predict、输入队列深度 2（队满丢最旧）、
+//   结果单槽最新覆盖、取回侧带运动补偿（Options::motion_compensation）。
+// - V2 = AsyncParallelEngine：缺省 3 帧在途、**保序交付**（按 seq 单调，乱序完成
+//   不乱序交付）、满队列丢最旧；**没有 submit_frame 裸帧入口**（只收 Tensor）⇒
+//   本类在提交线程做 letterbox（与 V1 worker 内同一 letterbox_bgr_to_nchw，
+//   数值一致）；**没有运动补偿** ⇒ 由 run_inference 启动日志明示不生效（不静默）。
+//   取回侧一次排干、保留最新一帧，对齐 V1「单槽最新覆盖」的显示语义。
+//
+// 滚动性能统计口径：单帧「提交 → 取回」的墙钟耗时，**含解码**（库内 predict =
+// 前向 + 解码，与 InferenceResult.elapsed_ms 的解码口径一致，也与本文件既有打印
+// 的预测耗时口径一致）；V1 另含入队等待与 worker 内 letterbox，V2 另含入队等待与
+// 提交线程 letterbox——即整条异步管线的感知延迟，正是相机场景下横向对比 V1/V2
+// 的指标。窗口打印：每 kPerfPrintFrames 帧或每 kPerfPrintSeconds 秒（先到者）一行。
+class DemoAsyncLayer {
+public:
+    // 字段名与 AsyncInferenceEngine::Stats 对齐（循环末尾既有打印逐字可用）；
+    // V2 按语义映射：dropped（满队列丢最旧）→ dropped_input，dropped_output 同名
+    struct Stats {
+        uint64_t submitted = 0;
+        uint64_t accepted = 0;
+        uint64_t dropped_input = 0;
+        uint64_t completed = 0;
+        uint64_t dropped_output = 0;
+    };
+
+    // 循环体消费面（result 必有；frame_id 用于提交时间戳配对出单帧耗时）
+    struct Result {
+        InferenceResult result;
+        uint64_t frame_id = 0;
+    };
+
+    // 按 rev 装配其中一条在途层（另一条不构造：空接管会打"引擎为空"告警且白起线程）
+    DemoAsyncLayer(InferRev rev,
+                   std::unique_ptr<InferenceEngine> v1,
+                   std::unique_ptr<IInferenceEngine> v2,
+                   AsyncInferenceEngine::Options v1_opts)
+        : rev_(rev) {
+        if (rev_ == InferRev::V2) {
+            if (v2) {
+                // V2：所有权移交 AsyncParallelEngine（在途上限用其缺省 Options.max_inflight=3）
+                v2_ = std::make_unique<AsyncParallelEngine>(std::move(v2));
+            } else {
+                LOG_ERROR("DemoAsyncLayer: V2 引擎为空（上游 create_inference_engine 已判空），"
+                          "在途层未装配");
+            }
+        } else {
+            if (v1) {
+                // V1（缺省）：与改前完全同一对象、同一选项（队列深度/运动补偿/GL 切绑）
+                v1_ = std::make_unique<AsyncInferenceEngine>(std::move(v1), v1_opts);
+            } else {
+                LOG_ERROR("DemoAsyncLayer: V1 引擎为空，在途层未装配");
+            }
+        }
+    }
+
+    ~DemoAsyncLayer() = default;   // 两层析构各自 stop+join（与改前语义一致）
+
+    DemoAsyncLayer(const DemoAsyncLayer&) = delete;
+    DemoAsyncLayer& operator=(const DemoAsyncLayer&) = delete;
+
+    /// 提交一帧裸 BGR（循环体改前原句的落点；V1/V2 共用同一签名）
+    size_t submit_frame(const uint8_t* bgr, int width, int height) {
+        if (!v1_ && !v2_) return 0;
+        const uint64_t id = next_frame_id_++;
+        const auto tp = std::chrono::steady_clock::now();
+        {
+            std::lock_guard lk(submit_m_);
+            submit_tp_[id] = tp;
+            // 上限保护：永不到达的帧（队满被丢/结果槽覆盖）不会无限累积
+            while (submit_tp_.size() > kSubmitLogCap) submit_tp_.erase(submit_tp_.begin());
+        }
+        if (v2_) {
+            // V2 在途层只收 Tensor（无 submit_frame 裸帧入口）⇒ 提交线程做 letterbox。
+            // 画布用 k_input_size：与循环内 compute_letterbox_meta、以及
+            // fill_postprocess_from_config 写进 pcfg.input_h 的是同一常量（单一事实源）。
+            data::letterbox_meta meta;
+            auto lb = letterbox_bgr_to_nchw(bgr, width, height, k_input_size, meta);
+            if (!lb.ok()) {
+                if (!lb_warned_) {
+                    LOG_WARN("V2 提交侧 letterbox 失败（本告警仅打一次）: {}", lb.message());
+                    lb_warned_ = true;
+                }
+                return 0;
+            }
+            Tensor input({1u, 3u, k_input_size, k_input_size}, lb.value());
+            return v2_->submit(std::move(input), id);
+        }
+        return v1_->submit_frame(bgr, width, height, id);
+    }
+
+    /// 取回一帧结果（循环体改前原句的落点）
+    std::optional<Result> try_take_result() {
+        if (v2_) {
+            // V2 保序交付：一次排干全部可交付结果、保留最新一帧显示
+            //（对齐 V1 单槽最新覆盖的显示语义：显示端永远拿最新完成结果）
+            std::optional<Result> latest;
+            while (true) {
+                auto p = v2_->try_take_result();
+                if (!p) break;
+                latest = Result{std::move(p->result), p->frame_id};
+            }
+            if (latest) note_take_(*latest);
+            return latest;
+        }
+        if (!v1_) return std::nullopt;
+        auto p = v1_->try_take_result();
+        if (!p) return std::nullopt;
+        Result r{std::move(p->result), p->frame_id};
+        note_take_(r);
+        return r;
+    }
+
+    /// 统计快照（字段名与改前的 AsyncInferenceEngine::Stats 对齐，既有退出打印逐字可用）
+    Stats stats() const {
+        if (v2_) {
+            auto st = v2_->stats();
+            return Stats{st.submitted, st.accepted, st.dropped,
+                         st.completed, st.dropped_output};
+        }
+        if (!v1_) return Stats{};
+        auto st = v1_->stats();
+        return Stats{st.submitted, st.accepted, st.dropped_input,
+                     st.completed, st.dropped_output};
+    }
+
+    /// 停止在途层（幂等；循环退出与析构都会走）
+    void stop() {
+        if (v1_) v1_->stop();
+        if (v2_) v2_->stop();
+    }
+
+    /// V2 在途上限（启动日志用；V1 返回 0）
+    size_t max_inflight() const { return v2_ ? v2_->max_inflight() : 0; }
+
+    /// V2 附加统计（仅 V2 有值；V1 返回 nullopt ⇒ 退出打印保持改前原样）
+    std::optional<AsyncParallelEngine::Stats> v2_stats() const {
+        if (!v2_) return std::nullopt;
+        return v2_->stats();
+    }
+
+private:
+    // 单帧「提交→取回」记账 + 滚动窗口打印（rev 标签 / 窗口帧数 / 平均与最新耗时 / 等效 FPS）
+    void note_take_(const Result& r) {
+        const auto now = std::chrono::steady_clock::now();
+        double lat_ms = 0.0;
+        {
+            std::lock_guard lk(submit_m_);
+            auto it = submit_tp_.find(r.frame_id);
+            if (it != submit_tp_.end()) {
+                lat_ms = std::chrono::duration<double, std::milli>(now - it->second).count();
+                submit_tp_.erase(it);
+            }
+        }
+        if (win_frames_ == 0) win_begin_ = now;   // 窗口起点 = 本窗口第一帧取回
+        ++win_frames_;
+        win_sum_ms_ += lat_ms;
+        win_last_ms_ = lat_ms;
+        const double win_s =
+            std::chrono::duration<double>(now - win_begin_).count();
+        if (win_frames_ < kPerfPrintFrames && win_s < kPerfPrintSeconds) return;
+        const double avg_ms =
+            win_sum_ms_ / static_cast<double>(win_frames_);
+        // 等效 FPS = 窗口取回帧数 / 窗口墙钟时长（取回端吞吐，含采集与排队间隙）
+        const double fps = win_s > 0.0
+            ? static_cast<double>(win_frames_) / win_s : 0.0;
+        LOG_INFO("性能 [{}] 窗口 {} 帧 | 平均 {:.2f} ms | 最新 {:.2f} ms | 等效 {:.1f} FPS",
+                 infer_rev_name(rev_), win_frames_, avg_ms, win_last_ms_, fps);
+        win_frames_ = 0;
+        win_sum_ms_ = 0.0;
+        win_last_ms_ = 0.0;
+        win_begin_ = now;
+    }
+
+    static constexpr size_t kPerfPrintFrames = 60;     // 每 60 帧滚动打印一次
+    static constexpr double kPerfPrintSeconds = 1.0;   // 或每 1 秒（先到者）
+    static constexpr size_t kSubmitLogCap = 1024;      // 提交时间戳日志上限
+
+    InferRev rev_;
+    std::unique_ptr<AsyncInferenceEngine> v1_;   // V1（缺省）在途层
+    std::unique_ptr<AsyncParallelEngine> v2_;    // V2 在途层
+
+    // 提交时间戳（frame_id → 提交时刻）。submit_frame/try_take_result 只在推理循环
+    // 主线程调用（单线程访问），锁仅作防御性保护。
+    mutable std::mutex submit_m_;
+    std::map<uint64_t, std::chrono::steady_clock::time_point> submit_tp_;
+    uint64_t next_frame_id_ = 0;
+    bool lb_warned_ = false;
+
+    // 滚动性能窗口
+    size_t win_frames_ = 0;
+    double win_sum_ms_ = 0.0;
+    double win_last_ms_ = 0.0;
+    std::chrono::steady_clock::time_point win_begin_{};
+};
 
 // ==================== 推理运行 ====================
 
 static void run_inference(RunAppConfig& app_cfg) {
     if (app_cfg.model_name.empty()) {
         LOG_ERROR("未设置模型！请在参数配置中选择模型。");
+        return;
+    }
+
+    // [T7] 启动即打印所选推理版本（明确 V1/V2 字样；选择来自「配置参数→推理引擎」菜单，缺省 V1）
+    LOG_INFO("推理版本 (InferRev): {}（{}）", infer_rev_name(app_cfg.infer_rev),
+             app_cfg.infer_rev == InferRev::V2
+                 ? "V2 并行流水线（ParallelInferenceEngine + AsyncParallelEngine 在途层）"
+                 : "V1 串行定锚（缺省，InferenceEngine + AsyncInferenceEngine 在途层）");
+    // [T7] V2 × OpenGL：库侧口径为不支持（RHI-GL 上下文线程亲和；工厂层 GL→V1 退化
+    // 接线 T6 未实施）⇒ 显式拒绝启动，不静默降级为 V1、也不带病运行
+    if (app_cfg.infer_rev == InferRev::V2 &&
+        app_cfg.gpu_backend == GpuBackendType::OpenGL) {
+        LOG_ERROR("V2 引擎不支持 RHI-OpenGL 后端（上下文线程亲和；GL→V1 退化接线未实施）："
+                  "请在参数配置中改选 CPU / RHI-DX12，或改用 V1 引擎");
         return;
     }
 
@@ -622,7 +880,35 @@ static void run_inference(RunAppConfig& app_cfg) {
     }
 
     // 2. 构建推理引擎（unique_ptr：配置完成后移交 AsyncInferenceEngine）
-    auto engine = std::make_unique<InferenceEngine>();
+    //    [T7] rev 只经引擎初始化参数传入（方案 C2）：V1（缺省）=改前原句直接构造
+    //    InferenceEngine（串行定锚，行为不变）；V2 = 显式 create_inference_engine
+    //    (InferRev::V2) ⇒ ParallelInferenceEngine。不写 NetworkConfig、不写配置文件、
+    //    无 CMake 宏、无环境变量开关；未知取值 → 明确报错退出（对齐工厂既有语义，
+    //    工厂本身对未知 rev 也打错误并返回空，不静默降级）。
+    std::unique_ptr<InferenceEngine> engine_v1;   // V1 实体（V1 在途层要具体类型）
+    std::unique_ptr<IInferenceEngine> engine_v2;  // V2 实体（工厂产物）
+    IInferenceEngine* engine = nullptr;           // 共同操作面（build_dag/load/set_* 与改前同签名）
+    switch (app_cfg.infer_rev) {
+        case InferRev::V1:
+            engine_v1 = std::make_unique<InferenceEngine>();   // 改前原句（仅变量改名）
+            engine = engine_v1.get();
+            break;
+        case InferRev::V2:
+            engine_v2 = create_inference_engine(InferRev::V2);  // 显式 V2（工厂缺省才是 V1）
+            if (!engine_v2) {
+                LOG_ERROR("创建 V2 推理引擎失败：create_inference_engine(InferRev::V2) "
+                          "返回空（工厂对未知/不可用 rev 打错误并返回空，不静默降级）");
+                return;
+            }
+            engine = engine_v2.get();
+            LOG_INFO("V2 推理引擎构造成功：ParallelInferenceEngine"
+                     "（supports_concurrent_predict=true，requires_dedicated_driver_thread=true）");
+            break;
+        default:
+            LOG_ERROR("未知推理版本 rev={}（仅支持 V1/V2），拒绝启动（不静默降级）",
+                      static_cast<int>(app_cfg.infer_rev));
+            return;
+    }
     auto build_res = engine->build_dag(net_config);
     if (!build_res.ok()) {
         LOG_ERROR("构建 DAG 推理引擎失败: {}", build_res.message());
@@ -702,10 +988,15 @@ static void run_inference(RunAppConfig& app_cfg) {
     // 6.5 异步推理引擎：单 worker 串行 predict + 有界输入队列（深度 2，
     //     队满丢最旧），采集/绘制与推理重叠（letterbox 移入 worker）；
     //     引擎所有权移交
+    //    [T7] 两条在途语义由 DemoAsyncLayer 承载（循环体调用面与改前逐字相同）：
+    //     - V1（缺省）：内部仍构造 AsyncInferenceEngine（上列选项原样生效，路径不变）；
+    //     - V2：AsyncParallelEngine（缺省 3 帧在途、保序交付、满队列丢最旧；该层只收
+    //       Tensor ⇒ 提交侧 letterbox、无运动补偿——见 DemoAsyncLayer 类注释）。
     AsyncInferenceEngine::Options async_opts;
     async_opts.input_queue_depth = 2;
     async_opts.motion_compensation = app_cfg.motion_compensation;
-    AsyncInferenceEngine async_engine(std::move(engine), async_opts);
+    DemoAsyncLayer async_engine(app_cfg.infer_rev, std::move(engine_v1),
+                                std::move(engine_v2), async_opts);
 
     // 7. 打开相机
     std::unique_ptr<CV::CameraBase> camera;
@@ -746,6 +1037,14 @@ static void run_inference(RunAppConfig& app_cfg) {
     LOG_INFO("推理循环启动（ESC 退出，异步流水线 queue_depth={}，最新框表模式）...",
              async_opts.input_queue_depth);
     LOG_INFO("运动补偿: {}", app_cfg.motion_compensation ? "开启" : "关闭");
+    // [T7] V2 在途层与运动补偿生效面的启动自证（V1 分支不打，改前输出不变）
+    if (app_cfg.infer_rev == InferRev::V2) {
+        LOG_INFO("V2 在途层: AsyncParallelEngine（max_inflight={}，保序交付，满队列丢最旧）",
+                 async_engine.max_inflight());
+        if (app_cfg.motion_compensation) {
+            LOG_WARN("V2 在途层未提供运动补偿（仅 V1/AsyncInferenceEngine 提供），本次运行不生效");
+        }
+    }
     cv::namedWindow(win_name, cv::WINDOW_AUTOSIZE);
     std::vector<Detection> last_detections;  // 最近一次成功解码的框表（0~1 画布系）
     std::string last_pred_error;             // 失败结果去重日志（防每帧刷屏）
@@ -838,6 +1137,15 @@ static void run_inference(RunAppConfig& app_cfg) {
                  "completed={} dropped_out={}）",
                  st.submitted, st.accepted, st.dropped_input,
                  st.completed, st.dropped_output);
+    }
+    // [T7] V2 附加统计（AsyncParallelEngine 专有字段；V1 退出打印保持改前原样）
+    if (auto st2 = async_engine.v2_stats()) {
+        LOG_INFO("V2 在途层退出统计（AsyncParallelEngine）: submitted={} accepted={} "
+                 "dropped={} completed={} failed={} delivered={} dropped_out={} "
+                 "in_flight={} peak_in_flight={} peak_concurrent={}",
+                 st2->submitted, st2->accepted, st2->dropped, st2->completed,
+                 st2->failed, st2->delivered, st2->dropped_output,
+                 st2->in_flight, st2->peak_in_flight, st2->peak_concurrent);
     }
 }
 

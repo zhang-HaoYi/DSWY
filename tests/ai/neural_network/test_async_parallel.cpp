@@ -8,6 +8,7 @@
 // - 满队列丢最旧：在途满时丢 pending 队首（最旧未开始帧），dropped 计数正确
 // - 满队列且无可丢排队帧（在途帧已全部进入引擎）：丢本次提交，同样计入 dropped
 // - 单帧失败不破坏后续帧次序、不死锁
+// - 时间线回归：慢服务突发提交 3 帧时完成间隔≈service/N、无聚簇、无长空窗（错峰派发）
 // - InferRev 工厂：缺省 V1、V2 = ParallelInferenceEngine（声明并发 + 非池驱动线程）
 //
 // 设计约束：全部用轻量假引擎（实现 IInferenceEngine，可控延时/闸门/失败），
@@ -510,6 +511,77 @@ DEBUG_TEST_F(async_parallel_fixture, submit_after_stop_is_refused) {
     DEBUG_EXPECT_EQ(engine.submit(make_frame_input(1), 1), static_cast<size_t>(0));
     DEBUG_EXPECT_EQ(engine.stats().accepted, accepted_before);
     DEBUG_EXPECT_FALSE(engine.try_take_result().has_value());
+}
+
+// ==============================================================================
+// T9：时间线回归——慢服务下错峰派发：完成间隔≈service/N、无聚簇、无长空窗
+// ==============================================================================
+//
+// 诊断轮结构性盲区：T3–T8 只验计数与顺序，不验补位时机与完成间隔（载体曾是
+// 「3 执行槽、0 排队缓冲」的令牌环：首轮准入把三车道相位钉死 ⇒ 完成聚成连发 +
+// 长空窗）。本用例突发提交 3 帧（最坏首轮准入），mock 单帧服务固定 450ms
+// （≈V2 实测服务时长），断言每对相邻交付的间隔落在 [service/(2N), 2*service/N]：
+// - 下界（≈75ms）拦「三帧同起跑、完成聚成连发」（基线间隔≈0ms，必挂）；
+// - 上界（≈300ms）拦「bootstrap 过度保守：等首帧完成才放行 2/3 号帧」——那种方案
+//   首个间隔会≈service（450ms），同样不合格；
+// 阈值由机制（service/N 错峰 + 允许一倍裕度）推导，不写死易碎常数。
+DEBUG_TEST_F(async_parallel_fixture, staggered_dispatch_spreads_completion_timeline) {
+    DEBUG_EXPECT_TRUE(ensure_pool());
+
+    constexpr int kServiceMs = 450;  // 单帧服务（对齐 V2 实测与诊断轮基线负载）
+    constexpr size_t kN = 3;         // 缺省 max_inflight
+    auto mock = std::make_unique<mock_inference_engine>(true);  // 并发安全
+    mock_inference_engine* raw = mock.get();
+    raw->set_delay_ms(0, kServiceMs);
+    raw->set_delay_ms(1, kServiceMs);
+    raw->set_delay_ms(2, kServiceMs);
+    AsyncParallelEngine engine(std::move(mock), AsyncParallelEngine::Options{3});
+
+    // 突发提交 3 帧：全部挤进同一首轮准入窗口（不等结果，模拟相机突发）
+    for (uint64_t id = 0; id < 3; ++id) {
+        DEBUG_EXPECT_EQ(engine.submit(make_frame_input(id), id), static_cast<size_t>(0));
+    }
+
+    // 逐帧按序取回并记录交付时刻（在途层保序 ⇒ 交付时刻≈完成时刻，5s 超时防挂）
+    std::vector<uint64_t> ids;
+    std::vector<int64_t> gaps_ms;
+    std::chrono::steady_clock::time_point prev{};
+    for (size_t i = 0; i < 3; ++i) {
+        auto got = engine.wait_take_result(std::chrono::milliseconds(5000));
+        DEBUG_EXPECT_TRUE(got.has_value());
+        if (!got.has_value()) break;
+        const auto tp = std::chrono::steady_clock::now();
+        if (i > 0) {
+            gaps_ms.push_back(
+                std::chrono::duration_cast<std::chrono::milliseconds>(tp - prev).count());
+        }
+        prev = tp;
+        ids.push_back(got->frame_id);
+    }
+
+    // 保序交付：0 → 1 → 2（错峰不改变准入与交付语义）
+    DEBUG_EXPECT_EQ(ids.size(), static_cast<size_t>(3));
+    if (ids.size() == 3) {
+        DEBUG_EXPECT_EQ(ids[0], static_cast<uint64_t>(0));
+        DEBUG_EXPECT_EQ(ids[1], static_cast<uint64_t>(1));
+        DEBUG_EXPECT_EQ(ids[2], static_cast<uint64_t>(2));
+    }
+
+    // 时间线断言：相邻交付间隔≈service/N，既不聚簇也不留长空窗
+    DEBUG_EXPECT_EQ(gaps_ms.size(), static_cast<size_t>(2));
+    const int64_t per_slot = static_cast<int64_t>(kServiceMs) / static_cast<int64_t>(kN);
+    for (size_t i = 0; i < gaps_ms.size(); ++i) {
+        DEBUG_EXPECT_GE(gaps_ms[i], per_slot / 2);   // 无聚簇（基线≈0 必挂）
+        DEBUG_EXPECT_LE(gaps_ms[i], per_slot * 2);   // 无长空窗（等首帧完成≈450 必挂）
+    }
+
+    // 计数不回归：零丢弃、三帧完成、并发峰值不超上限
+    auto st = engine.stats();
+    DEBUG_EXPECT_EQ(st.dropped, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_EQ(st.completed, static_cast<uint64_t>(3));
+    DEBUG_EXPECT_EQ(st.delivered, static_cast<uint64_t>(3));
+    DEBUG_EXPECT_LE(st.peak_concurrent, kN);
+    DEBUG_EXPECT_EQ(raw->peak_concurrent(), 3);  // 三帧确曾同时在途（错峰不拆并行度）
 }
 
 // main 入口（邻测惯例：init 后 ensure_built_in_registered）

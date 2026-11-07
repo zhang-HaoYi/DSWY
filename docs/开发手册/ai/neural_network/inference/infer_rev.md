@@ -37,10 +37,10 @@
 |------|------|------|
 | `enum class InferRev { V1, V2 };` | `include/AI/neural_network/inference/infer_rev.h:17-20` | V1 = 串行定锚；V2 = 单引擎内并行（第 2 子轮已落地） |
 | `constexpr const char* infer_rev_name(InferRev)` | `infer_rev.h:23-29` | 版本名（`"V1"` / `"V2"`），日志与错误文案用 |
-| `std::unique_ptr<IInferenceEngine> create_inference_engine(InferRev rev = InferRev::V1)` | 声明 `src/AI/neural_network/inference/inference_factory.h:28`；实现 `inference_factory.cpp:19-37` | 唯一构造入口；**缺省参数必须是 V1** |
-| `bool is_inference_rev_available(InferRev) noexcept` | `inference_factory.h:32`；实现 `inference_factory.cpp:11-17` | 构造前的能力判断：V1 = `true`，V2 = `true`（第 2 子轮转正） |
+| `std::unique_ptr<IInferenceEngine> create_inference_engine(InferRev rev = InferRev::V1)` | 声明 `src/AI/neural_network/inference/inference_factory.h:27`；实现 `inference_factory.cpp:20-37` | 唯一构造入口；**缺省参数必须是 V1** |
+| `bool is_inference_rev_available(InferRev) noexcept` | `inference_factory.h:31`；实现 `inference_factory.cpp:12-18` | 构造前的能力判断：V1 = `true`，V2 = `true`（第 2 子轮转正） |
 
-V1 分支返回 `std::make_unique<InferenceEngine>()`（`inference_factory.cpp:21-23`）：**默认构造 = DAG 模式**，
+V1 分支返回 `std::make_unique<InferenceEngine>()`（`inference_factory.cpp:22-24`）：**默认构造 = DAG 模式**，
 调用方随后自行 `build_dag(config)` → `load(path)` → `set_training(false)` → `set_device(...)` →
 `set_postprocess_config(...)`（与 `examples/yolov8_demo/run_yolov8.cpp` 的既有装配顺序一致）。
 
@@ -48,14 +48,14 @@ V1 分支返回 `std::make_unique<InferenceEngine>()`（`inference_factory.cpp:2
 
 | 证据 | 位置 |
 |------|------|
-| 工厂声明带缺省实参 `= InferRev::V1` | `src/AI/neural_network/inference/inference_factory.h:28` |
-| `create_inference_engine()`（不写 rev）返回非空 V1 引擎 | `tests/ai/neural_network/test_async_parallel.cpp:274-280` |
-| V1 引擎经接口指针可用、且自报"不支持并发 predict" | 同上 `:278-280`；`inference_engine.h` 的 `supports_concurrent_predict()` 返回 `false` |
+| 工厂声明带缺省实参 `= InferRev::V1` | `src/AI/neural_network/inference/inference_factory.h:27` |
+| `create_inference_engine()`（不写 rev）返回非空 V1 引擎 | `tests/ai/neural_network/test_async_parallel.cpp:275-281` |
+| V1 引擎经接口指针可用、且自报"不支持并发 predict" | 同上 `:279-281`；`inference_engine.h` 的 `supports_concurrent_predict()` 返回 `false` |
 | 用例名 | `async_parallel_fixture.infer_rev_factory_default_v1_and_v2_available` |
 
 ## 4. V2 出口（第 2 子轮起已转正）
 
-T4a 第 2 子轮起 `InferRev::V2` 分支**构造 `ParallelInferenceEngine`**（`inference_factory.cpp:25-31`），
+T4a 第 2 子轮起 `InferRev::V2` 分支**构造 `ParallelInferenceEngine`**（`inference_factory.cpp:26-31`），
 `is_inference_rev_available(InferRev::V2)` 返回 `true`（`:15`）。调用方装配顺序与 V1 完全相同：
 `build_dag(config)` → `load(path)` → `set_training(false)` → `set_device(...)` → `set_postprocess_config(...)`。
 

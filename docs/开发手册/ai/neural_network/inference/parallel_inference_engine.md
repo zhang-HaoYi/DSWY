@@ -30,7 +30,7 @@
 | 解码位置 | 调用线程 | **调用线程（不变，方案 C1）** |
 | 并发上限 | 恒 1 | `Options::max_concurrent_frames`（缺省 4，≥ `AsyncParallelEngine` 的在途 3） |
 
-两臂的输出必须**等价**：同一份 `NetworkConfig` + 同一份权重 + 同一输入时，原始输出逐元素差 ≤1e-5、检测框集合（类别 + 框数 + 坐标）一致（§6）。
+两臂的输出必须**等价**：同一份 `NetworkConfig` + 同一份权重 + 同一输入时，按**结果级**判据——检测框集合（类别 + 框数 + 坐标）一致，且框坐标/置信度差 ≤1e-5；原始输出逐元素差仅作打印参考、**不设门**（R15③/R17④ 修订；定性见 CONTEXT.md「gemm N/M 余数路径不位级不变」条目）（§6）。
 
 ## 2. 并发模型（方案 C5）
 
@@ -123,7 +123,7 @@ run_frame_(inputs)                                   // parallel_inference_engin
 
 - V2 的帧内 inter-op 必须在驱动线程上向全局池**提交并等待**；
 - 若驱动线程本身是池任务，嵌套「提交 + 等待」会占住 worker 等待无人消化的任务 ⇒ 过载甚至死锁（`runtime::in_pool_task()` 的用途就是让消费方据此回退）；
-- 故 V2 声明 `true`，`AsyncParallelEngine` 据此改用**专用帧线程**执行 `predict`（`async_parallel_engine.cpp:42-48,132-158`，线程生命期 `live_driver_threads_` 由 `stop()`/析构等待归零 `:331`）。未声明的引擎（V1/自定义）仍走原池任务路径，行为与第 1 子轮逐位不变。
+- 故 V2 声明 `true`，`AsyncParallelEngine` 据此改用**专用帧线程**执行 `predict`（`async_parallel_engine.cpp:56-62,176-202`，线程生命期 `live_driver_threads_` 由 `stop()`/析构等待归零 `:383`）。未声明的引擎（V1/自定义）仍走原池任务路径，行为与第 1 子轮逐位不变。
 
 ### 3.3 池复用
 
@@ -135,7 +135,7 @@ run_frame_(inputs)                                   // parallel_inference_engin
 
 | 段 | 位置 | 内容 |
 |----|------|------|
-| ① 节点声明 | `runtime/dag_builder.cpp:103-121,589-607` | `BuildOptions::declare_intraop_subtasks=true` 时，为含 GEMM 的算子（conv2d / conv_bn_silu / c2f / sppf / detect_head / dense）`set_num_subtasks(cap)`；其余声明 0。**缺省 false ⇒ `num_subtasks` 恒 0，V1 与训练链零变化（C1）** |
+| ① 节点声明 | `runtime/dag_builder.cpp:103-116,589-607` | `BuildOptions::declare_intraop_subtasks=true` 时，为含 GEMM 的算子（conv2d / conv_bn_silu / c2f / sppf / detect_head / dense）`set_num_subtasks(cap)`；其余声明 0。**缺省 false ⇒ `num_subtasks` 恒 0，V1 与训练链零变化（C1）** |
 | ② 帧执行器置提示 | `parallel_inference_engine.cpp:382-383` | `core::intraop_subtask_scope hint(declared_subtasks_[idx])` 包住该节点整个 `forward`（线程局部） |
 | ③ GEMM 消费 | `core/gemm.cpp:159,229-233,332-335` | `gemm()` 在提示 >1 时改走 `gemm_mt`；`gemm_mt` 把提示作为**并行宽度上限**（`nt = min(pool.core_threads, hint)`） |
 
@@ -230,7 +230,7 @@ auto r = async.wait_take_result(std::chrono::milliseconds(100));
 
 | 档 | 参数 | 用途 |
 |----|------|------|
-| **真实到达间隔** | `--interval-us N`（缺省 3000µs，非 0；`bench_inference_v1v2.cpp:157`） | **结论以本档为准**。投帧按相机周期，在途满时先取结果（背压），使在途恒 = `max_inflight` ⇒ 测到的是**容量**而不是被「丢最旧」或到达率钳住的数字 |
+| **真实到达间隔** | `--interval-us N`（缺省 3000µs，非 0；`bench_inference_v1v2.cpp:160`） | **结论以本档为准**。投帧按相机周期，在途满时先取结果（背压），使在途恒 = `max_inflight` ⇒ 测到的是**容量**而不是被「丢最旧」或到达率钳住的数字 |
 | **零间隔** | `--interval-us 0` | **只作下限观察**。submit 背靠背、**不背压** ⇒ 满队列丢最旧真实发生，`dropped` 有值；不据此判红绿 |
 
 ### 7.2 断言（仅在 `--assert` 且 `--frames ≥20` 时启用；完整验收留最终质量轮）
@@ -244,7 +244,7 @@ auto r = async.wait_take_result(std::chrono::milliseconds(100));
 
 - CPU 档：`backend=CPU`、`hw_concurrency`、`pool_core_threads`、`simd_gemm`（实际选中的 GEMM 实现）；
 - GPU 档：`backend=RHI(<后端名>)`、`adapter`（`device_info.device_name`）、`driver`（DXGI `CheckInterfaceSupport(ID3D12Device)` 取 UMD 版本；取不到打 `unknown`）、**`debug_layer`（T5 R10：D3D12 调试层三态 ON/OFF/未知，探测方式见 [../../rhi/command_queue.md](../../rhi/command_queue.md) §7.4；`--device rhi` 启动即初始化计算上下文使设备侧探测生效）**；
-- 逐臂状态行：`[BENCH-ARM-STATE] graph=… tier=… arm=V1|V2 debug_layer="…"`（T5 R11：同进程两臂同状态；**ON ⇒ 2.5×/单帧断言标注「测量无效（带调试层）」并跳过、两臂数字同时作废**；两臂状态不一致同样不判；阈值不改，状态门只决定判不判）；
+- 逐臂状态行：`[BENCH-ARM-STATE] graph=… tier=… arm=V1|V2 debug_layer="…"`（T5 R11：同进程两臂同状态；**ON ⇒ 2.5×/单帧断言标注「测量无效（带调试层）」并跳过、两臂数字同时作废**；两臂状态不一致同样不判；阈值不改，状态门只决定判不判）；计时轮另打逐臂**设备自证**行 `[BENCH-ARM-STATE] graph=… tier=… arm=V1|V2 device="RHI|CPU"`（T5 设备接线修复：`device` 取 `engine->device()` 实值——`--device rhi` 接线成功 ⇒ `RHI`、缺省 ⇒ `CPU`；任一臂实测与请求设备不一致 ⇒ `[BENCH-VERDICT] 测量无效（设备未接线）`，2.5×/单帧断言跳过；`bench_inference_v1v2.cpp:1084-1088`）；
 - 两臂数字：`throughput_fps / latency_avg|p50|p95 / dropped / elapsed_ms`，以及 `[BENCH-RATIO]` 比值行。
 
 ### 7.4 实测（真实 yolov8n；CPU=AMD Ryzen 9 9955HX 16C/32T、AVX-512、池 32 线程、V2 帧并发上限 4、intraop 自动=8、interop 开、CPU 后端）
@@ -284,7 +284,7 @@ auto r = async.wait_take_result(std::chrono::milliseconds(100));
 |------|------|
 | Options / Stats / 能力声明 | `include/AI/neural_network/inference/parallel_inference_engine.h` |
 | 构造（帧上限归一 + intraop 宽度推导 + 就绪日志） | `src/.../parallel_inference_engine.cpp:220-235` |
-| `build_dag`：单套算子 + `BuildOptions::declare_intraop_subtasks` + 静态拓扑预计算 + 守卫创建 | `:271-350`（守卫 `:326-330`，`num_subtasks` 读取 `:334-338`） |
+| `build_dag`：单套算子 + `BuildOptions::declare_intraop_subtasks` + 静态拓扑预计算 + 守卫创建 | `:271-352`（守卫 `:326-330`，`num_subtasks` 读取 `:334-338`） |
 | `run_node_`：每算子守卫 / intra-op 提示 / 与 V1 成对同构的节点体 / 句柄交接 | `:368-532`（守卫 `:375`，intra-op 提示 `:383`，router 访问闭包 `:397-411`，**T5 DetectHead 合并读回** `:487-511`） |
 | `complete_node_`：完成记账、派生就绪、失败作废未派发节点 | `:538-583`（失败作废 `:565-572`） |
 | `run_frame_`：帧级并发门、**T5 帧级 GPU 作用域（槽/批/epoch）**、每帧 `FrameState`、驱动循环、投池（TLS 槽继承）、RHI 串行判定（仅 GL）、输出收集 | `:589-800`（作用域 `:634-649`，投池槽继承 TLS 绑定 `:729`、投池块 `:720-739`，`out_detect_deps` 合并读回 `:775-797`） |
@@ -292,8 +292,8 @@ auto r = async.wait_take_result(std::chrono::milliseconds(100));
 | `stats()` | `:1111-1129` |
 | **帧内 router 互斥**（问题 1 修复） | `FrameState::router_m` `:213`；四个访问闭包 `:397-411`；GPU 直取 `ComputeOutput` 块 `:443-456`；帧首写源输入（独占，无需锁）`:672-676` |
 | intra-op 提示 API（gemm 侧） | `include/AI/neural_network/core/gemm.h`（hint 段）、`src/.../core/gemm.cpp:159-240,332-335` |
-| 节点 `num_subtasks` 声明 | `src/.../runtime/dag_builder.cpp:103-121,589-607` |
-| 专用帧线程（AsyncParallelEngine 侧） | `src/.../inference/async_parallel_engine.cpp:42-48,132-158,329-333` |
+| 节点 `num_subtasks` 声明 | `src/.../runtime/dag_builder.cpp:103-116,589-607` |
+| 专用帧线程（AsyncParallelEngine 侧） | `src/.../inference/async_parallel_engine.cpp:56-62,176-202,381-385` |
 | 工厂 V2 分支 | `src/.../inference/inference_factory.cpp:26-31` |
 
 ## 10. 已知边界与后续
