@@ -421,7 +421,10 @@
   `未知（按 OFF 口径记录）`（接口可查但进程内未建 DX12 设备）。
 - **打印落点**：DX12 初始化日志 `<DX12_Context> D3D12 调试层: …`（ON 时附
   「测量无效」警告）；基准 `[BENCH-ENV] … debug_layer="…"` 与逐臂
-  `[BENCH-ARM-STATE] arm=V1|V2 debug_layer="…"`。
+  `[BENCH-ARM-STATE] arm=V1|V2 debug_layer="…"`；计时轮另打逐臂**设备自证**行
+  `[BENCH-ARM-STATE] arm=V1|V2 device="RHI|CPU"`（`engine->device()` 实值——
+  `--device rhi` 接线成功 ⇒ `RHI`、缺省 ⇒ `CPU`；实测与请求设备不一致 ⇒
+  「测量无效（设备未接线）」跳过判定，不产出结论）。
 - **判定口径（R10/R11）**：调试层按 dispatch 计 2–3 倍开销 ⇒ **ON 时 2.5×/单帧
   断言不作为结论**：标注「测量无效（带调试层）」并跳过，**两臂数字同时作废**
   （不是只作废 V2），关层重采 V1 基线再判；两臂必须同进程同状态、逐臂打印并断言

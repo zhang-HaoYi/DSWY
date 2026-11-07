@@ -213,7 +213,7 @@ void reset_intraop_gemm_stats();
   `gemm()` 在提示 > 1 时改走 `gemm_mt`（`src/AI/neural_network/core/gemm.cpp:229-233`）；
   `gemm_mt` 同时把提示作为**并行宽度上限**（`nt = min(pool.core_threads(), hint)`，`:332-335`），
   避免多帧重叠时每帧各占满全核而互相拖慢。
-- **谁置位**：只有 `ParallelInferenceEngine` 的帧执行器（`parallel_inference_engine.cpp:290`），
+- **谁置位**：只有 `ParallelInferenceEngine` 的帧执行器（`parallel_inference_engine.cpp:383`），
   包住一次算子的整个 `forward`；作用域由 `DAGNode::num_subtasks` 的声明值决定。
   训练链 / V1 推理链 / 任何未接线的调用点提示恒 0 ⇒ 与改前逐位一致（C1）。
 - **算术一致性**：mt 与 st **逐位一致**（§5.5 的论证），因此 intra-op 开启前后结果位级相同，

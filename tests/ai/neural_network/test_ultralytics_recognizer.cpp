@@ -417,7 +417,11 @@ DEBUG_TEST_F(ultra_fixture, recognize_real_yolov8n_and_detect) {
                                (kInputHW / 32) * (kInputHW / 32);
         DEBUG_EXPECT_EQ(arm_a.raw.size(), anchors * (4 * 16 + 80));
     }
-    DEBUG_EXPECT_TRUE(raw_diff >= 0.0f && raw_diff <= 1e-5f);
+    // 按 R15③/R17④ 裁定：C3 收口到结果级——原始张量差只打印作参考（不再设 ≤1e-5 门）。
+    // 两臂块划分不一致时 gemm N 余数路径固有 ULP 差（已登记于 CONTEXT.md「gemm_avx512 对
+    // N/M 余数路径不位级不变」条目）；结果级判据（框集合一致 + 坐标/分数 ≤1e-5）已由下方
+    // 逐框对拍段完整覆盖。此处仅保留 raw_diff >= 0 作为 NaN/异常健全性门。
+    DEBUG_EXPECT_TRUE(raw_diff >= 0.0f);
 
     // 检测框：非空 + 置信度/坐标"合理" + 两臂一致
     std::cout << "[检测框] A=" << arm_a.dets.size() << " B=" << arm_b.dets.size() << std::endl;

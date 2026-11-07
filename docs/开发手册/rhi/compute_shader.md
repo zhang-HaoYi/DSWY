@@ -248,10 +248,10 @@
 
 | API | 参数 | 返回 | 说明 |
 |---|---|---|---|
-| `~compute_shader_dispatcher()` | 无 | `析构` | 未提供说明 |
+| `~compute_shader_dispatcher()` | 无 | `析构` | 析构路径调用 shutdown(false)：不取本线程 TLS 绑定表（MSVC 退出期 thread_local 已先析构），跨线程 registry 清除照做（compute_shader.h:112-117） |
 | `bool initialize(std::shared_ptr<device> dev) { if (!dev) { print(MES::_err, "<ComputeDispatcher> 设备为空"); return false; } device_ = dev; command_pool_ = device_->create_command_pool(); if (!command_pool_) { print(MES::_err, "<ComputeDispatcher> 创建命令池失败"); return false; } descriptor_pool_create_info pool_info; pool_info.max_sets = 16; pool_info.pool_sizes = { {descriptor_type::uniform_buffer, 16}, {descriptor_type::storage_buffer, 16}, {descriptor_type::combined_image_sampler, 16}, {descriptor_type::storage_image, 16} }; descriptor_pool_ = device_->create_descriptor_pool(pool_info)` | _err: std::shared_ptr<device> dev) { if (!dev) { print(MES::, descriptor_pool_: "<ComputeDispatcher> 设备为空"); return false; } device_ = dev; command_pool_ = device_->create_command_pool(); if (!command_pool_) { print(MES::_err, "<ComputeDispatcher> 创建命令池失败"); return false; } descriptor_pool_create_info pool_info; pool_info.max_sets = 16; pool_info.pool_sizes = { {descriptor_type::uniform_buffer, 16}, {descriptor_type::storage_buffer, 16}, {descriptor_type::combined_image_sampler, 16}, {descriptor_type::storage_image, 16} }; = device_->create_descriptor_pool(pool_info | `bool` | 初始化调度器 |
 | `if (!descriptor_pool_)` | descriptor_pool_: ! | `构造` | 未提供说明 |
-| `initialized_ = true; return true; } void shutdown()` | 无 | `initialized_ = true; return true; } void` | 未提供说明 |
+| `initialized_ = true; return true; } void shutdown(bool clear_local_tls = true)` | 无 | `initialized_ = true; return true; } void` | 未提供说明 |
 | `bool is_initialized() const` | 无 | `bool` | 是否已初始化 |
 | `} bool is_batching() const { return batch_active_` | 无 | `} bool` | 是否处于批次录制模式（读回类操作须先强制批次边界同步） |
 | `} void flush_batch_if_active() { if (!batch_active_) return` | batch_active_: ) { if (! | `} void` | 批内临时同步：提交并执行已录制命令（批尾一次同步），随后继续录制 用于批内 CPU 读回需求（download_tensor/update_tensor 等）：读回前必须 保证此前录制的 GPU 计算已执行完毕，否则读回数据为过期值 |
@@ -270,7 +270,7 @@
 | `print(MES::_err, "<ComputeDispatcher> 创建命令池失败")` | _err: MES::, "<ComputeDispatcher> 创建命令池失败": "<ComputeDispatcher> 创建命令池失败" | `构造` | 未提供说明 |
 | `descriptor_pool_ = device_->create_descriptor_pool(pool_info)` | pool_info: pool_info | `descriptor_pool_ = device_->` | 未提供说明 |
 | `print(MES::_war, "<ComputeDispatcher> 创建描述符池失败，资源绑定功能受限")` | _war: MES::, "<ComputeDispatcher> 创建描述符池失败，资源绑定功能受限": "<ComputeDispatcher> 创建描述符池失败，资源绑定功能受限" | `构造` | 未提供说明 |
-| `void shutdown() { if (deferred_pending_) { wait_deferred_internal(deferred_token_); } deferred_pending_ = false; deferred_token_ = k_deferred_invalid_token; deferred_cmd_buffer_.reset(); shader_cache_.clear(); descriptor_set_cache_.clear(); descriptor_set_.reset(); descriptor_pool_.reset(); pipeline_.reset(); layout_.reset(); command_pool_.reset(); batch_active_ = false; batch_recorder_.reset(); batch_cmd_buffer_.reset(); batch_ctx_.reset(); dirty_buffers_.clear(); on_pool_advance_ = nullptr; on_pool_retire_all_ = nullptr; on_pool_retire_batch_ = nullptr; on_pool_generation_ = nullptr; device_.reset(); initialized_ = false; }` | on_pool_generation_: ) { if (deferred_pending_) { wait_deferred_internal(deferred_token_); } deferred_pending_ = false; deferred_token_ = k_deferred_invalid_token; deferred_cmd_buffer_.reset(); shader_cache_.clear(); descriptor_set_cache_.clear(); descriptor_set_.reset(); descriptor_pool_.reset(); pipeline_.reset(); layout_.reset(); command_pool_.reset(); batch_active_ = false; batch_recorder_.reset(); batch_cmd_buffer_.reset(); batch_ctx_.reset(); dirty_buffers_.clear(); on_pool_advance_ = nullptr; on_pool_retire_all_ = nullptr; on_pool_retire_batch_ = nullptr; = nullptr; device_.reset( | `void` | 关闭 |
+| `void shutdown(bool clear_local_tls = true) { if (deferred_pending_) { wait_deferred_internal(deferred_token_); } deferred_pending_ = false; deferred_token_ = k_deferred_invalid_token; deferred_cmd_buffer_.reset(); shader_cache_.clear(); descriptor_set_cache_.clear(); descriptor_set_.reset(); descriptor_pool_.reset(); pipeline_.reset(); layout_.reset(); command_pool_.reset(); batch_active_ = false; batch_recorder_.reset(); batch_cmd_buffer_.reset(); batch_ctx_.reset(); dirty_buffers_.clear(); on_pool_advance_ = nullptr; on_pool_retire_all_ = nullptr; on_pool_retire_batch_ = nullptr; on_pool_generation_ = nullptr; device_.reset(); initialized_ = false; }` | on_pool_generation_: ) { if (deferred_pending_) { wait_deferred_internal(deferred_token_); } deferred_pending_ = false; deferred_token_ = k_deferred_invalid_token; deferred_cmd_buffer_.reset(); shader_cache_.clear(); descriptor_set_cache_.clear(); descriptor_set_.reset(); descriptor_pool_.reset(); pipeline_.reset(); layout_.reset(); command_pool_.reset(); batch_active_ = false; batch_recorder_.reset(); batch_cmd_buffer_.reset(); batch_ctx_.reset(); dirty_buffers_.clear(); on_pool_advance_ = nullptr; on_pool_retire_all_ = nullptr; on_pool_retire_batch_ = nullptr; = nullptr; device_.reset( | `void` | 关闭；崩溃修复轮签名加 `clear_local_tls`（缺省 true=显式运行期语义，析构路径传 false、不取本线程 TLS，口径见 §7.1）；本行主体为 T5 多槽前的生成器旧稿（单槽成员名已失效），现行实现以头文件 `shutdown()`（compute_shader.h:167-217）为准 |
 | `wait_deferred_internal(deferred_token_)` | deferred_token_: deferred_token_ | `构造` | 析构兜底：延迟提交未 wait 即析构 —— 先等 GPU 完成再释放资源 （否则 DX12 命令分配器/缓冲在 GPU 仍引用时销毁 |
 | `deferred_cmd_buffer_.reset()` | 无 | `deferred_cmd_buffer_.` | 未提供说明 |
 | `shader_cache_.clear()` | 无 | `shader_cache_.` | 未提供说明 |
@@ -547,6 +547,11 @@
   runtime 线程池同进程时**退出挂起**；GL/无池对照均正常；修复后
   `test_v2_dx12_parallel` 3/3 通过且 `EXIT=0`）。绑定态的缓冲强引用（bound owners）
   在「已提交+已等待」后立即清空，不再把缓冲/池生存期拖到 thread_local 析构点。
+  崩溃修复轮（2026-11-07）细分 `shutdown(clear_local_tls)`：析构路径
+  `~compute_shader_dispatcher → shutdown(false)` **完全不取本线程 TLS 绑定表**
+  （MSVC 退出期主线程 `thread_local` 析构早于静态析构，取表即 0xC0000005），跨线程
+  registry 清除两路径都照做；显式运行期 `shutdown(true)`（缺省参数）与原语义逐字
+  等价——仓内无显式调用点，实际全走析构路径（compute_shader.h:112-117、:153-167）。
 
 ### 7.2 V2 每帧一次批提交（AI 侧接线）
 

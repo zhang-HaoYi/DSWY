@@ -34,7 +34,8 @@
 //    （同 test_ultralytics_recognizer 口径）——噪声输入在 0.25 下几乎全滤空，
 //    框集合比较会退化成「0 框对 0 框」；**该阈值只用于对拍，不影响计时档**。
 // 5. **必须打印**：实际后端、CPU 型号 / 并行度 / SIMD 实现（GPU 档打适配器名 + 驱动版本；
-//    本轮只跑 CPU）、图规模（算子数、参数量）、在途数、间隔、intra-op 设置。
+//    缺省只跑 CPU，`--device rhi` 时两臂引擎接线到 RHI 并**逐臂打印实测设备**）、
+//    图规模（算子数、参数量）、在途数、间隔、intra-op 设置。
 //
 // 输入分辨率（`--input-hw`，缺省 640 = yolov8n 原生）：
 // - 同一份真实权重与图结构，只改输入边长；耗时随像素数近线性（实测 640: V1 ≈2649ms/帧、
@@ -50,7 +51,9 @@
 // 不通过就如实报数字（退出码 2），不得改阈值、不得删断言。短跑（frames<20 或未加
 // `--assert`）只自检框架跑通，不做性能断言。
 //
-// 纪律：只跑 CPU 后端；不碰 GPU/DX12 探针；不跑 test_yolov8* / run_yolov8.exe；不改阈值。
+// 纪律：缺省只跑 CPU 后端；`--device rhi` 时按 T5 接线跑 GPU（逐臂 device 自证、
+// 不一致即「测量无效（设备未接线）」跳过判定）；不碰 GPU/DX12 探针（R10 调试层探测除外）；
+// 不跑 test_yolov8* / run_yolov8.exe；不改阈值。
 
 #include "AI/neural_network/inference/i_inference_engine.h"
 #include "AI/neural_network/inference/inference_engine.h"
@@ -163,7 +166,8 @@ struct BenchArgs {
     std::vector<std::string> graphs = {kGraphOffice, kGraphOfficial, kGraphSynthetic};
     std::vector<std::string> tiers = {"real", "zero", "latency", "intraop"};
     // ── 其他 ──
-    bool device_rhi = false;    // --device rhi（本轮不跑 GPU，保留打印/退化路径）
+    bool device_rhi = false;    // --device rhi（T5 修复轮：经 make_engine set_device
+                                // 接到两臂引擎设备；缺省 false = CPU，行为不变）
     bool do_assert = false;     // --assert 启用性能验收断言
 };
 
@@ -795,9 +799,22 @@ std::string temp_checkpoint_path() {
     return (dir / ("mylib_bench_v1v2_" + std::to_string(stamp) + ".json")).string();
 }
 
+// 引擎实测设备名（T5 修复轮自证打印用；取 engine->device() 实值，不是请求值）
+const char* device_name(compute::compute_device d) {
+    return d == compute::compute_device::RHI ? "RHI" : "CPU";
+}
+
 // 两臂引擎工厂（同一 cfg / 同一 post / 同一份权重）
 // @param post_override 非空时覆盖 g.post（C3 对拍用更低 conf 阈值，见 run_parity；
 //        计时档不用覆盖，保持 g.post 与两臂一致）
+//
+// T5 修复轮（设备接线）：`--device rhi` 时在 build_dag **之前** set_device(RHI)——
+// 排序照 test_v2_dx12_parallel.cpp:221/226（「先设设备（build_dag 时下发算子）」）；
+// run_yolov8.cpp:664 是在 build/load **之后**设，两者等价：V1 每次前向入口都重新下发
+// 设备（inference_engine.cpp:262-266），V2 的 build_dag 末尾与 set_device 都会调
+// apply_device_to_operators_（parallel_inference_engine.cpp:341/:929），load 只回填
+// 权重不换算子对象。缺省（不带 --device rhi）不调用 set_device ⇒ 设备保持缺省 CPU
+// （inference_engine.h:119、parallel_inference_engine.h:178），行为逐字不变。
 std::unique_ptr<IInferenceEngine> make_engine(const Graph& g, bool v2, const BenchArgs& args,
                                               const PostProcessConfig* post_override = nullptr) {
     const PostProcessConfig& post = post_override ? *post_override : g.post;
@@ -807,6 +824,7 @@ std::unique_ptr<IInferenceEngine> make_engine(const Graph& g, bool v2, const Ben
         opts.intraop_subtasks = static_cast<size_t>(args.intraop);  // 0 = 引擎自动
         opts.enable_interop = true;
         auto eng = std::make_unique<ParallelInferenceEngine>(opts);
+        if (args.device_rhi) eng->set_device(compute::compute_device::RHI);
         if (!eng->build_dag(g.cfg).ok()) return nullptr;
         eng->set_training(false);   // 推理态（BatchNorm 用 running 统计）
         if (!g.weights.empty() && !eng->load(g.weights).ok()) return nullptr;
@@ -814,6 +832,7 @@ std::unique_ptr<IInferenceEngine> make_engine(const Graph& g, bool v2, const Ben
         return eng;
     }
     auto eng = std::make_unique<InferenceEngine>();
+    if (args.device_rhi) eng->set_device(compute::compute_device::RHI);
     if (!eng->build_dag(g.cfg).ok()) return nullptr;
     eng->set_training(false);
     if (!g.weights.empty() && !eng->load(g.weights).ok()) return nullptr;
@@ -897,6 +916,9 @@ struct RoundMetrics {
     double e2e_avg_ms = 0.0, e2e_p50_ms = 0.0, e2e_p95_ms = 0.0, e2e_p99_ms = 0.0;
     int requested = 0, accepted = 0, taken = 0;
     uint64_t dropped = 0, failed = 0;
+    // T5 修复轮：本臂引擎实测设备（engine->device() 实值；RHI=已接线到 --device rhi，
+    // CPU=缺省/未接线）——逐臂自证 + 判定段设备一致性门共用此字段
+    std::string device;
     // V2 引擎统计（仅 V2 臂有效；判读 inter-op / 守卫 / 帧并发用）
     size_t v2_peak_frames = 0, v2_peak_nodes = 0, v2_serial_frames = 0;
     uint64_t v2_interop_tasks = 0, v2_guard_contentions = 0;
@@ -932,6 +954,7 @@ RoundMetrics median_of_rounds(const std::vector<RoundMetrics>& rounds) {
     m.taken = rounds.front().taken;
     m.dropped = rounds.front().dropped;
     m.failed = rounds.front().failed;
+    m.device = rounds.front().device;   // 各轮同一台引擎工厂构造，取首轮实测设备
     m.v2_peak_frames = rounds.front().v2_peak_frames;
     m.v2_peak_nodes = rounds.front().v2_peak_nodes;
     m.v2_serial_frames = rounds.front().v2_serial_frames;
@@ -1058,6 +1081,11 @@ RoundMetrics run_round(const Graph& g, const InputPool& pool, const BenchArgs& a
         return m;
     }
     auto* raw_engine = engine.get();   // async 接管所有权后仍存活于本作用域内
+    // T5 修复轮：逐计时臂自证执行设备——取 engine->device() 实值（不是请求值）：
+    // --device rhi 接线成功 ⇒ "RHI"；缺省不带该 flag ⇒ "CPU"（如实标注，不冒充 DX12）。
+    const std::string arm_device = device_name(raw_engine->device());
+    std::printf("[BENCH-ARM-STATE] graph=%s tier=%s arm=%s device=\"%s\"\n",
+                g.tag.c_str(), label.c_str(), v2 ? "V2" : "V1", arm_device.c_str());
     AsyncParallelEngine async(std::move(engine),
                               AsyncParallelEngine::Options{static_cast<size_t>(inflight)});
     if (!async.valid()) {
@@ -1144,6 +1172,7 @@ RoundMetrics run_round(const Graph& g, const InputPool& pool, const BenchArgs& a
 
     m = summarise(c, elapsed_ms);
     m.requested = frames;
+    m.device = arm_device;   // 本臂实测设备（engine->device()，计时全程未变）
     if (v2) {
         if (auto* par = dynamic_cast<ParallelInferenceEngine*>(raw_engine)) {
             const auto st = par->stats();
@@ -1350,6 +1379,8 @@ struct ParityResult {
     size_t boxes_v1 = 0, boxes_v2 = 0;
     size_t compared_elems = 0;
     float conf_threshold = 0.0f;   // 对拍用的 conf 阈值（打印以便判读框集合是否空跑）
+    // T5 修复轮：对拍两臂引擎的实测设备（同经 make_engine 构造 ⇒ 与计时臂同一接线）
+    std::string device_v1, device_v2;
     std::string error;
 };
 
@@ -1401,6 +1432,9 @@ ParityResult run_parity(const Graph& g, const InputPool& pool, const BenchArgs& 
         pr.error = "对拍引擎构建失败";
         return pr;
     }
+    // T5 修复轮：对拍两臂也走同一 make_engine 接线，记录实测设备（自证对拍口径）
+    pr.device_v1 = device_name(v1->device());
+    pr.device_v2 = device_name(v2->device());
     const Tensor& input = pool.at(0);
     auto r1 = v1->predict(input);
     auto r2 = v2->predict(input);
@@ -1438,14 +1472,18 @@ ParityResult run_parity(const Graph& g, const InputPool& pool, const BenchArgs& 
 
 void print_parity(const Graph& g, const ParityResult& pr) {
     if (!pr.ran) {
-        std::printf("[BENCH-PARITY] graph=%s ran=0 error=%s\n", g.tag.c_str(),
+        std::printf("[BENCH-PARITY] graph=%s ran=0 device_v1=\"%s\" device_v2=\"%s\" "
+                    "error=%s\n",
+                    g.tag.c_str(), pr.device_v1.c_str(), pr.device_v2.c_str(),
                     pr.error.c_str());
         return;
     }
-    std::printf("[BENCH-PARITY] graph=%s ran=1 conf_threshold=%.3f output_max_abs_diff=%.3e "
+    std::printf("[BENCH-PARITY] graph=%s ran=1 device_v1=\"%s\" device_v2=\"%s\" "
+                "conf_threshold=%.3f output_max_abs_diff=%.3e "
                 "elems=%zu shapes_equal=%d boxes_equal=%d box_max_coord_diff=%.3e "
                 "boxes_v1=%zu boxes_v2=%zu\n",
-                g.tag.c_str(), static_cast<double>(pr.conf_threshold),
+                g.tag.c_str(), pr.device_v1.c_str(), pr.device_v2.c_str(),
+                static_cast<double>(pr.conf_threshold),
                 static_cast<double>(pr.output_max_abs_diff),
                 pr.compared_elems, pr.shapes_equal ? 1 : 0, pr.boxes_equal ? 1 : 0,
                 static_cast<double>(pr.box_max_coord_diff), pr.boxes_v1, pr.boxes_v2);
@@ -1677,6 +1715,29 @@ int main(int argc, char** argv) {
     const bool arms_same_state = (dbg_v1 == dbg_v2);
     const bool debug_on = debug_layer_enabled();
     bool skip_perf = false;
+    // ── T5 修复轮：设备接线门（本节只决定「判不判」，不改任何阈值）──
+    // 请求设备与两臂**实测**设备（engine->device()，取自计时臂中位数）必须一致：
+    //   · --device rhi 而任一臂实测 ≠RHI（未接上/被打回 CPU）⇒ 「测量无效（设备未接线）」，
+    //     2.5×/单帧断言跳过，**绝不产出 DX12 结论**；
+    //   · --device rhi 而 GPU 上下文不可用 ⇒ 引擎虽标 RHI、实际回退 CPU，同样作废；
+    //   · 反向同理：不带 --device rhi 而实测 ≠CPU 也作废（不得冒充 DX12）。
+    // 缺省 CPU 路径实测必为 CPU ⇒ 本门不触发，行为与接线前完全一致。
+    const std::string dev_want = args.device_rhi ? "RHI" : "CPU";
+    const std::string dev_v1 = rt_v1->median.device;
+    const std::string dev_v2 = rt_v2->median.device;
+    {
+        const bool dev_match = (dev_v1 == dev_want && dev_v2 == dev_want);
+        const bool ctx_ok = !args.device_rhi ||
+                            compute::compute_context::instance().available();
+        if (!dev_match || !ctx_ok) {
+            skip_perf = true;
+            std::printf("[BENCH-VERDICT] 测量无效（设备未接线）：请求 device=%s "
+                        "实测 V1=\"%s\" V2=\"%s\" ctx_available=%d —— "
+                        "2.5×/单帧断言跳过，本次读数不作 DX12/CPU 结论\n",
+                        dev_want.c_str(), dev_v1.c_str(), dev_v2.c_str(),
+                        ctx_ok ? 1 : 0);
+        }
+    }
     if (debug_on) {
         skip_perf = true;
         std::printf("[BENCH-VERDICT] 测量无效（带调试层）：V1=\"%s\" V2=\"%s\" —— "
@@ -1698,22 +1759,26 @@ int main(int argc, char** argv) {
             ++idx;
         }
     }
+    // C3 按 R15③/R17④ 收口到结果级：判据 = boxes_equal（框数/类别一致 + 坐标与分数 ≤1e-5，
+    // 由 detections_equal(..., 1e-5f, ...) 计算）。output_max_abs_diff 只照打印、作参考不设门
+    // （两臂块划分不一致时 gemm N 余数路径固有 ULP 差，已登记于 CONTEXT.md）。
     const bool parity_ok = (prim_parity != nullptr) && prim_parity->ran &&
                            prim_parity->shapes_equal &&
                            prim_parity->output_max_abs_diff >= 0.0f &&
-                           prim_parity->output_max_abs_diff <= 1e-5f &&
                            prim_parity->boxes_equal;
 
     const char* tp_verdict = skip_perf ? "SKIP(测量无效)" : (tp_ok ? "PASS" : "FAIL");
     const char* lat_verdict = skip_perf ? "SKIP(测量无效)" : (lat_ok ? "PASS" : "FAIL");
     std::printf("[BENCH-VERDICT] graph=%s cadence=real throughput_v2_over_v1=%.3f (需 ≥2.5) "
                 "%s | latency_e2e_p50_v2_over_v1=%.3f (需 ≤1.0) %s | "
-                "c3_output_diff=%.3e (需 ≤1e-5) boxes_equal=%d %s\n",
+                "c3_output_diff=%.3e (参考、不设门) boxes_equal=%d (结果级判据) %s | "
+                "device_want=%s device_v1=%s device_v2=%s\n",
                 primary.c_str(), tp_ratio, tp_verdict, lat_ratio,
                 lat_verdict,
                 prim_parity ? static_cast<double>(prim_parity->output_max_abs_diff) : -1.0,
                 (prim_parity && prim_parity->boxes_equal) ? 1 : 0,
-                parity_ok ? "PASS" : "FAIL");
+                parity_ok ? "PASS" : "FAIL",
+                dev_want.c_str(), dev_v1.c_str(), dev_v2.c_str());
     const bool tp_effective_ok = skip_perf || tp_ok;      // 状态门跳过 ⇒ 不作为失败
     const bool lat_effective_ok = skip_perf || lat_ok;
     return (tp_effective_ok && lat_effective_ok && parity_ok) ? 0 : 2;

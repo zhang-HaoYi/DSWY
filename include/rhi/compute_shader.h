@@ -110,7 +110,10 @@ namespace rhi {
         compute_shader_dispatcher() = default;
 
         ~compute_shader_dispatcher() {
-            shutdown();
+            // 析构路径：本线程 TLS 绑定表可能已销毁（MSVC 退出期主线程 thread_local 析构
+            // 早于 atexit/静态析构，tls_order 实测）⇒ 不触碰它；跨线程 registry 清除照做。
+            // 口径与依据见 shutdown() 的 clear_local_tls 注释。
+            shutdown(false);
         }
 
         // 初始化调度器
@@ -147,7 +150,21 @@ namespace rhi {
         }
 
         // 关闭
-        void shutdown() {
+        // @param clear_local_tls  true=显式运行期调用（本线程 TLS 绑定表尚存活）：保留既有
+        //   语义——先 erase 本线程表，再跨线程 registry 清除（跳过本线程，已由前一步清过）。
+        //   false=析构路径（~compute_shader_dispatcher，compute_context 单例在 atexit/静态
+        //   析构期析构成员 dispatcher_，compute_context.h:522）：MSVC 退出期主线程
+        //   thread_local 析构**早于**静态析构（tls_order 实测），本线程表此刻已销毁
+        //   （buckets 释放置空）⇒ 访问即 AV（实测 0xC0000005：:181 erase 崩于
+        //   读 [buckets+16*(hash&mask)+8]=0x8/0x48/0x78；:185 的 &local_binding_table()
+        //   比较同属本线程 TLS 访问，一并跳过）。因此析构路径**完全不取本线程 TLS**。
+        //   跨线程 registry 清除两条路径都照做（退出安全，见 registered_table 注释：必须
+        //   赶在描述符池/设备释放前清掉其它线程的绑定态，否则线程退出期释放 ⇒ UB/挂起）：
+        //   registry 与其锁是进程级「故意不销毁」对象，持锁 erase 与 ~registered_table
+        //   互斥（对方先 unregister 再析构表，锁内表必活）；本线程表退出期已随 TLS 析构
+        //   注销、天然不在 registry 内，无需访问；运行期析构时本线程表仍在 registry 内、
+        //   由本循环一并清除（等价于原 :181 的本线程 erase，语义不变）。
+        void shutdown(bool clear_local_tls = true) {
             // T5：多槽——逐槽兜底：延迟提交未 wait 即析构 → 先等 GPU 完成再释放资源
             // （否则 DX12 命令分配器/缓冲在 GPU 仍引用时销毁；退役账本一并补齐）。
             // 等待失败（极端超时）也继续析构并释放待等项，避免析构悬挂。
@@ -178,11 +195,15 @@ namespace rhi {
             // 本线程的绑定态（描述符集/管线裸指针）随之释放；其它线程的绑定态由
             // 跨线程 registry 清除（T5 退出安全：必须在描述符池/设备仍存活的此刻
             // 释放，不能拖到池 worker 线程退出期）
-            local_binding_table().erase(this);
+            if (clear_local_tls) local_binding_table().erase(this);
             {
                 std::lock_guard<std::mutex> rlk(tls_registry_mutex());
                 for (auto* t : tls_registry()) {
-                    if (t != &local_binding_table()) t->erase(this);
+                    // 析构路径不取本线程 TLS（可能已销毁）：仍在 registry 内的本线程表
+                    // （运行期析构、TLS 尚存活）与其它线程表一并清除；退出期本线程表已
+                    // 注销 ⇒ 不在循环内，天然跳过。
+                    if (clear_local_tls && t == &local_binding_table()) continue;
+                    t->erase(this);
                 }
             }
             command_pool_.reset();
