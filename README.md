@@ -3,13 +3,34 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.35
-**更新日期**: 2026-11-04
+**更新日期**: 2026-11-06
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.35）。
 
 ## 当前要点
+
+### 推理并行长程任务 T5 收尾批 + T7 批（2026-11-07 接续会话收口，已提交 `3029a6d4` + `11dc0205`）
+- **接续基线**：基于 `00c88734` 的两笔提交——`3029a6d4`（T5 收尾批，11 路径）+ `11dc0205`（T7 批，9 路径）。
+- **T5 收尾批（`3029a6d4`，11 路径）**：① C3 断言按 R15③/R17④ 收口结果级（recognizer 只留 NaN 门、bench parity 改 boxes_equal 结果级，tp/lat/R10/R11 阈值全未动）；② 归因发现 bench `--device rhi` **从未接线**（历史「DX12 读数」实为 CPU @640，2307ms≈CPU 2637ms；用户观察 0.2s/框=DX12 真值、24fps=相机刷新）→ 接线落地（两臂 set_device(RHI)+逐臂 device 自证+设备不一致即测量无效门）；③ v2_interop=0 归因=official 图近链式无 fan-out 的计数口径，非故障；④ compute_shader.h 退出期 0xC0000005 修复（根因 MSVC 主线程 thread_local 析构早于 atexit → ~compute_context→shutdown→local_binding_table().erase 访死表；析构路径 shutdown(false) 不取本线程 TLS、表存储原样零泄漏、不自制线程池不碰 runtime；7 场景 exit 0、RHI VERDICT 正常产出）；⑤ 手册 D1–D12 清扫（行号 26+3 处、buffer_pool epoch 章、dx12_context T5 三处、C3 口径句；strict 引用 102→137 全过 0 残留）——全部经修复审查轮闭环。
+- **T7 批（`11dc0205`，9 路径）**：① run_yolov8 菜单第 9 项可选 InferRev V1/V2（缺省 V1、rev 只经引擎初始化参数、C2 零键零宏）、DemoAsyncLayer 适配（V2 走 AsyncParallelEngine、无运动补偿 WARN、V2×GL 显式拒绝）、滚动性能统计（rev 标签+平均/最新帧耗时+等效 FPS）；V1 路径逐字不变（diff 恰 2 处机械替换）；② 用户实跑：V2 ≈447–504ms/5–9FPS、V1 ≈299ms/5.5FPS，观感「3 帧流畅→大卡顿」；③ 载体错峰派发修复（根因：AsyncParallelEngine 3 执行槽 0 排队缓冲令牌环，相机节拍下相位聚簇、3 连发+296–401ms 空窗、73% 丢弃；修复=派发间隔下限滚动 EMA(service)/max_inflight + bootstrap 450ms 先验 + 条件变量事件驱动；探针 max gap 433→189–289ms、间隔≈150ms、C4 全不变量保持、test_async_parallel 9/9 含新 T9 时间线用例）；④ 吞吐稳态 −2~4%（≤0.25fps）用户裁定**有条件接受**不回滚、bootstrap 先验保留；2 minor（async_parallel_engine.md:18 TOC 锚、§8 措辞）留档不修。
+- **挂起/遗留台账（照登）**：性能模块（bench 2.5× 正式复测）挂起由 T7 承接（方案 R18/R19）；C1 遥测=结构性证明；640 采样不跑；ctest 维持对应集；−5.1% 挂起；红名单（基线 4 复现+test_onnx_standard_export 绿+新红 test_rhi_dx12 HLSL X3000/test_gpu_cpu_benchmark NDJSON 留档不修、**test_ultralytics_recognizer raw_diff 因 C3 收口转绿**、3 个编译失败旧目标只报告不修）；C3 遗留两项（confidence 单列探针、gemm 余数 FMA 化）留专项；F1/F2/F3（T7 质量轮备注）留档；真实负载 V2 时间线取证未做（用户实跑验证由用户执行）。
+- **最终验证门（2026-11-07 收尾轮，错峰派发 `11dc0205` 后补跑）**：两组定向 ctest 全绿——RHI/GPU 6 目标（test_v2_dx12_parallel / test_gpu_detect_head / test_gpu_batch_recording / test_rhi_deferred_submit_dx12 / test_rhi_deferred_submit_gl / test_dx12_buffer_pool）**6/6 Passed**；推理 9 目标（test_ultralytics_recognizer / test_parallel_inference / test_async_inference / test_async_parallel / test_intra_op_parallel / test_intraop_scheduler / test_inference / bench_inference_v1v2_smoke / bench_inference_v1v2_real_smoke）**9/9 Passed**，合计 15/15、0 失败。
+
+### 线程池 SMT 并行效率与尾部衰减静态归因（2026-11-07，静态定稿）
+- **交付**：`docs/compose/plans/2026-11-06-线程池-SMT-并行效率与尾部衰减静态归因.md` —— T1–T5 每任务实现轮+质量轮、最终质量轮全过；§2.1 实采基线 + 附录 A–E；三量分列（SMT 效率 / p95-p99 尾部 / 臂间 −5.1%），**纯静态归因、零代码改动、不构建不跑 ctest**。
+- **2026-11-07 bench 实采**（AMD Ryzen 9 9955HX 16C32T，空机窗口，`bench_thread_pool.exe` 未重建，HEAD `d3315a63`）：32T 扩展比 **18.22** = **113.8% 物理核 / 56.9% 每线程**（δ≈0.76）、平均并发度 **30.05/32**、前 16 任务落 16 个互异物理核 + 17–32 为 SMT 兄弟；5 轮满载无停摆、仅最后 ~1–2 ms 衰减；off 臂并行墙钟不劣于 on（配对 +0.51% 噪声内）——32T 损失来自兄弟统一降速（核当量≈1.14），非慢块拖尾/主 LP 空转；−5.1% 归窗口/布局待复采。
+
+### 推理 V1/V2 并行线 T4a–T4d：V2 并行引擎、算子内并行决策器与 V1 缺省接入（2026-11-02~11-05，已提交）
+- **T4a V1 定锚 + V2 并行引擎（`138923de`）**：V1 按行为锚定定为语义基线，三处强制同步锚点不动（逐算子 submit_and_wait、逐次 get_as_cpu 读回、调用线程内解码）；新增 `IInferenceEngine` 抽象 + `InferRev` 工厂（rev 只经引擎初始化参数传入、缺省 V1，不入 NetworkConfig/配置文件/CMake 宏）+ **V2 `ParallelInferenceEngine`**（单引擎单算子集单权重，帧间流水线推进，每算子使用守卫 + 输出句柄交接，帧内 inter-op + 每帧一次批提交）+ **`AsyncParallelEngine` 异步在途层**（缺省 3 帧在途、可配、保序交付、满队列丢最旧并计 dropped；V2 声明并发预测走专用帧线程，V1 压回池任务单发）+ 基准 `bench_inference_v1v2`（同进程两臂、打印适配器与 DX 调试层状态）。
+- **T4b 算子内多线程内核（`911b6717`）**：`core/intraop_parallel` 块执行器 + conv2d/pooling/concat 三算子分块并行内核（并发安全靠每算子使用守卫），起步用静态阈值（conv2d 256 列 / pooling 2048 元素 / concat 16384 元素）。
+- **T4c 并行宽度决策器（`eb0b85f8`）**：新增 `core/intraop_scheduler`（decide/run/note 三件套）统一取代三处静态阈值——四滑窗负载、每块最少工作量（grain）、单线程探针 + 实测加速比闸门（kMinSpeedup=1.25）、冷启动保护、关闭态每 256 次再探索；V2 引擎注入帧上下文（在途帧 + 就绪节点）；拒绝分支连 gemm_mt 一起关。
+- **T4d V1 缺省接入 + 池内闸门修正（`6d17b484` + `8b90b68e`）**：V1 生产 predict 路径缺省吃算子内并行（入口设线程局部 hint=hardware_concurrency、宽度由决策器裁剪，`inference_engine.cpp` 仅 2 hunk 6+/6−、总行数 610 不变、三锚点逐行不动），同步/异步两路径实测吃到（新增 T8/T9/T6 用例）；修复批把池内第一道闸回原单线程路径（`nominal_width_context` 不得绕过负载/grain/加速比闸门，池内并行执行不可用即回原串行路径），2 个测试断言跟随意图改写、6 篇手册同步。范围边界：predict_batch / predict_batch_with_config / detect 不在 hint 作用域内，仍为旧行为。
+- **一致性口径（C3 结果级收口）**：V1/V2 判「框集合一致 + box/conf ≤1e-5」（实测 box 最大差 ≤1.788e-07、@320 逐位对拍 memcmp 0.000）；真实图原始张量差 1.6~5.5e-5 定性为两臂块划分不一致时 gemm N 余数标量路径（两次舍入）与微核 FMA 链（一次收缩）的固有 ULP 差（两臂等宽恒 0.000e+00、`MYLIB_GEMM_MT=0` 读数不变）；用户裁定不改 gemm，缺陷已登记 CONTEXT 已知问题。
+- **关键实测**（AMD Ryzen 9 9955HX 16C32T，CPU 档，真实 yolov8n，2026-11-02）：@160 在途 3 real 档 V1 5.97 fps → V2 17.23 fps = **2.883×**（≥2.5 目标，逐轮 2.882/2.881/2.885；官方直出 2.878×、@640 2.486×）；单帧 @160 在途 1：V1 167.08 ms → V2 174.13 ms（V2 慢 4.2%，`--intraop 1` 复测 1.001，差额全部来自算子内并行的池提交开销）；CPU 绝对性能属既定（@640 约 2637 ms/帧）。
+- **测试与手册**：新增 `test_parallel_inference` 9 + `test_async_parallel` 8 + `test_intra_op_parallel` 5 + `test_intraop_scheduler` 9 + `test_async_inference` 15（原 14 + T4d 1），V1 既有 `test_inference` 17 断言不放宽；手册同步 `docs/开发手册/ai/neural_network/`（inference 四篇、core 三篇、operators 三篇、runtime 两篇）。
+- **挂账**：2.5× 与单帧延迟的正式验收留最终质量轮（DX12 主战场，须同调试层状态两臂）；@160 real 档 V1 修后背靠背 A/B 吞吐 0.949（−5.1%）挂起（p50 +1.27% 带内、latency 档与 @320 四项全带内），用户裁定不再复采、留最终质量轮或专项处置；T5（DX12 调试层探测 + 同状态两臂断言）未实施，T6（GL 显存口径/池加锁/V2 显式退化）挂起；全量最终质量轮未做。
 
 ### runtime 线程池全大核计算位图 + 物理核优先定向投递（2026-11-04，提交 98a5c65）
 - **硬件能力查询**：新增 `runtime::device::cpu_topology`（`include/runtime/device/cpu_topology.hpp` + `src/runtime/device/cpu_topology.cpp`）——LP→物理核映射、处理器组、NUMA 节点、`EfficiencyClass`、异构判定，`logical_thread_count()` 作为全库单源头（Windows 走 `GetLogicalProcessorInformationEx`）；顺修 Linux `physical_cores` 恒 1 的解析 bug，`cpu_info` 同步接入。
@@ -20,6 +41,13 @@
 - **关键实测**（本机 AMD Ryzen 9 9955HX，16C32T）：`lp_order`=0,2,…,30,1,3,…,31；提交序前 16 任务落 16 个不同物理核、17–32 为 SMT 兄弟；32 任务闭环 tier1=16 / tier2=16 / overflow=0；忙池 1e6 提交 84.8–91.3 ns/任务；同二进制 ABBA 10 对配对差 ①仅提交吞吐 +5.57%、①端到端 +3.33%、②提交延迟 −5.27%（on 更优）、③并行墙钟 +2.53%（门限 4.70%，剔除异态对后 +2.67%/门限 2.94%）、④前 16 任务不同物理核 16 vs 6 —— **无劣化项**；关闭期并发提交（6 线程持续提交 + 关池）20/20 绿。
 - **手册**：`docs/开发手册/runtime/03_api_thread_pool.md` 重写、`05_api_device.md` 补拓扑、`01_architecture_and_design.md` 架构接线、`runtime/README.md` 升 v1.2.0、`thread/03_api_thread_pool.md` 加迁移横幅。
 - **挂账**：T0 基线冻结遗留 LAN-1（~30ms 慢轮）未闭合、LAN-2/3/4/6/7/8 口径与探针分辨力待办；**最终质量轮经用户裁定跳过**（以相关目标构建 + ctest 替代）；未做全量构建；非 Windows / >64 LP / 异构机未验证；`temp_workers_` 只增不减；`dispatch_stats()` 为诊断 API 非稳定契约、两个 `MYLIB_POOL_*` 为仅测试钩子。
+
+### ONNX 协议线 T1–T3 + T0 收尾：自描述、双形态导出与 ultralytics 标准图直读（2026-11-01~11-02，已提交）
+- **T1 自描述补全与库内重建（`70174d23` + `d432617d` + `80da40bf`）**：新增 `versioning/onnx/onnx_selfdesc`（属性映射表覆盖 builtin_registry 全部可导出算子、属性采集以活算子为准、图输入输出维度逐节点传播）+ `onnx_network_config::load_network_config_from_onnx()`（demo 内联重建逻辑下沉为库内公共入口，单 onnx 不再依赖外部 `_config.json`）；`save_onnx` 逐节点写 attribute、graph.input/output 带 dims 与 elem_type、metadata 补 `mylib_graph_form`/`mylib_attr_schema` 等键；顺修 parser FLOAT 属性 wire type（旧实现按 1 判定会静默丢弃标准 FLOAT 属性）并把 attribute_type 枚举对齐官方 onnx.proto 数值；新增 `test_onnx_format` 7 用例 + `test_checkpoint` 2 用例。
+- **T2 标准算子图双形态导出（`5fd9bc26` + `681dfd3a`）**：新增 `versioning/onnx/graph_ir`（标准算子图 IR + 内部⇄标准算子映射表 + BN 恒等化/权重重排/DFL 锚点共享件）与 `standard_exporter`（c2f/sppf/detect_head/conv_bn_silu 展开标准子图），`checkpoint_io::save_onnx` 双形态出口：融合图逐字节不变、标准图另落 `<base>_standard.onnx`（metadata `mylib_standard_form` 交叉引用）；detect_head 按官方语义展开后与仓内真实 yolov8n.onnx 节点直方图逐项相等，参数量 3,173,088 = 源 3,151,904 + 恒等 BN 21,184；`test_onnx_standard_export` 6 用例。
+- **T3 ultralytics 识别器（`814eb313`）**：新增 `versioning/onnx/ultralytics_recognizer`，按映射表反向识别 c2f/sppf/detect_head/conv_bn_silu/concat/upsample，标准图直读进内部融合 DAG（BN 恒等化、DFL 表达识别后丢弃、bottom-up 跳连由图边还原、卷积 OIHW→[O,I*K*K]）；公共入口 `load_ultralytics_onnx` / `apply_recognized_weights` / `save_recognized_onnx`，失败给 9 态 `recognizer_status` + 未识别节点清单，不静默降级；`test_ultralytics_recognizer` 5 用例（真实 yolov8n.onnx 直读→建网→predict 出框，与离线脚本产物两臂 raw/逐框 ≤1e-5）。
+- **T0 收尾与资产口径（`8ed44e81` / `aa37e587` / `fddef520`→`5cf9bedb`）**：yolov8 demo 官方 onnx 直读回退入库并修临时文件三隐患；测试资产缺失统一 CTest `SKIP_RETURN_CODE` 绿灯 + `MYLIB_REQUIRE_ASSETS` 严格模式；真实模型资产口径对齐（yolov8n-office-old 配对产物为回归对照档、office 官方直出为主档）。
+- **手册**：新增 `versioning/onnx/{onnx_selfdesc,onnx_network_config,onnx_recognizer}.md`，`versioning/checkpoint_io.md`/`onnx_export.md`/`ultralytics_model_loading.md`（§10 库内直读）同步，ai README 索引重盘。
 
 ### 智能体预设框架 AI/agent T1–T9 收口（2026-10-31，已提交）
 - **模块本体**：新子模块 `AI/agent`（静态库 `mylib_ai_agent`，`include/AI/agent` 六头 + `src/AI/agent` 七源，命名空间 `AI::agent`）——自流转长跑智能体预设框架：预设装载（exe 目录 `config/character setting.md` + `rule.md` + `example.md`，缺失兜底）→ 上下文装配（渲染逐字节确定性、工具文本按名排序）→ 主 LLM 调用（失败指数退避）→ 双协议输出解析（标记协议为主、JSON 封底，皆败按空输出续转）→ 内嵌/脚本工具执行 → **原始事实与摘要双通道回灌**（[工具结果]/[外援回复] 原始事实 + [记忆] 摘要）→ 无条件轮转；唯一退出 = 宿主 `stop()`（轮次边界生效）或模型侧硬错故障停（LLM 退避耗尽 / 空摘要重试 3 次耗尽）；单工作线程 + 无界输入队列；主/外援双 `llm_client` 实例（外援可空，未配置一次性 `_war`）；工具块一次流转上限 2、超限强制收束；sleep 内嵌工具自控速（上限钳制）。
@@ -1031,6 +1059,8 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 | 阶段 | 状态 | 说明 |
 |------|------|------|
+| 推理并行长程任务 T5 收尾批 + T7 批（2026-11-07 接续会话收口，`3029a6d4` + `11dc0205`） | ✅ | T5：C3 断言收口结果级 + bench `--device rhi` 接线 + v2_interop=0 口径归因 + compute_shader 退出期 0xC0000005 修复 + 手册 D1–D12 清扫（修复审查轮闭环）；T7：run_yolov8 InferRev V1/V2 菜单 + AsyncParallelEngine 错峰派发修复（用户实跑 V2 卡顿改善，吞吐 −2~4% 有条件接受）；错峰派发后两组定向 ctest **15/15 绿**；挂起台账照登（bench 2.5× 正式复测由 T7 承接 R18/R19、−5.1% 挂起、红名单与 C3 遗留两项留专项） |
+| 推理 V1/V2 并行 + 算子内并行（T4a–T4d）收尾 | 🔧 | 引擎/决策器/V1 缺省接入已提交（CPU @160 V2/V1 2.883×）；2.5×/单帧正式验收留最终质量轮（DX12 主战场），@160 real V1 修后 −5.1% 挂起，T5（DX12）/T6（GL，挂起）待办 |
 | full_trainer 头/源分离 + 训练 val/test 分流 | ✅ | network.h → full_trainer.cpp 迁移；streaming_dataset 头/源分离 + split 字段；NDJSON 自动 7/1/2 分流（seed42）；训练集仅用 train split（val/test 隔离）；val/test 分流评估；1.14.19 |
 | YOLOv8 GPU batch>1 训练 | ✅ | DX12/OpenGL 双后端 batch=4 正常收敛，loss 从 22→19.6 趋势向下 |
 | DX12 三硬件队列 + 暂存池 | ✅ | RHI v1.4.0：DIRECT/COMPUTE/COPY 队列 + 256MB 有界暂存池 |
@@ -1067,6 +1097,9 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 | 阶段 | 说明 |
 |------|------|
+| 线程池 SMT 并行效率与尾部衰减静态归因（2026-11-07） | T1–T5 + 附录 A–E 定稿；bench 实采 32T 扩展比 18.22 = 113.8% 物理核 / 56.9% 线程（δ≈0.76）、并发度 30.05/32；零代码改动 |
+| 推理 V1/V2 并行线 T4a–T4d（2026-11-02~05） | V1 行为锚定、InferRev 工厂、V2 并行引擎与异步在途层、算子内多线程内核与宽度决策器、V1 缺省接入；CPU 真实模型 @160 V2/V1 吞吐 2.883× |
+| ONNX 协议线 T1–T3（2026-11-01~02） | 自描述 attribute/dims、标准算子图双形态导出、ultralytics 标准图库内直读（真实 yolov8n.onnx 直读出框） |
 | GL 加速链 11 任务 | T1-T16 落地 + P0 修复（loss 22.30→7.30） |
 | AI 客户端框架 v2 | 5 后端统一 HTTPS、SSE、LRU 缓存、并发池 |
 | Window UI 审查修复 | P0-P3 共 20+ 项：布局引擎、Sidebar、控件重构 |
