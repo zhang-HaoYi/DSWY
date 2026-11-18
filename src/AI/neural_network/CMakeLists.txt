@@ -19,6 +19,9 @@ set(AI_NN_CORE_SOURCES
     core/intraop_parallel.cpp
     # T4c：负载/规模感知的算子内并行宽度决策器（取代 conv2d/pooling/concat 三处静态阈值）
     core/intraop_scheduler.cpp
+    # T8/S1-b：算子内并行「异步 continuation」执行器（调用线程不干活不等待；
+    # 含 §6.6 F3 三道防线与 g_parallel_sections 弹性份额）
+    core/intraop_continuation.cpp
 )
 
 # Neural Network 版本路由模块
@@ -132,4 +135,160 @@ if(MYLIB_ENABLE_AVX)
     endif()
 else()
     message(STATUS "AI神经网络模块: AVX2 加速未启用，使用标量 + 缓存分块 GEMM")
+endif()
+
+# ==============================================================================
+# V3 引擎（T1：v3 IR 与注册表契约）—— 独立静态库
+# 只追加新 target，不改动上方既有 target 的任何内容（C1/C14）
+# ==============================================================================
+set(AI_NN_V3_SOURCES
+    v3/ir/ir.cpp
+    v3/ir/hash.cpp
+    v3/ir/serialize.cpp
+    v3/ir/validate.cpp
+    v3/ir/multitask.cpp
+    v3/registry/registry.cpp
+    # T2：IR→ExecPlan 编译管线（8 段 pass + plan_hash/缓存键 + 权重重排回填）
+    v3/compile/exec_plan.cpp
+    v3/compile/lower.cpp
+    v3/compile/compile.cpp
+    v3/compile/weight_layout.cpp
+    # T2：参考解释器（只消费 ExecPlan，顺序执行，复用 v1 算子数值内核）
+    v3/run/interpreter.cpp
+)
+
+mylib_add_library(
+    NAME ai_neural_network_v3
+    TYPE STATIC
+    SOURCES ${AI_NN_V3_SOURCES}
+)
+
+# nlohmann_json：规范化 IR 序列化（确定性 dump）
+if(nlohmann_json_FOUND)
+    target_link_libraries(mylib_ai_neural_network_v3 PUBLIC nlohmann_json::nlohmann_json)
+endif()
+
+# ==============================================================================
+# V3 T3：前端（JSON→IR / ONNX→IR，规则化展开）—— 新独立静态库（只追加）
+# 为什么单独成库：前端要读 v1 冻结件（ConfigParser / 自研 ONNX parser /
+# ultralytics 参考识别器），若把源文件塞进 ai_neural_network_v3 就必须给既有
+# target 追加 DEPENDS（违反「既有 target 零改动」）。单独库对既有 target 零改动。
+# ==============================================================================
+set(AI_NN_V3_FRONTEND_SOURCES
+    v3/registry/builtin_rules.cpp
+    v3/frontend/frontend.cpp
+    v3/frontend/json/frontend_json.cpp
+    v3/frontend/json/task_config.cpp
+    v3/frontend/onnx/frontend_onnx.cpp
+    v3/frontend/onnx/matcher.cpp
+    v3/frontend/onnx/export_ir.cpp
+    v3/frontend/weight_bind.cpp
+)
+
+mylib_add_library(
+    NAME ai_neural_network_v3_frontend
+    TYPE STATIC
+    SOURCES ${AI_NN_V3_FRONTEND_SOURCES}
+    DEPENDS ai_neural_network_v3 ai_neural_network parser
+)
+
+# nlohmann_json：canonicalize/诊断文本与 T2 编译链同源（PUBLIC 传递）
+if(nlohmann_json_FOUND)
+    target_link_libraries(mylib_ai_neural_network_v3_frontend PUBLIC nlohmann_json::nlohmann_json)
+endif()
+
+# ==============================================================================
+# V3 T4：并行执行器（就绪队列 + 块任务 + 交付策略）—— 新独立静态库（只追加）
+# 为什么单独成库：执行器要复用库统一线程池（runtime）与 v1/v2 算子数值内核
+# （ai_neural_network），若塞进 ai_neural_network_v3 就必须给既有 target 追加
+# DEPENDS（违反「既有 target 零改动」）。独立库对既有 target 零改动。
+# ==============================================================================
+mylib_add_library(
+    NAME ai_neural_network_v3_executor
+    TYPE STATIC
+    SOURCES
+        v3/run/executor.cpp
+    DEPENDS ai_neural_network_v3 ai_neural_network
+)
+
+# nlohmann_json：plan_hash/canonical_json 与 T2 同源（PUBLIC 传递）
+if(nlohmann_json_FOUND)
+    target_link_libraries(mylib_ai_neural_network_v3_executor PUBLIC nlohmann_json::nlohmann_json)
+endif()
+
+# ==============================================================================
+# V3 T6：后处理注册化 + 七步管线（含第 6 步 per-stream 时序状态处理器）—— 新独立静态库（只追加）
+# 为什么单独成库：T6 只依赖 v3 IR / 注册表（含 HeadLayout 派生）与 nlohmann_json，
+# 不碰执行器与 v1/v2 生产路径。单独库对既有 target 零改动（C1/C14）。
+# ==============================================================================
+set(AI_NN_V3_PROCESSORS_SOURCES
+    v3/run/processors/postprocess_types.cpp
+    v3/run/processors/postprocess_config.cpp
+    v3/run/processors/safety_zone.cpp
+    v3/run/processors/decode.cpp
+    v3/run/processors/processor.cpp
+    v3/run/processors/stream_state.cpp
+    v3/run/processors/builtin_processors.cpp
+    v3/run/processors/pipeline.cpp
+)
+
+mylib_add_library(
+    NAME ai_neural_network_v3_processors
+    TYPE STATIC
+    SOURCES ${AI_NN_V3_PROCESSORS_SOURCES}
+    DEPENDS ai_neural_network_v3
+)
+
+# nlohmann_json：结构化候选输出的确定性 JSON 序列化（PUBLIC 传递，供用例解析）
+if(nlohmann_json_FOUND)
+    target_link_libraries(mylib_ai_neural_network_v3_processors PUBLIC nlohmann_json::nlohmann_json)
+endif()
+
+# ==============================================================================
+# V3 T7：训练计划（train 变体）+ 多输出损失编排 —— 新独立静态库（末尾纯追加）
+# 为什么单独成库：T7 只依赖 v3 IR/编译/注册表 + v1 训练基建（training::Optimizer
+# 只读复用），不碰执行器、不碰 v3/run/processors/**（T6 语义冻结）与 v1/v2 生产路径。
+# ==============================================================================
+set(AI_NN_V3_TRAIN_SOURCES
+    v3/loss/loss.cpp
+    v3/train/train_plan.cpp
+    v3/train/train_runner.cpp
+)
+
+mylib_add_library(
+    NAME ai_neural_network_v3_train
+    TYPE STATIC
+    SOURCES ${AI_NN_V3_TRAIN_SOURCES}
+    DEPENDS ai_neural_network_v3 ai_neural_network
+)
+
+# nlohmann_json：plan params / canonical_json 的序列化同源（PUBLIC 传递，供用例解析）
+if(nlohmann_json_FOUND)
+    target_link_libraries(mylib_ai_neural_network_v3_train PUBLIC nlohmann_json::nlohmann_json)
+endif()
+
+# ==============================================================================
+# V3 T8：数据集解析 + 点级几何 + 类条件 mask + 合成噪声生成器（数据层，末尾纯追加）
+# 为什么单独成库：只依赖 v3 IR / multitask（HeadLayout 派生）与 nlohmann_json，
+# 不碰 v3/train/**、v3/loss/**（T7 语义冻结）、v3/run/processors/**（T6 冻结）与 v1/v2。
+# 指标层（mAP/OKS/PCK/混淆矩阵/时序稳定率/漏打率/否决率）不在本库范围（T8 后半）。
+# ==============================================================================
+set(AI_NN_V3_DATA_SOURCES
+    v3/data/schema.cpp
+    v3/data/dataset.cpp
+    v3/data/geometry.cpp
+    v3/data/synthetic.cpp
+    v3/data/target_adapter.cpp
+)
+
+mylib_add_library(
+    NAME ai_neural_network_v3_data
+    TYPE STATIC
+    SOURCES ${AI_NN_V3_DATA_SOURCES}
+    DEPENDS ai_neural_network_v3
+)
+
+# nlohmann_json：NDJSON/COCO 解析与 metadata 序列化同源（PUBLIC 传递，供用例解析）
+if(nlohmann_json_FOUND)
+    target_link_libraries(mylib_ai_neural_network_v3_data PUBLIC nlohmann_json::nlohmann_json)
 endif()

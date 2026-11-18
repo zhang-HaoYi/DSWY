@@ -532,6 +532,10 @@ if(WIN32)
     )
 endif()
 target_include_directories(test_parallel_inference PRIVATE ${CMAKE_SOURCE_DIR}/src)
+# T8/S1-b 修复轮 T13：真实 37 节点 office 配置路径定位（只读 config.json）。
+# res/ 被 .gitignore 忽略 ⇒ 用例自身做「资产缺失则明确跳过并说明」处理，
+# 故不设 SKIP_RETURN_CODE（与 bench_inference_v1v2 的 office 档同口径）。
+target_compile_definitions(test_parallel_inference PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_parallel_inference COMMAND test_parallel_inference)
 
 # ------------------------------------------------------------------------------
@@ -633,6 +637,11 @@ if(WIN32)
     )
 endif()
 target_include_directories(bench_inference_v1v2 PRIVATE ${CMAKE_SOURCE_DIR}/src)
+# T4：V3 三臂（JSON/ONNX 前端 + 并行执行器）——只追加链接，不改既有 target 内容
+target_link_libraries(bench_inference_v1v2 PRIVATE
+    mylib_ai_neural_network_v3_executor
+    mylib_ai_neural_network_v3_frontend
+)
 # 仓内真实模型路径定位（office 配对产物 / 官方直出 yolov8n.onnx，只读）
 target_compile_definitions(bench_inference_v1v2 PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # 短跑自检（合成档）：只验证「框架两臂两档跑通」，不做性能断言（frames<20 ⇒ SHORT 出口）
@@ -2224,3 +2233,591 @@ if(WIN32)
     )
 endif()
 add_test(NAME test_taa_pipeline COMMAND test_taa_pipeline)
+
+# ==============================================================================
+# V3 T1：v3 IR 与注册表契约测试（只追加，不改动上方既有 target）
+# 纯 CPU 语义，链 ai_neural_network_v3（新独立库）+ debug_test，
+# 无 GPU TU ⇒ 不需要 WHOLE_ARCHIVE opengl/dx12 补链。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_ir_model
+    SOURCES v3/test_ir_model.cpp
+    DEPENDS ai_neural_network_v3 debug_test
+)
+add_test(NAME test_ir_model COMMAND test_ir_model)
+
+mylib_add_executable(
+    NAME test_ir_hash
+    SOURCES v3/test_ir_hash.cpp
+    DEPENDS ai_neural_network_v3 debug_test
+)
+add_test(NAME test_ir_hash COMMAND test_ir_hash)
+
+mylib_add_executable(
+    NAME test_ir_validate
+    SOURCES v3/test_ir_validate.cpp
+    DEPENDS ai_neural_network_v3 debug_test
+)
+add_test(NAME test_ir_validate COMMAND test_ir_validate)
+
+mylib_add_executable(
+    NAME test_ir_registry
+    SOURCES v3/test_ir_registry.cpp
+    DEPENDS ai_neural_network_v3 debug_test
+)
+add_test(NAME test_ir_registry COMMAND test_ir_registry)
+
+# ==============================================================================
+# V3 T2：编译管线 + ExecPlan + 参考解释器测试（只追加，不改动上方既有 target）
+# 配方（检查点决策 23）：链 ai_neural_network_v3 + ai_neural_network + debug_test；
+# ai_neural_network 含 GPU TU（compute_context_vram）⇒ 按 test_parallel_inference
+# 配方补 WHOLE_ARCHIVE opengl/dx12 符号面。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_compile_passes
+    SOURCES v3/test_compile_passes.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_compile_passes PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_compile_passes PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_compile_passes COMMAND test_compile_passes)
+set_tests_properties(test_compile_passes PROPERTIES TIMEOUT 300)
+
+mylib_add_executable(
+    NAME test_plan_repro
+    SOURCES v3/test_plan_repro.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_plan_repro PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_plan_repro PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+# 跨进程 plan_hash 取证：用例以本 exe 自身派生子进程（--emit-plan-hash）
+target_compile_definitions(test_plan_repro PRIVATE
+    SELF_EXE="$<TARGET_FILE:test_plan_repro>"
+)
+add_test(NAME test_plan_repro COMMAND test_plan_repro)
+set_tests_properties(test_plan_repro PROPERTIES TIMEOUT 300)
+
+mylib_add_executable(
+    NAME test_interpreter_vs_v1
+    SOURCES v3/test_interpreter_vs_v1.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_interpreter_vs_v1 PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_interpreter_vs_v1 PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+# office 配对资产（config + onnx）路径定位（只读；res/ 被 .gitignore 忽略）
+target_compile_definitions(test_interpreter_vs_v1 PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+add_test(NAME test_interpreter_vs_v1 COMMAND test_interpreter_vs_v1)
+# @640 单帧 CPU ≈2.6s，双臂三档 + 权重装载 ⇒ 设足 TIMEOUT；
+# 资产缺失返回 77 ⇒ CTest 记 Skipped（同 asset_skip.h 口径）
+set_tests_properties(test_interpreter_vs_v1 PROPERTIES
+    TIMEOUT 900
+    SKIP_RETURN_CODE 77)
+
+# ==============================================================================
+# V3 T3：前端测试（JSON→IR / ONNX→IR 规则化展开）（只追加，不改动上方既有 target）
+# 配方沿用 T2：v3 前端库 + v3 库 + ai_neural_network（含 GPU TU）⇒ 补
+# WHOLE_ARCHIVE opengl/dx12 符号面；SOURCE_DIR 供宽路径资产定位与源码写盘断言。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_frontend_json
+    SOURCES v3/test_frontend_json.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_frontend_json PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_frontend_json PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_definitions(test_frontend_json PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+add_test(NAME test_frontend_json COMMAND test_frontend_json)
+set_tests_properties(test_frontend_json PROPERTIES
+    TIMEOUT 300
+    SKIP_RETURN_CODE 77
+)
+
+mylib_add_executable(
+    NAME test_frontend_onnx_parity
+    SOURCES v3/test_frontend_onnx_parity.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_frontend_onnx_parity PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_frontend_onnx_parity PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+# 官方 ONNX + 手写 JSON + 老融合 ONNX 三资产（只读；res/ 被 .gitignore 忽略）
+target_compile_definitions(test_frontend_onnx_parity PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+add_test(NAME test_frontend_onnx_parity COMMAND test_frontend_onnx_parity)
+# 识别 + 两臂权重装载 + 导出→导入逐位对拍：官方 262 节点 ONNX，给足 TIMEOUT
+set_tests_properties(test_frontend_onnx_parity PROPERTIES
+    TIMEOUT 900
+    SKIP_RETURN_CODE 77
+)
+
+mylib_add_executable(
+    NAME test_frontend_onnx_failures
+    SOURCES v3/test_frontend_onnx_failures.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_frontend_onnx_failures PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_frontend_onnx_failures PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_definitions(test_frontend_onnx_failures PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+add_test(NAME test_frontend_onnx_failures COMMAND test_frontend_onnx_failures)
+set_tests_properties(test_frontend_onnx_failures PROPERTIES TIMEOUT 300)
+
+# ==============================================================================
+# V3 T4：并行执行器测试（只追加，不改动上方既有 target）
+# 配方沿用 T2/T3：执行器库 + v3 库 + ai_neural_network（含 GPU TU）⇒ 补
+# WHOLE_ARCHIVE opengl/dx12 符号面；parity 需 office 资产与 SOURCE_DIR。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_executor_parity
+    SOURCES v3/test_executor_parity.cpp
+    DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_executor_parity PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_executor_parity PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_definitions(test_executor_parity PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+add_test(NAME test_executor_parity COMMAND test_executor_parity)
+# 7 档配置 × 4 帧 @96 + 解释器参照：设足 TIMEOUT；资产缺失 ⇒ 77
+set_tests_properties(test_executor_parity PROPERTIES
+    TIMEOUT 900
+    SKIP_RETURN_CODE 77
+)
+
+mylib_add_executable(
+    NAME test_executor_stress
+    SOURCES v3/test_executor_stress.cpp
+    DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_executor_stress PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_executor_stress PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_executor_stress COMMAND test_executor_stress)
+# 两批 64 节点 × 3 帧（每节点 4ms 工作量）+ 解释器参照
+set_tests_properties(test_executor_stress PROPERTIES TIMEOUT 600)
+
+mylib_add_executable(
+    NAME test_executor_delivery_stats
+    SOURCES v3/test_executor_delivery_stats.cpp
+    DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_executor_delivery_stats PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_executor_delivery_stats PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+add_test(NAME test_executor_delivery_stats COMMAND test_executor_delivery_stats)
+set_tests_properties(test_executor_delivery_stats PROPERTIES TIMEOUT 300)
+
+# ------------------------------------------------------------------------------
+# Vulkan 后端补链（T3 用户并行改动的最小补链，与 tests/rhi/CMakeLists.txt 同款口径）
+# ------------------------------------------------------------------------------
+# 背景：include/rhi/force_register_all.h 在 MYLIB_RHI_HAS_VULKAN 下新增
+# `vulkan::register_backend()` 引用，顶层 CMakeLists 已全局定义该宏。凡触达
+# backend_registry::instance()/force_register_all 且已链 rhi 后端库的目标，会由
+# mylib_rhi_opengl / mylib_rhi_dx12 的注册 TU 引入 `rhi::vulkan::register_backend`
+# 符号 ⇒ 未补链 mylib_rhi_vulkan 的目标 LNK2001。tests/rhi 已按 `if(TARGET
+# mylib_rhi_vulkan)` 补链；本目录同款补链，**只对实际链了 rhi 后端库的目标生效**
+# （保持纯追加、可重复执行：每个 CONFIGURE 只跑一次本段，不会重复追加）。
+if(TARGET mylib_rhi_vulkan)
+    get_property(_ai_nn_local_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(_ai_nn_t IN LISTS _ai_nn_local_targets)
+        get_target_property(_ai_nn_libs ${_ai_nn_t} LINK_LIBRARIES)
+        if(_ai_nn_libs AND _ai_nn_libs MATCHES "mylib_rhi")
+            target_link_libraries(${_ai_nn_t} PRIVATE mylib_rhi_vulkan)
+        endif()
+    endforeach()
+endif()
+
+# ==============================================================================
+# V3 T5：多任务 head spec / v3 matcher / ONNX round-trip（只追加，不改既有 target）
+# 配方沿用 T2/T3：v3 前端库 + v3 库 + ai_neural_network（含 GPU TU）⇒ 补
+# WHOLE_ARCHIVE opengl/dx12 符号面；matcher 需 SOURCE_DIR 定位 office 资产。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_multitask_head_spec
+    SOURCES v3/test_multitask_head_spec.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_multitask_head_spec PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_multitask_head_spec PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_multitask_head_spec PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_multitask_head_spec COMMAND test_multitask_head_spec)
+set_tests_properties(test_multitask_head_spec PROPERTIES TIMEOUT 300)
+
+mylib_add_executable(
+    NAME test_frontend_onnx_matcher
+    SOURCES v3/test_frontend_onnx_matcher.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_frontend_onnx_matcher PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_frontend_onnx_matcher PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_frontend_onnx_matcher PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(test_frontend_onnx_matcher PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+add_test(NAME test_frontend_onnx_matcher COMMAND test_frontend_onnx_matcher)
+set_tests_properties(test_frontend_onnx_matcher PROPERTIES
+    TIMEOUT 900
+    SKIP_RETURN_CODE 77
+)
+
+mylib_add_executable(
+    NAME test_onnx_roundtrip
+    SOURCES v3/test_onnx_roundtrip.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_onnx_roundtrip PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_onnx_roundtrip PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_onnx_roundtrip PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_onnx_roundtrip COMMAND test_onnx_roundtrip)
+set_tests_properties(test_onnx_roundtrip PROPERTIES TIMEOUT 300)
+
+# ==============================================================================
+# V3 T6：后处理注册化 + 无状态七步管线（只追加，不改既有 target）
+# 配方沿用 T2/T3/T5：v3 processors 库 + v3 库 + ai_neural_network（含 GPU TU）⇒
+# 补 WHOLE_ARCHIVE opengl/dx12 符号面 + if(TARGET mylib_rhi_vulkan) 补链。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_postprocess_decode
+    SOURCES v3/test_postprocess_decode.cpp
+    DEPENDS ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_postprocess_decode PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_postprocess_decode PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_postprocess_decode PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_postprocess_decode COMMAND test_postprocess_decode)
+set_tests_properties(test_postprocess_decode PROPERTIES TIMEOUT 300)
+
+mylib_add_executable(
+    NAME test_postprocess_safety
+    SOURCES v3/test_postprocess_safety.cpp
+    DEPENDS ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_postprocess_safety PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_postprocess_safety PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_postprocess_safety PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_postprocess_safety COMMAND test_postprocess_safety)
+set_tests_properties(test_postprocess_safety PROPERTIES TIMEOUT 300)
+
+mylib_add_executable(
+    NAME test_postprocess_veto
+    SOURCES v3/test_postprocess_veto.cpp
+    DEPENDS ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_postprocess_veto PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_postprocess_veto PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_postprocess_veto PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_postprocess_veto COMMAND test_postprocess_veto)
+set_tests_properties(test_postprocess_veto PROPERTIES TIMEOUT 300)
+
+# ==============================================================================
+# V3 T6 第二阶段：时序状态处理器（per-stream 状态 / 生命周期 / 并发契约）—— 只追加
+# 配方照抄上面 T6 第一阶段三个块：v3 processors 库 + v3 库 + ai_neural_network ⇒
+# 补 WHOLE_ARCHIVE opengl/dx12 符号面 + if(TARGET mylib_rhi_vulkan) 补链。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_postprocess_temporal
+    SOURCES v3/test_postprocess_temporal.cpp
+    DEPENDS ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_postprocess_temporal PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_postprocess_temporal PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_postprocess_temporal PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_postprocess_temporal COMMAND test_postprocess_temporal)
+set_tests_properties(test_postprocess_temporal PROPERTIES TIMEOUT 300)# ==============================================================================
+# V3 T7：训练计划 + 多输出损失编排 + CPU 收敛用例（末尾纯追加）
+# 配方照抄既有 v3 块：v3 train 库 + v3 库 + ai_neural_network ⇒ 补 WHOLE_ARCHIVE
+# opengl/dx12 符号面 + if(TARGET mylib_rhi_vulkan) 补链 + add_test + TIMEOUT。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_train_plan
+    SOURCES v3/test_train_plan.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_train_plan PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_train_plan PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_train_plan PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_train_plan COMMAND test_train_plan)
+set_tests_properties(test_train_plan PROPERTIES TIMEOUT 300)
+# ==============================================================================
+# V3 T8：数据层用例（解析/schema 校验 + 点级几何 + mask + 合成生成器）—— 末尾纯追加
+# 配方照抄既有 v3 块：数据层库 + v3 库 + ai_neural_network ⇒ 补 WHOLE_ARCHIVE
+# opengl/dx12 符号面 + if(TARGET mylib_rhi_vulkan) 补链 + add_test + TIMEOUT。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_data_parse
+    SOURCES v3/test_data_parse.cpp
+    DEPENDS ai_neural_network_v3_data ai_neural_network_v3_train ai_neural_network_v3
+            ai_neural_network debug_test
+)
+target_link_libraries(test_data_parse PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_data_parse PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_data_parse PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_data_parse COMMAND test_data_parse)
+set_tests_properties(test_data_parse PROPERTIES TIMEOUT 300)
+
+mylib_add_executable(
+    NAME test_data_geometry
+    SOURCES v3/test_data_geometry.cpp
+    DEPENDS ai_neural_network_v3_data ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_data_geometry PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_data_geometry PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_data_geometry PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_data_geometry COMMAND test_data_geometry)
+set_tests_properties(test_data_geometry PROPERTIES TIMEOUT 300)
+# ==============================================================================
+# V3 T9 前置 D：CBS 三源权重合成用例（合成公式 / 载权打通 / 与三连的 memcmp+ULP /
+# 默认关闭不改 plan 形态）—— 末尾纯追加，配方照抄既有 v3 块。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_fusion_weights
+    SOURCES v3/test_fusion_weights.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_fusion_weights PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_fusion_weights PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_fusion_weights PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_fusion_weights COMMAND test_fusion_weights)
+set_tests_properties(test_fusion_weights PROPERTIES TIMEOUT 300)
+
+# ==============================================================================
+# V3 T9 前置：目标适配器（全局 slot 三元组 → 本类 j=0 压缩）—— 末尾纯追加，
+# 配方照抄既有 v3 块。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_target_adapter
+    SOURCES v3/test_target_adapter.cpp
+    DEPENDS ai_neural_network_v3_data ai_neural_network_v3_train ai_neural_network debug_test
+)
+add_test(NAME test_target_adapter COMMAND test_target_adapter)
+set_tests_properties(test_target_adapter PROPERTIES TIMEOUT 300)
+
+# ==============================================================================
+# V3 T9 主轮：算子对拍框架（parity）——注册算子全覆盖 + 位级门 + 统一报告。
+# 末尾纯追加，配方照抄既有 v3 测试块（DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12
+# + if(TARGET mylib_rhi_vulkan) 补链 + add_test + TIMEOUT）。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_op_parity_operators
+    SOURCES v3/test_op_parity_operators.cpp
+    DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_op_parity_operators PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_op_parity_operators PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_op_parity_operators PRIVATE mylib_rhi_vulkan)
+endif()
+# office 资产（inline_intraop 诊断档只读；缺失时该档自行跳过）
+target_compile_definitions(test_op_parity_operators PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+add_test(NAME test_op_parity_operators COMMAND test_op_parity_operators)
+# 13 算子 × 5 执行配置 + conv 块数扫描（8 预算）+ office@160 诊断档
+set_tests_properties(test_op_parity_operators PROPERTIES TIMEOUT 900)
+
+mylib_add_executable(
+    NAME test_op_parity_fusion
+    SOURCES v3/test_op_parity_fusion.cpp
+    DEPENDS ai_neural_network_v3_executor ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_op_parity_fusion PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_op_parity_fusion PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_op_parity_fusion PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(test_op_parity_fusion PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+add_test(NAME test_op_parity_fusion COMMAND test_op_parity_fusion)
+# 合成 CBS 三档 + ONNX eps roundtrip + office 37→23 端到端（解释器/执行器各一次）
+set_tests_properties(test_op_parity_fusion PROPERTIES
+    TIMEOUT 900
+    SKIP_RETURN_CODE 77
+)
+
+# ==============================================================================
+# V3 T12 收口前置：多任务模型 → 单 ONNX + 外部可解析（复合算子自定义域 + 标注协议）
+# 末尾纯追加，配方照抄既有 v3 块（DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12
+# + if(TARGET mylib_rhi_vulkan) 补链 + SOURCE_DIR + add_test + TIMEOUT + SKIP 77）。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_onnx_export_multitask
+    SOURCES v3/test_onnx_export_multitask.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network parser debug_test
+)
+target_link_libraries(test_onnx_export_multitask PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_onnx_export_multitask PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_onnx_export_multitask PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(test_onnx_export_multitask PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+add_test(NAME test_onnx_export_multitask COMMAND test_onnx_export_multitask)
+set_tests_properties(test_onnx_export_multitask PROPERTIES
+    TIMEOUT 900
+    SKIP_RETURN_CODE 77
+)

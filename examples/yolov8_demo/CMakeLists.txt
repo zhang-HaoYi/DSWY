@@ -49,6 +49,14 @@ add_executable(run_yolov8 run_yolov8.cpp)
 yolov8_demo_link_common(run_yolov8)
 # 相机采集/枚举（CV 模块含 OpenCV、MF 预筛等平台依赖）
 target_link_libraries(run_yolov8 PRIVATE mylib_CV)
+# [T11] V3 引擎（demo V3 分支）：前端 / 编译 / 执行器 / 后处理。均为独立静态库，
+# 不改变 run_yolov8 既有链接面（只追加）。
+target_link_libraries(run_yolov8 PRIVATE
+    mylib_ai_neural_network_v3
+    mylib_ai_neural_network_v3_frontend
+    mylib_ai_neural_network_v3_executor
+    mylib_ai_neural_network_v3_processors
+)
 
 # 复制 res/ 资源文件到输出目录（与可执行文件同级，训练与推理两个目标共用）
 add_custom_command(TARGET yolov8_train POST_BUILD

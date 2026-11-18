@@ -1108,6 +1108,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | YOLOv8 功能完善 | 真实数据集训练、推理接口、GPU 后端 |
 | GPU 反向传播 | 7 种 backward 着色器、dispatch 调用、CPU/GPU 基准测试 |
 | 配置驱动数据加载 + 统一推理契约 | DatasetConfig 并入 NetworkConfig.dataset；数据集注册（[type]+fallback 回退）；统一 InferenceResult + 可插拔 PostProcessor 解码器 |
+| V3 引擎线 T1–T12（2026-11-13~18） | IR 唯一真源 + 注册表契约、编译管线/ExecPlan、JSON 与标准 ONNX 双前端、参考解释器 + 并行执行器、多任务 IR（cls/reg/kpt 多分支）、train/infer 编译变体、数据层与 target 适配器、七步后处理与 per-stream 时序、**单 ONNX 主路径 + 标注协议（外部可解析）**；T12 验收记录见 [docs/开发手册/ai/neural_network/v3/acceptance.md](./docs/开发手册/ai/neural_network/v3/acceptance.md)；性能门 +0.3%~+2.4% 为用户 2026-11-18 裁定的**已知偏离**（不改阈值/断言） |
 
 ## 已知限制与未来扩展
 

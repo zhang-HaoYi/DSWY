@@ -282,3 +282,4 @@ ai-cli Training: HTTP请求 → training_task_manager → unified_trainer → AI
 - [Window UI 开发日志](./docs/window_ui_dev_log.md)
 - [Sidebar 设计文档](./docs/sidebar_dock_design.md)
 - [AI network](./include/AI/network/README.md) | [RHI](./include/rhi/README.md) | [Audio](./include/audio/README.md) | [Window UI](./include/UI/Window/README.md) | [Terminal UI](./include/UI/Terminal/README.md) | [Debug 测试框架](./docs/debug_dev_log.md)
+- **V3 引擎线 T12 收口（2026-11-18）**：V3 的 IR/编译/执行/前端（JSON+标准 ONNX）/多任务/训练/数据/后处理处理器已完成，单 ONNX 主路径 + 标注协议（`com.mylib.v3` 自定义域、外部 onnx load/checker 可解析）已落地；验收记录见 [docs/开发手册/ai/neural_network/v3/acceptance.md](./docs/开发手册/ai/neural_network/v3/acceptance.md)。性能门 latency 相对 V1 的 **+0.3%~+2.4% 缺口为用户 2026-11-18 当场裁定的已知偏离**（不改阈值/断言）；若要关闭需另开性能修复轮。

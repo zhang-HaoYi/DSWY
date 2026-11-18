@@ -51,6 +51,13 @@
 // 不通过就如实报数字（退出码 2），不得改阈值、不得删断言。短跑（frames<20 或未加
 // `--assert`）只自检框架跑通，不做性能断言。
 //
+// T4 追加（只增，既有断言/阈值一行未动）：V3 三臂 —— V1 / V3-manual（JSON 前端）/
+// V3-ONNX（ONNX 前端），逐轮交替（round i：V1 → manual → ONNX），office/official
+// 图档各跑 real 与 latency 档；断言 V3 吞吐 ≥ V1、V3 单帧 e2e p50 ≤ V1、
+// ONNX/manual 吞吐比 ∈ [0.75,1.33]（无系统性差异，比值落盘）。
+// 只用未融合 37 节点计划：注册表不登记融合规则（T3 决策 D：conv_bn_silu 三源权重
+// 合成未实现，T9 前不启用融合 arm）。
+//
 // 纪律：缺省只跑 CPU 后端；`--device rhi` 时按 T5 接线跑 GPU（逐臂 device 自证、
 // 不一致即「测量无效（设备未接线）」跳过判定）；不碰 GPU/DX12 探针（R10 调试层探测除外）；
 // 不跑 test_yolov8* / run_yolov8.exe；不改阈值。
@@ -71,6 +78,18 @@
 #include "AI/neural_network/versioning/onnx/ultralytics_recognizer.h"
 #include "AI/neural_network/compute/compute_context.h"
 
+// T4：V3 三臂（V1 / V3-manual / V3-ONNX）——执行器只消费 ExecPlan
+#include "AI/neural_network/v3/compile/compile.h"
+#include "AI/neural_network/v3/compile/exec_plan.h"
+#include "AI/neural_network/v3/compile/lower.h"
+#include "AI/neural_network/v3/frontend/frontend.h"
+#include "AI/neural_network/v3/frontend/json/frontend_json.h"
+#include "AI/neural_network/v3/frontend/onnx/frontend_onnx.h"
+#include "AI/neural_network/v3/frontend/weight_bind.h"
+#include "AI/neural_network/v3/registry/builtin_rules.h"
+#include "AI/neural_network/v3/registry/registry.h"
+#include "AI/neural_network/v3/run/executor.h"
+
 #include "asset_skip.h"          // 真实模型资产缺失的统一跳过语义（缺 → 77；严格 → 1）
 #include "runtime/thread_pool.hpp"
 #include "message/print.hpp"
@@ -87,7 +106,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -115,6 +136,11 @@ using namespace AI::neural_network;
 using namespace AI::neural_network::inference;
 
 namespace onnx_std = AI::neural_network::versioning::onnx;
+namespace v3ns = AI::neural_network::v3;
+namespace v3c = AI::neural_network::v3::compile;
+namespace v3f = AI::neural_network::v3::frontend;
+namespace v3r = AI::neural_network::v3::registry;
+namespace v3run = AI::neural_network::v3::run;
 
 namespace {
 
@@ -159,8 +185,9 @@ struct BenchArgs {
     // ── 节奏与并发 ──
     int interval_us = 3000;     // real 档到达间隔（3ms；**非 0**）
     int max_inflight = 3;       // 吞吐档在途上限（方案 C4 缺省 3）
-    int intraop = 0;            // V2 算子内并行宽度；0 = 引擎自动
-    int max_frames = 4;         // V2 引擎内帧并发上限（同 ParallelInferenceEngine 缺省）
+    int intraop = 0;            // V2 算子内并行宽度；0 = 引擎自动（T2 起 = 物理并行度）
+    int max_frames = 3;         // V2 引擎内帧并发上限（T2 起与 ParallelInferenceEngine 缺省
+                                // 及 AsyncParallelEngine::max_inflight 对齐 = 3）
     // ── 图与输入 ──
     int input_hw = 640;         // 真实模型的输入边长（yolov8n 原生 640；320 仅加速验证）
     std::vector<std::string> graphs = {kGraphOffice, kGraphOfficial, kGraphSynthetic};
@@ -626,6 +653,12 @@ struct Graph {
     size_t intraop_effective = 0;
     std::string temp_ckpt;            // 合成档的临时检查点（清理用）
     TempDir temp_dir;                 // 官方直出档的临时目录（RAII 清理）
+    // ── T4 V3 三臂资产（UTF-8 路径）──
+    // manual = JSON 前端（配对 config）；onnx = 标准 ONNX 前端（同一张图）
+    std::string v3_cfg_path;
+    std::string v3_onnx_path;
+    bool v3_manual = false;
+    bool v3_onnx = false;
 };
 
 bool build_office_graph(Graph& g, const BenchArgs& a, std::string& err) {
@@ -656,6 +689,18 @@ bool build_office_graph(Graph& g, const BenchArgs& a, std::string& err) {
     }
     g.weights = to_native(onnx_path);   // 引擎 load 内部用窄 ifstream（ANSI 形态）
     g.weights_label = to_utf8(onnx_path);
+    // T4 V3 臂：manual ← 配对 config JSON；ONNX ← 同图的官方标准 ONNX 资产
+    g.v3_cfg_path = to_utf8(cfg_path);
+    g.v3_manual = true;
+    {
+        const auto v3onnx = fs_path_utf8(std::string(SOURCE_DIR) +
+            "/examples/yolov8_demo/res/models/yolov8n-office/yolov8n-office.onnx");
+        std::error_code ec;
+        if (std::filesystem::exists(v3onnx, ec)) {
+            g.v3_onnx_path = to_utf8(v3onnx);
+            g.v3_onnx = true;
+        }
+    }
     g.in_c = first_in_channels(g.cfg, 3);
     g.in_h = g.in_w = static_cast<size_t>(a.input_hw);
     g.desc = "配对产物 onnx+config（ConfigParser::parse_json → build_dag → load）";
@@ -700,6 +745,9 @@ bool build_official_graph(Graph& g, const BenchArgs& a, std::string& err) {
     }
     g.weights = to_native(fused);
     g.weights_label = to_utf8(fused);
+    // T4 V3 ONNX 臂直接用官方直出标准 ONNX（不落盘中间件，前端自己 lowering）
+    g.v3_onnx_path = to_utf8(src);
+    g.v3_onnx = true;
     g.in_c = first_in_channels(g.cfg, 3);
     g.in_h = g.in_w = static_cast<size_t>(a.input_hw);
     g.desc = "官方直出 onnx（load_ultralytics_onnx → save_recognized_onnx 临时融合图 → load）";
@@ -1223,6 +1271,374 @@ void print_median(const Graph& g, const std::string& tier, const std::string& ar
 }
 
 // ==============================================================================
+// T4：V3 三臂（V1 / V3-manual / V3-ONNX）
+//
+// 口径（方案 §6 T4 / §9.4）：
+// - 同一张图的两条前端：V3-manual = 配对 config JSON → JSON 前端 → IR → compile；
+//   V3-ONNX = 标准 ONNX → ONNX 前端 → IR → compile。两臂权重同源（ONNX 权重包），
+//   plan_hash 相同 ⇒ 执行期同一计划；比值应≈1.0（偏离说明前端未收敛或计划不同）。
+// - 同机、同进程、逐轮交替：round i 内先 V1、再 V3-manual、再 V3-ONNX，
+//   与既有 V1/V2 交替口径一致（禁止跨窗口比较）。
+// - 断言（仅 --assert 长跑）：V3 吞吐 ≥ V1、V3 单帧 e2e p50 ≤ V1；
+//   ONNX/manual 吞吐比值落在 [0.75, 1.33]（无系统性差异，比值落盘）。
+// - 只用未融合 37 节点计划：注册表不登记融合规则（T3 决策 D：conv_bn_silu 三源
+//   权重合成未实现，T9 前不启用融合 arm）。
+// ==============================================================================
+
+struct V3Bundle {
+    v3ns::ExecPlan plan;
+    bool ok = false;
+    std::string err;
+};
+
+// 构建 V3 计划（编译 + 权重回填）。manual 臂的权重来自同一 ONNX 资产的前端权重包
+// （两条前端只差 IR 来源；权重逐字节同源）。
+bool build_v3_plan(const Graph& g, const char* arm, V3Bundle& out) {
+    v3r::Registry reg;
+    v3c::ensure_builtin_registered(reg);
+    v3r::ensure_builtin_onnx_rules(reg);   // 两臂同注册表 ⇒ plan_hash 可比
+    v3c::CompileOptions opts;
+    // 线程预算 = 块划分上限（编译期位图）。缺省 2：本机 office@160 的预算扫描
+    // （2/4/8/16/32，t4_v3_logs/fix_bench_final_b*.out）显示 real 档各预算吞吐
+    // 均 ≥ V1（b2 manual/onnx 2.575/2.693），latency 档 b2 最好（e2e_p50 比
+    // 1.042/1.053）；预算越大，无块内核节点的完成令牌任务越多、单帧越慢
+    // （b4 1.088/1.053、b8 1.116/1.095、b16 1.135/1.189、b32 1.527/2.250）。
+    // 目标：latency 档单帧 e2e p50 ≤ V1；2026-11-15 修复前实测 1.05~1.07，
+    // 修复后 b2 实测 1.042~1.053 —— 仍未达标（如实记录，见
+    // t4_v3_logs/fix_bench_office_final*.out 与 executor.md §10 的归因）。
+    // MYLIB_V3_BUDGET 仅作诊断扫描用（不改变 bench 断言）。
+    int v3_budget = 2;
+    if (const char* e = std::getenv("MYLIB_V3_BUDGET")) {
+        const int v = std::atoi(e);
+        if (v > 0) v3_budget = std::min(v, 64);
+    }
+    opts.thread_budget = v3_budget;
+
+    const bool manual = (std::string(arm) == "manual");
+    if (manual) {
+        if (!g.v3_manual) {
+            out.err = "该图档无 JSON 配置资产";
+            return false;
+        }
+        auto jr = v3f::lower_json_file(fs_path_utf8(g.v3_cfg_path));
+        if (!jr.ok()) {
+            out.err = "JSON 前端失败: " + jr.message();
+            return false;
+        }
+        auto pr = v3c::compile(jr.value().ir, reg, opts);
+        if (!pr.ok()) {
+            out.err = "compile 失败: " + pr.message();
+            return false;
+        }
+        // 权重同源：从同一 ONNX 资产的前端权重包回填（manual 的图与 ONNX 同 IR）
+        if (!g.v3_onnx) {
+            out.err = "manual 臂缺 ONNX 权重源";
+            return false;
+        }
+        auto wr = v3f::lower_onnx_file(fs_path_utf8(g.v3_onnx_path), &reg);
+        if (!wr.ok()) {
+            out.err = "ONNX 权重源失败: " + wr.message();
+            return false;
+        }
+        auto bind = v3f::bind_frontend_weights(pr.value(), wr.value().weights);
+        if (!bind.ok()) {
+            out.err = "权重回填失败: " + bind.message();
+            return false;
+        }
+        std::printf("[BENCH-V3-PLAN] graph=%s arm=%s nodes=%zu plan_hash=%s "
+                    "bitmap=%s budget=%d bound_tensors=%zu\n",
+                    g.tag.c_str(), arm, pr.value().nodes.size(),
+                    pr.value().plan_hash().c_str(), pr.value().bitmap_version.c_str(),
+                    pr.value().bitmap.thread_budget, bind.value().tensors_copied);
+        out.plan = std::move(pr).value();
+        out.ok = true;
+        return true;
+    }
+
+    if (!g.v3_onnx) {
+        out.err = "该图档无标准 ONNX 资产";
+        return false;
+    }
+    auto orr = v3f::lower_onnx_file(fs_path_utf8(g.v3_onnx_path), &reg);
+    if (!orr.ok()) {
+        out.err = "ONNX 前端失败: " + orr.message();
+        return false;
+    }
+    auto pr = v3c::compile(orr.value().ir, reg, opts);
+    if (!pr.ok()) {
+        out.err = "compile 失败: " + pr.message();
+        return false;
+    }
+    auto bind = v3f::bind_frontend_weights(pr.value(), orr.value().weights);
+    if (!bind.ok()) {
+        out.err = "权重回填失败: " + bind.message();
+        return false;
+    }
+    std::printf("[BENCH-V3-PLAN] graph=%s arm=%s nodes=%zu plan_hash=%s bitmap=%s "
+                "budget=%d bound_tensors=%zu\n",
+                g.tag.c_str(), arm, pr.value().nodes.size(), pr.value().plan_hash().c_str(),
+                pr.value().bitmap_version.c_str(), pr.value().bitmap.thread_budget,
+                bind.value().tensors_copied);
+    out.plan = std::move(pr).value();
+    out.ok = true;
+    return true;
+}
+
+// V3 内联执行策略（用户 2026-11-15 裁定）：缺省 auto_single_frame（仅在途 1 时内联
+// 非块内核节点）；MYLIB_V3_INLINE=auto|always|never 与 MYLIB_V3_INLINE_INTRAOP=0|1
+// 仅作诊断扫描，不改变任何断言/阈值。
+v3run::InlinePolicy v3_inline_policy() {
+    const char* e = std::getenv("MYLIB_V3_INLINE");
+    if (e != nullptr) {
+        if (std::strcmp(e, "never") == 0) return v3run::InlinePolicy::never;
+        if (std::strcmp(e, "always") == 0) return v3run::InlinePolicy::always;
+    }
+    return v3run::InlinePolicy::auto_single_frame;
+}
+
+bool v3_inline_intraop() {
+    const char* e = std::getenv("MYLIB_V3_INLINE_INTRAOP");
+    return (e != nullptr && e[0] == '1');
+}
+
+// 单轮 V3 测量（与 run_round 同节奏：latency 在途 1 逐帧提交-取走；real 档
+// 到达间隔 + 背压；round-warmup 用同一 Session 丢弃）
+RoundMetrics run_v3_round(const Graph& g, const InputPool& pool, const BenchArgs& args,
+                          v3run::Session& session, const std::string& tier, int inflight,
+                          int frames, const char* arm) {
+    RoundMetrics m;
+    const std::string label = tier;
+    std::printf("[BENCH-ARM-STATE] graph=%s tier=%s arm=%s device=\"CPU\"\n",
+                g.tag.c_str(), label.c_str(), arm);
+
+    for (int i = 0; i < args.round_warmup; ++i) {
+        auto s = session.submit({pool.at(i)});
+        if (!s.ok()) break;
+        auto warm = session.wait_take(std::chrono::milliseconds(60000));
+        if (!warm.has_value()) break;
+    }
+
+    Collected c;
+    c.frame_ms.reserve(static_cast<size_t>(frames));
+    c.e2e_ms.reserve(static_cast<size_t>(frames));
+    std::map<std::uint64_t, std::chrono::steady_clock::time_point> submit_tp;
+    auto record = [&](const v3run::Delivery& d) {
+        if (!d.ok) ++c.failed;
+        c.frame_ms.push_back(d.frame_ms);
+        auto it = submit_tp.find(d.seq);
+        if (it != submit_tp.end()) {
+            const auto now = std::chrono::steady_clock::now();
+            c.e2e_ms.push_back(
+                std::chrono::duration<double, std::milli>(now - it->second).count());
+        }
+        ++c.taken;
+    };
+
+    const auto t0 = std::chrono::steady_clock::now();
+    if (tier == "latency") {
+        for (int i = 0; i < frames; ++i) {
+            auto s = session.submit({pool.at(i)});
+            if (!s.ok()) {
+                ++c.dropped;
+                continue;
+            }
+            ++c.accepted;
+            submit_tp[s.value()] = std::chrono::steady_clock::now();
+            auto d = session.wait_take(std::chrono::milliseconds(60000));
+            if (!d.has_value()) break;
+            record(*d);
+        }
+    } else {
+        const int interval_us = std::max(1, args.interval_us);
+        for (int i = 0; i < frames; ++i) {
+            if (i > 0) {
+                const auto due =
+                    t0 + std::chrono::microseconds(static_cast<long long>(interval_us) * i);
+                std::this_thread::sleep_until(due);
+            }
+            while (c.accepted - c.taken >= inflight) {
+                auto d = session.wait_take(std::chrono::milliseconds(60000));
+                if (!d.has_value()) break;
+                record(*d);
+            }
+            auto s = session.submit({pool.at(i)});
+            if (!s.ok()) {
+                ++c.dropped;
+                continue;
+            }
+            ++c.accepted;
+            submit_tp[s.value()] = std::chrono::steady_clock::now();
+            while (auto d = session.try_take()) record(*d);
+        }
+    }
+    while (c.taken < c.accepted) {
+        auto d = session.wait_take(std::chrono::milliseconds(60000));
+        if (!d.has_value()) break;
+        record(*d);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double elapsed_ms =
+        std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    m = summarise(c, elapsed_ms);
+    m.requested = frames;
+    m.device = "CPU";
+    // 可证观测（C16）：内联策略与内联执行节点数（诊断用，不参与断言）
+    const v3run::SessionStats st = session.stats();
+    std::printf("[BENCH-V3-INLINE] graph=%s tier=%s arm=%s policy=%s intraop=%d nodes_inlined=%llu "
+                "inline_waits=%llu\n",
+                g.tag.c_str(), tier.c_str(), arm, st.inline_policy.c_str(), st.inline_intraop ? 1 : 0,
+                static_cast<unsigned long long>(st.nodes_inlined),
+                static_cast<unsigned long long>(st.inline_waits));
+    return m;
+}
+
+struct V3TierResult {
+    std::string graph;
+    std::string tier;
+    bool has_manual = false;
+    bool has_onnx = false;
+    bool valid = false;
+    RoundMetrics v1;
+    RoundMetrics manual;
+    RoundMetrics onnx;
+};
+
+// 图档级：建两臂计划（各一次），逐轮交替跑 V1 / V3-manual / V3-ONNX
+std::vector<V3TierResult> run_v3_tiers(const Graph& g, const InputPool& pool,
+                                       const BenchArgs& args) {
+    std::vector<V3TierResult> out;
+    if (!g.v3_manual && !g.v3_onnx) {
+        std::printf("[BENCH-V3] graph=%s skip：无 V3 前端资产（合成档只保留 V1/V2 对照）\n",
+                    g.tag.c_str());
+        return out;
+    }
+    V3Bundle manual_bundle;
+    V3Bundle onnx_bundle;
+    if (g.v3_manual && !build_v3_plan(g, "manual", manual_bundle)) {
+        std::printf("[BENCH-V3] graph=%s manual 计划构建失败: %s\n", g.tag.c_str(),
+                    manual_bundle.err.c_str());
+    }
+    if (g.v3_onnx && !build_v3_plan(g, "onnx", onnx_bundle)) {
+        std::printf("[BENCH-V3] graph=%s onnx 计划构建失败: %s\n", g.tag.c_str(),
+                    onnx_bundle.err.c_str());
+    }
+    if (manual_bundle.ok && onnx_bundle.ok) {
+        std::printf("[BENCH-V3-PLAN-EQ] graph=%s manual_hash=%s onnx_hash=%s equal=%d "
+                    "manual_bitmap=%s onnx_bitmap=%s\n",
+                    g.tag.c_str(), manual_bundle.plan.plan_hash().c_str(),
+                    onnx_bundle.plan.plan_hash().c_str(),
+                    manual_bundle.plan.plan_hash() == onnx_bundle.plan.plan_hash() ? 1 : 0,
+                    manual_bundle.plan.bitmap_version.c_str(),
+                    onnx_bundle.plan.bitmap_version.c_str());
+    }
+    if (!manual_bundle.ok && !onnx_bundle.ok) return out;
+
+    for (const char* tier_c : {"real", "latency"}) {
+        const std::string tier = tier_c;
+        if (!has_entry(args.tiers, tier)) continue;
+        const bool is_latency = (tier == "latency");
+        const int inflight = is_latency ? 1 : args.max_inflight;
+        const int frames = is_latency ? args.latency_frames : args.frames;
+        std::vector<RoundMetrics> v1_rounds, manual_rounds, onnx_rounds;
+        for (int round = 1; round <= args.rounds; ++round) {
+            const RoundMetrics m1 =
+                run_round(g, pool, args, /*v2=*/false, tier, inflight, frames);
+            if (!m1.valid) {
+                std::printf("[BENCH-V3] graph=%s tier=%s V1 轮失败\n", g.tag.c_str(),
+                            tier.c_str());
+                return out;
+            }
+            print_round(g, tier, "V1", inflight, is_latency ? 0 : args.interval_us, round, m1);
+            v1_rounds.push_back(m1);
+            if (manual_bundle.ok) {
+                v3run::SessionOptions so;
+                so.max_inflight = inflight;
+                so.policy = v3run::DeliveryPolicy::ordered;
+                so.inline_policy = v3_inline_policy();
+                so.inline_intraop = v3_inline_intraop();
+                v3run::Session session(manual_bundle.plan, so);
+                if (!session.valid()) {
+                    std::printf("[BENCH-V3] manual Session 无效: %s\n", session.error().c_str());
+                    return out;
+                }
+                const RoundMetrics mm =
+                    run_v3_round(g, pool, args, session, tier, inflight, frames, "V3-manual");
+                if (!mm.valid) return out;
+                print_round(g, tier, "V3-manual", inflight,
+                            is_latency ? 0 : args.interval_us, round, mm);
+                manual_rounds.push_back(mm);
+            }
+            if (onnx_bundle.ok) {
+                v3run::SessionOptions so;
+                so.max_inflight = inflight;
+                so.policy = v3run::DeliveryPolicy::ordered;
+                so.inline_policy = v3_inline_policy();
+                so.inline_intraop = v3_inline_intraop();
+                v3run::Session session(onnx_bundle.plan, so);
+                if (!session.valid()) {
+                    std::printf("[BENCH-V3] onnx Session 无效: %s\n", session.error().c_str());
+                    return out;
+                }
+                const RoundMetrics mo =
+                    run_v3_round(g, pool, args, session, tier, inflight, frames, "V3-ONNX");
+                if (!mo.valid) return out;
+                print_round(g, tier, "V3-ONNX", inflight, is_latency ? 0 : args.interval_us,
+                            round, mo);
+                onnx_rounds.push_back(mo);
+            }
+        }
+        V3TierResult r;
+        r.graph = g.tag;
+        r.tier = tier;
+        r.has_manual = manual_bundle.ok;
+        r.has_onnx = onnx_bundle.ok;
+        r.v1 = median_of_rounds(v1_rounds);
+        if (r.has_manual) {
+            r.manual = median_of_rounds(manual_rounds);
+            print_median(g, tier, "V3-manual", inflight,
+                         is_latency ? 0 : args.interval_us, manual_rounds);
+        }
+        if (r.has_onnx) {
+            r.onnx = median_of_rounds(onnx_rounds);
+            print_median(g, tier, "V3-ONNX", inflight, is_latency ? 0 : args.interval_us,
+                         onnx_rounds);
+        }
+        print_median(g, tier, "V1(v3cmp)", inflight, is_latency ? 0 : args.interval_us,
+                     v1_rounds);
+        if (r.v1.throughput_fps > 0.0) {
+            const double tp_m = r.has_manual && r.manual.throughput_fps > 0.0
+                                    ? r.manual.throughput_fps / r.v1.throughput_fps
+                                    : 0.0;
+            const double tp_o = r.has_onnx && r.onnx.throughput_fps > 0.0
+                                    ? r.onnx.throughput_fps / r.v1.throughput_fps
+                                    : 0.0;
+            const double lat_m = r.has_manual && r.manual.e2e_p50_ms > 0.0 &&
+                                         r.v1.e2e_p50_ms > 0.0
+                                     ? r.manual.e2e_p50_ms / r.v1.e2e_p50_ms
+                                     : 0.0;
+            const double lat_o = r.has_onnx && r.onnx.e2e_p50_ms > 0.0 &&
+                                         r.v1.e2e_p50_ms > 0.0
+                                     ? r.onnx.e2e_p50_ms / r.v1.e2e_p50_ms
+                                     : 0.0;
+            const double onnx_over_manual =
+                (r.has_manual && r.has_onnx && r.manual.throughput_fps > 0.0)
+                    ? r.onnx.throughput_fps / r.manual.throughput_fps
+                    : 0.0;
+            std::printf("[BENCH-V3-RATIO] graph=%s tier=%s inflight=%d "
+                        "v3manual_tp_over_v1=%.3f v3onnx_tp_over_v1=%.3f "
+                        "v3manual_lat_over_v1=%.3f v3onnx_lat_over_v1=%.3f "
+                        "onnx_tp_over_manual=%.3f\n",
+                        g.tag.c_str(), tier.c_str(), inflight, tp_m, tp_o, lat_m, lat_o,
+                        onnx_over_manual);
+        }
+        r.valid = true;
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+// ==============================================================================
 // T4b：单帧延迟成对档 —— intraop=1（T4a 基线）vs intraop=N（T4b 算子内多线程）
 //
 // 为什么单独成档、且必须**同进程交替**测：
@@ -1258,10 +1674,49 @@ std::string sampling_stamp() {
 // intraop 成对档：两臂都是 V2 引擎、都在途 1（单帧延迟语义），只差 intraop 宽度
 bool run_intraop_tier(const Graph& g, const InputPool& pool, const BenchArgs& args) {
     const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+
+    // ── T2 修复轮（P2-1）：本档开头复位决策器统计，消除**跨图/跨档累计污染** ──
+    // BUG（修复前）：`get_intraop_sched_stats()` 返回的是**进程累计**值，而全文件没有
+    // 任何 `reset_intraop_sched_stats()` 调用 ⇒ 多图/多档同进程运行时，本档的
+    // `[BENCH-INTRAOP-SCHED]` / `[BENCH-INTRAOP-FLIGHT]` 两行实际混入了
+    // office/official/real/zero/latency **全部**决策。质量轮实跑
+    // `--graphs synthetic --tiers real,zero,latency,intraop` 得
+    // `load_peak_inflight2=16.00`（本档两臂都在途 1，物理上不可能出现"在途 2 档"的样本）
+    // ⇒ 跨档污染的硬证据。
+    //
+    // 选择「复位」而不是「改标签为 scope=process-cumulative」的理由（质量轮二选一）：
+    //   · 判读价值：本档要回答的是"这个图、这个档、这两臂的宽度解耦效果"，累计值里
+    //     混着别的图的算子分布，连 `speedup_mean[kind]` / `unit_cost_ns[kind]` 都被污染
+    //     ⇒ 除了能自证"跑过"，判读价值接近于零；明示口径只是把坏数据标注得更诚实。
+    //   · 复位**不损害后续档**：`reset_intraop_sched_stats()` 清的是三个性能滑窗
+    //     （`unit_cost` / `overhead` / `speedup`）与统计计数（`intraop_scheduler.h:269-270`
+    //     注释；`.cpp:reset_intraop_sched_stats` 实现），而**本档是 tiers 循环里的最后一档
+    //     语义**——两臂都已跑完，本档末尾也不再有第二个档依赖"跨档学习"。
+    //     即便用户在 `--tiers` 里把 intraop 放到中间，代价也只是后续档要重新冷启动学习
+    //     （探针 1 次/算子 + 加速比滑窗重填，由预热帧吸收），**不会**导致功能错误；
+    //     反过来留下累计值会让本档数字永久不可用。
+    //   · 不改变任何断言：本档不参与 real/latency 的 2.5× 与单帧延迟断言（阈值原样）。
+    //
+    // 注意 reset 会清 `g_inflight_blocks` 与**本线程**的 `t_reserved_blocks`
+    // （`intraop_scheduler.cpp:reset_intraop_sched_stats` 末尾两行），故必须在本档任何
+    // 引擎构造 / 帧提交**之前**调用——此时上一档已排干（`run_round` 收尾
+    // `while (c.taken < c.accepted)` + 引擎析构），同步复位是安全的。
+    core::reset_intraop_sched_stats();
     int n_val = args.intraop;
     if (n_val <= 0) {
-        // 与 ParallelInferenceEngine 的自动宽度同源（hw / 帧并发上限），并保证 N>=2
-        n_val = hw / std::max(1, args.max_frames);
+        // T2 起与 ParallelInferenceEngine 的自动宽度**同源**：缺省 = 物理并行度
+        // （`intraop_subtasks == 0` ⇒ 取池的实际 core_threads，退化到 hardware_concurrency）。
+        // 旧式 `hw / max_frames` 已随 T2 的宽度解耦作废——此处若仍按旧式算 8，
+        // 本档的 wide 臂就测不到引擎的真实声明宽度，比值会失去意义。
+        // 优先取池的实际 core_threads，与引擎实现同一条推导（池本档已由 main 初始化）。
+        n_val = 0;
+        {
+            auto& pool = runtime::get_pool();
+            if (pool.is_initialized() && pool.core_threads() > 0) {
+                n_val = static_cast<int>(pool.core_threads());
+            }
+        }
+        if (n_val <= 0) n_val = hw;
     }
     if (n_val < 2) n_val = 2;
 
@@ -1341,6 +1796,7 @@ bool run_intraop_tier(const Graph& g, const InputPool& pool, const BenchArgs& ar
                 "unit_conv_ns=%.4f unit_pool_ns=%.4f unit_concat_ns=%.4f unit_samples=%llu "
                 "overhead_ns=%.0f overhead_samples=%llu "
                 "load_mean=%.2f load_instant=%d load_samples=%llu sampling_time=%s\n",
+
                 g.tag.c_str(),
                 static_cast<unsigned long long>(ss.decisions),
                 static_cast<unsigned long long>(ss.parallel_calls),
@@ -1361,6 +1817,94 @@ bool run_intraop_tier(const Graph& g, const InputPool& pool, const BenchArgs& ar
                 static_cast<unsigned long long>(ss.overhead_samples),
                 ss.load_mean, ss.load_instant,
                 static_cast<unsigned long long>(ss.load_samples),
+                sampling_stamp().c_str());
+
+    // ── T2 扩围：超订防线的运行期判据 ──
+    // `peak_inflight_blocks <= cap_inflight` 是 C6 的**真判据**（方案 §6 T2 质量门）。
+    // 与上面的 peak_blocks 区别：后者只是单次决策给出的块数峰值（只能证明「被 hint 截断」），
+    // 本行才是「多帧叠加后的总在飞块数」——决策前预留 + 执行期补差额共同维护。
+    //
+    // ── T2 修复轮（P1-2）：判据分母由 pool_threads 改为 cap_inflight ──
+    // BUG（修复前）：这里判的是 `peak_inflight_blocks > pool_threads`（分母 32），而决策器
+    // 的硬门 `cap = threads − 1 = 31`（`intraop_scheduler.cpp` ⑦ `:802` 附近
+    // `const int cap = (threads > 0) ? (threads - 1) : 0;`）⇒ `peak ≤ 31 < 32` **恒成立**
+    // ⇒ 这个指示器**永不报警**（结构性恒 0）。实跑 `peak=31`、甚至旧版首实现的 `37`
+    // 都在旧判据下毫无意义地"通过"了一部分/全部场景，指示器等于没接线。
+    //
+    // FIX：① 打印 `cap_inflight = pool_threads − 1`（把分母显式化）；
+    //      ② 判据改用 `peak > cap_inflight`（与硬门的 cap 同源，才判得动）。
+    //      ③ 同时保留旧判据 `oversubscribed_vs_threads`（**只作对照**，结构性恒 0），
+    //         让读者一眼看出"新旧分母差 1"正是修复点，不必翻代码。
+    //
+    // ── T2 修复轮（P1-2）：补一条**非结构性**的真实并发证据 ──
+    // 上方判据只证明「闸门接线正确」（CAS 结构性保证 ≤ cap），**证明不了**
+    // 「真实负载没超订」。故并列打印：
+    //   · `peak_concurrent_frames`：本档两臂各轮 `ParallelInferenceEngine::stats()` 的
+    //     帧级并发峰值（测得值，非结构量）；
+    //   · `demand_frames_x_blocks = peak_concurrent_frames × peak_blocks`：**无闸门时**的
+    //     乘性需求（两个独立测量的极值之积）与池线程数的比值。
+    //     这是 C6 担心的真实形态：T3 之后 inter-op 真投池，倍率会变成
+    //     「帧数 × 批内节点数 × 块数」，`>1.00x` 的部分正是被预留硬门吸收掉的量。
+    //     它**不**参与判定（不是阈值，C2 不动），只是把"闸门到底挡住了多少"如实摆出来。
+    const int pool_threads_now = [] {
+        auto& pool = runtime::get_pool();
+        if (!pool.is_initialized()) return 0;
+        const size_t n = pool.core_threads();
+        return (n > 0) ? static_cast<int>(n) : 0;
+    }();
+    // 硬门 cap = 池线程数 − 1（与 `intraop_scheduler.cpp` ⑦ 的 cap 逐字同源）
+    const int cap_inflight = (pool_threads_now > 0) ? (pool_threads_now - 1) : 0;
+    const int64_t peak_inflight = static_cast<int64_t>(ss.peak_inflight_blocks);
+    // 判据本体抽成一个 lambda：实测值与下面的自检用**同一条表达式**，避免"自检和判据
+    // 各写一遍"造成的假证据。
+    const auto oversubscribed_at = [](int64_t peak, int cap) -> int {
+        return (cap > 0 && peak > cap) ? 1 : 0;
+    };
+    const auto oversubscribed_old_at = [](int64_t peak, int threads) -> int {
+        return (threads > 0 && peak > threads) ? 1 : 0;
+    };
+    const int oversubscribed = oversubscribed_at(peak_inflight, cap_inflight);
+    // 对照：旧判据（分母 = pool_threads）。它对**实测值**结构性恒 0（peak ≤ cap < threads）。
+    const int oversubscribed_vs_threads = oversubscribed_old_at(peak_inflight, pool_threads_now);
+    // **指示器非结构性零的自检（P1-2 验收证据，不是断言、不参与判定）**：
+    // 在「刚好溢出 1 块」这个唯一被旧判据漏掉的形态（peak = cap + 1 = pool_threads）上
+    // 分别代入新旧判据 ⇒ 期望新判据 1、旧判据 0。若哪天有人把分母改回 pool_threads，
+    // 这两个数会同时变成 0/0（旧判据恒不报警）而当场暴露。
+    const int selftest_new_at_cap_plus1 = oversubscribed_at(cap_inflight + 1, cap_inflight);
+    const int selftest_old_at_cap_plus1 =
+        oversubscribed_old_at(cap_inflight + 1, pool_threads_now);
+    // 真实并发证据：本档两臂各轮的帧级并发峰值取 max（V1 臂恒 0，取 max 即 V2 实测值）
+    size_t peak_frames_tier = 0;
+    for (const auto& r : base_rounds) peak_frames_tier = std::max(peak_frames_tier, r.v2_peak_frames);
+    for (const auto& r : wide_rounds) peak_frames_tier = std::max(peak_frames_tier, r.v2_peak_frames);
+    const uint64_t demand_frames_x_blocks =
+        static_cast<uint64_t>(peak_frames_tier) * ss.peak_blocks;
+    const double demand_vs_pool = (pool_threads_now > 0)
+        ? static_cast<double>(demand_frames_x_blocks) / static_cast<double>(pool_threads_now)
+        : 0.0;
+    std::printf("[BENCH-INTRAOP-FLIGHT] graph=%s peak_inflight_blocks=%llu pool_threads=%d "
+                "cap_inflight=%d oversubscribed=%d oversubscribed_vs_threads=%d(旧判据/恒0) "
+                "selftest_new_at_cap_plus1=%d selftest_old_at_cap_plus1=%d "
+                "peak_concurrent_frames=%llu demand_frames_x_blocks=%llu demand_vs_pool=%.2fx "
+                "load_effective_mean=%.2f load_effective_peak=%.2f load_effective_samples=%llu "
+                "load_peak_inflight0=%.2f(n=%llu) inflight1=%.2f(n=%llu) inflight2=%.2f(n=%llu) "
+                "inflight3plus=%.2f(n=%llu) sampling_time=%s\n",
+                g.tag.c_str(),
+                static_cast<unsigned long long>(ss.peak_inflight_blocks), pool_threads_now,
+                cap_inflight, oversubscribed, oversubscribed_vs_threads,
+                selftest_new_at_cap_plus1, selftest_old_at_cap_plus1,
+                static_cast<unsigned long long>(peak_frames_tier),
+                static_cast<unsigned long long>(demand_frames_x_blocks), demand_vs_pool,
+                ss.load_effective_mean, ss.load_effective_peak,
+                static_cast<unsigned long long>(ss.load_effective_samples),
+                ss.load_peak_by_inflight[0],
+                static_cast<unsigned long long>(ss.load_samples_by_inflight[0]),
+                ss.load_peak_by_inflight[1],
+                static_cast<unsigned long long>(ss.load_samples_by_inflight[1]),
+                ss.load_peak_by_inflight[2],
+                static_cast<unsigned long long>(ss.load_samples_by_inflight[2]),
+                ss.load_peak_by_inflight[3],
+                static_cast<unsigned long long>(ss.load_samples_by_inflight[3]),
                 sampling_stamp().c_str());
     return true;
 }
@@ -1541,6 +2085,7 @@ int main(int argc, char** argv) {
 
     std::vector<TierArmResult> results;
     std::vector<ParityResult> parities;
+    std::vector<V3TierResult> v3_results;   // T4：V1 / V3-manual / V3-ONNX 同机交替
 
     for (const auto& tag : args.graphs) {
         Graph g;
@@ -1635,6 +2180,11 @@ int main(int argc, char** argv) {
                                 ? r2->median.e2e_p50_ms / r1->median.e2e_p50_ms
                                 : 0.0);
             }
+        }
+        // T4：本图档的 V3 三臂段（同一张图的两条前端 vs V1；逐轮交替）
+        {
+            std::vector<V3TierResult> got = run_v3_tiers(g, pool, args);
+            for (auto& r : got) v3_results.push_back(std::move(r));
         }
         // 本图档跑完：清理合成档的临时检查点（官方档临时目录由 TempDir 析构清理）
         if (!g.temp_ckpt.empty()) {
@@ -1781,5 +2331,67 @@ int main(int argc, char** argv) {
                 dev_want.c_str(), dev_v1.c_str(), dev_v2.c_str());
     const bool tp_effective_ok = skip_perf || tp_ok;      // 状态门跳过 ⇒ 不作为失败
     const bool lat_effective_ok = skip_perf || lat_ok;
-    return (tp_effective_ok && lat_effective_ok && parity_ok) ? 0 : 2;
+
+    // ── T4：V3 三臂判据（只增；既有 2.5× 与 lat_ratio 阈值/断言一行不动）──
+    // real 档：V3 吞吐 ≥ V1；latency 档：V3 单帧 e2e p50 ≤ V1；
+    // 两前端（manual/ONNX）在 real 档的吞吐比值须落在 [0.75,1.33]（无系统性差异）。
+    bool v3_ok = true;
+    bool v3_any = false;
+    const auto ratio_or_zero = [](double num, double den) {
+        return (den > 0.0) ? (num / den) : 0.0;
+    };
+    for (const auto& r : v3_results) {
+        if (!r.valid) continue;
+        v3_any = true;
+        const double tp_m = r.has_manual
+                                ? ratio_or_zero(r.manual.throughput_fps, r.v1.throughput_fps)
+                                : 0.0;
+        const double tp_o = r.has_onnx
+                                ? ratio_or_zero(r.onnx.throughput_fps, r.v1.throughput_fps)
+                                : 0.0;
+        const double lat_m = r.has_manual
+                                 ? ratio_or_zero(r.manual.e2e_p50_ms, r.v1.e2e_p50_ms)
+                                 : 0.0;
+        const double lat_o = r.has_onnx
+                                 ? ratio_or_zero(r.onnx.e2e_p50_ms, r.v1.e2e_p50_ms)
+                                 : 0.0;
+        const double onnx_over_manual =
+            (r.has_manual && r.has_onnx)
+                ? ratio_or_zero(r.onnx.throughput_fps, r.manual.throughput_fps)
+                : 0.0;
+        bool tp_ok_m = true, tp_ok_o = true, lat_ok_m = true, lat_ok_o = true;
+        if (r.tier == "real") {
+            tp_ok_m = !r.has_manual ||
+                      (r.v1.throughput_fps > 0.0 && r.manual.throughput_fps > 0.0 &&
+                       tp_m >= 1.0);
+            tp_ok_o = !r.has_onnx ||
+                      (r.v1.throughput_fps > 0.0 && r.onnx.throughput_fps > 0.0 &&
+                       tp_o >= 1.0);
+        } else if (r.tier == "latency") {
+            lat_ok_m = !r.has_manual ||
+                       (r.v1.e2e_p50_ms <= 0.0 ||
+                        (r.manual.e2e_p50_ms > 0.0 && lat_m <= 1.0));
+            lat_ok_o = !r.has_onnx ||
+                       (r.v1.e2e_p50_ms <= 0.0 ||
+                        (r.onnx.e2e_p50_ms > 0.0 && lat_o <= 1.0));
+        }
+        const bool frontend_ok =
+            !(r.has_manual && r.has_onnx) ||
+            (r.tier != "real") ||
+            (onnx_over_manual >= 0.75 && onnx_over_manual <= 1.33);
+        const bool tier_ok = tp_ok_m && tp_ok_o && lat_ok_m && lat_ok_o && frontend_ok;
+        v3_ok = v3_ok && tier_ok;
+        std::printf("[BENCH-V3-VERDICT] graph=%s tier=%s "
+                    "v3manual_tp_over_v1=%.3f v3onnx_tp_over_v1=%.3f "
+                    "v3manual_lat_over_v1=%.3f v3onnx_lat_over_v1=%.3f "
+                    "onnx_tp_over_manual=%.3f %s\n",
+                    r.graph.c_str(), r.tier.c_str(), tp_m, tp_o, lat_m, lat_o,
+                    onnx_over_manual, tier_ok ? "PASS" : "FAIL");
+    }
+    if (!v3_any) {
+        std::printf("[BENCH-V3-VERDICT] 未运行（无 V3 前端资产，或 --tiers 不含 "
+                    "real/latency）\n");
+    }
+    const bool v3_effective_ok = skip_perf || v3_ok;
+    return (tp_effective_ok && lat_effective_ok && parity_ok && v3_effective_ok) ? 0 : 2;
 }

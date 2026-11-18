@@ -1,0 +1,450 @@
+// multitask.cpp - 多任务 head spec：通道布局派生、参数编解码、应用与校验（T5）
+//
+// 设计要点（见 multitask.h 与 docs/开发手册/ai/neural_network/v3/multitask.md）：
+// - 草种表来自 task 配置（JSON），本模块只消费内存结构；改表零代码；
+// - 关键点通道按草种独立分配（作物物种 keypoints==0 ⇒ 0 通道，结构上没有）；
+// - 类别 embedding 只声明维度与形状（{nc, embed_dim}），学习量在训练任务（T7）；
+// - 布局以类型化参数写回 IR 节点（int64 / int64_list），plan_hash 因此可区分不同草种表。
+
+#include "AI/neural_network/v3/ir/multitask.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace AI::neural_network::v3 {
+
+namespace {
+
+const char kDelim = ';';
+
+std::string join_strings(const std::vector<std::string>& v) {
+    std::string out;
+    for (const auto& s : v) {
+        if (!out.empty()) out += kDelim;
+        out += s;
+    }
+    return out;
+}
+
+std::vector<std::string> split_strings(const std::string& s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == kDelim) {
+            out.push_back(cur);
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+mylib::result<std::int64_t> get_int(const Params& p, const char* key, std::int64_t def,
+                                    bool required) {
+    auto it = p.find(key);
+    if (it == p.end()) {
+        if (required) {
+            return mylib::result<std::int64_t>::failure(
+                mylib::error_code::invalid_argument,
+                std::string("V3T1001 head spec 缺参数 ") + key);
+        }
+        return mylib::result<std::int64_t>::success(def);
+    }
+    if (const auto* v = std::get_if<std::int64_t>(&it->second)) {
+        return mylib::result<std::int64_t>::success(*v);
+    }
+    return mylib::result<std::int64_t>::failure(
+        mylib::error_code::invalid_argument,
+        std::string("V3T1001 head spec 参数 ") + key + " 类型不是 int64");
+}
+
+mylib::result<std::string> get_str(const Params& p, const char* key, const std::string& def,
+                                   bool required) {
+    auto it = p.find(key);
+    if (it == p.end()) {
+        if (required) {
+            return mylib::result<std::string>::failure(
+                mylib::error_code::invalid_argument,
+                std::string("V3T1001 head spec 缺参数 ") + key);
+        }
+        return mylib::result<std::string>::success(def);
+    }
+    if (const auto* v = std::get_if<std::string>(&it->second)) {
+        return mylib::result<std::string>::success(*v);
+    }
+    return mylib::result<std::string>::failure(
+        mylib::error_code::invalid_argument,
+        std::string("V3T1001 head spec 参数 ") + key + " 类型不是 string");
+}
+
+bool get_int_list(const Params& p, const char* key, std::vector<std::int64_t>& out) {
+    auto it = p.find(key);
+    if (it == p.end()) return false;
+    if (const auto* v = std::get_if<std::vector<std::int64_t>>(&it->second)) {
+        out = *v;
+        return true;
+    }
+    return false;
+}
+
+void set_int(Params& p, const char* k, std::int64_t v) { p[k] = v; }
+void set_list(Params& p, const char* k, std::vector<std::int64_t> v) {
+    p[k] = std::move(v);
+}
+void set_str(Params& p, const char* k, std::string v) { p[k] = std::move(v); }
+
+const Node* find_node_named(const Ir& ir, const std::string& name) {
+    for (const auto& n : ir.nodes) {
+        if (n.name == name) return &n;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+mylib::result<HeadLayout> derive_head_layout(const HeadSpec& spec) {
+    HeadLayout out;
+    if (spec.num_classes <= 0) {
+        return mylib::result<HeadLayout>::failure(
+            mylib::error_code::invalid_argument, "V3T1006 num_classes 必须 > 0");
+    }
+    if (spec.reg_max <= 0) {
+        return mylib::result<HeadLayout>::failure(
+            mylib::error_code::invalid_argument, "V3T1006 reg_max 必须 > 0");
+    }
+    if (spec.embed_dim < 0) {
+        return mylib::result<HeadLayout>::failure(
+            mylib::error_code::invalid_argument, "V3T1006 embed_dim 必须 >= 0");
+    }
+    out.num_classes = spec.num_classes;
+    out.det_channels = 4 + spec.num_classes;
+    out.reg_channels = 4 * spec.reg_max;
+    out.cls_channels = spec.num_classes;
+    out.species_kpt_channels.assign(spec.species.size(), 0);
+    out.loss_mask_shape = {spec.num_classes, 0};
+
+    // 物种自洽：一级作物 keypoints 必须为 0（结构上无关键点通道）
+    for (std::size_t s = 0; s < spec.species.size(); ++s) {
+        const SpeciesKpt& sp = spec.species[s];
+        if (sp.crop && sp.keypoints != 0) {
+            return mylib::result<HeadLayout>::failure(
+                mylib::error_code::invalid_argument,
+                "V3T1003 一级作物物种 \"" + sp.name + "\" 声明了 " +
+                    std::to_string(sp.keypoints) +
+                    " 个关键点（作物类结构上不得有关键点通道）");
+        }
+        if (sp.keypoints < 0) {
+            return mylib::result<HeadLayout>::failure(
+                mylib::error_code::invalid_argument,
+                "V3T1003 物种 \"" + sp.name + "\" 关键点数非法");
+        }
+        out.species_kpt_channels[s] = sp.crop ? 0 : 3 * sp.keypoints;
+    }
+
+    // 类别 → 物种映射
+    if (spec.class_species.size() != static_cast<std::size_t>(spec.num_classes)) {
+        return mylib::result<HeadLayout>::failure(
+            mylib::error_code::invalid_argument,
+            "V3T1002 class_species 长度 " +
+                std::to_string(spec.class_species.size()) + " != num_classes " +
+                std::to_string(spec.num_classes));
+    }
+    out.class_kpt_offset.assign(static_cast<std::size_t>(spec.num_classes), -1);
+    out.class_kpt_channels.assign(static_cast<std::size_t>(spec.num_classes), 0);
+    std::vector<std::int64_t> species_offset(spec.species.size(), -1);
+    std::int64_t next = 0;
+    std::int64_t max_kpt = 0;
+    for (std::int64_t c = 0; c < spec.num_classes; ++c) {
+        const std::int64_t sidx = spec.class_species[static_cast<std::size_t>(c)];
+        if (sidx < 0) continue;  // 该类无关键点（作物/背景）
+        if (sidx >= static_cast<std::int64_t>(spec.species.size())) {
+            return mylib::result<HeadLayout>::failure(
+                mylib::error_code::invalid_argument,
+                "V3T1002 类别 " + std::to_string(c) + " 的物种下标 " +
+                    std::to_string(sidx) + " 越界（物种数 " +
+                    std::to_string(spec.species.size()) + "）");
+        }
+        const SpeciesKpt& sp = spec.species[static_cast<std::size_t>(sidx)];
+        if (sp.crop || sp.keypoints == 0) {
+            // 作物类/无关键点物种：结构上 0 通道（不是运行时过滤）
+            continue;
+        }
+        if (species_offset[static_cast<std::size_t>(sidx)] < 0) {
+            species_offset[static_cast<std::size_t>(sidx)] = next;
+            next += 3 * sp.keypoints;
+            max_kpt = std::max(max_kpt, sp.keypoints);
+        }
+        out.class_kpt_offset[static_cast<std::size_t>(c)] =
+            species_offset[static_cast<std::size_t>(sidx)];
+        out.class_kpt_channels[static_cast<std::size_t>(c)] = 3 * sp.keypoints;
+    }
+    out.kpt_channels = next;
+    out.loss_mask_shape = {spec.num_classes, 3 * max_kpt};
+    if (spec.embed_dim > 0) {
+        out.embedding_shape = {spec.num_classes, spec.embed_dim};
+    }
+    return mylib::result<HeadLayout>::success(std::move(out));
+}
+
+mylib::result<Params> head_spec_to_params(const HeadSpec& spec) {
+    Params p;
+    set_str(p, "kind", spec.kind);
+    set_str(p, "branch_node", spec.branch_node);
+    set_int(p, "num_classes", spec.num_classes);
+    set_int(p, "reg_max", spec.reg_max);
+    set_int(p, "branch_depth", spec.branch_depth);
+    set_int(p, "embed_dim", spec.embed_dim);
+    set_list(p, "strides", spec.strides);
+    set_list(p, "class_species", spec.class_species);
+    std::vector<std::string> names;
+    std::vector<std::int64_t> kpts;
+    std::vector<std::int64_t> crop;
+    for (const auto& sp : spec.species) {
+        names.push_back(sp.name);
+        kpts.push_back(sp.keypoints);
+        crop.push_back(sp.crop ? 1 : 0);
+    }
+    set_str(p, "species_names", join_strings(names));
+    set_list(p, "species_keypoints", kpts);
+    set_list(p, "species_crop", crop);
+    set_str(p, "task_outputs", join_strings(spec.outputs));
+    return mylib::result<Params>::success(std::move(p));
+}
+
+mylib::result<HeadSpec> head_spec_from_params(const Params& params) {
+    HeadSpec s;
+    auto kind = get_str(params, "kind", "", true);
+    if (!kind.ok()) return mylib::result<HeadSpec>::failure(kind.error(), kind.message());
+    s.kind = kind.value();
+    auto bn = get_str(params, "branch_node", "", true);
+    if (!bn.ok()) return mylib::result<HeadSpec>::failure(bn.error(), bn.message());
+    s.branch_node = bn.value();
+    auto nc = get_int(params, "num_classes", 0, true);
+    if (!nc.ok()) return mylib::result<HeadSpec>::failure(nc.error(), nc.message());
+    s.num_classes = nc.value();
+    auto rm = get_int(params, "reg_max", 16, false);
+    if (!rm.ok()) return mylib::result<HeadSpec>::failure(rm.error(), rm.message());
+    s.reg_max = rm.value();
+    auto bd = get_int(params, "branch_depth", 1, false);
+    if (!bd.ok()) return mylib::result<HeadSpec>::failure(bd.error(), bd.message());
+    s.branch_depth = bd.value();
+    auto ed = get_int(params, "embed_dim", 0, false);
+    if (!ed.ok()) return mylib::result<HeadSpec>::failure(ed.error(), ed.message());
+    s.embed_dim = ed.value();
+    std::vector<std::int64_t> strides;
+    if (get_int_list(params, "strides", strides)) s.strides = strides;
+    std::vector<std::int64_t> class_species;
+    if (!get_int_list(params, "class_species", class_species)) {
+        return mylib::result<HeadSpec>::failure(
+            mylib::error_code::invalid_argument, "V3T1002 head spec 缺 class_species");
+    }
+    s.class_species = class_species;
+    auto names = get_str(params, "species_names", "", false);
+    if (!names.ok()) return mylib::result<HeadSpec>::failure(names.error(), names.message());
+    std::vector<std::int64_t> kpts, crop;
+    get_int_list(params, "species_keypoints", kpts);
+    get_int_list(params, "species_crop", crop);
+    const auto name_list = split_strings(names.value());
+    for (std::size_t i = 0; i < name_list.size(); ++i) {
+        SpeciesKpt sp;
+        sp.name = name_list[i];
+        sp.keypoints = i < kpts.size() ? kpts[i] : 0;
+        sp.crop = i < crop.size() ? (crop[i] != 0) : false;
+        s.species.push_back(std::move(sp));
+    }
+    auto outs = get_str(params, "task_outputs", "", false);
+    if (!outs.ok()) return mylib::result<HeadSpec>::failure(outs.error(), outs.message());
+    s.outputs = split_strings(outs.value());
+    return mylib::result<HeadSpec>::success(std::move(s));
+}
+
+mylib::result<void> apply_task_head_specs(Ir& ir) {
+    for (auto& task : ir.tasks) {
+        // 只校验 T5 编码的 head spec（含 branch_node）；T1 的自由 metadata 原样放过
+        if (task.head_spec.empty() ||
+            task.head_spec.find("branch_node") == task.head_spec.end()) {
+            continue;
+        }
+        auto spec_r = head_spec_from_params(task.head_spec);
+        if (!spec_r.ok()) {
+            return mylib::result<void>::failure(spec_r.error(),
+                                                "task \"" + task.name + "\": " +
+                                                    spec_r.message());
+        }
+        HeadSpec spec = std::move(spec_r).value();
+        auto lay_r = derive_head_layout(spec);
+        if (!lay_r.ok()) {
+            return mylib::result<void>::failure(lay_r.error(),
+                                                "task \"" + task.name + "\": " +
+                                                    lay_r.message());
+        }
+        const HeadLayout lay = lay_r.value();
+        if (spec.outputs.empty()) spec.outputs = task.outputs;
+
+        Node* branch = nullptr;
+        for (auto& n : ir.nodes) {
+            if (n.name == spec.branch_node) {
+                branch = &n;
+                break;
+            }
+        }
+        if (!branch) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "V3T1005 task \"" + task.name + "\" 的分支节点缺失: " + spec.branch_node);
+        }
+        if (spec.kind == "det") {
+            if (branch->op_key != "detect_head") {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3T1005 det 任务分支节点 " + spec.branch_node +
+                        " 的算子应为 detect_head，实际 " + branch->op_key);
+            }
+            set_int(branch->params, "num_classes", spec.num_classes);
+            set_int(branch->params, "reg_max", spec.reg_max);
+            set_int(branch->params, "branch_depth", spec.branch_depth);
+            set_list(branch->params, "strides", spec.strides);
+            set_str(branch->params, "task_kind", "det");
+            set_int(branch->params, "det_channels", lay.det_channels);
+        } else if (spec.kind == "kpt") {
+            if (branch->op_key != "conv2d") {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3T1005 kpt 任务分支节点 " + spec.branch_node +
+                        " 的算子应为 conv2d（1×1 关键点分支），实际 " + branch->op_key);
+            }
+            if (lay.kpt_channels <= 0) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3T1004 task \"" + task.name +
+                        "\" 没有任何关键点通道（草种表里没有非作物且 keypoints>0 的物种）");
+            }
+            set_int(branch->params, "out_channels", lay.kpt_channels);
+            set_int(branch->params, "kernel_size", 1);
+            set_int(branch->params, "padding", 0);
+            set_str(branch->params, "task_kind", "kpt");
+            set_int(branch->params, "kpt_channels", lay.kpt_channels);
+            set_int(branch->params, "num_classes", spec.num_classes);
+            set_int(branch->params, "embed_dim", spec.embed_dim);
+            set_list(branch->params, "species_kpt_channels", lay.species_kpt_channels);
+            set_list(branch->params, "class_kpt_offset", lay.class_kpt_offset);
+            set_list(branch->params, "class_kpt_channels", lay.class_kpt_channels);
+            set_list(branch->params, "loss_mask_shape", lay.loss_mask_shape);
+            if (!lay.embedding_shape.empty()) {
+                set_list(branch->params, "embedding_shape", lay.embedding_shape);
+            }
+        } else {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "V3T1005 task \"" + task.name + "\" 的 kind \"" + spec.kind +
+                    "\" 不在 T5 支持面（det / kpt）");
+        }
+    }
+    ir.rebuild_connectivity();
+    return mylib::result<void>::success();
+}
+
+bool validate_task_head_specs(const Ir& ir, std::vector<std::string>* diagnostics) {
+    bool ok = true;
+    std::set<std::string> outputs(ir.outputs.begin(), ir.outputs.end());
+    auto diag = [&](const std::string& msg) {
+        ok = false;
+        if (diagnostics) diagnostics->push_back(msg);
+    };
+    for (const auto& task : ir.tasks) {
+        // 只校验 T5 编码的 head spec（含 branch_node）；T1 的自由 metadata 原样放过
+        if (task.head_spec.empty() ||
+            task.head_spec.find("branch_node") == task.head_spec.end()) {
+            continue;
+        }
+        auto spec_r = head_spec_from_params(task.head_spec);
+        if (!spec_r.ok()) {
+            diag("bad_head_spec: task \"" + task.name + "\": " + spec_r.message());
+            continue;
+        }
+        const HeadSpec& spec = spec_r.value();
+        auto lay_r = derive_head_layout(spec);
+        if (!lay_r.ok()) {
+            diag("bad_head_spec: task \"" + task.name + "\": " + lay_r.message());
+            continue;
+        }
+        const HeadLayout& lay = lay_r.value();
+        const Node* branch = find_node_named(ir, spec.branch_node);
+        if (!branch) {
+            diag("bad_head_spec: task \"" + task.name + "\" 分支节点缺失: " +
+                 spec.branch_node);
+            continue;
+        }
+        const std::string want_op = (spec.kind == "det") ? "detect_head" : "conv2d";
+        if (branch->op_key != want_op) {
+            diag("bad_head_spec: task \"" + task.name + "\" 分支节点 " +
+                 spec.branch_node + " 算子应为 " + want_op + "，实际 " + branch->op_key);
+        }
+        if (spec.kind == "kpt" && lay.kpt_channels <= 0) {
+            diag("bad_head_spec: task \"" + task.name + "\" 没有任何关键点通道");
+        }
+        for (const auto& o : task.outputs) {
+            if (!outputs.count(o)) {
+                diag("bad_head_spec: task \"" + task.name + "\" 输出 " + o +
+                     " 未在 outputs[] 声明");
+            }
+        }
+        // 作物类无关键点通道（结构断言）：类别映射到作物物种 ⇒ class_kpt_channels == 0
+        for (std::int64_t c = 0; c < spec.num_classes; ++c) {
+            const std::int64_t sidx = spec.class_species[static_cast<std::size_t>(c)];
+            if (sidx < 0) continue;
+            if (sidx >= static_cast<std::int64_t>(spec.species.size())) {
+                diag("bad_head_spec: task \"" + task.name + "\" 类别 " +
+                     std::to_string(c) + " 物种下标越界");
+                continue;
+            }
+            if (spec.species[static_cast<std::size_t>(sidx)].crop &&
+                lay.class_kpt_channels[static_cast<std::size_t>(c)] != 0) {
+                diag("bad_head_spec: task \"" + task.name + "\" 作物类 " +
+                     std::to_string(c) + " 有非零关键点通道（结构冲突）");
+            }
+        }
+    }
+    return ok;
+}
+
+std::vector<std::string> task_upstream_nodes(const Ir& ir, const Task& task) {
+    std::vector<std::string> out;
+    std::map<std::string, const Node*> by_name;
+    for (const auto& n : ir.nodes) by_name[n.name] = &n;
+    std::set<std::string> visited;
+    std::vector<std::string> stack;
+    // 任务输出 → 生产节点作为起点
+    for (const auto& o : task.outputs) {
+        for (const auto& v : ir.values) {
+            if (v.name == o && !v.producer.empty()) stack.push_back(v.producer);
+        }
+    }
+    while (!stack.empty()) {
+        std::string cur = stack.back();
+        stack.pop_back();
+        if (cur.empty() || !visited.insert(cur).second) continue;
+        auto it = by_name.find(cur);
+        if (it == by_name.end()) continue;
+        out.push_back(cur);
+        for (const auto& [port, v] : it->second->inputs) {
+            (void)port;
+            for (const auto& vv : ir.values) {
+                if (vv.name == v && !vv.producer.empty() && !visited.count(vv.producer)) {
+                    stack.push_back(vv.producer);
+                }
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+}  // namespace AI::neural_network::v3
