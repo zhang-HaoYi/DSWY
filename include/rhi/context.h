@@ -203,6 +203,32 @@ namespace rhi {
             std::memory_order_release);
     }
 
+    // ===== T10.2（C9/G8）：设备选择的逐候选结果与整体结果 =====
+    // registered  = 在本构建注册表中（"编进来了"）
+    // created     = 工厂返回非空上下文
+    // initialized = initialize() 成功（= 可用；"注册≠可用"的判定点）
+    // excluded    = 被调用方显式排除（仍记录，日志可见）
+    // reason      = 失败/排除原因；成功时为空
+    struct backend_attempt {
+        backend_type type = backend_type::none;
+        const char* name = "none";
+        bool registered = false;
+        bool created = false;
+        bool initialized = false;
+        bool excluded = false;
+        std::string reason;
+
+        bool available() const { return registered && created && initialized; }
+    };
+
+    /// 一次设备选择的完整结果：ctx 非空 = 选中的已 initialize 上下文
+    struct backend_selection {
+        std::unique_ptr<context> ctx;
+        backend_type selected = backend_type::none;
+        std::vector<backend_type> candidates;
+        std::vector<backend_attempt> attempts;
+    };
+
     /**
      * @brief 上下文工厂
      * 
@@ -216,7 +242,10 @@ namespace rhi {
          * @brief 创建指定类型的渲染上下文
          * @param type 后端类型（opengl、dx12、vulkan 等）
          * @return 新创建的 context 实例
-         * @throws rhi_error 若指定后端尚未注册（如该后端未构建进本工程）
+         * @throws rhi_error 若指定后端尚未注册（如该后端未构建进本工程）——文案含"未注册"
+         * @throws rhi_error 若指定后端**已注册但未实现**（骨架期 Vulkan 抛
+         *         backend_not_implemented 文案，**不含**"未注册"）——注册≠可用（C9），
+         *         两类信号可由文案区分
          *
          * 使用 backend_registry 查找已注册的后端工厂并创建实例；
          * instance() 首用时已确保全部已构建后端完成注册（防御性兜底）。
@@ -240,18 +269,20 @@ namespace rhi {
          * @param preferred 期望的后端类型；默认 none 表示由本函数决定
          * @return 建议使用的后端类型；全未注册时返回 backend_type::none
          *
-         * 平台优先级（只查注册表，不试 initialize）：
-         * - Win：directx12 → opengl
-         * - 其他平台：opengl
+         * 平台优先级（只查注册表，不试 initialize；未注册的后端在下方循环中
+         * 自动跳过——宏未定义/依赖缺失的后端根本不会进注册表）：
+         * - Win：directx12 → vulkan → opengl
+         * - 其他平台：vulkan → opengl
          * 全部未注册时返回 none。
          */
         static backend_type select_backend(backend_type preferred = backend_type::none) {
             if (preferred != backend_type::none) return preferred;
             const auto& reg = backend_registry::instance();
 #if defined(_WIN32) || defined(_WIN64)
-            const backend_type priority[] = { backend_type::directx12, backend_type::opengl };
+            const backend_type priority[] = { backend_type::directx12, backend_type::vulkan,
+                                              backend_type::opengl };
 #else
-            const backend_type priority[] = { backend_type::opengl };
+            const backend_type priority[] = { backend_type::vulkan, backend_type::opengl };
 #endif
             for (auto bt : priority) {
                 if (reg.is_backend_registered(bt)) return bt;
@@ -260,78 +291,212 @@ namespace rhi {
         }
 
         /**
-         * @brief 带回退的上下文创建（不抛异常）
-         * @param preferred 期望后端；默认 none 表示 auto
-         * @return 成功时返回已 initialize() 的 context；全部候选失败时返回 nullptr
+         * @brief 后端可用性判定（注册≠可用）：create + initialize + shutdown
+         * @param type 后端类型
+         * @return 逐候选判定结果；available() = 已注册且 initialize 成功
          *
-         * 候选列表构造规则：
-         * - preferred == directx12：候选 = {directx12, opengl}（GL 不在注册表时第二项自然跳过）
-         * - preferred == opengl：候选 = {opengl}（不回退——回退语义仅限「指定 DX12 失败 → GL」与 auto）
-         * - preferred == none：候选 = select_backend 展开的平台优先级列表
-         *   （Win: {dx12, gl}；其他: {gl}），再把平台优先级里未覆盖但已注册的其他后端
-         *   按注册顺序追加在尾部（保守：先试主流，再试其余）
-         * - preferred 是其他未注册类型（如 vulkan）：候选 = {preferred}（不回退）
-         *
-         * 每个候选依次：①未注册跳过；②create 包 try/catch；③成功后 initialize()
-         * ——false 则释放并继续下一个。失败路径只记日志不抛出。
+         * 语义：注册表里有工厂（is_backend_registered）只说明"编进来了"，不说明
+         * "能初始化"。本函数真实走一遍 create → initialize → shutdown，因此**有副作用
+         * 与耗时**（DX12 会建设备、GL 会建隐藏窗口上下文），仅供诊断/用例/启动自检，
+         * 不得用作热路径查询；重复调用会重复建/销。
          */
-        static std::unique_ptr<context> create_with_fallback(
-            backend_type preferred = backend_type::none) {
-            const auto& reg = backend_registry::instance();
-            std::vector<backend_type> candidates;
-            candidates.reserve(8);
+        static backend_attempt probe_backend(backend_type type) {
+            backend_attempt result;
+            result.type = type;
+            result.name = backend_name(type);
 
-            if (preferred == backend_type::none) {
-                // auto：先按平台优先级展开，再把其余已注册类型按注册顺序追加尾部
-                //（平台优先级里未注册的项在下方循环中自然跳过）
-#if defined(_WIN32) || defined(_WIN64)
-                candidates = { backend_type::directx12, backend_type::opengl };
-#else
-                candidates = { backend_type::opengl };
-#endif
-                for (auto bt : reg.get_registered_types()) {
-                    bool covered = false;
-                    for (auto c : candidates) {
-                        if (c == bt) { covered = true; break; }
-                    }
-                    if (!covered) candidates.push_back(bt);
+            // 只用该类型本身（不展开回退候选：探测要如实回答"这个后端能否 initialize"）
+            const auto& reg = backend_registry::instance();
+            if (!reg.is_backend_registered(type)) {
+                result.reason = "未注册";
+                return result;
+            }
+            result.registered = true;
+
+            std::unique_ptr<context> ctx;
+            try {
+                ctx = create(type);
+            } catch (const std::exception& e) {
+                result.reason = std::string("创建异常: ") + e.what();
+                return result;
+            } catch (...) {
+                result.reason = "创建异常: 未知异常";
+                return result;
+            }
+            if (!ctx) {
+                result.reason = "创建返回空上下文";
+                return result;
+            }
+            result.created = true;
+
+            bool init_ok = false;
+            try {
+                init_ok = ctx->initialize();
+            } catch (const std::exception& e) {
+                result.reason = std::string("initialize 异常: ") + e.what();
+                init_ok = false;
+            } catch (...) {
+                result.reason = "initialize 异常: 未知异常";
+                init_ok = false;
+            }
+            if (!init_ok) {
+                if (result.reason.empty()) result.reason = "initialize 失败";
+                try {
+                    ctx->shutdown();
+                } catch (...) {
                 }
-            } else if (preferred == backend_type::directx12) {
-                // 指定 DX12：失败（未注册/create 抛/initialize 失败）时回退 GL
-                candidates = { backend_type::directx12, backend_type::opengl };
-            } else {
-                // 指定 opengl 或其他未注册类型：只试 preferred 本身，不回退
-                candidates = { preferred };
+                return result;
             }
 
-            for (auto bt : candidates) {
-                if (!reg.is_backend_registered(bt)) {
-                    // 未注册：静默跳过（例如 DX12 已请求但 GL 不在本构建中，或反之）
+            result.initialized = true;
+            try {
+                ctx->shutdown();
+            } catch (...) {
+            }
+            return result;
+        }
+
+        /// 逐候选探测平台候选链（auto 顺序）里每个后端的可用性（代价见 probe_backend）
+        static std::vector<backend_attempt> probe_backends() {
+            std::vector<backend_attempt> out;
+            for (auto bt : build_candidates(backend_type::none)) {
+                out.push_back(probe_backend(bt));
+            }
+            return out;
+        }
+
+        /**
+         * @brief 带回退的上下文创建（不抛异常；逐候选结果见 select_with_report）
+         * @param preferred 期望后端；默认 none 表示 auto
+         * @param excluded  调用方显式排除的后端（如 AI compute 排除 vulkan 占位）
+         * @return 成功时返回已 initialize() 的 context；全部候选失败时返回 nullptr
+         *
+         * 候选列表构造规则（T10.2 修正后）：
+         * - preferred == directx12：候选 = {directx12, opengl}（**天然不含 vk**）
+         * - preferred == opengl：候选 = {opengl}（不回退——回退语义仅限「指定 DX12
+         *   失败 → GL」与 auto）
+         * - preferred == none：候选 = select_backend 展开的平台优先级列表
+         *   （Win: {dx12, vulkan, gl}；其他: {vulkan, gl}），再把平台优先级里未覆盖
+         *   但已注册的其他后端按注册顺序追加尾部
+         * - preferred 是其他类型（如 vulkan）：候选 = {preferred}（不回退）
+         * - excluded 里的候选仍出现在候选链里并记录为 excluded（日志可见），但不尝试
+         *
+         * 每个候选依次：①被排除 ⇒ 记录并跳过；②未注册 ⇒ 记录并跳过；
+         * ③create 包 try/catch；④initialize() 包 try/catch——失败则 shutdown 并
+         * **继续尝试后续候选**。失败路径只记日志不抛出（旧 C9「vulkan 失败即抛、
+         * 不回退」已移除：vk 不再挡路，也不再把异常抛穿 compute_context::initialize）。
+         *
+         * 成功路径打印一行结构化日志：最终 backend、候选链、每个候选的失败原因、
+         * 能力摘要（adapter / feature_level / fp16 / compute_queue / ssbo / vram）。
+         */
+        static std::unique_ptr<context> create_with_fallback(
+            backend_type preferred = backend_type::none,
+            const std::vector<backend_type>& excluded = {}) {
+            return select_with_report(preferred, excluded).ctx;
+        }
+
+        /**
+         * @brief 同 create_with_fallback，但**全部候选失败时抛 rhi_error**
+         * @throws rhi_error 文案含每个候选的失败原因（供调用方记录/降级）
+         *
+         * 保留 create_with_fallback 的旧契约（不抛、返回 nullptr）不动；需要
+         * 「失败带原因」的调用方（如 compute_context 初始化）用本重载并在边界
+         * try/catch 降级为 available()==false。
+         */
+        static std::unique_ptr<context> create_with_fallback_or_throw(
+            backend_type preferred = backend_type::none,
+            const std::vector<backend_type>& excluded = {}) {
+            backend_selection sel = select_with_report(preferred, excluded);
+            if (sel.ctx) return std::move(sel.ctx);
+            throw rhi_error(build_failure_message("无可用 RHI 后端", sel));
+        }
+
+        /**
+         * @brief 候选链探测 + 回退（T10.2 单一实现，上面三个入口共用）
+         * @param preferred 期望后端；none = auto
+         * @param excluded  显式排除的后端
+         * @param log       是否打印结构化选择日志（诊断/用例可关）
+         * @return 完整结果：候选链、逐候选判定、选中上下文
+         */
+        static backend_selection select_with_report(
+            backend_type preferred = backend_type::none,
+            const std::vector<backend_type>& excluded = {},
+            bool log = true) {
+            backend_selection sel;
+            sel.candidates = build_candidates(preferred);
+
+            for (auto bt : sel.candidates) {
+                backend_attempt attempt;
+                attempt.type = bt;
+                attempt.name = backend_name(bt);
+
+                bool is_excluded = false;
+                for (auto e : excluded) {
+                    if (e == bt) { is_excluded = true; break; }
+                }
+                if (is_excluded) {
+                    attempt.excluded = true;
+                    attempt.reason = "excluded by caller";
+                    sel.attempts.push_back(std::move(attempt));
                     continue;
                 }
+
+                if (!backend_registry::instance().is_backend_registered(bt)) {
+                    attempt.reason = "未注册";
+                    sel.attempts.push_back(std::move(attempt));
+                    continue;
+                }
+                attempt.registered = true;
+
                 std::unique_ptr<context> ctx;
                 try {
                     ctx = create(bt);
                 } catch (const std::exception& e) {
-                    print(MES::_war, "<RHI> 后端 ", backend_name(bt),
-                          " 创建失败，继续尝试下一个候选: ", e.what());
+                    attempt.reason = std::string("创建异常: ") + e.what();
+                    sel.attempts.push_back(std::move(attempt));
+                    continue;
+                } catch (...) {
+                    attempt.reason = "创建异常: 未知异常";
+                    sel.attempts.push_back(std::move(attempt));
                     continue;
                 }
                 if (!ctx) {
-                    print(MES::_war, "<RHI> 后端 ", backend_name(bt),
-                          " 返回空上下文，继续尝试下一个候选");
+                    attempt.reason = "创建返回空上下文";
+                    sel.attempts.push_back(std::move(attempt));
                     continue;
                 }
-                if (!ctx->initialize()) {
-                    print(MES::_war, "<RHI> 后端 ", backend_name(bt),
-                          " initialize 失败，继续尝试下一个候选");
-                    ctx->shutdown();  // 释放已创建但未初始化成功的资源
+                attempt.created = true;
+
+                bool init_ok = false;
+                try {
+                    init_ok = ctx->initialize();
+                } catch (const std::exception& e) {
+                    attempt.reason = std::string("initialize 异常: ") + e.what();
+                    init_ok = false;
+                } catch (...) {
+                    attempt.reason = "initialize 异常: 未知异常";
+                    init_ok = false;
+                }
+                if (!init_ok) {
+                    if (attempt.reason.empty()) attempt.reason = "initialize 失败";
+                    try {
+                        ctx->shutdown();   // 释放已创建但未初始化成功的资源
+                    } catch (...) {
+                    }
                     ctx.reset();
-                    continue;
+                    sel.attempts.push_back(std::move(attempt));
+                    continue;              // C9 修复：继续尝试后续候选，不再抛穿
                 }
-                return ctx;  // 成功路径：已 initialize，交由调用方管理生命周期
+
+                attempt.initialized = true;
+                sel.attempts.push_back(std::move(attempt));
+                sel.selected = bt;
+                sel.ctx = std::move(ctx);
+                break;
             }
-            return nullptr;  // 全部候选失败
+
+            if (log) log_selection(sel);
+            return sel;
         }
 
     private:
@@ -344,6 +509,108 @@ namespace rhi {
                 case backend_type::metal:     return "Metal";
                 case backend_type::webui:     return "WebUI";
                 default:                      return "none";
+            }
+        }
+
+        /// 候选链构造（规则见 create_with_fallback 注释；纯函数，便于测试与探测复用）
+        static std::vector<backend_type> build_candidates(backend_type preferred) {
+            const auto& reg = backend_registry::instance();
+            std::vector<backend_type> candidates;
+            candidates.reserve(8);
+
+            if (preferred == backend_type::none) {
+#if defined(_WIN32) || defined(_WIN64)
+                candidates = { backend_type::directx12, backend_type::vulkan,
+                               backend_type::opengl };
+#else
+                candidates = { backend_type::vulkan, backend_type::opengl };
+#endif
+                for (auto bt : reg.get_registered_types()) {
+                    bool covered = false;
+                    for (auto c : candidates) {
+                        if (c == bt) { covered = true; break; }
+                    }
+                    if (!covered) candidates.push_back(bt);
+                }
+            } else if (preferred == backend_type::directx12) {
+                // 指定 DX12：失败（未注册/create 抛/initialize 失败）时回退 GL；
+                // 候选里**不含 vk**（与 T10「vk 不做 AI compute」口径同构）
+                candidates = { backend_type::directx12, backend_type::opengl };
+            } else {
+                candidates = { preferred };
+            }
+            return candidates;
+        }
+
+        /// 失败文案：带每个候选的失败/排除原因（create_with_fallback_or_throw 用）
+        static std::string build_failure_message(const char* what,
+                                                 const backend_selection& sel) {
+            std::string msg = what;
+            msg += "（候选链: ";
+            for (size_t i = 0; i < sel.candidates.size(); ++i) {
+                if (i) msg += ",";
+                msg += backend_name(sel.candidates[i]);
+            }
+            msg += "）";
+            for (const auto& a : sel.attempts) {
+                msg += "; ";
+                msg += a.name;
+                msg += "=";
+                msg += a.reason.empty() ? "ok" : a.reason;
+            }
+            return msg;
+        }
+
+        /// 成功/失败路径的结构化选择日志（G4/G8：backend + 候选链 + 逐候选原因 + 能力摘要）
+        static void log_selection(const backend_selection& sel) {
+            std::string chain;
+            for (auto c : sel.candidates) {
+                if (!chain.empty()) chain += ",";
+                chain += backend_name(c);
+            }
+            std::string failures;
+            for (const auto& a : sel.attempts) {
+                if (a.available()) continue;
+                if (!failures.empty()) failures += "; ";
+                failures += a.name;
+                failures += ":";
+                failures += a.reason;
+            }
+            if (sel.ctx) {
+                print(MES::_inf, "<RHI> 设备选择: backend={} candidates=[{}] failures=[{}] caps={}",
+                      backend_name(sel.selected), chain, failures, capability_summary(*sel.ctx));
+            } else {
+                print(MES::_war, "<RHI> 设备选择失败: backend=none candidates=[{}] failures=[{}]",
+                      chain, failures);
+            }
+        }
+
+        /// 设备能力摘要（失败一律降级为占位串，不影响选择结果）
+        static std::string capability_summary(context& ctx) {
+            try {
+                std::unique_ptr<device> dev = ctx.get_device();
+                if (!dev) return "<no-device>";
+                const device_info info = dev->get_device_info();
+                std::string s = "adapter=\"" + info.device_name + "\"";
+                s += " feature_level=";
+                s += info.feature_level_name.empty()
+                         ? std::string("unknown")
+                         : info.feature_level_name;
+                s += " fp16_native=";
+                s += info.fp16_native_available ? "1" : "0";
+                s += "(dev=";
+                s += info.fp16_device_support ? "1" : "0";
+                s += ",compiler=";
+                s += info.fp16_shader_compiler_available ? "1" : "0";
+                s += ") compute_queue=";
+                s += std::to_string(info.compute_queue_count);
+                s += " ssbo=";
+                s += std::to_string(info.max_storage_buffer_size);
+                s += " vram=";
+                s += std::to_string(info.dedicated_video_memory);
+                return s;
+            } catch (...) {
+                return "<caps-unavailable>";
             }
         }
     };

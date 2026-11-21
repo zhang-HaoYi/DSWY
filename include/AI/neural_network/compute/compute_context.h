@@ -36,6 +36,18 @@ namespace rhi { class buffer_pool; }
 
 namespace AI::neural_network::compute {
 
+// T10.2：设备选择日志用的后端可读名（rhi::context_factory::backend_name 为私有）
+inline const char* backend_label(rhi::backend_type bt) {
+    switch (bt) {
+        case rhi::backend_type::opengl:    return "opengl";
+        case rhi::backend_type::vulkan:    return "vulkan";
+        case rhi::backend_type::directx12: return "directx12";
+        case rhi::backend_type::metal:     return "metal";
+        case rhi::backend_type::webui:     return "webui";
+        default:                           return "none";
+    }
+}
+
 // precision_scope 前置声明（RAII 精度状态，类定义在 compute_context 之后；
 // friend 使其可置位/复位私有成员 fp16_storage_）
 class precision_scope;
@@ -49,23 +61,62 @@ public:
         return ctx;
     }
 
-    // 初始化：统一走 RHI create_with_fallback（指定后端失败时自动回退 / auto 按平台优先级）
+    // 初始化：统一走 RHI select_with_report / create_with_fallback
+    // （指定后端失败时自动回退 / auto 按平台优先级）
     // 已初始化则忽略；全败时 available()==false，算子自动走 CPU
+    // T10.2（C9/G4）：
+    //   · AI compute 的候选链**显式排除 vulkan**（vk 有 9 处 not_implemented，
+    //     只保留图形能力；日志打 vk=placeholder）。GL 记为「能力不足、暂不接」
+    //     （T10 不扩 GL），日志打 gl=deferred(capability)。
+    //   · 已注册后端 initialize 失败不再抛穿：RHI 逐候选记录原因并继续，
+    //     全部失败才由本函数兜底降级为 available()==false（异常也在本边界捕获）。
     // @return true 成功且 GPU 可用；false 初始化失败（算子应回退 CPU）
     bool initialize(rhi::backend_type preferred = rhi::backend_type::none) {
         if (initialized_) return true;
 
-        // RHI 层负责：注册检查 / create 异常捕获 / initialize 失败回退（Win: dx12→gl）
-        // 为空 = 指定（或 auto）后端及回退候选均不可用
-        context_ = rhi::context_factory::create_with_fallback(preferred);
+        // AI compute 候选链排除 vk（占位），其余后端按 RHI 平台优先级/回退语义
+        const std::vector<rhi::backend_type> excluded = { rhi::backend_type::vulkan };
+
+        // RHI 层负责：注册检查 / create 异常捕获 / initialize 失败回退
+        // （Win auto: dx12→gl，vk 被排除；preferred=directx12: dx12→gl）
+        rhi::backend_selection selection;
+        try {
+            selection = rhi::context_factory::select_with_report(preferred, excluded);
+        } catch (const std::exception& e) {
+            // C9 边界：任何选择期异常都在此降级，不穿出到调用方
+            last_error_ = std::string("设备选择异常: ") + e.what();
+            return false;
+        } catch (...) {
+            last_error_ = "设备选择异常: 未知异常";
+            return false;
+        }
+
+        context_ = std::move(selection.ctx);
         if (!context_) {
             last_error_ = (preferred != rhi::backend_type::none)
                 ? "指定后端不可用（含回退）"
                 : "自动后端均不可用（含回退）";
+            for (const auto& a : selection.attempts) {
+                last_error_ += "; ";
+                last_error_ += a.name;
+                last_error_ += "=";
+                last_error_ += a.reason.empty() ? "ok" : a.reason;
+            }
+            print(MES::_war, "<NN_Compute> 设备选择日志: backend=none vk=placeholder(excluded) "
+                             "gl=deferred(capability) reason={}", last_error_);
             return false;
         }
 
         backend_ = context_->get_backend_type();
+        // 成功日志：只打印与实际选中后端不矛盾的状态。无 DX12 的机器上会实际选中 GL
+        // （v1/v2 GL 路径仍走 compute_context），此时再打 gl=deferred(capability)
+        // 会与「backend=OpenGL」自相矛盾 ⇒ GL 入选时不打该段。
+        std::string selection_status = "vk=placeholder(excluded)";
+        if (backend_ != rhi::backend_type::opengl) {
+            selection_status += " gl=deferred(capability)";
+        }
+        print(MES::_inf, "<NN_Compute> 设备选择日志: backend={} {}",
+              backend_label(backend_), selection_status);
         auto raw = context_->get_device();
         if (!raw) {
             last_error_ = "创建设备失败";

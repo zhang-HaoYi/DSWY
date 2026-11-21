@@ -214,6 +214,55 @@ namespace directx12 {
         extents2d m_extents;
     };
 
+    // T10.2（G8）设备能力查询用的小工具：feature level 编码/命名 + UTF-16→UTF-8。
+    // 头内 inline（每 TU 一份实现、internal linkage），不引入 dx12_device 之外依赖。
+    namespace dx12_device_detail {
+
+        inline uint32_t encode_feature_level(D3D_FEATURE_LEVEL level) {
+            switch (level) {
+                case D3D_FEATURE_LEVEL_12_2: return 122;
+                case D3D_FEATURE_LEVEL_12_1: return 121;
+                case D3D_FEATURE_LEVEL_12_0: return 120;
+                case D3D_FEATURE_LEVEL_11_1: return 111;
+                case D3D_FEATURE_LEVEL_11_0: return 110;
+                case D3D_FEATURE_LEVEL_10_1: return 101;
+                case D3D_FEATURE_LEVEL_10_0: return 100;
+                case D3D_FEATURE_LEVEL_9_3:  return 93;
+                case D3D_FEATURE_LEVEL_9_2:  return 92;
+                case D3D_FEATURE_LEVEL_9_1:  return 91;
+                default:                     return 0;   // 未知
+            }
+        }
+
+        inline std::string feature_level_name(D3D_FEATURE_LEVEL level) {
+            switch (level) {
+                case D3D_FEATURE_LEVEL_12_2: return "12_2";
+                case D3D_FEATURE_LEVEL_12_1: return "12_1";
+                case D3D_FEATURE_LEVEL_12_0: return "12_0";
+                case D3D_FEATURE_LEVEL_11_1: return "11_1";
+                case D3D_FEATURE_LEVEL_11_0: return "11_0";
+                case D3D_FEATURE_LEVEL_10_1: return "10_1";
+                case D3D_FEATURE_LEVEL_10_0: return "10_0";
+                case D3D_FEATURE_LEVEL_9_3:  return "9_3";
+                case D3D_FEATURE_LEVEL_9_2:  return "9_2";
+                case D3D_FEATURE_LEVEL_9_1:  return "9_1";
+                default:                     return {};
+            }
+        }
+
+        inline std::string wide_to_utf8(const wchar_t* wide) {
+            if (!wide || wide[0] == L'\0') return {};
+            const int bytes = WideCharToMultiByte(
+                CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+            if (bytes <= 1) return {};
+            std::string out(static_cast<size_t>(bytes), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, wide, -1, &out[0], bytes, nullptr, nullptr);
+            out.pop_back();   // 去掉结尾 NUL
+            return out;
+        }
+
+    } // namespace dx12_device_detail
+
     class dx12_device : public device {
     public:
         dx12_device(dx12_context* context) : m_context(context) {
@@ -338,50 +387,139 @@ namespace directx12 {
             return backend_type::directx12;
         }
 
+        // supports_feature 诚实口径（方案 C14）：返回值必须与 dx12_backend.h 的
+        // dx12_features 特性表逐项一致——表内字段按表取值，表外字符串一律 false。
+        // 说明：dx12_backend.h 与本头文件互相包含（循环 include），此处无法直接
+        // 引用表结构，故按表逐字段镜像取值；防漂移守卫是
+        // tests/rhi/test_rhi_dx12.cpp 的 supports_feature_matches_dx12_features_table
+        // 用例（以 get_dx12_features() 运行时表值为基准全量断言）。
         bool supports_feature(const std::string& feature) const override {
             if (feature == "compute_shader") {
-                return true;
+                return true;   // dx12_features::compute_shader = true
             }
             if (feature == "tessellation") {
-                return true;
+                return true;   // dx12_features::tessellation = true
             }
             if (feature == "geometry_shader") {
-                return true;
+                return true;   // dx12_features::geometry_shader = true
             }
             if (feature == "raytracing") {
-                return true;
+                return false;  // dx12_features::raytracing = false（原虚报 true）
             }
             if (feature == "mesh_shader") {
-                return true;
+                return false;  // dx12_features::mesh_shader = false（原虚报 true）
             }
             if (feature == "variable_rate_shading") {
-                return true;
+                return false;  // dx12_features::variable_rate_shading = false（原虚报 true）
             }
             if (feature == "sampler_feedback") {
-                return true;
+                return false;  // dx12_features::sampler_feedback = false（原虚报 true）
             }
-            return false;
+            if (feature == "conservative_rasterization") {
+                return true;   // dx12_features::conservative_rasterization = true（原漏报）
+            }
+            if (feature == "tiled_resources") {
+                return true;   // dx12_features::tiled_resources = true（原漏报）
+            }
+            if (feature == "root_signature_version_1_1") {
+                return true;   // dx12_features::root_signature_version_1_1 = true（原漏报）
+            }
+            return false;      // 表外 feature 一律 false，不虚报
         }
 
         // ===== 新增：设备信息查询 =====
+        // T10.2（G8）：name 由占位串改为真实 adapter 名（上下文 DXGI 选择名，
+        //  兜底按 ID3D12Device::GetAdapterLuid 枚举 DXGI 适配器匹配）；feature level
+        //  用显式候选数组查询（探针实测 nullptr 请求返回 E_INVALIDARG）；fp16 拆
+        //  「设备/驱动」与「编译链（DXC）」两层；compute queue 从上下文三队列实现取；
+        //  SSBO 上报硬件单资源地址上限（DX12 无 GL 式 SSBO 上限）。
+        // 所有新增取值失败时保持缺省 0/false（= 未知，调用方兜底），不抛异常。
         device_info get_device_info() const override {
             device_info info;
-            
+            info.backend = backend_type::directx12;
+
             if (m_context && m_context->get_dx12_device()) {
-                ComPtr<ID3D12Device> device = m_context->get_dx12_device();
-                
-                D3D12_FEATURE_DATA_ARCHITECTURE arch = {};
-                if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof(arch)))) {
-                    info.device_name = "DirectX 12 Device";
+                ID3D12Device* device = m_context->get_dx12_device();
+
+                // ---- adapter 真名 + 专用/共享显存（DXGI 适配器按 LUID 对齐）----
+                info.device_name = m_context->get_selected_gpu_name();
+
+                const LUID luid = device->GetAdapterLuid();
+                ComPtr<IDXGIFactory1> factory;
+                if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+                    ComPtr<IDXGIAdapter1> adapter;
+                    for (UINT i = 0;
+                         factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) == S_OK; ++i) {
+                        DXGI_ADAPTER_DESC1 desc = {};
+                        if (FAILED(adapter->GetDesc1(&desc))) continue;
+                        const bool luid_match =
+                            desc.AdapterLuid.LowPart == luid.LowPart &&
+                            desc.AdapterLuid.HighPart == luid.HighPart;
+                        if (luid_match) {
+                            info.dedicated_video_memory =
+                                static_cast<size_t>(desc.DedicatedVideoMemory);
+                            info.dedicated_system_memory =
+                                static_cast<size_t>(desc.DedicatedSystemMemory);
+                            if (info.device_name.empty()) {
+                                info.device_name = dx12_device_detail::wide_to_utf8(desc.Description);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // ---- feature level（显式候选数组）----
+                D3D12_FEATURE_DATA_FEATURE_LEVELS fls = {};
+                const D3D_FEATURE_LEVEL candidates[] = {
+                    D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1,
+                    D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1,
+                    D3D_FEATURE_LEVEL_11_0
+                };
+                fls.NumFeatureLevels = static_cast<UINT>(
+                    sizeof(candidates) / sizeof(candidates[0]));
+                fls.pFeatureLevelsRequested = candidates;
+                if (SUCCEEDED(device->CheckFeatureSupport(
+                        D3D12_FEATURE_FEATURE_LEVELS, &fls, sizeof(fls)))) {
+                    info.feature_level = dx12_device_detail::encode_feature_level(
+                        fls.MaxSupportedFeatureLevel);
+                    info.feature_level_name =
+                        dx12_device_detail::feature_level_name(fls.MaxSupportedFeatureLevel);
+                }
+
+                // ---- fp16：设备/驱动层（原生 16bit shader ops）----
+                D3D12_FEATURE_DATA_D3D12_OPTIONS4 options4 = {};
+                if (SUCCEEDED(device->CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS4, &options4, sizeof(options4)))) {
+                    info.fp16_device_support = (options4.Native16BitShaderOpsSupported != FALSE);
+                }
+                // ---- fp16：编译链层（DXC cs_6_2 + -enable-16bit-types 一次性预检）----
+                info.fp16_shader_compiler_available = rhi::probe_dx12_native_fp16();
+                info.fp16_native_available =
+                    info.fp16_device_support && info.fp16_shader_compiler_available;
+
+                // ---- 独立 compute 队列（L2-A 三队列：DIRECT/COMPUTE/COPY）----
+                info.compute_queue_count =
+                    (m_context->get_compute_command_queue() != nullptr) ? 1u : 0u;
+
+                // ---- SSBO 上限：DX12 无 GL 式 SSBO 字节上限，上报硬件单资源
+                //      地址上限 2^MaxGPUVirtualAddressBitsPerResource - 1（真实查询；
+                //      查询失败保持 0 = 未知，调用方按兜底阈值处理）----
+                D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
+                if (SUCCEEDED(device->CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)))) {
+                    const UINT bits = options.MaxGPUVirtualAddressBitsPerResource;
+                    if (bits >= 1 && bits < 63) {
+                        info.max_storage_buffer_size =
+                            (static_cast<size_t>(1) << bits) - 1;
+                    }
                 }
             }
-            
+
             info.max_compute_work_group_size = 1024;
             // DX12 真实限制查询暂挂起，填保守默认（与 GL Y/Z 上限对齐）
             info.max_compute_work_group_count[0] = 65535;
             info.max_compute_work_group_count[1] = 65535;
             info.max_compute_work_group_count[2] = 65535;
-            info.max_storage_buffer_size = 0;  // 0 = 未知，调用方按兜底阈值处理
 
             return info;
         }
