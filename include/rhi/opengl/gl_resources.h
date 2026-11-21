@@ -160,7 +160,7 @@ namespace opengl {
         }
 
         // ===== 显存溢出模式支持（缓冲池 VRAM 卸载） =====
-        // 溢出缓冲：数据驻留 host（gpu_tensor.host_data），VRAM 仅在「使用期」
+        // 溢出缓冲：数据驻留调用方主机镜像，VRAM 仅在「使用期」
         // （upload→dispatch→download）分配；回池确认（retire_until）后释放 VRAM。
 
         // 标记/查询溢出模式：溢出缓冲在回池（GPU 确认完成后）时释放 VRAM
@@ -220,7 +220,7 @@ namespace opengl {
         GLuint m_buffer_id;
         GLenum m_gl_target;
         void* m_mapped_data;
-        // 显存溢出模式标志：溢出缓冲回池时释放 VRAM（数据驻留 host_data）
+        // 显存溢出模式标志：溢出缓冲回池时释放 VRAM（数据驻留调用方主机镜像）
         bool m_overflow = false;
         // 显存存储是否已释放（GL 句柄保留，VRAM 未分配，待 ensure_storage 重建）
         bool m_storage_released = false;

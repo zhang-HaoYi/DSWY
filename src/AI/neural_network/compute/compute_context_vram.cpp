@@ -149,9 +149,10 @@ std::shared_ptr<rhi::buffer> compute_context::create_gpu_buffer(size_t size_byte
         if (cap > 0) {
             buffer_pool_->retire_until(cap - 1);
         }
-        // acquire 会为旧 AI gpu_tensor 路径预填 host_data（本 NN 路径不用，随临时对象释放）
-        auto t = buffer_pool_->acquire(size_bytes);
-        if (t.buffer) return t.buffer;
+        // T10.2（G3）：池现在只产出 rhi 通用句柄 buffer_handle（无 AI 类型），
+        // 本 NN 路径只用底层 rhi::buffer，句柄本身随作用域释放
+        auto handle = buffer_pool_->acquire(size_bytes);
+        if (handle.buffer) return handle.buffer;
         // 池 acquire 失败（OOM 等）：告警已由池打出，此处回退直接创建尝试一次
         print(MES::_war, "<NN_Compute> 缓冲池 acquire 失败（{}B），回退直接创建", size_bytes);
     }

@@ -547,10 +547,10 @@ namespace directx12 {
         // （实测 0xC0000374 堆损坏）。锁序：本池 m_pool_mutex 单层，不与其它锁嵌套
         //（obtain_raw 内部 OOM 救援走 *_locked 变体，避免同一线程重入）。
 
-        AI::network::gpu::gpu_tensor acquire(size_t size_bytes) override {
-            AI::network::gpu::gpu_tensor t;
+        rhi::buffer_handle acquire(size_t size_bytes) override {
+            // T10.2（G3）：池只产出 RHI 通用句柄；主机镜像/元素计数由调用方（AI 层）自备
+            rhi::buffer_handle t;
             t.element_count = size_bytes / sizeof(float);
-            t.host_data.resize(t.element_count, 0.0f);
 
             dx12_staging_buffer* raw = nullptr;
             {
@@ -572,8 +572,8 @@ namespace directx12 {
             return t;
         }
 
-        void release(AI::network::gpu::gpu_tensor buf) override {
-            // 显式归还：与 gpu_tensor 析构触发的删除器语义一致
+        void release(rhi::buffer_handle buf) override {
+            // 显式归还：与 buffer_handle 析构触发的删除器语义一致
             // （若仍有其他副本共享 buffer，仅在最后引用释放时真正回池）
             if (buf.buffer) {
                 buf.buffer.reset();

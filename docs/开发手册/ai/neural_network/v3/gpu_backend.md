@@ -1,0 +1,490 @@
+# v3/gpu_backend
+
+> 模块文件：`v3/compile/gpu_device_plan.*`（T10.3 已落地）、`v3/run/gpu_executor.*`（T10.3 已落地）、`include/AI/neural_network/gpu/gpu_operator.h`（复用 v1 GPU 模板）、`include/rhi/device.h`（设备能力，T10.2 扩展）；验收探针 `tests/ai/neural_network/v3/probe/t10_3_gpu_exec.cpp`（目标 `t10_3_gpu_exec`），数据探针 `tests/ai/neural_network/v3/probe/t10_gpu_probe.cpp`
+> 职责：V3 推理的 GPU 后端口径与承诺——**设备能力查询面、后端选择与回退语义、fp32/fp16 两档容差门（含良态 ULP 与双参考）、回退位级承诺、fp16 覆盖矩阵、显存口径、已知缺口**。T10.2 已回填设备能力与回退语义的实现细节（§2、§3.2）；T10.3 的单帧 GPU 执行器已落地（§11）。
+> 交叉链接：[exec_plan.md](./exec_plan.md)、[executor.md](./executor.md)、[parity.md](./parity.md)、[memory_plan.md](./memory_plan.md)、[bitmap.md](./bitmap.md)
+> 命名空间：`AI::neural_network::v3`（执行侧）/ `AI::neural_network::gpu`（算子 GPU 模板）/ `rhi`（能力与回退）
+> 构建目标：`mylib_ai_neural_network_v3_executor`（+ T10.3 新增 GPU 执行器）；用例 `test_gpu_parity_*`（T10.4）；探针 `t10_gpu_probe`（`EXCLUDE_FROM_ALL`，不进 ctest）
+> 依据：T10 方案 §1 G2/G5/G6/G7/G8 与 §4（`docs/compose/plans/2026-11-18-t10-dx12-gpu-execplan.md`）；数据来自 2026-11-20 T10.0 探针实测（**19:48 最终批**，含 T10.0b 修复后 dense；日志 `build/t10_probe_logs/`）与用户 2026-11-20 裁定
+
+## 目录
+
+- [1. 定位与生效范围](#1-定位与生效范围)
+- [2. 设备能力查询 API](#2-设备能力查询-api)
+- [3. 后端选择与回退语义](#3-后端选择与回退语义)
+- [4. 容差门（fp32 / fp16 两档）](#4-容差门fp32--fp16-两档)
+- [5. 回退位级承诺](#5-回退位级承诺)
+- [6. fp16 覆盖矩阵](#6-fp16-覆盖矩阵)
+- [7. 显存口径](#7-显存口径)
+- [8. 已知缺口](#8-已知缺口)
+- [9. 运行与取证](#9-运行与取证)
+- [10. 残余风险与待裁定](#10-残余风险与待裁定)
+- [11. T10.3 单帧 GPU 执行器（已落地）](#11-t103-单帧-gpu-执行器已落地)
+
+## 1. 定位与生效范围
+
+| 项 | 口径 |
+|---|---|
+| 覆盖范围 | **只做推理**（`PlanVariant::infer`）。训练 GPU（反向/梯度缓冲/训练→保存→推理闭环）为三期，不属本章承诺 |
+| 后端范围 | **DX12 单后端**。GL 记「能力不足、暂不接」（§8.2）；VK 保留注册但不是 AI compute 的候选（§8.3） |
+| 输入契约 | 只消费 `const ExecPlan&`：节点序 / 块数 / 槽位 / 输出全部来自 plan，GPU 路径不改变计划的数值语义 |
+| 位级口径 | CPU 通道仍**位级**（T9 铁律：`memcmp==0`）；GPU 通道按 §4 容差门；**回退到 CPU 的节点与「全 CPU」逐字节一致**（§5） |
+| 验收真源 | 13 个注册表算子键（`registry::Registry::operator_keys()`），与 [parity.md](./parity.md) 的覆盖集合同源 |
+
+## 2. 设备能力查询 API
+
+**T10.2 已落地（2026-11-20）**：新增「结构化能力字段 + 可扩展能力键 + 后端可用性探测」三层查询面，与既有 `supports_feature`（图形特性表）互补。`device_info` 既有字段（name/workgroup/SSBO/显存）语义与位置不变（仅追加，向后兼容）。
+
+### 2.1 API 面
+
+| 能力项 | API / 实现 | 语义 | 无 DX12 机器 |
+|---|---|---|---|
+| 后端可用性（注册≠可用） | `rhi::context_factory::probe_backend(type)`（`include/rhi/context.h:303`）/ `probe_backends()`（`:360`）→ `rhi::backend_attempt`（`:212`） | 真实走 create → initialize → shutdown；`available() == registered && created && initialized`，`reason` 为失败原因 | `available()==false` + reason（未注册 / 创建失败 / initialize 失败） |
+| 结构化能力 | `device::get_device_info()` → `rhi::device_info`（`include/rhi/device.h:35`） | 新字段 `backend`（`:50`）、`feature_level`（`:53`）、`feature_level_name`、`fp16_device_support`、`fp16_shader_compiler_available`、`fp16_native_available`（`:63`）、`compute_queue_count` | 缺省 0/false = 未知（不虚报） |
+| `feature_level` | DX12 `D3D12_FEATURE_FEATURE_LEVELS` 显式候选数组（`include/rhi/directx12/dx12_device.h:472`）；编码 `major*10+minor`（12_2 ⇒ 122，0=未知） | 低于 12_0 的平台不得进 GPU 计划 | 0 |
+| adapter 真名 | `dx12_context::get_selected_gpu_name()`（DXGI `GetDesc1` 选择名），空则按 `ID3D12Device::GetAdapterLuid` 枚举 DXGI 适配器匹配（`include/rhi/directx12/dx12_device.h:447`） | 设备自证、性能取证的机型记录 | 空串 |
+| fp16 三层 | `fp16_device_support` = `D3D12_FEATURE_D3D12_OPTIONS4.Native16BitShaderOpsSupported`（`include/rhi/directx12/dx12_device.h:493`）；`fp16_shader_compiler_available` = DXC cs_6_2 预检 `probe_dx12_native_fp16`（`include/rhi/directx12/dx12_device.h:496`）；`fp16_native_available` = 两者交集 | 区分「设备/驱动支持」与「DXC 可用」，避免把编译链可用误当设备可跑（§6） | false |
+| compute queue | `compute_queue_count`（DX12 三队列实现取 `dx12_context::get_compute_command_queue()`，`include/rhi/directx12/dx12_device.h:501`） | 独立 compute 队列数（0=无/未知） | 0 |
+| `max_storage_buffer_size` | GL `GL_MAX_SHADER_STORAGE_BLOCK_SIZE`；DX12 无 GL 式 SSBO 上限，上报硬件单资源地址上限 `2^MaxGPUVirtualAddressBitsPerResource - 1`（`include/rhi/directx12/dx12_device.h:510`；本机 40 bit ⇒ 1099511627775） | 大图切分预算（消费方 `compute_context::max_tile_elements` 仍以 16M 元素兜底封顶） | 0 |
+| `dedicated_video_memory` | DXGI adapter desc（按 LUID；`include/rhi/directx12/dx12_device.h:459`），GL 走 NVX/monitor | 显存预算 | 0 |
+
+### 2.2 可扩展能力键（与 `supports_feature` 的分工）
+
+`device::supports_capability(key)`（`include/rhi/device.h:232`，非纯虚、默认按 `get_device_info()` 派生，后端可覆写）：
+
+| key | 判定 |
+|---|---|
+| `fp16_native` / `fp16_device` / `fp16_compiler` | 对应 `device_info` 的三个 fp16 字段 |
+| `compute_queue` | `compute_queue_count > 0` |
+| `feature_level_12_0` / `feature_level_12_1` / `feature_level_12_2` | `feature_level >= 120 / 121 / 122` |
+| `ssbo_size_reported` / `vram_reported` | 对应字段已上报（> 0） |
+| 其它（含空串） | false（不虚报） |
+
+**分工纪律**：`supports_feature(key)` 仍是**图形特性表**（固定 10 项，`dx12_features` 为唯一基准、表外 false；防漂移守卫 `tests/rhi/test_rhi_dx12.cpp` 的 `supports_feature_matches_dx12_features_table`）；fp16 / feature level / compute queue **不是**图形键，走 `supports_capability` / `device_info`，不得混入图形表。
+
+### 2.3 实测（2026-11-20 本机）与门
+
+`test_device_caps` 打印的 `[CAP]` 行：
+
+```
+[CAP] device_info: backend=3 name="NVIDIA GeForce RTX 5060 Laptop GPU" feature_level=122 (12_2) fp16_native=1(dev=1,compiler=1) compute_queue=1 ssbo=1099511627775 vram=8281653248 sysmem=0
+```
+
+RHI 设备选择日志同步打印 `caps=adapter="…" feature_level=12_2 fp16_native=1(dev=1,compiler=1) compute_queue=1 ssbo=… vram=…`（§3.2）。
+
+**用例**（`tests/rhi/test_device_caps.cpp`，目标 `test_device_caps`，`tests/rhi/CMakeLists.txt:66`）：
+
+| 用例 | 断言 |
+|---|---|
+| `device_info_fields_present_and_in_range`（`:50`） | backend==dx12；adapter 名非空且 ≠ 旧占位串；`feature_level >= 120` 且编码/名字合法；fp16 三层自洽（真机全 1）；`compute_queue_count >= 1`；SSBO/显存 > 0；既有字段仍合理 |
+| `supports_capability_matches_device_info`（`:102`） | 每个能力键与 `device_info` 逐项一致；未知键 false；图形表 `supports_feature("fp16_native"/"feature_level_12_0"/"compute_queue")` 仍 false |
+| `probe_backend_reports_availability`（`:133`） | `probe_backend(dx12).available()`；未注册后端 available()==false 且 reason 非空；`probe_backends()` 含 dx12 且可用 |
+| `buffer_handle_shape`（`:171`） | G3 通用句柄：空句柄 / `element_count` / `size_bytes()` 语义 |
+
+**无 DX12 机器**：`test_device_caps` 打印 `[SKIP] no dx12 (feature_level unavailable)` 并 **exit 77**（CMake `SKIP_RETURN_CODE 77`，`tests/rhi/CMakeLists.txt:67`），不静默、不算失败。**2026-11-20 裁定 d** 的分级：**对拍/bench 类硬失败**（非 0 退出）、**普通单测 skip(77) 并打印原因**（§10 第 2 行）。该分支未在无 GPU 机器实测（本机为 DX12 真机）。
+
+## 3. 后端选择与回退语义
+
+### 3.1 T10.2 前的事实（C9）与修复落点
+
+| 事实 | 锚点/来源（HEAD = 提交基线 `d9425474`；标「工作树」者仅存在于未提交开发态） | T10.2 现状 |
+|---|---|---|
+| 平台优先级（只看注册表、不试 initialize）：HEAD Win `directx12 → opengl`，**无 vk 位**；`vulkan` 位是并行 C8 会话在工作树新增，不属于 T10.2 | HEAD 版 `include/rhi/context.h`（`select_backend`，priority = `{dx12, opengl}`） | 工作树现状 Win `directx12 → vulkan → opengl`（`include/rhi/context.h:282`）；vk 位归属并行 C8 会话，不随 T10.2 变化 |
+| `auto` 候选：HEAD Win `{dx12, gl}` + 已注册后端尾部追加 | HEAD 版 `create_with_fallback`（candidates = `{dx12, opengl}`） | 工作树现状 `{dx12, vulkan, gl}` + 尾部追加（`include/rhi/context.h:523`）；**auto 的 vk 位随并行 C8 会话变化，AI compute 恒 `excluded={vulkan}` 不受影响** |
+| `preferred=directx12` 候选只有 `{directx12, opengl}`（**天然不含 vk**） | `include/rhi/context.h:538` | 不变 |
+| **C9 开发期语义**：已注册 `vulkan` 创建/initialize 失败 ⇒ **不回退、直接抛 `rhi_error`** | **仅存在于未提交的工作树开发态**（`git log -S vk_no_fallback` 零提交；T10.1 审计时位于候选循环内），不属于 HEAD 基线 | **已删除**：**代码树**（`include/`、`src/`、`tests/`）零命中（`git grep -n "vk_no_fallback" -- include/ src/ tests/` 无输出；文档自身提及该 token 不计）；逐候选 `create`/`initialize` 均 try/catch，失败记 reason 后 `continue`（`include/rhi/context.h:428` 起），不再有按后端的特判 |
+| `set_frame_count` 基类默认 false；仅 DX12 override | `include/rhi/context.h:143` | 不变（G5 不扩 GL） |
+
+⇒ 修复前（并行 C8 会话已把 vk 位插到 gl 前）：auto 链为 `{dx12, vulkan, gl}`，已注册的 vk create/initialize 失败会抛 `rhi_error` 且**不回退**，GL 次选被挡路，且该异常会穿出 `compute_context::initialize`（旧调用点不在任何 try/catch 内）。修复后：vk 失败只记一行原因、后续候选照常尝试、异常不穿出边界；AI compute 仍显式 `excluded={vulkan}`。
+
+### 3.2 T10.2 落地行为（已实现）
+
+1. **AI compute 显式排除 vk**：`compute_context::initialize` 传 `excluded={vulkan}`（`include/AI/neural_network/compute/compute_context.h:78`），日志打 `vk=placeholder(excluded)`；失败路径仍固定追加 `gl=deferred(capability)`（`:105`），成功路径**仅在最终后端不是 OpenGL 时**追加 `gl=deferred(capability)`（`:118`，避免无 DX12 机器实际选中 GL 时自相矛盾）；vk 仍保留图形能力与注册。
+2. **候选链与回退（单一实现）**：`create_with_fallback(preferred, excluded)` / `create_with_fallback_or_throw(...)` / `select_with_report(...)` 共用 `select_with_report`（`include/rhi/context.h:421`）：
+   - 逐候选：excluded ⇒ 记 `excluded by caller` 跳过 → 未注册 ⇒ 记「未注册」跳过 → `create` try/catch → `initialize` try/catch（失败 `shutdown` 后**继续下一候选**）；
+   - 成功：返回已 initialize 的上下文（不再有「已注册 vk 失败即抛」分支）；
+   - 全部失败：`create_with_fallback` 返回 nullptr（保持旧「不抛」契约）；`create_with_fallback_or_throw` 抛 `rhi_error`，文案含候选链与逐候选原因（`include/rhi/context.h:546`）。
+3. **异常边界**：`compute_context::initialize` 对选择期异常 try/catch，降级 `available()==false`（不穿出到 AI 调用方）；`last_error_` 带逐候选原因。
+4. **设备选择日志（一行；成功与失败都有）**：`<RHI> 设备选择: backend=… candidates=[…] failures=[…] caps=adapter="…" feature_level=… fp16_native=1(dev=1,compiler=1) compute_queue=1 ssbo=… vram=…`（`include/rhi/context.h:565` 的 `log_selection` / `:589` 的 `capability_summary`）；全部失败为 `<RHI> 设备选择失败: backend=none candidates=[…] failures=[…]`。
+5. **用例**（`tests/rhi/test_rhi_fallback_matrix.cpp`；目标 `test_rhi_fallback_matrix`，`tests/rhi/CMakeLists.txt:60`；假后端模拟，不建真实设备）：
+
+| 用例 | 覆盖 |
+|---|---|
+| `fallback_no_vk_throw`（`:121`） | dx12 初始化失败 + vk 已注册但 initialize 失败 + gl 可用 ⇒ **不抛、不选 vk、回退 gl**；报告逐候选原因可读 |
+| `vk_excluded`（`:181`） | 不排除时 vk 会被选中（证明排除开关必要）；排除后绝不选 vk、报告记 `excluded` |
+| `dx12_preferred_excludes_vk`（`:209`） | 候选链 = `{dx12, gl}`（无 vk）；dx12 失败回退 gl、可用则选 dx12 |
+| `all_fail_throws_with_reasons`（`:242`） | 全失败：no-throw 版 nullptr；`or_throw` 抛错且文案含候选链/名称/原因 |
+| `unregistered_recorded`（`:278`） | 未注册候选记录原因并继续 |
+
+6. **既有 vk 用例同步**：`tests/rhi/test_rhi_register_fallback.cpp` 第 ⑤ 段由「vk 失败必须抛」改为「vk 失败不抛、报告可读、全失败才抛」；本机 vk `initialize()` 实际成功（Vulkan 设备可建），因此该段走成功分支并断言「只注册 vk 时选中 vk」——AI 侧排除由 `test_rhi_fallback_matrix` 的 `vk_excluded` 覆盖。
+
+### 3.3 回退链（目标行为）
+
+```
+preferred=directx12
+  → initialize 成功            ⇒ GPU 计划可用（backend=directx12）
+  → DX12 不可用（未注册/初始化失败）
+       → 不进入 GPU 计划 ⇒ 整计划走 CPU（backend=cpu），并计数 gpu_plan_fallback=1
+  → 单节点 GPU 失败（无核/抛异常）⇒ 该节点回退 CPU + 计数（§5），计划其余节点不受影响
+```
+
+不引入「DX12 失败再试 GL」的二级回退：GL 能力不足（§8.2），回退目标就是 CPU。
+
+**与 RHI 通用工厂的区别（避免误读）**：RHI 的 `preferred=directx12` 候选链仍含 opengl（`{dx12, gl}`，历史语义），因此 `create_with_fallback(directx12)` 在 DX12 不可用时会**返回一个 gl 上下文**（`available()==true`、`backend=opengl`）。T10 的 GPU 计划**只认 `backend == directx12`**：T10.3 执行器在 `compute_context::backend() != directx12` 时整计划走 CPU（`gpu_plan_fallback=1`），GL 一律记 `gl=deferred(capability)`。
+
+## 4. 容差门（fp32 / fp16 两档）
+
+### 4.1 度量定义（避免口径歧义）
+
+| 量 | 定义 |
+|---|---|
+| `max_abs` | 全元素 `|got − ref|` 最大值 |
+| `max_ulp` | **朴素** ULP 距离：`|map(ref) − map(got)|`，`map` 为 fp32 位型的单调映射（跨 0/负数正确；实现 `tests/ai/neural_network/v3/test_op_parity_common.h:39`）。**全元素**取最大 |
+| `ulp@X` | 只在 `|ref| ≥ X` 的元素上取最大 ULP（分档 `1e-3 / 5e-2 / 5e-1`） |
+| `max_rel` | 全元素 `|got − ref| / max(|ref|, ε)` 最大值（诊断，恒不设门） |
+| 良态 | `|ref| ≥ 5e-2`（近零元素跨 0 时 ULP 指数差可达 2^24 级，无统计意义） |
+
+### 4.2 门（用户 2026-11-20 裁定，不得调整）
+
+**验收层级（用户 2026-11-20 22:50 裁定 a：容差门只卡算子级）**：**官方门 = T10.4 的 13 键逐算子对拍**；链级（整网 37 层）只在 `max_abs` 上延续同一门，ULP 子门不下放到链级。
+
+| 层级 | 档 | `max_abs` | ULP | 实测 |
+|---|---|---|---|---|
+| **算子级**（官方门，T10.4 13 键） | **fp32** | `≤ 1e-4` | **良态 `max_ulp ≤ 256`**（`|ref| ≥ 5e-2`）；**朴素 `max_ulp` 只打印不设门** | 最差 `max_abs` **8.34e-7**（`dense@(4,256)`，余量约 **120×**）；良态 `max_ulp` **92**；朴素 `max_ulp` **6,017,893**（全部来自近零元素） |
+| **算子级** | **fp16** | `≤ 5e-3` | **ULP 只打印不设门**（同批 `ulp@5e-2` 1.77e5~2.36e5、`ulp@5e-1` 1.87e4~2.48e4；`max_rel` 到 0.52） | 最差 `max_abs` 2.36e-3（`conv2d` fp16-B）；`max_rel` 0.51(fp16-A) / 0.52(fp16-B) |
+| **链级**（整网 37 层，T10.3） | **fp32** | **仍设门 `≤ 1e-4`** | **`max_ulp` 只作诊断、不设门** | `max_abs` 4.959e-05(ONNX) / 5.7e-05(JSON) ⇒ PASS；链级良态 `max_ulp` 2848/2176 ⇒ 只记录 |
+| **链级** | **fp16** | **不设链级门、不承诺**（只记录 + 计数） | 只打印 | 全链累积 **0.25** ≫ 5e-3 ⇒ 记录，**不作门** |
+
+**为什么链级不设 ULP 门（用户 2026-11-20 22:50 裁定 a）**：在 `|ref| = 5e-2` 处 256 ULP ≈ **9.5e-7** 绝对误差，比 `max_abs ≤ 1e-4` 这条门**紧约 100×**——两条子门在链级彼此不自洽（T10.3 首次把算子级门套到链级时暴露）。链级 `max_abs` 仍设门（fp32 `≤1e-4`）；fp16 按算子级口径不走链级门。若日后要链级 ULP 门，须改 ULP 定义/阈值（口径变更，另立裁定），不在 T10.3 内做。
+
+**为什么 fp16 只按算子级验收（用户 2026-11-20 22:50 裁定 b）**：fp16 的**算子级** `max_abs ≤ 5e-3` 是唯一稳定可判的量（探针实测最差 2.36e-3），ULP 只打印、双参考以 CPU fp32 判定（§4.3）；**链级 fp16 不承诺**——实测全链累积到 **0.25**，只记录 + 计数，不当门；要链级 fp16 需先有混合精度策略（哪些层留 fp32），**另立任务**。
+
+> **批次标签与文件时间戳的差异**：`build/t10_probe_logs/t10_gpu_probe.log` 的 mtime 为 **2026-11-20 20:06:48**——dense 质量轮以同值复跑覆盖了 19:48 批写出的文件，其 `[THRESH]`/`[SUM]` 数值与 19:48 批**逐字一致**；本章继续按「19:48 批」标注取数批次，不因文件时间戳改变。
+
+### 4.3 双参考（已定）
+
+- **fp16 档同时打印两个参考**：`ref_cpu_fp32`（CPU fp32 全链）与 `ref_gpu_fp32`（同一输入走 GPU fp32 轨）。
+- **判定以 `ref_cpu_fp32` 为准**（`max_abs ≤ 5e-3`）。
+- `ref_gpu_fp32` 只作诊断：两者差值用于把误差归因到「fp16 存储/计算」还是「GPU fp32 基线本身」。
+
+### 4.4 报告表列（T10.4 必须逐行打印）
+
+`op_key | track(fp32/fp16-A/fp16-B) | backend | max_abs | max_ulp | ulp@5e-2 | max_rel | ref_cpu_fp32_max_abs | ref_gpu_fp32_max_abs | 判定(PASS/FAIL/SKIP)`
+
+任一 `FAIL` 行 ⇒ 进程非 0。`SKIP` 行必须带原因串（例：`conv_bn_silu 显式拒绝 fp16 存储`）。
+
+## 5. 回退位级承诺
+
+**承诺**：某个节点回退到 CPU 时，其计算走的就是 V3 现 CPU 路径（同一 `op->forward` / `op->forward_multi`），因此**同一输入下「回退档」与「全 CPU 档」逐字节相等**。
+
+| 场景 | 承诺 | 取证 |
+|---|---|---|
+| 节点无 GPU 核/不支持该 dtype | 回退 CPU，`memcmp==0` vs 全 CPU | 回退档报告行 `memcmp_fail=0` |
+| GPU 调用**抛异常**（如着色器编译失败） | **降级为「该节点回退 CPU + 计数」**，不崩、不把整帧判失败 | 计数列 `gpu_exception_fallback_nodes` + 该节点 `memcmp==0` |
+| GPU 返回 `failure`（显存不足/核内自检失败） | 同上，回退 + 计数（`gpu_fail_fallback_nodes`） | 同上 |
+| 整计划进不了 GPU | 计划整体走 CPU，`gpu_plan_fallback=1` | 报告行与 plan 头 |
+
+**禁止事项**：不得把 GPU 容差（`1e-4` / `5e-3`）作为缺省参数带进 CPU 路径；CPU 路径的位级断言不因 GPU 引入而放宽。
+
+## 6. fp16 覆盖矩阵
+
+native fp16 源全仓只有 `conv2d`（含 gemm 路径）与 `dense`；其余键没有 native 变体。
+
+| op_key | native fp16 源 | fp16 档处理 | 探针实测（2026-11-20 19:48 批） |
+|---|---|---|---|
+| `conv2d` | 有（GLSL + HLSL native） | 双轨（A/B） | fp16-A `max_abs` 2.32e-3 / fp16-B 2.36e-3 |
+| `dense` | 有（GLSL native + T10.0b 补的 9 个手写 HLSL；native fp16 只有 forward） | 双轨（A/B） | 六行（2 shape × 3 轨）全 `OK`：fp32 `max_abs` 2.38e-7/8.34e-7、fp16-A 1.10e-3/2.01e-3、fp16-B 9.62e-4/2.13e-3 |
+| `conv_bn_silu` | **无，且显式拒绝**（`src/AI/neural_network/operators/conv_bn_silu_operator.cpp:338`） | 走 fp32 + 计数 `fp16_unsupported_keys` | `SKIP`（3 档） |
+| 其余 10 键 | 无 | 走 fp32 + 计数（其中 `dfl_anchor` 编译期折叠、无算子执行 ⇒ `N/A`） | fp16-A 其余键全部 `OK`（无 native 源 ⇒ A 轨 = fp32 算 + fp16 存）；`dfl_anchor` 为 `N/A` |
+
+**两轨必须显式钉住**（否则 DXC 可用时 A 轨自动选 native，A/B 同值）：
+
+| 轨 | 钉法 | 含义 |
+|---|---|---|
+| fp16-A | `rhi::fp16_legacy_fp32 = true`（或 env `RHI_FP16_LEGACY_FP32=1`） | fp32 算 + fp16 存（路线 A） |
+| fp16-B | `rhi::g_dx12_native_fp16_avail_override = 1` | 强制 DXC native（路线 B） |
+
+**断言**：同一键的 A/B 两行 `max_abs` 不得恒等（恒等 ⇒ 轨道未生效，FAIL）；`fp16_native_keys == {conv2d, dense}`；`fp16_unsupported_keys ⊇ {conv_bn_silu}`。
+
+## 7. 显存口径
+
+`plan.memory` 对 office **恒为 0**：两个前端不传 shape（`src/AI/neural_network/v3/compile/lower.cpp:348` 的图输入 value、`:366` 的节点输出 value 都不带 shape）⇒ 槽全 `dynamic`、`peak_bytes=0`、`arena_bytes=0`；[memory_plan.md](./memory_plan.md) §5 已承认「lowering 未做形状传播时全部按动态登记」。
+
+⇒ 显存验收**三路并列**，任何单路都不作结论：
+
+| 路 | 取法 | 已知偏差 |
+|---|---|---|
+| 实测 | `compute_context::query_vram()` 前后差（`include/AI/neural_network/compute/compute_context.h:232`） | 含 DX12 池的 2 幂分桶与暂存池开销 |
+| 池 | `compute_context::buffer_pool()`（`include/AI/neural_network/compute/compute_context.h:192`）→ `stats_summary()`（`include/rhi/buffer_pool.h:162`） | **`bytes` 只含 free+pending，不含活跃缓冲** ⇒ 不能当峰值 |
+| 几何 | 按 config/connections 推算输入 + 输出 + 权重 | 单帧 ≈7.8 MB、两帧 ≈15.6 MB（1×3×640×640 conv2d 用例：输入 4.7 MB + 输出 3.1 MB + 权重 896 B） |
+
+### 7.1 显存三路实测落盘（2026-11-21，T10.4 第 3 部分）
+
+探针：`build\tests\Release\neural_network\t10_gpu_probe.exe --child=vram`（exit=0、3.1 s；输入 conv2d 1×3×640×640，**探针自身口径、不是 office bench 单帧**）。原行：
+
+```
+[VRAM] plan.memory.peak_bytes=0 arena_bytes=0 slots=2 （两前端不传播 shape ⇒ peak 不可用于显存口径）
+[VRAM] 几何: 输入=4.7 MB 输出=3.1 MB 权重=896 B ⇒ 单帧≈7.8 MB 两帧≈15.6 MB
+[VRAM] 参考（方案审计值，office 640 输入）: 输入 1×3×640×640=4,915,200 B；单帧 plan 值级峰值≈13,107,200 B；两帧≈26,214,400 B；权重 12,677,104 B
+[VRAM] before                 total=7476346880 used=17256448 (16.46 MB) pct=0   pool: created=0 reused=0 pending=0 free=0 bytes=0
+[VRAM] after-frame1           used=51736576 (49.34 MB)                          pool: created=5 pending=1 bytes=16777216
+[VRAM] after-frame2           used=81162240 (77.40 MB)                          pool: created=8 pending=1 free=2 bytes=41943040
+[VRAM] after-release          used=81162240 (77.40 MB) 不回落                   pool: created=8 pending=2 free=2 bytes=46137344
+```
+
+> **摘录与口径注**：①上块为**摘录**——探针对每条 `before/after-frame1/after-frame2/after-release` 状态分 `used` 与 `pool` 两行打印（此处并作一行），`参考` 行是方案审计值（`13,107,200 B ≈ 13.1 MB`、`26,214,400 B ≈ 26.2 MB`，十进制 MB）。②★ 本节的 **4.2× / 3.9× 是探针 `conv2d 1×3×640×640` 的几何口径**（几何单帧 7.8 MB / 两帧 15.6 MB），**不要直接套 office plan 的 13.1 MB / 26.2 MB 参考值**（那是方案审计的 plan 值级峰值，不是本次实测量；`plan.memory.peak_bytes=0` 仍不可作口径）。
+
+| 路 | 实测（`before → frame1 → frame2 → release`） | 读法 |
+|---|---|---|
+| 实测（`query_vram` used） | **16.46 → 49.34（+32.88）→ 77.40（+28.06）→ 77.40 MB（释放后不回落）** | 含池的 2 幂分桶与暂存开销；**不回落**＝驻留到池上限 |
+| 池（`stats_summary().bytes`） | **0 → 16.78 → 41.94 → 46.14 MB**；`created=8 pending=2 free=2` | `bytes` 只含 free+pending、不含活跃缓冲 ⇒ **不能当峰值**；`46.14 MB` 是释放后驻留 |
+| 几何 | 单帧 ≈**7.8 MB**、两帧 ≈**15.6 MB** | 输入 4.7 + 输出 3.1 + 权重 896 B |
+
+**倍率**：实测单帧 `+32.88 / 7.8 = ` **4.2×**；两帧累计 `+60.94 / 15.6 = ` **3.9×**。
+
+**口径红线**：`plan.memory.peak_bytes=0`（office 两前端不传 shape）⇒ **不得用 plan 值验收或做预算**。**预算口径**：显存预算按「几何推算 × 4」估，并接受「释放后驻留至池上限」（上一版记的「≈几何 4× / 池驻留 46 MB」即本表的取整表述，数值以本表为准：单帧 **4.2×**、两帧 **3.9×**、释放后 `used` 77.40 MB 不回落、池 `bytes` 46.14 MB）。
+
+## 8. 已知缺口
+
+### 8.1 dense（T10.0b 已修复；余三类遗留）
+
+**已修复（2026-11-20 19:45–19:46）**：`dense` 现走**手写 HLSL**，不再经 GLSL→HLSL 翻译。`include/AI/neural_network/gpu/shaders/dense_shader.h:409` 起新增 **9** 个 `k_dense_*_hlsl`——fp32 forward 在 `:409`，反向三核 bwd_input/bwd_weight/bwd_bias 在 `:443`/`:476`/`:509`，fp16-A 同四核在 `:537`/`:589`/`:636`/`:677`，native forward 在 `:711`；四个 `pick_shader` 调用点改按 `ctx.backend() == rhi::backend_type::directx12` 选源（`src/AI/neural_network/operators/dense_operator.cpp:401-409`/`:574-580`/`:625-631`/`:675-681`，判后端在 `:407`/`:580`/`:631`/`:681`）。19:48 探针批复跑：`dense` 六行（2 shape × 3 轨）全 `OK`。
+
+**修复前症状（保留作根因记录）**：四调用点都传 `/*dx12=*/false`、`dense_shader.h` 无 HLSL，DX12 收到 GLSL ⇒ 翻译把 `[numthreads]` 挂到**首个资源声明**上（`layout(local_size_x = 256) in;` 被就地改写成 `[numthreads(256, 1, 1)]`，而该行位于 buffer 声明之前；翻译器实现见 `include/rhi/directx12/dx12_shader.h:587` 的就地 `replace` + 删尾随 `in;`）⇒ fxc 报 `(3,33) error X3000: syntax error: unexpected token ':'`；`GpuOperator` 不捕获该异常 ⇒ 生产路径同样 `0xC0000409` 终止进程（探针 19:06 批被整进程终止）。
+
+| 遗留 | 内容 | 处置 |
+|---|---|---|
+| ① 反向无长期回归 | DX12 的 `dense` 反向三核只做了 `pick_shader` 改判与源码核对；`test_gpu_dense` 的 DX12 反向回归**未纳入长期门**（T10.1 文档轮未构建、未跑 ctest） | T10.3 开工前跑 `ctest -R "^test_gpu_dense"`；T10.4 把 dense 反向纳入 GPU 对拍报告 |
+| ② fp16 native 只有 forward | `k_dense_forward_fp16_native_hlsl` 存在；反向三核只有 fp16-A（fp16 存 + fp32 算），**无 native 反向** | 记「部分覆盖」；反向 fp16 native 不在 T10 范围 |
+| ③ 翻译器未修 | 未改 GLSL→HLSL 翻译器 ⇒ 其它算子若把 `layout` 写在首个资源声明前仍可能踩 | `attention` 的 4 个 dense-着色器调用点即同型（`src/AI/neural_network/operators/attention_operator.cpp:108`/`:162`/`:209`/`:257` 仍传 `/*dx12=*/false` 且 hlsl 实参是 GLSL）；另有既有失败 `test_rhi_dx12` 2 例（`(3,34)`/`(3,37)`）同根因，2026-11-20 裁定 c 已列为**既有失败豁免**（方案 §1.2）；是否单开一轮修翻译器仍是开放项（见方案 §10-2） |
+
+### 8.2 GL：能力不足、暂不接
+
+T10 **不做 GL**。三条缺口（审计结论）：
+
+1. **`set_frame_count` 未实现**：基类返回 false（`include/rhi/context.h:143`），只有 DX12 override（`include/rhi/directx12/dx12_context.h:626`）。
+2. **无三队列 / 无跨队列按帧在飞衔接**：GL 队列层没有 DIRECT/COMPUTE/COPY 的按帧登记。
+3. **多帧在途未验证**：单帧 compute+fence 已具备（`begin_batch` `include/rhi/compute_shader.h:245`、`end_batch_submit` `:297`、`deferred` `:316`、`wait_deferred` `:332`，8 帧槽），但「多帧并发正确性」无实测。
+
+后续补 GL 能力时，必须先补上面三条再谈纳入。
+
+### 8.3 VK：占位，不进 AI compute
+
+工厂已返回真实 `vk_context`（`include/rhi/vulkan/vk_backend.h:114`，`vkGetPhysicalDeviceFeatures2` 填 features），但设备接口仍有 **9 处 `not_implemented`**：`create_shader` / `create_pipeline_layout` / `create_graphics_pipeline` / `create_compute_pipeline` / `create_command_pool` / `create_descriptor_pool` / `create_swapchain` / `create_render_pass` / `create_framebuffer`（`include/rhi/vulkan/vk_device.h:187` 至 `:238`）⇒ AI compute 跑不了。T10.2 已修 C9（§3.2）：vk 失败不再挡路、不抛穿；AI compute 仍显式排除 vk（`vk=placeholder(excluded)`，§3.2），通用图形工厂的 auto 顺序保持 vk 位。
+
+### 8.4 AI 路径整体未接三队列（不是 GL 独有问题）
+
+所有后端上，AI 批处理都走软实现 `gl_submitter`：`compute_shader` 的帧槽 `frame_slot` 内队列是默认构造（`include/rhi/compute_shader.h:1750` → `include/rhi/command_queue.h:609` 的 `gl_submitter`）；`dx12_submitter` **只在 tests 构造**；DX12 侧文档明示「生产批处理路径（compute_shader 的 `batch_queue_`）仍走 `gl_submitter`」（`include/rhi/directx12/README.md:345`）。
+
+⇒ 表述纪律：这是 **AI 路径**的缺口，不得写成「GL 与 DX12 三队列的差距」。T10 不改队列层。
+
+## 9. 运行与取证
+
+```
+# ① 探针（设备矩阵 + 13 键 × 3 轨 + inflight + 显存；不进 ctest）
+cmake --build build --config Release --target t10_gpu_probe
+build\tests\Release\neural_network\t10_gpu_probe.exe
+#   子进程日志：build/t10_probe_logs/child_*.log；汇总行 [SUM] rows=… child_fail=…
+
+# ② 13 键对拍（T10.4 已落地；13 键双向集合断言）——一次跑 4 个 target：
+cmake --build build --config Release --target test_gpu_parity_ops test_gpu_parity_fp16 test_gpu_parity_fallback test_gpu_dense_backward_dx12
+ctest --test-dir build -C Release -R "^test_gpu_parity|^test_gpu_dense_backward_dx12" --output-on-failure
+#   4/4 Passed、13.45 s（首跑）/ 13.71 s（修复后复跑，2026-11-21 13:46 批次）；无 DX12 ⇒ [SKIP] 无可用 GPU 上下文 + exit 77
+
+# ②a T10.3 单帧 GPU 执行器（已落地；EXCLUDE_FROM_ALL，不进 ctest）
+cmake --build build --config Release --target t10_3_gpu_exec
+build\tests\Release\neural_network\t10_3_gpu_exec.exe both     # office ONNX+JSON + 13 键分流
+build\tests\Release\neural_network\t10_3_gpu_exec.exe keys     # 13 键分流矩阵
+build\tests\Release\neural_network\t10_3_gpu_exec.exe fp16     # fp16-A / fp16-B 两轨
+build\tests\Release\neural_network\t10_3_gpu_exec.exe inflight # 顺序两帧
+build\tests\Release\neural_network\t10_3_gpu_exec.exe syn      # 合成权重诊断档（ULP 归因）
+
+# ②b T10.2 设备能力 / 回退语义用例（已落地）cmake --build build --config Release --target test_device_caps test_rhi_fallback_matrix
+build\tests\Release\rhi\test_device_caps.exe          # CAP 行 + 能力键/探测断言；无 DX12 ⇒ [SKIP] exit 77
+build\tests\Release\rhi\test_rhi_fallback_matrix.exe  # fallback_no_vk_throw 等 5 个回退矩阵用例
+build\tests\Release\rhi\test_rhi_register_fallback.exe # C9 段已改：vk 失败不抛、全失败才抛
+
+# ③ 性能（两干净窗；--device rhi vs --device cpu）
+build\bin\Release\...\bench_inference_v1v2.exe --device rhi
+#   取证：[BENCH-ENV] backend=… adapter=… driver=… ；powercfg /getactivescheme 窗前后各一次
+```
+
+### 9.1 `test_gpu_*` 测试矩阵、全量 ctest 与第 3 部分性能取证（2026-11-21，T10.4 第 1/2/3 部分）
+
+**第 1 部分现状（31 条批次）**：31 个 `test_gpu_*` target **全部构建**（构建前 30 target/17 exe；T10.4 第 1 部分**补齐 13 个未构建 target 的 Release 构建**——HEAD 上这 13 个 target 均已定义，缺的是 exe（**17 exe → 31 exe**）——+ **1 个新增孤儿 target** `test_gpu_backward_routing`（HEAD 无 target，补后 **30 → 31 target**）⇒ **31 target/31 exe**；三条测试缺陷与 CMake 配方修复见方案 §6 T10.4），第 1 部分全量 `ctest -R "^test_gpu_"` 登记 31 条（第 2 部分新增 4 个 parity target 后现为 35 条，见下）。全量结果（31 条批次）：
+
+| 项 | 结果 |
+|---|---|
+| `ctest -R "^test_gpu_" --output-on-failure` | **29 Passed / 2 Failed**（Total **920.12 s**，= 2026-11-21 **12:13 批次**；12:45 复核批次为 908.61 s，批次相关、属环境波动，只作诊断） |
+| DX12 臂 | **全绿**（含 13 键 GPU 用例与 `test_gpu_cpu_benchmark_dx12`） |
+| GL 侧失败 ①（2026-11-21 首现、未定性）：`test_gpu_batch_norm_fp16` 的 `bn_inference_on_vs_cpu_gl` | `n=8192 max_ratio=1.39491 超限=500/8192`——bound≈8.7e-5，实际误差≈**1 个 half ulp**；同 target 其余 8 例（含 DX12 原生 fp16）全过 |
+| GL 侧失败 ②（2026-11-21 首现、未定性）：`test_gpu_cpu_benchmark`（GL **训练**臂） | loss 第 0 轮 28.879 → **245.57** 平台化，`rel<0.5` / `gpu.last<gpu.first-1.0` 失败；**同断言**在 `test_gpu_cpu_benchmark_dx12` 通过（367 s）。GL 设备实测 `AMD Radeon(TM) 610M` |
+| 豁免依据 | 两例均按方案 §1 G5「GL 能力不足、暂不接」+ T10 **不含 GL 训练**（训练 GPU 属 T10.5 三期）豁免；方案 §1.2 已登记证据行（**2026-11-21 全量 ctest 首现、根因未定性**：9/9 台账未区分 Release/Debug，不能排除并行会话 GL/rhi 未提交改动或 GL 设备差异）；**仍须在 ctest 汇总里如实列出**（29/2 全照登） |
+
+**第 2 部分（13 键对拍）已落地（2026-11-21）**：新增 **4 个 ctest target**——`test_gpu_parity_ops`（13 键 × {fp32, fp16-A, fp16-B} + 12 行回退档 + 13 键双向集合断言）、`test_gpu_parity_fp16`（A/B 钉轨 + `fp16_native_keys`/`fp16_unsupported_keys` 计数断言）、`test_gpu_parity_fallback`（混合计划真实回退 / 失败回退计数 / DXC 不可用）、`test_gpu_dense_backward_dx12`（dense 反向 64 轮无漂移）。`ctest -C Release -R "^test_gpu_parity|^test_gpu_dense_backward_dx12"` ⇒ **4/4 Passed、13.45 s（首跑）/ 13.71 s（修复后复跑）**（13.45 s = 实现轮批次，13.71 s = 修复轮 13:46 复跑批次 `build/t10_4_fixp_ctest_final.log`；断言强度修复见 §11.5）；`ctest -N -R "^test_gpu_"` 现登记 **35** 条（= 第 1 部分 31 + 本轮 4）。实测摘要：13 键 `probe_key_set=13 tested=12 skipped=0 na=1 union=13`（双向集合断言 PASS）；表行 `PASS=43 FAIL=0 SKIP=1 N/A=1`、回退档 **12 行全 `memcmp=0`**；fp32 worst `max_abs=8.345e-7`（`dense@(4,256)`）/良态 ULP **92**；fp16-A worst **2.096e-3**、fp16-B worst **2.135e-3**（均 ≤5e-3）；`PINNED_OK`、`fp16_native_keys={conv2d,dense}`、`fp16_unsupported_keys={conv_bn_silu}`。dense 反向 64 轮：`|last-first|=0`、`span=0`、`increasing_steps=0/63`、`∇x bit_same_as_first=64/64`、前向 worst `9.53674e-7`。细节与 13 键逐行表见 [parity.md](./parity.md) §12。
+
+**bench 只作诊断、不作性能门证据**：两个 bench 合计占全量 **≈876 s**（`test_gpu_cpu_benchmark` 509 s + `test_gpu_cpu_benchmark_dx12` **367.44 s**，与总耗时 920.12 s 同批读数）；**批次说明**：`920.12 s / 509 s / 367.44 s` = **2026-11-21 12:13 批次**，`908.61 s / 494.75 s / 369.92 s` = **12:45 复核批次** ⇒ **批次相关、属环境波动，只作诊断，不作 §8 性能门证据**；其中 dx12 臂单跑 367 s，且测量窗口不干净 ⇒ 性能证据按方案 §8 的「两干净窗 + `[BENCH-ENV]` 取证」另做，**`test_gpu_cpu_benchmark_dx12` 的耗时不作性能门证据**。
+
+**bench 的运行目录**：两个 bench 用仓库根相对路径加载 `examples/ai_cli/tools/res/datasets/123.ndjson`，`add_test` 必须带 `WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}`（`tests/ai/neural_network/CMakeLists.txt`，另有 `TIMEOUT 1800`）；缺省 cwd 下会以 `NDJSON 文件不存在` 硬失败。**同一约束适用于第 3 部分的 `bench_inference_v1v2`**：它同样以仓库根相对路径取资产 ⇒ 手工跑时 `WORKING_DIRECTORY=仓库根`，否则硬失败。
+
+**第 3 部分（性能取证）已落地（2026-11-21）**：两干净窗 office bench（W2/W3）+ 显存三路（§7.1）。证据 = `build/t10_4_bench_env.txt`（电源/常驻进程/逐窗臂时长与退出码/口径限制/显存原行）、`build/t10_4_bench_summary.txt`（逐臂 fps/e2e/比值/VERDICT 原行解析）；逐臂表与相对值全表在方案 `docs/compose/plans/2026-11-18-t10-dx12-gpu-execplan.md` §6 T10.4「第 3 部分已完成」块。
+
+**命令**：`bench_inference_v1v2.exe --graphs office --tiers real,latency --frames 30 --latency-frames 200 --rounds 1 --warmup 10 --round-warmup 2 --input-hw 160 --assert`（RHI 臂仅追加 `--device rhi`；每窗 4 臂交替 `cpu_1 → rhi_1 → cpu_2 → rhi_2`）。开窗前做过陈旧 exe 定向重建（只重建该 target、未改源码/CMake）。
+
+**作废窗与作废理由（重做 2 次才拿到两干净窗）**：
+
+| 窗 | 时间 | 结果 |
+|---|---|---|
+| W1 | 13:52:33–14:07:24 | **作废：厂商软件自切电源方案**——Turbo→Silent 自切 3 次（13:56:46 / 14:00:23 / 14:04:01），且 14:00:27 的 cpu2 起点实测 Silent ⇒ 按方案 §8 作废 |
+| W1b（重做 #1） | 14:08:03–14:29:24 | **作废：热漂移**——同窗两组相差 1.8–2.1×（latency V1 `e2e_p50` 235.7→312.6 ms、real V1 6.94→3.28 fps） |
+| W2（重做 #2） | 14:29:58–14:46:26 | **干净窗 A**：300 s 冷却、每臂前后 `build_procs=none`、电源采样全 Turbo（1 次回钉） |
+| W3 | 14:47:09–15:02:57 | **干净窗 B**：与 W2 同协议（1 次回钉） |
+
+**两干净窗结论**（同窗相对值）：
+- **V1 走 GPU＝正收益**：RHI/CPU real **1.52–1.82×**、latency `e2e_p50` **0.50–0.63×**（延迟更低）；
+- **V2 走 GPU＝负收益**：RHI/CPU real **0.54–0.70×**，且 RHI 臂内 `V2/V1` 的 latency `e2e_p50` **1.60–2.12×**（更差）⇒ RHI 臂 `throughput_v2_over_v1` 仍 FAIL（既有现象，本轮不改阈值）；
+- **V3 臂恒 CPU**：`run_v3_round` 的执行体是 `v3run::Session`、bench 内无 `GpuExecSession`，`tests/ai/neural_network/bench_inference_v1v2.cpp:1411` 的 `[BENCH-ARM-STATE]` 硬编码 `device="CPU"` ⇒ V3 的 RHI/CPU ≈0.94–1.01 只是同一 CPU 路径的重复测量，**本 bench 给不出 V3 的 GPU 相对值**（缺 V3 GPU 臂，转方案 §10 挂账第 10 条）；
+- **退出码**：W2 CPU 臂 exit 2（`throughput_v2_over_v1=2.327 / 2.294 需 ≥2.5`）、W3 CPU 臂 exit 0（`2.565 / 2.544` PASS）；四窗 RHI 臂全 exit 2（V2 两项 FAIL）。
+
+**`[BENCH-ENV]` 原行（`tests/ai/neural_network/bench_inference_v1v2.cpp:375` RHI 档 / 同文件第 394 行 CPU 档）**：
+
+```
+[BENCH-ENV] backend=CPU cpu_brand="AMD Ryzen 9 9955HX 16-Core Processor" hw_threads=32 physical_cores=16 pool_core_threads=32 simd_gemm=AVX-512 avx512=1
+[BENCH-ENV] backend=RHI(DX12) available=1 adapter="NVIDIA GeForce RTX 5060 Laptop GPU" driver="unknown(AMD Radeon(TM) 610M)" hw_concurrency=32 debug_layer="OFF"
+```
+
+**口径缺口**：①`[BENCH-ENV]` **不含电源方案字段** ⇒ 电源证据以 `build/t10_4_bench_env.txt` 的 `powercfg /getactivescheme` 逐窗记录为准（开窗前显式切 Turbo `6fecc5ae`、收尾恢复 Silent）；②`driver` 取到的是 `unknown(AMD Radeon(TM) 610M)`——DXGI 版本匹配未按名字命中即回退**首适配器**（同文件第 355–357 行），而实际 DX12 适配器是索引 1 的 RTX 5060 ⇒ **该字段不可信、不得作驱动版本证据**；③bench 不输出显存（源码无 vram / `query_vram` / `stats_summary`）⇒ 显存走 §7.1 的既有探针。
+
+### 9.2 性能：已知负结果（不是门，2026-11-21）
+
+**demo 编译预算 `budget` 4 → 32 的负结果**：单帧 **3158 → 3055.5 ms（≈1.03×，tests 同目标同输入差值法）⇒ 实质无提速**；线程扫描 8/16/32 全平；CPU 单帧 3.08 s ≈ **2.8 GFLOPS**（yolov8n 单帧 ≈8.7 GFLOP ÷ 3.08 s；R9 9955HX fp32 140 GFLOPS 口径 ≈2%）、DX12 单帧 0.42 s ≈ **21 GFLOPS**（同口径 ≈0.2%；该 0.42 s 为 demo GPU 臂观测值，**非 bench 口径**——同目录 bench 臂 4.47 s/帧含 111 次逐节点对拍开销）。**来源补注**：`140 GFLOPS` = **用户提供的 R9 9955HX fp32 理论值，仓内无源码出处**；`0.42 s/帧`（DX12）= **demo GPU 臂观测（质量轮临时检查点，非 bench 口径）**。⇒ 瓶颈不在 bitmap 列块并行上限，须先 per-node 剖析（CPU wall + DX12 timestamp）再定优化面。**该结论登记为已知事实**，方向与范围见方案 §10「下一专项：执行器性能（未立项，T10 之后另开会话）」；本手册不据此改任何门。
+
+**skip 约定**：无可用的 GPU 上下文时，**实际输出**为 `[SKIP] 无可用 GPU 上下文: <last_error>` 并以 **exit 77** 结束（探针 `tests/ai/neural_network/v3/probe/t10_gpu_probe.cpp:1673-1675`；汇总处再打印 `[SKIP] 无可用 GPU 上下文（DX12/GL 均不可用）⇒ 退出码 77`，`:1832-1835`）。T10.4 的 GPU 用例**沿用同一串与同一退出码**（新约定，替换早先草案里的 `[SKIP] no dx12`）。T10.2 的 `test_device_caps` 按自身口径打印 `[SKIP] no dx12 (feature_level unavailable)` 并 exit 77（CMake `SKIP_RETURN_CODE=77`，见 §2.3）。该分支已实现，但**未在无 GPU 机器上验证**（见 §10 第 2 行）。
+
+## 10. 残余风险与待裁定
+
+| # | 项 | 状态 |
+|---|---|---|
+| 1 | 显存实测约为几何 4×、释放后池驻留 | 已计入预算口径（§7），不接受「按 plan 值验收」；**实测值已精确落盘**（§7.1：单帧 4.2×、两帧 3.9×、释放后 `used` 77.40 MB 不回落、池 `bytes=46.14 MB`） |
+| 2 | 无 DX12 机器的行为 | **已裁定（2026-11-20 d）**：对拍/bench 类**硬失败**（非 0 退出、不产出报告行）；普通单测 **skip(77)** 并打印原因。T10.2/T10.0 的 skip 分支已按此实现（`test_device_caps` 打印 `[SKIP] …` + `return 77`，CMake `SKIP_RETURN_CODE=77`；探针沿用 `[SKIP] 无可用 GPU 上下文: <last_error>` + exit 77，§9）。**仍缺**：无 GPU 机器的真机验证（本机为 DX12 真机） |
+| 3 | 验收机型/驱动固定 | **已裁定（2026-11-20 e）**：固定本机 `NVIDIA GeForce RTX 5060 Laptop GPU` + 当前驱动；每轮 bench/对拍必须落 `[BENCH-ENV]`（adapter/driver）取证；**换机则旧数据作废重测**。仅「驱动版本登记到哪份台账」未定 |
+| 4 | 性能两干净窗的时长/重复次数/进程黑名单 | 协议细目**仍未裁定**；**2026-11-21 已按临时协议取到两干净窗**（每窗静置 300 s ≥ 60 s 下限、4 臂交替、1.5 s 电源采样 + 回钉、`build_procs=none` + 电源全 Turbo 为干净判据），见 §9.1 第 3 部分与方案 §6 T10.4 |
+| 5 | `attention` 同型缺口 | 记录在案（§8.1），不在 T10 范围；dense 的 HLSL 已可直接复用（只需把 4 个调用点的 `dx12` 实参与 hlsl 实参改对） |
+| 6 | **链级 ULP 是否设门、链级 fp16 是否设门** | **已裁定（2026-11-20 22:50）**：①容差门**只卡算子级**——官方门 = T10.4 的 13 键逐算子对拍；链级（整网 37 层）`max_abs` 仍设门（fp32 ≤1e-4；fp16 按算子级口径不设链级门），**链级 `max_ulp` 只作诊断、不设门**（理由：5e-2 处 256 ULP ≈ 9.5e-7，比 1e-4 门紧约 100×，两条子门在链级不自洽）。②**fp16 只按算子级验收**（`max_abs ≤5e-3`、ULP 只打印、双参考以 CPU fp32 判定）；**链级 fp16 不承诺**（实测累积到 0.25），只记录 + 计数，不当门；混合精度策略**另立任务**。落点：§4.2 层级表、§11.4 |
+| 7 | 链级 fp16 混合精度策略（哪些层留 fp32） | **未立项**；须先补 T10.4 的算子级门再谈（§4.2 裁定 b） |
+
+> 原第 5 行「`dense` 补不上时的 GPU 占比措辞」已随 T10.0b 落地**关闭**（§8.1：dense 六行全 `OK`，不存在「补不上」分支）。
+
+## 11. T10.3 单帧 GPU 执行器（已落地）
+
+> 落地时间：2026-11-20（实现轮）。代码：`include/AI/neural_network/v3/{compile/gpu_device_plan.h,run/gpu_executor.h}` + `src/AI/neural_network/v3/{compile/gpu_device_plan.cpp,run/gpu_executor.cpp}`；验收探针 `tests/ai/neural_network/v3/probe/t10_3_gpu_exec.cpp`（目标 `t10_3_gpu_exec`，`EXCLUDE_FROM_ALL`、不进 ctest）。方案 §6 T10.3 的质量门逐条取证见本节末表。
+
+### 11.1 后端字段：进 plan、不进 hash
+
+| 项 | 实现 | 为什么不直接扩 `OperatorDesc::backends` |
+|---|---|---|
+| `PlanNode::backend` | `include/AI/neural_network/v3/compile/exec_plan.h`（`"cpu"`/`"dx12"`，空 = cpu） | — |
+| 编译期判定 | `src/AI/neural_network/v3/compile/compile.cpp`：`gpu_backends` 含 `dx12` **且** 该节点位图整数 `cost > 0` ⇒ `dx12`，否则 `cpu`（成本模型纯整数，跨进程确定） | — |
+| 能力声明 | `registry.h` 新增 `OperatorDesc::gpu_backends`；`lower.cpp` 的 `gpu_capable_key()` 登记 v1 有 GPU 入口的 **12** 键（`activation/batch_norm/c2f/concat/conv2d/conv_bn_silu/dense/detect_head/max_pool2d/silu/sppf/upsample`；`dfl_anchor` 无入口） | `backends` 进 `RuleSetVersion` 快照（`src/AI/neural_network/v3/registry/registry.cpp:243-245`），而 `rule_set_version` 进 `canonical_json` ⇒ **扩 `backends` 会改所有 plan_hash**，直接违反 G7。故与 `block_kernel_kind`/`shared_state` 同口径：新字段不入快照，`backends` 原样保留 `{"cpu"}`；`registry.cpp` **零改动** |
+
+**实测（2026-11-20，本机 RTX 5060 Laptop / DX12 12_2）**：
+
+- `test_plan_repro` **4/4 PASSED**，`[repro] plan_hash=dc1972e3b1876bbb`（合成图基线不变）；
+- office ONNX 与 JSON 同一注册表 + `thread_budget=4`：两臂 `plan_hash=bb0067336ec62d80`（= 方案台账 parity 注册表值）；
+- 字段级不变性：同一 plan 把全部节点 `backend` 改成 `"cpu"` → `bb0067336ec62d80`、全改 `"dx12"` → `bb0067336ec62d80`，且 `canonical_json()` 中**不含** `"backend"` 键 ⇒ `INVARIANT_OK`；
+- 另两值复核（**改动后重新链接**的 `run_yolov8.exe`，mtime 22:09:48）：demo `--v3 --entry onnx --model yolov8n-office --threads 4` 与 `--entry json --model yolov8n-office-old` 均 `plan_hash=041c8bda42cf7007`（`rule_set_version=680b0be2f26cef6b`，未变）；`test_frontend_json` 的 `[json] plan_hash(nofuse)=9e329b572655bcbb`（既有 exe 复核）。加上 `registry.cpp` **零改动** + 新字段不进快照，RuleSetVersion 逐字节不变 ⇒ 三值均不受本改动影响。
+
+### 11.2 后端计划与帧结构
+
+| 项 | 口径 |
+|---|---|
+| `build_gpu_device_plan(plan)` | 只认 `compute_context::backend() == directx12`；否则整计划 CPU（`gpu_plan_fallback=1`）。逐节点路由：`plan_backend` / `exec_backend` / `arity` / `multi_entry`（arity>1）/ `gpu_entry`（`GpuOperator` 且 `supports_gpu()`）/ `reason`（`gpu_plan_fallback(...)`、`plan_backend=cpu`、`no_gpu_entry`） |
+| 设备自证 | `GpuDevicePlan::device_summary` 一行：`backend=directx12 adapter="NVIDIA GeForce RTX 5060 Laptop GPU" feature_level=12_2 fp16_native=1(dev=1,compiler=1) compute_queue=1 ssbo=1099511627775 vram=8281653248` |
+| 帧结构 | **GPU 槽 = `plan.memory` 槽号**：每槽一份 `Tensor`（CPU）+ 一份 `GpuTensor`（GPU），`slot_of_value_` 由 `plan.memory.slots` 建，别名复用沿用计划；无第二套编号 |
+| 权重 | `upload_weights()` 在 `bind_weights` 之后调用一次：逐节点 `set_compute_device(RHI)` + `warm_prologue_params(LayoutKind::image)`；帧内不再上传、跨帧共享（office 实测 `weight_resident_nodes=37`，帧内 0 次权重上传） |
+| 帧数据承载 | GPU 节点成功后把 `ComputeOutput::gpu`（**返回值**）`share_buffer()` 写进该槽，并下载一份 CPU 镜像（逐节点对拍/回退消费者/最终输出用）。**不读 `gpu_output_cache_`**：证据命令必须含未跟踪文件——`git grep -n --untracked "gpu_output_cache" -- src/AI/neural_network/v3 include/AI/neural_network/v3`（等价 `rg -uu`）只回 **3 条注释**（`include/AI/neural_network/v3/run/gpu_executor.h:13`、`src/AI/neural_network/v3/run/gpu_executor.cpp:9`、`src/AI/neural_network/v3/run/gpu_executor.cpp:355`，均为「禁止读/不读」的注释），**v3 树内仅注释提及、无代码读取**。旧的 `git grep`（不带 `--untracked`）对本轮 4 个未跟踪新文件是盲区，零命中不构成证据 |
+
+### 11.3 分流、回退与异常降级（可证计数）
+
+`GpuFrameStats` 逐项计数（`run::GpuExecSession::run_frame` 返回值）：
+
+| 计数 | 含义 | office ONNX 实测 | office JSON 实测 |
+|---|---|---|---|
+| `single_device_calls` | 走 `forward_device` 的节点调用数 | 32 | 32 |
+| `multi_device_calls` | 走 `forward_multi_device` 的节点调用数 | **5**（4×`concat` + 1×`detect_head`，与 plan 中 arity>1 节点数一致） | **5** |
+| `gpu_nodes` / `cpu_nodes` | 结果由 GPU 产出 / 实际走 CPU 路径 | 37 / 0 | 37 / 0 |
+| `gpu_plan_fallback` | 整计划未进 GPU | 0 | 0 |
+| `no_gpu_entry_nodes` | 计划级 CPU 节点（无入口/未选 dx12） | 0 | 0 |
+| `gpu_exception_fallback_nodes` | GPU 调用**抛异常** ⇒ 该节点回退 CPU | 0 | 0 |
+| `gpu_fail_fallback_nodes` | GPU 返回 `failure`/空输出/下载失败 ⇒ 回退 CPU | 0 | 0 |
+| `gpu_internal_cpu_nodes` | 算子内部返回 CPU 结果（自身回退） | 0 | 0 |
+| `weight_resident_nodes` / `downloads` | 权重驻留节点数 / 帧内激活下载 | 37 / 37 | 37 / 37 |
+
+**13 键分流自证**（`t10_3_gpu_exec keys`，逐键最小计划）：`concat`、`detect_head` 走 `multi_device`，其余 10 个可执行单输入键走 `single_device`；按键分类为 **11 单输入 + 2 多输入**，运行期计数 **single=10 / multi=2**——差额 1 为 `dfl_anchor`（编译期常量折叠、无算子实例与节点，**0 次派发**，记 N/A）。任务书写的 `single==11` 只在「按键分类」口径成立；运行期不可能为 11（dfl_anchor 不执行）。
+
+**回退位级承诺（实测）**：`[MEMCMP] 回退档(整计划 CPU，backend 全 cpu) vs 全 CPU Interpreter: outputs=1 bytes=4838400 memcmp=0`（ONNX 与 JSON 两臂同值）；`fallback_rows=0 fallback_not_bitwise=0`。
+
+**异常降级（R5）**：GPU 分支 `try/catch` 覆盖 `std::exception` 与 `...`；抛异常 / `failure` / 空输出 / 下载失败四类统一落到同一 CPU 回退（同一 `Tensor&` 调 `op->forward` / `forward_multi`）并按类计数，**绝不崩**；回退路径自身再抛异常才是帧失败（`V3R1003`，回退没有下一档）。
+
+### 11.4 实测：office 两前端（2026-11-20，`t10_3_gpu_exec`）
+
+```
+build\tests\Release\neural_network\t10_3_gpu_exec.exe [onnx|json|both|keys|syn|fp16|inflight]
+```
+
+| 项 | ONNX | JSON |
+|---|---|---|
+| `[PLAN]` | `plan_hash=bb0067336ec62d80` nodes=37 `peak_bytes=0` | 同值（两前端同 IR 同计划） |
+| 设备自证 | `[CAP] backend=3 adapter="NVIDIA GeForce RTX 5060 Laptop GPU" feature_level=122 (12_2) fp16_native=1(dev=1,compiler=1) compute_queue=1` | 同 |
+| 逐节点 fp32（max_abs） | 最差 **4.959e-05**（`detect_head`），门 ≤1e-4 ⇒ **PASS**（约 2× 余量） | 最差 **5.7e-05** ⇒ **PASS** |
+| **终输出** GPU vs CPU | `max_abs=4.959e-05` ⇒ **PASS**（`memcmp≠0`，GPU 档不承诺位级） | `max_abs=5.7e-05` ⇒ **PASS** |
+| 逐节点 fp32（良态 `ulp@5e-2`） | 最差 **2848**（`conv2d` n03；其后 `batch_norm` n04 2847、`detect_head` n36 2688），门 ≤256 ⇒ 超门 **37/37** 行（整网全超） | 最差 **2176**（`detect_head`），超门 **34/37** 行 |
+| 逐节点 `max_ulp`（朴素） | 只打印（1.7e9 级，全部来自近零元素） | 同 |
+| 回退 vs 全 CPU | `memcmp=0`（4,838,400 B） | 同 |
+| 单帧 inflight=2（顺序两帧） | 帧 1 `max_abs=5.0e-5`、帧 2 `4.2e-5`；帧 1 结果在帧 2 之后仍同值（e1 不变）；帧 1 vs 帧 2 参考 `max_abs=7.94`（两帧确实不同） | — |
+| fp16-A / fp16-B | 两轨**不恒等**（`0.251915` vs `0.257774`）⇒ 钉轨 OK；全链 `max_abs` **0.25**（链级 fp16 **不设门、不承诺**，只记录 + 计数，见下）；两轨各 1 个节点 GPU 失败回退 | — |
+| 合成权重诊断档（`syn`，±0.245） | 最差 max_abs **4.0e-6**、ULP@5e-2 最差 **446**（仅 `detect_head` 一行超 256；其余 ≤112） | — |
+
+**行数台账（实测复核）**：链级良态 ULP 超 256 的行共 **71** 条 ROW-FAIL = **37（ONNX，整网 37/37 全超）+ 34（JSON，34/37）**；JSON 未超的 3 行均在 ULP ≤256 内。
+
+**两条未达门：已由用户 2026-11-20 22:50 裁定为「诊断项」，不是门（原样落盘）**：
+
+> **裁定 a（容差门只卡算子级）**：官方门 = T10.4 的 13 键逐算子对拍；**链级（整网 37 层）`max_abs` 仍设门**（fp32 ≤1e-4；fp16 按算子级口径不设链级门），**链级 `max_ulp` 只作诊断、不设门**。理由：5e-2 处 256 ULP ≈ 9.5e-7，比 1e-4 门紧约 100×，两条子门在链级不自洽（T10.3 首次链级套用暴露）。
+>
+> **裁定 b（fp16 只按算子级验收）**：`max_abs ≤5e-3`、ULP 只打印、双参考以 CPU fp32 判定；**链级 fp16 不承诺**（实测累积到 0.25），只记录 + 计数，不当门；混合精度策略另立任务。
+
+⇒ 本节上面两行「良态 ULP 2848/2176」「链级 fp16 0.25」按裁定**改为诊断记录**；`max_abs` 两臂（4.959e-05 / 5.7e-05 ≤1e-4）与 fp16 算子级 2.36e-3（≤5e-3）仍是门且 **PASS**。留存的口径分析（不改数值）：
+
+1. **良态 ULP（诊断）**：探针的 92 是在 T10.0 的合成权重 + 该批数据上取的；office **真实权重**下绝对误差 ~1e-5（37 层链累积；首层 `conv2d` 单点已 832——输入与权重逐位相同，纯算子级），在 `|ref|≈5e-2` 的小幅值元素上换算即 800~2800 ULP。合成权重档把同一链条压到 ≤446（仅最后 `detect_head` 超门）⇒ 该量对**数据幅度/相消**高度敏感，不是实现缺陷指标（`max_abs` 有 2× 余量、回退档位级一致）。
+2. **链级 fp16（诊断）**：探针是**单算子**档（最差 2.36e-3）；office 全链 fp16 存储经 37 层累积到 0.25 ⇒ 按 §6 的「部分覆盖 + 算子级双参考」验收；链级 fp16 若要可用，须先有「混合精度策略（哪些层留 fp32）」，另立任务。
+
+### 11.5 T10.3 质量门逐条状态
+
+| 门 | 状态 | 证据 |
+|---|---|---|
+| office ONNX/JSON 在 DX12 跑通 + 设备自证 | **PASS** | 两臂 `[PLAN] plan_hash=bb0067336ec62d80`、`[DEV] available=1 backend=directx12`、`[CAP]` 行、`gpu_nodes=37/37` |
+| 按输入数分流有断言 | **PASS（口径修正）** | office：`multi_device_calls=5`（= arity>1 节点数）、`single_device_calls=32`；13 键：分类 11/2、运行期 10/2，`dfl_anchor` 折叠 N/A |
+| 逐节点 max_abs/max_ulp 打印并按 G2 判定 | **PASS（口径已裁定）**：`max_abs` 门 PASS（含终输出）；**链级良态 ULP 改为诊断**（2848/2176，只记录，不当门——裁定 a） | 见 §4.2 层级表与 §11.4 裁定；终输出 `max_abs=4.959e-05`(ONNX) / `5.7e-05`(JSON) |
+| 无 GPU 实现节点显式回退 + 计数；回退 vs 全 CPU `memcmp=0` | **PASS** | `memcmp=0`（4,838,400 B）；计数器四类齐备；office 全 GPU ⇒ 回退行 0（异常/无入口路径由 `keys` 档与 `fp16` 档实证计数） |
+| 不读 `gpu_output_cache_` | **PASS（证据命令已修正）** | `git grep -n --untracked "gpu_output_cache" -- src/AI/neural_network/v3 include/AI/neural_network/v3` 只回 3 条注释（`include/AI/neural_network/v3/run/gpu_executor.h:13`、`src/AI/neural_network/v3/run/gpu_executor.cpp:9`、`src/AI/neural_network/v3/run/gpu_executor.cpp:355`）⇒ 仅注释提及、无代码读取（见 §11.2） |
+| `plan_hash` 不变 | **PASS**（`dc1972e3b1876bbb` 4/4 + `bb0067336ec62d80` 两臂 + demo `041c8bda42cf7007` 改动后复跑 + `9e329b572655bcbb` + 字段级不变性） | 见 §11.1 |
+| `max_inflight=2` 有确定性结论 | **PASS**（顺序两帧各自正确、帧 1 不因帧 2 改变） | 见 §11.4 inflight 行 |
+| `git diff` 证明 `runtime/`、`thread_pool.*`、v1/v2 零改动 | **PASS** | `git diff --stat -- include/runtime src/runtime **/thread_pool*` 为空；本次改动仅列于 §11.1/§11.2 的 v3 文件 + 新增探针 + `src/AI/neural_network/CMakeLists.txt` 纯追加 |
+
+**T10.4 第 2 部分已补齐（2026-11-21）**：13 键逐节点报告迁入 `test_gpu_parity_ops`（官方门，见 [parity.md](./parity.md) §12）；T10.3 的三条未实测遗留**已全部补成用例并实测**（`test_gpu_parity_fallback`；`ctest -C Release -R "^test_gpu_parity|^test_gpu_dense_backward_dx12"` 4/4、13.45 s（首跑）/ 13.71 s（修复后复跑，13:46 批次））：
+
+1. **混合计划真实回退节点逐字节对拍**：A1（2 个 GPU `max_pool2d` + 1 个 `plan_backend=cpu` 的 `upsample`）整帧 vs 全 CPU `bytes=2048 memcmp=0`；A2（`concat` 有 CPU 输入 ⇒ GPU 入口本次不可执行 ⇒ `operator_internal_cpu`，回退节点在输出链上，另有 2 个 GPU 成功节点）整帧 `bytes=65536 memcmp=0`。
+2. **失败/异常降级计数**：B 档 office ONNX 37 节点 DX12+fp16 实测 `gpu_fail_fallback_nodes=1`（`gpu_exception_fallback_nodes=0`）、reason 非空、失败节点确为 `detect_head` node[36]（fp16-A/B 两轨同；原因原文见 [parity.md](./parity.md) §12.3）。**不再仅代码审查**——失败回退支已有实测计数与原因。
+3. **DXC 不可用路径**：C 档 `g_dx12_native_fp16_avail_override=0` ⇒ `dx12_native_fp16_available()==0`（`native_query=0`），输出与 legacy A 轨逐字节一致（`L_vs_A bit_equal=1`，`conv2d bytes=8192`/`dense bytes=2048`），与 native 轨不同（`L_vs_NAT bit_equal=0`）。
+
+**断言强度修复（2026-11-21 修复轮；只改 `tests/**`，修复轮检查点 `%TEMP%/dsh-checkpoints/s-9d0c736af4/T10-t10-4-parity-修复轮.md`，复跑取证 `build/tmp_logseg/_fixpr_ops.log`、`build/tmp_logseg/_fixpr_dense.log`）**：
+
+1. **`skipped` 分区改用唯一写入口 + 纯集合代数判据 + 负向自检**：整键 SKIP 只经 `mark_key_skipped()` 写入（旧 `g_skipped_keys` 声明后无人写入的死变量已消除）；覆盖判据去掉硬编码 `12` / `1`，改为 `tested ∪ skipped ∪ na == probe_key_set` + 三者两两互斥 + `|tested| + |skipped| + |na| == |probe_key_set|`；负向自检实测 `[COV-SELFTEST] full-set(期望PASS)=PASS missing-one(期望FAIL)=FAIL-detected overlap(期望FAIL)=FAIL-detected skip-move(期望PASS)=PASS skipped-store(期望PUSH)=PUSH => PASS`（`skipped-store=PUSH` = 真实调用写入口后集合增长、随即复原 ⇒ 通路可用；本套件当前无整键 SKIP 分支，`skipped=0` 是事实而非变量失效）。
+2. **13 键清单与探针代码绑定**：共享头文件 `tests/ai/neural_network/v3/t10_parity_keys.h` 为清单唯一真源——对拍侧 `kExpected` 与探针侧 `kKeys` 同源（`probe_key_set()` / `probe_key_vector()`），运行期打印 `[KEYS] bind=header kExpected=13 probe_key_set=13 dup=0 missing=0 extra=0 => SAME` 与 `[KEYS] bind=registry registry_operator_keys=13 kExpected=13 missing=0 extra=0 => SAME`，任一不符硬失败（人工同集核对取消）。
+3. **dense 长期回归把确定性变成门**：`bit_same_as_first` 由「只打印」升级为**门**（必须 64/64 逐字节相同，不稳定即 FAIL）；前向由抽样改为**每轮核对**（门覆盖 64/64，worst `9.53674e-07` ≤ `1e-4`）；`increasing_steps` 降为**诊断项**（其判定作用已被 `drift_ok` 覆盖，冗余 `mono_drift` 死判据删除）。实测汇总：`[DENSE-BWD-SUM] 前向核对次数=64/64 worst_max_abs=9.53674e-07 判定(max_abs<=1e-4 且 64/64 全覆盖)=PASS`、`∇x 逐字节稳定性: bit_same_as_first=64/64 => STABLE`。
+
+**fp16 计数口径的已知偏差（如实登记）**：`fp16_native_nodes` 是**按键分类**（`conv2d`/`dense` 命中即计），**不反映 native 实际使用**；库无「实际 native 使用」计数器（本轮禁改库）。因此 C 档不强行断言该计数 `==0`，硬判据 = `dx12_native_fp16_available()==0` + 与 legacy A 轨逐字节一致；`fp16_native_keys == {conv2d, dense}`、`fp16_unsupported_keys ⊇ {conv_bn_silu}` 是**分类集合**断言，不是「实际使用」计数。
+
+**仍待办**：fp16 失败节点（`detect_head` #36）的库侧根因归因（失败节点/原因已实测，根因未修）。**2026-11-21 第 3 部分已关闭**：①显存三路口径落盘（§7.1）；②两干净窗 GPU bench 已取（§9.1：V1/V2 的 GPU 相对值已落盘，**V3 GPU 臂缺** ⇒ 转方案 §10 挂账第 10 条；`[BENCH-ENV]` 无电源字段、`driver` 不可信 ⇒ 挂账第 11 条）。链级 ULP / 链级 fp16 已裁定为诊断（§4.2），不再是待办。
+
+**用例局限（逐条）**：见 [parity.md](./parity.md) §12.6——fp16 分类计数与库同源（非 native 实际使用证据）、A1/A2 只验路由/CPU 镜像管线、回退档同内核（承诺定义非独立对照）、`#36` 依赖 37 节点资产、A/B「至少一档」硬化、无 DX12 `skip(77)` 未真机；第 7 条「13 键清单人工同集核对」已由共享头文件 `t10_parity_keys.h` 绑定关闭（见本节上文「断言强度修复」第 2 条）。

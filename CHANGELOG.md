@@ -5,6 +5,36 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-11-21（DX12 二期推理 GPU + DEMO-UI 终端入口，可交付）
+
+> T10 二期把 V3 推理接到 DX12 真实 GPU 并补齐对拍/bench/显存口径：T10.2 rhi 通用增强（设备能力查询面 + `buffer_handle` 去 AI 依赖 + C9 逐候选回退）、T10.3 V3 GPU 执行器（单帧；编译期后端字段不入 `plan_hash`）、T10.4 13 键 × {GPU, 回退} 逐算子对拍 + 两干净窗 bench + 显存三路、D1-v3 demo 回归「真 demo」（配置面 9 项、V3 接真实相机 + 3 帧在途、原 demo 测试职能迁至 `tests/`）。最终质量轮与修复审查轮独立复核后签字 **可交付**；遗留项全部按方案 §10 挂账，未新增门、未改阈值。
+
+### ✨ Added
+
+- **feat(rhi) · T10.2 设备能力查询面**（`include/rhi/device.h` + `src/rhi_*`）：`device_info` 追加 `backend` / `feature_level(_name)` / `fp16_device_support` / `fp16_shader_compiler_available` / `fp16_native_available` / `compute_queue_count` 等结构化字段（位置与语义向后兼容），新增 `supports_capability(key)` 可扩展能力键；`buffer_pool` 与调用方改按 `rhi::buffer_handle` 收发、头文件不再 include AI `gpu_backend.h`（AI 侧在 `compute_context_vram.cpp` / `gpu_backend.cpp` 做句柄适配）
+- **fix(rhi) · C9 逐候选回退语义**（`include/rhi/context.h`）：删除开发期「vk 已注册但失败不回退、原样抛错」特判，候选循环统一 `create`/`initialize` try/catch、失败记 reason 后 `continue`；AI 路径仍显式排除 vk，图形工厂 auto 顺序保持 vk 位
+- **feat(v3) · T10.3 单帧 GPU 执行器**（`v3/compile/gpu_device_plan.*` + `v3/run/gpu_executor.*` + `exec_plan.h`/`registry.h` 后端字段）：按编译期后端字段产出 `gpu_nodes`/`cpu_nodes`/`multi_nodes` 计划，DX12 不可用时整计划回退 CPU（`gpu_plan_fallback=1`）；后端字段**不进 `canonical_json`/`plan_hash`**；逐节点回退给确定性原因
+- **test(v3) · T10.4 13 键 GPU 对拍 + 回退 + fp16 双轨**（`tests/ai/neural_network/v3/test_gpu_parity_*.cpp`、`test_gpu_dense_backward_dx12.cpp`、共享真源 `t10_parity_keys.h`）：13 键 × {fp32, fp16-A, fp16-B} 逐行报告（双参考列）+ 每键 12 行回退档 + fp16 钉轨/分类计数 + dense 反向 64 轮长期回归；`test_v3_acceptance` 承接原 demo 测试职能（`EXCLUDE_FROM_ALL`，probe 风格手工跑）
+- **feat(demo) · D1-v3 真 demo**（`examples/yolov8_demo/run_yolov8.cpp`）：V3 接真实相机、流水线级 3 帧在途（队列 3、丢最旧）、GPU 臂执行 inflight=1（启动日志固定打印该事实）；配置面 9 项；`--frames/--conf` 改严格数值解析（非法 ⇒ EXIT=2），测试开关迁至 tests 目标并明确报错指向
+- **docs · 方案/手册**：新增方案 `docs/compose/plans/2026-11-18-t10-dx12-gpu-execplan.md`；v3 手册 `demo.md`/`postprocess.md`/`acceptance.md`/`parity.md`/`gpu_backend.md` + rhi `device.md` 等同步（锚点回核 PASS）
+
+### 📊 验证
+
+- `ctest -C Release -R "^test_gpu_"` = **35 条 / 33 Passed / 2 Failed**（两例均 GL 侧、2026-11-21 全量 ctest 首现、根因未定性，按方案 §1.2 豁免；DX12 臂全绿）
+- 13 键对拍 **4/4 Passed**、13.45 s（首跑）/ 13.71 s（修复后复跑）；`probe_key_set=13 tested=12 skipped=0 na=1 union=13`、双向集合断言 `missing=0 extra=0 => SAME`；表行 `PASS=43 FAIL=0 SKIP=1 N/A=1`、回退 12 行全 `memcmp=0`
+- 数值：fp32 worst `max_abs=8.345e-7`（dense@(4,256)）、良态 `max_ulp=92`；fp16-A worst 2.096e-3、fp16-B worst 2.135e-3（≤5e-3）；`fp16_native_keys={conv2d,dense}`、`fp16_unsupported_keys={conv_bn_silu}`；dense 反向 64 轮 `|last-first|=0`、`∇x bit_same_as_first=64/64`
+- plan_hash 台账：demo `budget=32` ⇒ `3438dcde6ccf0240`；`test_v3_acceptance --threads 4` ⇒ `041c8bda42cf7007`（ALL PASSED）；合成图基线 `dc1972e3b1876bbb` 4/4
+- 两干净窗 W2/W3（电源 100% Turbo、`build_procs=none`、300 s 冷却）：V1/V2 GPU 相对 CPU 已落盘（V1 real 1.52–1.82×、V1 latency `e2e_p50` 0.519–0.625×、V2 real 0.54–0.70×）；V3 臂恒 CPU（bench 未接 `GpuExecSession`）
+- 显存三路：`before 16.46 MB → frame1 49.34 MB(+32.88) → frame2 77.40 MB(+28.06) → release 77.40 MB 不回落`；池 `bytes=46.14 MB`；几何单帧 ≈7.8 MB ⇒ **4.2× / 3.9×**；`plan.memory.peak_bytes=0` 不可作口径
+- 锚点回核：方案 298/298、`gpu_backend.md` 83/83、`parity.md` 46/46、`demo.md` 56/56、`acceptance.md` 19/19、`postprocess.md` 172/172 `MISMATCH=0`
+
+### 📌 挂账 / 注意
+
+- 挂账 9/10/11：GL 两例失败根因定性（`test_gpu_batch_norm_fp16` 的 `bn_inference_on_vs_cpu_gl`、`test_gpu_cpu_benchmark` 的 GL 训练臂，按 §1.2 豁免）；bench 补 V3 GPU 臂（`run_v3_round` 接 `GpuExecSession`）；`[BENCH-ENV]` 补电源方案与真实 NVIDIA UMD 版本（现 `driver` 回退到 DXGI 首适配器）
+- 无 DX12 机器 skip(77) 分支已实现、**未真机验证**；GLSL→HLSL 翻译器缺陷（`dx12_shader.h` 的 `[numthreads]` 就地替换）**完全挂起、近期不碰**，`test_rhi_dx12` 2 例与 `attention` 4 处维持既有豁免/缺口
+- T10.3 只交付单帧 GPU 执行器 ⇒ demo GPU 臂执行级 inflight=1（每帧 GPU 槽/算子实例克隆超出 T10 范围）；GL 能力三条缺口补齐前不进 T10 交付面
+- 两干净窗协议细目（时长/重复次数/进程黑名单）仍未定稿；`postprocess.md` 的 `ProcessorDesc` 锚点精度项与方案 D1-v3 质量门的历史句为可选清理项（非阻断）
+
 ## [Unreleased] - 2026-11-04（runtime 线程池全大核计算位图 + 物理核优先定向投递）
 
 > runtime 线程池从「全 LP 均分 + 共享队列」升级为「全大核计算位图 + 物理核优先定向投递 + 亲和性绑定」，并补 runtime/device 硬件能力查询：新增 `runtime::device::cpu_topology`（LP→物理核、处理器组、NUMA、`EfficiencyClass`、异构判定、`logical_thread_count()` 单源头）；线程池公开只读 `compute_bitmap`（`lp_class` + `lp_order`，16C32T = 0,2,…,30,1,3,…,31）、`init` 末尾 `enable_affinity=true`、主核心上限夹紧 + 核心线程单 LP 绑定 + 单线程失败重试 3 次后整机回退；任务投递改三态单原子槽分层定向（`core_load==0 → ==1 → 溢出/扩容`），旧共享队列路径完整保留为退化；每任务日志默认关闭。本机 16C32T 同二进制 ABBA 10 对配对**无劣化项**，前 16 任务落 16 个不同物理核（off 为 6）。提交 `98a5c65`（19 files，+7731/−154，本地未 push）。

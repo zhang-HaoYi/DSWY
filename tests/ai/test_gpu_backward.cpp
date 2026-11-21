@@ -138,6 +138,13 @@ void test_maxpool_backward() {
               << "  pool=" << pool_size << "  stride=" << pool_stride << std::endl;
 
     // CPU backward
+    // 口径（T10.4）：GPU 侧 `run_maxpool_backward` → MAXPOOL_BACKWARD_DX/GL 用的是
+    // **SAME padding**（`in = out*stride + k - pad`，pad = pool_size/2；见
+    // include/AI/network/gpu/shaders/pool_backward_dx.h:55-72 与同语义的
+    // pool_backward_gl.h），越界下标跳过、扫描序 (py,px) 升序、严格大于取首个最大值。
+    // 参考必须逐字复算同一窗口语义，否则 argmax 整体错位一格（旧参考按 pad=0 算，
+    // 实测 max_diff=1.74e+00）。此处**不改生产着色器**，只把参考口径对齐 SAME。
+    const int pad = pool_size / 2;
     std::vector<float> cpu_grad_input(batch * C * H * W, 0.0f);
     for (int b = 0; b < batch; b++) {
         for (int c = 0; c < C; c++) {
@@ -147,10 +154,14 @@ void test_maxpool_backward() {
                     int max_idx = -1;
                     for (int py = 0; py < pool_size; py++) {
                         for (int px = 0; px < pool_size; px++) {
-                            int in_idx = ((b * C + c) * H + oy*pool_stride+py) * W + ox*pool_stride+px;
-                            if (input[in_idx] > max_val) {
-                                max_val = input[in_idx];
-                                max_idx = in_idx;
+                            int in_y = oy * pool_stride + py - pad;
+                            int in_x = ox * pool_stride + px - pad;
+                            if (in_y >= 0 && in_y < H && in_x >= 0 && in_x < W) {
+                                int in_idx = ((b * C + c) * H + in_y) * W + in_x;
+                                if (input[in_idx] > max_val) {
+                                    max_val = input[in_idx];
+                                    max_idx = in_idx;
+                                }
                             }
                         }
                     }
@@ -331,6 +342,19 @@ void test_matmul_minimal() {
 
 int main() {
     debug::install_default_assert_handler();
+
+    // 退出期崩溃修复（T10.4，只改测试）：本单例 `compatible_gpu_manager::instance()`
+    // 是函数局部静态对象，其 atexit 析构链里有 `~dx12_command_pool → print()`。
+    // 消息子系统的 `{占位符}` 解析器表（src/message/format_engine.cpp:163 的
+    // replace_placeholders + 函数局部静态 map）也是静态对象：若它比单例**晚**构造，
+    // 就会比单例**早**析构 ⇒ 单例析构期的 print 会在已销毁的解析器表上调用空
+    // std::function ⇒ std::bad_function_call ⇒ 析构函数 noexcept ⇒ std::terminate
+    // ⇒ 进程 0xC0000409（实测崩溃帧：compatible_gpu_manager atexit dtor →
+    // ~compute_shader_dispatcher → ~dx12_command_pool → print → _Xbad_function_call）。
+    // 修法：在创建单例**之前**先走一次带 `{}` 的 print，强制解析器表先于单例构造，
+    // 于是单例先析构、消息子系统后析构，退出期日志路径安全。
+    print(MES::_inf, "[T10.4] 消息子系统预热（静态析构顺序保护）: {}", 1);
+
     std::cout << "=== GPU Minimal Sanity Tests ===" << std::endl;
 
     // 统一注册所有可用后端

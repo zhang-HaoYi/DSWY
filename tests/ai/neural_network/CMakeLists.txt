@@ -1266,6 +1266,14 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_cpu_benchmark PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_cpu_benchmark COMMAND test_gpu_cpu_benchmark)
+# T10.4：本 bench 用**仓库根相对路径**加载真实数据集
+# （tests/ai/neural_network/test_gpu_cpu_benchmark.cpp:69 `examples/ai_cli/tools/res/datasets/123.ndjson`）；
+# ctest 缺省 cwd 是 build/tests/ai/neural_network ⇒ 找不到文件而硬失败（实测
+# `NDJSON 文件不存在`）。固定 cwd=仓库根，不改任何断言/阈值。
+set_tests_properties(test_gpu_cpu_benchmark PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 1800
+)
 
 # ------------------------------------------------------------------------------
 # 两端(CPU vs DX12 GPU) 基准：30轮训练(时+loss) + 30轮推理(时)，真实单图数据集
@@ -1285,6 +1293,11 @@ if(WIN32)
 endif()
 target_compile_options(test_gpu_cpu_benchmark_dx12 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 add_test(NAME test_gpu_cpu_benchmark_dx12 COMMAND test_gpu_cpu_benchmark_dx12)
+# T10.4：同上（数据集按仓库根相对路径加载，ctest 缺省 cwd 找不到）——固定 cwd=仓库根，不动断言。
+set_tests_properties(test_gpu_cpu_benchmark_dx12 PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    TIMEOUT 1800
+)
 
 # ------------------------------------------------------------------------------
 # 训练期显存水位+缓冲池统计逐 epoch 基线探针（GL/DX12 各 30 轮，[vram-baseline] 行）
@@ -2819,5 +2832,217 @@ target_compile_definitions(test_onnx_export_multitask PRIVATE
 add_test(NAME test_onnx_export_multitask COMMAND test_onnx_export_multitask)
 set_tests_properties(test_onnx_export_multitask PROPERTIES
     TIMEOUT 900
+    SKIP_RETURN_CODE 77
+)
+
+# ==============================================================================
+# T10.0 探针（只加探针代码与数据，不改生产代码）—— 末尾纯追加。
+#
+# 独立探针可执行文件：不进 ctest（v3/probe/CMakeLists.txt 内无 add_test）、
+# 不进默认构建（目标属性 EXCLUDE_FROM_ALL，无 option、不改 CMakeCache）。
+# 定向构建/运行：
+#   cmake --build build --config Release --target t10_gpu_probe
+#   build\bin\Release\...\t10_gpu_probe.exe
+# ==============================================================================
+add_subdirectory(v3/probe)
+
+# ==============================================================================
+# D1-v3：V3 无人值守验收（从 demo 迁出的测试职能）—— 末尾纯追加，不改上方既有 target。
+#
+# 方案：docs/compose/plans/2026-11-18-t10-dx12-gpu-execplan.md §6 D1（D1-v3 节）。
+# 用户 2026-11-21 裁定：demo 回归「真 demo」（相机 + 实时显示 + 3 帧在途），原来塞在 demo
+# 里的测试职能（显式 --entry/--threads/--out、逐节点 CPU 参考对拍、T5 nc=4 合成多任务
+# IR + 七步后处理 + 时序计数）迁到本目标；与探针同一口径：
+#   - **不进 ctest**（无 add_test），**不进默认构建**（EXCLUDE_FROM_ALL，无新增 -D/option）；
+#   - 定向构建/运行：
+#       cmake --build build --config Release --target test_v3_acceptance
+#       build\tests\Release\neural_network\test_v3_acceptance.exe --entry onnx --threads 4
+#       build\tests\Release\neural_network\test_v3_acceptance.exe --entry json
+#       build\tests\Release\neural_network\test_v3_acceptance.exe --multitask --frames 3
+#       build\tests\Release\neural_network\test_v3_acceptance.exe --device dx12 [--fp16]
+#   - 链接配方照抄 v3/probe 的 t10_3_gpu_exec 块（DEPENDS + WHOLE_ARCHIVE opengl +
+#     WIN32 dx12 + if(TARGET mylib_rhi_vulkan) + SOURCE_DIR + MSVC /bigobj）。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_v3_acceptance
+    SOURCES v3/test_v3_acceptance.cpp
+    DEPENDS ai_neural_network_v3_executor ai_neural_network_v3_frontend
+            ai_neural_network_v3_processors ai_neural_network_v3 ai_neural_network
+            debug_test
+)
+set_target_properties(test_v3_acceptance PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+target_link_libraries(test_v3_acceptance PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_v3_acceptance PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_v3_acceptance PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(test_v3_acceptance PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+if(MSVC)
+    target_compile_options(test_v3_acceptance PRIVATE /bigobj)
+endif()
+
+# ==============================================================================
+# T10.4：backward GPU 路由覆盖用例（历史孤儿源文件补 target）—— 末尾纯追加。
+#
+# `tests/ai/neural_network/test_gpu_backward_routing.cpp` 自 7e43ca32（2026-09-08）
+# 起就在仓内，但从未登记过 target（`git log -S test_gpu_backward_routing -- '*CMakeLists.txt'`
+# 零提交：既无 mylib_add_executable 也无 add_test）⇒ 长期是「无 target 的孤儿源」。
+# T10.4 复核其依赖仍在（dag_trainer 的 backward 路由、`GpuOperator::run_gpu_backward`
+# /`gpu_enabled`/`set_compute_device`、`supports_gpu`、各算子构造签名），故按有效用例
+# 补 target（配方照抄邻近 test_gpu_backward_tensor：DEPENDS + WHOLE_ARCHIVE opengl +
+# WIN32 dx12 + /bigobj + add_test），不新增任何 option/缓存变量。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_gpu_backward_routing
+    SOURCES test_gpu_backward_routing.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_backward_routing PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_backward_routing PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+target_compile_options(test_gpu_backward_routing PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_backward_routing COMMAND test_gpu_backward_routing)
+
+# ==============================================================================
+# V3 T10.4 第 2 部分：每算子 GPU 对拍 + fp16 双轨 + 回退三条遗留 + dense 反向长期回归
+# （末尾纯追加；配方照邻近 test_op_parity_operators / t10_3_gpu_exec：
+#  DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12 + if(TARGET mylib_rhi_vulkan) +
+#  SOURCE_DIR + /bigobj + add_test + SKIP_RETURN_CODE 77。）
+#
+# 方案：docs/compose/plans/2026-11-18-t10-dx12-gpu-execplan.md §1 G2 / §6 T10.4；
+# 口径：docs/开发手册/ai/neural_network/v3/gpu_backend.md §4.2 / §4.4 / §5 / §6 / §9。
+# 无 DX12 机器：进程内打印 `[SKIP] 无可用 GPU 上下文: <last_error>` 后 return 77
+#（ctest SKIP_RETURN_CODE 77；与 T10.0 探针 / test_device_caps 同约定）。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_gpu_parity_ops
+    SOURCES v3/test_gpu_parity_ops.cpp
+    DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_gpu_parity_ops PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_parity_ops PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_gpu_parity_ops PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(test_gpu_parity_ops PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+target_compile_options(test_gpu_parity_ops PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_parity_ops COMMAND test_gpu_parity_ops)
+# 13 键 × {fp32, fp16-A(, fp16-B)} 算子级 GPU 对拍 + 13 键执行器回退逐字节（~数十秒）
+set_tests_properties(test_gpu_parity_ops PROPERTIES
+    TIMEOUT 900
+    SKIP_RETURN_CODE 77
+)
+
+# ------------------------------------------------------------------------------
+# fp16 双轨：A 轨 fp16_legacy_fp32=true / B 轨 native override=1（显式钉轨），
+# 断言两轨数值不恒等 + fp16_native_keys=={conv2d,dense} + unsupported⊇{conv_bn_silu}。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_parity_fp16
+    SOURCES v3/test_gpu_parity_fp16.cpp
+    DEPENDS ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_gpu_parity_fp16 PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_parity_fp16 PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_gpu_parity_fp16 PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(test_gpu_parity_fp16 PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+target_compile_options(test_gpu_parity_fp16 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_parity_fp16 COMMAND test_gpu_parity_fp16)
+set_tests_properties(test_gpu_parity_fp16 PROPERTIES
+    TIMEOUT 900
+    SKIP_RETURN_CODE 77
+)
+
+# ------------------------------------------------------------------------------
+# T10.3 三条未实测遗留：①混合计划真实回退节点逐字节 ②异常/失败降级计数实测
+# ③DXC 不可用（override=0）走 legacy fp32 轨。office ONNX 资产缺失时该子档 SKIP。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_parity_fallback
+    SOURCES v3/test_gpu_parity_fallback.cpp
+    DEPENDS ai_neural_network_v3_executor ai_neural_network_v3_frontend
+            ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_gpu_parity_fallback PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_parity_fallback PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_gpu_parity_fallback PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(test_gpu_parity_fallback PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+target_compile_options(test_gpu_parity_fallback PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_parity_fallback COMMAND test_gpu_parity_fallback)
+# office ONNX 单帧 fp16（640 输入，37 节点）+ 混合计划 + DXC 模拟：宽 TIMEOUT
+set_tests_properties(test_gpu_parity_fallback PROPERTIES
+    TIMEOUT 900
+    SKIP_RETURN_CODE 77
+)
+
+# ------------------------------------------------------------------------------
+# DX12 dense 反向长期回归：连续 64 次反向（同一权重/输入序列），逐次 max_abs≤1e-4
+# 且无单调漂移（首末误差差≤1e-5）；覆盖 fp32。
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_gpu_dense_backward_dx12
+    SOURCES v3/test_gpu_dense_backward_dx12.cpp
+    DEPENDS ai_neural_network debug_test rhi
+)
+target_link_libraries(test_gpu_dense_backward_dx12 PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_gpu_dense_backward_dx12 PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_gpu_dense_backward_dx12 PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(test_gpu_dense_backward_dx12 PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+target_compile_options(test_gpu_dense_backward_dx12 PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+add_test(NAME test_gpu_dense_backward_dx12 COMMAND test_gpu_dense_backward_dx12)
+set_tests_properties(test_gpu_dense_backward_dx12 PROPERTIES
+    TIMEOUT 600
     SKIP_RETURN_CODE 77
 )

@@ -2,7 +2,7 @@
 
 > 模块文件：include/AI/neural_network/v3/run/processors/（postprocess_types.h、postprocess_config.h、safety_zone.h、decode.h、processor.h、stream_state.h、builtin_processors.h、pipeline.h）、src/AI/neural_network/v3/run/processors/（同名 .cpp）
 > 职责：把「后处理」从执行器里的分支逻辑变成**注册表契约**（`registry::ProcessorDesc`），并用一条**顺序固定**的七步管线产出结构化候选（`FrameDocument` / `Record`）；识别侧只做第一层门控，`fire_allowed` 等三个字段归控制侧。
-> 构建目标：`ai_neural_network_v3_processors`（src/AI/neural_network/CMakeLists.txt:235）
+> 构建目标：`ai_neural_network_v3_processors`（src/AI/neural_network/CMakeLists.txt:239）
 > 阶段：**T6 第二阶段**——第 1–5、7 步无状态处理器 + 第 6 步 per-stream 时序状态处理器（含状态生命周期、有序推进、乱序/丢帧、并发契约）全部实现（见 §9）。
 > 真源（逐字对齐，不得自创字段名或阈值）：
 > - `E:\文档\work_space\python\除草机-框选-关键点模型\docs\阈值表.md` §1（后处理安全链路全部参数，含占位值与责任方）
@@ -87,12 +87,12 @@ fire_allowed = vision_pass && control_safety_check && hardware_interlock
 
 | 字段 | 语义 | 位置 |
 |---|---|---|
-| `key` | 处理器键（IR `Task.post_processor` 里声明的名字） | include/AI/neural_network/v3/registry/registry.h:204 |
-| `stage` | 管线步号 1..7；0 = 未声明（链解析拒绝） | include/AI/neural_network/v3/registry/registry.h:208 |
-| `consumes` / `produces` | 输入/输出签名（消费、产出哪些上下文与记录字段） | include/AI/neural_network/v3/registry/registry.h:210 |
-| `params_schema` | 参数 schema（`ParamSpec` 列表，与算子同一套类型） | include/AI/neural_network/v3/registry/registry.h:200 |
-| `stateful` | 有状态处理器（按 stream 隔离；同 stream 不可并发进入） | include/AI/neural_network/v3/registry/registry.h:205 |
-| `entry` | 函数入口 `ProcessorFn`；快照只记存在性 0/1（C12 无指针） | include/AI/neural_network/v3/registry/registry.h:203 |
+| `key` | 处理器键（IR `Task.post_processor` 里声明的名字） | include/AI/neural_network/v3/registry/registry.h:213 |
+| `stage` | 管线步号 1..7；0 = 未声明（链解析拒绝） | include/AI/neural_network/v3/registry/registry.h:217 |
+| `consumes` / `produces` | 输入/输出签名（消费、产出哪些上下文与记录字段） | include/AI/neural_network/v3/registry/registry.h:219 |
+| `params_schema` | 参数 schema（`ParamSpec` 列表，与算子同一套类型） | include/AI/neural_network/v3/registry/registry.h:218 |
+| `stateful` | 有状态处理器（按 stream 隔离；同 stream 不可并发进入） | include/AI/neural_network/v3/registry/registry.h:214 |
+| `entry` | 函数入口 `ProcessorFn`；快照只记存在性 0/1（C12 无指针） | include/AI/neural_network/v3/registry/registry.h:221 |
 
 快照字段写入见 src/AI/neural_network/v3/registry/registry.cpp:357（`stage`）与 src/AI/neural_network/v3/registry/registry.cpp:346（`has_entry`）。空处理器集合时该数组为空 ⇒ 未登记处理器的注册表快照与 T1–T5 逐字节一致；**登记处理器会让 `rule_set_version` 变化，这是预期行为**（§7 台账已登记）。
 
@@ -390,7 +390,7 @@ allowed_offset = min(max_offset, d - r_spot - margin - u)
 
 与方案 §1 C16 的关系：`in_flight` 帧数属执行器（T4）统计，本章的时序计数只覆盖第 6 步；二者并列输出、不互相推导。
 
-**T11/T12 实际落地（精确表述）**：`SessionStats`（include/AI/neural_network/v3/run/executor.h:100-127）**没有时序字段**，T11 也未改 `Session` 去接 store。demo 在 `v3_print_temporal_stats`（examples/yolov8_demo/run_yolov8.cpp:1862）里从本地 `PerStreamStateStore::total_counters()` 只读消费，并紧接 `v3_print_session_stats` 并列打印 ⇒ 「时序计数与执行器 stats 并列输出」是**在 demo 适配层实现的**，不是库层内置。若后续要求库层内置，需给 `Session` 增加 store 接入（改 executor 公共头，属新任务）。
+**T11/T12 实际落地（精确表述；D1-v3 更新）**：`SessionStats`（include/AI/neural_network/v3/run/executor.h:100-127）**没有时序字段**，T11 也未改 `Session` 去接 store。**D1-v3（用户 2026-11-21 裁定）把时序计数与多任务七步后处理一起迁到 tests**：`test_v3_acceptance` 在 `print_temporal_stats`（tests/ai/neural_network/v3/test_v3_acceptance.cpp:824）里从本地 `PerStreamStateStore::total_counters()` 只读消费，并在多任务用例退出时打印；demo 只在「plan 推导出多任务」时持有 store（examples/yolov8_demo/run_yolov8.cpp:2326 `v3_run_multitask_derived`），不再打印时序全表。⇒「时序计数与执行器 stats 并列输出」仍是**在调用方适配层实现的**，不是库层内置。若后续要求库层内置，需给 `Session` 增加 store 接入（改 executor 公共头，属新任务）。
 
 ## 10. 确定性、错误码与责任边界
 
@@ -436,7 +436,7 @@ allowed_offset = min(max_offset, d - r_spot - margin - u)
 
 | 项 | 结果 |
 |---|---|
-| 构建目标 | `mylib_ai_neural_network_v3_processors`（src/AI/neural_network/CMakeLists.txt:235）+ 四个用例目标（tests/ai/neural_network/CMakeLists.txt:2561 / :2580 / :2599 / :2623） |
+| 构建目标 | `mylib_ai_neural_network_v3_processors`（src/AI/neural_network/CMakeLists.txt:239）+ 四个用例目标（tests/ai/neural_network/CMakeLists.txt:2574 / :2593 / :2612 / :2636） |
 | 构建 | 库 + 四个用例目标**全部链接成功**（`test_postprocess_{decode,safety,veto,temporal}.exe`） |
 | 用例 | decode **10/10**、safety **10/10**、veto **13/13**、temporal **14/14**；四个 exe 各跑 **2 次**，stdout **SHA256 逐字节一致**、退出码 0（`p2_*_run1.out` / `p2_*_run2.out`） |
 | ctest | `ctest -R test_postprocess` ⇒ **4/4 passed**（`t6_v3_logs/p2_ctest.out`） |
@@ -493,7 +493,7 @@ allowed_offset = min(max_offset, d - r_spot - margin - u)
 
 ### 12.2 实现与取证
 
-- demo 实现：examples/yolov8_demo/run_yolov8.cpp:2143（`v3_print_det_only_candidates`，含 `--out` JSON 的 `det_only=true` / `not_applicable_steps` / NMS 参数）；入口总控 examples/yolov8_demo/run_yolov8.cpp:2443（`run_v3_demo`）；
+- demo 实现：examples/yolov8_demo/run_yolov8.cpp:2240（`v3_decode_det_only`，decode-only 解码 + 候选打印；**D1-v3 起 demo 不落盘**）；结构化落盘（含 `det_only=true` / `not_applicable_steps` / NMS 参数）在 tests 目标 tests/ai/neural_network/v3/test_v3_acceptance.cpp:634（`decode_det_only` 的 `--out` 分支）；入口总控 examples/yolov8_demo/run_yolov8.cpp:2667（`run_v3_demo`）；
 - 完整用法与字段口径见 [demo.md](./demo.md) §5（det-only 口径）与 §8（结构化候选字段）；
 - 判定责任不变：det-only 输出**只是本次运行实况**，不构成 `vision_pass`、不产生任何安全/精度结论；`fire_allowed` 的归属仍是控制侧（§10.3）。
 

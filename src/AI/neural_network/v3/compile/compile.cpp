@@ -967,7 +967,8 @@ mylib::result<ExecPlan> compile(const Ir& ir, const registry::Registry& reg,
     //    PlanFusion 同口径不入 canonical_json/plan_hash。
     // ② R2（方案 §9.3）：shared_state=true 必须带并发契约文本，否则确定性拒绝
     //    V3C1024（注册期已校验一次，此处防旁路；按 plan 节点序报节点名）。
-    for (auto& pn : plan.nodes) {
+    for (std::size_t ni = 0; ni < plan.nodes.size(); ++ni) {
+        PlanNode& pn = plan.nodes[ni];
         const registry::OperatorDesc* d = reg.find_operator(pn.op_key);
         if (!d) continue;
         if (d->shared_state && d->shared_state_contract.empty()) {
@@ -977,6 +978,16 @@ mylib::result<ExecPlan> compile(const Ir& ir, const registry::Registry& reg,
                     "）声明 shared_state=true 但注册表未给 shared_state_contract 并发契约文本");
         }
         pn.block_kernel_kind = d->block_kernel_kind;
+        // ③ T10.3：编译期后端（注册表 GPU 能力 + 成本模型）。
+        //    成本取 P5 位图的整数 cost（纯整数、跨进程确定）；cost==0 的节点无算力，
+        //    留 CPU（避免为常量/退化节点付传输）。该字段不入 canonical_json/plan_hash
+        //    （见 exec_plan.h PlanNode::backend 注释，G7）。
+        const bool gpu_capable =
+            std::find(d->gpu_backends.begin(), d->gpu_backends.end(), "dx12") !=
+            d->gpu_backends.end();
+        const std::int64_t node_cost =
+            ni < plan.schedule.size() ? plan.schedule[ni].cost : 0;
+        pn.backend = (gpu_capable && node_cost > 0) ? "dx12" : "cpu";
     }
 
     // 后置校验

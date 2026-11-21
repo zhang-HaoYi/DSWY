@@ -433,10 +433,11 @@ DEBUG_TEST_F(cmd_batch_fixture, batch_release_reacquire) {
 
     // 批内释放 out1 回池（唯一引用析构 → 入 pending 延迟退役队列，标记当前提交序号）。
     // 关键：已录制未执行的 dispatch A 仍引用该缓冲——池在批内不得把它放行复用。
-    // 注意：release 按值传参，必须 std::move 转移所有权（拷贝传参会保留 out1 自身引用，
-    // 缓冲不会真正回池，本用例将退化为空转）
+    // T10.2（G3）：buffer_pool::release 现收 rhi::buffer_handle（不再收 AI gpu_tensor）。
+    // 注意：release 按值传参，必须把 out1 的 buffer 所有权 move 进句柄（拷贝传参会保留
+    // out1 自身引用，缓冲不会真正回池，本用例将退化为空转）
     rhi::buffer* out1_raw = out1.buffer.get();  // 记录底层缓冲指针（诊断/断言用）
-    pool_->release(std::move(out1));
+    pool_->release(rhi::buffer_handle{std::move(out1.buffer), out1.element_count});
 
     // 同 size 重新 acquire：正确语义下必须返回「新」缓冲（out1 处于 pending 未确认，
     // 不可复用）。若池把 out1 底层缓冲放行给 out2，dispatch B 将覆盖 A 的输出，

@@ -50,6 +50,14 @@ struct PlanNode {
     // 不入 canonical_json / plan_hash：kind 由 op_key 派生、不改变计划的数值语义，
     // 且规则集段已进 plan_hash（保 T2 基线 dc1972e3b1876bbb 逐字节不变；同 PlanFusion 先例）。
     std::string block_kernel_kind;
+    // T10.3：该节点在**编译期**决定的目标执行后端（"cpu"/"dx12"）。由注册表能力
+    // `OperatorDesc::gpu_backends` + 成本模型（本节点的整数 cost > 0）派生；空 = "cpu"。
+    // **不入 canonical_json / plan_hash**：与 block_kernel_kind 同款先例——后端不改变
+    // 计划的数值语义（GPU 档按容差门、回退档位级等价），且规则集段已进 plan_hash
+    // （保 T2 基线 dc1972e3b1876bbb 与 office 三值逐字节不变，方案 G7）。
+    // 执行侧只按本字段 + 运行期设备事实（compile::build_gpu_device_plan）路由，
+    // 不在执行期重新做后端选择。
+    std::string backend;
 };
 
 // 显式桥（C8）：只从 IR 的 bridges[] 物化，编译器不合成

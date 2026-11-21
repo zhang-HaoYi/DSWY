@@ -391,19 +391,22 @@ mylib::result<gpu::GpuTensor> DenseOperator::forward_gpu_impl(
 
     rhi::compute_shader_config cfg;
     {
-        // dense 调用点不分后端（GLSL 恒选，DX12 走既有 GLSL→HLSL 翻译）⇒
-        // hlsl 槽位沿用 glsl 源，保持改前行为；fp16 变体同理。
-        // 【P6-B R2】forward 接 native 源（NV GLSL half 乘 + float 累加）；
-        // native_hlsl 传 nullptr —— DX12 翻译路径不识 NV 扩展 ⇒ 恒回路线 A（安全方向）。
+        // 【T10.0b】dense 与 conv2d/batch_norm 同构：DX12 走手写原生 HLSL（不再经
+        // rhi 的 GLSL→HLSL 翻译——翻译把 `layout(local_size_x)` 就地写成
+        // `[numthreads]`，dense GLSL 的该行在 buffer 声明前 ⇒ 属性挂到资源声明，
+        // fxc 报 X3000 (3,33) 并抛出。GL 分支仍恒取 GLSL 源（行为零变化）。
+        // 【P6-B R2】forward 接 native 源（NV GLSL half 乘 + float 累加 / DX12 DXC
+        // cs_6_2 原生 float16_t）。native_hlsl 仅在 DX12 + fp16 且后端 native
+        // 可用时被选中（name 追加 _fp16_native ⇒ DXC 分支）。
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_dense_forward_glsl,
             gpu::shaders::k_dense_forward_fp16_glsl,
-            gpu::shaders::k_dense_forward_glsl,
-            gpu::shaders::k_dense_forward_fp16_glsl,
+            gpu::shaders::k_dense_forward_hlsl,
+            gpu::shaders::k_dense_forward_fp16_hlsl,
             "dense_forward",
-            /*dx12=*/false, input.dtype(),
+            ctx.backend() == rhi::backend_type::directx12, input.dtype(),
             gpu::shaders::k_dense_forward_fp16_native_glsl,
-            /*native_hlsl=*/nullptr);
+            gpu::shaders::k_dense_forward_fp16_native_hlsl);
         cfg.shader_source = pick.source;
         cfg.name = pick.name;
     }
@@ -567,15 +570,14 @@ mylib::result<gpu::GpuTensor> DenseOperator::backward_gpu_tensor(
 
     rhi::compute_shader_config cfg1;
     {
-        // 变体按 dy 轴选择；dense 调用点不分后端（GLSL 恒选，DX12 走既有
-        // GLSL→HLSL 翻译）⇒ hlsl 槽位沿用 glsl 源（与旧通道/前向一致）
+        // 变体按 dy 轴选择；【T10.0b】DX12 走原生 HLSL（GL 仍恒取 GLSL，行为零变化）
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_dense_backward_input_glsl,
             gpu::shaders::k_dense_backward_input_fp16_glsl,
-            gpu::shaders::k_dense_backward_input_glsl,
-            gpu::shaders::k_dense_backward_input_fp16_glsl,
+            gpu::shaders::k_dense_backward_input_hlsl,
+            gpu::shaders::k_dense_backward_input_fp16_hlsl,
             "dense_backward_input",
-            /*dx12=*/false, bdt);
+            ctx.backend() == rhi::backend_type::directx12, bdt);
         cfg1.shader_source = pick.source;
         cfg1.name = pick.name;
     }
@@ -618,14 +620,15 @@ mylib::result<gpu::GpuTensor> DenseOperator::backward_gpu_tensor(
 
     rhi::compute_shader_config cfg2;
     {
-        // 变体按 dy 轴选择（fp16 变体读 packed dy/x、写 plain fp32 dW）
+        // 变体按 dy 轴选择（fp16 变体读 packed dy/x、写 plain fp32 dW）；
+        // 【T10.0b】DX12 走原生 HLSL
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_dense_backward_weight_glsl,
             gpu::shaders::k_dense_backward_weight_fp16_glsl,
-            gpu::shaders::k_dense_backward_weight_glsl,
-            gpu::shaders::k_dense_backward_weight_fp16_glsl,
+            gpu::shaders::k_dense_backward_weight_hlsl,
+            gpu::shaders::k_dense_backward_weight_fp16_hlsl,
             "dense_backward_weight",
-            /*dx12=*/false, bdt);
+            ctx.backend() == rhi::backend_type::directx12, bdt);
         cfg2.shader_source = pick.source;
         cfg2.name = pick.name;
     }
@@ -668,13 +671,14 @@ mylib::result<gpu::GpuTensor> DenseOperator::backward_gpu_tensor(
 
     rhi::compute_shader_config cfg3;
     {
+        // 【T10.0b】DX12 走原生 HLSL（db 输出 fp32 plain 语义不变）
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_dense_backward_bias_glsl,
             gpu::shaders::k_dense_backward_bias_fp16_glsl,
-            gpu::shaders::k_dense_backward_bias_glsl,
-            gpu::shaders::k_dense_backward_bias_fp16_glsl,
+            gpu::shaders::k_dense_backward_bias_hlsl,
+            gpu::shaders::k_dense_backward_bias_fp16_hlsl,
             "dense_backward_bias",
-            /*dx12=*/false, bdt);
+            ctx.backend() == rhi::backend_type::directx12, bdt);
         cfg3.shader_source = pick.source;
         cfg3.name = pick.name;
     }

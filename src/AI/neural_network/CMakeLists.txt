@@ -208,6 +208,10 @@ mylib_add_library(
     TYPE STATIC
     SOURCES
         v3/run/executor.cpp
+        # T10.3（末尾纯追加）：单帧 GPU 执行器 + 后端计划。两者只消费 ExecPlan
+        # 与 compute_context 的只读事实，不改既有执行器语义；复用 v1 GPU 内核。
+        v3/run/gpu_executor.cpp
+        v3/compile/gpu_device_plan.cpp
     DEPENDS ai_neural_network_v3 ai_neural_network
 )
 

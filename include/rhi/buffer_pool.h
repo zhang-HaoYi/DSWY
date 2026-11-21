@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include "resources.h"
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -27,11 +29,30 @@
 #include <string>
 #include <vector>
 
-// gpu_tensor 是 AI 网络层在 RHI 缓冲之上的语义封装（shared_ptr<rhi::buffer> +
-// 元素计数 + 主机镜像），池化接口直接复用该类型以保持 AI 网络路径 API 不变
-#include "AI/network/gpu/gpu_backend.h"
-
 namespace rhi {
+
+// ===== T10.2（G3）：池化缓冲的 RHI 通用句柄 =====
+// 去 AI 依赖：本头不再 include / 引用 AI 层类型；池按「句柄」收发缓冲，
+// AI 网络层（gpu_tensor / gpu_buffer）只在自己的调用点做句柄适配。
+//
+// 语义：
+//   - buffer      ：底层 rhi::buffer；自定义删除器（池实现内部）在最后引用释放时
+//                   把缓冲归还池（进 pending 延迟退役队列），而非直接销毁；
+//   - element_count：以 4 字节元素（float）计的容量 = 请求字节数 / 4，纯标量口径，
+//                   与后端/AI dtype 无关（fp16 存储等场景由调用方自行换算）；
+//   - size_bytes()：element_count * 4，便于调用方复用同一口径；
+//   - 空句柄（buffer == nullptr）表示 acquire 失败（OOM），调用方应回退。
+struct buffer_handle {
+    std::shared_ptr<buffer> buffer;
+    size_t element_count = 0;
+
+    size_t size_bytes() const { return element_count * sizeof(float); }  // 4 字节元素口径
+    explicit operator bool() const { return buffer != nullptr; }
+    void reset() {
+        buffer.reset();
+        element_count = 0;
+    }
+};
 
 // 显存缓冲池抽象接口
 class buffer_pool {
@@ -40,11 +61,11 @@ public:
 
     // 获取一块至少 size_bytes 字节的 GPU 缓冲
     // 优先命中对应分桶的空闲表；池空时由后端实现新建（GL: glGenBuffers+glBufferData）
-    virtual AI::network::gpu::gpu_tensor acquire(size_t size_bytes) = 0;
+    virtual buffer_handle acquire(size_t size_bytes) = 0;
 
     // 显式归还缓冲到池：进入 pending 延迟退役队列并标记当前提交序号
-    // 注：通过 gpu_tensor 析构（shared_ptr 最后引用释放）也会触发同样的归还路径
-    virtual void release(AI::network::gpu::gpu_tensor buf) = 0;
+    // 注：通过 buffer_handle 析构（shared_ptr 最后引用释放）也会触发同样的归还路径
+    virtual void release(buffer_handle buf) = 0;
 
     // 确认 submit_seq 及以前标记的提交均已由 GPU 完成
     // 实现应把对应 pending 缓冲退回空闲表供 acquire 复用；超出驻留上限的

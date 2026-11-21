@@ -4,7 +4,7 @@
 > 职责：**每个注册算子都有「参考实现（解释器）vs 优化实现（并行执行器）」对拍**；默认 `memcmp==0` 位级门，融合折叠类按 2026-11-15 用户裁定的 **C2 显式例外**（容差门 + 恒等 BN 位级）验收；测试结束打印统一报告表，任一 FAIL 行 ⇒ 进程非 0。
 > 交叉链接：[registry.md](./registry.md)、[compile.md](./compile.md)、[exec_plan.md](./exec_plan.md)、[executor.md](./executor.md)、[frontend_onnx.md](./frontend_onnx.md)、[ir.md](./ir.md)
 > 命名空间：`AI::neural_network::v3`（用例侧只消费公开 API；不改执行器/算子数值内核）
-> 构建目标：`test_op_parity_operators` / `test_op_parity_fusion`（tests/ai/neural_network/CMakeLists.txt:2745 / :2769，末尾纯追加）
+> 构建目标：`test_op_parity_operators` / `test_op_parity_fusion`（tests/ai/neural_network/CMakeLists.txt:2758 / :2782，末尾纯追加）
 
 ## 目录
 
@@ -19,6 +19,7 @@
 - [9. 统一报告与实测汇总](#9-统一报告与实测汇总)
 - [10. 残余风险与下一步](#10-残余风险与下一步)
 - [11. 错误码与边界](#11-错误码与边界)
+- [12. GPU 档对拍（T10.4）](#12-gpu-档对拍t104)
 
 ## 1. 定位与口径（C2 位级 + 显式例外）
 
@@ -30,7 +31,7 @@
 | 唯一例外 | `conv(+bn)(+silu)` **折叠类融合**：融合 vs 三连 `max_abs ≤ 2e-5` 且良态 `max ULP ≤ 8`；恒等 BN 下必须 `memcmp==0`。例外范围与理由见 §6；其余所有对拍（含融合后计划在执行器/解释器之间的对比）仍是位级 |
 | 覆盖真源 | **运行时** `registry::Registry::operator_keys()`（13 个）与本文件可构造集合做**双向集合断言**：缺一个 / 多一个都失败（见 §3） |
 | 报告 | 测试结束打印「算子 / 是否位级 / max_abs / max_ulp / diff_elems / 用例数 / 结论」统一表（stdout 取证）；`FAIL` 行 ⇒ 进程非 0 |
-| 非目标 | GPU 通道（T10 二期）、v1/v2 行为回归（既有用例负责）、性能与吞吐（bench 负责）、真实精度指标（只验链路与数值口径） |
+| 非目标 | GPU 通道（T10 二期；容差门与回退承诺见 [gpu_backend.md](./gpu_backend.md)）、v1/v2 行为回归（既有用例负责）、性能与吞吐（bench 负责）、真实精度指标（只验链路与数值口径） |
 
 **为什么这样设计**：V3 的执行同源（C4）意味着「参考」与「优化」消费同一份 `ExecPlan`、同一批算子实例；两条路径的**唯一合法差异**来自「在哪算、怎么切块、何时内联」（执行器语义），任何数值差异都必须是实现缺陷（融合折叠除外，见 §6）。对拍因此不需要第二套数值实现，只需要**逐字节**对比与「多配置穷举」——这正是「算子独立模块对拍」在 V3 的落地形态，DX12 二期把优化侧换成 GPU 后端即可复用同一框架（T10）。
 
@@ -41,7 +42,7 @@
 | tests/ai/neural_network/v3/test_op_parity_common.h:1 | `CompareResult`（逐张量 memcmp + diff 元素数 + max_abs + max_ulp）、`Row`/`print_report`（统一表）、`ensure_pool`（复用 `runtime::get_pool`） | 用例私有头，不单独成 target；不新建线程池、不改 init 口径（C18） |
 | tests/ai/neural_network/v3/test_op_parity_operators.cpp:441 | 门 1：运行时覆盖 + 13 算子执行矩阵（`registry_operator_coverage`） | 9 行报告 + conv sweep + dfl_anchor + 诊断档 |
 | src/AI/neural_network/v3/compile/weight_layout.cpp:132 | `bind_weights` 融合溯源分支（v1 算子表 / checkpoint 路线） | 三源权重经 `FusionRule::weight_fold` 合成；不要求源算子数 == 计划节点数 |
-| src/AI/neural_network/v3/compile/lower.cpp:171 | `batch_norm` 参数 schema 增 `eps`(float64, 可选；`snapshot_visible=false` 不进 RuleSetVersion) | ONNX `BatchNormalization.epsilon` 的 IR 落点；缺省仍 1e-5，既有 JSON plan_hash 不变 |
+| src/AI/neural_network/v3/compile/lower.cpp:193 | `batch_norm` 参数 schema 增 `eps`(float64, 可选；`snapshot_visible=false` 不进 RuleSetVersion) | ONNX `BatchNormalization.epsilon` 的 IR 落点；缺省仍 1e-5，既有 JSON plan_hash 不变 |
 | src/AI/neural_network/v3/compile/compile.cpp:612 | `activation` 键的 v3 侧工厂（哲学修复轮 M1 重写） | 按 IR 的 `type` 实例化 v1 ActivationOperator（relu/sigmoid/tanh）；`leaky_relu` 由 v3 局部轻量算子承载 `negative_slope`；非 leaky 携带 slope / 未知 type ⇒ V3C1025；v1 注册表零改动 |
 | tests/ai/neural_network/v3/test_op_parity_fusion.cpp:254 | 门 3：融合三档（良态 / 抵消 / 恒等 BN） | 断言按 C2 例外口径，两类配置都打印实测 |
 | tests/ai/neural_network/v3/test_op_parity_fusion.cpp:624 | 门 5c：office-old 37 节点网端到端 | 融合 37→23、7 组 CBS、`bind_weights` 三源载权、解释器 + 执行器各一次 |
@@ -147,7 +148,7 @@ pwsh -File t9_v3_logs/run_v3_regression.ps1
 
 | 项 | 落点 | 实测 |
 |---|---|---|
-| IR 参数 schema | `batch_norm` 增可选 `eps`(float64)，且 `snapshot_visible=false` 不进 RuleSetVersion（src/AI/neural_network/v3/compile/lower.cpp:171；字段定义 include/AI/neural_network/v3/registry/registry.h:42） | 用例断言 schema 含 `eps` 且 `optional`/`float64` |
+| IR 参数 schema | `batch_norm` 增可选 `eps`(float64)，且 `snapshot_visible=false` 不进 RuleSetVersion（src/AI/neural_network/v3/compile/lower.cpp:193；字段定义 include/AI/neural_network/v3/registry/registry.h:42） | 用例断言 schema 含 `eps` 且 `optional`/`float64` |
 | matcher 读属性 | ONNX 前端读 `BatchNormalization.epsilon`；仅当 ≠ 缺省 1e-5 时写入 IR params（src/AI/neural_network/v3/frontend/onnx/matcher.cpp:1770） | 非缺省 eps 进 IR；缺省不写键（既有 hash 口径不变） |
 | 导出端写回 | IR→ONNX 把 `params["eps"]`（缺省 1e-5）写回 `epsilon`（src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:715） | IR→ONNX→IR：eps=0.001 保留为 `float(0.001)`；缺省 eps 归一化为「无键」 |
 | 既有计划 hash | 缺省 eps 不进 IR params ⇒ 既有 JSON/ONNX 计划 `plan_hash` 口径不变 | `test_plan_repro` 仍为 `dc1972e3b1876bbb`（见 §9 回归） |
@@ -296,6 +297,76 @@ pwsh -File t9_v3_logs/run_v3_regression.ps1
 - v3 侧改动仅：`v3/compile/lower.cpp`（eps schema）、`v3/compile/compile.cpp`（activation 工厂补缺）、`v3/compile/weight_layout.{h,cpp}`（融合载权）+ 新增用例/测试公共头 + 本手册与相关手册段落。
 - `registry::OperatorDesc::parity` 字段（T1 预留的「对拍声明」）本轮**未启用**：覆盖真源是 `operator_keys()` 运行时集合，不经声明字段（避免「声明了但没用例」的假绿）。
 
+## 12. GPU 档对拍（T10.4）
+
+> 范围：**13 键 × {GPU 档, 执行器回退档}**，GPU 档含 `fp32 / fp16-A / fp16-B` 三轨。GPU 通道按容差门（方案 §1 G2、[gpu_backend.md](./gpu_backend.md) §4.2/§4.4），**回退档仍位级**（§5）。用例 = `test_gpu_parity_ops` / `test_gpu_parity_fp16` / `test_gpu_parity_fallback` + `test_gpu_dense_backward_dx12`（4 个 ctest target）。本轮只改 `tests/**` 与 CMake 纯追加，未改库。
+> 检查点：实现轮 `%TEMP%/dsh-checkpoints/s-9d0c736af4/T10-t10-4-parity-实现轮.md`、修复轮 `%TEMP%/dsh-checkpoints/s-9d0c736af4/T10-t10-4-parity-修复轮.md`；stdout 取证：`build/t10_4_ops_final.log`、`build/t10_4_fp16_final.log`、`build/t10_4_fallback_final.log`、`build/t10_4_densebwd_final.log`，修复轮复跑另见 `build/tmp_logseg/_fixpr_ops.log`、`build/tmp_logseg/_fixpr_dense.log`。
+
+### 12.1 13 键覆盖表
+
+判定口径（方案 §1 G2）：**fp32** `max_abs ≤ 1e-4` **且**良态（`|ref| ≥ 5e-2`）`max_ulp ≤ 256`（朴素 `max_ulp` 只打印不设门）；**fp16** `max_abs ≤ 5e-3`、ULP 只打印不设门、双参考以 CPU fp32 判定（GPU fp32 只作归因）。表中数值为最坏档位；`conv2d` 与 `dense` 各覆盖两档 shape，故 13 键展开为 15 行。
+
+| key | 状态 | fp32 max_abs | fp32 ulp@5e-2 | fp16-A max_abs | fp16-B max_abs | verdict |
+|---|---|---|---|---|---|---|
+| activation | tested | 0 | 0 | 0.0002441 | 0.0002441 | PASS |
+| batch_norm | tested | 4.47e-08 | 10 | 0.0003062 | 0.0003062 | PASS |
+| c2f | tested | 5.96e-08 | 4 | 0.0003322 | 0.0003379 | PASS |
+| concat | tested | 0 | 0 | 0.0002441 | 0.0002441 | PASS |
+| conv2d@(1,3,160,160) | tested | 4.768e-07 | 52 | 0.002096 | 0.002096 | PASS |
+| conv2d@(1,16,160,160) | tested | 4.768e-07 | 40 | 0.001961 | 0.002073 | PASS |
+| conv_bn_silu | tested | 1.304e-08 | 0 | - | - | PASS（fp32）/ SKIP（fp16） |
+| dense@(1,64) | tested | 2.384e-07 | 20 | 0.001104 | 0.0009623 | PASS |
+| dense@(4,256) | tested | 8.345e-07 | 92 | 0.002013 | 0.002135 | PASS |
+| detect_head | tested | 2.98e-07 | 40 | 0.001673 | 0.001673 | PASS |
+| max_pool2d | tested | 0 | 0 | 0.0002441 | 0.0002441 | PASS |
+| silu | tested | 1.192e-07 | 3 | 0.0007072 | 0.0007072 | PASS |
+| sppf | tested | 5.96e-08 | 4 | 0.0003582 | 0.0003575 | PASS |
+| upsample | tested | 0 | 0 | 0.0002441 | 0.0002441 | PASS |
+| dfl_anchor | N/A | - | - | - | - | N/A |
+
+- **fp16-B 列来源**：`test_gpu_parity_fp16` 对 12 个可测键都跑 A/B 两轨；`test_gpu_parity_ops` 的 B 轨只覆盖 native 键（`conv2d`/`dense`，数值与 fp16 用例一致）。`conv_bn_silu` 的 fp16 SKIP 原文：`conv_bn_silu 显式拒绝 fp16 存储（cbs 着色器无 fp16 变体）⇒ 不可测`；`dfl_anchor` 是编译期常量折叠（无算子实例/无节点）⇒ N/A（只验折叠位级：`folded_bitequal=YES`、`cpu_repeat_bitequal=YES`、`cpu_repeat_diff=0`）。
+- **双向集合断言**：`probe_key_set=13 tested=12 skipped=0 na=1 union=13`（`registry_vs_probe13: missing=0 extra=0 => SAME`）；`tested ∪ skipped ∪ na == probe_key_set` 且三者互斥，缺一即 FAIL（`dfl_anchor` 计入 `na`；`conv_bn_silu` 的 fp16 SKIP 只影响行、不影响键集合，故该键仍记 `tested`、`skipped=0`）。
+- **汇总行**：`表行 PASS=43 FAIL=0 SKIP=1 N/A=1 回退档行=12（回退 FAIL=0）`（`PASS=43` = GPU 档 31 行：14 fp32 + 13 fp16-A + 4 fp16-B；+ 回退档 12 行）。worst：fp32 `max_abs=8.345e-07`（`dense@(4,256)`）/良态 ULP **92**；fp16-A `2.096e-3`（`conv2d@(1,3,160,160)`）；fp16-B `2.135e-3`（`dense@(4,256)`）。
+- **回退档**：12 行全 `memcmp=0`（每键一次；`dfl_anchor` 无执行档、无回退行）。示例（`activation`）：`plan_backend(all)=cpu reason=plan_backend=cpu bytes=819200 memcmp=0 no_gpu_entry=1 gpu_nodes=0 cpu_nodes=1 rows_bit_equal=1`；`conv2d` 回退 `bytes=204800`、`dense@(1,64)` 回退 `bytes=512`、`detect_head` 回退 `bytes=142800`（其余键同为 `memcmp=0`）。
+
+### 12.2 fp16 双轨与计数
+
+- **钉轨方法**：A 轨 `rhi::fp16_legacy_fp32=true`（fp32 算 + fp16 存）；B 轨 `rhi::g_dx12_native_fp16_avail_override=1`（强制 DXC native）。显式回读断言 + 同一 native 键 A/B 至少一档不恒等 ⇒ `[FP16-PIN] 两轨钉住自证: conv2d=DISTINCT dense=DISTINCT => PINNED_OK`（`conv2d`/`dense` 两档 shape 均 `A_vs_B bit_equal=0`）。
+- **分类集合断言**：`fp16_native_keys={conv2d,dense}`、`fp16_unsupported_keys={conv_bn_silu}`（`⊇{conv_bn_silu}` 成立）；执行器逐键计数 **12 键**（`counts.size()==12`，`dfl_anchor` 不执行、不入计数）。
+- **计数口径的已知偏差（如实登记）**：`fp16_native_nodes` 是**按键分类**（`conv2d`/`dense` 命中即计），**不反映 native 实际使用**；库无「实际 native 使用」计数器。因此 DXC 不可用档不强行断言该计数 `==0`，硬判据 = `dx12_native_fp16_available()==0` + 与 legacy A 轨逐字节一致（见 §12.3 第 3 条）。
+
+### 12.3 T10.3 三条遗留（已补成用例并实测，`test_gpu_parity_fallback`）
+
+1. **混合计划真实回退节点的逐字节对拍**：A1（2 个 GPU `max_pool2d` + 1 个 `plan_backend=cpu` 的 `upsample`）整帧 vs 全 CPU `bytes=2048 memcmp=0 gpu_nodes=2 cpu_nodes=1 no_gpu_entry=1`；A2（`concat` 有 CPU 输入 ⇒ GPU 入口本次不可执行 ⇒ `operator_internal_cpu`；回退节点在输出链上，另有 2 个 GPU 成功节点）整帧 `bytes=65536 memcmp=0 internal_cpu=1`。
+2. **失败/异常降级计数**：B 档 office ONNX 37 节点 DX12+fp16 实测 `gpu_fail_fallback_nodes=1`（`gpu_exception_fallback_nodes=0`）、reason 非空、失败节点确为 `detect_head` node[36]；原因原文 `gpu_failure: DetectHead GPU: cls_heads[0] 前向失败或降级: DetectBranch GPU: 层[0] 前向失败: ConvBnSiLU GPU 回退缺少 CPU 输入（推理态）`。该回退行 `bit_equal=0` 是上游 fp16 存储的 fp32 镜像与「全 CPU」fp32 输入不同所致，位级承诺只对同一输入成立，不是缺陷。
+3. **DXC 不可用路径**：C 档 `g_dx12_native_fp16_avail_override=0` ⇒ `dx12_native_fp16_available()==0`（`native_query=0`），输出与 legacy A 轨逐字节一致（`L_vs_A bit_equal=1`；`conv2d bytes=8192`、`dense bytes=2048`），与 native 轨不同（`L_vs_NAT bit_equal=0`）。
+
+### 12.4 dense 反向 64 轮长期回归（`test_gpu_dense_backward_dx12`）
+
+DX12 `dense(256→512, batch4)` 连续 64 次前向 + `run_gpu_backward`（每次 `clear_pending_param_grads`、fp32 无 `precision_scope`）⇒ `iters=64/64 first=last=1.43051e-06 min=max span=0 |last-first|=0 increasing_steps=0/63`；`∇x bit_same_as_first=64/64`（STABLE，**门**：必须 64/64 逐字节相同，不稳定即 FAIL）；前向**每轮核对**、门覆盖 64/64，worst `9.53674e-07`（≤`1e-4`）；`increasing_steps` 只作**诊断**（其判定作用由 `drift_ok` 覆盖）。判据：每次 `max_abs ≤ 1e-4` 且良态 ULP ≤256；无漂移 = `|last-first| ≤ 1e-5` 且 `span ≤ 1e-5`。
+
+### 12.5 运行与判定
+
+- **运行方式**：`ctest --test-dir build -C Release -R "^test_gpu_parity|^test_gpu_dense_backward_dx12" --output-on-failure` ⇒ **4/4 Passed、13.45 s（首跑）/ 13.71 s（修复后复跑）**（2026-11-21；13.45 s = 实现轮批次，13.71 s = 修复轮 13:46 复跑批次，见 `build/t10_4_fixp_ctest_final.log`；CMake `SKIP_RETURN_CODE 77`，TIMEOUT 900/900/900/600）。
+- **无 DX12 机器**：打印 `[SKIP] 无可用 GPU 上下文: <last_error>` 并 `return 77`（CTest 记 Skipped），不静默、不算失败。
+- **判定口径**：引用方案 §1 G2——fp32 `max_abs ≤ 1e-4` + 良态 `max_ulp ≤ 256`（朴素 ULP 只打印）；fp16 `max_abs ≤ 5e-3`、ULP 只打印、双参考以 CPU fp32 判定；回退档 `memcmp==0`。本页不新增阈值；§9 的 CPU 位级报告（T9）保持不变，GPU 门是独立一层。
+
+### 12.6 本用例的已知局限（2026-11-21 质量轮复核）
+
+1. **fp16 分类计数与库同源，不是「实际使用」证据**：`fp16_native_keys` / `fp16_unsupported_keys` 来自执行器计数，而 `gpu_executor.cpp` 在派发前按 `op_key` 硬判（`conv2d`/`dense` 命中即计、`conv_bn_silu` 命中即记 unsupported）⇒ 集合与库的分类逻辑同源，**不能证明 native fp16 实际被执行**。抗退化信号只有 A/B `bit_equal=0`（钉轨生效）与 fp16 `max_abs ≤ 5e-3`（数值未退化）；库侧**没有**「实际 native 使用」计数器，属挂账。
+2. **A1/A2 的位级相等是构造保证的**：混合计划回退用例中的 GPU 节点刻意选为**纯取值/纯复制**算子（A1 `max_pool2d` 纯取值、A2 `upsample` 纯复制）⇒ 其 CPU 回退结果与全 CPU 输入天然同值。该用例只验证「路由正确 + CPU 镜像管线字节无损」，**不验证混合计划中计算算子（conv/bn/silu 等）的数值回退**；要该证据需另构造（受 `V3IR4001`「无消费者且不在 outputs[] 的死分支被拒」约束，不能靠不可达分支凑）。
+3. **回退档比较是承诺的定义，不是独立对照**：回退档与参考两侧走**同一个** `op->forward` / `forward_multi` CPU 内核 ⇒ `memcmp==0` 正是「回退 = 全 CPU 位级一致」这条承诺自身的定义；它不是「两套实现互相对拍」的独立证据。
+4. **`fallback-B` 的 `#36` 硬断言依赖 37 节点资产**：`detect_head_index==36` 只在 `plan.nodes==37` 时硬断言；资产变化（节点数不是 37）时该断言静默放宽（只计数/打印，不 FAIL）。当前命中：`plan_hash=bb0067336ec62d80`、`nodes=37`。
+5. **fp16 A/B「不恒等」只按「至少一档」硬化**：native 键的 A/B 不恒等断言是「两档 shape 至少一档 `bit_equal=0`」；若某档 native 与 legacy 恰好同值，不判缺陷（不会误报），因此该断言不能证明每一档都真正走了两条不同路径。
+6. **无 DX12 机器的 `skip(77)` 未真机验证**：`[SKIP] 无可用 GPU 上下文 + return 77` 分支已实现、CMake `SKIP_RETURN_CODE 77` 已登记，但本机为 DX12 真机（RTX 5060 Laptop / 12_2），该分支从未在无 DX12 机器上实际跑到；与 `gpu_backend.md` §10 第 2 行同源缺口。
+7. **13 键清单绑定已落地（原「人工同集核对」局限关闭，2026-11-21 修复轮）**：13 键清单已由共享头文件 `tests/ai/neural_network/v3/t10_parity_keys.h` 绑定：对拍侧 `kExpected` 与探针侧 `kKeys` 同源（均取 `probe_key_set()` / `probe_key_vector()`），运行期打印 `[KEYS] bind=header kExpected=13 probe_key_set=13 dup=0 missing=0 extra=0 => SAME` 与 `[KEYS] bind=registry registry_operator_keys=13 kExpected=13 missing=0 extra=0 => SAME`，任一不符即硬失败；原先「两侧各写一份字面量、只靠人工同集核对」的口子已关闭。
+
+### 12.7 本轮断言强度修复（2026-11-21）
+
+1. **`skipped` 分区改用唯一写入口 + 纯集合代数判据 + 负向自检**：整键 SKIP 只经 `mark_key_skipped()` 写入（原先的 `g_skipped_keys` 是声明后无人写入的死变量，已改为唯一写入口），覆盖判据去掉硬编码 `12` / `1`，改为纯集合代数——`tested ∪ skipped ∪ na == probe_key_set`、三者两两互斥、`|tested| + |skipped| + |na| == |probe_key_set|`，任一不成立即 FAIL；另加负向自检证明判据不空转，实测 `[COV-SELFTEST] full-set(期望PASS)=PASS missing-one(期望FAIL)=FAIL-detected overlap(期望FAIL)=FAIL-detected skip-move(期望PASS)=PASS skipped-store(期望PUSH)=PUSH => PASS`（`skipped-store=PUSH` = 真实调用写入口后 `g_skipped_keys` 增长、随即复原；本用例当前无整键 SKIP 分支，`skipped=0` 是事实、不是变量失效）。
+2. **13 键绑定已落地**（见 §12.6 第 7 条）：共享头文件 `tests/ai/neural_network/v3/t10_parity_keys.h` 为清单唯一真源，`[KEYS] bind=header` / `[KEYS] bind=registry` 两行运行期交叉核对 SAME，人工同集核对取消。
+3. **dense 长期回归把确定性变成门**：`bit_same_as_first` 由「只打印」升级为**门**（必须 64/64 逐字节相同，不稳定即 FAIL）；前向由抽样改为**每轮核对**（门覆盖 64/64，worst `9.53674e-07` ≤ `1e-4`）；`increasing_steps` 降为**诊断项**（其判定作用已被 `drift_ok` 覆盖，冗余的 `mono_drift` 死判据已删除）。实测汇总：`[DENSE-BWD-SUM] 前向核对次数=64/64 worst_max_abs=9.53674e-07 判定(max_abs<=1e-4 且 64/64 全覆盖)=PASS`、`∇x 逐字节稳定性: bit_same_as_first=64/64 => STABLE`。
+
 ## 取证索引
 
 | 工件 | 位置 |
@@ -308,4 +379,4 @@ pwsh -File t9_v3_logs/run_v3_regression.ps1
 | ONNX eps | tests/ai/neural_network/v3/test_op_parity_fusion.cpp:460 / :484 |
 | office 端到端 | tests/ai/neural_network/v3/test_op_parity_fusion.cpp:624 |
 | bind_weights 融合（fusion_of 溯源分支） | src/AI/neural_network/v3/compile/weight_layout.cpp:132 / :167 |
-| 测试入口（CMake） | tests/ai/neural_network/CMakeLists.txt:2745 / :2769 |
+| 测试入口（CMake） | tests/ai/neural_network/CMakeLists.txt:2758 / :2782 |

@@ -25,7 +25,13 @@ namespace rhi {
     class framebuffer;
     class descriptor_pool;
 
-    // ===== 新增：设备信息结构 =====
+    // ===== 设备信息结构（T10.2 扩展：结构化能力字段，向后兼容追加） =====
+    // 分工（与既有 supports_feature 表一致）：
+    //   · device::supports_feature(key)     — 图形特性表（固定 10 项，诚实口径，表外 false）
+    //   · device_info（本结构）             — 设备/驱动实测能力（结构化、可比较、可上报）
+    //   · device::supports_capability(key)  — 可扩展能力键（默认由本结构派生，后端可覆写）
+    // T10.2 新增字段全部默认 0/false = 未知/不适用；未上报的后端保持缺省，
+    // 既有字段（name/workgroup/SSBO/显存）语义与位置不变，既有调用方零改动。
     struct device_info {
         std::string device_name;
         uint32_t max_compute_work_group_size = 0;
@@ -34,9 +40,29 @@ namespace rhi {
         uint32_t max_compute_work_group_count[3] = {0, 0, 0};
         // 单个 storage buffer 最大字节数；0 = 未知（调用方用兜底阈值）
         // GL: GL_MAX_SHADER_STORAGE_BLOCK_SIZE（GL 4.3 核心）
+        // DX12: 无 GL 式 SSBO 上限，上报硬件单资源地址上限 2^MaxGPUVirtualAddressBitsPerResource-1
         size_t max_storage_buffer_size = 0;
         size_t dedicated_video_memory = 0;
         size_t dedicated_system_memory = 0;
+
+        // ---------- T10.2 新增（G8：设备能力查询） ----------
+        // 上报该信息的后端（none = 未上报）
+        backend_type backend = backend_type::none;
+        // 后端 feature level，编码 = major*10 + minor（12_2 => 122）；0 = 未知/不适用。
+        // 比较口径：>= 120 即可判定「至少 12_0」；GL/VK 等无此概念的后端保持 0。
+        uint32_t feature_level = 0;
+        // feature level 可读名（"12_2" 等）；空 = 未知/不适用
+        std::string feature_level_name;
+        // fp16 原生能力两层拆分（避免把「编译链可用」误当「设备可跑」）：
+        //   fp16_device_support              — 设备/驱动层支持原生 fp16
+        //                                      （DX12: D3D12_FEATURE_D3D12_OPTIONS4.Native16BitShaderOpsSupported）
+        //   fp16_shader_compiler_available   — 编译链可用（DX12: DXC cs_6_2 -enable-16bit-types 预检）
+        //   fp16_native_available            — 两层交集 = 真正可运行的 native fp16
+        bool fp16_device_support = false;
+        bool fp16_shader_compiler_available = false;
+        bool fp16_native_available = false;
+        // 独立 compute 队列数（0 = 无/未知；DX12 三队列实现上报 1，尚未上报的后端保持 0）
+        uint32_t compute_queue_count = 0;
     };
 
     // ===== 新增：暂存缓冲方向 =====
@@ -190,6 +216,50 @@ namespace rhi {
 
         // ===== 新增：设备信息查询 =====
         virtual device_info get_device_info() const = 0;
+
+        // ===== T10.2：可扩展能力键查询（G8，与 supports_feature 互补） =====
+        // 默认实现按 get_device_info() 的结构化字段派生（未上报 ⇒ false），
+        // 后端可覆写做更省的判定。键大小写敏感，未知键一律 false
+        //（与 supports_feature「表外一律 false、不虚报」口径一致）。
+        // 支持键：
+        //   "fp16_native"        info.fp16_native_available（设备 + 编译链交集）
+        //   "fp16_device"        info.fp16_device_support（仅设备/驱动）
+        //   "fp16_compiler"      info.fp16_shader_compiler_available（仅编译链，如 DX12 DXC）
+        //   "compute_queue"      info.compute_queue_count > 0（具备独立 compute 队列）
+        //   "feature_level_12_0" / "feature_level_12_1" / "feature_level_12_2"
+        //   "ssbo_size_reported" info.max_storage_buffer_size > 0（SSBO 上限已上报）
+        //   "vram_reported"      info.dedicated_video_memory > 0（专用显存已上报）
+        virtual bool supports_capability(const std::string& capability) const {
+            const device_info info = get_device_info();
+            if (capability == "fp16_native") {
+                return info.fp16_native_available;
+            }
+            if (capability == "fp16_device") {
+                return info.fp16_device_support;
+            }
+            if (capability == "fp16_compiler") {
+                return info.fp16_shader_compiler_available;
+            }
+            if (capability == "compute_queue") {
+                return info.compute_queue_count > 0;
+            }
+            if (capability == "feature_level_12_0") {
+                return info.feature_level >= 120;
+            }
+            if (capability == "feature_level_12_1") {
+                return info.feature_level >= 121;
+            }
+            if (capability == "feature_level_12_2") {
+                return info.feature_level >= 122;
+            }
+            if (capability == "ssbo_size_reported") {
+                return info.max_storage_buffer_size > 0;
+            }
+            if (capability == "vram_reported") {
+                return info.dedicated_video_memory > 0;
+            }
+            return false;
+        }
 
         // ===== 新增：纹理格式支持查询 =====
         virtual bool supports_texture_format(texture_format format) const = 0;

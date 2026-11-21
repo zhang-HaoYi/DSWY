@@ -11,6 +11,13 @@
 
 ## 当前要点
 
+### DX12 二期推理 GPU（T10）与 DEMO-UI 终端入口（2026-11-21 收口，**可交付**）
+- **交付面**：T10.2 rhi 通用增强（设备能力查询面 + `buffer_handle` 去 AI 依赖 + C9 逐候选回退）、T10.3 V3 GPU 执行器（单帧，`gpu_device_plan` + `gpu_executor`，编译期后端字段**不入 `plan_hash`**）、T10.4 13 键逐算子对拍 + bench + 显存三路、D1-v3 demo 回归「真 demo」（配置面 9 项、V3 接真实相机 + 3 帧在途、测试职能迁至 `tests/`）。
+- **关键数字**：13 键 × {GPU, 回退} 对拍 **4/4**（`test_gpu_parity_ops/_fp16/_fallback` + `test_gpu_dense_backward_dx12`，13.45 s 首跑 / 13.71 s 修复后复跑）；`ctest -C Release -R "^test_gpu_"` = **35 条 / 33 Passed / 2 Failed**（两例均 GL 侧首现、根因未定性，按方案 §1.2 豁免；DX12 臂全绿）；13 键覆盖率 100%（12 tested + 1 N/A）、回退 12 行全 `memcmp=0`、fp32 worst `max_abs=8.345e-7`、fp16-A/B worst 2.096e-3 / 2.135e-3、dense 反向 64 轮 `bit_same_as_first=64/64`。
+- **plan_hash 台账**：demo `budget=32` ⇒ **`3438dcde6ccf0240`**；tests 侧 `--threads 4` ⇒ **`041c8bda42cf7007`**（`test_v3_acceptance` ALL PASSED）。
+- **性能与显存**：两干净窗 W2/W3（电源 100% Turbo、`build_procs=none`、300 s 冷却）V1/V2 的 GPU 相对 CPU 已落盘（V1 real 1.52–1.82×、V1 latency `e2e_p50` 0.519–0.625×、V2 real 0.54–0.70×）；V3 臂缺 bench 口径（挂账 §10-10）。显存三路：单帧 +32.88 MB / 两帧 77.40 MB、释放不回落，几何倍率 **4.2× / 3.9×**。
+- **遗留**：挂账 9/10/11（GL 两例定性、bench 补 V3 GPU 臂、`[BENCH-ENV]` 补电源与真实 UMD）、无 DX12 机器 skip(77) 未真机验证、GLSL→HLSL 翻译器**完全挂起**；逐项见 `docs/compose/plans/2026-11-18-t10-dx12-gpu-execplan.md` §10。
+
 ### 推理并行长程任务 T5 收尾批 + T7 批（2026-11-07 接续会话收口，已提交 `3029a6d4` + `11dc0205`）
 - **接续基线**：基于 `00c88734` 的两笔提交——`3029a6d4`（T5 收尾批，11 路径）+ `11dc0205`（T7 批，9 路径）。
 - **T5 收尾批（`3029a6d4`，11 路径）**：① C3 断言按 R15③/R17④ 收口结果级（recognizer 只留 NaN 门、bench parity 改 boxes_equal 结果级，tp/lat/R10/R11 阈值全未动）；② 归因发现 bench `--device rhi` **从未接线**（历史「DX12 读数」实为 CPU @640，2307ms≈CPU 2637ms；用户观察 0.2s/框=DX12 真值、24fps=相机刷新）→ 接线落地（两臂 set_device(RHI)+逐臂 device 自证+设备不一致即测量无效门）；③ v2_interop=0 归因=official 图近链式无 fan-out 的计数口径，非故障；④ compute_shader.h 退出期 0xC0000005 修复（根因 MSVC 主线程 thread_local 析构早于 atexit → ~compute_context→shutdown→local_binding_table().erase 访死表；析构路径 shutdown(false) 不取本线程 TLS、表存储原样零泄漏、不自制线程池不碰 runtime；7 场景 exit 0、RHI VERDICT 正常产出）；⑤ 手册 D1–D12 清扫（行号 26+3 处、buffer_pool epoch 章、dx12_context T5 三处、C3 口径句；strict 引用 102→137 全过 0 残留）——全部经修复审查轮闭环。
@@ -1059,6 +1066,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 | 阶段 | 状态 | 说明 |
 |------|------|------|
+| DX12 二期推理 GPU（T10）+ DEMO-UI 终端入口（D1-v3）（2026-11-21，**已完成、可交付**） | ✅ | T10.2 设备能力/回退语义、T10.3 V3 单帧 GPU 执行器、T10.4 13 键对拍 **4/4** 与 `test_gpu_*` **35 条 / 33·2**（两例 GL 豁免）、两干净窗 bench + 显存三路（4.2×/3.9×）；D1-v3 demo 接真实相机 + 3 帧在途、测试职能迁 tests；plan_hash 台账 `3438dcde6ccf0240`(demo)/`041c8bda42cf7007`(tests --threads 4)；挂账清单见方案 `docs/compose/plans/2026-11-18-t10-dx12-gpu-execplan.md` §10 |
 | 推理并行长程任务 T5 收尾批 + T7 批（2026-11-07 接续会话收口，`3029a6d4` + `11dc0205`） | ✅ | T5：C3 断言收口结果级 + bench `--device rhi` 接线 + v2_interop=0 口径归因 + compute_shader 退出期 0xC0000005 修复 + 手册 D1–D12 清扫（修复审查轮闭环）；T7：run_yolov8 InferRev V1/V2 菜单 + AsyncParallelEngine 错峰派发修复（用户实跑 V2 卡顿改善，吞吐 −2~4% 有条件接受）；错峰派发后两组定向 ctest **15/15 绿**；挂起台账照登（bench 2.5× 正式复测由 T7 承接 R18/R19、−5.1% 挂起、红名单与 C3 遗留两项留专项） |
 | 推理 V1/V2 并行 + 算子内并行（T4a–T4d）收尾 | 🔧 | 引擎/决策器/V1 缺省接入已提交（CPU @160 V2/V1 2.883×）；2.5×/单帧正式验收留最终质量轮（DX12 主战场），@160 real V1 修后 −5.1% 挂起，T5（DX12）/T6（GL，挂起）待办 |
 | full_trainer 头/源分离 + 训练 val/test 分流 | ✅ | network.h → full_trainer.cpp 迁移；streaming_dataset 头/源分离 + split 字段；NDJSON 自动 7/1/2 分流（seed42）；训练集仅用 train split（val/test 隔离）；val/test 分流评估；1.14.19 |

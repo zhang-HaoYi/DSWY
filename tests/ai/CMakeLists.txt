@@ -228,6 +228,14 @@ mylib_add_executable(
 target_link_libraries(test_gpu_backward_tiling PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# T10.4：补 DX12 WHOLE_ARCHIVE 链接（与其他 test_gpu_* 同配方）。
+# 缺这一段时 Release 链接报 LNK2001：`rhi::directx12::register_backend` 未解析
+# （mylib_rhi_opengl/vulkan/ai_network_gpu 都引用该注册入口，G4/R10 的 WHOLE_ARCHIVE 拉注册）。
+if(WIN32)
+    target_link_libraries(test_gpu_backward_tiling PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 target_compile_options(test_gpu_backward_tiling PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 target_compile_definitions(test_gpu_backward_tiling PRIVATE USE_GLFW)
 add_test(NAME test_gpu_backward_tiling COMMAND test_gpu_backward_tiling)

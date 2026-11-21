@@ -49,6 +49,20 @@ std::vector<PortSpec> standard_ports() {
     return ports;
 }
 
+// T10.3：注册表键的 GPU 后端能力（对应 v1 的 12 个 GPU 入口键；dfl_anchor 无入口）。
+// 只声明「有 GPU 入口」这一事实：编译期后端 = 本集合 + 成本模型（compile.cpp）。
+// 注意：这里写的是 OperatorDesc::gpu_backends（**不入快照**），不是 backends——
+// backends 进 RuleSetVersion，扩值会改 plan_hash 台账（见 registry.h 注释）。
+bool gpu_capable_key(const std::string& key) {
+    static const char* kGpuKeys[] = {"activation", "batch_norm", "c2f",      "concat",
+                                     "conv2d",     "conv_bn_silu", "dense", "detect_head",
+                                     "max_pool2d", "silu",         "sppf",  "upsample"};
+    for (const char* k : kGpuKeys) {
+        if (key == k) return true;
+    }
+    return false;
+}
+
 registry::OperatorDesc make_desc(const std::string& key,
                                  std::vector<registry::ParamSpec> schema) {
     registry::OperatorDesc d;
@@ -57,6 +71,7 @@ registry::OperatorDesc make_desc(const std::string& key,
     d.ports = standard_ports();
     d.params_schema = std::move(schema);
     d.backends = {"cpu"};
+    if (gpu_capable_key(key)) d.gpu_backends = {"dx12"};  // 不入快照（见 registry.h）
     return d;
 }
 

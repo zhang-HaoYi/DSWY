@@ -163,7 +163,13 @@ gpu_buffer gpu_backend::create_buffer(size_t element_count) {
         if (seq > 0) {
             m_buffer_pool->retire_until(seq - 1);
         }
-        return m_buffer_pool->acquire(buf.size_bytes());
+        // T10.2（G3）：池只产出 rhi::buffer_handle（AI 类型已解耦）——本层把句柄
+        // 适配回 gpu_buffer：buffer 取句柄底层对象，element_count/host_data 已在上面备好。
+        // 语义不变：池在 OOM 时返回空句柄（告警由池打出），本路径同样返回空 buffer，
+        // 不额外回退直接创建（与改前逐字一致）。
+        rhi::buffer_handle handle = m_buffer_pool->acquire(buf.size_bytes());
+        buf.buffer = std::move(handle.buffer);
+        return buf;
     }
 
     // 回退：直接创建暂存缓冲（DX12 等未接入池的后端）

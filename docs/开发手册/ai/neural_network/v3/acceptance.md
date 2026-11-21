@@ -198,9 +198,9 @@ python t12_v3_logs/external_parse_check.py --dir t12_v3_logs --out t12_v3_logs/e
 | 11 | T7 复核 | det 68 = cls(4)+reg(64)、**cls_first 固定切片**成立；`HeadSpec`（include/AI/neural_network/v3/ir/multitask.h:38）**无 `block_order` 字段**，而 `detect_head` 算子支持 `reg_first`（src/AI/neural_network/operators/detect_head_operator.cpp:270）⇒ 若接入声明 `reg_first` 的真实检测头，loss 会静默错位（本轮无此配置） | train.md §3.2/§8 |
 | 12 | T8 复核 | 指标层 mAP/OKS/PCK/混淆矩阵/时序稳定率/漏打率/否决率**未实现、无精度数字**；与 Python `verify_dataset_format.py` 诊断文本**未逐条对拍**；NDJSON 为本层自定；真实数据 360 txt / 904 实例 / 逐类 222-222-239-221、合成件 SHA256 `07D67605…`（1448 B）保留 | data.md §7.1/§8 |
 | 13 | T8 复核 | mask 宽度口径差：数据层按 KPT_SHAPE 槽位取 `[4,9]`，真 schema `HeadLayout` 给 `[4,3]`；`target_adapter` 的「本类 slot → j=0」压缩已实现并有反证用例 | data.md §4；train.md §3.4 |
-| 14 | T11 低危① | demo.md §7.1 按 `v3_print_session_stats`（examples/yolov8_demo/run_yolov8.cpp:1828）**实际打印字段**改写：**不打印 `frame_slots`**，`arena_bytes` 取自 `plan.memory.arena_bytes` | demo.md §7.1 |
+| 14 | T11 低危① | demo.md §7.1 按 `v3_print_session_stats`（examples/yolov8_demo/run_yolov8.cpp:1896）**实际打印字段**改写：**不打印 `frame_slots`**，`arena_bytes` 取自 `plan.memory.arena_bytes` | demo.md §7.1 |
 | 15 | T11 低危② | det-only 缺省 `--conf 0.25` 候选 **0** 是**空集证据**；`--conf 0.01` 得 **29** 条、`0.0001` 得 **1267** 条（同一输入三档，证明解码正常） | demo.md §5/§10 |
-| 16 | T6 移交 | 时序计数由 **demo 适配层**并列消费（`v3_print_temporal_stats`，examples/yolov8_demo/run_yolov8.cpp:1862），`SessionStats` **无时序字段**、未内置；关联容差按解码后**被边界裁剪的框短边**计算，接真实后端需复核 | demo.md §6/§11；postprocess.md §9.8 |
+| 16 | T6 移交 | 时序计数由**调用方适配层**并列消费（D1-v3 起落在 tests：`print_temporal_stats`，tests/ai/neural_network/v3/test_v3_acceptance.cpp:824；demo 仅在推导出多任务时持有 store），`SessionStats` **无时序字段**、未内置；关联容差按解码后**被边界裁剪的框短边**计算，接真实后端需复核 | demo.md §6/§11；postprocess.md §9.8 |
 | 17 | T6 移交 | `RawPrediction` 仍是「4+nc+kpt_channels 行 × anchors」合并口径；det/kpt 双张量 → 合并的通用适配未做；真实多任务资产缺失、导出布局待接 | demo.md §6 |
 | 18 | T11 结论 | demo **不参与三臂对拍**、不作比值来源；本页 bench 全部来自 bench/tests | demo.md §11；本页 §2 |
 

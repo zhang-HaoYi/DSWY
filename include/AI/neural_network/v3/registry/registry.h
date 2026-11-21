@@ -97,6 +97,15 @@ struct OperatorDesc {
     OnnxExpandRule onnx_expand;
     SetupFn setup;            // 可空
     std::string parity;       // T9 对拍声明（用例键；可空）
+    // T10.3：GPU 后端能力声明（如 {"dx12"}；空 = 无 GPU 入口）。
+    // 编译期据此写 `PlanNode::backend`（T10 §4）。
+    // **为什么不直接扩 `backends`**：`backends` 进 RuleSetVersion 快照
+    // （registry.cpp 的 snapshot 段），扩值会改变 rule_set_version ⇒ 改变
+    // canonical_json 里的 rule_set_version ⇒ 破坏 G7 的 plan_hash 台账
+    // （dc1972e3b1876bbb / 041c8bda42cf7007 / bb0067336ec62d80 / 9e329b572655bcbb）。
+    // 故与 block_kernel_kind / shared_state 同口径：新字段**不入快照**，保留
+    // `backends` 的既有集合语义（CPU 计划能力）逐字节不变。
+    std::vector<std::string> gpu_backends;
     std::string block_kernel_kind;      // 哲学修复轮 R1：块内核种类（空=无；当前 conv2d；不入快照）
     bool shared_state = false;          // 哲学修复轮 R2：需跨实例共享缓存（须配契约，不入快照）
     std::string shared_state_contract;  // 并发契约文本（shared_state=true 时必填，缺⇒V3C1024）

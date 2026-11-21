@@ -14,19 +14,23 @@
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <thread>
 #include <any>
 #ifdef _WIN32
 #  include <process.h>
@@ -86,6 +90,9 @@
 #include "AI/neural_network/v3/ir/multitask.h"
 #include "AI/neural_network/v3/registry/builtin_rules.h"
 #include "AI/neural_network/v3/run/executor.h"
+// [D1-v2] V3 GPU 执行器（T10.3）：设备=DX12 时走它（逐节点路由 + 失败回退 CPU）；
+// 设备=CPU 时仍走 run::Session（与 --v3 原行为逐位一致）。两者消费同一 ExecPlan。
+#include "AI/neural_network/v3/run/gpu_executor.h"
 #include "AI/neural_network/v3/run/processors/builtin_processors.h"
 #include "AI/neural_network/v3/run/processors/decode.h"
 #include "AI/neural_network/v3/run/processors/pipeline.h"
@@ -130,20 +137,50 @@ enum class CameraKind {
     Stereo     // 双目相机（左目 + 视差图）
 };
 
+// [D1-v2] 推理引擎（demo 层唯一选择面，与 V1/V2 同构的「配置参数 → 推理引擎」）。
+// 库头 `enum class InferRev` 仍只表达 V1/V2（不改库头）：选 V1/V2 时映射到
+// `RunAppConfig::infer_rev`（只经 create_inference_engine(InferRev) 传给引擎），
+// 选 V3 时走「前端 → 编译 → 执行器 → 后处理」的 v3 链路（不是 InferRev 取值）。
+enum class DemoEngine {
+    V1,        // 库 V1：串行定锚（缺省）
+    V2,        // 库 V2：并行流水线
+    V3         // 库 v3：编译执行（本文件 V3 分支）
+};
+
+/// 引擎名（菜单当前值 / 日志）
+static const char* demo_engine_name(DemoEngine e) {
+    switch (e) {
+        case DemoEngine::V1: return "V1";
+        case DemoEngine::V2: return "V2";
+        case DemoEngine::V3: return "V3";
+        default: return "Unknown";
+    }
+}
+
+/// 引擎 → InferRev 映射（只有 V1/V2 取值；V3 不走库的 rev 工厂）
+static InferRev demo_engine_to_infer_rev(DemoEngine e) {
+    return e == DemoEngine::V2 ? InferRev::V2 : InferRev::V1;
+}
+
 // ==================== 应用配置结构 ====================
 
 struct RunAppConfig {
     int camera_index = 0;                  // 相机设备索引
     CameraKind camera_kind = CameraKind::Rgb;  // 相机类型
     std::string model_name;                // 模型名称（= res/models/ 下子目录名）
-    float conf_threshold = 0.25f;          // 置信度阈值
+    float conf_threshold = 0.25f;          // 置信度阈值（V1/V2/V3 共用）
     float iou_threshold = 0.45f;           // NMS IoU 阈值
     GpuBackendType gpu_backend = GpuBackendType::None;  // 计算设备（缺省 CPU，GPU 失败回退）
     bool mixed_precision = true;             // 混合精度（fp16 存储，demo 缺省开启；仅 GPU 路径生效）
     bool motion_compensation = true;         // 运动补偿（取结果侧按框速度×延迟外推，缺省开启）
-    // [T7] 推理引擎版本：缺省 V1（串行定锚，行为与既有版本一致）。本字段只是 demo 层的
-    // 选择载体，取值只经 create_inference_engine(InferRev) 作为引擎初始化参数传入
-    // （方案 C2：不写 NetworkConfig、不写配置文件、无 CMake 宏、无环境变量开关）。
+    // [D1-v2] 引擎三选：demo 层唯一选择面。V1/V2 映射到 infer_rev（库头不动）；
+    // V3 走 v3 链路，模型/入口/后处理形态/帧数/线程预算/输出目录**不再是配置项**
+    // （D1-v3：模型取下面第 3 项 model_name，其余由代码/模型目录/plan 自行判定）。
+    DemoEngine engine = DemoEngine::V1;
+    // [T7] V1/V2 的推理版本载体：缺省 V1（串行定锚，行为与既有版本一致）。本字段只是
+    // demo 层的选择载体，取值只经 create_inference_engine(InferRev) 作为引擎初始化参数
+    // 传入（方案 C2：不写 NetworkConfig、不写配置文件、无 CMake 宏、无环境变量开关）。
+    // engine 选 V1/V2 时二者保持同步映射（见 demo_engine_to_infer_rev）。
     InferRev infer_rev = InferRev::V1;
 };
 
@@ -399,6 +436,65 @@ static bool box_disparity_median(const cv::Mat& disparity,
     return true;
 }
 
+// ==================== 编码/路径助手（菜单、CLI 与 V3 装配共用） ====================
+
+// 进程命令行/菜单文本（窄字节）→ UTF-8。MSVC 的窄 argv 按 ANSI 代码页（简中 = GBK）
+// 解码 CreateProcessW 的宽命令行，直接当 UTF-8 用会把「文档」等中文路径写坏
+// （实测 --out 会创建 E:\�ĵ� 目录）。故先把每个 argv 按 ACP → 宽 → UTF-8。
+static std::string demo_ansi_to_utf8(const char* s) {
+#ifdef _WIN32
+    const int wlen = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+    if (wlen <= 1) return std::string(s);
+    std::wstring w(static_cast<std::size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s, -1, w.data(), wlen);
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), wlen - 1,
+                                      nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string(s);
+    std::string u(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), wlen - 1, u.data(), n, nullptr,
+                        nullptr);
+    return u;
+#else
+    return std::string(s);
+#endif
+}
+
+// UTF-8 字符串 → 宽路径。Windows 上 std::filesystem::path(std::string) 按 ANSI
+// 代码页解释；本仓路径含中文（E:\文档\...），直接窄构造会在 create_directories 的
+// 编码转换处失败/abort。故显式按 UTF-8 转宽。
+static std::filesystem::path v3_path_from_utf8(const std::string& utf8) {
+#ifdef _WIN32
+    if (utf8.empty()) return std::filesystem::path();
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                                         static_cast<int>(utf8.size()), nullptr, 0);
+    if (wlen <= 0) return std::filesystem::path(utf8);
+    std::wstring w(static_cast<std::size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()),
+                        w.data(), wlen);
+    return std::filesystem::path(w);
+#else
+    return std::filesystem::path(utf8);
+#endif
+}
+
+// 宽路径 → UTF-8（仅用于日志；避免 path::string() 的 ANSI 转换异常）
+static std::string v3_path_to_utf8(const std::filesystem::path& p) {
+#ifdef _WIN32
+    const std::wstring& w = p.native();
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(),
+                                      static_cast<int>(w.size()), nullptr, 0,
+                                      nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s(static_cast<std::size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                        s.data(), n, nullptr, nullptr);
+    return s;
+#else
+    return p.string();
+#endif
+}
+
 // ==================== 参数配置菜单 ====================
 
 static void config_menu(RunAppConfig& app_cfg) {
@@ -423,10 +519,13 @@ static void config_menu(RunAppConfig& app_cfg) {
             app_cfg.mixed_precision ? "当前: 开启 (fp16)" : "当前: 关闭"));
         menu.add_item(ui::menu_item(8, "运动补偿 (Motion Compensation)",
             app_cfg.motion_compensation ? "当前: 开启" : "当前: 关闭"));
-        // [T7] 引擎选择入口（demo 层唯一选择面；缺省 V1）
-        menu.add_item(ui::menu_item(9, "推理引擎 (InferRev)",
-            std::string("当前: ") + infer_rev_name(app_cfg.infer_rev) +
-            (app_cfg.infer_rev == InferRev::V1 ? " (缺省)" : "")));
+        // [D1-v2] 引擎三选（demo 层唯一选择面；缺省 V1）。V1/V2 映射到 InferRev；
+        // V3 走 v3 链路。D1-v3：V3 **不新增任何配置项**——模型取第 3 项、设备取第 6 项、
+        // 混合精度取第 7 项；入口/后处理形态由模型目录与编译后的 plan 自行判定，
+        // 帧数固定 3 帧在途、编译预算 = 运行期池核心线程数（见 v3_demo_thread_budget）、无落盘。
+        menu.add_item(ui::menu_item(9, "推理引擎 (Engine)",
+            std::string("当前: ") + demo_engine_name(app_cfg.engine) +
+            (app_cfg.engine == DemoEngine::V1 ? " (缺省)" : "")));
         menu.add_item(ui::menu_item(0, "[返回主菜单]"));
 
         auto result = menu.run();
@@ -518,6 +617,8 @@ static void config_menu(RunAppConfig& app_cfg) {
         else if (choice == 6) {
             ui::interactive_menu dev_menu;
             dev_menu.set_title("选择计算设备 (Device)");
+            dev_menu.set_subtitle("V1/V2 支持 CPU/GL/DX12；V3 的 GPU 路径只认 "
+                                  "RHI-DX12（选 GL 时 V3 按 CPU 执行）");
             dev_menu.add_item(ui::menu_item(1, "CPU", "纯 CPU 推理 (SIMD GEMM)"));
             dev_menu.add_item(ui::menu_item(2, "RHI-OpenGL", "OpenGL GPU 加速推理"));
             dev_menu.add_item(ui::menu_item(3, "RHI-DX12", "DirectX 12 GPU 加速推理"));
@@ -571,23 +672,35 @@ static void config_menu(RunAppConfig& app_cfg) {
             }
         }
         else if (choice == 9) {
-            // [T7] 推理引擎选择：这是 rev 的唯一选择入口（菜单），选定值随后只经
-            // create_inference_engine(InferRev) 作为引擎初始化参数传入（方案 C2）。
-            ui::interactive_menu rev_menu;
-            rev_menu.set_title("选择推理引擎 (InferRev)");
-            rev_menu.set_subtitle("V1=串行定锚（缺省，行为与既有版本一致）；"
-                                  "V2=并行流水线（多帧在途，相机场景对比用）");
-            rev_menu.add_item(ui::menu_item(1, "V1 串行定锚",
-                app_cfg.infer_rev == InferRev::V1 ? "[已选]" : "缺省"));
-            rev_menu.add_item(ui::menu_item(2, "V2 并行流水线",
-                app_cfg.infer_rev == InferRev::V2 ? "[已选]" : ""));
-            rev_menu.add_item(ui::menu_item(0, "[返回]"));
+            // [D1-v2] 引擎三选（demo 层唯一选择面）。选 V1/V2 时同步映射到
+            // infer_rev（库头 InferRev 仍只表达 V1/V2，不改库头）；选 V3 时不走
+            // rev 工厂，由「开始推理」分发到 run_v3_demo。
+            ui::interactive_menu eng_menu;
+            eng_menu.set_title("选择推理引擎 (Engine)");
+            eng_menu.set_subtitle("V1=串行定锚（缺省）；V2=并行流水线；"
+                                  "V3=v3 编译执行（模型取第 3 项、设备/精度取第 6/7 项；"
+                                  "3 帧在途 + 相机实时显示）");
+            eng_menu.add_item(ui::menu_item(1, "V1 串行定锚",
+                app_cfg.engine == DemoEngine::V1 ? "[已选]" : "缺省"));
+            eng_menu.add_item(ui::menu_item(2, "V2 并行流水线",
+                app_cfg.engine == DemoEngine::V2 ? "[已选]" : ""));
+            eng_menu.add_item(ui::menu_item(3, "V3 编译执行",
+                app_cfg.engine == DemoEngine::V3 ? "[已选]" : ""));
+            eng_menu.add_item(ui::menu_item(0, "[返回]"));
 
-            auto rev_result = rev_menu.run();
-            if (rev_result.action == ui::menu_action::selected) {
-                if (rev_result.selected_id == 1) app_cfg.infer_rev = InferRev::V1;
-                else if (rev_result.selected_id == 2) app_cfg.infer_rev = InferRev::V2;
-                LOG_INFO("推理引擎 (InferRev): {}", infer_rev_name(app_cfg.infer_rev));
+            auto eng_result = eng_menu.run();
+            if (eng_result.action == ui::menu_action::selected) {
+                if (eng_result.selected_id == 1) app_cfg.engine = DemoEngine::V1;
+                else if (eng_result.selected_id == 2) app_cfg.engine = DemoEngine::V2;
+                else if (eng_result.selected_id == 3) app_cfg.engine = DemoEngine::V3;
+                if (app_cfg.engine != DemoEngine::V3) {
+                    app_cfg.infer_rev = demo_engine_to_infer_rev(app_cfg.engine);
+                    LOG_INFO("推理引擎 (Engine): {}（映射 InferRev={}）",
+                             demo_engine_name(app_cfg.engine),
+                             infer_rev_name(app_cfg.infer_rev));
+                } else {
+                    LOG_INFO("推理引擎 (Engine): V3（v3 编译执行；设备/精度沿用第 6/7 项）");
+                }
             }
         }
     }
@@ -1627,38 +1740,68 @@ static void run_inference(RunAppConfig& app_cfg) {
     print_exit_observability(async_engine.v2_engine(), app_cfg.infer_rev);
 }
 
-// ==================== V3 分支（T11 · demo 构建 V3） ====================
+// ==================== V3 分支（D1-v3 · 真 demo：相机 + 实时显示 + 3 帧在途）====================
 //
-// 目的与边界（方案 §6 T11 + §7 用户裁定）：
-// - **单 ONNX 是唯一主路径**：`--v3 --entry onnx` 走 frontend::lower_onnx_file
-//   （标准 ONNX 直接 lowering 到 IR，不落盘中间 ONNX）→ compile → 
-//   bind_frontend_weights → run::Session 执行 → 后处理；
-// - **JSON 仅旧版本兼容**：`--v3 --entry json` 走 frontend::lower_json_file
-//   （旧资产 yolov8n-office-old 的 JSON+ONNX，37 operators / 42 connections /
-//   operator_fusion=false），权重由 v1 DAGBuilder + CheckpointIO 装载后转成 v3
-//   WeightBundle（按 canonical 名配对），再走同一条编译/执行链；
-// - **V1/V2 分支保持可用**：不传 `--v3` 时仍进入原交互菜单（V1/V2 零改动）；
-// - **多任务 nc=4 仍为发布形态**：`--v3 --multitask` 用内置 T5 合成 IR
-//   （det + kpt 双任务，共享 backbone）+ 真实 nc=4 草种表跑通编译/执行/七步后处理，
-//   打印结构化候选（含 veto_reason/priority）；没有真实多任务权重，结果只作
-//   「本次运行实况」，不声称精度；
-// - **det-only 口径**：office（80 类 COCO、无关键点、无作物/草种语义）只做
-//   第 1 步 NMS + DFL 解码；第 2–7 步显式 `not_applicable`（不把 COCO 类别塞进
-//   草种 slot），口径见 docs/开发手册/ai/neural_network/v3/demo.md §5；
-// - demo 数字只作「本次运行实况」，不参与三臂对拍、不作比值来源。
+// 用户 2026-11-20 23:30/23:40 人工验收 + 2026-11-21 裁定的 D1-v3 整改（方案 §6 D1 节）：
 //
-// 无人值守：合成输入（确定性伪随机，可两次运行逐字节复现）或 `--image` 真实图片；
-// 不打开相机/窗口，不引入相机/GUI 之外的新依赖（OpenCV 来自既有 mylib_CV）。
+// 1) **V3 零新增配置项**：模型一律取配置面「3. 模型选择」的 `app_cfg.model_name`（目录名，
+//    `res/models/<名>`）；入口（ONNX/JSON）由模型目录内是否存在 `<名>_config.json` **自动判定**；
+//    后处理形态（单任务/多任务）从**编译后的 plan** 自行推导；帧数不再可配（固定 3 帧在途）；
+//    编译预算 = 运行期池核心线程数（`v3_demo_thread_budget`；同机同池配置下可复现）；**不落盘**任何候选。
+// 2) **真 demo**：走进真实相机 + imshow 实时显示，提交队列深度 3、队满丢最旧，
+//    显示循环按相机帧率继续刷新，**绝不等推理**（核心验收点）。
+//    · CPU 臂：`run::Session{max_inflight=3, policy=DeliverPolicy::latest}`，
+//      `submit()` 逐帧提交、显示循环里 `try_take()` 取最新完成帧；
+//    · GPU 臂（DX12，用户 2026-11-21 裁定）：T10.3 只交付**单帧** GPU 执行器
+//      （`gpu_output_cache_` 不可当帧数据）⇒ 保持**流水线级** 3 帧在途：队列 3、丢最旧、
+//      工作线程**串行**执行 `GpuExecSession::run_frame`（执行 inflight=1），显示不阻塞。
+//      每帧 GPU 槽/算子实例克隆超出 T10 范围，登记为后续项（方案 §10）。
+//    · GPU 臂 `compare_per_node=false`：逐节点 CPU 参考对拍属**测试职能**，已迁到
+//      `tests/ai/neural_network/v3/test_v3_acceptance.cpp`（`--device dx12`）；demo 只打印
+//      `gpu_nodes/cpu_nodes/回退计数/帧耗时`。
+// 3) **测试职能迁出**（用户 2026-11-21 裁定）：T5 合成多任务 IR、nc=4 草种表七步后处理、
+//    时序计数、结构化候选落盘、显式 `--entry`、`--threads`、`--out`、逐节点对拍全部迁到
+//    tests 下的无人值守验收目标 `test_v3_acceptance`（probe 风格、不进 ctest、EXCLUDE_FROM_ALL）。
+// 4) **相机不可用不静默**：日志告警后回退确定性合成输入（或 `--image` 图片）继续跑
+//    （无实时画面），并写明「本次无相机」；相机采集循环不因推理慢而阻塞。
+//
+// 边界：V1/V2 分支零改动；V3 只用库公共头（不改库）；demo 数字只作「本次运行实况」，
+// 不参与三臂对拍、不作比值来源。
+
+// 编译预算 = **运行期池核心线程数**（用户 2026-11-21 裁定，口径变更；定义见文件末尾
+// v3_demo_thread_budget）：既进 bitmap/plan_hash，也**是单节点列块并行上限**——derive_bitmap 里
+// blocks = min(ceil(cost/kGrain), budget)（exec_plan.cpp:156-158），固定 4 会把 conv 压到 4 路；
+// 可复现口径改为「同机同池配置下可复现」，台账 041c8bda42cf7007 限定为 tests `--threads 4`。
+static int v3_demo_thread_budget();
+// 3 帧在途：提交队列深度 / 执行器 max_inflight（显示循环不等待推理）
+static constexpr int kDemoV3Inflight = 3;
+// 无相机（回退合成输入/图片）时跑的帧数 = 一个在途窗口，跑完回菜单
+static constexpr int kDemoV3FallbackFrames = 3;
+// 台账基线：ONNX office + budget=4 + 合成输入的帧校验和（旧 demo 基线，十进制）。
+// ★ 日志里写作 `0x9427604722699381522` 是**历史格式**：message/fmt 的 `{:016x}` 不解析 x
+//   类型符、按十进制输出（include/message/fmt/message_fmt.h:190-199 只走 to_string）。
+//   为保持台账字符串可对照，打印格式不改；比较用本常量（十进制真值）。
+static constexpr std::uint64_t kDemoV3BaselineChecksum = 9427604722699381522ull;
 
 struct V3DemoOptions {
-    std::string model = "yolov8n-office";  // res/models/ 下子目录名
-    std::string entry = "onnx";            // onnx（主路径）| json（旧版兼容）
-    std::string image;                     // 空 = 合成输入
-    int frames = 1;                        // 单进程连续帧数
-    int thread_budget = 4;                 // 固定预算 ⇒ plan_hash/bitmap_version 可复现
-    double conf_threshold = 0.25;          // det-only 解码的 NMS 置信度门
-    std::string out_dir;                   // 非空 ⇒ 落盘结构化候选 JSON
-    bool multitask = false;                // T5 合成 IR + nc=4 草种表七步管线
+    // 模型：配置面「3. 模型选择」的目录名（res/models/<名>）；空 ⇒ 缺省 yolov8n-office
+    std::string model = "yolov8n-office";
+    // 真实图片输入（CLI `--image`）；空 ⇒ 相机（菜单）或确定性合成输入（CLI）
+    std::string image;
+    // 相机（菜单路径 = 真 demo）：打开真实摄像机 + imshow 实时显示，ESC 退出；
+    // 相机不可用 ⇒ 告警 + 回退合成/图片输入（无实时画面），本次跑 kDemoV3FallbackFrames 帧
+    bool use_camera = false;
+    int camera_index = 0;
+    CameraKind camera_kind = CameraKind::Rgb;
+    // 总帧数上限：>0 = 跑满 N 帧后返回；<=0 = 相机实时直到 ESC（菜单缺省）
+    int frames = kDemoV3FallbackFrames;
+    double conf_threshold = 0.25;          // 与配置面「4. 置信度阈值」同一份值
+    // 设备与混合精度：直接复用配置面第 6/7 项的同一份字段（V3 不另造开关）
+    //   · None      ⇒ run::Session（库内并行执行器，CPU）
+    //   · DirectX12 ⇒ run::GpuExecSession（V3 GPU 计划；失败逐节点回退 CPU）
+    //   · OpenGL    ⇒ V3 GPU 计划只认 DX12 ⇒ 明确按 CPU 执行（不静默冒充 GPU）
+    GpuBackendType device = GpuBackendType::None;
+    bool mixed_precision = true;           // 混合精度：对应 GpuExecOptions::fp16（仅 DX12 生效）
 };
 
 static uint64_t v3_tensor_checksum(const Tensor& t) {
@@ -1749,81 +1892,6 @@ static const v3ns::Value* v3_find_value(const v3ns::ExecPlan& plan,
     return nullptr;
 }
 
-// --out 的 UTF-8 字符串 → 宽路径。Windows 上 std::filesystem::path(std::string)
-// 按 ANSI 代码页解释；本仓路径含中文（E:\文档\...），直接窄构造会在
-// create_directories 的编码转换处失败/abort。故显式按 UTF-8 转宽。
-static std::filesystem::path v3_path_from_utf8(const std::string& utf8) {
-#ifdef _WIN32
-    if (utf8.empty()) return std::filesystem::path();
-    const int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
-                                         static_cast<int>(utf8.size()), nullptr, 0);
-    if (wlen <= 0) return std::filesystem::path(utf8);
-    std::wstring w(static_cast<std::size_t>(wlen), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()),
-                        w.data(), wlen);
-    return std::filesystem::path(w);
-#else
-    return std::filesystem::path(utf8);
-#endif
-}
-
-// 进程命令行 → UTF-8。MSVC 的窄 argv 按 ANSI 代码页（简中 = GBK）解码
-// CreateProcessW 的宽命令行，直接当 UTF-8 用会把「文档」等中文路径写坏
-// （实测 --out 会创建 E:\�ĵ� 目录）。故先把每个 argv 按 ACP → 宽 → UTF-8。
-static std::string v3_ansi_arg_to_utf8(const char* s) {
-#ifdef _WIN32
-    const int wlen = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
-    if (wlen <= 1) return std::string(s);
-    std::wstring w(static_cast<std::size_t>(wlen), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, s, -1, w.data(), wlen);
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), wlen - 1,
-                                      nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return std::string(s);
-    std::string u(static_cast<std::size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), wlen - 1, u.data(), n, nullptr,
-                        nullptr);
-    return u;
-#else
-    return std::string(s);
-#endif
-}
-
-// 宽路径 → UTF-8（仅用于日志；避免 path::string() 的 ANSI 转换异常）
-static std::string v3_path_to_utf8(const std::filesystem::path& p) {
-#ifdef _WIN32
-    const std::wstring& w = p.native();
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(),
-                                      static_cast<int>(w.size()), nullptr, 0,
-                                      nullptr, nullptr);
-    if (n <= 0) return {};
-    std::string s(static_cast<std::size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
-                        s.data(), n, nullptr, nullptr);
-    return s;
-#else
-    return p.string();
-#endif
-}
-
-static bool v3_write_text(const std::filesystem::path& dir, const std::string& name,
-                          const std::string& text) {
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        LOG_WARN("[V3] 无法创建输出目录 {}: {}", v3_path_to_utf8(dir), ec.message());
-        return false;
-    }
-    const auto file_path = dir / v3_path_from_utf8(name);
-    std::ofstream f(file_path, std::ios::binary);
-    if (!f) {
-        LOG_WARN("[V3] 无法写入 {}", v3_path_to_utf8(file_path));
-        return false;
-    }
-    f << text;
-    return true;
-}
-
 // ── Session::stats() 退出打印（C16 字段全量，含每节点块数 / 交付策略 / 在途帧）──
 static void v3_print_session_stats(const v3ns::ExecPlan& plan,
                                    const v3run::SessionStats& st) {
@@ -1858,41 +1926,68 @@ static void v3_print_session_stats(const v3ns::ExecPlan& plan,
              (st.plan_hash == plan.plan_hash()) ? "是" : "否");
 }
 
-// ── 时序计数（T6 §9.5/§9.8：demo 适配层从 PerStreamStateStore 只读消费）──
-static void v3_print_temporal_stats(v3pp::PerStreamStateStore& store) {
-    auto tc = store.total_counters();
-    if (!tc.ok()) {
-        LOG_WARN("[V3 stats] temporal_total 读取失败: {}", tc.message());
-        return;
+// ── RunAppConfig → V3DemoOptions（配置面 → v3 装配参数的唯一映射）──────────
+// D1-v3：V3 **不新增任何配置项**。模型取「3. 模型选择」的 model_name（目录名，空 ⇒ 日志说明
+// 后用缺省 yolov8n-office）；设备/混合精度取第 6/7 项同一份字段；帧数固定 3 帧在途（菜单
+// 走相机实时直到 ESC：frames=0）；入口/后处理形态/编译预算都不从配置面来（代码判定 / 池核心线程数）。
+static V3DemoOptions v3_options_from_config(const RunAppConfig& c) {
+    V3DemoOptions o;
+    o.model = c.model_name;                // 空 ⇒ run_v3_demo 内说明并取缺省
+    o.use_camera = true;                   // 菜单路径 = 真 demo：真实相机 + 实时显示
+    o.camera_index = c.camera_index;
+    o.camera_kind = c.camera_kind;
+    o.frames = 0;                          // 0 = 相机实时直到 ESC（相机不可用 ⇒ 回退固定帧数）
+    o.conf_threshold = c.conf_threshold;   // 与 V1/V2 共用「4. 置信度阈值」
+    o.device = c.gpu_backend;              // CPU / RHI-OpenGL / RHI-DX12
+    o.mixed_precision = c.mixed_precision; // fp16 = GpuExecOptions::fp16（仅 DX12 生效）
+    return o;
+}
+
+// ── V3 GPU 执行器（T10.3）逐帧报告：路由/回退/精度计数 ─────────────────────
+// 设备自证（adapter/feature_level/fp16/compute_queue）由会话构造后一次性打印；
+// 这里补「GPU 节点数 / 回退计数 / fp16 档」的运行期事实，回退节点逐条给确定性原因。
+// **注意**：demo 的 `GpuExecOptions::compare_per_node = false`（逐节点 CPU 参考对拍属测试
+// 职能，已迁 tests/test_v3_acceptance 的 `--device dx12`）⇒ 本函数不再统计对拍行；帧耗时
+// 由调用方计时打印。**不得**把 `gpu_output_cache_` 当帧数据（gpu_backend.md §5）。
+static void v3_print_gpu_frame_report(int frame, bool fp16_on,
+                                      const v3run::GpuExecSession& s,
+                                      const v3run::GpuFrameReport& rep,
+                                      double frame_ms) {
+    const auto& st = rep.stats;
+    const auto& dp = s.device_plan();
+    LOG_INFO("[V3 GPU] frame={} 路由: node_count={} gpu_nodes={} cpu_nodes={} "
+             "no_gpu_entry={} exception_fallback={} fail_fallback={} internal_cpu={} "
+             "single_device_calls={} multi_device_calls={} weight_resident={} "
+             "uploads={} downloads={} 帧耗时={:.2f}ms",
+             frame, st.node_count, st.gpu_nodes, st.cpu_nodes, st.no_gpu_entry_nodes,
+             st.gpu_exception_fallback_nodes, st.gpu_fail_fallback_nodes,
+             st.gpu_internal_cpu_nodes, st.single_device_calls, st.multi_device_calls,
+             st.weight_resident_nodes, st.uploads, st.downloads, frame_ms);
+    LOG_INFO("[V3 GPU] frame={} 精度档: fp16={} fp16_nodes={} fp16_native={} "
+             "fp16_unsupported(cbs)={} gpu_plan_fallback={}",
+             frame, fp16_on ? 1 : 0, st.fp16_nodes, st.fp16_native_nodes,
+             st.fp16_unsupported_nodes, st.gpu_plan_fallback);
+    // 计划声明 dx12 但实际走 CPU 的节点 = 回退（逐条给原因；0 条即全部按计划执行）
+    int fell_back = 0;
+    for (std::size_t i = 0; i < rep.rows.size() && i < dp.routes.size(); ++i) {
+        const auto& r = rep.rows[i];
+        if (dp.routes[i].exec_backend != "dx12" || r.gpu) continue;
+        ++fell_back;
+        LOG_WARN("[V3 GPU] 回退节点 #{} {} ({}): {}", r.node, r.name, r.op_key,
+                 r.fallback_reason);
     }
-    const auto& c = tc.value();
-    LOG_INFO("[V3 stats] temporal_total: frames_advanced={} observations={} "
-             "tracks_created={} tracks_matched={} tracks_evicted={} "
-             "tracks_cleared_on_discontinuity={} tracks_active={} max_tracks_active={} "
-             "temporal_unstable={} exempted_single_frame={} out_of_order_frames={} "
-             "dropped_frames={} drop_events={} enter_conflicts={} resets={} "
-             "streams_created={} streams_destroyed={}",
-             c.frames_advanced, c.observations, c.tracks_created, c.tracks_matched,
-             c.tracks_evicted, c.tracks_cleared_on_discontinuity, c.tracks_active,
-             c.max_tracks_active, c.temporal_unstable, c.exempted_single_frame,
-             c.out_of_order_frames, c.dropped_frames, c.drop_events, c.enter_conflicts,
-             c.resets, c.streams_created, c.streams_destroyed);
-    for (const auto& id : store.stream_ids()) {
-        auto sc = store.stream_counters(id);
-        auto sn = store.snapshot(id);
-        if (!sc.ok() || !sn.ok()) continue;
-        LOG_INFO("[V3 stats] temporal_stream[{}]: sequence_length={} last_frame_index={} "
-                 "single_frame_mode={} tracks_active={} tracks={} | "
-                 "frames_advanced={} observations={} tracks_created={} tracks_matched={} "
-                 "tracks_evicted={} temporal_unstable={} exempted_single_frame={}",
-                 id, sn.value().sequence_length, sn.value().last_frame_index,
-                 sn.value().single_frame_mode ? "true" : "false",
-                 sc.value().tracks_active, sn.value().tracks.size(),
-                 sc.value().frames_advanced, sc.value().observations,
-                 sc.value().tracks_created, sc.value().tracks_matched,
-                 sc.value().tracks_evicted, sc.value().temporal_unstable,
-                 sc.value().exempted_single_frame);
-    }
+    LOG_INFO("[V3 GPU] frame={} 回退数={}（逐节点 CPU 对拍已迁 tests/test_v3_acceptance）",
+             frame, fell_back);
+}
+
+// GPU 执行器退出统计（与 CPU 路径的 Session::stats() 并列的同一职责位置）
+static void v3_print_gpu_totals(const v3run::GpuExecSession& s) {
+    const auto& dp = s.device_plan();
+    LOG_INFO("[V3 GPU] 退出统计: 执行器=GpuExecSession（不改 T4 Session 语义/统计）；"
+             "后端计划 available={} backend={} gpu_nodes={} cpu_nodes={} multi_nodes={}",
+             dp.available ? 1 : 0, dp.backend, dp.gpu_nodes, dp.cpu_nodes,
+             dp.multi_nodes);
+    LOG_INFO("[V3 GPU] 设备: {}", dp.device_summary);
 }
 
 // ── v3 原始输出 → RawPrediction（T6 移交项的 demo 适配层）───────────────
@@ -2140,23 +2235,23 @@ static v3ns::HeadSpec v3_det_only_spec(std::int64_t nc) {
     return spec;
 }
 
-static void v3_print_det_only_candidates(const V3MergedRaw& merged,
-                                         const std::vector<std::string>& class_names,
-                                         const v3pp::PostprocessConfig& cfg,
-                                         int frame_index,
-                                         const std::string& out_dir) {
+// det-only 解码：返回 NMS 后的检测框（原图像素），**不落盘**（D1-v3：demo 无结构化输出）。
+// verbose=false（实时模式超过前 3 帧）只打一行摘要，不逐条打印候选（防日志洪泛）。
+static std::vector<v3pp::Detection> v3_decode_det_only(
+    const V3MergedRaw& merged, const std::vector<std::string>& class_names,
+    const v3pp::PostprocessConfig& cfg, int frame_index, bool verbose) {
     // 类别名数量与 nc 不一致时（例如类别表缺失）回退为空表 ⇒ 绑定侧用 class_<id>
     std::vector<std::string> names = class_names;
     if (names.size() != static_cast<std::size_t>(merged.nc)) names.clear();
     auto head_r = v3pp::make_head_binding(v3_det_only_spec(merged.nc), names);
     if (!head_r.ok()) {
         LOG_ERROR("[V3 det-only] HeadBinding 构造失败: {}", head_r.message());
-        return;
+        return {};
     }
     auto check = v3pp::check_raw_prediction(merged.raw, head_r.value());
     if (!check.ok()) {
         LOG_ERROR("[V3 det-only] 原始预测检查失败: {}", check.message());
-        return;
+        return {};
     }
     const auto dets = v3pp::decode_detections(merged.raw, head_r.value(), cfg.nms);
     LOG_INFO("[V3 det-only] frame={} 口径=decode-only（仅第 1 步 NMS+DFL 解码） "
@@ -2165,6 +2260,7 @@ static void v3_print_det_only_candidates(const V3MergedRaw& merged,
              frame_index, merged.nc, merged.anchors, merged.scale_hw.size(),
              dets.size(), cfg.nms.conf_threshold, cfg.nms.iou_threshold,
              cfg.nms.class_agnostic ? "true" : "false");
+    if (!verbose) return dets;
     LOG_INFO("[V3 det-only] not_applicable: class_gather / box_gate / safety_zone / "
              "allowed_offset / temporal / risk_grading（office 是 80 类 COCO、无关键点、"
              "无作物/草种语义；COCO 类别不进入草种 slot，priority 无安全链路含义）");
@@ -2182,191 +2278,60 @@ static void v3_print_det_only_candidates(const V3MergedRaw& merged,
                  d.bbox[0], d.bbox[1], d.bbox[2], d.bbox[3], d.anchor_index);
     }
     if (dets.size() > kShow) {
-        LOG_INFO("[V3 det-only] 其余 {} 条候选未逐条打印（全量可经 --out 落盘）",
-                 dets.size() - kShow);
+        LOG_INFO("[V3 det-only] 其余 {} 条候选未逐条打印（demo 不落盘；结构化落盘见 "
+                 "tests/test_v3_acceptance 的 --out）", dets.size() - kShow);
     }
-    if (!out_dir.empty()) {
-        // 手工拼 JSON：本路径只含 ASCII 字段/数值（类别名做最小转义），不依赖
-        // nlohmann 的异常路径；字段与 §5 口径一一对应（priority 显式 null）。
-        auto esc = [](const std::string& s) {
-            std::string out;
-            out.reserve(s.size());
-            for (char c : s) {
-                if (c == '"' || c == '\\') out.push_back('\\');
-                out.push_back(c);
-            }
-            return out;
-        };
-        std::ostringstream js;
-        js << "{\n  \"frame_index\": " << frame_index << ",\n";
-        js << "  \"det_only\": true,\n";
-        js << "  \"veto_reason\": \"not_applicable_det_only\",\n";
-        js << "  \"priority\": null,\n";
-        js << "  \"not_applicable_steps\": [\"class_gather\", \"box_gate\", "
-              "\"safety_zone\", \"allowed_offset\", \"temporal\", \"risk_grading\"],\n";
-        js << "  \"nms\": {\"conf_threshold\": " << cfg.nms.conf_threshold
-           << ", \"iou_threshold\": " << cfg.nms.iou_threshold
-           << ", \"max_det\": " << cfg.nms.max_det
-           << ", \"class_agnostic\": " << (cfg.nms.class_agnostic ? "true" : "false")
-           << "},\n";
-        js << "  \"candidates\": [";
-        for (std::size_t i = 0; i < dets.size(); ++i) {
-            const auto& d = dets[i];
-            const std::string name =
-                (d.class_id >= 0 && static_cast<std::size_t>(d.class_id) < names.size())
-                    ? names[static_cast<std::size_t>(d.class_id)]
-                    : ("cls" + std::to_string(d.class_id));
-            if (i > 0) js << ",";
-            js << "\n    {\"class_id\": " << d.class_id
-               << ", \"class_name\": \"" << esc(name) << "\""
-               << ", \"conf\": " << d.class_conf
-               << ", \"bbox\": [" << d.bbox[0] << ", " << d.bbox[1] << ", "
-               << d.bbox[2] << ", " << d.bbox[3] << "]"
-               << ", \"anchor_index\": " << d.anchor_index
-               << ", \"veto_reason\": \"not_applicable_det_only\""
-               << ", \"priority\": null}";
-        }
-        js << "\n  ]\n}\n";
-        const std::string file =
-            "frame_" + std::to_string(frame_index) + "_det_only_candidates.json";
-        if (v3_write_text(v3_path_from_utf8(out_dir), file, js.str())) {
-            LOG_INFO("[V3 det-only] 结构化候选已落盘: {}/{}", out_dir, file);
-        }
+    return dets;
+}
+
+// ── 后处理形态自动推导（V3 零新增配置项：不再有「单任务/多任务」开关）──────────
+// 判据（按优先级，逐条打印依据与结论；推导不出 ⇒ 按单任务）：
+//   ① IR `tasks[]` 声明了 `kpt` 任务（多任务资产：task 配置带草种表/关键点任务）；
+//   ② 编译后 plan 里存在 kpt 分支节点（节点名含 `kpt`）；
+//   ③ 图输出 ≥ 2（det + 其它任务各自的输出）；
+// 三者皆不满足 ⇒ 单任务 det-only（office 就是这一档：1 个输出、无 kpt 任务）。
+struct V3PostShape {
+    bool multitask = false;
+    std::string basis;   // 推导依据（日志原文）
+};
+
+static V3PostShape v3_derive_post_shape(const v3ns::ExecPlan& plan, const v3ns::Ir& ir) {
+    V3PostShape s;
+    for (const auto& t : ir.tasks) {
+        if (t.kind != "kpt") continue;
+        s.multitask = true;
+        s.basis = "IR tasks[] 声明了 kpt 任务 \"" + t.name + "\"（多任务资产）";
+        return s;
     }
-}
-
-// ── 多任务 nc=4：内置 T5 合成 IR（det + kpt 双任务共享 backbone）──
-static v3ns::Ir v3_make_multitask_ir() {
-    v3ns::Ir ir;
-    ir.name = "t11-demo-multitask";
-    v3ns::Value in;
-    in.name = "input";
-    in.kind = v3ns::ValueKind::input;
-    in.dtype = v3ns::DType::f32;
-    in.layout = v3ns::Layout::nchw;
-    ir.values.push_back(in);
-
-    auto add_node = [&](const std::string& name, const std::string& op,
-                        const std::vector<std::pair<std::string, std::string>>& ins,
-                        const std::string& out, const v3ns::Params& params) {
-        v3ns::Node n;
-        n.name = name;
-        n.op_key = op;
-        n.version = 1;
-        for (const auto& [port, v] : ins) n.inputs[port] = v;
-        n.outputs["output_00"] = out;
-        n.params = params;
-        ir.nodes.push_back(std::move(n));
-        v3ns::Value v;
-        v.name = out;
-        v.kind = v3ns::ValueKind::activation;
-        v.dtype = v3ns::DType::f32;
-        v.layout = v3ns::Layout::nchw;
-        v.producer = name;
-        ir.values.push_back(std::move(v));
-    };
-
-    v3ns::Params stem{{"in_channels", std::int64_t{3}},
-                      {"out_channels", std::int64_t{8}},
-                      {"kernel_size", std::int64_t{3}},
-                      {"stride", std::int64_t{1}},
-                      {"padding", std::int64_t{1}}};
-    add_node("stem", "conv2d", {{"input_00", "input"}}, "v_stem", stem);
-    v3ns::Params branch = stem;
-    branch["in_channels"] = std::int64_t{8};
-    add_node("p3", "conv2d", {{"input_00", "v_stem"}}, "v_p3", branch);
-    add_node("p4", "conv2d", {{"input_00", "v_stem"}}, "v_p4", branch);
-    add_node("p5", "conv2d", {{"input_00", "v_stem"}}, "v_p5", branch);
-    v3ns::Params det;
-    det["in_channels_list"] = std::vector<std::int64_t>{8, 8, 8};
-    det["num_classes"] = std::int64_t{4};
-    det["reg_max"] = std::int64_t{16};
-    det["branch_depth"] = std::int64_t{1};
-    add_node("head_det", "detect_head",
-             {{"input_00", "v_p3"}, {"input_01", "v_p4"}, {"input_02", "v_p5"}},
-             "v_head_det", det);
-    // kpt 分支：1×1 conv，out_channels 由草种表派生（4 类真实 schema ⇒ 9 通道）
-    v3ns::Params kpt{{"in_channels", std::int64_t{8}},
-                     {"out_channels", std::int64_t{9}},
-                     {"kernel_size", std::int64_t{1}},
-                     {"stride", std::int64_t{1}},
-                     {"padding", std::int64_t{0}}};
-    add_node("head_kpt", "conv2d", {{"input_00", "v_stem"}}, "v_head_kpt", kpt);
-    ir.outputs = {"v_head_det", "v_head_kpt"};
-    // 静态形状：Session 的内存计划与 demo 的分尺度解码都依赖 shape（执行期不做形状推导）。
-    // v_head_det 是 detect_head 的**未解码** flat 输出：每 anchor (nc + 4*reg_max)
-    // 个值 × 3 尺度 × 256 位置 = 68 × 768 = 52224。
-    auto set_shape = [&](const std::string& name, std::vector<std::int64_t> shape) {
-        for (auto& v : ir.values) {
-            if (v.name == name) v.shape = std::move(shape);
-        }
-    };
-    set_shape("input", {1, 3, 16, 16});
-    set_shape("v_stem", {1, 8, 16, 16});
-    set_shape("v_p3", {1, 8, 16, 16});
-    set_shape("v_p4", {1, 8, 16, 16});
-    set_shape("v_p5", {1, 8, 16, 16});
-    set_shape("v_head_det", {1, 52224});
-    set_shape("v_head_kpt", {1, 9, 16, 16});
-    ir.rebuild_connectivity();
-    return ir;
-}
-
-// 4 类真 schema（数据集格式要求.md）：0 asparagus 作物只框无点；1/2/3 草各 1 点。
-static const char* v3_multitask_task_json() {
-    return R"({
-  "species": [
-    {"name": "asparagus", "keypoints": 0, "crop": true},
-    {"name": "grass_a",   "keypoints": 1, "crop": false},
-    {"name": "grass_b",   "keypoints": 1, "crop": false},
-    {"name": "grass_c",   "keypoints": 1, "crop": false}
-  ],
-  "class_species": [0, 1, 2, 3],
-  "tasks": [
-    {"name": "det", "kind": "det", "outputs": ["v_head_det"],
-     "head": {"branch_node": "head_det", "num_classes": 4, "reg_max": 16,
-              "branch_depth": 1, "strides": [8,16,32], "embed_dim": 0}},
-    {"name": "kpt", "kind": "kpt", "outputs": ["v_head_kpt"],
-     "head": {"branch_node": "head_kpt", "num_classes": 4, "reg_max": 16,
-              "embed_dim": 0}}
-  ]
-})";
-}
-
-static void v3_fill_synthetic_weights(v3ns::ExecPlan& plan) {
-    // 确定性合成权重（无真实多任务资产）：与 test_multitask_head_spec.cpp 同式
-    std::size_t idx = 0;
-    for (auto& op : plan.operators) {
-        for (auto& p : op->parameters()) {
-            auto& vals = p->value().values();
-            for (std::size_t i = 0; i < vals.size(); ++i) {
-                vals[i] = 0.001f * static_cast<float>((idx + i) % 97) - 0.04f;
-            }
-            ++idx;
-        }
+    for (const auto& n : plan.nodes) {
+        if (n.name.find("kpt") == std::string::npos) continue;
+        s.multitask = true;
+        s.basis = "编译后 plan 含 kpt 分支节点 \"" + n.name + "\"（op_key=" + n.op_key + "）";
+        return s;
     }
+    if (plan.outputs.size() >= 2) {
+        s.multitask = true;
+        s.basis = "图输出 " + std::to_string(plan.outputs.size()) + " 个（≥2）";
+        return s;
+    }
+    s.multitask = false;
+    s.basis = "IR tasks[] 无 kpt 任务、plan 无 kpt 分支节点、图输出 1 个 ⇒ 单任务 det-only";
+    return s;
 }
 
-// 多任务七步管线：结构化候选（含 veto_reason/priority）+ 时序计数
-static bool v3_run_multitask_postprocess(
-    const v3ns::ExecPlan& plan, const V3MergedRaw& merged,
-    v3ns::registry::Registry& reg, const V3DemoOptions& opt,
-    const std::vector<std::string>& class_names, int frame_index,
-    const std::string& frame_id, v3pp::PerStreamStateStore& store) {
-    auto spec = v3ns::HeadSpec{};
-    spec.kind = "kpt";
-    spec.branch_node = "head_kpt";
-    spec.num_classes = 4;
-    spec.reg_max = 16;
-    spec.species = {{"asparagus", 0, true},
-                    {"grass_a", 1, false},
-                    {"grass_b", 1, false},
-                    {"grass_c", 1, false}};
-    spec.class_species = {0, 1, 2, 3};
+// ── 多任务七步后处理（推导得出时才走）：head spec 取自 IR task 声明 ──────────
+// D1-v3：T5 的 nc=4 合成 IR/合成权重/草种表属**测试职能**，已迁到
+// tests/ai/neural_network/v3/test_v3_acceptance.cpp（`--multitask`）。demo 侧只保留
+// 「真实多任务资产」用的通用七步入口：spec 由 IR task 的 head_spec 重建，不硬编码草种表。
+static bool v3_run_multitask_derived(
+    const v3ns::ExecPlan& plan, const V3MergedRaw& merged, v3ns::registry::Registry& reg,
+    const v3ns::HeadSpec& spec, const std::vector<std::string>& class_names,
+    int frame_index, const std::string& frame_id, int total_frames,
+    v3pp::PerStreamStateStore& store, bool verbose,
+    std::vector<v3pp::Record>* records_out) {
+    (void)plan;
     std::vector<std::string> names = class_names;
-    if (names.size() != 4) {
-        names = {"asparagus", "grass_a", "grass_b", "grass_c"};
-    }
+    if (names.size() != static_cast<std::size_t>(spec.num_classes)) names.clear();
     auto head_r = v3pp::make_head_binding(spec, names);
     if (!head_r.ok()) {
         LOG_ERROR("[V3 multitask] HeadBinding 失败: {}", head_r.message());
@@ -2379,7 +2344,7 @@ static bool v3_run_multitask_postprocess(
         return false;
     }
     if (store.stream_count() == 0) {
-        auto cr = store.create("t11-demo", opt.frames);
+        auto cr = store.create("v3-demo", total_frames > 0 ? total_frames : -1);
         if (!cr.ok()) {
             LOG_ERROR("[V3 multitask] stream 创建失败: {}", cr.message());
             return false;
@@ -2391,12 +2356,11 @@ static bool v3_run_multitask_postprocess(
     meta.frame_index = frame_index;
     meta.timestamp = static_cast<double>(frame_index) / 30.0;
     meta.imgsz = merged.scale_hw.empty()
-        ? 16
+        ? 0
         : static_cast<std::int64_t>(std::max(merged.scale_hw.front()[0],
                                              merged.scale_hw.front()[1]));
-    (void)plan;
     auto doc_r = v3pp::run_postprocess(merged.raw, meta, cfg, head_r.value(),
-                                       chain_r.value(), &store, "t11-demo");
+                                       chain_r.value(), &store, "v3-demo");
     if (!doc_r.ok()) {
         LOG_ERROR("[V3 multitask] 七步后处理失败: {}", doc_r.message());
         return false;
@@ -2404,76 +2368,350 @@ static bool v3_run_multitask_postprocess(
     const v3pp::FrameDocument& doc = doc_r.value();
     const auto counts = v3pp::count_records(doc.records);
     LOG_INFO("[V3 multitask] frame={} 结构化候选: n_records={} n_targets={} "
-             "n_vision_pass={} n_vetoed={} n_crop_records={}",
+             "n_vision_pass={} n_vetoed={} n_crop_records={}（demo 不落盘）",
              frame_index, counts.n_records, counts.n_targets, counts.n_vision_pass,
              counts.n_vetoed, counts.n_crop_records);
-    const std::size_t kShow = 20;
-    for (std::size_t i = 0; i < doc.records.size() && i < kShow; ++i) {
-        const auto& r = doc.records[i];
-        LOG_INFO("[V3 候选] frame={} #{} class_id={} class_name={} conf={:.6f} "
-                 "priority={} vision_pass={} veto_reason={} veto_reasons={} "
-                 "kp_slot={} temporal_frames_seen={} risk_flag={}",
-                 frame_index, i, r.class_id, r.class_name, r.class_conf, r.priority,
-                 r.vision_pass ? "true" : "false",
-                 r.veto_reason ? v3pp::render_veto_reason(
-                                     *r.veto_reason, r.overlap_crop_class_id)
-                               : "none",
-                 r.veto_reason_string(), r.kp_slot ? *r.kp_slot : -1,
-                 r.temporal_frames_seen, r.risk_flag ? *r.risk_flag : "none");
-    }
-    if (doc.records.size() > kShow) {
-        LOG_INFO("[V3 multitask] 其余 {} 条候选未逐条打印（全量经 --out 落盘）",
-                 doc.records.size() - kShow);
-    }
-    if (!opt.out_dir.empty()) {
-        auto json_r = v3pp::frame_document_to_json(doc);
-        if (json_r.ok()) {
-            const std::string name =
-                "frame_" + std::to_string(frame_index) + "_candidates.json";
-            if (v3_write_text(v3_path_from_utf8(opt.out_dir), name, json_r.value())) {
-                LOG_INFO("[V3 multitask] 结构化候选已落盘: {}/{}", opt.out_dir, name);
-            }
-        } else {
-            LOG_WARN("[V3 multitask] 候选 JSON 序列化失败: {}", json_r.message());
+    if (verbose) {
+        const std::size_t kShow = 20;
+        for (std::size_t i = 0; i < doc.records.size() && i < kShow; ++i) {
+            const auto& r = doc.records[i];
+            LOG_INFO("[V3 候选] frame={} #{} class_id={} class_name={} conf={:.6f} "
+                     "priority={} vision_pass={} veto_reason={} veto_reasons={} "
+                     "kp_slot={} temporal_frames_seen={} risk_flag={}",
+                     frame_index, i, r.class_id, r.class_name, r.class_conf, r.priority,
+                     r.vision_pass ? "true" : "false",
+                     r.veto_reason ? v3pp::render_veto_reason(
+                                         *r.veto_reason, r.overlap_crop_class_id)
+                                   : "none",
+                     r.veto_reason_string(), r.kp_slot ? *r.kp_slot : -1,
+                     r.temporal_frames_seen, r.risk_flag ? *r.risk_flag : "none");
         }
     }
+    if (records_out) *records_out = doc.records;
     return true;
 }
 
+// ── 在途统计（证明显示未被推理阻塞：显示循环次数 vs 在途深度 vs 帧耗时）──────
+struct V3PipelineCounters {
+    std::uint64_t submitted = 0;        // 提交成功
+    std::uint64_t submit_rejected = 0;  // 在途满且无可丢（等价丢最新，不阻塞）
+    std::uint64_t completed = 0;        // 执行完成
+    std::uint64_t delivered = 0;        // 被显示循环取走
+    std::uint64_t dropped = 0;          // 执行器丢弃 / 被更新帧覆盖
+    std::uint64_t display_loops = 0;    // 显示循环次数（相机帧驱动）
+    std::vector<double> frame_ms;       // 每帧耗时样本
+};
+
+static double v3_percentile(const std::vector<double>& samples, double q) {
+    if (samples.empty()) return 0.0;
+    std::vector<double> v = samples;
+    std::sort(v.begin(), v.end());
+    const double pos = q * static_cast<double>(v.size() - 1);
+    const std::size_t lo = static_cast<std::size_t>(pos);
+    const std::size_t hi = (lo + 1 < v.size()) ? lo + 1 : lo;
+    const double frac = pos - static_cast<double>(lo);
+    return v[lo] * (1.0 - frac) + v[hi] * frac;
+}
+
+static void v3_print_pipeline_stats(const char* arm, const V3PipelineCounters& c) {
+    LOG_INFO("[V3 stats] {} 在途={} submitted={} completed={} delivered={} dropped={} "
+             "submit_rejected={} 显示循环={} 帧耗时 p50={:.2f}ms p95={:.2f}ms 样本={}",
+             arm, kDemoV3Inflight, c.submitted, c.completed, c.delivered, c.dropped,
+             c.submit_rejected, c.display_loops, v3_percentile(c.frame_ms, 0.50),
+             v3_percentile(c.frame_ms, 0.95), c.frame_ms.size());
+}
+
+// ── 一帧的绘制数据（框已由 letterbox meta 反算回该帧原图像素）──
+struct V3FrameOutcome {
+    bool ok = false;
+    std::string error;
+    letterbox_meta meta{};                        // 产出帧的 letterbox 反算参数
+    std::vector<std::array<double, 4>> boxes;     // 原图像素 x1,y1,x2,y2
+    std::vector<std::string> labels;              // 与 boxes 对齐（类名 + 置信度）
+    std::uint64_t seq = 0;
+    double frame_ms = 0.0;
+};
+
+static std::string v3_box_label(const std::vector<std::string>& class_names,
+                               std::int64_t class_id, double conf) {
+    std::string label;
+    if (class_id >= 0 && static_cast<std::size_t>(class_id) < class_names.size()) {
+        label = class_names[static_cast<std::size_t>(class_id)];
+    } else {
+        label = "cls" + std::to_string(class_id);
+    }
+    char conf_buf[16];
+    std::snprintf(conf_buf, sizeof(conf_buf), " %.2f", conf);
+    label += conf_buf;
+    return label;
+}
+
+// ── 原始输出 → 绘制数据（合并 + det-only 解码 / 七步后处理）──
+static bool v3_build_outcome(const v3ns::ExecPlan& plan, const v3ns::Ir& ir,
+                             const V3PostShape& shape, const v3ns::HeadSpec* kpt_spec,
+                             v3ns::registry::Registry& reg,
+                             const std::vector<Tensor>& outputs,
+                             const letterbox_meta& meta, std::int64_t canvas_h,
+                             std::int64_t canvas_w,
+                             const std::vector<std::string>& class_names,
+                             double conf_threshold, int frame_index,
+                             int total_frames, v3pp::PerStreamStateStore* store,
+                             bool verbose, V3FrameOutcome& out) {
+    if (outputs.empty()) {
+        out.error = "没有输出张量";
+        return false;
+    }
+    const Tensor* det = &outputs.front();
+    const Tensor* kpt = nullptr;
+    if (shape.multitask && outputs.size() >= 2) {
+        // 输出序 = plan.outputs 声明序；det 是 1D 原始拼接、kpt 是 4D 空间张量
+        det = (outputs[0].shape().size() == 4) ? &outputs[1] : &outputs[0];
+        kpt = (det == &outputs[0]) ? &outputs[1] : &outputs[0];
+    }
+    std::string merge_err;
+    auto merged = v3_merge_det_kpt(plan, *det, kpt, meta, canvas_h, canvas_w,
+                                   merge_err);
+    if (!merged) {
+        out.error = "原始输出合并失败: " + merge_err;
+        return false;
+    }
+    out.meta = meta;
+    if (shape.multitask && kpt_spec && store) {
+        std::vector<v3pp::Record> records;
+        if (!v3_run_multitask_derived(plan, *merged, reg, *kpt_spec, class_names,
+                                      frame_index, "v3-f" + std::to_string(frame_index),
+                                      total_frames, *store, verbose, &records)) {
+            out.error = "多任务七步后处理失败";
+            return false;
+        }
+        for (const auto& r : records) {
+            out.boxes.push_back(r.bbox);
+            out.labels.push_back(v3_box_label(class_names, r.class_id, r.class_conf));
+        }
+    } else {
+        v3pp::PostprocessConfig cfg = v3pp::default_postprocess_config();
+        cfg.nms.conf_threshold = conf_threshold;   // 与「4. 置信度阈值」共用同一份值
+        const auto dets = v3_decode_det_only(*merged, class_names, cfg, frame_index,
+                                             verbose);
+        for (const auto& d : dets) {
+            out.boxes.push_back(d.bbox);
+            out.labels.push_back(v3_box_label(class_names, d.class_id, d.class_conf));
+        }
+    }
+    out.ok = true;
+    return true;
+}
+
+// ── 绘制：最近一次完成的检测框画在当前采集帧上（画面永远不冻结）──
+static void v3_draw_overlay(cv::Mat& frame, const V3FrameOutcome& last) {
+    if (!last.ok || last.boxes.empty()) return;
+    // 产出帧与当前帧分辨率可能不同（相机重连/双目切换）：按原图尺寸等比映射
+    const double sx = (last.meta.orig_w > 0)
+        ? static_cast<double>(frame.cols) / static_cast<double>(last.meta.orig_w) : 1.0;
+    const double sy = (last.meta.orig_h > 0)
+        ? static_cast<double>(frame.rows) / static_cast<double>(last.meta.orig_h) : 1.0;
+    for (std::size_t i = 0; i < last.boxes.size(); ++i) {
+        const auto& b = last.boxes[i];
+        const int x1 = static_cast<int>(b[0] * sx);
+        const int y1 = static_cast<int>(b[1] * sy);
+        const int x2 = static_cast<int>(b[2] * sx);
+        const int y2 = static_cast<int>(b[3] * sy);
+        cv::rectangle(frame, cv::Point(x1, y1), cv::Point(x2, y2),
+                      cv::Scalar(0, 255, 0), 2);
+        if (i >= last.labels.size()) continue;
+        const std::string& label = last.labels[i];
+        int baseline = 0;
+        const cv::Size ts = cv::getTextSize(label, cv::FONT_HERSHEY_SIMPLEX, 0.5, 1,
+                                            &baseline);
+        cv::rectangle(frame, cv::Point(x1, y1 - ts.height - baseline - 4),
+                      cv::Point(x1 + ts.width, y1), cv::Scalar(0, 255, 0),
+                      cv::FILLED);
+        cv::putText(frame, label, cv::Point(x1, y1 - baseline - 2),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 0), 1);
+    }
+}
+
+// ── GPU 臂流水线：队列在途=3、队满丢最旧、工作线程**串行**执行单帧 GPU 执行器 ──
+// 为什么串行：T10.3 只交付单帧 GPU 执行器（`gpu_output_cache_` 每实例可变、不可当帧数据），
+// 每帧 GPU 槽/算子实例克隆超出 T10 范围（方案 §10 后续项）⇒ **流水线级** 3 帧在途、
+// 执行级 inflight=1。相机采集与显示不因此阻塞（采集/显示在主线程，执行在 worker）。
+class V3GpuPipe {
+public:
+    struct FrameIn {
+        Tensor input;
+        letterbox_meta meta;
+        std::uint64_t seq = 0;
+        int frame_index = 0;
+    };
+
+    struct FrameOut {
+        bool ok = false;
+        std::string error;
+        v3run::GpuFrameReport report;   // 逐帧报告（路由/回退计数 + 输出张量）
+        letterbox_meta meta{};
+        std::uint64_t seq = 0;
+        int frame_index = 0;
+        double frame_ms = 0.0;
+    };
+
+    V3GpuPipe(v3run::GpuExecSession& session, std::size_t depth)
+        : session_(session), depth_(depth) {
+        worker_ = std::thread([this] { loop(); });
+    }
+    ~V3GpuPipe() { stop(); }
+
+    V3GpuPipe(const V3GpuPipe&) = delete;
+    V3GpuPipe& operator=(const V3GpuPipe&) = delete;
+
+    /// 提交一帧（不阻塞）：在途满 ⇒ 丢最旧排队帧；无排队帧可丢（全在执行中）⇒ 丢最新。
+    /// @return false = 本帧因背压被丢（计 submit_rejected）
+    bool submit(FrameIn f) {
+        std::lock_guard lk(m_);
+        if (stopping_) return false;
+        if (q_.size() + busy_ >= depth_) {
+            if (q_.empty()) { ++rejected_; return false; }
+            q_.pop_front();
+            ++dropped_;
+        }
+        q_.push_back(std::move(f));
+        ++submitted_;
+        cv_.notify_one();
+        return true;
+    }
+
+    /// 取一帧已完成结果（非阻塞；FIFO ⇒ 与 seq 同序交付）
+    std::optional<FrameOut> try_take() {
+        std::lock_guard lk(m_);
+        if (out_.empty()) return std::nullopt;
+        FrameOut f = std::move(out_.front());
+        out_.pop_front();
+        return f;
+    }
+
+    std::size_t inflight() const {
+        std::lock_guard lk(m_);
+        return q_.size() + busy_;
+    }
+    bool idle() const {
+        std::lock_guard lk(m_);
+        return q_.empty() && busy_ == 0 && out_.empty();
+    }
+    std::uint64_t submitted() const { std::lock_guard lk(m_); return submitted_; }
+    std::uint64_t completed() const { std::lock_guard lk(m_); return completed_; }
+    std::uint64_t dropped() const { std::lock_guard lk(m_); return dropped_; }
+    std::uint64_t rejected() const { std::lock_guard lk(m_); return rejected_; }
+
+    // 退出取舍：先停投递，再把 q_ 内已入队帧串行执行完再 join；ESC 退出最多多等 ≤depth-1 帧（本机 GPU ~0.42 s/帧，<1 s），换来不丢已完成帧的确定性
+    void stop() {
+        {
+            std::lock_guard lk(m_);
+            if (stopping_) return;
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+private:
+    void loop() {
+        while (true) {
+            FrameIn f;
+            {
+                std::unique_lock lk(m_);
+                cv_.wait(lk, [this] { return stopping_ || !q_.empty(); });
+                if (q_.empty()) return;   // stopping_ 且队列空 ⇒ 退出
+                f = std::move(q_.front());
+                q_.pop_front();
+                ++busy_;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            auto rep_r = session_.run_frame({f.input});
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            FrameOut out;
+            out.seq = f.seq;
+            out.meta = f.meta;
+            out.frame_index = f.frame_index;
+            out.frame_ms = ms;
+            if (rep_r.ok()) {
+                out.ok = true;
+                out.report = std::move(rep_r).value();
+            } else {
+                out.ok = false;
+                out.error = rep_r.message();
+            }
+            {
+                std::lock_guard lk(m_);
+                out_.push_back(std::move(out));
+                --busy_;
+                ++completed_;
+            }
+        }
+    }
+
+    v3run::GpuExecSession& session_;
+    const std::size_t depth_;              // 在途深度（=3）
+    mutable std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<FrameIn> q_;
+    std::deque<FrameOut> out_;
+    std::size_t busy_ = 0;                 // 正在执行（串行 ⇒ 0/1）
+    bool stopping_ = false;
+    std::uint64_t submitted_ = 0;
+    std::uint64_t completed_ = 0;
+    std::uint64_t dropped_ = 0;            // 队满丢最旧
+    std::uint64_t rejected_ = 0;           // 全在执行中，丢最新
+    std::thread worker_;
+};
+
 static bool run_v3_demo(const V3DemoOptions& opt) {
-    LOG_INFO("[V3] ===== run_yolov8 demo 构建 V3（T11）· 本次运行实况 =====");
-    LOG_INFO("[V3] 本次数字仅作「本次运行实况」：不参与三臂对拍、不作比值来源；"
-             "不声称任何精度（合成输入/合成权重无精度含义）");
-    LOG_INFO("[V3] 模型={} 入口={} 输入={} 帧数={} thread_budget={} multitask={}",
-             opt.model, opt.entry,
-             opt.image.empty() ? "合成输入（确定性）" : opt.image,
-             opt.frames, opt.thread_budget, opt.multitask ? "true" : "false");
+    LOG_INFO("[V3] ===== run_yolov8 demo 构建 V3（D1-v3：相机 + 实时显示 + 3 帧在途）"
+             "· 本次运行实况 =====");
+    LOG_INFO("[V3] 口径: 本次数字仅作「本次运行实况」，不参与三臂对拍、不作比值来源、"
+             "不声称任何精度");
+    LOG_INFO("[V3] 设备={} 混合精度={}（CPU=run::Session；DX12=run::GpuExecSession，"
+             "失败逐节点回退 CPU）",
+             device_to_string(opt.device),
+             opt.mixed_precision ? "fp16 存储（仅 DX12 生效）" : "fp32");
 
     ensure_built_in_registered();   // v1 算子注册（JSON 兼容入口的 DAG/CheckpointIO 需要）
     v3r::Registry reg;
     v3c::ensure_builtin_registered(reg);       // v3 算子契约
     v3r::ensure_builtin_onnx_rules(reg);       // ONNX 展开规则（C6 契约闸门）
-    v3pp::ensure_builtin_processors(reg);      // 七步后处理处理器
+    v3pp::ensure_builtin_processors(reg);      // 七步后处理处理器（与 tests 验收同一注册表组合）
 
     ModelManager mgr;
+
+    // ── 模型：配置面「3. 模型选择」的目录名（D1-v3：V3 零新增配置项）──
+    std::string model = opt.model;
+    if (model.empty()) {
+        model = "yolov8n-office";
+        LOG_INFO("[V3] 模型未设置（「2. 配置参数 → 3. 模型选择」为空）⇒ 使用缺省模型 "
+                 "{}（与 CLI 缺省一致）", model);
+    }
+    const std::filesystem::path model_dir = mgr.get_model_dir(model);
+    if (!std::filesystem::exists(model_dir)) {
+        LOG_ERROR("[V3] 模型目录不存在: {}（请在「2. 配置参数 → 3. 模型选择」里选一个 "
+                  "res/models 下的模型）", v3_path_to_utf8(model_dir));
+        return false;
+    }
+
+    // ── 入口自动判定（D1-v3：不再有 ONNX/JSON 开关）──
+    const std::filesystem::path legacy_cfg =
+        model_dir / v3_path_from_utf8(model + "_config.json");
+    const bool has_legacy_cfg = std::filesystem::exists(legacy_cfg);
+    const std::string entry = has_legacy_cfg ? "json" : "onnx";
+    LOG_INFO("[V3] 入口自动判定: {} —— 依据: 模型目录 {} 内{} {}"
+             "（存在 ⇒ JSON 旧版兼容路径；不存在 ⇒ ONNX 主路径）",
+             entry, v3_path_to_utf8(model_dir),
+             has_legacy_cfg ? "存在" : "不存在", v3_path_to_utf8(legacy_cfg));
+
     v3f::FrontendResult fr;
     std::string entry_note;
     v3f::FrontendDiagnostics diag;
 
-    if (opt.multitask) {
-        // T5 合成 IR：没有真实多任务资产，不假装真实精度
-        v3ns::Ir ir = v3_make_multitask_ir();
-        auto at = v3f::attach_task_config(ir, v3_multitask_task_json());
-        if (!at.ok()) {
-            LOG_ERROR("[V3] 多任务合成 IR 的草种表/head spec 注入失败: {}", at.message());
-            return false;
-        }
-        fr.ir = std::move(ir);
-        entry_note = "内置 T5 合成 IR（det+kpt 双任务；无真实权重）";
-        LOG_INFO("[V3] 入口=multitask 合成 IR: nodes={} outputs={} tasks={}",
-                 fr.ir.nodes.size(), fr.ir.outputs.size(), fr.ir.tasks.size());
-    } else if (opt.entry == "onnx") {
-        auto file = mgr.resolve_model_file(opt.model, "onnx");
+    if (entry == "onnx") {
+        auto file = mgr.resolve_model_file(model, "onnx");
         if (!file.ok()) {
             LOG_ERROR("[V3] 未找到模型 ONNX 权重: {}", file.message());
             return false;
@@ -2490,18 +2728,18 @@ static bool run_v3_demo(const V3DemoOptions& opt) {
         entry_note = "标准 ONNX 直接 lowering 到 IR（主路径，不落盘中间 ONNX）";
         LOG_INFO("[V3] 入口=onnx：{}；源图节点 {}、被规则消费 {}、未识别 {}；"
                  "IR nodes={} outputs={}",
-                 file.value().string(), diag.source_nodes, diag.consumed_nodes,
+                 v3_path_to_utf8(file.value()), diag.source_nodes, diag.consumed_nodes,
                  diag.unrecognized.size(), fr.ir.nodes.size(), fr.ir.outputs.size());
-    } else if (opt.entry == "json") {
-        const std::string cfg_path =
-            mgr.get_model_dir(opt.model).string() + "/" + opt.model + "_config.json";
-        auto cfg_r = ConfigParser::parse_network(cfg_path);
+    } else {
+        // JSON 旧版配置：模型目录内 <名>_config.json（入口判定已在上面取证存在）
+        auto cfg_r = ConfigParser::parse_network(legacy_cfg.string());
         if (!cfg_r.ok()) {
-            LOG_ERROR("[V3] JSON 旧版配置解析失败: {} ({})", cfg_path, cfg_r.message());
+            LOG_ERROR("[V3] JSON 旧版配置解析失败: {} ({})", v3_path_to_utf8(legacy_cfg),
+                      cfg_r.message());
             return false;
         }
         const NetworkConfig& cfg = cfg_r.value();
-        auto r = v3f::lower_json_file(cfg_path, &diag);
+        auto r = v3f::lower_json_file(legacy_cfg, &diag);
         if (!r.ok()) {
             LOG_ERROR("[V3] JSON 前端 lowering 失败: {}", r.message());
             return false;
@@ -2510,8 +2748,8 @@ static bool run_v3_demo(const V3DemoOptions& opt) {
         entry_note = "JSON+ONNX 旧版兼容（非主路径）";
         LOG_INFO("[V3] 入口=json（旧版兼容）：{}；operators={} connections={} "
                  "operator_fusion={}；IR nodes={} outputs={}",
-                 cfg_path, cfg.operators.size(), cfg.connections.size(),
-                 cfg.operator_fusion ? "true" : "false",
+                 v3_path_to_utf8(legacy_cfg), cfg.operators.size(),
+                 cfg.connections.size(), cfg.operator_fusion ? "true" : "false",
                  fr.ir.nodes.size(), fr.ir.outputs.size());
         // 权重：v1 DAG（operator_fusion=false ⇒ 37 算子）+ CheckpointIO 装载旧 ONNX
         auto dag_r = v1rt::DAGBuilder::build(cfg);
@@ -2519,12 +2757,20 @@ static bool run_v3_demo(const V3DemoOptions& opt) {
             LOG_ERROR("[V3] v1 DAG 构建失败（旧版权重装载路径）: {}", dag_r.message());
             return false;
         }
-        auto onnx_file = mgr.resolve_model_file(opt.model, "onnx");
-        if (!onnx_file.ok()) {
-            LOG_ERROR("[V3] 旧版 ONNX 权重缺失: {}", onnx_file.message());
+        auto onnx_file_r = mgr.resolve_model_file(model, "onnx");
+        if (!onnx_file_r.ok()) {
+            LOG_ERROR("[V3] 旧版 ONNX 权重缺失: {}", onnx_file_r.message());
             return false;
         }
-        auto load_r = CheckpointIO::load_into(onnx_file.value().string(),
+        const std::filesystem::path onnx_file = onnx_file_r.value();
+        if (!std::filesystem::exists(onnx_file)) {
+            LOG_ERROR("[V3] 旧版 ONNX 权重缺失: {}（目录 {}）", model,
+                      v3_path_to_utf8(model_dir));
+            return false;
+        }
+        // CheckpointIO 只收窄字符串路径（既有实现按 ANSI 代码页解析；本仓路径含中文，
+        // 沿用 `.string()` 的既有往返，勿改成 UTF-8 字符串）
+        auto load_r = CheckpointIO::load_into(onnx_file.string(),
                                               dag_r.value()->operators);
         if (!load_r.ok()) {
             LOG_ERROR("[V3] CheckpointIO 装载旧 ONNX 失败: {}", load_r.message());
@@ -2534,14 +2780,13 @@ static bool run_v3_demo(const V3DemoOptions& opt) {
         LOG_INFO("[V3] 旧版权重包: nodes={} tensors={} elems={}（canonical 名配对）",
                  fr.weights.nodes.size(), fr.weights.tensor_count(),
                  fr.weights.element_count());
-    } else {
-        LOG_ERROR("[V3] 未知入口 --entry {}（支持 onnx | json）", opt.entry);
-        return false;
     }
 
-    // 编译（IR 唯一真源 → ExecPlan；固定线程预算 ⇒ bitmap_version/plan_hash 可复现）
+    // 编译（IR 唯一真源 → ExecPlan）。**编译预算 = 运行期池核心线程数**（用户 2026-11-21 裁定：
+    // budget 同时是 bitmap 的 blocks 上限 = 单节点列块并行上限）；运行期并行度来自同一个池。
+    const int v3_budget = v3_demo_thread_budget();
     v3c::CompileOptions copts;
-    copts.thread_budget = opt.thread_budget;
+    copts.thread_budget = v3_budget;
     auto plan_r = v3c::compile(fr.ir, reg, copts);
     if (!plan_r.ok()) {
         LOG_ERROR("[V3] 编译失败: {}", plan_r.message());
@@ -2552,37 +2797,101 @@ static bool run_v3_demo(const V3DemoOptions& opt) {
              "bitmap_version={} nodes={} outputs={}",
              plan.plan_hash(), plan.ir_hash, plan.rule_set_version,
              plan.bitmap_version, plan.nodes.size(), plan.outputs.size());
-
-    // 权重回填（ONNX 前端权重包；多任务走合成权重）
-    if (opt.multitask) {
-        v3_fill_synthetic_weights(plan);
-        LOG_INFO("[V3] 合成权重已回填（确定性公式；无真实多任务资产）");
-    } else {
-        if (fr.weights.nodes.empty()) {
-            LOG_ERROR("[V3] 前端未产出权重包，无法回填");
-            return false;
-        }
-        auto bind = v3f::bind_frontend_weights(plan, fr.weights, &reg);
-        if (!bind.ok()) {
-            LOG_ERROR("[V3] 权重回填失败: {}", bind.message());
-            return false;
-        }
-        LOG_INFO("[V3] 权重回填: nodes_bound={} tensors={} elems={} bn_running={}",
-                 bind.value().nodes_bound, bind.value().tensors_copied,
-                 bind.value().elements_copied, bind.value().bn_running_sets);
+    {
+        auto& pool = ::runtime::get_pool();
+        const std::size_t main_n = pool.is_initialized() ? pool.core_threads() : 0;
+        const std::size_t sub_n = pool.is_initialized() ? pool.max_threads() : 0;
+        LOG_INFO("[V3] 编译预算: budget={}（= runtime 池核心线程数；bitmap 的 blocks 上限，"
+                 "即单节点列块并行上限）；运行期线程来自同一池（core={} max={}）",
+                 v3_budget, main_n, sub_n);
     }
 
-    // 执行器（缺省在途 1 帧；交付策略 ordered；内联策略 auto_single_frame）
-    v3run::SessionOptions sopts;
-    sopts.max_inflight = 1;
-    sopts.policy = v3run::DeliveryPolicy::ordered;
-    v3run::Session session(plan, sopts);
-    if (!session.valid()) {
-        LOG_ERROR("[V3] Session 构造失败: {}", session.error());
+    // 权重回填（ONNX/JSON 前端权重包 → plan 槽）
+    if (fr.weights.nodes.empty()) {
+        LOG_ERROR("[V3] 前端未产出权重包，无法回填");
         return false;
     }
+    auto bind = v3f::bind_frontend_weights(plan, fr.weights, &reg);
+    if (!bind.ok()) {
+        LOG_ERROR("[V3] 权重回填失败: {}", bind.message());
+        return false;
+    }
+    LOG_INFO("[V3] 权重回填: nodes_bound={} tensors={} elems={} bn_running={}",
+             bind.value().nodes_bound, bind.value().tensors_copied,
+             bind.value().elements_copied, bind.value().bn_running_sets);
 
-    // 输入形状：取计划图输入 value 的静态形状；多任务合成 IR 无形状 ⇒ 16×16
+    // ── 后处理形态推导（D1-v3：不再有「单任务/多任务」开关）──
+    const V3PostShape shape = v3_derive_post_shape(plan, fr.ir);
+    std::optional<v3ns::HeadSpec> kpt_spec;
+    if (shape.multitask) {
+        for (const auto& t : fr.ir.tasks) {
+            if (t.kind != "kpt") continue;
+            auto sp = v3ns::head_spec_from_params(t.head_spec);
+            if (sp.ok()) kpt_spec = sp.value();
+            break;
+        }
+    }
+    const bool run_multitask = shape.multitask && kpt_spec.has_value();
+    LOG_INFO("[V3] 后处理形态推导: 结论={} 依据={}", run_multitask ? "多任务七步管线"
+                                                                  : "单任务 det-only",
+             shape.basis);
+    if (shape.multitask && !kpt_spec) {
+        LOG_WARN("[V3] 推导出多任务但 IR 未给出可解析的 kpt head spec ⇒ 按单任务 det-only "
+                 "执行（推导不出按单任务）");
+    }
+
+    // ── 执行器：设备/精度在这里生效（与 V1/V2 共用配置面的同一份字段）──────────
+    // CPU（缺省）：run::Session（T4 并行执行器）—— **max_inflight=3 + latest**（3 帧在途）。
+    // DX12：run::GpuExecSession（T10.3）—— 单帧 GPU 执行器，失败逐节点回退 CPU；
+    //       3 帧在途由 V3GpuPipe 的队列承载（见下）。
+    // fp16：GpuExecOptions::fp16（fp16 存储轨）。
+    const bool ok_dx12 = (opt.device == GpuBackendType::DirectX12);
+    std::unique_ptr<v3run::Session> session;              // CPU 路径（缺省）
+    std::unique_ptr<v3run::GpuExecSession> gpu_session;   // DX12 路径
+    if (ok_dx12) {
+        rhi::force_register_all();
+        v3run::GpuExecOptions gopts;
+        // 逐节点 CPU 参考对拍属**测试职能**（已迁 tests/test_v3_acceptance 的 --device dx12）
+        gopts.compare_per_node = false;
+        gopts.fp16 = opt.mixed_precision;
+        gopts.fp16_track = "A";          // fp32 算 + fp16 存（与 V1/V2 混合精度同义）
+        gpu_session = std::make_unique<v3run::GpuExecSession>(plan, gopts);
+        const auto& dp = gpu_session->device_plan();
+        LOG_INFO("[V3 GPU] 设备自证: {}", gpu_session->device_summary());
+        LOG_INFO("[V3 GPU] 后端计划: available={} backend={} gpu_nodes={} cpu_nodes={} "
+                 "multi_nodes={}",
+                 dp.available ? 1 : 0, dp.backend, dp.gpu_nodes, dp.cpu_nodes,
+                 dp.multi_nodes);
+        if (!gpu_session->available()) {
+            LOG_WARN("[V3 GPU] 未进 GPU 计划 ⇒ 整计划按 CPU 执行（与全 CPU 逐字节一致）: {}",
+                     gpu_session->error());
+        }
+        auto up = gpu_session->upload_weights();
+        if (!up.ok()) {
+            LOG_WARN("[V3 GPU] 权重驻留上传失败（算子内 ensure 会再试）: {}",
+                     up.message());
+        }
+    } else {
+        if (opt.device == GpuBackendType::OpenGL) {
+            LOG_WARN("[V3] RHI-OpenGL 不在 V3 GPU 计划内（gpu_device_plan 只认 "
+                     "directx12）⇒ 本次按 CPU 执行");
+        }
+        if (opt.device != GpuBackendType::None && opt.mixed_precision) {
+            LOG_WARN("[V3] 混合精度 fp16 仅 DX12 GPU 路径生效，本次 CPU 执行 ⇒ no-op");
+        }
+        v3run::SessionOptions sopts;
+        sopts.max_inflight = kDemoV3Inflight;                  // 3 帧在途
+        sopts.policy = v3run::DeliveryPolicy::latest;          // 取最新完成帧
+        session = std::make_unique<v3run::Session>(plan, sopts);
+        if (!session->valid()) {
+            LOG_ERROR("[V3] Session 构造失败: {}", session->error());
+            return false;
+        }
+        LOG_INFO("[V3] CPU 臂: run::Session max_inflight={} policy=latest"
+                 "（submit 逐帧提交、显示循环 try_take 取最新完成帧）", kDemoV3Inflight);
+    }
+
+    // 输入形状：取计划图输入 value 的静态形状（缺省 640×640）
     std::vector<size_t> in_shape = {1, 3, 640, 640};
     if (!plan.input_values.empty()) {
         const v3ns::Value* vin = v3_find_value(plan, plan.input_values.front());
@@ -2594,66 +2903,118 @@ static bool run_v3_demo(const V3DemoOptions& opt) {
                         static_cast<size_t>(vin->shape[3])};
         }
     }
-    if (opt.multitask && in_shape[2] == 640) {
-        in_shape = {1, 3, 16, 16};  // 合成 IR 固定 16×16 网格
-    }
     LOG_INFO("[V3] 输入张量: N={} C={} H={} W={}", in_shape[0], in_shape[1],
              in_shape[2], in_shape[3]);
 
-    letterbox_meta meta;
-    meta.scale = 1.0f;
-    meta.pad_x = 0.0f;
-    meta.pad_y = 0.0f;
-    meta.orig_w = static_cast<int>(in_shape[3]);
-    meta.orig_h = static_cast<int>(in_shape[2]);
-    meta.canvas_size = static_cast<int>(in_shape[2]);
-    Tensor input;
-    if (!opt.image.empty()) {
-        cv::Mat bgr = cv::imread(opt.image, cv::IMREAD_COLOR);
-        if (bgr.empty()) {
-            LOG_ERROR("[V3] 图片读取失败: {}", opt.image);
+    // ── 输入源：相机（每帧 letterbox）＞ --image（一次 letterbox 后复用）＞ 合成 ──
+    std::unique_ptr<CV::CameraBase> camera;
+    bool live_display = false;
+    if (opt.use_camera) {
+        if (opt.camera_kind == CameraKind::Stereo) {
+            auto stereo = std::make_unique<CV::StereoCamera>();
+            if (stereo->init(opt.camera_index, CV::StereoCamera::stereo_layout::automatic,
+                             cv::Size(640, 480), 30)) {
+                camera = std::move(stereo);
+                live_display = true;
+            } else {
+                LOG_WARN("[V3] 双目相机初始化失败: 索引 {}", opt.camera_index);
+            }
+        } else {
+            // Depth 类型已在菜单中禁用（库无 RGB-D 实现），此处兜底按 RGB 处理
+            auto rgb = std::make_unique<CV::RgbCamera>();
+            if (rgb->init(opt.camera_index, 30)) {
+                camera = std::move(rgb);
+                live_display = true;
+            } else {
+                LOG_WARN("[V3] RGB 相机初始化失败: 索引 {}", opt.camera_index);
+            }
+        }
+        if (!live_display) {
+            LOG_WARN("[V3] **本次无相机**（索引 {}，{}）：日志告警后回退{}继续跑"
+                     "（无实时画面），共 {} 帧",
+                     opt.camera_index, camera_kind_to_string(opt.camera_kind),
+                     opt.image.empty() ? "确定性合成输入" : " --image 图片输入",
+                     kDemoV3FallbackFrames);
+        }
+    }
+
+    // 图片输入（UTF-8 路径 → 宽路径 → 字节流 → imdecode；不用窄 ifstream 打开中文路径）
+    cv::Mat image_bgr;
+    if (!live_display && !opt.image.empty()) {
+        std::ifstream in(v3_path_from_utf8(opt.image), std::ios::binary);
+        if (!in) {
+            LOG_ERROR("[V3] 图片读取失败（无法打开）: {}", opt.image);
             return false;
         }
-        auto px = letterbox_bgr_to_nchw(bgr.data, bgr.cols, bgr.rows,
-                                        in_shape[2], meta);
+        const std::string bytes((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+        image_bgr = cv::imdecode(
+            std::vector<uchar>(bytes.begin(), bytes.end()), cv::IMREAD_COLOR);
+        if (image_bgr.empty()) {
+            LOG_ERROR("[V3] 图片解码失败: {}", opt.image);
+            return false;
+        }
+    }
+
+    // 固定来源（图片/合成）只构造一次；相机帧每帧 letterbox
+    Tensor fixed_input;
+    letterbox_meta fixed_meta{};
+    if (live_display) {
+        LOG_INFO("[V3] 输入源: 真实相机（索引 {}，{}）—— 实时显示，ESC 退出",
+                 opt.camera_index, camera_kind_to_string(opt.camera_kind));
+    } else if (!image_bgr.empty()) {
+        auto px = letterbox_bgr_to_nchw(image_bgr.data, image_bgr.cols, image_bgr.rows,
+                                        in_shape[2], fixed_meta);
         if (!px.ok()) {
             LOG_ERROR("[V3] letterbox 失败: {}", px.message());
             return false;
         }
-        input = Tensor(in_shape, px.value());
-        LOG_INFO("[V3] 真实图片输入: {} ({}x{}) letterbox 到 {}x{}（scale={:.6f} "
-                 "pad=({:.2f},{:.2f})）",
-                 opt.image, bgr.cols, bgr.rows, in_shape[3], in_shape[2],
-                 meta.scale, meta.pad_x, meta.pad_y);
+        fixed_input = Tensor(in_shape, px.value());
+        LOG_INFO("[V3] 输入源: 真实图片 {} ({}x{}) letterbox 到 {}x{}"
+                 "（scale={:.6f} pad=({:.2f},{:.2f})）",
+                 opt.image, image_bgr.cols, image_bgr.rows, in_shape[3], in_shape[2],
+                 fixed_meta.scale, fixed_meta.pad_x, fixed_meta.pad_y);
     } else {
-        input = v3_synthetic_input(in_shape[1], in_shape[2], in_shape[3]);
-        LOG_INFO("[V3] 合成输入: 确定性线性同余序列（两次运行逐字节一致）");
+        fixed_meta.scale = 1.0f;
+        fixed_meta.pad_x = 0.0f;
+        fixed_meta.pad_y = 0.0f;
+        fixed_meta.orig_w = static_cast<int>(in_shape[3]);
+        fixed_meta.orig_h = static_cast<int>(in_shape[2]);
+        fixed_meta.canvas_size = static_cast<int>(in_shape[2]);
+        fixed_input = v3_synthetic_input(in_shape[1], in_shape[2], in_shape[3]);
+        LOG_INFO("[V3] 输入源: 确定性合成输入（整数线性同余，两次运行逐字节一致；无相机）");
     }
 
-    const std::vector<std::string> class_names = [&]() {
-        std::vector<std::string> names;
-        auto cls = mgr.load_class_names(opt.model);
-        if (cls.ok()) names = std::move(cls.value());
-        return names;
-    }();
+    // ── 类别名（绘制标签；缺失/越界回退 cls<id>）──
+    std::vector<std::string> class_names;
+    if (auto cls = mgr.load_class_names(model); cls.ok()) {
+        class_names = std::move(cls.value());
+    }
     LOG_INFO("[V3] 类别名: {} 个", class_names.size());
 
+    // ── 运行：3 帧在途、显示不阻塞 ───────────────────────────────────────────
     v3pp::PerStreamStateStore store;   // 多任务时序计数（有状态第 6 步）
-    bool ok_all = true;
-    for (int f = 0; f < opt.frames && ok_all; ++f) {
-        auto out_r = session.run_frame({input});
-        if (!out_r.ok()) {
-            LOG_ERROR("[V3] 第 {} 帧执行失败: {}", f, out_r.message());
-            return false;
-        }
-        const auto& tensors = out_r.value();
-        if (tensors.empty()) {
-            LOG_ERROR("[V3] 第 {} 帧没有输出张量", f);
-            return false;
-        }
+    V3PipelineCounters ctr;
+    V3FrameOutcome last;               // 最近一次完成的检测框（绘制用）
+    const bool synthetic_input = !live_display && image_bgr.empty();
+    const int total_frames = (opt.frames > 0) ? opt.frames : kDemoV3FallbackFrames;
+    const int store_seq_len = live_display ? -1 : total_frames;
+    const std::string win_name = win_title_to_ansi("YOLOv8 V3 实时推理 - " + model);
+    if (live_display) {
+        cv::namedWindow(win_name, cv::WINDOW_AUTOSIZE);
+        LOG_INFO("[V3] 实时显示已启动（ESC 退出）：采集/显示由相机帧率驱动，"
+                 "在途={} 帧、显示不等推理", kDemoV3Inflight);
+    } else {
+        LOG_INFO("[V3] 无实时画面（无相机/图片输入 ⇒ 合成或图片源）：仍走同一条 3 帧在途"
+                 "流水线，共 {} 帧", total_frames);
+    }
+
+    // 输出校验和（取证：两次运行应一致；合成输入时与台账基线比对）
+    auto print_checksum = [&](std::uint64_t seq, const std::vector<Tensor>& outputs,
+                              double frame_ms) {
         uint64_t checksum = 0;
         std::string shapes;
-        for (const auto& t : tensors) {
+        for (const auto& t : outputs) {
             checksum ^= v3_tensor_checksum(t);
             shapes += "[";
             for (auto d : t.shape()) {
@@ -2662,55 +3023,231 @@ static bool run_v3_demo(const V3DemoOptions& opt) {
             }
             shapes += "] ";
         }
-        LOG_INFO("[V3] frame={} 执行成功: outputs={} shapes={} 校验和=0x{:016x} "
-                 "（两次运行应一致）",
-                 f, tensors.size(), shapes, checksum);
+        LOG_INFO("[V3] seq={} 执行成功: outputs={} shapes={} 校验和=0x{:016x} "
+                 "帧耗时={:.2f}ms（两次运行应一致）",
+                 seq, outputs.size(), shapes, checksum, frame_ms);
+        if (synthetic_input && entry == "onnx" && model == "yolov8n-office") {
+            LOG_INFO("[V3] 帧校验和 vs 台账基线 0x{:016x}（ONNX office / tests --threads 4 口径 / "
+                     "合成输入）: 一致={}",
+                     kDemoV3BaselineChecksum,
+                     (checksum == kDemoV3BaselineChecksum) ? "是" : "否");
+        }
+    };
 
-        // 找 det / kpt 输出：多任务按 IR 输出声明序（v_head_det, v_head_kpt）；
-        // 单任务仅 det。
-        const Tensor* det = &tensors.front();
-        const Tensor* kpt = nullptr;
-        if (opt.multitask) {
-            if (tensors.size() < 2) {
-                LOG_ERROR("[V3] 多任务计划应有两个输出，实得 {}", tensors.size());
-                return false;
+    // 一帧交付 → 后处理 → 更新最近框表（绘制数据）
+    auto take_outcome = [&](std::uint64_t seq, const std::vector<Tensor>& outputs,
+                            const letterbox_meta& meta, double frame_ms,
+                            int frame_index, bool verbose) {
+        V3FrameOutcome out;
+        out.seq = seq;
+        out.frame_ms = frame_ms;
+        if (!v3_build_outcome(plan, fr.ir, shape,
+                              run_multitask ? &*kpt_spec : nullptr, reg, outputs, meta,
+                              static_cast<std::int64_t>(in_shape[2]),
+                              static_cast<std::int64_t>(in_shape[3]), class_names,
+                              opt.conf_threshold, frame_index, store_seq_len,
+                              run_multitask ? &store : nullptr, verbose, out)) {
+            LOG_WARN("[V3] seq={} 后处理失败: {}", seq, out.error);
+            return;
+        }
+        last = std::move(out);
+    };
+
+    if (session) {
+        // ── CPU 臂：submit 逐帧 / try_take 取最新完成帧（max_inflight=3 + latest）──
+        std::map<std::uint64_t, letterbox_meta> pending_meta;
+        int submitted_count = 0;
+        int frame_index = 0;
+        auto handle_delivery = [&](v3run::Delivery&& d) {
+            ++ctr.delivered;
+            ctr.frame_ms.push_back(d.frame_ms);
+            letterbox_meta meta = fixed_meta;
+            if (auto it = pending_meta.find(d.seq); it != pending_meta.end()) {
+                meta = it->second;
+                pending_meta.erase(it);
             }
-            // 输出序 = plan.outputs 声明序；det 是 1D 原始拼接、kpt 是 4D 空间张量，
-            // 据此自证并区分（不依赖顺序假设）
-            det = (tensors[0].shape().size() == 4) ? &tensors[1] : &tensors[0];
-            kpt = (det == &tensors[0]) ? &tensors[1] : &tensors[0];
-        }
-        std::string merge_err;
-        auto merged = v3_merge_det_kpt(plan, *det, kpt, meta,
-                                       static_cast<std::int64_t>(in_shape[2]),
-                                       static_cast<std::int64_t>(in_shape[3]),
-                                       merge_err);
-        if (!merged) {
-            LOG_ERROR("[V3] 原始输出合并失败: {}", merge_err);
-            return false;
-        }
-        LOG_INFO("[V3] 合并: nc={} reg_max={} anchors={} block_order={} 尺度={} "
-                 "（det 原始块 → RawPrediction 已解码行 + kpt 通道）",
-                 merged->nc, merged->reg_max, merged->anchors,
-                 merged->block_order, merged->scale_hw.size());
+            if (!d.ok) {
+                LOG_WARN("[V3] seq={} 帧执行失败: {}", d.seq, d.error);
+                return;
+            }
+            const bool verbose = !live_display || ctr.delivered <= 3;
+            if (verbose) print_checksum(d.seq, d.outputs, d.frame_ms);
+            take_outcome(d.seq, d.outputs, meta, d.frame_ms,
+                         static_cast<int>(d.seq) - 1, verbose);
+        };
+        while (true) {
+            cv::Mat frame;                 // 本轮采集帧（仅相机模式有效）
+            bool have_frame = false;
+            if (live_display) {
+                if (!camera->get_color_image(frame) || frame.empty()) {
+                    if (cv::waitKey(30) == 27) break;
+                    continue;
+                }
+                have_frame = true;
+            }
+            const bool do_submit = live_display || (submitted_count < total_frames);
+            if (do_submit) {
+                Tensor input;
+                letterbox_meta meta = fixed_meta;
+                if (have_frame) {
+                    auto px = letterbox_bgr_to_nchw(frame.data, frame.cols, frame.rows,
+                                                    in_shape[2], meta);
+                    if (!px.ok()) {
+                        LOG_WARN("[V3] letterbox 失败: {}", px.message());
+                        continue;
+                    }
+                    input = Tensor(in_shape, px.value());
+                } else {
+                    input = fixed_input;
+                }
+                auto sub = session->submit({input});
+                ++frame_index;
+                if (sub.ok()) {
+                    pending_meta[sub.value()] = meta;
+                    ++ctr.submitted;
+                    ++submitted_count;
+                } else {
+                    ++ctr.submit_rejected;
+                    // 背压：本帧放弃（等价丢最新），显示/采集继续，绝不阻塞
+                    if (!live_display) ++submitted_count;
+                    if (ctr.submit_rejected <= 3) {
+                        LOG_WARN("[V3] 提交被拒（在途满且无可丢 ⇒ 等价丢最新，"
+                                 "显示不阻塞）: {}", sub.message());
+                    }
+                }
+            } else if (session->inflight() > 0) {
+                // 已提交满额：有界等待一个完成帧（不空转、不阻塞显示）
+                if (auto d = session->wait_take(std::chrono::milliseconds(50))) {
+                    handle_delivery(std::move(*d));
+                }
+                if (submitted_count >= total_frames && session->inflight() == 0) break;
+                continue;
+            }
 
-        if (opt.multitask) {
-            ok_all = v3_run_multitask_postprocess(
-                plan, *merged, reg, opt, class_names, f,
-                "t11-f" + std::to_string(f), store);
-        } else {
-            v3pp::PostprocessConfig cfg2 = v3pp::default_postprocess_config();
-            cfg2.nms.conf_threshold = opt.conf_threshold;
-            v3_print_det_only_candidates(*merged, class_names, cfg2, f, opt.out_dir);
-        }
-    }
-    if (!ok_all) return false;
+            while (auto d = session->try_take()) handle_delivery(std::move(*d));
 
-    if (opt.multitask) {
-        v3_print_temporal_stats(store);
+            if (live_display) {
+                // 每轮都刷新：当前采集帧 + 最近一次完成的框（画面永不因等待推理而冻结）
+                v3_draw_overlay(frame, last);
+                cv::imshow(win_name, frame);
+                ++ctr.display_loops;
+                if (ctr.display_loops % 60 == 0) {
+                    const auto live = session->stats();
+                    ctr.completed = live.frames_completed;
+                    ctr.dropped = live.frames_dropped;
+                    v3_print_pipeline_stats("CPU 实时", ctr);
+                }
+                if (cv::waitKey(1) == 27) break;   // ESC 退出
+            } else if (submitted_count >= total_frames && session->inflight() == 0) {
+                break;
+            }
+        }
+        const auto ss = session->stats();
+        ctr.submitted = ss.frames_submitted;
+        ctr.completed = ss.frames_completed;
+        ctr.delivered = ss.frames_delivered;
+        ctr.dropped = ss.frames_dropped;
+        LOG_INFO("[V3 stats] CPU 臂 交付策略: policy={} max_inflight={} failed={}",
+                 ss.delivery_policy, ss.max_inflight, ss.frames_failed);
+        v3_print_pipeline_stats("CPU", ctr);
+        if (!live_display && ctr.dropped > 0) {
+            // latest 策略：完成序不等于提交序 ⇒ 固定帧数模式下更早完成的帧可能被丢弃。
+            // 合成输入各帧逐字节相同 ⇒ 任一交付帧的校验和都等于帧 0 基线（台账可对照）。
+            LOG_INFO("[V3] 注: latest 策略丢弃了 {} 帧（完成序≠提交序）；合成输入各帧逐字节"
+                     "相同 ⇒ 交付帧校验和即帧 0 基线 0x{:016x}", ctr.dropped,
+                     kDemoV3BaselineChecksum);
+        }
+        v3_print_session_stats(plan, ss);
+    } else if (gpu_session) {
+        // ── GPU 臂：队列在途=3（丢最旧）+ 工作线程串行执行（执行 inflight=1）──
+        LOG_INFO("[V3] GPU 臂：队列在途={}，执行串行（inflight=1），显示不阻塞",
+                 kDemoV3Inflight);
+        V3GpuPipe pipe(*gpu_session, static_cast<std::size_t>(kDemoV3Inflight));
+        int submitted_count = 0;
+        int frame_index = 0;
+        std::uint64_t next_seq = 1;
+        while (true) {
+            cv::Mat frame;
+            bool have_frame = false;
+            if (live_display) {
+                if (!camera->get_color_image(frame) || frame.empty()) {
+                    if (cv::waitKey(30) == 27) break;
+                    continue;
+                }
+                have_frame = true;
+            }
+            const bool do_submit = live_display || (submitted_count < total_frames);
+            if (do_submit) {
+                V3GpuPipe::FrameIn fin;
+                fin.meta = fixed_meta;
+                if (have_frame) {
+                    auto px = letterbox_bgr_to_nchw(frame.data, frame.cols, frame.rows,
+                                                    in_shape[2], fin.meta);
+                    if (!px.ok()) {
+                        LOG_WARN("[V3] letterbox 失败: {}", px.message());
+                        continue;
+                    }
+                    fin.input = Tensor(in_shape, px.value());
+                } else {
+                    fin.input = fixed_input;
+                }
+                fin.seq = next_seq++;
+                fin.frame_index = frame_index++;
+                if (pipe.submit(std::move(fin))) {
+                    ++ctr.submitted;
+                    ++submitted_count;
+                } else {
+                    ++ctr.submit_rejected;
+                    if (!live_display) ++submitted_count;
+                    if (ctr.submit_rejected <= 3) {
+                        LOG_WARN("[V3 GPU] 队列在途满且全在执行中 ⇒ 丢本帧（等价丢最新）");
+                    }
+                }
+            }
+            while (auto fo = pipe.try_take()) {
+                ++ctr.delivered;
+                ctr.frame_ms.push_back(fo->frame_ms);
+                if (!fo->ok) {
+                    LOG_WARN("[V3 GPU] seq={} 帧执行失败: {}", fo->seq, fo->error);
+                    continue;
+                }
+                const bool verbose = !live_display || ctr.delivered <= 3;
+                v3_print_gpu_frame_report(fo->frame_index, opt.mixed_precision,
+                                          *gpu_session, fo->report, fo->frame_ms);
+                if (verbose) print_checksum(fo->seq, fo->report.outputs, fo->frame_ms);
+                take_outcome(fo->seq, fo->report.outputs, fo->meta, fo->frame_ms,
+                             fo->frame_index, verbose);
+            }
+            if (live_display) {
+                v3_draw_overlay(frame, last);
+                cv::imshow(win_name, frame);
+                ++ctr.display_loops;
+                if (ctr.display_loops % 60 == 0) {
+                    ctr.completed = pipe.completed();
+                    ctr.dropped = pipe.dropped();
+                    v3_print_pipeline_stats("GPU 实时", ctr);
+                }
+                if (cv::waitKey(1) == 27) break;
+            } else if (submitted_count >= total_frames && pipe.idle()) {
+                break;
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        pipe.stop();
+        ctr.completed = pipe.completed();
+        ctr.dropped = pipe.dropped();
+        // rejected 由 pipe 计数（submit 返回 false 的每一次，与循环内联自增同源，取其一避免重复计）
+        ctr.submit_rejected = pipe.rejected();
+        LOG_INFO("[V3 stats] GPU 臂 队列: submitted={} completed={} dropped(丢最旧)={} "
+                 "rejected(丢最新)={} 执行 inflight=1（GpuExecSession 单帧执行器）",
+                 pipe.submitted(), pipe.completed(), pipe.dropped(), pipe.rejected());
+        v3_print_pipeline_stats("GPU", ctr);
+        v3_print_gpu_totals(*gpu_session);
     }
-    v3_print_session_stats(plan, session.stats());
-    LOG_INFO("[V3] 入口口径: {}（{}）", opt.multitask ? "multitask" : opt.entry,
+
+    if (live_display) cv::destroyWindow(win_name);
+    LOG_INFO("[V3] 入口口径: {}（{}）", run_multitask ? "multitask（plan 推导）" : entry,
              entry_note);
     LOG_INFO("[V3] ===== V3 分支运行结束（本次运行实况，不参与对拍） =====");
     return true;
@@ -2718,16 +3255,44 @@ static bool run_v3_demo(const V3DemoOptions& opt) {
 
 // ==================== 主菜单 ====================
 
+// [D1-v2] 「开始推理」按引擎分发：V1/V2 ⇒ run_inference（映射到 infer_rev）；
+// V3 ⇒ run_v3_demo（RunAppConfig → V3DemoOptions，设备/精度一并传下去）。
+// 主菜单回到 V1/V2 原形态（1 开始推理 / 2 配置参数 / 0 退出），引擎三选在配置项里。
+static void start_inference(RunAppConfig& app_cfg) {
+    if (app_cfg.engine == DemoEngine::V3) {
+        LOG_INFO("[菜单] 开始推理：引擎=V3（v3 编译执行；设备={}，混合精度={}）",
+                 device_to_string(app_cfg.gpu_backend),
+                 app_cfg.mixed_precision ? "fp16" : "fp32");
+        const V3DemoOptions opt = v3_options_from_config(app_cfg);
+        (void)run_v3_demo(opt);
+        return;
+    }
+    app_cfg.infer_rev = demo_engine_to_infer_rev(app_cfg.engine);
+    run_inference(app_cfg);
+}
+
 static void main_menu(RunAppConfig& app_cfg) {
     while (true) {
         ui::interactive_menu menu;
         menu.set_title("YOLOv8 实时推理工具");
         menu.set_subtitle("选择操作");
 
-        std::string status = "模型: " +
-            (app_cfg.model_name.empty() ? std::string("(未设置)") : app_cfg.model_name);
-        status += " | 相机: " + std::to_string(app_cfg.camera_index) +
-                  " (" + camera_kind_to_string(app_cfg.camera_kind) + ")";
+        std::string status = std::string("引擎: ") + demo_engine_name(app_cfg.engine) +
+                             " | 设备: " + device_to_string(app_cfg.gpu_backend) +
+                             (app_cfg.mixed_precision ? " | 混合精度: fp16"
+                                                      : " | 混合精度: fp32");
+        if (app_cfg.engine == DemoEngine::V3) {
+            status += " | V3 模型: " +
+                      (app_cfg.model_name.empty() ? std::string("(缺省 yolov8n-office)")
+                                                  : app_cfg.model_name) +
+                      " | 3 帧在途（相机实时）";
+        } else {
+            status += " | 模型: " +
+                      (app_cfg.model_name.empty() ? std::string("(未设置)")
+                                                  : app_cfg.model_name);
+        }
+        status += " | 相机: " + std::to_string(app_cfg.camera_index) + " (" +
+                  camera_kind_to_string(app_cfg.camera_kind) + ")";
         menu.add_item(ui::menu_item(1, "开始推理", status));
         menu.add_item(ui::menu_item(2, "配置参数", "修改推理参数"));
         menu.add_item(ui::menu_item(0, "退出"));
@@ -2736,7 +3301,7 @@ static void main_menu(RunAppConfig& app_cfg) {
         if (result.action != ui::menu_action::selected) break;
 
         switch (result.selected_id) {
-            case 1: run_inference(app_cfg); break;
+            case 1: start_inference(app_cfg); break;
             case 2: config_menu(app_cfg); break;
             case 0: return;
         }
@@ -2745,29 +3310,38 @@ static void main_menu(RunAppConfig& app_cfg) {
 
 // ==================== 主函数 ====================
 
-// [T11] V3 无人值守入口的用法（不打开相机/GUI；合成输入或 --image 真实图片）
+// V3 无人值守入口的用法（D1-v3：CLI 只留「跑起来」所需；测试职能已迁 tests）
 static void v3_print_usage() {
-    LOG_INFO("用法: run_yolov8 [--v3] [--entry onnx|json] [--model <名>] [--image <路径>]");
-    LOG_INFO("                  [--frames N] [--threads N] [--conf X] [--out <目录>] [--multitask]");
-    LOG_INFO("  --v3            进入 V3 引擎分支（缺省无参数 ⇒ 原交互菜单，V1/V2 可用）");
-    LOG_INFO("  --engine v1|v2|v3  选引擎分支：v3 = 同 --v3；v1/v2 = 不进 V3、退回原交互菜单");
-    LOG_INFO("  --entry onnx    标准 ONNX 直接 lowering 到 IR（主路径，缺省）");
-    LOG_INFO("  --entry json    JSON+ONNX 旧版兼容入口（非主路径，yolov8n-office-old）");
-    LOG_INFO("  --model <名>    res/models/ 下模型目录名（缺省 yolov8n-office）");
-    LOG_INFO("  --image <路径>  用真实图片输入（缺省确定性合成输入）");
-    LOG_INFO("  --frames N      连续执行帧数（缺省 1；多任务时序计数按帧累计）");
-    LOG_INFO("  --threads N     编译线程预算（缺省 4，固定值保证 plan_hash 可复现）");
+    LOG_INFO("用法: run_yolov8 [--v3] [--engine v1|v2|v3] [--model <名>] [--image <路径>]");
+    LOG_INFO("                  [--frames N] [--conf X] [--help]");
+    LOG_INFO("  --v3            进入 V3 引擎分支（CLI 不打开相机/窗口，用合成输入或 --image）");
+    LOG_INFO("  --engine v1|v2|v3  选引擎分支：v3 = 同 --v3；v1/v2 = 不进 V3、退回交互菜单");
+    LOG_INFO("  --model <名>    res/models/ 下模型目录名（缺省 yolov8n-office；不接受路径/文件名）");
+    LOG_INFO("  --image <路径>  用真实图片输入（缺省确定性合成输入，两次运行逐字节一致）");
+    LOG_INFO("  --frames N      总帧数（缺省 3；仍走同一条 3 帧在途流水线，不是串行整帧循环）");
     LOG_INFO("  --conf X        det-only 解码的 NMS 置信度门（缺省 0.25）");
-    LOG_INFO("  --out <目录>    结构化候选 JSON 落盘目录（缺省不落盘）");
-    LOG_INFO("  --multitask     多任务 nc=4 合成 IR（T5 内置用例）+ 七步后处理");
+    LOG_INFO("  --help          打印本用法");
+    LOG_INFO("  入口判定: 模型目录内存在 <名>_config.json ⇒ JSON 旧版兼容；否则 ONNX 主路径"
+             "（无 --entry 开关）");
+    LOG_INFO("  编译预算: 运行期池核心线程数（budget 进 bitmap/plan_hash，且是单节点列块并行"
+             "上限；同机同池配置下可复现；无 --threads）");
+    LOG_INFO("  无落盘: demo 不写结构化候选 JSON（结构化落盘见 tests 的 test_v3_acceptance "
+             "--out）");
+    LOG_INFO("  无参数启动      交互菜单：1 开始推理 / 2 配置参数 / 0 退出；「配置参数 → 9 推理引擎」"
+             "三选 V1/V2/V3");
+    LOG_INFO("                  菜单选 V3 后用真实相机 + 实时显示（3 帧在途，ESC 退出）；"
+             "模型取「3. 模型选择」，设备/精度取第 6/7 项");
 }
 
-// 解析 V3 无人值守参数；返回 false 表示参数要求打印用法并退出
-static bool parse_v3_args(int argc, char** argv, bool& v3_mode, V3DemoOptions& opt) {
+// 解析 V3 无人值守参数的三态结果：ok = 继续执行；help = 只打印用法（退出码 0）；
+// usage_error = 参数被明确拒绝（已删开关/非法取值/未知参数，退出码 2，与成功可区分）
+enum class V3ArgParse { ok, help, usage_error };
+
+static V3ArgParse parse_v3_args(int argc, char** argv, bool& v3_mode, V3DemoOptions& opt) {
     // 先按 ACP → UTF-8 归一（窄 argv 是 ANSI 代码页，不是 UTF-8；见上面的说明）
     std::vector<std::string> args;
     args.reserve(static_cast<std::size_t>(argc));
-    for (int i = 0; i < argc; ++i) args.push_back(v3_ansi_arg_to_utf8(argv[i]));
+    for (int i = 0; i < argc; ++i) args.push_back(demo_ansi_to_utf8(argv[i]));
     for (int i = 1; i < argc; ++i) {
         const std::string a = args[static_cast<std::size_t>(i)];
         auto need_value = [&](const char* name) -> const char* {
@@ -2779,32 +3353,21 @@ static bool parse_v3_args(int argc, char** argv, bool& v3_mode, V3DemoOptions& o
         };
         if (a == "--v3") {
             v3_mode = true;
-        } else if (a == "--multitask") {
-            v3_mode = true;
-            opt.multitask = true;
         } else if (a == "--engine") {
             const char* v = need_value("--engine");
-            if (!v) return false;
+            if (!v) return V3ArgParse::usage_error;
             if (std::string(v) == "v3") v3_mode = true;
             else if (std::string(v) == "v1" || std::string(v) == "v2") v3_mode = false;
             else {
                 LOG_ERROR("[V3] --engine 只支持 v1|v2|v3");
-                return false;
-            }
-        } else if (a == "--entry") {
-            const char* v = need_value("--entry");
-            if (!v) return false;
-            opt.entry = v;
-            if (opt.entry != "onnx" && opt.entry != "json") {
-                LOG_ERROR("[V3] --entry 只支持 onnx|json");
-                return false;
+                return V3ArgParse::usage_error;
             }
         } else if (a == "--model") {
             const char* v = need_value("--model");
-            if (!v) return false;
+            if (!v) return V3ArgParse::usage_error;
             const std::string model_dir = v;
-            // T11 残留③：--model 只接受 res/models/ 下的**目录名**。路径输入（分隔符或
-            // .onnx 后缀）在旧版会被当成目录名去拼，报错误导 ⇒ 这里明确拒绝并给替代入口。
+            // --model 只接受 res/models/ 下的**目录名**。路径输入（分隔符或 .onnx 后缀）
+            // 会被当成目录名去拼，报错误导 ⇒ 明确拒绝并给替代入口。
             const bool has_sep = model_dir.find_first_of("/\\") != std::string::npos;
             const bool onnx_suffix =
                 model_dir.size() > 5 &&
@@ -2815,37 +3378,54 @@ static bool parse_v3_args(int argc, char** argv, bool& v3_mode, V3DemoOptions& o
                 LOG_ERROR("[V3] 图片请用 --image <路径>；模型目录请放到 "
                           "examples/yolov8_demo/res/models/<目录名>/ 下，再用 --model "
                           "<目录名> 指定");
-                return false;
+                return V3ArgParse::usage_error;
             }
             opt.model = v;
         } else if (a == "--image") {
             const char* v = need_value("--image");
-            if (!v) return false;
+            if (!v) return V3ArgParse::usage_error;
             opt.image = v;
-        } else if (a == "--frames") {
-            const char* v = need_value("--frames");
-            if (!v) return false;
-            opt.frames = std::max(1, std::atoi(v));
-        } else if (a == "--threads") {
-            const char* v = need_value("--threads");
-            if (!v) return false;
-            opt.thread_budget = std::max(1, std::atoi(v));
-        } else if (a == "--conf") {
-            const char* v = need_value("--conf");
-            if (!v) return false;
-            opt.conf_threshold = std::atof(v);
-        } else if (a == "--out") {
-            const char* v = need_value("--out");
-            if (!v) return false;
-            opt.out_dir = v;
+        } else if (a == "--frames" || a == "--conf") {
+            const char* v = need_value(a.c_str());
+            if (!v) return V3ArgParse::usage_error;
+            // 严格数值解析（修复轮）：整串必须被消费（无前导空白/尾随垃圾），再做区间校验；
+            // 不合法 ⇒ usage_error（退出码 2），不再静默降级成 1 / 0.0 后当作成功跑完。
+            if (v[0] != '\0' && v[0] != ' ' && v[0] != '\t' && v[0] != '\r' && v[0] != '\n') {
+                char* end = nullptr;
+                if (a == "--frames") {
+                    const long n = std::strtol(v, &end, 10);
+                    if (end == v + std::strlen(v) && n >= 1 && n <= 1000000) {
+                        opt.frames = static_cast<int>(n);
+                        continue;
+                    }
+                } else {
+                    const double d = std::strtod(v, &end);
+                    if (end == v + std::strlen(v) && d >= 0.0 && d <= 1.0) {
+                        opt.conf_threshold = d;
+                        continue;
+                    }
+                }
+            }
+            LOG_ERROR("[V3] --frames/--conf 取值非法: \"{}\"（frames 要求 1..1000000 整数；"
+                      "conf 要求 0..1）", v);
+            return V3ArgParse::usage_error;
         } else if (a == "--help" || a == "-h") {
             v3_print_usage();
-            return false;
+            return V3ArgParse::help;
+        } else if (a == "--entry" || a == "--threads" || a == "--out" || a == "--multitask") {
+            // D1-v3 用户 2026-11-21 裁定：这三类职能迁到 tests/test_v3_acceptance；
+            // demo CLI 不再接受，明确指向替代入口（不静默忽略，避免假通过）。
+            LOG_ERROR("[V3] {} 已从 demo CLI 移除（D1-v3）：入口自动判定 / demo 编译预算取池核心"
+                      "线程数（不接受 --threads）/ demo 无落盘 / 多任务由 plan 推导", a);
+            LOG_ERROR("[V3] 需要显式入口/线程预算/结构化落盘/多任务合成用例，请用 "
+                      "tests 目标 test_v3_acceptance（--entry/--threads/--out/--multitask）");
+            return V3ArgParse::usage_error;
         } else {
-            LOG_WARN("[V3] 忽略未知参数: {}（--help 查看用法）", a);
+            LOG_ERROR("[V3] 未知参数: {}（--help 查看用法）", a);
+            return V3ArgParse::usage_error;
         }
     }
-    return true;
+    return V3ArgParse::ok;
 }
 
 int main(int argc, char** argv) {
@@ -2861,8 +3441,10 @@ int main(int argc, char** argv) {
     if (argc > 1) {
         bool v3_mode = false;
         V3DemoOptions v3opts;
-        if (!parse_v3_args(argc, argv, v3_mode, v3opts)) {
-            return 0;
+        switch (parse_v3_args(argc, argv, v3_mode, v3opts)) {
+            case V3ArgParse::help: return 0;              // --help：用法已打印，退出码 0
+            case V3ArgParse::usage_error: return 2;       // 已删开关/非法参数：与成功可区分
+            case V3ArgParse::ok: break;
         }
         if (v3_mode) {
             return run_v3_demo(v3opts) ? 0 : 1;
@@ -2873,4 +3455,26 @@ int main(int argc, char** argv) {
     RunAppConfig app_cfg;
     main_menu(app_cfg);
     return 0;
+}
+
+// ── 编译预算取值（定义放在文件末尾：不改动上文任何行号，避免手册 file:line 锚点位移）──
+// 用户 2026-11-21 裁定：budget 不只是 plan_hash 口径——`derive_bitmap()` 里
+// `blocks = min(ceil(cost/kGrain), budget)`（src/AI/neural_network/v3/compile/exec_plan.cpp:156-158、
+// clamp 1..64 见 :127-131），故 budget 同时是**单节点列块并行上限**；固定 4 把 conv 压到 4 路。
+// 取值链：thread::get_pool().core_threads()（本机 init 缺省 = default_core_threads() = 32）
+//        → std::thread::hardware_concurrency() → 4，再 clamp 到 1..64（与 clamp_budget 一致）。
+static int v3_demo_thread_budget() {
+    int b = 0;
+    auto& pool = ::runtime::get_pool();
+    if (pool.is_initialized() && pool.core_threads() > 0) {
+        b = static_cast<int>(pool.core_threads());
+    }
+    if (b <= 0) {
+        const unsigned hc = std::thread::hardware_concurrency();
+        if (hc > 0) b = static_cast<int>(hc);
+    }
+    if (b <= 0) b = 4;    // 兜底
+    if (b < 1) b = 1;     // 与 compile 的 clamp_budget 同区间 1..64
+    if (b > 64) b = 64;
+    return b;
 }

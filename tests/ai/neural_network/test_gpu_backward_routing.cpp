@@ -73,7 +73,11 @@ static std::vector<OperatorTestCase> build_test_cases() {
     cases.push_back({"DenseOperator",
         std::make_unique<operators::DenseOperator>(8, 4)});
 
-    // BatchNormOperator: num_features=3 → 输入 [1,3,4]
+    // BatchNormOperator: num_features=3 → 输入 [N,C,H,W] = [1,3,2,2]（C=3）
+    // 注（T10.4 补 target 时实测修正）：3D 输入在 BatchNormOperator::forward 里按
+    // [C,H,W] 处理（v3 起统一包装为 [1,C,H,W]，见 batch_norm_operator.cpp:147-165），
+    // 旧写法 [1,3,4] 会被读成 C=1 ⇒ 通道数不匹配直接失败（原注释「输入 [1,3,4]」是
+    // 该算子 3D 语义变更前的历史口径）。这里改成 4D，保持「C = num_features = 3」意图。
     cases.push_back({"BatchNormOperator",
         std::make_unique<operators::BatchNormOperator>(3)});
 
@@ -101,7 +105,7 @@ static Tensor input_for(const std::string& name) {
     if (name.find("Dense") != std::string::npos)
         return make_random_tensor({1, 8}, -1.0f, 1.0f, 300);
     if (name.find("BatchNorm") != std::string::npos)
-        return make_random_tensor({1, 3, 4}, -1.0f, 1.0f, 400);
+        return make_random_tensor({1, 3, 2, 2}, -1.0f, 1.0f, 400);
     if (name.find("Activation") != std::string::npos)
         return make_random_tensor({2, 3}, -1.0f, 1.0f, 500);
     if (name.find("MaxPool") != std::string::npos)
