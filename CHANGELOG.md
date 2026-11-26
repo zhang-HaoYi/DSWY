@@ -5,6 +5,35 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-11-26（网关主程序：单 exe 网关示例）
+
+> 新示例 `examples/网关/`：单 exe 网关（12 TU，target `gateway`）——双角色启动编排、静态网页托管、sk-35 token 全量治理鉴权、双目录 manifest 插件扫描与 `GET /api/plugins` 分层、接管网址前缀反向代理。路线 1 串行 T1–T6，每任务实现轮+只读质量轮（含修复轮/修复审查轮）全闭环；最终质量轮**通过**（上一轮「通过（有条件）」的 6 项全部闭环）。方案 `docs/compose/plans/2026-11-24-2026-11-24-网关主程序-网页托管-token鉴权与插件注册.md`。
+
+### ✨ Added
+
+- **feat(examples) · 网关主程序**（`examples/网关/网关主程序/`，12 TU）：探活启动器（/health 应答→「网关服务正确」优雅退出；无应答→拉起自身 `--server` 常驻，C3 三连发仅 1 监听、CTRL_BREAK 退出码 0）；静态托管（`path_text.hpp` 唯一路径编码入口 + sanitize 单一真源、穿越 6 变体恒 403、C7 缺 index 降级）；token 鉴权（PBKDF2-HMAC-SHA256 120000 迭代、JSON 台账原子写、随机会话 cookie + Bearer 双轨、限流 429 + Retry-After、审计 JSONL token 掩码、首启 admin bootstrap、台账损坏 503 降级不覆盖）；插件系统（双目录 manifest 扫描、重名以 插件/ 为准、`GET /api/plugins` anon 401 / user 简版 6 字段 / admin 全量 10 字段、接管前缀反代剥离 Authorization/Cookie/Proxy-Authorization 三凭证头、>4096B chunked →502 `plugin_chunked_incomplete` 显式失败）；网页体系（index 壳 + 6 views + partials，`js/views.js` 的 `window.GatewayViews` 钩子解决 innerHTML 注入内联 script 不执行）
+- **feat(id) · sk-32 安全随机 token**（`include/id/uid.hpp` + `src/id/uid.cpp` + `include/id/README.md`）：`uid::generate_sk_token` / `is_valid_sk_token` / `sk_token_equal`（CSPRNG、0x21-0x7E 全区间均匀、常量时间比较；总长 35 = `sk-` + 32 随机体，用户 2026-11-25 裁定）
+- **feat(build) · examples 构建接入**：`examples/CMakeLists.txt` +`add_subdirectory(网关)`；网关 CMakeLists 成对调用 `mylib_set_platform_definitions` + `mylib_set_platform_compile_options`（/W3 + `_CRT_SECURE_NO_WARNINGS`，examples 首例）
+
+### 📝 Changed
+
+- **docs(network) · 开发手册 4 页按实际代码修正**：07_api_http_client 补 §[S10]「响应体读取限制（chunked 不支持）」；08_api_http_server §[S10] 补 `method::get` 通配任意方法 + `route_match_type::prefix` 裸前缀不带段边界两条关键语义；09_api_http_core 重写 http_parser 为无状态静态类（7 个 static 方法）+ request/response 字段名（method_/url_/reason_phrase/body_binary）+ [S6] 示例改静态调用；12_error_handling 重写 http_exception 真签名 `(message, error_code=0)`（删虚构的 status_code()/response_body() 访问器）+ 补 7 个异常子类（error_code 1-7）
+
+### 📊 验证
+
+- /W3 全量构建 12 TU **0 错**、网关源码 **0 警告**（仅 2 条库头 `argparse.hpp:471/:54` C4101 遗留，需库侧修；`server.cpp` 的 C4996 已改 `_sopen_s` 真替代消除）
+- 功能回归 **31/31 PASS**（T4 鉴权 13 + T5 反代/状态码回写 15 + T3 静态/穿越 5，穿越用原始 TCP socket 逐字请求复测）；最终质量轮 T1/T2/T3/T4/T5 全量实测证据见检查点（T1 token 24/24 断言、T2 双角色+信号、T4 38 项、T5 25 项、网页 56/56）
+- 真实浏览器验收 **27/27 PASS**（Edge headless + CDP 零依赖测试台；含 HttpOnly cookie 不可见、user 访问管理台 403、控制台 0 JS 错误、0 个 U+FFFD）
+- 手册示例试编译运行全过（cl /W3 /MD /DMYLIB_STATIC：7 子类 error_code 断言 + parser 字段 static_assert）
+- `README.md`（examples/网关）629 行 12 节 + **59 条挂账台账**（§10，13 待裁定 / 18 已处置 / 18 已修 / 10 未覆盖）
+
+### 📌 挂账 / 注意
+
+- 59 条挂账见 `examples/网关/README.md` §10。重点待裁定：#2 开发手册无 id/uid 专页；#7 启动器退出窗口库自身 `|INF|` 行；#12 `admin_endpoints` 列了未实现的 `/admin/audit`（实测 404）；⑦ `uid.hpp:75` 回退措辞与 `uid.cpp:275` static_assert 冲突（README 已改口径、.hpp 未动）
+- 库反哺线索（建议单独上报修库）：`http_client` 不支持 chunked（只按 Content-Length 读、只读首个 4096 缓冲，>4KB chunked 插件响应当前 502 显式失败规避）；`http_parser.hpp:5` 文件头「支持 chunked」过度声称（仅流式重载 de-chunk）；argparse.hpp 两条 C4101
+- 未覆盖：Linux/POSIX 构建与信号路径、并发压测、跨浏览器（仅 Edge/Chromium）、0xC0000409 根因未查实（移除 locale::global 后中文 exe 目录 5/5 不崩但未定位）、HEAD 请求不剥离响应体（库行为）
+- 构建注意：构建前须杀净网关进程（否则 LNK1104）；exe 外拷需带 vcpkg applocal 部署的 libcrypto/libssl DLL；勿加 `$<TARGET_RUNTIME_DLLS>`（展开为空会构建失败）
+
 ## [Unreleased] - 2026-11-21（DX12 二期推理 GPU + DEMO-UI 终端入口，可交付）
 
 > T10 二期把 V3 推理接到 DX12 真实 GPU 并补齐对拍/bench/显存口径：T10.2 rhi 通用增强（设备能力查询面 + `buffer_handle` 去 AI 依赖 + C9 逐候选回退）、T10.3 V3 GPU 执行器（单帧；编译期后端字段不入 `plan_hash`）、T10.4 13 键 × {GPU, 回退} 逐算子对拍 + 两干净窗 bench + 显存三路、D1-v3 demo 回归「真 demo」（配置面 9 项、V3 接真实相机 + 3 帧在途、原 demo 测试职能迁至 `tests/`）。最终质量轮与修复审查轮独立复核后签字 **可交付**；遗留项全部按方案 §10 挂账，未新增门、未改阈值。

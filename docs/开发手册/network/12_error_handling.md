@@ -47,14 +47,9 @@ try {
 ### http_exception
 
 ```cpp
-class http_exception : public network_exception {
+class http_exception : public network::network_exception {
 public:
-    http_exception(int status_code, const std::string& message, 
-                   const std::string& response_body = "");
-    ~http_exception() override;
-
-    int status_code() const noexcept;
-    const std::string& response_body() const noexcept;
+    http_exception(const std::string& message, int error_code = 0);
 };
 ```
 
@@ -62,9 +57,24 @@ public:
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| `status_code` | `int` | HTTP 状态码 |
-| `message` | `const std::string&` | 错误消息 |
-| `response_body` | `const std::string&` | 响应体（可选） |
+| `message` | `const std::string&` | 错误消息（内部会加 `"HTTP: "` 前缀） |
+| `error_code` | `int` | 错误码，默认 0（子类各用 1-7） |
+
+通过基类 `network::network_exception` 继承的 `int error_code() const` 与 `what()` 访问错误码与错误消息。
+
+### 子类
+
+| 异常类 | 构造参数 | error_code |
+|--------|----------|------------|
+| `http_connect_timeout` | `(const std::string& host, uint16_t port)` | 1 |
+| `http_read_timeout` | `(uint32_t timeout_ms)` | 2 |
+| `http_write_timeout` | `(uint32_t timeout_ms)` | 3 |
+| `http_tls_error` | `(const std::string& detail)` | 4 |
+| `http_redirect_limit_exceeded` | `(uint32_t limit, const std::string& last_url)` | 5 |
+| `http_protocol_error` | `(const std::string& detail)` | 6 |
+| `http_connection_failed` | `(const std::string& host, uint16_t port, const std::string& detail)` | 7 |
+
+网关 `plugin_proxy.cpp` 按 `http_connect_timeout`/`http_read_timeout` 分类捕获，用于区分连接阶段与读取阶段的超时。
 
 ### 使用示例
 
@@ -79,15 +89,11 @@ try {
     auto resp = client.get("/nonexistent");
     
     if (resp.status_code >= 400) {
-        throw network::http::http_exception(
-            resp.status_code, 
-            "HTTP Error", 
-            resp.body
-        );
+        throw network::http::http_exception("HTTP Error");
     }
 } catch (const network::http::http_exception& e) {
-    std::cerr << "HTTP 错误 [" << e.status_code() << "]: " << e.what() << std::endl;
-    std::cerr << "响应体: " << e.response_body() << std::endl;
+    std::cerr << "HTTP 错误 [" << e.error_code() << "]: " << e.what() << std::endl;
+    std::cerr << "响应体: " << resp.body << std::endl;
 }
 ```
 
@@ -236,13 +242,13 @@ void safe_network_operation() {
         auto resp = client.get("/data");
         
         if (resp.status_code != 200) {
-            throw network::http::http_exception(resp.status_code, "Request failed", resp.body);
+            throw network::http::http_exception("Request failed");
         }
         
         // 处理响应...
         
     } catch (const network::http::http_exception& e) {
-        std::cerr << "HTTP 错误: " << e.status_code() << " - " << e.what() << std::endl;
+        std::cerr << "HTTP 错误: " << e.error_code() << " - " << e.what() << std::endl;
     } catch (const network::network_exception& e) {
         std::cerr << "网络错误: " << e.error_code() << " - " << e.what() << std::endl;
     } catch (const std::exception& e) {
@@ -279,7 +285,7 @@ void retry_operation() {
             }
             
             // 其他错误，不重试
-            throw network::http::http_exception(resp.status_code, "Request failed");
+            throw network::http::http_exception("Request failed");
             
         } catch (const network::network_exception& e) {
             if (i == max_retries - 1) {

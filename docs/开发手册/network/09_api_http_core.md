@@ -80,40 +80,71 @@ public:
 ```cpp
 class http_parser {
 public:
-    http_parser();
-    ~http_parser();
+    // 解析请求（失败抛出 http_parse_error）
+    static request parse_request(const std::string& raw);
 
-    // 解析请求
-    bool parse_request(const std::string& raw_request, http::request& req);
+    // 尝试从流式缓冲区解析一个完整的 HTTP 请求（数据不足返回 std::nullopt）
+    static std::optional<request> try_parse_request(const std::string& buffer, size_t& consumed);
 
     // 解析响应
-    bool parse_response(const std::string& raw_response, http::response& resp);
+    static response parse_response(const std::string& raw);
 
-    // 重置解析器
-    void reset();
+    // 解析请求行
+    static void parse_request_line(const std::string& line,
+                                   method& out_method,
+                                   std::string& out_url,
+                                   version& out_version);
+
+    // 解析状态行
+    static void parse_status_line(const std::string& line,
+                                  version& out_version,
+                                  int& out_status_code,
+                                  std::string& out_reason);
+
+    // 解析头部键值对
+    static headers_type parse_headers(const std::string& header_block);
+
+    // 从 socket 读取并解析完整 HTTP 响应
+    using read_fn = std::function<int(uint8_t* buf, size_t len)>;
+    static response read_response(read_fn reader, uint32_t timeout_ms = 30000);
+};
+```
+
+`http_parser` 是无状态静态类，所有方法均为 `static`，无需实例化。
+
+### 解析异常
+
+```cpp
+class http_parse_error : public std::runtime_error {
+public:
+    explicit http_parse_error(const std::string& message);
 };
 ```
 
 ### 解析结果
 
 ```cpp
-// 请求解析结果
+// 请求解析结果（见 http_request.hpp）
 struct request {
-    std::string method;                    ///< HTTP 方法
-    std::string path;                      ///< 请求路径
-    std::string version;                   ///< HTTP 版本
-    http::headers_type headers;            ///< 请求头
-    http::query_params_type query_params;  ///< 查询参数
-    std::string body;                      ///< 请求体
+    method method_ = method::get;                 ///< HTTP 方法
+    std::string url_;                             ///< 请求 URL
+    version version_ = version::http_1_1;         ///< HTTP 版本
+    headers_type headers;                         ///< 请求头
+    query_params_type query_params;               ///< 查询参数
+    std::string body;                             ///< 请求体（文本）
+    std::vector<uint8_t> body_binary;             ///< 请求体（二进制）
+    body_type body_type_ = body_type::none;       ///< 请求体类型
+    std::string host;                             ///< 目标主机（Host 头）
 };
 
-// 响应解析结果
+// 响应解析结果（见 http_response.hpp）
 struct response {
-    int status_code;                       ///< 状态码
-    std::string reason;                    ///< 状态描述
-    std::string version;                   ///< HTTP 版本
-    http::headers_type headers;            ///< 响应头
-    std::string body;                      ///< 响应体
+    version version_ = version::http_1_1;         ///< HTTP 版本
+    int status_code = 0;                          ///< 状态码
+    std::string reason_phrase;                    ///< 原因短语
+    headers_type headers;                         ///< 响应头
+    std::string body;                             ///< 响应体文本
+    std::vector<uint8_t> body_binary;             ///< 响应体二进制
 };
 ```
 
@@ -247,9 +278,8 @@ pool.return_connection(conn);
 
 ```cpp
 #include "network/core/http_parser.hpp"
-
-network::http::http_parser parser;
-network::http::request req;
+#include "network/core/http_types.hpp"
+#include <iostream>
 
 std::string raw_request = 
     "GET /api/users?page=1 HTTP/1.1\r\n"
@@ -257,11 +287,12 @@ std::string raw_request =
     "Accept: application/json\r\n"
     "\r\n";
 
-if (parser.parse_request(raw_request, req)) {
-    std::cout << "Method: " << req.method << std::endl;
-    std::cout << "Path: " << req.path << std::endl;
-    std::cout << "Host: " << req.headers["Host"] << std::endl;
-}
+// http_parser 为无状态静态类，直接调用静态方法（失败抛出 http_parse_error）
+network::http::request req = network::http::http_parser::parse_request(raw_request);
+
+std::cout << "Method: " << network::http::method_to_string(req.method_) << std::endl;
+std::cout << "URL: " << req.url_ << std::endl;
+std::cout << "Host: " << req.headers.at("Host") << std::endl;
 ```
 
 ## [S7] 注意事项

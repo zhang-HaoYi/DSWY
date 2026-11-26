@@ -321,3 +321,36 @@ server.del("/api/users/1", [](const network::http::request& req) {
 4. **线程安全**：路由注册应在服务器启动前完成
 5. **优雅关闭**：`stop()` 会等待正在处理的请求完成
 6. **请求大小限制**：默认最大请求体 10MB，可配置
+
+7. **`method::get` 注册项匹配任意 HTTP 方法（重要）**：`find_handler` 的方法判定是
+   `if (entry.method != method::get && entry.method != req.method_) continue;`
+   —— 即 **用 `get()`（或 `route(..., method::get, ...)`）注册的条目，对 GET/POST/PUT/DELETE/PATCH/HEAD/… 全部方法都命中**，不会因方法不符而跳过。
+   后果与写法：
+   - 需要「同路径不同方法」或「方法不符返 405」的接口，**必须用 `get()` 注册，再在 handler 内自行判断 `req.method_`**，需要时返回 405 并带 `Allow` 头（例：`resp.status_code = 405; resp.headers["Allow"] = "GET, HEAD";`）。
+   - 反之，用 `post()`/`put()`/`del()` 注册的条目只匹配该具体方法：非该方法的请求**不会**命中的该 handler，而是继续向后匹配（通常落到 404 兜底），**不会自动产生 405**。
+   - 示例（方法自判 + 405）：
+
+     ```cpp
+     server.get("/api/me", [](const network::http::request& req) {
+         if (req.method_ != network::http::method::get &&
+             req.method_ != network::http::method::head) {
+             network::http::response resp;
+             resp.status_code = 405;
+             resp.headers["Allow"] = "GET, HEAD";
+             resp.body = R"({"ok":false,"error":"method_not_allowed"})";
+             return resp;
+         }
+         network::http::response resp;
+         resp.status_code = 200;
+         return resp;
+     });
+     ```
+
+8. **`route_match_type::prefix` 是裸前缀匹配，不带段边界（重要）**：前缀判定是
+   `matched = (path.find(entry.pattern) == 0);`
+   —— 纯字符串前缀，**不要求 pattern 后紧跟 `/` 或字符串结束**。故用 `/admin` 注册 prefix 路由会同时吞掉
+   `/administrator`、`/adminx`、`/admin-extra` 等。
+   后果与写法：
+   - 需要「段边界」语义时，**必须在 handler 内自行判断**（如 `path == "/admin" || path.compare(0, 7, "/admin/") == 0`），或把 pattern 写成带尾斜杠的 `/admin/` 并单独为 `/admin` 注册一条精确路由。
+   - 注册顺序仍然是「先注册先匹配」，裸前缀会把后续更具体的前缀路由遮蔽（`/a/` 先于 `/a/b/` 注册时，`/a/b/x` 落到 `/a/` 的 handler）。
+   - 同理，`/` 作为 prefix 会匹配**所有**路径（用于兜底 404 时要确保它最后注册）。

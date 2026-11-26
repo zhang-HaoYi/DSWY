@@ -325,7 +325,38 @@ auto resp = client.get("/api/data");
 client.remove_default_header("X-Custom-Header");
 ```
 
-## [S10] 注意事项
+## [S10] 响应体读取限制（chunked 不支持，重要）
+
+`http_client::execute`（`src/network/api/http_client.cpp:531-544`）读取响应体的逻辑是：
+
+```cpp
+auto cl = resp.content_length();
+if (cl > 0) {
+    // 只按 Content-Length 补读剩余字节
+}
+// cl <= 0（无 Content-Length / chunked）→ 不继续读，body 就是首个 4096 字节缓冲里解析出来的那部分
+```
+
+由此产生三条实际限制：
+
+1. **只按 `Content-Length` 读 body**：响应头没有 `Content-Length` 时，`execute` **不再继续读取**连接，`resp.body` 仅为首次 `receive_data`（缓冲 `uint8_t buffer[4096]`）里已经到达的部分。
+2. **不处理 `Transfer-Encoding: chunked`**：`http_parser::parse_response`（字符串重载）不做 de-chunk，chunked 分帧字节会原样留在 `resp.body` 里（大小行、`\r\n`、终止块 `0\r\n\r\n` 都在），`resp.body` 长度 ≠ 真实载荷长度。`resp.is_chunked()` 只反映响应头，**不代表 body 已被解码**。
+3. **单次缓冲上限 4096 字节**：即便服务端发了 `Content-Length`，如果它大于已收到的部分，会按 `Content-Length` 继续补读（这条路径是完整的）；但**没有 `Content-Length` 的响应（含 chunked）最多只拿到首个 4096 缓冲**，超过部分直接丢失且无任何异常/返回值提示。
+
+### 对使用者的影响
+
+- 请求返回 chunked 响应（不少框架/反代/流式接口默认 chunked）时，**`resp.body` 是分帧原始字节或截断内容，且不会被报告为错误** —— 属静默数据损坏，比抛异常更危险。
+- 大响应（> 4096B）在 chunked 下必然截断。
+
+### 规避方式
+
+- **优先让服务端返回 `Content-Length`**（关闭 chunked / 显式设置长度），这是唯一稳妥路径。
+- 无法控制服务端时：自行检查 `resp.is_chunked()`，按 chunked 分帧格式手工 de-chunk；并注意 body 可能已被 4096 缓冲截断，**不能假定拿到完整数据**——应显式判定不完整并失败，而不是把半包当成功回写。
+- 参考实现：网关 `examples/网关/网关主程序/plugin_proxy.cpp::dechunk_body` 即按此规避（完整分帧可正确解出；解不出即返回失败，由上层回 `502 plugin_chunked_incomplete`，不做静默半包）。
+
+> 注：`include/network/core/http_parser.hpp:5` 文件头声称「支持 Content-Length 和 chunked 传输」，但该能力仅存在于**流式重载** `read_response`（内部走 `read_chunked_body`）；`http_client` 走的是字符串重载 `parse_response`，**不做 de-chunk**。该文件头注释属过度声称，以本节描述的实际行为为准。
+
+## [S11] 注意事项
 
 1. **初始化**：使用前必须创建 `network_init` 实例
 2. **线程安全**：单个 `http_client` 实例不应多线程并发使用
@@ -333,3 +364,4 @@ client.remove_default_header("X-Custom-Header");
 4. **连接池**：默认启用连接池复用，提高性能
 5. **超时设置**：根据网络环境调整超时时间
 6. **异常处理**：网络错误会抛出 `http_exception`
+7. **chunked 响应**：不支持自动解码，且可能被 4096 缓冲截断，详见 [S10]

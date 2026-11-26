@@ -11,6 +11,12 @@
 
 ## 当前要点
 
+### 网关主程序：单 exe 网关示例（T1–T6 + 网页验收全过，2026-11-26 收尾，**已提交**）
+- **交付面**：`examples/网关/`（12 TU，target `gateway`，产物 `build/bin/Release/网关/网关主程序/网关主程序.exe`）——双角色启动编排（探活 /health 应答打印「网关服务正确」优雅退出；无应答拉起自身 `--server` 常驻）、静态网页托管（index 壳 + views 片段 + `path_text.hpp` 唯一路径编码入口、穿越恒 403）、sk-35 token 全量治理鉴权（PBKDF2-HMAC-SHA256 120000 迭代、JSON 台账原子写、随机会话 cookie + Bearer 双轨、限流 429、审计 JSONL 掩码、首启 admin bootstrap）、双目录 manifest 插件扫描 + `GET /api/plugins` 分层（anon 401 / user 简版 6 字段 / admin 全量）+ 接管前缀反向代理（剥离 Authorization/Cookie/Proxy-Authorization，大 chunked →502 显式失败）。README 629 行 12 节 + 59 条挂账台账。
+- **关键验证**：/W3 全量构建 12 TU 0 错、网关源码 0 警告（仅 2 条库头 argparse.hpp:471/:54 C4101 遗留）；功能回归 31/31（鉴权 13 + 反代 15 + 静态 5，穿越用原始 TCP 复测）；真实浏览器 27/27（Edge headless + CDP，修复过「views 内联 script 经 innerHTML 注入不执行」缺陷 → `js/views.js` 的 `window.GatewayViews` 钩子）；手册示例试编译运行全过（7 个异常子类 + parser 静态类字段 static_assert）。
+- **手册反哺**：开发手册 network 4 页按实际代码修正（07 补 chunked 限制节、08 补 `method::get` 通配 + prefix 裸前缀语义、09 重写 http_parser 静态类签名与字段、12 重写 http_exception 签名 + 补 7 子类）。
+- **遗留**：59 条挂账台账见 `examples/网关/README.md` §10（重点：⑦ uid.hpp:75 回退措辞与 static_assert 冲突、⑧ admin_endpoints 含未实现的 /admin/audit、0xC0000409 根因未查实、Linux/并发压测/跨浏览器未覆盖）；库反哺线索：http_client 不支持 chunked（>4096B 截断）、http_parser.hpp 头注释过度声称、argparse 2 条 C4101。方案 `docs/compose/plans/2026-11-24-2026-11-24-网关主程序-网页托管-token鉴权与插件注册.md`。
+
 ### DX12 二期推理 GPU（T10）与 DEMO-UI 终端入口（2026-11-21 收口，**可交付**）
 - **交付面**：T10.2 rhi 通用增强（设备能力查询面 + `buffer_handle` 去 AI 依赖 + C9 逐候选回退）、T10.3 V3 GPU 执行器（单帧，`gpu_device_plan` + `gpu_executor`，编译期后端字段**不入 `plan_hash`**）、T10.4 13 键逐算子对拍 + bench + 显存三路、D1-v3 demo 回归「真 demo」（配置面 9 项、V3 接真实相机 + 3 帧在途、测试职能迁至 `tests/`）。
 - **关键数字**：13 键 × {GPU, 回退} 对拍 **4/4**（`test_gpu_parity_ops/_fp16/_fallback` + `test_gpu_dense_backward_dx12`，13.45 s 首跑 / 13.71 s 修复后复跑）；`ctest -C Release -R "^test_gpu_"` = **35 条 / 33 Passed / 2 Failed**（两例均 GL 侧首现、根因未定性，按方案 §1.2 豁免；DX12 臂全绿）；13 键覆盖率 100%（12 tested + 1 N/A）、回退 12 行全 `memcmp=0`、fp32 worst `max_abs=8.345e-7`、fp16-A/B worst 2.096e-3 / 2.135e-3、dense 反向 64 轮 `bit_same_as_first=64/64`。
