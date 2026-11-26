@@ -354,3 +354,28 @@ server.del("/api/users/1", [](const network::http::request& req) {
    - 需要「段边界」语义时，**必须在 handler 内自行判断**（如 `path == "/admin" || path.compare(0, 7, "/admin/") == 0`），或把 pattern 写成带尾斜杠的 `/admin/` 并单独为 `/admin` 注册一条精确路由。
    - 注册顺序仍然是「先注册先匹配」，裸前缀会把后续更具体的前缀路由遮蔽（`/a/` 先于 `/a/b/` 注册时，`/a/b/x` 落到 `/a/` 的 handler）。
    - 同理，`/` 作为 prefix 会匹配**所有**路径（用于兜底 404 时要确保它最后注册）。
+
+9. **HEAD 请求不剥离响应体，Content-Length 恒按 body 尺寸写（重要）**：库的 `send_response`
+   （src/network/api/http_server.cpp:245-269）没有 HEAD 分支——无论请求方法是什么，
+   都无条件执行 `headers["Content-Length"] = std::to_string(resp.body.size())`（:257）并
+   恒写 `oss << "\r\n" << resp.body`（:264）。
+   后果：对 HEAD 请求返回了「有 Content-Length 却带响应体」的报文，严格 HTTP 客户端（如 Node http）
+   会报 `HPE_INVALID_CONSTANT` 解析错误。
+   规避：在 handler 内自判请求方法并清空 body：
+
+   ```cpp
+   server.get("/api/me", [](const network::http::request& req) {
+       network::http::response resp;
+       resp.status_code = 200;
+       resp.body = R"({"ok":true})";
+       if (req.method_ == network::http::method::head) {
+           resp.body.clear();   // 库不代剥，需 handler 自行清空
+       }
+       return resp;
+   });
+   ```
+
+   口径说明（以 :257 实际行为为准）：清空 body 后 `Content-Length` 自动变成 `0`，
+   与实际发送的空 body 自洽，客户端可接受；但 handler **无法**预先写入原始资源的
+   Content-Length——:257 会无条件覆盖 handler 设置的 `Content-Length` 头。若必须
+   回报原尺寸，需在库侧为 `send_response` 增加 HEAD 分支（当前版本不支持）。

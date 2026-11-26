@@ -7,22 +7,28 @@ Network 模块提供完善的异常类型体系，包括网络异常和 HTTP 异
 ## [S2] 网络异常 `network_exception`
 
 ```cpp
-class network_exception : public std::exception {
+class MYLIB_API network_exception : public std::runtime_error {
 public:
-    network_exception(int error_code, const std::string& message);
-    ~network_exception() override;
+    network_exception(const std::string& message, int error_code = 0);
 
-    int error_code() const noexcept;
-    const char* what() const noexcept override;
+    int error_code() const;
+    // what() 未在此重写，直接继承自 std::runtime_error
 };
 ```
+
+继承 `std::runtime_error`（include/network/network_error.hpp:19-21），`message` 在前、
+`error_code` 在后且默认 0。`what()` 返回 `message`，无需自行重写。
+
+> ⚠️ **/W3 编译观察项（C4275）**：`std::runtime_error` 非 dll-interface，作 `MYLIB_API`
+> 类的基类时 MSVC `/W3` 会报 C4275（非 dll-interface 基类导出）。`MYLIB_STATIC` 静态库构建无此问题；
+> 动态库构建若在意该告警，可 `/wd4275` 压制。
 
 ### 构造函数
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| `error_code` | `int` | 错误码（平台相关） |
-| `message` | `const std::string&` | 错误消息 |
+| `message` | `const std::string&` | 错误消息（`what()` 的返回内容） |
+| `error_code` | `int` | 错误码（平台相关），默认 0 |
 
 ### 使用示例
 
@@ -33,9 +39,9 @@ public:
 try {
     network::tcp_client client;
     auto result = client.connect("127.0.0.1", 8080);
-    
+
     if (!result.success) {
-        throw network::network_exception(result.error_code, result.error_message);
+        throw network::network_exception(result.error_message, result.error_code);
     }
 } catch (const network::network_exception& e) {
     std::cerr << "网络错误 [" << e.error_code() << "]: " << e.what() << std::endl;
@@ -82,12 +88,13 @@ public:
 #include "network/core/http_exception.hpp"
 #include <iostream>
 
+network::network_init init;
+network::api::http_client client("https://api.example.com");
+network::http::response resp;   // 在 try 外声明，catch 块才能访问
+
 try {
-    network::network_init init;
-    
-    network::api::http_client client("https://api.example.com");
-    auto resp = client.get("/nonexistent");
-    
+    resp = client.get("/nonexistent");
+
     if (resp.status_code >= 400) {
         throw network::http::http_exception("HTTP Error");
     }

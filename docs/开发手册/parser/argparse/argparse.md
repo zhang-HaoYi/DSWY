@@ -194,6 +194,17 @@ void print_help(std::ostream& os = std::cout) const;
 
 > ⚠️ 布尔解析把任何非 `true/1/yes` 的字符串当 false，`"false"`、`"0"`、`"maybe"` 结果相同。需要严格校验用 `get<std::string>` 后自行判断。
 
+**已知编译告警（/W3 下两条 C4101）**：argparse.hpp 内两处 catch 的形参未在 catch 体内引用，
+MSVC `/W3` 编译会报 C4101「未引用的局部变量」：
+
+- argparse.hpp:54 —— `catch (const std::bad_any_cast& e)`（`argument_value::as<T>()` 内），
+  触发条件：编译且实例化 `as<T>()` 模板（如 `as<std::string>`）。
+- argparse.hpp:471 —— `catch (const std::exception& e)`（非模板成员函数 `parse_value` 内），
+  触发条件：/W3 编译且走整数/浮点选项解析路径（`parse_value` 内 `std::stoi`/`std::stod` 转换）时。
+
+属库头遗留问题，不影响运行行为；需库侧修复（删除形参名 `e` 或在 catch 内使用该异常对象）。
+宿主侧可暂时用 `/wd4101` 压制对应告警。
+
 ### 5.3 帮助输出
 
 `print_help` 输出四段：用法行（`用法: <程序名> [选项] <位置参数...>`）、描述、参数详情（类型、默认值、必选标记、帮助文本）、固定选项 `-h, --help`。
