@@ -22,24 +22,33 @@
    │                    └ 否则 ⇒ ProcessPipe 拉起自身 {--server --port <port>}
    │                         → 50×100ms 轮询 /health 就绪 → 打印「网关后台已启动」→ 退出 0
    │
+   ├─ --stop ──────► 停机控制端 run_stop(main.cpp)（T8）
+   │                    ├ GET /health 探活：无健康实例 ⇒ 明确报错退出非 0
+   │                    ├ 读 gateway.ctl：校验 PID 存活 + 端口匹配（不匹配/PID 死
+   │                    │   ⇒ 明确报错「可删过期控制文件」，绝不误停其它进程，C5）
+   │                    ├ 凭据：控制文件令牌优先；缺文件回退 env GW_ADMIN_TOKEN
+   │                    ├ POST /admin/shutdown（Bearer）→ 200
+   │                    └ 轮询 /health 确认退出 ⇒ 「停机完成」→ 退出 0
+   │
    └─ --server ─────► 常驻网关后台 run_server(server.cpp)
                         ├ 入口再探活（已有健康实例 ⇒ 本实例让位退出 0，C3 兜底）
                         ├ gateway_config 加载（gateway.json 缺省/非法 → 全默认）
-                        ├ check_web_root（C7：缺 web/index.html/views 只告警）
                         ├ auth_service.initialize（台账加载 / 审计绑定 / 首启 admin bootstrap）
                         ├ plugin_registry.scan（双目录 manifest，扫描不到只告警）
-                        ├ register_routes（顺序敏感，见 §8.4）
+                        ├ register_routes（顺序敏感，见 §8.4；含 POST /admin/shutdown）
+                        ├ 独占创建 gateway.ctl（一次性令牌 + PID + 端口，失败告警不阻断）
                         ├ http_server.start()（0.0.0.0:<port>，server_name=Gateway/1.0）
                         ├ Windows：GetExtendedTcpTable 只读观测，仅保留最小 PID（C3 兜底）
-                        └ while(running) 100ms 轮询 → 信号 ⇒ http_server.stop() 优雅退出
+                        ├ while(running) 100ms 轮询 → 信号或停机指令 ⇒ http_server.stop()
+                        └ 优雅退出后删除 gateway.ctl（删除失败吞错仅告警）
 ```
 
-组成模块（`examples/网关/网关主程序/`，`add_executable(gateway ...)` 收录 **12 个 `.cpp`**：`main / auth / auth_session / gateway_config / health / ledger / password_hash / plugin_proxy / plugin_registry / process / server / static_web`；下表按模块把 `.hpp/.cpp` 合并列出）：
+组成模块（`examples/网关/网关主程序/`，`add_executable(gateway ...)` 收录 **13 个 `.cpp`**：`main / auth / auth_session / gateway_config / health / ledger / local_control / password_hash / plugin_proxy / plugin_registry / process / server / static_web`；下表按模块把 `.hpp/.cpp` 合并列出）：
 
 | 文件 | 职责 |
 |------|------|
-| `main.cpp` | argparse 双角色分发、CLI `--port` 覆盖、`main()` 顶层 try/catch 兜底（返回 3，绝不 0xC0000409） |
-| `server.cpp` | 常驻角色：`register_routes` 全部路由注册、信号处理、单实例兜底、退出期 stdout 静音 |
+| `main.cpp` | argparse 三角色分发（启动器/`--server` 后台/`--stop` 停机控制端）、CLI `--port` 覆盖、`main()` 顶层 try/catch 兜底（返回 3，绝不 0xC0000409） |
+| `server.cpp` | 常驻角色：`register_routes` 全部路由注册、信号处理、单实例兜底、退出期 stdout 静音、gateway.ctl 写入/退出清理、`/admin/shutdown` 端点（延迟置位时序见 §8.1 #14） |
 | `gateway_config.hpp/.cpp` | `gateway.json` 解析（9 字段 + 未知字段告警 + 类型错误回默认 + 缺省不生成） |
 | `health.hpp/.cpp` | `probe_health`：`http_client` GET `/health` 判 200 + `status=ok` + `service=gateway` |
 | `process.hpp/.cpp` | `spawn_self_server`（ProcessPipe 拉起自身，detach）+ `wait_until_ready`（50×100ms） |
@@ -49,6 +58,7 @@
 | `auth.hpp/.cpp` | `auth_service`（注册/登录/登出/me/双轨鉴权/管理分发/bootstrap）+ `admin_route_table`（C10 扩充点） |
 | `auth_session.hpp/.cpp` | `session_store`（会话 id→用户+token，服务端 TTL 惰性清理）、`rate_limiter`（固定窗口）、`audit_log`（JSONL 追加） |
 | `ledger.hpp/.cpp` | JSON 台账 `{version,entries[]}`，原子写（`.tmp`→rename），损坏降级 503 且不覆盖原文件 |
+| `local_control.hpp/.cpp` | T8 本机控制文件 gateway.ctl：独占创建（`CREATE_NEW`/`O_EXCL`，已存在即拒）、行式解析、PID 存活探测（C5 防误杀）、控制令牌轨校验（`uid::sk_token_equal` 常量时间）、退出清理 |
 | `password_hash.hpp/.cpp` | OpenSSL PBKDF2-HMAC-SHA256（120000 迭代 / 16B 盐 / 32B 输出），`CRYPTO_memcmp` 校验 |
 | `plugin_registry.hpp/.cpp` | 双目录 manifest 扫描、重名规则、内存注册表、`to_json(detailed)` |
 | `plugin_proxy.hpp/.cpp` | 接管前缀反向代理：逐字段透传 + 路径重写 + 逐跳头剥离 + 网关凭证头排除 + `dechunk_body`（分帧不完整 → 502） |
@@ -95,10 +105,25 @@ cd build\bin\Release\网关\网关主程序
 .\网关主程序.exe                  # 首次：拉起后台并退出；再次：打印「网关服务正确」后退出
 .\网关主程序.exe --port 8099      # 覆盖端口（也覆盖 gateway.json）
 .\网关主程序.exe --server --port 8099   # 直接以常驻后台运行（正常由启动器拉起）
+.\网关主程序.exe --stop           # 停机控制端：优雅停止本机后台实例（T8）
+.\网关主程序.exe --stop --port 8099     # 停止指定端口的后台实例
 ```
 
 后台就绪判据：`GET http://127.0.0.1:<port>/health` → `200` + `{"status":"ok","service":"gateway"}`。
-优雅退出：Ctrl+C / Ctrl+Break / 关闭控制台 / 关机（Windows）或 SIGINT/SIGTERM（POSIX），走 `http_server.stop()`，退出码 0。
+优雅退出：Ctrl+C / Ctrl+Break / 关闭控制台 / 关机（Windows）或 SIGINT/SIGTERM（POSIX），或 `--stop` / `POST /admin/shutdown`（T8 停机指令），走 `http_server.stop()`，退出码 0。
+
+### 2.3 本机控制文件 gateway.ctl（T8）
+
+后台 `--server` 启动时在 **exe 目录**独占创建 `gateway.ctl`（已存在即告警不覆盖、不阻断启动），优雅退出时自动删除。格式为行式 `key=value`（UTF-8）：
+
+```
+token=<sk- 开头 35 字符一次性随机令牌（uid::generate_sk_token 生成，独立于台账 admin token）>
+pid=<后台进程 PID>
+port=<监听端口>
+issued=<签发时间，epoch 秒>
+```
+
+`--stop` 读取该文件：校验 PID 存活 + 端口匹配后用其中令牌调 `POST /admin/shutdown`（免记 token —— 能用控制台的人员默认为运维）。文件缺失/不可读时回退环境变量 `GW_ADMIN_TOKEN`（台账 admin token）。安全边界见 §10 #60/#61。
 
 ---
 
@@ -125,20 +150,37 @@ cd build\bin\Release\网关\网关主程序
 | 入口探活发现端口已有健康实例 | 打印 `网关后台: 端口 <port> 已有健康网关实例，本实例退出（防重复 C3）` | 0 |
 | 绑定成功，但 GetExtendedTcpTable 观测到多个监听者且本进程非最小 PID | 打印 `网关后台: 端口 <port> 检测到 N 个监听实例，本实例 PID=<mine> 非最早（PID=<earliest>），退出以保证单实例（C3）` | 0 |
 | `http_server.start()` 失败 | 打印 `网关后台启动失败：无法监听 0.0.0.0:<port>` | 1 |
-| 收到退出信号 | 打印 `网关后台: 收到退出信号，正在优雅关闭（等待在途请求）...`，随后 stderr 打印 `网关后台已停止，进程退出 0` | 0 |
+| 收到退出信号或停机指令 | 打印 `网关后台: 收到退出信号，正在优雅关闭（等待在途请求）...`，随后 stderr 打印 `网关后台已停止，进程退出 0` | 0 |
+| gateway.ctl 独占创建失败（已存在/不可写/熵源不可用） | `\|WAR\|控制文件: <原因>…本次启动继续（C7 降级）`；此时 `--stop` 需走 GW_ADMIN_TOKEN 回退 | 0（照常启动） |
 
-### 3.3 字段说明
+### 3.3 停机控制端（`--stop`，T8）
+
+| 情形 | 行为 | 退出码 |
+|------|------|--------|
+| 探活通过 + 控制文件令牌有效 + POST 200 + 后台确认退出 | 打印 `停机：向 127.0.0.1:<port>/admin/shutdown 发送停机指令（凭据：控制文件 gateway.ctl…）` → `停机指令已被接受（HTTP 200）…` → `停机完成：…已优雅退出` | 0 |
+| 探活失败 | 打印 `停机失败：本机 <port> 无健康实例（<原因>）` | 1 |
+| 控制文件 PID 已死（强杀残留） | 打印 `停机失败：控制文件过期 —— 记录的 PID <pid> 已不存在…未发起停机请求` + 删除指引，**绝不误停其它进程**（C5） | 1 |
+| 控制文件端口与 `--port` 不匹配 | 打印 `停机失败：控制文件端口 <p1> 与目标端口 <p2> 不匹配（可能属另一实例）…`（C5） | 1 |
+| 控制文件缺失且未设 `GW_ADMIN_TOKEN` | 打印 `停机失败：控制文件不可用（<原因>），且未设置 GW_ADMIN_TOKEN…` + 凭据指引 | 2 |
+| 令牌不匹配 / 未持令牌 | `/admin/shutdown` 回 401，打印 `停机失败：…返回 HTTP 401…` | 1 |
+| 指令已接受但 6s 后 `/health` 仍存活 | 打印 `停机异常：指令已接受（200）但 6 秒后 /health 仍有响应…`（无强杀升级，见 §10 #62） | 1 |
+| `--server` 与 `--stop` 并存 | 打印 `参数矛盾：--server 与 --stop 不可同时使用` | 2 |
+
+控制端是退出路径，全程 `std::cout`（C2，与启动器一致）。
+
+### 3.4 字段说明
 
 | 字段 | 形式 | 说明 |
 |------|------|------|
 | `--server` / `-s` | 布尔开关 | 以常驻网关后台角色运行；不带即探活启动器 |
-| `--port` / `-p` | 整数 1-65535 | HTTP 端口，**优先级：`--port` > `gateway.json` 的 `port` > 默认 8080** |
+| `--stop` | 布尔开关 | 停机控制端：探活 → 读 gateway.ctl（回退 `GW_ADMIN_TOKEN`）→ `POST /admin/shutdown`；与 `--server` 互斥（并存报参数矛盾退出 2） |
+| `--port` / `-p` | 整数 1-65535 | HTTP 端口，**优先级：`--port` > `gateway.json` 的 `port` > 默认 8080**；`--stop` 用它定位目标实例并与控制文件端口比对 |
 
 未知位置参数会被忽略并打印 `[参数] 忽略未知位置参数 …`。
 
-### 3.4 并发拉起与单实例（C3：先探活后拉起，不引入锁文件/互斥量）
+### 3.5 并发拉起与单实例（C3：先探活后拉起，不引入锁文件/互斥量）
 
-三道兜底，全部只观测、不终止任何其它进程（全源无 `TerminateProcess`/`OpenProcess`）：
+三道兜底，全部只观测、不终止任何其它进程（全源无 `TerminateProcess`；T8 的 `OpenProcess` 仅 `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` 只读探活，不杀进程）：
 
 1. **启动器先探活**：已有健康实例则不拉起。
 2. **后台入口再探活**：迟到的实例发现端口已有健康网关，直接退出 0。
@@ -414,7 +456,7 @@ examples/网关/插件/            # 开发源目录（POST_BUILD 复制到 exe 
 
 约定：`Authorization: Bearer <token>` 或 `Cookie: gw_session=<会话 id>` 二选一（双轨）；下表「鉴权」列写 **匿名**（无凭据即 401）、**登录**（任一轨即可）、**admin**（须 admin 角色，user → 403）。
 
-### 8.1 业务与管理接口（13 条）
+### 8.1 业务与管理接口（14 条）
 
 | # | 方法 | 路径 | 鉴权 | 成功 | 说明 | 源码位置 |
 |---|------|------|------|------|------|----------|
@@ -431,8 +473,9 @@ examples/网关/插件/            # 开发源目录（POST_BUILD 复制到 exe 
 | 11 | PATCH | `/admin/tokens/{token}` | admin | 200 `{ok,token,quota_per_minute}` | 调整该 token 每分钟配额（正整数） | `auth.cpp:1255` |
 | 12 | GET | `/admin/sessions` | admin | 200 `{ok,sessions,note}` | cookie 会话索引只读视图（只回计数，不回会话 id） | `auth.cpp:1288` |
 | 13 | GET | `/admin/plugins` | admin | 200 与 `GET /api/plugins`(admin) 同体 | 插件注册表只读详版（C10 扩充点，经 `admin_route_table::add_route` 追加） | `server.cpp:202` |
+| 14 | POST | `/admin/shutdown` | admin 或本机控制令牌 | 200 `{ok,action:"shutdown",user,message}` | **T8 停机指令**：置位优雅退出（走既有 `g_running=false → http_server.stop()` 唯一路径，C3）。鉴权双轨：① 台账 admin token（既有 Bearer/Cookie）；② 本机控制令牌轨 —— Bearer == exe 目录 gateway.ctl 中的一次性令牌即放行（身份记 `local_control`，仅授权本端点，不解锁其它 `/admin/**`）。未持任一令牌 401（审计照记）。⚠ 置位时序：handler 先回 200，**延迟 200ms** 后由分离线程置位 `g_running`（若直接置位，主循环 100ms 内 stop 会打断响应写回，客户端收不到 200）——实测约束见 `server.cpp` `request_graceful_shutdown_delayed` 注释 | `server.cpp`（`add_route`，紧跟 `/admin/plugins`） |
 
-**条数核对**：13 条 = 1（`/health`）+ 5（`/api/register`、`/api/login`、`/api/logout`、`/api/me`、`/api/plugins`）+ 7（管理面）。其中管理面 7 条 = `auth.cpp register_default_admin_routes()` 的 **6 条** `add_route`（`/admin`、`/admin/tokens` GET、`/admin/tokens` POST、`/admin/tokens/{token}` DELETE、`/admin/tokens/{token}` PATCH、`/admin/sessions`）+ `server.cpp` 追加的 **1 条** `/admin/plugins`。`server.cpp` 侧只注册了 7 条业务路由（`/health` + 4 条 `/api/*` + `/admin` 前缀 + `/api/plugins`），其余 6 条管理接口由管理路由表分发，不占 `server.get` 注册位。
+**条数核对**：14 条 = 1（`/health`）+ 5（`/api/register`、`/api/login`、`/api/logout`、`/api/me`、`/api/plugins`）+ 8（管理面）。其中管理面 8 条 = `auth.cpp register_default_admin_routes()` 的 **6 条** `add_route`（`/admin`、`/admin/tokens` GET、`/admin/tokens` POST、`/admin/tokens/{token}` DELETE、`/admin/tokens/{token}` PATCH、`/admin/sessions`）+ `server.cpp` 追加的 **2 条** `/admin/plugins` 与 `/admin/shutdown`。`server.cpp` 侧只注册了 7 条业务路由（`/health` + 4 条 `/api/*` + `/admin` 前缀 + `/api/plugins`），其余 7 条管理接口由管理路由表分发，不占 `server.get` 注册位。
 
 ### 8.2 管理面语义
 
@@ -440,7 +483,7 @@ examples/网关/插件/            # 开发源目录（POST_BUILD 复制到 exe 
 - `/admin/` 与 `/admin/nope` → **404 JSON** `admin_route_not_found`（管理表未登记该路径）；路径存在但方法不符 → **405** + `Allow: <该路径全部允许方法>`。
 - 方法分发在 `admin_route_table::dispatch` 内按真实 `req.method_` 进行，`{token}` 占位符匹配任意非 `/` 段（服务端 `percent_decode`，审计统一归一为 `/admin/tokens/{token}` 防明文泄露）。
 - **限流先于角色门禁**：配额耗尽的 user 访问 `/admin` 得 **429**（而非 403）。这是 `judge_token` 内先做限流判定的自然结果，属正常语义（默认配额下 user 得 403，已实测）。
-- 新增管理接口只需 `auth.admin_routes().add_route(path, method, summary, handler)`，不改路由分发（C10 扩充点）；路径必须满足 `/admin` 段边界。
+- 新增管理接口只需 `auth.admin_routes().add_route(path, method, summary, handler)`，不改路由分发（C10 扩充点）；路径必须满足 `/admin` 段边界。T8 的 `/admin/shutdown` 即经此追加（`server.cpp`，紧跟 `/admin/plugins`）；其控制令牌轨例外判定写在 `auth_service::handle_admin` 内（先试既有台账双轨、失败且路径为 `/admin/shutdown` 时再比对 gateway.ctl 令牌，两条路径都在 handler 内）。
 
 ### 8.3 兜底与接管路由（非业务 API）
 
@@ -459,7 +502,7 @@ examples/网关/插件/            # 开发源目录（POST_BUILD 复制到 exe 
 ```
 /health(132)
  → /api/register(153) /api/login(157) /api/logout(161) /api/me(165)
- → /admin 前缀(196) + admin_route_table /admin/plugins(202)
+ → /admin 前缀(196) + admin_route_table /admin/plugins(202) + /admin/shutdown(T8)
  → GET /api/plugins(228)          ⚠ 必须在下面那条 /api/ 兜底之前
  → /api/ 前缀兜底(266)
  → 接管前缀(310，每插件一条)
@@ -518,7 +561,7 @@ examples/网关/插件/            # 开发源目录（POST_BUILD 复制到 exe 
 
 来源：T1-T6 各轮检查点（`docs/compose/checkpoints/s-8842801538/` 6 份、`%TEMP%/dsh-checkpoints/s-24e71647d6/` 13 份，含 T5 修复轮）去重合并。状态：**待裁定** = 需用户拍板；**已处置** = 已绕过/规避但根因未除；**已修** = 已闭环，仅留记录；**未覆盖** = 本轮未验证的能力面。
 
-**本节共 59 条**：待裁定 **13** 条（#2-#12、#57、#58）、已处置 18 条（#13-#29、#59）、已修/已定 **18** 条（#30-#46 与 **#1**）、未覆盖 10 条（#47-#56）。#1（token 总长 35）已由用户 2026-11-25 裁定关闭，保留在 §10.1 表内留档（行内标注「已确认」），故「待裁定」由 14 降为 13、「已修/已定」由 17 升为 18，总数仍为 59。#57-#59 为 T5 修复轮后新增（两处实现裁定 + chunked 显式失败），编号顺延以免打乱既有引用（§5.1/§6.1/§6.5 等处按 #号互引）。
+**本节共 62 条**：待裁定 **13** 条（#2-#12、#57、#58）、已处置 21 条（#13-#29、#59、#60-#62）、已修/已定 **18** 条（#30-#46 与 **#1**）、未覆盖 10 条（#47-#56）。#1（token 总长 35）已由用户 2026-11-25 裁定关闭，保留在 §10.1 表内留档（行内标注「已确认」），故「待裁定」由 14 降为 13、「已修/已定」由 17 升为 18，总数仍为 59。#57-#59 为 T5 修复轮后新增（两处实现裁定 + chunked 显式失败），#60-#62 为 T8 实现轮新增（gateway.ctl 安全边界 / 127.0.0.1 来源未实现 / stop 无强杀升级），编号顺延以免打乱既有引用（§5.1/§6.1/§6.5 等处按 #号互引）。
 
 ### 10.1 待用户裁定
 
@@ -546,7 +589,7 @@ examples/网关/插件/            # 开发源目录（POST_BUILD 复制到 exe 
 | 13 | **`http_client` 不处理 chunked**（T5 发现的**库缺陷**，非网关引入）：只按 `Content-Length` 读 body，且**只读首个 4096 缓冲**；chunked 响应把分帧字节带进 `body`（实测 286 vs 真实 274） | 网关侧 `plugin_proxy.cpp::dechunk_body` 能正确处理**完整**分帧（实测 53B 分块 → 干净 53B、无残留）；**超过 4KB 的 chunked 会被截断**，T5 修复轮起改为**返回 502 `plugin_chunked_incomplete`**（不再回写半包，见 #59 与 §7.4） | **建议作为库级 issue 单独上报**：`http_client::execute` 应支持 `Transfer-Encoding: chunked`（读到终止块）。修好后网关可移除该限制（`dechunk_body` 与 502 分支一并退化） |
 | 59 | **chunked 响应 >4096B 由「静默数据损坏」改为「502 显式失败」**（T5 修复轮改的）：修复前回调 9022B 只回写 3928B，且仍报 **200 + 合法 `Content-Length: 3928`** —— 客户端**无从察觉**少了 5094B（网关仅 `\|WAR\|`），属静默数据损坏 | 已实现并实测：`plugin_proxy.cpp:279-295` 的 `dechunk_body` 返回 false 时不再回写已解部分，改为 `proxy_error(502, "plugin_chunked_incomplete", …)`，message 带已解出字节数（实测 body `{"ok":false,"error":"plugin_chunked_incomplete","message":"…仅解出 3927 字节…"}`，177B）；正常路径未破（小 chunked 仍 200 + 53B 干净回写） | **对插件开发者的后果：超过 4KB 的 chunked 响应当前整体不可用（一律 502）**，规避方式是插件回调**改用 `Content-Length` 而非 chunked**（实测 plain `Content-Length: 20021` 完整回写 20021B）。根因在库，故本项归「已处置」而非「已修」；是否接受「明确失败优于静默损坏」这一取舍、以及何时推动库修，待裁定。另：截断阈值未二分（只测 53B 与 9022B 两点），多 chunk 交错/chunk extension/trailer 未测 |
 | 14 | **`0xC0000409` 根因仍未查实**（T3 结论）：移除 `locale::global` 后中文 exe 目录 5/5 不崩，但「不崩」≠「根因已定位」；原「`path::string()` 因 locale=C 抛 1113」的叙述已被反向对照实验证伪 | 三层防线：`path_text.hpp` UTF-8 通道 + 各调用点 try/catch + `main()` 顶层 try/catch 返回 3 | 是否在最终质量轮保留一次带调试器（cdb / WER LocalDumps）的复现取证。T4/T5 引入新的中文路径或异步日志场景仍可能复现 |
-| 15 | 并发拉起兜底 = 入口探活 + `GetExtendedTcpTable` 仅自己让位；`SO_REUSEADDR` 允许瞬时多监听 | 三道兜底（§3.4），全部只观测不杀进程 | 边界：端口上存在「已监听但不健康、PID 更小」的僵死实例时，新健康实例会让位导致就绪失败（理论边界，未实测） |
+| 15 | 并发拉起兜底 = 入口探活 + `GetExtendedTcpTable` 仅自己让位；`SO_REUSEADDR` 允许瞬时多监听 | 三道兜底（§3.5），全部只观测不杀进程 | 边界：端口上存在「已监听但不健康、PID 更小」的僵死实例时，新健康实例会让位导致就绪失败（理论边界，未实测） |
 | 16 | 退出静音 `dup2` → NUL 会**吞掉库内诊断**（含潜在 `\|ERR\|`）；MES 文件日志不落 `\|INF\|` 级，该窗口 stdout 是唯一出口 | `silence_stdout_for_exit()`；网关自己的收尾行走 `std::cerr`。另注：不能用 `_close(1)`（CRT 退出二次关闭会 `__fastfail` 出 0xC0000409，已踩中） | 可观测性代价是否接受 |
 | 17 | **`$<TARGET_RUNTIME_DLLS>` 展开为空**导致 `copy_if_different` 参数不足、构建失败 | 已回退，改由 vcpkg applocal 部署 DLL；注释留在 `网关主程序/CMakeLists.txt` | **勿重新加回** |
 | 18 | exe 外拷需带 `libcrypto-3-x64.dll` + `libssl-3-x64.dll` | vcpkg applocal 构建后自动部署到 exe 旁 | 分发/打包流程是否需显式带上这两个 DLL（缺则运行期 0xC0000135） |
@@ -561,6 +604,9 @@ examples/网关/插件/            # 开发源目录（POST_BUILD 复制到 exe 
 | 27 | **构建前必须先杀净网关进程**，否则链接期 LNK1104（exe 被占用） | 各轮构建前置 `Stop-Process`；本 README §2.1 已写明 | 是否在 CMake 加预构建检查（跨平台困难，暂不做） |
 | 28 | `examples/网关` **整目录 git 未跟踪**（`git status` 里是单条 `?? "examples/网关/"`），全部改动**无 git diff 可回溯** | 每轮以检查点 + 实测输出为证据 | 是否 `git add` 收进版本库（否则被覆盖无法从 git 恢复） |
 | 29 | `http_client` 反代路径**每请求 new 一个 client**（连接池 size=2、`keep_alive=false`，为规避复用被回调关闭的死连接），连接不复用 | 功能正确；并发下开销大 | 是否改连接复用策略（需重新评估回调侧长连接行为） |
+| 60 | **gateway.ctl 本机安全边界**（T8）：令牌是 sk- 规格 35 字符但**明文落盘** exe 目录（NTFS ACL 继承，无 0600 精细化——Windows 下独占创建用默认 ACL）；同机任意能读该目录的进程可取令牌停机（语义=本机运维，方案 §4 用户裁定接受该边界） | 独占创建（`CREATE_NEW`/`O_EXCL`）不覆盖已有文件；令牌不复用台账 admin token、不进台账、审计只掩码；优雅退出即删 | 是否做 ACL 精细化（限当前用户读）；多实例不同端口时文件互踩靠端口写入 + `--stop` 比对兜底（单实例 C3 已兜底） |
+| 61 | **127.0.0.1 来源校验未实现**（T8，C4 如实挂账）：库 `http_server` 未把对端地址放进 request（与审计 `ip=unknown` 可伪造同源先例，§9.4/#13），网关无法在 handler 内判定请求来自本机回环 | 控制令牌轨只授权 `/admin/shutdown` 单点；0.0.0.0 监听下理论上其它主机可达该端口（需知道令牌——令牌只在本机文件里，跨机取令牌成本高）；README 明示限制不改代码 | 是否上报库级 issue（`request` 增加对端地址字段）；修好后 shutdown/审计 ip 判定可一并落地 |
+| 62 | **`--stop` 无强杀升级策略**（方案 §3 明确不做）：指令已接受（200）但优雅退出卡死（如库 `stop()` 在途请求等待卡住）时，控制端 6s 超时后只报错退出 1，不升级为强杀 | 控制端明确报「后台可能优雅退出卡住（挂账）…可重试 --stop 或手动处理」；用户可 `Stop-Process` 手动强杀（残留 gateway.ctl 由 C5 读取侧兜底） | 是否加可选项（如 `--force-after <秒>`）；属新退出路径，需单独方案评审 |
 
 ### 10.3 已修 / 已定（闭环，留记录）
 

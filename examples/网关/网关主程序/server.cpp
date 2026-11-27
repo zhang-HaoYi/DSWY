@@ -24,7 +24,9 @@
 
 #include "auth.hpp"
 #include "auth_util.hpp"   // request_path_only（/admin 段边界守卫，修复轮 4）
+#include "file/path.hpp"
 #include "health.hpp"
+#include "local_control.hpp"    // T8 控制文件：启动写 / 退出清理 / shutdown 令牌轨
 #include "message/print.hpp"
 #include "network/api/http_server.hpp"
 #include "plugin_proxy.hpp"     // T5 接管反代（C9）
@@ -54,6 +56,27 @@ namespace {
 
 /// 运行循环退出标志（信号处理线程只写它，主循环轮询）
 std::atomic<bool> g_running{true};
+
+/**
+ * @brief T8 停机指令置位器（C3：优雅退出唯一入口仍走既有 g_running 链路）
+ *
+ * 为什么需要延迟置位（本任务最关键的时序点，实测约束）：
+ *   shutdown handler 运行在库的**请求处理线程**上；主循环（100ms 轮询 g_running）
+ *   运行在主线程。若 handler 直接 g_running=false，主循环可能在 0-100ms 内转入退出
+ *   路径调 server.stop()，而库的 tcp_server_->stop() 会关闭监听并打断在途连接 ——
+ *   handler 的 200 响应（send_response 在 handle_request 返回**之后**）可能来不及
+ *   写回 socket，--stop 客户端拿不到 200（C3 质量门要求客户端确实收到 200）。
+ *   解法：handler 先构造好 200 响应**返回**（响应由库线程 send_response 写回），
+ *   同时起一个**分离线程** sleep 200ms 后再置位 g_running —— 200ms > 主循环轮询
+ *   周期 100ms + 响应写回余量，客户端拿到 200 后主循环才转入既有优雅退出链路。
+ *   信号路径（console_handler）不受影响：信号线程与主循环本就分离，行为不变。
+ */
+void request_graceful_shutdown_delayed() {
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        g_running = false;
+    }).detach();
+}
 
 #ifdef _WIN32
 
@@ -210,6 +233,34 @@ void register_routes(network::api::http_server& server, const gateway_config& cf
             resp.headers["Content-Type"] = "application/json; charset=utf-8";
             resp.headers["Cache-Control"] = "no-cache";
             resp.body = plugins.to_json(/*detailed=*/true);
+            return resp;
+        });
+
+    // ---- T8 停机指令：POST /admin/shutdown（admin 双轨鉴权，见 auth.cpp handle_admin）----
+    // 注册走 admin_route_table::add_route（C10 预留扩充接口），与 /admin/plugins 同法。
+    // 鉴权在 handle_admin 完成（先台账 admin 双轨、失败再试 gateway.ctl 控制令牌轨），
+    // 未持任一令牌 → 401（审计照记 admin.shutdown，C6）。
+    //
+    // ⚠ 置位时序（本任务最关键点，见 request_graceful_shutdown_delayed 注释）：
+    //   handler **只构造响应并调度延迟置位**，不在本线程置位 g_running —— 若直接置位，
+    //   主循环 100ms 内转入退出路径调 server.stop()，会打断本请求的响应写回，
+    //   客户端拿不到 200。延迟 200ms（> 主循环轮询周期 + 响应写回余量）后置位，
+    //   客户端确收 200，随后走既有 g_running=false → server.stop() 优雅退出（C3
+    //   唯一路径，不新造退出逻辑）。
+    auth.admin_routes().add_route(
+        "/admin/shutdown", "POST", "停机指令（admin 或本机控制令牌；置位后走既有优雅退出）",
+        [](const network::http::request&, const auth_identity& admin)
+            -> network::http::response {
+            network::http::response resp;
+            resp.status_code = 200;
+            resp.reason_phrase = "OK";
+            resp.headers["Content-Type"] = "application/json; charset=utf-8";
+            resp.headers["Cache-Control"] = "no-cache";
+            resp.body = std::string("{\"ok\":true,\"action\":\"shutdown\",\"user\":\"") +
+                        json_escape(admin.username) +
+                        "\",\"message\":\"优雅停机已调度（约 200ms 后开始）\"}";
+            // 调度延迟置位（在响应写回之后触发既有退出链路，C3）
+            request_graceful_shutdown_delayed();
             return resp;
         });
 
@@ -430,9 +481,25 @@ int run_server(const gateway_config& cfg) {
     network::api::http_server server(srv_config);
     register_routes(server, cfg, auth, plugins);
 
+    // ---- T8 本机控制文件：独占创建 gateway.ctl（C4；失败告警不阻断启动，C7 降级）----
+    // 内容含一次性随机令牌 + PID + 端口 + 签发时间（README §2.3）；端口写入供
+    // --stop 读取侧做端口比对（C5 防互踩）。退出时清理（下方退出路径），强杀残留
+    // 由 --stop 读取侧 C5 覆盖。放在 start() 之前：绑定失败也要清（下方启动失败
+    // 分支补删，避免留无主文件）。
+    {
+        std::string ctl_warning;
+        if (!write_local_control_file(file::get_executable_path().parent_path(), cfg.port,
+                                      ctl_warning) &&
+            !ctl_warning.empty()) {
+            LOG_WARN("控制文件: {}", ctl_warning);
+        }
+    }
+
     if (!server.start()) {
         // 启动失败即退出路径 —— 只用标准流（C2）
         std::cout << "网关后台启动失败：无法监听 0.0.0.0:" << cfg.port << std::endl;
+        // T8：本实例没有提供服务，控制文件不应遗留（幂等删除，失败吞错）
+        remove_local_control_file(file::get_executable_path().parent_path());
         silence_stdout_for_exit();  // 吞掉返回路径上库静态清理的 |INF|
         return 1;
     }
@@ -453,6 +520,9 @@ int run_server(const gateway_config& cfg) {
             std::cout << "网关后台: 端口 " << cfg.port << " 检测到 " << listeners.size()
                       << " 个监听实例，本实例 PID=" << mine << " 非最早（PID=" << earliest
                       << "），退出以保证单实例（C3）" << std::endl;
+            // T8：本实例从未提供服务，其控制文件不应遗留（幂等删除，失败吞错；
+            // 若既有实例已写过文件，独占创建本就失败，这里删的是残留，符合 C5 语义）
+            remove_local_control_file(file::get_executable_path().parent_path());
             silence_stdout_for_exit();  // 吞掉 stop() 与静态清理的库内 |INF|
             server.stop();
             std::cerr << "网关后台已停止（重复实例让位），进程退出 0" << std::endl;
@@ -484,6 +554,13 @@ int run_server(const gateway_config& cfg) {
     std::cout << "网关后台: 收到退出信号，正在优雅关闭（等待在途请求）..." << std::endl;
     silence_stdout_for_exit();  // 此后库内 |INF|（stop/静态清理）不再落地
     server.stop();
+
+    // ---- T8 退出清理控制文件（std::error_code 吞删除失败，仅告警；强杀残留由 C5 覆盖）----
+    // 位置：server.stop() 之后、进程退出前（方案实现清单第 4 条）。
+    // 注：silence_stdout_for_exit 后 LOG_WARN 落 stdout（已指向 NUL），残留场景
+    // 用户可见的提示由 --stop 读取侧 C5 报错承载，此处静默尽力清理即可。
+    remove_local_control_file(file::get_executable_path().parent_path());
+
     std::cerr << "网关后台已停止，进程退出 0" << std::endl;
     return 0;
 }

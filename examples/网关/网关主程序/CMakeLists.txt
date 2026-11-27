@@ -23,6 +23,7 @@ add_executable(gateway
     gateway_config.cpp
     health.cpp
     ledger.cpp
+    local_control.cpp
     password_hash.cpp
     plugin_proxy.cpp
     plugin_registry.cpp

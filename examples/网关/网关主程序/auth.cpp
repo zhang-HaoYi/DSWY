@@ -22,12 +22,15 @@
 
 #include <algorithm>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "auth_util.hpp"        // now_epoch_seconds / find_header / parse_cookie / json_escape
+#include "file/path.hpp"        // get_executable_path（T8 控制文件定位 = exe 目录）
+#include "local_control.hpp"    // T8 控制令牌轨（gateway.ctl 本机凭据，C2/C4）
 #include "message/print.hpp"    // 运行期日志（非退出路径）
 #include "password_hash.hpp"    // PBKDF2 / random_secret
 
@@ -1298,21 +1301,84 @@ void auth_service::register_default_admin_routes() {
     //     admin_routes_.add_route("/admin/audit", "GET", "审计查询", ...);
 }
 
+namespace {
+
+/**
+ * @brief T8：请求是否携带本机控制令牌轨凭据（Bearer == gateway.ctl 令牌）
+ *
+ * 方案 C2 双轨细节：控制令牌**不在台账**里，直接走既有 judge_token 会 401。
+ * 口径：控制文件令牌是**独立校验路径** —— 后台读本 exe 目录 gateway.ctl 中的令牌
+ * 与请求 Bearer 比对（uid::sk_token_equal 常量时间），匹配即视为本机运维指令；
+ * 台账 admin token 仍走既有校验。两条路径都在 handle_admin 内：先试台账校验，
+ * 失败再试控制令牌比对。
+ *
+ * 127.0.0.1 来源校验（C4）：库未把对端地址放进 request（audit 挂账 #13/#29 同源
+ * 先例「可伪造」），如实记限制挂账 §10，不在代码里伪造来源判定 —— 控制面仅本机
+ * 端口可达性由部署形态保证（0.0.0.0 监听属既有面，README 挂账写明）。
+ *
+ * ⚠ 仅对 /admin/shutdown 生效：控制令牌只授权停机这一个动作（最小权限），
+ * 不解锁其它 /admin/**（台账列表/签发/吊销仍需台账 admin token）。
+ */
+/// T8：控制文件所在目录 = exe 目录（与 main.cpp / server.cpp 同一定位，唯一真源）
+std::filesystem::path local_control_dir() {
+    try {
+        return file::get_executable_path().parent_path();
+    } catch (...) {
+        return std::filesystem::path();
+    }
+}
+
+bool request_has_local_control_token(const network::http::request& req) {
+    const std::string bearer = bearer_from_request(req);
+    if (bearer.empty()) {
+        return false;
+    }
+    return verify_local_control_token(local_control_dir(), bearer);
+}
+
+} // namespace
+
 network::http::response auth_service::handle_admin(const network::http::request& req) {
     const std::string ip = client_ip(req);
     const std::string route = audit_route(req);
 
-    // 管理面整体要求 admin 角色（user 访问 → 403，质量门 8）
-    const auth_result auth = authenticate(req);
+    // 管理面整体要求 admin 角色（user 访问 → 403，质量门 8）。
+    // T8：先走既有台账双轨 authenticate；失败且是 /admin/shutdown 时再试本机控制
+    // 令牌轨（方案 C2 口径：先试台账校验、失败再试控制令牌比对，两条路径都在
+    // 本 handler 内）。控制令牌轨只授权 shutdown 单点，不解锁其它 /admin/**。
+    const bool is_shutdown_route = request_path_only(req) == "/admin/shutdown";
+    // T8/C6：停机请求的审计动作名统一记 admin.shutdown（每条 shutdown 请求恰好一条
+    // 管理侧审计记录，不双重记录）；其它 /admin/** 路由照旧记 admin.access。
+    const std::string access_action = is_shutdown_route ? "admin.shutdown" : "admin.access";
+    auth_result auth = authenticate(req);
+    if (auth.decision != auth_decision::ok && is_shutdown_route &&
+        request_has_local_control_token(req)) {
+        // 台账轨失败但控制令牌匹配 → 放行（身份记 local_control；token 置空，
+        // 审计按 token_mask((none)) 掩码记录，不出现令牌明文 —— C4/C6）
+        auth = auth_result();
+        auth.decision = auth_decision::ok;
+        auth.identity.username = "local_control";
+        auth.identity.role = user_role::admin;
+        auth.identity.source = auth_source::bearer;
+        auth.identity.token.clear();
+        auth.identity.quota_per_minute = cfg_.rate_limit_per_minute;
+        auth.detail = "本机控制令牌轨放行（gateway.ctl）";
+    }
     switch (auth.decision) {
         case auth_decision::unavailable:
+            // T8/C6：503 也要留一条审计（shutdown 请求记 admin.shutdown），
+            // 保证每条 shutdown 请求恰好一条终态记录。
+            if (is_shutdown_route) {
+                audit_.append(std::string(), std::string(), ip, access_action, "503", route,
+                              auth.detail);
+            }
             return unavailable_response(auth.detail);
         case auth_decision::unauthorized:
-            audit_.append(std::string(), std::string(), ip, "admin.access", "401", route,
+            audit_.append(std::string(), std::string(), ip, access_action, "401", route,
                           auth.detail);
             return unauthorized_response(auth.detail);
         case auth_decision::rate_limited:
-            audit_.append(auth.identity.username, auth.identity.token, ip, "admin.access",
+            audit_.append(auth.identity.username, auth.identity.token, ip, access_action,
                           "429", route, auth.detail);
             return rate_limited_response(auth.identity.quota_per_minute);
         case auth_decision::forbidden:
@@ -1321,7 +1387,7 @@ network::http::response auth_service::handle_admin(const network::http::request&
             break;
     }
     if (auth.identity.role != user_role::admin) {
-        audit_.append(auth.identity.username, auth.identity.token, ip, "admin.access", "403",
+        audit_.append(auth.identity.username, auth.identity.token, ip, access_action, "403",
                       route, "user 角色访问管理地址");
         return error_response(403, "forbidden", "管理地址需要 admin 角色");
     }
@@ -1331,19 +1397,32 @@ network::http::response auth_service::handle_admin(const network::http::request&
     try {
         resp = admin_routes_.dispatch(req, auth.identity, params);
     } catch (const std::exception& e) {
-        audit_.append(auth.identity.username, auth.identity.token, ip, "admin.access", "500",
+        audit_.append(auth.identity.username, auth.identity.token, ip, access_action, "500",
                       route, std::string("管理分发异常：") + e.what());
         return error_response(500, "internal_error", std::string("管理分发异常：") + e.what());
     } catch (...) {
+        if (is_shutdown_route) {
+            audit_.append(auth.identity.username, auth.identity.token, ip, access_action, "500",
+                          route, "管理分发异常（未知）");
+        }
         return error_response(500, "internal_error", "管理分发异常（未知）");
     }
 
     if (resp.status_code == 0) {
-        audit_.append(auth.identity.username, auth.identity.token, ip, "admin.access", "404",
+        audit_.append(auth.identity.username, auth.identity.token, ip, access_action, "404",
                       route, "管理路由未登记");
         return error_response(404, "admin_route_not_found",
                               "管理路由未登记：" + route +
                                   "（已登记接口见 GET /admin）");
+    }
+    // T8/C6：shutdown 的 dispatch 成功（200）也要一条审计 —— 动作名同上，token 走
+    // auth.identity.token 的既有掩码机制（local_control 身份 token 为空 → (none)），
+    // 绝不出现令牌明文（C4）。非 shutdown 路由成功侧保持既有行为（由各 handler 自记
+    // 具体动作，这里不再补记，避免双重记录）。
+    if (is_shutdown_route) {
+        audit_.append(auth.identity.username, auth.identity.token, ip, access_action,
+                      std::to_string(resp.status_code), route,
+                      "停机指令已受理（走既有优雅退出链路）");
     }
     return resp;
 }
