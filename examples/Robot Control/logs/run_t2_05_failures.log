@@ -1,0 +1,50 @@
+=== T2 验收 4+5：失败中止 / 环检测（重跑，修正  自动变量冲突）(18:01:22) ===
+--- 例1 包名不存在 ---
+  exit=1  耗时=0.52s  残留=''  窗口已创建行=0
+     | [53328] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+     | [18:01:22.505] [INF] Robot Control 主程序 T5 启动（rocore）
+     | [18:01:22.506] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+     | [18:01:22.507] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+     | [18:01:22.508] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+     | [18:01:22.509] [INF] [run] 定位/校验/展开失败，中止: 包目录不存在: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\t2_no_such_package
+     | [18:01:22.510] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+     | [53328] [32m|INF|[37m<uid_manager> 析构
+     | [0m
+--- 例2 无效 request（临时包 t2badreq，坏 JSON）---
+  exit=1  耗时=0.54s  残留=''  窗口已创建行=0
+     | [56596] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+     | [18:01:23.624] [INF] Robot Control 主程序 T5 启动（rocore）
+     | [18:01:23.626] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+     | [18:01:23.627] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+     | [18:01:23.628] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+     | [18:01:23.629] [INF] [run] 定位/校验/展开失败，中止: request.json 缺失或未通过 D2 校验: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\t2badreq\request.json
+     | [18:01:23.630] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+     | [56596] [32m|INF|[37m<uid_manager> 析构
+     | [0m
+--- 例3 entry 文件缺失（临时包 t2noentry）---
+  exit=1  耗时=0.51s  残留=''  窗口已创建行=0
+     | [28116] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+     | [18:01:24.683] [INF] Robot Control 主程序 T5 启动（rocore）
+     | [18:01:24.684] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+     | [18:01:24.685] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+     | [18:01:24.686] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+     | [18:01:24.687] [INF] [run] 启动顺序（子先父后）: t2noentry
+     | [18:01:24.688] [INF] [run] 启动失败 [t2noentry]: entry 文件不存在: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\t2noentry\missing_entry.exe
+     | [18:01:24.689] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+     | [28116] [32m|INF|[37m<uid_manager> 析构
+     | [0m
+--- 例5 环检测（临时包 t2cyc 自引用）---
+  exit=1  耗时=0.53s  残留=''  窗口已创建行=0
+     | [45352] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+     | [18:01:25.735] [INF] Robot Control 主程序 T5 启动（rocore）
+     | [18:01:25.736] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+     | [18:01:25.737] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+     | [18:01:25.738] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+     | [18:01:25.740] [INF] [run] 定位/校验/展开失败，中止: 检测到 packages[] 依赖环: t2cyc
+     | [18:01:25.741] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+     | [45352] [32m|INF|[37m<uid_manager> 析构
+     | [0m
+--- 清理临时包（只在 build 内，不入库）---
+package/ 剩余: .venv, ext_node_demo, python_sidecar, sim_robot_node
+最终残留: ''
+

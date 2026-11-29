@@ -8,6 +8,12 @@
 //   · 提供 §4.8 取点：窗口像素 → engine unproject 射线 → z=0 平面求交 (x,y)，
 //     同时回传数值误差供日志取证。
 //
+// T5（方案 §6 T5，用户 2026-11-29 人工验收反馈）：
+//   · 默认机位改为「高于地面的小角度俯视」（构造函数处的 yaw/pitch 初值）；
+//   · 地面网格改透明灰色（init() 处 grid_color），衬托三轴高亮；
+//   · 地面 Z 轴正半轴在示例侧自带最小 GL_LINES 管线补画（库 view_renderer
+//     只画网格 X/Y 中线，C2 零库改动 → 无数据通路，只能示例侧补）。
+//
 // 边界：本类只做「装配与换算」，鼠标事件与工具状态机在 ui
 // （include/UI/Window/interaction/pick_tool.h），engine 只出纯数学 —— 无反向依赖。
 // ==============================================================================
@@ -38,7 +44,33 @@ struct view_pick {
 
 class scene_view {
 public:
-    scene_view() = default;
+    // ---- T5 默认机位（弧度/米）：小角度俯视，见构造函数注释 ----
+    static constexpr float kDefaultYaw = 0.20f;
+    static constexpr float kDefaultPitch = -1.26f;
+    static constexpr float kDefaultDistance = 12.0f;
+
+    // ===================== T5 默认机位（2026-11-29 人工验收反馈）=====================
+    // orbit_camera 语义（include/engine/core/orbit_camera.h）：
+    //   eye = target + distance·(cos(pitch)·sin(yaw), sin(pitch), cos(pitch)·cos(yaw))，
+    //   世界上方向 kUpAxis = +Y；而本示例场景地面为 z=0（ROS 口径：网格/地图/
+    //   TF 都在 z=0 平面上、Z 轴竖直向上）。两者轴向不一致，故「俯/仰」必须按
+    //   本场景的实际投影判定，不能望文生义：
+    //     · pitch > 0 → eye.y > 0（相机站到 +Y 侧）→ 地面远端投影落到屏幕下方，
+    //       地面读作「天花板」= 仰视（用户反馈「似仰头」的根因，旧默认
+    //       pitch=0.785 即此态）；
+    //     · pitch < 0 → eye.y < 0（相机站到 -Y 侧）→ 地面向上退远、Z 轴立起
+    //       = 俯视；
+    //     · 同时 cos(yaw) > 0 → eye.z > 0：相机高于地面、视线向下（f_z < 0）。
+    // 初值取 yaw 0.20 / pitch -1.26 / distance 12：视线对地面俯角 ≈17°
+    // （10°~25° 小角度俯视区间）、相机高度 ≈3.45 m（略高于地面），位于 -Y 侧
+    // 略偏 +X（yaw 取小值以压低画面滚转角，X/Z 轴接近横平竖直）。
+    // 只改本初值，orbit 拖拽/缩放/平移与取点逻辑零改动。
+    scene_view() {
+        camera_.yaw = kDefaultYaw;
+        camera_.pitch = kDefaultPitch;
+        camera_.distance = kDefaultDistance;
+        camera_.target = glm::vec3(0.0f);
+    }
     scene_view(const scene_view&) = delete;
     scene_view& operator=(const scene_view&) = delete;
     ~scene_view() { destroy(); }
@@ -48,6 +80,12 @@ public:
     bool init() {
         if (ready()) return true;
         if (!renderer_.init()) return false;
+
+        // T5：地面网格改透明灰色（alpha 混合由 view_renderer 的 render 段统一开），
+        // 衬托 X/Y/Z 三轴高亮；grid_axis_x/grid_axis_y 高亮色与图层数据通路不动。
+        // （grid_* 字段全工程仅此处写入，data_bridge/mock 装配均不覆盖）
+        data_.grid_color = ui::render::rgba{0.55f, 0.55f, 0.55f, 0.40f};
+
         if (mock_layers_) {
             // 图层数据（MOCK）：T5 真实订阅模式下由 data_bridge::pump() 每帧回填
             view_data::build_map(data_.map);
@@ -81,9 +119,18 @@ public:
 
     void destroy() {
         renderer_.destroy();
+        // T5：Z 轴管线随类销毁（与 view_renderer 同款句柄生命周期）
+        if (z_vbo_) { glDeleteBuffers(1, &z_vbo_); z_vbo_ = 0; }
+        if (z_vao_) { glDeleteVertexArrays(1, &z_vao_); z_vao_ = 0; }
+        if (z_prog_) { glDeleteProgram(z_prog_); z_prog_ = 0; }
+        z_u_mvp_ = -1;
     }
 
-    void abandon() { renderer_.abandon(); }
+    void abandon() {
+        renderer_.abandon();
+        z_prog_ = z_vao_ = z_vbo_ = 0;   // 上下文已亡：只丢句柄、不碰 GL
+        z_u_mvp_ = -1;
+    }
 
     bool ready() const { return renderer_.ready(); }
 
@@ -120,6 +167,11 @@ public:
         for (int i = 0; i < 16; ++i) mvp_f[i] = (&mvp[0][0])[i];
 
         renderer_.render(data_, layers_, mvp_f);
+
+        // T5：地面 Z 轴正半轴 —— 与网格 X/Y 中线同款突出（同粗细 1px、同长度
+        // 口径 = 网格正半程、无箭头、高饱和不透明色）；随 Grid 图层开关显隐
+        // （只读 layer_state，开关逻辑零改动）
+        if (layers_.is(ui::render::view_layer::grid)) draw_zaxis(mvp_f);
     }
 
     // ===================== 取点（§4.8）=====================
@@ -198,6 +250,100 @@ private:
 
     int view_x_ = 0, view_y_ = 0, view_w_ = 0, view_h_ = 0;
     int win_h_ = 0;
+
+    // ===================== T5：地面 Z 轴正半轴绘制 =====================
+    // 库 view_renderer（C2 禁改）只画网格的 X/Y 中线与 TF 三轴，地面原点处的
+    // Z 正半轴没有数据通路 → 示例侧自带一套最小 GL_LINES 着色管线（着色器与
+    // view_renderer 同款：u_mvp + 顶点色，1px 线、无箭头，与 X/Y 轴风格一致）。
+    // 只在 draw() 段内、Grid 图层开启时调用；不参与任何交互路径。
+    bool init_zaxis() {
+        if (z_prog_ && z_vao_ && z_vbo_) return true;
+        static const char* k_z_vs = R"(#version 460 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec4 a_col;
+uniform mat4 u_mvp;
+out vec4 v_col;
+void main() {
+    gl_Position = u_mvp * vec4(a_pos, 1.0);
+    v_col = a_col;
+}
+)";
+        static const char* k_z_fs = R"(#version 460 core
+in vec4 v_col;
+out vec4 frag_color;
+void main() { frag_color = v_col; }
+)";
+        const GLuint vs = compile_zshader(GL_VERTEX_SHADER, k_z_vs);
+        const GLuint fs = compile_zshader(GL_FRAGMENT_SHADER, k_z_fs);
+        if (!vs || !fs) return false;
+        z_prog_ = glCreateProgram();
+        glAttachShader(z_prog_, vs);
+        glAttachShader(z_prog_, fs);
+        glLinkProgram(z_prog_);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        GLint ok = GL_FALSE;
+        glGetProgramiv(z_prog_, GL_LINK_STATUS, &ok);
+        if (ok != GL_TRUE) { glDeleteProgram(z_prog_); z_prog_ = 0; return false; }
+        z_u_mvp_ = glGetUniformLocation(z_prog_, "u_mvp");
+
+        glGenVertexArrays(1, &z_vao_);
+        glGenBuffers(1, &z_vbo_);
+        glBindVertexArray(z_vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, z_vbo_);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 7 * sizeof(float),
+                              reinterpret_cast<const void*>(3 * sizeof(float)));
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        return z_vao_ != 0 && z_vbo_ != 0;
+    }
+
+    static GLuint compile_zshader(GLenum type, const char* src) {
+        const GLuint sh = glCreateShader(type);
+        glShaderSource(sh, 1, &src, nullptr);
+        glCompileShader(sh);
+        GLint ok = GL_FALSE;
+        glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+        if (ok != GL_TRUE) { glDeleteShader(sh); return 0; }
+        return sh;
+    }
+
+    /// 画地面 Z 轴正半轴：(0,0,0.025) → (0,0,+grid_extent)
+    /// · z0=0.025 与网格线同层（view_renderer::build_grid 的抬升口径）；
+    /// · 长度取 grid_extent = 网格正半程，与 X/Y 轴的正半段等长；
+    /// · 颜色与 grid_axis_x/y 同款「高饱和 + 完全不透明」（Z 轴惯例用蓝）；
+    /// · 负半轴不画（用户只要求正半轴突出）。
+    void draw_zaxis(const float mvp[16]) {
+        if (!mvp || !init_zaxis()) return;
+        const float z0 = 0.025f;
+        const float z1 = data_.grid_extent > 0.0f ? data_.grid_extent : 10.0f;
+        const ui::render::rgba c{0.30f, 0.50f, 0.95f, 1.0f};
+        const float verts[14] = {
+            0.0f, 0.0f, z0, c.r, c.g, c.b, c.a,
+            0.0f, 0.0f, z1, c.r, c.g, c.b, c.a,
+        };
+        const bool blend_was = glIsEnabled(GL_BLEND);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(z_prog_);
+        glUniformMatrix4fv(z_u_mvp_, 1, GL_FALSE, mvp);
+        glBindVertexArray(z_vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, z_vbo_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+        glDrawArrays(GL_LINES, 0, 2);
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glUseProgram(0);
+        if (!blend_was) glDisable(GL_BLEND);
+    }
+
+    GLuint z_prog_ = 0;
+    GLuint z_vao_ = 0;
+    GLuint z_vbo_ = 0;
+    GLint z_u_mvp_ = -1;
 };
 
 } // namespace robot_control

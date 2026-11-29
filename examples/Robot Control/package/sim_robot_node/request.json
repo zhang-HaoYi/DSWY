@@ -1,0 +1,7 @@
+{
+  "name": "sim_robot_node",
+  "type": "exe",
+  "entry": "sim_robot_node.exe",
+  "packages": ["ext_node_demo"],
+  "models": []
+}

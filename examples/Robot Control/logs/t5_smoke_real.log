@@ -1,0 +1,72 @@
+[38208] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[20:55:39.644] [INF] Robot Control 主程序 T5 启动（rocore）
+[20:55:39.644] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[20:55:39.645] [INF] 配置: 已加载 config/robot_control.json
+[20:55:39.645] [INF] 组播: 239.255.42.97:14550  fixed_frame=map  ui_refresh_hz=30  log_level=info
+[20:55:39.645] [INF] 数据源: REAL 订阅 (§4.4 双轨)  | MOCK(4.9) src/ui/mock_data.h - T5 swaps to real subscription
+[38208] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[38208] [32m|INF|[37m<Network> Network subsystem initialized
+[38208] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[38208] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:3834
+[38208] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[38208] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[20:55:39.865] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+[20:55:39.866] [INF] 组播载荷 transport 已启用（§4.4 分片/重组），大数据话题走组播
+[20:55:39.867] [INF] [bridge] 已建立 11 个订阅（JSON 轨：odom/battery/tf/heartbeat/hello；二进制轨：scan/pointcloud/depth/map/costmap/path）
+[20:55:39.867] [INF] theme_manager 已显式初始化（内置4主题，默认 Fluent Light）
+[38208] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[38208] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[38208] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[38208] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[38208] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[38208] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[38208] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[38208] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[38208] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[38208] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[38208] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=5917MB
+[38208] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[38208] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[38208] [32m|INF|[37m<RHI_UI_Renderer> 着色器初始化成功
+[38208] [32m|INF|[37m<RHI_UI_Renderer> SDF 着色器初始化成功
+[38208] [32m|INF|[37m<RHI_UI_Renderer> SDF 文本着色器初始化成功
+[38208] [32m|INF|[37m<RHI_Device> 设备初始化完成
+[38208] [32m|INF|[37m<UI_Scene> 进入场景: 
+[20:55:40.284] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+[20:55:40.285] [INF] [tool] active tool -> Move Camera
+[20:55:40.289] [INF] [tab] left page -> rviz
+[20:55:40.289] [INF] [tab] right page -> rviz
+[20:55:40.289] [INF] five_zone_ui built, REAL(4.4) mcast bin: scan10Hz/cloud5Hz/depth5Hz/map1Hz | http json: odom20Hz
+[20:55:40.298] [INF] [view] ready layers=9 robot_triangles=72 stl_error=none | REAL(4.4) layers <- scan/pointcloud/depth/map/costmap/path (udp_mcast fragments)
+[38208] [32m|INF|[37m<RHI_Font> fill_glyph 首次: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+[20:55:40.394] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":5654188}
+[20:55:41.165] [INF] [smoke] 推入 SDL_MOUSEMOTION (640,400)
+[20:55:41.315] [TX] topic=/robot_control/ui_status payload={"frame":48,"node":"robot_control_ui","seq":2,"t":5655193}
+[20:55:41.316] [TX] topic=/robot_control/ui_status payload={"fps":61.00760269165039,"node":"robot_control_ui","rx_heartbeat":0}
+[20:55:41.515] [INF] [fps] frame=60 fps=60.2 (target >= 30)
+[20:55:41.515] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=0 depth=0 map=0 costmap=0 path=0 parse_failed=0
+[20:55:41.515] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+[20:55:41.515] [INF] [smoke] click left tab 基本 at (40,58)
+[20:55:41.515] [INF] [smoke] 帧数达到 60，推入 SDL_WINDOWEVENT_CLOSE 收尾
+[20:55:41.516] [INF] 鼠标点击已响应: button=1 at (40,58) clicks=1
+[20:55:41.517] [INF] 收到 window_close 事件（关闭按钮链路生效）
+[38208] [32m|INF|[37m<UI_Scene> 退出场景: 
+[38208] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[38208] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[38208] [32m|INF|[37m<SDL2_Window> 窗口资源已释放
+[38208] [32m|INF|[37m<SDL2> SDL2 析构
+[20:55:41.566] [TX] topic=/robot_control/shutdown payload={"frames":60,"node":"robot_control_ui","reason":"window_closed"}
+[20:55:41.570] [INF] 窗口已全部关闭
+[20:55:41.570] [INF] [bridge] 最终统计: rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=0 depth=0 map=0 costmap=0 path=0 parse_failed=0
+[20:55:41.571] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+[20:55:41.571] [INF] 开始注销订阅...
+[20:55:41.571] [INF] 订阅已注销，关闭 node...
+[38208] [32m|INF|[37m<TCP_Server> Server stopped
+[38208] [32m|INF|[37m<HTTP_Server> Server stopped
+[20:55:41.652] [INF] node 已关闭，socket 正常释放
+[20:55:41.652] [INF] rocore 正常退出，frames=60 rx_heartbeat=0 data_source=REAL(4.4)
+[38208] [32m|INF|[37m<UDP_Socket> Unbound
+[38208] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[38208] [32m|INF|[37m<uid_manager> 析构
+[0m
+

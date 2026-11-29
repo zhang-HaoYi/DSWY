@@ -1,0 +1,42 @@
+=== 生命周期采样 A：--run python_sidecar（shim+孙进程） (18:09:30) ===
+  [启动前] ''
+  [运行中采样，每 0.5s 一次，非空样本 14 条]
+    t=0.5s: rocore pid=53900
+    t=1s: rocore pid=53900
+    t=1.5s: python pid=53852; rocore pid=53900
+    t=2s: rocore pid=53900
+    t=2.5s: python pid=56760; rocore pid=53900
+    t=3s: python pid=12576; python pid=56760; rocore pid=53900
+    t=3.5s: python pid=12576; python pid=56760; rocore pid=53900
+    t=4s: python pid=12576; python pid=56760; rocore pid=53900
+    t=4.5s: python pid=12576; python pid=56760; rocore pid=53900
+    t=5s: python pid=12576; python pid=56760; rocore pid=53900
+    t=5.5s: python pid=12576; python pid=56760; rocore pid=53900
+    t=6s: python pid=12576; python pid=56760; rocore pid=53900
+    t=6.5s: python pid=12576; python pid=56760; rocore pid=53900
+    t=7s: python pid=12576; python pid=56760; rocore pid=53900
+  [退出后] ''   <-- 必须为空
+  exit=0
+  回收日志: [18:09:39.503] [INF] [run] rocore 退出，回收子进程: 1 个子进程
+=== 生命周期采样 B：--run sim_robot_node（两 exe） (18:09:41) ===
+  [启动前] ''
+  [运行中采样，每 0.5s 一次，非空样本 14 条]
+    t=0.5s: rocore pid=52556
+    t=1s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=1.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=2s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=2.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=3s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=3.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=4s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=4.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=5.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=6s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=6.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+    t=7s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096
+  [退出后] ''   <-- 必须为空
+  exit=0
+  回收日志: [18:09:56.458] [INF] [run] rocore 退出，回收子进程: 2 个子进程
+两次 exit = === 生命周期采样 A：--run python_sidecar（shim+孙进程） (18:09:30) ===   [启动前] ''   [运行中采样，每 0.5s 一次，非空样本 14 条]     t=0.5s: rocore pid=53900     t=1s: rocore pid=53900     t=1.5s: python pid=53852; rocore pid=53900     t=2s: rocore pid=53900     t=2.5s: python pid=56760; rocore pid=53900     t=3s: python pid=12576; python pid=56760; rocore pid=53900     t=3.5s: python pid=12576; python pid=56760; rocore pid=53900     t=4s: python pid=12576; python pid=56760; rocore pid=53900     t=4.5s: python pid=12576; python pid=56760; rocore pid=53900     t=5s: python pid=12576; python pid=56760; rocore pid=53900     t=5.5s: python pid=12576; python pid=56760; rocore pid=53900     t=6s: python pid=12576; python pid=56760; rocore pid=53900     t=6.5s: python pid=12576; python pid=56760; rocore pid=53900     t=7s: python pid=12576; python pid=56760; rocore pid=53900   [退出后] ''   <-- 必须为空   exit=0   回收日志: [18:09:39.503] [INF] [run] rocore 退出，回收子进程: 1 个子进程 0 / === 生命周期采样 B：--run sim_robot_node（两 exe） (18:09:41) ===   [启动前] ''   [运行中采样，每 0.5s 一次，非空样本 14 条]     t=0.5s: rocore pid=52556     t=1s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=1.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=2s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=2.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=3s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=3.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=4s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=4.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=5.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=6s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=6.5s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096     t=7s: ext_node_demo pid=53396; rocore pid=52556; sim_robot_node pid=37096   [退出后] ''   <-- 必须为空   exit=0   回收日志: [18:09:56.458] [INF] [run] rocore 退出，回收子进程: 2 个子进程 0
+

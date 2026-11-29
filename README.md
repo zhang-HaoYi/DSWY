@@ -11,6 +11,10 @@
 
 ## 当前要点
 
+### Robot Control 包管理启动器 --list/--run + 3D 视图修正（T1–T5 + T4 最终质量轮全过，2026-11-29，**已交付**）
+- **交付面**：rocore.exe 新增 CLI——`--list` 扫描 exe 旁 package/ 下文件夹、按 request.json D2 schema 有效性输出包名（缺失/坏包排除、package 缺失空输出退出 0）；`--run <包名>` 按 type（exe|python）拉起包（python 型声明 py 版本→package/.venv/python-<版本> 存在即复用、不存在用 uv 创建并按 requirements 相对路径幂等装依赖），链式递归 packages[]（声明序 DFS、子先父后、环即中止、任一步失败整体中止且不进 GUI），全部成功后进 GUI；全部子进程随 rocore 退出回收（Job Object KILL_ON_JOB_CLOSE + 显式终止兜底）。sim/ext 两 exe 构建输出改位到 `bin/<cfg>/Robot Control/package/<包名>/`（config/DLL 随 TARGET_FILE_DIR 跟随），源端仅入库两份 request.json；python_sidecar 构建成包（entry=announce.py，D10 models/robot.stl 随包复制）。3D 视图默认机位改高于地面小角度俯视（俯角≈17°）、地面网格透明灰、X/Y/Z 三正半轴突出。
+- **关键验证**：Debug+Release 双口径构建与 --smoke 均退出 0；--list 包名行恰 3；链式先 ext 后 sim + 心跳互通；venv 首跑创建/二跑复用（时间戳证据）；失败中止四例+环检测均非零退出、不建窗、无残留；生命周期 0.5s 连续采样子进程全回收；证据 `examples/Robot Control/logs/`（pkglist_t1、run_t2_00..11、t5_* 共 19 份）。方案 `docs/compose/plans/2026-11-29-robot-control-package-launcher.md`。
+
 ### Robot Control 机器人控制系统主程序（T1–T6 + 最终质量轮 T7 全过，2026-11-29，**已交付**）
 - **交付面**：`examples/Robot Control/` 三 exe——主程序 `rocore.exe`（target `robot_control`，rhi 后端 gl 路径；仿 rviz 五区布局：顶部状态/电量条+工具栏、左侧 基本/rviz 页签、右侧 基本控制/rviz/快捷指令/终端页签、底部 Frame/返航 XYZ/状态栏；Displays 属性树、中央 3D/地图渲染视图（orbit 相机 + 网格地面 + 地图伪彩 + TF + 路径 + 激光 + STL 机器人 + costmap 图层）、视图取点交互、内嵌终端、快捷指令）、`sim_robot_node.exe`（10 话题周期发布，演示跨进程组播接入）、`ext_node_demo.exe`（第三方节点接入验收物）。跨进程全走 message::node UDP 组播；JSON+parser 常规载荷，大数据走 C++ 模板类型化二进制 + 32 B 分片头重组（kMaxFragmentBody=1368，128 KB=96 片）；配置 `config/robot_control.json`（§4.10 全字段）。
 - **反哺入库（§4.6 清单 11 行六列全勾）**：ui——property-grid 属性表格控件、地图/激光/路径/TF/点云/深度图/costmap/机器人渲染件族、视图取点工具状态机、label.h 白底缺陷入库修复；engine——orbit 相机控制器、深度→点云反投影、STL 模型加载；runtime——periodic_timer（独立线程 + 绝对时刻调度不累积漂移）；message——fragment_codec 分片重组、udp_mcast_transport 组播载荷收发、typed_payload/typed_endpoint 模板双轨、node_handle advertise_typed/subscribe_typed/enable_udp_mcast；15 本反哺手册页 + 各模块 README 登记同步。
@@ -1123,6 +1127,7 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 | 阶段 | 说明 |
 |------|------|
+| Robot Control 包管理启动器 --list/--run + 3D 视图修正（2026-11-29） | 路线 1 串行 T1–T3、T5 每任务实现轮+只读质量轮 + T4 最终质量轮**通过**（Debug+Release 双构建、C3 全证据复跑、C1 归因 0 无法归因）；零库改动（C2），示例侧 package/ 包体系 + 链式启动 + Job Object 生命周期 + 俯视视角；方案 `docs/compose/plans/2026-11-29-robot-control-package-launcher.md` |
 | Robot Control 机器人控制系统主程序（2026-11-26~29） | 仿 ROS 三 exe（`rocore`/`sim_robot_node`/`ext_node_demo`）rhi/gl 五区 rviz 式 UI + 跨进程组播 + 模板二进制分片重组（1368 B 口径）；路线 1 串行 T1–T6 + T7 最终质量轮**通过**，ui_rhi 渲染器独立任务路线 2 全闭环；反哺 ui/engine/runtime/message 共 11 项 + 15 本手册页（§4.6 六列全勾）；方案 `docs/compose/plans/2026-11-26-2026-11-26-robot-control-main-program.md` |
 | message 节点仿 ROS 订阅式收发 + 隔离增强（2026-11-26） | 同进程共享路由 + 跨进程 Master 订阅注册/异步扇出 + 命名空间/定向组播/组播公告订阅表；`test_message_node` 21/21（含跨进程双向 ack 回环）；Python 侧载手册 07 + 三脚本；方案 `docs/compose/plans/2026-11-26-message-node-subscription-pubsub.md` |
 | 线程池 SMT 并行效率与尾部衰减静态归因（2026-11-07） | T1–T5 + 附录 A–E 定稿；bench 实采 32T 扩展比 18.22 = 113.8% 物理核 / 56.9% 线程（δ≈0.76）、并发度 30.05/32；零代码改动 |

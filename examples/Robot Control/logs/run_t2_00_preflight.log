@@ -1,0 +1,34 @@
+=== T2 preflight 2026-11-29 17:42:57 ===
+--- D10 产物 ---
+models\robot.stl exists = True
+STL SHA256 src = A74D95875BA7B8E39C186BB87A791EBE9AEE155A229ED56E9719B8E3C55E0455
+STL SHA256 dst = A74D95875BA7B8E39C186BB87A791EBE9AEE155A229ED56E9719B8E3C55E0455
+request SHA256 src = 43372F9A376B364C98C2469CE17C581E99A59B121202BD364AE4C33CBD28ED38
+request SHA256 dst = 43372F9A376B364C98C2469CE17C581E99A59B121202BD364AE4C33CBD28ED38
+dst request.json 内容: {
+  "name": "python_sidecar",
+  "type": "python",
+  "entry": "announce.py",
+  "python": "3.12",
+  "requirements": "requirements.txt",
+  "models": ["models/robot.stl"],
+  "packages": []
+}
+
+--- package/ 目录 ---
+  ext_node_demo
+  python_sidecar
+  sim_robot_node
+--- .venv 尚未创建（首跑前提）---
+package/.venv exists = False
+--- rocore --list 回归 ---
+--list exit = 0
+--list 原始输出行数 = 6
+--list 输出:
+[57180] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+ext_node_demo
+python_sidecar
+sim_robot_node
+[57180] [32m|INF|[37m<uid_manager> 析构
+[0m
+

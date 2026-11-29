@@ -1,0 +1,5 @@
+{
+  "name": "ext_node_demo",
+  "type": "exe",
+  "entry": "ext_node_demo.exe"
+}

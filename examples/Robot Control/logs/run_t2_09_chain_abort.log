@@ -1,0 +1,16 @@
+=== T2 追加：链式中途失败 → 终止已启动子进程（D4）(18:04:32) ===
+exit=1  [退出后]残留=''  <-- 应无 ext_node_demo 残留
+  | [13672] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+  | [18:04:33.445] [INF] Robot Control 主程序 T5 启动（rocore）
+  | [18:04:33.446] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+  | [18:04:33.447] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+  | [18:04:33.448] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+  | [18:04:33.450] [INF] [run] 启动顺序（子先父后）: ext_node_demo -> t2chainfail
+  | [18:04:33.468] [INF] [run] 已启动包 ext_node_demo (exe) pid=56480 [job]
+  | [18:04:33.469] [INF] [run] 启动失败 [t2chainfail]: entry 文件不存在: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\t2chainfail\missing.exe
+  | [18:04:33.470] [INF] [run] 失败中止，已终止已启动的子进程: 1 个子进程
+  | [18:04:33.471] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+  | [13672] [32m|INF|[37m<uid_manager> 析构
+  | [0m
+package/ 剩余: .venv, ext_node_demo, python_sidecar, sim_robot_node
+

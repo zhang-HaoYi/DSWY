@@ -1,0 +1,68 @@
+=== T1 实现轮验收证据 · robot-control-package-launcher ===
+时间: 2026-11-29 16:51:44
+HEAD: a4b5d8af9603782cd7e01bb175a71ef1929311e9
+
+--- 1. 构建命令（C6 口径）---
+cmake --build build --config Debug --target robot_control sim_robot_node ext_node_demo
+退出码: 0（MSBuild 全部链接成功；见本轮会话记录）
+
+--- 2. 产物核验（Debug）---
+  [OK] rocore.exe
+  [OK] package/sim_robot_node/sim_robot_node.exe
+  [OK] package/sim_robot_node/request.json
+  [OK] package/sim_robot_node/config/robot_control.json
+  [OK] package/ext_node_demo/ext_node_demo.exe
+  [OK] package/ext_node_demo/request.json
+  [OK] package/ext_node_demo/config/robot_control.json
+  [OK] package/python_sidecar/announce.py
+  [OK] package/python_sidecar/publish.py
+  [OK] package/python_sidecar/subscribe.py
+  [OK] package/python_sidecar/request.json
+  [OK] package/python_sidecar/requirements.txt
+  根目录 exe: rocore.exe
+  package 下 DLL: sim=26 ext=7（vcpkg applocal 随 TARGET_FILE_DIR 跟随）
+
+--- 3. rocore --list（正常）---
+命令: build\bin\Debug\Robot Control\rocore.exe --list
+退出码: 0
+原始输出:
+  |[35424] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+  |ext_node_demo
+  |python_sidecar
+  |sim_robot_node
+  |[35424] [32m|INF|[37m<uid_manager> 析构
+  |[0m
+包名行数: 3 -> ext_node_demo, python_sidecar, sim_robot_node
+
+--- 4. 无效判定（10 个临时坏包，UTF-8 无 BOM）---
+命令: rocore.exe --list（package/ 下临时加入 10 个坏包）  退出码: 0
+坏包被列出的: 无（全部正确排除）
+有效包名行数: 3 -> ext_node_demo, python_sidecar, sim_robot_node
+临时坏包已删除，剩余: ext_node_demo, python_sidecar, sim_robot_node
+
+--- 5. package/ 不存在 → 空输出 + 退出 0 ---
+退出码: 0；包名行数: 0（原始 2 行库静态日志 + 1 个 ESC[0m）
+package/ 已恢复: True
+
+--- 6. sim_robot_node 从 package/ 新路径启动 ---
+命令: package\sim_robot_node\sim_robot_node.exe --duration 3 --quiet
+退出码: 0
+  | [16:51:45.597] [INF] sim_robot_node T5 启动 name=sim_robot_node duration=3s drop_rate=0.000000
+  | [16:51:45.597] [INF] 配置: 已加载 config/robot_control.json
+
+--- 7. ext_node_demo 从 package/ 新路径启动 ---
+命令: package\ext_node_demo\ext_node_demo.exe --duration 3
+退出码: 0
+  | [16:51:49.980] [INF] ext_node_demo (third-party node acceptance object, C3) 启动 name=ext_node_demo interval=1000ms
+  | [16:51:49.982] [INF] 配置: 已加载 config/robot_control.json
+
+--- 8. rocore 正常启动回归 --smoke 60 ---
+退出码: 0
+  | [31816] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+  | [16:51:54.384] [INF] Robot Control 主程序 T5 启动（rocore）
+  | [16:51:54.384] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+
+--- 备注 ---
+· stdout 首行 [INF]<Language> 与末行 [INF]<uid_manager> 析构、以及末尾 ESC[0m 是库静态构造/析构输出
+  （include/config/language.h:308、src/id/uid.cpp:139），基线 logs/main.log 同样存在，属 C2 禁改范围；
+  --list 自身输出恰为上文『包名行数』所列的 3 行。

@@ -54,6 +54,8 @@
 #include "UI/Window/window_manager.h"
 
 #include "app_config.h"
+#include "package_manager.h"   // 包启动器：--list 扫描 exe 旁 package/（T1）+
+                               // --run 拉起包并管理子进程生命周期（T2，方案 §6）
 #include "ros_log.h"
 #include "net/data_bridge.h"      // T5 数据链路闭环（订阅 → UI 快照回填）
 #include "net/data_source.h"      // T5 数据源标记（MOCK / REAL 一键切换）
@@ -225,6 +227,9 @@ int main(int argc, char** argv) {
     bool force_mock = false;     // --mock：一键切回 mock 数据（§4.9 留的开关）
     long stats_every = 60;       // --stats-every <帧>：每 N 帧打一次 RX/分片统计（0=关闭）
     bool inject_home = false;    // --inject-home：无交互时自动下发一次返航点（自动化验收）
+    bool list_packages = false;  // --list：扫描 exe 旁 package/ 打印有效包名后即退出（T1）
+    std::string run_pkg;         // --run <包名>：定位并拉起包，全部成功才继续进 GUI（T2）
+    bool run_arg_bad = false;    // --run 缺包名参数
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i] ? argv[i] : "";
         if (a == "--smoke") {
@@ -250,14 +255,52 @@ int main(int argc, char** argv) {
             stats_every = std::strtol(argv[++i], nullptr, 10);
         } else if (a == "--inject-home") {
             inject_home = true;
+        } else if (a == "--list") {
+            list_packages = true;
+        } else if (a == "--run") {
+            if (i + 1 < argc && argv[i + 1]) {
+                run_pkg = argv[++i];
+            } else {
+                run_arg_bad = true;
+            }
         }
     }
     // 截图默认帧落在 T4 取点/图层步骤之后（390 < 420 收尾），便于一图取证
+
+    // ---- T1（包启动器方案 §6 T1）：--list 扫描 exe 旁 package/ ----
+    // 逐目录解析+结构校验 request.json（src/package_manager.h），打印有效包名
+    // （每行一个）后即退出 —— 不建窗、不 network::init、不连组播；
+    // package/ 不存在 → 空输出、退出 0。
+    if (list_packages) {
+        const std::vector<std::string> pkgs = robot_control::list_package_names();
+        for (const auto& name : pkgs) {
+            log_line(name);
+        }
+        return 0;
+    }
 
     log_info("Robot Control 主程序 T5 启动（rocore）");
 #ifdef _WIN32
     log_info(std::string("argv0=") + (argv[0] ? argv[0] : ""));
 #endif
+
+    // ---- T2（包启动器方案 §6 T2）：--run <包名> ----
+    // 定位/校验（D8）→ packages[] 链式展开（D4 子先父后、环即中止）→ models
+    // 存在性（D8 仅告警）→ 逐包启动（D6：exe 直启 / python venv+装依赖+启 entry）
+    // → 全部成功才继续进 GUI；任一步失败：回收已启动子进程 + 非零退出 + 不建窗。
+    // launcher 是 RAII：后续任何 return（network::init 失败、建窗失败…）以及正常
+    // 收尾，都会经析构/shutdown 回收全部子进程（D5）。
+    robot_control::package_launcher launcher;
+    if (run_arg_bad) {
+        log_info("--run 缺少包名参数（可用 --list 查看有效包名）");
+        return 1;
+    }
+    if (!run_pkg.empty()) {
+        if (!launcher.start(run_pkg)) {
+            log_info("--run 启动失败 → rocore 退出（不建窗、不进 GUI）");
+            return 1;   // start() 内部已回收已启动的子进程
+        }
+    }
 
     // ================================================================
     // 1. 配置：exe 旁 config/robot_control.json（缺失 → 默认，不报错）
@@ -1150,5 +1193,8 @@ int main(int argc, char** argv) {
     log_info("rocore 正常退出，frames=" + std::to_string(frame_index) +
              " rx_heartbeat=" + std::to_string(state.rx_heartbeat) +
              " data_source=" + std::string(was_real ? "REAL(4.4)" : "MOCK(4.9)"));
+    // T2（D5）：回收 --run 拉起的全部子进程 —— Job Object 关闭即收割
+    // （KILL_ON_JOB_CLOSE），job 失效者由退出路径显式 TerminateProcess 兜底
+    launcher.shutdown();
     return 0;
 }

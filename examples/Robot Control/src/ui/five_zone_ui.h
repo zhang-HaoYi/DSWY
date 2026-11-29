@@ -192,7 +192,7 @@ public:
         left_pages_[1].push_back(mk_label("View Settings (mock)"));
         left_pages_[1].push_back(mk_label("Type: Orbit"));
         left_pages_[1].push_back(mk_label("Distance: 12.0"));
-        left_pages_[1].push_back(mk_label("Yaw: 0.785  Pitch: 0.785"));
+        left_pages_[1].push_back(mk_label("Yaw: 0.200  Pitch: -1.260"));
         left_pages_[1].push_back(mk_label("Drag: orbit  Wheel: zoom  RMB: pan"));
         // 页 2：Others
         left_pages_[2].push_back(mk_label("Other Panels (mock)"));

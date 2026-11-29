@@ -1,0 +1,21 @@
+=== T2 最终二进制复验 (18:07:49) ===
+[python 运行中] 残留='' 端口8899=YES
+python 路径 exit=0 [退出后]残留=''
+  | [18:07:51.981] [INF] [run] venv 复用（不重建）: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12
+  | [18:07:52.364] [INF] [run] 依赖安装完成（幂等）: python_sidecar ← requirements.txt (uv exit=0)
+  | [18:07:52.694] [INF] [run] 已启动包 python_sidecar (python) pid=56404 [job]
+  | [18:07:56.527] [INF] [run] rocore 退出，回收子进程: 1 个子进程
+[exe 运行中] 残留='ext_node_demo pid=5640; rocore pid=36412; sim_robot_node pid=48072'
+exe 链式 exit=0 [退出后]残留=''
+  | [18:07:58.912] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+  | [18:07:58.913] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+  | [18:07:58.914] [INF] [run] 启动顺序（子先父后）: ext_node_demo -> sim_robot_node
+  | [18:07:58.931] [INF] [run] 已启动包 ext_node_demo (exe) pid=5640 [job]
+  | [18:07:58.959] [INF] [run] 已启动包 sim_robot_node (exe) pid=48072 [job]
+  | [18:07:58.959] [INF] [run] 2 个包全部启动成功，继续进入 GUI
+  | [18:08:04.805] [INF] [run] rocore 退出，回收子进程: 2 个子进程
+heartbeat RX 数=5
+--list exit=0 包名行=3 [ext_node_demo,python_sidecar,sim_robot_node]
+--smoke 60 exit=0 残留=''
+package/ 目录: .venv, ext_node_demo, python_sidecar, sim_robot_node
+

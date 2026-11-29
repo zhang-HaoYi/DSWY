@@ -5,6 +5,22 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-11-29（Robot Control 包管理启动器 --list/--run + 3D 视图修正）
+
+> rocore.exe 包管理启动器：`--list` 枚举 exe 旁 package/ 有效包（request.json D2 schema 校验）；`--run <包名>` 按 type 拉起 exe/python 包（python 型自动创建/复用 `package/.venv/python-<版本>` 并按 requirements 幂等装依赖）、链式 packages[] 声明序 DFS 子先父后、环即中止、任一步失败整体中止不进 GUI、全部子进程随 rocore 退出回收（Job Object KILL_ON_JOB_CLOSE）。sim/ext 构建输出改位 `package/<包名>/`，python_sidecar 构建成包。路线 1 串行 T1–T3、T5 每任务实现轮+只读质量轮 + T4 最终质量轮**通过**（Debug+Release 双口径、全证据复跑、C1 归因闭合）；零库改动。方案 `docs/compose/plans/2026-11-29-robot-control-package-launcher.md`。
+
+### ✨ Added
+
+- **feat(examples/Robot Control) · 包管理 CLI**：`main.cpp` 增 `--list`（包名行恰 3 口径）与 `--run <包名>`；`src/package_manager.h` 新增（D2 schema 校验+枚举、包名校验拒路径分隔符与 ..、链式展开声明序 DFS/in_stack 环检测/子先父后、models 缺失仅告警、package_launcher：CREATE_SUSPENDED→AssignProcessToJobObject→ResumeThread、exe/python 双路、venv 复用或 uv 创建（库 venv_create 失败回退 python::uv 单引号形态，venv_check 判定，未改库）、requirements 每次幂等安装失败即中止、reap 幂等回收）。
+- **build(examples) · 输出改位**：sim/ext RUNTIME_OUTPUT_DIRECTORY → `bin/<cfg>/Robot Control/package/<包名>/`（config/MSVC/vcpkg DLL 随 TARGET_FILE_DIR 跟随）；POST_BUILD 复制 request.json 与 python_sidecar 五文件 + D10 `models/robot.stl`。
+- **feat(examples) · 3D 视图修正**（`src/view/scene_view.h`）：默认机位改高于地面小角度俯视（俯角≈17°，pitch 负值=本场景俯视的坐标系约定注释）、地面网格透明灰 `grid_color={0.55,0.55,0.55,0.40}`、X/Y/Z 三正半轴突出（Z 轴按图层开关门控补画）；`five_zone_ui.h` View Settings 标签同步。
+
+### 📊 验证
+
+- Debug 与 Release 三 target 构建 exit 0，双配置 `--smoke 60` exit 0。
+- --list exit 0 包名行恰 3、11 例坏包全排除、package 缺失空输出；--run 链式先 ext 后 sim + 心跳互通；venv 首跑创建/二跑复用（mtime 逐毫秒一致）；失败中止四例+环检测 exit 1、不建窗、无残留；生命周期 0.5s×14 采样子进程全回收；models 缺失恰 1 告警继续。
+- 证据 `examples/Robot Control/logs/`（pkglist_t1 + run_t2_00..11 + t5_* 共 19 份）；3D 默认视角截图 `logs/t5_default_view.png` 目视核验俯视。
+
 ## [Unreleased] - 2026-11-29（Robot Control 机器人控制系统主程序）
 
 > 仿 ROS 新示例 `examples/Robot Control/`：三 exe——主程序 `rocore.exe`（target `robot_control`，rhi 后端 gl 路径，仿 rviz 五区布局 + 双侧页签 + Displays 属性树 + 中央 3D/地图渲染视图 + 视图取点 + 内嵌终端 + 快捷指令）、`sim_robot_node.exe`（10 话题周期发布演示跨进程组播接入）、`ext_node_demo.exe`（第三方节点接入验收物）。跨进程全走 message::node UDP 组播，JSON 常规载荷 + 模板类型化二进制分片重组（32 B 头、kMaxFragmentBody=1368）。路线 1 串行 T1–T6 每任务实现轮+只读质量轮（含修复/修复审查）全闭环，T7 最终质量轮**通过**；另立 ui_rhi 渲染器缺陷独立任务（路线 2）实现→质量(未过)→修复→修复审查全闭环。方案 `docs/compose/plans/2026-11-26-2026-11-26-robot-control-main-program.md`。

@@ -1,0 +1,2 @@
+# python_sidecar 三脚本（announce.py / publish.py / subscribe.py）纯标准库，
+# 无第三方依赖；本文件仅作为 request.json 的 requirements 声明占位（方案 D2）。

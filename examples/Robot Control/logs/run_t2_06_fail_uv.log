@@ -1,0 +1,27 @@
+=== T2 验收 4d：uv 创建失败模拟（python 改成 9.9.9，验后恢复）(18:02:09) ===
+源端 request SHA256 = 43372F9A376B364C98C2469CE17C581E99A59B121202BD364AE4C33CBD28ED38
+构建侧 request SHA256（改前）= 43372F9A376B364C98C2469CE17C581E99A59B121202BD364AE4C33CBD28ED38  与源端一致=True
+已改: {   "name": "python_sidecar",   "type": "python",   "entry": "announce.py",   "python": "9.9.9",   "requirements": "requirements.txt",   "models": ["models/robot.stl"],   "packages": [] } 
+exit=1  耗时=2.38s  残留=''
+窗口已创建行=0
+  | [58092] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+  | [18:02:09.920] [INF] Robot Control 主程序 T5 启动（rocore）
+  | [18:02:09.922] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+  | [18:02:09.923] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+  | [18:02:09.924] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+  | [18:02:09.925] [INF] [run] 启动顺序（子先父后）: python_sidecar
+  | [58092] [32m|INF|[37m<Python_UV> uv路径设置成功E:\Environment\cmd\UV\uv.exe
+  | [58092] [32m|INF|[37m<Python> 创建虚拟环境: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-9.9.9
+  | [58092] [31m|ERR|<Python> 虚拟环境创建失败: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-9.9.9[37m
+  | [18:02:11.410] [INF] [run] 库 venv_create 未成功，改用 python::uv 单引号形态重试
+  | [18:02:11.771] [INF] [run] 启动失败 [python_sidecar]: venv 创建失败（uv venv --python 9.9.9，exit=1）: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-9.9.9
+  | [18:02:11.772] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+  | [58092] [32m|INF|[37m<uid_manager> 析构
+  | [0m
+venv python-9.9.9 目录是否存在（应 False）= False
+venv python-3.12 是否仍在（应 True）= True
+--- 恢复原样 ---
+恢复后构建侧 SHA256 = 43372F9A376B364C98C2469CE17C581E99A59B121202BD364AE4C33CBD28ED38  与源端一致=True
+源端 SHA256 未变 = True
+恢复后内容: {   "name": "python_sidecar",   "type": "python",   "entry": "announce.py",   "python": "3.12",   "requirements": "requirements.txt",   "models": ["models/robot.stl"],   "packages": [] } 
+
