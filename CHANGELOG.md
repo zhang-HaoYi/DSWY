@@ -25,6 +25,26 @@
 - 手册↔源码 §4.6 全量 13 对头↔手册双向核对 + README 登记行全量命中；聚焦 ctest 29 项 22 过（7 失败全为已知基线/flaky；`--timeout 240 -E comprehensive`，未跑 test_message_comprehensive）。
 - ui_rhi 新增回归测试 2/2 真跑（GL 真上下文）；92→96 片口径小批更正后 `sim_robot_node` 实跑新字符串逐字输出、`120016B/88 frags` 与历史日志同值。
 
+## [Unreleased] - 2026-11-29（tests · adb 综合 demo 与路径编码健壮化）
+
+### ✨ Added
+
+- **feat(tests) · adb 综合 demo**（`tests/communication/adb/adb_demo.cpp`，目标 `adb_demo`，输出 `build/tests/<CONFIG>/communication/adb/`）：`--list` 列设备（serial/state/model/transport）、`--help` 命令表与示例、`--showscreen <serial> [codec]` 实时显示；通用 `--adb <path>` / `--duration-sec <n>`；退出码 0/1/2；不进 ctest。
+- **feat(tests) · 共享解码管线**（`tests/communication/adb/adb_decode_pipe.hpp`）：从观看程序抽出 CreateProcessW 三管道、ffmpeg 定位与 rawvideo 切帧、控制台 UTF-8 代码页；viewer 改用共享头（-616 行），CLI 与统计语义不变。
+- **feat(communication/adb) · 路径编码健壮化**（`detail/path_text.hpp`）：UTF-8 严格解码 → CP_ACP 显式回退 → 空路径，全链 try/catch；`adb_config`/`adb_session` 解析失败归一 `adb_path_invalid`/`invalid_argument`，不再因编码抛 `filesystem_error` 终止（此前在 `setlocale(LC_ALL,"zh_CN.UTF-8")` 下非 ASCII adb 路径直接 0xC0000409 且无输出）。
+
+### 📝 Changed
+
+- **fix(tests) · 采集尺寸与旋转自适应**：demo/viewer 按设备显示几何取同朝向等比尺寸（竖 720x1280 / 横 1280x720），旋转时重启采集 + 重建解码管线 + 窗口按帧比例缩放；PNG 走 `screencap -p` 原生分辨率。修复「16:9 内容被 9:16 信箱化缩小」。
+- **fix(communication/adb) · push/pull/install 本地路径编码**：本地侧归一化后转回 UTF-8 再进 argv（ACP 中文路径不再变 U+FFFD），远端路径逐字不变；错误消息中的本地路径统一 UTF-8。
+
+### 📊 验证
+
+- 构建 `mylib_communication_adb` / `test_adb` / `adb_demo` / `adb_stream_viewer` 全 exit 0。
+- 离线 `test_adb.exe`：130 tests / 130 PASSED / 7 SKIPPED / exit 0（×2）。
+- 竖/横屏 demo 帧 720x1280 / 1280x720，非黑占比 100%，中途旋转 `size_restarts` 递增且统计累计不归零。
+- 中文 adb 路径（`%TEMP%\adb中文\adb.exe`）`--adb` / `MYLIB_ADB_PATH` / `--showscreen` 全 exit 0；ACP 中文本地文件 push→pull 字节一致。
+- 设备（模拟器 127.0.0.1:16480）：130 ran / 128 PASSED / 2 FAILED（静态画面下 screenrecord 帧数/IDR 期望，环境依赖，与本次改动无关）。
 ## [Unreleased] - 2026-11-29（communication/adb 推翻重写：screenrecord 推流 / 触控 / UI 树）
 
 > adb 分支整体推翻重写：删除 `include/adb` + `src/adb`（旧命名空间 `adb::`、目标 `mylib_adb`），新建 `include/communication/adb` + `src/communication/adb`，命名空间 `comm::adb`（实现细节 `comm::adb::detail`），CMake 目标 `mylib_communication_adb`（`mylib_add_library`，DEPENDS communication/runtime）。三层：上层门面（adb_client/adb_session/screen_stream/touch_input/ui_inspector）→ 中层协议（envelope/NAL/screenrecord_backend/stream_state/touch_*/ui_xml）→ 下层传输（ProcessPipe argv 化）。路线 1 串行 T1–T8，每任务实现轮 + 独立只读质量轮（含修复轮/修复审查轮）+ T8 全量最终质量轮**通过**；另立项 T6B（communication core 日志降噪，C12 例外）与 T8 修复轮（P2-1/2/3 + 补测）。方案 `docs/compose/plans/2026-11-28-communication-adb-rewrite.md`。

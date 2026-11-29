@@ -37,6 +37,15 @@ mylib_add_library(
 - 链接：`mylib_communication_adb`（PUBLIC 依赖 `communication`、`runtime`）。
 - 路径解析：`adb_config::adb_path` 为空时按 **显式 > 环境变量 `MYLIB_ADB_PATH` > PATH** 解析；
   显式路径非法时不回退（直接 `adb_path_invalid`）。
+- 路径编码（T10）：所有「文本 → `std::filesystem::path`」统一走 `src/communication/adb/detail/path_text.hpp`
+  的 `from_utf8()`（严格 UTF-8 → 失败按 `CP_ACP` 显式解码 → 仍失败返回空 path，按 `adb_path_invalid` 处理）；
+  解析入口全程 `try/catch`，进程内执行 `setlocale(LC_ALL,"zh_CN.UTF-8")` 后解析非 ASCII 路径不再抛
+  `filesystem_error`（push/pull/install 的本地/APK 路径编码非法返回 `invalid_argument`）。
+- 本地路径进 argv（T10/P2）：push/pull/install 的本地路径（远端设备路径如 `/data/local/tmp/...` 保持原样，
+  **不做** Windows 归一化）先按上面规则归一化为 `path`、再 `to_utf8()` 回 UTF-8 才拼进 adb argv——
+  `process_pipe` 按 `CP_UTF8` 解释 argv 后 `CreateProcessW`，若直接把 ACP（GBK）原始字节交给 argv，adb 会收到
+  U+FFFD 并报「文件不存在」。这样「本地存在性校验的路径」与「adb 实际打开的路径」是同一文件；
+  错误 message 中的本地路径同样以 UTF-8 呈现（`describe_path`）。
 - 测试与观看程序：`MYLIB_ADB_TEST_DEVICE=<serial>`、`MYLIB_ADB_PATH=<adb.exe>`；serial 含 `:` 时测试/程序内自动
   `adb connect`（adb server 可能随调用进程回收，务必**同一进程内 connect + 使用**）。真机另需
   `MYLIB_ADB_TEST_REAL_DEVICE=1`，且只有 `adb_stream` 视频推流套件放行（详见「测试与设备门控」）。
@@ -89,8 +98,8 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
 | `shell_raw` | `adb_result<std::string> shell_raw(const std::string& raw, bool allow_unsafe)` | 唯一不转义入口；`allow_raw_shell` 与 `allow_unsafe` 同时为真才放行，均写审计日志 |
 | `exec_out` | `adb_result<std::string> exec_out(const std::vector<std::string>& argv)` | 二进制安全（不经 PTY），返回原始 stdout |
 | `exec_in` | `adb_result<std::string> exec_in(const std::vector<std::string>& argv, const std::string& data)` | 把 data 写入设备命令 stdin |
-| `push` / `pull` | `adb_result<void> push(const std::string& local, const std::string& remote, const transfer_options& = {})` / 同名 `pull` | pull 自动建父目录（可关）；失败带 stderr 摘要 |
-| `install` | `adb_result<void> install(const std::string& apk, bool replace = true)` | APK 必须存在且为普通文件 |
+| `push` / `pull` | `adb_result<void> push(const std::string& local, const std::string& remote, const transfer_options& = {})` / 同名 `pull` | 本地路径经 `from_utf8→to_utf8` 归一后进 argv（ACP 字节可传），远端原样；pull 自动建父目录（可关）；失败带 stderr 摘要 |
+| `install` | `adb_result<void> install(const std::string& apk, bool replace = true)` | APK 必须存在且为普通文件；本地路径同样归一为 UTF-8 进 argv |
 | `screen` / `touch` / `ui` | `adb_result<std::shared_ptr<screen_stream>> screen()` 等 | 惰性创建并缓存，不自动 start/connect |
 | `stats` / `state` / `last_error` | `session_stats stats() const` 等 | 只读快照，任意线程可调 |
 

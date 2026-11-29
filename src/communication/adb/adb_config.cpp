@@ -1,12 +1,18 @@
 /**
  * @file adb_config.cpp
  * @brief adb 路径解析与序列号校验实现
+ * @details 路径编码纪律（T10）：所有文本 → path 的构造统一走 detail/path_text.hpp 的
+ *          from_utf8()（严格 UTF-8 → CP_ACP 显式解码 → 空 path），禁止窄串直接构造
+ *          std::filesystem::path（其窄→宽转换跟随 C locale，UTF-8 locale 下会抛
+ *          filesystem_error → std::terminate）。解析入口全部 try/catch，绝不向调用方抛出。
  */
 
 #include "communication/adb/adb_config.hpp"
+#include "detail/path_text.hpp"
 #include "message/print.hpp"
 
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <regex>
 #include <string>
@@ -26,68 +32,13 @@ namespace {
 #ifdef _WIN32
 /// Windows 下 adb 可执行文件名
 constexpr const wchar_t* k_adb_exe_name = L"adb.exe";
+/// Windows 下 PATH 分隔符
+constexpr wchar_t k_path_separator = L';';
 #else
 /// POSIX 下 adb 可执行文件名
 constexpr const char* k_adb_exe_name = "adb";
-#endif
-
-/// UTF-8 字符串 → 文件系统路径（Windows 显式 UTF-8 解码）
-std::filesystem::path path_from_utf8(const std::string& utf8) {
-#ifdef _WIN32
-    if (utf8.empty()) {
-        return {};
-    }
-    const int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.c_str(),
-                                        static_cast<int>(utf8.size()), nullptr, 0);
-    if (len <= 0) {
-        // 非法 UTF-8：退回窄字符解释（按系统 ANSI 代码页）
-        return std::filesystem::path(utf8);
-    }
-    std::wstring wide(static_cast<std::size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), wide.data(), len);
-    return std::filesystem::path(wide);
-#else
-    return std::filesystem::path(utf8);
-#endif
-}
-
-/// 文件系统路径 → UTF-8 字符串
-std::string path_to_utf8(const std::filesystem::path& path) {
-#ifdef _WIN32
-    const std::wstring wide = path.wstring();
-    if (wide.empty()) {
-        return {};
-    }
-    const int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
-                                        nullptr, 0, nullptr, nullptr);
-    if (len <= 0) {
-        return std::string();
-    }
-    std::string utf8(static_cast<std::size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), utf8.data(), len,
-                        nullptr, nullptr);
-    return utf8;
-#else
-    return path.string();
-#endif
-}
-
-#ifdef _WIN32
-/// 宽字符 → UTF-8
-std::string wide_to_utf8(const std::wstring& wide) {
-    if (wide.empty()) {
-        return {};
-    }
-    const int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
-                                        nullptr, 0, nullptr, nullptr);
-    if (len <= 0) {
-        return {};
-    }
-    std::string utf8(static_cast<std::size_t>(len), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), utf8.data(), len,
-                        nullptr, nullptr);
-    return utf8;
-}
+/// POSIX 下 PATH 分隔符
+constexpr char k_path_separator = ':';
 #endif
 
 /// 是否普通文件（本地文件名避免与 std::filesystem::is_regular_file 在 ADL 下二义）
@@ -109,13 +60,19 @@ std::vector<std::filesystem::path> search_path_entries() {
         return entries;
     }
     const std::wstring path_text(raw);
+#else
+    const char* raw = std::getenv("PATH");
+    if (raw == nullptr) {
+        return entries;
+    }
+    const std::string path_text(raw);
+#endif
     std::size_t start = 0;
     while (start <= path_text.size()) {
-        std::size_t end = path_text.find(L';', start);
-        if (end == std::wstring::npos) {
-            end = path_text.size();
-        }
-        std::wstring segment = path_text.substr(start, end - start);
+        const std::size_t end = path_text.find(k_path_separator, start);
+        const std::size_t stop = end == std::string::npos ? path_text.size() : end;
+#ifdef _WIN32
+        std::wstring segment = path_text.substr(start, stop - start);
         // PATH 中常见带引号的目录项
         if (segment.size() >= 2 && segment.front() == L'"' && segment.back() == L'"') {
             segment = segment.substr(1, segment.size() - 2);
@@ -123,33 +80,17 @@ std::vector<std::filesystem::path> search_path_entries() {
         if (!segment.empty()) {
             entries.emplace_back(segment);
         }
-        if (end == path_text.size()) {
-            break;
-        }
-        start = end + 1;
-    }
 #else
-    const char* raw = std::getenv("PATH");
-    if (raw == nullptr) {
-        return entries;
-    }
-    const std::string path_text(raw);
-    std::size_t start = 0;
-    while (start <= path_text.size()) {
-        std::size_t end = path_text.find(':', start);
-        if (end == std::string::npos) {
-            end = path_text.size();
-        }
-        std::string segment = path_text.substr(start, end - start);
+        const std::string segment = path_text.substr(start, stop - start);
         if (!segment.empty()) {
             entries.emplace_back(segment);
         }
-        if (end == path_text.size()) {
+#endif
+        if (end == std::string::npos) {
             break;
         }
-        start = end + 1;
+        start = stop + 1;
     }
-#endif
     return entries;
 }
 
@@ -157,11 +98,16 @@ std::vector<std::filesystem::path> search_path_entries() {
 std::string read_adb_path_env() {
 #ifdef _WIN32
     const wchar_t* raw = _wgetenv(L"MYLIB_ADB_PATH");
-    return raw == nullptr ? std::string() : wide_to_utf8(raw);
+    return raw == nullptr ? std::string() : detail::path_text::to_utf8(std::wstring(raw));
 #else
     const char* raw = std::getenv(k_adb_path_env_var);
     return raw == nullptr ? std::string() : std::string(raw);
 #endif
+}
+
+/// 解析失败（编码非法/无法解码）时的统一错误构造
+adb_result<void> invalid_path_failure(const std::string& what, const std::string& text) {
+    return adb_result<void>::failure(adb_error::adb_path_invalid, what + ": " + text);
 }
 
 } // namespace
@@ -170,49 +116,96 @@ adb_result<void> validate_adb_executable(const std::string& path) {
     if (path.empty()) {
         return adb_result<void>::failure(adb_error::adb_path_invalid, "adb 路径为空");
     }
-    const std::filesystem::path fs_path = path_from_utf8(path);
-    if (!is_regular_file_path(fs_path)) {
-        return adb_result<void>::failure(adb_error::adb_path_invalid,
-                                         "adb 路径不存在或不是普通文件: " + path);
+    try {
+        const std::filesystem::path fs_path = detail::path_text::from_utf8(path);
+        if (fs_path.empty()) {
+            return invalid_path_failure("adb 路径编码非法（UTF-8/ANSI 均无法解码）", path);
+        }
+        if (!is_regular_file_path(fs_path)) {
+            return invalid_path_failure("adb 路径不存在或不是普通文件", path);
+        }
+    } catch (const std::filesystem::filesystem_error& e) {
+        return invalid_path_failure("adb 路径解析失败（文件系统异常: " + std::string(e.what()) +
+                                        "）",
+                                    path);
+    } catch (const std::exception& e) {
+        return invalid_path_failure("adb 路径解析失败（" + std::string(e.what()) + "）", path);
+    } catch (...) {
+        return invalid_path_failure("adb 路径解析失败（未知异常）", path);
     }
     return adb_result<void>::success();
 }
 
 adb_result<std::string> resolve_adb_path(const std::string& explicit_path) {
-    // 1) 显式路径优先；非法即失败，不回退
-    if (!explicit_path.empty()) {
-        const std::filesystem::path fs_path = path_from_utf8(explicit_path);
-        if (!is_regular_file_path(fs_path)) {
-            return adb_result<std::string>::failure(
-                adb_error::adb_path_invalid, "显式 adb 路径无效: " + explicit_path);
-        }
-        const std::string resolved = path_to_utf8(fs_path);
-        print(MES::_log, "<adb> 使用显式 adb 路径: " + resolved);
-        return adb_result<std::string>::success(resolved);
-    }
-
-    // 2) 环境变量 MYLIB_ADB_PATH
-    const std::string env_path = read_adb_path_env();
-    if (!env_path.empty()) {
-        const std::filesystem::path fs_path = path_from_utf8(env_path);
-        if (!is_regular_file_path(fs_path)) {
-            return adb_result<std::string>::failure(
-                adb_error::adb_path_invalid,
-                "环境变量 MYLIB_ADB_PATH 指向的路径无效: " + env_path);
-        }
-        const std::string resolved = path_to_utf8(fs_path);
-        print(MES::_log, "<adb> 使用环境变量 MYLIB_ADB_PATH: " + resolved);
-        return adb_result<std::string>::success(resolved);
-    }
-
-    // 3) PATH 搜索
-    for (const auto& dir : search_path_entries()) {
-        const std::filesystem::path candidate = dir / k_adb_exe_name;
-        if (is_regular_file_path(candidate)) {
-            const std::string resolved = path_to_utf8(candidate);
-            print(MES::_log, "<adb> 在 PATH 中找到 adb: " + resolved);
+    try {
+        // 1) 显式路径优先；非法即失败，不回退
+        if (!explicit_path.empty()) {
+            const std::filesystem::path fs_path = detail::path_text::from_utf8(explicit_path);
+            if (fs_path.empty()) {
+                return adb_result<std::string>::failure(
+                    adb_error::adb_path_invalid,
+                    "显式 adb 路径编码非法（UTF-8/ANSI 均无法解码）: " + explicit_path);
+            }
+            if (!is_regular_file_path(fs_path)) {
+                return adb_result<std::string>::failure(
+                    adb_error::adb_path_invalid, "显式 adb 路径无效: " + explicit_path);
+            }
+            const std::string resolved = detail::path_text::to_utf8(fs_path);
+            if (resolved.empty()) {
+                return adb_result<std::string>::failure(
+                    adb_error::adb_path_invalid,
+                    "显式 adb 路径无法转换为 UTF-8: " + explicit_path);
+            }
+            print(MES::_log, "<adb> 使用显式 adb 路径: " + resolved);
             return adb_result<std::string>::success(resolved);
         }
+
+        // 2) 环境变量 MYLIB_ADB_PATH
+        const std::string env_path = read_adb_path_env();
+        if (!env_path.empty()) {
+            const std::filesystem::path fs_path = detail::path_text::from_utf8(env_path);
+            if (fs_path.empty()) {
+                return adb_result<std::string>::failure(
+                    adb_error::adb_path_invalid,
+                    "环境变量 MYLIB_ADB_PATH 指向的路径编码非法: " + env_path);
+            }
+            if (!is_regular_file_path(fs_path)) {
+                return adb_result<std::string>::failure(
+                    adb_error::adb_path_invalid,
+                    "环境变量 MYLIB_ADB_PATH 指向的路径无效: " + env_path);
+            }
+            const std::string resolved = detail::path_text::to_utf8(fs_path);
+            if (resolved.empty()) {
+                return adb_result<std::string>::failure(
+                    adb_error::adb_path_invalid,
+                    "环境变量 MYLIB_ADB_PATH 路径无法转换为 UTF-8: " + env_path);
+            }
+            print(MES::_log, "<adb> 使用环境变量 MYLIB_ADB_PATH: " + resolved);
+            return adb_result<std::string>::success(resolved);
+        }
+
+        // 3) PATH 搜索（PATH 在 Windows 下以宽字符读取，不经过窄串转换）
+        for (const auto& dir : search_path_entries()) {
+            const std::filesystem::path candidate = dir / k_adb_exe_name;
+            if (is_regular_file_path(candidate)) {
+                const std::string resolved = detail::path_text::to_utf8(candidate);
+                if (resolved.empty()) {
+                    continue;
+                }
+                print(MES::_log, "<adb> 在 PATH 中找到 adb: " + resolved);
+                return adb_result<std::string>::success(resolved);
+            }
+        }
+    } catch (const std::filesystem::filesystem_error& e) {
+        return adb_result<std::string>::failure(
+            adb_error::adb_path_invalid,
+            "adb 路径解析失败（文件系统异常）: " + std::string(e.what()));
+    } catch (const std::exception& e) {
+        return adb_result<std::string>::failure(
+            adb_error::internal_error, "adb 路径解析失败: " + std::string(e.what()));
+    } catch (...) {
+        return adb_result<std::string>::failure(adb_error::internal_error,
+                                                "adb 路径解析失败（未知异常）");
     }
 
     return adb_result<std::string>::failure(

@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -161,6 +162,13 @@ std::string get_env(const char* name) {
     return value == nullptr ? std::string() : std::string(value);
 }
 
+#ifdef _WIN32
+/// 以宽字符写入环境变量（模拟父进程/命令行传入；不经 CRT 的 locale 相关窄→宽转换）
+bool set_env_wide(const char* name, const std::string& utf8_value) {
+    return _wputenv_s(utf8_to_wide(name).c_str(), utf8_to_wide(utf8_value).c_str()) == 0;
+}
+#endif
+
 /// 保存/恢复环境变量（测试结束自动还原）
 class env_guard {
 public:
@@ -193,6 +201,13 @@ private:
     std::string old_value_;
 };
 
+/// UTF-8 文本 → path（测试侧构造用；与库侧 path_from_utf8 的严格/回退语义不同，
+/// 这里只在已知合法 UTF-8 时使用）
+std::filesystem::path path_of_utf8(const std::string& utf8);
+
+/// base 目录 + UTF-8 文件名（T10：禁止窄串直接构造 path，避免依赖当前 C locale）
+std::filesystem::path join_utf8(const std::filesystem::path& base, const std::string& utf8_name);
+
 /// 唯一的临时目录（析构时清理）
 class temp_dir {
 public:
@@ -218,7 +233,7 @@ public:
 
     /// 生成一个普通文件（内容任意），返回路径
     std::filesystem::path make_file(const std::string& name, const std::string& content) const {
-        const auto file = path_ / name;
+        const auto file = join_utf8(path_, name);
         std::ofstream stream(file, std::ios::binary);
         stream.write(content.data(), static_cast<std::streamsize>(content.size()));
         stream.close();
@@ -233,11 +248,54 @@ private:
 constexpr const char* k_adb_exe_name = "adb.exe";
 constexpr const char* k_posix_shell_name = "sh.exe";
 constexpr char k_path_separator = ';';
+/// Windows 宽字符 adb 名（T10：中文目录下构造路径时避免窄串→宽串的 locale 依赖）
+constexpr const wchar_t* k_adb_exe_name_w = L"adb.exe";
 #else
 constexpr const char* k_adb_exe_name = "adb";
 constexpr const char* k_posix_shell_name = "sh";
 constexpr char k_path_separator = ':';
 #endif
+
+std::filesystem::path path_of_utf8(const std::string& utf8) {
+#ifdef _WIN32
+    return std::filesystem::path(utf8_to_wide(utf8));
+#else
+    return std::filesystem::path(utf8);
+#endif
+}
+
+std::filesystem::path join_utf8(const std::filesystem::path& base, const std::string& utf8_name) {
+    return base / path_of_utf8(utf8_name);
+}
+
+/**
+ * @brief 进程内临时切换 C locale（T10：复现 console.cpp 的 setlocale(LC_ALL,"zh_CN.UTF-8")）
+ * @details 析构恢复进入前的 locale（正常为 "C"），避免影响其它用例的数值格式化。
+ *          setlocale 失败（某些 UCRT 裁剪版不支持 UTF-8 locale）时 active() 为 false。
+ */
+class locale_guard {
+public:
+    explicit locale_guard(const char* name) {
+        const char* current = std::setlocale(LC_ALL, nullptr);
+        if (current != nullptr) {
+            previous_ = current;
+        }
+        active_ = std::setlocale(LC_ALL, name) != nullptr;
+    }
+
+    ~locale_guard() {
+        std::setlocale(LC_ALL, previous_.empty() ? "C" : previous_.c_str());
+    }
+
+    locale_guard(const locale_guard&) = delete;
+    locale_guard& operator=(const locale_guard&) = delete;
+
+    bool active() const { return active_; }
+
+private:
+    std::string previous_;
+    bool active_ = false;
+};
 
 /// 在 PATH 中查找可执行文件名，未找到返回空串
 std::string find_in_path(const std::string& name) {
@@ -354,6 +412,117 @@ DEBUG_TEST(adb_config, path_resolution_priority) {
     DEBUG_EXPECT_TRUE(validate_adb_executable(fake_utf8).ok());
     DEBUG_EXPECT_FALSE(validate_adb_executable(missing).ok());
     DEBUG_EXPECT_FALSE(validate_adb_executable("").ok());
+}
+
+// ============================================================================
+// T10：adb 路径解析健壮化（UTF-8 locale + 非 ASCII / 非法编码字节）
+// ============================================================================
+
+// T10：进程内 locale 已被设为 UTF-8（console.cpp 首条 MES 日志即会如此）时，
+// 非 ASCII 的 adb 路径必须正常解析，不得抛异常终止进程。
+DEBUG_TEST(adb_config, non_ascii_path_survives_utf8_locale) {
+    temp_dir tmp;
+    std::error_code ec;
+    const auto chinese_dir = tmp.path() / L"adb中文";
+    std::filesystem::create_directories(chinese_dir, ec);
+    DEBUG_ASSERT_FALSE(static_cast<bool>(ec));
+
+    // 把测试程序自身复制成「中文目录下的 adb.exe」：既是普通文件，也能充当 fake adb
+    const auto adb_exe = chinese_dir / k_adb_exe_name_w;
+    std::filesystem::copy_file(path_of_utf8(g_self_exe), adb_exe,
+                               std::filesystem::copy_options::overwrite_existing, ec);
+    DEBUG_ASSERT_FALSE(static_cast<bool>(ec));
+
+    const std::string adb_utf8 = to_utf8(adb_exe);
+    DEBUG_ASSERT_TRUE(!adb_utf8.empty());
+    const bool has_non_ascii = std::any_of(adb_utf8.begin(), adb_utf8.end(), [](char ch) {
+        return static_cast<unsigned char>(ch) >= 0x80;
+    });
+    DEBUG_ASSERT_TRUE(has_non_ascii);
+
+    env_guard adb_env("MYLIB_ADB_PATH");
+    set_env("MYLIB_ADB_PATH", "");
+
+    locale_guard locale_utf8("zh_CN.UTF-8");
+    if (!locale_utf8.active()) {
+        print_skip("当前 CRT 不支持 zh_CN.UTF-8 locale，跳过非 ASCII 路径用例");
+        return;
+    }
+
+    // 1) 环境变量 MYLIB_ADB_PATH（UTF-8 文本），在 UTF-8 locale 下解析。
+    //    用 _wputenv_s 写入宽环境：模拟父进程/命令行传入（不经 CRT 的 locale 相关窄→宽转换）。
+#ifdef _WIN32
+    DEBUG_ASSERT_TRUE(set_env_wide("MYLIB_ADB_PATH", adb_utf8));
+#else
+    set_env("MYLIB_ADB_PATH", adb_utf8);
+#endif
+    auto resolved = resolve_adb_path("");
+    DEBUG_ASSERT_TRUE(resolved.ok());
+    DEBUG_EXPECT_STREQ(resolved.value().c_str(), adb_utf8.c_str());
+    set_env("MYLIB_ADB_PATH", "");
+
+    // 2) 显式 UTF-8 路径
+    resolved = resolve_adb_path(adb_utf8);
+    DEBUG_ASSERT_TRUE(resolved.ok());
+    DEBUG_EXPECT_STREQ(resolved.value().c_str(), adb_utf8.c_str());
+    DEBUG_EXPECT_TRUE(validate_adb_executable(adb_utf8).ok());
+    const auto resolved_path = path_of_utf8(resolved.value());
+    DEBUG_EXPECT_TRUE(std::filesystem::exists(resolved_path, ec) && !ec);
+    DEBUG_EXPECT_TRUE(std::filesystem::is_regular_file(resolved_path, ec) && !ec);
+
+    // 3) ANSI（CP_ACP）字节路径：T9 现场——argv / GetCommandLineA 给的是 ACP 字节，
+    //    对 UTF-8 是非法序列；修复前会落到「窄串直接构造 path」的回退分支并抛异常。
+    const std::string adb_acp = wide_to_acp(utf8_to_wide(adb_utf8));
+    DEBUG_ASSERT_TRUE(!adb_acp.empty());
+    resolved = resolve_adb_path(adb_acp);
+    DEBUG_ASSERT_TRUE(resolved.ok());
+    DEBUG_EXPECT_STREQ(resolved.value().c_str(), adb_utf8.c_str());
+    DEBUG_EXPECT_TRUE(validate_adb_executable(adb_acp).ok());
+
+    // 4) adb_client 走同一解析链路，并用 fake adb（测试程序自身）跑一次 connect，
+    //    确认非 ASCII 路径能真正传递到子进程命令行（ProcessPipe 的 UTF-8 → 宽字符）
+    session_options client_options;
+    client_options.adb_path = adb_acp;
+    adb_client client(client_options);
+    auto connected = client.connect("127.0.0.1:16480");
+    DEBUG_EXPECT_TRUE(connected.ok());
+}
+
+// T10：非法编码字节必须返回 adb_path_invalid，而不是让 filesystem_error 逃逸。
+DEBUG_TEST(adb_config, invalid_utf8_bytes_rejected) {
+    locale_guard locale_utf8("zh_CN.UTF-8");
+    if (!locale_utf8.active()) {
+        print_skip("当前 CRT 不支持 zh_CN.UTF-8 locale，跳过非法编码用例");
+        return;
+    }
+
+    // 1) 纯非法字节（0x80 不是任何合法 UTF-8 / GBK 序列的起始）。
+    //    注：CP_ACP 宽松解码可能把它替换成 U+FFFD，此时路径不存在 → 仍返回 adb_path_invalid。
+    const std::string bad_bytes("\x80\x80", 2);
+    auto resolved = resolve_adb_path(bad_bytes);
+    DEBUG_EXPECT_FALSE(resolved.ok());
+    DEBUG_EXPECT_EQ(resolved.error(), adb_error::adb_path_invalid);
+    // T10/P3：错误文本必须能区分「解码被拒」与「路径不存在」，且不得为空（日志可诊断）
+    DEBUG_EXPECT_FALSE(resolved.message().empty());
+    const bool decode_rejected = resolved.message().find("编码非法") != std::string::npos;
+    const bool path_missing = resolved.message().find("无效") != std::string::npos ||
+                              resolved.message().find("不存在") != std::string::npos;
+    DEBUG_EXPECT_TRUE(decode_rejected != path_missing);
+    DEBUG_EXPECT_FALSE(validate_adb_executable(bad_bytes).ok());
+
+    // 2) 截断的多字节序列（"中" 的前两个字节）
+    const std::string truncated("\xE4\xB8", 2);
+    auto truncated_checked = validate_adb_executable(truncated);
+    DEBUG_EXPECT_FALSE(truncated_checked.ok());
+    if (!truncated_checked.ok()) {
+        DEBUG_EXPECT_EQ(truncated_checked.error(), adb_error::adb_path_invalid);
+        DEBUG_EXPECT_TRUE(truncated_checked.message().find("编码非法") != std::string::npos ||
+                          truncated_checked.message().find("不存在") != std::string::npos);
+    }
+
+    // 3) 非法编码 + 空串边界：空串仍是既有语义（路径为空）
+    DEBUG_EXPECT_FALSE(validate_adb_executable("").ok());
+    DEBUG_EXPECT_EQ(validate_adb_executable("").error(), adb_error::adb_path_invalid);
 }
 
 DEBUG_TEST(adb_serial, whitelist) {
@@ -6845,6 +7014,7 @@ struct fake_adb_env {
         env.set("MYLIB_ADB_FAKE_PULL_WRITE", "");
         env.set("MYLIB_ADB_FAKE_INSTALL_FAIL", "");
         env.set("MYLIB_ADB_FAKE_SHELL_PID", "");
+        env.set("MYLIB_ADB_FAKE_ARGV_DUMP", "");
     }
 
     /// fake adb 可执行文件路径（测试程序自身）
@@ -7091,6 +7261,67 @@ DEBUG_TEST(adb_facade, argv_push_pull_install) {
     auto install_no_replace = detail::make_install_argv("s", "E:/tmp/app.apk", false);
     DEBUG_ASSERT_TRUE(install_no_replace.ok());
     expect_argv(install_no_replace.value(), {"-s", "s", "install", "E:/tmp/app.apk"});
+}
+
+// ----------------------------------------------------------------------------
+// T10/P2：ACP 字节本地路径 → adb argv 必须是 UTF-8（本地校验与 adb 打开同一文件）
+// ----------------------------------------------------------------------------
+
+DEBUG_TEST(adb_facade, acp_local_path_argv_is_utf8) {
+#ifdef _WIN32
+    // 复现条件：系统 ACP=936——UTF-8 中文路径转 ACP 得到 GBK 字节（对 UTF-8 非法），
+    // 这正是 argv/GetCommandLineA 交给库的「原始字节」形态。
+    if (GetACP() != 936) {
+        print_skip("adb_facade.acp_local_path_argv_is_utf8: 系统 ACP 非 936，跳过 ACP 字节用例");
+        return;
+    }
+    fake_adb_env fixture;
+    temp_dir tmp;
+
+    // 本地真实中文文件：UTF-8 文本 → ACP(GBK) 字节
+    const auto local = tmp.make_file("推送 文件.txt", "p2-content");
+    const std::string local_utf8 = to_utf8(local);
+    const std::string local_acp = wide_to_acp(utf8_to_wide(local_utf8));
+    DEBUG_ASSERT_TRUE(!local_acp.empty());
+    DEBUG_EXPECT_TRUE(local_acp != local_utf8);
+    DEBUG_EXPECT_TRUE(local_acp.find("\xEF\xBF\xBD") == std::string::npos);
+
+    // 1) argv 层：本地路径归一化为 UTF-8；远端（设备侧）路径保持原样
+    const std::string remote = "/data/local/tmp/中文 远端.txt";
+    auto push = detail::make_push_argv("s", local_acp, remote);
+    DEBUG_ASSERT_TRUE(push.ok());
+    expect_argv(push.value(), {"-s", "s", "push", local_utf8, remote});
+    auto pull = detail::make_pull_argv("s", remote, local_acp);
+    DEBUG_ASSERT_TRUE(pull.ok());
+    expect_argv(pull.value(), {"-s", "s", "pull", remote, local_utf8});
+    auto install = detail::make_install_argv("s", local_acp, true);
+    DEBUG_ASSERT_TRUE(install.ok());
+    expect_argv(install.value(), {"-s", "s", "install", "-r", local_utf8});
+
+    // 2) 门面 + 子进程全链路：fake adb 记录 CreateProcessW 收到的命令行。
+    //    修复前 argv 是 GBK 原始字节 → process_pipe 按 UTF-8 解释 → adb 收到 U+FFFD。
+    const std::string dump = to_utf8(tmp.path() / "argv_dump.txt");
+    fixture.env.set("MYLIB_ADB_FAKE_ARGV_DUMP", dump);
+    fixture.env.set("MYLIB_ADB_FAKE_PULL_WRITE", "1");
+
+    auto session = make_fake_session();
+    DEBUG_ASSERT_TRUE(session->bind().ok());
+    auto pushed = session->push(local_acp, remote);
+    DEBUG_EXPECT_TRUE(pushed.ok());
+    const auto pulled_path = join_utf8(tmp.path(), "拉回 文件.txt");
+    auto pulled = session->pull(remote, wide_to_acp(utf8_to_wide(to_utf8(pulled_path))));
+    DEBUG_EXPECT_TRUE(pulled.ok());
+    DEBUG_EXPECT_TRUE(std::filesystem::exists(pulled_path));
+
+    const std::string dumped = read_all_bytes(path_of_utf8(dump));
+    std::cout << "[  ARGV   ] adb_facade acp push/pull command lines:\n" << dumped;
+    DEBUG_EXPECT_TRUE(dumped.find(local_utf8) != std::string::npos);
+    DEBUG_EXPECT_TRUE(dumped.find(to_utf8(pulled_path)) != std::string::npos);
+    DEBUG_EXPECT_TRUE(dumped.find("\xEF\xBF\xBD") == std::string::npos); // 无 U+FFFD
+    DEBUG_EXPECT_TRUE(dumped.find(local_acp) == std::string::npos);      // 无 ACP 原始字节
+#else
+    print_skip("adb_facade.acp_local_path_argv_is_utf8: 仅 Windows ACP 场景");
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -7405,6 +7636,36 @@ DEBUG_TEST(adb_facade, transfer_and_install_paths) {
         DEBUG_EXPECT_EQ(missing_push.error(), adb_error::invalid_argument);
         DEBUG_EXPECT_TRUE(missing_push.message().find("本地路径不存在") != std::string::npos);
     }
+
+    // T10/P2+P3：本地路径失败路径（空串 / ACP 字节的中文不存在路径）→ 失败但绝不崩，
+    // 错误码仍是 invalid_argument；ACP 字节的路径在 message 里以 UTF-8 呈现（无乱码）。
+    auto empty_push = session->push("", "/data/local/tmp/x.txt");
+    DEBUG_EXPECT_FALSE(empty_push.ok());
+    if (!empty_push.ok()) {
+        DEBUG_EXPECT_EQ(empty_push.error(), adb_error::invalid_argument);
+        DEBUG_EXPECT_TRUE(empty_push.message().find("本地路径为空") != std::string::npos);
+    }
+    auto empty_pull = session->pull("/data/local/tmp/x.txt", "");
+    DEBUG_EXPECT_FALSE(empty_pull.ok());
+    if (!empty_pull.ok()) {
+        DEBUG_EXPECT_EQ(empty_pull.error(), adb_error::invalid_argument);
+        DEBUG_EXPECT_TRUE(empty_pull.message().find("本地路径为空") != std::string::npos);
+    }
+#ifdef _WIN32
+    if (GetACP() == 936) {
+        const std::string missing_utf8 = to_utf8(join_utf8(tmp.path(), "缺失 文件.txt"));
+        const std::string missing_acp = wide_to_acp(utf8_to_wide(missing_utf8));
+        DEBUG_ASSERT_TRUE(!missing_acp.empty());
+        auto acp_missing = session->push(missing_acp, "/data/local/tmp/x.txt");
+        DEBUG_EXPECT_FALSE(acp_missing.ok());
+        if (!acp_missing.ok()) {
+            DEBUG_EXPECT_EQ(acp_missing.error(), adb_error::invalid_argument);
+            DEBUG_EXPECT_TRUE(acp_missing.message().find("本地路径不存在") != std::string::npos);
+            // describe_path 已把 ACP 字节归一为 UTF-8（日志/错误文本无乱码）
+            DEBUG_EXPECT_TRUE(acp_missing.message().find("缺失 文件.txt") != std::string::npos);
+        }
+    }
+#endif
 
     // push 失败：stderr 摘要进 message（nonzero_exit）
     fixture.env.set("MYLIB_ADB_FAKE_PUSH_FAIL", "1");
@@ -7774,6 +8035,33 @@ DEBUG_TEST(adb_facade, device_session_smoke) {
     auto removed = session->shell({"rm", "-f", remote});
     DEBUG_EXPECT_TRUE(removed.ok());
 
+    // 5b) T10/P2 端到端：中文本地路径（ACP 字节形态）真实 push → pull 回来对比内容。
+    //     修复前 argv 是 GBK 原始字节 → process_pipe 按 UTF-8 解释 → adb 报「文件不存在」。
+#ifdef _WIN32
+    if (GetACP() == 936) {
+        const auto cn_local = tmp.make_file("中文 推送.txt", "mylib-t10-acp-push-content");
+        const std::string cn_local_utf8 = to_utf8(cn_local);
+        const std::string cn_local_acp = wide_to_acp(utf8_to_wide(cn_local_utf8));
+        const std::string cn_remote =
+            "/data/local/tmp/mylib_t10_acp_" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt";
+        auto cn_pushed = session->push(cn_local_acp, cn_remote);
+        DEBUG_EXPECT_TRUE(cn_pushed.ok());
+        const auto cn_pulled_path = join_utf8(tmp.path(), "中文 拉回.txt");
+        auto cn_pulled = session->pull(cn_remote,
+                                       wide_to_acp(utf8_to_wide(to_utf8(cn_pulled_path))));
+        DEBUG_EXPECT_TRUE(cn_pulled.ok());
+        const std::string cn_content = read_all_bytes(cn_pulled_path);
+        std::cout << "[  DEVICE  ] adb_facade ACP push/pull: local_utf8_bytes="
+                  << cn_local_utf8.size() << " local_acp_bytes=" << cn_local_acp.size()
+                  << " pulled_bytes=" << cn_content.size()
+                  << " identical=" << (cn_content == "mylib-t10-acp-push-content") << "\n";
+        DEBUG_EXPECT_STREQ(cn_content.c_str(), "mylib-t10-acp-push-content");
+        auto cn_removed = session->shell({"rm", "-f", cn_remote});
+        DEBUG_EXPECT_TRUE(cn_removed.ok());
+    }
+#endif
+
     // 6) install 不存在的 APK：明确失败（invalid_argument，不进入 adb）
     const std::string missing_apk = to_utf8(tmp.path() / "missing.apk");
     auto install_failed = session->install(missing_apk);
@@ -7855,6 +8143,46 @@ std::string raw_env_value(const char* name) {
     const char* value = std::getenv(name);
     return value == nullptr ? std::string() : std::string(value);
 }
+
+#ifdef _WIN32
+/**
+ * @brief fake adb 侧记录 CreateProcessW 实际收到的完整命令行（宽字符 → UTF-8）
+ * @details 用途（T10/P2）：断言库交给 adb 的 argv 已是 UTF-8。取 GetCommandLineW 而非
+ *          CRT argv（后者会按 ACP 转回窄字符，掩盖「UTF-8 是否传对」这一事实）。
+ *          输出文件由 MYLIB_ADB_FAKE_ARGV_DUMP 指定（测试临时目录，ASCII 路径）。
+ */
+void dump_fake_command_line(const char* tag) {
+    const std::string path = raw_env_value("MYLIB_ADB_FAKE_ARGV_DUMP");
+    if (path.empty()) {
+        return;
+    }
+    const wchar_t* raw = ::GetCommandLineW();
+    if (raw == nullptr) {
+        return;
+    }
+    const std::wstring wide(raw);
+    if (wide.empty()) {
+        return;
+    }
+    const int len = ::WideCharToMultiByte(CP_UTF8, 0, wide.c_str(),
+                                          static_cast<int>(wide.size()), nullptr, 0, nullptr,
+                                          nullptr);
+    if (len <= 0) {
+        return;
+    }
+    std::string utf8(static_cast<std::size_t>(len), '\0');
+    if (::WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
+                              utf8.data(), len, nullptr, nullptr) <= 0) {
+        return;
+    }
+    std::ofstream out(path, std::ios::app | std::ios::binary);
+    if (out) {
+        out << tag << "\t" << utf8 << "\n";
+    }
+}
+#else
+void dump_fake_command_line(const char*) {}
+#endif
 
 /**
  * @brief 持久 shell 循环（--fake-shell / --fake-shell-noisy / fake adb 的 shell 命令共用）
@@ -8018,6 +8346,7 @@ int fake_adb_main(int argc, char** argv) {
         return 0;
     }
     if (command == "push") {
+        dump_fake_command_line("push");
         if (flag_enabled("MYLIB_ADB_FAKE_PUSH_FAIL")) {
             std::cerr << "adb: error: failed to copy '" << (rest.size() > 0 ? rest[0] : "?")
                       << "' to '" << (rest.size() > 1 ? rest[1] : "?")
@@ -8029,6 +8358,7 @@ int fake_adb_main(int argc, char** argv) {
         return 0;
     }
     if (command == "pull") {
+        dump_fake_command_line("pull");
         if (flag_enabled("MYLIB_ADB_FAKE_PULL_FAIL")) {
             std::cerr << "adb: error: failed to stat remote object '"
                       << (rest.size() > 0 ? rest[0] : "?") << "': No such file or directory\n";
@@ -8043,6 +8373,7 @@ int fake_adb_main(int argc, char** argv) {
         return 0;
     }
     if (command == "install") {
+        dump_fake_command_line("install");
         if (flag_enabled("MYLIB_ADB_FAKE_INSTALL_FAIL")) {
             std::cerr << "adb: failed to install " << (rest.empty() ? "?" : rest.back())
                       << ": Failure [INSTALL_FAILED_INVALID_APK]\n";

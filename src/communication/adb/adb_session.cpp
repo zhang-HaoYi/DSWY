@@ -7,6 +7,7 @@
 #include "communication/adb/adb_client.hpp"
 #include "communication/adb/detail/escape.hpp"
 #include "communication/adb/detail/transport.hpp"
+#include "detail/path_text.hpp"
 #include "message/print.hpp"
 
 #include <algorithm>
@@ -118,28 +119,72 @@ bool contains_ci(const std::string& text, const char* needle) {
     return false;
 }
 
-/// UTF-8 字符串 → 文件系统路径（Windows 显式 UTF-8 解码；非法 UTF-8 退回窄字符解释）
-std::filesystem::path path_from_utf8(const std::string& utf8) {
-    if (utf8.empty()) {
-        return {};
+/// 本地路径文本 → 与本地校验同一文件的 UTF-8 文本（T10/P2）
+/// 本地存在性校验走 resolve_local_path()（UTF-8 → CP_ACP 回退归一），但 argv 由
+/// process_pipe 按 CP_UTF8 解释后 CreateProcessW；若把 ACP 原始字节直接交给 argv，
+/// adb 收到的是 U+FFFD（控制台 ACP=936 + GBK 中文路径时「文件不存在」）。
+/// 因此 argv 使用同一份归一化 path 转回 UTF-8，保证「校验的文件」=「adb 打开的文件」。
+/// 远端（设备侧）路径不经过本函数。
+std::string local_path_argv_text(const std::string& text) {
+    if (text.empty()) {
+        return text;
     }
-#ifdef _WIN32
-    const int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.c_str(),
-                                        static_cast<int>(utf8.size()), nullptr, 0);
-    if (len <= 0) {
-        return std::filesystem::path(utf8);
+    const std::filesystem::path local_path = detail::path_text::from_utf8(text);
+    if (local_path.empty()) {
+        return text; // 编码非法：保留原文，由调用方本地校验返回 invalid_argument
     }
-    std::wstring wide(static_cast<std::size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), wide.data(), len);
-    return std::filesystem::path(wide);
-#else
-    return std::filesystem::path(utf8);
-#endif
+    const std::string utf8 = detail::path_text::to_utf8(local_path);
+    return utf8.empty() ? text : utf8;
 }
 
-/// 路径清洗后的描述（错误 message 用）
+/// 路径清洗后的描述（错误 message 用；T10/P2：统一输出 UTF-8，避免 ACP 字节在日志里乱码）
 std::string describe_path(const std::string& path) {
-    return path.empty() ? std::string("<空路径>") : path;
+    if (path.empty()) {
+        return "<空路径>";
+    }
+    const std::filesystem::path local_path = detail::path_text::from_utf8(path);
+    if (!local_path.empty()) {
+        const std::string utf8 = detail::path_text::to_utf8(local_path);
+        if (!utf8.empty()) {
+            return utf8;
+        }
+    }
+    return path;
+}
+
+/// 本地路径解析（T10：编码走 detail/path_text，失败返回错误而非抛出）
+adb_result<std::filesystem::path> resolve_local_path(const std::string& text, const char* what) {
+    try {
+        std::filesystem::path local_path = detail::path_text::from_utf8(text);
+        if (local_path.empty()) {
+            return adb_result<std::filesystem::path>::failure(
+                adb_error::invalid_argument,
+                std::string(what) + "路径编码非法: " + describe_path(text));
+        }
+        return adb_result<std::filesystem::path>::success(std::move(local_path));
+    } catch (const std::filesystem::filesystem_error& e) {
+        return adb_result<std::filesystem::path>::failure(
+            adb_error::invalid_argument,
+            std::string(what) + "路径解析失败: " + describe_path(text) + " (" + e.what() + ")");
+    } catch (const std::exception& e) {
+        return adb_result<std::filesystem::path>::failure(
+            adb_error::invalid_argument,
+            std::string(what) + "路径解析失败: " + describe_path(text) + " (" + e.what() + ")");
+    }
+}
+
+/// 本地路径是否存在（不抛异常）
+bool local_path_exists(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return false;
+    }
+    try {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(path, ec);
+        return exists && !ec;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 } // namespace
@@ -239,7 +284,9 @@ std::vector<std::string> make_shell_session_argv(const std::string& serial, bool
 adb_result<std::vector<std::string>> make_push_argv(const std::string& serial,
                                                    const std::string& local,
                                                    const std::string& remote) {
-    auto local_checked = validate_argv_token(local);
+    // 本地路径统一归一化后再进 argv（远端设备路径保持原样）
+    const std::string local_utf8 = local_path_argv_text(local);
+    auto local_checked = validate_argv_token(local_utf8);
     if (!local_checked.ok()) {
         return adb_result<std::vector<std::string>>::failure(
             local_checked.error(), "push 本地路径非法: " + local_checked.message());
@@ -251,7 +298,7 @@ adb_result<std::vector<std::string>> make_push_argv(const std::string& serial,
     }
     std::vector<std::string> args = adb_device_prefix(serial);
     args.emplace_back("push");
-    args.push_back(local);
+    args.push_back(local_utf8);
     args.push_back(remote);
     return adb_result<std::vector<std::string>>::success(std::move(args));
 }
@@ -264,7 +311,9 @@ adb_result<std::vector<std::string>> make_pull_argv(const std::string& serial,
         return adb_result<std::vector<std::string>>::failure(
             remote_checked.error(), "pull 远端路径非法: " + remote_checked.message());
     }
-    auto local_checked = validate_argv_token(local);
+    // 本地路径统一归一化后再进 argv（远端设备路径保持原样）
+    const std::string local_utf8 = local_path_argv_text(local);
+    auto local_checked = validate_argv_token(local_utf8);
     if (!local_checked.ok()) {
         return adb_result<std::vector<std::string>>::failure(
             local_checked.error(), "pull 本地路径非法: " + local_checked.message());
@@ -272,13 +321,15 @@ adb_result<std::vector<std::string>> make_pull_argv(const std::string& serial,
     std::vector<std::string> args = adb_device_prefix(serial);
     args.emplace_back("pull");
     args.push_back(remote);
-    args.push_back(local);
+    args.push_back(local_utf8);
     return adb_result<std::vector<std::string>>::success(std::move(args));
 }
 
 adb_result<std::vector<std::string>> make_install_argv(const std::string& serial,
                                                       const std::string& apk, bool replace) {
-    auto apk_checked = validate_argv_token(apk);
+    // 本地 APK 路径统一归一化后再进 argv（远端口令式参数不受影响）
+    const std::string apk_utf8 = local_path_argv_text(apk);
+    auto apk_checked = validate_argv_token(apk_utf8);
     if (!apk_checked.ok()) {
         return adb_result<std::vector<std::string>>::failure(apk_checked.error(),
                                                              "install APK 路径非法: " +
@@ -289,7 +340,7 @@ adb_result<std::vector<std::string>> make_install_argv(const std::string& serial
     if (replace) {
         args.emplace_back("-r");
     }
-    args.push_back(apk);
+    args.push_back(apk_utf8);
     return adb_result<std::vector<std::string>>::success(std::move(args));
 }
 
@@ -816,9 +867,11 @@ struct adb_session::Impl {
         if (local.empty()) {
             return fail_void(adb_error::invalid_argument, "push 本地路径为空");
         }
-        const std::filesystem::path local_path = path_from_utf8(local);
-        std::error_code ec;
-        if (!std::filesystem::exists(local_path, ec) || ec) {
+        auto local_path = resolve_local_path(local, "push 本地");
+        if (!local_path.ok()) {
+            return fail_void(local_path.error(), local_path.message());
+        }
+        if (!local_path_exists(local_path.value())) {
             return fail_void(adb_error::invalid_argument,
                              "push 本地路径不存在: " + describe_path(local));
         }
@@ -850,8 +903,11 @@ struct adb_session::Impl {
             return fail_void(args.error(), args.message());
         }
         // 本模块选择「自动创建本地父目录」；关闭时缺失父目录直接报错（见头文件说明）
-        const std::filesystem::path local_path = path_from_utf8(local);
-        const std::filesystem::path parent = local_path.parent_path();
+        auto local_path = resolve_local_path(local, "pull 本地");
+        if (!local_path.ok()) {
+            return fail_void(local_path.error(), local_path.message());
+        }
+        const std::filesystem::path parent = local_path.value().parent_path();
         std::error_code ec;
         if (!parent.empty() && !std::filesystem::exists(parent, ec)) {
             if (!transfer.create_parent_dirs) {
@@ -882,13 +938,17 @@ struct adb_session::Impl {
         if (apk.empty()) {
             return fail_void(adb_error::invalid_argument, "install APK 路径为空");
         }
-        const std::filesystem::path apk_path = path_from_utf8(apk);
-        std::error_code ec;
-        if (!std::filesystem::exists(apk_path, ec) || ec) {
+        auto apk_path = resolve_local_path(apk, "install APK ");
+        if (!apk_path.ok()) {
+            return fail_void(apk_path.error(), apk_path.message());
+        }
+        if (!local_path_exists(apk_path.value())) {
             return fail_void(adb_error::invalid_argument,
                              "install APK 不存在: " + describe_path(apk));
         }
-        if (!std::filesystem::is_regular_file(apk_path, ec) || ec) {
+        std::error_code ec;
+        const bool regular = std::filesystem::is_regular_file(apk_path.value(), ec);
+        if (!regular || ec) {
             return fail_void(adb_error::invalid_argument,
                              "install APK 不是普通文件: " + describe_path(apk));
         }
