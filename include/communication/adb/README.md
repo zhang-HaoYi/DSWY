@@ -18,7 +18,13 @@
 设计要点：
 
 - **库本体不解码**：H.264/H.265 只切 NAL、封装 envelope、交付原始码流；解码只存在于测试程序
-  `tests/communication/adb/adb_stream_viewer.cpp`（ffmpeg 子进程 + OpenCV 显示）。**零 OpenCV 依赖**。
+  `tests/communication/adb/adb_stream_viewer.cpp` 与综合 demo `tests/communication/adb/adb_demo.cpp`
+  （两者共用 `tests/communication/adb/adb_decode_pipe.hpp`：ffmpeg 子进程 + OpenCV 显示）。**库本体零 OpenCV 依赖**。
+- **测试程序的采集尺寸自适应**（属测试程序行为，库不改）：`adb_demo --showscreen` 与 `adb_stream_viewer`
+  默认取设备当前显示几何（`dumpsys window displays` 的 `cur=WxH`）的同朝向等比缩小尺寸（竖屏 720×1280 /
+  横屏 1280×720，长边 1280），旋转后重启屏幕流并重建 ffmpeg 管线（rawvideo 切帧尺寸固定），窗口按帧真实
+  比例 resize（窗口层面缩放，画布里不补黑边）。固定竖屏尺寸会让 `screenrecord` 把横屏内容缩放后信箱化，
+  即「9:16 + 大黑框 + 缩小 16:9」的根因。
 - **三层结构**：上层分发层（`adb_client`/`adb_session`/`screen_stream`/`touch_input`/`ui_inspector`，
   组合而非继承，无虚基类、不注册进 communicate 分发）→ 中层协议层
   （`detail/envelope`、`detail/nal`、`detail/screenrecord_backend`、`detail/stream_state`、
@@ -89,7 +95,7 @@ include/communication/adb/
     └── ...                 # escape / touch_device / touch_encoder / ui_xml
 
 src/communication/adb/      # 同名实现（*.cpp + detail/*.cpp）
-tests/communication/adb/    # C14 观看程序 adb_stream_viewer.cpp（人工判据，非 ctest 门禁）
+tests/communication/adb/    # C14 观看程序 adb_stream_viewer.cpp + 综合 demo adb_demo.cpp（共用 adb_decode_pipe.hpp；采集尺寸按设备显示几何自适应；人工判据，非 ctest 门禁）
 ```
 
 ## 使用示例

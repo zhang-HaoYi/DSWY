@@ -7,16 +7,28 @@
  *   长跑稳定性（重启/看门狗/降级是否可见）；
  * - 每秒打印统计行（codec / seq / fps / restarts / drops / bytes），便于记录长跑数据。
  *
- * 解码只存在于本测试程序内（库本体不解码）：
+ * 解码只存在于本测试程序内（库本体不解码）；
+ * 解码管线（ffmpeg 子进程 / rawvideo 切帧）已抽到同目录 `adb_decode_pipe.hpp`，
+ * 本程序与综合 demo `adb_demo.cpp` 共用（抽取后行为不变）：
  * - H.264/H.265：NAL payload 写入 ffmpeg 子进程 stdin
  *   （`-f h264|hevc -i pipe:0 -an -f rawvideo -pix_fmt bgr24 -`；不要加 `-fflags nobuffer`，实测该参数会让 ffmpeg 不输出任何帧），
- *   从 stdout 按 W*H*3 切帧 → cv::Mat → cv::imshow；输出尺寸以
- *   `--width/--height` 为准（screenrecord --size 已按此采集）；
- * - 子进程由观看程序内 child_pipe 直连 CreateProcessW 启动（不经 comm::ProcessPipe，
+ *   从 stdout 按 W*H*3 切帧 → cv::Mat → cv::imshow；W*H 与 screenrecord --size 一致；
+ * - 子进程由共享头内的 child_pipe 直连 CreateProcessW 启动（不经 comm::ProcessPipe，
  *   后者启动 ffmpeg 时 start() 挂起）：stdout/stderr 读线程 + stdin 写线程限长写，
  *   写无进展超过 3s 判超时、stop() 先关 stdin 再 TerminateProcess 兜底，不会挂死；
  * - PNG：cv::imdecode 解 envelope payload；
  * - 未找到 OpenCV 时全部路径只统计不解码（不显示），用于无 GUI/无 OpenCV 的 smoke。
+ *
+ * 采集尺寸 / 显示比例（横竖屏自适应，默认开启）：
+ * - 默认不再固定 720x1280：启动时取设备当前显示几何（`dumpsys window displays` 的
+ *   `cur=WxH`），采集尺寸取它的同朝向等比缩小版（竖屏 720x1280 / 横屏 1280x720，长边
+ *   1280）。固定竖屏尺寸会让 screenrecord 把横屏内容缩放后信箱化（实测非黑像素只剩
+ *   30.71%）——即「9:16 + 大黑框 + 缩小 16:9」；缩小版与旧默认同量级，不牺牲帧率；
+ * - 后台线程按 1s 轮询显示几何，旋转/尺寸变化即 stop()+start() 重启屏幕流换采集尺寸，
+ *   旧 ffmpeg 管线先 stop()，新尺寸在首帧时重新 start（rawvideo 切帧尺寸随管线重建），
+ *   帧队列清空避免旧尺寸帧喂进新管线；窗口按帧真实比例 resize（窗口层面缩放，不加黑边）；
+ * - `--width/--height` 显式给出时保持旧的固定采集尺寸行为（不做尺寸自适应）；
+ * - 统计跨重启累计；`--no-display` 的只统计语义不变。
  *
  * 设备与 adb：
  * - 序列号：--serial/-s > 环境变量 MYLIB_ADB_TEST_DEVICE；adb 路径：--adb > MYLIB_ADB_PATH > PATH；
@@ -27,6 +39,7 @@
  * 在回调里只把 payload 拷进有界队列，解码/停止都在主线程，故安全。
  */
 
+#include "adb_decode_pipe.hpp"
 #include "communication/adb/adb_config.hpp"
 #include "communication/adb/envelope_view.hpp"
 #include "communication/adb/screen_stream.hpp"
@@ -41,6 +54,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -56,15 +70,9 @@
 #include <thread>
 #include <vector>
 
-#if defined(_WIN32)
-#include <windows.h>
-#endif
-
 using namespace std::chrono_literals;
 
 namespace {
-
-namespace fs = std::filesystem;
 
 // -----------------------------------------------------------------------------
 // 参数
@@ -76,8 +84,8 @@ struct viewer_options {
     int duration_sec = 200;                   ///< 默认 200s（>180s，覆盖 3 分钟时限判据）
     int stats_every_sec = 1;
     bool no_display = false;
-    int width = 720;
-    int height = 1280;
+    int width = 0;                            ///< 0 = 跟随设备显示几何（自适应）
+    int height = 0;                           ///< 0 = 跟随设备显示几何（自适应）
 };
 
 std::string env_or_empty(const char* name) {
@@ -95,7 +103,9 @@ void print_usage() {
         "      --codec auto|h264|h265|png  编码偏好（默认 auto：h264→h265→png）\n"
         "      --no-display            只统计不显示（CI 式 smoke）\n"
         "      --stats-every-sec <n>   统计行间隔秒（默认 1，0 = 不打印周期行）\n"
-        "      --width/--height <n>    采集与解码尺寸（默认 720x1280）\n"
+        "      --width/--height <n>    固定采集与解码尺寸（默认不传：跟随设备当前显示几何，\n"
+        "                              取同朝向等比缩小版，竖屏 720x1280 / 横屏 1280x720；\n"
+        "                              旋转自动重启换尺寸）\n"
         "  -h, --help                  打印本帮助\n";
 }
 
@@ -128,10 +138,10 @@ bool parse_args(int argc, char** argv, viewer_options& opt, bool& help) {
             opt.no_display = true;
         } else if (a == "--width") {
             if (!next(v)) return false;
-            opt.width = std::max(16, std::atoi(v.c_str()));
+            opt.width = std::max(0, std::atoi(v.c_str()));
         } else if (a == "--height") {
             if (!next(v)) return false;
-            opt.height = std::max(16, std::atoi(v.c_str()));
+            opt.height = std::max(0, std::atoi(v.c_str()));
         } else {
             std::cout << "[viewer] 未知参数: " << a << "\n";
             return false;
@@ -162,65 +172,6 @@ std::string run_quick(const std::string& exe, const std::vector<std::string>& ar
         }
     }
     pipe.stop();
-    return out;
-}
-
-// -----------------------------------------------------------------------------
-// ffmpeg 定位：res/bin/FFMPEG/ffmpeg.exe（工作目录 / 可执行目录及其祖先）> PATH
-// -----------------------------------------------------------------------------
-fs::path executable_dir() {
-#if defined(_WIN32)
-    wchar_t buf[MAX_PATH * 2] = {};
-    const DWORD n = ::GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
-    if (n > 0 && n < std::size(buf)) {
-        return fs::path(std::wstring(buf, n)).parent_path();
-    }
-#endif
-    return fs::current_path();
-}
-
-/// ffmpeg 候选：工作目录 / 可执行目录及其祖先的 res/bin/FFMPEG/ffmpeg.exe，再 PATH
-std::vector<std::string> resolve_ffmpeg_candidates() {
-    std::vector<std::string> out;
-    auto push_unique = [&out](const std::string& p) {
-        if (p.empty()) return;
-        for (const auto& x : out) {
-            if (x == p) return;
-        }
-        out.push_back(p);
-    };
-    std::vector<fs::path> roots;
-    roots.push_back(fs::current_path());
-    fs::path dir = executable_dir();
-    for (int i = 0; i < 8 && !dir.empty(); ++i) {
-        roots.push_back(dir);
-        fs::path parent = dir.parent_path();
-        if (parent == dir) break;
-        dir = parent;
-    }
-    for (const auto& root : roots) {
-        const fs::path candidate = root / "res" / "bin" / "FFMPEG" / "ffmpeg.exe";
-        std::error_code ec;
-        if (fs::is_regular_file(candidate, ec)) {
-            push_unique(candidate.string());
-        }
-    }
-    // PATH 搜索（Windows 分隔符 ';'）
-    const std::string path_env = env_or_empty("PATH");
-    std::size_t begin = 0;
-    while (begin <= path_env.size()) {
-        const std::size_t end = path_env.find(';', begin);
-        std::string item = path_env.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
-        if (!item.empty()) {
-            std::error_code ec;
-            fs::path candidate = fs::path(item) / "ffmpeg.exe";
-            if (fs::is_regular_file(candidate, ec)) {
-                push_unique(candidate.string());
-            }
-        }
-        if (end == std::string::npos) break;
-        begin = end + 1;
-    }
     return out;
 }
 
@@ -277,6 +228,12 @@ public:
         return dropped_;
     }
 
+    /// 清空待解码帧：几何重启后旧尺寸的帧不得喂进新解码管线
+    void clear() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        queue_.clear();
+    }
+
 private:
     std::size_t cap_;
     mutable std::mutex mutex_;
@@ -287,504 +244,37 @@ private:
 };
 
 // -----------------------------------------------------------------------------
-// 子进程管道（观看程序内自实现）
-//
-// 背景：comm::ProcessPipe 启动 ffmpeg 子进程时 start() 挂起不返回（库侧问题，
-// 本任务不改 communication core），故观看程序改为直连 CreateProcessW 三管道：
-//   - stdin/stdout/stderr 三根匿名管道，父进程侧句柄不继承，子进程侧继承；
-//   - stdout / stderr 各一个读线程（帧与诊断信息不与写操作争锁）；
-//   - stdin 一个写线程：PeekNamedPipe 探查可用空间后限长 WriteFile，
-//     连续 write_timeout_ms 无进展即判「写超时」并不再写（绝不阻塞主线程）；
-//   - stop()：置停止位 → join 写线程（其末尾关闭 stdin）→ 等进程 1.5s →
-//     TerminateProcess 兜底 → join 读线程；全路径有界，不会挂死。
-// POSIX 平台沿用原 ProcessPipe 路径（本任务只在 Windows 上判据）。
+// 显示：窗口按帧真实宽高比等比缩放（窗口层面缩放，画面本身不补黑边）
 // -----------------------------------------------------------------------------
-#if defined(_WIN32)
-namespace {
+#if defined(MYLIB_VIEWER_WITH_OPENCV)
+constexpr const char* k_window_name = "adb_stream_viewer";
 
-std::wstring to_wide(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) {
-        const int m = ::MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-        if (m <= 0) return std::wstring();
-        std::wstring out(static_cast<std::size_t>(m), L'\0');
-        ::MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), out.data(), m);
-        return out;
-    }
-    std::wstring out(static_cast<std::size_t>(n), L'\0');
-    ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
-
-/// Windows 命令行参数引用（CommandLineToArgvW 规则：反斜杠在引号前才翻倍）
-std::wstring quote_arg(const std::wstring& arg) {
-    if (arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) return arg;
-    std::wstring out = L"\"";
-    std::size_t backslashes = 0;
-    for (const wchar_t ch : arg) {
-        if (ch == L'\\') {
-            ++backslashes;
-        } else if (ch == L'"') {
-            out.append(backslashes * 2 + 1, L'\\');
-            backslashes = 0;
-            out.push_back(L'"');
-        } else {
-            out.append(backslashes, L'\\');
-            backslashes = 0;
-            out.push_back(ch);
-        }
-    }
-    out.append(backslashes * 2, L'\\');
-    out.push_back(L'"');
-    return out;
-}
-
-class child_pipe {
-public:
-    child_pipe() = default;
-    ~child_pipe() { stop(); }
-    child_pipe(const child_pipe&) = delete;
-    child_pipe& operator=(const child_pipe&) = delete;
-
-    void set_write_timeout_ms(int ms) { write_timeout_ms_ = ms; }
-
-    bool start(const std::string& exe, const std::vector<std::string>& args) {
-        if (running_) return true;
-        SECURITY_ATTRIBUTES sa{};
-        sa.nLength = sizeof(sa);
-        sa.bInheritHandle = TRUE;
-
-        HANDLE in_r = nullptr, in_w = nullptr, out_r = nullptr, out_w = nullptr, err_r = nullptr, err_w = nullptr;
-        auto close_all = [&] {
-            for (HANDLE* h : {&in_r, &in_w, &out_r, &out_w, &err_r, &err_w}) {
-                if (*h) { ::CloseHandle(*h); *h = nullptr; }
-            }
-        };
-        if (!::CreatePipe(&in_r, &in_w, &sa, 255 * 1024)) { close_all(); return false; }
-        if (!::CreatePipe(&out_r, &out_w, &sa, 1024 * 1024)) { close_all(); return false; }
-        if (!::CreatePipe(&err_r, &err_w, &sa, 64 * 1024)) { close_all(); return false; }
-        ::SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
-        ::SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
-        ::SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
-
-        std::wstring cmd = quote_arg(to_wide(exe));
-        for (const auto& a : args) {
-            cmd.push_back(L' ');
-            cmd += quote_arg(to_wide(a));
-        }
-        std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
-        cmd_buf.push_back(L'\0');
-        const std::wstring exe_w = to_wide(exe);
-
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = in_r;
-        si.hStdOutput = out_w;
-        si.hStdError = err_w;
-        PROCESS_INFORMATION pi{};
-        const BOOL ok = ::CreateProcessW(exe_w.c_str(), cmd_buf.data(), nullptr, nullptr, TRUE,
-                                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-        ::CloseHandle(in_r);
-        ::CloseHandle(out_w);
-        ::CloseHandle(err_w);
-        if (!ok) {
-            ::CloseHandle(in_w);
-            ::CloseHandle(out_r);
-            ::CloseHandle(err_r);
-            start_error_ = static_cast<int>(::GetLastError());
-            return false;
-        }
-        ::CloseHandle(pi.hThread);
-        process_ = pi.hProcess;
-        in_w_ = in_w;
-        out_r_ = out_r;
-        err_r_ = err_r;
-        running_ = true;
-        stop_.store(false);
-        out_thread_ = std::thread([this] { pump_read(out_r_, out_buf_, out_mutex_, 64ull << 20); });
-        err_thread_ = std::thread([this] { pump_read(err_r_, err_buf_, err_mutex_, 8ull << 10); });
-        write_thread_ = std::thread([this] { pump_write(); });
-        return true;
-    }
-
-    int start_error() const { return start_error_; }
-
-    /// 追加一个 NAL 到写队列（有界；满则丢最旧，并计入 dropped）
-    void feed(const std::string& nal) {
-        if (!running_ || write_failed_ || write_timeout_) return;
-        std::lock_guard<std::mutex> lock(wq_mutex_);
-        constexpr std::size_t kMaxQueueBytes = 24ull << 20;
-        if (queued_bytes_ + nal.size() > kMaxQueueBytes && !wq_.empty()) {
-            queued_bytes_ -= wq_.front().size();
-            wq_.pop_front();
-            ++feed_dropped_;
-        }
-        queued_bytes_ += nal.size();
-        wq_.push_back(nal);
-        wq_cv_.notify_one();
-    }
-
-    /// 取走 stdout 已到的全部字节（非阻塞）
-    std::string take_output() {
-        std::string out;
-        std::lock_guard<std::mutex> lock(out_mutex_);
-        out.swap(out_buf_);
-        return out;
-    }
-
-    bool alive() {
-        if (!running_ || write_failed_ || write_timeout_) return false;
-        if (writing_.load()) {
-            const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::steady_clock::now().time_since_epoch())
-                                    .count();
-            if (now_ms - last_progress_ms_.load() > write_timeout_ms_) {
-                write_timeout_ = true; // 写端连续无进展 = 子进程不再读 stdin，判超时
-                return false;
-            }
-        }
-        if (process_) {
-            return ::WaitForSingleObject(process_, 0) == WAIT_TIMEOUT;
-        }
+/// 按帧真实宽高比调整显示窗口；比例不变则不重复 resize
+/// @return 本次是否实际调整了窗口
+bool fit_window_to_frame(int frame_w, int frame_h, int& window_w, int& window_h) {
+    if (frame_w <= 0 || frame_h <= 0) return false;
+    const adb_decode::frame_box budget = adb_decode::screen_budget();
+    const adb_decode::frame_box want =
+        adb_decode::fit_frame_box(frame_w, frame_h, budget.width, budget.height);
+    if (want.width == window_w && want.height == window_h) return false;
+    try {
+        cv::resizeWindow(k_window_name, want.width, want.height);
+    } catch (const cv::Exception& e) {
+        std::cout << "[viewer] 调整窗口失败: " << e.what() << "\n";
         return false;
     }
-    bool write_failed() const { return write_failed_; }
-    bool write_timeout() const { return write_timeout_; }
-    int write_error() const { return write_error_.load(); }
-    std::uint64_t feed_dropped() const { return feed_dropped_; }
-    int write_timeout_ms() const { return write_timeout_ms_; }
-
-    std::string stderr_tail() {
-        std::lock_guard<std::mutex> lock(err_mutex_);
-        std::string out = err_buf_;
-        err_buf_.clear();
-        return out;
-    }
-
-    void stop() {
-        if (!running_) return;
-        running_ = false;
-        stop_.store(true);
-        wq_cv_.notify_all();
-        if (write_thread_.joinable()) {
-            // 写线程可能阻塞在 WriteFile（子进程不读 stdin）：先取消同步 I/O 再 join，保证有界
-            ::CancelSynchronousIo(static_cast<HANDLE>(write_thread_.native_handle()));
-            write_thread_.join();
-        }
-        if (process_) {
-            if (::WaitForSingleObject(process_, 1500) == WAIT_TIMEOUT) {
-                ::TerminateProcess(process_, 1);
-                ::WaitForSingleObject(process_, 1000);
-            }
-            ::CloseHandle(process_);
-            process_ = nullptr;
-        }
-        if (out_thread_.joinable()) out_thread_.join();
-        if (err_thread_.joinable()) err_thread_.join();
-        if (out_r_) { ::CloseHandle(out_r_); out_r_ = nullptr; }
-        if (err_r_) { ::CloseHandle(err_r_); err_r_ = nullptr; }
-        {
-            std::lock_guard<std::mutex> lock(wq_mutex_);
-            wq_.clear();
-            queued_bytes_ = 0;
-        }
-        {
-            std::lock_guard<std::mutex> lock(out_mutex_);
-            out_buf_.clear();
-        }
-    }
-
-private:
-    static void pump_read(HANDLE h, std::string& buf, std::mutex& m, std::size_t cap) {
-        std::vector<char> chunk(64 * 1024);
-        for (;;) {
-            DWORD got = 0;
-            if (!::ReadFile(h, chunk.data(), static_cast<DWORD>(chunk.size()), &got, nullptr) || got == 0) break;
-            std::lock_guard<std::mutex> lock(m);
-            if (buf.size() + got > cap) buf.clear(); // 防御：异常堆积时丢弃旧数据，保新帧
-            buf.append(chunk.data(), got);
-        }
-    }
-
-    bool write_all(const std::string& data) {
-        // 分小块阻塞写（16KB < 管道缓冲），每块成功即刷新进度；
-        // PeekNamedPipe 对只写句柄不可用（需要 GENERIC_READ），故用进度看门狗判写超时。
-        constexpr std::size_t kChunk = 16u * 1024u;
-        std::size_t off = 0;
-        while (off < data.size()) {
-            if (stop_.load()) return false;
-            const DWORD n = static_cast<DWORD>(std::min<std::size_t>(kChunk, data.size() - off));
-            DWORD written = 0;
-            if (!::WriteFile(in_w_, data.data() + off, n, &written, nullptr) || written == 0) {
-                write_error_ = static_cast<int>(::GetLastError());
-                return false;
-            }
-            off += written;
-            last_progress_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now().time_since_epoch())
-                                        .count());
-        }
-        return true;
-    }
-
-    void pump_write() {
-        for (;;) {
-            std::string data;
-            {
-                std::unique_lock<std::mutex> lock(wq_mutex_);
-                wq_cv_.wait(lock, [this] { return stop_.load() || !wq_.empty(); });
-                if (stop_.load()) break;
-                data = std::move(wq_.front());
-                wq_.pop_front();
-                queued_bytes_ -= data.size();
-            }
-            writing_.store(true);
-            last_progress_ms_.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now().time_since_epoch())
-                                        .count());
-            const bool ok = write_all(data);
-            writing_.store(false);
-            if (!ok) break;
-        }
-        if (in_w_) {
-            ::CloseHandle(in_w_); // 关 stdin = 给 ffmpeg EOF，触发正常收尾
-            in_w_ = nullptr;
-        }
-    }
-
-    HANDLE process_ = nullptr;
-    HANDLE in_w_ = nullptr;
-    HANDLE out_r_ = nullptr;
-    HANDLE err_r_ = nullptr;
-    std::thread out_thread_;
-    std::thread err_thread_;
-    std::thread write_thread_;
-    std::mutex out_mutex_;
-    std::mutex err_mutex_;
-    std::string out_buf_;
-    std::string err_buf_;
-    std::mutex wq_mutex_;
-    std::condition_variable wq_cv_;
-    std::deque<std::string> wq_;
-    std::size_t queued_bytes_ = 0;
-    std::atomic<bool> stop_{false};
-    std::atomic<bool> write_failed_{false};
-    std::atomic<bool> write_timeout_{false};
-    std::atomic<bool> writing_{false};
-    std::atomic<long long> last_progress_ms_{0};
-    std::uint64_t feed_dropped_ = 0;
-    int write_timeout_ms_ = 3000;
-    int start_error_ = 0;
-    std::atomic<int> write_error_{0};
-    bool running_ = false;
-};
-} // namespace
-
-/// 探查 ffmpeg 是否带 rawvideo 输出 muxer。res/bin 内置的 ffmpeg 是精简版
-/// （只有 rawvideo 解复用器，没有复用器），用它输出 rawvideo 会立刻报错退出，
-/// 所以这里用一次 `-muxers` 低成本探测，挑真正能解码的 ffmpeg。
-bool ffmpeg_has_rawvideo_muxer(const std::string& exe) {
-    child_pipe probe;
-    probe.set_write_timeout_ms(500);
-    if (!probe.start(exe, {"-hide_banner", "-muxers"})) return false;
-    std::string out;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    bool ok = false;
-    while (std::chrono::steady_clock::now() < deadline) {
-        out += probe.take_output();
-        if (out.find("rawvideo") != std::string::npos) {
-            ok = true;
-            break;
-        }
-        if (!probe.alive()) {
-            out += probe.take_output();
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    probe.stop();
-    if (!ok) out += probe.stderr_tail();
-    return ok || out.find("rawvideo") != std::string::npos;
+    window_w = want.width;
+    window_h = want.height;
+    std::cout << "[viewer] 窗口按帧比例调整: 帧 " << frame_w << "x" << frame_h << " -> 窗口 "
+              << window_w << "x" << window_h << "\n";
+    return true;
 }
-#endif // _WIN32
-
-/// 在候选中挑第一个能输出 rawvideo 的 ffmpeg（找不到则退回首个候选，让上层报错可见）
-std::string resolve_ffmpeg() {
-    const std::vector<std::string> candidates = resolve_ffmpeg_candidates();
-#if defined(_WIN32)
-    for (const auto& c : candidates) {
-        if (ffmpeg_has_rawvideo_muxer(c)) return c;
-    }
 #endif
-    return candidates.empty() ? std::string() : candidates.front();
-}
-
-// -----------------------------------------------------------------------------
-// H.26x 解码管线：ffmpeg 子进程 stdin 喂 NAL，stdout 收 rawvideo bgr24
-// -----------------------------------------------------------------------------
-class h26x_pipeline {
-public:
-    ~h26x_pipeline() { stop(); }
-
-    bool start(const std::string& ffmpeg_path, comm::adb::codec c, int width, int height) {
-        frame_bytes_ = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3u;
-        const std::string demuxer = (c == comm::adb::codec::h265) ? "hevc" : "h264";
-        std::vector<std::string> args{
-            "-hide_banner", "-loglevel", "error",
-            "-f", demuxer, "-i", "pipe:0",
-            "-an", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"
-        };
-        if (demuxer == "h264") {
-            // ffmpeg 默认对输入做 5s analyzeduration 后才初始化输出（观看程序会白等 5s）；
-            // 裸 h264 流不需要测码率，直接把探测压到最小。hevc 不设，避免 VPS/SPS 探测失败。
-            args.insert(args.begin() + 3, {"-analyzeduration", "0", "-probesize", "32"});
-        }
-#if defined(_WIN32)
-        write_timeout_ms_ = 3000;
-        pipe_.set_write_timeout_ms(write_timeout_ms_);
-        if (!pipe_.start(ffmpeg_path, args)) {
-            std::cout << "[viewer] ffmpeg 启动失败: " << ffmpeg_path
-                      << "（CreateProcessW GetLastError=" << pipe_.start_error() << "）\n";
-            return false;
-        }
-#else
-        pipe_ = comm::ProcessPipe(ffmpeg_path, args);
-        pipe_.set_max_buffer_size(64u * 1024u * 1024u);
-        if (!pipe_.start().ok()) {
-            std::cout << "[viewer] ffmpeg 启动失败: " << ffmpeg_path << "\n";
-            return false;
-        }
-#endif
-        started_ = true;
-        return true;
-    }
-
-    bool started() const { return started_; }
-    bool alive() {
-#if defined(_WIN32)
-        return started_ && pipe_.alive();
-#else
-        return started_ && pipe_.is_running() && write_failures_ < 8;
-#endif
-    }
-    std::size_t frame_bytes() const { return frame_bytes_; }
-    int write_failures() const {
-#if defined(_WIN32)
-        return pipe_.write_failed() ? 8 : 0;
-#else
-        return write_failures_;
-#endif
-    }
-    bool write_timeout() const {
-#if defined(_WIN32)
-        return pipe_.write_timeout();
-#else
-        return false;
-#endif
-    }
-    int write_timeout_ms() const {
-#if defined(_WIN32)
-        return pipe_.write_timeout_ms();
-#else
-        return 0;
-#endif
-    }
-    int write_error() const {
-#if defined(_WIN32)
-        return pipe_.write_error();
-#else
-        return 0;
-#endif
-    }
-    std::uint64_t feed_dropped() const {
-#if defined(_WIN32)
-        return pipe_.feed_dropped();
-#else
-        return 0;
-#endif
-    }
-
-    /// 写入一个 NAL（payload 含起始码）
-    void feed(const std::string& nal) {
-        if (!alive()) return;
-#if defined(_WIN32)
-        pipe_.feed(nal);
-#else
-        if (pipe_.write(nal) < 0) {
-            ++write_failures_;
-        }
-#endif
-    }
-
-    /// 非阻塞收帧：每得到一整帧回调一次（指针仅在回调内有效）
-    int drain(const std::function<void(const std::uint8_t*)>& on_frame) {
-        if (!started_) return 0;
-#if defined(_WIN32)
-        raw_ += pipe_.take_output();
-#else
-        for (;;) {
-            std::string chunk = pipe_.read_output(0);
-            if (chunk.empty()) break;
-            raw_ += chunk;
-        }
-#endif
-        int frames = 0;
-        while (raw_.size() - raw_pos_ >= frame_bytes_) {
-            on_frame(reinterpret_cast<const std::uint8_t*>(raw_.data()) + raw_pos_);
-            raw_pos_ += frame_bytes_;
-            ++frames;
-        }
-        if (raw_pos_ >= (8u << 20)) {
-            raw_.erase(0, raw_pos_);
-            raw_pos_ = 0;
-        }
-        // 防御：ffmpeg 异常导致长期堆不满一帧时，避免无限增长
-        if (raw_.size() - raw_pos_ > frame_bytes_ * 8) {
-            raw_.clear();
-            raw_pos_ = 0;
-        }
-        return frames;
-    }
-
-    void stop() {
-        if (!started_) return;
-        started_ = false;
-#if defined(_WIN32)
-        pipe_.stop();
-#else
-        pipe_.stop();
-#endif
-        raw_.clear();
-        raw_pos_ = 0;
-    }
-
-    std::string stderr_tail() {
-#if defined(_WIN32)
-        return pipe_.stderr_tail();
-#else
-        return pipe_.read_error(0);
-#endif
-    }
-
-private:
-#if defined(_WIN32)
-    child_pipe pipe_;
-#else
-    comm::ProcessPipe pipe_;
-#endif
-    std::size_t frame_bytes_ = 0;
-    std::string raw_;
-    std::size_t raw_pos_ = 0;
-    int write_failures_ = 0;
-    int write_timeout_ms_ = 0;
-    bool started_ = false;
-};
 
 } // namespace
 
 int main(int argc, char** argv) {
+    adb_decode::enable_utf8_console(); // 控制台 UTF-8：避免 GBK 代码页把中文输出显示成乱码
     std::cout.setf(std::ios::unitbuf); // 每行立刷：显示路径异常退出时也不丢摘要
     viewer_options opt;
     bool help = false;
@@ -847,7 +337,7 @@ int main(int argc, char** argv) {
     }
 
     // --- ffmpeg（H.26x 解码；PNG 不需要） ------------------------------------
-    const std::string ffmpeg_path = resolve_ffmpeg();
+    const std::string ffmpeg_path = adb_decode::resolve_ffmpeg();
     const bool need_ffmpeg = (opt.codec_pref != "png");
     if (need_ffmpeg && ffmpeg_path.empty()) {
         std::cout << "[viewer] 未找到 ffmpeg（res/bin/FFMPEG/ffmpeg.exe 或 PATH），"
@@ -875,10 +365,35 @@ int main(int argc, char** argv) {
         queue.push(std::move(f));
     });
 
+    // --- 采集尺寸：默认跟随设备当前显示几何（横竖屏自适应） ------------------
+    // 固定竖屏尺寸会让 screenrecord 把横屏内容缩放后信箱化（实测非黑像素仅 30.71%），
+    // 所以默认按「显示几何的同朝向等比缩小版」采集（竖屏 720x1280 / 横屏 1280x720，
+    // 长边 1280）；--width/--height 显式给出时保持旧的固定尺寸行为。
+    const bool adaptive_size = !(opt.width > 0 && opt.height > 0);
+    int capture_w = opt.width > 0 ? opt.width : 720;
+    int capture_h = opt.height > 0 ? opt.height : 1280;
+    adb_decode::display_geometry display_geom;
+    if (adaptive_size) {
+        display_geom = adb_decode::query_display_geometry(adb_path, opt.serial);
+        if (display_geom.valid()) {
+            const adb_decode::frame_box capture = adb_decode::capture_size_for_display(display_geom);
+            capture_w = capture.width;
+            capture_h = capture.height;
+            std::cout << "[viewer] 设备显示几何 " << display_geom.to_string() << "，采集尺寸 "
+                      << capture_w << "x" << capture_h << "（同朝向等比缩小，避免信箱化）\n";
+        } else {
+            std::cout << "[viewer] 未取得设备显示几何（dumpsys window displays），按兜底 "
+                      << capture_w << "x" << capture_h << " 采集；旋转自适应不可用\n";
+        }
+    } else {
+        std::cout << "[viewer] 固定采集尺寸 " << capture_w << "x" << capture_h
+                  << "（--width/--height，尺寸自适应关闭）\n";
+    }
+
     comm::adb::stream_config scfg;
     scfg.codec_preference = preference;
-    scfg.width = opt.width;
-    scfg.height = opt.height;
+    scfg.width = capture_w;
+    scfg.height = capture_h;
 
     const auto wall_start = std::chrono::steady_clock::now();
     auto start_res = stream.start(scfg);
@@ -887,12 +402,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // 后台轮询显示几何：旋转/尺寸变化 → 重启屏幕流换采集尺寸（固定尺寸模式不启用）
+    adb_decode::display_watcher geometry_watcher;
+    if (adaptive_size) {
+        geometry_watcher.start(adb_path, opt.serial, 1000);
+    }
+
     // --- 显示能力探测 --------------------------------------------------------
     bool display_ok = false;
 #if defined(MYLIB_VIEWER_WITH_OPENCV)
     if (!opt.no_display) {
         try {
-            cv::namedWindow("adb_stream_viewer", cv::WINDOW_AUTOSIZE);
+            // WINDOW_NORMAL：窗口尺寸按帧真实宽高比等比缩放（见 fit_window_to_frame）
+            cv::namedWindow(k_window_name, cv::WINDOW_NORMAL);
             display_ok = true;
         } catch (const cv::Exception& e) {
             std::cout << "[viewer] 无可用 GUI（cv::namedWindow 失败）：" << e.what()
@@ -906,15 +428,84 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    h26x_pipeline h26x;
+    adb_decode::h26x_pipeline h26x;
     bool h26x_started = false;
     bool decoder_dead = false;
+    int decoder_w = 0; ///< 当前 ffmpeg 管线宽度（rawvideo 按此尺寸切帧）
+    int decoder_h = 0; ///< 当前 ffmpeg 管线高度
+    int window_w = 0;  ///< 当前显示窗口像素尺寸
+    int window_h = 0;
     comm::adb::codec active_codec = preference.front();
     bool codec_known = false;
 
     std::uint64_t decoded_frames = 0;
     std::uint64_t png_frames = 0;
     std::uint64_t local_drops = 0;
+    std::uint64_t size_restarts = 0;
+    comm::adb::stream_stats accumulated{}; ///< 重启前的分段统计（start() 会清零 stats）
+    int esc_key = -1;
+    bool user_quit = false;
+    std::string last_error;
+
+    /// 跨几何重启累计的统计（与 demo 同口径）
+    auto combined_stats = [&] {
+        comm::adb::stream_stats out = accumulated;
+        const comm::adb::stream_stats current = stream.stats();
+        out.frames += current.frames;
+        out.bytes += current.bytes;
+        out.restarts += current.restarts;
+        out.drops += current.drops;
+        out.resyncs += current.resyncs;
+        out.seq_last = current.seq_last;
+        out.current_codec = current.current_codec;
+        out.state = current.state;
+        out.last_error = current.last_error;
+        return out;
+    };
+
+    /// 旋转自适应：按新几何重启屏幕流（旧进程 stop() 收尾），解码管线在首帧时按新尺寸重建；
+    /// 帧队列清空，避免旧尺寸帧喂进新管线。
+    auto restart_for_geometry = [&](const adb_decode::display_geometry& geometry) -> bool {
+        if (!geometry.valid()) return false;
+        std::cout << "[viewer] 显示几何变化 " << display_geom.to_string() << " -> "
+                  << geometry.to_string() << "，重启屏幕流与解码管线\n";
+        const comm::adb::stream_stats segment = stream.stats();
+        accumulated.frames += segment.frames;
+        accumulated.bytes += segment.bytes;
+        accumulated.restarts += segment.restarts;
+        accumulated.drops += segment.drops;
+        accumulated.resyncs += segment.resyncs;
+        h26x.stop();
+        h26x_started = false;
+        decoder_dead = false;
+        decoder_w = 0;
+        decoder_h = 0;
+        stream.stop();
+        queue.clear();
+        const adb_decode::frame_box capture = adb_decode::capture_size_for_display(geometry);
+        comm::adb::stream_config next = scfg;
+        next.width = capture.width;
+        next.height = capture.height;
+        auto started = stream.start(next);
+        if (!started.ok()) {
+            last_error = "按显示几何重启屏幕流失败: " + started.error_string();
+            std::cout << "[viewer] " << last_error << "\n";
+            return false;
+        }
+        scfg = next;
+        display_geom = geometry;
+        capture_w = capture.width;
+        capture_h = capture.height;
+        ++size_restarts;
+        std::cout << "[viewer] 屏幕流已按 " << capture_w << "x" << capture_h << " 重启（几何重启累计 "
+                  << size_restarts << " 次）\n";
+        return true;
+    };
+
+    // 两次几何重启的最小间隔：旋转过渡期偶发中间值时不抖动重启
+    const auto geometry_restart_gap = std::chrono::milliseconds(2500);
+    auto last_geometry_restart = wall_start - geometry_restart_gap;
+
     // 诊断：把喂给 ffmpeg 的 NAL 字节原样落盘（该 dump 可直接用 ffmpeg 离线解）
     std::string dump_path = env_or_empty("MYLIB_VIEWER_NAL_DUMP");
     std::ofstream dump_file;
@@ -922,10 +513,6 @@ int main(int argc, char** argv) {
         dump_file.open(dump_path, std::ios::binary | std::ios::trunc);
         std::cout << "[viewer] NAL dump -> " << dump_path << "\n";
     }
-    int esc_key = -1;
-    bool user_quit = false;
-    std::string last_error;
-
     auto now = [] { return std::chrono::steady_clock::now(); };
 
     // 每秒统计 / 主循环
@@ -933,6 +520,16 @@ int main(int argc, char** argv) {
     const auto deadline = wall_start + std::chrono::seconds(opt.duration_sec);
 
     while (now() < deadline) {
+        // 0) 旋转自适应：几何变化即换采集尺寸（限最小间隔，避免过渡期抖动重启）
+        if (adaptive_size) {
+            const adb_decode::display_geometry geometry = geometry_watcher.latest();
+            if (geometry.valid() && geometry != display_geom &&
+                now() - last_geometry_restart >= geometry_restart_gap) {
+                if (!restart_for_geometry(geometry)) break;
+                last_geometry_restart = now();
+            }
+        }
+
         // 1) 取帧（无帧则 5ms 超时，避免忙等）
         queued_frame frame;
         bool got = queue.pop(frame, 5);
@@ -960,12 +557,13 @@ int main(int argc, char** argv) {
                     ++png_frames;
                     if (display_ok) {
                         cv::Mat canvas = img.clone();
+                        fit_window_to_frame(canvas.cols, canvas.rows, window_w, window_h);
                         cv::putText(canvas,
                                     "png seq=" + std::to_string(frame.seq) +
                                         " fps=" + std::to_string(static_cast<int>(decoded_frames / std::max(0.001, elapsed_s))) +
-                                        " drop=" + std::to_string(stream.stats().drops + queue.dropped()),
+                                        " drop=" + std::to_string(combined_stats().drops + queue.dropped()),
                                     {8, 24}, cv::FONT_HERSHEY_SIMPLEX, 0.6, {0, 255, 0}, 2);
-                        cv::imshow("adb_stream_viewer", canvas);
+                        cv::imshow(k_window_name, canvas);
                         esc_key = cv::waitKey(1);
                     }
                 }
@@ -978,12 +576,17 @@ int main(int argc, char** argv) {
                     if (ffmpeg_path.empty()) {
                         decoder_dead = true;
                     } else {
+                        // rawvideo 切帧尺寸固定：必须与当前采集尺寸一致（旋转后重建管线）
+                        decoder_w = capture_w;
+                        decoder_h = capture_h;
                         std::cout << "[viewer] 启动 ffmpeg 解码管线: "
-                                  << comm::adb::codec_name(frame.c) << " " << opt.width << "x"
-                                  << opt.height << " bgr24\n";
-                        h26x_started = h26x.start(ffmpeg_path, frame.c, opt.width, opt.height);
+                                  << comm::adb::codec_name(frame.c) << " " << decoder_w << "x"
+                                  << decoder_h << " bgr24\n";
+                        h26x_started = h26x.start(ffmpeg_path, frame.c, decoder_w, decoder_h);
                         if (!h26x_started) {
                             decoder_dead = true;
+                            decoder_w = 0;
+                            decoder_h = 0;
                         }
                     }
                 }
@@ -1012,8 +615,9 @@ int main(int argc, char** argv) {
                 ++decoded_frames;
 #if defined(MYLIB_VIEWER_WITH_OPENCV)
                 if (display_ok) {
-                    cv::Mat img(opt.height, opt.width, CV_8UC3, const_cast<std::uint8_t*>(pixels));
-                    const auto st = stream.stats();
+                    cv::Mat img(decoder_h, decoder_w, CV_8UC3, const_cast<std::uint8_t*>(pixels));
+                    fit_window_to_frame(decoder_w, decoder_h, window_w, window_h);
+                    const auto st = combined_stats();
                     const double fps = decoded_frames / std::max(0.001, elapsed_s);
                     std::string overlay =
                         std::string("codec=") + comm::adb::codec_name(active_codec) +
@@ -1022,9 +626,13 @@ int main(int argc, char** argv) {
                         " restarts=" + std::to_string(st.restarts) +
                         " drops=" + std::to_string(st.drops + queue.dropped()) +
                         " bytes=" + std::to_string(st.bytes);
-                    cv::putText(img, overlay, {8, 24}, cv::FONT_HERSHEY_SIMPLEX, 0.6,
-                                {0, 255, 0}, 2);
-                    cv::imshow("adb_stream_viewer", img);
+                    const double font_scale =
+                        std::max(0.5, std::min(1.8, decoder_w / 1280.0 * 0.6));
+                    cv::putText(img, overlay,
+                                {8, static_cast<int>(std::lround(24 * font_scale / 0.6))},
+                                cv::FONT_HERSHEY_SIMPLEX, font_scale, {0, 255, 0},
+                                std::max(1, static_cast<int>(std::lround(2 * font_scale / 0.6))));
+                    cv::imshow(k_window_name, img);
                     esc_key = cv::waitKey(1);
                 }
 #else
@@ -1035,10 +643,10 @@ int main(int argc, char** argv) {
                 // 标题栏同步统计（窗口已存在）
             }
             if (display_ok && (decoded_frames % 30ull) == 0ull) {
-                const auto st = stream.stats();
+                const auto st = combined_stats();
                 try {
                     cv::setWindowTitle(
-                        "adb_stream_viewer",
+                        k_window_name,
                         std::string("adb_stream_viewer | ") + comm::adb::codec_name(active_codec) +
                             " | seq=" + std::to_string(st.seq_last) +
                             " fps=" + std::to_string(static_cast<int>(decoded_frames / std::max(0.001, elapsed_s))) +
@@ -1051,7 +659,7 @@ int main(int argc, char** argv) {
 
         // 3) 周期统计行
         if (next_stats_sec > 0 && elapsed_s >= next_stats_sec) {
-            const auto st = stream.stats();
+            const auto st = combined_stats();
             const double fps = decoded_frames / std::max(0.001, elapsed_s);
             std::cout << "[viewer] t=" << static_cast<int>(elapsed_s) << "s"
                       << " codec=" << comm::adb::codec_name(st.current_codec)
@@ -1084,32 +692,43 @@ int main(int argc, char** argv) {
     }
 
     // --- 收尾 ----------------------------------------------------------------
+    geometry_watcher.stop();
     std::cout << "[viewer] cleanup: stop h26x\n" << std::flush;
     h26x.stop();
     queue.close();
     std::cout << "[viewer] cleanup: stop stream\n" << std::flush;
+    comm::adb::stream_stats total = combined_stats();
     stream.stop();
+    {
+        // 摘要口径与修复前一致：state/last_error 取 stop() 之后的快照（计数不受影响）
+        const comm::adb::stream_stats final_snapshot = stream.stats();
+        total.state = final_snapshot.state;
+        total.last_error = final_snapshot.last_error;
+    }
     std::cout << "[viewer] cleanup: done\n" << std::flush;
 
-    const auto st = stream.stats();
     const double total_s = std::chrono::duration<double>(now() - wall_start).count();
     const double fps = decoded_frames / std::max(0.001, total_s);
 
     std::cout << "=== adb_stream_viewer summary ===\n";
     std::cout << "serial=" << (opt.serial.empty() ? "<default>" : opt.serial) << "\n";
-    std::cout << "codec=" << comm::adb::codec_name(st.current_codec) << "\n";
-    std::cout << "frames=" << st.frames << "\n";
+    std::cout << "codec=" << comm::adb::codec_name(total.current_codec) << "\n";
+    std::cout << "frames=" << total.frames << "\n";
     std::cout << "decoded_frames=" << decoded_frames << (png_frames ? (" (png=" + std::to_string(png_frames) + ")") : "") << "\n";
-    std::cout << "bytes=" << st.bytes << "\n";
-    std::cout << "seq_last=" << st.seq_last << "\n";
-    std::cout << "restarts=" << st.restarts << "\n";
-    std::cout << "drops=" << (st.drops + queue.dropped()) << " (stream=" << st.drops
+    std::cout << "bytes=" << total.bytes << "\n";
+    std::cout << "seq_last=" << total.seq_last << "\n";
+    std::cout << "restarts=" << total.restarts << "\n";
+    std::cout << "size_restarts=" << size_restarts << "\n";
+    std::cout << "display=" << (display_geom.valid() ? display_geom.to_string() : "unknown") << "\n";
+    std::cout << "capture=" << capture_w << "x" << capture_h << "\n";
+    std::cout << "window=" << window_w << "x" << window_h << "\n";
+    std::cout << "drops=" << (total.drops + queue.dropped()) << " (stream=" << total.drops
               << " queue=" << queue.dropped() << ")\n";
-    std::cout << "resyncs=" << st.resyncs << "\n";
+    std::cout << "resyncs=" << total.resyncs << "\n";
     std::cout << "fps=" << (fps > 0 ? std::to_string(fps) : "0") << "\n";
     std::cout << "elapsed_sec=" << total_s << "\n";
-    std::cout << "state=" << comm::adb::stream_state_name(st.state) << "\n";
-    if (!st.last_error.empty()) std::cout << "last_error=" << st.last_error << "\n";
+    std::cout << "state=" << comm::adb::stream_state_name(total.state) << "\n";
+    if (!total.last_error.empty()) std::cout << "last_error=" << total.last_error << "\n";
     if (!h26x_started) std::cout << "decoder=off（未启动 ffmpeg 管线）\n";
     else if (decoder_dead) {
         std::cout << "decoder=dead（" << (h26x.write_timeout() ? "write-timeout" : "write-failed")
@@ -1128,7 +747,7 @@ int main(int argc, char** argv) {
     if (display_ok) {
         // 显示路径收尾：显式销毁窗口再退出，避免 highgui 在进程退出时清理窗口崩溃
         try {
-            cv::destroyWindow("adb_stream_viewer");
+            cv::destroyWindow(k_window_name);
             cv::destroyAllWindows();
             cv::waitKey(1);
         } catch (const cv::Exception& e) {

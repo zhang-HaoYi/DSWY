@@ -144,8 +144,9 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
 ### 命令安全（C4/C8）
 
 - 一律 argv 数组（`comm::ProcessPipe`），**禁止** `comm::shell()`/文本行拼接/`popen`/`fgets`；
-  唯一例外：C14 观看程序启动 ffmpeg 解码子进程（库侧 `ProcessPipe::start()` 启动 ffmpeg 会挂起），
-  改由观看程序内 `child_pipe` 直连 `CreateProcessW` 三管道（`tests/communication/adb/adb_stream_viewer.cpp`）；
+  唯一例外：测试程序启动 ffmpeg 解码子进程（库侧 `ProcessPipe::start()` 启动 ffmpeg 会挂起），
+  改由 `tests/communication/adb/adb_decode_pipe.hpp` 内 `child_pipe` 直连 `CreateProcessW` 三管道
+  （观看程序 `adb_stream_viewer.cpp` 与综合 demo `adb_demo.cpp` 共用该头）；
 - `shell`/`exec_out`/`exec_in` 逐项拒绝 NUL/CR/LF/控制字符，逐项做设备侧 POSIX 单引号转义，单条命令 ≤ 64 KiB；
 - `shell_raw` 是唯一原样入口，双开关 + 审计日志（`MES::_log`）；
 - 二进制流走 `exec-out`，持久 shell 剥离 `\r`、设备侧 stderr 重定向，不假设干净输出；
@@ -171,6 +172,26 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
   `adb_device_gate.real_device_whitelist` 守门（不读环境变量、不触碰设备）。
 - **设备用例清单**：`adb_stream.device_screenrecord_smoke` / `adb_stream.device_png_cache_and_restart`、
   `adb_touch.device_touch_smoke`、`adb_ui.device_dump_smoke`、`adb_facade.device_session_smoke`；能力不足时 SKIP 并写明原因。
+- **综合 demo**（`tests/communication/adb/adb_demo.cpp`，人工辅助，不纳入 ctest）：
+  `--list` 列当前设备（serial/state/model/transport）、`--showscreen <serial> [auto|h264|h265|png]` 实时显示
+  （`--duration-sec <n>` 到时自动退出，`q`/ESC 随时退出）、`--help` 打印命令格式/参数/示例；无参数等价 `--help`。
+  解码管线与观看程序共用 `adb_decode_pipe.hpp`；输出目录同观看程序：`build/tests/<CONFIG>/communication/adb/`。
+  - **采集尺寸 / 显示比例自适应横竖屏**（demo 与观看程序同口径）：采集尺寸取设备当前显示几何
+    （`dumpsys window displays` 的 `cur=WxH`）的同朝向等比缩小版——竖屏 720×1280、横屏 1280×720，长边 1280。
+    不再固定 720×1280：`screenrecord --size` 在进程生命周期内固定，设备旋转后系统会把内容缩放后信箱化
+    （实测横屏 16:9 内容塞进 720×1280 时非黑像素只剩 30.71%，画面 720×405 居中）——这正是「9:16 + 大黑框 +
+    缩小 16:9」的根因。缩小版与旧默认同量级，软编帧率不掉档（模拟器实测 1080p 原生采集约 28 fps、
+    1280 长边约 68 fps）。
+  - 后台线程按 1 s 轮询显示几何，变化即 `stop()`+`start()` 重启屏幕流换尺寸（seq/统计跨重启累计，重启首帧带
+    `RESTART`），旧 ffmpeg 管线先 `stop()`、新尺寸在首帧重新 `start()`（rawvideo 切帧尺寸随管线重建），
+    帧队列清空避免旧尺寸帧喂进新管线；窗口用 `WINDOW_NORMAL` + `resizeWindow` 按帧真实比例等比缩放到主屏
+    85% 区域内（窗口层面缩放，画布里不补黑边）。`--width/--height` 显式给出时保持旧的固定尺寸行为。
+  - **PNG 模式例外**：PNG 走 `exec-out screencap -p`（单进程单帧），输出为设备原生分辨率（模拟器
+    1080×1920），不按上面的采集尺寸（720×1280 等）缩放；只有 H.26x 路径按显示几何取同朝向等比尺寸。
+    窗口仍按帧真实比例缩放。
+  - **验收判据**：存一帧 PNG 量「非黑像素占整帧比例」（>90% 且宽高比等于设备比例 ⇒ 无信箱黑边），
+    不必肉眼盯窗口。模拟器注意：静态画面下 `screenrecord` 只出极少量帧（16480 实测 5 s 仅 1 帧，滚动/播放
+    视频时才按 25 fps+ 出帧），核对帧率与尺寸切换前先让画面动起来，否则 stats 会显得异常低。
 
 ### 延迟归因
 
