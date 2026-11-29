@@ -188,7 +188,6 @@ set(MYLIB_MODULES_SYSTEM
 
 # 第三层：业务模块
 set(MYLIB_MODULES_BUSINESS
-    adb
     office
 )
 

@@ -9,7 +9,7 @@
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/communication")
 
 mylib_add_simple_test(test_communication  communication)
-mylib_add_simple_test(test_adb            adb)
+mylib_add_simple_test(test_adb            communication_adb debug_test)
 mylib_add_simple_test(test_python         python)
 mylib_add_simple_test(test_ffmpeg         ffmpeg)
 mylib_add_simple_test(test_ffmpeg_error   ffmpeg)
@@ -41,3 +41,6 @@ if(TARGET mylib_whisper)
     )
     add_test(NAME test_whisper COMMAND test_whisper)
 endif()
+
+# adb 人工判据程序（C14 观看程序，输出 build/tests/<CONFIG>/communication/adb）
+add_subdirectory(adb)

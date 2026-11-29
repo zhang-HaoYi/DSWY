@@ -245,15 +245,15 @@ namespace modules {
 }
 }
 
-// adb 模块 - 安卓调试，依赖 message
+// adb 模块 - 安卓调试（communication/adb 子模块），依赖 communication（runtime 为 CMake 链接依赖，非逻辑模块）
 namespace mylib {
 namespace modules {
     inline void register_adb_module() {
         module_meta meta;
         meta.name = "adb";
-        meta.version = "1.0.0";
+        meta.version = "2.0.0";
         meta.priority = 600;
-        meta.deps = {"message"};
+        meta.deps = {"communication"};
         module_loader::instance().register_module(meta);
     }
 }

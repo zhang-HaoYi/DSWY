@@ -17,7 +17,7 @@ endif()
 set(mylib_known_components
     message  id  config  file  argparse
     thread  network  communication
-    adb  office
+    communication_adb  office
     AI  ai_network  ai_network_gpu  CV_frame  cv_frame_gpu
     rhi  rhi_dx12  rhi_opengl
     UI  ui_core  ui_sdl2  ui_rhi

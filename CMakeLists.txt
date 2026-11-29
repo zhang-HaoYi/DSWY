@@ -134,7 +134,7 @@ set(_MYLIB_UMBRELLA_SUBTARGETS
     mylib_debug     mylib_message   mylib_id        mylib_config    mylib_file      mylib_argparse
     mylib_parser
     mylib_parser    mylib_thread    mylib_network   mylib_communication
-    mylib_adb       mylib_office
+    mylib_communication_adb   mylib_office
     mylib_ai_client     mylib_ai_neural_network
     mylib_ai_network    mylib_ai_network_gpu
     mylib_ai_tool       mylib_ai_agent

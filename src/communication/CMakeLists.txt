@@ -8,3 +8,4 @@ add_subdirectory(aria2)     # aria2 RPC客户端
 add_subdirectory(ffmpeg)    # FFmpeg封装
 add_subdirectory(whisper)   # Whisper语音识别
 add_subdirectory(docker)    # Docker IPC子模块
+add_subdirectory(adb)       # Android adb 子模块（传输层/协议层/上层门面）

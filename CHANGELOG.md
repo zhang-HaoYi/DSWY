@@ -5,6 +5,30 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-11-29（communication/adb 推翻重写：screenrecord 推流 / 触控 / UI 树）
+
+> adb 分支整体推翻重写：删除 `include/adb` + `src/adb`（旧命名空间 `adb::`、目标 `mylib_adb`），新建 `include/communication/adb` + `src/communication/adb`，命名空间 `comm::adb`（实现细节 `comm::adb::detail`），CMake 目标 `mylib_communication_adb`（`mylib_add_library`，DEPENDS communication/runtime）。三层：上层门面（adb_client/adb_session/screen_stream/touch_input/ui_inspector）→ 中层协议（envelope/NAL/screenrecord_backend/stream_state/touch_*/ui_xml）→ 下层传输（ProcessPipe argv 化）。路线 1 串行 T1–T8，每任务实现轮 + 独立只读质量轮（含修复轮/修复审查轮）+ T8 全量最终质量轮**通过**；另立项 T6B（communication core 日志降噪，C12 例外）与 T8 修复轮（P2-1/2/3 + 补测）。方案 `docs/compose/plans/2026-11-28-communication-adb-rewrite.md`。
+
+### ✨ Added
+
+- **feat(communication/adb) · 屏幕流**：screenrecord 常驻推流，能力探测 h265→h264→PNG 三级回退；envelope 17B 小端头（version 低 4 位=1、高 4 位 codec/restart/keyframe + seq u32 + ts u64 微秒 + length u32）+ CRC32C 校验 + 8MiB 上限 + 逐字节重同步；`--time-limit 0` 仅 help 明示时使用，否则 170s 主动重启 + 看门狗；重启 seq/ts 单调、首帧 RESTART、参数集重发；专用泵线程 + BufferPool/MemoryToken + 有界环形缓冲，回调经 runtime 线程池（未初始化退回专用线程）。
+- **feat(communication/adb) · 触控**：单指 down/move/up，MOVE 合并批量下发；sendevent 探针三关 + 自适应 batch/ack 超时，连续失败自动降级 `input tap/swipe/motionevent`；失败强制抬起（BTN_TOUCH 0 / tracking -1 / SYN）；坐标映射含 rotation。
+- **feat(communication/adb) · UI 树**：uiautomator dump → 自包含 XML 解析（实体/自闭合/注释/脏前缀/CRLF/行列错误/节点 10 万与深度 200 上限）→ 节点树；find_by_text/resource_id/class；预清理失败 fail-closed，不会读到上一轮残留文件。
+- **feat(communication/adb) · 门面与命令直传**：adb_client（路径绑定 显式 > MYLIB_ADB_PATH > PATH、devices -l、connect/disconnect/auto_connect/verify_device）、adb_session（状态机、shell/exec_out/exec_in argv 化 + 64KiB 上限 + 控制字符拒绝 + 设备侧 POSIX 单引号转义、push/pull/install、raw 双开关 + 审计）；serial 白名单正则；触控继承会话的显式 adb 路径。
+- **feat(tests) · 完整测试套件**：`tests/communication/test_adb.cpp` 重写为 debug::test 多套件（离线门禁 + 设备门控，`MYLIB_ADB_TEST_DEVICE` / `MYLIB_ADB_PATH`；真机另需 `MYLIB_ADB_TEST_REAL_DEVICE=1`，且按套件白名单只放行视频推流类，C15）；`tests/communication/adb/` 人工判据观看程序（ffmpeg / cv::imdecode 连续解码 + codec/seq/fps/restarts/drops/bytes 统计，输出 `build/tests/<CONFIG>/communication/adb/`，不进 ctest）。
+- **feat(core) · ProcessPipe 读循环日志降噪（T6B）**：数据事件 `[DBG]` 收进默认关闭的 `MYLIB_PIPE_TRACE` 开关 + stdout/stderr 各 ≥1s 时间窗限流（附「省略=N」计数）；200s 屏幕流日志从 501.5 MiB / 5,227,840 行降到 72.2 KiB / 736 行（约 7100×），读/回调/缓冲/错误路径零改动，`<adb>` 状态行不减少。
+
+### 🔥 Removed
+
+- **refactor(adb) · 删除旧分支**：`include/adb/`（3 文件）与 `src/adb/`（4 文件）整体删除，不保留转发头与 `adb::` 兼容别名；移除 `MYLIB_ADB_WITH_OPENCV` 宏、OpenCV 依赖与 `ScreenCap` 的 cv::Mat 路径（库本体不解码，OpenCV 只留在测试观看程序）。根 README 模块表/依赖表/目录树同步。
+
+### 📊 验证
+
+- 构建 `mylib_communication_adb` / `test_adb` / `adb_stream_viewer` 三条 Release 目标 exit 0。
+- 离线 `test_adb.exe`：127 tests / PASSED 127 / SKIPPED 7 / exit 0（多次稳定）。
+- 模拟器（127.0.0.1:16480，Android 15/SDK35）：127/127 PASSED，`device_touch_smoke` 连绿，启动打印 `serial=… mode=SIMULATOR`。
+- 真机（078BD08041A00540，Xiaomi 15）：C15 视频推流验证——h264 60s 3,277 帧 / 53.25fps / 0 重启；auto 200s 11,857 帧 / 58.85fps / restarts=0 / drops=0；`mode=REAL` 下触控/UI/门面套件全部 SKIP，无非视频用例执行。设备 h265 不支持（`Unknown format 'h265'`），自动回退 h264，如实记录。
+- 观看程序长跑：模拟器 200s 4,145 帧 / 4,079 解码 / 0 重启；T6B 后 200s 4,589 帧 / 22.71fps / 0 重启 / drops=0；真机静态屏首跑 decoded=0（屏幕无内容更新）记为待复核，活动画面 200s 正常解码 11,832 帧。
 ## [Unreleased] - 2026-11-26（网关主程序：单 exe 网关示例）
 
 > 新示例 `examples/网关/`：单 exe 网关（12 TU，target `gateway`）——双角色启动编排、静态网页托管、sk-35 token 全量治理鉴权、双目录 manifest 插件扫描与 `GET /api/plugins` 分层、接管网址前缀反向代理。路线 1 串行 T1–T6，每任务实现轮+只读质量轮（含修复轮/修复审查轮）全闭环；最终质量轮**通过**（上一轮「通过（有条件）」的 6 项全部闭环）。方案 `docs/compose/plans/2026-11-24-2026-11-24-网关主程序-网页托管-token鉴权与插件注册.md`。

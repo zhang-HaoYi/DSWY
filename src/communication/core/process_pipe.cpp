@@ -7,8 +7,55 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
+#include <cstdlib>
 
 namespace comm {
+
+namespace {
+
+/// 数据事件追踪开关（默认关闭，进程内只读一次）。
+///
+/// 读循环每收到一批 stdout/stderr 数据就会醒一次；对 screenrecord 这类持续输出，
+/// 频率可达数万次/秒（200s 实测 5,227,840 行 / 501.5 MiB，占全部日志 99.995%），
+/// 足以冲爆 message 队列并占满磁盘。故逐事件 DBG 改为：
+///   1) 默认关闭——关闭时不构造字符串、不打点；
+///   2) 排障时置环境变量 MYLIB_PIPE_TRACE=1（"0"/空 = 关闭）打开；
+///   3) 打开后仍按同类事件 ≥1s 时间窗限流，被省略的次数附在下一行「省略=N 次」。
+/// WAIT_TIMEOUT 的 5s 限流、管道断开/错误日志不受本开关影响，保持原样。
+bool pipe_trace_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MYLIB_PIPE_TRACE");
+        if (value == nullptr || value[0] == '\0') return false;
+        return !(value[0] == '0' && value[1] == '\0');
+    }();
+    return enabled;
+}
+
+/// 单类事件的 ≥1s 时间窗限流器；被省略次数累积到下一次允许输出时取走。
+class pipe_trace_gate {
+public:
+    bool allow() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_ < std::chrono::seconds(1)) {
+            ++suppressed_;
+            return false;
+        }
+        last_ = now;
+        return true;
+    }
+    unsigned long long take_suppressed() {
+        const unsigned long long n = suppressed_;
+        suppressed_ = 0;
+        return n;
+    }
+
+private:
+    std::chrono::steady_clock::time_point last_{};
+    unsigned long long suppressed_ = 0;
+};
+
+}  // namespace
 
 // UTF-8 转 UTF-16
 inline std::wstring utf8_to_wide(const std::string& str) {
@@ -342,13 +389,33 @@ comm_result<void> ProcessPipe::start() {
 
         bool process_exited = false;
         int loop_count = 0;
+
+        // 数据事件逐次 DBG：默认关闭（MYLIB_PIPE_TRACE=1 打开），打开后同类事件
+        // ≥1s 一条。只影响日志，读/回调/缓冲语义与错误路径不变。
+        const bool trace_data_events = pipe_trace_enabled();
+        pipe_trace_gate stdout_trace_gate;
+        pipe_trace_gate stderr_trace_gate;
+        auto log_data_event = [&](bool is_stdout, int loop) {
+            if (!trace_data_events) return;
+            pipe_trace_gate& gate = is_stdout ? stdout_trace_gate : stderr_trace_gate;
+            if (!gate.allow()) return;
+            std::string line = is_stdout
+                ? "<ProcessPipe> [DBG] WFMO=WAIT_OBJECT_0 (stdout), 循环=" + std::to_string(loop)
+                : "<ProcessPipe> [DBG] WFMO=WAIT_OBJECT_0+1 (stderr), 循环=" + std::to_string(loop);
+            const unsigned long long omitted = gate.take_suppressed();
+            if (omitted > 0) {
+                line += ", 省略=" + std::to_string(omitted) + " 次";
+            }
+            print(MES::_log, line);
+        };
+
         while (impl_->is_running && !process_exited) {
             unsigned long result = WaitForMultipleObjects(2, handles, FALSE, 100);
             ++loop_count;
 
             if (result == WAIT_OBJECT_0) {
                 // stdout 有数据或管道断开
-                print(MES::_log, "<ProcessPipe> [DBG] WFMO=WAIT_OBJECT_0 (stdout), 循环=" + std::to_string(loop_count));
+                log_data_event(true, loop_count);
                 if (!read_pipe_data(impl_->hChildStd_OUT_Rd, true)) {
                     // PeekNamedPipe 失败，管道已断开，检查进程
                     print(MES::_log, "<ProcessPipe> [DBG] stdout 管道断开，检查进程退出");
@@ -359,7 +426,7 @@ comm_result<void> ProcessPipe::start() {
                 }
             } else if (result == WAIT_OBJECT_0 + 1) {
                 // stderr 有数据或管道断开
-                print(MES::_log, "<ProcessPipe> [DBG] WFMO=WAIT_OBJECT_0+1 (stderr), 循环=" + std::to_string(loop_count));
+                log_data_event(false, loop_count);
                 if (!read_pipe_data(impl_->hChildStd_ERR_Rd, false)) {
                     print(MES::_log, "<ProcessPipe> [DBG] stderr 管道断开，检查进程退出");
                     if (check_process_exited()) {

@@ -532,7 +532,7 @@ cmake --preset x64-debug-manifest
 | `mylib_runtime_registry` | 通用注册表子模块（键值 + 类型注册） | STATIC |
 | `mylib_network` | 网络通信 | STATIC |
 | `mylib_communication` | IPC/Python/aria2/FFmpeg/Whisper/Docker | STATIC |
-| `mylib_adb` | ADB 设备管理 | STATIC |
+| `mylib_communication_adb` | ADB 设备管理 / 屏幕流 / 单指触控 / UI 树（communication/adb 子模块） | STATIC |
 | `mylib_ai_client` | LLM 客户端 | STATIC |
 | `mylib_ai_neural_network` | 神经网络（布局抽象 + 配置驱动 + 注册根治） | STATIC |
 | `mylib_ai_network` | 神经网络框架 | STATIC |
@@ -588,7 +588,7 @@ cmake --preset x64-debug-manifest
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
 | [argparse](include/argparse/README.md) | 轻量级命令行参数解析器，类 Python argparse API | HEADER_ONLY | — |
-| [adb](include/adb/README.md) | ADB Android 设备管理与屏幕截图（依赖 OpenCV） | STATIC | — |
+| [communication/adb](include/communication/adb/README.md) | ADB Android 设备管理、screenrecord 屏幕流、单指触控、uiautomator UI 树（零 OpenCV） | STATIC | — |
 
 ### AI 模块
 
@@ -695,7 +695,7 @@ if (result.ok()) {
 
 | 依赖 | 用途 | 模块 |
 |------|------|------|
-| OpenCV | 图像处理 | CV, adb |
+| OpenCV | 图像处理 | CV |
 | whisper.cpp | 语音识别 | communication/whisper |
 
 ## 项目结构
@@ -741,7 +741,6 @@ My_lib/
 │   ├── CMakeLists.txt
 │   └── demo_terminal_ui.cpp
 ├── include/                        # 头文件（混合库：header-only + 编译单元声明）
-│   ├── adb/                        # ADB 设备管理
 │   ├── AI/
 │   │   ├── client/                 # LLM 统一客户端
 │   │   ├── network/                # 神经网络框架（旧分支，已停止维护）
@@ -750,7 +749,7 @@ My_lib/
 │   │   ├── tts/                    # 语音合成接口
 │   │   └── README.md
 │   ├── audio/                      # 音频系统（SDL2 后端、多轨道混音）
-│   ├── communication/              # 进程间通信与外部工具集成（aria2/docker/ffmpeg/python/whisper）
+│   ├── communication/              # 进程间通信与外部工具集成（aria2/docker/ffmpeg/python/whisper/adb）
 │   ├── config/                     # JSON 配置管理
 │   ├── CV/                         # 计算机视觉模块（algo/capture/camera/concepts/gpu/hash/interpolation/io/scaling）
 │   ├── debug/                      # 调试工具集与测试框架（debug::test 单元测试框架）

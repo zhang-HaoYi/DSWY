@@ -27,7 +27,7 @@ set(MYLIB_ALL_TARGETS
     mylib_communication
     mylib_module_loader
     mylib_python
-    mylib_adb
+    mylib_communication_adb
     mylib_office
     mylib_aria2
     mylib_ffmpeg
