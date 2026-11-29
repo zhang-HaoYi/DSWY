@@ -701,6 +701,9 @@ POST   /topic/register       — 主题注册
 GET    /topic/list           — 主题列表
 POST   /service/register     — 服务注册
 GET    /service/list         — 服务列表
+POST   /sub/register         — 订阅注册 {topic,node,host,port}（心跳 upsert）
+GET    /sub/list?topic=      — 订阅者列表（TTL 15s 内有效，空 topic 返回全部）
+DELETE /sub/unregister?topic&node — 取消订阅注册
 GET    /resolve?target&type  — 地址解析
 GET    /health               — 健康检查
 ```
@@ -710,6 +713,51 @@ GET    /health               — 健康检查
 ```
 node_master
     └── network::api::http_server  (自实现)
+```
+
+---
+
+## 7.1 订阅式收发（仿 ROS 组播语义，2026-11-26 增强）
+
+### 同进程（sync / async 节点）
+
+- 新增进程级单例 `message::node::intra_router`（`include/message/node/intra_router.h`，内部为 `message_tree` Trie）。
+- `intra_process_transport` 与 `queue_transport` 的订阅注册进共享路由：
+  **节点 A `advertise` → 节点 B 同 topic `subscribe` 直接收到**（此前各 transport 独立、节点间不通）。
+- 隔离（不串）保证：按 topic 精确匹配分发；`+`/`*` 通配符仅订阅串显式包含时生效；
+  service 不进共享路由，保持每节点点对点。
+- `queue_transport` 保持 per-node `spin_once` 消费语义（订阅双注册：本地 bus 队列 + 共享路由桥接）。
+
+### 跨进程（HTTP 节点）
+
+两步仿 ROS 流程：
+
+1. **订阅注册**：`connect_master()` 后 `subscribe()` 自动向 Master `POST /sub/register`
+   （worker 线程心跳重发，5s 周期，TTL 15s；`unsubscribe` / `shutdown` 自动清理）。
+2. **发布扇出**：`publish()` = 本地分发（同步，原语义不变）+ 异步扇出线程按订阅表
+   逐个 `POST /msg/{topic}` 推给远程订阅者（队列有界 1024，drop_oldest，热路径零阻塞）。
+
+**降级**：未 `connect_master` 或 Master 不可达 → 订阅缓存清空 → 仅本地投递，不崩不卡。
+
+### transport 接口变更（源码兼容）
+
+```cpp
+virtual uint64_t subscribe(const std::string& topic, cb) = 0;  // 原 void，返回订阅句柄
+virtual void unsubscribe(uint64_t id);                          // 新增，默认空实现
+virtual std::vector<std::string> get_subscribed_topics() const; // 新增，默认空
+```
+
+`subscriber` 据此实现真正反注册：析构 / `unsubscribe()` 移除回调（修 UAF），
+`set_callback` 替换不叠加（修重复投递）。
+
+### 新增 API（additive，旧签名零改动）
+
+```cpp
+// 命名空间隔离：本节点所有 topic/service 自动加前缀（默认空 = 零行为变化）
+node->set_namespace("/robot1");   // /cmd → /robot1/cmd
+
+// 定向组播：按节点名 1 发 N 收（经 Master GET /node?name= 解析，自动跳过自身）
+int sent = node->publish_to({"node_b", "node_c"}, "/topic", {{"x", 1}});
 ```
 
 ---
@@ -747,6 +795,12 @@ public:
 ### 概述
 
 UDP 组播发现模块，用于局域网内自动发现其他节点。每个节点定期广播自己的存在，同时监听其他节点的公告。
+
+**订阅表公告（2026-11-26 增强）**：公告 JSON 附带 `subs: [topic...]` 字段
+（来源 `set_topics_provider()` 回调，node_handle 接入 `transport->get_subscribed_topics()`），
+`discovered_node` 新增 `subs` 成员。`node_handle::enable_multicast_discovery()` 同时把
+该订阅表接为 `http_transport` 的 peer provider：**无 Master 模式下**，发布端按
+"发现的节点中谁订阅了该 topic" 兜底扇出。
 
 ### API
 

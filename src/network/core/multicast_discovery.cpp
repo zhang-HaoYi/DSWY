@@ -105,6 +105,11 @@ void multicast_discovery::set_on_node_lost(std::function<void(const std::string&
     on_node_lost_ = std::move(callback);
 }
 
+void multicast_discovery::set_topics_provider(std::function<std::vector<std::string>()> provider) {
+    std::lock_guard lock(topics_provider_mutex_);
+    topics_provider_ = std::move(provider);
+}
+
 void multicast_discovery::announcement_loop() {
     while (running_) {
         // 构建公告消息
@@ -114,6 +119,14 @@ void multicast_discovery::announcement_loop() {
         announcement["port"] = node_port_;
         announcement["timestamp"] = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
+
+        // 附带本节点订阅表（供对端做无 Master 模式的组播收发）
+        {
+            std::lock_guard lock(topics_provider_mutex_);
+            if (topics_provider_) {
+                announcement["subs"] = topics_provider_();
+            }
+        }
 
         std::string data = announcement.dump();
         address dest(config_.multicast_group, config_.multicast_port);
@@ -150,6 +163,13 @@ void multicast_discovery::parse_announcement(const std::string& data) {
         node.port = json.value("port", 0);
         node.last_seen_ms = json.value("timestamp", 0);
 
+        // 解析公告附带的订阅表
+        if (json.contains("subs") && json["subs"].is_array()) {
+            for (const auto& s : json["subs"]) {
+                if (s.is_string()) node.subs.push_back(s.get<std::string>());
+            }
+        }
+
         // 忽略自己的公告
         if (node.name == node_name_) return;
 
@@ -159,6 +179,7 @@ void multicast_discovery::parse_announcement(const std::string& data) {
 
         if (it != discovered_nodes_.end()) {
             it->last_seen_ms = node.last_seen_ms;
+            it->subs = std::move(node.subs);  // 订阅表随公告刷新
         } else {
             discovered_nodes_.push_back(node);
             if (on_node_discovered_) {

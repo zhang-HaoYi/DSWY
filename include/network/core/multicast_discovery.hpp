@@ -23,6 +23,7 @@ struct discovered_node {
     std::string host;
     int port;
     int64_t last_seen_ms;  // 最后发现时间
+    std::vector<std::string> subs;  ///< 该节点公告的订阅 topic 表（组播收发兜底）
 };
 
 /**
@@ -79,6 +80,14 @@ public:
      */
     void set_on_node_lost(std::function<void(const std::string&)> callback);
 
+    /**
+     * @brief 设置本节点订阅表提供者
+     *
+     * 公告线程每次广播时调用该回调获取当前订阅 topic 列表，
+     * 附带进公告 JSON 的 `subs` 字段，供对端做无 Master 模式的组播收发。
+     */
+    void set_topics_provider(std::function<std::vector<std::string>()> provider);
+
 private:
     void announcement_loop();
     void listening_loop();
@@ -99,6 +108,8 @@ private:
 
     std::function<void(const discovered_node&)> on_node_discovered_;
     std::function<void(const std::string&)> on_node_lost_;
+    std::function<std::vector<std::string>()> topics_provider_;  ///< 订阅表提供者
+    mutable std::mutex topics_provider_mutex_;
 };
 
 } // namespace network::discovery
