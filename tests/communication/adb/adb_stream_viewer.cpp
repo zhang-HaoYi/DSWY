@@ -405,7 +405,7 @@ int main(int argc, char** argv) {
     // 后台轮询显示几何：旋转/尺寸变化 → 重启屏幕流换采集尺寸（固定尺寸模式不启用）
     adb_decode::display_watcher geometry_watcher;
     if (adaptive_size) {
-        geometry_watcher.start(adb_path, opt.serial, 1000);
+        geometry_watcher.start(adb_path, opt.serial, 900);
     }
 
     // --- 显示能力探测 --------------------------------------------------------
@@ -725,6 +725,10 @@ int main(int argc, char** argv) {
     std::cout << "drops=" << (total.drops + queue.dropped()) << " (stream=" << total.drops
               << " queue=" << queue.dropped() << ")\n";
     std::cout << "resyncs=" << total.resyncs << "\n";
+    std::cout << "geometry_polls=" << geometry_watcher.polls() << "\n";
+    std::cout << "geometry_hits=" << geometry_watcher.hits() << "\n";
+    std::cout << "geometry_shell_starts=" << geometry_watcher.shell_starts() << "\n";
+    std::cout << "geometry_shell_restarts=" << geometry_watcher.shell_restarts() << "\n";
     std::cout << "fps=" << (fps > 0 ? std::to_string(fps) : "0") << "\n";
     std::cout << "elapsed_sec=" << total_s << "\n";
     std::cout << "state=" << comm::adb::stream_state_name(total.state) << "\n";

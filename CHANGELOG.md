@@ -35,6 +35,7 @@
 
 ### 📝 Changed
 
+- **fix(tests) · 显示几何轮询**：后台旋转检测改为一条常驻 adb shell（`detail::adb_transport::open_shell` + `shell_session::run_batch` 的 ack 协议），轮询路径的 adb 进程 spawn 从约 1 次/秒降到 1 次/会话（15 s 实测 12→1 行），断线按 1/2/4/5 s 退避重开，退出时 close + join 不残留。
 - **fix(tests) · 采集尺寸与旋转自适应**：demo/viewer 按设备显示几何取同朝向等比尺寸（竖 720x1280 / 横 1280x720），旋转时重启采集 + 重建解码管线 + 窗口按帧比例缩放；PNG 走 `screencap -p` 原生分辨率。修复「16:9 内容被 9:16 信箱化缩小」。
 - **fix(communication/adb) · push/pull/install 本地路径编码**：本地侧归一化后转回 UTF-8 再进 argv（ACP 中文路径不再变 U+FFFD），远端路径逐字不变；错误消息中的本地路径统一 UTF-8。
 

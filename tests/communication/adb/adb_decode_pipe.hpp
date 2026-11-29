@@ -17,7 +17,9 @@
  * - 采集尺寸 / 显示比例自适应：`screenrecord --size` 是固定尺寸，设备旋转后画面会被
  *   缩放并信箱化（实测横屏 1920x1080 设备上 `--size 720x1280` 的帧非黑像素仅 30.71%）。
  *   本头提供「当前显示几何」（`dumpsys window displays` 的 `cur=WxH`）查询与后台轮询，
- *   以及按帧宽高比计算窗口尺寸的纯数学工具；重新 `start()` 屏幕流/解码管线的时机由
+ *   以及按帧宽高比计算窗口尺寸的纯数学工具；轮询线程用**一条常驻 adb shell**
+ *   （`comm::adb::detail::adb_transport::open_shell` + `shell_session::run_batch`）执行
+ *   `dumpsys`，不再每轮新建 adb 进程；重新 `start()` 屏幕流/解码管线的时机由
  *   调用方（两个测试程序）决定（见 display_watcher / fit_window_size）。
  *
  * 仅测试程序使用：库本体不解码（C14）。
@@ -25,6 +27,7 @@
 
 #pragma once
 
+#include "communication/adb/detail/transport.hpp"
 #include "communication/adb/envelope_view.hpp"
 #include "communication/process_pipe.hpp"
 
@@ -42,6 +45,7 @@
 #include <functional>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -203,8 +207,14 @@ inline display_geometry query_display_geometry(const std::string& adb_path, cons
 }
 
 /// 后台轮询设备显示几何：横竖屏切换 / 尺寸覆盖变化时 latest() 跟着变
-/// @details 单独线程跑 adb（`dumpsys window displays` 在模拟器上约 0.1–0.8s），
-///          不阻塞调用方主循环；线程在 stop()/析构时 join，全路径有界。
+/// @details 用 `comm::adb::detail::adb_transport::create` + `open_shell()` 建立**一条常驻
+///          adb shell 会话**，循环里只经 shell 协议发 `dumpsys window displays`
+///          （`shell_session::run_batch`），不再每轮新建 adb 进程。修复前每轮轮询都新起
+///          一个 adb.exe（带设备侧 shell），1 s 一次 ⇒ 每秒 3 条 `<ProcessPipe>` INF 日志、
+///          一个持续翻新的 adb 进程（用户可见的「频繁的重复创建」）；现在整轮运行只在
+///          启动时创建一次常驻 shell，异常时关闭并按 1 s/2 s/4 s（上限 5 s）退避重开。
+///          线程在 stop()/析构时先 close() 会话再 join，不残留 adb shell 进程；
+///          会话建立失败不会让线程退出（主循环仍在读 latest()），而是退避重试直到 stop()。
 class display_watcher {
 public:
     display_watcher() = default;
@@ -213,7 +223,9 @@ public:
     display_watcher& operator=(const display_watcher&) = delete;
 
     /// 启动轮询（adb 路径为空返回 false；几何未知时继续轮询，不报错）
-    bool start(const std::string& adb_path, const std::string& serial, int interval_ms = 1000) {
+    /// @param interval_ms 轮询目标周期（毫秒）：扣除 dumpsys 执行时间后补足到该周期，
+    ///                    保持 ≤1 s，旋转检测延迟不劣于修复前
+    bool start(const std::string& adb_path, const std::string& serial, int interval_ms = 900) {
         stop();
         if (adb_path.empty()) return false;
         adb_path_ = adb_path;
@@ -224,10 +236,12 @@ public:
         return true;
     }
 
-    /// 停止轮询并等待线程退出（幂等）
+    /// 停止轮询并等待线程退出（幂等）：先置停止位，join 后关闭常驻 shell（不在会话
+    /// 使用中并发 close，避免与 run_batch 竞争）
     void stop() {
         stop_.store(true);
         if (thread_.joinable()) thread_.join();
+        shell_.close();
     }
 
     /// 最近一次查询到的显示几何（未查得/查询失败时为无效几何）
@@ -239,13 +253,102 @@ public:
     /// 成功查询次数（诊断用）
     std::uint64_t hits() const { return hits_.load(); }
 
+    /// dumpsys 轮询次数（诊断用）
     std::uint64_t polls() const { return polls_.load(); }
 
+    /// 常驻 shell 重开次数（会话启动失败/命令失败/超时后的退避重开，诊断用）
+    std::uint64_t shell_restarts() const { return shell_restarts_.load(); }
+
+    /// 常驻 shell 成功启动次数（正常应恒为 1；重开/重试会递增，诊断用）
+    std::uint64_t shell_starts() const { return shell_starts_.load(); }
+
+    /// 轮询失败次数（run_batch 返回错误，诊断用）
+    std::uint64_t failures() const { return failures_.load(); }
+
+    /// 最近一次失败描述（无失败为空）
+    std::string last_error() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return last_error_;
+    }
+
 private:
+    using steady_clock = std::chrono::steady_clock;
+
+    /// 可被 stop() 打断的睡眠（50 ms 粒度；退出时不空等）
+    void sleep_ms(int total_ms) const {
+        for (int slept = 0; slept < total_ms && !stop_.load(); slept += 50) {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(std::min(50, total_ms - slept)));
+        }
+    }
+
+    /// 退避序列：0 → 1 s → 2 s → 4 s → 5 s 封顶
+    static int next_backoff_ms(int current_ms) {
+        if (current_ms <= 0) return 1000;
+        return std::min(current_ms * 2, 5000);
+    }
+
+    void set_error(const std::string& text) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_error_ = text;
+    }
+
     void run() {
+        namespace adb_detail = comm::adb::detail;
+
+        comm::adb::adb_config config;
+        config.adb_path = adb_path_;
+        config.serial = serial_;
+        config.shell_ack_timeout_ms = k_ack_timeout_ms;
+        // 本类自己负责「关闭 + 退避重开」，不要让库内自动重启掩盖会话抖动
+        config.max_shell_restarts = 0;
+        // dumpsys window displays 输出只有几十 KB；收紧上限，异常堆积时尽快失败
+        config.max_output_bytes = 1u << 20;
+
+        int backoff_ms = 0;
         while (!stop_.load()) {
+            if (!transport_) {
+                auto created = adb_detail::adb_transport::create(config);
+                if (!created.ok()) {
+                    set_error("创建 adb 传输层失败: " + created.error_string());
+                    backoff_ms = next_backoff_ms(backoff_ms);
+                    sleep_ms(backoff_ms);
+                    continue;
+                }
+                transport_ = std::make_unique<adb_detail::adb_transport>(
+                    std::move(created.value()));
+            }
+
+            if (!shell_.running()) {
+                auto opened = transport_->open_shell();
+                if (!opened.ok()) {
+                    set_error("打开常驻 adb shell 失败: " + opened.error_string());
+                    shell_.close();
+                    shell_restarts_.fetch_add(1);
+                    backoff_ms = next_backoff_ms(backoff_ms);
+                    sleep_ms(backoff_ms);
+                    continue;
+                }
+                shell_ = std::move(opened.value());
+                shell_starts_.fetch_add(1);
+                backoff_ms = 0; // 会话可用：退避归零
+            }
+
+            const auto poll_started = steady_clock::now();
             polls_.fetch_add(1);
-            const display_geometry geometry = query_display_geometry(adb_path_, serial_);
+            auto ran = shell_.run_batch({{"dumpsys", "window", "displays"}},
+                                        k_ack_timeout_ms);
+            if (!ran.ok()) {
+                failures_.fetch_add(1);
+                shell_restarts_.fetch_add(1);
+                set_error("dumpsys window displays 失败: " + ran.error_string());
+                shell_.close();
+                backoff_ms = next_backoff_ms(backoff_ms);
+                sleep_ms(backoff_ms);
+                continue;
+            }
+
+            const display_geometry geometry = parse_display_geometry(ran.value());
             if (geometry.valid()) {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -253,19 +356,46 @@ private:
                 }
                 hits_.fetch_add(1);
             }
-            for (int slept = 0; slept < interval_ms_ && !stop_.load(); slept += 50) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+            const std::uint64_t polls = polls_.load();
+            if (polls % 10 == 0) {
+                std::cout << "[adb] display_watcher: polls=" << polls
+                          << " hits=" << hits_.load()
+                          << " shell_restarts=" << shell_restarts_.load()
+                          << " geometry=" << (geometry.valid() ? geometry.to_string() : "?")
+                          << "\n";
             }
+
+            // 补足到目标周期（dumpsys 已耗时从间隔里扣除），保持轮询周期 ≤1 s
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() -
+                                                                      poll_started)
+                    .count();
+            const int remaining_ms =
+                std::max(0, interval_ms_ - static_cast<int>(elapsed_ms));
+            sleep_ms(remaining_ms);
         }
+
+        // 线程退出路径：先关会话（结束设备侧 shell），停止位保证 run_batch 不再发起
+        shell_.close();
+        transport_.reset();
     }
+
+    static constexpr int k_ack_timeout_ms = 2000; ///< 单条 dumpsys 的 ack 超时
 
     std::string adb_path_;
     std::string serial_;
-    int interval_ms_ = 1000;
+    int interval_ms_ = 900;
     mutable std::mutex mutex_;
     display_geometry geometry_;
+    std::string last_error_;
+    std::unique_ptr<comm::adb::detail::adb_transport> transport_;
+    comm::adb::detail::shell_session shell_;
     std::atomic<std::uint64_t> hits_{0};
     std::atomic<std::uint64_t> polls_{0};
+    std::atomic<std::uint64_t> shell_starts_{0};
+    std::atomic<std::uint64_t> shell_restarts_{0};
+    std::atomic<std::uint64_t> failures_{0};
     std::atomic<bool> stop_{true};
     std::thread thread_;
 };

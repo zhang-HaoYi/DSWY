@@ -191,10 +191,16 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
     （实测横屏 16:9 内容塞进 720×1280 时非黑像素只剩 30.71%，画面 720×405 居中）——这正是「9:16 + 大黑框 +
     缩小 16:9」的根因。缩小版与旧默认同量级，软编帧率不掉档（模拟器实测 1080p 原生采集约 28 fps、
     1280 长边约 68 fps）。
-  - 后台线程按 1 s 轮询显示几何，变化即 `stop()`+`start()` 重启屏幕流换尺寸（seq/统计跨重启累计，重启首帧带
-    `RESTART`），旧 ffmpeg 管线先 `stop()`、新尺寸在首帧重新 `start()`（rawvideo 切帧尺寸随管线重建），
-    帧队列清空避免旧尺寸帧喂进新管线；窗口用 `WINDOW_NORMAL` + `resizeWindow` 按帧真实比例等比缩放到主屏
-    85% 区域内（窗口层面缩放，画布里不补黑边）。`--width/--height` 显式给出时保持旧的固定尺寸行为。
+  - 后台线程用**一条常驻 adb shell 会话**轮询显示几何（`detail::adb_transport::open_shell` +
+    `shell_session::run_batch` 执行 `dumpsys window displays`，解析逻辑不变），周期目标 900 ms（扣除 dumpsys
+    执行时间补足，实测约 0.91 s/次）；不再每轮新建 adb 进程——修复前 1 s 一个新 adb + 设备侧 shell，
+    即用户看到的「`<ProcessPipe>` 频繁重复创建」。会话异常/设备掉线时 `close()` 并按 1 s/2 s/4 s（上限 5 s）
+    退避重开（库内自动重启关闭，由本线程自己计数/退避）；停止时置停止标志并 join 线程，线程退出前 close（`stop()` 末尾再幂等 close），退出后不残留 adb shell；
+    摘要里的 `geometry_polls/hits/shell_starts/shell_restarts` 用于核对轮询次数与重开次数。几何变化即
+    `stop()`+`start()` 重启屏幕流换尺寸（seq/统计跨重启累计，重启首帧带 `RESTART`），旧 ffmpeg 管线先
+    `stop()`、新尺寸在首帧重新 `start()`（rawvideo 切帧尺寸随管线重建），帧队列清空避免旧尺寸帧喂进新管线；
+    窗口用 `WINDOW_NORMAL` + `resizeWindow` 按帧真实比例等比缩放到主屏 85% 区域内（窗口层面缩放，画布里不补黑边）。
+    `--width/--height` 显式给出时保持旧的固定尺寸行为。
   - **PNG 模式例外**：PNG 走 `exec-out screencap -p`（单进程单帧），输出为设备原生分辨率（模拟器
     1080×1920），不按上面的采集尺寸（720×1280 等）缩放；只有 H.26x 路径按显示几何取同朝向等比尺寸。
     窗口仍按帧真实比例缩放。

@@ -63,7 +63,7 @@ constexpr int k_fallback_width = 720;   ///< 取不到设备显示几何时的�
 constexpr int k_fallback_height = 1280; ///< 取不到设备显示几何时的兜底采集高度
 constexpr const char* k_window = "adb_demo";
 constexpr int k_startup_timeout_sec = 30; ///< 首帧等待上限（超过判无采集能力）
-constexpr int k_geometry_poll_ms = 1000;  ///< 显示几何轮询间隔（旋转自适应延迟上限）
+constexpr int k_geometry_poll_ms = 900;   ///< 显示几何轮询目标周期（常驻 shell 内 dumpsys；≤1 s）
 /// 两次几何重启的最小间隔：旋转过渡期偶发中间值时不抖动着反复重启
 constexpr auto k_geometry_restart_gap = std::chrono::milliseconds(2500);
 
@@ -684,6 +684,10 @@ int run_showscreen(const demo_options& opt) {
               << "window=" << window_w << "x" << window_h << "\n"
               << "drops=" << total.drops << "\n"
               << "bytes=" << total.bytes << "\n"
+              << "geometry_polls=" << geometry_watcher.polls() << "\n"
+              << "geometry_hits=" << geometry_watcher.hits() << "\n"
+              << "geometry_shell_starts=" << geometry_watcher.shell_starts() << "\n"
+              << "geometry_shell_restarts=" << geometry_watcher.shell_restarts() << "\n"
               << "frame_sizes=";
     if (frame_sizes.empty()) {
         std::cout << "-";
