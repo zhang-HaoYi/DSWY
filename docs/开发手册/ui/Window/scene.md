@@ -39,7 +39,7 @@
 
 ```text
 scene.h
-├── control/model.h 与 control/model/*.h（25 个内置控件头，含 canvas、text_input）
+├── control/model.h 与 control/model/*.h（26 个内置控件头，含 canvas、text_input、property_grid）
 ├── core/ui_event.h、core/ui_renderer.h
 ├── window_id.h、window_theme.h、window_titlebar.h
 ├── ../../message/print.hpp → include/message/print.hpp（日志）
@@ -66,7 +66,7 @@ scene.h
 | `ensure_builtin_controls()` | `inline void ensure_builtin_controls()` | `std::call_once` 一次性注册，线程安全 |
 | `register_builtin_controls()` | `inline void register_builtin_controls()` | 向后兼容别名，转发到 `ensure_builtin_controls()` |
 
-已注册工厂（`factory_registry`，与实现一致）：`label`、`button`、`panel`、`split_panel`、`popup`、`toolbar`、`status_bar`、`scroll_list`、`context_menu`、`checkbox`、`progress_bar`、`slider`、`color_picker`、`image_popup`、`container`、`text_input`、`text_display`、`text_editor`、`i18n_label`、`i18n_button`、`sidebar`、`markdown_renderer`、`code_renderer`、`console_output`、`tree_view`、`canvas`。
+已注册工厂（`factory_registry`，与实现一致）：`label`、`button`、`panel`、`split_panel`、`popup`、`toolbar`、`status_bar`、`scroll_list`、`context_menu`、`checkbox`、`progress_bar`、`slider`、`color_picker`、`image_popup`、`container`、`text_input`、`text_display`、`text_editor`、`i18n_label`、`i18n_button`、`sidebar`、`markdown_renderer`、`code_renderer`、`console_output`、`tree_view`、`property_grid`、`canvas`。
 
 > ⚠️ `image` 与 `dropdown` 的注册在源码中被注释（"暂时移除"），`layout` 与 dock 系列也未注册。这些控件需自行 `factory_registry::register_factory` 才能用 `add_control` 创建，否则 `model::load` 失败、`add_control` 返回 `nullptr`。
 

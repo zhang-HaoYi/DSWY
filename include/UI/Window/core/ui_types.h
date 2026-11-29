@@ -122,6 +122,7 @@ namespace ui {
         canvas,              // 画布控件（调用者回调自行绘制；模式A直通 / 模式B软件帧缓冲）
         color_picker,        // 颜色选择器（色相环 + SV 方块，HSV 选色）
         image_popup,         // 弹出式图片窗口（标题栏+关闭按钮，图片等比缩放）
+        property_grid,       // 属性表格控件（rviz 风格属性树：分组行+行内控件+底部按钮组）
         custom               // 实验槽位（单槽位，谁注册谁独占；新代码请改用 canvas）
     };
 

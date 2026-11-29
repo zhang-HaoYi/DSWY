@@ -1,0 +1,98 @@
+Test project E:/文档/work_space/C++/My_lib/build
+      Start  55: test_network_builder
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/Debug/test_network_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/Debug/test_network_builder.exe.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe.exe
+ 1/14 Test  #55: test_network_builder .............***Not Run   0.00 sec
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe
+      Start  59: test_dag_builder
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/Debug/test_dag_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/Debug/test_dag_builder.exe.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe
+ 2/14 Test  #59: test_dag_builder .................***Not Run   0.00 sec
+      Start 229: test_terminal_ui
+ 3/14 Test #229: test_terminal_ui .................   Passed    0.09 sec
+      Start 237: test_ui_widget_tree
+ 4/14 Test #237: test_ui_widget_tree ..............   Passed    0.11 sec
+      Start 241: test_window_ui
+ 5/14 Test #241: test_window_ui ...................***Timeout 240.09 sec
+[54644] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+Window UI 验收测试 - 全阶段
+================================
+测试总数: 30 项
+  阶段 A+B: 10项 | 阶段 C: 6项 | 阶段 D: 3项
+  阶段 E: 3项 | 阶段 F: 4项 | Sidebar: 2项 | TreeView: 2项
+================================
+
+cfg.custom_titlebar=1
+[54644] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[54644] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[54644] [32m|INF|[37m<SDL2_WINDOW> 选择sdl2渲染后端
+[54644] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[54644] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[54644] [32m|INF|[37m<UI_Scene> 进入场景: 
+开始验收测试...
+  按 [P] 标记通过  |  按 [F] 标记失败  |  按 [ESC] 退出
+  阶段C: [Space] 暂停/恢复动画
+
+进入主循环...
+
+      Start 246: test_window_ui_declarative
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/Debug/test_window_ui_declarative.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/Debug/test_window_ui_declarative.exe.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe.exe
+ 6/14 Test #246: test_window_ui_declarative .......***Not Run   0.00 sec
+      Start 253: test_webui_types
+ 7/14 Test #253: test_webui_types .................   Passed    0.04 sec
+      Start 254: test_webui_buffer
+ 8/14 Test #254: test_webui_buffer ................   Passed    0.04 sec
+      Start 255: test_webui_texture
+ 9/14 Test #255: test_webui_texture ...............   Passed    0.03 sec
+      Start 256: test_webui_device
+10/14 Test #256: test_webui_device ................   Passed    0.21 sec
+      Start 289: test_ui_init
+11/14 Test #289: test_ui_init .....................   Passed    5.19 sec
+      Start 292: test_client_ui
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/Debug/test_client_ui.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/Debug/test_client_ui.exe.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe.exe
+12/14 Test #292: test_client_ui ...................***Not Run   0.00 sec
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe
+      Start 306: test_ui_canvas_bridge
+13/14 Test #306: test_ui_canvas_bridge ............   Passed   16.46 sec
+      Start 307: test_engine_runtime
+14/14 Test #307: test_engine_runtime ..............   Passed    0.52 sec
+
+64% tests passed, 5 tests failed out of 14
+
+Total Test time (real) = 262.86 sec
+
+The following tests FAILED:
+	 55 - test_network_builder (Not Run)
+	 59 - test_dag_builder (Not Run)
+	241 - test_window_ui (Timeout)
+	246 - test_window_ui_declarative (Not Run)
+	292 - test_client_ui (Not Run)
+Errors while running CTest

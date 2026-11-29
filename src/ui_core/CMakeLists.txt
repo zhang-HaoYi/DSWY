@@ -9,6 +9,8 @@ add_library(mylib_ui_core STATIC
     window_titlebar.cpp
     window_theme.cpp
     widget_parser.cpp
+    property_grid.cpp
+    property_grid_render.cpp
     declarative/theme_resolver.cpp
     declarative/compiler.cpp
     declarative/layout_solver.cpp

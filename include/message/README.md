@@ -12,6 +12,8 @@ message 模块提供完整的消息输出解决方案，包含日志管理、控
 - **进度条组件**：线程安全的进度显示，支持 ETA、速度显示、自定义刷新频率
 - **桌面通知**：跨平台系统桌面通知，Windows Shell_NotifyIconW / Linux notify-send / macOS osascript
 - **ANSI 颜色**：支持 16 色、256 色、RGB True Color 模式
+- **Node 子系统**：仿 ROS 订阅式收发（同进程共享路由 + 跨进程 Master 订阅注册/发布扇出）、RPC 服务、UDP 组播发现（公告带订阅表）、命名空间隔离、定向组播 `publish_to`；支持 Python 等外部语言侧载接入（见开发手册 07）
+- **二进制/类型化载荷（T5 反哺）**：模板 `publish<T>/subscribe<T>`（`advertise_typed`/`subscribe_typed` 双轨 traits，手册 10）、§4.4 分片/重组传输层（`fragment_codec`，手册 08）与 UDP 组播载荷通道（`udp_mcast_transport`，手册 09）
 
 ---
 
@@ -449,11 +451,15 @@ int main() {
 
 | 文档 | 内容 |
 |------|------|
-| `docs/message/README.md` | 模块概述、目录结构、构建配置、快速开始 |
-| `docs/message/01_architecture_and_design.md` | 模块全景图、设计哲学、设计模式、数据流 |
-| `docs/message/02_lifecycle_and_state.md` | Core/Node 子系统生命周期、状态机、线程安全 |
-| `docs/message/03_api_core_abstractions.md` | ansi/print/console/log_archive_config API 参考 |
-| `docs/message/04_api_progress_and_tensorboard.md` | progress_bar/tensorboard_logger API 与集成 |
-| `docs/message/05_api_node_subsystem.md` | Node 子系统（message/transport/pub/sub/RPC/node_handle） |
-| `docs/message/06_integration_and_best_practices.md` | 集成模式、最佳实践、反模式、已知问题 |
+| `docs/开发手册/message/README.md` | 模块概述、目录结构、构建配置、快速开始 |
+| `docs/开发手册/message/01_architecture_and_design.md` | 模块全景图、设计哲学、设计模式、数据流 |
+| `docs/开发手册/message/02_lifecycle_and_state.md` | Core/Node 子系统生命周期、状态机、线程安全 |
+| `docs/开发手册/message/03_api_core_abstractions.md` | ansi/print/console/log_archive_config API 参考 |
+| `docs/开发手册/message/04_api_progress_and_tensorboard.md` | progress_bar/tensorboard_logger API 与集成 |
+| `docs/开发手册/message/05_api_node_subsystem.md` | Node 子系统（transport/pub/sub/RPC/node_handle、§7.1 订阅式收发） |
+| `docs/开发手册/message/06_integration_and_best_practices.md` | 集成模式、最佳实践、反模式、已知问题 |
+| `docs/开发手册/message/07_sidecar_python.md` | Python 侧载接入（组播/订阅网络收发消息） |
+| `docs/开发手册/message/08_api_fragment_codec.md` | §4.4 分片/重组编解码（32 B 分片头、乱序归位、500 ms 超时、16 MB 缓冲、丢弃率统计） |
+| `docs/开发手册/message/09_api_udp_mcast_transport.md` | UDP 组播载荷传输（组播收片→重组→回调、与 http_transport 分工、故障注入、node_handle 集成） |
+| `docs/开发手册/message/10_api_typed_payload.md` | 模板类型化载荷双轨（payload_traits、advertise_typed/subscribe_typed、JSON vs 二进制选用口径） |
 | `notification.hpp`（自文档） | 桌面通知 API 参考 |

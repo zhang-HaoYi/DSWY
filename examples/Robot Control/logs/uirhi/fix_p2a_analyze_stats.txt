@@ -1,0 +1,38 @@
+== 纯数学对比度复算（WCAG）
+   #2B3540 vs #E9F0F6 = 10.83:1 (claim 10.83)
+   #222930 vs #8593A0 = 4.68:1 (claim 4.59)
+   #2B3540 vs #E9F0F6 check: lum_bg=0.0343 lum_fg=0.8630
+== BEFORE_implround_underlay: examples\Robot Control\logs\uirhi\after_view.png size=1280x800
+   clear (14, 20, 26) = 372008 px = 36.33%
+   panel (22, 30, 38) = 156899 px = 15.32%
+   white (255, 255, 255) = 154835 px = 15.12%
+   toolbar[966..1274]x[740..766]: clear=0 panel=0 btnbg2B3540=5607
+   btn clusters(x ranges): [(972, 1064), (1073, 1165), (1174, 1266)]
+   btn x[972..1064] y[742..763] area=2046 mode=(43, 53, 64) n=1929 (94.3%) text=(233, 240, 246) contrast=10.83:1
+   btn x[1073..1165] y[742..763] area=2046 mode=(43, 53, 64) n=1844 (90.1%) text=(232, 239, 245) contrast=10.73:1
+   btn x[1174..1266] y[742..763] area=2046 mode=(43, 53, 64) n=1834 (89.6%) text=(232, 239, 245) contrast=10.73:1
+   left[2..227]x[100..771]: panel_segs=1448 rows_with_panel=671 clear_segs=0 rows_with_clear=0
+      y=100: panel_runs=[(2, 227)] clear_runs=[]
+      y=130: panel_runs=[(2, 227)] clear_runs=[]
+      y=300: panel_runs=[(2, 227)] clear_runs=[]
+      y=500: panel_runs=[(2, 227)] clear_runs=[]
+      y=740: panel_runs=[(2, 227)] clear_runs=[]
+      y=760: panel_runs=[(2, 227)] clear_runs=[]
+      y=771: panel_runs=[] clear_runs=[]
+== AFTER_fix_no_underlay: examples\Robot Control\logs\uirhi\after_fix_view.png size=1280x800
+   clear (14, 20, 26) = 372008 px = 36.33%
+   panel (22, 30, 38) = 156899 px = 15.32%
+   white (255, 255, 255) = 154863 px = 15.12%
+   toolbar[966..1274]x[740..766]: clear=0 panel=0 btnbg2B3540=5607
+   btn clusters(x ranges): [(972, 1064), (1073, 1165), (1174, 1266)]
+   btn x[972..1064] y[742..763] area=2046 mode=(43, 53, 64) n=1929 (94.3%) text=(233, 240, 246) contrast=10.83:1
+   btn x[1073..1165] y[742..763] area=2046 mode=(43, 53, 64) n=1844 (90.1%) text=(232, 239, 245) contrast=10.73:1
+   btn x[1174..1266] y[742..763] area=2046 mode=(43, 53, 64) n=1834 (89.6%) text=(232, 239, 245) contrast=10.73:1
+   left[2..227]x[100..771]: panel_segs=1448 rows_with_panel=671 clear_segs=0 rows_with_clear=0
+      y=100: panel_runs=[(2, 227)] clear_runs=[]
+      y=130: panel_runs=[(2, 227)] clear_runs=[]
+      y=300: panel_runs=[(2, 227)] clear_runs=[]
+      y=500: panel_runs=[(2, 227)] clear_runs=[]
+      y=740: panel_runs=[(2, 227)] clear_runs=[]
+      y=760: panel_runs=[(2, 227)] clear_runs=[]
+      y=771: panel_runs=[] clear_runs=[]

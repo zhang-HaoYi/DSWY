@@ -42,3 +42,4 @@ add_subdirectory(智能体陪伴)
 # 数据集标注 —— WindowUI(SDL2) 图像目标检测标注软件
 add_subdirectory(数据集标注)
 add_subdirectory(网关)
+add_subdirectory("Robot Control")

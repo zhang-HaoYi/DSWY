@@ -11,6 +11,18 @@
 
 ## 当前要点
 
+### Robot Control 机器人控制系统主程序（T1–T6 + 最终质量轮 T7 全过，2026-11-29，**已交付**）
+- **交付面**：`examples/Robot Control/` 三 exe——主程序 `rocore.exe`（target `robot_control`，rhi 后端 gl 路径；仿 rviz 五区布局：顶部状态/电量条+工具栏、左侧 基本/rviz 页签、右侧 基本控制/rviz/快捷指令/终端页签、底部 Frame/返航 XYZ/状态栏；Displays 属性树、中央 3D/地图渲染视图（orbit 相机 + 网格地面 + 地图伪彩 + TF + 路径 + 激光 + STL 机器人 + costmap 图层）、视图取点交互、内嵌终端、快捷指令）、`sim_robot_node.exe`（10 话题周期发布，演示跨进程组播接入）、`ext_node_demo.exe`（第三方节点接入验收物）。跨进程全走 message::node UDP 组播；JSON+parser 常规载荷，大数据走 C++ 模板类型化二进制 + 32 B 分片头重组（kMaxFragmentBody=1368，128 KB=96 片）；配置 `config/robot_control.json`（§4.10 全字段）。
+- **反哺入库（§4.6 清单 11 行六列全勾）**：ui——property-grid 属性表格控件、地图/激光/路径/TF/点云/深度图/costmap/机器人渲染件族、视图取点工具状态机、label.h 白底缺陷入库修复；engine——orbit 相机控制器、深度→点云反投影、STL 模型加载；runtime——periodic_timer（独立线程 + 绝对时刻调度不累积漂移）；message——fragment_codec 分片重组、udp_mcast_transport 组播载荷收发、typed_payload/typed_endpoint 模板双轨、node_handle advertise_typed/subscribe_typed/enable_udp_mcast；15 本反哺手册页 + 各模块 README 登记同步。
+- **ui_rhi 渲染器独立任务（路线 2 全闭环）**：scissor 记录期生效（攒批 flush 根因修复，移除 3 处 T4 绕过）、SDF 覆盖率方向 GLSL/HLSL 双份修正、圆角几何重写为 5 块瓦片 + 4 个 1/4 圆盘、draw_shadow 只画外侧环带；按钮对比度 4.4:1→10.8:1（Pillow 像素定量）、工具栏深色带清除；证据持久化 `examples/Robot Control/logs/uirhi/`（SHA256 清单）。
+- **关键验证**：Debug+Release 双口径三进程实跑（退出码 0、组播 peer、[TX]/[RX] 双侧日志逐条对上、取点 err=0.000e+00 ≤ 1e-3、终端/页签 verify 全中）；§4.4 预算：fps 窗口化 Release 57.8/65.8、内存峰值 206–247 MB、单帧 120016 B/88 片、scan ≈10 Hz、丢弃率**联合读**（oversize/version/crc/malformed 全 0）；手册↔源码 §4.6 全量 13 对双向核对；聚焦 ctest 29 项 22 过（7 失败全为已知基线/flaky，`-E comprehensive --timeout 240` 口径）。
+- **遗留**：真人 GUI 点击复核与参考图 195332 整图目视、空闲机器 fps/丢弃率复测（高负载条件性 2 项 P2）、956/860 网格像素口径定论、P3-e dropdown 弹层 1–2px 压边、DX12 scissor 不作通过条件（选型锁定 gl）；逐项见方案 §7 台账与 T7 检查点。方案 `docs/compose/plans/2026-11-26-2026-11-26-robot-control-main-program.md`。
+
+### message 节点仿 ROS 订阅式收发 + 隔离增强 + Python 侧载（2026-11-26，**已交付**）
+- **交付面**：同进程共享路由 `intra_router`（`include/message/node/intra_router.h`，节点 A publish → 节点 B 同 topic subscribe 直接收到，此前 transport 各自独立不通）；跨进程仿 ROS 两步——Master 新增 `/sub/register`、`/sub/list`（TTL 15s）、`/sub/unregister` 订阅注册，`http_transport` 异步扇出线程按订阅表逐个 `POST /msg/{topic}`（有界队列 1024 drop_oldest，热路径零阻塞，Master 不可达优雅降级仅本地）；隔离三修（`unsubscribe` 反注册修 UAF、`set_callback` 替换语义修重复投递、`/msg/` 路由统一 `normalize_name` 修 topic key 不一致）；additive API：`set_namespace()` 命名空间隔离、`publish_to(node_names, …)` 按节点名定向组播、UDP 公告附带 `subs` 订阅表（无 Master 模式按发现订阅者兜底扇出）。方案 `docs/compose/plans/2026-11-26-message-node-subscription-pubsub.md`。
+- **关键验证**：`test_message_node` **21/21**（跨进程 Host 指令 → Slave 回 ack 双向回环 2/2、Master 关闭降级不崩、`publish_to` 定向命中且目标外节点 0 条、生命周期/命名空间/隔离断言全绿）；回归 `test_message_bus` 13/13（顺修既有并发用例挂死：容量 1000<4000 条丢消息致消费者死循环）、`test_message` ✅、`test_message_fmt` 37/37、`test_network` 25/25；`test_message_comprehensive` 压测仅验编译（补其缺失的 `thread::get_pool().init(4)`，修 "Thread pool not initialized" 刷屏的既有腐化）。
+- **侧载与手册**：新增 [07 — Python 侧载接入](docs/开发手册/message/07_sidecar_python.md)（3 条接入路径：Master 查表发布 / 注册心跳订阅 / UDP 组播无 Master 双向）+ 可运行脚本 `examples/python_sidecar/{publish,subscribe,announce}.py`（纯标准库，py_compile 全过）；[05 手册 §7.1](docs/开发手册/message/05_api_node_subsystem.md) 订阅式收发；**修腐化链接**：根 README 与 `include/message/README.md` 中 `docs/message/*`（目录已迁走）全部改为 `docs/开发手册/message/*`。
+
 ### 网关主程序：单 exe 网关示例（T1–T6 + 网页验收全过，2026-11-26 收尾，**已提交**）
 - **交付面**：`examples/网关/`（12 TU，target `gateway`，产物 `build/bin/Release/网关/网关主程序/网关主程序.exe`）——双角色启动编排（探活 /health 应答打印「网关服务正确」优雅退出；无应答拉起自身 `--server` 常驻）、静态网页托管（index 壳 + views 片段 + `path_text.hpp` 唯一路径编码入口、穿越恒 403）、sk-35 token 全量治理鉴权（PBKDF2-HMAC-SHA256 120000 迭代、JSON 台账原子写、随机会话 cookie + Bearer 双轨、限流 429、审计 JSONL 掩码、首启 admin bootstrap）、双目录 manifest 插件扫描 + `GET /api/plugins` 分层（anon 401 / user 简版 6 字段 / admin 全量）+ 接管前缀反向代理（剥离 Authorization/Cookie/Proxy-Authorization，大 chunked →502 显式失败）。README 629 行 12 节 + 59 条挂账台账。
 - **关键验证**：/W3 全量构建 12 TU 0 错、网关源码 0 警告（仅 2 条库头 argparse.hpp:471/:54 C4101 遗留）；功能回归 31/31（鉴权 13 + 反代 15 + 静态 5，穿越用原始 TCP 复测）；真实浏览器 27/27（Edge headless + CDP，修复过「views 内联 script 经 innerHTML 注入不执行」缺陷 → `js/views.js` 的 `window.GatewayViews` 钩子）；手册示例试编译运行全过（7 个异常子类 + parser 静态类字段 static_assert）。
@@ -559,7 +571,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [message](include/message/README.md) | 日志系统：异步归档、控制台操作、ANSI 颜色、进度条、桌面通知、TensorBoard Logger、{} 格式化输入、scanf 风格类型限定输入、Node 子系统（发布/订阅、RPC 服务、组播发现，自实现网络库替代 httplib） | STATIC | [docs](docs/message/) |
+| [message](include/message/README.md) | 日志系统：异步归档、控制台操作、ANSI 颜色、进度条、桌面通知、TensorBoard Logger、{} 格式化输入、scanf 风格类型限定输入、Node 子系统（**仿 ROS 订阅式收发**：同进程共享路由 + 跨进程 Master 订阅注册/发布扇出、RPC 服务、组播发现带订阅表、命名空间隔离、定向组播 `publish_to`，自实现网络库替代 httplib；含 **Python 侧载接入**） | STATIC | [docs](docs/开发手册/message/) |
 | [id](include/id/README.md) | 唯一标识符（UID）生成与管理，线程安全 | HEADER_ONLY | — |
 
 ### 核心模块
@@ -982,19 +994,20 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 | [08 — 兼容层](docs/ai/network/08_compatible_layer.md) | `compatible_base`、YOLOv8 / GGUF、GPU dispatch |
 | [09 — 强化学习](docs/ai/network/09_reinforcement_learning.md) | `q_learning_agent` 模块类、Q 表、JSON 持久化 |
 
-### Message 模块 (`docs/message/`)
+### Message 模块 (`docs/开发手册/message/`)
 
-消息系统（日志、通知、进度条、TensorBoard）开发者手册。
+消息系统（日志、通知、进度条、TensorBoard、Node 节点通信）开发者手册。
 
 | 文档 | 内容概要 |
 |------|----------|
-| [README](docs/message/README.md) | 文档索引、Quick Start、目录结构 |
-| [01 — 架构与设计](docs/message/01_architecture_and_design.md) | 消息系统架构设计 |
-| [02 — 生命周期与状态](docs/message/02_lifecycle_and_state.md) | 生命周期管理 |
-| [03 — 核心抽象](docs/message/03_api_core_abstractions.md) | 核心 API 抽象 |
-| [04 — 进度条与 TensorBoard](docs/message/04_api_progress_and_tensorboard.md) | 进度条与 TensorBoard Logger |
-| [05 — 节点子系统](docs/message/05_api_node_subsystem.md) | 节点子系统 |
-| [06 — 集成与最佳实践](docs/message/06_integration_and_best_practices.md) | 集成指南与最佳实践 |
+| [README](docs/开发手册/message/README.md) | 文档索引、Quick Start、目录结构 |
+| [01 — 架构与设计](docs/开发手册/message/01_architecture_and_design.md) | 消息系统架构设计 |
+| [02 — 生命周期与状态](docs/开发手册/message/02_lifecycle_and_state.md) | 生命周期管理 |
+| [03 — 核心抽象](docs/开发手册/message/03_api_core_abstractions.md) | 核心 API 抽象 |
+| [04 — 进度条与 TensorBoard](docs/开发手册/message/04_api_progress_and_tensorboard.md) | 进度条与 TensorBoard Logger |
+| [05 — 节点子系统](docs/开发手册/message/05_api_node_subsystem.md) | 节点子系统（含 §7.1 仿 ROS 订阅式收发、命名空间、定向组播） |
+| [06 — 集成与最佳实践](docs/开发手册/message/06_integration_and_best_practices.md) | 集成指南与最佳实践 |
+| [07 — Python 侧载接入](docs/开发手册/message/07_sidecar_python.md) | Python 经组播/订阅网络收发消息（3 条路径 + 可运行脚本） |
 
 ### Runtime 模块 (`docs/开发手册/runtime/`)
 
@@ -1110,6 +1123,8 @@ LLM 客户端框架（OpenAI / Anthropic / Ollama / MiMo / LM Studio）开发者
 
 | 阶段 | 说明 |
 |------|------|
+| Robot Control 机器人控制系统主程序（2026-11-26~29） | 仿 ROS 三 exe（`rocore`/`sim_robot_node`/`ext_node_demo`）rhi/gl 五区 rviz 式 UI + 跨进程组播 + 模板二进制分片重组（1368 B 口径）；路线 1 串行 T1–T6 + T7 最终质量轮**通过**，ui_rhi 渲染器独立任务路线 2 全闭环；反哺 ui/engine/runtime/message 共 11 项 + 15 本手册页（§4.6 六列全勾）；方案 `docs/compose/plans/2026-11-26-2026-11-26-robot-control-main-program.md` |
+| message 节点仿 ROS 订阅式收发 + 隔离增强（2026-11-26） | 同进程共享路由 + 跨进程 Master 订阅注册/异步扇出 + 命名空间/定向组播/组播公告订阅表；`test_message_node` 21/21（含跨进程双向 ack 回环）；Python 侧载手册 07 + 三脚本；方案 `docs/compose/plans/2026-11-26-message-node-subscription-pubsub.md` |
 | 线程池 SMT 并行效率与尾部衰减静态归因（2026-11-07） | T1–T5 + 附录 A–E 定稿；bench 实采 32T 扩展比 18.22 = 113.8% 物理核 / 56.9% 线程（δ≈0.76）、并发度 30.05/32；零代码改动 |
 | 推理 V1/V2 并行线 T4a–T4d（2026-11-02~05） | V1 行为锚定、InferRev 工厂、V2 并行引擎与异步在途层、算子内多线程内核与宽度决策器、V1 缺省接入；CPU 真实模型 @160 V2/V1 吞吐 2.883× |
 | ONNX 协议线 T1–T3（2026-11-01~02） | 自描述 attribute/dims、标准算子图双形态导出、ultralytics 标准图库内直读（真实 yolov8n.onnx 直读出框） |

@@ -465,11 +465,15 @@ void test_node_handle_async() {
 
 void test_concurrent_safety() {
     TEST("线程安全：多线程并发 publish/pop") {
-        message_queue<int> q({1000, overflow_policy::drop_oldest, consumer_mode::multi_compete});
-
         const int producer_count = 4;
         const int msgs_per_producer = 1000;
         const int total = producer_count * msgs_per_producer;
+
+        // 容量 ≥ 总消息数：本用例验证线程安全而非溢出，
+        // 否则 drop_oldest 丢消息后 consumed 永远到不了 total → 消费者死循环挂死
+        message_queue<int> q({static_cast<size_t>(total),
+                              overflow_policy::drop_oldest,
+                              consumer_mode::multi_compete});
 
         std::atomic<int> produced{0};
         std::atomic<int> consumed{0};
@@ -488,9 +492,13 @@ void test_concurrent_safety() {
         for (int c = 0; c < 2; ++c) {
             consumers.emplace_back([&q, &consumed, total]() {
                 int val;
+                int idle = 0;
                 while (consumed.load() < total) {
                     if (q.try_pop(val)) {
                         consumed++;
+                        idle = 0;
+                    } else if (++idle > 200000000) {
+                        break;  // 兜底：久无进展则退出，避免测试无限挂死
                     }
                 }
             });

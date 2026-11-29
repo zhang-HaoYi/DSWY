@@ -1,7 +1,7 @@
 # Window UI 分支开发手册
 
 > 适用范围：My_lib/include/UI/Window/ 与 My_lib/src/ui_core/、My_lib/src/ui_rhi/、My_lib/src/ui_sdl2/
-> 模块总数：85 个头文件、85 本模块手册，覆盖窗口壳、控件体系、渲染后端与工具函数四层。
+> 模块总数：90 个头文件、90 本模块手册，覆盖窗口壳、控件体系、渲染后端与工具函数四层。
 > 手册拆分方案：手册树与 include/UI/Window/ 目录同构，一个头文件对应一本同名 .md（实现 .cpp 并入同名手册并在头部注明路径），导航见 §2.3。
 
 ## 目录
@@ -93,7 +93,7 @@ control/mixin/（include/UI/Window/control/mixin/）：
 | control/mixin/hierarchy_mixin.h | [control/mixin/hierarchy_mixin.md](control/mixin/hierarchy_mixin.md) | 父子层级混入 |
 | control/mixin/animation_mixin.h | [control/mixin/animation_mixin.md](control/mixin/animation_mixin.md) | 动画混入 |
 
-control/model/（include/UI/Window/control/model/，26 个控件）：
+control/model/（include/UI/Window/control/model/，27 个控件）：
 
 | 相对路径 | 归属模块 | 作用 |
 |---|---|---|
@@ -123,6 +123,7 @@ control/model/（include/UI/Window/control/model/，26 个控件）：
 | control/model/markdown_renderer.h | [control/model/markdown_renderer.md](control/model/markdown_renderer.md) | Markdown 渲染 |
 | control/model/code_renderer.h | [control/model/code_renderer.md](control/model/code_renderer.md) | 代码渲染 |
 | control/model/sidebar.h | [control/model/sidebar.md](control/model/sidebar.md) | 侧边栏（Tab/分区/搜索/折叠） |
+| control/model/property_grid.h | [control/model/property_grid.md](control/model/property_grid.md) | 属性表格（rviz 风格属性树） |
 
 adapter/（include/UI/Window/adapter/）：
 
@@ -190,7 +191,18 @@ utils/（include/UI/Window/utils/）：
 
 ### 2.3 本手册文件
 
-导航即 §2.1 各表的「归属模块」列，共 85 本，与 85 个头文件一一对应。阅读入口：
+### 2.4 T4 反哺新增（3D 视图渲染件族 + 视图取点工具）
+
+| 相对路径 | 归属模块 | 作用 | 手册 |
+|---|---|---|---|
+| render/layer_state.h | ui | **T4 反哺**：3D 视图图层枚举 `view_layer` 与开关状态 `layer_state`（纯 CPU，无 GL） | [render/layer_state.md](render/layer_state.md) |
+| render/view_scene_data.h | ui | **T4 反哺**：图层数据容器（栅格/折线/点集/TF/网格）与 `pseudo_color` 伪彩口径（纯 CPU） | [render/view_scene_data.md](render/view_scene_data.md) |
+| render/view_renderer.h | ui | **T4 反哺**：图层 GL 绘制 `view_renderer`（header-only，需 OpenGL 4.6 + GLEW；九类图层按 `layer_state` 开关绘制） | [render/view_renderer.md](render/view_renderer.md) |
+| interaction/pick_tool.h | ui | **T4 反哺**：视图交互取点工具状态机 `pick_tool_state`（鼠标事件 → 视口内取点 → 回调，纯逻辑、不依赖 engine） | [interaction/pick_tool.md](interaction/pick_tool.md) |
+
+族总览与依赖边界见 [render/README.md](render/README.md)。同轮对 [control/model/property_grid.md](control/model/property_grid.md) 增补：`set_button_visible` 逐按钮显隐（Q5 按目标图隐藏 Duplicate）、标签省略号截断、工具栏暗底浅字配色。
+
+导航即 §2.1 各表的「归属模块」列，共 90 本，与 90 个头文件一一对应。阅读入口：
 
 | 需求 | 入口手册 |
 |---|---|
@@ -207,6 +219,8 @@ utils/（include/UI/Window/utils/）：
 #include <UI/Window/core/ui_core.h>      // core 层聚合（7 个核心头）
 #include <UI/Window/window_manager.h>    // 窗口管理
 #include <UI/Window/scene.h>             // 场景与控件树
+#include <UI/Window/render/view_renderer.h>      // T4 3D 视图渲染件族（需 GLEW）
+#include <UI/Window/interaction/pick_tool.h>     // T4 视图取点工具状态机（纯逻辑）
 #include <UI/Window/control/model/button.h>
 ```
 

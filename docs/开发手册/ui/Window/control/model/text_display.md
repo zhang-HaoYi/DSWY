@@ -15,7 +15,7 @@
 
 ## 1 模块定位
 
-text_display 把一段 UTF-8 文本按设定速度逐字显示出来，用在剧情对话、日志滚动这类场景。它提供 start、pause、resume、skip、reset 的播放控制，可选即时模式直接出全文，可选自动换行按控件宽度分行。控件类型为 `control_type::text_display`，实现全部在头文件内。控件本身不处理事件，时间推进依赖外部每帧调用 update。
+text_display 把一段 UTF-8 文本按设定速度逐字显示出来，用在剧情对话、日志滚动这类场景。它提供 start、pause、resume、skip、reset 的播放控制，可选即时模式直接出全文，自动换行按控件宽度分行（默认开启）。控件类型为 `control_type::text_display`，实现全部在头文件内。控件本身不处理事件，时间推进依赖外部每帧调用 update。
 
 ## 2 引入方式与依赖
 
@@ -23,7 +23,7 @@ text_display 把一段 UTF-8 文本按设定速度逐字显示出来，用在剧
 #include <UI/Window/control/model/text_display.h>
 ```
 
-依赖 `control/base.h`、`core/font_manager.h`、`core/text_metrics.h`。字体经 font_manager 取用，行宽分割用 text_metrics::char_width。经 `mylib_ui_core` 目标使用。
+依赖 `control/base.h`、`core/font_manager.h`、`core/text_metrics.h`。字体经 font_manager 取用，行宽分割用 `text_metrics::wrap_text`（像素级、UTF-8 安全）。经 `mylib_ui_core` 目标使用。
 
 ## 3 类型定义
 
@@ -59,9 +59,10 @@ text_display 把一段 UTF-8 文本按设定速度逐字显示出来，用在剧
 | 取样式 | `const text_style& get_style() const` |  |
 | 设速度 | `void set_speed(float chars_per_second)` | 下限 1.0 |
 | 取速度 | `float get_speed() const` | 默认 30 |
-| 设换行 | `void set_word_wrap(bool wrap)` | 开启时按当前文本重算行 |
+| 设换行 | `void set_word_wrap(bool wrap)` | **默认 true**；开启时按当前文本重算行 |
 | 取换行 | `bool is_word_wrap() const` |  |
 | 设内边距 | `void set_padding(int left, int right)` | 影响换行宽度 |
+| 尺寸 | `void set_bounds(const rect&) override` / `void on_parent_resize(const rect&) override` | 宽度变化时按新宽度重算行布局（换行开启才重算） |
 | 行数 | `int get_line_count() const` | 换行后的总行数 |
 | 已显示行数 | `int get_displayed_line_count() const` | 非换行模式恒为 1 |
 | 开始 | `void start()` | 重置进度并开始；即时模式直接出全文 |
@@ -83,17 +84,15 @@ set_text 保存全文并把 m_displayed_text、m_current_char、m_elapsed、m_co
 
 update 是唯一的时间推进入口。它按 m_elapsed 与 m_speed 推算应显示的字符数，每次取出一个 UTF-8 字符（get_char_length 计算字节长）追加到 m_displayed_text，并在每字符追加后触发 on_char。全部字符显示完时置 m_complete、补齐全文并触发 on_complete。
 
-自动换行在 recalculate_lines 中按 bounds_.width 减去左右内边距切分全文：find_line_end 逐字符累加 text_metrics::char_width 的宽度，超出限制时优先回到最近的单词边界（空格、Tab、标点），没有边界就强制断行；换行符直接结束当前行。渲染时 split_displayed_text_to_lines 按 m_lines 截取已显示部分，末行可能只显示一半。
+自动换行**默认开启**（②反哺：文本行宽超过容器宽度即折行，不截断、不溢出）：可用宽度 = `bounds.width − 左右内边距`；`wrap_lines()` 直接调用 `text_metrics::wrap_text`（先按 `'\n'` 切段，段内按像素宽度断行，断点在空格与 CJK 字符之后，无断点的长串强制断行），**渲染与行数统计共用这一条路径**，口径不会漂移。渲染时对当前已显示文本逐帧重新折行（打字机逐字追加也逐帧重排），全文行数 `get_line_count` 由 `recalculate_lines()` 对 m_full_text 折行得到。可用宽度 ≤ 0（尺寸未定）时退化为单行原样显示，不折行也不崩溃。
 
-渲染分两条路径。非换行模式把文字垂直居中画在 bounds_ 内，左内边距 m_padding_left。换行模式从 bounds_ 顶部起，每行高度 font_size + line_spacing。两种模式都先画阴影（shadow_color alpha 大于 0 时）再画正文。
+渲染分两条路径。非换行模式（`set_word_wrap(false)`）把文字垂直居中画在 bounds_ 内，左内边距 m_padding_left，超宽部分画出右沿。换行模式从 bounds_ 顶部起，每行高度 font_size + line_spacing。两种模式都先画阴影（shadow_color alpha 大于 0 时）再画正文。
 
 > ⚠️ update 的推进量与帧率相关。代码把累计时间折算出的"应显示字符数"当作本帧增量消费，每帧都按累计值再追加一批字符，实际显示速度高于 set_speed 的设定且随帧数累积漂移。要精确控制速度需要外部节流或修正该函数。
 
-> ⚠️ 换行宽度按字节累加 char_width，find_line_end 以单字节字符查询宽度。中文等多字节字符的宽度计算不准，长中文段落的断行位置可能不合理。
+> ⚠️ 行布局在 set_text、set_style、set_padding、set_word_wrap 时重算；改变 bounds_ 宽度由 `set_bounds` / `on_parent_resize` 覆盖自动触发重算，无需外部再调一次。
 
-> ⚠️ split_displayed_text_to_lines 用 m_lines 各行长度累加做偏移，而 m_lines 在切分时丢弃了换行符。全文含显式 '\n' 时累计偏移与 m_displayed_text 的实际字节偏移不一致，部分行的截取内容会错位。
-
-> ⚠️ 行布局只在 set_text、set_style、set_padding、set_word_wrap 时重算。改变 bounds_ 宽度后要再次调用其中之一才会按新宽度分行。
+> ⚠️ `wrap_text` 的断行点只认空格与 CJK 字符：没有空格的超长 ASCII 串（URL、标识符）按强制断行处理，可能从单词中间折断。
 
 > ⚠️ outline_color、outline_width、bold、italic 只是 text_style 的字段，render 不读取，描边与加粗斜体没有实现。
 
@@ -109,7 +108,7 @@ set_font 用 (m_style.font_family, m_style.font_size) 注册字体，get_font �
 ui::control::text_display td;
 td.set_position(40, 60);
 td.set_size(480, 120);
-td.set_word_wrap(true);
+td.set_word_wrap(true);   // 默认即为 true，这里显式声明
 td.set_padding(8, 8);
 td.set_speed(20.0f);
 td.set_text("Hello, window UI.\n第二行文本。");

@@ -1,0 +1,50 @@
+[57704] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[22:47:24.707] [INF] sim_robot_node T1 启动 name=sim_robot_node duration=30s
+[22:47:24.711] [INF] 配置: 已加载 config/robot_control.json
+[22:47:24.713] [INF] 组播: 239.255.42.97:14550  话题: hb=/robot_control/heartbeat ui=/robot_control/ui_status shutdown=/robot_control/shutdown
+[57704] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[57704] [32m|INF|[37m<Network> Network subsystem initialized
+[57704] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[57704] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:6266
+[57704] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[57704] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[22:47:24.965] [INF] node=sim_robot_node 已启动，组播发现 239.255.42.97:14550
+[22:47:26.058] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","seq":1,"status":"ok","t":3830951}
+[22:47:26.058] [INF] 组播发现 peer(0)：尚未发现对端（首次公告约 1s 后到达）
+[22:47:27.151] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","seq":2,"status":"ok","t":3832045}
+[22:47:27.152] [INF] 组播发现 peer(1): robot_control_ui@127.0.0.1:6267[subs:]
+[22:47:27.835] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":61.91222381591797,"node":"robot_control_ui","rx_heartbeat":0}
+[22:47:27.850] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":60,"node":"robot_control_ui","seq":2,"t":3832727}
+[22:47:28.253] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","seq":3,"status":"ok","t":3833147}
+[22:47:28.255] [INF] 组播发现 peer(1): robot_control_ui@127.0.0.1:6267[subs:robot_control/heartbeat,]
+[22:47:28.868] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":121,"node":"robot_control_ui","seq":3,"t":3833744}
+[22:47:29.350] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","seq":4,"status":"ok","t":3834244}
+[22:47:29.351] [INF] 组播发现 peer(1): robot_control_ui@127.0.0.1:6267[subs:robot_control/heartbeat,]
+[22:47:29.851] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":61.16694641113281,"node":"robot_control_ui","rx_heartbeat":2}
+[22:47:29.867] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":181,"node":"robot_control_ui","seq":4,"t":3834745}
+[22:47:30.445] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","seq":5,"status":"ok","t":3835339}
+[22:47:30.446] [INF] 组播发现 peer(1): robot_control_ui@127.0.0.1:6267[subs:robot_control/heartbeat,]
+[22:47:30.884] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":229,"node":"robot_control_ui","seq":5,"t":3835759}
+[22:47:31.537] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","seq":6,"status":"ok","t":3836431}
+[22:47:31.538] [INF] 组播发现 peer(1): robot_control_ui@127.0.0.1:6267[subs:robot_control/heartbeat,]
+[22:47:31.850] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":60.09868240356445,"node":"robot_control_ui","rx_heartbeat":4}
+[22:47:31.883] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":289,"node":"robot_control_ui","seq":6,"t":3836760}
+[22:47:32.627] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","seq":7,"status":"ok","t":3837521}
+[22:47:32.628] [INF] 组播发现 peer(1): robot_control_ui@127.0.0.1:6267[subs:robot_control/heartbeat,]
+[22:47:32.902] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":350,"node":"robot_control_ui","seq":7,"t":3837776}
+[22:47:33.721] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","seq":8,"status":"ok","t":3838615}
+[22:47:33.722] [INF] 组播发现 peer(1): robot_control_ui@127.0.0.1:6267[subs:robot_control/heartbeat,]
+[22:47:33.850] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":58.583683013916016,"node":"robot_control_ui","rx_heartbeat":6}
+[22:47:33.901] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":410,"node":"robot_control_ui","seq":8,"t":3838776}
+[22:47:34.116] [RX] topic=/robot_control/shutdown node=robot_control_ui payload={"frames":420,"node":"robot_control_ui","reason":"window_closed"}
+[22:47:34.117] [INF] 收到 shutdown 话题，准备退出
+[22:47:34.157] [INF] 开始注销订阅...
+[22:47:34.158] [INF] 订阅已注销，关闭 node...
+[57704] [32m|INF|[37m<TCP_Server> Server stopped
+[57704] [32m|INF|[37m<HTTP_Server> Server stopped
+[22:47:34.269] [INF] node 已关闭，socket 正常释放
+[22:47:34.269] [INF] sim_robot_node 正常退出，rx_ui_status=11 hb_seq=8
+[57704] [32m|INF|[37m<UDP_Socket> Unbound
+[57704] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[57704] [32m|INF|[37m<uid_manager> 析构
+[0m

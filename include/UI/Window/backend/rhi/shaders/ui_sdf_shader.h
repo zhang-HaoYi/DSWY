@@ -48,7 +48,7 @@ uniform float u_border_width;
 uniform vec4 u_border_color;
 out vec4 frag_color;
 
-// 有符号距离场：圆角矩形
+// 有符号距离场：圆角矩形（内部为负，外部为正，单位 = 像素）
 float sdRoundedBox(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + vec2(r);
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
@@ -59,22 +59,35 @@ void main() {
     vec2 p = v_tex_coord * 2.0 - 1.0;
     vec2 half_size = u_rect.zw * 0.5;
 
-    // 计算到圆角矩形边缘的距离
+    // 计算到圆角矩形边缘的距离（像素）
     float dist = sdRoundedBox(p * half_size, half_size, u_radius);
 
-    if (u_border_width > 0.0) {
-        // 带边框模式：外部 = 边框色，内部 = 填充色
-        float inner_dist = dist + u_border_width;
-        float border_factor = smoothstep(-1.0, 0.0, dist);
-        float fill_factor = smoothstep(-1.0, 0.0, inner_dist);
+    // 覆盖率：内部(dist<0) ⇒ 1，边界处 1px 反走样后到外部 0。
+    // 旧实现写作 1.0 - smoothstep(-1, 0, dist) 的**反面**（直接用 smoothstep），
+    // dist<0 落在 smoothstep 下界之外被夹到 0 ⇒ 填充区整体 alpha=0，
+    // 只有紧贴边界约 1px 的一圈上屏 —— 这是「圆角填充大面积缺墨」的根因，
+    // 曾迫使调用方（property_grid 工具栏、dropdown 弹层）额外用 draw_rect 补底衬。
+    float cov_outer = 1.0 - smoothstep(-1.0, 0.0, dist);
 
-        vec4 final_color = mix(u_border_color, u_color, fill_factor);
-        final_color.a *= border_factor;
-        frag_color = final_color * v_color;
+    if (u_border_width > 0.0) {
+        // 内部填充区（比外轮廓内缩一个边框宽）
+        float cov_fill = 1.0 - smoothstep(-1.0, 0.0, dist + u_border_width);
+        if (cov_fill > cov_outer) cov_fill = cov_outer;
+        // 边框环 = 外轮廓覆盖 − 内部填充覆盖（恒 >= 0）
+        float cov_border = cov_outer - cov_fill;
+
+        // fill over border 的直通 alpha 合成（与管线 src_alpha / 1-src_alpha 一致）
+        float a_fill   = u_color.a * cov_fill;
+        float a_border = u_border_color.a * cov_border;
+        float out_a    = a_fill + a_border * (1.0 - a_fill);
+
+        vec3 premul = u_color.rgb * a_fill + u_border_color.rgb * a_border * (1.0 - a_fill);
+        vec3 out_rgb = out_a > 0.0 ? premul / out_a : vec3(0.0);
+
+        frag_color = vec4(out_rgb, out_a) * v_color;
     } else {
-        // 无边框模式：简单抗锯齿
-        float alpha = 1.0 - smoothstep(-1.0, 0.0, dist);
-        frag_color = vec4(u_color.rgb, u_color.a * alpha) * v_color;
+        // 无边框模式：圆角填充 + 1px 反走样
+        frag_color = vec4(u_color.rgb, u_color.a * cov_outer) * v_color;
     }
 }
 )";
@@ -142,16 +155,25 @@ float4 main(PSInput input) : SV_Target {
     float2 half_size = u_rect.zw * 0.5;
     float dist = sdRoundedBox(p * half_size, half_size, u_radius);
 
+    // 覆盖率：内部(dist<0) ⇒ 1，边界 1px 反走样后到外部 0（与 GLSL 变体同式，
+    // 旧实现的 smoothstep 方向反了 ⇒ 填充区 alpha=0，见 GLSL 段注释）
+    float cov_outer = 1.0 - smoothstep(-1.0, 0.0, dist);
+
     if (u_border_width > 0.0) {
-        float inner_dist = dist + u_border_width;
-        float border_factor = smoothstep(-1.0, 0.0, dist);
-        float fill_factor = smoothstep(-1.0, 0.0, inner_dist);
-        float4 final_color = lerp(u_border_color, u_color, fill_factor);
-        final_color.a *= border_factor;
-        return final_color * input.color;
+        float cov_fill = 1.0 - smoothstep(-1.0, 0.0, dist + u_border_width);
+        cov_fill = min(cov_fill, cov_outer);
+        float cov_border = cov_outer - cov_fill;
+
+        float a_fill   = u_color.a * cov_fill;
+        float a_border = u_border_color.a * cov_border;
+        float out_a    = a_fill + a_border * (1.0 - a_fill);
+
+        float3 premul = u_color.rgb * a_fill + u_border_color.rgb * a_border * (1.0 - a_fill);
+        float3 out_rgb = out_a > 0.0 ? premul / out_a : float3(0.0, 0.0, 0.0);
+
+        return float4(out_rgb, out_a) * input.color;
     } else {
-        float alpha = 1.0 - smoothstep(-1.0, 0.0, dist);
-        return float4(u_color.rgb, u_color.a * alpha) * input.color;
+        return float4(u_color.rgb, u_color.a * cov_outer) * input.color;
     }
 }
 )";

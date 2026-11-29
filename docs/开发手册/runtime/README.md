@@ -1,6 +1,6 @@
 # Runtime 模块 开发者手册
 
-> 版本：v1.2.0 | 最后更新：2026-11-04 | 状态：维护中（线程池计算位图 / 物理核优先定向投递 / 亲和性绑定；新增 CPU 拓扑查询）
+> 版本：v1.3.0 | 最后更新：2026-11-28 | 状态：维护中（线程池计算位图 / 物理核优先定向投递 / 亲和性绑定；新增 CPU 拓扑查询；**T5 新增周期定时采样 periodic_timer**）
 
 ## 📖 文档导航
 
@@ -12,6 +12,7 @@
 | 4 | [集成指南](./04_integration_guide.md) | 模块依赖、CMake 配置、向后兼容 | 高级用户、模块集成 |
 | 5 | [设备能力检测 API 字典](./05_api_device.md) | types / CpuProbe / cpu_topology / GpuProbe / GpuProbeService / PerformanceMonitor / query_device | 所有开发者 |
 | 6 | [通用注册表 API 字典](./06_api_registry.md) | RegistryValue / KeyValueRegistry / TypeRegistry / registry / thread_registry | 所有开发者 |
+| 7 | [周期定时采样 API 字典](./07_api_periodic_timer.md) | periodic_timer：独立线程固定节拍、绝对时刻不累积漂移、skipped/late/jitter 统计、stop 幂等 | 所有开发者 |
 
 ## 🏗️ 快速开始
 
@@ -52,6 +53,7 @@ include/runtime/
 ├── runtime.hpp              # 统一入口
 ├── runtime_config.hpp       # 配置结构
 ├── thread_pool.hpp          # 线程池（原 thread/pool.hpp）
+├── periodic_timer.hpp       # 周期定时采样（T5 反哺）
 ├── task_token.hpp           # 任务令牌（原 thread/task_token.hpp）
 ├── memory/
 │   ├── memory.hpp           # 内存子模块统一入口

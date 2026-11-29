@@ -1,0 +1,216 @@
+[45960] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[21:58:32.571] [INF] sim_robot_node T5 启动 name=sim_robot_node duration=45s drop_rate=0.000000
+[21:58:32.574] [INF] 配置: 已加载 config/robot_control.json
+[21:58:32.577] [INF] 组播: 239.255.42.97:14550
+[21:58:32.578] [INF] 话题: odom=/robot_control/odom scan=/robot_control/scan cloud=/robot_control/pointcloud depth=/robot_control/depth map=/robot_control/map costmap=/robot_control/costmap path=/robot_control/path home=/robot_control/home_point quick=/robot_control/quick_cmd
+[21:58:32.582] [INF] 节拍(Hz): scan=10 cloud=5 odom=20 state=2 map=1
+[45960] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[45960] [32m|INF|[37m<Network> Network subsystem initialized
+[45960] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[45960] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:4247
+[45960] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[45960] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[21:58:32.837] [INF] node=sim_robot_node 已启动，组播发现 239.255.42.97:14550
+[21:58:32.837] [INF] 组播载荷 transport 已启用（§4.4 分片/重组），大数据走组播不走 HTTP
+[21:58:32.838] [INF] 发布者轨道: scan/cloud/depth/map/costmap/path=binary  odom/battery/tf=json
+[21:58:32.844] [INF] [size] §4.4 单帧预算: scan 500pt=2020B/2 frags; cloud 10000pt=120016B/88 frags (limit 128KB/92); depth 64x48=12308B/9 frags; map 60x60=14432B; path 61pt=496B (single datagram)
+[21:58:32.845] [INF] 定时采样启动（runtime::periodic_timer）: odom=20Hz state=2Hz scan=10Hz cloud/depth=5Hz map=1Hz hb=1Hz
+[21:58:33.848] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":0,"seq":43,"status":"ok","t":3930740}
+[21:58:33.851] [TX] topic=/robot_control/depth payload=seq=40 64x48 bytes=12304 frags=9
+[21:58:33.852] [TX] topic=/robot_control/map payload=seq=39 60x60 bytes=14432
+[21:58:33.855] [TX] topic=/robot_control/path payload=seq=47 points=61 track=binary
+[21:58:33.940] [INF] 组播发现 peer(0)：尚未发现对端（首次公告约 1s 后到达）
+[21:58:33.956] [TX] topic=/robot_control/scan payload=seq=50 points=500 track=binary
+[21:58:34.671] [TX] topic=/robot_control/pointcloud payload=seq=80 points=10000 bytes=120012 frags=88 (>MTU fragmented)
+[21:58:34.860] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":0,"seq":89,"status":"ok","t":3931753}
+[21:58:34.864] [TX] topic=/robot_control/map payload=seq=87 60x60 bytes=14432
+[21:58:34.866] [TX] topic=/robot_control/path payload=seq=96 points=61 track=binary
+[21:58:35.046] [INF] 组播发现 peer(0)：尚未发现对端（首次公告约 1s 后到达）
+[21:58:35.472] [TX] topic=/robot_control/pointcloud payload=seq=120 points=10000 bytes=120012 frags=88 (>MTU fragmented)
+[21:58:35.858] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":0,"seq":139,"status":"ok","t":3932750}
+[21:58:35.861] [TX] topic=/robot_control/map payload=seq=138 60x60 bytes=14432
+[21:58:35.866] [TX] topic=/robot_control/path payload=seq=144 points=61 track=binary
+[21:58:36.063] [TX] topic=/robot_control/scan payload=seq=150 points=500 track=binary
+[21:58:36.138] [INF] 组播发现 peer(0)：尚未发现对端（首次公告约 1s 后到达）
+[21:58:36.264] [TX] topic=/robot_control/depth payload=seq=160 64x48 bytes=12304 frags=9
+[21:58:36.852] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":0,"seq":188,"status":"ok","t":3933745}
+[21:58:36.857] [TX] topic=/robot_control/map payload=seq=183 60x60 bytes=14432
+[21:58:36.861] [TX] topic=/robot_control/path payload=seq=192 points=61 track=binary
+[21:58:37.228] [INF] 组播发现 peer(1): ext_node_demo@127.0.0.1:4259[subs:]
+[21:58:37.852] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":0,"seq":233,"status":"ok","t":3934745}
+[21:58:37.857] [TX] topic=/robot_control/map payload=seq=231 60x60 bytes=14432
+[21:58:37.861] [TX] topic=/robot_control/path payload=seq=240 points=61 track=binary
+[21:58:37.882] [INF] [frag] 组播 239.255.42.97:14550 joined=yes
+[21:58:37.884] [INF] [frag] topic=robot_control/costmap tx_msg=5 tx_frag=25 tx_bytes=32160 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:37.885] [INF] [frag] topic=robot_control/depth tx_msg=25 tx_frag=225 tx_bytes=307700 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:37.885] [INF] [frag] topic=robot_control/map tx_msg=5 tx_frag=55 tx_bytes=72160 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:37.886] [INF] [frag] topic=robot_control/path tx_msg=5 tx_frag=5 tx_bytes=2480 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:37.887] [INF] [frag] topic=robot_control/pointcloud tx_msg=25 tx_frag=2200 tx_bytes=3000400 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:37.887] [INF] [frag] topic=robot_control/scan tx_msg=50 tx_frag=100 tx_bytes=101000 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:37.888] [INF] [timer] odom timer=odom period=50.0ms triggers=100 skipped=0 late=1 errors=0 max_jitter=66.296ms avg_jitter=8.359ms
+[21:58:37.888] [INF] [timer] scan timer=scan period=100.0ms triggers=50 skipped=0 late=0 errors=0 max_jitter=25.770ms avg_jitter=8.541ms
+[21:58:37.889] [INF] [timer] cloud timer=pointcloud period=200.0ms triggers=25 skipped=0 late=0 errors=0 max_jitter=15.642ms avg_jitter=7.619ms
+[21:58:38.316] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:]
+[21:58:38.860] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":0,"seq":284,"status":"ok","t":3935753}
+[21:58:38.866] [TX] topic=/robot_control/map payload=seq=281 60x60 bytes=14432
+[21:58:38.873] [TX] topic=/robot_control/path payload=seq=288 points=61 track=binary
+[21:58:39.396] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":57,"node":"robot_control_ui","seq":2,"t":3936270}
+[21:58:39.403] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":51.56632614135742,"node":"robot_control_ui","rx_heartbeat":0}
+[21:58:39.406] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:39.856] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":2,"seq":331,"status":"ok","t":3936748}
+[21:58:39.863] [TX] topic=/robot_control/map payload=seq=332 60x60 bytes=14432
+[21:58:39.870] [TX] topic=/robot_control/path payload=seq=336 points=61 track=binary
+[21:58:40.261] [TX] topic=/robot_control/scan payload=seq=350 points=500 track=binary
+[21:58:40.446] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":92,"node":"robot_control_ui","seq":3,"t":3937320}
+[21:58:40.493] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:40.501] [TX] topic=/robot_control/pointcloud payload=seq=360 points=10000 bytes=120012 frags=88 (>MTU fragmented)
+[21:58:40.851] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":3,"seq":378,"status":"ok","t":3937744}
+[21:58:40.858] [TX] topic=/robot_control/map payload=seq=374 60x60 bytes=14432
+[21:58:40.867] [TX] topic=/robot_control/path payload=seq=383 points=61 track=binary
+[21:58:40.935] [RX] topic=/robot_control/home_point node=robot_control_ui payload={"frame":"map","node":"robot_control_ui","source":"auto_inject_for_acceptance","w":1.0,"x":-1.25,"y":2.75,"z":0.0}
+[21:58:40.935] [INF] [action] home_point accepted x=-1.25000 y=2.75000 -> target updated
+[21:58:40.938] [RX] topic=/robot_control/quick_cmd node=robot_control_ui payload={"action":"goto_dock","arg":"","node":"robot_control_ui","seq":1}
+[21:58:40.939] [INF] [action] quick_cmd goto_dock -> state=DOCKING (back to dock)
+[21:58:41.508] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":31.278247833251953,"node":"robot_control_ui","rx_heartbeat":2}
+[21:58:41.549] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:41.554] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":149,"node":"robot_control_ui","seq":4,"t":3938397}
+[21:58:41.729] [RX] topic=/robot_control/quick_cmd node=robot_control_ui payload={"action":"go_home","arg":"","node":"robot_control_ui","seq":2}
+[21:58:41.729] [INF] [action] quick_cmd go_home -> state=GO_HOME (heading to home point)
+[21:58:41.855] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":1,"rx_quick_cmd":2,"rx_ui_status":5,"seq":428,"status":"ok","t":3938747}
+[21:58:41.862] [TX] topic=/robot_control/map payload=seq=422 60x60 bytes=14432
+[21:58:41.868] [TX] topic=/robot_control/path payload=seq=431 points=61 track=binary
+[21:58:42.395] [RX] topic=/robot_control/quick_cmd node=robot_control_ui payload={"action":"pause","arg":"","node":"robot_control_ui","seq":3}
+[21:58:42.396] [INF] [action] quick_cmd pause -> state=PAUSED (motion halted)
+[21:58:42.528] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":208,"node":"robot_control_ui","seq":5,"t":3939403}
+[21:58:42.654] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:42.856] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":1,"rx_quick_cmd":3,"rx_ui_status":6,"seq":472,"status":"paused","t":3939749}
+[21:58:42.863] [TX] topic=/robot_control/map payload=seq=470 60x60 bytes=14432
+[21:58:42.869] [TX] topic=/robot_control/path payload=seq=479 points=61 track=binary
+[21:58:42.981] [INF] [frag] 组播 239.255.42.97:14550 joined=yes
+[21:58:42.983] [INF] [frag] topic=robot_control/costmap tx_msg=10 tx_frag=50 tx_bytes=64320 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:42.984] [INF] [frag] topic=robot_control/depth tx_msg=50 tx_frag=450 tx_bytes=615400 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:42.984] [INF] [frag] topic=robot_control/map tx_msg=10 tx_frag=110 tx_bytes=144320 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:42.985] [INF] [frag] topic=robot_control/path tx_msg=10 tx_frag=10 tx_bytes=4960 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:42.986] [INF] [frag] topic=robot_control/pointcloud tx_msg=50 tx_frag=4400 tx_bytes=6000800 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:42.987] [INF] [frag] topic=robot_control/scan tx_msg=101 tx_frag=202 tx_bytes=204020 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:42.987] [INF] [timer] odom timer=odom period=50.0ms triggers=201 skipped=1 late=4 errors=0 max_jitter=95.171ms avg_jitter=9.135ms
+[21:58:42.988] [INF] [timer] scan timer=scan period=100.0ms triggers=101 skipped=0 late=3 errors=0 max_jitter=111.319ms avg_jitter=11.012ms
+[21:58:42.989] [INF] [timer] cloud timer=pointcloud period=200.0ms triggers=50 skipped=0 late=0 errors=0 max_jitter=15.642ms avg_jitter=7.909ms
+[21:58:43.106] [RX] topic=/robot_control/quick_cmd node=robot_control_ui payload={"action":"resume","arg":"","node":"robot_control_ui","seq":4}
+[21:58:43.108] [INF] [action] quick_cmd resume -> state=RUNNING (motion resumed)
+[21:58:43.428] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":59.84727096557617,"node":"robot_control_ui","rx_heartbeat":4}
+[21:58:43.530] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":257,"node":"robot_control_ui","seq":6,"t":3940411}
+[21:58:43.664] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:43.851] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":1,"rx_quick_cmd":4,"rx_ui_status":8,"seq":524,"status":"ok","t":3940743}
+[21:58:43.858] [TX] topic=/robot_control/map payload=seq=520 60x60 bytes=14432
+[21:58:43.865] [TX] topic=/robot_control/path payload=seq=527 points=61 track=binary
+[21:58:44.263] [TX] topic=/robot_control/depth payload=seq=540 64x48 bytes=12304 frags=9
+[21:58:44.532] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":315,"node":"robot_control_ui","seq":7,"t":3941414}
+[21:58:44.684] [TX] topic=/robot_control/pointcloud payload=seq=560 points=10000 bytes=120012 frags=88 (>MTU fragmented)
+[21:58:44.756] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:44.782] [RX] topic=/robot_control/home_point node=robot_control_ui payload={"frame":"map","node":"robot_control_ui","source":"pick_tool_set_home","w":1.0,"x":2.6756244551506825e-05,"y":-3.6898601055145264,"z":0.0}
+[21:58:44.783] [INF] [action] home_point accepted x=0.00003 y=-3.68986 -> target updated
+[21:58:44.849] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":2,"rx_quick_cmd":4,"rx_ui_status":9,"seq":569,"status":"ok","t":3941742}
+[21:58:44.857] [TX] topic=/robot_control/map payload=seq=566 60x60 bytes=14432
+[21:58:44.862] [TX] topic=/robot_control/path payload=seq=575 points=61 track=binary
+[21:58:45.099] [TX] topic=/robot_control/pointcloud payload=seq=580 points=10000 bytes=120012 frags=88 (>MTU fragmented)
+[21:58:45.429] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":60.454742431640625,"node":"robot_control_ui","rx_heartbeat":6}
+[21:58:45.456] [TX] topic=/robot_control/scan payload=seq=600 points=500 track=binary
+[21:58:45.545] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":370,"node":"robot_control_ui","seq":8,"t":3942419}
+[21:58:45.860] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:45.860] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":2,"rx_quick_cmd":4,"rx_ui_status":11,"seq":614,"status":"ok","t":3942753}
+[21:58:45.866] [TX] topic=/robot_control/map payload=seq=616 60x60 bytes=14432
+[21:58:45.874] [TX] topic=/robot_control/path payload=seq=623 points=61 track=binary
+[21:58:46.562] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":430,"node":"robot_control_ui","seq":9,"t":3943436}
+[21:58:46.859] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":2,"rx_quick_cmd":4,"rx_ui_status":12,"seq":666,"status":"ok","t":3943752}
+[21:58:46.865] [TX] topic=/robot_control/map payload=seq=662 60x60 bytes=14432
+[21:58:46.873] [TX] topic=/robot_control/path payload=seq=671 points=61 track=binary
+[21:58:46.952] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:47.448] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":56.297115325927734,"node":"robot_control_ui","rx_heartbeat":8}
+[21:58:47.562] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":487,"node":"robot_control_ui","seq":10,"t":3944436}
+[21:58:47.852] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":2,"rx_quick_cmd":4,"rx_ui_status":14,"seq":712,"status":"ok","t":3944744}
+[21:58:47.862] [TX] topic=/robot_control/map payload=seq=710 60x60 bytes=14432
+[21:58:47.871] [TX] topic=/robot_control/path payload=seq=719 points=61 track=binary
+[21:58:48.041] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:48.043] [INF] [frag] 组播 239.255.42.97:14550 joined=yes
+[21:58:48.044] [INF] [frag] topic=robot_control/costmap tx_msg=15 tx_frag=75 tx_bytes=96480 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:48.045] [INF] [frag] topic=robot_control/depth tx_msg=75 tx_frag=675 tx_bytes=923100 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:48.046] [INF] [frag] topic=robot_control/map tx_msg=15 tx_frag=165 tx_bytes=216480 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:48.048] [INF] [frag] topic=robot_control/path tx_msg=15 tx_frag=15 tx_bytes=7440 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:48.049] [INF] [frag] topic=robot_control/pointcloud tx_msg=75 tx_frag=6600 tx_bytes=9001200 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:48.049] [INF] [frag] topic=robot_control/scan tx_msg=151 tx_frag=302 tx_bytes=305020 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:48.050] [INF] [timer] odom timer=odom period=50.0ms triggers=302 skipped=1 late=6 errors=0 max_jitter=95.171ms avg_jitter=9.013ms
+[21:58:48.051] [INF] [timer] scan timer=scan period=100.0ms triggers=151 skipped=0 late=3 errors=0 max_jitter=111.319ms avg_jitter=10.416ms
+[21:58:48.051] [INF] [timer] cloud timer=pointcloud period=200.0ms triggers=75 skipped=0 late=0 errors=0 max_jitter=32.149ms avg_jitter=7.858ms
+[21:58:48.562] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":531,"node":"robot_control_ui","seq":11,"t":3945436}
+[21:58:48.649] [TX] topic=/robot_control/scan payload=seq=750 points=500 track=binary
+[21:58:48.850] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":2,"rx_quick_cmd":4,"rx_ui_status":15,"seq":761,"status":"ok","t":3945743}
+[21:58:48.858] [TX] topic=/robot_control/map payload=seq=758 60x60 bytes=14432
+[21:58:48.870] [TX] topic=/robot_control/path payload=seq=767 points=61 track=binary
+[21:58:48.916] [TX] topic=/robot_control/pointcloud payload=seq=760 points=10000 bytes=120012 frags=88 (>MTU fragmented)
+[21:58:49.195] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:49.501] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":59.013065338134766,"node":"robot_control_ui","rx_heartbeat":10}
+[21:58:49.578] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":583,"node":"robot_control_ui","seq":12,"t":3946453}
+[21:58:49.685] [TX] topic=/robot_control/pointcloud payload=seq=800 points=10000 bytes=120012 frags=88 (>MTU fragmented)
+[21:58:49.851] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":2,"rx_quick_cmd":4,"rx_ui_status":17,"seq":807,"status":"ok","t":3946744}
+[21:58:49.902] [TX] topic=/robot_control/map payload=seq=806 60x60 bytes=14432
+[21:58:49.908] [TX] topic=/robot_control/path payload=seq=815 points=61 track=binary
+[21:58:50.058] [TX] topic=/robot_control/depth payload=seq=820 64x48 bytes=12304 frags=9
+[21:58:50.224] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:50.595] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":637,"node":"robot_control_ui","seq":13,"t":3947470}
+[21:58:50.860] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":2,"rx_quick_cmd":4,"rx_ui_status":18,"seq":856,"status":"ok","t":3947753}
+[21:58:50.866] [TX] topic=/robot_control/map payload=seq=854 60x60 bytes=14432
+[21:58:50.872] [TX] topic=/robot_control/path payload=seq=863 points=61 track=binary
+[21:58:51.252] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:51.464] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"fps":60.344932556152344,"node":"robot_control_ui","rx_heartbeat":12}
+[21:58:51.596] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":687,"node":"robot_control_ui","seq":14,"t":3948474}
+[21:58:51.862] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":2,"rx_quick_cmd":4,"rx_ui_status":20,"seq":907,"status":"ok","t":3948754}
+[21:58:51.869] [TX] topic=/robot_control/map payload=seq=902 60x60 bytes=14432
+[21:58:51.878] [TX] topic=/robot_control/path payload=seq=911 points=61 track=binary
+[21:58:52.345] [INF] 组播发现 peer(2): ext_node_demo@127.0.0.1:4259[subs:robot_control/odom,robot_control/shutdown,], robot_control_ui@127.0.0.1:3853[subs:robot_control/heartbeat,robot_control/odom,robot_control/battery,robot_control/tf,robot_control/hello,robot_control/scan,robot_control/pointcloud,robot_control/depth,robot_control/map,robot_control/costmap,robot_control/path,]
+[21:58:52.612] [RX] topic=/robot_control/ui_status node=robot_control_ui payload={"frame":747,"node":"robot_control_ui","seq":15,"t":3949486}
+[21:58:52.948] [TX] topic=/robot_control/heartbeat payload={"node":"sim_robot_node","rx_home_point":2,"rx_quick_cmd":4,"rx_ui_status":21,"seq":958,"status":"ok","t":3949841}
+[21:58:52.960] [TX] topic=/robot_control/map payload=seq=956 60x60 bytes=14432
+[21:58:52.974] [TX] topic=/robot_control/path payload=seq=962 points=61 track=binary
+[21:58:53.046] [INF] [frag] 组播 239.255.42.97:14550 joined=yes
+[21:58:53.051] [INF] [frag] topic=robot_control/costmap tx_msg=20 tx_frag=100 tx_bytes=128640 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.073] [INF] [frag] topic=robot_control/depth tx_msg=100 tx_frag=900 tx_bytes=1230800 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.075] [INF] [frag] topic=robot_control/map tx_msg=20 tx_frag=220 tx_bytes=288640 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.088] [INF] [frag] topic=robot_control/path tx_msg=20 tx_frag=20 tx_bytes=9920 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.089] [INF] [frag] topic=robot_control/pointcloud tx_msg=100 tx_frag=8800 tx_bytes=12001600 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.090] [INF] [frag] topic=robot_control/scan tx_msg=201 tx_frag=402 tx_bytes=406020 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.091] [INF] [timer] odom timer=odom period=50.0ms triggers=402 skipped=1 late=10 errors=0 max_jitter=95.171ms avg_jitter=9.408ms
+[21:58:53.092] [INF] [timer] scan timer=scan period=100.0ms triggers=201 skipped=0 late=7 errors=0 max_jitter=111.319ms avg_jitter=10.981ms
+[21:58:53.100] [INF] [timer] cloud timer=pointcloud period=200.0ms triggers=100 skipped=0 late=0 errors=0 max_jitter=40.467ms avg_jitter=8.494ms
+[21:58:53.270] [RX] topic=/robot_control/shutdown node=robot_control_ui payload={"frames":760,"node":"robot_control_ui","reason":"window_closed"}
+[21:58:53.270] [INF] 收到 shutdown 话题，准备退出
+[21:58:53.328] [INF] 停止定时采样...
+[21:58:53.330] [INF] [timer] 最终统计: timer=odom period=50.0ms triggers=406 skipped=3 late=11 errors=0 max_jitter=156.549ms avg_jitter=9.763ms | timer=scan period=100.0ms triggers=204 skipped=0 late=9 errors=0 max_jitter=156.583ms avg_jitter=11.885ms | timer=pointcloud period=200.0ms triggers=102 skipped=0 late=0 errors=0 max_jitter=55.794ms avg_jitter=8.987ms
+[21:58:53.330] [INF] 开始注销订阅...
+[21:58:53.331] [INF] [frag] final topic=robot_control/costmap tx_msg=20 tx_frag=100 tx_bytes=128640 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.332] [INF] [frag] final topic=robot_control/depth tx_msg=102 tx_frag=918 tx_bytes=1255416 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.333] [INF] [frag] final topic=robot_control/map tx_msg=20 tx_frag=220 tx_bytes=288640 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.334] [INF] [frag] final topic=robot_control/path tx_msg=20 tx_frag=20 tx_bytes=9920 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.334] [INF] [frag] final topic=robot_control/pointcloud tx_msg=102 tx_frag=8976 tx_bytes=12241632 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.335] [INF] [frag] final topic=robot_control/scan tx_msg=204 tx_frag=408 tx_bytes=412080 rx_frag=0 reassembled=0 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[21:58:53.336] [INF] 订阅已注销，关闭 node...
+[15644] [31m|ERR|<TCP_Client> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[15644] [31m|ERR|<HTTP_Conn> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[HTTP_POST] Exception: HTTP: Connection failed to 127.0.0.1:4259 - Pool connection failed
+[15644] [31m|ERR|<TCP_Client> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[15644] [31m|ERR|<HTTP_Conn> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[HTTP_POST] Exception: HTTP: Connection failed to 127.0.0.1:4259 - Pool connection failed
+[15644] [31m|ERR|<TCP_Client> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[15644] [31m|ERR|<HTTP_Conn> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[HTTP_POST] Exception: HTTP: Connection failed to 127.0.0.1:3853 - Pool connection failed
+[15644] [31m|ERR|<TCP_Client> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[15644] [31m|ERR|<HTTP_Conn> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[HTTP_POST] Exception: HTTP: Connection failed to 127.0.0.1:3853 - Pool connection failed
+[45960] [32m|INF|[37m<TCP_Server> Server stopped
+[45960] [32m|INF|[37m<HTTP_Server> Server stopped
+[21:59:01.623] [INF] node 已关闭，socket 正常释放
+[21:59:01.714] [INF] sim_robot_node 正常退出，seq=974 rx_ui_status=21 rx_home_point=2 rx_quick_cmd=4
+[45960] [32m|INF|[37m<UDP_Socket> Unbound
+[45960] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[45960] [32m|INF|[37m<uid_manager> 析构
+[0m

@@ -9,9 +9,11 @@
 
 #ifdef MYLIB_NODE_ENABLED
 #include "message/node/http_transport.h"
+#include "message/node/udp_mcast_transport.h"
 #endif
 
 #include <stdexcept>
+#include <algorithm>
 
 namespace message::node {
 
@@ -24,12 +26,14 @@ struct node_handle::impl {
     std::string host;
     int port = 0;
     bool remote = false;
+    std::string ns;  ///< 命名空间前缀（空 = 未启用）
     std::shared_ptr<transport> transport;
     std::shared_ptr<queue_transport> queue_transport_ptr;
     std::string master_host;
     int master_port = -1;
 #ifdef MYLIB_NODE_ENABLED
     std::unique_ptr<network::discovery::multicast_discovery> discovery;
+    std::shared_ptr<udp_mcast_transport> mcast;   ///< §4.4 组播载荷 transport
 #endif
 
     explicit impl(std::string n)
@@ -57,6 +61,10 @@ struct node_handle::impl {
 #endif
 
     ~impl() {
+        // 先停组播载荷（其接收线程会在 discovery 释放前退出，避免回调踩空）
+        if (mcast) {
+            mcast->shutdown();
+        }
         if (transport) {
             transport->shutdown();
         }
@@ -123,6 +131,9 @@ void node_handle::connect_master(const std::string& host, int port) {
     if (impl_->remote && impl_->transport) {
         auto* http = dynamic_cast<http_transport*>(impl_->transport.get());
         if (http) {
+            // 下发 Master 地址给传输层（订阅注册 + 发布扇出由此生效）
+            http->set_master(host, port, impl_->name);
+
             // 通过 Master REST API 注册节点
             nlohmann::json reg;
             reg["name"] = impl_->name;
@@ -186,6 +197,49 @@ std::shared_ptr<transport> node_handle::get_transport() {
     return impl_->transport;
 }
 
+// ============================================================
+// 命名空间 / 定向组播
+// ============================================================
+
+void node_handle::set_namespace(const std::string& ns) {
+    impl_->ns = ns;
+}
+
+std::string node_handle::get_namespace() const {
+    return impl_->ns;
+}
+
+std::string node_handle::qualify(const std::string& name) const {
+    if (impl_->ns.empty()) return name;
+
+    std::string ns = impl_->ns;
+    while (!ns.empty() && ns.back() == '/') {
+        ns.pop_back();
+    }
+    if (ns.empty()) return name;
+
+    // 统一规范化：ns 去尾 '/'，name 去前导 '/'
+    std::string key = name;
+    while (!key.empty() && key.front() == '/') {
+        key.erase(key.begin());
+    }
+    return ns + "/" + key;
+}
+
+int node_handle::publish_to_raw(const std::vector<std::string>& node_names,
+                                const std::string& topic, const std::string& data) {
+#ifdef MYLIB_NODE_ENABLED
+    auto* http = dynamic_cast<http_transport*>(impl_->transport.get());
+    if (!http) return 0;
+    return http->publish_to(node_names, topic, data);
+#else
+    (void)node_names;
+    (void)topic;
+    (void)data;
+    return 0;
+#endif
+}
+
 #ifdef MYLIB_NODE_ENABLED
 // ============================================================
 // 发现功能
@@ -197,7 +251,35 @@ void node_handle::enable_multicast_discovery(const std::string& group, uint16_t 
     config.multicast_port = port;
 
     impl_->discovery = std::make_unique<network::discovery::multicast_discovery>(config);
+
+    // 公告附带本节点订阅表（无 Master 模式的组播收发兜底）
+    auto transport = impl_->transport;
+    impl_->discovery->set_topics_provider([transport]() {
+        return transport->get_subscribed_topics();
+    });
+
     impl_->discovery->start(impl_->name, impl_->host, impl_->port);
+
+    // http 传输层：无 Master 订阅缓存时，按发现节点公告的 subs 扇出兜底。
+    // 生命周期：~impl 先 transport->shutdown()（扇出线程已停、不再回调），
+    // 后析构 discovery，故 provider 不会在 discovery 释放后被调用。
+    auto* http = dynamic_cast<http_transport*>(impl_->transport.get());
+    if (http) {
+        auto* discovery = impl_->discovery.get();
+        http->set_peer_provider([discovery](const std::string& topic) {
+            std::vector<std::pair<std::string, int>> targets;
+            if (!discovery) return targets;
+            for (const auto& n : discovery->get_discovered_nodes()) {
+                for (const auto& t : n.subs) {
+                    if (t == topic) {
+                        targets.emplace_back(n.host, n.port);
+                        break;
+                    }
+                }
+            }
+            return targets;
+        });
+    }
 }
 
 std::vector<network::discovery::discovered_node> node_handle::discover_peers(int timeout_ms) {
@@ -205,6 +287,41 @@ std::vector<network::discovery::discovered_node> node_handle::discover_peers(int
 
     std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
     return impl_->discovery->get_discovered_nodes();
+}
+
+bool node_handle::enable_udp_mcast(const std::string& group, uint16_t port) {
+    if (impl_->mcast) {
+        impl_->mcast->shutdown();
+        impl_->mcast.reset();
+    }
+    impl_->mcast = std::make_shared<udp_mcast_transport>(group, port);
+    impl_->mcast->start();
+    if (!impl_->mcast->is_running()) {
+        impl_->mcast.reset();
+        return false;
+    }
+    // 公告的 subs 表补上组播订阅（无 Master 模式下对端据此判断谁在收）
+    if (impl_->discovery) {
+        auto mcast = impl_->mcast;
+        auto base = impl_->transport;
+        impl_->discovery->set_topics_provider([mcast, base]() {
+            std::vector<std::string> topics = base ? base->get_subscribed_topics()
+                                                   : std::vector<std::string>{};
+            if (mcast) {
+                for (const auto& t : mcast->get_subscribed_topics()) {
+                    if (std::find(topics.begin(), topics.end(), t) == topics.end()) {
+                        topics.push_back(t);
+                    }
+                }
+            }
+            return topics;
+        });
+    }
+    return true;
+}
+
+std::shared_ptr<transport> node_handle::get_mcast_transport() const {
+    return impl_->mcast;
 }
 #endif
 

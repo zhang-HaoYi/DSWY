@@ -1,0 +1,38 @@
+{
+  "multicast": {
+    "group": "239.255.42.97",
+    "port": 14550
+  },
+  "topics": {
+    "heartbeat": "/robot_control/heartbeat",
+    "ui_status": "/robot_control/ui_status",
+    "shutdown": "/robot_control/shutdown",
+    "odom": "/robot_control/odom",
+    "scan": "/robot_control/scan",
+    "battery": "/robot_control/battery",
+    "tf": "/robot_control/tf",
+    "map": "/robot_control/map",
+    "path": "/robot_control/path",
+    "costmap": "/robot_control/costmap",
+    "pointcloud": "/robot_control/pointcloud",
+    "depth": "/robot_control/depth",
+    "home_point": "/robot_control/home_point",
+    "quick_cmd": "/robot_control/quick_cmd",
+    "hello": "/robot_control/hello"
+  },
+  "sim": {
+    "scan_hz": 10,
+    "cloud_hz": 5,
+    "odom_hz": 20,
+    "state_hz": 2,
+    "map_hz": 1,
+    "use_mock": false
+  },
+  "fixed_frame": "map",
+  "ui": {
+    "refresh_hz": 30
+  },
+  "log": {
+    "level": "info"
+  }
+}

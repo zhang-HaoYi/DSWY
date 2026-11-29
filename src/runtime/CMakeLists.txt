@@ -13,6 +13,7 @@ add_subdirectory(registry)
 set(MYLIB_RUNTIME_SOURCES
     runtime.cpp
     thread_pool.cpp
+    periodic_timer.cpp          # T5 反哺：周期定时采样（§4.3 定时/周期采样抽象 → runtime）
 )
 
 mylib_add_library(
@@ -22,6 +23,7 @@ mylib_add_library(
         ${CMAKE_SOURCE_DIR}/include/runtime/runtime.hpp
         ${CMAKE_SOURCE_DIR}/include/runtime/runtime_config.hpp
         ${CMAKE_SOURCE_DIR}/include/runtime/thread_pool.hpp
+        ${CMAKE_SOURCE_DIR}/include/runtime/periodic_timer.hpp
         ${CMAKE_SOURCE_DIR}/include/runtime/task_token.hpp
     DEPENDS runtime_memory runtime_device runtime_registry message
 )

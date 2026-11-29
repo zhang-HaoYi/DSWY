@@ -66,6 +66,7 @@ console_output 是暗色终端风格的日志视图。它把日志行存在环�
 | 自动滚动 | `void set_auto_scroll(bool v)` / `bool is_auto_scroll() const` | 默认 true |
 | 时间戳 | `void set_show_timestamp(bool v)` / `bool is_show_timestamp() const` | 见 ⚠️ |
 | 行号 | `void set_show_line_numbers(bool v)` / `bool is_show_line_numbers() const` | 默认 true |
+| 自动换行 | `void set_word_wrap(bool v)` / `bool is_word_wrap() const` | 默认 true：单行像素宽度超过可用文本宽度即折到下一行（不截断、不溢出） |
 | 级别过滤 | `void set_log_level_filter(log_level level)` / `log_level get_log_level_filter() const` | 默认 debug（全显示） |
 | 搜索 | `void search(const std::string& query)` / `void set_search_query(const std::string&)` | 大小写敏感，字面匹配 |
 | 主题 | `void set_theme(const console_theme& theme)` / `const console_theme& get_theme() const` |  |
@@ -80,9 +81,11 @@ append 把一行压入 deque，写入时间取 total_time_，动画初值为 alp
 
 update 推进三类动画：每行 alpha 以每秒 8 的速率升到 1，slide_offset 以每秒 200 像素降到 0，滚动条在 2 秒无操作后以每秒 2 的速率淡出。末尾若 anim_manager_ 非空则联动更新。
 
-render 先画 bg 背景，按需计算搜索结果，然后按级别过滤出行索引（level 大于等于 filter_level_ 的行可见）。行号栏在 show_line_numbers_ 为 true 时画 gutter_bg 底与右侧分隔线，行号右对齐。每行文字从 gutter 右侧 8 像素开始：先按 log_level 选级别色，再 parse_ansi 得到片段；片段色为白色时替换为级别色（ANSI 白字取不到纯白）；逐片段逐字符绘制，命中 search_results_ 的字符先画 search_hl 底色块。超出可见区的内容不做裁剪。内容高于可视区时画滚动条，滑块高度按可见行数比例，不小于 20 像素。
+render 先画 bg 背景，按需计算搜索结果，然后按级别过滤出行索引（level 大于等于 filter_level_ 的行可见）。行号栏在 show_line_numbers_ 为 true 时画 gutter_bg 底与右侧分隔线，行号右对齐，**只画在该逻辑行的第一个可视行上**。每行文字从 gutter 右侧 8 像素开始：先按 log_level 选级别色，再 parse_ansi 得到片段；片段色为白色时替换为级别色（ANSI 白字取不到纯白）；逐片段逐字符绘制，命中 search_results_ 的字符先画 search_hl 底色块。内容高于可视区时画滚动条，滑块高度按可见行数比例，不小于 20 像素。
 
-handle_event 只在鼠标落入 bounds_ 时处理：滚轮每次滚动 3 行并把滚动条调亮，按下取得焦点并调亮滚动条，移动只更新滚动条 hover 状态并返回 false。
+**两层行概念（自动换行，②反哺）**：`get_line_count()` 返回**逻辑行**（append 进来的条数，不受换行影响）；渲染、滚动与滚动条按折行后的**可视行**计。可用文本宽度 = `bounds.width − 行号栏 − 左右各 8 − 滚动条预留(10)`；绘制时逐字符累加像素宽度，`已用宽度 + 本字符宽 > 可用宽度` 即折到下一行（行首字符不折，避免超宽单字符死循环），因此长行不会被截断、也不会画出控件右沿。折行结果按宽度缓存（`wrap_rows_`，键控 `wrap_width_`）：append 只重算新增行，宽度变化（resize）整体重算，与绘制循环共用同一断行口径，避免两处漂移。滚轮滚动与自动滚到底部都按可视行计。
+
+handle_event 只在鼠标落入 bounds_ 时处理：滚轮每次滚动 3 个可视行并把滚动条调亮，按下取得焦点并调亮滚动条，移动只更新滚动条 hover 状态并返回 false。
 
 ANSI 解析支持 SGR 0（复位为白）、1（变亮）、22（保持）、30-37 与 90-97（前景 16 色），40-47 与 100-107 的背景色被忽略。
 
@@ -92,7 +95,7 @@ ANSI 解析支持 SGR 0（复位为白）、1（变亮）、22（保持）、30-
 
 > ⚠️ set_text 的语义是追加而不是替换，空串直接忽略。scene::add_control 之类的调用点传入的文本会进入日志缓冲。
 
-> ⚠️ 裁剪是简化实现，源码注释写明用边框模拟。行数超过可视区且滚动靠上时，末行可能画出 bounds_ 下沿。
+> ⚠️ 裁剪是简化实现（源码注释写明用边框模拟）：**横向**不再溢出 —— 超宽部分由自动换行折到下一行（`set_word_wrap(false)` 可关闭，关闭后恢复单行绘制、超宽画出右沿的旧行为）；**纵向**多画的最后一行仍可能越过 bounds_ 下沿。
 
 > ⚠️ ansi_color 的注释标签与实际色值存在错位（例如索引 3 注释为黄、实际取 0xC586C0）。需要标准 ANSI 色时以代码中的色值为准。
 

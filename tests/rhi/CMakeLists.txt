@@ -110,10 +110,42 @@ if(TARGET mylib_rhi_vulkan)
     unset(_vk_prefix)
 endif()
 
+# ------------------------------------------------------------------------------
+# rhi_ui_renderer 批处理 × 裁剪 / 圆角填充 回归测试（反哺：缺陷 A 深色带、缺陷 B 圆角缺墨）
+#
+# test_ui_rhi_batch    —— 纯逻辑（记录期裁剪语义 + 圆角瓦片几何），无图形依赖，
+#                         与生产路径共用 src/ui_rhi/ui_rhi_draw_state.h 的实现。
+# test_ui_rhi_batch_gl —— 出图像素回归（GLFW 隐藏窗口 + FBO 离屏读回），需要
+#                         mylib_ui_rhi 与 OpenGL/GLEW；无 GL 上下文时真空跑 PASS
+#                         并打印自描述汇总行（口径同 test_gl_bind_state）。
+# ------------------------------------------------------------------------------
+mylib_add_simple_test(test_ui_rhi_batch ui_rhi ui_core debug_test message)
+if(TARGET OpenGL::GL)
+    target_link_libraries(test_ui_rhi_batch PRIVATE OpenGL::GL)
+endif()
+
+if(TARGET mylib_ui_rhi AND OpenGL_FOUND AND GLEW_FOUND)
+    mylib_add_executable(
+        NAME test_ui_rhi_batch_gl
+        SOURCES test_ui_rhi_batch_gl.cpp
+        DEPENDS ui_rhi ui_core debug_test message
+    )
+    if(TARGET OpenGL::GL)
+        target_link_libraries(test_ui_rhi_batch_gl PRIVATE OpenGL::GL)
+    endif()
+    if(TARGET GLEW::GLEW)
+        target_link_libraries(test_ui_rhi_batch_gl PRIVATE GLEW::GLEW)
+    endif()
+    # 真实 GL 上下文走 gl_context 的 GLFW 隐藏窗口分支：USE_GLFW 是
+    # mylib_rhi_opengl 的 PRIVATE 定义、不向消费者传播，须本目标自行定义
+    # （与 test_gl_bind_state 同一配方）。
+    target_compile_definitions(test_ui_rhi_batch_gl PRIVATE USE_GLFW)
+    add_test(NAME test_ui_rhi_batch_gl COMMAND test_ui_rhi_batch_gl)
+endif()
+
 # RHI OpenGL 后端
 if(OpenGL_FOUND AND glfw3_FOUND)
     mylib_add_simple_test(test_rhi_opengl rhi_opengl)
-
     # GL 绑定状态镜像 ↔ GL 实际状态 一致性探针（P5）
     # 需要真实 GL 上下文（gl_context 的 GLFW 隐藏窗口分支）：USE_GLFW 是
     # mylib_rhi_opengl 的 PRIVATE 定义，不传递给消费者 ⇒ 本目标须自行定义。
@@ -205,7 +237,8 @@ set(_RHI_ALL_TESTS
     test_dx12_buffer_pool test_command_queue_triple test_copy_isolate
     test_rhi_deferred_submit test_rhi_fp16_ext_probe test_gl_buffer_pool_overflow
     test_rhi_vk_context test_rhi_vk_resources test_rhi_vk_buffer_pool
-    test_rhi_vk_device_info test_rhi_fallback_matrix test_device_caps)
+    test_rhi_vk_device_info test_rhi_fallback_matrix test_device_caps
+    test_ui_rhi_batch test_ui_rhi_batch_gl)
 foreach(_t ${_RHI_ALL_TESTS})
     if(TARGET ${_t})
         if(TARGET mylib_rhi_opengl)

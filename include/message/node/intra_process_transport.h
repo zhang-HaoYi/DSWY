@@ -25,9 +25,10 @@ namespace message::node {
 /**
  * @brief 同进程传输层实现
  * 
- * 适用于同进程内多线程间的通信：
- * - publish 时直接遍历回调列表同步/异步调用
- * - service call 直接调用注册的 handler
+ * 适用于同进程内多节点/多线程间的通信：
+ * - 订阅注册进进程级共享路由 intra_router（跨节点按 topic 分发）
+ * - publish 统一经共享路由扇出到所有匹配订阅者
+ * - service call 直接调用本 transport 注册的 handler（服务保持点对点、不进共享路由）
  * 
  * 零网络开销，零序列化（直接传递 string，调用方自行序列化/反序列化）
  */
@@ -40,8 +41,12 @@ public:
 
     void publish(const std::string& topic, const std::string& data) override;
 
-    void subscribe(const std::string& topic,
-                   std::function<void(const std::string&)> callback) override;
+    uint64_t subscribe(const std::string& topic,
+                       std::function<void(const std::string&)> callback) override;
+
+    void unsubscribe(uint64_t id) override;
+
+    std::vector<std::string> get_subscribed_topics() const override;
 
     void advertise_service(const std::string& name,
                            std::function<std::string(const std::string&)> handler) override;
@@ -61,16 +66,16 @@ public:
     /// 查找服务 handler（供同进程内的 service_client 直接调用）
     std::function<std::string(const std::string&)> find_service(const std::string& name) const;
 
-    /// 获取指定 topic 的订阅者数量
+    /// 获取本 transport 在指定 topic 上的订阅者数量
     size_t get_subscriber_count(const std::string& topic) const;
 
 private:
     mutable std::shared_mutex mtx_;
 
-    // topic → [callback 列表]
-    std::unordered_map<std::string, std::vector<std::function<void(const std::string&)>>> subscribers_;
+    // 本 transport 的订阅（id → pattern），shutdown 时反注册防 UAF
+    std::unordered_map<uint64_t, std::string> own_subs_;
 
-    // service_name → handler
+    // service_name → handler（每节点独立，不进共享路由）
     std::unordered_map<std::string, std::function<std::string(const std::string&)>> services_;
 
     std::atomic<bool> running_{false};

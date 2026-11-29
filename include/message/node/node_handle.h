@@ -14,6 +14,8 @@
 #include "transport.h"
 #include "publisher.h"
 #include "subscriber.h"
+#include "typed_payload.h"
+#include "typed_endpoint.h"
 #include "service_server.h"
 #include "service_client.h"
 #include <string>
@@ -92,7 +94,7 @@ public:
      */
     template<typename MsgT = nlohmann::json>
     publisher<MsgT> advertise(const std::string& topic, size_t queue_size = 10) {
-        return publisher<MsgT>(topic, get_transport(), queue_size);
+        return publisher<MsgT>(qualify(topic), get_transport(), queue_size);
     }
 
     /**
@@ -105,10 +107,88 @@ public:
     template<typename MsgT = nlohmann::json>
     subscriber<MsgT> subscribe(const std::string& topic,
                                std::function<void(const MsgT&)> callback) {
-        subscriber<MsgT> sub(topic, get_transport());
+        subscriber<MsgT> sub(qualify(topic), get_transport());
         sub.set_callback(std::move(callback));
         sub.subscribe();
         return sub;
+    }
+
+    // ======================== 模板类型化载荷（C4 双轨，additive） ========================
+
+    /**
+     * @brief 创建类型化发布者（按 payload_traits<T> 自动选 JSON / 二进制轨）
+     *
+     * JSON 轨（json / string）与 `advertise<T>` 同路径，零回归；
+     * 二进制轨（POD / 自定义特化）走 transport 的二进制通道（§4.4 分片）。
+     *
+     * @tparam MsgT 载荷类型
+     * @param topic 主题名
+     * @param transport_override 可选：指定 transport（如 udp_mcast_transport）；
+     *        缺省 = 本节点 transport
+     */
+    template<typename MsgT>
+    typed_publisher<MsgT> advertise_typed(
+        const std::string& topic,
+        std::shared_ptr<transport> transport_override = nullptr) {
+        return typed_publisher<MsgT>(qualify(topic),
+                                     transport_override ? std::move(transport_override)
+                                                        : get_transport());
+    }
+
+    /**
+     * @brief 创建并激活类型化订阅者
+     * @tparam MsgT 载荷类型
+     * @param topic 主题名
+     * @param callback 消息回调
+     * @param transport_override 可选：指定 transport（如 udp_mcast_transport）
+     */
+    template<typename MsgT>
+    typed_subscriber<MsgT> subscribe_typed(
+        const std::string& topic,
+        std::function<void(const MsgT&)> callback,
+        std::shared_ptr<transport> transport_override = nullptr) {
+        typed_subscriber<MsgT> sub(qualify(topic),
+                                   transport_override ? std::move(transport_override)
+                                                      : get_transport());
+        sub.set_callback(std::move(callback));
+        sub.subscribe();
+        return sub;
+    }
+
+    // ======================== 命名空间（隔离增强，additive） ========================
+
+    /**
+     * @brief 设置命名空间
+     *
+     * 设置后本节点所有 topic / service 名自动加前缀（如 ns="/robot1"，
+     * topic "/cmd" → "/robot1/cmd"），多机器人场景下物理隔离、杜绝串扰。
+     * 空字符串 = 取消命名空间。默认空（零行为变化）。
+     */
+    void set_namespace(const std::string& ns);
+
+    /// 获取当前命名空间
+    std::string get_namespace() const;
+
+    // ======================== 定向组播（additive，仿 ROS 节点能力） ========================
+
+    /**
+     * @brief 向指定节点集合定向发布（1 发 N 收）
+     *
+     * 节点名经 Master `GET /node?name=` 解析为端点后逐个点对点投递，
+     * 自动跳过自身。无 Master 或非跨进程节点返回 0。
+     *
+     * @param node_names 目标节点名列表
+     * @param topic 主题名
+     * @return 成功投递的节点数
+     */
+    template<typename MsgT = nlohmann::json>
+    int publish_to(const std::vector<std::string>& node_names,
+                   const std::string& topic, const MsgT& msg) {
+        message_base base;
+        base.topic = qualify(topic);
+        base.type = "json";
+        base.payload = msg;
+        return publish_to_raw(node_names, base.topic, base.serialize());
     }
 
     // ======================== Service 操作 ========================
@@ -125,7 +205,7 @@ public:
     service_server<ReqT, RespT> advertise_service(
         const std::string& service_name,
         std::function<RespT(const ReqT&)> handler) {
-        service_server<ReqT, RespT> svc(service_name, get_transport());
+        service_server<ReqT, RespT> svc(qualify(service_name), get_transport());
         svc.set_handler(std::move(handler));
         svc.advertise();
         return svc;
@@ -144,7 +224,7 @@ public:
     service_client<ReqT, RespT> create_service_client(
         const std::string& service_name,
         const std::string& target_host, int target_port) {
-        return service_client<ReqT, RespT>(service_name, target_host, target_port, get_transport());
+        return service_client<ReqT, RespT>(qualify(service_name), target_host, target_port, get_transport());
     }
 
     // ======================== Master ========================
@@ -187,6 +267,26 @@ public:
      * @return 发现的节点列表
      */
     std::vector<network::discovery::discovered_node> discover_peers(int timeout_ms = 3000);
+
+    // ======================== 组播载荷传输（additive，§4.4）========================
+
+    /**
+     * @brief 启用 UDP 组播载荷传输（大数据/二进制走组播分片，不经 HTTP 扇出）
+     *
+     * 与既有 http_transport **并存不替代**：小状态 JSON 仍走 http（Master 注册 /
+     * 发现公告 subs 兜底），>MTU 二进制走本 transport 的 §4.4 分片重组。
+     *
+     * 启用后：
+     *   · `get_mcast_transport()` 返回该 transport（供 advertise_typed /
+     *     subscribe_typed 的 transport_override 参数使用）；
+     *   · 组播发现公告的 subs 表 = 主 transport 订阅 ∪ 组播订阅。
+     *
+     * @return 是否成功（网络子系统未初始化 / socket 绑定失败 → false）
+     */
+    bool enable_udp_mcast(const std::string& group, uint16_t port);
+
+    /// 组播载荷 transport（未启用返回 nullptr）
+    std::shared_ptr<transport> get_mcast_transport() const;
 #endif
 
 private:
@@ -196,6 +296,13 @@ private:
 
     /// Pimpl 访问器（供模板方法使用）
     std::shared_ptr<transport> get_transport();
+
+    /// 命名空间前缀拼接（ns 为空时原样返回）
+    std::string qualify(const std::string& name) const;
+
+    /// 定向组播非模板实现（序列化后经 http transport 投递）
+    int publish_to_raw(const std::vector<std::string>& node_names,
+                       const std::string& topic, const std::string& data);
 };
 
 #pragma warning(pop)

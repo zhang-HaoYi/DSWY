@@ -246,7 +246,17 @@ FetchContent_Declare(
 # 禁用 benchmark 的测试以节省构建时间
 set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
+# T3 Vulkan 符号面补链隔离：tests/ 目录级的 link_libraries(mylib_rhi_vulkan)
+# 会随目录属性继承给本目录后续创建的全部目标，但 googlebenchmark 是第三方
+# 工程且自带 install(EXPORT)/export()——继承后生成阶段会报
+# 「requires target "mylib_rhi_vulkan" that is not in any export set」。
+# 故取出继承值、临时清空本目录属性，让 FetchContent 只创建无补链的 benchmark
+# 目标，完成后恢复（benchmark_terminal 等本目录目标仍正常获得补链）。
+get_property(_MYLIB_TESTS_INHERITED_LINK_LIBS DIRECTORY PROPERTY LINK_LIBRARIES)
+set_property(DIRECTORY PROPERTY LINK_LIBRARIES "")
 FetchContent_MakeAvailable(googlebenchmark)
+set_property(DIRECTORY PROPERTY LINK_LIBRARIES "${_MYLIB_TESTS_INHERITED_LINK_LIBS}")
+unset(_MYLIB_TESTS_INHERITED_LINK_LIBS)
 
 add_executable(benchmark_terminal
     benchmark_terminal_render.cpp
@@ -257,3 +267,8 @@ target_link_libraries(benchmark_terminal
 
 # 说明：旧坐标快照 HTML 机制及其测试（test_ui_html_layout / test_ui_html_visual /
 # test_ui_html_js_animation）已移除，由 ui::declarative::semantic（html_semantic）+ js_binding 取代。
+
+# T2 反哺：property_grid 属性表格控件单元测试
+# 覆盖：可见列表 DFS/展开折叠、回声安全（set_row_value 不触发回调）、
+#       底部按钮组使能联动、remove_row 递归删除
+mylib_add_simple_test(test_property_grid ui_core debug_test message)

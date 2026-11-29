@@ -1,4 +1,5 @@
 #include "message/node/queue_transport.h"
+#include "message/node/intra_router.h"
 
 namespace message::node {
 
@@ -17,12 +18,55 @@ queue_transport::~queue_transport() {
 
 void queue_transport::publish(const std::string& topic, const std::string& data) {
     if (!running_) return;
-    bus_->publish(topic, data);
+    // 经进程级共享路由扇出（含本节点），回流进各节点自己的 bus 队列
+    intra_router::instance().publish(topic, data);
 }
 
-void queue_transport::subscribe(const std::string& topic,
-                                 std::function<void(const std::string&)> callback) {
-    bus_->subscribe(topic, std::move(callback));
+uint64_t queue_transport::subscribe(const std::string& topic,
+                                    std::function<void(const std::string&)> callback) {
+    // ① 本节点 bus 注册（独立队列 + spin_once 消费）
+    uint64_t bus_id = bus_->subscribe(topic, std::move(callback));
+
+    // ② 共享路由桥接：其他节点 publish 的消息经此回流进本节点 bus
+    uint64_t router_id = intra_router::instance().subscribe(
+        topic, [this, topic](const std::string& data) {
+            if (running_ && bus_) {
+                bus_->publish(topic, data);
+            }
+        });
+
+    std::lock_guard lock(sub_mtx_);
+    sub_map_[bus_id] = router_id;
+    sub_topics_[bus_id] = topic;
+    return bus_id;
+}
+
+void queue_transport::unsubscribe(uint64_t id) {
+    uint64_t router_id = 0;
+    {
+        std::lock_guard lock(sub_mtx_);
+        auto it = sub_map_.find(id);
+        if (it != sub_map_.end()) {
+            router_id = it->second;
+            sub_map_.erase(it);
+        }
+        sub_topics_.erase(id);
+    }
+    if (router_id != 0) {
+        intra_router::instance().unsubscribe(router_id);
+    }
+    bus_->unsubscribe(id);
+}
+
+std::vector<std::string> queue_transport::get_subscribed_topics() const {
+    std::lock_guard lock(sub_mtx_);
+    std::vector<std::string> topics;
+    topics.reserve(sub_topics_.size());
+    for (const auto& [id, topic] : sub_topics_) {
+        (void)id;
+        topics.push_back(topic);
+    }
+    return topics;
 }
 
 void queue_transport::advertise_service(const std::string& name,
@@ -51,6 +95,19 @@ void queue_transport::start() {
 
 void queue_transport::shutdown() {
     running_ = false;
+
+    // 成对注销两侧订阅（先共享路由，防残留 this 桥接）
+    std::unordered_map<uint64_t, uint64_t> subs;
+    {
+        std::lock_guard lock(sub_mtx_);
+        subs.swap(sub_map_);
+        sub_topics_.clear();
+    }
+    for (const auto& [bus_id, router_id] : subs) {
+        (void)bus_id;
+        intra_router::instance().unsubscribe(router_id);
+    }
+
     bus_->shutdown();
 }
 

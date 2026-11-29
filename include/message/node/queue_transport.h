@@ -20,7 +20,9 @@ namespace message::node {
  * @brief 队列传输层实现
  *
  * 内部使用 message_bus 实现进程内异步消息传递。
- * publish 时消息入队，spin_once 驱动消费。
+ * 订阅双注册：本节点 bus 队列（保持 per-node spin 消费语义）
+ * + 进程级共享路由 intra_router 桥接（跨节点按 topic 分发进来）。
+ * publish 统一经共享路由扇出，回流到各节点自己的 bus 队列。
  *
  * 与 intra_process_transport 的区别：
  * - intra_process_transport: 同步直调，发布者阻塞到所有订阅者处理完
@@ -41,8 +43,12 @@ public:
 
     void publish(const std::string& topic, const std::string& data) override;
 
-    void subscribe(const std::string& topic,
-                   std::function<void(const std::string&)> callback) override;
+    uint64_t subscribe(const std::string& topic,
+                       std::function<void(const std::string&)> callback) override;
+
+    void unsubscribe(uint64_t id) override;
+
+    std::vector<std::string> get_subscribed_topics() const override;
 
     void advertise_service(const std::string& name,
                            std::function<std::string(const std::string&)> handler) override;
@@ -83,6 +89,12 @@ public:
 private:
     std::unique_ptr<message::core::message_bus> bus_;
     std::atomic<bool> running_{false};
+
+    mutable std::mutex sub_mtx_;
+    /// bus_id → router_id（本节点订阅的两侧句柄，shutdown 时成对注销）
+    std::unordered_map<uint64_t, uint64_t> sub_map_;
+    /// bus_id → topic（供 get_subscribed_topics）
+    std::unordered_map<uint64_t, std::string> sub_topics_;
 
     mutable std::mutex svc_mtx_;
     std::unordered_map<std::string,

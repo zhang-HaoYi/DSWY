@@ -49,7 +49,7 @@ ui_types.h 集中定义五类内容：后端与绘制原语的枚举、控件类
 | `control_type` | none 及全部控件类型，见下表。 |
 | `control_state` | normal、hovered、pressed、focused、disabled、hidden。 |
 
-control_type 完整取值：none、button、label、text_input、checkbox、slider、progress_bar、image、container、panel、scroll_view、list_view、dropdown、text_display、text_editor、scroll_list、popup、popup_menu、toolbar、context_menu、split_panel、status_bar、i18n_label、i18n_button、sidebar、markdown_renderer、code_renderer、console_output、tree_view、dock_system、dock_layout、canvas、color_picker、image_popup、custom。其中 custom 注释标明是实验槽位，单槽位谁注册谁独占，新代码应使用 canvas。
+control_type 完整取值：none、button、label、text_input、checkbox、slider、progress_bar、image、container、panel、scroll_view、list_view、dropdown、text_display、text_editor、scroll_list、popup、popup_menu、toolbar、context_menu、split_panel、status_bar、i18n_label、i18n_button、sidebar、markdown_renderer、code_renderer、console_output、tree_view、dock_system、dock_layout、canvas、color_picker、image_popup、property_grid、custom。其中 custom 注释标明是实验槽位，单槽位谁注册谁独占，新代码应使用 canvas。
 
 ### 3.2 值类型
 
@@ -164,3 +164,5 @@ color line = brand.with_alpha(128);
 **vulkan 后端能直接用吗？** 不能。ui_backend_type::vulkan 在枚举里标注为预留，配套适配器未实现。
 
 **control_type::custom 是什么？** 注释说明它是实验槽位，同一时间只能被一个实现注册占用。新控件应基于 canvas 或新增独立 control_type，不要占用 custom。
+
+**为什么新控件（如 property_grid）的枚举插在 custom 前面？** `custom` 是单槽位实验槽位，插在它后面可以保证不改变 custom 的既有相对位置语义与历史取值顺序（先例：`canvas` 也是插在 `custom` 前）。新控件一律新增独立枚举值，禁止占用 `custom`。

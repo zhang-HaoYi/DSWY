@@ -405,16 +405,16 @@ public:
         }
 
         // 绘制下拉箭头（向上展开时箭头翻转）
-        int arrow_x = bounds_.x + bounds_.width - style_.arrow_size - 6;
-        int arrow_y = bounds_.y + (bounds_.height - style_.arrow_size) / 2;
-
-        // 绘制三角形箭头（根据展开方向调整）
-        point a1(arrow_x, arrow_y);
-        point a2(arrow_x + style_.arrow_size, arrow_y);
-        point a3(arrow_x + style_.arrow_size / 2, arrow_y + style_.arrow_size - 2);
-        renderer->draw_line(a1, a2, style_.arrow_color, 1);
-        renderer->draw_line(a2, a3, style_.arrow_color, 1);
-        renderer->draw_line(a3, a1, style_.arrow_color, 1);
+        // 用逐行 draw_rect 拼实心三角：draw_line 的 1px 线在本后端只有约 10% 覆盖率，
+        // 深底上几乎看不见（人工验收 ⑥：下拉按钮任何状态都要清晰可见）
+        const int asz = style_.arrow_size < 3 ? 3 : style_.arrow_size;
+        const int arrow_x = bounds_.x + bounds_.width - asz - 6;
+        const int arrow_y = bounds_.y + (bounds_.height - asz) / 2;
+        for (int r = 0; r < asz; ++r) {
+            const int w = is_dropup_ ? (r + 1) : (asz - r);   // 展开方向决定尖端朝向
+            const int x = arrow_x + (asz - w) / 2;
+            renderer->draw_rect(rect(x, arrow_y + r, w, 1), style_.arrow_color);
+        }
 
         // 绘制下拉列表框
         if (is_open_) {
@@ -424,7 +424,15 @@ public:
 
 protected:
     void render_popup_list(ui_renderer* renderer) {
-        // 绘制下拉面板背景
+        // 绘制下拉面板背景（圆角填充 + 边框 + 阴影）
+        // 注：此处曾追加一处 draw_rect 底衬（T4 人工验收 ④）。当时①本后端
+        // draw_rounded_rect 的填充路径大面积缺墨（SDF 片元覆盖率方向写反，填充区
+        // alpha=0，popup_bg=#2B3540 根本没上屏，非悬浮项呈异色 #12124D），②
+        // draw_shadow 的多层同尺寸矩形压在弹层内部遮住内容。两处根因已分别修复：
+        // 圆角填充见 src/ui_rhi/rhi_ui_renderer.cpp（几何重写）与
+        // include/UI/Window/backend/rhi/shaders/ui_sdf_shader.h（覆盖率）；
+        // 阴影改由 draw_shadow 在圆角矩形**外侧**扩边绘制（不再压内部）。
+        // 因此这层底衬可以移除，弹层靠自身圆角填充即可正确显色。
         renderer->draw_rounded_rect(popup_rect_, style_.border_radius, style_.popup_bg, style_.popup_border, 1);
 
         // 绘制阴影效果

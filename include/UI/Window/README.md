@@ -1,6 +1,6 @@
 # My_lib WindowUI 模块文档
 
-**版本**: v3.11.7 · **最后更新**: 2026-09-18
+**版本**: v3.13.1 · **最后更新**: 2026-11-28
 
 ---
 
@@ -527,6 +527,24 @@ scene.init(sdl_adapter);
 ---
 
 ## 更新记录
+
+- **v3.13.1 (2026-11-28)**：`label` 背景语义修复（反哺入库，T5）
+  - `control/model/label.h` 的 `apply_label_theme()` 不再经 `style::apply_theme_defaults` 把 alpha=0 的 `bg_color` 回填成不透明主题表面色：默认 label 保持透明，显式设过背景色的调用方行为不变（`bg_explicit = bg_color.a > 0` 仍在 apply 之前求值）
+  - 手册：`docs/开发手册/ui/Window/control/model/label.md` §5.1（修复前后帧级对比 + FAQ 两条）
+  - 注意：依赖「主题回填得到不透明背景」的既有调用方会变透明（库级默认语义变更，跨示例观感由 T7 覆盖）
+- **v3.13.0 (2026-11-27)**：3D 视图渲染件族 + 视图取点工具 + property_grid 增补（反哺入库，T4）
+  - 新增 `render/layer_state.h`（`view_layer` 九类图层枚举与开关状态，纯 CPU）、`render/view_scene_data.h`（图层数据容器 + `pseudo_color` 伪彩口径）、`render/view_renderer.h`（header-only GL 绘制，需 OpenGL 4.6 + GLEW，按 `layer_state` 开关画九类图层）——三者均**不依赖 engine**，族总览见 `docs/开发手册/ui/Window/render/README.md`
+  - 新增 `interaction/pick_tool.h`：视图取点工具状态机 `pick_tool_state`（Move Camera / Select / 2D Pose Estimate / 2D Nav Goal / Set Home，鼠标事件 → 视口内取点 → 回调），**纯逻辑、不依赖 engine**（engine 侧纯数学在 `engine/core/pick_math.h`，两侧由应用层接线）
+  - `control/model/property_grid.h` 增补：`set_button_visible` / `button_visible` / `button_rect` 逐按钮显隐（按目标图隐藏 Duplicate）；渲染侧标签省略号截断、折叠标记 ASCII 化（`v`/`>`）、工具栏暗底浅字配色（#2B3540/#E9F0F6）
+  - 手册：`docs/开发手册/ui/Window/render/{layer_state,view_scene_data,view_renderer,README}.md`、`docs/开发手册/ui/Window/interaction/pick_tool.md`，`control/model/property_grid.md` 同步增补
+- **v3.12.0 (2026-11-27)**：`property_grid` 属性表格控件（反哺入库，T2）
+  - 新增 `control/model/property_grid.h`（声明）+ `src/ui_core/property_grid.cpp` / `property_grid_render.cpp`（实现，已登记进 `src/ui_core/CMakeLists.txt`）：rviz Displays 风格属性树——扁平行数据（`id/parent_id`）+ DFS 可见列表 + 展开/折叠/展开全部/折叠全部 + 六种值列行内控件（label/text/checkbox/dropdown/spinbox/color，复用库内既有控件与 `color_picker`，**零新第三方依赖**）+ 底部 Add/Duplicate/Remove/Rename 按钮组（使能随选中联动，禁用配色由网格自改）
+  - `control_type` 枚举新增 `property_grid`（位于 `custom` 前，仿 `canvas` 先例），`scene::ensure_builtin_controls` 自动注册工厂；**整体覆盖 `handle_event`**（基类 switch 无 `mouse_wheel` 分支），滚轮/键盘/文本/弹层转发全走此入口
+  - 回声安全：程序化 `set_row_value`/`select_row`/`expand_*` 一律不触发回调（`suppress_callbacks_` 抑制行内控件 `set_*` 自身的回调转发）；用户交互路径正常触发 `on_value_changed/on_value_commit/on_select/on_expand_changed`
+  - 内联改名（Enter/失焦提交，`set_on_rename_request` 为逃生口）、取色器内联展开、spinbox 步进三角与滚轮步进、纵向滚动条、TAB/焦点经 `children()` 暴露给 scene
+  - **挂载约定**：必须作为顶层 scene 控件（`container`/`panel` 不转发 wheel/key/text_input）；T3 装配请用 `add_control_model<property_grid>()`
+  - 测试：`tests/ui/test_property_grid.cpp`（可见列表 DFS/展开折叠、回声安全、按钮使能联动、`remove_row` 递归、点击选中事件路径）
+  - 手册：`docs/开发手册/ui/Window/control/model/property_grid.md`
 
 - **v3.11.7 (2026-09-18)**：控件裁剪矩形 + scene 滚轮兜底 + IME 候选窗修复
   - `control::model`（`control/model.h`）新增可选裁剪矩形 `set_clip_rect(rect)` / `clear_clip_rect()`：渲染时压入/弹出 scissor，滚动区域内控件不越界绘制（灵枢聊天气泡限制在消息区内）

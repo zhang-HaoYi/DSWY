@@ -1,0 +1,31 @@
+[45036] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[17:56:57.633] [INF] Robot Control 主程序 T1 启动
+[17:56:57.634] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\������.exe
+[17:56:57.634] [INF] 配置: 已加载 config/robot_control.json
+[17:56:57.634] [INF] 组播: 239.255.42.97:14550  话题: hb=/robot_control/heartbeat ui=/robot_control/ui_status  fixed_frame=map
+[45036] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[45036] [32m|INF|[37m<Network> Network subsystem initialized
+[45036] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[45036] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:4169
+[45036] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[45036] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[17:56:57.859] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+[45036] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[45036] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[45036] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[45036] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[45036] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[45036] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[45036] [32m|INF|[37m  - 厂商: ATI Technologies Inc.
+[45036] [32m|INF|[37m  - 渲染器: AMD Radeon(TM) 610M
+[45036] [32m|INF|[37m  - 版本: 4.6.0 Core Profile Context 26.11.2.261112
+[45036] [32m|INF|[37m  - GLSL版本: 4.60
+[45036] [33m|WAR|<OpenGL_Context> 显存: GL_NVX_gpu_memory_info 不可用（非 NVIDIA 驱动或扩展被禁），NVX 口径诊断跳过[37m
+[45036] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="AMD Radeon(TM) 610M" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[45036] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[45036] [32m|INF|[37m<RHI_UI_Renderer> 着色器初始化成功
+[45036] [32m|INF|[37m<RHI_UI_Renderer> SDF 着色器初始化成功
+[45036] [32m|INF|[37m<RHI_UI_Renderer> SDF 文本着色器初始化成功
+[45036] [32m|INF|[37m<RHI_Device> 设备初始化完成
+[45036] [32m|INF|[37m<UI_Scene> 进入场景: 
+[17:56:58.306] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1

@@ -1,0 +1,81 @@
+[55796] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[22:47:26.150] [INF] Robot Control 主程序 T1 启动
+[22:47:26.153] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\������.exe
+[22:47:26.155] [INF] 配置: 已加载 config/robot_control.json
+[22:47:26.157] [INF] 组播: 239.255.42.97:14550  话题: hb=/robot_control/heartbeat ui=/robot_control/ui_status  fixed_frame=map
+[55796] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[55796] [32m|INF|[37m<Network> Network subsystem initialized
+[55796] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[55796] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:6267
+[55796] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[55796] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[22:47:26.389] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+[55796] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[55796] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[55796] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[55796] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[55796] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[55796] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[55796] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[55796] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[55796] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.14
+[55796] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[55796] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=701MB
+[55796] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[55796] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[55796] [32m|INF|[37m<RHI_UI_Renderer> 着色器初始化成功
+[55796] [32m|INF|[37m<RHI_UI_Renderer> SDF 着色器初始化成功
+[55796] [32m|INF|[37m<RHI_UI_Renderer> SDF 文本着色器初始化成功
+[55796] [32m|INF|[37m<RHI_Device> 设备初始化完成
+[55796] [32m|INF|[37m<UI_Scene> 进入场景: 
+[22:47:26.811] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+[55796] [32m|INF|[37m<RHI_Font> fill_glyph 首次: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+[22:47:26.866] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":3831711}
+[22:47:27.832] [TX] topic=/robot_control/ui_status payload={"fps":61.91222381591797,"node":"robot_control_ui","rx_heartbeat":0}
+[22:47:27.848] [TX] topic=/robot_control/ui_status payload={"frame":60,"node":"robot_control_ui","seq":2,"t":3832727}
+[22:47:27.849] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/shutdown,]
+[22:47:27.850] [INF] [smoke] 推入 SDL_MOUSEMOTION (640,400)
+[22:47:28.256] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","seq":3,"status":"ok","t":3833147}
+[22:47:28.348] [INF] [smoke] 推入 SDL_MOUSEBUTTONDOWN/UP (640,400)
+[22:47:28.350] [INF] 鼠标点击已响应: button=1 at (640,400) clicks=1
+[22:47:28.848] [INF] [smoke] 推入 SDL_MOUSEMOTION (300,200)
+[22:47:28.865] [TX] topic=/robot_control/ui_status payload={"frame":121,"node":"robot_control_ui","seq":3,"t":3833744}
+[22:47:28.866] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/shutdown,]
+[22:47:29.352] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","seq":4,"status":"ok","t":3834244}
+[22:47:29.848] [TX] topic=/robot_control/ui_status payload={"fps":61.16694641113281,"node":"robot_control_ui","rx_heartbeat":2}
+[22:47:29.865] [TX] topic=/robot_control/ui_status payload={"frame":181,"node":"robot_control_ui","seq":4,"t":3834745}
+[22:47:29.866] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/shutdown,]
+[22:47:30.404] [INF] 混排截图已写入: C:\Users\QQ302\AppData\Local\Temp\rc_t1_mixed_frame.png (ok)
+[22:47:30.447] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","seq":5,"status":"ok","t":3835339}
+[22:47:30.882] [TX] topic=/robot_control/ui_status payload={"frame":229,"node":"robot_control_ui","seq":5,"t":3835759}
+[22:47:30.883] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/shutdown,]
+[22:47:31.538] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","seq":6,"status":"ok","t":3836431}
+[22:47:31.849] [TX] topic=/robot_control/ui_status payload={"fps":60.09868240356445,"node":"robot_control_ui","rx_heartbeat":4}
+[22:47:31.882] [TX] topic=/robot_control/ui_status payload={"frame":289,"node":"robot_control_ui","seq":6,"t":3836760}
+[22:47:31.883] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/shutdown,]
+[22:47:32.630] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","seq":7,"status":"ok","t":3837521}
+[22:47:32.900] [TX] topic=/robot_control/ui_status payload={"frame":350,"node":"robot_control_ui","seq":7,"t":3837776}
+[22:47:32.901] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/shutdown,]
+[22:47:33.723] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","seq":8,"status":"ok","t":3838615}
+[22:47:33.848] [TX] topic=/robot_control/ui_status payload={"fps":58.583683013916016,"node":"robot_control_ui","rx_heartbeat":6}
+[22:47:33.899] [TX] topic=/robot_control/ui_status payload={"frame":410,"node":"robot_control_ui","seq":8,"t":3838776}
+[22:47:33.900] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/shutdown,]
+[22:47:34.065] [INF] [smoke] 帧数达到 420，推入 SDL_WINDOWEVENT_CLOSE 收尾
+[22:47:34.067] [INF] 收到 window_close 事件（关闭按钮链路生效）
+[55796] [32m|INF|[37m<UI_Scene> 退出场景: 
+[55796] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[55796] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[55796] [32m|INF|[37m<SDL2_Window> 窗口资源已释放
+[55796] [32m|INF|[37m<SDL2> SDL2 析构
+[22:47:34.110] [TX] topic=/robot_control/shutdown payload={"frames":420,"node":"robot_control_ui","reason":"window_closed"}
+[22:47:34.121] [INF] 窗口已全部关闭
+[22:47:34.121] [INF] 开始注销订阅...
+[22:47:34.122] [INF] 订阅已注销，关闭 node...
+[55796] [32m|INF|[37m<TCP_Server> Server stopped
+[55796] [32m|INF|[37m<HTTP_Server> Server stopped
+[22:47:34.147] [INF] node 已关闭，socket 正常释放
+[22:47:34.147] [INF] 主程序正常退出，frames=420 rx_heartbeat=6
+[55796] [32m|INF|[37m<UDP_Socket> Unbound
+[55796] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[55796] [32m|INF|[37m<uid_manager> 析构
+[0m

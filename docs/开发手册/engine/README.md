@@ -1,7 +1,7 @@
 # engine 分支开发手册
 
 > 适用范围：My_lib/include/engine/ + src/engine/（r1 坐标层 header-only；r2 上下文宿主层起建静态库 target `mylib_engine`；r3 ui 画布承接桥同编入 `mylib_engine`，需 SDL2 门禁；r4 注册表接线与主循环同编入 `mylib_engine`，起 DEPENDS +runtime；r5 ECS 组件全阶段——实体/存储/视图/系统调度 + `engine.ecs_world` 注册表条目，纯 CPU 无门禁）
-> 模块总数：16 个头文件（core/ 5、ecs/ 5、asset/model/ 6）加 1 个纯实现 TU，共 17 本模块手册。core 承担坐标口径、RHI 上下文共享、ui 画布承接、注册表接线与主循环；ecs 承担 Archetype/Chunk 数据、查询与系统调度；asset/model 承担 glTF/GLB、OBJ、PMX 解析与模型缓存分发。
+> 模块总数：20 个头文件（core/ 8、ecs/ 5、asset/model/ 7）加 1 个纯实现 TU，共 21 本模块手册。core 承担坐标口径、RHI 上下文共享、ui 画布承接、注册表接线、主循环与 T4 反哺的相机/取点/深度反投影口径；ecs 承担 Archetype/Chunk 数据、查询与系统调度；asset/model 承担 glTF/GLB、OBJ、PMX、STL 解析与模型缓存分发。
 > 手册拆分方案：手册树镜像 include/engine/ 与 src/engine/；一个头文件对应一本同名 .md，无头文件的纯实现 TU 单独成册，导航见 §2.3。
 
 ## 目录
@@ -60,6 +60,9 @@ core/（include/engine/core/）：
 | core/ui_canvas_bridge.h | [core/ui_canvas_bridge.md](core/ui_canvas_bridge.md) | ui 画布承接桥 `engine::core::uiCanvasBridge`（r3，PIMPL 轻头）：canvas 模式 A 承接引擎绘制、变色渐变三角形验收、GL 截屏与观测面 `canvasBridgeStats` |
 | core/engine_registry.h | [core/engine_registry.md](core/engine_registry.md) | 引擎子系统注册表接线（r4；r5.4 起含 ECS world 条目）：`register_engine_types()` 幂等权威入口、`contextHostSubsystem` 委托包装、条目名常量、`engine.ecs_world` 实例型条目 |
 | core/engine_loop.h | [core/engine_loop.md](core/engine_loop.md) | 引擎主循环脚手架（r4）：`engineLoop` 帧循环与线程池并行、`load_async`/`load_asset_async` 资源加载、引擎内存令牌记账、宿主认领归属 |
+| core/orbit_camera.h | [core/orbit_camera.md](core/orbit_camera.md) | **T4 反哺**：orbit 相机控制器 `engine::core::orbit_camera`（orbit/zoom/pan/reset + view/projection/view_proj，pitch 夹紧 ±89°、yaw 归一），header-only |
+| core/pick_math.h | [core/pick_math.md](core/pick_math.md) | **T4 反哺**：视图取点纯数学 `intersect_plane_z` / `intersect_plane_z0` / `pick_on_plane`（复用 coordinate 的 `screen_to_ray`，double 复算回传 `plane_error`，§4.8 ≤ 1e-3 m），header-only |
+| core/depth_backproject.h | [core/depth_backproject.md](core/depth_backproject.md) | **T4 反哺**：深度图 → 点云反投影 `camera_intrinsics` + `backproject_pixel` / `backproject_depth`（ROS 光学系口径，无效值跳过、可 max_range/stride），header-only |
 
 ecs/（include/engine/ecs/）：
 
@@ -81,6 +84,7 @@ asset/model/（include/engine/asset/model/）：
 | asset/model/obj_model.h | [asset/model/obj_model.md](asset/model/obj_model.md) | OBJ 内容结构与 `parse_obj` |
 | asset/model/pmx_model.h | [asset/model/pmx_model.md](asset/model/pmx_model.md) | PMX 内容结构、单模型/目录组、解析入口与贴图 API 声明 |
 | asset/model/model_dispatcher.h | [asset/model/model_dispatcher.md](asset/model/model_dispatcher.md) | 模型懒加载缓存分发器与 `modelCacheStats` |
+| asset/model/stl_model.h | [asset/model/stl_model.md](asset/model/stl_model.md) | **T4 反哺**：STL 模型加载 `engine::asset::stl_model`（ASCII/二进制自动识别、`load`/`compute_bounds`、失败返回 false + error），header-only |
 
 分支内没有散落的根层头文件，也没有聚合入口头文件（**不建 `ecs.h`**）。
 
@@ -136,6 +140,10 @@ r1 坐标层仍为 header-only（不建 target、编译不产生链接产物）�
 | [asset/model/pmx_model.md](asset/model/pmx_model.md) | PMX 内容结构、单模型/目录组、二进制解析与贴图 API 声明 |
 | [asset/model/pmx_texture.md](asset/model/pmx_texture.md) | PMX 贴图路径解析、宽路径读取与 stb RGBA8 解码实现 |
 | [asset/model/model_dispatcher.md](asset/model/model_dispatcher.md) | 模型懒加载缓存、借出计数、LRU、预算与观测面 |
+| [core/orbit_camera.md](core/orbit_camera.md) | T4 orbit 相机：状态口径、orbit/zoom/pan 数学、矩阵产出与拾取衔接 |
+| [core/pick_math.md](core/pick_math.md) | T4 取点纯数学：射线/平面求交、`plane_error` 精度口径（≤ 1e-3 m）、§4.8 边界 |
+| [core/depth_backproject.md](core/depth_backproject.md) | T4 深度反投影：针孔内参、光学系坐标口径、无效值与采样步长 |
+| [asset/model/stl_model.md](asset/model/stl_model.md) | T4 STL 加载：ASCII/二进制识别口径、API、资产来源与许可 |
 
 ## 3 文件引入方式
 
@@ -191,6 +199,10 @@ ecs/world.h
 #include <engine/ecs/world.h>              // r5 ECS 主入口（同 mylib_engine，纯 CPU；连带 entity/storage/system/view）
 #include <engine/asset/model/model_dispatcher.h> // asset 模型分发器（同 mylib_engine）
 #include <engine/asset/model/pmx_model.h>        // PMX 解析与 T9 贴图 API（同 mylib_engine）
+#include <engine/core/orbit_camera.h>            // T4 orbit 相机（header-only，链 glm::glm）
+#include <engine/core/pick_math.h>               // T4 视图取点纯数学（header-only，链 glm::glm）
+#include <engine/core/depth_backproject.h>       // T4 深度→点云反投影（header-only，链 glm::glm）
+#include <engine/asset/model/stl_model.h>        // T4 STL 模型加载（header-only，纯标准库）
 ```
 
 ## 4 公共约定

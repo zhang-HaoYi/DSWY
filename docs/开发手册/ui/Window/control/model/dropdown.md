@@ -101,11 +101,11 @@ open_popup 先算弹层高度 min(项数 * item_height, popup_max_height)，宽�
 
 鼠标处理上，on_mouse_down 先看坐标是否落在弹层矩形内，是则走 handle_popup_click，命中项调用 set_selected_index 并收起，点在弹层内空白处返回 false。坐标不在主区时收起弹层并返回 false。命中主区则把 state_ 置为 pressed 并 toggle_popup。on_mouse_move 在展开时把 hover 同步给键盘索引。
 
-渲染分两层。主区画圆角矩形（展开时描边 2 像素），文字从 padding_left 开始按字体 ascent/descent 垂直居中，右侧画三条线构成的三角箭头。展开时 render_popup_list 画弹层圆角背景、draw_shadow(rect, 4) 阴影，随后按 items_ 顺序逐项绘制：分隔符画横线，键盘焦点或 hover 行用 hover_item_bg，选中行用 selected_item_bg，选中文字用 selected_text_color。
+渲染分两层。主区画圆角矩形（展开时描边 2 像素），文字从 padding_left 开始按字体 ascent/descent 垂直居中，右侧画**实心三角箭头**：逐行 `draw_rect` 拼 `arrow_size` 行、每行宽度线性收窄的三角，尖端方向随 `is_dropup_` 翻转（向下展开尖端朝下、向上展开尖端朝上）。用 `draw_rect` 而非 `draw_line` —— `draw_line` 的 1px 线在本后端只有约 10% 覆盖率，深底上几乎看不见（人工验收 ⑥：下拉按钮任何状态都要清晰可见）。展开时 render_popup_list 画弹层：先 `draw_rounded_rect(popup_rect_, radius, popup_bg, popup_border, 1)` 与 `draw_shadow(rect, 4)` 阴影。**（2026-11-28 根因修复：此处原有的 `draw_rect(popup_rect_, popup_bg, popup_border, 1)` 底衬已移除）** 历史成因有两条，均已改在渲染器侧：①圆角填充的 SDF 片元覆盖率方向写反（填充区 alpha=0，`popup_bg` 根本没上屏，非悬浮项呈异色 #12124D）；②`draw_shadow` 的多层同尺寸矩形压在弹层内部遮住内容。分别见 [../backend/rhi/shaders/ui_sdf_shader.md §5.1](../../../backend/rhi/shaders/ui_sdf_shader.md) 与 [../backend/rhi/rhi_ui_renderer.md §5.3](../../../backend/rhi/rhi_ui_renderer.md)。弹层靠自身圆角填充即可正确显色，不需要底衬。之后按 items_ 顺序逐项绘制：分隔符画横线，键盘焦点或 hover 行用 hover_item_bg，选中行用 selected_item_bg，选中文字用 selected_text_color。
 
 > ⚠️ 弹层没有滚动与裁剪。render_popup_list 把所有项按 item_height 依次画出，当项数 * item_height 超过 popup_max_height 时，多出的行画在弹层框之外。弹层高度只影响背景矩形。
 
-> ⚠️ 注释说向上展开时箭头翻转，render 的三角形顶点固定朝下（a3 的 y 取 arrow_y + arrow_size - 2），dropup 状态下箭头方向不变。
+> ⚠️ 箭头是实心三角（逐行 `draw_rect` 拼出），方向随 `is_dropup_` 翻转；若改回 `draw_line` 描边三角，深色底上会因为线覆盖率过低而看不见。
 
 > ⚠️ navigate_up 与 navigate_down 的 do-while 在 items_ 全部为分隔符时不终止。构造数据时至少放一个普通项。
 

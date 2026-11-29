@@ -52,7 +52,8 @@ RHI 的 GL 路径需要一个把窗口、GL 上下文、UI 上下文串起来的
 | `void begin_frame()` | make_current，按需关深度测试，清屏，UI begin_frame。 |
 | `void end_frame()` | UI end_frame。 |
 | `void render_ui()` | UI present，然后 m_window->swap_buffers() 上屏，恢复深度测试，done_current。 |
-| `void on_resize(int, int)` | 转发给 ui_context->set_size。 |
+| `void on_resize(int, int)` | 转发给 ui_context->set_size（新尺寸写入 UI 上下文，渲染器投影同源更新）。 |
+| `int get_width() const / int get_height() const` | **优先返回 UI 上下文尺寸**（resize 链路更新的值），上下文未就绪时回退原生窗口缓存。修复轮 2 · T4⑤ 根因：rhi 路径下原生 sdl2::window 的 w/h 只由其自身 dispatcher 回调更新，而 window_manager 自己泵事件、从不调用 sdl2::window::process_events()，基类口径恒为初始值（实测 1280x800 恒定），导致五区布局用旧尺寸、UI 不随窗口重排。 |
 | `rhi::opengl::gl_context* get_gl_context() const` | 取 GL 上下文。 |
 | `void begin_3d_scene()` | make_current，开深度测试（GL_LESS）。 |
 | `void end_3d_scene()` | 关深度测试。 |
@@ -70,6 +71,8 @@ initialize 的步骤：校验 m_window；new gl_context 并用 rhi::window_attac
 begin_frame 里 enable_depth_test 为 true 时执行 glDisable(GL_DEPTH_TEST)，render_ui 末尾再 glEnable。语义是 UI 帧期间不让深度测试干扰 2D 绘制，帧后恢复。清屏（关键修复②）由适配器负责：外部窗口模式下 rhi_ui_context::begin_frame 不 clear，这里用 glClearColor 加 glClear 补上，否则后缓冲残留脏内容。
 
 render_ui（关键修复③）里 ui_context->present() 只提交命令不交换缓冲，必须再调 m_window->swap_buffers()（SDL_GL_SwapWindow）画面才上屏。这是"黑屏一闪即退出"问题的根因记录。
+
+**窗口 resize 链路（修复轮 2 · T4⑤）**：OS 窗口尺寸变化 → window_manager 泵出 `SDL_WINDOWEVENT_RESIZED/SIZE_CHANGED` → `sdl2_event_converter` 转 `window_resize` 事件 → `window_context::drain_events` → `window_context::on_resize(w,h)` → ①本适配器 `on_resize` → `ui_context::set_size`（UI 上下文尺寸与渲染器投影更新）②`scene::on_resize`（stretch 控件重排）。**`get_width()/get_height()` 因此以 UI 上下文尺寸为准**；应用侧每帧用 `adapter()->get_width()` 驱动的布局（如 Robot Control 五区 `layout(w,h)`）随 resize 生效。实测 `--resize-test`：`[resize] adapter=1600x900 ui_ctx=1600x900 scene=1600x900 center_view=(230,106,1050,768)`、缩小到 1000x640 后 `grid=(686,78,308x532) center=(230,106,450x508)`（修复前 adapter 恒 1280x800、五区不动）。
 
 3D 与 UI 叠加的推荐顺序：begin_frame 后 begin_3d_scene 画 3D，end_3d_scene，render_ui_overlay 画 UI，最后 finish_ui_overlay（end_frame 加 present）。注意 render_ui_overlay 只做状态设置与 begin_batch，UI 命令要自己发；finish_ui_overlay 不 swap_buffers，整帧的上屏仍走 render_ui 或外部显式交换。
 

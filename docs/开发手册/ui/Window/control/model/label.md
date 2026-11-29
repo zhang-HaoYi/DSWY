@@ -53,7 +53,7 @@
 | `text_ellipsis` | `bool` | `false` | 超宽省略号 |
 | `shadow_offset_x` / `shadow_offset_y` | `int` | `0` | 阴影偏移 |
 
-排版方法：`set_typography_headline()`（20/700）、`set_typography_subtitle()`（16/600）、`set_typography_body()`（14/400）、`set_typography_caption()`（12/400），数值来自 `theme_typography` 默认值；`apply_label_theme()` 写入主题默认文本色。
+排版方法：`set_typography_headline()`（20/700）、`set_typography_subtitle()`（16/600）、`set_typography_body()`（14/400）、`set_typography_caption()`（12/400），数值来自 `theme_typography` 默认值；`apply_label_theme()` 写入主题默认**文本色与边框色**（**不回填背景色**，见 §5.1）。
 
 ## 4. API 参考
 
@@ -69,15 +69,56 @@ void set_word_wrap(bool);  void set_text_ellipsis(bool);
 void set_shadow_color(const color&);  void set_shadow_offset(int x, int y);
 void render(ui_renderer*) override;
 static control_base* create();                // new label()
+
+// 只读 getter（label.h 公有；2026-11-29 修复轮补全此前 §4 未列的 17 个，
+// get_text / get_style / get_font 上面已列，const 与非 const get_style 重载均在 label.h:105-106）
+control_type get_type() const override;          color get_color() const;
+color get_text_color() const override;           color get_background_color() const override;
+color get_border_color() const override;         int  get_border_width() const override;
+int  get_font_size() const;                      const std::string& get_font_family() const;
+bool get_font_bold() const;                      bool get_font_italic() const;
+bool get_font_underline() const;                 text_align_mode get_text_align() const;
+bool get_word_wrap() const;                      bool get_text_ellipsis() const;
+const color& get_shadow_color() const;           int  get_shadow_offset_x() const;
+int  get_shadow_offset_y() const;
 ```
 
 ## 5. 行为详解
 
-- `render` 先画圆角背景（背景/边框 alpha 为 0 时跳过），再走内部 `draw_text` 完成对齐、换行、省略与阴影绘制。
+- `render` 先画圆角背景（背景 alpha 为 0 时跳过），再走内部 `draw_text` 完成对齐、换行、省略与阴影绘制。
 - 颜色便捷接口全部转发到 `style_`，与 `style_mixin` 的同名接口一致，可互换调用。
 - `set_font(ui_font*)` 把字体注册进 `font_manager`（家族 + 字号），`get_font()` 用 `style_.get_effective_font()` 解析。
 
-> ⚠️ 标签的背景默认值来自 `style` 基类。需要"背景完全透明、随主题"时显式 `set_background_color(color::transparent())`，渲染时按 alpha 判断跳过。
+### 5.1 背景语义（T5 修复：库级白底缺陷）
+
+**语义**：label 是**纯文本控件**。主题只负责文字色与边框色，**背景保持「未显式设置即透明」**，由所在面板/容器决定底色。
+
+**修复前的问题**：`label_style::apply_label_theme()` 调用基类 `style::apply_theme_defaults()`，那里会把 alpha 为 0 的 `bg_color` 回填成 `theme.palette().surface`（不透明表面色）。而 `render()` 的判定顺序是「先算 `bg_explicit = bg_color.a > 0` → 再 `apply_label_theme()`」，于是：
+
+| 帧 | `bg_color` 进入 render | 绘制行为 |
+|---|---|---|
+| 第 1 帧 | `transparent`（默认） | 不画背景 ✅ |
+| 第 2 帧起 | 已被回填成不透明 `surface`（白） | **每帧画一块主题白底** ❌ |
+
+暗色界面上表现就是「label 白底 + 浅字」，把底图/面板整片盖住。调用方此前只能逐个 label 手动 `set_background_color(与面板同色)` 规避。
+
+**修复后**（`include/UI/Window/control/model/label.h`）：
+
+```cpp
+void apply_label_theme() {
+    if (text_color.a == 0)   text_color   = theme_manager::get().palette().on_background;
+    if (border_color.a == 0) border_color = theme_manager::get().palette().outline;
+    // bg_color 不参与主题回填：transparent 保持 transparent
+}
+```
+
+- **默认 label（未设背景）**：始终透明，不再出现白底。
+- **显式 `set_background_color(c)`（alpha > 0）**：行为完全不变，仍画那块背景（含圆角）。
+- **边框**：label 维持旧行为不画边框（本次只关掉背景回填，`draw_rect` 的边框参数仍传 `transparent()`）。
+
+**对既有示例的影响**：`examples/Robot Control` 里 `five_zone_ui::mk_label()` 的显式暗底**保留不动**（视觉与既有截图基线一致，方案约束「不为让规避失效而改示例既有行为」）；该规避不再是必需，新增 label 可直接依赖透明默认值。
+
+> ⚠️ 旧文档建议「需要透明时显式 `set_background_color(color::transparent())`」——修复后**不设即透明**，显式设 transparent 同样有效（等价写法）。
 
 ## 6. 旧版兼容接口
 
@@ -110,3 +151,7 @@ int main() {
 ## 8. 常见问题
 
 **`set_color` 和 `set_text_color` 有区别吗？** 没有，都写 `style_.text_color`，前者是便捷入口。
+
+**默认 label 在暗色界面上会不会有白底？** 不会（T5 起）。`apply_label_theme()` 不再回填 `bg_color`，未显式设背景的 label 始终透明。详见 §5.1。
+
+**显式设过的背景色会被主题覆盖吗？** 不会。`render()` 里 `bg_explicit = style_.bg_color.a > 0` 在 `apply_label_theme()` **之前**求值，显式非透明背景照原样绘制。

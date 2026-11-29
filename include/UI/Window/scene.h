@@ -35,6 +35,7 @@
 #include "control/model/code_renderer.h"
 #include "control/model/console_output.h"
 #include "control/model/tree_view.h"
+#include "control/model/property_grid.h"
 #include "control/canvas.h"
 #include "control/text_input.h"
 #include "core/ui_event.h"
@@ -86,6 +87,7 @@ namespace control {
             reg.register_factory(code_renderer::get_static_type(), new factory_impl<code_renderer>());
             reg.register_factory(console_output::get_static_type(), new factory_impl<console_output>());
             reg.register_factory(tree_view::get_static_type(), new factory_impl<tree_view>());
+            reg.register_factory(property_grid::get_static_type(), new factory_impl<property_grid>());
             reg.register_factory(canvas::get_static_type(), new factory_impl<canvas>());
         });
     }

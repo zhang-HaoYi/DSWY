@@ -34,3 +34,18 @@ if(TARGET mylib_message_node)
     target_compile_definitions(test_message_comprehensive PRIVATE MYLIB_NODE_ENABLED)
 endif()
 add_test(NAME test_message_comprehensive COMMAND test_message_comprehensive)
+
+# ------------------------------------------------------------------------------
+# T5 反哺增量：§4.4 分片/重组 + 类型化载荷双轨 + 周期定时器单测
+# （方案 C1 允许 tests/** 最小增量；不改动上面任何既有目标）
+# ------------------------------------------------------------------------------
+if(TARGET mylib_message_node)
+    mylib_add_executable(
+        NAME test_message_fragment
+        SOURCES test_message_fragment.cpp
+        DEPENDS message_node
+    )
+    target_link_libraries(test_message_fragment PRIVATE mylib_runtime)
+    target_compile_definitions(test_message_fragment PRIVATE MYLIB_NODE_ENABLED)
+    add_test(NAME test_message_fragment COMMAND test_message_fragment)
+endif()

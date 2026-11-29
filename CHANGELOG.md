@@ -5,6 +5,26 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-11-29（Robot Control 机器人控制系统主程序）
+
+> 仿 ROS 新示例 `examples/Robot Control/`：三 exe——主程序 `rocore.exe`（target `robot_control`，rhi 后端 gl 路径，仿 rviz 五区布局 + 双侧页签 + Displays 属性树 + 中央 3D/地图渲染视图 + 视图取点 + 内嵌终端 + 快捷指令）、`sim_robot_node.exe`（10 话题周期发布演示跨进程组播接入）、`ext_node_demo.exe`（第三方节点接入验收物）。跨进程全走 message::node UDP 组播，JSON 常规载荷 + 模板类型化二进制分片重组（32 B 头、kMaxFragmentBody=1368）。路线 1 串行 T1–T6 每任务实现轮+只读质量轮（含修复/修复审查）全闭环，T7 最终质量轮**通过**；另立 ui_rhi 渲染器缺陷独立任务（路线 2）实现→质量(未过)→修复→修复审查全闭环。方案 `docs/compose/plans/2026-11-26-2026-11-26-robot-control-main-program.md`。
+
+### ✨ Added
+
+- **feat(examples) · Robot Control 主程序**（`examples/Robot Control/`）：五区布局对照参考截图、双侧页签、property-grid 装配 Displays 树、orbit 相机 + 网格/地图伪彩/TF/路径/激光/STL 机器人/costmap 图层、三类取点工具（map 坐标系、平面求交 ≤1e-3 m、状态栏 `Frame: map X/Y/Z/W` 格式）、内嵌终端与快捷指令（[TX]/[RX] §4.10 日志格式双侧真下发）；`config/robot_control.json` 全字段配置；`tools/ext_node_demo.cpp` 独立验收物（只依赖 message+parser）。产物名 `rocore.exe`（用户裁定覆盖 C6 中文 OUTPUT_NAME 先例）。
+- **feat(ui) · 反哺**：property-grid 属性表格控件（行内 checkbox/dropdown/spinbox/color/label + 层级树 + 底部按钮组）、地图/激光/路径/TF/点云/深度图/costmap/机器人渲染件族、视图交互取点工具状态机、label.h `apply_label_theme()` 白底缺陷入库修复（保持 label 透明）。
+- **feat(engine) · 反哺**：orbit 相机控制器、深度→点云反投影（相机内参）、STL 模型加载（`engine/asset/model/`）。
+- **feat(runtime) · 反哺**：`periodic_timer` 定时采样抽象（独立线程 + 绝对时刻调度不累积漂移、跳过错拍、stop 幂等 join）。
+- **feat(message) · 反哺**：`fragment_codec`（32 B 分片头 / FNV-1a topic 哈希 / 乱序归位 / 500 ms 超时 / 16 MB 缓冲淘汰 / 分类计数）、`udp_mcast_transport` 组播载荷收发、`typed_payload` + `typed_endpoint`（payload_traits<T> 双轨编译期定轨）、transport.h 增量二进制通道（三既有实现零改动）、node_handle `advertise_typed`/`subscribe_typed`/`enable_udp_mcast`。
+- **fix(ui/rhi) · 渲染器独立任务**：scissor 记录期生效（攒批 flush 套裁剪根因，移除 property_grid/dropdown 3 处 T4 绕过）、SDF 覆盖率方向 GLSL/HLSL 双份修正、圆角几何重写 5 瓦片 + 4 个 1/4 圆盘、`draw_shadow` 只画外侧环带；按钮对比度 4.4:1→10.8:1、工具栏深色带转面板色（像素定量，证据 `examples/Robot Control/logs/uirhi/` SHA256 清单）。
+
+### 📊 验证
+
+- Debug + Release 双口径三进程实跑：退出码 0、组播 peer、`[RX] … node=ext_node_demo` 外部接入佐证、取点 `err=0.000e+00`（限 1e-3）、[TX]/[RX] 返航点与快捷指令双侧逐条对上。
+- §4.4 性能预算：fps 窗口化 Release 57.8/65.8、内存峰值 206–247 MB、单帧 120016 B/88 片（≤128 KB/96）、scan ≈10 Hz、丢弃率联合读 oversize/version/crc/malformed 全 0。
+- 手册↔源码 §4.6 全量 13 对头↔手册双向核对 + README 登记行全量命中；聚焦 ctest 29 项 22 过（7 失败全为已知基线/flaky；`--timeout 240 -E comprehensive`，未跑 test_message_comprehensive）。
+- ui_rhi 新增回归测试 2/2 真跑（GL 真上下文）；92→96 片口径小批更正后 `sim_robot_node` 实跑新字符串逐字输出、`120016B/88 frags` 与历史日志同值。
+
 ## [Unreleased] - 2026-11-29（communication/adb 推翻重写：screenrecord 推流 / 触控 / UI 树）
 
 > adb 分支整体推翻重写：删除 `include/adb` + `src/adb`（旧命名空间 `adb::`、目标 `mylib_adb`），新建 `include/communication/adb` + `src/communication/adb`，命名空间 `comm::adb`（实现细节 `comm::adb::detail`），CMake 目标 `mylib_communication_adb`（`mylib_add_library`，DEPENDS communication/runtime）。三层：上层门面（adb_client/adb_session/screen_stream/touch_input/ui_inspector）→ 中层协议（envelope/NAL/screenrecord_backend/stream_state/touch_*/ui_xml）→ 下层传输（ProcessPipe argv 化）。路线 1 串行 T1–T8，每任务实现轮 + 独立只读质量轮（含修复轮/修复审查轮）+ T8 全量最终质量轮**通过**；另立项 T6B（communication core 日志降噪，C12 例外）与 T8 修复轮（P2-1/2/3 + 补测）。方案 `docs/compose/plans/2026-11-28-communication-adb-rewrite.md`。

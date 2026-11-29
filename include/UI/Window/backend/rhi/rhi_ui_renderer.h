@@ -177,16 +177,21 @@ namespace ui {
         // 支持自定义 UV 坐标的纹理四边形
         void add_textured_quad(const rect& r, void* texture_id, const color& tint,
                                float u0, float v0, float u1, float v1);
-        // 圆角矩形三角化: 将圆角矩形分解为矩形+角弧（保持batch兼容）
+        // 圆角矩形三角化: 将圆角矩形分解为不相交的瓦片 + 4 个 1/4 圆盘（保持batch兼容）
+        // 几何真值见 src/ui_rhi/ui_rhi_draw_state.h（make_rounded_tiles / rounded_rect_contains）
         void add_rounded_rect_vertices(const rect& r, int radius, const color& fill);
-        // 角弧三角扇辅助
-        void add_corner_arc(int cx, int cy, int radius, int start_deg, int end_deg, const color& fill);
+        // 角弧三角扇辅助（segments 由 corner_segment_count 按弦高误差自适应给出）
+        void add_corner_arc(int cx, int cy, int radius, int start_deg, int end_deg,
+                            const color& fill, int segments = 8);
         // SDF 圆角矩形（单 drawcall，着色器计算圆角）
         void draw_sdf_rounded_rect(const rect& r, int radius, const color& fill,
                                    const color& border = color::transparent(), int border_width = 0);
         // 渐变四边形（每顶点不同颜色，利用shader插值）
         void add_gradient_quad(const rect& r, const color& tl, const color& tr,
                                const color& bl, const color& br);
+        // 阴影环带：只画在实体外侧，避免多层阴影压住内部填色
+        void draw_shadow_ring(const rect& r, int grow, int offset_x, int offset_y,
+                              const color& c);
         void flush_batch();
 
         // Phase 4c: 初始化 RHI 资源（着色器、管线、缓冲区）

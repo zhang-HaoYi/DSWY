@@ -1,4 +1,5 @@
 #include "../../include/UI/Window/backend/rhi/rhi_ui_renderer.h"
+#include "ui_rhi_draw_state.h"   // 裁剪栈记录期语义 / 圆角几何（无 GL 依赖，可单测）
 #include "../../include/UI/Window/backend/rhi/rhi_ui_font_impl.h"
 #include "../../include/UI/Window/backend/rhi/shaders/ui_main_shader.h"
 #include "../../include/UI/Window/backend/rhi/shaders/ui_sdf_shader.h"
@@ -907,7 +908,7 @@ namespace ui {
             return;
         }
 
-        // 降级：几何方案（5 矩形 + 4 角弧三角扇）
+        // 降级：几何方案（不相交瓦片 + 4 个 1/4 圆盘）
         // 确保 white texture 模式（回退到 0，同 add_rect_quad 逻辑）
         if (m_gl_state) {
             if (m_gl_state->current_texture != 0 && !m_vertices.empty()) {
@@ -921,14 +922,14 @@ namespace ui {
             m_dx_current_tex = nullptr;
         }
 
-        // 方案B-RHI: 三角化圆角矩形（矩形+角弧三角扇，保持批次兼容）
+        // 边框 + 填充：先用边框色铺满整个圆角矩形，再用填充色铺内缩一圈的圆角矩形。
+        // 内缩块严格落在外轮廓内部（半径同步内缩 border_width），因此不存在旧实现
+        // 「边框环与填充块互相覆盖、半透明时颜色被叠脏」的问题。
         if (border.a > 0 && border_width > 0) {
-            // 外框（边框色）
             add_rounded_rect_vertices(r, radius, border);
-            // 内填（填充色，留出边框厚度）
             rect inner = {r.x + border_width, r.y + border_width,
                           r.width - 2 * border_width, r.height - 2 * border_width};
-            if (inner.width > 0 && inner.height > 0) {
+            if (inner.width > 0 && inner.height > 0 && fill.a > 0) {
                 int inner_r = (std::max)(0, radius - border_width);
                 add_rounded_rect_vertices(inner, inner_r, fill);
             }
@@ -1043,18 +1044,61 @@ namespace ui {
             m_dx_current_tex = nullptr;
         }
 
-        int blur_span = 1 + elevation;
+        // ===== 阴影只画在矩形**外侧**（不再压内部）=====
+        // 旧实现把每一层都画成与 r 同尺寸（只做整体偏移 offset+d）的圆角矩形，
+        // 于是三层阴影整块盖在实体内部：弹层/面板填色被糊成偏暗的异色，
+        // 调用方只好再补一次 draw_rect 把内部重新盖回来（dropdown 弹层的底衬即此）。
+        // 修复：每层画成「外扩 grow 的外轮廓减去实体」的一圈环带（draw_shadow_ring），
+        // 只落在实体外侧。grow = (base_spread - layer) + layer*(base_spread/2)：
+        //   · elevation 1–2：各层 grow 相同（e=1 → 2px 两层，e=2 → 3px 三层，
+        //     e=1 的 layer2 因 ring<=0 跳过）⇒ 落在**同一环带**内同带堆叠，
+        //     带宽恒定、没有逐层外推，也没有带内渐变；
+        //   · elevation 3–5：grow 逐层外推（e=3 → 4/5/6，e=4 → 5/6/7，
+        //     e=5 → 6/8/10），每层都从实体边缘起画、越靠内叠加的层数越多
+        //     （各层 alpha 递减）⇒ 由内到外逐层变淡。
+        // （2026-11-29 修复轮 P3-d 更正：旧注释「内缩量按层递增、形成由内到外衰减的
+        //   柔和边缘」与 elevation1–2 的实际行为不符。）
+        const int base_spread = 1 + elevation;
         for (int layer = 0; layer < 3; layer++) {
-            float af = alpha_table[elevation][layer];
+            const float af = alpha_table[elevation][layer];
             if (af <= 0.0f) continue;
-            color lc = shadow_color.with_alpha(
+            const color lc = shadow_color.with_alpha(
                 static_cast<uint8_t>(shadow_color.a * af));
-            int spread = layer * blur_span / 2;
-            for (int d = -spread; d <= spread; d += 1 + layer) {
-                rect sr = {r.x + offset_x + d, r.y + offset_y + d, r.width, r.height};
-                add_rounded_rect_vertices(sr, 2, lc);
-            }
+
+            // ring 只是 grow 的中间量；环带实际从实体外缘向外延伸 grow 像素
+            // （定宽由 grow 决定，见 draw_shadow_ring —— ring 本身不直接控制带宽）
+            const int ring = base_spread - layer;
+            if (ring <= 0) continue;
+            const int grow = ring + layer * (base_spread / 2);
+
+            draw_shadow_ring(r, grow, offset_x, offset_y, lc);
         }
+    }
+
+    // 阴影环带：外扩 grow 像素的圆角矩形，挖掉实体 r 与其内侧 —— 用 4 条边带
+    // 拼出环带（不上覆盖测试，一次批次内完成，兼容 GL 与 DX 两条路径）。
+    void rhi_ui_renderer::draw_shadow_ring(const rect& r, int grow,
+                                           int offset_x, int offset_y, const color& c) {
+        if (grow <= 0 || c.a == 0) return;
+        if (r.width <= 0 || r.height <= 0) return;
+
+        const int ox = offset_x, oy = offset_y;
+        // 外轮廓（实体 + 阴影偏移 + 外扩）
+        const rect outer(r.x + ox - grow, r.y + oy - grow,
+                         r.width + 2 * grow, r.height + 2 * grow);
+        // 被挖掉的内轮廓（实体 + 阴影偏移本身）
+        const rect inner(r.x + ox, r.y + oy, r.width, r.height);
+
+        // 上边带
+        add_rect_quad(rect(outer.x, outer.y, outer.width, inner.y - outer.y), c);
+        // 下边带
+        add_rect_quad(rect(outer.x, inner.get_bottom(),
+                           outer.width, outer.get_bottom() - inner.get_bottom()), c);
+        // 左边带（夹在上/下边带之间，避免在四角重复叠加半透明）
+        add_rect_quad(rect(outer.x, inner.y, inner.x - outer.x, inner.height), c);
+        // 右边带
+        add_rect_quad(rect(inner.get_right(), inner.y,
+                           outer.get_right() - inner.get_right(), inner.height), c);
     }
 
     void rhi_ui_renderer::draw_gradient_rect(const rect& r,
@@ -1106,18 +1150,45 @@ namespace ui {
     // ============================================================
 
     void rhi_ui_renderer::push_scissor(const rect& r) {
-        m_scissor_stack.push(r);
-        apply_scissor(r);
+        // ===== 缺陷 A 根因修复（scissor 必须**在记录期**生效）=====
+        // 旧实现：push 后只调 apply_scissor，顶点继续攒批，flush 时才把「当前」
+        // 裁剪一次性套到整批上。于是 push 之前已累积的顶点（典型：面板背景
+        // quad、网格底色）会随 push 之后的 draw_text 一起被裁掉 —— 实测表现为
+        // 属性树底部工具栏落在未绘制的清屏色上（深色带）、按钮像画在深底上。
+        //
+        // 修复：裁剪是**记录期**状态。切换裁剪前，先把在途顶点按「旧裁剪」
+        // 提交出去；此后记录的顶点才归属新裁剪。这样每条绘制指令在进入缓冲时
+        // 就已绑定其当时生效的裁剪，flush 的时机不再影响裁剪结果。
+        const rect prev = m_scissor_stack.empty()
+            ? rect(0, 0, m_current_width, m_current_height)
+            : m_scissor_stack.top();
+        // 嵌套裁剪只能更小：与父级求交，防止子控件 push 出更大的矩形而放大裁剪区
+        const rect next = ui::rhi_detail::nested_scissor(
+            m_scissor_stack.empty() ? nullptr : &m_scissor_stack.top(), r);
+
+        if (ui::rhi_detail::needs_flush_before_scissor_switch(
+                !m_vertices.empty(), prev, next)) {
+            flush_batch();
+        }
+
+        m_scissor_stack.push(next);
+        apply_scissor(next);
     }
 
     void rhi_ui_renderer::pop_scissor() {
+        if (m_scissor_stack.empty()) return;
+
+        // 同理：pop 之前本层裁剪下记录的顶点必须先落墨，不能用恢复后的更大
+        // 裁剪去画（否则本层该被裁掉的内容会漏出到父级区域）。
+        if (!m_vertices.empty()) {
+            flush_batch();
+        }
+
+        m_scissor_stack.pop();
         if (!m_scissor_stack.empty()) {
-            m_scissor_stack.pop();
-            if (!m_scissor_stack.empty()) {
-                apply_scissor(m_scissor_stack.top());
-            } else if (!m_rhi_only_mode) {
-                glDisable(GL_SCISSOR_TEST);
-            }
+            apply_scissor(m_scissor_stack.top());
+        } else if (!m_rhi_only_mode) {
+            glDisable(GL_SCISSOR_TEST);
         }
     }
 
@@ -1502,56 +1573,68 @@ namespace ui {
 
     void rhi_ui_renderer::add_rounded_rect_vertices(const rect& r, int radius, const color& fill) {
         if (fill.a == 0) return;
-        int max_r = (std::min)(r.width, r.height) / 2;
-        if (radius > max_r) radius = (std::max)(0, max_r);
-        if (radius <= 0) {
+        if (r.width <= 0 || r.height <= 0) return;
+
+        // ===== 缺陷 B 根因修复（圆角填充的正确几何）=====
+        // 旧实现是「1 个中央竖条 + 4 个矩形 + 4 个角弧」，其中
+        //   · 顶部/底部横条与中央竖条**完全重叠**（中心竖条已覆盖 y..y+h），
+        //     半透明填充会叠画两遍 ⇒ 亮度被抬高一倍；
+        //   · 中央竖条用 width-2*radius、左右竖条用 height-2*radius，
+        //     四条边在角部由三角扇拼接；「扇的斜边留缝 ⇒ 角部与边中部
+        //     缺墨」的说法已于 2026-11-29 证伪（忠实复刻覆盖 99.95%≈
+        //     解析值，缺墨真因是 SDF 覆盖率方向，几何侧真缺陷是上述重叠，
+        //     见 rhi_ui_renderer.md §5.2 更正框）。
+        // 修复：改用 tile 分解（5 块两两不相交的矩形 + 4 个 1/4 圆盘），
+        // 并集**恰好**等于圆角矩形：不漏、不重。几何真值由
+        // src/ui_rhi/ui_rhi_draw_state.h 提供，测试与生产共用同一份实现。
+        const ui::rhi_detail::rounded_tiles t =
+            ui::rhi_detail::make_rounded_tiles(r, radius);
+
+        // 半径被夹到 0 ⇒ 退化为直角矩形，直接走单 quad 路径
+        if (t.radius <= 0) {
             add_rect_quad(r, fill);
             return;
         }
 
-        // 分解为 5 个矩形 + 4 个角弧三角扇（90°，各 8 段）
-        const int x = r.x, y = r.y, w = r.width, h = r.height, rad = radius;
+        // 1. 中央块 + 四条边（两两不相交）
+        add_rect_quad(t.center, fill);
+        add_rect_quad(t.top,    fill);
+        add_rect_quad(t.bottom, fill);
+        add_rect_quad(t.left,   fill);
+        add_rect_quad(t.right,  fill);
 
-        // 1. 中心竖条
-        add_rect_quad({x + rad, y, w - 2 * rad, h}, fill);
-        // 2. 顶部横条
-        add_rect_quad({x + rad, y, w - 2 * rad, rad}, fill);
-        // 3. 底部横条
-        add_rect_quad({x + rad, y + h - rad, w - 2 * rad, rad}, fill);
-        // 4. 左侧竖条
-        add_rect_quad({x, y + rad, rad, h - 2 * rad}, fill);
-        // 5. 右侧竖条
-        add_rect_quad({x + w - rad, y + rad, rad, h - 2 * rad}, fill);
-
-        // 6. 四个角弧三角扇
-        add_corner_arc(x + rad, y + rad, rad, 180, 270, fill);  // 左上
-        add_corner_arc(x + w - rad, y + rad, rad, 270, 360, fill); // 右上
-        add_corner_arc(x + w - rad, y + h - rad, rad, 0, 90, fill);  // 右下
-        add_corner_arc(x + rad, y + h - rad, rad, 90, 180, fill); // 左下
+        // 2. 四个 1/4 圆盘。角度区间按屏幕坐标（y 向下）给出，凸方向朝外：
+        //    左上 180..270、右上 270..360、右下 0..90、左下 90..180
+        const int seg = ui::rhi_detail::corner_segment_count(t.radius);
+        add_corner_arc(t.corner_centers[0].x, t.corner_centers[0].y, t.radius, 180, 270, fill, seg);
+        add_corner_arc(t.corner_centers[1].x, t.corner_centers[1].y, t.radius, 270, 360, fill, seg);
+        add_corner_arc(t.corner_centers[2].x, t.corner_centers[2].y, t.radius,   0,  90, fill, seg);
+        add_corner_arc(t.corner_centers[3].x, t.corner_centers[3].y, t.radius,  90, 180, fill, seg);
     }
 
-    void rhi_ui_renderer::add_corner_arc(int cx, int cy, int radius, int start_deg, int end_deg, const color& fill) {
+    void rhi_ui_renderer::add_corner_arc(int cx, int cy, int radius, int start_deg, int end_deg,
+                                         const color& fill, int segments) {
         if (radius <= 0) return;
+        if (segments < 2) segments = 2;
 
-        static constexpr int kSegments = 8;
         float start_rad = start_deg * 3.14159265f / 180.0f;
         float end_rad = end_deg * 3.14159265f / 180.0f;
         // 确保 end > start
         if (end_rad <= start_rad) end_rad += 2.0f * 3.14159265f;
-        float step = (end_rad - start_rad) / kSegments;
+        float step = (end_rad - start_rad) / static_cast<float>(segments);
 
         uint32_t center_idx = static_cast<uint32_t>(m_vertices.size());
         m_vertices.push_back({static_cast<float>(cx), static_cast<float>(cy),
                               0.0f, 0.0f, fill.r, fill.g, fill.b, fill.a});
 
-        for (int i = 0; i <= kSegments; i++) {
+        for (int i = 0; i <= segments; i++) {
             float a = start_rad + step * i;
             float x = static_cast<float>(cx) + static_cast<float>(radius) * std::cos(a);
             float y = static_cast<float>(cy) + static_cast<float>(radius) * std::sin(a);
             m_vertices.push_back({x, y, 0.0f, 0.0f, fill.r, fill.g, fill.b, fill.a});
         }
 
-        for (int i = 0; i < kSegments; i++) {
+        for (int i = 0; i < segments; i++) {
             m_indices.push_back(center_idx);
             m_indices.push_back(center_idx + 1 + i);
             m_indices.push_back(center_idx + 2 + i);
@@ -1699,10 +1782,17 @@ namespace ui {
         cmdbuf->set_viewport(0, 0,
                              static_cast<float>(m_current_width),
                              static_cast<float>(m_current_height));
+        // 3b. 裁剪：套用**记录期**的有效裁剪，而不是无条件铺满视口。
+        //     旧代码对 DX 写死 set_scissor(0,0,w,h)，等于把控件请求的裁剪全部
+        //     撤销 —— 与缺陷 A 同源的另一半：GL 路径"裁多了"，DX 路径"完全不裁"。
+        //     经 push/pop 的冲刷约束后，本批顶点与当前栈顶裁剪一一对应。
         if (is_dx) {
-            cmdbuf->set_scissor(0, 0,
-                                static_cast<uint32_t>(m_current_width),
-                                static_cast<uint32_t>(m_current_height));
+            const rect sc = get_current_scissor();
+            const int32_t sx = (std::max)(0, sc.x);
+            const int32_t sy = (std::max)(0, sc.y);
+            const uint32_t sw = static_cast<uint32_t>((std::max)(0, (std::min)(sc.width,  m_current_width  - sx)));
+            const uint32_t sh = static_cast<uint32_t>((std::max)(0, (std::min)(sc.height, m_current_height - sy)));
+            cmdbuf->set_scissor(sx, sy, sw, sh);
         }
 
         // 4. 绑定图形管线（激活着色器程序）

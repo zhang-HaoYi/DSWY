@@ -1,0 +1,107 @@
+[31840] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[21:31:46.499] [INF] Robot Control 主程序 T5 启动（rocore）
+[21:31:46.504] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[21:31:46.508] [INF] 配置: 已加载 config/robot_control.json
+[21:31:46.511] [INF] 组播: 239.255.42.97:14550  fixed_frame=map  ui_refresh_hz=30  log_level=info
+[21:31:46.513] [INF] 数据源: MOCK (--mock / sim.use_mock, §4.9)  | MOCK(4.9) src/ui/mock_data.h - T5 swaps to real subscription
+[31840] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[31840] [32m|INF|[37m<Network> Network subsystem initialized
+[31840] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[31840] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:1369
+[31840] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[31840] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[21:31:46.739] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+[21:31:46.739] [INF] 组播载荷 transport 已启用（§4.4 分片/重组），大数据话题走组播
+[21:31:46.740] [INF] [bridge] --mock：不建立订阅，界面沿用 mock_data/view_data 取值
+[21:31:46.740] [INF] theme_manager 已显式初始化（内置4主题，默认 Fluent Light）
+[31840] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[31840] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[31840] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[31840] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[31840] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[31840] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[31840] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[31840] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[31840] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[31840] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[31840] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6532MB
+[31840] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[31840] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[31840] [32m|INF|[37m<RHI_UI_Renderer> 着色器初始化成功
+[31840] [32m|INF|[37m<RHI_UI_Renderer> SDF 着色器初始化成功
+[31840] [32m|INF|[37m<RHI_UI_Renderer> SDF 文本着色器初始化成功
+[31840] [32m|INF|[37m<RHI_Device> 设备初始化完成
+[31840] [32m|INF|[37m<UI_Scene> 进入场景: 
+[21:31:47.283] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+[21:31:47.284] [INF] [tool] active tool -> Move Camera
+[21:31:47.288] [INF] [tab] left page -> rviz
+[21:31:47.288] [INF] [tab] right page -> rviz
+[21:31:47.288] [INF] five_zone_ui built, MOCK(4.9) src/ui/mock_data.h - T5 swaps to real subscription
+[21:31:47.321] [INF] [view] ready layers=9 robot_triangles=72 stl_error=none | MOCK(T4) src/view/view_data.h - T5 swaps to real subscription
+[31840] [32m|INF|[37m<RHI_Font> fill_glyph 首次: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+[21:31:47.444] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":2324187}
+[21:31:47.446] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[21:31:47.833] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":1,"seq":571,"status":"ok","t":2324721}
+[21:31:48.089] [INF] [smoke] 推入 SDL_MOUSEMOTION (640,400)
+[21:31:48.322] [TX] topic=/robot_control/ui_status payload={"frame":54,"node":"robot_control_ui","seq":2,"t":2325199}
+[21:31:48.323] [TX] topic=/robot_control/ui_status payload={"fps":60.17462921142578,"node":"robot_control_ui","rx_heartbeat":1}
+[21:31:48.324] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[21:31:48.422] [INF] [smoke] click left tab 基本 at (40,58)
+[21:31:48.423] [INF] 鼠标点击已响应: button=1 at (40,58) clicks=1
+[21:31:48.424] [INF] [tab] left page -> Basic
+[21:31:48.756] [INF] [smoke] click left tab rviz at (108,58)
+[21:31:48.758] [INF] 鼠标点击已响应: button=1 at (108,58) clicks=2
+[21:31:48.759] [INF] [tab] left page -> rviz
+[21:31:48.772] [INF] [smoke] verify left_page=1 (expect 1)
+[21:31:48.827] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":3,"seq":620,"status":"ok","t":2325715}
+[21:31:49.089] [INF] [smoke] click right tab 快捷指令 at (1144,58)
+[21:31:49.090] [INF] 鼠标点击已响应: button=1 at (1144,58) clicks=3
+[21:31:49.091] [INF] [tab] right page -> Quick Cmds
+[21:31:49.106] [INF] [smoke] verify right_page=2 (expect 2)
+[21:31:49.399] [TX] topic=/robot_control/ui_status payload={"frame":114,"node":"robot_control_ui","seq":3,"t":2326285}
+[21:31:49.400] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[21:31:49.489] [INF] [smoke] click quick cmd 回充电点 at (1120,121)
+[21:31:49.490] [INF] 鼠标点击已响应: button=1 at (1120,121) clicks=4
+[21:31:49.491] [TX] topic=/robot_control/quick_cmd payload={"action":"goto_dock","arg":"","node":"robot_control_ui","seq":1}
+[21:31:49.492] [INF] [tx] quick_cmd goto_dock -> {"action":"goto_dock","arg":"","node":"robot_control_ui","seq":1}
+[21:31:49.820] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":1,"rx_ui_status":4,"seq":667,"status":"ok","t":2326710}
+[21:31:49.822] [INF] [smoke] click right tab 终端 at (1233,58)
+[21:31:49.824] [INF] 鼠标点击已响应: button=1 at (1233,58) clicks=5
+[21:31:49.825] [INF] [tab] right page -> Terminal
+[21:31:49.839] [INF] [smoke] verify right_page=3 console_lines=12 (expect 3)
+[21:31:50.156] [INF] [smoke] click right tab rviz at (1066,58)
+[21:31:50.156] [INF] 鼠标点击已响应: button=1 at (1066,58) clicks=6
+[21:31:50.157] [INF] [tab] right page -> rviz
+[21:31:50.322] [TX] topic=/robot_control/ui_status payload={"fps":60.1030158996582,"node":"robot_control_ui","rx_heartbeat":3}
+[21:31:50.422] [TX] topic=/robot_control/ui_status payload={"frame":176,"node":"robot_control_ui","seq":4,"t":2327299}
+[21:31:50.424] [INF] 组播发现 peer(1): sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[21:31:50.489] [INF] [smoke] click grid checkbox Default Light at (1146,273) row_idx=7
+[21:31:50.490] [INF] 鼠标点击已响应: button=1 at (1146,273) clicks=7
+[21:31:50.491] [INF] [grid] select row=Default Light
+[21:31:50.491] [INF] [grid] value changed row=Default Light -> false (mock)
+[21:31:50.819] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":1,"rx_ui_status":6,"seq":714,"status":"ok","t":2327709}
+[21:31:50.822] [INF] [smoke] click grid arrow Map at (986,299) row_idx=8
+[21:31:50.823] [INF] [smoke] 帧数达到 200，推入 SDL_WINDOWEVENT_CLOSE 收尾
+[21:31:50.824] [INF] 鼠标点击已响应: button=1 at (986,299) clicks=8
+[21:31:50.824] [INF] 收到 window_close 事件（关闭按钮链路生效）
+[31840] [32m|INF|[37m<UI_Scene> 退出场景: 
+[31840] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[31840] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[31840] [32m|INF|[37m<SDL2_Window> 窗口资源已释放
+[31840] [32m|INF|[37m<SDL2> SDL2 析构
+[21:31:50.905] [TX] topic=/robot_control/shutdown payload={"frames":200,"node":"robot_control_ui","reason":"window_closed"}
+[21:31:50.914] [INF] 窗口已全部关闭
+[21:31:50.915] [INF] [bridge] 最终统计: rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=0 depth=0 map=0 costmap=0 path=0 parse_failed=0
+[21:31:50.915] [INF] [bridge] mcast=off
+[21:31:50.916] [INF] [bridge] 最终统计: rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=0 depth=0 map=0 costmap=0 path=0 parse_failed=0
+[21:31:50.916] [INF] [bridge] mcast=off
+[21:31:50.917] [INF] 开始注销订阅...
+[21:31:50.917] [INF] 订阅已注销，关闭 node...
+[31840] [32m|INF|[37m<TCP_Server> Server stopped
+[31840] [32m|INF|[37m<HTTP_Server> Server stopped
+[21:31:50.986] [INF] node 已关闭，socket 正常释放
+[21:31:50.987] [INF] rocore 正常退出，frames=200 rx_heartbeat=4 data_source=MOCK(4.9)
+[31840] [32m|INF|[37m<UDP_Socket> Unbound
+[31840] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[31840] [32m|INF|[37m<uid_manager> 析构
+[0m

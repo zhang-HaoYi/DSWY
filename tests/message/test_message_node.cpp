@@ -596,8 +596,12 @@ void test_multicast_discovery() {
         node_a->enable_multicast_discovery();
         node_b->enable_multicast_discovery();
 
+        // B 先订阅一个 topic → 公告应附带订阅表（subs）
+        std::atomic<int> ann_rx{0};
+        auto sub_b = node_b->subscribe<json>("/ann_topic", [&](const json&) { ann_rx++; });
+
         // 发现对方
-        auto peers_a = node_a->discover_peers(1000);
+        auto peers_a = node_a->discover_peers(2000);
         auto peers_b = node_b->discover_peers(1000);
 
         // 验证发现
@@ -606,18 +610,202 @@ void test_multicast_discovery() {
 
         // 验证发现的节点信息
         bool found_b = false;
+        bool b_subs_ok = false;
         for (const auto& peer : peers_a) {
             if (peer.name == "node_b") {
                 found_b = true;
-                break;
+                // 订阅表断言：node_b 公告应包含 /ann_topic（normalize 后 "ann_topic"）
+                for (const auto& t : peer.subs) {
+                    if (t == "ann_topic" || t == "/ann_topic") {
+                        b_subs_ok = true;
+                        break;
+                    }
+                }
             }
         }
         ASSERT_TRUE(found_b);
+        ASSERT_TRUE(b_subs_ok);  // 公告附带订阅表
 
         // 清理
         node_a->shutdown();
         node_b->shutdown();
 
+        PASS();
+    } catch (const std::exception& e) {
+        FAIL(e.what());
+    }
+}
+
+// ============================================================
+// Test 11b: 节点订阅收发连通性 + 串信息隔离检测
+// ============================================================
+
+void test_node_isolation_detection() {
+    TEST("节点订阅收发：连通性 + 隔离性检测") {
+        auto node_a = node_handle::create("det_a");
+        auto node_b = node_handle::create("det_b");
+
+        // 对照组 1：同节点内 pub → sub
+        std::atomic<int> a_self{0};
+        auto sub_a = node_a->subscribe<json>("/gossip", [&](const json&) { a_self++; });
+
+        // node_b 订阅同一 topic（跨节点）与另一个 topic（隔离对照）
+        std::atomic<int> b_same{0};
+        std::atomic<int> b_other{0};
+        auto sub_b1 = node_b->subscribe<json>("/gossip", [&](const json&) { b_same++; });
+        auto sub_b2 = node_b->subscribe<json>("/secret", [&](const json&) { b_other++; });
+
+        auto pub_a = node_a->advertise<json>("/gossip");
+        pub_a.publish({{"n", 1}});
+        pub_a.publish({{"n", 2}});
+
+        std::cout << "\n[检测] 同节点自发自收: " << a_self.load()
+                  << " (期望 2)" << std::endl;
+        std::cout << "[检测] 跨节点(同进程 A→B 同 topic): " << b_same.load()
+                  << " (期望 2)" << std::endl;
+        std::cout << "[检测] topic 隔离(B 的 /secret 收到): " << b_other.load()
+                  << " (期望 0，不串)" << std::endl;
+        std::cout << "[检测] 结论: 同进程跨节点 pub/sub "
+                  << (b_same.load() > 0 ? "互通" : "不通（transport 各自独立）")
+                  << std::endl;
+
+        ASSERT_EQ(a_self.load(), 2);   // 同节点收发正常
+        ASSERT_EQ(b_same.load(), 2);   // 跨节点订阅式收发（共享路由）
+        ASSERT_EQ(b_other.load(), 0);  // 不串信息
+
+        node_a->shutdown();
+        node_b->shutdown();
+        PASS();
+    } catch (const std::exception& e) {
+        FAIL(e.what());
+    }
+}
+
+// ============================================================
+// Test 11c: 订阅生命周期（unsubscribe 反注册 / set_callback 替换）
+// ============================================================
+
+void test_subscription_lifecycle() {
+    TEST("订阅生命周期：unsubscribe 反注册 + set_callback 替换") {
+        auto node = node_handle::create("lifecycle");
+
+        // ① unsubscribe 后不再收到消息（反注册，无残留回调）
+        std::atomic<int> c1{0};
+        {
+            auto sub = node->subscribe<json>("/life", [&](const json&) { c1++; });
+            auto pub = node->advertise<json>("/life");
+            pub.publish({{"x", 1}});
+            ASSERT_EQ(c1.load(), 1);
+
+            sub.unsubscribe();
+            pub.publish({{"x", 2}});
+            ASSERT_EQ(c1.load(), 1);  // 反注册后零投递
+        }
+        // ② 析构后不再收到（防 UAF：transport 中无残留 this）
+        {
+            auto sub = node->subscribe<json>("/life", [&](const json&) { c1++; });
+            auto pub = node->advertise<json>("/life");
+            pub.publish({{"x", 3}});
+            ASSERT_EQ(c1.load(), 2);
+        }
+        {
+            auto pub = node->advertise<json>("/life");
+            pub.publish({{"x", 4}});
+            ASSERT_EQ(c1.load(), 2);  // 析构后零投递
+        }
+
+        // ③ set_callback 替换语义：旧回调零次、新回调一次（不重复投递）
+        std::atomic<int> c2{0}, c3{0};
+        auto sub2 = node->subscribe<json>("/life2", [&](const json&) { c2++; });
+        sub2.set_callback([&](const json&) { c3++; });
+        auto pub2 = node->advertise<json>("/life2");
+        pub2.publish({{"x", 1}});
+        ASSERT_EQ(c2.load(), 0);  // 旧回调不再触发
+        ASSERT_EQ(c3.load(), 1);  // 新回调仅一次
+
+        node->shutdown();
+        PASS();
+    } catch (const std::exception& e) {
+        FAIL(e.what());
+    }
+}
+
+// ============================================================
+// Test 11d: 命名空间隔离
+// ============================================================
+
+void test_namespace_isolation() {
+    TEST("命名空间隔离：同名 topic 跨 ns 不串") {
+        auto pub_node = node_handle::create("ns_pub");
+        auto sub_in = node_handle::create("ns_in");
+        auto sub_out = node_handle::create("ns_out");
+
+        pub_node->set_namespace("/r1");
+        sub_in->set_namespace("/r1");
+        // sub_out 不设命名空间
+
+        ASSERT_EQ(pub_node->get_namespace(), std::string("/r1"));
+
+        std::atomic<int> in_ns{0}, out_ns{0};
+        auto s1 = sub_in->subscribe<json>("/cmd", [&](const json&) { in_ns++; });
+        auto s2 = sub_out->subscribe<json>("/cmd", [&](const json&) { out_ns++; });
+
+        auto pub = pub_node->advertise<json>("/cmd");  // 实际 topic = /r1/cmd
+        pub.publish({{"x", 1}});
+
+        ASSERT_EQ(in_ns.load(), 1);   // 同 ns 收到
+        ASSERT_EQ(out_ns.load(), 0);  // 不同 ns 不串
+
+        pub_node->shutdown();
+        sub_in->shutdown();
+        sub_out->shutdown();
+        PASS();
+    } catch (const std::exception& e) {
+        FAIL(e.what());
+    }
+}
+
+// ============================================================
+// Test 11e: 定向组播 publish_to（按节点名 1 发 N 收）
+// ============================================================
+
+void test_publish_to_nodes() {
+    TEST("定向组播 publish_to：按节点名投递且不串") {
+        // 1. Master
+        auto master = node_master::create(0);
+        master->spin_async();
+        ASSERT_TRUE(master->is_running());
+
+        // 2. 三个跨进程节点
+        auto node_a = node_handle::create("pa", "127.0.0.1", 0);
+        auto node_b = node_handle::create("pb", "127.0.0.1", 0);
+        auto node_c = node_handle::create("pc", "127.0.0.1", 0);
+        node_a->connect_master("127.0.0.1", master->get_port());
+        node_b->connect_master("127.0.0.1", master->get_port());
+        node_c->connect_master("127.0.0.1", master->get_port());
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+        // 3. B、C 都订阅同一 topic（只有列入目标的 B 收到）
+        std::atomic<int> b_rx{0}, c_rx{0};
+        auto sub_b = node_b->subscribe<json>("/direct", [&](const json&) { b_rx++; });
+        auto sub_c = node_c->subscribe<json>("/direct", [&](const json&) { c_rx++; });
+
+        // 4. A 只向 pb 定向发布
+        int sent = node_a->publish_to({"pb"}, "/direct", {{"n", 1}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+        std::cout << "\n[检测] publish_to 成功投递数: " << sent
+                  << " | pb 收到: " << b_rx.load()
+                  << " | pc 收到(不应有): " << c_rx.load() << std::endl;
+
+        ASSERT_EQ(sent, 1);              // 定向命中 pb
+        ASSERT_TRUE(b_rx.load() >= 1);   // 目标节点收到
+        ASSERT_EQ(c_rx.load(), 0);       // 未列入目标 → 不串
+
+        node_a->shutdown();
+        node_b->shutdown();
+        node_c->shutdown();
+        master->shutdown();
         PASS();
     } catch (const std::exception& e) {
         FAIL(e.what());
@@ -655,6 +843,14 @@ void run_slave(const std::string& master_host, int master_port) {
         std::cout << "[Slave] 收到消息: " << msg.dump() << std::endl;
     });
     std::cout << "[Slave] 订阅 /test_topic" << std::endl;
+
+    // 订阅 Host 的指令话题 → 收到后经 Master 扇出回 ack（验证跨进程双向订阅收发）
+    auto ack_pub = node->advertise<json>("/host_ack");
+    auto cmd_sub = node->subscribe<json>("/host_cmd", [&](const json& msg) {
+        std::cout << "[Slave] 收到 Host 指令: " << msg.dump() << std::endl;
+        ack_pub.publish({{"from", "slave"}, {"ack", msg}});
+    });
+    std::cout << "[Slave] 订阅 /host_cmd（收到后回 ack）" << std::endl;
 
     // 发布消息（本地 + 远程）
     auto pub = node->advertise<json>("/slave_topic");
@@ -710,25 +906,47 @@ void test_cross_process_with_slave() {
         int host_port = host_node->get_port();
         std::cout << "[Host] 节点启动，端口: " << host_port << std::endl;
 
-        // 4. 连接到 Master
+        // 4. 连接到 Master（订阅注册 + 发布扇出生效）
         host_node->connect_master("127.0.0.1", master_port);
 
-        // 5. 测试跨进程服务调用（直接调用已知端口）
-        // 简单测试：主机向 slave 发送消息
-        std::atomic<int> msg_sent{0};
-        auto pub = host_node->advertise<json>("/host_topic");
+        // 5. 跨进程订阅式收发：Host 订阅 ack，Slave 订阅 cmd
+        std::atomic<int> ack_received{0};
+        auto ack_sub = host_node->subscribe<json>("/host_ack",
+            [&](const json& msg) {
+                ack_received++;
+                std::cout << "[Host] 收到 Slave ack: " << msg.dump() << std::endl;
+            });
+
+        // 等待订阅注册到 Master（worker 心跳窗口）
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+
+        auto pub = host_node->advertise<json>("/host_cmd");
+        int msg_sent = 0;
         for (int i = 0; i < 2; ++i) {
             json msg = {{"from", "host"}, {"seq", i}};
             pub.publish(msg);
             msg_sent++;
-            std::cout << "[Host] 发布消息: " << msg.dump() << std::endl;
+            std::cout << "[Host] 发布指令: " << msg.dump() << std::endl;
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
 
-        // 等待消息处理
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        // 等待 Slave 回 ack（最长 8s）
+        for (int i = 0; i < 80 && ack_received.load() < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
 
-        // 6. 清理
+        std::cout << "[检测] 跨进程订阅收发: Host 发出 " << msg_sent
+                  << " 条指令, 收到 Slave ack " << ack_received.load()
+                  << " 条 (期望 >=2)" << std::endl;
+
+        // 6. Master 优雅降级：关闭 Master 后 publish 不崩（仅本地投递）
+        master->shutdown();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        pub.publish({{"from", "host"}, {"seq", 99}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::cout << "[Host] Master 已关闭，publish 未崩溃（降级通过）" << std::endl;
+
+        // 7. 清理
         host_node->shutdown();
 
         // 终止子进程
@@ -737,10 +955,9 @@ void test_cross_process_with_slave() {
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
 
-        master->shutdown();
-
-        // 验证
-        ASSERT_TRUE(msg_sent.load() >= 2);
+        // 验证：真实收到对端订阅回执，而非仅本地发送数
+        ASSERT_TRUE(msg_sent >= 2);
+        ASSERT_TRUE(ack_received.load() >= 2);
 
         PASS();
     } catch (const std::exception& e) {
@@ -799,6 +1016,18 @@ int main(int argc, char* argv[]) {
 
     // 组播发现测试
     test_multicast_discovery();
+
+    // 节点收发连通性/隔离性检测
+    test_node_isolation_detection();
+
+    // 订阅生命周期（反注册 / 替换）
+    test_subscription_lifecycle();
+
+    // 命名空间隔离
+    test_namespace_isolation();
+
+    // 定向组播 publish_to
+    test_publish_to_nodes();
 
     // 跨进程通信测试（拉起子进程）
     test_cross_process_with_slave();

@@ -1,0 +1,54 @@
+[21:58:35.949] [INF] ext_node_demo (third-party node acceptance object, C3) 启动 name=ext_node_demo interval=1000ms
+[21:58:35.954] [INF] 依赖面: message::node + parser + network only (no ui/rhi/engine/SDL2)
+[21:58:35.960] [INF] 配置: 已加载 config/robot_control.json
+[21:58:35.962] [INF] 组播: 239.255.42.97:14550  订阅 odom=/robot_control/odom  发布 hello=/robot_control/hello
+[61912] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[61912] [32m|INF|[37m<Network> Network subsystem initialized
+[61912] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[61912] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:4259
+[61912] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[61912] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[21:58:36.279] [INF] node=ext_node_demo 已启动，组播发现 239.255.42.97:14550
+[21:58:37.309] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":209,"state":"Online","vx":0.4528337294564919,"wz":0.31716017464209156,"x":2.102058302740506,"y":0.9349721101228275,"yaw":1.1151171557241093}
+[21:58:37.338] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":1,"seq":1,"t":3934231,"text":"hello from third-party node"}
+[21:58:38.255] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":256,"state":"Online","vx":0.35993926302100754,"wz":0.22760855732737317,"x":2.225379756836164,"y":1.2942182524651318,"yaw":1.3747604060004004}
+[21:58:38.395] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":22,"seq":2,"t":3935288,"text":"hello from third-party node"}
+[21:58:39.252] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":304,"state":"Online","vx":0.30393599760111606,"wz":0.08990805910607272,"x":2.2616307908098383,"y":1.6160160535869976,"yaw":1.5320922791720224}
+[21:58:39.453] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":43,"seq":3,"t":3936346,"text":"hello from third-party node"}
+[21:58:40.264] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":352,"state":"Online","vx":0.3193167663443742,"wz":-0.07557999283954121,"x":2.2689615657155318,"y":1.9398776370372304,"yaw":1.535142617778466}
+[21:58:40.478] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":63,"seq":4,"t":3937371,"text":"hello from third-party node"}
+[21:58:41.308] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":400,"state":"Online","vx":0.4020347025093108,"wz":-0.22234430188921092,"x":2.3077295775435887,"y":2.3126787491720187,"yaw":1.371957949013321}
+[21:58:41.535] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":83,"seq":5,"t":3938400,"text":"hello from third-party node"}
+[21:58:42.311] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":448,"state":"Online","vx":0.5100134514173127,"wz":-0.3211888243297356,"x":2.466391725544169,"y":2.767558503174094,"yaw":1.0775327966073893}
+[21:58:42.530] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":104,"seq":6,"t":3939423,"text":"hello from third-party node"}
+[21:58:43.309] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":496,"state":"Online","vx":0.5329442612521164,"wz":-0.3347237482740814,"x":2.5318183750498675,"y":2.8804618904131463,"yaw":0.9954184255491574}
+[21:58:43.586] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":125,"seq":7,"t":3940479,"text":"hello from third-party node"}
+[21:58:44.307] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":544,"state":"Online","vx":0.5938653926445269,"wz":-0.34595869285622344,"x":2.9136039401403173,"y":3.297298516770742,"yaw":0.6500214612754898}
+[21:58:44.587] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":145,"seq":8,"t":3941480,"text":"hello from third-party node"}
+[21:58:45.304] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":592,"state":"Online","vx":0.5875969050346859,"wz":-0.2888949284083397,"x":3.4340008241113646,"y":3.5774221133925477,"yaw":0.33026497654218306}
+[21:58:45.611] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":165,"seq":9,"t":3942504,"text":"hello from third-party node"}
+[21:58:46.301] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":640,"state":"Online","vx":0.516857939109308,"wz":-0.17432864988843993,"x":3.9744790501799336,"y":3.6942538857206944,"yaw":0.09781371738927062}
+[21:58:46.671] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":187,"seq":10,"t":3943564,"text":"hello from third-party node"}
+[21:58:47.313] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":688,"state":"Online","vx":0.4133078330122916,"wz":-0.022920942185431635,"x":4.443008885934938,"y":3.7132419849908014,"yaw":5.22648331568289e-05}
+[21:58:47.728] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":208,"seq":11,"t":3944621,"text":"hello from third-party node"}
+[21:58:48.309] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":736,"state":"Online","vx":0.32854664492113306,"wz":0.13054169274151117,"x":4.806524752922748,"y":3.718320082715083,"yaw":0.058379973056789776}
+[21:58:48.788] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":229,"seq":12,"t":3945681,"text":"hello from third-party node"}
+[21:58:49.307] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":784,"state":"Online","vx":0.30038998977117987,"wz":0.2586924094613339,"x":5.110588289651011,"y":3.7617175587575846,"yaw":0.2593980692792804}
+[21:58:49.851] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":250,"seq":13,"t":3946744,"text":"hello from third-party node"}
+[21:58:50.306] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":832,"state":"Online","vx":0.342316084493843,"wz":0.33534713682739453,"x":5.4007069563293975,"y":3.8842596275375514,"yaw":0.5627341273286766}
+[21:58:50.876] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":271,"seq":14,"t":3947769,"text":"hello from third-party node"}
+[21:58:51.302] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":880,"state":"Online","vx":0.43470105748595633,"wz":0.3456007310502274,"x":5.687614126261409,"y":4.142135610461833,"yaw":0.9086546838761812}
+[21:58:51.878] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":290,"seq":15,"t":3948771,"text":"hello from third-party node"}
+[21:58:52.300] [RX] topic=/robot_control/odom node=sim_robot_node payload={"frame":"map","node":"sim_robot_node","seq":928,"state":"Online","vx":0.5341668967458653,"wz":0.2874034643699708,"x":5.920099777675753,"y":4.567635773041535,"yaw":1.2281324529382402}
+[21:58:52.935] [TX] topic=/robot_control/hello payload={"node":"ext_node_demo","rx_odom":312,"seq":16,"t":3949828,"text":"hello from third-party node"}
+[21:58:53.257] [RX] topic=/robot_control/shutdown node=robot_control_ui payload={"frames":760,"node":"robot_control_ui","reason":"window_closed"}
+[21:58:53.258] [INF] 收到 shutdown 话题，准备退出
+[21:58:53.264] [INF] 开始注销订阅...
+[21:58:53.265] [INF] 订阅已注销，关闭 node...
+[61912] [32m|INF|[37m<TCP_Server> Server stopped
+[61912] [32m|INF|[37m<HTTP_Server> Server stopped
+[21:58:53.312] [INF] node 已关闭，socket 正常释放
+[21:58:53.313] [INF] ext_node_demo 正常退出 seq=16 rx_odom=317 rx_shutdown=1
+[61912] [32m|INF|[37m<UDP_Socket> Unbound
+[61912] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[0m

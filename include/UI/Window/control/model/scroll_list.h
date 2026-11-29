@@ -171,12 +171,16 @@ public:
             } else {
                 text_clr = item.text_color;
             }
-            int text_baseline_y = item_rect.y + (item_height_ - 2) / 2;
+            // draw_text 的点是文本顶部（SDL2/RHI 语义一致，见 rhi_ui_renderer.cpp），
+            // 按文本高度垂直居中；不得按基线公式偏移，否则整行文字下沉约一个字高。
+            // get_ascent() 返回正值、get_descent() 返回负值，ascent - descent 即文本高度。
+            int text_top_y = item_rect.y + (item_height_ - 2) / 2;
             auto* fnt = font_manager::instance().get_default_font();
             if (fnt) {
-                text_baseline_y = item_rect.y + (item_height_ - 2 + fnt->get_ascent() - fnt->get_descent()) / 2;
+                int text_height = fnt->get_ascent() - fnt->get_descent();
+                text_top_y = item_rect.y + (std::max)(0, (item_height_ - 2 - text_height) / 2);
             }
-            renderer->draw_text(item.text, point(text_x, text_baseline_y), fnt, text_clr);
+            renderer->draw_text(item.text, point(text_x, text_top_y), fnt, text_clr);
 
             if (!item.subtitle.empty()) {
                 renderer->draw_text(item.subtitle, point(text_x, item_rect.y + item_height_ / 2 + 2), fnt, pal.on_surface_variant);

@@ -15,6 +15,11 @@ if(nlohmann_json_FOUND)
         queue_transport.cpp
         node_handle.cpp
         node_master.cpp
+        # T5 反哺（§4.3「分片/重组传输层 → message」）：
+        #   fragment_codec.cpp   — §4.4 分片头/分片/重组/统计（纯逻辑，可单测）
+        #   udp_mcast_transport.cpp — 组播载荷收发（承载 §4.4 UDP 分片）
+        fragment_codec.cpp
+        udp_mcast_transport.cpp
     )
 
     target_include_directories(mylib_message_node PUBLIC

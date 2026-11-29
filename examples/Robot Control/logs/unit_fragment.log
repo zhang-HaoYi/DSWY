@@ -1,0 +1,106 @@
+===== T5 §4.4 分片/重组 + 类型化载荷 + 周期定时器单测 =====
+--- 1. 分片头编解码 ---
+[PASS] 分片头固定 32 B
+[PASS] magic 'MLFG' 按网络字节序写在首 4 B
+[PASS] version 字节 = 1
+[PASS] flags 字节
+[PASS] topic_hash 网络字节序（大端）
+[PASS] decode_header 成功
+[PASS] 编解码往返字段一致
+[PASS] 长度不足 32 B → 拒收
+[PASS] magic 不匹配 → 拒收
+[PASS] is_fragment_datagram 对非本协议返回 false
+[PASS] topic_hash 对前导 '/' 归一化
+--- 2. 不分片路径 ---
+[PASS] ≤1400 B → 恰好 1 片
+[PASS] 数据报长度 = 头 + 净荷
+[PASS] 单片 flags 不含分片位
+[PASS] frag_count=1
+[PASS] total_len = 净荷长度
+[PASS] 单片消息直接产出
+[PASS] 净荷字节一致
+[PASS] 回传 topic（已归一化）
+[PASS] 统计：reassembled = 1
+[PASS] 空载荷仍产出 1 片
+--- 3. >MTU 分片 + 乱序重组 ---
+        payload=131072 B → 96 片（单片净荷 ≤ 1368 B）
+[PASS] 单帧 ≥ 20 片（§4.4 质量门口径）
+[PASS] 片数 = ceil(len / 单片净荷)
+[PASS] 每条数据报 ≤ 1400 B（≤ MTU 净荷）
+[PASS] 乱序前半（奇数片）不产出整消息
+[PASS] 收齐后产出且仅产出一次
+[PASS] 乱序重组字节完全一致（128 KB）
+[PASS] flags 保留二进制位
+[PASS] 统计：reassembled = 1
+[PASS] 统计：rx_fragments = 片数
+[PASS] 统计：无丢弃时 drop_rate = 0
+--- 4. 重组超时丢弃 ---
+[PASS] 测试载荷产生多片
+[PASS] 未收齐 → 挂起 1 条
+[PASS] 400 ms 未超时，不清扫
+[PASS] 500 ms 超时 → 丢弃 1 条
+[PASS] 统计：timeout_dropped = 1
+[PASS] 统计：drop_rate > 0
+[PASS] 超时后无挂起消息
+--- 5. version / CRC / 重复片 / 畸形头 ---
+[PASS] version 不匹配 → 不产出
+[PASS] 统计：version_dropped = 1
+[PASS] CRC 失配 → 不产出
+[PASS] 统计：crc_failed = 1
+[PASS] 统计：duplicate_fragments = 1
+[PASS] 重复片不增加挂起数
+[PASS] 数据报短于头声明的 net_len → 拒收
+[PASS] 统计：malformed_dropped ≥ 1
+[PASS] 未注册 topic 不产出
+[PASS] 未注册 topic 不计入 rx_fragments（不算错误）
+--- 6. 重组缓冲上限淘汰 ---
+[PASS] 超过缓冲上限 → 淘汰最老未完成消息（evicted > 0）
+[PASS] 淘汰后挂起字节数回到上限内
+--- 7. payload_traits 双轨判定 ---
+[PASS] nlohmann::json → JSON 轨
+[PASS] std::string → JSON 轨
+[PASS] POD 结构 → 二进制轨
+[PASS] 轨道枚举 json
+[PASS] 轨道枚举 binary
+[PASS] POD to_bytes 长度 = sizeof(T)
+[PASS] POD from_bytes 成功
+[PASS] POD 往返数值一致
+[PASS] 长度不符 → from_bytes 返回 false
+[PASS] JSON 往返一致
+--- 8. byte_writer / byte_reader 对称性 ---
+[PASS] u8 往返
+[PASS] u16 小端往返
+[PASS] u32 小端往返
+[PASS] u64 小端往返
+[PASS] i32 往返
+[PASS] f32 往返
+[PASS] f64 往返
+[PASS] str 往返
+[PASS] f32_array 往返
+[PASS] 读取过程无越界且恰好读完
+[PASS] 越界读取置错误位而非抛异常
+--- 7b. 同进程 intra_process 共享路径（不经 UDP）---
+[PASS] 同进程 128 KB 单次回调即完整（不分片）
+[PASS] 同进程 128 KB 长度一致（不经 UDP 分片）
+[PASS] 同进程 128 KB 内容一致
+[PASS] intra_process 不支持二进制轨 → valid()=false（不静默丢）
+[PASS] intra_process 二进制轨 error() 有说明
+[PASS] typed JSON 轨经 intra_process 正常收发
+--- 9. runtime::periodic_timer ---
+[PASS] 构造后未运行
+[PASS] start() 成功
+[PASS] 运行中
+[PASS] stop() 后不再运行
+[PASS] 约 10 次触发（实测 >= 5）
+[PASS] 重复 stop() 幂等
+       timer=unit_test_20ms period=20.0ms triggers=11 skipped=0 late=4 errors=0 max_jitter=15.862ms avg_jitter=7.432ms
+[PASS] stats().trigger_count = 实际回调次数
+[PASS] stats().period_ms = 20
+[PASS] avg_jitter_ms >= 0
+[PASS] from_hz(50) → 20 ms
+[PASS] from_hz 定时器可启动
+[PASS] set_hz(10) → 100 ms
+[PASS] 改周期前已触发若干次
+[PASS] 回调异常被吞掉并计入 errors
+[PASS] 异常后定时线程仍在跑（未死）
+===== 结果: 92 通过 / 0 失败 =====

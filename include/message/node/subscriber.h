@@ -55,8 +55,10 @@ public:
         , transport_(std::move(other.transport_))
         , callback_(std::move(other.callback_))
         , subscribed_(other.subscribed_.load())
+        , sub_id_(other.sub_id_)
     {
         other.subscribed_ = false;
+        other.sub_id_ = 0;  // 所有权转移，防止双重注销
     }
 
     subscriber& operator=(subscriber&& other) noexcept {
@@ -66,16 +68,23 @@ public:
             transport_ = std::move(other.transport_);
             callback_ = std::move(other.callback_);
             subscribed_ = other.subscribed_.load();
+            sub_id_ = other.sub_id_;
             other.subscribed_ = false;
+            other.sub_id_ = 0;
         }
         return *this;
     }
 
-    /// 设置消息回调
+    /**
+     * @brief 设置消息回调
+     *
+     * 替换语义：若已订阅，先反注册旧回调再用新回调重新订阅，
+     * 避免同一消息被旧/新两个回调重复投递。
+     */
     void set_callback(Callback cb) {
         callback_ = std::move(cb);
         if (subscribed_ && callback_) {
-            // 重新注册（替换旧回调）
+            unsubscribe();
             do_subscribe();
         }
     }
@@ -86,11 +95,12 @@ public:
         do_subscribe();
     }
 
-    /// 取消订阅
+    /// 取消订阅（真正从 transport 反注册，杜绝残留捕获 this 的回调）
     void unsubscribe() {
-        // 注意：当前 transport 接口不支持精确取消单个回调，
-        // 实际取消需要在 transport 层支持 subscription_id。
-        // 暂时标记状态即可。
+        if (sub_id_ != 0 && transport_) {
+            transport_->unsubscribe(sub_id_);
+            sub_id_ = 0;
+        }
         subscribed_ = false;
     }
 
@@ -110,11 +120,12 @@ private:
     std::shared_ptr<transport> transport_;
     Callback callback_;
     std::atomic<bool> subscribed_{false};
+    uint64_t sub_id_{0};  ///< transport 层订阅句柄
 
     void do_subscribe() {
         if (!transport_ || !callback_) return;
 
-        transport_->subscribe(topic_,
+        sub_id_ = transport_->subscribe(topic_,
             [this](const std::string& data) {
                 if (!subscribed_) return;
                 try {

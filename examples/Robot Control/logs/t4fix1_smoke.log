@@ -1,0 +1,162 @@
+[56740] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[12:32:33.216] [INF] Robot Control 主程序 T1 启动
+[12:32:33.216] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\������.exe
+[12:32:33.217] [INF] 配置: 已加载 config/robot_control.json
+[12:32:33.217] [INF] 组播: 239.255.42.97:14550  话题: hb=/robot_control/heartbeat ui=/robot_control/ui_status  fixed_frame=map
+[56740] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[56740] [32m|INF|[37m<Network> Network subsystem initialized
+[56740] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[56740] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:5630
+[56740] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[56740] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[12:32:33.453] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+[12:32:33.453] [INF] theme_manager 已显式初始化（内置4主题，默认 Fluent Light）
+[56740] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[56740] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[56740] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[56740] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[56740] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[56740] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[56740] [32m|INF|[37m  - 厂商: ATI Technologies Inc.
+[56740] [32m|INF|[37m  - 渲染器: AMD Radeon(TM) 610M
+[56740] [32m|INF|[37m  - 版本: 4.6.0 Core Profile Context 26.11.2.261112
+[56740] [32m|INF|[37m  - GLSL版本: 4.60
+[56740] [33m|WAR|<OpenGL_Context> 显存: GL_NVX_gpu_memory_info 不可用（非 NVIDIA 驱动或扩展被禁），NVX 口径诊断跳过[37m
+[56740] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="AMD Radeon(TM) 610M" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[56740] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[56740] [32m|INF|[37m<RHI_UI_Renderer> 着色器初始化成功
+[56740] [32m|INF|[37m<RHI_UI_Renderer> SDF 着色器初始化成功
+[56740] [32m|INF|[37m<RHI_UI_Renderer> SDF 文本着色器初始化成功
+[56740] [32m|INF|[37m<RHI_Device> 设备初始化完成
+[56740] [32m|INF|[37m<UI_Scene> 进入场景: 
+[12:32:34.059] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+[12:32:34.059] [INF] [tool] active tool -> Move Camera
+[12:32:34.061] [INF] [tab] left page -> rviz
+[12:32:34.061] [INF] [tab] right page -> rviz
+[12:32:34.061] [INF] five_zone_ui built, MOCK(4.9) src/ui/mock_data.h - T5 swaps to real subscription
+[12:32:34.077] [INF] [view] ready layers=9 robot_triangles=72 stl_error=none | MOCK(T4) src/view/view_data.h - T5 swaps to real subscription
+[56740] [32m|INF|[37m<RHI_Font> fill_glyph 首次: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+[12:32:34.161] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":11006960}
+[12:32:34.434] [INF] [smoke] 推入 SDL_MOUSEMOTION (640,400)
+[12:32:34.579] [INF] [smoke] click left tab 基本 at (40,58)
+[12:32:34.580] [INF] 鼠标点击已响应: button=1 at (40,58) clicks=1
+[12:32:34.580] [INF] [tab] left page -> Basic
+[12:32:34.710] [INF] [smoke] click left tab rviz at (108,58)
+[12:32:34.711] [INF] 鼠标点击已响应: button=1 at (108,58) clicks=2
+[12:32:34.711] [INF] [tab] left page -> rviz
+[12:32:34.754] [INF] [smoke] verify left_page=1 (expect 1)
+[12:32:35.091] [TX] topic=/robot_control/ui_status payload={"fps":44.13783264160156,"node":"robot_control_ui","rx_heartbeat":0}
+[12:32:35.123] [TX] topic=/robot_control/ui_status payload={"frame":90,"node":"robot_control_ui","seq":2,"t":11007986}
+[12:32:35.466] [INF] [smoke] click right tab 快捷指令 at (1144,58)
+[12:32:35.468] [INF] 鼠标点击已响应: button=1 at (1144,58) clicks=3
+[12:32:35.470] [INF] [tab] right page -> Quick Cmds
+[12:32:35.483] [INF] [smoke] verify right_page=2 (expect 2)
+[12:32:36.005] [INF] [smoke] click quick cmd 回充电点 at (1120,121)
+[12:32:36.023] [INF] 鼠标点击已响应: button=1 at (1120,121) clicks=4
+[12:32:36.025] [INF] [quick_cmd] goto_dock fired (mock callback)
+[12:32:36.129] [TX] topic=/robot_control/ui_status payload={"frame":124,"node":"robot_control_ui","seq":3,"t":11008996}
+[12:32:36.564] [INF] [smoke] click right tab 终端 at (1233,58)
+[12:32:36.573] [INF] 鼠标点击已响应: button=1 at (1233,58) clicks=5
+[12:32:36.575] [INF] [tab] right page -> Terminal
+[12:32:36.601] [INF] [smoke] verify right_page=3 console_lines=12 (expect 3)
+[12:32:37.098] [TX] topic=/robot_control/ui_status payload={"fps":29.9813232421875,"node":"robot_control_ui","rx_heartbeat":0}
+[12:32:37.171] [TX] topic=/robot_control/ui_status payload={"frame":157,"node":"robot_control_ui","seq":4,"t":11010026}
+[12:32:37.277] [INF] [smoke] click right tab rviz at (1066,58)
+[12:32:37.279] [INF] 鼠标点击已响应: button=1 at (1066,58) clicks=6
+[12:32:37.281] [INF] [tab] right page -> rviz
+[12:32:37.932] [INF] [smoke] click grid checkbox Default Light at (1146,273) row_idx=7
+[12:32:37.933] [INF] 鼠标点击已响应: button=1 at (1146,273) clicks=7
+[12:32:37.935] [INF] [grid] select row=Default Light
+[12:32:37.935] [INF] [grid] value changed row=Default Light -> false (mock)
+[12:32:38.172] [TX] topic=/robot_control/ui_status payload={"frame":190,"node":"robot_control_ui","seq":5,"t":11011040}
+[12:32:38.416] [INF] [smoke] click grid arrow Map at (986,299) row_idx=8
+[12:32:38.418] [INF] 鼠标点击已响应: button=1 at (986,299) clicks=8
+[12:32:38.421] [INF] [grid] select row=Map
+[12:32:38.421] [INF] [grid] collapse row=Map
+[12:32:38.829] [INF] [smoke] click tool 2D Nav Goal at (410,87)
+[12:32:38.830] [INF] 鼠标点击已响应: button=1 at (410,87) clicks=9
+[12:32:38.832] [INF] [tool] active tool -> 2D Nav Goal
+[12:32:38.832] [INF] [tool] view tool -> 2D Nav Goal
+[12:32:39.107] [TX] topic=/robot_control/ui_status payload={"fps":49.99824905395508,"node":"robot_control_ui","rx_heartbeat":0}
+[12:32:39.187] [TX] topic=/robot_control/ui_status payload={"frame":237,"node":"robot_control_ui","seq":6,"t":11012059}
+[12:32:39.251] [INF] [smoke] click tool Set Home at (526,87)
+[12:32:39.252] [INF] 鼠标点击已响应: button=1 at (526,87) clicks=10
+[12:32:39.254] [INF] [tool] active tool -> Set Home
+[12:32:39.254] [INF] [tool] view tool -> Set Home
+[12:32:39.564] [INF] [smoke] click grid arrow Map (restore) at (986,299)
+[12:32:39.565] [INF] 鼠标点击已响应: button=1 at (986,299) clicks=11
+[12:32:39.567] [INF] [grid] expand row=Map
+[12:32:39.646] [INF] [smoke] click tool Move Camera at (63,87)
+[12:32:39.647] [INF] 鼠标点击已响应: button=1 at (63,87) clicks=12
+[12:32:39.648] [INF] [tool] active tool -> Move Camera
+[12:32:39.648] [INF] [tool] view tool -> Move Camera
+[12:32:39.732] [INF] [smoke] drag in view (595,440) -> (675,470)
+[12:32:39.734] [INF] 鼠标点击已响应: button=1 at (595,440) clicks=13
+[12:32:39.758] [INF] [smoke] verify camera yaw=1.051667 distance=12.000000 (orbit drag applied)
+[12:32:39.873] [INF] [smoke] wheel +2 over view
+[12:32:39.876] [INF] [camera] zoom steps=2 distance=9.292800
+[12:32:39.897] [INF] [smoke] verify zoom distance=9.292800 (wheel applied)
+[12:32:40.110] [INF] [smoke] click tool 2D Pose Estimate at (277,87)
+[12:32:40.112] [INF] 鼠标点击已响应: button=1 at (277,87) clicks=14
+[12:32:40.113] [INF] [tool] active tool -> 2D Pose Estimate
+[12:32:40.113] [INF] [tool] view tool -> 2D Pose Estimate
+[12:32:40.136] [INF] [smoke] verify tool=2D Pose Estimate (expect 2D Pose Estimate)
+[12:32:40.205] [TX] topic=/robot_control/ui_status payload={"frame":283,"node":"robot_control_ui","seq":7,"t":11013068}
+[12:32:40.352] [INF] [smoke] pick 2D Pose Estimate at (522,473)
+[12:32:40.353] [INF] 鼠标点击已响应: button=1 at (522,473) clicks=15
+[12:32:40.437] [INF] [pick] tool=2D Pose Estimate frame=map px=(522,473) x=-3.04279 y=-4.30607 err=0.000e+00 m (limit 1e-3) t=14.344
+[12:32:40.455] [INF] [smoke] verify pose pick_count=1 (expect >= 1)
+[12:32:40.623] [INF] [smoke] click tool 2D Nav Goal at (410,87)
+[12:32:40.624] [INF] 鼠标点击已响应: button=1 at (410,87) clicks=16
+[12:32:40.625] [INF] [tool] active tool -> 2D Nav Goal
+[12:32:40.625] [INF] [tool] view tool -> 2D Nav Goal
+[12:32:40.646] [INF] [smoke] verify tool=2D Nav Goal (expect 2D Nav Goal)
+[12:32:40.862] [INF] [smoke] pick 2D Nav Goal at (682,373)
+[12:32:40.865] [INF] 鼠标点击已响应: button=1 at (682,373) clicks=17
+[12:32:40.866] [INF] [pick] tool=2D Nav Goal frame=map px=(682,373) x=1.60751 y=2.67551 err=0.000e+00 m (limit 1e-3) t=6.367
+[12:32:40.884] [INF] [smoke] verify nav pick_count=2 (expect >= 2)
+[12:32:41.087] [INF] [smoke] click tool Set Home (pick) at (526,87)
+[12:32:41.109] [INF] 鼠标点击已响应: button=1 at (526,87) clicks=18
+[12:32:41.110] [INF] [tool] active tool -> Set Home
+[12:32:41.110] [INF] [tool] view tool -> Set Home
+[12:32:41.136] [TX] topic=/robot_control/ui_status payload={"fps":21.97865104675293,"node":"robot_control_ui","rx_heartbeat":0}
+[12:32:41.136] [INF] [smoke] verify tool=Set Home (expect Set Home)
+[12:32:41.236] [TX] topic=/robot_control/ui_status payload={"frame":323,"node":"robot_control_ui","seq":8,"t":11014102}
+[12:32:41.422] [INF] [smoke] pick Set Home at (595,573)
+[12:32:41.423] [INF] 鼠标点击已响应: button=1 at (595,573) clicks=19
+[12:32:41.424] [INF] [pick] tool=Set Home frame=map px=(595,573) x=-0.00001 y=-3.68989 err=0.000e+00 m (limit 1e-3) t=12.320
+[12:32:41.445] [INF] [smoke] verify home pick_count=3 (expect >= 3)
+[12:32:41.731] [INF] [smoke] click layer checkbox Costmap at (1146,723)
+[12:32:41.732] [INF] 鼠标点击已响应: button=1 at (1146,723) clicks=20
+[12:32:41.734] [INF] [grid] select row=Costmap
+[12:32:41.734] [INF] [layer] Costmap -> off
+[12:32:41.734] [INF] [layer] Costmap disabled
+[12:32:41.748] [INF] [smoke] verify layer costmap=off (expect off)
+[12:32:42.069] [INF] [smoke] click layer checkbox Costmap (restore) at (1146,723)
+[12:32:42.070] [INF] 鼠标点击已响应: button=1 at (1146,723) clicks=21
+[12:32:42.071] [INF] [layer] Costmap -> on
+[12:32:42.072] [INF] [layer] Costmap enabled
+[12:32:42.087] [INF] [smoke] verify layer costmap=on (expect on)
+[12:32:42.236] [TX] topic=/robot_control/ui_status payload={"frame":376,"node":"robot_control_ui","seq":9,"t":11015115}
+[12:32:43.028] [INF] 混排截图已写入: C:\Users\QQ302\AppData\Local\Temp\t4fix1\rc_t4fix1_view.png (ok)
+[12:32:43.141] [TX] topic=/robot_control/ui_status payload={"fps":61.666351318359375,"node":"robot_control_ui","rx_heartbeat":0}
+[12:32:43.250] [TX] topic=/robot_control/ui_status payload={"frame":400,"node":"robot_control_ui","seq":10,"t":11016124}
+[12:32:43.671] [INF] [smoke] 帧数达到 420，推入 SDL_WINDOWEVENT_CLOSE 收尾
+[12:32:43.672] [INF] 收到 window_close 事件（关闭按钮链路生效）
+[56740] [32m|INF|[37m<UI_Scene> 退出场景: 
+[56740] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[56740] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[56740] [32m|INF|[37m<SDL2_Window> 窗口资源已释放
+[56740] [32m|INF|[37m<SDL2> SDL2 析构
+[12:32:44.188] [TX] topic=/robot_control/shutdown payload={"frames":420,"node":"robot_control_ui","reason":"window_closed"}
+[12:32:44.197] [INF] 窗口已全部关闭
+[12:32:44.197] [INF] 开始注销订阅...
+[12:32:44.197] [INF] 订阅已注销，关闭 node...
+[56740] [32m|INF|[37m<TCP_Server> Server stopped
+[56740] [32m|INF|[37m<HTTP_Server> Server stopped
+[12:32:44.222] [INF] node 已关闭，socket 正常释放
+[12:32:44.223] [INF] 主程序正常退出，frames=420 rx_heartbeat=0
+[56740] [32m|INF|[37m<UDP_Socket> Unbound
+[56740] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[56740] [32m|INF|[37m<uid_manager> 析构
+[0m

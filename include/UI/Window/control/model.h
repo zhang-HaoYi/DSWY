@@ -108,7 +108,9 @@ public:
     virtual void render(ui_renderer* renderer) {
         if (!control_ || !renderer) return;
         auto state = control_->get_state();
-        if (state == control_state::hidden || state == control_state::disabled) return;
+        // 只有 hidden 才跳过渲染；disabled 是“变灰不可交互”而非“隐形”，
+        // 否则模态期间 set_enabled(false) 会让整个主界面消失（弹层看起来像单独一页）
+        if (state == control_state::hidden) return;
         // 可选裁剪：滚动区域内的控件渲染时压入 scissor，避免越界绘制
         if (has_clip_) renderer->push_scissor(clip_rect_);
         control_->render(renderer);

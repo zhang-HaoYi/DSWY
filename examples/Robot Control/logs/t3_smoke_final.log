@@ -1,0 +1,104 @@
+[24600] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[21:01:24.538] [INF] Robot Control 主程序 T1 启动
+[21:01:24.538] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\������.exe
+[21:01:24.539] [INF] 配置: 已加载 config/robot_control.json
+[21:01:24.539] [INF] 组播: 239.255.42.97:14550  话题: hb=/robot_control/heartbeat ui=/robot_control/ui_status  fixed_frame=map
+[24600] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[24600] [32m|INF|[37m<Network> Network subsystem initialized
+[24600] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[24600] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:10081
+[24600] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[24600] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[21:01:24.768] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+[21:01:24.768] [INF] theme_manager 已显式初始化（内置4主题，默认 Fluent Light）
+[24600] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[24600] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[24600] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[24600] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[24600] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[24600] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[24600] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[24600] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[24600] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.14
+[24600] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[24600] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=5696MB
+[24600] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[24600] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[24600] [32m|INF|[37m<RHI_UI_Renderer> 着色器初始化成功
+[24600] [32m|INF|[37m<RHI_UI_Renderer> SDF 着色器初始化成功
+[24600] [32m|INF|[37m<RHI_UI_Renderer> SDF 文本着色器初始化成功
+[24600] [32m|INF|[37m<RHI_Device> 设备初始化完成
+[24600] [32m|INF|[37m<UI_Scene> 进入场景: 
+[21:01:25.079] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+[21:01:25.081] [INF] [tab] left page -> rviz
+[21:01:25.081] [INF] [tab] right page -> rviz
+[21:01:25.081] [INF] five_zone_ui built, MOCK(§4.9) examples/Robot Control/src/ui/mock_data.h —— T5 换真实订阅
+[24600] [32m|INF|[37m<RHI_Font> fill_glyph 首次: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+[21:01:25.153] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":3720974}
+[21:01:25.884] [INF] [smoke] 推入 SDL_MOUSEMOTION (640,400)
+[21:01:26.100] [TX] topic=/robot_control/ui_status payload={"frame":53,"node":"robot_control_ui","seq":2,"t":3721977}
+[21:01:26.101] [TX] topic=/robot_control/ui_status payload={"fps":60.014644622802734,"node":"robot_control_ui","rx_heartbeat":0}
+[21:01:26.217] [INF] [smoke] click left tab 基本 at (40,58)
+[21:01:26.217] [INF] 鼠标点击已响应: button=1 at (40,58) clicks=1
+[21:01:26.218] [INF] [tab] left page -> 基本
+[21:01:26.550] [INF] [smoke] click left tab rviz at (108,58)
+[21:01:26.551] [INF] 鼠标点击已响应: button=1 at (108,58) clicks=2
+[21:01:26.551] [INF] [tab] left page -> rviz
+[21:01:26.567] [INF] [smoke] verify left_page=1 (expect 1)
+[21:01:26.884] [INF] [smoke] click right tab 快捷指令 at (1136,58)
+[21:01:26.884] [INF] 鼠标点击已响应: button=1 at (1136,58) clicks=3
+[21:01:26.885] [INF] [tab] right page -> 快捷指令
+[21:01:26.900] [INF] [smoke] verify right_page=2 (expect 2)
+[21:01:27.101] [TX] topic=/robot_control/ui_status payload={"frame":113,"node":"robot_control_ui","seq":3,"t":3722977}
+[21:01:27.217] [INF] [smoke] click quick cmd 回充电点 at (1120,121)
+[21:01:27.217] [INF] 鼠标点击已响应: button=1 at (1120,121) clicks=4
+[21:01:27.218] [INF] [quick_cmd] goto_dock fired (mock callback)
+[21:01:27.550] [INF] [smoke] click right tab 终端 at (1228,58)
+[21:01:27.551] [INF] 鼠标点击已响应: button=1 at (1228,58) clicks=5
+[21:01:27.551] [INF] [tab] right page -> 终端
+[21:01:27.567] [INF] [smoke] verify right_page=3 console_lines=12 (expect 3)
+[21:01:27.884] [INF] [smoke] click right tab rviz at (1060,58)
+[21:01:27.885] [INF] 鼠标点击已响应: button=1 at (1060,58) clicks=6
+[21:01:27.885] [INF] [tab] right page -> rviz
+[21:01:28.101] [TX] topic=/robot_control/ui_status payload={"frame":173,"node":"robot_control_ui","seq":4,"t":3723977}
+[21:01:28.101] [TX] topic=/robot_control/ui_status payload={"fps":60.074493408203125,"node":"robot_control_ui","rx_heartbeat":0}
+[21:01:28.431] [INF] 混排截图已写入: C:\Users\QQ302\AppData\Local\Temp\rc_t3_five_zone.png (ok)
+[21:01:28.432] [INF] [smoke] click grid checkbox Default Light at (1116,273) row_idx=7
+[21:01:28.432] [INF] 鼠标点击已响应: button=1 at (1116,273) clicks=7
+[21:01:28.433] [INF] [grid] select row=Default Light
+[21:01:28.433] [INF] [grid] value changed row=Default Light -> false (mock)
+[21:01:28.750] [INF] [smoke] click grid arrow Map at (990,299) row_idx=8
+[21:01:28.751] [INF] 鼠标点击已响应: button=1 at (990,299) clicks=8
+[21:01:28.751] [INF] [grid] select row=Map
+[21:01:28.751] [INF] [grid] collapse row=Map
+[21:01:29.084] [INF] [smoke] click tool 2D Nav Goal at (410,87)
+[21:01:29.084] [INF] 鼠标点击已响应: button=1 at (410,87) clicks=9
+[21:01:29.085] [INF] [tool] 2D Nav Goal clicked (mock callback)
+[21:01:29.100] [TX] topic=/robot_control/ui_status payload={"frame":221,"node":"robot_control_ui","seq":5,"t":3724978}
+[21:01:29.417] [INF] [smoke] click tool 设置返航点 at (526,87)
+[21:01:29.418] [INF] 鼠标点击已响应: button=1 at (526,87) clicks=10
+[21:01:29.418] [INF] [tool] 设置返航点 -> (2.10, -1.05, 0.00, 1.00) (mock)
+[21:01:29.667] [INF] [smoke] click grid arrow Map (restore) at (990,299)
+[21:01:29.668] [INF] 鼠标点击已响应: button=1 at (990,299) clicks=11
+[21:01:29.668] [INF] [grid] expand row=Map
+[21:01:30.101] [TX] topic=/robot_control/ui_status payload={"fps":59.943050384521484,"node":"robot_control_ui","rx_heartbeat":0}
+[21:01:30.118] [TX] topic=/robot_control/ui_status payload={"frame":282,"node":"robot_control_ui","seq":6,"t":3725994}
+[21:01:30.417] [INF] [smoke] 帧数达到 300，推入 SDL_WINDOWEVENT_CLOSE 收尾
+[21:01:30.417] [INF] 收到 window_close 事件（关闭按钮链路生效）
+[24600] [32m|INF|[37m<UI_Scene> 退出场景: 
+[24600] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[24600] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[24600] [32m|INF|[37m<SDL2_Window> 窗口资源已释放
+[24600] [32m|INF|[37m<SDL2> SDL2 析构
+[21:01:30.432] [TX] topic=/robot_control/shutdown payload={"frames":300,"node":"robot_control_ui","reason":"window_closed"}
+[21:01:30.437] [INF] 窗口已全部关闭
+[21:01:30.437] [INF] 开始注销订阅...
+[21:01:30.437] [INF] 订阅已注销，关闭 node...
+[24600] [32m|INF|[37m<TCP_Server> Server stopped
+[24600] [32m|INF|[37m<HTTP_Server> Server stopped
+[21:01:30.477] [INF] node 已关闭，socket 正常释放
+[21:01:30.477] [INF] 主程序正常退出，frames=300 rx_heartbeat=0
+[24600] [32m|INF|[37m<UDP_Socket> Unbound
+[24600] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[24600] [32m|INF|[37m<uid_manager> 析构
+[0m

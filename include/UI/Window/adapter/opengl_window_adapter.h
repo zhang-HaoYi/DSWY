@@ -170,6 +170,29 @@ namespace ui {
             }
         }
 
+        // 修复轮 2 · ⑤（T4 人工验收「UI 不随窗口大小变化重排」根因修复）：
+        // rhi 路径下原生 sdl2::window 的 w/h 只由它**自己**的 event_dispatcher
+        // 回调更新，而 window_manager 自己泵 SDL 事件、从不调用
+        // sdl2::window::process_events() ⇒ 基类 get_width()/get_height() 恒为
+        // 窗口创建时的初始值（实测 1280x800 恒定）。
+        // 窗口 resize 的实际链路 window_context::drain_events(window_resize)
+        // → on_resize → 本适配器 on_resize → ui_context::set_size 已把新尺寸
+        // 写进 UI 上下文（渲染器投影同源），故**优先取 UI 上下文尺寸**；
+        // 上下文未就绪（初始化早期）时回退原生窗口缓存。
+        int get_width() const override {
+            if (m_rhi_ui_context && m_rhi_ui_context->get_width() > 0) {
+                return m_rhi_ui_context->get_width();
+            }
+            return base_type::get_width();
+        }
+
+        int get_height() const override {
+            if (m_rhi_ui_context && m_rhi_ui_context->get_height() > 0) {
+                return m_rhi_ui_context->get_height();
+            }
+            return base_type::get_height();
+        }
+
         rhi::opengl::gl_context* get_gl_context() const {
             return m_gl_context;
         }

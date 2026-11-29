@@ -58,9 +58,21 @@ struct label_style : public style {
     }
 
     // 主题默认值
+    //
+    // 【库级缺陷修复 T5 / 2026-11-28】旧实现直接调 apply_theme_defaults()，
+    // 那里会把**透明**的 bg_color 回填成 theme.palette().surface（不透明表面色）。
+    // 而 render() 是「先判 bg_explicit（a>0 才画背景）→ 再 apply_label_theme()」，
+    // 于是第一帧透明不画、apply 之后 bg 变成不透明白 —— 从第二帧起每帧都画一块
+    // 主题白底，暗色界面上就是「label 白底 + 浅字」，把底图/面板整片盖住。
+    // 示例侧此前只能逐个 label 手动 set_background_color(与面板同色) 规避。
+    //
+    // 正确语义：label 是**纯文本控件**，主题只负责文字色与边框色；
+    // 背景保持「未显式设置即透明」，由所在面板/容器决定底色。
+    // 显式设置过背景色（alpha > 0）的调用方行为完全不变 —— 仍然画那块背景。
     void apply_label_theme() {
-        apply_theme_defaults();
         if (text_color.a == 0) text_color = theme_manager::get().palette().on_background;
+        if (border_color.a == 0) border_color = theme_manager::get().palette().outline;
+        // bg_color 不参与主题回填：transparent 保持 transparent
     }
 };
 
@@ -156,12 +168,14 @@ public:
     void render(ui_renderer* renderer) override {
         if (!visible_ || !renderer) return;
 
-        // 透明哨兵判定须在 apply_label_theme 之前：a==0 会被主题回填为
-        // 不透明背景色，导致默认 label 遮挡底层动画/画布（如大庚剑阵 HUD）
-        bool bg_explicit = style_.bg_color.a > 0;
+        // 透明哨兵判定须在 apply_label_theme 之前：apply 之后透明背景仍是透明
+        // （T5 修复后不再被回填成主题白），这里保留 bg_explicit 以兼容
+        // 「第二帧才显式设置背景色」的调用序列。
+        const bool bg_explicit = style_.bg_color.a > 0;
         style_.apply_label_theme();
 
         // 绘制背景（仅显式设置过背景色时；支持圆角）
+        // 边框保持旧行为（label 不画边框），本修复只关掉主题白底回填。
         if (bg_explicit && style_.bg_color.a > 0) {
             if (style_.border_radius > 0) {
                 renderer->draw_rounded_rect(bounds_, style_.border_radius,

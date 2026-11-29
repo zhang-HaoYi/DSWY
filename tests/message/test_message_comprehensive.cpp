@@ -46,6 +46,9 @@
 #include "message/node/subscriber.h"
 #endif
 
+// 线程池入口：网络模块 TCP_Server accept/任务派发依赖
+#include "thread/pool.hpp"
+
 // ==================== 测试配置 ====================
 namespace test_config {
     // 日志系统测试配置
@@ -1321,6 +1324,10 @@ private:
 
 // ==================== 主测试入口 ====================
 int main() {
+    // 初始化线程池：网络模块（TCP_Server accept / HTTP 任务派发）依赖，
+    // 缺失会报 "Thread pool not initialized" 且 HTTP 请求无法派发（客户端无限重连）
+    thread::get_pool().init(4);
+
     // 初始化控制台UTF-8编码
     MES::get_console().set_console_utf8();
     
