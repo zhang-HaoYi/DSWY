@@ -6,8 +6,8 @@
 # r5 ECS 全阶段：实体/存储/视图/系统调度/世界门面（ecs/storage.cpp、
 #      ecs/view.cpp、ecs/system.cpp、ecs/world.cpp；头源分离——模板薄封装在
 #      include/engine/ecs/，非模板核心落 .cpp，纯 CPU 无门禁）
-# asset/model 模型层：engine 自研 glTF/GLB/OBJ/PMX 解析 + 懒加载共享缓存分发器
-#      （asset/model/*.cpp 六个 TU；模型层零 rhi 依赖 D11；DEPENDS 按 D12 追加 parser）
+# asset/model 模型层：engine 自研 glTF/GLB/OBJ/PMX/STL 解析 + 懒加载共享缓存分发器
+#      （asset/model/*.cpp 七个 TU；模型层零 rhi 依赖 D11；DEPENDS 按 D12 追加 parser）
 # ==============================================================================
 
 # SDL2 仅作为桥接层（r3）的编译期头依赖（include 路径注入，不进链接接口）：
@@ -19,6 +19,7 @@ set(_ENGINE_SOURCES context_host.cpp engine_registry.cpp engine_loop.cpp
                      asset/model/model_format.cpp asset/model/model.cpp
                      asset/model/gltf_model.cpp asset/model/obj_model.cpp
                      asset/model/pmx_model.cpp asset/model/pmx_texture.cpp
+                     asset/model/stl_model.cpp
                      asset/model/model_dispatcher.cpp)
 if(TARGET SDL2::SDL2)
     list(APPEND _ENGINE_SOURCES ui_canvas_bridge.cpp)

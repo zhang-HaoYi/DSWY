@@ -1,0 +1,13 @@
+[3148] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[14:51:00.618] [INF] Robot Control 主程序 T5 启动（rocore）
+[14:51:00.618] [INF] argv0=C:\Users\QQ302\AppData\Local\Temp\dsh-jReVI8\t3_rc\rocore.exe
+[14:51:00.618] [INF] [run] 包根: C:\Users\QQ302\AppData\Local\Temp\dsh-jReVI8\t3_rc\package
+[14:51:00.618] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[14:51:00.618] [INF] [run] 存活探测窗口: 1500ms
+[14:51:00.619] [INF] [run] 启动顺序（子先父后）: t3_failfast -> t3_parent
+[14:51:00.630] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): t3_failfast pid=43536
+[14:51:00.802] [INF] [run] ready 判定 [失败]: 包 t3_failfast pid=43536 提前退出 exit_code=0
+[14:51:00.802] [INF] [run] 启动失败 [t3_failfast]: 存活探测失败: 包 t3_failfast 在启动后 1500ms 内提前退出（exit_code=0，GetLastError=0）
+[14:51:00.802] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+[3148] [32m|INF|[37m<uid_manager> 析构
+[0m

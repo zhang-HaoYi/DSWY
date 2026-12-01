@@ -1,0 +1,20 @@
+[34320] [32m|INF|[37m<Language> 璇█绠＄悊鍣ㄥ垵濮嬪寲瀹屾垚锛岄粯璁よ瑷€锛氫腑鏂?
+[15:47:41.843] [INF] Robot Control 涓荤▼搴?T5 鍚姩锛坮ocore锛?
+[15:47:41.843] [INF] argv0=E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[15:47:41.843] [INF] [run] 鍖呮牴: E:\鏂囨。\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[15:47:41.843] [INF] [run] Job Object: 宸插垱寤?KILL_ON_JOB_CLOSE)
+[15:47:41.843] [INF] [run] 瀛樻椿鎺㈡祴绐楀彛: 1500ms
+[15:47:41.844] [INF] [run] 鍚姩椤哄簭锛堝瓙鍏堢埗鍚庯級: python_sidecar
+[15:47:41.844] [INF] [run] env 鎺㈡祴寮€濮嬶紙鍏堟帰娴嬪悗鍒涘缓锛? E:\鏂囨。\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12  request.python=3.12  venv鐩綍=瀛樺湪
+[34320] [32m|INF|[37m<Python_UV> uv璺緞璁剧疆鎴愬姛E:\Environment\cmd\UV\uv.exe
+[15:47:43.804] [INF] [run] env 鎺㈡祴1 uv 鍙皟鐢? PASS | uv=E:\Environment\cmd\UV\uv.exe
+[15:47:44.121] [INF] [run] env 鎺㈡祴2 venv python 鍙墽琛? PASS | python.exe 鍙墽琛岋紙-c print('this is python') 鍛戒腑锛?
+[15:47:45.350] [INF] [run] env 鎺㈡祴3 鐗堟湰鍖归厤 request.python: PASS | venv=3.12 == request.python=3.12
+error: failed to open file `E:\Environment\python\UV\sdists-v9\.git`: 鎷掔粷璁块棶銆?(os error 5)
+[15:47:45.795] [INF] [run] env 鎺㈡祴4 uv 渚?pip 鍙敤: FAIL | uv pip list --python 'E:\鏂囨。\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12\Scripts\python.exe' exit=2
+[15:47:45.795] [INF] [run] env 鍒ゅ畾: 鐩綍瀛樺湪浣嗘帰娴嬫湭鍏?PASS 鈫?CORRUPT鈫扲ECREATE锛堟湭PASS: 鈶?pip锛?
+[15:47:45.795] [INF] [run] CORRUPT鈫扲ECREATE 娓呯┖鐩綍: E:\鏂囨。\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12
+[15:47:45.795] [INF] [run] 鍚姩澶辫触 [python_sidecar]: 娓呯┖鎹熷潖 venv 澶辫触锛堝彲鑳借鍗犵敤锛? E:\鏂囨。\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12 | Access is denied.
+[15:47:45.795] [INF] --run 鍚姩澶辫触 鈫?rocore 閫€鍑猴紙涓嶅缓绐椼€佷笉杩?GUI锛?
+[34320] [32m|INF|[37m<uid_manager> 鏋愭瀯
+[0m

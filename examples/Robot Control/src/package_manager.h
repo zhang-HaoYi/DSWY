@@ -4,6 +4,17 @@
 //   T1：定位 + 解析校验 + 枚举（--list）
 //   T2：--run 启动器（链式展开 + 逐包启动 + 子进程生命周期）
 //
+// 2 期 T3（方案 2026-11-30 phase2，D1/D2）：每包 CREATE_NEW_CONSOLE 独立
+//   可见控制台窗口（不落日志文件，子进程 stdout 归其自己的控制台）；启动判定
+//   升级为「CreateProcess 成功 + ResumeThread 成功 + ready_ms 存活探测」
+//   （默认 1500ms，--ready-ms 覆盖，0 = 跳过探测），探测失败即终止已启动链、
+//   非零退出、不进 GUI。
+//
+// 2 期 T4（方案 2026-11-30 phase2，D3）：launcher 暴露根包解析结果
+//   root_package_info（根包名 + models 列表 + 包目录）——start() 全部成功后
+//   填写（链式展开 order 的末位即根包），main.cpp 取 models[0] 相对包目录
+//   解析主界面模型路径，未声明回退 exe 旁 assets/robot.stl。
+//
 // 口径（方案 §4 D1/D2）：
 //   · 包根 = exe 旁 package/（file::get_executable_path().parent_path()/"package"）
 //   · 单包 = package/<包名>/request.json（构建时 POST_BUILD 复制到输出）
@@ -26,13 +37,16 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <cwctype>
 #include <filesystem>
 #include <functional>
 #include <set>
 #include <string>
 #include <vector>
 
+#include "communication/shell.hpp"      // comm::shell_w（T2 venv 解释器版本探测，同库口径）
 #include "file/file.hpp"                // file::read_text
 #include "file/path.hpp"                // file::get_executable_path
 #include "parser/json/json_value.h"     // parser::json::json_value
@@ -201,11 +215,24 @@ inline std::vector<std::string> list_package_names() {
 //      · exe    ：CreateProcessW 直启 entry（相对包目录解析出的绝对路径），
 //                 cwd=包目录，**不接管管道/输出**（stdout 继承，规避管道写满挂死）
 //      · python ：venv = exe 旁 package/.venv/python-<request.python>（D3，同版本
-//                 包间共享）；存在 → 直接复用，不存在 → 库 python::venv_create 创建
-//                 （失败按风险预案改调库 python::uv 单引号形态、仍用库 venv_check
-//                 判定，不改库）；随后按 request.requirements 每次幂等装依赖
-//                 （uv pip install -r，空/仅注释 → no-op 成功）；最后用该 venv 的
-//                 python.exe 启 entry（-u 不缓冲），cwd=包目录
+//                 包间共享）——**先探测后创建**（2 期 T2，见下「env 四段探测」）；
+//                 四段全 PASS → 复用不重建；目录在但任一 FAIL → 判损坏/不匹配
+//                 → 清空重建（删前打印绝对路径并校验位于 package/.venv/ 之下）；
+//                 目录不存在 → 创建（库 python::venv_create 优先，失败按风险预案
+//                 改调库 python::uv 单引号形态、仍用库 venv_check 判定，不改库），
+//                 创建后再跑一遍探测确认；随后按 request.requirements 每次幂等装
+//                 依赖（uv pip install -r，空/仅注释 → no-op 成功）；最后用该 venv
+//                 的 python.exe 启 entry（-u 不缓冲），cwd=包目录
+//
+// env 四段探测（2 期 T2 核心诉求「启动前先检测环境是否可用，而不是直接创建」；
+// 方案 §4 D6/D8、§2 基线第一行。全部只读、零库改动，逐段打 [run] 日志）：
+//   ① uv 可调用          —— 既有 uv_available()（PATH 自动发现 + `uv --version`）
+//   ② venv python 可执行 —— 既有 python::venv_check()（跑 -c print('this is python')）
+//   ③ 版本匹配           —— `<venv>/Scripts/python.exe -c` 打印 major.minor，
+//                           与 request.python 比对（venv_check 只验「能跑」，不验版本）
+//   ④ uv 侧 pip 可用     —— `uv pip list --python '<venv python>'` 退出码 0
+//                           即算可用；**不查 venv 自带 pip**（用户裁定 D6）
+// 顺序硬约束：四段探测全部发生在任何创建/删除动作之前。
 //   ⑤ 任一步失败（entry 文件不存在 / uv 创建失败 / 依赖安装失败 /
 //      CreateProcessW 失败 …）→ 终止已启动子进程 + 返回 false → main 非零退出不建窗
 //   ⑥ 全部成功 → main 继续既有 GUI 流程（config/network/建窗/主循环不变）
@@ -305,6 +332,14 @@ struct launched_child {
     bool in_job = false;        ///< 是否已收进 Job Object
 };
 
+/// 2 期 T4（方案 D3）：根包解析结果 —— --run 成功后由 start() 填写，
+/// main.cpp 据此选择主界面模型（models[0] 相对 dir 解析；未声明回退默认）。
+struct root_package_info {
+    std::string name;                   ///< 根包名（--run 未执行/失败时为空）
+    std::vector<std::string> models;    ///< 根包 request.models（相对包目录）
+    fs::path dir;                       ///< 根包目录（绝对路径）
+};
+
 /// --run 启动器：定位/展开/校验/逐包启动/失败中止/生命周期回收
 class package_launcher {
 public:
@@ -329,9 +364,14 @@ public:
     /// ①~④：全部成功返回 true；任一步失败 → 已启动子进程已回收 → 返回 false
     bool start(const std::string& pkg_name) {
         launched_names_.clear();
+        root_ = root_package_info{};   // 2 期 T4：每次 start 重置根包信息（失败=空）
         log_info("[run] 包根: " + u8_to_narrow(package_root_dir().u8string()));
         log_info(std::string("[run] Job Object: ") +
                  (job_ok_ ? "已创建(KILL_ON_JOB_CLOSE)" : "不可用，退出路径显式终止兜底"));
+        // 2 期 T3：启动判定口径 = CreateProcess 成功 + ResumeThread 成功
+        // + ready_ms_ 毫秒存活探测（0 = 跳过探测），每次 --run 打一行留证
+        log_info("[run] 存活探测窗口: " + std::to_string(ready_ms_) + "ms" +
+                 std::string(ready_ms_ > 0 ? "" : "（0 = 跳过存活探测）"));
 
         // ①② 定位 + D2 校验 + 链式展开（D4）
         std::vector<package_request> order;
@@ -360,6 +400,13 @@ public:
         }
         log_info("[run] " + std::to_string(order.size()) +
                  " 个包全部启动成功，继续进入 GUI");
+
+        // 2 期 T4（D3）：全部启动成功后填写根包解析结果 —— order 的末位即
+        // --run 指定的根包（链式展开子先父后）；models 相对包目录由 main.cpp 解析。
+        root_ = root_package_info{};
+        root_.name = order.back().name;
+        root_.models = order.back().models;
+        root_.dir = order.back().dir;
         return true;
     }
 
@@ -367,6 +414,17 @@ public:
     void shutdown() { reap("rocore 退出，回收子进程"); }
 
     const std::vector<std::string>& launched() const { return launched_names_; }
+
+    /// 2 期 T4（D3）：根包解析结果（根包名 + models 列表 + 包目录）。
+    /// start() 成功后有效；--run 未执行或失败时 name 为空（回退默认模型）。
+    const root_package_info& root_package() const { return root_; }
+
+    /// 2 期 T3：设置每包启动后的存活探测窗口（毫秒）。
+    /// ready_ms > 0：ResumeThread 后等这么久——WAIT_TIMEOUT = 存活（启动成功）、
+    ///               WAIT_OBJECT_0 = 提前退出（GetExitCodeProcess 取退出码判失败）；
+    /// ready_ms == 0：跳过存活探测，启动成功只看 CreateProcess + ResumeThread。
+    /// 须在 start() 之前调用；默认 1500ms（方案 D2）。
+    void set_ready_timeout(long ready_ms) { ready_ms_ = ready_ms < 0 ? 0 : ready_ms; }
 
 private:
     /// 启动单个包（entry 预检 → exe 直启 / python venv+依赖+启 entry）
@@ -403,6 +461,9 @@ private:
         PROCESS_INFORMATION pi{};
         // D6：不接管管道/不重定向输出（stdout 继承，规避管道写满挂死）；cwd=包目录。
         // CREATE_SUSPENDED：先收进 job 再放行，堵住启动即逃逸的窗口。
+        // 2 期 T3（D1）：追加 CREATE_NEW_CONSOLE —— 每包一个独立可见控制台窗口，
+        // 子进程 stdout 归其自己的控制台（用户裁定不落日志文件）；两个标志并存
+        // 语义 = 新控制台 + 主线程先挂起，仍可先 AssignProcessToJobObject 再 ResumeThread。
         // python 子进程：临时置 PYTHONUTF8=1 —— 子进程 stdout 与 rocore（UTF-8
         // 控制台/日志文件）落在同一字节流，否则 Python 按本地 GBK 写出、混排即乱码。
         // 先读原值、跑完原样还原（含"原本不存在"），不污染 rocore 自身环境。
@@ -411,8 +472,9 @@ private:
             py_child ? get_env_var(L"PYTHONUTF8") : std::wstring();
         const bool py_set = py_child && py_prev != L"1";
         if (py_set) SetEnvironmentVariableW(L"PYTHONUTF8", L"1");
+        const DWORD creation_flags = CREATE_SUSPENDED | CREATE_NEW_CONSOLE;
         const BOOL created = CreateProcessW(app.wstring().c_str(), buf.data(), nullptr,
-                                            nullptr, TRUE, CREATE_SUSPENDED, nullptr,
+                                            nullptr, TRUE, creation_flags, nullptr,
                                             req.dir.wstring().c_str(), &si, &pi);
         if (py_set) {
             SetEnvironmentVariableW(L"PYTHONUTF8",
@@ -422,6 +484,10 @@ private:
             err = "CreateProcessW 失败，GetLastError=" + std::to_string(GetLastError());
             return false;
         }
+        // 2 期 T3：CREATE_NEW_CONSOLE 已由系统为子进程分配独立控制台窗口
+        // （窗口标题默认 = 镜像路径，取证用窗口清单核对）
+        log_info("[run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): " + req.name +
+                 " pid=" + std::to_string(pi.dwProcessId));
 
         bool in_job = false;
         if (job_) {
@@ -446,6 +512,54 @@ private:
         }
         CloseHandle(pi.hThread);
 
+        // ── 2 期 T3（D2）：N 毫秒存活探测 ─────────────────────────────────
+        // 启动判定从「CreateProcess + ResumeThread 返回值」升级为三段：
+        //   ① CreateProcessW 成功 ② ResumeThread 成功 ③ ready_ms_ 存活探测。
+        // WAIT_TIMEOUT  = 存活（窗口期结束仍在运行）→ 启动成功；
+        // WAIT_OBJECT_0 = 进程提前退出 → GetExitCodeProcess 取退出码，判启动
+        //                 失败（由 start() 终止已启动链、非零退出、不进 GUI）；
+        // ready_ms_ == 0 → 跳过探测（日志注明 skipped，口径退回 ①+②）。
+        // 其余等待值（WAIT_FAILED 等）按失败处理，附 GetLastError。
+        if (ready_ms_ > 0) {
+            const DWORD wait_rc = WaitForSingleObject(pi.hProcess,
+                                                      static_cast<DWORD>(ready_ms_));
+            if (wait_rc == WAIT_TIMEOUT) {
+                log_info("[run] ready 判定 [存活]: 包 " + req.name +
+                         " pid=" + std::to_string(pi.dwProcessId) +
+                         " 等待 " + std::to_string(ready_ms_) + "ms 未退出 → READY" +
+                         std::string(in_job ? " [job]" : " [no-job]"));
+            } else if (wait_rc == WAIT_OBJECT_0) {
+                DWORD exit_code = 0;
+                const bool got_code = GetExitCodeProcess(pi.hProcess, &exit_code) != 0;
+                err = "存活探测失败: 包 " + req.name +
+                      " 在启动后 " + std::to_string(ready_ms_) + "ms 内提前退出" +
+                      "（exit_code=" +
+                      (got_code ? std::to_string(exit_code) : std::string("未知")) +
+                      "，GetLastError=" +
+                      std::to_string(got_code ? 0 : GetLastError()) + "）";
+                log_info("[run] ready 判定 [失败]: 包 " + req.name +
+                         " pid=" + std::to_string(pi.dwProcessId) +
+                         " 提前退出 exit_code=" +
+                         (got_code ? std::to_string(exit_code) : std::string("未知")));
+                // 该子进程已退出，只清句柄；已启动链由 start() 统一 reap
+                CloseHandle(pi.hProcess);
+                return false;
+            } else {
+                err = "存活探测等待失败: 包 " + req.name + " wait_rc=" +
+                      std::to_string(wait_rc) + "，GetLastError=" +
+                      std::to_string(GetLastError());
+                log_info("[run] ready 判定 [失败]: " + err);
+                TerminateProcess(pi.hProcess, 1);   // 未知状态，显式终止再回报失败
+                CloseHandle(pi.hProcess);
+                return false;
+            }
+        } else {
+            log_info("[run] ready 判定 [skipped]: 包 " + req.name +
+                     " pid=" + std::to_string(pi.dwProcessId) +
+                     " ready_ms=0，跳过存活探测（仅 CreateProcess+ResumeThread 判定）" +
+                     std::string(in_job ? " [job]" : " [no-job]"));
+        }
+
         children_.push_back(launched_child{req.name, pi.hProcess, in_job});
         launched_names_.push_back(req.name);
         log_info("[run] 已启动包 " + req.name + " (" + req.type + ") pid=" +
@@ -453,31 +567,287 @@ private:
         return true;
     }
 
-    /// python 包：确保 package/.venv/python-<ver> 存在（D3：存在即复用）
+    /// python 包：确保 package/.venv/python-<ver> 可用（2 期 T2：先探测后创建）
+    ///
+    /// 语义（方案 T2 / §4 D6/D8）：
+    ///   · venv 目录不存在            → 创建（库 API 优先 + 单引号回退）
+    ///   · 目录存在且四段探测全 PASS  → 复用，不重建（<1 s，不重装解释器）
+    ///   · 目录存在但任一探测 FAIL    → 判损坏/不匹配 → CORRUPT→RECREATE（清空重建）
+    ///   · 创建后仍探测不通           → 整体失败（err 指出哪一段不 PASS）
+    /// 四段探测一律发生在任何创建/删除动作之前；① uv 不可用则直接中止，不尝试创建。
     bool ensure_python_env(const package_request& req, fs::path& py_out,
                            std::string& err) {
         const fs::path venv_dir =
             package_root_dir() / ".venv" / ("python-" + req.python);
         const fs::path py = venv_dir / "Scripts" / "python.exe";
 
-        if (!uv_available()) {
-            err = "uv 不可用（PATH 未发现 uv，且未 python::set_uv_path）";
+        std::error_code ec;
+        const bool venv_exists = fs::is_directory(venv_dir, ec);
+
+        log_info("[run] env 探测开始（先探测后创建）: " +
+                 u8_to_narrow(venv_dir.u8string()) +
+                 "  request.python=" + req.python + "  venv目录=" +
+                 (venv_exists ? "存在" : "不存在"));
+
+        // ── 四段只读探测（① uv / ② 解释器可跑 / ③ 版本匹配 / ④ uv 侧 pip）──
+        const env_probe probe = probe_python_env(req, venv_dir);
+        if (!probe.uv_ok) {
+            err = "uv 不可用（env 探测① FAIL，PATH 未发现 uv 且未 python::set_uv_path）；"
+                  "不尝试创建 venv";
             return false;
         }
 
-        if (python::venv_check(venv_dir)) {          // 复用：不重建
-            log_info("[run] venv 复用（不重建）: " + u8_to_narrow(venv_dir.u8string()));
+        if (venv_exists && probe.usable()) {
+            log_info("[run] env 判定: 四段探测全 PASS → REUSE（复用，不重建）: " +
+                     u8_to_narrow(venv_dir.u8string()));
             py_out = py;
             return true;
         }
 
-        // 首跑创建：先走 D3 指定的库 API
+        if (venv_exists) {
+            // 目录在但环境不可用 → 损坏/版本不匹配：清空重建（删前校验路径归属）
+            log_info(std::string("[run] env 判定: 目录存在但探测未全 PASS → "
+                                 "CORRUPT→RECREATE（") + probe.fail_summary() + "）");
+            if (!remove_venv_dir(venv_dir, err)) return false;
+        } else {
+            log_info("[run] env 判定: venv 目录不存在 → CREATE");
+        }
+
+        // ── 创建（沿用 1 期：库 venv_create 优先 + 库 uv 单引号形态回退）──
+        if (!create_python_venv(req, venv_dir, err)) return false;
+
+        // ── 创建后再跑一遍四段探测，确认真的可用 ──
+        log_info("[run] env 创建完成，复检四段探测:");
+        const env_probe after = probe_python_env(req, venv_dir);
+        if (!after.usable()) {
+            err = "venv 创建后复检失败（" + after.fail_summary() + "）: " +
+                  u8_to_narrow(venv_dir.u8string());
+            return false;
+        }
+        log_info("[run] env 复检通过（四段全 PASS）: " +
+                 u8_to_narrow(venv_dir.u8string()));
+        py_out = py;
+        return true;
+    }
+
+    // ── 2 期 T2：环境探测与重建辅助 ─────────────────────────────────────────
+
+    /// 四段只读探测的聚合结果（每段 detail 供日志取证）
+    struct env_probe {
+        bool uv_ok = false;        ///< ① uv 可调用
+        bool python_ok = false;    ///< ② venv 内 python.exe 存在且能执行
+        bool version_ok = false;   ///< ③ 解释器版本与 request.python 匹配
+        bool pip_ok = false;       ///< ④ uv 侧 pip 可用（uv pip list --python 退出码 0）
+        std::string uv_detail;
+        std::string python_detail;
+        std::string version_detail;
+        std::string pip_detail;
+        std::string venv_version;  ///< ③ 实测到的 major.minor（取不到为空）
+
+        /// 四段全 PASS 才算环境可用（复用与创建后复检同一口径）
+        bool usable() const { return uv_ok && python_ok && version_ok && pip_ok; }
+
+        /// 未 PASS 的段名摘要（"未PASS: ② python ③ version"），写进失败日志/err
+        std::string fail_summary() const {
+            std::string s;
+            auto add = [&s](const char* seg, bool ok) {
+                if (ok) return;
+                s += (s.empty() ? "" : " ") + std::string(seg);
+            };
+            add("① uv", uv_ok);
+            add("② python", python_ok);
+            add("③ version", version_ok);
+            add("④ pip", pip_ok);
+            return s.empty() ? "四段全 PASS" : ("未PASS: " + s);
+        }
+    };
+
+    /// 打一行探测结论（与既有 [run] 前缀同口径，便于日志取证）
+    static void log_probe(int stage, const std::string& what, bool ok,
+                          bool skipped, const std::string& detail) {
+        const std::string verdict = skipped ? "SKIP" : (ok ? "PASS" : "FAIL");
+        log_info("[run] env 探测" + std::to_string(stage) + " " + what + ": " +
+                 verdict + (detail.empty() ? "" : " | " + detail));
+    }
+
+    /// 四段只读探测：逐段打日志，前置段失败则后续段标 SKIP（不做无意义探测）。
+    /// 全部只读（不创建/不删除），可反复调用。
+    env_probe probe_python_env(const package_request& req, const fs::path& venv_dir) {
+        env_probe p;
+        const fs::path py = venv_dir / "Scripts" / "python.exe";
+
+        // ① uv 可调用（沿用 1 期 uv_available：PATH 自动发现 + `uv --version`）
+        p.uv_ok = uv_available();
+        p.uv_detail = p.uv_ok
+            ? ("uv=" + python::get_uv_path().string())
+            : "PATH 未发现 uv 且未 python::set_uv_path";
+        log_probe(1, "uv 可调用", p.uv_ok, false, p.uv_detail);
+        if (!p.uv_ok) {
+            log_probe(2, "venv python 可执行", false, true, "① FAIL，跳过");
+            log_probe(3, "版本匹配 request.python", false, true, "① FAIL，跳过");
+            log_probe(4, "uv 侧 pip 可用", false, true, "① FAIL，跳过");
+            return p;
+        }
+
+        // ② venv 内 Scripts/python.exe 存在且能执行（库 venv_check 同口径）
+        std::error_code ec;
+        if (!fs::is_regular_file(py, ec)) {
+            p.python_ok = false;
+            p.python_detail = "解释器不存在: " + u8_to_narrow(py.u8string());
+        } else {
+            p.python_ok = python::venv_check(venv_dir);
+            p.python_detail = p.python_ok
+                ? "python.exe 可执行（-c print('this is python') 命中）"
+                : "python.exe 存在但无法执行（venv_check 未命中）";
+        }
+        log_probe(2, "venv python 可执行", p.python_ok, false, p.python_detail);
+        if (!p.python_ok) {
+            log_probe(3, "版本匹配 request.python", false, true, "② FAIL，跳过");
+            log_probe(4, "uv 侧 pip 可用", false, true, "② FAIL，跳过");
+            return p;
+        }
+
+        // ③ 版本匹配：跑 venv 解释器取 major.minor，与 request.python 比对
+        //    （venv_check 只证明「能执行」，不校验版本 —— 1 期缺口）
+        p.venv_version = probe_python_version(py);
+        p.version_ok = !p.venv_version.empty() &&
+                       version_matches(p.venv_version, req.python);
+        if (p.venv_version.empty()) {
+            p.version_detail = "取不到版本串（-c 打印 sys.version_info[:2] 无输出）";
+        } else if (!p.version_ok) {
+            p.version_detail = "venv=" + p.venv_version + " ≠ request.python=" +
+                               req.python;
+        } else {
+            p.version_detail = "venv=" + p.venv_version + " == request.python=" +
+                               req.python;
+        }
+        log_probe(3, "版本匹配 request.python", p.version_ok, false, p.version_detail);
+        if (!p.version_ok) {
+            log_probe(4, "uv 侧 pip 可用", false, true, "③ FAIL，跳过");
+            return p;
+        }
+
+        // ④ uv 侧 pip 可用（D6 用户裁定：只探 uv 侧，不查 venv 自带 pip）
+        long code = -1;
+        try {
+            run_uv_with_exit("pip list --python '" + py.string() + "'", code);
+        } catch (...) {
+            code = -1;
+        }
+        p.pip_ok = (code == 0);
+        p.pip_detail = "uv pip list --python '" + py.string() + "' exit=" +
+                       std::to_string(code);
+        log_probe(4, "uv 侧 pip 可用", p.pip_ok, false, p.pip_detail);
+        return p;
+    }
+
+    /// ③ 取 venv 解释器的 "major.minor"（失败返回空串）。
+    /// 走与库 venv_check 同款调用（comm::shell_w = cmd.exe + 宽字符），避免
+    /// PowerShell 引号嵌套与中文路径问题；`-c` 串内只用单引号，不出现双引号。
+    static std::string probe_python_version(const fs::path& py) {
+        const std::wstring cmd =
+            L"\"" + py.wstring() + L"\" -c "
+            L"\"print(str(__import__('sys').version_info[0]) + '.' + "
+            L"str(__import__('sys').version_info[1]))\"";
+        try {
+            return extract_version(comm::shell_w(cmd));
+        } catch (...) {
+            return "";
+        }
+    }
+
+    /// 从命令输出里提取第一个 "数字.数字" 片段（"3.12\r\n" → "3.12"）
+    static std::string extract_version(const std::string& text) {
+        auto is_digit = [](char c) {
+            return std::isdigit(static_cast<unsigned char>(c)) != 0;
+        };
+        for (size_t i = 0; i < text.size();) {
+            if (!is_digit(text[i])) { ++i; continue; }
+            size_t j = i;
+            while (j < text.size() && is_digit(text[j])) ++j;
+            if (j < text.size() && text[j] == '.') {
+                size_t m = j + 1;
+                while (m < text.size() && is_digit(text[m])) ++m;
+                if (m > j + 1) return text.substr(i, m - i);
+            }
+            i = j;
+        }
+        return "";
+    }
+
+    /// 版本比对（按组件边界，容忍 "3.12"/"3.12.7"/"python3.12" 等写法）
+    static bool version_matches(const std::string& venv_ver,
+                                const std::string& requested) {
+        auto norm = [](std::string v) {
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+            if (v.size() > 6 && v.compare(0, 6, "python") == 0) v.erase(0, 6);
+            return v;
+        };
+        const std::string want = norm(requested);
+        if (want.empty() || venv_ver.empty()) return false;
+        if (want == venv_ver) return true;
+        // 前缀比较必须在组件边界上（"3.1" 不算匹配 "3.12"）
+        auto boundary_prefix = [](const std::string& a, const std::string& b) {
+            return b.size() > a.size() && b.compare(0, a.size(), a) == 0 &&
+                   b[a.size()] == '.';
+        };
+        return boundary_prefix(venv_ver, want) || boundary_prefix(want, venv_ver);
+    }
+
+    /// 删除待重建的 venv（破坏性操作）：删前校验绝对路径确实位于
+    /// package/.venv/ 之下（防误删），并打印绝对路径供取证。
+    static bool remove_venv_dir(const fs::path& venv_dir, std::string& err) {
+        std::error_code ec;
+        const fs::path abs_venv = fs::absolute(venv_dir, ec);
+        if (ec) {
+            err = "无法解析待删除 venv 的绝对路径: " + u8_to_narrow(venv_dir.u8string());
+            return false;
+        }
+        const fs::path abs_base = fs::absolute(package_root_dir() / ".venv", ec);
+        const fs::path norm_venv = abs_venv.lexically_normal();
+        const fs::path norm_base = abs_base.lexically_normal();
+        if (!is_component_prefix(norm_base, norm_venv) || norm_venv == norm_base) {
+            err = "拒绝删除：路径不在 package/.venv/ 之下: " +
+                  u8_to_narrow(norm_venv.u8string());
+            return false;
+        }
+        log_info("[run] CORRUPT→RECREATE 清空目录: " +
+                 u8_to_narrow(norm_venv.u8string()));
+
+        std::error_code rm_ec;
+        fs::remove_all(norm_venv, rm_ec);
+        if (rm_ec) {
+            err = "清空损坏 venv 失败（可能被占用）: " +
+                  u8_to_narrow(norm_venv.u8string()) + " | " + rm_ec.message();
+            return false;
+        }
+        log_info("[run] 损坏目录已清空: " + u8_to_narrow(norm_venv.u8string()));
+        return true;
+    }
+
+    /// a 是否为 b 的目录组件前缀（大小写不敏感，Windows 口径）
+    static bool is_component_prefix(const fs::path& a, const fs::path& b) {
+        auto ia = a.begin();
+        auto ib = b.begin();
+        for (; ia != a.end(); ++ia, ++ib) {
+            if (ib == b.end()) return false;
+            std::wstring x = ia->wstring();
+            std::wstring y = ib->wstring();
+            if (x.size() != y.size()) return false;
+            for (size_t i = 0; i < x.size(); ++i) {
+                if (std::towlower(x[i]) != std::towlower(y[i])) return false;
+            }
+        }
+        return true;
+    }
+
+    /// 创建 venv：库 python::venv_create 优先；失败按 1 期风险预案改调库
+    /// python::uv 的单引号形态（本示例路径含空格），成败仍由库 venv_check 判定。
+    bool create_python_venv(const package_request& req, const fs::path& venv_dir,
+                            std::string& err) {
         const python::venv_env env = python::venv_create(venv_dir, req.python);
         if (!env.valid()) {
-            // 风险预案适配（不改库，C2）：库 venv_create 拼的 uv 命令未给路径加
-            // 引号，本示例 venv 路径含空格（bin/<cfg>/Robot Control/）必然失败
-            // （实测 uv exit=2 "unexpected argument"）。改调**库** python::uv 的
-            // 单引号形态，成败仍由**库** python::venv_check() 判定。
             log_info("[run] 库 venv_create 未成功，改用 python::uv 单引号形态重试");
             long code = -1;
             run_uv_with_exit("venv '" + venv_dir.string() + "' --seed --python " +
@@ -490,7 +860,6 @@ private:
             }
         }
         log_info("[run] venv 已创建: " + u8_to_narrow(venv_dir.u8string()));
-        py_out = py;
         return true;
     }
 
@@ -582,8 +951,10 @@ private:
 
     HANDLE job_ = nullptr;
     bool job_ok_ = false;
+    long ready_ms_ = 1500;   ///< 2 期 T3（D2）：每包启动后存活探测窗口（0=跳过）
     std::vector<launched_child> children_;
     std::vector<std::string> launched_names_;
+    root_package_info root_;   ///< 2 期 T4（D3）：根包解析结果（start 成功后有效）
 };
 
 #else  // !_WIN32：本示例验收仅 Windows x64/MSVC（方案 §3 不做非 Windows 验收）
@@ -597,9 +968,12 @@ public:
     }
     void shutdown() {}
     const std::vector<std::string>& launched() const { return launched_names_; }
+    void set_ready_timeout(long ready_ms) { (void)ready_ms; }   // 占位同签名
+    const root_package_info& root_package() const { return root_; }   // 占位同签名
 
 private:
     std::vector<std::string> launched_names_;
+    root_package_info root_;   // 占位（保持与 Windows 版同接口）
 };
 
 #endif // _WIN32

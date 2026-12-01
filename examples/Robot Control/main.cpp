@@ -230,6 +230,8 @@ int main(int argc, char** argv) {
     bool list_packages = false;  // --list：扫描 exe 旁 package/ 打印有效包名后即退出（T1）
     std::string run_pkg;         // --run <包名>：定位并拉起包，全部成功才继续进 GUI（T2）
     bool run_arg_bad = false;    // --run 缺包名参数
+    // 2 期 T3 新增：--ready-ms <毫秒> 每包启动后存活探测窗口（默认 1500，0=跳过）
+    long ready_ms = 1500;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i] ? argv[i] : "";
         if (a == "--smoke") {
@@ -263,6 +265,10 @@ int main(int argc, char** argv) {
             } else {
                 run_arg_bad = true;
             }
+        } else if (a == "--ready-ms" && i + 1 < argc && argv[i + 1]) {
+            // 2 期 T3：每包启动后存活探测窗口毫秒数；0 = 跳过存活探测
+            ready_ms = std::strtol(argv[++i], nullptr, 10);
+            if (ready_ms < 0) ready_ms = 0;
         }
     }
     // 截图默认帧落在 T4 取点/图层步骤之后（390 < 420 收尾），便于一图取证
@@ -296,6 +302,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!run_pkg.empty()) {
+        // 2 期 T3：--ready-ms 传入 launcher（默认 1500ms；0 = 跳过存活探测）
+        launcher.set_ready_timeout(ready_ms);
         if (!launcher.start(run_pkg)) {
             log_info("--run 启动失败 → rocore 退出（不建窗、不进 GUI）");
             return 1;   // start() 内部已回收已启动的子进程
@@ -437,9 +445,34 @@ int main(int argc, char** argv) {
     robot_control::scene_view view;
     view.set_mock_layers(use_mock);   // T5：false = 图层由 data_bridge 每帧回填
     {
+        // 2 期 T4（方案 D3）：模型跟随根包 —— --run 根包的 request.models[0]
+        // 相对包目录解析绝对路径；未声明（或声明项文件不存在）回退 exe 旁
+        // assets/robot.stl（回退时告警留证）。日志打印「模型来源」与最终路径。
         const std::filesystem::path exe_dir =
             file::get_executable_path().parent_path();
-        view.set_stl_path((exe_dir / "assets" / "robot.stl").string());
+        const std::filesystem::path default_model =
+            exe_dir / "assets" / "robot.stl";
+        std::filesystem::path model_path = default_model;
+        const char* source = "回退默认";
+        const robot_control::root_package_info& root = launcher.root_package();
+        if (!root.models.empty()) {
+            const std::filesystem::path declared =
+                root.dir / root.models[0];
+            std::error_code ec;
+            if (std::filesystem::exists(declared, ec)) {
+                model_path = declared;
+                source = "根包声明";
+                log_info("[model] 模型来源: 根包声明  根包=" + root.name +
+                         "  models[0]=" + root.models[0]);
+            } else {
+                log_info("[model] WARN 根包声明的模型不存在，回退默认 assets/robot.stl: " +
+                         root.models[0] + "（根包 " + root.name + "）");
+            }
+        }
+        log_info("[model] 模型来源: " + std::string(source) +
+                 "  路径: " + model_path.string());
+        view.set_model_path(model_path.string());
+        view.set_model_source(source);
     }
     ui::interaction::pick_tool_state picker;
     picker.set_tool(ui::interaction::pick_tool::move_camera);
@@ -715,14 +748,16 @@ int main(int argc, char** argv) {
         gl_adapter->begin_3d_scene();              // 开深度测试
         view.draw();                               // 中央 3D：九类图层（可开关）
         gl_adapter->end_3d_scene();                // 关深度测试
-        // 视图就绪后打一次装配证据（STL 三角形数 / 图层数 / 资产错误）
+        // 视图就绪后打一次装配证据（模型格式/来源/三角形数 / 图层数 / 资产错误）
         if (!view_logged && view.ready()) {
             view_logged = true;
             log_info("[view] ready layers=9 robot_triangles=" +
                      std::to_string(view.robot_triangle_count()) +
-                     " stl_error=" + (view.stl_error().empty()
+                     " model_format=" + view.model_format_name() +
+                     " model_source=" + view.model_source() +
+                     " model_error=" + (view.model_error().empty()
                                           ? std::string("none")
-                                          : view.stl_error()) +
+                                          : view.model_error()) +
                      " | " + robot_control::view_data::source_note());
         }
         // 视口还原到全窗口：view.draw() 把 glViewport 裁到了中央区，不还原的话

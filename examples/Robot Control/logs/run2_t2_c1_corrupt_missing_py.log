@@ -1,0 +1,121 @@
+[36472] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[23:03:23.569] [INF] Robot Control 主程序 T5 启动（rocore）
+[23:03:23.569] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[23:03:23.569] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[23:03:23.569] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[23:03:23.570] [INF] [run] 启动顺序（子先父后）: python_sidecar
+[23:03:23.570] [INF] [run] env 探测开始（先探测后创建）: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12  request.python=3.12  venv目录=存在
+[36472] [32m|INF|[37m<Python_UV> uv路径设置成功E:\Environment\cmd\UV\uv.exe
+[23:03:24.542] [INF] [run] env 探测1 uv 可调用: PASS | uv=E:\Environment\cmd\UV\uv.exe
+[23:03:24.542] [INF] [run] env 探测2 venv python 可执行: FAIL | 解释器不存在: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12\Scripts\python.exe
+[23:03:24.542] [INF] [run] env 探测3 版本匹配 request.python: SKIP | ② FAIL，跳过
+[23:03:24.542] [INF] [run] env 探测4 uv 侧 pip 可用: SKIP | ② FAIL，跳过
+[23:03:24.542] [INF] [run] env 判定: 目录存在但探测未全 PASS → CORRUPT→RECREATE（未PASS: ② python ③ version ④ pip）
+[23:03:24.542] [INF] [run] CORRUPT→RECREATE 清空目录: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12
+[23:03:24.636] [INF] [run] 损坏目录已清空: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12
+[36472] [32m|INF|[37m<Python> 创建虚拟环境: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12
+error: unexpected argument 'Control\package\.venv\python-3.12' found
+
+Usage: uv.exe venv [OPTIONS] [PATH]
+
+For more information, try '--help'.
+[36472] [31m|ERR|<Python> 虚拟环境创建失败: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12[37m
+[23:03:24.937] [INF] [run] 库 venv_create 未成功，改用 python::uv 单引号形态重试
+Using CPython 3.12.7 interpreter at: E:\Environment\python\python-3.12.7\python.exe
+Creating virtual environment with seed packages at: build\bin\Debug\Robot Control\package\.venv\python-3.12
+ + pip==26.3
+Activate with: "build\bin\Debug\Robot Control\package\.venv\python-3.12\Scripts\activate"
+[23:03:25.605] [INF] [run] venv 已创建: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12
+[23:03:25.605] [INF] [run] env 创建完成，复检四段探测:
+[23:03:25.605] [INF] [run] env 探测1 uv 可调用: PASS | uv=E:\Environment\cmd\UV\uv.exe
+[23:03:25.903] [INF] [run] env 探测2 venv python 可执行: PASS | python.exe 可执行（-c print('this is python') 命中）
+[23:03:26.088] [INF] [run] env 探测3 版本匹配 request.python: PASS | venv=3.12 == request.python=3.12
+Using Python 3.12.7 environment at: build\bin\Debug\Robot Control\package\.venv\python-3.12
+[23:03:26.473] [INF] [run] env 探测4 uv 侧 pip 可用: PASS | uv pip list --python 'E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12\Scripts\python.exe' exit=0
+[23:03:26.473] [INF] [run] env 复检通过（四段全 PASS）: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12
+warning: Requirements file `build\bin\Debug\Robot Control\package\python_sidecar\requirements.txt` does not contain any dependencies
+Using Python 3.12.7 environment at: build\bin\Debug\Robot Control\package\.venv\python-3.12
+Audited in 1ms
+[23:03:26.853] [INF] [run] 依赖安装完成（幂等）: python_sidecar ← requirements.txt (uv exit=0)
+[23:03:26.858] [INF] [run] 已启动包 python_sidecar (python) pid=25872 [job]
+[23:03:26.858] [INF] [run] 1 个包全部启动成功，继续进入 GUI
+[23:03:26.858] [INF] 配置: 已加载 config/robot_control.json
+[23:03:26.858] [INF] 组播: 239.255.42.97:14550  fixed_frame=map  ui_refresh_hz=30  log_level=info
+[23:03:26.858] [INF] 数据源: REAL 订阅 (§4.4 双轨)  | MOCK(4.9) src/ui/mock_data.h - T5 swaps to real subscription
+[36472] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[36472] [32m|INF|[37m<Network> Network subsystem initialized
+[36472] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[36472] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:3987
+[announce] HTTP 收消息: http://127.0.0.1:8899/msg/<topic>
+[announce] 组播公告: 239.255.0.1:11312，subs=[]（1s/次）
+[announce] 运行中… Ctrl+C 退出
+[36472] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[36472] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[23:03:27.086] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+[23:03:27.087] [INF] 组播载荷 transport 已启用（§4.4 分片/重组），大数据话题走组播
+[23:03:27.087] [INF] [bridge] 已建立 11 个订阅（JSON 轨：odom/battery/tf/heartbeat/hello；二进制轨：scan/pointcloud/depth/map/costmap/path）
+[23:03:27.087] [INF] theme_manager 已显式初始化（内置4主题，默认 Fluent Light）
+[36472] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[36472] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[36472] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[36472] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[36472] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[36472] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[36472] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[36472] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[36472] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[36472] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[36472] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6603MB
+[36472] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[36472] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[36472] [32m|INF|[37m<RHI_UI_Renderer> 着色器初始化成功
+[36472] [32m|INF|[37m<RHI_UI_Renderer> SDF 着色器初始化成功
+[36472] [32m|INF|[37m<RHI_UI_Renderer> SDF 文本着色器初始化成功
+[36472] [32m|INF|[37m<RHI_Device> 设备初始化完成
+[36472] [32m|INF|[37m<UI_Scene> 进入场景: 
+[23:03:27.317] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+[23:03:27.317] [INF] [tool] active tool -> Move Camera
+[23:03:27.318] [INF] [tab] left page -> rviz
+[23:03:27.318] [INF] [tab] right page -> rviz
+[23:03:27.318] [INF] five_zone_ui built, REAL(4.4) mcast bin: scan10Hz/cloud5Hz/depth5Hz/map1Hz | http json: odom20Hz
+[23:03:27.323] [INF] [view] ready layers=9 robot_triangles=72 stl_error=none | REAL(4.4) layers <- scan/pointcloud/depth/map/costmap/path (udp_mcast fragments)
+[36472] [32m|INF|[37m<RHI_Font> fill_glyph 首次: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+[23:03:27.384] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":3891214}
+[23:03:28.201] [INF] [smoke] 推入 SDL_MOUSEMOTION (640,400)
+[23:03:28.461] [TX] topic=/robot_control/ui_status payload={"frame":45,"node":"robot_control_ui","seq":2,"t":3892309}
+[23:03:28.462] [TX] topic=/robot_control/ui_status payload={"fps":8.135623931884766,"node":"robot_control_ui","rx_heartbeat":0}
+[23:03:29.271] [INF] [fps] frame=60 fps=27.1 (target >= 30)
+[23:03:29.272] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=0 depth=0 map=0 costmap=0 path=0 parse_failed=0
+[23:03:29.272] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+[23:03:29.272] [INF] [smoke] click left tab 基本 at (40,58)
+[23:03:29.276] [INF] 鼠标点击已响应: button=1 at (40,58) clicks=1
+[23:03:29.278] [INF] [tab] left page -> Basic
+[23:03:29.511] [TX] topic=/robot_control/ui_status payload={"frame":65,"node":"robot_control_ui","seq":3,"t":3893358}
+[23:03:30.232] [INF] [smoke] click left tab rviz at (108,58)
+[23:03:30.240] [INF] 鼠标点击已响应: button=1 at (108,58) clicks=2
+[23:03:30.243] [INF] [tab] left page -> rviz
+[23:03:30.280] [INF] [smoke] verify left_page=1 (expect 1)
+[23:03:30.486] [TX] topic=/robot_control/ui_status payload={"fps":18.237659454345703,"node":"robot_control_ui","rx_heartbeat":0}
+[23:03:30.541] [TX] topic=/robot_control/ui_status payload={"frame":86,"node":"robot_control_ui","seq":4,"t":3894392}
+[23:03:30.674] [INF] [smoke] 帧数达到 90，推入 SDL_WINDOWEVENT_CLOSE 收尾
+[23:03:30.677] [INF] 收到 window_close 事件（关闭按钮链路生效）
+[36472] [32m|INF|[37m<UI_Scene> 退出场景: 
+[36472] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[36472] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[36472] [32m|INF|[37m<SDL2_Window> 窗口资源已释放
+[36472] [32m|INF|[37m<SDL2> SDL2 析构
+[23:03:31.743] [TX] topic=/robot_control/shutdown payload={"frames":90,"node":"robot_control_ui","reason":"window_closed"}
+[23:03:31.762] [INF] 窗口已全部关闭
+[23:03:31.762] [INF] [bridge] 最终统计: rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=0 depth=0 map=0 costmap=0 path=0 parse_failed=0
+[23:03:31.762] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+[23:03:31.763] [INF] 开始注销订阅...
+[23:03:31.763] [INF] 订阅已注销，关闭 node...
+[36472] [32m|INF|[37m<TCP_Server> Server stopped
+[36472] [32m|INF|[37m<HTTP_Server> Server stopped
+[23:03:31.827] [INF] node 已关闭，socket 正常释放
+[23:03:31.828] [INF] rocore 正常退出，frames=90 rx_heartbeat=0 data_source=REAL(4.4)
+[23:03:31.854] [INF] [run] rocore 退出，回收子进程: 1 个子进程
+[36472] [32m|INF|[37m<UDP_Socket> Unbound
+[36472] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[36472] [32m|INF|[37m<uid_manager> 析构
+[0m

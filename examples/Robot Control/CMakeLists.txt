@@ -166,6 +166,19 @@ foreach(_rc_target robot_control sim_robot_node)
     endif()
 endforeach()
 
+# 门禁补链（2 期 T4）：stl_model 自 T1 起为库内 TU（stl_model.cpp），robot_control
+# 与 sim_robot_node 须链 mylib_engine —— 链接面按 T3 验证过的配方放 python 段之后。
+# mylib_engine DEPENDS rhi/message/runtime/parser（CMake 传递依赖自动展开），
+# 本示例已显式链 mylib_ui_core/mylib_message/mylib_parser/mylib_file/mylib_runtime/
+# mylib_python + rhi_opengl —— 无循环（engine 不依赖 ui 示例侧目标）、无重复符号
+# （同一静态库多目标共享 T3 实测通过）。
+if(TARGET mylib_engine)
+    target_link_libraries(robot_control PRIVATE mylib_engine)
+    target_link_libraries(sim_robot_node PRIVATE mylib_engine)
+else()
+    message(WARNING "mylib_engine 目标不存在，robot_control 的 stl_model 符号将无法解析")
+endif()
+
 # 输出目录（方案 2026-11-29 D1）：项目约定 build/bin/<配置>/<示例目录>/ ——
 # rocore 留根；sim_robot_node 移入 package/sim_robot_node/（ext 见上方块）。
 # config/MSVC 运行时/vcpkg applocal DLL 复制全部用 $<TARGET_FILE_DIR>，
@@ -231,14 +244,56 @@ add_custom_command(TARGET robot_control POST_BUILD
     COMMENT "复制 python_sidecar 包（三 py + request.json + requirements.txt）到 exe 旁 package/"
 )
 
-# T2/D10（模型拉取）：python_sidecar 的 request.models 声明 "models/robot.stl"，
-# 构建时把示例资产逐文件复制进包内 models/（**先建子目录**再 copy_if_different，
-# 不用 copy_directory 整目录）；源端 examples/python_sidecar/ 不放模型文件
-# （C1 白名单口径不变），资产源仍在本示例 assets/ 下。
+# 2 期 T4（方案 D7）：模型资产复制 —— 源端不新增第三方模型入库（C5），样本
+# 只从 tests/engine/res/models 与本示例 assets/ 复制到构建输出：
+#   ① 构建输出 assets/models/（rocore 旁）：robot.stl（本示例自有资产）+
+#      cube.obj + minimal.gltf + pmx 小样本（杯.pmx，17KB 目录组外单文件）
+#   ② 各包 models/：sim_robot_node ← robot.stl（request.models 声明）、
+#      python_sidecar ← pmx 小样本（request.models 声明）、ext_node_demo 不声明
+# pmx 样本源路径含中文——cmake -E copy_if_different 对 UTF-8 源路径在
+# 中文 Windows 下可能编码失败，实跑验证；失败时退让：仅复制 cube.obj/
+# minimal.gltf/robot.stl，并在检查点记录（方案 §5 风险预案）。
+set(_ROBOT_MODELS_SRC "${CMAKE_SOURCE_DIR}/tests/engine/res/models")
+set(_RC_ASSETS_MODELS "$<TARGET_FILE_DIR:robot_control>/assets/models")
+set(_RC_SIM_MODELS "$<TARGET_FILE_DIR:sim_robot_node>/models")
+set(_RC_PY_MODELS "${_PY_SIDECAR_DST}/models")
+set(_PMX_SAMPLE "${_ROBOT_MODELS_SRC}/茜特拉莉_夏日/杯.pmx")
 add_custom_command(TARGET robot_control POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${_PY_SIDECAR_DST}/models"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_RC_ASSETS_MODELS}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_RC_SIM_MODELS}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_RC_PY_MODELS}"
+    # stl 用本示例自有 assets/robot.stl（T1 已同步进 tests/engine/res/models）
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_SOURCE_DIR}/examples/Robot Control/assets/robot.stl"
-        "${_PY_SIDECAR_DST}/models/robot.stl"
-    COMMENT "复制 python_sidecar models/robot.stl 到包目录"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/robot.stl"
+        "${_RC_ASSETS_MODELS}/robot.stl"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/robot.stl"
+        "${_RC_SIM_MODELS}/robot.stl"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_ROBOT_MODELS_SRC}/cube.obj"
+        "${_RC_ASSETS_MODELS}/cube.obj"
+    # 取证④用：obj/gltf 样本同步落 sim 包 models/（request.models 临时指向时
+    # 无需手工复制；正式声明恢复 robot.stl 后此两份为冗余样本，无害）
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_ROBOT_MODELS_SRC}/cube.obj"
+        "${_RC_SIM_MODELS}/cube.obj"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_ROBOT_MODELS_SRC}/minimal.gltf"
+        "${_RC_SIM_MODELS}/minimal.gltf"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_ROBOT_MODELS_SRC}/minimal.bin"
+        "${_RC_SIM_MODELS}/minimal.bin"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_ROBOT_MODELS_SRC}/minimal.gltf"
+        "${_RC_ASSETS_MODELS}/minimal.gltf"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_ROBOT_MODELS_SRC}/minimal.bin"
+        "${_RC_ASSETS_MODELS}/minimal.bin"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_PMX_SAMPLE}"
+        "${_RC_ASSETS_MODELS}/cup.pmx"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${_PMX_SAMPLE}"
+        "${_RC_PY_MODELS}/cup.pmx"
+    COMMENT "复制模型样本到 assets/models/ 与各包 models/（2 期 T4，D7）"
 )

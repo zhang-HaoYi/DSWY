@@ -1,0 +1,22 @@
+[44932] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[22:40:18.517] [INF] Robot Control 主程序 T5 启动（rocore）
+[22:40:18.518] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[22:40:18.518] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[22:40:18.519] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[22:40:18.522] [INF] [run] 启动顺序（子先父后）: python_sidecar
+[22:40:18.530] [INF] [run] env 探测开始（先探测后创建）: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.11  request.python=3.11  venv目录=不存在
+[44932] [32m|INF|[37m<Python_UV> uv路径设置成功E:\Environment\cmd\UV\uv.exe
+[22:40:27.895] [INF] [run] env 探测1 uv 可调用: PASS | uv=E:\Environment\cmd\UV\uv.exe
+[22:40:27.896] [INF] [run] env 探测2 venv python 可执行: FAIL | 解释器不存在: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.11\Scripts\python.exe
+[22:40:27.896] [INF] [run] env 探测3 版本匹配 request.python: SKIP | ② FAIL，跳过
+[22:40:27.896] [INF] [run] env 探测4 uv 侧 pip 可用: SKIP | ② FAIL，跳过
+[22:40:27.896] [INF] [run] env 判定: venv 目录不存在 → CREATE
+[44932] [32m|INF|[37m<Python> 创建虚拟环境: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.11
+error: unexpected argument 'Control\package\.venv\python-3.11' found
+
+Usage: uv.exe venv [OPTIONS] [PATH]
+
+For more information, try '--help'.
+[44932] [31m|ERR|<Python> 虚拟环境创建失败: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.11[37m
+[22:40:30.708] [INF] [run] 库 venv_create 未成功，改用 python::uv 单引号形态重试
+Downloading cpython-3.11.12-windows-x86_64-none (download) (24.3MiB)

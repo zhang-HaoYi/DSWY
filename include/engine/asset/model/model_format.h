@@ -12,10 +12,15 @@
 //
 // 语义要点：
 //   · 枚举值固定：unknown = 0、gltf、glb、obj、fbx、dae、pmx（第四轮 D13
-//     新增，追加末位不改既有值）。fbx/dae 为 r1 占位——不建模型类头，
-//     分发器 acquire 按 §5.6 返回 unsupported，路由表缺项如实标注 r2 扩展
-//     点；glb 与 gltf 同解析通路但格式维度独立、进缓存 key（同路径不同格式
-//     = 不同模型）；pmx 文件=单模型、目录=模型组（D14，见 pmx_model.h）。
+//     新增）、stl（2 期 T1 新增，均追加末位不改既有值）。fbx/dae 为 r1
+//     占位——不建模型类头，分发器 acquire 按 §5.6 返回 unsupported，路由表
+//     缺项如实标注 r2 扩展点；glb 与 gltf 同解析通路但格式维度独立、进缓存
+//     key（同路径不同格式 = 不同模型）；pmx 文件=单模型、目录=模型组（D14，
+//     见 pmx_model.h）；stl 为三角形汤单模型（见 stl_model.h，旧 header-only
+//     class stl_model 保留为兼容封装）。
+//   · 【末位值 = stl】分发器 §5.6 第 2 级「format 超出枚举范围」的上限判断
+//     以 stl 为末位——新增格式值时必须同步该处（否则新格式会被误判
+//     unsupported，方案 §5 风险项）。
 //   · `from_extension` 口径：".gltf"/"gltf" 均可（先去掉前导 '.'，一个或
 //     多个），**ASCII 大小写不敏感**（先把扩展名转小写再查表），
 //     ".GLTF"/".Gltf" 一律 → gltf；无法识别（含空串、纯 '.'、未登记后缀）
@@ -49,12 +54,13 @@ enum class modelFormat : uint32_t {
     fbx,          ///< r1 占位：不建类头，acquire 返回 unsupported（r2 扩展点）
     dae,          ///< r1 占位：不建类头，acquire 返回 unsupported（r2 扩展点）
     pmx,          ///< .pmx（第四轮 D13 新增，追加末位不改既有值）：文件=单模型；目录=模型组（D14）
+    stl,          ///< .stl（2 期 T1 新增，追加末位不改既有值）：三角形汤单模型（stl_model.h）
 };
 
 /// 由扩展名推断格式：".gltf"/"gltf" 均可、ASCII 大小写不敏感；无法识别 → unknown
 modelFormat from_extension(std::string_view ext);
 
-/// 取格式名："gltf"/"glb"/"obj"/"fbx"/"dae"/"pmx"/"unknown"（越界未知值 → "unknown"）
+/// 取格式名："gltf"/"glb"/"obj"/"fbx"/"dae"/"pmx"/"stl"/"unknown"（越界未知值 → "unknown"）
 std::string_view to_string(modelFormat fmt);
 
 } // namespace engine::asset

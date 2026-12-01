@@ -5,6 +5,25 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-12-01（Robot Control 专项 2 期：STL 入库 / python 环境预检 / 包进程独立控制台 / 模型跟随根包）
+
+> 四项整改收口：engine 模型层纳入 STL（枚举/路由/两代同头/21 用例/手册四份）、python 包启动四段只读预检与损坏重建（零库改动）、包进程 CREATE_NEW_CONSOLE 独立控制台 + 1500ms 存活判定（--ready-ms 可覆盖）、主界面模型跟随 --run 根包（modelDispatcher 统一 stl/obj/gltf/glb/pmx 单色加载 + CMake 样本复制 + 正式补链 mylib_engine）。路线 1 串行 T3→T4 + T5 最终质量轮**通过**（T1/T2 前驱实现轮经 T5 统一复核）；Debug+Release 构建 exit 0、test_model_dispatcher 21/21、C1 白名单基线零消失、C3 通信库零改动。方案 `docs/compose/plans/2026-11-30-robot-control-phase2-package-env-console-model.md`。
+
+### ✨ Added
+
+- **feat(engine/asset/model) · STL 升格正式格式**：`model_format.h` 枚举末位追加 `modelFormat::stl`（既有值不变）；`stl_model.h` 两代同头——兼容层 `stl_model` 接口零变化 + `stlDocument`（SoA position/normal/indices）/`parse_stl`/`stlModel final : public model`（byte_size 按容器 size×sizeof）；新增 `src/engine/asset/model/stl_model.cpp` 编入 `mylib_engine`（不再 header-only）；`model_dispatcher.cpp` 路由 + acquire/unload 两处枚举上限同步；`test_model_dispatcher` 新增 2 例（19→21 全绿，自有样本 tests/engine/res/models/robot.stl）。
+- **feat(examples/Robot Control) · python 环境预检**：`package_manager.h` ensure_python_env 重写为四段只读探测（uv 可调用 / venv python 可执行 / 版本匹配 request.python / uv pip list --python 退出码）前置任何创建；全 PASS→REUSE、目录在但任一 FAIL→CORRUPT 清空重建（删前校验路径）、uv 不可用中止不创建。
+- **feat(examples/Robot Control) · 包进程独立控制台与存活判定**：`launch_one` 加 CREATE_NEW_CONSOLE（与 CREATE_SUSPENDED 并存，先 AssignProcessToJobObject 后 ResumeThread）；启动判定三段口径（WaitForSingleObject ready_ms：超时=READY / 提前退出=GetExitCodeProcess 判失败中止整链 / 0=skipped）；`main.cpp` 新增 `--ready-ms`（默认 1500，负数归 0）。
+- **feat(examples/Robot Control) · 模型跟随根包与多格式加载**：launcher 暴露 root_package_info，main.cpp 取 models[0] 相对包目录解析（未声明/丢失回退 assets/robot.stl，日志「模型来源/路径/格式」三字段）；scene_view 持 modelDispatcher、build_mesh_from_model 统一五格式合并单色 mesh_layer、release 在 destroy/abandon/析构三处配对；CMake 从 tests/engine/res/models 复制样本到 assets/models/ 与包内 models/（中文路径 pmx 实测复制成功）；sim 声明 models/robot.stl、python_sidecar 改声明 cup.pmx；robot_control/sim_robot_node 补链 mylib_engine。
+- **docs(examples/Robot Control) · README 同步**：§2.1.1 四段预检口径、§2.1.2 独立控制台与三段判定、§6 模型跟随根包语义与格式清单/单色限制。
+
+### 📊 验证
+
+- Debug + Release 构建 exit 0（正式补链后干净源码树重建不再 LNK2019）；`test_model_dispatcher` 21/21（Debug 实跑 EXIT=0）。
+- 端到端取证：--run 独立控制台窗口×2 + ready 判定行；failfast 用例（entry=立即退出程序）exit 1 无残留；--ready-ms 0=skipped / 3000 实测间距 3009ms；关窗后子进程与窗口全部消失；--list 三包回归。
+- 模型切换：sim=stl 72 面 / python_sidecar=pmx 391 面（四段探测 REUSE + 截图）/ obj 13 面 / gltf 1 面 / glb 1 面（自有样本组装未联网）；--smoke 无借出告警（acquire/release 配对）。
+- C1 白名单快照锚定比对（207→214 条）基线零消失零越界；C3：git diff 对 include/src/communication 为空。证据 `examples/Robot Control/logs/run2_t2_*.log`、`run2_t3_*.log`、`run2_t4_*.log`。
+
 ## [Unreleased] - 2026-11-29（Robot Control 包管理启动器 --list/--run + 3D 视图修正）
 
 > rocore.exe 包管理启动器：`--list` 枚举 exe 旁 package/ 有效包（request.json D2 schema 校验）；`--run <包名>` 按 type 拉起 exe/python 包（python 型自动创建/复用 `package/.venv/python-<版本>` 并按 requirements 幂等装依赖）、链式 packages[] 声明序 DFS 子先父后、环即中止、任一步失败整体中止不进 GUI、全部子进程随 rocore 退出回收（Job Object KILL_ON_JOB_CLOSE）。sim/ext 构建输出改位 `package/<包名>/`，python_sidecar 构建成包。路线 1 串行 T1–T3、T5 每任务实现轮+只读质量轮 + T4 最终质量轮**通过**（Debug+Release 双口径、全证据复跑、C1 归因闭合）；零库改动。方案 `docs/compose/plans/2026-11-29-robot-control-package-launcher.md`。

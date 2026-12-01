@@ -1,0 +1,29 @@
+[20572] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[23:03:47.025] [INF] Robot Control 主程序 T5 启动（rocore）
+[23:03:47.025] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[23:03:47.025] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[23:03:47.025] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[23:03:47.026] [INF] [run] 启动顺序（子先父后）: python_sidecar
+[23:03:47.026] [INF] [run] env 探测开始（先探测后创建）: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.11  request.python=3.11  venv目录=存在
+[20572] [32m|INF|[37m<Python_UV> uv路径设置成功E:\Environment\cmd\UV\uv.exe
+[23:03:47.983] [INF] [run] env 探测1 uv 可调用: PASS | uv=E:\Environment\cmd\UV\uv.exe
+[23:03:48.108] [INF] [run] env 探测2 venv python 可执行: PASS | python.exe 可执行（-c print('this is python') 命中）
+[23:03:48.228] [INF] [run] env 探测3 版本匹配 request.python: FAIL | venv=3.12 ≠ request.python=3.11
+[23:03:48.228] [INF] [run] env 探测4 uv 侧 pip 可用: SKIP | ③ FAIL，跳过
+[23:03:48.228] [INF] [run] env 判定: 目录存在但探测未全 PASS → CORRUPT→RECREATE（未PASS: ③ version ④ pip）
+[23:03:48.229] [INF] [run] CORRUPT→RECREATE 清空目录: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.11
+[23:03:49.143] [INF] [run] 损坏目录已清空: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.11
+[20572] [32m|INF|[37m<Python> 创建虚拟环境: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.11
+error: unexpected argument 'Control\package\.venv\python-3.11' found
+
+Usage: uv.exe venv [OPTIONS] [PATH]
+
+For more information, try '--help'.
+[20572] [31m|ERR|<Python> 虚拟环境创建失败: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.11[37m
+[23:03:49.426] [INF] [run] 库 venv_create 未成功，改用 python::uv 单引号形态重试
+  × No interpreter found for Python 3.11 in managed installations, search
+  │ path, or registry
+[23:03:49.776] [INF] [run] 启动失败 [python_sidecar]: venv 创建失败（uv venv --python 3.11，exit=1）: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.11
+[23:03:49.776] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+[20572] [32m|INF|[37m<uid_manager> 析构
+[0m

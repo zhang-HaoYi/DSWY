@@ -1,7 +1,7 @@
 # engine 分支开发手册
 
 > 适用范围：My_lib/include/engine/ + src/engine/（r1 坐标层 header-only；r2 上下文宿主层起建静态库 target `mylib_engine`；r3 ui 画布承接桥同编入 `mylib_engine`，需 SDL2 门禁；r4 注册表接线与主循环同编入 `mylib_engine`，起 DEPENDS +runtime；r5 ECS 组件全阶段——实体/存储/视图/系统调度 + `engine.ecs_world` 注册表条目，纯 CPU 无门禁）
-> 模块总数：20 个头文件（core/ 8、ecs/ 5、asset/model/ 7）加 1 个纯实现 TU，共 21 本模块手册。core 承担坐标口径、RHI 上下文共享、ui 画布承接、注册表接线、主循环与 T4 反哺的相机/取点/深度反投影口径；ecs 承担 Archetype/Chunk 数据、查询与系统调度；asset/model 承担 glTF/GLB、OBJ、PMX、STL 解析与模型缓存分发。
+> 模块总数：20 个头文件（core/ 8、ecs/ 5、asset/model/ 7）加 1 个纯实现 TU，共 21 本模块手册。core 承担坐标口径、RHI 上下文共享、ui 画布承接、注册表接线、主循环与 T4 反哺的相机/取点/深度反投影口径；ecs 承担 Archetype/Chunk 数据、查询与系统调度；asset/model 承担 glTF/GLB、OBJ、PMX、STL 解析与模型缓存分发（STL 于 2 期 T1 升格为正式格式，`stl_model.h` 一头承载正式层与兼容层，手册数量不变）。
 > 手册拆分方案：手册树镜像 include/engine/ 与 src/engine/；一个头文件对应一本同名 .md，无头文件的纯实现 TU 单独成册，导航见 §2.3。
 
 ## 目录
@@ -84,7 +84,7 @@ asset/model/（include/engine/asset/model/）：
 | asset/model/obj_model.h | [asset/model/obj_model.md](asset/model/obj_model.md) | OBJ 内容结构与 `parse_obj` |
 | asset/model/pmx_model.h | [asset/model/pmx_model.md](asset/model/pmx_model.md) | PMX 内容结构、单模型/目录组、解析入口与贴图 API 声明 |
 | asset/model/model_dispatcher.h | [asset/model/model_dispatcher.md](asset/model/model_dispatcher.md) | 模型懒加载缓存分发器与 `modelCacheStats` |
-| asset/model/stl_model.h | [asset/model/stl_model.md](asset/model/stl_model.md) | **T4 反哺**：STL 模型加载 `engine::asset::stl_model`（ASCII/二进制自动识别、`load`/`compute_bounds`、失败返回 false + error），header-only |
+| asset/model/stl_model.h | [asset/model/stl_model.md](asset/model/stl_model.md) | **2 期 T1 升格**：STL 正式层 `stlDocument` / `parse_stl` / `stlModel : public model`（进枚举与分发器路由）+ 1 期兼容层 `stl_model`（接口零变化，`load` 转调 `parse_stl`） |
 
 分支内没有散落的根层头文件，也没有聚合入口头文件（**不建 `ecs.h`**）。
 
@@ -106,8 +106,9 @@ asset/model/（include/engine/asset/model/）：
 | src/engine/asset/model/obj_model.cpp | asset 实现 | OBJ 文本解析与内容装配 |
 | src/engine/asset/model/pmx_model.cpp | asset 实现 | PMX 2.0/2.1 二进制解析、目录组装配与纹理基目录计算 |
 | src/engine/asset/model/pmx_texture.cpp | asset 纯实现 TU | PMX 贴图路径解析与 stb 图像解码；声明在 `pmx_model.h`，手册单独成册 |
+| src/engine/asset/model/stl_model.cpp | asset 实现 | 2 期 T1 新增：STL ASCII/二进制解析（`parse_stl`）、`stlModel` 非内联部分与 1 期兼容层 `stl_model::load` 的转调实现 |
 | src/engine/asset/model/model_dispatcher.cpp | asset 实现 | 模型懒加载缓存、LRU、预算、统计与路由 |
-| src/engine/CMakeLists.txt | 构建脚本 | `mylib_add_library(NAME engine ... DEPENDS rhi message runtime parser)`——**r4 起 +runtime**（线程池/内存令牌/注册表实现）；r5 起源列表追加 `ecs/{storage,view,system,world}.cpp`；asset/model 起追加 7 个源（含 `pmx_texture.cpp`）并携带 `parser` 依赖；**r3 SDL2 门禁**（`find_package(SDL2 QUIET)`，`SDL2::SDL2` 在场才编入 `ui_canvas_bridge.cpp` 并 PUBLIC 定义 `MYLIB_ENGINE_HAS_UI_BRIDGE=1`，缺失告警降级；SDL2 仅 PRIVATE 头路径不进链接接口）；按符号面补链口径逐个补链已存在的 rhi 后端，`glfw3` 找到才定义 `USE_GLFW`（与 `mylib_rhi_opengl` 条件严格一致） |
+| src/engine/CMakeLists.txt | 构建脚本 | `mylib_add_library(NAME engine ... DEPENDS rhi message runtime parser)`——**r4 起 +runtime**（线程池/内存令牌/注册表实现）；r5 起源列表追加 `ecs/{storage,view,system,world}.cpp`；asset/model 起追加 7 个源（含 `pmx_texture.cpp`），2 期 T1 再追加 `stl_model.cpp`（共 8 个），并携带 `parser` 依赖；**r3 SDL2 门禁**（`find_package(SDL2 QUIET)`，`SDL2::SDL2` 在场才编入 `ui_canvas_bridge.cpp` 并 PUBLIC 定义 `MYLIB_ENGINE_HAS_UI_BRIDGE=1`，缺失告警降级；SDL2 仅 PRIVATE 头路径不进链接接口）；按符号面补链口径逐个补链已存在的 rhi 后端，`glfw3` 找到才定义 `USE_GLFW`（与 `mylib_rhi_opengl` 条件严格一致） |
 | tests/engine/CMakeLists.txt | 衍生构建脚本 | find_package(glm CONFIG)，建 test_coordinate 测试目标并 add_test；glm 缺失时告警跳过，不阻断全仓配置。r2 另建 test_context_spike（原始 API 探针）与 test_context_host（按符号面补链全部已构建后端）；r3 建 test_ui_canvas_bridge（SDL2+ui 目标+OpenGL/GLEW 门禁，WHOLE_ARCHIVE ui 后端 + SDL2_image/ttf 兼容式链接，`add_test` WORKING_DIRECTORY=build）；r4 建 test_engine_runtime（**创建条件与补链条件对齐**：SDL2 有而 ui 后端/OpenGL/GLEW 不齐则整体跳过目标含 add_test，理由见脚本内【P2-2 修复】注释；DEPS +runtime，桥接条目符号按 bridge 先例携带 ui/SDL/GL 链接面）；r5 建 **test_ecs（无条件创建、8 金标纯 CPU 无门禁）**——第 ⑧ 例触达 `engine_registry.o`，桥接源在场时该对象引用 uiCanvasBridge 符号，故按 test_engine_runtime 先例**条件携带 ui/SDL/GL 链接面**（partial-UI 构型会链接失败，主说明见 §5.3、§9 一句带过） |
 | tests/engine/test_coordinate.cpp | 衍生验收测试 | 5 组验收项：叉积口径、两后端投影与 glm 对照、投影往返、相机默认轴、rhi 场景层符合性 |
 | tests/engine/test_context_spike.cpp | r2 实测探针 | 5 用例：GL 独立不共享 / share group 共享 / 线程独占；DX12 双 device 同适配器 / 单 device 双交换链 |
@@ -143,7 +144,7 @@ r1 坐标层仍为 header-only（不建 target、编译不产生链接产物）�
 | [core/orbit_camera.md](core/orbit_camera.md) | T4 orbit 相机：状态口径、orbit/zoom/pan 数学、矩阵产出与拾取衔接 |
 | [core/pick_math.md](core/pick_math.md) | T4 取点纯数学：射线/平面求交、`plane_error` 精度口径（≤ 1e-3 m）、§4.8 边界 |
 | [core/depth_backproject.md](core/depth_backproject.md) | T4 深度反投影：针孔内参、光学系坐标口径、无效值与采样步长 |
-| [asset/model/stl_model.md](asset/model/stl_model.md) | T4 STL 加载：ASCII/二进制识别口径、API、资产来源与许可 |
+| [asset/model/stl_model.md](asset/model/stl_model.md) | STL 解析两代接口：`stlDocument`/`parse_stl`/`stlModel`（2 期 T1 正式层）+ 兼容层、byte_size 口径、识别规则、资产来源与许可 |
 
 ## 3 文件引入方式
 
@@ -202,7 +203,7 @@ ecs/world.h
 #include <engine/core/orbit_camera.h>            // T4 orbit 相机（header-only，链 glm::glm）
 #include <engine/core/pick_math.h>               // T4 视图取点纯数学（header-only，链 glm::glm）
 #include <engine/core/depth_backproject.h>       // T4 深度→点云反投影（header-only，链 glm::glm）
-#include <engine/asset/model/stl_model.h>        // T4 STL 模型加载（header-only，纯标准库）
+#include <engine/asset/model/stl_model.h>        // STL 正式层 + 兼容层（2 期 T1；**须链 mylib_engine**）
 ```
 
 ## 4 公共约定
@@ -535,11 +536,11 @@ ctest `tests/engine` **6/6 全过**（游戏引擎基建 r1–r5 全阶段收口
 
 ## 10 asset 模型层（模型解析与分发）
 
-> 适用范围：include/engine/asset/model/ + src/engine/asset/model/（6 头 + 7 源，同编 `mylib_engine`，纯 CPU 无 SDL/GUI 门禁）；6 个头文件各成一本手册，`pmx_texture.cpp` 无独立头文件，按纯实现 TU 单独成册，交叉链接见 §10.3。
+> 适用范围：include/engine/asset/model/ + src/engine/asset/model/（6 头 + 8 源，同编 `mylib_engine`，纯 CPU 无 SDL/GUI 门禁）；6 个头文件各成一本手册，`pmx_texture.cpp` 无独立头文件，按纯实现 TU 单独成册，交叉链接见 §10.3。
 
 ### 10.1 模块定位
 
-模型层 = **engine 自研 3D 模型解析**（glTF/GLB、OBJ、PMX 2.0/2.1；D11：模型层**零 rhi 依赖**，不复用 `rhi/asset` 任何加载器，glTF 的 JSON 走自研 `parser::json::json_value` 不用 nlohmann，D12）+ **懒加载共享缓存分发器** `engine::asset::modelDispatcher`——对外只发**非拥有裸指针**，缓存以 `unique_ptr` 持有模型唯一实例，多外部实例经**同一分发器实例**共享同一份实际模型（同 key 恒同指针），跨分发器实例不共享（D2/D8）；借出计数 + LRU + 字节预算（默认 512 MiB，`0` = 不限制，D5）、单锁锁内含加载（D9）、编译期固定路由表（D7）、弱一致观测面 `modelCacheStats`。基类 `model` 只存「格式 + 规范化路径」，格式内容只在派生类（`gltfModel` / `objModel` / `pmxModel` + 目录组 `pmxGroupModel`，D14：`format=pmx` + 目录 = 一个缓存条目）。`rhi/asset` 的加载器/缓存三头（`asset_manager.h`/`gltf_loader.h`/`rhi_asset_tests.h`）已加 deprecated 头注——职责移交本层，代码不删不迁，「rhi/asset 退役」另立 backlog（D11）。
+模型层 = **engine 自研 3D 模型解析**（glTF/GLB、OBJ、PMX 2.0/2.1、STL；D11：模型层**零 rhi 依赖**，不复用 `rhi/asset` 任何加载器，glTF 的 JSON 走自研 `parser::json::json_value` 不用 nlohmann，D12）+ **懒加载共享缓存分发器** `engine::asset::modelDispatcher`——对外只发**非拥有裸指针**，缓存以 `unique_ptr` 持有模型唯一实例，多外部实例经**同一分发器实例**共享同一份实际模型（同 key 恒同指针），跨分发器实例不共享（D2/D8）；借出计数 + LRU + 字节预算（默认 512 MiB，`0` = 不限制，D5）、单锁锁内含加载（D9）、编译期固定路由表（D7）、弱一致观测面 `modelCacheStats`。基类 `model` 只存「格式 + 规范化路径」，格式内容只在派生类（`gltfModel` / `objModel` / `pmxModel` + 目录组 `pmxGroupModel`，D14：`format=pmx` + 目录 = 一个缓存条目；2 期 T1 起 `stlModel`，`format=stl`）。`rhi/asset` 的加载器/缓存三头（`asset_manager.h`/`gltf_loader.h`/`rhi_asset_tests.h`）已加 deprecated 头注——职责移交本层，代码不删不迁，「rhi/asset 退役」另立 backlog（D11）。
 
 ### 10.2 依赖树（头文件内部引入）
 
@@ -547,25 +548,26 @@ ctest `tests/engine` **6/6 全过**（游戏引擎基建 r1–r5 全阶段收口
 model_format.h        — modelFormat 枚举 + from_extension / to_string（仅 STL）
 model.h               — 基类 model（格式 + 规范化路径，非拷贝非移动、byte_size 纯虚）
 ├── model_format.h + <cstddef>/<string>
-gltf_model.h / obj_model.h / pmx_model.h — 三派生类 + 各自内容结构 + parse_* 入口
+gltf_model.h / obj_model.h / pmx_model.h / stl_model.h — 四派生类 + 各自内容结构 + parse_* 入口
 ├── model.h + mylib/result.hpp + STL（内容结构为 engine 自有轻量布局；**零 rhi、零 parser 进头**）
+├── stl_model.h 另含 1 期兼容层：struct stl_triangle + class stl_model（接口零变化，load 实现已移入 TU）
 └── pmx_model.h 另含 T9：pmxImage / resolve_pmx_texture_path / load_pmx_texture（贴图路径与解码契约）
 model_dispatcher.h    — 分发器 modelDispatcher + 观测面 modelCacheStats（cacheEntry 头内完整定义）
 ├── mylib/result.hpp + <atomic>/<cstddef>/<cstdint>/<list>/<memory>/<mutex>/
 │   <string>/<string_view>/<unordered_map>
 └── class model; enum class modelFormat : uint32_t;   ← 前置声明（不 include model.h / model_format.h）
 
-src/engine/asset/model/*.cpp（7 个实现 TU）
+src/engine/asset/model/*.cpp（8 个实现 TU）
 ├── gltf_model.cpp → parser/json/json_value（自研 JSON，D12；只进本 TU，不进头）
-├── obj_model.cpp / pmx_model.cpp → file/file.hpp（宽路径读取，中文路径 UTF-8 安全，D16）
+├── obj_model.cpp / pmx_model.cpp / stl_model.cpp → file/file.hpp（宽路径读取，中文路径 UTF-8 安全，D16）
 ├── pmx_texture.cpp → stb_image.h + file/file.hpp（内存解码与宽路径读取；stb 符号 TU 内私有）
-├── model_dispatcher.cpp → 三派生类头 + file/path.hpp（cwd 现场绝对化）+ message/print.hpp
-└── 7 个 TU 经 mylib_engine 携带 parser 依赖（D12：engine DEPENDS = rhi message runtime parser）
+├── model_dispatcher.cpp → 四派生类头 + file/path.hpp（cwd 现场绝对化）+ message/print.hpp
+└── 8 个 TU 经 mylib_engine 携带 parser 依赖（D12：engine DEPENDS = rhi message runtime parser）
 ```
 
 **对外入口一行速查：**
 
-- 解析入口（各派生类头）：`parse_gltf(path)` / `parse_obj(path)` / `parse_pmx(path)` / `parse_pmx_group(path)` → `mylib::result<对应内容/模型>`，错误详情进 message；**loader 禁止回调 `modelDispatcher` 公开接口**（锁内重入 = 死锁）。
+- 解析入口（各派生类头）：`parse_gltf(path)` / `parse_obj(path)` / `parse_pmx(path)` / `parse_pmx_group(path)` / `parse_stl(path)` → `mylib::result<对应内容/模型>`，错误详情进 message；**loader 禁止回调 `modelDispatcher` 公开接口**（锁内重入 = 死锁）。
 - 分发器（`model_dispatcher.h`）：`acquire(path, format) → result<model*>`、`release(model*) → result<void>`、`unload(path, format) → result<void>`、`clear() → size_t`、`set_budget(size_t)`、`stats() → modelCacheStats`；每次 `acquire` 成功必须恰好配对一次 `release`（跨帧/跨系统持有必须重新 acquire，不缓存裸指针）。
 
 ### 10.3 模块分工速查
@@ -579,5 +581,6 @@ src/engine/asset/model/*.cpp（7 个实现 TU）
 | PMX 解析与内容结构（单模型 / 目录组） | asset/model/pmx_model.h | `parse_pmx` / `parse_pmx_group` / `pmxModel::document` / `pmxGroupModel::member` / `texture_base_dir` | [asset/model/pmx_model.md](asset/model/pmx_model.md) |
 | PMX 主贴图路径解析与 RGBA8 解码 | asset/model/pmx_model.h（声明） + src/engine/asset/model/pmx_texture.cpp（实现） | `resolve_pmx_texture_path` / `load_pmx_texture` | [asset/model/pmx_texture.md](asset/model/pmx_texture.md) |
 | 懒加载共享缓存分发器 | asset/model/model_dispatcher.h | `acquire` / `release` / `unload` / `clear` / `set_budget` / `stats` | [asset/model/model_dispatcher.md](asset/model/model_dispatcher.md) |
+| STL 解析与内容结构（2 期 T1 升格为正式格式） | asset/model/stl_model.h | `parse_stl` / `stlModel::document` / `stlDocument` / 兼容层 `stl_model::load` | [asset/model/stl_model.md](asset/model/stl_model.md) |
 
-构建：7 个 `.cpp` 已编入 `mylib_engine`（`src/engine/CMakeLists.txt` SOURCES 包含 `pmx_texture.cpp`，DEPENDS 为 `rhi message runtime parser`）；使用方按需包含 `engine/asset/model/` 下的头并链接 `mylib_engine`。
+构建：8 个 `.cpp` 已编入 `mylib_engine`（`src/engine/CMakeLists.txt` SOURCES 包含 `pmx_texture.cpp` 与 2 期 T1 新增的 `stl_model.cpp`，DEPENDS 为 `rhi message runtime parser`）；使用方按需包含 `engine/asset/model/` 下的头并链接 `mylib_engine`。

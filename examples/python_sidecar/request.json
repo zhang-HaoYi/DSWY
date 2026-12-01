@@ -4,6 +4,6 @@
   "entry": "announce.py",
   "python": "3.12",
   "requirements": "requirements.txt",
-  "models": ["models/robot.stl"],
+  "models": ["models/cup.pmx"],
   "packages": []
 }

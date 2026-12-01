@@ -20,7 +20,7 @@
 |---|---|---|
 | [./model.md](./model.md) | 模型基类（格式 + 位置） | `model::format()` 存取的就是本枚举值 |
 | [./model_dispatcher.md](./model_dispatcher.md) | 懒加载共享缓存分发器 | 缓存 key = `(规范化路径, modelFormat)`（D10）；`format == unknown` 时经 `from_extension` 推断；内部路由表以本枚举为键（D7） |
-| [./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md) | 各格式内容派生类 | 路由表把 `gltf/glb` 指向 glTF 解析、`obj` 指向 OBJ 解析、`pmx` 指向 PMX 解析（文件=单模型、目录=组）；`fbx/dae` 无派生类 |
+| [./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md) / [./stl_model.md](./stl_model.md) | 各格式内容派生类 | 路由表把 `gltf/glb` 指向 glTF 解析、`obj` 指向 OBJ 解析、`pmx` 指向 PMX 解析（文件=单模型、目录=组）、`stl` 指向 STL 解析（2 期 T1）；`fbx/dae` 无派生类 |
 | [../README.md](../../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
 
 设计要点：
@@ -69,6 +69,7 @@ enum class modelFormat : uint32_t {
     fbx,          // r1 占位：acquire 返回 unsupported（r2 扩展点）
     dae,          // r1 占位：acquire 返回 unsupported（r2 扩展点）
     pmx,          // .pmx（第四轮 D13 新增，追加末位不改既有值）：文件=单模型；目录=模型组（D14）
+    stl,          // .stl（2 期 T1 新增，追加末位不改既有值）：三角形汤单模型（stl_model.h）
 };
 
 }
@@ -82,9 +83,11 @@ enum class modelFormat : uint32_t {
 | `obj` | `.obj` | 可用（T3 起有 `objModel` 派生类） |
 | `fbx` | `.fbx` | **占位**：不建类头，`acquire` → `unsupported`（先于文件存在性检查） |
 | `dae` | `.dae` | **占位**：同上 |
-| `pmx` | `.pmx`（**第四轮 D13 追加，末位 = 6**，既有值/顺序不动） | 可用（T3 后半起有 `pmxModel` / `pmxGroupModel`：文件=单模型、目录=模型组 D14，见 [pmx_model.md](./pmx_model.md)） |
+| `pmx` | `.pmx`（**第四轮 D13 追加**） | 可用（T3 后半起有 `pmxModel` / `pmxGroupModel`：文件=单模型、目录=模型组 D14，见 [pmx_model.md](./pmx_model.md)） |
+| `stl` | `.stl`（**2 期 T1 追加，末位 = 7**，既有值/顺序不动） | 可用（`stlModel`：三角形汤单模型，见 [stl_model.md](./stl_model.md)；1 期 header-only `class stl_model` 保留为兼容封装） |
 
 - 底层类型 `uint32_t`，`unknown = 0` 固定为零值（默认构造 / 零初始化即「未识别」）。
+- **枚举末位 = `stl`**：分发器 §5.6 第 2 级「format 超出枚举范围」的上限判断写死为末位值（acquire/unload 两处），**新增格式值必须同步**，否则新值会被误判 `unsupported`（方案 §5 风险项）。
 - 枚举外的值（如 `static_cast<modelFormat>(99)`）不产生未定义行为于本模块两个函数：`to_string` 兜底 `"unknown"`；`from_extension` 只产枚举内值。
 - **显式传入格式不做内容探测**：分发器只有在 `format == unknown` 时才调 `from_extension`（§5.1 末句）；显式传 `gltf` 就按 gltf 路由，即使扩展名写的是 `.obj`。
 
@@ -95,8 +98,8 @@ enum class modelFormat : uint32_t {
 | 项 | 口径 |
 |---|---|
 | 参数 | `ext` —— 扩展名，**带不带前导 `.` 都行**（`.gltf` / `gltf`；前导 `.` 可为一个或多个，`..gltf` 同价） |
-| 返回 | 识别结果裸枚举：`gltf` / `glb` / `obj` / `fbx` / `dae` / `pmx`；无法识别 → `unknown` |
-| 大小写 | **ASCII 大小写不敏感**（实现先转小写再查表）：`.GLTF` / `.Gltf` / `.glb` / `.PMX` / `.PmX` 均识别 |
+| 返回 | 识别结果裸枚举：`gltf` / `glb` / `obj` / `fbx` / `dae` / `pmx` / `stl`；无法识别 → `unknown` |
+| 大小写 | **ASCII 大小写不敏感**（实现先转小写再查表）：`.GLTF` / `.Gltf` / `.glb` / `.PMX` / `.PmX` / `.STL` 均识别 |
 | 失败口径 | 空串、纯 `.`（`.` / `...`）、未登记后缀（`.ply` / `.blend` …）、含非 ASCII 字节 → `unknown`，**不抛异常、不打日志** |
 | 纯度 | 无状态纯函数，可任意并发调用 |
 
@@ -104,14 +107,14 @@ enum class modelFormat : uint32_t {
 
 1. **去前导 `.`**：循环 `remove_prefix`，吃掉一个或多个前导 `'.'`；
 2. **ASCII 转小写**：仅折叠 `A`–`Z`，其余字节原样保留；
-3. **查表**：六种已知格式字面比较（第四轮 D13 追加 `pmx`），未命中 → `unknown`。
+3. **查表**：七种已知格式字面比较（第四轮 D13 追加 `pmx`，2 期 T1 追加 `stl`），未命中 → `unknown`。
 
 ### 4.2 `std::string_view to_string(modelFormat fmt)`
 
 | 项 | 口径 |
 |---|---|
 | 参数 | 任意 `modelFormat` 值（含越界转型值） |
-| 返回 | 静态字面量视图：`"gltf"` / `"glb"` / `"obj"` / `"fbx"` / `"dae"` / `"pmx"` / `"unknown"`；**越界未知值兜底 `"unknown"`** |
+| 返回 | 静态字面量视图：`"gltf"` / `"glb"` / `"obj"` / `"fbx"` / `"dae"` / `"pmx"` / `"stl"` / `"unknown"`；**越界未知值兜底 `"unknown"`** |
 | 生命周期 | 指向静态存储期字面量，**无分配、无需释放、可长存** |
 | 纯度 | 无状态纯函数，可任意并发调用 |
 
@@ -157,8 +160,9 @@ acquire(path, fmt)
 | `".fbx"` / `".FBX"` | `fbx`（占位格式，识别≠可用，acquire 仍 unsupported） |
 | `".dae"` | `dae`（同上） |
 | `".pmx"` / `"pmx"` / `".PMX"` / `".PmX"` | `pmx`（D13 追加；识别→可用，T4 路由到 `parse_pmx`/`parse_pmx_group`） |
+| `".stl"` / `"stl"` / `".STL"` / `".Stl"` | `stl`（2 期 T1 追加；识别→可用，路由到 `parse_stl` → `stlModel`） |
 | `""`（空串）、`"."` / `"..."` | `unknown` |
-| `".ply"` / `".blend"` / `"model"`（无 `.` 后缀部分） | `unknown`（**含 `.pmx` 之外的一切未登记后缀**，未知后缀口径不变） |
+| `".ply"` / `".blend"` / `"model"`（无 `.` 后缀部分） | `unknown`（**含 `.pmx`/`.stl` 之外的一切未登记后缀**，未知后缀口径不变） |
 | `".GLTF "`（带空白） | `unknown`（**不做空白修剪**，如实按字面比较） |
 
 ## 6. 验收点对照（计划 §8 T1）
@@ -172,13 +176,14 @@ T1 验收点原文：枚举 / `from_extension`（**大小写不敏感**）/ `to_
 | `from_extension("gltf")` → `gltf` | 不带前导点同样识别 | §4.1 参数行 |
 | `from_extension(".GLTF")` → `gltf` | ASCII 大小写不敏感（先转小写再查表） | §4.1 大小写行 + §5.1 并排表 |
 | 未知后缀（如 `".ply"` / 空串 / 纯 `.`） → `unknown` | 表未命中一律 `unknown`，不抛异常 | §4.1 失败口径行 + §5.3 样例表 |
-| `to_string` 六值全映射 | `"gltf"/"glb"/"obj"/"fbx"/"dae"/"unknown"` | §4.2 |
+| `to_string` 七值全映射 | `"gltf"/"glb"/"obj"/"fbx"/"dae"/"pmx"/"stl"/"unknown"` | §4.2 |
 | **（D13 追加）枚举末位 `pmx` = 6，既有值不动** | §3 枚举表 `pmx` 行 | 头注「语义要点」第 1 条 + §3 |
 | **（D13 追加）`from_extension(".pmx"/"pmx"/".PMX"/".PmX")` → `pmx`** | 查表追加 `pmx` 键，大小写口径与其余键一致 | §4.1 返回行/三步③ + §5.3 样例表 |
 | **（D13 追加）`to_string(modelFormat::pmx)` → `"pmx"`** | switch 追加 case | §4.2 |
 | **（D13 追加）未知后缀仍 → `unknown`（回归不变）** | 表仅追加 `pmx` 一键，其余键与兜底不动 | §4.1 + §5.3 |
+| **（2 期 T1 追加）枚举末位 `stl` = 7，既有值不动；`from_extension(".stl"/"stl"/".STL"/".Stl")` → `stl`；`to_string(stl)` → `"stl"`** | §3 枚举表 `stl` 行 + §4.1 三步③ + §4.2 + §5.3 | 单测 `stl.format_and_route` |
 
-配套测试：计划 T6 用例 `format.route_and_unknown_fallback`（unknown 扩展名兜底含大小写 + fbx/dae unsupported）与 `error.code_table`（§5.6 第 3 级分支）会在 `tests/engine/test_model_dispatcher.cpp` 覆盖本模块（本轮 T1 不建测试文件，测试随 T6 落地）。
+配套测试：`tests/engine/test_model_dispatcher.cpp` 的 `format.route_and_unknown_fallback`（unknown 扩展名兜底含大小写 + fbx/dae unsupported）与 `error.code_table`（§5.6 第 3 级分支）覆盖本模块基线；2 期 T1 起另由 `stl.format_and_route` 覆盖 `stl` 值（`.stl`/`stl`/`.STL`/`.Stl` → `stl`、`to_string(stl) == "stl"`、`stl` 排在 `pmx` 之后）。
 
 ## 7. 常见问题
 

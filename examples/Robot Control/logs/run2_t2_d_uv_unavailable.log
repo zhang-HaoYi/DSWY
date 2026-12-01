@@ -1,0 +1,16 @@
+[36812] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[23:04:14.197] [INF] Robot Control 主程序 T5 启动（rocore）
+[23:04:14.198] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[23:04:14.198] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[23:04:14.198] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[23:04:14.202] [INF] [run] 启动顺序（子先父后）: python_sidecar
+[23:04:14.204] [INF] [run] env 探测开始（先探测后创建）: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12  request.python=3.12  venv目录=不存在
+[36812] [31m|ERR|<Python_UV> uv路径不存在且无法自动发现[37m
+[23:04:16.792] [INF] [run] env 探测1 uv 可调用: FAIL | PATH 未发现 uv 且未 python::set_uv_path
+[23:04:16.793] [INF] [run] env 探测2 venv python 可执行: SKIP | ① FAIL，跳过
+[23:04:16.793] [INF] [run] env 探测3 版本匹配 request.python: SKIP | ① FAIL，跳过
+[23:04:16.793] [INF] [run] env 探测4 uv 侧 pip 可用: SKIP | ① FAIL，跳过
+[23:04:16.793] [INF] [run] 启动失败 [python_sidecar]: uv 不可用（env 探测① FAIL，PATH 未发现 uv 且未 python::set_uv_path）；不尝试创建 venv
+[23:04:16.793] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+[36812] [32m|INF|[37m<uid_manager> 析构
+[0m

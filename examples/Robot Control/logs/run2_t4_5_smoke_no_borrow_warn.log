@@ -1,0 +1,226 @@
+[42320] [32m|INF|[37m<Language> 璇█绠＄悊鍣ㄥ垵濮嬪寲瀹屾垚锛岄粯璁よ瑷€锛氫腑鏂?
+[15:50:27.233] [INF] Robot Control 涓荤▼搴?T5 鍚姩锛坮ocore锛?
+[15:50:27.233] [INF] argv0=E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[15:50:27.233] [INF] [run] 鍖呮牴: E:\鏂囨。\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[15:50:27.233] [INF] [run] Job Object: 宸插垱寤?KILL_ON_JOB_CLOSE)
+[15:50:27.233] [INF] [run] 瀛樻椿鎺㈡祴绐楀彛: 1500ms
+[15:50:27.234] [INF] [run] 鍚姩椤哄簭锛堝瓙鍏堢埗鍚庯級: ext_node_demo -> sim_robot_node
+[15:50:27.251] [INF] [run] 宸插垎閰嶇嫭绔嬫帶鍒跺彴绐楀彛 (CREATE_NEW_CONSOLE): ext_node_demo pid=4612
+[15:50:28.759] [INF] [run] ready 鍒ゅ畾 [瀛樻椿]: 鍖?ext_node_demo pid=4612 绛夊緟 1500ms 鏈€€鍑?鈫?READY [job]
+[15:50:28.759] [INF] [run] 宸插惎鍔ㄥ寘 ext_node_demo (exe) pid=4612 [job]
+[15:50:28.786] [INF] [run] 宸插垎閰嶇嫭绔嬫帶鍒跺彴绐楀彛 (CREATE_NEW_CONSOLE): sim_robot_node pid=43276
+[15:50:30.291] [INF] [run] ready 鍒ゅ畾 [瀛樻椿]: 鍖?sim_robot_node pid=43276 绛夊緟 1500ms 鏈€€鍑?鈫?READY [job]
+[15:50:30.291] [INF] [run] 宸插惎鍔ㄥ寘 sim_robot_node (exe) pid=43276 [job]
+[15:50:30.291] [INF] [run] 2 涓寘鍏ㄩ儴鍚姩鎴愬姛锛岀户缁繘鍏?GUI
+[15:50:30.292] [INF] 閰嶇疆: 宸插姞杞?config/robot_control.json
+[15:50:30.292] [INF] 缁勬挱: 239.255.42.97:14550  fixed_frame=map  ui_refresh_hz=30  log_level=info
+[15:50:30.292] [INF] 鏁版嵁婧? REAL 璁㈤槄 (搂4.4 鍙岃建)  | MOCK(4.9) src/ui/mock_data.h - T5 swaps to real subscription
+[42320] [32m|INF|[37m<Thread_pool> 绾跨▼姹犲垵濮嬪寲鎴愬姛锛屽綋鍓嶆牳蹇冪嚎绋嬫暟32锛屾渶澶х嚎绋嬫暟64锛屼翰鍜屾€у凡鍚敤
+[42320] [32m|INF|[37m<Network> Network subsystem initialized
+[42320] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[42320] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:11691
+[42320] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[42320] [32m|INF|[37m<MulticastDiscovery> 鍚姩锛岀粍鎾湴鍧€: 239.255.42.97:14550
+[15:50:30.509] [INF] node=robot_control_ui 宸插惎鍔紝缁勬挱鍙戠幇 239.255.42.97:14550
+[15:50:30.510] [INF] 缁勬挱杞借嵎 transport 宸插惎鐢紙搂4.4 鍒嗙墖/閲嶇粍锛夛紝澶ф暟鎹瘽棰樿蛋缁勬挱
+[15:50:30.510] [INF] [bridge] 宸插缓绔?11 涓闃咃紙JSON 杞細odom/battery/tf/heartbeat/hello锛涗簩杩涘埗杞細scan/pointcloud/depth/map/costmap/path锛?
+[15:50:30.510] [INF] theme_manager 宸叉樉寮忓垵濮嬪寲锛堝唴缃?涓婚锛岄粯璁?Fluent Light锛?
+[42320] [32m|INF|[37m<SDL2> SDL2 寮€濮嬪垵濮嬪寲
+[42320] [32m|INF|[37m<SDL2> SDL2 鍒濆鍖栨垚鍔?
+[42320] [32m|INF|[37m<SDL2_Window> 鑾峰彇Windows鍘熺敓绐楀彛鍙ユ焺鎴愬姛
+[42320] [32m|INF|[37m<SDL2_Window> 鍒涘缓绐楀彛鎴愬姛
+[42320] [32m|INF|[37m<OpenGL_Context> 寮€濮嬪垵濮嬪寲OpenGL涓婁笅鏂囷紙缁戝畾澶栭儴绐楀彛锛?..
+[42320] [32m|INF|[37m<OpenGL_Context> OpenGL淇℃伅:
+[42320] [32m|INF|[37m  - 鍘傚晢: ATI Technologies Inc.
+[42320] [32m|INF|[37m  - 娓叉煋鍣? AMD Radeon(TM) 610M
+[42320] [32m|INF|[37m  - 鐗堟湰: 4.6.0 Core Profile Context 26.11.2.261112
+[42320] [32m|INF|[37m  - GLSL鐗堟湰: 4.60
+[42320] [33m|WAR|<OpenGL_Context> 鏄惧瓨: GL_NVX_gpu_memory_info 涓嶅彲鐢紙闈?NVIDIA 椹卞姩鎴栨墿灞曡绂侊級锛孨VX 鍙ｅ緞璇婃柇璺宠繃[37m
+[42320] [32m|INF|[37m<GL_VRAM> 涓婁笅鏂囪韩浠藉揩鐓? renderer="AMD Radeon(TM) 610M" luid=涓嶅彲鐢?(via 鍚庣画鎸夋覆鏌撳櫒鍚嶇О鍖归厤 DXGI 閫傞厤鍣?
+[42320] [32m|INF|[37m<OpenGL_Context> OpenGL涓婁笅鏂囧垵濮嬪寲鎴愬姛
+[42320] [32m|INF|[37m<RHI_UI_Renderer> 鐫€鑹插櫒鍒濆鍖栨垚鍔?
+[42320] [32m|INF|[37m<RHI_UI_Renderer> SDF 鐫€鑹插櫒鍒濆鍖栨垚鍔?
+[42320] [32m|INF|[37m<RHI_UI_Renderer> SDF 鏂囨湰鐫€鑹插櫒鍒濆鍖栨垚鍔?
+[42320] [32m|INF|[37m<RHI_Device> 璁惧鍒濆鍖栧畬鎴?
+[42320] [32m|INF|[37m<UI_Scene> 杩涘叆鍦烘櫙: 
+[15:50:30.907] [INF] 绐楀彛宸插垱寤? 1280x800 backend=rhi/opengl native_id=1
+[15:50:30.907] [INF] [tool] active tool -> Move Camera
+[15:50:30.909] [INF] [tab] left page -> rviz
+[15:50:30.909] [INF] [tab] right page -> rviz
+[15:50:30.909] [INF] five_zone_ui built, REAL(4.4) mcast bin: scan10Hz/cloud5Hz/depth5Hz/map1Hz | http json: odom20Hz
+[15:50:30.909] [INF] [model] 妯″瀷鏉ユ簮: 鏍瑰寘澹版槑  鏍瑰寘=sim_robot_node  models[0]=models/robot.stl
+[15:50:30.909] [INF] [model] 妯″瀷鏉ユ簮: 鏍瑰寘澹版槑  璺緞: E:\鏂囨。\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\sim_robot_node\models/robot.stl
+[15:50:30.970] [INF] [view] ready layers=9 robot_triangles=72 model_format=stl model_source=鏍瑰寘澹版槑 model_error=none | REAL(4.4) layers <- scan/pointcloud/depth/map/costmap/path (udp_mcast fragments)
+[42320] [32m|INF|[37m<RHI_Font> fill_glyph 棣栨: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+[15:50:31.059] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":5567820}
+[15:50:31.060] [INF] 缁勬挱鍙戠幇 peer(1): ext_node_demo[subs:robot_control/odom,robot_control/shutdown,]
+[E][2026-12-01 15:50:31.198][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___CC_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___WT_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___RD_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __AC_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __CA_CONN__
+[E][2026-12-01 15:50:31.199][operator ()] [cc_acc] acquire failed: __CA_CONN__
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __QU_CONN__64__8__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___CC_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___WT_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___RD_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __AC_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __CA_CONN__
+[E][2026-12-01 15:50:31.199][operator ()] [cc_acc] acquire failed: __CA_CONN__
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __QU_CONN__64__8__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___CC_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___WT_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___RD_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __AC_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __CA_CONN__
+[E][2026-12-01 15:50:31.199][operator ()] [cc_acc] acquire failed: __CA_CONN__
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __QU_CONN__64__8__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___CC_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___WT_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateSemaphore[5]: _cond_sem__waiter_cond___RD_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __AC_CONN__GAMEPP-IPC-OVERLAY
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __CA_CONN__
+[E][2026-12-01 15:50:31.199][operator ()] [cc_acc] acquire failed: __CA_CONN__
+[E][2026-12-01 15:50:31.199][operator ()] fail CreateFileMapping[5]: __QU_CONN__64__8__GAMEPP-IPC-OVERLAY
+[15:50:31.262] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":0,"seq":91,"status":"ok","t":5568148}
+[15:50:31.291] [INF] [smoke] 鎺ㄥ叆 SDL_MOUSEMOTION (640,400)
+[15:50:31.406] [INF] [smoke] click left tab 鍩烘湰 at (40,58)
+[15:50:31.407] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (40,58) clicks=1
+[15:50:31.407] [INF] [tab] left page -> Basic
+[15:50:31.519] [INF] [smoke] click left tab rviz at (108,58)
+[15:50:31.520] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (108,58) clicks=2
+[15:50:31.520] [INF] [tab] left page -> rviz
+[15:50:31.525] [INF] [smoke] verify left_page=1 (expect 1)
+[15:50:31.640] [INF] [smoke] click right tab 蹇嵎鎸囦护 at (1144,58)
+[15:50:31.641] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (1144,58) clicks=3
+[15:50:31.641] [INF] [tab] right page -> Quick Cmds
+[15:50:31.648] [INF] [smoke] verify right_page=2 (expect 2)
+[15:50:31.752] [INF] [smoke] click quick cmd 鍥炲厖鐢电偣 at (1120,121)
+[15:50:31.753] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (1120,121) clicks=4
+[15:50:31.753] [TX] topic=/robot_control/quick_cmd payload={"action":"goto_dock","arg":"","node":"robot_control_ui","seq":1}
+[15:50:31.754] [INF] [tx] quick_cmd goto_dock -> {"action":"goto_dock","arg":"","node":"robot_control_ui","seq":1}
+[15:50:31.843] [RX] topic=/robot_control/hello node=ext_node_demo payload={"node":"ext_node_demo","rx_odom":43,"seq":4,"t":5568733,"text":"hello from third-party node"}
+[15:50:31.853] [INF] [smoke] click right tab 缁堢 at (1233,58)
+[15:50:31.854] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (1233,58) clicks=5
+[15:50:31.854] [INF] [tab] right page -> Terminal
+[15:50:31.864] [INF] [smoke] verify right_page=3 console_lines=12 (expect 3)
+[15:50:31.920] [TX] topic=/robot_control/ui_status payload={"fps":154.19725036621094,"node":"robot_control_ui","rx_heartbeat":1}
+[15:50:31.933] [TX] topic=/robot_control/ui_status payload={"frame":151,"node":"robot_control_ui","seq":2,"t":5568821}
+[15:50:31.933] [INF] 缁勬挱鍙戠幇 peer(2): ext_node_demo[subs:robot_control/odom,robot_control/shutdown,], sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[15:50:31.991] [INF] [smoke] click right tab rviz at (1066,58)
+[15:50:31.992] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (1066,58) clicks=6
+[15:50:31.992] [INF] [tab] right page -> rviz
+[15:50:32.105] [INF] [smoke] click grid checkbox Default Light at (1146,273) row_idx=7
+[15:50:32.105] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (1146,273) clicks=7
+[15:50:32.105] [INF] [grid] select row=Default Light
+[15:50:32.106] [INF] [grid] value changed row=Default Light -> false (mock)
+[15:50:32.209] [INF] [smoke] click grid arrow Map at (986,299) row_idx=8
+[15:50:32.210] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (986,299) clicks=8
+[15:50:32.210] [INF] [grid] select row=Map
+[15:50:32.210] [INF] [grid] collapse row=Map
+[15:50:32.275] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":1,"rx_ui_status":2,"seq":139,"status":"ok","t":5569153}
+[15:50:32.329] [INF] [smoke] click tool 2D Nav Goal at (410,87)
+[15:50:32.330] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (410,87) clicks=9
+[15:50:32.330] [INF] [tool] active tool -> 2D Nav Goal
+[15:50:32.330] [INF] [tool] view tool -> 2D Nav Goal
+[15:50:32.432] [INF] [smoke] click tool Set Home at (526,87)
+[15:50:32.432] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (526,87) clicks=10
+[15:50:32.432] [INF] [tool] active tool -> Set Home
+[15:50:32.432] [INF] [tool] view tool -> Set Home
+[15:50:32.517] [INF] [smoke] click grid arrow Map (restore) at (986,299)
+[15:50:32.517] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (986,299) clicks=11
+[15:50:32.518] [INF] [grid] expand row=Map
+[15:50:32.545] [INF] [smoke] click tool Move Camera at (63,87)
+[15:50:32.545] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (63,87) clicks=12
+[15:50:32.545] [INF] [tool] active tool -> Move Camera
+[15:50:32.546] [INF] [tool] view tool -> Move Camera
+[15:50:32.572] [INF] [smoke] drag in view (595,440) -> (675,470)
+[15:50:32.573] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (595,440) clicks=13
+[15:50:32.579] [INF] [smoke] verify camera yaw=-0.066667 distance=12.000000 (orbit drag applied)
+[15:50:32.598] [INF] [smoke] wheel +2 over view
+[15:50:32.599] [INF] [camera] zoom_toward cursor (px=595,440, steps=2) yaw=-0.0667 pitch=-1.1600 distance=9.2928 target=(-0.0000,0.0000,0.0000)
+[15:50:32.605] [INF] [smoke] verify zoom distance=9.292800 (wheel applied)
+[15:50:32.651] [INF] [smoke] click tool 2D Pose Estimate at (277,87)
+[15:50:32.652] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (277,87) clicks=14
+[15:50:32.652] [INF] [tool] active tool -> 2D Pose Estimate
+[15:50:32.652] [INF] [tool] view tool -> 2D Pose Estimate
+[15:50:32.657] [INF] [smoke] verify tool=2D Pose Estimate (expect 2D Pose Estimate)
+[15:50:32.706] [INF] [smoke] pick 2D Pose Estimate at (522,473)
+[15:50:32.707] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (522,473) clicks=15
+[15:50:32.707] [INF] [pick] tool=2D Pose Estimate frame=map px=(522,473) x=-0.87232 y=-1.11873 err=2.384e-07 m (limit 1e-3) t=8.249
+[15:50:32.713] [INF] [smoke] verify pose pick_count=1 (expect >= 1)
+[15:50:32.758] [INF] [smoke] click tool 2D Nav Goal at (410,87)
+[15:50:32.758] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (410,87) clicks=16
+[15:50:32.759] [INF] [tool] active tool -> 2D Nav Goal
+[15:50:32.760] [INF] [tool] view tool -> 2D Nav Goal
+[15:50:32.766] [INF] [smoke] verify tool=2D Nav Goal (expect 2D Nav Goal)
+[15:50:32.813] [INF] [smoke] pick 2D Nav Goal at (682,373)
+[15:50:32.813] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (682,373) clicks=17
+[15:50:32.814] [INF] [pick] tool=2D Nav Goal frame=map px=(682,373) x=1.54908 y=3.21754 err=0.000e+00 m (limit 1e-3) t=12.387
+[15:50:32.819] [INF] [smoke] verify nav pick_count=2 (expect >= 2)
+[15:50:32.869] [INF] [smoke] click tool Set Home (pick) at (526,87)
+[15:50:32.869] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (526,87) clicks=18
+[15:50:32.870] [INF] [tool] active tool -> Set Home
+[15:50:32.870] [INF] [tool] view tool -> Set Home
+[15:50:32.875] [INF] [smoke] verify tool=Set Home (expect Set Home)
+[15:50:32.900] [RX] topic=/robot_control/hello node=ext_node_demo payload={"node":"ext_node_demo","rx_odom":64,"seq":5,"t":5569791,"text":"hello from third-party node"}
+[15:50:32.923] [INF] [smoke] pick Set Home at (595,573)
+[15:50:32.923] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (595,573) clicks=19
+[15:50:32.923] [INF] [pick] tool=Set Home frame=map px=(595,573) x=0.00000 y=-3.10501 err=0.000e+00 m (limit 1e-3) t=6.513
+[15:50:32.923] [TX] topic=/robot_control/home_point payload={"frame":"map","node":"robot_control_ui","source":"pick_tool_set_home","w":1.0,"x":1.3625983683596132e-06,"y":-3.105008840560913,"z":0.0}
+[15:50:32.924] [INF] [tx] home_point sent: {"frame":"map","node":"robot_control_ui","source":"pick_tool_set_home","w":1.0,"x":1.3625983683596132e-06,"y":-3.105008840560913,"z":0.0}
+[15:50:32.930] [INF] [smoke] verify home pick_count=3 (expect >= 3)
+[15:50:32.936] [TX] topic=/robot_control/ui_status payload={"frame":332,"node":"robot_control_ui","seq":3,"t":5569823}
+[15:50:32.936] [INF] 缁勬挱鍙戠幇 peer(2): ext_node_demo[subs:robot_control/odom,robot_control/shutdown,], sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[15:50:33.002] [INF] [smoke] click layer checkbox Costmap at (1146,723)
+[15:50:33.003] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (1146,723) clicks=20
+[15:50:33.003] [INF] [grid] select row=Costmap
+[15:50:33.003] [INF] [layer] Costmap -> off
+[15:50:33.003] [INF] [layer] Costmap disabled
+[15:50:33.008] [INF] [smoke] verify layer costmap=off (expect off)
+[15:50:33.096] [INF] [smoke] click layer checkbox Costmap (restore) at (1146,723)
+[15:50:33.096] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=1 at (1146,723) clicks=21
+[15:50:33.097] [INF] [layer] Costmap -> on
+[15:50:33.097] [INF] [layer] Costmap enabled
+[15:50:33.105] [INF] [smoke] verify layer costmap=on (expect on)
+[15:50:33.216] [INF] [smoke] hover dropdown cell Fixed Frame at (1146,91)
+[15:50:33.243] [INF] [layout] w=1280 h=800 body_bot=774 left_bg=(0,72,230x702) right_bg=(960,72,320x702) grid=(966,78,308x692) content=(966,78,300x658) center=(230,106,730x668)
+[15:50:33.261] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","rx_home_point":1,"rx_quick_cmd":1,"rx_ui_status":3,"seq":188,"status":"ok","t":5570151}
+[15:50:33.280] [INF] [camera] before pan drag(+60,+40) yaw=-0.0667 pitch=-1.1600 distance=9.2928 target=(-0.0000,0.0000,0.0000)
+[15:50:33.280] [INF] [smoke] right-drag in view (777,328) -> (837,368)
+[15:50:33.280] [INF] 榧犳爣鐐瑰嚮宸插搷搴? button=3 at (777,328) clicks=22
+[15:50:33.287] [INF] [camera] after pan drag(+60,+40) yaw=-0.0667 pitch=-1.1600 distance=9.2928 target=(-0.8374,0.2147,0.4381)
+[15:50:33.311] [INF] [zoomprobe] before pick px=(449,473) hit=1 x=-2.72921 y=-0.15601 err=0.000e+00
+[15:50:33.311] [INF] [camera] before wheel +2 at cursor yaw=-0.0667 pitch=-1.1600 distance=9.2928 target=(-0.8374,0.2147,0.4381)
+[15:50:33.311] [INF] [smoke] wheel +2 at cursor (449,473)
+[15:50:33.312] [INF] [camera] zoom_toward cursor (px=449,473, steps=2) yaw=-0.0667 pitch=-1.1600 distance=7.1963 target=(-1.2730,0.1747,0.3170)
+[15:50:33.318] [INF] [zoomprobe] after  pick px=(449,473) hit=1 x=-2.72917 y=-0.15603 err=0.000e+00
+[15:50:33.318] [INF] [camera] after wheel +2 at cursor yaw=-0.0667 pitch=-1.1600 distance=7.1963 target=(-1.2730,0.1747,0.3170)
+[15:50:33.420] [INF] [smoke] 甯ф暟杈惧埌 420锛屾帹鍏?SDL_WINDOWEVENT_CLOSE 鏀跺熬
+[15:50:33.420] [INF] 鏀跺埌 window_close 浜嬩欢锛堝叧闂寜閽摼璺敓鏁堬級
+[42320] [32m|INF|[37m<UI_Scene> 閫€鍑哄満鏅? 
+[42320] [32m|INF|[37m<OpenGL_Context> 鍏抽棴OpenGL涓婁笅鏂?..
+[42320] [32m|INF|[37m<OpenGL_Context> OpenGL涓婁笅鏂囧凡鍏抽棴
+[42320] [32m|INF|[37m<SDL2_Window> 绐楀彛璧勬簮宸查噴鏀?
+[42320] [32m|INF|[37m<SDL2> SDL2 鏋愭瀯
+[15:50:33.525] [TX] topic=/robot_control/shutdown payload={"frames":420,"node":"robot_control_ui","reason":"window_closed"}
+[15:50:33.533] [INF] 绐楀彛宸插叏閮ㄥ叧闂?
+[15:50:33.533] [INF] [bridge] 鏈€缁堢粺璁? rx odom=40 battery=4 tf=4 hb=3 hello=2 scan=30 cloud=15 depth=15 map=3 costmap=3 path=3 parse_failed=0
+[15:50:33.534] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+       topic=robot_control/costmap tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=15 reassembled=3 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=135 reassembled=15 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/map tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=33 reassembled=3 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/path tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=3 reassembled=3 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1320 reassembled=15 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/scan tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=60 reassembled=30 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[15:50:33.534] [INF] 寮€濮嬫敞閿€璁㈤槄...
+[15:50:33.534] [INF] 璁㈤槄宸叉敞閿€锛屽叧闂?node...
+[42320] [32m|INF|[37m<TCP_Server> Server stopped
+[42320] [32m|INF|[37m<HTTP_Server> Server stopped
+[15:50:33.645] [INF] node 宸插叧闂紝socket 姝ｅ父閲婃斁
+[15:50:33.646] [INF] rocore 姝ｅ父閫€鍑猴紝frames=420 rx_heartbeat=3 data_source=REAL(4.4)
+[15:50:33.659] [INF] [run] rocore 閫€鍑猴紝鍥炴敹瀛愯繘绋? 2 涓瓙杩涚▼
+[42320] [32m|INF|[37m<UDP_Socket> Unbound
+[42320] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[42320] [32m|INF|[37m<uid_manager> 鏋愭瀯
+[0m

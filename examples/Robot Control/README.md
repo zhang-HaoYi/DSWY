@@ -3,6 +3,7 @@
 > 方案：`docs/compose/plans/2026-11-26-2026-11-26-robot-control-main-program.md`
 > 当前进度：T1 骨架 + 跨进程组播 → T2 property-grid 反哺 → T3 五区布局 → T4 中央 3D 视图与取点工具 → T5 数据链路闭环与配置 → **T6 反哺清单核对与手册同步**（T7 最终质量轮 待做）
 > 包管理（`--list`/`--run`）：`docs/compose/plans/2026-11-29-robot-control-package-launcher.md`（T1/T2 已实现，见 §2.1）
+> 2 期（包环境探测 / 独立控制台 / 模型跟随包）：`docs/compose/plans/2026-11-30-robot-control-phase2-package-env-console-model.md`（T2 已实现，环境四段探测见 §2.1.1；T3 已实现，独立控制台与存活判定见 §2.1.2；T4 已实现，模型跟随根包与多格式加载见 §6.1/§6.2）
 
 ## 1 这个示例是什么
 
@@ -13,10 +14,10 @@
 | 主程序 `rocore`（**留根**） | `build/bin/<cfg>/Robot Control/rocore.exe` |
 | 模拟驱动节点（包 `sim_robot_node`） | `build/bin/<cfg>/Robot Control/package/sim_robot_node/sim_robot_node.exe` |
 | 外部节点验收物（包 `ext_node_demo`） | `build/bin/<cfg>/Robot Control/package/ext_node_demo/ext_node_demo.exe` |
-| python 节点包 `python_sidecar`（构建复制） | `build/bin/<cfg>/Robot Control/package/python_sidecar/{announce,publish,subscribe}.py` + `request.json` + `requirements.txt` + `models/robot.stl` |
+| python 节点包 `python_sidecar`（构建复制） | `build/bin/<cfg>/Robot Control/package/python_sidecar/{announce,publish,subscribe}.py` + `request.json` + `requirements.txt` + `models/cup.pmx` |
 | 包清单 | 各包目录内 `request.json`（源端入库 `examples/Robot Control/package/<包名>/`，POST_BUILD 复制） |
 | 配置 | `rocore` 旁 `config/robot_control.json`；sim/ext 各在自己包目录 `config/`（POST_BUILD 随 `$<TARGET_FILE_DIR>` 复制） |
-| STL 资产 | `build/bin/<cfg>/Robot Control/assets/robot.stl`（rocore 旁）；D10 另复制 `package/python_sidecar/models/robot.stl` |
+| STL 资产 | `build/bin/<cfg>/Robot Control/assets/robot.stl`（rocore 旁）+ `assets/models/`（robot.stl/cube.obj/minimal.gltf/minimal.bin/cup.pmx，2 期 T4）；另复制 `package/sim_robot_node/models/`（robot.stl + obj/gltf/bin 样本）与 `package/python_sidecar/models/cup.pmx` |
 | 运行时 DLL | sim 包目录 **26** 个 / ext 包目录 **7** 个 DLL（MSVC 运行时 + vcpkg applocal 随 `$<TARGET_FILE_DIR>` 跟随） |
 
 > 产物名说明：CMake target 仍为 ASCII 的 `robot_control`（C6），产物名 `rocore`（robot control core）—— 用户 2026-11-28 显式裁定覆盖「中文 OUTPUT_NAME」先例，仅限本示例，已记入方案 §7 台账。
@@ -67,7 +68,8 @@ rocore 须从终端运行以获得子进程 stdout（双击/无控制台启动�
 | `--inject-home` | 自动化验收用：帧 120/160/200/240 依次下发 home_point 与 go_home/pause/resume |
 | `--resize-test` / `--dropdown-test` | T4 修复轮取证探针（五区重排 / 下拉弹层） |
 | `--list` | 扫描 exe 旁 `package/`，逐目录校验 `request.json`，**每行打印一个有效包名后即退出**（不建窗、不联网、不 init 组播）；`package/` 不存在 → 输出空、退出 0。与其它参数同传时 `--list` 优先（先于 `--run` 判定）。已知口径见 §2.1 |
-| `--run <包名>` | 按包目录 `request.json` 拉起包（exe 直启 / python = venv 复用或创建 + 幂等装依赖 + 启 entry），链式展开 `packages[]`（**子先父后**），**全部成功才继续进 GUI**；任一步失败 → 回收已启动子进程 + 非零退出（1）+ 不建窗。可与 `--smoke`/`--stats-every` 等叠加（实测 `--run sim_robot_node --smoke 600` 退出 0）；缺包名参数退出 1。详见 §2.1 |
+| `--run <包名>` | 按包目录 `request.json` 拉起包（exe 直启 / python = **四段环境探测** → 可用复用、不可用清空重建 + 幂等装依赖 + 启 entry，见 §2.1.1），链式展开 `packages[]`（**子先父后**），**全部成功才继续进 GUI**；每包一个**独立控制台窗口**（见 §2.1.2），启动判定含**存活探测**；任一步失败 → 回收已启动子进程 + 非零退出（1）+ 不建窗。可与 `--smoke`/`--stats-every` 等叠加（实测 `--run sim_robot_node --smoke 600` 退出 0）；缺包名参数退出 1。详见 §2.1 |
+| `--ready-ms <毫秒>` | 2 期 T3：每包启动后的**存活探测窗口**（毫秒），默认 **1500**；`0` = 跳过存活探测（启动判定退回 CreateProcess + ResumeThread 两段，日志注明 `skipped`）。探测窗口期间多包**串行**等待，N 包拉长启动时间约 `ready_ms × N`（见 §2.1.2） |
 
 **sim_robot_node 命令行参数**：
 
@@ -89,11 +91,11 @@ exe 旁新增 `package/` 目录：每个子目录是一个**包**，以 `package
 rocore.exe                        # 主程序留根（不在任何包目录内）
 config/  assets/  log/            # rocore 自己的配置/资产/日志
 package/
-├── .venv/python-3.12/            # python 包共享 venv（--run python 包首跑时创建）
-├── sim_robot_node/               # sim_robot_node.exe + request.json + config/ + 26 DLL
-├── ext_node_demo/                # ext_node_demo.exe  + request.json + config/ + 7 DLL
+├── .venv/python-3.12/            # python 包共享 venv（--run python 包探测不可用时创建/重建，§2.1.1）
+├── sim_robot_node/               # sim_robot_node.exe + request.json + config/ + 26 DLL + models/（robot.stl + obj/gltf 样本）
+├── ext_node_demo/                # ext_node_demo.exe  + request.json + config/ + 7 DLL（无 models 声明，--run 回退默认）
 └── python_sidecar/               # announce/publish/subscribe.py + request.json
-                                  # + requirements.txt + models/robot.stl
+                                  # + requirements.txt + models/cup.pmx（pmx 小样本，2 期 T4）
 ```
 
 **request.json schema（D2 全字段）**：
@@ -105,35 +107,106 @@ package/
 | `entry` | 是 | string | 相对**包目录**的路径（exe 名 / py 脚本名），非空字符串 |
 | `python` | `type=python` 必填 | string | Python 版本，如 `"3.12"` |
 | `requirements` | `type=python` 必填 | string | 依赖文件相对**包目录**的路径，如 `requirements.txt` |
-| `models` | 否 | string[] | 模型文件相对包目录路径；**缺失仅告警继续**（D8） |
+| `models` | 否 | string[] | 模型文件相对包目录路径；**缺失仅告警继续**（D8）；**根包声明 models[0] 决定主界面模型**（2 期 T4，§6.1；未声明回退 `assets/robot.stl`） |
 | `packages` | 否 | string[] | 链式依赖包名（D4/D7） |
 
 **有效性判定**（`--list` 只列有效包、`--run` 只接受有效包）：JSON 可解析 + 根为对象（`is_object`）+ `type ∈ {exe, python}` + `entry` 为非空字符串 + `type=python` 时 `python`/`requirements` 亦为非空字符串。任一不满足 → 该目录不算包：`--list` 不列出，`--run` 报「request.json 缺失或未通过 D2 校验」退出 1。`--run` 的包名参数拒绝路径分隔符与 `..`（D8，仅允许简单文件夹名）。
 
-**venv 路径（D3）**：exe 旁 `package/.venv/python-<版本号>`（本批为 `package/.venv/python-3.12`），**同版本包共享**；`--run` 时存在即启用、不存在用 uv 创建（`uv venv --seed --python <版本>`），随后按 `requirements` **每次 --run 幂等安装**（uv 对已满足依赖 no-op，可反映 requirements 变更；安装失败即中止）。
+**venv 路径（D3）**：exe 旁 `package/.venv/python-<版本号>`（本批为 `package/.venv/python-3.12`），**同版本包共享**；`--run` 时**先做四段环境探测再决定是否创建**（见下节「2.1.1 python 包环境探测与损坏重建」，2 期 T2），可用即复用、不可用则清空重建；随后按 `requirements` **每次 --run 幂等安装**（uv 对已满足依赖 no-op，可反映 requirements 变更；安装失败即中止）。
+
+#### 2.1.1 python 包环境探测与损坏重建（2 期 T2）
+
+**用户诉求**：`uv` 管理的 py 程序包**启动时应先检测环境是否可用，而不是直接尝试创建环境**。故 `ensure_python_env` 改为「**先探测后创建**」：四段**只读**探测全部跑完（或提前判定失败）之后，才可能发生创建/删除动作。全部由示例侧用既有 `python::uv` / `python::venv_check` / `comm::shell_w` 拼装，**零库改动**（C3）。
+
+**四段探测口径**（逐段打 `[run] env 探测N … PASS|FAIL|SKIP` 日志，便于取证）：
+
+| 段 | 判定 | 实现 | 失败日志示例 |
+|---|---|---|---|
+| ① uv 可调用 | PATH 自动发现成功且 `uv --version` 输出以 `uv ` 开头 | 既有 `uv_available()` | `FAIL \| PATH 未发现 uv 且未 python::set_uv_path` |
+| ② venv 内解释器可执行 | `<venv>/Scripts/python.exe` 存在**且**能跑起来 | 既有 `python::venv_check()`（`-c print('this is python')` 命中） | `FAIL \| 解释器不存在: …\Scripts\python.exe` |
+| ③ 版本匹配 `request.python` | 跑 `<venv>/Scripts/python.exe -c` 打印 `major.minor`，与 `request.python` 按**组件边界**比对 | 示例侧 `probe_python_version()`（走 `comm::shell_w` = cmd.exe + 宽字符，避开 PowerShell 引号嵌套与中文路径） | `FAIL \| venv=3.12 ≠ request.python=3.11` |
+| ④ uv 侧 pip 可用 | `uv pip list --python '<venv python>'` **退出码 = 0** | `run_uv_with_exit()` 回灌 `$LASTEXITCODE` | `FAIL \| … exit≠0` |
+
+> **为什么③④是必要的**：① `venv_check` 只证明「解释器能执行」，**不校验版本** —— 目录名写着 `python-3.12`、里面其实是别的版本时 1 期会误判可复用；② 1 期只看「能跑」，不看包管理器是否可用，装依赖时才暴露失败。
+>
+> **④ 只探 uv 侧 pip，不查 venv 自带 pip**（用户裁定 D6）：本示例装依赖一律走 `uv pip install`，venv 内是否有 `pip.exe` 与本路径无关；用 `uv pip list --python <py>` 的退出码即可判定 uv→该解释器这条链路是否通。venv 自带 pip 的存在性（`--seed` 会带来）只是 uv 建 venv 的副产物，**不作为可用性判据**。
+
+**顺序硬约束**：四段探测**全部发生在任何创建/删除动作之前**。前置段 FAIL 时后续段标 `SKIP` 并给出跳过原因（不做无意义探测）。
+
+**分支语义（复用判定与重建）**：
+
+| 现场状态 | 判定 | 动作 | 日志关键行 |
+|---|---|---|---|
+| `package/.venv/python-<ver>/` **不存在** | 无法探测出环境 | **创建**（库 `python::venv_create` 优先，失败回退 `python::uv` 单引号形态），创建后再跑一遍四段探测确认 | `env 判定: venv 目录不存在 → CREATE` → `env 复检通过（四段全 PASS）` |
+| 目录存在且**四段全 PASS** | 环境**可用** | **复用，不重建**（不装解释器，秒级进入后续步骤） | `env 判定: 四段探测全 PASS → REUSE（复用，不重建）` |
+| 目录存在但**任一探测 FAIL** | 环境**损坏或版本不匹配** | 判 `CORRUPT→RECREATE`：打印**将被删除的绝对路径** → `fs::remove_all` 清空 → 重建 → 再复检四段 | `env 判定: … CORRUPT→RECREATE（未PASS: ② python ③ version ④ pip）` → `CORRUPT→RECREATE 清空目录: <绝对路径>` |
+| ① uv 不可用 | 无法建也无法验 | **直接中止**，不尝试创建 venv（避免留下半成品或联网等待） | `uv 不可用（env 探测① FAIL…）；不尝试创建 venv` |
+| 创建后复检仍未全 PASS | 创建失败/环境不可用 | 整体失败，`err` 指出**哪一段不 PASS**，`--run` 中止并 `reap` 已启动子进程 | `venv 创建后复检失败（未PASS: …）` |
+
+**删除安全**：清空重建是破坏性操作，删前校验**解析后的绝对路径确实位于 `package/.venv/` 之下**（组件级前缀比对，大小写不敏感），不满足则拒绝删除并报错（防误删到 `package/` 之外）。绝对路径全部打进日志留证。
+
+**实测口径（2 期 T2 取证，日志见 `logs/run2_t2_*.log`）**：
+
+- 首跑（删掉 `package/.venv`）→ 四段探测结论 + `CREATE` + 创建后复检四段全 PASS + 启动成功（`run2_t2_a_first.log`）；
+- 二跑 → 四段全 PASS + `REUSE（复用，不重建）`，解释器未重装，仅幂等跑一次 `uv pip install`（`run2_t2_b_second.log`）；
+- 删 `<venv>/Scripts/python.exe` → ② FAIL → `CORRUPT→RECREATE` 清空并重建成功（`run2_t2_c1_corrupt_missing_py.log`）；
+- `request.python` 改 `"3.11"` 而 venv 内是 3.12 → ③ FAIL（`venv=3.12 ≠ request.python=3.11`）→ 判不匹配 → 清空重建；**离线/无 3.11 解释器时重建失败**（`uv venv --python 3.11 exit=1`）→ `--run` 中止、退出码 1、不建窗（`run2_t2_c2_version_mismatch.log`）——即**不匹配时的实际行为是「判损坏 → 清空重建」，重建不成才报错中止**；
+- PATH 屏蔽 uv → ① FAIL，②③④ 标 SKIP，**不尝试创建**、`--run` 中止、退出码 1、无 `.venv` 残留、无残留子进程（`run2_t2_d_uv_unavailable.log`）。
 
 **链式语义（D4/D7）**：`packages[]` 按**声明序 DFS** 展开、**子包先启动父包后启动**；访问集（in_stack）检测环，**发现环即报错中止**；任一步失败（包目录不存在 / request 无效 / entry 文件缺失 / venv 创建失败 / 依赖安装失败）→ 终止已启动子进程 + 非零退出 + **不进 GUI**。演示链声明：`sim_robot_node` 的 `packages` 含 `ext_node_demo`，故 `--run sim_robot_node` 即按「先 ext 后 sim」拉起完整两节点拓扑（日志 `启动顺序（子先父后）: ext_node_demo -> sim_robot_node`，两节点心跳互通）。
 
 **子进程生命周期（D5）**：全部子进程句柄登记，优先 Windows Job Object（`KILL_ON_JOB_CLOSE`，rocore 崩溃也回收），退出路径显式终止兜底；rocore 正常退出/关窗/失败 return 均回收、无残留（证据 `logs/run_t2_11_lifecycle.log`：exe 路径回收 2 个、python 路径回收 1 个，退出后进程清单为空；venv 的 `Scripts/python.exe` 是 shim，其拉起的基础解释器孙进程同样随 Job 一并回收）。
 
-**python_sidecar 接入与测试口径**：源在 `examples/python_sidecar/`（三 py + `request.json` + `requirements.txt`），构建时**按文件名逐个复制**进 `package/python_sidecar/`（5 文件，不带 `__pycache__`）；`request.models` 声明 `models/robot.stl`（D10，构建从本示例 `assets/` 复制进包，源端 python_sidecar 不放模型）。
+**python_sidecar 接入与测试口径**：源在 `examples/python_sidecar/`（三 py + `request.json` + `requirements.txt`），构建时**按文件名逐个复制**进 `package/python_sidecar/`（5 文件，不带 `__pycache__`）；`request.models` 声明 `models/cup.pmx`（2 期 T4，构建从 `tests/engine/res/models` 复制 pmx 小样本进包，源端 python_sidecar 不放模型文件）。
 
-- 首跑 `rocore.exe --run python_sidecar`：创建 `package/.venv/python-3.12` + 装依赖（**含 venv 创建约 6 s** 才进 GUI），随后 `-u` 启动 `announce.py`；
-- 二跑：**venv 复用不重建**（日志 `venv 复用（不重建）`），但每次 `--run` 仍幂等跑一次 `uv pip install`（约 **0.3–0.4 s**，`uv exit=0`）——属 D3 既定语义；
+- 首跑 `rocore.exe --run python_sidecar`：四段探测（§2.1.1）→ 创建 `package/.venv/python-3.12` + 装依赖（**含 venv 创建约 6 s** 才进 GUI），随后 `-u` 启动 `announce.py`；
+- 二跑：**四段探测全 PASS → venv 复用不重建**（日志 `env 判定: 四段探测全 PASS → REUSE（复用，不重建）`），但每次 `--run` 仍幂等跑一次 `uv pip install`（约 **0.3–0.4 s**，`uv exit=0`）——属 D3 既定语义；
 - `announce.py` 输出三行：`[announce] HTTP 收消息: http://<host>:8899/msg/<topic>`、`[announce] 组播公告: …`、`[announce] 运行中… Ctrl+C 退出`；**端口 8899** 开始监听即为就绪口径；
 - python 子进程以 `-u` + `PYTHONUTF8=1` 启动，保证子进程 stdout 与 rocore 的 UTF-8 日志**同流不乱码**。
 
 **共享 venv 限制**：同版本 python 包共享同一个 `package/.venv/python-<版本>`；本批三包中仅 `python_sidecar` 一个 python 型，**实际无冲突**；若将来多个同版本 python 包依赖互相冲突，启动器不做隔离，需由使用者自行拆版本或调整依赖。
 
-**venv 创建的 D3 适配事实（未改库，C2）**：库 `python::venv_create` 拼 uv 命令时未给含空格路径加引号，本示例路径含空格（`bin/<配置>/Robot Control/`）会令 uv 报错退出 → 实现为**先调库、失败回退** `python::uv` 的单引号形态 `venv '<路径>' --seed --python <版本>`，成败仍由库 `venv_check()` 判定，回退与原因逐次打 `[run]` 日志留证。
+**venv 创建的 D3 适配事实（未改库，C2）**：库 `python::venv_create` 拼 uv 命令时未给含空格路径加引号，本示例路径含空格（`bin/<配置>/Robot Control/`）会令 uv 报错退出 → 实现为**先调库、失败回退** `python::uv` 的单引号形态 `venv '<路径>' --seed --python <版本>`，成败仍由库 `venv_check()` 判定，回退与原因逐次打 `[run]` 日志留证。**2 期起该回退只发生在「探测判定需要创建/重建」之后**（§2.1.1），探测阶段本身不触发任何创建。
 
 **已知口径（按 T1/T2 质量轮裁定）**：
 
 - `--list` 进程 stdout 除 **3 行包名**外，另有 2 行库全局单例日志（`<Language>` 构造 / `<uid_manager>` 析构）+ 尾部 `ESC[0m`——均产生于 `main()` 之外、属库侧，**C2 零库改动禁改**；故口径 = **包名行恰 3**（字典序 `ext_node_demo` / `python_sidecar` / `sim_robot_node`），不苛求进程 stdout 恰 3 行；
 - 库 `<Python>` 等日志行的路径部分为 GBK 字节在 UTF-8 控制台下**花屏**，取证以本实现的 `[run]` 行为准（`[run]` 行以 UTF-8 输出，路径显示正常）；
-- python 首跑含 venv 创建约 6 s、二跑起每次 `--run` 仍幂等装一次依赖（0.3–0.4 s）——均属 D3/D6 既定语义，非性能回归。
+- python 首跑含 venv 创建约 6 s、二跑起每次 `--run` 仍幂等装一次依赖（0.3–0.4 s）——均属 D3/D6 既定语义，非性能回归；
+- 2 期 T3 起每包启动固定多 `ready_ms`（默认 1500ms）存活探测窗口，链式 N 包串行探测约拉长启动 `ready_ms × N`；多包各持独立控制台窗口，自动化 `--smoke` 下会额外弹出一串控制台窗口（进程/窗口清单取证，不苛求截图）——均属 D1/D2 既定语义。
 
-**证据索引**：`logs/pkglist_t1.log`（--list 三包名 / 10 个坏包排除 / package 缺失空输出）、`logs/run_t2_01…run_t2_11_*.log`（链式顺序与心跳、venv 首跑/二跑、失败四例、环检测、models 告警、生命周期采样）。
+**证据索引**：`logs/pkglist_t1.log`（--list 三包名 / 10 个坏包排除 / package 缺失空输出）、`logs/run_t2_01…run_t2_11_*.log`（链式顺序与心跳、venv 首跑/二跑、失败四例、环检测、models 告警、生命周期采样）、`logs/run2_t2_*.log`（2 期 T2 环境四段探测：a 首跑创建 / b 二跑复用 / c1 删解释器损坏重建 / c2 版本不匹配 / c2b 版本不匹配且 uv 下载解释器受阻 / d uv 不可用中止 / e 回归）、`logs/run2_t3_*.log`（2 期 T3 独立控制台与存活判定，见 §2.1.2）、`logs/run2_t4_*.log` 与 `logs/run2_t4_2_pmx_shot.png`（2 期 T4 模型跟随根包与多格式加载，见 §6）。
+
+#### 2.1.2 包进程独立控制台与启动存活判定（2 期 T3）
+
+**用户裁定（方案 D1/D2）**：`--run` 拉起的每个包进程获得一个**独立可见的控制台窗口**（`CREATE_NEW_CONSOLE`），**不落日志文件**——子进程 stdout 就打在它自己的控制台里，关窗即消失；启动成功判定从「CreateProcess 返回值」升级为三段口径。
+
+**独立控制台（D1）**：
+
+- `CreateProcessW` 标志由 `CREATE_SUSPENDED` 升级为 `CREATE_SUSPENDED | CREATE_NEW_CONSOLE`：子进程不再共用 rocore 的控制台，每包一个新控制台窗口（窗口标题默认 = 包 exe 完整路径），顺序：先 `AssignProcessToJobObject` 收进 Job Object、再 `ResumeThread` 放行（与 1 期收管语义兼容，实测两标志并存无冲突）；
+- 不接管管道、不重定向输出：包进程的 stdout/stderr 归它自己的控制台窗口（python 包仍以 `-u` + `PYTHONUTF8=1` 启动，保证窗口内中文不乱码）；rocore 侧 `[run]` 日志只记录启动与判定结论，不记录包进程输出。
+
+**启动判定三段口径（D2）**：
+
+| 段 | 判定 | 失败行为 |
+|---|---|---|
+| ① CreateProcessW 成功 | 返回非 0（含独立控制台分配） | 报错退出 1，不进 GUI |
+| ② ResumeThread 成功 | 返回非 -1 | 终止该子进程 + 回收已启动链 + 退出 1 |
+| ③ 存活探测 `ready_ms` | `WaitForSingleObject(hProcess, ready_ms)`：`WAIT_TIMEOUT` = 窗口期结束仍在运行 → **READY**；`WAIT_OBJECT_0` = 提前退出 → `GetExitCodeProcess` 取退出码判失败 | 终止已启动链（reap）+ 退出 1 + 不进 GUI |
+
+- `ready_ms` 默认 **1500ms**，`--ready-ms <毫秒>` 覆盖，`0` = 跳过第③段（日志行 `ready 判定 [skipped]` 注明，口径退回①+②）；每次 `--run` 的窗口取值打一行 `[run] 存活探测窗口: <n>ms`；
+- ready 日志行含 pid、窗口分配（`已分配独立控制台窗口`）、等待时长与结果（`READY` / `失败` / `skipped`）；
+- **多包串行探测**：链式包逐包启动、逐包等满 `ready_ms`，N 包约拉长启动时间 `ready_ms × N`（默认三包 ≈ 4.5s；`--ready-ms 0` 可关闭）。
+
+**与 Job Object 收管的兼容（D5）**：`CREATE_NEW_CONSOLE` 子进程照常 `AssignProcessToJobObject`（日志 `[job]`），rocore 正常退出/关窗/失败 return 时 `KILL_ON_JOB_CLOSE` 一并收割子进程与其控制台窗口（实测关 rocore 后窗口与进程同帧消失）。
+
+**实测口径（2 期 T3 取证，日志见 `logs/run2_t3_*.log`）**：
+
+- `--run sim_robot_node --smoke 200`：`ext_node_demo` 与 `sim_robot_node` 各自独立控制台窗口出现（窗口清单存证），每包 ready 判定行 `等待 1500ms 未退出 → READY [job]`（`run2_t3_a_run_sim.log`、`run2_t3_windows_t3s.log`/`t5s.log`）；
+- 存活探测失败：临时包 entry 指向立即退出的程序（`hostname.exe`）→ `ready 判定 [失败] … 提前退出 exit_code=0` → 启动失败、退出码 1、不进 GUI、无残留子进程（`run2_t3_c_failfast.log`、`run2_t3_c_procs_before/after.log`）；
+- `--ready-ms 0` → `ready 判定 [skipped]` 且启动明显变快（`run2_t3_d_ready0.log`）；`--ready-ms 3000` → `等待 3000ms 未退出 → READY`（`run2_t3_d_ready3000.log`）；
+- 关 rocore（关窗）→ 前后进程/窗口清单对比：全部子进程与控制台窗口消失（`run2_t3_e_windows_before_close.log` / `after_close.log`）；
+- `--list` 回归：三包名不变（`run2_t3_f_list.log`）。
 
 ## 3 目录结构
 
@@ -257,15 +330,33 @@ build\bin\Debug\Robot Control\rocore.exe --smoke 700 --stats-every 60
 
 即证明「外部节点按同协议挂上来、其消息被主程序收到」。
 
-## 6 STL 资产来源与许可（方案 §4.7）
+## 6 STL 资产与主界面模型加载（方案 §4.7；2 期 T4 模型跟随根包）
 
 | 项 | 内容 |
 |---|---|
-| 路径 | `examples/Robot Control/assets/robot.stl`（构建时复制到 `<exe 旁>/assets/`；D10 另复制 `package/python_sidecar/models/robot.stl` 供 `--run` models 校验） |
+| 路径 | `examples/Robot Control/assets/robot.stl`（构建时复制到 `<exe 旁>/assets/` 与 `assets/models/`；另复制进 `package/sim_robot_node/models/` 供 `--run` 根包声明） |
 | 来源 | **本仓库程序生成（自有）**：由 6 个轴对齐长方体（底盘 0.60×0.40×0.20 m、顶塔 0.20×0.20×0.15 m、四轮 0.10×0.10×0.12 m）组合而成的 ASCII STL，共 72 个三角面 |
 | 作者/许可 | 自有（本仓库作者），随本仓库分发；**无第三方模型参与** |
-| 第三方模型 | **禁止引入来源不明的第三方模型**（方案 §4.7 硬口径）；库内 glob `*.stl` 开工时为空，故走「程序生成」路径 |
-| 加载方 | `engine/asset/model/stl_model.h`（手册 `docs/开发手册/engine/asset/model/stl_model.md`） |
+| 第三方模型 | **禁止引入来源不明的第三方模型**（方案 §4.7 硬口径）；`assets/models/` 与包内 `models/` 的多格式样本（cube.obj/minimal.gltf/minimal.bin/cup.pmx）均构建时**从 `tests/engine/res/models` 复制**（CMake POST_BUILD），源端 `examples/` 不入库任何第三方模型文件（C5） |
+| 加载方 | `engine/asset/modelDispatcher`（手册 `docs/开发手册/engine/asset/model/model_dispatcher.md`）统一加载，示例侧装配在 `src/view/view_data.h` 的 `build_mesh_from_model` |
+
+### 6.1 主界面模型跟随根包（2 期 T4，方案 D3）
+
+`--run <包名>` 成功拉起后，launcher 暴露根包解析结果（根包名 + `request.models` + 包目录），主界面机器人网格取**根包 `models[0]` 相对包目录解析出的绝对路径**；未声明（`ext_node_demo`）或声明项文件不存在时回退 exe 旁 `assets/robot.stl` 并打告警。日志口径：
+
+```
+[model] 模型来源: 根包声明  根包=sim_robot_node  models[0]=models/robot.stl
+[model] 模型来源: 根包声明  路径: …\package\sim_robot_node\models/robot.stl
+[model] WARN 根包声明的模型不存在，回退默认 assets/robot.stl: models/missing.stl（根包 sim_robot_node）   ← 回退场景
+[model] 模型来源: 回退默认  路径: …\assets\robot.stl                                                      ← 无声明场景
+[view] ready layers=9 robot_triangles=72 model_format=stl model_source=根包声明 model_error=none | …
+```
+
+### 6.2 支持格式与限制
+
+- **支持格式**：`stl` / `obj` / `gltf` / `glb` / `pmx`（pmx 文件 = 单模型、目录 = 模型组，目录组成员全部合并）——由 `engine::asset::modelDispatcher` 按扩展名推断路由（`format=unknown` 交给 `from_extension`），示例侧按 `model->format()` 分支取内容合并进**单一单色 mesh_layer**（`scene_view` 持 dispatcher，`init()` acquire、`destroy()` release，borrow 覆盖 scene 生命周期配对）。`fbx`/`dae` 仍为 unsupported（r2 扩展点）。
+- **限制（方案 D9）**：所有格式统一**单色网格**渲染——`mesh_layer` 只有位置+索引+单色，**无材质/贴图/UV 通道、无骨骼动画驱动**（pmx 只取顶点位置合并）；三角面数随格式与模型而异（日志 `robot_triangles=` 字段取证）。
+- **包声明约定**：`sim_robot_node` 声明 `models/robot.stl`（自有 stl）、`python_sidecar` 声明 `models/cup.pmx`（pmx 小样本，构建时从 `tests/engine/res/models/茜特拉莉_夏日/杯.pmx` 复制、输出侧改名 `cup.pmx` 规避中文路径）、`ext_node_demo` 不声明（演示回退）。`--run python_sidecar` 即可在界面看到 pmx 网格（三角面数与 stl 明显不同）。
 
 ## 7 配置 schema（方案 §4.10）
 

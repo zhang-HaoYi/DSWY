@@ -7,11 +7,17 @@
 //
 // 这里同时演示两处 engine 反哺的真实调用：
 //   · depth→点云：engine/core/depth_backproject.h 的 backproject_depth()
-//   · STL 模型：  engine/asset/model/stl_model.h 的 stl_model::load()
+//   · 3D 模型：  engine/asset/modelDispatcher 统一加载 stl/obj/gltf/glb/pmx
+//     （2 期 T4：build_mesh_from_model 按 format 分支取内容、统一合并为
+//      单一单色 mesh_layer；旧 build_robot_mesh→stl_model 的单格式通路退役）
 // ==============================================================================
 #pragma once
 
 #include "UI/Window/render/view_scene_data.h"
+#include "engine/asset/model/model_dispatcher.h"
+#include "engine/asset/model/gltf_model.h"
+#include "engine/asset/model/obj_model.h"
+#include "engine/asset/model/pmx_model.h"
 #include "engine/asset/model/stl_model.h"
 #include "engine/core/depth_backproject.h"
 
@@ -154,27 +160,124 @@ inline void build_laser(render::point_set_layer& p, float robot_x, float robot_y
     }
 }
 
-// ---------------------------------------------------------------- 机器人 STL
-/// 加载 STL（失败返回 false，调用方打日志；模型保持空网格也不崩）
-inline bool build_robot_mesh(render::mesh_layer& m, const std::string& stl_path,
-                             std::string* err) {
-    engine::asset::stl_model model;
-    if (!model.load(stl_path, err)) return false;
+// ---------------------------------------------------------------- 机器人/模型网格
+// 2 期 T4（方案 D3/D9/D14）：经 modelDispatcher 统一加载 stl/obj/gltf/glb/pmx，
+// 按 model->format() 分支取内容（stl→stlModel、obj→objModel、gltf/glb→gltfModel
+// 多 primitive 合并、pmx→pmxModel/pmxGroupModel 目录组成员合并），统一合并为
+// **单一单色 mesh_layer**（view_renderer 只有位置+索引通道，无 UV/材质）。
+// 借出契约（modelDispatcher §5.3）：acquire 成功后 borrow>0，指针在
+// dispatcher.release 前有效 —— scene_view 在 destroy() 里统一 release（配对）。
+struct mesh_build_result {
+    bool ok = false;                        ///< true = 网格非空装配成功
+    std::string error;                      ///< 失败原因（acquire 失败/不支持格式等）
+    std::string format_name = "unknown";    ///< 实际加载格式名（to_string，日志取证）
+    size_t triangle_count = 0;              ///< 合并后三角面数（= indices.size()/3）
+    engine::asset::model* borrowed = nullptr;  ///< acquire 成功时交还调用方（须 release）
+};
+
+/// 单一 mesh_layer 的追加器：把一组顶点 + 三角索引（组内偏移）合入 mesh_layer
+inline void mesh_append(render::mesh_layer& m, const std::vector<float>& pos,
+                        const std::vector<uint32_t>& idx) {
+    const uint32_t base = static_cast<uint32_t>(m.positions.size());
+    for (size_t i = 0; i + 2 < pos.size(); i += 3) {
+        m.positions.push_back(render::vec3{pos[i], pos[i + 1], pos[i + 2]});
+    }
+    m.indices.reserve(m.indices.size() + idx.size());
+    for (const uint32_t v : idx) {
+        m.indices.push_back(base + v);
+    }
+}
+
+/// 通用模型 → 单色 mesh_layer（内部经 dispatcher.acquire，借出指针经
+/// result.borrowed 交还调用方 —— 调用方须在 scene 生命周期内恰好 release 一次）
+/// @param dispatcher 调用方持有的分发器（scene_view 成员，borrow 生命周期归它）
+/// @param model_path 模型路径（扩展名推断格式；pmx 目录 = 模型组）
+inline mesh_build_result build_mesh_from_model(
+    engine::asset::modelDispatcher& dispatcher, render::mesh_layer& m,
+    const std::string& model_path) {
+    mesh_build_result out;
     m.positions.clear();
     m.indices.clear();
-    m.positions.reserve(model.vertex_count());
-    for (const auto& t : model.triangles) {
-        const uint32_t base = static_cast<uint32_t>(m.positions.size());
-        for (int v = 0; v < 3; ++v) {
-            m.positions.push_back(render::vec3{t.vertex[v][0], t.vertex[v][1],
-                                               t.vertex[v][2]});
-        }
-        m.indices.push_back(base);
-        m.indices.push_back(base + 1);
-        m.indices.push_back(base + 2);
+
+    // acquire（format=unknown 交给分发器扩展名推断；推断结果进缓存 key）
+    auto acquired = dispatcher.acquire(model_path,
+                                       engine::asset::modelFormat::unknown);
+    if (!acquired.ok()) {
+        out.error = "acquire 失败: " + acquired.message();
+        return out;
     }
-    m.color = render::rgba{0.78f, 0.81f, 0.86f, 1.0f};
-    return !m.indices.empty();
+    engine::asset::model* model = acquired.value();
+    out.borrowed = model;   // 借出交还调用方（scene_view 在 destroy() 统一 release）
+    out.format_name = std::string(engine::asset::to_string(model->format()));
+
+    // 按 format 分支取内容，统一合入单一 mesh_layer（单色）
+    switch (model->format()) {
+        case engine::asset::modelFormat::stl: {
+            const auto& doc = static_cast<engine::asset::stlModel*>(model)
+                                  ->document();
+            mesh_append(m, doc.position, doc.indices);
+            break;
+        }
+        case engine::asset::modelFormat::obj: {
+            const auto& doc = static_cast<engine::asset::objModel*>(model)
+                                  ->document();
+            std::vector<float> pos;
+            pos.reserve(doc.vertices.size() * 3);
+            for (const auto& v : doc.vertices) {
+                pos.push_back(v.position[0]);
+                pos.push_back(v.position[1]);
+                pos.push_back(v.position[2]);
+            }
+            mesh_append(m, pos, doc.indices);
+            break;
+        }
+        case engine::asset::modelFormat::gltf:
+        case engine::asset::modelFormat::glb: {
+            // 多 primitive 合并：meshes 每条一个 primitive，逐条追加（顶点基址偏移）
+            const auto& scene = static_cast<engine::asset::gltfModel*>(model)
+                                    ->scene();
+            for (const auto& mesh : scene.meshes) {
+                mesh_append(m, mesh.positions, mesh.indices);
+            }
+            break;
+        }
+        case engine::asset::modelFormat::pmx: {
+            // pmx：文件=单模型（pmxModel）、目录=模型组（pmxGroupModel，D14）——
+            // 目录组成员全部合并进同一 mesh_layer（单色）。
+            // pmxVertex = position/normal/uv/edge_scale 共 9 float → 逐顶点抽取
+            // position（不整块重解释，避开 stride 与对齐假设）。
+            auto append_pmx_doc = [&m](const engine::asset::pmxDocument& doc) {
+                std::vector<float> pos;
+                pos.reserve(doc.vertices.size() * 3);
+                for (const auto& v : doc.vertices) {
+                    pos.push_back(v.position[0]);
+                    pos.push_back(v.position[1]);
+                    pos.push_back(v.position[2]);
+                }
+                mesh_append(m, pos, doc.indices);
+            };
+            if (auto* group = dynamic_cast<engine::asset::pmxGroupModel*>(model)) {
+                for (const auto& member : group->members()) {
+                    append_pmx_doc(member->document());
+                }
+            } else if (auto* single = dynamic_cast<engine::asset::pmxModel*>(model)) {
+                append_pmx_doc(single->document());
+            } else {
+                out.error = "pmx 派生类转型失败";
+                return out;
+            }
+            break;
+        }
+        default:
+            out.error = "不支持的模型格式（示例 mesh 通路未覆盖）: " + out.format_name;
+            return out;   // borrowed 仍交还调用方（借出契约不受分支成败影响）
+    }
+
+    m.color = render::rgba{0.78f, 0.81f, 0.86f, 1.0f};   // 单色（D9：无材质通道）
+    out.triangle_count = m.indices.size() / 3;
+    out.ok = !m.indices.empty();
+    if (!out.ok) out.error = "模型解析成功但网格为空（0 个三角面）";
+    return out;
 }
 
 // ---------------------------------------------------------------- 点云（engine 反投影）

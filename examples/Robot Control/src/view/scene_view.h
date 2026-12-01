@@ -22,6 +22,7 @@
 #include "UI/Window/render/layer_state.h"
 #include "UI/Window/render/view_renderer.h"
 #include "UI/Window/render/view_scene_data.h"
+#include "engine/asset/model/model_dispatcher.h"
 #include "engine/core/orbit_camera.h"
 #include "engine/core/pick_math.h"
 
@@ -30,6 +31,7 @@
 #include <GL/glew.h>
 
 #include <string>
+#include <utility>
 
 namespace robot_control {
 
@@ -73,7 +75,12 @@ public:
     }
     scene_view(const scene_view&) = delete;
     scene_view& operator=(const scene_view&) = delete;
-    ~scene_view() { destroy(); }
+    ~scene_view() {
+        destroy();
+        // 双保险：destroy 之外任何路径（含 abandon 未配对）都在此还清借出，
+        // 避免分发器析构时打出「析构仍在借出」告警（T4 质量门 5）
+        release_model_borrow();
+    }
 
     // ===================== 生命周期 =====================
     /// 惰性初始化（首次进入 3D 段，GL 上下文已 current）
@@ -99,11 +106,24 @@ public:
                                          0.0f, 0.0f, 0.45f, 0.6f);
         }
 
-        std::string err;
-        if (!view_data::build_robot_mesh(data_.robot_mesh, stl_path_, &err)) {
-            stl_error_ = err;
+        // 2 期 T4：模型经 modelDispatcher 统一加载（stl/obj/gltf/glb/pmx，
+        // format=unknown 交给扩展名推断），合并为单一单色 mesh_layer。
+        // 借出契约：acquire 成功后 borrow>0，指针在 release 前有效 ——
+        // 借出覆盖 scene 生命周期，release 放在 destroy()（配对）。
+        if (model_borrowed_) {
+            model_error_ = "acquire 前 borrow 未释放（内部状态错）";
         } else {
-            stl_error_.clear();
+            const view_data::mesh_build_result r =
+                view_data::build_mesh_from_model(model_dispatcher_,
+                                                 data_.robot_mesh, model_path_);
+            if (!r.ok) {
+                model_error_ = r.error;
+            } else {
+                model_error_.clear();
+            }
+            model_format_ = r.format_name;
+            model_borrowed_ = r.ok;          // acquire 成功才持借出
+            model_borrow_ptr_ = r.ok ? r.borrowed : nullptr;
         }
         return ready();
     }
@@ -118,6 +138,8 @@ public:
     void set_mock_layers(bool mock) { mock_layers_ = mock; }
 
     void destroy() {
+        // 2 期 T4：先还模型借出（acquire/release 配对，§5.3 契约），再拆 GL 资产
+        release_model_borrow();
         renderer_.destroy();
         // T5：Z 轴管线随类销毁（与 view_renderer 同款句柄生命周期）
         if (z_vbo_) { glDeleteBuffers(1, &z_vbo_); z_vbo_ = 0; }
@@ -127,16 +149,22 @@ public:
     }
 
     void abandon() {
+        // 上下文已亡：GL 句柄只置 0 不碰 GL；模型借出同样在此处配对归还
+        //（dispatcher 与 GL 无关，release 不需要 GL 上下文），不留 borrow 过夜
+        release_model_borrow();
         renderer_.abandon();
-        z_prog_ = z_vao_ = z_vbo_ = 0;   // 上下文已亡：只丢句柄、不碰 GL
+        z_prog_ = z_vao_ = z_vbo_ = 0;
         z_u_mvp_ = -1;
     }
 
     bool ready() const { return renderer_.ready(); }
 
-    /// STL 资产路径（exe 旁 assets/，构建时 POST_BUILD 复制）
-    void set_stl_path(const std::string& p) { stl_path_ = p; }
-    const std::string& stl_error() const { return stl_error_; }
+    /// 模型资产路径（根包声明或 exe 旁默认；2 期 T4 语义见 main.cpp 模型选择段）
+    void set_model_path(const std::string& p) { model_path_ = p; }
+    const std::string& model_error() const { return model_error_; }
+    const std::string& model_format_name() const { return model_format_; }
+    const std::string& model_source() const { return model_source_; }
+    void set_model_source(std::string s) { model_source_ = std::move(s); }
     size_t robot_triangle_count() const { return data_.robot_mesh.indices.size() / 3; }
 
     // ===================== 绘制 =====================
@@ -238,14 +266,30 @@ public:
     static constexpr int kDepthH = 48;
 
 private:
+    /// 归还模型借出（幂等）：acquire/release 配对契约的收口点
+    ///（destroy() / abandon() / 析构三处调用；borrow 覆盖 scene 生命周期）
+    void release_model_borrow() {
+        if (model_borrowed_ && model_borrow_ptr_ != nullptr) {
+            (void)model_dispatcher_.release(model_borrow_ptr_);
+        }
+        model_borrowed_ = false;
+        model_borrow_ptr_ = nullptr;
+    }
+
     ui::render::view_renderer renderer_;
     ui::render::layer_state layers_;
     ui::render::view_scene_data data_;
     engine::core::orbit_camera camera_;
     std::vector<float> depth_;
 
-    std::string stl_path_ = "assets/robot.stl";
-    std::string stl_error_;
+    // ---- 2 期 T4：模型加载（dispatcher 借出覆盖 scene 生命周期）----
+    engine::asset::modelDispatcher model_dispatcher_;   ///< 模型缓存唯一 owner
+    std::string model_path_ = "assets/robot.stl";
+    std::string model_error_;
+    std::string model_format_ = "unknown";
+    std::string model_source_ = "回退默认";
+    bool model_borrowed_ = false;                        ///< 是否持未归还借出
+    engine::asset::model* model_borrow_ptr_ = nullptr;   ///< 借出指针（release 用）
     bool mock_layers_ = true;   ///< true = view_data mock 图层；false = 话题回填（T5）
 
     int view_x_ = 0, view_y_ = 0, view_w_ = 0, view_h_ = 0;

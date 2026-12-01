@@ -25,7 +25,9 @@
 //     release/clear 成功路径无分配（例外：unload 成功路径必经 key 规范化分配，
 //     加锁前执行、异常经兜底 catch 转 unavailable——q4 Q4-2 披露，手册 §5.8
 //     为准）；noexcept 成员按 terminate 口径。
-//   · D7 路由表编译期固定（load_model 内 switch）；fbx/dae 无 loader（§5.6 第 4 级已挡）。
+//   · D7 路由表编译期固定（load_model 内 switch）；gltf/glb → parse_gltf、
+//     obj → parse_obj、pmx → parse_pmx / parse_pmx_group、stl → parse_stl
+//     （2 期 T1）；fbx/dae 无 loader（§5.6 第 4 级已挡）。
 // 线程口径：查表/改表/记账/触碰/加载全在单 mutex 锁内（D9）；stats 弱一致。
 // 错误日志：print(MES::_war/_err, ...)（仅本 TU，模型层其余 TU 不打日志）。
 // ==============================================================================
@@ -37,6 +39,7 @@
 #include "engine/asset/model/model_format.h"
 #include "engine/asset/model/obj_model.h"
 #include "engine/asset/model/pmx_model.h"
+#include "engine/asset/model/stl_model.h"
 
 #include "file/path.hpp"
 #include "message/print.hpp"
@@ -133,6 +136,12 @@ mylib::result<std::unique_ptr<model>> load_model(const std::string& path, modelF
             return mylib::result<std::unique_ptr<model>>::success(
                 std::make_unique<pmxModel>(path, std::move(parsed).value()));
         }
+        case modelFormat::stl: {
+            auto parsed = parse_stl(path);
+            if (!parsed) return parse_failed(path, parsed.message());
+            return mylib::result<std::unique_ptr<model>>::success(
+                std::make_unique<stlModel>(path, std::move(parsed).value()));
+        }
         case modelFormat::fbx:
         case modelFormat::dae:
         default:
@@ -187,9 +196,11 @@ mylib::result<model*> modelDispatcher::acquire(std::string_view path, modelForma
                                                   "模型路径为空");
         }
         // ── §5.6 第 2 级：format 超出枚举范围 ──
+        // 上限恒等于**枚举末位**（2 期 T1 起为 stl；新增格式值必须同步本处，
+        // 否则新格式会被误判 unsupported，方案 §5 风险项）
         using ut_t = std::underlying_type_t<modelFormat>;
         const auto raw = static_cast<ut_t>(format);
-        if (raw > static_cast<ut_t>(modelFormat::pmx)) {
+        if (raw > static_cast<ut_t>(modelFormat::stl)) {
             return mylib::result<model*>::failure(
                 mylib::error_code::unsupported,
                 "无法识别模型格式（format 值超出枚举范围）：" + std::to_string(raw));
@@ -332,7 +343,8 @@ mylib::result<void> modelDispatcher::unload(std::string_view path, modelFormat f
         }
         using ut_t = std::underlying_type_t<modelFormat>;
         const auto raw = static_cast<ut_t>(format);
-        if (raw > static_cast<ut_t>(modelFormat::pmx)) {
+        // 上限同 acquire 的第 2 级：恒等于枚举末位（2 期 T1 起为 stl）
+        if (raw > static_cast<ut_t>(modelFormat::stl)) {
             return mylib::result<void>::failure(
                 mylib::error_code::unsupported,
                 "无法识别模型格式（format 值超出枚举范围）：" + std::to_string(raw));

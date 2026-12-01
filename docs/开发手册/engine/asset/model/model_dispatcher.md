@@ -2,7 +2,7 @@
 
 > 模块文件：`include/engine/asset/model/model_dispatcher.h` + `src/engine/asset/model/model_dispatcher.cpp`
 > 职责：定义 `engine::asset::modelDispatcher`（**懒加载 + 共享缓存**的模型分发器）与观测面 `engine::asset::modelCacheStats`——对外只发**非拥有裸指针**，缓存以 `unique_ptr` 持有模型唯一实例，多外部实例经同一分发器共享同一份实际模型（D2/D8）；单 mutex 锁内含加载（D9）、借出记账 + LRU + 字节预算（D5）、编译期固定路由表（D7）、弱一致观测（§5.5）。
-> 交叉链接：[../README.md](../../README.md)（engine 分支总览）、[./model.md](./model.md)（基类与失效铺垫）、[./model_format.md](./model_format.md)（`modelFormat` 与 `from_extension`）、[./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md)（三条 loader 通路与禁重入）
+> 交叉链接：[../README.md](../../README.md)（engine 分支总览）、[./model.md](./model.md)（基类与失效铺垫）、[./model_format.md](./model_format.md)（`modelFormat` 与 `from_extension`）、[./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md) / [./stl_model.md](./stl_model.md)（四条 loader 通路与禁重入）
 
 目录
 
@@ -20,14 +20,14 @@
 |---|---|---|
 | [./model.md](./model.md) | 基类 `model`（格式 + 位置，非拷贝非移动） | 本模块缓存其派生实例的唯一 owner；`release` 按裸指针身份反查条目 |
 | [./model_format.md](./model_format.md) | 格式枚举 + `from_extension` | 缓存 key 的格式半区；`format==unknown` 的推断入口 |
-| [./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md) | 三条格式解析通路（T3 交付） | 本模块 loader 在**锁内**调用 `parse_gltf`/`parse_obj`/`parse_pmx`/`parse_pmx_group` 并构造派生类；**loader 禁止回调本模块公开接口** |
+| [./gltf_model.md](./gltf_model.md) / [./obj_model.md](./obj_model.md) / [./pmx_model.md](./pmx_model.md) / [./stl_model.md](./stl_model.md) | 四条格式解析通路（T3 交付三条；stl 为 2 期 T1 新增） | 本模块 loader 在**锁内**调用 `parse_gltf`/`parse_obj`/`parse_pmx`/`parse_pmx_group`/`parse_stl` 并构造派生类；**loader 禁止回调本模块公开接口** |
 | [../README.md](../../README.md) | 分支公共硬约定 | 目录↔手册同构、一头一本 .md、类 camelCase/函数 snake_case、头源分离 |
 
 **分工边界（计划 §2、D2/D6/D7/D8/D11）：**
 
 1. **缓存是模型唯一 owner，对外只发非拥有裸指针**：调用方拿到 `model*` 后按 `format()` + `dynamic_cast` 向下转型取格式内容；指针的**有效区间与失效条件完全由本模块口径决定**（§5.3 逐字）。
 2. **分发器实例被上层以 `shared_ptr` 持有**（D8）：engine 内无全局状态、无单例；**跨分发器实例不共享**（同 key 在两个分发器各自加载一份，§5.7）。
-3. **路由表编译期固定**（D7）：`.cpp` 内 switch——`gltf/glb → parse_gltf → gltfModel`、`obj → parse_obj → objModel`、`pmx → parse_pmx → pmxModel` 或（目录）`parse_pmx_group → pmxGroupModel`（D14）；**fbx/dae 无 loader**，§5.6 第 4 级已挡（r2 扩展点，如实标注）。
+3. **路由表编译期固定**（D7）：`.cpp` 内 switch——`gltf/glb → parse_gltf → gltfModel`、`obj → parse_obj → objModel`、`pmx → parse_pmx → pmxModel` 或（目录）`parse_pmx_group → pmxGroupModel`（D14）、`stl → parse_stl → stlModel`（2 期 T1）；**fbx/dae 无 loader**，§5.6 第 4 级已挡（r2 扩展点，如实标注）。
 4. **模型解析归 engine 自研**（D11）：本模块不 include、不复用任何 rhi 头；解析失败一律映射 `unavailable`（message 携带解析层详情）。
 5. **不进 runtime 注册表**（§6 先例对照）：无全局条目、不发事件；`rhi/asset` 职责移交本层但代码零改动。
 
@@ -50,7 +50,7 @@ src/engine/asset/model/model_dispatcher.cpp（实现 TU）
 ├── engine/asset/model/model_dispatcher.h → 本头
 ├── engine/asset/model/model.h / model_format.h        → 完整类型（析构链 + 枚举值）
 ├── engine/asset/model/gltf_model.h / obj_model.h /
-│   pmx_model.h                         → 三条 loader 通路（parse_* + 派生类构造）
+│   pmx_model.h / stl_model.h            → 四条 loader 通路（parse_* + 派生类构造）
 ├── file/path.hpp                        → get_current_path（§5.1 cwd 现场绝对化口径）
 ├── message/print.hpp                    → print(MES::_war/_err, ...)（仅本 TU 打日志）
 └── <exception>/<filesystem>/<system_error>/<type_traits>/<utility>
@@ -217,7 +217,7 @@ acquire(path, fmt)
 ```
 
 3. 加载失败或 `unsupported` 一律**不产生半成品指针，也不占缓存位**。
-4. **loader 禁止回调 `modelDispatcher` 的任何公开接口**（锁内重入 = 死锁）；该禁令同时写在 `gltf_model.cpp`/`obj_model.cpp`/`pmx_model.cpp` 头注与本手册（§7.6）。
+4. **loader 禁止回调 `modelDispatcher` 的任何公开接口**（锁内重入 = 死锁）；该禁令同时写在 `gltf_model.cpp`/`obj_model.cpp`/`pmx_model.cpp`/`stl_model.cpp` 头注与本手册（§7.6）。
 
 **D7 路由表（编译期固定 switch，`.cpp` 内）：**
 
@@ -227,7 +227,10 @@ acquire(path, fmt)
 | `obj` | `parse_obj` | `objModel` |
 | `pmx` 文件 | `parse_pmx` | `pmxModel` |
 | `pmx` 目录 | `parse_pmx_group`（D14：组 = 一个缓存条目） | `pmxGroupModel`（经 `unique_ptr` 上转——`model` 禁移动） |
+| `stl`（2 期 T1 新增） | `parse_stl` | `stlModel`（三角形汤单模型，`document()` 为 SoA） |
 | `fbx` / `dae` | **无 loader**（§5.6 第 4 级先挡；防御分支仍返回 unsupported） | — |
+
+> **格式维度进 key**：`.stl` 与同名其他扩展名（如 `dual.stl` / `dual.obj`）是**两个不同条目**，同路径显式换格式 acquire 也不会命中对方条目（2 期 T1 单测 `stl.format_and_route` 钉死）。
 
 ### 5.3 借出计数与失效口径（计划 §5.3，头注与手册逐字写死）
 
@@ -263,7 +266,7 @@ acquire(path, fmt)
 **检查顺序（上一级命中即返回，不再往下）：**
 
 1. path 为空 → `invalid_argument`；
-2. `format` 非法（超出枚举范围）→ `unsupported`；
+2. `format` 非法（超出枚举范围）→ `unsupported`；**上限 = 枚举末位 `stl`**（2 期 T1 起；实现写死 `raw > static_cast<ut_t>(modelFormat::stl)`，acquire 与 unload 两处同步。新增格式值必须同步这两处，否则新格式会被误判 unsupported——方案 §5 风险项）；
 3. `format == unknown` → 经扩展名推断：无法识别 → `unsupported`；
 4. **格式为 fbx/dae（r1 占位）→ `unsupported`（此时尚未做任何文件系统检查）**；
 5. 文件（或 pmx 目录）不存在 → `not_found`；
@@ -324,12 +327,13 @@ T4 验收点原文：`modelDispatcher：model_dispatcher.h/.cpp + model_dispatch
 | 异常安全（§5.8） | 锁内 try/catch 转 unavailable、异常不外泄、noexcept terminate | §5.8 |
 | 失效口径头注逐字 | `model_dispatcher.h` 头注「借出计数与失效口径」整段照抄 §5.3 原文 | 头注 + §5.3 |
 | §10 第四轮 D12–D16 | D12：本层零 JSON 依赖（解析归 T3 TU）；D13/D14/D16：pmx 文件/目录/UTF-8 通路全部经路由表与存在性特例落地 | §5.2 路由表 + §5.6 pmx 特例 |
+| 2 期 T1：STL 进路由 | `stl → parse_stl → stlModel`（末位枚举值；第 2 级上限同步为 `stl`）；`.stl` 与同名其他格式互不命中 | §3 分工边界 3 + §5.2 路由表 + §5.6 第 2 级 |
 
-配套测试：计划 T6 `tests/engine/test_model_dispatcher.cpp`（归 T6，本轮不建、不动 CMake）；本轮验证为 %TEMP% 行为冒烟 119 项断言全过（覆盖上表全部行为面，见检查点 `1-engine-model-r4.md`）。
+配套测试：`tests/engine/test_model_dispatcher.cpp`（T6 落地 19 例，2 期 T1 追加 `stl.format_and_route` / `stl.legacy_compat_layer` 至 **21 例**，Debug 实跑 21/21 全绿）；构建时经 D15 复制规则把 `tests/engine/res` 拷到 exe 旁 `res/` 供 fixture 定位。
 
 ## 7. 常见问题
 
-> ⚠️ **loader 禁止回调 `modelDispatcher` 公开接口**（计划 §5.2 第 4 条、§7.6）：`parse_gltf`/`parse_obj`/`parse_pmx`/`parse_pmx_group` 及派生类构造在分发器单 mutex **锁内**执行，回调 `acquire`/`release`/`unload`/`clear` = 锁内重入死锁。三个解析 TU 头注已写死同款禁令。
+> ⚠️ **loader 禁止回调 `modelDispatcher` 公开接口**（计划 §5.2 第 4 条、§7.6）：`parse_gltf`/`parse_obj`/`parse_pmx`/`parse_pmx_group`/`parse_stl` 及派生类构造在分发器单 mutex **锁内**执行，回调 `acquire`/`release`/`unload`/`clear` = 锁内重入死锁。四个解析 TU 头注已写死同款禁令。
 
 > ⚠️ **跨帧/跨系统持有必须重新 `acquire`，不要缓存裸指针**（§5.3 结论口径）：`borrow` 归零的那次 release、`unload`/`clear`/析构、LRU 淘汰（仅 borrow==0 条目）都会使指针立即失效；拿到的 `model*` 只在配对区间内有效。
 
