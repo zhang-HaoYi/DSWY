@@ -319,10 +319,91 @@ namespace declarative {
                 --remainder;
             }
             for (size_t fi : flex_idx) alloc_main[fi] = clamp_mn(n.children[fi], alloc_main[fi]);
+        } else if (free_main < 0 && flex_weight_sum > 0) {
+            // ---- T4: flex-shrink 加权收缩（对齐 CSS scaled flex shrink 语义）----
+            // 主轴空间不足（fixed 消耗超出可用空间）时，固定/声明尺寸子项
+            // （flex==0）优先保持自然尺寸；flex>0 子项按
+            //   收缩权重 = flex 因子 × 主轴基准尺寸（自然主轴尺寸，不含 margin）
+            // 加权分摊溢出量 overflow = -free_main（layout_descriptor 无独立
+            // shrink 字段，复用 flex>0 作为可收缩标记 —— 决策已登记手册/检查点）。
+            const int overflow = -free_main;
+
+            // 收缩项收集：基准尺寸 / 加权 / min 下限（收缩后不得低于 min）
+            struct shrink_item {
+                size_t     idx;      // children 索引
+                int        base;     // 主轴基准尺寸（自然尺寸，不含 margin）
+                long long  weight;   // flex × base 加权
+                int        floor_v;  // min 约束下限（≥0）
+            };
+            std::vector<shrink_item> items;
+            for (size_t fi : flex_idx) {
+                const auto nat = natural_size(n.children[fi],
+                                              {content.width, content.height}, depth + 1);
+                const int base = main_size({0, 0, nat.width, nat.height}, col);
+                const auto& cd = n.children[fi].layout.desc;
+                const bool min_s = col ? cd.min_h_set : cd.min_w_set;
+                const int  min_v = col ? cd.min_h    : cd.min_w;
+                const int floor_v = (std::max)(min_s ? min_v : 0, 0);
+                items.push_back({fi, base,
+                                 (long long)effs[fi].flex * (long long)base,
+                                 floor_v});
+            }
+
+            // 逐项收缩量：整数取整 + 余数补给靠前项；收缩后目标值再过
+            // clamp_mn 兜底（max 约束）。被 min 卡住的项冻结在 min，剩余
+            // 收缩量按权重一轮重分摊给未触底者（不要求迭代收敛）。
+            std::vector<int> shrink(items.size(), 0);
+            long long weight_sum = 0;
+            for (const auto& it : items) weight_sum += it.weight;
+            if (weight_sum > 0) {
+                std::vector<char> frozen(items.size(), 0);
+                for (int round = 0; round < 2; ++round) {
+                    // 本轮参与项：未冻结且仍有收缩余量（base→floor 之间）
+                    std::vector<size_t> live;
+                    long long live_weight = 0;
+                    for (size_t k = 0; k < items.size(); ++k) {
+                        const int cap = items[k].base - items[k].floor_v - shrink[k];
+                        if (!frozen[k] && cap > 0) {
+                            live.push_back(k);
+                            live_weight += items[k].weight;
+                        }
+                    }
+                    if (live.empty() || live_weight <= 0) break;
+                    int absorbed = 0;
+                    for (size_t k : live) {
+                        long long s = (long long)overflow * items[k].weight / live_weight;
+                        const int cap = items[k].base - items[k].floor_v - shrink[k];
+                        if (s > cap) s = cap;   // 触底项本轮只收到 min 为止
+                        shrink[k] += static_cast<int>(s);
+                        absorbed += static_cast<int>(s);
+                    }
+                    // 整数余数补给靠前参与项（同样受 min 下限约束）
+                    int remainder = overflow - absorbed;
+                    for (size_t k : live) {
+                        if (remainder <= 0) break;
+                        const int cap = items[k].base - items[k].floor_v - shrink[k];
+                        if (cap <= 0) continue;
+                        const int add = (remainder < cap) ? remainder : cap;
+                        shrink[k] += add;
+                        absorbed += add;
+                        remainder -= add;
+                    }
+                    // 触底（收缩量达 cap）项冻结，其未吸收部分进入下一轮重分摊
+                    for (size_t k : live) {
+                        if (shrink[k] >= items[k].base - items[k].floor_v) frozen[k] = 1;
+                    }
+                    if (absorbed >= overflow) break;   // 溢出量已全部吸收
+                }
+                // 未被吸收的剩余溢出量保留为总溢出（总占用可超出容器）——
+                // 所有可收缩项均已触底或基准为 0，登记为已知行为。
+            }
+            // 基准尺寸减去收缩量得到最终主轴长，再过 clamp_mn（兜 max 等约束）
+            for (size_t k = 0; k < items.size(); ++k)
+                alloc_main[items[k].idx] = items[k].base - shrink[k];
+            for (size_t fi : flex_idx) alloc_main[fi] = clamp_mn(n.children[fi], alloc_main[fi]);
         } else {
-            // 无 flex 权重或主轴空间不足（free<=0）：flex 子项分配 0。
-            // 注：空间不足时本阶段不做 flex-shrink 收缩（固定子不压缩、flex 子不收缩，
-            //     让固定子尺寸优先），此 W4 已知限制留待 S3/S4 补齐。
+            // 无 flex 权重或主轴恰好用尽（free==0）：flex 子项分配 0
+            // （free==0 路径与既有行为一致，像素级不变）。
             for (size_t fi : flex_idx) alloc_main[fi] = 0;
         }
 

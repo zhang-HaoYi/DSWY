@@ -398,3 +398,65 @@ label/button/checkbox/dropdown/text_display 的 `draw_text` 使用 `font_size` �
 | `window_context.cpp` | `on_resize` 传播到 adapter |
 | `window_ui_demo.cpp` | label height 声明 + 自绘标题栏 |
 | `label.h` / `button.h` / `checkbox.h` / `dropdown.h` / `text_display.h` | 文本 Y 坐标用 ascent+descent 居中 |
+
+## 十二、声明式 T3：主题切换失效刷新（${pal} 令牌重算回填）（2026-11-30）
+
+### 背景
+
+`theme_resolver.cpp` 的 `add_theme_listener` / `remove_theme_listener` 在 S0 已实现且被
+`test_theme_tokens` 验证（切换时 palette 已最新、回调被通知），但**零消费者**：已挂载的
+声明式树上以 `${pal.*}` 取色的控件停留在旧颜色，直到重新 mount。
+
+### 实现
+
+**「属性 ← 令牌」反向索引**（`include/UI/declarative/data_binding.h`，与 T2 的
+`binding_index` 对称）：
+
+- `token_binding_entry{node, property, raw_value}` + `token_binding_index`（令牌名 → 条目）；
+- `build_token_binding_index`：纯函数只读遍历，仅登记「颜色属性键（bg/fg 两组）且值确为
+  令牌（`${pal.xxx}` 或裸令牌名）」的条目；`#RRGGBB` 等字面量**不登记**，保证硬编码
+  颜色不受主题切换影响；
+- `token_index_detail`：颜色属性键集合的唯一定义处，`set_state` 与 `refresh_theme` 共用，
+  消除 `"bg"`/`"color"` 字面量多 TU 漂移（语义与 compiler 的 `k_bg`/`k_fg` 一致）。
+
+**view 侧**（`include/UI/declarative/view.h` / `src/ui_core/declarative/view.cpp`）：
+
+- 新增公开方法 `refresh_theme()`：遍历令牌索引 → `resolve_property_color(raw_value)` 对最新
+  palette 重算 → 与 `get_background_color()`/`get_text_color()` 比对 → **有变化才 setter
+  回填**（幂等）；`root_model()==nullptr` 静默无操作；
+- `mount()` 构建索引并 `add_theme_listener` 订阅，回调捕获 `m_reg` 的 **`weak_ptr`**，
+  `lock()` 成功后调 `live->refresh_theme()`；
+- `detach()` 统一退订（`~view` 与 `unmount` 共用，id 置 0 幂等）；移动构造/移动赋值把
+  `m_token_bindings`/`m_theme_listener` 一并搬迁、`m_reg->live` 重定向到新地址、旧对象
+  订阅 id 置 0（不重复退订）。
+
+**顺手修掉的隐患**：`scene` 先于 `view` 析构（多窗口）时 `m_root_model` 已悬垂，此前
+只有 `detach`/`unmount` 经存续令牌防护；T3 的 `refresh_theme` 新增同源防护
+（`if (m_scene && m_reg && !m_reg->scene_token.lock()) return;`），避免主题切换回调
+解引用已销毁 scene 的控件。此为**静默 UB 修复**（释放块仍可读，不加防护不崩溃，
+故新增用例只能作为无崩溃回归护栏，与既有测试 16 同约定）。
+
+**重绘**：引擎为每帧 `render_all()` 即时模式，改颜色属性即生效，无需 invalidate /
+dirty 接口（`control_base` 与 `scene` 均无此类 API）——未触碰控件库与 backend。
+
+### 测试与验证
+
+`test_window_ui_declarative` 22 → **32** 全绿；`test_theme_tokens` 7/7、
+`test_declarative_basic` 11/11、`test_declarative_layout` 24/24、
+`test_declarative_async` 8/8、`test_frameless_window` 8/8 均无回归。
+
+构建需 `CL=/DSDL_MAIN_HANDLED`（`text_input.h:14` 在 `#include <SDL2/SDL.h>` 前未
+`#define SDL_MAIN_HANDLED`，既有缺陷，非本次引入）。
+
+### 涉及文件
+
+| 文件 | 改动 |
+|------|------|
+| `include/UI/declarative/data_binding.h` | 新增 `token_binding_entry` / `token_binding_index` / `build_token_binding_index` / `token_index_detail` |
+| `include/UI/declarative/view.h` | 新增 `refresh_theme()` 公开方法与 `m_token_bindings` / `m_theme_listener` 私有成员 |
+| `src/ui_core/declarative/view.cpp` | `mount` 构建索引 + 订阅；`refresh_theme` 实现；`detach`/`unmount`/移动语义退订与搬迁 |
+| `tests/ui/test_window_ui_declarative.cpp` | 新增 10 例（令牌索引 1、颜色通道 3 例、主题切换 4 例、手动刷新/生命周期 1 例、移动赋值 1 例） |
+| `docs/开发手册/ui/Window/declarative/theme_tokens.md` | **新建**（模块定位/令牌解析/失效订阅/失效刷新/行为约定/非目标） |
+| `docs/开发手册/ui/Window/declarative/view.md` | 新增 §4 主题失效刷新；§5/§6 补令牌刷新限制 |
+| `docs/开发手册/ui/Window/declarative/data_binding.md` | 新增 §4 令牌反向索引；目录与定位表同步 |
+

@@ -24,6 +24,20 @@
 #include "UI/Window/control/model/label.h"
 #include "UI/Window/control/model/container.h"
 #include "UI/Window/control/model/panel.h"
+#include "UI/Window/control/model/checkbox.h"
+#include "UI/Window/control/model/slider.h"
+#include "UI/Window/control/model/progress_bar.h"
+#include "UI/Window/control/model/scroll_list.h"
+#include "UI/Window/control/model/popup.h"
+#include "UI/Window/control/model/toolbar.h"
+#include "UI/Window/control/model/context_menu.h"
+#include "UI/Window/control/model/image_popup.h"
+#include "UI/Window/control/model/text_display.h"
+#include "UI/Window/control/model/text_editor.h"
+#include "UI/Window/control/model/i18n_label.h"
+#include "UI/Window/control/model/markdown_renderer.h"
+#include "UI/Window/control/model/code_renderer.h"
+#include "UI/Window/control/model/console_output.h"
 #include "UI/Window/control/text_input.h"
 
 using namespace ui;
@@ -310,6 +324,157 @@ DEBUG_TEST(declarative, unknown_type_compile_returns_null) {
     using ui::declarative::compile;
     auto m = compile(dsl::node("gadget").build());   // undefined 类型
     DEBUG_EXPECT_TRUE(m == nullptr);
+}
+
+// ============================================================
+// 测试 10 (T1): 扩展控件类型的编译与类型化属性映射（每类至少 1 条）
+// ============================================================
+DEBUG_TEST(declarative, t1_extended_types_compile_and_map) {
+    using ui::declarative::compile;
+
+    // checkbox：checked=true
+    {
+        auto m = compile(dsl::node("checkbox").text("启用").attr("checked", "true").build());
+        auto* c = m ? m->get<control::checkbox>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) { DEBUG_EXPECT_TRUE(c->is_checked()); DEBUG_EXPECT_TRUE(c->get_text() == "启用"); }
+    }
+    // slider：min/max/value
+    {
+        auto m = compile(dsl::node("slider").attr("min", "10").attr("max", "200").attr("value", "120").build());
+        auto* c = m ? m->get<control::slider>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) {
+            DEBUG_EXPECT_EQ(c->get_min(), 10);
+            DEBUG_EXPECT_EQ(c->get_max(), 200);
+            DEBUG_EXPECT_EQ(c->value(), 120);
+        }
+    }
+    // progress_bar：value + range
+    {
+        auto m = compile(dsl::node("progress_bar").attr("min", "0").attr("max", "50").attr("value", "25").build());
+        auto* c = m ? m->get<control::progress_bar>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) { DEBUG_EXPECT_EQ(c->value(), 25); DEBUG_EXPECT_EQ(c->get_max(), 50); }
+    }
+    // scroll_list：items 逗号分隔
+    {
+        auto m = compile(dsl::node("scroll_list").attr("items", "a,b,c").build());
+        auto* c = m ? m->get<control::scroll_list>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) DEBUG_EXPECT_EQ(c->get_item_count(), 3u);
+    }
+    // popup：text → set_title
+    {
+        auto m = compile(dsl::node("popup").text("提示").build());
+        auto* c = m ? m->get<control::popup>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) DEBUG_EXPECT_TRUE(c->get_title() == "提示");
+    }
+    // toolbar：items
+    {
+        auto m = compile(dsl::node("toolbar").attr("items", "one,two").build());
+        auto* c = m ? m->get<control::toolbar>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) DEBUG_EXPECT_EQ(c->get_item_count(), 2u);
+    }
+    // status_bar：sections
+    {
+        auto m = compile(dsl::node("status_bar").attr("sections", "就绪,150ms").build());
+        auto* c = m ? m->get<control::status_bar>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) DEBUG_EXPECT_EQ(c->get_section_count(), 2u);
+    }
+    // context_menu：items（控件无公开 items 访问器，断言编译成功即可）
+    {
+        auto m = compile(dsl::node("context_menu").attr("items", "copy,paste").build());
+        auto* c = m ? m->get<control::context_menu>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+    }
+    // text_display / text_editor：text 经通用 set_text
+    {
+        auto m1 = compile(dsl::node("text_display").text("展示").build());
+        auto* c1 = m1 ? m1->get<control::text_display>() : nullptr;
+        DEBUG_EXPECT_TRUE(c1 != nullptr);
+        if (c1) DEBUG_EXPECT_TRUE(c1->get_full_text() == "展示");
+
+        auto m2 = compile(dsl::node("text_editor").text("编辑").build());
+        auto* c2 = m2 ? m2->get<control::text_editor>() : nullptr;
+        DEBUG_EXPECT_TRUE(c2 != nullptr);
+        if (c2) DEBUG_EXPECT_TRUE(c2->get_text() == "编辑");
+    }
+    // i18n_label：text → source_text（翻译后为原文回退，config 未配置时）
+    {
+        auto m = compile(dsl::node("i18n_label").text("你好").build());
+        auto* c = m ? m->get<control::i18n_label>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) DEBUG_EXPECT_TRUE(c->get_source_text() == "你好");
+    }
+    // i18n_button：text → source_text
+    {
+        auto m = compile(dsl::node("i18n_button").text("保存").build());
+        auto* c = m ? m->get<control::i18n_button>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) DEBUG_EXPECT_TRUE(c->get_source_text() == "保存");
+    }
+    // markdown_renderer：markdown 属性
+    {
+        auto m = compile(dsl::node("markdown_renderer").attr("markdown", "# 标题").build());
+        auto* c = m ? m->get<control::markdown_renderer>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) DEBUG_EXPECT_TRUE(c->get_markdown() == "# 标题");
+    }
+    // code_renderer：code + language
+    {
+        auto m = compile(dsl::node("code_renderer").attr("code", "int x=0;").attr("language", "cpp").build());
+        auto* c = m ? m->get<control::code_renderer>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) DEBUG_EXPECT_TRUE(c->get_code() == "int x=0;");
+    }
+    // console_output：text → append（追加语义；通用 set_text 路径达成，不双写）
+    {
+        auto m = compile(dsl::node("console_output").text("日志行").build());
+        auto* c = m ? m->get<control::console_output>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) DEBUG_EXPECT_EQ(c->get_line_count(), 1u);
+    }
+    // image_popup：text → set_title
+    {
+        auto m = compile(dsl::node("image_popup").text("照片").build());
+        auto* c = m ? m->get<control::image_popup>() : nullptr;
+        DEBUG_EXPECT_TRUE(c != nullptr);
+        if (c) DEBUG_EXPECT_TRUE(c->get_title() == "照片");
+    }
+    // 复杂控件冒烟：sidebar / tree_view / property_grid / color_picker /
+    // split_panel / canvas 仅建类型（编译非空 + name 映射）
+    for (const char* tn : {"sidebar", "tree_view", "property_grid",
+                           "color_picker", "split_panel", "canvas"}) {
+        auto m = compile(dsl::node(tn).id(tn).build());
+        DEBUG_EXPECT_TRUE(m != nullptr);
+        if (m) DEBUG_EXPECT_TRUE(m->get_name() == tn);
+    }
+}
+
+// ============================================================
+// 测试 11 (T1): 扩展类型编译别名走 node_type_from_name 规范化
+// ============================================================
+DEBUG_TEST(declarative, t1_alias_names_resolve) {
+    using ui::declarative::node_type_from_name;
+    DEBUG_EXPECT_TRUE(node_type_from_name("check")          == node_type::checkbox);
+    DEBUG_EXPECT_TRUE(node_type_from_name("progress")       == node_type::progress_bar);
+    DEBUG_EXPECT_TRUE(node_type_from_name("list")           == node_type::scroll_list);
+    DEBUG_EXPECT_TRUE(node_type_from_name("menu")           == node_type::context_menu);
+    DEBUG_EXPECT_TRUE(node_type_from_name("statusbar")      == node_type::status_bar);
+    DEBUG_EXPECT_TRUE(node_type_from_name("editor")         == node_type::text_editor);
+    DEBUG_EXPECT_TRUE(node_type_from_name("markdown")       == node_type::markdown_renderer);
+    DEBUG_EXPECT_TRUE(node_type_from_name("code")           == node_type::code_renderer);
+    DEBUG_EXPECT_TRUE(node_type_from_name("colorpicker")    == node_type::color_picker);
+    // 排除项：无别名、无注册 → undefined
+    DEBUG_EXPECT_TRUE(node_type_from_name("image")          == node_type::undefined);
+    DEBUG_EXPECT_TRUE(node_type_from_name("dropdown")       == node_type::undefined);
+    DEBUG_EXPECT_TRUE(node_type_from_name("dock_system")    == node_type::undefined);
+    DEBUG_EXPECT_TRUE(node_type_from_name("custom")         == node_type::undefined);
+    DEBUG_EXPECT_TRUE(node_type_from_name("scroll_view")    == node_type::undefined);
 }
 
 // ============================================================

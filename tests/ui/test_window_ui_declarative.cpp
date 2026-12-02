@@ -24,6 +24,9 @@
 #include "UI/declarative/layout.h"
 #include "UI/declarative/layout_solver.h"
 #include "UI/declarative/view.h"
+#include "UI/declarative/data_binding.h"      // T3：token_binding_index 纯函数
+#include "UI/declarative/theme_tokens.h"      // T3：令牌解析对照
+#include "UI/Window/theme.h"                  // T3：theme_manager::palette()
 #include "UI/Window/scene.h"
 #include "UI/Window/control/model.h"
 #include "UI/Window/control/model/container.h"
@@ -459,6 +462,611 @@ DEBUG_TEST(window_ui_declarative, scene_destroyed_before_view_safe) {
     v.unmount();
     // v 持续存活至作用域末，由 ~view 再做一次安全清理（不得崩溃/UB）
 }
+
+// ============================================================
+// 测试 17: T2 响应式 —— set_state 后绑定 text 的控件文本变化
+// ============================================================
+DEBUG_TEST(window_ui_declarative, set_state_updates_bound_text) {
+    scene sc;
+    // 构造带绑定的树：a 的 attrs["text"]="@{title}"、b 的结构化 text="@{greeting}"
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(200, 200);
+    root.layout.stretch = true;
+
+    ui::declarative::ui_node a(node_type::label, "a");
+    a.layout.desc = layout_descriptor().with_flex(1);
+    a.attrs["text"] = "@{title}";
+    ui::declarative::ui_node b(node_type::label, "b");
+    b.layout.desc = layout_descriptor().with_flex(1);
+    b.text = "@{greeting}";
+    root.children.push_back(std::move(a));
+    root.children.push_back(std::move(b));
+
+    ui::declarative::state_env env;
+    env["title"]    = "初始标题";
+    env["greeting"] = "你好";
+    auto v = view::mount(sc, root, env);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+
+    auto* c = v.root_model()->get<control::container>();
+    DEBUG_EXPECT_TRUE(c != nullptr && c->children().size() == 2);
+    // 挂载时同步求值：绑定已按 env 回填
+    DEBUG_EXPECT_EQ(c->children()[0]->get_text(), std::string("初始标题"));
+    DEBUG_EXPECT_EQ(c->children()[1]->get_text(), std::string("你好"));
+
+    // set_state：绑定 title 的 a 文本变化
+    v.set_state("title", "更新标题");
+    DEBUG_EXPECT_EQ(c->children()[0]->get_text(), std::string("更新标题"));
+    // 绑定 greeting 的 b 不受影响（不同 key 的局部性）
+    DEBUG_EXPECT_EQ(c->children()[1]->get_text(), std::string("你好"));
+
+    // 结构化 text 通道同样响应
+    v.set_state("greeting", " hello");
+    DEBUG_EXPECT_EQ(c->children()[1]->get_text(), std::string(" hello"));
+}
+
+// ============================================================
+// 测试 18: T2 响应式局部性 —— 未受影响控件不被重写（text/bounds 不变）
+// ============================================================
+DEBUG_TEST(window_ui_declarative, set_state_locality_unaffected) {
+    scene sc;
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(300, 200);
+    root.layout.stretch = true;
+
+    // bound：绑定 @{title}；static_label：纯静态 text；abs：绝对坐标静态节点
+    ui::declarative::ui_node bound(node_type::label, "bound");
+    bound.layout.desc = layout_descriptor().with_flex(1);
+    bound.attrs["text"] = "@{title}";
+    ui::declarative::ui_node static_label(node_type::label, "static_label");
+    static_label.layout.desc = layout_descriptor().with_flex(1);
+    static_label.text = "静态文本";
+    ui::declarative::ui_node abs(node_type::label, "abs");
+    abs.attrs["x"] = "11"; abs.attrs["y"] = "22";
+    abs.attrs["w"] = "33"; abs.attrs["h"] = "44";
+    abs.text = "绝对节点";
+    root.children.push_back(std::move(bound));
+    root.children.push_back(std::move(static_label));
+    root.children.push_back(std::move(abs));
+
+    ui::declarative::state_env env;
+    env["title"] = "旧值";
+    auto v = view::mount(sc, root, env);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+
+    auto* c = v.root_model()->get<control::container>();
+    DEBUG_EXPECT_TRUE(c != nullptr && c->children().size() == 3);
+    const std::string static_before = c->children()[1]->get_text();
+    const rect abs_before = c->children()[2]->get_bounds();
+
+    v.set_state("title", "新值");
+    // 绑定控件已更新
+    DEBUG_EXPECT_EQ(c->children()[0]->get_text(), std::string("新值"));
+    // 静态控件 text 不被重写
+    DEBUG_EXPECT_EQ(c->children()[1]->get_text(), static_before);
+    DEBUG_EXPECT_EQ(c->children()[1]->get_text(), std::string("静态文本"));
+    // 绝对坐标静态控件 bounds 不被 set_state 触碰（局部性：不绕过布局通道）
+    const rect abs_after = c->children()[2]->get_bounds();
+    DEBUG_EXPECT_RECT(abs_after, abs_before.x, abs_before.y, abs_before.width, abs_before.height);
+}
+
+// ============================================================
+// 测试 19: T2 —— 未注册 key 无副作用（所有控件保持不变）
+// ============================================================
+DEBUG_TEST(window_ui_declarative, set_state_unknown_key_no_side_effect) {
+    scene sc;
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(200, 100);
+    root.layout.stretch = true;
+
+    ui::declarative::ui_node a(node_type::label, "a");
+    a.layout.desc = layout_descriptor().with_flex(1);
+    a.attrs["text"] = "@{known}";
+    ui::declarative::ui_node b(node_type::label, "b");
+    b.layout.desc = layout_descriptor().with_flex(1);
+    b.text = "固定";
+    root.children.push_back(std::move(a));
+    root.children.push_back(std::move(b));
+
+    ui::declarative::state_env env;
+    env["known"] = "原值";
+    auto v = view::mount(sc, root, env);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+
+    auto* c = v.root_model()->get<control::container>();
+    DEBUG_EXPECT_TRUE(c != nullptr && c->children().size() == 2);
+    const rect a_before = c->children()[0]->get_bounds();
+
+    // 未注册 key：无任何回填副作用
+    v.set_state("unknown_key", "任意值");
+    DEBUG_EXPECT_EQ(c->children()[0]->get_text(), std::string("原值"));
+    DEBUG_EXPECT_EQ(c->children()[1]->get_text(), std::string("固定"));
+    const rect a_after = c->children()[0]->get_bounds();
+    DEBUG_EXPECT_RECT(a_after, a_before.x, a_before.y, a_before.width, a_before.height);
+
+    // 未注册后再注册同名 key 的合法更新仍正常（env 已被更新，绑定求值不受污染）
+    v.set_state("known", "新值");
+    DEBUG_EXPECT_EQ(c->children()[0]->get_text(), std::string("新值"));
+}
+
+// ============================================================
+// 测试 20: T2 —— set_state 与 relayout 共存（状态回填不因重排丢失）
+// ============================================================
+DEBUG_TEST(window_ui_declarative, set_state_then_relayout_coexist) {
+    scene sc;
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(200, 200);
+    root.layout.stretch = true;
+
+    ui::declarative::ui_node a(node_type::label, "a");
+    a.layout.desc = layout_descriptor().with_flex(1);
+    a.attrs["text"] = "@{title}";
+    ui::declarative::ui_node b(node_type::label, "b");
+    b.layout.desc = layout_descriptor().with_flex(1);
+    b.text = "固定";
+    root.children.push_back(std::move(a));
+    root.children.push_back(std::move(b));
+
+    ui::declarative::state_env env;
+    env["title"] = "挂载时";
+    auto v = view::mount(sc, root, env);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+    auto* c = v.root_model()->get<control::container>();
+    DEBUG_EXPECT_TRUE(c != nullptr);
+
+    // 先 set_state 再 relayout：文本回填不被重排覆盖
+    v.set_state("title", "响应式值");
+    DEBUG_EXPECT_EQ(c->children()[0]->get_text(), std::string("响应式值"));
+    v.relayout(rect(0, 0, 200, 400));
+    DEBUG_EXPECT_EQ(c->children()[0]->get_text(), std::string("响应式值"));
+    DEBUG_EXPECT_EQ(c->children()[1]->get_text(), std::string("固定"));
+    // 且 relayout 确实生效（bounds 已按新视口更新：400÷2=200）
+    DEBUG_EXPECT_EQ(c->children()[0]->get_bounds().height, 200);
+
+    // 反向顺序：先 relayout 再 set_state，回填同样正常
+    v.relayout(rect(0, 0, 100, 100));
+    v.set_state("title", "再次更新");
+    DEBUG_EXPECT_EQ(c->children()[0]->get_text(), std::string("再次更新"));
+    DEBUG_EXPECT_EQ(c->children()[0]->get_bounds().height, 50);   // 100÷2
+}
+
+// ============================================================
+// 测试 21: T2 —— mount 失败（空视图）时 set_state 静默无操作
+// ============================================================
+DEBUG_TEST(window_ui_declarative, set_state_on_failed_mount_no_op) {
+    scene sc;
+    // 未识别类型 → compile 失败 → 空视图（root_model()==nullptr）
+    ui::declarative::ui_node bad(node_type::undefined, "bad");
+    bad.type_name = "no_such_control_type";
+    auto v = view::mount(sc, bad);
+    DEBUG_EXPECT_TRUE(v.root_model() == nullptr);
+
+    // 契约：静默无操作，不崩溃、不产生副作用
+    v.set_state("any_key", "any_value");
+    DEBUG_EXPECT_TRUE(v.root_model() == nullptr);
+
+    // 未挂载视图（默认构造）同样安全
+    view empty;
+    empty.set_state("any_key", "any_value");
+}
+
+// ============================================================
+// 测试 22: T3 令牌反向索引 —— 仅登记颜色属性中的令牌分支
+// ============================================================
+DEBUG_TEST(window_ui_declarative, token_index_registers_tokens_only) {
+    ui::declarative::ui_node root(node_type::container, "root");
+    // 令牌：${pal.xxx} 形态
+    root.attrs["bg"] = "${pal.surface}";
+    // 令牌：裸令牌名
+    root.attrs["color"] = "on_surface";
+    // 硬编码 hex：不登记
+    root.attrs["background_color"] = "#FF0000";
+    // 非法值：不登记
+    root.attrs["text_color"] = "not_a_color";
+    // 非颜色属性即便值是令牌名也不登记
+    root.attrs["x"] = "primary";
+
+    ui::declarative::ui_node child(node_type::label, "child");
+    child.attrs["fg"] = "${pal.on_surface}";
+    child.attrs["bg"] = "#00FF0080";     // 8 位 hex 同样不登记
+    root.children.push_back(std::move(child));
+
+    ui::declarative::token_binding_index index;
+    ui::declarative::build_token_binding_index(root, index);
+
+    // ${pal.surface} → 键 "surface"；裸 "on_surface" → 键 "on_surface"；
+    // child 的 ${pal.on_surface} 追加到同一键
+    DEBUG_EXPECT_EQ(index.size(), static_cast<size_t>(2));
+    DEBUG_EXPECT_EQ(index["surface"].size(), static_cast<size_t>(1));
+    DEBUG_EXPECT_EQ(index["surface"][0].property, std::string("bg"));
+    DEBUG_EXPECT_EQ(index["surface"][0].raw_value, std::string("${pal.surface}"));
+    DEBUG_EXPECT_TRUE(index["surface"][0].node == &root);
+
+    DEBUG_EXPECT_EQ(index["on_surface"].size(), static_cast<size_t>(2));
+    DEBUG_EXPECT_EQ(index["on_surface"][0].property, std::string("color"));
+    DEBUG_EXPECT_EQ(index["on_surface"][0].raw_value, std::string("on_surface"));
+    DEBUG_EXPECT_EQ(index["on_surface"][1].property, std::string("fg"));
+    DEBUG_EXPECT_TRUE(index["on_surface"][1].node == &root.children[0]);
+
+    // hex / 非法值 / 非颜色属性均未登记
+    for (const auto& [token, entries] : index) {
+        (void)token;
+        for (const auto& e : entries) {
+            DEBUG_EXPECT_TRUE(e.property == "bg" || e.property == "color" || e.property == "fg");
+            DEBUG_EXPECT_FALSE(e.raw_value.rfind('#', 0) == 0);
+        }
+    }
+}
+
+// ============================================================
+// 测试 23: T3 —— set_state 颜色通道（${pal.xxx} 令牌值）
+// ============================================================
+DEBUG_TEST(window_ui_declarative, set_state_color_token_channel) {
+    auto& tm = theme_manager::get();
+    tm.init();
+    tm.set_fluent_light();
+
+    scene sc;
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(200, 100);
+    root.layout.stretch = true;
+    ui::declarative::ui_node a(node_type::label, "a");
+    a.layout.desc = layout_descriptor().with_flex(1);
+    a.attrs["bg"] = "@{surface_token}";
+    root.children.push_back(std::move(a));
+
+    ui::declarative::state_env env;
+    env["surface_token"] = "${pal.surface}";
+    auto v = view::mount(sc, root, env);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+
+    auto* c = v.root_model()->get<control::container>();
+    DEBUG_EXPECT_TRUE(c != nullptr && c->children().size() == 1);
+    // 挂载时求值 + 令牌解析：bg == 当前 palette.surface
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == tm.palette().surface);
+
+    // set_state 换令牌 → 颜色跟随新令牌
+    v.set_state("surface_token", "${pal.primary}");
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == tm.palette().primary);
+
+    // 换回裸令牌名（同样走令牌分支）
+    v.set_state("surface_token", "on_primary_container");
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == tm.palette().on_primary_container);
+}
+
+// ============================================================
+// 测试 24: T3 —— set_state 颜色通道（#RRGGBB 字面量兜底）
+// ============================================================
+DEBUG_TEST(window_ui_declarative, set_state_color_hex_literal) {
+    scene sc;
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(200, 100);
+    root.layout.stretch = true;
+    ui::declarative::ui_node a(node_type::label, "a");
+    a.layout.desc = layout_descriptor().with_flex(1);
+    a.attrs["color"] = "@{fg_color}";
+    root.children.push_back(std::move(a));
+
+    ui::declarative::state_env env;
+    env["fg_color"] = "#12AB34";
+    auto v = view::mount(sc, root, env);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+    auto* c = v.root_model()->get<control::container>();
+    DEBUG_EXPECT_TRUE(c != nullptr && c->children().size() == 1);
+
+    // 6 位 hex → 对应 RGB + 不透明
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_text_color() == color::from_hex(0x12AB34));
+
+    // 8 位 hex → 带 alpha
+    v.set_state("fg_color", "#FF000080");
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_text_color() == color::from_hex(0xFF000080));
+}
+
+// ============================================================
+// 测试 25: T3 —— set_state 颜色通道（非法值 → transparent 兜底）
+// ============================================================
+DEBUG_TEST(window_ui_declarative, set_state_color_invalid_transparent) {
+    scene sc;
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(200, 100);
+    root.layout.stretch = true;
+    ui::declarative::ui_node a(node_type::label, "a");
+    a.layout.desc = layout_descriptor().with_flex(1);
+    a.attrs["bg"] = "@{maybe_color}";
+    root.children.push_back(std::move(a));
+
+    ui::declarative::state_env env;
+    env["maybe_color"] = "#00FF00";
+    auto v = view::mount(sc, root, env);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+    auto* c = v.root_model()->get<control::container>();
+    DEBUG_EXPECT_TRUE(c != nullptr && c->children().size() == 1);
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == color::from_hex(0x00FF00));
+
+    // 非法值：既非令牌也非 hex → 透明兜底（与 compiler 同语义）
+    v.set_state("maybe_color", "not_a_color");
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == color::transparent());
+}
+
+// ============================================================
+// 测试 26: T3 —— 主题切换自动刷新 ${pal} 令牌颜色（硬编码不受影响）
+// ============================================================
+DEBUG_TEST(window_ui_declarative, theme_switch_refreshes_token_colors) {
+    auto& tm = theme_manager::get();
+    tm.init();
+    tm.set_fluent_light();
+
+    scene sc;
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(300, 200);
+    root.layout.stretch = true;
+
+    // tokened：bg 与 color 均走 ${pal} 令牌
+    ui::declarative::ui_node tokened(node_type::label, "tokened");
+    tokened.layout.desc = layout_descriptor().with_flex(1);
+    tokened.attrs["bg"] = "${pal.surface}";
+    tokened.attrs["color"] = "${pal.on_surface}";
+    // hardcoded：bg 为 hex 字面量（不登记令牌索引）
+    ui::declarative::ui_node hardcoded(node_type::label, "hardcoded");
+    hardcoded.layout.desc = layout_descriptor().with_flex(1);
+    hardcoded.attrs["bg"] = "#FF0000";
+    root.children.push_back(std::move(tokened));
+    root.children.push_back(std::move(hardcoded));
+
+    auto v = view::mount(sc, root);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+    auto* c = v.root_model()->get<control::container>();
+    DEBUG_EXPECT_TRUE(c != nullptr && c->children().size() == 2);
+
+    const color light_surface    = tm.palette().surface;
+    const color light_on_surface = tm.palette().on_surface;
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == light_surface);
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_text_color() == light_on_surface);
+    DEBUG_EXPECT_TRUE(c->children()[1]->get_background_color() == color::from_hex(0xFF0000));
+
+    // 切换到暗色：令牌颜色应自动跟随新 palette（无需手动 refresh_theme）
+    tm.set_fluent_dark();
+    const color dark_surface    = tm.palette().surface;
+    const color dark_on_surface = tm.palette().on_surface;
+    DEBUG_EXPECT_TRUE(dark_surface != light_surface);            // 主题确实不同
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == dark_surface);
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_text_color() == dark_on_surface);
+    // 硬编码 hex 颜色不受主题切换影响
+    DEBUG_EXPECT_TRUE(c->children()[1]->get_background_color() == color::from_hex(0xFF0000));
+
+    // 切回浅色：颜色回到浅色 palette（双向可逆）
+    tm.set_fluent_light();
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == light_surface);
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_text_color() == light_on_surface);
+    DEBUG_EXPECT_TRUE(c->children()[1]->get_background_color() == color::from_hex(0xFF0000));
+}
+
+// ============================================================
+// 测试 27: T3 —— view 析构后切换主题不崩溃（监听器已退订、无悬垂回调）
+// ============================================================
+DEBUG_TEST(window_ui_declarative, theme_switch_after_view_destroyed_safe) {
+    auto& tm = theme_manager::get();
+    tm.init();
+    tm.set_fluent_light();
+
+    {
+        scene sc;   // scene 先声明 → 后于 view 析构
+        sc.set_size(200, 120);
+        ui::declarative::ui_node root(node_type::container, "root");
+        root.layout.desc = layout_descriptor::column().size_px(200, 100);
+        root.layout.stretch = true;
+        ui::declarative::ui_node a(node_type::label, "a");
+        a.layout.desc = layout_descriptor().with_flex(1);
+        a.attrs["bg"] = "${pal.surface}";
+        root.children.push_back(std::move(a));
+
+        auto v = view::mount(sc, root);
+        DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+        tm.set_fluent_dark();   // 挂载期间正常触达
+        DEBUG_EXPECT_TRUE(v.root_model()->get<control::container>()->children()[0]
+                              ->get_background_color() == tm.palette().surface);
+    }   // v 析构 → 应退订主题监听器
+
+    // 视图销毁后再切换主题：不崩溃、无悬垂回调
+    tm.set_fluent_light();
+    tm.set_material_dark();
+    tm.set_fluent_light();
+}
+
+// ============================================================
+// 测试 28: T3 —— view 移动后主题切换仍正确刷新（对齐测试 13 移动语义）
+// ============================================================
+DEBUG_TEST(window_ui_declarative, theme_switch_after_view_moved_refreshes) {
+    auto& tm = theme_manager::get();
+    tm.init();
+    tm.set_fluent_light();
+
+    scene sc;
+    sc.set_size(200, 120);
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(200, 100);
+    root.layout.stretch = true;
+    ui::declarative::ui_node a(node_type::label, "a");
+    a.layout.desc = layout_descriptor().with_flex(1);
+    a.attrs["bg"] = "${pal.surface}";
+    root.children.push_back(std::move(a));
+
+    auto v = view::mount(sc, root);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+    auto* c = v.root_model()->get<control::container>();
+    DEBUG_EXPECT_TRUE(c != nullptr);
+
+    auto v2 = std::move(v);              // 移动：监听器应定向到 v2
+    DEBUG_EXPECT_TRUE(v2.root_model() != nullptr);
+    DEBUG_EXPECT_TRUE(v.root_model() == nullptr);
+
+    // 移动后切换主题：新地址 v2 的控件被刷新
+    tm.set_fluent_dark();
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == tm.palette().surface);
+    tm.set_fluent_light();
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == tm.palette().surface);
+
+    // 旧对象（已空）析构不应重复退订导致新订阅失效：再次切换仍生效
+    {
+        view discarded = std::move(v);   // v 已为空视图，移动仅搬运空状态
+        (void)discarded;
+    }
+    tm.set_material_dark();
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == tm.palette().surface);
+}
+
+// ============================================================
+// 测试 29: T3 —— refresh_theme 幂等与未挂载静默无操作
+// ============================================================
+DEBUG_TEST(window_ui_declarative, refresh_theme_idempotent_and_unmounted_noop) {
+    auto& tm = theme_manager::get();
+    tm.init();
+    tm.set_fluent_light();
+
+    // 未挂载（默认构造）视图：静默无操作
+    view empty;
+    empty.refresh_theme();
+
+    scene sc;
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(200, 100);
+    root.layout.stretch = true;
+    ui::declarative::ui_node a(node_type::label, "a");
+    a.layout.desc = layout_descriptor().with_flex(1);
+    a.attrs["bg"] = "${pal.surface}";
+    root.children.push_back(std::move(a));
+
+    auto v = view::mount(sc, root);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+    auto* c = v.root_model()->get<control::container>();
+
+    // 同一主题下重复手动刷新：颜色不变（幂等，无多余写）
+    v.refresh_theme();
+    v.refresh_theme();
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == tm.palette().surface);
+
+    // 手动切主题后不依赖监听器、直接 refresh_theme 也能刷新（公开方法契约）
+    tm.set_fluent_dark();
+    v.refresh_theme();
+    DEBUG_EXPECT_TRUE(c->children()[0]->get_background_color() == tm.palette().surface);
+
+    // 卸载后 refresh_theme 静默无操作（root_model()==nullptr）
+    v.unmount();
+    v.refresh_theme();
+    tm.set_fluent_light();   // 卸载后主题切换也不应触达该视图
+    DEBUG_EXPECT_TRUE(v.root_model() == nullptr);
+}
+
+
+// ============================================================
+// 测试 30: T3 —— scene 先于 view 析构（多窗口）后切主题不崩溃
+// ============================================================
+DEBUG_TEST(window_ui_declarative, theme_switch_after_scene_destroyed_safe) {
+    auto& tm = theme_manager::get();
+    tm.init();
+    tm.set_fluent_light();
+
+    std::unique_ptr<scene> sp = std::make_unique<scene>();
+    sp->set_size(200, 120);
+    ui::declarative::ui_node root(node_type::container, "root");
+    root.layout.desc = layout_descriptor::column().size_px(200, 100);
+    root.layout.stretch = true;
+    ui::declarative::ui_node a(node_type::label, "a");
+    a.layout.desc = layout_descriptor().with_flex(1);
+    a.attrs["bg"] = "${pal.surface}";
+    root.children.push_back(std::move(a));
+
+    auto v = view::mount(*sp, root);
+    DEBUG_EXPECT_TRUE(v.root_model() != nullptr);
+
+    sp.reset();   // scene 先析构 → 根模型随之销毁，m_root_model 悬垂
+
+    // 主题切换会触达该 view 的监听器：必须经 scene 存续令牌跳过控件访问（不崩溃）
+    tm.set_fluent_dark();
+    tm.set_material_dark();
+    // 显式手动刷新同样安全
+    v.refresh_theme();
+    tm.set_fluent_light();
+}
+
+// ============================================================
+// 测试 31: T3 —— view::operator=(view&&) 移动赋值后的主题订阅归属
+//           （两个已挂载对象，各自持有不同令牌的控件树）
+// ============================================================
+DEBUG_TEST(window_ui_declarative, theme_switch_after_view_move_assigned) {
+    auto& tm = theme_manager::get();
+    tm.init();
+    tm.set_fluent_light();
+
+    scene sc;
+    sc.set_size(200, 240);
+
+    // 两棵不同令牌的树：A 用 ${pal.surface}，B 用 ${pal.primary}。
+    // 两棵树各自独立（不同 ui_node 深拷贝、不同控件），故「刷新错对象」会
+    // 产生可观测的颜色错位（surface 与 primary 在任一主题下都不相等）。
+    ui::declarative::ui_node root_a(node_type::container, "root_a");
+    root_a.layout.desc = layout_descriptor::column().size_px(200, 100);
+    root_a.layout.stretch = true;
+    ui::declarative::ui_node a(node_type::label, "a");
+    a.layout.desc = layout_descriptor().with_flex(1);
+    a.attrs["bg"] = "${pal.surface}";
+    root_a.children.push_back(std::move(a));
+
+    ui::declarative::ui_node root_b(node_type::container, "root_b");
+    root_b.layout.desc = layout_descriptor::column().size_px(200, 100);
+    root_b.layout.stretch = true;
+    ui::declarative::ui_node b(node_type::label, "b");
+    b.layout.desc = layout_descriptor().with_flex(1);
+    b.attrs["bg"] = "${pal.primary}";
+    root_b.children.push_back(std::move(b));
+
+    auto va = view::mount(sc, root_a);   // 将被 operator= 覆盖的对象
+    auto vb = view::mount(sc, root_b);   // 赋值来源对象
+    DEBUG_EXPECT_TRUE(va.root_model() != nullptr);
+    DEBUG_EXPECT_TRUE(vb.root_model() != nullptr);
+
+    auto* ca = va.root_model()->get<control::container>();
+    auto* cb = vb.root_model()->get<control::container>();
+    DEBUG_EXPECT_TRUE(ca != nullptr && ca->children().size() == 1);
+    DEBUG_EXPECT_TRUE(cb != nullptr && cb->children().size() == 1);
+    DEBUG_EXPECT_TRUE(ca != cb);                      // 两棵树确实是不同控件树
+    control::model* root_model_a = va.root_model();
+    control::model* root_model_b = vb.root_model();
+
+    const color light_surface = tm.palette().surface;
+    const color light_primary = tm.palette().primary;
+    DEBUG_EXPECT_TRUE(light_surface != light_primary);   // 两令牌颜色可区分
+    DEBUG_EXPECT_TRUE(ca->children()[0]->get_background_color() == light_surface);
+    DEBUG_EXPECT_TRUE(cb->children()[0]->get_background_color() == light_primary);
+
+    // 对【已挂载】对象做移动赋值：va 接管 vb 的整棵树/索引/订阅，vb 变空视图。
+    // 覆盖范围：operator=(view&&) 先 detach() 旧对象（退订旧订阅 + 摘 resize 钩子），
+    // 再搬迁 m_token_bindings / m_theme_listener 并把 m_reg->live 重定向到 va。
+    va = std::move(vb);
+    DEBUG_EXPECT_TRUE(va.root_model() == root_model_b);   // va 现在持有 B 的根模型
+    DEBUG_EXPECT_TRUE(vb.root_model() == nullptr);        // vb 已空（订阅 id 已转移）
+    DEBUG_EXPECT_TRUE(va.root_model() != root_model_a);
+
+    // 切换主题：只有【赋值后】的 va 所持树（B 的树）被刷新为 dark primary；
+    // 被覆盖的旧树（A 的树，scene 仍托管其所有权故控件仍存活）必须保持浅色
+    // ——证明 va 原先的订阅已随 detach() 退订、没有被重复刷新。
+    tm.set_fluent_dark();
+    const color dark_primary = tm.palette().primary;
+    DEBUG_EXPECT_TRUE(dark_primary != light_primary);
+    DEBUG_EXPECT_TRUE(cb->children()[0]->get_background_color() == dark_primary);
+    DEBUG_EXPECT_TRUE(ca->children()[0]->get_background_color() == light_surface);
+
+    // 再切一次（不同品牌主题）：新对象继续跟随，旧树仍不动、无崩溃。
+    tm.set_material_dark();
+    DEBUG_EXPECT_TRUE(cb->children()[0]->get_background_color() == tm.palette().primary);
+    DEBUG_EXPECT_TRUE(ca->children()[0]->get_background_color() == light_surface);
+
+    // 切回浅色：新对象回到浅色 primary（双向可逆），旧树全程未被触碰。
+    tm.set_fluent_light();
+    DEBUG_EXPECT_TRUE(cb->children()[0]->get_background_color() == light_primary);
+    DEBUG_EXPECT_TRUE(ca->children()[0]->get_background_color() == light_surface);
+}
+
 
 // ============================================================
 // 主函数

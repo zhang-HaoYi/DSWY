@@ -24,14 +24,46 @@ namespace declarative {
 
     // ========================================================================
     // 声明式节点类型 —— 对应现有 ui::control_type / factory_registry 已注册控件
+    //
+    // T1 扩展：从 5 种扩展到覆盖 register_builtin_controls（scene.h:62-91）
+    // 已注册的全部常规控件。范围裁定（一致性执行）：
+    //   * 纳入：工厂已注册的 25 种常规控件（含 popup→popup_menu、
+    //     scroll_list→list_view 两个静态类型映射特例）；
+    //   * 排除：image / dropdown（工厂注册被注释，scene.h:76-77，编译必返
+    //     nullptr，不提供「必失败」路径）；
+    //   * 排除：dock_system / dock_layout / custom / scroll_view / canvas
+    //     之外的未注册或交互型控件（custom 单槽位、scroll_view 无工厂）。
     // ========================================================================
     enum class node_type {
-        undefined,      // 未识别类型（编译时按 type_name 兜底或报错）
+        undefined,          // 未识别类型（编译时按 type_name 兜底或报错）
         label,
         button,
         container,
         panel,
-        text_input
+        text_input,
+        // ---- T1 扩展：以下与 scene.h register_builtin_controls 一一对应 ----
+        checkbox,           // <checkbox>/<check>
+        slider,             // <slider>
+        progress_bar,       // <progress_bar>/<progress>
+        scroll_list,        // <scroll_list>/<list>（control_type::list_view）
+        popup,              // <popup>（control_type::popup_menu）
+        toolbar,            // <toolbar>
+        status_bar,         // <status_bar>
+        context_menu,       // <context_menu>
+        split_panel,        // <split_panel>
+        color_picker,       // <color_picker>
+        image_popup,        // <image_popup>
+        text_display,       // <text_display>
+        text_editor,        // <text_editor>
+        i18n_label,         // <i18n_label>
+        i18n_button,        // <i18n_button>
+        sidebar,            // <sidebar>
+        markdown_renderer,  // <markdown_renderer>/<markdown>
+        code_renderer,      // <code_renderer>/<code>
+        console_output,     // <console_output>
+        tree_view,          // <tree_view>
+        property_grid,      // <property_grid>
+        canvas              // <canvas>
     };
 
     // 由节点类型枚举取字符串名（"label"/"button"/...），供日志与 S4 HTML 输出
@@ -84,12 +116,34 @@ namespace declarative {
     // ========================================================================
     inline const char* node_type_name(node_type t) {
         switch (t) {
-            case node_type::label:      return "label";
-            case node_type::button:     return "button";
-            case node_type::container:  return "container";
-            case node_type::panel:      return "panel";
-            case node_type::text_input: return "text_input";
-            default:                    return "undefined";
+            case node_type::label:            return "label";
+            case node_type::button:           return "button";
+            case node_type::container:        return "container";
+            case node_type::panel:            return "panel";
+            case node_type::text_input:       return "text_input";
+            case node_type::checkbox:         return "checkbox";
+            case node_type::slider:           return "slider";
+            case node_type::progress_bar:     return "progress_bar";
+            case node_type::scroll_list:      return "scroll_list";
+            case node_type::popup:            return "popup";
+            case node_type::toolbar:          return "toolbar";
+            case node_type::status_bar:       return "status_bar";
+            case node_type::context_menu:     return "context_menu";
+            case node_type::split_panel:      return "split_panel";
+            case node_type::color_picker:     return "color_picker";
+            case node_type::image_popup:      return "image_popup";
+            case node_type::text_display:     return "text_display";
+            case node_type::text_editor:      return "text_editor";
+            case node_type::i18n_label:       return "i18n_label";
+            case node_type::i18n_button:      return "i18n_button";
+            case node_type::sidebar:          return "sidebar";
+            case node_type::markdown_renderer:return "markdown_renderer";
+            case node_type::code_renderer:    return "code_renderer";
+            case node_type::console_output:   return "console_output";
+            case node_type::tree_view:        return "tree_view";
+            case node_type::property_grid:    return "property_grid";
+            case node_type::canvas:           return "canvas";
+            default:                          return "undefined";
         }
     }
 
@@ -100,6 +154,38 @@ namespace declarative {
         if (name == "panel")      return node_type::panel;
         if (name == "text_input" || name == "textbox" || name == "input")
             return node_type::text_input;
+        // ---- T1 扩展：别名见各行的 <tag> 注释 ----
+        if (name == "checkbox" || name == "check")
+            return node_type::checkbox;
+        if (name == "slider")                    return node_type::slider;
+        if (name == "progress_bar" || name == "progress")
+            return node_type::progress_bar;
+        if (name == "scroll_list" || name == "list")
+            return node_type::scroll_list;
+        if (name == "popup")                     return node_type::popup;
+        if (name == "toolbar")                   return node_type::toolbar;
+        if (name == "status_bar" || name == "statusbar")
+            return node_type::status_bar;
+        if (name == "context_menu" || name == "menu")
+            return node_type::context_menu;
+        if (name == "split_panel")               return node_type::split_panel;
+        if (name == "color_picker" || name == "colorpicker")
+            return node_type::color_picker;
+        if (name == "image_popup")               return node_type::image_popup;
+        if (name == "text_display")              return node_type::text_display;
+        if (name == "text_editor" || name == "editor")
+            return node_type::text_editor;
+        if (name == "i18n_label")                return node_type::i18n_label;
+        if (name == "i18n_button")               return node_type::i18n_button;
+        if (name == "sidebar")                   return node_type::sidebar;
+        if (name == "markdown_renderer" || name == "markdown")
+            return node_type::markdown_renderer;
+        if (name == "code_renderer" || name == "code")
+            return node_type::code_renderer;
+        if (name == "console_output")            return node_type::console_output;
+        if (name == "tree_view")                 return node_type::tree_view;
+        if (name == "property_grid")             return node_type::property_grid;
+        if (name == "canvas")                    return node_type::canvas;
         return node_type::undefined;
     }
 

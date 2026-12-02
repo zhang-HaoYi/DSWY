@@ -517,6 +517,115 @@ DEBUG_TEST(declarative_layout, shallow_three_level_flex_chain) {
 }
 
 // ============================================================
+// 测试 19 (T4): flex-shrink 基本按比例收缩（column，加权=flex×基准尺寸）
+// ============================================================
+DEBUG_TEST(declarative_layout, shrink_proportional_column) {
+    // 根 column 100x60；固定 a=40、b=30（fixed_main=70，free=-10，溢出 10）；
+    // 可收缩 flex 子 c（基准 60）、d（基准 20），权重 flex×base = 60:20 = 3:1
+    auto root = make_container("root", layout_descriptor::column().size_px(100, 60));
+    auto a = make_leaf("a", layout_descriptor().size_px(100, 40));
+    auto b = make_leaf("b", layout_descriptor().size_px(100, 30));
+    auto c = make_leaf("c", layout_descriptor().with_flex(1).size_px(100, 60));
+    auto d = make_leaf("d", layout_descriptor().with_flex(1).size_px(100, 20));
+    root.children.push_back(a);
+    root.children.push_back(b);
+    root.children.push_back(c);
+    root.children.push_back(d);
+
+    const rect ra = bounds_of(root, "a");
+    const rect rb = bounds_of(root, "b");
+    const rect rc = bounds_of(root, "c");
+    const rect rd = bounds_of(root, "d");
+
+    // 固定子优先保持：a=40 b=30 不变。溢出 10 按 3:1 加权分摊：
+    // c 收 10*60/80=7（余数 1 补靠前的 c → 8），d 收 10*20/80=2
+    // → c=60-8=52、d=20-2=18；依次排列 y=0/40/70/122
+    DEBUG_EXPECT_RECT(ra, 0, 0, 100, 40);
+    DEBUG_EXPECT_RECT(rb, 0, 40, 100, 30);
+    DEBUG_EXPECT_RECT(rc, 0, 70, 100, 52);
+    DEBUG_EXPECT_RECT(rd, 0, 122, 100, 18);
+}
+
+// ============================================================
+// 测试 20 (T4): flex-shrink row 方向 + 整数取整余数
+// ============================================================
+DEBUG_TEST(declarative_layout, shrink_proportional_row) {
+    // 根 row 120x50；固定 a=80、b=60（fixed_main=140，free=-20，溢出 20）；
+    // 可收缩 flex 子 c（基准 40）、d（基准 20），权重 40:20 = 2:1
+    auto root = make_container("root", layout_descriptor::row().size_px(120, 50));
+    auto a = make_leaf("a", layout_descriptor().size_px(80, 50));
+    auto b = make_leaf("b", layout_descriptor().size_px(60, 50));
+    auto c = make_leaf("c", layout_descriptor().with_flex(1).size_px(40, 50));
+    auto d = make_leaf("d", layout_descriptor().with_flex(1).size_px(20, 50));
+    root.children.push_back(a);
+    root.children.push_back(b);
+    root.children.push_back(c);
+    root.children.push_back(d);
+
+    const rect ra = bounds_of(root, "a");
+    const rect rb = bounds_of(root, "b");
+    const rect rc = bounds_of(root, "c");
+    const rect rd = bounds_of(root, "d");
+
+    // 固定子保持 80/60。溢出 20 加权分摊：c 收 20*40/60=13（余 1 补 c → 14），
+    // d 收 20*20/60=6 → c=40-14=26、d=20-6=14；x=0/80/140/166；次轴 stretch 高 50
+    DEBUG_EXPECT_RECT(ra, 0, 0, 80, 50);
+    DEBUG_EXPECT_RECT(rb, 80, 0, 60, 50);
+    DEBUG_EXPECT_RECT(rc, 140, 0, 26, 50);
+    DEBUG_EXPECT_RECT(rd, 166, 0, 14, 50);
+}
+
+// ============================================================
+// 测试 21 (T4): min 下限卡住 + 剩余收缩量重分摊给未触底者
+// ============================================================
+DEBUG_TEST(declarative_layout, shrink_min_floor_redistribute) {
+    // 根 column 100x50；固定 a=60（fixed_main=60，free=-10，溢出 10）；
+    // 可收缩 b（基准 40，min_h=38 → 最多收 2）、c（基准 40，无 min）
+    auto root = make_container("root", layout_descriptor::column().size_px(100, 50));
+    auto a = make_leaf("a", layout_descriptor().size_px(100, 60));
+    auto b = make_leaf("b", layout_descriptor().with_flex(1).size_px(100, 40));
+    b.layout.desc.min_h_set = true;
+    b.layout.desc.min_h = 38;
+    auto c = make_leaf("c", layout_descriptor().with_flex(1).size_px(100, 40));
+    root.children.push_back(a);
+    root.children.push_back(b);
+    root.children.push_back(c);
+
+    const rect ra = bounds_of(root, "a");
+    const rect rb = bounds_of(root, "b");
+    const rect rc = bounds_of(root, "c");
+
+    // 权重 40:40 等权 → 各分 5；b 被卡在 min（只收 2），剩余 3 重分摊给 c
+    // （c 共收 8）→ b=40-2=38（恰为 min，不低于下限）、c=40-8=32
+    DEBUG_EXPECT_RECT(ra, 0, 0, 100, 60);
+    DEBUG_EXPECT_RECT(rb, 0, 60, 100, 38);
+    DEBUG_EXPECT_RECT(rc, 0, 98, 100, 32);
+}
+
+// ============================================================
+// 测试 22 (T4): 回归哨兵 —— 空间充足（free>0）路径与现状像素级一致
+// ============================================================
+DEBUG_TEST(declarative_layout, shrink_plenty_path_unchanged) {
+    // 根 column 100x100；固定 a=40，flex b(1)、c(2)：free=60>0 走权重分配
+    auto root = make_container("root", layout_descriptor::column().size_px(100, 100));
+    auto a = make_leaf("a", layout_descriptor().size_px(100, 40));
+    auto b = make_leaf("b", layout_descriptor().with_flex(1));
+    auto c = make_leaf("c", layout_descriptor().with_flex(2));
+    root.children.push_back(a);
+    root.children.push_back(b);
+    root.children.push_back(c);
+
+    const rect ra = bounds_of(root, "a");
+    const rect rb = bounds_of(root, "b");
+    const rect rc = bounds_of(root, "c");
+
+    // 与 T4 改动前行为完全一致：a=40 不变，60 按 1:2 → b=20、c=40
+    DEBUG_EXPECT_RECT(ra, 0, 0, 100, 40);
+    DEBUG_EXPECT_RECT(rb, 0, 40, 100, 20);
+    DEBUG_EXPECT_RECT(rc, 0, 60, 100, 40);
+}
+
+// ============================================================
 // 主函数
 // ============================================================
 int main(int argc, char** argv) {

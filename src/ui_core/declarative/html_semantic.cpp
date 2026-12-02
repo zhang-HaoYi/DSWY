@@ -5,7 +5,15 @@
 // 得到独立于后端的 widget_node 树，再转换为 ui::declarative::ui_node 声明树。
 // 转换规则：
 //   * 标签 → 节点类型：column/row→container+方向；button/label/container/panel/
-//     text-input(textbox/input)→对应 node_type；其余保留 undefined+原名。
+//     text-input(textbox/input)→对应 node_type；T1 扩展：checkbox(check)/
+//     slider/progress_bar(progress)/scroll_list(list)/popup/toolbar/status_bar/
+//     context_menu(menu)/split_panel/color_picker/image_popup/text_display/
+//     text_editor(editor)/i18n_label/i18n_button/sidebar/
+//     markdown_renderer(markdown)/code_renderer(code)/console_output/tree_view/
+//     property_grid/canvas → 对应 node_type（别名经 node_type_from_name
+//     规范化）；其余保留 undefined+原名。
+//     范围裁定：image/dropdown 工厂注册被注释（scene.h:76-77）不纳入；
+//     dock_system/dock_layout/custom/scroll_view 无工厂注册，不纳入。
 //   * 属性分类：
 //       - id / text → 结构化字段；
 //       - 布局属性（gap/padding/margin/flex/justify/align/align-self/stretch/

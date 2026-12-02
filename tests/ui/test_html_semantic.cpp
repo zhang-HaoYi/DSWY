@@ -41,6 +41,9 @@
 #include "UI/Window/control/model/panel.h"
 #include "UI/Window/control/model/label.h"
 #include "UI/Window/control/model/button.h"
+#include "UI/Window/control/model/scroll_list.h"
+#include "UI/Window/control/model/popup.h"
+#include "UI/Window/control/model/toolbar.h"
 #include "parser/html/js_bridge.h"
 
 using namespace ui;
@@ -555,6 +558,109 @@ DEBUG_TEST(html_semantic, html_and_dsl_produce_same_ir) {
     // 两棵 IR 各自经同一 compiler 编译均为有效控件树（同一 IR 消费侧）
     DEBUG_EXPECT_TRUE(semantic::build(
         R"(<column id="root"><label id="a" text="A"/><button id="ok" text="OK"/></column>)") != nullptr);
+}
+
+// ============================================================
+// 测试 15 (T1): 扩展标签 → node_type：全部注册控件类型与别名规范化
+// ============================================================
+DEBUG_TEST(html_semantic, t1_extended_tags_map_to_types) {
+    auto root = semantic::load(R"(
+        <column id="root">
+            <check id="c1"/>
+            <checkbox id="c2"/>
+            <slider id="s1"/>
+            <progress id="p1"/>
+            <progress_bar id="p2"/>
+            <list id="l1"/>
+            <scroll_list id="l2"/>
+            <popup id="pop"/>
+            <toolbar id="tb"/>
+            <statusbar id="sb"/>
+            <menu id="cm"/>
+            <split_panel id="sp"/>
+            <color_picker id="cp"/>
+            <image_popup id="ip"/>
+            <text_display id="td"/>
+            <editor id="te"/>
+            <i18n_label id="il"/>
+            <i18n_button id="ib"/>
+            <sidebar id="side"/>
+            <markdown id="md"/>
+            <code id="cr"/>
+            <console_output id="co"/>
+            <tree_view id="tv"/>
+            <property_grid id="pg"/>
+            <canvas id="cv"/>
+        </column>
+    )");
+    DEBUG_EXPECT_EQ(root.children.size(), 25u);
+    if (root.children.size() != 25u) return;
+
+    struct expect_case { const char* name; node_type t; const char* canon; };
+    const expect_case cases[25] = {
+        {"c1",   node_type::checkbox,         "checkbox"},
+        {"c2",   node_type::checkbox,         "checkbox"},
+        {"s1",   node_type::slider,           "slider"},
+        {"p1",   node_type::progress_bar,     "progress_bar"},
+        {"p2",   node_type::progress_bar,     "progress_bar"},
+        {"l1",   node_type::scroll_list,      "scroll_list"},
+        {"l2",   node_type::scroll_list,      "scroll_list"},
+        {"pop",  node_type::popup,            "popup"},
+        {"tb",   node_type::toolbar,          "toolbar"},
+        {"sb",   node_type::status_bar,       "status_bar"},
+        {"cm",   node_type::context_menu,     "context_menu"},
+        {"sp",   node_type::split_panel,      "split_panel"},
+        {"cp",   node_type::color_picker,     "color_picker"},
+        {"ip",   node_type::image_popup,      "image_popup"},
+        {"td",   node_type::text_display,     "text_display"},
+        {"te",   node_type::text_editor,      "text_editor"},
+        {"il",   node_type::i18n_label,       "i18n_label"},
+        {"ib",   node_type::i18n_button,      "i18n_button"},
+        {"side", node_type::sidebar,          "sidebar"},
+        {"md",   node_type::markdown_renderer,"markdown_renderer"},
+        {"cr",   node_type::code_renderer,    "code_renderer"},
+        {"co",   node_type::console_output,   "console_output"},
+        {"tv",   node_type::tree_view,        "tree_view"},
+        {"pg",   node_type::property_grid,    "property_grid"},
+        {"cv",   node_type::canvas,           "canvas"},
+    };
+    for (std::size_t i = 0; i < root.children.size() && i < 25u; ++i) {
+        const auto& c = root.children[i];
+        DEBUG_EXPECT_TRUE(c.id == cases[i].name);
+        DEBUG_EXPECT_TRUE(c.type == cases[i].t);           // 类型正确
+        DEBUG_EXPECT_TRUE(c.type_name == cases[i].canon);  // 别名规范化
+    }
+
+    // 排除项裁定：image/dropdown 工厂注册被注释（scene.h:76-77），仍为 undefined
+    auto excluded = semantic::load(R"(<column><image id="im"/><dropdown id="dd"/></column>)");
+    DEBUG_EXPECT_EQ(excluded.children.size(), 2u);
+    if (excluded.children.size() == 2u) {
+        DEBUG_EXPECT_TRUE(excluded.children[0].type == node_type::undefined);
+        DEBUG_EXPECT_TRUE(excluded.children[1].type == node_type::undefined);
+    }
+}
+
+// ============================================================
+// 测试 16 (T1): 扩展类型经 build 编译出正确控件类型（冒烟，含特例映射）
+// ============================================================
+DEBUG_TEST(html_semantic, t1_extended_types_compile_smoke) {
+    // scroll_list → control_type::list_view、popup → control_type::popup_menu
+    auto m = semantic::build(R"(
+        <column id="root" w="200" h="100">
+            <scroll_list id="lst" items="甲,乙,丙"/>
+            <popup id="pp" text="弹窗"/>
+            <toolbar id="tbar" items="文件,编辑"/>
+        </column>
+    )");
+    DEBUG_EXPECT_TRUE(m != nullptr);
+    auto* ctr = m->get<control::container>();
+    DEBUG_EXPECT_TRUE(ctr != nullptr);
+    if (!ctr) return;
+    DEBUG_EXPECT_EQ(ctr->child_count(), 3u);
+    if (ctr->child_count() != 3u) return;
+    DEBUG_EXPECT_TRUE(ctr->children()[0]->get_type() == control_type::list_view);
+    DEBUG_EXPECT_TRUE(ctr->children()[1]->get_type() == control_type::popup_menu);
+    DEBUG_EXPECT_TRUE(ctr->children()[2]->get_type() == control_type::toolbar);
 }
 
 // ============================================================
