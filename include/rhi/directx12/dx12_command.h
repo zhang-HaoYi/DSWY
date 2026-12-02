@@ -9,6 +9,11 @@
 #include "dx12_staging_buffer.h"
 #include "dx12_texture_staging.h"
 #include "../../message/print.hpp"
+// R3：本头的逐 dispatch / 逐 submit 热路径日志改走 RHI_TRACE（方案 §6 R3）。
+// 包含序规则（硬性）：本头【自己直接无条件】包含宏层头 rhi_debug_config.h ——
+// 不得依赖任何重头间接带入（statistics.h 一类根本不包含 debug_macros.h）。
+// 关闭态该宏层头不拉 print.hpp，且所有 RHI_TRACE 展开为 ((void)0)。
+#include "rhi/debug/rhi_debug_config.h"
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -45,9 +50,9 @@ namespace directx12 {
               m_is_recording(false),
               m_current_pipeline(nullptr), m_current_primitive_topology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
             
-            print(MES::_log, "<DX12_Command_Buffer> 创建命令缓冲区, 列表类型={}",
-                  list_type == D3D12_COMMAND_LIST_TYPE_DIRECT ? "DIRECT" :
-                  list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "COMPUTE" : "COPY");
+            RHI_TRACE(info, "<DX12_Command_Buffer> 创建命令缓冲区, 列表类型=" +
+                  std::string(list_type == D3D12_COMMAND_LIST_TYPE_DIRECT ? "DIRECT" :
+                              list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "COMPUTE" : "COPY"));
 
             // L2-A：命令列表类型参数化（DIRECT/COMPUTE/COPY）。COPY 列表仅承载
             // copy/barrier 命令（上传/读回路径）；图形与计算列表走 DIRECT/COMPUTE。
@@ -56,7 +61,7 @@ namespace directx12 {
                                                    IID_PPV_ARGS(&m_command_list));
             if (FAILED(hr) && device) {
                 HRESULT rsn = device->GetDeviceRemovedReason();
-                print(MES::_err, "<DX12_Command_Buffer> CreateCommandList hr=0x" +
+                RHI_TRACE(info, "<DX12_Command_Buffer> CreateCommandList hr=0x" +
                       std::to_string(static_cast<unsigned long long>(hr)) +
                       " removed_reason=0x" + std::to_string(static_cast<unsigned long long>(rsn)));
             }
@@ -71,7 +76,7 @@ namespace directx12 {
             if (m_on_destroy) {
                 m_on_destroy();
             }
-            print(MES::_log, "<DX12_Command_Buffer> 销毁命令缓冲区");
+            RHI_TRACE(info, "<DX12_Command_Buffer> 销毁命令缓冲区");
         }
 
         void begin() override {
@@ -84,7 +89,7 @@ namespace directx12 {
             // 重置命令分配器（上一次提交的命令必须已完成）
             HRESULT hr = m_allocator->Reset();
             if (FAILED(hr)) {
-                print(MES::_err, "<DX12_Command_Buffer> 重置命令分配器失败, HR=0x" +
+                RHI_TRACE(info, "<DX12_Command_Buffer> 重置命令分配器失败, HR=0x" +
                       std::to_string(static_cast<unsigned long>(hr)));
                 throw rhi_error("重置命令分配器失败: HR=0x" + 
                                 std::to_string(static_cast<unsigned long>(hr)));
@@ -93,14 +98,14 @@ namespace directx12 {
             // 重置命令列表（绑定到分配器，初始 PSO 为 nullptr）
             hr = m_command_list->Reset(m_allocator.Get(), nullptr);
             if (FAILED(hr)) {
-                print(MES::_err, "<DX12_Command_Buffer> 重置命令列表失败, HR=0x" +
+                RHI_TRACE(info, "<DX12_Command_Buffer> 重置命令列表失败, HR=0x" +
                       std::to_string(static_cast<unsigned long>(hr)));
                 throw rhi_error("重置命令列表失败: HR=0x" +
                                 std::to_string(static_cast<unsigned long>(hr)));
             }
 
             m_is_recording = true;
-            print(MES::_log, "<DX12_Command_Buffer> 开始记录命令");
+            RHI_TRACE(info, "<DX12_Command_Buffer> 开始记录命令");
         }
 
         void end() override {
@@ -111,7 +116,7 @@ namespace directx12 {
             flush_uav_barriers();  // V6：关单前发射聚合屏障
             m_command_list->Close();
             m_is_recording = false;
-            print(MES::_log, "<DX12_Command_Buffer> 结束记录命令");
+            RHI_TRACE(info, "<DX12_Command_Buffer> 结束记录命令");
         }
 
         void resource_barrier() override {
@@ -216,20 +221,16 @@ namespace directx12 {
                          uint32_t first_index = 0, int32_t vertex_offset = 0,
                          uint32_t first_instance = 0) override {
             flush_uav_barriers();  // V6
-            static bool s_draw_logged = false;
-            if (!s_draw_logged) {
-                s_draw_logged = true;
-                print(MES::_log, "<DX12_Cmd> draw_indexed: idx=" +
-                      std::to_string(index_count) + " pipeline=" +
-                      std::to_string(static_cast<int>(m_current_pipeline != nullptr)));
-            }
+            RHI_TRACE(verbose, "<DX12_Cmd> draw_indexed: idx=" +
+                  std::to_string(index_count) + " pipeline=" +
+                  std::to_string(static_cast<int>(m_current_pipeline != nullptr)));
             m_command_list->DrawIndexedInstanced(index_count, instance_count, 
                                                   first_index, vertex_offset, first_instance);
         }
 
         void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) override {
             flush_uav_barriers();  // V6：本 dispatch 读写前发射聚合屏障（夹在上一写者与本读者之间）
-            print(MES::_log, "<DX12_Command_Buffer> [DEBUG] 执行 Dispatch: (" + 
+            RHI_TRACE(verbose, "<DX12_Command_Buffer> [DEBUG] 执行 Dispatch: (" + 
                   std::to_string(group_count_x) + "," + 
                   std::to_string(group_count_y) + "," + 
                   std::to_string(group_count_z) + ")");
@@ -326,12 +327,12 @@ namespace directx12 {
         void begin_render_pass([[maybe_unused]] const render_pass& render_pass, 
                               [[maybe_unused]] const framebuffer& framebuffer) override {
             flush_uav_barriers();  // V6
-            print(MES::_log, "<DX12_Command_Buffer> 开始渲染通道");
+            RHI_TRACE(info, "<DX12_Command_Buffer> 开始渲染通道");
         }
 
         void end_render_pass() override {
             flush_uav_barriers();  // V6
-            print(MES::_log, "<DX12_Command_Buffer> 结束渲染通道");
+            RHI_TRACE(info, "<DX12_Command_Buffer> 结束渲染通道");
         }
 
         ID3D12GraphicsCommandList* get_command_list() const {
@@ -543,29 +544,22 @@ namespace directx12 {
 
         bool submit_and_wait_with_timeout(DWORD timeout_ms = 5000) {
             if (m_is_recording || !m_context) {
-                print(MES::_err, "<DX12_Command_Buffer> 提交失败: 命令正在记录或上下文无效");
+                RHI_TRACE(info, "<DX12_Command_Buffer> 提交失败: 命令正在记录或上下文无效");
                 return false;
             }
 
             ID3D12CommandList* cmd_lists[] = { m_command_list.Get() };
-            static bool s_submit_logged = false;
-            if (!s_submit_logged) {
-                s_submit_logged = true;
-                print(MES::_log, "<DX12_Cmd> submit: 提交命令列表执行");
-            }
+            RHI_TRACE(verbose, "<DX12_Cmd> submit: 提交命令列表执行");
             m_context->get_command_queue()->ExecuteCommandLists(1, cmd_lists);
 
             // 等待 GPU 完成所有已提交的命令
             if (!m_context->wait_for_gpu(timeout_ms)) {
-                print(MES::_err, "<DX12_Command_Buffer> 提交命令并等待GPU完成失败");
+                RHI_TRACE(info, "<DX12_Command_Buffer> 提交命令并等待GPU完成失败");
                 return false;
             }
 
-            if (s_submit_logged) {
-                print(MES::_log, "<DX12_Cmd> submit: GPU 已完成命令执行");
-                s_submit_logged = false;  // 仅首次提交后打印一次"完成"，不再重复
-            }
-            print(MES::_log, "<DX12_Command_Buffer> 提交命令并等待GPU完成");
+            RHI_TRACE(verbose, "<DX12_Cmd> submit: GPU 已完成命令执行");
+            RHI_TRACE(verbose, "<DX12_Command_Buffer> 提交命令并等待GPU完成");
             return true;
         }
 
@@ -588,21 +582,21 @@ namespace directx12 {
             if (dx12_set) {
                 ID3D12DescriptorHeap* heaps[] = { dx12_set->get_cbv_srv_uav_heap() };
                 if (heaps[0]) {
-                    print(MES::_log, "<DX12_Command_Buffer> [DEBUG] 设置描述符堆, set_index=" + 
+                    RHI_TRACE(verbose, "<DX12_Command_Buffer> [DEBUG] 设置描述符堆, set_index=" + 
                           std::to_string(set_index));
-                    print(MES::_log, "<DX12_Command_Buffer> [DEBUG] 描述符堆句柄=" + 
+                    RHI_TRACE(verbose, "<DX12_Command_Buffer> [DEBUG] 描述符堆句柄=" + 
                           std::to_string(reinterpret_cast<uintptr_t>(heaps[0])));
                     m_command_list->SetDescriptorHeaps(1, heaps);
                     
                     D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle = dx12_set->get_cbv_srv_uav_gpu_handle();
-                    print(MES::_log, "<DX12_Command_Buffer> [DEBUG] GPU句柄偏移=" + 
+                    RHI_TRACE(verbose, "<DX12_Command_Buffer> [DEBUG] GPU句柄偏移=" + 
                           std::to_string(gpu_handle.ptr));
                     m_command_list->SetComputeRootDescriptorTable(set_index, gpu_handle);
                 } else {
-                    print(MES::_err, "<DX12_Command_Buffer> [DEBUG] 描述符堆为空!");
+                    RHI_TRACE(info, "<DX12_Command_Buffer> [DEBUG] 描述符堆为空!");
                 }
             } else {
-                print(MES::_err, "<DX12_Command_Buffer> [DEBUG] 描述符集动态转换失败!");
+                RHI_TRACE(info, "<DX12_Command_Buffer> [DEBUG] 描述符集动态转换失败!");
             }
         }
 
@@ -611,12 +605,12 @@ namespace directx12 {
             uint32_t count,
             const void* data
         ) override {
-            print(MES::_log, "<DX12_Command_Buffer> [DEBUG] 设置根常量: binding_index=" + 
+            RHI_TRACE(verbose, "<DX12_Command_Buffer> [DEBUG] 设置根常量: binding_index=" + 
                   std::to_string(binding_index) + " count=" + std::to_string(count));
             if (data && count > 0) {
                 const uint32_t* values = static_cast<const uint32_t*>(data);
                 for (uint32_t i = 0; i < count; ++i) {
-                    print(MES::_log, "<DX12_Command_Buffer> [DEBUG]   常量[" + 
+                    RHI_TRACE(verbose, "<DX12_Command_Buffer> [DEBUG]   常量[" + 
                           std::to_string(i) + "] = " + std::to_string(values[i]));
                 }
             }
@@ -634,14 +628,14 @@ namespace directx12 {
         bool submit_deferred(uint64_t& out_token) override {
             out_token = k_deferred_invalid_token;
             if (m_is_recording || !m_context) {
-                print(MES::_err, "<DX12_Command_Buffer> 延迟提交失败: 命令正在记录或上下文无效");
+                RHI_TRACE(info, "<DX12_Command_Buffer> 延迟提交失败: 命令正在记录或上下文无效");
                 return false;
             }
             ID3D12CommandList* cmd_lists[] = { m_command_list.Get() };
             m_context->get_command_queue()->ExecuteCommandLists(1, cmd_lists);
             const UINT64 value = m_context->signal_direct_no_wait();
             if (value == 0) {
-                print(MES::_err, "<DX12_Command_Buffer> 延迟提交失败: Signal 未登记完成点");
+                RHI_TRACE(info, "<DX12_Command_Buffer> 延迟提交失败: Signal 未登记完成点");
                 return false;
             }
             out_token = static_cast<uint64_t>(value);
@@ -682,14 +676,10 @@ namespace directx12 {
         void bind_vertex_buffer(uint32_t binding, buffer& buf, size_t offset, size_t stride) override {
             auto* dx12_buf = dynamic_cast<dx12_buffer*>(&buf);
             if (dx12_buf) {
-                static bool s_vb_logged = false;
-                if (!s_vb_logged) {
-                    s_vb_logged = true;
-                    print(MES::_log, "<DX12_Cmd> bind_vertex: gpuAddr=" +
-                          std::to_string(static_cast<long long>(dx12_buf->get_gpu_address())) +
-                          " size=" + std::to_string(dx12_buf->get_size()) +
-                          " stride=" + std::to_string(stride));
-                }
+                RHI_TRACE(verbose, "<DX12_Cmd> bind_vertex: gpuAddr=" +
+                      std::to_string(static_cast<long long>(dx12_buf->get_gpu_address())) +
+                      " size=" + std::to_string(dx12_buf->get_size()) +
+                      " stride=" + std::to_string(stride));
                 D3D12_VERTEX_BUFFER_VIEW view = {};
                 view.BufferLocation = dx12_buf->get_gpu_address() + offset;
                 view.SizeInBytes = static_cast<UINT>(dx12_buf->get_size() - offset);
@@ -781,17 +771,13 @@ namespace directx12 {
                                   const float clear_color[4], bool use_depth = false) {
             if (!backbuffer) return;
             const UINT frame = m_context ? m_context->get_current_frame_index() : 0;
-            static int s_last_frame = -1;
-            if (static_cast<int>(frame) != s_last_frame) {
-                s_last_frame = frame;
-                print(MES::_log, "<DX12_Cmd> begin_ui_render_pass: frame=" +
-                      std::to_string(frame) +
-                      " backbuffer=" +
-                      std::to_string(static_cast<long long>(reinterpret_cast<uintptr_t>(backbuffer))) +
-                      " rtv.ptr=" + std::to_string(static_cast<long long>(rtv.ptr)) +
-                      " has_clear=" + std::to_string(static_cast<int>(clear_color != nullptr)) +
-                      " use_depth=" + std::to_string(static_cast<int>(use_depth)));
-            }
+            RHI_TRACE(verbose, "<DX12_Cmd> begin_ui_render_pass: frame=" +
+                  std::to_string(frame) +
+                  " backbuffer=" +
+                  std::to_string(static_cast<long long>(reinterpret_cast<uintptr_t>(backbuffer))) +
+                  " rtv.ptr=" + std::to_string(static_cast<long long>(rtv.ptr)) +
+                  " has_clear=" + std::to_string(static_cast<int>(clear_color != nullptr)) +
+                  " use_depth=" + std::to_string(static_cast<int>(use_depth)));
             const D3D12_RESOURCE_STATES before =
                 m_context ? m_context->get_backbuffer_state(frame) : D3D12_RESOURCE_STATE_COMMON;
             transition_resource(backbuffer, before, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -803,7 +789,7 @@ namespace directx12 {
             // ===== T9：深度分支 =====
             if (use_depth && m_context) {
                 if (!m_context->ensure_backbuffer_depth()) {
-                    print(MES::_war, "<DX12_Cmd> begin_ui_render_pass: 深度附件不可用，本次按无深度渲染");
+                    RHI_TRACE(info, "<DX12_Cmd> begin_ui_render_pass: 深度附件不可用，本次按无深度渲染");
                     set_render_targets(1, &rtv, FALSE, nullptr);
                     return;
                 }
@@ -910,15 +896,15 @@ namespace directx12 {
         dx12_command_pool(ID3D12Device* device, dx12_context* context = nullptr,
                           D3D12_COMMAND_LIST_TYPE list_type = D3D12_COMMAND_LIST_TYPE_DIRECT)
             : m_device(device), m_context(context), m_list_type(list_type) {
-            print(MES::_log, "<DX12_Command_Pool> 创建命令池, 列表类型={}",
-                  list_type == D3D12_COMMAND_LIST_TYPE_DIRECT ? "DIRECT" :
-                  list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "COMPUTE" : "COPY");
+            RHI_TRACE(info, "<DX12_Command_Pool> 创建命令池, 列表类型=" +
+                  std::string(list_type == D3D12_COMMAND_LIST_TYPE_DIRECT ? "DIRECT" :
+                              list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? "COMPUTE" : "COPY"));
         }
 
         ~dx12_command_pool() override {
             std::lock_guard<std::mutex> lk(m_allocator_mutex);
-            print(MES::_log, "<DX12_Command_Pool> 销毁命令池，回收 {} 个命令分配器",
-                  m_allocator_pool.size());
+            RHI_TRACE(info, "<DX12_Command_Pool> 销毁命令池，回收 " +
+                  std::to_string(m_allocator_pool.size()) + " 个命令分配器");
         }
 
         // 创建命令缓冲区：从池中复用空闲 ID3D12CommandAllocator（每个 buffer 独占，

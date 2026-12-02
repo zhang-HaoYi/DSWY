@@ -5,6 +5,11 @@
 #include "../buffer_pool.h"
 #include "dx12_utils.h"
 #include "../../message/print.hpp"
+// R3：本头的逐 dispatch / 逐 submit 热路径日志改走 RHI_TRACE（方案 §6 R3）。
+// 包含序规则（硬性）：本头【自己直接无条件】包含宏层头 rhi_debug_config.h ——
+// 不得依赖任何重头间接带入（statistics.h 一类根本不包含 debug_macros.h）。
+// 关闭态该宏层头不拉 print.hpp，且所有 RHI_TRACE 展开为 ((void)0)。
+#include "rhi/debug/rhi_debug_config.h"
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -45,7 +50,7 @@ namespace directx12 {
             : m_device(device), m_size(desc.size), m_type(desc.type), 
               m_staging_type(desc.staging_type), m_mapped_data(nullptr) {
             
-            print(MES::_log, "<DX12_Staging_Buffer> 创建暂存缓冲区: 大小=" + std::to_string(desc.size));
+            RHI_TRACE(info, "<DX12_Staging_Buffer> 创建暂存缓冲区: 大小=" + std::to_string(desc.size));
 
             create_resources();
         }
@@ -54,7 +59,7 @@ namespace directx12 {
             if (m_mapped_data) {
                 unmap();
             }
-            print(MES::_log, "<DX12_Staging_Buffer> 销毁暂存缓冲区");
+            RHI_TRACE(info, "<DX12_Staging_Buffer> 销毁暂存缓冲区");
         }
 
         void* map() override {
@@ -151,7 +156,7 @@ namespace directx12 {
             barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             cmd_list->ResourceBarrier(1, &barrier);
 
-            print(MES::_log, "<DX12_Staging_Buffer> 上传数据到GPU");
+            RHI_TRACE(verbose, "<DX12_Staging_Buffer> 上传数据到GPU");
         }
 
         void download_from_gpu(ID3D12GraphicsCommandList* cmd_list) {
@@ -174,7 +179,7 @@ namespace directx12 {
             barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             cmd_list->ResourceBarrier(1, &barrier);
 
-            print(MES::_log, "<DX12_Staging_Buffer> 从GPU下载数据");
+            RHI_TRACE(verbose, "<DX12_Staging_Buffer> 从GPU下载数据");
         }
 
         void uav_barrier(ID3D12GraphicsCommandList* cmd_list) {
@@ -447,11 +452,11 @@ namespace directx12 {
     public:
         dx12_staging_buffer_pool(ID3D12Device* device, size_t default_size = 1024 * 1024)
             : m_device(device), m_default_size(default_size) {
-            print(MES::_log, "<DX12_Staging_Buffer_Pool> 创建暂存缓冲区池");
+            RHI_TRACE(info, "<DX12_Staging_Buffer_Pool> 创建暂存缓冲区池");
         }
 
         ~dx12_staging_buffer_pool() {
-            print(MES::_log, "<DX12_Staging_Buffer_Pool> 销毁暂存缓冲区池");
+            RHI_TRACE(info, "<DX12_Staging_Buffer_Pool> 销毁暂存缓冲区池");
         }
 
         std::shared_ptr<dx12_staging_buffer> allocate(size_t size, 
@@ -468,7 +473,7 @@ namespace directx12 {
 
         void reset() {
             m_buffers.clear();
-            print(MES::_log, "<DX12_Staging_Buffer_Pool> 重置缓冲区池");
+            RHI_TRACE(info, "<DX12_Staging_Buffer_Pool> 重置缓冲区池");
         }
 
         size_t get_buffer_count() const {
@@ -526,7 +531,7 @@ namespace directx12 {
     public:
         explicit dx12_buffer_pool(ID3D12Device* device)
             : m_device(device) {
-            print(MES::_inf, "<DX12_Buffer_Pool> 创建DX12显存缓冲池");
+            RHI_TRACE(info, "<DX12_Buffer_Pool> 创建DX12显存缓冲池");
         }
 
         ~dx12_buffer_pool() override {
@@ -538,7 +543,7 @@ namespace directx12 {
             m_free.clear();
             m_pending.clear();
             m_last_use.clear();
-            print(MES::_inf, "<DX12_Buffer_Pool> 销毁DX12显存缓冲池");
+            RHI_TRACE(info, "<DX12_Buffer_Pool> 销毁DX12显存缓冲池");
         }
 
         // ---- rhi::buffer_pool 接口实现 ----
@@ -559,8 +564,8 @@ namespace directx12 {
             }
             if (!raw) {
                 // 显存分配失败：返回空 buffer 并显式告警，不得静默继续
-                print(MES::_war, "<DX12_Buffer_Pool> acquire 失败：{} 字节显存分配失败，返回空 buffer",
-                      size_bytes);
+                RHI_TRACE(info, "<DX12_Buffer_Pool> acquire 失败：" + std::to_string(size_bytes) +
+                  " 字节显存分配失败，返回空 buffer");
                 return t;
             }
             // 自定义删除器：最后引用析构时归还池（进 pending），而非销毁 COM 资源；
@@ -751,8 +756,8 @@ namespace directx12 {
                 // T5：acquire 已持池锁 ⇒ 走 _locked 变体（不重入）
                 const auto rescued = emergency_evict_bucket_locked(size_bytes);
                 if (rescued.first > 0) {
-                    print(MES::_war, "<DX12_Buffer_Pool> OOM 救援：驱逐 {} 个空闲缓冲释放 {} 字节后重试",
-                          rescued.first, rescued.second);
+                    RHI_TRACE(info, "<DX12_Buffer_Pool> OOM 救援：驱逐 " + std::to_string(rescued.first) +
+                  " 个空闲缓冲释放 " + std::to_string(rescued.second) + " 字节后重试");
                 }
                 // 2) 跨桶救援后重试新建一次
                 try {
@@ -761,10 +766,11 @@ namespace directx12 {
                     touch(buf);
                     return buf;
                 } catch (const rhi_error& e2) {
+                    (void)e2;  // 关闭态 RHI_TRACE 展开 ((void)0) 不引用 e2（C4101 兜底）
                     // 3) 仍失败：返回 nullptr，由 acquire 的告警分支转成可诊断的空 buffer，
                     //    而非未处理异常直接终止进程
-                    print(MES::_err, "<DX12_Buffer_Pool> 显存分配失败(救援驱逐 {} 个空闲缓冲后重试仍失败): {}",
-                          rescued.first, std::string(e2.what()));
+                    RHI_TRACE(info, "<DX12_Buffer_Pool> 显存分配失败(救援驱逐 " + std::to_string(rescued.first) +
+                  " 个空闲缓冲后重试仍失败): " + std::string(e2.what()));
                     return nullptr;
                 }
             }
