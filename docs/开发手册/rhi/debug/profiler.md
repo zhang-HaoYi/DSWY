@@ -4,6 +4,14 @@
 > 职责：定义 profiler_config、profiler、scoped_frame_timer、scoped_gpu_timer 等接口。
 > 交叉链接：[rhi 分支总览](../README.md)
 
+> **R1b 起：关闭态整头消失。** 本头受整头 `#if RHI_DEBUG_ENABLE` 包裹 —— `RHI_DEBUG_ENABLE=0` 时
+> 本模块的类型 / 函数 / 字符串**全部不存在**（C3 关闭态零成本），包含本头的 TU 在关闭态下只拿到宏层。
+> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
+> `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
+> 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
+> 另：GPU 计时（`gpu_timer_pool`）只在 OpenGL 构型下存在 —— `MYLIB_RHI_HAS_OPENGL` 为假时本头不包含
+> `gpu_timer.h`，`create_gpu_timer`/`begin_gpu_timer`/`end_gpu_timer`/`get_gpu_time_ms` 退化为 no-op。
+
 ## 目录
 
 1. [模块定位](#1-模块定位)
@@ -108,6 +116,7 @@ RAII风格的GPU计时器
 | `std::lock_guard<std::mutex> lock(profiler_mutex)` | profiler_mutex: profiler_mutex | `std::lock_guard<std::mutex>` | 未提供说明 |
 | `print(MES::_inf, "[Profiler] 性能分析器已初始化")` | _inf: MES::, "[Profiler] 性能分析器已初始化": "[Profiler] 性能分析器已初始化" | `构造` | 未提供说明 |
 | `void shutdown() { std::lock_guard<std::mutex> lock(profiler_mutex); gpu_timer_pool_.reset(); frame_history_recorder.reset(); is_initialized = false; print(MES::_inf, "[Profiler] 性能分析器已关闭"); }` | is_initialized: ) { std::lock_guard<std::mutex> lock(profiler_mutex); gpu_timer_pool_.reset(); frame_history_recorder.reset(); = false; print(MES::_inf, "[Profiler] 性能分析器已关闭": "[Profiler] 性能分析器已关闭" | `void` | 关闭性能分析器 |
+| `void shutdown(bool quiet = false)`（R2 签名，2026-12-01） | quiet: bool = false | `void` | 关闭性能分析器。`quiet == true` 时**不调用 print**（C6：退出期不得走 message）。`debug_context` 的析构/`shutdown` 走 `quiet=true`；外部显式 `shutdown_profiler()` 仍走默认 `false`，保留既有输出行为 |
 | `print(MES::_inf, "[Profiler] 性能分析器已关闭")` | _inf: MES::, "[Profiler] 性能分析器已关闭": "[Profiler] 性能分析器已关闭" | `构造` | 未提供说明 |
 | `void begin_frame() { if (!is_initialized) return; statistics_collector::get_instance().begin_frame(); if (current_config.enable_cpu_timing) { frame_cpu_timer.begin(); } }` | ) { if (!is_initialized) return; statistics_collector::get_instance().begin_frame(); if (current_config.enable_cpu_timing) { frame_cpu_timer.begin(: ) { if (!is_initialized) return; statistics_collector::get_instance().begin_frame(); if (current_config.enable_cpu_timing) { frame_cpu_timer.begin( | `void` | 开始帧 |
 | `statistics_collector::get_instance().begin_frame()` | ).begin_frame(: ).begin_frame( | `构造` | 未提供说明 |

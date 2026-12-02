@@ -1,5 +1,21 @@
 #pragma once
 
+// ============================================================================
+// Whole-head #if RHI_DEBUG_ENABLE wrap (R1b, plan section 6 R1 "C3 landing".)
+// Closed state (RHI_DEBUG_ENABLE == 0): this header contributes NO type, NO
+// function and NO string -- the only shape that satisfies C3 zero-cost-when-off
+// (R0 measured: sprinkling #if over individual print sites still left 669
+// rhi::debug symbols in the closed-state obj).
+// rhi_debug_config.h (macro layer) is included unconditionally BEFORE the #if:
+// it is the single definition point of RHI_DEBUG_ENABLE, and every header that
+// writes RHI_TRACE must include it directly anyway (inclusion-order rule).
+// Shape per plan section 6 R1 "C3 landing" (whole-head wrap overlay): #pragma once -> switch
+// -> #if wrapping both the #include block and the namespace open/close. Wrapping
+// only the inside of the namespaces unbalances the braces (C1075).
+#include "rhi_debug_config.h"
+
+#if RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
+
 /**
  * @file debug_device.h
  * @brief RHI调试设备实现
@@ -146,8 +162,8 @@ public:
         const graphics_pipeline_create_info& create_info,
         shader* vertex_shader,
         shader* fragment_shader,
-        const std::unique_ptr<pipeline_layout>& layout,
-        const std::unique_ptr<render_pass>& render_pass
+        pipeline_layout* layout,
+        render_pass* render_pass
     ) override {
         RHI_DEBUG_API_CALL("device::create_graphics_pipeline");
         
@@ -166,7 +182,7 @@ public:
     // 创建计算管线
     std::unique_ptr<compute_pipeline> create_compute_pipeline(
         shader* compute_shader,
-        const std::unique_ptr<pipeline_layout>& layout
+        pipeline_layout* layout
     ) override {
         RHI_DEBUG_API_CALL("device::create_compute_pipeline");
         
@@ -314,9 +330,38 @@ public:
     // 获取内部设备
     device* get_inner() const { return inner.get(); }
 
+    device_info get_device_info() const override {
+        return inner->get_device_info();
+    }
+
+    bool supports_texture_format(texture_format format) const override {
+        return inner->supports_texture_format(format);
+    }
+
+    std::unique_ptr<buffer> create_staging_buffer(
+        size_t size,
+        buffer_type type = buffer_type::storage,
+        staging_direction direction = staging_direction::bidirectional
+    ) override {
+        RHI_DEBUG_API_CALL("device::create_staging_buffer");
+        return inner->create_staging_buffer(size, type, direction);
+    }
+
+    bool upload_buffer_to_gpu(buffer* staging, const void* data, size_t size) override {
+        RHI_DEBUG_API_CALL("device::upload_buffer_to_gpu");
+        return inner->upload_buffer_to_gpu(staging, data, size);
+    }
+
+    bool download_buffer_from_gpu(buffer* staging, void* out_data, size_t size) override {
+        RHI_DEBUG_API_CALL("device::download_buffer_from_gpu");
+        return inner->download_buffer_from_gpu(staging, out_data, size);
+    }
+
 private:
     std::unique_ptr<device> inner;
 };
 
 } // namespace debug
 } // namespace rhi
+
+#endif // RHI_DEBUG_ENABLE -- whole-head wrap end

@@ -4,6 +4,12 @@
 > 职责：定义 resource_tracker、resource_statistics、debug_buffer、debug_texture、debug_sampler 等接口。
 > 交叉链接：[rhi 分支总览](../README.md)
 
+> **R1b 起：关闭态整头消失。** 本头受整头 `#if RHI_DEBUG_ENABLE` 包裹 —— `RHI_DEBUG_ENABLE=0` 时
+> 本模块的类型 / 函数 / 字符串**全部不存在**（C3 关闭态零成本），包含本头的 TU 在关闭态下只拿到宏层。
+> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
+> `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
+> 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
+
 ## 目录
 
 1. [模块定位](#1-模块定位)

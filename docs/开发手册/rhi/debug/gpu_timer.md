@@ -1,8 +1,17 @@
 # gpu_timer
 
 > 模块文件：`include/rhi/debug/gpu_timer.h`（声明） / 无独立 `.cpp`
-> 职责：定义 gpu_timer、gpu_timer_pool、cpu_timer、frame_time_recorder 等接口。
-> 交叉链接：[rhi 分支总览](../README.md)
+> 职责：定义 GL 专用的 `gpu_timer`、`gpu_timer_pool`（基于 OpenGL Timer Query）。
+> 交叉链接：[rhi 分支总览](../README.md) · [metrics_timer](metrics_timer.md)（`cpu_timer` / `frame_time_recorder` 已迁入该头） · [rhi_debug_config](rhi_debug_config.md)
+
+> **R1b 起：关闭态整头消失。** 本头受整头 `#if RHI_DEBUG_ENABLE` 包裹 —— `RHI_DEBUG_ENABLE=0` 时
+> 本模块的类型 / 函数 / 字符串**全部不存在**（C3 关闭态零成本），包含本头的 TU 在关闭态下只拿到宏层。
+> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
+> `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
+> 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
+> **R1b 拆分：** `cpu_timer` / `frame_time_recorder` 已移入同目录 [metrics_timer](metrics_timer.md)，
+> 本头只剩 GL 专用的 `gpu_timer` / `gpu_timer_pool`（`#include <GL/glew.h>` 与 `../opengl/gl_utils.h`），
+> 因此本头**只在 OpenGL 构型可用**；不要把两个类搬回来（两处各留一份会在合并 TU 炸 C2011）。
 
 ## 目录
 
@@ -15,21 +24,24 @@
 
 ## 1. 模块定位
 
-`include/rhi/debug/gpu_timer.h` 的职责是：定义 gpu_timer、gpu_timer_pool、cpu_timer、frame_time_recorder 等接口。
+`include/rhi/debug/gpu_timer.h` 的职责是：定义 GL 专用的 `gpu_timer`、`gpu_timer_pool` 接口。
+
+`cpu_timer` / `frame_time_recorder` **不是本头成员**，它们在 R1b 拆分时迁到了
+[metrics_timer](metrics_timer.md)（纯标准库、零 GL 依赖），见页首引用块。
 
 | 边界对象 | 本模块负责 | 与相邻模块的关系 |
 |---|---|---|
 | `gpu_timer` | GPU计时器类（基于OpenGL Timer Query） | 具体后端或调用方按接口使用 |
 | `gpu_timer_pool` | GPU计时器池（用于管理多个计时器） | 具体后端或调用方按接口使用 |
-| `cpu_timer` | CPU计时器（用于测量CPU时间） | 具体后端或调用方按接口使用 |
-| `frame_time_recorder` | 帧时间记录器 | 具体后端或调用方按接口使用 |
+| `cpu_timer` | **不在本头**，见 [metrics_timer](metrics_timer.md) | 由 `metrics_timer.h` 定义；本头 `#include "metrics_timer.h"` 仅为兼容旧包含者 |
+| `frame_time_recorder` | **不在本头**，见 [metrics_timer](metrics_timer.md) | 同上 |
 
 设计要点：
 
-- `gpu_timer`：GPU计时器类（基于OpenGL Timer Query）
+- `gpu_timer`：GPU计时器类（基于OpenGL Timer Query），`get_elapsed_time_ns()` 会阻塞 CPU 等待 GPU 完成
 - `gpu_timer_pool`：GPU计时器池（用于管理多个计时器）
-- `cpu_timer`：CPU计时器（用于测量CPU时间）
-- `frame_time_recorder`：帧时间记录器
+- 本头**只在 OpenGL 构型可用**：硬依赖 `<GL/glew.h>` 与 `../opengl/gl_utils.h`，无 GL 构型下包含它会在 `rhi/opengl/glew_init.h:7` 报 C1083（方案 §4 维持 GL 专用、不纳入 DX12 路径）
+- `cpu_timer` / `frame_time_recorder` 已迁出本头，不要在 GL 专用头里重新定义它们（两处各留一份会在合并 TU 炸 C2011）
 
 ## 2. 引入方式与依赖
 
@@ -43,13 +55,13 @@
 
 | 类型 | 依赖 | 用途 |
 |---|---|---|
-| `#include` | `../opengl/gl_utils.h` | 由源码声明引入 |
+| `#include` | `../opengl/gl_utils.h` | 由源码声明引入（GL 专用，本头的可用性门禁） |
 | `#include` | `../../message/print.hpp` | 由源码声明引入 |
-| `#include` | `GL/glew.h` | 由源码声明引入 |
+| `#include` | `GL/glew.h` | 由源码声明引入（无 GL 构型 C1083 的根因） |
+| `#include` | `metrics_timer.h` | 兼容旧包含者：`cpu_timer` / `frame_time_recorder` 的实际定义点，见 [metrics_timer](metrics_timer.md) |
+| `#include` | `rhi_debug_config.h` | 宏层（`RHI_DEBUG_ENABLE` 的唯一定义点，须在 `#if` 之前） |
 | `#include` | `string` | 由源码声明引入 |
-| `#include` | `chrono` | 由源码声明引入 |
 | `#include` | `vector` | 由源码声明引入 |
-| `#include` | `deque` | 由源码声明引入 |
 
 该模块为头文件声明，当前 `src/rhi` 中没有同名实现文件；链接目标由包含它的后端或 `mylib_rhi` 决定。
 
@@ -67,17 +79,8 @@ GPU计时器池（用于管理多个计时器）
 
 无公开字段。
 
-### `class cpu_timer`
-
-CPU计时器（用于测量CPU时间）
-
-无公开字段。
-
-### `class frame_time_recorder`
-
-帧时间记录器
-
-无公开字段。
+> `cpu_timer` / `frame_time_recorder` 的类型定义见 [metrics_timer §3](metrics_timer.md#3-类型定义)；
+> R1b 拆分后它们已不属于本头，本节不再重复记录。
 
 ## 4. API 参考
 
@@ -123,41 +126,15 @@ CPU计时器（用于测量CPU时间）
 | `void clear() { timers.clear(); timer_names.clear(); }` | ) { timers.clear(); timer_names.clear(: ) { timers.clear(); timer_names.clear( | `void` | 清空所有计时器 |
 | `timers.clear()` | 无 | `timers.` | 未提供说明 |
 
-### `cpu_timer`
+### `cpu_timer` / `frame_time_recorder`
 
-| API | 参数 | 返回 | 说明 |
-|---|---|---|---|
-| `void begin()` | 无 | `void` | 开始计时 |
-| `public: cpu_timer() : started(false) {}` | false: ) : started( | `public:` | 未提供说明 |
-| `void begin() { start_time = std::chrono::high_resolution_clock::now(); started = true; }` | start_time: ) { = std::chrono::high_resolution_clock::now( | `void` | 开始计时 |
-| `start_time = std::chrono::high_resolution_clock::now()` | 无 | `start_time =` | 未提供说明 |
-| `void end() { if (started) { end_time = std::chrono::high_resolution_clock::now(); started = false; } }` | end_time: ) { if (started) { = std::chrono::high_resolution_clock::now( | `void` | 结束计时 |
-| `uint64_t get_elapsed_time_ns() const { if (started) { return 0; } auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time); return duration.count(); }` | duration: ) const { if (started) { return 0; } auto = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time); return duration.count( | `uint64_t` | 获取耗时（纳秒） |
-| `return duration.count()` | 无 | `return duration.` | 未提供说明 |
-| `double get_elapsed_time_ms() const { return get_elapsed_time_ns() / 1000000.0; }` | ) const { return get_elapsed_time_ns(: ) const { return get_elapsed_time_ns( | `double` | 获取耗时（毫秒） |
-| `double get_elapsed_time_us() const { return get_elapsed_time_ns() / 1000.0; }` | ) const { return get_elapsed_time_ns(: ) const { return get_elapsed_time_ns( | `double` | 获取耗时（微秒） |
+R1b 拆分后这两个类**不属于本头**，定义与 API 参考见 [metrics_timer](metrics_timer.md)。
+本节仅保留迁移说明，不重复记录签名，避免手册与代码两处漂移。
 
-### `frame_time_recorder`
-
-| API | 参数 | 返回 | 说明 |
-|---|---|---|---|
-| `void record_frame(double frame_time_ms)` | frame_time_ms: double | `void` | 记录一帧 |
-| `double get_average_fps() const` | 无 | `double` | 获取平均FPS |
-| `double get_max_frame_time() const` | 无 | `double` | 获取最大帧时间 |
-| `void clear()` | 无 | `void` | 清空历史记录 |
-| `public: frame_time_recorder(size_t max_frames = 60) : max_frame_count(max_frames) {}` | max_frames: size_t = 60) : max_frame_count(max_frames | `public:` | 未提供说明 |
-| `void record_frame(double frame_time_ms) { frame_times.push_back(frame_time_ms); if (frame_times.size() > max_frame_count) { frame_times.pop_front(); } }` | double frame_time_ms) { frame_times.push_back(frame_time_ms); if (frame_times.size() > max_frame_count) { frame_times.pop_front(: double frame_time_ms) { frame_times.push_back(frame_time_ms); if (frame_times.size() > max_frame_count) { frame_times.pop_front( | `void` | 记录一帧 |
-| `frame_times.push_back(frame_time_ms)` | frame_time_ms: frame_time_ms | `frame_times.` | 未提供说明 |
-| `frame_times.pop_front()` | 无 | `frame_times.` | 未提供说明 |
-| `double get_average_frame_time() const { if (frame_times.empty()) return 0.0; double sum = 0.0; for (double time : frame_times) { sum += time; } return sum / frame_times.size(); }` | ) const { if (frame_times.empty()) return 0.0; double sum = 0.0; for (double time : frame_times) { sum +: ) const { if (frame_times.empty()) return 0.0; double sum = 0.0; for (double time : frame_times) { sum + = time; } return sum / frame_times.size( | `double` | 获取平均帧时间 |
-| `return sum / frame_times.size()` | 无 | `return sum / frame_times.` | 未提供说明 |
-| `double get_average_fps() const { double avg_time = get_average_frame_time(); if (avg_time > 0.0) { return 1000.0 / avg_time; } return 0.0; }` | avg_time: ) const { double = get_average_frame_time(); if (avg_time > 0.0 | `double` | 获取平均FPS |
-| `double avg_time = get_average_frame_time()` | 无 | `double avg_time =` | 未提供说明 |
-| `double get_min_frame_time() const { if (frame_times.empty()) return 0.0; double min_time = frame_times[0]; for (double time : frame_times) { if (time < min_time) min_time = time; } return min_time; }` | min_time: ) const { if (frame_times.empty()) return 0.0; double = frame_times[0]; for (double time : frame_times) { if (time < min_time | `double` | 获取最小帧时间 |
-| `double get_max_frame_time() const { if (frame_times.empty()) return 0.0; double max_time = frame_times[0]; for (double time : frame_times) { if (time > max_time) max_time = time; } return max_time; }` | max_time: ) const { if (frame_times.empty()) return 0.0; double = frame_times[0]; for (double time : frame_times) { if (time > max_time | `double` | 获取最大帧时间 |
-| `const std::deque<double>& get_frame_times() const { return frame_times; }` | 无 | `const std::deque<double>&` | 获取帧时间历史 |
-| `void clear() { frame_times.clear(); }` | ) { frame_times.clear(: ) { frame_times.clear( | `void` | 清空历史记录 |
-| `size_t get_frame_count() const { return frame_times.size(); }` | ) const { return frame_times.size(: ) const { return frame_times.size( | `size_t` | 获取记录的帧数 |
+| 类 | 现定义位置 | 迁移依据 |
+|---|---|---|
+| `cpu_timer` | `include/rhi/debug/metrics_timer.h` | 方案 §7.1 偏差台账（119 行纯标准库内容拆出） |
+| `frame_time_recorder` | `include/rhi/debug/metrics_timer.h` | 同上 |
 
 ## 5. 行为详解
 

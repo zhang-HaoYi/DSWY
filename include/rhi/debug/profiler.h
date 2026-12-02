@@ -1,5 +1,21 @@
 #pragma once
 
+// ============================================================================
+// Whole-head #if RHI_DEBUG_ENABLE wrap (R1b, plan section 6 R1 "C3 landing".)
+// Closed state (RHI_DEBUG_ENABLE == 0): this header contributes NO type, NO
+// function and NO string -- the only shape that satisfies C3 zero-cost-when-off
+// (R0 measured: sprinkling #if over individual print sites still left 669
+// rhi::debug symbols in the closed-state obj).
+// rhi_debug_config.h (macro layer) is included unconditionally BEFORE the #if:
+// it is the single definition point of RHI_DEBUG_ENABLE, and every header that
+// writes RHI_TRACE must include it directly anyway (inclusion-order rule).
+// Shape per plan section 6 R1 "C3 landing" (whole-head wrap overlay): #pragma once -> switch
+// -> #if wrapping both the #include block and the namespace open/close. Wrapping
+// only the inside of the namespaces unbalances the braces (C1075).
+#include "rhi_debug_config.h"
+
+#if RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
+
 /**
  * @file profiler.h
  * @brief RHI性能分析器主头文件
@@ -7,7 +23,14 @@
  * 整合GPU计时器、统计数据收集和帧历史记录，提供完整的性能分析功能
  */
 
-#include "gpu_timer.h"
+// GPU 计时只在 OpenGL 构型下存在。gpu_timer.h 是 GL 专用头（方案 §4：维持 GL 专用、
+// 不纳入 DX12 路径），无 GL 构型下包含它会在 rhi/opengl/glew_init.h:7 报 C1083
+// （实测链：gpu_timer.h → ../opengl/gl_utils.h → glew_init.h:7 → <GL/glew.h>）。
+// 用全局存在性宏断开该链（MYLIB_RHI_HAS_OPENGL 由根 CMakeLists add_compile_definitions
+// 注入；本宏为假时 GPU 计时接口全部退化为 no-op，其余统计/帧历史不受影响）。
+#if defined(MYLIB_RHI_HAS_OPENGL) && MYLIB_RHI_HAS_OPENGL
+#  include "gpu_timer.h"
+#endif
 #include "statistics.h"
 #include "frame_history.h"
 #include "debug_macros.h"
@@ -43,11 +66,13 @@ public:
         std::lock_guard<std::mutex> lock(profiler_mutex);
         
         current_config = config;
-        
+
+#if defined(MYLIB_RHI_HAS_OPENGL) && MYLIB_RHI_HAS_OPENGL
         if (config.enable_gpu_timing) {
             gpu_timer_pool_ = std::unique_ptr<rhi::debug::gpu_timer_pool>(new rhi::debug::gpu_timer_pool(config.max_gpu_timers));
         }
-        
+#endif
+
         if (config.enable_frame_history) {
             frame_history_recorder = std::make_unique<frame_history>(config.max_frame_history);
         }
@@ -57,14 +82,21 @@ public:
     }
 
     // 关闭性能分析器
-    void shutdown() {
+    // quiet = true 时不调用 print（C6：退出期不得走 message）。
+    // debug_context 的析构/shutdown 走 quiet 路径；外部显式 shutdown_profiler()
+    // 仍走默认 quiet=false，保留既有输出行为（C4 只约束关闭态构型，不受影响）。
+    void shutdown(bool quiet = false) {
         std::lock_guard<std::mutex> lock(profiler_mutex);
         
+#if defined(MYLIB_RHI_HAS_OPENGL) && MYLIB_RHI_HAS_OPENGL
         gpu_timer_pool_.reset();
+#endif
         frame_history_recorder.reset();
         is_initialized = false;
         
-        print(MES::_inf, "[Profiler] 性能分析器已关闭");
+        if (!quiet) {
+            print(MES::_inf, "[Profiler] 性能分析器已关闭");
+        }
     }
 
     // 开始帧
@@ -99,26 +131,44 @@ public:
 
     // 创建GPU计时器
     size_t create_gpu_timer(const std::string& name) {
+#if defined(MYLIB_RHI_HAS_OPENGL) && MYLIB_RHI_HAS_OPENGL
         if (!is_initialized || !gpu_timer_pool_) return 0;
         return gpu_timer_pool_->create_timer(name);
+#else
+        (void)name;
+        return 0;   // 无 GL 构型：GPU 计时不可用（gpu_timer_pool_ 不存在）
+#endif
     }
 
     // 开始GPU计时
     void begin_gpu_timer(size_t timer_id) {
+#if defined(MYLIB_RHI_HAS_OPENGL) && MYLIB_RHI_HAS_OPENGL
         if (!is_initialized || !gpu_timer_pool_) return;
         gpu_timer_pool_->begin(timer_id);
+#else
+        (void)timer_id;
+#endif
     }
 
     // 结束GPU计时
     void end_gpu_timer(size_t timer_id) {
+#if defined(MYLIB_RHI_HAS_OPENGL) && MYLIB_RHI_HAS_OPENGL
         if (!is_initialized || !gpu_timer_pool_) return;
         gpu_timer_pool_->end(timer_id);
+#else
+        (void)timer_id;
+#endif
     }
 
     // 获取GPU计时结果（毫秒）
     double get_gpu_time_ms(size_t timer_id) {
+#if defined(MYLIB_RHI_HAS_OPENGL) && MYLIB_RHI_HAS_OPENGL
         if (!is_initialized || !gpu_timer_pool_) return 0.0;
         return gpu_timer_pool_->get_elapsed_time_ms(timer_id);
+#else
+        (void)timer_id;
+        return 0.0;
+#endif
     }
 
     // 记录绘制调用
@@ -251,7 +301,9 @@ private:
 
     mutable std::mutex profiler_mutex;
     profiler_config current_config;
-    std::unique_ptr<gpu_timer_pool> gpu_timer_pool_;
+#if defined(MYLIB_RHI_HAS_OPENGL) && MYLIB_RHI_HAS_OPENGL
+    std::unique_ptr<gpu_timer_pool> gpu_timer_pool_;   // GL 专用，无 GL 构型下不存在
+#endif
     std::unique_ptr<frame_history> frame_history_recorder;
     cpu_timer frame_cpu_timer;
     bool is_initialized = false;
@@ -352,3 +404,5 @@ private:
 
 } // namespace debug
 } // namespace rhi
+
+#endif // RHI_DEBUG_ENABLE -- whole-head wrap end

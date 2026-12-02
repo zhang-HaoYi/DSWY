@@ -8,7 +8,21 @@
 # ------------------------------------------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/rhi")
 
-mylib_add_simple_test(test_rhi              rhi)
+# ------------------------------------------------------------------------------
+# 聚合构建目标 test_rhi 的目标收集列表（STANDARDS §4.6）
+# ------------------------------------------------------------------------------
+# 本目录实际创建的全部测试目标，按「创建点」逐段追加到本列表，文件末尾统一
+# add_custom_target(test_rhi DEPENDS ${_RHI_ALL_TEST_TARGETS})。
+#
+# 条件目标（WIN32 / TARGET mylib_rhi_dx12 / TARGET mylib_rhi_vulkan /
+# OpenGL_FOUND AND glfw3_FOUND / TARGET mylib_ui_rhi ...）必须在本段真正创建它
+# 的同一条件分支内追加，不得在末尾硬写目标名：硬写一个未创建的目标名会让
+# CMake 在配置期（未建目标）或构建期报错。tests/ai 的 test_ai 先例是硬写名单，
+# 本文件不沿用该写法。
+#
+# 新增目标必须同步追加到本列表，否则聚合目标漏构建（见文件末尾 R2 接入点）。
+set(_RHI_ALL_TEST_TARGETS)
+
 mylib_add_simple_test(test_resource_manager rhi)
 mylib_add_simple_test(test_webui_types      rhi)
 mylib_add_simple_test(test_webui_buffer     rhi)
@@ -18,19 +32,15 @@ mylib_add_simple_test(test_http_server      rhi)
 mylib_add_simple_test(test_websocket_server rhi)
 mylib_add_simple_test(test_command_queue    rhi)
 mylib_add_simple_test(test_command_bridge   rhi)
-
-# RHI WebUI 后端可视化测试
-mylib_add_executable(
-    NAME test_rhi_web
-    SOURCES test_rhi_web.cpp
-    DEPENDS rhi message
-)
-target_include_directories(test_rhi_web PRIVATE ${CMAKE_SOURCE_DIR}/include)
-add_test(NAME test_rhi_web COMMAND test_rhi_web)
+list(APPEND _RHI_ALL_TEST_TARGETS
+    test_resource_manager test_webui_types test_webui_buffer test_webui_texture
+    test_webui_device test_http_server test_websocket_server
+    test_command_queue test_command_bridge)
 
 # RHI DirectX12 后端（Windows 专用）
 if(WIN32)
     mylib_add_simple_test(test_rhi_dx12 rhi_dx12 debug_test)
+    list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_dx12)
 endif()
 
 # 显式注册防剥离回退测试（兜底口径）：
@@ -58,6 +68,8 @@ if(_RHI_FALLBACK_LEN GREATER 2)  # 至少链接到一个后端才有测试意义
     # initialize 失败 / gl 可用 / 显式排除 vk）；用例名 fallback_no_vk_throw。
     # 与上面同一链接要求（触达 backend_registry::instance() ⇒ 链全部已构建后端）。
     mylib_add_simple_test(test_rhi_fallback_matrix ${_RHI_FALLBACK_DEPS})
+    list(APPEND _RHI_ALL_TEST_TARGETS
+        test_rhi_register_fallback test_rhi_fallback_matrix)
 endif()
 
 # T10.2（G8）：设备能力查询 API 单元测试（DX12 真机；无 DX12 环境运行期
@@ -65,6 +77,7 @@ endif()
 if(WIN32 AND TARGET mylib_rhi_dx12)
     mylib_add_simple_test(test_device_caps rhi rhi_dx12 debug_test)
     set_tests_properties(test_device_caps PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND _RHI_ALL_TEST_TARGETS test_device_caps)
 endif()
 
 # ------------------------------------------------------------------------------
@@ -75,8 +88,9 @@ endif()
 # - ENVIRONMENT MYLIB_RHI_VK_VALIDATION=1：C15 门禁——Release 构建也强制开
 #   validation（debug 构建本就默认开）；layer 发现由 vk_ensure_layer_search_path
 #   按 vulkan-1.dll 同目录注入 VK_LAYER_PATH
-# - 仍需加入下方 _RHI_ALL_TESTS 补链 foreach（触达 backend_registry::instance()
-#   的 TU 须链接本构建全部已构建后端）
+# - 仍需加入文件末尾的 _RHI_ALL_TEST_TARGETS 补链 foreach（触达
+#   backend_registry::instance() 的 TU 须链接本构建全部已构建后端）
+# - 同时逐个追加进聚合目标收集列表（循环变量 ${_vk}，不得硬写 4 个名字）
 if(TARGET mylib_rhi_vulkan)
     # layer 搜索路径：exe 按名加载到系统 loader（System32\vulkan-1.dll）时其同目录
     # 无 vcpkg layer manifest ⇒ 以 VK_LAYER_PATH 显式指向 vcpkg bin（release +
@@ -103,6 +117,7 @@ if(TARGET mylib_rhi_vulkan)
         # （debug 构建本就默认开）；VK_LAYER_PATH —— layer 发现（见上）
         set_tests_properties(${_vk} PROPERTIES
             ENVIRONMENT "MYLIB_RHI_VK_VALIDATION=1;VK_LAYER_PATH=${_RHI_VK_LAYER_PATH}")
+        list(APPEND _RHI_ALL_TEST_TARGETS ${_vk})
     endforeach()
     unset(_RHI_VK_TESTS)
     unset(_RHI_VK_LAYER_PATH)
@@ -120,6 +135,7 @@ endif()
 #                         并打印自描述汇总行（口径同 test_gl_bind_state）。
 # ------------------------------------------------------------------------------
 mylib_add_simple_test(test_ui_rhi_batch ui_rhi ui_core debug_test message)
+list(APPEND _RHI_ALL_TEST_TARGETS test_ui_rhi_batch)
 if(TARGET OpenGL::GL)
     target_link_libraries(test_ui_rhi_batch PRIVATE OpenGL::GL)
 endif()
@@ -141,11 +157,11 @@ if(TARGET mylib_ui_rhi AND OpenGL_FOUND AND GLEW_FOUND)
     # （与 test_gl_bind_state 同一配方）。
     target_compile_definitions(test_ui_rhi_batch_gl PRIVATE USE_GLFW)
     add_test(NAME test_ui_rhi_batch_gl COMMAND test_ui_rhi_batch_gl)
+    list(APPEND _RHI_ALL_TEST_TARGETS test_ui_rhi_batch_gl)
 endif()
 
 # RHI OpenGL 后端
 if(OpenGL_FOUND AND glfw3_FOUND)
-    mylib_add_simple_test(test_rhi_opengl rhi_opengl)
     # GL 绑定状态镜像 ↔ GL 实际状态 一致性探针（P5）
     # 需要真实 GL 上下文（gl_context 的 GLFW 隐藏窗口分支）：USE_GLFW 是
     # mylib_rhi_opengl 的 PRIVATE 定义，不传递给消费者 ⇒ 本目标须自行定义。
@@ -160,9 +176,13 @@ if(OpenGL_FOUND AND glfw3_FOUND)
     # GL 缓冲池溢出模式状态机单测（纯逻辑，无需 GL 上下文；回归 2026-11-01
     # 显存假告警：采样失败不得借 85/80 滞回自激振荡）
     mylib_add_simple_test(test_gl_buffer_pool_overflow rhi_opengl debug_test)
-else()
-    mylib_add_simple_test(test_rhi_opengl message)
+    list(APPEND _RHI_ALL_TEST_TARGETS
+        test_gl_bind_state test_rhi_fp16_ext_probe test_gl_buffer_pool_overflow)
 endif()
+# 说明：原 else() 分支只创建一个 OpenGL 后端冒烟目标（纯 print、无断言），已按
+# STANDARDS §4.2/§4.6 于 2026-12-01 摘除（源文件与目标一并删除，见方案 §7.6）。
+# 该分支删除后本段其余 3 个目标在无 GL 构型下不构建，故不再设 else()——聚合
+# 目标 test_rhi 相应只收本段已创建者。
 
 # DX12 显存缓冲池单元测试（Windows + DX12 目标可用时）
 if(WIN32 AND TARGET mylib_rhi_dx12)
@@ -172,6 +192,7 @@ if(WIN32 AND TARGET mylib_rhi_dx12)
         DEPENDS rhi rhi_dx12 debug_test message
     )
     add_test(NAME test_dx12_buffer_pool COMMAND test_dx12_buffer_pool)
+    list(APPEND _RHI_ALL_TEST_TARGETS test_dx12_buffer_pool)
 endif()
 
 # DX12 三硬件队列重叠专项测试（L2-A：DIRECT/COMPUTE/COPY 队列 + 独立 fence + 衔接）
@@ -182,15 +203,18 @@ if(WIN32 AND TARGET mylib_rhi_dx12)
         DEPENDS rhi rhi_dx12 debug_test message
     )
     add_test(NAME test_command_queue_triple COMMAND test_command_queue_triple)
+    list(APPEND _RHI_ALL_TEST_TARGETS test_command_queue_triple)
 endif()
 
 # DX12 COPY vs DIRECT 上传/读回最小隔离实验（定位 DEVICE_REMOVED 根因，手工运行用）
+# 无 add_test，但它是本目录的构建目标（main 内有 verify() 真校验），故纳入聚合列表。
 if(WIN32 AND TARGET mylib_rhi_dx12)
     mylib_add_executable(
         NAME test_copy_isolate
         SOURCES test_copy_isolate.cpp
         DEPENDS rhi rhi_dx12 debug_test message
     )
+    list(APPEND _RHI_ALL_TEST_TARGETS test_copy_isolate)
 endif()
 
 # T2-A：批尾延迟等待 API 测试（end_batch_submit_deferred / wait_deferred，GL+DX12 双后端）
@@ -211,12 +235,14 @@ add_test(NAME test_rhi_deferred_submit_gl COMMAND test_rhi_deferred_submit --ope
 if(WIN32)
     add_test(NAME test_rhi_deferred_submit_dx12 COMMAND test_rhi_deferred_submit --dx12)
 endif()
+list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_deferred_submit)
 
-# HLSL 编译工具（开发辅助程序，不注册 CTest）
-if(WIN32 AND MSVC)
-    add_executable(test_hlsl_compile test_hlsl_compile.cpp)
-    target_link_libraries(test_hlsl_compile PRIVATE d3dcompiler)
-endif()
+# RHI 调试层（R2 接线与退出报告）行为测试
+# 门禁：纯 rhi + debug_test，不需要任何真实后端（用例用假 context 验证包装转发）。
+# 两态兜底：Debug 构型 RHI_DEBUG_ENABLE=1（用例走启用态分支），Release=0
+# （走关闭态分支），两态都必须编过 —— 见 tests/rhi/test_rhi_debug_layer.cpp。
+mylib_add_simple_test(test_rhi_debug_layer rhi debug_test)
+list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_debug_layer)
 
 # ------------------------------------------------------------------------------
 # 符号面补链（RHI 显式注册改造，2026-10；T3 增 Vulkan 后端）
@@ -229,17 +255,11 @@ endif()
 # 单后端目标（如 test_rhi_dx12 只链 dx12）与纯 rhi 目标因此需补链缺失后端；
 # 未触达 instance() 的目标链上也不会拉入任何后端 obj（静态库按符号惰性拉入，零成本）。
 # 既有 DX12/GL 门禁与补链逻辑保持不动，vk 仅新增（T3）。
-set(_RHI_ALL_TESTS
-    test_rhi test_resource_manager test_webui_types test_webui_buffer
-    test_webui_texture test_webui_device test_http_server test_websocket_server
-    test_command_queue test_command_bridge test_rhi_web
-    test_rhi_dx12 test_rhi_register_fallback test_rhi_opengl test_gl_bind_state
-    test_dx12_buffer_pool test_command_queue_triple test_copy_isolate
-    test_rhi_deferred_submit test_rhi_fp16_ext_probe test_gl_buffer_pool_overflow
-    test_rhi_vk_context test_rhi_vk_resources test_rhi_vk_buffer_pool
-    test_rhi_vk_device_info test_rhi_fallback_matrix test_device_caps
-    test_ui_rhi_batch test_ui_rhi_batch_gl)
-foreach(_t ${_RHI_ALL_TESTS})
+# 目标名单直接复用上方按条件收集的 _RHI_ALL_TEST_TARGETS（单一事实来源）：
+# 原硬写名单里的 3 个已摘除目标（纯 print 冒烟 ×2 + 未注册 CTest 的 HLSL 辅助
+# 程序）已按 STANDARDS §4.2/§4.6 于 2026-12-01 移除，详见方案 §7.6；
+# target 存在性仍由 if(TARGET ...) 兜底。
+foreach(_t ${_RHI_ALL_TEST_TARGETS})
     if(TARGET ${_t})
         if(TARGET mylib_rhi_opengl)
             target_link_libraries(${_t} PRIVATE mylib_rhi_opengl)
@@ -252,4 +272,25 @@ foreach(_t ${_RHI_ALL_TESTS})
         endif()
     endif()
 endforeach()
-unset(_RHI_ALL_TESTS)
+
+# ------------------------------------------------------------------------------
+# test_rhi 聚合目标（STANDARDS §4.6）
+# ------------------------------------------------------------------------------
+# 一键编译本目录全部测试，对应 STANDARDS §4.6 的「库代码改动后回归构建受影响的
+# test_<主分支>」；前缀沿用 test_（先例 tests/ai/CMakeLists.txt 的 test_ai）。
+# 新增目标必须同步追加到本文件上方的 _RHI_ALL_TEST_TARGETS 收集列表，否则聚合
+# 目标漏构建该测试。
+#
+# R2 接入点：R2 新增 test_rhi_debug_layer 已在文件上方（符号面补链段之前）
+# 同步追加到 _RHI_ALL_TEST_TARGETS，聚合目标 test_rhi 会一并构建它。
+list(LENGTH _RHI_ALL_TEST_TARGETS _RHI_ALL_TEST_TARGETS_LEN)
+if(_RHI_ALL_TEST_TARGETS_LEN EQUAL 0)
+    message(WARNING "tests/rhi: _RHI_ALL_TEST_TARGETS 为空，聚合目标 test_rhi 未创建（本目录未创建任何测试目标，检查上方条件段与配置）")
+else()
+    add_custom_target(test_rhi DEPENDS ${_RHI_ALL_TEST_TARGETS})
+    message(STATUS "tests/rhi: 聚合目标 test_rhi 覆盖 ${_RHI_ALL_TEST_TARGETS_LEN} 个测试目标")
+endif()
+unset(_RHI_ALL_TEST_TARGETS_LEN)
+# 注意：_RHI_ALL_TEST_TARGETS 不在此 unset——聚合目标与补链 foreach 已消费完，
+# 但保留变量便于配置期 message 排查（无副作用，子目录作用域，不污染父作用域）。
+unset(_t)

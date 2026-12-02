@@ -1,5 +1,21 @@
 #pragma once
 
+// ============================================================================
+// Whole-head #if RHI_DEBUG_ENABLE wrap (R1b, plan section 6 R1 "C3 landing".)
+// Closed state (RHI_DEBUG_ENABLE == 0): this header contributes NO type, NO
+// function and NO string -- the only shape that satisfies C3 zero-cost-when-off
+// (R0 measured: sprinkling #if over individual print sites still left 669
+// rhi::debug symbols in the closed-state obj).
+// rhi_debug_config.h (macro layer) is included unconditionally BEFORE the #if:
+// it is the single definition point of RHI_DEBUG_ENABLE, and every header that
+// writes RHI_TRACE must include it directly anyway (inclusion-order rule).
+// Shape per plan section 6 R1 "C3 landing" (whole-head wrap overlay): #pragma once -> switch
+// -> #if wrapping both the #include block and the namespace open/close. Wrapping
+// only the inside of the namespaces unbalances the braces (C1075).
+#include "rhi_debug_config.h"
+
+#if RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
+
 /**
  * @file texture_preview.h
  * @brief RHI纹理预览器
@@ -23,6 +39,12 @@
 
 namespace rhi {
 namespace debug {
+
+// 前向声明：texture_meta_info::get_format_str()（下方 L62）直接调用自由函数，
+// 而真正的实现是稍后才定义的 texture_preview::texture_format_to_name 静态成员 ——
+// 在 L62 处既未声明也够不着，实测报 C3861（R0 探针根因 4 之一）。
+// 修法：提成命名空间自由函数（本声明 + 文件尾定义），实现转发给静态成员。
+inline std::string texture_format_to_name(texture_format format);
 
 // 纹理格式信息
 struct texture_format_info {
@@ -511,5 +533,12 @@ inline void preview_clear() {
     texture_preview::get_instance().clear();
 }
 
+// 自由函数实现：转发给 texture_preview 的静态工具（声明见文件头）。
+inline std::string texture_format_to_name(texture_format format) {
+    return texture_preview::texture_format_to_name(format);
+}
+
 } // namespace debug
 } // namespace rhi
+
+#endif // RHI_DEBUG_ENABLE -- whole-head wrap end

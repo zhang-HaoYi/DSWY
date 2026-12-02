@@ -5,6 +5,22 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-12-02（rhi 调试层复活与日志减负）
+
+> `include/rhi/debug/` 死代码整层复活并接线：单一开关 `RHI_DEBUG_ENABLE`（宏层 `rhi_debug_config.h` 永编译，15 个重头整头 `#if` 包裹，关闭态零成本已证）+ 中立主开关 `include/mylib/debug_profile.h`（`RHI_DEBUG_ENABLE`/`MYLIB_V3_PROFILE` 联动，改一处两层同开，rhi 零 AI 依赖）；DX12 四热路径头 88 处逐 dispatch/submit `print` 改懒求值 `RHI_TRACE`（关闭态 0 行/秒，对照改造前 ~9k 行/s、~0.5 MB/s）；`context_factory::create` 收敛点接线 debug 包装，启用态程序退出打印报告（直接 I/O 绕开 message）；测试债清理（删 4 个腐化纯打印目标 + `test_rhi` 转为 27 目标聚合构建目标，STANDARDS §4.2/§4.6）+ 新增 `test_rhi_debug_layer`；日志打印开销度量 272.2 µs/次（合成口径，历史日志字节率交叉闭环）。R0–R4 每任务实现轮+质量轮 + 最终质量轮全过（首轮 FAIL 阻塞 B1 经修复轮+修复审查轮改判 PASS）。方案 `docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md`。
+
+### ✨ Added
+
+- **feat(rhi/debug) · 调试层复活**：宏层 `rhi_debug_config.h` 新建（`RHI_DEBUG_ENABLE` 唯一定义点 + `debug_level`/`should_log`/`RHI_TRACE` 懒求值宏 + trace 计数设施）；`debug_macros.h` 实体迁入宏层仅留兼容 include；11 个既有重头（profiler/statistics/frame_history/debug_device/debug_resource/debug_layer/resource_viewer/buffer_inspector/texture_preview/metrics_timer/gpu_timer）整头 `#if RHI_DEBUG_ENABLE` 包裹修腐化；新增 `debug_exit_report.h`（退出报告，直接 I/O）与 `debug_hook.h`（包装槽）；中立主开关 `include/mylib/debug_profile.h`（`MYLIB_V3_PROFILE`/`MYLIB_DEBUG_PROFILE` 定义点，AI 侧 `profile_switch.h` 改为只 include 它）。
+- **feat(rhi) · context_factory 接线**：`include/rhi/context.h` 引入 `debug_hook.h` 包装槽，`create()` 收敛点按 `RHI_DEBUG_ENABLE` 包 `debug_context`；包装默认透明保 C4/C7（active device 恒指 inner）。
+- **feat(rhi/dx12) · 热路径减负**：`dx12_command.h`/`dx12_command_queue.h`/`dx12_staging_buffer.h`/`dx12_descriptor_set.h` 88 处逐 dispatch/submit `print(MES::_log)` 改 `RHI_TRACE`（懒求值，关闭态 0 行/秒、无字符串拼接）。
+- **test(rhi) · 测试债清理与聚合目标**：删 `test_rhi`/`test_rhi_opengl`/`test_rhi_web`/`test_hlsl_compile` 4 个腐化纯打印目标（mtime 2026-08-17，符合 §4.6 摘除前提）；`test_rhi` 目标名腾出改作聚合构建目标（`_RHI_ALL_TEST_TARGETS` 按创建点收集，27 目标两态全量构建全绿）；新增 `test_rhi_debug_layer`（假 context 验证包装转发与两态存在性）；`test_gl_bind_state`/`test_rhi_fp16_ext_probe` 5 处 `debug::test::` 改 `::debug::test::` 根限定修 C2872。
+
+### 📊 验证
+
+- 聚合 `test_rhi` 27 目标两态全量构建 errors=0/warnings=0；`test_rhi_debug_layer` 两态真跑 exit 0；运行级联动探针 8/8 PASS（C7 真机 RTX 5060 成立）；C4 同构比对 PASS（22/23 ctest，唯一失败与基线逐字一致）；C1/C2/C5/C6 终验全 0。
+- 开销度量：合成负载 6 窗口交错，none 4–5 µs vs verbose 7.75–8.85 s，**272.2 µs/次输出**（3 万次/8.167 s，质量轮重算值）；历史训练日志 92.8 MB / 997,635 行 / ≈0.5 MB/s 与计数器估算闭环误差 <8%；计数器自身 ≈55–90 ns/次单列（C9 达标）。
+
 ## [Unreleased] - 2026-12-01（Robot Control 专项 2 期：STL 入库 / python 环境预检 / 包进程独立控制台 / 模型跟随根包）
 
 > 四项整改收口：engine 模型层纳入 STL（枚举/路由/两代同头/21 用例/手册四份）、python 包启动四段只读预检与损坏重建（零库改动）、包进程 CREATE_NEW_CONSOLE 独立控制台 + 1500ms 存活判定（--ready-ms 可覆盖）、主界面模型跟随 --run 根包（modelDispatcher 统一 stl/obj/gltf/glb/pmx 单色加载 + CMake 样本复制 + 正式补链 mylib_engine）。路线 1 串行 T3→T4 + T5 最终质量轮**通过**（T1/T2 前驱实现轮经 T5 统一复核）；Debug+Release 构建 exit 0、test_model_dispatcher 21/21、C1 白名单基线零消失、C3 通信库零改动。方案 `docs/compose/plans/2026-11-30-robot-control-phase2-package-env-console-model.md`。
@@ -23,6 +39,30 @@
 - 端到端取证：--run 独立控制台窗口×2 + ready 判定行；failfast 用例（entry=立即退出程序）exit 1 无残留；--ready-ms 0=skipped / 3000 实测间距 3009ms；关窗后子进程与窗口全部消失；--list 三包回归。
 - 模型切换：sim=stl 72 面 / python_sidecar=pmx 391 面（四段探测 REUSE + 截图）/ obj 13 面 / gltf 1 面 / glb 1 面（自有样本组装未联网）；--smoke 无借出告警（acquire/release 配对）。
 - C1 白名单快照锚定比对（207→214 条）基线零消失零越界；C3：git diff 对 include/src/communication 为空。证据 `examples/Robot Control/logs/run2_t2_*.log`、`run2_t3_*.log`、`run2_t4_*.log`。
+
+## [Unreleased] - 2026-11-30（手机管理 phone：tests adb_demo 迁出为示例交付物）
+
+> 摘除 `tests/communication/adb`（adb_demo.cpp / adb_stream_viewer.cpp / adb_decode_pipe.hpp），交付示例 `examples/手机管理`，主程序 `phone`（target `phone`，输出 `build/bin/<CFG>/手机管理/phone.exe`）。原 `--list`/`--showscreen`/`--help` 能力保留；新增 `--show <分辨率>` 显示尺寸链条；依赖可执行文件查找顺序改为「显式参数 > 程序位置/bin/<名称> > res/bin/<名称> > 环境变量 > PATH」；修复网络连接下屏幕方向探针不可用。
+
+### ✨ Added
+
+- **feat(examples/手机管理) · 主程序 phone**：`main.cpp`（CLI/主循环/显示）+ `phone_pipe.hpp`（依赖查找、显示几何探针、ffmpeg 解码管线、子进程三管道）。`--show <serial> [codec]` 等价 `--showscreen`；`--show 720p|1080p|<宽>:<高>` 为显示尺寸链条，接在显示命令之后（顺序无关），帧解码后等比缩放到该尺寸再显示，采集尺寸不变。
+- **feat(examples/手机管理) · 依赖查找顺序**：显式 `--adb`/`--ffmpeg` > 程序位置（`file::get_executable_path()`）/bin/ADB|FFMPEG/<exe> > 程序位置/res/bin/<名称>/<exe> > `MYLIB_ADB_PATH`/`MYLIB_FFMPEG_PATH` > PATH；构建后把 `res/bin/ADB`、`res/bin/FFMPEG` 复制到程序目录 `bin/<名称>`，开箱即用。
+- **feat(examples/手机管理) · 控制台编码走 message**：`MES::get_console().set_console_utf8()` + `print(MES::_inf, ...)`；中文输出与含中文的路径不再乱码（裸 `std::cout` 中文在 Windows 控制台按 GBK 解释）。中文选项名 `--分辨率` 同时接受 UTF-8 与系统 ANSI 两种 argv 编码。
+
+### 🐞 Fixed
+
+- **fix(手机管理) · 网络连接下屏幕方向探针不可用**：`dumpsys window displays` 在部分 ROM 上非零退出，此前该失败被判为会话故障 → 关会话 + 退避重开 → 探针长期失效。现在设备侧非零退出只记错误并立即走多源回退（`dumpsys window displays` → `wm size` + `dumpsys input(SurfaceOrientation)` → 保留上次已知几何），仅会话级故障（进程退出/ack 超时）才重开；serial 含 `:` 的网络设备 ack 超时 4s→8s。摘要新增 `geometry_fallbacks`/`geometry_command_errors`/`geometry_source`。
+- **fix(手机管理) · 路径编码**：`path.string()` 在 Windows 给 ANSI 字节，改为显式 UTF-8 转换（`path_to_utf8`/`path_from_utf8`，UTF-8 严格解码失败回退 ANSI，与库侧 adb 路径解析同口径）。
+
+### 🔥 Removed
+
+- **chore(tests) · 摘除 adb 演示程序**：删除 `tests/communication/adb/`（adb_demo.cpp、adb_stream_viewer.cpp、adb_decode_pipe.hpp、CMakeLists.txt）与 `tests/communication/CMakeLists.txt` 中的 `add_subdirectory(adb)`。
+
+### 📊 验证
+
+- `cmake --build build --config Release --target phone` exit 0；`phone --help` exit 0。
+- `phone --list` 命中「程序目录 bin/ADB/adb.exe」分支并正常列设备；`--adb <不存在>` 按显式路径直接报错不回退；`--show <serial>` 与 `--showscreen <serial> --show 1080p` 顺序无关、显示尺寸识别为 `720p/1080p/1000:600`；中文 `--分辨率` 生效。
 
 ## [Unreleased] - 2026-11-29（Robot Control 包管理启动器 --list/--run + 3D 视图修正）
 

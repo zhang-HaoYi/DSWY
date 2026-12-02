@@ -124,8 +124,8 @@ DEBUG_TEST(fp16_ext_probe, dx12_native_fp16_available) {
 // 入口（自描述汇总：真空跑 N/2 —— N>0 ⇒ GL 矩阵未真跑，判读覆盖时连本行一起读）
 // ═══════════════════════════════════════════════════════════════════════════
 int main(int argc, char** argv) {
-    debug::test::init(&argc, argv);
-    const int rc = debug::test::run_all_tests();
+    ::debug::test::init(&argc, argv);
+    const int rc = ::debug::test::run_all_tests();
     std::cout << "[fp16探针] 真空跑 " << g_vacuous_case_count << "/" << k_case_total
               << "（N>0 ⇒ 本机无可用 GL 上下文，GL 矩阵用例 PASSED 不计覆盖）"
               << std::endl;

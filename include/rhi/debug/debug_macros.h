@@ -1,141 +1,44 @@
+// debug_macros.h - 兼容壳（R1a）：实体已迁走，本头只留一句 include
+//
+// 方案：docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md §6 R0「两层头分工」
+//       + §7.3 偏差台账（R0 修复审查轮裁定）。
+//
+// ── 为什么本头现在是空的（不是「只多加一句 include」）────────────────────
+// 宏层的实体（RHI_DEBUG_ENABLE / debug_level / current_debug_level /
+// should_log / get_debug_level / set_debug_level / is_debug_enabled /
+// RHI_DEBUG_* 与 RHI_TRACE 全部宏体）已经迁移到
+// include/rhi/debug/rhi_debug_config.h，本头不再保留任何一份副本。
+//
+// 这不是风格问题，是硬性事实：R0 修复审查轮实测（方案文件 §7.3 偏差台账
+// 「debug_macros.h 必须删除迁走实体」条）——若本头只加一句 #include 而保留原
+// 实体，同一个 TU 会炸 10 条 C2011/C2084 重复定义：
+//     debug_macros.h(31,12)  error C2011: "rhi::debug::debug_level": "enum" 类型重定义
+//     debug_macros.h(122,13) error C2084: 函数 "bool rhi::debug::should_log(...)" 已有主体
+//     debug_macros.h(127,13) error C2084: 函数 "void rhi::debug::set_debug_level(...)" 已有主体
+//     debug_macros.h(135,20) error C2084: 函数 "rhi::debug::get_debug_level(void)" 已有主体
+// 按「实体真正删除、只留 include」的形态两态全绿。
+//
+// ── 为什么这里不需要整头 #if RHI_DEBUG_ENABLE 包裹 ──────────────────────
+// 本头已无任何实体。整头包裹的意义是「关闭态让类型/函数/字符串消失」，而这里已经
+// 没有可消失的东西；包裹反而会制造「宏层靠这个头被带入」的错觉 ——
+// 那正是 R0 记录的第二条硬约束（见下）。
+//
+// ── 包含序规则（硬性，写给本头的包含者）──────────────────────────────────
+// 任何写 RHI_TRACE(...) 的头必须自己直接、无条件包含
+// rhi/debug/rhi_debug_config.h，不能指望经过本头（或任何重头）间接带入。
+// 实测反证：statistics.h 根本不包含本头，hazard_heavythen_trace.cpp 在
+// E0/E1 两态都编不过（C2065 verbose / C3861 RHI_TRACE）。
+//
+// ── 仍然兼容的旧名字 ─────────────────────────────────────────────────────
+// 下列名字在本头包含后照旧可用（定义点已移到宏层，名字与语义不变）：
+//   RHI_DEBUG_ENABLE、rhi::debug::debug_level、rhi::debug::current_debug_level、
+//   rhi::debug::should_log、rhi::debug::get_debug_level、
+//   rhi::debug::set_debug_level、rhi::debug::is_debug_enabled、
+//   RHI_TRACE、RHI_DEBUG_LOG/WARN/INFO/VERBOSE/ERROR、
+//   RHI_DEBUG_API_CALL、RHI_DEBUG_RESOURCE_CREATE、RHI_DEBUG_RESOURCE_DESTROY。
+// 其中 RHI_DEBUG_API_CALL 的可变参已去掉（旧声明 (api_name, ...) 的 ...
+// 从未被使用，是全仓 47 处调用无一传第二参的死参数）。
+
 #pragma once
 
-/**
- * @file debug_macros.h
- * @brief RHI调试宏定义
- * 
- * 提供编译时调试开关和调试辅助宏
- */
-
-#include "../../message/print.hpp"
-
-namespace rhi {
-namespace debug {
-
-// 编译时调试开关（通过预处理器定义控制）
-#ifndef RHI_DEBUG_ENABLE
-    #ifdef _DEBUG
-        #define RHI_DEBUG_ENABLE 1
-    #else
-        #define RHI_DEBUG_ENABLE 0
-    #endif
-#endif
-
-// 调试日志级别
-enum class debug_level {
-    none = 0,       // 不输出任何调试信息
-    error = 1,      // 仅输出错误
-    warning = 2,    // 输出错误和警告
-    info = 3,       // 输出错误、警告和信息
-    verbose = 4,    // 输出所有调试信息（包括详细跟踪）
-    all = 5         // 输出所有可能的调试信息
-};
-
-// 全局调试级别（运行时可配置）
-inline debug_level current_debug_level = 
-#if RHI_DEBUG_ENABLE
-    debug_level::info;
-#else
-    debug_level::error;
-#endif
-
-// 调试日志输出宏
-#if RHI_DEBUG_ENABLE
-    #define RHI_DEBUG_LOG(level, message) \
-        do { \
-            if (::rhi::debug::should_log(::rhi::debug::debug_level::level)) { \
-                print(MES::_log, "[RHI_DEBUG] " + std::string(message)); \
-            } \
-        } while(0)
-
-    #define RHI_DEBUG_ERROR(message) \
-        do { \
-            print(MES::_err, "[RHI_DEBUG_ERROR] " + std::string(message)); \
-        } while(0)
-
-    #define RHI_DEBUG_WARN(message) \
-        do { \
-            if (::rhi::debug::should_log(::rhi::debug::debug_level::warning)) { \
-                print(MES::_war, "[RHI_DEBUG_WARN] " + std::string(message)); \
-            } \
-        } while(0)
-
-    #define RHI_DEBUG_INFO(message) \
-        do { \
-            if (::rhi::debug::should_log(::rhi::debug::debug_level::info)) { \
-                print(MES::_log, "[RHI_DEBUG_INFO] " + std::string(message)); \
-            } \
-        } while(0)
-
-    #define RHI_DEBUG_VERBOSE(message) \
-        do { \
-            if (::rhi::debug::should_log(::rhi::debug::debug_level::verbose)) { \
-                print(MES::_log, "[RHI_DEBUG_VERBOSE] " + std::string(message)); \
-            } \
-        } while(0)
-
-    // API调用追踪宏
-    #define RHI_DEBUG_API_CALL(api_name, ...) \
-        do { \
-            if (::rhi::debug::should_log(::rhi::debug::debug_level::verbose)) { \
-                print(MES::_log, "[RHI_API] " + std::string(api_name)); \
-            } \
-        } while(0)
-
-    // 资源创建追踪宏
-    #define RHI_DEBUG_RESOURCE_CREATE(resource_type, resource_ptr) \
-        do { \
-            if (::rhi::debug::should_log(::rhi::debug::debug_level::info)) { \
-                std::ostringstream oss; \
-                oss << "[RHI_RESOURCE] 创建 " << resource_type << ": " << resource_ptr; \
-                print(MES::_log, oss.str()); \
-            } \
-        } while(0)
-
-    // 资源销毁追踪宏
-    #define RHI_DEBUG_RESOURCE_DESTROY(resource_type, resource_ptr) \
-        do { \
-            if (::rhi::debug::should_log(::rhi::debug::debug_level::info)) { \
-                std::ostringstream oss; \
-                oss << "[RHI_RESOURCE] 销毁 " << resource_type << ": " << resource_ptr; \
-                print(MES::_log, oss.str()); \
-            } \
-        } while(0)
-#else
-    #define RHI_DEBUG_LOG(level, message) ((void)0)
-    #define RHI_DEBUG_ERROR(message) ((void)0)
-    #define RHI_DEBUG_WARN(message) ((void)0)
-    #define RHI_DEBUG_INFO(message) ((void)0)
-    #define RHI_DEBUG_VERBOSE(message) ((void)0)
-    #define RHI_DEBUG_API_CALL(api_name, ...) ((void)0)
-    #define RHI_DEBUG_RESOURCE_CREATE(resource_type, resource_ptr) ((void)0)
-    #define RHI_DEBUG_RESOURCE_DESTROY(resource_type, resource_ptr) ((void)0)
-#endif
-
-// 判断是否应该输出指定级别的日志
-inline bool should_log(debug_level level) {
-    return static_cast<int>(level) <= static_cast<int>(current_debug_level);
-}
-
-// 设置调试级别
-inline void set_debug_level(debug_level level) {
-    current_debug_level = level;
-    print(MES::_log, "[RHI_DEBUG] 调试级别设置为: " + std::to_string(static_cast<int>(level)));
-}
-
-// 获取当前调试级别
-inline debug_level get_debug_level() {
-    return current_debug_level;
-}
-
-// 检查调试模式是否启用
-inline bool is_debug_enabled() {
-#if RHI_DEBUG_ENABLE
-    return true;
-#else
-    return false;
-#endif
-}
-
-} // namespace debug
-} // namespace rhi
+#include "rhi_debug_config.h"

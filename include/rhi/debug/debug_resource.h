@@ -1,5 +1,21 @@
 #pragma once
 
+// ============================================================================
+// Whole-head #if RHI_DEBUG_ENABLE wrap (R1b, plan section 6 R1 "C3 landing".)
+// Closed state (RHI_DEBUG_ENABLE == 0): this header contributes NO type, NO
+// function and NO string -- the only shape that satisfies C3 zero-cost-when-off
+// (R0 measured: sprinkling #if over individual print sites still left 669
+// rhi::debug symbols in the closed-state obj).
+// rhi_debug_config.h (macro layer) is included unconditionally BEFORE the #if:
+// it is the single definition point of RHI_DEBUG_ENABLE, and every header that
+// writes RHI_TRACE must include it directly anyway (inclusion-order rule).
+// Shape per plan section 6 R1 "C3 landing" (whole-head wrap overlay): #pragma once -> switch
+// -> #if wrapping both the #include block and the namespace open/close. Wrapping
+// only the inside of the namespaces unbalances the braces (C1075).
+#include "rhi_debug_config.h"
+
+#if RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
+
 /**
  * @file debug_resource.h
  * @brief RHI调试资源包装器
@@ -74,13 +90,18 @@ public:
             RHI_DEBUG_ERROR(oss.str());
             
             // 输出泄漏的资源列表（最多显示前10个）
+            // P-qa2-2（C6 旁路修复）：此处原为裸 print(MES::_err, ...)——无级别门、
+            // 无条件触 message，泄漏场景下退出期（~resource_tracker / shutdown）调用
+            // 会触碰 message 通道。改为 RHI_TRACE(error, ...)：懒求值 + 级别门 + 走
+            // 宏层 trace_write，退出期不再绕开宏层直连 message。语义不变（仅换通道）。
             int count = 0;
             for (const auto& resource : allocated_resources) {
                 if (count++ >= 10) {
-                    print(MES::_err, "... 还有 " + std::to_string(allocated_resources.size() - 10) + " 个未显示");
+                    RHI_TRACE(error,
+                              "... 还有 " + std::to_string(allocated_resources.size() - 10) + " 个未显示");
                     break;
                 }
-                print(MES::_err, "  - " + resource);
+                RHI_TRACE(error, "  - " + resource);
             }
         } else {
             RHI_DEBUG_INFO("所有资源已正确释放，无内存泄漏");
@@ -173,6 +194,11 @@ public:
 
     buffer* get_inner() const { return inner.get(); }
 
+    bool readback_data(void* dst, size_t size, size_t offset = 0) override {
+        RHI_DEBUG_API_CALL("buffer::readback_data");
+        return inner->readback_data(dst, size, offset);
+    }
+
 private:
     std::unique_ptr<buffer> inner;
 };
@@ -220,6 +246,12 @@ public:
     }
 
     texture* get_inner() const { return inner.get(); }
+
+    bool readback_pixels(void* dst, texture_format fmt, uint32_t x, uint32_t y,
+                         uint32_t w, uint32_t h, uint32_t mip_level = 0) override {
+        RHI_DEBUG_API_CALL("texture::readback_pixels");
+        return inner->readback_pixels(dst, fmt, x, y, w, h, mip_level);
+    }
 
 private:
     std::unique_ptr<texture> inner;
@@ -369,9 +401,11 @@ public:
         inner->draw(vertex_count, instance_count);
     }
 
-    void draw_indexed(uint32_t index_count, uint32_t instance_count = 1) override {
+    void draw_indexed(uint32_t index_count, uint32_t instance_count = 1,
+                     uint32_t first_index = 0, int32_t vertex_offset = 0,
+                     uint32_t first_instance = 0) override {
         RHI_DEBUG_API_CALL("command_buffer::draw_indexed");
-        inner->draw_indexed(index_count, instance_count);
+        inner->draw_indexed(index_count, instance_count, first_index, vertex_offset, first_instance);
     }
 
     void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) override {
@@ -428,6 +462,79 @@ public:
     }
 
     command_buffer* get_inner() const { return inner.get(); }
+
+    void bind_compute_pipeline(compute_pipeline* pipeline, pipeline_layout* layout) override {
+        RHI_DEBUG_API_CALL("command_buffer::bind_compute_pipeline");
+        inner->bind_compute_pipeline(pipeline, layout);
+    }
+
+    void bind_compute_descriptor_set(descriptor_set* set, uint32_t set_index = 0) override {
+        RHI_DEBUG_API_CALL("command_buffer::bind_compute_descriptor_set");
+        inner->bind_compute_descriptor_set(set, set_index);
+    }
+
+    void set_compute_root_constants(uint32_t binding_index, uint32_t count, const void* data) override {
+        RHI_DEBUG_API_CALL("command_buffer::set_compute_root_constants");
+        inner->set_compute_root_constants(binding_index, count, data);
+    }
+
+    bool submit_and_wait() override {
+        RHI_DEBUG_API_CALL("command_buffer::submit_and_wait");
+        return inner->submit_and_wait();
+    }
+
+    void bind_graphics_pipeline(graphics_pipeline* pipeline, pipeline_layout* layout = nullptr) override {
+        RHI_DEBUG_API_CALL("command_buffer::bind_graphics_pipeline");
+        inner->bind_graphics_pipeline(pipeline, layout);
+    }
+
+    void bind_vertex_buffer(uint32_t binding, buffer& buf, size_t offset = 0, size_t stride = 0) override {
+        RHI_DEBUG_API_CALL("command_buffer::bind_vertex_buffer");
+        inner->bind_vertex_buffer(binding, buf, offset, stride);
+    }
+
+    void bind_index_buffer(buffer& buf, size_t offset = 0, index_type type = index_type::uint32) override {
+        RHI_DEBUG_API_CALL("command_buffer::bind_index_buffer");
+        inner->bind_index_buffer(buf, offset, type);
+    }
+
+    void set_viewport(float x, float y, float width, float height, float min_depth = 0.0f, float max_depth = 1.0f) override {
+        RHI_DEBUG_API_CALL("command_buffer::set_viewport");
+        inner->set_viewport(x, y, width, height, min_depth, max_depth);
+    }
+
+    void set_scissor(int32_t x, int32_t y, uint32_t width, uint32_t height) override {
+        RHI_DEBUG_API_CALL("command_buffer::set_scissor");
+        inner->set_scissor(x, y, width, height);
+    }
+
+    void set_graphics_uniform_matrix4f(uint32_t location, const float* matrix) override {
+        RHI_DEBUG_API_CALL("command_buffer::set_graphics_uniform_matrix4f");
+        inner->set_graphics_uniform_matrix4f(location, matrix);
+    }
+
+    void set_graphics_uniform_int(uint32_t location, int value) override {
+        RHI_DEBUG_API_CALL("command_buffer::set_graphics_uniform_int");
+        inner->set_graphics_uniform_int(location, value);
+    }
+
+    void bind_graphics_texture(uint32_t slot, texture* tex) override {
+        RHI_DEBUG_API_CALL("command_buffer::bind_graphics_texture");
+        inner->bind_graphics_texture(slot, tex);
+    }
+
+    void set_blend_state(bool enabled, blend_factor src_color = blend_factor::src_alpha,
+                         blend_factor dst_color = blend_factor::one_minus_src_alpha,
+                         blend_factor src_alpha = blend_factor::one,
+                         blend_factor dst_alpha = blend_factor::one_minus_src_alpha) override {
+        RHI_DEBUG_API_CALL("command_buffer::set_blend_state");
+        inner->set_blend_state(enabled, src_color, dst_color, src_alpha, dst_alpha);
+    }
+
+    void set_blend_color(float r, float g, float b, float a) override {
+        RHI_DEBUG_API_CALL("command_buffer::set_blend_color");
+        inner->set_blend_color(r, g, b, a);
+    }
 
 private:
     std::unique_ptr<command_buffer> inner;
@@ -692,3 +799,5 @@ private:
 
 } // namespace debug
 } // namespace rhi
+
+#endif // RHI_DEBUG_ENABLE -- whole-head wrap end

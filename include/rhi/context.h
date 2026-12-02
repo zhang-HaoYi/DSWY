@@ -36,6 +36,9 @@
 #include "device.h"
 #include "types.h"
 #include "backend_registry.h"
+// R2 接线钩子槽（方案 section 6 R2 任务 1）。关闭态本头整体为空（C3），
+// 下方 create() 的包装调用同样整段在 #if RHI_DEBUG_ENABLE 内（C4）。
+#include "debug/debug_hook.h"
 #include "../message/print.hpp"
 #include <atomic>
 #include <functional>
@@ -258,10 +261,21 @@ namespace rhi {
             }
             // r2 宿主透明钩子：仅当 contextHost::activate() 安装了提供器才生效
             // （P1-① 原子快照读：持强引用调用，与并发安装/卸载无数据竞争）
+            std::unique_ptr<context> made;
             if (auto provider = get_context_provider(); provider) {
-                return (*provider)(type);
+                made = (*provider)(type);
+            } else {
+                made = backend_registry::instance().create_context(type);
             }
-            return backend_registry::instance().create_context(type);
+#if RHI_DEBUG_ENABLE
+            // R2 接线点（唯一收敛点）：调试层显式开启后，这里把原生 context 包成
+            // debug_context。默认槽位为空 ⇒ 直接返回原生对象，与基线逐位一致（C4）。
+            // P4 纪律：本调用点属重头实体（debug_hook.h 的包装槽），必须 #if 门控。
+            if (auto* wrap = debug::get_context_wrapper(); wrap != nullptr) {
+                return wrap(std::move(made));
+            }
+#endif
+            return made;
         }
 
         /**

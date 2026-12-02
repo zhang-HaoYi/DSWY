@@ -4,6 +4,12 @@
 > 职责：定义 debug_context、debug_layer 等接口。
 > 交叉链接：[rhi 分支总览](../README.md)
 
+> **R1b 起：关闭态整头消失。** 本头受整头 `#if RHI_DEBUG_ENABLE` 包裹 —— `RHI_DEBUG_ENABLE=0` 时
+> 本模块的类型 / 函数 / 字符串**全部不存在**（C3 关闭态零成本），包含本头的 TU 在关闭态下只拿到宏层。
+> 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
+> `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
+> 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
+
 ## 目录
 
 1. [模块定位](#1-模块定位)
@@ -137,12 +143,55 @@
 
 该模块没有独立实现文件。内联方法的行为以头文件定义为准，后端行为由各后端实现决定。
 
-边界与并发约定：
+### 5.1 R2 接线：`context_factory::create` 是唯一收敛点
+
+方案 `docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md` §6 R2 任务 1。调试层**默认不生效**，必须显式开启：
+
+```cpp
+#include "rhi/debug/debug_layer.h"
+
+rhi::debug::debug_layer::enable();                       // 装包装槽位
+auto ctx = rhi::context_factory::create(rhi::backend_type::directx12);
+// ctx 实际是 rhi::debug::debug_context（已包装）
+ctx->initialize();
+auto dev = ctx->get_device();                            // 见 5.2：默认返回原生 device
+```
+
+关闭态（`RHI_DEBUG_ENABLE == 0`）：`debug_hook.h` 整体为空，`context.h` 的包装段整段被 `#if` 剔除 ⇒ `create()` 与基线逐位一致。
+
+**为什么不无条件包装**：`debug_context` 会让所有 `dynamic_cast<dx12_context*>` / `<gl_context*>` 失败（实测调用点 `src/CV/gpu/gpu_backend.cpp:98`、`src/ai_network_gpu/gpu_backend.cpp:98`、`src/AI/neural_network/compute/compute_context_vram.cpp:96`、`tests/rhi/test_dx12_buffer_pool.cpp:52` 等 8 处），DX12 缓冲池会退化成「直接创建」分支，改变行为。
+
+### 5.2 `get_device()` 的两种模式与 active device 解析（C7）
+
+| 模式 | 开关 | 返回值 | 用途 |
+|---|---|---|---|
+| 透明（缺省） | `set_device_wrapping(false)` | 原生 device | 产品路径。保住后端 RTTI 分派 |
+| 包装 | `set_device_wrapping(true)` | `debug_device` | 调试用途。设备 API 追踪 + 资源登记生效 |
+
+两种模式下 `get_device()` 都会**先**执行 `rhi::set_active_device(inner.get())`，**再**返回。因此：
+
+- `rhi::get_active_device()` **恒指向 inner**，不是 wrapper；
+- `dynamic_cast<dx12_device*>(rhi::get_active_device())` 与基线一致（`src/rhi_dx12/dx12_backend_register.cpp:36` 的 `resolve_active_dx12_target` 因此不断，`perf_timeline` 仍可用）。
+
+**`debug_device` 为什么默认关闭**：它把 `create_buffer` / `create_texture` 的返回值换成 `debug_buffer` / `debug_texture`，而后端分派全靠 RTTI（`include/rhi/directx12/dx12_command.h:155/746`、`dx12_descriptor_set.h:111/124/136`、`include/rhi/opengl/gl_command.h:277+`），包装后这些 cast 全返回 null ⇒ 抛 `rhi_error("无效的缓冲区对象")`。
+
+需要拿回真实类型时用逃生口：
+
+```cpp
+rhi::device* real = rhi::debug::debug_context::get_inner_device(maybe_wrapped);
+```
+
+### 5.3 退出报告（C6：直接 I/O，不走 message）
+
+`debug_context` 析构或显式 `shutdown()` 时输出一次退出报告（幂等静态闸门，先到者落地）。见 [debug_exit_report.md](debug_exit_report.md)。
+
+### 5.4 边界与并发约定
 
 | 项目 | 约定 |
 |---|---|
-| 线程 | 源码未声明跨线程安全；调用方按模块自己的生命周期使用 |
+| 线程 | 源码未声明跨线程安全；调用方按模块自己的生命周期使用。包装槽位是 `atomic`，安装/卸载与读取无数据竞争 |
 | 资源 | 指针或句柄的生命周期由创建方管理 |
+| 退出期 | 析构/`shutdown` 路径**不调用** `print` / `MES`（C6：历史 0xC0000409 / 0xC00005 退出竞态） |
 
 ## 6. 常见问题
 
@@ -152,7 +201,14 @@
 **头文件中的默认参数是否可以省略？**  
 签名中带有默认值的参数可以省略，省略后的行为等同于在调用处显式传入该默认值。
 
+**包装后 `dynamic_cast<dx12_context*>` 为什么返回 null？**  
+`debug_context` 是包装器，不是后端类型。用 `get_inner()` 取回原生 context 再 cast。产品路径默认不包装，因此这个坑只在显式 `enable()` 后出现。
+
+**`debug_device` 开了之后为什么创建缓冲就抛「无效的缓冲区对象」？**  
+见 5.2：资源也被包装，后端 RTTI 分派失效。调试用途下可接受，产品路径保持默认关闭。
+
 ## 待确认清单
 
-当前模块未发现必须跨模块确认的事项。若后端实现与本手册的通用约定不一致，以对应后端实现为准。
+- **`debug_device` 包装的实际可用性**：默认关闭意味着「设备 API 追踪 + 资源登记」在产品路径上不生效。若要求生效，需先解决资源包装破坏 RTTI 的问题（方案 §5 风险条目）。
+- 其余项当前未发现必须跨模块确认的事项。若后端实现与本手册的通用约定不一致，以对应后端实现为准。
 

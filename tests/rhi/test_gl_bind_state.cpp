@@ -151,7 +151,7 @@ namespace {
 // ==============================================================================
 // 夹具：真实 GL 上下文 + 真实 gl_device
 // ==============================================================================
-class gl_bind_state_fixture : public debug::test::test_fixture {
+class gl_bind_state_fixture : public ::debug::test::test_fixture {
 protected:
     void set_up() override {
         context_ = std::make_unique<gl_context>();
@@ -398,8 +398,8 @@ DEBUG_TEST_F(gl_bind_state_fixture, sampler_unbind_registers_unbound_to_mirror) 
 // 入口
 // ==============================================================================
 int main(int argc, char** argv) {
-    debug::test::init(&argc, argv);
-    const int rc = debug::test::run_all_tests();
+    ::debug::test::init(&argc, argv);
+    const int rc = ::debug::test::run_all_tests();
 
     // ── 真空跑自描述汇总（Important-1）──
     // 不改变任何用例的 PASS/FAIL 语义，也不改变既有 stdout 行的格式（纯追加一行）。

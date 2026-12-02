@@ -1,5 +1,27 @@
 #pragma once
 
+// ============================================================================
+// Whole-head #if RHI_DEBUG_ENABLE wrap (R1b, plan section 6 R1 "C3 landing".)
+// Closed state (RHI_DEBUG_ENABLE == 0): this header contributes NO type, NO
+// function and NO string -- the only shape that satisfies C3 zero-cost-when-off
+// (R0 measured: sprinkling #if over individual print sites still left 669
+// rhi::debug symbols in the closed-state obj).
+// rhi_debug_config.h (macro layer) is included unconditionally BEFORE the #if:
+// it is the single definition point of RHI_DEBUG_ENABLE, and every header that
+// writes RHI_TRACE must include it directly anyway (inclusion-order rule).
+// Shape per plan section 6 R1 "C3 landing" (whole-head wrap overlay): #pragma once -> switch
+// -> #if wrapping both the #include block and the namespace open/close. Wrapping
+// only the inside of the namespaces unbalances the braces (C1075).
+#include "rhi_debug_config.h"
+
+#if RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
+
+// cpu_timer / frame_time_recorder moved to metrics_timer.h (plan 7.1 deviation ledger).
+// This header keeps only the GL-only gpu_timer / gpu_timer_pool. Do NOT move the
+// classes back: two definitions would break merged TUs with C2011 (R0 whatif4).
+
+#include "metrics_timer.h"
+
 /**
  * @file gpu_timer.h
  * @brief GPU计时器封装
@@ -144,124 +166,9 @@ private:
     size_t max_count;
 };
 
-// CPU计时器（用于测量CPU时间）
-class cpu_timer {
-public:
-    cpu_timer() : started(false) {}
 
-    // 开始计时
-    void begin() {
-        start_time = std::chrono::high_resolution_clock::now();
-        started = true;
-    }
-
-    // 结束计时
-    void end() {
-        if (started) {
-            end_time = std::chrono::high_resolution_clock::now();
-            started = false;
-        }
-    }
-
-    // 获取耗时（纳秒）
-    uint64_t get_elapsed_time_ns() const {
-        if (started) {
-            return 0;
-        }
-        auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end_time - start_time);
-        return duration.count();
-    }
-
-    // 获取耗时（毫秒）
-    double get_elapsed_time_ms() const {
-        return get_elapsed_time_ns() / 1000000.0;
-    }
-
-    // 获取耗时（微秒）
-    double get_elapsed_time_us() const {
-        return get_elapsed_time_ns() / 1000.0;
-    }
-
-private:
-    std::chrono::high_resolution_clock::time_point start_time;
-    std::chrono::high_resolution_clock::time_point end_time;
-    bool started;
-};
-
-// 帧时间记录器
-class frame_time_recorder {
-public:
-    frame_time_recorder(size_t max_frames = 60) : max_frame_count(max_frames) {}
-
-    // 记录一帧
-    void record_frame(double frame_time_ms) {
-        frame_times.push_back(frame_time_ms);
-        if (frame_times.size() > max_frame_count) {
-            frame_times.pop_front();
-        }
-    }
-
-    // 获取平均帧时间
-    double get_average_frame_time() const {
-        if (frame_times.empty()) return 0.0;
-        
-        double sum = 0.0;
-        for (double time : frame_times) {
-            sum += time;
-        }
-        return sum / frame_times.size();
-    }
-
-    // 获取平均FPS
-    double get_average_fps() const {
-        double avg_time = get_average_frame_time();
-        if (avg_time > 0.0) {
-            return 1000.0 / avg_time;
-        }
-        return 0.0;
-    }
-
-    // 获取最小帧时间
-    double get_min_frame_time() const {
-        if (frame_times.empty()) return 0.0;
-        
-        double min_time = frame_times[0];
-        for (double time : frame_times) {
-            if (time < min_time) min_time = time;
-        }
-        return min_time;
-    }
-
-    // 获取最大帧时间
-    double get_max_frame_time() const {
-        if (frame_times.empty()) return 0.0;
-        
-        double max_time = frame_times[0];
-        for (double time : frame_times) {
-            if (time > max_time) max_time = time;
-        }
-        return max_time;
-    }
-
-    // 获取帧时间历史
-    const std::deque<double>& get_frame_times() const {
-        return frame_times;
-    }
-
-    // 清空历史记录
-    void clear() {
-        frame_times.clear();
-    }
-
-    // 获取记录的帧数
-    size_t get_frame_count() const {
-        return frame_times.size();
-    }
-
-private:
-    std::deque<double> frame_times;
-    size_t max_frame_count;
-};
 
 } // namespace debug
 } // namespace rhi
+
+#endif // RHI_DEBUG_ENABLE -- whole-head wrap end

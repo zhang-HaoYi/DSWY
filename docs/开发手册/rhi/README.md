@@ -1,10 +1,12 @@
 # rhi 分支开发手册
 
 > 适用范围：`My_lib/include/rhi/` 与 `My_lib/src/rhi/`  
-> 源文件总数：126；手册总数：121，覆盖渲染硬件接口、资源、后端、窗口、场景、材质、调试与 WebUI。  
-> 手册拆分方案：按源码目录同构拆分；头文件与同名实现合并成册；`fence_wait_counter.cpp` 无同名头文件，单独成册。
+> 源文件总数：头文件 **133**（`include/rhi/` 下 .h/.hpp）＋ 实现 **6**（`src/rhi/` 下 .cpp）；手册总数：**133** 份（本 README ＋ 132 份分册），覆盖渲染硬件接口、资源、后端、窗口、场景、材质、调试与 WebUI。  
+> 手册拆分方案：按源码目录同构拆分；头文件与同名实现合并成册；`fence_wait_counter.cpp` 无同名头文件，单独成册。  
+> 计数口径：`include/rhi/` 头文件与分册一一对应，例外两条 —— `include/rhi/directx12/dx12_perf_timeline.h` 暂无独立分册（存量缺口），`fence_wait_counter.md` 是纯实现 TU 分册（无同名头）。`include/rhi/debug/` 现为 **16 头 / 15 册**（R1b 新增 `metrics_timer.h`，R2 新增 `debug_exit_report.h` 与 `debug_hook.h`，后者暂无独立分册，存量缺口）。索引表另有存量缺口：`include/rhi/vulkan/` 的 7 头 / 7 册未登记在 §2 的两张索引表中（本次修复轮只补 `debug/perf_timeline`，不改动其它存量登记面）。
 
-本手册采用无示例体例：只记录源码中可核对的类型、签名、参数、返回值、行为边界和构建信息，不附完整运行示例。
+本手册采用无示例体例：只记录源码中可核对的类型、签名、参数、返回值、行为边界和构建信息，不附完整运行示例；
+唯一例外是 §5.2 的最小示例（`STANDARDS.md` §6.2 要求分支 README 含「最小开始」与可编译的最小示例）。
 
 ## 1. 这个分支是什么
 
@@ -39,10 +41,15 @@
 | `include/rhi/debug/buffer_inspector.h` | [buffer_inspector](debug/buffer_inspector.md) | 定义 buffer_meta_info、buffer_data_view、buffer_inspector_config、buffer_inspector 等接口。 |
 | `include/rhi/debug/debug_device.h` | [debug_device](debug/debug_device.md) | 定义 debug_device 等接口。 |
 | `include/rhi/debug/debug_layer.h` | [debug_layer](debug/debug_layer.md) | 定义 debug_context、debug_layer 等接口。 |
-| `include/rhi/debug/debug_macros.h` | [debug_macros](debug/debug_macros.md) | 定义 debug_level 等类型。 |
+| `include/rhi/debug/debug_exit_report.h` | [debug_exit_report](debug/debug_exit_report.md) | R2 新增：退出报告（直接 I/O，不走 message，C6）。定义 exit_report_snapshot、collect_exit_report_snapshot、write_exit_report_once。整头 `#if RHI_DEBUG_ENABLE` 包裹。 |
+| `include/rhi/debug/debug_hook.h` | [debug_layer](debug/debug_layer.md) | R2 新增：context 包装钩子槽（install/get_context_wrapper）。整头 `#if RHI_DEBUG_ENABLE` 包裹；关闭态零符号零串。 |
+| `include/rhi/debug/debug_macros.h` | [debug_macros](debug/debug_macros.md) | 兼容壳：实体已迁至 rhi_debug_config.h，只保留 include。 |
+| `include/rhi/debug/rhi_debug_config.h` | [rhi_debug_config](debug/rhi_debug_config.md) | 宏层：定义 RHI_DEBUG_ENABLE、debug_level、should_log 与 RHI_TRACE/RHI_DEBUG_* 全部宏体。 |
+| `include/rhi/debug/metrics_timer.h` | [metrics_timer](debug/metrics_timer.md) | 定义 cpu_timer、frame_time_recorder（纯标准库，零 GL 依赖）。 |
+| `include/rhi/debug/perf_timeline.h` | [perf_timeline](debug/perf_timeline.md) | 定义 perf_timeline、timeline_mark、unavailable_perf_timeline 等接口；自有开关 MYLIB_PERF_TIMELINE，刻意不做整头 RHI_DEBUG_ENABLE 包裹。 |
 | `include/rhi/debug/debug_resource.h` | [debug_resource](debug/debug_resource.md) | 定义 resource_tracker、resource_statistics、debug_buffer、debug_texture、debug_sampler 等接口。 |
 | `include/rhi/debug/frame_history.h` | [frame_history](debug/frame_history.md) | 定义 frame_data、frame_history、performance_trend 等接口。 |
-| `include/rhi/debug/gpu_timer.h` | [gpu_timer](debug/gpu_timer.md) | 定义 gpu_timer、gpu_timer_pool、cpu_timer、frame_time_recorder 等接口。 |
+| `include/rhi/debug/gpu_timer.h` | [gpu_timer](debug/gpu_timer.md) | 定义 gpu_timer、gpu_timer_pool（GL 专用；cpu_timer / frame_time_recorder 已迁至 metrics_timer.h）。 |
 | `include/rhi/debug/profiler.h` | [profiler](debug/profiler.md) | 定义 profiler_config、profiler、scoped_frame_timer、scoped_gpu_timer 等接口。 |
 | `include/rhi/debug/resource_viewer.h` | [resource_viewer](debug/resource_viewer.md) | 定义 resource_entry、resource_filter、resource_viewer、kind_statistics 等接口。 |
 | `include/rhi/debug/statistics.h` | [statistics](debug/statistics.md) | 定义 render_statistics、statistics_collector 等接口。 |
@@ -188,10 +195,14 @@
 | [debug/buffer_inspector.md](debug/buffer_inspector.md) | 定义 buffer_meta_info、buffer_data_view、buffer_inspector_config、buffer_inspector 等接口。 |
 | [debug/debug_device.md](debug/debug_device.md) | 定义 debug_device 等接口。 |
 | [debug/debug_layer.md](debug/debug_layer.md) | 定义 debug_context、debug_layer 等接口。 |
-| [debug/debug_macros.md](debug/debug_macros.md) | 定义 debug_level 等类型。 |
+| [debug/debug_exit_report.md](debug/debug_exit_report.md) | R2 新增：退出报告（直接 I/O，不走 message，C6）。定义 exit_report_snapshot、collect_exit_report_snapshot、write_exit_report_once。 |
+| [debug/debug_macros.md](debug/debug_macros.md) | 兼容壳：实体已迁至 rhi_debug_config.h，只保留 include。 |
+| [debug/rhi_debug_config.md](debug/rhi_debug_config.md) | 宏层：定义 RHI_DEBUG_ENABLE、debug_level、should_log 与 RHI_TRACE/RHI_DEBUG_* 全部宏体。 |
+| [debug/metrics_timer.md](debug/metrics_timer.md) | 定义 cpu_timer、frame_time_recorder（纯标准库，零 GL 依赖）。 |
+| [debug/perf_timeline.md](debug/perf_timeline.md) | 定义 perf_timeline、timeline_mark、unavailable_perf_timeline 等接口；自有开关 MYLIB_PERF_TIMELINE，刻意不做整头 RHI_DEBUG_ENABLE 包裹。 |
 | [debug/debug_resource.md](debug/debug_resource.md) | 定义 resource_tracker、resource_statistics、debug_buffer、debug_texture、debug_sampler 等接口。 |
 | [debug/frame_history.md](debug/frame_history.md) | 定义 frame_data、frame_history、performance_trend 等接口。 |
-| [debug/gpu_timer.md](debug/gpu_timer.md) | 定义 gpu_timer、gpu_timer_pool、cpu_timer、frame_time_recorder 等接口。 |
+| [debug/gpu_timer.md](debug/gpu_timer.md) | 定义 gpu_timer、gpu_timer_pool（GL 专用；cpu_timer / frame_time_recorder 已迁至 metrics_timer.h）。 |
 | [debug/profiler.md](debug/profiler.md) | 定义 profiler_config、profiler、scoped_frame_timer、scoped_gpu_timer 等接口。 |
 | [debug/resource_viewer.md](debug/resource_viewer.md) | 定义 resource_entry、resource_filter、resource_viewer、kind_statistics 等接口。 |
 | [debug/statistics.md](debug/statistics.md) | 定义 render_statistics、statistics_collector 等接口。 |
@@ -317,7 +328,14 @@
 
 错误处理以各接口返回值为准，源码没有统一异常错误码。失败返回值包括 `false`、`nullptr`、空 `unique_ptr` 或空句柄。
 
-## 5. 构建与链接
+## 5. 最小开始
+
+本节给出 rhi 分支的最小可用路径：先建库并链接，再跑一个能打印活跃设备状态的最小程序。
+完整 API 面按 §2 的索引进入各分册页。
+
+### 5.1 构建与链接
+
+`mylib_rhi` 是静态库目标，源文件清单见 `src/rhi/CMakeLists.txt`：
 
 ```cmake
 add_library(mylib_rhi STATIC
@@ -334,11 +352,56 @@ if(WIN32)
 endif()
 ```
 
-易错点：
+使用方只需链接该 target（include 路径随 target 传播）：
+
+```cmake
+add_executable(demo demo.cpp)
+target_link_libraries(demo PRIVATE mylib_rhi)
+```
+
+最小可用示例**不需要**创建 context / device：`active_device.h` 的查询函数在未初始化时安全返回
+`nullptr` 与 `backend_type::none`，因此下面的程序不依赖任何 GPU 或窗口。要真正创建设备，走
+[rhi.md](rhi.md) 的 `create_context_with_fallback()`，再由 [context.md](context.md) 的 `get_device()` 取设备。
+
+编译标准 C++20（仓库变量 `MYLIB_CXX_STANDARD`）；`mylib_rhi` 的依赖链（message/config/file/runtime/network）
+由 CMake 自动带入，Windows 额外需要 `d3d12`/`dxgi`/`dxguid`。
+
+### 5.2 最小示例
+
+```cpp
+#include <rhi/active_device.h>
+#include <rhi/types.h>
+
+#include <cstdio>
+
+int main() {
+    rhi::device* dev = rhi::get_active_device();
+    const rhi::backend_type backend = rhi::get_active_backend_type();
+
+    std::printf("active device      : %s\n", dev != nullptr ? "set" : "null");
+    std::printf("active backend type: %d\n", static_cast<int>(backend));
+    return 0;
+}
+```
+
+预期输出（未创建任何 context 时；已实测编译运行）：
+
+```text
+active device      : null
+active backend type: 0
+```
+
+`0` 即 `rhi::backend_type::none`（枚举顺序见 [types.md](types.md)：`none`、`opengl`、`vulkan`、`directx12`、`metal`、`webui`）。
+创建并初始化 context 后，`get_active_device()` 返回该 context 的设备，`get_active_backend_type()` 随之变为实际后端值。
+
+### 5.3 易错点
 
 - `src/rhi/CMakeLists.txt` 中 `BUILD_WEBUI` 默认开启，WebUI 头文件会加入 `mylib_rhi` 的私有源列表。
-- DirectX 12 相关链接项只在 Windows 下生效。
+- DirectX 12 相关链接项只在 Windows 下生效；Linux 构型不要照抄该分支。
 - 头文件模块不单独产生库目标，链接仍由 `mylib_rhi` 或上层目标决定。
+- `get_active_device()` 是**服务定位器**，由各 context 在 `initialize()` 成功后调用 `set_active_device()`
+  填充；没有 context 时它返回 `nullptr` 属正常，不是错误。
+- 本手册为无示例体例，§5.2 是唯一例外（`STANDARDS.md` §6.2 要求分支 README 含可编译的最小示例）。
 
 ## 6. 模块分工速查
 
@@ -383,5 +446,6 @@ mylib_rhi
 
 - 源码内 README 与实现的版本信息不完全同步，本手册只记录源码实现可确认的构建与行为事实。
 - 部分后端接口只有声明，具体行为需要在对应后端实现目录中核对。
-- 按无示例体例交付，本手册不提供完整运行示例。
+- 除 §5.2 的最小示例外，本手册不提供完整运行示例（无示例体例）。
+- `include/rhi/directx12/dx12_perf_timeline.h` 暂无独立分册页（存量缺口，与 `perf_timeline.md` 的交叉链接以头文件路径代替）。
 

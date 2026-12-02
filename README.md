@@ -9,7 +9,12 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.35）。
 
+
 ## 当前要点
+
+### rhi 调试层复活与日志减负（R0–R4 + 最终质量轮全过，2026-12-02，**已交付**）
+- **交付面**：`include/rhi/debug/` 16 头整层复活并接线——单一开关 `RHI_DEBUG_ENABLE`（宏层 `rhi_debug_config.h`，重头整头 `#if` 包裹，关闭态零符号/零字符串/零分支）；中立主开关 `include/mylib/debug_profile.h` 联动 `MYLIB_V3_PROFILE`（改一处两层同开，rhi 零 AI 依赖）；DX12 四热路径头 88 处逐 dispatch/submit `print` 改懒求值 `RHI_TRACE`（关闭态 0 行/秒）；`context_factory::create` 收敛点接线 debug 包装 + 退出报告（直接 I/O，绕开 message）；新增 `test_rhi_debug_layer`、删除 4 个腐化纯打印测试（STANDARDS §4.2/§4.6），`test_rhi` 转为 27 目标聚合构建目标。
+- **关键验证**：聚合 `test_rhi` 27 目标两态（RHI_DEBUG_ENABLE=0/1）全量构建 errors=0/warnings=0；关闭态 DX12 训练日志 0 行/秒（对照改造前 ~9k 行/s、~0.5 MB/s）；运行级联动探针 8/8（C7 动态类型解析真机成立）；日志打印开销度量 272.2 µs/次（合成负载口径，质量轮订正值，历史日志字节率交叉闭环 <8%）。方案 `docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md`。
 
 ### Robot Control 专项 2 期：STL 入库 / python 环境预检 / 包进程独立控制台 / 模型跟随根包（2026-11-30~12-01，T1–T5 全过，**已交付**）
 - **交付面**：四项整改收口——① engine 模型层纳入 STL：`modelFormat` 枚举末位追加 stl（不改既有值）、from_extension/to_string/dispatcher 路由/两处枚举上限同步，`stl_model.h` 改两代同头（兼容层 `stl_model` 接口零变化 + `stlDocument`/`parse_stl`/`stlModel` 落库 TU），`test_model_dispatcher` 19→21 例全绿，手册四份同步（stl_model/model_format/model_dispatcher/engine README，1 期 header-only 免链口径改为须链 `mylib_engine`）；② python 包启动前四段只读预检（uv 可调用 / venv python 可执行 / 版本匹配 request.python / uv pip list --python 退出码），全 PASS 复用、venv 存在但任一 FAIL 判 CORRUPT 清空重建（删前校验路径在 package/.venv/ 下）、uv 不可用直接中止不创建，零库改动；③ 包进程 `CREATE_NEW_CONSOLE` 独立控制台（与 CREATE_SUSPENDED/Job Object 并存，先收 job 后 ResumeThread）+ 启动存活判定三段口径（CreateProcess + ResumeThread + WaitForSingleObject 默认 1500ms：WAIT_TIMEOUT=READY / WAIT_OBJECT_0=提前退出判失败并中止整链），新增 CLI `--ready-ms`（0=跳过）；④ 主界面模型跟随 --run 根包（request.models[0] 相对包目录解析，未声明/丢失回退 assets/robot.stl，`[model]`/`[view]` 日志三字段），示例加载改用 `engine::asset::modelDispatcher` 统一 stl/obj/gltf/glb/pmx（pmx 支持目录组）合并单色 mesh_layer，acquire/release 配对；CMake 复制五格式样本到构建输出 assets/models/ 与包内 models/（sim_robot_node 声明 models/robot.stl、python_sidecar 改声明 cup.pmx），robot_control/sim_robot_node 正式补链 `mylib_engine`。
@@ -162,7 +167,7 @@
 - **透明接入**：`include/rhi/context.h` 纯新增 `context_provider` 槽（`atomic<shared_ptr>` 快照）+ `context_factory::create` 4 行空判分支——**现有上下文接口签名零变化，外部调用一行不改即享宿主红利**；槽未激活 = 旧路径逐位一致；宿主不接管的后端回退 registry。
 - **回滚开关**：`MYLIB_RHI_CONTEXT_HOST=0/off/false/no` 拒绝激活（部署级回滚）+ `deactivate()` 运行时回滚（已创建上下文不受影响）。
 - **spike 实测固化**：GL 独立上下文不共享 vs share group 共享（纹理/程序 `glIsTexture` 实证）、线程独占（他线程 `glfwMakeContextCurrent` 抢占失败）、DX12 本机双造同 LUID(115662)、单 device 双交换链 S_OK、`ID3D12Device`→`IDXGIDevice` QI 返回 `E_NOINTERFACE`（改用 `GetAdapterLuid`）。
-- **验证**：tests/engine ctest 3/3（坐标 12 + spike 5 + 宿主 9，宿主含槽并发回归、宿主提交通道压测、回滚两态、DX12 双交换链防御）；rhi 冒烟 `test_rhi_register_fallback` / `test_rhi_opengl` 通过；质量门 PASS-with-fixes 已修。
+- **验证**：tests/engine ctest 3/3（坐标 12 + spike 5 + 宿主 9，宿主含槽并发回归、宿主提交通道压测、回滚两态、DX12 双交换链防御）；rhi 冒烟 `test_rhi_register_fallback` 与 OpenGL 后端冒烟通过（后者为纯打印无断言目标，已于 2026-12-01 按 STANDARDS §4.2 摘除）；质量门 PASS-with-fixes 已修。
 - **共存约束（宿主激活期）**：禁止创建/销毁未走宿主（context_provider）的无窗口 GL 上下文——旧路径 `gl_context` 析构会 `glfwTerminate()` 连坐销毁宿主 share group 全部窗口；此类操作须整体落在 `activate()` 之前或 `deactivate()` 之后。
 
 ### T7 DX12 缓冲池 LRU 驻留上限（2026-10-17，已提交）
@@ -629,7 +634,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [rhi](include/rhi/README.md) | 渲染硬件接口抽象层：OpenGL 4.6 / DirectX 12、**后端显式注册**（唯一入口 `force_register_all()` + `backend_registry::instance()` 首用防御兜底 + `MYLIB_RHI_HAS_*` 全局存在性宏，见「当前要点 · RHI 后端注册机制显式化」）、PBR 材质、场景图、后处理、WebUI（HTTP/WebSocket服务器、WebGL 2.0命令翻译、资源管理）、调试工具、资产加载、字形图集（glyph_atlas）、SDF 圆角矩形/文本渲染、字体 fallback 链 | STATIC | — |
+| [rhi](include/rhi/README.md) | 渲染硬件接口抽象层：OpenGL 4.6 / DirectX 12、**后端显式注册**（唯一入口 `force_register_all()` + `backend_registry::instance()` 首用防御兜底 + `MYLIB_RHI_HAS_*` 全局存在性宏，见「当前要点 · RHI 后端注册机制显式化」）、PBR 材质、场景图、后处理、WebUI（HTTP/WebSocket服务器、WebGL 2.0命令翻译、资源管理）、**调试层**（单一开关 `RHI_DEBUG_ENABLE`，关闭态零成本，见「当前要点 · rhi 调试层复活与日志减负」）、资产加载、字形图集（glyph_atlas）、SDF 圆角矩形/文本渲染、字体 fallback 链 | STATIC | — |
 
 ### 游戏引擎模块
 
@@ -912,7 +917,7 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/ai/test_gl_layer_consistency.cpp` | GL vs CPU 逐层一致性对拍 |
 | `tests/ai/neural_network/test_yolov8_batch_train.cpp` | YOLOv8 整批 [B,C,H,W] 训练路径测试（Phase4） |
 | `tests/cv/`（scaling/hash/interpolation/algo/orb/io） | CV 各子模块测试 |
-| `tests/rhi/`（test_rhi / test_rhi_opengl / test_rhi_dx12） | RHI 核心与后端测试 |
+| `tests/rhi/`（test_rhi_dx12 / test_rhi_vk_* / test_rhi_register_fallback / test_gl_bind_state 等 26 个） | RHI 核心与后端测试；`test_rhi` 自 2026-12-01 起为**聚合构建目标**（STANDARDS §4.6，一键构建本目录全部测试，非可执行测试） |
 | `tests/ui/test_terminal_ui.cpp` | 终端 UI 单元测试（40 项） |
 | `tests/ui/test_window_ui.cpp` | 窗口 UI 单元测试（91 项） |
 | `tests/runtime/`（test_thread / test_device / test_registry） | 线程池 / 设备能力检测 / 注册表测试 |
