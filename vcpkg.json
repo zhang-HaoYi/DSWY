@@ -112,6 +112,7 @@
       "features": ["highgui"],
       "platform": "windows"
     },
+    "realsense2",
     {
       "name": "opencl",
       "platform": "linux | windows"
