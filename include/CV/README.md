@@ -12,7 +12,7 @@ CV（计算机视觉）模块，提供图像处理、特征检测、帧插值、
 | `hash/` | 图像哈希（aHash/dHash/pHash/颜色直方图）+ 数据库 CRUD |
 | `algo/` | 算法（ORB 特征检测 OrbDetector、BF/Good/FLANN 匹配、Felzenszwalb 图像分割） |
 | `gpu/` | GPU 加速后端（RHI OpenGL/DX12 compute shader，5 算子双后端全支持）；着色器按文件拆分于 `gpu/shaders/`（每着色器 GLSL+HLSL 双变体，`namespace CV::gpu::shaders`），`compute_shaders.h` 保留为门面转发；大图 tile 切分保护 + 纹理/staging LRU 缓存 + 金字塔光流 + 插帧合并提交（RHI 批模式）+ 遮挡感知混合 + 低分辨率反向流 + FP16（rg16f）光流链路 + 插帧质量补偿（详见下方「GPU 加速后端」节） |
-| `camera/` | 相机采集（OpenCV VideoCapture 封装；RgbCamera 单目 / StereoCamera 双目拼接 + 深度图——打开提速/验收/兜底共享同源实现 `camera_backend_utils.h`（`CV::camera_backend`，header-only inline）：MSMF 提速 env（`_putenv` 关 HW_TRANSFORMS，须在任何 VideoCapture 前）+ 启动后端候选 DSHOW→CAP_ANY + DSHOW 请求 MJPG（唯一一次 set，失败由验收把关）+ 探测/验收帧 `cv::Exception` 捕获防 terminate + 6帧丢2预热实测 fps + 0.8×请求帧率验收门 + 协商成功记兜底重开 + 全败 reset 返回 false；RgbCamera 消费该工具且仍不 set 分辨率/帧率（行为兼容，成功日志含后端名+实测 fps）；GPU 深度四段管线：匹配→左右一致性→EMA 时域平滑，7 张常驻纹理复用；stereo_camera.cpp 保留本地同源实现（真机回归稳定，两处语义须保持一致）；**`enumerate_cameras` 提速（2026-10-14）**：探测前补调 `ensure_msmf_fast_open()` + MF 预筛（`count_video_inputs_win_mf` 毫秒级计数收缩上界 `min(max_probe, n+1)`）+ 后端候选 DSHOW 优先 + 单索引 detach 线程 3s 超时保险（禁用 std::async）+ 构造/读帧全程接 cv::Exception，回滚开关 `CV::k_use_fast_probe`） |
+| `camera/` | 相机采集（OpenCV VideoCapture 封装；RgbCamera 单目 / StereoCamera 双目拼接 + 深度图 / RealSenseCamera 深度相机——打开提速/验收/兜底共享同源实现 `camera_backend_utils.h`（`CV::camera_backend`，header-only inline）：MSMF 提速 env（`_putenv` 关 HW_TRANSFORMS，须在任何 VideoCapture 前）+ 启动后端候选 DSHOW→CAP_ANY + DSHOW 请求 MJPG（唯一一次 set，失败由验收把关）+ 探测/验收帧 `cv::Exception` 捕获防 terminate + 6帧丢2预热实测 fps + 0.8×请求帧率验收门 + 协商成功记兜底重开 + 全败 reset 返回 false；RgbCamera 消费该工具且仍不 set 分辨率/帧率（行为兼容，成功日志含后端名+实测 fps）；GPU 深度四段管线：匹配→左右一致性→EMA 时域平滑，7 张常驻纹理复用；stereo_camera.cpp 保留本地同源实现（真机回归稳定，两处语义须保持一致）；**深度单位**：`CameraBase` 定义公共类型 `CameraIntrinsics`（针孔内参 POD）与 `DepthUnit`（disparity/meters），双目默认内置 HBVCAM-W2280U3-2 V22 规格推算的名义标定（fx=fy=1000、基线 0.06m）把视差按 `Z = fx*B/d` 换算成公制米（无效 0.0f），`set_calibration` 传全 0 退回视差（无效 -1000.0f），`depth_unit()` 可查；**RealSenseCamera**（`realsense_camera.h`）走 librealsense2 的 `rs2::pipeline` 拉彩色 BGR8 + 深度 Z16 + IR1/IR2 Y8 四路 640×480@30 硬件同步流，深度直出米（无效 0.0f，`depth_unit()` 恒 meters），`align_to_color` 默认开（深度重投影到彩色坐标系，尺寸=彩色分辨率；红外无法对齐，三图尺寸可能不一致），`depth_scale()`/`get_depth_intrinsics()`/`get_color_intrinsics()` 可查，`set_option`/`get_option` 透传 SDK 选项，`enumerate_realsense_devices()` 给索引口径；公有头 PIMPL 零 SDK 泄漏，`src/CV/CMakeLists.txt` 用 `find_package(realsense2 CONFIG QUIET)` 条件编入实装 TU 或 stub TU（互斥），无 SDK 时类仍存在但所有方法返回 false；`on_preview()` 虚钩子覆写为 RGB/深度伪彩/IR1/IR2 四面板（单通道 IR 贴画布前须转三通道）；**`enumerate_cameras` 提速（2026-10-14）**：探测前补调 `ensure_msmf_fast_open()` + MF 预筛（`count_video_inputs_win_mf` 毫秒级计数收缩上界 `min(max_probe, n+1)`）+ 后端候选 DSHOW 优先 + 单索引 detach 线程 3s 超时保险（禁用 std::async）+ 构造/读帧全程接 cv::Exception，回滚开关 `CV::k_use_fast_probe`） |
 | `capture/` | 屏幕捕获（DXGI Desktop Duplication）+ 窗口管理 |
 | `io/` | stb_image 图像加载/保存 |
 
@@ -20,6 +20,7 @@ CV（计算机视觉）模块，提供图像处理、特征检测、帧插值、
 
 - OpenCV 4.x（图像处理核心）
 - RHI（GPU 后端）
+- librealsense2（RealSense 深度相机；CONFIG QUIET 探测，未找到时降级 stub，需随 exe 部署 realsense2.dll）
 - stb_image（IO）
 - nlohmann/json（hash_library 序列化）
 - DXGI/D3D11（Windows 屏幕捕获）

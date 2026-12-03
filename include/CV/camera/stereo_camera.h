@@ -64,6 +64,27 @@ public:
                                         ///< 诊断/调优旋钮：真机过度剔除时逐层定位（唯一性/一致性/散斑三层），bool 无需校验钳正
     };
 
+    /**
+     * @brief 双目标定（单目内参 + 基线），决定深度输出是视差还是公制米
+     *
+     * 命名沿用本模块既有蛇形类型（stereo_depth_params / stereo_layout），
+     * 按 STANDARDS §1.4 存量容忍与同模块一致性优先，不改成大驼峰；
+     * 内部字段类型 CameraIntrinsics 是 T1 新建的公共类型，按规范用大驼峰。
+     *
+     * 单位口径：baseline_m 为米，fx/fy 为像素，换算公式 Z(m) = fx * baseline_m / d
+     * （d 为视差，像素）。标定有效时 get_depth_image 返米（无效像素 0.0f），
+     * 无效时返视差（无效像素保留 -1000.0f 哨兵），由 depth_unit() 判定。
+     */
+    struct stereo_calibration {
+        CameraIntrinsics intrinsics;  ///< 单目内参
+        float baseline_m = 0.0f;      ///< 双目基线（米）
+
+        /// 有效标定判定：内参有效且基线为正
+        bool valid() const {
+            return intrinsics.valid() && baseline_m > 0.0f;
+        }
+    };
+
     StereoCamera();
     ~StereoCamera() override;  ///< stop() + join 深度线程 + 释放 RHI 资源（实现在 cpp）
 
@@ -107,7 +128,12 @@ public:
     bool get_right_image(cv::Mat& output);
 
     /**
-     * @brief 获取深度视差图（CV_32FC1，像素值 = 视差，读 m_depth_image 缓存）
+     * @brief 获取深度图（标定有效时 CV_32FC1 公制米，无效像素 0.0f；
+     *        标定无效时 CV_32FC1 视差，无效像素 -1000.0f 哨兵）
+     *
+     * 本函数只 clone 缓存，不做单位换算：换算已在深度线程的 depth_compute_once
+     * 写缓存之前完成，故返回值的单位恒等于 depth_unit() 的返回值，不存在
+     * 声明米而缓存仍是视差的中间窗口期。
      */
     bool get_depth_image(cv::Mat& output) override;
 
@@ -132,6 +158,31 @@ public:
             print(MES::_war, "<StereoCamera> block_size 须为奇数，已调整为 {}", m_depth_params.block_size);
         }
     }
+
+    /**
+     * @brief 设置双目标定（互斥；下一次深度计算生效）
+     *
+     * 传全 0（内参全零或 baseline_m <= 0）即退回视差模式，深度缓存恢复
+     * 原始视差与 -1000.0f 哨兵。只影响换算，不改视差计算管线本身。
+     * 与 set_depth_params 用独立互斥锁：标定与视差参数的生命周期无关，
+     * 共用一把锁会让用户的标定查询被每帧参数快照阻塞。
+     */
+    void set_calibration(const stereo_calibration& calib);
+
+    /** @brief 标定快照（拷贝返回，与 set_calibration / 深度线程互斥） */
+    stereo_calibration calibration() const;
+
+    /**
+     * @brief 当前深度图单位（与 get_depth_image 的像素值单位严格一致）
+     *
+     * 标定有效返 DepthUnit::meters，标定无效返 DepthUnit::disparity。
+     * 消费方须先查本函数再解释像素值：米制按 z > 0 过滤，视差按 > -999 过滤。
+     *
+     * 基类 CameraBase 没有 depth_unit()（只有 DepthUnit 枚举类型），故本函数
+     * 不是覆写、不加 override 与 virtual：双目是唯一需要按标定切换单位的相机，
+     * 在基类放虚函数会把 RealSenseCamera 也拖进"可变单位"的语义里。
+     */
+    DepthUnit depth_unit() const;
 
 private:
     /**
@@ -184,6 +235,18 @@ private:
     int m_frame_type = CV_8UC3;             ///< 拼接帧类型（初始化时探测，内存池按此分块）
     stereo_depth_params m_depth_params;     ///< 深度计算参数（m_depth_params_mutex 保护）
     mutable std::mutex m_depth_params_mutex; ///< m_depth_params 互斥锁（深度线程每帧取快照）
+
+    // 双目标定：默认值为目标设备 HBVCAM-W2280U3-2 V22 的规格推算名义值——
+    // fx = fy = EFL 3.0mm / 像素尺寸 3μm = 1000px，cx/cy 取 1280x720 的中心，
+    // baseline_m = 用户实测两相机中心间距 60mm。换算 Z(m) = 1000 * 0.06 / d = 60 / d。
+    // 注意：这是规格推算值，不是实测标定结果；镜头畸变、装配误差与真实基线都会
+    // 带来系统偏差，生产使用前必须实测标定后经 set_calibration 覆盖。
+    // 单独一把锁：标定查询不应被每帧的参数快照（m_depth_params_mutex）阻塞。
+    stereo_calibration m_calibration{
+        CameraIntrinsics{1000.0f, 1000.0f, 640.0f, 360.0f, 1280, 720},
+        0.06f
+    };                                      ///< 双目标定（m_calibration_mutex 保护）
+    mutable std::mutex m_calibration_mutex; ///< m_calibration 互斥锁（深度线程每帧取快照）
 
     std::unique_ptr<cv::VideoCapture> m_cap;        ///< 拼接模式视频捕获
     std::unique_ptr<cv::VideoCapture> m_cap_right;  ///< 双设备模式右目捕获（预留）

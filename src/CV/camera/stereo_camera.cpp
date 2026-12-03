@@ -512,6 +512,42 @@ bool StereoCamera::get_depth_image(cv::Mat& output) {
     return true;
 }
 
+// ==================== 标定与深度单位 ====================
+
+void StereoCamera::set_calibration(const StereoCamera::stereo_calibration& calib) {
+    // 只在锁内做赋值，日志放到锁外：深度线程每帧都要持本锁取标定快照，
+    // 打印走的是全局日志队列（另有队列锁），持锁打印会把两条不相关的锁串起来
+    {
+        std::lock_guard<std::mutex> lock(m_calibration_mutex);
+        m_calibration = calib;
+    }
+    // 单位切换是消费方最容易踩的坑（米制与视差的无效值口径不同），变更时打一条
+    // 日志留痕：现场只看到数值变化却查不出是谁改的单位时，这行日志能定位到源头
+    if (calib.valid()) {
+        print(MES::_inf, "<StereoCamera> 标定已设置：fx={:.1f} fy={:.1f} cx={:.1f} cy={:.1f} "
+              "{}x{} 基线={:.4f} m，深度单位切换为米（Z = fx * B / d）",
+              calib.intrinsics.fx, calib.intrinsics.fy,
+              calib.intrinsics.cx, calib.intrinsics.cy,
+              calib.intrinsics.width, calib.intrinsics.height,
+              calib.baseline_m);
+    } else {
+        print(MES::_inf, "<StereoCamera> 标定无效（内参未设或基线非正），深度单位退回视差");
+    }
+}
+
+StereoCamera::stereo_calibration StereoCamera::calibration() const {
+    std::lock_guard<std::mutex> lock(m_calibration_mutex);
+    return m_calibration;
+}
+
+DepthUnit StereoCamera::depth_unit() const {
+    // 判据与深度线程换算用的是同一个 valid()，保证声明与缓存内容同源：
+    // 这里不能缓存成成员变量，否则 set_calibration 与深度线程之间会有一段
+    // 声明已切米而缓存仍是视差的窗口期
+    std::lock_guard<std::mutex> lock(m_calibration_mutex);
+    return m_calibration.valid() ? DepthUnit::meters : DepthUnit::disparity;
+}
+
 // ==================== 采集 ====================
 
 bool StereoCamera::cap_ture_frame(cv::Mat& color, cv::Mat& depth) {
@@ -663,6 +699,24 @@ void StereoCamera::depth_compute_once() {
     }
 
     if (ok && !disparity.empty()) {
+        // 视差 → 公制米（标定有效时）：必须在写缓存之前换算，使缓存内容与
+        // depth_unit() 恒一致。若改在 get_depth_image 里换算，缓存是视差而
+        // depth_unit() 声明米，会产生不一致窗口期，且每次读都白算一遍。
+        const stereo_calibration calib = calibration();
+        if (calib.valid() && disparity.type() == CV_32FC1) {
+            // Z(m) = fx * baseline_m / d。公式与无效判据（d <= 0 一律写 0.0f）都在
+            // CV::disparity_to_meters 里，本循环只负责遍历：换算实现与单测共用同一
+            // 份代码，公式写错会被 test_cv_realsense_camera 直接抓到。
+            const float fx = calib.intrinsics.fx;
+            const float baseline_m = calib.baseline_m;
+            for (int y = 0; y < disparity.rows; ++y) {
+                float* row = disparity.ptr<float>(y);
+                for (int x = 0; x < disparity.cols; ++x) {
+                    row[x] = disparity_to_meters(fx, baseline_m, row[x]);
+                }
+            }
+        }
+        // 标定无效时不动：保持视差原值（含 -1000.0f 哨兵），depth_unit() 返 disparity
         std::lock_guard<std::mutex> lock(m_depth_mutex);
         std::swap(m_depth_image, disparity);  // 交换避免拷贝
     }

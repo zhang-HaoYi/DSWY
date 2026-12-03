@@ -1,15 +1,21 @@
 // test_cv_stereo_camera.cpp
 // 双目相机交互式 demo：StereoCamera 以左右拼接模式采集（设备输出 2560×720 拼接
-// 帧，内部拆分为两个 1280×720 单目），视差深度图由专用深度线程异步计算（GPU
+// 帧，内部拆分为两个 1280×720 单目），深度图由专用深度线程异步计算（GPU
 // 计算着色器优先、CPU SGBM 回退），早期帧可能为空/全零。主循环取左目/右目/
 // 深度图组装 640×360（16:9）的"倒立品字形" 3 拼图预览画布（相机帧 1280×720
-// 降采样 1/4 后贴入）：上排左/右目，下排深度图居中——视差图为
-// CV_32FC1，对视差>0 的有效像素做 min-max 归一化后 COLORMAP_JET 伪彩显示。
+// 降采样 1/4 后贴入）：上排左/右目，下排深度图居中——深度图为 CV_32FC1，
+// 单位由 camera.depth_unit() 给出：默认内置标定有效时为公制米（无效像素 0.0f），
+// 标定被置无效时退回视差（无效哨兵 -1000.0f）。深度伪彩经库内 CV::depth_to_colormap
+// 渲染：有效像素按 1%/99% 百分位裁剪后归一化，近处暖色/远处冷色，无效像素纯黑；
+// 深度面板底部叠加该函数返回的实际渲染区间（与伪彩映射同一口径），左下角 OSD 末尾
+// 标出当前单位。历史实现用全图 min/max 归一化，米制双曲线下一个 600 m 的噪声像素
+// 就把整幅图压成 JET(0) 深蓝（真机"深度图全蓝"），故改为库内百分位方案。
 // 注意：init 的 show 传 false——基类预览只显示左目单窗口，本 demo 用自己的
 // 3 拼图预览替代它，故关闭基类预览避免重复窗口。
 // 交互式 GUI 程序，主要用于手动运行观察双目+深度效果（ESC 退出）。
 // 调试热键：'1' 唯一性检验开关 '2' 散斑过滤开关 '3' 左右一致性开关（仅 GPU 路径）
 // '4' GPU/CPU 路径切换——定位真机过度剔除用，画布左下角 OSD 实时显示四项参数状态
+#include "CV/camera/depth_colormap.h"   // 深度伪彩：百分位裁剪 + 近暖远冷（库内公用实现）
 #include "CV/camera/stereo_camera.h"
 #include "message/print.hpp"
 #include "thread/pool.hpp"
@@ -87,10 +93,10 @@ int main(int argc, char** argv) {
     const auto loop_start = std::chrono::steady_clock::now();
     bool quit = false;
     while (!quit) {
-        cv::Mat left, right, depth; // 深拷贝出池的左右目与视差图快照
+        cv::Mat left, right, depth; // 深拷贝出池的左右目与深度图快照
         const bool has_left = camera.get_left_image(left) && !left.empty();
         const bool has_right = camera.get_right_image(right) && !right.empty();
-        // 视差图由专用深度线程异步计算，早期帧可能为空
+        // 深度图由专用深度线程异步计算，早期帧可能为空
         const bool has_depth = camera.get_depth_image(depth) && !depth.empty();
 
         // 每帧取一次深度参数快照（互斥拷贝）：左下角 OSD 实时显示与热键切换共用，
@@ -115,22 +121,47 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 深度面板内容：视差图 CV_32FC1 → 有效像素（视差>0）min-max 归一化到
-        // 0..255 → COLORMAP_JET 伪彩转 3 通道。视差<=0 的无效像素先清零再伪彩
-        // （深蓝端）。深度为空或全零（早期帧常态）时
-        // depth_view 保持空，下方深度面板画占位提示
+        // 深度面板内容：深度图 CV_32FC1 → CV::depth_to_colormap 伪彩转 3 通道。
+        //
+        // 有效判据统一取 z > 0：米制无效值是 0.0f，视差模式的无效哨兵是
+        // -1000.0f，两者都落在 z > 0 之外。注意这不是"原实现按视差写 > -999
+        // 过滤"的修正——原实现从米制改造起用的就是 depth > 0 掩码，本次只是把
+        // 该判据收进库函数（DepthColormapParams::valid_requires_positive_），
+        // 调用点不再自己写掩码。
+        //
+        // 为什么不再手写 min/max 归一化（真机缺陷）：米制深度 Z = fx*B/d = 60/d
+        // 是双曲线，视差趋零时深度趋于无穷——一个视差 0.1 的噪声像素就是 600 m。
+        // 全图 min/max 归一化下 max 变 600、scale 约 0.42，真实场景 2 m 的像素算出
+        // 0.58 取整为 0，整幅图落到 JET(0) 深蓝，真机表现为"深度图全蓝、看不出
+        // 结构"。库函数改用 1%/99% 百分位裁剪 + 固定量程钳制，并用近暖远冷的
+        // 反转色表（深度图惯例），同时把无效像素置纯黑以区别于最近的深度。
+        // 视差模式（标定无效）必须置 invert=false：视差越大越近，方向与米制相反。
+        const CV::DepthUnit depth_unit = camera.depth_unit();
+        const bool depth_is_meters = (depth_unit == CV::DepthUnit::meters);
+        // 单位标签与数值格式随 depth_unit() 切换，OSD 与伪彩图永远同一口径
+        const char* unit_label = depth_is_meters ? "m" : "px";
         cv::Mat depth_view;
+        // 伪彩图实际使用的归一化区间（无有效像素时保持 0，供 OSD 兜底）
+        double min_depth = 0.0, max_depth = 0.0;
         if (has_depth) {
-            // 仅统计视差>0 的有效像素范围（掩码无有效像素时由下方条件兜底走占位分支）
-            double min_disp = 0.0, max_disp = 0.0;
-            cv::minMaxLoc(depth, &min_disp, &max_disp, nullptr, nullptr, depth > 0);
-            if (max_disp > 0.0 && max_disp > min_disp) {
-                // [min_disp, max_disp] 线性映射到 [0, 255]：y = (x - min)·scale
-                const double scale = 255.0 / (max_disp - min_disp);
-                cv::Mat depth_u8;
-                cv::convertScaleAbs(depth, depth_u8, scale, -min_disp * scale);
-                depth_u8.setTo(0, depth <= 0); // 无效像素（视差<=0）清零，避免绝对值映射伪影
-                cv::applyColorMap(depth_u8, depth_view, cv::COLORMAP_JET);
+            // 米制：近处暖色；视差：远处暖色（数值越大越近，故关闭反转）
+            CV::DepthColormapParams cmap_params;
+            cmap_params.invert_ = depth_is_meters;
+            // 米制深度给一个 20 m 的观察上限：双目在 1280x720、96 视差下，20 m
+            // 对应视差 3 像素，再远已是不可靠的歧义匹配，钳掉可避免偶尔的
+            // 中等离群值（如 30 m）把整幅图的动态范围吃掉一半。
+            // 整个场景都比 20 m 远时（室外）库内会回退到百分位原区间，不会整帧
+            // 失败，因此这个上限只影响"能看到多远"，不会让深度面板停摆。
+            cmap_params.max_range_ = depth_is_meters ? 20.0f : 0.0f;
+            const auto cmap = CV::depth_to_colormap(depth, depth_view, cmap_params);
+            if (cmap.ok()) {
+                // OSD 显示伪彩图的实际渲染区间，而不是全图 min/max：文字读数与
+                // 颜色映射同一口径，看图时不会被离群值造成的假范围误导
+                min_depth = cmap.value().lo_;
+                max_depth = cmap.value().hi_;
+            } else {
+                // 无有效像素（早期帧常态）：depth_view 保持空，下方画占位提示
+                depth_view.release();
             }
         }
 
@@ -168,6 +199,14 @@ int main(int argc, char** argv) {
             if (depth_small.size() == depth_panel.size()) {
                 depth_small.copyTo(depth_panel);
             }
+            // 深度面板底部叠加有效范围：米制按 z=%.2fm 显示（视差模式退回像素）。
+            // 单位随 depth_unit() 走，数值与伪彩图的归一化口径一致
+            const char* range_text = depth_is_meters
+                ? "z=%.2f..%.2fm"
+                : "d=%.1f..%.1fpx";
+            cv::putText(depth_panel, cv::format(range_text, min_depth, max_depth),
+                        cv::Point(k_label_margin_x, k_panel_height - 8),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(255, 255, 255), 1);
         } else {
             cv::putText(depth_panel, "Depth: waiting...",
                         cv::Point(k_panel_width / 4, k_panel_height / 2 + 5),
@@ -180,18 +219,22 @@ int main(int argc, char** argv) {
                     cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 255, 0), 1);
         cv::putText(canvas, "Right", cv::Point(k_panel_width + k_label_margin_x, k_label_margin_y),
                     cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 255, 0), 1);
-        cv::putText(canvas, "Depth",
+        // 深度面板标注带单位：米制 "Depth (m)"、视差 "Depth (px)"，
+        // 与 depth_unit() 一致，避免看图时把米当像素（或反之）
+        cv::putText(canvas, depth_is_meters ? "Depth (m)" : "Depth (px)",
                     cv::Point((k_canvas_width - k_panel_width) / 2 + k_label_margin_x,
                               k_panel_height + k_label_margin_y),
                     cv::FONT_HERSHEY_SIMPLEX, 0.45, cv::Scalar(0, 255, 0), 1);
         // 左下角参数状态 OSD（实时显示深度参数四项，调试过度剔除用）：
         // "U:10 S:100 LR:1 GPU:1" —— U=uniqueness_ratio（0=关唯一性检验）
         // S=speckle_window_size（0=关散斑）LR=lr_check（仅 GPU 路径消费）
-        // GPU=prefer_gpu（0 时走 CPU SGBM 对照），位置在 ESC 提示上一行
+        // GPU=prefer_gpu（0 时走 CPU SGBM 对照），末尾追加深度单位（m/px），
+        // 位置在 ESC 提示上一行
         cv::putText(canvas,
-                    cv::format("U:%d S:%d LR:%d GPU:%d",
+                    cv::format("U:%d S:%d LR:%d GPU:%d %s",
                                depth_pms.uniqueness_ratio, depth_pms.speckle_window_size,
-                               depth_pms.lr_check ? 1 : 0, depth_pms.prefer_gpu ? 1 : 0),
+                               depth_pms.lr_check ? 1 : 0, depth_pms.prefer_gpu ? 1 : 0,
+                               unit_label),
                     cv::Point(k_label_margin_x, k_canvas_height - k_label_margin_x - 14),
                     cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(0, 255, 255), 1);
         cv::putText(canvas, "ESC: quit",

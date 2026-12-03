@@ -1,8 +1,8 @@
 # stereo_camera 模块手册
 
 > 模块文件：`include/CV/camera/stereo_camera.h` + `src/CV/camera/stereo_camera.cpp`
-> 职责：`StereoCamera` —— 双目相机。用单个 `cv::VideoCapture` 读取宽×2 或高×2 拼接帧，拆分左右目，在专用深度线程上算视差深度图（RHI OpenGL 计算着色器优先，失败回退 CPU `cv::StereoSGBM`）。
-> 交叉链接：[camera_base.md](./camera_base.md)、[camera_backend_utils.md](./camera_backend_utils.md)、[rgb_camera.md](./rgb_camera.md)、[../gpu/shaders/stereo_depth_shader.md](../gpu/shaders/stereo_depth_shader.md)、[../gpu/gpu.md](../gpu/gpu.md)
+> 职责：`StereoCamera` —— 双目相机。用单个 `cv::VideoCapture` 读取宽×2 或高×2 拼接帧，拆分左右目，在专用深度线程上算深度图（RHI OpenGL 计算着色器优先，失败回退 CPU `cv::StereoSGBM`）。默认内置目标设备标定，把视差换算成公制米输出；标定置无效时退回视差。
+> 交叉链接：[camera_base.md](./camera_base.md)（`CameraIntrinsics` / `DepthUnit`）、[camera_backend_utils.md](./camera_backend_utils.md)、[rgb_camera.md](./rgb_camera.md)、[realsense_camera.md](./realsense_camera.md)（同族深度相机，深度口径对照）、[depth_colormap.md](./depth_colormap.md)（米制深度 → 伪彩：百分位裁剪，本模块深度图的下游消费方）、[../gpu/shaders/stereo_depth_shader.md](../gpu/shaders/stereo_depth_shader.md)、[../gpu/gpu.md](../gpu/gpu.md)
 
 目录：
 1. [模块定位](#1)
@@ -12,20 +12,24 @@
 5. [行为详解](#5)
 6. [完整示例](#6)
 7. [常见问题](#7)
+8. [待确认](#8)
 
 <a id="1"></a>
 ## 1. 模块定位
 
 | 项 | 说明 |
 |---|---|
-| 职责边界 | 打开双目设备、拼接帧拆左右目、算视差；不做标定、不做点云、不做深度→距离换算 |
+| 职责边界 | 打开双目设备、拼接帧拆左右目、算视差、按标定把视差换算成公制米；不做点云、不做真机标定、不做 Q 矩阵 |
 | 与 `RgbCamera` 的差异 | 多三件事：拼接几何协商、独立深度线程、内存池中间缓冲。采集循环与缓存机制仍由 `CameraBase` 承担 |
+| 与 `RealSenseCamera` 的差异 | 深度是自己算的（GPU 四段 dispatch / CPU SGBM），因此有深度线程、内存池、标定结构与单位切换；RealSense 的深度是设备直出米，无这些设施。两者对外 API 形状一致，深度判据统一为 `z > 0` |
 | 与 `camera_backend_utils` 的关系 | 不复用它。本模块自带一套更严的候选选择流程（多了 MJPG 切换、拼接尺寸校验、帧率验收、兜底重开），因为双目拼接流的后端行为与单目差异大 |
 | 关键设计 1 | GL 上下文与创建线程亲和。所有 GL 调用（建管线、dispatch、销毁前解绑）独占专用深度线程，采集线程与用户线程一律不可触碰 |
 | 关键设计 2 | `cap_ture_frame` 只写左右目成对缓存并唤醒深度线程，绝不写 `depth`。深度是异步产物，取不到属正常 |
 | 关键设计 3 | 左右目在同一把锁内成对替换，保证两个 getter 拿到的是同一帧的两半 |
 | 关键设计 4 | 中间缓冲来自 `runtime::memory::BufferPool`，对外交付的 `cv::Mat` 一律 `clone()` 出池 |
 | 关键设计 5 | 后端选择以实测帧率为准，不以 `CAP_PROP_FPS` 为准。打开速度和帧率冲突时帧率优先 |
+| 关键设计 6 | **视差→米的换算在深度线程写缓存之前完成**（`depth_compute_once` 内），使缓存内容与 `depth_unit()` 恒一致，不存在"声明米而缓存是视差"的窗口期，`get_depth_image` 只 `clone` |
+| 关键设计 7 | 标定与视差参数用**两把独立的锁**（`m_calibration_mutex` / `m_depth_params_mutex`）。共用一把会让用户的标定查询被每帧参数快照阻塞 |
 
 <a id="2"></a>
 ## 2. 引入方式与依赖
@@ -93,13 +97,82 @@ stereo_camera.cpp 额外引入
 
 ### 3.3 输出格式约定
 
+深度图的单位**不是恒定的**，由 `depth_unit()` 给出。两套口径并存：
+
 | 输出 | 类型 | 值域与哨兵 |
 |---|---|---|
 | `get_left_image` / `get_right_image` | 与设备探测帧同 `type`（多为 `CV_8UC3`），尺寸 = `m_mono_size` | 无特殊约定 |
-| `get_depth_image` | `CV_32FC1`，尺寸 = `m_mono_size` | 像素值 = 视差（像素单位，非定点）。无效像素为 `-1000.0`，由着色器 `k_disp_invalid` 与散斑过滤共同写入 |
+| `get_depth_image`（标定有效，**默认**） | `CV_32FC1`，尺寸 = `m_mono_size` | 像素值 = **公制米**（`Z = fx × baseline_m / d`）。无效像素为 `0.0f`，有效判据 `z > 0` |
+| `get_depth_image`（标定无效） | `CV_32FC1`，尺寸 = `m_mono_size` | 像素值 = **视差**（像素单位，非定点）。无效像素为 `-1000.0`，有效判据 `> -999.f` |
 | 内部左右灰度 | `CV_8UC1` | 由 `convert_to_gray` 生成，池缓冲 |
 
-> ⚠️ 无效值是 `-1000.0` 而不是 `-1`。旧约定 `-1.0` 已废弃：视差允许为负（`min_disparity` 可负），`-1` 会与合法视差混淆。左右一致性检验层以"视差 `<= -999`"判无效。做可视化或距离换算前先按 `> -999.f` 过滤。
+分单位说明（**这是本模块最容易踩的坑**，单位变了无效哨兵就变了）：
+
+| 口径 | `depth_unit()` | 有效判据 | 无效哨兵 | 哨兵来源 |
+|---|---|---|---|---|
+| 米制（标定有效） | `DepthUnit::meters` | `z > 0.0f` | `0.0f` | `depth_compute_once` 换算时把 `d <= 0` 的像素写成 `0.0f` |
+| 视差（标定无效） | `DepthUnit::disparity` | `> -999.f` | `-1000.0f` | 着色器 `k_disp_invalid` 与散斑过滤共同写入 |
+
+> ⚠️ 视差哨兵为什么是 `-1000.0` 而不是 `-1`：旧约定 `-1.0` 已废弃——视差允许为负（`min_disparity` 可负），`-1` 会与合法视差混淆。左右一致性检验层以"视差 `<= -999`"判无效。
+
+> ⚠️ **米制下判据是 `z > 0`，不是 `> -999.f`**。米制没有负值，用 `> -999.f` 过滤会把无效像素（`0.0f`）当有效值统计，深度最小值恒为 0、均值被拉低。消费方必须先读 `depth_unit()` 再决定过滤条件，**不要硬编码任何哨兵值**。
+
+### 3.4 `struct StereoCamera::stereo_calibration`
+
+双目标定（单目内参 + 基线），决定 `get_depth_image` 输出视差还是公制米。定义在 `include/CV/camera/stereo_camera.h`，`StereoCamera` 类内。
+
+| 字段 | 类型 | 默认值 | 含义 |
+|---|---|---|---|
+| `intrinsics` | `CameraIntrinsics` | 见下 | 单目内参（`fx` / `fy` / `cx` / `cy` / `width` / `height`） |
+| `baseline_m` | `float` | 见下 | 双目基线（米） |
+
+成员函数：
+
+```cpp
+bool valid() const;   // intrinsics.valid() && baseline_m > 0.0f
+```
+
+`CameraIntrinsics` 是 `include/CV/camera/camera_base.h` 里的公共类型（字段表见 [camera_base.md](./camera_base.md) §3.4），`valid()` 判据为 `width > 0 && height > 0 && fx > 0 && fy > 0`。
+
+**默认值来自规格推算，不是实测标定**：
+
+| 字段 | 默认值 | 来源 |
+|---|---|---|
+| `fx` / `fy` | `1000.0f` | EFL 3.0mm ÷ 像素尺寸 3μm = 1000 px |
+| `cx` / `cy` | `640.0f` / `360.0f` | 1280×720 的图像中心 |
+| `width` / `height` | `1280` / `720` | 目标设备 HBVCAM-W2280U3-2 V22 的输出分辨率 |
+| `baseline_m` | `0.06f` | 60mm，用户实测两相机中心间距 |
+
+换算公式：
+
+```text
+Z(m) = fx × baseline_m / d        默认值下即 Z = 1000 × 0.06 / d = 60 / d
+```
+
+> ⚠️ **这是名义值不是实测标定**。EFL 3.0mm / 像素 3μm 得 `fx = fy = 1000` 是理想值，实际镜头畸变、装配误差与真实基线都会带来系统偏差。生产使用前必须实测标定后用 `set_calibration` 覆盖。默认值的作用是"开箱即出米"，不是"开箱即准"。
+
+> 💡 命名沿用本模块既有蛇形（`stereo_depth_params` / `stereo_layout`），按 STANDARDS §1.4 存量容忍与同模块一致性优先，不改成大驼峰；内部字段类型 `CameraIntrinsics` 是新建公共类型，按规范用大驼峰。
+
+**负视差语义张力**（`min_disparity` 可负，但米制下负视差无意义）：
+
+| 视差取值 | 视差模式输出 | 米制输出 |
+|---|---|---|
+| `d > 0` | `d` 原值 | `fx × baseline_m / d` |
+| `d == 0` | `0.0` | `0.0f`（无物理意义：`Z → ∞`） |
+| `-999 < d < 0`（负视差调试区间） | 原值（合法视差） | `0.0f`（**被写成无效**） |
+| `d <= -999` | `-1000.0`（哨兵） | `0.0f` |
+
+> ⚠️ 用户把 `min_disparity` 设为负值做调试时，米制下会看到大面积 `0.0f`——负视差算不出正距离（`Z` 为负无物理意义），这是**有意取舍**，不是 bug。需要观察负视差区间时把标定置无效退回视差模式（`set_calibration` 传全 0）。
+
+**米制值域无上界**：`d → 0+` 时 `Z → +∞`，代码不做任何钳制。一个噪声像素视差 `0.06` 就是 `1000 m`。因此：
+
+| 场景 | 后果 | 应对 |
+|---|---|---|
+| 全图 min-max 线性归一化做伪彩 | 一个 `600 m` 离群像素把量程撑到 600，真实 2m 场景全挤到色表低端（全蓝） | 用 `include/CV/camera/depth_colormap.h` 的百分位裁剪 + 固定量程钳制（见 [depth_colormap.md](./depth_colormap.md)） |
+| 点云反投影 | 离群点把点云包围盒撑爆 | 反投影时传 `max_range`，或用百分位区间裁剪 |
+| 统计/告警阈值 | 均值被极值主导 | 用中位数或先裁剪 |
+
+视差模式没有这个问题：视差有天然上界（`num_disparities` 通常 96），离群值拉不动量程。
 
 <a id="4"></a>
 ## 4. API 参考
@@ -157,7 +230,13 @@ return init(device_id, stereo_layout::automatic, cv::Size(640, 480), fps, show);
 
 ### 4.5 `bool get_depth_image(cv::Mat& output) override`
 
-覆写基类。锁 `m_depth_mutex`（基类成员），`m_depth_image.empty()` 返回 `false`，否则 `clone()` 返回 `true`。返回的是视差图，不是距离，也不是 `CV_16S` 定点格式。
+覆写基类。锁 `m_depth_mutex`（基类成员），`m_depth_image.empty()` 返回 `false`，否则 `clone()` 返回 `true`。
+
+返回的是**深度图**，单位由 `depth_unit()` 给出：标定有效（默认）时是公制米（`CV_32FC1`，无效 `0.0f`），标定无效时是视差（`CV_32FC1`，无效 `-1000.0f`）。两种情况都不是 `CV_16S` 定点格式。
+
+本函数**只 clone 缓存，不做单位换算**——换算已在深度线程的 `depth_compute_once` 写缓存之前完成，故返回值的单位恒等于 `depth_unit()` 的返回值，不存在"声明米而缓存仍是视差"的中间窗口期。
+
+> ⚠️ 消费方必须按 `depth_unit()` 分单位处理：米制按 `z > 0` 过滤，视差按 `> -999.f` 过滤。硬编码任一哨兵都会在另一种口径下静默出错（详见 §3.3）。
 
 ### 4.6 `stereo_layout layout() const`
 
@@ -181,13 +260,42 @@ return init(device_id, stereo_layout::automatic, cv::Size(640, 480), fps, show);
 
 > 💡 运行中修改在下一次深度计算生效。深度线程每帧开始取一次快照，一次计算内参数一致，不会出现半套新半套旧。
 
-### 4.9 私有成员函数（行为在 §5 描述，此处只给签名与职责）
+### 4.9 `void set_calibration(const stereo_calibration& calib)`
+
+非内联（实现在 `src/CV/camera/stereo_camera.cpp`）。锁 `m_calibration_mutex` 内整体赋值，日志放到锁外打（深度线程每帧要持本锁取快照，持锁打印会把两条不相关的锁串起来）。
+
+| 传入 | 处理 | 日志 |
+|---|---|---|
+| `calib.valid()` 为真 | 存下，深度单位切米 | inf：`标定已设置：fx=… fy=… cx=… cy=… WxH 基线=… m，深度单位切换为米（Z = fx * B / d）` |
+| 内参全 0 或 `baseline_m <= 0` | 存下，深度单位退回视差 | inf：`标定无效（内参未设或基线非正），深度单位退回视差` |
+
+下一次深度计算生效。**只影响换算，不改视差计算管线本身**——GPU 四段 dispatch / CPU SGBM / EMA / 散斑过滤全部不动。
+
+> 💡 传全 0（或 `baseline_m <= 0`）即退回视差模式：深度缓存恢复原始视差与 `-1000.0f` 哨兵，`depth_unit()` 返回 `DepthUnit::disparity`。这是"可退回旧语义"的官方开关。
+
+> ⚠️ 与 `set_depth_params` 用**独立互斥锁**（`m_calibration_mutex` vs `m_depth_params_mutex`）。标定与视差参数的生命周期无关，共用一把锁会让用户的标定查询被每帧参数快照阻塞。
+
+### 4.10 `stereo_calibration calibration() const`
+
+非内联。锁 `m_calibration_mutex` 后拷贝返回快照。构造后未调 `set_calibration` 时返回内置默认标定（HBVCAM 规格推算名义值，见 §3.4）。
+
+### 4.11 `DepthUnit depth_unit() const`
+
+非内联。锁 `m_calibration_mutex`，`m_calibration.valid()` 为真返回 `DepthUnit::meters`，否则 `DepthUnit::disparity`。
+
+判据与深度线程换算用的是**同一个** `valid()`，保证"声明的单位"与"缓存里实际写的内容"同源。
+
+> 💡 这里刻意不缓存成成员变量：缓存会在 `set_calibration` 与深度线程之间产生一段"声明已切米而缓存仍是视差"的窗口期。
+
+> 💡 `CameraBase` 只有 `DepthUnit` **枚举类型**，没有同名虚函数。因此本函数不是覆写、不加 `override` 与 `virtual`：双目是唯一需要按标定切换单位的相机，在基类放虚函数会把 `RealSenseCamera` 也拖进"可变单位"的语义里（它的 `depth_unit()` 恒返 `meters`，见 [realsense_camera.md](./realsense_camera.md) §4.12）。
+
+### 4.12 私有成员函数（行为在 §5 描述，此处只给签名与职责）
 
 | 签名 | 职责 |
 |---|---|
 | `bool cap_ture_frame(cv::Mat& color, cv::Mat& depth) override` | 读拼接帧、拆左右目、成对入缓存、唤醒深度线程 |
 | `void depth_thread_func()` | 深度线程主体：预热 GPU 管线、等待唤醒、退出前解绑 GL 上下文 |
-| `void depth_compute_once()` | 单次深度计算：取参数快照、成对快照灰度、GPU 优先 CPU 回退、写缓存 |
+| `void depth_compute_once()` | 单次深度计算：取参数快照、成对快照灰度、GPU 优先 CPU 回退、**按标定换算米**、写缓存 |
 | `void shutdown_depth_compute()` | 置退出标志并无超时 `join` |
 | `bool stereo_depth_cpu(...)` | `cv::StereoSGBM` 路径 |
 | `bool stereo_depth_gpu(...)` | RHI OpenGL 四段 dispatch 路径 |
@@ -359,9 +467,43 @@ m_depth_thread = std::thread(&StereoCamera::depth_thread_func, this);
 | 4 | 锁 `m_pair_mutex`：任一为空或 `size() != m_mono_size` 则返回；否则 `convert_to_gray` 左右各一次 |
 | 5 | `p.prefer_gpu` 为真先调 `stereo_depth_gpu`，失败且未打过则打一次 war 回退告警 |
 | 6 | `ok` 为假时调 `stereo_depth_cpu` |
-| 7 | `ok && !disparity.empty()` 时锁 `m_depth_mutex` 后 `std::swap(m_depth_image, disparity)` |
+| 7 | `ok && !disparity.empty()` 时取 `calibration()` 快照；标定有效且 `disparity.type() == CV_32FC1` 时**逐像素换算成米**（见下） |
+| 8 | 锁 `m_depth_mutex` 后 `std::swap(m_depth_image, disparity)` |
 
-第 7 步用 `swap` 避免拷贝，`disparity` 出作用域时带走旧缓存的引用计数。深度缓存因此是"整块替换"，不存在半帧状态。
+第 7 步的换算（`src/CV/camera/stereo_camera.cpp` 内联在 `depth_compute_once` 里）：
+
+```cpp
+const stereo_calibration calib = calibration();
+if (calib.valid() && disparity.type() == CV_32FC1) {
+    const float fx = calib.intrinsics.fx;
+    const float baseline_m = calib.baseline_m;
+    for (int y = 0; y < disparity.rows; ++y) {
+        float* row = disparity.ptr<float>(y);
+        for (int x = 0; x < disparity.cols; ++x) {
+            row[x] = disparity_to_meters(fx, baseline_m, row[x]);
+        }
+    }
+}
+```
+
+换算公式与无效判据都收在 `CV::disparity_to_meters`（`include/CV/camera/camera_base.h`）里，本循环只负责遍历。生产侧与单元测试共用同一份实现，公式写错会被测试直接抓到。
+
+判定要点：
+
+| 条件 | 结果 | 说明 |
+|---|---|---|
+| `calib.valid()` 为假 | 整块不动，保持视差原值（含 `-1000.0f` 哨兵） | `depth_unit()` 同时返 `disparity`，两者同源 |
+| `disparity.type() != CV_32FC1` | 整块不动 | 防御性判断（两条计算路径都产 `CV_32FC1`，实际不会命中） |
+| `d > 0` | `fx × baseline_m / d` | 唯一产正距离的分支 |
+| `d <= 0` | `0.0f` | `Z` 为负或无穷，无物理意义；`disparity_to_meters` 的唯一判据即 `d > 0` |
+
+无效值口径按单位区分：视差模式下哨兵是 `-1000.0f`，米制模式下哨兵是 `0.0f`。`d <= 0` 的判据天然覆盖 `-1000.0f` 哨兵，不需要额外的显式比较。
+
+第 8 步用 `swap` 避免拷贝，`disparity` 出作用域时带走旧缓存的引用计数。深度缓存因此是"整块替换"，不存在半帧状态。
+
+> 💡 换算位置是刻意的：在**写缓存之前**换算，使缓存内容与 `depth_unit()` 恒一致。若改在 `get_depth_image` 里换算，缓存是视差而 `depth_unit()` 声明米，会产生不一致窗口期，且每次读都白算一遍全图。
+
+> 💡 换算是一遍全图 O(n) 读写（1280×720 约 92 万像素），在深度线程上执行，不阻塞采集线程与用户线程。
 
 `convert_to_gray(src, dst)`（匿名命名空间）：`src.type() == CV_8UC1` 时 `copyTo`；`src.channels() == 3` 时 `COLOR_BGR2GRAY`；其余按 4 通道走 `COLOR_BGRA2GRAY`。`dst` 已在第 3 步预分配同尺寸，`cvtColor` 不触发重分配。非 1/3/4 通道的 `src` 会走 `BGRA2GRAY` 分支导致 OpenCV 侧断言异常。
 
@@ -523,7 +665,7 @@ disp16.convertTo(disparity, CV_32F, 1.0 / 16.0);
 #include <thread>
 
 int main() {
-    thread::get_pool().initialize();
+    thread::get_pool().init(4);
 
     CV::StereoCamera cam;
 
@@ -538,9 +680,15 @@ int main() {
     p.lr_check = true;           // 置 false 可跳过反向匹配与一致性合成，用于分层定位
     cam.set_depth_params(p);
 
+    // 标定：不调 set_calibration 时用内置 HBVCAM 名义值（fx=fy=1000、基线 0.06m），
+    // 默认就出米。要退回视差模式请传全 0。
+    const CV::StereoCamera::stereo_calibration calib = cam.calibration();
+    print(MES::_inf, "标定 {}：fx={:.1f} 基线={:.4f}m",
+          calib.valid() ? "有效" : "无效（视差模式）", calib.intrinsics.fx, calib.baseline_m);
+
     if (!cam.init(0, CV::StereoCamera::stereo_layout::automatic, cv::Size(640, 480), 30)) {
         print(MES::_err, "双目初始化失败");
-        thread::get_pool().shutdown();
+        thread::get_pool().shut_down();
         return 1;
     }
     print(MES::_inf, "实测单目尺寸与后端见 init 日志；layout() 在 automatic 下恒返回 automatic");
@@ -548,7 +696,7 @@ int main() {
     if (!cam.start()) {
         print(MES::_err, "采集循环启动失败");
         cam.stop();
-        thread::get_pool().shutdown();
+        thread::get_pool().shut_down();
         return 1;
     }
 
@@ -559,12 +707,15 @@ int main() {
         bool has_d = cam.get_depth_image(depth);      // 前几帧可能为 false
 
         if (has_d) {
-            cv::Mat valid;
-            cv::compare(depth, -999.f, valid, cv::CMP_GT);   // 剔除 -1000.0 哨兵
+            // 单位由 depth_unit() 决定，判据随之切换：米制 z > 0，视差 > -999.f。
+            // 硬编码任一哨兵都会在另一种口径下静默出错。
+            const CV::DepthUnit unit = cam.depth_unit();
+            const bool meters = (unit == CV::DepthUnit::meters);
+            const cv::Mat valid = meters ? (depth > 0.0f) : (depth > -999.f);
             double minv = 0.0, maxv = 0.0;
-            cv::minMax(depth, &minv, &maxv, nullptr, nullptr, valid);
-            print(MES::_inf, "第 {} 帧视差范围 {:.2f} ~ {:.2f}，有效率 {:.1f}%",
-                  i, minv, maxv,
+            cv::minMaxLoc(depth, &minv, &maxv, nullptr, nullptr, valid);
+            print(MES::_inf, "第 {} 帧深度范围 {:.2f} ~ {:.2f} {}，有效率 {:.1f}%",
+                  i, minv, maxv, meters ? "m" : "px",
                   100.0 * cv::countNonZero(valid) / static_cast<double>(valid.total()));
         } else {
             print(MES::_inf, "第 {} 帧深度未就绪（左 {:d} 右 {:d}）", i, has_l ? 1 : 0, has_r ? 1 : 0);
@@ -573,19 +724,29 @@ int main() {
     }
 
     cam.stop();
-    thread::get_pool().shutdown();
+    thread::get_pool().shut_down();
     return 0;      // 析构在此前未发生；如需自动析构请在作用域内调用 cam.stop()
 }
+```
+
+预期输出（默认标定有效，即米制）：
+
+```text
+[INF] 标定 有效：fx=1000.0 基线=0.0600m
+[INF] 第 0 帧深度未就绪（左 0 右 0）
+[INF] 第 3 帧深度范围 0.62 ~ 8.40 m，有效率 71.3%
 ```
 
 要点：
 
 | 要点 | 说明 |
 |---|---|
-| 必须先 `initialize()` 线程池 | `init` 入口检查线程池，未初始化直接失败 |
-| `set_depth_params` 在 `init` 前调用也安全 | 参数与深度线程以 `m_depth_params_mutex` 互斥，`init` 前无竞争 |
+| 必须先 `init()` 线程池 | `init` 入口检查线程池，未初始化直接失败（注意是 `init` / `shut_down`，不是 `initialize` / `shutdown`） |
+| `set_depth_params` / `set_calibration` 在 `init` 前调用也安全 | 两者各自与深度线程以独立互斥锁互斥，`init` 前无竞争 |
 | `get_depth_image` 前几帧返回 `false` 属正常 | 深度线程需要先被唤醒并完成一次计算 |
-| 有效像素判据是 `> -999.f` | 不是 `>= 0`。`min_disparity` 为负时合法视差可以是负数 |
+| **有效像素判据随 `depth_unit()` 切换** | 米制（默认）`z > 0`；视差 `> -999.f`。不要硬编码，见 §3.3 |
+| 默认就出米，不是视差 | 内置 HBVCAM 名义标定，`depth_unit()` 返回 `meters`。要退回视差请 `set_calibration` 传全 0 |
+| 米制值域无上界 | 伪彩/统计前需百分位裁剪，见 §3.4 末段与 `include/CV/camera/depth_colormap.h`（手册 [depth_colormap.md](./depth_colormap.md)） |
 | 结束前显式 `stop()` | 析构会调 `stop()`，但显式停止可确保循环在预期时刻退出 |
 
 <a id="7"></a>
@@ -628,16 +789,35 @@ int main() {
 `get_buffer()` 返回 `nullptr` 时 `create()` 走堆分配，功能不受影响，只是那次多一次堆分配。池块数 8，预算 10 倍单目字节数，正常帧率下同时存活的块数在 6 以内。
 
 **Q13：能否在回调线程或 UI 线程调 `get_depth_image` 同时调 `set_depth_params`。**
-可以，两把锁独立（`m_depth_mutex` 与 `m_depth_params_mutex`）。不可触碰的是 RHI 资源，全部私有且只在深度线程访问。
+可以，锁互相独立：`m_depth_mutex`（深度缓存）、`m_depth_params_mutex`（视差参数）、`m_calibration_mutex`（标定）。不可触碰的是 RHI 资源，全部私有且只在深度线程访问。
 
 **Q14：`dual_device` 与 `init_dual`。**
 均为预留未实现，返回值恒 `false`。需要两台独立相机时，当前只能各起一个 `RgbCamera` 自行做时间同步与立体匹配（`stereo_depth_cpu` 的匹配逻辑可参考，但它不是公开接口）。
+
+**Q15：深度图看起来"全 0"或大面积 0，是不是算坏了？**
+先读 `depth_unit()` 分情况：① 返回 `meters`（默认）时 `0.0f` 是**无效像素哨兵**，不是算错。有效判据是 `z > 0`，请先统计有效率；② 若你刚把 `min_disparity` 设成负值做调试，米制下负视差像素被有意写成 `0.0f`（负视差算不出正距离），这是设计取舍——要观察负视差请 `set_calibration` 传全 0 退回视差模式；③ 若 `depth_unit()` 返回 `disparity` 而你按 `z > 0` 过滤，`-1000.0f` 哨兵会被漏掉。详见 §3.3 与 §3.4 末段。
+
+**Q16：深度数值量级不对（例如整幅图都是几米到几百米乱跳）。**
+米制值域**无上界**：`Z = fx × baseline_m / d`，`d → 0+` 时 `Z → +∞`，代码不钳制。一个视差 `0.06` 的噪声像素就是 `1000 m`。因此：① 伪彩渲染不要用全图 min-max，改用 `include/CV/camera/depth_colormap.h` 的百分位裁剪（默认 1%/99%）+ 固定量程钳制，用法见 [depth_colormap.md](./depth_colormap.md)；② 点云反投影传 `max_range`；③ 统计用中位数而非均值。
+
+**Q17：能不能直接用 `cv::reprojectImageTo3D` 出点云？**
+本模块**不提供 Q 矩阵**，也不提供点云。米制深度已可直接反投影：`X = (u - cx) × Z / fx`、`Y = (v - cy) × Z / fy`，内参取自 `calibration().intrinsics`。库内现成的反投影实现在 `include/engine/core/depth_backproject.h`，用 CV 内参的便捷重载在 `include/engine/core/depth_backproject_cv.h`（见 [depth_backproject_cv.md](../../engine/core/depth_backproject_cv.md)）。`cv::reprojectImageTo3D` 需要 Q 矩阵，本仓库未生成，属未做项。
+
+**Q18：默认标定准不准？能不能直接上生产？**
+默认值是**规格推算的名义值，不是实测标定**（`fx = fy = 1000` 来自 EFL 3.0mm ÷ 像素 3μm，基线 60mm 来自用户实测中心间距）。镜头畸变、装配误差与真实基线都会带来系统偏差，默认值的作用是"开箱即出米"，不是"开箱即准"。生产使用前必须实测标定后 `set_calibration` 覆盖，见 §3.4。
+
+**Q19：改了标定，已缓存的深度图会立刻变吗？**
+不会。`set_calibration` 只改标定，下一次深度计算才生效（深度线程每帧开始取一次快照）。`depth_unit()` 会**立刻**反映新单位，因此在"已切单位、缓存还是旧口径"之间有一个极短窗口。取深度图时不必担心：缓存内容与写入时的单位始终一致，只是它可能还是旧标定算出来的那一帧。
 
 <a id="8"></a>
 ## 8. 待确认
 
 | 项 | 说明 |
 |---|---|
+| **默认标定值是名义值，未实测** | `fx = fy = 1000`、`cx/cy = 640/360`、`1280×720`、`baseline_m = 0.06` 全部来自 HBVCAM-W2280U3-2 V22 规格书推算 + 用户实测基线，**不是实测标定结果**。米制深度的系统偏差未量化，畸变未建模。生产前必须实测覆盖 |
+| 米制换算的判据未经真机验证 | `d > 0` 才换算、其余写 `0.0f` 的规则在真机上的实际有效率与近距表现未测（近距 `d` 大 → `Z` 小，属正常；远距 `d → 0` 时大量像素被判无效，具体阈值行为未测） |
+| 米制值域无上界，离群值处理只在消费侧 | 库内 `get_depth_image` 不做任何钳制或裁剪。伪彩渲染的百分位裁剪在 `include/CV/camera/depth_colormap.h`（T10 落地，见 [depth_colormap.md](./depth_colormap.md)），反投影的截断在 engine 侧 `max_range`。默认消费路径（未做裁剪的裸 min-max）会产生"全蓝"伪彩，这一点在真机上的实际严重程度未评估 |
+| 负视差与米制的交互未真机验证 | `min_disparity` 为负时负视差像素在米制下被写成 `0.0f`，是有意取舍；真机上用户开启负视差调试时的观感与可用性未验证 |
 | `stereo_depth_cpu` 不校验 `uniqueness_ratio` 为负 | GPU 路径钳 0，CPU 原样传给 `cv::StereoSGBM::create`。OpenCV 侧对该值的取值域未在本仓库代码中确认 |
 | `p1`/`p2` 仅在 CPU 清洗 | `p2 <= p1` 时 CPU 改 `p2 = p1 + 1`；GPU 完全不消费这两项 |
 | 池块大小取 `probe.elemSize()`，读写按 `m_frame_type` | 两者由同一探测帧赋值，理论一致；若上层在 `init` 之后改变流格式（外部持有同一设备的其他代码），可能出现尺寸与实际数据不符 |

@@ -1,7 +1,7 @@
 # cv 分支开发手册
 
 > 适用范围：`My_lib/include/CV/` 与 `My_lib/src/CV/`
-> 职责分工：CV 分支提供图像处理（缩放/锐化）、光流帧插值、图像哈希检索、特征检测与匹配、图像分割、图表绘制、图像 IO、相机采集、屏幕捕获与 GPU 加速计算后端，共 9 个子模块群 43 个源模块。
+> 职责分工：CV 分支提供图像处理（缩放/锐化）、光流帧插值、图像哈希检索、特征检测与匹配、图像分割、图表绘制、图像 IO、相机采集与深度伪彩渲染、屏幕捕获与 GPU 加速计算后端，共 9 个子模块群 45 个源模块。
 > 手册拆分方案：每个 `.h` 模块对应一本手册，目录与源码树同构。根级入口见 [cv.md](./cv.md) 与 [error.md](./error.md)；`concepts/` 类型约束、`scaling/` 缩放、`interpolation/` 插帧、`hash/` 哈希、`algo/` 算法、`io/` 读写、`plot/` 绘图、`camera/` 相机、`capture/` 捕获、`gpu/`（含 `gpu/shaders/`）GPU 后端各成子目录。
 
 ## 1. 这个分支是什么
@@ -12,8 +12,9 @@ CV 分支解决以下几件事：
 2. **帧率提升**：Farneback 光流（CPU）与块匹配光流（GPU）驱动的中间帧插值，含场景切换检测与快速运动回退（`interpolation/`、`gpu/`）。
 3. **以图搜图**：aHash/dHash/pHash/颜色直方图四种感知哈希 + 汉明距离检索 + 二进制持久化数据库与 JSON 素材库（`hash/`）。
 4. **特征与分割**：ORB 特征检测/描述/匹配（BF、Good、FLANN-LSH）与 Felzenszwalb 图像分割（`algo/`）。
-5. **图像采集**：单目 / 双目 USB 相机（后端候选 + 实测帧率验收 + 兜底回退）、Windows 屏幕捕获（DXGI Desktop Duplication）、窗口枚举（`camera/`、`capture/`）。
-6. **辅助能力**：不依赖 highgui 的 stb_image 读写、基于 OpenCV 绘图原语的轻量图表（`io/`、`plot/`）、图像容器 concept 与 RHI 零拷贝桥接（`concepts/`）。
+5. **图像采集**：单目 / 双目 / 深度相机（单目与双目走 USB 后端候选 + 实测帧率验收 + 兜底回退；深度相机走 Intel RealSense SDK 四路硬件同步流，深度直出公制米）、Windows 屏幕捕获（DXGI Desktop Duplication）、窗口枚举（`camera/`、`capture/`）。
+6. **深度伪彩渲染**：深度图 → 伪彩图的百分位裁剪（1%/99%）+ 固定量程钳制 + 近暖远冷色表 + 无效像素置黑，并把本次实际使用的区间交回调用方（`camera/depth_colormap.h`，header-only）。
+7. **辅助能力**：不依赖 highgui 的 stb_image 读写、基于 OpenCV 绘图原语的轻量图表（`io/`、`plot/`）、图像容器 concept 与 RHI 零拷贝桥接（`concepts/`）。
 
 各模块共同遵守的硬约定：
 
@@ -61,7 +62,9 @@ CV 分支解决以下几件事：
 | `include/CV/camera/camera_base.h` | camera | `CameraBase` 采集框架 + `enumerate_cameras` 设备枚举 |
 | `include/CV/camera/camera_backend_utils.h` | camera | `CV::camera_backend` 打开提速/帧率验收/兜底（header-only inline） |
 | `include/CV/camera/rgb_camera.h` | camera | `RgbCamera`（`Camera` 为其别名） |
-| `include/CV/camera/stereo_camera.h` | camera | `StereoCamera`：拼接帧拆分 + GPU/CPU 深度 |
+| `include/CV/camera/stereo_camera.h` | camera | `StereoCamera`：拼接帧拆分 + GPU/CPU 深度 + 标定换算公制米 |
+| `include/CV/camera/realsense_camera.h` | camera | `RealSenseCamera`：Intel RealSense 四路硬件同步流 + `enumerate_realsense_devices` |
+| `include/CV/camera/depth_colormap.h` | camera | 深度图 → 伪彩图：百分位裁剪 + 固定量程钳制 + 近暖远冷 + 无效置黑（header-only） |
 | `include/CV/capture/com_ptr.h` | capture | RAII COM 指针（仅 `_WIN32`） |
 | `include/CV/capture/screen_capture.h` | capture | `ScreenCapture`：DXGI Desktop Duplication（仅 `_WIN32`） |
 | `include/CV/capture/window_manager.h` | capture | `WindowManager` 静态窗口枚举/查找（Win32） |
@@ -97,11 +100,13 @@ CV 分支解决以下几件事：
 | `src/CV/algo/felzenszwalb.cpp` | algo/felzenszwalb.md | 分割与区域裁剪 |
 | `src/CV/io/stb_image.cpp` | io/stb_image.md | stb 实现展开单元（唯一一份 IMPLEMENTATION 宏） |
 | `src/CV/plot/plot.cpp` | plot/plot.md | 渲染核心与公开接口 |
-| `src/CV/camera/stereo_camera.cpp` | camera/stereo_camera.md | 双目初始化、深度线程、GPU/CPU 深度管线 |
+| `src/CV/camera/stereo_camera.cpp` | camera/stereo_camera.md | 双目初始化、深度线程、GPU/CPU 深度管线、标定换算 |
+| `src/CV/camera/realsense_camera.cpp` | camera/realsense_camera.md | RealSense 实装 TU（找到 `realsense2` 时编入） |
+| `src/CV/camera/realsense_camera_stub.cpp` | camera/realsense_camera.md | RealSense 降级 TU（未找到 `realsense2` 时编入） |
 | `src/CV/capture/screen_capture.cpp` | capture/screen_capture.md | DXGI 捕获实现（整文件包在 `#ifdef _WIN32`） |
 | `src/CV/gpu/gpu_backend.cpp` | gpu/gpu_backend.md | GL/DX12 两后端全部 impl、缓存、tile、push constants |
 
-以下模块**无配套 .cpp**（header-only，手册内注明）：`error.h`、`concepts/*` 全部、`scaling/scaling_config.h`、`scaling/image_scaling.h` 模板层（Mat 层在 cpp）、`interpolation/interpolation_config.h`、`interpolation/scene_change_detect.h`、`hash/hash_types.h`、`hash/hash_utils.h`、`hash/image_hash.h`、`camera/camera_base.h`、`camera/camera_backend_utils.h`、`camera/rgb_camera.h`、`capture/com_ptr.h`、`capture/window_manager.h`、`gpu/compute_shaders.h`、`gpu/gpu.h`、`gpu/gpu_backend_decl.h`、`gpu/shaders/*` 全部 10 本。其中 `gpu/gpu_backend.h` 的 header-only 分支内联了 `ComputeManager`，声明的库实现由 `gpu_backend_decl.h` + `gpu_backend.cpp` 承担。
+以下模块**无配套 .cpp**（header-only，手册内注明）：`error.h`、`concepts/*` 全部、`scaling/scaling_config.h`、`scaling/image_scaling.h` 模板层（Mat 层在 cpp）、`interpolation/interpolation_config.h`、`interpolation/scene_change_detect.h`、`hash/hash_types.h`、`hash/hash_utils.h`、`hash/image_hash.h`、`camera/camera_base.h`、`camera/camera_backend_utils.h`、`camera/rgb_camera.h`、`camera/depth_colormap.h`、`capture/com_ptr.h`、`capture/window_manager.h`、`gpu/compute_shaders.h`、`gpu/gpu.h`、`gpu/gpu_backend_decl.h`、`gpu/shaders/*` 全部 10 本。其中 `gpu/gpu_backend.h` 的 header-only 分支内联了 `ComputeManager`，声明的库实现由 `gpu_backend_decl.h` + `gpu_backend.cpp` 承担。
 
 ### 本手册文件
 
@@ -133,7 +138,9 @@ CV 分支解决以下几件事：
 | [camera/camera_base.md](./camera/camera_base.md) | `CameraBase` + `enumerate_cameras` |
 | [camera/camera_backend_utils.md](./camera/camera_backend_utils.md) | 后端打开工具 |
 | [camera/rgb_camera.md](./camera/rgb_camera.md) | `RgbCamera` |
-| [camera/stereo_camera.md](./camera/stereo_camera.md) | `StereoCamera` |
+| [camera/stereo_camera.md](./camera/stereo_camera.md) | `StereoCamera` + 标定换算公制米 |
+| [camera/realsense_camera.md](./camera/realsense_camera.md) | `RealSenseCamera` + 四路流与对齐 |
+| [camera/depth_colormap.md](./camera/depth_colormap.md) | 深度伪彩渲染：百分位裁剪 + 近暖远冷 |
 | [capture/com_ptr.md](./capture/com_ptr.md) | `ComPtr` |
 | [capture/screen_capture.md](./capture/screen_capture.md) | `ScreenCapture` |
 | [capture/window_manager.md](./capture/window_manager.md) | `WindowManager` |
@@ -181,7 +188,7 @@ include/CV/cv.h
 └── #include "error.h"
 ```
 
-`cv.h` **不引入** `gpu/*` 与 `capture/*`：GPU 便捷入口与屏幕捕获需显式包含。
+`cv.h` **不引入** `gpu/*`、`capture/*` 与 `camera/depth_colormap.h`：GPU 便捷入口、屏幕捕获与深度伪彩需显式包含。
 
 用户侧引入：
 
@@ -190,6 +197,9 @@ include/CV/cv.h
 
 #include "CV/gpu/gpu.h"                  // GPU 便捷入口（upscale / cas_sharpen / interpolate_frame(s)）
 #include "CV/algo/orb.h"                 // cv.h 未含 orb.h，用 ORB 需单独引入
+#include "CV/camera/stereo_camera.h"     // cv.h 未含 stereo_camera.h，用双目需单独引入
+#include "CV/camera/realsense_camera.h"  // cv.h 未含 realsense_camera.h，用 RealSense 需单独引入
+#include "CV/camera/depth_colormap.h"    // cv.h 未含 depth_colormap.h，做深度伪彩需单独引入（header-only）
 #include "CV/capture/screen_capture.h"   // 屏幕捕获（Windows）
 #include "CV/capture/window_manager.h"   // 窗口枚举（Windows）
 ```
@@ -202,7 +212,10 @@ include/CV/cv.h
 | 错误枚举 | `include/CV/error.h` | `CV::cv_error`：`success=0`、`empty_input`、`invalid_param`、`gpu_failure`、`device_not_found`、`io_failure`、`not_initialized`、`already_initialized`、`platform_unsupported`；描述函数 `CV::cv_error_message(cv_error)` 返回中文 `const char*`。全表见 [error.md](./error.md) |
 | 未使用的枚举值 | `include/CV/error.h` | `device_not_found`、`not_initialized`、`already_initialized` 在当前 CV 源码中由 API 声明但不作为返回值出现（相机类失败返回 `bool`），检索到时应按"平台/状态类错误"理解 |
 | 日志 | `include/message/print.hpp` | 各模块经 `print(MES::_err/_war/_log/_inf, ...)` 输出；失败路径普遍带日志，返回值不重复承载文本（`result::message()` 为准） |
-| 线程池 | `include/thread/pool.hpp` | `thread::get_pool()`；`hash` 的 `compute_all`/相似检索、`CameraBase::start` 依赖。使用前必须已初始化 |
+| 线程池 | `include/thread/pool.hpp` | `thread::get_pool()`；`hash` 的 `compute_all`/相似检索、`CameraBase::start` 依赖。使用前必须已初始化（`init()` / `shut_down()`） |
+| 相机内参 | `include/CV/camera/camera_base.h` | `CV::CameraIntrinsics`（`fx`/`fy`/`cx`/`cy`/`width`/`height` + `valid()`），针孔模型、像素单位。`StereoCamera` 与 `RealSenseCamera` 共用。与 engine 侧 `engine::core::camera_intrinsics` 由 `include/engine/core/depth_backproject_cv.h` 的具名函数 `to_engine_intrinsics` / `to_cv_intrinsics` 互转，改一侧必须同步另一侧 |
+| 深度单位 | `include/CV/camera/camera_base.h` | `CV::DepthUnit`（`disparity` / `meters`）。双目默认内置名义标定返 `meters`（无效 `0.0f`，判据 `z > 0`），`set_calibration` 传全 0 退回 `disparity`（无效 `-1000.0f`）；RealSense 恒 `meters`。消费方**必须先读 `depth_unit()` 再解释像素值**，不要硬编码哨兵 |
+| 相机预览扩展点 | `include/CV/camera/camera_base.h` | protected virtual `on_preview()`，每帧在缓存交换之后调用。默认实现逐字等于改造前的单窗 imshow 块（含 ESC 关窗）。覆写方需自行加锁读缓存；单通道图贴 `CV_8UC3` 画布前须转三通道 |
 | 线程数 | `include/CV/cv.h` + `src/CV/cv.cpp` | `CV::set_num_threads(n)` 转调 OpenCV；`n<=0` 或 `n>=CPU 数` 时取满 CPU 数 |
 | CUDA 设备数 | `include/CV/cv.h` | `CV::cuda_device_count()` 当前恒返回 `0`（未接入 CUDA） |
 | UID | `include/id/uid.hpp` | `uid::UID`，`hash` 模块的条目主键；持久化时按 `long long` 落盘 |
@@ -222,6 +235,17 @@ target_link_libraries(mylib_CV PUBLIC mylib_message mylib_rhi)
 if(OpenCV_FOUND)
     target_link_libraries(mylib_CV PUBLIC ${OpenCV_LIBS})
 endif()
+# RealSense：CONFIG QUIET 探测，找到则链 realsense2::realsense2 并定义 MYLIB_HAS_REALSENSE=1，
+# 未找到则编入 realsense_camera_stub.cpp（方法返回 false）。两个 TU 互斥，绝不同时编入。
+find_package(realsense2 CONFIG QUIET)
+if(realsense2_FOUND)
+    target_link_libraries(mylib_CV PUBLIC realsense2::realsense2)
+    target_compile_definitions(mylib_CV PUBLIC MYLIB_HAS_REALSENSE=1)
+    set(_CV_REALSENSE_SOURCE camera/realsense_camera.cpp)
+else()
+    set(_CV_REALSENSE_SOURCE camera/realsense_camera_stub.cpp)
+endif()
+target_sources(mylib_CV PRIVATE ${_CV_REALSENSE_SOURCE})
 # Windows 额外链接：d3d11 dxgi mfplat mfuuid mf（相机枚举与屏幕捕获）
 ```
 
@@ -266,6 +290,87 @@ int main() {
 
 > ⚠️ `CameraBase::start()` 与 `compute_all` 依赖线程池已初始化；未初始化时 `start()` 返回 false 并打错误日志。
 
+最小可运行示例（RealSense 取深度）：
+
+```cpp
+#include "CV/camera/realsense_camera.h"
+#include "thread/pool.hpp"
+#include <opencv2/imgproc.hpp>
+#include <cstdio>
+
+int main() {
+    thread::get_pool().init(4);                                   // ① 采集循环依赖线程池
+
+    const auto serials = CV::enumerate_realsense_devices();       // ② 索引口径的权威来源
+    if (serials.empty()) {
+        std::puts("无 RealSense 设备（或本构建降级为 stub）");
+        thread::get_pool().shut_down();
+        return 0;
+    }
+
+    CV::RealSenseCamera cam;
+    if (!cam.init(serials.front(), 30, false)) {                  // ③ 序列号打开（索引不稳定）
+        std::puts("初始化失败（日志会点名失败流）");
+        thread::get_pool().shut_down();
+        return 1;
+    }
+    cam.start();                                                  // ④ 提交采集循环
+
+    cv::Mat depth;
+    for (int i = 0; i < 60 && !cam.get_depth_image(depth); ++i)   // ⑤ 等首帧深度
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    if (!depth.empty()) {
+        std::printf("深度 %dx%d 单位米 深度比例 %.6f\n",           // ⑥ 预期输出
+                    depth.cols, depth.rows, cam.depth_scale());    //    深度 640x480 单位米 深度比例 0.001000
+    }
+
+    cam.stop();
+    thread::get_pool().shut_down();
+    return 0;
+}
+```
+
+最小可运行示例（双目取公制深度）：
+
+```cpp
+#include "CV/camera/stereo_camera.h"
+#include "thread/pool.hpp"
+#include <opencv2/imgproc.hpp>
+#include <cstdio>
+
+int main() {
+    thread::get_pool().init(4);
+
+    CV::StereoCamera cam;
+    if (!cam.init(0)) {                                           // ① 默认单目 640×480 + 自动布局
+        std::puts("双目初始化失败");
+        thread::get_pool().shut_down();
+        return 1;
+    }
+    cam.start();
+
+    cv::Mat depth;
+    for (int i = 0; i < 60 && !cam.get_depth_image(depth); ++i)   // ② 深度异步产出，前几帧为空
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    if (!depth.empty()) {
+        // ③ 判据随 depth_unit() 切换：默认内置名义标定 → 米制，用 z > 0
+        const bool meters = (cam.depth_unit() == CV::DepthUnit::meters);
+        const cv::Mat valid = meters ? (depth > 0.0f) : (depth > -999.f);
+        double lo = 0.0, hi = 0.0;
+        cv::minMaxLoc(depth, &lo, &hi, nullptr, nullptr, valid);
+        std::printf("深度范围 %.2f..%.2f %s\n", lo, hi, meters ? "m" : "px");
+    }
+
+    cam.stop();
+    thread::get_pool().shut_down();
+    return 0;
+}
+```
+
+易错点：
+
 > ⚠️ **highgui 窗口标题的中文显示（Windows）**：`cv::namedWindow` / `cv::imshow` / `cv::createTrackbar` 的标题字符串在 Win32 后端直接传给 `CreateWindowA`（OpenCV 4.12 `modules/highgui/src/window_w32.cpp` L1066，工程未定义 `UNICODE`），按**系统 ANSI 代码页**解释——简中 Windows 即 GBK/CP936。本仓库统一 `/utf-8` 编译（根 `CMakeLists.txt`），字面量字节是 UTF-8，直接传中文标题会**乱码**。正确做法：传入 HighGUI 前把 UTF-8 转成本地代码页（`MultiByteToWideChar(CP_UTF8,…) → WideCharToMultiByte(CP_ACP,…)`），且同一窗口的 `namedWindow`/`imshow`/`destroyWindow` 必须使用**同一个转换后字符串**（窗口身份键一致，否则窗口重复创建/销毁失败）；`createTrackbar` 标题同理。Linux GTK 后端原生 UTF-8，无需转换。参考实现：`examples/yolov8_demo/run_yolov8.cpp` 的 `win_title_to_ansi`。注意与 `cv::putText` 中文绘制（Hershey 不支持非 ASCII，见 §7 plot 行）区分——那是另一问题，需 FreeType/自绘。
 
 ## 6. 模块分工速查
@@ -285,8 +390,10 @@ int main() {
 | 图像读写（免 highgui） | io | `CV::io::load_image` / `save_image` | [io/stb_image.md](./io/stb_image.md) |
 | 训练图表 | plot | `draw_line_chart` / `draw_confusion_matrix` / `draw_dataset_distribution` / `draw_charts` | [plot/plot.md](./plot/plot.md) |
 | 单目采集 | camera | `CV::RgbCamera`（别名 `CV::Camera`） | [camera/rgb_camera.md](./camera/rgb_camera.md) |
-| 双目 + 深度 | camera | `CV::StereoCamera` | [camera/stereo_camera.md](./camera/stereo_camera.md) |
+| 双目 + 深度 | camera | `CV::StereoCamera`（标定换算公制米） | [camera/stereo_camera.md](./camera/stereo_camera.md) |
+| 深度相机 RealSense | camera | `CV::RealSenseCamera`、`CV::enumerate_realsense_devices` | [camera/realsense_camera.md](./camera/realsense_camera.md) |
 | 枚举相机 | camera | `CV::enumerate_cameras` | [camera/camera_base.md](./camera/camera_base.md) |
+| 深度伪彩渲染 | camera | `CV::depth_to_colormap`、`CV::depth_range_percentile` | [camera/depth_colormap.md](./camera/depth_colormap.md) |
 | 屏幕捕获 | capture | `CV::capture::ScreenCapture` | [capture/screen_capture.md](./capture/screen_capture.md) |
 | 窗口查找 | capture | `CV::capture::WindowManager` | [capture/window_manager.md](./capture/window_manager.md) |
 | GPU 加速放大/锐化/插帧 | gpu | `CV::gpu::initialize` + `upscale`/`cas_sharpen`/`interpolate_frames` | [gpu/gpu.md](./gpu/gpu.md)、[gpu/gpu_backend.md](./gpu/gpu_backend.md) |
@@ -300,6 +407,7 @@ mylib_CV (STATIC)
 ├── mylib_message        （日志 print）
 ├── mylib_rhi            （GPU 后端、纹理/缓冲、DX12 staging）
 ├── OpenCV 4.x           （QUIET 探测；核心依赖：core/imgproc/features2d/videoio/highgui）
+├── realsense2           （CONFIG QUIET 探测；仅 RealSenseCamera。未找到时编入 stub TU，类符号照常存在但所有方法返回 false）
 ├── nlohmann_json        （QUIET 探测；仅 hash/hash_library 需要）
 ├── thread::pool         （include/thread/pool.hpp，来自 mylib 其他分支）
 ├── file::path           （include/file/path.hpp，hash 落盘定位可执行目录）
@@ -313,6 +421,9 @@ mylib_CV (STATIC)
 |---|---|---|
 | Windows | camera 枚举 | MF 预筛（`MFEnumDeviceSources`）+ DSHOW 优先 + CAP_ANY 兜底；`enumerate_cameras` 单索引 3s 超时保险 |
 | Windows | camera 打开 | MSMF 提速：`_putenv("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0")`，须在任何 `VideoCapture` 前 |
+| Windows | camera RealSense | 四路流（彩色 BGR8 / 深度 Z16 / IR1 Y8 / IR2 Y8）走 librealsense2。`realsense2` 是 **SHARED** 库，`realsense2.dll` 需随 exe 部署（本仓库 vcpkg AppLocal 已生效）。需 USB3 才可能四路同开 640×480@30 |
+| 全平台 | camera RealSense | 无平台分支，SDK 支持处即可用；未找到 SDK 时 `src/CV/CMakeLists.txt` 自动降级为 `realsense_camera_stub.cpp`，消费方无需 `#if`。真机行为（四路协商、align 后 IR 帧是否保留、depth_scale 实测值）未验证，见 [camera/realsense_camera.md](./camera/realsense_camera.md) §8 |
+| 全平台 | camera 深度单位 | 双目默认内置 HBVCAM-W2280U3-2 V22 规格推算的**名义标定**（非实测），默认输出公制米；生产前须实测覆盖。米制值域无上界，伪彩需百分位裁剪（`include/CV/camera/depth_colormap.h`，见 [camera/depth_colormap.md](./camera/depth_colormap.md)） |
 | Windows | capture | DXGI Desktop Duplication 屏幕捕获；`WindowManager` 依赖 Win32 `EnumWindows`/`FindWindowA`（头文件无条件 include `<windows.h>`） |
 | Windows | gpu | DX12 优先（`select_backend`），`TypedUAVLoadAdditionalFormats` 不支持时金字塔层数强制为 1、遮挡混合与中值批跳过 |
 | Windows | highgui 窗口标题 | 中文标题须先 UTF-8→ACP 转码（`CreateWindowA` 按 CP_ACP 解释），见 §5 易错点 |

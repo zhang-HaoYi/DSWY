@@ -240,6 +240,35 @@ if(TARGET SDL2::SDL2 AND TARGET mylib_ui_rhi AND TARGET mylib_ui_sdl2 AND
 endif()
 
 # ------------------------------------------------------------------------------
+# r7 T7 CV 内参适配头测试（test_depth_backproject_cv）：depth_backproject_cv.h 的
+# 双向逐字段转换、往返一致、便捷重载与 engine 重载逐点一致、全 0 内参不产生脏值。
+#
+# 目录归属：被测头是 engine/core 的（include/engine/core/depth_backproject_cv.h），
+# 按 STANDARDS §4.3「层级镜像 include/src」放 tests/engine，不因它需要 CV 头就挪
+# 到 tests/cv——测试的归属由被测单元决定，不由链接面决定。
+#
+# 链接面：本 TU 必须看见 CV::CameraIntrinsics（定义在 CV/camera/camera_base.h）与
+# glm，故目标显式链接 mylib_CV（PUBLIC 传递 OpenCV include 路径与 glm 无关部分）
+# 并补 glm::glm。C8「engine 对 CV 零依赖」只约束 mylib_engine 库目标本身，不约束
+# 测试目标：mylib_engine 的 DEPENDS 与源文件一行不改，本头在库内不被编译。
+# 缺 CV 或 glm 时告警跳过（不阻断全仓配置，与 test_coordinate 的 glm 门禁同款）。
+# ------------------------------------------------------------------------------
+find_package(OpenCV QUIET)
+if(TARGET glm::glm AND TARGET mylib_CV AND OpenCV_FOUND)
+    mylib_add_executable(
+        NAME test_depth_backproject_cv
+        SOURCES test_depth_backproject_cv.cpp
+        DEPENDS CV debug_test
+    )
+    target_link_libraries(test_depth_backproject_cv PRIVATE glm::glm)
+    add_test(NAME test_depth_backproject_cv COMMAND test_depth_backproject_cv)
+else()
+    message(WARNING
+        "glm 或 OpenCV/mylib_CV 未齐备，engine T7 CV 内参适配头测试被跳过："
+        "tests/engine 不配置 test_depth_backproject_cv 目标。")
+endif()
+
+# ------------------------------------------------------------------------------
 # r6 模型层 T6 验收测试（test_model_dispatcher）：模型分发器 13 条基线用例 +
 # 第四轮 pmx 增补（单模型 / 目录组 / 中文路径 UTF-8 / 空目录组）。纯 CPU
 # （模型解析 + 缓存分发），无 SDL/GUI/GPU 门禁——与 r1–r2/r5 同款无条件配置。

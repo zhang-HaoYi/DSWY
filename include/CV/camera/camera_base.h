@@ -36,6 +36,65 @@
 
 namespace CV {
 
+// ========== 相机内参与深度单位（两个深度相机共用的公共类型） ==========
+
+/// 相机内参（针孔模型，像素单位）
+///
+/// 字段顺序、类型与默认值同 include/engine/core/depth_backproject.h 里的
+/// engine::core::camera_intrinsics 逐字段一致，二者由 engine 侧适配头
+/// depth_backproject_cv.h 以逐字段 operator= 互转，改动本结构时必须同步另一侧。
+///
+/// 注意两者类型名不同：CV 侧为新建类型，按规范用大驼峰；engine 侧
+/// engine::core::camera_intrinsics 属存量代码（已被 examples/Robot Control 使用），
+/// 按存量容忍原则保持蛇形不改，不要因对齐字段而把名字改成一致。
+struct CameraIntrinsics {
+    float fx = 0.0f;   ///< 焦距 x（像素）
+    float fy = 0.0f;   ///< 焦距 y（像素）
+    float cx = 0.0f;   ///< 主点 x（像素）
+    float cy = 0.0f;   ///< 主点 y（像素）
+    int   width = 0;   ///< 图像宽（像素）
+    int   height = 0;  ///< 图像高（像素）
+
+    /// 有效内参判定（尺寸与焦距均为正）
+    bool valid() const {
+        return width > 0 && height > 0 && fx > 0.0f && fy > 0.0f;
+    }
+};
+
+/// 深度图像单位（消费方据此解释 get_depth_image 的像素值）
+///
+/// 双目未标定时缓存里是视差（像素，无效哨兵 -1000.0f）；标定有效时与
+/// RealSense 都是公制米（CV_32FC1，无效哨兵 0.0f）。两种相机都必须让本
+/// 枚举与实际写入缓存的值严格一致。
+enum class DepthUnit {
+    disparity,  ///< 视差（像素单位，双目未标定时）
+    meters      ///< 公制深度（米）
+};
+
+/**
+ * @brief 视差 → 公制深度的唯一换算实现：Z(m) = fx * baseline_m / d
+ *
+ * 生产侧（StereoCamera::depth_compute_once 的逐像素换算）与单元测试共用本函数：
+ * 公式或无效判据只要写错一处，两侧同时暴露，不会出现"测试对着自写的参考实现
+ * 自说自话、生产公式改错却全绿"的假绿。
+ *
+ * 无效判据统一为 d <= 0：零视差与负视差都算不出距离（无穷远/负距离均无物理
+ * 意义），SGBM 与 GPU 路径共用的 -1000.0f 无效哨兵同样落在 d <= 0 内。无效
+ * 一律返回 0.0f——这是米制口径的无效值，与 RealSense 侧 SDK 的 Z16 原生 0 乘
+ * 出的 0.0f 同口径，两种相机的消费方都只需判 z > 0。
+ *
+ * 边界：baseline_m 或 fx 非正时本函数仍按公式返回（可能为负或 0），有效性由
+ * StereoCamera::stereo_calibration::valid() 在调用点前置把关，本函数不重复判。
+ *
+ * @param fx         单目内参焦距（像素）
+ * @param baseline_m 双目基线（米）
+ * @param disparity  视差（像素，无效哨兵 -1000.0f）
+ * @return 公制深度（米）；视差 d <= 0 时返回 0.0f
+ */
+inline float disparity_to_meters(float fx, float baseline_m, float disparity) {
+    return disparity > 0.0f ? fx * baseline_m / disparity : 0.0f;
+}
+
 /**
  * @class CameraBase
  * @brief 相机基类，提供相机操作的基本框架和通用功能
@@ -175,6 +234,35 @@ protected:
     virtual bool cap_ture_frame(cv::Mat& color, cv::Mat& depth) = 0;
 
     /**
+     * @brief 预览钩子，每帧在缓存更新之后、帧率控制之前被调用一次
+     *
+     * 这是留给派生类的扩展点：默认实现就是单窗显示彩色图（改造前
+     * cap_ture_loop 里的那段 imshow 块逐字迁入），因此不覆写的派生类
+     * （RgbCamera / StereoCamera）行为与改造前完全一致。
+     *
+     * 覆写契约：
+     *  - 由采集线程调用，与 cap_ture_frame 同线程，不可假定在 UI 线程；
+     *  - 是否显示由 m_show_flag 决定，实现应自行判断并保持 ESC 关窗语义
+     *    （destroyWindow + set_show(false)），否则用户无法关闭预览；
+     *  - 窗口名一律基于 m_window_name，避免多实例互相覆盖；
+     *  - 读取缓存需自行加锁：默认实现沿用改造前不加锁读 m_color_image 的
+     *    写法（既有行为，刻意不变），覆写方若需要一致性快照应自行加
+     *    m_color_mutex / m_depth_mutex；
+     *  - 本函数抛出的异常会逃出采集线程入口导致进程终止，覆写方需自行兜底。
+     */
+    virtual void on_preview() {
+        // 显示预览窗口
+        if (m_show_flag && !m_color_image.empty()) {
+            cv::imshow(m_window_name, m_color_image);
+            // 检查是否按下ESC键关闭窗口
+            if (cv::waitKey(1) == 27) {
+                cv::destroyWindow(m_window_name);
+                set_show(false);
+            }
+        }
+    }
+
+    /**
      * @brief 采集线程主循环
      * 
      * 持续采集图像，控制帧率，更新图像缓存，显示预览窗口。
@@ -207,15 +295,8 @@ protected:
                 std::swap(m_depth_image, depth); // 使用交换避免拷贝，提高性能
             }
 
-            // 显示预览窗口
-            if (m_show_flag && !m_color_image.empty()) {
-                cv::imshow(m_window_name, m_color_image);
-                // 检查是否按下ESC键关闭窗口
-                if (cv::waitKey(1) == 27) {
-                    cv::destroyWindow(m_window_name);
-                    set_show(false);
-                }
-            }
+            // 预览：交给虚钩子，默认实现即改造前的单窗 imshow 块
+            on_preview();
 
             // 帧率控制
             auto now = clock::now();

@@ -1,7 +1,7 @@
 # engine 分支开发手册
 
 > 适用范围：My_lib/include/engine/ + src/engine/（r1 坐标层 header-only；r2 上下文宿主层起建静态库 target `mylib_engine`；r3 ui 画布承接桥同编入 `mylib_engine`，需 SDL2 门禁；r4 注册表接线与主循环同编入 `mylib_engine`，起 DEPENDS +runtime；r5 ECS 组件全阶段——实体/存储/视图/系统调度 + `engine.ecs_world` 注册表条目，纯 CPU 无门禁）
-> 模块总数：20 个头文件（core/ 8、ecs/ 5、asset/model/ 7）加 1 个纯实现 TU，共 21 本模块手册。core 承担坐标口径、RHI 上下文共享、ui 画布承接、注册表接线、主循环与 T4 反哺的相机/取点/深度反投影口径；ecs 承担 Archetype/Chunk 数据、查询与系统调度；asset/model 承担 glTF/GLB、OBJ、PMX、STL 解析与模型缓存分发（STL 于 2 期 T1 升格为正式格式，`stl_model.h` 一头承载正式层与兼容层，手册数量不变）。
+> 模块总数：21 个头文件（core/ 9、ecs/ 5、asset/model/ 7）加 1 个纯实现 TU，共 22 本模块手册。core 承担坐标口径、RHI 上下文共享、ui 画布承接、注册表接线、主循环与 T4 反哺的相机/取点/深度反投影口径，T7 起另有 CV 内参适配层；ecs 承担 Archetype/Chunk 数据、查询与系统调度；asset/model 承担 glTF/GLB、OBJ、PMX、STL 解析与模型缓存分发（STL 于 2 期 T1 升格为正式格式，`stl_model.h` 一头承载正式层与兼容层，手册数量不变）。
 > 手册拆分方案：手册树镜像 include/engine/ 与 src/engine/；一个头文件对应一本同名 .md，无头文件的纯实现 TU 单独成册，导航见 §2.3。
 
 ## 目录
@@ -63,6 +63,7 @@ core/（include/engine/core/）：
 | core/orbit_camera.h | [core/orbit_camera.md](core/orbit_camera.md) | **T4 反哺**：orbit 相机控制器 `engine::core::orbit_camera`（orbit/zoom/pan/reset + view/projection/view_proj，pitch 夹紧 ±89°、yaw 归一），header-only |
 | core/pick_math.h | [core/pick_math.md](core/pick_math.md) | **T4 反哺**：视图取点纯数学 `intersect_plane_z` / `intersect_plane_z0` / `pick_on_plane`（复用 coordinate 的 `screen_to_ray`，double 复算回传 `plane_error`，§4.8 ≤ 1e-3 m），header-only |
 | core/depth_backproject.h | [core/depth_backproject.md](core/depth_backproject.md) | **T4 反哺**：深度图 → 点云反投影 `camera_intrinsics` + `backproject_pixel` / `backproject_depth`（ROS 光学系口径，无效值跳过、可 max_range/stride），header-only |
+| core/depth_backproject_cv.h | [core/depth_backproject_cv.md](core/depth_backproject_cv.md) | **T7**：CV 内参适配层 `to_engine_intrinsics` / `to_cv_intrinsics` + 吃 `CV::CameraIntrinsics` 的 `backproject_depth` 重载；`__has_include` 守卫保 engine 对 CV 零依赖，CV 缺席时整层裁掉，header-only |
 
 ecs/（include/engine/ecs/）：
 
@@ -116,6 +117,7 @@ asset/model/（include/engine/asset/model/）：
 | tests/engine/test_ui_canvas_bridge.cpp | r3 验收测试 | 3 用例：链路建立 + r2 宿主衔接如实断言（`is_hosted==false`、共存计数 0、关窗物理池归零）/ GL 91 帧像素断言（渐变 + 逐帧变色 + BMP 截图）/ DX12 链路冒烟（定性更正见 core/ui_canvas_bridge.md §6.2） |
 | tests/engine/test_engine_runtime.cpp | r4 验收测试 | 9 用例 + 真空 0/9：注册幂等不覆盖（计数 creator 钉死）/ 条目创建与 names / 宿主条目激活与观测面委托断言 / 渲染条目初始态 / 8 回调并行 ≥2 线程 / load_async 结果取回 / 内存令牌分配写读回与超预算拒绝 / 线程池两态生命周期 / 宿主认领正反路径（清单见 core/engine_registry.md §6 与 core/engine_loop.md §6） |
 | tests/engine/test_ecs.cpp | r5 验收测试 | 8 用例 + 真空 0/8：实体生命周期/代数防悬挂 / 组件迁移与回填 / 桶分组 / 多组件视图 / 10 万实体规模冒烟 / 系统稳定序执行 / loop 帧打通 / `engine.ecs_world` 注册表条目（幂等 + 实例隔离 + 未登记名 `not_found`），纯 CPU 无门禁 |
+| tests/engine/test_depth_backproject_cv.cpp | T7 验收测试 | 5 用例：CV→engine 六字段搬运 / engine→CV 六字段搬运 / 双向往返一致 / 便捷重载与 engine 重载逐点一致（含 max_range 与 stride_px 转发）/ 全 0 内参不产生脏值。**链接 mylib_CV**（需 `CV::CameraIntrinsics` 与 glm）；C8 只约束 `mylib_engine` 库本身，不约束测试目标 |
 
 r1 坐标层仍为 header-only（不建 target、编译不产生链接产物）；r2 起本分支产出静态库 `mylib_engine`。
 
@@ -144,6 +146,7 @@ r1 坐标层仍为 header-only（不建 target、编译不产生链接产物）�
 | [core/orbit_camera.md](core/orbit_camera.md) | T4 orbit 相机：状态口径、orbit/zoom/pan 数学、矩阵产出与拾取衔接 |
 | [core/pick_math.md](core/pick_math.md) | T4 取点纯数学：射线/平面求交、`plane_error` 精度口径（≤ 1e-3 m）、§4.8 边界 |
 | [core/depth_backproject.md](core/depth_backproject.md) | T4 深度反投影：针孔内参、光学系坐标口径、无效值与采样步长 |
+| [core/depth_backproject_cv.md](core/depth_backproject_cv.md) | T7 CV 内参适配层：双向转换函数、`__has_include` 守卫与 C8 零依赖、为何不用 `operator=`、逐字段拷贝理由 |
 | [asset/model/stl_model.md](asset/model/stl_model.md) | STL 解析两代接口：`stlDocument`/`parse_stl`/`stlModel`（2 期 T1 正式层）+ 兼容层、byte_size 口径、识别规则、资产来源与许可 |
 
 ## 3 文件引入方式
@@ -203,6 +206,7 @@ ecs/world.h
 #include <engine/core/orbit_camera.h>            // T4 orbit 相机（header-only，链 glm::glm）
 #include <engine/core/pick_math.h>               // T4 视图取点纯数学（header-only，链 glm::glm）
 #include <engine/core/depth_backproject.h>       // T4 深度→点云反投影（header-only，链 glm::glm）
+#include <engine/core/depth_backproject_cv.h>    // T7 CV 内参适配（header-only；CV 头在场时才提供转换函数）
 #include <engine/asset/model/stl_model.h>        // STL 正式层 + 兼容层（2 期 T1；**须链 mylib_engine**）
 ```
 
@@ -529,6 +533,7 @@ ctest `tests/engine` **6/6 全过**（游戏引擎基建 r1–r5 全阶段收口
 | `test_ui_canvas_bridge` | 3 | r3 承接桥 |
 | `test_engine_runtime` | 9 | r4 注册表 + 主循环（真空 0/9；纯 CPU 路径真跑不真空） |
 | `test_ecs` | 8 | r5 ECS 全阶段（实体/存储/视图/系统调度/注册表条目；真空 **0/8**，ctest 编号 **#251**，ctest 总量 **251**） |
+| `test_depth_backproject_cv` | 5 | T7 CV 内参适配头（双向转换/往返/重载一致/全 0 内参；ctest 编号 **#314**，全绿 5/5） |
 
 质量门：r4 轮 PASS-with-fixes（1×P1 宿主认领归属 + 5×P2）→ 修复轮 6 项全闭环；r5.3 质量轮闭环后，r5.4 注册表接线 + 文档收口轮实测 `test_ecs` **8/8**、r1–r4 回归 **5/5**，注册表新增条目未破坏 r4 幂等/names 断言。挂账（如实）：① runtime `TypeRegistry` 无类型指纹、同名冲突靠 `engine.` 前缀规避（runtime 改动另轮）；② `engineLoop` start/stop 外部串行口径；③ `transform_node` 反向 yaw 已知偏差（r1 记录，留待适配层）；④ ECS 的 `exclude`/`any` 修饰词、并行 system 调度、空桶回收、场景树迁移均为后续轮次（接口/结构位已预留，不锁死设计）。
 
