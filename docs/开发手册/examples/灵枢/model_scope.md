@@ -1,0 +1,58 @@
+# examples / 灵枢 · model_scope —— 魔搭搜索与下载分册
+
+> **定位**：魔搭（ModelScope）免鉴权公开 API 的纯 C++ 客户端，与下载完整性三层策略（方案 0.4）。
+> 模块文件：`examples/灵枢/src/model_scope/model_scope_client.h/.cpp`、`http_fetch.h/.cpp`、`chunked_decode.h`、`sha256.h/.cpp`
+> 职责：搜索 / 详情 / 文件清单 / 下载；chunked 应用侧解码；SHA-256 完整性复核。
+> 交叉：命令路由 [commands.md](./commands.md)；人读排版 [roles.md](./roles.md)。
+
+## 目录
+
+- [1 实测端点与样例](#1-实测端点与样例)
+- [2 下载完整性三层策略（方案 0.4）](#2-下载完整性三层策略方案-04)
+- [3 安装落盘口径](#3-安装落盘口径)
+- [4 测试与易错点](#4-测试与易错点)
+
+## 1 实测端点与样例
+
+（2026-12-03 实测，全程免鉴权，无 python 运行时依赖）
+
+| 用途 | 方法与路径 | 响应特征 |
+|------|-----------|----------|
+| 搜索 | PUT /api/v1/dolphin/models | 200，chunked，正文约 20KB；命中在 Data.Model.Models[]，总数在 Data.Model.TotalCount |
+| 详情 | GET /api/v1/models/{namespace}/{name} | 200，chunked；字段在 Data（Path/Name/ChineseName/License/Downloads/StorageSize/Description） |
+| 文件清单 | GET /api/v1/models/{ns}/{name}/repo/files?Revision=master&Root= | 200，chunked；条目在 Data.Files[]（Path/Size/Sha256/Type），Type=blob 为文件、tree 为目录 |
+| 小文件下载 | GET /models/{ns}/{name}/resolve/master/{path} | 200 直出，带 Content-Length |
+| LFS 文件下载 | 同上 | 302 到 cdn-lfs-cn-*.modelscope.cn 签名 URL，匿名可用；应用侧追重定向后落盘 |
+
+搜索请求体样例：`{"PageSize":2,"PageNumber":1,"SortBy":"Default","Target":"","SingleCriterion":[],"Name":"Qwen2.5-0.5B-Instruct"}`。
+
+核心 API（model_scope_client.h）：
+
+| API | 说明 |
+|-----|------|
+| `list_repo_files(repo_id, out, error)` | 文件清单；repo_id 形态 `命名空间/名称` |
+| `fetch_detail(repo_id, out, error)` | 远端详情 |
+| `model_dir_name(repo_id)`（static） | 仓库 id → 安装目录相对路径（T9 两层口径：`org/name` 保持一层发布者一层模型，与 LM Studio 落盘同构；推翻旧单层下划线口径） |
+| `resolve_install_dir(models_dir_utf8, repo_id, …)`（static） | 在 models_dir 下拼两层 发布者/模型 目录并校验合法性 |
+| `is_full_repo_id(repo_id)`（static） | 不含斜杠视为裸名，需搜索取首条补全命名空间 |
+
+## 2 下载完整性三层策略（方案 0.4）
+
+矛盾点背景：库 `http_client` 只按 Content-Length 读、只读首个 4096 缓冲，chunked 响应根本下不完整——**库缺陷本体不修**，规避全部落在灵枢应用层：
+
+1. **首选流式下载**：库 `http_client::download(url, path, progress)`（数据集图像批量下载先例）；3xx 由应用侧追重定向（库不跟随）。
+2. **chunked 应用侧解码**：响应头含 `Transfer-Encoding: chunked`（或无 Content-Length）时，按 `chunked_decode.h` 增量状态机解码后落盘——不改库、不改网关。
+3. **完整性断言**：带 Content-Length 时落盘字节数须精确相等；chunked 路径断言解码累计自洽且 >0；魔搭给 Sha256 字段时用 `sha256.cpp` 逐文件哈希复核。任一步失败删残文件并报错，绝不静默交付截断文件。
+
+## 3 安装落盘口径
+
+- 落盘：`models_dir/<发布者>/<模型名>/<仓库相对路径>`（两层，与 LM Studio 同构）。
+- 安装清单过滤（`filter_install_files`，质量轮挂账修复）：仅装 `.gguf` 文件（大小写不敏感，全部量化变体）与仓库根级 1MB 内元数据小文件（config.json/README.md/LICENSE/tokenizer 配置等）；其余（深层重复 LICENSE、无关 md、杂项、超阈值根级文件）跳过，result 的 skipped/skipped_count 回传清单，人读排版显示「已跳过 N 个非模型文件」。
+- 回滚：install 失败时回滚本轮已写文件与空目录。
+- `--install` 裸名先搜索取首条补全命名空间再落盘。
+
+## 4 测试与易错点
+
+- 覆盖钉在 `tests/ling_shu/test_lingshu_model_scope.cpp`：chunked 解码正确性与截断断言删残（0.4）/ SHA-256 已知向量 / 搜索清单详情响应解析（录制样例 fixture）/ install 路径解析。
+- 易错点：GitHub 通道与魔搭通道的取回策略不同——GitHub 专用取回**不发 Connection: close**（发则 GitHub 改 chunked 且 schannel 报 missing close_notify 截断）；魔搭链路 fetch_body 不动该口径。
+- 网络库依赖：本模块链 `mylib_network`（http_client）；`mylib_network` 目标未定义时 `test_lingshu_model_scope` 整体跳过构建（告警不判失败）。

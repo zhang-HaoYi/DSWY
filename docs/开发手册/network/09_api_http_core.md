@@ -54,6 +54,36 @@ public:
 4. 执行 TLS 握手
 5. 后续 `send`/`receive` 自动通过 SSL 通道
 
+### SSL 逐帧日志门控
+
+`http_connection` 的 SSL 收发路径原有三条逐帧 `MES::_log` 日志（每次 send/recv 都写盘），
+在高频收发场景会形成日志洪峰。`MES::_log` 属「过滤但落盘」级别，无法用全局
+`MES::set_log_enable` 关闭（会误伤所有正常 log）。为此新增独立门控开关，默认关闭。
+
+| 项 | 说明 |
+|---|---|
+| 命名空间 | `network::http::ssl_frame_log` |
+| 接口 | `bool is_enabled()` / `void set_enabled(bool)` |
+| 内部开关 | `inline bool g_enabled`（默认 `false`） |
+| 懒求值宏 | `NETWORK_SSL_FRAME_LOG(expr)`，关闭态 `expr` 整段不求值 |
+| 默认 | 关闭（不改变现有行为，消除逐帧写盘洪峰） |
+| 受影响日志 | `<SSL> Send ...`、`... Waiting to receive ...`、`<SSL> Receive result=...` |
+| 错误可观测性 | 接收失败（`received < 0`）保留一条 `_err` 精简错误日志，不在洪峰路径 |
+
+开启方式（显式，推荐在需要排查 SSL 帧级问题时临时开启）：
+
+```cpp
+#include "network/core/http_connection.hpp"
+
+network::http::ssl_frame_log::set_enabled(true);   // 开启逐帧日志
+// ... 收发操作，三条 <SSL> 帧日志以 _log 写出 ...
+network::http::ssl_frame_log::set_enabled(false);  // 排查完毕关闭
+```
+
+降噪收益：关闭态下 `std::to_string` 拼接与 `print` 调用都不发生（宏的 `if` 体内
+才求值），SSL 高频 recv 不再每条写盘；错误分支仍保留一条 `_err`，失败可观测性不受影响。
+单测见 `tests/network/test_ssl_frame_log.cpp`（默认关闭、get/set 往返、懒求值、两态输出）。
+
 ### http_connection_pool
 
 ```cpp

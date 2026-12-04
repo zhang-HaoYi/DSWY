@@ -154,8 +154,8 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
 
 - 一律 argv 数组（`comm::ProcessPipe`），**禁止** `comm::shell()`/文本行拼接/`popen`/`fgets`；
   唯一例外：测试程序启动 ffmpeg 解码子进程（库侧 `ProcessPipe::start()` 启动 ffmpeg 会挂起），
-  改由 `tests/communication/adb/adb_decode_pipe.hpp` 内 `child_pipe` 直连 `CreateProcessW` 三管道
-  （观看程序 `adb_stream_viewer.cpp` 与综合 demo `adb_demo.cpp` 共用该头）；
+  改由 `examples/手机管理/phone_pipe.hpp` 内 `child_pipe` 直连 `CreateProcessW` 三管道
+  （手机管理主程序 `phone` 解码 H.26x 时使用）；
 - `shell`/`exec_out`/`exec_in` 逐项拒绝 NUL/CR/LF/控制字符，逐项做设备侧 POSIX 单引号转义，单条命令 ≤ 64 KiB；
 - `shell_raw` 是唯一原样入口，双开关 + 审计日志（`MES::_log`）；
 - 二进制流走 `exec-out`，持久 shell 剥离 `\r`、设备侧 stderr 重定向，不假设干净输出；
@@ -181,10 +181,16 @@ C5 envelope（小端）：`[version:u8][seq:u32][timestamp_us:u64][length:u32][p
   `adb_device_gate.real_device_whitelist` 守门（不读环境变量、不触碰设备）。
 - **设备用例清单**：`adb_stream.device_screenrecord_smoke` / `adb_stream.device_png_cache_and_restart`、
   `adb_touch.device_touch_smoke`、`adb_ui.device_dump_smoke`、`adb_facade.device_session_smoke`；能力不足时 SKIP 并写明原因。
-- **综合 demo**（`tests/communication/adb/adb_demo.cpp`，人工辅助，不纳入 ctest）：
+- **手机管理主程序**（`examples/手机管理/main.cpp`，目标 `phone`，人工辅助，不纳入 ctest）：
   `--list` 列当前设备（serial/state/model/transport）、`--showscreen <serial> [auto|h264|h265|png]` 实时显示
   （`--duration-sec <n>` 到时自动退出，`q`/ESC 随时退出）、`--help` 打印命令格式/参数/示例；无参数等价 `--help`。
-  解码管线与观看程序共用 `adb_decode_pipe.hpp`；输出目录同观看程序：`build/tests/<CONFIG>/communication/adb/`。
+  `--show <serial>` 是 `--showscreen` 的等价写法；`--show <分辨率>` 接在显示命令之后，指定**显示尺寸**
+  （`720p` / `1080p` 横竖随帧朝向自适应，或 `<宽>:<高>` 显式尺寸，帧等比缩放到该尺寸后再显示，不改变采集尺寸）。
+  解码管线在 `phone_pipe.hpp`；输出目录 `build/bin/<CFG>/手机管理/`（依赖复制到同目录 `bin/ADB`、`bin/FFMPEG`）。
+  依赖可执行文件查找顺序：显式参数 `--adb`/`--ffmpeg` > 程序位置/bin/<名称>/<exe>
+  > 程序位置/res/bin/<名称>/<exe> > 环境变量 `MYLIB_ADB_PATH`/`MYLIB_FFMPEG_PATH` > PATH；
+  「程序位置」由 file 模块解析真实 exe 路径，与当前工作目录无关。控制台输出统一走 message
+  （`MES::get_console().set_console_utf8()` + `print`），直接 `std::cout` 中文在 Windows 控制台会乱码。
   - **采集尺寸 / 显示比例自适应横竖屏**（demo 与观看程序同口径）：采集尺寸取设备当前显示几何
     （`dumpsys window displays` 的 `cur=WxH`）的同朝向等比缩小版——竖屏 720×1280、横屏 1280×720，长边 1280。
     不再固定 720×1280：`screenrecord --size` 在进程生命周期内固定，设备旋转后系统会把内容缩放后信箱化

@@ -9,3 +9,5 @@ add_subdirectory(ffmpeg)    # FFmpeg封装
 add_subdirectory(whisper)   # Whisper语音识别
 add_subdirectory(docker)    # Docker IPC子模块
 add_subdirectory(adb)       # Android adb 子模块（传输层/协议层/上层门面）
+add_subdirectory(git)       # git 通讯子模块（clone/pull 子集，独立目标 mylib_communication_git）
+add_subdirectory(llama)     # llama 子模块（llama-server 生命周期 + HTTP 接口，独立目标 mylib_communication_llama）

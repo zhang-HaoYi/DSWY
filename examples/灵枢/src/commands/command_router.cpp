@@ -1,0 +1,510 @@
+/**
+ * @file command_router.cpp
+ * @brief 后端命令路由实现：set（原子写 config）/ list（扫模型目录两层口径）/
+ *        show（本地+魔搭详情）/ search（魔搭搜索 / 字面量 llama 走 GitHub releases）/
+ *        install（魔搭三层策略下载 / 字面量 llama 走 clone 构建）/ llama（版本/路径/构建状态推断）。
+ *
+ * 分工边界（方案 0.3）：本文件是后端职责 3/4；魔搭链路经 model_scope 客户端与
+ * http_fetch 下载层（0.4 三层策略），llama 链路经 llama_repo 客户端（T6）。
+ * T9 裁定：list/show 扫描改两层口径（发布者/模型，LM Studio 同构），
+ * install 落盘同改两层；首次执行时自动生成默认 config.json。
+ * C10：本 TU 只包含 parser/json/json_value.h，不与 json_parser.h 混包含。
+ * 运行期日志走 MES（常驻后端请求线程，role_server 已初始化日志管理器）。
+ */
+
+#include "commands/command_router.h"
+
+#include <algorithm>
+#include <system_error>
+
+#include "commands/model_cache.h"
+#include "commands/model_inventory.h"
+#include "config/lingshu_config.h"
+#include "config/path_text.h"
+#include "llama_repo/llama_repo_client.h"
+#include "message/print.hpp"
+#include "model_scope/http_fetch.h"
+#include "model_scope/model_scope_client.h"
+#include "parser/json/json_value.h"  // C10：仅此 JSON 头
+
+namespace fs = std::filesystem;
+
+namespace lingshu {
+namespace {
+
+/// 成功结果（data 为 JSON 文本）
+CommandResult ok(parser::json::json_value data) {
+    CommandResult r;
+    r.code = 0;
+    r.data = data.serialize();
+    return r;
+}
+
+/// 失败结果
+CommandResult fail(int code, std::string message) {
+    CommandResult r;
+    r.code = code;
+    r.error = std::move(message);
+    return r;
+}
+
+/// 业务命令路径的 config 就绪（T9：首次执行自动生成默认 config.json，失败不阻断用默认值）
+LingshuConfig load_config_with_auto_generate(const fs::path& exe_dir) {
+    std::string gen_error;
+    ensure_default_config(exe_dir, gen_error);
+    return load_config(exe_dir);
+}
+
+/// long long 数值写入 JSON（数字以 double 存储，2^53 内精确；serialize 按整数打印）
+parser::json::json_value json_ll(long long value) {
+    return parser::json::json_value(static_cast<double>(value));
+}
+
+/// 搜索条目 -> JSON 对象
+parser::json::json_value summary_to_json(const ModelSummary& summary) {
+    parser::json::json_value::object_type obj;
+    obj["id"] = parser::json::json_value(summary.id);
+    obj["path"] = parser::json::json_value(summary.path);
+    obj["name"] = parser::json::json_value(summary.name);
+    obj["chinese_name"] = parser::json::json_value(summary.chinese_name);
+    obj["downloads"] = json_ll(summary.downloads);
+    obj["license"] = parser::json::json_value(summary.license);
+    return parser::json::json_value(std::move(obj));
+}
+
+/// 把裸名解析为完整 repo_id（含斜杠直接用；否则魔搭搜索取首条；失败写 error）
+bool resolve_repo_id(const std::string& raw_name, std::string& repo_id, std::string& error) {
+    if (raw_name.empty()) {
+        error = "模型名称为空";
+        return false;
+    }
+    if (ModelScopeClient::is_full_repo_id(raw_name)) {
+        repo_id = raw_name;
+        return true;
+    }
+    ModelScopeClient client;
+    std::vector<ModelSummary> hits;
+    long long total = 0;
+    if (!client.search(raw_name, 10, hits, total, error)) {
+        error = "裸名解析失败（魔搭搜索）： " + error;
+        return false;
+    }
+    if (hits.empty()) {
+        error = "魔搭无名为 " + raw_name + " 的公开模型";
+        return false;
+    }
+    repo_id = hits[0].id;
+    return true;
+}
+
+/// --set：k=v 对写入 config.json（原子写，见 lingshu_config）
+CommandResult do_set(const std::vector<std::string>& args, const fs::path& exe_dir) {
+    if (args.empty()) {
+        return fail(1, "set 缺少 k=v 参数");
+    }
+    std::vector<std::pair<std::string, std::string>> kvs;
+    for (const std::string& item : args) {
+        const std::size_t eq = item.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            return fail(1, "set 参数须为 k=v 形式（收到 " + item + "）");
+        }
+        // T9 键归一展示：models 别名归一为 models_dir（与写入侧同一口径）
+        std::string key = item.substr(0, eq);
+        if (key == "models") {
+            key = "models_dir";
+        }
+        kvs.emplace_back(key, item.substr(eq + 1));
+    }
+    std::string error;
+    if (!write_config_pairs(exe_dir, kvs, error)) {
+        return fail(1, "set 写入失败：" + error);
+    }
+    parser::json::json_value::object_type data;
+    parser::json::json_value::array_type written;
+    for (const auto& kv : kvs) {
+        written.emplace_back(kv.first + "=" + kv.second);
+    }
+    data["written"] = parser::json::json_value(std::move(written));
+    data["config"] = parser::json::json_value(to_utf8(config_file_path(exe_dir)));
+    return ok(parser::json::json_value(std::move(data)));
+}
+
+/// --list：列已安装模型。常驻后端（cache 非空）读缓存结果（T9 定期增量扫描的
+/// 消费端）；直连场景（cache 为空）退化为现扫现答。目录不存在 = 空列表，不算错。
+/// T9 两层口径：一层目录（自家旧安装）直接列名；发布者/模型 两层复合名列出。
+CommandResult do_list(const fs::path& exe_dir, ModelCache* cache) {
+    if (cache != nullptr) {
+        const std::vector<InstalledModel> cached = cache->list();
+        parser::json::json_value::array_type names;
+        parser::json::json_value::array_type kinds;
+        for (const InstalledModel& model : cached) {
+            names.emplace_back(model.name);
+            kinds.emplace_back(model.two_level ? "two_level" : "one_level");
+        }
+        const LingshuConfig cfg = load_config_with_auto_generate(exe_dir);
+        parser::json::json_value::object_type data;
+        data["models"] = parser::json::json_value(std::move(names));
+        data["kinds"] = parser::json::json_value(std::move(kinds));
+        data["models_dir"] = parser::json::json_value(cfg.models_dir);
+        data["from_cache"] = parser::json::json_value(true);
+        return ok(parser::json::json_value(std::move(data)));
+    }
+
+    const LingshuConfig cfg = load_config_with_auto_generate(exe_dir);
+    std::vector<InstalledModel> models;
+    scan_installed_models(cfg.models_dir, models);
+
+    parser::json::json_value::array_type names;
+    parser::json::json_value::array_type kinds;  // one_level / two_level 展示来源列
+    for (const InstalledModel& model : models) {
+        names.emplace_back(model.name);
+        kinds.emplace_back(model.two_level ? "two_level" : "one_level");
+    }
+    parser::json::json_value::object_type data;
+    data["models"] = parser::json::json_value(std::move(names));
+    data["kinds"] = parser::json::json_value(std::move(kinds));
+    data["models_dir"] = parser::json::json_value(cfg.models_dir);
+    return ok(parser::json::json_value(std::move(data)));
+}
+
+/// --show：本地目录扫描能给的详情 + 对应 llama 运行配置占位（T6 补全）。
+/// T9 两层口径：复合名（发布者/模型）与裸名（自家单层目录）都能定位模型目录。
+CommandResult do_show(const std::vector<std::string>& args, const fs::path& exe_dir) {
+    if (args.size() != 1 || args[0].empty()) {
+        return fail(1, "show 需要且仅需要一个模型名称");
+    }
+    const LingshuConfig cfg = load_config_with_auto_generate(exe_dir);
+    // T9 定位口径：先按安装落盘口径（两层 发布者/模型 或裸名单层）拼路径；
+    // 裸名再回退一层复合名直查（用户可能只给模型段名）。
+    const std::string rel_path = ModelScopeClient::model_dir_name(args[0]);
+    const fs::path root = path_from_utf8(cfg.models_dir);
+    fs::path model_dir = rel_path.empty() ? root : root / path_from_utf8(rel_path);
+    std::error_code exists_ec;
+    bool exists = fs::is_directory(model_dir, exists_ec) && !exists_ec;
+    if (!exists && args[0].find('/') == std::string::npos && !rel_path.empty()) {
+        // 裸名回退：扫两层找 展示名或模型段 命中（自家一层目录名 / 发布者/模型 的模型段）
+        std::vector<InstalledModel> models;
+        scan_installed_models(cfg.models_dir, models);
+        for (const InstalledModel& model : models) {
+            const std::size_t slash = model.name.find('/');
+            const std::string bare = slash == std::string::npos
+                                         ? model.name
+                                         : model.name.substr(slash + 1);
+            if (model.name == args[0] || bare == args[0]) {
+                model_dir = path_from_utf8(model.dir_utf8);
+                exists = true;
+                break;
+            }
+        }
+    }
+
+    parser::json::json_value::object_type data;
+    data["name"] = parser::json::json_value(args[0]);
+    data["models_dir"] = parser::json::json_value(cfg.models_dir);
+
+    std::error_code ec;
+    const bool dir_exists = fs::is_directory(model_dir, ec) && !ec;
+    const bool show_exists = exists && dir_exists;
+    data["exists"] = parser::json::json_value(show_exists);
+    if (show_exists) {
+        data["path"] = parser::json::json_value(to_utf8(model_dir));
+        // 目录内文件清单（一层扫描，按文件名排序）
+        parser::json::json_value::array_type files;
+        std::vector<std::string> sorted;
+        std::error_code iter_ec;
+        for (const auto& entry : fs::directory_iterator(model_dir, iter_ec)) {
+            if (iter_ec) {
+                break;
+            }
+            std::error_code type_ec;
+            if (entry.is_regular_file(type_ec)) {
+                sorted.push_back(to_utf8(entry.path().filename()));
+            }
+        }
+        std::sort(sorted.begin(), sorted.end());
+        for (std::string& f : sorted) {
+            files.emplace_back(std::move(f));
+        }
+        data["files"] = parser::json::json_value(std::move(files));
+    }
+
+    // llama 运行配置（T6）：基于安装状态生成模型路径 + llama-server 启动参数建议
+    LlamaInstallInfo llama_info;
+    inspect_llama(exe_dir, llama_info);
+    parser::json::json_value llama_cfg;
+    try {
+        llama_cfg = parser::json::json_value::parse(make_llama_run_config(
+            to_utf8(model_dir.empty() ? path_from_utf8(cfg.models_dir) : model_dir), llama_info));
+    } catch (...) {
+        llama_cfg = parser::json::json_value();
+    }
+    data["llama_run_config"] = std::move(llama_cfg);
+
+    // ---- 魔搭远端详情（T5）：裸名先搜索解析；失败不拖垮本地详情 ----
+    std::string repo_id;
+    std::string repo_error;
+    if (resolve_repo_id(args[0], repo_id, repo_error)) {
+        data["repo_id"] = parser::json::json_value(repo_id);
+        ModelScopeClient client;
+        RemoteDetail remote;
+        if (client.fetch_detail(repo_id, remote, repo_error)) {
+            parser::json::json_value::object_type remote_obj;
+            remote_obj["id"] = parser::json::json_value(remote.id);
+            remote_obj["chinese_name"] = parser::json::json_value(remote.chinese_name);
+            remote_obj["license"] = parser::json::json_value(remote.license);
+            remote_obj["downloads"] = json_ll(remote.downloads);
+            remote_obj["storage_size"] = json_ll(remote.storage_size);
+            remote_obj["description"] = parser::json::json_value(remote.description);
+            data["remote"] = parser::json::json_value(std::move(remote_obj));
+        } else {
+            data["remote_error"] = parser::json::json_value("魔搭详情获取失败：" + repo_error);
+        }
+    } else {
+        data["repo_id"] = parser::json::json_value(args[0]);
+        data["remote_error"] = parser::json::json_value("魔搭解析失败：" + repo_error);
+    }
+
+    // 本地模型不存在且远端也拿不到：视为业务失败
+    const bool has_remote = data.find("remote") != data.end();
+    if (!show_exists && !has_remote) {
+        return fail(1, "本地未安装且魔搭远端不可达：" + args[0]);
+    }
+    return ok(parser::json::json_value(std::move(data)));
+}
+
+/// --search：魔搭搜索列模型（0.1 #6 的模型部分；字面量 llama 走 GitHub，属 T6）
+CommandResult do_search(const std::vector<std::string>& args) {
+    if (args.size() != 1 || args[0].empty()) {
+        return fail(1, "search 需要且仅需要一个模型名称关键字");
+    }
+    if (args[0] == "llama") {
+        std::vector<LlamaRelease> releases;
+        int rate_remaining = -1;
+        std::string error;
+        if (!fetch_llama_releases(10, releases, rate_remaining, error)) {
+            return fail(1, "GitHub releases 搜索失败：" + error);
+        }
+        parser::json::json_value::object_type data;
+        data["source"] = parser::json::json_value("github");
+        data["repo"] = parser::json::json_value("ggml-org/llama.cpp");
+        data["rate_remaining"] = json_ll(rate_remaining);
+        parser::json::json_value::array_type items;
+        for (const LlamaRelease& release : releases) {
+            parser::json::json_value::object_type obj;
+            obj["tag_name"] = parser::json::json_value(release.tag_name);
+            obj["name"] = parser::json::json_value(release.name);
+            obj["draft"] = parser::json::json_value(release.draft);
+            obj["prerelease"] = parser::json::json_value(release.prerelease);
+            obj["published_at"] = parser::json::json_value(release.published_at);
+            parser::json::json_value::array_type assets;
+            for (const LlamaReleaseAsset& asset : release.assets) {
+                parser::json::json_value::object_type a;
+                a["name"] = parser::json::json_value(asset.name);
+                a["size"] = json_ll(asset.size);
+                a["browser_download_url"] = parser::json::json_value(asset.browser_download_url);
+                assets.emplace_back(std::move(a));
+            }
+            obj["assets"] = parser::json::json_value(std::move(assets));
+            items.emplace_back(std::move(obj));
+        }
+        data["releases"] = parser::json::json_value(std::move(items));
+        return ok(parser::json::json_value(std::move(data)));
+    }
+    ModelScopeClient client;
+    std::vector<ModelSummary> models;
+    long long total = 0;
+    std::string error;
+    if (!client.search(args[0], 10, models, total, error)) {
+        return fail(1, "魔搭搜索失败：" + error);
+    }
+    parser::json::json_value::object_type data;
+    data["query"] = parser::json::json_value(args[0]);
+    data["total_count"] = json_ll(total);
+    parser::json::json_value::array_type items;
+    for (const ModelSummary& m : models) {
+        items.emplace_back(summary_to_json(m));
+    }
+    data["models"] = parser::json::json_value(std::move(items));
+    return ok(parser::json::json_value(std::move(data)));
+}
+
+/// --install：按 0.4 三层策略把魔搭仓库下载到 config models/ 所指路径（0.1 #7 模型部分）
+CommandResult do_install(const std::vector<std::string>& args, const fs::path& exe_dir) {
+    // --install llama --update：CLI 把 --update 作为附加 token 经 args 透传，此处剥离并置位。
+    // 仅允许一个可选 token，且值须为 --update；其余形态按参数错误 1 处理。
+    bool allow_update = false;
+    std::vector<std::string> install_args = args;
+    if (!install_args.empty() && install_args.back() == "--update") {
+        allow_update = true;
+        install_args.pop_back();
+    }
+    if (install_args.size() != 1 || install_args[0].empty()) {
+        return fail(1, "install 需要且仅需要一个模型名称");
+    }
+    if (allow_update && install_args[0] != "llama") {
+        return fail(2, "--update 只允许与 --install llama 同现");
+    }
+    if (install_args[0] == "llama") {
+        LlamaInstallResult result;
+        std::string error;
+        if (!install_llama(exe_dir, allow_update, result, error)) {
+            return fail(1, "llama.cpp 安装失败：" + error);
+        }
+        parser::json::json_value::object_type data;
+        data["source_dir"] = parser::json::json_value(result.source_dir);
+        data["bin_dir"] = parser::json::json_value(result.bin_dir);
+        data["cloned"] = parser::json::json_value(result.cloned);
+        data["pulled"] = parser::json::json_value(result.pulled);
+        data["built"] = parser::json::json_value(result.built);
+        data["already_installed"] = parser::json::json_value(result.already_installed);
+        data["version"] = parser::json::json_value(result.version);
+        data["version_source"] = parser::json::json_value(result.version_source);
+        parser::json::json_value::array_type artifacts;
+        for (const std::string& name : result.copied_artifacts) {
+            artifacts.emplace_back(name);
+        }
+        data["copied_artifacts"] = parser::json::json_value(std::move(artifacts));
+        data["git_log"] = parser::json::json_value(result.git_log);
+        data["build_log"] = parser::json::json_value(result.build_log);
+        return ok(parser::json::json_value(std::move(data)));
+    }
+
+    std::string repo_id;
+    std::string error;
+    if (!resolve_repo_id(install_args[0], repo_id, error)) {
+        return fail(1, error);
+    }
+
+    const LingshuConfig cfg = load_config_with_auto_generate(exe_dir);
+    std::string install_dir_utf8;
+    if (!ModelScopeClient::resolve_install_dir(cfg.models_dir, repo_id, install_dir_utf8,
+                                               error)) {
+        return fail(1, "安装目录解析失败：" + error);
+    }
+    const fs::path install_dir = path_from_utf8(install_dir_utf8);
+
+    ModelScopeClient client;
+    std::vector<RepoFile> files;
+    if (!client.list_repo_files(repo_id, files, error)) {
+        return fail(1, "获取文件清单失败：" + error);
+    }
+    // 质量轮挂账项修复：全仓库落盘体积失控（单模型拉下全部量化变体约 2.7GB），
+    // 按 .gguf + 根级小文件过滤；跳过清单回传 result（人读排版显示跳过计数）。
+    std::vector<std::string> skipped_files;
+    files = filter_install_files(files, skipped_files);
+    if (files.empty()) {
+        return fail(1, "魔搭仓库无 .gguf 模型文件可安装: " + repo_id);
+    }
+
+    std::error_code ec;
+    fs::create_directories(install_dir, ec);
+    if (ec) {
+        return fail(1, "创建安装目录失败（" + install_dir_utf8 + "）：" + ec.message());
+    }
+
+    long long bytes_total = 0;
+    std::vector<fs::path> downloaded_paths;  // 本轮已写文件，失败时回滚删除
+    for (const RepoFile& file : files) {
+        // 本地路径 = 安装目录 / 仓库内相对路径（子目录按需创建）
+        const fs::path local = install_dir / path_from_utf8(file.path);
+        const fs::path parent = local.parent_path();
+        if (!parent.empty()) {
+            fs::create_directories(parent, ec);
+            if (ec) {
+                error = "创建子目录失败（" + to_utf8(parent) + "）：" + ec.message();
+                break;
+            }
+        }
+        FetchStats stats;
+        const std::string url = ModelScopeClient::download_file_url(repo_id, file.path);
+        if (!download_to_file(url, local, file.sha256, stats, error)) {
+            error = "下载 " + file.path + " 失败：" + error;
+            break;
+        }
+        downloaded_paths.push_back(local);
+        bytes_total += stats.written_bytes;
+        LOG_INFO("魔搭安装: {}/{} {} {} 字节{}（重定向 {} 次）",
+                 repo_id, file.path, to_utf8(local), stats.written_bytes,
+                 stats.hash_verified ? "，哈希已复核" : "", stats.redirects);
+    }
+
+    if (!error.empty()) {
+        // 回滚：删除本轮已写文件；逐级删除其空父目录（fs::remove 只对空目录成功，
+        // 天然不碰预存内容；路径前缀校验保证不越出安装目录）
+        const std::string install_prefix = to_utf8(install_dir);
+        std::vector<fs::path> empty_dirs;
+        for (const fs::path& written : downloaded_paths) {
+            fs::remove(written, ec);
+            for (fs::path dir = written.parent_path(); !dir.empty(); dir = dir.parent_path()) {
+                const std::string dir_utf8 = to_utf8(dir);
+                if (dir_utf8.size() < install_prefix.size() ||
+                    dir_utf8.compare(0, install_prefix.size(), install_prefix) != 0) {
+                    break;  // 越出安装目录即停（防路径异常时上溯）
+                }
+                empty_dirs.push_back(dir);
+            }
+        }
+        // 先删最深的目录
+        std::sort(empty_dirs.begin(), empty_dirs.end(),
+                  [](const fs::path& a, const fs::path& b) {
+                      return to_utf8(a).size() > to_utf8(b).size();
+                  });
+        for (const fs::path& dir : empty_dirs) {
+            fs::remove(dir, ec);  // 非空即失败，静默忽略
+        }
+        return fail(1, "安装失败：" + error);
+    }
+
+    LOG_INFO("魔搭安装完成: {} 共 {} 个文件 {} 字节 -> {}（跳过 {} 个非模型文件）",
+             repo_id, files.size(), bytes_total, install_dir_utf8, skipped_files.size());
+    parser::json::json_value::object_type data;
+    data["name"] = parser::json::json_value(repo_id);
+    data["install_dir"] = parser::json::json_value(install_dir_utf8);
+    data["files_total"] = json_ll(static_cast<long long>(files.size()));
+    data["files_done"] = json_ll(static_cast<long long>(downloaded_paths.size()));
+    data["bytes_total"] = json_ll(bytes_total);
+    parser::json::json_value::array_type skipped_json;
+    for (const std::string& path : skipped_files) {
+        skipped_json.emplace_back(path);
+    }
+    data["skipped"] = parser::json::json_value(std::move(skipped_json));
+    data["skipped_count"] = json_ll(static_cast<long long>(skipped_files.size()));
+    return ok(parser::json::json_value(std::move(data)));
+}
+
+} // namespace
+
+CommandResult route_command(const std::string& cmd, const std::vector<std::string>& args,
+                            const fs::path& exe_dir, ModelCache* cache) {
+    if (cmd == "set") {
+        return do_set(args, exe_dir);
+    }
+    if (cmd == "list") {
+        return do_list(exe_dir, cache);
+    }
+    if (cmd == "show") {
+        return do_show(args, exe_dir);
+    }
+    if (cmd == "search") {
+        return do_search(args);
+    }
+    if (cmd == "install") {
+        return do_install(args, exe_dir);
+    }
+    if (cmd == "llama") {
+        LlamaInstallInfo info;
+        inspect_llama(exe_dir, info);
+        parser::json::json_value::object_type data;
+        data["installed"] = parser::json::json_value(info.installed);
+        data["version"] = parser::json::json_value(info.version);
+        data["version_source"] = parser::json::json_value(info.version_source);
+        data["source_dir"] = parser::json::json_value(info.source_dir);
+        data["bin_dir"] = parser::json::json_value(info.bin_dir);
+        data["built"] = parser::json::json_value(info.built);
+        data["note"] = parser::json::json_value(info.build_note);
+        return ok(parser::json::json_value(std::move(data)));
+    }
+    return fail(1, "未知命令: " + cmd);
+}
+
+} // namespace lingshu

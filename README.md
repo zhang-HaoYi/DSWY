@@ -9,6 +9,7 @@
 
 最新变更请查看 [CHANGELOG.md](CHANGELOG.md)（当前版本 1.14.35）。
 
+**开发规范（命名 / 文件编排 / 注释 / 测试 / examples 交付 / 开发手册）见 [STANDARDS.md](STANDARDS.md)——新增与变更代码必须遵守，历史存量按其 §0 渐进整改。**
 
 ## 当前要点
 
@@ -327,17 +328,17 @@
 
 详见 [docs/ai_module_dev_log.md §18](docs/ai_module_dev_log.md) 和 [CONTEXT.md](CONTEXT.md)。
 
-### 灵枢 · AI 桌面助手示例（2026-09-18）
+### 灵枢 · 本地 AI 工具示例（2026-12-04 全量重构）
 
-`examples/灵枢` 已从 UI 骨架升级为可运行的 AI 聊天客户端：
+`examples/灵枢` 已由旧「AI 聊天客户端」全删重建为单 exe 多角色本地 AI 工具：
 
-- **AI 后端服务**：接入 `AI::llm` 多后端框架（OpenAI / Anthropic / MiMo / LMStudio）；**模型选择器**（向上弹出滚动列表 + "连接新 API" 配置弹窗）；**对话持久化**（`chat_history.json` 保存会话和消息历史）；**对话文件保存**（`res/message/chat/`）；IME 中文输入 + Ctrl+V 粘贴；气泡动画
-- **思考开关 + 流式输出**：`send_message_stream`（`stream_callbacks` 增量回调，SSE 流式）按 `reasoning_budget>0` 开启思考链，区分思考过程与真实回复（思考行灰字 + 正文正常样式，约 10fps 限频刷新），仅真实回复落盘；思考区可折叠；消息区滚动（气泡经 UI 库 `control::model` 裁剪矩形限制在消息区内、滚轮经 `scene.on_wheel` 兜底路由、新消息自动钉底）
-- **LLM 后端惰性构建（架构决策）**：`init()` 不再创建 client，首次发送消息/拉取模型列表时才按需构建；动态切换模型不立即重建，仅在发送消息且模型变化时重建；移除初始化失败回退 stub
-- **路径修复**：`api.config`、`chat_history.json`、对话记录文件改以 `file::get_executable_path()` 定位 exe 所在目录
-- **库级修复/配套**：`llm_http_client` 从未发送 Authorization 头的 bug（新增 `set_default_header()`）；`sdl2_event_converter` 补 `convert_sdl_modifiers()`；`window_manager::create_window` 创建窗口前设置 `SDL_HINT_IME_SHOW_UI`（修 Windows 下 SDL2 候选窗不显示）；UI 库新增 `control::model` 裁剪矩形与 `scene.on_wheel` 滚轮兜底
+- **单 exe 多角色**：无参前端启动器（探活 → 拉起 `--server` → UI 占位/退出 0）、`--server` 后端常驻（127.0.0.1 三端点 /health、/api/command Bearer、/admin/shutdown + exe 旁 lingshu.ctl）、6 个业务命令（--list/--set/--llama/--search/--install/--show）前端 HTTP 转发后端执行、`--stop` 本地停机、`--help` 静态帮助；退出码 0 成功 / 2 参数矛盾 / 3 拉起可达失败 / 业务失败透传
+- **模型管理**：魔搭免鉴权公开 API 纯 C++ 搜索/安装（下载完整性三层策略：流式 + chunked 应用侧解码 + 字节数/SHA-256 断言删残）；模型目录两层扫描（一层旧形态 + 两层 发布者/模型，LM Studio 同构）；--server 侧 30s 快照增量扫描，--list 读缓存
+- **llama.cpp 本地构建**：`--install llama` 判定表（--update pull/clone+构建；bin/ 有产物零 git/cmake）到 %TEMP%/lingshu/llama.cpp，GPU 开关探测（CUDA/ROCm），产物 llama-server.exe + llama-server-impl.dll 拷 exe 旁 bin/
+- **config.json**：首次运行自动生成；键白名单 port/models_dir（models 别名归一）；端口三档 ctl > config > 默认 8765；port 变更需重启后端
+- **comm 反哺**：新增 `mylib_communication_git`（GitClient clone/pull/version）与 `mylib_communication_llama`（LlamaServer 生命周期 + LlamaApi HTTP 封装）两独立目标，各带库级测试
 
-详见 [examples/灵枢/README.md](examples/灵枢/README.md)。
+详见 [examples/灵枢/README.md](examples/灵枢/README.md) 与 [docs/开发手册/examples/灵枢/README.md](docs/开发手册/examples/灵枢/README.md)。
 
 ### AI Tool 模块（2026-09-19）
 
@@ -763,6 +764,8 @@ My_lib/
 │   ├── docker-helper/              # Docker 容器管理平台示例
 │   ├── my-cloud/                   # 私有云系统示例（已搁置）
 │   ├── 大庚剑阵/                   # WindowUI(SDL2) 飞剑粒子动画复刻
+│   ├── 手机管理/                   # 手机管理 phone（adb 设备列表 / 屏幕流实时显示）
+│   ├── 灵枢/                       # 单 exe 多角色本地 AI 工具（前端启动器/后端常驻/业务命令）
 │   ├── CMakeLists.txt
 │   └── demo_terminal_ui.cpp
 ├── include/                        # 头文件（混合库：header-only + 编译单元声明）

@@ -10,6 +10,9 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/communic
 
 mylib_add_simple_test(test_communication  communication)
 mylib_add_simple_test(test_adb            communication_adb debug_test)
+
+# ProcessPipe detach 句柄继承白名单回归（T7 修复轮：常驻子进程不继承父捕获管道）
+mylib_add_simple_test(test_process_pipe_detach communication debug_test)
 mylib_add_simple_test(test_python         python)
 mylib_add_simple_test(test_ffmpeg         ffmpeg)
 mylib_add_simple_test(test_ffmpeg_error   ffmpeg)
@@ -42,5 +45,8 @@ if(TARGET mylib_whisper)
     add_test(NAME test_whisper COMMAND test_whisper)
 endif()
 
-# adb 人工判据程序（C14 观看程序，输出 build/tests/<CONFIG>/communication/adb）
-add_subdirectory(adb)
+# adb 演示/观看程序已迁出 tests：主程序改为 examples/手机管理（目标 phone）
+
+# git 模块库级测试（argv 构造 / 路径解析 / mock 执行层 / 本机 git fixture）
+add_subdirectory(git)
+add_subdirectory(llama)

@@ -5,6 +5,38 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-12-04（灵枢全量重构：单 exe 多角色前后端分离 + 魔搭模型管理 + llama 本地构建 + 手册同轮）
+
+> examples/灵枢 旧「AI 聊天客户端」约 3100 行全删重建（方案 C7）：单 exe 多角色（前端启动器 / --server 后端常驻 / 6 业务命令 HTTP 转发 / --stop 本地停机 / --help 静态帮助，9 种启动模式 + --stop），前后端经 127.0.0.1 本地 HTTP 三端点（/health、/api/command Bearer、/admin/shutdown）+ exe 旁 lingshu.ctl（独占创建/PID 校验/退出清理，单实例只观测不杀）协作（网关先例同构）。T1–T9 路线 1 串行（T1/T2 解耦并行），各任务实现轮+质量轮闭环，T7/T9 质量轮均 PASS。comm 反哺两独立目标：mylib_communication_git（GitClient clone/pull/version，argv 化 + 依赖注入 + 12 值 GitError）与 mylib_communication_llama（LlamaServer 生命周期 + LlamaApi HTTP 封装 + HttpTransport 可注入，13 值 LlamaError，不依赖 httplib/network）。T9 用户裁定：业务命令默认人读排版（固定模板展示层）、模型目录两层扫描（一层旧形态 + 两层 发布者/模型，LM Studio 同构，--install 两层落盘）、--server 侧 30s 快照增量扫描（--list 读缓存 from_cache）、config.json 首次运行自动生成（推翻 T4 缺省不生成；已有文件哪怕损坏不自动重写）、键白名单 port/models_dir（models 别名归一；未知键报错退 1）。--stop 为用户裁定追加（推翻原方案 §3「不加 --stop」），并入 T7 质量轮验收。llama 链路：%TEMP%/lingshu/llama.cpp 判定表安装（--update pull/clone+构建；无 update 且 bin/ 无产物走本地源码构建/清理重 clone/缺失 clone；bin/ 有产物零 git/cmake 返回已装）、GPU 开关探测（CUDA→-DGGML_CUDA=ON、ROCm→-DGGML_HIP=ON）、产物双文件拷 exe 旁 bin/（llama-server.exe + llama-server-impl.dll，后者防 %TEMP% 被系统清理）。下载完整性按方案 0.4 三层策略在灵枢应用层规避（库 chunked/4096 缺陷本体不修）：流式下载 + chunked 应用侧增量解码 + 字节数/SHA-256 断言删残。SSL 帧日志降噪（T6）：network::http::ssl_frame_log 开关（默认关闭）+ NETWORK_SSL_FRAME_LOG 懒求值宏，消除高频收发逐帧写盘洪峰。手册同轮：新建 docs/开发手册/examples/灵枢/（总览+8 分册）与 docs/开发手册/communication/llama/（3 册），修正 communication/git/ 6 页（旧蛇形假设名按现码 GitClient 等大驼峰类名重写），network/09 SSL 门控小节核对一致。方案 `docs/compose/plans/2026-12-02-2026-12-02-examples-灵枢-全量重构-前后端分离与llama模型管理.md`。
+
+### ✨ Added
+
+- **feat(examples/灵枢) · 单 exe 多角色重构**：命令矩阵 9 种启动模式 + --stop（互斥规则与退出码 0/1/2/3 解析期判定，examples/灵枢/src/cli/）；前端探活→ProcessPipe 重入 --server（detach + 50×100ms 就绪轮询）→ UI=ON 占位接口 / OFF 退出（LINGSHU_BUILD_UI 默认 OFF）；后端常驻三端点 + lingshu.ctl + 优雅停机（唯一退出链：置位标志→http_server.stop()）；业务命令前端转发（C1：前端无业务逻辑，grep 检查面）+ 人读排版打印。
+- **feat(communication/git) · 反哺入库**：include/communication/git/ 四头 + detail 二头、src 同构实现、目标 mylib_communication_git（PUBLIC 依赖 communication+message）；GitClient clone/pull/version（argv 化、位置参数前插 --、前置校验省子进程）、依赖注入 detail::CommandRunner、错误模型 GitResult<T>+GitError（12 值）；库级测试 tests/communication/git/test_git.cpp。
+- **feat(communication/llama) · 反哺入库**：LlamaServer（start/wait_ready/stop、状态机 idle/running/stopping/stopped/failed、优雅停机+强制兜底）+ LlamaApi（health/wait_ready/props_json/complete + get/post 扩展点）+ HttpTransport 抽象与默认 socket 传输；目标 mylib_communication_llama（仅依赖 communication，独立可构建）；库级测试 tests/communication/llama/test_llama.cpp（--fixture-server 自包含夹具）。
+- **feat(examples/灵枢) · 魔搭模型管理**：免鉴权公开 API 纯 C++（搜索 PUT /api/v1/dolphin/models、详情/文件清单/下载含 LFS 302 追重定向）；下载完整性三层策略（0.4）：http_client::download 流式 + chunked 应用侧增量状态机解码 + Content-Length 字节数断言与魔搭 Sha256 逐文件复核，失败删残回滚；模型目录两层扫描与两层落盘（models_dir/<发布者>/<模型名>）。
+- **feat(examples/灵枢) · llama 本地构建链路**：--install llama 判定表（纯函数 decide_llama_install 五分支）；detect_gpu_stack 探测（CUDA/ROCm 优先级）→ cmake 追加 GGML_CUDA/GGML_HIP 开关；版本推断 git describe（回退 CMakeLists VERSION）；--show 出 llama_run_config（not_installed/source_only/built 三态 + suggested_args）。
+- **feat(examples/灵枢) · 定期增量扫描（T9）**：--server 常驻侧 ModelCache 30s 快照比对（路径+mtime+子项计数），无变动不重扫，--list 读缓存（data.from_cache=true），直连场景退化现扫现答。
+- **feat(network) · SSL 帧日志降噪（T6）**：include/network/core/http_connection.hpp 新增 network::http::ssl_frame_log 开关（is_enabled/set_enabled，默认关闭）+ NETWORK_SSL_FRAME_LOG 懒求值宏；三条逐帧 _log 日志默认不写盘，错误分支保留 _err；单测 tests/network/test_ssl_frame_log.cpp。
+- **docs · 手册全套同轮**：新建 docs/开发手册/examples/灵枢/（README 总览含最小开始 + cli/roles/config/commands/model_scope/llama_repo/server/frontend 八分册，engine 样式、路径自仓库根）；新建 docs/开发手册/communication/llama/（README + llama_server + llama_api）；communication/git/ 6 页按现码重写（GitClient/GitResult/GitConfig 等大驼峰类名，补实现落地后的处理流程，删「实现待落地」待确认项）；communication/README.md 索引同步（git 状态改已落地、登记 llama 子模块与依赖树）。
+
+### 📝 Changed
+
+- **feat(examples/灵枢) · config 口径（T9 裁定）**：config.json 首次运行自动生成（--server 启动路径 + 业务命令路径触发 ensure_default_config；--help/无参探活不落盘；已有文件哪怕损坏不自动重写）；键白名单 port/models_dir，models 为读取别名同义互认、写入归一 models_dir，未知键报错退 1；端口三档 ctl > config > 默认 8765（单独 --port 退 2）；config 内路径 JSON 双反斜杠转义，建议经 --set 写入。
+- **docs(examples) · CMake 注释同步**：examples/CMakeLists.txt 灵枢条目注释由旧 code.html 描述改为现架构一句话（仅注释行）。
+
+### 📊 验证
+
+- T1–T9 每任务实现轮 + 独立质量轮闭环（T7/T9 质量轮 PASS；A 段最终质量轮由父会话另轮执行）；灵枢单测 6 目标注册 CTest（test_lingshu_config/inventory/reply_format/model_scope/llama_repo/frontend），反哺库测 test_git / test_llama 自包含夹具全绿。
+- 9 种启动模式 + --stop 冒烟符合命令矩阵与互斥规则（含 --stop 探活命中停机退 0、后端未起退 3）；T7 端到端闭环经父会话实测通过（独立端口验证，用户自有后端实例 8765 未动）。
+- 手册与代码同轮：手册页命令矩阵/退出码/config 口径/判定表均对照现码核对（以代码为准）。
+
+### 📌 挂账 / 注意
+
+- A 段最终质量轮（全量覆盖 T1–T9）未在本轮范围，由父会话排程；本会话为 T8 文档手册同步（只改文档与 CMake 注释行，零代码逻辑改动）。
+- UI 为占位接口（examples/灵枢/src/ui/ui_placeholder.cpp），本体待下阶段声明式 UI 接入；LINGSHU_BUILD_UI 两配置编译绿为既有质量门。
+- 灵枢产物 bin/llama-server-impl.dll 已随 exe 旁 bin/ 拷贝（方案 §7 台账 279 行裁定），后续文档勿再写「未拷贝」。
+
 ## [Unreleased] - 2026-12-02（rhi 调试层复活与日志减负）
 
 > `include/rhi/debug/` 死代码整层复活并接线：单一开关 `RHI_DEBUG_ENABLE`（宏层 `rhi_debug_config.h` 永编译，15 个重头整头 `#if` 包裹，关闭态零成本已证）+ 中立主开关 `include/mylib/debug_profile.h`（`RHI_DEBUG_ENABLE`/`MYLIB_V3_PROFILE` 联动，改一处两层同开，rhi 零 AI 依赖）；DX12 四热路径头 88 处逐 dispatch/submit `print` 改懒求值 `RHI_TRACE`（关闭态 0 行/秒，对照改造前 ~9k 行/s、~0.5 MB/s）；`context_factory::create` 收敛点接线 debug 包装，启用态程序退出打印报告（直接 I/O 绕开 message）；测试债清理（删 4 个腐化纯打印目标 + `test_rhi` 转为 27 目标聚合构建目标，STANDARDS §4.2/§4.6）+ 新增 `test_rhi_debug_layer`；日志打印开销度量 272.2 µs/次（合成口径，历史日志字节率交叉闭环）。R0–R4 每任务实现轮+质量轮 + 最终质量轮全过（首轮 FAIL 阻塞 B1 经修复轮+修复审查轮改判 PASS）。方案 `docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md`。

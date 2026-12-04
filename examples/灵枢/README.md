@@ -1,159 +1,239 @@
-# 灵枢 · AI 桌面助手示例
+# 灵枢 · 单 exe 多角色本地 AI 工具示例
 
-使用 My_lib WindowUI 控件层 + AI::llm 多后端框架的可运行 AI 聊天客户端。
+灵枢是 My_lib 的本地 AI 工具交付物：**单 exe 多角色**（前端启动器 / 后端常驻 / 业务命令），前后端经 127.0.0.1 本地 HTTP + ctl 控制文件协作（网关先例同构）。旧「AI 聊天客户端」实现（五视图 / llm_chat_service / chat_storage / model_selector / api.h / code.html）已全量删除重建（方案 C7），本 README 描述的是 2026-12-02 全量重构（T1–T9）后的新架构。
 
-## 构建 / 运行
+- 方案：`docs/compose/plans/2026-12-02-2026-12-02-examples-灵枢-全量重构-前后端分离与llama模型管理.md`（0.1 命令矩阵 / 0.2 协议 / 0.3 边界 / 0.4 下载策略 / §7 偏差台账）
+- 开发手册：[docs/开发手册/examples/灵枢/README.md](../../docs/开发手册/examples/灵枢/README.md)（分册索引）
+- 反哺库手册：[docs/开发手册/communication/git/](../../docs/开发手册/communication/git/git_client.md)、[docs/开发手册/communication/llama/](../../docs/开发手册/communication/llama/llama_server.md)
+
+## 目录
+
+1. [架构：单 exe 多角色](#1-架构单-exe-多角色)
+2. [构建与测试](#2-构建与测试)
+3. [命令矩阵（9 种启动模式 + --stop）](#3-命令矩阵9-种启动模式--stop)
+4. [本地控制协议摘要](#4-本地控制协议摘要)
+5. [前端 / 后端职责边界](#5-前端--后端职责边界)
+6. [config.json 口径](#6-configjson-口径)
+7. [模型目录两层扫描与 LM Studio 兼容](#7-模型目录两层扫描与-lm-studio-兼容)
+8. [魔搭模型搜索与安装](#8-魔搭模型搜索与安装)
+9. [llama.cpp 仓库链路](#9-llamacpp-仓库链路)
+10. [输出平铺与外部目录](#10-输出平铺与外部目录)
+11. [退出码约定](#11-退出码约定)
+12. [目录结构与模块分册](#12-目录结构与模块分册)
+
+## 1. 架构：单 exe 多角色
+
+同一可执行文件按命令行参数进入四个角色之一：
+
+| 角色 | 触发 | 形态 |
+|------|------|------|
+| 前端启动器 | 无参 | 临时进程：探活 → 拉起后端 → UI=ON 进占位接口 / OFF 打印后端地址退出 0 |
+| 后端常驻 | `--server` | 常驻本地 HTTP 服务（三端点 + ctl），不退出 |
+| 业务命令 | `--list` `--set` `--llama` `--search` `--install` `--show` | 临时进程：HTTP 转发后端执行，打印结果即退 |
+| 本地停机 | `--stop` | 临时进程：探活命中 → POST /admin/shutdown → 退出 0 |
+
+数据边界：前端→后端仅 JSON `{"cmd","args"}`；后端→前端仅 JSON `{"code","data"|"error"}`；人类可读排版属前端展示层固定模板（`examples/灵枢/src/roles/reply_format.cpp`），不含业务判断（T9 裁定：业务命令默认输出人读排版）。
+
+## 2. 构建与测试
 
 ```bash
-cmake --preset x64-release
-cmake --build build --config Release --target ling_shu
-# 输出：build/bin/<配置>/灵枢/ling_shu.exe
+# 配置（示例构建树 build/t3；LINGSHU_BUILD_UI 默认 OFF）
+cmake -S . -B build/t3 -G "Visual Studio 18 2026" -A x64 ^
+  -DCMAKE_TOOLCHAIN_FILE=E:/Environment/c++/vcpkg/scripts/buildsystems/vcpkg.cmake ^
+  -DMYLIB_VCPKG_ROOT=E:/Environment/c++/vcpkg -DMYLIB_BUILD_EXAMPLES=ON
+
+# 构建灵枢本体（唯一可执行目标，C2 不建双 exe）
+cmake --build build/t3 --config Release --target ling_shu
+
+# UI 占位接口（下阶段声明式 UI 基建）：配置期 -DLINGSHU_BUILD_UI=ON 时
+# 才把 examples/灵枢/src/ui/ui_placeholder.cpp 收进源列表并加编译定义
+cmake -S . -B build/t3-ui -G "Visual Studio 18 2026" -A x64 ^
+  -DCMAKE_TOOLCHAIN_FILE=E:/Environment/c++/vcpkg/scripts/buildsystems/vcpkg.cmake ^
+  -DMYLIB_VCPKG_ROOT=E:/Environment/c++/vcpkg -DMYLIB_BUILD_EXAMPLES=ON -DLINGSHU_BUILD_UI=ON
+cmake --build build/t3-ui --config Release --target ling_shu
+
+# 灵枢单测（源文件位于 examples/灵枢/src，tests/ling_shu/ 注册 CTest）
+cmake --build build/t3 --config Release --target test_lingshu_config test_lingshu_inventory
+ctest --test-dir build/t3 -C Release -R "^test_lingshu_" --output-on-failure
 ```
 
-## 目录结构
+单测目标：`test_lingshu_config`（config 三档/首次生成/键归一/白名单/损坏回默认/原子写）、`test_lingshu_inventory`（两层扫描/快照增量比对）、`test_lingshu_reply_format`（人读排版模板）、`test_lingshu_model_scope`（魔搭 chunked/SHA-256/解析）、`test_lingshu_llama_repo`（GitHub releases/版本推断/判定表）、`test_lingshu_frontend`（端口口径/请求组装/退出码映射）。反哺库测试：`test_git`（tests/communication/git）、`test_llama`（tests/communication/llama）。
+
+产物：`build/bin/<配置>/灵枢/ling_shu.exe`；运行期在 exe 旁平铺 `config.json`（首次自动生成）、`bin/`（llama 产物）、`ui/`（UI 构型占位）。
+
+## 3. 命令矩阵（9 种启动模式 + --stop）
+
+| # | 启动方式 | 角色 | 语义 |
+|---|---------|------|------|
+| 1 | `ling_shu`（无参） | 前端启动器 | 探活 → 拉起 `--server` → UI=ON 进占位接口 / OFF 打印后端地址退出 0 |
+| 2 | `ling_shu --server [--port N]` | 后端常驻 | 常驻 HTTP 服务（127.0.0.1 三端点 + exe 旁 lingshu.ctl），不退出 |
+| 3 | `ling_shu --list` | 业务命令 | 列本地已安装模型（两层扫描口径；常驻后端读缓存 `from_cache`） |
+| 4 | `ling_shu --set k=v [k=v …]` | 业务命令 | key=value 对写入 config.json（多对 k=v 属同一命令参数） |
+| 5 | `ling_shu --llama` | 业务命令 | 当前 llama.cpp 信息（版本/路径/构建状态） |
+| 6 | `ling_shu --search <名称\|llama>` | 业务命令 | 模型名走魔搭搜索；字面量 llama 走 GitHub releases |
+| 7 | `ling_shu --install <名称\|llama> [--update]` | 业务命令 | 模型下载到 config 的 models_dir（两层落盘）；llama 按判定表 clone/构建入 bin/ |
+| 8 | `ling_shu --show <名称>` | 业务命令 | 模型详情 + 对应 llama 运行配置 |
+| 9 | `ling_shu --help`（`-h`） | 帮助 | 静态帮助文本（argv 表驱动，无业务逻辑），优先级最高 |
+| — | `ling_shu --stop` | 本地停机 | 前端本地停机（不经后端业务路由）：探活命中 → POST /admin/shutdown → 退 0；后端未起 → 明确提示退 3；不拉起后端 |
+
+互斥规则（`examples/灵枢/src/cli/cli_parser.cpp`，违反即退 2）：
+
+- `--help` / `-h` 优先级最高，与任何参数并存都只输出帮助退 0。
+- `--server` 与 `--stop`/`#3–#8` 任一并存 → 退 2；`--stop` 与 `#3–#8` 之间互斥（单次一个）。
+- `--port` 只允许与 `--server` 同现，单独出现退 2；无参启动 / 业务命令路径的端口一律读 config（见 §4）。
+- `--update` 是 `--install llama` 的附加限定参数（不新增启动模式），单独出现或与其他模式并存退 2。
+- 开关须完整拼写，不支持前缀缩写；未识别开关退 2。
+- 带命令启动与 `--server` 启动都不进 UI；只有无参启动才可能进 UI 分支。
+
+## 4. 本地控制协议摘要
+
+绑定 **127.0.0.1**（本机工具，不对外）。端口三档：**ctl 文件 port 字段 > config.json port 字段 > 默认 8765**；`--port` 显式值仅在 `--server` 启动路径参与三档（`examples/灵枢/src/config/lingshu_config.cpp` 的 `resolve_port`）。
+
+**ctl 文件**（exe 旁 `lingshu.ctl`，网关 gateway.ctl 同构）：行式 `key=value`，字段 `token=`（一次性随机令牌，sk-32 规格）、`pid=`、`port=`、`issued=`（签发 epoch）。写侧独占创建（CREATE_NEW，已存在不覆盖）；退出清理；读取侧先校验 PID 存活与端口匹配再用（`examples/灵枢/src/server/ctl_file.cpp`）。单实例只观测不杀。
+
+**端点表：**
+
+| 方法 | 路径 | 鉴权 | 请求体 | 响应 |
+|------|------|------|--------|------|
+| GET | `/health` | 无 | - | 200 `{"status":"ok","service":"lingshu"}` |
+| POST | `/api/command` | `Authorization: Bearer <ctl token>` | `{"cmd":"list\|set\|llama\|search\|install\|show","args":[…]}` | 200 `{"code":0,"data":…}` 或 `{"code":N,"error":"msg"}` |
+| POST | `/admin/shutdown` | `Bearer <ctl token>` | - | 先回 200，延迟 200ms 置退出位（不打断在途响应） |
+
+**探活顺序**（前端）：读 exe 旁 lingshu.ctl（取 port/token）→ GET /health（校验 `service=lingshu` 握手契约）→ ctl 缺失按 config port 尝试 → 均失败视为后端未起，走拉起路径（ProcessPipe 重入 `--server --port N` + detach + 50×100ms 就绪轮询，`examples/灵枢/src/roles/frontend_protocol.cpp`）。**停机**：`--stop` 前端本地执行，或 Ctrl+C 信号路径；优雅停机唯一退出链 = 置位标志 → http_server.stop()。
+
+## 5. 前端 / 后端职责边界
+
+**前端职责**（非 `--server` 路径，临时进程）：argv 解析与角色分发（`examples/灵枢/src/cli/`）；探活/拉起/就绪轮询（`examples/灵枢/src/roles/role_launcher.cpp`）；业务命令读 ctl → POST /api/command → 人读排版打印 → 按退出码退出（`role_forward.cpp` + `reply_format.cpp`）；`--help` 静态输出（`help_text.cpp`）；`--stop` 本地停机（`role_stop.cpp`）。
+
+**前端禁止**（C1 检查面）：写 config.json、扫描模型目录、访问魔搭/GitHub、clone/构建 llama、任何文件系统业务操作。
+
+**后端职责**（`--server` 常驻）：HTTP 三端点路由与鉴权（`examples/灵枢/src/roles/role_server.cpp`）；ctl 独占创建/退出清理；config 读写（三档优先级、首次自动生成、原子写）；全部业务——模型扫描、魔搭搜索/下载、GitHub releases 查询、llama clone/构建（`examples/灵枢/src/commands/`、`model_scope/`、`llama_repo/`）；30s 周期增量扫描模型目录（§7）。运行期日志走 MES（exe 旁 log/）；退出路径只用 std::cout/cerr 不走 MES（0xC0000409 规避）。
+
+## 6. config.json 口径
+
+位置：exe 目录旁 `config.json`；UTF-8；原子写（先写 `.tmp` 再 rename）。
+
+| 键 | 类型 | 默认 | 说明 |
+|----|------|------|------|
+| `port` | 整数 1-65535 | 8765 | 后端 HTTP 端口；**变更需重启后端**（运行中的 `--server` 不迁移监听端口） |
+| `models_dir` | 字符串（UTF-8） | exe 旁 `models` | 模型根目录；相对值按 exe 目录解析 |
+| `models` | （读取别名） | - | `models_dir` 的同义别名（同义互认；两键同现以 models_dir 为准并告警）；**写入一律归一为 models_dir** |
+
+行为口径（T9 裁定后，`examples/灵枢/src/config/lingshu_config.cpp`）：
+
+- **首次运行自动生成**：`--server` 启动路径与业务命令路径首次执行时调用 `ensure_default_config` 生成默认 config.json；`--help`、无参探活命中等不落盘路径不生成；**已有文件哪怕损坏也不自动重写**（修复语义只走 `--set`）。
+- **键白名单**：仅 `port`、`models_dir`（含 `models` 别名归一）可写；`--set` 未知键报错退 1，不再静默写废键。
+- **损坏回默认**：解析失败不抛出不崩（C10），记 warnings 并回默认值。
+- **路径转义**：config 内路径是 JSON 字符串，Windows 反斜杠须写成双反斜杠（`E:\\models`）；**建议经 `--set models_dir=E:/models` 写入**（正斜杠免转义，且走归一与校验链路）。
+
+三档优先级：命令行显式值（`--port` / `--set` 结果）> config.json > 内置默认。
+
+## 7. 模型目录两层扫描与 LM Studio 兼容
+
+扫描口径（T9，`examples/灵枢/src/commands/model_inventory.cpp`，LM Studio / 魔搭落盘全口径兼容）：
+
+| 形态 | 识别规则 | `--list` 展示 |
+|------|---------|---------------|
+| 一层目录 | 根下目录内含 `.gguf` 等模型文件即一个模型 | 目录名（自家旧安装形态） |
+| 两层目录 | 根下目录全是子目录时下探一层，各子目录含 `.gguf` 即一个模型 | `发布者/模型` 复合名（LM Studio 同构） |
+
+- 模型文件判定：扩展名 `.gguf`（大小写不敏感）；含模型文件的目录即模型终态。
+- 层数防呆：最多下探两层，不递归更深。
+- `--install` 落盘同改两层：`models_dir/<发布者>/<模型名>`（`examples/灵枢/src/model_scope/model_scope_client.cpp` 的 `model_dir_name` / `resolve_install_dir`）。
+- `--show` 定位：复合名与裸名都能命中（裸名回退扫两层找模型段匹配）。
+
+**定期增量扫描**（T9）：`--server` 常驻侧每 30s 对 models_dir 做一次快照比对（路径 + mtime + 子项计数），无变动不重扫、有变动才重建清单缓存（`examples/灵枢/src/commands/model_cache.cpp`）；`--list` 命中后端时直接读缓存，data 带 `from_cache=true`；扫描线程不阻塞 HTTP，退出时干净收线。前端直连场景（后端未起）退化为现扫现答。
+
+**业务命令默认人读排版**（T9 裁定）：`--list` 逐行列表 + 表头、`--show` 字段对齐块、set/install/llama/search 键值块；模板固定不含业务判断，缺字段显示占位 `-` 不崩（`examples/灵枢/src/roles/reply_format.cpp`）。
+
+## 8. 魔搭模型搜索与安装
+
+后端模型链路走魔搭公开 API，全程免鉴权、纯 C++（无 python 运行时依赖）。2026-12-03 实测结论：
+
+| 用途 | 方法与路径 | 响应特征 |
+|------|-----------|----------|
+| 搜索 | PUT /api/v1/dolphin/models | 200，chunked；结果在 Data.Model.Models[]，总数在 Data.Model.TotalCount |
+| 详情 | GET /api/v1/models/{namespace}/{name} | 200，chunked；字段在 Data（Path/Name/License/Downloads/StorageSize/Description） |
+| 文件清单 | GET /api/v1/models/{namespace}/{name}/repo/files?Revision=master&Root= | 200，chunked；条目在 Data.Files[]，Type=blob 为文件 |
+| 小文件下载 | GET /models/{ns}/{name}/resolve/master/{path} | 200 直出，带 Content-Length |
+| LFS 文件下载 | 同上 | 302 到 cdn-lfs-cn-*.modelscope.cn 签名 URL，匿名可用；应用侧追重定向后落盘 |
+
+下载完整性（方案 0.4 三层策略，库缺陷本体不修，规避落在灵枢应用层）：
+
+1. 首选库 `http_client::download` 流式落盘；3xx 由应用侧追重定向（库不跟随）。
+2. chunked 响应按灵枢应用层解码（`examples/灵枢/src/model_scope/chunked_decode.h` 增量状态机），不改库。
+3. 完整性断言：Content-Length 时落盘字节数须精确相等；chunked 路径断言解码累计自洽且 >0；魔搭给 Sha256 时逐文件哈希复核（`examples/灵枢/src/model_scope/sha256.cpp`）。任一步失败删残文件并报错，绝不静默交付截断文件。
+
+`--install` 失败时回滚本轮已写文件与空目录。安装清单按质量轮裁定口径过滤（`filter_install_files`，`examples/灵枢/src/model_scope/model_scope_client.cpp`）：.gguf 文件全要（含全部量化变体），仓库根级 1MB 内元数据小文件（config.json/README.md/LICENSE/tokenizer 配置等）也装；其余（深层重复 LICENSE、无关 md、杂项、超阈值根级文件）跳过，result 的 skipped/skipped_count 字段回传清单，人读排版显示「已跳过 N 个非模型文件」。
+
+## 9. llama.cpp 仓库链路
+
+clone/构建目标：`%TEMP%/lingshu/llama.cpp`（C6 外部目录，T1 GitClient argv 化 clone/pull），产物拷 exe 旁 `bin/`（C5 输出平铺）。**已拷贝产物两个：`bin/llama-server.exe` 与 `bin/llama-server-impl.dll`**（impl.dll 已随 exe 旁 bin/ 拷贝，防止 %TEMP% 被系统清理后 llama-server 缺 DLL 依赖）。
+
+`--install llama` 判定表（纯函数 `decide_llama_install`，`examples/灵枢/src/llama_repo/llama_repo_client.cpp`）：
+
+| 条件 | 动作 |
+|------|------|
+| 带 `--update`，仓库完整 | pull 更新后 cmake 构建 |
+| 带 `--update`，半截残目录 / 仓库缺失 | 清理后 clone（或直接 clone）后构建 |
+| 不带 `--update`，bin/ 已有 llama-server | 零 git/cmake，直接返回已安装状态（含版本） |
+| 不带 `--update`，bin/ 无产物，完整本地仓库 | 本地源码直接 cmake 构建（不 pull） |
+| 不带 `--update`，bin/ 无产物，半截残目录 | 清理 → clone → 构建 |
+| 不带 `--update`，bin/ 无产物，仓库缺失 | clone → 构建 |
+
+- 构建：`cmake -S <源> -B <源>/build -DCMAKE_BUILD_TYPE=Release` + 加速栈开关，再 `cmake --build --config Release --target llama-server`；产物从 `build/bin/Release/`（兼容旧口径 build/Release/ 与 build/ 根）拷 exe 旁 bin/。
+- **GPU 开关**：cmake 配置期探测本机加速栈（`detect_gpu_stack`，查 PATH 上 nvcc/nvidia-smi/rocminfo/hipcc 与 CUDA_PATH；CUDA 优先于 ROCm）——CUDA 追加 `-DGGML_CUDA=ON`、ROCm 追加 `-DGGML_HIP=ON`，均无走默认 CPU 构建。
+- `--llama`：未安装报 installed=false；已装从 git describe --tags --always 推断版本（回退 CMakeLists VERSION），bin/ 产物存在性判 built。
+- `--show` 的 llama_run_config：not_installed / source_only / built 三态，built 含 version/exe/model 与 note；用户裁定当前阶段不支持模型运行，不输出启动参数建议，运行配置接口占位（exe 路径字段保留供参考）。
+- GitHub releases（`--search llama`）：GET api.github.com/repos/ggml-org/llama.cpp/releases，403/429 限速转人读原因不崩；本链路专用取回不发 Connection: close（发则 GitHub 改 chunked 且 schannel 报 missing close_notify 截断，2026-12-03 实测坑）。
+- 沙箱拒绝 %TEMP%/lingshu 操作时按 AGENTS 提权，实现报明确错误停步上报，不换目录不降完整性。
+
+## 10. 输出平铺与外部目录
+
+| 路径 | 内容 |
+|------|------|
+| exe 旁 `config.json` | 运行期首次执行自动生成（§6） |
+| exe 旁 `bin/` | llama 构建产物（llama-server.exe + llama-server-impl.dll） |
+| exe 旁 `ui/` | UI 构型占位（下阶段声明式 UI） |
+| exe 旁 `lingshu.ctl` | 后端常驻期间的控制文件（退出清理） |
+| exe 旁 `log/` | MES 运行期日志 |
+| `%TEMP%/lingshu/llama.cpp` | llama.cpp 源码仓（clone+构建，C6） |
+| config 的 models_dir | 模型安装根（默认 exe 旁 models/） |
+
+## 11. 退出码约定
+
+| 退出码 | 语义 |
+|--------|------|
+| 0 | 成功（含 --help、无参启动、--server 正常拉起、--stop 停机成功） |
+| 1 | 业务失败：后端错误码透传（取值 ≥ 1） |
+| 2 | 参数矛盾或参数缺失（参数类错误） |
+| 3 | 后端拉起/可达/停机目标失败，或顶层未捕获异常 |
+
+## 12. 目录结构与模块分册
 
 ```
 examples/灵枢/
-├── CMakeLists.txt
-├── include/ling_shu/api.h      # 服务接口层（chat/task/claw/skill/kb）
+├── CMakeLists.txt                  # 唯一可执行目标 ling_shu；LINGSHU_BUILD_UI 默认 OFF；输出平铺占位
+├── README.md                       # 本文件
 ├── src/
-│   ├── main.cpp                # 入口
-│   ├── app.h/.cpp              # 窗口、导航、视图路由、布局
-│   ├── views.h/.cpp            # 五视图 + 通用聊天区（chat_area）
-│   ├── theme.h                 # 「灵枢 Light」米色主题
-│   ├── llm_chat_service.h/.cpp # AI 后端服务（接入 AI::llm）
-│   ├── chat_storage.h/.cpp     # 对话持久化（JSON）
-│   └── model_selector.h/.cpp   # 模型选择器（下拉列表 + API 配置弹窗）
-└── res/
-    └── llm_config.json         # 默认 API 配置模板
+│   ├── main.cpp                    # 入口：UTF-8 argv -> 解析 -> 角色分发 -> 顶层异常兜底（退 3）
+│   ├── cli/                        # 命令矩阵解析（cli_options/cli_parser/help_text）
+│   ├── roles/                      # 角色接缝：launcher/server/forward/stop + frontend_protocol + reply_format + stage_placeholder
+│   ├── config/                     # lingshu_config（三档/首次生成/白名单/原子写）+ path_text（UTF-8 通道）
+│   ├── server/                     # ctl_file（lingshu.ctl 独占创建/校验/清理）
+│   ├── commands/                   # command_router（六命令路由）+ model_inventory（两层扫描）+ model_cache（增量缓存）
+│   ├── model_scope/                # 魔搭客户端 + chunked_decode + sha256 + http_fetch
+│   ├── llama_repo/                 # llama.cpp 判定表/clone/构建/GPU 探测/版本推断
+│   └── ui/                         # UI 占位接口（LINGSHU_BUILD_UI=ON 才编译）
+└── (tests/ling_shu/ 侧挂单测)
 ```
 
-## 功能
+开发手册分册（engine 样式，路径自仓库根）：[总览](../../docs/开发手册/examples/灵枢/README.md) · [cli](../../docs/开发手册/examples/灵枢/cli.md) · [roles](../../docs/开发手册/examples/灵枢/roles.md) · [config](../../docs/开发手册/examples/灵枢/config.md) · [commands](../../docs/开发手册/examples/灵枢/commands.md) · [model_scope](../../docs/开发手册/examples/灵枢/model_scope.md) · [llama_repo](../../docs/开发手册/examples/灵枢/llama_repo.md) · [server](../../docs/开发手册/examples/灵枢/server.md) · [frontend](../../docs/开发手册/examples/灵枢/frontend.md)
 
-### AI 后端
+## 已知边界
 
-- 接入 `AI::llm` 多后端框架：OpenAI / Anthropic / MiMo / LMStudio
-- **惰性构建后端**：启动时仅加载 `api.config`（URL + Key），不创建 client；首次发送消息（或拉取模型列表）时才构建
-- 动态切换模型不立即重建：仅当发送消息且当前模型与上次构建模型不一致时才重建后端（`ensure_client()`）
-- 运行时通过弹窗切换 API 配置仅更新配置，下次发送消息时按新配置重建
-- 对话服务始终使用真实 `llm_chat_service`（不再回退 stub），无 API 配置时服务仍正常启动
-
-### 模型选择器
-
-- 输入框右侧模型按钮 → 向上弹出滚动列表（最多 8 条）
-- 列表使用 UI 库 `scroll_list` 控件：滚动条 + 点击选择 + scissor 裁剪超长模型名
-- 滚轮经 `window_manager` 全局事件监听接管（下拉展开 + 鼠标在列表区域 → 手动滚动并拦截），不依赖 scene 控件遍历命中
-- "连接新 API" 按钮固定在面板底部独立区域，不随列表滚动
-- 模型列表缓存（`models_cached`）：展开时仅首次拉取；`refresh_models` / 连接新 API 成功写入缓存，配置变更后 `invalidate_models()` 失效，避免每次展开卡顿
-- 列表项注册进 scene（`add_control_model<button>`），正常渲染并响应事件
-- 点击 "连接新 API" → 弹窗填写 API 地址 + Key → 自动调用 `/v1/models` 拉取模型列表
-- API 配置保存到 `api.config`，重启后自动加载
-
-### 异步发送
-
-- `app::initialize` 显式初始化 `runtime::get_pool()`（线程池）与 `network::init()`（网络子系统）——线程池未初始化时 `declarative::async::post` 会同步降级阻塞 UI
-- 点击发送后消息经 `ui::declarative::async::post` 提交到后台线程池执行 `send_message`，不阻塞 UI 主循环
-- 完成后经 `post_to_ui` 回投 UI 线程：有回复 → 追加气泡；无回复 → 显示提示条；两种情况都结束"思考中"状态
-- `send_message` / `list_models` 内部捕获网络异常转为错误回复（防止异常穿透 UI 回调导致闪退）；`send_mutex_` 串行化并发发送；推理失败以 `print(MES::_err)` 打印具体错误
-
-### 思考开关与流式输出
-
-- 对话视图输入框上方工具栏新增「思考」切换按钮（高亮 = 启用；任务 / Claw 视图不显示该开关）
-- 启用后 `send_message_stream` 按 `reasoning_budget > 0` 开启思考链（OpenAI → `reasoning_effort` 等按后端映射），经 AI 库 `chat_stream`（SSE）流式返回
-- 按 `delta.reasoning_content` / `delta.content` 区分思考过程与真实回复：思考行灰色小字、正文行正常样式
-- 气泡流式更新机制（`begin/update/end/cancel_stream_bubble`）：对话视图发送路径改为流式 + 约 10fps 限频回投 UI 刷新，发送失败/中断走 `cancel_stream_bubble`
-- **思考折叠（2026-09-18）**：流式气泡思考区新增可点击折叠头按钮（"思考过程 · 点击折叠" / "已折叠（点击展开）"）；新气泡折叠态跟随上一气泡；折叠时仅显示思考内容最后 4 行（流式期间动态摘取最新 4 条），展开恢复全文
-- **仅真实回复落盘 / 进历史**：`chat_history.json` 与对话记录文件不包含思考过程内容
-
-### 消息气泡
-
-- 长消息自动换行：UI 库 label 的 `word_wrap` 尚无渲染实现，灵枢层按 UTF-8 字形宽度（ASCII≈7px、CJK≈font_size+2px）预折行为多行 label
-- 气泡高度随正文行数自动扩大，不截断内容
-
-### 消息区滚动（2026-09-18）
-
-- 气泡布局支持 `msg_scroll_` 偏移滚动：内容超出消息区后可整体上下滚动
-- 气泡控件经 UI 库 `control::model` 的裁剪矩形（`set_clip_rect`）限制在消息区内，不再越界覆盖输入框
-- 滚轮经 `scene.on_wheel` 兜底回调路由到当前视图 `chat_area`（对话/任务/Claw 通用）——控件层无人消费滚轮事件时由宿主接管
-- 新消息 / 流式更新自动钉底（保持最新内容可见）
-
-### 对话持久化
-
-- 文件路径以 `file::get_executable_path()`（`include/file/path.hpp`）定位 exe 所在目录，与启动时的工作目录无关
-- 会话列表和消息历史保存到 `<exe 目录>/res/chat_history.json`
-- 每条消息追加写入 `<exe 目录>/res/message/chat/YYYYMMDD_HHMMSS.txt`（按会话分文件）
-- 启动时自动加载历史，LLM 消息上下文同步重建
-
-### 快捷键
-
-- **Ctrl+V**：粘贴剪贴板内容（所有 text_input 控件）
-- **Enter**：输入框提交消息
-- **Tab**：控件焦点切换
-
-### 输入法
-
-- 中文输入法支持（IME 候选窗跟随输入框位置）
-- `SDL_StartTextInput()` + `SDL_SetTextInputRect()` 启用
-
-## API 接口层
-
-UI 层**只**通过 `ling_shu::services`（chat/task/claw/skill/kb 五个纯虚接口）取数。
-Chat 接口由 `llm_chat_service` 实现，其余视图仍为 stub。
-
-### chat_service 接口
-
-| 方法 | 说明 |
-|------|------|
-| `list_sessions()` | 会话列表（从持久化加载） |
-| `send_message()` | 发送消息 → 调用 AI 后端 → 保存到持久化 + 文件 |
-| `send_message_stream()` | 流式发送消息（SSE）→ 经 `stream_callbacks`（`on_reasoning`/`on_content` 增量回调）区分思考过程与真实回复；默认返回 `nullopt`，由实现按需覆写 |
-| `create_session()` | 新建会话 |
-| `list_models()` | 获取可用模型列表 |
-| `set_model()` | 切换当前模型 |
-| `set_api_config()` | 运行时切换 API 配置 |
-| `current_backend()` | 当前后端名称 |
-
-## 配置
-
-### llm_config.json（库级配置）
-
-```json
-{
-    "default_backend": "openai",
-    "default_model": "gpt-4o",
-    "backends": {
-        "openai": { "api_key": "", "base_url": "https://api.openai.com/v1" },
-        "anthropic": { "api_key": "", "default_model": "claude-sonnet-4-20250514" },
-        "mimo": { "api_key": "", "base_url": "", "default_model": "" },
-        "lmstudio": { "base_url": "http://localhost:1234/v1", "default_model": "" }
-    }
-}
-```
-
-### api.config（运行时配置，自动生成）
-
-```
-http://localhost:1234/v1
-your-api-key-here
-```
-
-## 已知库级修复
-
-- `llm_http_client` 新增 `set_default_header()` 方法（修复所有后端缺失 Authorization 头）
-- `sdl2_event_converter` 补上 `convert_sdl_modifiers()`（修复 Ctrl/Shift/Alt 修饰键丢失）
-- `text_input` 新增 Ctrl+V 粘贴支持
-- `label` 背景色使用 `alpha=1` 避免 `apply_theme_defaults()` 覆盖透明色
-- `scene` 鼠标按下时释放非命中控件焦点（修复 text_input 失焦高亮不退出）
-- `window_manager::create_window` 创建窗口前设置 `SDL_SetHint(SDL_HINT_IME_SHOW_UI, "1")`（修复 Windows 下 SDL2 窗口中文输入法候选窗不显示）
-
-## 里程碑
-
-- [x] AI 后端服务接入（OpenAI/Anthropic/MiMo/LMStudio）
-- [x] 模型选择器 + API 配置弹窗
-- [x] 对话持久化（JSON + 文件）
-- [x] 中文输入 + Ctrl+V 粘贴
-- [x] 思考开关 + 流式输出（SSE，区分思考过程与真实回复，仅回复落盘）
-- [x] 思考折叠（折叠头按钮，折叠态跟随上一气泡，折叠仅显示最后 4 行）
-- [x] 消息区滚动（气泡布局偏移 + model 裁剪矩形 + scene.on_wheel 兜底，新消息自动钉底）
-- [ ] 完善 declarative 层（重构迁移路径）
-- [ ] 技能卡片 / 知识条目数据接入
+- UI 分支为占位接口（`examples/灵枢/src/ui/ui_placeholder.cpp`），本体待下阶段声明式 UI 接入；LINGSHU_BUILD_UI=ON/OFF 两配置均须编译绿。
+- `port` 变更需重启后端：`--set port=N` 只写 config，运行中的 `--server` 不迁移监听端口。
+- config.json 已有文件损坏时不自动重写；修复走 `--set`。
+- `--list` 的 `from_cache` 仅在常驻后端路径出现；前端直连（后端未起）现扫现答。
+- 网关先例坑位继承：中文路径 UTF-8 全链转换（`examples/灵枢/src/config/path_text.h` u8 通道）、退出路径不走 MES、单实例只观测不杀。

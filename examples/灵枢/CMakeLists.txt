@@ -1,71 +1,128 @@
 # examples/灵枢/CMakeLists.txt
-# 灵枢 —— AI 桌面助手示例（WindowUI 控件层复刻 code.html 设计稿）
+# 灵枢 —— 单 exe 多角色示例（方案：2026-12-02 examples/灵枢 全量重构，T3 骨架轮）
 #
-# 构建：cmake --build build --target ling_shu
+# 角色分发（方案 0.1 的 9 种启动模式）：
+#   无参          前端启动器（T7 填充：探活 -> 拉起 --server -> UI 分支）
+#   --server      后端常驻（T4 填充：127.0.0.1 三端点 + lingshu.ctl + config）
+#   #3-#8         业务命令（T7 填充：读 ctl -> POST /api/command 转发后端）
+#   --help        前端本地静态帮助（argv 表驱动，无业务逻辑）
+#
+# 构建：cmake --build build --target ling_shu --config Release
 # 运行：build/bin/<配置>/灵枢/ling_shu.exe
+#
+# LINGSHU_BUILD_UI（默认 OFF，约束 C4）：ON 时给目标加 LINGSHU_BUILD_UI 编译定义
+# 并把 src/ui/ui_placeholder.cpp 收进源列表；OFF 时不编译该分支。两配置都必须编译绿。
+
+option(LINGSHU_BUILD_UI "灵枢：编译下阶段声明式窗口 UI 的占位接口（默认 OFF）" OFF)
+
+# ---- 门禁：依赖库目标不齐则整体跳过本目标（网关先例，告警不判失败）----
+# T4 起后端常驻需要 http_server/http_client（network）、MES 日志（message）、
+# exe 路径（file）、ctl 令牌（id）、线程池（runtime）；argparse（parser）为 T3 既有。
+if(NOT (TARGET mylib_parser AND TARGET mylib_network AND TARGET mylib_message AND
+        TARGET mylib_file AND TARGET mylib_id AND TARGET mylib_runtime AND
+        TARGET mylib_communication_git))
+    message(WARNING
+        "灵枢依赖库目标（mylib_parser/mylib_network/mylib_message/"
+        "mylib_file/mylib_id/mylib_runtime/mylib_communication_git）未齐备，跳过 ling_shu 构建")
+    return()
+endif()
 
 set(LINGSHU_SOURCES
     src/main.cpp
-    src/app.cpp
-    src/views.cpp
-    src/llm_chat_service.cpp
-    src/chat_storage.cpp
-    src/model_selector.cpp
+    src/cli/cli_options.h
+    src/cli/cli_parser.h
+    src/cli/cli_parser.cpp
+    src/cli/help_text.h
+    src/cli/help_text.cpp
+    src/config/path_text.h
+    src/config/lingshu_config.h
+    src/config/lingshu_config.cpp
+    src/model_scope/chunked_decode.h
+    src/model_scope/sha256.h
+    src/model_scope/sha256.cpp
+    src/model_scope/http_fetch.h
+    src/model_scope/http_fetch.cpp
+    src/model_scope/model_scope_client.h
+    src/model_scope/model_scope_client.cpp
+    src/llama_repo/llama_repo_client.h
+    src/llama_repo/llama_repo_client.cpp
+    src/server/ctl_file.h
+    src/server/ctl_file.cpp
+    src/commands/command_router.h
+    src/commands/command_router.cpp
+    src/commands/model_inventory.h
+    src/commands/model_inventory.cpp
+    src/commands/model_cache.h
+    src/commands/model_cache.cpp
+    src/roles/role_server.h
+    src/roles/role_server.cpp
+    src/roles/role_launcher.h
+    src/roles/role_launcher.cpp
+    src/roles/role_forward.h
+    src/roles/role_forward.cpp
+    src/roles/role_stop.h
+    src/roles/role_stop.cpp
+    src/roles/frontend_protocol.h
+    src/roles/frontend_protocol.cpp
+    src/roles/reply_format.h
+    src/roles/reply_format.cpp
+    src/roles/stage_placeholder.h
+    src/roles/stage_placeholder.cpp
 )
 
+# LINGSHU_BUILD_UI=ON 才编译 UI 占位接口 TU（OFF 不参与编译，约束 C4）
+if(LINGSHU_BUILD_UI)
+    list(APPEND LINGSHU_SOURCES
+        src/ui/ui_placeholder.h
+        src/ui/ui_placeholder.cpp
+    )
+endif()
+
+# 全仓唯一的灵枢可执行目标（约束 C2：不建双 exe）
 add_executable(ling_shu ${LINGSHU_SOURCES})
+
+# 平台定义 + 编译选项（与库侧 cmake/Platform.cmake 的成对用法对齐：
+# definitions 提供 _CRT_SECURE_NO_WARNINGS / WIN32_LEAN_AND_MEAN / NOMINMAX；
+# compile_options 提供 MSVC /utf-8 /W3 /MP /FS）
+mylib_set_platform_definitions(ling_shu)
+mylib_set_platform_compile_options(ling_shu)
 
 target_include_directories(ling_shu PRIVATE
     ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/include   # ling_shu::api 接口头
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
+# 链接按需最小化（T4）：parser=argparse+json_value；network=http_server/http_client；
+# message=MES 运行期日志；file=exe 路径；id=ctl 一次性令牌；runtime=线程池；
+# communication_git=T6 llama clone/pull（PUBLIC 传递 communication=ProcessPipe 与 message）。
+# 不链 mylib_ui_core / mylib_ai_client（旧实现的依赖，已随旧码删除）
 target_link_libraries(ling_shu PRIVATE
-    mylib_ui_core
-    mylib_ai_client
+    mylib_parser
+    mylib_network
+    mylib_message
+    mylib_file
+    mylib_id
+    mylib_runtime
+    mylib_communication_git
 )
 
-# 输出目录：项目约定 build/bin/<配置>/灵枢/
+# UI 占位接口的编译定义（约束 C4）
+if(LINGSHU_BUILD_UI)
+    target_compile_definitions(ling_shu PRIVATE LINGSHU_BUILD_UI)
+endif()
+
+# 输出目录：项目约定 build/bin/<配置>/灵枢/（STANDARDS §5）
 set_target_properties(ling_shu PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/灵枢"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin/Debug/灵枢"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin/Release/灵枢"
 )
 
-# SDL2 后端：WHOLE_ARCHIVE 保证静态注册不被链接器丢弃（同 大庚剑阵）
-if(TARGET SDL2::SDL2)
-    target_link_libraries(ling_shu PRIVATE
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_sdl2>
-        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_ui_rhi>
-        SDL2::SDL2
-        $<IF:$<TARGET_EXISTS:SDL2::SDL2main>,SDL2::SDL2main,>
-        $<IF:$<TARGET_EXISTS:SDL2_image::SDL2_image>,SDL2_image::SDL2_image,>
-        $<IF:$<TARGET_EXISTS:SDL2_ttf::SDL2_ttf>,SDL2_ttf::SDL2_ttf,>
-    )
-    target_compile_definitions(ling_shu PRIVATE MYLIB_UI_SDL2_ENABLED)
-else()
-    message(WARNING "未找到 SDL2::SDL2，跳过 灵枢 示例构建（需要 vcpkg 安装 sdl2/sdl2-image/sdl2-ttf）")
-endif()
-
-# ---- 资源复制：examples/灵枢/res → 输出目录/res（非根目录 res）----
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/res")
-    add_custom_command(TARGET ling_shu POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/res"
-            "$<TARGET_FILE_DIR:ling_shu>/res"
-        COMMENT "Copying 灵枢 res..."
-    )
-endif()
-
-# ---- MSVC 运行时 DLL 构建后自动复制 ----
-if(MSVC)
-    set(_RUNTIME_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/copy_msvc_runtime.cmake")
-    add_custom_command(TARGET ling_shu POST_BUILD
-        COMMAND ${CMAKE_COMMAND}
-            -DOUTPUT_DIR=$<TARGET_FILE_DIR:ling_shu>
-            -DMSVC_TOOLS_DIR=${CMAKE_CXX_COMPILER}
-            -P "${_RUNTIME_SCRIPT}"
-        COMMENT "Copying MSVC runtime DLLs..."
-    )
-endif()
+# ---- C5 输出平铺：exe 同级建 bin/（llama 构建产物）与 ui/（UI 构型）占位目录 ----
+# T9 口径更新：config.json 由运行期自动生成（--server 启动路径与业务命令路径
+# 首次执行时，见 lingshu_config.h 的 ensure_default_config），仍不在构建期预生成。
+add_custom_command(TARGET ling_shu POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ling_shu>/bin"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ling_shu>/ui"
+    COMMENT "灵枢输出平铺占位：bin/ 与 ui/（config.json 由运行期首次执行自动生成）"
+)

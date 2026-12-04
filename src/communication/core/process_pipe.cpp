@@ -242,13 +242,44 @@ comm_result<void> ProcessPipe::start() {
     std::wstring wcommand_line = utf8_to_wide(command_line);
     std::wstring wworking_dir = utf8_to_wide(impl_->working_dir);
 
-    STARTUPINFOW si;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.hStdError = impl_->hChildStd_ERR_Wr;
-    si.hStdOutput = impl_->hChildStd_OUT_Wr;
-    si.hStdInput = impl_->hChildStd_IN_Rd;
-    si.dwFlags |= STARTF_USESTDHANDLES;
+    // 句柄继承白名单（PROC_THREAD_ATTRIBUTE_HANDLE_LIST）：只允许子进程继承
+    // 本对象标准 IO 管道的三个子进程侧端，不继承父进程自身的其他可继承句柄
+    // （控制台、上游捕获 stdout/stderr 的管道写端等）。否则常驻型子进程（如
+    // detach 后台服务）会长期持有父进程输出管道的写端，父进程退出后该管道
+    // 无 EOF，上游（shell/启动器）等待输出结束将无限期挂起。
+    HANDLE inherit_handles[3] = {
+        impl_->hChildStd_IN_Rd,
+        impl_->hChildStd_OUT_Wr,
+        impl_->hChildStd_ERR_Wr,
+    };
+
+    // 先以空指针调用取得所需属性列表大小（文档规定的两段式用法）
+    SIZE_T attribute_size = 0;
+    (void)InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_size);
+    std::vector<char> attribute_buffer(attribute_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attribute_list =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attribute_buffer.data());
+    if (!InitializeProcThreadAttributeList(attribute_list, 1, 0, &attribute_size)) {
+        print(MES::_err, "<ProcessPipe> 初始化进程属性列表失败，错误码: " + std::to_string(GetLastError()));
+        return comm_result<void>::failure(communication_error::process_start_failed,
+            "初始化进程属性列表失败，错误码: " + std::to_string(GetLastError()));
+    }
+    if (!UpdateProcThreadAttribute(attribute_list, 0,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        inherit_handles, sizeof(inherit_handles), nullptr, nullptr)) {
+        DeleteProcThreadAttributeList(attribute_list);
+        print(MES::_err, "<ProcessPipe> 设置句柄继承白名单失败，错误码: " + std::to_string(GetLastError()));
+        return comm_result<void>::failure(communication_error::process_start_failed,
+            "设置句柄继承白名单失败，错误码: " + std::to_string(GetLastError()));
+    }
+
+    STARTUPINFOEXW siex;
+    ZeroMemory(&siex, sizeof(siex));
+    siex.StartupInfo.cb = sizeof(siex);
+    siex.StartupInfo.hStdError = impl_->hChildStd_ERR_Wr;
+    siex.StartupInfo.hStdOutput = impl_->hChildStd_OUT_Wr;
+    siex.StartupInfo.hStdInput = impl_->hChildStd_IN_Rd;
+    siex.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
 
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
@@ -261,17 +292,20 @@ comm_result<void> ProcessPipe::start() {
         nullptr,
         nullptr,
         TRUE,
-        CREATE_NO_WINDOW,
+        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
         nullptr,
         working_dir_ptr,
-        &si,
+        &siex.StartupInfo,
         &pi)) {
 
+        DeleteProcThreadAttributeList(attribute_list);
         unsigned long error = GetLastError();
         print(MES::_err, "<ProcessPipe> 创建进程失败，错误代码: " + std::to_string(error));
         return comm_result<void>::failure(communication_error::process_start_failed,
             "创建进程失败，错误代码: " + std::to_string(error));
     }
+
+    DeleteProcThreadAttributeList(attribute_list);
 
     impl_->process_handle = pi.hProcess;
     impl_->thread_handle = pi.hThread;

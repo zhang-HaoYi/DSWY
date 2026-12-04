@@ -21,6 +21,23 @@
 
 namespace network::http {
 
+// SSL 逐帧日志门控（默认关闭，见开发手册 09_api_http_core.md）
+// 参考 rhi/debug/rhi_debug_config.h 的 get/set 风格：开关是 inline 全局量，
+// 关闭态调用点的 std::to_string 拼接整段不求值、不产生输出。
+namespace ssl_frame_log {
+
+inline bool g_enabled = false;
+
+inline bool is_enabled() {
+    return g_enabled;
+}
+
+inline void set_enabled(bool enable) {
+    g_enabled = enable;
+}
+
+} // namespace ssl_frame_log
+
 /**
  * @brief HTTP 连接配置
  */
@@ -187,4 +204,13 @@ private:
     std::atomic<bool> is_shutdown_{ false };
 };
 
-}
+} // namespace network::http
+
+// SSL 逐帧日志懒求值宏：expr 仅在开关开启时求值。
+// 关闭态 (expr) 整段不进 if 体，std::to_string 拼接与 print 均不发生。
+#define NETWORK_SSL_FRAME_LOG(expr)                                       \
+    do {                                                                  \
+        if (::network::http::ssl_frame_log::is_enabled()) {               \
+            ::print(MES::_log, (expr));                                   \
+        }                                                                 \
+    } while (0)

@@ -308,7 +308,7 @@ bool http_connection::send_ssl_data(const uint8_t* data, size_t length) {
     if (!ssl_) return false;
     auto& ssl_ctx = network::ssl_context::instance();
     int sent = ssl_ctx.send(ssl_, data, length);
-    print(MES::_log, "<SSL> Send " + std::to_string(length) + " bytes, result=" + std::to_string(sent));
+    NETWORK_SSL_FRAME_LOG("<SSL> Send " + std::to_string(length) + " bytes, result=" + std::to_string(sent));
     return sent > 0;
 }
 
@@ -318,11 +318,13 @@ bool http_connection::receive_ssl_data(uint8_t* buffer, size_t buffer_size, size
         return false;
     }
     auto& ssl_ctx = network::ssl_context::instance();
-    print(MES::_log, "<SSL> Waiting to receive (buffer_size=" + std::to_string(buffer_size) + ")...");
+    NETWORK_SSL_FRAME_LOG("<SSL> Waiting to receive (buffer_size=" + std::to_string(buffer_size) + ")...");
     int received = ssl_ctx.receive(ssl_, buffer, buffer_size);
-    print(MES::_log, "<SSL> Receive result=" + std::to_string(received));
+    NETWORK_SSL_FRAME_LOG("<SSL> Receive result=" + std::to_string(received));
     if (received < 0) {
         bytes_received = 0;
+        // 错误路径保留精简错误可观测性（不在逐帧洪峰路径）。
+        print(MES::_err, "<SSL> Receive failed, result=" + std::to_string(received));
         return false;
     }
     bytes_received = static_cast<size_t>(received);

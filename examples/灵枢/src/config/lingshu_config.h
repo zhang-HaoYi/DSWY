@@ -1,0 +1,88 @@
+/**
+ * @file lingshu_config.h
+ * @brief config.json 读写：三档优先级、首次自动生成、键白名单、原子写（方案 0.3-3 + T9 裁定）
+ *
+ * 键面（T9 裁定后口径，README 由 T8 同步）：
+ *   port       整数 1-65535    后端 HTTP 端口（默认 8765）
+ *   models_dir 字符串（UTF-8）  模型目录，相对值按 exe 目录解析（默认 exe 旁 models）
+ *   models     models_dir 的读取别名（同义互认）；写入侧一律归一为 models_dir。
+ *              这是 T9 用户裁定的行为变更：旧 T4 口径只有 models 键，且用户实测
+ *              误写 models_dir 后 --list 不生效，故两键归一。
+ * 写入白名单：仅 port 与 models_dir（models 别名归一）可写；白名单外键报错退 1，
+ * 不再静默写废键（T9 裁定）。已有文件中既有的其他键在合并写时原样保留。
+ *
+ * 三档优先级：命令行显式值（--port / --set 结果）> config.json > 内置默认。
+ * 首次自动生成（T9 推翻 T4 缺省不生成）：load_config 仍只读不写；缺省文件的
+ * 自动生成分离为 ensure_default_config，由 --server 启动路径与业务命令路径
+ * 首次执行时触发；已有文件哪怕损坏也不自动重写（修复语义只走 --set）。
+ * 解析失败回默认：损坏 JSON 不抛出、不崩（C10），记入 warnings 由调用方输出。
+ * 原子写：先写 config.json.tmp 再 rename 覆盖，读者不会看到半截文件。
+ *
+ * C10：本 TU 只包含 parser/json/json_value.h，不与 json_parser.h 混包含。
+ */
+#pragma once
+
+#include <filesystem>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace lingshu {
+
+/// 配置快照（load_config 的返回值）
+struct LingshuConfig {
+    int port = 8765;              ///< 内置默认端口（config.json 缺 port 时生效）
+    std::string models_dir;       ///< 模型目录（UTF-8 绝对路径）
+    bool from_file = false;       ///< 是否成功读到 config.json
+    std::vector<std::string> warnings;  ///< 读取期告警（类型错误/未知键/解析失败）
+};
+
+/// config.json 路径（exe 目录 / config.json）
+std::filesystem::path config_file_path(const std::filesystem::path& exe_dir);
+
+/**
+ * @brief 读取配置（只读不写；文件缺失或损坏一律回默认，绝不生成文件）
+ *
+ * 键归一（T9）：models_dir 与 models 同义互认，两键同现时以 models_dir 为准并记告警。
+ * 自动生成不在本函数：首次生成由 ensure_default_config 在指定角色路径触发。
+ *
+ * @param exe_dir exe 所在目录（相对键按它解析）
+ */
+LingshuConfig load_config(const std::filesystem::path& exe_dir);
+
+/**
+ * @brief 首次运行自动生成默认 config.json（T9 裁定，推翻 T4 缺省不生成）
+ *
+ * 生成点：需要读 config 的 --server 启动路径与业务命令路径首次执行时调用；
+ * --help / 无参探活命中等不落盘路径不调用。已有文件（哪怕损坏）一律不重写，
+ * 只在文件缺失时生成含 port 与 models_dir 默认值的配置（原子写）。
+ *
+ * @param error 失败时写入人读原因（成功或无需生成时清空）
+ * @return true 配置就绪（已存在或生成成功）；false 生成失败（可继续用默认值）
+ */
+bool ensure_default_config(const std::filesystem::path& exe_dir, std::string& error);
+
+/**
+ * @brief 端口三档取值：cli_port > 0 用 cli_port，否则 cfg.port（其默认即 8765）
+ *
+ * cfg.port 保证已在 1-65535（load_config 越界回默认），故本函数不再夹逼。
+ */
+int resolve_port(int cli_port, const LingshuConfig& cfg);
+
+/**
+ * @brief 把 k=v 对合并写入 config.json（原子写；文件不存在则创建）
+ *
+ * 键白名单（T9 裁定）：仅 port 与 models_dir 可写；models 作为别名归一写入为
+ * models_dir；白名单外键直接报错（error 列出合法键名），不再静默写废键。
+ * 类型口径：键 port 校验为 1-65535 整数并存为 JSON number；models_dir 存为
+ * UTF-8 字符串。底稿读取时把既有 models 键归一为 models_dir（models_dir 已存在
+ * 则不动）；其余既有键原样保留。已有文件损坏时以空对象为底重写（修复语义）。
+ *
+ * @param error 失败时写入人读原因（成功时清空）
+ * @return true 成功
+ */
+bool write_config_pairs(const std::filesystem::path& exe_dir,
+                        const std::vector<std::pair<std::string, std::string>>& kvs,
+                        std::string& error);
+
+} // namespace lingshu
