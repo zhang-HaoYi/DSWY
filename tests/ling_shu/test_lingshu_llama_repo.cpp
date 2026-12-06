@@ -14,6 +14,7 @@
 
 #include <debug/test.hpp>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -318,6 +319,389 @@ DEBUG_TEST(lingshu_llama_repo, install_gate_update_overrides_exe) {
     // 无产物 + 带 --update：同样以更新为准
     DEBUG_EXPECT_TRUE(lingshu::decide_llama_install(false, true, true, true) ==
                       lingshu::LlamaInstallAction::pull_build);
+}
+
+// ==================== 产物清单纯函数（造假构建树，不跑 cmake/不碰 System32） ====================
+
+namespace {
+
+/// 造一个空文件（父目录不存在则建）；只碰 %TEMP% 下的临时树
+void touch_file(const fs::path& p) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    std::ofstream out(p, std::ios::binary);
+    out << "";
+}
+
+/// 文件名列表里是否含某个名字
+bool has_name(const std::vector<fs::path>& paths, const char* name) {
+    for (const fs::path& p : paths) {
+        if (p.filename().string() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 字符串集合里是否含某个名字
+bool has_string(const std::vector<std::string>& names, const char* name) {
+    for (const std::string& n : names) {
+        if (n == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 环境变量作用域守卫：析构时按原值恢复（原来没有该变量则清空＝移除）
+class EnvGuard {
+public:
+    explicit EnvGuard(const char* name) : name_(name) {
+        const char* value = std::getenv(name);
+        had_value_ = value != nullptr;
+        if (had_value_) {
+            old_value_ = value;
+        }
+    }
+    ~EnvGuard() {
+        set(name_, had_value_ ? old_value_.c_str() : "");
+    }
+    EnvGuard(const EnvGuard&) = delete;
+    EnvGuard& operator=(const EnvGuard&) = delete;
+
+    /// 写入环境变量（空串表示移除，与 _putenv_s 语义一致）
+    static void set(const char* name, const char* value) {
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        if (value == nullptr || *value == '\0') {
+            unsetenv(name);
+        } else {
+            setenv(name, value, 1);
+        }
+#endif
+    }
+
+private:
+    const char* name_;
+    bool had_value_ = false;
+    std::string old_value_;
+};
+
+/// PATH 分隔符（与实现侧保持一致便于拼测试值）
+char path_separator() {
+#ifdef _WIN32
+    return ';';
+#else
+    return ':';
+#endif
+}
+
+/// 由若干目录拼一条 PATH 值（测试目录名全 ASCII，path::string 与实现侧 UTF-8 口径一致）
+std::string join_path(const std::vector<fs::path>& dirs) {
+    std::string text;
+    for (const fs::path& dir : dirs) {
+        if (!text.empty()) {
+            text.push_back(path_separator());
+        }
+        text += dir.string();
+    }
+    return text;
+}
+
+} // namespace
+
+DEBUG_TEST(lingshu_llama_repo, collect_bin_artifacts_picks_multi_config_dir) {
+    const fs::path root = make_test_dir("lingshu_bin_artifacts_test_multi");
+    const fs::path build = root / "build";
+    // VS 多配置口径：build/bin/Release 下 exe + 运行库 + 无关文件（llava/readme 不该被收）
+    const fs::path out_dir = build / "bin" / "Release";
+    touch_file(out_dir / "llama-server.exe");
+    touch_file(out_dir / "llama-server-impl.dll");
+    touch_file(out_dir / "ggml-base.dll");
+    touch_file(out_dir / "ggml-cpu.dll");
+    touch_file(out_dir / "llama.dll");
+    touch_file(out_dir / "llama-common.dll");
+    touch_file(out_dir / "mtmd.dll");
+    touch_file(out_dir / "llava.dll");
+    touch_file(out_dir / "readme.txt");
+    // 同时造 build/llama-server.exe：多配置目录优先，根目录这份不应被选中
+    touch_file(build / "llama-server.exe");
+
+    const lingshu::LlamaBinArtifacts artifacts = lingshu::collect_bin_artifacts(build);
+    DEBUG_EXPECT_EQ(artifacts.output_dir, out_dir);
+    DEBUG_EXPECT_EQ(artifacts.executables.size(), std::size_t(1));
+    if (artifacts.executables.size() == 1) {
+        DEBUG_EXPECT_EQ(artifacts.executables[0].filename().string(),
+                        std::string("llama-server.exe"));
+    }
+    // 运行时 DLL：llama*/ggml*/mtmd* 全收，llava.dll 与 readme.txt 排除
+    DEBUG_EXPECT_EQ(artifacts.runtime_dlls.size(), std::size_t(6));
+    DEBUG_EXPECT_TRUE(has_name(artifacts.runtime_dlls, "ggml-base.dll"));
+    DEBUG_EXPECT_TRUE(has_name(artifacts.runtime_dlls, "ggml-cpu.dll"));
+    DEBUG_EXPECT_TRUE(has_name(artifacts.runtime_dlls, "llama.dll"));
+    DEBUG_EXPECT_TRUE(has_name(artifacts.runtime_dlls, "llama-common.dll"));
+    DEBUG_EXPECT_TRUE(has_name(artifacts.runtime_dlls, "mtmd.dll"));
+    DEBUG_EXPECT_TRUE(has_name(artifacts.runtime_dlls, "llama-server-impl.dll"));
+    DEBUG_EXPECT_FALSE(has_name(artifacts.runtime_dlls, "llava.dll"));
+    DEBUG_EXPECT_FALSE(has_name(artifacts.runtime_dlls, "readme.txt"));
+    // 按文件名升序（清单可复现）
+    bool sorted = true;
+    for (std::size_t i = 1; i < artifacts.runtime_dlls.size(); ++i) {
+        if (artifacts.runtime_dlls[i - 1].filename().string() >
+            artifacts.runtime_dlls[i].filename().string()) {
+            sorted = false;
+            break;
+        }
+    }
+    DEBUG_EXPECT_TRUE(sorted);
+}
+
+DEBUG_TEST(lingshu_llama_repo, collect_bin_artifacts_falls_back) {
+    const fs::path root = make_test_dir("lingshu_bin_artifacts_test_fallback");
+    const fs::path build = root / "build";
+    fs::create_directories(build);
+    // 只有 build 根目录有 exe：命中 build
+    touch_file(build / "llama-server.exe");
+    lingshu::LlamaBinArtifacts artifacts = lingshu::collect_bin_artifacts(build);
+    DEBUG_EXPECT_EQ(artifacts.output_dir, build);
+    DEBUG_EXPECT_EQ(artifacts.executables.size(), std::size_t(1));
+    // 再造 build/Release/llama-server.exe：命中更靠前的 build/Release
+    touch_file(build / "Release" / "llama-server.exe");
+    artifacts = lingshu::collect_bin_artifacts(build);
+    DEBUG_EXPECT_EQ(artifacts.output_dir, build / "Release");
+    DEBUG_EXPECT_EQ(artifacts.executables.size(), std::size_t(1));
+}
+
+DEBUG_TEST(lingshu_llama_repo, collect_bin_artifacts_empty_when_absent) {
+    const fs::path root = make_test_dir("lingshu_bin_artifacts_test_absent");
+    const fs::path build = root / "build";
+    fs::create_directories(build);
+    // 空构建树：三个容器全空、output_dir 为空（调用方据此报"产物未找到"）
+    const lingshu::LlamaBinArtifacts artifacts = lingshu::collect_bin_artifacts(build);
+    DEBUG_EXPECT_TRUE(artifacts.executables.empty());
+    DEBUG_EXPECT_TRUE(artifacts.runtime_dlls.empty());
+    DEBUG_EXPECT_TRUE(artifacts.output_dir.empty());
+    // 目录本身不存在也不抛、同样全空
+    const lingshu::LlamaBinArtifacts missing = lingshu::collect_bin_artifacts(root / "nope");
+    DEBUG_EXPECT_TRUE(missing.executables.empty());
+    DEBUG_EXPECT_TRUE(missing.runtime_dlls.empty());
+    DEBUG_EXPECT_TRUE(missing.output_dir.empty());
+}
+
+DEBUG_TEST(lingshu_llama_repo, missing_required_runtime_dlls_reports_absent) {
+    const fs::path root = make_test_dir("lingshu_bin_artifacts_test_missing");
+    const fs::path bin = root / "bin";
+    fs::create_directories(bin);
+    touch_file(bin / "llama-server.exe");
+    touch_file(bin / "ggml-base.dll");  // 只放 1/5
+    std::vector<std::string> missing = lingshu::missing_required_runtime_dlls(bin);
+    // 不依赖顺序：比集合大小 + 成员
+    DEBUG_EXPECT_EQ(missing.size(), std::size_t(4));
+    DEBUG_EXPECT_TRUE(has_string(missing, "ggml.dll"));
+    DEBUG_EXPECT_TRUE(has_string(missing, "llama-common.dll"));
+    DEBUG_EXPECT_TRUE(has_string(missing, "llama.dll"));
+    DEBUG_EXPECT_TRUE(has_string(missing, "mtmd.dll"));
+    DEBUG_EXPECT_FALSE(has_string(missing, "ggml-base.dll"));
+
+    // 五个必需 DLL 都放齐：返回空
+    touch_file(bin / "ggml.dll");
+    touch_file(bin / "llama-common.dll");
+    touch_file(bin / "llama.dll");
+    touch_file(bin / "mtmd.dll");
+    DEBUG_EXPECT_TRUE(lingshu::missing_required_runtime_dlls(bin).empty());
+
+    // bin/ 无 exe（未安装）：原样返回全集 5 个，调用方按需过滤
+    const fs::path empty_bin = root / "empty_bin";
+    fs::create_directories(empty_bin);
+    const std::vector<std::string> all = lingshu::missing_required_runtime_dlls(empty_bin);
+    DEBUG_EXPECT_EQ(all.size(), std::size_t(5));
+    DEBUG_EXPECT_TRUE(has_string(all, "ggml-base.dll"));
+}
+
+DEBUG_TEST(lingshu_llama_repo, collect_vc_runtime_dlls_from_seed) {
+    const fs::path root = make_test_dir("lingshu_bin_artifacts_test_vc");
+    const fs::path seed = root / "seed";
+    fs::create_directories(seed);
+    // seed_dir 内已有运行库（部分生成器就地放一份）：优先复用，不扫工具链
+    touch_file(seed / "MSVCP140.dll");
+    touch_file(seed / "VCRUNTIME140.dll");
+    touch_file(seed / "llama.dll");  // 非 VC 运行库，不该混进来
+    const std::vector<fs::path> found = lingshu::collect_vc_runtime_dlls(seed);
+    DEBUG_EXPECT_EQ(found.size(), std::size_t(2));
+    DEBUG_EXPECT_TRUE(has_name(found, "MSVCP140.dll"));
+    DEBUG_EXPECT_TRUE(has_name(found, "VCRUNTIME140.dll"));
+
+    // 空 seed、无工具链环境、PATH 为空：返回空且不抛（绝不去 System32 取系统 DLL）
+    const fs::path empty_seed = root / "empty_seed";
+    fs::create_directories(empty_seed);
+    const bool has_redist_env = std::getenv("VCToolsRedistDir") != nullptr;
+    const bool has_install_env = std::getenv("VCToolsInstallDir") != nullptr;
+    {
+        // PATH 也清空，隔离本机工具链（该来源由下面单独的用例覆盖）
+        EnvGuard path_guard("PATH");
+        EnvGuard::set("PATH", "");
+        const std::vector<fs::path> none = lingshu::collect_vc_runtime_dlls(empty_seed);
+        if (!has_redist_env && !has_install_env) {
+            // 无工具链环境时唯一合法结果就是空（系统目录不可作为来源）
+            DEBUG_EXPECT_TRUE(none.empty());
+        } else {
+            // 有工具链环境时允许命中 redist，但只允许 VC 运行库名
+            bool only_vc = true;
+            for (const fs::path& p : none) {
+                const std::string name = p.filename().string();
+                if (name.find("msvcp140") == std::string::npos &&
+                    name.find("vcruntime140") == std::string::npos) {
+                    only_vc = false;
+                    break;
+                }
+            }
+            DEBUG_EXPECT_TRUE(only_vc);
+        }
+        // 目录不存在也不抛、返回空（PATH 仍为空，隔离本机工具链）
+        DEBUG_EXPECT_TRUE(lingshu::collect_vc_runtime_dlls(root / "nope").empty());
+    }
+}
+
+DEBUG_TEST(lingshu_llama_repo, collect_vc_runtime_dlls_from_path) {
+    const fs::path root = make_test_dir("lingshu_bin_artifacts_test_vc_path");
+    const fs::path seed = root / "seed";
+    fs::create_directories(seed);
+    // 无工具链环境变量：本用例只验证 PATH 这一路来源
+    EnvGuard redist_guard("VCToolsRedistDir");
+    EnvGuard install_guard("VCToolsInstallDir");
+    EnvGuard path_guard("PATH");
+    EnvGuard::set("VCToolsRedistDir", "");
+    EnvGuard::set("VCToolsInstallDir", "");
+
+    // 工具链形态目录（模拟 VC/Tools/MSVC/<ver>/bin/Hostx64/x64）与一个普通的软件目录，
+    // 两边都放 VC 运行库：工具链目录命中优先，普通目录只作替补。
+    const fs::path toolchain_dir = root / "VC" / "Tools" / "MSVC" / "14.44.35207" / "bin" /
+                                   "Hostx64" / "x64";
+    const fs::path other_dir = root / "some_app";
+    fs::create_directories(toolchain_dir);
+    fs::create_directories(other_dir);
+    touch_file(toolchain_dir / "VCRUNTIME140.dll");
+    touch_file(toolchain_dir / "VCRUNTIME140_1.dll");
+    touch_file(toolchain_dir / "MSVCP140.dll");
+    touch_file(toolchain_dir / "llama.dll");  // 非 VC 名，不该被收
+    touch_file(other_dir / "vcruntime140_1.dll");
+    touch_file(other_dir / "libfoo.dll");
+
+    // PATH 里工具链目录排在普通目录之后，仍应优先取工具链那份
+    EnvGuard::set("PATH", join_path({other_dir, toolchain_dir}).c_str());
+    const std::vector<fs::path> found = lingshu::collect_vc_runtime_dlls(seed);
+    DEBUG_EXPECT_EQ(found.size(), std::size_t(3));
+    DEBUG_EXPECT_TRUE(has_name(found, "VCRUNTIME140.dll"));
+    DEBUG_EXPECT_TRUE(has_name(found, "VCRUNTIME140_1.dll"));
+    DEBUG_EXPECT_TRUE(has_name(found, "MSVCP140.dll"));
+    DEBUG_EXPECT_FALSE(has_name(found, "llama.dll"));
+    DEBUG_EXPECT_FALSE(has_name(found, "libfoo.dll"));
+    // 命中项必须来自工具链目录而不是替补目录（同名按小写去重后只留一份）
+    bool from_toolchain = false;
+    for (const fs::path& p : found) {
+        if (p.parent_path() == toolchain_dir) {
+            from_toolchain = true;
+            break;
+        }
+    }
+    DEBUG_EXPECT_TRUE(from_toolchain);
+
+    // 只有普通目录（无工具链）时也允许命中，但仅限 VC 运行库名
+    EnvGuard::set("PATH", join_path({other_dir}).c_str());
+    const std::vector<fs::path> fallback = lingshu::collect_vc_runtime_dlls(seed);
+    DEBUG_EXPECT_EQ(fallback.size(), std::size_t(1));
+    DEBUG_EXPECT_TRUE(has_name(fallback, "vcruntime140_1.dll"));
+
+    // PATH 条目带引号与空白也应正确解析（PATH 值常见 "C:\...";D:\... 混排）
+    EnvGuard::set("PATH", (std::string("\"") + toolchain_dir.string() + "\";  ").c_str());
+    const std::vector<fs::path> quoted = lingshu::collect_vc_runtime_dlls(seed);
+    DEBUG_EXPECT_EQ(quoted.size(), std::size_t(3));
+
+    // PATH 全空：仍返回空，不抛
+    EnvGuard::set("PATH", "");
+    DEBUG_EXPECT_TRUE(lingshu::collect_vc_runtime_dlls(seed).empty());
+}
+
+/// 纯函数直测：系统目录判定（造假树，绝不碰真实 System32）
+DEBUG_TEST(lingshu_llama_repo, is_system_dll_dir_excludes_system_tree) {
+    const fs::path root = make_test_dir("lingshu_sysdir_test");
+    const fs::path fake_windows = root / "fake_windows";
+    const fs::path system32 = fake_windows / "System32";
+    const fs::path wbem = system32 / "Wbem";
+    const fs::path ps = system32 / "WindowsPowerShell" / "v1.0";
+    const fs::path ordinary = root / "third_party_app";
+    fs::create_directories(system32);
+    fs::create_directories(wbem);
+    fs::create_directories(ps);
+    fs::create_directories(ordinary);
+
+    // 系统根本身与其下各级目录都判为系统目录
+    DEBUG_EXPECT_TRUE(lingshu::is_system_dll_dir(fake_windows, fake_windows));
+    DEBUG_EXPECT_TRUE(lingshu::is_system_dll_dir(system32, fake_windows));
+    DEBUG_EXPECT_TRUE(lingshu::is_system_dll_dir(wbem, fake_windows));
+    DEBUG_EXPECT_TRUE(lingshu::is_system_dll_dir(ps, fake_windows));
+    // 大小写不敏感（Windows 路径语义）
+    const fs::path upper = root / "FAKE_WINDOWS" / "SYSTEM32";
+    DEBUG_EXPECT_TRUE(lingshu::is_system_dll_dir(upper, fake_windows));
+    // 尾部反斜杠/点段差异不影响判定
+    DEBUG_EXPECT_TRUE(lingshu::is_system_dll_dir(system32 / ".", fake_windows));
+    // 普通第三方目录不是系统目录
+    DEBUG_EXPECT_FALSE(lingshu::is_system_dll_dir(ordinary, fake_windows));
+    // 前缀相同的兄弟目录不得被误判（Windows2 不是 Windows 之下）
+    const fs::path sibling = root / "fake_windows2" / "System32";
+    fs::create_directories(sibling);
+    DEBUG_EXPECT_FALSE(lingshu::is_system_dll_dir(sibling, fake_windows));
+    // 参数缺失时宁放行不误杀
+    DEBUG_EXPECT_FALSE(lingshu::is_system_dll_dir(fs::path(), fake_windows));
+    DEBUG_EXPECT_FALSE(lingshu::is_system_dll_dir(system32, fs::path()));
+}
+
+/// PATH 收集链：系统目录必须被排除（造假 SystemRoot 指向临时树，不读真实系统文件）
+DEBUG_TEST(lingshu_llama_repo, collect_vc_runtime_dlls_excludes_system_dirs) {
+    const fs::path root = make_test_dir("lingshu_vc_path_sysdir");
+    const fs::path seed = root / "seed";
+    fs::create_directories(seed);
+    EnvGuard redist_guard("VCToolsRedistDir");
+    EnvGuard install_guard("VCToolsInstallDir");
+    EnvGuard path_guard("PATH");
+    EnvGuard root_guard("SystemRoot");
+    EnvGuard windir_guard("windir");
+    EnvGuard::set("VCToolsRedistDir", "");
+    EnvGuard::set("VCToolsInstallDir", "");
+
+    const fs::path fake_windows = root / "fake_windows";
+    const fs::path system32 = fake_windows / "System32";
+    const fs::path third_party = root / "third_party_app";
+    fs::create_directories(system32);
+    fs::create_directories(third_party);
+    // 系统目录里放一批"系统 DLL"（全是造假空文件）
+    touch_file(system32 / "vcruntime140_1.dll");
+    touch_file(system32 / "msvcp140.dll");
+    touch_file(third_party / "vcruntime140_1.dll");
+
+    EnvGuard::set("SystemRoot", fake_windows.string().c_str());
+    EnvGuard::set("windir", fake_windows.string().c_str());
+
+    // 1) PATH 只有系统目录：必须返回空，绝不把系统 DLL 当运行库来源
+    EnvGuard::set("PATH", join_path({system32}).c_str());
+    DEBUG_EXPECT_TRUE(lingshu::collect_vc_runtime_dlls(seed).empty());
+
+    // 2) PATH = 系统目录 + 普通第三方目录：只取第三方目录那一份
+    EnvGuard::set("PATH", join_path({system32, third_party}).c_str());
+    const std::vector<fs::path> found = lingshu::collect_vc_runtime_dlls(seed);
+    DEBUG_EXPECT_EQ(found.size(), std::size_t(1));
+    DEBUG_EXPECT_TRUE(has_name(found, "vcruntime140_1.dll"));
+    for (const fs::path& p : found) {
+        DEBUG_EXPECT_TRUE(p.parent_path() == third_party);
+    }
+
+    // 3) PATH 里只有 %SystemRoot% 之下的深层系统目录（WindowsPowerShell）：仍返回空
+    const fs::path ps_dir = system32 / "WindowsPowerShell" / "v1.0";
+    fs::create_directories(ps_dir);
+    touch_file(ps_dir / "msvcp140.dll");
+    EnvGuard::set("PATH", join_path({ps_dir}).c_str());
+    DEBUG_EXPECT_TRUE(lingshu::collect_vc_runtime_dlls(seed).empty());
 }
 
 int main(int argc, char** argv) {

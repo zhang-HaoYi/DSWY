@@ -26,6 +26,7 @@ enum class RunMode {
     cmd_search,   ///< #6 --search <名称|llama>
     cmd_install,  ///< #7 --install <名称|llama>
     cmd_show,     ///< #8 --show <名称>
+    cmd_run,      ///< --run <名称>：加载已安装模型进交互会话（T7，非后端业务命令）
 };
 
 /// 启动模式 → 对应的命令行开关（无参返回空串，help 返回 --help）
@@ -41,11 +42,13 @@ inline const char* mode_switch_name(RunMode mode) {
         case RunMode::cmd_search:   return "--search";
         case RunMode::cmd_install:  return "--install";
         case RunMode::cmd_show:     return "--show";
+        case RunMode::cmd_run:      return "--run";
     }
     return "";
 }
 
 /// 启动模式 → 后端 /api/command 的 cmd 字段名（仅 #3-#8 有值，其余返回空串）
+/// --run 走前端进程内直连 llama 端口（方案 §4），不经后端业务路由，故返回空串。
 inline const char* mode_command_name(RunMode mode) {
     switch (mode) {
         case RunMode::cmd_list:     return "list";
@@ -58,11 +61,13 @@ inline const char* mode_command_name(RunMode mode) {
     }
 }
 
-/// 解析结果：模式 + --port + --update + 位置操作数
+/// 解析结果：模式 + --port + --update/--force + 位置操作数
 struct CliOptions {
     RunMode mode = RunMode::none;   ///< 命令矩阵模式
-    int port = 0;                     ///< --port 原值；0 = 未给；只允许与 --server 同现
+    int port = 0;                     ///< --port 原值；0 = 未给；只允许随 --server（后端端口）
+                                      ///< 或 --run（llama-server 端口，禁 8765）同现
     bool update = false;              ///< --update 附加限定；只允许与 --install llama 同现
+    bool force = false;               ///< --force 附加限定；只允许与 --search <关键字> 同现
     std::vector<std::string> operands;///< 位置操作数：--set 的 k=v 对 / --search 等的名称
 };
 

@@ -43,7 +43,8 @@
   - `GpuStack::rocm` → 追加 `-DGGML_HIP=ON`
   - `GpuStack::none` → 默认 CPU 构建
   - 选项名依据：llama.cpp `ggml/CMakeLists.txt` 的 `option(GGML_CUDA ...)` / `option(GGML_HIP ...)`（无 GGML_HIPBLAS）。
-- 产物拷贝：`build/bin/Release/llama-server.exe`（兼容旧口径 `build/Release/` 与 build 根）拷 exe 旁 `bin/`；**拷贝产物两个：`llama-server.exe` + `llama-server-impl.dll`**（impl.dll 已拷到 exe 旁 bin/，防止 %TEMP% 被系统清理后缺 DLL 依赖；方案 §7 台账 279 行裁定，T8 起文档统一按「已拷贝」口径）。
+- 产物拷贝（`install_llama` 拷贝块）：`collect_bin_artifacts(source_dir / "build")` 按 `build/bin/Release` → `build/Release` → `build/bin` → build 根顺序取首个含 llama-server 可执行文件的目录，随后待拷清单 = 该目录的 exe（`is_server_executable_name`）+ 同目录运行时 DLL（`llama*`/`ggml*`/`mtmd*`，含 `llama-server-impl.dll`）+ `collect_vc_runtime_dlls(output_dir)` 的可选 VC 运行库（来源三档：构建输出目录就地的那份 → `VCToolsRedistDir`/`VCToolsInstallDir` 的 redist 树 → 解析 PATH 各目录的直接子项，其中 `VC\Tools\MSVC\<ver>\bin\Hostx64\x64` 一类工具链目录命中优先、其它 PATH 目录命中作替补；**绝不取 System32**）；按小写目标文件名去重（同名只拷一次，保留先出现的：exe > 构建树 DLL > VC 运行库），逐个 `cmake -E copy_if_different` 到 exe 旁 `bin/`，成功项记入 `copied_artifacts`。PATH 这一档是必需的兜底：`VCToolsRedistDir`/`VCToolsInstallDir` 只在 VS 开发者命令行里存在，普通双击启动灵枢时两者皆空，实测会一项 VC 运行库都拷不到。
+- 缺 DLL 的两级处理：构建树未产出运行时 DLL 时只在 `build_log` 追加告警（提示 `--update` 重编）；拷完 `bin/` 仍缺必需运行库（`missing_required_runtime_dlls` 的 ggml-base/ggml/llama-common/llama/mtmd 五项）时同样只告警不判失败（可装 VC++ 运行库后重试）。`inspect_llama` 的缺失运行库提示仅在 exe 已存在时给出（`out.built` 为真才查），避免把未安装误报成缺 DLL。
 - 沙箱拒绝 %TEMP%/lingshu 操作：按 AGENTS 提权；实现报明确错误停步上报，不换目录不降完整性。
 
 ## 4 信息展示与运行配置

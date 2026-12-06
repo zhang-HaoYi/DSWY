@@ -140,6 +140,38 @@ DEBUG_TEST(lingshu_frontend, stop_mode_parse_and_mutex) {
     DEBUG_EXPECT_TRUE(with_help.options.mode == lingshu::RunMode::help);
 }
 
+// --force 解析与互斥（T3：--search 附加限定参数）：单独出现退 2；
+// 与 --search <关键字> 并存退 0 且 token 透传到 operands 末尾；
+// 与其他模式 / --server 并存退 2；--help 优先。
+DEBUG_TEST(lingshu_frontend, force_search_parse_and_mutex) {
+    const lingshu::CliParseResult alone = lingshu::parse_cli({"--force"});
+    DEBUG_EXPECT_FALSE(alone.ok);
+    DEBUG_EXPECT_EQ(alone.exit_code, 2);
+
+    const lingshu::CliParseResult with_search =
+        lingshu::parse_cli({"--search", "Qwen", "--force"});
+    DEBUG_EXPECT_TRUE(with_search.ok);
+    DEBUG_EXPECT_EQ(with_search.exit_code, 0);
+    DEBUG_EXPECT_TRUE(with_search.options.mode == lingshu::RunMode::cmd_search);
+    DEBUG_EXPECT_TRUE(with_search.options.force);
+    DEBUG_EXPECT_EQ(with_search.options.operands.size(), 2);
+    DEBUG_EXPECT_STREQ(with_search.options.operands[0].c_str(), "Qwen");
+    DEBUG_EXPECT_STREQ(with_search.options.operands[1].c_str(), "--force");
+
+    const lingshu::CliParseResult with_list = lingshu::parse_cli({"--force", "--list"});
+    DEBUG_EXPECT_FALSE(with_list.ok);
+    DEBUG_EXPECT_EQ(with_list.exit_code, 2);
+
+    const lingshu::CliParseResult with_server = lingshu::parse_cli({"--force", "--server"});
+    DEBUG_EXPECT_FALSE(with_server.ok);
+    DEBUG_EXPECT_EQ(with_server.exit_code, 2);
+
+    const lingshu::CliParseResult with_help =
+        lingshu::parse_cli({"--force", "--help"});
+    DEBUG_EXPECT_TRUE(with_help.ok);
+    DEBUG_EXPECT_TRUE(with_help.options.mode == lingshu::RunMode::help);
+}
+
 int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
     return debug::test::run_all_tests(config);

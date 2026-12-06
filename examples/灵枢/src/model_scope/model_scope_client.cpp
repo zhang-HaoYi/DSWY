@@ -135,6 +135,8 @@ bool parse_search_response(const std::string& text, std::vector<ModelSummary>& o
         summary.chinese_name = text_of(field_or_null(item, "ChineseName"));
         summary.downloads = int_of(field_or_null(item, "Downloads"));
         summary.license = text_of(field_or_null(item, "License"));
+        // 魔搭搜索响应部分版本带 StorageSize；缺字段或为 0 时回退详情接口补齐
+        summary.storage_size = int_of(field_or_null(item, "StorageSize"));
         out.push_back(std::move(summary));
     }
     return true;

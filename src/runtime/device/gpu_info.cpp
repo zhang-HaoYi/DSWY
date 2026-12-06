@@ -1,9 +1,12 @@
 // gpu_info.cpp - GPU 能力探测服务实现
 //
-// 维护一个可插拔的 GpuProbe 注册表。默认无任何后端，返回空列表。
-// 上层模块（如 RHI）可按名称注册自己的后端探测器以复用统一查询入口。
+// 维护一个可插拔的 GpuProbe 注册表。默认注册 nvidia-smi 后端（通用、免链接
+// 图形 API）；该后端不可用时返回空列表（优雅降级）。上层模块（如 RHI）可按
+// 名称注册自己的后端探测器以复用统一查询入口。
 
 #include "runtime/device/gpu_info.hpp"
+
+#include "runtime/device/nvidia_smi_probe.hpp"
 
 #include <mutex>
 #include <unordered_map>
@@ -19,6 +22,23 @@ std::unordered_map<std::string, GpuProbe*>& probe_map() {
 std::mutex& probe_mutex() {
     static std::mutex s;
     return s;
+}
+
+// 默认 nvidia-smi 探测器（函数内静态，进程生命周期常驻）。
+// 在首次需要注册表时惰性注册，避免初始化顺序问题。
+NvidiaSmiProbe& default_nvidia_smi_probe() {
+    static NvidiaSmiProbe probe;
+    return probe;
+}
+
+// 确保默认后端已注册（由 query_all / registered_backends 调用）。
+void ensure_default_probes() {
+    static bool registered = false;
+    if (registered) {
+        return;
+    }
+    registered = true;
+    GpuProbeService::register_probe("nvidia_smi", &default_nvidia_smi_probe());
 }
 }  // namespace
 
@@ -44,6 +64,7 @@ bool GpuProbeService::unregister_probe(const std::string& backend_name) {
 }
 
 std::vector<gpu_info> GpuProbeService::query_all() {
+    ensure_default_probes();
     std::vector<gpu_info> result;
     std::lock_guard<std::mutex> lock(probe_mutex());
     for (const auto& [name, probe] : probe_map()) {
@@ -62,6 +83,7 @@ std::vector<gpu_info> GpuProbeService::query_all() {
 }
 
 std::vector<std::string> GpuProbeService::registered_backends() {
+    ensure_default_probes();
     std::vector<std::string> names;
     std::lock_guard<std::mutex> lock(probe_mutex());
     names.reserve(probe_map().size());

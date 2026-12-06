@@ -5,9 +5,29 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-12-06（灵枢 --run 端点修复 + 自维护上下文前端化 + llama 进程清理，T10/T11/T10b 全过）
+
+> 接续会话（谱系 s-6fff76e699 → s-089de0adee → s-74fbbda8f6 → s-d1cd67ea36 → s-a7073299c8）。用户人工验收 `--run lmstudio-community/Qwen3-4B-Thinking-2507-GGUF` 输入「你好」输出整段「ATEDS-1000B-1220 型号编号是什么意思」EEworld 转载文章（根因实证：`/completion` 原始续写端点不套对话模板 + 无 history + reasoning_format=none）。T10/T11/T10b 三任务路线 1 串行，每任务实现轮+质量轮（T11 含修复轮+修复审查轮）闭环，最终全量质量轮 A–E 全过。方案 `docs/compose/plans/2026-12-04-examples-灵枢-search-run-show-增强与模型运行底座.md`（§7 台账补 3 条）。
+
+### ✨ Added / Fixed
+
+- **fix(examples/灵枢) · --run 对话端点**：请求路径 `/completion` → `/v1/chat/completions`，请求体改 messages 数组 + `chat_template_kwargs.enable_thinking=false`；SSE delta 解析从 `{"content":...}` 改为 `choices[0].delta.content` + `reasoning_content`（思考折叠不污染正文）；同步测试桩/e2e/手册口径。
+- **feat(examples/灵枢) · 自维护上下文前端化（用户裁定）**：多轮 history 只存前端 CLI 内存（不进 --server 后端常驻进程，C1）；轮次与字节预算合并为单键 `cil_max_history`（默认 8，为后续 UI 多对话窗预留），预算 = `context_length`（--set 值，缺省 gguf 最大上下文，再缺省 4096）× 1.5 字节/token，满后滑窗丢最旧整轮。
+- **fix(examples/灵枢) · 后端退出 llama 常驻（用户报 bug）**：本次自启 llama-server 纳入 Windows Job Object（KILL_ON_JOB_CLOSE，复用 examples/Robot Control 既有模式 + LlamaServer::native_process_handle() 规避 PID 复用竞态），强杀时 OS 自动收割；启动期 `prune_dead_entries` 清死条目（只删表不 kill）；正常退出链与 --server 停机链未动。
+
+### 📊 验证
+
+- 全链编译成功（`ling_shu` + 全部 `test_lingshu_*` + 聚合目标 `test_ling_shu`）；`ctest --test-dir build -C Release -R '^test_lingshu'` **14/14 Passed**；最终质量轮 A–E 全过、git status SHA256 开工=收工零新增改动。
+- 既有失败面不碰：`test_debug_test_sample`（Release 必失败）、`--target examples` 两处 LNK1181。
+
+### 📌 挂账 / 注意
+
+- 非阻塞遗留（均已如实标注）：`enable_thinking=false` 未实机验证；强杀收割真机人工验收未做；`context_length=4096` 显式设置与缺省不可区分；1.5 字节/token 为估算系数；`--show` 键表硬编码需手动同步。
+- 纪律：工作树有大量用户并行改动，仅暂存本次路径；8765/8081/8082 用户自有 llama 实例保护区未动。
+
 ## [Unreleased] - 2026-12-04（灵枢全量重构：单 exe 多角色前后端分离 + 魔搭模型管理 + llama 本地构建 + 手册同轮）
 
-> examples/灵枢 旧「AI 聊天客户端」约 3100 行全删重建（方案 C7）：单 exe 多角色（前端启动器 / --server 后端常驻 / 6 业务命令 HTTP 转发 / --stop 本地停机 / --help 静态帮助，9 种启动模式 + --stop），前后端经 127.0.0.1 本地 HTTP 三端点（/health、/api/command Bearer、/admin/shutdown）+ exe 旁 lingshu.ctl（独占创建/PID 校验/退出清理，单实例只观测不杀）协作（网关先例同构）。T1–T9 路线 1 串行（T1/T2 解耦并行），各任务实现轮+质量轮闭环，T7/T9 质量轮均 PASS。comm 反哺两独立目标：mylib_communication_git（GitClient clone/pull/version，argv 化 + 依赖注入 + 12 值 GitError）与 mylib_communication_llama（LlamaServer 生命周期 + LlamaApi HTTP 封装 + HttpTransport 可注入，13 值 LlamaError，不依赖 httplib/network）。T9 用户裁定：业务命令默认人读排版（固定模板展示层）、模型目录两层扫描（一层旧形态 + 两层 发布者/模型，LM Studio 同构，--install 两层落盘）、--server 侧 30s 快照增量扫描（--list 读缓存 from_cache）、config.json 首次运行自动生成（推翻 T4 缺省不生成；已有文件哪怕损坏不自动重写）、键白名单 port/models_dir（models 别名归一；未知键报错退 1）。--stop 为用户裁定追加（推翻原方案 §3「不加 --stop」），并入 T7 质量轮验收。llama 链路：%TEMP%/lingshu/llama.cpp 判定表安装（--update pull/clone+构建；无 update 且 bin/ 无产物走本地源码构建/清理重 clone/缺失 clone；bin/ 有产物零 git/cmake 返回已装）、GPU 开关探测（CUDA→-DGGML_CUDA=ON、ROCm→-DGGML_HIP=ON）、产物双文件拷 exe 旁 bin/（llama-server.exe + llama-server-impl.dll，后者防 %TEMP% 被系统清理）。下载完整性按方案 0.4 三层策略在灵枢应用层规避（库 chunked/4096 缺陷本体不修）：流式下载 + chunked 应用侧增量解码 + 字节数/SHA-256 断言删残。SSL 帧日志降噪（T6）：network::http::ssl_frame_log 开关（默认关闭）+ NETWORK_SSL_FRAME_LOG 懒求值宏，消除高频收发逐帧写盘洪峰。手册同轮：新建 docs/开发手册/examples/灵枢/（总览+8 分册）与 docs/开发手册/communication/llama/（3 册），修正 communication/git/ 6 页（旧蛇形假设名按现码 GitClient 等大驼峰类名重写），network/09 SSL 门控小节核对一致。方案 `docs/compose/plans/2026-12-02-2026-12-02-examples-灵枢-全量重构-前后端分离与llama模型管理.md`。
+> examples/灵枢 旧「AI 聊天客户端」约 3100 行全删重建（方案 C7）：单 exe 多角色（前端启动器 / --server 后端常驻 / 6 业务命令 HTTP 转发 / --stop 本地停机 / --help 静态帮助，9 种启动模式 + --stop），前后端经 127.0.0.1 本地 HTTP 三端点（/health、/api/command Bearer、/admin/shutdown）+ exe 旁 lingshu.ctl（独占创建/PID 校验/退出清理，单实例只观测不杀）协作（网关先例同构）。T1–T9 路线 1 串行（T1/T2 解耦并行），各任务实现轮+质量轮闭环，T7/T9 质量轮均 PASS。comm 反哺两独立目标：mylib_communication_git（GitClient clone/pull/version，argv 化 + 依赖注入 + 12 值 GitError）与 mylib_communication_llama（LlamaServer 生命周期 + LlamaApi HTTP 封装 + HttpTransport 可注入，13 值 LlamaError，不依赖 httplib/network）。T9 用户裁定：业务命令默认人读排版（固定模板展示层）、模型目录两层扫描（一层旧形态 + 两层 发布者/模型，LM Studio 同构，--install 两层落盘）、--server 侧 30s 快照增量扫描（--list 读缓存 from_cache）、config.json 首次运行自动生成（推翻 T4 缺省不生成；已有文件哪怕损坏不自动重写）、键白名单 port/models_dir（models 别名归一；未知键报错退 1）。--stop 为用户裁定追加（推翻原方案 §3「不加 --stop」），并入 T7 质量轮验收。llama 链路：%TEMP%/lingshu/llama.cpp 判定表安装（--update pull/clone+构建；无 update 且 bin/ 无产物走本地源码构建/清理重 clone/缺失 clone；bin/ 有产物零 git/cmake 返回已装）、GPU 开关探测（CUDA→-DGGML_CUDA=ON、ROCm→-DGGML_HIP=ON）、产物整批拷 exe 旁 bin/（按 build/bin/Release → build/Release → build/bin → build 根顺序取命中目录，待拷清单 = llama-server.exe + 该目录运行时 DLL（llama*/ggml*/mtmd*，含 llama-server-impl.dll）+ 可选 VC 运行库（只从 redist/seed 或 VCToolsRedistDir 取，绝不用 System32），按小写文件名去重后逐个 cmake -E copy_if_different）。下载完整性按方案 0.4 三层策略在灵枢应用层规避（库 chunked/4096 缺陷本体不修）：流式下载 + chunked 应用侧增量解码 + 字节数/SHA-256 断言删残。SSL 帧日志降噪（T6）：network::http::ssl_frame_log 开关（默认关闭）+ NETWORK_SSL_FRAME_LOG 懒求值宏，消除高频收发逐帧写盘洪峰。手册同轮：新建 docs/开发手册/examples/灵枢/（总览+8 分册）与 docs/开发手册/communication/llama/（3 册），修正 communication/git/ 6 页（旧蛇形假设名按现码 GitClient 等大驼峰类名重写），network/09 SSL 门控小节核对一致。方案 `docs/compose/plans/2026-12-02-2026-12-02-examples-灵枢-全量重构-前后端分离与llama模型管理.md`。
 
 ### ✨ Added
 
@@ -35,7 +55,7 @@
 
 - A 段最终质量轮（全量覆盖 T1–T9）未在本轮范围，由父会话排程；本会话为 T8 文档手册同步（只改文档与 CMake 注释行，零代码逻辑改动）。
 - UI 为占位接口（examples/灵枢/src/ui/ui_placeholder.cpp），本体待下阶段声明式 UI 接入；LINGSHU_BUILD_UI 两配置编译绿为既有质量门。
-- 灵枢产物 bin/llama-server-impl.dll 已随 exe 旁 bin/ 拷贝（方案 §7 台账 279 行裁定），后续文档勿再写「未拷贝」。
+- 灵枢产物按整批口径拷 exe 旁 bin/：llama-server.exe + 构建树运行时 DLL（llama*/ggml*/mtmd*，含 llama-server-impl.dll）+ 可选 VC 运行库，按小写文件名去重逐个 copy_if_different，成功项记入 copied_artifacts（方案 §7 台账 279 行裁定），后续文档勿再写「未拷贝」。
 
 ## [Unreleased] - 2026-12-02（rhi 调试层复活与日志减负）
 

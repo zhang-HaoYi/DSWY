@@ -6,6 +6,8 @@
  *
  * 分工边界（方案 0.3）：本文件是后端职责 3/4；魔搭链路经 model_scope 客户端与
  * http_fetch 下载层（0.4 三层策略），llama 链路经 llama_repo 客户端（T6）。
+ * T4：--set 经固定内参基准校验 ctx/gpu_layers 合理性；--show 追加全局运行参数
+ * 现值与模型固定内参两段（gguf 元数据只读，不写回 config）。
  * T9 裁定：list/show 扫描改两层口径（发布者/模型，LM Studio 同构），
  * install 落盘同改两层；首次执行时自动生成默认 config.json。
  * C10：本 TU 只包含 parser/json/json_value.h，不与 json_parser.h 混包含。
@@ -19,6 +21,9 @@
 
 #include "commands/model_cache.h"
 #include "commands/model_inventory.h"
+#include "commands/model_resolve.h"
+#include "commands/runtime_params.h"
+#include "commands/search_cache.h"
 #include "config/lingshu_config.h"
 #include "config/path_text.h"
 #include "llama_repo/llama_repo_client.h"
@@ -55,6 +60,15 @@ LingshuConfig load_config_with_auto_generate(const fs::path& exe_dir) {
     return load_config(exe_dir);
 }
 
+/// 按展示名/裸名定位已安装模型目录
+///
+/// 口径唯一实现见 commands/model_resolve.cpp 的 resolve_model_dir()（T8 归一）：
+/// 与 --run 的 resolve_run_model_dir、/api/resource/query 的 resolve_model_dir
+/// 三处共用同一函数，对同一模型名的判定逐分支等价。
+fs::path resolve_installed_model_dir(const std::string& model_name, const LingshuConfig& cfg) {
+    return resolve_model_dir(cfg.models_dir, model_name);
+}
+
 /// long long 数值写入 JSON（数字以 double 存储，2^53 内精确；serialize 按整数打印）
 parser::json::json_value json_ll(long long value) {
     return parser::json::json_value(static_cast<double>(value));
@@ -69,6 +83,8 @@ parser::json::json_value summary_to_json(const ModelSummary& summary) {
     obj["chinese_name"] = parser::json::json_value(summary.chinese_name);
     obj["downloads"] = json_ll(summary.downloads);
     obj["license"] = parser::json::json_value(summary.license);
+    // 模型大小（字节）；搜索响应缺 StorageSize 时由详情接口补齐，未知为 0
+    obj["size"] = json_ll(summary.storage_size);
     return parser::json::json_value(std::move(obj));
 }
 
@@ -103,6 +119,7 @@ CommandResult do_set(const std::vector<std::string>& args, const fs::path& exe_d
         return fail(1, "set 缺少 k=v 参数");
     }
     std::vector<std::pair<std::string, std::string>> kvs;
+    std::string target_model;
     for (const std::string& item : args) {
         const std::size_t eq = item.find('=');
         if (eq == std::string::npos || eq == 0) {
@@ -113,7 +130,34 @@ CommandResult do_set(const std::vector<std::string>& args, const fs::path& exe_d
         if (key == "models") {
             key = "models_dir";
         }
+        // T4：model= 是合理性校验用的目标模型伪键，不写入 config.json
+        if (key == "model") {
+            target_model = item.substr(eq + 1);
+            continue;
+        }
         kvs.emplace_back(key, item.substr(eq + 1));
+    }
+    if (kvs.empty()) {
+        return fail(1, "set 缺少可写入的 k=v 参数（model 仅为校验伪键）");
+    }
+    // T4 固定内参校验：context_length/gpu_layers 配合 model= 时按 gguf 元数据
+    // 上限校验（ctx 不超训练上限、gpu 层数不超总层数）；缺目标模型、缺 gguf
+    // 或元数据缺键时跳过，不阻塞写入。
+    bool has_limit_key = false;
+    for (const auto& kv : kvs) {
+        if (kv.first == "context_length" || kv.first == "gpu_layers") {
+            has_limit_key = true;
+            break;
+        }
+    }
+    if (has_limit_key && !target_model.empty()) {
+        const LingshuConfig cfg = load_config_with_auto_generate(exe_dir);
+        const fs::path model_dir = resolve_installed_model_dir(target_model, cfg);
+        const ModelFixedParams fixed = inspect_model_fixed_params_in_dir(target_model, model_dir);
+        std::string limit_error;
+        if (!validate_runtime_params(kvs, fixed, limit_error)) {
+            return fail(1, "set 合理性校验失败：" + limit_error);
+        }
     }
     std::string error;
     if (!write_config_pairs(exe_dir, kvs, error)) {
@@ -240,6 +284,26 @@ CommandResult do_show(const std::vector<std::string>& args, const fs::path& exe_
     }
     data["llama_run_config"] = std::move(llama_cfg);
 
+    // ---- T4 默认参数：全局运行参数现值 + 该模型固定内参（两段）----
+    std::vector<std::string> param_warnings;
+    const std::map<std::string, std::string> globals = load_runtime_params(exe_dir, param_warnings);
+    parser::json::json_value::object_type global_obj;
+    for (const auto& entry : globals) {
+        global_obj[entry.first] = parser::json::json_value(entry.second);
+    }
+    data["global_runtime_params"] = parser::json::json_value(std::move(global_obj));
+
+    const ModelFixedParams fixed =
+        inspect_model_fixed_params_in_dir(args[0], show_exists ? model_dir : fs::path());
+    parser::json::json_value::object_type fixed_obj;
+    fixed_obj["model"] = parser::json::json_value(fixed.model);
+    fixed_obj["gguf"] = parser::json::json_value(fixed.gguf);
+    fixed_obj["source"] = parser::json::json_value(fixed.source);
+    fixed_obj["max_context_length"] = json_ll(fixed.max_context_length);
+    fixed_obj["total_layers"] = json_ll(fixed.total_layers);
+    fixed_obj["note"] = parser::json::json_value(fixed.note);
+    data["model_fixed_params"] = parser::json::json_value(std::move(fixed_obj));
+
     // ---- 魔搭远端详情（T5）：裸名先搜索解析；失败不拖垮本地详情 ----
     std::string repo_id;
     std::string repo_error;
@@ -272,17 +336,15 @@ CommandResult do_show(const std::vector<std::string>& args, const fs::path& exe_
     return ok(parser::json::json_value(std::move(data)));
 }
 
-/// --search：魔搭搜索列模型（0.1 #6 的模型部分；字面量 llama 走 GitHub，属 T6）
-CommandResult do_search(const std::vector<std::string>& args) {
-    if (args.size() != 1 || args[0].empty()) {
-        return fail(1, "search 需要且仅需要一个模型名称关键字");
-    }
-    if (args[0] == "llama") {
+/// --search 实际取数（仅网络/解析，不含缓存）：成功把 data JSON 写入 out 返回 0
+int do_search_fetch(const std::string& keyword, parser::json::json_value& out,
+                    std::string& error) {
+    if (keyword == "llama") {
         std::vector<LlamaRelease> releases;
         int rate_remaining = -1;
-        std::string error;
         if (!fetch_llama_releases(10, releases, rate_remaining, error)) {
-            return fail(1, "GitHub releases 搜索失败：" + error);
+            error = "GitHub releases 搜索失败：" + error;
+            return 1;
         }
         parser::json::json_value::object_type data;
         data["source"] = parser::json::json_value("github");
@@ -308,24 +370,65 @@ CommandResult do_search(const std::vector<std::string>& args) {
             items.emplace_back(std::move(obj));
         }
         data["releases"] = parser::json::json_value(std::move(items));
-        return ok(parser::json::json_value(std::move(data)));
+        out = parser::json::json_value(std::move(data));
+        return 0;
     }
     ModelScopeClient client;
     std::vector<ModelSummary> models;
     long long total = 0;
-    std::string error;
-    if (!client.search(args[0], 10, models, total, error)) {
-        return fail(1, "魔搭搜索失败：" + error);
+    if (!client.search(keyword, 10, models, total, error)) {
+        error = "魔搭搜索失败：" + error;
+        return 1;
     }
     parser::json::json_value::object_type data;
-    data["query"] = parser::json::json_value(args[0]);
+    data["query"] = parser::json::json_value(keyword);
     data["total_count"] = json_ll(total);
     parser::json::json_value::array_type items;
     for (const ModelSummary& m : models) {
+        // 搜索响应缺 StorageSize 时用详情接口按仓库 id 补齐大小（失败保留 0，不阻断搜索）
+        if (m.storage_size <= 0) {
+            RemoteDetail detail;
+            std::string detail_error;
+            if (client.fetch_detail(m.id, detail, detail_error) && detail.storage_size > 0) {
+                ModelSummary enriched = m;
+                enriched.storage_size = detail.storage_size;
+                items.emplace_back(summary_to_json(enriched));
+                continue;
+            }
+        }
         items.emplace_back(summary_to_json(m));
     }
     data["models"] = parser::json::json_value(std::move(items));
-    return ok(parser::json::json_value(std::move(data)));
+    out = parser::json::json_value(std::move(data));
+    return 0;
+}
+
+/// --search：魔搭搜索列模型（0.1 #6 的模型部分；字面量 llama 走 GitHub，属 T6）
+/// --force（CLI 透传 token）绕过缓存强刷；命中缓存直接返回、不发网络请求（T3）
+CommandResult do_search(const std::vector<std::string>& args) {
+    std::vector<std::string> search_args = args;
+    const bool force = search_cache_strip_force(search_args);
+    if (search_args.size() != 1 || search_args[0].empty()) {
+        return fail(1, "search 需要且仅需要一个模型名称关键字");
+    }
+    const std::string keyword = search_args[0];
+
+    auto fetcher = [&keyword](std::string& out_data, std::string& out_error) -> int {
+        parser::json::json_value data;
+        const int code = do_search_fetch(keyword, data, out_error);
+        if (code == 0) out_data = data.serialize();
+        return code;
+    };
+    SearchCacheResult cached =
+        search_cached(keyword, force, fs::temp_directory_path(), fetcher);
+    if (cached.code != 0) {
+        return fail(cached.code, cached.error);
+    }
+    try {
+        return ok(parser::json::json_value::parse(cached.data));
+    } catch (const std::exception&) {
+        return fail(1, "搜索缓存数据损坏，请使用 --force 强刷");
+    }
 }
 
 /// --install：按 0.4 三层策略把魔搭仓库下载到 config models/ 所指路径（0.1 #7 模型部分）

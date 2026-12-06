@@ -334,9 +334,16 @@
 
 - **单 exe 多角色**：无参前端启动器（探活 → 拉起 `--server` → UI 占位/退出 0）、`--server` 后端常驻（127.0.0.1 三端点 /health、/api/command Bearer、/admin/shutdown + exe 旁 lingshu.ctl）、6 个业务命令（--list/--set/--llama/--search/--install/--show）前端 HTTP 转发后端执行、`--stop` 本地停机、`--help` 静态帮助；退出码 0 成功 / 2 参数矛盾 / 3 拉起可达失败 / 业务失败透传
 - **模型管理**：魔搭免鉴权公开 API 纯 C++ 搜索/安装（下载完整性三层策略：流式 + chunked 应用侧解码 + 字节数/SHA-256 断言删残）；模型目录两层扫描（一层旧形态 + 两层 发布者/模型，LM Studio 同构）；--server 侧 30s 快照增量扫描，--list 读缓存
-- **llama.cpp 本地构建**：`--install llama` 判定表（--update pull/clone+构建；bin/ 有产物零 git/cmake）到 %TEMP%/lingshu/llama.cpp，GPU 开关探测（CUDA/ROCm），产物 llama-server.exe + llama-server-impl.dll 拷 exe 旁 bin/
+- **llama.cpp 本地构建**：`--install llama` 判定表（--update pull/clone+构建；bin/ 有产物零 git/cmake）到 %TEMP%/lingshu/llama.cpp，GPU 开关探测（CUDA/ROCm），产物按整批口径拷 exe 旁 bin/（llama-server.exe + 构建树运行时 DLL llama*/ggml*/mtmd*，含 llama-server-impl.dll + 可选 VC 运行库，小写文件名去重逐个 copy_if_different）
 - **config.json**：首次运行自动生成；键白名单 port/models_dir（models 别名归一）；端口三档 ctl > config > 默认 8765；port 变更需重启后端
 - **comm 反哺**：新增 `mylib_communication_git`（GitClient clone/pull/version）与 `mylib_communication_llama`（LlamaServer 生命周期 + LlamaApi HTTP 封装）两独立目标，各带库级测试
+
+**2026-12-06 增强（--run 端点修复 + 自维护上下文前端化 + llama 进程清理，T10/T11/T10b 全过）**：
+
+- **--run 走对话端点**：修复 `--run` 误用 llama-server 原始续写端点 `/completion`（模型把「你好」当文档开头续写训练语料、输出整段无关文章）的问题，改走 `/v1/chat/completions` + messages 数组 + `chat_template_kwargs.enable_thinking=false`；SSE 解析改读 `choices[0].delta`，reasoning 折叠不污染正文。
+- **自维护上下文在前端 CLI**：多轮 history 只存于前端 `run_chat.cpp` 内存（不进 `--server` 后端常驻进程，遵循 C1）；轮次与字节预算合并为单键 `cil_max_history`（默认 8，为后续 UI 多对话窗预留），预算 = `context_length`（用户 --set 值，缺省取 gguf 最大上下文，再缺省 4096）× 1.5 字节/token，满后滑窗丢最旧整轮。
+- **llama 退出不留孤儿**：本次自启的 llama-server 纳入 Windows Job Object（KILL_ON_JOB_CLOSE）收管，后端被强杀时 OS 自动回收；注册表启动期 `prune_dead_entries` 清死条目；正常退出链与 `--server` 停机链未动，8765/8081/8082 上用户自有实例绝不触碰。
+- **验证**：全链编译成功，`ctest -C Release -R '^test_lingshu'` **14/14 Passed**，最终质量轮 A–E 全过、零新增改动。非阻塞遗留：`enable_thinking=false` 未实机验证、强杀收割真机人工验收未做、`context_length=4096` 显式与缺省不可区分。
 
 详见 [examples/灵枢/README.md](examples/灵枢/README.md) 与 [docs/开发手册/examples/灵枢/README.md](docs/开发手册/examples/灵枢/README.md)。
 

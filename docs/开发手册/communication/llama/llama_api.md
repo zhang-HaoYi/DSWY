@@ -112,6 +112,6 @@ comm::llama::LlamaApi simulated("127.0.0.1", 8080, mock);
 
 - **health 返回成功但 ready=false**：服务加载模型期间返回 503，属正常状态，用 wait_ready 等就绪。
 - **complete 报 http_error**：/completion 返回非 2xx；用 get/post 扩展点或 raw_json 定位原始响应。
-- **大响应/流式不适用**：默认传输面向本机小 JSON 报文，Connection: close 每请求一连；流式（stream=true）与大文件需注入自定义 HttpTransport。
+- **大响应/流式不适用**：默认收齐式传输面向本机小 JSON 报文，Connection: close 每请求一连；流式（stream=true）改用并列的 `StreamTransport`（`make_stream_socket_transport`，见 [llama_stream_transport.md](./llama_stream_transport.md)），大文件需注入自定义 HttpTransport。
 - **线程使用**：LlamaApi 非线程安全；多线程各构造各的实例（成本低）。
-- **测试**：`test_llama`（tests/communication/llama/）覆盖四高层方法、get/post 透传、chunked 解码、JSON 字段提取，mock 编排自包含可重复。
+- **测试**：`test_llama`（tests/communication/llama/）覆盖四高层方法、get/post 透传、chunked 解码、JSON 字段提取，mock 编排自包含可重复；流式另见 `test_llama_stream_transport`。

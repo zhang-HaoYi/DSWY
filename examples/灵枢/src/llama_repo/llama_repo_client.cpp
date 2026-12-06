@@ -54,7 +54,11 @@ constexpr const char* k_llama_repo_url = "https://github.com/ggml-org/llama.cpp"
 constexpr const char* k_clone_dir_name = "llama.cpp";
 constexpr const char* k_lingshu_dir_name = "lingshu";
 constexpr long long k_max_releases_bytes = 32LL * 1024 * 1024;  // 一页 release 含大量 asset 字段
-constexpr int k_cmake_timeout_ms = 30 * 60 * 1000;  // 构建 llama.cpp 可达数十分钟
+// 空闲超时（不是总时长死线）：cmake 持续产出一行输出就重置计时，连续 10 分钟
+// 无任何 stdout/stderr 才判超时。实测本机 CUDA 首次从零构建约 47 分钟，远超任何
+// 合理的总时长死线；而真正卡死（等待输入、驱动挂起）的特征是"长时间零输出"，
+// 用空闲口径既不会误杀长构建，又能及时发现僵死进程。
+constexpr int k_process_idle_timeout_ms = 10 * 60 * 1000;
 
 /// HTTP 错误体（GitHub JSON 对象含 message 字段）提取 message
 std::string error_message_from_body(const std::string& body) {
@@ -269,16 +273,24 @@ ProcessOutcome run_process(const std::string& executable, const std::vector<std:
         result.err = "进程启动失败：" + started.error_string();
         return result;
     }
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(k_cmake_timeout_ms);
+    // 空闲续期：只要有输出就重置计时（cmake/ninja 每编译一个 TU 都会打印一行）。
+    auto last_output_at = std::chrono::steady_clock::now();
     while (true) {
-        std::string chunk = pipe.read_output(20);
-        result.out += chunk;
+        std::string chunk = pipe.read_output(200);
+        if (!chunk.empty()) {
+            result.out += chunk;
+            last_output_at = std::chrono::steady_clock::now();
+        }
         if (!pipe.is_running() && chunk.empty()) {
             break;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            result.err = "构建超时（" + std::to_string(k_cmake_timeout_ms) + " 毫秒）";
+        const auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - last_output_at)
+                                 .count();
+        if (idle_ms >= k_process_idle_timeout_ms) {
+            result.err = "构建空闲超时（连续 " +
+                         std::to_string(k_process_idle_timeout_ms / 60000) +
+                         " 分钟无任何输出，已终止）";
             pipe.stop();
             return result;
         }
@@ -595,9 +607,450 @@ void inspect_llama(const std::filesystem::path& exe_dir, LlamaInstallInfo& out) 
     out.built = !server.empty();
     if (out.built) {
         out.build_note = "已构建：产物 " + to_utf8(server);
+        // bin/ 缺运行时 DLL 时 llama-server 一启动即 0xC0000135（STATUS_DLL_NOT_FOUND）。
+        // missing_required_runtime_dlls 在 bin/ 无 exe 时返回全集，故必须先确认 exe 存在
+        // （此处 out.built 已为真），否则会把未安装误报成"缺 DLL"。
+        const std::vector<std::string> missing =
+            missing_required_runtime_dlls(path_from_utf8(out.bin_dir));
+        if (!missing.empty()) {
+            std::string list;
+            for (const std::string& name : missing) {
+                if (!list.empty()) {
+                    list += "/";
+                }
+                list += name;
+            }
+            out.build_note += "（注意：bin/ 缺少运行库 " + list + "，重跑 --install llama 补齐）";
+        }
     } else {
         out.build_note = "源已就位但 bin/ 下未发现 llama-server 产物，请先执行 --install llama";
     }
+}
+
+// ==================== 构建产物清单（纯文件系统，不执行进程） ====================
+
+namespace {
+
+/// ASCII 大小写不敏感的前缀/后缀匹配（DLL 名在 Windows 上大小写不敏感）
+bool starts_with_ci(const std::string& text, const std::string& prefix) {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(text[i]);
+        const unsigned char b = static_cast<unsigned char>(prefix[i]);
+        if (std::tolower(a) != std::tolower(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ends_with_ci(const std::string& text, const std::string& suffix) {
+    if (text.size() < suffix.size()) {
+        return false;
+    }
+    return starts_with_ci(text.substr(text.size() - suffix.size()), suffix);
+}
+
+/// llama-server 可执行文件名（Windows 带 .exe，POSIX 无扩展名）
+bool is_server_executable_name(const std::string& name) {
+    if (ends_with_ci(name, ".exe")) {
+        // llama-server.exe / llama-server-impl.exe 之外的变体（llama-server.exe 为主）
+        return starts_with_ci(name, "llama-server");
+    }
+    return name == "llama-server";
+}
+
+/// 该 DLL 是否 llama-server 运行时依赖（llama*/ggml*/mtmd*；llava 等其它工具排除）
+bool is_runtime_dll_name(const std::string& name) {
+    if (!ends_with_ci(name, ".dll")) {
+        return false;
+    }
+    return starts_with_ci(name, "llama") || starts_with_ci(name, "ggml") ||
+           starts_with_ci(name, "mtmd");
+}
+
+/// 该 DLL 是否 MSVC 运行库（msvcp140*/vcruntime140*）
+bool is_vc_runtime_dll_name(const std::string& name) {
+    if (!ends_with_ci(name, ".dll")) {
+        return false;
+    }
+    return starts_with_ci(name, "msvcp140") || starts_with_ci(name, "vcruntime140");
+}
+
+/// 按文件名排序（保证产物清单可复现，避免目录迭代顺序抖动）
+void sort_by_filename(std::vector<fs::path>& paths) {
+    std::sort(paths.begin(), paths.end(), [](const fs::path& a, const fs::path& b) {
+        return a.filename().string() < b.filename().string();
+    });
+}
+
+/// 目录内是否已有 llama-server 可执行文件（判定候选目录是否命中）
+bool dir_has_server_executable(const fs::path& dir) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec) || ec) {
+        return false;
+    }
+    return fs::is_regular_file(dir / "llama-server.exe", ec) ||
+           (!ec && fs::is_regular_file(dir / "llama-server", ec));
+}
+
+/// PATH 单条目录文本转路径（去首尾空白与包裹的双引号，空串返回空路径）
+fs::path path_entry_to_dir(const std::string& entry_text) {
+    std::size_t begin = 0;
+    std::size_t end = entry_text.size();
+    while (begin < end && (entry_text[begin] == ' ' || entry_text[begin] == '\t')) {
+        ++begin;
+    }
+    while (end > begin && (entry_text[end - 1] == ' ' || entry_text[end - 1] == '\t')) {
+        --end;
+    }
+    if (end > begin && entry_text[begin] == '"' && entry_text[end - 1] == '"') {
+        ++begin;
+        --end;
+    }
+    if (begin >= end) {
+        return fs::path();
+    }
+    return path_from_utf8(entry_text.substr(begin, end - begin));
+}
+
+/// 该 PATH 目录是否属 MSVC 工具链布局（VC\Tools\MSVC\<ver>\bin\Hostx64\x64 或 redist\MSVC\...）
+bool is_toolchain_dll_dir(const fs::path& dir) {
+    std::string text = dir.string();
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text.find("msvc") != std::string::npos || text.find("hostx64") != std::string::npos;
+}
+
+/// 收集单个目录内**直接**子项的 VC 运行库（不递归：PATH 目录可能极深，递归会扫爆）
+void collect_vc_dlls_in_dir(const fs::path& dir, std::vector<fs::path>& out) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec) || ec) {
+        return;
+    }
+    fs::directory_iterator it(dir, ec);
+    if (ec) {
+        return;
+    }
+    const fs::directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            break;
+        }
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec) || file_ec) {
+            continue;
+        }
+        if (is_vc_runtime_dll_name(it->path().filename().string())) {
+            out.push_back(it->path());
+        }
+    }
+}
+
+/// 递归收集 root 下匹配的 DLL（有界深度、跳过无权限目录，绝不抛异常）
+void collect_dlls_under(const fs::path& root, bool (*match)(const std::string&),
+                        std::vector<fs::path>& out) {
+    std::error_code ec;
+    if (!fs::is_directory(root, ec) || ec) {
+        return;
+    }
+    // 有界深度：redist 树最多 VC\Redist\MSVC\<ver>\<arch>\<CRT 包>\*.dll
+    constexpr int k_max_depth = 5;
+    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied,
+                                        ec);
+    if (ec) {
+        return;
+    }
+    const fs::recursive_directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            break;
+        }
+        // 深度限制（depth() 为相对 root 的层级；超限不再深入避免扫爆整棵工具链）
+        if (it.depth() >= k_max_depth) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        const fs::path& p = it->path();
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec) || file_ec) {
+            continue;
+        }
+        if (match(p.filename().string())) {
+            out.push_back(p);
+        }
+    }
+}
+
+} // namespace
+
+LlamaBinArtifacts collect_bin_artifacts(const std::filesystem::path& build_dir) {
+    LlamaBinArtifacts out;
+    if (build_dir.empty()) {
+        return out;
+    }
+    // 候选顺序即回退顺序：VS 多配置输出 → 旧口径 Release → 单配置 bin → 构建根
+    const std::vector<fs::path> candidates = {
+        build_dir / "bin" / "Release",
+        build_dir / "Release",
+        build_dir / "bin",
+        build_dir,
+    };
+    fs::path hit;
+    for (const fs::path& dir : candidates) {
+        if (dir_has_server_executable(dir)) {
+            hit = dir;
+            break;
+        }
+    }
+    if (hit.empty()) {
+        return out;
+    }
+    out.output_dir = hit;
+
+    std::error_code ec;
+    fs::directory_iterator it(hit, ec);
+    if (ec) {
+        return out;
+    }
+    const fs::directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            break;
+        }
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec) || file_ec) {
+            continue;
+        }
+        const std::string name = it->path().filename().string();
+        if (is_server_executable_name(name)) {
+            out.executables.push_back(it->path());
+        } else if (is_runtime_dll_name(name)) {
+            out.runtime_dlls.push_back(it->path());
+        }
+    }
+    sort_by_filename(out.executables);
+    sort_by_filename(out.runtime_dlls);
+    return out;
+}
+
+/// 路径规范化 + 小写（Windows 路径大小写不敏感；weakly_canonical 抹平相对段、
+/// 短名/长名与尾部分隔符差异；不存在的路径按"最长存在前缀 + 余段"规范化）
+std::string normalized_lower_path(const fs::path& p) {
+    if (p.empty()) {
+        return std::string();
+    }
+    std::error_code ec;
+    fs::path canonical = fs::weakly_canonical(p, ec);
+    const fs::path& use = ec ? p : canonical;
+    std::string text = use.string();
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    // 去掉尾部多余分隔符（"C:\Windows\" 与 "C:\Windows" 视为同一目录）
+    while (text.size() > 1 && (text.back() == '\\' || text.back() == '/')) {
+        text.pop_back();
+    }
+    return text;
+}
+
+/// 系统根目录（%SystemRoot%，兜底 %windir%）；取不到返回空路径
+fs::path system_root_dir() {
+    const char* root_env = std::getenv("SystemRoot");
+    if (root_env != nullptr && *root_env != '\0') {
+        return path_from_utf8(root_env);
+    }
+    const char* windir_env = std::getenv("windir");
+    if (windir_env != nullptr && *windir_env != '\0') {
+        return path_from_utf8(windir_env);
+    }
+    return fs::path();
+}
+
+bool is_system_dll_dir(const std::filesystem::path& dir,
+                       const std::filesystem::path& system_root) {
+    const std::string target = normalized_lower_path(dir);
+    const std::string root = normalized_lower_path(system_root);
+    if (target.empty() || root.empty()) {
+        return false;  // 无法判定时宁放行，不误杀合法目录
+    }
+    if (target == root) {
+        return true;
+    }
+    // 必须是路径前缀关系，不能是字符串前缀（C:\Windows2 不该被当成 C:\Windows 之下）
+    if (target.size() <= root.size() || target.compare(0, root.size(), root) != 0) {
+        return false;
+    }
+    const char next = target[root.size()];
+    return next == '\\' || next == '/';
+}
+
+std::vector<fs::path> collect_vc_runtime_dlls(const std::filesystem::path& seed_dir) {
+    std::vector<fs::path> out;
+
+    // 1) 构建输出目录若已就地放了一份运行库（部分生成器会这么做），优先复用。
+    std::error_code ec;
+    if (fs::is_directory(seed_dir, ec) && !ec) {
+        fs::directory_iterator it(seed_dir, ec);
+        if (!ec) {
+            const fs::directory_iterator end;
+            for (; it != end; it.increment(ec)) {
+                if (ec) {
+                    break;
+                }
+                std::error_code file_ec;
+                if (!it->is_regular_file(file_ec) || file_ec) {
+                    continue;
+                }
+                if (is_vc_runtime_dll_name(it->path().filename().string())) {
+                    out.push_back(it->path());
+                }
+            }
+        }
+    }
+    if (!out.empty()) {
+        sort_by_filename(out);
+        return out;
+    }
+
+    // 2) VC 工具链 redist 目录。**绝不触碰 C:\Windows\System32**——系统 DLL 属系统资产，
+    //    拷进 bin/ 会随系统更新失配并污染部署目录；缺运行库应由安装机自行装 VC 运行库。
+    //    该承诺由下方 PATH 收集链的 is_system_dll_dir 强制实施（seed/redist 两路都是
+    //    显式工具链路径，不会落在系统目录）。
+    std::vector<fs::path> roots;
+    const char* redist_env = std::getenv("VCToolsRedistDir");
+    if (redist_env != nullptr && *redist_env != '\0') {
+        roots.push_back(path_from_utf8(redist_env));
+    }
+    const char* install_env = std::getenv("VCToolsInstallDir");
+    if (install_env != nullptr && *install_env != '\0') {
+        // VC/Redist/MSVC/<version>/<arch>/Microsoft.VC14x.CRT/ 这一层
+        roots.push_back(path_from_utf8(install_env) / "VC" / "Redist" / "MSVC");
+    }
+    for (const fs::path& root : roots) {
+        std::vector<fs::path> found;
+        collect_dlls_under(root, &is_vc_runtime_dll_name, found);
+        // 多架构 redist 下优先 x64（llama-server 只拷 x64 构建产物）
+        std::vector<fs::path> x64;
+        std::vector<fs::path> other;
+        for (const fs::path& p : found) {
+            bool has_x64 = false;
+            for (const fs::path& part : p) {
+                if (starts_with_ci(part.string(), "x64")) {
+                    has_x64 = true;
+                    break;
+                }
+            }
+            (has_x64 ? x64 : other).push_back(p);
+        }
+        out = x64.empty() ? other : x64;
+        if (!out.empty()) {
+            break;
+        }
+    }
+    // 3) PATH 环境变量解析（redist 环境变量在本机常态为空：VS 开发者命令行之外
+    //    直接跑 ling_shu 时 VCToolsRedistDir/VCToolsInstallDir 都不存在，此时运行库
+    //    只能靠 PATH 里工具链目录自带的那份，例如 VC\Tools\MSVC\<ver>\bin\Hostx64\x64）。
+    //    只扫 PATH 目录的直接子项（不递归），且优先 MSVC 工具链目录：PATH 上其它
+    //    软件目录也可能放 vcruntime140_1.dll，其版本与本次构建不一定同源。
+    if (out.empty()) {
+        const char* path_env = std::getenv("PATH");
+        if (path_env != nullptr && *path_env != '\0') {
+            const std::string path_text(path_env);
+#ifdef _WIN32
+            constexpr char k_path_sep = ';';
+#else
+            constexpr char k_path_sep = ':';
+#endif
+            std::vector<fs::path> toolchain;
+            std::vector<fs::path> others;
+            const fs::path sys_root = system_root_dir();
+            std::size_t begin = 0;
+            while (begin <= path_text.size()) {
+                const std::size_t sep = path_text.find(k_path_sep, begin);
+                const std::size_t end =
+                    sep == std::string::npos ? path_text.size() : sep;
+                const fs::path dir = path_entry_to_dir(path_text.substr(begin, end - begin));
+                // 系统目录一律排除（System32/SysWOW64/WinSxS/Wbem/WindowsPowerShell…都
+                // 在 %SystemRoot% 之下）。toolchain 桶本不会落在这里，但统一走同一判定，
+                // 避免将来判断条件变动时漏口。
+                if (!dir.empty() && !is_system_dll_dir(dir, sys_root)) {
+                    std::vector<fs::path> found;
+                    collect_vc_dlls_in_dir(dir, found);
+                    if (!found.empty()) {
+                        std::vector<fs::path>& bucket =
+                            is_toolchain_dll_dir(dir) ? toolchain : others;
+                        bucket.insert(bucket.end(), found.begin(), found.end());
+                    }
+                }
+                if (sep == std::string::npos) {
+                    break;
+                }
+                begin = sep + 1;
+            }
+            out = toolchain.empty() ? others : toolchain;
+        }
+    }
+
+    sort_by_filename(out);
+    // 去重（同名 DLL 只留第一个）
+    std::vector<fs::path> unique;
+    std::string last;
+    for (const fs::path& p : out) {
+        std::string name = p.filename().string();
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (name == last) {
+            continue;
+        }
+        last = name;
+        unique.push_back(p);
+    }
+    return unique;
+}
+
+std::vector<std::string> missing_required_runtime_dlls(const std::filesystem::path& bin_dir) {
+    // llama-server 一启动即由 loader 加载的必需运行库（实测导入表）
+    const std::vector<std::string> required = {"ggml-base.dll", "ggml.dll", "llama-common.dll",
+                                               "llama.dll", "mtmd.dll"};
+    std::error_code ec;
+    // 未安装（bin/ 无 llama-server 可执行文件）：调用方按需过滤，这里原样返回必需集合
+    if (find_llama_server(bin_dir).empty()) {
+        return required;
+    }
+    std::vector<std::string> present;
+    fs::directory_iterator it(bin_dir, ec);
+    if (!ec) {
+        const fs::directory_iterator end;
+        for (; it != end; it.increment(ec)) {
+            if (ec) {
+                break;
+            }
+            std::error_code file_ec;
+            if (!it->is_regular_file(file_ec) || file_ec) {
+                continue;
+            }
+            std::string name = it->path().filename().string();
+            std::transform(name.begin(), name.end(), name.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            present.push_back(name);
+        }
+    }
+    std::vector<std::string> missing;
+    for (const std::string& need : required) {
+        bool found = false;
+        for (const std::string& have : present) {
+            if (have == need) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            missing.push_back(need);
+        }
+    }
+    return missing;
 }
 
 // ==================== --install llama：判定表 + clone/pull + cmake 构建 ====================
@@ -748,36 +1201,84 @@ bool install_llama(const std::filesystem::path& exe_dir, bool allow_update,
                     (gpu_stack == GpuStack::cuda ? "CUDA/GGML_CUDA=ON" :
                      gpu_stack == GpuStack::rocm ? "ROCm/GGML_HIP=ON" : "默认 CPU") + "）";
 
-    // 拷贝产物到 exe 旁 bin/。VS 多配置生成器落在 build/bin/Release/llama-server.exe；
-    // 旧口径 build/Release/ 与单配置 build/llama-server 一并保留作兼容兜底。
+    // 拷贝产物到 exe 旁 bin/。旧实现只拷 llama-server.exe，导致 bin/llama-server.exe
+    // 因缺 ggml/llama/mtmd DLL 一启动即 0xC0000135（STATUS_DLL_NOT_FOUND）。
+    // 现按 collect_bin_artifacts 的回退顺序（build/bin/Release → build/Release → build/bin
+    // → build 根）取命中目录，拷 exe + 同目录全部运行时 DLL，再补一份可选 VC 运行库。
     // argv 化 cmake -E copy_if_different。
-    const std::vector<fs::path> candidates = {
-        source_dir / "build" / "bin" / "Release" / "llama-server.exe",
-        source_dir / "build" / "bin" / "Release" / "llama-server",
-        source_dir / "build" / "Release" / "llama-server.exe",
-        source_dir / "build" / "Release" / "llama-server",
-        source_dir / "build" / "llama-server.exe",
-        source_dir / "build" / "llama-server",
-    };
-    for (const fs::path& candidate : candidates) {
-        std::error_code file_ec;
-        if (!fs::is_regular_file(candidate, file_ec) || file_ec) {
-            continue;
+    LlamaBinArtifacts artifacts = collect_bin_artifacts(source_dir / "build");
+    if (artifacts.executables.empty()) {
+        error = "构建成功但 bin/ 产物未找到（已尝试 build/bin/Release、build/Release、build/bin "
+                "与 build 根目录）";
+        return false;
+    }
+
+    // 待拷清单：exe + 构建树运行时 DLL + VC 运行库（VC 取不到不算失败）。
+    // 按目标文件名去重（同名只拷一次，保留先出现的：exe > 构建树 DLL > VC 运行库）。
+    std::vector<fs::path> to_copy;
+    const std::vector<fs::path> vc_runtime_dlls =
+        collect_vc_runtime_dlls(artifacts.output_dir);
+    std::vector<std::string> seen_names;
+    auto append_unique = [&](const std::vector<fs::path>& paths) {
+        for (const fs::path& p : paths) {
+            std::string name = p.filename().string();
+            std::transform(name.begin(), name.end(), name.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            bool dup = false;
+            for (const std::string& seen : seen_names) {
+                if (seen == name) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            seen_names.push_back(name);
+            to_copy.push_back(p);
         }
-        const std::string name = to_utf8(candidate.filename());
-        ProcessOutcome copied = run_process(cmake_executable(),
-                                            {"-E", "copy_if_different", to_utf8(candidate),
-                                             to_utf8(path_from_utf8(out.bin_dir) / candidate.filename())},
-                                            std::string());
+    };
+    append_unique(artifacts.executables);
+    append_unique(artifacts.runtime_dlls);
+    append_unique(vc_runtime_dlls);
+
+    const fs::path dest_bin = path_from_utf8(out.bin_dir);
+    for (const fs::path& p : to_copy) {
+        ProcessOutcome copied = run_process(
+            cmake_executable(),
+            {"-E", "copy_if_different", to_utf8(p), to_utf8(dest_bin / p.filename())},
+            std::string());
         if (!copied.ok) {
-            error = "拷贝 llama-server 产物到 bin/ 失败：" + copied.err;
+            error = "拷贝 llama-server 产物到 bin/ 失败（" + to_utf8(p.filename()) +
+                    "）：" + copied.err;
             return false;
         }
-        out.copied_artifacts.push_back(name);
+        out.copied_artifacts.push_back(to_utf8(p.filename()));
     }
     if (out.copied_artifacts.empty()) {
-        error = "构建成功但 bin/ 产物未找到（已尝试 build/bin/Release、build/Release 与 build 根目录）";
+        // 理论上已被上面的 executables 判空挡住，保留兜底语义防回归
+        error = "构建成功但 bin/ 产物未找到（已尝试 build/bin/Release、build/Release、build/bin "
+                "与 build 根目录）";
         return false;
+    }
+
+    // 老构建树（只出 exe 不出 DLL）：只告警不失败，让用户 --update 重编补齐。
+    if (artifacts.runtime_dlls.empty()) {
+        out.build_log += "；注意：构建树未产出运行时 DLL（ggml/llama/mtmd），请用 --update 重编";
+    }
+    // 拷完仍缺必需运行库：同样只告警（DLL 属安装机环境，可由用户自行装 VC++ 运行库）。
+    const std::vector<std::string> missing =
+        missing_required_runtime_dlls(path_from_utf8(out.bin_dir));
+    if (!missing.empty()) {
+        std::string list;
+        for (const std::string& name : missing) {
+            if (!list.empty()) {
+                list += "/";
+            }
+            list += name;
+        }
+        out.build_log += "；注意：bin/ 仍缺运行库 " + list +
+                         "，llama-server 可能无法启动（可装 VC++ 运行库后重试）";
     }
     return true;
 }

@@ -70,7 +70,7 @@ ctest --test-dir build/t3 -C Release -R "^test_lingshu_" --output-on-failure
 | 3 | `ling_shu --list` | 业务命令 | 列本地已安装模型（两层扫描口径；常驻后端读缓存 `from_cache`） |
 | 4 | `ling_shu --set k=v [k=v …]` | 业务命令 | key=value 对写入 config.json（多对 k=v 属同一命令参数） |
 | 5 | `ling_shu --llama` | 业务命令 | 当前 llama.cpp 信息（版本/路径/构建状态） |
-| 6 | `ling_shu --search <名称\|llama>` | 业务命令 | 模型名走魔搭搜索；字面量 llama 走 GitHub releases |
+| 6 | `ling_shu --search <名称\|llama> [--force]` | 业务命令 | 模型名走魔搭搜索；字面量 llama 走 GitHub releases；结果缓存到 `%TEMP%/lingshu/search/<关键字>/result.json`，命中不联网，带 `--force` 强刷 |
 | 7 | `ling_shu --install <名称\|llama> [--update]` | 业务命令 | 模型下载到 config 的 models_dir（两层落盘）；llama 按判定表 clone/构建入 bin/ |
 | 8 | `ling_shu --show <名称>` | 业务命令 | 模型详情 + 对应 llama 运行配置 |
 | 9 | `ling_shu --help`（`-h`） | 帮助 | 静态帮助文本（argv 表驱动，无业务逻辑），优先级最高 |
@@ -82,6 +82,7 @@ ctest --test-dir build/t3 -C Release -R "^test_lingshu_" --output-on-failure
 - `--server` 与 `--stop`/`#3–#8` 任一并存 → 退 2；`--stop` 与 `#3–#8` 之间互斥（单次一个）。
 - `--port` 只允许与 `--server` 同现，单独出现退 2；无参启动 / 业务命令路径的端口一律读 config（见 §4）。
 - `--update` 是 `--install llama` 的附加限定参数（不新增启动模式），单独出现或与其他模式并存退 2。
+- `--force` 是 `--search <名称|llama>` 的附加限定参数，强刷搜索缓存；单独出现或与其他模式并存退 2。
 - 开关须完整拼写，不支持前缀缩写；未识别开关退 2。
 - 带命令启动与 `--server` 启动都不进 UI；只有无参启动才可能进 UI 分支。
 
@@ -168,7 +169,7 @@ ctest --test-dir build/t3 -C Release -R "^test_lingshu_" --output-on-failure
 
 ## 9. llama.cpp 仓库链路
 
-clone/构建目标：`%TEMP%/lingshu/llama.cpp`（C6 外部目录，T1 GitClient argv 化 clone/pull），产物拷 exe 旁 `bin/`（C5 输出平铺）。**已拷贝产物两个：`bin/llama-server.exe` 与 `bin/llama-server-impl.dll`**（impl.dll 已随 exe 旁 bin/ 拷贝，防止 %TEMP% 被系统清理后 llama-server 缺 DLL 依赖）。
+clone/构建目标：`%TEMP%/lingshu/llama.cpp`（C6 外部目录，T1 GitClient argv 化 clone/pull），产物拷 exe 旁 `bin/`（C5 输出平铺）。**已拷贝产物为整批：`bin/llama-server.exe` + 构建树运行时 DLL（`llama*.dll`/`ggml*.dll`/`mtmd*.dll`，含 `llama-server-impl.dll`）+ 可选 VC 运行库**（按 `build/bin/Release` → `build/Release` → `build/bin` → build 根取命中目录；按小写文件名去重后逐个 `cmake -E copy_if_different`，成功项记入 `copied_artifacts`；构建树未产出 DLL 时只告警提示 `--update` 重编，不判失败）。
 
 `--install llama` 判定表（纯函数 `decide_llama_install`，`examples/灵枢/src/llama_repo/llama_repo_client.cpp`）：
 
@@ -181,7 +182,7 @@ clone/构建目标：`%TEMP%/lingshu/llama.cpp`（C6 外部目录，T1 GitClient
 | 不带 `--update`，bin/ 无产物，半截残目录 | 清理 → clone → 构建 |
 | 不带 `--update`，bin/ 无产物，仓库缺失 | clone → 构建 |
 
-- 构建：`cmake -S <源> -B <源>/build -DCMAKE_BUILD_TYPE=Release` + 加速栈开关，再 `cmake --build --config Release --target llama-server`；产物从 `build/bin/Release/`（兼容旧口径 build/Release/ 与 build/ 根）拷 exe 旁 bin/。
+- 构建：`cmake -S <源> -B <源>/build -DCMAKE_BUILD_TYPE=Release` + 加速栈开关，再 `cmake --build --config Release --target llama-server`；产物按 `build/bin/Release` → `build/Release` → `build/bin` → build 根顺序取首个命中目录（该目录须有 llama-server 可执行文件），把其中的 exe 与运行时 DLL 一并拷 exe 旁 `bin/`。
 - **GPU 开关**：cmake 配置期探测本机加速栈（`detect_gpu_stack`，查 PATH 上 nvcc/nvidia-smi/rocminfo/hipcc 与 CUDA_PATH；CUDA 优先于 ROCm）——CUDA 追加 `-DGGML_CUDA=ON`、ROCm 追加 `-DGGML_HIP=ON`，均无走默认 CPU 构建。
 - `--llama`：未安装报 installed=false；已装从 git describe --tags --always 推断版本（回退 CMakeLists VERSION），bin/ 产物存在性判 built。
 - `--show` 的 llama_run_config：not_installed / source_only / built 三态，built 含 version/exe/model 与 note；用户裁定当前阶段不支持模型运行，不输出启动参数建议，运行配置接口占位（exe 路径字段保留供参考）。
@@ -193,7 +194,7 @@ clone/构建目标：`%TEMP%/lingshu/llama.cpp`（C6 外部目录，T1 GitClient
 | 路径 | 内容 |
 |------|------|
 | exe 旁 `config.json` | 运行期首次执行自动生成（§6） |
-| exe 旁 `bin/` | llama 构建产物（llama-server.exe + llama-server-impl.dll） |
+| exe 旁 `bin/` | llama 构建产物（llama-server.exe + llama*/ggml*/mtmd* 运行时 DLL，含 llama-server-impl.dll；可选 VC 运行库） |
 | exe 旁 `ui/` | UI 构型占位（下阶段声明式 UI） |
 | exe 旁 `lingshu.ctl` | 后端常驻期间的控制文件（退出清理） |
 | exe 旁 `log/` | MES 运行期日志 |

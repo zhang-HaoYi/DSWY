@@ -9,6 +9,7 @@
 #include "roles/reply_format.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <utility>
 
 namespace lingshu {
@@ -67,6 +68,31 @@ std::string pad_key(const std::string& key, std::size_t width) {
         return key;
     }
     return key + std::string(width - key.size(), ' ');
+}
+
+/// 字节数转人读大小（B / KB / MB / GB，保留 2 位小数）；未知或非数返回占位符
+std::string display_size(const json_value& value) {
+    if (!value.is_number()) {
+        return k_placeholder;
+    }
+    const long long bytes = static_cast<long long>(value.as_number());
+    if (bytes <= 0) {
+        return k_placeholder;
+    }
+    static const char* const k_units[] = {"B", "KB", "MB", "GB", "TB"};
+    double amount = static_cast<double>(bytes);
+    std::size_t unit = 0;
+    while (amount >= 1024.0 && unit + 1 < sizeof(k_units) / sizeof(k_units[0])) {
+        amount /= 1024.0;
+        ++unit;
+    }
+    char buf[32] = {0};
+    if (unit == 0) {
+        std::snprintf(buf, sizeof(buf), "%lld B", bytes);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.2f %s", amount, k_units[unit]);
+    }
+    return buf;
 }
 
 /// 追加一行 键: 值
@@ -142,6 +168,34 @@ std::string format_show(const json_value& data) {
         // note 口径在 llama 状态下方无独立键（后端 note 经 --llama 模板展示）
     }
     out += format_key_value_lines(lines);
+
+    // T4 默认参数两段：全局运行参数现值 + 该模型固定内参（缺字段占位）
+    out += "\n全局运行参数：\n";
+    const json_value& globals = field_of(data, "global_runtime_params");
+    std::vector<std::pair<std::string, std::string>> param_lines;
+    if (globals.is_object()) {
+        const char* const keys[] = {"context_length", "gpu_layers", "thread_count", "n_batch",
+                                    "mlock", "offload_kv_to_gpu", "flash_attn", "kv_cache_type",
+                                    "cil_max_history"};
+        for (const char* key : keys) {
+            append_kv(param_lines, key, display_value(field_of(globals, key)));
+        }
+    }
+    out += param_lines.empty() ? std::string("  （无）\n") : format_key_value_lines(param_lines);
+
+    out += "\n模型固定内参：\n";
+    const json_value& fixed = field_of(data, "model_fixed_params");
+    std::vector<std::pair<std::string, std::string>> fixed_lines;
+    if (fixed.is_object()) {
+        append_kv(fixed_lines, "model", display_value(field_of(fixed, "model")));
+        append_kv(fixed_lines, "gguf", display_value(field_of(fixed, "gguf")));
+        append_kv(fixed_lines, "source", display_value(field_of(fixed, "source")));
+        append_kv(fixed_lines, "max_context_length",
+                  display_value(field_of(fixed, "max_context_length")));
+        append_kv(fixed_lines, "total_layers", display_value(field_of(fixed, "total_layers")));
+        append_kv(fixed_lines, "note", display_value(field_of(fixed, "note")));
+    }
+    out += fixed_lines.empty() ? std::string("  （无）\n") : format_key_value_lines(fixed_lines);
     return out;
 }
 
@@ -204,11 +258,12 @@ std::string format_search_models(const json_value& data) {
         out += "  （无结果）\n";
         return out;
     }
-    out += "  模型 ID                                              下载次数        许可证\n";
+    out += "  模型 ID                                              下载次数        大小          许可证\n";
     for (std::size_t i = 0; i < models.size(); ++i) {
         const json_value& item = models[i];
         const std::string id = display_value(field_of(item, "id"));
         out += "  " + pad_key(id, 54) + pad_key(display_value(field_of(item, "downloads")), 16) +
+               pad_key(display_size(field_of(item, "size")), 14) +
                display_value(field_of(item, "license")) + "\n";
     }
     out += "共 " + display_value(field_of(data, "total_count")) + " 个结果\n";
@@ -224,7 +279,7 @@ std::string format_search_releases(const json_value& data) {
         out += "  （无结果）\n";
         return out;
     }
-    out += "  Tag                                                  预发布  资产数\n";
+    out += "  Tag                                                  预发布  资产数  总大小\n";
     for (std::size_t i = 0; i < releases.size(); ++i) {
         const json_value& item = releases[i];
         const std::string tag = display_value(field_of(item, "tag_name"));
@@ -233,11 +288,20 @@ std::string format_search_releases(const json_value& data) {
             pre = field_of(item, "prerelease").as_bool() ? "是" : "否";
         }
         std::string asset_count = "0";
+        long long release_bytes = 0;
         const json_value& assets = field_of(item, "assets");
         if (assets.is_array()) {
             asset_count = std::to_string(assets.size());
+            for (std::size_t j = 0; j < assets.size(); ++j) {
+                const json_value& size = field_of(assets[j], "size");
+                if (size.is_number()) {
+                    release_bytes += static_cast<long long>(size.as_number());
+                }
+            }
         }
-        out += "  " + pad_key(tag, 54) + pad_key(pre, 8) + asset_count + "\n";
+        json_value total_size(static_cast<double>(release_bytes));
+        out += "  " + pad_key(tag, 54) + pad_key(pre, 8) + pad_key(asset_count, 8) +
+               display_size(total_size) + "\n";
     }
     return out;
 }

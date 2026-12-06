@@ -12,7 +12,7 @@
  *      --set / --search 等的操作数走位置参数收集，避免「选项吞掉下一个开关」
  *      （例如 --search --list 被解析成 search 的值为 --list）。
  *   4) 互斥与操作数校验：--server 对 --stop/#3-#8 互斥、--stop 与 #3-#8 彼此互斥、
- *      --port 只随 --server、
+ *      --port 只随 --server 或 --run（T7：--run 下语义为 llama-server 端口）、
  *      --update 只随 --install llama（附加限定参数，不新增启动模式）、各模式的操作数
  *      个数与 key=value 形态，任一不符即退出 2。
  *
@@ -23,6 +23,12 @@
  * --update 是 --install llama 的附加限定（不新增启动模式）：解析通过后以约定 token
  * 追加到 operands 末尾，经现有 args 协议透传给后端 do_install 识别（前端只转发，
  * 不改 9 模式矩阵）。
+ *
+ * --run 是本地运行会话开关（T7）：归入业务互斥组（单次只能给一个），但与
+ * --server / --stop 不同，它不是后端业务命令——mode_command_name 返回空串，
+ * 由 roles/role_run.cpp 在**前端进程内**完成闸门判定 + 拉起 + 直连 llama 端口
+ * 读 SSE（方案 §4 关键决策），不反向 POST /api/command 或 /api/resource/*（C1）。
+ * --port 与 --run 同现时语义为 llama-server 监听端口，8765 为保留端口须拒绝。
  *
  * 约束 C1：本文件只做参数语法，不含业务逻辑；业务一律在角色接缝之后。
  */
@@ -42,8 +48,8 @@ namespace {
 /// --stop 为用户裁定追加（偏差台账：原方案 §3「不加 --stop」被推翻）。
 const std::vector<std::string>& known_switches() {
     static const std::vector<std::string> k_switches = {
-        "-h", "--help", "--server", "--port", "--update", "--stop",
-        "--list", "--set", "--llama", "--search", "--install", "--show",
+        "-h", "--help", "--server", "--port", "--update", "--force", "--stop",
+        "--list", "--set", "--llama", "--search", "--install", "--show", "--run",
     };
     return k_switches;
 }
@@ -115,6 +121,9 @@ CliParseResult parse_cli(const std::vector<std::string>& args) {
     parser.add_argument("--update", "")
         .set_boolean()
         .set_help("显式确认更新 llama.cpp 仓库，只允许与 --install llama 同现");
+    parser.add_argument("--force", "")
+        .set_boolean()
+        .set_help("绕过搜索缓存强刷，只允许与 --search <关键字> 同现");
     parser.add_argument("--stop", "")
         .set_boolean()
         .set_help("停掉常驻后端（前端本地停机：探活命中后 POST /admin/shutdown）");
@@ -136,6 +145,9 @@ CliParseResult parse_cli(const std::vector<std::string>& args) {
     parser.add_argument("--show", "")
         .set_boolean()
         .set_help("展示模型详情（业务命令 #8，需 1 个操作数）");
+    parser.add_argument("--run", "")
+        .set_boolean()
+        .set_help("加载已安装模型进交互会话（需 1 个操作数；可加 --port 指定 llama 端口）");
 
     parser::argparse::Args parsed;
     try {
@@ -158,6 +170,7 @@ CliParseResult parse_cli(const std::vector<std::string>& args) {
     const bool has_server = parsed.has("--server");
     const bool has_port = parsed.has("--port");
     const bool has_update = parsed.has("--update");
+    const bool has_force = parsed.has("--force");
     std::vector<RunMode> business;
     if (parsed.has("--stop"))    business.push_back(RunMode::cmd_stop);
     if (parsed.has("--list"))    business.push_back(RunMode::cmd_list);
@@ -166,10 +179,12 @@ CliParseResult parse_cli(const std::vector<std::string>& args) {
     if (parsed.has("--search"))  business.push_back(RunMode::cmd_search);
     if (parsed.has("--install")) business.push_back(RunMode::cmd_install);
     if (parsed.has("--show"))    business.push_back(RunMode::cmd_show);
+    if (parsed.has("--run"))     business.push_back(RunMode::cmd_run);
 
-    // ---- 4a) --port 只允许与 --server 同现（单独出现即参数矛盾 2）----
-    if (has_port && !has_server) {
-        return fail("参数矛盾：--port 只能与 --server 同时使用"
+    // ---- 4a) --port 只允许与 --server 或 --run 同现（单独出现即参数矛盾 2）----
+    // T7：--run 下 --port 语义为 llama-server 监听端口；--server 下仍是后端端口。
+    if (has_port && !has_server && !parsed.has("--run")) {
+        return fail("参数矛盾：--port 只能与 --server 或 --run 同时使用"
                     "（单独出现按参数矛盾退出 2）");
     }
 
@@ -186,6 +201,19 @@ CliParseResult parse_cli(const std::vector<std::string>& args) {
                         "（单独出现或与其他模式并存按参数矛盾退出 2）");
         }
         options.update = true;
+    }
+
+    // ---- 4a-3) --force 只允许与 --search <关键字> 同现（同构 --update 附加限定）----
+    // 单独出现 / 与 --server 或其他模式并存 / --search 参数个数不对：矛盾退出 2。
+    if (has_force) {
+        const bool search_mode = business.size() == 1 &&
+                                 business.front() == RunMode::cmd_search &&
+                                 options.operands.size() == 1;
+        if (!search_mode) {
+            return fail("参数矛盾：--force 只能与 --search <关键字> 同时使用"
+                        "（单独出现或与其他模式并存按参数矛盾退出 2）");
+        }
+        options.force = true;
     }
 
     // ---- 4b) 无任何开关：无参启动（多余操作数按参数错误 2）----
@@ -259,6 +287,25 @@ CliParseResult parse_cli(const std::vector<std::string>& args) {
                 }
             }
             break;
+        case RunMode::cmd_run:
+            // T7：--run 恰好 1 个操作数（模型名）
+            if (options.operands.size() != 1) {
+                return fail("参数错误：" + name + " 需要恰好 1 个操作数（模型名，收到 " +
+                            std::to_string(options.operands.size()) + " 个）");
+            }
+            // T7：--run 下 --port 语义为 llama-server 监听端口；8765 为保留端口（C6）
+            if (has_port) {
+                options.port = parsed.get_or<int>("--port", 0);
+                if (options.port < 1 || options.port > 65535) {
+                    return fail("参数错误：--port 需在 1-65535 之间（收到 " +
+                                std::to_string(options.port) + "）");
+                }
+                if (options.port == 8765) {
+                    return fail("参数错误：端口 8765 为保留端口（用户自有 llama 实例），"
+                                "--run 不得使用，请换用其他端口");
+                }
+            }
+            break;
         default:
             return fail("参数错误：内部模式越界（" + name + "）");
     }
@@ -267,6 +314,10 @@ CliParseResult parse_cli(const std::vector<std::string>& args) {
     // 追加一个约定 token，do_install 识别后剥离并置 allow_update=true。
     if (options.update && options.mode == RunMode::cmd_install) {
         options.operands.push_back("--update");
+    }
+    // --force 经同一 args 协议透传给后端：追加约定 token，do_search 识别后剥离并置 force。
+    if (options.force && options.mode == RunMode::cmd_search) {
+        options.operands.push_back("--force");
     }
     return pass(options);
 }

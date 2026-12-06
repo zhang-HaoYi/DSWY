@@ -18,7 +18,7 @@
 
 | 用途 | 方法与路径 | 响应特征 |
 |------|-----------|----------|
-| 搜索 | PUT /api/v1/dolphin/models | 200，chunked，正文约 20KB；命中在 Data.Model.Models[]，总数在 Data.Model.TotalCount |
+| 搜索 | PUT /api/v1/dolphin/models | 200，chunked，正文约 20KB；命中在 Data.Model.Models[]，总数在 Data.Model.TotalCount；存储大小取条目 StorageSize 字段（缺失时 --search 走详情接口补齐） |
 | 详情 | GET /api/v1/models/{namespace}/{name} | 200，chunked；字段在 Data（Path/Name/ChineseName/License/Downloads/StorageSize/Description） |
 | 文件清单 | GET /api/v1/models/{ns}/{name}/repo/files?Revision=master&Root= | 200，chunked；条目在 Data.Files[]（Path/Size/Sha256/Type），Type=blob 为文件、tree 为目录 |
 | 小文件下载 | GET /models/{ns}/{name}/resolve/master/{path} | 200 直出，带 Content-Length |

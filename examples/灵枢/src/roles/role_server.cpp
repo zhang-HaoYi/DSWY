@@ -6,6 +6,8 @@
  *   - HTTP 服务绑 127.0.0.1 三端点：GET /health（握手契约 service=lingshu）、
  *     POST /api/command（Bearer 鉴权，业务路由到 commands/command_router）、
  *     POST /admin/shutdown（Bearer 鉴权，先回 200 再延迟 200ms 置退出位）；
+ *   - T6 旁路端点：POST /api/resource/query（资源可满足性查询）、
+ *     POST /api/resource/release（强制终止 --run 会话并清注册表）；
  *   - lingshu.ctl 独占创建 / PID 校验 / 退出清理；单实例只观测不杀；
  *   - 端口三档：--port > config.json port > 默认 8765；
  *   - 优雅停机唯一退出链：置退出位 -> http_server.stop() -> 正常退出。
@@ -56,6 +58,7 @@
 #include "id/uid.hpp"
 #include "message/print.hpp"
 #include "parser/json/json_value.h"  // C10：仅此 JSON 头
+#include "resource/resource_api.h"  // T6：/api/resource/* 旁路端点
 #include "server/ctl_file.h"
 #include "thread/pool.hpp"
 
@@ -258,7 +261,7 @@ void silence_stdout_for_exit() {
 
 #endif
 
-/// 注册三端点（0.2 端点表逐字实现）
+/// 注册端点（0.2 端点表逐字实现 + T6 /api/resource/* 旁路端点）
 void register_routes(network::api::http_server& server, const fs::path& exe_dir,
                      ModelCache* model_cache) {
     // ---- GET /health：无鉴权，service 字段是握手契约 ----
@@ -343,6 +346,11 @@ void register_routes(network::api::http_server& server, const fs::path& exe_dir,
                     request_graceful_shutdown_delayed();
                     return resp;
                 });
+
+    // ---- T6 /api/resource/*：查询可满足性 + 强制释放任意持有人 ----
+    // 端点内部负责 Bearer ctl token 鉴权与 run-token 双通道核验；
+    // method::get 通配坑与 prefix 吞段由端点 handler 内自判规避。
+    register_resource_routes(server, exe_dir, g_ctl_token);
 }
 
 } // namespace

@@ -23,11 +23,25 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/ling_shu
 mylib_add_executable(
     NAME test_lingshu_config
     SOURCES test_lingshu_config.cpp
-        ${LINGSHU_CONFIG_SRC}
+        ${LINGSHU_RUNTIME_PARAMS_SRC}
     DEPENDS parser debug_test
 )
 target_include_directories(test_lingshu_config PRIVATE ${LINGSHU_INCLUDE_DIRS})
 add_test(NAME test_lingshu_config COMMAND test_lingshu_config)
+
+# ------------------------------------------------------------------------------
+# T4 运行参数键与固定内参基准测试（config 与 gguf 元数据校验）
+# 覆盖：新键可写可读回 / 未知运行参数键拒绝 / 损坏 JSON 走默认 /
+#       validate_runtime_params 越界拒绝且缺上限键跳过 / 空目录降级不崩
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_lingshu_runtime_params
+    SOURCES test_lingshu_runtime_params.cpp
+        ${LINGSHU_RUNTIME_PARAMS_SRC}
+    DEPENDS parser debug_test
+)
+target_include_directories(test_lingshu_runtime_params PRIVATE ${LINGSHU_INCLUDE_DIRS})
+add_test(NAME test_lingshu_runtime_params COMMAND test_lingshu_runtime_params)
 
 # ------------------------------------------------------------------------------
 # 模型清单扫描与缓存测试（T9：两层扫描口径 + 快照增量比对 + 缓存互斥）
@@ -109,4 +123,165 @@ if(TARGET mylib_network AND TARGET mylib_communication_git)
     add_test(NAME test_lingshu_frontend COMMAND test_lingshu_frontend)
 else()
     message(WARNING "mylib_network / mylib_communication_git 目标未定义，跳过 test_lingshu_frontend 构建")
+endif()
+
+# ------------------------------------------------------------------------------
+# 搜索缓存测试（T3：缓存路径生成 / 首次落盘 / 命中 0 网络 / force 绕过 /
+#       损坏缓存回退 miss / --search 输出大小字段；离线不依赖外网）
+# ------------------------------------------------------------------------------
+if(TARGET mylib_file)
+    mylib_add_executable(
+        NAME test_lingshu_search_cache
+        SOURCES test_lingshu_search_cache.cpp
+            ${LINGSHU_SEARCH_CACHE_SRC}
+            ${LINGSHU_MODEL_SCOPE_SRC}
+        DEPENDS parser file network debug_test
+    )
+    target_include_directories(test_lingshu_search_cache PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_search_cache COMMAND test_lingshu_search_cache)
+else()
+    message(WARNING "mylib_file 目标未定义，跳过 test_lingshu_search_cache 构建")
+endif()
+
+# ------------------------------------------------------------------------------
+# 运行注册表测试（T5：原子写 + 进程内并发读写 + 损坏 JSON 降级 + token/PID 查删）
+# ------------------------------------------------------------------------------
+if(TARGET mylib_file AND TARGET mylib_id AND TARGET mylib_parser)
+    mylib_add_executable(
+        NAME test_lingshu_registry
+        SOURCES test_lingshu_registry.cpp
+            ${LINGSHU_REGISTRY_SRC}
+        DEPENDS parser file id debug_test
+    )
+    target_include_directories(test_lingshu_registry PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_registry COMMAND test_lingshu_registry)
+else()
+    message(WARNING "mylib_file / mylib_id / mylib_parser 目标未定义，跳过 test_lingshu_registry 构建")
+endif()
+
+# ------------------------------------------------------------------------------
+# T11 Job Object 兜底测试（仅真实 Windows API 创建 + flag 设置，不启动 llama、
+# 不做强杀收割；源文件随 examples 主目标编译，这里只复用同一份实现）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_lingshu_job_object
+    SOURCES test_lingshu_job_object.cpp
+            ${LINGSHU_DIR}/src/roles/job_object_guard.cpp
+    DEPENDS debug_test
+)
+target_include_directories(test_lingshu_job_object PRIVATE ${LINGSHU_INCLUDE_DIRS})
+add_test(NAME test_lingshu_job_object COMMAND test_lingshu_job_object)
+
+# ------------------------------------------------------------------------------
+# 统一资源闸门测试（T5：gguf 预测合理量级 / 拒绝路径退 1/2/3 / 无 GPU 降级 / 并发记账）
+# ------------------------------------------------------------------------------
+if(TARGET mylib_runtime_device)
+    mylib_add_executable(
+        NAME test_lingshu_resource_gate
+        SOURCES test_lingshu_resource_gate.cpp
+            ${LINGSHU_RESOURCE_GATE_SRC}
+        DEPENDS parser file debug_test runtime_device
+    )
+    target_include_directories(test_lingshu_resource_gate PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_resource_gate COMMAND test_lingshu_resource_gate)
+else()
+    message(WARNING "mylib_runtime_device 目标未定义，跳过 test_lingshu_resource_gate 构建")
+endif()
+
+# ------------------------------------------------------------------------------
+# T6 /api/resource/* 旁路端点测试（查询-释放闭环 / 强制终止桩 / 401 / 方法自判）
+# ------------------------------------------------------------------------------
+if(TARGET mylib_network AND TARGET mylib_runtime_device)
+    mylib_add_executable(
+        NAME test_lingshu_resource_api
+        SOURCES test_lingshu_resource_api.cpp
+            ${LINGSHU_RESOURCE_API_SRC}
+        DEPENDS parser file id network debug_test runtime_device
+    )
+    target_include_directories(test_lingshu_resource_api PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_resource_api COMMAND test_lingshu_resource_api)
+else()
+    message(WARNING "mylib_network / mylib_runtime_device 目标未定义，跳过 test_lingshu_resource_api 构建")
+endif()
+
+# ------------------------------------------------------------------------------
+# T7 --run 启动计划测试（**不拉 llama-server、不读 stdin**，只钉纯函数与契约）
+# 覆盖：build_server_extra_args 8 键映射/顺序/mlock/非法值跳过 /
+#       pick_llama_port 拒绝 8765 + 显式透传 + 自动 8081 起可 bind /
+#       classify_user_line 退出与空白 / extract_stream_delta 容错不抛 /
+#       模型定位口径与 scan_installed_models 一致 / build_run_launch_plan 失败码 /
+#       闸门退出码映射 0/1/2/3 / run_registry token-PID 双通道契约 /
+#       CLI --run 互斥与 --port 规则（含 --port 单独出现仍退 2）
+# ------------------------------------------------------------------------------
+if(TARGET mylib_network AND TARGET mylib_runtime_device AND TARGET mylib_file)
+    mylib_add_executable(
+        NAME test_lingshu_run
+        SOURCES test_lingshu_run.cpp
+            ${LINGSHU_RUN_PLAN_SRC}
+            ${LINGSHU_REGISTRY_SRC}
+            ${LINGSHU_RESOURCE_GATE_SRC}
+            ${LINGSHU_FRONTEND_SRC}
+        DEPENDS parser file id network debug_test runtime_device
+    )
+    target_include_directories(test_lingshu_run PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    # run_plan.cpp 直接使用 Winsock（pick_llama_port 的 bind 试探），
+    # mylib_add_executable 不像 mylib_add_library 那样自动链平台库。
+    if(WIN32)
+        target_link_libraries(test_lingshu_run PRIVATE ws2_32)
+    endif()
+    add_test(NAME test_lingshu_run COMMAND test_lingshu_run)
+else()
+    message(WARNING "mylib_network / mylib_runtime_device / mylib_file 目标未定义，跳过 test_lingshu_run 构建")
+endif()
+
+# ------------------------------------------------------------------------------
+# T8 --run 交互循环**端到端**测试（真实循环代码 + 真实 StreamTransport +
+# 进程内假 llama-server，完全不启动真 llama-server 子进程、不读 stdin）
+# 覆盖：多轮对话顺序 / 逐 token 拼接 / chunked 与 Content-Length 两种事件边界
+#       收口（含「发完 stop:true 但不断开连接」仍毫秒级返回，不依赖 EOF）/
+#       退出指令不再发 /v1/chat/completions / 空行不请求 / 流错误后继续 / 连续 3 轮提示 /
+#       进程已死结束会话 / Ctrl+C 中断标志 / EOF 退出
+# ------------------------------------------------------------------------------
+if(TARGET mylib_network AND TARGET mylib_runtime_device AND TARGET mylib_file)
+    mylib_add_executable(
+        NAME test_lingshu_run_e2e
+        SOURCES test_lingshu_run_e2e.cpp
+            fake_llama_server.cpp
+            ${LINGSHU_DIR}/src/roles/run_chat.cpp
+            ${LINGSHU_RUN_PLAN_SRC}
+            ${LINGSHU_FRONTEND_SRC}
+        DEPENDS parser file id network debug_test runtime_device communication_llama
+    )
+    target_include_directories(test_lingshu_run_e2e PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    # run_plan.cpp / fake_llama_server.cpp 直接用 Winsock
+    if(WIN32)
+        target_link_libraries(test_lingshu_run_e2e PRIVATE ws2_32)
+    endif()
+    add_test(NAME test_lingshu_run_e2e COMMAND test_lingshu_run_e2e)
+else()
+    message(WARNING "mylib_network / mylib_runtime_device / mylib_file 目标未定义，跳过 test_lingshu_run_e2e 构建")
+endif()
+
+# ------------------------------------------------------------------------------
+# 灵枢测试聚合目标：一键编译本目录全部测试（沿用 test_ai 先例）
+# ------------------------------------------------------------------------------
+add_custom_target(test_ling_shu DEPENDS
+    test_lingshu_config
+    test_lingshu_runtime_params
+    test_lingshu_inventory
+    test_lingshu_reply_format
+    test_lingshu_search_cache
+    test_lingshu_registry
+    test_lingshu_job_object
+    test_lingshu_resource_gate
+    test_lingshu_resource_api
+    test_lingshu_frontend
+    test_lingshu_run
+    test_lingshu_run_e2e
+)
+if(TARGET test_lingshu_model_scope)
+    add_dependencies(test_ling_shu test_lingshu_model_scope)
+endif()
+if(TARGET test_lingshu_llama_repo)
+    add_dependencies(test_ling_shu test_lingshu_llama_repo)
 endif()

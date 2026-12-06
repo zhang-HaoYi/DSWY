@@ -60,7 +60,7 @@ ctest --test-dir <build树> -C Release -R "^test_lingshu_" --output-on-failure
 - config.json 首次自动生成、键白名单、models_dir 归一（[config.md](./config.md)）。
 - 模型目录两层扫描（一层旧形态 / 两层 发布者/模型）+ 30s 增量扫描（[commands.md](./commands.md)）。
 - 魔搭下载 0.4 三层完整性策略（[model_scope.md](./model_scope.md)）。
-- llama.cpp 判定表 + GPU 开关 + 产物双文件（[llama_repo.md](./llama_repo.md)）。
+- llama.cpp 判定表 + GPU 开关 + 产物整批拷贝（exe + 运行时 DLL + 可选 VC 运行库）（[llama_repo.md](./llama_repo.md)）。
 
 ## 3 分册索引
 

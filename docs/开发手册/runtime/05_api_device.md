@@ -1,6 +1,6 @@
 # 设备能力检测 API 字典
 
-设备能力检测子模块（`runtime/device`，编译目标 `mylib_runtime_device`）用于跨平台获取 CPU / GPU 能力画像与性能监视参数。CPU 检测依赖 CPUID 与系统运行时特征，GPU 采用可插拔探测抽象（默认无后端不探测，不依赖 RHI），性能监视基于 `std::chrono` 全平台可用；另有 CPU 拓扑查询（`cpu_topology.hpp`，Windows 实现、非 Windows 返回 invalid），是线程池逻辑线程数与亲和性绑定的单一取数口。
+设备能力检测子模块（`runtime/device`，编译目标 `mylib_runtime_device`）用于跨平台获取 CPU / GPU 能力画像与性能监视参数。CPU 检测依赖 CPUID 与系统运行时特征，GPU 采用可插拔探测抽象（默认注册 nvidia-smi 后端，不依赖 RHI/图形 API；无 GPU 时优雅降级为空列表），性能监视基于 `std::chrono` 全平台可用；另有 CPU 拓扑查询（`cpu_topology.hpp`，Windows 实现、非 Windows 返回 invalid），是线程池逻辑线程数与亲和性绑定的单一取数口，以及系统内存可用量查询（`memory_info.hpp`，Windows 经 `GlobalMemoryStatusEx`）。
 
 ## 统一入口
 
@@ -298,7 +298,9 @@ const std::uint32_t threads = runtime::device::logical_thread_count();  // 恒 >
 
 ### 说明
 
-runtime 层不引入重型 RHI/图形 API 依赖，因此 GPU 探测采用**可插拔**抽象。默认无任何探测后端，`query_all()` 返回空列表（`available=false`）。上层（如 RHI 模块）可实现并注册一个 `GpuProbe`，复用统一数据结构与查询入口，避免 runtime 与具体图形后端耦合。
+runtime 层不引入重型 RHI/图形 API 依赖，因此 GPU 探测采用**可插拔**抽象。默认注册 nvidia-smi 探测后端（`NvidiaSmiProbe`，`nvidia_smi_probe.hpp`），通过 `comm::ProcessPipe` 子进程调用系统 `nvidia-smi`，解析 CSV 输出填充 `gpu_info.vram_bytes`（显存 MiB × 1024 × 1024 换算为字节）；不链接 CUDA/NVML 开发库或任何图形 API。当测试机无 NVIDIA GPU、无驱动或 `nvidia-smi` 不在 PATH 时，该后端返回空列表（优雅降级，`available=false`），上层不应视作失败。上层（如 RHI 模块）也可实现并注册自己的 `GpuProbe`，复用统一数据结构与查询入口，避免 runtime 与具体图形后端耦合。
+
+**与 rhi 显存监视器的职责边界（两者共存，不是替换）**：本模块的 `GpuProbe` 面向灵枢资源闸门/非图形场景，提供静态容量（`gpu_info.vram_bytes`）+ 设备清单 + 系统 RAM 可用量（`memory_info.hpp`），**没有 `used_bytes`/`usage_pct` 字段**；rhi 的 `dx12_vram_monitor` / `gl_vram_monitor` / `vk_vram_monitor` 保留上下文绑定（LUID 对齐）的实时水位监控，供 buffer pool 溢出控制使用。`nvidia-smi` 输出不含 LUID，用其替换 rhi 监视器会复现 2026-11-01 绑错适配器事故，故两条链路各守其职。
 
 ### 类定义
 
@@ -327,8 +329,8 @@ public:
 |------|------|
 | `register_probe(name, probe)` | 注册后端探测器；重复注册同名后端返回 `already_exists`（错误 `mylib::result<void>`） |
 | `unregister_probe(name)` | 注销指定后端探测器，返回是否注销成功 |
-| `query_all()` | 查询所有已注册后端探测到的 GPU 列表（合并去重） |
-| `registered_backends()` | 查询当前已注册的探测后端名称 |
+| `query_all()` | 查询所有已注册后端探测到的 GPU 列表；默认含 `nvidia_smi`，无 GPU 时返回空列表属正常降级 |
+| `registered_backends()` | 查询当前已注册的探测后端名称（默认含 `nvidia_smi`） |
 
 ### 使用示例
 
@@ -349,8 +351,55 @@ public:
 static MyDx12Probe probe;
 runtime::device::GpuProbeService::register_probe("d3d12", &probe);
 
-// 统一查询
+// 统一查询（默认后端已含 nvidia_smi，无需手动注册）
 auto gpus = runtime::device::GpuProbeService::query_all();
+```
+
+### 默认 nvidia-smi 后端
+
+默认注册的 `NvidiaSmiProbe`（`nvidia_smi_probe.hpp`）以子进程方式执行：
+
+```
+nvidia-smi --query-gpu=name,vendor,memory.total,memory.used,memory.free --format=csv,noheader,nounits
+```
+
+逐行解析 CSV：第一列为设备名，第二列为厂商，`memory.total`（MiB）换算为字节后填入 `gpu_info.vram_bytes`。子进程最长等待 3 秒，超时或启动失败即放弃。无 NVIDIA GPU / 无驱动 / `nvidia-smi` 不在 PATH 时返回空列表（优雅降级），调用方不得据此判定失败。
+
+---
+
+## 系统内存可用量查询（memory_info.hpp）
+
+### 头文件
+
+```cpp
+#include "runtime/device/memory_info.hpp"
+```
+
+### 说明
+
+提供整机物理内存容量与当前可用量的单一取数口。Windows 下由 `GlobalMemoryStatusEx` 实现，失败时返回 `valid=false` 且字节数为 0 的快照；其它平台保留接口但 `valid=false`。不抛异常、不崩溃。
+
+### 数据结构与函数
+
+```cpp
+struct memory_usage {
+    std::uint64_t total_bytes = 0;      // 物理内存总量（字节）
+    std::uint64_t available_bytes = 0;  // 当前可用物理内存（字节）
+    bool valid = false;                 // 查询是否成功（失败/不支持为 false）
+};
+
+memory_usage query_memory_usage();
+```
+
+### 使用示例
+
+```cpp
+#include "runtime/device/memory_info.hpp"
+
+auto usage = runtime::device::query_memory_usage();
+if (usage.valid) {
+    // usage.total_bytes / usage.available_bytes，单位均为字节
+}
 ```
 
 ---

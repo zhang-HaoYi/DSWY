@@ -41,6 +41,9 @@ add_test(NAME test_runtime_integration COMMAND test_runtime_integration)
 # 设备能力检测测试
 mylib_add_simple_test(test_device runtime runtime_device debug_test)
 
+# 设备显存/内存探测反哺测试（nvidia-smi 后端 + GlobalMemoryStatusEx）
+mylib_add_simple_test(test_device_probe runtime runtime_device debug_test)
+
 # CPU 拓扑查询测试（runtime/device/cpu_topology + Linux physical_cores 纯函数）
 mylib_add_simple_test(test_cpu_topology runtime runtime_device debug_test)
 

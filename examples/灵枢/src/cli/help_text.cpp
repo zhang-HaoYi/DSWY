@@ -40,20 +40,25 @@ const std::vector<HelpRow>& help_rows() {
          "列本地已安装模型（扫 config 的 models 路径），前端转发后端执行"},
         {"ling_shu --set k=v [k=v ...]",
          "业务命令 #4",
-         "key=value 对写入 config.json（多对 k=v 属同一命令的参数）"},
+         "key=value 对写入 config.json（多对 k=v 属同一命令的参数）；model=<名> 为校验伪键不落盘，配合 context_length/gpu_layers 做上限校验"},
         {"ling_shu --llama",
          "业务命令 #5",
          "当前 llama.cpp 信息（版本 / 路径 / 构建状态）"},
-        {"ling_shu --search <name|llama>",
+        {"ling_shu --search <name|llama> [--force]",
          "业务命令 #6",
-         "模型名走魔搭搜索；字面量 llama 走 GitHub releases"},
+         "模型名走魔搭搜索；字面量 llama 走 GitHub releases；结果缓存到临时目录，"
+         "--force 绕过缓存强刷（与 --search 同现才合法）"},
         {"ling_shu --install <name|llama> [--update]",
          "业务命令 #7",
          "模型下载到 config 的 models 路径；llama 加 --update 才 pull 更新后构建，"
          "不带则 bin 已有产物直接返回已装、无产物用本地源码构建"},
         {"ling_shu --show <name>",
          "业务命令 #8",
-         "模型详情加对应的 llama 运行配置"},
+         "模型详情、llama 运行配置，并追加全局运行参数现值与模型固定内参"},
+        {"ling_shu --run <name> [--port N]",
+         "本地运行",
+         "闸门放行后拉起 llama-server 进入交互会话（逐 token 流式输出，exit 退出）；"
+         "--port 指定 llama 端口（8765 为保留端口不可用），不给则自动从 8081 起选空闲端口"},
         {"ling_shu --help",
          "帮助 #9",
          "输出本帮助文本（前端本地静态输出，无业务逻辑）；-h 为等价别名"},
@@ -68,25 +73,30 @@ void print_help() {
 
     // 启动方式列是纯 ASCII，用 setw 对齐；角色与语义是中文，字节宽度不定，
     // 改用「角色：语义」拼接，不做列对齐（避免按字节数补位造成错行）。
-    std::cout << "用法（9 种启动模式 + --stop 本地停机）：\n";
+    std::cout << "用法（9 种启动模式 + --stop 本地停机 + --run 本地运行）：\n";
     for (const HelpRow& row : help_rows()) {
-        std::cout << "  " << std::left << std::setw(34) << row.invocation
+        std::cout << "  " << std::left << std::setw(44) << row.invocation
                   << row.role << "：" << row.summary << "\n";
     }
 
     std::cout << "\n互斥规则：\n"
               << "  1. --help 优先级最高：与任何参数并存都只输出本帮助并退出 0。\n"
-              << "  2. --server 与 --stop/#3-#8 任一并存：报参数矛盾，退出 2。\n"
-              << "  3. --stop 与 #3-#8 之间互斥：单次只能给一个；--set 的多对 k=v 属同一命令的参数，不算多个命令。\n"
-              << "  4. --port 只允许与 --server 同现，单独出现按参数矛盾退出 2。\n"
+              << "  2. --server 与 --stop/#3-#8/--run 任一并存：报参数矛盾，退出 2。\n"
+              << "  3. --stop/#3-#8/--run 之间互斥：单次只能给一个；"
+                 "--set 的多对 k=v 属同一命令的参数，不算多个命令。\n"
+              << "  4. --port 只允许与 --server 或 --run 同现，单独出现按参数矛盾退出 2；"
+                 "--server 下为后端端口，--run 下为 llama-server 端口"
+                 "（8765 为保留端口，--run 显式指定即退 2）。\n"
               << "  5. --update 是 --install llama 的附加限定参数（不新增模式）："
                  "只能与 --install llama 同现，单独出现或与其他模式并存按参数矛盾退出 2。"
                  "带 --update 才 pull/clone 后构建；不带时 bin 已有产物直接返回已装、"
                  "无产物用本地源码构建。\n"
-              << "  6. 参数缺失、未识别开关、操作数个数不对：一律按参数类错误退出 2；"
+              << "  6. --force 是 --search 的附加限定参数（不新增模式）：只能与 --search <关键字>"
+                 "同现，单独出现或与其他模式并存按参数矛盾退出 2；命中时绕过缓存强刷。\n"
+              << "  7. 参数缺失、未识别开关、操作数个数不对：一律按参数类错误退出 2；"
                  "开关须完整拼写，不支持前缀缩写（如 --li 不识别为 --list）。\n"
-              << "  7. 带命令启动（#3-#8）与 --server 启动都不进 UI；只有无参启动才可能进 UI 分支。\n"
-              << "  8. --stop 是前端本地停机开关（不经后端业务路由）：后端未起退出 3，不拉起后端。\n";
+              << "  8. 带命令启动（#3-#8）与 --server 启动都不进 UI；只有无参启动才可能进 UI 分支。\n"
+              << "  9. --stop 是前端本地停机开关（不经后端业务路由）：后端未起退出 3，不拉起后端。\n";
 
     std::cout << "\n退出码约定：\n"
               << "  0   成功（含 --help、无参启动、--server 正常拉起）\n"
@@ -95,7 +105,9 @@ void print_help() {
               << "  3   后端拉起 / 可达 / 停机目标失败，或顶层未捕获异常\n";
 
     std::cout << "\n输出平铺（exe 同级）：config.json、bin、ui；\n"
-              << "config.json 首次使用时自动生成；键白名单：port、models_dir（models 为别名）。\n"
+              << "config.json 首次使用时自动生成；键白名单：port、models_dir（models 为别名）、\n"
+               << "context_length、gpu_layers、thread_count、n_batch、mlock、"
+                  "offload_kv_to_gpu、flash_attn、kv_cache_type。\n"
               << std::flush;
 }
 

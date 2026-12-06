@@ -25,7 +25,7 @@
 | `RunMode`（enum class） | cli_options.h | `none`（无参）/ `server` / `help` / `cmd_stop` / `cmd_list` / `cmd_set` / `cmd_llama` / `cmd_search` / `cmd_install` / `cmd_show` |
 | `mode_switch_name(mode)` | cli_options.h | 模式 → 对应命令行开关（无参返回空串） |
 | `mode_command_name(mode)` | cli_options.h | 模式 → 后端 /api/command 的 cmd 字段名（仅 #3-#8 有值） |
-| `CliOptions` | cli_options.h | `mode` + `port`（--port 原值，0=未给，只允许与 --server 同现）+ `update`（--update，只允许与 --install llama 同现）+ `operands`（位置操作数） |
+| `CliOptions` | cli_options.h | `mode` + `port`（--port 原值，0=未给，只允许与 --server 同现）+ `update`（--update，只允许与 --install llama 同现）+ `force`（--force，只允许与 --search 同现，强刷搜索缓存）+ `operands`（位置操作数） |
 | `CliParseResult` | cli_options.h | `ok` + `options` + `message`（错误说明）+ `exit_code`（参数类错误固定 2） |
 
 ## 3 解析四步法与互斥规则
@@ -47,9 +47,10 @@
 | `--stop` 与 `#3-#8` 彼此 | 退 2（单次一个；--set 多对 k=v 属同一命令参数） |
 | `--port` 单独出现（不带 --server） | 退 2 |
 | `--update` 单独出现 / 与非 --install llama 并存 | 退 2 |
+| `--force` 单独出现 / 与非 --search 并存 | 退 2 |
 | 操作数个数或 key=value 形态不符 | 退 2 |
 
-开关须完整拼写（精确匹配堵住 argparse 前缀缩写，如 `--se` 不识别为 `--search`）。`--update` 解析通过后以约定 token 追加到 operands 末尾经 args 协议透传后端，不改 9 模式矩阵。
+开关须完整拼写（精确匹配堵住 argparse 前缀缩写，如 `--se` 不识别为 `--search`）。`--update` 解析通过后以约定 token 追加到 operands 末尾经 args 协议透传后端，不改 9 模式矩阵；`--force` 同理，仅当 `--search <关键字>` 同现时解析通过，token 追加到 operands 末尾（如 `{"Qwen", "--force"}`），后端 do_search 剥离该 token 后绕过缓存强刷。
 
 ## 4 API 参考
 

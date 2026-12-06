@@ -90,10 +90,30 @@ DEBUG_TEST(lingshu_reply_format, show_template_and_missing_fields) {
     DEBUG_EXPECT_TRUE(out.find("千问2.5") != std::string::npos);
     DEBUG_EXPECT_TRUE(out.find("15418679") != std::string::npos);
 
+    // T4 两段默认参数：全局现值 + 模型固定内参（两段标题与字段齐备）
+    const std::string full = lingshu::format_command_data(
+        "show",
+        "{\"global_runtime_params\":{\"context_length\":4096,\"gpu_layers\":-1,"
+        "\"thread_count\":4,\"n_batch\":512,\"mlock\":0,\"offload_kv_to_gpu\":1,"
+        "\"flash_attn\":0,\"kv_cache_type\":\"f16\",\"cil_max_history\":8},"
+        "\"model_fixed_params\":{\"model\":\"Qwen/Qwen2.5-0.5B-Instruct\","
+        "\"gguf\":\"Q8_0.gguf\",\"source\":\"gguf\",\"max_context_length\":32768,"
+        "\"total_layers\":24,\"note\":\"\"}}");
+    DEBUG_EXPECT_TRUE(out_contains(full, "全局运行参数："));
+    DEBUG_EXPECT_TRUE(out_contains(full, "模型固定内参："));
+    DEBUG_EXPECT_TRUE(out_contains(full, "context_length"));
+    DEBUG_EXPECT_TRUE(out_contains(full, "32768"));
+    DEBUG_EXPECT_TRUE(out_contains(full, "offload_kv_to_gpu"));
+    DEBUG_EXPECT_TRUE(out_contains(full, "f16"));
+    DEBUG_EXPECT_TRUE(out_contains(full, "cil_max_history"));
+
     // 缺字段/结构变化：一律占位，不崩（容错口径）
     const std::string sparse = lingshu::format_command_data("show", "{}");
     DEBUG_EXPECT_TRUE(sparse.find("-") != std::string::npos);
     DEBUG_EXPECT_TRUE(sparse.find("模型详情") != std::string::npos);
+    DEBUG_EXPECT_TRUE(out_contains(sparse, "全局运行参数："));
+    DEBUG_EXPECT_TRUE(out_contains(sparse, "模型固定内参："));
+    DEBUG_EXPECT_TRUE(out_contains(sparse, "（无）"));
 }
 
 // set / install / llama 模板：键值对齐块

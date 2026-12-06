@@ -15,13 +15,17 @@ mylib_add_library(
         detail/json_field.cpp
         detail/server_process.cpp
         detail/socket_transport.cpp
+        detail/stream_codec.cpp
+        stream_socket_transport.cpp
     HEADERS
         ${CMAKE_SOURCE_DIR}/include/communication/llama/llama_error.hpp
         ${CMAKE_SOURCE_DIR}/include/communication/llama/llama_types.hpp
         ${CMAKE_SOURCE_DIR}/include/communication/llama/llama_transport.hpp
+        ${CMAKE_SOURCE_DIR}/include/communication/llama/llama_stream_transport.hpp
         ${CMAKE_SOURCE_DIR}/include/communication/llama/llama_api.hpp
         ${CMAKE_SOURCE_DIR}/include/communication/llama/llama_server.hpp
         ${CMAKE_SOURCE_DIR}/include/communication/llama/detail/http_codec.hpp
+        ${CMAKE_SOURCE_DIR}/include/communication/llama/detail/stream_codec.hpp
         ${CMAKE_SOURCE_DIR}/include/communication/llama/detail/json_field.hpp
         ${CMAKE_SOURCE_DIR}/include/communication/llama/detail/server_process.hpp
     DEPENDS

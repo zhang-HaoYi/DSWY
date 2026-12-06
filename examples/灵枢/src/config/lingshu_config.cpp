@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 
+#include "commands/runtime_params.h"
 #include "config/path_text.h"
 #include "parser/json/json_value.h"  // C10：仅此 JSON 头
 
@@ -22,7 +23,7 @@ namespace fs = std::filesystem;
 namespace lingshu {
 namespace {
 
-/// 写入键白名单（T9 裁定）：models 是 models_dir 的写入别名，先归一再校验
+/// 写入键白名单（T9 裁定 + T4 扩展）：models 是 models_dir 的写入别名，先归一再校验
 const char* const k_config_keys[] = {"port", "models_dir"};
 
 /// 归一化 k=v 的键名：models 别名改写为 models_dir，其余原样（T9 裁定）
@@ -33,14 +34,61 @@ std::string normalize_config_key(const std::string& key) {
     return key;
 }
 
-/// 键是否在写入白名单内（归一化后判定）
+/// 键是否在写入白名单内（归一化后判定；运行参数键走独立键面）
 bool is_writable_key(const std::string& key) {
     for (const char* allowed : k_config_keys) {
         if (key == allowed) {
             return true;
         }
     }
-    return false;
+    return is_runtime_param_key(key);
+}
+
+/// 合法键列表（错误文案用，含全部运行参数键）
+std::string allowed_keys_text() {
+    std::string text = "port、models_dir";
+    for (const auto& entry : runtime_param_defaults()) {
+        text += "、" + entry.first;
+    }
+    return text;
+}
+
+/// 运行参数键的形态校验：数值键受范围约束，布尔键限 0/1，字符串键非空
+bool validate_runtime_value(const std::string& key, const std::string& text,
+                            std::string& error) {
+    if (key == "kv_cache_type") {
+        if (text.empty()) {
+            error = "kv_cache_type 值不能为空";
+            return false;
+        }
+        return true;
+    }
+    int value = 0;
+    try {
+        std::size_t pos = 0;
+        const long long parsed = std::stoll(text, &pos, 10);
+        if (pos != text.size() || parsed < -2147483648LL || parsed > 2147483647LL) {
+            throw std::invalid_argument("trailing");
+        }
+        value = static_cast<int>(parsed);
+    } catch (...) {
+        error = key + " 值须为整数（收到 " + text + "）";
+        return false;
+    }
+    bool valid = true;
+    if (key == "context_length" || key == "cil_max_history") {
+        valid = value > 0;
+    } else if (key == "gpu_layers") {
+        valid = value >= -1;
+    } else if (key == "thread_count" || key == "n_batch") {
+        valid = value > 0;
+    } else if (key == "mlock" || key == "offload_kv_to_gpu" || key == "flash_attn") {
+        valid = value == 0 || value == 1;
+    }
+    if (!valid) {
+        error = key + " 值非法（收到 " + text + "）";
+    }
+    return valid;
 }
 
 /// 相对路径按 exe 目录解析；绝对路径原样（UTF-8 通道构造）
@@ -197,7 +245,8 @@ LingshuConfig load_config(const fs::path& exe_dir) {
 
     // ---- 未知键：忽略并告警（扩展位，读取侧不报错；models/models_dir 已消费）----
     for (const auto& entry : root.as_object()) {
-        if (entry.first != "port" && entry.first != "models" && entry.first != "models_dir") {
+        if (entry.first != "port" && entry.first != "models" &&
+            entry.first != "models_dir" && !is_runtime_param_key(entry.first)) {
             cfg.warnings.emplace_back("config.json 未知字段忽略: " + entry.first);
         }
     }
@@ -248,7 +297,8 @@ bool write_config_pairs(const fs::path& exe_dir,
         }
         const std::string key = normalize_config_key(kv.first);
         if (!is_writable_key(key)) {
-            error = "未知键 " + kv.first + "（合法键：port、models_dir；models 为 models_dir 别名）";
+            error = "未知键 " + kv.first + "（合法键：" + allowed_keys_text() +
+                    "；models 为 models_dir 别名）";
             return false;
         }
         normalized.emplace_back(key, kv.second);
@@ -272,6 +322,18 @@ bool write_config_pairs(const fs::path& exe_dir,
         }
         if (value < 1 || value > 65535) {
             error = "port 值须为 1-65535（收到 " + kv.second + "）";
+            return false;
+        }
+    }
+
+    // ---- 运行参数形态校验（非法值拒绝写坏文件）----
+    for (const auto& kv : normalized) {
+        if (!is_runtime_param_key(kv.first)) {
+            continue;
+        }
+        std::string value_error;
+        if (!validate_runtime_value(kv.first, kv.second, value_error)) {
+            error = value_error;
             return false;
         }
     }
@@ -302,10 +364,11 @@ bool write_config_pairs(const fs::path& exe_dir,
         }
     }
 
-    // ---- 合并 k=v（port 存 number，models_dir 存 string）----
+    // ---- 合并 k=v（port 与数值运行参数存 number，路径与字符串键存 string）----
     for (const auto& kv : normalized) {
-        if (kv.first == "port") {
-            obj["port"] = parser::json::json_value(std::stoi(kv.second));
+        if (kv.first == "port" ||
+            (is_runtime_param_key(kv.first) && kv.first != "kv_cache_type")) {
+            obj[kv.first] = parser::json::json_value(std::stoi(kv.second));
         } else {
             obj[kv.first] = parser::json::json_value(kv.second);
         }

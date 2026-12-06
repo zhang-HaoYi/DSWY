@@ -2,14 +2,28 @@
  * @file lingshu_config.h
  * @brief config.json 读写：三档优先级、首次自动生成、键白名单、原子写（方案 0.3-3 + T9 裁定）
  *
- * 键面（T9 裁定后口径，README 由 T8 同步）：
+ * 键面（T9 裁定 + T4 运行参数键扩展，README 由 T8 同步）：
  *   port       整数 1-65535    后端 HTTP 端口（默认 8765）
  *   models_dir 字符串（UTF-8）  模型目录，相对值按 exe 目录解析（默认 exe 旁 models）
  *   models     models_dir 的读取别名（同义互认）；写入侧一律归一为 models_dir。
  *              这是 T9 用户裁定的行为变更：旧 T4 口径只有 models 键，且用户实测
  *              误写 models_dir 后 --list 不生效，故两键归一。
- * 写入白名单：仅 port 与 models_dir（models 别名归一）可写；白名单外键报错退 1，
- * 不再静默写废键（T9 裁定）。已有文件中既有的其他键在合并写时原样保留。
+ * 写入白名单：port、models_dir（models 别名归一）与下表运行参数键可写；
+ * 白名单外键报错退 1，不再静默写废键（T9 裁定）。已有文件中既有的其他键
+ * 在合并写时原样保留。
+ *
+ * 运行参数键（T4，仿 lm studio 命名，数值一律 JSON number，布尔量用 0/1）：
+ *   context_length     整数 > 0     生成上下文长度（默认 4096）
+ *   gpu_layers         整数 >= -1   GPU 卸载层数，-1 表示全部（默认 -1）
+ *   thread_count       整数 > 0     CPU 线程池大小（默认 4）
+ *   n_batch            整数 > 0     批处理大小（默认 512）
+ *   mlock              0 或 1       锁定模型内存（默认 0）
+ *   offload_kv_to_gpu  0 或 1       KV 缓存驻留 GPU（默认 1）
+ *   flash_attn         0 或 1       Flash Attention（默认 0）
+ *   kv_cache_type      非空字符串   KV 缓存量化类型（默认 f16）
+ *   cil_max_history    整数 > 0     cil 前端每对话窗最大历史轮数（默认 8）
+ * 这些键的缺省值同时供 --show 展示；每模型固定内参由 gguf 元数据推导，
+ * 仅作 --set 合理性校验基准，不写入本配置文件。
  *
  * 三档优先级：命令行显式值（--port / --set 结果）> config.json > 内置默认。
  * 首次自动生成（T9 推翻 T4 缺省不生成）：load_config 仍只读不写；缺省文件的
@@ -72,11 +86,14 @@ int resolve_port(int cli_port, const LingshuConfig& cfg);
 /**
  * @brief 把 k=v 对合并写入 config.json（原子写；文件不存在则创建）
  *
- * 键白名单（T9 裁定）：仅 port 与 models_dir 可写；models 作为别名归一写入为
- * models_dir；白名单外键直接报错（error 列出合法键名），不再静默写废键。
- * 类型口径：键 port 校验为 1-65535 整数并存为 JSON number；models_dir 存为
- * UTF-8 字符串。底稿读取时把既有 models 键归一为 models_dir（models_dir 已存在
- * 则不动）；其余既有键原样保留。已有文件损坏时以空对象为底重写（修复语义）。
+ * 键白名单（T9 裁定 + T4 扩展）：port、models_dir 与上表运行参数键可写；
+ * models 作为别名归一写入为 models_dir；白名单外键直接报错（error 列出合法
+ * 键名），不再静默写废键。运行参数键校验整数范围与布尔 0/1（kv_cache_type
+ * 要求非空字符串），非法值拒绝写入。
+ * 类型口径：port 与数值型运行参数键存为 JSON number；models_dir 与
+ * kv_cache_type 存为 UTF-8 字符串。底稿读取时把既有 models 键归一为
+ * models_dir（models_dir 已存在则不动）；其余既有键原样保留。已有文件损坏时
+ * 以空对象为底重写（修复语义）。
  *
  * @param error 失败时写入人读原因（成功时清空）
  * @return true 成功

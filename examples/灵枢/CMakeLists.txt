@@ -20,10 +20,12 @@ option(LINGSHU_BUILD_UI "灵枢：编译下阶段声明式窗口 UI 的占位接
 # exe 路径（file）、ctl 令牌（id）、线程池（runtime）；argparse（parser）为 T3 既有。
 if(NOT (TARGET mylib_parser AND TARGET mylib_network AND TARGET mylib_message AND
         TARGET mylib_file AND TARGET mylib_id AND TARGET mylib_runtime AND
-        TARGET mylib_communication_git))
+        TARGET mylib_runtime_device AND TARGET mylib_communication_git AND
+        TARGET mylib_communication_llama))
     message(WARNING
         "灵枢依赖库目标（mylib_parser/mylib_network/mylib_message/"
-        "mylib_file/mylib_id/mylib_runtime/mylib_communication_git）未齐备，跳过 ling_shu 构建")
+        "mylib_file/mylib_id/mylib_runtime/mylib_runtime_device/"
+        "mylib_communication_git/mylib_communication_llama）未齐备，跳过 ling_shu 构建")
     return()
 endif()
 
@@ -52,8 +54,22 @@ set(LINGSHU_SOURCES
     src/commands/command_router.cpp
     src/commands/model_inventory.h
     src/commands/model_inventory.cpp
+    src/commands/model_resolve.h
+    src/commands/model_resolve.cpp
+    src/commands/runtime_params.h
+    src/commands/runtime_params.cpp
+    src/commands/run_plan.h
+    src/commands/run_plan.cpp
     src/commands/model_cache.h
     src/commands/model_cache.cpp
+    src/commands/search_cache.h
+    src/commands/search_cache.cpp
+    src/registry/run_registry.h
+    src/registry/run_registry.cpp
+    src/resource/resource_gate.h
+    src/resource/resource_gate.cpp
+    src/resource/resource_api.h
+    src/resource/resource_api.cpp
     src/roles/role_server.h
     src/roles/role_server.cpp
     src/roles/role_launcher.h
@@ -62,6 +78,13 @@ set(LINGSHU_SOURCES
     src/roles/role_forward.cpp
     src/roles/role_stop.h
     src/roles/role_stop.cpp
+    src/roles/role_run.h
+    src/roles/role_run.cpp
+    src/roles/run_chat.h
+    src/roles/run_chat.cpp
+    src/roles/cleanup_guard.h
+    src/roles/job_object_guard.h
+    src/roles/job_object_guard.cpp
     src/roles/frontend_protocol.h
     src/roles/frontend_protocol.cpp
     src/roles/reply_format.h
@@ -95,6 +118,7 @@ target_include_directories(ling_shu PRIVATE
 # 链接按需最小化（T4）：parser=argparse+json_value；network=http_server/http_client；
 # message=MES 运行期日志；file=exe 路径；id=ctl 一次性令牌；runtime=线程池；
 # communication_git=T6 llama clone/pull（PUBLIC 传递 communication=ProcessPipe 与 message）。
+# T7 追加 communication_llama：--run 的 LlamaServer 生命周期 + T1 流式 SSE transport。
 # 不链 mylib_ui_core / mylib_ai_client（旧实现的依赖，已随旧码删除）
 target_link_libraries(ling_shu PRIVATE
     mylib_parser
@@ -103,8 +127,16 @@ target_link_libraries(ling_shu PRIVATE
     mylib_file
     mylib_id
     mylib_runtime
+    mylib_runtime_device
     mylib_communication_git
+    mylib_communication_llama
 )
+
+# T7：--run 的端口 bind 探测与流式 socket 都直接用 Winsock API（run_plan.cpp），
+# 需显式补链 ws2_32（add_executable 不经 mylib_add_library 的平台库自动链接）。
+if(WIN32)
+    target_link_libraries(ling_shu PRIVATE ws2_32)
+endif()
 
 # UI 占位接口的编译定义（约束 C4）
 if(LINGSHU_BUILD_UI)
