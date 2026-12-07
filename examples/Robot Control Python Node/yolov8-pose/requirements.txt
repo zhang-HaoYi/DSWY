@@ -1,0 +1,14 @@
+# cu128 轮子镜像（照抄源工程 requirements.txt 的安装口径）：
+# 官方 download.pytorch.org/whl/cu128 实测约 99KB/s，改走阿里云镜像 find-links；
+# 其余包走清华镜像。必须先解析到 cu128 版再装其余，避免被 CPU 版覆盖。
+--find-links https://mirrors.aliyun.com/pytorch-wheels/cu128/
+--extra-index-url https://pypi.tuna.tsinghua.edu.cn/simple
+torch==2.9.1+cu128
+torchvision==0.24.1+cu128
+ultralytics==8.4.99
+onnx==1.23.2
+onnxruntime==1.31.1
+opencv-python==5.0.0.93
+pyyaml==6.0.3
+numpy==2.5.4
+pillow==13.0.0

@@ -3,7 +3,7 @@
 > **侧载（sidecar）**：非 C++ 进程（Python 脚本、其他语言）接入 `message::node`
 > 的订阅式收发网络，与 C++ 节点互发消息。
 >
-> 完整可运行脚本见 [`examples/python_sidecar/`](../../../examples/python_sidecar/)：
+> 完整可运行脚本见 [`examples/Robot Control Python Node/python_sidecar/`](../../../examples/Robot Control Python Node/python_sidecar/)：
 > `publish.py`（路径 A）、`subscribe.py`（路径 B）、`announce.py`（路径 C）。
 > 本页代码与该目录同步维护。
 
@@ -50,7 +50,7 @@ Python: GET /sub/list?topic=cmd  →  [{node,host,port}, ...]
 C++:   /msg/ 路由 → 本地订阅者回调触发
 ```
 
-**完整脚本 `examples/python_sidecar/publish.py`**（仅标准库）：
+**完整脚本 `examples/Robot Control Python Node/python_sidecar/publish.py`**（仅标准库）：
 
 ```python
 #!/usr/bin/env python3
@@ -112,7 +112,7 @@ auto sub = node->subscribe<nlohmann::json>("/cmd", [](const nlohmann::json& m) {
 ```
 
 ```bash
-python examples/python_sidecar/publish.py --topic cmd --payload '{"x": 1, "msg": "hello"}'
+python examples/Robot Control Python Node/python_sidecar/publish.py --topic cmd --payload '{"x": 1, "msg": "hello"}'
 ```
 
 ---
@@ -129,7 +129,7 @@ C++:    node->publish("/cmd", msg)  →  扇出线程  →  POST http://py:8899/
 Python: do_POST 解析 message_base → payload 派发给回调
 ```
 
-**完整脚本 `examples/python_sidecar/subscribe.py`**（仅标准库）：
+**完整脚本 `examples/Robot Control Python Node/python_sidecar/subscribe.py`**（仅标准库）：
 
 ```python
 #!/usr/bin/env python3
@@ -214,7 +214,7 @@ pub.publish({{"frame", 42}});   // 扇出线程异步推给 Python（热路径�
 ```
 
 ```bash
-python examples/python_sidecar/subscribe.py --topic cmd --port 8899
+python examples/Robot Control Python Node/python_sidecar/subscribe.py --topic cmd --port 8899
 # 另开终端跑 C++ 发布端或路径 A 的 publish.py 自发自收验证
 ```
 
@@ -238,7 +238,7 @@ python examples/python_sidecar/subscribe.py --topic cmd --port 8899
  "timestamp": 1764150000000, "subs": ["cmd", "camera/image"]}
 ```
 
-**完整脚本 `examples/python_sidecar/announce.py`**（组播收发 + HTTP 接收一体）：
+**完整脚本 `examples/Robot Control Python Node/python_sidecar/announce.py`**（组播收发 + HTTP 接收一体）：
 
 ```python
 #!/usr/bin/env python3
@@ -350,7 +350,7 @@ pub.publish({{"x", 1}});
 ```
 
 ```bash
-python examples/python_sidecar/announce.py --subs cmd --port 8899
+python examples/Robot Control Python Node/python_sidecar/announce.py --subs cmd --port 8899
 ```
 
 > **注意**：路径 C 的兜底扇出**只在 Master 订阅缓存不可用时生效**

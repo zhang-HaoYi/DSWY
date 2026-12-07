@@ -5,6 +5,35 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-12-07（Robot Control 专项 2.5：python 侧 yolov8-pose 魔改模型联动，T1–T5 全过）
+
+> 路线 1：T1/T2/T3 前驱质量轮结论采信；T4 质量轮发现致命启动崩溃 → 修复 → 修复审查通过；T5 最终全量质量轮通过（带 3 项非阻塞遗留）。方案 `docs/compose/plans/2026-12-06-Robot-Control-python侧yolov8-pose魔改模型联动.md`。看门狗用户裁定 23:10（覆盖方案 23:20），提前全过进收尾未移交。
+
+### ✨ Added
+
+- **feat(examples/Robot Control Python Node) · 交付物集与两 python 节点**：新建 `examples/Robot Control Python Node/{python_sidecar,yolov8-pose}/`；`python_sidecar` 5 文件自 `examples/python_sidecar` 迁入；`yolov8-pose` 从 `E:\文档\work_space\python\除草机-框选-关键点模型` 最小复制本地改版 yolo 包（third_party/ultralytics 350 文件、src 7 py、infer/realtime、configs、runs/2026-11-90 权重）并新增 `node_main.py`。`examples/Robot Control/CMakeLists.txt` 复制块改源路径、新增 yolov8-pose GLOB 逐文件复制（滤 `__pycache__`）与 UV 整目录复制（源缺失 STATUS 跳过）。
+- **feat(examples/Robot Control + config) · camera_info 内参话题**：`config/robot_control.json` 登记 `camera_info=/robot_control/camera_info`，`src/app_config.h` 增 `topic_camera_info`，`realsense_camera_node.cpp` 与 `stereo_camera_node.cpp` 各 1Hz 发布 13 字段 JSON 内参（fx/fy/cx/cy/w/h/stride/align/unit/max_range/baseline/camera/stamp）。realsense D435i 实机 1Hz 五发、内参与 `[intrinsics]` 日志同源（fx=603.406/cx=328.139）。
+- **feat(src/communication/python/uv.cpp + src/AI/tool/venv.cpp) · uv 查找链 exe 旁候选**：新增 `get_executable_path().parent_path()/bin/UV/uv.exe` 探测置于 `Get-Command` 之前；命令拼接加引号（`& 'path' cmd`，空格路径必需）；不修环境变量尾部 LF 根因（CHANGELOG 挂账保留）。
+- **feat(yolov8-pose/node_main.py) · 官方 python 节点接入**：MLFG 32B 大端头重组（magic 0x4D4C4647、FNV-1a、CRC32、500ms 超时、16MB/32 槽）、camera_info HTTP 8898 注册心跳与内参缓存、depth 权威尺寸按 camera_info w/h 比例换算的 3D 门控（拿不到内参回退 2D）、复用 realtime 全管线、rtv2.0 经 POST /msg 发布、cv2 双窗口。
+
+### 🐞 Fixed
+
+- **fix(yolov8-pose/node_main.py) · MulticastFrameSource 上下文管理协议（T4 质量轮致命缺陷）**：`realtime.py:1571/1649` 无条件调用 `source.__enter__`/`__exit__`，而帧源类只有 `start()`/`stop()` 且 try 只捕获 `RealtimeError`，AttributeError 穿透致节点启动即崩、零帧可读。补 `__enter__`（start+return self）/`__exit__`（stop、不吞异常），对齐 realtime.py:496-501 协议，修复审查通过。
+
+### 📊 验证
+
+- 构建：Release 三目标全成功（rocore/realsense_camera_node/stereo_camera_node），POST_BUILD 复制 7 块；node_main.py 源==包 SHA256 一致（修复已同步）。
+- T2 缺口：PATH 失明探针（PATH 仅 System32、Get-Command uv NOT FOUND）命中 exe 旁 bin/UV/uv.exe 输出 uv 0.7.6；`test_python.exe` EXIT=0；§4.1 裁定平台专有+外部环境依赖适用豁免。
+- Python 单元 6/6 PASS（MLFG 重组/CRC 丢弃/500ms 超时/相机比例换算/深度 resize/stride 不盲信）；装包后 5 模块导入链 IMPORT_OK、真实 torch2.9.1+cu128 CUDA 前向 (17,8400) PASS。
+- e2e：`rocore --run yolov8-pose --smoke120` EXIT=0、uv 四段探测全 PASS、node READY>1500ms、GUI backend=rhi/opengl 1280x800 fps60.4；进程内真实帧源组播分片重组+内参比例换算分段证据 PASS。基线 diff 干净、STANDARDS §7 全过。
+
+### 📌 挂账 / 注意
+
+- `test_python.cpp:41` 仍只测 PATH 分支，源码树未固化 sidecar 断言（临时 PATH 失明探针 + e2e 已覆盖，建议性非阻塞）。
+- `examples` 聚合目标 docker-helper / my-cloud-server 链接缺 `mylib_thread.lib`——HEAD 69a84936 既存基线腐化（两 CMakeLists 无 git 改动、全仓无该 lib），与本任务无关，另案处理。
+- cv2 双窗口画面与 rtv2.0 POST /msg payload 因 node 独立控制台 stdout 未捕获未直接取证（按方案 §2 分段证据降级，不判失败）。
+- 首跑依赖 40 包含 torch+cu128 已由 e2e uv 安装完成，后续会话复用 `package/.venv/python-3.12`；8898 端口被并行会话占用时 camera_info 注册失败会回退 2D（本轮注册 200 正常）。
+
 ## [Unreleased] - 2026-12-06（灵枢 --run 端点修复 + 自维护上下文前端化 + llama 进程清理，T10/T11/T10b 全过）
 
 > 接续会话（谱系 s-6fff76e699 → s-089de0adee → s-74fbbda8f6 → s-d1cd67ea36 → s-a7073299c8）。用户人工验收 `--run lmstudio-community/Qwen3-4B-Thinking-2507-GGUF` 输入「你好」输出整段「ATEDS-1000B-1220 型号编号是什么意思」EEworld 转载文章（根因实证：`/completion` 原始续写端点不套对话模板 + 无 history + reasoning_format=none）。T10/T11/T10b 三任务路线 1 串行，每任务实现轮+质量轮（T11 含修复轮+修复审查轮）闭环，最终全量质量轮 A–E 全过。方案 `docs/compose/plans/2026-12-04-examples-灵枢-search-run-show-增强与模型运行底座.md`（§7 台账补 3 条）。

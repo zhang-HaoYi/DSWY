@@ -46,6 +46,13 @@ struct app_config {
     std::string topic_home_point = "/robot_control/home_point";
     std::string topic_quick_cmd = "/robot_control/quick_cmd";
     std::string topic_hello     = "/robot_control/hello";
+    // 相机图像话题（3 期 T3，D16）：stereo 与 realsense 各发一路彩色 image，
+    // 话题名必须分别命名，避免两包同时在场时同名互相覆盖
+    std::string topic_image_stereo = "/robot_control/image_stereo";
+    std::string topic_image_realsense = "/robot_control/image_realsense";
+    // 相机内参话题（3 期 T3）：stereo 与 realsense 各自 1Hz 周期发布同一话题名，
+    // payload 带 camera 字段区分来源（两包不同时在场，与 depth/image 同口径）
+    std::string topic_camera_info = "/robot_control/camera_info";
 
     // ---- 采样节拍（§4.4 性能预算落频；T5 新增，缺失用默认）----
     int sim_scan_hz = 10;          ///< scan ≤ 10 Hz（500 点/帧）
@@ -152,6 +159,9 @@ inline app_config load_config() {
             {"home_point", &cfg.topic_home_point},
             {"quick_cmd",  &cfg.topic_quick_cmd},
             {"hello",      &cfg.topic_hello},
+            {"image_stereo",    &cfg.topic_image_stereo},
+            {"image_realsense", &cfg.topic_image_realsense},
+            {"camera_info",     &cfg.topic_camera_info},
         };
         for (const auto& e : entries) {
             const auto& v = topics[e.key];

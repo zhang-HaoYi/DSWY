@@ -211,7 +211,7 @@ winsock2/POSIX socket（已在 `mylib_message_node` 的 `mylib_network` 公共�
 | 版本 | 日期 | 变更 |
 |------|------|------|
 | 1.4 | 2026-11 | **§4.4 二进制传输**：`fragment_codec`（32 B 分片头/分片/乱序重组/500 ms 超时/16 MB 缓冲淘汰/按 topic 统计）、`udp_mcast_transport`（组播载荷收发 + 故障注入）、`typed_payload`/`typed_endpoint`（模板类型化双轨：JSON vs 二进制，`advertise_typed`/`subscribe_typed`）、`transport` 增量二进制通道（默认空实现，三既有 transport 零改动）、`node_handle::enable_udp_mcast`；新增手册 08/09/10 + 单测 `test_message_fragment`（92 项） |
-| 1.3 | 2026-11 | Node 订阅式收发（同进程共享路由、跨进程 Master 订阅注册/发布扇出）、命名空间隔离、定向组播 `publish_to`、组播公告附带订阅表；新增 07 Python 侧载接入手册 + `examples/python_sidecar/` 脚本 |
+| 1.3 | 2026-11 | Node 订阅式收发（同进程共享路由、跨进程 Master 订阅注册/发布扇出）、命名空间隔离、定向组播 `publish_to`、组播公告附带订阅表；新增 07 Python 侧载接入手册 + `examples/Robot Control Python Node/python_sidecar/` 脚本（12-06 T1 迁移，原 `examples/python_sidecar/`） |
 | 1.2 | 2026-06 | 新增 {} 格式化引擎、内置占位符、分层架构重构、便捷宏 |
 | 1.1 | 2026-06 | 新增桌面通知模块 |
 | 1.0 | 2026-06 | 初始设计：Core 输出 + Node 通信框架 |

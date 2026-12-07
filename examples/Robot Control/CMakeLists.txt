@@ -3,12 +3,18 @@
 #                 + sim_robot_node（跨进程组播模拟驱动节点 demo）
 #                 + ext_node_demo（外部第三方节点接入验收物，C3）
 #
-# 构建：cmake --build build --config <Debug|Release> --target robot_control sim_robot_node ext_node_demo
+# 构建：cmake --build build --config <Debug|Release>
+#       --target robot_control sim_robot_node ext_node_demo
+#       stereo_camera_node realsense_camera_node（3 期 T3 两个深度相机官方包）
 # 运行：build/bin/<配置>/Robot Control/rocore.exe
 #       build/bin/<配置>/Robot Control/package/sim_robot_node/sim_robot_node.exe
 #       build/bin/<配置>/Robot Control/package/ext_node_demo/ext_node_demo.exe
-#       （python_sidecar 为外部 py 节点，构建复制到
-#         build/bin/<配置>/Robot Control/package/python_sidecar/）
+#       build/bin/<配置>/Robot Control/package/stereo_camera_node/stereo_camera_node.exe
+#       build/bin/<配置>/Robot Control/package/realsense_camera_node/realsense_camera_node.exe
+#       （python_sidecar / yolov8-pose 为外部 py 节点，源在
+#         examples/Robot Control Python Node/，构建复制到
+#         build/bin/<配置>/Robot Control/package/<包名>/）
+#       （UV 工具链复制到 build/bin/<配置>/Robot Control/bin/UV/）
 # 包管理：rocore.exe --list（列 exe 旁 package/ 有效包）
 #         rocore.exe --run <包名>（按 request.json 链式拉起后进 GUI，见 README §2.1）
 #
@@ -228,11 +234,13 @@ add_custom_command(TARGET robot_control POST_BUILD
     COMMENT "复制 Robot Control assets 到输出目录"
 )
 
-# T1（方案 D1）：外部 py 节点包 python_sidecar —— 三脚本 + request.json +
-# requirements.txt 复制到 exe 旁 package/python_sidecar/。跨示例复制，用
-# ${CMAKE_SOURCE_DIR} 显式源路径；**只按文件名复制这 5 个**，不用 copy_directory
-# 整目录，避免带进 __pycache__ 等无关内容（C1：python_sidecar 只增不改）。
-set(_PY_SIDECAR_SRC "${CMAKE_SOURCE_DIR}/examples/python_sidecar")
+# T1（方案 D1 + 本次 C1 迁移）：外部 py 节点包 python_sidecar —— 三脚本 +
+# request.json + requirements.txt 复制到 exe 旁 package/python_sidecar/。
+# 源已迁入交付物集 examples/Robot Control Python Node/python_sidecar/；跨示例
+# 复制用 ${CMAKE_SOURCE_DIR} 显式源路径；只按文件名复制这 5 个，不用
+# copy_directory 整目录，避免带进 __pycache__ 等无关内容（models/cup.pmx 由
+# 下方模型样本复制块从 tests/engine/res/models 落到包内 models/）。
+set(_PY_SIDECAR_SRC "${CMAKE_SOURCE_DIR}/examples/Robot Control Python Node/python_sidecar")
 set(_PY_SIDECAR_DST "$<TARGET_FILE_DIR:robot_control>/package/python_sidecar")
 add_custom_command(TARGET robot_control POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${_PY_SIDECAR_DST}"
@@ -243,6 +251,56 @@ add_custom_command(TARGET robot_control POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_PY_SIDECAR_SRC}/requirements.txt" "${_PY_SIDECAR_DST}/requirements.txt"
     COMMENT "复制 python_sidecar 包（三 py + request.json + requirements.txt）到 exe 旁 package/"
 )
+
+# T1（方案 C1）：yolov8-pose 交付物复制到 exe 旁 package/yolov8-pose/。
+# 该目录文件量大（T4 持续增补，数百文件级），逐文件写死不现实，改用配置期
+# file(GLOB_RECURSE ... CONFIGURE_DEPENDS) 求值 + foreach 展开为 POST_BUILD 的
+# copy_if_different 序列：glob 在配置期算出文件列表，POST_BUILD 命令里 foreach
+# 展开的正是这份配置期列表；CONFIGURE_DEPENDS 保证 T4 新增/删除文件后构建时
+# 自动重新配置、列表刷新（方案 §6 T1 已写明此机制）。过滤 __pycache__ 与
+# *.pyc，两者既不入库也不出包。
+set(_YOLO_SRC "${CMAKE_SOURCE_DIR}/examples/Robot Control Python Node/yolov8-pose")
+set(_YOLO_DST "$<TARGET_FILE_DIR:robot_control>/package/yolov8-pose")
+if(IS_DIRECTORY "${_YOLO_SRC}")
+    file(GLOB_RECURSE _YOLO_FILES CONFIGURE_DEPENDS "${_YOLO_SRC}/*")
+    set(_YOLO_COPY_COMMANDS COMMAND ${CMAKE_COMMAND} -E make_directory "${_YOLO_DST}")
+    foreach(_yolo_file IN LISTS _YOLO_FILES)
+        if(IS_DIRECTORY "${_yolo_file}")
+            continue()
+        endif()
+        if(_yolo_file MATCHES "__pycache__" OR _yolo_file MATCHES "\\.pyc$")
+            continue()
+        endif()
+        file(RELATIVE_PATH _yolo_rel "${_YOLO_SRC}" "${_yolo_file}")
+        get_filename_component(_yolo_rel_dir "${_yolo_rel}" DIRECTORY)
+        if(_yolo_rel_dir)
+            list(APPEND _YOLO_COPY_COMMANDS
+                COMMAND ${CMAKE_COMMAND} -E make_directory "${_YOLO_DST}/${_yolo_rel_dir}")
+        endif()
+        list(APPEND _YOLO_COPY_COMMANDS
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_yolo_file}" "${_YOLO_DST}/${_yolo_rel}")
+    endforeach()
+    add_custom_command(TARGET robot_control POST_BUILD ${_YOLO_COPY_COMMANDS}
+        COMMENT "复制 yolov8-pose 包到 exe 旁 package/（配置期 glob 展开，排除 __pycache__ 与 *.pyc）"
+    )
+else()
+    message(STATUS "Robot Control: yolov8-pose 源目录不存在，跳过复制")
+endif()
+
+# T1（方案 C2）：UV 工具链整目录复制到 exe 旁 bin/UV/（uv.exe + uvx.exe），
+# 供 uv 查找链的 exe 旁候选探测。仿 手机管理 phone_copy_dependency 先例：
+# 源目录缺失只 STATUS 提示跳过，不判构建失败。
+set(_UV_SRC "${CMAKE_SOURCE_DIR}/res/bin/UV")
+if(IS_DIRECTORY "${_UV_SRC}")
+    add_custom_command(TARGET robot_control POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:robot_control>/bin/UV"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${_UV_SRC}" "$<TARGET_FILE_DIR:robot_control>/bin/UV"
+        COMMENT "复制 UV 工具链到 exe 旁 bin/UV"
+    )
+else()
+    message(STATUS "Robot Control: res/bin/UV 不存在，跳过复制（运行期回退环境变量/PATH）")
+endif()
 
 # 2 期 T4（方案 D7）：模型资产复制 —— 源端不新增第三方模型入库（C5），样本
 # 只从 tests/engine/res/models 与本示例 assets/ 复制到构建输出：
@@ -297,3 +355,115 @@ add_custom_command(TARGET robot_control POST_BUILD
         "${_RC_PY_MODELS}/cup.pmx"
     COMMENT "复制模型样本到 assets/models/ 与各包 models/（2 期 T4，D7）"
 )
+
+# ==============================================================================
+# 3 期 T3（方案 §6 T3 / D13 / D16 / R9 / R10）：两个深度相机官方包
+#   stereo_camera_node     —— CV::StereoCamera，单进程 3 个 node_handle 发
+#                             depth(米制) / pointcloud / image_stereo 三路
+#   realsense_camera_node  —— CV::RealSenseCamera（PIMPL 零 SDK 泄漏，D13），
+#                             同构三路，红外两路不发布（D16）
+#
+# R10 红线：上方主门禁（:34-44）是「缺依赖整体 return()」，绝不可把 mylib_CV /
+# OpenCV 加进去 —— 那会把依赖面小得多的 rocore/sim/ext 一并连累。故本段单独开
+# 一道小门禁：mylib_CV 或 OpenCV 缺失时只跳过这两个包并告警，主门禁三产物照常。
+# ==============================================================================
+find_package(OpenCV QUIET)
+find_package(realsense2 CONFIG QUIET)
+
+if(NOT (TARGET mylib_CV AND TARGET mylib_message_node AND TARGET mylib_parser AND
+        TARGET mylib_file AND TARGET mylib_runtime AND TARGET mylib_engine AND
+        OpenCV_FOUND))
+    message(WARNING
+        "mylib_CV / OpenCV / message·parser·file·runtime·engine 任一未齐备，"
+        "跳过 stereo_camera_node 与 realsense_camera_node 两个官方包"
+        "（3 期 T3 小门禁 R10，不影响 robot_control / sim_robot_node / ext_node_demo）。")
+else()
+    add_executable(stereo_camera_node stereo_camera_node.cpp)
+    add_executable(realsense_camera_node realsense_camera_node.cpp)
+
+    foreach(_cam_target stereo_camera_node realsense_camera_node)
+        target_include_directories(${_cam_target} PRIVATE
+            ${CMAKE_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+        )
+
+        # 链接面（方案 §6 T3）：组播节点 + 配置 JSON + exe 路径 + 线程池/定时器
+        # + 网络（network::init）+ mylib_CV（相机类，D13）+ mylib_engine
+        # （depth_backproject.h 内参反投影，纯头实现）+ glm（反投影数学底座）
+        target_link_libraries(${_cam_target} PRIVATE
+            mylib_message
+            mylib_message_node
+            mylib_parser
+            mylib_file
+            mylib_runtime
+            mylib_network
+            mylib_CV
+            mylib_engine
+            glm::glm
+        )
+
+        # 输出目录（方案 D1，与 sim/ext 同构）：package/<包名>/
+        set_target_properties(${_cam_target} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/Robot Control/package/${_cam_target}"
+            RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin/Debug/Robot Control/package/${_cam_target}"
+            RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin/Release/Robot Control/package/${_cam_target}"
+        )
+
+        # MSVC 运行时 DLL 构建后自动复制（同 sim/ext）
+        if(MSVC)
+            add_custom_command(TARGET ${_cam_target} POST_BUILD
+                COMMAND ${CMAKE_COMMAND}
+                    -DOUTPUT_DIR=$<TARGET_FILE_DIR:${_cam_target}>
+                    -DMSVC_TOOLS_DIR=${CMAKE_CXX_COMPILER}
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/copy_msvc_runtime.cmake"
+                COMMENT "Copying MSVC runtime DLLs..."
+            )
+        endif()
+
+        # config/ 随构建复制到 exe 旁（节点运行期读组播地址与话题名）
+        add_custom_command(TARGET ${_cam_target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/config"
+                "$<TARGET_FILE_DIR:${_cam_target}>/config"
+            COMMENT "复制 Robot Control config 到输出目录"
+        )
+
+        # 包清单（方案 D2）：request.json 源端仅入库这一份，随 target 落到包目录
+        add_custom_command(TARGET ${_cam_target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/package/${_cam_target}/request.json"
+                "$<TARGET_FILE_DIR:${_cam_target}>/request.json"
+            COMMENT "复制 ${_cam_target} request.json 到包目录"
+        )
+    endforeach()
+
+    # R9：realsense2 运行时 DLL 部署。vcpkg 布局下 realsense2_DIR =
+    # <triplet>/share/realsense2，DLL 分别在 <triplet>/bin/realsense2.dll（Release）
+    # 与 <triplet>/debug/bin/realsense2d.dll（Debug）。
+    #
+    # 3 期 T4 收尾修复（O1/O2，依据 logs/run3_t4_48 与 run3_t4_62）：
+    #   ① 复制面收窄到 realsense_camera_node —— stereo_camera_node.exe 的导入表对
+    #      realsense2 引用数为 0（它只用 CV::StereoCamera/OpenCV），此前对两个包都
+    #      复制两变体是 12-03 遗留的惰性文件，包内还留着不可加载的 DLL；
+    #   ② 变体与其 lz4 依赖成对复制 —— realsense2.dll 静态依赖 lz4，包内缺 lz4.dll
+    #      时 LoadLibrary 直接报 err=126（Release 变体此前的实测现象）。
+    # 四个文件各自按存在性复制，缺失只跳过不判构建失败；实跑验证口径见 README §5.4
+    # 与 logs/run3_t4_48_t3_dll_r9_o1_o2.log（修复前矩阵）。
+    if(realsense2_DIR)
+        get_filename_component(_RS_TRIPLET_ROOT "${realsense2_DIR}/../.." ABSOLUTE)
+        foreach(_rs_dll
+                "${_RS_TRIPLET_ROOT}/bin/realsense2.dll"
+                "${_RS_TRIPLET_ROOT}/bin/lz4.dll"
+                "${_RS_TRIPLET_ROOT}/debug/bin/realsense2d.dll"
+                "${_RS_TRIPLET_ROOT}/debug/bin/lz4d.dll")
+            if(EXISTS "${_rs_dll}")
+                add_custom_command(TARGET realsense_camera_node POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${_rs_dll}"
+                        "$<TARGET_FILE_DIR:realsense_camera_node>"
+                    COMMENT "复制 realsense 运行时 DLL 到包目录: ${_rs_dll}"
+                )
+            endif()
+        endforeach()
+    endif()
+endif()

@@ -18,7 +18,10 @@
     "depth": "/robot_control/depth",
     "home_point": "/robot_control/home_point",
     "quick_cmd": "/robot_control/quick_cmd",
-    "hello": "/robot_control/hello"
+    "hello": "/robot_control/hello",
+    "image_stereo": "/robot_control/image_stereo",
+    "image_realsense": "/robot_control/image_realsense",
+    "camera_info": "/robot_control/camera_info"
   },
   "sim": {
     "scan_hz": 10,

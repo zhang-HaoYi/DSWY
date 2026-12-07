@@ -17,14 +17,28 @@ namespace AI::tool{
 
         print(MES::_inf, "<AI_Tool_Venv> 开始初始化虚拟环境列表");
 
-        // uv 路径策略：先系统 PATH（uv.cpp 自动发现），再软件自带
+        // uv 路径策略：exe 旁 bin/UV/uv.exe 最优先，其次软件自带 res/tools/uv，
+        // 均未命中时 uv.cpp 的 auto_discover 兜底（bin/UV → Get-Command）
+        // set_uv_path 内部跑 uv help 校验特征串，失败会自行清空路径落到下一候选
         {
-            std::filesystem::path local_uv = file::get_executable_path().parent_path() / "res" / "tools" / "uv";
-            if (std::filesystem::exists(local_uv)) {
-                python::set_uv_path(local_uv);
-                print(MES::_inf, "<AI_Tool_Venv> 使用本地 uv: " + local_uv.string());
+            std::filesystem::path exe_dir = file::get_executable_path().parent_path();
+            std::filesystem::path sidecar_uv = exe_dir / "bin" / "UV" / "uv.exe";
+            if (std::filesystem::exists(sidecar_uv)) {
+                python::set_uv_path(sidecar_uv);
+                if (!python::get_uv_path().empty()) {
+                    print(MES::_inf, "<AI_Tool_Venv> 使用 exe 旁 uv: " + sidecar_uv.string());
+                }
             }
-            // 若本地也没有，uv.cpp 的 auto_discover 会在首次调用时尝试 where uv
+            if (python::get_uv_path().empty()) {
+                std::filesystem::path local_uv = exe_dir / "res" / "tools" / "uv";
+                if (std::filesystem::exists(local_uv)) {
+                    python::set_uv_path(local_uv);
+                    if (!python::get_uv_path().empty()) {
+                        print(MES::_inf, "<AI_Tool_Venv> 使用本地 uv: " + local_uv.string());
+                    }
+                }
+            }
+            // 若均未命中，uv.cpp 的 auto_discover 会在首次调用时尝试 exe 旁与系统 PATH
         }
 
         // 检测系统 python

@@ -1,0 +1,136 @@
+# ONNX 导出配置与数值等价容差（T7）
+#
+# 唯一消费者：src/export_onnx.py（导出）与 scripts/verify_onnx_equivalence.py（复核）。
+# 命令行参数可覆盖本文件任意同名键（见各自的 parse_args）。
+#
+# 噪声数据只用于验证链路，本文件里的一切数值**不代表任何精度结论**（C7）。
+
+# ---- 导出参数 ----
+imgsz: 640
+batch: 1
+# opset 17 是实测可用值：ultralytics 8.4.99 的 best_onnx_opset() 在
+# torch 2.9 + CPU 下会给出 min(ONNX_MAX_OPSET-1, 20) = 20，但本项目显式锁 17 ——
+# 理由：(1) torch 2.9 的 legacy TorchScript 导出器对 opset>20 有已知限制；
+# (2) opset 17 是 torch 2.0~2.3 的官方推荐档，兼容面最宽（T4 的 ONNX 后端与
+#     未来可能的 C++ 推理引擎都吃得下）；(3) 实测 opset 17 导出 + onnxruntime
+#     1.31.1 加载推理完全正常，数值等价达标。改这个值必须重跑
+#     scripts/verify_onnx_equivalence.py。
+opset: 17
+# simplify 必须为 false：onnxslim 未安装（实测 import onnxslim -> ModuleNotFoundError），
+# 而 ultralytics 的默认 simplify 是 True。若为 True，exporter 会先走
+# check_requirements(['onnxslim>=0.1.82']) 尝试装包 —— 本任务禁止装包。
+# 代价：ONNX 图不做算子融合简化，文件略大（实测 12.6 MB），数值不受影响。
+simplify: false
+# 精度：32 = FP32。ultralytics 8.4.99 用 quantize 取代了已废弃的 half/int8 参数，
+# 32/None 均表示 FP32；这里显式写 32 以免继承任何默认。
+quantize: 32
+# 动态轴：false = 固定 (1,3,640,640) 输入。本任务只验证 batch=1 静态导出。
+dynamic: false
+# 导出设备：cpu。理由见 src/export_onnx.py 文档字符串 —— 同一张量在 CPU 上
+# 做对比才能把「图差异」与「设备差异」分开；GPU 导出会把导出图钉在 cuda 上。
+device: cpu
+
+# ---- 产物位置 ----
+# 相对项目根的目录；实际文件名由 <weights stem> 派生。
+out_dir: runs/onnx
+
+# ---- 数值等价容差（C11 的判定口径）----
+#
+# 判定公式（与 numpy.allclose 同口径，逐元素）：
+#     |torch - onnx| <= atol + rtol * |torch|
+# 全部元素都满足才算 PASS。另设一条**张量级**相对误差上限 max_rel：
+#     max|Δ| / max|ref| <= max_rel
+#
+# ---- 为什么**不**用逐元素相对误差做判据 ----
+# pose 输出的 cls 通道是 sigmoid 后的概率，噪声数据上取值 1e-4 ~ 1e-2。
+# 分母极小时 |Δ|/|ref| 会被病态放大：实测 cls 的绝对误差只有 3.6e-7，
+# 但逐元素相对误差达 6.9e-3。这是近零量的固有性质，不是导出缺陷，
+# 因此逐元素相对误差只作为诊断量记录（脚本会打印），不参与 PASS/FAIL。
+#
+# ---- 为什么是 1e-4 / 1e-3 这个量级（有实测依据，不是拍的）----
+# 1) 物理下限：FP32 只有 24 bit 尾数，机器 epsilon = 1.19e-7。本模型输出量纲是
+#    像素坐标（0~640），abs 误差的一个 ULP 在 640 处就是 6.1e-5。也就是说
+#    「box 坐标差 1 个 ULP」已经接近 1e-4 了 —— atol 取 1e-4 比 ULP 略宽，
+#    刚好容纳「融合 Conv+BN 后重新结合的舍入差」，又不至于放过真实错误。
+# 2) 实测上界（runs/t3_fix/weights/best.pt）：
+#    ⚠ 数字口径：T7 修复轮起 scripts/verify_onnx_equivalence.py 固定
+#    torch intra=1 / interop=1、onnxruntime intra=1 / inter=1。固定前线程数随机器
+#    核数变化，同一输入同一权重会漂移（本机 16 线程时最坏 3.356934e-04），
+#    因此下列数值**只在上面的单线程口径下**成立，也正是该口径让它们可逐位复现。
+#    a) 输入 data/images/val/val_0000.jpg：
+#      整体 max|Δ| = 1.831e-04（出现在 box 通道 cx 行，|值|≈615，相对 2.7e-7 ≈ 3 ULP）
+#      分组 max|Δ|：box 1.831e-04 / cls 3.576e-07 / kpt 1.831e-04
+#      分组 max_rel_global：box 2.7e-07 / cls 7.7e-07 / kpt 2.8e-07
+#    b) 扫 7 个输入（val_0000..0005 + 确定性噪声 seed=7）取最坏：
+#      val_0000 1.831e-04 / val_0001 2.441e-04 / val_0002 2.136e-04
+#      val_0003 2.747e-04 ← 最坏 / val_0004 1.831e-04 / val_0005 2.136e-04
+#      噪声 seed=7 1.221e-04
+#      → 实测最坏整体 max|Δ| = 2.746582e-04，出现在 val_0003 的 box 段
+#        （最差位 [0, 2, 8252] = row2「cx」，ref=495.111481 / ort=495.111206；
+#        在 495 量级上 1 ULP = 3.05e-5，即 9 ULP），7 个输入全部 24/24 PASS。
+#    全部 142800 个元素中 atol+rtol 违约数 = 0（每个输入都是 0）。
+# 3) 因此 atol=1e-4 单独用会误杀（最坏 2.747e-04 > 1e-4），必须与 rtol 联合使用：
+#    最坏位 ref=495.111 → 允许值 = 1e-4 + 1e-3*495.111 = 4.952e-01，
+#    实测 2.747e-04 有 1803 倍余量，同时对「真正的图错误」
+#    （例如关键点通道被裁剪导致的形状不符、或解码常数写错导致的整体偏移）
+#    依然是硬失败 —— 实测用 t3_final（修复前权重）对照本 ONNX 时 max|Δ| = 4.03e+02，
+#    比容差大六个数量级，被 9 条判据同时抓住。
+#    脚本内置反例自检：注入 1.0 误差与裁剪 9 个 kpt 通道都必须判 FAIL。
+#    ⚠ 余量口径限定（避免把 1803 倍误读成整体裕度）：1803 倍是**最大误差元素
+#    自身**处的余量（该位 ref=495.111，允许值 4.952e-01 ÷ 实测 2.747e-04）。
+#    若按逐元素 max|Δ| / (atol + rtol*|ref|) 取**全张量最小余量**，实测只有
+#    11.24 倍（val_0003，绑定在 kpt 近零量元素 row15，ref≈1.44）与 10.05 倍
+#    （val_0000，row12，ref≈0.51），其余输入最小余量 17~150 倍。也就是说
+#    真实判定裕度是 ~10 倍量级；1803 倍只描述最坏元素那一处，不代表全局。
+# 4) rtol=1e-3 的量级依据：张量级相对误差实测最坏 4.1e-7（val_0003 整体张量，
+#    kpt 段最坏 2.8e-7），取 1e-3 留 2400 倍余量；而 1e-3 仍远小于任何
+#    「语义级」错误的量级。
+# 5) 分组容差（groups）比整体更紧，用于把「某一类输出语义坏了」单独抓出来：
+#    box 5e-4（像素坐标，容纳 ULP 累积，实测最坏 2.747e-4，留 1.8 倍）、
+#    kpt 1e-4（同量纲，7 输入扫描最坏 1.831e-04 出自 val_0000 的 slot2；单图
+#    val_0003 自身最坏 1.526e-04。两者都在 rtol 补偿下通过，违约 0）、
+#    cls 1e-6（概率值，实测最坏 4.47e-7，留 2.2 倍）。
+tolerance:
+  # C11 主判据（整体张量）：逐元素 |Δ| <= atol + rtol*|ref|
+  atol: 1.0e-4
+  rtol: 1.0e-3
+  # 张量级相对误差上限：max|Δ| / max|ref|
+  max_rel: 1.0e-3
+  # 分组判据：违约数必须为 0，且 max_rel_global <= rtol
+  groups:
+    box:
+      atol: 5.0e-4
+      rtol: 1.0e-3
+    cls:
+      atol: 1.0e-6
+      rtol: 1.0e-3
+    kpt:
+      atol: 1.0e-4
+      rtol: 1.0e-3
+
+# ---- 复核开关 ----
+#
+# ★ 这 4 个 require_* 开关是**真正接线的行为开关**（T11/D5 修复）。
+#   消费者：scripts/verify_onnx_equivalence.py（`require_flag()` 读键 + 每条检查按开关分支）。
+#   true  → 该检查照常判定，FAIL 使脚本 exit code 非 0；
+#   false → 该检查被**显式跳过**，报告里记一条 SKIP（不静默当作 PASS），
+#           汇总行会打印 `N SKIP` 与被跳过的检查名，最终结果是
+#           「PASS（含 N 项按配置跳过的检查）」而不是「ALL PASS」。
+#   缺键 → 直接报错退出（不给魔法默认值，C5）。
+#   ★ 这些开关只影响**复核脚本**，不影响导出本身，也不改变任何容差；
+#     把它们置 false 等于放弃对应证据，属安全相关决定，须与质量轮/控制侧共同确认。
+verify:
+  # 输出张量数量必须完全相等（不接受多一个少一个）
+  require_same_tensor_count: true
+  # 每个输出张量的形状必须完全相等
+  require_same_shape: true
+  # 关键点通道数必须等于 kpt_shape 定义的 3*3=9，且未被裁剪
+  # （同时控制 rows = 4+nc+nk 与 anchors 数两项校验）
+  require_kpt_channels: true
+  # 关键点 vis 通道必须落在 sigmoid 值域 (0,1) —— 证明通道语义没串位
+  require_vis_in_unit_interval: true
+  # 额外：非 fused / export=False 的 predict 路径（T4 的 PyTorch 后端走这条）
+  # 也要与 ONNX 在容差内一致。单线程口径下实测 4.272e-04（val_0000），与 fused
+  # 路径同量级（fused 1.831e-04）—— 未 fuse 的 Conv+BN 走另一条计算路径，
+  # 舍入差本来就更大，仍在 atol+rtol 余量内且违约 0。
+  check_predict_path: true

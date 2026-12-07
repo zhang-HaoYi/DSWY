@@ -1,0 +1,8 @@
+{
+  "name": "yolov8-pose",
+  "type": "python",
+  "entry": "node_main.py",
+  "python": "3.12",
+  "requirements": "requirements.txt",
+  "packages": []
+}
