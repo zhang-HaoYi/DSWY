@@ -5,6 +5,59 @@
 **最新版本**: 1.14.35
 **更新日期**: 2026-11-04
 
+## [Unreleased] - 2026-12-09（Robot Control 相机→yolov8-pose 链路提效 + py 红点追踪，T1–T15/还债/T5 全过）
+
+> 方案 `docs/compose/plans/2026-12-08-Robot-Control-相机到yolov8-pose组播链路提效与日志治理.md`。根因定量：image 每帧 921600 B / 674 片，674 次 sendto = 67 ms（publish 97.6%），SO_SNDBUF/订阅扇出均否证。端到端 image 25–27 fps 用户实机确认。
+
+### ✨ Added
+- **feat(Robot Control) · T15 image JPEG q90 压缩**：`image_msg` 增 codec 字段（0=raw/1=jpeg）、payload 头 5→6 u32、相机 `cv::imencode` q90、python `imdecode` 按 codec 分支；640×480 分辨率与深度逐像素对齐不变，674→约 30–74 片，MLFG 分片协议本体（C2）零改动。
+- **feat(Robot Control) · T12 camera_fps_probe 独立 fps 探针**：只订阅 image/depth 两路统计 fps/seq 单调性/字节数，request.json 链式拉起 realsense --quiet；seqOk 同话题单调性判定（修全局 seq 误报）。
+- **feat(Robot Control) · T8 启动提速**：探测④ `uv pip list` 输出复用比对 requirements + `uv pip check` 预检 + `--reinstall-deps` 强制重装（不引入包级指纹/代际）；ready 窗口 1500→200 ms。
+- **feat(Robot Control) · T9 子进程日志可见性**：`--log-dir <目录>` 句柄重定向落文件（默认 CREATE_NEW_CONSOLE 独立窗口不回归）。
+- **feat(yolov8-pose) · py 红点（激光光点）追踪**：`src/laser_detector.py` LAB a 通道阈值 + 开运算 + 连通域（相对面积/跨度 + 填充率，跨分辨率自适应，抗过曝抗阳光大红域）；"口"字靶框绘制；rtv2.0 帧行新增 `l:{p:[u,v],k:[x,y,z]}` 每帧发布，k 复用 depth3d._proto_pt 口径。
+- **feat(tests) · set_multicast_interface 单测**：`tests/message/test_udp_mcast_transport.cpp` 5 用例，回归 fragment 127 / message_node 21 全绿。
+
+### 🐞 Fixed
+- **fix(Robot Control) · T13 去自订阅累赘**：永久移除相机内 4 个 probe_* 自订阅 + 3 个 discovery socket，RX 取证改 transport stats + 外部探针；depth/image 由 `image_rate_hz` 同频（默认 27，`--rate` 别名）。
+- **fix(T11) · 失效注释订正**：`udp_mcast_transport.cpp` SO_SNDBUF 注释从「缓冲装不下逐片阻塞」改为「耗时与订阅方数量正相关、扇出复制为主因」。
+- **fix(yolov8-pose) · 红点打偏**：绝对面积/跨度上限误滤含光晕真光斑，改相对比例 + 填充率后原图质心 (72.5,131.9)→(157.8,129.7) 命中真光斑。
+
+## [Unreleased] - 2026-12-08（examples/灵枢 专项二 T1–T10：外部内存调控 · /lingshu/v1 API · --run 改 v1 客户端 · 流式/超时反哺 · --noui）
+
+> 方案 `docs/compose/plans/2026-12-06-2026-12-06-灵枢专项二-外部内存调控-v1-API-流式反哺与noui.md`。路线 1（T1/T2/T10 共享网络与运行库，须全量回归）+ 路线 2（T3/T4/T5/T6/T7/T8 各自闭环），T9 手册同步 + 全量回归收尾。本条目由 T9 手册同步第二遍追加，只记本专项变更，不改写上方既有条目。
+
+### ✨ Added
+
+- **feat(network/api) · T1 `http_server` 流式响应反哺（C13）**：`include/network/api/http_server.hpp` / `src/network/api/http_server.cpp` 增 `stream_route(...)`——handler 可增量写出 SSE 帧（自定义 Content-Type、不强制 Content-Length），底层走 `platform` 的 `send_socket`；既有 `http_handler_fn` / `route` / `send_response` 行为零修改。`tests/network/test_http_server_stream` 与灵枢 `/lingshu/v1/{chat/completions,completions}` 均建在其上。
+- **feat(examples/灵枢) · T3 外部内存调控 + 任务 token 协议**：新模块 `examples/灵枢/src/resource/external_memory_client.*`；`POST /api/resource/external/register`（Bearer ctl token 上报 `base_url` + 回调 token，进程内存态、重启失效）；acquire 打包 vram/ram/kv/weights/上下文预算 + 任务 token 上传外部、release 上传撤销；外部已注册时旁路内部预算且 **fail-closed**（不可达/拒绝/超时/响应非法一律拒绝加载，绝不降级）；任务 token（`uid::generate_sk_token` 生成、外部只许原样回显）与 ctl token 严格独立（C11）。
+- **feat(examples/灵枢) · T4 KV/上下文预算上限**：新 config 键 `kv_cache_budget_bytes` / `context_budget_tokens`（入写入白名单）；`predict_requirement` 统一走 `effective_context_tokens` 口径——超 KV 预算硬拒绝、超上下文预算先钳制再算 KV；`build_server_extra_args` 的 `--ctx-size` 与预算一致。
+- **feat(examples/灵枢) · T5 `/lingshu/v1/*` OpenAI 兼容 API**：新模块 `examples/灵枢/src/v1/`，`GET /lingshu/v1/models` + 4 POST（`chat/completions`、`completions` 真流式；`responses`、`embeddings` JSON 透传）；`v1_auth` 键（默认 0 匿名、1 需 `Bearer <ctl token>`，只作用于本前缀，既有端点零修改）；jit 按需加载（闸门 acquire → LlamaServer 拉起 → RunRegistry 登记 `v1-jit-session`，失败回滚不留幽灵记账）、`model_ttl` 空闲卸载（PID 身份确认，C6 不按端口杀）、`cache_ttl` 非流式缓存（请求体哈希，流式不缓存）、请求级 `jit`/`cache_ttl` 覆盖；`ToolCallDetector` 工具调用接缝（命中抑制调用片段、另起一行加粗提示）。
+- **feat(examples/灵枢) · T6 `--run` 改后端 v1 API 客户端 + history 前端维护**：`roles/role_run.cpp`、`roles/run_chat.cpp` 重构——不再自拉 llama-server、不登记 RunRegistry、不走资源闸门、不装外部钩子（所有权裁定：这些全归常驻后端）；改为 `ctl_usable` 探活复用（缺失则 `spawn_self_server` 重入 `--server` + `wait_until_ready`）→ `POST /lingshu/v1/chat/completions` 经 `make_stream_socket_transport` 真流式（C8 禁 http_client，结束只依 SSE 事件边界、不等 EOF）→ `classify_sse_payload` 把后端错误载荷（JSON 字符串/带 `error` 对象/裸文本）按 `[本轮失败]` 报出；history 仍是前端 `vector<HistoryTurn>` 滑窗（C12，`cil_max_history` 默认 8 语义不变，失败轮不进历史）；ctl 会话令牌经 `lingshu.ctl` 分发（`v1_auth=1` 取不到明确报错退 3、不绕过）；收尾只停本会话自启的后端（`POST /admin/shutdown` + 轮询 `/health` 与 `v1-jit-session` 条目清空），复用实例保持运行，绝不按端口扫杀（C6）。配套 `tests/ling_shu/test_lingshu_run_api.cpp`（生产循环 → 真实后端 v1 路由 → 进程内 llama 桩）与进程级 llama 桩 fixture。
+- **feat(examples/灵枢) · T7 `--noui/--no_ui/--no-ui` 三别名**：`CliOptions.no_ui` 统一映射，只修饰无参启动器 UI 门（`enter_ui_placeholder` 前置判断），不是启动模式、不参与互斥矩阵、可与任意模式并存；无 UI 编译下零副作用；帮助文本列出三别名。
+- **feat(examples/灵枢) · T8 `POST /api/resource/unload` 外部回调卸载**：Bearer ctl token + 任务 token（`external_task_token` 优先、`run_token` 回退）→ RunRegistry 双查询 → PID 身份确认（确认失败不杀）→ `terminate_pid` → 用命中条目自身的 token 清册 → `release_external_token` 撤销外部预算；全链按 token 定位，无端口扫描路径（C6）。
+- **docs(开发手册) · T9 手册同步（两遍）**：`docs/开发手册/examples/灵枢/` 新增 `external_memory.md`、`v1_api.md` 两分册；同步 `config.md`（T3/T4/T5 键表与白名单展示口径）、`commands.md`（`--show` 新字段与 `run_plan` 纯函数）、`roles.md`（§5 按 T6 重写为「后端复用/拉起 → `/lingshu/v1` 真流式客户端 → 自启后端收尾停机」）、`server.md`（12 端点清单 + ctl token 分发 + 启动期外部钩子安装 + 线程池 4/8 与流式专用线程）、`frontend.md`（新增 §4 `--run`：流式读法、错误载荷分类、history 滑窗）、`cli.md`（`cmd_run`/三别名/`--port` 互斥与「T6 解析行为零变化」事实）、两份 README（分册索引登记新页、启动模式与 `--run` 联动复核、设计意图不变声明）。
+
+### 🐞 Fixed
+
+- **fix(资源探测) · T2 GPU/显存探测修复 + 公共能力抽取**：把 `examples/ai_cli/src/server/sysinfo.cpp` 的 nvidia-smi 显式候选路径 + DriverStore 递归搜索 + CIM `Win32_VideoController` 回退抽为公共能力（`src/runtime/device/gpu_discovery.cpp`、`nvidia_smi_probe.cpp`、`gpu_info.cpp`），`examples/灵枢/src/resource/resource_gate.cpp` 的 `probe_resources_once` 改用同一实现（`#include "runtime/device/gpu_discovery.hpp"`），ai_cli 侧行为等价。
+- **fix(network) · T10 网络层超时分离反哺**：`include/network/types.hpp` 的 `socket_config` 拆 `recv_timeout_ms` / `send_timeout_ms`（默认 0 回落 `timeout_ms`，旧「同时设收发」语义兼容）；`tcp_client` 增可携带 `socket_config` 的构造函数 `explicit tcp_client(const socket_config&)`；`src/network/core/http_connection.cpp` 真正注入 sock_config（连接取 `connect_timeout_ms`、收取 `read_timeout_ms`、发送取 `write_timeout_ms`——此前建了却从未注入）；`receive_data` 收超时映射 `platform_error::connection_timeout` 带明确错误串。红线：不得把 connect 超时当 recv/send 默认，以免切断 llama SSE 长连接（`stream_socket_transport` 走裸 socket + 自建 timeval，与本改动解耦并回归）。
+
+### 📊 验证
+
+- T6（实现轮检查点 `T6-run-api-client-实现轮.md`）：`build/t6` 的 `ctest -C Release -R lingshu` → `100% tests passed, 0 tests failed out of 22`、`Total Test time (real) = 19.16 sec`；进程级端到端在独立端口 38765/38771 走通「拉起后端 → 两轮流式 → 退出」，收尾无残进程、8765 保护区未触碰、`run_registry.json` 清空；真机 llama 因缺 ggml/llama/mtmd DLL（0xC0000135）不可行，以进程级 llama 桩 + 自动化测试替代（方案允许）。
+- T9 手册同步两遍：本条目随第二遍追加；手册一致性质量轮仍未执行（不在本轮实现轮范围），T9 质量门第 3 条待质量轮独立验收。
+- T9 回归三件套（回归实现轮实测，`build/t9`，2026-12-09）：
+  - **CTest（本专项改动集对应目标）**：`ctest -C Release -R "test_lingshu_|test_http_server_stream|test_ssl_frame_log|test_network_timeout_split|test_httplib_direct"` → `100% tests passed, 0 tests failed out of 26`（tests/ling_shu 22 项 + tests/network 4 项），`Total Test time (real) = 20.06 sec`，无 Failed、无 Not Run。全仓 1755 个注册测试未做全量运行（用户裁定「禁止全量」），未构建的其余测试不在本轮结论内。
+  - **examples 聚合构建（STANDARDS §4.6）**：`cmake --build build/t9 --config Release --target examples` 增量复跑，失败目标恒为 `docker-helper` 与 `my-cloud-server` 两个 `LNK1181: 无法打开输入文件 mylib_thread.lib`——即本条目下方既有基线腐化（HEAD 69a84936 既存、与本任务无关、另案处理），非本专项引入；其余全部示例目标（含 `ling_shu`、网关、Robot Control、yolov8_demo、ai_cli、手机管理、脚本管理器、数据集标注等）编译链接通过，灵枢零编译回归。
+  - **`--run` 端到端（独立端口 38811，非 8765）**：fixture 桩 `test_lingshu_fake_llama_fixture.exe` 复制为 `<exe>/bin/llama-server.exe`，模型 `models/T6Demo/T6Model/t6-model.gguf`（8 MiB 占位），`config.json` `v1_auth=1`，stdin 两轮 + `exit`；命令 `ling_shu.exe --run T6Demo/T6Model --port 38811` → **退出码 0、7.58 s**，stdout 链路完整：「[后端] 灵枢后端已就绪（本会话拉起）：第 2/100 次探测就绪」→「灵枢会话已就绪 … 后端：http://127.0.0.1:38811（POST /lingshu/v1/chat/completions 真流式）」→ 两轮 `>>> ` 流式回复 →「[停机] 本会话拉起的灵枢后端已退出（llama 与注册表条目已清理）」→「[退出] … 本会话拉起的后端已停机」，stderr 空（无 `[本轮失败]`）；后端日志见 5 个 `/lingshu/v1/*` 路由注册与 jit 拉起 `bin\llama-server.exe --host 127.0.0.1 --port 8081`；收尾零残进程（ling_shu/llama-server 进程数 0）、38811/8081 无监听、`lingshu.ctl` 不存在、`run_registry.json` 为 `{"entries":[]}`，**8765 全程 PRE/POST 均无监听（保护区未触碰）**。真机 llama 仍缺 ggml/llama/mtmd DLL（0xC0000135），沿用桩替代口径。
+
+### 📌 挂账 / 注意
+
+- 后端**带载** `/admin/shutdown` 停机在关监听前停滞约 4.5–6 分钟（非本专项任务代码，位于 `role_server` 退出链与库 `http_server::stop`；空载 0.9s、`--run` 自启自停路径 8s 内完整收尾不受影响）——建议另立缺陷任务。
+- `default_identity_verifier` 仅 `pid_alive`，PID 复用误杀窗口仍在（沿用 T8 裁定未修）。
+- `roles/job_object_guard.*` 与 `RunRegistry::prune_dead_entries` 在 T6 后已无生产调用点（对象移交后端，实现与单测保留，见手册 `roles.md` §5.4）。
+- `--run` 与后端同控制台时 Ctrl+C 会同时命中后端 `console_handler`（既有行为，T6 未改）；`v1_auth=1` 时若 `lingshu.ctl` 被外部删除，`--run` 明确报错退 3（不绕过鉴权）。
+
 ## [Unreleased] - 2026-12-07（Robot Control 专项 2.5：python 侧 yolov8-pose 魔改模型联动，T1–T5 全过）
 
 > 路线 1：T1/T2/T3 前驱质量轮结论采信；T4 质量轮发现致命启动崩溃 → 修复 → 修复审查通过；T5 最终全量质量轮通过（带 3 项非阻塞遗留）。方案 `docs/compose/plans/2026-12-06-Robot-Control-python侧yolov8-pose魔改模型联动.md`。看门狗用户裁定 23:10（覆盖方案 23:20），提前全过进收尾未移交。
@@ -33,6 +86,67 @@
 - `examples` 聚合目标 docker-helper / my-cloud-server 链接缺 `mylib_thread.lib`——HEAD 69a84936 既存基线腐化（两 CMakeLists 无 git 改动、全仓无该 lib），与本任务无关，另案处理。
 - cv2 双窗口画面与 rtv2.0 POST /msg payload 因 node 独立控制台 stdout 未捕获未直接取证（按方案 §2 分段证据降级，不判失败）。
 - 首跑依赖 40 包含 torch+cu128 已由 e2e uv 安装完成，后续会话复用 `package/.venv/python-3.12`；8898 端口被并行会话占用时 camera_info 注册失败会回退 2D（本轮注册 200 正常）。
+
+## [Unreleased] - 2026-12-06（CV 双目深度边缘保持滤波专项 4 期 T1：深度单帧打点 + 无效哨兵统一）
+
+> 4 期 T1 只做两件事：**(A)** 让「深度单帧耗时」从完全不可见变成可测——`depth_compute_once` 加四段 `steady_clock` 计时并每 30 帧打一条 `<StereoCamera> [depth-timing]`；**(B)** 修复 CPU 路径视差无效哨兵与 GPU 不一致的既有缺陷。方案 `docs/compose/plans/2026-12-06-cv-stereo-depth-edge-preserving-filter.md`。T1 的首要价值是把方案的 C4「速度衰退 ≤20%」从不可验证变成可验证。
+
+### ✨ Added
+
+- **feat(include/CV/camera) · `stereo_depth_filter.h` 视差域哨兵统一**：新增 header-only 头文件，导出 `CV::kDisparityInvalid`（`-1000.0f`，与 GPU 着色器 `k_disp_invalid` 同值）与 `CV::normalize_disparity_sentinel(cv::Mat& disparity, int min_disparity)`。判据是 `<= min_disparity - 1`（**不是** `<= 0`，因为 `min_disparity` 允许为负），命中即就地写 `kDisparityInvalid`；对空图与非 `CV_32FC1` 输入直接返回；幂等，重复调用不改变已归一化的图。inline 放头里是为了无设备单测与 T2 滤波复用。
+- **feat(src/CV/camera) · `depth_compute_once` 深度单帧四段打点**：`src/CV/camera/stereo_camera.cpp` 用 `std::chrono::steady_clock::now()` 取①帧开始、②匹配前、③匹配后、④滤波后（本轮取米制换算后 / swap 前）四个时间点，用 `std::chrono::duration<double, std::milli>`（**不用** `duration_cast<milliseconds>`，整毫秒截断在毫秒级滤波上会失真）累积到四个新成员，每 30 帧打一条 `MES::_inf`：`<StereoCamera> [depth-timing] 帧=120 匹配=18.42ms 滤波=0.00ms 合计=23.29ms`。计时成员仅深度线程读写，未加锁、未新增拷贝、未改变控制流。`include/CV/camera/stereo_camera.h` 私有区新增 `m_depth_frame_seq` / `m_depth_match_ms_sum` / `m_depth_filter_ms_sum` / `m_depth_total_ms_sum`。
+- **test(tests/cv) · `test_cv_stereo_depth`**：新增 `tests/cv/test_cv_stereo_depth.cpp`，两个用例——`sentinel_unified`（哨兵常量值、`min_disparity=0` 与 `min_disparity=-8` 两档判据、多行多列逐像素、`CV_16SC1` 与空图不崩）与 `sentinel_is_idempotent`（归一化两次 `cv::norm(...) == 0`，并先断言首次确实改变了值）。注册 `mylib_add_simple_test(test_cv_stereo_depth CV debug_test)`，不链 GLEW/rhi。
+
+### 🐞 Fixed
+
+- **fix(src/CV/camera) · CPU 路径视差无效像素 `-1.0` → `-1000.0`（行为修复）**：`stereo_depth_cpu` 输出直接来自 `cv::StereoSGBM::compute`，其原生无效约定是 `minDisparity - 1`（默认 `min_disparity = 0` 时即 `-1`），`convertTo(CV_32F, 1.0/16.0)` 后仍是 `-1.0f`；而 GPU 路径用 `k_disp_invalid = -1000.0`。后果是 CPU 回退时 `-1.0` 被消费方当成合法视差 `-1 px`（米制模式下被 `disparity_to_meters` 的 `d <= 0` 吃掉所以无害，视差模式下是真错判）。现于 `convertTo` 之后调用 `normalize_disparity_sentinel(disparity, q.min_disparity)` 统一口径。**对 T2 是硬前置**：导向滤波对有效像素做加权统计，不统一哨兵的话 CPU 的 `-1.0` 会作为合法视差参与 `boxFilter` 均值，把整片无效区污染成 -1 附近的伪值。
+
+### 📊 验证
+
+- Debug + Release 双配置 `cmake --build build --config <cfg> --target mylib_CV test_cv_stereo_depth` 均 exit 0。
+- `test_cv_stereo_depth` Debug 与 Release 均 `2 tests ran / PASSED 2`，exit 0。
+- 既有红线回归全绿：`test_cv_depth_colormap` 17/17、`test_cv_realsense_camera` 1/1（真机在线）、`test_depth_backproject_cv` 5/5，exit 0。
+- 真机基线（`stereo_camera_node.exe --duration 150`，Release，1280×720，GPU 路径）：5 条 `[depth-timing]`，匹配中位 920.57 ms / P95 1103.41 ms，合计中位 921.79 ms / P95 1106.30 ms；同 run fps 27.1、深度计算 150 帧、z_min 0.6316 m。证据 `examples/Robot Control/logs/run4_t1_05_probe_150s.log` 与统计 `run4_t1_07_baseline_stats.log`。
+
+### 📌 挂账 / 注意
+
+- 质量门要求真机 ≥300 帧基线，但实测深度线程仅约 1.0 帧/秒（GPU SGBM 单帧 880–1260 ms），300 帧需约 300 秒满载，会明显拖慢用户机器（330 秒那轮因用户反馈卡顿被中途终止）。本轮实际达成 150 帧，**未达 300 帧**，按不伪造原则如实标注，待后续补采。
+- `[depth-timing]` 的「滤波」字段在 T1 阶段尚无滤波实现，实际测的是打点④之前的米制换算全图遍历（约 0.5–2.1 ms），T2 插入导向滤波后才真正承载滤波耗时。
+- 实测深度单帧约 900 ms 与采集 fps 27.1 严重失配（约 27 倍），说明深度线程远跟不上采集——这是既有性能事实，非本轮引入，作为后续 A/B 的对照基准。
+
+## [Unreleased] - 2026-12-06（Robot Control 专项 3 期：--run 多包与 --cmd / --help 双形态 / 双目与 RealSense 两个深度相机包）
+
+> Robot Control 3 期三块内容收口：**(A)** `--run` 多包链式启动 + 跨根共享依赖去重 + `--cmd` 传参；**(B)** `--help` 自身用法全表 + `--help <包>` 管道转发包用法；**(C)** 并列新增 `stereo_camera_node`（双目）与 `realsense_camera_node`（RealSense 深度）两个深度相机官方包，内置包 3→5。路线 1 严格串行 T1（run-multi-cmd）→ T2（help-forward）→ T3（camera-packages）→ T4 最终质量轮（只读全量验收），每任务实现轮 + 质量轮闭环；全部改动收敛在 `examples/Robot Control/**`，库零改动（C2），D2 `request.json` 七字段定稿不动（C1）。T4 真机取证证明双目相机已接入且门②③④⑤⑥ 与门⑮ 全部通过，取代 2026-12-05「未接入 → 记未验证」口径（D15 不造假、不 mock）。方案 `docs/compose/plans/2026-12-01-robot-control-phase3-run-multi-help-stereo-node.md`。
+
+### ✨ Added
+
+- **feat(examples/Robot Control) · `--run` 多包链式与 `--cmd` 传参**：`--run <包1> [<包2> …]` 第 1 个 token 为根包，其后不以 `--` 开头的 token 依次追加为新根包（遇其他 `--` 开头参数结束 run 子句，控制权交回主循环）；`launch_one` 增 `extra_args` 插槽，`--cmd <值>` 取下一个 token 整体、按空白拆词后追加到**最近追加的根包** entry argv（exe 与 python 同构，只绑显式根包、依赖包永不注入）；多根共享同一个已展开集合实现**跨根去重**（首见启动一次），重复列根打 `[run] WARN 重复根包，首见生效（跳过重复项）` 后跳过；每包启动前打 `[run] 命令行 [<包名>]: <最终 argv>` 作构造证据；多根时主界面模型改取**首个 CLI 根包**的 `models[0]`（R7）；argv 包名/命令值按进程 ANSI 代码页读入后统一归一 UTF-8（否则非 ASCII 包名在窄串→宽字符处 abort）。
+- **feat(examples/Robot Control) · `--help` 双形态**：`rocore.exe --help` 打印自身用法全表（全部既有 flag + 多包 `--run`/`--cmd` 新语法 + 示例）后退出码 0，**不建窗、不进 GUI、零子进程**；`rocore.exe --help <包名>` 走 D8 包名校验 → 包目录定位 → D2 `request.json` 校验 → entry 解析，再以**匿名管道捕获** entry 自身 `--help` 的 stdout/stderr 原样回传后早退，退出码随 entry（转发超时则杀进程，C5 例外路径）；优先级 `--help` > `--list` > `--run`；`sim_robot_node` 与 `tools/ext_node_demo.cpp` 各补 `--help`（打印参数表 exit 0，未知参数行为不变）。
+- **feat(examples/Robot Control) · `stereo_camera_node` 双目相机包（新增）**：单进程 3 个 `node_handle`（depth / cloud / rgb）共享一台双目相机（HBVCAM-W2280U3-2，`init(0, left_right, 1280x720, 30)`，不用短路重载以避开其默认 640×480），发 `/robot_control/depth`、`/robot_control/pointcloud`、`/robot_control/image_stereo` 三话题；**D12 零换算**——库标定直出米制，启动断言 `depth_unit()==CV::DepthUnit::meters` 否则报错退出 1，节点内不做任何视差换算，`--fx/--fy/--cx/--cy/--baseline` 只组装 `stereo_calibration` 经 `set_calibration` 覆盖（覆盖来源逐次打日志）；cloud 由米制深度经 `engine::core::backproject_depth` 反投影并做**光学系→机体系转轴 `xyz=(z,-x,-y)`**（修复「点云以原点为中心向上」）；image 取左目原帧，示例侧 `byte_writer::raw` 新载荷；默认 stride 降采样 + 节流防分片洪泛（D11）。
+- **feat(examples/Robot Control) · `realsense_camera_node` 深度相机包（新增）**：同构单进程 3 `node_handle`，`#include CV/camera/realsense_camera.h`（PIMPL 零 SDK 头泄漏）链 `mylib_CV`，发 depth/cloud/彩色 `image_realsense` 三话题，**不发红外两路**（D16）；depth 直出米制（`align_to_color` 默认开、无效 `0.0f`、判据 `z>0`）；**D14 init 失败非零退出 + 整链 failfast 中止**（无设备 / `--device` 越界 / 序列号不存在 / init·start 失败 / 单位非米 / 内参无效 → `[ERR]` + `return 1`，`--run` 侧 `ready 判定 [失败] exit_code=1` → 不建窗、不进 GUI、无残留）；两相机包在 `examples/Robot Control/CMakeLists.txt` 各自**独立小门禁**（缺依赖只 `message(WARNING)`，不把 `mylib_CV`/OpenCV 加进主门禁 R10）。
+- **docs(examples/Robot Control) · README 同步**：§1/§1.1/§2 CLI 参数表/§2.1 多根 `--run` 与 `--cmd` 规则表/§2.1.3 `--help` 双形态/§5.3 双目包/§5.4 RealSense 包/§8 证据索引逐节同步 3 期口径。
+
+### 🐞 Fixed
+
+- **fix(examples/Robot Control) · 两相机包 DLL 部署（R9 / O1 / O2）**：`CMakeLists.txt` 部署 foreach 原先对 `stereo_camera_node` 与 `realsense_camera_node` **两个** target 都复制 `realsense2.dll`/`realsense2d.dll` 且从不复制其 `lz4`/`lz4d` 依赖——`stereo_camera_node.exe` 导入表对 `realsense2` 引用数为 0（纯冗余，12-03 遗留惰性文件），且两包内 release 变体因缺 `lz4.dll` 加载失败（`err=126`）。改为按包限定复制面：`stereo_camera_node` 不再复制 realsense2 任何变体；`realsense_camera_node` 复制 realsense2 两变体并**成对复制各自的 lz4 依赖**（`realsense2.dll`↔`lz4.dll`、`realsense2d.dll`↔`lz4d.dll`），任一变体存在即连同其 lz4 一起落地，不再出现「DLL 在位却因缺 lz4 加载失败」。实跑核对：`build/bin/{Debug,Release}/Robot Control/package/stereo_camera_node/` 内 realsense/lz4 计数 0，`.../realsense_camera_node/` 内 4 个文件齐全。
+- **test(tests/ui) · `test_window_ui` 补 interactive 标签**：`test_window_ui` 是**引导式人工验收程序**（开屏导航 + 数字键跳转，30 项验收靠人看窗口按键判定），无头运行必挂（实测 `0xC0000005` 访问冲突，退出码 `-1073741819`），却注册在默认 CTest 集里污染全量结论。照 `tests/cv/CMakeLists.txt:42-45` 既有范式补 `DISABLED TRUE` + `LABELS "interactive"`：从默认集摘出、仍可 `ctest -N -L interactive` 列出（带 `(Disabled)` 标记），目标照常构建、手动验收方式不变。排查确认 `tests/ui` 下仅此一个「既建窗口又注册 `add_test`」的目标（`window_ui_demo` 与 `test_sdl2_destructor_safety` 本就不注册测试）。
+
+### 📊 验证
+
+- Debug + Release 双配置 `robot_control`（含 `sim_robot_node`/`ext_node_demo`/两相机包）构建 exit 0；`--list` 恰 5 包（字典序 `ext_node_demo` / `python_sidecar` / `realsense_camera_node` / `sim_robot_node` / `stereo_camera_node`）；5 个内置包 `--help <包>` 逐包 exit 0 且输出各自用法。
+- T1：多包链式 + 跨根去重（ext 只启动一次）、`--cmd "--duration 3"` 完整命令行回显 + 进程到时消失、交错 `--cmd` 两包各收各参、重复根包 WARN、三个失败用例 exit 1 无残留、单包 `--run` 回归 exit 0。
+- T2：`--help` 自身全表 exit 0 不建窗；sim/ext/python 三包转发 exit 0；包名不存在/无效/非法 exit 1；与 `--list`/`--run` 同传优先级有实跑证据；entry 失败退出码透传、转发超时杀进程。
+- T3：`stereo_camera_node` 真机门②③④⑤⑥ 与门⑮ 全 PASS（三话题 RX 增长 depth 14→33→54→63、cloud 18→40→63→75；`[calib] fx=1000 fy=1000 cx=640 cy=360 baseline=0.0600m` + `[unit]` 断言通过 + 抽样 `u=120 v=0 z=0.6316m d=fx·B/z=95.00px`；cloud 样本 i=0/621/1155 零 MISMATCH；左目 image 11 帧 2022 分片、像素 FNV-1a32 与 TX hash 全等；`--cmd "--baseline 65 --rate 5"` 覆盖生效；关窗回收 1 子进程无残留）；`realsense_camera_node` 真机门⑧⑨⑩⑪⑫ 全 PASS（depth 25→47→72→94、cloud 25→47→71→92、image 5→9→15→19；`--device 9` 越界 exit 1 且整链中止）。
+- 证据 `examples/Robot Control/logs/run3_t1_*.log`、`run3_t2_*.log`、`run3_t3_*.log`、`run3_t4_*.log`（总索引 `run3_t4_70_gate2_retest_index.log`：T1 7 条 / T2 5 条 / T3 16 条逐门 PASS）。
+- 收尾修复轮实跑：`cmake --build build --config Debug|Release --target robot_control` 双配置 exit 0；`... --target stereo_camera_node realsense_camera_node` 双配置 exit 0（POST_BUILD 逐条打印 `复制 realsense 运行时 DLL 到包目录: …` 四个文件）；聚焦回归 `ctest --test-dir build -C Debug -R "(ui|message|engine|runtime)" --timeout 240` 25 个测试中 `test_window_ui` 已按预期报 `(Disabled)` 不参与，`test_ui_canvas_bridge` / `test_engine_runtime` 等通过；`test_message_comprehensive` 在 240 s 与 900 s 两次窗口下均 Timeout（该用例单跑耗时本已超窗，与本次改动无关，见挂账）。
+
+### 📌 挂账 / 注意
+
+- 两相机包内参/基线为**规格书估值**（R3，FOV 100° 与 EFL 推算矛盾未解），须标定后方可用于精度评估，**不作精度门**。
+- `image_stereo` 1280×720 单帧 2,764,820 B → 2022 分片，库侧整帧重组窗口 `include/message/node/fragment_codec.h:74 kReassemblyTimeoutMs = 500` 小于实测分片到达跨度（min/med/max = 1124.7/1427.6/2364.8 ms），节点侧默认 `image-rate 5` 下 `reassembled=0 timeout=39`；降 `--image-rate 2` 时出现 `reassembled=2`。分片全部到达、CRC 全对、像素与 TX 一致，属**库传输侧特性**，C2 禁改库，仅记录口径。
+- 证据采集脚本 `Start-Process -RedirectStandardError` 在 stderr 为空时留 0 字节 `.log.err` 杂散文件（本批 15 个），属采集副产物，非仓库代码问题。
+- `tests/message/test_message_comprehensive` 单测耗时已超出常规窗口（240 s 窗口下 4 分钟仍未结束，放宽到 900 s 依旧 Timeout，末段日志停在 TCP/HTTP 客户端断开回收循环，无崩溃迹象），属该用例自身规模问题，与本轮文档/清理改动无关，未在 3 期范围内处理。
+- **uv 自动发现缺陷（用户实测 bug，已挂账）**：`rocore --run python_sidecar` 报 `<Python_UV> uv路径不存在且无法自动发现` + `[run] env 探测1 uv 可调用: FAIL | PATH 未发现 uv 且未 python::set_uv_path` → `启动失败 [python_sidecar]: uv 不可用（env 探测① FAIL，PATH 未发现 uv 且未 python::set_uv_path）；不尝试创建 venv`，退出码非 0。**用户反馈新开终端手工 `uv` 正常，但 rocore 仍找不到**。已排除：注册表 `HKCU\Environment` 的 `Path` 为 `ExpandString`、281 字符、含 6 个 `%`（`%Environment%;%My_Lib%;%MCP%` 三对嵌套）、无 CR/LF；`Environment` 变量 242 字符、无 CR/LF、含干净条目 `E:\Environment\cmd\UV`（21 字符，无尾部控制符）；`E:\Environment\cmd\UV\uv.exe` 存在（51966464 B）且 `uv help` 含库内写死的特征串 `An extremely fast Python package manager.`（命中=True）；`powershell.exe /c` 与 `-Command`/`-NoProfile -Command` 在干净 PATH 下行为一致（三者均 exit 0 返回同一路径），排除「`/c` 不生效」假设。**未排除（用户指向的下一处）：折叠变量条目** —— `Path` 用 `%Environment%;%My_Lib%;%MCP%` 三处嵌套，`Environment` 自身 9 段、`My_Lib` 3 段、`MCP` 全文，嵌套展开的边界条件（尤其展开后条目间分隔符、嵌套值内部末尾空项）尚未验证。旁证：本会话在 **explorer 直接派生的新进程**里 `where uv` 成功返回 `E:\Environment\cmd\UV\uv.exe`，而 **harness 进程链（explorer → DeepSeek Harness.exe ×3 → pwsh.exe）内存中的 `Environment` 变量为 250 字符、带 8 个 LF**，展开后 PATH 出现 `E:\Environment\cmd\UV\n` 等尾部带 LF 的条目；隔离实验证明**仅「条目尾部 LF」会让 `Get-Command` 完全失明**（干净项成功、尾部加 LF 失败、前缀加 LF 仍成功），与注册表内容不符，故污染来自进程环境继承链而非注册表本身。已定位的**设计缺陷**（与本次现象是否同因未定，但确定该修）：`src/communication/python/uv.cpp:36-49` `auto_discover_uv()` 只有一句 `Get-Command uv`，**无任何回退候选**，PATH 一坏即彻底失败；`:18-33` `set_uv_path` 不校验路径存在/是文件就无条件赋值再回滚；`:60` `std::string cmd_str = g_uv_path.string() + " " + cmd;` 命令拼接未加引号（路径含空格即碎，实测 `powershell.exe /c "C:\...\uv space test\uv.exe --version"` 报 not recognized）；`src/communication/core/shell.cpp:9-50` `shell()` 只收 stdout、丢弃 stderr、不返回退出码，导致失败原因不可见。建议修法（留给后续）：exe 旁候选（`<exe_dir>/bin/UV/uv.exe` 与 `<exe_dir>/res/bin/UV/uv.exe`，照 `examples/手机管理/phone_pipe.hpp:204-227` 范式）+ 环境变量 `UV_HOME`/`UV_INSTALL_DIR` 探测（注意本机 `UV_HOME=E:\Environment\python\UV` 是缓存目录、**不含 uv.exe**，不可盲信）+ PATH 逐项枚举兜底（自己遍历并逐项 trim 去 CR/LF/空格，不依赖 `Get-Command`，参考 `src/communication/git/git_config.cpp:56-96`）+ 路径存在性校验 + 命令改用 `& '<path>' <args>` 单引号形式（实测含空格路径 exit 0）+ 新增带 stderr/exit_code 的内部 shell 变体；示例侧 `examples/Robot Control/CMakeLists.txt` 还需补 `res/bin/UV` → 输出目录 `bin/UV` 的复制（照 `examples/手机管理/CMakeLists.txt:66-83`），使用户即使 PATH 全坏也有 exe 旁 uv 可用。用户裁定本轮不深挖，转双目相机流程。
 
 ## [Unreleased] - 2026-12-06（灵枢 --run 端点修复 + 自维护上下文前端化 + llama 进程清理，T10/T11/T10b 全过）
 

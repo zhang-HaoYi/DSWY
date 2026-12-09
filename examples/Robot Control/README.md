@@ -26,7 +26,7 @@
 
 > 产物名说明：CMake target 仍为 ASCII 的 `robot_control`（C6），产物名 `rocore`（robot control core）—— 用户 2026-11-28 显式裁定覆盖「中文 OUTPUT_NAME」先例，仅限本示例，已记入方案 §7 台账。
 
-### 1.1 五个 exe 的角色
+### 1.1 六个 exe 的角色
 
 | exe | 角色 | 依赖面 |
 |---|---|---|
@@ -35,6 +35,7 @@
 | `ext_node_demo.exe` | **外部第三方节点接入验收物**（方案 C3）：只链接 message+parser，证明第三方节点无需本程序任何 UI 侧模块即可挂上同一组播协议 | message / parser / file / runtime / network（**无 UI/rhi/engine/SDL2 依赖**） |
 | `stereo_camera_node.exe`（3 期 T3） | **双目相机包节点**：单进程 3 `node_handle` 共享一台双目相机发 depth/cloud/左目 image 三话题；D12 米制零换算 + 标定覆盖 + 门⑩ 反投影自检（§5.3；真机已接入，门②③④⑤⑥ 已取证通过，证据见 §5.3 与 §8） | message / parser / runtime / network + mylib_CV + OpenCV（**无 UI 依赖**） |
 | `realsense_camera_node.exe`（3 期 T3） | **RealSense 深度相机包节点**：单进程 3 `node_handle` 发 depth/cloud/彩色 image 三话题；米制断言 + D14 init failfast + IR 不发（D16，§5.4） | message / parser / runtime / network + mylib_CV + realsense2.dll（R9，**无 UI 依赖**） |
+| `camera_fps_probe.exe`（本会话 T15） | **相机组播链路帧率取证探针**：独立只订阅 exe，统计 image/depth 两路实际 fps、同话题 seq 单调性与载荷字节数；`request.json` 链式拉起 `realsense_camera_node --quiet`，用途=帧率取证 | message / parser / file / runtime / network（**无 UI/rhi/engine/SDL2 依赖，无 OpenCV/realsense**） |
 
 ## 2 构建与运行（方案 §8 口径）
 
@@ -43,8 +44,8 @@
 cmake -S . -B build -DMYLIB_BUILD_TESTS=ON -DMYLIB_BUILD_EXAMPLES=ON
 # 构建（<cfg> = Debug | Release）
 cmake --build build --config Debug
-# 定向构建本示例（五产物，3 期 T3 起含两相机包）
-cmake --build build --config Debug --target robot_control sim_robot_node ext_node_demo stereo_camera_node realsense_camera_node
+# 定向构建本示例（六产物，3 期 T3 起含两相机包，本会话 T15 起含 camera_fps_probe）
+cmake --build build --config Debug --target robot_control sim_robot_node ext_node_demo stereo_camera_node realsense_camera_node camera_fps_probe
 # 运行主程序（不带包参数 = 只起 GUI）
 build\bin\Debug\Robot Control\rocore.exe
 # 包管理（§2.1）：列包 / 按包名拉起（链式，全部成功才进 GUI）
@@ -78,7 +79,7 @@ rocore 须从终端运行以获得子进程 stdout（双击/无控制台启动�
 | `--list` | 扫描 exe 旁 `package/`，逐目录校验 `request.json`，**每行打印一个有效包名后即退出**（不建窗、不联网、不 init 组播）；`package/` 不存在 → 输出空、退出 0。与 `--run`/`--cmd` 等同传时 `--list` 优先（先于 `--run` 判定）；与 `--help` 同传时 `--help` 更高（§2.1.3）。已知口径见 §2.1 |
 | `--run <包名…> [--cmd <值>]` | 拉起一个或多个根包（3 期 T1 多包链式）：按 CLI 顺序逐根展开 `packages[]`（**子先父后**），**跨根共享同一去重集**——共享依赖只启动一次（首见生效、启动顺序只出现一次），同名包重复列根记 `[run] WARN` 后跳过；**全部成功才继续进 GUI**；每包一个独立控制台窗口 + 存活探测；任一步失败 → 回收已启动子进程 + 退出码 1 + 不建窗。子句内 `--cmd <值>` 把命令值按空白拆词追加到**最近追加的根包** entry 的 argv（见下一行）；遇到其他 `--` 开头参数即**结束 run 子句**交回主循环（可与 `--smoke`/`--list`/`--ready-ms` 等交错）。缺包名、`--cmd` 前无根包、`--cmd` 缺值 → 退出码 1。详见 §2.1 |
 | `--cmd <值>` | （仅 `--run` 语境）把 `<值>` **按空白拆词**后追加为该根包 entry 的命令行参数（exe 与 python 同构，python 形态为 `"py" -u "entry" 词…`）；**只绑显式根包**，依赖包永不绑定（按**包名**查表：`--run sim --cmd A ext --cmd B` 中 ext 同时是 sim 的依赖也照样拿到自己的 B）。值可整体以 `--` 开头，如 `--cmd "--duration 3"`。其前无根包或缺值 → 退出码 1 |
-| `--ready-ms <毫秒>` | 2 期 T3：每包启动后的**存活探测窗口**（毫秒），默认 **1500**；`0` = 跳过存活探测（启动判定退回 CreateProcess + ResumeThread 两段，日志注明 `skipped`）。探测窗口期间多包**串行**等待，N 包拉长启动时间约 `ready_ms × N`（见 §2.1.2）。**3 期 T3 发现**：realsense 包 Debug 下子进程 CreateProcess→退出约 2.1 s（60 MB exe + DLL 装载），**默认 1500 抓不住其启动失败，失败取证须 `--ready-ms 6000`**（证据 `logs/run3_t3_05_realsense_failfast.log`、`logs/run3_t3_10_gate12_device_failfast.log`） |
+| `--ready-ms <毫秒>` | 每包启动后的**存活探测窗口**（毫秒），默认 **200**（4 期 T8 由 1500 下调为统一短存活窗口，对所有包通用）；`0` = 跳过存活探测（启动判定退回 CreateProcess + ResumeThread 两段，日志注明 `skipped`）。探测窗口期间多包**串行**等待，N 包拉长启动时间约 `ready_ms × N`（见 §2.1.2）。**3 期 T3 发现**：realsense 包 Debug 下子进程 CreateProcess→退出约 2.1 s（60 MB exe + DLL 装载），**默认 1500 抓不住其启动失败，失败取证须 `--ready-ms 6000`**（证据 `logs/run3_t3_05_realsense_failfast.log`、`logs/run3_t3_10_gate12_device_failfast.log`） |
 | `--help [包名]` | 3 期 T2 双形态（方案 §6 T2）：**不带包名** = 打印 rocore 自身用法全表（全部既有 flag + `--run` 多包/`--cmd` 新语法 + 示例）后退出码 0，**不建窗、不进 GUI、零子进程启动**；**带包名** = 定位并校验包（D8 包名校验 → 包目录定位 → D2 `request.json` 校验 → entry 解析）后以**匿名管道捕获该包 entry 自身 `--help` 的 stdout/stderr 原样回传** rocore stdout 后早退。退出码随 entry：entry 非 0 → rocore 同码非零并报错；**10 s 超时** → 杀掉 entry、报错、退出码 1。**优先级最高**：与 `--list`/`--run` 同传时 `--help` 胜出早退（`--help --list` 打印用法表而非包列表；`--run <包> --help` 不拉起任何包）。包名非法/不存在/包无效/entry 缺失 → 明确报错 + 退出码 1 + 无残留进程。这是 1 期 D6「不接管管道」的**唯一例外路径**（仅 help 转发捕获输出，其余运行路径仍不接管管道，见 §2.1.3） |
 
 **sim_robot_node 命令行参数**：
@@ -100,8 +101,9 @@ rocore 须从终端运行以获得子进程 stdout（双击/无控制台启动�
 | `--serial <序列号>` | 按序列号指定设备（缺省用 `--device` 索引） |
 | `--fps <帧率>` | 采集帧率，默认 30 |
 | `--stride <步长>` | depth/cloud 降采样步长，默认 8（1 = 全分辨率） |
-| `--rate <Hz>` | depth/cloud 发布频率，默认 10 |
-| `--image-rate <Hz>` | 彩色 image 发布频率，默认 5 |
+| `--rate <Hz>` | depth 与 image 共用发布频率（`--image-rate` 同义），默认 27 |
+| `--image-rate <Hz>` | 彩色 image 发布频率，默认 27（与 `--rate` 同义，depth 同频） |
+| `--cloud-rate <Hz>` | cloud 独立定时器频率，默认 5（上限钳到 image_rate_hz） |
 | `--max-range <米>` | 超量程按无效 0.0f（与点云过滤同口径），默认 8.0 |
 | `--duration <秒>` | 到时自动退出（0 = 直到收到 shutdown 话题） |
 | `--quiet` / `--help` | 抑制逐帧 TX/RX 日志 / 打印参数表后退出（0，不联网不起节点） |
@@ -111,7 +113,7 @@ rocore 须从终端运行以获得子进程 stdout（双击/无控制台启动�
 | 参数 | 说明 |
 |---|---|
 | `--device <索引>` | 双目设备索引，默认 0 |
-| `--fps` / `--stride` / `--rate` / `--image-rate` / `--max-range` / `--duration` / `--quiet` / `--help` | 同上表口径（depth/cloud 默认 10 Hz、左目 image 默认 5 Hz、`--help` 退出码 0） |
+| `--fps` / `--stride` / `--rate` / `--image-rate` / `--max-range` / `--duration` / `--quiet` / `--help` | 沿用本表既有频率口径（depth/cloud 默认 10 Hz、左目 image 默认 5 Hz、`--help` 退出码 0）；**与上表 realsense 不同**——stereo 未参与 T13/T15 改动，其 `--rate`/`--image-rate` 仍为各自独立频率，不共用、默认仍为 10/5 Hz |
 | `--fx` / `--fy` / `--cx` / `--cy <像素>` | 覆盖单目内参（缺省沿用库内默认标定，**R3 规格书估值须标定**） |
 | `--baseline <毫米>` | 覆盖双目基线（缺省 60 mm；传 0 使标定无效 → 节点报错退出码 1） |
 
@@ -232,8 +234,8 @@ rocore.exe --run ext_node_demo sim_robot_node --smoke 100
 - `--list` 进程 stdout 除 **5 行包名**外，另有 2 行库全局单例日志（`<Language>` 构造 / `<uid_manager>` 析构）+ 尾部 `ESC[0m`——均产生于 `main()` 之外、属库侧，**C2 零库改动禁改**；故口径 = **包名行恰 5**（字典序 `ext_node_demo` / `python_sidecar` / `realsense_camera_node` / `sim_robot_node` / `stereo_camera_node`，3 期 T3 起两相机包入库），不苛求进程 stdout 恰 5 行；
 - 库 `<Python>` 等日志行的路径部分为 GBK 字节在 UTF-8 控制台下**花屏**，取证以本实现的 `[run]` 行为准（`[run]` 行以 UTF-8 输出，路径显示正常）；
 - python 首跑含 venv 创建约 6 s、二跑起每次 `--run` 仍幂等装一次依赖（0.3–0.4 s）——均属 D3/D6 既定语义，非性能回归；
-- 2 期 T3 起每包启动固定多 `ready_ms`（默认 1500ms）存活探测窗口，链式 N 包串行探测约拉长启动 `ready_ms × N`；多包各持独立控制台窗口，自动化 `--smoke` 下会额外弹出一串控制台窗口（进程/窗口清单取证，不苛求截图）——均属 D1/D2 既定语义；
-- **3 期 T3 相机包口径**：① `--ready-ms` 默认 1500 **抓不住 realsense 启动失败**（Debug 60 MB exe + DLL 装载使子进程 CreateProcess→退出约 2.1 s），失败取证须 `--ready-ms 6000`（`run3_t3_05`/`run3_t3_10`）；② **stereo 双目相机已接入并全部取证通过**（HBVCAM-W2280U3-2，3 期 T4 真机复跑）——真机门 ②③④⑤⑥ 与门⑮-stereo 关窗回收均 PASS（`logs/run3_t4_40` 三话题 RX 增长 + 米制断言 + 标定快照 / `logs/run3_t4_41` 左目 image RX 侧像素闭环 / `logs/run3_t4_43` `--cmd` 基线覆盖 / `logs/run3_t4_44` 关窗回收无残留，索引 `logs/run3_t4_70`）；2026-12-05 的「未接入 → 记未验证」口径（`run3_t3_11`）已被 T4 真机取证取代，仍按 D15 **不造假、不 mock、不加 `--mock`**；③ 两相机包内参/基线为**规格书估值**（R3，FOV 100° 与 EFL 矛盾未解），**须标定后方可用于精度评估、不作精度门**；④ realsense image 话题 674 分片组播重组超时（`timeout=6-7`、TX 仅 ~1.4 Hz；depth/cloud `drop_rate=0.00%`）——库传输侧特性，**C2 禁改库只记录**（`run3_t3_08`/`run3_t3_09`）。
+- 每包启动固定多 `ready_ms`（默认 200ms，4 期 T8 由 1500ms 下调）存活探测窗口，链式 N 包串行探测约拉长启动 `ready_ms × N`；多包各持独立控制台窗口，自动化 `--smoke` 下会额外弹出一串控制台窗口（进程/窗口清单取证，不苛求截图）——均属 D1/D2 既定语义；
+- **3 期 T3 相机包口径**：① `--ready-ms` 当时默认 1500（T8 后默认 200）**抓不住 realsense 启动失败**（Debug 60 MB exe + DLL 装载使子进程 CreateProcess→退出约 2.1 s），失败取证须 `--ready-ms 6000`（`run3_t3_05`/`run3_t3_10`，历史取证）；② **stereo 双目相机已接入并全部取证通过**（HBVCAM-W2280U3-2，3 期 T4 真机复跑）——真机门 ②③④⑤⑥ 与门⑮-stereo 关窗回收均 PASS（`logs/run3_t4_40` 三话题 RX 增长 + 米制断言 + 标定快照 / `logs/run3_t4_41` 左目 image RX 侧像素闭环 / `logs/run3_t4_43` `--cmd` 基线覆盖 / `logs/run3_t4_44` 关窗回收无残留，索引 `logs/run3_t4_70`）；2026-12-05 的「未接入 → 记未验证」口径（`run3_t3_11`）已被 T4 真机取证取代，仍按 D15 **不造假、不 mock、不加 `--mock`**；③ 两相机包内参/基线为**规格书估值**（R3，FOV 100° 与 EFL 矛盾未解），**须标定后方可用于精度评估、不作精度门**；④ realsense image 话题**曾因 674 片 sendto（67 ms/帧）只到 ~10 Hz**（旧取证 `timeout=6-7`、TX ~1.4 Hz；depth/cloud `drop_rate=0.00%`，见 `run3_t3_08`/`run3_t3_09`）——**该结论已被本会话 T15 取代**：image 改 JPEG q90 压缩后片数 674→约 30–74，实测 25–27 Hz；MLFG 协议本体（C2）始终未改，旧日志保留作历史取证。
 
 **证据索引**：`logs/pkglist_t1.log`（--list 三包名 / 10 个坏包排除 / package 缺失空输出）、`logs/run_t2_01…run_t2_11_*.log`（链式顺序与心跳、venv 首跑/二跑、失败四例、环检测、models 告警、生命周期采样）、`logs/run2_t2_*.log`（2 期 T2 环境四段探测：a 首跑创建 / b 二跑复用 / c1 删解释器损坏重建 / c2 版本不匹配 / c2b 版本不匹配且 uv 下载解释器受阻 / d uv 不可用中止 / e 回归）、`logs/run2_t3_*.log`（2 期 T3 独立控制台与存活判定，见 §2.1.2）、`logs/run2_t4_*.log` 与 `logs/run2_t4_2_pmx_shot.png`（2 期 T4 模型跟随根包与多格式加载，见 §6）、`logs/run3_t1_*.log`（3 期 T1 多根 `--run` 与 `--cmd`：`01` --list 三包 exit 0 / `02` 跨根去重 ext 只启动一次 / `03` `--cmd "--duration 3"` 完整命令行 + 进程采样 sim 到时消失 / `04` 交错 `--cmd` 两包各自参数 + 采样 / `05` 不带 `--cmd` 对照 sim 持续存活 / `06` 重复根包 WARN / `07`–`09` 三个失败用例 exit 1 无残留 / `10` 单包 `--run` 回归 exit 0）、`logs/run3_t2_*.log`（3 期 T2 `--help`：`01` 自身用法全表 exit 0 / `02`–`04` sim·ext·python 三包转发 exit 0 / `05`–`07` 包名不存在·无效·非法 exit 1 / `08`–`09` 与 `--list`/`--run` 同传优先级 / `10` entry 失败退出码透传 / `11` 转发超时杀进程 / `12`–`14` C4 回归，见 §2.1.3）。
 
@@ -254,9 +256,9 @@ rocore.exe --run ext_node_demo sim_robot_node --smoke 100
 | ② ResumeThread 成功 | 返回非 -1 | 终止该子进程 + 回收已启动链 + 退出 1 |
 | ③ 存活探测 `ready_ms` | `WaitForSingleObject(hProcess, ready_ms)`：`WAIT_TIMEOUT` = 窗口期结束仍在运行 → **READY**；`WAIT_OBJECT_0` = 提前退出 → `GetExitCodeProcess` 取退出码判失败 | 终止已启动链（reap）+ 退出 1 + 不进 GUI |
 
-- `ready_ms` 默认 **1500ms**，`--ready-ms <毫秒>` 覆盖，`0` = 跳过第③段（日志行 `ready 判定 [skipped]` 注明，口径退回①+②）；每次 `--run` 的窗口取值打一行 `[run] 存活探测窗口: <n>ms`；
+- `ready_ms` 默认 **200ms**（4 期 T8 由 1500ms 下调），`--ready-ms <毫秒>` 覆盖，`0` = 跳过第③段（日志行 `ready 判定 [skipped]` 注明，口径退回①+②）；每次 `--run` 的窗口取值打一行 `[run] 存活探测窗口: <n>ms`；
 - ready 日志行含 pid、窗口分配（`已分配独立控制台窗口`）、等待时长与结果（`READY` / `失败` / `skipped`）；
-- **多包串行探测**：链式包逐包启动、逐包等满 `ready_ms`，N 包约拉长启动时间 `ready_ms × N`（默认五包 ≈ 7.5s；`--ready-ms 0` 可关闭）。
+- **多包串行探测**：链式包逐包启动、逐包等满 `ready_ms`，N 包约拉长启动时间 `ready_ms × N`（默认 200ms 时五包 ≈ 1s，T8 下调前为 7.5s；`--ready-ms 0` 可关闭）。
 
 **与 Job Object 收管的兼容（D5）**：`CREATE_NEW_CONSOLE` 子进程照常 `AssignProcessToJobObject`（日志 `[job]`），rocore 正常退出/关窗/失败 return 时 `KILL_ON_JOB_CLOSE` 一并收割子进程与其控制台窗口（实测关 rocore 后窗口与进程同帧消失）。
 
@@ -298,7 +300,7 @@ examples/Robot Control/
 ├── stereo_camera_node.cpp   # 双目相机包节点（3 期 T3，§5.3）
 ├── realsense_camera_node.cpp# RealSense 深度相机包节点（3 期 T3，§5.4）
 ├── tools/ext_node_demo.cpp  # 外部第三方节点接入验收物（只依赖 message+parser）
-├── CMakeLists.txt           # 门禁 + 链接配方 + config/assets 复制 + package/ 输出改位 + 五产物（3 期 T3 含两相机包）
+├── CMakeLists.txt           # 门禁 + 链接配方 + config/assets 复制 + package/ 输出改位 + 六产物（3 期 T3 含两相机包，T15 含 camera_fps_probe）
 ├── assets/robot.stl         # 机器人网格（自有，见 §6）
 ├── config/robot_control.json
 ├── package/                 # 源端包清单（T1/T2，§2.1；仅入库 request.json）
@@ -442,11 +444,20 @@ build\bin\Debug\Robot Control\rocore.exe --smoke 700 --stats-every 60
 
 `realsense_camera_node.cpp` 是**独立 exe 包**：`#include CV/camera/realsense_camera.h`（PIMPL，零 SDK 头泄漏）链 `mylib_CV`，单进程 3 个 `node_handle` 共享一台 RealSense（D435i 实测），发布三话题 `/robot_control/depth`、`/robot_control/pointcloud`、`/robot_control/image_realsense`。
 
+**T13/T15 新语义（本会话改动，取代旧频率/探针口径）**：
+
+| 项 | 口径 |
+|---|---|
+| 频率控制 | depth 与 image 由 `image_rate_hz` **同频**控制（默认 **27 Hz**，`--rate` 为 `--image-rate` 同义词）；去掉了进程内 4 个自订阅探针与 3 个 discovery socket——RX 改由外部消费方（`python node_main.py`、`camera_fps_probe`）与 transport `rx_fragments` 统计取证 |
+| image 载荷头 | 由 5 个 u32 扩为 **6 个 u32**（追加 `codec`：0=raw 原始 BGR，1=jpeg q90 码流）；python `node_main.py` 按 `codec` 分支解码（`codec=1` 走 imdecode），`width/height/channels/step` 恒为解压后原始尺寸（640×480×3），与 depth 逐像素对齐；编码失败回退 raw 并限流打一次 `[ERR]` |
+| 旧结论更新 | 原「674 分片 timeout」结论已被 T15 取代：JPEG q90 压缩把片数 674→约 30–74，sendto 耗时大幅下降，实测 25–27 Hz；MLFG 协议本体（C2）未改，旧日志仅作历史取证（详见 §2.1 已知口径④） |
+
 - **D14 init 失败非零整链中止**：设备枚举为空 / `--device` 越界 / 序列号不存在 / init·start 失败 / `depth_unit()!=meters` / 内参无效 → 打 `[ERR]` 后 `return 1`；`--run` 链路同步中止（`ready 判定 [失败] … exit_code=1` → 不建窗、不进 GUI、无残留）——证据 `run3_t3_04`（直启枚举 0 台）、`run3_t3_05`（`--ready-ms 6000` failfast）、`run3_t3_10`（设备在位下 `--device 5` 越界，A 直启 exit 1 + B `--run` 整链中止 exit 1）；
 - **D16 三路发布**：depth（米制、无效 0.0f 判据 `z > 0`、与库 `get_depth_image` 原帧一致）、cloud（同帧 depth + `get_color_intrinsics` 反投影，门⑩ 每 20 帧抽样核对**发布值** == 机体系期望 `(z, -(u-cx)z/fx, -(v-cy)z/fy)`）、彩色 image（`get_color_image`，`ch=3` 分辨率 640×480）；**红外两路不发布**；
-- **真机取证**：门⑧ `run3_t3_08`——`--run realsense_camera_node --ready-ms 6000` 起 3 节点，三话题 RX 计数持续增长（`[probe] rx depth 43→81→123 / cloud 42→80→123 / image 5→5→6`，`tx_match` 全等、`skip=0`、`unit_reject=0`），关 rocore 后 exit 0、进程清单 `none`（门⑮ Job 回收）+ 截图 `run3_t3_08_gate8_gui.png` 人工核验点云沿 +X 轴贴地铺开；门⑨⑩ `run3_t3_07`——`[unit] depth_unit()==meters` 断言、TX `unit:"m" z_min=0.415 z_max=7.930 valid=3817`、`image ch=3`、全程无 infrared 话题；门⑪ `run3_t3_09`——`--cmd "--rate 5"` 回显 `rate=5.0Hz`、`定时发布启动: depth/cloud=5.000000Hz`、`[probe] tx` 每 5 s +25（默认 10 Hz 为 +40/5 s，行为差异成立）；
-- **`--ready-ms` 发现**：默认 1500 抓不住其启动失败（子进程 CreateProcess→退出约 2.1 s），**失败取证须 `--ready-ms 6000`**；
-- **库侧观察（C2 禁改只记录）**：image 话题 674 分片组播重组超时（`timeout=6-7`、TX 仅 ~1.4 Hz），depth/cloud `drop_rate=0.00%`。
+- **真机取证（历史取证，频率口径已被 T13/T15 更新）**：门⑧ `run3_t3_08`——`--run realsense_camera_node --ready-ms 6000` 起 3 节点，三话题 RX 计数持续增长（`[probe] rx depth 43→81→123 / cloud 42→80→123 / image 5→5→6`，`tx_match` 全等、`skip=0`、`unit_reject=0`），关 rocore 后 exit 0、进程清单 `none`（门⑮ Job 回收）+ 截图 `run3_t3_08_gate8_gui.png` 人工核验点云沿 +X 轴贴地铺开；门⑨⑩ `run3_t3_07`——`[unit] depth_unit()==meters` 断言、TX `unit:"m" z_min=0.415 z_max=7.930 valid=3817`、`image ch=3`、全程无 infrared 话题；门⑪ `run3_t3_09`——`--cmd "--rate 5"` 回显 `rate=5.0Hz`、`定时发布启动: depth/cloud=5.000000Hz`、`[probe] tx` 每 5 s +25（默认 10 Hz 为 +40/5 s，行为差异成立）；
+- **`--ready-ms` 发现（历史）**：T8 前默认 1500（现默认 200）抓不住其启动失败（子进程 CreateProcess→退出约 2.1 s），**失败取证须 `--ready-ms 6000`**；
+- **库侧观察（历史，已被 T15 取代）**：image 话题曾 674 分片组播重组超时（`timeout=6-7`、TX ~1.4 Hz，旧证据 `run3_t3_08`/`run3_t3_09`）；T15 采用 JPEG q90 压缩后片数 674→约 30–74，实测 25–27 Hz，depth/cloud `drop_rate=0.00%`，MLFG 协议本体（C2）未改。
+- **quiet 档指纹口径（T7）**：quiet 档下 image 指纹校验关闭，`[probe]` 行会打印 `image_fingerprint=off(quiet 档两侧均不校验，image tx_match 恒 0 属预期)`；需要指纹校验请用 `--verbose`。该口径为 T7 改动带来，外部看板勿把 quiet 档的 `image tx_match=0` 读成发送/接收不一致。
 
 ## 6 STL 资产与主界面模型加载（方案 §4.7；2 期 T4 模型跟随根包）
 
@@ -497,7 +508,7 @@ build\bin\Debug\Robot Control\rocore.exe --smoke 700 --stats-every 60
 | `topics.pointcloud` | string | `/robot_control/pointcloud` | 点云（二进制轨，5 Hz × 10000 点 ≈ 88 片） |
 | `topics.depth` | string | `/robot_control/depth` | 深度图（二进制轨，5 Hz 64×48） |
 | `topics.image_stereo` | string | `/robot_control/image_stereo` | 双目左目图像（二进制轨，3 期 T3 stereo 包，`--image-rate` 默认 5 Hz） |
-| `topics.image_realsense` | string | `/robot_control/image_realsense` | RealSense 彩色图像（二进制轨，3 期 T3 realsense 包，`--image-rate` 默认 5 Hz） |
+| `topics.image_realsense` | string | `/robot_control/image_realsense` | RealSense 彩色图像（二进制轨，3 期 T3 realsense 包，T15 后 `--image-rate`/`--rate` 与 depth 同频、默认 27 Hz；载荷头含 codec 字段，见 §5.4） |
 | `topics.home_point` | string | `/robot_control/home_point` | 返航点下发（JSON 轨，§4.10 日志格式） |
 | `topics.quick_cmd` | string | `/robot_control/quick_cmd` | 快捷指令下发（JSON 轨） |
 | `topics.hello` | string | `/robot_control/hello` | 外部节点示范话题（ext_node_demo） |

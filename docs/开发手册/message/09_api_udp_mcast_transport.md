@@ -79,6 +79,10 @@ public:
     fragment_stats& stats();             // 与 reassembler 共用同一张表
     const fragment_stats& stats() const;
     void register_topic(const std::string& topic);
+    // T10 新增：指定出口/入组接口，默认空串 = 内核选路与历史一致；
+    // 必须在 start() 前调用；显式指定后解析/setsockopt 失败使 start() 失败；
+    // 传 127.0.0.1 限定本机回环，传物理网卡地址恢复跨机
+    void set_multicast_interface(const std::string& ip);
     void set_tx_fault(double drop_rate, bool reorder);   // 验收用故障注入
 };
 
@@ -91,8 +95,12 @@ public:
 
 | fd | 设置 | 用途 |
 |---|---|---|
-| `send_sock` | `IP_MULTICAST_LOOP=1`、`IP_MULTICAST_TTL=1` | 单播到组播组；同机多进程靠 LOOP 收到 |
-| `recv_sock` | `SO_REUSEADDR`、`SO_RCVBUF=4 MB`、recv 超时 100 ms、`IP_ADD_MEMBERSHIP` | 绑定组播端口收片 |
+| `send_sock` | `IP_MULTICAST_LOOP=1`、`IP_MULTICAST_TTL=1`、`IP_MULTICAST_IF`（仅调用方显式指定时）、`SO_SNDBUF=4 MB` | 单播到组播组；同机多进程靠 LOOP 收到；出口接口默认由内核选路，显式指定时锁定 |
+| `recv_sock` | `SO_REUSEADDR`、`SO_RCVBUF=4 MB`、recv 超时 100 ms、`IP_ADD_MEMBERSHIP`（`imr_interface` 仅显式指定时绑定回环，未指定时取 `INADDR_ANY` 由内核选路） | 绑定组播端口收片 |
+
+**T11 内部常量说明**：发送 socket 设 `SO_SNDBUF=4 MB`。头文件未暴露对应公开接口（本项纯内部），实测对回环组播耗时**无改善**——674 片突发 0 订阅方 8.12 ms / 4 MB 9.13 ms，3 订阅方 221 ms / 110 ms，耗时由**订阅方数量**决定而非缓冲（见 §7 取证）；保留无害。
+
+**分层原则（T10）**：库层默认语义零变化——不传接口时与 HEAD 等价（内核按默认路由选路），通用库的跨机能力不受影响；是否把组播限定在本机回环，由**调用方**（Robot Control）通过 `set_multicast_interface("127.0.0.1")` / `enable_udp_mcast(group, port, iface)` 显式指定。这样「通用库跨机」与「示例本机隔离」两层各自成立，互不污染。
 
 **接收线程**（`start()` 拉起，`shutdown()` join）：
 
@@ -118,8 +126,12 @@ while (running) {
 ```cpp
 auto node = message::node::node_handle::create("sim_robot_node", "127.0.0.1", 0);
 node->enable_multicast_discovery(group, port);       // 发现公告（既有能力）
-const bool ok = node->enable_udp_mcast(group, port); // §4.4 载荷通道（T5 新增）
-auto mcast = node->get_mcast_transport();            // shared_ptr<transport>
+node->enable_multicast_discovery(group, port, "127.0.0.1"); // T10 三参重载：把发现链路限定本机回环
+const bool ok = node->enable_udp_mcast(group, port); // §4.4 载荷通道（T5 新增，两参=内核选路）
+
+// T10 三参重载：Robot Control 显式绑回环，避免组播上物理网卡干扰局域网
+const bool ok2 = node->enable_udp_mcast(group, port, "127.0.0.1");
+auto mcast = node->get_mcast_transport();            // shared_ptr<transport>，未启用返回 nullptr
 
 // 大数据走组播（二进制轨）
 auto cloud_pub = node->advertise_typed<cloud_msg>("/robot_control/pointcloud", mcast);
@@ -131,6 +143,8 @@ auto odom_pub = node->advertise_typed<nlohmann::json>("/robot_control/odom");
 ```
 
 启用后 `enable_udp_mcast` 还会把组播订阅并入发现公告的 `subs` 表（主 transport 订阅 ∪ 组播订阅），无 Master 模式下对端据此判断谁在收。
+
+**接口绑定说明（T10）**：`set_multicast_interface` 是 transport 侧底层入口，`enable_udp_mcast(group, port, iface)` 是 node_handle 侧封装——后者内部把 `iface_ip` 转成前者的调用，二者语义一致。三参重载均为 additive：两参版本保持原语义（内核选路），未启用时 `get_mcast_transport()` 返回 `nullptr`。示例侧 Robot Control 走三参重载显式传 `127.0.0.1`，把组播（发现 + 载荷两通道）锁在本机回环；真实硬件节点跨机部署时改传物理网卡地址即可。
 
 ## 6. 故障注入接口（验收用）
 
@@ -176,6 +190,16 @@ T5 修复轮重跑（两进程：`sim_robot_node --duration 30` + `rocore --smok
 `rx_frag=6701 reassembled=76`、scan `rx_frag=306 reassembled=153`）。**注意**：早期
 手册引用的 `run8_ui.log` 并不存在，相关数字已按实测日志更正（T5 修复轮）。
 
+**T10/T11 追加取证（组播回环分层绑定与发送缓冲否证）**：
+
+| 项 | 结论 | 证据 |
+|---|---|---|
+| ① 用户现场绑定回环效果 | 显式 `set_multicast_interface("127.0.0.1")` 后 py 侧帧率 **+3**，且无物理网卡泄漏流量（组播不再外泄局域网） | 用户现场实测反馈（本机不具多网卡同 metric 环境，见③） |
+| ② T11 否证 `SO_SNDBUF` | 674 片突发：**0 订阅方** 8.12 ms / 4 MB 9.13 ms；**3 订阅方** 221 ms / 110 ms——耗时随订阅方数量变化、与发送缓冲大小无稳定关联；「加大 SNDBUF 可提速」假设被否证，保留 4 MB 无害 | T11 本地基准日志（见 `examples/Robot Control/logs/` 基准条目） |
+| ③ T11 遗留科学问题 | 泄漏机制在本机未能复现（无同 metric 双网卡现场），但用户现场现象与修复效果真实；文档如实记录——**机制未完全坐实，修复效果已验证** | 用户现场 + 本机复现尝试双重记录 |
+
+> 说明：耗时与订阅方数量相关这一结论与 §4「回调在接收线程同步执行」一致——订阅方越多，接收线程逐个回调 + 重组开销越大，瓶颈在接收/消费侧而非发送缓冲。
+
 ## 8. 常见问题
 
 **Q：为什么 `publish()` 传 >1368 B 的 JSON 会丢？**
@@ -192,3 +216,6 @@ A：`on_datagram` 只在收到包时顺带清扫。若最后一片丢失且此�
 
 **Q：服务（RPC）为什么不可用？**
 A：本 transport 只负责 topic 收发。`advertise_service` 是空实现、`call_service` 恒返回 `""`。RPC 请用 `http_transport`；`transport::create("…")` 注册位是 §4.4 预留的扩展点。
+
+**Q：为什么要显式设 `IP_MULTICAST_IF` 而不依赖默认路由？**
+A：本机多网卡（以太网 + WLAN metric 相同）时，内核不保证把组播出口选在回环——可能走物理网卡进入局域网，干扰局域网设备。`IP_MULTICAST_TTL=1` 只限制跨路由器，**不阻止上局域网**（同网段仍在 TTL 内）。因此示例侧用 `set_multicast_interface("127.0.0.1")` / `enable_udp_mcast(group, port, "127.0.0.1")` 显式锁定回环；库默认仍走内核选路，跨机能力不受影响（见 §4 分层原则）。

@@ -48,4 +48,14 @@ if(TARGET mylib_message_node)
     target_link_libraries(test_message_fragment PRIVATE mylib_runtime)
     target_compile_definitions(test_message_fragment PRIVATE MYLIB_NODE_ENABLED)
     add_test(NAME test_message_fragment COMMAND test_message_fragment)
+
+    # T10 set_multicast_interface 行为钉子单测（debug::test 框架）
+    mylib_add_executable(
+        NAME test_udp_mcast_transport
+        SOURCES test_udp_mcast_transport.cpp
+        DEPENDS message_node debug_test network
+    )
+    target_link_libraries(test_udp_mcast_transport PRIVATE mylib_runtime)
+    target_compile_definitions(test_udp_mcast_transport PRIVATE MYLIB_NODE_ENABLED)
+    add_test(NAME test_udp_mcast_transport COMMAND test_udp_mcast_transport)
 endif()

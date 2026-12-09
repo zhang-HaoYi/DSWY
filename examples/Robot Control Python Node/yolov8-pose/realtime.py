@@ -22,7 +22,7 @@ r3 起帧循环为**异步双阶段管线**：采集/输出/显示留在主线�
                                   三维坐标 xyz，供控制台与增强通道传输，C8）]
                   ──out_q──> 主线程：FPS EMA（按 read 时刻）→ 格式化控制台行 + realtime_tracks.jsonl
                               增强通道（rtv2.0：首行 header 懒写一次 + 每帧一行 frame，
-                              frame 行只有 i/t/c/w 四字段，目标 3D 为一等公民 k=[x,y,z,conf]）
+                              frame 行有 i/t/c/w/l 五字段（l 为红点行），目标 3D 一等公民 k=[x,y,z,conf]）
                               → --record 契约 v2.0 JSONL → 深度显示灰度映射（src.depth3d）
                               → cv2 双窗口（RGB 叠加 + 深度上色），ESC/q 退出
 
@@ -116,6 +116,7 @@ import yaml  # noqa: E402
 import src.depth3d as depth3d  # noqa: E402  —— 纯 numpy 深度三维/显示映射（C4 序列之后）
 import src.io_schema as io  # noqa: E402
 import src.keypoint_schema as schema  # noqa: E402
+import src.laser_detector as laser_detector  # noqa: E402  —— 红点（激光光点）检测（纯 numpy+cv2）
 import src.postprocess as pp  # noqa: E402
 import src.safety as safety_mod  # noqa: E402
 import src.temporal as temporal_mod  # noqa: E402  —— 只 import 复用 box_iou 纯函数（C1）
@@ -135,7 +136,7 @@ DEFAULT_ONNX: Final[Path] = PROJECT_ROOT / "runs" / "2026-11-90" / "export" / "b
 #: 增强通道输出文件名默认值（cwd 下；验收时用 --tracks-out 指到临时目录）
 TRACKS_OUT_DEFAULT: Final[str] = "realtime_tracks.jsonl"
 #: 增强通道协议版本（rtv2.0 = 极简帧行 + 头信息只说一次 + 3D 一等公民；
-#: header 行以 ``hdr`` 键为标志，frame 行只含 i/t/c/w 四字段。契约 v2.0 走 --record 通道，C7 两者不混）
+#: header 行以 ``hdr`` 键为标志，frame 行含 i/t/c/w/l 五字段（l 为红点行）。契约 v2.0 走 --record 通道，C7 两者不混）
 TRACKS_PROTO: Final[str] = "rtv2.0"
 #: header 行的通道标识（短码，全局只说一次）
 TRACKS_CH: Final[str] = "enhanced"
@@ -1106,11 +1107,12 @@ def build_tracks_line(frame: Frame, doc: io.FrameDocument,
                       rec_by_box: dict[tuple[float, ...], io.TargetRecord],
                       fps: float | None,
                       kp_xyzs: Sequence[tuple[float, float, float] | None],
-                      crop_xyzs: Sequence[tuple[float, float, float] | None]
+                      crop_xyzs: Sequence[tuple[float, float, float] | None],
+                      laser: "tuple[float, float, tuple[float, float, float] | None] | None" = None
                       ) -> dict[str, Any]:
-    """realtime_tracks.jsonl 的一个 **frame 行**（rtv2.0，每帧一行，只有 4 字段）。
+    """realtime_tracks.jsonl 的一个 **frame 行**（rtv2.0，每帧一行，5 字段）。
 
-    帧行极简：``{i, t, c, w}`` —— 能推导的一律不落盘（frame_id 由 i 推、
+    帧行极简：``{i, t, c, w, l}`` —— 能推导的一律不落盘（frame_id 由 i 推、
     n_weeds 由 len(w) 推、fps 由相邻 t 推、veto_stats/metadata 全删）；全局
     不变量上移 header（协议版本/通道/坐标系/内参/标定/veto 码表）。3D 为一等公民：
     杂草关键点 ``k=[x,y,z,conf]``、作物中心 ``k=[x,y,z]``，坐标为 header.coord 定义的
@@ -1122,6 +1124,10 @@ def build_tracks_line(frame: Frame, doc: io.FrameDocument,
       无则 null）、``v``（veto 短码数组，释义查 header.veto；[]/缺省=可作业）。
     * 作物 ``c[]``：``id``、``cls``、``box``（像素 xyxy）、``k``（三维中心 [x,y,z]，
       无深度/盒不可用 → null）、``n``（累计出现帧数）、``lost``（连续丢失帧数）。
+    * 红点 ``l``（每帧恒在，下游好解析）：``p``=[u,v]（像素中心，1 位小数），
+      ``k``=[x,y,z]（协议系米，由 ``_proto_pt`` 重排；无深度/未检测到 → [null,null,null]）。
+      未检测到红点时整条为 ``{"p":null,"k":[null,null,null]}``；不混进 ``w[]``、
+      不计入 ``n_weed`` 统计。
 
     数值精度：``x,y,z`` 保留 3 位小数、``conf`` 保留 6 位、``off/dp`` 米 3 位、``t`` 毫秒。
     ★ C6：杂草条目无任何时序 id 字段；★ C7：本通道不构造 v2.0 字段
@@ -1158,11 +1164,22 @@ def build_tracks_line(frame: Frame, doc: io.FrameDocument,
             "dp": dp_m,
             "v": _proto_veto(rec.veto_reasons),
         })
+    # 红点帧行字段 l：laser=(u, v, xyz_mm|None)，xyz_mm 来自 gate 阶段 depth_ctx.point3d。
+    # 无深度/采样失败 → k 三分量为 null；未检测到红点 → p=null、k 三分量 null。
+    if laser is None:
+        laser_line = {"p": None, "k": [None, None, None]}
+    else:
+        lu, lv, laser_xyz = laser
+        laser_line = {
+            "p": [round(float(lu), 1), round(float(lv), 1)],
+            "k": _proto_pt(laser_xyz) if laser_xyz is not None else [None, None, None],
+        }
     return {
         "i": int(frame.frame_index),
         "t": round(float(doc.timestamp), 3),
         "c": crops,
         "w": weeds,
+        "l": laser_line,
     }
 
 
@@ -1171,13 +1188,25 @@ def build_tracks_line(frame: Frame, doc: io.FrameDocument,
 # ---------------------------------------------------------------------------
 WIN_RGB: Final[str] = "realtime_rgb"
 WIN_DEPTH: Final[str] = "realtime_depth"
+#: 红点「口」字标记半边长（像素）：方框边长 = 2*LASER_MARK_HALF；可调。
+LASER_MARK_HALF: Final[int] = 12
+#: 红点「口」字标记四边中点垂直短横线的半长（像素）；可调。
+LASER_MARK_TICK: Final[int] = 4
+#: 红点「口」字标记颜色（BGR）：亮红底 + 黄色描边在深色背景最显眼。
+LASER_MARK_COLOR: Final[tuple[int, int, int]] = (0, 255, 255)
 
 
 def draw_rgb_overlay(color_bgr: np.ndarray, doc: io.FrameDocument,
                      snaps: Sequence["CropTrackSnapshot"],
                      rec_by_box: dict[tuple[float, ...], io.TargetRecord],
-                     fps: float | None) -> np.ndarray:
-    """RGB 帧 + 轻量 ASCII 叠加（保护作物框+crop_id+类名；杂草框+中心+关键点）。"""
+                     fps: float | None,
+                     laser: "tuple[float, float, Any] | None" = None) -> np.ndarray:
+    """RGB 帧 + 轻量 ASCII 叠加（保护作物框+crop_id+类名；杂草框+中心+关键点）。
+
+    ``laser`` 为 gate 阶段算好的 (u, v, xyz_mm|None)（第三项本函数不读），命中时在质心处画
+    「口」字方框 + 四边中点各一条垂直于边的短横线（靶心框，BGR 亮黄）；未检测到
+    （None）时不画。新增可选参数带默认值，兼容既有调用点。
+    """
     canvas = color_bgr.copy()
     h, w = int(canvas.shape[0]), int(canvas.shape[1])
     fps_txt = "--" if fps is None else f"{fps:.1f}"
@@ -1203,6 +1232,22 @@ def draw_rgb_overlay(color_bgr: np.ndarray, doc: io.FrameDocument,
         if rec.kp is not None:
             kx, ky = int(round(float(rec.kp[0]))), int(round(float(rec.kp[1])))
             cv2.circle(canvas, (min(max(kx, 0), w - 1), min(max(ky, 0), h - 1)), 4, color, -1)
+    # 红点（激光光点）：「口」字方框 + 四边中点垂直于边的短横线（靶心框）。
+    if laser is not None:
+        lu, lv = int(round(float(laser[0]))), int(round(float(laser[1])))
+        half, tick = LASER_MARK_HALF, LASER_MARK_TICK
+        x1, x2 = lu - half, lu + half
+        y1, y2 = lv - half, lv + half
+        # 四条边
+        cv2.line(canvas, (x1, y1), (x2, y1), LASER_MARK_COLOR, 2)
+        cv2.line(canvas, (x2, y1), (x2, y2), LASER_MARK_COLOR, 2)
+        cv2.line(canvas, (x2, y2), (x1, y2), LASER_MARK_COLOR, 2)
+        cv2.line(canvas, (x1, y2), (x1, y1), LASER_MARK_COLOR, 2)
+        # 四边中点各一条垂直于边的短横线
+        cv2.line(canvas, (lu, y1 - tick), (lu, y1 + tick), LASER_MARK_COLOR, 2)
+        cv2.line(canvas, (lu, y2 - tick), (lu, y2 + tick), LASER_MARK_COLOR, 2)
+        cv2.line(canvas, (x1 - tick, lv), (x1 + tick, lv), LASER_MARK_COLOR, 2)
+        cv2.line(canvas, (x2 - tick, lv), (x2 + tick, lv), LASER_MARK_COLOR, 2)
     return canvas
 
 
@@ -1391,7 +1436,7 @@ def run_frame_loop(
                   f"（{item['stage']}）{type(exc).__name__}: {exc}（隔离跳过）",
                   file=sys.stderr, flush=True)
             return False
-        frame, t_frame, doc, snaps, rec_by_box, kp_xyzs, crop_xyzs = item
+        frame, t_frame, doc, snaps, rec_by_box, kp_xyzs, crop_xyzs, laser = item
 
         # ---- FPS（EMA 平滑；按 read 时刻，与同步口径一致）----
         if last_ts is not None:
@@ -1412,14 +1457,14 @@ def run_frame_loop(
                 print(format_weed_line(rec, kp_xyz=kp_xyz))
 
         # ---- realtime_tracks.jsonl（增强通道 rtv2.0：header 懒写一次
-        #      + 每帧一行 frame；常量字段只进 header，frame 行只 i/t/c/w，目标 3D k）----
+        #      + 每帧一行 frame；常量字段只进 header，frame 行 i/t/c/w/l（l 为红点行），目标 3D k）----
         if not header_written:
             header = build_tracks_header(frame, str(doc.backend), str(doc.weights))
             tracks_fh.write(json.dumps(header, ensure_ascii=False))
             tracks_fh.write("\n")
             header_written = True
         line = build_tracks_line(frame, doc, snaps, rec_by_box, fps_display,
-                                 kp_xyzs, crop_xyzs)
+                                 kp_xyzs, crop_xyzs, laser)
         tracks_fh.write(json.dumps(line, ensure_ascii=False))
         tracks_fh.write("\n")
         # ---- --record：契约 v2.0 原样 JSONL（C7；FrameDocument.to_dict 不扩展）----
@@ -1432,7 +1477,7 @@ def run_frame_loop(
         # ---- 双窗口显示（--no-display 关；ESC/q 优雅退出）----
         if display_on:
             try:
-                canvas = draw_rgb_overlay(frame.color, doc, snaps, rec_by_box, fps_display)
+                canvas = draw_rgb_overlay(frame.color, doc, snaps, rec_by_box, fps_display, laser)
                 if not show_windows(canvas, frame):
                     print("[realtime] 用户按键退出（ESC/q）")
                     return True
@@ -1540,10 +1585,26 @@ def run_frame_loop(
                     # 构建/查询 DepthContext）----
                     kp_xyzs = compute_kp_xyz(doc, depth_ctx)
                     crop_xyzs = compute_crop_xyzs(snaps, depth_ctx)
+
+                    # ---- 红点（激光光点）检测 + 相机系三维坐标（gate 阶段算好，随
+                    # 结果项回主线程）：detect_laser 用 LAB a 通道抗过曝，返回
+                    # (u, v, score)；命中时 depth_ctx.point3d 拿 XYZ(mm)（无深度/
+                    # 采样失败 → None），主线程 _proto_pt 重排为协议系米并写帧行 l。
+                    # 检测异常隔离在本帧内，不让红点功能拖垮整条跟踪管线。----
+                    laser: "tuple[float, float, tuple[float, float, float] | None] | None" = None
+                    try:
+                        laser_hit = laser_detector.detect_laser(frame.color)
+                        if laser_hit is not None:
+                            lu, lv, _score = laser_hit
+                            laser_xyz = (depth_ctx.point3d(lu, lv)
+                                         if depth_ctx is not None else None)
+                            laser = (lu, lv, laser_xyz)
+                    except Exception:  # noqa: BLE001 —— 红点检测失败按未检测到降级
+                        laser = None
                 except Exception as exc:  # noqa: BLE001 —— 单帧失败隔离（同 infer 口径），不杀线程
                     _put(out_q, {"error": exc, "stage": "gate", "frame": frame})
                     continue
-                _put(out_q, (frame, t_frame, doc, snaps, rec_by_box, kp_xyzs, crop_xyzs))
+                _put(out_q, (frame, t_frame, doc, snaps, rec_by_box, kp_xyzs, crop_xyzs, laser))
         except Exception as exc:  # noqa: BLE001 —— 外层兜底（修复项1）：
             # 含 tracker 构造在内的 per-frame try **之外**的异常若不接住，本线程
             # 消失 → 主线程 in_q.put 永久阻塞，且汇总处 gate_state["crop_tracker"]

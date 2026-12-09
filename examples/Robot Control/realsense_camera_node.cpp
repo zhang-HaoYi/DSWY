@@ -17,8 +17,24 @@
 //   一律以非零退出码结束，交由 --run 的存活探测判失败并整条链 failfast 中止，
 //   不降级常驻。设备不可读时先用 enumerate_realsense_devices 给出可读提示。
 //
-// 带宽防线（D11）：depth/cloud 默认 stride=8 降采样 + 10Hz 节流，image 默认 5Hz；
-//   默认档位按 logs/run3_t3_*.log 实测丢弃率定档，口径记在 README §5.4。
+// 带宽防线（D11）：depth 默认 stride=8 降采样，与 image 共用 image_rate_hz
+//   频率变量（默认 27Hz，--rate 为其别名），depth 与彩色实时视频流同频对齐；
+//   cloud 走独立定时器默认 5Hz（--cloud-rate 可调，上限钳到 image_rate_hz）。
+//   逐帧 TX 探针默认 quiet 静默，--verbose 恢复全量；RX 由外部 GUI 消费方
+//   与 transport 的 rx_fragments 统计取证，本节点不再自订阅回环。
+//   [check] 抽样与 [timer]/[frag]/[probe] 周期统计保留。
+//
+// image 回调开销治理（T7 实现轮；真机取证 image 设定 27Hz 实测仅 4.59~12.93Hz，
+//   隔离实验 depth/cloud 降到 1Hz 后 image 仍 5.56Hz、单拍墙钟约 180ms）：
+//   一是缓冲复用（容量足够不再每帧 resize），二是连续内存整块单次 memcpy
+//   （非连续才回退逐行），三是指纹改按需计算。
+//   指纹仅 TX 侧按需计算：quiet 档不算、不 push，--verbose 档才算并随
+//   log_tx 输出 hash；RX 侧指纹比对交外部消费方，本节点不自收。
+//   [probe] 统计行显式标注当前档位是否算指纹，避免把跳过读成假失败。
+//
+// 点云与深度解耦：depth 定时器每拍缓存一份全分辨率深度快照（含匹配内参与降采样图），
+//   cloud 独立定时器复用该快照做反投影，自己不调 get_depth_image，
+//   避免第二个取帧者与 depth 定时器抢帧、导致 depth 掉帧或两者取到不同帧。
 //
 // 退出码：0 正常收尾；1 设备/网络/标定断言失败。
 // ==============================================================================
@@ -42,6 +58,8 @@
 
 #include "CV/camera/realsense_camera.h"         // PIMPL，零 SDK 泄漏（D13）
 #include "engine/core/depth_backproject_cv.h"   // 米制深度 -> 点云（CV 内参重载）
+
+#include <opencv2/imgcodecs.hpp>                // cv::imencode：image JPEG q90 压缩
 
 #include <algorithm>   // std::find（序列号在枚举结果里定位）
 #include <array>
@@ -82,12 +100,20 @@ struct node_options {
     std::string serial;                 ///< 非空则改用序列号重载（长期运行推荐）
     int fps = 30;                       ///< 帧率
     int stride = 8;                     ///< depth/cloud 降采样步长（1 = 全分辨率）
-    double rate_hz = 10.0;              ///< depth/cloud 发布频率（D11 节流）
-    double image_rate_hz = 5.0;         ///< 彩色 image 发布频率（D11 节流）
+    double cloud_rate_hz = 5.0;         ///< cloud 独立定时器频率（与 depth 解耦，不得高于 image_rate_hz）
+    double image_rate_hz = 27.0;        ///< image 与 depth 共用的发布频率（D11 节流，默认 27Hz）
     float max_range = 8.0f;             ///< 超过该距离按无效 0.0f 处理（米）
     long duration_sec = 0;              ///< 到时自动退出（0 = 直到 shutdown 话题）
-    bool quiet = false;                 ///< 抑制逐帧 TX/RX 日志
+    bool quiet = true;                  ///< 默认静默逐帧 TX/RX 探针（用户裁定消日志洪水）
+    bool verbose = false;               ///< 恢复逐帧 TX/RX 全量输出
     bool show_help = false;             ///< 打印参数表后退出（退出码 0）
+    /**
+     * 组播出口/入组接口（默认回环）：显式绑定，不依赖内核默认路由选路。
+     * 本机同时有以太网与 WLAN 且 metric 相同时，内核不保证选回环，组播会
+     * 直接落到物理网卡进入局域网；TTL=1 只阻止跨路由转发，不阻止上局域网。
+     * 传物理网卡地址即可恢复跨机收流。
+     */
+    std::string mcast_if = "127.0.0.1";
 };
 
 /// 打印参数表后由 main 退出（退出码 0，不起节点、不联网、不碰相机）
@@ -95,8 +121,8 @@ void print_usage() {
     log_line("realsense_camera_node（RealSense 深度相机官方包，3 期 T3）用法");
     log_line("用法: realsense_camera_node.exe [--help] [--device <索引>] "
              "[--serial <序列号>] [--fps <帧率>] [--stride <步长>]");
-    log_line("      [--rate <Hz>] [--image-rate <Hz>] [--max-range <米>] "
-             "[--duration <秒>] [--quiet]");
+    log_line("      [--rate <Hz>] [--cloud-rate <Hz>] [--image-rate <Hz>] [--max-range <米>] "
+             "[--duration <秒>] [--quiet] [--verbose] [--mcast-if <IP>]");
     log_line("");
     log_line("参数:");
     log_line("  --help                打印本用法后退出（退出码 0，不联网不起节点）");
@@ -105,11 +131,17 @@ void print_usage() {
     log_line("                        索引随 USB 口与上下电顺序变化，序列号恒定）");
     log_line("  --fps <帧率>          帧率，默认 30");
     log_line("  --stride <步长>       depth/cloud 降采样步长，默认 8（1 = 全分辨率）");
-    log_line("  --rate <Hz>           depth/cloud 发布频率，默认 10");
-    log_line("  --image-rate <Hz>     彩色 image 发布频率，默认 5");
+    log_line("  --rate <Hz>           --image-rate 的别名：depth/image 共用频率，默认 27");
+    log_line("  --cloud-rate <Hz>     cloud 独立定时器频率，默认 5（不得高于 --image-rate）");
+    log_line("  --image-rate <Hz>     image 与 depth 共用的发布频率，默认 27");
     log_line("  --max-range <米>      超过该距离按无效 0.0f 处理（与点云过滤同口径），默认 8.0");
     log_line("  --duration <秒>       到时自动退出（0 = 直到收到 shutdown 话题）");
-    log_line("  --quiet               抑制逐帧 TX/RX 日志（保留周期统计）");
+    log_line("  --quiet               默认已开启：抑制逐帧 TX 探针（保留周期统计）");
+    log_line("                        该档位 TX 跳过指纹，[probe] 行会标注；RX 由外部消费方取证");
+    log_line("  --verbose             恢复逐帧 TX 全量输出与指纹 hash（覆盖默认 quiet）");
+    log_line("  --mcast-if <IP>       组播出口/入组接口，默认 127.0.0.1（回环，流量不上局域网）");
+    log_line("                        本机多网卡时内核不保证选回环，故显式绑定；传物理网卡");
+    log_line("                        地址（如 192.168.10.188）可恢复跨机收流");
     log_line("  未知参数: 忽略（与 sim_robot_node 同口径）");
     log_line("深度口径: 库直出米（无效 0.0f，判据 z > 0），对齐彩色默认开，节点不做换算；");
     log_line("红外两路不发布；话题名见 exe 旁 config/robot_control.json 的 topics 段。");
@@ -124,6 +156,9 @@ void parse_args(int argc, char** argv, node_options& opt) {
             opt.show_help = true;
         } else if (a == "--quiet") {
             opt.quiet = true;
+        } else if (a == "--verbose") {
+            opt.verbose = true;
+            opt.quiet = false;
         } else if (has_next && a == "--device") {
             opt.device = std::atoi(argv[++i]);
         } else if (has_next && a == "--serial") {
@@ -133,13 +168,17 @@ void parse_args(int argc, char** argv, node_options& opt) {
         } else if (has_next && a == "--stride") {
             opt.stride = std::atoi(argv[++i]);
         } else if (has_next && a == "--rate") {
-            opt.rate_hz = std::strtod(argv[++i], nullptr);
+            opt.image_rate_hz = std::strtod(argv[++i], nullptr);
+        } else if (has_next && a == "--cloud-rate") {
+            opt.cloud_rate_hz = std::strtod(argv[++i], nullptr);
         } else if (has_next && a == "--image-rate") {
             opt.image_rate_hz = std::strtod(argv[++i], nullptr);
         } else if (has_next && a == "--max-range") {
             opt.max_range = std::strtof(argv[++i], nullptr);
         } else if (has_next && a == "--duration") {
             opt.duration_sec = std::strtol(argv[++i], nullptr, 10);
+        } else if (has_next && a == "--mcast-if") {
+            opt.mcast_if = argv[++i];
         }
     }
 }
@@ -161,7 +200,8 @@ std::string hex32(std::uint32_t v) {
     return std::string(b);
 }
 
-/// 近期发布帧指纹环：RX 侧按 seq + 指纹比对，命中即证明该帧就是刚发出去的那帧
+/// 近期发布帧指纹队列：TX 侧保存 seq + 指纹，供 --verbose 档逐帧 log_tx 取证比对
+/// 移除自订阅后本节点不再做 RX 侧 match，指纹只入队不外查，外部消费方自行核对
 class tx_fingerprint_ring {
 public:
     void push(std::uint32_t seq, std::uint32_t hash) {
@@ -169,15 +209,6 @@ public:
         buf_[head_ % buf_.size()] = {seq, hash};
         ++head_;
         if (count_ < buf_.size()) ++count_;
-    }
-
-    bool match(std::uint32_t seq, std::uint32_t hash) const {
-        std::lock_guard<std::mutex> lock(mtx_);
-        for (std::size_t i = 0; i < count_; ++i) {
-            const auto& e = buf_[(head_ - count_ + i) % buf_.size()];
-            if (e.first == seq && e.second == hash) return true;
-        }
-        return false;
     }
 
 private:
@@ -224,17 +255,21 @@ int main(int argc, char** argv) {
     }
 
     if (opt.stride < 1) opt.stride = 1;
-    if (opt.rate_hz <= 0.0) opt.rate_hz = 1.0;
     if (opt.image_rate_hz <= 0.0) opt.image_rate_hz = 1.0;
+    // cloud 与 depth 解耦后可独立降频，但不得高于共用频率（超了就钳回，避免抢拍）
+    if (opt.cloud_rate_hz <= 0.0) opt.cloud_rate_hz = 1.0;
+    if (opt.cloud_rate_hz > opt.image_rate_hz) opt.cloud_rate_hz = opt.image_rate_hz;
     if (opt.max_range < 0.0f) opt.max_range = 0.0f;
 
     char banner[512];
     std::snprintf(banner, sizeof(banner),
                   "realsense_camera_node 启动 device=%d serial=%s fps=%d stride=%d "
-                  "rate=%.1fHz image_rate=%.1fHz max_range=%.1fm duration=%lds",
+                  "depth_image_rate=%.1fHz(共用,--rate 同义) cloud_rate=%.1fHz "
+                  "max_range=%.1fm duration=%lds mode=%s mcast_if=%s",
                   opt.device, opt.serial.empty() ? "(未指定)" : opt.serial.c_str(),
-                  opt.fps, opt.stride, opt.rate_hz, opt.image_rate_hz,
-                  static_cast<double>(opt.max_range), opt.duration_sec);
+                  opt.fps, opt.stride, opt.image_rate_hz, opt.cloud_rate_hz,
+                  static_cast<double>(opt.max_range), opt.duration_sec,
+                  opt.quiet ? "quiet" : "verbose", opt.mcast_if.c_str());
     log_info(banner);
 
     // ---- 配置（缺失/解析失败 → 全默认，不报错）----
@@ -376,15 +411,15 @@ int main(int argc, char** argv) {
     auto rgb_node = message::node::node_handle::create(
         "realsense_camera_node_rgb", "127.0.0.1", 0);
 
-    depth_node->enable_multicast_discovery(cfg.multicast_group, cfg.multicast_port);
-    cloud_node->enable_multicast_discovery(cfg.multicast_group, cfg.multicast_port);
-    rgb_node->enable_multicast_discovery(cfg.multicast_group, cfg.multicast_port);
-    log_info("三节点已创建并加入组播发现: realsense_camera_node_depth / "
-             "realsense_camera_node_cloud / realsense_camera_node_rgb");
+    log_info("三节点已创建（不启用组播发现，无自订阅探针）: realsense_camera_node_depth / "
+             "realsense_camera_node_cloud / realsense_camera_node_rgb，"
+             "组播接口=" + opt.mcast_if);
 
-    if (!depth_node->enable_udp_mcast(cfg.multicast_group, cfg.multicast_port)) {
+    if (!depth_node->enable_udp_mcast(cfg.multicast_group, cfg.multicast_port,
+                                      opt.mcast_if)) {
         log_line(now_stamp() +
-                 " [ERR] 组播载荷 transport 启用失败（端口被占？），三路话题不可用");
+                 " [ERR] 组播载荷 transport 启用失败（端口被占或 --mcast-if 无效？），"
+                 "三路话题不可用");
         return 1;
     }
     auto mcast = depth_node->get_mcast_transport();
@@ -392,7 +427,7 @@ int main(int argc, char** argv) {
         log_line(now_stamp() + " [ERR] get_mcast_transport() 为空，三路话题不可用");
         return 1;
     }
-    log_info("组播载荷 transport 已启用（三路发布与 RX 探针共用）: " +
+    log_info("组播载荷 transport 已启用（三路发布共用，RX 由外部消费方取证）: " +
              cfg.multicast_group + ":" + std::to_string(cfg.multicast_port));
 
     // ---- 发布者（depth/cloud 走既有数据桥话题，image 走 T3 新增话题，红外不发）----
@@ -404,91 +439,12 @@ int main(int argc, char** argv) {
     auto camera_info_pub =
         depth_node->advertise_typed<nlohmann::json>(cfg.topic_camera_info, mcast);
 
-    // ---- RX 探针（同进程三节点环形互订，给出三话题 RX 计数与载荷指纹比对）----
-    // 图像话题没有 GUI 侧消费方（方案 §3: 不做 GUI 端 RGB 回填），故在本进程内
-    // 用另一个 node_handle 订阅，走真实组播收包路径计数；depth/cloud 另有 rocore
-    // 数据桥的跨进程 RX 计数互证（README §5.4）。
+    // ---- TX 指纹环（--verbose 档随发布入队，供外部消费方核对载荷未被改动）----
+    // 指纹只入不外查：RX 侧比对由外部 GUI 消费方与 transport 的 rx_fragments 统计承担，
+    // 本节点不自订阅任何数据话题，也就不再有 RX 计数与 tx_match 自证。
     tx_fingerprint_ring depth_ring;
     tx_fingerprint_ring cloud_ring;
     tx_fingerprint_ring image_ring;
-    std::atomic<std::uint64_t> rx_depth{0};
-    std::atomic<std::uint64_t> rx_cloud{0};
-    std::atomic<std::uint64_t> rx_image{0};
-    std::atomic<std::uint64_t> rx_match_depth{0};
-    std::atomic<std::uint64_t> rx_match_cloud{0};
-    std::atomic<std::uint64_t> rx_match_image{0};
-
-    auto probe_image_sub = depth_node->subscribe_typed<image_msg>(
-        cfg.topic_image_realsense,
-        [&](const image_msg& m) {
-            ++rx_image;
-            const std::uint32_t h = fnv1a32(m.data.data(), m.data.size());
-            const bool ok = image_ring.match(m.seq, h);
-            if (ok) ++rx_match_image;
-            if (!opt.quiet) {
-                char b[320];
-                std::snprintf(b, sizeof(b),
-                              "{\"seq\":%u,\"w\":%u,\"h\":%u,\"ch\":%u,\"bytes\":%zu,"
-                              "\"hash\":\"%s\",\"tx_match\":%s}",
-                              m.seq, m.width, m.height, m.channels, m.data.size(),
-                              hex32(h).c_str(), ok ? "true" : "false");
-                log_rx(cfg.topic_image_realsense, "realsense_camera_node_rgb", b);
-            }
-        },
-        mcast);
-
-    auto probe_depth_sub = cloud_node->subscribe_typed<depth_msg>(
-        cfg.topic_depth,
-        [&](const depth_msg& m) {
-            const std::uint64_t n = ++rx_depth;
-            const std::uint32_t h = fnv1a32(m.data.data(), m.data.size() * sizeof(float));
-            const bool ok = depth_ring.match(m.seq, h);
-            if (ok) ++rx_match_depth;
-            if (!opt.quiet && (m.seq % 10 == 0 || n <= 2)) {
-                char b[320];
-                std::snprintf(b, sizeof(b),
-                              "{\"seq\":%u,\"w\":%u,\"h\":%u,\"unit\":\"m\","
-                              "\"bytes\":%zu,\"hash\":\"%s\",\"tx_match\":%s}",
-                              m.seq, m.width, m.height,
-                              m.data.size() * sizeof(float), hex32(h).c_str(),
-                              ok ? "true" : "false");
-                log_rx(cfg.topic_depth, "realsense_camera_node_depth", b);
-            }
-        },
-        mcast);
-
-    auto probe_cloud_sub = rgb_node->subscribe_typed<cloud_msg>(
-        cfg.topic_pointcloud,
-        [&](const cloud_msg& m) {
-            const std::uint64_t n = ++rx_cloud;
-            const std::uint32_t h = fnv1a32(m.xyz.data(), m.xyz.size() * sizeof(float));
-            const bool ok = cloud_ring.match(m.seq, h);
-            if (ok) ++rx_match_cloud;
-            if (!opt.quiet && (m.seq % 10 == 0 || n <= 2)) {
-                char b[320];
-                std::snprintf(b, sizeof(b),
-                              "{\"seq\":%u,\"points\":%u,\"bytes\":%zu,"
-                              "\"hash\":\"%s\",\"tx_match\":%s}",
-                              m.seq, m.width, m.xyz.size() * sizeof(float),
-                              hex32(h).c_str(), ok ? "true" : "false");
-                log_rx(cfg.topic_pointcloud, "realsense_camera_node_cloud", b);
-            }
-        },
-        mcast);
-
-    // camera_info RX 探针：同进程互订走真实组播收包路径，给 1Hz 内参到达计数
-    // 与字段取证（首 2 条全打，之后每 60 条抽一条，与 depth 探针抽样同口径）
-    std::atomic<std::uint64_t> rx_camera_info{0};
-    auto probe_info_sub = depth_node->subscribe_typed<nlohmann::json>(
-        cfg.topic_camera_info,
-        [&](const nlohmann::json& m) {
-            const std::uint64_t n = ++rx_camera_info;
-            if (n <= 2 || n % 60 == 0) {
-                log_rx(cfg.topic_camera_info, "realsense_camera_node_depth",
-                       m.dump());
-            }
-        },
-        mcast);
 
     // shutdown 话题：主程序退出时本节点收尾（与 sim_robot_node 同口径）
     std::atomic<bool> quit{false};
@@ -499,20 +455,36 @@ int main(int argc, char** argv) {
             quit.store(true);
         });
 
-    log_info("RX 探针已就位: depth(由 cloud 节点订) / cloud(由 rgb 节点订) / "
-             "image(由 depth 节点订)，均为同进程真实组播收包路径");
-
     // ---- 定时发布（D11 节流）----
     std::atomic<std::uint32_t> seq{0};
+    std::atomic<std::uint32_t> cloud_seq{0};   ///< 点云独立序号（与 depth 序号解耦）
     std::atomic<std::uint64_t> tx_depth{0};
     std::atomic<std::uint64_t> tx_cloud{0};
     std::atomic<std::uint64_t> tx_image{0};
     std::atomic<std::uint64_t> skip_depth{0};
+    std::atomic<std::uint64_t> skip_cloud{0};
     std::atomic<std::uint64_t> skip_image{0};
     std::atomic<std::uint64_t> unit_reject{0};
+    std::atomic<bool> jpeg_err_logged{false};   ///< JPEG 编码失败限流：只打一次 [ERR]
 
-    // 采集一次 -> 同一帧同时出 depth 与 cloud，保证「同帧」可比对
-    runtime::periodic_timer dc_timer(opt.rate_hz, [&]() {
+    // ---- 深度快照（点云异步解耦的桥）----
+    // 取帧语义核实：get_depth_image / get_color_image 每次加锁从基类缓存深拷贝返回，
+    //   不消费任何帧队列，因此第二个取帧者本身不会造成 depth 掉帧；但两次独立取帧
+    //   可能落在不同帧上，故 cloud 仍按本快照复用 depth 那一拍的结果，保证点云与
+    //   最近一次 depth 发布同源，且 depth 定时器不被点云计算拖慢。
+    struct DepthSnapshot {
+        cv::Mat depth_full;                ///< 全分辨率深度（CV_32FC1，米）
+        cv::Mat downsampled;               ///< 与 depth 话题同口径的降采样图（供 [check] 抽样）
+        CV::CameraIntrinsics intrinsics;   ///< 与 depth_full 尺寸匹配的内参
+        std::uint32_t seq = 0;             ///< 产生该快照的 depth 帧序号
+    };
+    std::mutex snapshot_mutex;
+    DepthSnapshot snapshot;
+    bool snapshot_ready = false;
+
+    // depth：每拍只做 取帧 -> 降采样 -> 发布 -> 存快照（点云计算已移出本定时器）
+    // 与 image 共用 image_rate_hz，depth 与实时视频流同频对齐
+    runtime::periodic_timer depth_timer(opt.image_rate_hz, [&]() {
         cv::Mat depth_full;
         if (!cam.get_depth_image(depth_full) || depth_full.empty()) {
             ++skip_depth;
@@ -553,12 +525,69 @@ int main(int argc, char** argv) {
         cv::minMaxLoc(ds, &z_min, &z_max, nullptr, nullptr, mask);
         const int valid_px = cv::countNonZero(mask);
 
-        // ---- cloud 话题：同一帧的全分辨率深度经 engine 反投影（stride 同参）----
+        // 指纹环先入再发：RX 回调可能在 publish 返回前就到达
+        depth_ring.push(dm.seq, fnv1a32(dm.data.data(), dm.data.size() * sizeof(float)));
+
+        depth_pub.publish(dm);
+        ++tx_depth;
+
+        // 存快照供 cloud 定时器复用（不重新取帧，理由见 DepthSnapshot 处取帧语义说明）
+        {
+            std::lock_guard<std::mutex> lock(snapshot_mutex);
+            snapshot.depth_full = depth_full;
+            snapshot.downsampled = ds;
+            snapshot.intrinsics = k;
+            snapshot.seq = dm.seq;
+            snapshot_ready = true;
+        }
+
+        if (!opt.quiet) {
+            const std::size_t dbytes = dm.data.size() * sizeof(float) + 20;
+            char b[512];
+            std::snprintf(b, sizeof(b),
+                          "{\"seq\":%u,\"w\":%u,\"h\":%u,\"unit\":\"m\","
+                          "\"z_min\":%.3f,\"z_max\":%.3f,\"valid\":%d,"
+                          "\"bytes\":%zu,\"frags\":%zu}",
+                          dm.seq, dm.width, dm.height, z_min, z_max, valid_px, dbytes,
+                          (dbytes + message::node::kMaxFragmentBody - 1) /
+                              message::node::kMaxFragmentBody);
+            log_tx(cfg.topic_depth, b);
+        }
+    }, "depth");
+
+    // ---- 点云：独立异步定时器（用户裁定「点云可以不同步，但 py 侧需要实时深度做
+    //      三维门控」；depth 实时性不降，cloud 可独立降频/按需）----
+    // 本定时器只读 depth 那一拍的快照做反投影，绝不自己取帧：
+    // 取帧语义核实——get_depth_image 是「加锁深拷贝基类缓存」，不消费帧队列，
+    // 故第二个取帧者本身不抢帧；但两次独立取帧会落到不同帧，点云就不再与
+    // 最近一次 depth 同源。复用快照同时把反投影开销从 depth 线程移出。
+    runtime::periodic_timer cloud_timer(opt.cloud_rate_hz, [&]() {
+        DepthSnapshot snap;
+        bool ready = false;
+        {
+            std::lock_guard<std::mutex> lock(snapshot_mutex);
+            ready = snapshot_ready;
+            if (ready) snap = snapshot;
+        }
+        if (!ready) {
+            ++skip_cloud;   // 快照未就绪（首拍或 depth 尚未成功出帧）
+            return;
+        }
+        if (snap.depth_full.empty() || snap.depth_full.type() != CV_32FC1) {
+            ++skip_cloud;
+            return;
+        }
+
+        const CV::CameraIntrinsics& k = snap.intrinsics;
+        const cv::Mat& depth_full = snap.depth_full;
+        const cv::Mat& ds = snap.downsampled;
+
+        // ---- cloud 话题：快照的全分辨率深度经 engine 反投影（stride 同参）----
         const std::vector<glm::vec3> pts = engine::core::backproject_depth(
             k, depth_full.ptr<float>(0), depth_full.total(), opt.max_range, opt.stride);
 
         cloud_msg cm;
-        cm.seq = dm.seq;
+        cm.seq = ++cloud_seq;
         cm.width = static_cast<std::uint32_t>(pts.size());
         cm.height = 1;
         cm.xyz.resize(pts.size() * 3);
@@ -573,39 +602,26 @@ int main(int argc, char** argv) {
             cm.xyz[i * 3 + 2] = -pts[i].y;    // 光学下 → 机体系 -Z（+Z 为上）
         }
 
-        // 指纹环先入再发：RX 回调可能在 publish 返回前就到达
-        depth_ring.push(dm.seq, fnv1a32(dm.data.data(), dm.data.size() * sizeof(float)));
         cloud_ring.push(cm.seq, fnv1a32(cm.xyz.data(), cm.xyz.size() * sizeof(float)));
-
-        depth_pub.publish(dm);
         cloud_pub.publish(cm);
-        const auto nd = ++tx_depth;
-        ++tx_cloud;
+        const auto nc = ++tx_cloud;
 
         if (!opt.quiet) {
-            const std::size_t dbytes = dm.data.size() * sizeof(float) + 20;
             const std::size_t cbytes = cm.xyz.size() * sizeof(float) + 12;
             char b[512];
             std::snprintf(b, sizeof(b),
-                          "{\"seq\":%u,\"w\":%u,\"h\":%u,\"unit\":\"m\","
-                          "\"z_min\":%.3f,\"z_max\":%.3f,\"valid\":%d,"
+                          "{\"seq\":%u,\"points\":%u,\"depth_seq\":%u,"
                           "\"bytes\":%zu,\"frags\":%zu}",
-                          dm.seq, dm.width, dm.height, z_min, z_max, valid_px, dbytes,
-                          (dbytes + message::node::kMaxFragmentBody - 1) /
-                              message::node::kMaxFragmentBody);
-            log_tx(cfg.topic_depth, b);
-            std::snprintf(b, sizeof(b),
-                          "{\"seq\":%u,\"points\":%u,\"bytes\":%zu,\"frags\":%zu}",
-                          cm.seq, cm.width, cbytes,
+                          cm.seq, cm.width, snap.seq, cbytes,
                           (cbytes + message::node::kMaxFragmentBody - 1) /
                               message::node::kMaxFragmentBody);
             log_tx(cfg.topic_pointcloud, b);
         }
 
-        // ---- 取证抽样（每 20 帧一次）：点云与同帧 depth + 彩色内参反投影一致 ----
+        // ---- 取证抽样（每 20 帧一次）：点云与同源 depth + 彩色内参反投影一致 ----
         // 修正后口径：发布值=机体系 (z, -x, -y)（见上轴向变换），期望按同一变换由
         // 深度 + 彩色内参推出，逐点核对发布值；同时打印光学系原值供场景-坐标对照。
-        if (nd % 20 == 0) {
+        if (nc % 20 == 0) {
             // 场景-坐标对照抽样：上/中/下三行的首个有效像素（对照“墙在前 x>0、桌面在下 z<0”）；
             // pts 索引=光栅顺序中有效像素的序号（与 backproject_depth 输出同构）。
             const int want[3] = {0, ds.rows / 2, ds.rows - 1};
@@ -638,14 +654,16 @@ int main(int argc, char** argv) {
                                           "[check] cloud 样本 i=%zu (u,v)=(%d,%d) "
                                           "光学=(%.4f,%.4f,%.4f) 发布xyz=(%.4f,%.4f,%.4f) "
                                           "期望机体系=(%.4f,%.4f,%.4f) %s "
-                                          "| K %dx%d == depth %dx%d  intrinsics=color",
+                                          "| K %dx%d == depth %dx%d  intrinsics=color "
+                                          "| depth_seq=%u cloud_seq=%u",
                                           pi, static_cast<int>(u), static_cast<int>(v),
                                           static_cast<double>(p.x), static_cast<double>(p.y),
                                           static_cast<double>(p.z),
                                           static_cast<double>(q[0]), static_cast<double>(q[1]),
                                           static_cast<double>(q[2]), bx, by, bz,
                                           ok ? "OK" : "MISMATCH",
-                                          k.width, k.height, depth_full.cols, depth_full.rows);
+                                          k.width, k.height, depth_full.cols, depth_full.rows,
+                                          snap.seq, cm.seq);
                             log_line(now_stamp() + " " + b);
                             ++checked;
                         }
@@ -654,36 +672,86 @@ int main(int argc, char** argv) {
                 }
             }
         }
-    }, "depth+cloud");
+    }, "cloud");
 
-    // 彩色 image：原始 BGR 字节，全分辨率发布（D11 靠降频，默认 5Hz）
+    // 彩色 image：原始 BGR 字节，全分辨率发布（D11 靠降频，默认 27Hz）
+    // 三处开销治理（T7）：
+    //   一是缓冲复用：im 提到 lambda 外，容量够就不再每帧重分配 921600 B；
+    //   二是整块单次 memcpy：连续内存一次拷完，非连续才回退逐行；
+    //   三是指纹按需：quiet 档不算、不 push，--verbose 档才算（RX 侧同口径，见探针）。
+    // 缓冲复用安全性已核实：publish 走 payload_traits::to_bytes 生成新的字节向量
+    //   （image 特化里 byte_writer::raw 逐字节拷入），transport::publish_binary 再按
+    //   该向量分片发送，均在本调用内同步完成，不持有 im.data 的引用或指针；
+    //   故下一拍覆盖 im.data 不会改动已发出的数据，无需 double-buffer 轮换。
+    image_msg im;
+    std::size_t im_capacity = 0;
     runtime::periodic_timer image_timer(opt.image_rate_hz, [&]() {
         cv::Mat color;
         if (!cam.get_color_image(color) || color.empty()) {
             ++skip_image;
             return;
         }
-        if (!color.isContinuous()) color = color.clone();
+        const bool continuous = color.isContinuous();
 
-        image_msg im;
         im.seq = ++seq;
         im.width = static_cast<std::uint32_t>(color.cols);
         im.height = static_cast<std::uint32_t>(color.rows);
         im.channels = static_cast<std::uint32_t>(color.channels());
         im.step = im.width * im.channels;
-        im.data.resize(static_cast<std::size_t>(im.step) * im.height);
-        for (std::uint32_t r = 0; r < im.height; ++r) {
-            std::memcpy(im.data.data() + static_cast<std::size_t>(r) * im.step,
-                        color.ptr(static_cast<int>(r)), im.step);
+        const std::size_t need = static_cast<std::size_t>(im.step) * im.height;
+        // 仅容量不足时扩容；尺寸不变时不再触碰分配器。
+        // 上帧 jpeg 码流较短会使 size 小于 need，需恢复 size 以承接本帧 memcpy
+        // （容量已够，resize 不触发重分配）。
+        if (im_capacity < need) {
+            im.data.resize(need);
+            im_capacity = need;
+        } else if (im.data.size() != need) {
+            im.data.resize(need);
         }
 
-        const std::uint32_t h = fnv1a32(im.data.data(), im.data.size());
-        image_ring.push(im.seq, h);
+        if (continuous) {
+            // 连续内存：一次拷完（原逐行循环 480 次调用的等价结果）
+            std::memcpy(im.data.data(), color.data, need);
+        } else {
+            // 非连续（含行尾填充/子矩阵）：回退逐行，语义与原来一致
+            for (std::uint32_t r = 0; r < im.height; ++r) {
+                std::memcpy(im.data.data() + static_cast<std::size_t>(r) * im.step,
+                            color.ptr(static_cast<int>(r)), im.step);
+            }
+        }
+
+        // JPEG q90 压缩（T15）：须在 memcpy 之后、hash/probe/publish 之前完成。
+        // 编码成功后 im.data 换成 jpeg 码流、codec=1；宽/高/通道/step 保持原始
+        // 640×480×3 不变，接收端解码回原尺寸后与深度严格逐像素对齐。
+        // 编码失败回退 raw（codec=0，保留原始 BGR 字节），[ERR] 限流只打一次。
+        im.codec = 0;
+        std::vector<unsigned char> jpeg_buf;
+        try {
+            if (cv::imencode(".jpg", color, jpeg_buf,
+                             {cv::IMWRITE_JPEG_QUALITY, 90}) && !jpeg_buf.empty()) {
+                im.data.assign(jpeg_buf.begin(), jpeg_buf.end());
+                im.codec = 1;
+            }
+        } catch (const cv::Exception&) {
+            jpeg_buf.clear();
+        }
+        if (im.codec == 0 && !jpeg_err_logged.exchange(true)) {
+            log_line(now_stamp() + " [ERR] image JPEG 编码失败，回退 raw 原始 BGR（本轮只报一次）");
+        }
+
+        // 指纹按需：quiet 档跳过，--verbose 档才算并随 log_tx 输出 hash。
+        // 编码后计算，哈希覆盖实际发送字节（jpeg 码流或回退的 raw 字节）。
+        std::uint32_t h = 0;
+        if (!opt.quiet) {
+            h = fnv1a32(im.data.data(), im.data.size());
+            image_ring.push(im.seq, h);
+        }
         image_pub.publish(im);
         ++tx_image;
 
         if (!opt.quiet) {
-            const std::size_t bytes = im.data.size() + 20;
+            // 24 字节头（6 个 u32）+ 实际发送字节（jpeg 码流或回退 raw）
+            const std::size_t bytes = im.data.size() + 24;
             char b[320];
             std::snprintf(b, sizeof(b),
                           "{\"seq\":%u,\"w\":%u,\"h\":%u,\"ch\":%u,\"bytes\":%zu,"
@@ -735,11 +803,13 @@ int main(int argc, char** argv) {
     runtime::periodic_timer camera_info_timer(1.0, [&]() { publish_camera_info(); },
                                               "camera_info");
 
-    log_info("定时发布启动: depth/cloud=" + std::to_string(opt.rate_hz) +
-             "Hz stride=" + std::to_string(opt.stride) + "  image=" +
-             std::to_string(opt.image_rate_hz) + "Hz 全分辨率  camera_info=1Hz");
+    log_info("定时发布启动: depth/image 同频=" + std::to_string(opt.image_rate_hz) +
+             "Hz（--rate 为别名） stride=" + std::to_string(opt.stride) + "  cloud=" +
+             std::to_string(opt.cloud_rate_hz) + "Hz 独立异步（复用 depth 快照）  "
+             "image 全分辨率  camera_info=1Hz");
 
-    dc_timer.start();
+    depth_timer.start();
+    cloud_timer.start();
     image_timer.start();
     camera_info_timer.start();
 
@@ -753,6 +823,8 @@ int main(int argc, char** argv) {
 
         if (now - last_peer >= std::chrono::seconds(5)) {
             last_peer = now;
+            // 本节点未启用组播发现，discover_peers 返回空列表（无发现 socket 开销）；
+            // 保留该调用只为诊断口径一致，peer(0) 属预期，RX 由外部消费方取证
             const auto peers = depth_node->discover_peers(0);
             std::string all;
             for (const auto& p : peers) {
@@ -763,25 +835,21 @@ int main(int argc, char** argv) {
 
         if (now - last_stats >= std::chrono::seconds(5)) {
             last_stats = now;
-            char b[512];
+            char b[640];
             std::snprintf(b, sizeof(b),
-                          "[probe] rx depth=%llu (tx_match %llu) "
-                          "cloud=%llu (tx_match %llu) image=%llu (tx_match %llu) | "
-                          "tx depth=%llu cloud=%llu image=%llu skip_depth=%llu "
-                          "skip_image=%llu unit_reject=%llu camera_info_rx=%llu",
-                          static_cast<unsigned long long>(rx_depth.load()),
-                          static_cast<unsigned long long>(rx_match_depth.load()),
-                          static_cast<unsigned long long>(rx_cloud.load()),
-                          static_cast<unsigned long long>(rx_match_cloud.load()),
-                          static_cast<unsigned long long>(rx_image.load()),
-                          static_cast<unsigned long long>(rx_match_image.load()),
+                          "[probe] tx depth=%llu cloud=%llu image=%llu skip_depth=%llu "
+                          "skip_cloud=%llu skip_image=%llu unit_reject=%llu | "
+                          "fingerprint=%s | RX 由外部消费方/transport rx_fragments 取证，"
+                          "本节点不自收",
                           static_cast<unsigned long long>(tx_depth.load()),
                           static_cast<unsigned long long>(tx_cloud.load()),
                           static_cast<unsigned long long>(tx_image.load()),
                           static_cast<unsigned long long>(skip_depth.load()),
+                          static_cast<unsigned long long>(skip_cloud.load()),
                           static_cast<unsigned long long>(skip_image.load()),
                           static_cast<unsigned long long>(unit_reject.load()),
-                          static_cast<unsigned long long>(rx_camera_info.load()));
+                          opt.quiet ? "off(quiet 档不计算指纹)"
+                                    : "on(--verbose 档计算指纹并随 log_tx 输出 hash)");
             log_line(now_stamp() + " " + b);
 
             auto* m = dynamic_cast<message::node::udp_mcast_transport*>(mcast.get());
@@ -791,7 +859,8 @@ int main(int argc, char** argv) {
                     log_line(now_stamp() + " [frag] " + s.format());
                 }
             }
-            log_line(now_stamp() + " [timer] " + dc_timer.stats().format("depth+cloud") +
+            log_line(now_stamp() + " [timer] " + depth_timer.stats().format("depth") +
+                     " | " + cloud_timer.stats().format("cloud") +
                      " | " + image_timer.stats().format("image") +
                      " | " + camera_info_timer.stats().format("camera_info"));
         }
@@ -808,14 +877,11 @@ int main(int argc, char** argv) {
 
     // ---- 收尾：停定时器（join） -> 反注册订阅 -> 关三节点 -> 停相机 -> 关线程池 ----
     log_info("停止定时发布...");
-    dc_timer.stop();
+    depth_timer.stop();
+    cloud_timer.stop();
     image_timer.stop();
     camera_info_timer.stop();
 
-    probe_image_sub.unsubscribe();
-    probe_depth_sub.unsubscribe();
-    probe_cloud_sub.unsubscribe();
-    probe_info_sub.unsubscribe();
     shutdown_sub.unsubscribe();
 
     depth_node->shutdown();
@@ -827,13 +893,10 @@ int main(int argc, char** argv) {
     char b[384];
     std::snprintf(b, sizeof(b),
                   "realsense_camera_node 正常退出 tx depth=%llu cloud=%llu image=%llu "
-                  "rx depth=%llu cloud=%llu image=%llu",
+                  "（RX 由外部消费方取证，本节点不自收）",
                   static_cast<unsigned long long>(tx_depth.load()),
                   static_cast<unsigned long long>(tx_cloud.load()),
-                  static_cast<unsigned long long>(tx_image.load()),
-                  static_cast<unsigned long long>(rx_depth.load()),
-                  static_cast<unsigned long long>(rx_cloud.load()),
-                  static_cast<unsigned long long>(rx_image.load()));
+                  static_cast<unsigned long long>(tx_image.load()));
     log_info(b);
 
     runtime::get_pool().shut_down();

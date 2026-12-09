@@ -581,6 +581,19 @@ public:
     // 关闭所有句柄
     void shutdown();
 
+    // --- 组播能力（T10，均在 MYLIB_NODE_ENABLED 能力门内，未定义时不可见）---
+
+    // UDP 组播载荷通道（§4.4 分片/重组，与 http_transport 并存）；返回是否成功
+    bool enable_udp_mcast(const std::string& group, uint16_t port);
+    // 三参重载（T10）：显式指定出口/入组接口，127.0.0.1 限定本机回环；两参版保持内核选路
+    bool enable_udp_mcast(const std::string& group, uint16_t port,
+                          const std::string& iface_ip);
+    // 取组播载荷 transport（供 advertise_typed/subscribe_typed 的 override 用），未启用返回 nullptr
+    std::shared_ptr<transport> get_mcast_transport() const;
+    // 三参重载（T10）：启用组播发现并指定接口（两参版已在 §8 出现，此处只补重载）
+    void enable_multicast_discovery(const std::string& group, uint16_t port,
+                                    const std::string& iface_ip);
+
 private:
     std::string name_;
     std::shared_ptr<transport> transport_;  // 默认 intra_process
@@ -817,6 +830,7 @@ struct multicast_config {
     uint16_t multicast_port = 11312;
     int announcement_interval_ms = 1000;
     int discovery_timeout_ms = 3000;
+    std::string interface_ip;  // 默认空 = 内核选路；T10 后可在构造时指定出口/入组接口
 };
 
 class multicast_discovery {
@@ -835,6 +849,8 @@ public:
     void set_on_node_lost(std::function<void(const std::string&)> callback);
 };
 ```
+
+**`interface_ip` 说明（T10）**：该字段可在构造 `multicast_config` 时指定，显式绑定组播出口与入组接口（发送侧设 `IP_MULTICAST_IF`、接收侧以其作 `imr_interface`）。默认空串保持通用库原有语义——不限定网卡、由内核按路由选路，跨机发现照旧可用；需要把发现链路限定在本机的调用方（如 Robot Control）显式填 `127.0.0.1`。`node_handle::enable_multicast_discovery(group, port, iface_ip)` 三参重载即把该字段接为入参（两参版保持内核选路，见 §6）。
 
 ### 在 node_handle 中使用
 

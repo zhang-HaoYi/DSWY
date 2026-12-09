@@ -1,0 +1,8 @@
+{
+  "name": "camera_fps_probe",
+  "type": "exe",
+  "entry": "camera_fps_probe.exe",
+  "packages": [
+    { "name": "realsense_camera_node", "args": ["--quiet"] }
+  ]
+}

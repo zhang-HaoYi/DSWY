@@ -4,5 +4,7 @@
   "entry": "node_main.py",
   "python": "3.12",
   "requirements": "requirements.txt",
-  "packages": []
+  "packages": [
+    { "name": "realsense_camera_node", "args": ["--quiet"] }
+  ]
 }

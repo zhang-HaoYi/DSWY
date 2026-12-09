@@ -10,7 +10,7 @@
 //   SDL2 仅作窗口/事件与兼容依赖，不启用 sdl2 原生 UI 路径。
 //
 // ── 事件（方案 §5 风险 2）─────────────────────────────────────────────────────
-//   rhi_ui_context::process_events() 是空实现，事件必须**外部推入**：
+//   rhi_ui_context::process_events() 是空实现，事件必须由外部推入：
 //   window_manager::process_events() 泵 SDL 事件 → 全局监听器 →
 //   rhi_ui_context::dispatch_event() 外推给注册的处理器。
 //
@@ -20,7 +20,7 @@
 //   日志用方案 §4.10 统一格式。
 //
 // ── 自动化冒烟（--smoke [帧数]）─────────────────────────────────────────────
-//   用 SDL_PushEvent 把 鼠标移动/点击/窗口关闭 事件推进**真实事件泵**，
+//   用 SDL_PushEvent 把 鼠标移动/点击/窗口关闭 事件推进真实事件泵，
 //   走与真实点击完全相同的 route → dispatch_event 链路，跑完自动退出（退出码 0），
 //   供无人值守验收；人工点击走的是同一条链路。
 // ==============================================================================
@@ -44,7 +44,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <string>
+#include <vector>
 
 #include "UI/Window/adapter/opengl_window_adapter.h"
 #include "UI/Window/backend/rhi/rhi_ui_context.h"
@@ -81,6 +83,8 @@
     #define NOMINMAX
   #endif
   #include <windows.h>
+  #include <io.h>            // _fileno/_setmode（--help 转发的二进制透传）
+  #include <fcntl.h>         // _O_BINARY
 #endif
 
 namespace {
@@ -207,6 +211,362 @@ bool grab_backbuffer_png(const std::string& path, int w, int h) {
 
 } // namespace
 
+// ==============================================================================
+// 3 期 T1：--run 多包与 --cmd 解析辅助（main() 解析循环用）
+// ==============================================================================
+
+/// 把 --cmd 的命令值按空白（空格/Tab/回车）拆词，追加到 dst。
+/// 拆词发生在解析期；启动侧（package_manager::launch_one）只做原样拼接。
+static void split_cmd_words(const std::string& text,
+                            std::vector<std::string>& dst) {
+    std::string cur;
+    for (const char c : text) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            if (!cur.empty()) {
+                dst.push_back(cur);
+                cur.clear();
+            }
+        } else {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) dst.push_back(cur);
+}
+
+/// argv 字节是进程 ANSI 代码页（中文 Windows = GBK），仓库按 /utf-8 编译，
+/// std::filesystem 的窄串按 UTF-8 解释 —— 归一后再拼路径，否则非 ASCII 包名
+/// 在窄串→宽字符转换处触发 C 运行库错误处理（abort 弹框、非零退出但挂住）。
+/// ASCII 输入两个转换都是恒等映射，原样返回。
+static std::string argv_bytes_to_utf8(const std::string& s) {
+#if defined(_WIN32)
+    if (s.empty()) return s;
+    const int wneed =
+        MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()),
+                            nullptr, 0);
+    if (wneed <= 0) return s;
+    std::wstring w(static_cast<size_t>(wneed), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()),
+                        w.data(), wneed);
+    const int nneed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), wneed,
+                                          nullptr, 0, nullptr, nullptr);
+    if (nneed <= 0) return s;
+    std::string out(static_cast<size_t>(nneed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), wneed, out.data(), nneed,
+                        nullptr, nullptr);
+    return out;
+#else
+    return s;
+#endif
+}
+
+/// UTF-8 窄串 → std::filesystem::path（显式按 CP_UTF8 转宽字符再拼，避免
+/// std::filesystem 把窄串按 ANSI 代码页解释导致非 ASCII 路径失败）。
+static std::filesystem::path utf8_to_path(const std::string& s) {
+#if defined(_WIN32)
+    if (s.empty()) return std::filesystem::path();
+    const int wneed =
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
+                            nullptr, 0);
+    if (wneed <= 0) return std::filesystem::path(s);
+    std::wstring w(static_cast<size_t>(wneed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
+                        w.data(), wneed);
+    return std::filesystem::path(w);
+#else
+    return std::filesystem::path(s);
+#endif
+}
+
+/// 读环境变量原文（未设置返回空串）。窄串环境变量同样来自进程 ANSI 代码页，
+/// 交给 argv_bytes_to_utf8 归一后再与 UTF-8 日志文本比对（ASCII 为恒等映射）。
+static std::string read_env_text(const char* name) {
+    const char* value = std::getenv(name);
+    return value ? std::string(value) : std::string();
+}
+
+// ==============================================================================
+// 3 期 T2：--help 自身用法表与 --help <包> 转发（方案 §6 T2，D5/R4）
+// ==============================================================================
+
+/// rocore 自身用法全表（--help 不带包名时打印；退出码 0，
+/// 不建窗、不进 GUI、零子进程启动）。覆盖全部既有 flag 与
+/// 3 期 T1 的 --run 多包/--cmd 新语法及示例。
+static void print_rocore_usage() {
+    log_line("rocore（Robot Control 主程序）用法");
+    log_line("用法: rocore.exe [--help [包名]] [--list] "
+             "[--run <包1> [<包2> …] [--cmd <值>]] [选项]");
+    log_line("");
+    log_line("参数:");
+    log_line("  --help                  打印本用法全表后退出（退出码 0；"
+             "不建窗、不进 GUI、不启动任何子进程）");
+    log_line("  --help <包名>           定位并校验包后，管道捕获该包 entry 自身"
+             " --help 的输出原样回传，退出码随 entry");
+    log_line("  --list                  扫描 exe 旁 package/，每行打印一个有效"
+             "包名后退出");
+    log_line("  --run <包1> [<包2> …]   拉起一个或多个根包（多包链式：逐根展开"
+             " packages[]、跨根共享去重、首见启动一次）");
+    log_line("  --cmd <值>              （--run 语境）把 <值> 按空白拆词追加为"
+             "最近追加根包 entry 的参数（exe 与 python 同构）");
+    log_line("                          依赖包的参数由其父包 request.json 的 "
+             "packages 声明（对象形态 {name, args[]}），合并口径："
+             "CLI --cmd 优先、request 声明次之，重复词不追加");
+    log_line("  --ready-ms <毫秒>       每包启动后的进程存活短窗口"
+             "（默认 200ms，0 = 跳过；对所有包通用）");
+    log_line("  --reinstall-deps        强制重装依赖（跳过探测④的安装跳过优化）；"
+             "默认按探测④ uv pip list + uv pip check 判定跳过安装");
+    log_line("  --log-dir <目录>        子进程 stdout/stderr 落该目录下逐包独立"
+             "日志文件（UTF-8，无独立控制台窗口），便于读取 python 节点日志");
+    log_line("                          默认不开启：保留 CREATE_NEW_CONSOLE 独立"
+             "控制台窗口，行为与未引入本开关前一致");
+    log_line("  --smoke [帧数]          自动事件冒烟（默认 420 帧），"
+             "到时自动关窗退出");
+    log_line("  --shot <路径> / --shot-frame <帧号>  指定帧读后缓冲写 PNG 截图");
+    log_line("  --mock                  一键切回 mock 数据（不建立订阅）");
+    log_line("  --stats-every <帧>      每 N 帧打一行 RX 计数与分片统计"
+             "（0 = 关闭）");
+    log_line("  --inject-home           自动化验收：帧 120/160/200/240 "
+             "自动下发 home_point 与快捷指令");
+    log_line("  --resize-test / --dropdown-test      T4 取证探针"
+             "（五区重排 / 下拉弹层）");
+    log_line("");
+    log_line("日志过滤（默认关闭，关闭时输出与未引入过滤前逐字节一致）:");
+    log_line("  --log-filter <规则串>    只放行整行含任一规则的行"
+             "（include 白名单；逗号分隔，可重复给出，多值取并集）");
+    log_line("  --log-exclude <规则串>   丢弃整行含任一规则的行"
+             "（exclude 黑名单；逗号分隔，可重复，多值取并集）");
+    log_line("                          规则为整行子串匹配（整行已含 [HH:MM:SS.mmm] "
+             "前缀与 [INF]/[TX]/[RX] 标签），非正则");
+    log_line("                          判定顺序：先 exclude 命中即丢弃；"
+             "再要求 include 非空时必须命中；include 为空则仅受 exclude 约束");
+    log_line("                          环境变量 ROBOT_CONTROL_LOG_FILTER / "
+             "ROBOT_CONTROL_LOG_EXCLUDE 同名同义，命令行给出的规则优先于环境变量");
+    log_line("                          只给 --log-filter 或 --log-exclude 之一即启用；"
+             "两者都未给出则过滤保持关闭");
+    log_line("");
+    log_line("优先级: --help > --list > --run（同传时 --help 胜出早退；"
+             "--list 仍先于 --run 判定）");
+    log_line("");
+    log_line("示例:");
+    log_line("  rocore.exe --help");
+    log_line("  rocore.exe --help sim_robot_node");
+    log_line("  rocore.exe --list");
+    log_line("  rocore.exe --run sim_robot_node --smoke 100");
+    log_line("  rocore.exe --run sim_robot_node --cmd \"--duration 5\" --smoke 600");
+    log_line("  rocore.exe --run sim_robot_node --cmd \"--duration 4\" "
+             "ext_node_demo --cmd \"--duration 12\" --smoke 900");
+    log_line("  rocore.exe --run sim_robot_node --log-exclude \"env 探测\"");
+    log_line("  rocore.exe --run sim_robot_node --log-filter \"[INF],[TX]\" "
+             "--log-exclude \"[bridge]\"");
+}
+
+#if defined(_WIN32)
+/// --help 转发超时（毫秒）：argparse/--help 应秒回，超时即杀掉 entry 防挂死
+static constexpr DWORD kHelpTimeoutMs = 10000;
+#endif
+
+/// 3 期 T2：--help <包名> 转发 —— 定位/校验包后以匿名管道捕获 entry 进程
+/// 自身 --help 的 stdout/stderr，原样回传 rocore stdout，返回值透传 entry
+/// 退出码。方案 R4/D5：这是 1 期 D6「不接管管道」原则的唯一例外，仅本路径
+/// 捕获子进程输出；entry --help 失败（非 0）或超时 → rocore 非零退出并报错。
+/// 包名非法/包不存在/包无效/entry 缺失 → 报错退出 1（不进 GUI、无残留进程）。
+static int forward_package_help(const std::string& pkg_name) {
+#if defined(_WIN32)
+    // ① 包名校验（D8 口径，复用 package_manager 的 is_valid_pkg_name）
+    if (!robot_control::is_valid_pkg_name(pkg_name)) {
+        log_info("--help 包名非法（非空、不含路径分隔符与 ..）: " + pkg_name);
+        return 1;
+    }
+    // ② 定位 + D2 校验（复用 package_manager 的包目录扫描与 request 解析）
+    const std::filesystem::path pkg_dir = robot_control::package_dir_of(
+        robot_control::package_root_dir(), pkg_name);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(pkg_dir, ec)) {
+        log_info("--help 包不存在: " + pkg_name + "（可用 --list 查看有效包名）");
+        return 1;
+    }
+    robot_control::package_request req;
+    if (!robot_control::load_package(pkg_dir, req)) {
+        log_info("--help 包无效（request.json 缺失或未通过 D2 校验）: " + pkg_name);
+        return 1;
+    }
+    // ③ entry 解析与预检（与 launch_one 同口径：相对包目录解析绝对路径）
+    std::filesystem::path entry_abs =
+        std::filesystem::absolute(req.dir / req.entry, ec);
+    if (ec) entry_abs = req.dir / req.entry;
+    if (!std::filesystem::is_regular_file(entry_abs)) {
+        log_info("--help entry 文件不存在: " +
+                 robot_control::u8_to_narrow(entry_abs.u8string()));
+        return 1;
+    }
+
+    // ④ 组装 entry --help 命令行（exe 直启；python 优先 D3 venv 解释器，
+    //    缺失回退 PATH 的 python。help 路径不创建/不重建 venv、不跑探测、
+    //    不装依赖 —— argparse 的 --help 只需解释器与标准库）
+    std::wstring cmdline;
+    std::string cmd_utf8;
+    if (req.type == "exe") {
+        const std::string entry_utf8 =
+            robot_control::u8_to_narrow(entry_abs.u8string());
+        cmdline = L"\"" + entry_abs.wstring() + L"\" --help";
+        cmd_utf8 = "\"" + entry_utf8 + "\" --help";
+    } else {
+        std::filesystem::path py = robot_control::package_root_dir() / ".venv" /
+                                   ("python-" + req.python) / "Scripts" /
+                                   "python.exe";
+        std::error_code py_ec;
+        if (!std::filesystem::is_regular_file(py, py_ec)) {
+            py = std::filesystem::path(L"python");   // PATH 回退
+        }
+        const std::string py_utf8 = robot_control::u8_to_narrow(py.u8string());
+        const std::string entry_utf8 =
+            robot_control::u8_to_narrow(entry_abs.u8string());
+        cmdline = L"\"" + py.wstring() + L"\" -u \"" + entry_abs.wstring() +
+                  L"\" --help";
+        cmd_utf8 = "\"" + py_utf8 + "\" -u \"" + entry_utf8 + "\" --help";
+    }
+    log_info("--help 转发 [" + req.name + "]: " + cmd_utf8 + "  cwd=" +
+             robot_control::u8_to_narrow(req.dir.u8string()));
+
+    // ⑤ 匿名管道捕获 stdout+stderr（R4 例外：仅本路径接管输出）
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;              // 子进程继承写端
+    HANDLE h_read = nullptr;
+    HANDLE h_write = nullptr;
+    if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
+        log_info("--help 创建管道失败，GetLastError=" +
+                 std::to_string(GetLastError()));
+        return 1;
+    }
+    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);   // 读端不给子进程
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    if (si.hStdInput == INVALID_HANDLE_VALUE) si.hStdInput = nullptr;
+    si.hStdOutput = h_write;               // stdout 与 stderr 合流进同一管道
+    si.hStdError = h_write;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
+    buf.push_back(L'\0');
+
+    // python 子进程：临时置 PYTHONUTF8=1（同 launch_one 口径，保证子进程
+    // 输出与 rocore 的 UTF-8 stdout 同流），跑完原样还原（含原本不存在）。
+    const bool py_child = (req.type == "python");
+    std::wstring py_prev;
+    if (py_child) {
+        const DWORD need = GetEnvironmentVariableW(L"PYTHONUTF8", nullptr, 0);
+        if (need > 0) {
+            std::vector<wchar_t> tmp(need, L'\0');
+            const DWORD got =
+                GetEnvironmentVariableW(L"PYTHONUTF8", tmp.data(), need);
+            if (got > 0 && got < need) py_prev.assign(tmp.data(), got);
+        }
+    }
+    const bool py_set = py_child && py_prev != L"1";
+    if (py_set) SetEnvironmentVariableW(L"PYTHONUTF8", L"1");
+    // CREATE_NO_WINDOW：不弹新窗口；输出全走管道（cwd = 包目录，同 launch_one）
+    const BOOL created = CreateProcessW(nullptr, buf.data(), nullptr, nullptr,
+                                        TRUE, CREATE_NO_WINDOW, nullptr,
+                                        req.dir.wstring().c_str(), &si, &pi);
+    if (py_set) {
+        SetEnvironmentVariableW(L"PYTHONUTF8",
+                                py_prev.empty() ? nullptr : py_prev.c_str());
+    }
+    CloseHandle(h_write);   // 父进程关掉写端副本，剩余写端只在子进程侧
+    if (!created) {
+        log_info("--help 启动 entry 失败，GetLastError=" +
+                 std::to_string(GetLastError()));
+        CloseHandle(h_read);
+        return 1;
+    }
+
+    // ⑥ 循环排空管道并等待退出：只读已到达的数据、永不阻塞在 ReadFile ——
+    //    即便子孙进程仍握着写端也不会挂死；超时即 TerminateProcess。
+    std::string captured;
+    char chunk[4096];
+    auto drain = [&] {
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) ||
+                avail == 0) {
+                break;
+            }
+            const DWORD want = avail < sizeof(chunk)
+                                   ? avail
+                                   : static_cast<DWORD>(sizeof(chunk));
+            DWORD got = 0;
+            if (!ReadFile(h_read, chunk, want, &got, nullptr) || got == 0) break;
+            captured.append(chunk, got);
+        }
+    };
+    bool timed_out = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        drain();
+        const DWORD rc = WaitForSingleObject(pi.hProcess, 20);
+        if (rc == WAIT_OBJECT_0) {
+            drain();   // 退出后读尽残余数据
+            break;
+        }
+        if (rc != WAIT_TIMEOUT) {
+            log_info("--help 等待 entry 失败，wait_rc=" + std::to_string(rc) +
+                     "，GetLastError=" + std::to_string(GetLastError()));
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 3000);
+            drain();
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            CloseHandle(h_read);
+            return 1;
+        }
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+        if (elapsed_ms >= kHelpTimeoutMs) {
+            timed_out = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 3000);
+            drain();
+            break;
+        }
+    }
+    DWORD exit_code = 0;
+    if (GetExitCodeProcess(pi.hProcess, &exit_code) == 0) exit_code = 1;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(h_read);
+
+    // ⑦ 原样回传（不加头尾、不改字节）后按 entry 退出码语义收尾。
+    //    捕获字节已含子进程 CRT 文本模式翻译出的 \r\n，若再经本进程文本模式
+    //    写出会被二次翻译成 \r\r\n（破坏原样透传）——临时切 _O_BINARY 写出、
+    //    写完立即恢复文本模式，rocore 自身日志行的控制台回车换行不受影响。
+    if (!captured.empty()) {
+        const int fd_out = _fileno(stdout);
+        const int prev_mode = _setmode(fd_out, _O_BINARY);
+        std::fwrite(captured.data(), 1, captured.size(), stdout);
+        std::fflush(stdout);
+        if (prev_mode != -1) _setmode(fd_out, prev_mode);
+    }
+    if (timed_out) {
+        log_info("--help 转发超时（" + std::to_string(kHelpTimeoutMs) +
+                 "ms 已终止 entry）: " + req.name);
+        return 1;
+    }
+    if (exit_code != 0) {
+        log_info("--help 转发失败：entry 退出码 " + std::to_string(exit_code) +
+                 "（包 " + req.name + "）");
+    }
+    return static_cast<int>(exit_code);
+#else
+    (void)pkg_name;
+    log_info("--help 转发仅实现于 Windows（非 Windows 占位）");
+    return 1;
+#endif
+}
+
 // 签名必须为 (int, char**)：SDL.h 会把 main 宏改写为 extern "C" 的 SDL_main，
 // 参数匹配才得到 C linkage 符号供 SDL2main.lib 解析（同 大庚剑阵 先例）。
 int main(int argc, char** argv) {
@@ -228,10 +588,64 @@ int main(int argc, char** argv) {
     long stats_every = 60;       // --stats-every <帧>：每 N 帧打一次 RX/分片统计（0=关闭）
     bool inject_home = false;    // --inject-home：无交互时自动下发一次返航点（自动化验收）
     bool list_packages = false;  // --list：扫描 exe 旁 package/ 打印有效包名后即退出（T1）
-    std::string run_pkg;         // --run <包名>：定位并拉起包，全部成功才继续进 GUI（T2）
-    bool run_arg_bad = false;    // --run 缺包名参数
-    // 2 期 T3 新增：--ready-ms <毫秒> 每包启动后存活探测窗口（默认 1500，0=跳过）
-    long ready_ms = 1500;
+    // 3 期 T1：--run <包1> [包2 …] [--cmd <值>] 多根链式启动 —— run_pkgs 按 CLI
+    // 出现顺序保存根包名（重复项由 start() 去重并记 WARN）；root_args 按包名保存
+    // --cmd 拆词结果，只绑显式根包（依赖包查不到表项 → 无 CLI 附加参数）。
+    // 4 期 T2：依赖包参数走 request.json packages 对象形态的 args 声明，由
+    // package_manager::extra_args_for 合并（CLI --cmd 优先、request 声明次之，
+    // CLI 已给出的词不重复不覆盖）—— 解析期此处无需改动。
+    std::vector<std::string> run_pkgs;
+    std::map<std::string, std::vector<std::string>> root_args;
+    std::string run_last_root;   // 最近追加的根包名（--cmd 的绑定目标）
+    bool run_has_root = false;   // 是否已有根包（--cmd 前置校验）
+    bool run_arg_bad = false;    // --run 缺包名 / --cmd 缺前置根包 / --cmd 缺值
+    // 3 期 T2：--help 双形态（方案 §6 T2）—— 不带包名 = 自身用法全表；
+    // 带包名 = 定位包后管道转发 entry 自身 --help 输出。优先级高于 --list/--run。
+    bool help_requested = false;
+    std::string help_pkg;        // --help 后随包名（空 = 自身用法表）
+    // 2 期 T3 新增：--ready-ms <毫秒> 每包启动后进程存活短窗口（T8 裁定默认 200，
+    // 0=跳过；对所有包通用，端口/日志判定留待 T9 后按需扩展）
+    long ready_ms = 200;
+    // 4 期 T8：--reinstall-deps 无值 flag（强制重装依赖，跳过安装跳过优化）
+    bool reinstall_deps = false;
+    // 4 期 T9：--log-dir <目录>（可选）—— 子进程 stdout/stderr 落该目录
+    // （无独立控制台窗口）；默认空 = 关闭，保持 CREATE_NEW_CONSOLE 独立窗口。
+    std::string child_log_dir;
+    bool log_dir_arg_bad = false;    // --log-dir 缺值
+    // T4 新增：日志过滤（方案 C5，默认关闭）—— --log-filter / --log-exclude 可重复
+    // 给出、亦可逗号分隔，多值取并集；环境变量同名同义，命令行优先。
+    // 规则串按 ANSI→UTF-8 归一，与日志文本（源码 UTF-8）同编码比对。
+    std::vector<std::string> cli_log_filter;
+    std::vector<std::string> cli_log_exclude;
+    bool log_filter_given = false;    // 命令行是否给过 --log-filter
+    bool log_exclude_given = false;   // 命令行是否给过 --log-exclude
+    bool log_arg_bad = false;         // --log-filter/--log-exclude 缺规则值
+    // --cmd 消费：取下一个 token 整体作为命令值（以 -- 开头也照取），按空白拆词后
+    // 追加到最近追加的根包；缺值或其前无根包 → run_arg_bad（报错非零退出）。
+    auto take_cmd_value = [&](int& idx) {
+        if (idx + 1 >= argc || !argv[idx + 1]) {
+            run_arg_bad = true;   // --cmd 缺值
+            return;
+        }
+        const std::string val = argv[++idx];
+        if (!run_has_root) {
+            run_arg_bad = true;   // --cmd 前无根包
+            return;
+        }
+        split_cmd_words(argv_bytes_to_utf8(val), root_args[run_last_root]);
+    };
+    // --log-filter/--log-exclude 取值：取下一个 token 整体（以 -- 开头也照取，
+    // 规则本身可能以 -- 或方括号开头），逗号拆分为多条规则追加到 dst。
+    auto take_log_rules = [&](int& idx, std::vector<std::string>& dst) {
+        if (idx + 1 >= argc || !argv[idx + 1]) {
+            log_arg_bad = true;   // 缺规则值
+            return;
+        }
+        const std::string val = argv[++idx];
+        const std::vector<std::string> rules =
+            split_log_rules(argv_bytes_to_utf8(val));
+        dst.insert(dst.end(), rules.begin(), rules.end());
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i] ? argv[i] : "";
         if (a == "--smoke") {
@@ -257,21 +671,131 @@ int main(int argc, char** argv) {
             stats_every = std::strtol(argv[++i], nullptr, 10);
         } else if (a == "--inject-home") {
             inject_home = true;
+        } else if (a == "--help") {
+            // 3 期 T2：--help 双形态 —— 下一 token 不以 -- 开头即视为包名
+            // （包名字节按 ANSI→UTF-8 归一，与 --run 包名/--cmd 值同口径）
+            help_requested = true;
+            if (i + 1 < argc && argv[i + 1]) {
+                const std::string nxt = argv[i + 1];
+                if (!nxt.empty() && nxt.rfind("--", 0) != 0) {
+                    help_pkg = argv_bytes_to_utf8(argv[++i]);
+                }
+            }
         } else if (a == "--list") {
             list_packages = true;
         } else if (a == "--run") {
-            if (i + 1 < argc && argv[i + 1]) {
-                run_pkg = argv[++i];
+            // 3 期 T1：进入 run 子句 —— 第 1 个 token = 根包名（沿用单包现状；
+            // 若恰为 --cmd 则判「--cmd 前无根包」报错），此后循环消费：
+            //   --cmd <值>            取下一 token 整体为命令值并绑到最近根包
+            //   非 -- 开头 token      追加为新根包
+            //   其余 -- 开头 token    结束子句，交回主循环处理（--smoke/--list…）
+            if (i + 1 >= argc || !argv[i + 1]) {
+                run_arg_bad = true;                       // --run 缺包名参数
+            } else if (std::string(argv[i + 1]) == "--cmd") {
+                run_arg_bad = true;                       // --cmd 前无根包
+            } else if (std::string(argv[i + 1]) == "--help") {
+                // 3 期 T2：--run --help 视为帮助 flag 而非包名（--help 优先级
+                // 高于 --run，消费后走早退打印用法；原先该位置会被当成包名
+                // 判「包目录不存在」，两种写法均以 --help 胜出收口）
+                help_requested = true;
+                ++i;
             } else {
-                run_arg_bad = true;
+                run_pkgs.push_back(argv_bytes_to_utf8(argv[++i]));
+                run_last_root = run_pkgs.back();
+                run_has_root = true;
+                while (i + 1 < argc && argv[i + 1]) {
+                    const std::string t = argv[i + 1];
+                    if (t == "--cmd") {
+                        ++i;
+                        take_cmd_value(i);
+                    } else if (t.rfind("--", 0) == 0) {
+                        break;   // 已知/未知全局 flag：结束 run 子句交回主循环
+                    } else {
+                        run_pkgs.push_back(argv_bytes_to_utf8(t));
+                        run_last_root = run_pkgs.back();
+                        ++i;
+                    }
+                }
             }
+        } else if (a == "--cmd") {
+            // run 子句之外的 --cmd（子句已结束或从未 --run）：口径同子句内
+            take_cmd_value(i);
         } else if (a == "--ready-ms" && i + 1 < argc && argv[i + 1]) {
-            // 2 期 T3：每包启动后存活探测窗口毫秒数；0 = 跳过存活探测
+            // 2 期 T3：每包启动后进程存活短窗口毫秒数；0 = 跳过存活探测
             ready_ms = std::strtol(argv[++i], nullptr, 10);
             if (ready_ms < 0) ready_ms = 0;
+        } else if (a == "--reinstall-deps") {
+            // 4 期 T8：无值 flag，强制重装依赖（跳过安装跳过优化）
+            reinstall_deps = true;
+        } else if (a == "--log-dir") {
+            // 4 期 T9：子进程日志目录（可选，缺值即报错）；路径按 ANSI→UTF-8
+            // 归一，与日志/包目录同口径（非 ASCII 目录不会被窄串解释错）
+            if (i + 1 < argc && argv[i + 1]) {
+                child_log_dir = argv_bytes_to_utf8(argv[++i]);
+            } else {
+                log_dir_arg_bad = true;
+            }
+        } else if (a == "--log-filter") {
+            // T4：日志过滤白名单（可重复 / 逗号分隔，多值取并集）
+            log_filter_given = true;
+            take_log_rules(i, cli_log_filter);
+        } else if (a == "--log-exclude") {
+            // T4：日志过滤黑名单（可重复 / 逗号分隔，多值取并集）
+            log_exclude_given = true;
+            take_log_rules(i, cli_log_exclude);
         }
     }
     // 截图默认帧落在 T4 取点/图层步骤之后（390 < 420 收尾），便于一图取证
+
+    // ---- 3 期 T2（方案 §6 T2）：--help 自身用法表 / --help <包> 转发 ----
+    // 优先级高于 --list 与 --run：同传时 --help 胜出早退 —— 不建窗、不进 GUI、
+    // 零子进程启动（--help <包> 的管道捕获是 1 期 D6 不接管管道的唯一例外，
+    // 方案 R4/D5，README §2.1.3 写明）。包名非法/不存在/无效 → 报错退出 1。
+    if (help_requested) {
+        if (help_pkg.empty()) {
+            print_rocore_usage();
+            return 0;
+        }
+        return forward_package_help(help_pkg);
+    }
+
+    // ---- T4（方案 C5）：日志过滤装配 —— 可选开关，默认关闭 ----
+    // 取值优先级：命令行 --log-filter/--log-exclude > 环境变量
+    // ROBOT_CONTROL_LOG_FILTER/ROBOT_CONTROL_LOG_EXCLUDE > 不启用。
+    // 装在 --list 之前，使 --list/--run 全路径都受同一套规则约束；--help 早退在
+    // 前面，用法表始终完整可见（帮助文本不被用户规则裁掉）。
+    // 未启用时不调用 set_log_filter，也不打印任何新行 —— 输出与引入过滤前一致。
+    if (log_arg_bad) {
+        log_info("--log-filter/--log-exclude 缺少规则值（日志过滤未启用）");
+        return 1;
+    }
+    robot_control::LogFilterConfig log_filter_cfg;
+    log_filter_cfg.include_rules_ =
+        log_filter_given
+            ? cli_log_filter
+            : robot_control::split_log_rules(
+                  argv_bytes_to_utf8(read_env_text("ROBOT_CONTROL_LOG_FILTER")));
+    log_filter_cfg.exclude_rules_ =
+        log_exclude_given
+            ? cli_log_exclude
+            : robot_control::split_log_rules(
+                  argv_bytes_to_utf8(read_env_text("ROBOT_CONTROL_LOG_EXCLUDE")));
+    const bool log_filter_on = !log_filter_cfg.include_rules_.empty() ||
+                               !log_filter_cfg.exclude_rules_.empty();
+    if (log_filter_on) {
+        // 状态行在安装规则之前打印：这一行本身不受过滤约束，任何规则组合下
+        // 都能在输出里取到当前过滤口径（避免状态行被自己的规则吞掉）。
+        log_info("日志过滤: 启用 来源=" +
+                 std::string(log_filter_given || log_exclude_given
+                                 ? "命令行"
+                                 : "环境变量") +
+                 "  include=[" +
+                 robot_control::log_rules_text(log_filter_cfg.include_rules_) +
+                 "]  exclude=[" +
+                 robot_control::log_rules_text(log_filter_cfg.exclude_rules_) +
+                 "]  （未命中 include 或命中 exclude 的行丢弃）");
+        robot_control::set_log_filter(log_filter_cfg);
+    }
 
     // ---- T1（包启动器方案 §6 T1）：--list 扫描 exe 旁 package/ ----
     // 逐目录解析+结构校验 request.json（src/package_manager.h），打印有效包名
@@ -290,21 +814,39 @@ int main(int argc, char** argv) {
     log_info(std::string("argv0=") + (argv[0] ? argv[0] : ""));
 #endif
 
-    // ---- T2（包启动器方案 §6 T2）：--run <包名> ----
-    // 定位/校验（D8）→ packages[] 链式展开（D4 子先父后、环即中止）→ models
-    // 存在性（D8 仅告警）→ 逐包启动（D6：exe 直启 / python venv+装依赖+启 entry）
-    // → 全部成功才继续进 GUI；任一步失败：回收已启动子进程 + 非零退出 + 不建窗。
+    // ---- T2（包启动器方案 §6 T2）：--run <包名…> [--cmd <值>] ----
+    // 定位/校验（D8）→ packages[] 链式展开（D4 子先父后、环即中止；3 期 T1 多根
+    // 按 CLI 顺序逐根展开、共享 done 集跨根去重）→ models 存在性（D8 仅告警）
+    // → 逐包启动（D6：exe 直启 / python venv+装依赖+启 entry；根包 --cmd 拆词
+    // 结果追加 entry argv）→ 全部成功才继续进 GUI；任一步失败：回收已启动
+    // 子进程 + 非零退出 + 不建窗。
     // launcher 是 RAII：后续任何 return（network::init 失败、建窗失败…）以及正常
     // 收尾，都会经析构/shutdown 回收全部子进程（D5）。
     robot_control::package_launcher launcher;
     if (run_arg_bad) {
-        log_info("--run 缺少包名参数（可用 --list 查看有效包名）");
+        log_info(run_pkgs.empty()
+                     ? "--run 缺少包名参数（可用 --list 查看有效包名）"
+                     : "--cmd 参数错误（其前无根包或缺命令值），--run 中止"
+                       "（可用 --list 查看有效包名）");
         return 1;
     }
-    if (!run_pkg.empty()) {
-        // 2 期 T3：--ready-ms 传入 launcher（默认 1500ms；0 = 跳过存活探测）
+    if (log_dir_arg_bad) {
+        log_info("--log-dir 缺少目录参数（子进程日志未启用）");
+        return 1;
+    }
+    if (!run_pkgs.empty() && !child_log_dir.empty()) {
+        // 4 期 T9：--log-dir 传入 launcher（空 = 不调用 setter，保持默认独立窗口）
+        launcher.set_child_log_dir(utf8_to_path(child_log_dir));
+    }
+    if (!run_pkgs.empty()) {
+        // 2 期 T3：--ready-ms 传入 launcher（T8 默认 200ms；0 = 跳过存活探测）
         launcher.set_ready_timeout(ready_ms);
-        if (!launcher.start(run_pkg)) {
+        // 4 期 T8：--reinstall-deps 传入 launcher（强制重装依赖）
+        launcher.set_reinstall_deps(reinstall_deps);
+        // 3 期 T1：--cmd 按包名建表传入 launcher（只含显式根包，依赖包不绑；
+        // 依赖包 request 声明 args 由 launcher 展开结果读取合并，4 期 T2）
+        launcher.set_root_args(root_args);
+        if (!launcher.start(run_pkgs)) {
             log_info("--run 启动失败 → rocore 退出（不建窗、不进 GUI）");
             return 1;   // start() 内部已回收已启动的子进程
         }
@@ -317,8 +859,11 @@ int main(int argc, char** argv) {
     // 数据源：--mock 命令行优先于 config 的 sim.use_mock
     const bool use_mock = force_mock || cfg.use_mock;
     data_source::set_real(false);
+    // 组播出口/入组接口：配置 multicast.interface，默认回环（见 app_config.h）
+    const std::string& mcast_iface = cfg.multicast_interface;
     log_info("配置: " + cfg.note);
     log_info("组播: " + cfg.multicast_group + ":" + std::to_string(cfg.multicast_port) +
+             "  接口=" + mcast_iface +
              "  fixed_frame=" + cfg.fixed_frame +
              "  ui_refresh_hz=" + std::to_string(cfg.ui_refresh_hz) +
              "  log_level=" + cfg.log_level);
@@ -338,12 +883,16 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto node = message::node::node_handle::create("robot_control_ui", "127.0.0.1", 0);
-    node->enable_multicast_discovery(cfg.multicast_group, cfg.multicast_port);
+    // 组播接口显式绑回环：本机多网卡时内核不保证选回环，组播会落到物理网卡
+    // 进入局域网（TTL=1 只阻止跨路由转发，不阻止上局域网），挤占同局域网设备
+    node->enable_multicast_discovery(cfg.multicast_group, cfg.multicast_port,
+                                     mcast_iface);
     log_info("node=robot_control_ui 已启动，组播发现 " + cfg.multicast_group + ":" +
-             std::to_string(cfg.multicast_port));
+             std::to_string(cfg.multicast_port) + " 接口=" + mcast_iface);
 
     // T5：组播载荷 transport（§4.4 二进制轨：scan/cloud/depth/map/costmap/path）
-    const bool mcast_ok = node->enable_udp_mcast(cfg.multicast_group, cfg.multicast_port);
+    const bool mcast_ok = node->enable_udp_mcast(cfg.multicast_group, cfg.multicast_port,
+                                                 mcast_iface);
     std::shared_ptr<message::node::transport> mcast = node->get_mcast_transport();
     if (mcast_ok) {
         log_info("组播载荷 transport 已启用（§4.4 分片/重组），大数据话题走组播");
@@ -448,6 +997,8 @@ int main(int argc, char** argv) {
         // 2 期 T4（方案 D3）：模型跟随根包 —— --run 根包的 request.models[0]
         // 相对包目录解析绝对路径；未声明（或声明项文件不存在）回退 exe 旁
         // assets/robot.stl（回退时告警留证）。日志打印「模型来源」与最终路径。
+        // 3 期 T1（方案 R7）：多根时 root_package 取首个 CLI 根包，models[0]
+        // 随首根，与根包出现顺序一致。
         const std::filesystem::path exe_dir =
             file::get_executable_path().parent_path();
         const std::filesystem::path default_model =
@@ -779,7 +1330,7 @@ int main(int argc, char** argv) {
         }
         gl_adapter->finish_ui_overlay();           // UI end_frame + present
 
-        // ---- 3D+UI 同帧截图：必须在 swap 之前读**后缓冲**（swap 后读到的是
+        // ---- 3D+UI 同帧截图：必须在 swap 之前读后缓冲（swap 后读到的是
         //      另一面缓冲，实测全白）----
         if (!shot_path.empty() && frame_index + 1 == shot_frame) {
             const bool ok = grab_backbuffer_png(shot_path, w, h);
@@ -1213,7 +1764,7 @@ int main(int argc, char** argv) {
     log_info("窗口已全部关闭");
 
     // T5：先反注册数据桥订阅（避免关闭过程中回调踩已析构对象）
-    // 注意：was_real 必须在 detach() **之前**取 —— detach 会把 attached_ 置 false，
+    // 注意：was_real 必须在 detach() 之前取 —— detach 会把 attached_ 置 false，
     // 之后再读就永远是 MOCK（实测踩过，日志出现假的 data_source=MOCK）。
     const bool was_real = bridge.attached();
     log_info("[bridge] 最终统计: " + bridge.counters().format());

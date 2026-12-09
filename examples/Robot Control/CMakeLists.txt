@@ -2,13 +2,15 @@
 # Robot Control —— 机器人控制系统主程序（rhi 后端 gl 路径）
 #                 + sim_robot_node（跨进程组播模拟驱动节点 demo）
 #                 + ext_node_demo（外部第三方节点接入验收物，C3）
+#                 + camera_fps_probe（相机组播链路帧率取证探针，独立只订阅 exe）
 #
 # 构建：cmake --build build --config <Debug|Release>
-#       --target robot_control sim_robot_node ext_node_demo
+#       --target robot_control sim_robot_node ext_node_demo camera_fps_probe
 #       stereo_camera_node realsense_camera_node（3 期 T3 两个深度相机官方包）
 # 运行：build/bin/<配置>/Robot Control/rocore.exe
 #       build/bin/<配置>/Robot Control/package/sim_robot_node/sim_robot_node.exe
 #       build/bin/<配置>/Robot Control/package/ext_node_demo/ext_node_demo.exe
+#       build/bin/<配置>/Robot Control/package/camera_fps_probe/camera_fps_probe.exe
 #       build/bin/<配置>/Robot Control/package/stereo_camera_node/stereo_camera_node.exe
 #       build/bin/<配置>/Robot Control/package/realsense_camera_node/realsense_camera_node.exe
 #       （python_sidecar / yolov8-pose 为外部 py 节点，源在
@@ -99,6 +101,50 @@ add_custom_command(TARGET ext_node_demo POST_BUILD
         "${CMAKE_CURRENT_SOURCE_DIR}/package/ext_node_demo/request.json"
         "$<TARGET_FILE_DIR:ext_node_demo>/request.json"
     COMMENT "复制 ext_node_demo request.json 到包目录"
+)
+
+# 相机组播链路帧率取证探针：独立 exe，只订阅 image/depth 两路组播话题统计帧率。
+# 与主门禁内的 ext_node_demo 同款依赖面（无 ui/rhi/engine/SDL2，不需 OpenCV/realsense）。
+add_executable(camera_fps_probe tools/camera_fps_probe.cpp)
+target_include_directories(camera_fps_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(camera_fps_probe PRIVATE
+    mylib_message
+    mylib_message_node
+    mylib_parser
+    mylib_file
+    mylib_runtime
+    mylib_network
+)
+set_target_properties(camera_fps_probe PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/Robot Control/package/camera_fps_probe"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin/Debug/Robot Control/package/camera_fps_probe"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin/Release/Robot Control/package/camera_fps_probe"
+)
+if(MSVC)
+    add_custom_command(TARGET camera_fps_probe POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            -DOUTPUT_DIR=$<TARGET_FILE_DIR:camera_fps_probe>
+            -DMSVC_TOOLS_DIR=${CMAKE_CXX_COMPILER}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/copy_msvc_runtime.cmake"
+        COMMENT "Copying MSVC runtime DLLs..."
+    )
+endif()
+add_custom_command(TARGET camera_fps_probe POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/config"
+        "$<TARGET_FILE_DIR:camera_fps_probe>/config"
+    COMMENT "复制 Robot Control config 到 camera_fps_probe 输出目录"
+)
+# 包清单（方案 D2）：request.json 源端仅入库这一份，随 target 落到包目录；
+# packages[] 声明 realsense_camera_node 为链式依赖（4 期 T2 对象形态，args --quiet）
+add_custom_command(TARGET camera_fps_probe POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/package/camera_fps_probe/request.json"
+        "$<TARGET_FILE_DIR:camera_fps_probe>/request.json"
+    COMMENT "复制 camera_fps_probe request.json 到包目录"
 )
 
 foreach(_rc_target robot_control sim_robot_node)

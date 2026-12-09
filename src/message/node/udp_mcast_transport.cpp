@@ -34,6 +34,9 @@ namespace {
 constexpr int kRecvTimeoutMs = 100;
 /// 接收缓冲（4 MB）：5 Hz × 128 KB 帧 + 分片突发时降低内核丢包
 constexpr int kRecvBufferBytes = 4 * 1024 * 1024;
+/// 发送缓冲（4 MB，与接收侧对称）：系统默认仅 64 KB，而一帧 900 KB 的二进制
+/// 载荷切成 674 片后是一次性突发，缓冲装不下会让逐片 sendto 阻塞等内核排水。
+constexpr int kSendBufferBytes = 4 * 1024 * 1024;
 /// 单次 recvfrom 的临时缓冲（一条数据报最大 kMaxDatagramPayload）
 constexpr int kDatagramBufBytes = 2048;
 
@@ -52,6 +55,12 @@ std::int64_t now_ms() {
 struct udp_mcast_transport::impl {
     std::string group;
     std::uint16_t port = 0;
+
+    /// 组播出口/入组接口（点分十进制）：空串表示未指定，走内核默认选路，
+    /// 与历史行为一致；调用方显式 set_multicast_interface 后才绑定该接口。
+    std::string iface_ip;
+    /// 出口接口解析结果（启动期算一次，发送与接收两侧共用；未指定时不使用）
+    in_addr iface_addr{};
 
     /// 订阅条目
     struct sub_entry {
@@ -75,6 +84,11 @@ struct udp_mcast_transport::impl {
     // ---- 平台 socket ----
     network::handle_type send_sock = SOCKET_INVALID;
     network::handle_type recv_sock = SOCKET_INVALID;
+
+    /// 发送目标地址（启动期解析一次并缓存）：大帧 674 片/帧的热路径不再逐片做地址解析
+    sockaddr_in tx_dest{};
+    /// tx_dest 就绪标志：release 写 / acquire 读，保证多线程发送时看到的是完整 sockaddr_in
+    std::atomic<bool> tx_dest_ready{false};
     std::thread recv_thread;
     std::atomic<bool> running{false};
     std::atomic<bool> joined{false};
@@ -134,7 +148,29 @@ struct udp_mcast_transport::impl {
         }
     }
 
-    /// 打开发送 socket（UDP，开启组播回环，TTL=1）
+    /**
+     * @brief 解析组播出口/入组接口地址（启动期一次）
+     *
+     * 仅在调用方显式指定接口时执行。未指定（iface_ip 为空）直接返回 true，
+     * 不设置任何选项，发送与接收都保持内核默认选路，与历史行为完全一致。
+     * 显式指定后解析失败即返回 false 并终止启动：此时无法保证流量走预期
+     * 接口，继续跑等于放任组播落到非预期网卡。
+     */
+    bool resolve_iface_addr() {
+        if (iface_ip.empty()) return true;
+#if NETWORK_PLATFORM_WINDOWS
+        if (InetPtonA(AF_INET, iface_ip.c_str(), &iface_addr) != 1) {
+#else
+        if (inet_pton(AF_INET, iface_ip.c_str(), &iface_addr) != 1) {
+#endif
+            set_error("组播出口接口地址解析失败: " + iface_ip +
+                      "，无法保证流量走指定接口，拒绝启动");
+            return false;
+        }
+        return true;
+    }
+
+    /// 打开发送 socket（UDP，开回环，TTL=1；显式指定接口时绑该接口）
     bool open_sender() {
         auto r = network::platform::detail::create_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (!r.ok()) {
@@ -148,6 +184,39 @@ struct udp_mcast_transport::impl {
                    reinterpret_cast<const char*>(&loop), sizeof(loop));
         setsockopt(static_cast<SOCKET>(send_sock), IPPROTO_IP, IP_MULTICAST_TTL,
                    reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+
+        // 发送缓冲放大到与接收侧对称的量级。实测该设置能成功授予 4 MB，但对本机
+        // 回环组播的单帧 publish 耗时无实质改善：决定性实验证明 674 片突发的耗时
+        // 与订阅方数量正相关（0 订阅方约 8 ms、3 订阅方约 100~220 ms），与缓冲区
+        // 容量无关——真正的成本是回环向各订阅 socket 的扇出复制，而非缓冲装不下
+        // 导致的逐片阻塞（旧归因已被否证，勿再沿此方向加大缓冲）。失败不致命，
+        // 仅留错误信息供诊断。
+        if (!network::platform::detail::set_send_buffer_size(send_sock,
+                                                            kSendBufferBytes)
+                 .ok()) {
+            set_error("SO_SNDBUF(" + std::to_string(kSendBufferBytes) +
+                      ") 设置失败，发送缓冲采用系统默认（实测对回环扇出耗时无实质影响）");
+        }
+
+        // 仅在调用方显式指定接口时才设 IP_MULTICAST_IF。不设此项时出口由内核
+        // 按默认路由选路，本机同时存在以太网与 WLAN 且 metric 相同时不保证选
+        // 回环，组播可能直接落到物理网卡进入局域网：IP_MULTICAST_TTL=1 只阻止
+        // 跨路由转发，并不阻止上局域网。
+        //
+        // 指定后设置失败必须致命：静默失败会让流量继续走非预期接口，与调用方
+        // 指定该接口的意图直接冲突；此处不沿用 IP_ADD_MEMBERSHIP 的非致命口径，
+        // 宁可启动失败也不带病运行。
+        if (!iface_ip.empty()) {
+            if (setsockopt(static_cast<SOCKET>(send_sock), IPPROTO_IP, IP_MULTICAST_IF,
+                           reinterpret_cast<const char*>(&iface_addr),
+                           sizeof(iface_addr)) != 0) {
+                const auto e = network::platform::detail::get_last_error();
+                set_error("IP_MULTICAST_IF(" + iface_ip + ") 设置失败: " + e.error_string() +
+                          "；组播出口未绑定到指定接口，拒绝启动");
+                close_sockets();
+                return false;
+            }
+        }
         return true;
     }
 
@@ -193,7 +262,15 @@ struct udp_mcast_transport::impl {
 #endif
             mreq.imr_multiaddr.s_addr = htonl(INADDR_ANY);
         }
-        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+        // 入组接口：调用方显式指定时绑该接口（与发送侧 IP_MULTICAST_IF 同口径），
+        // 未指定时保持 INADDR_ANY 由内核选路，与历史行为一致。
+        // 指定为回环时同机多进程仍能收到（组播回环语义），跨机收不到，这是
+        // 调用方把链路限定在本机的预期结果，不是缺陷。
+        if (iface_ip.empty()) {
+            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+        } else {
+            mreq.imr_interface = iface_addr;
+        }
         if (setsockopt(static_cast<SOCKET>(recv_sock), IPPROTO_IP, IP_ADD_MEMBERSHIP,
                        reinterpret_cast<const char*>(&mreq), sizeof(mreq)) != 0) {
             set_error("IP_ADD_MEMBERSHIP(" + group + ") 失败，可能被防火墙/交换机阻断");
@@ -205,17 +282,43 @@ struct udp_mcast_transport::impl {
         return true;
     }
 
-    /// 发送一条数据报到组播组
-    bool send_datagram(const std::vector<std::uint8_t>& dgram) {
-        if (send_sock == SOCKET_INVALID) return false;
+    /**
+     * @brief 预解析发送目标地址（启动期一次性完成，发送热路径只做复用）
+     *
+     * 大帧 921600+20 B 切成 674 片，原先每片都做一次地址解析。改为启动期解析一次、
+     * 发送期只读缓存，语义不变：解析失败在此阶段报错并使 start() 失败，不退化成
+     * 每片静默失败。
+     *
+     * 实测口径（本机回环）：674 次 InetPtonA 约 0.04 ms，同规模 674 次 sendto 约
+     * 8.1 ms。故本改动消除的是每帧 674 次重复解析，属确定性开销削减；它不构成
+     * 单帧 publish 79 ms 的主要成因，频率上限另受发送路径与调度支配。
+     */
+    bool prepare_tx_dest() {
         sockaddr_in dest{};
         dest.sin_family = AF_INET;
         dest.sin_port = htons(port);
 #if NETWORK_PLATFORM_WINDOWS
-        if (InetPtonA(AF_INET, group.c_str(), &dest.sin_addr) != 1) return false;
+        if (InetPtonA(AF_INET, group.c_str(), &dest.sin_addr) != 1) {
 #else
-        if (inet_pton(AF_INET, group.c_str(), &dest.sin_addr) != 1) return false;
+        if (inet_pton(AF_INET, group.c_str(), &dest.sin_addr) != 1) {
 #endif
+            set_error("组播组地址解析失败: " + group + "，发送目标不可用");
+            tx_dest_ready.store(false, std::memory_order_release);
+            return false;
+        }
+        tx_dest = dest;
+        // release 写：此后任何线程 acquire 读到 true 即能看到完整的 tx_dest
+        tx_dest_ready.store(true, std::memory_order_release);
+        return true;
+    }
+
+    /// 发送一条数据报到组播组（复用启动期缓存的发送目标地址）
+    bool send_datagram(const std::vector<std::uint8_t>& dgram) {
+        if (send_sock == SOCKET_INVALID) return false;
+        if (!tx_dest_ready.load(std::memory_order_acquire)) return false;
+        // 组播组地址与端口在构造后不再变化（无 setter），缓存无需重解析；
+        // 副本读取配合上面的 acquire 屏障，多线程发送时拿到的是一致的 sockaddr_in
+        const sockaddr_in dest = tx_dest;
         const int sent = network::platform::detail::send_to_socket(
             send_sock, &dest, sizeof(dest),
             reinterpret_cast<const char*>(dgram.data()), dgram.size());
@@ -309,6 +412,14 @@ udp_mcast_transport::~udp_mcast_transport() {
 
 void udp_mcast_transport::start() {
     if (impl_->running.load()) return;
+
+    // 发送目标地址在启动期解析一次：失败即启动失败（保持原有解析失败语义，
+    // 不退化成每片静默失败）。必须在 open_sender 之前，发送路径依赖该缓存。
+    if (!impl_->prepare_tx_dest()) return;
+
+    // 组播出口接口同样在启动期解析一次：发送侧 IP_MULTICAST_IF 与接收侧
+    // imr_interface 共用同一份地址，两处口径必须一致
+    if (!impl_->resolve_iface_addr()) return;
 
     // 网络子系统（winsock 初始化）由调用方 network::init() 完成；此处不再重复
     if (!impl_->open_sender()) return;
@@ -505,6 +616,13 @@ std::string udp_mcast_transport::call_service(const std::string& host, int port,
 
 bool udp_mcast_transport::supports_binary() const {
     return true;
+}
+
+void udp_mcast_transport::set_multicast_interface(const std::string& ip) {
+    // 仅在启动前生效：socket 打开后再改不影响已设定的 IP_MULTICAST_IF
+    if (impl_->running.load()) return;
+    if (ip.empty()) return;
+    impl_->iface_ip = ip;
 }
 
 void udp_mcast_transport::set_tx_fault(double drop_rate, bool reorder) {

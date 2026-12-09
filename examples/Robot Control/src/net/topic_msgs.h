@@ -57,6 +57,23 @@ struct depth_msg {
     std::vector<float> data;
 };
 
+/// 相机彩色图（3 期 T3：stereo 发左目、realsense 发彩色；红外两路不发，D16）
+/// 头部给出宽/高/通道/每行字节数；width/height/channels/step 恒为解压后的原始图像尺寸，
+/// 与深度图逐像素对齐；data 为像素字节流，编码格式由 codec 指定。
+/// codec=0：data 为原始 BGR 字节（行主序，无压缩），长度 = step × height。
+/// codec=1：data 为 JPEG 码流（有损 q90），接收端 imdecode 还原成同尺寸 BGR，
+///          码流长度远小于 step × height，不再按该式校验。
+/// 新字段放在 step 之后、data 之前，payload 头由 5 个 u32 扩为 6 个 u32（24 字节）。
+struct image_msg {
+    std::uint32_t seq = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t channels = 0;
+    std::uint32_t step = 0;              ///< 每行字节数（width × channels），原始图像尺寸
+    std::uint32_t codec = 0;             ///< 0=raw 原始 BGR，1=jpeg 压缩码流
+    std::vector<std::uint8_t> data;      ///< raw 时长度 = step × height；jpeg 时为码流字节
+};
+
 /// 栅格（map / costmap 共用；values 行主序 [0,1]，-1 = 未知）
 struct raster_msg {
     std::uint32_t seq = 0;
@@ -167,6 +184,63 @@ struct payload_traits<robot_control::depth_msg, void> {
         m.max_range = r.f32();
         m.data = r.f32_array();
         return r.ok();
+    }
+};
+
+/// image（相机彩色图）→ 二进制轨
+/// 头部 6 个 u32（seq/width/height/channels/step/codec，共 24 字节）之后跟像素字节：
+/// width/height/channels/step 恒为解压后的原始图像尺寸；codec 指示 data 的编码格式。
+/// writer 侧用 byte_writer::raw 原样写入、不加长度前缀；reader 侧按 codec 分支截取：
+/// codec=0 按 step×height 截取原始 BGR；codec=1 把剩余全部字节当作 JPEG 码流。
+/// 两侧严格对称，头字段与深度图逐像素对齐不变。
+template<>
+struct payload_traits<robot_control::image_msg, void> {
+    static constexpr bool is_json = false;
+    static constexpr payload_track track = payload_track::binary;
+
+    static std::vector<std::uint8_t> to_bytes(const robot_control::image_msg& m) {
+        byte_writer w;
+        w.u32(m.seq);
+        w.u32(m.width);
+        w.u32(m.height);
+        w.u32(m.channels);
+        w.u32(m.step);
+        w.u32(m.codec);
+        if (!m.data.empty()) {
+            w.raw(m.data.data(), m.data.size());
+        }
+        return w.take();
+    }
+    static bool from_bytes(const std::vector<std::uint8_t>& blob,
+                           robot_control::image_msg& m) {
+        byte_reader r(blob);
+        m.seq = r.u32();
+        m.width = r.u32();
+        m.height = r.u32();
+        m.channels = r.u32();
+        m.step = r.u32();
+        m.codec = r.u32();
+        if (!r.ok()) return false;
+        const std::size_t off = r.consumed();
+        if (off > blob.size()) return false;   // 头部越界，判整帧无效
+        if (m.codec == 1) {
+            // jpeg：剩余全部字节为码流，不按 step×height 校验（码流远短于原始帧）
+            m.data.assign(blob.begin() + static_cast<std::ptrdiff_t>(off), blob.end());
+            return true;
+        }
+        if (m.codec != 0) {
+            // 未知 codec 无法安全解码，按 raw 处理会读出错位数据，故判整帧无效
+            return false;
+        }
+        // raw：按头部声明的 step×height 截取原始 BGR 字节
+        const std::uint64_t need =
+            static_cast<std::uint64_t>(m.step) * static_cast<std::uint64_t>(m.height);
+        if (need > blob.size() || off + need > blob.size()) {
+            return false;   // 头部声明的像素字节数越界，判整帧无效
+        }
+        m.data.assign(blob.begin() + static_cast<std::ptrdiff_t>(off),
+                      blob.begin() + static_cast<std::ptrdiff_t>(off + need));
+        return true;
     }
 };
 
