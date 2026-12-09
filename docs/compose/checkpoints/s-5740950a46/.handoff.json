@@ -1,0 +1,135 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-12-05-2026-12-05-t13-pose-attach.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-5740950a46",
+  "createdAt": "2026-12-05T08:35:08.482Z",
+  "updatedAt": "2026-12-09T12:33:31.164Z",
+  "sessions": [
+    {
+      "label": "s-5740950a46",
+      "id": "session-08634043-5c63-4bc3-8816-643d633b68a3",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-12-05T08:35:08.520Z",
+      "lastFrozen": "2026-12-05T08:35:08.482Z",
+      "checkpoints": [
+        {
+          "task": "T13-A",
+          "name": "pose-attach",
+          "round": "实现轮",
+          "file": "s-5740950a46__T13-A-pose-attach-实现轮.md"
+        },
+        {
+          "task": "T13-A",
+          "name": "pose-attach",
+          "round": "修复轮",
+          "file": "s-5740950a46__T13-A-pose-attach-修复轮.md"
+        },
+        {
+          "task": "T13-A",
+          "name": "pose-attach",
+          "round": "质量轮",
+          "file": "s-5740950a46__T13-A-pose-attach-质量轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-4ca658173c",
+      "id": "session-1af875c0-b934-46cf-a3e6-403a85dddb04",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-05T11:30:32.693Z",
+      "lastFrozen": "2026-12-05T15:20:04.965Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-4ca658173c__T13-pose-attach-b-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-4ca658173c__T13-pose-attach-b-qa-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-4ca658173c__T13-pose-attach-b-qa2-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-4ca658173c__T13-pose-attach-c-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-4ca658173c__T13-pose-attach-c-qa-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-4ca658173c__T13-pose-attach-cleanup-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-4ca658173c__T13-pose-attach-d-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-4ca658173c__T13-pose-attach-final-qa-质量轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-22beb52b17",
+      "id": "session-45714c40-4c74-4db8-802f-fbfd4c4d12c4",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-09T12:33:31.164Z",
+      "lastFrozen": "",
+      "checkpoints": []
+    }
+  ],
+  "tasks": [
+    "T13-A",
+    "T13-B",
+    "T13-C",
+    "T13-D"
+  ],
+  "files": [
+    "s-4ca658173c__T13-pose-attach-b-qa-质量轮.md",
+    "s-4ca658173c__T13-pose-attach-b-qa2-质量轮.md",
+    "s-4ca658173c__T13-pose-attach-b-实现轮.md",
+    "s-4ca658173c__T13-pose-attach-c-qa-质量轮.md",
+    "s-4ca658173c__T13-pose-attach-c-实现轮.md",
+    "s-4ca658173c__T13-pose-attach-cleanup-修复轮.md",
+    "s-4ca658173c__T13-pose-attach-d-实现轮.md",
+    "s-4ca658173c__T13-pose-attach-final-qa-质量轮.md",
+    "s-5740950a46__T12-t12-e2e-prof-c-质量轮.md",
+    "s-5740950a46__T12-t12-e2e-prof-c2-修复轮.md",
+    "s-5740950a46__T12-t12-e2e-prof-c3-修复审查轮.md",
+    "s-5740950a46__T12-t12-e2e-prof-qa2-质量轮.md",
+    "s-5740950a46__T12-t12-e2e-prof-修复审查轮.md",
+    "s-5740950a46__T12-t12-e2e-prof-修复轮.md",
+    "s-5740950a46__T12-t12-e2e-prof-实现轮-T12A-archive.md",
+    "s-5740950a46__T12-t12-e2e-prof-实现轮.md",
+    "s-5740950a46__T12-t12-e2e-prof-质量轮.md",
+    "s-5740950a46__T13-A-pose-attach-修复轮.md",
+    "s-5740950a46__T13-A-pose-attach-实现轮.md",
+    "s-5740950a46__T13-A-pose-attach-质量轮.md"
+  ]
+}
