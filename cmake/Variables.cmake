@@ -8,8 +8,8 @@
 # ==============================================================================
 set(MYLIB_PROJECT_NAME "mylib")
 set(MYLIB_VERSION_MAJOR 1)
-set(MYLIB_VERSION_MINOR 0)
-set(MYLIB_VERSION_PATCH 0)
+set(MYLIB_VERSION_MINOR 14)
+set(MYLIB_VERSION_PATCH 35)
 set(MYLIB_VERSION "${MYLIB_VERSION_MAJOR}.${MYLIB_VERSION_MINOR}.${MYLIB_VERSION_PATCH}")
 set(MYLIB_DESCRIPTION "A comprehensive C++ utility library")
 set(MYLIB_LANGUAGES CXX)
@@ -33,6 +33,12 @@ option(MYLIB_ENABLE_GPU "启用GPU支持" ON)
 option(MYLIB_ENABLE_PYTHON "启用Python绑定" ON)
 option(MYLIB_PARSER_ENABLE_JS "启用HTML解析器JS引擎集成" OFF)
 option(MYLIB_ENABLE_ASAN "启用 AddressSanitizer (仅 Debug 模式)" OFF)
+
+# Vulkan RHI 后端开关（T3）：默认 ON；OFF 时不定义 MYLIB_RHI_HAS_VULKAN、
+# 不创建 mylib_rhi_vulkan 目标（= 「不带 vk」配置路径）。
+# 即使 ON，仍需 find_package(Vulkan)（vulkan-loader/vulkan-headers）成功才会
+# 启用——依赖缺失自动跳过（C8：非平台门禁，纯开关+依赖门禁）。
+option(MYLIB_RHI_WITH_VULKAN "构建 Vulkan RHI 后端（需 vulkan-loader/vulkan-headers）" ON)
 
 # JS 引擎选择（仅在 MYLIB_PARSER_ENABLE_JS=ON 时生效）
 # 默认使用 quickjs-ng，支持 quickjs / quickjs-ng 两种后端
@@ -200,6 +206,7 @@ set(MYLIB_MODULES_ADVANCED
     rhi
     rhi_dx12
     rhi_opengl
+    rhi_vulkan
     engine
     UI
     ui_core

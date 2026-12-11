@@ -2,8 +2,30 @@
 
 本文档记录 My_lib 项目的重要变更和里程碑。
 
-**最新版本**: 1.14.35
-**更新日期**: 2026-11-04
+**最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
+**更新日期**: 2026-12-09（最新提交 `729ef158`）
+**条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
+
+## [Unreleased] - 2026-12-11（根文档职责规范与版本对齐）
+
+> 任务来源：规范 README/CONTEXT/STANDARDS/CHANGELOG 四文档的任务属性，按职责与近期提交修正内容，并在 STANDARDS 写下每个文件的职责范围。
+
+### ✨ Added
+- **docs(STANDARDS) · §9 根文档职责范围**：新增四文档职责总表（README 入口 / CHANGELOG 变更流水唯一详载源 / CONTEXT 工作态上下文 / STANDARDS 规范）、边界细则（版本三处一致、里程碑分工、引用有效性、体量上限、维护时机），并同步进 §7 提交自查清单与顶部关联入口。STANDARDS 由 273→ 315 行。
+- **docs(CHANGELOG) · 补录 12-03 CV RealSense 条目**：`84113e31`+`502434af` 已提交但未记账，现补入（RealSenseCamera / depth_colormap / 米制基础设施 / StereoCamera 米制改造 / vcpkg 声明）。
+- **docs(CHANGELOG) · 迁入4条 README 唯一副本**：推理并行 T5/T7 批、线程池 SMT 静态归因、推理 V1/V2 并行线 T4a–T4d、ONNX 协议线 T1–T3+T0——原仅存于 README「当前要点」，按 §9 归位到唯一详载源，并修正 11 月条目倒序。
+
+### 🐞 Fixed
+- **docs · 死链修正**：README/CONTEXT 引用已被 `729ef158` 删除的 `docs/compose/checkpoints/s-44fa8b5bcb/`，改链到台账固化提交 `e94bbc6f`。
+- **docs(README) · 规范冲突修正**：“全中文注释和命名”旧表述与 STANDARDS §1 相左，改为以 STANDARDS 为权威的条款索引表（本次用户明确确认）。
+
+### 📊 验证
+- 版本以 **1.14.35** 为权威，同步 `cmake/Variables.cmake`（1.0.0→1.14.35）与 `include/version.hpp`（1.7.4→1.14.35）；version.hpp 经 grep 确认无仓内引用点，零连带影响（各模块 `MYLIB_MODULE_REGISTER(...,"1.0.0")` 与 examples `project(... VERSION 1.0.0)` 为模块自身版本，不受库版本联动影响）。
+- 压缩后：README 172838→ 99k 字节（−42%），“当前要点”远期条目压为标题+核心摘要+指向 CHANGELOG（近期 11-21 起与灵枢保留）；CONTEXT 两巨型单元格 6485→1101 字符。所有被 stub 条目逐条核对 CHANGELOG 有对应日期块，无信息丢失；新写仓库内链接（方案/手册/README）均验证存在。
+
+### 📌 挂账 / 注意
+- **STANDARDS.md 仍未纳入 git 跟踪**（`git ls-files` 不可见），待用户授权 `git add`。
+- 未做全量构建与 ctest 验证（本轮仅文档与两个版本常量改动）；CMake 版本号变更需下次 configure 才会刷新产物 VERSION 元数据。
 
 ## [Unreleased] - 2026-12-09（Robot Control 相机→yolov8-pose 链路提效 + py 红点追踪，T1–T15/还债/T5 全过）
 
@@ -41,15 +63,21 @@
 
 - **fix(资源探测) · T2 GPU/显存探测修复 + 公共能力抽取**：把 `examples/ai_cli/src/server/sysinfo.cpp` 的 nvidia-smi 显式候选路径 + DriverStore 递归搜索 + CIM `Win32_VideoController` 回退抽为公共能力（`src/runtime/device/gpu_discovery.cpp`、`nvidia_smi_probe.cpp`、`gpu_info.cpp`），`examples/灵枢/src/resource/resource_gate.cpp` 的 `probe_resources_once` 改用同一实现（`#include "runtime/device/gpu_discovery.hpp"`），ai_cli 侧行为等价。
 - **fix(network) · T10 网络层超时分离反哺**：`include/network/types.hpp` 的 `socket_config` 拆 `recv_timeout_ms` / `send_timeout_ms`（默认 0 回落 `timeout_ms`，旧「同时设收发」语义兼容）；`tcp_client` 增可携带 `socket_config` 的构造函数 `explicit tcp_client(const socket_config&)`；`src/network/core/http_connection.cpp` 真正注入 sock_config（连接取 `connect_timeout_ms`、收取 `read_timeout_ms`、发送取 `write_timeout_ms`——此前建了却从未注入）；`receive_data` 收超时映射 `platform_error::connection_timeout` 带明确错误串。红线：不得把 connect 超时当 recv/send 默认，以免切断 llama SSE 长连接（`stream_socket_transport` 走裸 socket + 自建 timeval，与本改动解耦并回归）。
+- **fix(communication/core) · Windows `comm::shell()` 引号剥除修复（灵枢显存探测根因）**：`src/communication/core/shell.cpp` Windows 分支旧拼接 `"<powershell>" /c "<cmd>"` 以引号开头交给 `_popen` → CRT 原样交给 `cmd.exe /c`，cmd 的 `/c` 首引号剥除规则破坏内层结构 → **命令根本没执行**（stdout 恒空、stderr 报 `The directory name is invalid.`），Windows 上所有 `comm::shell()` 调用方取不到数据，灵枢显存探测因此 `device_count=0`（用户实机反馈「拿不到显卡数据」）。修复为 shell.cpp:15-22 Windows 分支把整串最外层再包一对引号（`""<powershell>" /c "<cmd>""`），Linux 分支行为不变、`shell_w()` 未改；修复后与原正确形态逐字节等价，既有调用方从「恒空」变「有数据」，属纯增益。真机（混合架构 AMD 610M + RTX 5060 Laptop）`ling_shu --server` 的 `/api/resource/query` 返回 `degraded:false`（由 true 变 false），闸门自报「可用 8151 MiB」，CIM 回退不再触发；未引入第三方依赖（`lfreist-hwinfo` 记为备选观察项，方案 C1「零外部依赖」不变）。配套 `tests/runtime/test_gpu_discovery.cpp` 追加 4 用例（坏候选回退 DriverStore / 真机 smi CSV 解析 / 真机 CIM 回退解析 / shell 捕获断言），共 8 用例全绿。
 
 ### 📊 验证
 
 - T6（实现轮检查点 `T6-run-api-client-实现轮.md`）：`build/t6` 的 `ctest -C Release -R lingshu` → `100% tests passed, 0 tests failed out of 22`、`Total Test time (real) = 19.16 sec`；进程级端到端在独立端口 38765/38771 走通「拉起后端 → 两轮流式 → 退出」，收尾无残进程、8765 保护区未触碰、`run_registry.json` 清空；真机 llama 因缺 ggml/llama/mtmd DLL（0xC0000135）不可行，以进程级 llama 桩 + 自动化测试替代（方案允许）。
-- T9 手册同步两遍：本条目随第二遍追加；手册一致性质量轮仍未执行（不在本轮实现轮范围），T9 质量门第 3 条待质量轮独立验收。
+- T9 手册同步两遍：本条目随第二遍追加；手册一致性质量轮与 T9 新鲜终验均已执行并**通过**（2026-12-09，0 阻断 / 5 非阻断），T9 质量门第 3 条闭环。验收基线为用户裁定的「本专项改动集 CTest + examples 聚合编译」而非全仓全量（用户原话「禁止全量，且编写规范里写的是example需要验证编译」）。
 - T9 回归三件套（回归实现轮实测，`build/t9`，2026-12-09）：
   - **CTest（本专项改动集对应目标）**：`ctest -C Release -R "test_lingshu_|test_http_server_stream|test_ssl_frame_log|test_network_timeout_split|test_httplib_direct"` → `100% tests passed, 0 tests failed out of 26`（tests/ling_shu 22 项 + tests/network 4 项），`Total Test time (real) = 20.06 sec`，无 Failed、无 Not Run。全仓 1755 个注册测试未做全量运行（用户裁定「禁止全量」），未构建的其余测试不在本轮结论内。
   - **examples 聚合构建（STANDARDS §4.6）**：`cmake --build build/t9 --config Release --target examples` 增量复跑，失败目标恒为 `docker-helper` 与 `my-cloud-server` 两个 `LNK1181: 无法打开输入文件 mylib_thread.lib`——即本条目下方既有基线腐化（HEAD 69a84936 既存、与本任务无关、另案处理），非本专项引入；其余全部示例目标（含 `ling_shu`、网关、Robot Control、yolov8_demo、ai_cli、手机管理、脚本管理器、数据集标注等）编译链接通过，灵枢零编译回归。
   - **`--run` 端到端（独立端口 38811，非 8765）**：fixture 桩 `test_lingshu_fake_llama_fixture.exe` 复制为 `<exe>/bin/llama-server.exe`，模型 `models/T6Demo/T6Model/t6-model.gguf`（8 MiB 占位），`config.json` `v1_auth=1`，stdin 两轮 + `exit`；命令 `ling_shu.exe --run T6Demo/T6Model --port 38811` → **退出码 0、7.58 s**，stdout 链路完整：「[后端] 灵枢后端已就绪（本会话拉起）：第 2/100 次探测就绪」→「灵枢会话已就绪 … 后端：http://127.0.0.1:38811（POST /lingshu/v1/chat/completions 真流式）」→ 两轮 `>>> ` 流式回复 →「[停机] 本会话拉起的灵枢后端已退出（llama 与注册表条目已清理）」→「[退出] … 本会话拉起的后端已停机」，stderr 空（无 `[本轮失败]`）；后端日志见 5 个 `/lingshu/v1/*` 路由注册与 jit 拉起 `bin\llama-server.exe --host 127.0.0.1 --port 8081`；收尾零残进程（ling_shu/llama-server 进程数 0）、38811/8081 无监听、`lingshu.ctl` 不存在、`run_registry.json` 为 `{"entries":[]}`，**8765 全程 PRE/POST 均无监听（保护区未触碰）**。真机 llama 仍缺 ggml/llama/mtmd DLL（0xC0000135），沿用桩替代口径。
+- T9 终验（新鲜质量轮，2026-12-09，**通过**：0 阻断 / 5 非阻断；与上方回归轮并存，两组数字各自标注轮次）：
+  - **CTest（本专项改动集，`build/t9` 目标级重建后）**：`100% tests passed, 0 tests failed out of 26`，**两轮 35.48s / 23.69s**（回归轮旧 exe 早于 shell.cpp 修改，其耗时证据在终验中弃用）。
+  - **定向回归**：`build/t2` 六目标 **6/6，7.74s**；`test_gpu_discovery` **8/8**。
+  - **examples 聚合（STANDARDS §4.6）**：仍仅 `docker-helper` 与 `my-cloud-server` 两个既有 `LNK1181`（mylib_thread.lib，HEAD 69a84936 基线腐化），**零新增失败**。
+  - **`--run` 端到端（独立端口 38825，非 8765）**：**退出码 0 / 8669 ms / 零残进程**，8765 全程未碰。
 
 ### 📌 挂账 / 注意
 
@@ -57,6 +85,8 @@
 - `default_identity_verifier` 仅 `pid_alive`，PID 复用误杀窗口仍在（沿用 T8 裁定未修）。
 - `roles/job_object_guard.*` 与 `RunRegistry::prune_dead_entries` 在 T6 后已无生产调用点（对象移交后端，实现与单测保留，见手册 `roles.md` §5.4）。
 - `--run` 与后端同控制台时 Ctrl+C 会同时命中后端 `console_handler`（既有行为，T6 未改）；`v1_auth=1` 时若 `lingshu.ctl` 被外部删除，`--run` 明确报错退 3（不绕过鉴权）。
+- **挂账（专项二 T2 轮记录，用户裁定另立缺陷任务）**：① 公共模块 `active_connections` 下溢/连接任务重复执行导致 `test_http_server_stream` 约 4% 概率判红；② `tcp_server::stop()` 不等在飞连接任务；③ message/线程池退出链竞态；④ 流式 worker 尾部无完成信号。
+- **观察项**：CIM 回退在混合架构下把核显+独显 AdapterRAM 相加且 32 位截断（本机只得 4608），仅在 nvidia-smi 主路径失效时暴露。
 
 ## [Unreleased] - 2026-12-07（Robot Control 专项 2.5：python 侧 yolov8-pose 魔改模型联动，T1–T5 全过）
 
@@ -199,6 +229,29 @@
 - A 段最终质量轮（全量覆盖 T1–T9）未在本轮范围，由父会话排程；本会话为 T8 文档手册同步（只改文档与 CMake 注释行，零代码逻辑改动）。
 - UI 为占位接口（examples/灵枢/src/ui/ui_placeholder.cpp），本体待下阶段声明式 UI 接入；LINGSHU_BUILD_UI 两配置编译绿为既有质量门。
 - 灵枢产物按整批口径拷 exe 旁 bin/：llama-server.exe + 构建树运行时 DLL（llama*/ggml*/mtmd*，含 llama-server-impl.dll）+ 可选 VC 运行库，按小写文件名去重逐个 copy_if_different，成功项记入 copied_artifacts（方案 §7 台账 279 行裁定），后续文档勿再写「未拷贝」。
+
+## [Unreleased] - 2026-12-03（CV RealSense 深度相机 + 双目米制深度 + 深度伪彩渲染）
+
+> 提交 `84113e31`（实装，48 files）+ `502434af`（vcpkg.json 补 `realsense2` 依赖声明）。本轮补录：该批已提交但当时未入 CHANGELOG。
+
+### ✨ Added
+
+- **feat(CV) · RealSenseCamera**：`include/CV/camera/realsense_camera.h` PIMPL 实装，公有头零 librealsense 泄漏；四路流 color BGR8 / depth Z16 / IR1 Y8 / IR2 Y8，640×480@30，深度出 `CV_32FC1` 米制（无效 `0.0f`），`align_to_color` 默认开；无 SDK 时 stub TU 顶替实装 TU。
+- **feat(CV) · 深度伪彩渲染**：`include/CV/camera/depth_colormap.h` 百分位直方图法，返回 `mylib::result<DepthRange, cv_error>`；固定量程压空时回退百分位区间而非整帧拒绘。
+- **feat(CV) · 米制基础设施**：`CameraBase` 新增 `CV::CameraIntrinsics` / `CV::DepthUnit` / `CV::disparity_to_meters`，与 `protected virtual on_preview()`（默认行为逐字等于原 imshow 块）。
+- **feat(engine) · 内参互转**：`engine/core/depth_backproject_cv.h` 以 `__has_include` 守卫提供 `to_engine_intrinsics` / `to_cv_intrinsics`（逐字段拷贝），engine 仍零依赖 CV。
+- **test(CV) · 三目标入库**：`test_cv_realsense_camera`（无设备软跳过）、`test_cv_depth_colormap` 17 用例、`test_depth_backproject_cv` 5 用例；双目测试改米制口径。
+- **docs · 手册三新页**：`realsense_camera.md` / `depth_colormap.md` / `depth_backproject_cv.md`，同步 `cv/README` 四表与 `camera_base` / `stereo_camera` 两页。
+
+### 🐞 Fixed / Changed
+
+- **feat(CV) · StereoCamera 米制改造**：新增 `stereo_calibration`（`CameraIntrinsics` + `baseline_m`，缺省按 HBVCAM-W2280U3-2 规格推算 fx=fy=1000 / cx=640 / cy=360 / 1280×720 / 0.06 m，**名义值非实测**）；`depth_compute_once` 内按 `Z=fx*B/d` 换算（无效 `0.0f`）；内参传全 0 可退回视差口径（无效 `-1000.0f`），新 `depth_unit()` 查单位。
+- **chore(deps) · vcpkg 声明补齐**：`vcpkg.json` 补 `realsense2`；构建侧 `CONFIG QUIET` 探测 + `MYLIB_HAS_REALSENSE` 宏驱动实装/stub 互斥条件源。
+- **test(CV) · 腐化隔离**：交互式 demo 标 `DISABLED` + `LABELS interactive` 摘出默认 CTest 集。
+
+### 📌 挂账 / 注意
+
+- 真机未验证：四路流协商、align 是否保留 IR 帧、`depth_scale` 实测值、双目内参为名义值待实测标定。
 
 ## [Unreleased] - 2026-12-02（rhi 调试层复活与日志减负）
 
@@ -387,7 +440,7 @@
 - `ctest -C Release -R "^test_gpu_"` = **35 条 / 33 Passed / 2 Failed**（两例均 GL 侧、2026-11-21 全量 ctest 首现、根因未定性，按方案 §1.2 豁免；DX12 臂全绿）
 - 13 键对拍 **4/4 Passed**、13.45 s（首跑）/ 13.71 s（修复后复跑）；`probe_key_set=13 tested=12 skipped=0 na=1 union=13`、双向集合断言 `missing=0 extra=0 => SAME`；表行 `PASS=43 FAIL=0 SKIP=1 N/A=1`、回退 12 行全 `memcmp=0`
 - 数值：fp32 worst `max_abs=8.345e-7`（dense@(4,256)）、良态 `max_ulp=92`；fp16-A worst 2.096e-3、fp16-B worst 2.135e-3（≤5e-3）；`fp16_native_keys={conv2d,dense}`、`fp16_unsupported_keys={conv_bn_silu}`；dense 反向 64 轮 `|last-first|=0`、`∇x bit_same_as_first=64/64`
-- plan_hash 台账：demo `budget=32` ⇒ `3438dcde6ccf0240`；`test_v3_acceptance --threads 4` ⇒ `041c8bda42cf7007`（ALL PASSED）；合成图基线 `dc1972e3b1876bbb` 4/4
+- plan_hash 台账：demo `budget=32` ⇒ `994217e5d4df800d`（T9 融合缺省开后重录；本 T10 交付时为 `3438dcde6ccf0240`）；`test_v3_acceptance --threads 4` ⇒ `f8efbc7059e7284a`（T9 起；本 T10 交付时为 `041c8bda42cf7007`）（ALL PASSED）；合成图基线 `dc1972e3b1876bbb` 4/4（**未变**）
 - 两干净窗 W2/W3（电源 100% Turbo、`build_procs=none`、300 s 冷却）：V1/V2 GPU 相对 CPU 已落盘（V1 real 1.52–1.82×、V1 latency `e2e_p50` 0.519–0.625×、V2 real 0.54–0.70×）；V3 臂恒 CPU（bench 未接 `GpuExecSession`）
 - 显存三路：`before 16.46 MB → frame1 49.34 MB(+32.88) → frame2 77.40 MB(+28.06) → release 77.40 MB 不回落`；池 `bytes=46.14 MB`；几何单帧 ≈7.8 MB ⇒ **4.2× / 3.9×**；`plan.memory.peak_bytes=0` 不可作口径
 - 锚点回核：方案 298/298、`gpu_backend.md` 83/83、`parity.md` 46/46、`demo.md` 56/56、`acceptance.md` 19/19、`postprocess.md` 172/172 `MISMATCH=0`
@@ -398,6 +451,23 @@
 - 无 DX12 机器 skip(77) 分支已实现、**未真机验证**；GLSL→HLSL 翻译器缺陷（`dx12_shader.h` 的 `[numthreads]` 就地替换）**完全挂起、近期不碰**，`test_rhi_dx12` 2 例与 `attention` 4 处维持既有豁免/缺口
 - T10.3 只交付单帧 GPU 执行器 ⇒ demo GPU 臂执行级 inflight=1（每帧 GPU 槽/算子实例克隆超出 T10 范围）；GL 能力三条缺口补齐前不进 T10 交付面
 - 两干净窗协议细目（时长/重复次数/进程黑名单）仍未定稿；`postprocess.md` 的 `ProcessorDesc` 锚点精度项与方案 D1-v3 质量门的历史句为可选清理项（非阻断）
+
+## [Unreleased] - 2026-11-07（推理并行长程任务 T5 收尾批 + T7 批，提交 `3029a6d4` + `11dc0205`）
+
+> 补录：本批已提交但当时仅记于 README「当前要点」，现迁入唯一详载源。基于 `00c88734` 两笔提交——`3029a6d4`（T5 收尾批 11 路径）+ `11dc0205`（T7 批 9 路径）。
+
+- **接续基线**：基于 `00c88734` 的两笔提交——`3029a6d4`（T5 收尾批，11 路径）+ `11dc0205`（T7 批，9 路径）。
+- **T5 收尾批（`3029a6d4`，11 路径）**：① C3 断言按 R15③/R17④ 收口结果级（recognizer 只留 NaN 门、bench parity 改 boxes_equal 结果级，tp/lat/R10/R11 阈值全未动）；② 归因发现 bench `--device rhi` **从未接线**（历史「DX12 读数」实为 CPU @640，2307ms≈CPU 2637ms；用户观察 0.2s/框=DX12 真值、24fps=相机刷新）→ 接线落地（两臂 set_device(RHI)+逐臂 device 自证+设备不一致即测量无效门）；③ v2_interop=0 归因=official 图近链式无 fan-out 的计数口径，非故障；④ compute_shader.h 退出期 0xC0000005 修复（根因 MSVC 主线程 thread_local 析构早于 atexit → ~compute_context→shutdown→local_binding_table().erase 访死表；析构路径 shutdown(false) 不取本线程 TLS、表存储原样零泄漏、不自制线程池不碰 runtime；7 场景 exit 0、RHI VERDICT 正常产出）；⑤ 手册 D1–D12 清扫（行号 26+3 处、buffer_pool epoch 章、dx12_context T5 三处、C3 口径句；strict 引用 102→137 全过 0 残留）——全部经修复审查轮闭环。
+- **T7 批（`11dc0205`，9 路径）**：① run_yolov8 菜单第 9 项可选 InferRev V1/V2（缺省 V1、rev 只经引擎初始化参数、C2 零键零宏）、DemoAsyncLayer 适配（V2 走 AsyncParallelEngine、无运动补偿 WARN、V2×GL 显式拒绝）、滚动性能统计（rev 标签+平均/最新帧耗时+等效 FPS）；V1 路径逐字不变（diff 恰 2 处机械替换）；② 用户实跑：V2 ≈447–504ms/5–9FPS、V1 ≈299ms/5.5FPS，观感「3 帧流畅→大卡顿」；③ 载体错峰派发修复（根因：AsyncParallelEngine 3 执行槽 0 排队缓冲令牌环，相机节拍下相位聚簇、3 连发+296–401ms 空窗、73% 丢弃；修复=派发间隔下限滚动 EMA(service)/max_inflight + bootstrap 450ms 先验 + 条件变量事件驱动；探针 max gap 433→189–289ms、间隔≈150ms、C4 全不变量保持、test_async_parallel 9/9 含新 T9 时间线用例）；④ 吞吐稳态 −2~4%（≤0.25fps）用户裁定**有条件接受**不回滚、bootstrap 先验保留；2 minor（async_parallel_engine.md:18 TOC 锚、§8 措辞）留档不修。
+- **挂起/遗留台账（照登）**：性能模块（bench 2.5× 正式复测）挂起由 T7 承接（方案 R18/R19）；C1 遥测=结构性证明；640 采样不跑；ctest 维持对应集；−5.1% 挂起；红名单（基线 4 复现+test_onnx_standard_export 绿+新红 test_rhi_dx12 HLSL X3000/test_gpu_cpu_benchmark NDJSON 留档不修、**test_ultralytics_recognizer raw_diff 因 C3 收口转绿**、3 个编译失败旧目标只报告不修）；C3 遗留两项（confidence 单列探针、gemm 余数 FMA 化）留专项；F1/F2/F3（T7 质量轮备注）留档；真实负载 V2 时间线取证未做（用户实跑验证由用户执行）。
+- **最终验证门（2026-11-07 收尾轮，错峰派发 `11dc0205` 后补跑）**：两组定向 ctest 全绿——RHI/GPU 6 目标（test_v2_dx12_parallel / test_gpu_detect_head / test_gpu_batch_recording / test_rhi_deferred_submit_dx12 / test_rhi_deferred_submit_gl / test_dx12_buffer_pool）**6/6 Passed**；推理 9 目标（test_ultralytics_recognizer / test_parallel_inference / test_async_inference / test_async_parallel / test_intra_op_parallel / test_intraop_scheduler / test_inference / bench_inference_v1v2_smoke / bench_inference_v1v2_real_smoke）**9/9 Passed**，合计 15/15、0 失败。
+
+## [Unreleased] - 2026-11-07（线程池 SMT 并行效率与尾部衰减静态归因，静态定稿）
+
+> 补录：纯静态归因、零代码改动、不构建不跑 ctest；方案 `docs/compose/plans/2026-11-06-线程池-SMT-并行效率与尾部衰减静态归因.md`。
+
+- **交付**：`docs/compose/plans/2026-11-06-线程池-SMT-并行效率与尾部衰减静态归因.md` —— T1–T5 每任务实现轮+质量轮、最终质量轮全过；§2.1 实采基线 + 附录 A–E；三量分列（SMT 效率 / p95-p99 尾部 / 臂间 −5.1%），**纯静态归因、零代码改动、不构建不跑 ctest**。
+- **2026-11-07 bench 实采**（AMD Ryzen 9 9955HX 16C32T，空机窗口，`bench_thread_pool.exe` 未重建，HEAD `d3315a63`）：32T 扩展比 **18.22** = **113.8% 物理核 / 56.9% 每线程**（δ≈0.76）、平均并发度 **30.05/32**、前 16 任务落 16 个互异物理核 + 17–32 为 SMT 兄弟；5 轮满载无停摆、仅最后 ~1–2 ms 衰减；off 臂并行墙钟不劣于 on（配对 +0.51% 噪声内）——32T 损失来自兄弟统一降速（核当量≈1.14），非慢块拖尾/主 LP 空转；−5.1% 归窗口/布局待复采。
 
 ## [Unreleased] - 2026-11-04（runtime 线程池全大核计算位图 + 物理核优先定向投递）
 
@@ -427,6 +497,29 @@
 - T0 基线冻结遗留：LAN-1（~30ms 慢轮）未闭合；LAN-2/3/4/6/7/8 口径与探针分辨力待办
 - 验证面：**非 Windows / >64 LP / 异构机均未验证**（本机为单组 16C32T 同构 AMD）
 - 已知边界：`temp_workers_` 只增不减；`dispatch_stats()` 为诊断 API 非稳定契约；`MYLIB_POOL_FORCE_TOPOLOGY` / `MYLIB_POOL_FORCE_BIND_FAIL` 为仅测试钩子
+
+## [Unreleased] - 2026-11-02~05（推理 V1/V2 并行线 T4a–T4d：V2 并行引擎 + 算子内并行决策器 + V1 缺省接入）
+
+> 补录：已提交 `138923de`→`8b90b68e` 共 6 条；CPU @160 V2/V1 吞吐 2.883×。README 原「当前要点」为唯一副本，现迁入本文件。
+
+- **T4a V1 定锚 + V2 并行引擎（`138923de`）**：V1 按行为锚定定为语义基线，三处强制同步锚点不动（逐算子 submit_and_wait、逐次 get_as_cpu 读回、调用线程内解码）；新增 `IInferenceEngine` 抽象 + `InferRev` 工厂（rev 只经引擎初始化参数传入、缺省 V1，不入 NetworkConfig/配置文件/CMake 宏）+ **V2 `ParallelInferenceEngine`**（单引擎单算子集单权重，帧间流水线推进，每算子使用守卫 + 输出句柄交接，帧内 inter-op + 每帧一次批提交）+ **`AsyncParallelEngine` 异步在途层**（缺省 3 帧在途、可配、保序交付、满队列丢最旧并计 dropped；V2 声明并发预测走专用帧线程，V1 压回池任务单发）+ 基准 `bench_inference_v1v2`（同进程两臂、打印适配器与 DX 调试层状态）。
+- **T4b 算子内多线程内核（`911b6717`）**：`core/intraop_parallel` 块执行器 + conv2d/pooling/concat 三算子分块并行内核（并发安全靠每算子使用守卫），起步用静态阈值（conv2d 256 列 / pooling 2048 元素 / concat 16384 元素）。
+- **T4c 并行宽度决策器（`eb0b85f8`）**：新增 `core/intraop_scheduler`（decide/run/note 三件套）统一取代三处静态阈值——四滑窗负载、每块最少工作量（grain）、单线程探针 + 实测加速比闸门（kMinSpeedup=1.25）、冷启动保护、关闭态每 256 次再探索；V2 引擎注入帧上下文（在途帧 + 就绪节点）；拒绝分支连 gemm_mt 一起关。
+- **T4d V1 缺省接入 + 池内闸门修正（`6d17b484` + `8b90b68e`）**：V1 生产 predict 路径缺省吃算子内并行（入口设线程局部 hint=hardware_concurrency、宽度由决策器裁剪，`inference_engine.cpp` 仅 2 hunk 6+/6−、总行数 610 不变、三锚点逐行不动），同步/异步两路径实测吃到（新增 T8/T9/T6 用例）；修复批把池内第一道闸回原单线程路径（`nominal_width_context` 不得绕过负载/grain/加速比闸门，池内并行执行不可用即回原串行路径），2 个测试断言跟随意图改写、6 篇手册同步。范围边界：predict_batch / predict_batch_with_config / detect 不在 hint 作用域内，仍为旧行为。
+- **一致性口径（C3 结果级收口）**：V1/V2 判「框集合一致 + box/conf ≤1e-5」（实测 box 最大差 ≤1.788e-07、@320 逐位对拍 memcmp 0.000）；真实图原始张量差 1.6~5.5e-5 定性为两臂块划分不一致时 gemm N 余数标量路径（两次舍入）与微核 FMA 链（一次收缩）的固有 ULP 差（两臂等宽恒 0.000e+00、`MYLIB_GEMM_MT=0` 读数不变）；用户裁定不改 gemm，缺陷已登记 CONTEXT 已知问题。
+- **关键实测**（AMD Ryzen 9 9955HX 16C32T，CPU 档，真实 yolov8n，2026-11-02）：@160 在途 3 real 档 V1 5.97 fps → V2 17.23 fps = **2.883×**（≥2.5 目标，逐轮 2.882/2.881/2.885；官方直出 2.878×、@640 2.486×）；单帧 @160 在途 1：V1 167.08 ms → V2 174.13 ms（V2 慢 4.2%，`--intraop 1` 复测 1.001，差额全部来自算子内并行的池提交开销）；CPU 绝对性能属既定（@640 约 2637 ms/帧）。
+- **测试与手册**：新增 `test_parallel_inference` 9 + `test_async_parallel` 8 + `test_intra_op_parallel` 5 + `test_intraop_scheduler` 9 + `test_async_inference` 15（原 14 + T4d 1），V1 既有 `test_inference` 17 断言不放宽；手册同步 `docs/开发手册/ai/neural_network/`（inference 四篇、core 三篇、operators 三篇、runtime 两篇）。
+- **挂账**：2.5× 与单帧延迟的正式验收留最终质量轮（DX12 主战场，须同调试层状态两臂）；@160 real 档 V1 修后背靠背 A/B 吞吐 0.949（−5.1%）挂起（p50 +1.27% 带内、latency 档与 @320 四项全带内），用户裁定不再复采、留最终质量轮或专项处置；T5（DX12 调试层探测 + 同状态两臂断言）未实施，T6（GL 显存口径/池加锁/V2 显式退化）挂起；全量最终质量轮未做。
+
+## [Unreleased] - 2026-11-01~02（ONNX 协议线 T1–T3 + T0 收尾：自描述 / 双形态导出 / ultralytics 标准图直读）
+
+> 补录：`70174d23`→`aa37e587` 共 12 条合入。README 原「当前要点」为唯一副本，现迁入本文件。
+
+- **T1 自描述补全与库内重建（`70174d23` + `d432617d` + `80da40bf`）**：新增 `versioning/onnx/onnx_selfdesc`（属性映射表覆盖 builtin_registry 全部可导出算子、属性采集以活算子为准、图输入输出维度逐节点传播）+ `onnx_network_config::load_network_config_from_onnx()`（demo 内联重建逻辑下沉为库内公共入口，单 onnx 不再依赖外部 `_config.json`）；`save_onnx` 逐节点写 attribute、graph.input/output 带 dims 与 elem_type、metadata 补 `mylib_graph_form`/`mylib_attr_schema` 等键；顺修 parser FLOAT 属性 wire type（旧实现按 1 判定会静默丢弃标准 FLOAT 属性）并把 attribute_type 枚举对齐官方 onnx.proto 数值；新增 `test_onnx_format` 7 用例 + `test_checkpoint` 2 用例。
+- **T2 标准算子图双形态导出（`5fd9bc26` + `681dfd3a`）**：新增 `versioning/onnx/graph_ir`（标准算子图 IR + 内部⇄标准算子映射表 + BN 恒等化/权重重排/DFL 锚点共享件）与 `standard_exporter`（c2f/sppf/detect_head/conv_bn_silu 展开标准子图），`checkpoint_io::save_onnx` 双形态出口：融合图逐字节不变、标准图另落 `<base>_standard.onnx`（metadata `mylib_standard_form` 交叉引用）；detect_head 按官方语义展开后与仓内真实 yolov8n.onnx 节点直方图逐项相等，参数量 3,173,088 = 源 3,151,904 + 恒等 BN 21,184；`test_onnx_standard_export` 6 用例。
+- **T3 ultralytics 识别器（`814eb313`）**：新增 `versioning/onnx/ultralytics_recognizer`，按映射表反向识别 c2f/sppf/detect_head/conv_bn_silu/concat/upsample，标准图直读进内部融合 DAG（BN 恒等化、DFL 表达识别后丢弃、bottom-up 跳连由图边还原、卷积 OIHW→[O,I*K*K]）；公共入口 `load_ultralytics_onnx` / `apply_recognized_weights` / `save_recognized_onnx`，失败给 9 态 `recognizer_status` + 未识别节点清单，不静默降级；`test_ultralytics_recognizer` 5 用例（真实 yolov8n.onnx 直读→建网→predict 出框，与离线脚本产物两臂 raw/逐框 ≤1e-5）。
+- **T0 收尾与资产口径（`8ed44e81` / `aa37e587` / `fddef520`→`5cf9bedb`）**：yolov8 demo 官方 onnx 直读回退入库并修临时文件三隐患；测试资产缺失统一 CTest `SKIP_RETURN_CODE` 绿灯 + `MYLIB_REQUIRE_ASSETS` 严格模式；真实模型资产口径对齐（yolov8n-office-old 配对产物为回归对照档、office 官方直出为主档）。
+- **手册**：新增 `versioning/onnx/{onnx_selfdesc,onnx_network_config,onnx_recognizer}.md`，`versioning/checkpoint_io.md`/`onnx_export.md`/`ultralytics_model_loading.md`（§10 库内直读）同步，ai README 索引重盘。
 
 ## [Unreleased] - 2026-10-31（智能体预设框架 AI/agent T1–T9 收口）
 
