@@ -1194,6 +1194,39 @@ LASER_MARK_HALF: Final[int] = 12
 LASER_MARK_TICK: Final[int] = 4
 #: 红点「口」字标记颜色（BGR）：亮红底 + 黄色描边在深色背景最显眼。
 LASER_MARK_COLOR: Final[tuple[int, int, int]] = (0, 255, 255)
+#: 红点检测日志的最小间隔（秒）。py 侧对外组播当前没有消费者，命中状态只能靠控制台/
+#: 落文件观察；全帧率打印会淹没 27fps 的 f# 行，故限流到 1Hz。
+#: 可调：想看得更勤就下调（如 0.5），日志太频繁就上调（如 2.0）。
+LASER_LOG_INTERVAL_S: Final[float] = 1.0
+#: 红点日志上次打印的 monotonic 时刻（限流状态，仅 _log_laser 读写；
+#: 0.0 表示尚未打印过，首帧即打）。
+_laser_log_last_ts: float = 0.0
+
+
+def _log_laser(laser: "tuple[float, float, tuple[float, float, float] | None] | None",
+               laser_score: float) -> None:
+    """红点检测结果 1Hz 限流打印（命中状态 + (u,v) + 红晕分 + 相机系三维）。
+
+    laser 为 gate 阶段的 (u, v, xyz_mm|None)，laser_score 为 detect_laser 的
+    redBloom。命中打 u/v/红晕分/三维，无深度时显式 k=null；未命中打 no-target。
+    一律 flush=True —— 子进程 stdout 没有消费者时要能直接落文件，不靠退出刷缓冲。
+    """
+    global _laser_log_last_ts
+    now = time.monotonic()
+    if now - _laser_log_last_ts < LASER_LOG_INTERVAL_S:
+        return
+    _laser_log_last_ts = now
+    if laser is None:
+        print("[realtime] 红点 no-target", flush=True)
+        return
+    lu, lv, laser_xyz = laser
+    xyz = _proto_pt(laser_xyz)
+    if xyz is None:
+        k_txt = "null"
+    else:
+        k_txt = f"({xyz[0]:.3f},{xyz[1]:.3f},{xyz[2]:.3f})m"
+    print(f"[realtime] 红点 hit u={lu:.1f} v={lv:.1f} bloom={laser_score:.0f} k={k_txt}",
+          flush=True)
 
 
 def draw_rgb_overlay(color_bgr: np.ndarray, doc: io.FrameDocument,
@@ -1587,20 +1620,24 @@ def run_frame_loop(
                     crop_xyzs = compute_crop_xyzs(snaps, depth_ctx)
 
                     # ---- 红点（激光光点）检测 + 相机系三维坐标（gate 阶段算好，随
-                    # 结果项回主线程）：detect_laser 用 LAB a 通道抗过曝，返回
-                    # (u, v, score)；命中时 depth_ctx.point3d 拿 XYZ(mm)（无深度/
-                    # 采样失败 → None），主线程 _proto_pt 重排为协议系米并写帧行 l。
-                    # 检测异常隔离在本帧内，不让红点功能拖垮整条跟踪管线。----
+                    # 结果项回主线程）：detect_laser 用「近白偏红核心 + 外围红晕」双层
+                    # 判别，返回 (u, v, redBloom)；命中时 depth_ctx.point3d 拿 XYZ(mm)
+                    # （无深度/采样失败 → None），主线程 _proto_pt 重排为协议系米并写
+                    # 帧行 l。检测异常隔离在本帧内，不让红点功能拖垮整条跟踪管线。
+                    # 检测结果按 1Hz 限流打一行日志（组播当前无消费者，只能看控制台）。----
                     laser: "tuple[float, float, tuple[float, float, float] | None] | None" = None
+                    laser_score = 0.0
                     try:
                         laser_hit = laser_detector.detect_laser(frame.color)
                         if laser_hit is not None:
-                            lu, lv, _score = laser_hit
+                            lu, lv, laser_score = laser_hit
                             laser_xyz = (depth_ctx.point3d(lu, lv)
                                          if depth_ctx is not None else None)
                             laser = (lu, lv, laser_xyz)
                     except Exception:  # noqa: BLE001 —— 红点检测失败按未检测到降级
                         laser = None
+                        laser_score = 0.0
+                    _log_laser(laser, laser_score)
                 except Exception as exc:  # noqa: BLE001 —— 单帧失败隔离（同 infer 口径），不杀线程
                     _put(out_q, {"error": exc, "stage": "gate", "frame": frame})
                     continue

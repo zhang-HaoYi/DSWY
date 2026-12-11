@@ -295,7 +295,8 @@ class MulticastFrameSource:
         self._sock: socket.socket | None = None
         self._lock = threading.Lock()
         self._pending: dict[tuple[int, int], dict[str, Any]] = {}
-        self._frame_q: queue.Queue[Any] = queue.Queue()
+        # 收帧队列有界为 1，下游慢时只保留最新帧，防止旧帧无限积压造成帧延迟随时间累积。
+        self._frame_q: queue.Queue[Any] = queue.Queue(maxsize=1)
         self._depth_slot: tuple[int, Any] | None = None
         self._image_slot: tuple[int, Any] | None = None
         self._paired_img_seq: int | None = None
@@ -304,6 +305,8 @@ class MulticastFrameSource:
         self._started = False
         self._frames_built = 0
         self._frames_read = 0
+        # 因收帧队列满而丢弃的旧帧数，供 describe() 观察。
+        self._frames_dropped = 0
         self._first_logged = False
         self._cam_logged = False
         self._reg_logged = False
@@ -402,6 +405,7 @@ class MulticastFrameSource:
             f"长度不符={s['len_mismatch']} 载荷坏={s['bad_payload']} "
             f"无深度弃像={s['no_depth']} jpeg成功={s['jpeg_ok']} jpeg失败={s['jpeg_fail']} "
             f"建帧={self._frames_built} 读出={self._frames_read}"
+            f" 弃旧帧={self._frames_dropped}"
         )
 
     def _recv_loop(self) -> None:
@@ -620,7 +624,15 @@ class MulticastFrameSource:
             inner = "有" if fx is not None else "无"
             print(f"[node] 首帧配对：color={iw}x{ih} depth={depth_arr.shape[1]}x"
                   f"{depth_arr.shape[0]} 内参={inner}", flush=True)
-        self._frame_q.put(frame)
+        # 队列容量 1，满时丢掉旧帧塞入最新帧（drop-oldest）；延迟因此有上限，
+        # 代价是下游慢时偶发跳帧，符合实时追踪优先语义。
+        while True:
+            try:
+                self._frame_q.get_nowait()
+                self._frames_dropped += 1
+            except queue.Empty:
+                break
+        self._frame_q.put_nowait(frame)
 
     def _set_cam_payload(self, payload: dict[str, Any]) -> None:
         self._cam_payload = payload
