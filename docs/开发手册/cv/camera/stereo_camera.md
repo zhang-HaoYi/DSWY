@@ -19,7 +19,7 @@
 
 | 项 | 说明 |
 |---|---|
-| 职责边界 | 打开双目设备、拼接帧拆左右目、算视差、按标定把视差换算成公制米；不做点云、不做真机标定、不做 Q 矩阵 |
+| 职责边界 | 打开双目设备、拼接帧拆左右目、算视差、按标定把视差换算成公制米；库内接好极线校正（rectify/remap）通路，但不做点云、不做真机标定/采集工具、不做 Q 重投影换算（Q 仅随标定保存） |
 | 与 `RgbCamera` 的差异 | 多三件事：拼接几何协商、独立深度线程、内存池中间缓冲。采集循环与缓存机制仍由 `CameraBase` 承担 |
 | 与 `RealSenseCamera` 的差异 | 深度是自己算的（GPU 四段 dispatch / CPU SGBM），因此有深度线程、内存池、标定结构与单位切换；RealSense 的深度是设备直出米，无这些设施。两者对外 API 形状一致，深度判据统一为 `z > 0` |
 | 与 `camera_backend_utils` 的关系 | 不复用它。本模块自带一套更严的候选选择流程（多了 MJPG 切换、拼接尺寸校验、帧率验收、兜底重开），因为双目拼接流的后端行为与单目差异大 |
@@ -92,8 +92,111 @@ stereo_camera.cpp 额外引入
 | `speckle_range` | int | 32 | `<=0` 时按 `maxDiff=0` 过滤而非跳过 | 原样传 SGBM | 乘 `DISP_SCALE=16` 后传 `filterSpeckles` |
 | `prefer_gpu` | bool | true | 无 | 决定是否先试 GPU | 同 |
 | `lr_check` | bool | true | 仅 GPU 消费 | 不消费 | `false` 时跳过反向匹配与 combine 段，输出正向视差 |
+| `census_enabled` | bool | true | 仅 GPU 消费 | 不消费 | `true` 用 `k_stereo_depth_census_glsl` + 左/右两次 census 预计算；`false` 走原 SAD 路径 `k_stereo_depth_glsl`，输出与旧版逐像素一致（T5 C2 实跑钉死） |
+| `census_uniqueness_ratio` | int | 20 | 仅 census 路径消费；绝对余量 ×10，单位 Hamming 位，`<0` 钳 0 | 不消费 | 着色器按 `push_constant_1_5 / 10.0` 作绝对余量；默认 20 对应 2 位，与 SAD 路径的百分比默认 5 分开给 |
+| `census_uniqueness_explicit` | bool | false | 哨兵：census 阈值是否由用户显式钉住；由 `set_depth_params` 按入参 `census_uniqueness_ratio` 是否等于库默认 20 自动推断（非默认值置 true，等于默认值保留入参） | 不消费 | `true` 时兼容映射让位，census 阈值原样生效（「显式设 20 钉住 20」的逃生通道） |
 
 默认值口径差异要点：CPU 与 GPU 对非法值的处理策略不同。CPU 走"清洗"（钳正、取整、凑奇数），GPU 走"拒绝"（直接 `return false` 让上层回退 CPU）。因此同一份参数（例如 `num_disparities = 48`）在 CPU 会被取整成 64，在 GPU 会按 48 执行；`num_disparities = 112` 在 CPU 取整成 112 正常跑，在 GPU 超过 96 直接回退 CPU，两路结果宽度不同。
+
+#### 3.2.1 Census 唯一性阈值的库侧兼容映射（T5 修复）
+
+背景：SAD 路径与 Census 路径的唯一性阈值是两个独立字段（默认值分开给：SAD 5 / Census 20，用户裁定）。调用方用 `uniqueness_ratio = 0` 表达"关闭唯一性检验"时，Census 路径此前完全忽略该意图，仍按 `census_uniqueness_ratio = 20`（margin = 2 位）逐像素剔除；真实低纹理场景中描述子大面积并列，导致有效像素被清空（T5 质量轮阻断项）。修复在不改对外两字段默认值、不改判据方向的前提下，于 `stereo_depth_gpu` 取值处做兼容映射。
+
+映射规则（按优先级从上到下命中即止）：
+
+| 条件 | 生效的 census 阈值 | 说明 |
+|---|---|---|
+| `census_uniqueness_explicit == true` | `census_uniqueness_ratio`（负数钳 0） | 用户显式钉住，映射完全让位 |
+| `census_uniqueness_ratio != 20`（库默认） | `census_uniqueness_ratio`（负数钳 0） | 非默认值即视为用户显式设置 |
+| `census_uniqueness_ratio == 20` 且 `uniqueness_ratio == 0` | 0 | SAD 侧显式关检验 → Census 侧同样关闭 |
+| 其余（`census_uniqueness_ratio == 20`，`uniqueness_ratio != 0`） | 20（库默认，margin = 2 位） | 保持原默认行为 |
+
+边界与不变量：
+
+- 哨兵 `census_uniqueness_explicit` 由 `set_depth_params` 按"入参 `census_uniqueness_ratio` 是否等于库默认 20"自动推断：不等于 20 时置 `true`（非默认值一定是用户显式设置的，因为结构体默认成员就是库默认），等于 20 时保留调用方传入的 `explicit`（默认 `false` = 未显式，参与映射）。故「显式设 20 且不参与映射」须同时置 `explicit = true`（逃生通道，已由 `tests/cv/test_cv_stereo_depth_mapping.cpp` 的 `explicit_twenty_escape_hatch_is_reachable` 用例钉住）。映射值**不写回** `m_depth_params`，故 `depth_params()` 快照往返不会把隐式映射固化成显式值（demo 热键把 `uniqueness_ratio` 在 0↔5 间切换时，未显式的 census 侧随之在 0↔20 间切换）。
+- 映射只作用于 Census 路径；SAD 路径始终用 `uniqueness_ratio`，口径不变。
+- 阈值 0 = 关闭唯一性检验（着色器判据短路），负数钳 0；判据方向（`second < best + margin` 判歧义）不变。
+- 库常量 `CV::k_default_census_uniqueness_ratio = 20` 是唯一的默认值来源，头文件默认成员与映射判定共用它，避免两处硬编码漂移。
+- 真机扫值结论见 3.2.2；本映射解决的是"关检验意图丢失"，不替代默认值合理性（若需改默认值应真机扫值后另行裁定）。
+
+#### 3.2.2 Census 诊断开关与真机扫值（T5 修复）
+
+诊断日志默认关闭、零开销零行为变化，用环境变量门控：
+
+| 环境变量 | 取值 | 作用 |
+|---|---|---|
+| `MYLIB_CENSUS_DIAG` | `1` 打开，其余/未设置关闭 | 打开后在 Census 路径每 N 帧打两条 `[census-diag]`：左目 48 位全 0 描述子占比（低纹理塌缩代理指标）与最终有效率、当前 margin |
+| `MYLIB_CENSUS_DIAG_EVERY` | 正整数 N，默认 30 | 打点间隔帧数 |
+
+一条诊断日志形如：`[census-diag] 帧=30 左目零描述子率=9.21% (84870/921600像素) margin=0.0位` 与 `[census-diag] 帧=30 最终有效率=5.36% (49368/921600) margin=0.0位`。真正的"代价并列率"需在 match 着色器内统计，本轮不改着色器，故以零描述子率 + 有效率两条读数替代。诊断含一次同步纹理回读，仅在开关打开时执行，生产默认路径不触碰。
+
+真机扫值（2026-12-10，USB 双目设备 0，2560×720 拼接，同一场景，每档稳定 ≥3.5 s；伪彩用 `depth_to_colormap` + 1%/99% 百分位）：
+
+| `census_uniqueness_ratio`（margin） | 有效率 | 深度伪彩 |
+|---|---|---|
+| 0（0 位，关检验） | 约 5.3%~5.7% | 边缘稀疏有效，黑底为主 |
+| 5（0.5 位） | 约 4.4%~4.5% | 同上，略稀 |
+| 10（1.0 位） | 约 3.6%~3.7% | 明显更稀 |
+| 20（2.0 位，原默认） | 约 2.5%~2.9% | 最稀，近全黑 |
+
+零描述子率约 9%~10%，与有效率随 margin 单调下降共同印证"低纹理描述子退化 + margin 剔除"的塌缩链。该场景整体有效率低（即使 margin=0 也只有约 5%），主因是 LR + speckle 二次过滤（见下）与场景本身纹理有限，并非单一 margin 造成。默认值建议：保持库默认 20 不变（本轮不改对外默认值，遵守"默认值真机扫值后定"的裁定；若后续要下调须另开真机多场景标定并改默认值常量）。
+
+speckle / LR 联动 A/B（margin=0，同一场景）：
+
+| 配置 | 有效率 |
+|---|---|
+| `speckle=0, lr=0` | 约 92.5% |
+| `speckle=0, lr=1` | 约 29.3% |
+| `speckle=100, lr=0` | 约 88.7% |
+| `speckle=100, lr=1`（默认） | 约 5.8% |
+
+结论：两层过滤的归因必须分开看（修复审查轮补了 SAD 对照臂才看清）。LR 一致性是**共模压制**——Census 从 92.5%→29.3%（×0.315）、同场 SAD 从 54.8%→28.8%（×0.526），两者都被压到约 29%，LR 之后 Census 与 SAD 已无差别；**speckle=100 才是差异项**——Census 29.3%→6.2%（×0.214），同场 SAD 28.8%→22.9%（×0.795）。故「Census 比 SAD 差」的那段差额主因是 speckle 的 `area <= 100` 门槛，而不是 LR。
+
+据实修正的验收结论：margin 映射修复后 demo 场景有效率约 5.9%，相对方案 §2 的现状基线 13.8% 只有 0.43 倍、相对同场 SAD 22.9% 只有 0.26 倍——**这仍然构成有效像素塌缩，不是「未出现塌缩」**。用户「深度都剔除没了」的观感只从「全黑」改善为「很稀」，方案 §2「不低于现状」的验收口径未达成。
+
+因此本轮不把「不改 speckle/LR 默认值」当作结论，而是明确处置方向：Census 输出经不起 `area <= 100` 的结构性原因是 3×3 代价聚合窗太小，低纹理区代价面大量并列、LR 后残留呈碎片化孤立点。修复轮已按用户 2026-12-10 裁定采用方向 B：把着色器代价聚合窗从 3×3 提到 5×5（`k_census_half` 1→2，LDS 由 21536 B 升到 23680 B），实测读数见 §3.2.3；speckle 门槛下调（方向 A，本审查实测 sp25 可达 15.62%）作为备选组合一并真机对照。
+
+#### 3.2.3 5×5 聚合窗真机功能验收（T5 修复轮方向 B）
+
+环境：USB 双目设备 0（2560×720 拼接，单目 1280×720），同一场景，每臂稳定 3.5 s。
+**当前 dGPU（RTX 5060，LDS=49152 B），性能数据未取，留待明日核显基线**——本表全部是有效率与空间连贯性读数，与算力无关。
+
+三臂对照（验收线：Census 有效率 ≥ 方案 §2 现状基线 13.8%）：
+
+| 臂 | 配置 | 有效率（z>0） | `<=8m` 同基线口径 | 判定 |
+|---|---|---|---|---|
+| ① SAD 基线 | `uniqueness_ratio=5`、`speckle=100`、`lr=1` | 22.218% | 21.568% | 对照臂（同场实测） |
+| ② Census 5×5 | `margin=0`、`speckle=100`、`lr=1` | **12.634%** | 12.119% | **0.92× 基线，未越线** |
+| ③ Census 5×5 + speckle 25 | `margin=0`、`speckle=25`、`lr=1` | **22.853%** | 21.547% | **1.66× 基线，达标** |
+| ④ Census 5×5 + speckle 0 | `margin=0`、`speckle=0`、`lr=1` | 32.474% | 30.551% | 2.35× 基线，但形态为散点 |
+
+空间连贯性（对有效像素做 8 连通域标记；这是「散点 vs 成片」的可复现判据，只报百分比不够）：
+
+| 臂 | 连通块数 | 最大块面积 | 面积中位数 | 面积>100 像素占全图 | 占有效像素 |
+|---|---|---|---|---|---|
+| ① SAD 基线 | 374 | **32562** | 111 | 22.034% | 99.2% |
+| ② Census 5×5 | 482 | **2554** | 148 | 12.407% | 98.2% |
+| ③ Census 5×5 + sp25 | 1875 | 4587 | 48 | 16.468% | 72.1% |
+| ④ Census 5×5 + sp0 | 10651 | 7427 | **3** | 22.334% | 68.8% |
+
+层级隔离（对照 3×3 版实测 93.105 / 29.323 / 88.655 / 5.840）：
+
+| 层 | Census 5×5 | 3×3 版 | 逐层增益 |
+|---|---|---|---|
+| `speckle=0, lr=0`（匹配层） | 93.413% | 93.105% | +0.31 点 |
+| `speckle=0, lr=1`（过 LR） | 32.589% | 29.323% | +3.27 点 |
+| `speckle=100, lr=0`（过 speckle） | 90.812% | 88.655% | +2.16 点 |
+| `speckle=100, lr=1`（默认） | 12.618% | 5.840% | **+6.78 点（2.16 倍）** |
+
+同场 SAD 对照臂（归因必需）：`sp0/lr0` 54.804%、`sp0/lr1` 28.566%、`sp100/lr0` 49.161%、`sp100/lr1` 22.482%。
+
+判读（据实，不迎合裁定）：
+
+- **5×5 聚合窗判「部分有效」，未根治碎片化。** 有效率相对 3×3 版 2.16 倍改善（5.840%→12.618%，两轮 12.618/12.634 可复现），但空间连贯性仍是 Census 的结构性短板：同臂同场下最大连通块 SAD 32562 vs Census 2554（只有 SAD 的 1/12.7）。SAD 是「一个巨大主区域 + 少量碎片」，Census 是「大量中等碎块」——这正是用户截图上「沿轮廓/边缘的零碎红斑、成片区域全黑」的成因。
+- **散点确实是 speckle 造成的（用户推断成立）。** 臂④（`speckle=0`）有效率 32.474% vs 臂②（`speckle=100`）12.634%，门槛单独吃掉 19.84 个百分点；但臂④ 连通块数高达 10651、面积中位数只有 3 像素——关掉 speckle 只是把大量微小碎片原样放出来，并不让像素连成面。故「关 speckle 换取有效率」是以形态为代价，不可直接采用。
+- **层级归因与 3×3 轮同形态。** 匹配层 Census 本就优于 SAD（93.413% vs 54.804%）；LR 是共模压制（Census 93.4→32.6、SAD 54.8→28.6，都掉到约 30%）；speckle 是差异项（Census 32.6→12.6，×0.386；SAD 28.6→22.5，×0.787）。5×5 把 Census 的 speckle 衰减比从 ×0.214 改善到 ×0.386，这就是它起作用的机制证据：碎片变大后过门槛的比例提高，但没到 SAD 的 ×0.787。
+- **验收结论：** 臂② 12.634% 为基线 13.78% 的 0.92 倍，**未越过 13.8%**；臂③ 22.853% 为 1.66 倍，**达标**。故 5×5 单独不足以达标，必须叠加 speckle 门槛调整（臂③）才越线——这是当前唯一同时满足「越线」与「形态可接受（面积>100 占有效 72.1%）」的组合。
+- **下一步方向（未在本轮实施）：** ① 采纳「5×5 + Census 路径 speckle 25」组合（需多场景标定后改默认值）；② 继续加大聚合窗（7×7/9×9）或改加权聚合，但 LDS 与寄存器同步上涨（7×7 窗即 `lc_block[49]` = 98 个 uint 寄存器，spill 风险显著上升），须先做性能与 LDS 核算；③ 在 `filterSpeckles` 前加 3×3 形态学闭运算把邻近碎块连起来再过 area 门槛——等价于降门槛但保留去孤立点能力，属 CPU 后处理、不改着色器，可作并行方案。
 
 ### 3.3 输出格式约定
 
@@ -115,24 +218,39 @@ stereo_camera.cpp 额外引入
 
 > ⚠️ 视差哨兵为什么是 `-1000.0` 而不是 `-1`：旧约定 `-1.0` 已废弃——视差允许为负（`min_disparity` 可负），`-1` 会与合法视差混淆。左右一致性检验层以"视差 `<= -999`"判无效。
 
+> ⚠️ **视差域唯一哨兵是 `-1000.0f`，CPU 与 GPU 两路同口径**。GPU 侧由着色器 `k_disp_invalid`（`include/CV/gpu/shaders/stereo_depth_shader.h`）写入；CPU 侧原先直接沿用 `cv::StereoSGBM::compute` 的原生无效约定 `minDisparity - 1`（默认 `min_disparity = 0` 时即 `-1.0f`，`convertTo` 后仍是 `-1.0f`），会被消费方误判成合法视差 `-1 px`。现由 `include/CV/camera/stereo_depth_filter.h` 的 `kDisparityInvalid` 与 `normalize_disparity_sentinel(disparity, min_disparity)` 统一改写：判据是 `<= min_disparity - 1`（**不是** `<= 0`，因为 `min_disparity` 允许为负），命中即写 `kDisparityInvalid`。该函数是幂等的，重复调用不改变已归一化的图。米制模式下此改动无可见影响（`disparity_to_meters` 的 `d <= 0` 判据本就吃掉 `-1.0f`），但视差模式下它把 `-1.0` 的真错判消除。
+
 > ⚠️ **米制下判据是 `z > 0`，不是 `> -999.f`**。米制没有负值，用 `> -999.f` 过滤会把无效像素（`0.0f`）当有效值统计，深度最小值恒为 0、均值被拉低。消费方必须先读 `depth_unit()` 再决定过滤条件，**不要硬编码任何哨兵值**。
 
 ### 3.4 `struct StereoCamera::stereo_calibration`
 
 双目标定（单目内参 + 基线），决定 `get_depth_image` 输出视差还是公制米。定义在 `include/CV/camera/stereo_camera.h`，`StereoCamera` 类内。
 
-| 字段 | 类型 | 默认值 | 含义 |
-|---|---|---|---|
-| `intrinsics` | `CameraIntrinsics` | 见下 | 单目内参（`fx` / `fy` / `cx` / `cy` / `width` / `height`） |
-| `baseline_m` | `float` | 见下 | 双目基线（米） |
+| 字段 | 类型 | 默认值 | 单位 | 语义 |
+|---|---|---|---|---|
+| `intrinsics` | `CameraIntrinsics` | 见下 | 像素 / 无 | 单目内参（`fx` / `fy` / `cx` / `cy` / `width` / `height`）；左右目共用同一组 K |
+| `baseline_m` | `float` | 见下 | 米 | 双目基线 |
+| `left_distortion` | `cv::Vec<float,5>` | `{0,0,0,0,0}` | 无量纲 | 左目畸变系数，顺序 `[k1,k2,p1,p2,k3]`：`k1/k2/k3` 径向、`p1/p2` 切向；全零 = 无畸变 |
+| `right_distortion` | `cv::Vec<float,5>` | `{0,0,0,0,0}` | 无量纲 | 右目畸变系数，顺序同上；左右真机可能不同，共享一组时调用方把同值拷两份 |
+| `R` | `cv::Matx33f` | `cv::Matx33f::eye()` | 无量纲 | 右目相对左目的 3×3 旋转矩阵（行优先），默认单位阵 |
+| `T` | `cv::Vec3f` | `{baseline_m,0,0}` | 米 | 右目相对左目的平移向量，默认仅 x 正向平移一个基线；成员初始化引用同结构先声明的 `baseline_m`，聚合初始化传自定义基线时 x 同步 |
+| `R1` | `cv::Matx33f` | `cv::Matx33f::eye()` | 无量纲 | 左目校正旋转（`cv::stereoRectify` 输出），未校正时为单位阵 |
+| `R2` | `cv::Matx33f` | `cv::Matx33f::eye()` | 无量纲 | 右目校正旋转（`cv::stereoRectify` 输出），未校正时为单位阵 |
+| `P1` | `cv::Matx<float,3,4>` | 全零 | 像素 | 左目校正投影矩阵（`cv::stereoRectify` 输出），未填时全零 |
+| `P2` | `cv::Matx<float,3,4>` | 全零 | 像素 | 右目校正投影矩阵（`cv::stereoRectify` 输出），未填时全零 |
+| `Q` | `cv::Matx44f` | 全零 | 米 | 重投影矩阵（`cv::stereoRectify` 输出）；由 `set_calibration` 成功校正时填入，本模块仅保存、不做 Q 重投影换算（见 Q17） |
+| `rectified` | `bool` | `false` | 无 | 校正输出是否就绪的显式标记；`stereoRectify` 成功并填好 R1/R2/P1/P2/Q 后置 `true`，失败/默认 `false` |
+
+> ⚠️ 字段顺序即 `cv::calibrateCamera` / `cv::stereoCalibrate` 的畸变输出顺序 `[k1,k2,p1,p2,k3]`（OpenCV 默认 5 参数模型）；不要按 `[k1,k2,k3,p1,p2]` 填。`R` / `T` 与 `Q` 的平移口径同为米，与 `baseline_m` 一致。
 
 成员函数：
 
 ```cpp
-bool valid() const;   // intrinsics.valid() && baseline_m > 0.0f
+bool valid() const;         // intrinsics.valid() && baseline_m > 0.0f，语义原样，不检查畸变/外参/校正输出
+bool valid_rectify() const; // valid() && rectified，是否已具备可用极线校正
 ```
 
-`CameraIntrinsics` 是 `include/CV/camera/camera_base.h` 里的公共类型（字段表见 [camera_base.md](./camera_base.md) §3.4），`valid()` 判据为 `width > 0 && height > 0 && fx > 0 && fy > 0`。
+`valid()` 语义保持原样（只查内参与基线），因此默认标定与缺参行为逐像素不变；`valid_rectify()` 才是「标定有效且校正输出已就绪」的判据，`depth_compute_once` 据此决定是否 remap。`CameraIntrinsics` 是 `include/CV/camera/camera_base.h` 里的公共类型（字段表见 [camera_base.md](./camera_base.md) §3.4），`valid()` 判据为 `width > 0 && height > 0 && fx > 0 && fy > 0`。
 
 **默认值来自规格推算，不是实测标定**：
 
@@ -262,14 +380,16 @@ return init(device_id, stereo_layout::automatic, cv::Size(640, 480), fps, show);
 
 ### 4.9 `void set_calibration(const stereo_calibration& calib)`
 
-非内联（实现在 `src/CV/camera/stereo_camera.cpp`）。锁 `m_calibration_mutex` 内整体赋值，日志放到锁外打（深度线程每帧要持本锁取快照，持锁打印会把两条不相关的锁串起来）。
+非内联（实现在 `src/CV/camera/stereo_camera.cpp`）。在同一把 `m_calibration_mutex` 临界区内完成「算 map + 整体替换标定与 map」，保证深度线程取到的快照与 map 永远同属一次 `set_calibration`；日志放到锁外打（深度线程每帧要持本锁取快照，持锁打印会把两条不相关的锁串起来）。
 
 | 传入 | 处理 | 日志 |
 |---|---|---|
-| `calib.valid()` 为真 | 存下，深度单位切米 | inf：`标定已设置：fx=… fy=… cx=… cy=… WxH 基线=… m，深度单位切换为米（Z = fx * B / d）` |
-| 内参全 0 或 `baseline_m <= 0` | 存下，深度单位退回视差 | inf：`标定无效（内参未设或基线非正），深度单位退回视差` |
+| `calib.valid()` 为真且内参尺寸 == `m_mono_size` | `build_rectify_maps` 成功则存下标定、`R1/R2/P1/P2/Q` 与 map，`rectified=true`；深度单位切米 | inf：`标定已设置：fx=… fy=… cx=… cy=… WxH 基线=… m，深度单位切换为米（Z = fx * B / d）` |
+| 有效标定但 `stereoRectify` 或 map 生成失败 | 强制 `rectified=false` 并释放 map；维持米制换算、深度走未校正灰度 | war：`极线校正计算失败（stereoRectify 或 initUndistortRectifyMap 异常/空输出），本次标定保持未校正（rectified=false）` |
+| 有效标定但内参尺寸 != `m_mono_size` | 跳过校正（保持恒等，视差尺寸不变），`rectified=false` | war：`标定内参 WxH 与单目分辨率 WxH 不一致，跳过极线校正（保持恒等，视差尺寸不变）` |
+| 内参全 0 或 `baseline_m <= 0` | 存下，`rectified=false`、map 释放，深度单位退回视差 | inf：`标定无效（内参未设或基线非正），深度单位退回视差` |
 
-下一次深度计算生效。**只影响换算，不改视差计算管线本身**——GPU 四段 dispatch / CPU SGBM / EMA / 散斑过滤全部不动。
+下一次深度计算生效。**只影响换算与前置的极线校正通路，不改视差计算管线本身**——GPU 四段 dispatch / CPU SGBM / EMA / 散斑过滤全部不动；`Q` 仅被保存，不做 Q 重投影换算（见 Q17）。
 
 > 💡 传全 0（或 `baseline_m <= 0`）即退回视差模式：深度缓存恢复原始视差与 `-1000.0f` 哨兵，`depth_unit()` 返回 `DepthUnit::disparity`。这是"可退回旧语义"的官方开关。
 
@@ -302,6 +422,36 @@ return init(device_id, stereo_layout::automatic, cv::Size(640, 480), fps, show);
 | `bool ensure_gpu_pipeline()` | 六步懒建 RHI 管线（仅深度线程可调） |
 | `bool ensure_depth_textures(int w, int h)` | 7 张常驻纹理的懒建与复用 |
 | `void shutdown_gpu_pipeline()` | 释放 dispatcher、纹理、device、context |
+
+### 4.13 `bool StereoCamera::build_rectify_maps(...)`（static）
+
+库侧极线校正 map 的唯一实现，公开为 static 便于单测直接钉住退化恒等 / 畸变外参非恒等 / 尺寸不匹配三种口径，不必构造 `StereoCamera`、开相机或建 GL 上下文。签名与参数：
+
+```cpp
+static bool build_rectify_maps(const stereo_calibration& calib, cv::Size image_size,
+                               cv::Mat& left_map_x, cv::Mat& left_map_y,
+                               cv::Mat& right_map_x, cv::Mat& right_map_y,
+                               stereo_calibration* out);
+// 五参数便利重载：只产出左目 map，右目 map 丢弃（内部委托上面的七参数实现）
+static bool build_rectify_maps(const stereo_calibration& calib, cv::Size image_size,
+                               cv::Mat& map_x, cv::Mat& map_y,
+                               stereo_calibration* out);
+```
+
+| 参数 | 类型 | 说明 |
+|---|---|---|
+| `calib` | `const stereo_calibration&` | 只读标定快照；本函数不修改它 |
+| `image_size` | `cv::Size` | 目标灰度图尺寸，必须与 `calib.intrinsics.width/height` 严格相等 |
+| `left_map_x/y`、`right_map_x/y` | `cv::Mat&` | 输出左右目重映射图（`CV_32FC1`，尺寸 `image_size`） |
+| `out` | `stereo_calibration*` | 非空时整体拷入 `calib`，再填 `R1/R2/P1/P2/Q` 并置 `rectified=true`；失败保持原样 |
+
+流程：尺寸一致性硬门（`intrinsics.width/height` 必须等于 `image_size`，否则直接 `false`）→ 由 `fx/fy/cx/cy` 构 `K1=K2` → `cv::stereoRectify`（D1/D2 取左右畸变、R/T 取外参，不传 flags 即 `CV_CALIB_ZERO_DISPARITY` 关闭、alpha=0，保留水平视差自由度）→ `cv::initUndistortRectifyMap`（用 `stereoRectify` 输出的 `R1/R2` 与新 `P1/P2` 生成 map；P 只用 3×3 投影部分，其平移列不影响像素坐标）。`OpenCV` 抛异常或输出为空 / 尺寸不符均返回 `false`。
+
+> 💡 默认退化：无畸变 + `R=I` + 同内参 + `T=(B,0,0)` 时 `stereoRectify` 产出 `R1=R2=I`、`P1=[fx 0 cx 0]`（P2 含 `fx*B` 平移列，符号随 OpenCV 版本），`initUndistortRectifyMap` 得到逐像素恒等 map，remap 后与未校正逐像素一致（容差 0）。
+
+### 4.14 `stereo_calibration::valid_rectify() const`
+
+见 §3.4。返回 `valid() && rectified`：标定有效且 `set_calibration` 已成功填入校正输出时为真。`depth_compute_once` 在灰度后据此决定是否为 CPU/GPU 前置一次 remap（见 §5.3）。只读、无副作用。
 
 <a id="5"></a>
 ## 5. 行为详解
@@ -465,12 +615,22 @@ m_depth_thread = std::thread(&StereoCamera::depth_thread_func, this);
 | 2 | 锁内拷贝 `m_depth_params` 得本帧快照 `p` |
 | 3 | 从池取两块做 `CV_8UC1` 灰度缓冲，池耗尽时 `create()` 走堆 |
 | 4 | 锁 `m_pair_mutex`：任一为空或 `size() != m_mono_size` 则返回；否则 `convert_to_gray` 左右各一次 |
-| 5 | `p.prefer_gpu` 为真先调 `stereo_depth_gpu`，失败且未打过则打一次 war 回退告警 |
-| 6 | `ok` 为假时调 `stereo_depth_cpu` |
-| 7 | `ok && !disparity.empty()` 时取 `calibration()` 快照；标定有效且 `disparity.type() == CV_32FC1` 时**逐像素换算成米**（见下） |
-| 8 | 锁 `m_depth_mutex` 后 `std::swap(m_depth_image, disparity)` |
+| 5 | 灰度后单点极线校正：在该锁外另锁 `m_calibration_mutex` 取标定快照与缓存 map，`valid_rectify()` 且 map 非空且尺寸匹配时各做一次 `cv::remap`（`INTER_LINEAR`）到**局部** `cv::Mat`；否则完全跳过。匹配入口 `match_left/right` 指向校正图或原灰度图（见下） |
+| 6 | `p.prefer_gpu` 为真先调 `stereo_depth_gpu`，失败且未打过则打一次 war 回退告警 |
+| 7 | `ok` 为假时调 `stereo_depth_cpu` |
+| 8 | `ok && !disparity.empty()` 时取 `calibration()` 快照；标定有效且 `disparity.type() == CV_32FC1` 时**逐像素换算成米**（见下） |
+| 9 | 锁 `m_depth_mutex` 后 `std::swap(m_depth_image, disparity)` |
 
-第 7 步的换算（`src/CV/camera/stereo_camera.cpp` 内联在 `depth_compute_once` 里）：
+第 5 步的极线校正（T-C2）：**单点 remap，CPU/GPU 共用**。标定快照与四个 map 在 `m_calibration_mutex` 下与 `set_calibration` 的写入原子对应；map 只在 `set_calibration` 时由 `build_rectify_maps` 重算并整体替换（不在每帧生成，`initUndistortRectifyMap` 无逐帧调用）。`cv::remap` 不支持原地，目标为局部 `Mat`（不取内存池块，析构即释放）；`cv::Mat` 引用计数保证锁外使用期间置换缓存不悬空。
+
+| 条件 | 行为 |
+|---|---|
+| `calib.valid_rectify()` 为真且四个 map 非空、尺寸 == `m_mono_size` | 左右灰度各 `cv::remap` 一次，`match_left/right` 指向校正图；CPU/GPU 收到同一对校正图 |
+| 默认状态（`rectified=false`）或任一条件不满足 | 完全跳过 remap，不建临时缓冲、不改灰度内容，`match_left/right` 指向原灰度图，逐像素零开销 |
+
+> 💡 `remap` 归准备段，不新增 `[depth-timing]` 字段；`t_match_start` 打点位置在其后，计时口径不变。默认无畸变 + `R=I` 时 map 逐像素恒等，remap 输出与未校正逐像素一致（容差 0），既有两种 ctest 不受影响。
+
+第 8 步的换算（`src/CV/camera/stereo_camera.cpp` 内联在 `depth_compute_once` 里）：
 
 ```cpp
 const stereo_calibration calib = calibration();
@@ -499,7 +659,7 @@ if (calib.valid() && disparity.type() == CV_32FC1) {
 
 无效值口径按单位区分：视差模式下哨兵是 `-1000.0f`，米制模式下哨兵是 `0.0f`。`d <= 0` 的判据天然覆盖 `-1000.0f` 哨兵，不需要额外的显式比较。
 
-第 8 步用 `swap` 避免拷贝，`disparity` 出作用域时带走旧缓存的引用计数。深度缓存因此是"整块替换"，不存在半帧状态。
+第 9 步用 `swap` 避免拷贝，`disparity` 出作用域时带走旧缓存的引用计数。深度缓存因此是"整块替换"，不存在半帧状态。
 
 > 💡 换算位置是刻意的：在**写缓存之前**换算，使缓存内容与 `depth_unit()` 恒一致。若改在 `get_depth_image` 里换算，缓存是视差而 `depth_unit()` 声明米，会产生不一致窗口期，且每次读都白算一遍全图。
 
@@ -516,8 +676,11 @@ if (calib.valid() && disparity.type() == CV_32FC1) {
 | 3 | `cv::StereoSGBM::create(q.min_disparity, q.num_disparities, q.block_size, q.p1, q.p2, disp12MaxDiff=1, preFilterCap=63, q.uniqueness_ratio, q.speckle_window_size, q.speckle_range, MODE_SGBM)` |
 | 4 | `compute(left_gray, right_gray, disp16)`，`disp16.empty()` 返回 `false` |
 | 5 | `disparity.create(size, CV_32FC1)` 后 `convertTo(disparity, CV_32F, 1.0/16.0)` |
+| 6 | `normalize_disparity_sentinel(disparity, q.min_disparity)`：把 SGBM 原生无效像素（`<= min_disparity - 1`）统一改写成 `CV::kDisparityInvalid`（`-1000.0f`），与 GPU 路径同口径。见 `include/CV/camera/stereo_depth_filter.h` 与 §3.3 |
 
 两条路径的输出格式统一为 `CV_32FC1` 浮点视差（SGBM 的定点 `CV_16S` 已除 16）。`disp12MaxDiff` 与 `preFilterCap` 是硬编码常量，不通过 `stereo_depth_params` 暴露。`MODE_SGBM` 不含左右一致性检验分支（要 LR 需 `MODE_SGBM_3WAY` 及以上），所以 `lr_check` 在 CPU 路径无效果。
+
+第 6 步的哨兵归一是**有意为之的行为修复**（不是滤波的一部分）：SGBM 的原生无效约定 `minDisparity - 1` 与 GPU 的 `k_disp_invalid = -1000.0f` 不一致，CPU 回退时 `-1.0f` 会被当成合法视差 `-1 px`。归一是幂等的，且判据用 `<= min_disparity - 1` 而非 `<= 0`，以便 `min_disparity` 为负时仍然正确。
 
 `min_disparity`、`uniqueness_ratio`、`speckle_window_size`、`speckle_range` 在本路径不做合法性钳制，直接传 `create`。
 
@@ -556,6 +719,20 @@ const std::vector<rhi::descriptor_binding> bindings = {
 | 4 EMA | `m_ema_dispatcher` | `ema_in` / `hist` / `out` | `[w, h]` | `(w, h)` | 同上 |
 
 `push_constant_1_N` 约定：GLSL 侧按 `int` 解读，位模式经 `uint32_t` 上传，负数按补码上传即被正确还原，无需特殊处理。段 1 与段 2 的 6 个字段顺序与 HLSL 侧 `cbuffer b0` 字段顺序严格一致（当前仅 GL 后端）。
+
+T5 接线补充（上表描述的是 `census_enabled=false` 的 SAD 路径，即原版行为）：
+
+| 项 | `census_enabled=false` | `census_enabled=true` |
+|---|---|---|
+| 主着色器 | `k_stereo_depth_glsl`，3 binding（0=left / 1=right / 2=disp），上表逐字不变 | `k_stereo_depth_census_glsl`，4 binding：正向 0=left / 1=right / 2=right_census / 3=disp，反向 0=right / 1=left / 2=left_census / 3=disp |
+| 前置 dispatch | 无 | `k_stereo_census_glsl` 两次（左、右各一次），binding 0=src(r8) / 1=census(rg32ui)，push=[w,h]，产物供主匹配读 |
+| 唯一性阈值 | `uniqueness_ratio`（默认 5，百分比语义） | `census_uniqueness_ratio`（默认 20，绝对余量 ×10，即 2 位 Hamming） |
+| 纹理 | 9 张常驻（含两张 census，off 时也创建但不 dispatch） | 同左，两张 census 每帧由前置 dispatch 覆盖写 |
+| 运行期切换 | `ensure_gpu_pipeline` 就地重编译主着色器，不重建上下文/纹理 | 同左 |
+
+LDS 降级判定（`ensure_gpu_pipeline` 步2.5/7）：查询 `device_info::max_compute_shared_memory_size`（T1 通道）。Census 7×7 描述子 + 5×5 代价聚合窗实测占用 23680 B（3×3 聚合窗时期为 21536 B，方案原设计 25888 B 是未做聚合前口径）：`>=23680` 正常；`[16384,23680)` 记 SSBO 降级待办（T8 前提供降级着色器）并让 Census 路径回退 CPU；`<16384`（低于 GL 4.3 下限）直接禁用 Census。SAD 路径不受影响。查询返回 0（未知）时按保守值 32768 B 判定。
+
+`[depth-timing]` 日志自 T5 起新增 `census=` 字段，与原有 `match=`（现仅含主匹配段，2026-12-13 性能专项 P3 由中文「匹配=」改名）分离；off 模式 `census=0.00ms`。
 
 反向视差域推导（`max_fwd = min_disparity + num_disparities`）：
 
@@ -801,7 +978,7 @@ int main() {
 米制值域**无上界**：`Z = fx × baseline_m / d`，`d → 0+` 时 `Z → +∞`，代码不钳制。一个视差 `0.06` 的噪声像素就是 `1000 m`。因此：① 伪彩渲染不要用全图 min-max，改用 `include/CV/camera/depth_colormap.h` 的百分位裁剪（默认 1%/99%）+ 固定量程钳制，用法见 [depth_colormap.md](./depth_colormap.md)；② 点云反投影传 `max_range`；③ 统计用中位数而非均值。
 
 **Q17：能不能直接用 `cv::reprojectImageTo3D` 出点云？**
-本模块**不提供 Q 矩阵**，也不提供点云。米制深度已可直接反投影：`X = (u - cx) × Z / fx`、`Y = (v - cy) × Z / fy`，内参取自 `calibration().intrinsics`。库内现成的反投影实现在 `include/engine/core/depth_backproject.h`，用 CV 内参的便捷重载在 `include/engine/core/depth_backproject_cv.h`（见 [depth_backproject_cv.md](../../engine/core/depth_backproject_cv.md)）。`cv::reprojectImageTo3D` 需要 Q 矩阵，本仓库未生成，属未做项。
+本模块**不做 Q 重投影换算，也不提供点云**。现状更正：`stereo_calibration` 已增 `Q` 字段（4×4，米制），`set_calibration` 在极线校正成功时由 `cv::stereoRectify` 算出并填入 `calibration().Q`；未校正时 `Q` 全零。`cv::reprojectImageTo3D` 所需的 Q 现在可从标定快照取，但库内**不消费它**——旋转外参下的 Q 重投影换算明确不做（另立专项，见方案 §9.1 compat 裁定）。米制深度可直接反投影：`X = (u - cx) × Z / fx`、`Y = (v - cy) × Z / fy`，内参取自 `calibration().intrinsics`。库内现成的反投影实现在 `include/engine/core/depth_backproject.h`，用 CV 内参的便捷重载在 `include/engine/core/depth_backproject_cv.h`（见 [depth_backproject_cv.md](../../engine/core/depth_backproject_cv.md)）。
 
 **Q18：默认标定准不准？能不能直接上生产？**
 默认值是**规格推算的名义值，不是实测标定**（`fx = fy = 1000` 来自 EFL 3.0mm ÷ 像素 3μm，基线 60mm 来自用户实测中心间距）。镜头畸变、装配误差与真实基线都会带来系统偏差，默认值的作用是"开箱即出米"，不是"开箱即准"。生产使用前必须实测标定后 `set_calibration` 覆盖，见 §3.4。
@@ -814,7 +991,9 @@ int main() {
 
 | 项 | 说明 |
 |---|---|
-| **默认标定值是名义值，未实测** | `fx = fy = 1000`、`cx/cy = 640/360`、`1280×720`、`baseline_m = 0.06` 全部来自 HBVCAM-W2280U3-2 V22 规格书推算 + 用户实测基线，**不是实测标定结果**。米制深度的系统偏差未量化，畸变未建模。生产前必须实测覆盖 |
+| **极线校正未真机达标验证** | rectify/remap 通路已接好（默认无畸变 `R=I` 时退化为恒等、逐像素容差 0），但**真机 dy < 0.5 px 未达标验证**：本轮按用户裁定不写采集/标定工具、不做真机 dy 验证（挂账）。实测 dy 中位数 +6.967 px（0.5 px 判据的 14 倍，见方案 §9.2），根因是极线校正此前完全缺失；`set_calibration` 传入真标定后是否能把 dy 压到判据内待现场采集验证 |
+| **Q 重投影换算未做** | `stereo_calibration::Q` 已由 `set_calibration` 在校正成功时填入（4×4，米制），但库内不消费它；旋转外参下的 Q 重投影点云换算另立专项，本模块仍走 `include/engine/core/depth_backproject.h` 的米制深度反投影（见 Q17） |
+| **默认标定值是名义值，未实测** | `fx = fy = 1000`、`cx/cy = 640/360`、`1280×720`、`baseline_m = 0.06` 全部来自 HBVCAM-W2280U3-2 V22 规格书推算 + 用户实测基线，**不是实测标定结果**。米制深度的系统偏差未量化，畸变系数与真实外参未建模。生产前必须实测覆盖 |
 | 米制换算的判据未经真机验证 | `d > 0` 才换算、其余写 `0.0f` 的规则在真机上的实际有效率与近距表现未测（近距 `d` 大 → `Z` 小，属正常；远距 `d → 0` 时大量像素被判无效，具体阈值行为未测） |
 | 米制值域无上界，离群值处理只在消费侧 | 库内 `get_depth_image` 不做任何钳制或裁剪。伪彩渲染的百分位裁剪在 `include/CV/camera/depth_colormap.h`（T10 落地，见 [depth_colormap.md](./depth_colormap.md)），反投影的截断在 engine 侧 `max_range`。默认消费路径（未做裁剪的裸 min-max）会产生"全蓝"伪彩，这一点在真机上的实际严重程度未评估 |
 | 负视差与米制的交互未真机验证 | `min_disparity` 为负时负视差像素在米制下被写成 `0.0f`，是有意取舍；真机上用户开启负视差调试时的观感与可用性未验证 |
@@ -822,3 +1001,5 @@ int main() {
 | `p1`/`p2` 仅在 CPU 清洗 | `p2 <= p1` 时 CPU 改 `p2 = p1 + 1`；GPU 完全不消费这两项 |
 | 池块大小取 `probe.elemSize()`，读写按 `m_frame_type` | 两者由同一探测帧赋值，理论一致；若上层在 `init` 之后改变流格式（外部持有同一设备的其他代码），可能出现尺寸与实际数据不符 |
 | 未做全量构建与真机验证 | 本手册的行为描述均来自源码与源码内注释（含真机记录），未在本环境运行验证 |
+
+> 📌 T1 已实测（深度单帧打点 + 哨兵统一，2026-12-06），T5 增字段：`depth_compute_once` 每 30 帧打一条 `<StereoCamera> [depth-timing] 帧=N census=X.XXms match=Y.YYms 滤波=Z.ZZms 合计=W.WWms`（`MES::_inf`，走 stdout；`census=` 为 T5 新增，off 模式恒 0；`match=` 字段 2026-12-13 性能专项 P3 由中文「匹配=」改名，纯日志字段变更不动算法）。真机基线见 `examples/Robot Control/logs/run4_t1_05_probe_150s.log` 等 `run4_t1_*` 证据；实测 Release 单帧匹配约 880–1110 ms（GPU 路径，1280×720，`num_disparities=96`），与同 run 采集 fps 27.1 严重失配（约 27 倍），是后续 A/B 的对照基准。上表各条本轮不删除，留待 T4 统一处理。

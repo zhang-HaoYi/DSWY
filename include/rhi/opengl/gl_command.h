@@ -57,6 +57,11 @@ namespace opengl {
             if (m_is_recording) {
                 throw rhi_error("命令缓冲区已经在记录中");
             }
+            // 段首排空滞留错误：GL 错误队列是全局状态，管线初始化、着色器编译、
+            // 纹理上传等本段之前的操作若遗留错误，会滞留到本段 end() 的统一探测点，
+            // 被误归属为本段 dispatch 产生的错误，进而经 take_last_error 传到上层
+            // 触发 CPU 回退。段首先排空一次，保证 end() 只报本段新产生的错误。
+            while (glGetError() != GL_NO_ERROR) {}
             m_is_recording = true;
             m_commands.clear();
             if (gl_dispatch_debug_log) {
@@ -640,9 +645,12 @@ namespace opengl {
 
         bool submit_and_wait() override {
             // N3 观测：与 DX12 wait_for_queue 对称记一次 fence/同步等待（glFinish）
+            // T1：MYLIB_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
+#if MYLIB_PERF_FENCE_STATS
             note_fence_wait();
             // T5-R0：次数旁增加耗时累计（本作用域=glFinish 阻塞段；kind 取调用方 guard）
             fence_wait_elapsed waited;
+#endif
             glFinish();
             return true;
         }
@@ -665,8 +673,12 @@ namespace opengl {
                 // submit_deferred 分支内，该分支无外层 guard）——套与 wait 路径一致的
                 // batch_tail 计数 guard，防止本次等待被错记 other 桶
                 fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
+                // T1：MYLIB_PERF_FENCE_STATS=0 时埋点整段消失（guard 保留：只是
+                // 线程局部 kind 标记，不影响控制流）
+#if MYLIB_PERF_FENCE_STATS
                 note_fence_wait();
                 fence_wait_elapsed waited;  // T5-R0：耗时入桶（析构早于 fg，kind 正确）
+#endif
                 glFinish();
                 out_token = k_deferred_completed_token;
                 return true;
@@ -690,11 +702,16 @@ namespace opengl {
                 print(MES::_err, "<OpenGL_Command_Buffer> 延迟等待失败: token 不是本缓冲在册的待等 sync");
                 return false;
             }
+            // T1：MYLIB_PERF_FENCE_STATS=0 时埋点整段消失（见 rhi/types.h）
+#if MYLIB_PERF_FENCE_STATS
             note_fence_wait();
+#endif
             GLenum st;
             {
                 // T5-R0：耗时只圈住 glClientWaitSync 阻塞段（后续错误打印/删句柄不入桶）
+#if MYLIB_PERF_FENCE_STATS
                 fence_wait_elapsed waited;
+#endif
                 // FLUSH_COMMANDS：确保本上下文未刷新命令进入驱动，fence 才可能被推进
                 // （不依赖调用方先行 flush）；超时 5s 与 DX12 submit_and_wait 对齐
                 st = glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 5ull * 1000 * 1000 * 1000);

@@ -23,6 +23,7 @@
 
 #include "message/print.hpp"
 #include "thread/pool.hpp"
+#include "CV/camera/stereo_depth_filter.h"  // kDisparityInvalid / normalize_disparity_sentinel
 #include "CV/gpu/shaders/stereo_depth_shader.h"
 
 #include <rhi/rhi.h>
@@ -45,6 +46,40 @@ struct pool_mat_guard {
         if (pool && ptr) pool->release_buffer(ptr);
     }
 };
+
+// T5 修复：Census 路径唯一性阈值的库侧兼容映射（实现见
+// StereoCamera::census_effective_uniqueness，头文件声明处有完整规则说明）。
+// 背景：demo 用 uniqueness_ratio=0 表达「关闭唯一性检验」，但 Census 路径实际消费
+// 独立的 census_uniqueness_ratio（默认 20 → margin=2 位），导致关检验意图丢失、
+// 真实低纹理场景被大面积判歧义剔除。两种实现分开给默认值（SAD 5 / Census 20）
+// 是用户裁定，必须保留，故用一个显式标志区分「默认值」与「用户显式设置值」。
+// T5 修复轮 D1/D2：本实现从匿名命名空间提升为 StereoCamera 的静态成员函数，
+// 使测试可直接钉住四条规则（匿名命名空间不可达，探针内联重写不构成库侧验证）。
+// 函数只做纯计算、不修改存入的 m_depth_params，故 depth_params() 快照往返
+// （demo 热键以快照为基底改单字段再写回）不会把隐式映射值固化成「显式值」：
+// 显式关检验时快照仍为 20/未显式，热键把 uniqueness_ratio 调回 5 后自然恢复 20。
+
+// T5 修复：Census 低纹理塌缩诊断开关（默认关闭，零开销零行为变化）。
+// 环境变量 MYLIB_CENSUS_DIAG=1 打开；MYLIB_CENSUS_DIAG_EVERY=N 控制每 N 帧打一条
+// （默认 30）。仅深度线程调用，静态状态无竞态。读回的摘要含：零描述子率（48 位
+// 全 0 的像素占比，低纹理区代价并列的代理指标）、最终视差有效率、当前 margin。
+// 读回本身是同步 GL 调用，只在开关打开时执行，生产默认路径完全不触碰。
+bool census_diag_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("MYLIB_CENSUS_DIAG");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+int census_diag_every() {
+    static const int every = [] {
+        const char* v = std::getenv("MYLIB_CENSUS_DIAG_EVERY");
+        int n = v ? std::atoi(v) : 0;
+        return n > 0 ? n : 30;
+    }();
+    return every;
+}
 
 // 任意通道 BGR/BGRA/灰度 → CV_8UC1（dst 预分配同尺寸，不触发重分配）
 void convert_to_gray(const cv::Mat& src, cv::Mat& dst) {
@@ -107,6 +142,37 @@ long long elapsed_ms(std::chrono::steady_clock::time_point start) {
 }
 
 } // anonymous namespace
+
+// ==================== 深度参数与唯一性映射 ====================
+
+void StereoCamera::set_depth_params(const stereo_depth_params& params) {
+    std::lock_guard<std::mutex> lock(m_depth_params_mutex);
+    m_depth_params = params;
+    if (m_depth_params.block_size < 3) {
+        print(MES::_war, "<StereoCamera> block_size={} 非法（须 >=3 且奇数，1 时 SAD 恒 0），已钳到 3", m_depth_params.block_size);
+        m_depth_params.block_size = 3;
+    } else if (m_depth_params.block_size % 2 == 0) {
+        ++m_depth_params.block_size;
+        print(MES::_war, "<StereoCamera> block_size 须为奇数，已调整为 {}", m_depth_params.block_size);
+    }
+    // 哨兵自动推断（T5 修复轮 D1）：C++ 结构体成员无法区分「用户显式写了 20」与
+    // 「没写、取默认 20」，故以「入参是否等于库默认值」近似。非默认值一定是用户
+    // 显式设置的（结构体默认成员就是库默认），据此置 explicit=true 让兼容映射让位；
+    // 等于默认值时保留调用方传入的 explicit（默认 false = 未显式，参与映射），
+    // 从而「显式设 20 且置 explicit=true 钉住 20」的逃生通道可达。
+    if (m_depth_params.census_uniqueness_ratio != k_default_census_uniqueness_ratio) {
+        m_depth_params.census_uniqueness_explicit = true;
+    }
+}
+
+int StereoCamera::census_effective_uniqueness(const stereo_depth_params& p) {
+    const bool explicit_census = p.census_uniqueness_explicit ||
+        p.census_uniqueness_ratio != k_default_census_uniqueness_ratio;
+    if (!explicit_census && p.uniqueness_ratio == 0) {
+        return 0;
+    }
+    return p.census_uniqueness_ratio < 0 ? 0 : p.census_uniqueness_ratio;
+}
 
 // ==================== 构造 / 析构 ====================
 
@@ -514,12 +580,106 @@ bool StereoCamera::get_depth_image(cv::Mat& output) {
 
 // ==================== 标定与深度单位 ====================
 
+bool StereoCamera::build_rectify_maps(const StereoCamera::stereo_calibration& calib,
+                                      cv::Size image_size,
+                                      cv::Mat& left_map_x, cv::Mat& left_map_y,
+                                      cv::Mat& right_map_x, cv::Mat& right_map_y,
+                                      StereoCamera::stereo_calibration* out) {
+    // 尺寸一致性是硬门：intrinsics.width/height 必须与目标灰度图尺寸严格相等，
+    // 否则 stereoRectify 的投影与主点口径与缓冲不符，会破坏 m_mono_size 的
+    // 灰度缓冲与视差输出尺寸假设。这里直接拒绝，调用方保持恒等（不 remap）。
+    if (!calib.valid() || image_size.width <= 0 || image_size.height <= 0 ||
+        calib.intrinsics.width != image_size.width ||
+        calib.intrinsics.height != image_size.height) {
+        return false;
+    }
+
+    const cv::Matx33f K(calib.intrinsics.fx, 0.0f, calib.intrinsics.cx,
+                        0.0f, calib.intrinsics.fy, calib.intrinsics.cy,
+                        0.0f, 0.0f, 1.0f);
+
+    cv::Matx33f R1, R2;
+    cv::Matx<float, 3, 4> P1, P2;
+    cv::Matx44f Q;
+    try {
+        // 左右同内参、各自畸变系数；R/T 为右目相对左目外参（T 单位米，与
+        // stereoRectify 的期望口径一致，Q 的平移分量因此同为米）。
+        // 不传 flags：默认 CV_CALIB_ZERO_DISPARITY 关闭，保留水平视差自由度；
+        // 默认 alpha=0，畸变校正后无黑边裁切问题（边缘像素 remap 落在边界内）。
+        cv::stereoRectify(K, calib.left_distortion,
+                          K, calib.right_distortion,
+                          image_size, calib.R, calib.T,
+                          R1, R2, P1, P2, Q);
+        // 关键：用新的 P1/P2 而非 K 生成 map。新 P1 恒为 [fx 0 cx 0]，使
+        // 未畸变 R=I 时 map 逐像素恒等（默认零改动）；P2 含 fx*B 平移项
+        // （符号随 OpenCV 4.12 的 T 约定，实测为 +fx*B；map 只用 3x3 部分，
+        // 平移列不影响像素坐标，故默认右目 map 同样恒等）。
+        cv::initUndistortRectifyMap(K, calib.left_distortion, R1, P1,
+                                    image_size, CV_32FC1, left_map_x, left_map_y);
+        cv::initUndistortRectifyMap(K, calib.right_distortion, R2, P2,
+                                    image_size, CV_32FC1, right_map_x, right_map_y);
+    } catch (const cv::Exception&) {
+        // OpenCV 在畸形外参（如零平移）时可能抛异常：保持 rectified=false，
+        // 由调用方退回恒等通路，不把异常传播到采集线程的 set_calibration。
+        return false;
+    }
+
+    if (left_map_x.empty() || left_map_y.empty() ||
+        right_map_x.empty() || right_map_y.empty() ||
+        left_map_x.size() != image_size || right_map_x.size() != image_size) {
+        return false;
+    }
+
+    if (out) {
+        // 先把入参标定整体拷入 out：单测从默认构造的 out 取 valid_rectify()
+        // 时，若只写 R1/R2/P1/P2/Q 而 intrinsics/baseline 仍为空，valid()
+        // 为假会让 valid_rectify() 错判为 false。写入前先同步标定本体。
+        *out = calib;
+        out->R1 = R1;
+        out->R2 = R2;
+        out->P1 = P1;
+        out->P2 = P2;
+        out->Q = Q;
+        out->rectified = true;
+    }
+    return true;
+}
+
 void StereoCamera::set_calibration(const StereoCamera::stereo_calibration& calib) {
-    // 只在锁内做赋值，日志放到锁外：深度线程每帧都要持本锁取标定快照，
-    // 打印走的是全局日志队列（另有队列锁），持锁打印会把两条不相关的锁串起来
+    bool rectify_ok = false;
+    bool size_mismatch = false;
+    // 标定与 map 在同一临界区内整体替换：深度线程持 m_calibration_mutex 取
+    // 快照时，标定与 map 永远同属一次 set_calibration，不会出现「标定说已
+    // 校正、map 还是上一版」的错位窗口。stereoRectify + 两次 map 生成都在
+    // 锁内完成（仅标定变更时触发，非每帧，符合 C-C4）。
     {
         std::lock_guard<std::mutex> lock(m_calibration_mutex);
-        m_calibration = calib;
+        cv::Mat left_x, left_y, right_x, right_y;
+        StereoCamera::stereo_calibration applied = calib;
+        if (calib.valid()) {
+            if (calib.intrinsics.width == m_mono_size.width &&
+                calib.intrinsics.height == m_mono_size.height) {
+                rectify_ok = build_rectify_maps(calib, m_mono_size,
+                                                left_x, left_y, right_x, right_y, &applied);
+            } else {
+                size_mismatch = true;
+            }
+        }
+        // 成功时 applied.rectified=true 且 map 已就绪；失败时保持入参的
+        // rectified 值（调用方若传 true 但重算失败，这里强制回落 false）。
+        if (!rectify_ok) applied.rectified = false;
+        m_calibration = applied;
+        if (rectify_ok) {
+            m_rectify_left_map_x = left_x;
+            m_rectify_left_map_y = left_y;
+            m_rectify_right_map_x = right_x;
+            m_rectify_right_map_y = right_y;
+        } else {
+            m_rectify_left_map_x.release();
+            m_rectify_left_map_y.release();
+            m_rectify_right_map_x.release();
+            m_rectify_right_map_y.release();
+        }
     }
     // 单位切换是消费方最容易踩的坑（米制与视差的无效值口径不同），变更时打一条
     // 日志留痕：现场只看到数值变化却查不出是谁改的单位时，这行日志能定位到源头
@@ -530,6 +690,15 @@ void StereoCamera::set_calibration(const StereoCamera::stereo_calibration& calib
               calib.intrinsics.cx, calib.intrinsics.cy,
               calib.intrinsics.width, calib.intrinsics.height,
               calib.baseline_m);
+        if (size_mismatch) {
+            print(MES::_war, "<StereoCamera> 标定内参 {}x{} 与单目分辨率 {}x{} 不一致，"
+                  "跳过极线校正（保持恒等，视差尺寸不变）",
+                  calib.intrinsics.width, calib.intrinsics.height,
+                  m_mono_size.width, m_mono_size.height);
+        } else if (!rectify_ok) {
+            print(MES::_war, "<StereoCamera> 极线校正计算失败（stereoRectify 或 "
+                  "initUndistortRectifyMap 异常/空输出），本次标定保持未校正（rectified=false）");
+        }
     } else {
         print(MES::_inf, "<StereoCamera> 标定无效（内参未设或基线非正），深度单位退回视差");
     }
@@ -617,35 +786,54 @@ bool StereoCamera::cap_ture_frame(cv::Mat& color, cv::Mat& depth) {
 void StereoCamera::depth_thread_func() {
     m_depth_thread_id = std::this_thread::get_id();  // 首行写入，供 GL 亲和校验
 
-    // GPU 管线预热：GL 上下文与线程亲和，管线必须在深度线程创建（init 线程调用
-    // 会被亲和校验拒绝）。趁首帧采集前在本线程提前建好管线（GL 上下文 + 着色器
-    // 编译），与 init 返回后用户取首帧并行，消除首张深度图的管线创建延迟。
-    // 失败仅在函数内部告警并置永久失败标记，回退 CPU 路径，线程照常进入等待循环。
-    // 注意锁范围：只持锁取 prefer_gpu 快照，GL 初始化（数百 ms）在锁外执行，
-    // 避免阻塞用户线程的 set_depth_params / depth_params。
-    bool prefer_gpu = false;
-    {
-        std::lock_guard<std::mutex> lock(m_depth_params_mutex);
-        prefer_gpu = m_depth_params.prefer_gpu;
-    }
-    if (prefer_gpu) {
-        ensure_gpu_pipeline();
+    // 崩溃兜底：std::thread 入口逃逸任何异常都会触发 std::terminate 崩整个进程
+    // （真机 0xC0000409 / FAST_FAIL_FATAL_APP_EXIT）。本线程所有逻辑包在 try 内，
+    // 兜底只记告警、置 GPU 失败标记，绝不向外抛，保证采集进程存活并回退 CPU。
+    try {
+        // GPU 管线预热：GL 上下文与线程亲和，管线必须在深度线程创建（init 线程调用
+        // 会被亲和校验拒绝）。趁首帧采集前在本线程提前建好管线（GL 上下文 + 着色器
+        // 编译），与 init 返回后用户取首帧并行，消除首张深度图的管线创建延迟。
+        // 失败仅在函数内部告警并置永久失败标记，回退 CPU 路径，线程照常进入等待循环。
+        // 注意锁范围：只持锁取 prefer_gpu 快照，GL 初始化（数百 ms）在锁外执行，
+        // 避免阻塞用户线程的 set_depth_params / depth_params。
+        bool prefer_gpu = false;
+        bool census_enabled = true;
+        {
+            std::lock_guard<std::mutex> lock(m_depth_params_mutex);
+            prefer_gpu = m_depth_params.prefer_gpu;
+            census_enabled = m_depth_params.census_enabled;
+        }
+        if (prefer_gpu) {
+            ensure_gpu_pipeline(census_enabled);
+        }
+
+        while (true) {
+            std::unique_lock<std::mutex> lock(m_depth_wake_mutex);
+            m_depth_wake_cv.wait(lock, [this] { return m_depth_quit || m_depth_has_work; });
+            const bool quit = m_depth_quit;
+            const bool work = m_depth_has_work && !quit;
+            m_depth_has_work = false;
+            lock.unlock();
+            if (quit) break;
+            if (work) depth_compute_once();
+        }
+    } catch (const std::exception& e) {
+        print(MES::_war, "<StereoCamera> 深度线程异常（已兜底，GPU 回退 CPU）: {}", e.what());
+        m_gpu_failed = true;
+    } catch (...) {
+        print(MES::_war, "<StereoCamera> 深度线程未知异常（已兜底，GPU 回退 CPU）");
+        m_gpu_failed = true;
     }
 
-    while (true) {
-        std::unique_lock<std::mutex> lock(m_depth_wake_mutex);
-        m_depth_wake_cv.wait(lock, [this] { return m_depth_quit || m_depth_has_work; });
-        const bool quit = m_depth_quit;
-        const bool work = m_depth_has_work && !quit;
-        m_depth_has_work = false;
-        lock.unlock();
-        if (quit) break;
-        if (work) depth_compute_once();
-    }
-    // 退出前解除 GL 上下文当前绑定：上下文与线程亲和，须在本线程解绑后再由析构线程销毁
+    // 退出前解除 GL 上下文当前绑定：上下文与线程亲和，须在本线程解绑后再由析构线程销毁。
+    // done_current 本身也包 try，避免退出路径二次异常逃出线程入口。
     if (m_gpu_context) {
-        auto* gl_ctx = dynamic_cast<rhi::opengl::gl_context*>(m_gpu_context.get());
-        if (gl_ctx) gl_ctx->done_current();
+        try {
+            auto* gl_ctx = dynamic_cast<rhi::opengl::gl_context*>(m_gpu_context.get());
+            if (gl_ctx) gl_ctx->done_current();
+        } catch (...) {
+            print(MES::_war, "<StereoCamera> 退出时解除 GL 上下文绑定异常（已忽略）");
+        }
     }
 }
 
@@ -653,6 +841,9 @@ void StereoCamera::depth_thread_func() {
 
 void StereoCamera::depth_compute_once() {
     if (!m_is_initialized || m_mono_size.width <= 0 || m_mono_size.height <= 0) return;
+
+    // [depth-timing] 打点①：帧开始（含参数快照、池缓冲取用、灰度转换、成对快照）
+    const auto t_frame_start = std::chrono::steady_clock::now();
 
     // 每帧开始取参数快照（与 set_depth_params 互斥，本帧内参数一致）
     stereo_depth_params p;
@@ -684,19 +875,52 @@ void StereoCamera::depth_compute_once() {
         convert_to_gray(m_pair.right, right_gray);
     }
 
+    // T-C2 单点极线校正：CPU/GPU 共用同一对校正 map，仅在此处 remap 一次。
+    // 标定快照与 map 在同一把锁下取，保证与 set_calibration 的写入原子对应；
+    // cv::Mat 浅拷贝引用计数，锁外使用期间 set_calibration 置换缓存不会悬空。
+    // valid_rectify() 为 false（含默认状态）时完全跳过，不建临时缓冲、不改
+    // 灰度内容，保证 C-C1 默认逐像素容差 0、零额外开销。
+    cv::Mat rect_left_gray, rect_right_gray;
+    {
+        std::lock_guard<std::mutex> lock(m_calibration_mutex);
+        const bool need_remap = m_calibration.valid_rectify() &&
+                                !m_rectify_left_map_x.empty() && !m_rectify_left_map_y.empty() &&
+                                !m_rectify_right_map_x.empty() && !m_rectify_right_map_y.empty() &&
+                                m_rectify_left_map_x.size() == m_mono_size &&
+                                m_rectify_right_map_x.size() == m_mono_size;
+        if (need_remap) {
+            // cv::remap 不支持原地（src != dst），用局部 Mat 作目标；未取池
+            // 块，无需 pool_mat_guard，析构即释放。 remap 后把结果交给匹配。
+            cv::remap(left_gray, rect_left_gray,
+                      m_rectify_left_map_x, m_rectify_left_map_y, cv::INTER_LINEAR);
+            cv::remap(right_gray, rect_right_gray,
+                      m_rectify_right_map_x, m_rectify_right_map_y, cv::INTER_LINEAR);
+        }
+    }
+
+    const cv::Mat& match_left = rect_left_gray.empty() ? left_gray : rect_left_gray;
+    const cv::Mat& match_right = rect_right_gray.empty() ? right_gray : rect_right_gray;
+
     cv::Mat disparity;
     bool ok = false;
     static bool gpu_fallback_logged = false;  // 回退告警只打一次，避免逐帧刷屏
+
+    // [depth-timing] 打点②：匹配前（其前是参数快照、池缓冲、灰度转换与
+    // 可能的极线校正 remap 等准备开销；remap 归准备段，不新增计时字段）
+    const auto t_match_start = std::chrono::steady_clock::now();
+    m_depth_census_ms_last = 0.0;  // 每帧清零，避免 GPU 失败早退时沿用上一帧读数
     if (p.prefer_gpu) {
-        ok = stereo_depth_gpu(p, left_gray, right_gray, disparity);
+        ok = stereo_depth_gpu(p, match_left, match_right, disparity);
         if (!ok && !gpu_fallback_logged) {
             print(MES::_war, "<StereoCamera> GPU 深度计算不可用，回退 CPU SGBM");
             gpu_fallback_logged = true;
         }
     }
     if (!ok) {
-        ok = stereo_depth_cpu(p, left_gray, right_gray, disparity);
+        ok = stereo_depth_cpu(p, match_left, match_right, disparity);
     }
+    // [depth-timing] 打点③：匹配后（GPU 或 CPU 匹配返回，含可能的回退）
+    const auto t_match_end = std::chrono::steady_clock::now();
 
     if (ok && !disparity.empty()) {
         // 视差 → 公制米（标定有效时）：必须在写缓存之前换算，使缓存内容与
@@ -717,8 +941,43 @@ void StereoCamera::depth_compute_once() {
             }
         }
         // 标定无效时不动：保持视差原值（含 -1000.0f 哨兵），depth_unit() 返 disparity
+        // [depth-timing] 打点④：滤波后（本轮尚无滤波，取米制换算后 / swap 前；
+        // 后续任务在打点③与④之间插入视差域滤波，本字段即自然带上滤波耗时）
+        const auto t_filter_end = std::chrono::steady_clock::now();
+
         std::lock_guard<std::mutex> lock(m_depth_mutex);
         std::swap(m_depth_image, disparity);  // 交换避免拷贝
+
+        // ---- 单帧耗时累积：仅本线程读写，无锁 ----
+        // 用 duration<double, milli> 而非 duration_cast<milliseconds>：整毫秒截断
+        // 会让 5 ms 量级的滤波与 18 ms 量级的匹配失真，P95 更会被截断抹平。
+        const auto to_ms = [](const std::chrono::steady_clock::duration& d) {
+            return std::chrono::duration<double, std::milli>(d).count();
+        };
+        const double match_ms = to_ms(t_match_end - t_match_start);
+        const double filter_ms = to_ms(t_filter_end - t_match_end);
+        const double total_ms = to_ms(t_filter_end - t_frame_start);
+
+        ++m_depth_frame_seq;
+        // T5：census 段从 stereo_depth_gpu 回填的本帧读数取用。GPU 回退 CPU 或
+        // census_enabled=false 时该值为 0；若本帧 GPU 失败早退未写，仍保持上一帧
+        // 残留值——故在每次匹配调用前清零（见下方 t_match_start 处）。
+        m_depth_census_ms_sum += m_depth_census_ms_last;
+        m_depth_match_ms_sum += match_ms;
+        m_depth_filter_ms_sum += filter_ms;
+        m_depth_total_ms_sum += total_ms;
+
+        // 每 30 帧一条：给出该窗口的均值，字段顺序固定便于日志解析
+        if (m_depth_frame_seq % 30 == 0) {
+            const double n = 30.0;
+            print(MES::_inf, "<StereoCamera> [depth-timing] 帧={} census={:.2f}ms match={:.2f}ms 滤波={:.2f}ms 合计={:.2f}ms",
+                  m_depth_frame_seq, m_depth_census_ms_sum / n, m_depth_match_ms_sum / n,
+                  m_depth_filter_ms_sum / n, m_depth_total_ms_sum / n);
+            m_depth_census_ms_sum = 0.0;
+            m_depth_match_ms_sum = 0.0;
+            m_depth_filter_ms_sum = 0.0;
+            m_depth_total_ms_sum = 0.0;
+        }
     }
 }
 
@@ -751,6 +1010,11 @@ bool StereoCamera::stereo_depth_cpu(const stereo_depth_params& p,
     // 定点视差（实际值 = raw/16）转 CV_32FC1，与 GPU 路径输出格式一致
     disparity.create(left_gray.size(), CV_32FC1);
     disp16.convertTo(disparity, CV_32F, 1.0 / 16.0);
+
+    // 无效哨兵统一：SGBM 用 minDisparity - 1 标记无效（默认 -1），与 GPU 路径与
+    // 手册 3.3 的 -1000.0 口径不一致。此处就地归一，使视差模式下消费方的判据
+    // > -999.f 对 CPU/GPU 两条路径同时成立。这是独立的行为修复，不是滤波的一部分。
+    normalize_disparity_sentinel(disparity, q.min_disparity);
     return true;
 }
 
@@ -763,14 +1027,29 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
     // 参数须满足着色器共享内存上限约束（越界直接走 CPU 回退）
     if (p.num_disparities <= 0 || p.num_disparities > 96) return false;
     if (p.block_size < 3 || p.block_size > 16) return false;
-    // uniqueness_ratio 为负视为关闭唯一性检验（钳到 0 继续走 GPU，比回退 CPU 更友好）
-    const int uniqueness_ratio = p.uniqueness_ratio < 0 ? 0 : p.uniqueness_ratio;
+    // 两条实现分开给默认唯一性阈值（用户裁定：① SAD 用 5，⑤ Census 用 20）：
+    // SAD 路径沿用 p.uniqueness_ratio（默认 5，百分比语义）；Census 路径用
+    // p.census_uniqueness_ratio（默认 20，按方案 §4 的 min_cost_margin = ratio/10
+    // 即 2 位 Hamming 绝对余量）。负数钳 0 = 关闭唯一性检验。
+    // T5 修复：Census 侧经 census_effective_uniqueness 做兼容映射——当用户未显式
+    // 设置 census 值却显式把 uniqueness_ratio 置 0（关检验）时，让 Census 侧同样
+    // 拿到 0，避免真实低纹理场景被 margin=2 判歧义大面积剔除。SAD 侧口径不变。
+    // 驱动预检屏蔽或 LDS 不足时，主着色器已降级 SAD；此处同步把本帧 GPU 路径
+    // 切到 SAD 口径（跳过 Census 预计算、按 SAD binding 布局与唯一性语义执行），
+    // 保证主着色器与 dispatch 参数一致——不静默用 SAD 着色器冒充 Census 算法。
+    const bool use_census = p.census_enabled && !m_gpu_census_shader_blocked && !m_gpu_lds_census_blocked;
+    const int uniqueness_ratio = use_census
+        ? census_effective_uniqueness(p)
+        : (p.uniqueness_ratio < 0 ? 0 : p.uniqueness_ratio);
     // 左右一致性检验诊断开关：false 时跳过第 2 段（反向）与第 3 段（combine）dispatch，
     // readback 直接取正向视差（唯一性/亚像素/散斑层照常）——真机过度剔除时逐层
     // 定位用（关闭后画面恢复即问题在一致性层）；bool 参数无需钳正校验
     const bool need_lr = p.lr_check;
 
-    if (!ensure_gpu_pipeline()) return false;
+    if (!ensure_gpu_pipeline(use_census)) return false;
+    // Census 降级路径：LDS 不足或 Census 着色器/调度器不可用时明确回退 CPU，
+    // 不静默用 SAD 着色器冒充新算法（C2 的 off 模式仍保持原路径逐像素一致）。
+    if (use_census && (m_gpu_lds_census_blocked || !m_census_dispatcher)) return false;
     const int w = left_gray.cols;
     const int h = left_gray.rows;
 
@@ -791,26 +1070,118 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
         left_tex->upload_data(left_gray.data);   // r8_unorm ← CV_8UC1 逐字节
         right_tex->upload_data(right_gray.data);
 
-        // 四段 dispatch（正向/反向/combine/EMA）共用的描述符集布局：3 个 storage image
-        //（对应着色器 binding 0/1/2）；dispatch 前必须 create_and_bind_descriptor_set，
-        // 且单算子路径每次 dispatch 后描述符集缓存被清空，故每段都要重新创建并绑定
-        const std::vector<rhi::descriptor_binding> bindings = {
+        // ---------- Census 预计算（仅 census_enabled=true）：左/右各一次 ----------
+        // k_stereo_census_glsl binding：0=src_image(r8, readonly) / 1=census_image(rg32ui, writeonly)，
+        // push=[width,height]。两次 dispatch 的产物分别写入 m_left_census_tex / m_right_census_tex；
+        // 右目描述子供主匹配 binding=2 读（正向用 right_census，反向用 left_census）。
+        if (use_census) {
+            const auto t_census_start = std::chrono::steady_clock::now();
+            const std::vector<rhi::descriptor_binding> census_bindings = {
+                {0, rhi::descriptor_type::storage_image, 1, 0},
+                {1, rhi::descriptor_type::storage_image, 1, 0}
+            };
+            // 左目 census：src=left_tex → dst=m_left_census_tex
+            if (!m_census_dispatcher->create_and_bind_descriptor_set(census_bindings)) {
+                if (!gpu_error_logged) {
+                    print(MES::_err, "<StereoCamera> 创建 census 描述符集失败，回退 CPU SGBM");
+                    gpu_error_logged = true;
+                }
+                return false;
+            }
+            m_census_dispatcher->bind_storage_image(0, &left_tex);
+            m_census_dispatcher->bind_storage_image(1, &m_left_census_tex);
+            m_census_dispatcher->set_push_constants({static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
+            auto census_result = m_census_dispatcher->dispatch_global(static_cast<uint32_t>(w),
+                                                                      static_cast<uint32_t>(h));
+            if (!census_result.success) {
+                if (!gpu_error_logged) {
+                    print(MES::_err, "<StereoCamera> 左目 census dispatch 失败: {}，回退 CPU SGBM", census_result.error_message);
+                    gpu_error_logged = true;
+                }
+                return false;
+            }
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
+            // 右目 census：src=right_tex → dst=m_right_census_tex
+            if (!m_census_dispatcher->create_and_bind_descriptor_set(census_bindings)) {
+                if (!gpu_error_logged) {
+                    print(MES::_err, "<StereoCamera> 创建 census 描述符集失败，回退 CPU SGBM");
+                    gpu_error_logged = true;
+                }
+                return false;
+            }
+            m_census_dispatcher->bind_storage_image(0, &right_tex);
+            m_census_dispatcher->bind_storage_image(1, &m_right_census_tex);
+            m_census_dispatcher->set_push_constants({static_cast<uint32_t>(w), static_cast<uint32_t>(h)});
+            census_result = m_census_dispatcher->dispatch_global(static_cast<uint32_t>(w),
+                                                                 static_cast<uint32_t>(h));
+            if (!census_result.success) {
+                if (!gpu_error_logged) {
+                    print(MES::_err, "<StereoCamera> 右目 census dispatch 失败: {}，回退 CPU SGBM", census_result.error_message);
+                    gpu_error_logged = true;
+                }
+                return false;
+            }
+            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            const auto t_census_end = std::chrono::steady_clock::now();
+            m_depth_census_ms_last = std::chrono::duration<double, std::milli>(t_census_end - t_census_start).count();
+
+            // 可选诊断（默认关闭）：回读左目 Census 描述子，统计 48 位全 0 像素占比。
+            // 低纹理区描述子全 0 ⇒ 任意视差聚合 Hamming 并列 ⇒ margin>0 时全判歧义，
+            // 这是塌缩的代理指标。真正的「代价并列率」需在 match 着色器内统计，
+            // 本轮不允许改着色器，故以零描述子率 + 有效率两条读数替代。
+            if (census_diag_enabled() && m_depth_frame_seq % census_diag_every() == 0) {
+                const size_t census_pixels = static_cast<size_t>(w) * h;
+                std::vector<uint32_t> census_px(census_pixels * 2, 0);
+                if (m_left_census_tex->readback_pixels(census_px.data(),
+                        rhi::texture_format::r32g32_uint,
+                        0, 0, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) {
+                    size_t zero_desc = 0;
+                    for (size_t i = 0; i < census_pixels; ++i) {
+                        if (census_px[2 * i] == 0 && census_px[2 * i + 1] == 0) ++zero_desc;
+                    }
+                    print(MES::_inf, "<StereoCamera> [census-diag] 帧={} 左目零描述子率={:.2f}% ({}/{}像素) margin={:.1f}位",
+                          m_depth_frame_seq, 100.0 * zero_desc / census_pixels,
+                          zero_desc, census_pixels, uniqueness_ratio / 10.0);
+                }
+            }
+        }
+
+        // 四段 dispatch（正向/反向/combine/EMA）共用的描述符集布局：
+        // SAD 路径 k_stereo_depth_glsl 为 3 个 storage image（binding 0/1/2）；
+        // Census 路径 k_stereo_depth_census_glsl 为 4 个（binding 0/1/2/3，
+        // 2=right_census_image rg32ui / 3=disparity_image r32f，以着色器源码为准）。
+        // combine/EMA 仍是 3 binding，故单独保留 sad_bindings 供这两段用。
+        // dispatch 前必须 create_and_bind_descriptor_set，且每次 dispatch 后描述符集
+        // 缓存被清空，故每段都要重新创建并绑定。
+        const std::vector<rhi::descriptor_binding> sad_bindings = {
             {0, rhi::descriptor_type::storage_image, 1, 0},
             {1, rhi::descriptor_type::storage_image, 1, 0},
             {2, rhi::descriptor_type::storage_image, 1, 0}
         };
+        std::vector<rhi::descriptor_binding> match_bindings = sad_bindings;
+        if (use_census) {
+            match_bindings.push_back({3, rhi::descriptor_type::storage_image, 1, 0});
+        }
 
-        // ---------- 第 1 段正向：左参考 SAD 块匹配 → fwd_disp ----------
-        if (!m_depth_dispatcher->create_and_bind_descriptor_set(bindings)) {
+        // ---------- 第 1 段正向：左参考匹配（SAD 或 Census）→ fwd_disp ----------
+        if (!m_depth_dispatcher->create_and_bind_descriptor_set(match_bindings)) {
             if (!gpu_error_logged) {
                 print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
                 gpu_error_logged = true;
             }
             return false;
         }
+        // 正向绑定 SAD: {0=left, 1=right, 2=fwd_disp}；
+        // Census 追加 {2=right_census, 3=fwd_disp}（覆盖同 binding 号，着色器仅 4 个 binding）
         m_depth_dispatcher->bind_storage_image(0, &left_tex);
         m_depth_dispatcher->bind_storage_image(1, &right_tex);
-        m_depth_dispatcher->bind_storage_image(2, &fwd_disp_tex);
+        if (use_census) {
+            m_depth_dispatcher->bind_storage_image(2, &m_right_census_tex);
+            m_depth_dispatcher->bind_storage_image(3, &fwd_disp_tex);
+        } else {
+            m_depth_dispatcher->bind_storage_image(2, &fwd_disp_tex);
+        }
 
         // push_constant_1_N（GLSL 侧按 int 解读，位模式经 uint32 上传）：
         // [0]=width [1]=height [2]=block_size [3]=min_disparity [4]=max_disparity
@@ -863,16 +1234,24 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
             const int max_fwd = p.min_disparity + p.num_disparities;
             const int min_rev = -(max_fwd - 1);
             const int max_rev = 1 - p.min_disparity;
-            if (!m_depth_dispatcher->create_and_bind_descriptor_set(bindings)) {
+            if (!m_depth_dispatcher->create_and_bind_descriptor_set(match_bindings)) {
                 if (!gpu_error_logged) {
                     print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
                     gpu_error_logged = true;
                 }
                 return false;
             }
+            // 反向交换左右目：SAD {0=right, 1=left, 2=rwd_disp}；
+            // Census {0=right, 1=left, 2=left_census, 3=rwd_disp}
+            // —— 即把正向 0↔1、2↔3 对调，与 T4 着色器 binding 语义一致
             m_depth_dispatcher->bind_storage_image(0, &right_tex);   // 交换左右目：右图作参考
             m_depth_dispatcher->bind_storage_image(1, &left_tex);
-            m_depth_dispatcher->bind_storage_image(2, &rwd_disp_tex);
+            if (use_census) {
+                m_depth_dispatcher->bind_storage_image(2, &m_left_census_tex);
+                m_depth_dispatcher->bind_storage_image(3, &rwd_disp_tex);
+            } else {
+                m_depth_dispatcher->bind_storage_image(2, &rwd_disp_tex);
+            }
             m_depth_dispatcher->set_push_constants({
                 static_cast<uint32_t>(w),
                 static_cast<uint32_t>(h),
@@ -895,7 +1274,7 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
             // ---------- 第 3 段 combine：左右一致性检验 → final_disp ----------
             // 用独立 combine dispatcher（一个 dispatcher 只绑定一个着色器）；push 仅需
             // width/height，一致性容差等策略常量固化在着色器内（不新增公有参数）
-            if (!m_combine_dispatcher->create_and_bind_descriptor_set(bindings)) {
+            if (!m_combine_dispatcher->create_and_bind_descriptor_set(sad_bindings)) {
                 if (!gpu_error_logged) {
                     print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
                     gpu_error_logged = true;
@@ -930,7 +1309,7 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
         auto& ema_in = need_lr ? m_final_disp_tex : m_fwd_disp_tex;
         auto& hist_tex = m_ema_flip ? m_ema_tex_b : m_ema_tex_a;
         auto& out_tex = m_ema_flip ? m_ema_tex_a : m_ema_tex_b;
-        if (!m_ema_dispatcher->create_and_bind_descriptor_set(bindings)) {
+        if (!m_ema_dispatcher->create_and_bind_descriptor_set(sad_bindings)) {
             if (!gpu_error_logged) {
                 print(MES::_err, "<StereoCamera> 创建描述符集失败，回退 CPU SGBM");
                 gpu_error_logged = true;
@@ -983,6 +1362,22 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
                                static_cast<double>(p.speckle_range) * static_cast<double>(cv::StereoMatcher::DISP_SCALE));
             disp16.convertTo(disparity, CV_32F, 1.0 / 16.0);
         }
+
+        // 可选诊断（默认关闭）：统计散斑过滤后最终视差的有效率，与上面的零描述子率
+        // 并列打印，可直接对照「低纹理区宽 × margin 大 ⇒ 有效率低」的塌缩链。
+        // 视差图已在 CPU 侧（readback 之后），纯遍历，不触碰 GL。
+        if (census_diag_enabled() && use_census && m_depth_frame_seq % census_diag_every() == 0) {
+            size_t valid = 0;
+            for (int y = 0; y < h; ++y) {
+                const float* row = disparity.ptr<float>(y);
+                for (int x = 0; x < w; ++x) {
+                    if (row[x] > -999.0f) ++valid;
+                }
+            }
+            print(MES::_inf, "<StereoCamera> [census-diag] 帧={} 最终有效率={:.2f}% ({}/{}) margin={:.1f}位",
+                  m_depth_frame_seq, 100.0 * valid / (static_cast<size_t>(w) * h),
+                  valid, static_cast<size_t>(w) * h, uniqueness_ratio / 10.0);
+        }
         return true;
     } catch (const std::exception& e) {
         if (!gpu_error_logged) {
@@ -997,9 +1392,10 @@ bool StereoCamera::ensure_depth_textures(int w, int h) {
     const uint32_t uw = static_cast<uint32_t>(w);
     const uint32_t uh = static_cast<uint32_t>(h);
 
-    // 快路径：7 张齐全且尺寸匹配 → 直接复用（尺寸不变时每帧零 create_texture，
+    // 快路径：9 张齐全且尺寸匹配 → 直接复用（尺寸不变时每帧零 create_texture，
     // 消除原每帧建/销 5 张纹理的 GL 对象开销）
-    if (m_left_tex && m_right_tex && m_fwd_disp_tex && m_rwd_disp_tex &&
+    if (m_left_tex && m_right_tex && m_left_census_tex && m_right_census_tex &&
+        m_fwd_disp_tex && m_rwd_disp_tex &&
         m_final_disp_tex && m_ema_tex_a && m_ema_tex_b &&
         m_gpu_tex_w == uw && m_gpu_tex_h == uh) {
         return true;
@@ -1011,6 +1407,8 @@ bool StereoCamera::ensure_depth_textures(int w, int h) {
     // 先清尺寸缓存：重建失败时保持 0，下一帧必然重入本分支
     m_left_tex.reset();
     m_right_tex.reset();
+    m_left_census_tex.reset();
+    m_right_census_tex.reset();
     m_fwd_disp_tex.reset();
     m_rwd_disp_tex.reset();
     m_final_disp_tex.reset();
@@ -1025,6 +1423,15 @@ bool StereoCamera::ensure_depth_textures(int w, int h) {
         ext, 1, 1, rhi::texture_usage::storage);
     m_right_tex = m_depth_dispatcher->create_texture(
         rhi::texture_type::texture_2d, rhi::texture_format::r8_unorm,
+        ext, 1, 1, rhi::texture_usage::storage);
+    // 两张 Census 描述子图：rg32ui（r32g32_uint，T2 已补三后端映射），整数格式强制
+    // NEAREST；census_enabled=false 时也创建（保持 9 张快路径条件简单、避免开关切换
+    // 触发整批重建），只是不 dispatch 不读取。
+    m_left_census_tex = m_depth_dispatcher->create_texture(
+        rhi::texture_type::texture_2d, rhi::texture_format::r32g32_uint,
+        ext, 1, 1, rhi::texture_usage::storage);
+    m_right_census_tex = m_depth_dispatcher->create_texture(
+        rhi::texture_type::texture_2d, rhi::texture_format::r32g32_uint,
         ext, 1, 1, rhi::texture_usage::storage);
     m_fwd_disp_tex = m_depth_dispatcher->create_texture(
         rhi::texture_type::texture_2d, rhi::texture_format::r32_float,
@@ -1050,8 +1457,9 @@ bool StereoCamera::ensure_depth_textures(int w, int h) {
         m_ema_tex_b->upload_data(invalid.data());
     }
 
-    // 7 张全部创建成功才算成功，任一失败回退 CPU（下次调用因尺寸缓存为 0 重试）
-    if (!m_left_tex || !m_right_tex || !m_fwd_disp_tex || !m_rwd_disp_tex ||
+    // 9 张全部创建成功才算成功，任一失败回退 CPU（下次调用因尺寸缓存为 0 重试）
+    if (!m_left_tex || !m_right_tex || !m_left_census_tex || !m_right_census_tex ||
+        !m_fwd_disp_tex || !m_rwd_disp_tex ||
         !m_final_disp_tex || !m_ema_tex_a || !m_ema_tex_b) {
         if (!tex_error_logged) {
             print(MES::_err, "<StereoCamera> 创建 RHI 纹理失败，回退 CPU SGBM");
@@ -1064,11 +1472,59 @@ bool StereoCamera::ensure_depth_textures(int w, int h) {
     return true;
 }
 
-bool StereoCamera::ensure_gpu_pipeline() {
+bool StereoCamera::ensure_gpu_pipeline(bool census_enabled) {
     // GL 上下文与创建线程亲和：管线只允许在专用深度线程上创建与使用
     if (std::this_thread::get_id() != m_depth_thread_id) return false;
-    if (m_gpu_ready) return true;
     if (m_gpu_failed) return false;  // 已判定不可用，避免每帧重试
+
+    // 运行期 census_enabled 切换：管线已就绪时只重编译主着色器，不重建上下文/纹理。
+    // LDS 不足时 Census 模式不可编译，交给 stereo_depth_gpu 走 CPU 回退。
+    if (m_gpu_ready) {
+        // 与首次建管线同口径：驱动预检/LDS 屏蔽时有效主着色器恒为 SAD，
+        // 用有效值比较避免"用户开关 true 但实际 SAD"时每帧误入重编译路径。
+        const bool effective_census = census_enabled && !m_gpu_lds_census_blocked && !m_gpu_census_shader_blocked;
+        if (m_gpu_census_shader_active == effective_census) return true;
+        // 运行期切换主着色器同样可能抛 rhi_error（gl_shader 编译/链接失败），
+        // 也必须包 try/catch，否则异常从本函数逃出后由深度线程入口触发 terminate。
+        try {
+            // LDS 判定在首次建管线时已算好，这里直接复用；同设备不会变。
+            const bool main_census = census_enabled && !m_gpu_lds_census_blocked && !m_gpu_census_shader_blocked;
+            rhi::compute_shader_config config;
+            config.shader_source = main_census
+                ? CV::gpu::shaders::k_stereo_depth_census_glsl
+                : CV::gpu::shaders::k_stereo_depth_glsl;
+            config.local_size_x = 16;
+            config.local_size_y = 16;
+            config.name = main_census ? "stereo_depth_census" : "stereo_depth";
+            if (!m_depth_dispatcher->set_shader(config)) {
+                print(MES::_war, "<StereoCamera> 切换主着色器失败（census_enabled={}），深度计算回退 CPU SGBM",
+                      census_enabled);
+                m_gpu_failed = true;
+                return false;
+            }
+            m_gpu_census_shader_active = main_census;
+            print(MES::_inf, "<StereoCamera> [GPU] 主着色器已切换为 {}（census_enabled={}）",
+                  main_census ? "Census+Hamming" : "SAD", census_enabled);
+            return true;
+        } catch (const std::exception& e) {
+            print(MES::_war, "<StereoCamera> 切换主着色器异常（已兜底，回退 CPU）: {}", e.what());
+            m_gpu_failed = true;
+            return false;
+        } catch (...) {
+            print(MES::_war, "<StereoCamera> 切换主着色器未知异常（已兜底，回退 CPU）");
+            m_gpu_failed = true;
+            return false;
+        }
+    }
+
+    // T5：LDS 容量检查（Census 7×7 描述子 + 5×5 代价聚合窗实测共享内存 23680 B；
+    // 3×3 聚合窗时为 21536 B，方案原设计 25888 B 是未做聚合前的口径）。只满足
+    // GL 4.3 规范下限 16384 B 的实现无法编译该着色器（C5041）；低于 16384 B 连
+    // 降级路径也无保证。此处只做能力判定与确定性降级：>=23680 正常走 Census；
+    // [16384,23680) 记待办并让 Census 路径 CPU 回退（SSBO 版降级着色器 T8 前
+    // 提供）；<16384 直接禁用 Census 并打日志。
+    // SAD 路径不受影响（其共享内存 20480 B，同样需要 >=20480 才能跑）。
+    // 判定结果在 device 就绪后填充，见步2.5。
 
     if (!rhi::backend_registry::instance().is_backend_registered(rhi::backend_type::opengl)) {
         print(MES::_war, "<StereoCamera> OpenGL 后端未注册，深度计算使用 CPU SGBM");
@@ -1082,7 +1538,7 @@ bool StereoCamera::ensure_gpu_pipeline() {
     // 即 std::terminate 崩进程（真机二轮崩溃窗口"上下文初始化成功之后、管线就绪之前"
     // 与此完全吻合）。现整体捕获转成"置失败标记 + 回退 CPU"，并维护步号 + 每步 inf
     // 进度日志：下次真机异常可按步号与异常文本精确定位崩溃步。
-    // 统一清理：各步失败与异常路径都走 shutdown_gpu_pipeline（对各成员空指针安全）。
+    // 统一清理：各步失败与异常路径都走 shutdown_gpu_pipeline_safe（对各成员空指针安全，且吞掉清理时的二次异常）。
     const auto gpu_start = std::chrono::steady_clock::now();
     const char* step = "创建/初始化 OpenGL 上下文";  // 当前步描述（异常日志定位崩溃步用）
     try {
@@ -1096,7 +1552,7 @@ bool StereoCamera::ensure_gpu_pipeline() {
         }
         if (!m_gpu_context->initialize()) {
             print(MES::_war, "<StereoCamera> OpenGL 上下文初始化失败，深度计算使用 CPU SGBM");
-            shutdown_gpu_pipeline();
+            shutdown_gpu_pipeline_safe();
             m_gpu_failed = true;
             return false;
         }
@@ -1106,35 +1562,82 @@ bool StereoCamera::ensure_gpu_pipeline() {
         m_gpu_device = m_gpu_context->get_device();
         if (!m_gpu_device) {
             print(MES::_war, "<StereoCamera> 获取 OpenGL 设备失败，深度计算使用 CPU SGBM");
-            shutdown_gpu_pipeline();
+            shutdown_gpu_pipeline_safe();
             m_gpu_failed = true;
             return false;
         }
         print(MES::_inf, "<StereoCamera> [GPU] 步2/6 获取设备成功 {} ms", elapsed_ms(gpu_start));
 
+        // 步2.5/7：LDS 降级判定（T1 已给 device_info 通道；查询失败/上报 0 时按
+        // 真机保守值 32768 兜底，不误伤正常设备）。23680 是 T4/T5 实测 Census
+        // 7×7 描述子 + 5×5 聚合窗着色器编译后实际占用（s_left_raw 1024 +
+        // s_right_raw 4096 + s_right_census 2320 x 8 = 18560）。
+        constexpr uint32_t k_census_lds_bytes = 23680;
+        constexpr uint32_t k_gl_min_lds_bytes = 16384;
+        const rhi::device_info dev_info = m_gpu_device->get_device_info();
+        const uint32_t lds_bytes = dev_info.max_compute_shared_memory_size;
+        m_gpu_lds_census_blocked = (lds_bytes != 0 && lds_bytes < k_census_lds_bytes);
+        if (m_gpu_lds_census_blocked) {
+            if (lds_bytes < k_gl_min_lds_bytes) {
+                print(MES::_war, "<StereoCamera> [GPU] LDS={}B < GL 4.3 下限 {}B，Census 路径不可编译，将回退 CPU",
+                      lds_bytes, k_gl_min_lds_bytes);
+            } else {
+                print(MES::_war, "<StereoCamera> [GPU] LDS={}B < Census 5×5 聚合实测 {}B，降级着色器未就绪（T8 前待办），Census 路径将回退 CPU",
+                      lds_bytes, k_census_lds_bytes);
+            }
+        } else {
+            print(MES::_inf, "<StereoCamera> [GPU] 步2.5/7 LDS 查询={}B（Census 需求 {}B，{}）",
+                  lds_bytes == 0 ? 32768u : lds_bytes, k_census_lds_bytes,
+                  lds_bytes == 0 ? "按保守值判定可编译" : "满足");
+        }
+
+        // 崩溃健壮性：AMD Radeon(TM) 610M（atio6axx 驱动）上编译 Census 主匹配着色器
+        // k_stereo_depth_census_glsl 会触发 ucrtbase 0xC0000409 直接 abort（进程级，
+        // 无法被 try/catch 捕获——真机 A/B 实证：步4强制 SAD 则管线就绪，首次深度计算
+        // 重试编译 Census 即终止）。此处按 device_name 预检并永久标记屏蔽 Census 主着色器，
+        // 改走已验证可编译的 SAD 主着色器；LDS 充足也不再尝试，避免 abort 复发。
+        // 其他设备（如 NVIDIA 独显）不受影响，仍按 census_enabled 正常走 Census。
+        m_gpu_census_shader_blocked = false;
+        if (!dev_info.device_name.empty()) {
+            const std::string& dn = dev_info.device_name;
+            if (dn.find("Radeon(TM) 610M") != std::string::npos ||
+                dn.find("Radeon 610M") != std::string::npos) {
+                m_gpu_census_shader_blocked = true;
+                print(MES::_war, "<StereoCamera> [GPU] 设备 {} 上 Census 主着色器编译会触发驱动 abort，永久降级 SAD（LDS={}B）",
+                      dn, lds_bytes);
+            }
+        }
+
         step = "初始化主计算调度器";
         m_depth_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
         if (!m_depth_dispatcher->initialize(m_gpu_device)) {
             print(MES::_war, "<StereoCamera> 初始化计算调度器失败，深度计算使用 CPU SGBM");
-            shutdown_gpu_pipeline();
+            shutdown_gpu_pipeline_safe();
             m_gpu_failed = true;
             return false;
         }
         print(MES::_inf, "<StereoCamera> [GPU] 步3/6 主调度器初始化成功 {} ms", elapsed_ms(gpu_start));
 
-        step = "编译主着色器（stereo_depth）";
+        step = "编译主着色器（stereo_depth 或 stereo_depth_census）";
         rhi::compute_shader_config config;
-        config.shader_source = CV::gpu::shaders::k_stereo_depth_glsl;
+        // 用户裁定：census_enabled=false 必须逐字节回退原 SAD 着色器行为；
+        // true 且 LDS 满足 23680 B 且驱动未被预检屏蔽时才编译 Census+Hamming 版。
+        const bool main_census = census_enabled && !m_gpu_lds_census_blocked && !m_gpu_census_shader_blocked;
+        config.shader_source = main_census
+            ? CV::gpu::shaders::k_stereo_depth_census_glsl
+            : CV::gpu::shaders::k_stereo_depth_glsl;
         config.local_size_x = 16;
         config.local_size_y = 16;
-        config.name = "stereo_depth";
+        config.name = main_census ? "stereo_depth_census" : "stereo_depth";
         if (!m_depth_dispatcher->set_shader(config)) {
             print(MES::_war, "<StereoCamera> 编译立体匹配着色器失败，深度计算使用 CPU SGBM");
-            shutdown_gpu_pipeline();
+            shutdown_gpu_pipeline_safe();
             m_gpu_failed = true;
             return false;
         }
-        print(MES::_inf, "<StereoCamera> [GPU] 步4/6 主着色器编译成功 {} ms", elapsed_ms(gpu_start));
+        m_gpu_census_shader_active = main_census;
+        print(MES::_inf, "<StereoCamera> [GPU] 步4/6 主着色器编译成功（{}） {} ms",
+              main_census ? "Census+Hamming" : "SAD", elapsed_ms(gpu_start));
 
         // combine 调度器（R2.2 左右一致性检验 pass）：一个 dispatcher 只绑定一个着色器，
         // 正/反匹配与一致性合成需要两个着色器，故在同一 device 上建第二个 dispatcher。
@@ -1144,7 +1647,7 @@ bool StereoCamera::ensure_gpu_pipeline() {
         m_combine_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
         if (!m_combine_dispatcher->initialize(m_gpu_device)) {
             print(MES::_war, "<StereoCamera> 初始化一致性检验调度器失败，深度计算使用 CPU SGBM");
-            shutdown_gpu_pipeline();
+            shutdown_gpu_pipeline_safe();
             m_gpu_failed = true;
             return false;
         }
@@ -1157,7 +1660,7 @@ bool StereoCamera::ensure_gpu_pipeline() {
         combine_config.name = "stereo_depth_combine";
         if (!m_combine_dispatcher->set_shader(combine_config)) {
             print(MES::_war, "<StereoCamera> 编译一致性检验着色器失败，深度计算使用 CPU SGBM");
-            shutdown_gpu_pipeline();
+            shutdown_gpu_pipeline_safe();
             m_gpu_failed = true;
             return false;
         }
@@ -1169,7 +1672,7 @@ bool StereoCamera::ensure_gpu_pipeline() {
         m_ema_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
         if (!m_ema_dispatcher->initialize(m_gpu_device)) {
             print(MES::_war, "<StereoCamera> 初始化时域平滑调度器失败，深度计算使用 CPU SGBM");
-            shutdown_gpu_pipeline();
+            shutdown_gpu_pipeline_safe();
             m_gpu_failed = true;
             return false;
         }
@@ -1182,11 +1685,38 @@ bool StereoCamera::ensure_gpu_pipeline() {
         ema_config.name = "stereo_depth_ema";
         if (!m_ema_dispatcher->set_shader(ema_config)) {
             print(MES::_war, "<StereoCamera> 编译时域平滑着色器失败，深度计算使用 CPU SGBM");
-            shutdown_gpu_pipeline();
+            shutdown_gpu_pipeline_safe();
             m_gpu_failed = true;
             return false;
         }
         print(MES::_inf, "<StereoCamera> [GPU] 步6/6 EMA 调度器+着色器就绪 {} ms", elapsed_ms(gpu_start));
+
+        // 步7/7：Census 预计算调度器（census_enabled=true 且 LDS 允许时启用；
+        // 编译失败不整个管线失败，Census 路径在 stereo_depth_gpu 内以空 dispatcher
+        // 判定回退 CPU，SAD 路径照常可用——保证 off 模式行为不被新段波及）。
+        if (m_gpu_lds_census_blocked) {
+            print(MES::_inf, "<StereoCamera> [GPU] 步7/7 LDS 不足，跳过 Census 调度器创建 {} ms", elapsed_ms(gpu_start));
+        } else {
+            step = "初始化 Census 预计算调度器";
+            m_census_dispatcher = std::make_unique<rhi::compute_shader_dispatcher>();
+            if (!m_census_dispatcher->initialize(m_gpu_device)) {
+                print(MES::_war, "<StereoCamera> 初始化 Census 调度器失败，Census 路径将回退 CPU（SAD 路径不受影响）");
+                m_census_dispatcher.reset();
+            } else {
+                step = "编译 Census 着色器（stereo_census）";
+                rhi::compute_shader_config census_config;
+                census_config.shader_source = CV::gpu::shaders::k_stereo_census_glsl;
+                census_config.local_size_x = 16;
+                census_config.local_size_y = 16;
+                census_config.name = "stereo_census";
+                if (!m_census_dispatcher->set_shader(census_config)) {
+                    print(MES::_war, "<StereoCamera> 编译 Census 着色器失败，Census 路径将回退 CPU（SAD 路径不受影响）");
+                    m_census_dispatcher.reset();
+                } else {
+                    print(MES::_inf, "<StereoCamera> [GPU] 步7/7 Census 调度器+着色器就绪 {} ms", elapsed_ms(gpu_start));
+                }
+            }
+        }
 
         m_gpu_ready = true;
         print(MES::_inf, "<StereoCamera> RHI OpenGL 深度计算管线就绪");
@@ -1196,7 +1726,12 @@ bool StereoCamera::ensure_gpu_pipeline() {
         // 不再让异常逃出深度线程（此前会 std::terminate 崩进程）
         print(MES::_err, "<StereoCamera> GPU 管线创建异常（步: {}）: {}，深度计算回退 CPU SGBM",
               step, e.what());
-        shutdown_gpu_pipeline();
+        shutdown_gpu_pipeline_safe();
+        m_gpu_failed = true;
+        return false;
+    } catch (...) {
+        print(MES::_err, "<StereoCamera> GPU 管线创建未知异常（步: {}），深度计算回退 CPU SGBM", step);
+        shutdown_gpu_pipeline_safe();
         m_gpu_failed = true;
         return false;
     }
@@ -1222,10 +1757,13 @@ void StereoCamera::shutdown_gpu_pipeline() {
     m_depth_dispatcher.reset();
     m_combine_dispatcher.reset();  // R2.2 一致性检验调度器随主调度器一并释放
     m_ema_dispatcher.reset();      // EMA 时域平滑调度器一并释放
+    m_census_dispatcher.reset();   // T5 Census 预计算调度器一并释放
     // 常驻深度纹理随管线销毁：尺寸缓存清零，下次进入 stereo_depth_gpu 必然
     // 重入 ensure_depth_textures 整批重建（避免拿到已销毁的陈旧纹理）
     m_left_tex.reset();
     m_right_tex.reset();
+    m_left_census_tex.reset();     // T5 两张 Census 描述子图一并释放
+    m_right_census_tex.reset();
     m_fwd_disp_tex.reset();
     m_rwd_disp_tex.reset();
     m_final_disp_tex.reset();
@@ -1233,8 +1771,22 @@ void StereoCamera::shutdown_gpu_pipeline() {
     m_ema_tex_b.reset();
     m_gpu_tex_w = 0;
     m_gpu_tex_h = 0;
+    m_gpu_census_shader_active = false;
+    m_gpu_lds_census_blocked = false;
     m_gpu_device.reset();
     m_gpu_context.reset();  // 上下文析构时自行释放 GL 资源（深度线程退出前已解除当前绑定）
+}
+
+void StereoCamera::shutdown_gpu_pipeline_safe() {
+    // 异常清理路径专用：GL 资源析构若再抛异常，会覆盖原异常或在栈展开时触发
+    // std::terminate。这里吞掉一切二次异常，保证清理失败也不逃出调用者。
+    try {
+        shutdown_gpu_pipeline();
+    } catch (const std::exception& e) {
+        print(MES::_war, "<StereoCamera> 释放 GPU 管线异常（已忽略）: {}", e.what());
+    } catch (...) {
+        print(MES::_war, "<StereoCamera> 释放 GPU 管线未知异常（已忽略）");
+    }
 }
 
 } // namespace CV

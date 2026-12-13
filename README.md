@@ -3,7 +3,7 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.35（与构建侧 `cmake/Variables.cmake`、`include/version.hpp` 已统一）
-**更新日期**: 2026-12-11（最新 Unreleased 条目；最近提交 `729ef158`）
+**更新日期**: 2026-12-13（最新 Unreleased 条目；最近提交 `729ef158`）
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -12,6 +12,9 @@
 **开发规范（命名 / 文件编排 / 注释 / 测试 / examples 交付 / 开发手册）见 [STANDARDS.md](STANDARDS.md)——新增与变更代码必须遵守，历史存量按其 §0 渐进整改。**
 
 ## 当前要点
+
+### CV 双目核显性能基线与效果取证专项（2026-12-13，P0–P3 全完成，**已交付未提交**）
+- **一句话摘要**：P0 三行自检 PASS（AMD Radeon(TM) 610M / LDS=65536 / ICD atio6axx）→ P2 基线（SAD 口径，Census 因 610M 驱动 abort 降级）匹配中位 472.46 ms、~2.1 fps，性能目标未达标（如实）、vs 12-06 历史 SAD −51.3% → P3 [depth-timing] 日志字段「匹配=」改「match=」+ 效果取证（ORB dy 中位 6.0 px 未校正原图口径、valid 中位 46.77%、伪彩图）；真机 dy<0.5 与棋盘格标定工具仍挂账。详见 [CHANGELOG.md](CHANGELOG.md) 2026-12-13 条目。
 
 ### Robot Control 相机→yolov8-pose 链路提效与日志治理 + py 侧红点追踪（2026-12-08~09，T1–T15 + 还债 + T5 全过，**已交付**）
 - **交付面**：① 根因定量——分段插桩坐实 image 每帧 921600 B 切 674 片、674 次 sendto = 67 ms（占 publish 97.6%），与订阅方/缓冲/拷贝无关（T11 否证 SO_SNDBUF、T14 分段实测）；② 按用户裁定用 image JPEG q90 压缩（640×480 与 depth 逐像素对齐不变、codec 字段 0=raw/1=jpeg、payload 头 5→6 u32、MLFG 协议本体零改动），实测 **image 25–27 fps 达标**；③ 永久去掉相机内 4 个自订阅探针 + 3 个 discovery socket，RX 取证改 transport stats + 外部探针；④ depth 与 image 由 `image_rate_hz` 同频（默认 27，`--rate` 别名，cloud 独立并钳制）；⑤ `camera_fps_probe` 独立 fps 探针（request 链式拉起相机 --quiet）；⑥ 启动提速：探测④ uv pip list 输出复用比对 requirements + uv pip check + `--reinstall-deps`，ready 窗口 1500→200 ms；⑦ `--log-dir` 子进程日志落文件（默认 CREATE_NEW_CONSOLE 不回归）；⑧ py 侧红点追踪——LAB a 通道阈值 + 开运算 + 连通域（相对面积/跨度 + 填充率，跨分辨率自适应），抗过曝/抗阳光大红域，"口"字靶框绘制，帧行 `l:{p,k}` 每帧发布；⑨ 手册（09/05）+ README 同步、`set_multicast_interface` 单测 5/5。

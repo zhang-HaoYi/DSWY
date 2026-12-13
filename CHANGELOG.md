@@ -3,8 +3,58 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
-**更新日期**: 2026-12-11（最新 Unreleased 条目；最近提交 `729ef158`）
+**更新日期**: 2026-12-13（最新 Unreleased 条目；最近提交 `729ef158`）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
+
+## [Unreleased] - 2026-12-13（核显性能基线与效果取证专项：P0 三行自检 → P1 工具链 → P2 基线 → P3 字段改名 + 效果取证）
+
+> 方案 `docs/compose/plans/2026-12-06-双目深度-GPU-匹配算法重写(Census-+-Hamming-+-SAD-精化).md` §10（接续会话 s-6958ffe04b）。用户裁定原话「性能呢？当前gl挂载在核显上，性能与效果现在还是挂账」+ scope_perf「完整工具链+基线」+ match_field「改为 match=（推荐）」+ 崩溃归因「gl退出时会崩溃，但这是库的历史包袱了……不要错误归因」。Census 调参继续暂停（标定 dy 未达标），本专项只取基线/取证。
+
+### ✨ Added
+- **perf(CV/stereo) · P0 三行自检（硬门 PASS）**：%TEMP% 一次性探针（EnumProcessModules 取实际加载 ICD）一次打出三行——GL_RENDERER=AMD Radeon(TM) 610M、LDS=65536 B（GL_MAX_COMPUTE_SHARED_MEMORY_SIZE=0x8262）、ICD=OPENGL32.dll + atio6axx.dll（AMD DriverStore）。每轮采集前后复检，全部通过；未落 5060。
+- **perf(CV/stereo) · P1 工具链与采集**：Release 构建 stereo_camera_node + test_cv_stereo_camera；采集脚本（selfcheck 前后夹持 + NODE STDOUT tee + ≥300 帧门槛判定）落 %TEMP%\igpu_perf\，工作区零证据落盘（C-P7）。
+- **perf(CV/stereo) · P2 基线（AMD Radeon(TM) 610M / LDS=65536 / SAD 口径，Census 因 610M 驱动 abort 永久降级、census=0.00ms）**：3 个合格轮（test_cv_stereo_camera.exe，≥300 帧）合并 44 个 [depth-timing] 窗口——匹配中位 472.46 ms / P95 516.07 ms，合计中位 474.92 ms / P95 519.00 ms；深度单帧 ~475 ms ⇒ ~2.1 fps（采集流 27–31 fps）。对照目标：单帧 ≤14 ms、合计 ≤25 ms、≥25 fps **全部未达标**（如实记录）；对照 2026-12-06 历史 SAD 基线（匹配中位 920.57 ms / 合计中位 921.79 ms）**−51.3%/−51.5%**（同 SAD 路径，非 Census 性能）。证据 %TEMP%\igpu_perf\p2\p2_analysis_report.txt。
+- **feat(CV/stereo) · P3 [depth-timing] 字段改名（match_field 用户裁定）**：`src/CV/camera/stereo_camera.cpp` 日志格式「匹配={:.2f}ms」→「match={:.2f}ms」（帧/census/滤波/合计四字段不动）；手册 `docs/开发手册/cv/camera/stereo_camera.md` :735 与 :1005 同步并标注改名时点。纯日志字段改名，不动算法；tests/ grep「匹配=」零命中，无测试消费旧字段。
+- **perf(CV/stereo) · P3 效果取证（口径如实：设备 1280×720 单目、标定=库默认名义值未修、未校正原图、SAD 路径）**：① ORB dy 基线——ORB（2000 特征）KNN+Lowe 0.75（与 include/CV/algo/orb.h 的 orb_match_good 同型口径）对真机左右图匹配 8 帧 313 对，|y_L−y_R| **中位数 6.0 px**（均值 65.3 px；<0.5 px 占比 1.3%）——为「未修标定」基线证据，**非达标宣称**（用户判据理想 <0.5 px、>1 px 先修标定；与 12-10 实测 +6.967 px 同量级互相印证）；② valid 比例——CPU SGBM 复算（参数=库默认 96/9/5/100/32）169 帧，valid（d>0）比例**中位 46.77%**（min 45.12% / max 48.08%）；③ 伪彩图——1%/99% 百分位 + JET + 无效置黑（depth_to_colormap 同口径）3 张 PNG + 原始视差 3 张落 %TEMP%\igpu_perf\p3\。取证工具/证据仅写 %TEMP%（C-P7）。
+
+### 🐞 Fixed
+- **fix(CV/stereo) · GL error 滞留误归属修复（P0 阶段）**：dispatch 前残留的 GL 错误标志被误归属到当次 dispatch——begin 段首排空 GL 错误队列后再进入打点，GL error（0x1280/0x0500）归因恢复准确；此前把退出阶段 GL 资源销毁崩溃误当性能阻塞的归因按用户裁定作废（历史包袱，不归因不改）。
+
+### 📊 验证
+- P0 三行自检 PASS（每轮采集前后复检一致，GL_RENDERER=AMD Radeon(TM) 610M 恒定）；P2 三轮 ≥300 帧合格（13/15/16 窗口）。
+- match= 改名 Release 构建 stereo_camera_node 成功；ctest 回归 test_cv_stereo_calibration / test_cv_stereo_rectify / test_cv_realsense_camera 绿（本轮收尾复跑，结果见下轮 checkpoint）。
+- git status 前后 hash 一致（除 stereo_camera.cpp / stereo_camera.md / CHANGELOG / CONTEXT / README 外零新增工作区文件）；587 条用户并行脏改零触碰，无 git checkout/restore/reset。
+
+### 📌 挂账 / 注意
+- **真机 dy<0.5 px 未达标**：P3 实测中位 6.0 px（未校正原图口径）再证标定未修前调参无意义；修标定=棋盘格采集/标定工具（下一轮）。
+- **Q 重投影换算**：另立专项（沿 T-C 挂账）。
+- **Census 610M abort 子进程探针动态回退**：用户裁定「新开吧，暂时不管了」——新开会话另议；现维持按 device_name 预检永久降级 SAD。
+- 性能目标（≤14/≤25/≥25fps）未达标为如实结论：SAD 路径 472 ms/帧，Census 降级是主因之一（610M 驱动 abort），标定 dy 未修前调参暂停维持。
+
+
+
+> 方案 `docs/compose/plans/2026-12-06-双目深度-GPU-匹配算法重写(Census-+-Hamming-+-SAD-精化).md` §9（接续会话 s-6958ffe04b）。用户裁定原话「标定升为最高优先级，暂停调参」，判据 `|y_L - y_R|` 中位数 < 0.5 px；2026-12-10 实测 dy 中位数 +6.967 px（判据 14 倍），根因是全仓 `stereoRectify` / `initUndistortRectifyMap` / `remap` 零命中、原始灰度直喂 SGBM。本轮只做数据结构 + 校正集成 + 手册同步，Census 聚合窗/speckle/margin 调参继续暂停。
+
+### ✨ Added
+- **feat(CV/stereo) · T-C1 标定数据结构扩展**：`include/CV/camera/stereo_camera.h` 的 `stereo_calibration` 新增 `left_distortion` / `right_distortion`（`cv::Vec<float,5>`，顺序 `[k1,k2,p1,p2,k3]`，全零=无畸变）、外参 `R`（`Matx33f=I`）/ `T`（`Vec3f=(B,0,0)`，米）、校正输出 `R1/R2`（=I）/ `P1/P2`（`Matx<float,3,4>` 全零）/ `Q`（`Matx44f` 全零，米制）、`rectified`（false）与 `valid_rectify()=valid()&&rectified`。默认仍是「无畸变 + R=I + T=(B,0,0) + 非 rectify」，旧行为逐像素不变；`valid()` 函数体与 `disparity_to_meters` / `DepthUnit` 逐字未动（C1）。
+- **feat(CV/stereo) · public static `build_rectify_maps`**：七参数主重载（标定 + 期望尺寸 + 左右四张 map + 可选回填 out）与五参数便利重载；由 `cv::stereoRectify` + 左右 `cv::initUndistortRectifyMap` 产出 `CV_32FC1` map，尺寸硬门（内参尺寸必须等于目标尺寸），OpenCV 异常 / 空输出 / 尺寸不符一律返回 false；成功时把标定整体拷入 out 再填 R1/R2/P1/P2/Q 并置 `rectified=true`。供 `set_calibration` 与单测共用，不构造相机、不开 GL。
+- **feat(CV/stereo) · T-C2 库内 rectify/remap 集成**：`set_calibration` 在 `m_calibration_mutex` 同一临界区内算 map 并整体替换标定与四张 map（与深度线程取快照原子对应），填入 R1/R2/P1/P2/Q、置 `rectified=true`；尺寸不匹配或计算失败置 `rectified=false` + 释放 map，锁外打 `MES::_war`。`depth_compute_once` 在灰度转换后、匹配分叉前单点 `cv::remap`（`INTER_LINEAR`，目标为局部 `Mat`，不取池块），`match_left/right` 指向校正图或原图供 CPU/GPU 共用；`!valid_rectify()` 时完全跳过（默认零额外开销、逐像素容差 0）。米制换算仍走 `disparity_to_meters`，未重复。
+- **feat(tests) · 两个 debug::test 目标**：`tests/cv/test_cv_stereo_calibration.cpp`（默认字段全口径、valid()/valid_rectify() 语义、6 条既有 disparity 断言回归）与 `tests/cv/test_cv_stereo_rectify.cpp`（默认恒等逐像素保真、畸变/外参非恒等、尺寸不匹配拒绝、俯仰外参下真实 map 垂直对齐 + 恒等 map 反证、旋转外参结构可用），均经 `mylib_add_simple_test` 注册 CTest。
+- **docs(开发手册) · T-C3 同步**：`docs/开发手册/cv/camera/stereo_camera.md` §3.4 补新字段表（类型/默认值/单位/语义/顺序）、§4 补 `build_rectify_maps` / `valid_rectify`、§5.3 补「灰度后单点 rectify/remap、CPU/GPU 共用、默认跳过」、Q17 改为「Q 由 set_calibration 填入，但仍不做 Q 重投影换算」、§8 更新挂账；`docs/开发手册/cv/gpu/shaders/stereo_depth_shader.md` 更正「着色器输入是已校正灰度图」为「库提供 rectify 通路，着色器本身不感知校正」。
+
+### 🐞 Fixed
+- **fix(CV/stereo) · T-C2 垂直对齐用例空转（质量轮 F1）**：原 `rectified_map_aligns_vertical_offset` 对常量图 remap 后只断言尺寸/单点非 NaN，map 退化为恒等也会全过。改为俯仰外参 `rot_x(0.06)` + 逐行灰阶合成左右图（右图按真实 map 中心 dy=60 平移），15 采样点断言真实 map `max_real_diff<=2`，并用测试侧恒等 map 反证 `min_identity_diff>20`（实测 21–22）钉死区分力；修复审查轮确认闭环且其余 8 条 PASS 零回归。
+
+### 📊 验证
+- T-C1 质量轮（7/7 PASS）：新测试 exe 6 tests ran / 6 PASSED exit 0；`ctest -R "test_cv_stereo_calibration|test_cv_realsense_camera"` 2/2 Passed；git diff 确认 `camera_base.h` 与 `disparity_to_meters` 零改动，未碰受保护文件 `tests/cv/test_cv_stereo_camera.cpp`。
+- T-C2 实现+质量+修复+修复审查全链：新测试 exe 6/6 PASSED exit 0；`ctest --test-dir build -C Debug -R "test_cv_stereo_rectify|test_cv_stereo_calibration|test_cv_realsense_camera"` 3/3 Passed（#315/#316/#317）exit 0；C-C1 默认无畸变 R=I 下 remap 逐像素相等（diff_pixels==0，容差 0），6 条 disparity 断言随 realsense 目标回归绿；C-C3 全 `src/CV/camera` 仅 `depth_compute_once` 一处 remap，C-C4 `stereoRectify`/`initUndistortRectifyMap` 仅 `build_rectify_maps`（由 `set_calibration` 调用），无逐帧重算。
+- T-C3 文档同步回读源码核对：`stereo_camera.h:106-159` 字段与签名、`:280/:291` 两个重载、`stereo_camera.cpp:583-646` map 构建、`:648-702` set_calibration、`:861-885` 单点 remap 逐项对齐；未改任何 `.h/.cpp`/测试代码，未跑构建（文档任务）。
+
+### 📌 挂账 / 注意
+- **真机 dy < 0.5 px 未验证**：用户 scope / tool_scope 裁定「本轮不写采集/标定工具、不做真机验证」，挂账待现场采集；方案 §9 抬头实测 dy +6.97 px 为根因证据，非达标结论。
+- **Q 重投影换算未做**：Q 现由 `set_calibration` 填入 `stereo_calibration::Q`，但旋转外参下的 Q 重投影点云另立专项，本模块仍走 `include/engine/core/depth_backproject.h`（compat 裁定「保持公式不变」）。
+- **采集/标定工具未写**：下一轮立项；本轮只做库内通路。
+- 工作区 580+ 用户并行脏改全程零触碰：无 `git checkout/restore/reset`，未改 `tests/cv/test_cv_stereo_camera.cpp` 与 `examples/Robot Control/logs`；证据/日志仅写 `%TEMP%\dsh-checkpoints\s-6958ffe04b\`。
 
 ## [Unreleased] - 2026-12-11（根文档职责规范与版本对齐）
 

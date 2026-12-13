@@ -19,6 +19,9 @@ if(OpenCV_FOUND)
     mylib_add_simple_test(test_cv_plot          CV debug_test)
     # 深度伪彩渲染（header-only 库函数，纯函数断言，不依赖相机硬件）
     mylib_add_simple_test(test_cv_depth_colormap CV debug_test)
+    # 双目深度域（视差无效哨兵 / 后续滤波）：header-only 纯函数断言，不依赖相机
+    # 硬件。StereoCamera 的公开接口本身未在此调用，故不补链 GLEW/rhi。
+    mylib_add_simple_test(test_cv_stereo_depth CV debug_test)
     # --- 实时相机 demo（交互式 GUI 程序，需摄像头硬件，主要供手动运行） ---
     mylib_add_simple_test(test_cv_camera_interpolation CV debug_test)
     mylib_add_simple_test(test_cv_camera_upscale       CV debug_test)
@@ -49,6 +52,23 @@ if(OpenCV_FOUND)
     # 库内编入 stub TU 提供同名符号，两种构建下本目标都能编译并软跳过。
     # RealSenseCamera 不触达 RHI，故无需像上面两个 demo 那样补链 GLEW/WHOLE_ARCHIVE。
     mylib_add_simple_test(test_cv_realsense_camera    CV debug_test)
+    # --- T-C1 标定数据结构扩展纯函数测试：只构造 stereo_calibration POD 与调
+    # disparity_to_meters 纯函数，不开相机、不建 GL 上下文；链接方式与
+    # test_cv_realsense_camera 相同（mylib_CV 传递依赖），不额外补链 RHI。
+    mylib_add_simple_test(test_cv_stereo_calibration  CV debug_test)
+    # --- T-C2 极线校正/重映射集成纯函数测试：钉住 build_rectify_maps 的
+    # 恒等退化、非恒等校正、尺寸拒绝与合成图 remap；只调 public static 纯函数，
+    # 不开相机/不建 GL 上下文，但 StereoCamera 构造/析构引用的 GLEW/RHI 符号
+    # 须补链（与 test_cv_stereo_depth_mapping 同款处置，见下方）。
+    mylib_add_simple_test(test_cv_stereo_rectify      CV debug_test message)
+    if(TARGET GLEW::GLEW)
+        target_link_libraries(test_cv_stereo_rectify PRIVATE GLEW::GLEW OpenGL::GL)
+    endif()
+    target_link_libraries(test_cv_stereo_rectify PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>)
+    if(WIN32 AND TARGET mylib_rhi_dx12)
+        target_link_libraries(test_cv_stereo_rectify PRIVATE mylib_rhi_dx12)
+    endif()
     # 补链 GL 后端：两个 demo 经 CV/gpu/gpu.h 引用 ComputeManager，拉入库内
     # gpu_backend.obj（其直接引用 glGetIntegerv / glewMemoryBarrier），
     # mylib_CV 未链接 GLEW，需在此补链解析，否则 LNK2019×2 + LNK1120
@@ -84,6 +104,61 @@ if(OpenCV_FOUND)
     # 原「StereoCamera 只用 opengl、不链 mylib_rhi_dx12」的约定随该拓扑更新。
     if(WIN32 AND TARGET mylib_rhi_dx12)
         target_link_libraries(test_cv_stereo_camera PRIVATE mylib_rhi_dx12)
+    endif()
+    # --- Census 变换对拍测试：k_stereo_census_glsl 是 header-only 字符串常量，
+    # 但用例要真实 GL 上下文 + 计算调度器做逐位对拍，故补链 GLEW / rhi_opengl。
+    # USE_GLFW：gl_context 的无窗口分支整段在 #ifdef USE_GLFW 内，而该宏是
+    # mylib_rhi_opengl 的 PRIVATE 定义不传递给消费者，须本目标自行定义
+    #（与 tests/rhi 的 test_rhi_int_format 同款处置）。
+    mylib_add_simple_test(test_cv_stereo_census CV debug_test message)
+    if(TARGET GLEW::GLEW)
+        target_link_libraries(test_cv_stereo_census PRIVATE GLEW::GLEW OpenGL::GL)
+    endif()
+    target_link_libraries(test_cv_stereo_census PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>)
+    target_compile_definitions(test_cv_stereo_census PRIVATE USE_GLFW)
+    if(WIN32 AND TARGET mylib_rhi_dx12)
+        target_link_libraries(test_cv_stereo_census PRIVATE mylib_rhi_dx12)
+    endif()
+    # --- Census + Hamming 主匹配对拍测试：k_stereo_depth_census_glsl 同样只是
+    # header-only 字符串常量，但用例要真实 GL 上下文、两次计算调度（右目描述子
+    # 预计算 + 主匹配）与 GPU/CPU 逐像素对拍，故与上面的 Census 测试同款补链。
+    mylib_add_simple_test(test_cv_stereo_depth_census CV debug_test message)
+    if(TARGET GLEW::GLEW)
+        target_link_libraries(test_cv_stereo_depth_census PRIVATE GLEW::GLEW OpenGL::GL)
+    endif()
+    target_link_libraries(test_cv_stereo_depth_census PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>)
+    target_compile_definitions(test_cv_stereo_depth_census PRIVATE USE_GLFW)
+    if(WIN32 AND TARGET mylib_rhi_dx12)
+        target_link_libraries(test_cv_stereo_depth_census PRIVATE mylib_rhi_dx12)
+    endif()
+    # --- T5 修复轮 D3：深度参数库侧行为测试（§4.1 / §7 第 6 项） ---
+    # 覆盖 Census 唯一性阈值的四条兼容映射规则、哨兵 census_uniqueness_explicit
+    # 的自动推断、快照往返不固化、block_size 钳正共存。全部是纯参数逻辑，不建 GL
+    # 上下文也不开相机；但 StereoCamera 的构造/析构在 stereo_camera.cpp 里引用
+    # GLEW 与 RHI 符号，故与上面的双目 demo 同款补链。
+    mylib_add_simple_test(test_cv_stereo_depth_mapping CV debug_test message)
+    if(TARGET GLEW::GLEW)
+        target_link_libraries(test_cv_stereo_depth_mapping PRIVATE GLEW::GLEW OpenGL::GL)
+    endif()
+    target_link_libraries(test_cv_stereo_depth_mapping PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>)
+    if(WIN32 AND TARGET mylib_rhi_dx12)
+        target_link_libraries(test_cv_stereo_depth_mapping PRIVATE mylib_rhi_dx12)
+    endif()
+    # --- T5 C2 实跑闭环：census_enabled=false 与 HEAD 原 SAD 路径逐像素容差 0 ---
+    # 用例经受控友元驱动 StereoCamera 的私有 GPU 管线，并独立复刻 HEAD 的
+    # SAD+combine+EMA+filterSpeckles 路径，需要真实 GL 上下文，补链同 Census 测试。
+    mylib_add_simple_test(test_cv_stereo_c2_fallback CV debug_test message)
+    if(TARGET GLEW::GLEW)
+        target_link_libraries(test_cv_stereo_c2_fallback PRIVATE GLEW::GLEW OpenGL::GL)
+    endif()
+    target_link_libraries(test_cv_stereo_c2_fallback PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>)
+    target_compile_definitions(test_cv_stereo_c2_fallback PRIVATE USE_GLFW)
+    if(WIN32 AND TARGET mylib_rhi_dx12)
+        target_link_libraries(test_cv_stereo_c2_fallback PRIVATE mylib_rhi_dx12)
     endif()
 else()
     mylib_add_simple_test(test_cv_scaling message)
