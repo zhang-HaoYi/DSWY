@@ -1,0 +1,1374 @@
+// trainer.cpp - T3 生产训练器实现：装配管线 + A/B/C 段批循环 + 验证 + 检查点
+//
+// 本文件的实现口径与出处见 trainer.h 的文件头；这里只记实现层面的三个要点：
+// 1) 图输入形状声明：v3 JSON 前端不携带形状（lower_network_config 只建 value 名/类型），
+//    而 TrainSession 的输入校验与 plan.memory 的静态槽规划要用输入形状，故训练器在
+//    lower_json_config 之后按数据集画布补声明输入形状 {1,3,img,img}。这是本类唯一改写
+//    IR 的地方，属训练前提（不是图变换）。
+// 2) 参数梯度由执行体原地累积：TrainSession 用 GradPolicy::accumulate
+//    （见 train_session.h），算子 backward 的 add_grad_inplace 跨样本原地累加，
+//    批末直接交 Optimizer::step。本类不再持有全参数梯度副本（已删除）。
+// 3) 检查点二进制格式自描述（魔数 + 版本 + 优化器键 + 参数名/长度/数值 + 尾标），载入前
+//    全量校验通过才应用，失败不留半恢复状态。
+// 4) 节拍是单次前向（R1 2026-12-12）：每样本一次 forward 同时喂出 loss 与 dPred，
+//    两遍协议与 C 段重新前向都已删除（理由见 loss_bridge.h 文件头）。
+
+#include "AI/neural_network/v3/train/trainer.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "AI/neural_network/data/detect_dataset.h"
+#include "AI/neural_network/loss/yolov8_loss.h"
+#include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/operators/composite_operator.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/registry/builtin_registry.h"
+#include "AI/neural_network/v3/compile/lower.h"
+#include "AI/neural_network/v3/frontend/json/frontend_json.h"
+#include "AI/neural_network/v3/frontend/onnx/export_ir.h"
+#include "AI/neural_network/v3/ir/multitask.h"
+#include "AI/neural_network/v3/train/train_profile.h"
+#include "message/print.hpp"
+#include "rhi/device.h"
+
+namespace AI::neural_network::v3::train {
+
+namespace {
+
+// ── 小工具：错误消息统一「确定性前缀 + 说明」形态（与 T1/T2 同款） ──────────────
+std::string err(const char* code, const std::string& what) {
+    return std::string(code) + " " + what;
+}
+
+bool read_int(const std::map<std::string, std::any>& m, const std::string& key, int& out) {
+    auto it = m.find(key);
+    if (it == m.end()) return false;
+    if (auto* p = std::any_cast<int>(&it->second)) {
+        out = *p;
+        return true;
+    }
+    if (auto* p = std::any_cast<std::int64_t>(&it->second)) {
+        out = static_cast<int>(*p);
+        return true;
+    }
+    if (auto* p = std::any_cast<double>(&it->second)) {
+        out = static_cast<int>(*p);
+        return true;
+    }
+    return false;
+}
+
+bool read_int_list(const std::map<std::string, std::any>& m, const std::string& key,
+                   std::vector<int>& out) {
+    auto it = m.find(key);
+    if (it == m.end()) return false;
+    if (auto* p = std::any_cast<std::vector<int>>(&it->second)) {
+        out = *p;
+        return true;
+    }
+    if (auto* p = std::any_cast<std::vector<std::int64_t>>(&it->second)) {
+        out.clear();
+        out.reserve(p->size());
+        for (std::int64_t v : *p) out.push_back(static_cast<int>(v));
+        return true;
+    }
+    if (auto* p = std::any_cast<std::vector<double>>(&it->second)) {
+        out.clear();
+        out.reserve(p->size());
+        for (double v : *p) out.push_back(static_cast<int>(v));
+        return true;
+    }
+    return false;
+}
+
+// num_classes 的三种状态（与 v1 dag_trainer 的 auto 判定同义：字符串 auto / 负整数 /
+// 负浮点；本类把缺键也按 auto 处理，因为 detect_head 的注册表契约要求该键，缺键时由
+// 数据集类别数解析是唯一确定性来源）
+enum class NcState { fixed, auto_resolve, invalid };
+
+NcState read_nc_state(const std::map<std::string, std::any>& m, int& nc) {
+    auto it = m.find("num_classes");
+    if (it == m.end()) return NcState::auto_resolve;
+    if (auto* p = std::any_cast<int>(&it->second)) {
+        if (*p == -1) return NcState::auto_resolve;
+        if (*p > 0) {
+            nc = *p;
+            return NcState::fixed;
+        }
+        return NcState::invalid;
+    }
+    if (auto* p = std::any_cast<std::int64_t>(&it->second)) {
+        if (*p == -1) return NcState::auto_resolve;
+        if (*p > 0) {
+            nc = static_cast<int>(*p);
+            return NcState::fixed;
+        }
+        return NcState::invalid;
+    }
+    if (auto* p = std::any_cast<double>(&it->second)) {
+        if (*p < 0.0) return NcState::auto_resolve;
+        if (*p > 0.0) {
+            nc = static_cast<int>(*p);
+            return NcState::fixed;
+        }
+        return NcState::invalid;
+    }
+    if (auto* p = std::any_cast<std::string>(&it->second)) {
+        if (*p == "auto") return NcState::auto_resolve;
+        return NcState::invalid;
+    }
+    return NcState::invalid;
+}
+
+// 优化器/调度器键 → 枚举（键集合与 v1 dag_trainer 的 resolve_optimizer_kind /
+// resolve_lr_kind 逐字一致：未识别的键落到缺省值，不报错）
+training::OptimizerKind resolve_optimizer_kind(const std::string& name) {
+    if (name == "adam") return training::OptimizerKind::Adam;
+    if (name == "adamw") return training::OptimizerKind::AdamW;
+    return training::OptimizerKind::SGD;
+}
+
+training::LRSchedulerKind resolve_lr_kind(const std::string& name) {
+    if (name == "cosine") return training::LRSchedulerKind::Cosine;
+    if (name == "step") return training::LRSchedulerKind::Step;
+    if (name == "exponential") return training::LRSchedulerKind::Exponential;
+    return training::LRSchedulerKind::None;
+}
+
+const char* optimizer_kind_name(training::OptimizerKind k) {
+    switch (k) {
+        case training::OptimizerKind::Adam: return "adam";
+        case training::OptimizerKind::AdamW: return "adamw";
+        case training::OptimizerKind::SGD: return "sgd";
+    }
+    return "sgd";
+}
+
+// 检查点魔数与版本（尾标用于识别写残的文件）
+constexpr char kMagic[8] = {'V', '3', 'T', 'R', 'C', 'K', 'P', 'T'};
+constexpr std::uint32_t kVersion = 1;
+constexpr std::uint32_t kEndMark = 0x5643454Eu;  // "VCEN"
+constexpr std::uint32_t kFlagStateful = 1u;
+// bit1：检查点不含 v1 分配器状态机（当前恒定置位，如实标注「位精确续训不受支持」）
+constexpr std::uint32_t kFlagLossStateMissing = 2u;
+
+// 位精确续训的能力边界说明（保存/载入共用同一份字面量，避免两处口径漂移）
+const char* const kExactResumeMissing =
+    "位精确续训不支持：检查点只含参数张量、优化器步数与学习率；缺失的有状态部分为 "
+    "(1) v1 Yolov8Loss 的 CQGLW-TAA 分配器状态机（ema / last_neg_max / q_ema / q_align），"
+    "(2) 有状态优化器的动量缓冲 / 一阶二阶矩 / 时间步。v1 的 Yolov8Loss 与 "
+    "training::Optimizer 都没有这两组状态的序列化接口，故参数恢复后继续训练的损失"
+    "序列无法与直跑逐位一致。需要参数级恢复请用 load_checkpoint(path) 不带 exact_resume。";
+
+// 验证期评估口径守卫：与 v1 evaluate_loss 的 set_eval_mode(true)/false 成对。
+// F2（D6）：v1 的 evaluate_loss 除切损失 eval 门，还把前向置 eval（整表 set_training(false)、
+// 用 running 统计）。v3 在此之前只切了损失侧，前向算子仍是训练态（F1 之后确实如此）⇒
+// val 的 BN 会用 val 样本的 batch 统计并写 running，污染训练统计、且下一轮训练态需要复原。
+// 故本守卫进入时把计划的前向算子置 eval，析构时恢复训练态：任何早退（continue 以外的
+// 所有返回路径）都复原，且复原与 F1 的计划语义（train 计划 ⇒ 训练态）一致。
+struct EvalModeGuard {
+    ::AI::neural_network::loss::Yolov8Loss* loss = nullptr;
+    const TrainPlan* plan = nullptr;
+    // 进入：损失 eval 门 + 前向算子 eval 态（BN 用 running 统计，不更新）
+    void enter_eval(const TrainPlan& p, ::AI::neural_network::loss::Yolov8Loss* l) {
+        loss = l;
+        if (loss != nullptr) loss->set_eval_mode(true);
+        plan = &p;
+        for (auto& op : p.plan.operators) {
+            if (op) op->set_training(false);
+        }
+    }
+    ~EvalModeGuard() { restore(); }
+    // 退出：前向算子恢复训练态 + 损失恢复训练门（先算子后损失，顺序无关，二者独立）
+    void restore() {
+        if (plan != nullptr) {
+            for (auto& op : plan->plan.operators) {
+                if (op) op->set_training(true);
+            }
+            plan = nullptr;
+        }
+        if (loss != nullptr) {
+            loss->set_eval_mode(false);
+            loss = nullptr;
+        }
+    }
+};
+
+}  // namespace
+
+// ==============================================================================
+// 构造与装配
+// ==============================================================================
+
+Trainer::Trainer(const NetworkConfig& net, ::AI::neural_network::data::Dataset& ds,
+                 const TrainerOptions& opts)
+    : train_ds_(&ds), cfg_(opts.train), opts_(opts) {
+    init(net);
+}
+
+Trainer::Trainer(const NetworkConfig& net, ::AI::neural_network::data::Dataset& train_ds,
+                 ::AI::neural_network::data::Dataset& val_ds, const TrainerOptions& opts)
+    : train_ds_(&train_ds), val_ds_(&val_ds), cfg_(opts.train), opts_(opts) {
+    init(net);
+}
+
+mylib::result<std::unique_ptr<Trainer>> Trainer::create(
+    const NetworkConfig& net, ::AI::neural_network::data::Dataset& ds,
+    const TrainOptions& train, const TrainerOptions& opts) {
+    TrainerOptions o = opts;
+    o.train = train;
+    auto tr = std::make_unique<Trainer>(net, ds, o);
+    if (!tr->valid()) {
+        return mylib::result<std::unique_ptr<Trainer>>::failure(
+            mylib::error_code::invalid_argument, tr->error());
+    }
+    return mylib::result<std::unique_ptr<Trainer>>::success(std::move(tr));
+}
+
+void Trainer::fail(const char* code, const std::string& what) {
+    if (!error_.empty()) return;
+    code_ = code;
+    error_ = err(code, what);
+}
+
+bool Trainer::optimizer_stateful() const noexcept {
+    const training::OptimizerKind k = resolve_optimizer_kind(cfg_.optimizer);
+    if (k != training::OptimizerKind::SGD) return true;
+    return cfg_.momentum > 0.0f;
+}
+
+const run::TrainGpuStats& Trainer::gpu_stats() const noexcept {
+    static const run::TrainGpuStats kEmpty{};
+    return session_ ? session_->gpu_stats() : kEmpty;
+}
+
+void Trainer::init(const NetworkConfig& net) {
+    // ── 1) 训练配置校验（全部确定性拒绝，不静默兜底）────────────────────────────
+    if (cfg_.epochs < 0) {
+        fail(kErrTrainerConfig, "epochs 不能为负（" + std::to_string(cfg_.epochs) + "）");
+        return;
+    }
+    if (cfg_.batch_size == 0) {
+        fail(kErrTrainerConfig, "batch_size 不能为 0");
+        return;
+    }
+    if (cfg_.lr < 0.0f) {
+        fail(kErrTrainerConfig, "learning_rate 不能为负");
+        return;
+    }
+    if (cfg_.max_grad_norm < 0.0f) {
+        fail(kErrTrainerConfig, "max_grad_norm 不能为负（0 = 关闭裁剪）");
+        return;
+    }
+    // 计算设备：T8 一期起支持 RHI（DX12）。非 CPU 时的设备建立、逐节点路由与证据行
+    // 全部在 TrainSession::set_device 里做（失败给确定性错误码 V3TR1016，不回退当 GPU）。
+    // 这里只拒绝枚举之外的值（当前枚举只有 CPU/RHI，故只需防「不是 CPU 也不是 RHI」）。
+    if (cfg_.device != compute::compute_device::CPU &&
+        cfg_.device != compute::compute_device::RHI) {
+        fail(kErrTrainerConfig, "训练计算设备非法（只支持 CPU 与 RHI）");
+        return;
+    }
+    if (train_ds_ == nullptr) {
+        fail(kErrTrainerConfig, "训练集为空指针");
+        return;
+    }
+    if (train_ds_->size() == 0) {
+        fail(kErrTrainerConfig, "训练集为空");
+        return;
+    }
+
+    // ── 2) 画布边长（LossBridge 的 scale_sizes 与输入声明共用同一来源）──────────
+    img_size_ = (opts_.img_size > 0) ? opts_.img_size
+                                     : static_cast<int>(net.dataset.img_size);
+    if (img_size_ <= 0) {
+        fail(kErrTrainerConfig,
+             "训练画布边长无法解析（opts.img_size 与 net.dataset.img_size 均非正）");
+        return;
+    }
+
+    // ── 3) detect_head 与 det 布局键（nc / reg_max / branch_depth / strides）─────
+    // 只改副本：auto 的类别数解析后写回副本，调用方的 NetworkConfig 不被改写
+    NetworkConfig resolved = net;
+    OperatorConfig* head = nullptr;
+    for (auto& op : resolved.operators) {
+        if (op.type == "detect_head") {
+            head = &op;
+            break;
+        }
+    }
+    if (head == nullptr) {
+        fail(kErrTrainerGraph, "NetworkConfig 无 detect_head 算子，无法派生 det 训练任务");
+        return;
+    }
+    if (head->name.empty()) {
+        fail(kErrTrainerGraph, "detect_head 算子缺名字（IR 需要节点名作为任务分支节点）");
+        return;
+    }
+    int reg_max = 0;
+    if (!read_int(head->params, "reg_max", reg_max) || reg_max <= 0) {
+        fail(kErrTrainerGraph, "detect_head 的 reg_max 缺失或非正");
+        return;
+    }
+    int branch_depth = 1;
+    if (!read_int(head->params, "branch_depth", branch_depth) || branch_depth < 1) {
+        branch_depth = 1;
+    }
+    std::vector<int> in_channels;
+    if (!read_int_list(head->params, "in_channels_list", in_channels) ||
+        in_channels.size() != 3) {
+        fail(kErrTrainerGraph, "detect_head 的 in_channels_list 缺失或不是三尺度（3 项）");
+        return;
+    }
+    for (int c : in_channels) {
+        if (c <= 0) {
+            fail(kErrTrainerGraph, "detect_head 的 in_channels_list 必须全为正");
+            return;
+        }
+    }
+    std::vector<int> strides;
+    if (!read_int_list(head->params, "strides", strides) || strides.size() != 3) {
+        strides = {8, 16, 32};  // 与 detect_head 契约的缺省三尺度一致
+    }
+    for (int s : strides) {
+        if (s <= 0) {
+            fail(kErrTrainerGraph, "detect_head 的 strides 必须全为正");
+            return;
+        }
+        if (img_size_ % s != 0) {
+            fail(kErrTrainerGraph,
+                 "训练画布 " + std::to_string(img_size_) + " 不能被 stride " +
+                     std::to_string(s) + " 整除，无法派生三档网格");
+            return;
+        }
+    }
+
+    int nc = 0;
+    const NcState nc_state = read_nc_state(head->params, nc);
+    if (nc_state == NcState::invalid) {
+        fail(kErrTrainerGraph,
+             "detect_head 的 num_classes 非法（只接受正整数、-1 或 auto，其他值需先修正配置）");
+        return;
+    }
+    if (nc_state == NcState::auto_resolve) {
+        // auto 不许留在配置里：必须先解析成真实类别数，解析不出来就确定性拒绝
+        if (!train_ds_->class_names().empty()) {
+            nc = static_cast<int>(train_ds_->class_names().size());
+        } else if (auto* det = dynamic_cast<::AI::neural_network::data::DetectDataset*>(
+                       train_ds_)) {
+            nc = det->num_classes();
+        }
+        if (nc <= 0) {
+            fail(kErrTrainerGraph,
+                 "num_classes 为 auto 但无法从数据集解析类别数（class_names 为空且数据集"
+                 "不是 DetectDataset 或类别数为 0）");
+            return;
+        }
+        if (cfg_.log) {
+            print(MES::_inf, "[trainer] num_classes auto -> {} (从数据集类别解析)", nc);
+        }
+    }
+    head->params["num_classes"] = nc;
+
+    num_classes_ = nc;
+    reg_max_ = reg_max;
+    strides_ = strides;
+    class_names_ = train_ds_->class_names();
+
+    // ── 4) 配置 → IR（复用 v1 JSON 语法解析 + v3 canonicalize）─────────────────
+    frontend::FrontendDiagnostics diag;
+    auto fr = frontend::lower_json_config(resolved, &diag);
+    if (!fr.ok()) {
+        fail(kErrTrainerGraph, "NetworkConfig→IR 失败（" + fr.message() + "）");
+        return;
+    }
+    Ir ir = std::move(fr).value().ir;
+
+    // ── 5) 声明 det 任务（head spec 由本类按 det 任务语义构造）─────────────────
+    const Node* head_node = nullptr;
+    for (const auto& n : ir.nodes) {
+        if (n.op_key == "detect_head") {
+            head_node = &n;
+            break;
+        }
+    }
+    if (head_node == nullptr) {
+        fail(kErrTrainerGraph, "IR 中没有 detect_head 节点（lowering 未发射该节点）");
+        return;
+    }
+    const auto out_it = head_node->outputs.find("output_00");
+    if (out_it == head_node->outputs.end()) {
+        fail(kErrTrainerGraph, "detect_head 节点无 output_00 端口声明");
+        return;
+    }
+    const std::string det_value = out_it->second;
+    if (std::find(ir.outputs.begin(), ir.outputs.end(), det_value) == ir.outputs.end()) {
+        fail(kErrTrainerGraph, "detect_head 输出 " + det_value + " 不是图输出，无法作为损失输入");
+        return;
+    }
+
+    HeadSpec spec;
+    spec.kind = "det";
+    spec.branch_node = head_node->name;
+    spec.num_classes = nc;
+    spec.reg_max = reg_max;
+    spec.branch_depth = branch_depth;
+    spec.strides.assign(strides.begin(), strides.end());
+    spec.outputs = {det_value};
+    // 草种表只为满足 head spec 的布局契约：det 任务不使用关键点通道，故每类一个
+    // 作物型占位物种（crop=true、keypoints=0）且 class_species 逐类指向自己
+    for (int c = 0; c < nc; ++c) {
+        SpeciesKpt sp;
+        sp.name = "class_" + std::to_string(c);
+        sp.keypoints = 0;
+        sp.crop = true;
+        spec.species.push_back(std::move(sp));
+        spec.class_species.push_back(c);
+    }
+    auto spec_params = head_spec_to_params(spec);
+    if (!spec_params.ok()) {
+        fail(kErrTrainerGraph, "det head spec 编码失败（" + spec_params.message() + "）");
+        return;
+    }
+    Task det_task;
+    det_task.name = "det";
+    det_task.kind = "det";
+    det_task.outputs = {det_value};
+    det_task.head_spec = std::move(spec_params).value();
+    det_task.loss = "det";  // 非空 = 该任务声明损失（compile_train 的入口条件）
+    ir.tasks = {det_task};
+    auto applied = apply_task_head_specs(ir);
+    if (!applied.ok()) {
+        fail(kErrTrainerGraph, "det 任务 head spec 注入失败（" + applied.message() + "）");
+        return;
+    }
+
+    // ── 6) 图输入形状声明（见文件头要点 1）────────────────────────────────────
+    std::size_t input_count = 0;
+    for (auto& v : ir.values) {
+        if (v.kind != ValueKind::input) continue;
+        ++input_count;
+        v.shape = {1, 3, static_cast<std::int64_t>(img_size_),
+                   static_cast<std::int64_t>(img_size_)};
+    }
+    if (input_count != 1) {
+        fail(kErrTrainerGraph, "训练一期只支持单输入图（当前图输入个数 " +
+                                   std::to_string(input_count) + "）");
+        return;
+    }
+
+    // ── 7) train 计划 ─────────────────────────────────────────────────────────
+    // 保留同一份结构 IR（含 head spec 与输入形状）供 save_onnx 派生产物结构：
+    // 计划只保存执行面，不保留图结构；导出必须与训练计划同源，故在编译前留一份。
+    export_ir_ = ir;
+    // 两套注册表都由训练器保证就绪（都是幂等的）：v3 算子契约经 compile 注册；v1 内置
+    // 组件（Yolov8Loss / CQGLW-TAA 分配器）经 LossRegistry 由损失桥取用。生产调用方
+    // 不需要先做任何注册准备。
+    ::AI::neural_network::ensure_built_in_registered();
+    registry::Registry reg;
+    compile::ensure_builtin_registered(reg);
+    compile::CompileOptions copts;
+    copts.variant = PlanVariant::train;
+    // 计划直接收同一份 TrainOptions（不再逐字段抄到第二个结构）
+    auto plan_r = compile_train(ir, reg, copts, cfg_);
+    if (!plan_r.ok()) {
+        fail(kErrTrainerPlan, "compile_train 失败（" + plan_r.message() + "）");
+        return;
+    }
+    plan_ = std::make_unique<TrainPlan>(std::move(plan_r).value());
+    if (plan_->forward_node_count == 0) {
+        fail(kErrTrainerPlan, "train 计划无前向节点");
+        return;
+    }
+    if (plan_->losses.empty()) {
+        fail(kErrTrainerPlan, "train 计划无损失节点（det 任务声明未被消费）");
+        return;
+    }
+    // det 输出名与下标以计划为权威（与任务声明逐字一致性由计划保证）
+    det_value_ = plan_->losses.front().pred_value;
+    bool det_found = false;
+    for (std::size_t i = 0; i < plan_->plan.outputs.size(); ++i) {
+        if (plan_->plan.outputs[i] == det_value_) {
+            det_output_index_ = i;
+            det_found = true;
+            break;
+        }
+    }
+    if (!det_found) {
+        fail(kErrTrainerPlan, "train 计划的输出表不含 det 输出 " + det_value_);
+        return;
+    }
+
+    // ── 8) 执行体 + 损失桥 ────────────────────────────────────────────────────
+    session_ = std::make_unique<run::TrainSession>(*plan_);
+    if (!session_->valid()) {
+        fail(kErrTrainerRuntime, "TrainSession 构造失败（" + session_->error() + "）");
+        return;
+    }
+    // 跨样本累加口径：算子 backward 原地累加到 Parameter::grad，批末一次性交优化器。
+    // 缺省 clear 的单步语义不受影响（只有本类用 accumulate）。
+    session_->set_grad_policy(run::GradPolicy::accumulate);
+    // T8 一期：GPU 诊断产物路径（空 = 不写）与计算设备。设备建立失败是构造期硬失败
+    // —— 绝不「设备没建成就当 CPU 报数」（v1 的 use_gpu 只看枚举，这里补上硬校验）。
+    if (!opts_.gpu_diag_csv.empty()) session_->set_gpu_diag_csv(opts_.gpu_diag_csv);
+    if (cfg_.device != compute::compute_device::CPU) {
+        auto dev = session_->set_device(cfg_.device);
+        if (!dev.ok()) {
+            fail(kErrTrainerRuntime, "训练计算设备建立失败（" + dev.message() + "）");
+            return;
+        }
+        auto& ctx = compute::compute_context::instance();
+        const auto& limits = ctx.device_limits();
+        // 证据行（[gpu-evidence] 前缀）：backend 名、device 指针非空、适配器名三项缺一不可。
+        // 打印走 message 模块（训练循环日志同源），而不是退出期的裸 stdio。
+        print(MES::_inf,
+              "[gpu-evidence] backend={} device={} device_name=\"{}\" plan_gpu_nodes={} "
+              "plan_cpu_nodes={}",
+              compute::backend_label(ctx.backend()),
+              ctx.device() ? "non-null" : "null", limits.device_name,
+              session_->gpu_stats().plan_gpu_nodes, session_->gpu_stats().plan_cpu_nodes);
+        print(MES::_inf, "[gpu-evidence] device_summary={}", session_->gpu_stats().device_summary);
+    }
+    LossBridgeConfig bcfg;
+    bcfg.det_value = det_value_;
+    bcfg.img_size = img_size_;
+    bcfg.strides = strides_;
+    bridge_ = std::make_unique<LossBridge>(resolved, bcfg);
+    if (!bridge_->valid()) {
+        fail(kErrTrainerRuntime, "LossBridge 构造失败（" + bridge_->error() + "）");
+        return;
+    }
+    if (bridge_->expected_pred_size() == 0) {
+        fail(kErrTrainerRuntime, "LossBridge 的 det 布局总量为 0（预期不可达）");
+        return;
+    }
+
+    // ── 9) 参数 + 权重初始化 + 优化器/调度器 ──────────────────────────────────
+    params_ = session_->parameters();
+    param_names_ = session_->parameter_names();
+    if (params_.empty()) {
+        fail(kErrTrainerPlan, "train 计划无可训练参数");
+        return;
+    }
+    param_elements_ = 0;
+    for (std::size_t i = 0; i < params_.size(); ++i) {
+        param_elements_ += params_[i]->value().size();
+    }
+    {
+        // 与 v1 dag_trainer.cpp:622 同款：同一个 mt19937(seed) 依次喂给每个算子
+        std::mt19937 init_rng(static_cast<unsigned>(cfg_.seed));
+        for (auto& op : plan_->plan.operators) {
+            if (!op) continue;
+            auto ir_res = op->init_params(init_rng);
+            if (!ir_res.ok()) {
+                fail(kErrTrainerRuntime, "权重初始化失败（" + ir_res.message() + "）");
+                return;
+            }
+        }
+        // 设备在第 8 步已建立并预热过参数驻留（那时权重还是构造缺省值）。算子 init_params
+        // 直接写 value() 不推进版本号，若此处不 touch，GPU 参数缓存会一直把初始化前的
+        // 旧值当作本轮权重（表现为 GPU 前向全零、反向量级失控）。初始化即一次权重更新，
+        // 按 Parameter 的版本契约推进版本，让 ensure_params_on_gpu 在首次前向重传。
+        for (Parameter* p : params_) {
+            if (p != nullptr) p->touch();
+        }
+    }
+
+    // v1 优化器/调度器接口仍是 float（组件接口，不改其头）；TrainOptions 用 double 存，
+    // 故进组件前显式收窄一次，语义不变
+    training::OptimizerConfig ocfg;
+    ocfg.kind = resolve_optimizer_kind(cfg_.optimizer);
+    ocfg.learning_rate = static_cast<float>(cfg_.lr);
+    ocfg.momentum = static_cast<float>(cfg_.momentum);
+    ocfg.weight_decay = static_cast<float>(cfg_.weight_decay);
+    ocfg.max_grad_norm = static_cast<float>(cfg_.max_grad_norm);
+    optimizer_ = std::make_unique<training::Optimizer>(ocfg);
+    auto added = optimizer_->add_parameters(params_);
+    if (!added.ok()) {
+        fail(kErrTrainerOptimize, "优化器参数注册失败（" + added.message() + "）");
+        return;
+    }
+    training::LRSchedulerConfig lrcfg;
+    lrcfg.kind = resolve_lr_kind(cfg_.lr_scheduler_type);
+    lrcfg.initial_lr = static_cast<float>(cfg_.lr);
+    lrcfg.final_lr = static_cast<float>(cfg_.final_lr);
+    lrcfg.total_epochs = cfg_.epochs;
+    lrcfg.warmup_epochs = cfg_.warmup_epochs;
+    lrcfg.warmup_initial_lr = static_cast<float>(cfg_.warmup_lr);
+    scheduler_ = std::make_unique<training::LRScheduler>(lrcfg);
+    optimizer_key_ = optimizer_kind_name(ocfg.kind);
+
+    // ── 10) 批次计划（v1 DataLoader 同法：洗牌一次 + 顺序切块）─────────────────
+    std::vector<std::size_t> train_idx;
+    if (!opts_.train_split.empty()) {
+        train_idx = train_ds_->indices_by_split(opts_.train_split);
+    }
+    if (train_idx.empty()) {
+        train_idx.resize(train_ds_->size());
+        for (std::size_t i = 0; i < train_idx.size(); ++i) train_idx[i] = i;
+    }
+    if (opts_.max_train_samples > 0 && train_idx.size() > opts_.max_train_samples) {
+        train_idx.resize(opts_.max_train_samples);
+    }
+    if (train_idx.empty()) {
+        fail(kErrTrainerConfig, "训练样本为空（划分 " +
+                                    (opts_.train_split.empty() ? std::string("全集")
+                                                               : opts_.train_split) +
+                                    "）");
+        return;
+    }
+    auto bb = build_batches(train_idx, cfg_.batch_size, train_batches_);
+    if (!bb.ok()) {
+        fail(kErrTrainerConfig, "批次划分失败（" + bb.message() + "）");
+        return;
+    }
+
+    // ── 11) 验证集索引（无 val 划分则不评估）─────────────────────────────────
+    if (cfg_.evaluate_val && !opts_.val_split.empty()) {
+        ::AI::neural_network::data::Dataset* vds = (val_ds_ != nullptr) ? val_ds_ : train_ds_;
+        val_indices_ = vds->indices_by_split(opts_.val_split);
+        if (opts_.max_val_samples > 0 && val_indices_.size() > opts_.max_val_samples) {
+            val_indices_.resize(opts_.max_val_samples);
+        }
+    }
+
+    if (cfg_.log) {
+        print(MES::_inf,
+              "[trainer] 装配完成: nc={} reg_max={} img={} strides={}/{}/{} "
+              "batches={} train_samples={} val_samples={} optimizer={} lr={} batch_size={} seed={}",
+              num_classes_, reg_max_, img_size_, strides_[0], strides_[1], strides_[2],
+              train_batches_.size(), train_idx.size(), val_indices_.size(), cfg_.optimizer,
+              cfg_.lr, cfg_.batch_size, cfg_.seed);
+    }
+}
+
+mylib::result<void> Trainer::build_batches(const std::vector<std::size_t>& indices,
+                                          std::size_t batch_size,
+                                          std::vector<std::vector<std::size_t>>& out) const {
+    if (batch_size == 0) {
+        return mylib::result<void>::failure(mylib::error_code::invalid_argument,
+                                            err(kErrTrainerConfig, "批大小不能为 0"));
+    }
+    std::vector<std::size_t> work = indices;
+    if (opts_.shuffle) {
+        // 与 v1 DataLoader::load_batches 逐语句同法：mt19937(seed) + std::shuffle
+        std::mt19937 rng(cfg_.seed);
+        std::shuffle(work.begin(), work.end(), rng);
+    }
+    out.clear();
+    for (std::size_t begin = 0; begin < work.size(); begin += batch_size) {
+        const std::size_t end = std::min(work.size(), begin + batch_size);
+        out.emplace_back(work.begin() + static_cast<std::ptrdiff_t>(begin),
+                         work.begin() + static_cast<std::ptrdiff_t>(end));
+    }
+    return mylib::result<void>::success();
+}
+
+// ==============================================================================
+// 单样本取材与前向
+// ==============================================================================
+
+mylib::result<::AI::neural_network::data::Sample> Trainer::fetch(
+    ::AI::neural_network::data::Dataset& ds, std::size_t index) const {
+    auto sample = ds.get(index);
+    if (!sample.ok()) {
+        return mylib::result<::AI::neural_network::data::Sample>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrTrainerSample,
+                "样本 " + std::to_string(index) + " 读取失败（" + sample.message() + "）"));
+    }
+    auto value = std::move(sample).value();
+    const auto shape = value.input.shape();
+    if (shape.size() != 3 && shape.size() != 4) {
+        return mylib::result<::AI::neural_network::data::Sample>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrTrainerSample, "样本 " + std::to_string(index) + " 的输入不是 3 或 4 维"));
+    }
+    const std::size_t h =
+        static_cast<std::size_t>(shape[shape.size() == 4 ? 2 : 1]);
+    const std::size_t w =
+        static_cast<std::size_t>(shape[shape.size() == 4 ? 3 : 2]);
+    if (h != static_cast<std::size_t>(img_size_) ||
+        w != static_cast<std::size_t>(img_size_)) {
+        return mylib::result<::AI::neural_network::data::Sample>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrTrainerSample,
+                "样本 " + std::to_string(index) + " 的画布 " + std::to_string(h) + "x" +
+                    std::to_string(w) + " 与训练画布 " + std::to_string(img_size_) + " 不一致"));
+    }
+    return mylib::result<::AI::neural_network::data::Sample>::success(std::move(value));
+}
+
+mylib::result<Tensor> Trainer::forward_det(const Tensor& input) {
+    auto out = session_->forward({input});
+    if (!out.ok()) {
+        return mylib::result<Tensor>::failure(
+            out.error(), err(kErrTrainerStep, "前向失败（" + out.message() + "）"));
+    }
+    auto& outs = out.value();
+    if (det_output_index_ >= outs.size()) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::internal_error,
+            err(kErrTrainerStep, "前向输出个数与计划输出表不符"));
+    }
+    const Tensor& pred = outs[det_output_index_];
+    const std::size_t expect = bridge_->expected_pred_size();
+    if (pred.size() != expect) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrTrainerSample,
+                "det 输出元素数 " + std::to_string(pred.size()) + " 与损失布局 " +
+                    std::to_string(expect) + " 不一致（检查 strides / img_size / nc / reg_max）"));
+    }
+    return mylib::result<Tensor>::success(pred);
+}
+
+// ==============================================================================
+// 单 epoch
+// ==============================================================================
+
+mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
+    if (!valid()) {
+        return mylib::result<EpochStats>::failure(mylib::error_code::invalid_argument, error_);
+    }
+    if (epoch < 0 || epoch >= cfg_.epochs) {
+        return mylib::result<EpochStats>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrTrainerConfig, "epoch 超出范围（" + std::to_string(epoch) + " / epochs " +
+                                       std::to_string(cfg_.epochs) + "）"));
+    }
+    if (train_batches_.empty()) {
+        return mylib::result<EpochStats>::failure(
+            mylib::error_code::invalid_argument, err(kErrTrainerConfig, "无训练批次"));
+    }
+
+    const auto epoch_start = std::chrono::steady_clock::now();
+    // 学习率推进：与 v1 dag_trainer.cpp:2106 同位置（epoch 起点，写进优化器）
+    scheduler_->step(*optimizer_, epoch);
+    const float lr = optimizer_->learning_rate();
+
+    EpochStats st;
+    st.epoch = epoch;
+    st.lr = lr;
+    float epoch_loss = 0.0f;
+    std::size_t total_samples = 0;
+    std::vector<float> batch_losses;
+    batch_losses.reserve(train_batches_.size());
+
+    for (std::size_t bi = 0; bi < train_batches_.size(); ++bi) {
+        const auto& idxs = train_batches_[bi];
+        const std::size_t nb = idxs.size();
+        if (nb == 0) continue;
+
+        float batch_loss = 0.0f;
+
+        // ── A/B 分档：MYLIB_V3_TRAIN_BATCH=0 走逐样本节拍（改动前行为，逐位相同）──
+        // 批化与逐样本是两条完整节拍，不能只把前向换掉：逐样本节拍里每次 forward 都重建
+        // 值槽并清梯度，注入的 dPred 只对应最近那一次前向。故这里整段分支，而不是在
+        // forward_batch 内部退化。
+        if (!run::TrainSession::batch_enabled()) {
+            // ── 逐样本节拍（A1 之前的行为，一字不改）──
+            for (std::size_t s = 0; s < nb; ++s) {
+                V3TPROF_TICK(t_data);
+                auto sample = fetch(*train_ds_, idxs[s]);
+                if (!sample.ok()) {
+                    return mylib::result<EpochStats>::failure(
+                        mylib::error_code::invalid_argument, sample.message());
+                }
+                auto sample_value = std::move(sample).value();
+                Tensor input = std::move(sample_value.input);
+                Tensor target = std::move(sample_value.target);
+                if (input.ndim() == 3) input = input.unsqueeze(0);
+                V3TPROF_STAGE("data", t_data, 1, 1);
+                V3TPROF_CONTEXT(static_cast<std::uint64_t>(epoch),
+                                static_cast<std::uint64_t>(bi), session_->forward_calls());
+                V3TPROF_TICK(t_forward);
+                auto pred = forward_det(input);
+                if (!pred.ok()) {
+                    return mylib::result<EpochStats>::failure(
+                        mylib::error_code::invalid_argument, pred.message());
+                }
+                V3TPROF_STAGE("forward", t_forward, 1, 1);
+                V3TPROF_TICK(t_loss);
+                auto step = bridge_->step_sample(pred.value(), target);
+                if (!step.ok()) {
+                    return mylib::result<EpochStats>::failure(
+                        mylib::error_code::invalid_argument,
+                        err(kErrTrainerStep, "样本损失与梯度失败（" + step.message() + "）"));
+                }
+                V3TPROF_STAGE("loss", t_loss, 1, 1);
+                batch_loss += step.value().loss;
+                auto injected = session_->inject_dpred(det_value_, step.value().dpred);
+                if (!injected.ok()) {
+                    return mylib::result<EpochStats>::failure(
+                        mylib::error_code::invalid_argument,
+                        err(kErrTrainerStep, "注入 dPred 失败（" + injected.message() + "）"));
+                }
+                V3TPROF_TICK(t_backward);
+                auto backward = session_->backward();
+                if (!backward.ok()) {
+                    return mylib::result<EpochStats>::failure(
+                        mylib::error_code::invalid_argument,
+                        err(kErrTrainerStep, "反向失败（" + backward.message() + "）"));
+                }
+                V3TPROF_STAGE("backward", t_backward, 1, 1);
+            }
+        } else {
+        // ── 批维栈化节拍（A1，2026-12-13）───────────────────────────────────
+        // 一批 N 个样本沿 dim0 栈成 [N,...] 跑一遍前向（节点调用数 N×节点数 → 1×节点数），
+        // 损失仍逐样本在批输出的切片上算，梯度按批归约（sum，不除 nb，与逐样本同口径）。
+        V3TPROF_TICK(t_data);
+        std::vector<std::vector<Tensor>> batch_inputs;
+        std::vector<Tensor> batch_targets;
+        batch_inputs.reserve(nb);
+        batch_targets.reserve(nb);
+        for (std::size_t s = 0; s < nb; ++s) {
+            auto sample = fetch(*train_ds_, idxs[s]);
+            if (!sample.ok()) {
+                return mylib::result<EpochStats>::failure(
+                    mylib::error_code::invalid_argument, sample.message());
+            }
+            auto sample_value = std::move(sample).value();
+            Tensor input = std::move(sample_value.input);
+            if (input.ndim() == 3) input = input.unsqueeze(0);
+            batch_inputs.push_back({std::move(input)});
+            batch_targets.push_back(std::move(sample_value.target));
+        }
+        // 阶段打点口径（V3TPROF_STAGE 的参数序是 calls, samples）：
+        //   data   —— 逐样本取材，calls = nb、samples = nb（与逐样本节拍同口径）
+        //   forward—— 一次批前向，calls = 1、samples = nb
+        //   loss   —— 逐样本算损失，calls = nb、samples = nb
+        //   backward—— 一次批反向，calls = 1、samples = nb
+        // 于是 R1 门（calls × 批大小 == 样本数）在 data/loss 上是恒等式，在
+        // forward/backward 上正是「一次前向吃整批」的新口径。
+        V3TPROF_STAGE("data", t_data, nb, nb);
+        V3TPROF_CONTEXT(static_cast<std::uint64_t>(epoch), static_cast<std::uint64_t>(bi),
+                        session_->forward_calls());
+        V3TPROF_TICK(t_forward);
+        auto batch_out = session_->forward_batch(batch_inputs);
+        if (!batch_out.ok()) {
+            return mylib::result<EpochStats>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrTrainerStep, "批前向失败（" + batch_out.message() + "）"));
+        }
+        V3TPROF_STAGE("forward", t_forward, 1, nb);
+
+        // ── 逐样本损失（在批输出的切片上算）+ 批梯度栈化 ──
+        // dPred 逐样本产出后沿 dim0 栈回成 [N,...]，一次注入一次反向。
+        V3TPROF_TICK(t_loss);
+        std::vector<float> dpred_parts;
+        std::size_t dpred_per = 0;
+        for (std::size_t s = 0; s < nb; ++s) {
+            const auto& outs = batch_out.value()[s];
+            if (det_output_index_ >= outs.size()) {
+                return mylib::result<EpochStats>::failure(
+                    mylib::error_code::internal_error,
+                    err(kErrTrainerStep, "批前向输出个数与计划输出表不符"));
+            }
+            const Tensor& pred = outs[det_output_index_];
+            const std::size_t expect = bridge_->expected_pred_size();
+            if (pred.size() != expect) {
+                return mylib::result<EpochStats>::failure(
+                    mylib::error_code::invalid_argument,
+                    err(kErrTrainerSample,
+                        "det 输出元素数 " + std::to_string(pred.size()) + " 与损失布局 " +
+                            std::to_string(expect) +
+                            " 不一致（检查 strides / img_size / nc / reg_max）"));
+            }
+            auto step = bridge_->step_sample(pred, batch_targets[s]);
+            if (!step.ok()) {
+                return mylib::result<EpochStats>::failure(
+                    mylib::error_code::invalid_argument,
+                    err(kErrTrainerStep, "样本损失与梯度失败（" + step.message() + "）"));
+            }
+            batch_loss += step.value().loss;
+            if (s == 0) {
+                dpred_per = step.value().dpred.size();
+                dpred_parts.reserve(dpred_per * nb);
+            } else if (step.value().dpred.size() != dpred_per) {
+                return mylib::result<EpochStats>::failure(
+                    mylib::error_code::internal_error,
+                    err(kErrTrainerStep, "批内 dPred 元素数不一致（样本 " + std::to_string(s) + "）"));
+            }
+            dpred_parts.insert(dpred_parts.end(), step.value().dpred.begin(),
+                               step.value().dpred.end());
+        }
+        V3TPROF_STAGE("loss", t_loss, nb, nb);
+        auto injected = session_->inject_dpred(det_value_, dpred_parts);
+        if (!injected.ok()) {
+            return mylib::result<EpochStats>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrTrainerStep, "注入批 dPred 失败（" + injected.message() + "）"));
+        }
+        V3TPROF_TICK(t_backward);
+        auto backward = session_->backward();
+        if (!backward.ok()) {
+            return mylib::result<EpochStats>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrTrainerStep, "批反向失败（" + backward.message() + "）"));
+        }
+        V3TPROF_STAGE("backward", t_backward, 1, nb);
+        }
+
+        // ── 批末：已经在 Parameter::grad 里的整批梯度 → step（含裁剪/NaN 防御）→ 清梯度 ──
+        // A2：在优化器把 NaN/inf 置零之前，先独立统计本批非有限梯度元素数。
+        // 这是「NaN 计数为 0」这条硬门的证据来源，不依赖 loss 数值是否正常。
+        {
+            std::uint64_t batch_nan = 0;
+            for (Parameter* p : session_->parameters()) {
+                if (p == nullptr || !p->has_grad()) continue;
+                const auto& g = p->grad();
+                for (float x : g) {
+                    if (!std::isfinite(x)) ++batch_nan;
+                }
+            }
+            st.nan_grad_count += batch_nan;
+            if (batch_nan != 0) ++st.nan_batches;
+            if (batch_nan != 0) {
+                print(MES::_war, "[trainer][nan] epoch {} batch {} 非有限梯度元素={}",
+                      epoch, bi + 1, batch_nan);
+            }
+        }
+        V3TPROF_TICK(t_step);
+        auto stepped = optimizer_->step();
+        if (!stepped.ok()) {
+            return mylib::result<EpochStats>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrTrainerOptimize, "优化器 step 失败（" + stepped.message() + "）"));
+        }
+        V3TPROF_STAGE("step", t_step, 1, nb);
+        optimizer_->zero_grad();
+        ++steps_;
+        // T8 一期：优化器 step 后把改过的参数重传到 GPU（v1 同款 version 判定：未变 0 字节）。
+        // CPU 设备下是 no-op。失败即硬失败，绝不带着陈旧 GPU 权重继续训练。
+        {
+            auto resync = session_->sync_params_to_gpu();
+            if (!resync.ok()) {
+                return mylib::result<EpochStats>::failure(
+                    mylib::error_code::internal_error,
+                    err(kErrTrainerStep, "优化器 step 后参数重传 GPU 失败（" + resync.message() +
+                                             "）"));
+            }
+        }
+
+        const float batch_mean = batch_loss / static_cast<float>(nb);
+        batch_losses.push_back(batch_mean);
+        epoch_loss += batch_loss;
+        total_samples += nb;
+
+        if (cfg_.log && cfg_.log_every > 0 &&
+            ((bi + 1) % static_cast<std::size_t>(cfg_.log_every) == 0)) {
+            print(MES::_inf, "[trainer] epoch {}/{} batch {}/{} nb={} loss={:.6f} lr={:.6f}",
+                  epoch, cfg_.epochs, bi + 1, train_batches_.size(), nb, batch_mean,
+                  optimizer_->learning_rate());
+        }
+    }
+
+    st.batches = batch_losses.size();
+    st.train_samples = total_samples;
+    st.batch_losses = std::move(batch_losses);
+    st.train_loss = (total_samples > 0)
+                        ? epoch_loss / static_cast<float>(total_samples)
+                        : 0.0f;
+
+    // ── 验证（v1 evaluate_loss 同口径：eval 模式、逐样本前向 + compute、不更新参数）──
+    if (cfg_.evaluate_val && !val_indices_.empty()) {
+        auto val = evaluate_val();
+        if (!val.ok()) {
+            return mylib::result<EpochStats>::failure(
+                mylib::error_code::invalid_argument, val.message());
+        }
+        st.val_loss = val.value().first;
+        st.val_samples = val.value().second;
+        st.has_val = val.value().second > 0;
+    }
+
+    st.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - epoch_start).count();
+
+    if (history_.size() <= static_cast<std::size_t>(epoch)) {
+        history_.resize(static_cast<std::size_t>(epoch) + 1);
+    }
+    history_[static_cast<std::size_t>(epoch)] = st;
+    if (epoch + 1 > completed_epochs_) completed_epochs_ = epoch + 1;
+
+    if (cfg_.log) {
+        if (st.has_val) {
+            print(MES::_inf,
+                  "[trainer] epoch {}/{} 完成: train_loss={:.6f} val_loss={:.6f} lr={:.6f} "
+                  "train_samples={} val_samples={} batches={} 耗时={:.3f}s steps={}",
+                  epoch, cfg_.epochs, st.train_loss, st.val_loss, st.lr, st.train_samples,
+                  st.val_samples, st.batches, st.seconds, steps_);
+        } else {
+            print(MES::_inf,
+                  "[trainer] epoch {}/{} 完成: train_loss={:.6f} lr={:.6f} train_samples={} "
+                  "batches={} 耗时={:.3f}s steps={}",
+                  epoch, cfg_.epochs, st.train_loss, st.lr, st.train_samples, st.batches,
+                  st.seconds, steps_);
+        }
+    }
+
+    // ── 定期检查点（v1 save_every 语义：每 N epoch 存一份）──────────────────────
+    if (cfg_.save_every > 0 && !cfg_.checkpoint_dir.empty() &&
+        (epoch + 1) % cfg_.save_every == 0) {
+        const auto path = std::filesystem::path(cfg_.checkpoint_dir) /
+                          ("v3_epoch_" + std::to_string(epoch + 1) + ".ckpt");
+        auto saved = save_checkpoint(path);
+        if (!saved.ok()) {
+            return mylib::result<EpochStats>::failure(mylib::error_code::io_error,
+                                                      saved.message());
+        }
+    }
+
+    return mylib::result<EpochStats>::success(std::move(st));
+}
+
+mylib::result<std::vector<EpochStats>> Trainer::fit() {
+    if (!valid()) {
+        return mylib::result<std::vector<EpochStats>>::failure(
+            mylib::error_code::invalid_argument, error_);
+    }
+    for (int e = completed_epochs_; e < cfg_.epochs; ++e) {
+        auto r = train_epoch(e);
+        if (!r.ok()) {
+            return mylib::result<std::vector<EpochStats>>::failure(r.error(), r.message());
+        }
+    }
+    return mylib::result<std::vector<EpochStats>>::success(history_);
+}
+
+// ==============================================================================
+// 验证集损失（v1 DAGTrainer::evaluate_loss 同口径）
+// ==============================================================================
+
+mylib::result<std::pair<float, std::size_t>> Trainer::evaluate_val() {
+    ::AI::neural_network::data::Dataset* vds = (val_ds_ != nullptr) ? val_ds_ : train_ds_;
+    if (vds == nullptr) {
+        return mylib::result<std::pair<float, std::size_t>>::success({0.0f, 0});
+    }
+    // eval 口径：v1 用非虚 set_eval_mode 切换 Yolov8Loss 的批分母消费门与分配器状态
+    // 记忆，并把前向整表置 eval（BN 用 running 统计）；守卫保证任何早退都恢复训练态。
+    // bridge 的损失实例是共用对象，训练器只读借用；compute 为非 const 接口（与 v1
+    // dag_trainer 的 loss_fn_->compute 同款），故在此取非 const 指针
+    EvalModeGuard guard;
+    auto* eval_loss = const_cast<LossBase*>(bridge_->loss());
+    guard.enter_eval(*plan_, dynamic_cast<::AI::neural_network::loss::Yolov8Loss*>(eval_loss));
+
+    double sum = 0.0;
+    std::size_t count = 0;
+    for (std::size_t idx : val_indices_) {
+        auto sample = fetch(*vds, idx);
+        if (!sample.ok()) continue;  // 与 v1 evaluate_loss 一致：单样本失败跳过
+        auto value = std::move(sample).value();
+        Tensor input = std::move(value.input);
+        Tensor target = std::move(value.target);
+        if (input.ndim() == 3) input = input.unsqueeze(0);
+        auto pred = forward_det(input);
+        if (!pred.ok()) continue;
+        auto lv = eval_loss->compute(pred.value(), target);
+        if (!lv.ok()) continue;
+        sum += static_cast<double>(lv.value());
+        ++count;
+    }
+    if (count == 0) {
+        return mylib::result<std::pair<float, std::size_t>>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrTrainerSample, "验证集无有效样本可评估（全部读取或前向失败）"));
+    }
+    return mylib::result<std::pair<float, std::size_t>>::success(
+        {static_cast<float>(sum / static_cast<double>(count)), count});
+}
+
+// ==============================================================================
+// 检查点
+// ==============================================================================
+
+std::vector<std::pair<std::string, std::vector<float>>> Trainer::parameter_snapshot() const {
+    std::vector<std::pair<std::string, std::vector<float>>> out;
+    out.reserve(params_.size());
+    for (std::size_t i = 0; i < params_.size(); ++i) {
+        const auto& v = params_[i]->value().values();
+        out.emplace_back(param_names_[i], std::vector<float>(v.begin(), v.end()));
+    }
+    return out;
+}
+
+mylib::result<void> Trainer::save_checkpoint(const std::filesystem::path& path) const {
+    if (!valid()) {
+        return mylib::result<void>::failure(mylib::error_code::invalid_argument, error_);
+    }
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream f(path, std::ios::binary);
+    if (!f) {
+        return mylib::result<void>::failure(
+            mylib::error_code::io_error,
+            err(kErrTrainerCheckpoint, "无法写入检查点文件: " + path.string()));
+    }
+    auto w32 = [&f](std::uint32_t v) {
+        f.write(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+    auto w64 = [&f](std::uint64_t v) {
+        f.write(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+    auto wf32 = [&f](float v) {
+        f.write(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+    auto wi32 = [&f](std::int32_t v) {
+        f.write(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+
+    const bool stateful = optimizer_stateful();
+    f.write(kMagic, sizeof(kMagic));
+    w32(kVersion);
+    w32((stateful ? kFlagStateful : 0u) | kFlagLossStateMissing);
+    wf32(optimizer_->learning_rate());
+    wi32(static_cast<std::int32_t>(completed_epochs_));
+    w64(steps_);
+    w32(static_cast<std::uint32_t>(params_.size()));
+    w32(static_cast<std::uint32_t>(optimizer_key_.size()));
+    f.write(optimizer_key_.data(), static_cast<std::streamsize>(optimizer_key_.size()));
+    for (std::size_t i = 0; i < params_.size(); ++i) {
+        const std::string& name = param_names_[i];
+        const auto& values = params_[i]->value().values();
+        w32(static_cast<std::uint32_t>(name.size()));
+        f.write(name.data(), static_cast<std::streamsize>(name.size()));
+        w64(static_cast<std::uint64_t>(values.size()));
+        f.write(reinterpret_cast<const char*>(values.data()),
+                static_cast<std::streamsize>(values.size() * sizeof(float)));
+    }
+    w32(kEndMark);
+    if (!f) {
+        return mylib::result<void>::failure(
+            mylib::error_code::io_error,
+            err(kErrTrainerCheckpoint, "检查点写入过程中失败: " + path.string()));
+    }
+    return mylib::result<void>::success();
+}
+
+namespace {
+
+// BN 递归出现序（与前端 WeightBundle 的 running_mean/running_var 契约同源：
+// BN 自身命中即停，复合算子按 sub_operators() 深度优先；见 frontend.h NodeWeights）
+void collect_bn_in_tree(OperatorBase* op, std::vector<operators::BatchNormOperator*>& out) {
+    if (!op) return;
+    if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(op)) {
+        out.push_back(bn);  // BN 自身命中即停（与 bind_frontend_weights 同一遍历契约）
+        return;
+    }
+    if (auto* comp = dynamic_cast<operators::CompositeOperator*>(op)) {
+        for (auto& sub : comp->sub_operators()) collect_bn_in_tree(sub.get(), out);
+    }
+}
+
+}  // namespace
+
+mylib::result<void> Trainer::save_onnx(const std::filesystem::path& path,
+                                       const frontend::OnnxExportOptions& opts,
+                                       frontend::OnnxExportReport* report) const {
+    if (!valid()) {
+        return mylib::result<void>::failure(mylib::error_code::invalid_argument, error_);
+    }
+    if (!plan_) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrTrainerExport, "训练计划未构建（装配失败），无法导出 ONNX"));
+    }
+    // 权重按计划节点名配对（= IR canonical 名；前端导出端按同名查表）。
+    // 只取前向节点：损失节点没有算子实例，也不在产物图里。
+    frontend::WeightBundle bundle;
+    const ExecPlan& fp = plan_->plan;
+    const std::size_t limit =
+        std::min({fp.nodes.size(), fp.operators.size(), plan_->forward_node_count});
+    for (std::size_t i = 0; i < limit; ++i) {
+        frontend::NodeWeights nw;
+        nw.node = fp.nodes[i].name;
+        OperatorBase* op = fp.operators[i].get();
+        if (op) {
+            // params 与算子 parameters() 同序（前端契约，不按名字猜）
+            for (Parameter* p : op->parameters()) {
+                if (!p) continue;
+                frontend::WeightTensor t;
+                t.shape.assign(p->value().shape().begin(), p->value().shape().end());
+                t.values.assign(p->value().values().begin(), p->value().values().end());
+                nw.params.push_back(std::move(t));
+            }
+            std::vector<operators::BatchNormOperator*> bns;
+            collect_bn_in_tree(op, bns);
+            for (auto* bn : bns) {
+                // shape 先算好再 copy（同一 shape 供 mean/var 两份 Tensor 复用）
+                const std::vector<std::size_t> stat_shape{bn->running_mean().size()};
+                frontend::WeightTensor m;
+                m.shape = stat_shape;
+                m.values.assign(bn->running_mean().begin(), bn->running_mean().end());
+                nw.running_mean.push_back(std::move(m));
+                frontend::WeightTensor v;
+                v.shape = stat_shape;
+                v.values.assign(bn->running_var().begin(), bn->running_var().end());
+                nw.running_var.push_back(std::move(v));
+            }
+        }
+        bundle.nodes.push_back(std::move(nw));
+    }
+    auto ex = frontend::export_ir_to_onnx(export_ir_, bundle, path, opts, report);
+    if (!ex.ok()) {
+        return mylib::result<void>::failure(
+            ex.error(), err(kErrTrainerExport, "ONNX 导出失败（" + ex.message() + "）"));
+    }
+    return mylib::result<void>::success();
+}
+
+mylib::result<CheckpointInfo> Trainer::load_checkpoint(const std::filesystem::path& path,
+                                                      bool exact_resume) {
+    if (!valid()) {
+        return mylib::result<CheckpointInfo>::failure(mylib::error_code::invalid_argument,
+                                                      error_);
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        return mylib::result<CheckpointInfo>::failure(
+            mylib::error_code::io_error,
+            err(kErrTrainerCheckpoint, "无法打开检查点文件: " + path.string()));
+    }
+    auto bad = [&](const std::string& what) {
+        return mylib::result<CheckpointInfo>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrTrainerCheckpoint, "检查点 " + path.string() + " 非法: " + what));
+    };
+    auto r32 = [&f](std::uint32_t& v) {
+        f.read(reinterpret_cast<char*>(&v), sizeof(v));
+    };
+    auto r64 = [&f](std::uint64_t& v) {
+        f.read(reinterpret_cast<char*>(&v), sizeof(v));
+    };
+    auto rf32 = [&f](float& v) {
+        f.read(reinterpret_cast<char*>(&v), sizeof(v));
+    };
+    auto ri32 = [&f](std::int32_t& v) {
+        f.read(reinterpret_cast<char*>(&v), sizeof(v));
+    };
+
+    char magic[8] = {};
+    f.read(magic, sizeof(magic));
+    if (!f || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0) {
+        return bad("魔数不符（不是 v3 训练检查点）");
+    }
+    std::uint32_t version = 0;
+    std::uint32_t flags = 0;
+    float saved_lr = 0.0f;
+    std::int32_t saved_epochs = 0;
+    std::uint64_t saved_steps = 0;
+    std::uint32_t param_count = 0;
+    std::uint32_t key_len = 0;
+    r32(version);
+    r32(flags);
+    rf32(saved_lr);
+    ri32(saved_epochs);
+    r64(saved_steps);
+    r32(param_count);
+    r32(key_len);
+    if (!f) return bad("头部不完整");
+    if (version != kVersion) {
+        return bad("版本 " + std::to_string(version) + " 与当前 " +
+                   std::to_string(kVersion) + " 不一致");
+    }
+    if (key_len == 0 || key_len > 32) return bad("优化器键长度非法");
+    std::string saved_key(key_len, '\0');
+    f.read(saved_key.data(), static_cast<std::streamsize>(key_len));
+    if (!f) return bad("优化器键不完整");
+    if (saved_key != optimizer_key_) {
+        return bad("优化器键不一致（检查点 " + saved_key + " / 当前 " + optimizer_key_ + "）");
+    }
+    if ((flags & kFlagStateful) != 0) {
+        // 如实拒绝：v1 training::Optimizer 无状态序列化接口，动量/Adam 矩/时间步缺失时
+        // 续训不保证位精确，宁可确定性失败也不假装支持
+        return mylib::result<CheckpointInfo>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrTrainerCheckpoint,
+                std::string("有状态优化器拒绝续训（optimizer=") + saved_key +
+                    (saved_key == "sgd" ? "，momentum>0" : "") +
+                    "）：v1 training::Optimizer 不提供动量/一阶二阶矩/时间步的序列化接口，"
+                    "检查点只含参数与步数，续训无法位精确；请改用无状态 SGD（momentum=0）"
+                    "或先扩展优化器状态接口"));
+    }
+    if (param_count != static_cast<std::uint32_t>(params_.size())) {
+        return bad("参数个数不一致（检查点 " + std::to_string(param_count) + " / 当前 " +
+                   std::to_string(params_.size()) + "）");
+    }
+    // 全量读入并逐项校验，校验通过才应用（失败不留半恢复状态）
+    std::vector<std::vector<float>> staged(params_.size());
+    for (std::size_t i = 0; i < params_.size(); ++i) {
+        std::uint32_t name_len = 0;
+        r32(name_len);
+        if (!f) return bad("第 " + std::to_string(i) + " 个参数名长度不完整");
+        if (name_len != static_cast<std::uint32_t>(param_names_[i].size())) {
+            return bad("第 " + std::to_string(i) + " 个参数名长度不一致（检查点 " +
+                       std::to_string(name_len) + " / 当前 " +
+                       std::to_string(param_names_[i].size()) + "）");
+        }
+        std::string name(name_len, '\0');
+        f.read(name.data(), static_cast<std::streamsize>(name_len));
+        if (!f) return bad("第 " + std::to_string(i) + " 个参数名不完整");
+        if (name != param_names_[i]) {
+            return bad("第 " + std::to_string(i) + " 个参数名不一致（检查点 " + name +
+                       " / 当前 " + param_names_[i] + "）");
+        }
+        std::uint64_t count = 0;
+        r64(count);
+        const std::size_t expect = params_[i]->value().size();
+        if (!f || count != static_cast<std::uint64_t>(expect)) {
+            return bad("参数 " + name + " 的元素数不一致（检查点 " + std::to_string(count) +
+                       " / 当前 " + std::to_string(expect) + "）");
+        }
+        staged[i].resize(expect);
+        f.read(reinterpret_cast<char*>(staged[i].data()),
+               static_cast<std::streamsize>(expect * sizeof(float)));
+        if (!f) return bad("参数 " + name + " 的数值不完整");
+    }
+    std::uint32_t end_mark = 0;
+    r32(end_mark);
+    if (!f || end_mark != kEndMark) return bad("尾标不符（文件可能被截断）");
+
+    // 位精确续训的能力闸：全部校验已通过、尚未应用任何参数时拒绝（不假装支持）
+    if (exact_resume) {
+        return mylib::result<CheckpointInfo>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrTrainerCheckpoint, kExactResumeMissing));
+    }
+
+    for (std::size_t i = 0; i < params_.size(); ++i) {
+        auto& values = params_[i]->value().values();
+        std::copy(staged[i].begin(), staged[i].end(), values.begin());
+        params_[i]->zero_grad();
+    }
+    steps_ = saved_steps;
+    if (saved_epochs >= 0) completed_epochs_ = saved_epochs;
+    optimizer_->set_learning_rate(saved_lr);
+
+    CheckpointInfo info;
+    info.stateful_optimizer = false;
+    info.exact_resume = false;
+    info.note = kExactResumeMissing;
+    info.optimizer = saved_key;
+    info.steps = saved_steps;
+    info.completed_epochs = saved_epochs;
+    info.lr = saved_lr;
+    info.parameters = params_.size();
+    info.parameter_elements = param_elements_;
+    if (cfg_.log) {
+        print(MES::_inf, "[trainer] 检查点载入: {} epoch={} steps={} lr={} params={}",
+              path.string(), saved_epochs, saved_steps, saved_lr, params_.size());
+    }
+    return mylib::result<CheckpointInfo>::success(info);
+}
+
+}  // namespace AI::neural_network::v3::train

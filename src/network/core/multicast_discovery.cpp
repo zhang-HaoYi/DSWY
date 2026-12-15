@@ -53,10 +53,37 @@ void multicast_discovery::start(const std::string& node_name,
 #endif
         mreq.imr_multiaddr.s_addr = INADDR_ANY;
     }
-    mreq.imr_interface.s_addr = INADDR_ANY;
+    // 入组接口保持 INADDR_ANY：本类是通用库，默认由内核按路由选路，
+    // 不在此处擅自限定网卡，以免切断跨机发现能力。需要把发现链路限定在
+    // 本机的调用方（如 Robot Control）应改用 config_.interface_ip 显式指定。
+    if (config_.interface_ip.empty()) {
+        mreq.imr_interface.s_addr = INADDR_ANY;
+    } else {
+        struct in_addr iface_addr;
+#if NETWORK_PLATFORM_WINDOWS
+        if (InetPtonA(AF_INET, config_.interface_ip.c_str(), &iface_addr) != 1) {
+#else
+        if (inet_pton(AF_INET, config_.interface_ip.c_str(), &iface_addr) != 1) {
+#endif
+            print(MES::_war, "<MulticastDiscovery> 接口地址解析失败: " +
+                  config_.interface_ip + "，回退内核默认选路");
+            iface_addr.s_addr = INADDR_ANY;
+        }
+        mreq.imr_interface = iface_addr;
+    }
     if (setsockopt(socket_->get_handle(), IPPROTO_IP, IP_ADD_MEMBERSHIP,
                    reinterpret_cast<const char*>(&mreq), sizeof(mreq)) < 0) {
         print(MES::_war, "<MulticastDiscovery> 加入组播组失败，可能仅支持本地测试");
+    }
+
+    // 同一 socket 兼作公告发送：调用方显式指定接口时，出口也必须绑同一接口，
+    // 否则公告仍按默认路由选路，与入组口径不一致。
+    if (!config_.interface_ip.empty()) {
+        if (setsockopt(socket_->get_handle(), IPPROTO_IP, IP_MULTICAST_IF,
+                       reinterpret_cast<const char*>(&mreq.imr_interface),
+                       sizeof(mreq.imr_interface)) < 0) {
+            print(MES::_war, "<MulticastDiscovery> 组播出口绑定失败，公告可能走默认网卡");
+        }
     }
 
     running_ = true;

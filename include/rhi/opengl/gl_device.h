@@ -384,6 +384,15 @@ namespace opengl {
                 info.max_compute_work_group_count[i] = static_cast<uint32_t>(count);
             }
 
+            // 单个 workgroup 共享内存上限（GL 4.3 核心常量 0x8262）；
+            // 查询失败或为 0 时保留默认 0，调用方按保守值 32768 兜底。
+            // 实测（2026-12-06，AMD Radeon 610M / 驱动 26.11.2）：65536 字节
+            GLint max_shared_mem = 0;
+            glGetIntegerv(GL_MAX_COMPUTE_SHARED_MEMORY_SIZE, &max_shared_mem);
+            if (max_shared_mem > 0) {
+                info.max_compute_shared_memory_size = static_cast<uint32_t>(max_shared_mem);
+            }
+
             // 单个 storage buffer 最大字节数（GL 4.3 核心）
             GLint max_ssbo = 0;
             glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &max_ssbo);
@@ -426,6 +435,10 @@ namespace opengl {
                 case texture_format::d16_unorm:
                 case texture_format::d24_unorm_s8_uint:
                 case texture_format::d32_float:
+                // 整数纹理（GL 3.0 起核心支持 GL_R32UI/GL_RG32UI；采样须 NEAREST，
+                // 见 gl_texture 构造里的过滤参数处理）
+                case texture_format::r32_uint:
+                case texture_format::r32g32_uint:
                     return true;
                 default:
                     return false;

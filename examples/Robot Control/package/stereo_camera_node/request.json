@@ -1,0 +1,5 @@
+{
+  "name": "stereo_camera_node",
+  "type": "exe",
+  "entry": "stereo_camera_node.exe"
+}

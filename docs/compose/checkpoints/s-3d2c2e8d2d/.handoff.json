@@ -1,0 +1,49 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-11-26-2026-11-26-网关主程序-stop指令与管理端点-运维控制通道.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-3d2c2e8d2d",
+  "createdAt": "2026-11-26T12:38:58.457Z",
+  "updatedAt": "2026-11-26T13:47:36.271Z",
+  "sessions": [
+    {
+      "label": "s-3d2c2e8d2d",
+      "id": "session-457403c9-1c67-4b86-a809-acb0825dd3e1",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-11-26T12:38:58.462Z",
+      "lastFrozen": "2026-11-26T12:38:58.457Z",
+      "checkpoints": [
+        {
+          "task": "T8",
+          "name": "qa",
+          "round": "质量轮",
+          "file": "s-3d2c2e8d2d__T8-qa-质量轮.md"
+        },
+        {
+          "task": "T8",
+          "name": "stop-control",
+          "round": "实现轮",
+          "file": "s-3d2c2e8d2d__T8-stop-control-实现轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-020739d0cb",
+      "id": "session-cda094b7-f248-4773-873b-2f6cd9262495",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-11-26T13:47:36.271Z",
+      "lastFrozen": "",
+      "checkpoints": []
+    }
+  ],
+  "tasks": [
+    "T8"
+  ],
+  "files": [
+    "s-3d2c2e8d2d__T8-qa-质量轮.md",
+    "s-3d2c2e8d2d__T8-stop-control-实现轮.md"
+  ]
+}

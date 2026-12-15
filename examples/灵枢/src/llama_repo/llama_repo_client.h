@@ -193,4 +193,62 @@ GpuStack gpu_stack_from_signals(bool has_nvcc, bool has_nvidia_smi,
  */
 GpuStack detect_gpu_stack();
 
+/**
+ * @brief build/ 下待拷进 bin/ 的产物清单（纯函数：只扫文件系统，不执行进程）
+ * @details 依次尝试 VS 多配置口径 `build/bin/Release`、旧口径 `build/Release` 与
+ *          `build/bin`、`build` 根，取第一个真正含 llama-server 可执行文件的目录：
+ *          - executables：`llama-server*.exe` / `llama-server`（按文件名排序，保证可复现）
+ *          - runtime_dlls：同目录下 llama-server 真正依赖的 DLL——`llama*.dll`、
+ *            `ggml*.dll`（含 ggml-cpu/ggml-vulkan/ggml-cuda 等变体）、`mtmd*.dll`。
+ *            不含 llava* 等与本可执行文件无关的其它工具 DLL。
+ *          - output_dir：命中的输出目录（未命中为空）
+ *          缺陷修复背景：旧实现只拷 exe，导致 bin/llama-server.exe 因缺
+ *          ggml/llama/mtmd DLL 一启动即 0xC0000135（STATUS_DLL_NOT_FOUND）。
+ */
+struct LlamaBinArtifacts {
+    std::vector<std::filesystem::path> executables;   ///< llama-server 可执行文件
+    std::vector<std::filesystem::path> runtime_dlls;  ///< 同目录的 llama/ggml/mtmd DLL
+    std::filesystem::path output_dir;                 ///< 命中的构建输出目录
+};
+LlamaBinArtifacts collect_bin_artifacts(const std::filesystem::path& build_dir);
+
+/**
+ * @brief 收集 MSVC 运行库 DLL（可选步骤：取不到不算失败）
+ * @details 先看 seed_dir 内是否已有 msvcp140 系 / vcruntime140 系 DLL（部分生成器会就地放一份），
+ *          再看环境变量 VCToolsRedistDir / VCToolsInstallDir 对应的 redist 目录，最后解析
+ *          PATH 环境变量：逐个 PATH 目录只取其直接子项，MSVC 工具链目录
+ *          （VC\Tools\MSVC\<ver>\bin\Hostx64\x64 等）命中优先，其它 PATH 目录命中作替补。
+ *          redist 环境变量只在 VS 开发者命令行里才存在，普通双击启动的灵枢只能靠 PATH。
+ *          绝不去系统目录（System32 及其同级系统目录）拷 DLL——那是系统资产，拷进 bin/
+ *          反而污染；该排除由 is_system_dll_dir 在并入结果前强制实施。
+ * @param seed_dir 构建输出目录（同目录已有就一并收）
+ * @return 找到的运行库 DLL 路径（可能为空）
+ */
+std::vector<std::filesystem::path> collect_vc_runtime_dlls(
+    const std::filesystem::path& seed_dir);
+
+/**
+ * @brief 判定某目录是否为 Windows 系统目录（系统资产，禁止从中拷 DLL）
+ * @details PATH 上若没有 MSVC 工具链目录，替补桶会把 PATH 里所有命中 VC 运行库名的
+ *          目录都收进来；本机侥幸被工具链桶挡在前面，目标机则可能把 System32 那批
+ *          系统 DLL 拷进 bin/。故在并入结果前统一做本判定：目录等于 system_root，
+ *          或位于 system_root 之下（System32 / SysWOW64 / WinSxS / Wbem /
+ *          WindowsPowerShell 等全部覆盖）即判为系统目录。比较前用
+ *          weakly_canonical 规范化并转小写（Windows 路径大小写不敏感，且短名、
+ *          相对段、尾部分隔符差异都要抹平）。
+ * @param dir 待判定目录
+ * @param system_root 系统根目录（调用方传 %SystemRoot%；测试可传造假目录）
+ * @return 是系统目录返回 true；参数为空或无法规范化返回 false（宁放行不误杀）
+ */
+bool is_system_dll_dir(const std::filesystem::path& dir,
+                       const std::filesystem::path& system_root);
+
+/**
+ * @brief bin/ 下缺失的 llama-server 运行必需 DLL 名（用于 build_note 提示）
+ * @details 必需集合：ggml-base.dll / ggml.dll / llama-common.dll / llama.dll / mtmd.dll
+ *          （大小写不敏感）。未安装（bin/ 无 exe）时返回必需集合本身，调用方按需过滤。
+ */
+std::vector<std::string> missing_required_runtime_dlls(
+    const std::filesystem::path& bin_dir);
+
 } // namespace lingshu

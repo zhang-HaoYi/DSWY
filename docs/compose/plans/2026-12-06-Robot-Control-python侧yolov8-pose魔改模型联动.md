@@ -151,6 +151,13 @@
 - 接续会话 s-dbbaac550c 按流程 adopt 本方案（未重复 plan）；T4 质量轮发现致命启动崩溃（MulticastFrameSource 缺 `__enter__`/`__exit__`），经修复轮 + 修复审查轮闭环；T5 最终质量轮通过（3 项非阻塞遗留，详见 T5 检查点）。
 - T2 质量轮在原会话判「不通过」仅为验收覆盖缺口，本会话 T5 补齐 PATH 失明探针、test_python.exe 复跑、§4.1 豁免裁定；其「uv.cpp 命令拼接加引号」经质量轮裁定必要正确无回归。
 - examples 聚合目标 LNK1181 `mylib_thread.lib` 缺失判为 HEAD 69a84936 基线既存腐化（两 CMakeLists 无 git 改动、全仓无该 lib），与本任务无关，不判失败、另案处理；CMakeLists 改动时间不属 §4.6「明显久远」，不得摘除。
+- 接续会话 s-7a768d2479 返工 uv 探测 FAIL（用户 2026-12-07 23:24 实机：help 命令返回空白、env 探测① FAIL，裁定「判失败，会话移交」）：前一会话 s-dbbaac550c 的两次修复（shell 绝对路径 / uv.cpp 走 shell_w）均无效，其「四段全 PASS」结论只覆盖纯宽路径、不能外推，判定作废。本会话受控 A/B（8 次子进程，全 CREATE_NO_WINDOW）证伪「窄 _popen 与宽 _wpopen 混用致 fgetws 间歇 EOF」假设；根因定为 uv 输出捕获层在 ACP=936 下对 UTF-8 中文路径的 CRT popen/fgetws 捕获失效（子进程实际输出 3265 字节干净 ASCII 正确）。
+- 用户裁定（返工范围）：「复用是必须的，编写规范里写了且允许反哺缺陷，但 shell 的本意是单次命令直出，shell 改用管道会引入更加厚重的状态环境」→ 不改 shell.cpp/shell_w，uv.cpp 复用 comm::ProcessPipe + comm::detail::base64_encode 执行 powershell.exe -NoProfile -EncodedCommand；「先限制在 uv 里，当前只有 uv 出现问题」；「不要太频繁的弹弹床，会抢前台焦点」「不要往根目录扔垃圾」→ 探针/临时产物只落 %TEMP%，子进程启动控制个位数。
+- 超时偏离：uv() 经 ProcessPipe 的总等待上限定为 120s（有界，超时打日志返回已收到内容）而非提示的 10~15s——实现轮实测 15s 会杀死合法的 uv pip install 长命令导致包启动失败；质量轮独立复跑四段探测全 PASS 并进 GUI，裁定接受。读取阶段独立 2s 窗口、flush 窗口 50ms。
+- 遗留（非阻塞）：50ms flush 窗口在极端大量输出时可能不足（2s drain 兜底）；120s 对超长依赖下载仍可能不足；auto_discover 的 Get-Command 兜底仍走窄版 comm::shell（§3 不做项不变）；PATH 失明场景未独立覆盖（sidecar bin/UV 命中不依赖 PATH）。
+- 用户 16:00 实机复测暴露同源 bug 二号暴露点：venv_check（venv.cpp L131 走 comm::shell_w）间歇空输出 → 探测② FAIL → CORRUPT→RECREATE 误清健康 venv。用户裁定「修shell或者python的comm分支切换至管道」+ 重申「shell 本意单次命令直出不改」→ 实现轮 s-7a768d2479（T2-python-branch-processpipe）把 src/communication/python/ 分支全部 CRT popen 调用（venv_exist/venv_check/venv_run/check_python/python_run/uv）统一切 comm::ProcessPipe（新建共享辅助）；delete_venv 的 rm 子进程改 std::filesystem::remove_all。质量轮独立复跑通过（含 REUSE 不重建验收）。
+- 用户 16:27 实机复测暴露三号暴露点：package_manager.h 探测③ probe_python_version 仍走 comm::shell_w（示例侧漏网）→「取不到版本串」→ 再次误触发 CORRUPT→RECREATE 清 venv。修复轮（T2-probe3-processpipe-fix）方案 B：新建公共头 include/communication/python/process_capture.hpp（run_capture 从 src 内部 detail 头提升，示例侧可达，零第二套管道），探测③切 ProcessPipe；RECREATE 决策区分「取不到」（拒绝删 venv、报错中止，落实用户裁定「为啥要清空原有虚拟环境？没必要」）与「真不匹配」（才允许重建）。修复审查轮闭环（8 条 7 PASS + 1 非阻断注意项）。用户人工验收通过（2026-12-08）。
+- 至此 python 侧 CRT popen/shell_w 捕获层全部清零：库内仅剩 uv.cpp Get-Command 兜底（§3 不做项）与非 Win 分支；package_manager.h 内 comm::shell 仅存于注释。
 
 ## 8. 检查点索引
 
@@ -159,3 +166,7 @@
 - [s-dbbaac550c] T4-yolov8-pose-node-质量轮 / 修复轮 / 修复审查轮、T5-final-quality-质量轮 → C:\Users\QQ302\AppData\Local\Temp\dsh-checkpoints\s-dbbaac550c\（收尾时经 handoff 合并进上述载体）
 - [s-dbbaac550c] T1–T5 全部质量结论：T1/T2/T3 通过（采信前驱），T4 修复审查通过，T5 最终通过（3 项非阻塞遗留）
 - [s-dbbaac550c] 固化全部任务 → E:\文档\work_space\C++\My_lib\docs\compose\checkpoints\s-44fa8b5bcb（本次 4 个文件，载体共 11 个）
+- [s-dbbaac550c] 固化全部任务 → E:\文档\work_space\C++\My_lib\docs\compose\checkpoints\s-dbbaac550c（本次 3 个文件，载体共 3 个）
+- [s-7a768d2479] T2-uv-rootcause-repro-实现轮 / T2-uv-probe2-实现轮（受控 A/B 根因坐实 + ProcessPipe 可行性）/ T2-uv-processpipe-reuse-实现轮 / T2-uv-processpipe-reuse-质量轮（总判定通过，四段探测全 PASS）→ C:\Users\QQ302\AppData\Local\Temp\dsh-checkpoints\s-7a768d2479\
+- [s-7a768d2479] 返工结论：uv.cpp 复用 comm::ProcessPipe 修复输出捕获层（SHA256 907B48BF…），构建 exit 0、端到端 rocore --run yolov8-pose 探测①~④ 全 PASS 进 GUI；前序 s-dbbaac550c 的 uv-shellw 修复判定作废
+- [s-7a768d2479] 固化全部任务 → E:\文档\work_space\C++\My_lib\docs\compose\checkpoints\s-dbbaac550c（本次 4 个文件，载体共 7 个）

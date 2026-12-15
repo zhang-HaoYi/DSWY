@@ -211,6 +211,10 @@ std::string Registry::snapshot() const {
 
     json ops = json::array();
     for (const auto& [key, d] : operators_) {
+        // T3：operator 级开关（语义同 ParamSpec::snapshot_visible）——只影响快照/
+        // 编译缓存版本，不改变既有 IR 的编译结果。pose_head 整条描述（ports/params/
+        // has_shape_fn/backends…）都不进快照，故既有 plan_hash 台账不变。
+        if (!d.snapshot_visible) continue;
         json o;
         o["op_key"] = key;
         o["version"] = d.version;
@@ -295,6 +299,14 @@ std::string Registry::snapshot() const {
     if (!onnx_rules_.empty()) {
         json onnx_rules = json::array();
         for (const auto& [key, r] : onnx_rules_) {
+            // T3：算子级 snapshot_visible=false 同样覆盖它的图级展开规则——
+            // onnx_expand 规则只服务「该算子能否被前端发射」的存在性闸门
+            // （frontend_onnx.cpp 的 check_expand_rules），不参与既有 IR 的编译；
+            // 规则若进快照会改变 rule_set_version，从而破坏既有 5 个 plan_hash 台账
+            // （pose_head 的规则与算子契约同源登记，见 lower.cpp 的
+            //  ensure_builtin_registered）。
+            auto op_it = operators_.find(key);
+            if (op_it != operators_.end() && !op_it->second.snapshot_visible) continue;
             json o;
             o["name"] = r.name;
             o["internal_op"] = key;
@@ -304,7 +316,11 @@ std::string Registry::snapshot() const {
             o["expander"] = r.expander;
             onnx_rules.push_back(o);
         }
-        root["onnx_expand_rules"] = onnx_rules;
+        // 全部规则都被 operator 级开关隐藏时**不输出该段**（与「未登记任何规则」
+        // 的既有快照逐字节一致——否则空的 onnx_expand_rules 数组仍会改变
+        // rule_set_version，破坏 dc1972e3b1876bbb / 9e329b572655bcbb 等无 ONNX 规则
+        // 注册表的台账）。
+        if (!onnx_rules.empty()) root["onnx_expand_rules"] = onnx_rules;
     }
 
     json kinds = json::array();

@@ -1,0 +1,21 @@
+# command: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe" --run realsense_camera_node --ready-ms 6000 --smoke 600
+# captured: 2026-12-03T23:20:08+08:00
+# exit code: 1
+# elapsed: 3.2732476 s
+# ---- process list BEFORE ----
+# ---- output ----
+[27724] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[23:20:03.796] [INF] Robot Control 主程序 T5 启动（rocore）
+[23:20:03.796] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[23:20:03.796] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[23:20:03.796] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[23:20:03.796] [INF] [run] 存活探测窗口: 6000ms
+[23:20:03.797] [INF] [run] 启动顺序（子先父后）: realsense_camera_node
+[23:20:03.797] [INF] [run] 命令行 [realsense_camera_node]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense_camera_node.exe"
+[23:20:03.829] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): realsense_camera_node pid=36692
+[23:20:05.925] [INF] [run] ready 判定 [失败]: 包 realsense_camera_node pid=36692 提前退出 exit_code=1
+[23:20:05.926] [INF] [run] 启动失败 [realsense_camera_node]: 存活探测失败: 包 realsense_camera_node 在启动后 6000ms 内提前退出（exit_code=1，GetLastError=0）
+[23:20:05.926] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+[27724] [32m|INF|[37m<uid_manager> 析构
+[0m
+# ---- process list AFTER (2s later, 应为空) ----

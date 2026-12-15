@@ -1,0 +1,18 @@
+# run3_t4_45 T3 门⑫ realsense 设备索引越界 → 非零退出
+# CMD (cwd = build\bin\Release\Robot Control\package\realsense_camera_node):
+#   .\realsense_camera_node.exe --device 9 --duration 5
+# EXITCODE: 1
+
+[15:25:14.714] [INF] realsense_camera_node 启动 device=9 serial=(未指定) fps=30 stride=8 rate=10.0Hz image_rate=5.0Hz max_range=8.0m duration=5s
+[15:25:14.716] [INF] 配置: 已加载 config/robot_control.json
+[15:25:14.717] [INF] 组播: 239.255.42.97:14550
+[15:25:14.718] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_realsense
+[2324] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[15:25:14.746] [INF] 线程池已初始化 (runtime::get_pool().init())
+[15:25:15.221] [INF] [enumerate] 可见 RealSense 设备 1 台: [0]109622072395
+[15:25:15.223] [ERR] 设备索引越界: --device 9（可见设备 1 台，索引范围 0..0）
+[0m
+
+--- 判定 ---
+门⑫ 前半 PASS：`[enumerate] 可见 RealSense 设备 1 台: [0]109622072395` 后 `[ERR] 设备索引越界: --device 9（可见设备 1 台，索引范围 0..0）`，exit 1。
+

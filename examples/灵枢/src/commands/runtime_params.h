@@ -23,6 +23,8 @@ namespace lingshu {
 
 /// context_length 内置缺省（也是「未显式 --set」的哨兵值）
 inline constexpr int kDefaultContextTokens = 4096;
+/// 上下文 token 防御上限（与 build_server_extra_args 的 --ctx-size 取值区间一致）
+inline constexpr int kMaxContextTokens = 1048576;
 /// 字符预算对上下文 token 的倍率：UTF-8 中文偏保守估算（1 字约 3 字节、
 /// 约 1~2 字/token，取 1.5 字节/token 的低端以免挤压生成余量）
 inline constexpr int kHistoryBytesPerTokenNumerator = 3;

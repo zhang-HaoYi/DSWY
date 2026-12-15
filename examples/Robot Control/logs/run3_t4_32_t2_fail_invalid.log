@@ -1,0 +1,10 @@
+# command: rocore.exe --help .venv
+# captured: 2026-12-06 15:16:41
+[procs:before] none
+--- STDOUT (3 lines) ---
+[40888] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[15:16:42.384] [INF] --help 包无效（request.json 缺失或未通过 D2 校验）: .venv
+[40888] [32m|INF|[37m<uid_manager> 析构
+--- STDERR (0 lines) ---
+--- EXITCODE: 1 ---
+[procs:after] none

@@ -771,7 +771,7 @@ DEBUG_TEST(host_merge, dx12_second_logical_swapchain_via_factory_backfill) {
 //    上下文))——dx12_submitter 直绑 hostedDx12Context 自建的 DIRECT/COMPUTE/
 //    COPY 三硬件队列（每逻辑上下文一条），不同于③的 gl_submitter 软通道。
 //    名实判据：① submitter->direct_queue() == 宿主上下文 get_command_queue()
-//    ② submit_recorder 被拒（DX 硬通道语义，软实现才接受）——断言压测确实
+//    ② submit_recorder 接受并真翻译（C13 契约翻转）——断言压测确实
 //    经由宿主硬件通道。
 // ==============================================================================
 DEBUG_TEST(host_submit, hosted_dx12_hw_channel_multithreaded_batch_stress) {
@@ -810,8 +810,9 @@ DEBUG_TEST(host_submit, hosted_dx12_hw_channel_multithreaded_batch_stress) {
     }
 
     // 通道 = 宿主逻辑上下文的三硬件队列（dx12_submitter 构造时绑定上下文）
-    rhi::command_queue q1(std::make_unique<rhi::directx12::dx12_submitter>(d1));
-    rhi::command_queue q2(std::make_unique<rhi::directx12::dx12_submitter>(d2));
+    // T1：在飞容量取 1024 ≥压测总批数，保证 800 批全部真实成功（不靠放宽计数）
+    rhi::command_queue q1(std::make_unique<rhi::directx12::dx12_submitter>(d1, 1024));
+    rhi::command_queue q2(std::make_unique<rhi::directx12::dx12_submitter>(d2, 1024));
 
     // 名实判据①：通道底层 = 各自宿主上下文的 DIRECT 硬件队列（且互不相同）
     auto* s1 = dynamic_cast<rhi::directx12::dx12_submitter*>(q1.get_submitter());
@@ -822,18 +823,27 @@ DEBUG_TEST(host_submit, hosted_dx12_hw_channel_multithreaded_batch_stress) {
         DEBUG_EXPECT_TRUE(s2->direct_queue() == d2->get_command_queue());
         DEBUG_EXPECT_TRUE(s1->direct_queue() != s2->direct_queue());
     }
-    // 名实判据②：DX 硬通道拒绝录制器直投（软实现 gl_submitter 才接受）
+    // 名实判据②（T1 契约变更，C13）：DX 硬通道**接受**录制器直投并真翻译 + 真提交
+    // （旧桩 submit_recorder 恒 false、try_dequeue 恒空；submitter 双侧真实化后必须翻转）。
+    // 批内 dispatch 未绑定计算 PSO ⇒ 按 D3D12 非法调用规则跳过发射（见 README 对照表），
+    // 但批次本身已 ExecuteCommandLists + Signal 到 COMPUTE 硬件队列并登记在飞。
     {
         rhi::command_recorder probe;
         probe.begin();
         probe.record_dispatch(1, 1, 1);
         probe.end();
-        DEBUG_EXPECT_FALSE(q1.submit_recorder(probe, "dx_channel_probe"));
+        DEBUG_EXPECT_TRUE(q1.submit_recorder(probe, "dx_channel_probe"));
+        q1.wait_all();
+        auto probe_batch = q1.try_dequeue();
+        DEBUG_EXPECT_TRUE(probe_batch.has_value());   // 在飞登记可取回（旧桩恒空）
+        if (probe_batch) {
+            DEBUG_EXPECT_TRUE(probe_batch->label == "dx_channel_probe");
+        }
     }
 
     // —— 压测：4 线程 × 200 批 = 800 批，交替写入两条宿主通道（DX 硬通道
-    //    submit 登记批次计数；GPU 执行走三队列原语，本用例目标是通道并发
-    //    提交的线程安全与两条通道的统计隔离）——
+    //    submit = 真翻译 + ExecuteCommandLists + Signal 并登记在飞；本用例目标是
+    //    通道并发提交的线程安全与两条通道的统计隔离）——
     constexpr int k_threads = 4;
     constexpr int k_per_thread = 200;
     std::atomic<int> submitted{0};
@@ -862,16 +872,32 @@ DEBUG_TEST(host_submit, hosted_dx12_hw_channel_multithreaded_batch_stress) {
     const auto st2 = q2.get_statistics();
     const int expect_total = k_threads * k_per_thread;
     DEBUG_EXPECT_EQ(submitted.load(), expect_total);
+    // T1：判据② 的探针批（q1 提交 1 批）也计入 total_submitted ⇒ 总提交 = 压测 800 + 探针 1
+    constexpr int k_probe_batches = 1;
     DEBUG_EXPECT_EQ(static_cast<int>(st1.total_submitted + st2.total_submitted),
-                    expect_total);
+                    expect_total + k_probe_batches);
     DEBUG_EXPECT_GT(st1.total_submitted, uint64_t{0});   // 双通道各自非空
     DEBUG_EXPECT_GT(st2.total_submitted, uint64_t{0});
-    DEBUG_EXPECT_EQ(st1.pending_count, size_t{0});       // DX 硬通道无 CPU 排队
-    DEBUG_EXPECT_EQ(st2.pending_count, size_t{0});
+    // T1 在飞登记口径：DX 硬通道无「取回再执行」语义，submit 即上 GPU；未归档前
+    // pending + 已出队 == 已提交（判据② 已出队 1 批）。旧桩断言 pending==0 已作废。
+    DEBUG_EXPECT_EQ(static_cast<uint64_t>(st1.pending_count) + st1.total_executed,
+                    st1.total_submitted);
+    DEBUG_EXPECT_EQ(static_cast<uint64_t>(st2.pending_count) + st2.total_executed,
+                    st2.total_submitted);
 
-    // 经宿主通道收尾：wait_all → 宿主上下文 wait_for_gpu（DIRECT fence 归零）
+    // 经宿主通道收尾：wait_all → 自持 fence 全值完成（GPU 侧消化全部已提交批次）
     q1.wait_all();
     q2.wait_all();
+
+    // T1：排空后 pending 必须归零（wait_dequeue 归档语义保留），且每批都被归档
+    while (auto b1 = q1.wait_dequeue()) { (void)b1; }
+    while (auto b2 = q2.wait_dequeue()) { (void)b2; }
+    DEBUG_EXPECT_EQ(q1.get_pending_count(), size_t{0});
+    DEBUG_EXPECT_EQ(q2.get_pending_count(), size_t{0});
+    const auto st1_done = q1.get_statistics();
+    const auto st2_done = q2.get_statistics();
+    DEBUG_EXPECT_EQ(st1_done.total_executed, st1_done.total_submitted);
+    DEBUG_EXPECT_EQ(st2_done.total_executed, st2_done.total_submitted);
 
     c2->shutdown();
     DEBUG_EXPECT_EQ(contextHost::ref_count_of(c1.get()), size_t{1});

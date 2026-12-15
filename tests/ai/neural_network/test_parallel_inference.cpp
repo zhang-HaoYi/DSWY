@@ -36,8 +36,14 @@
 // 与块执行器观测面（get_intraop_op_stats）
 #include "AI/neural_network/core/intraop_parallel.h"
 #include "AI/neural_network/core/intraop_scheduler.h"
+// T8 / S1-b：continuation 观测面（get_intraop_continuation_stats）
+#include "AI/neural_network/core/intraop_continuation.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/registry/builtin_registry.h"
+// t4 修复轮：测试装置专用的「确定耗时 conv2d」子类（继承 Conv2dOperator）
+#include "AI/neural_network/operators/conv2d_operator.h"
+// t4 修复轮：测试装置专用的「确定性耗时」直通算子需要向注册表登记一次
+#include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/versioning/checkpoint_io.h"
 
 #include "runtime/thread_pool.hpp"
@@ -52,6 +58,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -82,7 +90,61 @@ constexpr size_t kInputW = 48;
 constexpr int kNumClasses = 4;
 constexpr int kRegMax = 4;
 
-NetworkConfig make_detect_graph() {
+// ==============================================================================
+// t4 修复轮：测试装置专用「确定性耗时」源算子（**只为测试装置服务，不进生产图**）
+//
+// 为什么需要它（问题本体，质量轮 E17）：t4 的两条断言
+//   AsyncParallelEngine::stats().peak_concurrent            >= 2
+//   ParallelInferenceEngine::stats().peak_concurrent_frames >= 2
+// 要求「3 帧真的在引擎内同时推进」。而 async_parallel_engine.cpp 的 T7 错峰派发把相邻
+// 两次派发的间隔压到 `service_est_ms_ / max_inflight`（本用例 max_inflight=3）：
+// 当单帧服务时长 s 趋近 0（未打桩的合成小图 ≈ 数毫秒）时，派发间隔 s/3 同样趋近 0，
+// 于是「第 1 帧在第 2 帧被派发之前就已经算完」成了竞态 ⇒ executing_ 回落 ⇒ 帧级峰值偶发 1。
+// 这是**测试装置**（极短服务时长）与错峰基线的耦合，不是引擎缺陷：生产里 s 是数百 ms，
+// s/3 ≪ s，三帧必然重叠。
+//
+// 修复（只动测试装置，不改任何生产派发/并发语义）：把 t4 那份图的**源算子**换成下面这个
+// 带确定耗时的 conv2d 子类，使单帧服务时长 s 成为一个与错峰基线可比较的已知量：
+//   s ≈ kSlowOpMs = 300ms，派发间隔 ≈ s/3 = 100ms
+//   ⇒ 第 2、3 帧必然在第 1 帧仍在飞时被派发 ⇒ 峰值 ≥ 2 是结构性事实。
+// 逐处余量论证写在 t4 用例体内的「确定性论证」段（最紧的一处仍有 ≥150ms 余量）。
+//
+// 为什么继承 Conv2dOperator 而不是写一个直通算子：t4 的图是 make_detect_graph()，
+// 它的 detect_head 需要 24×24 / 12×12 两档特征图；继承既保住形状契约（继续走真实
+// 卷积），又只需在真实前向之外**多加**一段可控等待——数值仍由真实算子产生，
+// 不会因为「换了算子」而让 t4 的其余断言（result.ok / 交付 frame_id）失真。
+// ==============================================================================
+constexpr int kSlowOpMs = 300;
+
+class slow_conv2d_operator : public operators::Conv2dOperator {
+public:
+    mylib::result<Tensor> forward(const Tensor& input) override {
+        auto r = operators::Conv2dOperator::forward(input);
+        // 等待放在真实卷积之后（不是在之前）：本用例只观测「帧在引擎内同时在飞」，
+        // 与数值/顺序无关；放在之后再睡，仍能得到「派发→完成 ≈ 真实计算 + 300ms」。
+        std::this_thread::sleep_for(std::chrono::milliseconds(kSlowOpMs));
+        return r;
+    }
+
+    std::string type() const override { return "test_slow_conv2d"; }
+};
+
+// 幂等注册（重复注册返回 already_exists，属预期）
+void ensure_slow_op_registered() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        (void)registry::OperatorRegistry::register_operator(
+            "test_slow_conv2d",
+            []() -> std::unique_ptr<OperatorBase> {
+                return std::make_unique<slow_conv2d_operator>();
+            });
+    });
+}
+
+// @param source_type 源算子（无入边、直接吃 input 的那个节点）的类型名。
+//   缺省 "conv2d" ⇒ 与历史逐字相同的图。t4 传 "test_slow_conv2d"：同一张图的**同一处**
+//   换成带确定耗时的子类，用于把单帧服务时长钉成与错峰派发基线可比较的量（见上方注释）。
+NetworkConfig make_detect_graph(const std::string& source_type = "conv2d") {
     NetworkConfig cfg;
     cfg.name = "v2_parity_graph";
     cfg.version = "1.0";
@@ -90,7 +152,7 @@ NetworkConfig make_detect_graph() {
     cfg.operator_fusion = false;
 
     OperatorConfig a;
-    a.type = "conv2d";
+    a.type = source_type;
     a.name = "conv_a";
     a.params["in_channels"] = static_cast<int>(kInputChannels);
     a.params["out_channels"] = 16;
@@ -547,10 +609,29 @@ DEBUG_TEST_F(parallel_inference_fixture, t3_interop_degradation_and_intraop_effe
 // ==============================================================================
 
 DEBUG_TEST_F(parallel_inference_fixture, t4_async_parallel_keeps_v2_concurrent) {
-    const NetworkConfig cfg = make_detect_graph();
+    // 修 t4 的 flaky（质量轮 E17）：给本用例的**源算子**换成带确定耗时的子类。
+    // 断言本身（`peak_concurrent >= 2` / `peak_concurrent_frames >= 2`）与用例结构均未改动。
+    ensure_slow_op_registered();
+    const NetworkConfig cfg = make_detect_graph("test_slow_conv2d");
     const PostProcessConfig post = make_detect_post_config();
 
-    // ── V2 臂：3 帧在途，peak_concurrent 应 ≥2（并发不被压到 1）──
+    // ── 「为什么 3 帧必然重叠」的确定性论证（本用例的全部前提都在这里）─────────
+    // 记单帧服务时长 s（= 派发→execute_frame_ 收尾记账，见 async_parallel_engine.cpp
+    // 的 `service_est_ms_` 取样点）。slow_conv2d 在真实卷积之后无条件 sleep
+    // kSlowOpMs=300ms ⇒ **s ≥ 300ms 对每一帧都成立**（与调度负载无关）。
+    //
+    // 错峰派发的间隔 = service_est / max_inflight（max_inflight=3）：
+    //   · 首帧完成前：估计未知 ⇒ 用 bootstrap 先验 kBootstrapServiceMs=450ms ⇒ 间隔 150ms
+    //   · 首帧完成后：估计 = 实测样本 ≥ 300ms（EMA 只会在 [300ms, …] 内平滑）⇒ 间隔 ≥ 100ms
+    // ⇒ **任何两次相邻派发的间隔 ≤ 150ms**（上界，与负载无关）。
+    //
+    // 于是第 2 帧最迟在「第 1 帧派发后 150ms」被派发，而第 1 帧最早也要 300ms 才收尾
+    // ⇒ 两者在引擎内重叠的窗口 ≥ 150ms。要破坏这个结论，调度抖动必须把派发线程的
+    // `wait_until` 唤醒推迟 >150ms（或让单帧凭空提前 150ms 完成），这在实测抖动
+    // 量级（毫秒）上不成立 ⇒ `peak_concurrent >= 2` 是结构性事实，不是概率事件。
+    // 另：3 次提交时 in_flight 依次为 0/1/2 < max_inflight=3 ⇒ 一帧都不会被「丢最旧」
+    // 丢掉（否则重叠的前提就不成立了），紧随其后的 6 次取结果保证 6 帧全部交付。
+    // ─────────────────────────────────────────────────────────────────────────
     auto v2 = std::make_unique<ParallelInferenceEngine>(
         ParallelInferenceEngine::Options{4, 4, true});
     auto* v2_raw = v2.get();
@@ -579,6 +660,7 @@ DEBUG_TEST_F(parallel_inference_fixture, t4_async_parallel_keeps_v2_concurrent) 
         }
         DEBUG_EXPECT_EQ(delivered, 6);
         const auto ast = async.stats();
+        // 未放宽：仍要求峰值 ≥2（见上方确定性论证：慢源算子使重叠成为结构性事实）
         DEBUG_EXPECT_TRUE(ast.peak_concurrent >= 2);  // 未被压成串行
         DEBUG_EXPECT_LE(ast.peak_concurrent, static_cast<size_t>(3));
         const auto vst = v2_raw->stats();
@@ -1064,9 +1146,1059 @@ DEBUG_TEST_F(parallel_inference_fixture, t9_v1_v2_outputs_memcmp_identical) {
     std::filesystem::remove(ckpt, ec);
 }
 
+// ==============================================================================
+// T8 / S1-b：continuation（叶子 conv2d 异步块执行）
+//   本用例是**新路径唯一的自动化覆盖**：continuation 缺省关闭（灰度），其他用例
+//   全部走同步路径 ⇒ 若只跑既有用例，新代码一行都不会被执行。
+//
+//   三条断言口径（对应方案 §6.6 / §6.5 质量门）：
+//   ① 异步真的发生了：`continuation_nodes > 0` 且 `continuation_blocks >= 2`；
+//   ② 位级不变：V1 与 V2(continuation 开) 的原始输出 memcmp 逐字节相同 —— 这是
+//      「continuation 不改变数值结果」的硬证据（块划分只改「谁算哪段」）；
+//   ③ 退同步不丢节点：`in_pool_task` 闸 / 拿不到额度时节点仍必须算完（用「输出
+//      与同步路径一致」间接证明，帧不挂起本身就是不丢节点的证据）。
+// ==============================================================================
+
+DEBUG_TEST_F(parallel_inference_fixture, t10_continuation_leaf_conv2d) {
+    DEBUG_EXPECT_TRUE(ensure_pool());
+
+    // 两节点链（conv1 → conv2）都是 conv2d，conv2 是叶子 ⇒ 单输入 + 叶子 + CPU
+    const NetworkConfig cfg = make_t4d_chain_graph();
+
+    // ── V2（continuation 开）：先建、填确定性权重、存检查点 ──
+    ParallelInferenceEngine::Options opts;
+    opts.enable_intraop_continuation = true;
+    opts.enable_interop = true;
+    ParallelInferenceEngine v2(opts);
+    DEBUG_EXPECT_TRUE(v2.build_dag(cfg).ok());
+    PostProcessConfig pc;
+    pc.decoder = "none";
+    v2.set_postprocess_config(pc);
+    fill_deterministic_weights(v2);
+
+    const std::string ckpt = temp_checkpoint_path();
+    DEBUG_EXPECT_TRUE(CheckpointIO::save(v2.operators(), ckpt).ok());
+
+    // ── V1：同配置 + 同一份权重（逐字节相同）──
+    InferenceEngine v1;
+    DEBUG_EXPECT_TRUE(v1.build_dag(cfg).ok());
+    v1.set_postprocess_config(pc);
+    DEBUG_EXPECT_TRUE(v1.load(ckpt).ok());
+
+    // 决策器冷启动会先跑「单线程探针」（1 次/算子/进程）⇒ 先喂足样本，让 conv2d
+    // 在第一次调用就判并行。样本给「单位成本很贵 + 加速比很好」，绕开探针与闸门。
+    core::reset_intraop_sched_stats();
+    core::reset_intraop_continuation_stats();
+    core::feed_work_sample(core::intraop_op_kind::conv2d, 1000, 2000000);   // 2ms/1000 单位
+    core::feed_speedup_sample(core::intraop_op_kind::conv2d, 4.0);
+    for (int i = 0; i < 4; ++i) {
+        core::feed_speedup_sample(core::intraop_op_kind::conv2d, 4.0);
+    }
+
+    // 预热一次（探针 / 冷启动池唤醒），再取正式结果
+    const Tensor input = make_t4d_input(91u);
+    auto warm = v2.predict(input);
+    DEBUG_EXPECT_TRUE(warm.ok() && warm.value().ok);
+
+    const auto cont0 = core::get_intraop_continuation_stats();
+    auto r2 = v2.predict(input);
+    auto r1 = v1.predict(input);
+    DEBUG_EXPECT_TRUE(r1.ok() && r1.value().ok);
+    DEBUG_EXPECT_TRUE(r2.ok() && r2.value().ok);
+
+    // ── ① 异步真的发生了 ──
+    const auto cont = core::get_intraop_continuation_stats();
+    const auto st = v2.stats();
+    print(MES::_inf,
+          "<test_parallel_inference> T10 continuation：引擎 continuation_nodes={} "
+          "blocks={} fallbacks={} inline={}；全局 submissions={} blocked(in_pool={} "
+          "pool_uninit={} no_quota={}) peak_inflight={} peak_granted={} "
+          "peak_sections={}",
+          static_cast<unsigned long long>(st.continuation_nodes),
+          static_cast<unsigned long long>(st.continuation_blocks),
+          static_cast<unsigned long long>(st.continuation_fallbacks),
+          static_cast<unsigned long long>(st.continuation_inline),
+          static_cast<unsigned long long>(cont.submissions),
+          static_cast<unsigned long long>(cont.blocked_in_pool),
+          static_cast<unsigned long long>(cont.blocked_pool_uninit),
+          static_cast<unsigned long long>(cont.blocked_no_quota),
+          cont.peak_inflight, cont.peak_granted, cont.peak_parallel_sections);
+    (void)cont0;
+    DEBUG_EXPECT_GT(st.continuation_nodes, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_GE(st.continuation_blocks, static_cast<uint64_t>(2));
+    // C6：在飞块数峰值不得超过 cap = 池线程数 − 1
+    const int threads = static_cast<int>(::runtime::get_pool().core_threads());
+    DEBUG_EXPECT_LE(cont.peak_inflight, (threads > 1) ? threads - 1 : 1);
+    // 防线 2 绝不能在「驱动线程不是池任务」时触发
+    DEBUG_EXPECT_EQ(cont.blocked_in_pool, static_cast<uint64_t>(0));
+
+    // ── ② 位级不变（memcmp）──
+    DEBUG_EXPECT_TRUE(r1.value().outputs.size() == r2.value().outputs.size());
+    size_t cmp_elems = 0;
+    size_t cmp_fail = 0;
+    float worst = 0.0f;
+    for (size_t o = 0; o < r1.value().outputs.size() && o < r2.value().outputs.size(); ++o) {
+        const Tensor& a = r1.value().outputs[o];
+        const Tensor& b = r2.value().outputs[o];
+        DEBUG_EXPECT_TRUE(a.size() == b.size());
+        if (a.size() != b.size() || a.size() == 0) continue;
+        cmp_elems += a.size();
+        if (std::memcmp(static_cast<const void*>(a.data()),
+                        static_cast<const void*>(b.data()),
+                        a.size() * sizeof(float)) != 0) {
+            ++cmp_fail;
+        }
+        float d = 0.0f;
+        if (max_abs_diff(a, b, d)) worst = std::max(worst, d);
+    }
+    DEBUG_EXPECT_GT(cmp_elems, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(cmp_fail, static_cast<size_t>(0));   // continuation 不改数值结果
+
+    print(MES::_inf,
+          "<test_parallel_inference> T10 逐位对拍（V1 同步 vs V2 continuation）："
+          "memcmp_fail={} elems={} max_abs_diff={:.3e}",
+          cmp_fail, cmp_elems, static_cast<double>(worst));
+
+    // ── ③ 关闭 Option 时不走 continuation（灰度开关有效）──
+    ParallelInferenceEngine v2_off;   // 缺省 enable_intraop_continuation = false
+    DEBUG_EXPECT_TRUE(v2_off.build_dag(cfg).ok());
+    v2_off.set_postprocess_config(pc);
+    DEBUG_EXPECT_TRUE(v2_off.load(ckpt).ok());
+    const auto off0 = v2_off.stats();
+    auto r_off = v2_off.predict(input);
+    DEBUG_EXPECT_TRUE(r_off.ok() && r_off.value().ok);
+    DEBUG_EXPECT_EQ(v2_off.stats().continuation_nodes, off0.continuation_nodes);
+    DEBUG_EXPECT_EQ(v2_off.stats().continuation_nodes, static_cast<uint64_t>(0));
+
+    std::error_code ec;
+    std::filesystem::remove(ckpt, ec);
+}
+
+// ==============================================================================
+// T8 / S1-b **修复轮**：P0-1 / P0-2 / P0-3 / P0-4 的自动化证据
+//
+// 四类断言口径（对应质量轮工单与用户裁定）：
+//   ① P0-1：额度必须归还 —— 收妥后 `inflight_now == 0 && sections_now == 0`，
+//      且「连续多帧都能拿到授予」（旧实现只生效一次，第二帧就 no_quota）；
+//   ② P0-3：`granted < want` 时**不得截断输出** —— 位级对拍（memcmp）比同步路径；
+//   ③ 跨帧公平：`others > 0` 分支**真的执行过**（`split_grants > 0`），并采到每帧
+//      实际拿到块数的分布（`granted_hist`）。只证单帧 `sections==1` 不算通过；
+//   ④ P0-4：真实 37 节点图（office 配置）上 continuation 确实被激活。
+//
+// 说明：本组用例**不采任何计时**、不产出任何加速比数字（机器不空闲，明令禁止）。
+// ==============================================================================
+
+namespace {
+
+// 单输入 + 单下游的 conv2d 链：让 continuation 在**宽松判据**下可触发。
+//   input → conv_a → conv_b → conv_c → conv_d（末节点零下游）
+// 中间节点各有一个下游 ⇒ 旧「叶子」判据下它们全部走同步；放宽后应全部可触发。
+NetworkConfig make_cont_chain_graph(int layers, size_t hw,
+                                    size_t in_ch, size_t out_ch) {
+    NetworkConfig cfg;
+    cfg.name = "t8_cont_chain";
+    cfg.version = "1.0";
+    cfg.operator_fusion = false;
+
+    std::string prev;
+    for (int i = 0; i < layers; ++i) {
+        const std::string nm = "c" + std::to_string(i);
+        OperatorConfig op;
+        op.type = "conv2d";
+        op.name = nm;
+        op.params["in_channels"] = static_cast<int>(i == 0 ? in_ch : out_ch);
+        op.params["out_channels"] = static_cast<int>(out_ch);
+        op.params["kernel_size"] = 3;
+        op.params["stride"] = 1;
+        op.params["padding"] = 1;
+        cfg.operators.push_back(op);
+        if (!prev.empty()) cfg.connections.push_back({prev, nm, 0});
+        prev = nm;
+    }
+    (void)hw;
+    return cfg;
+}
+
+// 确定性输入（1×C×hw×hw）
+Tensor make_cont_input(size_t c, size_t hw, uint32_t seed) {
+    uint32_t s = seed * 2654435761u + 11u;
+    std::vector<float> data(c * hw * hw);
+    for (size_t i = 0; i < data.size(); ++i) {
+        s = s * 1664525u + 1013904223u;
+        data[i] = (static_cast<float>((s >> 8) & 0xFFFF) / 65535.0f - 0.5f) * 2.0f;
+    }
+    return Tensor({1, c, hw, hw}, data);
+}
+
+// 决策器预热：喂「很贵 + 加速比很好」的样本，绕开探针与闸门（与 t10 同口径）
+void feed_conv2d_parallel_samples() {
+    core::feed_work_sample(core::intraop_op_kind::conv2d, 1000, 2000000);
+    for (int i = 0; i < 5; ++i) {
+        core::feed_speedup_sample(core::intraop_op_kind::conv2d, 4.0);
+    }
+    // 开销样本给得很小 ⇒ ⑥ 收益闸门 `save > safety × overhead` 必然通过
+    for (int i = 0; i < 5; ++i) core::feed_overhead_sample(100);
+}
+
+// 打印块数分布（跨帧公平的实测证据；只报分布，不报时间）
+void print_granted_hist(const core::intraop_continuation_stats& s, const char* tag) {
+    std::string hist;
+    for (int i = 2; i < 64; ++i) {
+        if (s.granted_hist[i] == 0) continue;
+        if (!hist.empty()) hist += " ";
+        hist += std::to_string(i) + "x" + std::to_string(s.granted_hist[i]);
+    }
+    print(MES::_inf,
+          "<test_parallel_inference> {} 块数分布：{}（split_grants={} split_limited={} "
+          "peak_sections={} inflight_now={} sections_now={} quota_released={}）",
+          tag, hist.empty() ? "(无授予)" : hist,
+          static_cast<unsigned long long>(s.split_grants),
+          static_cast<unsigned long long>(s.split_limited),
+          s.peak_parallel_sections, s.inflight_now, s.sections_now,
+          static_cast<unsigned long long>(s.quota_released));
+}
+
+} // namespace
+
+// ── ① P0-1：额度归还（不再「只生效一次」）＋ 跨帧公平 others>0 分支实测 ────────
+//
+// 为什么必须新增（质量轮铁证）：旧实现 `release_continuation_blocks` 全仓零调用，
+// 而 `g_parallel_sections` 的 +1/-1 都在那个没人调的函数里 ⇒
+//   · `g_cont_inflight` 首次授予 31 块后**永不归还** ⇒ 之后每帧 `room≈0` ⇒ no_quota；
+//   · `g_parallel_sections` 首次 +1 后永不 -1 ⇒ `others` 恒 >0 且用了旧的允许量。
+// 本用例用 **4 层链** 让同一帧内连续出现多个可触发的 conv2d（修复后 middle 节点也在
+// 判据内），再跑多帧：期望 `continuation_nodes` 随帧数**线性增长**（旧实现恒 1）。
+DEBUG_TEST_F(parallel_inference_fixture, t11_continuation_quota_returned_and_split) {
+    DEBUG_EXPECT_TRUE(ensure_pool());
+
+    // 4 层 @256：单层工作量够大（决策器判并行），但 4 层串行总算量仍在秒级内。
+    // 判据要求「单输入 + 单下游」⇒ c0..c2 各 1 个下游，c3 零下游 ⇒ 4 个全部可触发。
+    const NetworkConfig cfg = make_cont_chain_graph(/*layers=*/4, /*hw=*/256,
+                                                   /*in_ch=*/3, /*out_ch=*/24);
+
+    ParallelInferenceEngine::Options opts;
+    opts.enable_intraop_continuation = true;
+    opts.enable_interop = true;
+    opts.max_concurrent_frames = 3;
+    ParallelInferenceEngine v2(opts);
+    DEBUG_EXPECT_TRUE(v2.build_dag(cfg).ok());
+    PostProcessConfig pc;
+    pc.decoder = "none";
+    v2.set_postprocess_config(pc);
+    fill_deterministic_weights(v2);
+
+    const std::string ckpt = temp_checkpoint_path();
+    DEBUG_EXPECT_TRUE(CheckpointIO::save(v2.operators(), ckpt).ok());
+
+    InferenceEngine v1;
+    DEBUG_EXPECT_TRUE(v1.build_dag(cfg).ok());
+    v1.set_postprocess_config(pc);
+    DEBUG_EXPECT_TRUE(v1.load(ckpt).ok());
+
+    core::reset_intraop_sched_stats();
+    core::reset_intraop_continuation_stats();
+    feed_conv2d_parallel_samples();
+
+    const Tensor input = make_cont_input(3, 256, 123u);
+
+    // 预热一帧（探针 / 池唤醒），然后清零观测面重新开始计数
+    auto warm = v2.predict(input);
+    DEBUG_EXPECT_TRUE(warm.ok() && warm.value().ok);
+    core::reset_intraop_continuation_stats();
+    const uint64_t nodes_before = v2.stats().continuation_nodes;
+
+    // 连续 3 帧（同一引擎、串行调用）：旧实现只有第 1 帧能拿到额度
+    int ok_frames = 0;
+    for (int i = 0; i < 3; ++i) {
+        auto r = v2.predict(input);
+        DEBUG_EXPECT_TRUE(r.ok());
+        if (r.ok() && r.value().ok) ++ok_frames;
+    }
+    DEBUG_EXPECT_EQ(ok_frames, 3);
+
+    const auto st = v2.stats();
+    const auto cont = core::get_intraop_continuation_stats();
+    const uint64_t nodes_delta = st.continuation_nodes - nodes_before;
+
+    print(MES::_inf,
+          "<test_parallel_inference> T11 额度归还：3 帧内 continuation_nodes 增量={} "
+          "（旧实现恒 1 ⇒ 额度泄漏）；submissions={} no_quota={} inline={} "
+          "peak_inflight={} peak_granted={} peak_sections={}",
+          static_cast<unsigned long long>(nodes_delta),
+          static_cast<unsigned long long>(cont.submissions),
+          static_cast<unsigned long long>(cont.blocked_no_quota),
+          static_cast<unsigned long long>(cont.inline_blocks),
+          cont.peak_inflight, cont.peak_granted, cont.peak_parallel_sections);
+    print_granted_hist(cont, "T11");
+
+    // ── P0-1 核心断言：额度确实归还了 ──
+    // ① 3 帧里至少触发了 3 次（4 层链每帧至少 1 个 conv2d 能进并行段；旧实现恒 1）
+    DEBUG_EXPECT_GE(nodes_delta, static_cast<uint64_t>(3));
+    // ② 收妥后全局计数归零（泄漏的直接反面）
+    DEBUG_EXPECT_EQ(cont.inflight_now, 0);
+    DEBUG_EXPECT_EQ(cont.sections_now, 0);
+    // ③ 归还总量 == 授予总量（每个授予都被配对归还）
+    uint64_t granted_total = 0;
+    for (int i = 0; i < 64; ++i) {
+        granted_total += static_cast<uint64_t>(cont.granted_hist[i]) *
+                         static_cast<uint64_t>(i >= 2 ? i : 0);
+    }
+    DEBUG_EXPECT_EQ(cont.quota_released, granted_total);
+    // ④ 没有额度泄漏诊断
+    DEBUG_EXPECT_EQ(cont.quota_leaked_on_destroy, static_cast<uint64_t>(0));
+    // ⑤ C6：峰值不超过 cap
+    const int threads = static_cast<int>(::runtime::get_pool().core_threads());
+    DEBUG_EXPECT_LE(cont.peak_inflight, (threads > 1) ? threads - 1 : 1);
+
+    // ── ② 跨帧公平：多线程真并发进入并行段，采每帧实际拿到块数分布 ──
+    // 方案 §6.5 硬门：「不得以投池就天然公平为由跳过实测」。做法：3 个线程同时
+    // predict（同一引擎，帧隔离由 FrameState 保证），让 `g_parallel_sections > 1`
+    // 真的成立 ⇒ 后来的帧走 `others > 0` 的分摊分支。
+    core::reset_intraop_continuation_stats();
+    const uint64_t nodes_before_mt = v2.stats().continuation_nodes;
+
+    constexpr int kThreads = 3;
+    constexpr int kRounds = 4;
+    std::atomic<int> mt_ok{0};
+    std::atomic<int> mt_fail{0};
+    {
+        std::vector<std::thread> ths;
+        ths.reserve(kThreads);
+        std::mutex start_m;
+        std::condition_variable start_cv;
+        int ready = 0;
+        bool go = false;
+        for (int t = 0; t < kThreads; ++t) {
+            ths.emplace_back([&, t]() {
+                {
+                    std::unique_lock<std::mutex> lk(start_m);
+                    ++ready;
+                    start_cv.notify_all();
+                    start_cv.wait(lk, [&]() { return go; });
+                }
+                // 每线程一个小错位，保证三段并行段真的重叠（不是「投池就公平」的假设）
+                for (int i = 0; i < t; ++i) std::this_thread::yield();
+                for (int r = 0; r < kRounds; ++r) {
+                    auto res = v2.predict(input);
+                    if (res.ok() && res.value().ok) {
+                        mt_ok.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        mt_fail.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        {
+            std::unique_lock<std::mutex> lk(start_m);
+            start_cv.wait(lk, [&]() { return ready == kThreads; });
+            go = true;
+        }
+        start_cv.notify_all();
+        for (auto& th : ths) th.join();
+    }
+
+    const auto cont_mt = core::get_intraop_continuation_stats();
+    const uint64_t nodes_delta_mt = v2.stats().continuation_nodes - nodes_before_mt;
+    print(MES::_inf,
+          "<test_parallel_inference> T11 并发（{} 线程 × {} 轮）：ok={} fail={} "
+          "continuation_nodes 增量={} submissions={} no_quota={} peak_sections={} "
+          "split_grants={} split_limited={}",
+          kThreads, kRounds, mt_ok.load(), mt_fail.load(),
+          static_cast<unsigned long long>(nodes_delta_mt),
+          static_cast<unsigned long long>(cont_mt.submissions),
+          static_cast<unsigned long long>(cont_mt.blocked_no_quota),
+          cont_mt.peak_parallel_sections,
+          static_cast<unsigned long long>(cont_mt.split_grants),
+          static_cast<unsigned long long>(cont_mt.split_limited));
+    print_granted_hist(cont_mt, "T11-并发");
+
+    DEBUG_EXPECT_EQ(mt_fail.load(), 0);
+    DEBUG_EXPECT_EQ(mt_ok.load(), kThreads * kRounds);
+    DEBUG_EXPECT_GT(nodes_delta_mt, static_cast<uint64_t>(0));
+    // ★ 这一条是方案 §6.5 硬门的**执行证据**：`others > 0` 分支真的跑过。
+    //   只证「单帧 peak_sections == 1」不算通过（那是质量轮明确点名的反面）。
+    DEBUG_EXPECT_GT(cont_mt.split_grants, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_GE(cont_mt.peak_parallel_sections, 2);
+    // 分摊必须是**部分授予**（不重现 all-or-nothing）：至少一次拿到 < room 的块数
+    DEBUG_EXPECT_GT(cont_mt.split_limited, static_cast<uint64_t>(0));
+    // 并发结束后同样必须归零（额度不随并发残留）
+    DEBUG_EXPECT_EQ(cont_mt.inflight_now, 0);
+    DEBUG_EXPECT_EQ(cont_mt.sections_now, 0);
+    DEBUG_EXPECT_LE(cont_mt.peak_inflight, (threads > 1) ? threads - 1 : 1);
+
+    // ── ③ 位级不变：并发结果与 V1 逐位一致（continuation + 分摊不改数值）──
+    auto r1 = v1.predict(input);
+    auto r2 = v2.predict(input);
+    DEBUG_EXPECT_TRUE(r1.ok() && r2.ok());
+    if (r1.ok() && r2.ok()) {
+        size_t cmp_fail = 0;
+        size_t cmp_elems = 0;
+        for (size_t o = 0; o < r1.value().outputs.size() &&
+                           o < r2.value().outputs.size(); ++o) {
+            const Tensor& a = r1.value().outputs[o];
+            const Tensor& b = r2.value().outputs[o];
+            if (a.size() != b.size() || a.size() == 0) continue;
+            cmp_elems += a.size();
+            if (std::memcmp(static_cast<const void*>(a.data()),
+                            static_cast<const void*>(b.data()),
+                            a.size() * sizeof(float)) != 0) {
+                ++cmp_fail;
+            }
+        }
+        DEBUG_EXPECT_GT(cmp_elems, static_cast<size_t>(0));
+        DEBUG_EXPECT_EQ(cmp_fail, static_cast<size_t>(0));
+        print(MES::_inf,
+              "<test_parallel_inference> T11 位级对拍（V1 同步 vs V2 continuation，"
+              "含中间节点可触发面）：memcmp_fail={} elems={}",
+              cmp_fail, cmp_elems);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(ckpt, ec);
+}
+
+// ── ② P0-3：`granted < want` 时**不得截断输出** ────────────────────────────
+//
+// 如何稳定造出 `granted < want`：
+//   决策器给 `want`（blocks = 建议值），执行器按 `cap - g_cont_inflight - sync_busy`
+//   只授予 `granted`。用一个**占位任务**把池的核心线程占住，并用一个在飞 continuation
+//   块组把 `g_cont_inflight` 顶到 cap 附近 —— 此时 want（= 宽度上限 32 级的 hint）
+//   远大于 granted。
+//   更稳的做法（本用例采用）：先用**多个引擎同时 predict** 让首帧吃满 cap，随后本帧只
+//   能拿残值；同时把 `hint` 声明得很大（intraop_subtasks = 硬件并发）⇒ want 大。
+// 断言（这是修复的全部意义）：
+//   · 若块数口径不一致（旧实现 `ctx->blocks = want`，执行器只跑 granted 块），
+//     则末尾 `[granted, want)` 段的行单元永不计算 ⇒ 输出保持 init 的 0.0f ⇒
+//     **与 V1 逐位不同**（memcmp != 0）且数值显著偏小；
+//   · 修复后 `ctx->blocks == granted` ⇒ 全部行单元被覆盖 ⇒ memcmp == 0。
+// 为了让 `granted < want` **必然**发生，本用例在跑之前先手工把 cap 压小：
+// 用 `intraop_subtasks` 声明一个很大的 want，再让另一个引擎先占掉大部分额度。
+DEBUG_TEST_F(parallel_inference_fixture, t12_continuation_granted_less_than_want) {
+    DEBUG_EXPECT_TRUE(ensure_pool());
+    const int threads = static_cast<int>(::runtime::get_pool().core_threads());
+    const int cap = (threads > 1) ? (threads - 1) : 1;
+
+    // 两节点链 conv1 → conv2：conv2 是**非源**的末节点（源节点走 ① 分支，到不了
+    // continuation 入口；本用例必须用非源节点才能命中 ② 的入口）。
+    NetworkConfig cfg;
+    cfg.name = "t8_truncation";
+    cfg.version = "1.0";
+    cfg.operator_fusion = false;
+    OperatorConfig c0;
+    c0.type = "conv2d";
+    c0.name = "stem";
+    c0.params["in_channels"] = 3;
+    c0.params["out_channels"] = 16;
+    c0.params["kernel_size"] = 3;
+    c0.params["stride"] = 1;
+    c0.params["padding"] = 1;
+    OperatorConfig c1;
+    c1.type = "conv2d";
+    c1.name = "only";
+    c1.params["in_channels"] = 16;
+    c1.params["out_channels"] = 32;
+    c1.params["kernel_size"] = 3;
+    c1.params["stride"] = 1;
+    c1.params["padding"] = 1;
+    cfg.operators = {c0, c1};
+    cfg.connections = {{"stem", "only", 0}};
+
+    // 声明 width = 硬件并发（= want 很大），让 want 远大于可授予量
+    ParallelInferenceEngine::Options opts;
+    opts.enable_intraop_continuation = true;
+    opts.enable_interop = true;
+    opts.intraop_subtasks = 0;   // 0 = 物理并行度（= 池线程数，>= cap+1）
+    ParallelInferenceEngine v2(opts);
+    DEBUG_EXPECT_TRUE(v2.build_dag(cfg).ok());
+    PostProcessConfig pc;
+    pc.decoder = "none";
+    v2.set_postprocess_config(pc);
+    fill_deterministic_weights(v2);
+
+    const std::string ckpt = temp_checkpoint_path();
+    DEBUG_EXPECT_TRUE(CheckpointIO::save(v2.operators(), ckpt).ok());
+
+    InferenceEngine v1;
+    DEBUG_EXPECT_TRUE(v1.build_dag(cfg).ok());
+    v1.set_postprocess_config(pc);
+    DEBUG_EXPECT_TRUE(v1.load(ckpt).ok());
+
+    core::reset_intraop_sched_stats();
+    core::reset_intraop_continuation_stats();
+    feed_conv2d_parallel_samples();
+
+    // @256 单层 conv2d（3→32, k3）：units = 256 行单元，足够多块切分
+    const Tensor input = make_cont_input(3, 256, 55u);
+    auto warm = v2.predict(input);
+    DEBUG_EXPECT_TRUE(warm.ok() && warm.value().ok);
+
+    // ── 制造 `granted < want`：先占住额度，再让本节点只能拿残值 ──
+    // 做法：用 `acquire_continuation_blocks` 直接预占 cap-2 块（模拟「另一个帧/引擎
+    // 正在并行段」的状态）。本模块的授予是进程级的，故这会让随后的真实授予只剩 ~2 块，
+    // 而决策器的 want 仍是 30+ ⇒ **必然** `granted < want`。
+    // 这只是测试侧的额度占用（用同一个公开 API，不改实现），跑完立刻归还。
+    const int hog = (cap >= 4) ? (cap - 2) : 1;
+    auto hog_ledger = std::make_shared<core::intraop_quota_ledger>();
+    const int hog_got = core::acquire_continuation_blocks(hog, cap, hog_ledger);
+    DEBUG_EXPECT_GE(hog_got, 2);
+    const int expected_max_grant = cap - hog_got;
+    print(MES::_inf,
+          "<test_parallel_inference> T12 额度占用：cap={} hog_requested={} "
+          "hog_granted={} ⇒ 本节点最多只能拿 {} 块",
+          cap, hog, hog_got, expected_max_grant);
+
+    core::reset_intraop_continuation_stats();
+    auto r2 = v2.predict(input);       // continuation 被压到 granted < want
+    auto r1 = v1.predict(input);       // V1 同步基准（全行单元都算）
+
+    // 归还占位额度（否则后续用例会看到残留 —— 这正是 P0-1 要防的形态）
+    {
+        auto hog_group = std::make_shared<core::intraop_block_group>();
+        hog_group->granted.store(hog_got);
+        hog_group->quota = hog_ledger;
+        core::release_continuation_blocks(hog_group);
+    }
+
+    DEBUG_EXPECT_TRUE(r1.ok() && r1.value().ok);
+    DEBUG_EXPECT_TRUE(r2.ok() && r2.value().ok);
+
+    const auto st = v2.stats();
+    const auto cont = core::get_intraop_continuation_stats();
+    print(MES::_inf,
+          "<test_parallel_inference> T12 块数口径：continuation_nodes={} "
+          "continuation_blocks={} peak_granted={} peak_inflight={} no_quota={} "
+          "fallbacks={}（want 由决策器给，granted 被占位压小）",
+          static_cast<unsigned long long>(st.continuation_nodes),
+          static_cast<unsigned long long>(st.continuation_blocks),
+          cont.peak_granted, cont.peak_inflight,
+          static_cast<unsigned long long>(cont.blocked_no_quota),
+          static_cast<unsigned long long>(st.continuation_fallbacks));
+    print_granted_hist(cont, "T12");
+
+    // 本用例的前提：真的走成了 continuation，且真的只拿到 < want 的块数
+    DEBUG_EXPECT_GT(st.continuation_nodes, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_GT(cont.peak_granted, 1);
+    DEBUG_EXPECT_LT(cont.peak_granted, expected_max_grant + 1);
+    // ★ 核心断言：`granted < want` 也必须与 V1 逐位一致（旧实现在此截断输出）
+    size_t cmp_fail = 0;
+    size_t cmp_elems = 0;
+    float worst_zero_tail_ratio = 0.0f;
+    if (r1.ok() && r2.ok()) {
+        for (size_t o = 0; o < r1.value().outputs.size() &&
+                           o < r2.value().outputs.size(); ++o) {
+            const Tensor& a = r1.value().outputs[o];
+            const Tensor& b = r2.value().outputs[o];
+            if (a.size() != b.size() || a.size() == 0) continue;
+            cmp_elems += a.size();
+            if (std::memcmp(static_cast<const void*>(a.data()),
+                            static_cast<const void*>(b.data()),
+                            a.size() * sizeof(float)) != 0) {
+                ++cmp_fail;
+            }
+            // 额外量化「截断」形态：统计 V2 里为 0 而 V1 里非 0 的元素比例。
+            // 块数口径不一致时该段永不被写 ⇒ 保持 init 的 0.0f ⇒ 比例显著 > 0。
+            size_t zero_but_nonzero = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a.data()[i] != 0.0f && b.data()[i] == 0.0f) ++zero_but_nonzero;
+            }
+            worst_zero_tail_ratio =
+                std::max(worst_zero_tail_ratio,
+                         static_cast<float>(zero_but_nonzero) /
+                             static_cast<float>(a.size()));
+        }
+    }
+    DEBUG_EXPECT_GT(cmp_elems, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(cmp_fail, static_cast<size_t>(0));
+    DEBUG_EXPECT_FLOAT_EQ(worst_zero_tail_ratio, 0.0f, 1e-6f);
+    print(MES::_inf,
+          "<test_parallel_inference> T12 截断消除：memcmp_fail={} elems={} "
+          "V2 零而 V1 非零的比例={:.6f}（旧实现在 granted<want 时该比例为块数缺口占比）",
+          cmp_fail, static_cast<unsigned long long>(cmp_elems),
+          static_cast<double>(worst_zero_tail_ratio));
+
+    // 收妥后归零（额度寿命）
+    const auto cont_end = core::get_intraop_continuation_stats();
+    DEBUG_EXPECT_EQ(cont_end.inflight_now, 0);
+    DEBUG_EXPECT_EQ(cont_end.sections_now, 0);
+
+    std::error_code ec;
+    std::filesystem::remove(ckpt, ec);
+}
+
+// ── ③ P0-4：真实 37 节点图（office 配置）上 continuation 确实被激活 ────────────
+//
+// 为什么必须新增（质量轮铁证）：`dependents[idx].empty()` 对 office 图的每个 conv2d
+// 恒 false（conv_2..conv_7 各有一个 bn 下游，唯一 outdeg=0 是 detect）
+// ⇒ 旧判据下 continuation 在生产图上**永不激活**，S1 是死代码。
+// 本用例不改 demo（C5），直接用 `ConfigParser::parse_json` 读同一份配置构建图。
+// 权重用确定性填充（不加载 .onnx —— 本用例只验「新路径被激活且数值正确」，
+// 不需要生产权重；这也避免依赖被 .gitignore 忽略的 res/ 资产）。
+DEBUG_TEST_F(parallel_inference_fixture, t13_continuation_real_office_graph) {
+    DEBUG_EXPECT_TRUE(ensure_pool());
+
+    // 配置路径来自编译期 SOURCE_DIR（与 bench 同口径）；资产缺失时跳过（T0b 惯例：
+    // 本用例在 main 里不能返回 77，故用「读不到就明确记 SKIP 并只跑合成分支」处理）
+    const std::string cfg_path = std::string(SOURCE_DIR) +
+        "/examples/yolov8_demo/res/models/yolov8n-office-old/"
+        "yolov8n-office-old_config.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(cfg_path, ec)) {
+        print(MES::_war,
+              "<test_parallel_inference> T13 跳过：office 配置不存在（res/ 被 .gitignore "
+              "忽略）path={}", cfg_path);
+        return;
+    }
+    std::ifstream ifs(cfg_path, std::ios::binary);
+    if (!ifs) {
+        print(MES::_war, "<test_parallel_inference> T13 跳过：无法打开 {}", cfg_path);
+        return;
+    }
+    std::string text((std::istreambuf_iterator<char>(ifs)),
+                     std::istreambuf_iterator<char>());
+    auto parsed = ConfigParser::parse_json(text);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok()) return;
+    const NetworkConfig cfg = parsed.value();
+
+    // 图结构事实核对（若资产变了，本用例的前提必须显式失败而不是静默通过）
+    size_t conv_count = 0;
+    size_t detect_count = 0;
+    for (const auto& op : cfg.operators) {
+        if (op.type == "conv2d") ++conv_count;
+        if (op.type == "detect_head") ++detect_count;
+    }
+    print(MES::_inf,
+          "<test_parallel_inference> T13 office 图：节点数={} conv2d={} detect_head={}",
+          cfg.operators.size(), conv_count, detect_count);
+    DEBUG_EXPECT_EQ(cfg.operators.size(), static_cast<size_t>(37));
+    DEBUG_EXPECT_EQ(conv_count, static_cast<size_t>(7));
+    DEBUG_EXPECT_EQ(detect_count, static_cast<size_t>(1));
+
+    ParallelInferenceEngine::Options opts;
+    opts.enable_intraop_continuation = true;
+    opts.enable_interop = true;
+    opts.max_concurrent_frames = 2;
+    ParallelInferenceEngine v2(opts);
+    DEBUG_EXPECT_TRUE(v2.build_dag(cfg).ok());
+    PostProcessConfig pc;
+    pc.decoder = "none";     // 只比 raw 输出，不解码
+    v2.set_postprocess_config(pc);
+    fill_deterministic_weights(v2);
+
+    const std::string ckpt = temp_checkpoint_path();
+    DEBUG_EXPECT_TRUE(CheckpointIO::save(v2.operators(), ckpt).ok());
+
+    InferenceEngine v1;
+    DEBUG_EXPECT_TRUE(v1.build_dag(cfg).ok());
+    v1.set_postprocess_config(pc);
+    DEBUG_EXPECT_TRUE(v1.load(ckpt).ok());
+
+    // @96 小输入：37 节点图在 CPU 上跑得动（本用例只验结构与数值，不采计时）
+    const Tensor input = make_cont_input(3, 96, 2024u);
+    core::reset_intraop_sched_stats();
+    core::reset_intraop_continuation_stats();
+    feed_conv2d_parallel_samples();
+
+    auto warm = v2.predict(input);
+    DEBUG_EXPECT_TRUE(warm.ok());
+    if (!warm.ok()) return;
+    DEBUG_EXPECT_TRUE(warm.value().ok);
+
+    core::reset_intraop_continuation_stats();
+    const uint64_t nodes_before = v2.stats().continuation_nodes;
+    auto r2 = v2.predict(input);
+    auto r1 = v1.predict(input);
+    const uint64_t nodes_delta = v2.stats().continuation_nodes - nodes_before;
+
+    DEBUG_EXPECT_TRUE(r1.ok() && r1.value().ok);
+    DEBUG_EXPECT_TRUE(r2.ok() && r2.value().ok);
+
+    const auto st = v2.stats();
+    const auto cont = core::get_intraop_continuation_stats();
+    print(MES::_inf,
+          "<test_parallel_inference> T13 真实 37 节点图：continuation_nodes 增量={} "
+          "continuation_blocks={} fallbacks={} inline={} submissions={} no_quota={} "
+          "peak_granted={} peak_inflight={}",
+          static_cast<unsigned long long>(nodes_delta),
+          static_cast<unsigned long long>(st.continuation_blocks),
+          static_cast<unsigned long long>(st.continuation_fallbacks),
+          static_cast<unsigned long long>(st.continuation_inline),
+          static_cast<unsigned long long>(cont.submissions),
+          static_cast<unsigned long long>(cont.blocked_no_quota),
+          cont.peak_granted, cont.peak_inflight);
+    print_granted_hist(cont, "T13");
+
+    // ★ 本用例存在的全部意义：真实图上 continuation **被激活**
+    DEBUG_EXPECT_GT(nodes_delta, static_cast<uint64_t>(0));
+    DEBUG_EXPECT_GT(st.continuation_blocks, static_cast<uint64_t>(1));
+    // 且数值与 V1 逐位一致（激活不等于正确 —— 两条都要）
+    size_t cmp_fail = 0;
+    size_t cmp_elems = 0;
+    if (r1.ok() && r2.ok()) {
+        for (size_t o = 0; o < r1.value().outputs.size() &&
+                           o < r2.value().outputs.size(); ++o) {
+            const Tensor& a = r1.value().outputs[o];
+            const Tensor& b = r2.value().outputs[o];
+            if (a.size() != b.size() || a.size() == 0) continue;
+            cmp_elems += a.size();
+            if (std::memcmp(static_cast<const void*>(a.data()),
+                            static_cast<const void*>(b.data()),
+                            a.size() * sizeof(float)) != 0) {
+                ++cmp_fail;
+            }
+        }
+    }
+    DEBUG_EXPECT_GT(cmp_elems, static_cast<size_t>(0));
+    DEBUG_EXPECT_EQ(cmp_fail, static_cast<size_t>(0));
+    print(MES::_inf,
+          "<test_parallel_inference> T13 位级对拍（V1 同步 vs V2 continuation，"
+          "37 节点真实图）：memcmp_fail={} elems={}", cmp_fail,
+          static_cast<unsigned long long>(cmp_elems));
+
+    // 收妥后额度归零（真实图上同样闭合）
+    DEBUG_EXPECT_EQ(cont.inflight_now, 0);
+    DEBUG_EXPECT_EQ(cont.sections_now, 0);
+
+    std::error_code ec2;
+    std::filesystem::remove(ckpt, ec2);
+}
+
+// ── ④ 跨配置切引擎：额度不得串味（用户临时追加硬约束）────────────────────────
+//
+// 断言：
+//   ① 引擎 A 授予配额后销毁 ⇒ 全局余额归零（`inflight_now == 0 && sections_now == 0`）；
+//   ② 随后构造引擎 B（**换一份网络配置**）⇒ B 仍能正常拿到授予（不得因 A 的残留而
+//      `no_quota`），且 `continuation_nodes > 0`。
+// 若额度只按全局 `node idx` 归属，这台用例会以「B 起手 no_quota / A 的额度永久残留」
+// 的形态失败 —— 那正是这条约束要防的跨配置串味。
+DEBUG_TEST_F(parallel_inference_fixture, t14_continuation_quota_survives_engine_switch) {
+    DEBUG_EXPECT_TRUE(ensure_pool());
+    core::reset_intraop_sched_stats();
+    core::reset_intraop_continuation_stats();
+
+    const int threads = static_cast<int>(::runtime::get_pool().core_threads());
+    const int cap = (threads > 1) ? (threads - 1) : 1;
+
+    // 引擎 A：2 节点链（conv→conv）
+    const NetworkConfig cfg_a = make_t4d_chain_graph();
+    uint64_t a_nodes = 0;
+    {
+        ParallelInferenceEngine::Options oa;
+        oa.enable_intraop_continuation = true;
+        oa.enable_interop = true;
+        ParallelInferenceEngine a(oa);
+        DEBUG_EXPECT_TRUE(a.build_dag(cfg_a).ok());
+        PostProcessConfig pc;
+        pc.decoder = "none";
+        a.set_postprocess_config(pc);
+        fill_deterministic_weights(a);
+
+        core::reset_intraop_sched_stats();
+        feed_conv2d_parallel_samples();
+        const Tensor in_a = make_t4d_input(7u);
+        auto w = a.predict(in_a);
+        DEBUG_EXPECT_TRUE(w.ok() && w.value().ok);
+        auto r = a.predict(in_a);
+        DEBUG_EXPECT_TRUE(r.ok() && r.value().ok);
+        a_nodes = a.stats().continuation_nodes;
+        print(MES::_inf,
+              "<test_parallel_inference> T14 引擎 A（2 节点链）continuation_nodes={}",
+              static_cast<unsigned long long>(a_nodes));
+    }   // ← A 在此销毁（析构里做额度闭合）
+
+    const auto after_a = core::get_intraop_continuation_stats();
+    print(MES::_inf,
+          "<test_parallel_inference> T14 A 销毁后：inflight_now={} sections_now={} "
+          "quota_released={} quota_leaked_on_destroy={}",
+          after_a.inflight_now, after_a.sections_now,
+          static_cast<unsigned long long>(after_a.quota_released),
+          static_cast<unsigned long long>(after_a.quota_leaked_on_destroy));
+    // ① A 的额度不得残留到进程级计数器里
+    DEBUG_EXPECT_EQ(after_a.inflight_now, 0);
+    DEBUG_EXPECT_EQ(after_a.sections_now, 0);
+    // 正常路径（每次授予都被 on_complete 归还）不得触发「析构时才发现残留」
+    DEBUG_EXPECT_EQ(after_a.quota_leaked_on_destroy, static_cast<uint64_t>(0));
+
+    // 引擎 B：**换一份配置**（3 层链 @128，节点数与下标语义都不同）
+    const NetworkConfig cfg_b = make_cont_chain_graph(/*layers=*/3, /*hw=*/128,
+                                                      /*in_ch=*/3, /*out_ch=*/16);
+    {
+        ParallelInferenceEngine::Options ob;
+        ob.enable_intraop_continuation = true;
+        ob.enable_interop = true;
+        ParallelInferenceEngine b(ob);
+        DEBUG_EXPECT_TRUE(b.build_dag(cfg_b).ok());
+        PostProcessConfig pc;
+        pc.decoder = "none";
+        b.set_postprocess_config(pc);
+        fill_deterministic_weights(b);
+
+        const Tensor in_b = make_cont_input(3, 128, 909u);
+        auto w = b.predict(in_b);
+        DEBUG_EXPECT_TRUE(w.ok() && w.value().ok);
+        const uint64_t b_before = b.stats().continuation_nodes;
+        const uint64_t noquota_before = core::get_intraop_continuation_stats().blocked_no_quota;
+        auto r = b.predict(in_b);
+        DEBUG_EXPECT_TRUE(r.ok() && r.value().ok);
+        const auto cont_b = core::get_intraop_continuation_stats();
+        print(MES::_inf,
+              "<test_parallel_inference> T14 引擎 B（3 层链 @128，换配置）："
+              "continuation_nodes 增量={} no_quota 增量={} inflight_now={} "
+              "sections_now={} peak_granted={}",
+              static_cast<unsigned long long>(b.stats().continuation_nodes - b_before),
+              static_cast<unsigned long long>(cont_b.blocked_no_quota - noquota_before),
+              cont_b.inflight_now, cont_b.sections_now, cont_b.peak_granted);
+
+        // ② B 不能被 A 的残留饿死：必须拿到授予并真的走异步
+        DEBUG_EXPECT_GT(b.stats().continuation_nodes - b_before,
+                        static_cast<uint64_t>(0));
+        DEBUG_EXPECT_GT(cont_b.peak_granted, 1);
+        DEBUG_EXPECT_LE(cont_b.peak_inflight, cap);
+        // 每次收妥后归零
+        DEBUG_EXPECT_EQ(cont_b.inflight_now, 0);
+        DEBUG_EXPECT_EQ(cont_b.sections_now, 0);
+    }
+    const auto after_b = core::get_intraop_continuation_stats();
+    DEBUG_EXPECT_EQ(after_b.inflight_now, 0);
+    DEBUG_EXPECT_EQ(after_b.sections_now, 0);
+    DEBUG_EXPECT_EQ(after_b.quota_leaked_on_destroy, static_cast<uint64_t>(0));
+}
+
+// ==============================================================================
+// T15（A3 归属辨清）：真实 office 37 节点图上，拒绝原因 × 算子种类的**计数矩阵**
+//
+// 存在意义：demo 真机日志给出 `reject_reason[grain]=252`，但一维账说不出「谁交的」。
+// 上一轮归因给的是 concat（4 concat × 78 帧 = 312 上界），复核意见给的是 SPPF 内部
+// 3 个 MaxPool 继承 hint（3 × 78 = 234）。两者都是**推理**，不是观测。
+// 本用例在**同一张真实图**上把 decisions / reject_reason 再按 `intraop_op_kind` 切一刀，
+// 用矩阵直接裁决；并顺带回答「每帧决策次数由谁构成」。
+//
+// 为什么**不用 demo**：demo 是交互菜单 + 真相机 + GUI（C5），本环境跑不起来，也不许改造。
+// t13 已证明这份 37 节点配置能被 ConfigParser 读入并构造真实图，故本用例复用同一路径。
+//
+// 为什么跑**两档**（interop 开 / 关）：
+//   · interop 开 = demo 的形态，但「哪个节点落在驱动线程、哪个落进池任务」由调度决定，
+//     ⇒ 拒绝原因里会混入 `in_pool_task`（决策器第二道闸，与 grain 无关）；
+//   · interop 关 = 全部节点在驱动线程执行 ⇒ 只有「规模/收益」类拒绝，归因不受调度抖动。
+//   两档并列才能说清「grain 是算子属性」还是「grain 是线程归属的产物」。
+//
+// 本用例**只读计数**，不读任何计时（机器不空闲；计数字段是确定性的，不受负载影响）。
+// ==============================================================================
+namespace {
+
+// 一档（interop 开/关）跑 N 帧并打印矩阵。返回 false = 帧执行失败（调用方断言）。
+bool run_attribution_arm(const NetworkConfig& cfg, const char* tag, bool interop,
+                         int frames, const Tensor& input) {
+    using namespace AI::neural_network::core;
+
+    ParallelInferenceEngine::Options opts;
+    opts.enable_intraop_continuation = true;
+    opts.enable_interop = interop;
+    opts.max_concurrent_frames = 3;
+    ParallelInferenceEngine v2(opts);
+    if (!v2.build_dag(cfg).ok()) return false;
+    PostProcessConfig pc;
+    pc.decoder = "none";
+    v2.set_postprocess_config(pc);
+    fill_deterministic_weights(v2);
+
+    // 预热一帧：唤醒池线程、让单线程成本探针与加速比窗先有样本（否则首帧全是 probe）。
+    // 然后清零观测面，正式计数 —— 与本文件 t11/t13 同口径。
+    auto warm = v2.predict(input);
+    if (!warm.ok() || !warm.value().ok) return false;
+    core::reset_intraop_sched_stats();
+
+    for (int i = 0; i < frames; ++i) {
+        const uint64_t before = get_intraop_sched_stats().decisions;
+        auto r = v2.predict(input);
+        if (!r.ok() || !r.value().ok) return false;
+        // 逐帧增量：单帧决策次数是否恒定？（不恒定 ⇒ 「每帧 N 次」这个说法本身
+        // 需要限定口径，否则用它做归因会得出错误结论）只打前 6 帧，避免刷屏。
+        if (i < 6) {
+            const uint64_t d = get_intraop_sched_stats().decisions - before;
+            print(MES::_inf,
+                  "<test_parallel_inference>   T15[{}] 帧 {}/{} 决策增量={}", tag, i + 1,
+                  frames, static_cast<unsigned long long>(d));
+        }
+    }
+
+    const auto st = get_intraop_sched_stats();
+    constexpr size_t kKinds = static_cast<size_t>(intraop_op_kind::kinds);
+    constexpr size_t kRejects = static_cast<size_t>(intraop_reject::kinds);
+    static const char* const kKindName[] = {"conv2d", "pooling", "concat"};
+
+    // ── 总量与每帧平均 ──
+    print(MES::_inf,
+          "<test_parallel_inference> T15[{}] 真实 37 节点图 × {} 帧：decisions={} "
+          "parallel_calls={} rejected_calls={} rejected_degraded={}；"
+          "每帧决策={:.2f} 每帧并行={:.2f} 每帧拒绝={:.2f}",
+          tag, frames,
+          static_cast<unsigned long long>(st.decisions),
+          static_cast<unsigned long long>(st.parallel_calls),
+          static_cast<unsigned long long>(st.rejected_calls),
+          static_cast<unsigned long long>(st.rejected_degraded),
+          static_cast<double>(st.decisions) / frames,
+          static_cast<double>(st.parallel_calls) / frames,
+          static_cast<double>(st.rejected_calls) / frames);
+
+    // ── 决策次数按算子种类分解（答「每帧 N 次由谁构成」）──
+    uint64_t decide_sum = 0;
+    for (size_t k = 0; k < kKinds; ++k) decide_sum += st.decisions_by_kind[k];
+    std::string decide_line;
+    for (size_t k = 0; k < kKinds; ++k) {
+        if (!decide_line.empty()) decide_line += " ";
+        decide_line += std::string(kKindName[k]) + "=" +
+                       std::to_string(st.decisions_by_kind[k]) +
+                       std::string("（") +
+                       std::to_string(static_cast<double>(st.decisions_by_kind[k]) / frames) +
+                       "/帧）";
+    }
+    print(MES::_inf,
+          "<test_parallel_inference> T15[{}] 决策归属 by_kind: {}｜行和={} 与 decisions={} "
+          "一致={}",
+          tag, decide_line, static_cast<unsigned long long>(decide_sum),
+          static_cast<unsigned long long>(st.decisions),
+          (decide_sum == st.decisions) ? "是" : "否（漏记！）");
+
+    // ── 决策判据的**输入**（不是计时跑分，是计数/窗口均值）：回答「grain 为何是 grain」
+    // 需要知道三类算子各自被采用的 unit_cost 与实测加速比 —— 这两者决定了
+    // `grain_blocks = serial/kMinBlockWorkNs` 与 ⑤b 加速比闸门是否闭合。
+    // 只读结构体里已有的聚合字段，不新增任何计时。
+    {
+        std::string uc, sp;
+        for (size_t k = 0; k < kKinds; ++k) {
+            if (!uc.empty()) uc += " ";
+            if (!sp.empty()) sp += " ";
+            uc += std::string(kKindName[k]) + "=" + std::to_string(st.unit_cost_ns[k]);
+            sp += std::string(kKindName[k]) + "=" + std::to_string(st.speedup_mean[k]);
+        }
+        const auto tune = core::intraop_sched_tuning();
+        print(MES::_inf,
+              "<test_parallel_inference> T15[{}] 判据输入：unit_cost_ns[ns/单位工作] {}｜"
+              "speedup_mean {}｜常量 kMinBlockWorkNs={:.0f} kSafetyFactor={:.2f} "
+              "kMinSpeedup={:.2f} overhead_ns={:.1f}",
+              tag, uc, sp, tune.min_block_work_ns, tune.safety_factor, tune.min_speedup,
+              st.overhead_ns);
+    }
+
+    // ── 拒绝原因 × 算子种类矩阵：**非零行才打印**（零行会把输出淹掉，且无信息量）──
+    print(MES::_inf,
+          "<test_parallel_inference> T15[{}] 拒绝矩阵（行=原因，列=算子种类；只列非零行，"
+          "每行附 reject_reason 原值供比对）：", tag);
+    uint64_t reject_sum = 0;
+    for (size_t r = 0; r < kRejects; ++r) {
+        if (st.reject_reason[r] == 0) continue;
+        reject_sum += st.reject_reason[r];
+        uint64_t row_sum = 0;
+        std::string cells;
+        for (size_t k = 0; k < kKinds; ++k) {
+            row_sum += st.reject_reason_by_kind[r][k];
+            if (!cells.empty()) cells += " ";
+            cells += std::string(kKindName[k]) + "=" +
+                     std::to_string(st.reject_reason_by_kind[r][k]);
+        }
+        print(MES::_inf,
+              "<test_parallel_inference>   reject_by_kind[{:>2}] {:<14} | {} | 行和={} "
+              "reject_reason[{}]={} 一致={} 占拒绝总数={:.1f}%",
+              r, intraop_reject_name(static_cast<intraop_reject>(r)), cells,
+              static_cast<unsigned long long>(row_sum), r,
+              static_cast<unsigned long long>(st.reject_reason[r]),
+              (row_sum == st.reject_reason[r]) ? "是" : "否（漏记！）",
+              (st.rejected_calls > 0)
+                  ? 100.0 * static_cast<double>(st.reject_reason[r]) /
+                        static_cast<double>(st.rejected_calls)
+                  : 0.0);
+    }
+    print(MES::_inf,
+          "<test_parallel_inference> T15[{}] 矩阵闭合：Σ reject_reason={} 与 "
+          "rejected_calls={} 一致={}（含 rejected_degraded={}）",
+          tag, static_cast<unsigned long long>(reject_sum),
+          static_cast<unsigned long long>(st.rejected_calls),
+          (reject_sum == st.rejected_calls) ? "是" : "否（见 rejected_degraded）",
+          static_cast<unsigned long long>(st.rejected_degraded));
+
+    // ── 断言（矩阵自身的一致性 —— 这是「可证观测面」的判据，不是数值期望）──
+    // ① 两处累加严格同源 ⇒ 行和必须恒等于一维账；不等即「新增观测面漏记」。
+    for (size_t r = 0; r < kRejects; ++r) {
+        uint64_t row_sum = 0;
+        for (size_t k = 0; k < kKinds; ++k) row_sum += st.reject_reason_by_kind[r][k];
+        DEBUG_EXPECT_EQ(row_sum, st.reject_reason[r]);
+    }
+    // ② 决策按种类分解必须无漏：Σ = decisions
+    DEBUG_EXPECT_EQ(decide_sum, st.decisions);
+    DEBUG_EXPECT_GT(st.decisions, static_cast<uint64_t>(0));
+    return true;
+}
+
+} // namespace
+
+DEBUG_TEST_F(parallel_inference_fixture, t15_continuation_reject_attribution) {
+    DEBUG_EXPECT_TRUE(ensure_pool());
+
+    // 配置路径与 t13 同口径（编译期 SOURCE_DIR；资产缺失时明确 SKIP，不静默通过）
+    const std::string cfg_path = std::string(SOURCE_DIR) +
+        "/examples/yolov8_demo/res/models/yolov8n-office-old/"
+        "yolov8n-office-old_config.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(cfg_path, ec)) {
+        print(MES::_war,
+              "<test_parallel_inference> T15 跳过：office 配置不存在 path={}", cfg_path);
+        return;
+    }
+    std::ifstream ifs(cfg_path, std::ios::binary);
+    if (!ifs) {
+        print(MES::_war, "<test_parallel_inference> T15 跳过：无法打开 {}", cfg_path);
+        return;
+    }
+    std::string text((std::istreambuf_iterator<char>(ifs)),
+                     std::istreambuf_iterator<char>());
+    auto parsed = ConfigParser::parse_json(text);
+    DEBUG_EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok()) return;
+    const NetworkConfig cfg = parsed.value();
+
+    // 图结构事实核对：与 t13 同一前提（资产变了就显式失败，而不是静默换图）
+    size_t conv_count = 0;
+    size_t concat_count = 0;
+    size_t sppf_count = 0;
+    size_t c2f_count = 0;
+    for (const auto& op : cfg.operators) {
+        if (op.type == "conv2d") ++conv_count;
+        if (op.type == "concat") ++concat_count;
+        if (op.type == "sppf") ++sppf_count;
+        if (op.type == "c2f") ++c2f_count;
+    }
+    print(MES::_inf,
+          "<test_parallel_inference> T15 office 图：节点数={} conv2d={} concat={} sppf={} c2f={}",
+          cfg.operators.size(), conv_count, concat_count, sppf_count, c2f_count);
+    DEBUG_EXPECT_EQ(cfg.operators.size(), static_cast<size_t>(37));
+    DEBUG_EXPECT_EQ(concat_count, static_cast<size_t>(4));
+    DEBUG_EXPECT_EQ(sppf_count, static_cast<size_t>(1));
+
+    // 24 帧：每帧 48 个决策量级的图 ⇒ 千级样本，统计稳定；@96 小输入保证 CPU 跑得动。
+    // @640 档另跑 12 帧：demo 的 k_input_size 就是 640，而 grain 判据依赖「工作量 /
+    // unit_cost」⇒ **输入尺寸会改变 grain 的归属**（小图 conv2d 小，大图 conv2d 大）。
+    // 不跑 640 就无法把本矩阵与 demo 日志的 grain=252 摆在同一个尺寸口径上比较。
+    const Tensor input96 = make_cont_input(3, 96, 2024u);
+    constexpr int kFrames = 24;
+
+    // 档 A（demo 形态）：interop 开 —— 部分节点落进池任务，拒绝里会混入 in_pool_task
+    DEBUG_EXPECT_TRUE(run_attribution_arm(cfg, "interop=on @96", true, kFrames, input96));
+    // 档 B（归因干净形态）：interop 关 —— 全部节点在驱动线程，剔除线程归属的干扰
+    DEBUG_EXPECT_TRUE(run_attribution_arm(cfg, "interop=off @96", false, kFrames, input96));
+
+    // 档 C：**与 demo 同尺寸**（640），interop 开。「grain 由谁产生」在这一档才有
+    // 与真机日志同口径的可比性 —— 尺寸变了，grain 的归属也可能整体换边。
+    const Tensor input640 = make_cont_input(3, 640, 2024u);
+    constexpr int kFrames640 = 12;
+    DEBUG_EXPECT_TRUE(run_attribution_arm(cfg, "interop=on @640", true, kFrames640, input640));
+}
+
 // main 入口
 int main(int argc, char** argv) {
-    debug::test::init(&argc, argv);
+    // 应用 init 解析出的 config（含 --debug_filter）：t4 修复轮的 ≥20 次单测连跑需要
+    // 「只跑 t4」的确定性入口；无参运行时 config 为空，行为与直接 run_all_tests() 一致。
+    auto cfg = debug::test::init(&argc, argv);
     AI::neural_network::ensure_built_in_registered();
-    return debug::test::run_all_tests();
+    return debug::test::run_all_tests(cfg);
 }

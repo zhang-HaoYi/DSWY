@@ -19,6 +19,8 @@
 
 **结论：其余门全部通过；性能门缺口由用户 2026-11-18 当场裁定接受为已知偏离，T12 按此收口。** 未改阈值、未改断言、未挑窗、未删日志。
 
+**批次说明（T5/T6/T7 之后）**：上表性能行与 §2/§2.2 的全部 latency/帧时读数都是 **T12 批次（2026-11-18）的历史值**，已被后续 T5（profile 取证）/ T6（BN 循环修复）/ T7（融合取证）**换代**：CPU 单帧 p50 2309.5 → **276 ms** → 中位 **202.8 ms**（`AB2` §2，`inline_intraop=true` 臂）；融合 arm 的 CPU 比值中位 ≈ **1.03**（`old/t6_fusion_arm/REPORT.md` §4）⇒ **融合对 CPU 无已确认收益**。GPU 单帧 195.7 → **≈150 ms**（融合 arm 148.544，未融合同批 188.420）。本页**不**用历史值论证任何当前结论，当前口径见 [executor.md](./executor.md) §10.3 与 [gpu_backend.md](./gpu_backend.md) §9.3。
+
 ## 1. 环境
 
 | 项 | 值 |
@@ -99,7 +101,7 @@ build\tests\Release\neural_network\bench_inference_v1v2.exe --graphs office --ti
 | RuleSetVersion | A=`536a6c13760b9735`、B=`db99405e190fef1f`（改注册表 ⇒ cache_key 失效） |
 | cross-proc | parent=`dc1972e3b1876bbb`、child1=`dc1972e3b1876bbb`、child2=`dc1972e3b1876bbb`（三值全同） |
 
-派生关系见 src/AI/neural_network/v3/compile/exec_plan.cpp:143（位图 space 取自 value）与 src/AI/neural_network/v3/compile/exec_plan.cpp:167（`bitmap_version_of` 规范化哈希）。
+派生关系见 src/AI/neural_network/v3/compile/exec_plan.cpp:153（位图 space 取自 value）与 src/AI/neural_network/v3/compile/exec_plan.cpp:167（`bitmap_version_of` 规范化哈希）。
 
 ## 4. 单 ONNX 导出与外部解析（T12 交付主形态）
 
@@ -113,10 +115,10 @@ python t12_v3_logs/external_parse_check.py --dir t12_v3_logs --out t12_v3_logs/e
 
 | 件 | 数字 |
 |---|---|
-| office 单 ONNX | IR 37 节点 → **44** ONNX 节点（**10** 个 `com.mylib.v3` 自定义域节点：C2f 8 / Sppf 1 / DetectHead 1）、**356** initializer / **3,173,080** 元素（权重 3,173,072 + 2×Resize scales×4）、输出 `[1,84,8400]`、canonical `ir_hash=ae23ba85600eea4a`、`plan_hash=bb0067336ec62d80`、bitmap=`00d2fec441a14819` |
-| 合成 nc=4 det+kpt 单 ONNX | **6** 节点（1 自定义 DetectHead）、**22** initializer / **3,974** 元素、2 输出（声明序 `v_n04`,`v_n05`）、det `[1,8,12288]`、kpt `[1,18,64,64]`、两次导出**字节一致**（21,109 B）、`class_kpt_offset=[-1,-1,0,9]`、`class_kpt_channels=[0,0,9,9]`、`loss_mask_shape=[4,9]`、`kpt_shape=[3,3]`、`plan_hash=79ab3d56ec8dbd14`、bitmap=`c49bc414796a51d8`（thread_budget=4） |
+| office 单 ONNX（T4-B2 实测） | IR 37 节点 → **281** ONNX 节点（**0** 个 `com.mylib.v3` 自定义域节点；c2f/sppf/detect_head 全部标准分解）、**361** initializer / **3,173,096** 元素（权重 3,173,072 + 2×Resize scales×4 + DFL anchor 16；4 条整型形状常量不计入元素口径）、输出 `[1,84,8400]`、canonical `ir_hash=ae23ba85600eea4a`、`plan_hash=bb0067336ec62d80`（**与分解前逐字相同**）、bitmap=`00d2fec441a14819` |
+| 合成 nc=4 det+kpt 单 ONNX（T4-B2 实测） | **26** 节点（0 自定义域）、**27** initializer / **3,990** 元素（权重 + DFL anchor 16）、2 输出（声明序 `v_n04`,`v_n05`）、det `[1,8,12288]`、kpt `[1,18,64,64]`、两次导出**字节一致**（22,374 B）、`class_kpt_offset=[-1,-1,0,9]`、`class_kpt_channels=[0,0,9,9]`、`loss_mask_shape=[4,9]`、`kpt_shape=[3,3]`、`plan_hash=79ab3d56ec8dbd14`、bitmap=`c49bc414796a51d8`（thread_budget=4） |
 | 位图空间正向件（T12 质量轮 M1） | `space_maxpool_export.onnx`：3 节点（Conv→MaxPool→Conv）、4 initializer / 260 元素、输出 `[1,4,16,16]`；IR value 显式声明 `channel`/`spatial`/`gemm` ⇒ `plan.bitmap.entries` 逐节点一致、导出 `space` 4 项（`v_n00=channel`/`v_n01=spatial`/`v_n02=gemm`/`input=none`）、`spaces={"channel","gemm","spatial"}`、plan bitmap=`9e590e2390aca4c2` |
-| 自定义域 / 元数据键 | domain=`com.mylib.v3`（opset import=1）、op_type=`C2f`/`Sppf`/`DetectHead`、属性 `mylib_op_key`/`params_json`（detect_head 另 `head_spec_json`）；metadata 9 键：`mylib_graph_form`/`mylib_ir_hash`/`mylib_source_ir_hash`/`mylib_rule_set_version`/`mylib_export_schema="2"`/`mylib_annotation_protocol="v3-single-onnx-1"`/`mylib_tasks_json`/`mylib_postprocess_chain_json`/`mylib_bitmap_json` |
+| 自定义域 / 元数据键 | **自定义域计数 0**（T4-B2 起本导出器不产出任何 `com.mylib.v3` 节点，opset_import 不含该域；三路取证见 frontend_onnx.md §11）；metadata 9 键：`mylib_graph_form`/`mylib_ir_hash`/`mylib_source_ir_hash`/`mylib_rule_set_version`/`mylib_export_schema="2"`/`mylib_annotation_protocol="v3-single-onnx-1"`/`mylib_tasks_json`/`mylib_postprocess_chain_json`/`mylib_bitmap_json` |
 
 位图 space 口径（T12 质量轮 M1 闭环方式）：生产 lowering 把前端 value 的 `bitmap_space` 一律置 `none`（src/AI/neural_network/v3/compile/lower.cpp:342、src/AI/neural_network/v3/compile/lower.cpp:358），内置注册表也未声明 `required_out_space`（校验只在声明时执行，src/AI/neural_network/v3/ir/validate.cpp:533）⇒ office（38 项）/multitask（7 项）的 `space` 如实为 `none`、`spaces=[]`，**不是协议缺失**；协议对非 none 的支持由 §4 正向件与 `OnnxExportOptions::bitmap_space` 证明（导出端取调用方传入的编译位图，见 src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:263）。`max_pool2d` 本原语导出（`MaxPool` + `kernel_shape`/`strides`/`pads`/`ceil_mode`）同时由该正向件覆盖（T12 质量轮 L2），用例 tests/ai/neural_network/v3/test_onnx_export_multitask.cpp:725。
 
@@ -170,16 +172,16 @@ python t12_v3_logs/external_parse_check.py --dir t12_v3_logs --out t12_v3_logs/e
 
 ## 7. T12 残留登记（不阻断本轮，需后续裁定/任务）
 
-1. **导出件不能再由 v3 matcher 导入**：自定义域节点由库自己解释，matcher 对非标准域确定性拒绝（src/AI/neural_network/v3/frontend/onnx/matcher.cpp:1871）；按 2026-11-15 裁定 (c)「外部可解析、不要求可执行」不阻断收口，但发布件无法从单 ONNX 读回。
+1. ~~**导出件不能再由 v3 matcher 导入**~~（**T4-B2 已关闭**）：c2f/sppf/detect_head 全部标准域分解后，导出件里不再有自定义域节点（matcher 对非标准域确定性拒绝的闸门仍在，src/AI/neural_network/v3/frontend/onnx/matcher.cpp:2506，但已无输入命中），发布件可从单 ONNX 读回（round-trip 用例 §见 frontend_onnx.md §8/§11.3）；detect_head 侧尚存的最小限制是 `block_order=reg_first` 不可导出（V3C1032，标准出口固定 `[dbox, cls]`）。
 2. **多任务 tasks 生产 wiring 未做**：`attach_task_config` 仍仅测试调用；JSON 前端自动消费 task_config 待后续任务。
 3. **`Task.post_processor` 的 stage/输入输出签名不在 IR/标注内**（只声明 key），stage 由处理器注册表解析期补全；validate 对逗号链与标注切分口径存在既有不一致。
 4. **真实 pose 多头资产缺失**：detect_head 多输出拆分无专门识别路径（T5 残留②以更名+降级表述收口），不能宣称拆张量路径已验证。
 5. **T7 det 68 vs `HeadLayout`**：train 侧 loss 仍按 `cls_first` 固定切片（68 = 4+64），未读 `detect_head.block_order`；接入真实检测头时必须核对 raw 输出顺序 ↔ loss 切片。
 6. **T8 指标层未实现**：metrics 字段只声明、未实现计算。
-7. **融合 arm 缺省关闭**：`enable_fusion` 缺省 false；整网融合 vs 未融合 max_abs=3.8147e-05 属非位级，默认开启需用户裁定整网阈值。
+7. **融合 arm 缺省开启（T9 起）+ 整网数值豁免（挂账 + 单次豁免）**：`enable_fusion` 缺省 **`true`**（`include/AI/neural_network/v3/compile/compile.h:66`，T9 翻转；显式 `false` 可退回未融合形态）。融合规则的注册是第二道门：只有生产装配点（demo `examples/yolov8_demo/run_yolov8.cpp` 与本文验收 `test_v3_acceptance.cpp`）显式调用 `v3r::ensure_builtin_fusion_rules(reg)`，**不并入** `ensure_builtin_registered`（避免 v3→frontend 反向库依赖，并保住纯 IR 测试基线）。整网融合 vs 未融合 CPU 对拍：**T9 批实测 `max_abs=1.90735e-05`**（75600 元素中 59347 差异、`max_ulp=131072`），历史批曾达 `≈3.81e-5`（60558 差异 / `max_ulp=180224`）。两种读数都按「挂账 + 单次豁免」登记：**依据** = 整网是 7 组 CBS + c2f/sppf/det 的复合、折叠误差跨组累积、单组门在整网不具可加性；**适用范围** = 仅 office 37→23 这一张图 + 解释器对解释器一次对拍 + budget=2/4 两档，**不外推**到其它图/预算/GPU 档/训练态，**不构成**放宽单组门、也**不构成**整网门；豁免**只适用于整网档**，**逐算子档仍要求位级**（执行器对解释器仍 `memcmp==0`）。整网阈值仍挂账（豁免不因某批恰好 ≤2e-5 而取消）。
 8. **T12 性能门：门禁字面 FAIL（缺口 +1.4%~+2.4%）→ 用户裁定接受为已知偏离（已收口）**：干净 Turbo 窗三类读数 R2-w1/R2-w2/W3 = **1.018/1.017、1.021/1.024、1.016/1.014**（latency ratio manual/onnx，要求 ≤1.0），W4 因用户进程突发作废、W5 非干净窗仅参考（0.975/0.944）；收尾窗 qa_close-w1/w2 = 0.832/0.831、0.886/0.882（V1 绝对值 269/260ms，环境带载，仅收尾取证）。**用户 2026-11-18 22:2x 当场裁定：接受该缺口（干净窗 1.003~1.024、+0.3%~+2.4%）作为已知偏离、按此收口；不改阈值、不改断言。** V3 单帧 latency 相对 V1 约 **+0.3%~+2.4%**，归因为 V1 自身漂移（148→169→176→269ms）驱动 ratio，非 V3 相对 R2 的代码回归（plan_hash/bitmap/real 档同带）。**后续若要关闭缺口需另开性能修复轮**（固定 Turbo+清常驻补干净窗，或优化 V3 单帧路径）；不得以改阈值/改断言/挑窗方式处理。
 9. **块内核实现表仍编译期固定**（选择已注册表化；`pick_block_kernel` 唯一实现分支 conv2d）；`sppf`/`detect_head` 复合 BN ε 用例是结构注入而非从零合成（已如实登记）。
-10. **导出件 `mylib_rule_set_version` 因注册表组成不同而不同**（office 无处理器 `37b1a7fc386bb6b1` vs multitask 含处理器 `680b0be2f26cef6b`），外部消费者不应视为全局版本。
+10. **导出件 `mylib_rule_set_version` 因注册表组成不同而不同**（office 无处理器 `37b1a7fc386bb6b1` vs multitask 含处理器 `680b0be2f26cef6b`；**T9 起**：注册了融合规则的装配点为 `a2065fe544f6ef8f`，对应 `test_v3_acceptance` 与 demo 的生产装配），外部消费者不应视为全局版本。
 
 ### 7.1 T12 文档收口轮逐条登记（B/C/D/E 组，均为「登记 + 文档精确化」，不改代码）
 
@@ -189,7 +191,7 @@ python t12_v3_logs/external_parse_check.py --dir t12_v3_logs --out t12_v3_logs/e
 | 2 | T9 L2 | 整网融合的 `DEBUG_EXPECT_LE(max_abs, 1e-3)`（tests/ai/neural_network/v3/test_op_parity_fusion.cpp:763）是 sanity 界，**超出 C2 的「单 CBS 组 2e-5」裁定门口径**，不放宽也不收紧门 | parity.md §7.3/§10 |
 | 3 | T9 L4 | 7 组 CBS **结构全量验证**（fusions=7、每组 sources 三连）+ **数值只有**「单组三档」与「23 节点整体一次」；**未逐组做融合执行器 vs 解释器数值对拍** | parity.md §7.3 |
 | 4 | T9 L6 | office 资产在 `res/`，被 `.gitignore:35` 忽略；**资产缺失 ⇒ fusion 用例跳过、main 返回 77（CTest 记 Skipped）**，整网数字只在带资产的工作区可复现 | parity.md §7.3/§10 |
-| 5 | T9 修复审查① | 块内核**选择**已注册表化（plan 字段），**实现表仍编译期固定**（`pick_block_kernel` 内 `kind == "conv2d"` 唯一实现分支，src/AI/neural_network/v3/run/executor.cpp:1374）；新增块内核仍需加实现分支 + 位级用例 | executor.md §4；registry.md §5 |
+| 5 | T9 修复审查① | 块内核**选择**已注册表化（plan 字段），**实现表仍编译期固定**（`pick_block_kernel` 内 `kind == "conv2d"` 唯一实现分支，src/AI/neural_network/v3/run/executor.cpp:1405）；新增块内核仍需加实现分支 + 位级用例 | executor.md §4；registry.md §5 |
 | 6 | T9 修复审查③ | M2 的 `sppf`/`detect_head` 非缺省 ε 报文用 **CBS 的 Conv 节点名**，不指向 BN 本体（可定位、不精确） | registry.md §5.1 |
 | 7 | T9 修复审查④ | `shared_state=true` 无契约 ⇒ V3C1024；**编译期闸在实例化之后**，极端旁路可能先报 V3C1003/V3C1025，同为确定性拒绝、无接受路径 | registry.md §5.1 |
 | 8 | T9 修复审查⑤ | `test_executor_parity` 的 **TOTAL elems 会随 latest 丢帧浮动**（已见 898128 与 952560）；判读只看「每档 diff=0」与「每档 elems 与 plan 输出元素数一致」，**TOTAL 不是门** | executor.md §10；parity.md §10 |
@@ -198,9 +200,9 @@ python t12_v3_logs/external_parse_check.py --dir t12_v3_logs --out t12_v3_logs/e
 | 11 | T7 复核 | det 68 = cls(4)+reg(64)、**cls_first 固定切片**成立；`HeadSpec`（include/AI/neural_network/v3/ir/multitask.h:38）**无 `block_order` 字段**，而 `detect_head` 算子支持 `reg_first`（src/AI/neural_network/operators/detect_head_operator.cpp:270）⇒ 若接入声明 `reg_first` 的真实检测头，loss 会静默错位（本轮无此配置） | train.md §3.2/§8 |
 | 12 | T8 复核 | 指标层 mAP/OKS/PCK/混淆矩阵/时序稳定率/漏打率/否决率**未实现、无精度数字**；与 Python `verify_dataset_format.py` 诊断文本**未逐条对拍**；NDJSON 为本层自定；真实数据 360 txt / 904 实例 / 逐类 222-222-239-221、合成件 SHA256 `07D67605…`（1448 B）保留 | data.md §7.1/§8 |
 | 13 | T8 复核 | mask 宽度口径差：数据层按 KPT_SHAPE 槽位取 `[4,9]`，真 schema `HeadLayout` 给 `[4,3]`；`target_adapter` 的「本类 slot → j=0」压缩已实现并有反证用例 | data.md §4；train.md §3.4 |
-| 14 | T11 低危① | demo.md §7.1 按 `v3_print_session_stats`（examples/yolov8_demo/run_yolov8.cpp:1896）**实际打印字段**改写：**不打印 `frame_slots`**，`arena_bytes` 取自 `plan.memory.arena_bytes` | demo.md §7.1 |
+| 14 | T11 低危① | demo.md §7.1 按 `v3_print_session_stats`（examples/yolov8_demo/run_yolov8.cpp:2082）**实际打印字段**改写：**不打印 `frame_slots`**，`arena_bytes` 取自 `plan.memory.arena_bytes` | demo.md §7.1 |
 | 15 | T11 低危② | det-only 缺省 `--conf 0.25` 候选 **0** 是**空集证据**；`--conf 0.01` 得 **29** 条、`0.0001` 得 **1267** 条（同一输入三档，证明解码正常） | demo.md §5/§10 |
-| 16 | T6 移交 | 时序计数由**调用方适配层**并列消费（D1-v3 起落在 tests：`print_temporal_stats`，tests/ai/neural_network/v3/test_v3_acceptance.cpp:824；demo 仅在推导出多任务时持有 store），`SessionStats` **无时序字段**、未内置；关联容差按解码后**被边界裁剪的框短边**计算，接真实后端需复核 | demo.md §6/§11；postprocess.md §9.8 |
+| 16 | T6 移交 | 时序计数由**调用方适配层**并列消费（D1-v3 起落在 tests：`print_temporal_stats`，tests/ai/neural_network/v3/test_v3_acceptance.cpp:668；demo 仅在推导出多任务时持有 store），`SessionStats` **无时序字段**、未内置；关联容差按解码后**被边界裁剪的框短边**计算，接真实后端需复核 | demo.md §6/§11；postprocess.md §9.8 |
 | 17 | T6 移交 | `RawPrediction` 仍是「4+nc+kpt_channels 行 × anchors」合并口径；det/kpt 双张量 → 合并的通用适配未做；真实多任务资产缺失、导出布局待接 | demo.md §6 |
 | 18 | T11 结论 | demo **不参与三臂对拍**、不作比值来源；本页 bench 全部来自 bench/tests | demo.md §11；本页 §2 |
 
@@ -223,3 +225,67 @@ python t12_v3_logs/external_parse_check.py --dir t12_v3_logs --out t12_v3_logs/e
 - 各收口子轮**未做任何 git 回滚/暂存/提交**（§7 台账记录口径）；最终提交由 T12 收尾子轮（`t12-cleanup-commit`）按下方白名单执行（无 amend、无 reset、无回滚）。
 - 提交时只暂存本方案路径（docs/compose/plans/…、v3 源码/测试/手册、README/CONTEXT 的 V3 记录），不夹带 §8 表中用户并行改动与外部改动；`t*_v3_logs` 取证目录已按授权清理、**不入提交**。
 - 截止本页写作时：HEAD `ecdc0786`；`git status --porcelain` **97 行**（开工 97 行）；本收口轮只改 `docs/开发手册/ai/neural_network/v3/*.md` 与**新增** `docs/compose/tools/check_anchors.ps1` 及 `t12_v3_logs/` 内新日志（未增删跟踪文件、未改任何源码/测试/CMake/方案既有行）。
+
+## 10. pose 接入验收（T7 用例索引 + T8 文档同步口径）
+
+方案：docs/compose/plans/2026-11-29-yolov8-pose-原生接入与提速.md §6 T7/T8。本节只登记**可复现的用例与口径**；数字取自 T7 实跑（证据 `build/t14_pose_evidence/t7_*.log`）。
+
+### 10.1 test_pose_e2e 四个逻辑用例（进 ctest，`SKIP_RETURN_CODE 77`）
+
+| 用例名（debug::test 套件 `pose_e2e`） | 覆盖 | 关键断言 / 实测 |
+|---|---|---|
+| `pose_e2e.e2e` | 真实魔改 pose 端到端：lowering → 真实权重绑定 → CPU 执行 → 公共合并 → **裁剪链 4 步** → 时序（1f 与 3f 按帧序）；并入 pose_head 创建路径覆盖 | `records/targets/vision_pass=2/2/2`（1f）；3f frame0 `targets=0 temporal_unstable`、frame1/2 `=2`；`trace` 精确 4 步；`priority=0`、`d/ao=null`；`plan_hash=4cd7338e233d2fb5` `nodes=38 outputs=2`；v1 `create("pose_head")` 失败 + 删 `kpt_shape` ⇒ `V3C1001 + V3IR2003` |
+| `pose_e2e.native` | 原生 pose A 案（单类 17 点、类无关共享通道 51）：lowering → 执行 → 解 17 点 → 显式 not_applicable → **不调 `run_postprocess`** | 17 点全 finite 且 `vis∈(0,1)`；7 项 not_applicable 清单打印 + 6 项在清单断言；`g_run_postprocess_calls` **delta=0** |
+| `pose_e2e.crop` | 作物 kp 正负实证：`gather_keypoint` 作物 ⇒ `nullopt`、非作物 ⇒ 原样；`finalize_pose_records` 作物带 kp ⇒ `V3P1006` | 正反两向断言齐备（真帧 `crop_records=0` 是「本帧无作物类检出」，不是过滤） |
+| `pose_e2e.ledger` | 5 个 `plan_hash` 台账**实跑**断言（不是硬编码打印） | `dc1972e3b1876bbb` / `994217e5d4df800d` / `f8efbc7059e7284a` / `bb0067336ec62d80` / `9e329b572655bcbb` + `rule_set_version=a2065fe544f6ef8f`（前两行，注册了融合规则）+ office `nodes=37 outputs=1`（**IR** 37 节点；融合后 plan 为 23 节点）。**T9 换值**：`3438dcde6ccf0240` → `994217e5d4df800d`（demo_office，budget=32）、`041c8bda42cf7007` → `f8efbc7059e7284a`（accept_office，budget=4）、`680b0be2f26cef6b` → `a2065fe544f6ef8f`（RuleSetVersion，多一条融合规则）；`dc1972e3b1876bbb` / `bb0067336ec62d80` / `9e329b572655bcbb` **逐字未变**（这三行的注册表不含融合规则） |
+
+用例注册位置：tests/ai/neural_network/v3/test_pose_e2e.cpp:1452 / :1461 / :1466 / :1471（注册顺序 e2e → native → crop → ledger，`crop` 依赖 `e2e` 写入的计数）。
+
+**日志标记新口径（T7 修复轮已迁 `debug::test`，旧标记作废）**：
+
+| 项 | 新口径（手册引用测试输出一律用这个） | 已废口径 |
+|---|---|---|
+| 单用例 | `[ RUN ] pose_e2e.e2e` → `[ OK ] pose_e2e.e2e` | ~~`[T7-CASE] PASS e2e`~~ |
+| 汇总 | `[==========] 4 tests ran` / `[ PASSED ] 4`（失败时 `[  FAILED  ]`） | ~~`[T7] summary passes=131 failures=0`~~ |
+| 业务取证行 | 仍在（printf，非框架标记）：`[T7-POSE]` / `[T7-NATIVE]` / `[T7-LEDGER]` | — |
+| 断言计数 | 框架只报用例级 PASSED；静态 `DEBUG_EXPECT_*` = 94 处（与迁移前 `ck.expect=94` 1:1） | 旧动态 `passes=131` 不再打印 |
+
+### 10.2 资产缺失 ⇒ `[SKIP]` + 77（三路前置分支 + ctest 口径）
+
+| 路 | 触发 | 行为 | 位置 |
+|---|---|---|---|
+| 1 | `--simulate-missing-asset` | 先打印 `[SKIP] …` 再 `return 77` | tests/ai/neural_network/v3/test_pose_e2e.cpp:1478 |
+| 2 | 环境变量 `MYLIB_FORCE_ASSET_SKIP` 非空 | 打印 `[SKIP] …` + `return 77` | tests/ai/neural_network/v3/test_pose_e2e.cpp:1485 |
+| 3 | 真实资产缺失（`test_assets::missing_assets`） | 打印缺失清单 + `return 77`（严格模式返 1 为既有设计） | tests/ai/neural_network/v3/test_pose_e2e.cpp:1494 |
+
+- 三路全部位于 `run_all_tests` 之前 ⇒ **不静默通过**；CMake 登记 `SKIP_RETURN_CODE 77`（tests/ai/neural_network/CMakeLists.txt 的 `test_pose_e2e` 目标）。
+- ctest 口径：缺失时该用例显示 `***Skipped` 并列入 `did not run`（exit 0）；`ctest --output-on-failure` 对 Skipped 用例**不回显** `[SKIP]` 行（既有口径），`[SKIP]` 与 77 需直跑 exe 验证。
+- **依赖资产（缺失即 77）**：`examples/yolov8_demo/res/models/yolov8n-pose-关键点-框选/yolov8n-pose-关键点-框选.onnx`、`examples/yolov8_demo/res/models/yolov8n-office/yolov8n-office.onnx`、`examples/yolov8_demo/res/models/yolov8n-office-old/yolov8n-office-old_config.json`、`build/t14_pose_evidence/input_letterbox_C_real.npy`（T1 确定性 letterbox 输入，`fnv1a64=15984778463476286400`，gitignored）——**T9 必须在同一工作区保留该 .npy**。
+
+### 10.3 原生 pose A 案：fixture 口径（★ 主落点，三处标注不得撤）
+
+工作区**没有**原生 17 点真实资产（T2 登记）。`pose_e2e.native` 采用「**对真实资产做受控图形手术**」生成 fixture：
+
+| 口径 | 说明 |
+|---|---|
+| 拼贴方式 | 共享主干 initializer **全部真实**；仅 cv4 尾 1×1 conv `9→51`（真实 kernel 循环拼贴）、cv3 尾 `4→1`（取 channel 0）、8 个 reshape 常量与输出通道改 `K=17 / nc=1` |
+| **数值不当原生真值** | 只验证「**K 无关支持面**」：lowering 成功 + 可执行 + 解出 17 点 + 显式 not_applicable + `run_postprocess` delta=0。**其数值绝不可当作原生 yolov8n-pose 的真值**，也不得用作任何精度/对拍结论 |
+| **K 无关性仅形式成立** | fixture 的权重是拼贴/截取产物 ⇒ 「K 任意都成立」只在**结构/形式**上成立（K=17 能过 `kpt_shape`/`3K` 自洽与执行），**不是**对官方 17 点模型的数值验证 |
+| **三处标注不得撤** | ①用例日志首行；②`build/t14_pose_evidence/t7_SUMMARY.txt`；③T7 检查点（`docs/compose/checkpoints/s-1b18a62da4/s-195081ce58__T7-pose-tests-实现轮.md`）。**后续任何轮次不得删除这三处标注**，除非补上真实官方 `yolov8n-pose.onnx` 资产并重做数值取证 |
+| 备选出口 | 原生资产缺失时整体 SKIP 77（用例已留该路径） |
+| 上游登记 | T7 质量轮判定「可接受为支持面证明」，**最终裁定属 T9**（原生 fixture 可接受性） |
+
+交叉链接：支持面与 `pose_head` 契约见 [frontend_onnx.md](./frontend_onnx.md) §6.1/§6.3；4 步链与字段口径见 [postprocess.md](./postprocess.md) §13。
+
+### 10.4 原生 A 案的 7 项 `not_applicable` 清单
+
+`v3.pp.nms` / `v3.pp.class_gather` / `v3.pp.box_gate` / `v3.pp.safety_zone` / `v3.pp.allowed_offset` / `v3.pp.temporal` / `v3.pp.risk_grading` —— **全 7 项**逐条打印 `not_applicable`（原生 A 案只要求 lowering/执行/解 17 点，不伪造作物/打击语义），并断言其中 6 项（除 `nms` 外）在清单内；`run_postprocess` 调用计数 **delta=0**、无 `FrameDocument` 产生。位置：tests/ai/neural_network/v3/test_pose_e2e.cpp:1157（清单）/ :1170（delta 断言）。
+
+### 10.5 其它 pose 相关用例
+
+| 用例/入口 | 覆盖 | 位置 |
+|---|---|---|
+| `matcher` 套件 8/8 | 含两条 pose 前端负例（`pose_exit_concat_third_path_unrecognized` / `pose_missing_kpt_shape_constant_rejected`）+ 资产缺失 `[SKIP]`+77 | tests/ai/neural_network/v3/test_frontend_onnx_matcher.cpp:577 / :602 |
+| `test_v3_acceptance --pose` | 由 IR 图上事实自动派生 task JSON；`--model` 支持目录名/路径（UTF-8/ANSI 双候选，`wmain` 重解析宽字符命令行支持中文目录）；pose 分支接 4 步裁剪链 | tests/ai/neural_network/v3/test_v3_acceptance.cpp:1363 |
+| `--task <json>` | 显式给任务/草种表配置（UTF-8 JSON）；缺省不给 ⇒ 不 attach | tests/ai/neural_network/v3/test_v3_acceptance.cpp:1364 |
+| 台账回归 | 5 值逐条实跑（见 §10.1 ledger 行） | tests/ai/neural_network/v3/test_pose_e2e.cpp:1443 |

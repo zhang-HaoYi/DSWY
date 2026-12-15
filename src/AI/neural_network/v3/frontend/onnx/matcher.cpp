@@ -249,6 +249,17 @@ struct dfl_unit {
     std::vector<std::string> reg_flat;   // 逐尺度 reg 展平张量（跨尺度拼接的入边序）
 };
 
+// kpt 分支（pose 出口第三路）识别结果。
+// 通道口径：关键点维 D 恒为 3（x, y, vis），K 点 ⇒ 通道数 3K；kpt_shape = {K, 3}。
+struct kpt_unit {
+    size_t kpt_channels = 0;              // 3K（x/y/vis 三通道 × K 点）
+    std::vector<int> kpt_shape;           // {K, 3}
+    std::vector<int> strides;             // 逐尺度 stride（由 Mul 常量内容读出并自证）
+    std::vector<int> in_channels;         // cv4 首层输入通道（逐尺度，= 同尺度特征图通道）
+    std::vector<branch_unit> branch;      // 逐尺度 cv4 分支（输入 → 输出序）
+    size_t absorbed = 0;                  // 本段消费的源节点数（cv4 21 + 后段 29 = 50）
+};
+
 // ==============================================================================
 // 识别器
 // ==============================================================================
@@ -417,7 +428,8 @@ private:
     std::vector<std::string> rule_pattern(const char* internal_type) const;
     mylib::result<void> verify_rule_sequence(const std::vector<std::string>& observed,
                                              const std::string& op_type,
-                                             const ::AI::neural_network::versioning::onnx::expand_shape& shape) const;
+                                             const ::AI::neural_network::versioning::onnx::expand_shape& shape,
+                                             bool sppf_cv1_act = true) const;
 
     // ── 逐层识别 ──
     bool check_graph_inputs();
@@ -428,6 +440,8 @@ private:
     bool absorb_decode_segment(const std::string& boxes_tensor, std::string& dfl_out,
                                size_t& dropped_nodes);
     bool recognize_dfl(const std::string& dfl_out, dfl_unit& d);
+    // pose 出口第三路（kpt 分支）：识别并吸收 cv4 三尺度 CBS + 图内已折叠的 kpts_decode
+    bool recognize_kpt_branch(const std::string& kpt_tensor, kpt_unit& k);
     bool recognize_detect_head(const std::string& out_tensor);
 
     // 顶层数据流递归：返回"产出该张量的内部算子名"（图输入返回 kInputHandle）
@@ -932,6 +946,438 @@ bool matcher::absorb_decode_segment(const std::string& boxes_tensor, std::string
 }
 
 // ==============================================================================
+// pose 出口第三路：kpt 分支（cv4 三尺度 CBS + 图内已折叠的 kpts_decode）
+// ==============================================================================
+//
+// 观察形态（库内魔改 pose 与原生 pose 同形，事实见 T1 取证报告 §2.4）：
+//   出口 Concat(axis=1)[0]=dbox  [1]=cls  [2]=kpt
+//   kpt ← Reshape[0|1, 3K, -1] ← Concat(axis=2)[xy, vis]
+//        xy  ← Mul(strides[1,A]) ← Add(anchor[2,A]) ← Mul(2.0) ← Slice[0:2]
+//        vis ← Sigmoid ← Slice[2:3]
+//        两个 Slice 的数据源都是 Reshape[0|1, K, 3, -1] ← Concat(axis=2) ← 逐尺度
+//        Reshape[0|1, 3K, -1] ← cv4.s.2（1×1，3K 通道）；cv4.s = 3×3 CBS → 3×3 CBS → 1×1
+//
+// 两个口径（不要放宽）：
+// - **判据显式**：Reshape 目标形状、Slice 的 starts/ends/axes/steps、Mul/Add 的常量内容
+//   （2.0 / anchor 网格 / strides 分段）都逐项核对**实测值**（由 build/t14_pose_evidence/
+//   s10_t2_kpt_consts.json 与 s11_t2_kpt_wiring.json 读出），任一项不符 ⇒ 确定性拒绝。
+// - **折叠语义（C7）**：坐标在图内已是 letterbox 像素（(2*pred + grid)*stride）、vis 已
+//   sigmoid ⇒ 下游不得再 dfl_decode / 再 sigmoid。该约定的载体是 pose_head 的
+//   decode_folded=true 参数。
+//
+// 与 cls/reg 分支的关系：cv4.s 与 cv2.s/cv3.s 同构（CBS 深度 2 + 1×1 尾），因此逐尺度
+// 复用 recognize_branch 吸收（cv4 的 9 Conv + 6 Sigmoid + 6 Mul = 21 节点），本函数只
+// 额外吸收后段 29 节点 ⇒ 整段 50 节点（T1 的 kpt_segment_inventory 口径）。
+bool matcher::recognize_kpt_branch(const std::string& kpt_tensor, kpt_unit& k) {
+    // 吸收计数口径：本函数进入前/后被 consumed_ 标记的节点数之差 = 本段吸收的源节点数
+    // （cv4 三尺度 21 + 后段 29 = 50，与 T1 的 kpt_segment_inventory 同口径）。
+    const size_t consumed_before =
+        static_cast<size_t>(std::count(consumed_.begin(), consumed_.end(), true));
+    k.absorbed = 0;
+    auto shape_text = [](const std::vector<int64_t>& v) {
+        std::string s = "[";
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i) s += ",";
+            s += std::to_string(v[i]);
+        }
+        return s + "]";
+    };
+    auto is_const_side = [this](const std::string& t) { return is_constant_output(t); };
+
+    // ── 末段 Reshape：目标形状必须是 [0|1, 3K, -1]（K = 关键点数，通道恒为 3K）──
+    const pnn::node* tail = producer(kpt_tensor);
+    if (!tail || tail->op_type != "Reshape" || tail->input.size() != 2) {
+        fail(st_unrecognized_pattern, tail,
+             "pose 出口 Concat 的第三路不是 Reshape（kpt 分支以 Reshape[0|1,3K,-1] 收尾）");
+        return false;
+    }
+    std::vector<int64_t> tail_shape;
+    if (!constant_ints(tail->input[1], tail_shape)) {
+        fail(st_bad_tensor, tail, "kpt 分支末段 Reshape 的目标形状不是整型常量");
+        return false;
+    }
+    if (tail_shape.size() != 3 || (tail_shape[0] != 0 && tail_shape[0] != 1) ||
+        tail_shape[1] <= 0 || tail_shape[1] % 3 != 0 || tail_shape[2] != -1) {
+        fail(st_bad_attribute, tail,
+             "kpt 分支末段 Reshape 的目标形状不是 [0|1, 3K, -1]（实际 " +
+                 shape_text(tail_shape) + "）");
+        return false;
+    }
+    k.kpt_channels = static_cast<size_t>(tail_shape[1]);
+    const size_t kpt_points = k.kpt_channels / 3;
+    mark(tail);
+
+    // ── xy|vis 拼接：axis=2 即 3D 张量的末轴（这里拼的是坐标维，x/y 2 通道 + vis 1 通道）──
+    const pnn::node* cat = producer(tail->input[0]);
+    if (!cat || cat->op_type != "Concat" || cat->input.size() != 2) {
+        fail(st_unrecognized_pattern, cat,
+             "kpt 分支末段 Reshape 的输入不是 (xy, vis) 两路 Concat");
+        return false;
+    }
+    {
+        int64_t axis = 0;
+        bool f = false;
+        if (!attr_int(*cat, std_attr::kAxis, axis, f) || (axis != 2 && axis != -1)) {
+            fail(st_bad_attribute, cat,
+                 "kpt 分支的 (xy, vis) 拼接不是沿坐标维（axis 需为 2 或 -1）");
+            return false;
+        }
+    }
+    mark(cat);
+
+    // 两路按实测顺序定死：[0]=xy（strides 乘完）、[1]=vis（sigmoid 之后）
+    const pnn::node* vis_sig = producer(cat->input[1]);
+    if (!vis_sig || vis_sig->op_type != "Sigmoid" || vis_sig->input.size() != 1) {
+        fail(st_unrecognized_pattern, vis_sig,
+             "kpt 分支的 vis 一路不是 Sigmoid(Slice[2:3])");
+        return false;
+    }
+    const pnn::node* xy_scale_mul = producer(cat->input[0]);
+    if (!xy_scale_mul || xy_scale_mul->op_type != "Mul" || xy_scale_mul->input.size() != 2) {
+        fail(st_unrecognized_pattern, xy_scale_mul,
+             "kpt 分支的 xy 一路末端不是 Mul(…, strides)");
+        return false;
+    }
+
+    // ── vis 侧：Sigmoid ← Slice[2:3]（坐标维最后一通道 = 可见度）──
+    mark(vis_sig);
+    const pnn::node* vis_slice = producer(vis_sig->input[0]);
+    if (!vis_slice || vis_slice->op_type != "Slice" || vis_slice->input.size() != 5) {
+        fail(st_unrecognized_pattern, vis_slice,
+             "kpt 分支的 vis 侧不是 Slice[2:3]（Sigmoid 必须作用在 vis 切片上）");
+        return false;
+    }
+    // Slice 的四元组（opset 13 的输入序：data, starts, ends, axes, steps）
+    auto read_slice = [this](const pnn::node& n, std::vector<int64_t>& starts,
+                             std::vector<int64_t>& ends, std::vector<int64_t>& axes,
+                             std::vector<int64_t>& steps) {
+        return constant_ints(n.input[1], starts) && constant_ints(n.input[2], ends) &&
+               constant_ints(n.input[3], axes) && constant_ints(n.input[4], steps);
+    };
+    {
+        std::vector<int64_t> st, en, ax, sp;
+        if (!read_slice(*vis_slice, st, en, ax, sp)) {
+            fail(st_bad_tensor, vis_slice,
+                 "kpt 分支 vis 侧 Slice 的 starts/ends/axes/steps 不是整型常量");
+            return false;
+        }
+        if (!seq_equals(st, {2}) || !seq_equals(en, {3}) || !seq_equals(ax, {2}) ||
+            !seq_equals(sp, {1})) {
+            fail(st_bad_attribute, vis_slice,
+                 "kpt 分支 vis 侧 Slice 的切法不是 starts=[2] ends=[3] axes=[2] steps=[1]"
+                 "（实际 starts=" + shape_text(st) + " ends=" + shape_text(en) +
+                     " axes=" + shape_text(ax) + " steps=" + shape_text(sp) + "）");
+            return false;
+        }
+    }
+    mark(vis_slice);
+
+    // ── xy 侧：Mul(strides) ← Add(anchor) ← Mul(2.0) ← Slice[0:2] ──
+    std::string stride_const;
+    {
+        const bool c0 = is_const_side(xy_scale_mul->input[0]);
+        const bool c1 = is_const_side(xy_scale_mul->input[1]);
+        if (c0 == c1) {
+            fail(st_unrecognized_pattern, xy_scale_mul,
+                 "kpt 分支 xy 侧的 Mul 必须是一路数据、一路 strides 常量");
+            return false;
+        }
+        stride_const = c0 ? xy_scale_mul->input[0] : xy_scale_mul->input[1];
+    }
+    mark(xy_scale_mul);
+    const pnn::node* xy_anchor_add = producer(
+        is_const_side(xy_scale_mul->input[0]) ? xy_scale_mul->input[1]
+                                             : xy_scale_mul->input[0]);
+    if (!xy_anchor_add || xy_anchor_add->op_type != "Add" || xy_anchor_add->input.size() != 2) {
+        fail(st_unrecognized_pattern, xy_anchor_add,
+             "kpt 分支 xy 侧的 strides 乘之前不是 Add(…, anchor_grid)");
+        return false;
+    }
+    std::string anchor_const;
+    {
+        const bool c0 = is_const_side(xy_anchor_add->input[0]);
+        const bool c1 = is_const_side(xy_anchor_add->input[1]);
+        if (c0 == c1) {
+            fail(st_unrecognized_pattern, xy_anchor_add,
+                 "kpt 分支的 anchor Add 必须是一路数据、一路 anchor 网格常量");
+            return false;
+        }
+        anchor_const = c0 ? xy_anchor_add->input[0] : xy_anchor_add->input[1];
+    }
+    mark(xy_anchor_add);
+    const pnn::node* xy_center_mul = producer(
+        is_const_side(xy_anchor_add->input[0]) ? xy_anchor_add->input[1]
+                                              : xy_anchor_add->input[0]);
+    if (!xy_center_mul || xy_center_mul->op_type != "Mul" || xy_center_mul->input.size() != 2) {
+        fail(st_unrecognized_pattern, xy_center_mul,
+             "kpt 分支 xy 侧的 anchor Add 之前不是 Mul(…, 2.0)（kpts_decode 的 2*pred 折叠）");
+        return false;
+    }
+    {
+        // 2.0 常量：内容必须是标量 2（图内折叠 (2*pred + grid)*stride 的系数）
+        const bool c0 = is_const_side(xy_center_mul->input[0]);
+        const bool c1 = is_const_side(xy_center_mul->input[1]);
+        if (c0 == c1) {
+            fail(st_unrecognized_pattern, xy_center_mul,
+                 "kpt 分支 xy 侧的 2*pred 乘必须是一路数据、一路标量常量");
+            return false;
+        }
+        const std::string cst = c0 ? xy_center_mul->input[0] : xy_center_mul->input[1];
+        std::vector<float> v;
+        if (!constant_floats(cst, v) || v.size() != 1 || v[0] != 2.0f) {
+            fail(st_bad_attribute, xy_center_mul,
+                 "kpt 分支 xy 侧的 2*pred 常量不是标量 2.0（kpts_decode 折叠判据）");
+            return false;
+        }
+    }
+    mark(xy_center_mul);
+    const pnn::node* xy_slice = producer(
+        is_const_side(xy_center_mul->input[0]) ? xy_center_mul->input[1]
+                                              : xy_center_mul->input[0]);
+    if (!xy_slice || xy_slice->op_type != "Slice" || xy_slice->input.size() != 5) {
+        fail(st_unrecognized_pattern, xy_slice, "kpt 分支的 xy 侧不是 Slice[0:2]");
+        return false;
+    }
+    {
+        std::vector<int64_t> st, en, ax, sp;
+        if (!read_slice(*xy_slice, st, en, ax, sp)) {
+            fail(st_bad_tensor, xy_slice,
+                 "kpt 分支 xy 侧 Slice 的 starts/ends/axes/steps 不是整型常量");
+            return false;
+        }
+        if (!seq_equals(st, {0}) || !seq_equals(en, {2}) || !seq_equals(ax, {2}) ||
+            !seq_equals(sp, {1})) {
+            fail(st_bad_attribute, xy_slice,
+                 "kpt 分支 xy 侧 Slice 的切法不是 starts=[0] ends=[2] axes=[2] steps=[1]"
+                 "（实际 starts=" + shape_text(st) + " ends=" + shape_text(en) +
+                     " axes=" + shape_text(ax) + " steps=" + shape_text(sp) + "）");
+            return false;
+        }
+    }
+    mark(xy_slice);
+
+    // 两个 Slice 必须吃同一份 Reshape[0|1, K, 3, -1]（xy 与 vis 同源）
+    if (xy_slice->input[0] != vis_slice->input[0]) {
+        fail(st_unrecognized_pattern, xy_slice,
+             "kpt 分支的 xy 与 vis 两个 Slice 不是同一个 Reshape[0|1,K,3,-1] 的切片");
+        return false;
+    }
+    const pnn::node* mid = producer(xy_slice->input[0]);
+    if (!mid || mid->op_type != "Reshape" || mid->input.size() != 2) {
+        fail(st_unrecognized_pattern, mid,
+             "kpt 分支的两个 Slice 的数据源不是 Reshape[0|1, K, 3, -1]");
+        return false;
+    }
+    {
+        std::vector<int64_t> shape;
+        if (!constant_ints(mid->input[1], shape)) {
+            fail(st_bad_tensor, mid, "kpt 分支 Reshape[0|1,K,3,-1] 的目标形状不是整型常量");
+            return false;
+        }
+        if (shape.size() != 4 || (shape[0] != 0 && shape[0] != 1) || shape[1] <= 0 ||
+            shape[2] != 3 || shape[3] != -1) {
+            fail(st_bad_attribute, mid,
+                 "kpt 分支的展开 Reshape 目标形状不是 [0|1, K, 3, -1]（实际 " +
+                     shape_text(shape) + "）");
+            return false;
+        }
+        if (static_cast<size_t>(shape[1]) != kpt_points) {
+            fail(st_bad_attribute, mid,
+                 "kpt 分支的关键点数与通道数不自洽（K=" + std::to_string(shape[1]) +
+                     " vs 3K=" + std::to_string(k.kpt_channels) + "）");
+            return false;
+        }
+    }
+    mark(mid);
+
+    // ── 跨尺度拼接 Concat(axis=2)：逐尺度 Reshape[0|1, 3K, -1] ← cv4.s.2 ──
+    const pnn::node* scale_cat = producer(mid->input[0]);
+    if (!scale_cat || scale_cat->op_type != "Concat" || scale_cat->input.size() < 2) {
+        fail(st_unrecognized_pattern, scale_cat,
+             "kpt 分支的跨尺度拼接不是 Concat(≥2 路)");
+        return false;
+    }
+    {
+        int64_t axis = 0;
+        bool f = false;
+        if (!attr_int(*scale_cat, std_attr::kAxis, axis, f) || (axis != 2 && axis != -1)) {
+            fail(st_bad_attribute, scale_cat,
+                 "kpt 分支的跨尺度拼接不是沿末轴（axis 需为 2 或 -1）");
+            return false;
+        }
+    }
+    mark(scale_cat);
+    const size_t scales = scale_cat->input.size();
+
+    k.branch.resize(scales);
+    k.in_channels.assign(scales, 0);
+    for (size_t s = 0; s < scales; ++s) {
+        const pnn::node* r = producer(scale_cat->input[s]);
+        if (!r || r->op_type != "Reshape" || r->input.size() != 2) {
+            fail(st_unrecognized_pattern, r,
+                 "kpt 跨尺度拼接的输入不是逐尺度展平 Reshape");
+            return false;
+        }
+        std::vector<int64_t> shape;
+        if (!constant_ints(r->input[1], shape)) {
+            fail(st_bad_tensor, r, "kpt 逐尺度展平 Reshape 的目标形状不是整型常量");
+            return false;
+        }
+        // 逐尺度形状 [0|1, 3K, -1]（与末段 Reshape 同形，K 必须一致）
+        if (shape.size() != 3 || (shape[0] != 0 && shape[0] != 1) ||
+            shape[1] != tail_shape[1] || shape[2] != -1) {
+            fail(st_bad_attribute, r,
+                 "kpt 逐尺度展平 Reshape 的目标形状不是 [0|1, " +
+                     std::to_string(k.kpt_channels) + ", -1]（实际 " + shape_text(shape) +
+                     "）");
+            return false;
+        }
+        mark(r);
+        if (!recognize_branch(r->input[0], k.branch[s])) return false;
+        if (k.branch[s].tail.k != 1 || k.branch[s].tail.stride != 1 ||
+            k.branch[s].tail.pad != 0) {
+            fail(st_bad_attribute, k.branch[s].tail.node,
+                 "cv4 分支末端卷积必须是 1×1/s1/p0");
+            return false;
+        }
+        if (k.branch[s].tail.out_c != k.kpt_channels) {
+            fail(st_bad_attribute, k.branch[s].tail.node,
+                 "cv4 分支末端输出通道数不等于 3K（" +
+                     std::to_string(k.branch[s].tail.out_c) + " vs " +
+                     std::to_string(k.kpt_channels) + "）");
+            return false;
+        }
+        k.in_channels[s] = static_cast<int>(k.branch[s].depth > 0
+                                                ? k.branch[s].cbs.front().conv.in_c
+                                                : k.branch[s].tail.in_c);
+    }
+
+    // ── strides 常量：[1, A] 的逐尺度分段（实测 8×6400 / 16×1600 / 32×400）──
+    std::vector<float> stride_vals;
+    if (!constant_floats(stride_const, stride_vals)) {
+        fail(st_bad_tensor, xy_scale_mul, "kpt 分支的 strides 常量无法读取为 float");
+        return false;
+    }
+    const size_t anchors = stride_vals.size();
+    if (anchors == 0) {
+        fail(st_bad_attribute, xy_scale_mul, "kpt 分支的 strides 常量是空张量");
+        return false;
+    }
+    // 静态输入维度：逐尺度锚点数 = (H/stride)×(W/stride)，strides 分段长度必须逐尺度吻合
+    size_t in_h = 0, in_w = 0;
+    {
+        const pnn::graph& g = graph();
+        if (g.input.empty() || !g.input[0].type || !g.input[0].type->tensor ||
+            g.input[0].type->tensor->shape.dim.size() != 4) {
+            fail(st_unsupported_variant, xy_scale_mul,
+                 "kpt 分支的锚点/步长自证需要静态 [1,3,H,W] 图输入（当前图输入维度不可静态确定）");
+            return false;
+        }
+        const auto& dims = g.input[0].type->tensor->shape.dim;
+        if (!dims[2].dim_value_set || !dims[3].dim_value_set || dims[2].dim_value <= 0 ||
+            dims[3].dim_value <= 0) {
+            fail(st_unsupported_variant, xy_scale_mul,
+                 "kpt 分支的锚点/步长自证需要静态 H/W（当前图输入为动态尺寸）");
+            return false;
+        }
+        in_h = static_cast<size_t>(dims[2].dim_value);
+        in_w = static_cast<size_t>(dims[3].dim_value);
+    }
+    struct stride_run {
+        int stride;
+        size_t count;
+        size_t w;
+        size_t h;
+    };
+    std::vector<stride_run> runs;
+    for (float v : stride_vals) {
+        if (v <= 0.0f || std::fabs(v - std::round(v)) > 1e-6f) {
+            fail(st_bad_attribute, xy_scale_mul,
+                 "kpt 分支的 strides 常量含非正整数（" + std::to_string(v) + "）");
+            return false;
+        }
+        const int sv = static_cast<int>(std::lround(v));
+        if (runs.empty() || runs.back().stride != sv) {
+            runs.push_back({sv, 1, 0, 0});
+        } else {
+            ++runs.back().count;
+        }
+    }
+    if (runs.size() != scales) {
+        fail(st_unsupported_variant, xy_scale_mul,
+             "kpt 分支的 strides 常量分段数（" + std::to_string(runs.size()) +
+                 "）与 cv4 尺度数（" + std::to_string(scales) + "）不一致");
+        return false;
+    }
+    k.strides.resize(scales);
+    for (size_t s = 0; s < scales; ++s) {
+        const size_t st = static_cast<size_t>(runs[s].stride);
+        if (s > 0 && runs[s].stride <= runs[s - 1].stride) {
+            fail(st_bad_attribute, xy_scale_mul,
+                 "kpt 分支的 strides 分段不是递增（" + std::to_string(runs[s - 1].stride) +
+                     " → " + std::to_string(runs[s].stride) + "）");
+            return false;
+        }
+        if (in_h < st || in_w < st) {
+            fail(st_bad_attribute, xy_scale_mul,
+                 "kpt 分支的 strides=" + std::to_string(runs[s].stride) +
+                     " 与输入尺寸 " + std::to_string(in_h) + "×" + std::to_string(in_w) +
+                     " 不兼容");
+            return false;
+        }
+        runs[s].h = in_h / st;
+        runs[s].w = in_w / st;
+        if (runs[s].count != runs[s].h * runs[s].w) {
+            fail(st_bad_attribute, xy_scale_mul,
+                 "kpt 分支的 strides 分段长度（" + std::to_string(runs[s].count) +
+                     "）与三尺度假设 (S/stride)²（" + std::to_string(runs[s].h) + "×" +
+                     std::to_string(runs[s].w) + "）不符");
+            return false;
+        }
+        k.strides[s] = runs[s].stride;
+    }
+
+    // ── anchor 网格常量：[2, A]，row0 = x 索引、row1 = y 索引（逐尺度按 (h,w) 行优先展开）──
+    std::vector<float> anchor_vals;
+    if (!constant_floats(anchor_const, anchor_vals)) {
+        fail(st_bad_tensor, xy_anchor_add, "kpt 分支的 anchor 网格常量无法读取为 float");
+        return false;
+    }
+    if (anchor_vals.size() != 2 * anchors) {
+        fail(st_bad_attribute, xy_anchor_add,
+             "kpt 分支的 anchor 网格元素数（" + std::to_string(anchor_vals.size()) +
+                 "）不是 2×锚点数（" + std::to_string(2 * anchors) + "）");
+        return false;
+    }
+    {
+        size_t off = 0;
+        for (size_t s = 0; s < scales; ++s) {
+            for (size_t hw = 0; hw < runs[s].count; ++hw) {
+                const float want_x = static_cast<float>(hw % runs[s].w);
+                const float want_y = static_cast<float>(hw / runs[s].w);
+                // 布局：[2, A] 的 row-major ⇒ row0 在 [0, A)、row1 在 [A, 2A)
+                const float got_x = anchor_vals[off + hw];
+                const float got_y = anchor_vals[anchors + off + hw];
+                if (got_x != want_x || got_y != want_y) {
+                    fail(st_bad_attribute, xy_anchor_add,
+                         "kpt 分支的 anchor 网格第 " + std::to_string(s) + " 段第 " +
+                             std::to_string(hw) + " 项不是 (x=" + std::to_string(want_x) +
+                             ", y=" + std::to_string(want_y) + ")（实际 (" +
+                             std::to_string(got_x) + ", " + std::to_string(got_y) + ")）");
+                    return false;
+                }
+            }
+            off += runs[s].count;
+        }
+    }
+
+    k.kpt_shape = {static_cast<int>(kpt_points), 3};
+    k.absorbed = static_cast<size_t>(std::count(consumed_.begin(), consumed_.end(), true)) -
+                 consumed_before;
+    return true;
+}
+
+// ==============================================================================
 // DFL 表达：Reshape[0,4,reg_max,-1] → Transpose → Softmax → Transpose? → Conv(anchor)
 //           → Reshape[0,4,-1]
 // ==============================================================================
@@ -1107,11 +1553,13 @@ bool matcher::recognize_detect_head(const std::string& out_tensor) {
         fail(st_bad_tensor, nullptr, "图输出张量没有生产者: " + out_tensor);
         return false;
     }
-    if (out->op_type != "Concat" || out->input.size() != 2) {
+    if (out->op_type != "Concat" || (out->input.size() != 2 && out->input.size() != 3)) {
         fail(st_unrecognized_pattern, out,
-             "图输出不是 Concat(dbox, cls_prob)（标准 ultralytics 检测图的 output0 形态）");
+             "图输出不是 Concat(dbox, cls_prob[, kpt])（标准 ultralytics 检测/pose 图的 "
+             "output0 形态；实际入数 " + std::to_string(out->input.size()) + "）");
         return false;
     }
+    const bool pose_form = (out->input.size() == 3);
     {
         int64_t axis = 0;
         bool f = false;
@@ -1274,6 +1722,35 @@ bool matcher::recognize_detect_head(const std::string& out_tensor) {
         }
     }
 
+    // pose 形态：出口第三路是 kpt 分支（cv4 三尺度 CBS + 图内已解码的 kpts_decode）。
+    // 识别放在发射之前：先把 21（cv4）+ 29（后段）= 50 个源节点整段标记为已消费，
+    // 否则它们会落到 emit_value 的通用路径上（Reshape/Slice 等无归属 ⇒ V3C1021）。
+    kpt_unit kpt;
+    if (pose_form) {
+        if (!recognize_kpt_branch(out->input[2], kpt)) return false;
+        // 三尺度对齐：kpt 分支与 det 分支必须吃同一张特征图（照 cls/reg 的同款硬校验）
+        if (kpt.branch.size() != scales) {
+            fail(st_unrecognized_pattern, out,
+                 "pose 出口的 kpt 分支尺度数（" + std::to_string(kpt.branch.size()) +
+                     "）与 det 分支（" + std::to_string(scales) + "）不一致");
+            return false;
+        }
+        for (size_t s = 0; s < scales; ++s) {
+            if (kpt.branch[s].data_input != reg_branch[s].data_input) {
+                fail(st_unrecognized_pattern, kpt.branch[s].tail.node,
+                     "同一尺度的 kpt 与 reg 分支吃不同特征图（不是 yolov8-pose 头形态）");
+                return false;
+            }
+            if (kpt.in_channels[s] != in_channels[s]) {
+                fail(st_bad_attribute, kpt.branch[s].tail.node,
+                     "kpt 分支输入通道与 det 分支不一致（" +
+                         std::to_string(kpt.in_channels[s]) + " vs " +
+                         std::to_string(in_channels[s]) + "）");
+                return false;
+            }
+        }
+    }
+
     // 先发射上游数据流（后序：依赖在前），再追加检测头算子
     std::vector<std::string> deps(scales);
     for (size_t s = 0; s < scales; ++s) deps[s] = emit_value(reg_branch[s].data_input);
@@ -1288,6 +1765,9 @@ bool matcher::recognize_detect_head(const std::string& out_tensor) {
     oc.params["cls_branch_channels"] = cls_ch;
     oc.params["reg_branch_channels"] = reg_ch;
     auto& ro = net_.operators[op_index];
+    // add_op 会 push_back 到 net_.operators ⇒ 上面的引用在发射 pose_head 之后失效，
+    // 名前缀先取出来（detect_head 的输出 value 名 = 该节点名）。
+    const std::string detect_op_name = ro.name;
     for (size_t s = 0; s < scales; ++s) {
         const branch_unit* pair[2] = {&cls_branch[s], &reg_branch[s]};
         for (const branch_unit* b : pair) {
@@ -1333,6 +1813,89 @@ bool matcher::recognize_detect_head(const std::string& out_tensor) {
         }
     }
 
+    // ── pose_head：kpt 分支的复合算子节点（与 detect_head 同款 composite 手法）──
+    //
+    // 边界：本节点只在 IR 层出现（与 detect_head 并列，两个图输出）；它的算子契约
+    // （ports/params_schema/backends/CPU 前向）由 T3/T5 登记。T3 起
+    // `ensure_builtin_registered` 同时登记 pose_head 的图级 onnx_expand 规则（operator
+    // 级 snapshot_visible=false ⇒ 规则不进 RuleSetVersion），因此 check_expand_rules
+    // 不再拒绝该节点；执行器前向属 T5。
+    if (pose_form) {
+        // ── 分支结构参数（C11-④：执行器必须能「纯由 params 构造自身」，照 detect_head 的表法）──
+        // branch_depth：每尺度分支的层数（cv4 = CBS×n + 1×1 尾）。实测 n=2（3×3→3×3→1×1）
+        //   ⇒ branch_depth=3；深度由图上事实（cbs 个数）推出，不写字面量。
+        // cbs_channels：每尺度逐层输出通道，**scale-major 展平**（每尺度 branch_depth 项）。
+        //   实测 3 尺度 × [16,16,9]（16=cv4.s.0/cv4.s.1 输出，9=3K=cv4.s.2 输出）⇒ 9 项，
+        //   由 /model.22/cv4.{s}.{0,1,2}/conv/Conv 的权重形状读出
+        //   （证据：build/t14_pose_evidence/s5_head_anatomy_compact.txt 的
+        //    "cv4 (keypoint branch) CONV CHANNELS PER SCALE"）。
+        //   末项即 3K 尾通道，与 kpt_channels 互为自证。
+        const size_t pose_depth = kpt.branch[0].depth + 1;
+        std::vector<int> cbs_channels;
+        cbs_channels.reserve(scales * pose_depth);
+        for (size_t s = 0; s < scales; ++s) {
+            // 防御式断言：recognize_branch 已在（本文件前部）把每个分支的 depth 限死为
+            // {0,2} ⇒ 三尺度必然同形，本分支实际不可达（T2 修复审查轮指出的措辞偏差，
+            // 已改为「既有约束的断言」而非新增判据）。保留代码：若将来放宽
+            // recognize_branch 的深度约束，单一 branch_depth 仍需在此确定性拒绝。
+            if (kpt.branch[s].depth + 1 != pose_depth) {
+                fail(st_unrecognized_pattern, kpt.branch[s].tail.node,
+                     "cv4 逐尺度分支深度不一致（尺度 " + std::to_string(s) + " 为 " +
+                         std::to_string(kpt.branch[s].depth + 1) + " 层，尺度 0 为 " +
+                         std::to_string(pose_depth) +
+                         " 层）——单一 branch_depth 无法表达，拒绝");
+                return false;
+            }
+            for (const auto& c : kpt.branch[s].cbs) {
+                cbs_channels.push_back(static_cast<int>(c.conv.out_c));
+            }
+            cbs_channels.push_back(static_cast<int>(kpt.branch[s].tail.out_c));
+        }
+        const size_t pose_index = add_op("pose_head", deps);
+        auto& pc = net_.config.operators[pose_index];
+        // 参数 schema 与 detect_head 分离（D1 已否：不改 detect_head 的参数 schema）
+        //
+        // 「非缺省才写」的一致性说明（T2 质量轮追问）：detect_head / sppf 的变点参数有
+        // **既有缺省结构**可回落（不写键 = 旧结构），所以那些键只在值 ≠ 缺省时才写
+        // （先例 batch_norm.eps，见 lower.cpp:187-193）。pose_head 是**新增算子**，它的
+        // 每个参数都是 schema 里的必填构造项（C11-④：执行器要纯由 params 造出自身），
+        // 不存在「不写键 = 某个兼容结构」的分支 ⇒ 全部无条件写出，少了任何一个都应被
+        // 参数 schema 判定为非法。且该节点只出现在 pose 图里，office（det-only）图不会
+        // 产出它 ⇒ 不影响任何既有 plan_hash（本轮 test_v3_acceptance 已复现 041c8bda42cf7007）。
+        pc.params["kpt_channels"] = static_cast<int>(kpt.kpt_channels);
+        pc.params["kpt_shape"] = kpt.kpt_shape;                  // {K, 3}
+        pc.params["strides"] = kpt.strides;                      // {8,16,32}（实测常量读出）
+        pc.params["in_channels_list"] = kpt.in_channels;         // {64,128,256}
+        pc.params["branch_depth"] = static_cast<int>(pose_depth);  // 3（实测 CBS×2 + 1×1）
+        pc.params["cbs_channels"] = cbs_channels;                // {16,16,9} × 3 尺度（展平）
+        pc.params["decode_folded"] = true;                       // 图内已解码（C7）
+        // 权重：cv4 三尺度分支（逐尺度 CBS×n + 1×1 尾），顺序与 detect_head 同构
+        auto& pro = net_.operators[pose_index];
+        for (size_t s = 0; s < scales; ++s) {
+            for (const auto& c : kpt.branch[s].cbs) {
+                if (!require_composite_bn_eps(c, "pose_head")) return false;
+                push_param(pro, {c.conv.out_c, c.conv.in_c * c.conv.k * c.conv.k}, c.conv.weight);
+                push_param(pro, {c.conv.out_c}, c.conv.bias);
+                push_param(pro, {c.gamma.size()}, c.gamma);
+                push_param(pro, {c.beta.size()}, c.beta);
+                push_running(pro, c.mean, c.var);
+            }
+            const conv_unit& t = kpt.branch[s].tail;
+            push_param(pro, {t.out_c, t.in_c * t.k * t.k}, t.weight);
+            push_param(pro, {t.out_c}, t.bias);
+        }
+        net_.pose.kpt_channels = kpt.kpt_channels;
+        net_.pose.kpt_shape = kpt.kpt_shape;
+        net_.pose.strides = kpt.strides;
+        net_.pose.branch_depth = pose_depth;
+        net_.pose.cbs_channels = cbs_channels;
+        net_.pose.decode_folded = true;
+        net_.pose.absorbed_nodes = kpt.absorbed;
+        // 诊断（T2 质量门的「吸收前后计数差」）：kpt 段吸收的源节点数
+        rep_.pose_form = true;
+        rep_.kpt_segment_absorbed = kpt.absorbed;
+    }
+
     net_.detect.num_classes = nc;
     net_.detect.reg_max = dfl.reg_max;
     net_.detect.scales = scales;
@@ -1340,7 +1903,7 @@ bool matcher::recognize_detect_head(const std::string& out_tensor) {
     net_.detect.in_channels.assign(in_channels.begin(), in_channels.end());
     net_.detect.decode_segment_dropped = (dropped > 0);
     net_.detect.dropped_decode_nodes = dropped;
-    emitted_[out_tensor] = ro.name;
+    emitted_[out_tensor] = detect_op_name;
     return true;
 }
 
@@ -1375,12 +1938,35 @@ bool matcher::emit_c2f(const std::string& out_tensor, const cbs_unit& cv2) {
     }
     mark(cat);
 
-    // Split：cv1 输出 → 两半
+    // Split：cv1 输出 → 两半。
+    // 两种导出形态都认（判据等价，不得各写一套）：
+    //   - opset 13 早期导出（库内 office 资产）：分段走 `split` **属性**，input.size()==1；
+    //   - opset 17 导出（库内 pose 资产）：分段走**第二输入**的 int64 常量，input.size()==2。
+    // 分段内容必须严格等于 (hidden, hidden)：这既是 chunk(2) 的语义，也让「导出侧一改
+    // 分段就红」，识别不会悄悄认错。
     const pnn::node* split = producer(cat->input[0]);
     if (!split || split->op_type != "Split" || split->output.size() != 2 ||
-        split->input.size() != 1) {
+        (split->input.size() != 1 && split->input.size() != 2)) {
         fail(st_unrecognized_pattern, split, "c2f 的首个 Concat 输入不是来自 Split(2)");
         return false;
+    }
+    // 分段来源：属性优先（存在时以属性为准），否则读第二输入常量
+    std::vector<int64_t> split_sizes;
+    bool split_sizes_known = false;
+    {
+        bool f = false;
+        const std::vector<int64_t> attr_split = attr_ints(*split, std_attr::kSplit, f);
+        if (f) {
+            split_sizes = attr_split;
+            split_sizes_known = true;
+        } else if (split->input.size() == 2) {
+            if (!constant_ints(split->input[1], split_sizes)) {
+                fail(st_bad_tensor, split,
+                     "c2f 的 Split 分段（第二输入）不是整型常量: " + split->input[1]);
+                return false;
+            }
+            split_sizes_known = true;
+        }
     }
     {
         int64_t axis = 0;
@@ -1404,6 +1990,22 @@ bool matcher::emit_c2f(const std::string& out_tensor, const cbs_unit& cv2) {
         return false;
     }
     const size_t hidden = cv1.conv.out_c / 2;
+    if (split_sizes_known) {
+        if (split_sizes.size() != 2 ||
+            split_sizes[0] != static_cast<int64_t>(hidden) ||
+            split_sizes[1] != static_cast<int64_t>(hidden)) {
+            std::string got = "[";
+            for (size_t i = 0; i < split_sizes.size(); ++i) {
+                if (i) got += ",";
+                got += std::to_string(split_sizes[i]);
+            }
+            got += "]";
+            fail(st_bad_attribute, split,
+                 "c2f 的 Split 分段不是 (hidden, hidden) = [" + std::to_string(hidden) +
+                     "," + std::to_string(hidden) + "]（实际 " + got + "）");
+            return false;
+        }
+    }
     const size_t blocks = cat->input.size() - 2;
 
     std::vector<cbs_unit> block_cv1, block_cv2;
@@ -1605,7 +2207,33 @@ bool matcher::emit_sppf(const std::string& out_tensor, const cbs_unit& cv2) {
         prev = cat->input[i];
     }
     cbs_unit cv1;
-    if (!recognize_cbs(cat->input[0], cv1)) return false;
+    // 变体判别（T3）：结构**由图上事实决定**，参数写进 IR 交算子按参数构造自身。
+    //   - cat->input[0] 的生产者直接是 Conv（裸 Conv 形态）⇒ cv1 = Conv（无激活），
+    //     补恒等 BN 四元组（导出侧已把 BN 折进 Conv 权重），`cv1_act=false`；
+    //     该形态来自 ultralytics 新版 SPPF(cv1 act=False) 的导出。
+    //   - 否则走既有 CBS 三连识别（标准图含 BN 或补恒等四元组的既有分支）⇒ 缺省结构，
+    //     **不写 cv1_act 键**（显式写缺省 true 会进 ir_hash/canonical_json，必破台账）。
+    bool cv1_act = true;
+    {
+        const pnn::node* cv1_feeder = producer(cat->input[0]);
+        if (cv1_feeder && cv1_feeder->op_type == "Conv") {
+            std::string err;
+            if (!parse_conv(*cv1_feeder, cv1.conv, err)) {
+                fail(st_bad_attribute, cv1_feeder, err);
+                return false;
+            }
+            mark(cv1_feeder);
+            cv1.bn_eps = kBnIdentityEps;
+            cv1.gamma = bn_identity_scale(cv1.conv.out_c, cv1.bn_eps);
+            cv1.beta = bn_zeros(cv1.conv.out_c);
+            cv1.mean = bn_zeros(cv1.conv.out_c);
+            cv1.var = bn_ones(cv1.conv.out_c);
+            cv1.seq = {"Conv"};
+            cv1_act = false;
+        } else if (!recognize_cbs(cat->input[0], cv1)) {
+            return false;
+        }
+    }
     if (cv1.conv.k != 1 || cv2.conv.k != 1) {
         fail(st_bad_attribute, cv1.conv.node, "sppf 的 cv1/cv2 必须是 1×1");
         return false;
@@ -1622,7 +2250,7 @@ bool matcher::emit_sppf(const std::string& out_tensor, const cbs_unit& cv2) {
         seq.emplace_back("MaxPool");
         seq.emplace_back("Concat");
         seq.insert(seq.end(), cv2.seq.begin(), cv2.seq.end());
-        auto v = verify_rule_sequence(seq, "sppf", expand_shape{});
+        auto v = verify_rule_sequence(seq, "sppf", expand_shape{}, cv1_act);
         if (!v.ok()) {
             fail(st_unrecognized_pattern, cat, "sppf 的标准算子序列与映射表不一致: " + v.message());
             return false;
@@ -1642,6 +2270,11 @@ bool matcher::emit_sppf(const std::string& out_tensor, const cbs_unit& cv2) {
         oc.params["out_channels"] = static_cast<int>(cv2.conv.out_c);
         oc.params["kernel_size"] = static_cast<int>(k);
         oc.params["mid_channels"] = static_cast<int>(cv1.conv.out_c);
+        // 写键铁律（T3 质量门）：只在 cv1_act ≠ 缺省(true) 时写。IR params 恒进
+        // ir_hash（serialize.cpp）与 canonical_json（exec_plan.cpp），对 office/CBS
+        // 形态显式写 true 会破坏 bb0067336ec62d80 / 041c8bda42cf7007。先例：
+        // batch_norm.eps（lower.cpp）。
+        if (!cv1_act) oc.params["cv1_act"] = false;
         auto& ro = net_.operators[idx];
         const cbs_unit* pair[2] = {&cv1, &cv2};
         for (const cbs_unit* c : pair) {
@@ -1910,22 +2543,36 @@ mylib::result<matched_network> matcher::run() {
     }
 
     if (g.output.size() == 1) {
-        // 单输出：检测头形态（出口 Concat(dbox, Sigmoid(cls))）走 detect_head 识别；
-        // 其余单输出图（如两个 CBS 分支 Concat 拼通道）走通用数据流发射。
+        // 单输出：检测/pose 头形态（出口 Concat(dbox, Sigmoid(cls)[, kpt])）走 detect_head
+        // 识别；其余单输出图（如两个 CBS 分支 Concat 拼通道）走通用数据流发射。
+        //
+        // pose 分流口径（T2）：出口 Concat 为 3 输入时，第三路必须**确实**能被
+        // recognize_kpt_branch 识别（Reshape/Concat/Slice/Sigmoid/Mul/Add 全链 + cv4 三尺度）；
+        // 识别不了不做"弱条件放行"——直接按未识别形态确定性拒绝并给节点清单，
+        // 避免把任意 3 路拼接图误当 pose 头。
         const pnn::node* out = producer(g.output[0].name);
-        const pnn::node* cls_side =
-            (out && out->op_type == "Concat" && out->input.size() == 2)
-                ? producer(out->input[1])
-                : nullptr;
-        const bool detect_like =
-            out && out->op_type == "Concat" && out->input.size() == 2 && cls_side &&
-            cls_side->op_type == "Sigmoid";
+        const size_t exit_arity =
+            (out && out->op_type == "Concat") ? out->input.size() : 0;
+        const pnn::node* cls_side = (exit_arity == 2 || exit_arity == 3)
+                                        ? producer(out->input[1])
+                                        : nullptr;
+        // 2 输入 = 现有 det 形态（判据与改前逐字一致，office 零回归）；
+        // 3 输入 = pose 形态，末路的可识别性由 recognize_detect_head → recognize_kpt_branch
+        // 显式判定（识别不了 ⇒ 明确失败 + 节点清单，不做弱条件放行）。
+        const bool detect_like = out && out->op_type == "Concat" &&
+                                 (exit_arity == 2 || exit_arity == 3) && cls_side &&
+                                 cls_side->op_type == "Sigmoid";
         if (detect_like) {
             if (!recognize_detect_head(g.output[0].name)) {
                 return mylib::result<matched_network>::failure(
                     matcher_error_code(rep_.status), rep_.detail);
             }
-            net_.source_outputs.emplace_back(g.output[0].name, net_.operators.back().name);
+            // 出口张量的生产算子：recognize_detect_head 记的是 detect_head（pose 形态下
+            // 后面还追加了 pose_head，不能用 operators.back()）。
+            const auto emit_it = emitted_.find(g.output[0].name);
+            const std::string producer_op =
+                (emit_it != emitted_.end()) ? emit_it->second : net_.operators.back().name;
+            net_.source_outputs.emplace_back(g.output[0].name, producer_op);
         } else {
             const std::string handle = emit_value(g.output[0].name);
             if (failed_) {
@@ -2039,7 +2686,8 @@ std::vector<std::string> matcher::rule_pattern(const char* internal_type) const 
 
 mylib::result<void> matcher::verify_rule_sequence(
     const std::vector<std::string>& observed, const std::string& op_type,
-    const ::AI::neural_network::versioning::onnx::expand_shape& shape) const {
+    const ::AI::neural_network::versioning::onnx::expand_shape& shape,
+    bool sppf_cv1_act) const {
     // CBS 三连（conv_bn_silu）在 ONNX 图上不发射融合节点：序列由三条子规则 pattern
     // 拼接，融合规则（fold_cbs_conv_bn_silu）在编译期才生效（C11 无 mode 字段）。
     const bool cbs_only = (op_type == "conv_bn_silu");
@@ -2111,7 +2759,15 @@ mylib::result<void> matcher::verify_rule_sequence(
         if (!c.ok()) return c;
         push_cbs();
     } else if (op_type == "sppf") {
-        push_cbs();
+        // cv1 的形态由图上事实决定（`sppf` 算子的 cv1_act 配置）：CBS ⇒ 三连；
+        // 裸 Conv ⇒ 只有 Conv（其 BN 由识别侧补恒等四元组，不参与标准算子序列）。
+        // 这是「同一算子两态」的结构自证，不是按模型/版本分支。
+        if (sppf_cv1_act) {
+            push_cbs();
+        } else {
+            auto cv = expect_atom("Conv");
+            if (!cv.ok()) return cv;
+        }
         for (int i = 0; i < 3; ++i) {
             auto m = expect_atom("MaxPool");
             if (!m.ok()) return m;

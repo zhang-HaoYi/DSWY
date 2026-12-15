@@ -89,6 +89,9 @@
 #include "AI/neural_network/v3/registry/builtin_rules.h"
 #include "AI/neural_network/v3/registry/registry.h"
 #include "AI/neural_network/v3/run/executor.h"
+// T3（纯追加）：V3 GPU 臂——单帧顺序 GPU 执行器（GpuExecSession）。既有 CPU 臂仍走
+// run::Session；两者只共享 ExecPlan 与核心算子，互不改语义。
+#include "AI/neural_network/v3/run/gpu_executor.h"
 
 #include "asset_skip.h"          // 真实模型资产缺失的统一跳过语义（缺 → 77；严格 → 1）
 #include "runtime/thread_pool.hpp"
@@ -134,6 +137,12 @@
 
 using namespace AI::neural_network;
 using namespace AI::neural_network::inference;
+
+// T2 性能调试层：bench 是 T5 的证据来源，必须在**命名空间作用域**（main 所在 TU）里
+// 挂一个静态实例 —— 否则 MYLIB_V3_PROFILE=1 的构建跑 bench 会零输出（全仓此前无任何
+// layer 实例）。关闭态（缺省 0）下这两行整体消失：include 仍是空壳头，宏展开为空。
+#include "AI/neural_network/v3/run/profile_layer.h"
+MYLIB_V3_PROFILE_DECLARE_LAYER(g_v3_profile);
 
 namespace onnx_std = AI::neural_network::versioning::onnx;
 namespace v3ns = AI::neural_network::v3;
@@ -858,7 +867,7 @@ const char* device_name(compute::compute_device d) {
 //
 // T5 修复轮（设备接线）：`--device rhi` 时在 build_dag **之前** set_device(RHI)——
 // 排序照 test_v2_dx12_parallel.cpp:221/226（「先设设备（build_dag 时下发算子）」）；
-// run_yolov8.cpp:664 是在 build/load **之后**设，两者等价：V1 每次前向入口都重新下发
+// run_yolov8.cpp:1586 是在 build/load **之后**设，两者等价：V1 每次前向入口都重新下发
 // 设备（inference_engine.cpp:262-266），V2 的 build_dag 末尾与 set_device 都会调
 // apply_device_to_operators_（parallel_inference_engine.cpp:341/:929），load 只回填
 // 权重不换算子对象。缺省（不带 --device rhi）不调用 set_device ⇒ 设备保持缺省 CPU
@@ -1291,12 +1300,25 @@ struct V3Bundle {
     std::string err;
 };
 
+// T6 fusion arm（bench-only，env 门控）：MYLIB_V3_FUSION=1 ⇒ 本进程额外登记内置融合
+// 规则并把 CompileOptions::enable_fusion 置 true（CBS 三连 37→23 节点）。
+// 缺省（env 不设）零改动：不登记融合规则、不跑融合 pass，plan_hash/输出行逐字不变。
+bool v3_fusion_arm() {
+    const char* e = std::getenv("MYLIB_V3_FUSION");
+    return (e != nullptr && e[0] == '1' && e[1] == '\0');
+}
+
 // 构建 V3 计划（编译 + 权重回填）。manual 臂的权重来自同一 ONNX 资产的前端权重包
 // （两条前端只差 IR 来源；权重逐字节同源）。
 bool build_v3_plan(const Graph& g, const char* arm, V3Bundle& out) {
     v3r::Registry reg;
     v3c::ensure_builtin_registered(reg);
     v3r::ensure_builtin_onnx_rules(reg);   // 两臂同注册表 ⇒ plan_hash 可比
+    const bool fusion_arm = v3_fusion_arm();
+    if (fusion_arm) {
+        // 融合规则只在本 arm 登记：rule_set_version 随快照变（两臂同注册表仍可比）
+        v3r::ensure_builtin_fusion_rules(reg);
+    }
     v3c::CompileOptions opts;
     // 线程预算 = 块划分上限（编译期位图）。缺省 2：本机 office@160 的预算扫描
     // （2/4/8/16/32，t4_v3_logs/fix_bench_final_b*.out）显示 real 档各预算吞吐
@@ -1313,6 +1335,22 @@ bool build_v3_plan(const Graph& g, const char* arm, V3Bundle& out) {
         if (v > 0) v3_budget = std::min(v, 64);
     }
     opts.thread_budget = v3_budget;
+    // T6 fusion arm：仅在 MYLIB_V3_FUSION=1 时启用融合 pass（缺省 false 不变）
+    opts.enable_fusion = fusion_arm;
+
+    // 融合 plan 的节点数 < 权重包节点数，回填必须带注册表（FusionRule::weight_fold）；
+    // 非融合 arm 传 nullptr 与改前调用逐字等价。
+    auto bind_arm_weights = [&](v3ns::ExecPlan& plan, const v3f::WeightBundle& w) {
+        return v3f::bind_frontend_weights(plan, w, fusion_arm ? &reg : nullptr);
+    };
+    // 纯新增行（仅融合 arm 打印）：节点数/融合数/规则集版本自证本 arm 的装配口径
+    auto print_kind = [&](const v3ns::ExecPlan& plan) {
+        if (!fusion_arm) return;
+        std::printf("[BENCH-V3-KIND] graph=%s arm=%s fusion=1 nodes=%zu fusions=%zu "
+                    "rule_set=%s\n",
+                    g.tag.c_str(), arm, plan.nodes.size(), plan.fusions.size(),
+                    reg.rule_set_version().c_str());
+    };
 
     const bool manual = (std::string(arm) == "manual");
     if (manual) {
@@ -1340,11 +1378,12 @@ bool build_v3_plan(const Graph& g, const char* arm, V3Bundle& out) {
             out.err = "ONNX 权重源失败: " + wr.message();
             return false;
         }
-        auto bind = v3f::bind_frontend_weights(pr.value(), wr.value().weights);
+        auto bind = bind_arm_weights(pr.value(), wr.value().weights);
         if (!bind.ok()) {
             out.err = "权重回填失败: " + bind.message();
             return false;
         }
+        print_kind(pr.value());
         std::printf("[BENCH-V3-PLAN] graph=%s arm=%s nodes=%zu plan_hash=%s "
                     "bitmap=%s budget=%d bound_tensors=%zu\n",
                     g.tag.c_str(), arm, pr.value().nodes.size(),
@@ -1369,11 +1408,12 @@ bool build_v3_plan(const Graph& g, const char* arm, V3Bundle& out) {
         out.err = "compile 失败: " + pr.message();
         return false;
     }
-    auto bind = v3f::bind_frontend_weights(pr.value(), orr.value().weights);
+    auto bind = bind_arm_weights(pr.value(), orr.value().weights);
     if (!bind.ok()) {
         out.err = "权重回填失败: " + bind.message();
         return false;
     }
+    print_kind(pr.value());
     std::printf("[BENCH-V3-PLAN] graph=%s arm=%s nodes=%zu plan_hash=%s bitmap=%s "
                 "budget=%d bound_tensors=%zu\n",
                 g.tag.c_str(), arm, pr.value().nodes.size(), pr.value().plan_hash().c_str(),
@@ -1403,13 +1443,15 @@ bool v3_inline_intraop() {
 
 // 单轮 V3 测量（与 run_round 同节奏：latency 在途 1 逐帧提交-取走；real 档
 // 到达间隔 + 背压；round-warmup 用同一 Session 丢弃）
+// T3（只追加 device_tag 缺省参数）：device_tag 由调用方如实给出（本执行体恒为 CPU 路径，
+// 缺省 "CPU"）；GPU 臂走下面的 run_v3_round_gpu，不共用本函数。
 RoundMetrics run_v3_round(const Graph& g, const InputPool& pool, const BenchArgs& args,
                           v3run::Session& session, const std::string& tier, int inflight,
-                          int frames, const char* arm) {
+                          int frames, const char* arm, const char* device_tag = "CPU") {
     RoundMetrics m;
     const std::string label = tier;
-    std::printf("[BENCH-ARM-STATE] graph=%s tier=%s arm=%s device=\"CPU\"\n",
-                g.tag.c_str(), label.c_str(), arm);
+    std::printf("[BENCH-ARM-STATE] graph=%s tier=%s arm=%s device=\"%s\"\n",
+                g.tag.c_str(), label.c_str(), arm, device_tag);
 
     for (int i = 0; i < args.round_warmup; ++i) {
         auto s = session.submit({pool.at(i)});
@@ -1482,7 +1524,7 @@ RoundMetrics run_v3_round(const Graph& g, const InputPool& pool, const BenchArgs
 
     m = summarise(c, elapsed_ms);
     m.requested = frames;
-    m.device = "CPU";
+    m.device = device_tag;
     // 可证观测（C16）：内联策略与内联执行节点数（诊断用，不参与断言）
     const v3run::SessionStats st = session.stats();
     std::printf("[BENCH-V3-INLINE] graph=%s tier=%s arm=%s policy=%s intraop=%d nodes_inlined=%llu "
@@ -1490,6 +1532,227 @@ RoundMetrics run_v3_round(const Graph& g, const InputPool& pool, const BenchArgs
                 g.tag.c_str(), tier.c_str(), arm, st.inline_policy.c_str(), st.inline_intraop ? 1 : 0,
                 static_cast<unsigned long long>(st.nodes_inlined),
                 static_cast<unsigned long long>(st.inline_waits));
+    return m;
+}
+
+// ==============================================================================
+// T3（纯追加）：V3 GPU 臂 —— GpuExecSession 单轮测量
+//
+// 为什么另开一个执行体重载、而不是把 run_v3_round 参数化：CPU 臂（run::Session，并行
+// + 在途 + 交付策略）与 GPU 臂（GpuExecSession，顺序单帧）的执行体完全不同；CPU 臂
+// 一行不动，才能保证 `--device cpu` 的读数与改动前逐字一致（C10 纯追加）。
+//
+// 口径（尽量与 run_v3_round 对齐）：
+// - frame_ms：单帧执行体墙钟（CPU 版取 Delivery.frame_ms；GPU 版取 run_frame 墙钟）；
+// - e2e_ms  ：提交 → 取走（GPU 版顺序执行、无队列 ⇒ 与 frame_ms 同点取样，故两列相等，
+//             此处如实记录而不假装有排队/背压）；
+// - 轮内预热：同一台会话丢弃（与 CPU 版同节奏）；
+// - **compare_per_node 必须显式 false**：GpuExecOptions 的缺省是 true，会在同一帧里再
+//   跑一遍纯 CPU 参考，把口径污染成「GPU 帧 + 全 CPU 帧」（T10.4 已有教训：4.47 s/帧）。
+//   本函数在 [BENCH-V3-GPU-CFG] 行打印实际生效的选项，供质量轮取证。
+// ==============================================================================
+
+// V3 GPU 臂的退出码（0 = 无异常；77 = 无可用 GPU 上下文（跳过）；1 = 硬失败）。
+// 由 run_v3_tiers_gpu 经 raise_v3_gpu_abort 置位、main 在图表循环之后统一出口——
+// 绝不让 V3 臂静默退化为 CPU 臂。优先级：硬失败(1) > 跳过(77) > 正常(0)。
+int g_v3_gpu_abort_code = 0;
+
+void raise_v3_gpu_abort(int code) {
+    if (code == 1 || g_v3_gpu_abort_code == 0) g_v3_gpu_abort_code = code;
+}
+
+RoundMetrics run_v3_round_gpu(const Graph& g, const InputPool& pool, const BenchArgs& args,
+                              v3run::GpuExecSession& session, const v3run::GpuExecOptions& gopts,
+                              const std::string& tier, int inflight, int frames, const char* arm,
+                              const char* device_tag) {
+    RoundMetrics m;
+    std::printf("[BENCH-ARM-STATE] graph=%s tier=%s arm=%s device=\"%s\"\n", g.tag.c_str(),
+                tier.c_str(), arm, device_tag);
+    // 口径取证：选项真值 + 执行体形态（顺序单帧 ⇒ 实际在途恒为 1）
+    std::printf("[BENCH-V3-GPU-CFG] graph=%s tier=%s arm=%s inflight_req=%d "
+                "effective_inflight=1 exec=GpuExecSession(sequential,single-frame) "
+                "compare_per_node=%d fp16=%d fp16_track=\"%s\" available=%d "
+                "device_summary=\"%s\"\n",
+                g.tag.c_str(), tier.c_str(), arm, inflight, gopts.compare_per_node ? 1 : 0,
+                gopts.fp16 ? 1 : 0, gopts.fp16_track.c_str(), session.available() ? 1 : 0,
+                session.device_summary().c_str());
+
+    // 权重驻留：bind_weights 之后一次（幂等；帧内不再上传）
+    {
+        auto up = session.upload_weights();
+        if (!up.ok()) {
+            std::printf("[BENCH-V3-GPU] 权重驻留失败 arm=%s: %s（帧内算子仍会再试）\n", arm,
+                        up.error_string().c_str());
+        }
+    }
+
+    for (int i = 0; i < args.round_warmup; ++i) {
+        auto warm = session.run_frame({pool.at(i)});
+        if (!warm.ok()) {
+            std::printf("[BENCH-V3-GPU] 预热帧失败 arm=%s frame=%d: %s\n", arm, i,
+                        warm.error_string().c_str());
+            break;
+        }
+    }
+
+    Collected c;
+    c.frame_ms.reserve(static_cast<size_t>(frames));
+    c.e2e_ms.reserve(static_cast<size_t>(frames));
+    std::uint64_t gpu_nodes = 0, cpu_nodes = 0, single_calls = 0, multi_calls = 0;
+    std::uint64_t downloads = 0, frame_uploads = 0, fallback_nodes = 0;
+    // T6 M1（修复轮，纯追加）：惰性 CPU 镜像的取证列。downloads 口径不变，下列四项
+    // 只做增量记账，不改任何既有列/门。
+    std::uint64_t download_bytes = 0, deferred_nodes = 0, lazy_mirror_downloads = 0;
+    std::uint64_t mirror_failure_nodes = 0;
+    // T6 M2（纯追加）：命令批取证列（不改 COUNT/LAZY 的任何字段/格式）
+    std::uint64_t batch_calls = 0, batch_submits = 0, batch_flushes = 0;
+    int batch_frames = 0;
+    int zero_gpu_frames = 0, measured = 0;
+
+    // T6 M1（修复轮）：显存峰值 —— 在**帧边界**采样 compute_context::query_vram
+    // （DX12 后端 = DXGI IDXGIAdapter3::QueryVideoMemoryInfo(LOCAL) 的 CurrentUsage）。
+    // 口径：适配器级 LocalUsage（**含其它进程**），不是本进程独占；只在同窗/同臂间比较。
+    // 采样点全部落在 run_frame 的计时窗口之外 ⇒ 不影响 frame_ms。
+    std::uint64_t vram_peak_used = 0, vram_total = 0;
+    auto sample_vram = [&]() {
+        compute::compute_context::vram_info vi;
+        if (compute::compute_context::instance().query_vram(vi)) {
+            if (vi.used_bytes > vram_peak_used) vram_peak_used = vi.used_bytes;
+            if (vi.total_bytes > vram_total) vram_total = vi.total_bytes;
+        }
+    };
+    sample_vram();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < frames; ++i) {
+        if (tier != "latency" && i > 0) {
+            const int interval_us = std::max(1, args.interval_us);
+            const auto due =
+                t0 + std::chrono::microseconds(static_cast<long long>(interval_us) * i);
+            std::this_thread::sleep_until(due);
+        }
+        const auto s0 = std::chrono::steady_clock::now();
+        auto r = session.run_frame({pool.at(i)});
+        const auto s1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(s1 - s0).count();
+        sample_vram();   // 计时窗口之外（不污染 frame_ms）
+        ++c.accepted;
+        ++c.taken;
+        c.frame_ms.push_back(ms);
+        c.e2e_ms.push_back(ms);   // 顺序执行无队列：提交即执行，与 frame_ms 同点
+        if (!r.ok()) {
+            ++c.failed;
+            std::printf("[BENCH-V3-GPU] 帧失败 arm=%s frame=%d: %s\n", arm, i,
+                        r.error_string().c_str());
+            // T6 M1 修复轮：失败帧的 report 不返回 ⇒ 镜像物化失败计数从会话侧取，
+            // 单独一行落盘（既有「帧失败」行格式一字不动）。计数为 0 的房子不打印，
+            // 避免把「非镜像原因的失败」误读成镜像失败。
+            const int mirror_fails = session.last_frame_mirror_failure_nodes();
+            mirror_failure_nodes += static_cast<std::uint64_t>(mirror_fails);
+            if (mirror_fails > 0) {
+                std::printf("[BENCH-V3-GPU-LAZY-FAIL] graph=%s tier=%s arm=%s frame=%d "
+                            "mirror_failure_nodes=%d\n",
+                            g.tag.c_str(), tier.c_str(), arm, i, mirror_fails);
+            }
+            continue;
+        }
+        const v3run::GpuFrameReport& rep = r.value();
+        gpu_nodes += static_cast<std::uint64_t>(rep.stats.gpu_nodes);
+        cpu_nodes += static_cast<std::uint64_t>(rep.stats.cpu_nodes);
+        single_calls += static_cast<std::uint64_t>(rep.stats.single_device_calls);
+        multi_calls += static_cast<std::uint64_t>(rep.stats.multi_device_calls);
+        downloads += rep.stats.downloads;
+        frame_uploads += rep.stats.uploads;
+        download_bytes += rep.stats.download_bytes;
+        deferred_nodes += static_cast<std::uint64_t>(rep.stats.deferred_nodes);
+        lazy_mirror_downloads += rep.stats.lazy_mirror_downloads;
+        mirror_failure_nodes += static_cast<std::uint64_t>(rep.stats.mirror_failure_nodes);
+        batch_calls += static_cast<std::uint64_t>(rep.stats.batch.calls);
+        batch_submits += static_cast<std::uint64_t>(rep.stats.batch.submits);
+        batch_flushes += rep.stats.batch.flushes;
+        if (rep.stats.batch.calls > 0) ++batch_frames;
+        fallback_nodes += static_cast<std::uint64_t>(rep.stats.gpu_exception_fallback_nodes +
+                                                     rep.stats.gpu_fail_fallback_nodes +
+                                                     rep.stats.gpu_internal_cpu_nodes);
+        if (rep.stats.gpu_nodes == 0) ++zero_gpu_frames;
+        ++measured;
+        // 逐帧取证只打前 3 帧（长跑时不刷屏；总量见收尾的 COUNT 行）
+        if (i < 3) {
+            std::printf("[BENCH-V3-GPU-FRAME] graph=%s tier=%s arm=%s frame=%d "
+                        "gpu_nodes=%d cpu_nodes=%d single=%d multi=%d downloads=%llu "
+                        "outputs=%zu frame_ms=%.3f\n",
+                        g.tag.c_str(), tier.c_str(), arm, i, rep.stats.gpu_nodes,
+                        rep.stats.cpu_nodes, rep.stats.single_device_calls,
+                        rep.stats.multi_device_calls,
+                        static_cast<unsigned long long>(rep.stats.downloads),
+                        rep.outputs.size(), ms);
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    m = summarise(c, elapsed_ms);
+    m.requested = frames;
+    m.device = device_tag;   // 如实填写（GPU 臂 = "dx12"），绝不沿用 "CPU"
+    std::printf("[BENCH-V3-GPU-COUNT] graph=%s tier=%s arm=%s frames=%d measured=%d failed=%llu "
+                "gpu_nodes=%llu cpu_nodes=%llu fallback_nodes=%llu single_device_calls=%llu "
+                "multi_device_calls=%llu downloads=%llu frame_uploads=%llu "
+                "zero_gpu_frames=%d compare_per_node=%d\n",
+                g.tag.c_str(), tier.c_str(), arm, frames, measured,
+                static_cast<unsigned long long>(c.failed),
+                static_cast<unsigned long long>(gpu_nodes),
+                static_cast<unsigned long long>(cpu_nodes),
+                static_cast<unsigned long long>(fallback_nodes),
+                static_cast<unsigned long long>(single_calls),
+                static_cast<unsigned long long>(multi_calls),
+                static_cast<unsigned long long>(downloads),
+                static_cast<unsigned long long>(frame_uploads), zero_gpu_frames,
+                gopts.compare_per_node ? 1 : 0);
+    // T6 M1（修复轮，纯追加）：惰性 CPU 镜像的取值列 —— 与上一行 [BENCH-V3-GPU-COUNT]
+    // 并存、不改其字段/格式。track 取会话**实际生效**的档位（env/选项优先级由执行器
+    // 决定，本行不重算）；MirrorFailure 为「回退前物化输入镜像失败」的 V3R1015 计数
+    // （失败帧的计数也从会话侧并入，不再丢弃）。
+    std::printf("[BENCH-V3-GPU-LAZY] graph=%s tier=%s arm=%s track=%s downloads=%llu "
+                "download_bytes=%llu deferred_nodes=%llu lazy_mirror_downloads=%llu "
+                "mirror_failure_nodes=%llu vram_peak_used_bytes=%llu vram_total_bytes=%llu\n",
+                g.tag.c_str(), tier.c_str(), arm,
+                session.effective_eager_downloads() ? "eager" : "lazy",
+                static_cast<unsigned long long>(downloads),
+                static_cast<unsigned long long>(download_bytes),
+                static_cast<unsigned long long>(deferred_nodes),
+                static_cast<unsigned long long>(lazy_mirror_downloads),
+                static_cast<unsigned long long>(mirror_failure_nodes),
+                static_cast<unsigned long long>(vram_peak_used),
+                static_cast<unsigned long long>(vram_total));
+
+    // T6 M2（纯追加）：命令批的取值列 —— 与 [BENCH-V3-GPU-COUNT]/[BENCH-V3-GPU-LAZY] 并存，
+    // **不改两行的任何字段/格式**。mode 取会话**实际生效**的批档（env/选项优先级由执行器
+    // 决定，本行不重算）；flushes = 批内被 CPU 读回强制同步的次数（目标 0；>0 说明该帧
+    // 有节点把批拆了 —— 结果仍正确，只是收益缩水，见 gpu_executor.h 的批注释）。
+    // T6 M3（纯追加，行尾新键）：batch_chunk = 会话实际生效的子批粒度（0 = 整帧批/未开批；
+    // K>=2 = 每 K 节点一次 end_batch_submit；calls/submits 此时 = 段数）。
+    std::printf("[BENCH-V3-GPU-BATCH] graph=%s tier=%s arm=%s mode=%s batch_frames=%d "
+                "batch_calls=%llu batch_submits=%llu flushes=%llu measured=%d batch_chunk=%d\n",
+                g.tag.c_str(), tier.c_str(), arm,
+                session.effective_batch_kernels() ? "batch" : "off", batch_frames,
+                static_cast<unsigned long long>(batch_calls),
+                static_cast<unsigned long long>(batch_submits),
+                static_cast<unsigned long long>(batch_flushes), measured,
+                session.effective_batch_chunk());
+
+    // 硬门：一帧都没落到 GPU ⇒ 该臂的读数只是 CPU 读数，不得冒充 GPU（更不得静默退化）
+    if (measured == 0 || gpu_nodes == 0) {
+        std::printf("[BENCH-V3-GPU] 硬失败：arm=%s 未产出任何 GPU 节点读数"
+                    "（measured=%d gpu_nodes=%llu zero_gpu_frames=%d）——"
+                    "本次读数不作 GPU 结论\n",
+                    arm, measured, static_cast<unsigned long long>(gpu_nodes), zero_gpu_frames);
+        raise_v3_gpu_abort(1);
+        m.valid = false;
+    } else if (zero_gpu_frames > 0) {
+        // 部分帧全 CPU（例如设备丢失/资源耗尽）：如实告警，不悄悄当成 GPU 帧
+        std::printf("[BENCH-V3-GPU] 警告：arm=%s 有 %d/%d 帧 gpu_nodes=0（该帧实为 CPU 帧）\n",
+                    arm, zero_gpu_frames, measured);
+    }
     return m;
 }
 
@@ -1503,6 +1766,250 @@ struct V3TierResult {
     RoundMetrics manual;
     RoundMetrics onnx;
 };
+
+// ==============================================================================
+// T3（纯追加）：V3 两臂的 GPU 档（--device rhi ⇒ 走 GpuExecSession）
+//
+// 与 CPU 档（run_v3_tiers，原样未动）的差异只在执行体：
+// - V3 两臂用 GpuExecSession（顺序单帧，每轮新建一台会话、轮内预热丢弃）；
+// - V1 对照臂仍是 run_round（CPU 引擎）⇒ 比值是「V3 GPU 臂 vs V1 CPU 臂」，跨设备
+//   比值，判读时必须连 device 标签一起看（[BENCH-ARM-STATE] device="dx12"）；
+// - 臂名沿用 V3-manual / V3-ONNX（不额外加后缀）：设备差异由 device 字段与
+//   [BENCH-V3-GPU-CFG]/[BENCH-V3-GPU-COUNT] 两行自证，避免既有 ratio/median 行口径漂移；
+// - GPU 不可用 ⇒ 打印 [SKIP] 并置 77（仓内 asset_skip 同口径），**绝不静默退化为 CPU 臂**；
+// - GPU 臂跑完但 gpu_nodes==0 ⇒ 硬失败（exit 1），同样不冒充 GPU 读数。
+// ==============================================================================
+std::vector<V3TierResult> run_v3_tiers_gpu(const Graph& g, const InputPool& pool,
+                                           const BenchArgs& args,
+                                           const V3Bundle& manual_bundle,
+                                           const V3Bundle& onnx_bundle,
+                                           std::vector<V3TierResult> out) {
+    if (!manual_bundle.ok && !onnx_bundle.ok) return out;
+
+    // 性能臂选项：compare_per_node 必须显式 false（缺省 true 会在同一帧再跑一遍纯 CPU
+    // 参考 ⇒ 口径污染；T10.4 教训 4.47 s/帧）。fp16 主档保持 false（纯 fp32）。
+    v3run::GpuExecOptions gopts;
+    gopts.compare_per_node = false;
+    gopts.fp16 = false;
+    gopts.fp16_track = "A";
+
+    // 设备可用性前置探测（用真实计划探，不造假设备）：不可用 ⇒ 跳过整段 V3，退出码 77
+    {
+        const v3ns::ExecPlan& probe_plan =
+            manual_bundle.ok ? manual_bundle.plan : onnx_bundle.plan;
+        v3run::GpuExecSession probe(probe_plan, gopts);
+        std::printf("[BENCH-V3-GPU-PROBE] graph=%s available=%d error=\"%s\" "
+                    "device_summary=\"%s\" compare_per_node=%d\n",
+                    g.tag.c_str(), probe.available() ? 1 : 0, probe.error().c_str(),
+                    probe.device_summary().c_str(), gopts.compare_per_node ? 1 : 0);
+        if (!probe.available()) {
+            std::printf("[SKIP] 无可用 GPU 上下文：graph=%s 请求 --device rhi 但 V3 GPU 臂"
+                        "不可用（%s）——V3 GPU 臂未执行，绝不静默退化为 CPU 臂\n",
+                        g.tag.c_str(),
+                        probe.error().empty() ? "GpuDevicePlan.available=false"
+                                              : probe.error().c_str());
+            raise_v3_gpu_abort(test_assets::k_skip_return_code);
+            return out;
+        }
+    }
+
+    for (const char* tier_c : {"real", "latency"}) {
+        const std::string tier = tier_c;
+        if (!has_entry(args.tiers, tier)) continue;
+        const bool is_latency = (tier == "latency");
+        const int inflight = is_latency ? 1 : args.max_inflight;
+        const int frames = is_latency ? args.latency_frames : args.frames;
+        // GPU 执行体是顺序单帧 ⇒ 打印/落表用有效在途 1（请求值在 CFG 行照打印）
+        const int gpu_inflight = 1;
+        const int interval_us = is_latency ? 0 : args.interval_us;
+        std::vector<RoundMetrics> v1_rounds, manual_rounds, onnx_rounds;
+        for (int round = 1; round <= args.rounds; ++round) {
+            // V1 对照臂：与 CPU 档逐字同一条路径（run_round，不带 --assert 时不判门）
+            const RoundMetrics m1 =
+                run_round(g, pool, args, /*v2=*/false, tier, inflight, frames);
+            if (!m1.valid) {
+                std::printf("[BENCH-V3] graph=%s tier=%s V1 轮失败\n", g.tag.c_str(),
+                            tier.c_str());
+                return out;
+            }
+            print_round(g, tier, "V1", inflight, interval_us, round, m1);
+            v1_rounds.push_back(m1);
+            if (manual_bundle.ok) {
+                v3run::GpuExecSession gsession(manual_bundle.plan, gopts);
+                if (!gsession.available()) {
+                    std::printf("[BENCH-V3-GPU] manual 会话不可用: %s\n",
+                                gsession.error().c_str());
+                    raise_v3_gpu_abort(test_assets::k_skip_return_code);
+                    return out;
+                }
+                const RoundMetrics mm = run_v3_round_gpu(g, pool, args, gsession, gopts, tier,
+                                                        gpu_inflight, frames, "V3-manual", "dx12");
+                if (!mm.valid) return out;
+                print_round(g, tier, "V3-manual", gpu_inflight, interval_us, round, mm);
+                manual_rounds.push_back(mm);
+            }
+            if (onnx_bundle.ok) {
+                v3run::GpuExecSession gsession(onnx_bundle.plan, gopts);
+                if (!gsession.available()) {
+                    std::printf("[BENCH-V3-GPU] onnx 会话不可用: %s\n",
+                                gsession.error().c_str());
+                    raise_v3_gpu_abort(test_assets::k_skip_return_code);
+                    return out;
+                }
+                const RoundMetrics mo = run_v3_round_gpu(g, pool, args, gsession, gopts, tier,
+                                                        gpu_inflight, frames, "V3-ONNX", "dx12");
+                if (!mo.valid) return out;
+                print_round(g, tier, "V3-ONNX", gpu_inflight, interval_us, round, mo);
+                onnx_rounds.push_back(mo);
+            }
+        }
+        V3TierResult r;
+        r.graph = g.tag;
+        r.tier = tier;
+        r.has_manual = manual_bundle.ok;
+        r.has_onnx = onnx_bundle.ok;
+        r.v1 = median_of_rounds(v1_rounds);
+        if (r.has_manual) {
+            r.manual = median_of_rounds(manual_rounds);
+            print_median(g, tier, "V3-manual", gpu_inflight, interval_us, manual_rounds);
+        }
+        if (r.has_onnx) {
+            r.onnx = median_of_rounds(onnx_rounds);
+            print_median(g, tier, "V3-ONNX", gpu_inflight, interval_us, onnx_rounds);
+        }
+        print_median(g, tier, "V1(v3cmp)", inflight, interval_us, v1_rounds);
+        if (r.v1.throughput_fps > 0.0) {
+            const double tp_m = r.has_manual && r.manual.throughput_fps > 0.0
+                                    ? r.manual.throughput_fps / r.v1.throughput_fps
+                                    : 0.0;
+            const double tp_o = r.has_onnx && r.onnx.throughput_fps > 0.0
+                                    ? r.onnx.throughput_fps / r.v1.throughput_fps
+                                    : 0.0;
+            const double lat_m = r.has_manual && r.manual.e2e_p50_ms > 0.0 &&
+                                         r.v1.e2e_p50_ms > 0.0
+                                     ? r.manual.e2e_p50_ms / r.v1.e2e_p50_ms
+                                     : 0.0;
+            const double lat_o = r.has_onnx && r.onnx.e2e_p50_ms > 0.0 &&
+                                         r.v1.e2e_p50_ms > 0.0
+                                     ? r.onnx.e2e_p50_ms / r.v1.e2e_p50_ms
+                                     : 0.0;
+            // GPU 档专用：两臂各自的实测设备 + 逐臂中位数（取证用，不改任何断言）
+            std::printf("[BENCH-V3-GPU-RATIO] graph=%s tier=%s "
+                        "manual_device=\"%s\" onnx_device=\"%s\" v1_device=\"%s\" "
+                        "v3manual_tp_over_v1=%.3f v3onnx_tp_over_v1=%.3f "
+                        "v3manual_lat_over_v1=%.3f v3onnx_lat_over_v1=%.3f "
+                        "v3manual_frame_p50_ms=%.3f v3onnx_frame_p50_ms=%.3f "
+                        "v1_frame_p50_ms=%.3f\n",
+                        g.tag.c_str(), tier.c_str(), r.manual.device.c_str(),
+                        r.onnx.device.c_str(), r.v1.device.c_str(), tp_m, tp_o, lat_m, lat_o,
+                        r.manual.frame_p50_ms, r.onnx.frame_p50_ms, r.v1.frame_p50_ms);
+        }
+        r.valid = true;
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
+// ==============================================================================
+// T5（诊断探针，纯追加，env 门控）：V3 两臂的 intraop 决策器**增量**打印
+//
+// 要回答的问题：`MYLIB_V3_INLINE_INTRAOP=1` 时 `core::decide_intraop` 到底有没有被
+// 调用、判成什么、拒绝原因是什么。上一轮 640 A/B 无收益、160 位级可能「空过」，缺的
+// 正是决策器视角的证据。
+//
+// 为什么必须在**快照之间求差**：`get_intraop_sched_stats()` 是进程累计值，同一进程里
+// V1 对照臂（V1 缺省开 intraop）也往同一批计数器里记数。故在 V1 轮**之后**、V3-manual
+// **之前**取一次快照，V3-ONNX 结束后再取一次，只打印这段区间的增量 ⇒ 只统计 V3 两臂。
+//
+// 约束：只读（`get_intraop_sched_stats()` 是只读出口）+ 只打印；不 reset 统计/滑窗
+// （避免污染后续学习状态），不改任何判据/阈值/断言。不设 `MYLIB_V3_INTRAOP_STATS=1`
+// 时**不产生任何输出**（既有 stdout 逐字不变），只剩两次快照拷贝的开销。
+// ==============================================================================
+namespace intraop_probe {
+
+constexpr int kRejectKinds = static_cast<int>(core::intraop_reject::kinds);
+constexpr int kOpKinds = static_cast<int>(core::intraop_op_kind::kinds);
+const char* const kKindName[kOpKinds] = {"conv2d", "pooling", "concat"};
+
+bool stats_enabled() {
+    const char* e = std::getenv("MYLIB_V3_INTRAOP_STATS");
+    return e != nullptr && e[0] == '1';
+}
+
+unsigned long long sub_u64(uint64_t after, uint64_t before) {
+    return static_cast<unsigned long long>(after >= before ? after - before : 0);
+}
+
+// 打印 [before, after) 区间的增量。peak_* 是进程级单调峰值 ⇒ 单独给出增量（本轮是否
+// 改写了历史峰值）与绝对值（历史峰值本身），两者都摆出来避免「delta=0」被误读成
+// 「没并行过」——真判据是 parallel_calls。
+void print_delta(const char* graph, const std::string& tier, int round, int inline_intraop,
+                 const core::intraop_sched_stats& before,
+                 const core::intraop_sched_stats& after) {
+    if (!stats_enabled()) return;
+    unsigned long long rej[kRejectKinds] = {};
+    unsigned long long rej_by_kind[kRejectKinds][kOpKinds] = {};
+    unsigned long long rej_kind_sum = 0;
+    unsigned long long rej_flat_sum = 0;
+    for (int r = 0; r < kRejectKinds; ++r) {
+        rej[r] = sub_u64(after.reject_reason[r], before.reject_reason[r]);
+        rej_flat_sum += rej[r];
+        for (int k = 0; k < kOpKinds; ++k) {
+            rej_by_kind[r][k] =
+                sub_u64(after.reject_reason_by_kind[r][k], before.reject_reason_by_kind[r][k]);
+            rej_kind_sum += rej_by_kind[r][k];
+        }
+    }
+    std::printf(
+        "[INTRAOP-STATS] graph=%s tier=%s round=%d arm=V3 inline_intraop=%d "
+        "scope=V3-manual+V3-ONNX "
+        "decisions=%llu parallel_calls=%llu rejected_calls=%llu rejected_degraded=%llu "
+        "decisions_by_kind=conv2d:%llu/pooling:%llu/concat:%llu "
+        "peak_blocks=%llu peak_blocks_abs=%llu "
+        "peak_inflight=%llu peak_inflight_abs=%llu "
+        "unit_samples=%llu overhead_samples=%llu "
+        "load_instant=%d last_reject=%s last_blocks=%d\n",
+        graph, tier.c_str(), round, inline_intraop,
+        sub_u64(after.decisions, before.decisions),
+        sub_u64(after.parallel_calls, before.parallel_calls),
+        sub_u64(after.rejected_calls, before.rejected_calls),
+        sub_u64(after.rejected_degraded, before.rejected_degraded),
+        sub_u64(after.decisions_by_kind[0], before.decisions_by_kind[0]),
+        sub_u64(after.decisions_by_kind[1], before.decisions_by_kind[1]),
+        sub_u64(after.decisions_by_kind[2], before.decisions_by_kind[2]),
+        sub_u64(after.peak_blocks, before.peak_blocks),
+        static_cast<unsigned long long>(after.peak_blocks),
+        sub_u64(after.peak_inflight_blocks, before.peak_inflight_blocks),
+        static_cast<unsigned long long>(after.peak_inflight_blocks),
+        sub_u64(after.unit_samples, before.unit_samples),
+        sub_u64(after.overhead_samples, before.overhead_samples),
+        after.load_instant, core::intraop_reject_name(after.last_reject), after.last_blocks);
+    // 第二行：拒绝原因一维账 + 按算子种类的矩阵（只列和 >0 的行，保持可读）。
+    std::printf("[INTRAOP-STATS-KIND] graph=%s tier=%s round=%d reject_reason[%d]=(",
+                graph, tier.c_str(), round, kRejectKinds);
+    for (int r = 0; r < kRejectKinds; ++r) {
+        std::printf("%s%s:%llu", r == 0 ? "" : ",", core::intraop_reject_name(
+                                                  static_cast<core::intraop_reject>(r)), rej[r]);
+    }
+    std::printf(") per_kind=(");
+    bool first_row = true;
+    for (int r = 0; r < kRejectKinds; ++r) {
+        unsigned long long row_sum = 0;
+        for (int k = 0; k < kOpKinds; ++k) row_sum += rej_by_kind[r][k];
+        if (row_sum == 0) continue;
+        std::printf("%s%s{", first_row ? "" : "; ",
+                    core::intraop_reject_name(static_cast<core::intraop_reject>(r)));
+        first_row = false;
+        for (int k = 0; k < kOpKinds; ++k) {
+            std::printf("%s%s:%llu", k == 0 ? "" : ",", kKindName[k], rej_by_kind[r][k]);
+        }
+        std::printf("}");
+    }
+    std::printf(") rej_sum=%llu reject_flat_sum=%llu consistent=%d\n", rej_kind_sum, rej_flat_sum,
+                rej_kind_sum == rej_flat_sum ? 1 : 0);
+}
+
+}  // namespace intraop_probe
 
 // 图档级：建两臂计划（各一次），逐轮交替跑 V1 / V3-manual / V3-ONNX
 std::vector<V3TierResult> run_v3_tiers(const Graph& g, const InputPool& pool,
@@ -1534,6 +2041,12 @@ std::vector<V3TierResult> run_v3_tiers(const Graph& g, const InputPool& pool,
     }
     if (!manual_bundle.ok && !onnx_bundle.ok) return out;
 
+    // T3（纯追加）：--device rhi ⇒ V3 两臂改走 GpuExecSession（GPU 档）。
+    // 缺省（--device cpu / 不带 --device）走下面的 CPU 档，逐字未动。
+    if (args.device_rhi) {
+        return run_v3_tiers_gpu(g, pool, args, manual_bundle, onnx_bundle, std::move(out));
+    }
+
     for (const char* tier_c : {"real", "latency"}) {
         const std::string tier = tier_c;
         if (!has_entry(args.tiers, tier)) continue;
@@ -1551,6 +2064,9 @@ std::vector<V3TierResult> run_v3_tiers(const Graph& g, const InputPool& pool,
             }
             print_round(g, tier, "V1", inflight, is_latency ? 0 : args.interval_us, round, m1);
             v1_rounds.push_back(m1);
+            // T5 诊断探针（纯追加，env 门控）：V3 两臂开始前取一次决策器快照。
+            // 位置在 V1 轮之后 ⇒ V1 对照臂（缺省开 intraop）的计数落在区间之外。
+            const core::intraop_sched_stats probe_pre = core::get_intraop_sched_stats();
             if (manual_bundle.ok) {
                 v3run::SessionOptions so;
                 so.max_inflight = inflight;
@@ -1587,6 +2103,9 @@ std::vector<V3TierResult> run_v3_tiers(const Graph& g, const InputPool& pool,
                             round, mo);
                 onnx_rounds.push_back(mo);
             }
+            // T5 诊断探针（纯追加，env 门控）：V3-ONNX 结束后取快照并打印本轮的增量。
+            intraop_probe::print_delta(g.tag.c_str(), tier, round, v3_inline_intraop() ? 1 : 0,
+                                       probe_pre, core::get_intraop_sched_stats());
         }
         V3TierResult r;
         r.graph = g.tag;
@@ -2214,6 +2733,19 @@ int main(int argc, char** argv) {
                     r.median.frame_p95_ms, r.median.frame_p99_ms, ratio);
     }
     std::printf("[BENCH-TABLE-END]\n");
+
+    // ── T3（纯追加）：V3 GPU 臂的出口门 ──
+    // 只在 --device rhi 且 V3 臂实际尝试过 GPU 时才可能非 0：
+    //   77 = 无可用 GPU 上下文（跳过，与 asset_skip 同口径，不静默退化为 CPU 臂）；
+    //    1 = GPU 臂跑完但 gpu_nodes==0（硬失败，读数不得冒充 GPU）。
+    // 缺省 CPU 路径下该值恒为 0 ⇒ 行为与接线前完全一致。
+    if (g_v3_gpu_abort_code != 0) {
+        std::printf("[BENCH-V3-GPU-ABORT] exit=%d（%s）\n", g_v3_gpu_abort_code,
+                    g_v3_gpu_abort_code == test_assets::k_skip_return_code
+                        ? "无可用 GPU 上下文：V3 GPU 臂未执行"
+                        : "V3 GPU 臂未产出 GPU 读数：硬失败");
+        return g_v3_gpu_abort_code;
+    }
 
     // ── 短跑自检 / 断言 ──
     if (args.frames < 20 || args.rounds < 1 || !args.do_assert) {

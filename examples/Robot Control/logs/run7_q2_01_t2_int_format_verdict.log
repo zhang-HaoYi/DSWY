@@ -1,0 +1,292 @@
+================================================================================
+T2 质量轮独立验收证据日志 —— RHI 整数纹理格式（r32_uint / r32g32_uint）三后端齐备
+================================================================================
+验收者：q2-t2-rhi-int（独立只读质量轮；未修改任何生产代码 / 测试代码 / 手册 / 方案）
+时间：2026-12-06 20:15（本地）
+仓库：E:\文档\work_space\C++\My_lib
+分支：main   HEAD：69a84936
+工作区：git status --porcelain 共 432 行（任务书写 431，实测 432；含用户并行会话 + 本专项前序任务）
+纪律：全程未执行 git checkout / restore / clean / stash，未改 ACL，未改构建目录，未改
+      HKCU\Software\Microsoft\DirectX\UserGpuPreferences 的 rocore.exe GpuPreference=2。
+
+环境（本轮实测，非引用）：
+  GL_RENDERER = NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+  GL_VERSION  = 4.6.0 NVIDIA 621.40
+  专用显存 8151MB / 专用可用 6680MB（显示拓扑刚被用户改到独显；T1/T2 实现轮时为 AMD 610M）
+
+--------------------------------------------------------------------------------
+门 1  四张映射表齐备性（C6）——【通过（附计数口径裁定）】
+--------------------------------------------------------------------------------
+方案 C6 原文（docs/compose/plans/2026-12-06-双目深度-GPU-匹配算法重写(Census-+-Hamming-+-SAD-精化).md:23）：
+  「C6 RHI 三后端齐备：整数纹理格式必须在 GL/VK/DX12 四张映射表
+   （to_gl_format/to_gl_type/to_vk_format/to_dxgi_format）同时补齐」
+落地检查（同文件）：「三个 utils 头与 types.h 的 diff 覆盖全部四类映射；
+   留空处不得出现 throw rhi_error 路径」；方案 :106 质量门同样写「四张」。
+
+【口径裁定】C6 的「四张」是方案作者漏列 to_gl_internal_format 的计数瑕疵：GL 后端
+必须同时给出 internal_format / format / type 三张（缺 internal_format 则纹理无法创建），
+故实质要求是「GL 三张 + VK 一张 + DXGI 一张」共五处。实现轮补五处，比 C6 字面更严格，
+不构成偏离；「四张」记为方案文本瑕疵，建议后续在方案里更正为五张（不阻塞本轮）。
+
+逐表实读值（直接读源码，未引用实现轮读数）：
+  to_gl_internal_format  include/rhi/opengl/gl_utils.h:36-37
+      {texture_format::r32_uint,    GL_R32UI}
+      {texture_format::r32g32_uint, GL_RG32UI}
+  to_gl_format           include/rhi/opengl/gl_utils.h:80-81
+      {texture_format::r32_uint,    GL_RED_INTEGER}
+      {texture_format::r32g32_uint, GL_RG_INTEGER}
+  to_gl_type             include/rhi/opengl/gl_utils.h:115-116
+      {texture_format::r32_uint,    GL_UNSIGNED_INT}
+      {texture_format::r32g32_uint, GL_UNSIGNED_INT}
+  vk_to_format           include/rhi/vulkan/vk_utils.h:359-360
+      case texture_format::r32_uint:    return VK_FORMAT_R32_UINT;
+      case texture_format::r32g32_uint: return VK_FORMAT_R32G32_UINT;
+      default（:373）:                    return VK_FORMAT_UNDEFINED;   ← 不抛
+  to_dxgi_format         include/rhi/directx12/dx12_utils.h:36-37
+      {texture_format::r32_uint,    DXGI_FORMAT_R32_UINT}
+      {texture_format::r32g32_uint, DXGI_FORMAT_R32G32_UINT}
+辅助表（方案未列，但缺失会导致下游按 0 字节/未知名处理）：
+  vk_format_texel_size   include/rhi/vulkan/vk_utils.h:394（VK_FORMAT_R32_UINT→4）、:400（VK_FORMAT_R32G32_UINT→8）
+  calculate_row_pitches  include/rhi/directx12/dx12_texture_staging.h:322（=4）、:323（=8），default 4
+  texture_format_to_name include/rhi/debug/texture_preview.h:359-360（"R32_UINT"/"RG32_UINT"）
+  get_format_bytes_per_pixel include/rhi/debug/texture_preview.h:378-381（4 / 8）
+  get_format_info        include/rhi/debug/texture_preview.h:418-425（is_srgb=false, is_float=false, has_alpha=false）
+  rhi_to_webgl_texture_format src/rhi/web_rhi_bridge.cpp:401-402（"R32UI"/"RG32UI"），default "RGBA"（:403）
+枚举声明：include/rhi/types.h:189-191
+  // 整数格式（着色器侧以 uvecN 读写，采样必须用 NEAREST）
+  r32_uint,        // R32_UINT：单通道 32 位无符号整数
+  r32g32_uint,     // R32G32_UINT：双通道 32 位无符号整数（Census 48 bit 用 uvec2 承载）
+
+--------------------------------------------------------------------------------
+门 2  无 rhi_error 路径 ——【通过】
+--------------------------------------------------------------------------------
+  GL ：三张表未命中即 throw rhi_error("不支持的纹理格式")（gl_utils.h:54-56、:124-126），
+       但 r32_uint / r32g32_uint 均已入表 ⇒ 新格式不可达该分支。
+  VK ：default 返回 VK_FORMAT_UNDEFINED（vk_utils.h:373），不抛；且
+       include/rhi/vulkan/vk_device.h supports_texture_format 先判 UNDEFINED 再
+       vkGetPhysicalDeviceFormatProperties 诚实查询 ⇒ 不支持时返回 false 而非抛。
+  DX12：to_dxgi_format 未命中 throw（dx12_utils.h:54-56，原有结构），新格式已入表；
+       include/rhi/directx12/dx12_device.h supports_texture_format 走
+       CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT) + D3D12_FORMAT_SUPPORT1_TEXTURE2D。
+  GL 白名单：include/rhi/opengl/gl_device.h:438-441 新增
+       // 整数纹理（GL 3.0 起核心支持 GL_R32UI/GL_RG32UI；采样须 NEAREST，
+       // 见 gl_texture 构造里的过滤参数处理）
+       case texture_format::r32_uint:
+       case texture_format::r32g32_uint:  → return true；default false。
+  结论：三后端均无 throw 路径可达新增格式。
+
+--------------------------------------------------------------------------------
+门 3  GL_NEAREST 强制 + is_integer_format 覆盖度 ——【通过】
+--------------------------------------------------------------------------------
+include/rhi/opengl/gl_resources.h:271-276
+    const GLint default_filter = gl_utils::is_integer_format(format) ? GL_NEAREST : GL_LINEAR;
+    glTexParameteri(m_gl_target, GL_TEXTURE_MIN_FILTER, default_filter);   // :272
+    glTexParameteri(m_gl_target, GL_TEXTURE_MAG_FILTER, default_filter);   // :273
+    glTexParameteri(m_gl_target, GL_TEXTURE_WRAP_S, GL_REPEAT);            // :274（保持）
+    glTexParameteri(m_gl_target, GL_TEXTURE_WRAP_T, GL_REPEAT);            // :275
+    glTexParameteri(m_gl_target, GL_TEXTURE_WRAP_R, GL_REPEAT);            // :276
+  diff：-2 / +6（原两行无条件 GL_LINEAR 被替换）。
+  is_integer_format：include/rhi/opengl/gl_utils.h:131-139，仅 r32_uint / r32g32_uint 两 case，default false。
+  覆盖度核查（本轮重点）：全枚举（include/rhi/types.h:170-206）中含 "uint" 的值只有
+    r32_uint、r32g32_uint、d24_unorm_s8_uint、d32_float_s8_uint
+  —— 后两者是深度/模板格式，整数采样语义不适用，本就不该判为整数格式；
+  r32g32b32a32_uint / r16_uint / r8_uint 等根本不存在于枚举 ⇒ 判定无遗漏。
+  其他过滤路径排查（确认强制不会被绕过）：
+    · gl_texture 无 set_filter 接口；全文件 grep "filter" 仅 :271-273（构造）与
+      :428-442/:485-486（gl_sampler 对象，走 glSamplerParameteri，由调用方传 filter_mode，
+      采样器对象在 GL 中优先于纹理对象过滤）。
+    · include/rhi/postprocess/render_target.h:40-41 另有 glTexParameteri GL_LINEAR，
+      但该文件未被 T2 触及、create() 默认格式 r8g8b8a8_unorm（:25），当前无整数格式调用点
+      ⇒ 不构成本轮缺口；记为观察项「未来若用 render_target 承载整数纹理会绕过分流」。
+  实测反证（门 4）：整数格式 min/mag 实测 0x2600(GL_NEAREST)，浮点对照 0x2601(GL_LINEAR)。
+
+--------------------------------------------------------------------------------
+门 4  实跑测试 ——【通过】
+--------------------------------------------------------------------------------
+build\tests\Debug\rhi\test_rhi_int_format.exe（17:49:11 构建）  EXIT=0
+  6 tests ran / 6 PASSED       真空跑计数：0 / 5（真跑，非空跑）
+  上下文：NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2 | 4.6.0 NVIDIA 621.40
+  r32g32_uint      internal_format=0x823c(GL_RG32UI) min_filter=0x2600 mag_filter=0x2600
+  r32_uint         internal_format=0x8236(GL_R32UI)  min_filter=0x2600 mag_filter=0x2600
+  r32g32_float     （对照）                          min_filter=0x2601 mag_filter=0x2601
+  往返 16 个 uint32，mismatch=0
+  supports r32_uint=1  r32g32_uint=1
+与实现轮自述读数逐项一致。
+
+--------------------------------------------------------------------------------
+门 5  回归 ——【通过】
+--------------------------------------------------------------------------------
+  build\tests\Debug\rhi\test_device_caps.exe        EXIT=0  4 tests ran / 4 PASSED
+  build\tests\Debug\rhi\test_resource_manager.exe   EXIT=0
+  build\tests\Debug\rhi\test_gl_bind_state.exe      EXIT=0  4 tests ran / 4 PASSED
+  ctest -C Debug -R test_rhi_vk_device_info --test-dir build
+        Test #278 ... Passed  8.59 sec   100% tests passed, 0 tests failed out of 1   CTEST_EXIT=0
+  build\tests\Debug\rhi\test_rhi_dx12.exe           EXIT=1  7 tests ran / 5 PASSED / 2 FAILED
+        FAILED: dx12_compute_fixture.vector_add
+                dx12_compute_fixture.grayscale_conversion
+        错误原文：着色器编译失败: ...\Shader@0x...(3,34): error X3000: syntax error: unexpected token ':'
+                  （grayscale_conversion 为 (3,37)）
+  既有性独立核实（本轮实做，不引用 T1 结论）：
+        git diff HEAD -- include/rhi/directx12/dx12_shader.h   → 输出为空（无改动）
+        git diff HEAD --stat -- tests/rhi/test_rhi_dx12.cpp    → 1 file changed, 46 insertions(+)
+        新增内容仅：#include "rhi/directx12/dx12_backend.h"（:11）与
+        DEBUG_TEST_F(dx12_compute_fixture, supports_feature_matches_dx12_features_table)（:399 起），
+        未触及 vector_add / grayscale_conversion 的着色器源码段
+        ⇒ 2 条失败确为既有（GLSL→HLSL 转译，功能已挂起），与本专项无关。
+
+--------------------------------------------------------------------------------
+门 6  构建 ——【通过】
+--------------------------------------------------------------------------------
+构建前进程检测（必须项）：无 cl.exe / link.exe / cmake / ninja；
+  14 个 MSBuild 常驻节点（/nodemode:1 /nodeReuse:true，父 PID 39032 已消失，创建 19:55:38），
+  10 秒 CPU delta 0.00–0.92s → 空闲轮询，无活跃编译；
+  另有 vctip.exe（19:38:58，VS 遥测常驻，非编译）。
+  cmake --build build --config Debug   --target mylib_rhi   → 成功（MSBuild 18.7.8）
+        末行 mylib_rhi.vcxproj -> build\src\rhi\Debug\mylib_rhi.lib
+  cmake --build build --config Release --target mylib_rhi   → 成功
+        末行 mylib_rhi.vcxproj -> build\src\rhi\Release\mylib_rhi.lib
+说明：首次以 pwsh 直跑 cmake 被 [BUILD-EXEC-GUARD] 拦截，改走 build 工具后成功。
+      未绕过守卫、未改构建目录、未改 ACL、未降完整性级别、未关闭安全策略。
+
+--------------------------------------------------------------------------------
+门 7  规范核对 ——【有条件通过】
+--------------------------------------------------------------------------------
+§1.1 枚举值蛇形小写：types.h:190-191 `r32_uint` / `r32g32_uint` 全小写带下划线 ⇒ 合规。
+§2.1 头源分离：src/rhi/web_rhi_bridge.cpp ↔ include/rhi/webui/web_rhi_bridge.h
+     （命名空间 rhi::webui）。层级 src/rhi/ 与 include/rhi/webui/ 不对称属历史存量
+     （§0 容忍既有 + §2.2 收敛方向），本轮仅改 switch 一行分支，未扩大违规面
+     ⇒ 有条件通过（非本轮新增问题，不计入 T2 债务）。
+§3.2 注释禁令：逐文件扫描 T2 新增行 ——
+     include/rhi/opengl/gl_utils.h ............ CLEAN
+     include/rhi/opengl/gl_resources.h ........ CLEAN
+     include/rhi/opengl/gl_device.h ........... CLEAN（T2 两 case 的注释无 ** 无反引号）
+     include/rhi/debug/texture_preview.h ...... CLEAN
+     include/rhi/directx12/dx12_utils.h ....... CLEAN
+     include/rhi/directx12/dx12_texture_staging.h CLEAN
+     src/rhi/web_rhi_bridge.cpp ............... CLEAN
+     tests/rhi/CMakeLists.txt ................. CLEAN
+     tests/rhi/test_rhi_int_format.cpp ........ 唯一命中 `char** argv` 属代码非注释 ⇒ CLEAN
+     include/rhi/types.h ...................... 命中 4 行 `**`：
+        L541 「是**无条件**埋点」 L543 「**调用点**」 L548 「**生产侧**」「**既有测试**」 L624 「**空类**」
+        但归属为 T1 的 fence wait 埋点块（hunk @@ -535,0 +539,25 @@、@@ -594,0 +623,5 @@），
+        T2 只占 hunk @@ -188,0 +189,3 @@ ⇒ T2 自身合规；记为 T1 遗留违规（T1 质量轮已过，需回头整改）。
+§4.4 debug::test：tests/rhi/test_rhi_int_format.cpp
+     #include "debug/test.hpp"（:37）
+     DEBUG_TEST(gl_utils_int_format_map, ...)（:116，纯映射表用例）
+     DEBUG_TEST_F(gl_int_format_fixture, ...) ×5（:194 起）
+     main（:353-354）：::debug::test::init(&argc, argv); ::debug::test::run_all_tests();
+     【瑕疵】:353 丢弃 init 返回的 runner_config，run_all_tests() 未接收 config；
+     §4.4 表格要求「init(&argc, argv) 取 runner_config，再 run_all_tests(config)」。
+     该写法与 test_gl_bind_state.cpp:401-402、test_gl_device_lds.cpp:155-156、
+     test_rhi_fp16_ext_probe.cpp:127-128 同一先例（正确样板见 test_device_caps.cpp:195/238）。
+     ⇒ 严格按字面不合规、按既有先例可容忍 → 判「有条件通过」，建议改为接 config。
+§4.5 注册与输出：tests/rhi/CMakeLists.txt:179-193，位于 if(OpenGL_FOUND AND glfw3_FOUND) 块内
+     mylib_add_simple_test(test_rhi_int_format rhi_opengl debug_test)（:186）
+     target_compile_definitions(test_rhi_int_format PRIVATE USE_GLFW)（:187）
+     追加进 _RHI_ALL_TEST_TARGETS（:193）
+     ctest -C Debug -N -R test_rhi_int_format → 列出 Test #285
+     产物 build\tests\Debug\rhi\test_rhi_int_format.exe ⇒ 合规。
+§7 九项：
+     ① 命名（枚举/类/成员/文件名）............... 合规
+     ② 命名空间 rhi::opengl 未被改动............. 合规
+     ③ 头源分离 ................................. 见 §2.1，有条件
+     ④ 注释 ..................................... T2 干净；T1 遗留 4 行 `**`
+     ⑤ 测试命名与 CTest 注册 ..................... 合规
+     ⑥ 行为有测试覆盖 ........................... 合规（6 用例含浮点对照组 + 往返一致性）
+     ⑦ 聚合构建 test_rhi / examples ............. 未整跑（432 条脏改污染读数，同 T1 轮结论），
+                                                  单目标 Debug+Release 已过
+     ⑧ examples 涉及 ............................ 无（本专项未触 examples 源码，仅本日志）
+     ⑨ 手册同步 ................................. 未满足：docs/开发手册/rhi/ 下
+        gl_utils.md / types.md / gl_resources.md / texture_preview.md / dx12_utils.md /
+        dx12_texture_staging.md / web_rhi_bridge.md 均无 r32_uint / r32g32_uint / 整数纹理 命中
+        （dx12_utils.md:83/86 命中的 R32_UINT 属既有 vertex_format，非本轮）
+        ⇒ 违反 §6.3「手册与代码同轮变更」。
+
+--------------------------------------------------------------------------------
+门 8  归因 ——【有条件通过】
+--------------------------------------------------------------------------------
+git status --porcelain 共 432 行（任务书写 431）。
+T2 独有（已跟踪 M）：
+  include/rhi/types.h                          （T2 部分：+3 行；文件级 +54 行含 T1 块）
+  include/rhi/opengl/gl_utils.h                （+20）
+  include/rhi/opengl/gl_resources.h            （+10 / -2）
+  include/rhi/debug/texture_preview.h          （+14）
+  include/rhi/directx12/dx12_utils.h           （+3）
+  include/rhi/directx12/dx12_texture_staging.h （+3）
+  src/rhi/web_rhi_bridge.cpp                   （+3）
+T2 独有（未跟踪 ??）：
+  tests/rhi/test_rhi_int_format.cpp
+T1/T2 混布（按文件回滚会误伤）：
+  include/rhi/opengl/gl_device.h   @@ -386,0 +387,9 @@ = T1 的 LDS 查询（+9 行）
+                                   @@ -428,0 +438,4 @@ = T2 的两个 case
+  tests/rhi/CMakeLists.txt         @@ -178,0 +179,13 @@ 同时含 test_gl_device_lds 与 test_rhi_int_format 注册
+                                   @@ -180 +193,2 @@ 同时含两者进 _RHI_ALL_TEST_TARGETS
+  include/rhi/types.h              T2 = @@ -188,0 +189,3 @@
+                                   T1 = @@ -535,0 +539,25 @@ / @@ -594,0 +623,5 @@ / @@ -595,0 +629 @@ /
+                                        @@ -609,0 +644,7 @@ / @@ -611,0 +653,13 @@
+  ⇒ 混布文件实为 3 个，比 T1 轮记录的 2 个多一个 include/rhi/types.h。
+git 未跟踪盲区：
+  include/rhi/vulkan/ 整目录 ??（含 vk_utils.h、vk_device.h）
+  ⇒ vk_utils.h 的 +2 行无法用 git diff 证明改动时间/归属，只能凭内容 + 文件时间戳间接归因；
+     vk_device.h 的 supports_texture_format 诚实查询实现同样无法 git 溯源。
+     这是本轮归因的硬性盲区，已在结论中单列；不能据此认定「VK 后端已完备」由 git 背书，
+     只能认定「当前工作树内容完备且 Debug/Release 编译通过」。
+基线快照：examples/Robot Control/logs/run7_q1_00_baseline_status.log（T1 质量轮建立，本轮沿用同一基线口径）。
+
+--------------------------------------------------------------------------------
+门 9  枚举插入位置的数值依赖风险 ——【通过】
+--------------------------------------------------------------------------------
+插入位置：include/rhi/types.h:190-191，位于 r32g32b32a32_float（:188 后）与 d16_unorm 之间，
+非枚举末尾 ⇒ 其后 d16_unorm … bc7_unorm 数值整体 +2。
+数值：none=0 起算，r32_uint=17、r32g32_uint=18，最大 bc7_unorm=30。
+全仓 grep（include/src/tests/examples 的 .h/.hpp/.cpp/.md/.json/.ini/.cfg/.yaml）零命中：
+  · static_assert[^;]*texture_format
+  · std::to_underlying | underlying() | static_cast<int>(texture_format | int(texture_format
+  · static_cast<texture_format>
+  · memcpy[^;]*format | reinterpret_cast<[^>]*texture_format
+  · tests/examples 中 texture_format\s*[<>=!]+\s*\d
+存在三处「取 texture_format 数值」但均非持久化、非协议：
+  · include/rhi/debug/debug_device.h:85   static_cast<int>(format)  —— 仅日志打印
+  · include/rhi/webui/webui_context.h:404 {"format", static_cast<int>(format)} ——
+        register_resource 的进程内元数据（随进程重建，不落盘）
+  · src/CV/gpu/gpu_backend.cpp:107        (static_cast<uint64_t>(static_cast<uint32_t>(format) & 0xFF) << 8)
+        —— make_tex_cache_key 的进程内 LRU 缓存键，8 位段；+2 后最大 32 仍 < 256，不溢出
+结论：无 static_assert / 序列化 / 配置文件 / 网络协议 / 测试硬编码依赖 texture_format 数值
+      ⇒ 插入位置不构成兼容风险。下游 T3 已在消费该格式
+      （include/CV/gpu/shaders/stereo_depth_shader.h:587 `layout(rg32ui, binding=1) uniform writeonly uimage2D census_image;`、
+       tests/cv/test_cv_stereo_census.cpp:236 创建 r32g32_uint、:497 readback_pixels）。
+
+--------------------------------------------------------------------------------
+与实现轮自述不一致处（逐条）
+--------------------------------------------------------------------------------
+1. types.h 自述「+3 行」；实测文件级 diff +54 行（其中 51 行属 T1 的 fence wait 块）。
+   自述按 T2 局部口径，但未声明文件级混布。
+2. 自述「注释合规：我新增的全部行扫描无 ** ...」；对 T2 自身成立，但 types.h 文件级新增行
+   确有 4 行 `**`（属 T1 块）。若以「本次提交文件」为口径则失真。
+3. 自述 tests/rhi/CMakeLists.txt「+7 行」；实测 +16 / -1（含 T1 的 test_gl_device_lds 注册
+   与 _RHI_ALL_TEST_TARGETS 行）。
+4. 自述 gl_device.h「+4 行」；实测 +13（含 T1 的 LDS 9 行）。
+5. 自述未提及方案 C6「四张映射表」与实际补五处的口径差异（本日志门 1 已裁定）。
+6. 自述未提及 §6.3 手册未同步（docs/开发手册/rhi/ 下 7 个相关文件均无新格式）。
+7. 自述未提及 test_rhi_int_format 的 main 未接收 runner_config（§4.4 字面不合规）。
+8. 其余读数（6/6、真空跑 0/5、0x823c/0x8236/0x2600/0x2601、mismatch=0、supports 1/1、
+   test_device_caps 4/4、test_gl_bind_state 4/4、test_rhi_dx12 5 PASSED 2 FAILED、
+   dx12_shader.h 无改动）与本轮实测完全一致。
+
+--------------------------------------------------------------------------------
+逐门裁定汇总
+--------------------------------------------------------------------------------
+门1 四张/五张映射表齐备性 .......... 通过（附口径裁定：实为五处，方案文本瑕疵）
+门2 无 rhi_error 路径 .............. 通过
+门3 GL_NEAREST 强制 + 覆盖度 ....... 通过
+门4 实跑 test_rhi_int_format ....... 通过（6/6，真空跑 0/5）
+门5 回归（4 项 + dx12 既有失败核实）. 通过
+门6 Debug/Release 构建 ............. 通过
+门7 规范核对 ....................... 有条件通过（§4.4 main 未接 config；§7⑨ 手册未同步；
+                                              §3.2 types.h 的 `**` 属 T1 遗留）
+门8 归因 ........................... 有条件通过（vulkan 目录 git 未跟踪的溯源盲区；
+                                              混布文件 3 个而非 2 个）
+门9 枚举插入位置数值风险 ........... 通过
+总判：C6 硬约束本身全部通过；整体【有条件通过】，条件项为「文档同步（§6.3）+ §4.4 main
+      接 config + T1 遗留 `**` 注释整改」，均不涉及 C6 功能正确性。
+================================================================================

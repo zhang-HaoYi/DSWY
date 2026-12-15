@@ -1,25 +1,29 @@
 /**
  * @file test_lingshu_run_e2e.cpp
- * @brief --run 交互循环的端到端自动化测试（T8）
+ * @brief --run 交互循环的端到端自动化测试（T8 建立；T6 改为后端 v1 客户端口径）
  *
- * 被测对象是**生产代码本身**：lingshu::run_chat_loop（role_run.cpp 在真实运行时
+ * 被测对象是生产代码本身：lingshu::run_chat_loop（role_run.cpp 在真实运行时
  * 调用的同一个函数）+ T1 交付的真实 comm::llama::make_stream_socket_transport()。
- * 只把「输入来源 / 输出去向 / 进程探活」换成内存实现（ChatIo 依赖注入），
- * SSE 对端换成 tests/ling_shu/fake_llama_server.h 的进程内假服务器。
+ * 只把「输入来源 / 输出去向 / 后端探活」换成内存实现（ChatIo 依赖注入），
+ * SSE 对端换成 tests/ling_shu/fake_llama_server.h 的进程内假服务端。
+ *
+ * T6 口径：请求路径为后端端点 POST /lingshu/v1/chat/completions（不再直连
+ * llama 的 /v1/chat/completions），请求体带调用方传入的 model 名，可附
+ * Bearer ctl 令牌；假服务端据此计数与留存请求头。
  *
  * 覆盖 T7 质量轮无法真机验证的部分（本机 llama-server 缺 ggml/llama/mtmd DLL，
  * 一启动即 0xC0000135）：
- *   1. 多轮对话：两轮不同 SSE 内容、顺序正确、第二轮发生在 `>>> ` 提示之后；
+ *   1. 多轮对话：两轮不同 SSE 内容、顺序正确、第二轮发生在 >>> 提示之后；
  *   2. 逐 token：按事件顺序拼接 == 预期全文，收到 stop:true 即结束本轮；
- *   3. 退出指令：exit 后循环返回，且不再发出 /v1/chat/completions 请求（服务器计数为 0）；
+ *   3. 退出指令：exit 后循环返回，且不再发出任何 v1 请求（服务器计数为 0）；
  *   4. 空行：不触发请求、循环继续；
  *   5. 流错误：非 2xx → err 通道有内容、不崩、下一轮仍能正常；
- *   6. 进程已死：err 报「进程已退出」并结束循环，不再发后续请求；
- *   7. **事件边界结束、不依赖 EOF**：服务器发完 stop:true 但保持连接不关，
+ *   6. 后端已死：err 报「进程已退出」并结束循环，不再发后续请求；
+ *   7. 事件边界结束、不依赖 EOF：服务器发完 stop:true 但保持连接不关，
  *      客户端仍须在毫秒级返回（对照：单轮超时是 120000ms）。
  *      两种定界形态（chunked 终止块 / Content-Length 定长）各验一遍。
  *
- * 端口纪律（C6）：假服务器 bind 127.0.0.1:0 由系统分配端口，绝不触碰 8765。
+ * 端口纪律（C6）：假服务端 bind 127.0.0.1:0 由系统分配端口，绝不触碰 8765。
  */
 
 #include <atomic>
@@ -132,7 +136,7 @@ DEBUG_TEST(lingshu_run_e2e, multi_turn_streaming) {
     chat.lines = {"第一轮", "第二轮", "exit"};
     chat.arm();
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
 
     DEBUG_EXPECT_EQ(rc, 0);
     // 逐字节断言：提示符 → 逐 token → 本轮换行 → 下一轮提示符 → … → exit 后收尾提示符
@@ -145,6 +149,8 @@ DEBUG_TEST(lingshu_run_e2e, multi_turn_streaming) {
     DEBUG_EXPECT_EQ(bodies.size(), static_cast<std::size_t>(2));
     if (bodies.size() == 2) {
         DEBUG_EXPECT_TRUE(bodies[0].find("\"model\"") != std::string::npos);
+        // T6：model 来自调用方传入的模型名（--run 操作数），不再用占位名
+        DEBUG_EXPECT_TRUE(bodies[0].find("\"model\":\"e2e-model\"") != std::string::npos);
         DEBUG_EXPECT_TRUE(bodies[0].find("\"messages\"") != std::string::npos);
         DEBUG_EXPECT_TRUE(bodies[0].find("\"role\":\"user\"") != std::string::npos);
         DEBUG_EXPECT_TRUE(bodies[0].find("\"stream\":true") != std::string::npos);
@@ -158,6 +164,12 @@ DEBUG_TEST(lingshu_run_e2e, multi_turn_streaming) {
         // 第一轮成功回复 "你好" 必须以 assistant 消息进入第二轮 history
         DEBUG_EXPECT_TRUE(bodies[1].find("\"role\":\"assistant\"") != std::string::npos);
         DEBUG_EXPECT_TRUE(bodies[1].find("你好") != std::string::npos);
+    }
+    // T6：请求打的是后端 v1 端点，而不是 llama 直连端点
+    const std::vector<std::string> paths = server.chat_paths();
+    DEBUG_EXPECT_EQ(paths.size(), static_cast<std::size_t>(2));
+    if (paths.size() == 2) {
+        DEBUG_EXPECT_STREQ(paths[0].c_str(), "/lingshu/v1/chat/completions");
     }
     server.Stop();
 }
@@ -176,7 +188,7 @@ DEBUG_TEST(lingshu_run_e2e, reasoning_content_folded_but_accessible) {
     chat.lines = {"问题", "exit"};
     chat.arm();
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     // 思考文字默认折叠：stdout 只有正文，不含 reasoning_content
     DEBUG_EXPECT_STREQ(chat.out.c_str(), ">>> 答案\n>>> ");
@@ -228,7 +240,7 @@ DEBUG_TEST(lingshu_run_e2e, token_order_and_event_boundary_without_eof) {
     chat.arm();
 
     const auto started = std::chrono::steady_clock::now();
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     const long long elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::steady_clock::now() - started)
                                      .count();
@@ -314,7 +326,7 @@ DEBUG_TEST(lingshu_run_e2e, content_length_framing_after_peer_close) {
     chat.lines = {"你好", "quit"};
     chat.arm();
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_STREQ(chat.out.c_str(), ">>> 甲乙\n>>> ");
     server.Stop();
@@ -330,7 +342,7 @@ DEBUG_TEST(lingshu_run_e2e, quit_command_sends_no_request) {
     chat.lines = {"exit"};
     chat.arm();
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_EQ(server.chat_requests(), 0);
     DEBUG_EXPECT_STREQ(chat.out.c_str(), ">>> ");
@@ -347,7 +359,7 @@ DEBUG_TEST(lingshu_run_e2e, quit_aliases_case_insensitive) {
     chat.lines = {"  /bye  "};
     chat.arm();
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_EQ(server.chat_requests(), 0);
     DEBUG_EXPECT_STREQ(chat.out.c_str(), ">>> ");
@@ -364,7 +376,7 @@ DEBUG_TEST(lingshu_run_e2e, blank_lines_do_not_request) {
     chat.lines = {"", "   ", "\t", "你好", "exit"};
     chat.arm();
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_EQ(server.chat_requests(), 1);
     DEBUG_EXPECT_STREQ(chat.out.c_str(), ">>> >>> >>> >>> OK\n>>> ");
@@ -383,7 +395,7 @@ DEBUG_TEST(lingshu_run_e2e, stream_error_recovers_next_turn) {
     chat.lines = {"第一轮", "第二轮", "exit"};
     chat.arm();
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_EQ(server.chat_requests(), 2);
     DEBUG_EXPECT_TRUE(chat.err.find("[本轮失败]") != std::string::npos);
@@ -405,7 +417,7 @@ DEBUG_TEST(lingshu_run_e2e, error_hint_after_threshold) {
     chat.lines = {"一", "二", "三", "四", "exit"};
     chat.arm();
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_EQ(server.chat_requests(), 4);
     DEBUG_EXPECT_TRUE(chat.err.find("[提示] 已连续 3 轮失败") != std::string::npos);
@@ -413,7 +425,7 @@ DEBUG_TEST(lingshu_run_e2e, error_hint_after_threshold) {
     server.Stop();
 }
 
-// ── 9) 进程已死：报错并结束循环，不再发后续请求 ──
+// ── 9) 后端已死：报错并结束循环，不再发后续请求 ──
 DEBUG_TEST(lingshu_run_e2e, dead_process_ends_session) {
     lingshu::test::FakeLlamaServer server;
     DEBUG_EXPECT_TRUE(server.Start());
@@ -423,14 +435,14 @@ DEBUG_TEST(lingshu_run_e2e, dead_process_ends_session) {
 
     ScriptedChat chat;
     chat.process_alive_value = false;
-    chat.process_exit_code_value = 3221225781UL;  // 真实缺 DLL 的退出码
+    chat.process_exit_code_value = 3221225781UL;  // 由注入的退出码通道给出（探活口径下为 0）
     chat.lines = {"第一轮", "第二轮", "exit"};
     chat.arm();
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_EQ(server.chat_requests(), 1);  // 死在第一轮，第二轮没发
-    DEBUG_EXPECT_TRUE(chat.err.find("[会话] llama-server 进程已退出") != std::string::npos);
+    DEBUG_EXPECT_TRUE(chat.err.find("[会话] 灵枢后端进程已退出") != std::string::npos);
     DEBUG_EXPECT_TRUE(chat.err.find("3221225781") != std::string::npos);
     DEBUG_EXPECT_EQ(chat.out, std::string(">>> \n"));
     server.Stop();
@@ -448,7 +460,7 @@ DEBUG_TEST(lingshu_run_e2e, interrupt_flag_exits_immediately) {
     chat.arm();
     chat.io.interrupted = &interrupted;
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_EQ(server.chat_requests(), 0);
     DEBUG_EXPECT_TRUE(chat.out.find("[中断] 收到 Ctrl+C") != std::string::npos);
@@ -465,7 +477,7 @@ DEBUG_TEST(lingshu_run_e2e, eof_ends_session) {
     chat.lines = {"你好"};  // 只有一行，读完即 EOF
     chat.arm();
 
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_EQ(server.chat_requests(), 1);
     DEBUG_EXPECT_STREQ(chat.out.c_str(), ">>> OK\n>>> ");
@@ -559,7 +571,7 @@ DEBUG_TEST(lingshu_run_e2e, interrupt_during_read_line_notifies_and_exits) {
     });
 
     const auto started = std::chrono::steady_clock::now();
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), io);
     const long long elapsed_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - started)
@@ -590,7 +602,7 @@ DEBUG_TEST(lingshu_run_e2e, history_sliding_window_configurable) {
     std::map<std::string, std::string> params = empty_params();
     params["cil_max_history"] = "2";
 
-    const int rc = lingshu::run_chat_loop(server.port(), params, chat.io);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), params, chat.io);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_EQ(server.chat_requests(), 5);
 
@@ -627,7 +639,7 @@ DEBUG_TEST(lingshu_run_e2e, history_char_budget_from_caller) {
     chat.arm();
     // 轮数上限默认 8；每轮 user+reply 共 4+2=6 字节，传 8 字节预算：
     // 两轮 12 > 8，故第 3 轮提交前裁剪后 history 只剩第 2 轮（BBBB/R2）+ 当前 CCCC，不含 AAAA。
-    const int rc = lingshu::run_chat_loop(server.port(), empty_params(), chat.io, 8);
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io, 8);
     DEBUG_EXPECT_EQ(rc, 0);
     DEBUG_EXPECT_EQ(server.chat_requests(), 3);
 
@@ -638,6 +650,63 @@ DEBUG_TEST(lingshu_run_e2e, history_char_budget_from_caller) {
         DEBUG_EXPECT_TRUE(bodies[2].find("CCCC") != std::string::npos);
         DEBUG_EXPECT_TRUE(bodies[2].find("AAAA") == std::string::npos);
     }
+    server.Stop();
+}
+
+// ── T6: Bearer ctl 令牌随请求附带（v1_auth=true 的客户端侧证据）──
+DEBUG_TEST(lingshu_run_e2e, bearer_token_sent_as_authorization_header) {
+    lingshu::test::FakeLlamaServer server;
+    DEBUG_EXPECT_TRUE(server.Start());
+    server.SetReplies({MakeReply({"答"}), MakeReply({"答"})});
+
+    ScriptedChat with_token;
+    with_token.lines = {"问题", "exit"};
+    with_token.arm();
+    const int rc1 = lingshu::run_chat_loop(
+        "e2e-model", server.port(), empty_params(), with_token.io, 0,
+        "sk-0123456789abcdef0123456789abcdef");
+    DEBUG_EXPECT_EQ(rc1, 0);
+
+    ScriptedChat no_token;
+    no_token.lines = {"问题", "exit"};
+    no_token.arm();
+    const int rc2 = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(),
+                                           no_token.io, 0, "");
+    DEBUG_EXPECT_EQ(rc2, 0);
+
+    DEBUG_EXPECT_EQ(server.chat_requests(), 2);
+    const std::vector<std::string> headers = server.auth_headers();
+    DEBUG_EXPECT_EQ(headers.size(), static_cast<std::size_t>(2));
+    if (headers.size() == 2) {
+        DEBUG_EXPECT_STREQ(headers[0].c_str(),
+                           "Bearer sk-0123456789abcdef0123456789abcdef");
+        DEBUG_EXPECT_TRUE(headers[1].empty());  // 空令牌不发 Authorization 头
+    }
+    server.Stop();
+}
+
+// ── T6: 后端错误载荷按本轮失败报出（闸门拒绝 JSON 字符串 / 裸文本错误）──
+DEBUG_TEST(lingshu_run_e2e, backend_error_payload_reported) {
+    lingshu::test::FakeLlamaServer server;
+    DEBUG_EXPECT_TRUE(server.Start());
+    lingshu::test::FakeReply gate_error;
+    gate_error.raw_data_events = {"\"资源闸门拒绝加载：内存不足\"", "[DONE]"};
+    lingshu::test::FakeReply bare_error;
+    bare_error.raw_data_events = {"invalid_request"};
+    server.SetReplies({gate_error, bare_error, MakeReply({"恢复"})});
+
+    ScriptedChat chat;
+    chat.lines = {"第一轮", "第二轮", "第三轮", "exit"};
+    chat.arm();
+
+    const int rc = lingshu::run_chat_loop("e2e-model", server.port(), empty_params(), chat.io);
+    DEBUG_EXPECT_EQ(rc, 0);
+    DEBUG_EXPECT_EQ(server.chat_requests(), 3);
+    DEBUG_EXPECT_TRUE(
+        chat.err.find("[本轮失败] 资源闸门拒绝加载：内存不足") != std::string::npos);
+    DEBUG_EXPECT_TRUE(chat.err.find("[本轮失败] invalid_request") != std::string::npos);
+    // 失败轮不进历史也不出正文；恢复轮正常流式输出
+    DEBUG_EXPECT_STREQ(chat.out.c_str(), ">>> \n>>> \n>>> 恢复\n>>> ");
     server.Stop();
 }
 

@@ -32,6 +32,9 @@ namespace directx12 {
                 {texture_format::r32g32_float, DXGI_FORMAT_R32G32_FLOAT},
                 {texture_format::r32g32b32_float, DXGI_FORMAT_R32G32B32_FLOAT},
                 {texture_format::r32g32b32a32_float, DXGI_FORMAT_R32G32B32A32_FLOAT},
+                // 整数格式
+                {texture_format::r32_uint, DXGI_FORMAT_R32_UINT},
+                {texture_format::r32g32_uint, DXGI_FORMAT_R32G32_UINT},
                 // 深度格式
                 {texture_format::d16_unorm, DXGI_FORMAT_D16_UNORM},
                 {texture_format::d24_unorm_s8_uint, DXGI_FORMAT_D24_UNORM_S8_UINT},

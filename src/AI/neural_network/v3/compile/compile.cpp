@@ -42,6 +42,7 @@
 #include "AI/neural_network/operators/conv_bn_silu_operator.h"
 #include "AI/neural_network/operators/dense_operator.h"
 #include "AI/neural_network/operators/detect_head_operator.h"
+#include "AI/neural_network/operators/pose_head_operator.h"
 #include "AI/neural_network/operators/sppf_operator.h"
 
 #include "AI/neural_network/v3/ir/serialize.h"
@@ -592,6 +593,11 @@ const std::map<std::string, SetupEntry>& setup_table() {
         {"detect_head", [](OperatorBase& o, const OperatorConfig& c) -> mylib::result<void> {
             return static_cast<operators::DetectHeadOperator&>(o).setup(c);
         }},
+        // T5：pose_head 关键点复合头（CPU 前向阶段 1）。与 detect_head 同款：
+        // 结构/子算子由 IR params 真建（C11-④），本表只做「按 op_key 直调 setup」。
+        {"pose_head", [](OperatorBase& o, const OperatorConfig& c) -> mylib::result<void> {
+            return static_cast<operators::PoseHeadOperator&>(o).setup(c);
+        }},
         {"conv_bn_silu", [](OperatorBase& o, const OperatorConfig& c) -> mylib::result<void> {
             return static_cast<operators::ConvBnSiLUOperator&>(o).setup(c);
         }},
@@ -619,6 +625,13 @@ mylib::result<std::shared_ptr<OperatorBase>> instantiate(const std::string& op_k
                 created.error(), created.message());
         }
         op = created.value();
+    } else if (op_key == "pose_head") {
+        // T5（任务书 §1.2 两选一，本轮取 (ii)：v3 侧构造分支，照 activation 先例）：
+        // pose_head 是 v3 图才产出的复合算子，契约已登记在 v3 注册表
+        // （lower.cpp 的 ensure_builtin_registered）；v1 键工厂保持零改动 ⇒ v1/v2
+        // 路径零回归是结构性成立（而非「追加新键后证明无影响」），也避免 v1 暴露
+        // 一个在 v1 侧无从配置的算子键。setup 由 setup_table 的 pose_head 项直调。
+        op = std::make_shared<operators::PoseHeadOperator>();
     } else {
         auto created = ::AI::neural_network::registry::OperatorRegistry::create(op_key);
         if (!created.ok()) {
@@ -835,6 +848,30 @@ mylib::result<ExecPlan> compile(const Ir& ir, const registry::Registry& reg,
         plan.nodes.push_back(std::move(pn));
     }
 
+    // ── T13-A pose 事实（只读元信息，不入 canonical_json / plan_hash）──────────
+    // matcher 在 ONNX 前端已算出 kpt 分支事实（kpt_channels=3K、kpt_shape=[K,3]），
+    // 它们随 pose_head 节点的 IR params 一路搬到 plan；这里原样搬运一遍成为 plan 可读
+    // 事实。**不生成 Task/HeadSpec、不派生草种表**，只暴露事实。
+    // det-only 图（office）没有 pose_head 节点 ⇒ pose_facts.present=false。
+    for (const auto& pn : plan.nodes) {
+        if (pn.op_key != "pose_head") continue;
+        plan.pose_facts.present = true;
+        plan.pose_facts.head_node = pn.name;  // IR canonical 名（如 n37），不含 "kpt" 字样
+        auto ch = pn.params.find("kpt_channels");
+        if (ch != pn.params.end()) {
+            if (auto* p = std::get_if<std::int64_t>(&ch->second)) {
+                plan.pose_facts.kpt_channels = *p;
+            }
+        }
+        auto sh = pn.params.find("kpt_shape");
+        if (sh != pn.params.end()) {
+            if (auto* p = std::get_if<std::vector<std::int64_t>>(&sh->second)) {
+                plan.pose_facts.kpt_shape = *p;
+            }
+        }
+        break;
+    }
+
     // 图输入（按 value 名升序 ↔ V1 源序字典序）
     for (const auto& v : w.values) {
         if (v.kind == ValueKind::input) plan.input_values.push_back(v.name);
@@ -895,7 +932,7 @@ mylib::result<ExecPlan> compile(const Ir& ir, const registry::Registry& reg,
     }
 
     // ── 变体语义（P8/C4）：infer 计划 ⇒ 推理态（eval） ──────────────────────
-    // V1 的推理态由调用方显式切换（examples/yolov8_demo/run_yolov8.cpp:1338、
+    // V1 的推理态由调用方显式切换（examples/yolov8_demo/run_yolov8.cpp:1570、
     // tests/ai/neural_network/bench_inference_v1v2.cpp:830/838 的 set_training(false)）。
     // V3 把「infer plan ⇒ eval」编进计划语义：解释器与执行器都只消费 plan，不再依赖
     // 调用方切模式（执行同源，C4）。漏掉这一步，含 batch_norm 的推理图会按 batch 统计

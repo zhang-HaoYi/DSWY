@@ -1,0 +1,15 @@
+命令: rocore.exe --list
+退出码: 0
+时间: 2026-12-03T22:01:51.3592346+08:00
+口径: 质量轮C4复跑——--list 恰 3 包 exit 0
+---- 运行前进程清单 ----
+(empty)
+---- 输出 ----
+[43144] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+ext_node_demo
+python_sidecar
+sim_robot_node
+[43144] [32m|INF|[37m<uid_manager> 析构
+[0m
+---- 运行后进程清单（+2s）----
+(empty)

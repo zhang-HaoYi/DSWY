@@ -30,6 +30,7 @@
 //   --drop-rate <0..1> 人为丢弃发送片的概率（默认 0；用于验收「超时丢弃有统计日志」）
 //   --reorder         分片发送时随机乱序（验收乱序重组）
 //   --quiet           抑制每帧话题日志（只保留心跳/统计）
+//   --help            打印参数表后退出（3 期 T2，退出码 0）
 //
 // 退出码恒 0（正常收尾），便于自动化验收。
 // ==============================================================================
@@ -134,6 +135,7 @@ int main(int argc, char** argv) {
     double drop_rate = 0.0;
     bool reorder = false;
     bool quiet = false;
+    bool show_help = false;   // 3 期 T2：--help 打印参数表后退出（exit 0）
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i] ? argv[i] : "";
         if (a == "--duration" && i + 1 < argc && argv[i + 1]) {
@@ -149,7 +151,28 @@ int main(int argc, char** argv) {
             reorder = true;
         } else if (a == "--quiet") {
             quiet = true;
+        } else if (a == "--help") {
+            show_help = true;
         }
+    }
+
+    // 3 期 T2（方案 §6 T2）：--help 打印参数表后退出（退出码 0，不起节点、
+    // 不建窗不联网）；未知参数行为保持既有口径不变（继续忽略、不报错）。
+    if (show_help) {
+        log_line("sim_robot_node（模拟机器人驱动节点）用法");
+        log_line("用法: sim_robot_node.exe [--help] [--duration <秒>] "
+                 "[--name <节点名>] [--drop-rate <0..1>] [--reorder] [--quiet]");
+        log_line("");
+        log_line("参数:");
+        log_line("  --help              打印本用法后退出（退出码 0）");
+        log_line("  --duration <秒>     到时自动退出（0 = 直到收到 shutdown 话题）");
+        log_line("  --name <节点名>     默认 sim_robot_node");
+        log_line("  --drop-rate <0..1>  发送侧人为丢片概率"
+                 "（默认 0，验收重组超时丢弃）");
+        log_line("  --reorder           分片发送前打乱顺序（验收乱序归位）");
+        log_line("  --quiet             抑制每帧话题日志（只保留心跳/统计）");
+        log_line("  未知参数: 忽略（保持既有行为不变）");
+        return 0;
     }
 
     log_info("sim_robot_node T5 启动 name=" + node_name +

@@ -630,7 +630,9 @@ bool build_key_case(const std::string& key, v3ns::Ir& ir, std::vector<Tensor>& i
 void run_dispatch_matrix() {
     say("");
     say("------------------------------------------------------------------------");
-    say("[SEC] 13 键分流自证（gpu_dispatch_by_arity：按节点输入数选 GPU 入口）");
+    say("[SEC] 算子键分流自证（gpu_dispatch_by_arity：按节点输入数选 GPU 入口）");
+    // 键集口径：取 operator_keys() 全量（当前 14 个 = 13 个 GPU 对拍子集 + pose_head）。
+    // 不写死键数：无节点可派发的键由 build_key_case 返回 false 自然排除。
     v3r::Registry reg;
     v3c::ensure_builtin_registered(reg);
     v3r::ensure_builtin_onnx_rules(reg);
@@ -640,14 +642,16 @@ void run_dispatch_matrix() {
     int multi_calls = 0;
     int single_classified = 0;
     int multi_classified = 0;
+    int single_ran = 0;  // 真正派发过节点的单输入键数（与 keys.size() 无关的口径）
     int ran = 0;
     for (const std::string& key : keys) {
         v3ns::Ir ir;
         std::vector<Tensor> inputs;
         if (!build_key_case(key, ir, inputs)) {
-            // dfl_anchor：按键分类算单输入（常量节点），但无节点可派发 ⇒ 0 次调用
+            // 无节点可派发的键（如 dfl_anchor 常量折叠、pose_head 复合算子）
+            // 按键分类算单输入，但 0 次调用 ⇒ 计入 classified，不计入 single_ran。
             ++single_classified;
-            say("[KEY] " + key + " arity_class=single(常量折叠) dispatch=N/A(0)");
+            say("[KEY] " + key + " arity_class=single(无节点可派发) dispatch=N/A(0)");
             continue;
         }
         KeyCase kc;
@@ -657,6 +661,7 @@ void run_dispatch_matrix() {
             ++multi_classified;
         } else {
             ++single_classified;
+            ++single_ran;
         }
         v3c::CompileOptions copts;
         copts.thread_budget = 4;
@@ -701,20 +706,24 @@ void run_dispatch_matrix() {
     say("[DISPATCH-MATRIX] keys=" + std::to_string(keys.size()) +
         " ran=" + std::to_string(ran) +
         " classified: single=" + std::to_string(single_classified) +
+        " (dispatchable=" + std::to_string(single_ran) + ")" +
         " multi=" + std::to_string(multi_classified) +
         " | runtime: single_device_calls=" + std::to_string(single_calls) +
         " multi_device_calls=" + std::to_string(multi_calls));
     // 门：多输入键恰为 concat/detect_head（2 个，运行期 2 次 multi 调用）；
-    // 单输入键运行期调用数 = 可执行单输入键数（dfl_anchor 折叠 ⇒ 11-1=10）。
+    // 单输入键运行期调用数 == 真正派发过节点的单输入键数（不再依赖 keys.size() 常量）。
     if (multi_classified != 2 || multi_calls != 2) {
         say("[DISPATCH-MATRIX] FAIL: 多输入键分类/运行期计数不为 2");
         ++g_hard_failures;
     }
-    if (single_calls != single_classified - (static_cast<int>(keys.size()) - ran - 2)) {
-        // 说明：keys = 13；ran = 12（dfl_anchor 未运行）⇒ 差额 1
-        say("[DISPATCH-MATRIX] 注: 单输入运行期调用 " + std::to_string(single_calls) +
-            " 次 = 可执行单输入键；分类单输入键 " + std::to_string(single_classified) +
-            " 个（dfl_anchor 编译期折叠，0 次派发）");
+    if (single_calls != single_ran) {
+        // 说明：键集为 operator_keys() 全量（当前 14 个，含 pose_head 复合算子）；
+        // 其中无节点可派发的键（dfl_anchor 常量折叠、pose_head 三输入复合）只计入
+        // single_classified、不计入 single_ran，故运行期单输入调用数应恰等于 single_ran。
+        say("[DISPATCH-MATRIX] FAIL: 单输入运行期调用 " + std::to_string(single_calls) +
+            " 次 != 可派发单输入键 " + std::to_string(single_ran) +
+            " 个（分类单输入键 " + std::to_string(single_classified) + " 个）");
+        ++g_hard_failures;
     }
 }
 

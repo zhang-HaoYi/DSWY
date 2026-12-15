@@ -3,8 +3,9 @@
 // 语义复刻 v1（保证与 InferenceEngine::forward_dag 位级一致，检查点决策 14-16）：
 // - 端口序：input_index 升序、-1 按连接出现序稳定排后（同 inference_engine.cpp
 //   的 stable_sort 比较器）；端口名零填充 ⇒ map 字典序 = 执行取入序
-// - outputs[]：镜像 forward_dag —— 有 detect_head 节点只收其输出，否则取叶节点；
-//   节点序用规范化 Kahn（就绪集取字典序最小）
+// - outputs[]：镜像 forward_dag —— 有 detect_head 节点只收其输出（有 pose_head 时按
+//   「det 在前、kpt 在后」再收其输出；两者都无则取叶节点）；节点序用规范化 Kahn
+//   （就绪集取字典序最小）
 // - operator_fusion 布尔不进 IR（C11）
 //
 // 内置契约登记：端口 input_00(必需)/input_01..11(可选)/output_00(必需)；
@@ -161,6 +162,137 @@ std::vector<std::string> normalized_kahn(const Ir& ir) {
 
 }  // namespace
 
+// ── T3：pose_head 的参数语义校验（确定性拒绝点）──────────────────────────────
+// 与 validate.cpp 的 shape_fn 机制配合：shape_fn 返回 failure ⇒ 折叠为
+// `shape_mismatch`（确定性拒绝），报文带原因。这里只校验**参数之间的语义自洽**
+// （不依赖张量形状），因为 v3 前端 IR 目前不携带 Value::shape（lower_network_config
+// 只建 value 名/类型，形状由后续布局 pass 派生）：
+//   - kpt_shape 必须为 [K, 3]（D=3 是 x/y/vis 三通道的通用契约）；
+//   - kpt_channels 必须与 3K 互洽（K 无关，不认死某个点数）；
+//   - strides / in_channels_list 必须各 3 项（三尺度）；
+//   - branch_depth 与 cbs_channels 的 scale-major 展平长度互洽，且末层通道 = 3K。
+// 输出形状 [1, kpt_channels, anchors] 仅当三尺度输入形状齐备时返回（anchors 由
+// H/W 与 strides 推出）；形状未知时返回空表，不与「声明形状未知」冲突——不把
+// 画布尺寸写死成 640，避免把特化假设带进 IR。
+mylib::result<registry::ShapeResult> pose_head_shape_fn(
+    const std::map<std::string, std::vector<std::int64_t>>& input_shapes,
+    const Params& params) {
+    auto fail = [](const std::string& m) {
+        return mylib::result<registry::ShapeResult>::failure(
+            mylib::error_code::invalid_argument, "pose_head 参数契约: " + m);
+    };
+    auto as_int = [&params](const char* key, std::int64_t& out) {
+        auto it = params.find(key);
+        if (it == params.end()) return false;
+        const auto* v = std::get_if<std::int64_t>(&it->second);
+        if (!v) return false;
+        out = *v;
+        return true;
+    };
+    auto as_ints = [&params](const char* key, std::vector<std::int64_t>& out) {
+        auto it = params.find(key);
+        if (it == params.end()) return false;
+        const auto* v = std::get_if<std::vector<std::int64_t>>(&it->second);
+        if (!v) return false;
+        out = *v;
+        return true;
+    };
+    auto as_bool = [&params](const char* key, bool& out) {
+        auto it = params.find(key);
+        if (it == params.end()) return false;
+        const auto* v = std::get_if<bool>(&it->second);
+        if (!v) return false;
+        out = *v;
+        return true;
+    };
+
+    std::int64_t kpt_channels = 0;
+    if (!as_int("kpt_channels", kpt_channels) || kpt_channels <= 0) {
+        return fail("kpt_channels 缺失或不是正整数");
+    }
+    std::vector<std::int64_t> kpt_shape;
+    if (!as_ints("kpt_shape", kpt_shape)) return fail("kpt_shape 缺失");
+    if (kpt_shape.size() != 2) return fail("kpt_shape 必须是 [K, 3]（实际长度 " +
+                                           std::to_string(kpt_shape.size()) + "）");
+    if (kpt_shape[0] < 1) return fail("kpt_shape[0]（K）必须是正整数");
+    if (kpt_shape[1] != 3) {
+        return fail("kpt_shape 必须是 [K, 3]（每点 x/y/vis 三通道），实际 [" +
+                    std::to_string(kpt_shape[0]) + ", " +
+                    std::to_string(kpt_shape[1]) + "]");
+    }
+    if (kpt_channels != kpt_shape[0] * 3) {
+        return fail("kpt_channels=" + std::to_string(kpt_channels) +
+                    " 与 kpt_shape=[" + std::to_string(kpt_shape[0]) + ", 3] 不互洽" +
+                    "（应为 3K=" + std::to_string(kpt_shape[0] * 3) + "）");
+    }
+
+    std::vector<std::int64_t> strides;
+    if (!as_ints("strides", strides)) return fail("strides 缺失");
+    if (strides.size() != 3) return fail("strides 必须是三尺度（3 项）");
+    for (std::int64_t s : strides) {
+        if (s <= 0) return fail("strides 必须全为正");
+    }
+    std::vector<std::int64_t> in_channels;
+    if (!as_ints("in_channels_list", in_channels)) return fail("in_channels_list 缺失");
+    if (in_channels.size() != 3) return fail("in_channels_list 必须是三尺度（3 项）");
+    for (std::int64_t c : in_channels) {
+        if (c <= 0) return fail("in_channels_list 必须全为正");
+    }
+
+    bool decode_folded = false;
+    if (!as_bool("decode_folded", decode_folded)) return fail("decode_folded 缺失");
+    if (!decode_folded) {
+        return fail("decode_folded=false 不受支持：pose_head 契约要求图内已完成 "
+                    "dist2bbox×stride 与 kpts_decode（C7 解码不重复执行）");
+    }
+
+    std::int64_t branch_depth = 0;
+    if (!as_int("branch_depth", branch_depth) || branch_depth < 1) {
+        return fail("branch_depth 缺失或不是正整数");
+    }
+    std::vector<std::int64_t> cbs_channels;
+    if (!as_ints("cbs_channels", cbs_channels)) return fail("cbs_channels 缺失");
+    if (cbs_channels.size() != static_cast<std::size_t>(branch_depth) * 3) {
+        return fail("cbs_channels 长度 " + std::to_string(cbs_channels.size()) +
+                    " 与 branch_depth=" + std::to_string(branch_depth) +
+                    " × 3 尺度不一致");
+    }
+    for (std::size_t s = 0; s < 3; ++s) {
+        const std::size_t base = s * static_cast<std::size_t>(branch_depth);
+        for (std::size_t j = 0; j < static_cast<std::size_t>(branch_depth); ++j) {
+            if (cbs_channels[base + j] <= 0) {
+                return fail("cbs_channels 必须全为正（尺度 " + std::to_string(s) +
+                            " 第 " + std::to_string(j) + " 层）");
+            }
+        }
+        if (cbs_channels[base + static_cast<std::size_t>(branch_depth) - 1] != kpt_channels) {
+            return fail("尺度 " + std::to_string(s) + " 的尾层通道 " +
+                        std::to_string(cbs_channels[base + static_cast<std::size_t>(branch_depth) - 1]) +
+                        " 与 kpt_channels=" + std::to_string(kpt_channels) + " 不一致");
+        }
+    }
+
+    // 输出形状：仅当三尺度输入形状齐备时推导 [1, 3K, Σceil(H/s)*ceil(W/s)]。
+    registry::ShapeResult out;
+    bool all_known = true;
+    std::int64_t anchors = 0;
+    for (int s = 0; s < 3; ++s) {
+        const std::string port = std::string("input_0") + std::to_string(s);
+        auto it = input_shapes.find(port);
+        if (it == input_shapes.end() || it->second.size() != 4 ||
+            it->second[2] <= 0 || it->second[3] <= 0) {
+            all_known = false;
+            break;
+        }
+        const std::int64_t st = strides[static_cast<std::size_t>(s)];
+        anchors += ((it->second[2] + st - 1) / st) * ((it->second[3] + st - 1) / st);
+    }
+    if (all_known) {
+        out.push_back({"output_00", {1, kpt_channels, anchors}});
+    }
+    return mylib::result<registry::ShapeResult>::success(std::move(out));
+}
+
 // ── 内置算子契约（幂等） ─────────────────────────────────────────────────────
 void ensure_builtin_registered(registry::Registry& reg) {
     auto add = [&reg](registry::OperatorDesc d) {
@@ -205,11 +337,18 @@ void ensure_builtin_registered(registry::Registry& reg) {
                    {"out_channels", ParamType::int64, true},
                    {"n", ParamType::int64, true},
                    {"shortcut", ParamType::boolean, true}}));
+    // T3：`cv1_act` 是 SPPF 内部 cv1 子结构的**配置参数**（结构由 IR params 决定）：
+    // ultralytics 新版导出的 SPPF 其 cv1 = Conv(c1,c_,1,1,act=False)（裸 Conv，无激活），
+    // v1 旧结构与 office 资产则是 Conv+BN+SiLU。缺省 true ⇒ 既有结构逐字节不变；
+    // `snapshot_visible=false` ⇒ 该声明只把参数类型接纳为 boolean，不改变既有 IR 的
+    // 编译结果（不进 RuleSetVersion）。前端只在 cv1_act=false（≠ 缺省）时写该键
+    // （IR params 恒进 ir_hash/canonical_json，显式写缺省值会破坏既有 plan_hash）。
     add(make_desc("sppf",
                   {{"in_channels", ParamType::int64, true},
                    {"out_channels", ParamType::int64, true},
                    {"kernel_size", ParamType::int64, true},
-                   {"mid_channels", ParamType::int64, true}}));
+                   {"mid_channels", ParamType::int64, true},
+                   {"cv1_act", ParamType::boolean, false, false}}));
     add(make_desc("detect_head",
                   {{"in_channels_list", ParamType::int64_list, true},
                    {"num_classes", ParamType::int64, true},
@@ -219,6 +358,46 @@ void ensure_builtin_registered(registry::Registry& reg) {
                    {"reg_branch_channels", ParamType::int64_list, false},
                    {"strides", ParamType::int64_list, false},
                    {"block_order", ParamType::string, false}}));
+    {
+        // T3：pose_head 复合算子契约（D2：把 cv4 三尺度 CBS + 图内 kpts_decode 段整段
+        // 吸收，与 detect_head 同款 composite 手法）。ports 与 detect_head 同款（标准
+        // 端口：input_00 必需 + input_01..11 可选 + output_00 必需；三尺度输入 + 1 输出）。
+        // 参数 schema 7 项全部 required（C11-④：执行器要能纯由 IR params 构造自身）。
+        // o.backends={"cpu"}、gpu_backends 留空（阶段 1 无 GPU 入口，N/A 由执行器回退计数）。
+        // operator 级 snapshot_visible=false：新增算子不得改变既有 det-only 计划的
+        // rule_set_version（保住 5 个 plan_hash 台账）；注意它保不住 plan_hash ——
+        // pose 图的 IR params 仍进该图自己的 ir_hash/canonical_json，这是预期口径。
+        auto pose = make_desc("pose_head",
+                              {{"kpt_channels", ParamType::int64, true},
+                               {"kpt_shape", ParamType::int64_list, true},
+                               {"strides", ParamType::int64_list, true},
+                               {"in_channels_list", ParamType::int64_list, true},
+                               {"decode_folded", ParamType::boolean, true},
+                               {"branch_depth", ParamType::int64, true},
+                               {"cbs_channels", ParamType::int64_list, true}});
+        pose.shape_fn = &pose_head_shape_fn;  // 参数语义校验（确定性拒绝点）
+        pose.snapshot_visible = false;
+        add(std::move(pose));
+        // 图级 onnx_expand 规则：frontend_onnx.cpp 的 check_expand_rules 逐算子要求
+        // 「匹配器产出的内部算子必须有规则」，否则真资产 lowering 在规则闸门处被
+        // V3C1022 拒绝（T2 证据：缺 pose_head 规则）。规则与算子契约同源登记（本文件
+        // 是唯一允许的登记点）；registry.cpp 的 snapshot() 对「operator 级
+        // snapshot_visible=false」的算子同步跳过其 onnx_expand 规则 ⇒ 规则存在但不进
+        // RuleSetVersion（否则 rule_set_version 必变、台账全破）。
+        if (!reg.find_onnx_rule("pose_head")) {
+            registry::OnnxRuleDesc r;
+            r.name = "onnx_pose_head";
+            r.internal_op = "pose_head";
+            r.pattern = {"Conv", "BatchNormalization", "Sigmoid", "Mul", "Reshape",
+                         "Concat", "Slice", "Add"};
+            r.description =
+                "Pose head：cv4 三尺度 CBS + 逐尺度 Reshape + 跨尺度 Concat + "
+                "Slice(vis)/Sigmoid/常量乘加 + 末 Reshape（图内已解码）";
+            r.matcher = "v3.match.pose_head";
+            r.expander = "v3.expand.pose_head";
+            (void)reg.register_onnx_rule(std::move(r));
+        }
+    }
     add(make_desc("conv_bn_silu",
                   {{"in_channels", ParamType::int64, true},
                    {"out_channels", ParamType::int64, true},
@@ -377,6 +556,15 @@ mylib::result<Ir> lower_network_config(const NetworkConfig& cfg) {
     }
 
     // 5) outputs[]：镜像 forward_dag（决策 16）
+    //
+    // T3(d)：按 op_key 配置化——有 `detect_head` 时收其输出（det 在前）；
+    // 有 `pose_head` 时再收其输出（kpt 在后，与 Ir::outputs 的有序图输出声明
+    // 语义一致）。原图 output0 = det 张量 + kpt 张量**两个图输出**：前端 lowering
+    // 把两者分别发射为 detect_head / pose_head 节点，因此输出声明也必须成对，
+    // 否则 canonicalize_ir 会把无消费者的 pose_head 判为「从图输出不可达」
+    // （V3C1022），validate 也会命中 4001 undeclared_output。
+    // det-only 图（无 pose_head）走完全相同的分支：只收 detect_head ⇒ 与改动前
+    // 逐字节一致（office nodes=37 outputs=1 / 041c8bda42cf7007 不变）。
     const std::vector<std::string> order = normalized_kahn(ir);
     if (order.size() != ir.nodes.size()) {
         return mylib::result<Ir>::failure(
@@ -391,12 +579,18 @@ mylib::result<Ir> lower_network_config(const NetworkConfig& cfg) {
         return n && !n->outputs.empty() ? n->outputs.begin()->second : std::string();
     };
     std::vector<std::string> detect_nodes;
+    std::vector<std::string> pose_nodes;
     for (const auto& name : order) {
         const Node* n = ir.find_node(name);
-        if (n && n->op_key == "detect_head") detect_nodes.push_back(name);
+        if (!n) continue;
+        if (n->op_key == "detect_head") detect_nodes.push_back(name);
+        else if (n->op_key == "pose_head") pose_nodes.push_back(name);
     }
-    if (!detect_nodes.empty()) {
+    if (!detect_nodes.empty() || !pose_nodes.empty()) {
         for (const auto& name : detect_nodes) {
+            ir.outputs.push_back(out_value_of(name));
+        }
+        for (const auto& name : pose_nodes) {
             ir.outputs.push_back(out_value_of(name));
         }
     } else {

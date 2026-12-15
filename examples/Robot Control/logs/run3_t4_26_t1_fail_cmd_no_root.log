@@ -1,0 +1,12 @@
+# command: rocore.exe --cmd "--duration 3"
+# captured: 2026-12-06 15:15:00
+[procs:before] none
+--- STDOUT (5 lines) ---
+[12024] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[15:15:00.616] [INF] Robot Control 主程序 T5 启动（rocore）
+[15:15:00.617] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Release\Robot Control\rocore.exe
+[15:15:00.618] [INF] --run 缺少包名参数（可用 --list 查看有效包名）
+[12024] [32m|INF|[37m<uid_manager> 析构
+--- STDERR (0 lines) ---
+--- EXITCODE: 1 ---
+[procs:after] none

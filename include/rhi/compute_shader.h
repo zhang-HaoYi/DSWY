@@ -15,6 +15,7 @@
 #include "descriptor_set.h"
 #include "command_queue.h"
 #include "fp16_env.h"  // P6-B R1：name 提示（_fp16_native 标记传给 dx12_shader）
+#include "debug/rhi_debug_config.h"  // RHI_DEBUG_ENABLE：诊断日志的编译期门（关闭态零执行）
 #include "../message/print.hpp"
 #include <string>
 #include <memory>
@@ -274,7 +275,9 @@ namespace rhi {
             if (s.cmd_buffer) {
                 s.cmd_buffer->begin();
             }
+#if RHI_DEBUG_ENABLE
             print(MES::_log, "<ComputeDispatcher> 开始批次录制");
+#endif
         }
 
         // 是否处于批次录制模式（读回类操作须先强制批次边界同步）
@@ -449,7 +452,9 @@ namespace rhi {
                 // 临时借用指针用于后续操作
                 B.layout_ptr_ = it->second.layout.get();
                 B.pipeline_ptr_ = it->second.pipeline.get();
+#if RHI_DEBUG_ENABLE
                 print(MES::_log, "<ComputeDispatcher> 着色器缓存命中: " + cache_key);
+#endif
                 return true;
             }
 
@@ -457,7 +462,9 @@ namespace rhi {
             B.shader_config_ = config;
             B.push_constant_data_ = config.push_constants;
             B.shader_cache_key_.assign(cache_key);
+#if RHI_DEBUG_ENABLE
             print(MES::_log, "<ComputeDispatcher> 编译计算着色器: " + cache_key);
+#endif
 
             // 创建着色器（unique_ptr -> shared_ptr）
             // 【P6-B R1】name 经 thread_local 提示传给后端（create_shader 公有虚接口
@@ -466,7 +473,9 @@ namespace rhi {
             rhi::shader_name_hint_guard _name_hint(config.name);
             auto shader_unique = device_->create_shader(config.shader_source, config.entry_point);
             if (!shader_unique) {
+#if RHI_DEBUG_ENABLE
                 print(MES::_err, "<ComputeDispatcher> 创建计算着色器失败");
+#endif
                 return false;
             }
             if (enable_debug_log) {
@@ -539,7 +548,9 @@ namespace rhi {
         // T5：绑定态按线程（bs()），多帧并发各自的绑定序列互不干扰
         bool create_and_bind_descriptor_set(const std::vector<descriptor_binding>& bindings) {
             if (!descriptor_pool_) {
+#if RHI_DEBUG_ENABLE
                 print(MES::_err, "<ComputeDispatcher> 描述符池未就绪");
+#endif
                 return false;
             }
 
@@ -1259,11 +1270,15 @@ namespace rhi {
                 }
             }
             if (deferred_mode && s.deferred_pending.load(std::memory_order_acquire)) {
+#if RHI_DEBUG_ENABLE
                 print(MES::_log, "<ComputeDispatcher> 批次延迟提交完成(未等待), 命令数={}, token={}",
                       batch_command_count, s.deferred_token.load(std::memory_order_relaxed));
+#endif
             } else {
+#if RHI_DEBUG_ENABLE
                 print(MES::_log, "<ComputeDispatcher> 批次提交完成, 命令数={}, keep={}",
                       batch_command_count, keep_recording);
+#endif
             }
             return result;
         }
@@ -1306,7 +1321,9 @@ namespace rhi {
                     desc_cache_keep_count_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
+#if RHI_DEBUG_ENABLE
             print(MES::_log, "<ComputeDispatcher> 延迟提交等待完成, token={}", token);
+#endif
             return true;
         }
 
@@ -1408,8 +1425,10 @@ namespace rhi {
                         break;
                     }
                     // 指纹相同但完整键不同（真碰撞 / 地址复用 / 池纪元漂移）——拒绝复用，重建
+#if RHI_DEBUG_ENABLE
                     print(MES::_log,
                           "<ComputeDispatcher> 描述符指纹碰撞：桶内完整键不匹配，拒绝复用 set");
+#endif
                 }
             }
             if (hit) {

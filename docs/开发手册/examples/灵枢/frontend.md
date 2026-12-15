@@ -1,8 +1,8 @@
 # examples / 灵枢 · frontend —— 前端路径分册
 
-> **定位**：非 `--server` 的全部前端路径：入口分发（main.cpp）、无参启动器、业务命令转发、--stop 本地停机。前端是临时进程，只做协议搬运与展示。
-> 模块文件：`examples/灵枢/src/main.cpp`、`roles/role_launcher.cpp`、`role_forward.cpp`、`role_stop.cpp`、`frontend_protocol.*`、`reply_format.*`、`ui/ui_placeholder.*`
-> 职责：argv UTF-8 归一、角色分发、探活/拉起/就绪轮询、转发与人读排版、停机、UI 分支占位。
+> **定位**：非 `--server` 的全部前端路径：入口分发（main.cpp）、无参启动器、业务命令转发、--stop 本地停机、`--run` 本地运行会话（后端 v1 API 客户端）。前端是临时进程，只做协议搬运与展示。
+> 模块文件：`examples/灵枢/src/main.cpp`、`roles/role_launcher.cpp`、`role_forward.cpp`、`role_stop.cpp`、`role_run.cpp`、`run_chat.cpp`、`interruptible_line_reader.h`、`frontend_protocol.*`、`reply_format.*`、`ui/ui_placeholder.*`
+> 职责：argv UTF-8 归一、角色分发、探活/拉起/就绪轮询、转发与人读排版、停机、`--run` 会话与流式读、UI 分支占位。
 > 交叉：协议纯函数 [roles.md](./roles.md)、后端 [server.md](./server.md)、解析 [cli.md](./cli.md)。
 
 ## 目录
@@ -10,15 +10,16 @@
 - [1 入口 main.cpp](#1-入口-maincpp)
 - [2 无参启动器](#2-无参启动器)
 - [3 业务命令转发与 --stop](#3-业务命令转发与---stop)
-- [4 UI 分支（C4）](#4-ui-分支c4)
-- [5 C1 边界与易错点](#5-c1-边界与易错点)
+- [4 --run 本地运行会话（T6：后端 v1 客户端）](#4---run-本地运行会话t6后端-v1-客户端)
+- [5 UI 分支（C4）](#5-ui-分支c4)
+- [6 C1 边界与易错点](#6-c1-边界与易错点)
 
 ## 1 入口 main.cpp
 
 - Windows argv 经 `CommandLineToArgvW` 转全 UTF-8 再解析（窄 argv 走系统 ANSI，中文路径/操作数会失真）；argv[0]（exe 路径）剔除后才交给 `parse_cli`。
 - 控制台先 `SetConsoleCP`/`SetConsoleOutputCP(CP_UTF8)`（/utf-8 编译 + 退出路径只用 std::cout/cerr，不切页中文乱码）。
 - 顶层 catch：任何未捕获异常只打印并返回 3，绝不让异常逃出 main（逃逸触发 std::terminate → 0xC0000409）。
-- 分发表：`none` → run_launcher；`server` → run_server；`cmd_stop` → run_stop；其余 → run_business_command。
+- 分发表：`none` → run_launcher；`server` → run_server；`cmd_stop` → run_stop；`cmd_run` → run_session（T6：只作后端 v1 客户端，绝不落到 `run_business_command`——那会 POST `/api/command`「run」，违 C1）；其余 → run_business_command。
 
 ## 2 无参启动器
 
@@ -34,13 +35,29 @@
 - `run_business_command`（#3-#8）：读 ctl 取 port/token → `forward_command`（POST /api/command，Bearer 原始令牌）→ `format_command_data` 人读排版打印 → `command_reply_exit_code` 映射退出（非 200/非法 → 3；code==0 → 0；code>0 透传；code<0 → 3）。
 - `run_stop`（--stop，用户裁定追加、推翻原方案 §3「不加 --stop」）：读 ctl → 探活命中 → POST /admin/shutdown → 退 0；探活失败（无 ctl / 后端未起）打印明确提示退 3，不拉起后端。
 
-## 4 UI 分支（C4）
+## 4 --run 本地运行会话（T6：后端 v1 客户端）
+
+`run_session`（`examples/灵枢/src/roles/role_run.cpp`，分发见 §1）是前端路径里唯一进交互循环的角色：不经 `/api/command`、不拉起 llama-server、不走资源闸门、不登记 RunRegistry——这些全归常驻后端，它只作后端 v1 API 客户端（所有权裁定）。完整主流程与收尾见 [roles.md](./roles.md) §5；本册只记前端侧四个面：
+
+| 面 | 口径 |
+|----|------|
+| 后端获取 | `ctl_usable`（exe 旁 `lingshu.ctl`）命中且 `/health` 健康 → 复用；`--port` 与已有实例不同只打印「被忽略」不报错 → 否则显式 `--port` 或 config 端口探活（健康即复用且不接管）→ `spawn_self_server` 重入自身 `--server` + `wait_until_ready`（100 × 100ms） |
+| 流式读法 | 每轮 `POST 127.0.0.1:<后端端口>/lingshu/v1/chat/completions`（`stream:true`，`v1_auth=1` 时附 `Authorization: Bearer <ctl 令牌>`）；只用 `comm::llama::make_stream_socket_transport()` 逐事件读 SSE（C8 禁 http_client），结束只依事件边界（done / 传输层返回）不等 EOF；每轮结束无条件补一个换行 |
+| 错误载荷分类 | `classify_sse_payload` 把每个 `data` 载荷分三类：带 `choices` 数组 → 正文增量逐 token 输出；JSON 字符串 / 带 `error` 字段的对象 / 裸文本 → 后端错误，按 `[本轮失败] <文本>` 走 stderr；`[DONE]`、空载荷与无害对象 → 忽略。连续 ≥3 轮失败追加提示；`/health` 探活判定后端已死则打印 `[会话] …` 结束循环 |
+| history 滑窗（C12） | `std::vector<HistoryTurn>` 前端内存态，后端不保存对话历史：**成功**轮才追加 user/assistant 一轮，下一轮全量带上；裁剪先按轮数（`cil_max_history`，默认 8）再按字符预算（`history_char_budget`，由 `effective_context_tokens` 推导）；失败轮不进历史 |
+
+- 退出：`exit` / `quit` / `/bye`、Ctrl+C（`InterruptibleLineReader` 置位后 ~50-100ms 返回，见 [roles.md](./roles.md) §5.5）、stdin EOF、后端 `/health` 不存活。
+- 收尾只停**本会话亲自拉起**的后端（`POST /admin/shutdown` + 轮询），复用的实例保持运行；全程绝不按端口扫杀进程（C6）。
+- 探活、拉起、就绪轮询与停机全部复用 §2/§3 的 `probe_health` / `spawn_self_server` / `wait_until_ready` / `request_shutdown` 接缝，未新增协议。
+
+## 5 UI 分支（C4）
 
 - `LINGSHU_BUILD_UI` 默认 OFF；ON 时 `examples/灵枢/src/ui/ui_placeholder.cpp` 收进源列表并加编译定义。
-- UI 分支只可能落在无参路径：带命令（#3-#8）与 --server 启动一律不进 UI。
+- UI 分支只可能落在无参路径：带命令（#3-#8、`--run`）与 --server 启动一律不进 UI。
+- **`--noui` / `--no_ui` / `--no-ui` 三别名（T7）**：任一命中即 `CliOptions.no_ui = true`，`run_launcher` 里 `if (!opts.no_ui) enter_ui_placeholder();`——拉起后端后跳过 UI 循环；三别名不是启动模式、不参与互斥矩阵，与任意模式并存（非启动器模式无效果）；无 UI 编译（默认 OFF）下整条分支不存在，三别名零副作用。
 - 本阶段为占位接口（`stage_placeholder`），本体待下阶段声明式 UI 接入；两配置均须编译绿。
 
-## 5 C1 边界与易错点
+## 6 C1 边界与易错点
 
 **前端禁止**（C1 检查面）：写 config.json、扫描模型目录、访问魔搭/GitHub、clone/构建 llama、任何文件系统业务操作——前端源文件 grep 不得出现上述调用。
 
@@ -50,3 +67,4 @@
 - 转发请求的令牌原样进 headers（不做 URL 编码、不额外校验）。
 - `--stop` 后端未起退 3 而非 2（停机目标不可达 ≠ 参数矛盾）；--stop 永不拉起后端。
 - 退出路径不走 MES（0xC0000409 规避）；探活失败 detail 是人读原因，直接进 std::cout。
+- `--run` 的只读例外：它会读 config、读 `lingshu.ctl`，并按模型名做**只读**的目录/权重定位（`build_run_launch_plan`，与后端同一纯函数），但不写 config、不扫全量模型清单、不联网、不拉起 llama——C1 禁止的是副作用面（写 config、模型扫描清单、魔搭/GitHub、clone/构建），不是只读路径解析。

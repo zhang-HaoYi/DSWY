@@ -163,7 +163,6 @@ examples/my-cloud/
 | `mylib_ui_sdl2` | SDL2 渲染后端 |
 | `mylib_network` | HTTP 通信 |
 | `mylib_file` | 文件路径操作 |
-| `mylib_thread` | 线程池 |
 | `mylib_message` | 日志系统 |
 | `mylib_rhi` | WebUI HTTP 服务器 |
 

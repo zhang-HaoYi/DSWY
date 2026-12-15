@@ -2,7 +2,7 @@
 
 > 模块文件：include/AI/neural_network/v3/run/processors/（postprocess_types.h、postprocess_config.h、safety_zone.h、decode.h、processor.h、stream_state.h、builtin_processors.h、pipeline.h）、src/AI/neural_network/v3/run/processors/（同名 .cpp）
 > 职责：把「后处理」从执行器里的分支逻辑变成**注册表契约**（`registry::ProcessorDesc`），并用一条**顺序固定**的七步管线产出结构化候选（`FrameDocument` / `Record`）；识别侧只做第一层门控，`fire_allowed` 等三个字段归控制侧。
-> 构建目标：`ai_neural_network_v3_processors`（src/AI/neural_network/CMakeLists.txt:239）
+> 构建目标：`ai_neural_network_v3_processors`（src/AI/neural_network/CMakeLists.txt:247）
 > 阶段：**T6 第二阶段**——第 1–5、7 步无状态处理器 + 第 6 步 per-stream 时序状态处理器（含状态生命周期、有序推进、乱序/丢帧、并发契约）全部实现（见 §9）。
 > 真源（逐字对齐，不得自创字段名或阈值）：
 > - `E:\文档\work_space\python\除草机-框选-关键点模型\docs\阈值表.md` §1（后处理安全链路全部参数，含占位值与责任方）
@@ -26,22 +26,23 @@
 - [10. 确定性、错误码与责任边界](#10-确定性错误码与责任边界)
 - [11. 测试索引与实测](#11-测试索引与实测)
 - [12. det-only（单任务检测）口径：office / COCO 80 类](#12-det-only单任务检测口径office--coco-80-类)
+- [13. pose 裁剪链（4 步）与字段口径（T6 裁定 / T7 实测）](#13-pose-裁剪链4-步与字段口径t6-裁定--t7-实测)
 
 ## 1. 模块职责与边界
 
 | 组件 | 文件 | 职责 |
 |---|---|---|
 | `PostprocessConfig` | include/AI/neural_network/v3/run/processors/postprocess_config.h:142 | `safety.yaml` §1 的 C++ 镜像（字段名/缺省值逐项一致，可选 JSON 载入） |
-| `HeadBinding` | include/AI/neural_network/v3/run/processors/decode.h:49 | 由 T5 的 `HeadLayout` 派生「类别 → 关键点 slot / 通道」，作物类结构上 0 通道 |
-| `nms_per_class` / `decode_detections` | include/AI/neural_network/v3/run/processors/decode.h:137 | 第 1 步 NMS 与坐标域反算（letterbox → 原图像素） |
-| `gather_keypoint` | include/AI/neural_network/v3/run/processors/decode.h:153 | 第 2 步类别条件 gather（只取本类那一个 slot） |
+| `HeadBinding` | include/AI/neural_network/v3/run/processors/decode.h:52 | 由 T5 的 `HeadLayout` 派生「类别 → 关键点 slot / 通道」，作物类结构上 0 通道 |
+| `nms_per_class` / `decode_detections` | include/AI/neural_network/v3/run/processors/decode.h:235 | 第 1 步 NMS 与坐标域反算（letterbox → 原图像素） |
+| `gather_keypoint` | include/AI/neural_network/v3/run/processors/decode.h:255 | 第 2 步类别条件 gather（只取本类那一个 slot） |
 | `nearest_protected` / `allowed_offset_from_distance` | include/AI/neural_network/v3/run/processors/safety_zone.h:80 | 第 4/5 步几何与算术（只测量、不裁定） |
-| `ProcessorDesc`（注册表契约） | include/AI/neural_network/v3/registry/registry.h:204 | stage / 输入输出签名 / 参数 schema / stateful / 函数入口 |
+| `ProcessorDesc`（注册表契约） | include/AI/neural_network/v3/registry/registry.h:218 | stage / 输入输出签名 / 参数 schema / stateful / 函数入口 |
 | `ProcessorChain` / `resolve_processor_chain` | include/AI/neural_network/v3/run/processors/processor.h:203 | 解析 IR `Task.post_processor` 声明并按 stage 定序（**唯一排序点**） |
 | `StreamStateStore`（状态存储契约） | include/AI/neural_network/v3/run/processors/processor.h:126 | per-stream 状态存储抽象：create / reset / destroy / clear_all / advance / 计数与快照 |
 | `PerStreamStateStore`（实现） | include/AI/neural_network/v3/run/processors/stream_state.h:95 | 关联 / 淘汰 / 有序推进 / 乱序丢帧记数 / per-stream 互斥 + busy 拒绝 |
 | `StreamLease`（独占凭证） | include/AI/neural_network/v3/run/processors/stream_state.h:73 | 调用方持有某 stream 的独占进入权；持有期间 advance 确定性 busy（V3P1010） |
-| `FrameDocument` / `Record` | include/AI/neural_network/v3/run/processors/postprocess_types.h:165 | 控制接口文档 §2 的**子集**（见 §4.1）+ §3 记录字段契约 + 确定性 JSON |
+| `FrameDocument` / `Record` | include/AI/neural_network/v3/run/processors/postprocess_types.h:166 | 控制接口文档 §2 的**子集**（见 §4.1）+ §3 记录字段契约 + 确定性 JSON |
 | `run_postprocess` | include/AI/neural_network/v3/run/processors/pipeline.h:71 | 七步唯一执行入口（只按链序调用 `entry`，无分派 if-else；有状态链的 store/stream 门在这里） |
 
 边界（C4 / 安全需求文档）：
@@ -79,6 +80,8 @@ fire_allowed = vision_pass && control_safety_check && hardware_interlock
 
 顺序的实现方式：管线**只**按 `ProcessorChain` 的顺序调用 `desc->entry`（src/AI/neural_network/v3/run/processors/pipeline.cpp:142），链在解析期按 stage 升序排好（src/AI/neural_network/v3/run/processors/processor.cpp:41），运行期若发现 stage 倒退直接确定性拒绝 —— 运行期不排序、不决策（C9）。
 
+> ★ **两条链并存（T6 裁定）**：本章七步是库内 `builtin_processor_chain_spec()` 的**全链**口径（office / 合成 multitask / 既有用例继续用全链，返回值不动 ⇒ `rule_set_version` 与 5 个 plan_hash 不变）；**魔改 pose 走裁剪链 4 步**，见 §13。
+
 有状态处理器的上下文门（run 期唯一判定点，src/AI/neural_network/v3/run/processors/pipeline.cpp:73）：链里只要有一个 `stateful=true` 的处理器，`run_postprocess` 就要求 ①非空 `StreamStateStore*`、②非空 stream 键，否则 `V3P1008` / `V3P1009` 确定性失败（**不给任何「无状态误用」的静默路径**）。无状态链（第 1–5、7 步）不要求 store，这是「无状态可并行」的前提。
 
 ## 3. 处理器契约与注册方式（C6）
@@ -87,20 +90,20 @@ fire_allowed = vision_pass && control_safety_check && hardware_interlock
 
 | 字段 | 语义 | 位置 |
 |---|---|---|
-| `key` | 处理器键（IR `Task.post_processor` 里声明的名字） | include/AI/neural_network/v3/registry/registry.h:213 |
-| `stage` | 管线步号 1..7；0 = 未声明（链解析拒绝） | include/AI/neural_network/v3/registry/registry.h:217 |
-| `consumes` / `produces` | 输入/输出签名（消费、产出哪些上下文与记录字段） | include/AI/neural_network/v3/registry/registry.h:219 |
-| `params_schema` | 参数 schema（`ParamSpec` 列表，与算子同一套类型） | include/AI/neural_network/v3/registry/registry.h:218 |
-| `stateful` | 有状态处理器（按 stream 隔离；同 stream 不可并发进入） | include/AI/neural_network/v3/registry/registry.h:214 |
-| `entry` | 函数入口 `ProcessorFn`；快照只记存在性 0/1（C12 无指针） | include/AI/neural_network/v3/registry/registry.h:221 |
+| `key` | 处理器键（IR `Task.post_processor` 里声明的名字） | include/AI/neural_network/v3/registry/registry.h:219 |
+| `stage` | 管线步号 1..7；0 = 未声明（链解析拒绝） | include/AI/neural_network/v3/registry/registry.h:223 |
+| `consumes` / `produces` | 输入/输出签名（消费、产出哪些上下文与记录字段） | include/AI/neural_network/v3/registry/registry.h:225 |
+| `params_schema` | 参数 schema（`ParamSpec` 列表，与算子同一套类型） | include/AI/neural_network/v3/registry/registry.h:224 |
+| `stateful` | 有状态处理器（按 stream 隔离；同 stream 不可并发进入） | include/AI/neural_network/v3/registry/registry.h:220 |
+| `entry` | 函数入口 `ProcessorFn`；快照只记存在性 0/1（C12 无指针） | include/AI/neural_network/v3/registry/registry.h:227 |
 
-快照字段写入见 src/AI/neural_network/v3/registry/registry.cpp:357（`stage`）与 src/AI/neural_network/v3/registry/registry.cpp:346（`has_entry`）。空处理器集合时该数组为空 ⇒ 未登记处理器的注册表快照与 T1–T5 逐字节一致；**登记处理器会让 `rule_set_version` 变化，这是预期行为**（§7 台账已登记）。
+快照字段写入见 src/AI/neural_network/v3/registry/registry.cpp:360（`stage`）与 src/AI/neural_network/v3/registry/registry.cpp:373（`has_entry`）。空处理器集合时该数组为空 ⇒ 未登记处理器的注册表快照与 T1–T5 逐字节一致；**登记处理器会让 `rule_set_version` 变化，这是预期行为**（§7 台账已登记）。
 
 ### 3.2 登记方式（与 `registry/builtin_rules.cpp` 同款：独立入口 + 幂等）
 
 - `ensure_builtin_processors(reg)`（src/AI/neural_network/v3/run/processors/builtin_processors.cpp:477）：已有同名则跳过，不覆盖；
 - `global_registry_with_builtin_processors()`（include/AI/neural_network/v3/run/processors/builtin_processors.h:34）：把内置算子契约 + 七个处理器一起挂到 `Registry::global()`，两次调用返回同一实例、快照稳定（跨进程同输入 `rule_set_version` 稳定）；
-- `builtin_processor_chain_spec()`（include/AI/neural_network/v3/run/processors/builtin_processors.h:39）：七步规范声明串，可直接写进 `Task.post_processor`。
+- `builtin_processor_chain_spec()`（include/AI/neural_network/v3/run/processors/builtin_processors.h:40）：七步规范声明串，可直接写进 `Task.post_processor`。
 
 ### 3.3 新增处理器零代码（C6 对照单测）
 
@@ -109,7 +112,7 @@ fire_allowed = vision_pass && control_safety_check && hardware_interlock
 
 ## 4. 结构化输出：FrameDocument / Record 字段表
 
-### 4.1 帧级（`FrameDocument`，include/AI/neural_network/v3/run/processors/postprocess_types.h:165）
+### 4.1 帧级（`FrameDocument`，include/AI/neural_network/v3/run/processors/postprocess_types.h:166）
 
 | 字段 | 类型 | 语义 |
 |---|---|---|
@@ -236,7 +239,7 @@ C++ 侧无 YAML：`default_postprocess_config()`（include/AI/neural_network/v3/
 
 | 防线 | 机制 | 位置 | 用例 |
 |---|---|---|---|
-| 结构（T5） | 作物类 `class_kpt_channels == 0`；`HeadBinding` 里 `has_keypoints=false`、`slot=-1`、`kpt_channel=-1` ⇒ `gather_keypoint` 恒 `nullopt`（与任何 vis/阈值无关） | src/AI/neural_network/v3/run/processors/decode.cpp:33（绑定派生）、src/AI/neural_network/v3/run/processors/decode.cpp:327（gather） | tests/ai/neural_network/v3/test_postprocess_decode.cpp:177、tests/ai/neural_network/v3/test_postprocess_veto.cpp:413 |
+| 结构（T5） | 作物类 `class_kpt_channels == 0`；`HeadBinding` 里 `has_keypoints=false`、`slot=-1`、`kpt_channel=-1` ⇒ `gather_keypoint` 恒 `nullopt`（与任何 vis/阈值无关） | src/AI/neural_network/v3/run/processors/decode.cpp:33（绑定派生）、src/AI/neural_network/v3/run/processors/decode.cpp:377（gather） | tests/ai/neural_network/v3/test_postprocess_decode.cpp:177、tests/ai/neural_network/v3/test_postprocess_veto.cpp:413 |
 | 后处理（T6） | 关键点落入作物框 ⇒ `kp_in_protected_box=true`（独立信号，恒记录）+ 第 4 步 `overlap` 判据必 veto | src/AI/neural_network/v3/run/processors/builtin_processors.cpp:152（框滤三布尔）、src/AI/neural_network/v3/run/processors/builtin_processors.cpp:210（安全区） | tests/ai/neural_network/v3/test_postprocess_veto.cpp:413 |
 
 两条防线**独立**：结构防线保证模型不会输出作物关键点；后处理防线兜住「通道被写坏/权重学歪」的情况。作物记录字段恒空（`kp` / `kp_conf` / `kp_uncertainty` / `kp_slot` 全空、`priority=-1`、`vision_pass=false`）由 `validate_record` 强制（tests/ai/neural_network/v3/test_postprocess_veto.cpp:480）。
@@ -390,7 +393,7 @@ allowed_offset = min(max_offset, d - r_spot - margin - u)
 
 与方案 §1 C16 的关系：`in_flight` 帧数属执行器（T4）统计，本章的时序计数只覆盖第 6 步；二者并列输出、不互相推导。
 
-**T11/T12 实际落地（精确表述；D1-v3 更新）**：`SessionStats`（include/AI/neural_network/v3/run/executor.h:100-127）**没有时序字段**，T11 也未改 `Session` 去接 store。**D1-v3（用户 2026-11-21 裁定）把时序计数与多任务七步后处理一起迁到 tests**：`test_v3_acceptance` 在 `print_temporal_stats`（tests/ai/neural_network/v3/test_v3_acceptance.cpp:824）里从本地 `PerStreamStateStore::total_counters()` 只读消费，并在多任务用例退出时打印；demo 只在「plan 推导出多任务」时持有 store（examples/yolov8_demo/run_yolov8.cpp:2326 `v3_run_multitask_derived`），不再打印时序全表。⇒「时序计数与执行器 stats 并列输出」仍是**在调用方适配层实现的**，不是库层内置。若后续要求库层内置，需给 `Session` 增加 store 接入（改 executor 公共头，属新任务）。
+**T11/T12 实际落地（精确表述；D1-v3 更新）**：`SessionStats`（include/AI/neural_network/v3/run/executor.h:128）**没有时序字段**，T11 也未改 `Session` 去接 store。**D1-v3（用户 2026-11-21 裁定）把时序计数与多任务七步后处理一起迁到 tests**：`test_v3_acceptance` 在 `print_temporal_stats`（tests/ai/neural_network/v3/test_v3_acceptance.cpp:669）里从本地 `PerStreamStateStore::total_counters()` 只读消费，并在多任务用例退出时打印；demo 只在「plan 推导出多任务」时持有 store（examples/yolov8_demo/run_yolov8.cpp:2462 `v3_run_multitask_derived`），不再打印时序全表。⇒「时序计数与执行器 stats 并列输出」仍是**在调用方适配层实现的**，不是库层内置。若后续要求库层内置，需给 `Session` 增加 store 接入（改 executor 公共头，属新任务）。
 
 ## 10. 确定性、错误码与责任边界
 
@@ -436,7 +439,7 @@ allowed_offset = min(max_offset, d - r_spot - margin - u)
 
 | 项 | 结果 |
 |---|---|
-| 构建目标 | `mylib_ai_neural_network_v3_processors`（src/AI/neural_network/CMakeLists.txt:239）+ 四个用例目标（tests/ai/neural_network/CMakeLists.txt:2574 / :2593 / :2612 / :2636） |
+| 构建目标 | `mylib_ai_neural_network_v3_processors`（src/AI/neural_network/CMakeLists.txt:247）+ 四个用例目标（tests/ai/neural_network/CMakeLists.txt:2574 / :2593 / :2612 / :2636） |
 | 构建 | 库 + 四个用例目标**全部链接成功**（`test_postprocess_{decode,safety,veto,temporal}.exe`） |
 | 用例 | decode **10/10**、safety **10/10**、veto **13/13**、temporal **14/14**；四个 exe 各跑 **2 次**，stdout **SHA256 逐字节一致**、退出码 0（`p2_*_run1.out` / `p2_*_run2.out`） |
 | ctest | `ctest -R test_postprocess` ⇒ **4/4 passed**（`t6_v3_logs/p2_ctest.out`） |
@@ -477,7 +480,7 @@ allowed_offset = min(max_offset, d - r_spot - margin - u)
 
 | 步骤 | 处理器 | office det-only 处置 |
 |---|---|---|
-| 1 | `v3.pp.nms` | **适用**：按类 NMS + DFL 解码，调用 `decode_detections`（include/AI/neural_network/v3/run/processors/decode.h:141）与 `make_head_binding`（include/AI/neural_network/v3/run/processors/decode.h:66） |
+| 1 | `v3.pp.nms` | **适用**：按类 NMS + DFL 解码，调用 `decode_detections`（include/AI/neural_network/v3/run/processors/decode.h:235）与 `make_head_binding`（include/AI/neural_network/v3/run/processors/decode.h:69） |
 | 2 | `v3.pp.class_gather` | **not_applicable**：COCO 类别没有「本类那一个关键点 slot」，不构造草种绑定 |
 | 3 | `v3.pp.box_gate` | **not_applicable**：没有关键点可框滤 |
 | 4 | `v3.pp.safety_zone` | **not_applicable**：没有保护区作物（asparagus）类别 |
@@ -493,7 +496,7 @@ allowed_offset = min(max_offset, d - r_spot - margin - u)
 
 ### 12.2 实现与取证
 
-- demo 实现：examples/yolov8_demo/run_yolov8.cpp:2240（`v3_decode_det_only`，decode-only 解码 + 候选打印；**D1-v3 起 demo 不落盘**）；结构化落盘（含 `det_only=true` / `not_applicable_steps` / NMS 参数）在 tests 目标 tests/ai/neural_network/v3/test_v3_acceptance.cpp:634（`decode_det_only` 的 `--out` 分支）；入口总控 examples/yolov8_demo/run_yolov8.cpp:2667（`run_v3_demo`）；
+- demo 实现：examples/yolov8_demo/run_yolov8.cpp:2309（`v3_decode_det_only`，decode-only 解码 + 候选打印（随日志门默认关，见 demo.md §7.4）；**D1-v3 起 demo 不落盘**）；结构化落盘（含 `det_only=true` / `not_applicable_steps` / NMS 参数）在 tests 目标 tests/ai/neural_network/v3/test_v3_acceptance.cpp:479（`decode_det_only` 的 `--out` 分支）；入口总控 examples/yolov8_demo/run_yolov8.cpp:3144（`run_v3_demo`）；
 - 完整用法与字段口径见 [demo.md](./demo.md) §5（det-only 口径）与 §8（结构化候选字段）；
 - 判定责任不变：det-only 输出**只是本次运行实况**，不构成 `vision_pass`、不产生任何安全/精度结论；`fire_allowed` 的归属仍是控制侧（§10.3）。
 
@@ -506,3 +509,61 @@ allowed_offset = min(max_offset, d - r_spot - margin - u)
 3. 时序会把 COCO 框当作物/草种轨迹关联，污染计数与「安全链路健康度」判据。
 
 故本节把 det-only 固化为 **decode-only + not_applicable** 两条显式出口，宁可不输出安全字段，也不输出看似安全的值。
+
+## 13. pose 裁剪链（4 步）与字段口径（T6 裁定 / T7 实测）
+
+> 适用范围：**魔改 pose**（库内 det+kpt 资产，4 分类 / 9 关键点通道）的真实帧；链声明常量 `pose_processor_chain_spec()`。office det-only 见 §12；**原生 pose A 案不进任何链**（7 项全 not_applicable，见 [acceptance.md](./acceptance.md) §10）。库侧 `ProcessorDesc`、七个处理器实现与 `builtin_processor_chain_spec()` **全部保留**——裁剪只发生在 pose 的调用点参数上。
+
+### 13.1 链构成（4 步）与被排除的三步
+
+| 步 | 处理器 key | pose 链 | 口径 |
+|---|---|---|---|
+| 1 | `v3.pp.nms` | ✅ 进 | NMS + 解码（conf 0.25 / iou 0.7 / max_det 100） |
+| 2 | `v3.pp.class_gather` | ✅ 进 | 类别条件 gather + 类别门 + 作物结构性零关键点 |
+| 3 | `v3.pp.box_gate` | ✅ 进 | 框滤关键点（kp_in_box / kp_in_other_box / kp_in_protected_box + low_kp_conf） |
+| 4 | `v3.pp.safety_zone` | ❌ **排除** | 需要**保护区作物几何 + 相机标定**（mm/px）；AI 模块与输入图均无深度/标定信息 |
+| 5 | `v3.pp.allowed_offset` | ❌ **排除** | 需要毫米标定（`r_spot` / `margin` / `u`）与第 4 步的距离 `d`；同一原因（无深度/标定） |
+| 6 | `v3.pp.temporal` | ✅ 进 | 时序一致性（per-stream 状态、单帧三档、`temporal_unstable`） |
+| 7 | `v3.pp.risk_grading` | ❌ **排除** | 它汇总第 4/5 步的 `d` / `allowed_offset` 与第 6 步豁免标记；前两步不在链上 ⇒ 无输入 |
+
+**排除理由（唯一口径）**：安全区几何与 `allowed_offset` 是**毫米级安全量**，其输入是深度/标定信息——**AI 模块与输入图都没有**（输入只有 RGB letterbox 图 + 网络输出，无深度通道、无标定参数；C++ 侧毫米量来自占位 `mm_per_px=0.1`，不能当安全结论）。跑这三步只会得到「看似精确的垃圾」（§12.3 同一论证），故不进链，**而不是**「实现没写」——库侧实现与登记全部保留（include/AI/neural_network/v3/run/raw_merge.h:362）。
+
+| 项 | 口径 | 位置 |
+|---|---|---|
+| 链声明（4 步） | `pose_processor_chain_spec()` = `v3.pp.nms,v3.pp.class_gather,v3.pp.box_gate,v3.pp.temporal` | include/AI/neural_network/v3/run/raw_merge.h:366 |
+| 被排除清单（断言用） | `pose_chain_excluded_processors()` = `{v3.pp.safety_zone, v3.pp.allowed_offset, v3.pp.risk_grading}` | include/AI/neural_network/v3/run/raw_merge.h:371 |
+| 全链声明不动 | `builtin_processor_chain_spec()` 仍是七步（office/合成 multitask/既有用例继续用全链）⇒ `rule_set_version` 与 5 个 plan_hash 不变 | include/AI/neural_network/v3/run/processors/builtin_processors.h:40 |
+| trace 断言 | 用例断言 `pipeline.trace` **精确等于** 4 步串、三排除步不在 trace、且无 `step4_` / `step5_` / `step7_` 诊断键 | tests/ai/neural_network/v3/test_pose_e2e.cpp:593 |
+
+### 13.2 字段口径（pose 链专属，★ 与七步链不同）
+
+| 字段 | pose 链口径 | 位置 |
+|---|---|---|
+| `targets == vision_pass`（**新口径**） | 帧级 `n_targets` 与 `n_vision_pass` 是**同一集合**（都按「有关键点且通过剩余 veto」计），用例直接断言相等；不再依赖 `priority` | include/AI/neural_network/v3/run/raw_merge.h:431 / tests/ai/neural_network/v3/test_pose_e2e.cpp:602 |
+| `vision_pass` 定义 | `= kp.has_value() && veto_reasons.empty()`（`is_target` 在本链就等于「该类别有关键点通道」这一结构事实，与被排除第 7 步的 `is_target && 无 veto` 等价） | include/AI/neural_network/v3/run/raw_merge.h:395 |
+| `priority` | **恒不写**：`finalize_pose_records` 不调 `grade_priority`，字段保持 `Record` 缺省值 **0**——这是「未定档」，**不是** §4.3 的 0 档（定档 0 的语义是 high_risk，本链没有）。用例断言 `priority == 0` | include/AI/neural_network/v3/run/raw_merge.h:384 / tests/ai/neural_network/v3/test_pose_e2e.cpp:606 |
+| `d_to_asparagus` / `allowed_offset` | **恒 `nullopt`**：第 4/5 步不在链上，字段从不写 | include/AI/neural_network/v3/run/raw_merge.h:385 / tests/ai/neural_network/v3/test_pose_e2e.cpp:607 |
+| 作物记录 | `kp` / `kp_conf` / `kp_uncertainty` / `kp_slot` / `kp_in_*` **全空** + `vision_pass=false` + 无时序状态（结构强制，违反 ⇒ `V3P1006`）；不调 `validate_record`（它的「作物 `priority == -1`」属第 7 步定档语义，本链不适用） | include/AI/neural_network/v3/run/raw_merge.h:404 |
+| `vis` 不二次 sigmoid | pose 图内已 sigmoid（C7），`gather_keypoint` 原样读取；有可执行负向自检（见 [frontend_onnx.md](./frontend_onnx.md) §6.4） | include/AI/neural_network/v3/run/processors/decode.h:86 |
+| veto 集合 | 本链只可能产生第 2/3/6 步的 veto（`class_ambiguous` / `kp_out_of_box` / `low_kp_conf` / `temporal_unstable`）；第 4/5 步的 `overlap_asparagus` / `too_close` **结构性不产生**（排除清单常量 `kExcluded`） | include/AI/neural_network/v3/run/raw_merge.h:372 |
+
+### 13.3 `single_frame_priority_floor` 失效口径（★ 必读）
+
+第 7 步 `risk_grading` 是**唯一施加 floor 的地方**（`priority = max(priority, single_frame_priority_floor)`，§4.3/§9.1）。它被排除后：
+
+| 项 | 结论 |
+|---|---|
+| floor 本身 | **失效**（不再有任何代码路径施加 `max(p, 2)`）——这是「第 7 步不在链上」的直接后果，不是配置改动 |
+| 时序判据本身 | **仍然生效**：`window_frames` 关联、`temporal_unstable` veto、单帧 `exempt/veto/error` 三档、`frames_seen` 全部照常（3 帧实证：frame0 `frames_seen=1 < 2` ⇒ `temporal_unstable` ⇒ `targets=0`） |
+| floor 的写入点仍在库里 | `single_frame_priority_floor` 的诊断写点保留（src/AI/neural_network/v3/run/processors/builtin_processors.cpp:378），只是 pose 链没有消费者；豁免分支见 src/AI/neural_network/v3/run/processors/stream_state.cpp:434 |
+| 3 帧按帧序断言 | frame0 `targets=0`（窗口未满）→ frame1/frame2 `targets=2`；**不能**断言「每帧 targets==2」 | tests/ai/neural_network/v3/test_pose_e2e.cpp:802 |
+
+### 13.4 实测（T6/T7，真资产 + 确定性 letterbox 输入）
+
+| 项 | 实测 |
+|---|---|
+| 单帧（1f） | `records=2 targets=2 vision_pass=2 crop_records=0 vetoed=0`、`targets==vision_pass=true`；逐条 `priority=0`、`d_to_asparagus=null`、`allowed_offset=null`；`frames_advanced=1` |
+| 3 帧（3f） | frame0 `targets=0` + `veto=temporal_unstable` + `frames_seen=1`；frame1/2 `targets=2`、`frames_seen=2/3`；每帧 `targets==vision_pass` |
+| trace | `v3.pp.nms,v3.pp.class_gather,v3.pp.box_gate,v3.pp.temporal`（精确 4 步；无 `step4_`/`step5_`/`step7_` 诊断键） |
+| 真实帧数字（1f） | `grass_a conf=0.969490924 kp=[1166.444906743,742.224041334]`、`grass_b conf=0.854950760 kp=[381.249620089,524.307487177]`（与 T6 demo 取证逐位一致） |
+| 用例 | tests/ai/neural_network/v3/test_pose_e2e.cpp:586（`inspect_pose_doc`，trace/计数/字段断言） |

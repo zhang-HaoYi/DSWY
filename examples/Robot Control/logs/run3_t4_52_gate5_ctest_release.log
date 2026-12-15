@@ -1,0 +1,283 @@
+# command: ctest --test-dir build -C Release -R "(ui|message|engine|runtime)" -E comprehensive --timeout 240 --output-on-failure
+# captured: 2026-12-06 15:33:23
+# note: 方案 §6 T4 门⑤ 原口径；Release 侧 message/ui/network 测试目标历史上未构建 → Not Run
+--- OUTPUT ---
+Test project E:/文档/work_space/C++/My_lib/build
+      Start  55: test_network_builder
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_network_builder.exe
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_network_builder.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_network_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_network_builder.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/Release/test_network_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/Release/test_network_builder.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_network_builder.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_network_builder.exe.exe
+ 1/25 Test  #55: test_network_builder .............***Not Run   0.00 sec
+      Start  58: test_runtime_scheduler
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_runtime_scheduler.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_runtime_scheduler.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_runtime_scheduler.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/Release/test_runtime_scheduler.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/Release/test_runtime_scheduler.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_runtime_scheduler.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_runtime_scheduler.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_runtime_scheduler.exe
+ 2/25 Test  #58: test_runtime_scheduler ...........***Not Run   0.00 sec
+      Start  59: test_dag_builder
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_dag_builder.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_dag_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_dag_builder.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/Release/test_dag_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/Release/test_dag_builder.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_dag_builder.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_dag_builder.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/neural_network/test_dag_builder.exe
+ 3/25 Test  #59: test_dag_builder .................***Not Run   0.00 sec
+      Start 194: test_message
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/Release/test_message.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/Release/test_message.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message.exe
+ 4/25 Test #194: test_message .....................***Not Run   0.00 sec
+      Start 195: test_message_fmt
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fmt.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fmt.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fmt.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/Release/test_message_fmt.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/Release/test_message_fmt.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fmt.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fmt.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fmt.exe
+ 5/25 Test #195: test_message_fmt .................***Not Run   0.00 sec
+      Start 196: test_message_node
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_node.exe
+Looked in the following places:
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_node.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_node.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_node.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/Release/test_message_node.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/Release/test_message_node.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_node.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_node.exe.exe
+ 6/25 Test #196: test_message_node ................***Not Run   0.00 sec
+      Start 197: test_message_bus
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_bus.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_bus.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_bus.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/Release/test_message_bus.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/Release/test_message_bus.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_bus.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_bus.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_bus.exe
+ 7/25 Test #197: test_message_bus .................***Not Run   0.00 sec
+      Start 199: test_message_fragment
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fragment.exe
+Looked in the following places:
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fragment.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fragment.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fragment.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/Release/test_message_fragment.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/message/Release/test_message_fragment.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fragment.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/message/test_message_fragment.exe.exe
+ 8/25 Test #199: test_message_fragment ............***Not Run   0.00 sec
+      Start 210: test_runtime
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime.exe
+Looked in the following places:
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/Release/test_runtime.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/Release/test_runtime.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime.exe.exe
+ 9/25 Test #210: test_runtime .....................***Not Run   0.00 sec
+      Start 211: test_runtime_integration
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime_integration.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime_integration.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime_integration.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/Release/test_runtime_integration.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/Release/test_runtime_integration.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime_integration.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime_integration.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/runtime/test_runtime_integration.exe
+10/25 Test #211: test_runtime_integration .........***Not Run   0.00 sec
+      Start 238: test_terminal_ui
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_terminal_ui.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_terminal_ui.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_terminal_ui.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/Release/test_terminal_ui.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/Release/test_terminal_ui.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_terminal_ui.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_terminal_ui.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_terminal_ui.exe
+11/25 Test #238: test_terminal_ui .................***Not Run   0.00 sec
+      Start 246: test_ui_widget_tree
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_ui_widget_tree.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_ui_widget_tree.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_ui_widget_tree.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/Release/test_ui_widget_tree.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/Release/test_ui_widget_tree.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_ui_widget_tree.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_ui_widget_tree.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_ui_widget_tree.exe
+12/25 Test #246: test_ui_widget_tree ..............***Not Run   0.00 sec
+      Start 250: test_window_ui
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/Release/test_window_ui.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/Release/test_window_ui.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui.exe
+13/25 Test #250: test_window_ui ...................***Not Run   0.00 sec
+      Start 255: test_window_ui_declarative
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui_declarative.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui_declarative.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui_declarative.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/Release/test_window_ui_declarative.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/ui/Release/test_window_ui_declarative.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui_declarative.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui_declarative.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/ui/test_window_ui_declarative.exe
+14/25 Test #255: test_window_ui_declarative .......***Not Run   0.00 sec
+      Start 261: test_webui_types
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_types.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_types.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_types.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_webui_types.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_webui_types.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_types.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_types.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_types.exe
+15/25 Test #261: test_webui_types .................***Not Run   0.00 sec
+      Start 262: test_webui_buffer
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_buffer.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_buffer.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_buffer.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_webui_buffer.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_webui_buffer.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_buffer.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_buffer.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_buffer.exe
+16/25 Test #262: test_webui_buffer ................***Not Run   0.00 sec
+      Start 263: test_webui_texture
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_texture.exe
+Looked in the following places:
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_texture.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_texture.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_texture.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_webui_texture.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_webui_texture.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_texture.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_texture.exe.exe
+17/25 Test #263: test_webui_texture ...............***Not Run   0.00 sec
+      Start 264: test_webui_device
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_device.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_device.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_device.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_device.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_webui_device.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_webui_device.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_device.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_webui_device.exe.exe
+18/25 Test #264: test_webui_device ................***Not Run   0.00 sec
+      Start 277: test_ui_rhi_batch
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_ui_rhi_batch.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_ui_rhi_batch.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch.exe
+19/25 Test #277: test_ui_rhi_batch ................***Not Run   0.00 sec
+      Start 278: test_ui_rhi_batch_gl
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch_gl.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch_gl.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch_gl.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_ui_rhi_batch_gl.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/Release/test_ui_rhi_batch_gl.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch_gl.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch_gl.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/rhi/test_ui_rhi_batch_gl.exe
+20/25 Test #278: test_ui_rhi_batch_gl .............***Not Run   0.00 sec
+      Start 300: test_ui_init
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_ui_init.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_ui_init.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_ui_init.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/Release/test_ui_init.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/Release/test_ui_init.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_ui_init.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_ui_init.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_ui_init.exe.exe
+21/25 Test #300: test_ui_init .....................***Not Run   0.00 sec
+      Start 303: test_client_ui
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_client_ui.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_client_ui.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_client_ui.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/Release/test_client_ui.exe
+E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/Release/test_client_ui.exe.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_client_ui.exe
+Release/E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_client_ui.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Release/mycloud/test_client_ui.exe
+22/25 Test #303: test_client_ui ...................***Not Run   0.00 sec
+      Start 307: test_lingshu_runtime_params
+23/25 Test #307: test_lingshu_runtime_params ......   Passed    0.06 sec
+      Start 331: test_ui_canvas_bridge
+24/25 Test #331: test_ui_canvas_bridge ............   Passed   15.79 sec
+      Start 332: test_engine_runtime
+25/25 Test #332: test_engine_runtime ..............   Passed    0.50 sec
+
+12% tests passed, 22 tests failed out of 25
+
+Total Test time (real) =  16.40 sec
+
+The following tests FAILED:
+	 55 - test_network_builder (Not Run)
+	 58 - test_runtime_scheduler (Not Run)
+	 59 - test_dag_builder (Not Run)
+	194 - test_message (Not Run)
+	195 - test_message_fmt (Not Run)
+	196 - test_message_node (Not Run)
+	197 - test_message_bus (Not Run)
+	199 - test_message_fragment (Not Run)
+	210 - test_runtime (Not Run)
+	211 - test_runtime_integration (Not Run)
+	238 - test_terminal_ui (Not Run)
+	246 - test_ui_widget_tree (Not Run)
+	250 - test_window_ui (Not Run)
+	255 - test_window_ui_declarative (Not Run)
+	261 - test_webui_types (Not Run)
+	262 - test_webui_buffer (Not Run)
+	263 - test_webui_texture (Not Run)
+	264 - test_webui_device (Not Run)
+	277 - test_ui_rhi_batch (Not Run)
+	278 - test_ui_rhi_batch_gl (Not Run)
+	300 - test_ui_init (Not Run)
+	303 - test_client_ui (Not Run)
+Errors while running CTest
+--- EXITCODE: 8 ---

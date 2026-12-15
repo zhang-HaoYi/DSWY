@@ -1,0 +1,10 @@
+# command: rocore.exe --help no_such_pkg_t4
+# captured: 2026-12-06 15:16:40
+[procs:before] none
+--- STDOUT (3 lines) ---
+[24912] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[15:16:40.842] [INF] --help 包不存在: no_such_pkg_t4（可用 --list 查看有效包名）
+[24912] [32m|INF|[37m<uid_manager> 析构
+--- STDERR (0 lines) ---
+--- EXITCODE: 1 ---
+[procs:after] none

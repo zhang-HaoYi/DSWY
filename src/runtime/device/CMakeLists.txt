@@ -3,6 +3,7 @@
 set(MYLIB_DEVICE_SOURCES
     cpu_info.cpp
     cpu_topology.cpp
+    gpu_discovery.cpp
     gpu_info.cpp
     nvidia_smi_probe.cpp
     memory_info.cpp
@@ -17,6 +18,7 @@ mylib_add_library(
         ${CMAKE_SOURCE_DIR}/include/runtime/device/device.hpp
         ${CMAKE_SOURCE_DIR}/include/runtime/device/cpu_info.hpp
         ${CMAKE_SOURCE_DIR}/include/runtime/device/cpu_topology.hpp
+        ${CMAKE_SOURCE_DIR}/include/runtime/device/gpu_discovery.hpp
         ${CMAKE_SOURCE_DIR}/include/runtime/device/gpu_info.hpp
         ${CMAKE_SOURCE_DIR}/include/runtime/device/nvidia_smi_probe.hpp
         ${CMAKE_SOURCE_DIR}/include/runtime/device/memory_info.hpp

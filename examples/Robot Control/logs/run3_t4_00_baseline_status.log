@@ -1,0 +1,317 @@
+CMD: git status --porcelain
+TIME: 2026-12-06T14:51:17.7618638+08:00
+HEAD: 69a84936992cb887bff1e0e58b22afa605cecd88
+COUNT: 313
+ M CMakeLists.txt
+ M cmake/Variables.cmake
+ M docs/compose/plans/2026-10-27-t9-handoff-prompt.md
+ M docs/compose/plans/2026-11-18-t10-dx12-gpu-execplan.md
+ M "docs/compose/plans/2026-11-24-2026-11-24-\347\275\221\345\205\263\344\270\273\347\250\213\345\272\217-\347\275\221\351\241\265\346\211\230\347\256\241-token\351\211\264\346\235\203\344\270\216\346\217\222\344\273\266\346\263\250\345\206\214.md"
+ M docs/compose/plans/2026-11-26-2026-11-26-robot-control-main-program.md
+ M docs/compose/plans/2026-11-28-communication-adb-rewrite.md
+ M docs/compose/plans/2026-11-30-robot-control-phase2-package-env-console-model.md
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/core/intraop_scheduler.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/gpu/shaders/cbs_shader.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/inference/async_parallel_engine.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/inference/inference_engine.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/inference/parallel_inference_engine.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/operators/batch_norm_operator.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/operators/conv2d_operator.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/v2-deferred.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/v3/acceptance.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/v3/demo.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/v3/executor.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/v3/frontend_json.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/v3/frontend_onnx.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/v3/gpu_backend.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/v3/multitask.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/v3/parity.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/ai/neural_network/v3/postprocess.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/cv/README.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/cv/camera/realsense_camera.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/engine/asset/model/pmx_model.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/rhi/buffer_pool.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/rhi/context.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/rhi/device.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/rhi/directx12/dx12_device.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/rhi/directx12/dx12_vram_monitor.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/rhi/multi_gpu.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/rhi/opengl/gl_vram_monitor.md"
+ M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/runtime/README.md"
+ M examples/CMakeLists.txt
+ M "examples/Robot Control/CMakeLists.txt"
+ M "examples/Robot Control/README.md"
+ M "examples/Robot Control/config/robot_control.json"
+ M "examples/Robot Control/main.cpp"
+ M "examples/Robot Control/sim_robot_node.cpp"
+ M "examples/Robot Control/src/app_config.h"
+ M "examples/Robot Control/src/net/topic_msgs.h"
+ M "examples/Robot Control/src/package_manager.h"
+ M "examples/Robot Control/tools/ext_node_demo.cpp"
+ M examples/yolov8_demo/CMakeLists.txt
+ M examples/yolov8_demo/run_yolov8.cpp
+ M "examples/\347\201\265\346\236\242/src/llama_repo/llama_repo_client.h"
+ M "examples/\347\201\265\346\236\242/src/model_scope/model_scope_client.h"
+ M include/AI/neural_network/compute/compute_context.h
+ M include/AI/neural_network/core/intraop_scheduler.h
+ M include/AI/neural_network/gpu/shaders/cbs_shader.h
+ M include/AI/neural_network/inference/async_parallel_engine.h
+ M include/AI/neural_network/inference/parallel_inference_engine.h
+ M include/AI/neural_network/operators/conv2d_operator.h
+ M include/AI/neural_network/operators/conv_bn_silu_operator.h
+ M include/AI/neural_network/operators/sppf_operator.h
+ M include/AI/neural_network/v3/compile/exec_plan.h
+ M include/AI/neural_network/v3/frontend/onnx/frontend_onnx.h
+ M include/AI/neural_network/v3/frontend/onnx/matcher.h
+ M include/AI/neural_network/v3/ir/multitask.h
+ M include/AI/neural_network/v3/registry/registry.h
+ M include/AI/neural_network/v3/run/executor.h
+ M include/AI/neural_network/v3/run/gpu_executor.h
+ M include/AI/neural_network/v3/run/processors/decode.h
+ M include/communication/adb/README.md
+ M include/engine/asset/model/pmx_model.h
+ M include/rhi/backend_registry.h
+ M include/rhi/directx12/README.md
+ M include/rhi/directx12/dx12_command_queue.h
+ M include/rhi/directx12/dx12_context.h
+ M include/rhi/force_register_all.h
+ M include/rhi/opengl/gl_command.h
+ M include/rhi/resources.h
+ M include/rhi/types.h
+ M src/AI/neural_network/CMakeLists.txt
+ M src/AI/neural_network/core/intraop_scheduler.cpp
+ M src/AI/neural_network/inference/async_parallel_engine.cpp
+ M src/AI/neural_network/inference/parallel_inference_engine.cpp
+ M src/AI/neural_network/operators/batch_norm_operator.cpp
+ M src/AI/neural_network/operators/c2f_operator.cpp
+ M src/AI/neural_network/operators/conv2d_operator.cpp
+ M src/AI/neural_network/operators/conv_bn_silu_operator.cpp
+ M src/AI/neural_network/operators/detect_head_operator.cpp
+ M src/AI/neural_network/operators/sppf_operator.cpp
+ M src/AI/neural_network/v3/compile/compile.cpp
+ M src/AI/neural_network/v3/compile/exec_plan.cpp
+ M src/AI/neural_network/v3/compile/lower.cpp
+ M src/AI/neural_network/v3/data/schema.cpp
+ M src/AI/neural_network/v3/frontend/onnx/matcher.cpp
+ M src/AI/neural_network/v3/ir/multitask.cpp
+ M src/AI/neural_network/v3/registry/registry.cpp
+ M src/AI/neural_network/v3/run/executor.cpp
+ M src/AI/neural_network/v3/run/gpu_executor.cpp
+ M src/AI/neural_network/v3/run/processors/decode.cpp
+ M src/CMakeLists.txt
+ M src/debug/test/test_macros.cpp
+ M src/engine/asset/model/pmx_model.cpp
+ M src/parser/json_value.cpp
+ M src/rhi/fence_wait_counter.cpp
+ M src/rhi_dx12/dx12_backend_register.cpp
+ M tests/CMakeLists.txt
+ M tests/ai/neural_network/CMakeLists.txt
+ M tests/ai/neural_network/bench_inference_v1v2.cpp
+ M tests/ai/neural_network/test_async_parallel.cpp
+ M tests/ai/neural_network/test_gpu_dx12_cbs_silu.cpp
+ M tests/ai/neural_network/test_intra_op_parallel.cpp
+ M tests/ai/neural_network/test_intraop_scheduler.cpp
+ M tests/ai/neural_network/test_parallel_inference.cpp
+ M tests/ai/neural_network/v3/probe/CMakeLists.txt
+ M tests/ai/neural_network/v3/probe/t10_3_gpu_exec.cpp
+ M tests/ai/neural_network/v3/probe/t10_gpu_probe.cpp
+ M tests/ai/neural_network/v3/t10_parity_keys.h
+ M tests/ai/neural_network/v3/test_frontend_onnx_matcher.cpp
+ M tests/ai/neural_network/v3/test_gpu_parity_fallback.cpp
+ M tests/ai/neural_network/v3/test_gpu_parity_fp16.cpp
+ M tests/ai/neural_network/v3/test_gpu_parity_ops.cpp
+ M tests/ai/neural_network/v3/test_interpreter_vs_v1.cpp
+ M tests/ai/neural_network/v3/test_multitask_head_spec.cpp
+ M tests/ai/neural_network/v3/test_op_parity_operators.cpp
+ M tests/ai/neural_network/v3/test_postprocess_decode.cpp
+ M tests/ai/neural_network/v3/test_v3_acceptance.cpp
+ D tests/communication/adb/CMakeLists.txt
+ D tests/communication/adb/adb_decode_pipe.hpp
+ D tests/communication/adb/adb_demo.cpp
+ D tests/communication/adb/adb_stream_viewer.cpp
+ M tests/engine/test_context_host.cpp
+ M tests/network/CMakeLists.txt
+ M tests/rhi/test_command_queue_triple.cpp
+ M tests/rhi/test_rhi_dx12.cpp
+ M tests/rhi/test_rhi_register_fallback.cpp
+ M vcpkg.json
+?? STANDARDS.md
+?? docs/compose/checkpoints/
+?? docs/compose/plans/2026-10-27-cpu-bf16-accel.md
+?? docs/compose/plans/2026-10-27-cpu-bf16-handoff-prompt.md
+?? docs/compose/plans/2026-10-31-cqglw-taa-v2-rev-draft.md
+?? docs/compose/plans/2026-10-31-cqglw-taa-v2-rev-handoff-prompt.md
+?? docs/compose/plans/2026-11-01-infer-v1v2-parallel-and-onnx-protocol.md
+?? docs/compose/plans/2026-11-02-checkpoints/
+?? docs/compose/plans/2026-11-02-infer-v1v2-onnx-handoff-prompt.md
+?? docs/compose/plans/2026-11-02-infer-v1v2-t4c-t5-handoff-prompt.md
+?? docs/compose/plans/2026-11-07-v2-inference-throughput-fix.md
+?? "docs/compose/plans/2026-11-15-ROS-\346\241\245\346\216\245\346\250\241\345\235\227\344\270\200\346\234\237-ROS1-\350\243\270\345\215\217\350\256\256\345\220\216\347\253\257(mylib-ros).md"
+?? docs/compose/plans/2026-11-15-rhi-vulkan-backend.md
+?? docs/compose/plans/2026-11-15-ros1-ros2-bridge-non-managed-node.md
+?? docs/compose/plans/2026-11-17-engine-next-steps.md
+?? "docs/compose/plans/2026-11-18-AI\346\234\215\345\212\241\347\275\221\345\205\263\346\233\264\345\220\215\344\270\216ai_cli\346\221\230\351\231\244-\347\273\204\344\273\266\345\256\241\346\237\245-\345\274\200\345\217\221\346\226\207\346\241\243\346\216\222\346\234\237.md"
+?? docs/compose/plans/2026-11-21-v3-executor-perf-profiling.md
+?? "docs/compose/plans/2026-11-26-2026-11-26-\347\275\221\345\205\263\344\270\273\347\250\213\345\272\217-stop\346\214\207\344\273\244\344\270\216\347\256\241\347\220\206\347\253\257\347\202\271-\350\277\220\347\273\264\346\216\247\345\210\266\351\200\232\351\201\223.md"
+?? "docs/compose/plans/2026-11-29-yolov8-pose-\345\216\237\347\224\237\346\216\245\345\205\245\344\270\216\346\217\220\351\200\237.md"
+?? "docs/compose/plans/2026-11-30-WindowUI-html\346\216\247\344\273\266\346\240\221\347\256\241\347\272\277\345\256\214\346\225\264\345\272\246\346\216\250\350\277\233(\347\261\273\345\236\213\350\246\206\347\233\226+\345\223\215\345\272\224\345\274\217\347\273\221\345\256\232+\344\270\273\351\242\230\345\210\267\346\226\260+flex-shrink).md"
+?? docs/compose/plans/2026-12-01-robot-control-phase3-run-multi-help-stereo-node.md
+?? "docs/compose/plans/2026-12-02-2026-12-02-examples-\347\201\265\346\236\242-\345\205\250\351\207\217\351\207\215\346\236\204-\345\211\215\345\220\216\347\253\257\345\210\206\347\246\273\344\270\216llama\346\250\241\345\236\213\347\256\241\347\220\206.md"
+?? "docs/compose/plans/2026-12-02-CV-\345\210\206\346\224\257-RealSense-\346\267\261\345\272\246\347\233\270\346\234\272\347\211\271\345\214\226\345\256\236\347\216\260(\344\273\277\347\205\247\345\217\214\347\233\256\347\233\270\346\234\272-API).md"
+?? "docs/compose/plans/2026-12-04-CV-\345\210\206\346\224\257-RealSense-\347\234\237\346\234\272\351\252\214\350\257\201-\302\2478-\345\215\201\351\241\271\345\256\236\346\265\213\344\270\216\346\211\213\345\206\214\345\206\231\345\233\236.md"
+?? "docs/compose/plans/2026-12-05-2026-12-05-t11-pose-det-\346\217\220\351\200\237.md"
+?? docs/compose/plans/2026-12-05-2026-12-05-t13-pose-attach.md
+?? docs/compose/plans/2026-12-05-t12-real-e2e-profile.md
+?? docs/compose/reports/2026-11-29-v3-training-overlap-detection.md
+?? "docs/\345\274\200\345\217\221\346\211\213\345\206\214/rhi/vulkan/"
+?? "examples/Robot Control/logs/run2_t4_minimal_from_gltf.glb"
+?? "examples/Robot Control/logs/run3_t1_01_list.log"
+?? "examples/Robot Control/logs/run3_t1_02_multi_root_dedup.log"
+?? "examples/Robot Control/logs/run3_t1_03_cmd_duration.log"
+?? "examples/Robot Control/logs/run3_t1_04_interleaved_cmd.log"
+?? "examples/Robot Control/logs/run3_t1_05_control_no_cmd.log"
+?? "examples/Robot Control/logs/run3_t1_06_dup_root.log"
+?? "examples/Robot Control/logs/run3_t1_07_fail_nonexistent.log"
+?? "examples/Robot Control/logs/run3_t1_08_fail_cmd_no_root.log"
+?? "examples/Robot Control/logs/run3_t1_09_fail_cmd_first.log"
+?? "examples/Robot Control/logs/run3_t1_10_regression_single.log"
+?? "examples/Robot Control/logs/run3_t1_q01_list.log"
+?? "examples/Robot Control/logs/run3_t1_q02_fail_nonexistent.log"
+?? "examples/Robot Control/logs/run3_t1_q03_fail_cmd_no_root.log"
+?? "examples/Robot Control/logs/run3_t1_q04_fail_second_root.log"
+?? "examples/Robot Control/logs/run3_t1_q05_multi_root_dedup.log"
+?? "examples/Robot Control/logs/run3_t1_q06_cmd_duration.log"
+?? "examples/Robot Control/logs/run3_t1_q06_cmd_duration_stderr.log"
+?? "examples/Robot Control/logs/run3_t1_q06_cmd_duration_stdout.log"
+?? "examples/Robot Control/logs/run3_t1_q07_interleaved_cmd.log"
+?? "examples/Robot Control/logs/run3_t1_q07_interleaved_stderr.log"
+?? "examples/Robot Control/logs/run3_t1_q07_interleaved_stdout.log"
+?? "examples/Robot Control/logs/run3_t1_q08_dup_root.log"
+?? "examples/Robot Control/logs/run3_t1_q09_control_no_cmd.log"
+?? "examples/Robot Control/logs/run3_t1_q09_control_stderr.log"
+?? "examples/Robot Control/logs/run3_t1_q09_control_stdout.log"
+?? "examples/Robot Control/logs/run3_t1_q10_ready_ms.log"
+?? "examples/Robot Control/logs/run3_t1_q11_venv_python.log"
+?? "examples/Robot Control/logs/run3_t1_q12_list_priority.log"
+?? "examples/Robot Control/logs/run3_t2_01_help_self.log"
+?? "examples/Robot Control/logs/run3_t2_02_help_sim.log"
+?? "examples/Robot Control/logs/run3_t2_03_help_ext.log"
+?? "examples/Robot Control/logs/run3_t2_04_help_python.log"
+?? "examples/Robot Control/logs/run3_t2_05_fail_nonexistent.log"
+?? "examples/Robot Control/logs/run3_t2_06_fail_invalid.log"
+?? "examples/Robot Control/logs/run3_t2_07_fail_bad_name.log"
+?? "examples/Robot Control/logs/run3_t2_08_priority_over_list.log"
+?? "examples/Robot Control/logs/run3_t2_09_priority_over_run.log"
+?? "examples/Robot Control/logs/run3_t2_10_entry_fail_passthrough.log"
+?? "examples/Robot Control/logs/run3_t2_11_entry_timeout.log"
+?? "examples/Robot Control/logs/run3_t2_12_regression_list.log"
+?? "examples/Robot Control/logs/run3_t2_13_regression_run_smoke.log"
+?? "examples/Robot Control/logs/run3_t2_14_regression_cmd.log"
+?? "examples/Robot Control/logs/run3_t2_q01_help_self.log"
+?? "examples/Robot Control/logs/run3_t2_q02_help_sim.log"
+?? "examples/Robot Control/logs/run3_t2_q03_help_ext.log"
+?? "examples/Robot Control/logs/run3_t2_q04_help_python.log"
+?? "examples/Robot Control/logs/run3_t2_q05_fail_nonexistent.log"
+?? "examples/Robot Control/logs/run3_t2_q06_fail_invalid.log"
+?? "examples/Robot Control/logs/run3_t2_q07_fail_bad_name.log"
+?? "examples/Robot Control/logs/run3_t2_q08_priority_over_list.log"
+?? "examples/Robot Control/logs/run3_t2_q08b_priority_list_first.log"
+?? "examples/Robot Control/logs/run3_t2_q09_priority_over_run.log"
+?? "examples/Robot Control/logs/run3_t2_q09b_run_help_only.log"
+?? "examples/Robot Control/logs/run3_t2_q10_c4_list.log"
+?? "examples/Robot Control/logs/run3_t2_q11_c4_run_smoke.log"
+?? "examples/Robot Control/logs/run3_t2_q12_c4_cmd_duration.log"
+?? "examples/Robot Control/logs/run3_t2_q13_c4_fail_nonexistent.log"
+?? "examples/Robot Control/logs/run3_t3_01_list.log"
+?? "examples/Robot Control/logs/run3_t3_02_help_stereo.log"
+?? "examples/Robot Control/logs/run3_t3_03_help_realsense.log"
+?? "examples/Robot Control/logs/run3_t3_04_realsense_init_fail.log"
+?? "examples/Robot Control/logs/run3_t3_05_realsense_failfast.log"
+?? "examples/Robot Control/logs/run3_t3_06_cloud_axis_before.log"
+?? "examples/Robot Control/logs/run3_t3_07_cloud_axis_after_g9_g10.log"
+?? "examples/Robot Control/logs/run3_t3_07_cloud_axis_after_g9_g10.log.err"
+?? "examples/Robot Control/logs/run3_t3_08_gate8_gui.png"
+?? "examples/Robot Control/logs/run3_t3_08_gate8_run_close.log"
+?? "examples/Robot Control/logs/run3_t3_09_gate9_cmd_rate5.log"
+?? "examples/Robot Control/logs/run3_t3_10_gate12_device_failfast.log"
+?? "examples/Robot Control/logs/run3_t3_11_stereo_unverified.log"
+?? "examples/Robot Control/logs/run3_t3_12_c4_list_priority.log"
+?? "examples/Robot Control/logs/run3_t3_13_c4_run_ready_close.log"
+?? "examples/Robot Control/logs/run3_t3_14_c4_venv_sidecar.log"
+?? "examples/Robot Control/logs/run3_t3_q01_list.log"
+?? "examples/Robot Control/logs/run3_t3_q02_stereo_run.log"
+?? "examples/Robot Control/logs/run3_t3_q06_stereo_cmd65.log"
+?? "examples/Robot Control/logs/run3_t3_q07_help_stereo.log"
+?? "examples/Robot Control/logs/run3_t3_q08_realsense_run.log"
+?? "examples/Robot Control/logs/run3_t3_q11_realsense_cmd_rate5.log"
+?? "examples/Robot Control/logs/run3_t3_q12_init_failfast.log"
+?? "examples/Robot Control/logs/run3_t3_q13_help_realsense.log"
+?? "examples/Robot Control/logs/run3_t3_q14_realsense_dll.log"
+?? "examples/Robot Control/logs/run3_t4_00_baseline_status.log"
+?? "examples/Robot Control/package/realsense_camera_node/"
+?? "examples/Robot Control/package/stereo_camera_node/"
+?? "examples/Robot Control/realsense_camera_node.cpp"
+?? "examples/Robot Control/stereo_camera_node.cpp"
+?? "examples/ai_cli/Linux_Windows\350\267\250\345\271\263\345\217\260AI\346\234\215\345\212\241\347\275\221\345\205\263\350\256\276\350\256\241\346\226\271\346\241\210_\345\256\232\347\250\277.docx"
+?? examples/python_sidecar/__pycache__/
+?? "examples/\346\211\213\346\234\272\347\256\241\347\220\206/"
+?? "examples/\346\225\260\346\215\256\351\233\206\346\240\207\346\263\250/"
+?? include/AI/neural_network/compute/dispatcher_slot_scope.h
+?? include/AI/neural_network/core/intraop_continuation.h
+?? include/AI/neural_network/operators/pose_head_operator.h
+?? include/AI/neural_network/v3/run/profile_layer.h
+?? include/AI/neural_network/v3/run/raw_merge.h
+?? "include/debug/diag\345\220\216\346\234\237\345\242\236\345\274\272\345\217\202\350\200\203/"
+?? include/mylib/e2e_profile.h
+?? include/rhi/directx12/dx12_perf_timeline.h
+?? include/rhi/vulkan/
+?? logs/
+?? old/t3_fix_review2_logs/
+?? old/t3_fix_review_logs/
+?? old/t4_bench_intraop.log
+?? old/t4_bench_office_b2.log
+?? old/t4_bench_office_b4.log
+?? old/t4_colblk_dbg.log
+?? old/t4_fix_logs/
+?? old/t4_gpu_parity_ops.log
+?? old/t4_impl_logs/
+?? old/t4_interp.log
+?? old/t4_intraop_final_1.log
+?? old/t4_intraop_final_2.log
+?? old/t4_intraop_final_3.log
+?? old/t4_op_parity_ops.log
+?? old/t4_parallel_inf.log
+?? old/t4_qa_logs/
+?? old/t4_test_executor_parity.log
+?? old/t4_test_gpu_parity_fallback.log
+?? old/t4_test_gpu_parity_fp16.log
+?? old/t4_test_intraop_scheduler.log
+?? old/t4_test_op_parity_fusion.log
+?? old/t4_test_plan_repro.log
+?? old/t5_ab_logs/
+?? old/t5_logs/
+?? old/t5_stats_logs/
+?? old/t6_ab2_logs/
+?? old/t6_bit640/
+?? old/t6_bn_logs/
+?? old/t6_c2f_logs/
+?? old/t6_fusion_arm/
+?? old/t6_gpu_batch/
+?? old/t6_gpu_design/
+?? old/t6_gpu_lazy/
+?? old/t6_subbatch/
+?? old/t7_cpu_ab/
+?? src/AI/neural_network/core/intraop_continuation.cpp
+?? src/AI/neural_network/operators/pose_head_operator.cpp
+?? src/AI/neural_network/v3/run/profile_layer.cpp
+?? src/rhi_vulkan/
+?? t13c_tmp/
+?? tests/ai/neural_network/v3/probe/t10_pose_prof.cpp
+?? tests/ai/neural_network/v3/test_gpu_net_fusion_parity.cpp
+?? tests/ai/neural_network/v3/test_pose_e2e.cpp
+?? tests/ai/neural_network/v3/test_v3_profile_layer.cpp
+?? tests/manual/
+?? tests/rhi/test_rhi_vk_buffer_pool.cpp
+?? tests/rhi/test_rhi_vk_context.cpp
+?? tests/rhi/test_rhi_vk_device_info.cpp
+?? tests/rhi/test_rhi_vk_resources.cpp

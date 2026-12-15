@@ -45,6 +45,10 @@
 |---|---|---|
 | `k_conv_bn_silu_forward_glsl` | GLSL 430 | `local_size_x = 16, local_size_y = 16` |
 | `k_conv_bn_silu_forward_hlsl` | HLSL（DX12 原生） | `numthreads(16, 16, 1)` |
+| `k_conv_bn_silu_forward_fp16_glsl` | GLSL 430（路线 A，packed half） | `local_size_x = 16, local_size_y = 16` |
+| `k_conv_bn_silu_forward_fp16_hlsl` | HLSL（DX12 原生，路线 A） | `numthreads(16, 16, 1)` |
+
+四个常量由 `gpu::shaders::pick_shader(fp32_glsl, fp16_glsl, fp32_hlsl, fp16_hlsl, "conv_bn_silu_forward", is_dx12, in_dtype)` 按**输入 dtype** 选择；fp16 变体的 `cfg.name` 带 `_fp16` 后缀（着色器池化键，共名会错命中 fp32 管线缓存）。依据：`include/AI/neural_network/gpu/shaders/cbs_shader.h:154-159`、`:241-244`、`src/AI/neural_network/operators/conv_bn_silu_operator.cpp:530-541`。
 
 ### 3.1 资源绑定与常量约定
 
@@ -77,6 +81,7 @@ push 常量（全 int，命名 `push_constant_1_N`）：
 2. 越界（`ox >= OW`、`oy >= OH`、`bidx >= N`）直接返回。
 3. `sum = bias'[oc]`，对 `ic`、`ky`、`kx` 三层循环累加 `X[...] * W'[...]`；输入坐标 `oy*S+ky-P`、`ox*S+kx-P` 在 `[0, IH/IW)` 外按 0 处理（显式边界跳过，等效零填充）。
 4. `sig = 1/(1+exp(-sum))`，写 `Y[...] = sum * sig`（SiLU）。
+5. **fp16 变体（路线 A）**：语义与上四步逐字对应，仅存储层不同 —— binding 0/1/2/3 全部为 packed half，以 `uint` word 承载，逐半字 `unpackHalf2x16` 解包；输出相邻两元素共享一个 word ⇒ 半字掩码写（每元素仍单线程写）；push constant 槽位与 fp32 版**完全一致**（13 个 uint，含 9/10/11 三个占位），CPU 侧打包结构不变。fp32 累加/计算，只有存取是 half。依据：`include/AI/neural_network/gpu/shaders/cbs_shader.h:154-158`、`:241-244`。
 
 ### 4.2 边界与语义
 
@@ -85,7 +90,9 @@ push 常量（全 int，命名 `push_constant_1_N`）：
 | padding 越界 | 跳过该乘积项，等效零填充 |
 | batch > 1 | `plane` 维为 `B*OC`，由 z 维承载 |
 | 训练态 | 不用本核，走子链委托（见 [../../operators/conv_bn_silu_operator.md](../../operators/conv_bn_silu_operator.md)） |
-| fp16 | 本头无 fp16 变体 |
+| fp16 | 有 fp16 存储变体（路线 A，T6 起；GLSL/HLSL 半字打包，无 native 源） |
+
+⇒ 本核在 fp16 档**计入 `fp16_nodes`、不计 native、不记 `fp16_unsupported_nodes`**；`test_gpu_parity_fp16` 的 `fp16_unsupported_keys` 期望为**空集**。依据：`src/AI/neural_network/v3/run/gpu_executor.cpp:654-665`、`tests/ai/neural_network/v3/test_gpu_parity_fp16.cpp:755-772`。
 
 ## 5. 完整示例
 

@@ -67,6 +67,18 @@
 | `device_name` | `std::string` | `见定义` | 未提供说明 |
 | `max_compute_work_group_size` | `uint32_t` | `0` | 未提供说明 |
 | `max_compute_work_group_count` | `uint32_t max_compute_work_group_count[3]` | `见定义` | GL: GL_MAX_COMPUTE_WORK_GROUP_COUNT（X 可达 2^31-1，Y/Z 通常 65535） |
+| `max_compute_shared_memory_size` | `uint32_t` | `0` | 单个 workgroup 可用的共享内存（LDS）上限，单位字节；0 = 未知，调用方按保守值 32768 兜底。GL: GL_MAX_COMPUTE_SHARED_MEMORY_SIZE（0x8262，GL 4.3 核心）；VK: `VkPhysicalDeviceLimits::maxComputeSharedMemorySize`；DX12 无用户可寻址 LDS，恒为 0 |
+| `max_storage_buffer_size` | `size_t` | `0` | SSBO 上限。GL: GL_MAX_SHADER_STORAGE_BLOCK_SIZE；DX12 无 GL 式 SSBO，上报硬件单资源地址上限 `2^MaxGPUVirtualAddressBitsPerResource - 1` |
+| `dedicated_video_memory` | `size_t` | `0` | 专用显存。DX12 按 LUID 取 DXGI adapter desc；GL 走 NVX/monitor |
+| `backend` | `backend_type` | `backend_type::none` | **T10.2 追加**：这些能力值对应的后端 |
+| `feature_level` | `uint32_t` | `0` | **T10.2 追加**：`major*10+minor` 编码（DX12 12_2 ⇒ 122；0 = 未知） |
+| `feature_level_name` | `std::string` | `""` | **T10.2 追加**：可读名（`12_2` 等；空 = 未知） |
+| `fp16_device_support` | `bool` | `false` | **T10.2 追加**：设备/驱动层支持原生 fp16（DX12 `OPTIONS4.Native16BitShaderOpsSupported`） |
+| `fp16_shader_compiler_available` | `bool` | `false` | **T10.2 追加**：编译链可用（DX12 DXC cs_6_2 + 16bit-types 预检） |
+| `fp16_native_available` | `bool` | `false` | **T10.2 追加**：上面两层的交集 = 真正可运行的 native fp16 |
+| `compute_queue_count` | `uint32_t` | `0` | **T10.2 追加**：独立 compute 队列数（0 = 无/未知） |
+
+> **T10.2 变更（2026-11-20）**：上表后 8 个字段全部**追加在既有字段之后**（位置与语义向后兼容，不改前三个既有字段的含义）；能力键查询走 `device::supports_capability(key)`，与图形特性表 `supports_feature` 分工。语义、实测值与单测见 [gpu_backend.md](../../ai/neural_network/v3/gpu_backend.md) §2。
 
 ### `class device`
 
@@ -108,7 +120,8 @@
 | `virtual std::unique_ptr<render_pass> create_render_pass( const render_pass_create_info& create_info ) = 0` | create_info: const render_pass_create_info& | `std::unique_ptr<render_pass>` | 创建计算管线 |
 | `virtual std::unique_ptr<framebuffer> create_framebuffer( render_pass* render_pass, extents2d extents ) = 0` | render_pass: render_pass*, extents: extents2d | `std::unique_ptr<framebuffer>` | 创建帧缓冲区 |
 | `virtual backend_type get_backend_type() const = 0` | 无 | `backend_type` | 创建帧缓冲区 |
-| `virtual bool supports_feature(const std::string& feature) const = 0` | feature: const std::string& | `bool` | 创建帧缓冲区 |
+| `virtual bool supports_feature(const std::string& feature) const = 0` | feature: const std::string& | `bool` | 图形特性表（固定 10 项，诚实口径、表外 false） |
+| `virtual bool supports_capability(const std::string& capability) const` | capability: const std::string& | `bool` | **T10.2 新增**：可扩展能力键（`fp16_native` / `fp16_device` / `fp16_compiler` / `compute_queue` / `feature_level_12_0` / `feature_level_12_1` / `feature_level_12_2` / `ssbo_size_reported` / `vram_reported`），非纯虚、默认由 `device_info` 派生，未知键一律 false |
 | `virtual device_info get_device_info() const = 0` | 无 | `device_info` | 创建帧缓冲区 |
 | `virtual bool supports_texture_format(texture_format format) const = 0` | format: texture_format | `bool` | 创建帧缓冲区 |
 | `virtual std::unique_ptr<buffer> create_staging_buffer( size_t size, buffer_type type = buffer_type::storage, staging_direction direction = staging_direction::bidirectional ) = 0` | size: size_t, type: buffer_type = buffer_type::storage, direction: staging_direction = staging_direction::bidirectional | `std::unique_ptr<buffer>` | 创建帧缓冲区 |

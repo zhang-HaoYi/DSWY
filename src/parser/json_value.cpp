@@ -377,6 +377,10 @@ std::string json_value::serialize() const {
                 return std::to_string(static_cast<long long>(v));
             }
             std::ostringstream oss;
+            // 浮点序列化精度提升到 15 位有效数字：默认 6 位会损失精度、
+            // 破坏往返（如标注坐标 534.912011 被写成 534.912）。
+            // 默认 float 格式（%g 语义）下 3.14 / 42 等输出不变。
+            oss.precision(15);
             oss << v;
             return oss.str();
         }

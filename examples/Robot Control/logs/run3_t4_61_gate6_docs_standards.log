@@ -1,0 +1,128 @@
+# gate6 README / CHANGELOG 与实现一致 + STANDARDS §7 提交前自查清单
+# captured: 2026-12-06 15:37:56
+# 只读核对（未修改任何文档）
+
+=== README 节标题清单（节号 行号）===
+     8  ## 1 这个示例是什么
+    27  ### 1.1 五个 exe 的角色
+    37  ## 2 构建与运行（方案 §8 口径）
+   116  ### 2.1 包管理启动器（--list / --run，方案 2026-11-29）
+   151  #### 2.1.1 python 包环境探测与损坏重建（2 期 T2）
+   237  #### 2.1.2 包进程独立控制台与启动存活判定（2 期 T3）
+   268  #### 2.1.3 --help 用法与包用法转发（3 期 T2）
+   289  ## 3 目录结构
+   323  ## 4 架构要点
+   336  ### 4.1 数据链路（T5，方案 §4.4 双轨）
+   362  ### 4.2 指令下发（§4.10 日志格式）
+   373  ## 5 演示与外部节点接入（方案 C3；3 期 T3 起增两相机包，见 §5.3/§5.4）
+   375  ### 5.1 sim_robot_node 模拟驱动节点演示
+   383  ### 5.2 ext_node_demo 外部节点接入方法
+   415  ### 5.3 stereo_camera_node 双目相机包（3 期 T3）
+   429  ### 5.4 realsense_camera_node 深度相机包（3 期 T3）
+   439  ## 6 STL 资产与主界面模型加载（方案 §4.7；2 期 T4 模型跟随根包）
+   449  ### 6.1 主界面模型跟随根包（2 期 T4，方案 D3）
+   461  ### 6.2 支持格式与限制
+   467  ## 7 配置 schema（方案 §4.10）
+   510  ## 8 证据索引（T5）
+   538  ## 9 证据索引（T4，历史）
+
+=== README §2 CLI 参数表行号（--list/--run/--cmd/--ready-ms/--help）===
+    70  | `--smoke [帧数]` | 自动事件冒烟（默认 420 帧），到时自动关窗退出 |
+    71  | `--shot <路径>` / `--shot-frame <帧号>` | 在指定帧读后缓冲写 PNG（swap 之前） |
+    72  | `--mock` | **一键切回 mock 数据**（§4.9 留的开关）：不建立订阅，界面标记回 `MOCK(4.9)` |
+    73  | `--stats-every <帧>` | 每 N 帧打一行 RX 计数 + 分片统计（默认 60，0=关闭） |
+    74  | `--inject-home` | 自动化验收用：帧 120/160/200/240 依次下发 home_point 与 go_home/pause/resume |
+    75  | `--resize-test` / `--dropdown-test` | T4 修复轮取证探针（五区重排 / 下拉弹层） |
+    76  | `--list` | 扫描 exe 旁 `package/`，逐目录校验 `request.json`，**每行打印一个有效包名后即退出**（不建窗、不联网、不 init 组播
+    77  | `--run <包名…> [--cmd <值>]` | 拉起一个或多个根包（3 期 T1 多包链式）：按 CLI 顺序逐根展开 `packages[]`（**子先父后**），*
+    78  | `--cmd <值>` | （仅 `--run` 语境）把 `<值>` **按空白拆词**后追加为该根包 entry 的命令行参数（exe 与 python 同构，python
+    79  | `--ready-ms <毫秒>` | 2 期 T3：每包启动后的**存活探测窗口**（毫秒），默认 **1500**；`0` = 跳过存活探测（启动判定退回 CreatePr
+    80  | `--help [包名]` | 3 期 T2 双形态（方案 §6 T2）：**不带包名** = 打印 rocore 自身用法全表（全部既有 flag + `--run` 多包/
+    86  | `--duration <秒>` | 到时自动退出（0 = 直到收到 shutdown 话题） |
+    87  | `--name <节点名>` | 默认 `sim_robot_node` |
+    88  | `--drop-rate <0..1>` | 发送侧人为丢片概率（验收 §4.4 重组超时丢弃） |
+    89  | `--reorder` | 分片发送前打乱顺序（验收乱序归位） |
+    90  | `--quiet` | 抑制每帧话题日志 |
+    91  | `--help` | 打印 sim_robot_node 参数表后退出（退出码 0，不起节点、不联网）；**未知参数行为保持既有口径不变**（继续忽略、不报错，3 期 T2） 
+    97  | `--device <索引>` | 设备索引，默认 0；越界 → `[ERR] 设备索引越界` 退出码 1（D14） |
+    98  | `--serial <序列号>` | 按序列号指定设备（缺省用 `--device` 索引） |
+    99  | `--fps <帧率>` | 采集帧率，默认 30 |
+   100  | `--stride <步长>` | depth/cloud 降采样步长，默认 8（1 = 全分辨率） |
+   101  | `--rate <Hz>` | depth/cloud 发布频率，默认 10 |
+   102  | `--image-rate <Hz>` | 彩色 image 发布频率，默认 5 |
+   103  | `--max-range <米>` | 超量程按无效 0.0f（与点云过滤同口径），默认 8.0 |
+   104  | `--duration <秒>` | 到时自动退出（0 = 直到收到 shutdown 话题） |
+   105  | `--quiet` / `--help` | 抑制逐帧 TX/RX 日志 / 打印参数表后退出（0，不联网不起节点） |
+   111  | `--device <索引>` | 双目设备索引，默认 0 |
+   112  | `--fps` / `--stride` / `--rate` / `--image-rate` / `--max-range` / `--duration` / `--qui
+   113  | `--fx` / `--fy` / `--cx` / `--cy <像素>` | 覆盖单目内参（缺省沿用库内默认标定，**R3 规格书估值须标定**） |
+   114  | `--baseline <毫米>` | 覆盖双目基线（缺省 60 mm；传 0 使标定无效 → 节点报错退出码 1） |
+   199  | `--cmd` 绑定 | `--cmd <值>` 取**下一个 token 整体**作为命令值（即使以 `--` 开头也照取，如 `--cmd "--duration 3"`）
+   519  | `--mock` 一键切回（界面标记回 MOCK） | `logs/run3_mock.log` |
+
+=== README §2.1 多根 --run 与 --cmd 规则表（3 期 T1）行号 ===
+   118  exe 旁新增 `package/` 目录：每个子目录是一个**包**，以 `package/<包名>/request.
+   192  **多根 --run 与 --cmd 传参（3 期 T1）**：
+   196  | 多包语法 | `--run <包1> [<包2> …]`：第 1 个 token 为根包，其后**不以 `--` 开
+   197  | 跨根去重 | 各根按 CLI 顺序逐个展开，**共享同一个已展开集合**：共享依赖只入启动顺序一次（首见启动）；`-
+   198  | 重复列根 | 同名包重复列为根：**首见生效**，重复项打 `[run] WARN 重复根包，首见生效（跳过重复项）
+   199  | `--cmd` 绑定 | `--cmd <值>` 取**下一个 token 整体**作为命令值（即使以 `--` 开
+   200  | 完整命令行留证 | 每包启动前打一行 `[run] 命令行 [<包名>]: <最终 argv 拼接>`（含附加参数）
+   201  | 模型跟随首根 | 多根时主界面模型取**首个 CLI 根包**的 `models[0]`（方案 R7；单根口径与 2
+
+=== README §2.1.3 --help 双形态行号 ===
+    76  | `--list` | 扫描 exe 旁 `package/`，逐目录校验 `request.json`，**每行打印一个有效包名后即退出
+    80  | `--help [包名]` | 3 期 T2 双形态（方案 §6 T2）：**不带包名** = 打印 rocore 自身用法全表（全部既
+   118  exe 旁新增 `package/` 目录：每个子目录是一个**包**，以 `package/<包名>/request.json` 声明如何
+   235  **证据索引**：`logs/pkglist_t1.log`（--list 三包名 / 10 个坏包排除 / package 缺失空输出）、
+   268  #### 2.1.3 --help 用法与包用法转发（3 期 T2）
+   523  | 3 期 T2 `--help <包>` 三包转发（sim/ext/python 各 exit 0，输出为各自用法，§2.1.3） | `
+
+=== README §5.3/§5.4 相机包章节行号 ===
+   415  ### 5.3 stereo_camera_node 双目相机包（3 期 T3）
+   429  ### 5.4 realsense_camera_node 深度相机包（3 期 T3）
+
+=== README 中仍写「未接入 / 未验证」的行（与 T4 环境矛盾，待更新）===
+    34  | `stereo_camera_node.exe`（3 期 T3） | **双目相机包节点**：单进程 3 `node_handle` 共享一台双目相机发 depth/cloud/左目 image 三话题；D12 米制零换算 + 标定覆盖 + 门⑩ 反投影自检（§5.3；真机未接入，记未验证） |
+   233  - **3 期 T3 相机包口径**：① `--ready-ms` 默认 1500 **抓不住 realsense 启动失败**（Debug 60 MB exe + DLL 装载使子进程 CreateProcess→退出约 2.1 s），失败取证须 `--ready-ms 6000`（`run3_t
+   425  **未验证口径（2026-12-05 用户确认）**：stereo 双目相机（HBVCAM-W2280U3-2）**未接入**——真机门 ②③④⑤⑥（三话题 RX 计数增长、米制断言+标定快照+抽样 `d = fx·B/z`、cloud 一致性、左目 image 指纹、`--cmd "--basel
+   533  | 3 期 T3 stereo 未验证口径（双目相机未接入 2026-12-05 用户确认，D15 不造假）+ 门⑭ DLL sha256 | `logs/run3_t3_11_stereo_unverified.log` |
+
+=== README §8 证据索引收录情况（run3_t1/t2/t3/t4 计数）===
+  run3_t1_  README 命中行数=1
+  run3_t2_  README 命中行数=8
+  run3_t3_  README 命中行数=14
+  run3_t4_  README 命中行数=0
+  §8 表格行区间: 510-536（节标题 510，末行 536）
+
+=== CHANGELOG 3 期记录核对 ===
+# command: Select-String CHANGELOG.md -Pattern "stereo_camera_node|realsense_camera_node|多包|3 期"
+  命中数=0  -> 3 期改动未写入 CHANGELOG
+# CHANGELOG Unreleased 小节（前 8 条）:
+     8  ## [Unreleased] - 2026-12-06（灵枢 --run 端点修复 + 自维护上下文前端化 + llama 进程清理，T10/T11/T10b 全过）
+    28  ## [Unreleased] - 2026-12-04（灵枢全量重构：单 exe 多角色前后端分离 + 魔搭模型管理 + llama 本地构建 + 手册同轮）
+    60  ## [Unreleased] - 2026-12-02（rhi 调试层复活与日志减负）
+    76  ## [Unreleased] - 2026-12-01（Robot Control 专项 2 期：STL 入库 / python 环境预检 / 包进程独立控制台 / 模型跟随根包）
+    95  ## [Unreleased] - 2026-11-30（手机管理 phone：tests adb_demo 迁出为示例交付物）
+   119  ## [Unreleased] - 2026-11-29（Robot Control 包管理启动器 --list/--run + 3D 视图修正）
+   135  ## [Unreleased] - 2026-11-29（Robot Control 机器人控制系统主程序）
+   155  ## [Unreleased] - 2026-11-29（tests · adb 综合 demo 与路径编码健壮化）
+
+=== STANDARDS §7 九项逐项 ===
+  §7-1 命名：package_manager.h 结构体 package_request/launched_child/root_package_info/env_probe 蛇形（既有 2 期命名，未改）；类 package_launcher 蛇形；新增代码未引入新命名风格 -> PASS（沿既有）
+  §7-2 命名空间：新增 stereo/realsense 节点为 example 程序，沿用 examples 既有 main 侧写法，未新增库命名空间缩写 -> PASS
+  §7-3 头源分离：本批未新增库头/源；examples 侧 stereo_camera_node.cpp/realsense_camera_node.cpp 为单文件 exe（既有 sim_robot_node.cpp 同构）-> PASS
+  §7-4 注释禁加粗/反引号/围栏/emoji：逐文件 HEAD vs NOW 计数对比：
+    examples/Robot Control/main.cpp                          HEAD=6 NOW=6 增量=0
+    examples/Robot Control/sim_robot_node.cpp                HEAD=1 NOW=1 增量=0
+    examples/Robot Control/tools/ext_node_demo.cpp           HEAD=4 NOW=4 增量=0
+    examples/Robot Control/src/net/topic_msgs.h              HEAD=1 NOW=1 增量=0
+    examples/Robot Control/src/app_config.h                  HEAD=1 NOW=1 增量=0
+    examples/Robot Control/src/package_manager.h             HEAD=10 NOW=10 增量=0
+    新增文件 stereo_camera_node.cpp / realsense_camera_node.cpp 注释违规行数=0/0
+    -> PASS（新增注释零违规；HEAD 既有 5 处 ** 与 5 处反引号未新增，属存量，非本轮引入）
+  §7-5 测试命名/注册：3 期未新增库测试；相机包验收走 examples 实跑 -> PASS（不适用）
+  §7-6 库行为测试覆盖：C2 库零改动，无新增库行为 -> PASS（不适用）
+  §7-7 受影响的 test_<主分支> 与 examples 聚合目标构建通过：test_cv_* 9/9 PASS（run3_t4_51）；examples 聚合目标未在本轮构建（方案 §6 T4 只要求 robot_control 双配置）-> 部分核验
+  §7-8 examples 产物落 bin/<cfg>/<交付物名称>/：实测 build/bin/Debug|Release/Robot Control/ 737 文件 130.4 MB，含 5 包目录 -> PASS
+  §7-9 手册与代码同轮同步：README §1/§1.1/§2/§2.1/§2.1.3/§5.3/§5.4/§8 已同步 3 期；CHANGELOG 未同步（见上）-> 部分

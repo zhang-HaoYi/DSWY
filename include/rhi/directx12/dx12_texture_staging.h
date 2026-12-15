@@ -318,6 +318,9 @@ namespace directx12 {
                 case texture_format::r16g16_unorm: format_bytes = 4; break;
                 case texture_format::r16g16b16a16_unorm: format_bytes = 8; break;
                 case texture_format::r32_float: format_bytes = 4; break;
+                // 整数格式：元素大小与同宽浮点格式一致（4 字节/通道）
+                case texture_format::r32_uint: format_bytes = 4; break;
+                case texture_format::r32g32_uint: format_bytes = 8; break;
                 case texture_format::r32g32_float: format_bytes = 8; break;
                 case texture_format::r16g16_float: format_bytes = 4; break;
                 case texture_format::r32g32b32a32_float: format_bytes = 16; break;

@@ -1,8 +1,8 @@
 # examples / 灵枢 · roles —— 角色接缝与人读排版分册
 
 > **定位**：五个角色（launcher / server / forward / stop / run）的接缝层，加上前端协议辅助与业务命令的人读排版展示层。main.cpp 只做分发，全部角色行为落在本目录。
-> 模块文件：`examples/灵枢/src/roles/role_launcher.h/.cpp`、`role_server.h/.cpp`、`role_forward.h/.cpp`、`role_stop.h/.cpp`、`role_run.h/.cpp`、`run_chat.h/.cpp`、`interruptible_line_reader.h`、`cleanup_guard.h`、`frontend_protocol.h/.cpp`、`reply_format.h/.cpp`、`stage_placeholder.h/.cpp`
-> 职责：角色入口接缝；探活/拉起/转发/停机的协议搬运；`--run` 会话循环与可中断读；成功结果的人读排版。
+> 模块文件：`examples/灵枢/src/roles/role_launcher.h/.cpp`、`role_server.h/.cpp`、`role_forward.h/.cpp`、`role_stop.h/.cpp`、`role_run.h/.cpp`、`run_chat.h/.cpp`、`interruptible_line_reader.h`、`cleanup_guard.h`、`job_object_guard.h/.cpp`、`frontend_protocol.h/.cpp`、`reply_format.h/.cpp`、`stage_placeholder.h/.cpp`
+> 职责：角色入口接缝；探活/拉起/转发/停机的协议搬运；`--run` 后端 v1 客户端会话与可中断读；成功结果的人读排版。
 > 交叉：协议细节 [server.md](./server.md)、[frontend.md](./frontend.md)；解析 [cli.md](./cli.md)。
 
 ## 目录
@@ -18,10 +18,10 @@
 | 接缝函数 | 触发 | 行为概要 |
 |---------|------|---------|
 | `run_launcher(opts)` | 无参 | 读 ctl/config 端口探活 → 未就绪重入自身 `--server`（ProcessPipe + detach + 就绪轮询）→ 就绪后 UI=ON 进占位接口 / OFF 打印后端地址退出 0；重复启动探活命中不重复拉起 |
-| `run_server(opts)` | `--server` | 后端常驻：三端点 + ctl + config + 业务路由 + 30s 增量扫描（详见 [server.md](./server.md)） |
+| `run_server(opts)` | `--server` | 后端常驻：核心三端点 + `/api/resource/*` 旁路 + `/lingshu/v1/*` 五端点 + 外部钩子安装 + ctl + config + 业务路由 + 30s 增量扫描（详见 [server.md](./server.md)） |
 | `run_business_command(opts)` | `#3-#8` | 读 ctl 取 port/token → POST /api/command → reply_format 人读排版打印 → 按退出码退出 |
 | `run_stop(opts)` | `--stop` | 读 ctl → 探活 → POST /admin/shutdown → 退 0；探活失败打印提示退 3，不拉起后端 |
-| `run_session(opts)` | `--run` | 全链路拉起：模型解析 → 资源闸门 → llama-server → 运行注册表 → 交互循环 → 统一收尾（Ctrl+C 自动退出，详见 [§5](#5-run_session--run-交互循环与-ctrlc)） |
+| `run_session(opts)` | `--run` | 前端只作后端 v1 API 客户端：模型前置校验 → 探活/复用（缺失则重入 `--server` 拉起）灵枢后端 → 取 ctl 会话令牌 → `POST /lingshu/v1/chat/completions` 真流式交互 → 收尾只停本会话自启的后端（Ctrl+C 自动退出，详见 [§5](#5-run_session--run-交互循环与-ctrlc)） |
 | `stage_placeholder` | UI 占位 | LINGSHU_BUILD_UI=ON 的占位接口（下阶段声明式 UI 接入点） |
 
 ## 2 frontend_protocol
@@ -38,7 +38,7 @@
 | `parse_command_reply(body)` | inline 纯函数 | 解析 `{"code":0,"data":…}` / `{"code":N,"error":"msg"}`；非法一律 valid=false |
 | `command_reply_exit_code(http_status, reply)` | inline 纯函数 | 非 200 或非法 → 3；code==0 → 0；code>0 透传；code<0 → 3 |
 | `forward_command(port, token, cmd, args, …)` | I/O | POST /api/command（Bearer 原始令牌，不做 URL 编码） |
-| `request_shutdown(port, token, …)` | I/O | POST /admin/shutdown（--stop 本地停机用，不经业务路由） |
+| `request_shutdown(port, token, …)` | I/O | POST /admin/shutdown（--stop 本地停机与 `--run` 收尾停自启后端共用，不经业务路由） |
 
 ## 3 reply_format（T9 人读排版）
 
@@ -62,31 +62,50 @@
 
 ## 5 run_session：--run 交互循环与 Ctrl+C
 
-`role_run.cpp` 的 `run_session(opts)` 是本目录第 5 条接缝（§1 表末行）：与其余四条不同，它依赖真实的模型门控、资源闸门与 llama-server 子进程，属于「全链路拉起的交互角色」。它按「模型解析 → 闸门 → 拉起 llama-server → 登记运行注册表 → 等就绪 → 交互循环 → 统一收尾」推进；循环体抽在 `roles/run_chat.cpp`（`run_chat_loop`，外部依赖全部经 `run_chat.h` 的 `ChatIo` 注入），可中断的一行读抽在 `roles/interruptible_line_reader.h`。
+`role_run.cpp` 的 `run_session(opts)` 是本目录第 5 条接缝（§1 表末行）。T6 起它的定位是**后端 v1 API 客户端**（方案 §4 关键决策「所有权」，不得更改）：llama-server 进程、RunRegistry、资源闸门 acquire/release、任务 token 全归常驻后端，`--run` 与外部 `/v1/*` 都只是 API 客户端——本文件因此不再拉起 LlamaServer、不再登记 RunRegistry、不再走资源闸门、不再安装外部调控钩子。它按「前置校验 → 探活/复用或拉起后端 → 取 ctl 会话令牌 → 真流式交互 → 只停自启后端」推进；循环体抽在 `roles/run_chat.cpp`（`run_chat_loop`，外部依赖全部经 `run_chat.h` 的 `ChatIo` 注入），可中断的一行读抽在 `roles/interruptible_line_reader.h`。
 
-交互循环直连 llama 端口的 `POST /v1/chat/completions`（不再走原始续写端点 `/completion`），请求体带 `messages` 全量历史、`stream:true` 与 `chat_template_kwargs.enable_thinking=false`；多轮 history 由前端 `run_chat_loop` 自身在内存维护（成功轮追加 user/assistant 一轮，按轮数与文本长度裁剪最旧轮次），不经后端 `/api/command`。T10b 起轮数上限取 `cil_max_history`（默认 8）；文本预算由有效上下文 token 数 × 1.5 字节/token（UTF-8 中文偏保守估算）推导：context_length 显式设置（非默认 4096）优先，否则兜底引用 gguf 模型的最大上下文，两者都缺才回落 4096。`reasoning_content` 默认折叠不显示，只留结构供测试断言。
+### 5.1 主流程（role_run.cpp 顶部注释的 8 步）
 
-### 5.1 会话内的退出方式
+| 步 | 内容 | 失败出口 |
+|----|------|---------|
+| 0 | 操作数与 socket 层：恰好 1 个模型名操作数（cli_parser 已保证，此处防御性兜底）+ `ensure_socket_layer()` | 缺操作数退 2 |
+| 1 | config 就绪：`ensure_default_config`（失败不阻断，沿用既有范式）+ `load_config` | — |
+| 2 | 运行参数：`load_runtime_params`（警告收集进 `param_warnings`） | — |
+| 3 | 启动计划（**只读前置校验**）：`build_run_launch_plan(model_name, cfg.models_dir, params, 0, …, cfg.context_budget_tokens)`——定位模型目录、挑权重 gguf、固定内参。**llama 端口固定传 0**（端口归后端分配），闸门判定也已在后端 v1 侧（四参 `predict_requirement` + config 预算） | 按 `plan_exit`（1 = 模型/gguf 未找到） |
+| 4 | 后端复用或拉起：`ctl_usable(exe_dir, 0, …)` 命中且 `/health` 健康 → 复用（`--port` 与 ctl 端口不同则打印「复用该实例（--port N 被忽略）」）；ctl 不可用 → 显式 `--port` 或 `launcher_resolve_port` 上 `probe_health` 健康即复用且不接管；否则 `spawn_self_server` + `wait_until_ready`（100 × 100ms）并置 `spawned_backend = true` | 拉起/就绪失败退 3（自启未就绪也收掉，不留残进程） |
+| 5 | ctl 会话令牌：`ctl_usable(exe_dir, backend_port, …)` 取 `CtlInfo.token` | `v1_auth = true` 且取不到 → 明确报错退 3（**鉴权不绕过**）；`v1_auth = false` → 提示按匿名访问 |
+| 6 | 交互循环接线：`SetConsoleCtrlHandler`（handler 只置位 `g_run_interrupted`）+ `InterruptibleLineReader` + `ChatIo`（`process_alive` = 后端 `/health` 探活；`stream_transport` = `make_stream_socket_transport()`；history 字符预算 = `history_char_budget(effective_context_tokens(params, gguf 上限))`）→ `run_chat_loop(model_name, backend_port, params, chat_io, history_budget_chars, ctl_token)` | — |
+| 7 | 统一收尾 + 退出摘要：见 §5.3 | — |
+
+### 5.2 请求、流式与 history 滑窗
+
+- **请求**：`POST 127.0.0.1:<后端端口>/lingshu/v1/chat/completions`（`run_chat.cpp` 的 `kBackendChatPath`），请求体 `{"model":…,"messages":[全量历史 + 本轮 user],"stream":true,"max_tokens":…,"chat_template_kwargs":{"enable_thinking":false}}`；`bearer_token` 非空时附 `Authorization: Bearer <ctl 会话令牌>`（C11，与任务 token 严格分离）。`max_tokens` 由 `context_length` 推导（取 context/2，钳制 256–1024），流式请求超时 120s。`model` 取值顺序：`--run` 操作数 → params 的 `model` 键 → 占位名 `ling-shu-local`（仅测试注入场景出现）。
+- **流式读法（C8）**：只用 `comm::llama::make_stream_socket_transport()` 读 SSE，禁 http_client（chunked 4096 静默截断缺陷）；结束判定只依据 SSE 事件边界（`done` 事件 / 传输层返回），**绝不依赖 EOF**；每轮结束无条件补一个换行收口。
+- **错误载荷分类**（`classify_sse_payload`）：带 `choices` 数组 → 正文增量，`extract_stream_delta` 输出 `content`（`reasoning_content` 只在内存累计、默认折叠不显示）；JSON 字符串（闸门拒绝、未授权等）、带 `error` 字段的对象（中继失败）、裸文本 → 按 `[本轮失败] <文本>` 走 err 通道；`[DONE]`、空载荷与无害对象（如 usage 统计）→ 忽略。失败轮不写历史；连续 ≥3 轮失败追加「[提示] 已连续 N 轮失败…」；`process_alive()` 为假 → 打印 `[会话] 灵枢后端进程已退出…` 并结束循环。
+- **history 滑窗（C12）**：`std::vector<HistoryTurn>` 只在前端内存，后端不保存对话历史；每轮**成功**回复后追加 user/assistant 一轮，下一轮请求全量带上；裁剪先按轮数砍最旧（`cil_max_history`，默认 8），再按字符预算砍最旧。字符预算由 `history_char_budget` 按 1.5 字节/token 推导，token 数走 `effective_context_tokens`（显式且非内置 4096 的 `context_length` 优先 → gguf 上限 → 4096 兜底）。
+
+### 5.3 退出方式与统一收尾
 
 | 方式 | 行为 |
 |-----|------|
-| 输入 `exit` / `quit` / `/bye`（大小写不敏感） | 本轮不再发出 `/v1/chat/completions` 请求，直接退出循环 |
-| Ctrl+C | 打印中断提示后**自动退出**，无需再按回车（见 5.2） |
+| 输入 `exit` / `quit` / `/bye`（大小写不敏感） | 本轮不再发出任何请求，直接退出循环 |
+| Ctrl+C | 打印中断提示后**自动退出**，无需再按回车（见 §5.5） |
 | stdin 关闭（EOF） | 静默按用户退出处理 |
-| llama-server 进程已死 | 打印 `[会话] …` 后结束循环 |
+| 后端 `/health` 不存活 | 打印 `[会话] …` 后结束循环 |
 
-三条退出路径最终都汇到同一个 `cleanup()`（T7 引入、`CleanupGuard` 兜底、幂等 `cleaned_up` 标志）：`srv.stop()` → `run_registry.remove_by_token()` → 资源闸门 `release(requirement)`。Ctrl+C 走的正是这条链，**不会**跳过任何一步。
+三条退出路径最终都汇到同一个 `cleanup()`（T7 引入、`CleanupGuard` 兜底、幂等 `cleaned_up` 标志），收尾只有一件事：**停掉本会话亲自拉起的后端**。
 
-### 5.1.1 外部强杀与崩溃时的兜底（T11）
+- `spawned_backend == true` 才调 `stop_spawned_backend(port, token, exe_dir)`：`POST /admin/shutdown`（Bearer ctl 令牌，与 `--stop` 同一端点）→ 轮询 `/health` 消失（100 × 100ms，10s 上限）→ 轮询 `run_registry.json` 的 `v1-jit-session` 条目清空（150 × 100ms，15s 上限，条目清空即证明后端退出链已收掉 llama）。任一步失败只打印提示并给出 `ling_shu --stop` 补救；取不到 ctl 令牌同样只提示。**任何失败路径都绝不按端口扫杀进程**（C6）。
+- 复用的实例一律不动：退出摘要打印「复用的后端保持运行」；自启实例打印「本会话拉起的后端已停机」。
+- 退出码（C3）：0 正常；3 = 后端拉起/就绪失败、`v1_auth` 下取不到 ctl 令牌；1/2 由前置校验按既有语义透传。
 
-`CleanupGuard` 只覆盖正常栈展开。若 `--run` 进程被 `Stop-Process -Force` 外部强杀或异常崩溃，栈不会展开、`cleanup()` 不执行，llama-server 会成孤儿进程，`run_registry.json` 也会留下死 PID。T11 补两道兜底：
+### 5.4 T11 强杀兜底在 T6 后的状态
 
-- **Job Object 收管**（`roles/job_object_guard.h/.cpp`）：`srv.start()` 成功后用 `srv.native_process_handle()`（CreateProcessW 的原始 HANDLE，非 `OpenProcess`，无 PID 复用竞态）把本次自己启动的 llama-server `AssignProcessToJobObject` 进一个带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的 Job。进程被强杀时 OS 在最后一个 Job 句柄关闭时自动收割子进程；创建/收管失败只打日志，回退到原 `cleanup()` 强杀链。**只对本次 srv 亲自启动的进程 assign**，绝不扫描或收管 8765/8081/8082 上用户自有的实例（C6）。
-- **启动期注册表 prune**（`RunRegistry::prune_dead_entries`）：`run_session` 在登记本会话新条目之前调用一次，删除确认已退出的进程条目（`OpenProcess` + `GetExitCodeProcess`，任一失败视为死亡），只删条目、绝不 kill 任何进程；判定函数可注入，便于单测。PID<=0 的条目保留不猜删；权限不足导致的误判风险由「只删确认死亡的」口径与可注入判定控制。
+`CleanupGuard` 只覆盖正常栈展开（析构即停掉自启后端，任何非 `std::exception` 异常被顶层 `catch (...)` 吞掉也不会漏）。T11 当时为 `--run` 补的两道强杀兜底——Job Object 收管（`roles/job_object_guard.h/.cpp`）与启动期 `RunRegistry::prune_dead_entries`——对象是 `--run` **自己拉起的** llama-server；T6 把 llama 与注册表移交常驻后端后，`run_session` 已无子进程可收管、无条目可登记，两处**不再被生产链调用**（源码树内无其他调用点），实现与单测原样保留（`tests/ling_shu/test_lingshu_job_object.cpp`、`tests/ling_shu/test_lingshu_registry.cpp` 的 `prune_dead_entries`），登记为遗留观察项。
 
-`--server` 的 `g_running` → `http_server.stop()` 唯一停机链不动（C5）；`/api/resource/release` 仍是唯一显式 kill 路径。强杀收割无法在单测里安全模拟（会杀测试进程）：单测只钉 Job Object 创建 + flag 设置成功与 prune 逻辑，收割行为靠人工验收 + 代码审查。
+强杀/崩溃的兜底语义改由后端承担：llama 由后端 jit 拉起并登记（`note = "v1-jit-session"`，见 [v1_api.md](./v1_api.md) §3、[external_memory.md](./external_memory.md) §7），回收路径是后端退出链、`model_ttl` 空闲卸载、`POST /api/resource/unload`（按任务 token，[external_memory.md](./external_memory.md) §6）与 `POST /api/resource/release`。`--server` 的 `g_running` → `http_server.stop()` 唯一停机链不动（C5）。
 
-### 5.2 Ctrl+C 为什么现在能立刻退出（T8 修掉 T7 遗留④）
+### 5.5 Ctrl+C 为什么现在能立刻退出（T8 修掉 T7 遗留④）
 
 `SetConsoleCtrlHandler` 注册的 `on_console_ctrl` 只能置位 `std::atomic<bool> g_run_interrupted`。而主线程此前直接阻塞在同步的 `std::getline(std::cin, line)` 上——标志变化**不会**让一个已经卡在 stdin 上的阻塞读返回，于是按 Ctrl+C 后必须再敲一次回车，循环才有机会看到标志。
 
@@ -99,13 +118,20 @@
 
 **编码口径不变**：仍然只用 `std::getline` 读原始字节流，没有改成 `ReadConsoleW` 自读一行（那要自己实现 UTF-16→UTF-8、回显、提示串时序，风险远大于收益），中文输入行为与 T7 完全一致。
 
-### 5.3 测试
+### 5.6 测试
 
 Ctrl+C 语义在无终端环境下这样证明（真实 stdin + 真 Ctrl+C 无法自动化复现）：
 
 - `interrupt_flag_exits_immediately`：标志预置位 → 循环顶部直接退出，覆盖「标志已置位就不再读」；
 - `interruptible_reader_aborts_blocked_read`：把阻塞读换成永远阻塞的内存假 stdin，150ms 后置位标志，断言 `read_line` 返回 false 且耗时在 100–1000ms 之间；
 - `interruptible_reader_lines_then_eof`：假 stdin 推入两行后关闭，验证「先出队两行、第三次 EOF」，保证队列可被逐轮消费干净、不泄漏跨轮状态；
-- `interrupt_during_read_line_notifies_and_exits`：真实 `run_chat_loop` + 阻塞假 stdin，读期间置位，断言退出码 0、**未发出任何** `/v1/chat/completions` 请求、输出恰好是 `>>> ` + 中断提示。
+- `interrupt_during_read_line_notifies_and_exits`：真实 `run_chat_loop` + 阻塞假 stdin，读期间置位，断言退出码 0、**未发出任何** `/lingshu/v1/chat/completions` 请求、输出恰好是 `>>> ` + 中断提示。
 
-所在文件 `tests/ling_shu/test_lingshu_run_e2e.cpp`；过滤器为等号形式 `--debug_filter=lingshu_run_e2e.interrupt_during_read_line_notifies_and_exits`（空格形式会被当未知参数而跑全部用例）。
+T6 起 `--run` 分两层钉住（均在 `tests/ling_shu/`）：
+
+| 文件 | 覆盖 |
+|------|------|
+| `test_lingshu_run_e2e.cpp` | 注入内存 IO + 进程内假 SSE 服务器：多轮流式、事件边界结束、退出指令不发请求、流错误恢复与连续失败提示、后端已死结束会话、history 滑窗（`history_sliding_window_configurable` / `history_char_budget_from_caller`）、Bearer 附与不附两态（`bearer_token_sent_as_authorization_header`）、后端错误载荷两形态（`backend_error_payload_reported`：闸门 JSON 字符串 + 裸文本）、Ctrl+C 四用例（上表） |
+| `test_lingshu_run_api.cpp`（T6 新增） | `run_chat_loop` 生产代码 → **真实后端 v1 路由**（`stream_route` + 中继）→ 进程内 llama 桩：`stream_multi_turn_through_backend`（多轮流式、前端 history 逐轮携带、桩收到 llama 端点路径）、`v1_auth_true_requires_bearer`（匿名被拒且不打到 llama）、`backend_reject_surfaces_to_client`（jit=0 拒绝经 SSE 透出） |
+
+进程级端到端（独立端口，非 8765 保护区）由 T9 终查复跑，见检查点。过滤器为等号形式 `--debug_filter=lingshu_run_e2e.interrupt_during_read_line_notifies_and_exits`（空格形式会被当未知参数而跑全部用例）。

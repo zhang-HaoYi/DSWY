@@ -126,6 +126,26 @@
       "platform": "windows"
     },
     {
+      "name": "vulkan-headers",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "vulkan-loader",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "vulkan-validationlayers",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "shaderc",
+      "platform": "linux | windows"
+    },
+    {
+      "name": "spirv-reflect",
+      "platform": "linux | windows"
+    },
+    {
       "name": "quickjs-ng",
       "default-features": false,
       "features": ["libc"]

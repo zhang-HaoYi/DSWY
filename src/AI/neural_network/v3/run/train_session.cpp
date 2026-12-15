@@ -1,0 +1,1979 @@
+// train_session.cpp - T1 训练执行体实现（driver 单形态前向 + plan 反向序）
+//
+// 语义基准：train::TrainRunner(ForwardMode::sequential) 的前向取入序、梯度槽口径与反向
+// 累积顺序。逐条差异只剩梯度缓冲每步清零（见头注）：前向驱动只有单一 driver 形态
+// （调用线程按前向序整节点执行），本类与 TrainRunner 之间不存在两种驱动形态的线程差异。
+//
+// 块内核禁用：本文件只调 plan.operators[i]->forward / forward_multi 整节点执行，不走
+// 执行器的 conv2d 块拆分段；块内核不填 cached_input_ / cached_col_，而 conv2d 的 CPU
+// backward 硬依赖这两个前向缓存，误用会读到旧缓存或失败。训练侧结构性关闭。
+//
+// T8 一期（计算设备）：set_device(RHI) 后按 compile::build_gpu_device_plan 的逐节点路由
+// 把前向投到 forward_device / forward_multi_device，反向投到 run_gpu_backward（算子级
+// GPU 反向 + CPU 边界）。本文件的两条铁律：
+// ① CPU 设备下与改动前逐位相同 —— 全部 GPU 分支的首要判断是 gpu_active_，CPU 时它恒 false，
+//    连 compute_context 都不查；
+// ② 任何 GPU→CPU 回退都落到 node_devices_ 的一行原因与 gpu_stats_ 的一个计数上，并由
+//    write_gpu_diag_csv() 落到独立产物（v3_train_gpu.csv），不静默。
+// 一期不做：fp16 autocast、backward_gpu_tensor 常驻反向（那需要 GPU 梯度路由器与
+// add_gpu 累加，属后续阶段）、命令批（逐 dispatch 提交，故每节点后读回参数梯度合法）。
+
+#include "AI/neural_network/v3/run/train_session.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
+#include "AI/neural_network/core/gemm.h"
+#include "AI/neural_network/core/operator.h"
+#include "AI/neural_network/gpu/compute_io.h"
+#include "AI/neural_network/gpu/gpu_operator.h"
+#include "AI/neural_network/operators/composite_operator.h"
+#include "AI/neural_network/v3/train/train_profile.h"
+#include "rhi/device.h"
+#include "rhi/force_register_all.h"
+
+namespace AI::neural_network::v3::run {
+
+namespace {
+
+constexpr std::size_t kNoGradSlot = static_cast<std::size_t>(-1);
+
+// 与 V1 InferenceEngine::predict 及执行器内联路径同口径：调用线程上的算子内并行提示
+int intraop_hint_threads() noexcept {
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 1;
+    return static_cast<int>(hw);
+}
+
+std::string err(const char* code, const std::string& detail) {
+    return std::string(code) + " " + detail;
+}
+
+// A2 第 2 步：复合算子整节点退回 CPU 前向的判据。c2f/sppf/detect_head 没有
+// backward_gpu_impl，T8 一期的「GPU 前向 + CPU 边界反向」在它们身上拿到不可用缓存，
+// 梯度含 NaN、loss 91.10（CPU 36.2248）。把它们从 GPU 前向路由表排除后，这条链
+// 彻底不存在，前向仍部分走 GPU（conv2d/bn/silu/upsample/pooling 等），结构净减少。
+// 判据按 op_key 而非算子类型名：op_key 与 plan 同源、跨前端稳定。
+bool is_composite_cpu_boundary(const std::string& op_key) {
+    return op_key == "c2f" || op_key == "sppf" || op_key == "detect_head";
+}
+
+// A2 第 3 步：惰性 CPU 镜像白名单。与 gpu_executor::op_gpu_path_never_needs_cpu_input
+// 同源（那些算子成功路径只读 GPU 缓冲，不读 ci.cpu）；白名单外的算子在调 GPU 前必须先
+// 把输入槽的 CPU 镜像物化，保持改前 eager 语义。逐条依据见 gpu_executor.cpp:177 的审计。
+bool op_gpu_path_never_needs_cpu_input(const std::string& op_key) {
+    static const std::set<std::string> kAudited = {
+        "conv2d", "batch_norm", "silu", "dense", "concat", "upsample", "max_pool2d",
+        "c2f", "sppf", "detect_head", "_channel_slice", "_elementwise_add", "conv_bn_silu",
+    };
+    return kAudited.count(op_key) != 0;
+}
+
+// 反向是否走算子级 GPU 反向（MYLIB_V3_TRAIN_GPU_BWD，缺省开；只认 "0"/"1"，
+// 拼写错误不静默换档）。它是 T8 一期的对照档：=0 时整段反向走 CPU 边界形态。
+bool gpu_bwd_enabled() noexcept {
+    static const bool enabled = []() {
+        const char* e = std::getenv("MYLIB_V3_TRAIN_GPU_BWD");
+        if (e == nullptr) return true;
+        const std::string v(e);
+        if (v == "0") return false;
+        return true;
+    }();
+    return enabled;
+}
+
+}  // namespace
+const char* grad_policy_name(GradPolicy p) noexcept {
+    switch (p) {
+        case GradPolicy::clear: return "clear";
+        case GradPolicy::accumulate: return "accumulate";
+    }
+    return "unknown";
+}
+
+// ── 批维栈化的 env 门（缺省 1 = 批化；只认 "0" 关，拼写错误不静默换档）──────────
+// 用途：同一二进制、同一窗口内做前后 A/B 归因。置 0 时走逐样本路径，数值与改动前逐位相同。
+// 为什么每次读 env 而不是 static 缓存一次：A/B 归因要求「同一个进程内」切档（用例与 bench
+// 都靠 _putenv_s 在两次训练之间切换）。缓存一次会让第一次调用之后再也切不动，A/B 变成
+// 假绿。调用点是每批一次（不是每样本），getenv 的开销相对一批前向可忽略。
+bool TrainSession::batch_enabled() noexcept {
+    const char* e = std::getenv("MYLIB_V3_TRAIN_BATCH");
+    if (e == nullptr) return true;
+    const std::string v(e);
+    if (v == "0") return false;
+    return true;
+}
+
+// ── 支持集（A1）─────────────────────────────────────────────────────────────
+// 纪律：只有被对拍证明「N=n 一次调用 ≡ N=1 连续 n 次调用（逐元素位级相同）」的算子键，
+// 才允许把 n 放进它的支持集。证据见 tests/ai/neural_network/v3/test_v3_train_batch.cpp
+// 的参数化矩阵（n ∈ {1,2,3,4,8}），检查点与手册 train.md 记录同一张表。
+//
+// 为什么这些键能原生批执行（每条都有结构性理由）：
+//   conv2d   —— forward/backward 都显式按 dim0 逐样本循环（im2col+GEMM 逐 n），
+//               权重梯度是跨样本累加 total_dw，N=n 与 n 次 N=1 的累加链同序 ⇒ 位级同。
+//   silu     —— 逐元素映射，无归约、无跨样本耦合。
+//   upsample —— nearest 逐元素复制，无归约。
+//   max_pool2d —— argmax 逐 (n,c) 独立，无跨样本耦合。
+//   concat   —— 沿 dim!=0 拼接，dim0 是样本维，逐样本独立。
+// 为什么不进支持集的键：
+//   batch_norm —— 训练态统计是「每通道跨 N×spatial 归约」，N=n 会把 n 个样本混在一起，
+//                 与逐样本统计数值不同（A1 的核心语义要求：BN 必须逐样本统计）。
+//                 故它一律走通用切片回退（n 次 N=1 调用），统计天然逐样本、EMA 次数
+//                 与逐样本前向完全一致。不给共享算子加「按样本统计」模式分支：
+//                 对数值零收益，却给 v1 冻结面增加风险（用户 2026-12-13 裁决）。
+//   c2f / sppf / detect_head —— 内部含 BN 子算子（c2f 有 cv1/cv2/bottleneck 的 BN，
+//                 sppf 有 cv1/cv2 的 BN，detect_head 的 branch_depth=3 分支含 BN），
+//                 整链缓存只保最近一次前向 ⇒ 一律回退，直到对拍逐个证明整链可批。
+//   其它未登记的键（dropout 等）—— 未取证即回退，默认安全侧。
+TrainBatchSupport::TrainBatchSupport() {
+    // 本轮取证范围 = {1,2,3,4,8}（n=3 抓非 2 的幂、n=8 抓 > 生产 batch）。
+    // n > 8 未取证，登记为未覆盖项，不写成「任意 n 都成立」。
+    const std::vector<std::size_t> kN = {1, 2, 3, 4, 8};
+    table_["conv2d"] = kN;
+    table_["silu"] = kN;
+    table_["upsample"] = kN;
+    table_["max_pool2d"] = kN;
+    table_["concat"] = kN;
+    // batch_norm / c2f / sppf / detect_head 故意不入表（空集 ⇒ 恒回退）
+}
+
+bool TrainBatchSupport::supports(const std::string& op_key, std::size_t n) const {
+    auto it = table_.find(op_key);
+    if (it == table_.end()) return false;   // 未登记 = 空集 = 一律回退
+    return std::find(it->second.begin(), it->second.end(), n) != it->second.end();
+}
+
+const std::vector<std::size_t>& TrainBatchSupport::supported_n(const std::string& op_key) const {
+    static const std::vector<std::size_t> kEmpty;
+    auto it = table_.find(op_key);
+    return (it == table_.end()) ? kEmpty : it->second;
+}
+
+std::string TrainBatchSupport::summary() const {
+    std::ostringstream oss;
+    oss << "batch-support:";
+    for (const auto& kv : table_) {
+        oss << " " << kv.first << "={";
+        for (std::size_t i = 0; i < kv.second.size(); ++i) {
+            if (i) oss << ",";
+            oss << kv.second[i];
+        }
+        oss << "}";
+    }
+    oss << " fallback-always={batch_norm,c2f,sppf,detect_head,<unregistered>}"
+        << " covered_n={1,2,3,4,8} uncovered_n=>8";
+    return oss.str();
+}
+
+std::string TrainBatchStats::summary() const {
+    std::ostringstream oss;
+    oss << "batched=" << (batched ? 1 : 0) << " n=" << batch_size
+        << " batch_calls=" << batch_calls
+        << " batch_native_nodes=" << batch_native_nodes
+        << " batch_fallback_nodes=" << batch_fallback_nodes;
+    return oss.str();
+}
+
+std::string TrainSession::batch_support_summary() const { return batch_support_.summary(); }
+
+TrainSession::TrainSession(const train::TrainPlan& plan) : plan_(plan) {
+    init();
+}
+
+TrainSession::~TrainSession() {
+    if (!gpu_diag_csv_.empty() && !node_devices_.empty()) {
+        (void)write_gpu_diag_csv();
+    }
+}
+
+std::string TrainGpuStats::summary() const {
+    std::ostringstream oss;
+    oss << "device=" << (device_ready ? backend : std::string("none"))
+        << " requested=" << (device_requested ? "RHI" : "CPU")
+        << " plan_gpu=" << plan_gpu_nodes << " plan_cpu=" << plan_cpu_nodes
+        << " fwd_gpu=" << fwd_gpu_nodes << " fwd_plan_cpu=" << fwd_cpu_plan_nodes
+        << " fwd_operator_cpu=" << fwd_operator_cpu_nodes
+        << " fwd_gpu_failed=" << fwd_gpu_failed_nodes
+        << " bwd_gpu=" << bwd_gpu_nodes << " bwd_cpu=" << bwd_cpu_nodes
+        << " bwd_no_gpu_impl=" << bwd_no_gpu_impl_nodes
+        << " bwd_plan_cpu=" << bwd_plan_cpu_nodes
+        << " bwd_gpu_failed=" << bwd_gpu_failed_nodes
+        << " bwd_sync_failed=" << bwd_sync_failed_nodes
+        << " up_bytes=" << upload_bytes << " down_bytes=" << download_bytes
+        << " param_resync=" << param_resync_calls << "/" << param_resync_bytes << "B"
+        << " batch_rejected=" << batch_rejected_calls
+        << " lazy_mirror_downloads=" << lazy_mirror_downloads;
+    return oss.str();
+}
+
+// ── 设备建立与逐节点路由（device=RHI 的唯一入口）────────────────────────────
+// 口径照 v1 训练体（examples/model/train/start_training.cpp:59-81 与
+// tests/.../bench_train_baseline.cpp:302-319）：force_register_all → 已初始化则复用 →
+// 否则 initialize(directx12) → 硬校验后端真是 directx12。回退到 GL 时设备虽在，但不是
+// DX12，不得登记为 GPU 训练（一次性确定性错误码，不回退当 GPU 报数）。
+mylib::result<void> TrainSession::set_device(compute::compute_device device) {
+    if (!valid()) {
+        return mylib::result<void>::failure(mylib::error_code::invalid_argument, error_);
+    }
+    if (forward_calls_ != 0) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrDeviceUnavailable, "已跑过前向，不允许再切计算设备"));
+    }
+    if (device == device_ && (device == compute::compute_device::CPU || gpu_active_)) {
+        return mylib::result<void>::success();
+    }
+    device_ = device;
+    gpu_stats_ = TrainGpuStats{};
+    if (device == compute::compute_device::CPU) {
+        gpu_active_ = false;
+        return mylib::result<void>::success();
+    }
+    gpu_stats_.device_requested = true;
+    auto r = route_device();
+    if (!r.ok()) {
+        gpu_active_ = false;
+        return r;
+    }
+    return mylib::result<void>::success();
+}
+
+mylib::result<void> TrainSession::route_device() {
+    auto& ctx = compute::compute_context::instance();
+    rhi::force_register_all();
+    if (!ctx.available()) {
+        if (!ctx.initialize(rhi::backend_type::directx12)) {
+            return mylib::result<void>::failure(
+                mylib::error_code::unavailable,
+                err(kErrDeviceUnavailable,
+                    "compute_context.initialize(directx12) 失败: " + ctx.last_error()));
+        }
+    }
+    if (!ctx.available()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::unavailable,
+            err(kErrDeviceUnavailable,
+                "compute_context 不可用（初始化后仍无设备）: " + ctx.last_error()));
+    }
+    if (ctx.backend() != rhi::backend_type::directx12) {
+        return mylib::result<void>::failure(
+            mylib::error_code::unavailable,
+            err(kErrDeviceUnavailable,
+                std::string("后端不是 directx12（实际 ") + compute::backend_label(ctx.backend()) +
+                    "）⇒ 本会话不得当 GPU 训练登记"));
+    }
+
+    // 逐节点路由（本类自建，形制与 compile::build_gpu_device_plan / gpu_executor 一致）。
+    // 为什么不自接那个函数：它住在 v3 执行器库里，训练库不依赖执行器库（T1 起就不给
+    // 既有 target 追加 DEPENDS）；路由判据只有三条，复制判据比新增跨库依赖更可控。
+    //   ① 设备不是 DX12          ⇒ 整段 CPU（上面已硬失败，走不到这里）
+    //   ② 编译期后端未声明 dx12  ⇒ CPU（plan_backend=…）
+    //   ③ 算子无 GPU 入口        ⇒ CPU（no_gpu_entry）
+    //   ④ 否则                   ⇒ dx12
+    const ExecPlan& p = plan_.plan;
+    rhi::device_info info{};
+    if (ctx.device()) {
+        try {
+            info = ctx.device()->get_device_info();
+        } catch (...) {
+        }
+    }
+    {
+        std::ostringstream oss;
+        oss << "backend=" << compute::backend_label(ctx.backend()) << " adapter=\""
+            << info.device_name << "\""
+            << " cached_adapter=\"" << ctx.device_limits().device_name << "\""
+            << " feature_level=" << info.feature_level
+            << " compute_queue=" << info.compute_queue_count
+            << " ssbo=" << info.max_storage_buffer_size;
+        gpu_stats_.device_summary = oss.str();
+    }
+    gpu_stats_.device_ready = true;
+    gpu_stats_.backend = compute::backend_label(ctx.backend());
+
+    node_devices_.clear();
+    node_devices_.resize(plan_.plan.nodes.size());
+    for (std::size_t i = 0; i < node_devices_.size(); ++i) {
+        node_devices_[i].node = static_cast<int>(i);
+        node_devices_[i].name = plan_.plan.nodes[i].name;
+        node_devices_[i].op_key = plan_.plan.nodes[i].op_key;
+        node_devices_[i].fwd_backend = "-";
+        node_devices_[i].bwd_backend = "-";
+    }
+    route_dx12_.assign(plan_.plan.nodes.size(), 0);
+    route_reason_.assign(plan_.plan.nodes.size(), std::string());
+
+    // 前向区间：路由 + 计数；计划 CPU 的节点把路由原因记进 route_reason_（逐样本落到
+    // node_devices_ 的 fwd_reason 上，见 run_forward_node 尾部）
+    for (std::size_t i = 0; i < forward_nodes_ && i < p.nodes.size(); ++i) {
+        const PlanNode& pn = p.nodes[i];
+        const std::string plan_backend = pn.backend.empty() ? std::string("cpu") : pn.backend;
+        const OperatorBase* op =
+            (i < p.operators.size() && p.operators[i]) ? p.operators[i].get() : nullptr;
+        const bool gpu_entry =
+            op != nullptr && op->supports_gpu() &&
+            dynamic_cast<const gpu::GpuOperator*>(op) != nullptr;
+        if (plan_backend != "dx12") {
+            route_reason_[i] = "plan_backend=" + plan_backend;
+            ++gpu_stats_.plan_cpu_nodes;
+        } else if (!gpu_entry) {
+            route_reason_[i] = "no_gpu_entry";
+            ++gpu_stats_.plan_cpu_nodes;
+        } else if (is_composite_cpu_boundary(pn.op_key)) {
+            // A2 第 2 步：复合算子 no backward_gpu_impl，整节点退回 CPU 前向，
+            // 从源头消除「GPU 前向 + CPU 边界反向」的坏缓存链（NaN 病根）。
+            route_reason_[i] = "composite_cpu_boundary";
+            ++gpu_stats_.plan_cpu_nodes;
+        } else {
+            route_dx12_[i] = 1;
+            ++gpu_stats_.plan_gpu_nodes;
+        }
+    }
+
+    // 逐算子下发设备（路由 dx12 ⇒ RHI；其余显式 CPU，防上一会话遗留的 RHI 标记让
+    // 非计划的 run_gpu_backward 门通过 —— 该入口只看 device_ 与 kernel 支持）
+    for (std::size_t i = 0; i < plan_.plan.nodes.size(); ++i) {
+        auto& op = plan_.plan.operators[i];
+        if (!op) continue;
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
+        if (!gop) continue;
+        gop->set_compute_device((i < route_dx12_.size() && route_dx12_[i])
+                                    ? compute::compute_device::RHI
+                                    : compute::compute_device::CPU);
+    }
+
+    gpu_slots_.clear();
+    gpu_slots_.resize(plan_.plan.values.size());
+    cpu_ready_.assign(plan_.plan.values.size(), 0);
+    gpu_mirror_downloads_ = 0;
+    gpu_active_ = true;
+    weights_uploaded_ = false;
+    note_gpu_transfers();  // 起点快照：本会话的传输字节从这里起算
+    return upload_weights_once();
+}
+
+// 权重编译期一次驻留（等价 v1 warm_prologue_params：version 未变则 0 字节）
+mylib::result<void> TrainSession::upload_weights_once() {
+    if (!gpu_active_ || weights_uploaded_) return mylib::result<void>::success();
+    for (std::size_t i = 0; i < forward_nodes_; ++i) {
+        if (i >= route_dx12_.size() || !route_dx12_[i]) continue;
+        auto& op = plan_.plan.operators[i];
+        if (!op) continue;
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
+        if (!gop) continue;
+        // 失败不在这里判死：算子 forward 内的 ensure 会再试，仍失败则由节点级回退计数
+        gop->warm_prologue_params(LayoutKind::image);
+    }
+    weights_uploaded_ = true;
+    note_gpu_transfers();
+    return mylib::result<void>::success();
+}
+
+// 优化器 step 后的参数重传（v1 机制：按 Parameter::version 判失效，未变则 0 字节）
+mylib::result<void> TrainSession::sync_params_to_gpu() {
+    if (!gpu_active_) return mylib::result<void>::success();
+    ++gpu_stats_.param_resync_calls;
+    const std::uint64_t up0 = AI::neural_network::diagnostics::gpu_bytes_up();
+    for (std::size_t i = 0; i < forward_nodes_; ++i) {
+        if (i >= route_dx12_.size() || !route_dx12_[i]) continue;
+        auto& op = plan_.plan.operators[i];
+        if (!op) continue;
+        auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
+        if (!gop) continue;
+        gop->warm_prologue_params(LayoutKind::image);
+    }
+    const std::uint64_t up1 = AI::neural_network::diagnostics::gpu_bytes_up();
+    gpu_stats_.param_resync_bytes += (up1 - up0);
+    note_gpu_transfers();
+    return mylib::result<void>::success();
+}
+
+// 传输字节只取 compute 侧计数增量（含算子内部自传/自下载，不估算、不重复记账）
+void TrainSession::note_gpu_transfers() {
+    if (!gpu_active_) return;
+    const std::uint64_t up = AI::neural_network::diagnostics::gpu_bytes_up();
+    const std::uint64_t down = AI::neural_network::diagnostics::gpu_bytes_down();
+    if (up >= last_bytes_up_) gpu_stats_.upload_bytes += (up - last_bytes_up_);
+    if (down >= last_bytes_down_) gpu_stats_.download_bytes += (down - last_bytes_down_);
+    last_bytes_up_ = up;
+    last_bytes_down_ = down;
+}
+
+// GPU 结果的 CPU 镜像物化（训练侧的 CPU 边界：值槽恒持一份新鲜 CPU 张量，
+// 反向、损失与 CPU 消费者都读它）。下载失败是硬失败（没有下一档，不静默错值）。
+mylib::result<void> TrainSession::materialize_cpu_mirror(std::size_t value_index,
+                                                         gpu::GpuTensor& g) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.download_from_gpu(g)) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error,
+            err(kErrGpuOutput, "值 " + plan_.plan.values[value_index].name +
+                                  " 的 GPU 结果下载失败: " + ctx.last_error()));
+    }
+    const std::vector<float>& host = g.host_data();
+    std::vector<std::size_t> shape;
+    if (g.has_shape()) shape = g.shape();
+    std::size_t expected = 1;
+    for (std::size_t d : shape) expected *= d;
+    if (shape.empty() || expected != host.size()) shape = {host.size()};
+    slots_[value_index] = Tensor(shape, host);
+    cpu_ready_[value_index] = 1;
+    ++gpu_mirror_downloads_;
+    gpu_stats_.lazy_mirror_downloads = gpu_mirror_downloads_;
+    note_gpu_transfers();
+    return mylib::result<void>::success();
+}
+
+// A2 惰性物化入口：仅当该槽尚无新鲜 CPU 镜像且有 GPU 缓冲时才下载一次。
+// 成功下载后 cpu_ready_[vi]=1；后续 CPU 消费者直接读 slots_[vi]，零重复 D2H。
+mylib::result<void> TrainSession::ensure_cpu_mirror(std::size_t value_index) {
+    if (!gpu_active_ || value_index >= cpu_ready_.size()) {
+        return mylib::result<void>::success();
+    }
+    if (cpu_ready_[value_index]) return mylib::result<void>::success();
+    if (value_index >= gpu_slots_.size() || !gpu_slots_[value_index].has_gpu_buffer()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error,
+            err(kErrGpuOutput, "值 " + plan_.plan.values[value_index].name +
+                                   " 需 CPU 镜像但 GPU 缓冲为空"));
+    }
+    return materialize_cpu_mirror(value_index, gpu_slots_[value_index]);
+}
+
+// 写独立 GPU 诊断产物（v3_train_gpu.csv）。与训练 profile 的 schema 不共用文件名、
+// 不共用表头；只在调用方显式给了路径时写。
+mylib::result<void> TrainSession::write_gpu_diag_csv() {
+    if (gpu_diag_csv_.empty()) return mylib::result<void>::success();
+    std::FILE* f = std::fopen(gpu_diag_csv_.c_str(), "w");
+    if (f == nullptr) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrGpuOutput, "GPU 诊断 CSV 打开失败: " + gpu_diag_csv_));
+    }
+    std::fprintf(f, "kind,node,name,op_key,exec_backend,reason\n");
+    for (const auto& nd : node_devices_) {
+        std::fprintf(f, "fwd,%d,%s,%s,%s,%s\n", nd.node, nd.name.c_str(), nd.op_key.c_str(),
+                     nd.fwd_backend.c_str(), nd.fwd_reason.c_str());
+        std::fprintf(f, "bwd,%d,%s,%s,%s,%s\n", nd.node, nd.name.c_str(), nd.op_key.c_str(),
+                     nd.bwd_backend.c_str(), nd.bwd_reason.c_str());
+    }
+    const TrainGpuStats& s = gpu_stats_;
+    auto row = [&](const char* key, const std::string& value) {
+        std::fprintf(f, "stat,%s,%s\n", key, value.c_str());
+    };
+    row("device_requested", s.device_requested ? "RHI" : "CPU");
+    row("device_ready", s.device_ready ? "true" : "false");
+    row("backend", s.backend);
+    row("device_summary", s.device_summary);
+    row("plan_gpu_nodes", std::to_string(s.plan_gpu_nodes));
+    row("plan_cpu_nodes", std::to_string(s.plan_cpu_nodes));
+    row("fwd_gpu_nodes", std::to_string(s.fwd_gpu_nodes));
+    row("fwd_cpu_plan_nodes", std::to_string(s.fwd_cpu_plan_nodes));
+    row("fwd_operator_cpu_nodes", std::to_string(s.fwd_operator_cpu_nodes));
+    row("fwd_gpu_failed_nodes", std::to_string(s.fwd_gpu_failed_nodes));
+    row("bwd_gpu_nodes", std::to_string(s.bwd_gpu_nodes));
+    row("bwd_cpu_nodes", std::to_string(s.bwd_cpu_nodes));
+    row("bwd_no_gpu_impl_nodes", std::to_string(s.bwd_no_gpu_impl_nodes));
+    row("bwd_plan_cpu_nodes", std::to_string(s.bwd_plan_cpu_nodes));
+    row("bwd_gpu_failed_nodes", std::to_string(s.bwd_gpu_failed_nodes));
+    row("bwd_sync_failed_nodes", std::to_string(s.bwd_sync_failed_nodes));
+    row("upload_bytes", std::to_string(s.upload_bytes));
+    row("download_bytes", std::to_string(s.download_bytes));
+    row("param_resync_calls", std::to_string(s.param_resync_calls));
+    row("param_resync_bytes", std::to_string(s.param_resync_bytes));
+    row("forward_calls", std::to_string(forward_calls_));
+    row("steps", std::to_string(steps_));
+    std::fclose(f);
+    gpu_diag_written_ = true;
+    return mylib::result<void>::success();
+}
+
+// ── 构造期校验（确定性错误码；不抛异常）──────────────────────────────────
+void TrainSession::init() {
+    const ExecPlan& p = plan_.plan;
+    if (p.variant != PlanVariant::train) {
+        error_ = err(kErrNotTrainPlan, "计划不是 train 变体");
+        return;
+    }
+    if (p.nodes.empty() || plan_.forward_node_count == 0 ||
+        plan_.forward_node_count > p.nodes.size()) {
+        error_ = err(kErrNotTrainPlan,
+                     "前向节点数非法（节点数 " + std::to_string(p.nodes.size()) +
+                         "，前向节点数 " + std::to_string(plan_.forward_node_count) + "）");
+        return;
+    }
+    if (p.operators.size() < plan_.forward_node_count) {
+        // train 计划的算子实例只覆盖前向节点（损失节点由损失模块计算，无算子实例）
+        error_ = err(kErrNotTrainPlan,
+                     "计划算子数与前向节点数不符（算子 " + std::to_string(p.operators.size()) +
+                         "，前向节点 " + std::to_string(plan_.forward_node_count) + "）");
+        return;
+    }
+    if (plan_.losses.empty()) {
+        error_ = err(kErrNotTrainPlan, "train 计划没有损失节点");
+        return;
+    }
+    if (p.backward_order.empty()) {
+        error_ = err(kErrNotTrainPlan, "train 计划没有反向序（plan.backward_order 为空）");
+        return;
+    }
+    for (std::size_t i = 0; i < p.values.size(); ++i) value_idx_[p.values[i].name] = i;
+    for (std::size_t i = 0; i < p.nodes.size(); ++i) node_idx_[p.nodes[i].name] = i;
+    slots_.resize(p.values.size());
+    forward_nodes_ = plan_.forward_node_count;
+
+    // ── 梯度槽：唯一来源 = plan.grad_buffers + plan.memory 的 grad/<value> 槽 ──
+    grad_slot_of_value_.assign(p.values.size(), kNoGradSlot);
+    std::map<std::string, const MemorySlot*> mem_slot_of;
+    for (const auto& s : p.memory.slots) mem_slot_of[s.value] = &s;
+    if (plan_.grad_buffers.empty()) {
+        error_ = err(kErrNotTrainPlan, "train 计划没有梯度缓冲（plan.memory 无 grad 槽）");
+        return;
+    }
+    std::size_t arena_floats = 0;
+    for (const auto& gb : plan_.grad_buffers) {
+        auto mit = mem_slot_of.find(gb.value);
+        if (mit == mem_slot_of.end() || mit->second->slot != gb.slot ||
+            mit->second->size_bytes != gb.bytes) {
+            error_ = err(kErrNotTrainPlan,
+                         "梯度缓冲 " + gb.value + " 不在内存计划槽中（槽号/字节不符）");
+            return;
+        }
+        TrainGradSlot v;
+        v.value = gb.value;
+        v.slot = gb.slot;
+        v.bytes = gb.bytes;
+        if (gb.bytes > 0) {
+            v.offset = arena_floats;
+            v.count = static_cast<std::size_t>(gb.bytes) / sizeof(float);
+            arena_floats += v.count;
+        } else {
+            v.dynamic = true;
+        }
+        grad_slots_.push_back(std::move(v));
+    }
+    grad_arena_.assign(arena_floats, 0.0f);
+    dyn_grads_.resize(grad_slots_.size());
+    for (std::size_t i = 0; i < grad_slots_.size(); ++i) {
+        grad_slot_of_name_[grad_slots_[i].value] = i;
+        const std::string& gname = grad_slots_[i].value;
+        if (gname.rfind("grad/", 0) == 0) {
+            auto vit = value_idx_.find(gname.substr(5));
+            if (vit != value_idx_.end()) grad_slot_of_value_[vit->second] = i;
+        }
+    }
+    vgrad_size_.assign(slots_.size(), 0);
+
+    // ── 参数登记（去重：同一 Parameter* 只登一次；名字口径与 TrainRunner 一致）──
+    std::vector<Parameter*> uniq;
+    for (std::size_t i = 0; i < forward_nodes_; ++i) {
+        auto& op = p.operators[i];
+        if (!op) continue;
+        for (auto* prm : op->parameters()) {
+            if (std::find(uniq.begin(), uniq.end(), prm) != uniq.end()) continue;
+            uniq.push_back(prm);
+            params_.push_back(prm);
+            param_names_.push_back(p.nodes[i].name + "/param" + std::to_string(params_.size()));
+        }
+    }
+    if (params_.empty()) {
+        error_ = err(kErrNotTrainPlan, "train 计划没有可训练参数");
+        return;
+    }
+
+    build_dependency();
+}
+
+// ── 前向依赖图：入度种子 + 后继表；缺失生产者/成环在构造期定型 ──────────────
+void TrainSession::build_dependency() {
+    const ExecPlan& p = plan_.plan;
+    indeg_seed_.assign(forward_nodes_, 0);
+    succ_.assign(forward_nodes_, {});
+    std::map<std::string, std::size_t> producer_of;
+    for (std::size_t i = 0; i < forward_nodes_; ++i) {
+        for (const auto& entry : p.nodes[i].outputs) producer_of[entry.second] = i;
+    }
+    for (std::size_t i = 0; i < forward_nodes_; ++i) {
+        for (const auto& entry : p.nodes[i].inputs) {
+            const std::string& vname = entry.second;
+            auto pit = producer_of.find(vname);
+            if (pit != producer_of.end()) {
+                if (pit->second == i) {
+                    error_ = err(kErrDependencyCycle,
+                                 "节点 " + p.nodes[i].name + " 的输入值由自身生产（依赖成环）: " +
+                                     vname);
+                    return;
+                }
+                ++indeg_seed_[i];
+                succ_[pit->second].push_back(i);
+                continue;
+            }
+            if (std::find(p.input_values.begin(), p.input_values.end(), vname) !=
+                p.input_values.end()) {
+                continue;
+            }
+            error_ = err(kErrNoReadyNode, "节点 " + p.nodes[i].name +
+                                              " 的输入值既非图输入也无前向生产者: " + vname);
+            return;
+        }
+    }
+    // Kahn 预检：成环 ⇒ 就绪集提前为空，前向节点跑不完
+    std::vector<int> indeg = indeg_seed_;
+    std::vector<std::size_t> ready;
+    for (std::size_t i = 0; i < forward_nodes_; ++i) {
+        if (indeg[i] == 0) ready.push_back(i);
+    }
+    std::size_t done = 0;
+    while (!ready.empty()) {
+        const std::size_t n = ready.back();
+        ready.pop_back();
+        ++done;
+        for (std::size_t s : succ_[n]) {
+            if (--indeg[s] == 0) ready.push_back(s);
+        }
+    }
+    if (done != forward_nodes_) {
+        error_ = err(kErrDependencyCycle,
+                     "前向依赖成环（就绪集提前为空）：前向节点数 " +
+                         std::to_string(forward_nodes_) + "，可执行 " + std::to_string(done));
+    }
+}
+
+// ── 前向入口：校验 → 清梯度 → 装填图输入 → 顺序驱动 → 标记可反向 ──────────
+mylib::result<void> TrainSession::forward_slots(const std::vector<Tensor>& inputs) {
+    if (!valid()) {
+        return mylib::result<void>::failure(mylib::error_code::invalid_argument, error_);
+    }
+    const ExecPlan& p = plan_.plan;
+    if (inputs.size() != p.input_values.size()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrInputMismatch, "输入张量数 " + std::to_string(inputs.size()) +
+                                       " 与计划输入数 " + std::to_string(p.input_values.size()) +
+                                       " 不匹配"));
+    }
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        auto vit = value_idx_.find(p.input_values[i]);
+        if (vit == value_idx_.end()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrInputMismatch, "计划输入值不在 plan.values 中: " + p.input_values[i]));
+        }
+        // 声明形状 -1 表示符号维（动态轴），不作校验；其余维度必须逐维相等
+        const auto& decl = p.values[vit->second].shape;
+        const auto actual = inputs[i].shape();
+        bool bad = decl.size() != actual.size();
+        for (std::size_t d = 0; !bad && d < decl.size(); ++d) {
+            if (decl[d] < 0) continue;
+            if (static_cast<std::size_t>(decl[d]) != actual[d]) bad = true;
+        }
+        if (bad) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrInputMismatch,
+                    "输入 " + std::to_string(i) + "（" + p.input_values[i] + "）形状与计划不符"));
+        }
+    }
+
+    // 逐样本路由计数：每次前向重置（与 gpu_executor 的逐帧统计同口径）。
+    // 传输字节与参数重传计数是会话累计，不在此清零。
+    if (gpu_active_) {
+        gpu_stats_.fwd_gpu_nodes = 0;
+        gpu_stats_.fwd_cpu_plan_nodes = 0;
+        gpu_stats_.fwd_operator_cpu_nodes = 0;
+        gpu_stats_.fwd_gpu_failed_nodes = 0;
+        for (std::size_t i = 0; i < forward_nodes_ && i < node_devices_.size(); ++i) {
+            node_devices_[i].fwd_backend = "-";
+            node_devices_[i].fwd_reason.clear();
+        }
+    }
+
+    // 逐样本路径：把梯度槽容量复位到计划原样（批化跑过之后不能让 n 倍容量泄漏到逐样本
+    // 语义里——那会让 inject_dpred 的尺寸门与逐样本基线不一致），并清掉批化状态。
+    if (grad_capacity_n_ != 1) {
+        auto cap = set_batch_grad_capacity(1);
+        if (!cap.ok()) return cap;
+    }
+    if (batch_n_ != 1 || batch_stats_.batched) {
+        batch_n_ = 1;
+        batch_stats_.batched = false;
+        batch_stats_.batch_size = 1;
+        node_batch_native_.assign(forward_nodes_, 0);
+        node_batch_reason_.assign(forward_nodes_, std::string());
+    }
+
+    clear_grads();
+    forward_done_ = false;
+    for (auto& s : slots_) s = Tensor();
+    // A2 惰性物化：每轮前向开头镜像新鲜度全部失效（值槽已清空，旧镜像不可复用）。
+    if (gpu_active_) std::fill(cpu_ready_.begin(), cpu_ready_.end(), 0);
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+        auto it = value_idx_.find(p.input_values[i]);
+        if (it == value_idx_.end()) continue;  // 上面已校验，防御性分支
+        slots_[it->second] = inputs[i];
+        // GPU 槽必须失效：本样本的图输入来自数据集，不可复用上一轮同名的驻留缓冲
+        if (gpu_active_ && it->second < gpu_slots_.size()) {
+            gpu_slots_[it->second] = gpu::GpuTensor();
+        }
+    }
+
+    auto r = forward_driver();
+    if (!r.ok()) return r;
+    forward_done_ = true;
+    ++forward_calls_;
+    note_gpu_transfers();
+    return mylib::result<void>::success();
+}
+
+// ── 单节点整节点前向（与 TrainRunner 的 run_node 同口径；块内核结构性禁用）────
+mylib::result<void> TrainSession::run_forward_node(std::size_t ni) {
+    const PlanNode& n = plan_.plan.nodes[ni];
+    auto& op = plan_.plan.operators[ni];
+    if (!op) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, err(kErrExecFailed, "节点 " + n.name + " 无算子实例"));
+    }
+    if (n.outputs.empty()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, err(kErrExecFailed, "节点 " + n.name + " 无输出端口"));
+    }
+    std::vector<Tensor> in;
+    std::vector<std::size_t> inv;  // 与 in 同序的 plan.values 下标（GPU 路由要按值取 GPU 槽）
+    in.reserve(n.inputs.size());
+    inv.reserve(n.inputs.size());
+    for (const auto& entry : n.inputs) {  // map 字典序 = 取入序（与编译期一致）
+        const std::string& vname = entry.second;
+        auto it = value_idx_.find(vname);
+        if (it == value_idx_.end()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrExecFailed, "节点 " + n.name + " 的输入值未知: " + vname));
+        }
+        inv.push_back(it->second);
+        in.push_back(slots_[it->second]);
+    }
+    if (in.empty()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, err(kErrExecFailed, "节点无输入: " + n.name));
+    }
+    // GPU 路由（device=RHI 时）：成功则由本分支写值槽；返回 done=false 表示该节点已按
+    // 确定性原因落 CPU（计数与原因都记在 node_devices_ 上，不静默）。
+    if (gpu_active_ && ni < route_dx12_.size() && route_dx12_[ni]) {
+        bool done = false;
+        auto gr = run_forward_node_gpu(ni, inv, done);
+        if (!gr.ok()) return gr;
+        if (done) return mylib::result<void>::success();
+    }
+    // A2 惰性物化：CPU 消费者（含复合算子整节点回退、GPU 失败的回退节点）执行前，
+    // 把它每个输入槽的 GPU 缓冲按需下载成 CPU 镜像。这是「只在 CPU 真要用时下载」的
+    // 触发点之一，替代 T8 一期的逐节点 eager 镜像。
+    if (gpu_active_) {
+        for (std::size_t k = 0; k < inv.size(); ++k) {
+            auto m = ensure_cpu_mirror(inv[k]);
+            if (!m.ok()) return m;
+            in[k] = slots_[inv[k]];  // 镜像刚物化，取入张量要同步更新
+        }
+    }
+    auto f = (in.size() == 1) ? op->forward(in[0]) : op->forward_multi(in);
+    if (!f.ok()) {
+        return mylib::result<void>::failure(
+            f.error(), err(kErrExecFailed, "节点 [" + n.name + "] forward 失败: " + f.message()));
+    }
+    auto oit = value_idx_.find(n.outputs.begin()->second);
+    if (oit == value_idx_.end()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error,
+            err(kErrExecFailed, "节点 " + n.name + " 的输出值不在 plan.values 中"));
+    }
+    slots_[oit->second] = std::move(f).value();
+    // CPU 产出的值不能留下上一轮的 GPU 缓冲：否则下一个消费者看到 has_gpu_buffer()
+    // 就会拿上一轮同名槽的显存当本轮输入（与 gpu_executor 的别名守卫同一条不变量）
+    if (gpu_active_ && oit->second < gpu_slots_.size()) {
+        gpu_slots_[oit->second] = gpu::GpuTensor();
+    }
+    // CPU 产出即新鲜 CPU 镜像：无需再下载。
+    if (gpu_active_ && oit->second < cpu_ready_.size()) {
+        cpu_ready_[oit->second] = 1;
+    }
+    if (gpu_active_ && ni < node_devices_.size()) {
+        auto& nd = node_devices_[ni];
+        if (nd.fwd_backend == "-") {  // 未进 GPU 分支 ⇒ 本节点走的是 CPU 路径
+            nd.fwd_backend = "cpu";
+            if (nd.fwd_reason.empty()) {
+                nd.fwd_reason = (ni < route_reason_.size() && !route_reason_[ni].empty())
+                                    ? route_reason_[ni]
+                                    : "plan_cpu";
+            }
+            ++gpu_stats_.fwd_cpu_plan_nodes;
+        }
+    }
+    return mylib::result<void>::success();
+}
+
+// ── GPU 前向单节点（路由已在 set_device 定型；本函数只按路由执行并记账）─────────
+// 取入口径与 gpu_executor 的 eager 轨道一致：前层有 GPU 缓冲 ⇒ 共享（零传输，并把新鲜
+// CPU 镜像随 ci.cpu 一起带上，等价 eager 轨道的 cpu_ready）；否则 from_cpu 由算子自传。
+// 投递口径按输入数分流：多输入只能走 forward_multi_device（concat/detect_head 只有它）。
+mylib::result<void> TrainSession::run_forward_node_gpu(std::size_t ni,
+                                                       const std::vector<std::size_t>& inv,
+                                                       bool& done) {
+    done = false;
+    const PlanNode& n = plan_.plan.nodes[ni];
+    auto& op = plan_.plan.operators[ni];
+    TrainNodeDevice& nd = node_devices_[ni];
+    auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
+    if (gop == nullptr) {
+        // 路由表由 node_has_gpu_entry 定型，走到这里说明计划/记账不自洽 ⇒ 按 CPU 记账
+        nd.fwd_backend = "cpu";
+        nd.fwd_reason = "no_gpu_entry";
+        ++gpu_stats_.fwd_cpu_plan_nodes;
+        return mylib::result<void>::success();
+    }
+    // A2 惰性物化：白名单外算子的成功 GPU 路径可能读 ci.cpu，先按需物化输入镜像；
+    // 白名单内算子只读 GPU 缓冲，ci.cpu 仅在该槽已有新鲜镜像时才带（绝不携带陈旧字节）。
+    if (!op_gpu_path_never_needs_cpu_input(n.op_key)) {
+        for (std::size_t k = 0; k < inv.size(); ++k) {
+            auto m = ensure_cpu_mirror(inv[k]);
+            if (!m.ok()) return m;
+        }
+    }
+    std::vector<gpu::ComputeInput> cis;
+    cis.reserve(inv.size());
+    for (std::size_t k = 0; k < inv.size(); ++k) {
+        gpu::GpuTensor& g = gpu_slots_[inv[k]];
+        if (g.has_gpu_buffer()) {
+            gpu::ComputeInput ci = gpu::ComputeInput::from_gpu(g, LayoutKind::image);
+            if (inv[k] < cpu_ready_.size() && cpu_ready_[inv[k]]) ci.cpu = slots_[inv[k]];
+            cis.push_back(std::move(ci));
+        } else {
+            cis.push_back(gpu::ComputeInput::from_cpu(slots_[inv[k]], LayoutKind::image));
+        }
+    }
+
+    mylib::result<gpu::ComputeOutput> out =
+        mylib::result<gpu::ComputeOutput>::failure(mylib::error_code::internal_error, "未执行");
+    bool threw = false;
+    std::string why;
+    try {
+        out = (cis.size() > 1) ? op->forward_multi_device(cis) : op->forward_device(cis[0]);
+    } catch (const std::exception& e) {
+        threw = true;
+        why = std::string("gpu_exception: ") + e.what();
+    } catch (...) {
+        threw = true;
+        why = "gpu_exception: 未知异常";
+    }
+    if (threw) {
+        nd.fwd_backend = "cpu";
+        nd.fwd_reason = why;
+        ++gpu_stats_.fwd_gpu_failed_nodes;
+        return mylib::result<void>::success();
+    }
+    if (!out.ok()) {
+        nd.fwd_backend = "cpu";
+        nd.fwd_reason = "gpu_failure: " + out.message();
+        ++gpu_stats_.fwd_gpu_failed_nodes;
+        return mylib::result<void>::success();
+    }
+    gpu::ComputeOutput& co = out.value();
+    if (!co.has_gpu() && !co.has_cpu()) {
+        nd.fwd_backend = "cpu";
+        nd.fwd_reason = "empty_output";
+        ++gpu_stats_.fwd_gpu_failed_nodes;
+        return mylib::result<void>::success();
+    }
+    auto oit = value_idx_.find(n.outputs.begin()->second);
+    if (oit == value_idx_.end()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error,
+            err(kErrExecFailed, "节点 " + n.name + " 的输出值不在 plan.values 中"));
+    }
+    const std::size_t oidx = oit->second;
+    if (co.has_gpu()) {
+        // 帧数据 = 返回值（不读 gpu_output_cache_）。A2 惰性物化：GPU 结果只驻留
+        // gpu_slots_，不再逐节点下载 CPU 镜像；cpu_ready 清 0 表示本槽尚无新鲜镜像，
+        // 等到「CPU 消费者 / plan.outputs / 反向边界」真正需要时才下载一次。
+        gpu_slots_[oidx] = co.gpu.share_buffer();
+        if (oidx < cpu_ready_.size()) cpu_ready_[oidx] = 0;
+        nd.fwd_backend = "dx12";
+        nd.fwd_reason.clear();
+        ++gpu_stats_.fwd_gpu_nodes;
+    } else {
+        // 算子内部回退（无 GPU 入口 / 设备条件不满足）：结果本就是 CPU 张量，直接接管
+        slots_[oidx] = std::move(co.cpu);
+        if (oidx < cpu_ready_.size()) cpu_ready_[oidx] = 1;
+        gpu_slots_[oidx] = gpu::GpuTensor();
+        nd.fwd_backend = "cpu";
+        nd.fwd_reason = "operator_cpu";
+        ++gpu_stats_.fwd_operator_cpu_nodes;
+    }
+    done = true;
+    return mylib::result<void>::success();
+}
+
+// ── driver：调用线程顺序整节点前向 + 依赖就绪校验 + 每节点 intraop 作用域 ────
+mylib::result<void> TrainSession::forward_driver() {
+    std::vector<int> indeg = indeg_seed_;
+    const int hint = intraop_hint_threads();
+    for (std::size_t i = 0; i < forward_nodes_; ++i) {
+        if (indeg[i] != 0) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrDependencyCycle, "前向节点 " + plan_.plan.nodes[i].name +
+                                             " 在执行序上未就绪（依赖成环或生产者不在前向区间）"));
+        }
+        mylib::result<void> r = mylib::result<void>::success();
+        // T6 训练调试层：逐前向节点墙钟（driver 形态一个节点一个执行单元）
+        V3TPROF_NODE_DECL(fwd_node, "forward", static_cast<int>(i),
+                          plan_.plan.nodes[i].name.c_str());
+        {
+            // 与 V1 predict / 执行器内联路径同口径：调用线程上开算子内并行提示
+            const core::intraop_subtask_scope intraop_hint(hint);
+            r = run_forward_node(i);
+        }
+        V3TPROF_NODE_END(fwd_node, 1, 1, 0);
+        if (!r.ok()) return r;
+        for (std::size_t s : succ_[i]) --indeg[s];
+    }
+    return mylib::result<void>::success();
+}
+
+// ── 梯度槽缓冲访问（静态槽落 arena；动态槽按需缓冲）─────────────────────────
+float* TrainSession::grad_slot_buffer(std::size_t view) {
+    const TrainGradSlot& v = grad_slots_[view];
+    if (v.dynamic) return dyn_grads_[view].empty() ? nullptr : dyn_grads_[view].data();
+    return grad_arena_.empty() ? nullptr : grad_arena_.data() + v.offset;
+}
+
+std::size_t TrainSession::grad_slot_capacity(std::size_t view) const {
+    const TrainGradSlot& v = grad_slots_[view];
+    // 静态槽容量 = 计划元素数 × 当前批容量倍数（逐样本时倍数为 1 = 计划原样）
+    return v.dynamic ? dyn_grads_[view].size() : v.count * grad_capacity_n_;
+}
+
+// 把 g 累加到该 value 的 plan.memory 梯度槽（容量：静态按字节，动态按需扩展）
+bool TrainSession::add_value_grad(std::size_t value_index, const float* data, std::size_t count) {
+    const std::size_t view = grad_slot_of_value_[value_index];
+    if (view == kNoGradSlot) return false;
+    const std::size_t old = vgrad_size_[value_index];
+    if (count > grad_slot_capacity(view)) {
+        if (!grad_slots_[view].dynamic) return false;  // 超过内存计划槽字节数
+        dyn_grads_[view].assign(std::max(old, count), 0.0f);
+    }
+    float* dst = grad_slot_buffer(view);
+    if (dst == nullptr && count != 0) return false;
+    if (count > old) std::memset(dst + old, 0, (count - old) * sizeof(float));
+    for (std::size_t i = 0; i < count; ++i) dst[i] += data[i];
+    vgrad_size_[value_index] = std::max(old, count);
+    return true;
+}
+
+void TrainSession::clear_grads() {
+    std::fill(grad_arena_.begin(), grad_arena_.end(), 0.0f);
+    for (auto& d : dyn_grads_) std::fill(d.begin(), d.end(), 0.0f);
+    // 值梯度「已写长度」口径：批化时容量按 n 放大，但清零后未写长度回到 0
+    vgrad_size_.assign(slots_.size(), 0);
+    last_value_grads_.clear();
+    // 值梯度槽恒清（它们是本步输出梯度）；参数梯度按策略决定（accumulate 时保留，
+    // 由算子 backward 的 add_grad_inplace 原地累积，批末交优化器）。
+    if (grad_policy_ == GradPolicy::clear) {
+        for (auto* p : params_) p->zero_grad();
+    }
+}
+
+const TrainGradSlot* TrainSession::grad_slot(const std::string& value) const {
+    auto it = grad_slot_of_name_.find(value);
+    if (it == grad_slot_of_name_.end()) return nullptr;
+    return &grad_slots_[it->second];
+}
+
+const float* TrainSession::grad_slot_data(const std::string& value) const {
+    auto it = grad_slot_of_name_.find(value);
+    if (it == grad_slot_of_name_.end()) return nullptr;
+    const std::size_t view = it->second;
+    const TrainGradSlot& v = grad_slots_[view];
+    if (v.dynamic) return dyn_grads_[view].empty() ? nullptr : dyn_grads_[view].data();
+    return grad_arena_.empty() ? nullptr : grad_arena_.data() + v.offset;
+}
+
+// ── 对外：只跑前向（诊断/对拍）──────────────────────────────────────────────
+mylib::result<std::vector<Tensor>> TrainSession::forward(const std::vector<Tensor>& inputs) {
+    auto fw = forward_slots(inputs);
+    if (!fw.ok()) {
+        return mylib::result<std::vector<Tensor>>::failure(fw.error(), fw.message());
+    }
+    // A2 惰性物化：plan.outputs 是 CPU 消费者（损失），在帧末统一按需下载一次。
+    if (gpu_active_) {
+        for (const auto& o : plan_.plan.outputs) {
+            auto it = value_idx_.find(o);
+            if (it == value_idx_.end()) continue;
+            auto m = ensure_cpu_mirror(it->second);
+            if (!m.ok()) {
+                return mylib::result<std::vector<Tensor>>::failure(m.error(), m.message());
+            }
+        }
+    }
+    std::vector<Tensor> out;
+    out.reserve(plan_.plan.outputs.size());
+    for (const auto& o : plan_.plan.outputs) {
+        auto it = value_idx_.find(o);
+        if (it == value_idx_.end()) continue;
+        out.push_back(slots_[it->second]);
+    }
+    return mylib::result<std::vector<Tensor>>::success(std::move(out));
+}
+
+// ── 对外：前向 + 注入 dPred + 反向一步 ──────────────────────────────────────
+mylib::result<void> TrainSession::forward_with_grads(
+    const std::vector<Tensor>& inputs,
+    const std::map<std::string, std::vector<float>>& dpreds) {
+    auto fw = forward(inputs);
+    if (!fw.ok()) {
+        return mylib::result<void>::failure(fw.error(), fw.message());
+    }
+    for (const auto& kv : dpreds) {
+        auto r = inject_dpred(kv.first, kv.second);
+        if (!r.ok()) return r;
+    }
+    return backward();
+}
+
+mylib::result<void> TrainSession::inject_dpred(const std::string& value,
+                                               const std::vector<float>& grad) {
+    if (!valid()) {
+        return mylib::result<void>::failure(mylib::error_code::invalid_argument, error_);
+    }
+    if (!forward_done_) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrNoForward, "未先 forward 就注入 dPred: " + value));
+    }
+    auto vit = value_idx_.find(value);
+    if (vit == value_idx_.end()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrBadDpred, "dPred 指向的 value 不在计划中: " + value));
+    }
+    if (grad_slot_of_value_[vit->second] == kNoGradSlot) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrBadDpred, "dPred 指向的 value 无 plan.memory 梯度槽: " + value));
+    }
+    // T2 补充（T1 质量轮遗留项）：静态梯度槽要求注入尺寸精确等于槽容量，超尺寸与
+    // 欠尺寸都给同一个确定性错误码。此前欠尺寸会被 Tensor 形状补零后静默接受，
+    // 一旦上游 dPred 尺寸口径写错，损失与梯度会在无告警的情况下算错。动态轴槽保持
+    // 原口径（首次写入按需分配，容量随用量增长）。
+    {
+        const std::size_t view = grad_slot_of_value_[vit->second];
+        // 静态槽要求注入尺寸精确等于当前槽容量（逐样本 = 计划容量；批化 = 计划容量 × n）。
+        // 超尺寸与欠尺寸都给同一个确定性错误码。
+        const std::size_t expect = grad_slots_[view].dynamic
+                                       ? grad.size()
+                                       : grad_slots_[view].count * grad_capacity_n_;
+        if (!grad_slots_[view].dynamic && grad.size() != expect) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrBadDpred, "dPred 尺寸与梯度槽容量不符: " + value + " 期望 " +
+                                      std::to_string(expect) + " 实际 " +
+                                      std::to_string(grad.size())));
+        }
+    }
+    if (!add_value_grad(vit->second, grad.data(), grad.size())) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrBadDpred, "dPred 数据超过梯度槽字节数: " + value));
+    }
+    last_value_grads_[value] = grad;
+    return mylib::result<void>::success();
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 批维栈化（A1）：批前向 / 批反向 / 支持集 / 通用切片回退
+// ══════════════════════════════════════════════════════════════════════════════
+
+// 沿 dim0 取第 sample 份（NCHW 通用；不改任何算子）。
+// 形状口径（A1 的关键约定，保证回放与逐样本前向拿到完全相同的输入形状）：
+//   · 有批维的激活 [n,C,H,W] ⇒ 取第 s 份得 [1,C,H,W]（保留 dim0 但置 1）。
+//     逐样本前向时下游拿到的正是 [1,C,H,W]，故回放与它逐字一致。
+//   · 无批维的扁平输出 [n*per]（detect_head 的 det 值就是这种）⇒ 切成 [per]。
+Tensor TrainSession::slice_dim0(const Tensor& t, std::size_t sample, std::size_t n) {
+    if (n == 0 || t.size() == 0) return t;
+    const std::size_t per = t.size() / n;
+    if (per * n != t.size()) return Tensor();   // 不能整除 ⇒ 调用方按失败处理
+    std::vector<std::size_t> shape;
+    if (t.ndim() >= 2 && t.dim(0) == n) {
+        shape = t.shape();
+        shape[0] = 1;                            // 保留批维、置 1
+    } else if (t.ndim() == 1) {
+        shape = {per};                           // 扁平输出按元素切
+    } else {
+        shape = t.shape();
+    }
+    Tensor out(shape);
+    std::memcpy(out.data(), t.data() + sample * per, per * sizeof(float));
+    return out;
+}
+
+// 沿 dim0 栈化（NCHW 通用）。
+//   · 各份是 [1,...] ⇒ 沿已有 dim0 拼接成 [n,...]
+//   · 各份是一维扁平 ⇒ 直接串接成 [n*per]
+//   · 其余（如逐样本 3D 图输入 [3,H,W]）⇒ 在最前插入新 dim0 成 [n,3,H,W]
+Tensor TrainSession::stack_dim0(const std::vector<Tensor>& parts) {
+    if (parts.empty()) return Tensor();
+    const std::size_t n = parts.size();
+    const std::size_t per = parts[0].size();
+    for (const auto& p : parts) {
+        if (p.size() != per) return Tensor();    // 形状不一致 ⇒ 调用方按失败处理
+    }
+    std::vector<std::size_t> shape;
+    if (parts[0].ndim() == 1) {
+        shape = {n * per};
+    } else if (parts[0].dim(0) == 1) {
+        shape = parts[0].shape();
+        shape[0] = n;
+    } else {
+        shape = parts[0].shape();
+        shape.insert(shape.begin(), n);
+    }
+    Tensor out(shape);
+    for (std::size_t i = 0; i < n; ++i) {
+        std::memcpy(out.data() + i * per, parts[i].data(), per * sizeof(float));
+    }
+    return out;
+}
+
+// 梯度槽容量按 n 放大 / 缩回（计划按 N=1 编译；批化时值梯度是 N 份之和）。
+// arena 重分配后 offset 不变（每个槽的起始偏移按原 count 累加），只是每槽可用容量 ×n。
+mylib::result<void> TrainSession::set_batch_grad_capacity(std::size_t n) {
+    if (n == grad_capacity_n_) return mylib::result<void>::success();
+    if (n == 0) n = 1;
+    // 重新计算 arena：每个静态槽的容量 = 计划 count × n。
+    // 关键：旧数据的读取偏移必须用「旧布局的 offset」，而旧布局是按旧倍数排的。
+    // 故先在改写 offset 之前把旧偏移与旧长度抄下来，再重排 arena 并回填。
+    struct old_slot {
+        std::size_t off = 0;
+        std::size_t len = 0;
+    };
+    std::vector<old_slot> olds(grad_slots_.size());
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < grad_slots_.size(); ++i) {
+        auto& v = grad_slots_[i];
+        if (v.dynamic) continue;
+        olds[i].off = v.offset;
+        olds[i].len = v.count * grad_capacity_n_;   // 旧布局下该槽的可用长度
+        total += v.count * n;
+    }
+    std::vector<float> old;
+    old.swap(grad_arena_);
+    grad_arena_.assign(total, 0.0f);
+    std::size_t off = 0;
+    for (std::size_t i = 0; i < grad_slots_.size(); ++i) {
+        auto& v = grad_slots_[i];
+        if (v.dynamic) continue;
+        const std::size_t new_count = v.count * n;
+        // 只拷 min(旧可用长度, 新容量) 个元素
+        const std::size_t copy_n = std::min(olds[i].len, new_count);
+        if (!old.empty() && copy_n > 0 && olds[i].off + copy_n <= old.size()) {
+            std::memcpy(grad_arena_.data() + off, old.data() + olds[i].off,
+                        copy_n * sizeof(float));
+        }
+        v.offset = off;
+        off += new_count;
+    }
+    grad_capacity_n_ = n;
+    return mylib::result<void>::success();
+}
+
+// 逐节点批化判定：按 op_key 与 n 查支持集，写 node_batch_native_ / node_batch_reason_
+void TrainSession::decide_batch_nodes(std::size_t n) {
+    node_batch_native_.assign(forward_nodes_, 0);
+    node_batch_reason_.assign(forward_nodes_, std::string());
+    for (std::size_t i = 0; i < forward_nodes_; ++i) {
+        const std::string& key = plan_.plan.nodes[i].op_key;
+        if (n <= 1) {
+            node_batch_native_[i] = 0;
+            node_batch_reason_[i] = "n<=1";
+            continue;
+        }
+        if (batch_support_.supports(key, n)) {
+            node_batch_native_[i] = 1;
+            node_batch_reason_[i].clear();
+        } else {
+            node_batch_native_[i] = 0;
+            const auto& sup = batch_support_.supported_n(key);
+            if (sup.empty()) {
+                node_batch_reason_[i] = "not_in_support_set:" + key;
+            } else {
+                node_batch_reason_[i] = "n_not_in_support_set:" + key + "@n=" + std::to_string(n);
+            }
+        }
+    }
+}
+
+// 收集每个前向节点子树里的 BN（回放前向会重复 EMA，须快照/还原）
+void TrainSession::collect_bns() {
+    node_bns_.assign(forward_nodes_, {});
+    auto walk = [](OperatorBase* op, std::vector<operators::BatchNormOperator*>& out,
+                   auto&& self) -> void {
+        if (!op) return;
+        if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(op)) {
+            out.push_back(bn);
+            return;
+        }
+        if (auto* comp = dynamic_cast<operators::CompositeOperator*>(op)) {
+            for (auto& sub : comp->sub_operators()) self(sub.get(), out, self);
+        }
+    };
+    for (std::size_t i = 0; i < forward_nodes_ && i < plan_.plan.operators.size(); ++i) {
+        walk(plan_.plan.operators[i].get(), node_bns_[i], walk);
+    }
+    bn_mean_snap_.assign(forward_nodes_, {});
+    bn_var_snap_.assign(forward_nodes_, {});
+    bn_count_snap_.assign(forward_nodes_, {});
+}
+
+void TrainSession::snapshot_bns(std::size_t ni) {
+    if (ni >= node_bns_.size()) return;
+    const auto& bns = node_bns_[ni];
+    auto& m = bn_mean_snap_[ni];
+    auto& v = bn_var_snap_[ni];
+    auto& c = bn_count_snap_[ni];
+    m.clear(); v.clear(); c.clear();
+    m.reserve(bns.size()); v.reserve(bns.size()); c.reserve(bns.size());
+    for (auto* bn : bns) {
+        m.push_back(bn->running_mean());
+        v.push_back(bn->running_var());
+        c.push_back(bn->running_update_count());
+    }
+}
+
+void TrainSession::restore_bns(std::size_t ni) {
+    if (ni >= node_bns_.size()) return;
+    const auto& bns = node_bns_[ni];
+    const auto& m = bn_mean_snap_[ni];
+    const auto& v = bn_var_snap_[ni];
+    const auto& c = bn_count_snap_[ni];
+    for (std::size_t i = 0; i < bns.size() && i < m.size(); ++i) {
+        (void)bns[i]->set_running(m[i], v[i]);
+        bns[i]->restore_running_update_count(c[i]);
+    }
+}
+
+// ── 批前向：N 个样本沿 dim0 栈成 [N,...] 注入，跑一遍驱动 ─────────────────────
+mylib::result<std::vector<std::vector<Tensor>>> TrainSession::forward_batch(
+    const std::vector<std::vector<Tensor>>& samples) {
+    if (!valid()) {
+        return mylib::result<std::vector<std::vector<Tensor>>>::failure(
+            mylib::error_code::invalid_argument, error_);
+    }
+    const ExecPlan& p = plan_.plan;
+    const std::size_t n = samples.size();
+    if (n == 0) {
+        return mylib::result<std::vector<std::vector<Tensor>>>::failure(
+            mylib::error_code::invalid_argument, err(kErrInputMismatch, "批样本数为 0"));
+    }
+    // 每样本的输入张量数必须与计划输入数一致
+    for (std::size_t s = 0; s < n; ++s) {
+        if (samples[s].size() != p.input_values.size()) {
+            return mylib::result<std::vector<std::vector<Tensor>>>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrInputMismatch, "样本 " + std::to_string(s) + " 的输入张量数 " +
+                                           std::to_string(samples[s].size()) + " 与计划输入数 " +
+                                           std::to_string(p.input_values.size()) + " 不匹配"));
+        }
+    }
+    // A2 裁定（第 1 步）：device=RHI + 批化 n>1 确定性拒绝（V3TR1022）。
+    // 理由：批化驱动 forward_batch_driver → run_forward_node_batched 只调 CPU
+    // op->forward / forward_multi，从不走 run_forward_node_gpu；若放行就是静默全 CPU，
+    // 且不像 forward_slots 那样重置 gpu_stats_ 前向计数 ⇒ GPU 计数陈旧（看似在跑）。
+    // 接 GPU 分派的替代方案在回退节点边界要重放前向、重建复合算子 CPU 反向缓存，会把
+    // T8 一期的 c2f NaN 病根重新引入（见 train.md §13.15.1）。故选显式拒绝，绝不静默。
+    const bool batched = (n > 1) && batch_enabled();
+    if (batched && gpu_active_) {
+        ++gpu_stats_.batch_rejected_calls;
+        // 拒绝即清零本批的前向/反向计数，避免上一逐样本批的 GPU 计数残留造成假象。
+        gpu_stats_.fwd_gpu_nodes = 0;
+        gpu_stats_.fwd_cpu_plan_nodes = 0;
+        gpu_stats_.fwd_operator_cpu_nodes = 0;
+        gpu_stats_.fwd_gpu_failed_nodes = 0;
+        gpu_stats_.bwd_gpu_nodes = 0;
+        gpu_stats_.bwd_cpu_nodes = 0;
+        gpu_stats_.bwd_no_gpu_impl_nodes = 0;
+        gpu_stats_.bwd_plan_cpu_nodes = 0;
+        gpu_stats_.bwd_gpu_failed_nodes = 0;
+        gpu_stats_.bwd_sync_failed_nodes = 0;
+        return mylib::result<std::vector<std::vector<Tensor>>>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrDeviceBatch,
+                "device=RHI 与批维栈化(n>1)互斥：请把 MYLIB_V3_TRAIN_BATCH=0 走逐样本 GPU 档"));
+    }
+    if (!batched) {
+        std::vector<std::vector<Tensor>> out;
+        out.reserve(n);
+        for (std::size_t s = 0; s < n; ++s) {
+            auto r = forward(samples[s]);
+            if (!r.ok()) {
+                return mylib::result<std::vector<std::vector<Tensor>>>::failure(r.error(),
+                                                                               r.message());
+            }
+            std::vector<Tensor> per;
+            per.reserve(r.value().size());
+            for (auto& t : r.value()) per.push_back(std::move(t));
+            out.push_back(std::move(per));
+        }
+        batch_n_ = n;
+        batch_stats_.batched = false;
+        batch_stats_.batch_size = n;
+        node_batch_native_.assign(forward_nodes_, 0);
+        node_batch_reason_.assign(forward_nodes_, std::string("env:MYLIB_V3_TRAIN_BATCH=0_or_n<=1"));
+        return mylib::result<std::vector<std::vector<Tensor>>>::success(std::move(out));
+    }
+
+    // ── 批化路径 ──
+    // 1) 校验样本间同形（栈化前提）
+    for (std::size_t s = 1; s < n; ++s) {
+        for (std::size_t k = 0; k < samples[s].size(); ++k) {
+            if (samples[s][k].shape() != samples[0][k].shape()) {
+                return mylib::result<std::vector<std::vector<Tensor>>>::failure(
+                    mylib::error_code::invalid_argument,
+                    err(kErrInputMismatch, "批内样本 " + std::to_string(s) + " 的输入 " +
+                                               std::to_string(k) + " 形状与样本 0 不一致"));
+            }
+        }
+    }
+    // 2) 梯度槽容量按 n 放大（值梯度是 N 份之和）
+    auto cap = set_batch_grad_capacity(n);
+    if (!cap.ok()) return mylib::result<std::vector<std::vector<Tensor>>>::failure(cap.error(), cap.message());
+
+    // 3) 逐节点判定 + 计数清零
+    decide_batch_nodes(n);
+    batch_stats_.batched = true;
+    batch_stats_.batch_size = n;
+    batch_stats_.batch_native_nodes = 0;
+    batch_stats_.batch_fallback_nodes = 0;
+    batch_stats_.batch_native.assign(forward_nodes_, 0);
+    batch_stats_.batch_n.assign(forward_nodes_, n);
+    batch_stats_.batch_reason.assign(forward_nodes_, std::string());
+    for (std::size_t i = 0; i < forward_nodes_; ++i) {
+        batch_stats_.batch_native[i] = node_batch_native_[i];
+        batch_stats_.batch_reason[i] = node_batch_reason_[i];
+        if (node_batch_native_[i]) {
+            ++batch_stats_.batch_native_nodes;
+        } else {
+            ++batch_stats_.batch_fallback_nodes;
+        }
+    }
+    if (node_bns_.size() != forward_nodes_) collect_bns();
+
+    // 4) 清梯度 + 装填栈化输入
+    clear_grads();
+    forward_done_ = false;
+    for (auto& s : slots_) s = Tensor();
+    for (std::size_t k = 0; k < p.input_values.size(); ++k) {
+        auto it = value_idx_.find(p.input_values[k]);
+        if (it == value_idx_.end()) continue;
+        std::vector<Tensor> parts;
+        parts.reserve(n);
+        for (std::size_t s = 0; s < n; ++s) parts.push_back(samples[s][k]);
+        slots_[it->second] = stack_dim0(parts);
+        if (gpu_active_ && it->second < gpu_slots_.size()) {
+            gpu_slots_[it->second] = gpu::GpuTensor();
+        }
+    }
+
+    // 5) 批前向驱动
+    auto dr = forward_batch_driver(n);
+    if (!dr.ok()) {
+        return mylib::result<std::vector<std::vector<Tensor>>>::failure(dr.error(), dr.message());
+    }
+    forward_done_ = true;
+    batch_n_ = n;
+    ++forward_calls_;
+    ++batch_stats_.batch_calls;
+    note_gpu_transfers();
+
+    // 6) 逐样本输出切片
+    std::vector<std::vector<Tensor>> out;
+    out.reserve(n);
+    for (std::size_t s = 0; s < n; ++s) {
+        std::vector<Tensor> per;
+        per.reserve(p.outputs.size());
+        for (const auto& o : p.outputs) {
+            auto it = value_idx_.find(o);
+            if (it == value_idx_.end()) continue;
+            per.push_back(slice_dim0(slots_[it->second], s, n));
+        }
+        out.push_back(std::move(per));
+    }
+    return mylib::result<std::vector<std::vector<Tensor>>>::success(std::move(out));
+}
+
+// ── 批前向驱动：与 forward_driver 同序，逐节点按 native/fallback 分派 ─────────
+mylib::result<void> TrainSession::forward_batch_driver(std::size_t n) {
+    std::vector<int> indeg = indeg_seed_;
+    const int hint = intraop_hint_threads();
+    for (std::size_t i = 0; i < forward_nodes_; ++i) {
+        if (indeg[i] != 0) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrDependencyCycle, "前向节点 " + plan_.plan.nodes[i].name +
+                                             " 在执行序上未就绪（依赖成环或生产者不在前向区间）"));
+        }
+        mylib::result<void> r = mylib::result<void>::success();
+        V3TPROF_NODE_DECL(fwd_node, "forward", static_cast<int>(i),
+                          plan_.plan.nodes[i].name.c_str());
+        {
+            const core::intraop_subtask_scope intraop_hint(hint);
+            r = run_forward_node_batched(i, n);
+        }
+        V3TPROF_NODE_END(fwd_node, 1, 1, 0);
+        if (!r.ok()) return r;
+        for (std::size_t s : succ_[i]) --indeg[s];
+    }
+    return mylib::result<void>::success();
+}
+
+// ── 单节点批前向：native 一次整批；fallback 逐样本切片 + 栈回 ────────────────
+mylib::result<void> TrainSession::run_forward_node_batched(std::size_t ni, std::size_t n) {
+    // 防御性不变量：批化驱动永不进入 GPU 路由。forward_batch 已在入口拒绝
+    // device=RHI + n>1；这里再守一道，杜绝任何后续调用点绕过入口导致静默全 CPU。
+    if (gpu_active_ && n > 1) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            err(kErrDeviceBatch, "批前向驱动不得在 device=RHI 下执行（n>1）"));
+    }
+    const PlanNode& node = plan_.plan.nodes[ni];
+    auto& op = plan_.plan.operators[ni];
+    if (!op) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, err(kErrExecFailed, "节点 " + node.name + " 无算子实例"));
+    }
+    if (node.outputs.empty()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, err(kErrExecFailed, "节点 " + node.name + " 无输出端口"));
+    }
+    auto oit = value_idx_.find(node.outputs.begin()->second);
+    if (oit == value_idx_.end()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error,
+            err(kErrExecFailed, "节点 " + node.name + " 的输出值不在 plan.values 中"));
+    }
+    const std::size_t oidx = oit->second;
+
+    // 取入（与 run_forward_node 同序：map 字典序）
+    std::vector<Tensor> in;
+    in.reserve(node.inputs.size());
+    for (const auto& entry : node.inputs) {
+        auto it = value_idx_.find(entry.second);
+        if (it == value_idx_.end()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                err(kErrExecFailed, "节点 " + node.name + " 的输入值未知: " + entry.second));
+        }
+        in.push_back(slots_[it->second]);
+    }
+    if (in.empty()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, err(kErrExecFailed, "节点无输入: " + node.name));
+    }
+
+    if (node_batch_native_[ni]) {
+        // 原生批执行：一次调用拿到 [N,...]
+        auto f = (in.size() == 1) ? op->forward(in[0]) : op->forward_multi(in);
+        if (!f.ok()) {
+            return mylib::result<void>::failure(
+                f.error(), err(kErrExecFailed, "节点 [" + node.name + "] 批 forward 失败: " + f.message()));
+        }
+        slots_[oidx] = std::move(f).value();
+        if (gpu_active_ && oidx < gpu_slots_.size()) gpu_slots_[oidx] = gpu::GpuTensor();
+        return mylib::result<void>::success();
+    }
+
+    // 通用回退：逐样本切片 → 单次调用 → 沿 dim0 栈回
+    std::vector<Tensor> outs;
+    outs.reserve(n);
+    for (std::size_t s = 0; s < n; ++s) {
+        std::vector<Tensor> sin;
+        sin.reserve(in.size());
+        for (const auto& t : in) sin.push_back(slice_dim0(t, s, n));
+        auto f = (sin.size() == 1) ? op->forward(sin[0]) : op->forward_multi(sin);
+        if (!f.ok()) {
+            return mylib::result<void>::failure(
+                f.error(), err(kErrExecFailed, "节点 [" + node.name + "] 回退 forward 失败（样本 " +
+                                                   std::to_string(s) + "）: " + f.message()));
+        }
+        outs.push_back(std::move(f).value());
+    }
+    Tensor st = stack_dim0(outs);
+    if (st.size() == 0) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error,
+            err(kErrExecFailed, "节点 [" + node.name + "] 回退输出栈化失败（各样本输出形状不一致）"));
+    }
+    slots_[oidx] = std::move(st);
+    if (gpu_active_ && oidx < gpu_slots_.size()) gpu_slots_[oidx] = gpu::GpuTensor();
+    return mylib::result<void>::success();
+}
+
+// ── 批反向：与 backward 同序；native 节点一次整批，fallback 节点逐样本回放前向再反向 ──
+// 梯度布局口径（A1 的关键不变量）：
+//   · 中间值梯度按样本栈化保存（[N,...]，与激活同形）。算子反向需要逐样本 dy，
+//     且 conv2d 的 dW 是跨样本累加、累加序与 n 次 N=1 调用完全同序 ⇒ 位级等价。
+//   · 参数梯度（Parameter::grad）由算子内部跨样本累加，本类不额外求和。
+//   · 值梯度槽容量在批化时按 n 放大（见 set_batch_grad_capacity）。
+mylib::result<void> TrainSession::backward_batched() {
+    const ExecPlan& p = plan_.plan;
+    const std::size_t n = batch_n_;
+    const int hint = intraop_hint_threads();
+    for (const auto& node_name : p.backward_order) {
+        auto nit = node_idx_.find(node_name);
+        if (nit == node_idx_.end()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrExecFailed, "反向序节点不在计划中: " + node_name));
+        }
+        const std::size_t ni = nit->second;
+        const PlanNode& node = p.nodes[ni];
+        if (node.outputs.empty()) continue;
+        auto oit = value_idx_.find(node.outputs.begin()->second);
+        if (oit == value_idx_.end()) continue;
+        const std::size_t oidx = oit->second;
+        if (vgrad_size_[oidx] == 0) continue;   // 无梯度贡献 ⇒ 跳过
+        if (ni >= p.operators.size() || !p.operators[ni]) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrExecFailed, "反向节点 " + node.name + " 无算子实例（反向）"));
+        }
+        auto& op = p.operators[ni];
+        const std::size_t ov = grad_slot_of_value_[oidx];
+        if (ov == kNoGradSlot) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrExecFailed, "值 " + node.outputs.begin()->second + " 无 plan.memory 梯度槽"));
+        }
+        const TrainGradSlot& gv = grad_slots_[ov];
+        const float* obuf = gv.dynamic
+                                ? (dyn_grads_[ov].empty() ? nullptr : dyn_grads_[ov].data())
+                                : (grad_arena_.empty() ? nullptr : grad_arena_.data() + gv.offset);
+        if (obuf == nullptr) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrExecFailed, "值 " + node.outputs.begin()->second + " 的梯度槽缓冲为空"));
+        }
+        const std::size_t out_count = vgrad_size_[oidx];
+        // 输出梯度形状：批化时是 [N, 逐样本形状]
+        std::vector<std::size_t> out_shape = slots_[oidx].shape();
+        if (out_shape.empty() || out_count % n != 0) {
+            out_shape = {out_count};
+        }
+        std::vector<Tensor> gin;
+        V3TPROF_NODE_DECL(bwd_node, "backward", static_cast<int>(ni), node.name.c_str());
+        V3TPROF_GRAD_BYTES_DECL(bwd_grad_bytes);
+        {
+            const core::intraop_subtask_scope intraop_hint(hint);
+            if (node_batch_native_[ni]) {
+                // 原生批反向：一次调用，算子内部逐样本累加参数梯度
+                Tensor gout(out_shape, std::vector<float>(obuf, obuf + out_count));
+                if (node.inputs.size() == 1) {
+                    auto r = op->backward(gout);
+                    if (!r.ok()) {
+                        return mylib::result<void>::failure(
+                            r.error(), err(kErrExecFailed, "节点 [" + node.name + "] 批 backward 失败: " + r.message()));
+                    }
+                    gin.push_back(std::move(r).value());
+                } else {
+                    auto r = op->backward_multi(gout);
+                    if (!r.ok()) {
+                        return mylib::result<void>::failure(
+                            r.error(), err(kErrExecFailed, "节点 [" + node.name + "] 批 backward_multi 失败: " + r.message()));
+                    }
+                    gin = std::move(r).value();
+                }
+            } else {
+                // 通用回退：逐样本「回放本节点前向 → 反向」。回放前向会重建算子 cached_*
+                // 并把状态推到「该样本」，这正是算子 backward 需要的前置条件。
+                // 回放会重复 BN 的 running EMA ⇒ 整段回放窗口前后快照/还原，净增 0 次。
+                snapshot_bns(ni);
+                const std::size_t per = out_count / n;
+                std::vector<std::vector<Tensor>> per_gin;
+                per_gin.reserve(n);
+                std::size_t grad_off = 0;   // 整批梯度里该样本那一段的起始元素偏移
+                for (std::size_t s = 0; s < n; ++s) {
+                    // 该样本的输入激活（前向时留在 slots_ 里，按样本切片）
+                    std::vector<Tensor> sin;
+                    sin.reserve(node.inputs.size());
+                    for (const auto& entry : node.inputs) {
+                        auto it = value_idx_.find(entry.second);
+                        if (it == value_idx_.end()) {
+                            return mylib::result<void>::failure(
+                                mylib::error_code::invalid_argument,
+                                err(kErrExecFailed, "节点 " + node.name + " 的输入值未知: " + entry.second));
+                        }
+                        sin.push_back(slice_dim0(slots_[it->second], s, n));
+                    }
+                    auto rf = (sin.size() == 1) ? op->forward(sin[0]) : op->forward_multi(sin);
+                    if (!rf.ok()) {
+                        return mylib::result<void>::failure(
+                            rf.error(), err(kErrExecFailed, "节点 [" + node.name + "] 回放前向失败（样本 " +
+                                                               std::to_string(s) + "）: " + rf.message()));
+                    }
+                    // 该样本梯度的形状必须取「回放前向的实际输出」，不能用整批形状切：
+                    // 算子的反向缓存只对应最近一次（单样本）前向，形状不符会越界。
+                    const std::size_t per_s = rf.value().size();
+                    if (grad_off + per_s > out_count) {
+                        restore_bns(ni);
+                        return mylib::result<void>::failure(
+                            mylib::error_code::internal_error,
+                            err(kErrExecFailed, "节点 [" + node.name + "] 逐样本梯度超出整批梯度长度（样本 " +
+                                                    std::to_string(s) + "）"));
+                    }
+                    Tensor gs(rf.value().shape(),
+                              std::vector<float>(obuf + grad_off, obuf + grad_off + per_s));
+                    grad_off += per_s;
+                    if (node.inputs.size() == 1) {
+                        auto r = op->backward(gs);
+                        if (!r.ok()) {
+                            restore_bns(ni);
+                            return mylib::result<void>::failure(
+                                r.error(), err(kErrExecFailed, "节点 [" + node.name + "] 回退 backward 失败（样本 " +
+                                                                   std::to_string(s) + "）: " + r.message()));
+                        }
+                        per_gin.push_back({std::move(r).value()});
+                    } else {
+                        auto r = op->backward_multi(gs);
+                        if (!r.ok()) {
+                            restore_bns(ni);
+                            return mylib::result<void>::failure(
+                                r.error(), err(kErrExecFailed, "节点 [" + node.name + "] 回退 backward_multi 失败（样本 " +
+                                                                   std::to_string(s) + "）: " + r.message()));
+                        }
+                        per_gin.push_back(std::move(r).value());
+                    }
+                }
+                (void)per;
+                restore_bns(ni);   // 净增 0 次 EMA：统计与计数回到回放前
+                // 逐端口把 n 份样本梯度沿 dim0 栈回，得到该输入的批梯度
+                gin.resize(node.inputs.size());
+                for (std::size_t k = 0; k < node.inputs.size(); ++k) {
+                    std::vector<Tensor> parts;
+                    parts.reserve(n);
+                    for (std::size_t s = 0; s < n; ++s) {
+                        if (k < per_gin[s].size()) parts.push_back(per_gin[s][k]);
+                    }
+                    gin[k] = stack_dim0(parts);
+                    if (gin[k].size() == 0) {
+                        return mylib::result<void>::failure(
+                            mylib::error_code::internal_error,
+                            err(kErrExecFailed, "节点 [" + node.name + "] 输入梯度栈化失败（端口 " +
+                                                    std::to_string(k) + "）"));
+                    }
+                }
+            }
+        }
+        if (node.inputs.size() > 1 && gin.size() != node.inputs.size()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrExecFailed, "节点 [" + node.name + "] 输入梯度数 " + std::to_string(gin.size()) +
+                                        " != 输入端口数 " + std::to_string(node.inputs.size())));
+        }
+        // 输入梯度按端口序加回（map 字典序 = 前向取入序），写回 plan.memory 梯度槽。
+        // 图输入的梯度无人消费（它就是数据集图像），且其计划梯度槽按 N=1 定容；批化时
+        // 栈化梯度是 n 倍大小，写进去会越界。故图输入端口直接跳过——这不改变任何被消费
+        // 的梯度，逐样本路径下同样成立（那里 n=1，本来也只是白写一份没人读的缓冲）。
+        std::size_t k = 0;
+        for (const auto& entry : node.inputs) {
+            const bool is_graph_input =
+                std::find(p.input_values.begin(), p.input_values.end(), entry.second) !=
+                p.input_values.end();
+            if (is_graph_input) {
+                ++k;
+                continue;
+            }
+            auto iit = value_idx_.find(entry.second);
+            if (iit == value_idx_.end()) {
+                ++k;
+                continue;
+            }
+            const auto& gvals = gin[k].values();
+            if (!add_value_grad(iit->second, gvals.data(), gvals.size())) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::internal_error,
+                    err(kErrExecFailed, "值 " + entry.second +
+                                            " 无 plan.memory 梯度槽（或超过槽字节数）"));
+            }
+            ++k;
+        }
+        V3TPROF_GRAD_BYTES_ADD(bwd_grad_bytes, gin);
+        V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
+    }
+
+    // 值梯度快照（批化时按栈化梯度记录，元素数为 n × 逐样本）
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        if (vgrad_size_[i] == 0) continue;
+        const std::size_t view = grad_slot_of_value_[i];
+        if (view == kNoGradSlot) continue;
+        const TrainGradSlot& gv = grad_slots_[view];
+        const float* buf = gv.dynamic
+                               ? (dyn_grads_[view].empty() ? nullptr : dyn_grads_[view].data())
+                               : (grad_arena_.empty() ? nullptr : grad_arena_.data() + gv.offset);
+        if (buf == nullptr) continue;
+        last_value_grads_["grad/" + p.values[i].name] =
+            std::vector<float>(buf, buf + vgrad_size_[i]);
+    }
+
+    forward_done_ = false;
+    ++steps_;
+    note_gpu_transfers();
+    return mylib::result<void>::success();
+}
+
+// ── 反向：严格按 plan.backward_order 逐节点（TAA/累积顺序敏感，不并行）──────
+mylib::result<void> TrainSession::backward() {
+    if (!valid()) {
+        return mylib::result<void>::failure(mylib::error_code::invalid_argument, error_);
+    }
+    if (!forward_done_) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, err(kErrNoForward, "未先 forward 就 backward"));
+    }
+    // 批化路径分派：只有「批前向成功且 n>1」才走批反向
+    if (batch_stats_.batched && batch_n_ > 1) {
+        return backward_batched();
+    }
+    const ExecPlan& p = plan_.plan;
+    const int hint = intraop_hint_threads();
+    // 逐样本反向计数：每次反向重置（同前向口径）
+    if (gpu_active_) {
+        gpu_stats_.bwd_gpu_nodes = 0;
+        gpu_stats_.bwd_cpu_nodes = 0;
+        gpu_stats_.bwd_no_gpu_impl_nodes = 0;
+        gpu_stats_.bwd_plan_cpu_nodes = 0;
+        gpu_stats_.bwd_gpu_failed_nodes = 0;
+        gpu_stats_.bwd_sync_failed_nodes = 0;
+        for (auto& nd : node_devices_) {
+            nd.bwd_backend = "-";
+            nd.bwd_reason.clear();
+        }
+    }
+    for (const auto& node_name : p.backward_order) {
+        auto nit = node_idx_.find(node_name);
+        if (nit == node_idx_.end()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrExecFailed, "反向序节点不在计划中: " + node_name));
+        }
+        const std::size_t ni = nit->second;
+        const PlanNode& n = p.nodes[ni];
+        if (n.outputs.empty()) continue;
+        auto oit = value_idx_.find(n.outputs.begin()->second);
+        if (oit == value_idx_.end()) continue;
+        const std::size_t oidx = oit->second;
+        if (vgrad_size_[oidx] == 0) continue;  // 无梯度贡献 ⇒ 跳过（与 plan 梯度槽口径一致）
+
+        // A2 惰性物化：反向边界是 CPU 消费者之一。本节点前向若走 GPU 且输出未物化，
+        // 这里按需下载一次拿回真实形状（gout 必须按该形状构造，不能用扁平尺寸猜）。
+        if (gpu_active_) {
+            auto m = ensure_cpu_mirror(oidx);
+            if (!m.ok()) {
+                return mylib::result<void>::failure(m.error(), m.message());
+            }
+        }
+        const Tensor& out = slots_[oidx];
+        std::vector<std::size_t> shape = out.shape();
+        if (shape.empty()) shape = {vgrad_size_[oidx]};
+        const std::size_t ov = grad_slot_of_value_[oidx];
+        if (ov == kNoGradSlot) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrExecFailed, "值 " + n.outputs.begin()->second + " 无 plan.memory 梯度槽"));
+        }
+        const TrainGradSlot& gv = grad_slots_[ov];
+        const float* obuf = gv.dynamic
+                                ? (dyn_grads_[ov].empty() ? nullptr : dyn_grads_[ov].data())
+                                : (grad_arena_.empty() ? nullptr
+                                                       : grad_arena_.data() + gv.offset);
+        if (obuf == nullptr) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrExecFailed, "值 " + n.outputs.begin()->second + " 的梯度槽缓冲为空"));
+        }
+        Tensor gout(shape, std::vector<float>(obuf, obuf + vgrad_size_[oidx]));
+        if (ni >= p.operators.size()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrExecFailed, "反向节点 " + n.name + " 超出算子实例数"));
+        }
+        auto& op = p.operators[ni];
+        if (!op) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrExecFailed, "节点 " + n.name + " 无算子实例（反向）"));
+        }
+
+        std::vector<Tensor> gin;
+        // T6 训练调试层：逐反向节点墙钟与该节点写回输入梯度槽的字节数
+        V3TPROF_NODE_DECL(bwd_node, "backward", static_cast<int>(ni), n.name.c_str());
+        V3TPROF_GRAD_BYTES_DECL(bwd_grad_bytes);
+        bool gpu_bwd_done = false;   // 本节点反向已由算子级 GPU 反向完成
+        bool skip_bwd = false;       // 取不回 CPU 反向缓存 ⇒ 跳过该节点（v1 同语义）
+        {
+            // 与 V1 / 执行器内联路径同口径：调用线程上开算子内并行提示
+            const core::intraop_subtask_scope intraop_hint(hint);
+            // ── 算子级 GPU 反向 + CPU 边界（一期形态）──
+            // 入参是 CPU gout、返回值是已下载的 CPU grad_input（run_gpu_backward 契约）。
+            // 参数梯度在核内只写 GPU scratch 成 pending，这里点后立刻 flush 读回累加
+            // （本类不用命令批，flush 不拆批）。多输入节点与无 GPU 反向入口的算子在此
+            // 明确记账后走 CPU：concat/detect_head/c2f/sppf 只有常驻反向，属后续阶段。
+            if (gpu_active_ && ni < route_dx12_.size() && route_dx12_[ni]) {
+                TrainNodeDevice& nd = node_devices_[ni];
+                auto* gop = dynamic_cast<gpu::GpuOperator*>(op.get());
+                if (gop == nullptr) {
+                    nd.bwd_backend = "cpu";
+                    nd.bwd_reason = "no_gpu_entry";
+                    ++gpu_stats_.bwd_no_gpu_impl_nodes;
+                } else if (n.inputs.size() > 1) {
+                    nd.bwd_backend = "cpu";
+                    nd.bwd_reason = "multi_input_cpu_boundary";
+                    ++gpu_stats_.bwd_no_gpu_impl_nodes;
+                } else if (!gpu_bwd_enabled()) {
+                    // 环境开关 MYLIB_V3_TRAIN_GPU_BWD=0：反向整段回到 CPU 边界形态
+                    // （V1 兼容的口径：GPU 前向 + CPU 反向，T8 一期的对照档）
+                    nd.bwd_backend = "cpu";
+                    nd.bwd_reason = "env:MYLIB_V3_TRAIN_GPU_BWD=0";
+                    ++gpu_stats_.bwd_no_gpu_impl_nodes;
+                } else {
+                    auto gb = gop->run_gpu_backward(gout);
+                    if (gb.ok()) {
+                        gin.push_back(std::move(gb).value());
+                        gop->flush_param_grads_to_parameters();
+                        nd.bwd_backend = "dx12";
+                        nd.bwd_reason.clear();
+                        ++gpu_stats_.bwd_gpu_nodes;
+                        gpu_bwd_done = true;
+                    } else {
+                        nd.bwd_backend = "cpu";
+                        nd.bwd_reason = "gpu_backward_failure: " + gb.message();
+                        ++gpu_stats_.bwd_gpu_failed_nodes;
+                        // 丢弃本层 pending，防「GPU 部分成功 + 随后 CPU 再累加」双计
+                        gop->clear_pending_param_grads();
+                    }
+                }
+                if (!gpu_bwd_done) {
+                    // 真回退点：只在确实要跑 CPU 反向时取回一次 CPU 反向缓存
+                    if (!gop->sync_cpu_backward_cache_from_gpu()) {
+                        nd.bwd_backend = "cpu";
+                        nd.bwd_reason += " + sync_cpu_backward_cache_failed(跳过该节点)";
+                        ++gpu_stats_.bwd_sync_failed_nodes;
+                        skip_bwd = true;
+                    }
+                }
+            } else if (gpu_active_) {
+                TrainNodeDevice& nd = node_devices_[ni];
+                nd.bwd_backend = "cpu";
+                nd.bwd_reason = (ni < route_reason_.size() && !route_reason_[ni].empty())
+                                    ? route_reason_[ni]
+                                    : "plan_cpu";
+                ++gpu_stats_.bwd_plan_cpu_nodes;
+            }
+            if (!gpu_bwd_done && !skip_bwd) {
+                if (n.inputs.size() == 1) {
+                    auto r = op->backward(gout);
+                    if (!r.ok()) {
+                        return mylib::result<void>::failure(
+                            r.error(),
+                            err(kErrExecFailed,
+                                "节点 [" + n.name + "] backward 失败: " + r.message()));
+                    }
+                    gin.push_back(std::move(r).value());
+                } else {
+                    auto r = op->backward_multi(gout);
+                    if (!r.ok()) {
+                        return mylib::result<void>::failure(
+                            r.error(),
+                            err(kErrExecFailed,
+                                "节点 [" + n.name + "] backward_multi 失败: " + r.message()));
+                    }
+                    gin = std::move(r).value();
+                    if (gin.size() != n.inputs.size()) {
+                        return mylib::result<void>::failure(
+                            mylib::error_code::internal_error,
+                            err(kErrExecFailed,
+                                "节点 [" + n.name + "] 输入梯度数 " + std::to_string(gin.size()) +
+                                    " != 输入端口数 " + std::to_string(n.inputs.size())));
+                    }
+                }
+                if (gpu_active_ && ni < route_dx12_.size() && route_dx12_[ni]) {
+                    ++gpu_stats_.bwd_cpu_nodes;
+                }
+            }
+        }
+        // 输入梯度按端口序加回（map 字典序 = 前向取入序），写回 plan.memory 梯度槽
+        std::size_t k = 0;
+        for (const auto& entry : n.inputs) {
+            auto iit = value_idx_.find(entry.second);
+            if (iit == value_idx_.end()) {
+                ++k;
+                continue;
+            }
+            const auto& gvals = gin[k].values();
+            if (!add_value_grad(iit->second, gvals.data(), gvals.size())) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::internal_error,
+                    err(kErrExecFailed, "值 " + entry.second +
+                                            " 无 plan.memory 梯度槽（或超过槽字节数）"));
+            }
+            ++k;
+        }
+        V3TPROF_GRAD_BYTES_ADD(bwd_grad_bytes, gin);
+        V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
+    }
+
+    // 值梯度快照：与 TrainRunner 同名同值（注入的 dPred 名已在注入时登记）
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+        if (vgrad_size_[i] == 0) continue;
+        const std::size_t view = grad_slot_of_value_[i];
+        if (view == kNoGradSlot) continue;
+        const TrainGradSlot& gv = grad_slots_[view];
+        const float* buf = gv.dynamic
+                               ? (dyn_grads_[view].empty() ? nullptr : dyn_grads_[view].data())
+                               : (grad_arena_.empty() ? nullptr
+                                                      : grad_arena_.data() + gv.offset);
+        if (buf == nullptr) continue;
+        last_value_grads_["grad/" + p.values[i].name] =
+            std::vector<float>(buf, buf + vgrad_size_[i]);
+    }
+
+    forward_done_ = false;  // 一次 forward 只允许一次 backward（防重复累积）
+    ++steps_;
+    note_gpu_transfers();
+    return mylib::result<void>::success();
+}
+
+std::vector<std::pair<std::string, std::vector<float>>>
+TrainSession::param_grad_snapshot() const {
+    std::vector<std::pair<std::string, std::vector<float>>> out;
+    out.reserve(params_.size());
+    for (std::size_t i = 0; i < params_.size(); ++i) {
+        const auto& g = params_[i]->grad();
+        if (params_[i]->has_grad() && g.size() == params_[i]->value().size()) {
+            out.emplace_back(param_names_[i], std::vector<float>(g.begin(), g.end()));
+        } else {
+            out.emplace_back(param_names_[i],
+                             std::vector<float>(params_[i]->value().size(), 0.0f));
+        }
+    }
+    return out;
+}
+
+}  // namespace AI::neural_network::v3::run

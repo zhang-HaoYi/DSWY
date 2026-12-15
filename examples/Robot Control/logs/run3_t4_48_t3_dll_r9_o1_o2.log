@@ -1,0 +1,35 @@
+# run3_t4_48 T3 门⑭ Debug/Release 产物目录 realsense2 运行库可用性（R9 / 观察项 O1、O2）
+# 探针: %TEMP%\t4img\dllprobe.py（64 位 venv python，LoadLibrary 全路径 + PE 导入表解析）
+# 注意：本会话 pwsh 宿主是 32 位进程（Is64BitProcess=False），Add-Type/LoadLibraryW 一律 err=193（ERROR_BAD_EXE_FORMAT），
+#       故改用 64 位 python 的 ctypes 取证，等价且可靠。
+
+## 探针输出
+python bits 64
+== Debug stereo_camera_node | dlls=realsense2.dll,realsense2d.dll
+   exe imports realsense2: [] | lz4: []
+   realsense2.dll   LOAD FAIL Could not find module 'E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\stereo_camera_node\realsense2.dll' (or one of its dependencies). Try using the full path with constructor syntax. | its imports lz4=['lz4.dll']
+   realsense2d.dll  LOAD FAIL Could not find module 'E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\stereo_camera_node\realsense2d.dll' (or one of its dependencies). Try using the full path with constructor syntax. | its imports lz4=['lz4d.dll']
+== Debug realsense_camera_node | dlls=realsense2.dll,realsense2d.dll,lz4d.dll
+   exe imports realsense2: ['realsense2d.dll'] | lz4: []
+   realsense2.dll   LOAD FAIL Could not find module 'E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense2.dll' (or one of its dependencies). Try using the full path with constructor syntax. | its imports lz4=['lz4.dll']
+   realsense2d.dll  LOAD OK | rs2_create_context=resolved | its imports lz4=['lz4d.dll']
+== Release stereo_camera_node | dlls=realsense2.dll,realsense2d.dll
+   exe imports realsense2: [] | lz4: []
+   realsense2.dll   LOAD FAIL Could not find module 'E:\�ĵ�\work_space\C++\My_lib\build\bin\Release\Robot Control\package\stereo_camera_node\realsense2.dll' (or one of its dependencies). Try using the full path with constructor syntax. | its imports lz4=['lz4.dll']
+   realsense2d.dll  LOAD OK | rs2_create_context=resolved | its imports lz4=['lz4d.dll']
+== Release realsense_camera_node | dlls=realsense2.dll,realsense2d.dll,lz4.dll
+   exe imports realsense2: ['realsense2.dll'] | lz4: []
+   realsense2.dll   LOAD OK | rs2_create_context=resolved | its imports lz4=['lz4.dll']
+   realsense2d.dll  LOAD OK | rs2_create_context=resolved | its imports lz4=['lz4d.dll']
+
+## PE 架构与体积
+所有 realsense2.dll / realsense2d.dll 均为 x64（PE machine=0x8664）；realsense2.dll 4,946,432 B、realsense2d.dll 16,176,640 B、lz4.dll 124,416 B、lz4d.dll 198,656 B。
+
+## 判定
+门⑭ PASS（realsense_camera_node）：Release 目录 realsense2.dll LOAD OK + rs2_create_context resolved；
+                   Debug 目录 realsense2d.dll LOAD OK + rs2_create_context resolved。exe 导入表与运行库一致。
+O1 需修复（仍是缺陷，但已被构建产物修复）：stereo_camera_node 包目录**只有 realsense2.dll/realsense2d.dll 两个惰性副本，缺 lz4.dll/lz4d.dll**，
+   导致 realsense2.dll 在 Release(stereo) 与 Debug(stereo) 均 LOAD FAIL（缺依赖 lz4），Debug(realsense) 的 release 变体 realsense2.dll 亦 FAIL。
+   但 stereo_camera_node.exe 导入表**不含 realsense2**（两个相机包各自静态/动态链接方式不同），故实际运行不受影响。
+O2 需修复（清理项）：stereo_camera_node 包内的 realsense2{,d}.dll 是 12-03 遗留惰性文件，stereo exe 并不导入它们 → 建议从 stereo 包移除或补全依赖。
+

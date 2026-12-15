@@ -66,6 +66,9 @@ struct matcher_report {
     std::string detail;
     std::size_t node_count = 0;
     std::size_t consumed_nodes = 0;
+    // pose 形态的可读诊断（T2）：det-only 图上这些字段保持 0 / false，打印口径不变。
+    bool pose_form = false;                     // 出口 Concat 是否为 3 输入形态
+    std::size_t kpt_segment_absorbed = 0;       // kpt 段吸收的源节点数（预期 50）
 };
 
 // 一个参数张量（库内布局）
@@ -94,6 +97,21 @@ struct matched_detect_head {
     std::size_t dropped_decode_nodes = 0;
 };
 
+// pose 出口第三路（kpt 分支）的识别结果。**只在 pose 形态（出口 Concat 三输入）下有意义**；
+// det-only 图上各字段保持缺省值（pose_head 节点也不会发射）。
+// 口径：坐标在图内已是 letterbox 像素（(2*pred + grid)*stride）、vis 已 sigmoid ⇒
+// decode_folded=true 是契约载体，下游不得再 dfl_decode / 再 sigmoid（方案 C7）。
+struct matched_pose_head {
+    std::size_t kpt_channels = 0;          // 3K（x/y/vis 三通道 × K 点）
+    std::vector<int> kpt_shape;            // {K, 3}
+    std::vector<int> strides;              // 逐尺度 stride（由 Mul 常量实测读出）
+    // 分支结构（C11-④：执行器要能纯由 params 造出自身，故分支深度与逐层通道必须随 IR 走）
+    std::size_t branch_depth = 0;          // 每尺度分支层数（cv4 = CBS×2 + 1×1 尾 ⇒ 3）
+    std::vector<int> cbs_channels;         // 逐尺度逐层输出通道（scale-major 展平，实测 [16,16,9]×3）
+    bool decode_folded = false;            // 图内已解码（true = 不得重复解码）
+    std::size_t absorbed_nodes = 0;        // 吸收的源节点数（cv4 21 + 后段 29 = 50）
+};
+
 // 一个图输入（P1）：真实名字 + 声明顺序 + 直接消费它的内部算子名（= lowering 后的
 // IR 源节点名）。前端据此把每个源节点的 input_00 绑定到正确的图输入值并去重。
 struct matched_graph_input {
@@ -105,6 +123,7 @@ struct matched_network {
     NetworkConfig config;
     std::vector<matched_operator> operators;
     matched_detect_head detect;
+    matched_pose_head pose;
     // 多输出导入：源图输出名（按 ONNX graph 声明序）→ 内部算子名
     std::vector<std::pair<std::string, std::string>> source_outputs;
     // 图输入：按 ONNX graph.input 声明序；真实名字 + 消费者（P1）

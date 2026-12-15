@@ -18,6 +18,7 @@
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/gpu/gpu_operator.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -68,6 +69,24 @@ public:
     // 回退 CPU backward 前递归同步子算子 CPU 反向缓存（GPU 训练前向 → CPU 反向回退）
     bool sync_cpu_backward_cache_from_gpu() override;
 
+    // ── 推理态折权缓存（T6）──
+    // 缓存「折后的 W'/b'」GPU 驻留张量：版本键 = conv weight/bias + bn gamma/beta 的
+    // Parameter::version、BN running mean/var 内容哈希、eps、结构参数（IC/OC/K）、
+    // dtype/layout/后端。键相同 ⇒ 连续 forward 不再重折/重传，分摊掉每帧折权与上传成本。
+    // 数值口径：缓存只复用上一次「同一公式折叠 + 同一上传路径」的结果，与每次重折逐位一致。
+    // 失效：上述任一键成员变化（含 optimizer.step 递增 Parameter::version）即重折；
+    // 绕过 Parameter::dec_inplace/优化器直接改写权重（不 bump version）后必须显式调
+    // invalidate_fold_cache()（与 conv2d/dense 的 invalidate_gpu_param_cache 同纪律）。
+    // T7-fusion-evidence（阻塞2）：上下文世代（compute_context::generation()）已入键
+    // （世代最先混入哈希）⇒ 同后端 shutdown→initialize 后上一世代驻留 buffer 必然
+    // miss ⇒ 重折 + 新设备上传。本钩子仍保留：世代之外的显式失效入口（如绕过
+    // version 的直接改权、测试构造）继续经此走。
+    // 另可用环境变量 MYLIB_CBS_FOLD_CACHE=0 关闭缓存（仅供 A/B 取数，回到每次重折）。
+    void invalidate_fold_cache() { fold_cache_valid_ = false; }
+    bool fold_cache_valid() const { return fold_cache_valid_; }
+    std::uint64_t fold_cache_hits() const { return fold_cache_hits_; }
+    std::uint64_t fold_cache_misses() const { return fold_cache_misses_; }
+
 private:
     // 推理态融合：对卷积输出做 BN+SiLU 单 pass（不产生独立 BN/SiLU 中间张量）
     mylib::result<Tensor> fuse_forward(const Tensor& conv_out);
@@ -82,6 +101,17 @@ private:
     std::shared_ptr<OperatorBase> conv_sub_;   // conv2d 子算子
     std::shared_ptr<OperatorBase> bn_sub_;     // batch_norm 子算子
     std::shared_ptr<OperatorBase> silu_sub_;   // silu 子算子
+
+    // 折权缓存条目：W'/b' 的 GPU 驻留张量（无 host 镜像，仅共享 buffer）
+    struct FoldCacheEntry {
+        gpu::GpuTensor w;
+        gpu::GpuTensor b;
+    };
+    FoldCacheEntry fold_cache_;
+    std::uint64_t fold_cache_key_ = 0;   // 上次折叠对应的版本键
+    bool fold_cache_valid_ = false;      // 缓存是否有效（失效 ≡ 下一前向重折）
+    std::uint64_t fold_cache_hits_ = 0;  // 命中计数（测试自证用：第二次 forward 必须命中）
+    std::uint64_t fold_cache_misses_ = 0;// 重折计数
 };
 
 } // namespace AI::neural_network::operators

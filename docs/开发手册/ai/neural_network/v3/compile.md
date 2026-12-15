@@ -42,9 +42,10 @@
 |---|---|---|
 | `CompileOptions` | include/AI/neural_network/v3/compile/compile.h:50 | 编译选项聚合 |
 | `variant` | include/AI/neural_network/v3/compile/compile.h:51 | 第 8 段：`PlanVariant::infer` / `train` |
-| `thread_budget` | include/AI/neural_network/v3/compile/compile.h:52 | 位图/调度的线程预算；0 = hardware_concurrency，clamp 到 [1,64] |
-| `run_ir_validation` | include/AI/neural_network/v3/compile/compile.h:54 | 前置 `validate(ir, reg)` 开关（缺省开） |
-| `weight_axis_perm` | include/AI/neural_network/v3/compile/compile.h:57 | P2 权重重排声明：op_key → 轴置换；缺省恒等 |
+| `thread_budget` | include/AI/neural_network/v3/compile/compile.h:54 | 位图/调度的线程预算；0 = hardware_concurrency，clamp 到 [1,64] |
+| `run_ir_validation` | include/AI/neural_network/v3/compile/compile.h:56 | 前置 `validate(ir, reg)` 开关（缺省开） |
+| `weight_axis_perm` | include/AI/neural_network/v3/compile/compile.h:59 | P2 权重重排声明：op_key → 轴置换；缺省恒等 |
+| `enable_fusion` | include/AI/neural_network/v3/compile/compile.h:66 | 规则化融合开关，**缺省 `true`**（T9 翻转，原缺省 `false`）。true ⇒ 按注册表 `FusionRule` 折叠（如 office CBS 37→23）并在 `plan.fusions` 记录溯源，供 `bind_frontend_weights` 做三源权重合成；false ⇒ 不跑 P3 融合 pass，未融合 plan 形态与 plan_hash 口径逐字节不变（**显式 false 是退回未融合形态的唯一入口**）。融合规则本身仍只由注册表声明（C6），本开关只决定是否执行该 pass：**注册表未声明融合规则时，开关开与不开的产物逐字节相同** |
 
 ### 2.2 lowering 契约（lower.h）
 
@@ -61,7 +62,9 @@
 | `transpose_axes` | include/AI/neural_network/v3/compile/weight_layout.h:40 | N 维轴置换（perm 为空 = 恒等拷贝） |
 | `bind_weights` | include/AI/neural_network/v3/compile/weight_layout.h:54 | 按算子名把参照算子参数回填进 plan（决策 14，顺序解耦）；BN 另回填 running_mean/running_var（推理统计不在 `parameters()` 槽）。**T9**：`plan.fusions` 非空时按融合溯源取三源算子权重，经注册表 `FusionRule::weight_fold` 合成后回填（不再要求源算子数 == 节点数；失败 V3W1001/1002/1003/1005，见 §5） |
 
-**T9 参数 schema 与 RuleSetVersion**：`ParamSpec` 新增 `snapshot_visible`（include/AI/neural_network/v3/registry/registry.h:42）。`batch_norm.eps`（可选 float64）用 `snapshot_visible=false` 声明（src/AI/neural_network/v3/compile/lower.cpp:171）：它只把 eps 的类型收紧为 float64，**不改变任何既有 IR 的编译结果**，因此不进 `Registry::snapshot()` / RuleSetVersion（src/AI/neural_network/v3/registry/registry.cpp:228）——保住 T2 基线 `plan_hash=dc1972e3b1876bbb`；带 eps 的计划由 `ir_hash` 区分。其余声明式字段照常进快照（C12）。
+**T9 参数 schema 与 RuleSetVersion**：`ParamSpec` 新增 `snapshot_visible`（include/AI/neural_network/v3/registry/registry.h:42）。`batch_norm.eps`（可选 float64）用 `snapshot_visible=false` 声明（src/AI/neural_network/v3/compile/lower.cpp:325）：它只把 eps 的类型收紧为 float64，**不改变任何既有 IR 的编译结果**，因此不进 `Registry::snapshot()` / RuleSetVersion（src/AI/neural_network/v3/registry/registry.cpp:235）——保住 T2 基线 `plan_hash=dc1972e3b1876bbb`；带 eps 的计划由 `ir_hash` 区分。其余声明式字段照常进快照（C12）。
+
+**T9 融合缺省开的第二道门（注册）**：`enable_fusion` 只决定「是否执行融合 pass」，**能不能折**由注册表决定。`ensure_builtin_fusion_rules`（src/AI/neural_network/v3/registry/builtin_rules.cpp:302）**不并入** `ensure_builtin_registered`（src/AI/neural_network/v3/compile/lower.cpp:297 一带）——后者属 `ai_neural_network_v3` 库，前者属 `ai_neural_network_v3_frontend`（src/AI/neural_network/CMakeLists.txt:181），而 frontend `DEPENDS ai_neural_network_v3`（:195）⇒ 并入会形成反向/循环依赖。因此只有**生产装配点**显式注册：`examples/yolov8_demo/run_yolov8.cpp`（demo）与 `tests/ai/neural_network/v3/test_v3_acceptance.cpp`（验收）。实测三条口径（T9 批）：生产装配点 office 37→23 ⇒ demo（budget=32）`994217e5d4df800d` / `rule_set_version=a2065fe544f6ef8f`、验收（`--threads 4`）`f8efbc7059e7284a`；未注册融合规则的纯 IR 口径逐字不变 ⇒ `dc1972e3b1876bbb`（`test_plan_repro`）、`9e329b572655bcbb`（`test_frontend_json` nofuse）、`bb0067336ec62d80`（office onnx-parity 臂）。
 
 ## 3. API 参考
 
@@ -72,9 +75,9 @@ mylib::result<ExecPlan> compile(const Ir& ir,
                                 const CompileOptions& opts = {});
 ```
 
-流程：前置参数有限性扫描 →（可选）`validate()` → P1..P8 → 规范化 Kahn 节点序 → keyed factory 实例化 → 后置结构校验（src/AI/neural_network/v3/compile/compile.cpp:746 起的 `compile()`）。
+流程：前置参数有限性扫描 →（可选）`validate()` → P1..P8 → 规范化 Kahn 节点序 → keyed factory 实例化 → 后置结构校验（src/AI/neural_network/v3/compile/compile.cpp:759 起的 `compile()`）。
 
-lowering 与内置契约登记的实现分别在 src/AI/neural_network/v3/compile/lower.cpp:254（`lower_network_config`）与 src/AI/neural_network/v3/compile/lower.cpp:150（`ensure_builtin_registered`）；多输入端口序比较器 `sort_v1_deps` 与 V1 同款（src/AI/neural_network/v3/compile/lower.cpp:100），规范化 Kahn（就绪集取字典序最小）在 src/AI/neural_network/v3/compile/lower.cpp:111。
+lowering 与内置契约登记的实现分别在 src/AI/neural_network/v3/compile/lower.cpp:448（`lower_network_config`）与 src/AI/neural_network/v3/compile/lower.cpp:297（`ensure_builtin_registered`）；多输入端口序比较器 `sort_v1_deps` 与 V1 同款（src/AI/neural_network/v3/compile/lower.cpp:116），规范化 Kahn（就绪集取字典序最小）在 src/AI/neural_network/v3/compile/lower.cpp:127。
 
 权重回填（编译后调用，权重不进 IR、不进 plan_hash）：
 
@@ -88,19 +91,19 @@ auto rep = compile::bind_weights(plan, src_names, src_ops);  // 失败前缀 V3W
 
 | 符号 | 实现位置 | 说明 |
 |---|---|---|
-| `pass_constant_fold` | src/AI/neural_network/v3/compile/compile.cpp:152 | P1 恒等 BN 消除（gamma=1/beta=0/mean=0/var=1 **且 eps 显式 0** 才位级恒等）+ DFL anchor payload 内联唯一消费者并重编号端口；与权重无关（C12 缓存键安全） |
-| `weight_axis_perm` | src/AI/neural_network/v3/compile/compile.cpp:833 | P2 声明布局写进 plan 节点；实际字节置换由 `bind_weights` 执行，恒等路径逐字节拷贝（C5 逐位对拍） |
-| `pass_fusion` | src/AI/neural_network/v3/compile/compile.cpp:209 | P3 快照枚举 FusionRule + `find_fusion`（决策 18）；链首后继唯一/链中前驱唯一判定；weight_transform 缺省取链首参数（v1 口径） |
-| `materialize_bridges` | src/AI/neural_network/v3/compile/compile.cpp:336 | P4 只物化 IR.bridges 且数量必须相等——本文件不存在任何合成分支（C8） |
-| `plan_topo` | src/AI/neural_network/v3/compile/compile.cpp:363 | 节点+桥的规范化 Kahn（字典序最小就绪集）；环 ⇒ V3C1002 |
-| `derive_bitmap` | src/AI/neural_network/v3/compile/exec_plan.cpp:136 | P5 位图派生（详见 [bitmap.md](./bitmap.md)） |
-| schedule | include/AI/neural_network/v3/compile/exec_plan.h:74 | P6 每节点宽度/块数，直接抄自 bitmap 条目，运行期零启发式 |
-| `plan_memory` | src/AI/neural_network/v3/compile/compile.cpp:447 | P7 生命周期→槽/别名/峰值（详见 [memory_plan.md](./memory_plan.md)） |
+| `pass_constant_fold` | src/AI/neural_network/v3/compile/compile.cpp:153 | P1 恒等 BN 消除（gamma=1/beta=0/mean=0/var=1 **且 eps 显式 0** 才位级恒等）+ DFL anchor payload 内联唯一消费者并重编号端口；与权重无关（C12 缓存键安全） |
+| `weight_axis_perm` | src/AI/neural_network/v3/compile/compile.cpp:846 | P2 声明布局写进 plan 节点；实际字节置换由 `bind_weights` 执行，恒等路径逐字节拷贝（C5 逐位对拍） |
+| `pass_fusion` | src/AI/neural_network/v3/compile/compile.cpp:210 | P3 快照枚举 FusionRule + `find_fusion`（决策 18）；链首后继唯一/链中前驱唯一判定；weight_transform 缺省取链首参数（v1 口径）。**该 pass 仅在 `CompileOptions::enable_fusion=true` 时执行**（**T9 起缺省 true**；显式 false 关闭）；融合节快照自 T9 前置 D 起含 `has_weight_fold`（`src/AI/neural_network/v3/registry/registry.cpp:280`）⇒ RuleSetVersion 随「规则是否带三源权重合成」变化，故**融合计划的 plan_hash 与未融合计划不可互换比较** |
+| `materialize_bridges` | src/AI/neural_network/v3/compile/compile.cpp:337 | P4 只物化 IR.bridges 且数量必须相等——本文件不存在任何合成分支（C8） |
+| `plan_topo` | src/AI/neural_network/v3/compile/compile.cpp:364 | 节点+桥的规范化 Kahn（字典序最小就绪集）；环 ⇒ V3C1002 |
+| `derive_bitmap` | src/AI/neural_network/v3/compile/exec_plan.cpp:147 | P5 位图派生（详见 [bitmap.md](./bitmap.md)） |
+| schedule | include/AI/neural_network/v3/compile/exec_plan.h:187 | P6 每节点宽度/块数，直接抄自 bitmap 条目，运行期零启发式 |
+| `plan_memory` | src/AI/neural_network/v3/compile/compile.cpp:448 | P7 生命周期→槽/别名/峰值（详见 [memory_plan.md](./memory_plan.md)） |
 | `PlanVariant` | include/AI/neural_network/v3/compile/exec_plan.h:32 | P8 train 变体写 `backward_order`（反向节点序），infer 为空；IR 无 mode 字段（C11） |
-| `setup_table` | src/AI/neural_network/v3/compile/compile.cpp:571 | keyed factory：每 op_key 一个 lambda，lambda 内静态类型直调 setup——零 dynamic_cast（决策 19）；silu/upsample/concat 等与 v1 同款「无 setup」；**activation 的参数解析/实例化在 v3 侧工厂 `create_activation_op`（按 IR `type` 实例化 v1 ActivationOperator；leaky_relu 用 v3 局部轻量算子承载 `negative_slope`；非 leaky 带 slope / 未知 type ⇒ V3C1025）**，不调用 v1 ActivationOperator::setup（src/AI/neural_network/v3/compile/compile.cpp:612） |
-| `post_check` | src/AI/neural_network/v3/compile/compile.cpp:643 | 后置校验：端口/拓扑/单输出/算子数/位图版本自检（C5） |
+| `setup_table` | src/AI/neural_network/v3/compile/compile.cpp:576 | keyed factory：每 op_key 一个 lambda，lambda 内静态类型直调 setup——零 dynamic_cast（决策 19）；silu/upsample/concat 等与 v1 同款「无 setup」；**activation 的参数解析/实例化在 v3 侧工厂 `create_activation_op`（按 IR `type` 实例化 v1 ActivationOperator；leaky_relu 用 v3 局部轻量算子承载 `negative_slope`；非 leaky 带 slope / 未知 type ⇒ V3C1025）**，不调用 v1 ActivationOperator::setup（src/AI/neural_network/v3/compile/compile.cpp:612） |
+| `post_check` | src/AI/neural_network/v3/compile/compile.cpp:656 | 后置校验：端口/拓扑/单输出/算子数/位图版本自检（C5） |
 
-内置契约覆盖 op_key：conv2d / batch_norm / silu / max_pool2d / upsample / concat / c2f / sppf / detect_head / conv_bn_silu / dense / activation / dfl_anchor（常量节点，折叠后不进计划）。`activation` 的参数契约（哲学修复轮 M1）：`type`（string，relu/sigmoid/tanh/leaky_relu，缺省 relu）唯一决定数值语义；`negative_slope`（float64，可选）**仅 leaky_relu 生效**（由 v3 局部轻量算子承载；v1 的 leaky 斜率写死 0.01 且 C1 不可改）；非 leaky 携带 slope 或未知 type ⇒ V3C1025。`type` 声明 `snapshot_visible=false`（值随 IR params 进 ir_hash；不进 RuleSetVersion，保 plan_hash 基线）。P8 的变体语义（C11/C4）：**infer 变体的计划在编译末尾把算子置推理态（`set_training(false)`，src/AI/neural_network/v3/compile/compile.cpp:898）**，train 变体保持算子缺省训练态；解释器与执行器都只消费 plan、依赖该语义（BN 用 running 统计归一化，不用 batch 统计）。同一段还把 IR 声明的 `running_mean`/`running_var` 注入 BN 算子（src/AI/neural_network/v3/compile/compile.cpp:916）；而后回填阶段 `bind_weights` 再从参照算子补搬 BN running 统计（这些统计不在 `parameters()` 槽内，只有 gamma/beta 是参数），保证 eval 计划的 BN 用真实统计而非缺省 0/1。**两来源优先级**：IR 参数槽注入（编译期）先发生，`bind_weights` / `bind_frontend_weights`（编译后）后发生并覆盖统计 —— 权重是 running 统计的事实来源，IR 只承载结构参数。IR 若声明统计，必须 `running_mean`/`running_var` **成对**且类型为 `vector<double>`，否则 V3C1018 确定性拒绝（不再静默保持缺省 0/1）。
+内置契约覆盖 op_key：conv2d / batch_norm / silu / max_pool2d / upsample / concat / c2f / sppf / detect_head / conv_bn_silu / dense / activation / dfl_anchor（常量节点，折叠后不进计划）。`activation` 的参数契约（哲学修复轮 M1）：`type`（string，relu/sigmoid/tanh/leaky_relu，缺省 relu）唯一决定数值语义；`negative_slope`（float64，可选）**仅 leaky_relu 生效**（由 v3 局部轻量算子承载；v1 的 leaky 斜率写死 0.01 且 C1 不可改）；非 leaky 携带 slope 或未知 type ⇒ V3C1025。`type` 声明 `snapshot_visible=false`（值随 IR params 进 ir_hash；不进 RuleSetVersion，保 plan_hash 基线）。P8 的变体语义（C11/C4）：**infer 变体的计划在编译末尾把算子置推理态（`set_training(false)`，src/AI/neural_network/v3/compile/compile.cpp:942）**，train 变体保持算子缺省训练态；解释器与执行器都只消费 plan、依赖该语义（BN 用 running 统计归一化，不用 batch 统计）。2026-12-12 修复轮注：	rain::compile_train 的前向计划是「先按 infer 变体编译、再派生 train 计划」，故它派生完计划后显式把前向算子 set_training(true) 反置回训练态（归属见 train.md §13.1）；本段只描述 compile() 自身的行为。同一段还把 IR 声明的 `running_mean`/`running_var` 注入 BN 算子（src/AI/neural_network/v3/compile/compile.cpp:991）；而后回填阶段 `bind_weights` 再从参照算子补搬 BN running 统计（这些统计不在 `parameters()` 槽内，只有 gamma/beta 是参数），保证 eval 计划的 BN 用真实统计而非缺省 0/1。**两来源优先级**：IR 参数槽注入（编译期）先发生，`bind_weights` / `bind_frontend_weights`（编译后）后发生并覆盖统计 —— 权重是 running 统计的事实来源，IR 只承载结构参数。IR 若声明统计，必须 `running_mean`/`running_var` **成对**且类型为 `vector<double>`，否则 V3C1018 确定性拒绝（不再静默保持缺省 0/1）。
 
 ## 5. 错误码
 
@@ -119,17 +122,17 @@ auto rep = compile::bind_weights(plan, src_names, src_ops);  // 失败前缀 V3W
 | `V3C1014` / `V3C1015` / `V3C1016` / `V3C1017` | 1014-1017 | 融合 validate 拒绝 / weight_transform 失败 / 轴置换非法 / 位图版本自检失败 |
 | `V3C1018` | 1018 | BN running 统计注入失败：IR 的 `running_mean`/`running_var` 只声明其一、类型非 `vector<double>`、为空/长度不一致，或与 `num_features` 不符 |
 | `V3C1019` / `V3C1020` | 1019/1020 | T3 JSON 前端解析/搬运失败 / ONNX 文件解析失败（见 [frontend_json.md](./frontend_json.md) / src/AI/neural_network/v3/frontend/onnx/frontend_onnx.cpp:365） |
-| `V3C1021` / `V3C1022` | 1021/1022 | ONNX 识别失败（不支持形态/图输入形态/未识别节点清单，src/AI/neural_network/v3/frontend/onnx/frontend_onnx.cpp:251）/ 前端 IR 规范化失败或缺 onnx_expand 规则（src/AI/neural_network/v3/frontend/onnx/matcher.cpp:2133、src/AI/neural_network/v3/frontend/frontend.cpp:65） |
+| `V3C1021` / `V3C1022` | 1021/1022 | ONNX 识别失败（不支持形态/图输入形态/未识别节点清单，src/AI/neural_network/v3/frontend/onnx/frontend_onnx.cpp:251）/ 前端 IR 规范化失败或缺 onnx_expand 规则（src/AI/neural_network/v3/frontend/onnx/matcher.cpp:2149、src/AI/neural_network/v3/frontend/frontend.cpp:65） |
 | `V3C1023` | 1023 | 任务配置 JSON 解析/应用失败：非对象、缺 `tasks[]`、缺字段、类型不符、文件打不开、head spec 应用失败（src/AI/neural_network/v3/frontend/json/task_config.cpp:86） |
 | `V3C1024` | 1024 | `shared_state` 契约缺失：算子声明 `shared_state=true` 但未给 `shared_state_contract` 并发契约文本（注册期 src/AI/neural_network/v3/registry/registry.cpp 与编译期双重校验；哲学修复轮 R2，方案 §9.3） |
 | `V3C1025` | 1025 | activation 参数契约非法：`type` 未知（支持 relu/sigmoid/tanh/leaky_relu）或非 leaky_relu 携带 `negative_slope`（哲学修复轮 M1；数值由 type 决定，不允许「声明了参数但不使用」） |
-| `V3C1030` | 1030 | 导出：支持面外节点（如 nms；**复合算子自 T12 起以 `com.mylib.v3` 自定义域节点导出，不再走本码**）/ IR 含 bridge / 图输入数 ≠ 1 / IR 无法 canonicalize / IR 无输出（src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:342） |
+| `V3C1030` | 1030 | 导出：支持面外节点（如 nms；**复合算子 c2f/sppf/detect_head 自 T4-A/T4-B1/T4-B2 起全部展开为标准算子子图，不再走本码，导出件里没有 `com.mylib.v3` 节点**）/ IR 含 bridge / 图输入数 ≠ 1 / IR 无法 canonicalize / IR 无输出（src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:342） |
 | `V3C1031` | 1031 | 导出形状推导失败：输入维不足、输出维非正、节点输出无形状、复合算子缺结构参数（src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:418） |
 | `V3C1032` | 1032 | 导出缺权重包 / 权重槽数或元素数与结构不符 / 复合算子权重 initializer 形状与元素数不符（src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:651） |
 | `V3C1033` | 1033 | 导出写盘失败（自研 writer 报错；src/AI/neural_network/v3/frontend/onnx/export_ir.cpp:802） |
-| `V3T1001` / `V3T1002` / `V3T1003` / `V3T1004` / `V3T1005` / `V3T1006` | 多任务 head spec | 参数缺失/类型错（src/AI/neural_network/v3/ir/multitask.cpp:56）、类别→物种映射非法（:155）、作物声明关键点（:139）、kpt 任务无关键点通道（:326）、分支节点缺失/种类不符（:307）、num_classes/reg_max/embed_dim 非法（:116） |
+| `V3T1001` / `V3T1002` / `V3T1003` / `V3T1004` / `V3T1005` / `V3T1006` | 多任务 head spec | 参数缺失/类型错（src/AI/neural_network/v3/ir/multitask.cpp:56）、类别→物种映射非法（:197）、作物声明关键点（:166）、kpt 任务无关键点通道（:415）、分支节点缺失/种类不符（:388）、num_classes/reg_max/embed_dim 非法（:143） |
 | `V3L1001`-`V3L1008` | lowering | 重名 / 参数类型不可迁移 / 无算子 / 无源 / 非算子引用 / 无法确定输出 / 端口超限 / 端口重复 |
-| `V3W1001`-`V3W1004` | 回填 | 源缺同名算子（src/AI/neural_network/v3/frontend/weight_bind.cpp:68）/ 参数个数不等（:80）/ 张量形状或元素数不符（:97）/ 轴置换非法（:108）；**T9 起 `compile::bind_weights`（v1 算子表路线）同样使用该四码**（src/AI/neural_network/v3/compile/weight_layout.cpp:132） |
+| `V3W1001` / `V3W1002` / `V3W1003` / `V3W1004` | 回填 | 源缺同名算子（src/AI/neural_network/v3/frontend/weight_bind.cpp:112）/ 参数个数不等（:199）/ 张量形状或元素数不符（:216）/ 轴置换非法（:227）；**T9 起 `compile::bind_weights`（v1 算子表路线）同样使用该四码**（src/AI/neural_network/v3/compile/weight_layout.cpp:132） |
 | `V3W1005` | 回填（T9 融合） | 融合 plan 未提供注册表 / 规则无 `weight_fold` / 三源权重合成被拒绝（src/AI/neural_network/v3/compile/weight_layout.cpp:167；前端路线同码见 [parity.md](./parity.md) §7.2） |
 
 ## 6. 完整示例
@@ -181,7 +184,7 @@ auto out = interp.forward({input});
 | `cross_process_plan_hash` | tests/ai/neural_network/v3/test_plan_repro.cpp:314 | 跨进程三方同 hash（`--emit-plan-hash` 子进程自写结果文件） |
 | `office_v1_vs_v3_interpreter_memcmp` | tests/ai/neural_network/v3/test_interpreter_vs_v1.cpp:124 | 质量门 1：office @96/@160/@640 位级对拍 |
 
-> P8 的「infer ⇒ eval」代码实现在 src/AI/neural_network/v3/compile/compile.cpp:898（`set_training(false)` 循环），`variant_infer_train_distinct` 只断言变体间 hash/backward_order/cache_key 可区分。
+> P8 的「infer ⇒ eval」代码实现在 src/AI/neural_network/v3/compile/compile.cpp:942（`set_training(false)` 循环），`variant_infer_train_distinct` 只断言变体间 hash/backward_order/cache_key 可区分。
 
 实测（2026-11-14，t2_v3_logs/）：`test_compile_passes` 11/11（T3 新增非缺省 BN running 回填用例）、`test_plan_repro` 4/4、`test_interpreter_vs_v1` 1/1（TOTAL memcmp_fail=0 elems=1312416）；ctest 三测通过（`test_compile_passes` / `test_plan_repro` / `test_interpreter_vs_v1`），另有 t9 定向回归 `test_parallel_inference` 直跑 15/15 PASSED（memcmp_fail=0 elems=204800）。
 
@@ -191,9 +194,9 @@ T2 只交付「编译管线 + ExecPlan + 参考解释器」的结构与确定性
 
 | 边界 | T2 当前行为 | 归属 |
 |---|---|---|
-| 融合后的数值/位级等价 | 融合 pass 只验结构（节点数、链首输入接管、中间 value 清除、plan_hash 可区分）；`conv_bn_silu` vs conv+bn+silu 三连的数值等价**不属 T2 验收** | **T9 已交付**（[parity.md](./parity.md) §6：C2 显式例外 = 良态 `max_abs≤2e-5` 且 `max ULP≤8` + 抵消绝对差门 + 恒等 BN 逐字节；整网口径 §7.3）。`bind_weights` 融合载权同轮打通（本文 §2.3/§5） |
+| 融合后的数值/位级等价 | 融合 pass 只验结构（节点数、链首输入接管、中间 value 清除、plan_hash 可区分）；`conv_bn_silu` vs conv+bn+silu 三连的数值等价**不属 T2 验收** | **T9 已交付**（[parity.md](./parity.md) §6：C2 显式例外 = 良态 `max_abs≤2e-5` 且 `max ULP≤8` + 抵消绝对差门 + 恒等 BN 逐字节；整网口径 §7.3）。`bind_weights` 融合载权同轮打通（本文 §2.3/§5）。**整网口径**：融合 vs 未融合 CPU 对拍**当前批 = `1.90735e-05`**（T9 批实测，恰好 ≤2e-5）；**历史批曾 ≈ `3.81e-5`**（差异元素 60558 口径，T6 BN 循环重写之前的批次值）——两批**跨批不可相减**。两种读数都按「挂账 + 单次豁免」登记（依据与适用范围见 [parity.md](./parity.md) §9.4、[acceptance.md](./acceptance.md) §7）；豁免**只适用整网档**，**逐算子档仍要求位级**（执行器对解释器仍 `memcmp==0`）。**不构成**整网门，也不放宽 C2 单组门 |
 | 解释器执行 `plan.bridges` | T2 参考解释器只执行 `plan.nodes`，**不执行 `plan.bridges`**：桥只物化进计划并登记生命周期，不产生产物值 | T4 执行器接管桥的执行语义；此时执行含桥的图会得到**未定义结果**，或在后置校验处暴露 |
-| 多 detect / 多叶输出的收集序 | 计划节点序与 outputs 收集序用 v3 规范化 Kahn（就绪集取字典序最小，src/AI/neural_network/v3/compile/lower.cpp:365 调用；detect/叶收集见 src/AI/neural_network/v3/compile/lower.cpp:381）；V1 `forward_dag` 按 `operator_names` 序收集，而该序来自 DAGBuilder 的 FIFO Kahn（`std::queue`，src/AI/neural_network/runtime/dag_builder.cpp:397）。**单 detect/单叶无差；多 detect / 多叶时两序可能不同**：V1/V3 按位置 memcmp 会大声失败（不是静默错误），但下游若按位置取 head 会错配 | **T5 前必须解决**：outputs 按名字配对，或复刻 FIFO Kahn |
-| DFL anchor 的数值消费 | P1 内联只把常量写进唯一消费者的 `params["dfl_anchor"]`（src/AI/neural_network/v3/compile/compile.cpp:192）；DetectHeadOperator 目前不读该键（算子目录 grep 零命中）⇒ **T2 仅结构落位**，该参数是死数据 | T5/T6 同步算子消费方，或改走 IR 常量；T3 起依赖该键前必须先落地消费方 |
+| 多 detect / 多叶输出的收集序 | 计划节点序与 outputs 收集序用 v3 规范化 Kahn（就绪集取字典序最小，src/AI/neural_network/v3/compile/lower.cpp:568 调用；detect/叶收集见 src/AI/neural_network/v3/compile/lower.cpp:589）；V1 `forward_dag` 按 `operator_names` 序收集，而该序来自 DAGBuilder 的 FIFO Kahn（`std::queue`，src/AI/neural_network/runtime/dag_builder.cpp:397）。**单 detect/单叶无差；多 detect / 多叶时两序可能不同**：V1/V3 按位置 memcmp 会大声失败（不是静默错误），但下游若按位置取 head 会错配 | **T5 前必须解决**：outputs 按名字配对，或复刻 FIFO Kahn |
+| DFL anchor 的数值消费 | P1 内联只把常量写进唯一消费者的 `params["dfl_anchor"]`（src/AI/neural_network/v3/compile/compile.cpp:196）；DetectHeadOperator 目前不读该键（算子目录 grep 零命中）⇒ **T2 仅结构落位**，该参数是死数据 | T5/T6 同步算子消费方，或改走 IR 常量；T3 起依赖该键前必须先落地消费方 |
 
 补充：T2 解释器不执行桥、融合位级等价属 T9 的同一口径也记在 [exec_plan.md](./exec_plan.md) §9。

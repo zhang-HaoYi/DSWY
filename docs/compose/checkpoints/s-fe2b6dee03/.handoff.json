@@ -1,0 +1,48 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-12-10-lingshu-resource-gate-bugfix.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-fe2b6dee03",
+  "createdAt": "2026-12-10T15:10:07.773Z",
+  "updatedAt": "2026-12-10T15:10:07.773Z",
+  "sessions": [
+    {
+      "label": "s-fe2b6dee03",
+      "id": "session-06a99c8a-6f7a-4d18-9bab-e5abff527a6b",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-12-10T15:10:07.776Z",
+      "lastFrozen": "2026-12-10T15:10:07.773Z",
+      "checkpoints": [
+        {
+          "task": "T1",
+          "name": "probe-hwinfo-hardening",
+          "round": "实现轮",
+          "file": "s-fe2b6dee03__T1-probe-hwinfo-hardening-实现轮.md"
+        },
+        {
+          "task": "T1",
+          "name": "probe-hwinfo-hardening",
+          "round": "质量轮",
+          "file": "s-fe2b6dee03__T1-probe-hwinfo-hardening-质量轮.md"
+        },
+        {
+          "task": "T2",
+          "name": "gate-demand-decision",
+          "round": "实现轮",
+          "file": "s-fe2b6dee03__T2-gate-demand-decision-实现轮.md"
+        }
+      ]
+    }
+  ],
+  "tasks": [
+    "T1",
+    "T2",
+    "T3"
+  ],
+  "files": [
+    "s-fe2b6dee03__T1-probe-hwinfo-hardening-实现轮.md",
+    "s-fe2b6dee03__T1-probe-hwinfo-hardening-质量轮.md",
+    "s-fe2b6dee03__T2-gate-demand-decision-实现轮.md"
+  ]
+}

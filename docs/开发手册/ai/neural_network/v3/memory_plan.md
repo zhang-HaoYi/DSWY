@@ -32,29 +32,29 @@
 
 | 类型/字段 | 定义位置 | 含义 |
 |---|---|---|
-| `MemorySlot` | include/AI/neural_network/v3/compile/exec_plan.h:100 | 每 value 一条记录（按 value 名升序） |
-| `size_bytes` | include/AI/neural_network/v3/compile/exec_plan.h:103 | 已知尺寸字节数；未知 = 0 且 dynamic |
-| `dynamic` | include/AI/neural_network/v3/compile/exec_plan.h:104 | 动态轴标记（执行期分配） |
-| `first_step` | include/AI/neural_network/v3/compile/exec_plan.h:105 | 定义步 = 生产者节点下标；图输入 = -1 |
-| `last_step` | include/AI/neural_network/v3/compile/exec_plan.h:106 | 最后使用步 = 末端消费者下标（输出值 = 末步） |
-| `MemoryPlan` | include/AI/neural_network/v3/compile/exec_plan.h:109 | slots[] / aliases[] / peak / arena 聚合 |
-| `aliases` | include/AI/neural_network/v3/compile/exec_plan.h:111 | 复用同一槽的 (value, slot) 记录 |
-| `peak_bytes` | include/AI/neural_network/v3/compile/exec_plan.h:112 | 已知尺寸值的最大同时存活字节 |
-| `arena_bytes` | include/AI/neural_network/v3/compile/exec_plan.h:113 | 槽尺寸之和（动态槽按 0 计） |
+| `MemorySlot` | include/AI/neural_network/v3/compile/exec_plan.h:152 | 每 value 一条记录（按 value 名升序） |
+| `size_bytes` | include/AI/neural_network/v3/compile/exec_plan.h:155 | 已知尺寸字节数；未知 = 0 且 dynamic |
+| `dynamic` | include/AI/neural_network/v3/compile/exec_plan.h:156 | 动态轴标记（执行期分配） |
+| `first_step` | include/AI/neural_network/v3/compile/exec_plan.h:157 | 定义步 = 生产者节点下标；图输入 = -1 |
+| `last_step` | include/AI/neural_network/v3/compile/exec_plan.h:158 | 最后使用步 = 末端消费者下标（输出值 = 末步） |
+| `MemoryPlan` | include/AI/neural_network/v3/compile/exec_plan.h:161 | slots[] / aliases[] / peak / arena 聚合 |
+| `aliases` | include/AI/neural_network/v3/compile/exec_plan.h:163 | 复用同一槽的 (value, slot) 记录 |
+| `peak_bytes` | include/AI/neural_network/v3/compile/exec_plan.h:164 | 已知尺寸值的最大同时存活字节 |
+| `arena_bytes` | include/AI/neural_network/v3/compile/exec_plan.h:165 | 槽尺寸之和（动态槽按 0 计） |
 
 ## 3. 生命周期与槽分配算法
 
-实现 src/AI/neural_network/v3/compile/compile.cpp:447 的 `plan_memory`，五步、全整数：
+实现 src/AI/neural_network/v3/compile/compile.cpp:448 的 `plan_memory`，五步、全整数：
 
 1. **步位**：`step_of[node] = 计划节点下标`；节点产出值 first_step = 该下标；图输入（producer 为空）= -1；桥产出值（不进 nodes）落到首个消费者步。
 2. **末用**：last_step = 消费者下标最大值；无消费者（图输出）= 计划末步；`last < first` 时收敛到 first。
-3. **尺寸**：`value_bytes`（src/AI/neural_network/v3/compile/compile.cpp:421）= 各维乘积 × `dtype_bytes`（src/AI/neural_network/v3/compile/compile.cpp:424，f32=4/f16=2/i32=4/i64=8/u8=1/boolean=1）；任一维 < 0 或形状为空 ⇒ 未知（-1）。
+3. **尺寸**：`value_bytes`（src/AI/neural_network/v3/compile/compile.cpp:438）= 各维乘积 × `dtype_bytes`（src/AI/neural_network/v3/compile/compile.cpp:425，f32=4/f16=2/i32=4/i64=8/u8=1/boolean=1）；任一维 < 0 或形状为空 ⇒ 未知（-1）。
 4. **分配序**：按 (first_step, value 名) 升序——同步长时按名定序，跨进程确定。
 5. **槽选择**：已知尺寸值优先复用「同尺寸且 `occupied_until < first_step`」的最低槽号；无则开新槽。动态值恒开独立槽（不参与复用与核算）。
 
 ## 4. 峰值、别名与动态轴
 
-- **峰值**：对 step ∈ [-1, N-1] 逐步累加存活已知尺寸值取最大（src/AI/neural_network/v3/compile/compile.cpp:531 起）。
+- **峰值**：对 step ∈ [-1, N-1] 逐步累加存活已知尺寸值取最大（src/AI/neural_network/v3/compile/compile.cpp:548 起）。
 - **别名**：复用发生时登记 `aliases`——同槽即别名，槽尺寸 = 占用者同尺寸（构造保证），故 `arena_bytes ≥ peak_bytes` 恒成立。
 - **别名安全边界（2026-11-15 T4 修复轮补记）**：编译期的复用条件只是**步号**不重叠（`occupied_until < first_step`），它保证「前占用者的最后使用步在数值上早于新生产者的定义步」，但**不保证**执行序不重叠——独立分支节点可以合法地取到更大的步号并与之并行执行。因此执行器 `Session::init` 对每条别名做**依赖可达性校验**（新生产者必须传递依赖前一占用者最后消费者，否则 `V3R1014` 拒绝，见 [executor.md](./executor.md) §6/§9）。office 单链图全部别名通过；T5 多分支图上线前必须由编译 pass 同步保证别名只在依赖路径上复用（或引入读者计数），不能只依赖本条步号规则。
 - **动态轴**：`dynamic=true` 的值不计入 peak/arena（按 0 计），执行期分配——这是方案 §2「执行期不自行分配（除动态轴）」的登记面。
@@ -62,7 +62,7 @@
 
 ## 5. API 参考
 
-`plan_memory` 是编译管线 P7 的内部段（src/AI/neural_network/v3/compile/compile.cpp:447），经 `compile()` 填充 `ExecPlan::memory`；执行侧只读 `plan.memory` 字段（include/AI/neural_network/v3/compile/exec_plan.h:109）。尺寸口径复用 IR value 的 `shape`/`dtype`（见 [ir.md](./ir.md)），lowering 未做形状传播时全部按动态登记（T3 前端补齐形状）。
+`plan_memory` 是编译管线 P7 的内部段（src/AI/neural_network/v3/compile/compile.cpp:448），经 `compile()` 填充 `ExecPlan::memory`；执行侧只读 `plan.memory` 字段（include/AI/neural_network/v3/compile/exec_plan.h:188）。尺寸口径复用 IR value 的 `shape`/`dtype`（见 [ir.md](./ir.md)），lowering 未做形状传播时全部按动态登记（T3 前端补齐形状）。
 
 ## 6. 完整示例
 

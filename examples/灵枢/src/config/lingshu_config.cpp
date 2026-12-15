@@ -24,7 +24,62 @@ namespace lingshu {
 namespace {
 
 /// 写入键白名单（T9 裁定 + T4 扩展）：models 是 models_dir 的写入别名，先归一再校验
-const char* const k_config_keys[] = {"port", "models_dir"};
+/// T3 外部内存调控键：external_memory_control / external_memory_base_url /
+/// external_memory_timeout_ms / external_callback_token 写入走通用校验（见 validate_external_value）
+const char* const k_config_keys[] = {
+    "port", "models_dir",
+    "external_memory_control", "external_memory_base_url",
+    "external_memory_timeout_ms", "external_callback_token",
+};
+
+/// T5 v1 API 键的静态键表（--show / 校验共用，与运行参数键面分离）
+const char* const k_v1_config_keys[] = {
+    "jit", "model_ttl", "cache_ttl", "v1_auth",
+};
+
+/// T3 外部内存调控键的静态键表（--show / 校验共用，避免多处硬编码）
+const char* const k_external_config_keys[] = {
+    "external_memory_control", "external_memory_base_url",
+    "external_memory_timeout_ms", "external_callback_token",
+};
+
+/// T4 资源预算键的静态键表（与运行参数键面分离，不进 runtime_param_defaults）
+/// 两键互为正交：kv_cache_budget_bytes 超限硬拒绝、context_budget_tokens 超限钳制
+const char* const k_budget_config_keys[] = {
+    "kv_cache_budget_bytes", "context_budget_tokens",
+};
+
+/// T4 资源预算键判定（与外部键同构，避免多处硬编码）
+bool is_budget_config_key(const std::string& key) {
+    for (const char* allowed : k_budget_config_keys) {
+        if (key == allowed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// T4 资源预算键形态校验：正整数（0 不写入，代表「不设限」由缺省表达）
+/// 大值口径：kv_cache_budget_bytes 允许 > 2GiB，必须用 long long 而非 int 判界
+bool validate_budget_value(const std::string& key, const std::string& text,
+                           std::string& error) {
+    long long parsed = 0;
+    try {
+        std::size_t pos = 0;
+        parsed = std::stoll(text, &pos, 10);
+        if (pos != text.size() || parsed < 1) {
+            throw std::invalid_argument("invalid");
+        }
+    } catch (...) {
+        error = key + " 值须为正整数（收到 " + text + "；0 表示不设限，请直接删除该键）";
+        return false;
+    }
+    if (key == "context_budget_tokens" && parsed > 1048576LL) {
+        error = key + " 值须在 1-1048576 之间（收到 " + text + "）";
+        return false;
+    }
+    return true;
+}
 
 /// 归一化 k=v 的键名：models 别名改写为 models_dir，其余原样（T9 裁定）
 std::string normalize_config_key(const std::string& key) {
@@ -34,28 +89,128 @@ std::string normalize_config_key(const std::string& key) {
     return key;
 }
 
-/// 键是否在写入白名单内（归一化后判定；运行参数键走独立键面）
+/// T5 v1 API 键判定（与预算键同构）
+bool is_v1_config_key(const std::string& key) {
+    for (const char* allowed : k_v1_config_keys) {
+        if (key == allowed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 键是否在写入白名单内（归一化后判定；运行参数键与预算键走独立键面）
 bool is_writable_key(const std::string& key) {
     for (const char* allowed : k_config_keys) {
         if (key == allowed) {
             return true;
         }
     }
-    return is_runtime_param_key(key);
+    return is_runtime_param_key(key) || is_budget_config_key(key) ||
+           is_v1_config_key(key);
 }
 
-/// 合法键列表（错误文案用，含全部运行参数键）
+/// 合法键列表（错误文案用，含全部运行参数键与预算键）
 std::string allowed_keys_text() {
     std::string text = "port、models_dir";
     for (const auto& entry : runtime_param_defaults()) {
         text += "、" + entry.first;
     }
+    for (const char* key : k_external_config_keys) {
+        text += "、" + std::string(key);
+    }
+    for (const char* key : k_budget_config_keys) {
+        text += "、" + std::string(key);
+    }
+    for (const char* key : k_v1_config_keys) {
+        text += "、" + std::string(key);
+    }
     return text;
+}
+
+/// T3 外部内存调控键的形态校验：布尔 0/1、地址非空字符串、超时正整数、回调 token 非空字符串
+bool is_external_config_key(const std::string& key) {
+    for (const char* allowed : k_external_config_keys) {
+        if (key == allowed) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool validate_external_value(const std::string& key, const std::string& text,
+                             std::string& error) {
+    if (key == "external_memory_control") {
+        if (text != "0" && text != "1") {
+            error = key + " 值须为 0 或 1（收到 " + text + "）";
+            return false;
+        }
+        return true;
+    }
+    if (key == "external_memory_timeout_ms") {
+        int value = 0;
+        try {
+            std::size_t pos = 0;
+            const long long parsed = std::stoll(text, &pos, 10);
+            if (pos != text.size() || parsed < 1 || parsed > 2147483647LL) {
+                throw std::invalid_argument("invalid");
+            }
+            value = static_cast<int>(parsed);
+        } catch (...) {
+            error = key + " 值须为正整数（收到 " + text + "）";
+            return false;
+        }
+        (void)value;
+        return true;
+    }
+    // external_memory_base_url / external_callback_token：非空字符串
+    if (text.empty()) {
+        error = key + " 值不能为空";
+        return false;
+    }
+    return true;
+}
+
+/// T5 v1 API 键的形态校验：布尔限 0/1，ttl 为非负整数秒（0 表示不启用）
+bool validate_v1_value(const std::string& key, const std::string& text,
+                       std::string& error) {
+    if (key == "jit" || key == "v1_auth") {
+        if (text != "0" && text != "1") {
+            error = key + " 值须为 0 或 1（收到 " + text + "）";
+            return false;
+        }
+        return true;
+    }
+    long long parsed = 0;
+    try {
+        std::size_t pos = 0;
+        parsed = std::stoll(text, &pos, 10);
+        if (pos != text.size() || parsed < 0 || parsed > 2147483647LL) {
+            throw std::invalid_argument("invalid");
+        }
+    } catch (...) {
+        error = key + " 值须为非负整数秒（收到 " + text + "）";
+        return false;
+    }
+    (void)parsed;
+    return true;
 }
 
 /// 运行参数键的形态校验：数值键受范围约束，布尔键限 0/1，字符串键非空
 bool validate_runtime_value(const std::string& key, const std::string& text,
                             std::string& error) {
+    // T3 外部内存调控键走独立校验（布尔/超时/字符串）
+    if (is_external_config_key(key)) {
+        return validate_external_value(key, text, error);
+    }
+    // T4 资源预算键走独立校验（大值口径，允许 > 2GiB）
+    if (is_budget_config_key(key)) {
+        return validate_budget_value(key, text, error);
+    }
+    // T5 v1 API 键走独立校验（布尔 0/1、ttl 非负整数秒）
+    if (is_v1_config_key(key)) {
+        return validate_v1_value(key, text, error);
+    }
     if (key == "kv_cache_type") {
         if (text.empty()) {
             error = "kv_cache_type 值不能为空";
@@ -169,6 +324,30 @@ fs::path config_file_path(const fs::path& exe_dir) {
     return exe_dir / "config.json";
 }
 
+std::vector<std::string> external_config_keys() {
+    std::vector<std::string> keys;
+    for (const char* key : k_external_config_keys) {
+        keys.emplace_back(key);
+    }
+    return keys;
+}
+
+std::vector<std::string> budget_config_keys() {
+    std::vector<std::string> keys;
+    for (const char* key : k_budget_config_keys) {
+        keys.emplace_back(key);
+    }
+    return keys;
+}
+
+std::vector<std::string> v1_config_keys() {
+    std::vector<std::string> keys;
+    for (const char* key : k_v1_config_keys) {
+        keys.emplace_back(key);
+    }
+    return keys;
+}
+
 LingshuConfig load_config(const fs::path& exe_dir) {
     LingshuConfig cfg;
     // 内置默认：端口 8765；模型目录 exe 旁 models（UTF-8 通道构造，见 path_text）
@@ -243,10 +422,166 @@ LingshuConfig load_config(const fs::path& exe_dir) {
         }
     }
 
-    // ---- 未知键：忽略并告警（扩展位，读取侧不报错；models/models_dir 已消费）----
+    // ---- T3 外部内存调控键：类型错误回默认并告警（校验口径与写入侧一致）----
+    {
+        const auto& control_v = root["external_memory_control"];
+        if (!control_v.is_null()) {
+            if (control_v.is_number() || control_v.is_string()) {
+                const std::string text = control_v.is_string()
+                                             ? control_v.as_string()
+                                             : std::to_string(control_v.as_int());
+                std::string value_error;
+                if (validate_external_value("external_memory_control", text, value_error)) {
+                    cfg.external_memory_control = text == "1";
+                } else {
+                    cfg.warnings.emplace_back("config.json 字段 external_memory_control 类型或值错误，使用默认 false");
+                }
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 external_memory_control 类型错误，使用默认 false");
+            }
+        }
+        const auto& timeout_v = root["external_memory_timeout_ms"];
+        if (!timeout_v.is_null()) {
+            if (timeout_v.is_number() || timeout_v.is_string()) {
+                const std::string text = timeout_v.is_string()
+                                             ? timeout_v.as_string()
+                                             : std::to_string(timeout_v.as_int());
+                std::string value_error;
+                if (validate_external_value("external_memory_timeout_ms", text, value_error)) {
+                    cfg.external_memory_timeout_ms = std::stoi(text);
+                } else {
+                    cfg.warnings.emplace_back("config.json 字段 external_memory_timeout_ms 类型或值错误，使用默认 2000");
+                }
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 external_memory_timeout_ms 类型错误，使用默认 2000");
+            }
+        }
+        const auto& base_url_v = root["external_memory_base_url"];
+        if (!base_url_v.is_null()) {
+            if (base_url_v.is_string()) {
+                cfg.external_memory_base_url = base_url_v.as_string();
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 external_memory_base_url 类型错误，使用默认空串");
+            }
+        }
+        const auto& callback_v = root["external_callback_token"];
+        if (!callback_v.is_null()) {
+            if (callback_v.is_string()) {
+                cfg.external_callback_token = callback_v.as_string();
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 external_callback_token 类型错误，使用默认空串");
+            }
+        }
+    }
+
+    // ---- T4 资源预算键：正整数字面量，大值须走 long long（int 会在 > 2GiB 截断）----
+    {
+        const auto& kv_budget_v = root["kv_cache_budget_bytes"];
+        if (!kv_budget_v.is_null()) {
+            if (kv_budget_v.is_number()) {
+                const double raw = kv_budget_v.as_number();
+                if (raw >= 0.0) {
+                    cfg.kv_cache_budget_bytes = static_cast<std::uint64_t>(raw);
+                } else {
+                    cfg.warnings.emplace_back("config.json 字段 kv_cache_budget_bytes 为负数，使用默认 0（不设限）");
+                }
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 kv_cache_budget_bytes 类型错误（应为 number），使用默认 0（不设限）");
+            }
+        }
+        const auto& ctx_budget_v = root["context_budget_tokens"];
+        if (!ctx_budget_v.is_null()) {
+            if (ctx_budget_v.is_number()) {
+                const double raw = ctx_budget_v.as_number();
+                if (raw >= 0.0 && raw <= 1048576.0) {
+                    cfg.context_budget_tokens = static_cast<int>(raw);
+                } else {
+                    cfg.warnings.emplace_back("config.json 字段 context_budget_tokens 超出 0-1048576，使用默认 0（不设限）");
+                }
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 context_budget_tokens 类型错误（应为 number），使用默认 0（不设限）");
+            }
+        }
+    }
+
+    // ---- T5 v1 API 键：布尔 0/1、ttl 非负整数秒（类型错回默认并告警）----
+    {
+        const auto& jit_v = root["jit"];
+        if (!jit_v.is_null()) {
+            if (jit_v.is_boolean()) {
+                cfg.jit = jit_v.as_bool();
+            } else if (jit_v.is_number() || jit_v.is_string()) {
+                const std::string text = jit_v.is_string()
+                                             ? jit_v.as_string()
+                                             : std::to_string(jit_v.as_int());
+                std::string value_error;
+                if (validate_v1_value("jit", text, value_error)) {
+                    cfg.jit = text == "1";
+                } else {
+                    cfg.warnings.emplace_back("config.json 字段 jit 类型或值错误，使用默认 true");
+                }
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 jit 类型错误，使用默认 true");
+            }
+        }
+        const auto& auth_v = root["v1_auth"];
+        if (!auth_v.is_null()) {
+            if (auth_v.is_boolean()) {
+                cfg.v1_auth = auth_v.as_bool();
+            } else if (auth_v.is_number() || auth_v.is_string()) {
+                const std::string text = auth_v.is_string()
+                                             ? auth_v.as_string()
+                                             : std::to_string(auth_v.as_int());
+                std::string value_error;
+                if (validate_v1_value("v1_auth", text, value_error)) {
+                    cfg.v1_auth = text == "1";
+                } else {
+                    cfg.warnings.emplace_back("config.json 字段 v1_auth 类型或值错误，使用默认 false");
+                }
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 v1_auth 类型错误，使用默认 false");
+            }
+        }
+        const auto& model_ttl_v = root["model_ttl"];
+        if (!model_ttl_v.is_null()) {
+            if (model_ttl_v.is_number() || model_ttl_v.is_string()) {
+                const std::string text = model_ttl_v.is_string()
+                                             ? model_ttl_v.as_string()
+                                             : std::to_string(model_ttl_v.as_int());
+                std::string value_error;
+                if (validate_v1_value("model_ttl", text, value_error)) {
+                    cfg.model_ttl = std::stoi(text);
+                } else {
+                    cfg.warnings.emplace_back("config.json 字段 model_ttl 类型或值错误，使用默认 0");
+                }
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 model_ttl 类型错误，使用默认 0");
+            }
+        }
+        const auto& cache_ttl_v = root["cache_ttl"];
+        if (!cache_ttl_v.is_null()) {
+            if (cache_ttl_v.is_number() || cache_ttl_v.is_string()) {
+                const std::string text = cache_ttl_v.is_string()
+                                             ? cache_ttl_v.as_string()
+                                             : std::to_string(cache_ttl_v.as_int());
+                std::string value_error;
+                if (validate_v1_value("cache_ttl", text, value_error)) {
+                    cfg.cache_ttl = std::stoi(text);
+                } else {
+                    cfg.warnings.emplace_back("config.json 字段 cache_ttl 类型或值错误，使用默认 0");
+                }
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 cache_ttl 类型错误，使用默认 0");
+            }
+        }
+    }
+
+    // ---- 未知键：忽略并告警（扩展位，读取侧不报错；models/models_dir、外部键、预算键、v1 键已消费）----
     for (const auto& entry : root.as_object()) {
         if (entry.first != "port" && entry.first != "models" &&
-            entry.first != "models_dir" && !is_runtime_param_key(entry.first)) {
+            entry.first != "models_dir" && !is_runtime_param_key(entry.first) &&
+            !is_external_config_key(entry.first) && !is_budget_config_key(entry.first) &&
+            !is_v1_config_key(entry.first)) {
             cfg.warnings.emplace_back("config.json 未知字段忽略: " + entry.first);
         }
     }
@@ -326,9 +661,10 @@ bool write_config_pairs(const fs::path& exe_dir,
         }
     }
 
-    // ---- 运行参数形态校验（非法值拒绝写坏文件）----
+    // ---- 运行参数 / 外部键 / 预算键 / v1 键形态校验（非法值拒绝写坏文件）----
     for (const auto& kv : normalized) {
-        if (!is_runtime_param_key(kv.first)) {
+        if (!is_runtime_param_key(kv.first) && !is_external_config_key(kv.first) &&
+            !is_budget_config_key(kv.first) && !is_v1_config_key(kv.first)) {
             continue;
         }
         std::string value_error;
@@ -364,10 +700,21 @@ bool write_config_pairs(const fs::path& exe_dir,
         }
     }
 
-    // ---- 合并 k=v（port 与数值运行参数存 number，路径与字符串键存 string）----
+    // ---- 合并 k=v（port 与数值型运行参数/外部键存 number，字符串键存 string）----
+    // T4 预算键单独分流：kv_cache_budget_bytes 允许超过 2GiB，必须走 stoll 再转
+    // double，否则 stoi 会在 3221225472 这类值上抛 out_of_range，写不进去。
     for (const auto& kv : normalized) {
-        if (kv.first == "port" ||
-            (is_runtime_param_key(kv.first) && kv.first != "kv_cache_type")) {
+        if (is_budget_config_key(kv.first)) {
+            obj[kv.first] =
+                parser::json::json_value(static_cast<double>(std::stoll(kv.second)));
+            continue;
+        }
+        const bool numeric = kv.first == "port" ||
+                             (is_runtime_param_key(kv.first) && kv.first != "kv_cache_type") ||
+                             kv.first == "external_memory_control" ||
+                             kv.first == "external_memory_timeout_ms" ||
+                             is_v1_config_key(kv.first);
+        if (numeric) {
             obj[kv.first] = parser::json::json_value(std::stoi(kv.second));
         } else {
             obj[kv.first] = parser::json::json_value(kv.second);

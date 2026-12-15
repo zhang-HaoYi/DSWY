@@ -78,3 +78,29 @@ add_custom_command(TARGET run_yolov8 POST_BUILD
         "$<TARGET_FILE_DIR:run_yolov8>/res/models"
     COMMENT "复制 yolov8_demo 模型资源到输出目录"
 )
+
+# ── [T12-A] 端到端分段计时探针（专用 target，缺省不构建）─────────────────────
+# 方案：docs/compose/plans/2026-12-05-t12-real-e2e-profile.md。
+# 同一份 run_yolov8.cpp，只多一个编译期定义 MYLIB_V3_E2E_PROFILE=1 ⇒ 计时宏展开为
+# 真实计时（CSV 落盘），而上面已发布的 run_yolov8 **一字未改**：默认产物行为与改动前
+# 逐字一致（C2 要求默认 Release 产物零符号零字符串，故不能把宏开在 run_yolov8 上）。
+# EXCLUDE_FROM_ALL ⇒ 全量构建（ALL）不会产出它，只有显式
+#   cmake --build build --config Release --target run_yolov8_e2e --parallel 1
+# 才会编译。输出与 run_yolov8 同目录，资源复制照做（探针要自己找 res/models）。
+add_executable(run_yolov8_e2e EXCLUDE_FROM_ALL run_yolov8.cpp)
+yolov8_demo_link_common(run_yolov8_e2e)
+target_link_libraries(run_yolov8_e2e PRIVATE mylib_CV)
+target_link_libraries(run_yolov8_e2e PRIVATE
+    mylib_ai_neural_network_v3
+    mylib_ai_neural_network_v3_frontend
+    mylib_ai_neural_network_v3_executor
+    mylib_ai_neural_network_v3_processors
+)
+target_compile_definitions(run_yolov8_e2e PRIVATE MYLIB_V3_E2E_PROFILE=1)
+add_custom_command(TARGET run_yolov8_e2e POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:run_yolov8_e2e>/res/models"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/res/models"
+        "$<TARGET_FILE_DIR:run_yolov8_e2e>/res/models"
+    COMMENT "复制 yolov8_demo 模型资源到探针输出目录"
+)

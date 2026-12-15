@@ -81,6 +81,50 @@ struct PlanFusion {
     std::vector<Params> source_params;  // 各源节点的 IR 结构参数（eps / out_channels …）
 };
 
+// pose 事实（T13-A）：ONNX matcher 早已算出的 kpt 分支事实，经 IR pose_head 节点
+// 参数（kpt_channels / kpt_shape，frontend_onnx → lower_network_config 原样搬运）
+// 在编译期搬到这里，供 demo/诊断做「是否 pose 链路」的形态推导。
+// 语义：present=false 表示 det-only 图（office 就是这一档，pose_head 节点不发射）。
+// **不入 canonical_json / plan_hash**（与 PlanFusion / block_kernel_kind 同款先例：
+// 这些是冗余只读事实，节点与 params 已完整表达计划语义；保 5 个 plan_hash 台账逐值不变）。
+struct PoseFacts {
+    bool present = false;                 // 计划里有 pose_head 节点
+    std::int64_t kpt_channels = 0;        // 3K（x/y/vis 三通道 × K 点）
+    std::vector<std::int64_t> kpt_shape;  // {K, 3}
+    std::string head_node;                // pose_head 计划节点名（IR canonical 名，如 n37）
+};
+
+// [T13-C] pose 事实自洽性检查（**启动期即可判定**，纯函数、无副作用）：
+// 返回空串 = 自洽；非空 = 一句可直接入日志的原因。
+// 口径：present == false 恒自洽（det-only 图，office 就是这一档）；
+// present == true 时结构性自相矛盾必须在启动期就判出来（不许留到逐帧后处理）：
+//   ① kpt_channels <= 0（K 点乘 3 至少是 3）；
+//   ② kpt_shape 为空 / kpt_shape[0] <= 0；
+//   ③ kpt_channels != 3 * kpt_shape[0]（通道数与关键点个数互相矛盾）。
+// 刻意与 head_spec_from_pose（multitask.cpp:297-335）的校验集**逐条对齐**：闸放行的
+// 事实一定能构造通用 spec，闸拒绝的一定构造不出来 —— 闸不额外加严，避免把 T13-B 能跑
+// 的 IR 变成启动期退出（既有行为不变）。kpt_shape[1] 不参与判定（库侧只按 3*K 定通道）。
+inline std::string pose_facts_consistency_error(const PoseFacts& f) {
+    if (!f.present) return {};
+    if (f.kpt_channels <= 0) {
+        return "IR pose 事实 kpt_channels=" + std::to_string(f.kpt_channels) +
+               " 必须 > 0（present=true 表示计划里有 pose_head 节点）";
+    }
+    if (f.kpt_shape.empty()) {
+        return "IR pose 事实 kpt_shape 为空（应为 {K,3}，K>=1）";
+    }
+    if (f.kpt_shape[0] <= 0) {
+        return "IR pose 事实 kpt_shape[0]=" + std::to_string(f.kpt_shape[0]) +
+               " 必须 > 0（应为 {K,3}，K>=1）";
+    }
+    const std::int64_t want = 3 * f.kpt_shape[0];
+    if (f.kpt_channels != want) {
+        return "IR pose 事实 kpt_channels=" + std::to_string(f.kpt_channels) +
+               " 与 3*kpt_shape[0]=" + std::to_string(want) + " 不一致";
+    }
+    return {};
+}
+
 // ── 位图（C10：节点块划分 + space + version） ────────────────────────────────
 struct BitmapEntry {
     std::string node;
@@ -134,6 +178,8 @@ struct ExecPlan {
     std::vector<PlanBridge> bridges;
     // T9 前置 D：融合溯源（仅当 CompileOptions::enable_fusion 时非空；不入 hash）
     std::vector<PlanFusion> fusions;
+    // T13-A：pose 只读事实（matcher 结论经 IR 参数搬运；**不入 hash**，见 PoseFacts 注释）
+    PoseFacts pose_facts;
     std::vector<std::string> outputs;      // 输出 value 名（收集序，镜像 V1）
     std::vector<std::string> input_values; // 图输入 value 名（输入张量 i ↔ 此序）
 

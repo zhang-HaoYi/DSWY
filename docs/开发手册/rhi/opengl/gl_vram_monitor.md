@@ -19,11 +19,12 @@
 
 | 边界对象 | 本模块负责 | 与相邻模块的关系 |
 |---|---|---|
-| `gl_vram_monitor` | 显存查询器：提供总量 + 当前使用量（字节），回退链 NVX → DXGI → 不可用 | 具体后端或调用方按接口使用 |
+| `gl_vram_monitor` | 显存查询器：提供总量 + 当前使用量（字节），回退链 NVX → DXGI → 不可用 | 与 `runtime::device::GpuProbe`（nvidia-smi 静态容量/设备清单）共存，不是替换 |
+| `gl_context_identity` | GL 上下文身份快照（renderer / luid / luid_source），供 DXGI 适配器绑定 | 由 `gl_context::finish_initialization` 在上下文当前线程采集 |
 
 设计要点：
 
-- `gl_vram_monitor`：显存查询器：提供总量 + 当前使用量（字节），回退链 NVX → DXGI → 不可用
+- `gl_vram_monitor`：显存查询器：提供总量 + 当前使用量（字节），回退链 NVX → DXGI → 不可用；DXGI 回退侧按**快照 LUID → 渲染器名称 → 显存最大兜底**把适配器绑定到 GL 上下文真实所在 GPU，分母取**物理专用显存**（NVX `DEDICATED_VIDMEM` 或 DXGI `DedicatedVideoMemory`），`Budget` 仅进日志诊断、不作口径；采样失败（无当前上下文 / `glGetError` 非 `NO_ERROR`）一律返回 `false`，绝不伪装 `used=total`（2026-11-01 假告警根因）。
 
 ## 2. 引入方式与依赖
 
@@ -65,7 +66,7 @@
 | `bool query_usage(size_t& total_bytes, size_t& used_bytes)` | total_bytes: size_t&, used_bytes: size_t& | `bool` | 查询当前显存使用情况（每次调用刷新 CURRENT 使用量，总量走缓存） 返回 false 表示当前无法获取（扩展与 DXGI 回退均不可用） |
 | `size_t total_bytes() const` | 无 | `size_t` | 显存总量（字节） |
 | `public: gl_vram_monitor() = default` | 无 | `public:` | 未提供说明 |
-| `bool query_usage(size_t& total_bytes, size_t& used_bytes) { if (!ensure_initialized()) return false; if (m_use_nvx) { GLint avail_kb = 0; glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, &avail_kb); total_bytes = m_total_bytes; const size_t avail = (avail_kb > 0) ? static_cast<size_t>(avail_kb) * 1024 : 0; used_bytes = (avail < m_total_bytes) ? m_total_bytes - avail : 0; return true; } #ifdef _WIN32 if (m_adapter3) { DXGI_QUERY_VIDEO_MEMORY_INFO info{}; if (SUCCEEDED(m_adapter3->QueryVideoMemoryInfo( 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) { total_bytes = info.Budget; used_bytes = info.CurrentUsage; m_total_bytes = info.Budget; return true; } } #endif return false; }` | total_bytes: size_t&, avail_kb: size_t& used_bytes) { if (!ensure_initialized()) return false; if (m_use_nvx) { GLint = 0; glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, used_bytes: &avail_kb); total_bytes = m_total_bytes; const size_t avail = (avail_kb > 0) ? static_cast<size_t>(avail_kb) * 1024 : 0; = (avail < m_total_bytes) ? m_total_bytes - avail : 0; return true; } #ifdef _WIN32 if (m_adapter3) { DXGI_QUERY_VIDEO_MEMORY_INFO info{}; if (SUCCEEDED(m_adapter3->QueryVideoMemoryInfo( 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) | `bool` | 查询当前显存使用情况（每次调用刷新 CURRENT 使用量，总量走缓存） 返回 false 表示当前无法获取（扩展与 DXGI 回退均不可用） |
+| `bool query_usage(size_t& total_bytes, size_t& used_bytes) { if (!ensure_initialized()) return false; if (m_use_nvx && gl_current_context_valid()) { while (glGetError() != GL_NO_ERROR) {} GLint avail_kb = 0; glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, &avail_kb); if (glGetError() == GL_NO_ERROR && avail_kb >= 0) { total_bytes = m_total_bytes; const size_t avail = static_cast<size_t>(avail_kb) * 1024; used_bytes = (avail < m_total_bytes) ? m_total_bytes - avail : 0; return true; } } #ifdef _WIN32 if (m_adapter3) { DXGI_QUERY_VIDEO_MEMORY_INFO info{}; if (SUCCEEDED(m_adapter3->QueryVideoMemoryInfo( 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) { total_bytes = m_total_bytes; used_bytes = info.CurrentUsage; m_budget_bytes = info.Budget; return true; } } #endif return false; }` | total_bytes: size_t&, used_bytes: size_t& | `bool` | 查询当前显存使用情况（每次调用刷新 CURRENT 使用量，总量走缓存）；NVX 仅在有当前 GL 上下文且 `glGetError` 干净时采信，采样失败返回 false 不伪装 used=total；DXGI 侧分母取缓存的物理专用显存，`Budget` 只写诊断字段 |
 | `glGetIntegerv(GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, &avail_kb)` | GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX: GL_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX, avail_kb: & | `构造` | 未提供说明 |
 | `size_t used_bytes() { size_t total = 0, used = 0; return query_usage(total, used) ? used : 0; }` | used: ) { size_t total = 0, = 0; return query_usage(total, used: used | `size_t` | 当前已用显存（字节） |
 | `bool available() const { return m_available; }` | 无 | `bool` | 是否可获取显存信息（NVX 扩展或 DXGI 至少一条链路可用） |

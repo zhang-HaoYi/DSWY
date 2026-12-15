@@ -4,15 +4,16 @@
 //   1) office 真实资产（examples/yolov8_demo/res/models/yolov8n-office/yolov8n-office.onnx）
 //      ONNX → IR + WeightBundle → 编译取位图版本 → 导出单个标准 ONNX：
 //        - IR 37 节点（T3/T5 基线）；
-//        - 复合算子以自定义域节点导出（domain=com.mylib.v3；op_type=C2f/Sppf/DetectHead），
-//          属性含 mylib_op_key / params_json；
-//        - initializer 元素数 == 权重元素总数 + Resize scales（每 upsample 4 个）；
+//        - 复合算子导出形态：c2f（T4-A）/ sppf（T4-B1）/ detect_head（T4-B2）全部
+//          展开为标准算子子图（custom_nodes == 0，导出件里没有任何 com.mylib.v3 节点）；
+//        - initializer 元素数 == 权重元素总数 + Resize scales（每 upsample 4 个）
+//          + 每个 detect_head 的 DFL anchor（arange(reg_max)；整型形状常量不计入该口径）；
 //        - metadata 标注协议键齐全且值可解析、位图 version/hash == 编译结果；
 //        - graph.output dims = {1, 84, 8400}（4+nc × 三尺度 anchors）。
 //   2) 合成多任务 nc=4 det+kpt IR（canonical 形）→ 导出：
 //        - tasks[] 全字段 / head spec（nc、物种表、slot 映射、KPT_SHAPE、
 //          det_channels/reg_channels）可被读回并与 IR 逐字段相等；
-//        - 位图标注可读、图输出声明序保留、自定义节点数 == 复合节点数；
+//        - 位图标注可读、图输出声明序保留、自定义域节点数 == 0；
 //        - 两次导出字节一致（确定性）。
 //   3) 外部 python onnx（onnx.load + checker.check）由独立脚本执行（非门禁，
 //      t12_v3_logs/external_parse_check.py）；用例把导出件落到
@@ -320,6 +321,12 @@ std::size_t composite_ir_nodes(const v3::Ir& ir) {
     return n;
 }
 
+// 仍以自定义域节点导出的复合算子数：T4-A（c2f）/ T4-B1（sppf）/ T4-B2（detect_head）
+// 全部已标准域分解 ⇒ 恒为 0。保留本函数使「自定义域计数 == 该数」的断言继续可读。
+std::size_t custom_ir_nodes(const v3::Ir& /*ir*/) {
+    return 0;
+}
+
 // ── 导出件核对（自研 parser 读回）──────────────────────────────────────────
 struct ExportFacts {
     std::size_t nodes = 0;
@@ -327,6 +334,7 @@ struct ExportFacts {
     std::size_t init = 0;
     std::size_t init_elems = 0;
     std::size_t init_bad_dtype = 0;
+    std::size_t init_int64 = 0;   // Reshape 目标形状这类整型形状常量（T4-B2 起出现）
     std::size_t outputs = 0;
     std::vector<std::string> custom_op_types;
     std::vector<std::string> output_names;
@@ -356,6 +364,12 @@ ExportFacts inspect_export(const pnn::model& m) {
         ++f.init;
         if (!names.insert(t.name).second) {
             std::cout << "[export] 重复 initializer 名: " << t.name << std::endl;
+        }
+        // T4-B2 起 detect_head 子图带整型形状常量（Reshape 目标形状）：计入 initializer
+        // 条目，但不计入 float 载荷（elements 口径），也不算 dtype 违规。
+        if (t.data_type == static_cast<std::int32_t>(pnn::data_type::int64)) {
+            ++f.init_int64;
+            continue;
         }
         if (t.data_type != static_cast<std::int32_t>(pnn::data_type::float_)) {
             ++f.init_bad_dtype;
@@ -393,7 +407,7 @@ nlohmann::json metadata_json(const pnn::model& m, const char* key) {
 
 }  // namespace
 
-// ── 1) office 真实资产 → IR(+权重) → 编译 → 单 ONNX（自定义域 + 标注协议）─────
+// ── 1) office 真实资产 → IR(+权重) → 编译 → 单 ONNX（全标准域 + 标注协议）─────
 DEBUG_TEST(export_multitask, office_real_asset_single_onnx) {
     if (!test_assets::missing_assets({source_path(kOfficialRel)}, false).empty()) return;
 
@@ -443,9 +457,11 @@ DEBUG_TEST(export_multitask, office_real_asset_single_onnx) {
               << " init=" << rep.initializers << " elems=" << rep.elements
               << " outputs=" << rep.outputs << " ir_hash=" << rep.ir_hash << std::endl;
 
-    // 复合节点数 == 自定义域节点数；37 节点里含 C2f/Sppf/DetectHead
-    DEBUG_EXPECT_EQ(rep.custom_nodes, composite_ir_nodes(ir));
-    DEBUG_EXPECT_GT(rep.custom_nodes, static_cast<std::size_t>(0));
+    // 自定义域节点数 == 0（T4-A / T4-B1 / T4-B2 起复合算子全部标准域分解）；
+    // 37 节点里含 C2f/Sppf/DetectHead。
+    DEBUG_EXPECT_EQ(rep.custom_nodes, custom_ir_nodes(ir));
+    DEBUG_EXPECT_EQ(rep.custom_nodes, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_GT(composite_ir_nodes(ir), static_cast<std::size_t>(0));
     DEBUG_EXPECT_EQ(rep.outputs, ir.outputs.size());
     DEBUG_EXPECT_EQ(rep.ir_hash, v3::ir_hash(ir));  // 前端产出的 IR 已是 canonical
 
@@ -459,27 +475,33 @@ DEBUG_TEST(export_multitask, office_real_asset_single_onnx) {
     std::cout << "[export-office] parsed_nodes=" << f.nodes << " custom=" << f.custom
               << " init=" << f.init << " init_elems=" << f.init_elems << std::endl;
     DEBUG_EXPECT_EQ(f.init_bad_dtype, static_cast<std::size_t>(0));
-    DEBUG_EXPECT_TRUE(f.has_custom_opset);
+    DEBUG_EXPECT_FALSE(f.has_custom_opset);
     DEBUG_EXPECT_EQ(f.custom, rep.custom_nodes);
     DEBUG_EXPECT_EQ(f.init, rep.initializers);
     DEBUG_EXPECT_EQ(f.init_elems, rep.elements);
 
-    // 自定义域算子集合必须含 C2f / Sppf / DetectHead
-    std::set<std::string> ops(f.custom_op_types.begin(), f.custom_op_types.end());
-    for (const char* want : {"C2f", "Sppf", "DetectHead"}) {
-        if (!ops.count(want)) std::cout << "[export-office] 缺自定义算子: " << want << std::endl;
-        DEBUG_EXPECT_TRUE(ops.count(want) != 0);
-    }
+    // 自定义域算子集合：T4-B2 起为空（C2f / Sppf / DetectHead 都已展开为标准算子子图）
+    DEBUG_EXPECT_EQ(f.custom_op_types.size(), static_cast<std::size_t>(0));
+    std::cout << "[export-office] int64_shape_init=" << f.init_int64 << std::endl;
 
-    // initializer 元素数 = 权重元素总数 + Resize scales（每 upsample 4 个）
+    // initializer 元素数 = 权重元素总数 + Resize scales（每 upsample 4 个）+ DFL anchor
+    // （每个 detect_head 一份 arange(reg_max)，T4-B2；整型形状常量不进 elements 口径）
     std::size_t upsample = 0;
+    std::size_t dfl_anchor_elems = 0;
     for (const auto& n : ir.nodes) {
         if (n.op_key == "upsample") ++upsample;
+        if (n.op_key != "detect_head") continue;
+        auto it = n.params.find("reg_max");
+        if (it == n.params.end()) continue;
+        if (const auto* v = std::get_if<std::int64_t>(&it->second)) {
+            dfl_anchor_elems += static_cast<std::size_t>(*v);
+        }
     }
-    const std::size_t expect_elems = weights.element_count() + 4 * upsample;
+    const std::size_t expect_elems =
+        weights.element_count() + 4 * upsample + dfl_anchor_elems;
     std::cout << "[export-office] elems_check weights=" << weights.element_count()
-              << " upsample=" << upsample << " expect=" << expect_elems
-              << " actual=" << rep.elements << std::endl;
+              << " upsample=" << upsample << " dfl_anchor=" << dfl_anchor_elems
+              << " expect=" << expect_elems << " actual=" << rep.elements << std::endl;
     DEBUG_EXPECT_EQ(rep.elements, expect_elems);
 
     // 标注协议：键齐全、协议名固定、schema=2、tasks=[]（office 无 task 声明）、
@@ -570,11 +592,13 @@ DEBUG_TEST(export_multitask, synthetic_det_kpt_single_onnx) {
     std::cout << "[export-mt] onnx_nodes=" << rep.nodes << " custom=" << rep.custom_nodes
               << " init=" << rep.initializers << " elems=" << rep.elements
               << " outputs=" << rep.outputs << std::endl;
-    DEBUG_EXPECT_EQ(rep.custom_nodes, composite_ir_nodes(ir));
-    DEBUG_EXPECT_EQ(rep.custom_nodes, static_cast<std::size_t>(1));
+    DEBUG_EXPECT_EQ(rep.custom_nodes, custom_ir_nodes(ir));
+    DEBUG_EXPECT_EQ(rep.custom_nodes, static_cast<std::size_t>(0));
     DEBUG_EXPECT_EQ(rep.outputs, static_cast<std::size_t>(2));
-    DEBUG_EXPECT_EQ(rep.initializers, tensor_count(weights));
-    DEBUG_EXPECT_EQ(rep.elements, weights.element_count());
+    // detect_head 标准子图额外带 4 个整型形状常量（regflat/clsflat/DFL 入口/DFL 出口）
+    // 与 1 个 DFL anchor 权重（arange(reg_max)）；elements 只算 float 载荷 ⇒ +reg_max。
+    DEBUG_EXPECT_EQ(rep.initializers, tensor_count(weights) + 4 + 1);
+    DEBUG_EXPECT_EQ(rep.elements, weights.element_count() + 16);
 
     auto parsed = pnn::parse_from_file(utf8_of(tmp));
     DEBUG_ASSERT_TRUE(parsed.ok());
@@ -582,9 +606,10 @@ DEBUG_TEST(export_multitask, synthetic_det_kpt_single_onnx) {
     const pnn::model& m = parsed.value();
     const ExportFacts f = inspect_export(m);
     DEBUG_EXPECT_EQ(f.init_bad_dtype, static_cast<std::size_t>(0));
-    DEBUG_EXPECT_TRUE(f.has_custom_opset);
-    DEBUG_EXPECT_EQ(f.custom, static_cast<std::size_t>(1));
-    DEBUG_EXPECT_EQ(f.init_elems, weights.element_count());
+    DEBUG_EXPECT_FALSE(f.has_custom_opset);
+    DEBUG_EXPECT_EQ(f.custom, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_EQ(f.init_int64, static_cast<std::size_t>(4));  // 4 个整型形状常量
+    DEBUG_EXPECT_EQ(f.init_elems, weights.element_count() + 16);
 
     // 图输出声明序原样
     DEBUG_EXPECT_EQ(f.output_names.size(), ir.outputs.size());
@@ -673,21 +698,10 @@ DEBUG_TEST(export_multitask, synthetic_det_kpt_single_onnx) {
         }
     }
 
-    // 自定义节点属性：detect_head 的 head_spec_json 与 tasks_json 同一份序列化
-    for (const auto& n : m.graph->node) {
-        if (n->domain != kCustomDomain) continue;
-        const pnn::attribute* a = n->find_attribute("head_spec_json");
-        DEBUG_ASSERT_TRUE(a != nullptr);
-        if (!a) continue;
-        auto j = nlohmann::json::parse(a->s, nullptr, false);
-        DEBUG_EXPECT_FALSE(j.is_discarded());
-        if (!j.is_discarded() && tasks.size() == 2) {
-            DEBUG_EXPECT_TRUE(j == tasks[0]["head_spec"]);
-        }
-        const pnn::attribute* k = n->find_attribute("mylib_op_key");
-        DEBUG_ASSERT_TRUE(k != nullptr);
-        if (k) DEBUG_EXPECT_STREQ(k->s.c_str(), "detect_head");
-    }
+    // head spec 的承载口径（T4-B2 变更）：detect_head 自本轮起展开为标准算子子图，
+    // 导出件里不再有自定义域节点 ⇒ 原先挂在自定义节点上的 head_spec_json / mylib_op_key
+    // 属性一并消失；head spec 的唯一载体是 metadata 的 mylib_tasks_json（上面已逐键断言）。
+    // 等价性证据：源 IR 的 ir_hash 与 plan_hash 不因导出形态改变（见 [export-mt] 打印）。
 
     // 位图声明：version/hash 来自编译结果，space 覆盖全部 value，键名固定
     const auto bitmap = metadata_json(m, "mylib_bitmap_json");

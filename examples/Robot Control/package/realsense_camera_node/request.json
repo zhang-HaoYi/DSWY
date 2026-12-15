@@ -1,0 +1,6 @@
+{
+  "name": "realsense_camera_node",
+  "type": "exe",
+  "entry": "realsense_camera_node.exe",
+  "packages": []
+}

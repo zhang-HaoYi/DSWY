@@ -1,0 +1,13 @@
+命令: & "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe" --help no_such_pkg
+退出码: 1
+时间: 2026-12-03T21:35:43.0933030+08:00
+口径: T2质量门3a——包不存在：明确报错（--help 包不存在）+ 非零退出 + 无残留进程
+---- 运行前进程清单 ----
+(empty)
+---- 输出 ----
+[48524] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[21:35:43.233] [INF] --help 包不存在: no_such_pkg（可用 --list 查看有效包名）
+[48524] [32m|INF|[37m<uid_manager> 析构
+[0m
+---- 运行后进程清单（+2s）----
+(empty)

@@ -1,0 +1,16 @@
+# command: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense_camera_node.exe" --duration 5
+# captured: 2026-12-03T23:17:56+08:00
+# exit code: 1
+# ---- process list BEFORE ----
+# ---- output ----
+[23:17:55.946] [INF] realsense_camera_node 启动 device=0 serial=(未指定) fps=30 stride=8 rate=10.0Hz image_rate=5.0Hz max_range=8.0m duration=5s
+[23:17:55.947] [INF] 配置: 已加载 config/robot_control.json
+[23:17:55.947] [INF] 组播: 239.255.42.97:14550
+[23:17:55.947] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_realsense
+[2212] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[23:17:55.997] [INF] 线程池已初始化 (runtime::get_pool().init())
+[23:17:56.276] [INF] [enumerate] 可见 RealSense 设备 0 台: (空)
+[23:17:56.276] [ERR] 未发现任何 RealSense 设备：请确认 D435i 已插入 USB3 口且驱动正常；若本构建未编入 realsense2 SDK（降级 stub）同样返回空列表
+[23:17:56.276] [ERR] 按 D14 以非零退出码结束，--run 整条链将 failfast 中止
+[0m
+# ---- process list AFTER ----

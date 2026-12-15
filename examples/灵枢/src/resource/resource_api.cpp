@@ -12,6 +12,8 @@
  * - C3 退出码：本端点不改变后端退 3 条件——token 生成失败、start 失败仍由
  *   role_server 退 3；鉴权失败只回 401（与 /api/command 同口径）。
  * - C6：绝不按端口杀进程；只终止注册表登记且由本端点定位到的 PID。
+ * - T8 卸载端点：按任务 token 查 RunRegistry → 确认 PID 身份 → terminate_pid →
+ *   清注册表 → 闸门 release → 撤销外部预算；两类 token 严格独立（C11）。
  * - C4：中文路径一律经 path_text.h 的 u8 通道；退出路径仍只在 role_server。
  */
 #include "resource/resource_api.h"
@@ -168,6 +170,29 @@ bool terminate_pid(std::int64_t pid) {
     // ESRCH 表示已退出；其它 errno 视为失败。
     return !pid_alive(static_cast<std::uint32_t>(pid));
 #endif
+}
+
+// ============================================================================
+// T8 外部回调卸载：PID 身份确认（C6）
+// ============================================================================
+
+/// 测试注入的进程身份判定函数（进程级，仅供自动化覆盖身份确认分支）
+ProcessIdentityVerifier g_unload_identity_verifier = nullptr;
+
+/// 内置身份判定：确认 PID 仍存活（只观测，不终止任何进程）。
+/// PID 来自 RunRegistry 命中条目，不是端口扫描结果；存活即视为该登记会话进程，
+/// 与 v1_runtime.cpp 的 process_matches_and_alive 同口径。
+bool default_identity_verifier(std::int64_t pid, const std::string& /*model*/) {
+    return pid > 0 && pid_alive(static_cast<std::uint32_t>(pid));
+}
+
+/// 终止前确认身份：测试注入优先，否则走内置实现。
+bool confirm_registered_process(std::int64_t pid, const std::string& model) {
+    ProcessIdentityVerifier verifier = g_unload_identity_verifier;
+    if (verifier != nullptr) {
+        return verifier(pid, model);
+    }
+    return default_identity_verifier(pid, model);
 }
 
 std::map<std::string, std::string> collect_params(const json_value& body) {
@@ -351,6 +376,100 @@ response handle_release(const request& req, const fs::path& exe_dir,
     return json_response(200, "{\"code\":0,\"data\":" + out.serialize() + "}");
 }
 
+// ============================================================================
+// POST /api/resource/unload（T8 外部回调卸载）
+// ============================================================================
+
+response handle_unload(const request& req, const fs::path& exe_dir,
+                       const std::string& ctl_token) {
+    // 第一层：Bearer ctl token 鉴权（C11，/api/* 常驻鉴权不变，失败 401）。
+    if (!authorized(req, ctl_token)) {
+        return unauthorized_response();
+    }
+    // 第二层：请求体任务 token（run_token / external_task_token，与 ctl token 独立）。
+    json_value body;
+    try {
+        body = json_value::parse(req.body);
+    } catch (const std::exception& e) {
+        return json_response(
+            400, error_body(400, std::string("请求体不是合法 JSON：") + e.what()));
+    } catch (...) {
+        return json_response(400, error_body(400, "请求体不是合法 JSON"));
+    }
+    if (!body.is_object()) {
+        return json_response(400, error_body(400, "请求体须为 JSON 对象"));
+    }
+
+    // 任务 token 双字段别名：external_task_token 优先，回退 run_token；
+    // 同时兼容 HTTP 头 X-Run-Token（与 release 通道一致）。
+    std::string task_token = pick_run_token(req, body);
+    const json_value& ext_v = body["external_task_token"];
+    if (ext_v.is_string() && !ext_v.as_string().empty()) {
+        task_token = ext_v.as_string();
+    }
+    if (task_token.empty()) {
+        return json_response(400, error_body(400, "缺少 run_token / external_task_token 字段"));
+    }
+    if (!uid::is_valid_sk_token(task_token)) {
+        return json_response(400, error_body(400, "任务 token 格式不合法"));
+    }
+
+    // C6：只按任务 token 查 RunRegistry 定位 PID，绝无端口扫描/按端口杀进程路径。
+    RunRegistry registry(exe_dir / "run_registry.json");
+    RunRegistryEntry entry;
+    // 外部回调带来的任务 token 登记在条目 external_task_token 字段（v1 登记时写入），
+    // 优先按该字段命中；再回退 run_token，保证既有会话语义与既有测试不破。
+    if (!registry.query_by_external_task_token(task_token, entry) &&
+        !registry.query_by_token(task_token, entry)) {
+        return json_response(404, "{\"code\":404,\"error\":"
+                                   "\u672a\u627e\u5230\u5bf9\u5e94\u7684\u8fd0\u884c\u4f1a\u8bdd\"}");
+    }
+
+    // PID 身份确认（防 PID 复用误杀）：确认通过才终止，确认失败一律不杀。
+    const bool identity_ok = confirm_registered_process(entry.pid, entry.model);
+    bool terminated = false;
+    if (identity_ok && entry.pid > 0) {
+        terminated = terminate_pid(entry.pid);
+        if (terminated) {
+            // 给内核回收句柄留出时间（最多约 200ms），与 release 端点同口径。
+            for (int attempt = 0; attempt < 10 && pid_alive(static_cast<std::uint32_t>(entry.pid));
+                 ++attempt) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+    }
+
+    // 清理注册表（用命中条目自身的 token，避免幽灵 token 误删）。
+    std::string remove_error;
+    bool removed = false;
+    if (!entry.run_token.empty()) {
+        removed = registry.remove_by_token(entry.run_token, remove_error);
+    } else if (entry.pid > 0) {
+        removed = registry.remove_by_pid(entry.pid, remove_error);
+    } else {
+        remove_error = "条目缺少 run-token 与 PID，无法定位删除键";
+    }
+    if (!removed) {
+        return json_response(500, error_body(500, "清理注册表失败：" + remove_error));
+    }
+
+    // 闸门回滚 + 外部预算撤销（T3 release 钩子已成形，不重做客户端）：
+    // 撤销键取命中条目的 external_task_token，与 T3 以 decision.task_token 记账的
+    // 键一致（外部预算才真正撤得到）；该字段为空（非外部会话）时回退请求里的
+    // 任务 token，失败不外抛（C3）。
+    release_external_token(entry.external_task_token.empty() ? task_token
+                                                             : entry.external_task_token);
+
+    json_value out;
+    out["unloaded"] = json_value(true);
+    out["model"] = json_value(entry.model);
+    out["run_token"] = json_value(entry.run_token);
+    out["pid"] = json_value(static_cast<int>(entry.pid));
+    out["identity_confirmed"] = json_value(identity_ok);
+    out["process_terminated"] = json_value(terminated);
+    return json_response(200, "{\"code\":0,\"data\":" + out.serialize() + "}");
+}
+
 } // namespace
 
 void register_resource_routes(network::api::http_server& server,
@@ -372,6 +491,18 @@ void register_resource_routes(network::api::http_server& server,
                    }
                    return handle_release(req, exe_dir, ctl_token);
                });
+    // T8 外部回调卸载：exact 路由 + handler 内自判 POST，拒绝 GET 与其它方法。
+    server.get("/api/resource/unload",
+               [exe_dir, ctl_token](const request& req) -> response {
+                   if (req.method_ != network::http::method::post) {
+                       return method_not_allowed();
+                   }
+                   return handle_unload(req, exe_dir, ctl_token);
+               });
+}
+
+void set_unload_identity_verifier_for_test(ProcessIdentityVerifier verifier) {
+    g_unload_identity_verifier = verifier;
 }
 
 } // namespace lingshu

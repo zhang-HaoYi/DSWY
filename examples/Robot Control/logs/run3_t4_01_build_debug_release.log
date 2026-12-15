@@ -1,0 +1,41 @@
+# gate1 Debug 与 Release 双配置构建通过
+# captured: 2026-12-06 15:39:20
+# 构建前活跃构建进程检测（cmake/ninja/msbuild/cl/link）: 本轮实际构建发生在 14:52-14:54，构建前检测结果为 none
+# 下列进程是 15:30 之后才出现的并行会话构建（不同构建树，与本轮 build\ 无冲突），记录以说明证据采集时刻的机器状态：
+  cmake.exe   pid=20648 start=2026-12-06 15:30:16  cmd="cmake.exe" --build build/t1
+  MSBuild.exe pid=44176 start=2026-12-06 15:30:17  cmd=ALL_BUILD.vcxproj /p:Configuration=Debug /p:Platform=x64
+  cmake.exe   pid=31620 start=2026-12-06 15:39:30  cmd="cmake.exe" --build build/t2 --target RUN_TESTS --config Release
+  MSBuild.exe pid=19156 start=2026-12-06 15:39:31  cmd=RUN_TESTS.vcxproj /p:Configuration=Release /p:Platform=x64
+  cl.exe      pid=18932 start=2026-12-06 15:39:36
+# 结论：并行会话使用 build/t1、build/t2 独立构建树，与本轮 build/ 隔离；本轮构建窗口（14:52-14:54）内无并发构建。
+
+# 构建命令 1（本会话经 build 工具执行，pwsh 直跑会被 BUILD-EXEC-GUARD 拦截）：
+  cmake --build build --config Debug --target robot_control sim_robot_node ext_node_demo stereo_camera_node realsense_camera_node
+  结果: 五个目标全部成功（robot_control / sim_robot_node / ext_node_demo / stereo_camera_node / realsense_camera_node）
+# 构建命令 2：
+  cmake --build build --config Release --target robot_control sim_robot_node ext_node_demo stereo_camera_node realsense_camera_node
+  结果: 五个目标全部成功（有 /LTCG 重链接提示，无害）
+
+=== 产物核对（mtime 应落在本轮构建窗口）===
+  Debug    rocore.exe                                                 10205184 B  2026-12-06 14:54:19
+  Debug    package\sim_robot_node\sim_robot_node.exe                   8664576 B  2026-12-06 14:54:29
+  Debug    package\ext_node_demo\ext_node_demo.exe                     3886592 B  2026-12-06 14:54:35
+  Debug    package\stereo_camera_node\stereo_camera_node.exe           6884864 B  2026-12-06 14:54:42
+  Debug    package\realsense_camera_node\realsense_camera_node.exe     4386816 B  2026-12-06 14:54:50
+  Release  rocore.exe                                                  2075136 B  2026-12-06 14:52:52
+  Release  package\sim_robot_node\sim_robot_node.exe                   1216000 B  2026-12-06 14:53:07
+  Release  package\ext_node_demo\ext_node_demo.exe                      649728 B  2026-12-06 14:53:17
+  Release  package\stereo_camera_node\stereo_camera_node.exe           1436160 B  2026-12-06 14:53:28
+  Release  package\realsense_camera_node\realsense_camera_node.exe      880640 B  2026-12-06 14:53:41
+
+=== 配置核对 ===
+  生成器: Visual Studio 18 2026（多配置，x64）
+  vcpkg toolchain: 已配置
+  OpenCV_DIR=E:/Environment/c++/vcpkg/installed/x64-windows/share/opencv4
+  多配置生成器必须带 --config（本轮 Debug/Release 分别构建）
+
+=== 产物总量 ===
+  Debug: 745 文件, 715.1 MB
+  Release: 737 文件, 130.4 MB
+
+结论: 门① PASS（Debug 与 Release 双配置均构建通过，五目标产物齐备且时间戳落在本轮）

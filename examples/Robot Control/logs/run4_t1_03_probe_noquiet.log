@@ -1,0 +1,387 @@
+[16:32:37.801] [INF] stereo_camera_node 启动 device=0 fps=30 stride=8 rate=10.0Hz image_rate=5.0Hz max_range=8.0m duration=12s
+[16:32:37.802] [INF] 配置: 已加载 config/robot_control.json
+[16:32:37.802] [INF] 组播: 239.255.42.97:14550
+[16:32:37.802] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_stereo
+[55096] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[16:32:37.841] [INF] 线程池已初始化 (runtime::get_pool().init())
+[55096] [32m|INF|[37m<Network> Network subsystem initialized
+[16:32:37.841] [INF] 双目 init: device=0 layout=left_right mono=1280x720 fps=30
+[55096] [32m|INF|[37m<StereoCamera> 设备 0 打开成功: 后端 DSHOW 耗时 483 ms
+[55096] [32m|INF|[37m<StereoCamera> set 宽度=2560 耗时 0 ms
+[55096] [32m|INF|[37m<StereoCamera> set 高度=720 耗时 536 ms
+[55096] [32m|INF|[37m<StereoCamera> 分辨率协商完成: 耗时 536 ms
+[55096] [32m|INF|[37m<StereoCamera> DSHOW MJPG 请求后实际 FOURCC: MJPG
+[55096] [32m|INF|[37m<StereoCamera> 探测帧读取成功: 2560x720 耗时 877 ms
+[55096] [32m|INF|[37m<StereoCamera> 后端选择完成: DSHOW 实测 fps 27.8（请求 30）总耗时 2593 ms
+[55096] [32m|INF|[37m<StereoCamera> 初始化成功: 设备 0 布局 left_right 单目 1280x720
+[51156] [32m|INF|[37m<CameraBase> 采集线程启动
+[37328] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[16:32:40.487] [INF] 实测单目尺寸 1280x720（来自首帧左目）
+[55096] [32m|INF|[37m<StereoCamera> 标定已设置：fx=1000.0 fy=1000.0 cx=640.0 cy=360.0 1280x720 基线=0.0600 m，深度单位切换为米（Z = fx * B / d）
+[16:32:40.487] [INF] [calib] set_calibration -> stereo_calibration{fx=1000.00 fy=1000.00 cx=640.00 cy=360.00 W=1280 H=720 baseline=0.0600m} valid=true  来源=库内默认标定（仅校正 width/height 为实际单目尺寸）
+[16:32:40.487] [INF] [unit] 断言通过 depth_unit()==CV::DepthUnit::meters（D12: 深度由库直出米，节点内不做视差换算）
+[55096] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[55096] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:3246
+[37328] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[37328] [32m|INF|[37m  - 厂商: ATI Technologies Inc.
+[37328] [32m|INF|[37m  - 渲染器: AMD Radeon(TM) 610M
+[37328] [32m|INF|[37m  - 版本: 4.6.0 Core Profile Context 26.11.2.261112
+[37328] [32m|INF|[37m  - GLSL版本: 4.60
+[37328] [33m|WAR|<OpenGL_Context> 显存: GL_NVX_gpu_memory_info 不可用（非 NVIDIA 驱动或扩展被禁），NVX 口径诊断跳过[37m
+[37328] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="AMD Radeon(TM) 610M" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[37328] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[37328] [32m|INF|[37m<StereoCamera> [GPU] 步1/6 上下文初始化成功 176 ms
+[37328] [32m|INF|[37m<StereoCamera> [GPU] 步2/6 获取设备成功 176 ms
+[37328] [32m|INF|[37m<StereoCamera> [GPU] 步3/6 主调度器初始化成功 176 ms
+[37328] [32m|INF|[37m<StereoCamera> [GPU] 步4/6 主着色器编译成功 207 ms
+[37328] [32m|INF|[37m<StereoCamera> [GPU] 步5/6 combine 调度器+着色器就绪 209 ms
+[37328] [32m|INF|[37m<StereoCamera> [GPU] 步6/6 EMA 调度器+着色器就绪 210 ms
+[37328] [32m|INF|[37m<StereoCamera> RHI OpenGL 深度计算管线就绪
+[55096] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[55096] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:3247
+[55096] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[55096] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:3248
+[55096] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[55096] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[55096] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[55096] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[55096] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[55096] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[16:32:41.092] [INF] 三节点已创建并加入组播发现: stereo_camera_node_depth / stereo_camera_node_cloud / stereo_camera_node_rgb
+[16:32:41.092] [INF] 组播载荷 transport 已启用（三路发布与 RX 探针共用）: 239.255.42.97:14550
+[16:32:41.092] [INF] RX 探针已就位: depth(由 cloud 节点订) / cloud(由 rgb 节点订) / image(由 depth 节点订)，均为同进程真实组播收包路径
+[16:32:41.092] [INF] 定时发布启动: depth/cloud=10.000000Hz stride=8  image=5.000000Hz 全分辨率
+[16:32:41.643] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":2,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0x0d001434","tx_match":true}
+[16:32:41.662] [TX] topic=/robot_control/depth payload={"seq":2,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1981,"bytes":57620,"frags":43}
+[16:32:41.662] [TX] topic=/robot_control/pointcloud payload={"seq":2,"points":1981,"bytes":23784,"frags":18}
+[16:32:41.662] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":2,"points":1981,"bytes":23772,"hash":"0x8e4eccfb","tx_match":true}
+[16:32:41.723] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":3,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0x0d001434","tx_match":true}
+[16:32:41.832] [TX] topic=/robot_control/depth payload={"seq":3,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1981,"bytes":57620,"frags":43}
+[16:32:41.832] [TX] topic=/robot_control/pointcloud payload={"seq":3,"points":1981,"bytes":23784,"frags":18}
+[16:32:41.832] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":3,"points":1981,"bytes":23772,"hash":"0x8e4eccfb","tx_match":true}
+[16:32:41.928] [TX] topic=/robot_control/depth payload={"seq":4,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1981,"bytes":57620,"frags":43}
+[16:32:41.928] [TX] topic=/robot_control/pointcloud payload={"seq":4,"points":1981,"bytes":23784,"frags":18}
+[16:32:42.008] [TX] topic=/robot_control/depth payload={"seq":5,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1981,"bytes":57620,"frags":43}
+[16:32:42.008] [TX] topic=/robot_control/pointcloud payload={"seq":5,"points":1981,"bytes":23784,"frags":18}
+[16:32:42.111] [TX] topic=/robot_control/depth payload={"seq":6,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1981,"bytes":57620,"frags":43}
+[16:32:42.111] [TX] topic=/robot_control/pointcloud payload={"seq":6,"points":1981,"bytes":23784,"frags":18}
+[16:32:42.191] [TX] topic=/robot_control/depth payload={"seq":7,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1981,"bytes":57620,"frags":43}
+[16:32:42.191] [TX] topic=/robot_control/pointcloud payload={"seq":7,"points":1981,"bytes":23784,"frags":18}
+[16:32:42.279] [TX] topic=/robot_control/depth payload={"seq":8,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1981,"bytes":57620,"frags":43}
+[16:32:42.279] [TX] topic=/robot_control/pointcloud payload={"seq":8,"points":1981,"bytes":23784,"frags":18}
+[16:32:42.375] [TX] topic=/robot_control/depth payload={"seq":9,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1981,"bytes":57620,"frags":43}
+[16:32:42.375] [TX] topic=/robot_control/pointcloud payload={"seq":9,"points":1981,"bytes":23784,"frags":18}
+[16:32:42.439] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":10,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0x0d001434","tx_match":true}
+[16:32:42.441] [TX] topic=/robot_control/depth payload={"seq":10,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1981,"bytes":57620,"frags":43}
+[16:32:42.441] [TX] topic=/robot_control/pointcloud payload={"seq":10,"points":1981,"bytes":23784,"frags":18}
+[16:32:42.441] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":10,"points":1981,"bytes":23772,"hash":"0x8e4eccfb","tx_match":true}
+[16:32:42.535] [TX] topic=/robot_control/depth payload={"seq":11,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1850,"bytes":57620,"frags":43}
+[16:32:42.535] [TX] topic=/robot_control/pointcloud payload={"seq":11,"points":1850,"bytes":22212,"frags":17}
+[16:32:42.625] [TX] topic=/robot_control/depth payload={"seq":12,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1850,"bytes":57620,"frags":43}
+[16:32:42.625] [TX] topic=/robot_control/pointcloud payload={"seq":12,"points":1850,"bytes":22212,"frags":17}
+[16:32:42.717] [TX] topic=/robot_control/depth payload={"seq":13,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1850,"bytes":57620,"frags":43}
+[16:32:42.717] [TX] topic=/robot_control/pointcloud payload={"seq":13,"points":1850,"bytes":22212,"frags":17}
+[16:32:42.735] [TX] topic=/robot_control/image_stereo payload={"seq":1,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xa0d76a5a"}
+[16:32:42.807] [TX] topic=/robot_control/depth payload={"seq":15,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1850,"bytes":57620,"frags":43}
+[16:32:42.807] [TX] topic=/robot_control/pointcloud payload={"seq":15,"points":1850,"bytes":22212,"frags":17}
+[16:32:42.928] [TX] topic=/robot_control/depth payload={"seq":16,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1850,"bytes":57620,"frags":43}
+[16:32:42.928] [TX] topic=/robot_control/pointcloud payload={"seq":16,"points":1850,"bytes":22212,"frags":17}
+[16:32:43.020] [TX] topic=/robot_control/depth payload={"seq":17,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1850,"bytes":57620,"frags":43}
+[16:32:43.020] [TX] topic=/robot_control/pointcloud payload={"seq":17,"points":1850,"bytes":22212,"frags":17}
+[16:32:43.141] [TX] topic=/robot_control/depth payload={"seq":18,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1850,"bytes":57620,"frags":43}
+[16:32:43.141] [TX] topic=/robot_control/pointcloud payload={"seq":18,"points":1850,"bytes":22212,"frags":17}
+[16:32:43.221] [TX] topic=/robot_control/depth payload={"seq":19,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1850,"bytes":57620,"frags":43}
+[16:32:43.221] [TX] topic=/robot_control/pointcloud payload={"seq":19,"points":1850,"bytes":22212,"frags":17}
+[16:32:43.302] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":20,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0xfcbbbeb2","tx_match":true}
+[16:32:43.320] [TX] topic=/robot_control/depth payload={"seq":20,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1850,"bytes":57620,"frags":43}
+[16:32:43.320] [TX] topic=/robot_control/pointcloud payload={"seq":20,"points":1850,"bytes":22212,"frags":17}
+[16:32:43.320] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":20,"points":1850,"bytes":22200,"hash":"0x04854329","tx_match":true}
+[16:32:43.420] [TX] topic=/robot_control/depth payload={"seq":21,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1851,"bytes":57620,"frags":43}
+[16:32:43.420] [TX] topic=/robot_control/pointcloud payload={"seq":21,"points":1851,"bytes":22224,"frags":17}
+[16:32:43.432] [TX] topic=/robot_control/image_stereo payload={"seq":14,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xe5b53ae3"}
+[16:32:43.529] [TX] topic=/robot_control/depth payload={"seq":23,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1851,"bytes":57620,"frags":43}
+[16:32:43.529] [TX] topic=/robot_control/pointcloud payload={"seq":23,"points":1851,"bytes":22224,"frags":17}
+[16:32:43.529] [check] depth 反解样本 u=664 v=0 z=0.7159m d=fx*B/z=83.81px (fx=1000.0 B=0.0600m)
+[16:32:43.529] [check] depth 反解样本 u=1248 v=0 z=2.2326m d=fx*B/z=26.87px (fx=1000.0 B=0.0600m)
+[16:32:43.529] [check] depth 反解样本 u=1272 v=0 z=2.2967m d=fx*B/z=26.13px (fx=1000.0 B=0.0600m)
+[16:32:43.529] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0172,-0.2577,0.7159) 发布xyz=(0.7159,-0.0172,0.2577) 期望机体系=(0.7159,-0.0172,0.2577) OK | K 1280x720 == depth 1280x720
+[16:32:43.529] [check] cloud 样本 i=659 (u,v)=(120,360) 光学=(-0.3846,0.0000,0.7396) 发布xyz=(0.7396,0.3846,-0.0000) 期望机体系=(0.7396,0.3846,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:32:43.529] [check] cloud 样本 i=1813 (u,v)=(80,712) 光学=(-1.5273,0.9600,2.7273) 发布xyz=(2.7273,1.5273,-0.9600) 期望机体系=(2.7273,1.5273,-0.9600) OK | K 1280x720 == depth 1280x720
+[16:32:43.629] [TX] topic=/robot_control/depth payload={"seq":24,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1851,"bytes":57620,"frags":43}
+[16:32:43.629] [TX] topic=/robot_control/pointcloud payload={"seq":24,"points":1851,"bytes":22224,"frags":17}
+[16:32:43.754] [TX] topic=/robot_control/depth payload={"seq":25,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1851,"bytes":57620,"frags":43}
+[16:32:43.754] [TX] topic=/robot_control/pointcloud payload={"seq":25,"points":1851,"bytes":22224,"frags":17}
+[16:32:43.837] [TX] topic=/robot_control/depth payload={"seq":26,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1851,"bytes":57620,"frags":43}
+[16:32:43.837] [TX] topic=/robot_control/pointcloud payload={"seq":26,"points":1851,"bytes":22224,"frags":17}
+[16:32:43.916] [TX] topic=/robot_control/depth payload={"seq":27,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1851,"bytes":57620,"frags":43}
+[16:32:43.916] [TX] topic=/robot_control/pointcloud payload={"seq":27,"points":1851,"bytes":22224,"frags":17}
+[16:32:44.037] [TX] topic=/robot_control/depth payload={"seq":28,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1851,"bytes":57620,"frags":43}
+[16:32:44.037] [TX] topic=/robot_control/pointcloud payload={"seq":28,"points":1851,"bytes":22224,"frags":17}
+[16:32:44.126] [TX] topic=/robot_control/depth payload={"seq":29,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1851,"bytes":57620,"frags":43}
+[16:32:44.126] [TX] topic=/robot_control/pointcloud payload={"seq":29,"points":1851,"bytes":22224,"frags":17}
+[16:32:44.212] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":30,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0x3af4c855","tx_match":true}
+[16:32:44.213] [TX] topic=/robot_control/depth payload={"seq":30,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1851,"bytes":57620,"frags":43}
+[16:32:44.213] [TX] topic=/robot_control/pointcloud payload={"seq":30,"points":1851,"bytes":22224,"frags":17}
+[16:32:44.213] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":30,"points":1851,"bytes":22212,"hash":"0xad1f459e","tx_match":true}
+[16:32:44.291] [TX] topic=/robot_control/image_stereo payload={"seq":22,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x574091aa"}
+[16:32:44.300] [TX] topic=/robot_control/depth payload={"seq":32,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1826,"bytes":57620,"frags":43}
+[16:32:44.300] [TX] topic=/robot_control/pointcloud payload={"seq":32,"points":1826,"bytes":21924,"frags":17}
+[16:32:44.464] [TX] topic=/robot_control/depth payload={"seq":33,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1826,"bytes":57620,"frags":43}
+[16:32:44.464] [TX] topic=/robot_control/pointcloud payload={"seq":33,"points":1826,"bytes":21924,"frags":17}
+[16:32:44.528] [TX] topic=/robot_control/depth payload={"seq":34,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1826,"bytes":57620,"frags":43}
+[16:32:44.528] [TX] topic=/robot_control/pointcloud payload={"seq":34,"points":1826,"bytes":21924,"frags":17}
+[16:32:44.645] [TX] topic=/robot_control/depth payload={"seq":35,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1826,"bytes":57620,"frags":43}
+[16:32:44.645] [TX] topic=/robot_control/pointcloud payload={"seq":35,"points":1826,"bytes":21924,"frags":17}
+[16:32:44.744] [TX] topic=/robot_control/depth payload={"seq":36,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1826,"bytes":57620,"frags":43}
+[16:32:44.744] [TX] topic=/robot_control/pointcloud payload={"seq":36,"points":1826,"bytes":21924,"frags":17}
+[16:32:44.834] [TX] topic=/robot_control/depth payload={"seq":37,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1826,"bytes":57620,"frags":43}
+[16:32:44.834] [TX] topic=/robot_control/pointcloud payload={"seq":37,"points":1826,"bytes":21924,"frags":17}
+[16:32:44.925] [TX] topic=/robot_control/depth payload={"seq":38,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1826,"bytes":57620,"frags":43}
+[16:32:44.925] [TX] topic=/robot_control/pointcloud payload={"seq":38,"points":1826,"bytes":21924,"frags":17}
+[16:32:45.026] [TX] topic=/robot_control/depth payload={"seq":39,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1826,"bytes":57620,"frags":43}
+[16:32:45.026] [TX] topic=/robot_control/pointcloud payload={"seq":39,"points":1826,"bytes":21924,"frags":17}
+[16:32:45.108] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":40,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0xbb2ada7d","tx_match":true}
+[16:32:45.118] [TX] topic=/robot_control/depth payload={"seq":40,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1951,"bytes":57620,"frags":43}
+[16:32:45.118] [TX] topic=/robot_control/pointcloud payload={"seq":40,"points":1951,"bytes":23424,"frags":18}
+[16:32:45.118] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":40,"points":1951,"bytes":23412,"hash":"0x47690155","tx_match":true}
+[16:32:45.118] [TX] topic=/robot_control/image_stereo payload={"seq":31,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x65284967"}
+[16:32:45.260] [TX] topic=/robot_control/depth payload={"seq":42,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1951,"bytes":57620,"frags":43}
+[16:32:45.260] [TX] topic=/robot_control/pointcloud payload={"seq":42,"points":1951,"bytes":23424,"frags":18}
+[16:32:45.346] [TX] topic=/robot_control/depth payload={"seq":43,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1951,"bytes":57620,"frags":43}
+[16:32:45.346] [TX] topic=/robot_control/pointcloud payload={"seq":43,"points":1951,"bytes":23424,"frags":18}
+[16:32:45.413] [TX] topic=/robot_control/depth payload={"seq":44,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1951,"bytes":57620,"frags":43}
+[16:32:45.413] [TX] topic=/robot_control/pointcloud payload={"seq":44,"points":1951,"bytes":23424,"frags":18}
+[16:32:45.515] [TX] topic=/robot_control/depth payload={"seq":45,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1951,"bytes":57620,"frags":43}
+[16:32:45.515] [TX] topic=/robot_control/pointcloud payload={"seq":45,"points":1951,"bytes":23424,"frags":18}
+[16:32:45.515] [check] depth 反解样本 u=664 v=0 z=0.7170m d=fx*B/z=83.69px (fx=1000.0 B=0.0600m)
+[16:32:45.515] [check] depth 反解样本 u=976 v=0 z=1.2598m d=fx*B/z=47.62px (fx=1000.0 B=0.0600m)
+[16:32:45.515] [check] depth 反解样本 u=664 v=8 z=0.7116m d=fx*B/z=84.31px (fx=1000.0 B=0.0600m)
+[16:32:45.515] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0172,-0.2581,0.7170) 发布xyz=(0.7170,-0.0172,0.2581) 期望机体系=(0.7170,-0.0172,0.2581) OK | K 1280x720 == depth 1280x720
+[16:32:45.515] [check] cloud 样本 i=710 (u,v)=(112,360) 光学=(-0.4454,0.0000,0.8436) 发布xyz=(0.8436,0.4454,-0.0000) 期望机体系=(0.8436,0.4454,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:32:45.515] [check] cloud 样本 i=1913 (u,v)=(80,712) 光学=(-1.5273,0.9600,2.7273) 发布xyz=(2.7273,1.5273,-0.9600) 期望机体系=(2.7273,1.5273,-0.9600) OK | K 1280x720 == depth 1280x720
+[16:32:45.613] [TX] topic=/robot_control/depth payload={"seq":46,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1951,"bytes":57620,"frags":43}
+[16:32:45.613] [TX] topic=/robot_control/pointcloud payload={"seq":46,"points":1951,"bytes":23424,"frags":18}
+[16:32:45.729] [TX] topic=/robot_control/depth payload={"seq":47,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1951,"bytes":57620,"frags":43}
+[16:32:45.729] [TX] topic=/robot_control/pointcloud payload={"seq":47,"points":1951,"bytes":23424,"frags":18}
+[16:32:45.825] [TX] topic=/robot_control/depth payload={"seq":48,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1951,"bytes":57620,"frags":43}
+[16:32:45.825] [TX] topic=/robot_control/pointcloud payload={"seq":48,"points":1951,"bytes":23424,"frags":18}
+[16:32:45.861] [TX] topic=/robot_control/image_stereo payload={"seq":41,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xfe725367"}
+[16:32:45.907] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":50,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0xbb2ada7d","tx_match":true}
+[16:32:45.948] [TX] topic=/robot_control/depth payload={"seq":50,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1951,"bytes":57620,"frags":43}
+[16:32:45.948] [TX] topic=/robot_control/pointcloud payload={"seq":50,"points":1951,"bytes":23424,"frags":18}
+[16:32:45.948] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":50,"points":1951,"bytes":23412,"hash":"0x47690155","tx_match":true}
+[16:32:46.015] [TX] topic=/robot_control/depth payload={"seq":51,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1881,"bytes":57620,"frags":43}
+[16:32:46.015] [TX] topic=/robot_control/pointcloud payload={"seq":51,"points":1881,"bytes":22584,"frags":17}
+[16:32:46.121] [TX] topic=/robot_control/depth payload={"seq":52,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1881,"bytes":57620,"frags":43}
+[16:32:46.121] [TX] topic=/robot_control/pointcloud payload={"seq":52,"points":1881,"bytes":22584,"frags":17}
+[16:32:46.125] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:32:46.125] [probe] rx depth=46 (tx_match 46) cloud=46 (tx_match 46) image=0 (tx_match 0) | tx depth=46 cloud=46 image=5 skip_depth=4 skip_image=0 unit_reject=0
+[16:32:46.125] [frag] topic=robot_control/depth tx_msg=46 tx_frag=1978 tx_bytes=2650520 rx_frag=1978 reassembled=46 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:32:46.125] [frag] topic=robot_control/image_stereo tx_msg=5 tx_frag=10110 tx_bytes=13824100 rx_frag=10984 reassembled=0 timeout=10 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:32:46.125] [frag] topic=robot_control/pointcloud tx_msg=46 tx_frag=800 tx_bytes=1045540 rx_frag=800 reassembled=46 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:32:46.125] [timer] timer=depth+cloud period=100.0ms triggers=50 skipped=0 late=0 errors=0 max_jitter=40.319ms avg_jitter=3.084ms | timer=image period=200.0ms triggers=5 skipped=17 late=3 errors=0 max_jitter=198.810ms avg_jitter=96.163ms
+[16:32:46.273] [TX] topic=/robot_control/depth payload={"seq":53,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1881,"bytes":57620,"frags":43}
+[16:32:46.273] [TX] topic=/robot_control/pointcloud payload={"seq":53,"points":1881,"bytes":22584,"frags":17}
+[16:32:46.334] [TX] topic=/robot_control/depth payload={"seq":54,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1881,"bytes":57620,"frags":43}
+[16:32:46.334] [TX] topic=/robot_control/pointcloud payload={"seq":54,"points":1881,"bytes":22584,"frags":17}
+[16:32:46.422] [TX] topic=/robot_control/depth payload={"seq":55,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1881,"bytes":57620,"frags":43}
+[16:32:46.422] [TX] topic=/robot_control/pointcloud payload={"seq":55,"points":1881,"bytes":22584,"frags":17}
+[16:32:46.521] [TX] topic=/robot_control/depth payload={"seq":56,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1881,"bytes":57620,"frags":43}
+[16:32:46.521] [TX] topic=/robot_control/pointcloud payload={"seq":56,"points":1881,"bytes":22584,"frags":17}
+[16:32:46.524] [TX] topic=/robot_control/image_stereo payload={"seq":49,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xa984a432"}
+[16:32:46.625] [TX] topic=/robot_control/depth payload={"seq":58,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1881,"bytes":57620,"frags":43}
+[16:32:46.625] [TX] topic=/robot_control/pointcloud payload={"seq":58,"points":1881,"bytes":22584,"frags":17}
+[16:32:46.713] [TX] topic=/robot_control/depth payload={"seq":59,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1881,"bytes":57620,"frags":43}
+[16:32:46.713] [TX] topic=/robot_control/pointcloud payload={"seq":59,"points":1881,"bytes":22584,"frags":17}
+[16:32:46.853] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":60,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0xf00f1df5","tx_match":true}
+[16:32:46.861] [TX] topic=/robot_control/depth payload={"seq":60,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1881,"bytes":57620,"frags":43}
+[16:32:46.861] [TX] topic=/robot_control/pointcloud payload={"seq":60,"points":1881,"bytes":22584,"frags":17}
+[16:32:46.861] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":60,"points":1881,"bytes":22572,"hash":"0xc274e1d0","tx_match":true}
+[16:32:46.932] [TX] topic=/robot_control/depth payload={"seq":61,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1901,"bytes":57620,"frags":43}
+[16:32:46.932] [TX] topic=/robot_control/pointcloud payload={"seq":61,"points":1901,"bytes":22824,"frags":17}
+[16:32:47.032] [TX] topic=/robot_control/depth payload={"seq":62,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1901,"bytes":57620,"frags":43}
+[16:32:47.032] [TX] topic=/robot_control/pointcloud payload={"seq":62,"points":1901,"bytes":22824,"frags":17}
+[16:32:47.127] [TX] topic=/robot_control/depth payload={"seq":63,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1901,"bytes":57620,"frags":43}
+[16:32:47.127] [TX] topic=/robot_control/pointcloud payload={"seq":63,"points":1901,"bytes":22824,"frags":17}
+[16:32:47.193] [TX] topic=/robot_control/image_stereo payload={"seq":57,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x91c9611d"}
+[16:32:47.218] [TX] topic=/robot_control/depth payload={"seq":64,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1901,"bytes":57620,"frags":43}
+[16:32:47.218] [TX] topic=/robot_control/pointcloud payload={"seq":64,"points":1901,"bytes":22824,"frags":17}
+[16:32:47.371] [TX] topic=/robot_control/depth payload={"seq":66,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1901,"bytes":57620,"frags":43}
+[16:32:47.371] [TX] topic=/robot_control/pointcloud payload={"seq":66,"points":1901,"bytes":22824,"frags":17}
+[16:32:47.433] [TX] topic=/robot_control/depth payload={"seq":67,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1901,"bytes":57620,"frags":43}
+[16:32:47.433] [TX] topic=/robot_control/pointcloud payload={"seq":67,"points":1901,"bytes":22824,"frags":17}
+[16:32:47.518] [TX] topic=/robot_control/depth payload={"seq":68,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1901,"bytes":57620,"frags":43}
+[16:32:47.518] [TX] topic=/robot_control/pointcloud payload={"seq":68,"points":1901,"bytes":22824,"frags":17}
+[16:32:47.518] [check] depth 反解样本 u=368 v=0 z=1.0679m d=fx*B/z=56.19px (fx=1000.0 B=0.0600m)
+[16:32:47.518] [check] depth 反解样本 u=664 v=0 z=0.7175m d=fx*B/z=83.63px (fx=1000.0 B=0.0600m)
+[16:32:47.518] [check] depth 反解样本 u=1248 v=0 z=2.1381m d=fx*B/z=28.06px (fx=1000.0 B=0.0600m)
+[16:32:47.518] [check] cloud 样本 i=0 (u,v)=(368,0) 光学=(-0.2905,-0.3844,1.0679) 发布xyz=(1.0679,0.2905,0.3844) 期望机体系=(1.0679,0.2905,0.3844) OK | K 1280x720 == depth 1280x720
+[16:32:47.518] [check] cloud 样本 i=701 (u,v)=(176,360) 光学=(-0.2931,0.0000,0.6316) 发布xyz=(0.6316,0.2931,-0.0000) 期望机体系=(0.6316,0.2931,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:32:47.518] [check] cloud 样本 i=1867 (u,v)=(80,712) 光学=(-1.5229,0.9573,2.7195) 发布xyz=(2.7195,1.5229,-0.9573) 期望机体系=(2.7195,1.5229,-0.9573) OK | K 1280x720 == depth 1280x720
+[16:32:47.620] [TX] topic=/robot_control/depth payload={"seq":69,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1901,"bytes":57620,"frags":43}
+[16:32:47.620] [TX] topic=/robot_control/pointcloud payload={"seq":69,"points":1901,"bytes":22824,"frags":17}
+[16:32:47.768] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":70,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0xf7209898","tx_match":true}
+[16:32:47.776] [TX] topic=/robot_control/depth payload={"seq":70,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1901,"bytes":57620,"frags":43}
+[16:32:47.776] [TX] topic=/robot_control/pointcloud payload={"seq":70,"points":1901,"bytes":22824,"frags":17}
+[16:32:47.776] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":70,"points":1901,"bytes":22812,"hash":"0x4133fce8","tx_match":true}
+[16:32:47.824] [TX] topic=/robot_control/depth payload={"seq":71,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1960,"bytes":57620,"frags":43}
+[16:32:47.824] [TX] topic=/robot_control/pointcloud payload={"seq":71,"points":1960,"bytes":23532,"frags":18}
+[16:32:47.911] [TX] topic=/robot_control/image_stereo payload={"seq":65,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xf0ef469c"}
+[16:32:47.912] [TX] topic=/robot_control/depth payload={"seq":72,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1960,"bytes":57620,"frags":43}
+[16:32:47.912] [TX] topic=/robot_control/pointcloud payload={"seq":72,"points":1960,"bytes":23532,"frags":18}
+[16:32:48.048] [TX] topic=/robot_control/depth payload={"seq":74,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1960,"bytes":57620,"frags":43}
+[16:32:48.048] [TX] topic=/robot_control/pointcloud payload={"seq":74,"points":1960,"bytes":23532,"frags":18}
+[16:32:48.144] [TX] topic=/robot_control/depth payload={"seq":75,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1960,"bytes":57620,"frags":43}
+[16:32:48.144] [TX] topic=/robot_control/pointcloud payload={"seq":75,"points":1960,"bytes":23532,"frags":18}
+[16:32:48.270] [TX] topic=/robot_control/depth payload={"seq":76,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1960,"bytes":57620,"frags":43}
+[16:32:48.270] [TX] topic=/robot_control/pointcloud payload={"seq":76,"points":1960,"bytes":23532,"frags":18}
+[16:32:48.325] [TX] topic=/robot_control/depth payload={"seq":77,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1960,"bytes":57620,"frags":43}
+[16:32:48.325] [TX] topic=/robot_control/pointcloud payload={"seq":77,"points":1960,"bytes":23532,"frags":18}
+[16:32:48.469] [TX] topic=/robot_control/depth payload={"seq":78,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1960,"bytes":57620,"frags":43}
+[16:32:48.470] [TX] topic=/robot_control/pointcloud payload={"seq":78,"points":1960,"bytes":23532,"frags":18}
+[16:32:48.548] [TX] topic=/robot_control/depth payload={"seq":79,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1960,"bytes":57620,"frags":43}
+[16:32:48.548] [TX] topic=/robot_control/pointcloud payload={"seq":79,"points":1960,"bytes":23532,"frags":18}
+[16:32:48.637] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":80,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0x5b73d749","tx_match":true}
+[16:32:48.662] [TX] topic=/robot_control/depth payload={"seq":80,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1960,"bytes":57620,"frags":43}
+[16:32:48.662] [TX] topic=/robot_control/pointcloud payload={"seq":80,"points":1960,"bytes":23532,"frags":18}
+[16:32:48.662] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":80,"points":1960,"bytes":23520,"hash":"0x14d7ee1c","tx_match":true}
+[16:32:48.715] [TX] topic=/robot_control/depth payload={"seq":81,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.805,"valid":1912,"bytes":57620,"frags":43}
+[16:32:48.715] [TX] topic=/robot_control/pointcloud payload={"seq":81,"points":1912,"bytes":22956,"frags":17}
+[16:32:48.813] [TX] topic=/robot_control/depth payload={"seq":82,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.805,"valid":1912,"bytes":57620,"frags":43}
+[16:32:48.813] [TX] topic=/robot_control/pointcloud payload={"seq":82,"points":1912,"bytes":22956,"frags":17}
+[16:32:48.824] [TX] topic=/robot_control/image_stereo payload={"seq":73,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xfb379041"}
+[16:32:48.963] [TX] topic=/robot_control/depth payload={"seq":84,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.805,"valid":1912,"bytes":57620,"frags":43}
+[16:32:48.963] [TX] topic=/robot_control/pointcloud payload={"seq":84,"points":1912,"bytes":22956,"frags":17}
+[16:32:49.018] [TX] topic=/robot_control/depth payload={"seq":85,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.805,"valid":1912,"bytes":57620,"frags":43}
+[16:32:49.018] [TX] topic=/robot_control/pointcloud payload={"seq":85,"points":1912,"bytes":22956,"frags":17}
+[16:32:49.116] [TX] topic=/robot_control/depth payload={"seq":86,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.805,"valid":1912,"bytes":57620,"frags":43}
+[16:32:49.116] [TX] topic=/robot_control/pointcloud payload={"seq":86,"points":1912,"bytes":22956,"frags":17}
+[16:32:49.309] [TX] topic=/robot_control/depth payload={"seq":87,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.805,"valid":1912,"bytes":57620,"frags":43}
+[16:32:49.309] [TX] topic=/robot_control/pointcloud payload={"seq":87,"points":1912,"bytes":22956,"frags":17}
+[16:32:49.329] [TX] topic=/robot_control/depth payload={"seq":88,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.805,"valid":1912,"bytes":57620,"frags":43}
+[16:32:49.329] [TX] topic=/robot_control/pointcloud payload={"seq":88,"points":1912,"bytes":22956,"frags":17}
+[16:32:49.418] [TX] topic=/robot_control/depth payload={"seq":89,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.805,"valid":1912,"bytes":57620,"frags":43}
+[16:32:49.418] [TX] topic=/robot_control/pointcloud payload={"seq":89,"points":1912,"bytes":22956,"frags":17}
+[16:32:49.534] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":90,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0x07dd96c7","tx_match":true}
+[16:32:49.545] [TX] topic=/robot_control/depth payload={"seq":90,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.805,"valid":1912,"bytes":57620,"frags":43}
+[16:32:49.545] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":90,"points":1912,"bytes":22944,"hash":"0x2683cca8","tx_match":true}
+[16:32:49.545] [TX] topic=/robot_control/pointcloud payload={"seq":90,"points":1912,"bytes":22956,"frags":17}
+[16:32:49.545] [check] depth 反解样本 u=664 v=0 z=0.7170m d=fx*B/z=83.69px (fx=1000.0 B=0.0600m)
+[16:32:49.545] [check] depth 反解样本 u=1256 v=0 z=2.1573m d=fx*B/z=27.81px (fx=1000.0 B=0.0600m)
+[16:32:49.545] [check] depth 反解样本 u=1264 v=0 z=2.0915m d=fx*B/z=28.69px (fx=1000.0 B=0.0600m)
+[16:32:49.545] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0172,-0.2581,0.7170) 发布xyz=(0.7170,-0.0172,0.2581) 期望机体系=(0.7170,-0.0172,0.2581) OK | K 1280x720 == depth 1280x720
+[16:32:49.545] [check] cloud 样本 i=694 (u,v)=(176,360) 光学=(-0.2931,0.0000,0.6316) 发布xyz=(0.6316,0.2931,-0.0000) 期望机体系=(0.6316,0.2931,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:32:49.545] [check] cloud 样本 i=1884 (u,v)=(80,712) 光学=(-1.5229,0.9573,2.7195) 发布xyz=(2.7195,1.5229,-0.9573) 期望机体系=(2.7195,1.5229,-0.9573) OK | K 1280x720 == depth 1280x720
+[16:32:49.617] [TX] topic=/robot_control/depth payload={"seq":91,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1904,"bytes":57620,"frags":43}
+[16:32:49.617] [TX] topic=/robot_control/pointcloud payload={"seq":91,"points":1904,"bytes":22860,"frags":17}
+[16:32:49.647] [TX] topic=/robot_control/image_stereo payload={"seq":83,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x83788ff0"}
+[16:32:49.725] [TX] topic=/robot_control/depth payload={"seq":93,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1904,"bytes":57620,"frags":43}
+[16:32:49.725] [TX] topic=/robot_control/pointcloud payload={"seq":93,"points":1904,"bytes":22860,"frags":17}
+[16:32:49.826] [TX] topic=/robot_control/depth payload={"seq":94,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1904,"bytes":57620,"frags":43}
+[16:32:49.826] [TX] topic=/robot_control/pointcloud payload={"seq":94,"points":1904,"bytes":22860,"frags":17}
+[16:32:49.920] [TX] topic=/robot_control/depth payload={"seq":95,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1904,"bytes":57620,"frags":43}
+[16:32:49.920] [TX] topic=/robot_control/pointcloud payload={"seq":95,"points":1904,"bytes":22860,"frags":17}
+[16:32:50.033] [TX] topic=/robot_control/depth payload={"seq":96,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1904,"bytes":57620,"frags":43}
+[16:32:50.033] [TX] topic=/robot_control/pointcloud payload={"seq":96,"points":1904,"bytes":22860,"frags":17}
+[16:32:50.134] [TX] topic=/robot_control/depth payload={"seq":97,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1904,"bytes":57620,"frags":43}
+[16:32:50.134] [TX] topic=/robot_control/pointcloud payload={"seq":97,"points":1904,"bytes":22860,"frags":17}
+[16:32:50.226] [TX] topic=/robot_control/depth payload={"seq":98,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1904,"bytes":57620,"frags":43}
+[16:32:50.226] [TX] topic=/robot_control/pointcloud payload={"seq":98,"points":1904,"bytes":22860,"frags":17}
+[16:32:50.357] [TX] topic=/robot_control/depth payload={"seq":99,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1904,"bytes":57620,"frags":43}
+[16:32:50.357] [TX] topic=/robot_control/pointcloud payload={"seq":99,"points":1904,"bytes":22860,"frags":17}
+[16:32:50.366] [TX] topic=/robot_control/image_stereo payload={"seq":92,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x8c6809aa"}
+[16:32:50.433] [TX] topic=/robot_control/depth payload={"seq":101,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":8.000,"valid":1904,"bytes":57620,"frags":43}
+[16:32:50.433] [TX] topic=/robot_control/pointcloud payload={"seq":101,"points":1904,"bytes":22860,"frags":17}
+[16:32:50.534] [TX] topic=/robot_control/depth payload={"seq":102,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1960,"bytes":57620,"frags":43}
+[16:32:50.534] [TX] topic=/robot_control/pointcloud payload={"seq":102,"points":1960,"bytes":23532,"frags":18}
+[16:32:50.656] [TX] topic=/robot_control/depth payload={"seq":103,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1960,"bytes":57620,"frags":43}
+[16:32:50.656] [TX] topic=/robot_control/pointcloud payload={"seq":103,"points":1960,"bytes":23532,"frags":18}
+[16:32:50.744] [TX] topic=/robot_control/depth payload={"seq":104,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1960,"bytes":57620,"frags":43}
+[16:32:50.744] [TX] topic=/robot_control/pointcloud payload={"seq":104,"points":1960,"bytes":23532,"frags":18}
+[16:32:50.835] [TX] topic=/robot_control/depth payload={"seq":105,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1960,"bytes":57620,"frags":43}
+[16:32:50.835] [TX] topic=/robot_control/pointcloud payload={"seq":105,"points":1960,"bytes":23532,"frags":18}
+[16:32:50.917] [TX] topic=/robot_control/depth payload={"seq":106,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1960,"bytes":57620,"frags":43}
+[16:32:50.917] [TX] topic=/robot_control/pointcloud payload={"seq":106,"points":1960,"bytes":23532,"frags":18}
+[16:32:51.037] [TX] topic=/robot_control/depth payload={"seq":107,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1960,"bytes":57620,"frags":43}
+[16:32:51.037] [TX] topic=/robot_control/pointcloud payload={"seq":107,"points":1960,"bytes":23532,"frags":18}
+[16:32:51.087] [TX] topic=/robot_control/image_stereo payload={"seq":100,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x5e00cf33"}
+[16:32:51.112] [TX] topic=/robot_control/depth payload={"seq":109,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1960,"bytes":57620,"frags":43}
+[16:32:51.112] [TX] topic=/robot_control/pointcloud payload={"seq":109,"points":1960,"bytes":23532,"frags":18}
+[16:32:51.154] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:32:51.154] [probe] rx depth=96 (tx_match 96) cloud=96 (tx_match 96) image=0 (tx_match 0) | tx depth=96 cloud=96 image=12 skip_depth=4 skip_image=0 unit_reject=0
+[16:32:51.154] [frag] topic=robot_control/depth tx_msg=96 tx_frag=4128 tx_bytes=5531520 rx_frag=4128 reassembled=96 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:32:51.154] [frag] topic=robot_control/image_stereo tx_msg=12 tx_frag=24264 tx_bytes=33177840 rx_frag=24549 reassembled=0 timeout=24 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:32:51.154] [frag] topic=robot_control/pointcloud tx_msg=96 tx_frag=1666 tx_bytes=2198100 rx_frag=1666 reassembled=96 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:32:51.154] [timer] timer=depth+cloud period=100.0ms triggers=100 skipped=0 late=0 errors=0 max_jitter=40.319ms avg_jitter=2.075ms | timer=image period=200.0ms triggers=12 skipped=36 late=7 errors=0 max_jitter=198.810ms avg_jitter=98.738ms
+[16:32:51.232] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":110,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0x29e0e354","tx_match":true}
+[16:32:51.249] [TX] topic=/robot_control/depth payload={"seq":110,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1960,"bytes":57620,"frags":43}
+[16:32:51.249] [TX] topic=/robot_control/pointcloud payload={"seq":110,"points":1960,"bytes":23532,"frags":18}
+[16:32:51.249] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":110,"points":1960,"bytes":23520,"hash":"0x8d0fc827","tx_match":true}
+[16:32:51.321] [TX] topic=/robot_control/depth payload={"seq":111,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.869,"valid":1960,"bytes":57620,"frags":43}
+[16:32:51.321] [TX] topic=/robot_control/pointcloud payload={"seq":111,"points":1960,"bytes":23532,"frags":18}
+[16:32:51.437] [TX] topic=/robot_control/depth payload={"seq":112,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1870,"bytes":57620,"frags":43}
+[16:32:51.437] [TX] topic=/robot_control/pointcloud payload={"seq":112,"points":1870,"bytes":22452,"frags":17}
+[16:32:51.541] [TX] topic=/robot_control/depth payload={"seq":113,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1870,"bytes":57620,"frags":43}
+[16:32:51.541] [TX] topic=/robot_control/pointcloud payload={"seq":113,"points":1870,"bytes":22452,"frags":17}
+[16:32:51.541] [check] depth 反解样本 u=664 v=0 z=0.7175m d=fx*B/z=83.63px (fx=1000.0 B=0.0600m)
+[16:32:51.541] [check] depth 反解样本 u=1224 v=0 z=0.6316m d=fx*B/z=95.00px (fx=1000.0 B=0.0600m)
+[16:32:51.541] [check] depth 反解样本 u=1248 v=0 z=2.1525m d=fx*B/z=27.88px (fx=1000.0 B=0.0600m)
+[16:32:51.541] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0172,-0.2583,0.7175) 发布xyz=(0.7175,-0.0172,0.2583) 期望机体系=(0.7175,-0.0172,0.2583) OK | K 1280x720 == depth 1280x720
+[16:32:51.541] [check] cloud 样本 i=741 (u,v)=(152,360) 光学=(-0.3082,0.0000,0.6316) 发布xyz=(0.6316,0.3082,-0.0000) 期望机体系=(0.6316,0.3082,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:32:51.541] [check] cloud 样本 i=1843 (u,v)=(80,712) 光学=(-1.5229,0.9573,2.7195) 发布xyz=(2.7195,1.5229,-0.9573) 期望机体系=(2.7195,1.5229,-0.9573) OK | K 1280x720 == depth 1280x720
+[16:32:51.717] [TX] topic=/robot_control/depth payload={"seq":114,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1870,"bytes":57620,"frags":43}
+[16:32:51.717] [TX] topic=/robot_control/pointcloud payload={"seq":114,"points":1870,"bytes":22452,"frags":17}
+[16:32:51.748] [TX] topic=/robot_control/depth payload={"seq":115,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1870,"bytes":57620,"frags":43}
+[16:32:51.748] [TX] topic=/robot_control/pointcloud payload={"seq":115,"points":1870,"bytes":22452,"frags":17}
+[16:32:51.831] [TX] topic=/robot_control/depth payload={"seq":116,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1870,"bytes":57620,"frags":43}
+[16:32:51.831] [TX] topic=/robot_control/pointcloud payload={"seq":116,"points":1870,"bytes":22452,"frags":17}
+[16:32:51.959] [TX] topic=/robot_control/depth payload={"seq":117,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1870,"bytes":57620,"frags":43}
+[16:32:51.959] [TX] topic=/robot_control/pointcloud payload={"seq":117,"points":1870,"bytes":22452,"frags":17}
+[16:32:52.009] [TX] topic=/robot_control/depth payload={"seq":118,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1870,"bytes":57620,"frags":43}
+[16:32:52.009] [TX] topic=/robot_control/pointcloud payload={"seq":118,"points":1870,"bytes":22452,"frags":17}
+[16:32:52.050] [TX] topic=/robot_control/image_stereo payload={"seq":108,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x69defe02"}
+[16:32:52.110] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":120,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0x0eb1b111","tx_match":true}
+[16:32:52.143] [TX] topic=/robot_control/depth payload={"seq":120,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1870,"bytes":57620,"frags":43}
+[16:32:52.143] [TX] topic=/robot_control/pointcloud payload={"seq":120,"points":1870,"bytes":22452,"frags":17}
+[16:32:52.144] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":120,"points":1870,"bytes":22440,"hash":"0xa3c7f1c7","tx_match":true}
+[16:32:52.237] [TX] topic=/robot_control/depth payload={"seq":121,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.934,"valid":1870,"bytes":57620,"frags":43}
+[16:32:52.237] [TX] topic=/robot_control/pointcloud payload={"seq":121,"points":1870,"bytes":22452,"frags":17}
+[16:32:52.320] [TX] topic=/robot_control/depth payload={"seq":122,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.619,"valid":2013,"bytes":57620,"frags":43}
+[16:32:52.320] [TX] topic=/robot_control/pointcloud payload={"seq":122,"points":2013,"bytes":24168,"frags":18}
+[16:32:52.427] [TX] topic=/robot_control/depth payload={"seq":123,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.619,"valid":2013,"bytes":57620,"frags":43}
+[16:32:52.427] [TX] topic=/robot_control/pointcloud payload={"seq":123,"points":2013,"bytes":24168,"frags":18}
+[16:32:52.526] [TX] topic=/robot_control/depth payload={"seq":124,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.619,"valid":2013,"bytes":57620,"frags":43}
+[16:32:52.526] [TX] topic=/robot_control/pointcloud payload={"seq":124,"points":2013,"bytes":24168,"frags":18}
+[16:32:52.692] [TX] topic=/robot_control/depth payload={"seq":125,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.619,"valid":2013,"bytes":57620,"frags":43}
+[16:32:52.692] [TX] topic=/robot_control/pointcloud payload={"seq":125,"points":2013,"bytes":24168,"frags":18}
+[16:32:52.715] [TX] topic=/robot_control/depth payload={"seq":126,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.619,"valid":2013,"bytes":57620,"frags":43}
+[16:32:52.715] [TX] topic=/robot_control/pointcloud payload={"seq":126,"points":2013,"bytes":24168,"frags":18}
+[16:32:52.815] [TX] topic=/robot_control/image_stereo payload={"seq":119,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xff22400c"}
+[16:32:52.824] [TX] topic=/robot_control/depth payload={"seq":127,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.619,"valid":2013,"bytes":57620,"frags":43}
+[16:32:52.824] [TX] topic=/robot_control/pointcloud payload={"seq":127,"points":2013,"bytes":24168,"frags":18}
+[16:32:52.930] [TX] topic=/robot_control/depth payload={"seq":129,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.619,"valid":2013,"bytes":57620,"frags":43}
+[16:32:52.930] [TX] topic=/robot_control/pointcloud payload={"seq":129,"points":2013,"bytes":24168,"frags":18}
+[16:32:53.010] [RX] topic=/robot_control/depth node=stereo_camera_node_depth payload={"seq":130,"w":160,"h":90,"unit":"m","bytes":57600,"hash":"0xf0403762","tx_match":true}
+[16:32:53.019] [TX] topic=/robot_control/depth payload={"seq":130,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.619,"valid":2013,"bytes":57620,"frags":43}
+[16:32:53.019] [TX] topic=/robot_control/pointcloud payload={"seq":130,"points":2013,"bytes":24168,"frags":18}
+[16:32:53.019] [RX] topic=/robot_control/pointcloud node=stereo_camera_node_cloud payload={"seq":130,"points":2013,"bytes":24156,"hash":"0x3183c969","tx_match":true}
+[16:32:53.132] [TX] topic=/robot_control/depth payload={"seq":131,"w":160,"h":90,"unit":"m","z_min":0.632,"z_max":7.619,"valid":2013,"bytes":57620,"frags":43}
+[16:32:53.132] [TX] topic=/robot_control/pointcloud payload={"seq":131,"points":2013,"bytes":24168,"frags":18}
+[16:32:53.169] [INF] duration 到时，准备退出
+[16:32:53.169] [INF] 停止定时发布...
+[16:32:53.694] [TX] topic=/robot_control/image_stereo payload={"seq":128,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xb60c20bf"}
+[55096] [32m|INF|[37m<TCP_Server> Server stopped
+[55096] [32m|INF|[37m<HTTP_Server> Server stopped
+[55096] [32m|INF|[37m<TCP_Server> Server stopped
+[55096] [32m|INF|[37m<HTTP_Server> Server stopped
+[55096] [32m|INF|[37m<TCP_Server> Server stopped
+[55096] [32m|INF|[37m<HTTP_Server> Server stopped
+[51156] [32m|INF|[37m<CameraBase> 采集线程退出
+[16:32:53.986] [INF] stereo_camera_node 正常退出 tx depth=116 cloud=116 image=15 rx depth=116 cloud=116 image=0
+[55096] [32m|INF|[37m<UDP_Socket> Unbound
+[55096] [32m|INF|[37m<UDP_Socket> Unbound
+[55096] [32m|INF|[37m<UDP_Socket> Unbound
+[55096] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[55096] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[55096] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[0m[55096] [32m|INF|[37m<ShaderLoader> 已关闭

@@ -38,6 +38,11 @@ namespace rhi {
         // 计算调度组数上限（三维）；0 表示未知，调用方需按保守值兜底
         // GL: GL_MAX_COMPUTE_WORK_GROUP_COUNT（X 可达 2^31-1，Y/Z 通常 65535）
         uint32_t max_compute_work_group_count[3] = {0, 0, 0};
+        // 单个 workgroup 可用的共享内存上限（字节）；0 = 未知（调用方按保守值 32768 兜底）
+        // GL: GL_MAX_COMPUTE_SHARED_MEMORY_SIZE（GL 4.3 核心，常量 0x8262）
+        // VK: VkPhysicalDeviceLimits::maxComputeSharedMemorySize
+        // DX12: 无此概念（无用户可寻址 LDS），保持 0
+        uint32_t max_compute_shared_memory_size = 0;
         // 单个 storage buffer 最大字节数；0 = 未知（调用方用兜底阈值）
         // GL: GL_MAX_SHADER_STORAGE_BLOCK_SIZE（GL 4.3 核心）
         // DX12: 无 GL 式 SSBO 上限，上报硬件单资源地址上限 2^MaxGPUVirtualAddressBitsPerResource-1

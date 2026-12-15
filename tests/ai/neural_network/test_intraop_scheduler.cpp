@@ -143,6 +143,20 @@ core::intraop_work_desc make_desc(long long work, long long units, int hint) {
     return wd;
 }
 
+// 预算式的**测试侧镜像**（T2 起）：与 `intraop_scheduler.cpp` 的 decide_intraop ③ 逐字同式。
+//   budget = clamp((池线程数 − load_effective) / max(1, 在途帧数), 1, hint)
+// 刻意在测试里独立写一遍（而不是调用库内私有函数）：公式若被改动，这里会立刻对不上，
+// 从而留下「契约变了」的证据。除法是整数除法（库内同为 int），故用 int 运算。
+int expect_budget(int threads, double load_effective, int hint, int inflight_frames) {
+    const int divisor = (inflight_frames > 1) ? inflight_frames : 1;
+    int budget = threads - static_cast<int>(load_effective);
+    if (budget < 0) budget = 0;
+    budget /= divisor;
+    if (budget > hint) budget = hint;
+    if (budget < 1) budget = 1;
+    return budget;
+}
+
 // ==============================================================================
 // 带 90s 看门狗的执行器：池任务内调用算子；死锁时响亮退出（不挂住 CI）
 // ==============================================================================
@@ -445,7 +459,10 @@ DEBUG_TEST_F(sched_fixture, high_load_compresses_width_budget) {
     DEBUG_EXPECT_EQ(high.load_instant, 11);
     DEBUG_EXPECT_FLOAT_EQ(high.load_mean, 9.0, 1e-9);
     DEBUG_EXPECT_FLOAT_EQ(high.load_effective, 9.0, 1e-9);   // 瞬时 11 ≥ 均值 9 ⇒ ceil(9)
-    DEBUG_EXPECT_EQ(high.width_budget, std::max(1, threads - 9));
+    // T2：预算改为「差额 ÷ 在途帧数」。此处 set_frame_context(4, …) ⇒ 在途 4 帧，
+    // 除数 4（**含自己**口径，见 intraop_scheduler.cpp ③ 的口径注释）。
+    DEBUG_EXPECT_EQ(high.inflight_frames, 4);
+    DEBUG_EXPECT_EQ(high.width_budget, expect_budget(threads, 9.0, hint, 4));
     DEBUG_EXPECT_LT(high.width_budget, base.width_budget);
 
     // 记账：peak_width_budget 留下「负载真的把它压下来了」的证据
@@ -460,7 +477,9 @@ DEBUG_TEST_F(sched_fixture, high_load_compresses_width_budget) {
     const core::intraop_decision ctx = core::decide_intraop(wd);
     DEBUG_EXPECT_EQ(ctx.load_instant, 9);
     DEBUG_EXPECT_FLOAT_EQ(ctx.load_effective, 9.0, 1e-9);
-    DEBUG_EXPECT_EQ(ctx.width_budget, std::max(1, threads - 9));
+    // T2：在途 6 帧 ⇒ 除数 6（含自己口径）
+    DEBUG_EXPECT_EQ(ctx.inflight_frames, 6);
+    DEBUG_EXPECT_EQ(ctx.width_budget, expect_budget(threads, 9.0, hint, 6));
     DEBUG_EXPECT_LT(ctx.width_budget, base.width_budget);
 
     core::note_intraop_decision(ctx);
@@ -491,7 +510,9 @@ DEBUG_TEST_F(sched_fixture, idle_load_recovers_immediately_from_instant) {
     DEBUG_EXPECT_EQ(hot.load_instant, 2);
     DEBUG_EXPECT_FLOAT_EQ(hot.load_mean, 2.0, 1e-9);
     DEBUG_EXPECT_FLOAT_EQ(hot.load_effective, 2.0, 1e-9);
-    DEBUG_EXPECT_EQ(hot.width_budget, std::max(1, std::min(threads - 2, hint)));
+    // T2：在途 3 帧 ⇒ 除数 3（含自己口径）
+    DEBUG_EXPECT_EQ(hot.inflight_frames, 3);
+    DEBUG_EXPECT_EQ(hot.width_budget, expect_budget(threads, 2.0, hint, 3));
 
     // 负载立刻回落：滑窗均值仍是 2（历史未退），但有效负载取瞬时值 ⇒ 宽度马上还回去
     core::set_frame_context(0, 0);
@@ -499,6 +520,9 @@ DEBUG_TEST_F(sched_fixture, idle_load_recovers_immediately_from_instant) {
     DEBUG_EXPECT_EQ(idle.load_instant, 0);
     DEBUG_EXPECT_FLOAT_EQ(idle.load_mean, 2.0, 1e-9);     // 均值仍是历史高位
     DEBUG_EXPECT_FLOAT_EQ(idle.load_effective, 0.0, 1e-9); // 有效负载 = 瞬时（恢复求快）
+    // 无帧上下文 ⇒ 除数退化为 1 ⇒ 预算等于「池线程数」被 hint 封顶
+    // （这正是 V1 走的路径：C1 的保命机制在测试里可见）
+    DEBUG_EXPECT_EQ(idle.inflight_frames, 0);
     DEBUG_EXPECT_EQ(idle.width_budget, std::min(threads, hint));
     DEBUG_EXPECT_GT(idle.width_budget, hot.width_budget);
 
@@ -508,7 +532,8 @@ DEBUG_TEST_F(sched_fixture, idle_load_recovers_immediately_from_instant) {
     const core::intraop_decision spike = core::decide_intraop(wd);
     DEBUG_EXPECT_EQ(spike.load_instant, 9);
     DEBUG_EXPECT_FLOAT_EQ(spike.load_effective, 3.0, 1e-9);   // ceil(均值 3)
-    DEBUG_EXPECT_EQ(spike.width_budget, std::max(1, threads - 3));
+    DEBUG_EXPECT_EQ(spike.inflight_frames, 10);
+    DEBUG_EXPECT_EQ(spike.width_budget, expect_budget(threads, 3.0, hint, 10));
 
     print(MES::_inf,
           "<test_intraop_scheduler> T4 空闲恢复：高位 budget={}（mean=2）→ 回落 budget={} "

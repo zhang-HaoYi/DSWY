@@ -6,7 +6,7 @@
  *   无参       -> run_launcher（前端启动器，T7 填充探活与拉起）
  *   --server   -> run_server（后端常驻，T4 填充 HTTP 与 ctl）
  *   #3-#8      -> run_business_command（业务命令转发，T7 填充）
- *   --run      -> run_session（本地运行会话：闸门 + 拉起 llama-server + 流式交互）
+ *   --run      -> run_session（本地运行会话：复用/拉起后端 + v1 流式交互）
  *   --help     -> print_help（静态帮助，前端本地输出）
  * 互斥规则与退出码在 cli_parser 判定，本文件只做分发，不含业务逻辑（约束 C1）。
  *
@@ -111,8 +111,9 @@ int lingshu_main(int argc, char* argv[]) {
         case RunMode::cmd_stop:
             return lingshu::run_stop(opts);
         case RunMode::cmd_run:
-            // T7：--run 在前端进程内完成闸门 + 拉起 + 直连 llama 端口读流，
-            // 绝不落到 run_business_command（那会 POST /api/command「run」，违 C1）
+            // T6：--run 只作后端 v1 API 客户端（复用/拉起后端后经
+            // /lingshu/v1/chat/completions 读流），绝不落到 run_business_command
+            // （那会 POST /api/command「run」，违 C1）
             return lingshu::run_session(opts);
         default:
             return lingshu::run_business_command(opts);

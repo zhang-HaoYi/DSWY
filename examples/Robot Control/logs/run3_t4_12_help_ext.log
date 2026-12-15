@@ -1,0 +1,19 @@
+CMD: "build\bin\Release\Robot Control\rocore.exe" --help ext_node_demo
+TIME: 2026-12-06 14:55:35
+PRE-PROCS: 
+--- STDOUT/STDERR ---
+[34708] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[14:55:35.157] [INF] --help 转发 [ext_node_demo]: "E:\文档\work_space\C++\My_lib\build\bin\Release\Robot Control\package\ext_node_demo\ext_node_demo.exe" --help  cwd=E:\文档\work_space\C++\My_lib\build\bin\Release\Robot Control\package\ext_node_demo
+ext_node_demo（外部第三方节点接入验收物）用法
+用法: ext_node_demo.exe [--help] [--duration <秒>] [--name <节点名>] [--interval <ms>]
+
+参数:
+  --help              打印本用法后退出（退出码 0）
+  --duration <秒>     到时自动退出（0 = 直到收到 shutdown 话题）
+  --name <节点名>     默认 ext_node_demo
+  --interval <ms>     hello 发布间隔（默认 1000，下限 50）
+  未知参数: 忽略（保持既有行为不变）
+[34708] [32m|INF|[37m<uid_manager> 析构
+
+--- EXITCODE: 0 ---
+POST-PROCS: 

@@ -1,0 +1,86 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-11-15-rhi-vulkan-backend.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-f35ec69b56",
+  "createdAt": "2026-11-15T13:07:32.760Z",
+  "updatedAt": "2026-11-15T13:07:32.760Z",
+  "sessions": [
+    {
+      "label": "s-f35ec69b56",
+      "id": "session-01b0b8b6-ac7b-4abc-9fd9-0c8728b4fe51",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-11-15T13:07:32.765Z",
+      "lastFrozen": "2026-11-15T13:07:32.760Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-f35ec69b56__T1-rhi-dx12-submitter-real-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-f35ec69b56__T1-rhi-dx12-submitter-real-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复审查轮",
+          "file": "s-f35ec69b56__T1-rhi-dx12-submitter-real-修复审查轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-f35ec69b56__T1-rhi-dx12-submitter-real-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-f35ec69b56__T2-rhi-dx12-feature-honest-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-f35ec69b56__T2-rhi-dx12-feature-honest-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-f35ec69b56__T3-rhi-vk-skeleton-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-f35ec69b56__T3-rhi-vk-skeleton-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-f35ec69b56__T4-rhi-vk-device-core-实现轮.md"
+        }
+      ]
+    }
+  ],
+  "tasks": [],
+  "files": [
+    "s-f35ec69b56__T1-rhi-dx12-submitter-real-修复审查轮.md",
+    "s-f35ec69b56__T1-rhi-dx12-submitter-real-修复轮.md",
+    "s-f35ec69b56__T1-rhi-dx12-submitter-real-实现轮.md",
+    "s-f35ec69b56__T1-rhi-dx12-submitter-real-质量轮.md",
+    "s-f35ec69b56__T2-rhi-dx12-feature-honest-实现轮.md",
+    "s-f35ec69b56__T2-rhi-dx12-feature-honest-质量轮.md",
+    "s-f35ec69b56__T3-rhi-vk-skeleton-实现轮.md",
+    "s-f35ec69b56__T3-rhi-vk-skeleton-质量轮.md",
+    "s-f35ec69b56__T4-rhi-vk-device-core-实现轮.md"
+  ]
+}

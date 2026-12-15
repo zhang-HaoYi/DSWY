@@ -1,0 +1,42 @@
+# T7-hotspot-diagnosis-实现轮
+
+生成时间：2026-12-13T07:48:39.069Z
+> 会话：s-28bb49618d
+
+## 本轮目标
+T7 第 1 轮为只读取证轮（未改任何源码/测试/CMake/手册，未改动仓库任何文件）：用实测 CPU 利用率、两路池状态证据、intraop 调用点清单、按算子反解的成本模型，回答 Q1-Q6，产出可执行优化候选排序与前 2 名推荐，交修复轮执行。所有产物只写 build\t7_diag\。
+
+## 变更文件
+- build\t7_diag\q1_v3cpu_samples.csv + q1_v3cpu_bench.log：我自跑 v3cpu 1 轮的 CPU 秒/墙钟采样与 bench 输出（epoch_s=422.718、loss=36.2248）
+- build\t7_diag\cpu_util.py + cpu_util_v3.txt：平均核心数计算（ALL 2.398、FIT(wall≥15s) 2.397）
+- build\t7_diag\q5_v1cpu_samples.csv + q5_v1cpu_bench.log：同窗口 v1cpu 1 轮（epoch_s=361.673、loss=36.0795），日志含 v1 自带的 [t4-attr]/[t4dh-attr] 逐算子反向段
+- build\t7_diag\agg_nodes.py + agg_nodes.txt：真网 profile 9472 行的逐节点前/反向聚合（含 bwd/fwd 比）
+- build\t7_diag\bn_model.py + bn_model.txt：BN 反向 O(C*E) 成本模型反解与复合算子外推
+- build\t7_diag\conv_traversal.py + conv_traversal.txt：conv 反向 4 趟标量遍历量估算（52 个 conv/样本）
+
+## 关键决策
+- Q1 硬结论：v3 CPU 臂拟合窗口（wall≥15s，406.7 s）内 CPU 秒 974.9 ⇒ 平均 2.397 核（整体 2.398，30 s 分桶 2.28-2.49 稳定）；本机 16 物理/32 逻辑（Win32_Processor）⇒ 仅用 15.0% 物理核、7.5% 逻辑核。证据 build\t7_diag\cpu_util_v3.txt + q1_v3cpu_samples.csv。
+- Q2 硬结论：两条路都初始化了池。(a) bench run_v3 (tests\ai\neural_network\v3\bench_train_baseline.cpp:266) → ensure_pool (254-261) 16 核线程/最大 32；(b) profile 真网 run_real_dataset ensure_pool (tests\ai\neural_network\v3\test_v3_train_profile.cpp:454) 在 Trainer::create(456) 之前。两路日志都有 '<Thread_pool> 线程池初始化成功，当前核心线程数16，最大线程数32'(realnet_run.log:4 / q1_v3cpu_bench.log)。派结论：T6 的 concurrency=1/tasks=1 不能推出『intraop 不咬』——那两个字段是插桩写死的常量（train_session.cpp:319 与 567 的 V3TPROF_NODE_END(..., 1, 1, ...)），不是测量值。
+- Q3 硬结论：backward 路径 0 个 decide_intraop / run_intraop_blocks 调用点（decide_intraop 调用点只有 conv2d_operator.cpp:440,1980、concat_operator.cpp:253、pooling_operator.cpp:829,1466，全部在 forward；run_intraop_blocks/decided 同）。反向唯一并行入口是 conv2d backward 直连 gemm_mt（conv2d_operator.cpp:693 gemm_mt_f16 / 710 dw / 729 dx），它不看 intraop 提示，只受 gemm.cpp:309-323 四层回退（env / in_pool_task / 池未初始化 / M*N*K<64^3）与 M 行切块约束；batch_norm/silu/upsample/sppf 全文件零并行原语；c2f 只经子算子间接并行；detect_head backward 用池投 6 条链（detect_head_operator.cpp:751-787），链内 gemm 因 in_pool_task 回落单线程（gemm.cpp:312）。
+- Q4/成本模型硬结论：BatchNormOperator::backward（batch_norm_operator.cpp:351-368）是 O(C*E) —— 对每个通道整张量扫一遍，循环体内还带 (idx/spatial)%C 两次整数除余。用 7 个独立 BN 节点反解 k=0.673 ns/(C*E) 迭代（0.650-0.731，相对极差 12%）；5 个 C*E 完全相同（104.86M）而 E 差 4 倍（3.28M vs 0.82M）的节点实测 68.16-76.70 ms ⇒ 成本由 C*E 而非 E 决定。按同一 k 外推：全部 BN 反向 ≈ 251 s（独立 50.0 s + c2f 内部 189.7 s + sppf 11.3 s），占节点墙 415.6 s 的 60.4%。加性检验：n18 c2f 预测 BN 175 + conv 15 + 杂 5 = 195 ms vs 实测 194.4 ms；n06 247 vs 249。
+- Q5 硬结论：v1 自带 [t4-attr] 给出同窗口逐算子反向段：c2f 212239 ms / batch_norm 49965 / sppf 11638 / conv2d 9679 / detect_head 32（其内 t4dh branch_bwd 24248）/ silu 708 / concat 142 / upsample 97，bwd_cpu_multi_sum=284500 ms；v3 同窗口（我自跑 422.718 s、v1 361.673 s ⇒ +16.9%）逐算子：c2f 230199.8 / detect_head 54053.3 / batch_norm 49980.1 / conv2d 13614.6 / sppf 12306.5。差分与 gemm 含量强相关：纯串行无 gemm 的 BN 0.0%、sppf +5.7%、c2f +8.5%、gemm-only 的 conv2d +40.7%、detect_head +122.9%。同期发现两臂执行面配方不同（不是算子实现不同）：v1 经 RuntimeScheduler::init(mode,0)（src\AI\neural_network\runtime\runtime_scheduler.cpp:67-77）把池建成 hardware_concurrency=32 核线程/最大 64 并调 CPUDispatch::init()（日志 '核心线程数32，最大线程数64' + '最佳 GEMM 实现: AVX-512'）；v3 臂只有 bench 的 ensure_pool 建的 16/32，且无 CPUDispatch 初始化（v3 日志无 [CPUDispatch] 行）⇒ gemm_mt 的 micro_m 走 AUTO=1、池宽减半。
+- Q6 排序（详见 next）：C1 BN 反向 O(C*E)→O(E)（省 ~244 s，59%，位级不变）与 C2 让 v3 训练路径按 v1 同配方初始化执行面（CPUDispatch::init + 池 hw 而非 hw/2，省 20-40 s，5-10%，位级不变）为前 2 名；C3 conv 反向 4 趟标量遍历（转置分块/col2im 改 gather/去冗余清零）次之。
+
+## 验证方式与结果
+本轮为只读取证：全程只写 build\t7_diag\，未编辑任何源码/测试/CMake/手册，未 commit/git add/checkout；未派子代理；未构建（无需构建，全部用既有 Release 产物）。①Q1：build\tests\Release\neural_network\bench_train_baseline.exe v3cpu 1（后台采样 Get-Process CPU/2 s）⇒ exit=0 wall=423.84 s、bench 报 epoch_s=422.718、loss=36.2248（与 T6 逐位同值）；FIT 窗口 15.1→421.8 s，CPU 36.2→1011.1 s ⇒ 2.397 核；日志 q1_v3cpu_bench.log / q1_v3cpu_samples.csv / cpu_util_v3.txt。②Q2：realnet_run.log:4 与 q1/q5 bench 日志各 1 行池初始化；源码行 bench:254-261+266、profile:381-388+454+456。③Q3：Get-ChildItem -Recurse src\AI\neural_network -Include *.cpp,*.h | Select-String 'decide_intraop|run_intraop_blocks|run_intraop_decided|gemm_mt\('（结果见上 decisions 的行号清单）；按文件审计并行原语：silu/upsample/batch_norm/sppf = 0 命中，conv2d = 17,226,440,467,500,693,710,729,1980，detect_head = 751,766。④Q4：python build\t7_diag\bn_model.py ⇒ k 反解表（0.650-0.731 ns/迭代）+ 复合算子外推（c2f 8 个节点预测占比 70.9%-90.8%，SPPF 92%）+ 加性检验。⑤Q5：同一窗口再跑 bench_train_baseline.exe v1cpu 1（同采样）⇒ exit=0 wall=363.18 s、epoch_s=361.673、loss=36.0795；日志 q5_v1cpu_bench.log 的 [t4-attr]/[t4dh-attr] 行给出逐算子反向段；v3/v1 比值 422.718/361.673=1.169（同窗口），与 T6 跨窗口 17.6%（436.7/371.4）方向一致。⑥Q6：候选表基于上述实测与模型（每项写出可优化比例依据，见 next）。
+
+## 未完成项
+- Q5 的差额虽已定位到『gemm 含量相关的算子』并找到两臂执行面配方差异（CPUDispatch 未初始化 + 池宽 16 vs 32），但三者的定量拆分（池宽、micro 块大小、逐样本 N=1 的 4 倍调用数）没有实测分离——需要在修复轮做三组 A/B（仅改池宽 / 仅改 CPUDispatch / 两者都改）才能给出各自份额；本轮不做（改代码即违规）。
+- BN 在复合算子内部（c2f 每节点 4-6 个、sppf 2 个）的耗时占比是模型外推：现有 MYLIB_C2F_PROFILE=1 只覆盖 c2f forward 的 run_chain（c2f_operator.cpp:65-100,485-488），backward 无任何探针，故 c2f 反向内部无法直接拆；外推已被 n06/n18 的加性检验支持，但仍需修复轮 A/B 实测确认。
+- 真网 profile 仍是单次读数（T6 口径），本轮未加跑第 2/3 次。
+- 本轮未验证 GPU/DX12 臂（不属 T7，T8 范围）；dag_trainer.cpp:707 的 use_gpu 只看枚举不查 available 的风险沿用 T6 登记。
+
+## 遗留风险
+- 成本模型对 c2f 内部给出 71-91% 的 BN 占比（见 next 表），若小张量下每迭代成本实际低于 0.673 ns，C1 的收益会从 59% 降到 ~45%；两个独立加性检验（n18 195 vs 194.4 ms、n06 247 vs 249 ms）支持高位，但仍须修复轮实测确认。
+- BN 反向改写必须保持『同一通道内 idx 递增』的累加序（当前实现即如此），否则 dbeta/dgamma 浮点求和序改变 ⇒ loss 位级漂移；dx 是逐元素无累加，任何遍历序都位级相同。
+- conv 反向的转置/col2im 改写必须保持 col2im 的贡献累加序（同一 im 元素按 kh、kw 递增到达），否则 dx 位级变化；去掉 std::fill(dw)/std::fill(grad_col) 前必须先核实 gemm 各 impl 在 beta==0 时是否仍读 C（gemm.cpp 的 detail::gemm_* 一律携带 beta，若读 C 则必须先清零，否则陈旧值 0*C 在 C 为 inf/nan 时污染）。
+- 本轮 CPU 秒是 OS 口径（Get-Process CPU），含数据加载与池初始化；已用 wall≥15 s 起点剔除，但整轮仍有 ±2% 窗口漂移可能；跨轮比较必须同窗口或同轮 A/B。
+- T6 与 T7 两轮的所有 v1-vs-v3 结论都建立在『v1 池 32/64 + CPUDispatch 已初始化、v3 池 16/32 + 未初始化』这对不同配方上（本轮首次举证）——在修复轮对齐配方之前，不得把 17.6%/13.9%/16.9% 当作『v3 执行器实现更慢』的结论。
+
+## 下一步建议
+修复轮候选排序（占比分母：真网 v3 节点墙 415.6 s / epoch 422.7 s；v1 臂同窗口 361.7 s）。C1【强烈推荐】BN 反向 O(C*E)→O(E)：改 src\AI\neural_network\operators\batch_norm_operator.cpp:351-368（统计累加 + dx 双层循环改 C 外层/每通道连续块，N 与 spatial 内层保序）。可省：BN 反向总 251 s → 约 7 s（单节点 68-77 ms → 1.5-2 ms，按同算子 forward 的 O(E) 实测 0.38-14.3 ms 与单遍 ~0.5-0.85 ns/元素估），省 ~244 s = 节点墙 59% / epoch 58%；可优化比例依据 = 迭代量从 C*E 降到 ~3E（C=32..256 ⇒ 压缩 10-85 倍）且 7 节点标定 k 稳定。影响面：共享算子 ⇒ v1 同时受益（v1 的 BN 反向实测 49.965 s 与 v3 49.980 s 逐位同级）；不改 loss/分配器语义；保持同通道 idx 递增序 ⇒ 期望位级不变，v1 回归需全绿（10 锚定 + 真网 train_loss 仍 36.2248）。工作量小（约 40 行，含 2D/3D 与 C 不整除边界），风险低（位级可验证）。C2【推荐】v3 训练路径按 v1 同配方初始化执行面：在 v3 Trainer/TrainSession 启动处补 core::CPUDispatch::instance().init()，并把 ensure_pool 的 n 由 hw/2 改为 hardware_concurrency（bench_train_baseline.cpp:254-261、test_v3_train_profile.cpp:381-388，或生产入口 examples/model/main.cpp:37 已有默认池宽但缺 CPUDispatch）。可省：两臂差分与 gemm 含量强相关（BN 0%、sppf +5.7%、c2f +8.5%、conv2d +40.7%、detect_head +122.9%），v3 的 gemm 相关反向约 80 s（conv 反向 gemm 60 s + det head 54 s 中 gemm 部分），拉到 v1 水平可省 20-40 s = 5-10%；可优化比例依据 = gemm_mt 池宽 16→32（gemm.cpp:327）与 micro_m AUTO=1→AVX-512 的 6（gemm.cpp:267-277,338）。影响面：仅执行面配置，位级不变（gemm_mt 块与单线程同函数同序，代码注释已论证）；需 v1 回归确认无扰动。工作量极小（3-6 行），风险低。C3 conv 反向的 4 趟 O(K*col_spatial) 标量遍历：conv2d_operator.cpp:676/702-707/728/739-745 与 col2im 实现 824-857。可省：ΣK*col_spatial=134.0 M 元素/样本（52 个 conv），3 趟+清零共 405.8 M 元素/样本 ⇒ 按 0.3-1 ns/元素 12-38 s；分块转置（省 ~8-12 s）+ col2im 改 gather 并按输出行并行（省 ~12-15 s）+ 去冗余清零（~2-3 s，须先核实 beta 语义），合计省 20-30 s = 5-7%。影响面：共享算子（v1 也受益）；转置/清零位级不变，col2im 需保贡献序。工作量中，风险中。C4 c2f 反向的整张量深拷贝链 + sanitize_grad 全扫：c2f_operator.cpp:651（g=grad_output）、663/680（chunk、g_residual）、690/695（add 新张量）、704（cat）、718（sanitize 全量 isfinite）。可省 ~2-4 s（0.5-1%）；仅当 C1 落地后剩余占比变大才值得做。影响面：共享算子、位级不变。工作量中，风险中。C5 v3 会话层每节点梯度拷贝与累加：train_session.cpp:502（gout 全量拷贝）、550-565（add_value_grad 逐元素累加）、355-364（clear_grads 整 arena 清零）。可省：由 profile 的 grad_bytes 9646899200 B/128 样本 = 75.4 MB/样本反推，gout+累加+清零约 300-350 MB/样本 ⇒ 4-6 s（1-1.5%）。影响面仅 v3 执行体；风险中。C6 detect_head 反向并行粒度：detect_head_operator.cpp:742-810 的 6 链投池 + 链内 gemm 因 in_pool_task 单线程（gemm.cpp:312）；v3 54.05 s vs v1 24.25 s（t4dh branch_bwd）。可省 15-25 s（3.5-6%），但与 C2 高度重叠，应先做 C2 再复测。风险高（线程嵌套/位级），非首选。修复轮实测计划与验收口径：①单窗口 3 次 bench v3cpu + 3 次 v1cpu 作基线（同构建）；②C1 落地后同窗口再 3+3 次，报中位与极差；③位级门：test_v3_train_profile.exe 与 _off 指纹仍 13099571715898345582、真网 train_loss 仍 36.2248、v1 臂 loss 仍 36.0795；④ctest 10 锚定全绿；⑤性能门：v3 epoch 中位 ≤ 240 s（C1 单独目标 ≤ 200 s，全额目标 ~179 s），v1 epoch 同步下降且位级同值；⑥C2 单独 A/B（仅池宽 / 仅 CPUDispatch / 两者）分离份额，用来替换本轮『取不到 + 原因』的 Q5 拆分。

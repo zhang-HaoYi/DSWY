@@ -197,6 +197,56 @@ bool point_in_box(double x, double y, const std::array<double, 4>& box,
            y <= (box[3] + t);
 }
 
+mylib::result<void> check_decode_op(const RawPrediction& raw, DecodeOp op) {
+    if (!raw.decode_folded) return mylib::result<void>::success();
+    const char* what = (op == DecodeOp::dfl_decode)
+                           ? "dfl_decode（8 行 DFL → bbox / dist2bbox × stride）"
+                           : "sigmoid(vis)";
+    return bad("V3P1001",
+               std::string("decode_folded=true 的原始预测禁止再次执行 ") + what +
+                   "：pose 图内已完成解码（坐标=letterbox 像素、vis 已 sigmoid），"
+                   "二次解码是静默数值错误（C7）");
+}
+
+mylib::result<void> check_vis_not_resigmoided(const RawPrediction& raw,
+                                              const HeadBinding& head,
+                                              std::int64_t class_id,
+                                              std::int64_t anchor) {
+    if (!raw.decode_folded) {
+        return bad("V3P1001",
+                   "vis 二次 sigmoid 自检只适用于 decode_folded=true 的原始预测"
+                   "（未折叠口径的 vis 语义由合成路径自行保证）");
+    }
+    const ClassKptBinding* b = head.class_of(class_id);
+    if (b == nullptr || !b->has_keypoints || b->kpt_channel < 0) {
+        return bad("V3P1001", "vis 自检的类别没有关键点通道（作物类结构性无 vis）");
+    }
+    if (anchor < 0 || anchor >= raw.anchors) {
+        return bad("V3P1001", "vis 自检的 anchor 越界");
+    }
+    const std::int64_t row = 4 + raw.nc + b->kpt_channel + 2;
+    if (row >= raw.rows()) {
+        return bad("V3P1001", "vis 自检的行号越界（kpt 段通道不足）");
+    }
+    const double stored = raw.at(row, anchor);
+    const auto kp = gather_keypoint(raw, head, class_id, anchor);
+    if (!kp.has_value()) {
+        return bad("V3P1001", "vis 自检取不到关键点（gather 返回 nullopt）");
+    }
+    // ① 逐位相等：gather 没有对 vis 做任何变换（含 clamp / 阈值 / sigmoid）
+    if (kp->conf != stored) {
+        return bad("V3P1001", "vis 自检失败：gather 返回的 conf 与存储值不逐位相等"
+                              "（存在额外变换）");
+    }
+    // ② 二次 sigmoid 是可检测的变换：sigmoid(v) != v（值域 (0,1) 内无不动点）
+    const double sig = 1.0 / (1.0 + std::exp(-stored));
+    if (sig == stored) {
+        return bad("V3P1001", "vis 自检失败：存储值在 sigmoid 下是不动点，"
+                              "无法区分「已 sigmoid」与「未 sigmoid」");
+    }
+    return mylib::result<void>::success();
+}
+
 std::vector<Survivor> nms_per_class(const RawPrediction& raw, const HeadBinding& head,
                                     const NmsConfig& cfg) {
     std::vector<Survivor> out;
@@ -333,11 +383,19 @@ std::optional<GatheredKeypoint> gather_keypoint(const RawPrediction& raw,
     //   （不是阈值过滤，不受任何 vis/置信度影响）。
     if (b == nullptr || !b->has_keypoints || b->kpt_channel < 0) return std::nullopt;
     if (anchor < 0 || anchor >= raw.anchors) return std::nullopt;
+    // ★ 已解码通道的「直接取本类 slot」实现（C7）：
+    //   行 = 4 + nc + class_kpt_channel，列 = anchor。本函数**不做**空间张量 gather：
+    //   4D [1,C,H,W] 的逐像素映射由 v3/run/raw_merge.h 的公共适配层在合并时完成；
+    //   3D [N,3K,A] 已解码布局在合并时按 anchor 列直接落表。两条布局到本函数时
+    //   都已经是「行布局」。
     const std::int64_t base = 4 + raw.nc + b->kpt_channel;
     if (base + 2 >= raw.rows()) return std::nullopt;
     GatheredKeypoint kp;
+    // ★ 坐标：letterbox 像素原样；只经 to_origin_coord 做**一次**逆映射（C7）。
     kp.x = to_origin_coord(raw, raw.at(base + 0, anchor), 0, raw.image_hw[1]);
     kp.y = to_origin_coord(raw, raw.at(base + 1, anchor), 1, raw.image_hw[0]);
+    // ★ vis：原样读表（图内已 sigmoid），**不再次 sigmoid、不做阈值处理**（C7）。
+    //   负向自检：check_vis_not_resigmoided 断言此处返回的 conf 与存储值逐位相等。
     kp.conf = raw.at(base + 2, anchor);
     return kp;
 }

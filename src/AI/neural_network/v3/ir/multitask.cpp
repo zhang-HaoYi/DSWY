@@ -107,6 +107,33 @@ const Node* find_node_named(const Ir& ir, const std::string& name) {
     return nullptr;
 }
 
+// ── kpt 任务分支可接受的算子种类（**集合**，不是单一 key）──────────────────
+//   - conv2d    ：既有 1×1 关键点分支（数据层/训练侧既有形态，缺省口径）；
+//   - pose_head ：复合关键点头（cv4 三尺度 CBS + 图内已解码的 kpt 段，见 T3 契约）。
+// 判据是「IR 里的事实」——前端按图结构上报 op_key，这里按集合比对；不存在
+// 「若模型是 X 则用 Y」的形态枚举（C11）。
+bool is_kpt_branch_op(const std::string& op_key) {
+    return op_key == "conv2d" || op_key == "pose_head";
+}
+
+// 报文里列出的期望种类（V3T1005 同步用同一份文本，避免两处漂移）。
+std::string kpt_branch_expected_ops() {
+    return "conv2d（1×1 关键点分支）或 pose_head（复合关键点头）";
+}
+
+// pose_head 的 kpt_shape=[K,3] 是**图事实**（前端读图写入 IR params），草种表派生的
+// kpt_channels 必须等于 3K；两者不一致 ⇒ 配置声明与图结构冲突（V3T1007 确定性拒绝），
+// 不得静默用配置值覆盖图声明。形态非法（缺键/长度 != 2/D != 3）⇒ 返回 false，由
+// validate 的 pose_head shape_fn 按它自己的契约报错，这里不重复判。
+bool pose_head_declared_kpt_channels(const Params& params, std::int64_t& out) {
+    auto it = params.find("kpt_shape");
+    if (it == params.end()) return false;
+    const auto* v = std::get_if<std::vector<std::int64_t>>(&it->second);
+    if (!v || v->size() != 2 || (*v)[0] < 1 || (*v)[1] != 3) return false;
+    out = (*v)[0] * 3;
+    return true;
+}
+
 }  // namespace
 
 mylib::result<HeadLayout> derive_head_layout(const HeadSpec& spec) {
@@ -265,6 +292,66 @@ mylib::result<HeadSpec> head_spec_from_params(const Params& params) {
     return mylib::result<HeadSpec>::success(std::move(s));
 }
 
+// T13-B：无 --task 时的通用 kpt head spec —— 只把 IR pose 事实翻译成结构声明，
+// 不派生草种表、不改任何既有数值逻辑（decode/算子一行不动）。
+mylib::result<HeadSpec> head_spec_from_pose(std::int64_t num_classes,
+                                            std::int64_t kpt_channels,
+                                            const std::vector<std::int64_t>& kpt_shape,
+                                            const std::string& head_node) {
+    if (num_classes <= 0) {
+        return mylib::result<HeadSpec>::failure(
+            mylib::error_code::invalid_argument,
+            "V3T1001 pose 事实构造 head spec: num_classes 必须 > 0（实际 " +
+                std::to_string(num_classes) + "）");
+    }
+    if (kpt_channels <= 0) {
+        return mylib::result<HeadSpec>::failure(
+            mylib::error_code::invalid_argument,
+            "V3T1001 pose 事实构造 head spec: kpt_channels 必须 > 0（实际 " +
+                std::to_string(kpt_channels) + "）");
+    }
+    if (kpt_shape.empty()) {
+        return mylib::result<HeadSpec>::failure(
+            mylib::error_code::invalid_argument,
+            "V3T1001 pose 事实构造 head spec: pose 事实 kpt_shape 为空");
+    }
+    if (kpt_shape[0] <= 0) {
+        return mylib::result<HeadSpec>::failure(
+            mylib::error_code::invalid_argument,
+            "V3T1001 pose 事实构造 head spec: kpt_shape[0] 必须 > 0（实际 " +
+                std::to_string(kpt_shape[0]) + "）");
+    }
+    if (kpt_channels != 3 * kpt_shape[0]) {
+        return mylib::result<HeadSpec>::failure(
+            mylib::error_code::invalid_argument,
+            "V3T1001 pose 事实构造 head spec: kpt_channels=" +
+                std::to_string(kpt_channels) + " 与 3*kpt_shape[0]=" +
+                std::to_string(3 * kpt_shape[0]) + " 不一致");
+    }
+    if (head_node.empty()) {
+        return mylib::result<HeadSpec>::failure(
+            mylib::error_code::invalid_argument,
+            "V3T1001 pose 事实构造 head spec: head_node 为空");
+    }
+    HeadSpec spec;
+    spec.kind = "kpt";
+    spec.branch_node = head_node;
+    spec.num_classes = num_classes;
+    spec.reg_max = 16;              // 与 HeadSpec 缺省一致；DFL 口径仍来自 det 任务
+    spec.branch_depth = 1;          // 缺省；branch_depth/strides 只在 conv2d 分支写结构键
+    spec.strides = {8, 16, 32};     // 缺省；pose_head 分支不写 strides
+    // 结构占位物种：不是草种表条目（不会出现在 JSON/草种表里），只是为了复用
+    // derive_head_layout 的「一个物种 + 全部类别引用它」通道派生口径。
+    SpeciesKpt placeholder;
+    placeholder.name = "pose_facts_all_classes";
+    placeholder.keypoints = kpt_shape[0];
+    placeholder.crop = false;       // 通用口径：无作物概念，全部类别共享全部关键点通道
+    spec.species.push_back(std::move(placeholder));
+    spec.class_species.assign(static_cast<std::size_t>(num_classes), 0);
+    spec.embed_dim = 0;
+    return mylib::result<HeadSpec>::success(std::move(spec));
+}
+
 mylib::result<void> apply_task_head_specs(Ir& ir) {
     for (auto& task : ir.tasks) {
         // 只校验 T5 编码的 head spec（含 branch_node）；T1 的自由 metadata 原样放过
@@ -314,11 +401,13 @@ mylib::result<void> apply_task_head_specs(Ir& ir) {
             set_str(branch->params, "task_kind", "det");
             set_int(branch->params, "det_channels", lay.det_channels);
         } else if (spec.kind == "kpt") {
-            if (branch->op_key != "conv2d") {
+            // 分支算子种类：conv2d（1×1 关键点分支）或 pose_head（复合关键点头）——
+            // 集合判据，不认死某一种（C11：能力由 IR 结构事实驱动）。
+            if (!is_kpt_branch_op(branch->op_key)) {
                 return mylib::result<void>::failure(
                     mylib::error_code::invalid_argument,
-                    "V3T1005 kpt 任务分支节点 " + spec.branch_node +
-                        " 的算子应为 conv2d（1×1 关键点分支），实际 " + branch->op_key);
+                    "V3T1005 kpt 任务分支节点 " + spec.branch_node + " 的算子应为 " +
+                        kpt_branch_expected_ops() + "，实际 " + branch->op_key);
             }
             if (lay.kpt_channels <= 0) {
                 return mylib::result<void>::failure(
@@ -326,20 +415,46 @@ mylib::result<void> apply_task_head_specs(Ir& ir) {
                     "V3T1004 task \"" + task.name +
                         "\" 没有任何关键点通道（草种表里没有非作物且 keypoints>0 的物种）");
             }
-            set_int(branch->params, "out_channels", lay.kpt_channels);
-            set_int(branch->params, "kernel_size", 1);
-            set_int(branch->params, "padding", 0);
-            set_str(branch->params, "task_kind", "kpt");
+            // 按算子种类分别注入：conv2d 的结构键（out_channels/kernel_size/padding）
+            // 只对 conv2d 写；pose_head 的 schema 没有这些键，写进去只会污染 ir_hash
+            // 且与其契约无关（C11-② 的「无无用键」口径）。
+            if (branch->op_key == "conv2d") {
+                set_int(branch->params, "out_channels", lay.kpt_channels);
+                set_int(branch->params, "kernel_size", 1);
+                set_int(branch->params, "padding", 0);
+            } else {
+                std::int64_t declared = 0;
+                if (pose_head_declared_kpt_channels(branch->params, declared) &&
+                    declared != lay.kpt_channels) {
+                    return mylib::result<void>::failure(
+                        mylib::error_code::invalid_argument,
+                        "V3T1007 task \"" + task.name + "\" 的草种表派生 kpt_channels=" +
+                            std::to_string(lay.kpt_channels) +
+                            " 与分支节点 " + spec.branch_node + " 的 kpt_shape 图声明"
+                            "（3K=" + std::to_string(declared) +
+                            "）不一致：配置不得改写图结构事实");
+                }
+            }
+            // 布局事实（两种分支共用）：kpt_channels 是**契约键**（pose_head 的
+            // params_schema 也登记了它），其余四项是任务级通道布局，postprocess/loss
+            // 侧按 IR params 消费。
             set_int(branch->params, "kpt_channels", lay.kpt_channels);
-            set_int(branch->params, "num_classes", spec.num_classes);
-            set_int(branch->params, "embed_dim", spec.embed_dim);
             set_list(branch->params, "species_kpt_channels", lay.species_kpt_channels);
             set_list(branch->params, "class_kpt_offset", lay.class_kpt_offset);
             set_list(branch->params, "class_kpt_channels", lay.class_kpt_channels);
             set_list(branch->params, "loss_mask_shape", lay.loss_mask_shape);
-            if (!lay.embedding_shape.empty()) {
-                set_list(branch->params, "embedding_shape", lay.embedding_shape);
+            if (branch->op_key == "conv2d") {
+                // 既有 conv2d 分支的键集合逐项保持不变（缺省模型零回归）。
+                set_str(branch->params, "task_kind", "kpt");
+                set_int(branch->params, "num_classes", spec.num_classes);
+                set_int(branch->params, "embed_dim", spec.embed_dim);
+                if (!lay.embedding_shape.empty()) {
+                    set_list(branch->params, "embedding_shape", lay.embedding_shape);
+                }
             }
+            // pose_head 分支：不写 out_channels/kernel_size/padding/num_classes/
+            // embed_dim/task_kind —— 那些键不在 pose_head 的契约里，写进去只会
+            // 污染 ir_hash 并误导执行器（C11-②：键必须对应真实结构能力）。
         } else {
             return mylib::result<void>::failure(
                 mylib::error_code::invalid_argument,
@@ -382,10 +497,34 @@ bool validate_task_head_specs(const Ir& ir, std::vector<std::string>* diagnostic
                  spec.branch_node);
             continue;
         }
-        const std::string want_op = (spec.kind == "det") ? "detect_head" : "conv2d";
-        if (branch->op_key != want_op) {
-            diag("bad_head_spec: task \"" + task.name + "\" 分支节点 " +
+        // 期望算子种类：det ⇒ detect_head；kpt ⇒ 集合 {conv2d, pose_head}（与
+        // apply_task_head_specs 同一集合判据，报文同源）；其余 kind 沿用既有口径。
+        std::string want_op;
+        bool op_ok = false;
+        if (spec.kind == "det") {
+            want_op = "detect_head";
+            op_ok = (branch->op_key == want_op);
+        } else if (spec.kind == "kpt") {
+            want_op = kpt_branch_expected_ops();
+            op_ok = is_kpt_branch_op(branch->op_key);
+        } else {
+            want_op = "conv2d";
+            op_ok = (branch->op_key == want_op);
+        }
+        if (!op_ok) {
+            diag("bad_head_spec: task \"" + task.name + "\" V3T1005 分支节点 " +
                  spec.branch_node + " 算子应为 " + want_op + "，实际 " + branch->op_key);
+        }
+        // pose_head 的图声明（kpt_shape=[K,3]）与草种表派生通道必须互洽（V3T1007）。
+        if (spec.kind == "kpt" && branch->op_key == "pose_head") {
+            std::int64_t declared = 0;
+            if (pose_head_declared_kpt_channels(branch->params, declared) &&
+                declared != lay.kpt_channels) {
+                diag("bad_head_spec: task \"" + task.name + "\" V3T1007 草种表派生 "
+                     "kpt_channels=" + std::to_string(lay.kpt_channels) +
+                     " 与分支节点 " + spec.branch_node + " 的 kpt_shape 图声明（3K=" +
+                     std::to_string(declared) + "）不一致");
+            }
         }
         if (spec.kind == "kpt" && lay.kpt_channels <= 0) {
             diag("bad_head_spec: task \"" + task.name + "\" 没有任何关键点通道");

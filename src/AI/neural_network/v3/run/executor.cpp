@@ -49,6 +49,7 @@
 
 #include "AI/neural_network/core/gemm.h"
 #include "AI/neural_network/operators/conv2d_operator.h"
+#include "AI/neural_network/v3/run/profile_layer.h"  // 关闭态整段为空（C1）
 #include "runtime/thread_pool.hpp"
 
 namespace AI::neural_network::v3::run {
@@ -658,6 +659,8 @@ private:
         const std::uint64_t seq = f.seq;
         frames_.emplace(seq, std::move(fp));
         ++frames_submitted_;
+        // 性能调试层（T2）：帧提交登记（帧级 frame_ms 的起点与传输字节的快照）。
+        V3PROF_FRAME_SUBMITTED(seq);
 
         for (std::size_t i = 0; i < plan_.nodes.size(); ++i) {
             if (f.deps[i] == 0) {
@@ -857,6 +860,10 @@ private:
                     const int nvec = out_spatial - tail;
                     const int ntiles = nvec / 16;
                     const int units = ntiles + tail;
+                    // 性能调试层（T2）：本节点一行记录，块任务各自进出 task_scope。
+                    // 走 V3PROF_* 宏：关闭态在预处理期展开为空，不留函数/类型/串/变量名
+                    // （P4：声明与 lambda 捕获一起吸收进宏，连 `prof` 这个名字都不出现）。
+                    V3PROF_NODE_DECL(prof, seq, node, pn.op_key.c_str(), blocks);
                     for (int b = 0; b < blocks; ++b) {
                         int j0 = 0;
                         int ncols = 0;
@@ -871,7 +878,8 @@ private:
                             ncols = end - start;
                         }
                         ++blocks_dispatched_;
-                        submit_locked_task([this, seq, node, g, j0, ncols]() {
+                        submit_locked_task([this, seq, node, g, j0, ncols V3PROF_CAPTURE(prof)]() {
+                            V3PROF_TASK_SCOPE(prof, prof_scope);
                             std::string err2;
                             if (!conv_col_chunk(g, j0, ncols, err2)) {
                                 task_conv_failed(seq, node, err2);
@@ -942,10 +950,13 @@ private:
 
         ++blocks_dispatched_;
         auto op = plan_.operators[static_cast<std::size_t>(node)];
+        // 性能调试层（T2）：整节点前向节点一行（path=pool；关闭态为空 inline）。
+        V3PROF_NODE_DECL(prof, seq, node, pn.op_key.c_str(), blocks);
         if (inputs.empty()) {
             // 单输入：借用槽 Tensor 指针（帧在本节点完成前不会被擦除/改写该槽）
             const Tensor* in_ptr = &f.slots[first_slot];
-            submit_locked_task([this, seq, node, in_ptr, op]() {
+            submit_locked_task([this, seq, node, in_ptr, op V3PROF_CAPTURE(prof)]() {
+                V3PROF_TASK_SCOPE(prof, prof_scope);
                 mylib::result<Tensor> r = mylib::result<Tensor>::failure(
                     mylib::error_code::internal_error, "V3R1003 未执行");
                 try {
@@ -965,25 +976,27 @@ private:
                 task_generic_done(seq, node, std::move(r).value());
             }, &f);
         } else {
-            submit_locked_task([this, seq, node, inputs = std::move(inputs), op]() mutable {
-                mylib::result<Tensor> r = mylib::result<Tensor>::failure(
-                    mylib::error_code::internal_error, "V3R1003 未执行");
-                try {
-                    r = op->forward_multi(inputs);
-                } catch (const std::exception& e) {
-                    task_generic_failed(seq, node,
-                                        std::string("V3R1003 前向异常: ") + e.what());
-                    return;
-                } catch (...) {
-                    task_generic_failed(seq, node, "V3R1003 前向未知异常");
-                    return;
-                }
-                if (!r.ok()) {
-                    task_generic_failed(seq, node, "V3R1003 节点前向失败: " + r.message());
-                    return;
-                }
-                task_generic_done(seq, node, std::move(r).value());
-            }, &f);
+            submit_locked_task(
+                [this, seq, node, inputs = std::move(inputs), op V3PROF_CAPTURE(prof)]() mutable {
+                    V3PROF_TASK_SCOPE(prof, prof_scope);
+                    mylib::result<Tensor> r = mylib::result<Tensor>::failure(
+                        mylib::error_code::internal_error, "V3R1003 未执行");
+                    try {
+                        r = op->forward_multi(inputs);
+                    } catch (const std::exception& e) {
+                        task_generic_failed(seq, node,
+                                            std::string("V3R1003 前向异常: ") + e.what());
+                        return;
+                    } catch (...) {
+                        task_generic_failed(seq, node, "V3R1003 前向未知异常");
+                        return;
+                    }
+                    if (!r.ok()) {
+                        task_generic_failed(seq, node, "V3R1003 节点前向失败: " + r.message());
+                        return;
+                    }
+                    task_generic_done(seq, node, std::move(r).value());
+                }, &f);
         }
         for (int b = 1; b < blocks; ++b) {
             ++blocks_dispatched_;
@@ -1083,6 +1096,9 @@ private:
     // 无锁执行一个内联节点（本函数在锁外调用；失败/成功都经 finish_inline_* 回锁收口）。
     void execute_inline_job(std::uint64_t seq, int node) {
         const PlanNode& pn = plan_.nodes[static_cast<std::size_t>(node)];
+        // 性能调试层（T2）：内联路径单独计时（path=inline，不与池任务混算）。
+        // 关闭态下 V3PROF_NODE_DECL_INLINE 展开为无标识符的空语句（P4 口径）。
+        V3PROF_NODE_DECL_INLINE(prof, seq, node, pn.op_key.c_str());
         const Tensor* single_in = nullptr;
         std::vector<Tensor> multi_inputs;
         std::string err;
@@ -1140,6 +1156,10 @@ private:
             const core::intraop_subtask_scope intraop_hint(
                 opts_.inline_intraop ? static_cast<int>(std::thread::hardware_concurrency())
                                      : 0);
+            // 执行单元 RAII：内联 forward 进出各一次（并发峰值恒 1，时长 = forward）。
+            // 收口不在这里做——内联与池任务共用 maybe_complete_node_locked 那一个
+            // 「节点完成」点（见那里的 V3PROF_END_NODE_FRAME）。
+            V3PROF_TASK_SCOPE(prof, prof_scope);
             if (single_in != nullptr) {
                 try {
                     r = op->forward(*single_in);
@@ -1333,6 +1353,9 @@ private:
         }
         f.done[node] = 1;
         ++f.nodes_done;
+        // 性能调试层（T2）：节点收口（每节点恰一行，幂等）——内联与池任务两条路径
+        // 都在这里统一出行，避免「两条收口各写一份」的漂移。关闭态为空 inline。
+        V3PROF_END_NODE_FRAME(f.seq, node);
         for (const int c : ni.consumers) {
             if (f.done[c]) continue;
             if (--f.deps[c] == 0 && !f.started[c] && !f.queued[c]) {
@@ -1345,6 +1368,14 @@ private:
             f.completed = true;
             f.t_done = Clock::now();
             ++frames_completed_;
+            // 性能调试层（T2）帧级收口：frame_ms 与交付侧同口径（submit→最后节点完成）。
+            // P2 修复轮：整段（取时 + duration_cast + 变量）必须在 #if 内 —— 关闭态
+            // 不再执行 steady_clock::now()，也不留无人使用的 prof_frame_ms。
+#if MYLIB_V3_PROFILE
+            const double prof_frame_ms =
+                std::chrono::duration<double, std::milli>(f.t_done - f.t_submit).count();
+            V3PROF_FRAME_COMPLETED(f.seq, prof_frame_ms);
+#endif
         }
         // 继续驱动就绪队列（提交即回退：本回调不递归执行下游节点，只入队）
         drive_locked();

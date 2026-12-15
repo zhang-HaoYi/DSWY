@@ -50,6 +50,7 @@ target_link_libraries(ai_cli PRIVATE
     mylib_file
     mylib_parser
     mylib_runtime
+    mylib_runtime_device
     mylib_ui_terminal
 )
 

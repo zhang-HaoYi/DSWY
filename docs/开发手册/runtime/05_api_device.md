@@ -1,6 +1,6 @@
 # 设备能力检测 API 字典
 
-设备能力检测子模块（`runtime/device`，编译目标 `mylib_runtime_device`）用于跨平台获取 CPU / GPU 能力画像与性能监视参数。CPU 检测依赖 CPUID 与系统运行时特征，GPU 采用可插拔探测抽象（默认注册 nvidia-smi 后端，不依赖 RHI/图形 API；无 GPU 时优雅降级为空列表），性能监视基于 `std::chrono` 全平台可用；另有 CPU 拓扑查询（`cpu_topology.hpp`，Windows 实现、非 Windows 返回 invalid），是线程池逻辑线程数与亲和性绑定的单一取数口，以及系统内存可用量查询（`memory_info.hpp`，Windows 经 `GlobalMemoryStatusEx`）。
+设备能力检测子模块（`runtime/device`，编译目标 `mylib_runtime_device`）用于跨平台获取 CPU / GPU 能力画像与性能监视参数。CPU 检测依赖 CPUID 与系统运行时特征，GPU 采用可插拔探测抽象（默认注册 nvidia-smi 后端，不依赖 RHI/图形 API；无 GPU 时优雅降级为空列表），性能监视基于 `std::chrono` 全平台可用；另有 CPU 拓扑查询（`cpu_topology.hpp`，Windows 实现、非 Windows 返回 invalid），是线程池逻辑线程数与亲和性绑定的单一取数口，以及系统内存可用量查询（`memory_info.hpp`，Windows 经 `GlobalMemoryStatusEx`）。公共 GPU/显存探测能力（`gpu_discovery.hpp`）把 nvidia-smi 定位、CSV 解析与 CIM 回退收敛到一处，并通过 `gpu_usage::probe_failed` 把「探测失败」与「确认无 GPU」分开上报。
 
 ## 统一入口
 
@@ -364,6 +364,75 @@ nvidia-smi --query-gpu=name,vendor,memory.total,memory.used,memory.free --format
 ```
 
 逐行解析 CSV：第一列为设备名，第二列为厂商，`memory.total`（MiB）换算为字节后填入 `gpu_info.vram_bytes`。子进程最长等待 3 秒，超时或启动失败即放弃。无 NVIDIA GPU / 无驱动 / `nvidia-smi` 不在 PATH 时返回空列表（优雅降级），调用方不得据此判定失败。
+
+---
+
+## 公共 GPU/显存探测（gpu_discovery.hpp）
+
+### 头文件
+
+```cpp
+#include "runtime/device/gpu_discovery.hpp"
+```
+
+### 说明
+
+面向资源闸门等非图形场景的 GPU/显存统一取数口：默认链路先定位 nvidia-smi（显式候选目录 → DriverStore 递归搜索 → PATH 兜底）执行 CSV 查询，解析不到设备时回退 CIM Win32_VideoController；定位、nvidia-smi 执行、CIM 执行三段均可通过 `gpu_discovery_io` 注入桩。入口不抛异常，命令腿的失败改由结果结构上报，不再静默归零。
+
+与 `gpu_info.hpp` 的 `GpuProbe` 分工：`GpuProbe` 是可插拔后端注册表（能力画像、设备清单），本节的 `query_gpu_usage` 是「容量 + 利用率 + 失败信号」的单一取数口，供资源闸门判定用；两者共存，不是替换。
+
+### 数据结构
+
+```cpp
+struct gpu_usage {
+    float utilization_pct = 0.0f;  // 多卡平均利用率
+    float vram_used_mib = 0.0f;    // 已用显存合计
+    float vram_total_mib = 0.0f;   // 总显存合计
+    int device_count = 0;          // 探测到的 GPU 数量
+    bool probe_failed = false;     // 探测失败（腿报错），与「确认无 GPU」区分
+    std::string probe_error;       // 失败原因，多腿用中文分号连接
+};
+```
+
+### probe_failed 语义（判定分流的单一依据）
+
+| 情形 | probe_failed | device_count | 上层动作 |
+|---|---|---|---|
+| nvidia-smi 腿给出设备行 | false | 大于 0 | 按显存判定 |
+| 命令非零退出 / 执行器抛异常 / 空输出 / 有输出解析不出设备 | true | 0 | 视作探测失败（fail-closed），不得当作无 GPU |
+| 未定位到 nvidia-smi（无 NVIDIA 驱动）且 CIM 正常返回 0 个适配器 | false | 0 | 确认无 GPU，可走 CPU 回退 |
+
+判定规则：`probe_failed = (device_count == 0) 且至少一条腿报错`。`probe_error` 在 `probe_failed` 为 true 时必非空；已探到设备时也可能带部分腿的失败说明，判定一律以 `probe_failed` 为准。
+
+### 命令执行接缝与退出码口径
+
+| 接缝 | 默认实现 | 失败口径 |
+|---|---|---|
+| `default_gpu_command_runner` | `comm::shell(command, true)` | 非零退出码或空输出上抛 `std::runtime_error`（nvidia-smi 只要有设备必有 CSV 行，空输出即异常） |
+| CIM 腿默认执行器（实现在 src/runtime/device/gpu_discovery.cpp 内部） | `comm::shell(command)` | 只把非零退出码判失败；CIM 查询带适配器过滤器，0 行输出是合法的无 GPU 答案 |
+| `locate_smi` | `default_smi_locator()` | 未定位返回空串，属正常状态，不记失败 |
+
+`comm::shell` 的退出码口径（本轮加固，见 include/communication/shell.hpp）：非零退出码一律上抛，不再把失败命令记成「执行成功」；日志改在取到退出码之后打印，并带退出码与输出预览。可选参数 `fail_on_empty_output` 打开时，退出码为 0 但标准输出为空也按失败处理。
+
+### 使用示例
+
+```cpp
+#include "runtime/device/gpu_discovery.hpp"
+
+const runtime::device::gpu_usage gpu = runtime::device::query_gpu_usage();
+if (gpu.probe_failed) {
+    // 探测失败：带原因 fail-closed，不要并入「无 GPU」口径
+    std::cerr << "GPU 探测失败：" << gpu.probe_error << std::endl;
+} else if (gpu.device_count > 0) {
+    // gpu.vram_total_mib / gpu.vram_used_mib / gpu.utilization_pct
+} else {
+    // 确认无 GPU：可走 CPU 回退
+}
+```
+
+### 验收测试
+
+tests/runtime/test_gpu_discovery.cpp：定位与解析（DriverStore 假 nvidia-smi、CIM 回退、真机 CSV）、失败信号（执行器抛异常、空输出、解析不出、CIM 异常、干净空探测不算失败）、`comm::shell` 非零退出码上抛与空输出开关。
 
 ---
 

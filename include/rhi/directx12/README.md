@@ -8,7 +8,7 @@ DirectX 12 RHI（Render Hardware Interface）模块是 My_lib 渲染抽象层的
 
 - 主版本：1.2.0
 - 目标平台：Windows（仅限 `_WIN32`）
-- 最后更新：2026-08-21
+- 最后更新：2026-11-15（T1：dx12_submitter 桩→真实实现，见 §13）
 
 ### 支持的功能特性
 
@@ -189,6 +189,8 @@ SV_* 签名 → vertex/fragment 输入输出、push_constant_size）。
   （COPY 命令列表禁止录制 `TRANSITION` 屏障，见下方坑）。
 - **`dx12_command_queue.h`（新增）**：`dx12_submitter` 封装三队列，提供 `submit_transfer_compute_readback`
   （COPY signal → COMPUTE wait → 计算 signal → COPY wait 的跨队列 fence 衔接）。
+  **T1（2026-11-15）起为真实实现**：submit 真提交到硬件队列、submit_recorder 真翻译、
+  try_dequeue/wait_dequeue 真出队——语义与 command_type 对照表见 **§13**。
 - ⚠️ **坑：COPY 列表内排列 TRANSITION 屏障非法**——`D3D12_COMMAND_LIST_TYPE_COPY` 禁止录制
   `D3D12_RESOURCE_BARRIER_TYPE_TRANSITION`（仅 ALIASING/UAV），否则 `DEVICE_REMOVED`。状态转换必须
   由 DIRECT/COMPUTE 队列负责；COPY 列表只做 `CopyBufferRegion`。
@@ -254,6 +256,95 @@ SV_* 签名 → vertex/fragment 输入输出、push_constant_size）。
 （`include/UI/Window/adapter/dx12_window_adapter.h:40` 存 `m_config` 后本文件无任何引用；
 GL 适配器 `opengl_window_adapter.h:131`、`:160` 才真正读取）⇒ **该配置项对 DX12 无效**，
 DX12 深度只由调用方在命令侧 `begin_ui_render_pass(..., true)` 开启。本轮不修适配器（计划 §3 明确不做）。
+
+---
+
+### 13. dx12_submitter 真实实现与 command_type 对照表（T1，2026-11-15）
+
+> 范围：`dx12_command_queue.h` 由桩修成真实实现（计划 C13「submitter 双侧真实化」）。
+> **本节 §13.3 的 command_type 对照表是 T5（vk_submitter 真翻译）的基准口径**：
+> vk 侧必须逐项覆盖同一集合，每项给出 VK 翻译实现位置，或「不适用 + 理由」，
+> 不得留下未解释项。
+
+#### 13.1 接口语义（DX12 与 gl_submitter 的差异，逐接口）
+
+| 接口 | gl_submitter（软实现） | dx12_submitter（T1 真实实现） | 取证位置（`include/rhi/directx12/dx12_command_queue.h`） |
+|---|---|---|---|
+| `submit(batch)` | 入 CPU 优先级队列；满则丢弃返回 false | **真提交**：录制为 `ID3D12GraphicsCommandList` → 路由队列 `ExecuteCommandLists` → `Signal(自持 fence, 单调值)`；上下文/设备/fence 缺失或在飞容量满 → **false**（真失败路径，不再是「只计数恒真」） | `:175-265`（容量/失败 `:176-193`，录制 `:195-218`，执行+Signal `:220-245`，登记 `:247-264`） |
+| `submit_recorder` | extract → submit | 同左，走真翻译路径（**旧桩恒 false 已移除**） | `:271-281` |
+| `try_dequeue()` | 取全序最小待执行批 | 取**第一个 fence 已确认完成**的在飞批次；空 / 全部未完成 → nullopt（**旧桩恒空已移除**） | `:284-293` |
+| `wait_dequeue(timeout)` | cv 等新批次 | 等待已完成批次；GPU 完成无 cv 通知 ⇒ 2ms 切片轮询 fence，`submit` 会立即唤醒；超时 → nullopt | `:300-316` |
+| `get_pending_count()` | 待执行批次数 | **在飞登记数**（已提交、未取回归档）——DX 硬件队列无「取回再执行」语义，批次在 submit 时已执行 | `:335-338` |
+| `get_statistics()` | 队列统计 | `{在飞登记, total_submitted, total_executed, next_batch_id}`；`total_executed` 在出队归档时递增 | `:340-348` |
+| `wait_all()` | 等消费者把队列排空 | 等自持 fence **全部已 Signal 值完成**（GPU 侧）+ 回收 zombie 分配器；**不消费 pending 登记**（与 gl 的后置条件差异，登记由 dequeue/clear 归档） | `:356-375` |
+| `clear()` | 丢弃待执行批 | 丢弃登记；**未确认完成**的批次转 zombie（其命令分配器仍被 GPU 使用，延迟回池），已完成的直接释放；GPU 已提交工作不受影响 | `:323-332` |
+| `set_batch_submit_callback()` | 旧桩忽略 | 每**成功提交**一批调用一次（锁外执行，供缓冲池 advance 联动） | `:378-381`（调用点 `:262-263`） |
+
+**并发与 fence 单调性**：全部 `Signal` 在 `m_signal_mutex` 内「分配值 + 发射」串行
+（`signal_on` `:695-707`）⇒ 值序 == 发射序 ⇒ `completed ≥ v` 蕴含所有 ≤v 的 Signal 已发射，
+跨队列 `Wait(v)` 不会被其它队列的更高值 Signal 提前满足（否则「等上传完成」可能被无关信号放行）。
+`submit_transfer_compute_readback`（`:419-472`）与 `submit()` 共用同一单调计数器。
+
+#### 13.2 三队列路由（route_batch，`:530-544`）
+
+| 批内容 | 目标硬件队列 | 说明 |
+|---|---|---|
+| 含 `draw` / `draw_indexed` | DIRECT（graphics） | 图形命令只能在 DIRECT 列表录制 |
+| 否则含 `dispatch` | COMPUTE | 纯计算走计算队列，可与图形/拷贝并行 |
+| 否则（barrier / custom / 空批） | `set_default_queue()` 指定队列（`:133`，默认 DIRECT，可切 COPY） | COPY 列表只发 0 条 `ResourceBarrier`（合法，禁止 TRANSITION 的坑不触及） |
+
+三队列执行计数可断言：`submit_count_to(graphics/compute/copy)`（`:395-398`）。
+
+#### 13.3 command_type → DX12 对照表（T5 基准口径，逐项无未解释项）
+
+**覆盖口径**：
+- `command_recorder` 的生产入口只有 5 个：`record_draw`(command_queue.h:169)、`record_draw_indexed`(:186)、`record_dispatch`(:204)、`record_barrier`(:223)、`record_custom`(:240)。
+- GL 侧可执行集合 = `command_executor::execute_command` 的 switch（command_queue.h:808-836）：**draw / draw_indexed / dispatch / resource_barrier / custom**，其余 10 项走 `default:` 打印「未知命令类型」告警、**不执行**。
+- DX12 侧 `translate_command`（dx12_command_queue.h:614-659）**覆盖同一 5 项集合 = 5/5**；其余 10 项同样不可执行，逐项理由如下。
+
+| # | command_type | 生产入口 | GL 侧行为 | DX12 翻译实现位置 | 结论 |
+|---|---|---|---|---|---|
+| 1 | `draw` | `record_draw`（command_queue.h:169） | `cmd_buffer_->draw()`（command_queue.h:810-812） | `translate_command` case `draw`（dx12_command_queue.h:618-631）→ `command_buffer::draw` → **`ID3D12GraphicsCommandList::DrawInstanced`**（dx12_command.h:210-213）。**前置条件**：`bind_graphics_state_for_translation`（:153）预绑定 PSO；未绑定 → 不发射、计 `skipped` + 每类型告警一次（:620-624、:681-692） | ✅ 覆盖（含状态前置条件，见 §13.4 限制） |
+| 2 | `draw_indexed` | `record_draw_indexed`（:186） | `cmd_buffer_->draw_indexed()`（command_queue.h:813-815） | case `draw_indexed`（:618-631）→ **`DrawIndexedInstanced`**（dx12_command.h:215-228）；同上状态前置条件 | ✅ 覆盖（同上） |
+| 3 | `dispatch` | `record_dispatch`（:204） | `cmd_buffer_->dispatch()`（command_queue.h:816-818） | case `dispatch`（:633-641）→ **`ID3D12GraphicsCommandList::Dispatch`**（dx12_command.h:230-237）。**前置条件**：`bind_compute_state_for_translation`（:161）；未绑定 → `skipped` + 告警（:634-638）。路由到 COMPUTE 队列（§13.2） | ✅ 覆盖（含状态前置条件；test 用例 6 两条分支均有断言） |
+| 4 | `bind_pipeline` | **无**（command_recorder 无对应 record_*） | `default:` 告警不执行（command_queue.h:827-834） | `default:` → `skipped` 计数 + 每类型告警一次（:654-657、:667-678）。理由：`recorded_command` 快照**无 pipeline 载荷**（command_queue.h:93-107 只有计数字段 + custom 回调），无法从批次恢复 PSO 指针；GL 侧同样不可执行 | ⛔ 不适用（双方同缺口：快照无载荷） |
+| 5 | `bind_vertex_buffer` | **无** | `default:` 告警不执行 | 同 #4。理由：无 buffer/offset/stride 载荷 | ⛔ 不适用（同上） |
+| 6 | `bind_index_buffer` | **无** | `default:` 告警不执行 | 同 #4。理由：无 buffer/offset/index_type 载荷 | ⛔ 不适用（同上） |
+| 7 | `set_viewport` | **无** | `default:` 告警不执行 | 同 #4。理由：无 x/y/w/h/min_depth/max_depth 载荷 | ⛔ 不适用（同上） |
+| 8 | `set_scissor` | **无** | `default:` 告警不执行 | 同 #4。理由：无 x/y/w/h 载荷 | ⛔ 不适用（同上） |
+| 9 | `push_constants` | **无** | `default:` 告警不执行 | 同 #4。理由：无 stage/offset/data 载荷 | ⛔ 不适用（同上） |
+| 10 | `resource_barrier` | `record_barrier`（:223） | `cmd_buffer_->resource_barrier()`（command_queue.h:819-821） | case `resource_barrier`（:642-645）→ `command_buffer::resource_barrier` → **`ResourceBarrier(0, nullptr)`**（dx12_command.h:117-120）。0 条屏障在 DIRECT/COMPUTE/COPY 列表**均合法**（不触发「COPY 列表禁 TRANSITION」的坑，见 §11） | ✅ 覆盖 |
+| 11 | `copy_buffer` | **无** | `default:` 告警不执行 | 同 #4。理由：无 src/dst/size 载荷（DX12 侧 `command_buffer::copy_buffer` 需要两个 `buffer&`，无法从快照恢复） | ⛔ 不适用（同上） |
+| 12 | `clear_color` | **无** | `default:` 告警不执行 | 同 #4。理由：无 texture/clear_value 载荷 | ⛔ 不适用（同上） |
+| 13 | `begin_render_pass` | **无** | `default:` 告警不执行 | 同 #4。理由：无 render_pass/framebuffer 载荷（`recorded_command` 无引用字段） | ⛔ 不适用（同上） |
+| 14 | `end_render_pass` | **无** | `default:` 告警不执行 | 同 #4。理由：无载荷；即便有载荷，DX12 侧 `end_render_pass` 只是 flush 聚合屏障（dx12_command.h:332-335），无批次内配对信息 | ⛔ 不适用（同上） |
+| 15 | `custom` | `record_custom`（:240） | 执行 `custom_executor` 回调（command_queue.h:822-826） | case `custom`（:646-653）→ **立即调用 `cmd.custom_executor()`**（与 GL 相同的立即执行语义，在不持锁状态下调用，允许回调重入 `submit`）；回调为空 → 计 `skipped`（与 GL 空回调等价，不告警） | ✅ 覆盖 |
+
+**汇总**：可执行集合 5/5 全覆盖（#1 #2 #3 #10 #15）；其余 10 项为「recorder 无生产入口 + 快照无载荷」的**双方共同缺口**（GL `command_executor` 同样不执行），逐项给出理由，无未解释项。
+
+#### 13.4 观测面（测试可断言的证据，`dx12_command_queue.h`）
+
+| 方法 | 含义 | 位置 |
+|---|---|---|
+| `translated_count(command_type)` | 该类型被真翻译为 DX12 命令（或 custom 回调被调用）的次数 | `:385-388` |
+| `skipped_count(command_type)` | 该类型因「无载荷」或「未绑定状态」被跳过的次数 | `:390-393` |
+| `submit_count_to(command_queue_type)` | 提交到 DIRECT/COMPUTE/COPY 三队列的批次数 | `:395-398` |
+| `last_signal_value()` / `completed_fence_value()` | 自持 fence 最近 Signal 值 / 当前完成值（≥ 即 GPU 已消化全部已提交批次） | `:400-405` |
+
+断言用例：`tests/rhi/test_command_queue_triple.cpp` 的
+`submitter_translates_and_executes`、`queue_routing_and_pending_semantics`、
+`dispatch_translation_state_guard`（6 用例全绿）。
+
+#### 13.5 已知限制（如实标注）
+
+1. **draw/dispatch 需预绑定状态**：`recorded_command` 快照只有计数字段，不含 PSO/顶点缓冲/描述符；
+   无 PSO 的 `DrawInstanced`/`Dispatch` 在 D3D12 是非法调用（调试层报错、驱动侧可能设备移除），
+   故未绑定状态时**跳过并计数 + 告警**，而不是原样发射。vk 侧（T5）同样受快照格式约束，
+   对照表须沿用同一前置条件口径。
+2. **pending = 在飞登记**：不接入 `command_executor` 的 CPU 二次执行路径（那会把已上 GPU 的批次再执行一遍）；
+   生产批处理路径（compute_shader 的 `batch_queue_`）仍走 `gl_submitter`，本类面向三队列真提交与 fence 衔接。
+3. **在飞容量默认 64**（构造参数 `max_pending` 可调），满了 `submit` 返回 false；
+   消费方需 `try_dequeue`/`wait_dequeue`/`clear` 归档，或由 `wait_all` 等 GPU 完成后再归档。
 
 ---
 

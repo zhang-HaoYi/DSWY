@@ -687,9 +687,12 @@ namespace directx12 {
                 return false;
             }
             // N3 观测：与 wait_for_queue 对称记一次（实际等待路径；快速路径也计）
+            // T1：MYLIB_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
+#if MYLIB_PERF_FENCE_STATS
             note_fence_wait();
             // T5-R0：次数旁增加耗时累计（快速路径析构 ≈0；成功路径=SetEvent+Wait 阻塞段）
             fence_wait_elapsed waited;
+#endif
             if (m_fence->GetCompletedValue() >= value) return true;
             HANDLE fence_event = current_fence_wait_event();
             ResetEvent(fence_event);
@@ -1013,10 +1016,13 @@ namespace directx12 {
             }
 
             // N3 观测：每次进入 fence 等待路径记一次（含快速路径；纯计数）
+            // T1：MYLIB_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
+#if MYLIB_PERF_FENCE_STATS
             note_fence_wait();
             // T5-R0：次数旁增加耗时累计（成功路径=Signal+快速路径检查+Wait 阻塞段；
             // 失败路径含错误打印属罕见分支，观测用途可容忍）
             fence_wait_elapsed waited;
+#endif
 
             // 原子递增 fence 值，确保每个 Signal 调用使用唯一值（线程安全）
             const UINT64 fence_value_now = fence_value.fetch_add(1);

@@ -31,6 +31,7 @@ struct RunRegistryEntry {
     std::int64_t pid = 0;                        ///< 后端进程 PID（0 表示未知）
     std::string created_at;                      ///< 登记时间（ISO 8601，UTC）
     std::string note;                            ///< 附加说明（可为空）
+    std::string external_task_token;              ///< T3 外部 acquire 回显的任务 token（内部会话为空）
 };
 
 /// 运行注册表：路径可注入（测试用），默认取 exe 同目录 run_registry.json。
@@ -50,6 +51,11 @@ public:
 
     /// 按 token 查询（常量时间比对；未找到返回 false）
     bool query_by_token(const std::string& run_token, RunRegistryEntry& out) const;
+
+    /// 按外部任务 token 查询（T8 外部回调卸载通道：命中 external_task_token 字段；
+    /// 空字段不参与比对；未找到返回 false）
+    bool query_by_external_task_token(const std::string& task_token,
+                                      RunRegistryEntry& out) const;
 
     /// 按 PID 查询（取第一个匹配项；未找到返回 false）
     bool query_by_pid(std::int64_t pid, RunRegistryEntry& out) const;

@@ -1,0 +1,32 @@
+# run3_t4_44 T3 门②⑮ --run stereo_camera_node 真机 + 关 rocore 后无残留
+# CMD (cwd = build\bin\Release\Robot Control):
+#   .\rocore.exe --run stereo_camera_node --smoke 400 --ready-ms 6000 --stats-every 5000
+# EXITCODE: 0
+# PROCS before=[(none)]  after=[(none)]
+
+[15:24:47.905] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Release\Robot Control\package
+[15:24:47.906] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[15:24:47.907] [INF] [run] 存活探测窗口: 6000ms
+[15:24:47.908] [INF] [run] 启动顺序（子先父后）: stereo_camera_node
+[15:24:47.909] [INF] [run] 命令行 [stereo_camera_node]: "E:\文档\work_space\C++\My_lib\build\bin\Release\Robot Control\package\stereo_camera_node\stereo_camera_node.exe"
+[15:24:47.919] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): stereo_camera_node pid=4200
+[15:24:53.929] [INF] [run] ready 判定 [存活]: 包 stereo_camera_node pid=4200 等待 6000ms 未退出 → READY [job]
+[15:24:53.931] [INF] [run] 已启动包 stereo_camera_node (exe) pid=4200 [job]
+[15:24:53.931] [INF] [run] 1 个包全部启动成功，继续进入 GUI
+[15:24:54.150] [INF] [bridge] 已建立 11 个订阅（JSON 轨：odom/battery/tf/heartbeat/hello；二进制轨：scan/pointcloud/depth/map/costmap/path）
+[15:24:57.947] [INF] [view] ready layers=9 robot_triangles=72 model_format=stl model_source=回退默认 model_error=none | REAL(4.4) layers <- scan/pointcloud/depth/map/costmap/path (udp_mcast fragments)
+[15:24:58.386] [INF] 组播发现 peer(3): stereo_camera_node_depth[subs:robot_control/shutdown,robot_control/image_stereo,robot_control/depth,robot_control/pointcloud,], stereo_camera_node_cloud[subs:], stereo_camera_node_rgb[subs:]
+[15:24:59.510] [INF] 组播发现 peer(3): stereo_camera_node_depth[subs:robot_control/shutdown,robot_control/image_stereo,robot_control/depth,robot_control/pointcloud,], stereo_camera_node_cloud[subs:], stereo_camera_node_rgb[subs:]
+[15:25:00.210] [INF] 组播发现 peer(3): stereo_camera_node_depth[subs:robot_control/shutdown,robot_control/image_stereo,robot_control/depth,robot_control/pointcloud,], stereo_camera_node_cloud[subs:], stereo_camera_node_rgb[subs:]
+[15:25:01.205] [INF] 组播发现 peer(3): stereo_camera_node_depth[subs:robot_control/shutdown,robot_control/image_stereo,robot_control/depth,robot_control/pointcloud,], stereo_camera_node_cloud[subs:], stereo_camera_node_rgb[subs:]
+[15:25:02.213] [INF] 组播发现 peer(3): stereo_camera_node_depth[subs:robot_control/shutdown,robot_control/image_stereo,robot_control/depth,robot_control/pointcloud,], stereo_camera_node_cloud[subs:], stereo_camera_node_rgb[subs:]
+[15:25:03.357] [INF] [bridge] 最终统计: rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=25 depth=23 map=0 costmap=0 path=0 parse_failed=0
+[15:25:03.358] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+[15:25:07.522] [INF] rocore 正常退出，frames=400 rx_heartbeat=0 data_source=REAL(4.4)
+[15:25:07.523] [INF] [run] rocore 退出，回收子进程: 1 个子进程
+
+--- 判定 ---
+门② PASS：rocore 经 --run 拉起 stereo_camera_node，ready [存活] 6000ms，组播发现 peer(3)（depth/cloud/rgb 三节点），
+          bridge 收到 cloud=25 depth=23（image 不订阅，见 data_bridge.h 订阅表）。
+门⑮ PASS：退出后 [run] 回收子进程 1 个，前后进程清单均空 → 无残留。
+

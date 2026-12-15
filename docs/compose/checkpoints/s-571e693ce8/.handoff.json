@@ -1,0 +1,134 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-12-11-examples-model-接班yolov8-demo.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-571e693ce8",
+  "createdAt": "2026-12-11T10:20:07.374Z",
+  "updatedAt": "2026-12-12T08:13:39.749Z",
+  "sessions": [
+    {
+      "label": "s-571e693ce8",
+      "id": "session-fed54275-a49a-44d5-a5e9-a51fed127581",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-12-11T10:20:07.378Z",
+      "lastFrozen": "2026-12-11T10:20:07.374Z",
+      "checkpoints": [
+        {
+          "task": "T1",
+          "name": "model-skeleton",
+          "round": "实现轮",
+          "file": "s-571e693ce8__T1-model-skeleton-实现轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-6b2f9669a0",
+      "id": "session-927f8988-3b28-46bb-9f31-85675f5b6d27",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-11T11:45:09.276Z",
+      "lastFrozen": "2026-12-11T15:15:29.379Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6b2f9669a0__T1-model-skeleton-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6b2f9669a0__T5-term-input-utf8-实现轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-89623bebf9",
+      "id": "session-f191f479-006e-49bb-8135-8a94033f407f",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-12T01:45:15.599Z",
+      "lastFrozen": "2026-12-12T08:13:39.749Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-89623bebf9__T1-model-skeleton-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-89623bebf9__T1-model-skeleton-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-89623bebf9__T1-model-skeleton-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-89623bebf9__T2-chain-cli-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-89623bebf9__T2-chain-cli-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-89623bebf9__T2-chain-cli-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-89623bebf9__T5-term-input-utf8-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复审查轮",
+          "file": "s-89623bebf9__T5-term-input-utf8-修复审查轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-89623bebf9__T5-term-input-utf8-质量轮.md"
+        }
+      ]
+    }
+  ],
+  "tasks": [
+    "T1",
+    "T2",
+    "T3",
+    "T4"
+  ],
+  "files": [
+    "s-571e693ce8__T1-model-skeleton-实现轮.md",
+    "s-6b2f9669a0__T1-model-skeleton-实现轮.md",
+    "s-6b2f9669a0__T5-term-input-utf8-实现轮.md",
+    "s-89623bebf9__T1-model-skeleton-修复轮.md",
+    "s-89623bebf9__T1-model-skeleton-实现轮.md",
+    "s-89623bebf9__T1-model-skeleton-质量轮.md",
+    "s-89623bebf9__T2-chain-cli-修复轮.md",
+    "s-89623bebf9__T2-chain-cli-实现轮.md",
+    "s-89623bebf9__T2-chain-cli-质量轮.md",
+    "s-89623bebf9__T5-term-input-utf8-修复审查轮.md",
+    "s-89623bebf9__T5-term-input-utf8-修复轮.md",
+    "s-89623bebf9__T5-term-input-utf8-质量轮.md"
+  ]
+}

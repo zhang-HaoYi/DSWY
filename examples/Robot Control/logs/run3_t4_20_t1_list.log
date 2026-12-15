@@ -1,0 +1,14 @@
+# command: rocore.exe --list
+# captured: 2026-12-06 15:14:13
+[procs:before] none
+--- STDOUT (7 lines) ---
+[22676] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+ext_node_demo
+python_sidecar
+realsense_camera_node
+sim_robot_node
+stereo_camera_node
+[22676] [32m|INF|[37m<uid_manager> 析构
+--- STDERR (0 lines) ---
+--- EXITCODE: 0 ---
+[procs:after] none

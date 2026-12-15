@@ -156,7 +156,21 @@ void clear_pending_param_grads() override;
 bool sync_cpu_backward_cache_from_gpu() override;
 ```
 
+**推理态折权缓存（T6）**：
+
+```cpp
+void invalidate_fold_cache();
+bool fold_cache_valid() const;
+std::uint64_t fold_cache_hits() const;
+std::uint64_t fold_cache_misses() const;
+```
+
+缓存内容是折后 `W'/b'` 的 GPU 驻留张量（`share_buffer`，无 host 镜像）。环境变量 `MYLIB_CBS_FOLD_CACHE=0` 可关闭（仅 A/B 取数，回到每次重折 + 重传；缺省启用）。依据：`include/AI/neural_network/operators/conv_bn_silu_operator.h:72-88`、`src/AI/neural_network/operators/conv_bn_silu_operator.cpp:83-87`、`:510-517`。
+
 `forward_device` 分模式：训练态走 `training_gpu_forward`，逐子算子委托 `forward_device`（conv2d→bn→silu 各自 GPU 核）；推理态走 `forward_gpu_impl`，把 BN gamma/beta 与 running 统计预合成后跑单一 [../gpu/shaders/cbs_shader.md](../gpu/shaders/cbs_shader.md) 的 CBS 核。任一环节失败经 `fallback_forward` 调 CPU `forward` 并记账，无 CPU 输入时返回 `internal_error`。
+
+**折权缓存键（含上下文世代）**：键 = `compute_context::generation()`（**最先混入**）+ conv W/b 与 BN γ/β 的 `Parameter::version` + running mean/var 内容哈希 + eps + 结构（IC/OC/K/S/P）+ `in_dtype` + layout + 后端。**世代一变 ⇒ 键必变 ⇒ 必 miss ⇒ 重折 + 新设备上传**；同世代同键则 `memcmp==0` 命中，直接复用上次折叠并驻留的缓冲（语义与改前一致）。`invalidate_fold_cache()` 保留为**世代之外**的显式失效入口（绕过 version 直接改权、测试构造）。依据：`src/AI/neural_network/operators/conv_bn_silu_operator.cpp:418-458`、`:510-517`、`include/AI/neural_network/operators/conv_bn_silu_operator.h:80-85`。
+
 
 GPU 路径典型失败点：
 
@@ -206,6 +220,7 @@ GPU 路径典型失败点：
 | 中间张量 | conv/bn/silu 各自缓存 | 只有 conv 输出 |
 | CPU 反向 | 继承逆序子链 | 子算子缺缓存，报错 |
 | GPU 前向 | 逐子算子委托 | BN 预合成 + 单一 CBS 核 |
+| GPU 精度轴 | 子算子各自按 dtype | **fp16 存储（路线 A）**：`pick_shader` 按输入 dtype 选 `k_conv_bn_silu_forward_fp16_{glsl,hlsl}`，name 后缀 `_fp16` 独立缓存键；无 native 源 ⇒ 只计 `fp16_nodes`、不记 `fp16_unsupported_nodes` |
 | GPU 反向 | silu→bn→conv 逆序 | `unavailable` 响亮失败 |
 
 ### 5.3 模式判定
@@ -289,3 +304,7 @@ BN 训练态依赖当前 batch 的动态统计，融合要先算统计量才能�
 **GPU 前向失败会丢结果吗？**
 
 不会。`fallback_forward` 调 CPU forward 并标记 CPU 结果，与 [conv2d_operator.md](conv2d_operator.md) 的回退语义一致。
+
+**shutdown 再 initialize 后第一次前向为什么必慢一次？**
+
+因为世代变了：折权缓存键含 `compute_context::generation()`，`shutdown()` 与成功 `initialize()` 各 +1 ⇒ 跨两个世代，上一世代驻留的 `W'/b'` 缓冲属于已销毁设备，必须重折并重新上传。这是**正确性设计**（杜绝命中悬空 buffer），不是缺陷；一次 `shutdown`→`initialize` 的增量恒为 2。依据：`include/AI/neural_network/compute/compute_context.h:150-168`、`src/AI/neural_network/operators/conv_bn_silu_operator.cpp:422-432`。

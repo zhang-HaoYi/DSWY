@@ -14,6 +14,7 @@
   - [5.0 V1 定锚语义（三处强制同步，方案 C1）](#50-v1-定锚语义三处强制同步方案-c1)
 - [6. 完整示例](#6-完整示例)
 - [7. 常见问题](#7-常见问题)
+- [8. V2 缺省与退役条件](#8-v2-缺省与退役条件)
 
 ## 1. 模块定位
 
@@ -472,3 +473,19 @@ A：不包含，只统计前向。NMS、DFL 解码的开销要另计。
 
 **Q：detect 和 predict_batch 返回结构不一样？**
 A：detect 为了兼容旧接口把所有样本的检测扁平成一个列表，predict_batch 保留 detections[i] 的样本分组。批量场景要区分样本时用 predict_batch。
+
+## 8. V2 缺省与退役条件
+
+> **主章节**：[../v2-deferred.md](../v2-deferred.md)（「V2 缺省」，V3 方案 `docs/compose/plans/2026-11-13-v3-engine-ir-multitask.md` §6 T0）。V2（`ParallelInferenceEngine` + `AsyncParallelEngine` + `intraop_scheduler`）的全部未闭环项在那里逐条登记（13 条，含 T4 修复轮B/审查/取证、T5、S2、A1/A2、A3(a)(b)、T2 锚点 8/11、`inflight_div` **待裁定**、T7 冲突），每条带「现状 / 未闭环原因 / 不再施工的裁定 / 弃用条件 / 若重启需先读的上下文」。
+>
+> **本页（V1）在该台账中的角色**——V1 不是缺省项，而是**不劣化基线的本体**：
+>
+> - **弃用条件**：**V3 上线且良好 → v1/v2 随即废弃**（V3 方案 §0 / §4 / §2「V2 收口」行）。
+> - **不拆除前的保留义务**：基线对拍仍要用，以下三者必须保持全绿、不得放宽——
+>   `tests/ai/neural_network/bench_inference_v1v2.cpp:1825`（`tp_ratio >= 2.5`）、
+>   `tests/ai/neural_network/bench_inference_v1v2.cpp:1831`（`lat_ratio <= 1.0`）、
+>   `tests/ai/neural_network/test_parallel_inference.cpp:1079`（`t9_v1_v2_outputs_memcmp_identical`，V1 vs V2 输出位级 memcmp）；
+>   任何对共享内核的改动都要跑 v1 基线与 t9 对拍（V3 方案 C1、风险条目）。细则见 [../v2-deferred.md](../v2-deferred.md) §3。
+> - 退役（删除 v1/v2 代码）由用户另行裁定，本节不授权任何删除或回滚。
+>
+> V2 未闭环项一律**未闭环**，不得表述为「已完成」；本页 §5.0 的 V1 定锚语义（三处强制同步）是基线对拍的前提，随退役裁定一起冻结。

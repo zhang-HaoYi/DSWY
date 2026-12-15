@@ -1,0 +1,38 @@
+# command A: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense_camera_node.exe --device 5
+# A exit code: 1
+-- A stdout --
+[17:11:18.040] [INF] realsense_camera_node 启动 device=5 serial=(未指定) fps=30 stride=8 rate=10.0Hz image_rate=5.0Hz max_range=8.0m duration=0s
+[17:11:18.042] [INF] 配置: 已加载 config/robot_control.json
+[17:11:18.042] [INF] 组播: 239.255.42.97:14550
+[17:11:18.043] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_realsense
+[7152] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[17:11:19.786] [INF] 线程池已初始化 (runtime::get_pool().init())
+[17:11:20.857] [INF] [enumerate] 可见 RealSense 设备 1 台: [0]109622072395
+[17:11:20.894] [ERR] 设备索引越界: --device 5（可见设备 1 台，索引范围 0..0）
+[0m
+[procs:after-A] none
+# command B: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe --run realsense_camera_node --ready-ms 6000 --cmd ""--device 5""
+[procs:before-B] none
+started rocore pid=2920
+rocore attach: ok console hwnd=0x531066 buf=120x30
+rocore resize: resized to 200x4000
+# B exit code: 1
+-- rocore console full (held across exit) --
+[41548] |INF|<Language> 语言管理器初始化完成，默认语言：中文
+[17:11:22.241] [INF] Robot Control 主程序 T5 启动（rocore）
+[17:11:22.247] [INF] argv0=E:\                                                                                          ⠖
+[17:11:22.251] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[17:11:22.260] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[17:11:22.266] [INF] [run] 存活探测窗口: 6000ms
+[17:11:22.273] [INF] [run] 启动顺序（子先父后）: realsense_camera_node
+[17:11:22.279] [INF] [run] 命令行 [realsense_camera_node]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\
+package\realsense_camera_node\realsense_camera_node.exe" --device 5                                                     ⠖
+[17:11:22.362] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): realsense_camera_node pid=36220
+[17:11:24.454] [INF] [run] ready 判定 [失败]: 包 realsense_camera_node pid=36220 提前退出 exit_code=1
+[17:11:24.458] [INF] [run] 启动失败 [realsense_camera_node]: 存活探测失败: 包 realsense_camera_node 在启动后 6000ms 内提
+前退出（exit_code=1，GetLastError=0）
+[17:11:24.464] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+[41548] |INF|<uid_manager> 析构
+                                                                                                                        ⠖
+[procs:after-B] none
+residual: none

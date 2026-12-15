@@ -1,0 +1,94 @@
+[16:31:49.669] [INF] stereo_camera_node 启动 device=0 fps=30 stride=8 rate=10.0Hz image_rate=5.0Hz max_range=8.0m duration=8s
+[16:31:49.670] [INF] 配置: 已加载 config/robot_control.json
+[16:31:49.670] [INF] 组播: 239.255.42.97:14550
+[16:31:49.670] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_stereo
+[26012] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[16:31:49.718] [INF] 线程池已初始化 (runtime::get_pool().init())
+[26012] [32m|INF|[37m<Network> Network subsystem initialized
+[16:31:49.718] [INF] 双目 init: device=0 layout=left_right mono=1280x720 fps=30
+[26012] [32m|INF|[37m<StereoCamera> 设备 0 打开成功: 后端 DSHOW 耗时 490 ms
+[26012] [32m|INF|[37m<StereoCamera> set 宽度=2560 耗时 0 ms
+[26012] [32m|INF|[37m<StereoCamera> set 高度=720 耗时 537 ms
+[26012] [32m|INF|[37m<StereoCamera> 分辨率协商完成: 耗时 537 ms
+[26012] [32m|INF|[37m<StereoCamera> DSHOW MJPG 请求后实际 FOURCC: MJPG
+[26012] [32m|INF|[37m<StereoCamera> 探测帧读取成功: 2560x720 耗时 860 ms
+[26012] [32m|INF|[37m<StereoCamera> 后端选择完成: DSHOW 实测 fps 27.7（请求 30）总耗时 2598 ms
+[26012] [32m|INF|[37m<StereoCamera> 初始化成功: 设备 0 布局 left_right 单目 1280x720
+[50796] [32m|INF|[37m<CameraBase> 采集线程启动
+[41540] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[16:31:52.369] [INF] 实测单目尺寸 1280x720（来自首帧左目）
+[26012] [32m|INF|[37m<StereoCamera> 标定已设置：fx=1000.0 fy=1000.0 cx=640.0 cy=360.0 1280x720 基线=0.0600 m，深度单位切换为米（Z = fx * B / d）
+[16:31:52.369] [INF] [calib] set_calibration -> stereo_calibration{fx=1000.00 fy=1000.00 cx=640.00 cy=360.00 W=1280 H=720 baseline=0.0600m} valid=true  来源=库内默认标定（仅校正 width/height 为实际单目尺寸）
+[16:31:52.369] [INF] [unit] 断言通过 depth_unit()==CV::DepthUnit::meters（D12: 深度由库直出米，节点内不做视差换算）
+[26012] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[26012] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:11848
+[41540] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[41540] [32m|INF|[37m  - 厂商: ATI Technologies Inc.
+[41540] [32m|INF|[37m  - 渲染器: AMD Radeon(TM) 610M
+[41540] [32m|INF|[37m  - 版本: 4.6.0 Core Profile Context 26.11.2.261112
+[41540] [32m|INF|[37m  - GLSL版本: 4.60
+[41540] [33m|WAR|<OpenGL_Context> 显存: GL_NVX_gpu_memory_info 不可用（非 NVIDIA 驱动或扩展被禁），NVX 口径诊断跳过[37m
+[41540] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="AMD Radeon(TM) 610M" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[41540] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[41540] [32m|INF|[37m<StereoCamera> [GPU] 步1/6 上下文初始化成功 182 ms
+[41540] [32m|INF|[37m<StereoCamera> [GPU] 步2/6 获取设备成功 182 ms
+[41540] [32m|INF|[37m<StereoCamera> [GPU] 步3/6 主调度器初始化成功 182 ms
+[41540] [32m|INF|[37m<StereoCamera> [GPU] 步4/6 主着色器编译成功 212 ms
+[41540] [32m|INF|[37m<StereoCamera> [GPU] 步5/6 combine 调度器+着色器就绪 214 ms
+[41540] [32m|INF|[37m<StereoCamera> [GPU] 步6/6 EMA 调度器+着色器就绪 215 ms
+[41540] [32m|INF|[37m<StereoCamera> RHI OpenGL 深度计算管线就绪
+[26012] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[26012] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:11849
+[26012] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[26012] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:11850
+[26012] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[26012] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[26012] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[26012] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[26012] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[26012] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[16:31:52.974] [INF] 三节点已创建并加入组播发现: stereo_camera_node_depth / stereo_camera_node_cloud / stereo_camera_node_rgb
+[16:31:52.974] [INF] 组播载荷 transport 已启用（三路发布与 RX 探针共用）: 239.255.42.97:14550
+[16:31:52.974] [INF] RX 探针已就位: depth(由 cloud 节点订) / cloud(由 rgb 节点订) / image(由 depth 节点订)，均为同进程真实组播收包路径
+[16:31:52.974] [INF] 定时发布启动: depth/cloud=10.000000Hz stride=8  image=5.000000Hz 全分辨率
+[16:31:55.413] [check] depth 反解样本 u=1056 v=0 z=0.7901m d=fx*B/z=75.94px (fx=1000.0 B=0.0600m)
+[16:31:55.413] [check] depth 反解样本 u=1064 v=0 z=0.7674m d=fx*B/z=78.19px (fx=1000.0 B=0.0600m)
+[16:31:55.413] [check] depth 反解样本 u=1088 v=0 z=1.7235m d=fx*B/z=34.81px (fx=1000.0 B=0.0600m)
+[16:31:55.413] [check] cloud 样本 i=0 (u,v)=(1056,0) 光学=(0.3287,-0.2844,0.7901) 发布xyz=(0.7901,-0.3287,0.2844) 期望机体系=(0.7901,-0.3287,0.2844) OK | K 1280x720 == depth 1280x720
+[16:31:55.413] [check] cloud 样本 i=891 (u,v)=(192,360) 光学=(-0.2829,0.0000,0.6316) 发布xyz=(0.6316,0.2829,-0.0000) 期望机体系=(0.6316,0.2829,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:31:55.413] [check] cloud 样本 i=1774 (u,v)=(80,712) 光学=(-1.5273,0.9600,2.7273) 发布xyz=(2.7273,1.5273,-0.9600) 期望机体系=(2.7273,1.5273,-0.9600) OK | K 1280x720 == depth 1280x720
+[16:31:57.414] [check] depth 反解样本 u=368 v=0 z=1.2276m d=fx*B/z=48.88px (fx=1000.0 B=0.0600m)
+[16:31:57.414] [check] depth 反解样本 u=664 v=0 z=0.7786m d=fx*B/z=77.06px (fx=1000.0 B=0.0600m)
+[16:31:57.414] [check] depth 反解样本 u=1064 v=0 z=0.7754m d=fx*B/z=77.37px (fx=1000.0 B=0.0600m)
+[16:31:57.414] [check] cloud 样本 i=0 (u,v)=(368,0) 光学=(-0.3339,-0.4419,1.2276) 发布xyz=(1.2276,0.3339,0.4419) 期望机体系=(1.2276,0.3339,0.4419) OK | K 1280x720 == depth 1280x720
+[16:31:57.414] [check] cloud 样本 i=913 (u,v)=(144,360) 光学=(-0.3241,0.0000,0.6535) 发布xyz=(0.6535,0.3241,-0.0000) 期望机体系=(0.6535,0.3241,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:31:57.414] [check] cloud 样本 i=1832 (u,v)=(80,712) 光学=(-1.5186,0.9546,2.7119) 发布xyz=(2.7119,1.5186,-0.9546) 期望机体系=(2.7119,1.5186,-0.9546) OK | K 1280x720 == depth 1280x720
+[16:31:58.001] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:31:58.001] [probe] rx depth=46 (tx_match 46) cloud=46 (tx_match 46) image=0 (tx_match 0) | tx depth=46 cloud=46 image=6 skip_depth=4 skip_image=0 unit_reject=0
+[16:31:58.001] [frag] topic=robot_control/depth tx_msg=46 tx_frag=1978 tx_bytes=2650520 rx_frag=1978 reassembled=46 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:31:58.001] [frag] topic=robot_control/image_stereo tx_msg=6 tx_frag=12132 tx_bytes=16588920 rx_frag=12485 reassembled=0 timeout=11 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:31:58.001] [frag] topic=robot_control/pointcloud tx_msg=46 tx_frag=763 tx_bytes=1023076 rx_frag=763 reassembled=46 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:31:58.001] [timer] timer=depth+cloud period=100.0ms triggers=50 skipped=0 late=0 errors=0 max_jitter=38.542ms avg_jitter=1.965ms | timer=image period=200.0ms triggers=6 skipped=17 late=2 errors=0 max_jitter=171.622ms avg_jitter=92.820ms
+[16:31:59.395] [check] depth 反解样本 u=368 v=0 z=1.0021m d=fx*B/z=59.87px (fx=1000.0 B=0.0600m)
+[16:31:59.395] [check] depth 反解样本 u=1048 v=0 z=0.8312m d=fx*B/z=72.19px (fx=1000.0 B=0.0600m)
+[16:31:59.395] [check] depth 反解样本 u=1064 v=0 z=0.7637m d=fx*B/z=78.56px (fx=1000.0 B=0.0600m)
+[16:31:59.395] [check] cloud 样本 i=0 (u,v)=(368,0) 光学=(-0.2726,-0.3608,1.0021) 发布xyz=(1.0021,0.2726,0.3608) 期望机体系=(1.0021,0.2726,0.3608) OK | K 1280x720 == depth 1280x720
+[16:31:59.395] [check] cloud 样本 i=923 (u,v)=(184,360) 光学=(-0.2880,0.0000,0.6316) 发布xyz=(0.6316,0.2880,-0.0000) 期望机体系=(0.6316,0.2880,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:31:59.395] [check] cloud 样本 i=1811 (u,v)=(80,712) 光学=(-1.5229,0.9573,2.7195) 发布xyz=(2.7195,1.5229,-0.9573) 期望机体系=(2.7195,1.5229,-0.9573) OK | K 1280x720 == depth 1280x720
+[16:32:01.016] [INF] duration 到时，准备退出
+[16:32:01.016] [INF] 停止定时发布...
+[26012] [32m|INF|[37m<TCP_Server> Server stopped
+[26012] [32m|INF|[37m<HTTP_Server> Server stopped
+[26012] [32m|INF|[37m<TCP_Server> Server stopped
+[26012] [32m|INF|[37m<HTTP_Server> Server stopped
+[26012] [32m|INF|[37m<TCP_Server> Server stopped
+[26012] [32m|INF|[37m<HTTP_Server> Server stopped
+[50796] [32m|INF|[37m<CameraBase> 采集线程退出
+[16:32:01.723] [INF] stereo_camera_node 正常退出 tx depth=76 cloud=76 image=11 rx depth=76 cloud=76 image=0
+[26012] [32m|INF|[37m<UDP_Socket> Unbound
+[26012] [32m|INF|[37m<UDP_Socket> Unbound
+[26012] [32m|INF|[37m<UDP_Socket> Unbound
+[26012] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[26012] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[26012] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[0m[26012] [32m|INF|[37m<ShaderLoader> 已关闭

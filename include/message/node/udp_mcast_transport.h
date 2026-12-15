@@ -19,9 +19,11 @@
  * （同一 topic 只绑定一种 transport，由 node_handle 的 typed 接口保证）。
  *
  * 实现要点：
- *   · 发送 socket 单播到组播组（IP_MULTICAST_LOOP=1，同机多进程可收）；
+ *   · 发送 socket 开 IP_MULTICAST_LOOP=1，同机多进程可收；出口接口默认由
+ *     内核按路由选路，需要限定在本机时由调用方 set_multicast_interface 指定；
  *   · 接收 socket 绑定组播端口（SO_REUSEADDR，多进程共享同一组播端口）并
- *     IP_ADD_MEMBERSHIP 加入组；接收缓冲放大到 4 MB，降低高频大帧的丢包；
+ *     IP_ADD_MEMBERSHIP 加入组（入组接口随 set_multicast_interface 口径）；
+ *     接收缓冲放大到 4 MB，降低高频大帧的丢包；
  *   · 接收线程每 100 ms 轮询一次（recv 超时 100 ms），顺带清扫 500 ms 重组超时；
  *   · 组播端口上同时存在发现公告（JSON）：魔数不匹配的数据报**静默丢弃**，
  *     不计入分片丢弃率（见 reassembler::on_datagram 注释）。
@@ -112,6 +114,25 @@ public:
 
     /// 关掉某 topic 的重组登记（unsubscribe 时内部调用；供测试直接调用）
     void register_topic(const std::string& topic);
+
+    /**
+     * @brief 指定组播出口与入组接口（可选，未调用时走内核默认选路）
+     *
+     * 默认行为与历史版本完全一致：发送 socket 不设 IP_MULTICAST_IF、接收侧
+     * imr_interface 取 INADDR_ANY，出口交给内核按默认路由选路。该默认在多网卡
+     * 主机上可能把组播发到物理网卡进入局域网，需要限定在本机的调用方应显式
+     * 传入 127.0.0.1。
+     *
+     * 显式指定后：发送侧设 IP_MULTICAST_IF，接收侧以同一地址作 imr_interface。
+     * 绑回环时同机多进程仍能互通（组播回环语义），跨机收不到；确有跨机部署
+     * 需要时传物理网卡地址即可。
+     *
+     * 必须在 start() 之前调用，start() 之后调用不生效。显式指定接口后，地址
+     * 解析或 setsockopt 失败一律使 start() 失败（不静默降级回内核选路）。
+     *
+     * @param ip 接口地址（点分十进制）；传空串等于恢复未指定状态
+     */
+    void set_multicast_interface(const std::string& ip);
 
     /**
      * @brief 发送侧故障注入（仅验收/自测用，默认全关）

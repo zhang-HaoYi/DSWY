@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "planPath": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-12-04-examples-灵枢-search-run-show-增强与模型运行底座.md",
+  "carrierDir": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-6fff76e699",
+  "lineage": [
+    {
+      "sessionLabel": "s-6fff76e699",
+      "sessionId": "session-18ab6923-5165-444a-bf17-a8f67a0e424d",
+      "role": "plan-and-handoff",
+      "checkpoints": [
+        "s-6fff76e699__T0-plan-round-实现轮.md"
+      ]
+    }
+  ]
+}

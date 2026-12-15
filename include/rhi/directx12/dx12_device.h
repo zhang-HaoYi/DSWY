@@ -520,6 +520,9 @@ namespace directx12 {
             info.max_compute_work_group_count[0] = 65535;
             info.max_compute_work_group_count[1] = 65535;
             info.max_compute_work_group_count[2] = 65535;
+            // DX12 无用户可寻址的共享内存（LDS）上限概念：HLSL groupshared 由编译器
+            // 与驱动自行映射到硬件 LDS，D3D12 不提供对应查询接口，故保持默认 0（未知）。
+            // 调用方不得据此判定「DX12 不支持共享内存」，只应按 0 = 未上报处理。
 
             return info;
         }

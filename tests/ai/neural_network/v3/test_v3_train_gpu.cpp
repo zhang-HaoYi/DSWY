@@ -1,0 +1,449 @@
+// test_v3_train_gpu.cpp - T8 一期：v3 训练执行体的计算设备路由（DX12）验收用例
+//
+// 覆盖三件事（每件都是这一期能给出硬证据的部分）：
+//   ① 缺省 CPU：设备选项不动、路由计数全 0、两次前向逐位相同（CPU 路径零副作用）；
+//   ② 设备与证据：set_device(RHI) 后设备真建成（backend=directx12 且 device 非空）、
+//      逐节点路由表覆盖全部前向节点、前向实际后端计数与节点数一致、每个 CPU 节点都有
+//      非空回退原因、独立诊断 CSV 写出且非空；
+//   ③ 前向数值：同一份权重、同一输入，CPU 前向与 DX12 前向的 det 输出逐元素比较
+//      （max_abs / max_rel / NaN 计数；硬门 = 无 NaN 且 max_rel <= 5e-2）；
+//   ④ device=RHI + 批化 n>1 的确定性拒绝（V3TR1022，非静默）。
+//
+// 根因锁定（Trainer 装配后首次 GPU 前向用初始化后权重）在 test_v3_trainer.cpp 的
+// first_forward_uses_initialized_weights_on_rhi 用例，因为它需要构造真实 Trainer。
+//
+// 无 DX12 设备的机器上 ②③④ 跳过（打印 skip 行），①恒跑。
+
+#include "debug/test.hpp"
+
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/config/yolov8_presets.h"
+#include "AI/neural_network/core/config.h"
+#include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/registry/builtin_registry.h"
+#include "AI/neural_network/registry/operator_registry.h"
+#include "AI/neural_network/v3/compile/compile.h"
+#include "AI/neural_network/v3/compile/exec_plan.h"
+#include "AI/neural_network/v3/compile/lower.h"
+#include "AI/neural_network/v3/frontend/json/frontend_json.h"
+#include "AI/neural_network/v3/ir/ir.h"
+#include "AI/neural_network/v3/ir/multitask.h"
+#include "AI/neural_network/v3/loss/loss.h"
+#include "AI/neural_network/v3/registry/builtin_rules.h"
+#include "AI/neural_network/v3/registry/registry.h"
+#include "AI/neural_network/v3/run/train_session.h"
+#include "AI/neural_network/v3/train/train_plan.h"
+#include "rhi/force_register_all.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace AI::neural_network;
+using namespace AI::neural_network::v3;
+namespace v3c = AI::neural_network::v3::compile;
+namespace v3reg = AI::neural_network::v3::registry;
+namespace v3frontend = AI::neural_network::v3::frontend;
+namespace v3train = AI::neural_network::v3::train;
+namespace v3run = AI::neural_network::v3::run;
+
+namespace {
+
+// 画布取 64：只为把一次前向压到毫秒级。
+int kImg = 64;
+constexpr int kNc = 2;
+constexpr int kRegMax = 16;
+
+// ── 与生产装配同源的 train 计划（照 src/AI/neural_network/v3/train/trainer.cpp 的
+//    第 4-7 步：配置→IR→det 任务 head spec→图输入形状→compile_train）──────────────
+struct plan_bundle {
+    std::unique_ptr<v3train::TrainPlan> plan;
+    std::string det_value;
+};
+
+bool build_plan(plan_bundle& out, std::string& err) {
+    auto cfg_r = ConfigParser::parse_json(yolov8::presets::YOLOV8N_JSON);
+    if (!cfg_r.ok()) {
+        err = "预设解析失败: " + cfg_r.message();
+        return false;
+    }
+    NetworkConfig net = std::move(cfg_r).value();
+    net.operator_fusion = false;
+    OperatorConfig* head = nullptr;
+    for (auto& op : net.operators) {
+        if (op.type == "detect_head") {
+            head = &op;
+            break;
+        }
+    }
+    if (head == nullptr) {
+        err = "预设里没有 detect_head";
+        return false;
+    }
+    head->params["num_classes"] = kNc;
+
+    v3frontend::FrontendDiagnostics diag;
+    auto fr = v3frontend::lower_json_config(net, &diag);
+    if (!fr.ok()) {
+        err = "NetworkConfig→IR 失败: " + fr.message();
+        return false;
+    }
+    Ir ir = std::move(fr).value().ir;
+
+    const Node* head_node = nullptr;
+    for (const auto& n : ir.nodes) {
+        if (n.op_key == "detect_head") {
+            head_node = &n;
+            break;
+        }
+    }
+    if (head_node == nullptr) {
+        err = "IR 里没有 detect_head";
+        return false;
+    }
+    auto out_it = head_node->outputs.find("output_00");
+    if (out_it == head_node->outputs.end()) {
+        err = "detect_head 无 output_00";
+        return false;
+    }
+    out.det_value = out_it->second;
+
+    HeadSpec spec;
+    spec.kind = "det";
+    spec.branch_node = head_node->name;
+    spec.num_classes = kNc;
+    spec.reg_max = kRegMax;
+    spec.branch_depth = 1;
+    spec.strides = {8, 16, 32};
+    spec.outputs = {out.det_value};
+    for (int c = 0; c < kNc; ++c) {
+        SpeciesKpt sp;
+        sp.name = "class_" + std::to_string(c);
+        sp.keypoints = 0;
+        sp.crop = true;
+        spec.species.push_back(std::move(sp));
+        spec.class_species.push_back(c);
+    }
+    auto spec_params = head_spec_to_params(spec);
+    if (!spec_params.ok()) {
+        err = "det head spec 编码失败: " + spec_params.message();
+        return false;
+    }
+    Task det_task;
+    det_task.name = "det";
+    det_task.kind = "det";
+    det_task.outputs = {out.det_value};
+    det_task.head_spec = std::move(spec_params).value();
+    det_task.loss = "det";
+    ir.tasks = {det_task};
+    auto applied = apply_task_head_specs(ir);
+    if (!applied.ok()) {
+        err = "head spec 注入失败: " + applied.message();
+        return false;
+    }
+    for (auto& v : ir.values) {
+        if (v.kind != ValueKind::input) continue;
+        v.shape = {1, 3, static_cast<std::int64_t>(kImg), static_cast<std::int64_t>(kImg)};
+    }
+
+    ::AI::neural_network::ensure_built_in_registered();
+    v3reg::Registry reg;
+    v3c::ensure_builtin_registered(reg);
+    v3c::CompileOptions copts;
+    copts.variant = PlanVariant::train;
+    copts.run_ir_validation = false;
+    v3train::TrainOptions topts;
+    topts.optimizer = "sgd";
+    topts.momentum = 0.0;
+    auto plan_r = v3train::compile_train(ir, reg, copts, topts);
+    if (!plan_r.ok()) {
+        err = "compile_train 失败: " + plan_r.message();
+        return false;
+    }
+    out.plan = std::make_unique<v3train::TrainPlan>(std::move(plan_r).value());
+    return true;
+}
+
+// 确定性权重初始化（同 test_train_session 的配方：逐算子逐参数按序号取三角函数值）
+void init_weights(v3train::TrainPlan& plan) {
+    for (std::size_t ni = 0; ni < plan.plan.operators.size(); ++ni) {
+        auto& op = plan.plan.operators[ni];
+        if (!op) continue;
+        auto& params = op->parameters();
+        for (std::size_t pi = 0; pi < params.size(); ++pi) {
+            auto& vals = params[pi]->value().values();
+            for (std::size_t i = 0; i < vals.size(); ++i) {
+                const float seed = static_cast<float>(ni * 131 + pi * 17 + i);
+                vals[i] = 0.05f * std::sin(seed * 0.7f) + 0.01f * std::cos(seed * 1.3f);
+            }
+            params[pi]->touch();
+        }
+    }
+}
+
+Tensor make_input() {
+    const std::size_t n = static_cast<std::size_t>(3) * kImg * kImg;
+    std::vector<float> x(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        x[i] = 0.25f * std::sin(static_cast<float>(i) * 0.017f);
+    }
+    return Tensor({1, 3, static_cast<std::size_t>(kImg), static_cast<std::size_t>(kImg)}, x);
+}
+
+// 前向结果比较（只比较、不改数据）
+struct forward_diff {
+    std::size_t elems = 0;
+    std::size_t shape_mismatch = 0;
+    std::size_t nan_count = 0;
+    double max_abs = 0.0;
+    double max_rel = 0.0;
+};
+
+forward_diff compare(const Tensor& got, const Tensor& ref) {
+    forward_diff d;
+    if (got.shape() != ref.shape()) {
+        ++d.shape_mismatch;
+        return d;
+    }
+    const std::size_t n = std::min(got.size(), ref.size());
+    d.elems = n;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double a = static_cast<double>(got.data()[i]);
+        const double b = static_cast<double>(ref.data()[i]);
+        if (!std::isfinite(a)) ++d.nan_count;
+        const double ad = std::fabs(a - b);
+        d.max_abs = std::max(d.max_abs, ad);
+        const double denom = std::max(std::fabs(b), 1e-6);
+        d.max_rel = std::max(d.max_rel, ad / denom);
+    }
+    return d;
+}
+
+// DX12 设备就绪（与 bench 的 dx12_device_ready 同口径：已初始化则复用，否则 initialize；
+// 后端硬校验必须真为 directx12，GL 回退不算）
+bool dx12_ready(std::string& why) {
+    rhi::force_register_all();
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available() && !ctx.initialize(rhi::backend_type::directx12)) {
+        why = "initialize(directx12) 失败: " + ctx.last_error();
+        return false;
+    }
+    if (!ctx.available()) {
+        why = "compute_context 不可用";
+        return false;
+    }
+    if (ctx.backend() != rhi::backend_type::directx12) {
+        why = std::string("后端不是 directx12（实际 ") + compute::backend_label(ctx.backend()) + "）";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+// ── ① 缺省 CPU：设备未请求、计数全 0、两次前向逐位相同 ──────────────────────
+DEBUG_TEST(train_gpu, default_cpu_no_side_effects) {
+    plan_bundle b;
+    std::string err;
+    DEBUG_EXPECT_TRUE(build_plan(b, err));
+    if (!b.plan) {
+        std::cout << "[t8-gpu] 装配失败: " << err << std::endl;
+        return;
+    }
+    init_weights(*b.plan);
+    const Tensor x = make_input();
+
+    v3run::TrainSession s1(*b.plan);
+    DEBUG_EXPECT_TRUE(s1.valid());
+    DEBUG_EXPECT_TRUE(s1.device() == compute::compute_device::CPU);
+    DEBUG_EXPECT_TRUE(!s1.gpu_active());
+    DEBUG_EXPECT_TRUE(!s1.gpu_stats().device_ready);
+    DEBUG_EXPECT_TRUE(s1.gpu_stats().fwd_gpu_nodes == 0);
+    DEBUG_EXPECT_TRUE(s1.gpu_stats().upload_bytes == 0);
+    DEBUG_EXPECT_TRUE(s1.gpu_stats().download_bytes == 0);
+    auto o1 = s1.forward({x});
+    DEBUG_EXPECT_TRUE(o1.ok());
+    if (!o1.ok()) return;
+
+    v3run::TrainSession s2(*b.plan);
+    DEBUG_EXPECT_TRUE(s2.valid());
+    auto o2 = s2.forward({x});
+    DEBUG_EXPECT_TRUE(o2.ok());
+    if (!o2.ok()) return;
+    DEBUG_EXPECT_TRUE(o1.value().size() == o2.value().size());
+    for (std::size_t i = 0; i < std::min(o1.value().size(), o2.value().size()); ++i) {
+        DEBUG_EXPECT_TRUE(o1.value()[i].shape() == o2.value()[i].shape());
+        DEBUG_EXPECT_TRUE(std::memcmp(o1.value()[i].data(), o2.value()[i].data(),
+                                 o1.value()[i].size() * sizeof(float)) == 0);
+    }
+    std::cout << "[t8-gpu] cpu 缺省: device=CPU gpu_active=0 fwd_gpu=0 bytes=0/0 "
+                 "两次前向逐位相同"
+              << std::endl;
+}
+
+// ── ② 设备证据 + 逐节点路由 + 独立诊断产物 ─────────────────────────────────
+DEBUG_TEST(train_gpu, dx12_evidence_and_routing) {
+    std::string why;
+    if (!dx12_ready(why)) {
+        std::cout << "[t8-gpu] skip: DX12 不可用（" << why << "）" << std::endl;
+        return;
+    }
+    plan_bundle b;
+    std::string err;
+    DEBUG_EXPECT_TRUE(build_plan(b, err));
+    if (!b.plan) {
+        std::cout << "[t8-gpu] 装配失败: " << err << std::endl;
+        return;
+    }
+    init_weights(*b.plan);
+    v3run::TrainSession s(*b.plan);
+    DEBUG_EXPECT_TRUE(s.valid());
+    {
+        std::error_code ec;
+        std::filesystem::create_directories("build\\t8_gpu", ec);
+    }
+    s.set_gpu_diag_csv("build\\t8_gpu\\v3_train_gpu_test.csv");
+    auto dev = s.set_device(compute::compute_device::RHI);
+    DEBUG_EXPECT_TRUE(dev.ok());
+    if (!dev.ok()) {
+        std::cout << "[t8-gpu] set_device 失败: " << dev.message() << std::endl;
+        return;
+    }
+    DEBUG_EXPECT_TRUE(s.gpu_active());
+    DEBUG_EXPECT_TRUE(s.gpu_stats().device_ready);
+    DEBUG_EXPECT_TRUE(!s.gpu_stats().backend.empty());
+    DEBUG_EXPECT_TRUE(s.gpu_stats().device_summary.find("adapter=") != std::string::npos);
+    const std::size_t fwd_nodes = s.forward_node_count();
+    DEBUG_EXPECT_TRUE(s.gpu_stats().plan_gpu_nodes + s.gpu_stats().plan_cpu_nodes ==
+                 static_cast<int>(fwd_nodes));
+    std::cout << "[t8-gpu] 设备: backend=" << s.gpu_stats().backend
+              << " plan_gpu=" << s.gpu_stats().plan_gpu_nodes
+              << " plan_cpu=" << s.gpu_stats().plan_cpu_nodes
+              << " summary=" << s.gpu_stats().device_summary << std::endl;
+
+    auto o = s.forward({make_input()});
+    DEBUG_EXPECT_TRUE(o.ok());
+    if (!o.ok()) {
+        std::cout << "[t8-gpu] 前向失败: " << o.message() << std::endl;
+        return;
+    }
+    const auto& st = s.gpu_stats();
+    // 每个前向节点都必须落进四种后端之一，且 CPU 节点必须带非空原因（不得静默回退）
+    DEBUG_EXPECT_TRUE(st.fwd_gpu_nodes + st.fwd_cpu_plan_nodes + st.fwd_operator_cpu_nodes +
+                     st.fwd_gpu_failed_nodes ==
+                 static_cast<std::uint64_t>(fwd_nodes));
+    for (std::size_t i = 0; i < fwd_nodes; ++i) {
+        const auto& nd = s.node_devices()[i];
+        DEBUG_EXPECT_TRUE(nd.fwd_backend != "-");
+        if (nd.fwd_backend == "cpu") DEBUG_EXPECT_TRUE(!nd.fwd_reason.empty());
+    }
+    std::cout << "[t8-gpu] 前向路由: " << st.summary() << std::endl;
+
+    // 独立产物非空（与训练 profile 的 schema 不共用文件）
+    auto csv = s.write_gpu_diag_csv();
+    DEBUG_EXPECT_TRUE(csv.ok());
+}
+
+// ── ③ 前向数值：CPU vs DX12（同一份权重、同一输入）────────────────────────
+DEBUG_TEST(train_gpu, dx12_forward_parity) {
+    std::string why;
+    if (!dx12_ready(why)) {
+        std::cout << "[t8-gpu] skip: DX12 不可用（" << why << "）" << std::endl;
+        return;
+    }
+    plan_bundle b;
+    std::string err;
+    DEBUG_EXPECT_TRUE(build_plan(b, err));
+    if (!b.plan) {
+        std::cout << "[t8-gpu] 装配失败: " << err << std::endl;
+        return;
+    }
+    init_weights(*b.plan);
+    const Tensor x = make_input();
+
+    // 同一份计划（同一批算子实例与同一批 Parameter）分两个会话：CPU 参考会话先跑完，
+    // 再让 GPU 会话切设备跑（set_device 有「已跑过前向不得切设备」的确定性拒绝，
+    // 故不能在同一会话里先 CPU 再 RHI）。
+    v3run::TrainSession ref_session(*b.plan);
+    DEBUG_EXPECT_TRUE(ref_session.valid());
+    auto ref = ref_session.forward({x});
+    DEBUG_EXPECT_TRUE(ref.ok());
+    if (!ref.ok()) return;
+
+    v3run::TrainSession s(*b.plan);
+    DEBUG_EXPECT_TRUE(s.valid());
+    auto dev = s.set_device(compute::compute_device::RHI);
+    DEBUG_EXPECT_TRUE(dev.ok());
+    if (!dev.ok()) return;
+    auto got = s.forward({x});
+    DEBUG_EXPECT_TRUE(got.ok());
+    if (!got.ok()) {
+        std::cout << "[t8-gpu] DX12 前向失败: " << got.message() << std::endl;
+        return;
+    }
+    DEBUG_EXPECT_TRUE(got.value().size() == ref.value().size());
+    for (std::size_t i = 0; i < std::min(got.value().size(), ref.value().size()); ++i) {
+        const forward_diff d = compare(got.value()[i], ref.value()[i]);
+        std::cout << "[t8-gpu] det 前向对比: elems=" << d.elems
+                  << " max_abs=" << d.max_abs << " max_rel=" << d.max_rel
+                  << " nan=" << d.nan_count << " shape_mismatch=" << d.shape_mismatch
+                  << std::endl;
+        DEBUG_EXPECT_TRUE(d.shape_mismatch == 0);
+        DEBUG_EXPECT_TRUE(d.nan_count == 0);
+        DEBUG_EXPECT_TRUE(d.max_rel <= 5e-2);
+    }
+}
+
+// ── ④ A2 第 1 步：device=RHI + 批化 n>1 必须确定性拒绝（V3TR1022），绝不静默全 CPU ──
+DEBUG_TEST(train_gpu, rhi_batch_rejected) {
+    // 显式钉住 env=1（不受外部 MYLIB_V3_TRAIN_BATCH 影响），退出恢复。
+    const char* saved = std::getenv("MYLIB_V3_TRAIN_BATCH");
+    const std::string saved_str = (saved == nullptr) ? std::string() : std::string(saved);
+    _putenv_s("MYLIB_V3_TRAIN_BATCH", "1");
+    std::string why;
+    if (!dx12_ready(why)) {
+        std::cout << "[t8-gpu] skip: DX12 不可用（" << why << "）" << std::endl;
+        return;
+    }
+    plan_bundle b;
+    std::string err;
+    DEBUG_EXPECT_TRUE(build_plan(b, err));
+    if (!b.plan) return;
+    init_weights(*b.plan);
+    v3run::TrainSession s(*b.plan);
+    DEBUG_EXPECT_TRUE(s.valid());
+    auto dev = s.set_device(compute::compute_device::RHI);
+    DEBUG_EXPECT_TRUE(dev.ok());
+    if (!dev.ok()) return;
+
+    // 造两个同形样本（栈化前提），device=RHI + batch_enabled 下 forward_batch 必拒绝。
+    const Tensor x = make_input();
+    std::vector<std::vector<Tensor>> samples = {{x}, {x}};
+    auto r = s.forward_batch(samples);
+    DEBUG_EXPECT_TRUE(!r.ok());
+    if (!r.ok()) {
+        const bool is_1022 = r.message().find("V3TR1022") != std::string::npos;
+        DEBUG_EXPECT_TRUE(is_1022);
+        std::cout << "[t8-gpu] 批化拒绝: " << r.message() << std::endl;
+    }
+    // 拒绝计数非静默：拒绝后前向计数为 0，不会「全 CPU 却 GPU 计数看似在跑」。
+    const auto& st = s.gpu_stats();
+    DEBUG_EXPECT_TRUE(st.batch_rejected_calls == 1);
+    DEBUG_EXPECT_TRUE(st.fwd_gpu_nodes == 0 && st.fwd_cpu_plan_nodes == 0);
+    std::cout << "[t8-gpu] 拒绝后计数: " << st.summary() << std::endl;
+    if (saved == nullptr) _putenv_s("MYLIB_V3_TRAIN_BATCH", "");
+    else _putenv_s("MYLIB_V3_TRAIN_BATCH", saved_str.c_str());
+}
+
+int main(int argc, char** argv) {
+    debug::test::init(&argc, argv);
+    return debug::test::run_all_tests();
+}

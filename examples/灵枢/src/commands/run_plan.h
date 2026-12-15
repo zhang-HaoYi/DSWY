@@ -66,9 +66,26 @@ enum class UserLineKind {
  * 依赖 DLL（ggml/llama 等不在 bin/）无法执行、impl.dll 字符串也搜不到这些 arg
  * 表，故无法实证；取值越界或非数字一律**跳过该键**（不产生半截参数），
  * 校验责任在 --set / 闸门侧。
+ *
+ * T4 上下文预算（context_budget_tokens > 0）：只对 --ctx-size 做上限钳制，
+ * 不新增 argv 项、不改变任何参数的位置与顺序；预算 0（默认）等价于既有行为。
+ * 上下文预算不拒绝加载，KV 预算的硬拒绝由资源闸门 evaluate 裁决。
  */
 std::vector<std::string> build_server_extra_args(
-    const std::map<std::string, std::string>& params);
+    const std::map<std::string, std::string>& params, int context_budget_tokens = 0);
+
+/**
+ * @brief ctx 取值口径（C2 同源）：取 params 中显式且合法的 context_length
+ *
+ * 合法区间与 build_server_extra_args 下发 --ctx-size 的区间一致：整数且落在
+ * [1, 1048576]，缺键、空串、非数字、越界一律返回 false（out 不写）。
+ * build_server_extra_args 据此决定是否下发 --ctx-size，资源闸门
+ * predict_requirement 据此取估算 ctx——两侧共用本函数，保证闸门估算与实际
+ * 下发的 --ctx-size 同值同源；missing 时闸门回落内置缺省 4096（与 llama-server
+ * 缺省一致），绝不走 effective_context_tokens 的 4096 哨兵回落 gguf 上限路径。
+ */
+bool explicit_context_tokens(const std::map<std::string, std::string>& params,
+                             long long& out);
 
 /**
  * @brief 分类一行用户输入（去首尾空白 + 大小写不敏感）
@@ -143,6 +160,7 @@ std::string find_weight_gguf(const std::filesystem::path& model_dir,
 RunLaunchPlan build_run_launch_plan(const std::string& model_name,
                                     const std::string& models_dir_utf8,
                                     const std::map<std::string, std::string>& params,
-                                    int preferred_port, int& exit_code, std::string& error);
+                                    int preferred_port, int& exit_code, std::string& error,
+                                    int context_budget_tokens = 0);
 
 }  // namespace lingshu

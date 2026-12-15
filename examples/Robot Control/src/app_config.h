@@ -29,6 +29,13 @@ struct app_config {
     // ---- 组播（默认值即方案 §4.10 的默认）----
     std::string multicast_group = "239.255.42.97";
     std::uint16_t multicast_port = 14550;
+    /**
+     * 组播出口/入组接口（默认回环）：显式绑定，不依赖内核默认路由选路。
+     * 本机同时有以太网与 WLAN 且 metric 相同时内核不保证选回环，组播会直接
+     * 落到物理网卡进入局域网；TTL=1 只阻止跨路由转发，不阻止上局域网。
+     * 配置键为 multicast.interface，缺失或为空时用默认回环。
+     */
+    std::string multicast_interface = "127.0.0.1";
 
     // ---- 话题名（§4.10 topics.*，T5 扩到全话题）----
     std::string topic_heartbeat = "/robot_control/heartbeat";
@@ -136,6 +143,11 @@ inline app_config load_config() {
                 cfg.multicast_port = static_cast<std::uint16_t>(p);
                 any_field = true;
             }
+        }
+        const auto& iface = mc["interface"];
+        if (iface.is_string() && !iface.as_string().empty()) {
+            cfg.multicast_interface = iface.as_string();
+            any_field = true;
         }
     }
 

@@ -11,8 +11,8 @@
 //   ① 注册表组合与旧 demo 完全一致（ensure_built_in_registered + v3c::ensure_builtin_registered
 //      + v3r::ensure_builtin_onnx_rules + v3pp::ensure_builtin_processors）
 //      ⇒ ONNX office + `--threads 4` 的 plan_hash 必须 == 041c8bda42cf7007（台账值）；
-//   ② CPU 单帧合成输入（确定性线性同余）的帧校验和必须 == 9427604722699381522（旧 demo 基线；
-//      日志里写作 `0x9427604722699381522` —— message/fmt 的 `{:016x}` 不解析 x 类型符、
+//   ② CPU 单帧合成输入（确定性线性同余）的帧校验和必须 == 15335827622202720576（旧 demo 基线；
+//      日志里写作 `0x15335827622202720576` —— message/fmt 的 `{:016x}` 不解析 x 类型符、
 //      按十进制输出，历史台账字符串沿用该写法，比较用十进制真值）；
 //   ③ `--device dx12`：设备自证（adapter/feature_level/fp16/compute_queue）+ 后端计划
 //      （gpu_nodes/cpu_nodes/multi_nodes）+ 逐节点 CPU 参考对拍（max_abs / 良态 ULP）+ 回退计数；
@@ -48,6 +48,16 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <opencv2/opencv.hpp>
 
 #include "AI/neural_network/compute/compute_context.h"
@@ -78,6 +88,9 @@
 #include "AI/neural_network/v3/run/processors/pipeline.h"
 #include "AI/neural_network/v3/run/processors/postprocess_types.h"
 #include "AI/neural_network/v3/run/processors/stream_state.h"
+// [T6] 公共合并适配（唯一实现）：本文件的合成 multitask 路径走 4D 空间张量分支，
+// 真实 pose 走 3D 已解码分支；布局由维数 + decode_folded 显式判定。
+#include "AI/neural_network/v3/run/raw_merge.h"
 #include "rhi/device.h"
 #include "rhi/force_register_all.h"
 #include "thread/pool.hpp"
@@ -101,10 +114,16 @@ using AI::neural_network::data::letterbox_bgr_to_nchw;
 using AI::neural_network::data::letterbox_meta;
 
 // ── 台账常量（改动任何一个 = 口径破了，必须显式登记） ──────────────────────
-// ONNX office + budget=4 + demo 注册表（含七步处理器规则）的计划哈希。
-constexpr const char* kOfficePlanHash = "041c8bda42cf7007";
-// CPU 单帧合成输入的帧校验和（十进制真值；日志写法 `0x9427604722699381522`）。
-constexpr std::uint64_t kOfficeFrameChecksum = 9427604722699381522ull;
+// ONNX office + budget=4 + demo 注册表（含七步处理器规则 + T9 起的 CBS 融合规则）
+// 的计划哈希。T9 起融合缺省开（compile.h:66）且本文件的装配点显式注册了
+// ensure_builtin_fusion_rules ⇒ office 37→23，旧值 041c8bda42cf7007 作废。
+constexpr const char* kOfficePlanHash = "f8efbc7059e7284a";
+// CPU 单帧合成输入的帧校验和（十进制真值；日志写法 `0x12695833469466058055`）。
+// T11-D：c2f 的 conv+bn+silu 融合为单 pass 后重定基线（旧值 9427604722699381522 作废；
+// 数值变化 2026-12-05 已授权）。
+// T9：CBS 融合缺省开后重定基线（旧值 15335827622202720576 作废；融合非位级，
+// 整网 max_abs ≈1.9e-5，变化已由 T9 裁定授权）。
+constexpr std::uint64_t kOfficeFrameChecksum = 12695833469466058055ull;
 
 int g_failures = 0;
 
@@ -131,6 +150,8 @@ struct AcceptanceOptions {
     std::string device = "cpu";        // cpu | dx12
     bool fp16 = false;                 // DX12 fp16 存储轨（track A）
     bool multitask = false;            // 等价 --entry multitask（T5 nc=4 合成 IR）
+    bool pose = false;                 // 真实 pose 裁剪链（需 --model 指向 pose 目录）
+    std::string task;                  // 可选任务/草种表配置（UTF-8 JSON 文件）
     bool help = false;
 };
 
@@ -146,6 +167,8 @@ void print_usage() {
     say("  --device cpu|dx12            执行设备（缺省 cpu；dx12 无 GPU ⇒ SKIP 77）");
     say("  --fp16                       DX12 fp16 存储轨（track A：fp32 算 + fp16 存）");
     say("  --multitask                  等价 --entry multitask");
+    say("  --pose                       真实 pose：任务配置自动派生 + 裁剪链 4 步");
+    say("  --task <路径>                显式任务/草种表 JSON（与 --pose 二选一）");
     say("  --help                       打印本用法");
     say("退出码: 0 = 全 PASS；1 = 有 FAIL；77 = 资产缺失/无 DX12（skip）");
 }
@@ -155,7 +178,28 @@ std::filesystem::path models_root() {
                                      "/examples/yolov8_demo/res/models");
 }
 std::filesystem::path model_dir_of(const std::string& model) {
-    return models_root() / model;
+    // --model 既可是 res/models 下的目录名，也可是直接路径（T7：pose 目录可指定）。
+    // CLI 编码在不同宿主下可能是 UTF-8 或 ANSI：两种解释都试，取实际存在的那个，
+    // 避免窄/宽转换在 target code page 不匹配时抛异常。
+    const bool path_like = model.find('/') != std::string::npos ||
+                           model.find('\\') != std::string::npos ||
+                           (model.size() > 1 && model[1] == ':');
+    std::vector<std::filesystem::path> candidates;
+    try {
+        const auto as_utf8 = test_assets::fs_path_utf8(model);
+        candidates.push_back(path_like ? as_utf8 : models_root() / as_utf8);
+    } catch (const std::exception&) {
+    }
+    try {
+        const auto as_native = std::filesystem::path(model);
+        candidates.push_back(path_like ? as_native : models_root() / as_native);
+    } catch (const std::exception&) {
+    }
+    std::error_code ec;
+    for (const auto& c : candidates) {
+        if (std::filesystem::exists(c, ec)) return c;
+    }
+    return candidates.empty() ? std::filesystem::path() : candidates.front();
 }
 
 std::optional<std::filesystem::path> resolve_onnx(const std::filesystem::path& dir,
@@ -164,6 +208,17 @@ std::optional<std::filesystem::path> resolve_onnx(const std::filesystem::path& d
     for (const auto* suffix : {"_best", "", "_final"}) {
         const auto p = dir / (model + suffix + ".onnx");
         if (std::filesystem::exists(p, ec)) return p;
+    }
+    // 目录形态的 --model：目录内唯一的 .onnx
+    if (std::filesystem::is_directory(dir, ec)) {
+        std::optional<std::filesystem::path> only;
+        for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            if (e.path().extension() != ".onnx") continue;
+            if (only) return std::nullopt;
+            only = e.path();
+        }
+        return only;
     }
     return std::nullopt;
 }
@@ -405,220 +460,15 @@ void fill_synthetic_weights(v3ns::ExecPlan& plan) {
     }
 }
 
-// ── v3 原始输出 → RawPrediction（T6 移交项：det 原始块 + kpt 分支合并）──
-// 从 demo 整体迁入（原本也在 demo 的 V3 分支内）；口径见 docs/…/v3/demo.md §6。
-struct MergedRaw {
-    v3pp::RawPrediction raw;
-    std::int64_t nc = 0;
-    std::int64_t reg_max = 0;
-    std::int64_t anchors = 0;
-    std::string block_order;
-    std::vector<std::vector<std::int64_t>> scale_hw;
-};
-
-std::optional<MergedRaw> merge_det_kpt(const v3ns::ExecPlan& plan, const Tensor& det,
-                                       const Tensor* kpt, const letterbox_meta& meta,
-                                       std::int64_t canvas_h, std::int64_t canvas_w,
-                                       std::string& err) {
-    const v3ns::PlanNode* det_node = nullptr;
-    for (const auto& n : plan.nodes) {
-        if (n.op_key == "detect_head") {
-            det_node = &n;
-            break;
-        }
-    }
-    if (!det_node) {
-        err = "计划中没有 detect_head 节点";
-        return std::nullopt;
-    }
-    auto param_i64 = [&](const char* key, std::int64_t def) -> std::int64_t {
-        auto it = det_node->params.find(key);
-        if (it == det_node->params.end()) return def;
-        if (auto* p = std::get_if<std::int64_t>(&it->second)) return *p;
-        if (auto* p = std::get_if<double>(&it->second)) {
-            return static_cast<std::int64_t>(*p);
-        }
-        return def;
-    };
-    MergedRaw out;
-    out.nc = param_i64("num_classes", 0);
-    out.reg_max = param_i64("reg_max", 16);
-    if (auto it = det_node->params.find("block_order");
-        it != det_node->params.end()) {
-        if (auto* s = std::get_if<std::string>(&it->second)) out.block_order = *s;
-    }
-    if (out.block_order.empty()) out.block_order = "cls_first";
-    if (out.nc <= 0 || out.reg_max <= 0) {
-        err = "detect_head 的 num_classes/reg_max 非法";
-        return std::nullopt;
-    }
-
-    std::vector<std::pair<std::int64_t, std::int64_t>> hw;
-    bool all_shaped = true;
-    for (const auto& [port, vname] : det_node->inputs) {
-        (void)port;
-        const v3ns::Value* v = find_value(plan, vname);
-        if (v && v->shape.size() == 4 && v->shape[2] > 0 && v->shape[3] > 0) {
-            hw.emplace_back(v->shape[2], v->shape[3]);
-        } else {
-            all_shaped = false;
-            break;
-        }
-    }
-    if (!all_shaped) {
-        hw.clear();
-        if (det_node->inputs.size() == 3 && canvas_h > 0 && canvas_w > 0) {
-            constexpr std::int64_t kStrides[3] = {8, 16, 32};
-            for (int s = 0; s < 3; ++s) {
-                const std::int64_t h = canvas_h / kStrides[s];
-                const std::int64_t w = canvas_w / kStrides[s];
-                if (h <= 0 || w <= 0) {
-                    err = "画布 " + std::to_string(canvas_h) + "x" +
-                          std::to_string(canvas_w) + " 对三尺度 strides 8/16/32 过小";
-                    return std::nullopt;
-                }
-                hw.emplace_back(h, w);
-            }
-            say("[INFO] detect_head 输入形状未进 IR ⇒ 按缺省 strides 8/16/32 与画布 " +
-                std::to_string(canvas_h) + "x" + std::to_string(canvas_w) +
-                " 推导三尺度 H/W");
-        } else {
-            err = "detect_head 输入 value 无形状，且无法按三尺度 strides 推导";
-            return std::nullopt;
-        }
-    }
-    if (hw.empty()) {
-        err = "detect_head 没有输入";
-        return std::nullopt;
-    }
-
-    std::size_t total = 0;
-    std::size_t anchors = 0;
-    for (const auto& [h, w] : hw) {
-        total += static_cast<std::size_t>(out.nc + 4 * out.reg_max) *
-                 static_cast<std::size_t>(h * w);
-        anchors += static_cast<std::size_t>(h * w);
-    }
-    if (det.size() != total) {
-        err = "detect_head 输出元素数 " + std::to_string(det.size()) +
-              " 与分尺度布局累加 " + std::to_string(total) + " 不符";
-        return std::nullopt;
-    }
-
-    std::int64_t kpt_h = 0, kpt_w = 0;
-    std::int64_t kpt_channels = 0;
-    if (kpt) {
-        if (kpt->shape().size() != 4) {
-            err = "kpt 分支输出不是 4D 张量";
-            return std::nullopt;
-        }
-        kpt_channels = static_cast<std::int64_t>(kpt->shape()[1]);
-        kpt_h = static_cast<std::int64_t>(kpt->shape()[2]);
-        kpt_w = static_cast<std::int64_t>(kpt->shape()[3]);
-        if (kpt_channels <= 0 || kpt_h <= 0 || kpt_w <= 0) {
-            err = "kpt 分支输出形状非法";
-            return std::nullopt;
-        }
-    }
-
-    out.anchors = static_cast<std::int64_t>(anchors);
-    v3pp::RawPrediction& raw = out.raw;
-    raw.nc = out.nc;
-    raw.kpt_channels = kpt_channels;
-    raw.anchors = out.anchors;
-    raw.values.assign(static_cast<std::size_t>(raw.rows() * raw.anchors), 0.0);
-    raw.letterbox_ratio = static_cast<double>(meta.scale);
-    raw.letterbox_pad = {static_cast<double>(meta.pad_x),
-                         static_cast<double>(meta.pad_y)};
-    raw.image_hw = {std::max<std::int64_t>(1, meta.orig_h),
-                    std::max<std::int64_t>(1, meta.orig_w)};
-    if (raw.image_hw[0] <= 1 || raw.image_hw[1] <= 1) {
-        raw.image_hw = {std::max<std::int64_t>(1, canvas_h),
-                        std::max<std::int64_t>(1, canvas_w)};
-    }
-    auto set = [&](std::int64_t row, std::int64_t anchor, double v) {
-        raw.values[static_cast<std::size_t>(row * raw.anchors + anchor)] = v;
-    };
-
-    const bool reg_first = (out.block_order == "reg_first");
-    std::size_t flat = 0;
-    std::int64_t anchor_base = 0;
-    for (const auto& [h, w] : hw) {
-        const std::size_t sp = static_cast<std::size_t>(h * w);
-        const double stride_x = static_cast<double>(canvas_w) /
-                                static_cast<double>(w);
-        const double stride_y = static_cast<double>(canvas_h) /
-                                static_cast<double>(h);
-        const std::size_t cls_base = flat;
-        const std::size_t reg_base = flat + static_cast<std::size_t>(out.nc) * sp;
-        if (reg_first) {
-            flat += static_cast<std::size_t>(4 * out.reg_max) * sp;
-        }
-        const std::size_t reg_off = reg_first ? cls_base : reg_base;
-        const std::size_t cls_off =
-            reg_first ? (cls_base + static_cast<std::size_t>(4 * out.reg_max) * sp)
-                      : cls_base;
-        const float* det_p = det.data();
-        for (std::size_t j = 0; j < sp; ++j) {
-            const std::int64_t a = anchor_base + static_cast<std::int64_t>(j);
-            const std::size_t row = j / static_cast<std::size_t>(w);
-            const std::size_t col = j % static_cast<std::size_t>(w);
-            const double acx = (static_cast<double>(col) + 0.5) * stride_x;
-            const double acy = (static_cast<double>(row) + 0.5) * stride_y;
-            AI::neural_network::core::aligned_vector<float> dist(
-                static_cast<std::size_t>(4 * out.reg_max));
-            for (int64_t c = 0; c < 4; ++c) {
-                for (int64_t b = 0; b < out.reg_max; ++b) {
-                    const std::size_t ch =
-                        static_cast<std::size_t>(c * out.reg_max + b);
-                    dist[ch] = det_p[reg_off + ch * sp + j];
-                }
-            }
-            const auto bbox = AI::neural_network::operators::DetectHeadOperator::
-                dfl_decode(dist, static_cast<int>(out.reg_max));
-            const double l = acx - static_cast<double>(bbox[0]) * stride_x;
-            const double t = acy - static_cast<double>(bbox[1]) * stride_y;
-            const double r = acx + static_cast<double>(bbox[2]) * stride_x;
-            const double b = acy + static_cast<double>(bbox[3]) * stride_y;
-            set(0, a, 0.5 * (l + r));
-            set(1, a, 0.5 * (t + b));
-            set(2, a, std::max(0.0, r - l));
-            set(3, a, std::max(0.0, b - t));
-            for (int64_t c = 0; c < out.nc; ++c) {
-                const double logit = static_cast<double>(
-                    det_p[cls_off + static_cast<std::size_t>(c) * sp + j]);
-                set(4 + c, a, 1.0 / (1.0 + std::exp(-logit)));
-            }
-            if (kpt) {
-                std::int64_t kr = static_cast<std::int64_t>(row);
-                std::int64_t kc = static_cast<std::int64_t>(col);
-                if (kpt_h != h || kpt_w != w) {
-                    kr = std::min<std::int64_t>(kpt_h - 1,
-                        static_cast<std::int64_t>((static_cast<double>(row) + 0.5) *
-                                                  static_cast<double>(kpt_h) /
-                                                  static_cast<double>(h)));
-                    kc = std::min<std::int64_t>(kpt_w - 1,
-                        static_cast<std::int64_t>((static_cast<double>(col) + 0.5) *
-                                                  static_cast<double>(kpt_w) /
-                                                  static_cast<double>(w)));
-                }
-                const float* kp = kpt->data();
-                const std::size_t spk =
-                    static_cast<std::size_t>(kpt_h * kpt_w);
-                const std::size_t pos = static_cast<std::size_t>(kr * kpt_w + kc);
-                for (std::int64_t ch = 0; ch < kpt_channels; ++ch) {
-                    set(4 + out.nc + ch, a,
-                        static_cast<double>(
-                            kp[static_cast<std::size_t>(ch) * spk + pos]));
-                }
-            }
-        }
-        flat += static_cast<std::size_t>(out.nc + 4 * out.reg_max) * sp;
-        anchor_base += static_cast<std::int64_t>(sp);
-        out.scale_hw.push_back({h, w});
-    }
-    return out;
-}
+// ── v3 原始输出 → RawPrediction（T6：公共合并适配，唯一实现在库里）──────────
+//
+// 合并口径已上提到 include/AI/neural_network/v3/run/raw_merge.h（demo 与 tests 共用
+// 同一份实现，避免双实现漂移）：det 仍按 1D 原始拼接做 8 行 DFL 解码；kpt 按
+// 「张量维数 + 计划里 pose_head 的 decode_folded」显式判定——
+//   3D [N,3K,A] + decode_folded=true ⇒ 已解码（letterbox 像素、vis 已 sigmoid）直接取；
+//   4D [1,C,H,W]                    ⇒ 空间张量逐像素 gather（本文件的合成 multitask 路径，
+//                                     既有回归，C3：不作为 pose 验收证据）；
+//   其它维数 / 与 decode_folded 矛盾  ⇒ 确定性 failure（不猜布局）。
 
 // ── det-only 后处理口径：只做第 1 步 NMS + decode，其余步骤 not_applicable ──
 v3ns::HeadSpec det_only_spec(std::int64_t nc) {
@@ -631,7 +481,7 @@ v3ns::HeadSpec det_only_spec(std::int64_t nc) {
 }
 
 // det-only 解码 + 候选打印 + 结构化落盘（--out）。原 demo 的落盘逻辑迁到这里。
-std::vector<v3pp::Detection> decode_det_only(const MergedRaw& merged,
+std::vector<v3pp::Detection> decode_det_only(const v3run::MergedRaw& merged,
                                              const std::vector<std::string>& class_names,
                                              const v3pp::PostprocessConfig& cfg,
                                              int frame_index,
@@ -726,7 +576,7 @@ std::vector<v3pp::Detection> decode_det_only(const MergedRaw& merged,
 }
 
 // ── 多任务七步管线：结构化候选 + 时序计数（demo --multitask 职能迁入） ────────
-bool run_multitask_postprocess(const v3ns::ExecPlan& plan, const MergedRaw& merged,
+bool run_multitask_postprocess(const v3ns::ExecPlan& plan, const v3run::MergedRaw& merged,
                                v3r::Registry& reg, int frames,
                                const std::vector<std::string>& class_names,
                                int frame_index, const std::string& frame_id,
@@ -860,6 +710,81 @@ void print_temporal_stats(v3pp::PerStreamStateStore& store) {
                       static_cast<long long>(sc.value().frames_advanced));
         say(buf);
     }
+}
+
+// ── T7：真实 pose 的任务/草种表配置（由 IR 图上事实生成，不硬编码分类数/点数） ──
+const v3ns::Node* find_ir_node_op(const v3ns::Ir& ir, const std::string& op) {
+    for (const auto& n : ir.nodes) {
+        if (n.op_key == op) return &n;
+    }
+    return nullptr;
+}
+
+std::string make_pose_task_json(const v3ns::Ir& ir,
+                                const std::vector<std::string>& class_names,
+                                std::string& err) {
+    const v3ns::Node* det = find_ir_node_op(ir, "detect_head");
+    const v3ns::Node* pose = find_ir_node_op(ir, "pose_head");
+    if (!det || !pose) {
+        err = "IR 缺少 detect_head/pose_head（--pose 只适用于真实 pose 资产）";
+        return {};
+    }
+    auto i64 = [](const v3ns::Params& p, const char* k, std::int64_t def) {
+        auto it = p.find(k);
+        if (it == p.end()) return def;
+        if (auto* v = std::get_if<std::int64_t>(&it->second)) return *v;
+        return def;
+    };
+    auto ints = [](const v3ns::Params& p, const char* k) {
+        std::vector<std::int64_t> out;
+        auto it = p.find(k);
+        if (it != p.end()) {
+            if (auto* v = std::get_if<std::vector<std::int64_t>>(&it->second)) {
+                out = *v;
+            }
+        }
+        return out;
+    };
+    const std::int64_t nc = i64(det->params, "num_classes", 0);
+    const std::int64_t reg_max = i64(det->params, "reg_max", 16);
+    const std::int64_t depth = i64(det->params, "branch_depth", 1);
+    const auto strides = ints(det->params, "strides");
+    if (nc <= 0 || class_names.size() != static_cast<std::size_t>(nc)) {
+        err = "类别名数量与图声明 num_classes 不一致";
+        return {};
+    }
+    std::ostringstream js;
+    js << "{\"species\":[";
+    for (std::size_t i = 0; i < class_names.size(); ++i) {
+        if (i) js << ",";
+        const bool crop = (i == 0);
+        js << "{\"name\":\"" << class_names[i] << "\",\"keypoints\":"
+           << (crop ? 0 : 1) << ",\"crop\":" << (crop ? "true" : "false") << "}";
+    }
+    js << "],\"class_species\":[";
+    for (std::size_t i = 0; i < class_names.size(); ++i) {
+        if (i) js << ",";
+        js << i;
+    }
+    js << "],\"tasks\":["
+       << "{\"name\":\"det\",\"kind\":\"det\",\"outputs\":[\""
+       << det->outputs.begin()->second << "\"],\"head\":{\"branch_node\":\""
+       << det->name << "\",\"num_classes\":" << nc << ",\"reg_max\":"
+       << reg_max << ",\"branch_depth\":" << depth << ",\"strides\":[";
+    if (strides.empty()) {
+        js << "8,16,32";
+    } else {
+        for (std::size_t i = 0; i < strides.size(); ++i) {
+            if (i) js << ",";
+            js << strides[i];
+        }
+    }
+    js << "],\"embed_dim\":0}},"
+       << "{\"name\":\"kpt\",\"kind\":\"kpt\",\"outputs\":[\""
+       << pose->outputs.begin()->second << "\"],\"head\":{\"branch_node\":\""
+       << pose->name << "\",\"num_classes\":" << nc << ",\"reg_max\":"
+       << reg_max << ",\"embed_dim\":0}}]}";
+    return js.str();
 }
 
 // ── 前端装配（ONNX 主路径 / JSON 旧版兼容 / 多任务合成 IR） ──────────────────
@@ -1008,7 +933,8 @@ bool make_input(const AcceptanceOptions& opt, const std::vector<std::size_t>& in
 
 // ── CPU 臂：run_frame 逐帧（台账断言：plan_hash / 帧校验和） ─────────────────
 int run_cpu(const AcceptanceOptions& opt, const v3ns::ExecPlan& plan,
-            v3r::Registry& reg, const Tensor& input, const letterbox_meta& meta,
+            v3r::Registry& reg, const v3ns::Ir& ir, const Tensor& input,
+            const letterbox_meta& meta,
             const std::vector<std::string>& class_names,
             const std::vector<std::size_t>& in_shape) {
     v3run::SessionOptions sopts;
@@ -1025,6 +951,42 @@ int run_cpu(const AcceptanceOptions& opt, const v3ns::ExecPlan& plan,
                                  opt.model == "yolov8n-office";
     // 多任务时序计数：store 必须**跨帧**持有（每帧新建会丢时序状态）
     v3pp::PerStreamStateStore multitask_store;
+    std::optional<v3pp::HeadBinding> pose_head;
+    std::optional<v3pp::ProcessorChain> pose_chain;
+    v3pp::PerStreamStateStore pose_store;
+    if (opt.pose) {
+        std::optional<v3ns::HeadSpec> spec;
+        for (const auto& t : ir.tasks) {
+            if (t.kind != "kpt") continue;
+            auto sp = v3ns::head_spec_from_params(t.head_spec);
+            if (sp.ok()) spec = sp.value();
+            break;
+        }
+        if (!spec.has_value()) {
+            say("[FAIL] --pose 需要 IR 的 kpt 任务 head spec（缺少 task 配置？）");
+            return 1;
+        }
+        auto head_r = v3pp::make_head_binding(spec.value(), class_names);
+        if (!head_r.ok()) {
+            say("[FAIL] pose HeadBinding 失败: " + head_r.message());
+            return 1;
+        }
+        pose_head = std::move(head_r).value();
+        auto chain_r = v3pp::resolve_processor_chain(
+            v3run::pose_processor_chain_spec(), reg);
+        if (!chain_r.ok()) {
+            say("[FAIL] pose 裁剪链解析失败: " + chain_r.message());
+            return 1;
+        }
+        pose_chain = std::move(chain_r).value();
+        auto cr = pose_store.create("t7-accept", opt.frames);
+        if (!cr.ok()) {
+            say("[FAIL] pose stream 创建失败: " + cr.message());
+            return 1;
+        }
+        say("[INFO] pose 裁剪链: " + v3run::pose_processor_chain_spec() +
+            "（4 步；不含 safety_zone/allowed_offset/risk_grading）");
+    }
     for (int f = 0; f < opt.frames; ++f) {
         auto out_r = session.run_frame({input});
         if (!out_r.ok()) {
@@ -1062,30 +1024,103 @@ int run_cpu(const AcceptanceOptions& opt, const v3ns::ExecPlan& plan,
                           static_cast<unsigned long long>(kOfficeFrameChecksum));
             accept(checksum == kOfficeFrameChecksum, "frame_checksum", buf);
         }
-        // 找 det / kpt 输出（多任务按 IR 输出声明序：det 为 1D 原始拼接、kpt 为 4D）
+        // 找 det / kpt 输出（多任务按 IR 输出声明序）。布局按维数显式判定：
+        //   det = 2D 原始拼接 [1, rows*anchors]；kpt = 3D [N,3K,A] 已解码或 4D 空间张量。
         const Tensor* det = &tensors.front();
         const Tensor* kpt = nullptr;
-        if (opt.multitask) {
+        if (opt.multitask || opt.pose) {
             if (tensors.size() < 2) {
-                say("[FAIL] 多任务计划应有两个输出，实得 " +
+                say("[FAIL] 多任务/pose 计划应有两个输出，实得 " +
                     std::to_string(tensors.size()));
                 ++g_failures;
                 return 1;
             }
-            det = (tensors[0].shape().size() == 4) ? &tensors[1] : &tensors[0];
-            kpt = (det == &tensors[0]) ? &tensors[1] : &tensors[0];
+            const bool first_is_kpt = tensors[0].shape().size() == 3 ||
+                                      tensors[0].shape().size() == 4;
+            det = first_is_kpt ? &tensors[1] : &tensors[0];
+            kpt = first_is_kpt ? &tensors[0] : &tensors[1];
         }
-        std::string merge_err;
-        auto merged = merge_det_kpt(plan, *det, kpt, meta,
-                                    static_cast<std::int64_t>(in_shape[2]),
-                                    static_cast<std::int64_t>(in_shape[3]), merge_err);
-        if (!merged) {
-            say("[FAIL] 原始输出合并失败: " + merge_err);
+        auto merged_r = v3run::merge_det_kpt(plan, *det, kpt, meta,
+                                             static_cast<std::int64_t>(in_shape[2]),
+                                             static_cast<std::int64_t>(in_shape[3]));
+        if (!merged_r.ok()) {
+            say("[FAIL] 原始输出合并失败: " + merged_r.message());
             ++g_failures;
             return 1;
         }
-        if (opt.multitask) {
-            if (!run_multitask_postprocess(plan, *merged, reg, opt.frames, class_names,
+        const v3run::MergedRaw& merged = merged_r.value();
+        if (opt.pose) {
+            v3pp::FrameMeta fmeta;
+            fmeta.frame_id = "t7-acc-f" + std::to_string(f);
+            fmeta.frame_index = f;
+            fmeta.timestamp = static_cast<double>(f) / 30.0;
+            fmeta.imgsz = 640;
+            const auto cfg2 = v3pp::default_postprocess_config();
+            auto doc_r = v3pp::run_postprocess(merged.raw, fmeta, cfg2,
+                                               *pose_head, *pose_chain, &pose_store,
+                                               "t7-accept");
+            if (!doc_r.ok()) {
+                say("[FAIL] pose 裁剪链后处理失败: " + doc_r.message());
+                ++g_failures;
+                return 1;
+            }
+            auto fin = v3run::finalize_pose_records(doc_r.value().records);
+            if (!fin.ok()) {
+                say("[FAIL] pose record 终态化失败: " + fin.message());
+                ++g_failures;
+                return 1;
+            }
+            const auto counts = v3run::count_pose_records(doc_r.value().records);
+            std::string trace;
+            if (auto it = doc_r.value().diagnostics.find("pipeline.trace");
+                it != doc_r.value().diagnostics.end()) {
+                trace = it->second;
+            }
+            bool excluded_hit = false;
+            for (const auto& ex : v3run::pose_chain_excluded_processors()) {
+                if (trace.find(ex) != std::string::npos) excluded_hit = true;
+            }
+            bool fields_ok = true;
+            for (const auto& r : doc_r.value().records) {
+                if (r.priority != 0 || r.d_to_asparagus.has_value() ||
+                    r.allowed_offset.has_value()) {
+                    fields_ok = false;
+                }
+            }
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                          "[ACCEPT] %s pose_chain frame=%d trace=%s records=%lld "
+                          "targets=%lld vision_pass=%lld crop_records=%lld "
+                          "targets==vision_pass=%s priority/d/ao-unwritten=%s",
+                          (counts.n_targets == counts.n_vision_pass && !excluded_hit &&
+                           fields_ok)
+                              ? "PASS"
+                              : "FAIL",
+                          f, trace.c_str(),
+                          static_cast<long long>(counts.n_records),
+                          static_cast<long long>(counts.n_targets),
+                          static_cast<long long>(counts.n_vision_pass),
+                          static_cast<long long>(counts.n_crop_records),
+                          counts.n_targets == counts.n_vision_pass ? "true" : "false",
+                          fields_ok ? "true" : "false");
+            say(buf);
+            if (counts.n_targets != counts.n_vision_pass || excluded_hit || !fields_ok) {
+                ++g_failures;
+            }
+            for (const auto& r : doc_r.value().records) {
+                std::snprintf(buf, sizeof(buf),
+                              "[INFO] pose-record frame=%d class_id=%lld "
+                              "class_name=%s conf=%.6f vision_pass=%d priority=%d "
+                              "kp=%s veto=[%s] temporal_frames_seen=%d",
+                              f, static_cast<long long>(r.class_id),
+                              r.class_name.c_str(), r.class_conf,
+                              r.vision_pass ? 1 : 0, r.priority,
+                              r.kp.has_value() ? "present" : "null",
+                              r.veto_reason_string().c_str(), r.temporal_frames_seen);
+                say(buf);
+            }
+        } else if (opt.multitask) {
+            if (!run_multitask_postprocess(plan, merged, reg, opt.frames, class_names,
                                            f, "t11-f" + std::to_string(f),
                                            opt.out_dir, multitask_store)) {
                 ++g_failures;
@@ -1095,7 +1130,7 @@ int run_cpu(const AcceptanceOptions& opt, const v3ns::ExecPlan& plan,
         } else {
             v3pp::PostprocessConfig cfg2 = v3pp::default_postprocess_config();
             cfg2.nms.conf_threshold = opt.conf;
-            decode_det_only(*merged, class_names, cfg2, f, opt.out_dir);
+            decode_det_only(merged, class_names, cfg2, f, opt.out_dir);
         }
     }
     if (opt.multitask) print_temporal_stats(multitask_store);
@@ -1103,8 +1138,9 @@ int run_cpu(const AcceptanceOptions& opt, const v3ns::ExecPlan& plan,
 }
 
 // ── DX12 臂：设备自证 + 后端计划 + 逐节点 CPU 参考对拍 + 回退计数 ─────────────
-int run_dx12(const AcceptanceOptions& opt, const v3ns::ExecPlan& plan,
-             const Tensor& input, const letterbox_meta& meta,
+int run_dx12(const AcceptanceOptions& opt, v3r::Registry& reg,
+             const v3ns::ExecPlan& plan, const Tensor& input,
+             const letterbox_meta& meta,
              const std::vector<std::string>& class_names,
              const std::vector<std::size_t>& in_shape) {
     rhi::force_register_all();
@@ -1178,6 +1214,7 @@ int run_dx12(const AcceptanceOptions& opt, const v3ns::ExecPlan& plan,
     int exception_fallback = 0;
     int fail_fallback = 0;
     int no_gpu_entry = 0;
+    v3pp::PerStreamStateStore mt_store;  // --multitask + dx12：与 CPU 臂同一后处理
     for (int f = 0; f < opt.frames; ++f) {
         auto rep_r = gpu.run_frame({input});
         if (!rep_r.ok()) {
@@ -1252,23 +1289,34 @@ int run_dx12(const AcceptanceOptions& opt, const v3ns::ExecPlan& plan,
         const Tensor* det = &report.outputs.front();
         const Tensor* kpt = nullptr;
         if (opt.multitask && report.outputs.size() >= 2) {
-            det = (report.outputs[0].shape().size() == 4) ? &report.outputs[1]
-                                                          : &report.outputs[0];
-            kpt = (det == &report.outputs[0]) ? &report.outputs[1]
-                                              : &report.outputs[0];
+            const bool first_is_kpt = report.outputs[0].shape().size() == 3 ||
+                                      report.outputs[0].shape().size() == 4;
+            det = first_is_kpt ? &report.outputs[1] : &report.outputs[0];
+            kpt = first_is_kpt ? &report.outputs[0] : &report.outputs[1];
         }
-        std::string merge_err;
-        auto merged = merge_det_kpt(plan, *det, kpt, meta,
-                                    static_cast<std::int64_t>(in_shape[2]),
-                                    static_cast<std::int64_t>(in_shape[3]), merge_err);
-        if (!merged) {
-            say("[FAIL] DX12 原始输出合并失败: " + merge_err);
+        auto merged_r = v3run::merge_det_kpt(plan, *det, kpt, meta,
+                                             static_cast<std::int64_t>(in_shape[2]),
+                                             static_cast<std::int64_t>(in_shape[3]));
+        if (!merged_r.ok()) {
+            say("[FAIL] DX12 原始输出合并失败: " + merged_r.message());
             ++g_failures;
             return 1;
         }
         v3pp::PostprocessConfig cfg2 = v3pp::default_postprocess_config();
         cfg2.nms.conf_threshold = opt.conf;
-        decode_det_only(*merged, class_names, cfg2, f, opt.out_dir);
+        if (opt.multitask) {
+            if (!run_multitask_postprocess(plan, merged_r.value(), reg, opt.frames,
+                                           class_names, f,
+                                           "t7-dx12-f" + std::to_string(f),
+                                           opt.out_dir, mt_store)) {
+                ++g_failures;
+                return 1;
+            }
+            accept(true, "multitask_postprocess_dx12",
+                   "frame=" + std::to_string(f));
+        } else {
+            decode_det_only(merged_r.value(), class_names, cfg2, f, opt.out_dir);
+        }
     }
     {
         char buf[512];
@@ -1296,17 +1344,17 @@ int run_dx12(const AcceptanceOptions& opt, const v3ns::ExecPlan& plan,
 
 }  // namespace
 
-int main(int argc, char** argv) {
+static int run_main(const std::vector<std::string>& args) {
     AcceptanceOptions opt;
     bool model_set = false;
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        const std::string& a = args[i];
         auto need = [&](const char* name) -> const char* {
-            if (i + 1 >= argc) {
+            if (i + 1 >= args.size()) {
                 say(std::string("[FAIL] 参数 ") + name + " 缺少取值");
                 std::exit(1);
             }
-            return argv[++i];
+            return args[++i].c_str();
         };
         if (a == "--entry") opt.entry = need("--entry");
         else if (a == "--model") { opt.model = need("--model"); model_set = true; }
@@ -1318,6 +1366,8 @@ int main(int argc, char** argv) {
         else if (a == "--device") opt.device = need("--device");
         else if (a == "--fp16") opt.fp16 = true;
         else if (a == "--multitask") opt.multitask = true;
+        else if (a == "--pose") opt.pose = true;
+        else if (a == "--task") opt.task = need("--task");
         else if (a == "--help" || a == "-h") opt.help = true;
         else {
             say("[WARN] 忽略未知参数: " + a + "（--help 查看用法）");
@@ -1336,14 +1386,15 @@ int main(int argc, char** argv) {
         say("[FAIL] --device 只支持 cpu|dx12: " + opt.device);
         return 1;
     }
-    if (opt.device == "dx12" && opt.multitask) {
-        say("[FAIL] --multitask 与 --device dx12 不组合（多任务合成用例走 CPU 臂）");
+    if (opt.device == "dx12" && opt.pose) {
+        say("[FAIL] --pose 与 --device dx12 不组合（pose 裁剪链本用例走 CPU 臂）");
         return 1;
     }
     // 旧版 JSON 资产的目录名与 ONNX office 不同：未显式给 --model 时按入口取缺省
     // （与 demo 的「模型目录内 <名>_config.json ⇒ JSON 入口」同一份资产口径）。
     if (!model_set) {
-        if (opt.entry == "json") opt.model = "yolov8n-office-old";
+        if (opt.pose) opt.model = "yolov8n-pose-关键点-框选";
+        else if (opt.entry == "json") opt.model = "yolov8n-office-old";
         else opt.model = "yolov8n-office";
     }
 
@@ -1370,9 +1421,12 @@ int main(int argc, char** argv) {
     v3r::Registry reg;
     v3c::ensure_builtin_registered(reg);
     v3r::ensure_builtin_onnx_rules(reg);
+    // T9：CBS 融合规则（conv2d+batch_norm+silu → conv_bn_silu），与 demo 装配点同序
+    v3r::ensure_builtin_fusion_rules(reg);
     v3pp::ensure_builtin_processors(reg);
     say("[ACCEPT] PASS registry_combo: ensure_built_in_registered + "
         "v3c::ensure_builtin_registered + v3r::ensure_builtin_onnx_rules + "
+        "v3r::ensure_builtin_fusion_rules + "
         "v3pp::ensure_builtin_processors");
 
     // 资产
@@ -1388,6 +1442,35 @@ int main(int argc, char** argv) {
     v3f::FrontendResult fr;
     if (!build_frontend(opt, reg, dir, fr)) {
         return g_failures == 0 ? test_assets::k_skip_return_code : 1;
+    }
+
+    // T7：任务/草种表配置。--task 显式给文件；--pose 未给时由 IR 图上事实自动派生
+    // （不硬编码类别数/关键点数；类别名来自模型目录 class_name.txt）。
+    if (!opt.task.empty()) {
+        auto at = v3f::attach_task_config_file(
+            fr.ir, test_assets::fs_path_utf8(opt.task));
+        if (!at.ok()) {
+            say("[FAIL] 任务配置 attach 失败: " + at.message());
+            return 1;
+        }
+        say("[INFO] 任务配置（--task）: " + opt.task + " tasks=" +
+            std::to_string(fr.ir.tasks.size()));
+    } else if (opt.pose) {
+        const auto names = load_class_names(dir);
+        std::string task_err;
+        const std::string task_json = make_pose_task_json(fr.ir, names, task_err);
+        if (task_json.empty()) {
+            say("[FAIL] pose 任务配置派生失败: " + task_err);
+            return 1;
+        }
+        auto at = v3f::attach_task_config(fr.ir, task_json);
+        if (!at.ok()) {
+            say("[FAIL] pose 任务配置 attach 失败: " + at.message());
+            return 1;
+        }
+        say("[INFO] pose 任务配置（由 IR 自动派生）: tasks=" +
+            std::to_string(fr.ir.tasks.size()) + " species=" +
+            std::to_string(names.size()));
     }
 
     // 编译（--threads 进 bitmap_version/plan_hash）
@@ -1461,9 +1544,9 @@ int main(int argc, char** argv) {
 
     int rc = 0;
     if (opt.device == "dx12") {
-        rc = run_dx12(opt, plan, input, meta, class_names, in_shape);
+        rc = run_dx12(opt, reg, plan, input, meta, class_names, in_shape);
     } else {
-        rc = run_cpu(opt, plan, reg, input, meta, class_names, in_shape);
+        rc = run_cpu(opt, plan, reg, fr.ir, input, meta, class_names, in_shape);
     }
     if (rc != 0) {
         say(std::string("=== ") + (rc == test_assets::k_skip_return_code
@@ -1476,3 +1559,29 @@ int main(int argc, char** argv) {
         " failures=" + std::to_string(g_failures) + " ===");
     return g_failures == 0 ? 0 : 1;
 }
+
+#ifdef _WIN32
+// 中文 --model / --task 的 argv 编码：走宽字符命令行再显式转 UTF-8（不依赖 ANSI code page）
+int wmain(int argc, wchar_t** argv) {
+    std::vector<std::string> args;
+    args.reserve(static_cast<std::size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+        const int n = WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, nullptr, 0,
+                                          nullptr, nullptr);
+        if (n <= 0) {
+            args.emplace_back();
+            continue;
+        }
+        std::string s(static_cast<std::size_t>(n), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, s.data(), n, nullptr,
+                            nullptr);
+        s.resize(static_cast<std::size_t>(n - 1));
+        args.push_back(std::move(s));
+    }
+    return run_main(args);
+}
+#else
+int main(int argc, char** argv) {
+    return run_main(std::vector<std::string>(argv, argv + argc));
+}
+#endif

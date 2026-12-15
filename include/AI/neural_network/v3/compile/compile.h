@@ -57,13 +57,16 @@ struct CompileOptions {
     // 权重重排声明：op_key → 轴置换（空/缺省 = 恒等）。v1 原生布局为恒等置换；
     // 非恒等规则只允许经本表声明（编译期权重重排 pass 的唯一入口）
     std::map<std::string, std::vector<int>> weight_axis_perm;
-    // T9 前置 D：规则化融合开关，**缺省 false**。
-    // false ⇒ 不跑 P3 融合 pass：既有未融合 plan 形态与 plan_hash 口径逐字节不变
-    //         （T2 基线 test_plan_repro 的 plan_hash 不受本能力影响）；
+    // T9 前置 D：规则化融合开关，**缺省 true**（T9 翻转，原缺省 false）。
     // true  ⇒ 按注册表 FusionRule 折叠（如 CBS 37→23），并在 plan.fusions 记录
-    //         融合溯源，供 bind_frontend_weights 做三源权重合成。
-    // 融合规则本身仍只由注册表声明（C6），本开关只决定是否执行该 pass。
-    bool enable_fusion = false;
+    //         融合溯源，供 bind_frontend_weights 做三源权重合成；
+    // false ⇒ 不跑 P3 融合 pass：既有未融合 plan 形态与 plan_hash 口径逐字节不变
+    //         （T2 基线 test_plan_repro 的 plan_hash 不受本能力影响），
+    //         这是显式退回未融合形态的唯一入口（可逆性）。
+    // 融合规则本身仍只由注册表声明（C6），本开关只决定是否执行该 pass：
+    // 注册表未声明融合规则时（如 ensure_builtin_registered 的缺省集），本开关
+    // 开与不开的产物逐字节相同。
+    bool enable_fusion = true;
 };
 
 // IR → ExecPlan。失败给确定性错误码前缀 V3C<code>（见 compile.cpp 注释表）。

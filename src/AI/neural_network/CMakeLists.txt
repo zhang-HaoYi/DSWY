@@ -56,6 +56,9 @@ set(AI_NEURAL_NETWORK_SOURCES
     operators/c2f_operator.cpp
     operators/sppf_operator.cpp
     operators/detect_head_operator.cpp
+    # T5（纯追加）：pose_head 关键点复合头（CPU 前向阶段 1；三尺度 CBS + 1×1 尾 +
+    # 图内已解码语义）。既有源文件与 target 零改动。
+    operators/pose_head_operator.cpp
     operators/layout_adaptor_operator.cpp
     operators/attention_operator.cpp
     operators/channel_slice_operator.cpp
@@ -212,6 +215,10 @@ mylib_add_library(
         # 与 compute_context 的只读事实，不改既有执行器语义；复用 v1 GPU 内核。
         v3/run/gpu_executor.cpp
         v3/compile/gpu_device_plan.cpp
+        # T2（末尾纯追加）：V3 性能调试层。编译期开关 MYLIB_V3_PROFILE（缺省 0），
+        # 关闭时本 TU 整段被 #if 剔除 ⇒ 空目标文件、零 schema 串（C1/C7：不经
+        # CMake option、不改顶层 CMakeLists / cmake/）。
+        v3/run/profile_layer.cpp
     DEPENDS ai_neural_network_v3 ai_neural_network
 )
 
@@ -257,6 +264,18 @@ set(AI_NN_V3_TRAIN_SOURCES
     v3/loss/loss.cpp
     v3/train/train_plan.cpp
     v3/train/train_runner.cpp
+    # T1（末尾纯追加）：训练执行体 TrainSession（driver 单形态前向 + plan 反向序）。
+    # 与 train_runner 同库：只消费 TrainPlan，需要 plan.memory 的梯度槽与 operator 实例，
+    # 不给既有 target 追加 DEPENDS（避免循环依赖）；runtime 池经 ai_neural_network 传递。
+    v3/run/train_session.cpp
+    # T2（末尾纯追加）：v1 语义桥（Yolov8Loss + CQGLW-TAA + batch 分母两遍协议）。
+    # 与 train_runner/train_session 同库：消费 NetworkConfig 与 det 输出张量，产 dPred；
+    # 不新增对既有 target 的 DEPENDS（v1 损失注册表经 ai_neural_network 传递）。
+    v3/train/loss_bridge.cpp
+    # T3（末尾纯追加）：生产训练器（配置→IR→train 计划→TrainSession+LossBridge 编排，
+    # epoch/batch/LR/验证/检查点）。与前三者同库：只消费 TrainPlan/NetworkConfig/Dataset，
+    # 不新增对既有 target 的 DEPENDS（v1 优化器/调度器/DataLoader 经 ai_neural_network 传递）。
+    v3/train/trainer.cpp
 )
 
 mylib_add_library(
@@ -296,3 +315,21 @@ mylib_add_library(
 if(nlohmann_json_FOUND)
     target_link_libraries(mylib_ai_neural_network_v3_data PUBLIC nlohmann_json::nlohmann_json)
 endif()
+
+# ==============================================================================
+# V3 T3（末尾纯追加）：生产训练器消费 v3 JSON 前端（frontend::lower_json_config），
+# 故 train 库对前端库建立 PUBLIC 依赖。用 target_link_libraries 追加声明而不改既有
+# mylib_add_library 块（保持既有块逐字不变）；PUBLIC ⇒ 所有链 train 库的目标自动
+# 获得前端库，不需要各自记忆这条隐式依赖。
+# ==============================================================================
+if(TARGET mylib_ai_neural_network_v3_frontend)
+    target_link_libraries(mylib_ai_neural_network_v3_train PUBLIC mylib_ai_neural_network_v3_frontend)
+endif()
+
+# ==============================================================================
+# T6（末尾纯追加）：训练路径性能调试层 TU。
+# 与推理调试层同开关（MYLIB_V3_PROFILE，缺省构型决定），关闭态整段被 #if 剔除 ⇒
+# 空 TU、零符号零字符串；产物独立（v3_train_profile.*），不碰推理 13 字段 schema。
+# 用 target_sources 追加而不改上方既有 mylib_add_library 块（保持既有块逐字不变）。
+# ==============================================================================
+target_sources(mylib_ai_neural_network_v3_train PRIVATE v3/train/train_profile.cpp)

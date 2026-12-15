@@ -30,6 +30,7 @@ struct ModelSummary {
     std::string chinese_name;   ///< 中文名（可为空）
     long long downloads = 0;    ///< 累计下载次数
     std::string license;        ///< 许可证
+    long long storage_size = 0; ///< 存储大小（字节；搜索响应缺此字段时为 0）
 };
 
 /// 仓库文件条目（文件清单 Type=blob 的项）

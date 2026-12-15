@@ -1,16 +1,41 @@
 // export_ir.cpp - V3 IR → 标准 ONNX（T5 门 5 v3 版：round-trip 的导出半程；
-//                T12 收口：复合算子自定义域 + 标注协议 + 位图声明）
+//                T12 收口：标注协议 + 位图声明；T4-A：c2f 标准域分解；
+//                T4-B1：sppf 标准域分解；T4-B2：detect_head 标准域分解）
 //
 // 只读 IR / WeightBundle，不调用 v1 standard_exporter（C1 边界）。
 // 支持面见 export_ir.h：conv2d / batch_norm / silu / concat / upsample / max_pool2d +
-// 复合算子 c2f / sppf / detect_head（自定义 domain 节点，不展开）；其余 op_key ⇒
-// V3C1030 确定性拒绝 + 节点清单。
+// c2f / sppf / detect_head（全部展开为标准算子子图，T4-A / T4-B1 / T4-B2）；
+// 其余 op_key ⇒ V3C1030 确定性拒绝 + 节点清单。T4-B2 起本导出器不再产出任何自定义域
+// 节点（custom_nodes 恒 0，opset_import 里不再有 com.mylib.v3）。
+//
+// c2f 分解的结构与权重序（逐层对齐 C2fOperator::setup / forward，不按论文猜）：
+//   cv1 CBS（Conv 1x1 → BN → SiLU）→ Split(2, axis=1) →
+//   n×Bottleneck（CBS 3x3 → CBS 3x3 [+ Add(residual)]，串行吃上一段 flow）→
+//   Concat(axis=1, n+2 路）→ cv2 CBS（Conv 1x1 → BN → SiLU）。
+// sppf 分解同口径（逐层对齐 SPPFOperator::setup / forward）：
+//   cv1 CBS（Conv 1x1 → BN → SiLU；cv1_act=false 时是裸 Conv）→
+//   mp1/mp2/mp3：MaxPool(k, stride=1, padding=k/2) 三连串行 →
+//   Concat(axis=1, [x0, x1, x2, x3]) → cv2 CBS（Conv 1x1 → BN → SiLU）。
+// detect_head 分解同口径（逐层对齐 DetectHeadOperator::setup / forward_multi，并与
+// matcher::recognize_detect_head 的结构判据同源，形状常量取 graph_ir）：
+//   逐尺度 [cls 分支, reg 分支]（depth=1 = 单层 1x1 Conv + bias；depth=3 =
+//   CBS(3x3) → CBS(3x3) → Conv1x1），逐尺度展平 Reshape（reg → [0,4*reg_max,-1]、
+//   cls → [0,nc,-1]）→ 跨尺度 Concat(axis=2) → 单份 DFL（Reshape [0,4,reg_max,-1] →
+//   Transpose [0,2,1,3] → Softmax(axis=1) → Conv(1x1, 权重 = arange(reg_max), 无偏置)
+//   → Reshape [0,4,-1] = dbox）→ cls Sigmoid → 出口 Concat(dbox, cls, axis=1)。
+// 权重取自 WeightBundle 的 params（CompositeOperator::parameters() 递归序：每 CBS
+// conv 的 w/b 再 BN 的 γ/β）与 running_mean / running_var（BN 出现序）。
 
 #include "AI/neural_network/v3/frontend/onnx/export_ir.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <set>
@@ -21,6 +46,7 @@
 
 #include "AI/neural_network/v3/ir/multitask.h"
 #include "AI/neural_network/v3/ir/serialize.h"
+#include "AI/neural_network/versioning/onnx/graph_ir.h"
 #include "parser/onnx/onnx_proto.h"
 #include "parser/onnx/onnx_writer.h"
 
@@ -29,6 +55,10 @@ namespace AI::neural_network::v3::frontend {
 namespace {
 
 namespace pnn = parser::onnx;
+// detect_head 的标准子图常量（展平/DFL 的目标形状与 anchor 权重）与识别侧
+// matcher::recognize_detect_head 取同一组 graph_ir 函数，导出与识别不得各写一套。
+// 只取结构常量与权重生成器，不调用 v1 standard_exporter（C1 边界不变）。
+namespace ver = ::AI::neural_network::versioning::onnx;
 
 // 自定义算子域与标注版本（外部解析脚本按这三个常量逐键核）
 constexpr const char* kCustomDomain = "com.mylib.v3";
@@ -61,6 +91,15 @@ bool int_list_param(const Params& p, const char* key, std::vector<std::int64_t>&
     if (!v) return false;
     out = *v;
     return true;
+}
+
+// bool 参数：IR 里 `shortcut` 以 boolean 承载；同时容忍 int64（JSON 配置侧历史口径）。
+bool bool_param(const Params& p, const char* key, bool def) {
+    auto it = p.find(key);
+    if (it == p.end()) return def;
+    if (const auto* v = std::get_if<bool>(&it->second)) return *v;
+    if (const auto* v = std::get_if<std::int64_t>(&it->second)) return *v != 0;
+    return def;
 }
 
 double double_param(const Params& p, const char* key, double def) {
@@ -130,10 +169,206 @@ void add_initializer(pnn::graph& g, const std::string& name,
     g.initializer.push_back(std::move(t));
 }
 
+// 整型常量 initializer（Reshape 的目标形状等）。它计入 initializers 计数，但不计入
+// elements（该字段是 float 权重载荷口径，见文件尾 report 赋值处）。
+void add_int64_initializer(pnn::graph& g, const std::string& name,
+                           std::vector<std::int64_t> dims,
+                           std::vector<std::int64_t> values) {
+    pnn::tensor t;
+    t.name = name;
+    t.dims = std::move(dims);
+    t.data_type = static_cast<std::int32_t>(pnn::data_type::int64);
+    t.int64_data = std::move(values);
+    g.initializer.push_back(std::move(t));
+}
+
 const WeightTensor* find_tensor(const NodeWeights& nw, std::size_t idx,
                                 std::vector<WeightTensor> NodeWeights::*field) {
     const auto& vec = nw.*field;
     return idx < vec.size() ? &vec[idx] : nullptr;
+}
+
+// ── 复合算子标准分解：单个 CBS（Conv → BatchNormalization → SiLU）的权重槽与发射 ──
+// 槽序 = CompositeOperator::parameters() 的递归序（conv 的 w/b，再 BN 的 γ/β）；
+// running 统计按 BN 出现序单独给。元素数逐一核，不符 ⇒ V3C1032（不静默补/截）。
+struct cbs_weights {
+    const WeightTensor* conv_w = nullptr;
+    const WeightTensor* conv_b = nullptr;
+    const WeightTensor* gamma = nullptr;
+    const WeightTensor* beta = nullptr;
+    const WeightTensor* mean = nullptr;
+    const WeightTensor* var = nullptr;
+};
+
+// 复合算子内部 BN 的 epsilon 固定 1e-5（C2fOperator / SPPFOperator 内部
+// BatchNormalization 的缺省 eps_，不可注入）；与 matcher 的 require_composite_bn_eps
+// 同一口径。写成显式属性，不依赖省缺认。
+constexpr float kCompositeBnEps = 1e-5f;
+
+// 发射一个 CBS：6 个 initializer（scope.w / .b / .scale / .beta / .mean / .var）+
+// Conv / BatchNormalization / Sigmoid / Mul 四个标准节点。out_v 是 SiLU 的输出张量。
+// with_act=false 只发 Conv / BatchNormalization 两个节点（out_v 即 BN 的输出）：
+// sppf 的 cv1_act=false 形态在源图里是裸 Conv，BN 已折进权重，前端按裸 Conv 识别
+// 时自行补恒等 BN 四元组，导出的标准子图必须不带 SiLU/BN，否则重导入结构不同。
+mylib::result<void> emit_std_cbs(pnn::graph& g, const std::string& node_name,
+                                 const cbs_weights& w, std::size_t in_c, std::size_t out_c,
+                                 std::size_t k, std::size_t stride, std::size_t pad,
+                                 const std::string& scope, const std::string& in_v,
+                                 const std::string& out_v, std::size_t& init_count,
+                                 std::size_t& elems, bool with_act = true) {
+    const std::string tag =
+        "V3C1032 导出失败：节点 " + node_name + " 的复合算子内部 CBS " + scope;
+    auto expect = [&tag](const WeightTensor* t, std::size_t want,
+                         const char* role) -> mylib::result<void> {
+        if (t == nullptr) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument, tag + " 缺权重槽 " + role);
+        }
+        std::size_t prod = 1;
+        for (std::size_t d : t->shape) prod *= d;
+        if (t->shape.empty() || prod != want || t->values.size() != want) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                tag + " 的 " + role + " 形状/元素数与结构不符（期望 " +
+                    std::to_string(want) + "，实际 shape 元素数 " + std::to_string(prod) +
+                    " / 数据 " + std::to_string(t->values.size()) + "）");
+        }
+        return mylib::result<void>::success();
+    };
+    const std::size_t conv_elems = out_c * in_c * k * k;
+    for (int slot = 0; slot < 6; ++slot) {
+        const WeightTensor* t = nullptr;
+        const char* role = "";
+        std::size_t want = out_c;
+        switch (slot) {
+            case 0: t = w.conv_w; role = "conv 权重"; want = conv_elems; break;
+            case 1: t = w.conv_b; role = "conv 偏置"; break;
+            case 2: t = w.gamma; role = "BN gamma"; break;
+            case 3: t = w.beta; role = "BN beta"; break;
+            case 4: t = w.mean; role = "BN running_mean"; break;
+            default: t = w.var; role = "BN running_var"; break;
+        }
+        auto r = expect(t, want, role);
+        if (!r.ok()) return r;
+    }
+
+    const std::int64_t kk = static_cast<std::int64_t>(k);
+    const std::int64_t ss = static_cast<std::int64_t>(stride);
+    const std::int64_t pp = static_cast<std::int64_t>(pad);
+    const std::int64_t cc = static_cast<std::int64_t>(out_c);
+    const std::int64_t icc = static_cast<std::int64_t>(in_c);
+
+    const std::string wn = scope + ".w";
+    const std::string bn = scope + ".b";
+    const std::string gn = scope + ".scale";
+    const std::string tn = scope + ".beta";
+    const std::string mn = scope + ".mean";
+    const std::string vn = scope + ".var";
+    add_initializer(g, wn, {cc, icc, kk, kk}, w.conv_w->values);
+    add_initializer(g, bn, {cc}, w.conv_b->values);
+    add_initializer(g, gn, {cc}, w.gamma->values);
+    add_initializer(g, tn, {cc}, w.beta->values);
+    add_initializer(g, mn, {cc}, w.mean->values);
+    add_initializer(g, vn, {cc}, w.var->values);
+    init_count += 6;
+    elems += conv_elems + out_c * 5;
+
+    const std::string conv_out = scope + ".convout";
+    const std::string bn_out = with_act ? scope + ".bnout" : out_v;
+    const std::string act = scope + ".act";
+
+    auto conv = std::make_shared<pnn::node>();
+    conv->name = scope + ".Conv";
+    conv->op_type = "Conv";
+    conv->input = {in_v, wn, bn};
+    conv->output = {conv_out};
+    conv->attribute = {attr_ints("kernel_shape", {kk, kk}),
+                       attr_ints("strides", {ss, ss}),
+                       attr_ints("pads", {pp, pp, pp, pp}),
+                       attr_ints("dilations", {1, 1}),
+                       attr_int("group", 1)};
+    g.node.push_back(conv);
+
+    auto norm = std::make_shared<pnn::node>();
+    norm->name = scope + ".BatchNormalization";
+    norm->op_type = "BatchNormalization";
+    norm->input = {conv_out, gn, tn, mn, vn};
+    norm->output = {bn_out};
+    norm->attribute = {attr_float("epsilon", kCompositeBnEps)};
+    g.node.push_back(norm);
+
+    if (!with_act) return mylib::result<void>::success();
+
+    auto sig = std::make_shared<pnn::node>();
+    sig->name = scope + ".Sigmoid";
+    sig->op_type = "Sigmoid";
+    sig->input = {bn_out};
+    sig->output = {act};
+    g.node.push_back(sig);
+
+    auto mul = std::make_shared<pnn::node>();
+    mul->name = scope + ".Mul";
+    mul->op_type = "Mul";
+    mul->input = {bn_out, act};
+    mul->output = {out_v};
+    g.node.push_back(mul);
+    return mylib::result<void>::success();
+}
+
+// ── 裸 Conv（只有 w/b 两个 initializer，无 BN、无激活）────────────────────────
+// 检测头分支的 1x1 尾（depth=1 时整条分支就是它）用它发射。元素数逐一核，
+// 不符 ⇒ V3C1032（不静默补/截）。
+mylib::result<void> emit_std_conv_bias(pnn::graph& g, const std::string& node_name,
+                                       const WeightTensor* w, const WeightTensor* b,
+                                       std::size_t in_c, std::size_t out_c, std::size_t k,
+                                       std::size_t stride, std::size_t pad,
+                                       const std::string& scope, const std::string& in_v,
+                                       const std::string& out_v, std::size_t& init_count,
+                                       std::size_t& elems) {
+    const std::string tag =
+        "V3C1032 导出失败：节点 " + node_name + " 的检测分支卷积 " + scope;
+    if (w == nullptr || b == nullptr) {
+        return mylib::result<void>::failure(mylib::error_code::invalid_argument,
+                                            tag + " 缺权重槽（conv 权重 / 偏置）");
+    }
+    const std::size_t want_w = out_c * in_c * k * k;
+    std::size_t prod = 1;
+    for (std::size_t d : w->shape) prod *= d;
+    if (w->shape.empty() || prod != want_w || w->values.size() != want_w) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            tag + " 的 conv 权重形状/元素数与结构不符（期望 " + std::to_string(want_w) +
+                "，实际 shape 元素数 " + std::to_string(prod) + " / 数据 " +
+                std::to_string(w->values.size()) + "）");
+    }
+    if (b->values.size() != out_c) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            tag + " 的 conv 偏置元素数与结构不符（期望 " + std::to_string(out_c) +
+                "，实际 " + std::to_string(b->values.size()) + "）");
+    }
+    const std::int64_t kk = static_cast<std::int64_t>(k);
+    const std::int64_t ss = static_cast<std::int64_t>(stride);
+    const std::int64_t pp = static_cast<std::int64_t>(pad);
+    const std::int64_t oc = static_cast<std::int64_t>(out_c);
+    const std::int64_t ic = static_cast<std::int64_t>(in_c);
+    add_initializer(g, scope + ".w", {oc, ic, kk, kk}, w->values);
+    add_initializer(g, scope + ".b", {oc}, b->values);
+    init_count += 2;
+    elems += want_w + out_c;
+
+    auto conv = std::make_shared<pnn::node>();
+    conv->name = scope + ".Conv";
+    conv->op_type = "Conv";
+    conv->input = {in_v, scope + ".w", scope + ".b"};
+    conv->output = {out_v};
+    conv->attribute = {attr_ints("kernel_shape", {kk, kk}),
+                       attr_ints("strides", {ss, ss}),
+                       attr_ints("pads", {pp, pp, pp, pp}),
+                       attr_ints("dilations", {1, 1}),
+                       attr_int("group", 1)};
+    g.node.push_back(conv);
+    return mylib::result<void>::success();
 }
 
 // ── 标注协议：确定性 JSON（nlohmann::json 默认对象按 key 有序）────────────────
@@ -285,16 +520,10 @@ Json bitmap_to_json(const Ir& ir, const OnnxExportOptions& opts) {
     return j;
 }
 
-std::string custom_op_type(const std::string& op_key) {
-    if (op_key == "c2f") return "C2f";
-    if (op_key == "sppf") return "Sppf";
-    if (op_key == "detect_head") return "DetectHead";
-    return {};
-}
-
-bool is_custom_op(const std::string& op_key) {
-    return !custom_op_type(op_key).empty();
-}
+// T4-B2 起本导出器不再有自定义域算子：c2f（T4-A）/ sppf（T4-B1）/ detect_head（T4-B2）
+// 全部展开为标准算子子图（C4 要求标准域优先，确无标准映射时先停下裁定，不自行加例外）。
+// kCustomDomain / kCustomDomainVersion 保留在 opset_import 的守卫块里：custom_nodes 恒 0
+// ⇒ 该域声明永不写入导出件，常量仍在编译期参与该不变量。
 
 }  // namespace
 
@@ -340,7 +569,7 @@ mylib::result<void> export_ir_to_onnx(const Ir& ir, const WeightBundle& weights,
         return mylib::result<void>::failure(
             mylib::error_code::unsupported,
             "V3C1030 导出失败：本轮标准导出支持面不含 [" + list +
-                "]（支持的复合算子 c2f/sppf/detect_head 以自定义域节点导出；其余不猜）");
+                "]（复合算子 c2f/sppf/detect_head 均展开为标准算子子图；其余不猜）");
     }
 
     // 导出前先 canonicalize（T5 修复轮 P2）：metadata 里的 `mylib_ir_hash` 必须是
@@ -557,77 +786,588 @@ mylib::result<void> export_ir_to_onnx(const Ir& ir, const WeightBundle& weights,
         }
         const std::string in_v = n.inputs.empty() ? std::string() : n.inputs.begin()->second;
 
-        // ── 复合算子：自定义 domain 节点 + 全权重 initializer ────────────────
-        if (is_custom_op(n.op_key)) {
-            auto node = std::make_shared<pnn::node>();
-            node->name = n.name;
-            node->domain = kCustomDomain;
-            node->op_type = custom_op_type(n.op_key);
-            node->attribute = {
-                attr_string("mylib_op_key", n.op_key),
-                attr_string("params_json", params_to_json(n.params).dump()),
-            };
-            if (n.op_key == "detect_head") {
-                // 复用 mylib_tasks_json 里同一份 head spec 序列化（branch_node 匹配）。
-                Json spec = Json::object();
-                for (const auto& t : ir.tasks) {
-                    const auto sr = head_spec_from_params(t.head_spec);
-                    if (sr.ok() && sr.value().branch_node == n.name) {
-                        spec = head_spec_to_json(t.head_spec);
-                        break;
-                    }
-                }
-                node->attribute.push_back(attr_string("head_spec_json", spec.dump()));
+        // ── c2f：标准域分解（T4-A；C4 标准域硬要求，不用自定义域）──────────────
+        // 结构与权重序逐层对齐 C2fOperator::setup / forward：
+        //   cv1 CBS → Split(2) → n×Bottleneck(CBS 3x3 ×2 [+ Add]) → Concat → cv2 CBS
+        // 校验口径 = 该复合算子的子算子结构（cv1 + 2n + cv2 个 CBS），不按论文猜。
+        if (n.op_key == "c2f") {
+            std::int64_t ic = 0, oc = 0, blocks = 0;
+            if (!int_param(n.params, "in_channels", ic) ||
+                !int_param(n.params, "out_channels", oc) ||
+                !int_param(n.params, "n", blocks)) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：c2f 节点 " + n.name +
+                        " 缺结构参数（in_channels / out_channels / n）");
             }
-            // 数据输入（端口名有序；第 0 个仍是数据输入），随后挂全部权重 initializer
-            node->input.clear();
-            for (const auto& [port, v] : n.inputs) {
-                (void)port;
-                node->input.push_back(v);
+            if (ic <= 0 || oc <= 0 || oc % 2 != 0 || blocks < 0) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：c2f 节点 " + n.name +
+                        " 结构参数非法（要求 in_channels/out_channels > 0、out_channels "
+                        "为偶数（chunk(2) 等分）、n >= 0）");
             }
-            auto emit_role = [&](const std::vector<WeightTensor>& vec, const char* role,
-                                 const std::string& what) -> mylib::result<void> {
-                for (std::size_t j = 0; j < vec.size(); ++j) {
-                    const WeightTensor& t = vec[j];
-                    std::vector<std::int64_t> dims;
-                    std::size_t expect = 1;
-                    for (std::size_t d : t.shape) {
-                        dims.push_back(static_cast<std::int64_t>(d));
-                        expect *= d;
-                    }
-                    if (t.shape.empty() && !t.values.empty()) {
-                        return mylib::result<void>::failure(
-                            mylib::error_code::invalid_argument,
-                            "V3C1032 导出失败：复合节点 " + n.name + " 的 " + what +
-                                "[" + std::to_string(j) + "] 缺形状（无法写 initializer dims）");
-                    }
-                    if (expect != t.values.size()) {
-                        return mylib::result<void>::failure(
-                            mylib::error_code::invalid_argument,
-                            "V3C1032 导出失败：复合节点 " + n.name + " 的 " + what +
-                                "[" + std::to_string(j) + "] 形状元素数 " +
-                                std::to_string(expect) + " != 数据元素数 " +
-                                std::to_string(t.values.size()));
-                    }
-                    const std::string iw =
-                        n.name + "." + role + "." + std::to_string(j);
-                    add_initializer(g, iw, std::move(dims), t.values);
-                    node->input.push_back(iw);
-                    ++init_count;
-                    elems += t.values.size();
-                }
-                return mylib::result<void>::success();
-            };
-            auto r1 = emit_role(nw->params, "param", "params");
-            if (!r1.ok()) return r1;
-            auto r2 = emit_role(nw->running_mean, "mean", "running_mean");
-            if (!r2.ok()) return r2;
-            auto r3 = emit_role(nw->running_var, "var", "running_var");
-            if (!r3.ok()) return r3;
+            const bool shortcut = bool_param(n.params, "shortcut", false);
+            const std::size_t hidden = static_cast<std::size_t>(oc / 2);
+            const std::size_t nb = static_cast<std::size_t>(blocks);
+            const std::size_t cbs_n = nb * 2 + 2;  // cv1 + 每 block 两个 + cv2
+            if (nw->params.size() != cbs_n * 4 || nw->running_mean.size() != cbs_n ||
+                nw->running_var.size() != cbs_n) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：c2f 节点 " + n.name + " 权重槽数不符（参数 " +
+                        std::to_string(nw->params.size()) + " / running " +
+                        std::to_string(nw->running_mean.size()) + "·" +
+                        std::to_string(nw->running_var.size()) + "；按 cv1 + " +
+                        std::to_string(nb) + "×Bottleneck + cv2 应为 " +
+                        std::to_string(cbs_n * 4) + " 参数 + " + std::to_string(cbs_n) +
+                        " running）");
+            }
 
-            node->output = {out_v};
-            g.node.push_back(node);
-            ++custom_count;
+            // 逐 CBS 的结构（in/out 通道、核、步长、padding、名字前缀）
+            struct cbs_plan {
+                std::size_t in_c;
+                std::size_t out_c;
+                std::size_t k;
+                std::size_t stride;
+                std::size_t pad;
+                std::string scope;
+            };
+            std::vector<cbs_plan> chain;
+            chain.push_back({static_cast<std::size_t>(ic), static_cast<std::size_t>(oc), 1,
+                             1, 0, n.name + ".cv1"});
+            for (std::size_t j = 0; j < nb; ++j) {
+                const std::string m = n.name + ".m" + std::to_string(j);
+                chain.push_back({hidden, hidden, 3, 1, 1, m + ".cv1"});
+                chain.push_back({hidden, hidden, 3, 1, 1, m + ".cv2"});
+            }
+            chain.push_back({(nb + 2) * hidden, static_cast<std::size_t>(oc), 1, 1, 0,
+                             n.name + ".cv2"});
+
+            // 权重槽按 CBS 序切分（参数每 CBS 4 项；running 每 CBS 1 项）
+            std::vector<cbs_weights> ws;
+            ws.reserve(chain.size());
+            for (std::size_t i = 0; i < chain.size(); ++i) {
+                cbs_weights w;
+                w.conv_w = &nw->params[i * 4 + 0];
+                w.conv_b = &nw->params[i * 4 + 1];
+                w.gamma = &nw->params[i * 4 + 2];
+                w.beta = &nw->params[i * 4 + 3];
+                w.mean = &nw->running_mean[i];
+                w.var = &nw->running_var[i];
+                ws.push_back(w);
+            }
+
+            // 1) cv1
+            const std::string cv1_out = n.name + ".cv1.out";
+            {
+                auto r = emit_std_cbs(g, n.name, ws[0], chain[0].in_c, chain[0].out_c,
+                                      chain[0].k, chain[0].stride, chain[0].pad,
+                                      chain[0].scope, in_v, cv1_out, init_count, elems);
+                if (!r.ok()) return r;
+            }
+
+            // 2) chunk(2)：Split(axis=1) 两等分（库内 hidden = out/2，等分无余数）
+            const std::string split0 = n.name + ".split.0";
+            const std::string split1 = n.name + ".split.1";
+            {
+                auto s = std::make_shared<pnn::node>();
+                s->name = n.name + ".Split";
+                s->op_type = "Split";
+                s->input = {cv1_out};
+                s->output = {split0, split1};
+                s->attribute = {attr_int("axis", 1)};
+                g.node.push_back(s);
+            }
+
+            // 3) n 个 Bottleneck：串行吃上一段 flow；shortcut 时残差 Add(bn_out, residual)
+            std::vector<std::string> flows = {split0, split1};
+            for (std::size_t j = 0; j < nb; ++j) {
+                const std::string residual = flows.back();
+                const cbs_plan& c1 = chain[1 + j * 2];
+                const cbs_plan& c2 = chain[1 + j * 2 + 1];
+                const std::string b1_out = c1.scope + ".out";
+                const std::string b2_out = c2.scope + ".out";
+                auto r = emit_std_cbs(g, n.name, ws[1 + j * 2], c1.in_c, c1.out_c, c1.k,
+                                      c1.stride, c1.pad, c1.scope, residual, b1_out,
+                                      init_count, elems);
+                if (!r.ok()) return r;
+                r = emit_std_cbs(g, n.name, ws[1 + j * 2 + 1], c2.in_c, c2.out_c, c2.k,
+                                 c2.stride, c2.pad, c2.scope, b1_out, b2_out, init_count,
+                                 elems);
+                if (!r.ok()) return r;
+                if (shortcut) {
+                    const std::string add_out = n.name + ".m" + std::to_string(j) + ".addout";
+                    auto a = std::make_shared<pnn::node>();
+                    a->name = n.name + ".m" + std::to_string(j) + ".Add";
+                    a->op_type = "Add";
+                    a->input = {b2_out, residual};
+                    a->output = {add_out};
+                    g.node.push_back(a);
+                    flows.push_back(add_out);
+                } else {
+                    flows.push_back(b2_out);
+                }
+            }
+
+            // 4) Concat(n+2 路, axis=1)
+            const std::string cat_out = n.name + ".cat";
+            {
+                auto c = std::make_shared<pnn::node>();
+                c->name = n.name + ".Concat";
+                c->op_type = "Concat";
+                c->input = flows;
+                c->output = {cat_out};
+                c->attribute = {attr_int("axis", 1)};
+                g.node.push_back(c);
+            }
+
+            // 5) cv2 → 图里的 c2f 输出张量（out_v 不变，消费方无需知道分解）
+            {
+                const cbs_plan& c2v = chain.back();
+                auto r = emit_std_cbs(g, n.name, ws.back(), c2v.in_c, c2v.out_c, c2v.k,
+                                      c2v.stride, c2v.pad, c2v.scope, cat_out, out_v,
+                                      init_count, elems);
+                if (!r.ok()) return r;
+            }
+            continue;
+        }
+
+        // ── sppf：标准域分解（T4-B1；C4 标准域硬要求，不用自定义域）──────────────
+        // 结构与权重序逐层对齐 SPPFOperator::setup / forward：
+        //   cv1 CBS → mp1/mp2/mp3（MaxPool(k, stride=1, padding=k/2) 三连串行）
+        //   → Concat(4 路, axis=1, 序 = [x0, x1, x2, x3]) → cv2 CBS
+        // padding 按算子实现核：三个 MaxPool 都以 (kernel_size, stride=1,
+        // padding=kernel_size/2) 构造（见 SPPFOperator::setup）。ONNX MaxPool 的 pads
+        // 越界位置按 -inf 参与比较，与该算子「窗口内越界位置跳过」在 p < k 时逐位
+        // 等价；stride=1 + same padding ⇒ 输出 H/W 与输入相同。
+        if (n.op_key == "sppf") {
+            std::int64_t ic = 0, oc = 0, mid = 0, ks = 0;
+            if (!int_param(n.params, "in_channels", ic) ||
+                !int_param(n.params, "out_channels", oc) ||
+                !int_param(n.params, "kernel_size", ks) ||
+                !int_param(n.params, "mid_channels", mid)) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：sppf 节点 " + n.name +
+                        " 缺结构参数（in_channels / out_channels / kernel_size / "
+                        "mid_channels）");
+            }
+            const bool cv1_act = bool_param(n.params, "cv1_act", true);
+            if (ic <= 0 || oc <= 0 || mid <= 0 || ks <= 0) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：sppf 节点 " + n.name +
+                        " 结构参数非法（要求 in_channels / out_channels / mid_channels / "
+                        "kernel_size 均 > 0）");
+            }
+            // 权重槽 = cv1 的 4 个（conv w/b + BN γ/β）+ cv2 的 4 个；running 每个
+            // 内部 BN 一项（cv1、cv2 各一）。cv1_act=false 仍是 8 槽（BN 四元组在
+            // 权重包里是恒等值，导出时按裸 Conv 形态不写）。
+            if (nw->params.size() != 8 || nw->running_mean.size() != 2 ||
+                nw->running_var.size() != 2) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：sppf 节点 " + n.name + " 权重槽数不符（参数 " +
+                        std::to_string(nw->params.size()) + " / running " +
+                        std::to_string(nw->running_mean.size()) + "·" +
+                        std::to_string(nw->running_var.size()) +
+                        "；按 cv1 + cv2 两个 CBS 应为 8 参数 + 2 running）");
+            }
+            cbs_weights cv1;
+            cv1.conv_w = &nw->params[0];
+            cv1.conv_b = &nw->params[1];
+            cv1.gamma = &nw->params[2];
+            cv1.beta = &nw->params[3];
+            cv1.mean = &nw->running_mean[0];
+            cv1.var = &nw->running_var[0];
+            cbs_weights cv2;
+            cv2.conv_w = &nw->params[4];
+            cv2.conv_b = &nw->params[5];
+            cv2.gamma = &nw->params[6];
+            cv2.beta = &nw->params[7];
+            cv2.mean = &nw->running_mean[1];
+            cv2.var = &nw->running_var[1];
+
+            const std::size_t inc = static_cast<std::size_t>(ic);
+            const std::size_t midc = static_cast<std::size_t>(mid);
+            const std::size_t occ = static_cast<std::size_t>(oc);
+            const std::int64_t kk = ks;
+            const std::int64_t pp = ks / 2;
+
+            // 1) cv1：cv1_act=true ⇒ CBS 三连（Conv 1x1 → BN → SiLU）；
+            //    cv1_act=false ⇒ SPPFOperator::setup 根本不建 silu 子算子，源图里是
+            //    裸 Conv（BN 折进权重，前端补恒等四元组）⇒ 只发 Conv + w/b。
+            const std::string x0 = n.name + ".x0";
+            if (cv1_act) {
+                auto r = emit_std_cbs(g, n.name, cv1, inc, midc, 1, 1, 0,
+                                      n.name + ".cv1", in_v, x0, init_count, elems);
+                if (!r.ok()) return r;
+            } else {
+                const std::size_t want = midc * inc;
+                if (cv1.conv_w->values.size() != want ||
+                    cv1.conv_b->values.size() != midc) {
+                    return mylib::result<void>::failure(
+                        mylib::error_code::invalid_argument,
+                        "V3C1032 导出失败：sppf 节点 " + n.name +
+                            " 的 cv1 裸 Conv 权重元素数与结构不符（期望 " +
+                            std::to_string(want) + " / " + std::to_string(midc) +
+                            "，实际 " + std::to_string(cv1.conv_w->values.size()) + " / " +
+                            std::to_string(cv1.conv_b->values.size()) + "）");
+                }
+                const std::string wn = n.name + ".cv1.w";
+                const std::string bn = n.name + ".cv1.b";
+                add_initializer(g, wn, {static_cast<std::int64_t>(mid),
+                                        static_cast<std::int64_t>(ic), 1, 1},
+                                cv1.conv_w->values);
+                add_initializer(g, bn, {static_cast<std::int64_t>(mid)},
+                                cv1.conv_b->values);
+                init_count += 2;
+                elems += want + midc;
+                auto cn = std::make_shared<pnn::node>();
+                cn->name = n.name + ".cv1.Conv";
+                cn->op_type = "Conv";
+                cn->input = {in_v, wn, bn};
+                cn->output = {x0};
+                cn->attribute = {attr_ints("kernel_shape", {1, 1}),
+                                 attr_ints("strides", {1, 1}),
+                                 attr_ints("pads", {0, 0, 0, 0}),
+                                 attr_ints("dilations", {1, 1}),
+                                 attr_int("group", 1)};
+                g.node.push_back(cn);
+            }
+
+            // 2) mp1/mp2/mp3：三个同参 MaxPool 串行，x0 → x1 → x2 → x3
+            std::vector<std::string> pool_out;
+            pool_out.reserve(3);
+            std::string prev = x0;
+            for (int i = 0; i < 3; ++i) {
+                const std::string tag_i = std::to_string(i + 1);
+                const std::string mp_out = n.name + ".mp" + tag_i + ".out";
+                auto mp = std::make_shared<pnn::node>();
+                mp->name = n.name + ".mp" + tag_i + ".MaxPool";
+                mp->op_type = "MaxPool";
+                mp->input = {prev};
+                mp->output = {mp_out};
+                mp->attribute = {attr_ints("kernel_shape", {kk, kk}),
+                                 attr_ints("strides", {1, 1}),
+                                 attr_ints("pads", {pp, pp, pp, pp}),
+                                 attr_int("ceil_mode", 0)};
+                g.node.push_back(mp);
+                pool_out.push_back(mp_out);
+                prev = mp_out;
+            }
+
+            // 3) Concat 4 路（序与 forward 的 cat([x0,x1,x2,x3]) 一致）
+            const std::string cat_out = n.name + ".cat";
+            {
+                auto c = std::make_shared<pnn::node>();
+                c->name = n.name + ".Concat";
+                c->op_type = "Concat";
+                c->input = {x0, pool_out[0], pool_out[1], pool_out[2]};
+                c->output = {cat_out};
+                c->attribute = {attr_int("axis", 1)};
+                g.node.push_back(c);
+            }
+
+            // 4) cv2 CBS（4×mid → oc，1×1）→ 图里的 sppf 输出张量（out_v 不变）
+            auto r = emit_std_cbs(g, n.name, cv2, midc * 4, occ, 1, 1, 0,
+                                  n.name + ".cv2", cat_out, out_v, init_count, elems);
+            if (!r.ok()) return r;
+            continue;
+        }
+
+        // ── detect_head：标准域分解（T4-B2；C4 标准域硬要求，不用自定义域）──────────
+        // 结构与权重序逐层对齐 DetectHeadOperator::setup / forward_multi：
+        //   逐尺度 [cls 分支, reg 分支]（权重槽序 = CompositeOperator::parameters() 的
+        //   递归序：scale-major，每尺度先 cls 再 reg；每支深度 1 是 w/b 两槽，深度 3 是
+        //   CBS 的 w/b/γ/β 四个槽 ×2 + 末层 w/b 两槽）→ 逐尺度展平 Reshape →
+        //   跨尺度 Concat(axis=2) → 单份 DFL → cls Sigmoid → 出口 Concat(axis=1)。
+        // DFL 与出口是 matcher::recognize_detect_head 的识别判据（识别侧把 DFL 表达收进
+        // reg_max 参数、把 cls 的 Sigmoid 概率丢弃、按 decode_folded 语义回吸成单个
+        // 复合节点），目标形状与 anchor 权重取 graph_ir 的同一组函数，保证两侧同源。
+        // 标准子图不承载 raw 块顺序：官方出口固定是 [dbox(4), cls(nc)]，导入侧也不写
+        // block_order 键，故只支持缺省 cls_first；reg_first 确定性拒绝（不静默丢语义）。
+        if (n.op_key == "detect_head") {
+            std::int64_t nc = 0, rm = 0, depth = 1;
+            std::vector<std::int64_t> in_ch_list, cls_ch_list, reg_ch_list;
+            if (!int_param(n.params, "num_classes", nc) ||
+                !int_param(n.params, "reg_max", rm) ||
+                !int_list_param(n.params, "in_channels_list", in_ch_list)) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：detect_head 节点 " + n.name +
+                        " 缺结构参数（in_channels_list / num_classes / reg_max）");
+            }
+            (void)int_param(n.params, "branch_depth", depth);
+            if (depth != 1 && depth != 3) depth = 1;  // 与 setup 同一回落口径
+            (void)int_list_param(n.params, "cls_branch_channels", cls_ch_list);
+            (void)int_list_param(n.params, "reg_branch_channels", reg_ch_list);
+            std::string block_order = "cls_first";
+            (void)str_param(n.params, "block_order", block_order);
+            if (nc <= 0 || rm <= 0) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：detect_head 节点 " + n.name +
+                        " 结构参数非法（num_classes / reg_max 均须为正）");
+            }
+            if (block_order == "reg_first") {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：detect_head 节点 " + n.name +
+                        " 的 block_order=reg_first 无法用标准算子子图等价表达（标准出口"
+                        "固定 [dbox, cls] 且导入侧不写该键）——本轮只支持缺省 cls_first，"
+                        "不静默丢 raw 块顺序");
+            }
+            const std::size_t scales = in_ch_list.size();
+            if (scales == 0 || scales != n.inputs.size()) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：detect_head 节点 " + n.name + " 的尺度数与数据输入数"
+                    "不符（in_channels_list " + std::to_string(scales) + " 项 / 数据输入 " +
+                        std::to_string(n.inputs.size()) + " 个）");
+            }
+            // 数据输入（端口序）与逐尺度输入通道：形状必须已推导且与 in_channels_list 一致
+            std::vector<std::size_t> scale_in(scales);
+            std::vector<std::string> data_v(scales);
+            {
+                std::size_t si = 0;
+                for (const auto& [port, v] : n.inputs) {
+                    (void)port;
+                    const auto* sh = shape_of(v);
+                    if (!sh || sh->size() != 4) {
+                        return mylib::result<void>::failure(
+                            mylib::error_code::invalid_argument,
+                            "V3C1032 导出失败：detect_head 节点 " + n.name + " 的第 " +
+                                std::to_string(si) + " 个输入不是 NCHW 四维（无形状）");
+                    }
+                    if ((*sh)[1] != in_ch_list[si]) {
+                        return mylib::result<void>::failure(
+                            mylib::error_code::invalid_argument,
+                            "V3C1032 导出失败：detect_head 节点 " + n.name + " 的第 " +
+                                std::to_string(si) + " 个输入通道数 " + std::to_string((*sh)[1]) +
+                                " 与 in_channels_list[" + std::to_string(si) + "]=" +
+                                std::to_string(in_ch_list[si]) + " 不符");
+                    }
+                    scale_in[si] = static_cast<std::size_t>(in_ch_list[si]);
+                    data_v[si] = v;
+                    ++si;
+                }
+            }
+            // 分支中间通道：深度 3 才用；缺省公式与 DetectHeadOperator::setup 逐字一致
+            // （reg = max(16, in/4, reg_max)；cls = max(in, min(num_classes, 100))）。
+            std::vector<std::size_t> cls_mid(scales), reg_mid(scales);
+            for (std::size_t s = 0; s < scales; ++s) {
+                const int ic = static_cast<int>(in_ch_list[s]);
+                const int reg_fb = std::max({16, ic / 4, static_cast<int>(rm)});
+                const int cls_fb = std::max(ic, std::min(static_cast<int>(nc), 100));
+                const bool cls_ok = s < cls_ch_list.size() && cls_ch_list[s] > 0;
+                const bool reg_ok = s < reg_ch_list.size() && reg_ch_list[s] > 0;
+                cls_mid[s] = static_cast<std::size_t>(cls_ok ? cls_ch_list[s] : cls_fb);
+                reg_mid[s] = static_cast<std::size_t>(reg_ok ? reg_ch_list[s] : reg_fb);
+            }
+            // 权重槽数先整体核：每支 depth=1 两槽（w/b）、depth=3 十槽（CBS×2 的四槽各一
+            // + 末层 w/b），running 每 CBS 一项。不符 ⇒ V3C1032（不静默补/截）。
+            const std::size_t per_branch_params = (depth == 1) ? 2 : 10;
+            const std::size_t per_branch_running = (depth == 1) ? 0 : 2;
+            const std::size_t expect_params = scales * 2 * per_branch_params;
+            const std::size_t expect_running = scales * 2 * per_branch_running;
+            if (nw->params.size() != expect_params ||
+                nw->running_mean.size() != expect_running ||
+                nw->running_var.size() != expect_running) {
+                return mylib::result<void>::failure(
+                    mylib::error_code::invalid_argument,
+                    "V3C1032 导出失败：detect_head 节点 " + n.name + " 权重槽数不符（参数 " +
+                        std::to_string(nw->params.size()) + " / running " +
+                        std::to_string(nw->running_mean.size()) + "·" +
+                        std::to_string(nw->running_var.size()) + "；按深度 " +
+                        std::to_string(depth) + " × " + std::to_string(scales) +
+                        " 尺度 × 2 分支应为 " + std::to_string(expect_params) + " 参数 + " +
+                        std::to_string(expect_running) + " running）");
+            }
+
+            const std::size_t ncc = static_cast<std::size_t>(nc);
+            const std::size_t regc = static_cast<std::size_t>(rm) * 4;
+            std::vector<std::string> cls_raw(scales), reg_raw(scales);
+            for (std::size_t s = 0; s < scales; ++s) {
+                for (std::size_t which = 0; which < 2; ++which) {
+                    const bool is_cls = (which == 0);
+                    const std::size_t out_c = is_cls ? ncc : regc;
+                    const std::string bscope = n.name + ".s" + std::to_string(s) +
+                                               (is_cls ? ".cls" : ".reg");
+                    const std::size_t pbase = (s * 2 + which) * per_branch_params;
+                    std::string cur = data_v[s];
+                    std::size_t tail_in = scale_in[s];
+                    if (depth == 3) {
+                        const std::size_t mid_c = is_cls ? cls_mid[s] : reg_mid[s];
+                        const std::size_t rbase = (s * 2 + which) * 2;
+                        for (std::size_t ci = 0; ci < 2; ++ci) {
+                            cbs_weights w;
+                            const std::size_t po = pbase + ci * 4;
+                            w.conv_w = &nw->params[po + 0];
+                            w.conv_b = &nw->params[po + 1];
+                            w.gamma = &nw->params[po + 2];
+                            w.beta = &nw->params[po + 3];
+                            w.mean = &nw->running_mean[rbase + ci];
+                            w.var = &nw->running_var[rbase + ci];
+                            // detect_head 内部 BN 的 epsilon 固定 1e-5（不可注入），
+                            // emit_std_cbs 写的就是这个常量。
+                            const std::string cscope = bscope + ".cv" + std::to_string(ci + 1);
+                            const std::string l_out = cscope + ".out";
+                            const std::size_t l_in = (ci == 0) ? scale_in[s] : mid_c;
+                            auto r = emit_std_cbs(g, n.name, w, l_in, mid_c, 3, 1, 1, cscope,
+                                                  cur, l_out, init_count, elems);
+                            if (!r.ok()) return r;
+                            cur = l_out;
+                        }
+                        tail_in = mid_c;
+                    }
+                    std::string& dst = is_cls ? cls_raw[s] : reg_raw[s];
+                    dst = bscope + ".out";
+                    auto r = emit_std_conv_bias(
+                        g, n.name, &nw->params[pbase + per_branch_params - 2],
+                        &nw->params[pbase + per_branch_params - 1], tail_in, out_c, 1, 1, 0,
+                        bscope, cur, dst, init_count, elems);
+                    if (!r.ok()) return r;
+                }
+            }
+
+            // 逐尺度展平：跨尺度空间尺寸不同，必须先展平再拼（与官方导出同口径）。
+            // 目标形状 = 识别侧匹配常量（detect_reg_flat_shape / detect_cls_flat_shape）。
+            const std::string reg_flat_shape = n.name + ".regflat.shape";
+            const std::string cls_flat_shape = n.name + ".clsflat.shape";
+            add_int64_initializer(g, reg_flat_shape, {3},
+                                  ver::detect_reg_flat_shape(static_cast<std::size_t>(rm)));
+            add_int64_initializer(g, cls_flat_shape, {3},
+                                  ver::detect_cls_flat_shape(ncc));
+            init_count += 2;
+            std::vector<std::string> reg_flat(scales), cls_flat(scales);
+            for (std::size_t s = 0; s < scales; ++s) {
+                const std::string sscope = n.name + ".s" + std::to_string(s);
+                reg_flat[s] = sscope + ".reg.flat";
+                cls_flat[s] = sscope + ".cls.flat";
+                auto rr = std::make_shared<pnn::node>();
+                rr->name = sscope + ".reg.Reshape";
+                rr->op_type = "Reshape";
+                rr->input = {reg_raw[s], reg_flat_shape};
+                rr->output = {reg_flat[s]};
+                g.node.push_back(rr);
+                auto cr = std::make_shared<pnn::node>();
+                cr->name = sscope + ".cls.Reshape";
+                cr->op_type = "Reshape";
+                cr->input = {cls_raw[s], cls_flat_shape};
+                cr->output = {cls_flat[s]};
+                g.node.push_back(cr);
+            }
+
+            // 跨尺度 reg 拼接（axis=2：各尺度展平后 [N, 4*reg_max, -1] 沿锚点轴拼）
+            const std::string reg_cat = n.name + ".reg_cat";
+            {
+                auto c = std::make_shared<pnn::node>();
+                c->name = n.name + ".reg.Concat";
+                c->op_type = "Concat";
+                c->input = reg_flat;
+                c->output = {reg_cat};
+                c->attribute = {attr_int("axis", 2)};
+                g.node.push_back(c);
+            }
+
+            // 单份 DFL（先拼再 DFL，故 anchor Conv 只有一份）：
+            //   [N,4*reg_max,A] → Reshape [N,4,reg_max,A] → Transpose [N,reg_max,4,A]
+            //   → Softmax(axis=1) → Conv(1x1, 权重 = arange(reg_max)，无偏置)
+            //   → [N,1,4,A] → Reshape [N,4,A] = dbox
+            const std::string dscope = n.name + ".dfl";
+            const std::string r1 = dscope + ".reshape1";
+            const std::string tr = dscope + ".transpose";
+            const std::string sm = dscope + ".softmax";
+            const std::string anchor_out = dscope + ".anchor";
+            const std::string dbox = dscope + ".out";
+            {
+                const std::string shape1 = dscope + ".shape1";
+                add_int64_initializer(g, shape1, {4},
+                                      ver::dfl_reshape_in_shape(static_cast<std::size_t>(rm)));
+                ++init_count;
+                auto rs = std::make_shared<pnn::node>();
+                rs->name = dscope + ".Reshape";
+                rs->op_type = "Reshape";
+                rs->input = {reg_cat, shape1};
+                rs->output = {r1};
+                g.node.push_back(rs);
+
+                auto tp = std::make_shared<pnn::node>();
+                tp->name = dscope + ".Transpose";
+                tp->op_type = "Transpose";
+                tp->input = {r1};
+                tp->output = {tr};
+                tp->attribute = {attr_ints("perm", {0, 2, 1, 3})};
+                g.node.push_back(tp);
+
+                auto sx = std::make_shared<pnn::node>();
+                sx->name = dscope + ".Softmax";
+                sx->op_type = "Softmax";
+                sx->input = {tr};
+                sx->output = {sm};
+                sx->attribute = {attr_int("axis", 1)};
+                g.node.push_back(sx);
+
+                // anchor 权重 = arange(reg_max)（识别侧按 dfl_anchor 逐值校验）
+                const std::string wn = dscope + ".w";
+                add_initializer(g, wn,
+                                {1, static_cast<std::int64_t>(rm), 1, 1},
+                                ver::dfl_anchor(static_cast<std::size_t>(rm)));
+                ++init_count;
+                elems += static_cast<std::size_t>(rm);
+
+                auto cv = std::make_shared<pnn::node>();
+                cv->name = dscope + ".Conv";
+                cv->op_type = "Conv";
+                cv->input = {sm, wn};
+                cv->output = {anchor_out};
+                cv->attribute = {attr_ints("kernel_shape", {1, 1}),
+                                 attr_ints("strides", {1, 1}),
+                                 attr_ints("pads", {0, 0, 0, 0}),
+                                 attr_ints("dilations", {1, 1}),
+                                 attr_int("group", 1)};
+                g.node.push_back(cv);
+
+                const std::string shape2 = dscope + ".shape2";
+                add_int64_initializer(g, shape2, {3}, ver::dfl_reshape_out_shape());
+                ++init_count;
+                auto ro = std::make_shared<pnn::node>();
+                ro->name = dscope + ".out.Reshape";
+                ro->op_type = "Reshape";
+                ro->input = {anchor_out, shape2};
+                ro->output = {dbox};
+                g.node.push_back(ro);
+            }
+
+            // cls 跨尺度拼接 → Sigmoid → 出口 Concat([dbox, cls_prob], axis=1)
+            const std::string cls_cat = n.name + ".cls_cat";
+            {
+                auto c = std::make_shared<pnn::node>();
+                c->name = n.name + ".cls.Concat";
+                c->op_type = "Concat";
+                c->input = cls_flat;
+                c->output = {cls_cat};
+                c->attribute = {attr_int("axis", 2)};
+                g.node.push_back(c);
+
+                const std::string cls_prob = n.name + ".cls_prob";
+                auto sg = std::make_shared<pnn::node>();
+                sg->name = n.name + ".cls.Sigmoid";
+                sg->op_type = "Sigmoid";
+                sg->input = {cls_cat};
+                sg->output = {cls_prob};
+                g.node.push_back(sg);
+
+                auto out = std::make_shared<pnn::node>();
+                out->name = n.name + ".out.Concat";
+                out->op_type = "Concat";
+                out->input = {dbox, cls_prob};
+                out->output = {out_v};
+                out->attribute = {attr_int("axis", 1)};
+                g.node.push_back(out);
+            }
             continue;
         }
 
@@ -773,7 +1513,8 @@ mylib::result<void> export_ir_to_onnx(const Ir& ir, const WeightBundle& weights,
         g.node.push_back(node);
     }
 
-    // 自定义域 opset import：只在确有复合节点时声明（缺省域 13 之外的单条声明）。
+    // 自定义域 opset import：T4-B2 起所有复合算子都已标准域分解 ⇒ custom_count 恒 0，
+    // 本守卫永不写入 com.mylib.v3 声明（保留守卫是为了让不变量在代码里显式可见）。
     if (custom_count > 0) {
         model->opset_import.push_back({kCustomDomain, kCustomDomainVersion, true});
     }
@@ -795,15 +1536,55 @@ mylib::result<void> export_ir_to_onnx(const Ir& ir, const WeightBundle& weights,
 
     const std::u8string u8 = path.u8string();
     const std::string utf8_path(reinterpret_cast<const char*>(u8.data()), u8.size());
-    auto wr = pnn::to_file(*model, utf8_path);
-    if (!wr.ok()) {
+
+    // 落盘分两步：先由自研序列化器拿到 protobuf 字节，再按宽字符路径写文件
+    //（不走 pnn::to_file 的窄字符重载，原因见下）。
+    auto buf = pnn::to_buffer(*model);
+    if (!buf.ok()) {
         return mylib::result<void>::failure(
             mylib::error_code::io_error,
-            "V3C1033 导出写盘失败: " + utf8_path + "（" + wr.error_string() + "）");
+            "V3C1033 导出写盘失败: " + utf8_path + "（序列化失败: " + buf.error_string() +
+                "）");
+    }
+    const std::vector<uint8_t>& bytes = buf.value();
+
+    // 落盘走 CRT 的宽字符入口：MSVC 的 std::ofstream 窄字符串重载把 UTF-8 字节当 ANSI
+    // 代码页解释，含中文的工作区路径打不开文件。Windows 下 _wfopen 收 UTF-16 路径；
+    // 其他平台退回窄字符 fopen（路径本身已是本机编码）。
+#ifdef _WIN32
+    std::FILE* fp = _wfopen(path.c_str(), L"wb");
+#else
+    std::FILE* fp = std::fopen(path.string().c_str(), "wb");
+#endif
+    if (fp == nullptr) {
+        const int err = errno;
+        unsigned long dos = 0;
+        _get_doserrno(&dos);
+        return mylib::result<void>::failure(
+            mylib::error_code::io_error,
+            "V3C1033 导出写盘失败: " + utf8_path +
+                "（无法写入 ONNX 文件：打开失败 errno=" + std::to_string(err) + " " +
+                std::strerror(err) + ", dos=" + std::to_string(dos) + "）");
+    }
+    const std::size_t wrote = std::fwrite(bytes.data(), 1, bytes.size(), fp);
+    const int close_rc = std::fclose(fp);
+    if (wrote != bytes.size() || close_rc != 0) {
+        const int err = errno;
+        unsigned long dos = 0;
+        _get_doserrno(&dos);
+        return mylib::result<void>::failure(
+            mylib::error_code::io_error,
+            "V3C1033 导出写盘失败: " + utf8_path + "（写入 " +
+                std::to_string(wrote) + "/" + std::to_string(bytes.size()) +
+                " 字节时失败, errno=" + std::to_string(err) + ", dos=" + std::to_string(dos) +
+                "）");
     }
 
     if (report) {
         report->nodes = g.node.size();
+        // initializers = 全部 initializer 条目（含 Reshape 目标形状这类整型常量）；
+        // elements 只统计 float 权重载荷（卷积/BN 权重 + Resize scales + DFL anchor），
+        // 整型形状常量不进该窗口。
         report->initializers = init_count;
         report->elements = elems;
         report->outputs = g.output.size();

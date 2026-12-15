@@ -25,7 +25,7 @@ docker-helper 依赖 mylib 的以下模块：
 - `mylib_network`：HTTP 服务器与客户端（`network::api::http_server/http_client`）。
 - `mylib_message`：日志输出（`LOG_INFO` 等）。
 - `mylib_communication`：子进程管理（`comm::ProcessPipe`）。
-- `mylib_thread`：线程池初始化。
+- `mylib_runtime`：线程池初始化（`thread::get_pool`）。
 
 ## 构建
 

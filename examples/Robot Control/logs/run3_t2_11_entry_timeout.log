@@ -1,0 +1,15 @@
+命令: & "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe" --help help_timeout_test
+退出码: 1
+时间: 2026-12-03T21:38:33.1090992+08:00
+口径: T2质量门5b——entry --help 挂死（sleep.py sleep 3600）：10s 超时杀掉 entry、报错、rocore 退出码 1、无残留进程
+---- 运行前进程清单 ----
+(empty)
+---- 输出 ----
+[45140] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[21:38:33.256] [INF] --help 转发 [help_timeout_test]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12\Scripts\python.exe" -u "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\help_timeout_test\sleep.py" --help  cwd=E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\help_timeout_test
+timeout probe: hanging entry
+[21:38:43.277] [INF] --help 转发超时（10000ms 已终止 entry）: help_timeout_test
+[45140] [32m|INF|[37m<uid_manager> 析构
+[0m
+---- 运行后进程清单（+2s）----
+(empty)

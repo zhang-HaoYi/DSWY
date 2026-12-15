@@ -1,0 +1,15 @@
+命令: & "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe" --help help_fail_test
+退出码: 3
+时间: 2026-12-03T21:38:30.5738146+08:00
+口径: T2质量门5a——entry --help 失败（bad.py 退出码 3）：输出原样透传 + rocore 同码非零退出（3）+ 报错行 + 无残留
+---- 运行前进程清单 ----
+(empty)
+---- 输出 ----
+[27872] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[21:38:30.726] [INF] --help 转发 [help_fail_test]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12\Scripts\python.exe" -u "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\help_fail_test\bad.py" --help  cwd=E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\help_fail_test
+bad entry: --help fails intentionally
+[21:38:30.902] [INF] --help 转发失败：entry 退出码 3（包 help_fail_test）
+[27872] [32m|INF|[37m<uid_manager> 析构
+[0m
+---- 运行后进程清单（+2s）----
+(empty)

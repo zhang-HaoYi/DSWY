@@ -1,0 +1,27 @@
+# command: ctest --test-dir build -C Release -R "^test_cv_" -LE interactive --output-on-failure
+# captured: 2026-12-06 15:33:04
+--- OUTPUT ---
+Test project E:/文档/work_space/C++/My_lib/build
+    Start 287: test_cv_scaling
+1/9 Test #287: test_cv_scaling ..................   Passed    0.22 sec
+    Start 288: test_cv_hash
+2/9 Test #288: test_cv_hash .....................   Passed    0.16 sec
+    Start 289: test_cv_interpolation
+3/9 Test #289: test_cv_interpolation ............   Passed    0.20 sec
+    Start 290: test_cv_algo
+4/9 Test #290: test_cv_algo .....................   Passed    0.14 sec
+    Start 291: test_cv_orb
+5/9 Test #291: test_cv_orb ......................   Passed    2.62 sec
+    Start 292: test_cv_io
+6/9 Test #292: test_cv_io .......................   Passed    0.48 sec
+    Start 293: test_cv_plot
+7/9 Test #293: test_cv_plot .....................   Passed    0.54 sec
+    Start 294: test_cv_depth_colormap
+8/9 Test #294: test_cv_depth_colormap ...........   Passed    0.26 sec
+    Start 298: test_cv_realsense_camera
+9/9 Test #298: test_cv_realsense_camera .........   Passed    6.70 sec
+
+100% tests passed, 0 tests failed out of 9
+
+Total Test time (real) =  11.35 sec
+--- EXITCODE: 0 ---

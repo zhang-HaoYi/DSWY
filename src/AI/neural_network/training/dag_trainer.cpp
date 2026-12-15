@@ -2705,7 +2705,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                     std::filesystem::create_directories(save_dir);
                     std::string save_path = save_dir + "/val_epoch_" + std::to_string(epoch + 1);
 
-                    run_inference_vis_(*dds, val_idx, cfg.val_conf, save_path, "", 0, metrics_collector.get());
+                    run_inference_vis_(*dds, val_idx, cfg.val_conf, save_path, "", 0,
+                                       metrics_collector.get(), cfg.vis_cfg.per_sample_dump);
                 }
             }
         }
@@ -2916,7 +2917,8 @@ mylib::result<TrainResult> DAGTrainer::run(const data::Dataset& dataset,
                 }
                 std::filesystem::create_directories(save_dir);
                 std::string save_path = save_dir + "/test_final";
-                run_inference_vis_(*dds, test_idx, cfg.test_conf, save_path, "", 0);
+                run_inference_vis_(*dds, test_idx, cfg.test_conf, save_path, "", 0,
+                                   nullptr, cfg.vis_cfg.per_sample_dump);
             }
         }
     }
@@ -3263,7 +3265,8 @@ void DAGTrainer::run_inference_vis_(
     const std::string& save_path_prefix,
     const std::string& split_name,
     int epoch,
-    TrainingMetricsCollector* metrics_collector)
+    TrainingMetricsCollector* metrics_collector,
+    bool per_sample_dump)
 {
     auto& ops = dag_state_->dag->operators;
 
@@ -3552,27 +3555,31 @@ void DAGTrainer::run_inference_vis_(
             print(MES::_inf, "DAGTrainer: 推理可视化已保存: {}", path);
 
             // ── 逐样本原尺寸落盘（与拼图并存；文件名含 dataset idx，天然无冲突）──
-            auto cells = data::render_inference_cells(all_inputs, all_targets, all_dets, img_size);
-            if (cells.size() == all_inputs.size()) {
-                std::string base = save_path_prefix;
-                if (!split_name.empty()) base += "_" + split_name;
-                for (size_t i = 0; i < cells.size(); ++i) {
-                    // 同逐样本日志：越界即对齐破坏（i 递增后续必全越界），告警并终止落盘
-                    if (i >= used_indices.size()) {
-                        print(MES::_war,
-                              "[VAL-VIS] used_indices 长度({}) < 格子数({})，三向对齐破坏，终止逐样本落盘",
-                              used_indices.size(), cells.size());
-                        break;
+            // C11 探针图片禁令开关：per_sample_dump=false 时整段跳过（只留上面的
+            // val_epoch_N.png 拼图）；缺省 true 保持现状，既有测试不破
+            if (per_sample_dump) {
+                auto cells = data::render_inference_cells(all_inputs, all_targets, all_dets, img_size);
+                if (cells.size() == all_inputs.size()) {
+                    std::string base = save_path_prefix;
+                    if (!split_name.empty()) base += "_" + split_name;
+                    for (size_t i = 0; i < cells.size(); ++i) {
+                        // 同逐样本日志：越界即对齐破坏（i 递增后续必全越界），告警并终止落盘
+                        if (i >= used_indices.size()) {
+                            print(MES::_war,
+                                  "[VAL-VIS] used_indices 长度({}) < 格子数({})，三向对齐破坏，终止逐样本落盘",
+                                  used_indices.size(), cells.size());
+                            break;
+                        }
+                        const size_t ds_idx = used_indices[i];
+                        std::string p = base + "_s" + std::to_string(ds_idx) + ".png";
+                        cv::imwrite(p, cells[i]);
                     }
-                    const size_t ds_idx = used_indices[i];
-                    std::string p = base + "_s" + std::to_string(ds_idx) + ".png";
-                    cv::imwrite(p, cells[i]);
+                    print(MES::_inf, "[VAL-VIS] 逐样本原尺寸 PNG 已保存 {} 张: {}_s<idx>.png",
+                          cells.size(), base);
+                } else {
+                    print(MES::_war, "[VAL-VIS] 渲染格子数({}) != 样本数({})，跳过逐样本落盘",
+                          cells.size(), all_inputs.size());
                 }
-                print(MES::_inf, "[VAL-VIS] 逐样本原尺寸 PNG 已保存 {} 张: {}_s<idx>.png",
-                      cells.size(), base);
-            } else {
-                print(MES::_war, "[VAL-VIS] 渲染格子数({}) != 样本数({})，跳过逐样本落盘",
-                      cells.size(), all_inputs.size());
             }
 #endif
         }

@@ -19,9 +19,14 @@
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/gpu/shaders/cbs_shader.h"
+// P2：fp16/fp32 变体选择（name 独立纪律收口；本核只接路线 A 存储变体，无 native 源）
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 
 #include <any>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 
@@ -54,6 +59,31 @@ size_t get_uint_param(const OperatorConfig& config, const std::string& key, size
 inline float silu(float x) {
     float sig = 1.0f / (1.0f + std::exp(-x));
     return x * sig;
+}
+
+// ── T6：折权缓存键 ──
+// FNV-1a 64 混合理由：只做「是否同一版本/同一内容」判等，不参与任何数值计算。
+void fold_key_mix(std::uint64_t& h, std::uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+}
+
+// 浮点内容哈希（按位，-0.0 与 +0.0 视为不同 ⇒ 最坏是多折一次，不会误用陈旧缓存）
+std::uint64_t fold_key_hash_floats(const float* p, std::size_t n) {
+    std::uint64_t h = 1469598103934665603ULL;
+    fold_key_mix(h, static_cast<std::uint64_t>(n));
+    for (std::size_t i = 0; i < n; ++i) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, p + i, sizeof(bits));
+        fold_key_mix(h, bits);
+    }
+    return h;
+}
+
+// 缺省启用；MYLIB_CBS_FOLD_CACHE=0 关闭（仅作 A/B 取数，回到「每次重折+重传」）
+bool fold_cache_enabled() {
+    const char* e = std::getenv("MYLIB_CBS_FOLD_CACHE");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
 }
 
 } // namespace
@@ -324,6 +354,8 @@ mylib::result<gpu::ComputeOutput> ConvBnSiLUOperator::training_gpu_forward(
 
 // 推理态 GPU 单 pass：预合成权重后对输入做 conv+SiLU，返回 GPU 缓冲（不下载）
 // 作为 GpuOperator 核接口（forward_gpu_impl），由 run_gpu_forward 在推理态调用
+// 存储精度随输入 dtype：fp32 ⇒ 与改前逐字一致；fp16 ⇒ packed half 存储
+// （路线 A：half 存 + fp32 累加，W'/b' 仍 host fp32 合成后在上传边界转换）
 mylib::result<gpu::GpuTensor> ConvBnSiLUOperator::forward_gpu_impl(
     const gpu::GpuTensor& input) {
     auto& ctx = compute::compute_context::instance();
@@ -331,15 +363,10 @@ mylib::result<gpu::GpuTensor> ConvBnSiLUOperator::forward_gpu_impl(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::unavailable, "GPU 上下文不可用");
     }
-    // ── P2 精度守卫（纵深防御）：CBS 融合核属**推理态**（训练态 forward_device 委托
-    // conv→bn→silu 子链，不经过本核；推理不构造 precision_scope ⇒ 输入恒 fp32）。
-    // 若误携 packed fp16 输入进入本核，fp32 声明会静默错读 ⇒ 明确失败回退。
-    // OFF 轨守卫永不触发（C1 铁律）。──
-    if (input.dtype() == gpu::GpuDType::fp16) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::unavailable,
-            "ConvBnSiLU GPU: fp16 存储输入（融合核属推理态），回退");
-    }
+    // ── 存储精度：输入 dtype 是本核唯一权威 ──
+    // dtype=fp16 ⇒ packed half 存取变体（路线 A：half 存储 + fp32 累加/计算），
+    // 权重/偏置上传按 dtype 转换（host 恒 fp32）；dtype=fp32 ⇒ 与改前逐位一致。
+    const gpu::GpuDType in_dtype = input.dtype();
 
     // 取 conv 结构参数
     auto* conv = dynamic_cast<Conv2dOperator*>(conv_sub_.get());
@@ -386,62 +413,138 @@ mylib::result<gpu::GpuTensor> ConvBnSiLUOperator::forward_gpu_impl(
     const auto& mean = bn->running_mean();
     const auto& var = bn->running_var();
     const float eps = bn->eps();
+    const size_t w_elems = OC * IC * K * K;
 
-    core::aligned_vector<float> inv_std(OC);
-    core::aligned_vector<float> Wp(OC * IC * K * K);
-    core::aligned_vector<float> bp2(OC);
-    for (size_t oc = 0; oc < OC; ++oc) {
-        inv_std[oc] = 1.0f / std::sqrt(var[oc] + eps);
+    // ── 折权缓存（T6）：版本键命中 ⇒ 复用上次折叠并驻留的 W'/b'（零重算/零上传）──
+    // 键口径（详见头文件）：Parameter::version（conv W/b、bn γ/β）+ running mean/var
+    // 内容哈希 + eps + 结构（IC/OC/K/stride/padding）+ dtype/layout/后端 + 上下文世代。
+    // 缓存只复用「上一次同一公式折叠 + 同一上传路径」的结果 ⇒ 与每次重折逐位一致。
+    // T7-fusion-evidence（阻塞2）：世代入键 —— compute_context::generation() 在
+    // shutdown()/成功 initialize() 时 +1。上一世代驻留 buffer 属于已销毁设备，
+    // 同后端 shutdown→initialize 后即使键的其余成员全部相同也必须重折（世代不同
+    // ⇒ 必 miss ⇒ 走重折+新设备上传，杜绝命中悬空/他世代驻留 buffer）。
+    const bool cache_on = fold_cache_enabled();
+    std::uint64_t cache_key = 0;
+    bool cache_serve = false;
+    if (cache_on) {
+        cache_key = 1469598103934665603ULL;
+        // 世代最先入键：任何世代变更 ⇒ 键必变（此前所有成员同值也不命中）
+        fold_key_mix(cache_key, ctx.generation());
+        fold_key_mix(cache_key, cp[0]->version());
+        fold_key_mix(cache_key, cp[1]->version());
+        fold_key_mix(cache_key, bp[0]->version());
+        fold_key_mix(cache_key, bp[1]->version());
+        std::uint32_t eps_bits = 0;
+        std::memcpy(&eps_bits, &eps, sizeof(eps_bits));
+        fold_key_mix(cache_key, eps_bits);
+        fold_key_mix(cache_key, static_cast<std::uint64_t>(IC));
+        fold_key_mix(cache_key, static_cast<std::uint64_t>(OC));
+        fold_key_mix(cache_key, static_cast<std::uint64_t>(K));
+        fold_key_mix(cache_key, static_cast<std::uint64_t>(S));
+        fold_key_mix(cache_key, static_cast<std::uint64_t>(P));
+        fold_key_mix(cache_key, static_cast<std::uint64_t>(in_dtype));
+        fold_key_mix(cache_key, static_cast<std::uint64_t>(input.layout()));
+        fold_key_mix(cache_key, static_cast<std::uint64_t>(ctx.backend()));
+        fold_key_mix(cache_key, fold_key_hash_floats(mean.data(), mean.size()));
+        fold_key_mix(cache_key, fold_key_hash_floats(var.data(), var.size()));
+        cache_serve = fold_cache_valid_ && fold_cache_key_ == cache_key &&
+            fold_cache_.w.has_gpu_buffer() && fold_cache_.b.has_gpu_buffer() &&
+            fold_cache_.w.element_count() == w_elems &&
+            fold_cache_.b.element_count() == OC &&
+            fold_cache_.w.dtype() == in_dtype &&
+            fold_cache_.b.dtype() == in_dtype &&
+            fold_cache_.w.layout() == input.layout() &&
+            fold_cache_.b.layout() == input.layout();
     }
-    for (size_t oc = 0; oc < OC; ++oc) {
-        bp2[oc] = gam[oc] * ((b[oc] - mean[oc]) * inv_std[oc]) + bet[oc];
-        const float scale = gam[oc] * inv_std[oc];
-        for (size_t ic = 0; ic < IC; ++ic)
-            for (size_t k = 0; k < K * K; ++k)
-                Wp[(oc * IC + ic) * K * K + k] = scale * W[(oc * IC + ic) * K * K + k];
-    }
-
-    // ── 上传 W'、b' 与输入，分配输出缓冲 ──
-    auto upload_vec = [&](const core::aligned_vector<float>& v, size_t n)
-        -> mylib::result<gpu::GpuTensor> {
-        gpu::GpuTensor gt;
-        if (!ctx.allocate_gpu_tensor(gt, n, input.layout())) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::internal_error, ctx.last_error());
+    gpu::GpuTensor w_gpu;
+    gpu::GpuTensor b_gpu;
+    if (cache_serve) {
+        // 命中：共享驻留缓冲（不拷 host）；键与量纲已在上面校验
+        w_gpu = fold_cache_.w.share_buffer();
+        b_gpu = fold_cache_.b.share_buffer();
+        ++fold_cache_hits_;
+    } else {
+        core::aligned_vector<float> inv_std(OC);
+        core::aligned_vector<float> Wp(w_elems);
+        core::aligned_vector<float> bp2(OC);
+        for (size_t oc = 0; oc < OC; ++oc) {
+            inv_std[oc] = 1.0f / std::sqrt(var[oc] + eps);
         }
-        // aligned_vector → host_data 拷贝
-        std::vector<float> tmp(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(n));
-        gt.set_host(tmp, input.layout());
-        {
-            diagnostics::upload_site_scope site("cbs_fused_w");
-            if (!ctx.upload_to_gpu(gt)) {
+        for (size_t oc = 0; oc < OC; ++oc) {
+            bp2[oc] = gam[oc] * ((b[oc] - mean[oc]) * inv_std[oc]) + bet[oc];
+            const float scale = gam[oc] * inv_std[oc];
+            for (size_t ic = 0; ic < IC; ++ic)
+                for (size_t k = 0; k < K * K; ++k)
+                    Wp[(oc * IC + ic) * K * K + k] = scale * W[(oc * IC + ic) * K * K + k];
+        }
+
+        // ── 上传 W'、b' 与输入，分配输出缓冲 ──
+        // 存储精度随输入 dtype：fp16 时分配 packed half 缓冲，主数据仍为 host fp32
+        // ⇒ upload_to_gpu 在上传边界做 fp32→packed 转换（同 conv2d ensure_params_on_gpu）
+        auto upload_vec = [&](const core::aligned_vector<float>& v, size_t n,
+                              gpu::GpuDType dtype) -> mylib::result<gpu::GpuTensor> {
+            gpu::GpuTensor gt;
+            if (!ctx.allocate_gpu_tensor(gt, n, input.layout(), dtype)) {
                 return mylib::result<gpu::GpuTensor>::failure(
                     mylib::error_code::internal_error, ctx.last_error());
             }
+            // aligned_vector → host_data 拷贝
+            std::vector<float> tmp(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(n));
+            gt.set_host(tmp, input.layout());
+            {
+                diagnostics::upload_site_scope site("cbs_fused_w");
+                if (!ctx.upload_to_gpu(gt)) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error, ctx.last_error());
+                }
+            }
+            return mylib::result<gpu::GpuTensor>::success(std::move(gt));
+        };
+        auto w_r = upload_vec(Wp, Wp.size(), in_dtype);
+        if (!w_r.ok()) return w_r;
+        auto bp_r = upload_vec(bp2, bp2.size(), in_dtype);
+        if (!bp_r.ok()) return bp_r;
+        w_gpu = std::move(w_r.value());
+        b_gpu = std::move(bp_r.value());
+
+        if (cache_on) {
+            // 缓存驻留（share_buffer：不复制 host 镜像）——下一同键 forward 直接复用
+            fold_cache_.w = w_gpu.share_buffer();
+            fold_cache_.b = b_gpu.share_buffer();
+            fold_cache_key_ = cache_key;
+            fold_cache_valid_ = true;
+            ++fold_cache_misses_;
         }
-        return mylib::result<gpu::GpuTensor>::success(std::move(gt));
-    };
-    auto w_r = upload_vec(Wp, Wp.size());
-    if (!w_r.ok()) return w_r;
-    auto bp_r = upload_vec(bp2, bp2.size());
-    if (!bp_r.ok()) return bp_r;
+    }
 
     gpu::GpuTensor out;
     size_t out_elements = B * OC * OH * OW;
-    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout())) {
+    if (!ctx.allocate_gpu_tensor(out, out_elements, input.layout(), in_dtype)) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, ctx.last_error());
     }
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
-    cfg.shader_source = (ctx.backend() == rhi::backend_type::directx12)
-        ? gpu::shaders::k_conv_bn_silu_forward_hlsl
-        : gpu::shaders::k_conv_bn_silu_forward_glsl;
+    {
+        // dtype 轴选择：fp32 ⇒ name/source 与改前逐字一致（C1）；
+        // fp16 ⇒ 路线 A 存储变体（name 后缀 _fp16，独立缓存键）。
+        // 本核暂无 native（路线 B）源 ⇒ native 形参缺省 nullptr，恒走路线 A。
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_conv_bn_silu_forward_glsl,
+            gpu::shaders::k_conv_bn_silu_forward_fp16_glsl,
+            gpu::shaders::k_conv_bn_silu_forward_hlsl,
+            gpu::shaders::k_conv_bn_silu_forward_fp16_hlsl,
+            "conv_bn_silu_forward",
+            ctx.backend() == rhi::backend_type::directx12, in_dtype);
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
     cfg.entry_point = "main";
     cfg.local_size_x = 16;
     cfg.local_size_y = 16;
-    cfg.name = "conv_bn_silu_forward";
+    // 注意：cfg.name 由上面的 pick 独占赋值（set_shader 池化键 = name，共名会错命中
+    // fp32 管线缓存），此处不得再覆盖。
     cfg.push_constants = {
         static_cast<uint32_t>(OC), static_cast<uint32_t>(IC), static_cast<uint32_t>(K),
         static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(IH),
@@ -463,10 +566,10 @@ mylib::result<gpu::GpuTensor> ConvBnSiLUOperator::forward_gpu_impl(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "创建 CBS 描述符集失败");
     }
-    disp->bind_buffer(0, &w_r.value().buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(0, &w_gpu.buffer(), rhi::descriptor_type::storage_buffer);
     disp->bind_buffer(1, &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
                       rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(2, &bp_r.value().buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &b_gpu.buffer(), rhi::descriptor_type::storage_buffer);
     disp->bind_buffer(3, &out.buffer(), rhi::descriptor_type::storage_buffer);
 
     auto dr = disp->dispatch_global(

@@ -1,0 +1,17 @@
+命令: rocore.exe --cmd --duration 3
+退出码: 1
+时间: 2026-12-03T20:35:00.2289838+08:00
+口径: 质量轮复跑：--cmd 前无根包 → exit 1
+GUI窗口: no
+---- 运行前进程清单 ----
+
+---- 输出 ----
+[35676] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[20:34:56.878] [INF] Robot Control 主程序 T5 启动（rocore）
+[20:34:56.878] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[20:34:56.878] [INF] --run 缺少包名参数（可用 --list 查看有效包名）
+[35676] [32m|INF|[37m<uid_manager> 析构
+[0m
+
+---- 运行后进程清单（+2s）----
+

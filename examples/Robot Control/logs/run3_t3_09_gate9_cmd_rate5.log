@@ -1,0 +1,214 @@
+# command: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe --run realsense_camera_node --ready-ms 6000 --cmd ""--rate 5""
+# captured: 2026-12-05T17:08:30+08:00
+[procs:before] none
+started rocore pid=33108
+rocore attach#1: ok console hwnd=0xF4069C buf=120x30 cursor=(0,10)
+rocore resize#1: resized to 200x4000
+-- rocore console at start (raw) --
+[44720] |INF|<Language> 语言管理器初始化完成，默认语言：中文
+[17:08:31.834] [INF] Robot Control 主程序 T5 启动（rocore）
+[17:08:31.836] [INF] argv0=E:\                                                                                                                                                                          
+[17:08:31.837] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[17:08:31.840] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[17:08:31.842] [INF] [run] 存活探测窗口: 6000ms
+[17:08:31.844] [INF] [run] 启动顺序（子先父后）: realsense_camera_node
+[17:08:31.846] [INF] [run] 命令行 [realsense_camera_node]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense_camera_node.exe" --rate 5
+[17:08:31.869] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): realsense_camera_node pid=7548
+                                                                                                                                                                                                        
+                                                                                                                                                                                                        
+child pid=7548
+child attach: ok console hwnd=0x1060F7C buf=120x30 cursor=(0,8)
+child resize: resized to 200x6000
+-- child console read#1 lines=139 --
+[17:08:32.073] [INF] realsense_camera_node 启动 device=0 serial=(未指定) fps=30 stride=8 rate=5.0Hz image_rate=5.0Hz max_range=8.0m duration=0s
+[17:08:32.075] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_realsense
+[17:08:33.273] [INF] [enumerate] 可见 RealSense 设备 1 台: [0]109622072395
+[41180] |INF|<CameraBase> 采集线程启动
+[50588] |INF|<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[50588] |INF|<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[50588] |INF|<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[17:08:35.451] [INF] 三节点已创建并加入组播发现: realsense_camera_node_depth / realsense_camera_node_cloud / realsense_camera_node_rgb
+[17:08:35.465] [INF] 定时发布启动: depth/cloud=5.000000Hz stride=8  image=5.000000Hz 全分辨率
+[17:08:40.564] [probe] rx depth=25 (tx_match 25) cloud=24 (tx_match 24) image=14 (tx_match 14) | tx depth=24 cloud=24 image=15 skip_depth=0 skip_image=0 unit_reject=0                                  
+[17:08:40.595] [frag] topic=robot_control/depth tx_msg=25 tx_frag=375 tx_bytes=480500 rx_frag=375 reassembled=25 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%       
+rx_frag=745 reassembled=24 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                                                                                             
+-- child console read#2 lines=248 --
+[17:08:32.073] [INF] realsense_camera_node 启动 device=0 serial=(未指定) fps=30 stride=8 rate=5.0Hz image_rate=5.0Hz max_range=8.0m duration=0s
+[17:08:32.075] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_realsense
+[17:08:33.273] [INF] [enumerate] 可见 RealSense 设备 1 台: [0]109622072395
+[41180] |INF|<CameraBase> 采集线程启动
+[50588] |INF|<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[50588] |INF|<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[50588] |INF|<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[17:08:35.451] [INF] 三节点已创建并加入组播发现: realsense_camera_node_depth / realsense_camera_node_cloud / realsense_camera_node_rgb
+[17:08:35.465] [INF] 定时发布启动: depth/cloud=5.000000Hz stride=8  image=5.000000Hz 全分辨率
+[17:08:40.564] [probe] rx depth=25 (tx_match 25) cloud=24 (tx_match 24) image=14 (tx_match 14) | tx depth=24 cloud=24 image=15 skip_depth=0 skip_image=0 unit_reject=0                                  
+[17:08:40.595] [frag] topic=robot_control/depth tx_msg=25 tx_frag=375 tx_bytes=480500 rx_frag=375 reassembled=25 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%       
+rx_frag=745 reassembled=24 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                                                                                             
+[17:08:45.586] [probe] rx depth=49 (tx_match 49) cloud=49 (tx_match 49) image=14 (tx_match 14) | tx depth=49 cloud=49 image=21 skip_depth=0 skip_image=0 unit_reject=0                                  
+[17:08:45.623] [frag] topic=robot_control/depth tx_msg=49 tx_frag=735 tx_bytes=941780 rx_frag=735 reassembled=49 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%       
+rate=51.72%                                                                                                                                                                                             
+[17:08:45.678] [frag] topic=robot_control/pointcloud tx_msg=49 tx_frag=1529 tx_bytes=2059108 rx_frag=1529 reassembled=49 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00
+rocore attach#2: ok console hwnd=0xF4069C buf=200x4000 cursor=(0,155)
+-- rocore console full raw --
+[44720] |INF|<Language> 语言管理器初始化完成，默认语言：中文
+[17:08:31.834] [INF] Robot Control 主程序 T5 启动（rocore）
+[17:08:31.836] [INF] argv0=E:\                                                                                                                                                                          
+[17:08:31.837] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[17:08:31.840] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[17:08:31.842] [INF] [run] 存活探测窗口: 6000ms
+[17:08:31.844] [INF] [run] 启动顺序（子先父后）: realsense_camera_node
+[17:08:31.846] [INF] [run] 命令行 [realsense_camera_node]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense_camera_node.exe" --rate 5
+[17:08:31.869] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): realsense_camera_node pid=7548
+                                                                                                                                                                                                        
+[17:08:37.880] [INF] [run] ready 判定 [存活]: 包 realsense_camera_node pid=7548 等待 6000ms 未退出 → READY [job]
+[17:08:37.885] [INF] [run] 已启动包 realsense_camera_node (exe) pid=7548 [job]
+[17:08:37.888] [INF] [run] 1 个包全部启动成功，继续进入 GUI
+[17:08:37.890] [INF] 配置: 已加载 config/robot_control.json
+[17:08:37.893] [INF] 组播: 239.255.42.97:14550  fixed_frame=map  ui_refresh_hz=30  log_level=info
+[17:08:37.897] [INF] 数据源: REAL 订阅 (§4.4 双轨)  | MOCK(4.9) src/ui/mock_data.h - T5 swaps to real subscription
+[44720] |INF|<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[44720] |INF|<Network> Network subsystem initialized                                                                                                                                                    
+[44720] |INF|<TCP_Server> Listening on 127.0.0.1:0                                                                                                                                                      
+[44720] |INF|<HTTP_Server> Server started on 127.0.0.1:5445                                                                                                                                             
+[44720] |INF|<UDP_Socket> Bound to 0.0.0.0:14550                                                                                                                                                        
+[44720] |INF|<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[17:08:38.349] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+[17:08:38.352] [INF] 组播载荷 transport 已启用（§4.4 分片/重组），大数据话题走组播
+[17:08:38.355] [INF] [bridge] 已建立 11 个订阅（JSON 轨：odom/battery/tf/heartbeat/hello；二进制轨：scan/pointcloud/depth/map/costmap/path）
+[17:08:38.360] [INF] theme_manager 已显式初始化（内置4主题，默认 Fluent Light）
+[44720] |INF|<SDL2> SDL2 开始初始化
+[44720] |INF|<SDL2> SDL2 初始化成功
+[44720] |INF|<SDL2_Window> 获取Windows原生窗口句柄成功
+[44720] |INF|<SDL2_Window> 创建窗口成功
+[44720] |INF|<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[44720] |INF|<OpenGL_Context> OpenGL信息:
+[44720] |INF|  - 厂商: ATI Technologies Inc.
+[44720] |INF|  - 渲染器: AMD Radeon(TM) 610M
+[44720] |INF|  - 版本: 4.6.0 Core Profile Context 26.11.2.261112
+[44720] |INF|  - GLSL版本: 4.60
+[44720] |WAR|<OpenGL_Context> 显存: GL_NVX_gpu_memory_info 不可用（非 NVIDIA 驱动或扩展被禁），NVX 口径诊断跳过
+[44720] |INF|<GL_VRAM> 上下文身份快照: renderer="AMD Radeon(TM) 610M" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[44720] |INF|<OpenGL_Context> OpenGL上下文初始化成功
+[44720] |INF|<RHI_UI_Renderer> 着色器初始化成功
+[44720] |INF|<RHI_UI_Renderer> SDF 着色器初始化成功
+[44720] |INF|<RHI_UI_Renderer> SDF 文本着色器初始化成功
+[44720] |INF|<RHI_Device> 设备初始化完成
+[44720] |INF|<UI_Scene> 进入场景:
+[17:08:38.796] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+[17:08:38.800] [INF] [tool] active tool -> Move Camera                                                                                                                                                  
+[17:08:38.803] [INF] [tab] left page -> rviz                                                                                                                                                            
+[17:08:38.804] [INF] [tab] right page -> rviz                                                                                                                                                           
+[17:08:38.806] [INF] five_zone_ui built, REAL(4.4) mcast bin: scan10Hz/cloud5Hz/depth5Hz/map1Hz | http json: odom20Hz                                                                                   
+[17:08:38.811] [INF] [model] 模型来源: 回退默认  路径: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\assets\robot.stl
+[17:08:38.835] [INF] [view] ready layers=9 robot_triangles=72 model_format=stl model_source=回退默认 model_error=none | REAL(4.4) layers <- scan/pointcloud/depth/map/costmap/path (udp_mcast fragments)
+[44720] |INF|<RHI_Font> fill_glyph 首次: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+[17:08:38.926] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":11568718}                                                                                   
+[17:08:38.932] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+[17:08:39.363] [INF] [fps] frame=60 fps=156.4 (target >= 30)                                                                                                                                            
+[17:08:39.369] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=5 depth=5 map=0 costmap=0 path=0 parse_failed=0                                                                        
+[17:08:39.380] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=75 reassembled=5 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                                
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=150 reassembled=5 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                          
+[17:08:39.849] [TX] topic=/robot_control/ui_status payload={"frame":84,"node":"robot_control_ui","seq":2,"t":11569725}                                                                                  
+[17:08:39.872] [TX] topic=/robot_control/ui_status payload={"fps":37.57929229736328,"node":"robot_control_ui","rx_heartbeat":0}                                                                         
+[17:08:39.898] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+[17:08:40.860] [TX] topic=/robot_control/ui_status payload={"frame":115,"node":"robot_control_ui","seq":3,"t":11570738}                                                                                 
+[17:08:40.881] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+[17:08:41.062] [INF] [fps] frame=120 fps=38.4 (target >= 30)                                                                                                                                            
+[17:08:41.072] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=13 depth=13 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:41.092] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=196 reassembled=13 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=390 reassembled=13 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                         
+[17:08:41.848] [TX] topic=/robot_control/ui_status payload={"fps":85.56442260742188,"node":"robot_control_ui","rx_heartbeat":0}                                                                         
+[17:08:41.875] [TX] topic=/robot_control/ui_status payload={"frame":160,"node":"robot_control_ui","seq":4,"t":11571758}                                                                                 
+[17:08:41.890] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+[17:08:42.239] [INF] [fps] frame=180 fps=79.0 (target >= 30)                                                                                                                                            
+[17:08:42.245] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=19 depth=19 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:42.257] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=285 reassembled=19 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=570 reassembled=19 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                         
+[17:08:42.885] [TX] topic=/robot_control/ui_status payload={"frame":229,"node":"robot_control_ui","seq":5,"t":11572766}                                                                                 
+[17:08:42.900] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+[17:08:43.052] [INF] [fps] frame=240 fps=109.3 (target >= 30)                                                                                                                                           
+[17:08:43.059] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=23 depth=23 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:43.074] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=345 reassembled=23 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=690 reassembled=23 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                         
+[17:08:43.671] [INF] [fps] frame=300 fps=105.2 (target >= 30)                                                                                                                                           
+[17:08:43.678] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=25 depth=25 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:43.691] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=390 reassembled=26 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=750 reassembled=25 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                         
+[17:08:43.851] [TX] topic=/robot_control/ui_status payload={"fps":85.80376434326172,"node":"robot_control_ui","rx_heartbeat":0}                                                                         
+[17:08:43.886] [TX] topic=/robot_control/ui_status payload={"frame":312,"node":"robot_control_ui","seq":6,"t":11573772}                                                                                 
+[17:08:43.895] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+[17:08:44.365] [INF] [fps] frame=360 fps=92.7 (target >= 30)                                                                                                                                            
+[17:08:44.372] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=28 depth=29 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:44.387] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=435 reassembled=29 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=881 reassembled=29 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                         
+[17:08:44.888] [TX] topic=/robot_control/ui_status payload={"frame":410,"node":"robot_control_ui","seq":7,"t":11574773}                                                                                 
+[17:08:44.900] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+[17:08:45.033] [INF] [fps] frame=420 fps=90.5 (target >= 30)                                                                                                                                            
+[17:08:45.041] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=32 depth=32 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:45.055] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=480 reassembled=32 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=994 reassembled=32 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                         
+[17:08:45.667] [INF] [fps] frame=480 fps=77.1 (target >= 30)                                                                                                                                            
+[17:08:45.675] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=35 depth=35 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:45.692] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=540 reassembled=36 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1105 reassembled=35 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                        
+[17:08:45.858] [TX] topic=/robot_control/ui_status payload={"fps":67.6114273071289,"node":"robot_control_ui","rx_heartbeat":0}                                                                          
+[17:08:45.900] [TX] topic=/robot_control/ui_status payload={"frame":490,"node":"robot_control_ui","seq":8,"t":11575782}                                                                                 
+[17:08:45.914] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+[17:08:46.421] [INF] [fps] frame=540 fps=117.9 (target >= 30)                                                                                                                                           
+[17:08:46.427] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=39 depth=39 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:46.440] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=585 reassembled=39 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1253 reassembled=39 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                        
+[17:08:46.901] [TX] topic=/robot_control/ui_status payload={"frame":588,"node":"robot_control_ui","seq":9,"t":11576788}                                                                                 
+[17:08:46.910] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+[17:08:47.014] [INF] [fps] frame=600 fps=129.8 (target >= 30)                                                                                                                                           
+[17:08:47.020] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=41 depth=41 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:47.032] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=616 reassembled=41 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1327 reassembled=41 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                        
+[17:08:47.511] [INF] [fps] frame=660 fps=121.5 (target >= 30)                                                                                                                                           
+[17:08:47.517] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=41 depth=42 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:47.530] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=630 reassembled=42 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1356 reassembled=41 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                        
+[17:08:47.854] [TX] topic=/robot_control/ui_status payload={"fps":94.2347183227539,"node":"robot_control_ui","rx_heartbeat":0}                                                                          
+[17:08:47.905] [TX] topic=/robot_control/ui_status payload={"frame":701,"node":"robot_control_ui","seq":10,"t":11577791}                                                                                
+[17:08:47.917] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+[17:08:48.122] [INF] [fps] frame=720 fps=106.0 (target >= 30)                                                                                                                                           
+[17:08:48.129] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=45 depth=45 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:48.144] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=688 reassembled=45 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1468 reassembled=45 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                        
+[17:08:48.717] [INF] [fps] frame=780 fps=121.8 (target >= 30)                                                                                                                                           
+[17:08:48.724] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=49 depth=49 map=0 costmap=0 path=0 parse_failed=0                                                                      
+[17:08:48.739] [INF] [bridge] group=239.255.42.97:14550 joined=yes                                                                                                                                      
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=735 reassembled=49 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                              
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1582 reassembled=49 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%                        
+[17:08:48.910] [TX] topic=/robot_control/ui_status payload={"frame":792,"node":"robot_control_ui","seq":11,"t":11578792}                                                                                
+[17:08:48.926] [INF] 组播发现 peer(3): realsense_camera_node_cloud[subs:], realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/point
+cloud,], realsense_camera_node_rgb[subs:]                                                                                                                                                               
+                                                                                                                                                                                                        
+sdl hwnd = 0x3410E4
+close sdl: WM_CLOSE posted to 0x3410E4
+after close: rocore exited=True code=0
+[procs:after] none
+# exit code: 0

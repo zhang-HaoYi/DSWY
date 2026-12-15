@@ -34,6 +34,14 @@ struct multicast_config {
     uint16_t multicast_port = 11312;              // 组播端口
     int announcement_interval_ms = 1000;          // 公告间隔
     int discovery_timeout_ms = 3000;              // 发现超时
+    /**
+     * @brief 组播出口/入组接口地址（空 = 内核按路由选路，与历史行为一致）
+     *
+     * 默认空串，保持通用库原有语义：不限定网卡，跨机发现照旧可用。
+     * 需要把发现链路限定在本机的调用方（如 Robot Control）显式填 127.0.0.1。
+     * 填值后发送侧设 IP_MULTICAST_IF、接收侧以其作 imr_interface。
+     */
+    std::string interface_ip;
 };
 
 /**

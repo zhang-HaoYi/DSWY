@@ -41,6 +41,7 @@ constexpr const char* kParamsKey = "params";
 constexpr const char* kPidKey = "pid";
 constexpr const char* kCreatedAtKey = "created_at";
 constexpr const char* kNoteKey = "note";
+constexpr const char* kExternalTokenKey = "external_task_token";
 
 std::string now_iso8601() {
     const auto now = std::chrono::system_clock::now();
@@ -90,6 +91,7 @@ parser::json::json_value entry_to_json(const RunRegistryEntry& entry) {
     obj[kPidKey] = json_value(static_cast<int>(entry.pid));
     obj[kCreatedAtKey] = json_value(entry.created_at);
     obj[kNoteKey] = json_value(entry.note);
+    obj[kExternalTokenKey] = json_value(entry.external_task_token);
 
     json_value::object_type params;
     for (const auto& [key, value] : entry.params) {
@@ -113,6 +115,8 @@ RunRegistryEntry json_to_entry(const parser::json::json_value& value) {
         entry.model = get_string(kModelKey);
         entry.created_at = get_string(kCreatedAtKey);
         entry.note = get_string(kNoteKey);
+        // 旧版注册表文件无此键时按空串处理（外部会话为空，内部会话同语义）。
+        entry.external_task_token = get_string(kExternalTokenKey);
 
         auto pid_it = obj.find(kPidKey);
         if (pid_it != obj.end() && pid_it->second.is_number()) {
@@ -250,6 +254,21 @@ bool RunRegistry::query_by_token(const std::string& run_token, RunRegistryEntry&
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& entry : load_unlocked()) {
         if (uid::sk_token_equal(entry.run_token, run_token)) {
+            out = entry;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool RunRegistry::query_by_external_task_token(const std::string& task_token,
+                                               RunRegistryEntry& out) const {
+    if (task_token.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& entry : load_unlocked()) {
+        // 空字段是「非外部会话」，不参与比对，避免与空 token 误命中。
+        if (entry.external_task_token.empty()) continue;
+        if (uid::sk_token_equal(entry.external_task_token, task_token)) {
             out = entry;
             return true;
         }

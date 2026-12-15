@@ -72,3 +72,152 @@ target_compile_definitions(t10_3_gpu_exec PRIVATE
 if(MSVC)
     target_compile_options(t10_3_gpu_exec PRIVATE /bigobj)
 endif()
+
+# ==============================================================================
+# T10 阶段 2 取证探针：真实 pose 单帧逐节点墙钟（profile 层）
+#
+# 方案 docs/compose/plans/2026-11-29-yolov8-pose-原生接入与提速.md §6 T10；
+# 口径 §1 C8：只报数不判 FAIL。不进 ctest、不进默认构建（EXCLUDE_FROM_ALL）。定向：
+#   cmake --build build --config Release --target t10_pose_prof
+#   build\tests\Release\neural_network\t10_pose_prof.exe
+#
+# 与 t10_gpu_probe / t10_3_gpu_exec 的差别（**只此一处**）：
+#   - 本 target 用 COMPILE_DEFS 带 MYLIB_V3_PROFILE=1（include/mylib/debug_profile.h
+#     有 #ifndef 保护 ⇒ 尊重外部定义），因此**不改任何生产头、不加命令行 -D、
+#     不碰 CMakeCache、不新增 option**（C7/C9）；
+#   - 为了让库侧 V3PROF_* 插桩也真正展开，把 executor.cpp 与 profile_layer.cpp
+#     **直接编进本 target**（两个 TU 都不依赖 rhi，已核对），因此 DEPENDS 里
+#     **不写 ai_neural_network_v3_executor**（否则 run::Session 符号重复）。
+#     好处：不重编 mylib_ai_neural_network_v3_executor 库，不干扰并行会话的构建态。
+# ==============================================================================
+mylib_add_executable(
+    NAME t10_pose_prof
+    SOURCES t10_pose_prof.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/run/executor.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/run/profile_layer.cpp
+    DEPENDS ai_neural_network_v3_processors ai_neural_network_v3_frontend
+            ai_neural_network_v3 ai_neural_network
+    COMPILE_DEFS MYLIB_V3_PROFILE=1
+)
+set_target_properties(t10_pose_prof PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+# 链接侧与 t10_gpu_probe / t10_3_gpu_exec 完全同形（它们也这么写）：ai_neural_network
+# 的 compute_context_vram.obj 引 glew* 符号，GLEW::GLEW 是经 mylib_rhi_opengl 的
+# PUBLIC 依赖传递进来的。**不是**为了启用 GPU——本探针全程 CPU。
+target_link_libraries(t10_pose_prof PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(t10_pose_prof PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(t10_pose_prof PRIVATE mylib_rhi_vulkan)
+endif()
+
+target_compile_definitions(t10_pose_prof PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+if(MSVC)
+    target_compile_options(t10_pose_prof PRIVATE /bigobj)
+endif()
+
+# ==============================================================================
+# T16 取证探针：设备发布时机 / 幂等 / 生命周期 / 无设备安全
+#
+# 不进 ctest、不进默认构建（EXCLUDE_FROM_ALL）；无 option、不改缓存。定向：
+#   cmake --build build --config Release --target t16_active_device
+#   build\tests\Release\neural_network\t16_active_device.exe
+# 链接配方与 t10_gpu_probe 同形（WHOLE_ARCHIVE opengl 仅为其 compute_context_vram
+# 的 glew 符号来源；WIN32 加 dx12 以取得真实 DX12 设备）。
+# ==============================================================================
+mylib_add_executable(
+    NAME t16_active_device
+    SOURCES t16_active_device.cpp
+    DEPENDS ai_neural_network ai_neural_network_v3
+)
+set_target_properties(t16_active_device PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+target_link_libraries(t16_active_device PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(t16_active_device PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(t16_active_device PRIVATE mylib_rhi_vulkan)
+endif()
+if(MSVC)
+    target_compile_options(t16_active_device PRIVATE /bigobj)
+endif()
+
+# ==============================================================================
+# T16 取证探针：GPU 时间轴端到端产出（v3 纯 compute 路径）
+#
+# 不进 ctest、不进默认构建（EXCLUDE_FROM_ALL）；无 option、不改缓存。定向：
+#   cmake --build build --config Release --target t16_timeline
+#   build\tests\Release\neural_network\t16_timeline.exe [profile_dir]
+#
+# 与 bench 同形：直接用 ai_neural_network_v3_executor（其 profile_layer.cpp 与本
+# target 共享同一 debug 层开关，来自中立头 ⇒ 不需要把 TU 再编一遍，否则符号重复）。
+# ==============================================================================
+mylib_add_executable(
+    NAME t16_timeline
+    SOURCES t16_timeline.cpp
+    DEPENDS ai_neural_network_v3_executor ai_neural_network_v3_frontend
+            ai_neural_network_v3 ai_neural_network
+)
+set_target_properties(t16_timeline PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+target_link_libraries(t16_timeline PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(t16_timeline PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(t16_timeline PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(t16_timeline PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+if(MSVC)
+    target_compile_options(t16_timeline PRIVATE /bigobj)
+endif()
+
+# ==============================================================================
+# T17 取证探针：sample 口径学习率标定（方案 1 的必付代价）
+#
+# 不进 ctest、不进默认构建（EXCLUDE_FROM_ALL）；无 option、不改缓存。定向：
+#   cmake --build build --config Release --target t17_lr_sweep
+#   build\tests\Release\neural_network\t17_lr_sweep.exe [annotations.json] [images_dir]
+#
+# 依赖面与 test_v3_trainer 同形（v3 train 库 + v3 库 + ai_neural_network 的 v1 损失/
+# 优化器/调度器/数据集）；不需要 GPU 符号面（纯 CPU 训练）。
+# ==============================================================================
+mylib_add_executable(
+    NAME t17_lr_sweep
+    SOURCES t17_lr_sweep.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network
+)
+set_target_properties(t17_lr_sweep PROPERTIES EXCLUDE_FROM_ALL TRUE)
+target_compile_definitions(t17_lr_sweep PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(t17_lr_sweep PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(t17_lr_sweep PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(t17_lr_sweep PRIVATE mylib_rhi_vulkan)
+endif()
+if(MSVC)
+    target_compile_options(t17_lr_sweep PRIVATE /bigobj)
+endif()

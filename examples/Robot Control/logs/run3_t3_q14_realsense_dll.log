@@ -1,0 +1,109 @@
+# gate14 (R9): Debug 产物目录 realsense 运行时 DLL 在位且可加载 — 质量轮复验
+# captured: 2026-12-05 23:19:22
+# tools: dllcheck.exe (LoadLibraryExW flags=0x8 + GetProcAddress ANSI) / peimports.exe (PE import dumper) — 均为 %TEMP%\t3cap 自制只读诊断工具
+[procs:before] none
+
+## A. Debug exe 实际依赖（peimports realsense_camera_node.exe）
+## imports of realsense_camera_node.exe
+  opencv_highgui4d.dll
+  opencv_imgproc4d.dll
+  opencv_core4d.dll
+  realsense2d.dll
+  libssl-3-x64.dll
+  libcrypto-3-x64.dll
+  WS2_32.dll
+  KERNEL32.dll
+  MSVCP140D.dll
+  VCRUNTIME140D.dll
+  VCRUNTIME140_1D.dll
+  ucrtbased.dll
+-> Debug exe 导入 realsense2d.dll（非 release 变体）
+
+## B. realsense2d.dll（Debug 实际加载对象）— realsense_camera_node 目录
+# dll = E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense2d.dll
+size = 16176640B  mtime = 2026-03-29 22:24:35
+LoadLibraryExW -> handle=0x7FF904BB0000 (OK, deps resolved from dll directory)
+GetProcAddress("rs2_create_context") -> 0x7FF904BDCCE6
+RESULT: PASS
+# exit code: 0
+
+## C. realsense2d.dll 导入表（依赖闭包核对）
+## imports of realsense2d.dll
+  lz4d.dll
+  KERNEL32.dll
+  USER32.dll
+  SHELL32.dll
+  ole32.dll
+  OLEAUT32.dll
+  ADVAPI32.dll
+  MSVCP140D.dll
+  CFGMGR32.dll
+  SETUPAPI.dll
+  WINUSB.DLL
+  SHLWAPI.dll
+  MF.dll
+  MFPlat.DLL
+  MFReadWrite.dll
+  VCRUNTIME140D.dll
+  VCRUNTIME140_1D.dll
+  ucrtbased.dll
+lz4d.dll 在位: realsense_camera_node=True stereo_camera_node=False
+
+## D. release 变体 realsense2.dll（两包目录均在位）— 与 vcpkg 源比对
+realsense_camera_node : 3A63A792E744102B1437AE7E6902A93C0B3254F4519EC342B6A2BE3107C8056A  4946432B  mtime=2026-12-03 23:16
+stereo_camera_node : 3A63A792E744102B1437AE7E6902A93C0B3254F4519EC342B6A2BE3107C8056A  4946432B  mtime=2026-12-03 23:16
+vcpkg 源 x64-windows\bin\realsense2.dll : 3A63A792E744102B1437AE7E6902A93C0B3254F4519EC342B6A2BE3107C8056A  (与包内一致=True)
+
+## E. release realsense2.dll 导入表（定位缺依赖）
+## imports of realsense2.dll
+  lz4.dll
+  KERNEL32.dll
+  USER32.dll
+  SHELL32.dll
+  ole32.dll
+  OLEAUT32.dll
+  ADVAPI32.dll
+  MSVCP140.dll
+  CFGMGR32.dll
+  SETUPAPI.dll
+  WINUSB.DLL
+  SHLWAPI.dll
+  MF.dll
+  MFPlat.DLL
+  MFReadWrite.dll
+  VCRUNTIME140.dll
+  VCRUNTIME140_1.dll
+  api-ms-win-crt-string-l1-1-0.dll
+  api-ms-win-crt-heap-l1-1-0.dll
+  api-ms-win-crt-runtime-l1-1-0.dll
+  api-ms-win-crt-math-l1-1-0.dll
+  api-ms-win-crt-stdio-l1-1-0.dll
+  api-ms-win-crt-convert-l1-1-0.dll
+  api-ms-win-crt-locale-l1-1-0.dll
+  api-ms-win-crt-filesystem-l1-1-0.dll
+-> 导入 lz4.dll（release），包目录只有 lz4d.dll（debug）-> 单独加载 err=126
+
+## F. 单独加载实测
+F1 不带 PATH:
+# dll = E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense2.dll
+size = 4946432B  mtime = 2026-12-03 23:16:34
+LoadLibraryExW(LOAD_WITH_ALTERED_SEARCH_PATH) -> NULL, GetLastError=126
+RESULT: FAIL
+# exit code: 1  (FAIL=缺 lz4.dll)
+F2 PATH 注入 vcpkg release bin（提供 lz4.dll）后:
+# dll = E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense2.dll
+size = 4946432B  mtime = 2026-12-03 23:16:34
+LoadLibraryExW -> handle=0x7FF994010000 (OK, deps resolved from dll directory)
+GetProcAddress("rs2_create_context") -> 0x7FF9942B1530
+RESULT: PASS
+# exit code: 0  (PASS=唯一缺依赖即 lz4.dll，诊断闭环)
+
+## G. 运行时证据（Debug exe 从包目录加载 DLL 并真机跑通）
+run3_t3_q08_realsense_run.log   : rocore --run realsense_camera_node --ready-ms 6000 -> # rocore exit code: 0，三节点+depth/cloud/image 流真机（2026-12-05 23:02）
+run3_t3_q11_realsense_cmd_rate5.log : rocore --run realsense_camera_node --cmd "--rate 5" -> # rocore exit code: 0（2026-12-05 23:05）
+-> realsense2d.dll + lz4d.dll 链路在包目录内完成加载（否则进程在 init 前即失败，exit 非 0）
+
+## 结论
+PASS: Debug exe 实际依赖 realsense2d.dll+lz4d.dll 在位、LoadLibraryExW+rs2_create_context 解析成功、真机实跑 exit 0。
+偏差(观察项): 目录内 release 变体 realsense2.dll 单独加载因包内缺 lz4.dll 失败(err=126)——该副本 Debug exe 不导入（冗余），注入 lz4.dll 后即 PASS；建议 T4 裁定：补拷 lz4.dll 或不再拷贝 release 变体。
+[procs:after] none

@@ -8,7 +8,12 @@
 #include "communication/python/venv.hpp"
 #include "communication/python/uv.hpp"
 #include "message/print.hpp"
-#include "communication/shell.hpp"
+#include "communication/python/process_capture.hpp"
+
+#include <cstdint>
+#include <string>
+#include <system_error>
+#include <vector>
 
 namespace python {
 
@@ -39,7 +44,8 @@ bool venv_exist(std::filesystem::path path) {
         return false;
     }
 
-    std::string return_ = comm::shell((check_path / g_python_venv_path).string() + " -c \"print('this is python')\"");
+    std::string return_ = python::detail::run_capture(
+        (check_path / g_python_venv_path).string(), {"-c", "print('this is python')"});
 
     print(MES::_log, "<Python> 虚拟化环境状态检测返回" + return_);
 
@@ -89,15 +95,17 @@ python_result<void> delete_venv() {
         return python_result<void>::success();
     }
 
-#if defined(_WIN32) || defined(_WIN64)
-    std::string delete_cmd = "rm -r -fo " + g_venv_path.string();
-#else
-    std::string delete_cmd = "rm -rf " + g_venv_path.string();
-#endif
-
-    std::string return_ = comm::shell(delete_cmd);
-
-    print(MES::_log, "<Python> 删除命令返回:\n" + return_);
+    // 不再起子进程删目录：Windows 原 rm -r -fo 是 PowerShell 语法经窄 shell 转发，
+    // 中文路径在 ACP=936 下被误解；remove_all 带错误码，直接走系统文件 API，
+    // 两个平台统一，消除 rm -rf 子进程。
+    std::error_code remove_ec;
+    const std::uintmax_t removed = std::filesystem::remove_all(g_venv_path, remove_ec);
+    if (remove_ec) {
+        print(MES::_err, "<Python> 删除目录失败: " + remove_ec.message()
+            + " (已移除 " + std::to_string(removed) + " 项)");
+    } else {
+        print(MES::_log, "<Python> 删除目录完成，共移除 " + std::to_string(removed) + " 项");
+    }
 
     if (venv_exist()) {
         print(MES::_err, "<Python> 虚拟化环境删除失败");
@@ -127,8 +135,8 @@ bool venv_check(const std::filesystem::path& path) {
     if (path.empty()) return false;
     auto py = resolve_python_in_venv(path);
     if (!std::filesystem::exists(py)) return false;
-    // 用 shell_w（宽字符 + cmd.exe）避免 PowerShell 引号嵌套与中文路径问题
-    auto out = comm::shell_w(L"\"" + py.wstring() + L"\" -c \"print('this is python')\"");
+    // 复用 ProcessPipe 捕获：中文路径走宽字符 CreateProcessW，不被 ACP 误解
+    auto out = python::detail::run_capture(py.string(), {"-c", "print('this is python')"});
     return out.find("this is python") != std::string::npos;
 }
 
@@ -182,13 +190,15 @@ bool venv_install_deps(const venv_env& env, const std::vector<std::string>& depe
 std::string venv_run(const venv_env& env, const std::string& script_path, const std::vector<std::string>& args) {
     if (!env.valid()) return "";
 
-    std::string cmd = "\"" + env.python_path.string() + "\" \"" + script_path + "\"";
+    // 参数拆成向量交给 ProcessPipe 逐个加引号转义，不再手拼引号串
+    std::vector<std::string> run_args;
+    run_args.push_back(script_path);
     for (const auto& arg : args) {
-        cmd += " \"" + arg + "\"";
+        run_args.push_back(arg);
     }
 
     try {
-        return comm::shell(cmd);
+        return python::detail::run_capture(env.python_path.string(), run_args);
     } catch (const std::exception& e) {
         print(MES::_err, "<Python> 执行异常: " + std::string(e.what()));
         return "";

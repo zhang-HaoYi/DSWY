@@ -1,0 +1,57 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-12-10-算法辅助对焦-清晰度评价函数.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-05f718fc32",
+  "createdAt": "2026-12-10T15:02:33.384Z",
+  "updatedAt": "2026-12-10T15:02:39.510Z",
+  "sessions": [
+    {
+      "label": "s-05f718fc32",
+      "id": "session-7aa3401c-a198-40f1-afc3-444436d4312e",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-12-10T15:02:33.388Z",
+      "lastFrozen": "2026-12-10T15:02:33.384Z",
+      "checkpoints": [
+        {
+          "task": "T5",
+          "name": "cpu-wiring",
+          "round": "实现轮",
+          "file": "s-05f718fc32__T5-cpu-wiring-实现轮.md"
+        },
+        {
+          "task": "T5",
+          "name": "cpu-wiring",
+          "round": "修复轮",
+          "file": "s-05f718fc32__T5-cpu-wiring-修复轮.md"
+        },
+        {
+          "task": "T5",
+          "name": "cpu-wiring",
+          "round": "修复审查轮",
+          "file": "s-05f718fc32__T5-cpu-wiring-修复审查轮.md"
+        },
+        {
+          "task": "T5",
+          "name": "cpu-wiring",
+          "round": "质量轮",
+          "file": "s-05f718fc32__T5-cpu-wiring-质量轮.md"
+        }
+      ]
+    }
+  ],
+  "tasks": [
+    "T5",
+    "T-P1",
+    "T-P2",
+    "T-P3",
+    "T-P4"
+  ],
+  "files": [
+    "s-05f718fc32__T5-cpu-wiring-修复审查轮.md",
+    "s-05f718fc32__T5-cpu-wiring-修复轮.md",
+    "s-05f718fc32__T5-cpu-wiring-实现轮.md",
+    "s-05f718fc32__T5-cpu-wiring-质量轮.md"
+  ]
+}

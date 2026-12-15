@@ -3,7 +3,9 @@
 > T4c 新增：推理链「负载 / 规模 / **结果**感知的算子内并行宽度决策器」。
 > 与 [intraop_parallel.md](./intraop_parallel.md)（块执行器 `run_intraop_blocks`）配套：
 > 本模块只决定「切几块、值不值得切」，怎么并行跑块仍由块执行器负责。
-> 本手册所有行号为 2026-11-03 实测值（源码为唯一事实来源）。
+> 本手册行号以 **2026-11-11 实测值**为准（T8/S1-b r2 修复轮由脚本从源码解析核出；源码为
+> 唯一事实来源）。2026-11-03 的原始行号已在 T2/T8 多轮改动中漂移，凡与当前源码不符处一律
+> 以源码为准；文中仍保留的「T2 之前」历史行号均已在就地声明为历史标注，不代表当前代码。
 
 ## 1. 模块定位
 
@@ -49,36 +51,37 @@ T4b 给 conv2d / pooling / concat 接上算子内多线程内核时，「切几�
 
 | 类型 | 位置 | 说明 |
 |---|---|---|
-| `intraop_work_desc` | `intraop_scheduler.h:91` | 决策输入：`kind` + `work_units`（归一化工作量）+ `total_units`（可切分单元数）+ `hint` |
-| `intraop_reject` | `:102` | 拒绝原因枚举（见 §5.4），`kinds = 9` 为计数哨兵 |
-| `intraop_decision` | `:122` | 决策结果：`blocks` / `reject` / 规模 / 负载 / 预计收益（`serial_ns`、`save_ns`、`overhead_ns`…） |
-| `intraop_serial_timer` | `:217` | RAII：拒绝分支的单线程计时器（唯一真实单线程成本来源；hint<=1 构造即空操作） |
-| `intraop_frame_context_scope` | `:180` | RAII：注入线程局部帧上下文（在途帧数 + 本轮就绪节点数） |
-| `intraop_sched_stats` | `:233` | 观测面快照 |
-| `intraop_sched_tuning` | `:275` | 常量面（手册与测试共用同一份数值） |
+| `intraop_work_desc` | `intraop_scheduler.h:95` | 决策输入：`kind` + `work_units`（归一化工作量）+ `total_units`（可切分单元数）+ `hint` |
+| `intraop_reject` | `:106` | 拒绝原因枚举（见 §5.4），`kinds = 9` 为计数哨兵 |
+| `intraop_decision` | `:126` | 决策结果：`blocks` / `reject` / 规模 / 负载 / 预计收益（`serial_ns`、`save_ns`、`overhead_ns`…） |
+| `intraop_frame_context_scope` | `:200` | RAII：注入线程局部帧上下文（在途帧数 + 本轮就绪节点数） |
+| `intraop_serial_timer` | `:237` | RAII：拒绝分支的单线程计时器（唯一真实单线程成本来源；hint<=1 构造即空操作） |
+| `intraop_sched_stats` | `:253` | 观测面快照 |
+| `intraop_sched_tuning` | `:354` | 常量面（手册与测试共用同一份数值） |
 
 ## 4. API
 
 | 签名 | 位置 | 语义 |
 |---|---|---|
-| `intraop_decision decide_intraop(const intraop_work_desc&)` | `intraop_scheduler.h:149` | **只读**决策：不写统计、不加样本，可反复调用且结果稳定 |
-| `void note_intraop_decision(const intraop_decision&)` | `:153` | 拒绝路径记账（决策数 / 拒绝原因分布 / 负载样本）。**hint<=1 直接返回，不加锁不计数** |
-| `intraop_run_report run_intraop_decided(d, block_hint, fn, ctx)` | `:167` | 记账 + 经 `run_intraop_blocks` 派发 + 逐块计时 + 成功时学加速比；`d.blocks < 2` 时只记账不执行 |
-| `void set_frame_context(int inflight, int ready)` / `frame_context_inflight/ready` | `:175` | 直接读写线程局部帧上下文（测试用） |
-| `class intraop_frame_context_scope(inflight, ready)` | `:180` | RAII 注入，支持嵌套；退出恢复上一层 |
-| `void feed_work_sample(kind, work, elapsed_ns)` | `:198` | 喂**单线程**单位成本样本（`intraop_serial_timer` 析构时也走它） |
-| `void feed_overhead_sample(elapsed_ns)` | `:201` | 喂一次并行调用的派发+收割开销 |
-| `void feed_load_sample(int)` | `:204` | 喂负载瞬时值（测试钩子；生产路径由 `note` 自动喂） |
-| `void feed_speedup_sample(kind, double)` | `:209` | 喂实测加速比（测试钩子；生产路径由 `run_intraop_decided` 自动学习） |
-| `class intraop_serial_timer(d)` | `:217` | 拒绝分支计时：析构时把 `work/elapsed` 喂进该算子成本滑窗 |
-| `intraop_sched_stats get_intraop_sched_stats()` | `:267` | 观测面快照（任意线程可读，加锁取） |
-| `void reset_intraop_sched_stats()` | `:270` | 清空统计**与全部滑窗**（测试确定性复现用；运行期不调） |
-| `const intraop_sched_tuning& intraop_sched_tuning()` | `:284` | 常量面访问器 |
+| `intraop_decision decide_intraop(const intraop_work_desc&, bool reserve_quota = true)` | `intraop_scheduler.h:169` | **只读**决策：不写统计、不加样本，可反复调用且结果稳定（`reserve_quota` 见 §6.8） |
+| `void note_intraop_decision(const intraop_decision&)` | `:173` | 拒绝路径记账（决策数 / 拒绝原因分布 / 负载样本）。**hint<=1 直接返回，不加锁不计数** |
+| `intraop_run_report run_intraop_decided(d, block_hint, fn, ctx)` | `:187` | 记账 + 经 `run_intraop_blocks` 派发 + 逐块计时 + 成功时学加速比；`d.blocks < 2` 时只记账不执行 |
+| `void set_frame_context(int inflight, int ready)` / `frame_context_inflight/ready` | `:195-197` | 直接读写线程局部帧上下文（测试用） |
+| `class intraop_frame_context_scope(inflight, ready)` | `:200` | RAII 注入，支持嵌套；退出恢复上一层 |
+| `void feed_work_sample(kind, work, elapsed_ns)` | `:218` | 喂**单线程**单位成本样本（`intraop_serial_timer` 析构时也走它） |
+| `void feed_overhead_sample(elapsed_ns)` | `:221` | 喂一次并行调用的派发+收割开销 |
+| `void feed_load_sample(int)` | `:224` | 喂负载瞬时值（测试钩子；生产路径由 `note` 自动喂） |
+| `void feed_speedup_sample(kind, double)` | `:229` | 喂实测加速比（测试钩子；生产路径由 `run_intraop_decided` 自动学习） |
+| `class intraop_serial_timer(d)` | `:237` | 拒绝分支计时：析构时把 `work/elapsed` 喂进该算子成本滑窗 |
+| `intraop_sched_stats get_intraop_sched_stats()` | `:332` | 观测面快照（任意线程可读，加锁取） |
+| `void reset_intraop_sched_stats()` | `:335` | 清空统计**与全部滑窗**（测试确定性复现用；运行期不调） |
+| `int intraop_inflight_blocks()` | `:349` | **T8 新增**只读出口（同步路径已预留未回收的块数），见 §6.8 |
+| `const intraop_sched_tuning& intraop_sched_tuning()` | `:363` | 常量面访问器 |
 
 > ⚠️ 名字共存：结构体 `intraop_sched_tuning` 与同名访问器函数 `intraop_sched_tuning()`
 > 共存。头文件里函数声明之后，普通查找里函数名遮蔽同名类型名，.cpp 定义处必须写
 > `const struct intraop_sched_tuning& ...`（elaborated-type-specifier）取回类型
-> （`intraop_scheduler.cpp:388`）。调用方用 `auto` 接返回值即可，不受影响。
+> （`intraop_scheduler.cpp:544`）。调用方用 `auto` 接返回值即可，不受影响。
 
 ## 5. 行为详解
 
@@ -88,14 +91,25 @@ T4b 给 conv2d / pooling / concat 接上算子内多线程内核时，「切几�
 
 | 算子 | `work_units` | `total_units`（可切分单元） | 落点 |
 |---|---|---|---|
-| conv2d | MAC 数 = `N·M·Hout·Wout·K`（K = Cin·k·k） | 行单元 `N·Hout` | `conv2d_operator.cpp:354-356`（work_units）/ `:358`（decide） |
+| conv2d | MAC 数 = `N·M·Hout·Wout·K`（K = Cin·k·k） | **列单元** `N·(ntiles + tail)`（T4 起：1 单元 = 1 个 16 列 tile，或尾部 1 列；`tail = out_spatial % 16`、`ntiles = (out_spatial - tail)/16`） | `conv2d_operator.cpp` 的 `conv_col_layout` 调用点（`forward()` 与 `begin_forward_async()` 各一处：`wd.total_units = units`） |
 | pooling | 输出元素数 × `k·k`（每输出要扫的窗口元素） | 输出行 `N·C·out_h` | `pooling_operator.cpp:826`（Max）/ `:1462-1464`（Avg work_units）/ `:1466`（Avg decide） |
 | concat | 输出元素数（纯搬运） | 输出行 `prefix·total_dim` | `concat_operator.cpp:250-251`（work_units）/ `:253`（decide） |
 
 > 落点列的 work_units 指归一化口径语句本身，decide 指同一函数里的 `decide_intraop`
 > 调用行（pooling Max 的 decide 调用在 `pooling_operator.cpp:829`）。
+>
+> **T4（conv 十六列对齐）变更**：conv2d 的 `total_units` 从「行单元 `N·Hout`」改成
+> 「列单元 `N·(ntiles+tail)`」，因为切块口径本身从「oh 行段」换成了「16 列 tile + 尾部
+> 单列」（见 `operators/conv2d_operator.md` §5.7）。`work_units`（MAC 数）**逐字不变**——
+> 决策器的成本归一化必须跨版本可比，单元切法不属于工作量。旧口径下 `total_units` 是
+> `min(…)` 的一个封顶量；新口径换成列单元后**并非单向放松**——144 组合实测
+> **83 组更松 / 49 组更紧**（方向依形状而变：宽图尾列少时单元数变多，窄高图反而变少）。
+> 含义是**并行闸门对小图/宽图不是单调放宽**，不得引用为「并行度只增不减」，也不得据此
+> 预期 `blocks` 只会变大。`work_units`（MAC 数）逐字不变。依据：
+> `src/AI/neural_network/operators/conv2d_operator.cpp:163-174`、`:421-438`、
+> [../v3/parity.md](../v3/parity.md):155。
 
-决策顺序（`decide_intraop`，`intraop_scheduler.cpp:483` 起）：
+决策顺序（`decide_intraop`，`intraop_scheduler.cpp:639` 起）：
 
 ```
 ① hint <= 1                     → reject=hint_off，直接返回（不读窗、不加锁；零开销面）
@@ -104,17 +118,19 @@ T4b 给 conv2d / pooling / concat 接上算子内多线程内核时，「切几�
    ②a 池任务内（in_pool_task 且 env 开）
                                  → reject=in_pool_task、blocks=1、width_budget=1
                                    **并行执行不可用是决策的第一道闸**：调用方走拒绝分支
-                                   回原单线程路径（intraop_scheduler.cpp:503-520）。
+                                   回原单线程路径（intraop_scheduler.cpp:677-683）。
                                    T4d 修复轮（2026-11-05）起生效——修前这里也给名义
                                    宽度，让块执行器在池内单线程内联切块（只有切块开销、
                                    没有并行收益，且绕过 ③~⑥ 价值闸门，bench @160 V1 臂
                                    实测 −25.8% 吞吐 / +35% p50）
    ②b env 关闭 / 池未初始化      → 给名义宽度 min(hint, total_units)，交给块执行器如实
-                                   分类（env_off / pool_uninit；:521-531，判据
-                                   `nominal_width_context` :263-267。env 先于池内，与
+                                   分类（env_off / pool_uninit；:684-694，判据
+                                   `nominal_width_context` :398-401。env 先于池内，与
                                    块执行器「env → 池内 → 池未初始化」的判据顺序一致）
 ③ 负载：load_effective = (瞬时 >= 窗口均值) ? ceil(均值) : 瞬时     ← 削减求稳 / 恢复求快
-   width_budget = clamp(池线程数 − load_effective, 1, hint)
+   width_budget = clamp((池线程数 − load_effective) / max(1, 在途帧数), 1, hint)
+                  ↑ T2（2026-11-08）：差额按**在途帧数**分摊。顺序是「先算差值 → 再除 →
+                    再双向 clamp」。max(1, …) 是 C1 的保命机制（见下方「T2 超订防线」）
 ④ 规模：serial_ns = work_units × unit_cost_ns[kind]               ← 单线程成本滑窗均值（或冷启动常量）
    grain_blocks  = clamp(floor(serial_ns / min_block_work_ns), 1, total_units)
    blocks        = min(grain_blocks, width_budget, hint, total_units)
@@ -124,10 +140,10 @@ T4b 给 conv2d / pooling / concat 接上算子内多线程内核时，「切几�
    加速比闸门：speedup_mean < min_speedup
                                  → reject=not_worthwhile、blocks=1
    ⑤-机制1 冷启动保护（gate_ready）：加速比窗非空 且 speedup_attempts >= 3 才开闸
-                                 （intraop_scheduler.cpp:604；前 3 次并行尝试不参与闸门，
+                                 （intraop_scheduler.cpp:794-807；前 3 次并行尝试不参与闸门，
                                    这 3 次只积累样本、不许它们把均值当结论）
    ⑤-机制2 跳过第 1 次冷池唤醒样本：speedup_attempts 计到 1 时不入库
-                                 （intraop_scheduler.cpp:699-709，跳过条件在 :702；
+                                 （intraop_scheduler.cpp:999-1009，跳过条件在 :1003；
                                    进程首次派块要唤醒沉睡的池线程，ms 级样本会把
                                    kMinSpeedup 闸门一击焊死——2026-11-03 合成档 1 个冷
                                    样本 0.577 → 1.079）
@@ -158,19 +174,128 @@ speedup = (work_units × 单线程成本滑窗均值) / 实测并行墙钟(total
   （`conv2d_operator.cpp` 拒绝分支注释）。块路径（`block_hint=0`）与 `gemm_mt` 的
   「二选一」不变量因此仍然成立。
 
-### 5.2 滑窗（四个，长度均为 8）
+### 5.2 滑窗（五个，长度均为 8）
 
 | 窗口 | 内容 | 谁喂 | 位置 |
 |---|---|---|---|
 | `unit_cost[kind]` | **单线程** ns/单位工作量（按算子种类分开） | `intraop_serial_timer` 析构、`feed_work_sample` | `sched_state` |
 | `overhead` | 每次并行调用的派发+收割 ns（`total − max_block`） | `run_intraop_decided` 成功路径、`feed_overhead_sample` | 同上 |
 | `load` | 负载瞬时值 | `note_intraop_decision`（每次决策）、`feed_load_sample` | 同上 |
+| `load_effective` | **T2 新增**：有效负载（削减求稳/恢复求快后的值） | `note_intraop_decision`，**只收 `load_measured==true` 的决策** | 同上 |
 | `speedup[kind]` | 实测加速比（单线程预计/并行墙钟） | `run_intraop_decided` 成功路径、`feed_speedup_sample` | 同上 |
 
-窗口长度 `kWindowSize = 8`（`intraop_scheduler.cpp:43`）：单帧内同类算子出现 1~3 次，
+窗口长度 `kWindowSize = 8`（`intraop_scheduler.cpp:44`）：单帧内同类算子出现 1~3 次，
 8 次既能压住单次抖动（一次被抢占的样本），又能在 2~3 帧内跟上形状变化；比旧 `bitmap_manager`
 的固定 5 次略长，因为样本是「耗时」而非「计数」，方差更大。均值 = 有效样本算术平均，
 定长数组、无动态分配。
+
+> ⚠ **`load_effective` 窗刻意与 `load` 窗分开，不得合并**：`load_mean` 的口径是
+> 「每次决策的瞬时负载」的滑窗尾值，已被 T1 质量轮写进 demo 注释与手册（且 T1 的
+> 「L=λW 自洽性」判读依赖它）。`load_effective` 则**只收 ③ 负载段真的执行过**的决策：
+> `hint_off` / `grain` / `in_pool_task` / `env_off` / `pool_uninit` 这些早期拒绝档压根
+> 没算过有效负载（`load_effective` 结构性为 0），若一并入库会把均值拉成无意义的偏低值
+> ——正是 T1 质量轮点名「正反都不可用」的陷阱。分档依据是 `intraop_decision::load_measured`。
+
+### 5.2.1 T2 超订防线（2026-11-08，方案 §6 T2 扩围）
+
+宽度解耦（每帧声明 = 物理并行度 32）之后，`budget = threads − load_effective` 单独存在
+是**不够**的。两处必须同时改：
+
+**① 预算按在途帧数分摊**（`decide_intraop` ③）
+
+```
+budget = clamp((池线程数 − load_effective) / max(1, 在途帧数), 1, hint)
+         ↑ 顺序：先算差值（负数夹 0）→ 再除 → 再双向 clamp 到 [1, hint]
+```
+
+原式缺这个除法：32 线程机上 `budget ≈ 32 − (1~3) ≈ 29~30`，3 帧在飞 ⇒ 瞬时并发块
+≈ **3×29 ≈ 87 对 32 线程**；块执行器是「提交 + 同步 `tokens[i].get()` 等待」
+（`intraop_parallel.cpp:162-168`），池一饱和等待时间就反噬。加了除法后 3 帧 ⇒ 每帧
+≈10 块 ⇒ 合计 ≈30 ≤ 32。
+
+**★★ `max(1, inflight_frames)` 是 C1 的唯一保命机制，绝不可省 ★★**
+
+`inference_engine.cpp:517` 给 **V1 也声明了 hw 宽度的 intra-op 提示**（hint=32 > 1），
+所以 V1 的 conv2d / pooling / concat **同样会进 `decide_intraop`**、同样会读写
+`g_inflight_blocks`。但 V1 的 worker 是普通 `std::thread`（`inference_engine.cpp:154`），
+**从未注入帧上下文** ⇒ `frame_context_inflight() == 0`。`max(1, 0) == 1` 让除数退化为 1，
+V1 的预算式逐字退化为 T2 之前的形式。省掉它就是「除以 0」或行为漂移，V1 当场破 C1。
+（单测 `idle_load_recovers_immediately_from_instant` 的 `idle` 档直接断言
+`inflight_frames==0 ⇒ width_budget == min(threads, hint)`，把这条保险钉死。）
+
+**口径定死：除数是「含自己」的在途帧数**
+
+`current_load()` 用的是 `other_frames = frames − 1`（「第 1 帧自身不算负载」，`:372-379`），
+而 `frame_context_inflight()` 返回的 `t_inflight_frames` 是**含自己**的原值。3 帧在飞时
+取 2 还是 3，直接决定约 45 块还是约 30 块。**选定：除法用含自己的原值（除 3）**。理由：
+
+- 除法的语义是「本帧可用的线程份额」= 池线程数 / **共享这个池的帧数**；自己当然也是
+  共享者之一，分母含自己才不超订（3 帧 ⇒ 每帧 ≈10 块 ⇒ 合计 ≈30 ≤ 32）；
+- 若用 `frames − 1`（3 帧 ⇒ 除 2 ⇒ 每帧 ≈15 块 ⇒ 合计 ≈45 > 32），超订依旧存在，
+  防线形同虚设——那正是本次扩围要消灭的 87 块形态的等比缩小版。
+
+`other_frames` 的口径属于 `current_load()`（负载**求和**：我自己不算别人的负载），
+两者语义不同、各管一段，**不得互相套用**。
+
+**② 决策前预留 + 原子硬门**（`decide_intraop` ⑦ + `run_intraop_decided`）
+
+旧时序（**T2 之前的形态，现已不存在**）：`decide_intraop:489` **先**读 `current_load()`，而
+「已占块数」的累加发生在 `run_intraop_decided` 的 `g_inflight_blocks.fetch_add(dispatched)`
+（T2 之前的 `:664-665`）——**在决策返回之后**。多帧几乎同时决策时，每帧读到的在飞块数都
+不含其它帧刚要派的块 ⇒ 竞态闭合不了。
+> ⚠ 引用纪律：上面的 `:664-665` 是 **T2 之前**的行号，那两行 `fetch_add` 已被 T2 的
+> 「决策前预留 + 原子硬门」取代，**现在代码里不存在**。当前的累加点只有
+> `reserve_inflight_blocks`（`intraop_scheduler.cpp:286-305`，CAS 内在 cap 内），调用点在
+> `decide_intraop` ⑦（`:823-881`）；`run_intraop_decided` 里**只有回收、没有累加**
+> （`:959-968`）。本段保留旧时序只为记录「为什么必须把预留提到决策返回之前」。
+
+> ★ **本轮实测踩到的第二个坑（比预期更狠，必须记下来）**：只做「提前预留」**仍然会超订**。
+> 首次实现（无条件 `fetch_add(blocks-1)`）在 `--graphs synthetic` 档实测
+> **`peak_inflight_blocks=37 > pool_threads=32`（oversubscribed=1）**，连跑 3 次都是 37。
+> 根因是 ③ 读负载与 ⑦ 预留之间仍有 **TOCTOU 窗口**：两个线程可以都读到「池还很空」、
+> 各自算出 ≈31 块，然后先后占用 ⇒ 合计溢出。**把「读+预留」序列化也救不了**——
+> 负载是决策的**先验**，预算是用旧负载算出来的，两个决策在时间上重叠时必然都以为自己独占。
+> 结论：光把「记账时机」前移**不足以**闭合竞态，必须把裁决从「决策前的估值」换成
+> 「预留时的原子事实」。
+
+故 ⑦ 不是无条件占用，而是走 `reserve_inflight_blocks(want, cap)`：在 CAS 循环里
+「读当前占用 → 算剩余额度 → 只占得下多少就占多少」。
+
+| 位置 | 动作 |
+|------|------|
+| `decide_intraop` ⓪（入口，读 `current_load()` 之前，`:646-650`） | 结清本线程上一笔「只 decide 没 run」的预留（`take_pending_reservation()`） |
+| `decide_intraop` ⑦（**唯一的预留点**，所有闸门都过了之后、返回前，`:823-881`） | `reserve_inflight_blocks(blocks−1, 池线程数−1)`：**原子**拿额度；`blocks` 按实际拿到的额度**收缩**；一块都拿不到 ⇒ `blocks=1` + `reject=load_saturated`（退回真单线程，不硬占） |
+| `run_intraop_decided` 早退分支（`!fn \|\| !d.parallel()`，`:900-911`） | **必须回收**预留（否则永久泄漏，见下） |
+| `run_intraop_decided` 正常分支（**T2 修复轮 P1-1 改**，`:959-968`） | 取回预留（`pending`）；`dispatched = d.blocks − 1`；**只回收真实占过的部分**：`keep = min(pending, dispatched)`、`surplus = pending − keep`；`surplus` **派发前**退回（`:963`）、`keep` **派发后**退回（`:967`）。净回收 ≡ `pending`。**绝不扩张** |
+| `sub_inflight_blocks`（下溢保护，`:323-347`） | CAS 内钳位 `next = max(0, cur − n)`；Release 只钳位，debug 构建对真失衡 `assert` 暴露 |
+
+> **T2 修复轮（P1-1）：为什么「回收量 = pending 而不是 dispatched」是必须的**
+> 修复前这里无条件 `g_inflight_blocks -= dispatched`，把「决策**要派**的块数」错当成
+> 「计数器**真实加过**的块数」。二者在 `decide_intraop` ②b `nominal_width_context()` 分支
+> （`MYLIB_INTRAOP=0` 故障回退 / 池未初始化）不等 —— 该分支**不预留就返回 `blocks ≥ 2`**
+> ⇒ run 走正常分支、无条件回收 ⇒ 计数器负向漂移。实跑证据见 §6.4（修复前/后对照）。
+> 只写 `sub(keep)` 还会漏掉另一半（`pending > dispatched` 时 `surplus` 永久泄漏），
+> 故两笔在同一处一次算清：`keep + surplus ≡ pending`。
+
+**`cap = 池线程数 − 1`**：块 0 由调用线程跑（work-sharing，不占池线程），留出这份余量后
+「在飞块 + 各调用线程自己那块」才真正 ≤ 池线程数。
+
+**hard gate 的效果（实测）**：同一个 synthetic 档从 `peak=37 / oversubscribed=1` 变为
+`peak=31 / oversubscribed=0`，连跑 3 次稳定；office@320 档 `peak=30~31 / oversubscribed=0`。
+⇒ `peak_inflight_blocks ≤ 池线程数` 从「希望估值够准」变成**结构性保证**，C6 可直接断言。
+
+**只累加 `blocks − 1`**：块 0 由调用线程自己干（work-sharing），不占池线程。
+
+**为什么必须有 `t_reserved_blocks` 这条线程局部兜底**：预留发生在 decide 返回前，
+但 `run_intraop_decided` 只在 `blocks >= 2` 的分支被调用。「只 decide 不 run」的路径
+（测试、诊断、调用方临时改走单线程）如果不管，计数器会被顶到天上，后续所有帧的
+`current_load()` 被永久抬高、budget 被永久压低（表现为「跑一阵之后莫名不再并行」）。
+两道保险：① `run_intraop_decided` 早退分支显式回收；② `decide_intraop` 入口冲掉上一笔。
+
+**明确不预留的路径**（全部在上面的闸门里 `blocks=1` 早退）：
+`hint_off` / `grain`（work<=0 或 total_units<2）/ `in_pool_task` / `env_off` / `pool_uninit`
+/ `load_saturated` 或 `grain`（blocks<2）/ `probe` / `not_worthwhile`（加速比闸门与收益闸门）。
+这些一处都不 `fetch_add`。
 
 ### 5.3 常量取值与理由（`intraop_scheduler.cpp`，手册与测试同源）
 
@@ -192,7 +317,7 @@ speedup = (work_units × 单线程成本滑窗均值) / 实测并行墙钟(total
 | 1 | `hint_off` | hint <= 1（V1 / 训练链 / 未声明 num_subtasks） | `decide` ①（防御；算子侧已跳过） |
 | 2 | `env_off` | `MYLIB_INTRAOP=0` 故障回退 | 名义宽度 → 块执行器回记 |
 | 3 | `pool_uninit` | 线程池未初始化 | 同上 |
-| 4 | `in_pool_task` | 池任务上下文：并行会过载/死锁 ⇒ **宽度判 1** | `decide` ②a（`intraop_scheduler.cpp:514-520`；T4d 修复轮起决策层直接判 blocks=1、回原单线程路径，**不再**给名义宽度交块执行器回记；90s 看门狗用例钉死） |
+| 4 | `in_pool_task` | 池任务上下文：并行会过载/死锁 ⇒ **宽度判 1** | `decide` ②a（`intraop_scheduler.cpp:677-683`；T4d 修复轮起决策层直接判 blocks=1、回原单线程路径，**不再**给名义宽度交块执行器回记；90s 看门狗用例钉死） |
 | 5 | `grain` | 切不出 ≥2 块（每块不足 `min_block_work_ns`） | `decide` ④ |
 | 6 | `load_saturated` | 负载把预算压到 1 条线程 | `decide` ④ |
 | 7 | `not_worthwhile` | 收益闸门不通过，**或**实测加速比 < `kMinSpeedup` | `decide` ⑤/⑥ |
@@ -223,17 +348,33 @@ speedup = (work_units × 单线程成本滑窗均值) / 实测并行墙钟(total
 回落时直接用瞬时值（宽度立刻还回去）。**负载只压缩预算、不改任何算式**；RAII 作用域结束
 即恢复，不跨池等待、不碰 `op_guards_[i] → router_m` 锁序。
 
+> T2 起预算还要**除以在途帧数**（`max(1, 在途帧数)`），见 §5.2.1。负载与帧数两者是
+> 两个独立维度：负载答「池已经被别人占了多少」，帧数答「和我共享这个池的帧有几个」。
+
 ### 5.6 观测面
 
 `get_intraop_sched_stats()` 返回：`decisions / parallel_calls / rejected_calls /
 rejected_degraded`、`reject_reason[9]`、`peak_blocks / peak_width_budget`、
-四个滑窗的均值与样本数（`unit_cost_ns[3]`、`overhead_ns`、`load_mean/load_instant`、
+**`peak_inflight_blocks`（T2）**、
+五个滑窗的均值与样本数（`unit_cost_ns[3]`、`overhead_ns`、`load_mean/load_instant`、
+**`load_effective_mean / load_effective_peak / load_effective_samples`（T2）**、
 `speedup_mean[3]`）、最近一次决策（`last_reject/last_work_units/last_blocks/
-last_serial_ns/last_save_ns/last_overhead_ns`）。
+last_serial_ns/last_save_ns/last_overhead_ns`），以及
+**按在途上下文分档的负载峰值 `load_peak_by_inflight[4]` / `load_samples_by_inflight[4]`（T2）**。
+
+**T2 新增字段的判读要点**：
+
+| 字段 | 是什么 | 怎么用（**以及怎么不要用**） |
+|------|--------|------------------------------|
+| `peak_inflight_blocks` | 决策前预留 + 执行期补差额共同维护的 `g_inflight_blocks` **峰值** | **C6 的真判据**：`≤ pool_threads()` 才算没超订。与 `peak_blocks` 的区别：后者只是**单次决策**给出的块数，只能证明「被 hint 截断」，证明不了「多帧叠加后总量是否溢出」 |
+| `load_effective_mean` | `load_effective` 独立滑窗的**尾值均值**（末 8 次「执行过负载段」的决策） | 参考值。**不要**拿它判 C6：它同样是滑窗尾值、非稳态，且 32 线程机上太容易满足（budget≈29 也算「压低」）。T1 质量轮已明确「正反都不可用」 |
+| `load_effective_peak` | 有效负载峰值 | 与 `peak_inflight_blocks` 配合看「预算真的被压下去过」 |
+| `load_peak_by_inflight[b]` | 分档（b = min(在途帧数,3)；0 档 = 无帧上下文）的负载峰值 | 回答「负载**是否真的随在途帧数上升**」。**实测口径（T2 修复轮，2026-11-08，office@320 与 @640 各一次，`--tiers intraop` 单档）**：0 档 0.00（n=0）、在途1 档 1.00（n=4356）、在途2 档 0.00（**n=0**）、在途3+ 档 0.00（**n=0**）——**非 0 样本只出现在本档真实产生的在途档位**。⚠ 判读纪律：intraop 成对档两臂都在途 1 ⇒ 2/3+ 档**结构性 n=0**，那三列必须是 0.00；要看多帧档必须跑 `--tiers real`（在途 3）或 demo V2。修复前的 `2 档 3.00 / 3+ 档 7.00~8.00` 是**跨档污染的产物**（P2-1：进程累计值混入了其它档的决策），已作废，勿再引用其数值 |
 
 与 T4b 的 `get_intraop_op_stats(kind)`（块执行器：`parallel_calls/fallback_calls/
 fallback_in_pool/peak_blocks`）**并存**，互不冲突。基准在 intraop 成对档末尾打印
-`[BENCH-INTRAOP-SCHED] …`（`bench_inference_v1v2.cpp` run_intraop_tier 尾部）。
+`[BENCH-INTRAOP-SCHED] …` 与 **`[BENCH-INTRAOP-FLIGHT] …`（T2 新增：超订判据行）**
+（`bench_inference_v1v2.cpp` run_intraop_tier 尾部）。
 
 ### 5.7 `MYLIB_INTRAOP_TUNE` 标定实验
 
@@ -263,7 +404,8 @@ hardware_concurrency()`、`allow_expand=true`、`max = 2×core`；本机 bench �
 用例钉死；**决策器层**（T4d 修复轮 2026-11-05 起）在 `decide_intraop` ②a 就把池内判成
 blocks=1，生产路径因此根本不再进这条执行器分支（见 §6.5）。
 
-**宽度怎么定**：`width_budget = clamp(core_threads − load_effective, 1, hint)`，
+**宽度怎么定**：`width_budget = clamp((core_threads − load_effective) / max(1, 在途帧数), 1, hint)`
+（T2 起加了除以在途帧数这一项，见 §5.2.1），
 `blocks = min(grain, total_units, width_budget, hint)`。所以：
 
 | 场景 | 行为 |
@@ -282,15 +424,29 @@ blocks=1，生产路径因此根本不再进这条执行器分支（见 §6.5）
 ### 6.1 单元测试
 
 `tests/ai/neural_network/test_intraop_scheduler.cpp`（ctest 目标 `test_intraop_scheduler`，
-**9/9 PASSED**），覆盖：
+**9/9 PASSED**；其中 `three_ops_bit_exact_through_decision_path` 在 T2 初次跑时曾红，
+经基线复编确认属**改动前既有**的时序敏感失败，**但仍偶发**——见本节末注），覆盖：
 
 | 用例 | 断言要点 |
 |---|---|
 | `decide_fields_and_stats_are_observable` | feed 后 `serial_ns/grain/budget/blocks/save/reject` 逐项可复现；`note` 后 `decisions/last_*/peak_*` 计数正确；`decide` 只读不记账 |
 | `small_work_is_rejected_as_grain_or_not_worthwhile` | @160 量级小 work ⇒ `grain`；开销 1 ms ⇒ `not_worthwhile`（save ≤ safety×overhead）；负载压满 ⇒ `load_saturated`；三档 `reject_reason` 计数各自 +1 |
 | `default_tuning_decision_distribution_on_t4b_shapes` | T4b 那批形状在常量等值样本下的 serial/grain/budget/save/reject 分布打印（手册数字来源） |
-| `high_load_compresses_width_budget` | `feed_load_sample(9)` 路径与 `set_frame_context(inflight>1)` 路径都把 budget 从 `threads` 压到 `threads−9`，`peak_width_budget` 留证 |
-| `idle_load_recovers_immediately_from_instant` | 窗口均值仍 2 但瞬时回落 0 ⇒ `load_effective=0`、budget 立刻恢复；尖峰时按 `ceil(mean)` 削减 |
+| `high_load_compresses_width_budget` | `feed_load_sample(9)` 与 `set_frame_context(inflight>1)` 两条路径都压低 budget；**T2 起断言改用 `expect_budget(threads, effective, hint, 在途帧数)` 镜像式**（在途 4 帧 ⇒ 除 4、在途 6 帧 ⇒ 除 6），`peak_width_budget` 留证 |
+| `idle_load_recovers_immediately_from_instant` | 窗口均值仍 2 但瞬时回落 0 ⇒ `load_effective=0`、budget 立刻恢复；尖峰时按 `ceil(mean)` 削减。**T2 新增：`idle` 档断言 `inflight_frames==0 ⇒ width_budget == min(threads, hint)`**，把 C1 的 `max(1,…)` 保险钉死 |
+
+> **关于 `three_ops_bit_exact_through_decision_path`（既有时序敏感 flaky，**待 T6 复核**）**：
+> 该用例的 `pooling` 分支偶发失败（`intraop_op_stats.pooling.parallel_calls > 0` 不满足），
+> 属**改动前既有**的时序敏感失败——用 `git stash` 回到基线复编后同样复现（1 failed）。
+>
+> ⚠ **口径更正（T2 修复轮，质量轮实跑推翻旧结论）**：本节此前写「T2 最终版连跑多次为
+> 9/9 PASSED」，**该表述已被证伪**——质量轮 14 连跑得 **3 次红（≈21% 失败率）**。
+> 正确口径：它是**真实存在的既有 flaky**，不是「已恢复绿」。本修复轮单跑 1 次为 9/9，
+> 但**不构成稳定性证据**。**已登记「待 T6 复核」**：T6 须以「N 连跑 × 失败率」的形式
+> 给出结论，不得再用单次或少量连跑充当绿证。
+>
+> 若日后复现，先按既有 flaky 排查，不要归因到预算式或预留时序（本模块的确定性断言在
+> `decide_fields_*` / `high_load_compresses_width_budget` / `idle_load_recovers_*` 三处，均稳定）。
 | `hint_le_1_is_not_counted` | hint 0/1 与默认 `sched` 的 `decisions` 恒 0；hint=8 后 ≥1（V1 零开销面，C1） |
 | `in_pool_task_degenerates_and_never_deadlocks` | 池任务内 hint=8：结果与单线程一致（≤1e-5）、决策层 `rejected_calls>0` + `reject_reason[in_pool_task]>0` + **`rejected_degraded==0`**、块执行器 **`fallback_in_pool==0`** / `parallel_calls==0`（根本没要求切块）；90s 看门狗。断言为 T4d 修复轮（②a 语义）改写：修前是「名义宽度 → 执行器回记」的 `rejected_degraded>0` + `fallback_in_pool>0`，执行器层防线改由 T4b T4 用例直调 `run_intraop_blocks` 钉死 |
 | `three_ops_bit_exact_through_decision_path` | conv2d / pooling(max+avg) / concat 各若干形状，喂样本强制并行后与 hint=1 **memcmp 逐位一致**（22 次对拍、非逐位档数 0），且 `parallel_calls>0`、`peak_blocks≥2` |
@@ -352,7 +508,7 @@ rej_not_worth=1020`；合成 `decisions=368 / parallel_calls=321 / rej_not_worth
 
 ### 6.5 T4d 修复轮：池内第一道闸（2026-11-05）
 
-**机制修正**：bench 的 V1 臂帧走**池任务**（`async_parallel_engine.cpp:204-207`；V1 `supports_concurrent_predict()==false` ⇒ `dedicated_driver_==false`）⇒ 修前 `decide_intraop` ② 的名义宽度分支（旧 `intraop_scheduler.cpp:498-507`，判据 `nominal_width_context`）在池内直接给 `min(hint, unit_cap)` 块，绕过 ③ 负载 / ④ grain / ⑤ 探针与加速比 / ⑥ 收益全部价值闸门 ⇒ 块执行器在池内**单线程内联切块**（`intraop_parallel.cpp:116-126`，不提交、不等待，但把块体切成 N 段顺序跑完，只有切块开销没有并行收益）⇒ bench official@160 V1 臂 **6.94→5.15 fps（−25.8%）、p50 145.77→196.6 ms（+35%）**（2026-11-05 真二进制实测，两跑自重复 ≤0.12%）。修复 = ②a（`intraop_scheduler.cpp:503-520`）：池内（且 env 开）直接 `blocks=1、width_budget=1、reject=in_pool_task`，调用方走拒绝分支回**原单线程路径**；`nominal_width_context`（`:263-266`）只剩 env 关闭 / 池未初始化两条（②b，行为保持原样）。
+**机制修正**：bench 的 V1 臂帧走**池任务**（`async_parallel_engine.cpp:204-207`；V1 `supports_concurrent_predict()==false` ⇒ `dedicated_driver_==false`）⇒ 修前 `decide_intraop` ② 的名义宽度分支（旧 `intraop_scheduler.cpp:498-507`，判据 `nominal_width_context`）在池内直接给 `min(hint, unit_cap)` 块，绕过 ③ 负载 / ④ grain / ⑤ 探针与加速比 / ⑥ 收益全部价值闸门 ⇒ 块执行器在池内**单线程内联切块**（`intraop_parallel.cpp:116-126`，不提交、不等待，但把块体切成 N 段顺序跑完，只有切块开销没有并行收益）⇒ bench official@160 V1 臂 **6.94→5.15 fps（−25.8%）、p50 145.77→196.6 ms（+35%）**（2026-11-05 真二进制实测，两跑自重复 ≤0.12%）。修复 = ②a（`intraop_scheduler.cpp:677-683`）：池内（且 env 开）直接 `blocks=1、width_budget=1、reject=in_pool_task`，调用方走拒绝分支回**原单线程路径**；`nominal_width_context`（`:398-401`）只剩 env 关闭 / 池未初始化两条（②b，行为保持原样）。
 
 **考古结论**：`nominal_width_context` 由 T4c（提交 `eb0b85f8`，2026-11-04）随决策器一起引入，原注释自述「退化上下文……不做收益判定，直接给名义宽度，由块执行器 `run_intraop_blocks` 如实分类（fallback_in_pool / env_off / pool_uninit）」——**纯粹为观测归因服务**；不存在「帧线程预决策后把宽度移交池内执行」的正当用途（`decide_intraop` 与 `run_intraop_decided` 由算子在**同一线程**成对调用，无跨线程移交面）。头文件 `intraop_reject::in_pool_task` 的契约自 T4c 起就写着「并行会过载/死锁 ⇒ **宽度判 1**」（`intraop_scheduler.h` 枚举注释），名义宽度实现与自家文档相悖 ⇒ 本次修复是**契约回归**，不是语义变更。
 
@@ -361,6 +517,83 @@ rej_not_worth=1020`；合成 `decisions=368 / parallel_calls=321 / rej_not_worth
 **边界（明确不改）**：池内绝不「提交+等待」的死锁防线留在块执行器（服务直接调用方与 T4 直调面）；env 关闭 / 池未初始化名义宽度保持原样（不在量测面内、无实测退步证据）；锁序、conv2d `block_hint=0` 与 gemm_mt 二选一、V2 帧线程真决策路径不变。**V2 池内节点**（帧内 inter-op 投池的节点，hint=声明值）修后同样在池内判 `blocks=1` ⇒ 走算子原单线程路径（修前是名义宽度内联块体）；两者都是单线程，修后与 V1 语义锚点同路径，`test_parallel_inference` t3/t6/t7 与 ctest 8 目标全绿。
 
 **验证与读数**：ctest 8 目标精确锚定 100%（2026-11-05 两次留档，`[PASSED]` 9/15/9/5/8/17）；A/B 硬门读数（带日期负载）见 `docs/开发手册/ai/neural_network/inference/inference_engine.md` §5.7「机制修正与 A/B 硬门」小节。
+
+### 6.6 T2 修复轮：在飞块计数器负向漂移（P1-1，2026-11-08）
+
+**缺陷**：`run_intraop_decided` 无条件 `g_inflight_blocks -= dispatched`，把「决策**要派**
+的块数」当成「计数器**真实加过**的块数」。`decide_intraop` ②b `nominal_width_context()`
+分支（`MYLIB_INTRAOP=0` 故障回退 / 池未初始化）**不预留就返回 `blocks ≥ 2`** ⇒ run 走正常
+分支无条件回收 ⇒ 计数器负向漂移。
+
+**实跑前后对照**（同机同期；`--graphs synthetic --tiers intraop --frames 30
+--latency-frames 30 --rounds 1 --warmup 12 --round-warmup 6 --input-hw 320`）：
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| `load_instant`（`[BENCH-INTRAOP-SCHED]` 行） | **−24304**（质量轮记录为 −10192，同缺陷不同帧数） | **0** |
+| `load_instant==0` 判读 | 巨额负值：负载信号完全失真 | 达标（C6 的 P1-1 验收项） |
+| `load_mean`（clamp 后入窗） | 0.00（被负值系统性拉低） | 1.00 |
+| `peak_inflight_blocks` | 0（负漂移下永不记录真实占用） | 0（本档 env 关闭，无并行为预期值） |
+
+**正常路径不受影响（回归证据）**：`--graphs office --tiers intraop --input-hw 320/640`
+修复后 `peak_inflight_blocks=30`、`cap_inflight=31`、`oversubscribed=0`，与修复前
+（30~31）一致；`test_intraop_scheduler` 9/9。
+
+**改法与位置**：`run_intraop_decided`（`:959-968`）改为
+`keep = min(pending, dispatched)`、`surplus = pending − keep`，`surplus` 派发前退回
+（`:963`）、`keep` 派发后退回（`:967`），净回收 ≡ `pending`；`sub_inflight_blocks`
+（`:323-347`）加 CAS 钳位（`next = max(0, cur − n)`）+ debug `assert`。
+
+**危害链（为什么必须修，不只是「数值难看」）**：① `current_load()` 直接吃负值 ⇒ 负载
+信号失真；② `reserve_inflight_blocks` 的 `room = cap − cur` 被负值放大 ⇒ **CAS 硬门失效**
+（一次可发出超过池线程数的额度）；③ 进程级计数器跨模式残留。
+
+### 6.7 T2 修复轮：bench 侧两处口径缺陷（P1-2 / P2-1，2026-11-08）
+
+| 编号 | 缺陷 | 改法（`bench_inference_v1v2.cpp`） |
+|---|---|---|
+| P1-2 | `oversubscribed` 判据用 `peak > pool_threads`（分母 32），而硬门 `cap = threads−1 = 31` ⇒ `peak ≤ 31 < 32` 恒成立 ⇒ **指示器永不报警**（结构性恒 0） | 打印 `cap_inflight`；判据改 `peak > cap_inflight`；保留旧判据为 `oversubscribed_vs_threads`（对照）；新增 `selftest_new_at_cap_plus1/selftest_old_at_cap_plus1`（同一表达式代入 `cap+1`，期望 1/0）+ 非结构性证据 `peak_concurrent_frames` / `demand_frames_x_blocks` / `demand_vs_pool` |
+| P2-1 | `get_intraop_sched_stats()` 是**进程累计**，全文件无 `reset_intraop_sched_stats()` 调用 ⇒ 多图/多档同进程运行时本档数字混入其它档的全部决策（质量轮实跑 `inflight2` 档得 16.00，而本档物理上只在途 1） | `run_intraop_tier` 开头 `core::reset_intraop_sched_stats()`（理由见下） |
+
+**P2-1 选「复位」而非「改标签」的理由**：① 本档要回答「这个图这个档这两臂」，
+累计值连 `speedup_mean[kind]` / `unit_cost_ns[kind]` 都被污染，判读价值近零，改标签只是
+把坏数据标注得更诚实；② 复位只清三个性能滑窗与统计计数，本档是 tiers 循环语义上的最后一档、
+两臂均已跑完，**不损害后续档**；即便用户把 intraop 放中间，代价也只是后续档重新冷启动学习
+（探针 1 次/算子 + 滑窗重填，由预热帧吸收），不会导致功能错误；③ 不改变任何断言阈值（C2）。
+
+### 6.8 T8 / S1-b：与 continuation 执行器的两处接口（2026-11-10）
+
+本轮**没有改动**决策模型本身（①②③④⑤⑥ 六道闸一字未改，`budget /= inflight_div` 原样
+保留在 `:745`），只新增两个**只读/可选**接口，让 continuation 执行器能与同步执行器共用
+同一个池而不互相挤占：
+
+| 新增 | 位置 | 语义与理由 |
+|---|---|---|
+| `decide_intraop(desc, bool reserve_quota = true)` | `intraop_scheduler.cpp:639`（旁路在 `:848-859`） | 缺省 `true` = 历史上唯一语义（同步执行器 `run_intraop_decided` 依赖 ⑦ 的原子预留）。传 `false` 时**只跳过 ⑦ 的记账动作**，①②③④⑤⑥ 全部照跑 ⇒ 决策判据不变、`reserved_blocks` 恒 0。continuation 的 conv2d 走 `false`：它的额度由 `core::acquire_continuation_blocks`（弹性份额 + 总量闸）统一发放。若两处都预留，两套账会各自以为有空间 ⇒ 合计超订，进而打破「恒有 worker 空闲 ⇒ 不扩容到 64 线程」的结构性前提。 |
+| `int intraop_inflight_blocks()` | `intraop_scheduler.cpp:1123-1125` | 只读出口，返回 `g_inflight_blocks`（同步路径已预留、未回收的块数）。continuation 的弹性份额把它从 `room` 里**扣掉**：V2 一帧里叶子 conv2d 走 continuation、复合算子（c2f/sppf）内部的 conv 仍走本模块的同步执行器，两条路径共用同一个 `runtime::thread_pool`，只扣自己那一半会超订。无锁 `relaxed` 读，不改变任何决策语义。 |
+
+> ⚠ **行号归因更正（T8/S1-b r2 修复轮，2026-11-11）**：本表上一版把上面两行的行号
+> （旁路 `intraop_scheduler.cpp:836-843`、只读出口 `intraop_scheduler.cpp:1085-1088`）
+> 当作「**既有**漂移」登记，这是**归因错误**。`git diff` 证明这两个锚点都在本轮改动的
+> **+ 侧**（新增行，`HEAD` 里 `decide_intraop` 还没有 `reserve_quota` 形参）， поэтому它们
+> **不是历史遗留**，而是**本轮新引入**的错锚点：本轮在 ⑦ 段落里插入了大量注释与
+> `reserve_quota` 旁路（`git diff -U0` 的 `@@ -627,2 +823,57 @@` 块，净 +55 行），
+> 使该行之后的所有行号整体下移；写表时沿用了插入前的旧估算 ⇒ 一开始就对不上。
+> 现按 2026-11-11 脚本实测改为 `intraop_scheduler.cpp:848-859`（旁路 `if` 块）与
+> `intraop_scheduler.cpp:1123-1125`（只读出口函数体），并如实记为「**本轮新引入并已修正**」，
+> 不再称作既有漂移。
+> 注意性质不同的一条：§5.2.1 的 `:664-665` 是**如实的历史标注**（正文已就地声明「那是
+> T2 之前的行号、现在代码里不存在」），属引用纪律的正常用法，不在本次更正之列。
+
+**C1 零开销面不变**：两个接口都只在 `hint > 1` 时才被触及。V1 / 训练链 / 未声明
+`num_subtasks` 的调用根本不进 `decide_intraop`，也不查 `intraop_inflight_blocks()`。
+
+**跨帧公平的除法口径**（澄清一个易混点）：T8 的弹性份额除数是
+`g_parallel_sections`（**真正处于并行段**的帧数），**不是**本模块的
+`frame_context_inflight()`（在途帧数）。后者会把正在串行的帧也计入分母，正是
+`F×(32/F)=32` 守恒、`R(F)→1.0` 的形式化原因（方案 §6.5「等额除法抵消收益」）。
+本模块 `:745` 的 `budget /= inflight_div` 属于**同步**路径，方案已裁定保留（由
+`reserve_inflight_blocks` 的 CAS 硬门独立保证 C6），本轮未动。
 
 ## 7. 常见问题
 

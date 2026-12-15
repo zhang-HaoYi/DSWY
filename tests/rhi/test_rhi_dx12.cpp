@@ -8,6 +8,7 @@
 #include "rhi/compute_shader.h"
 #include "rhi/backend_registry.h"
 #include "rhi/directx12/dx12_shader.h"
+#include "rhi/directx12/dx12_backend.h"   // dx12_features 特性表（一致性断言基准）
 #include "message/print.hpp"
 
 #include <cmath>
@@ -393,6 +394,51 @@ void main(uint3 tid : SV_DispatchThreadID) {
     if (found) {
         DEBUG_EXPECT_EQ(found->binding, 2u);
     }
+}
+
+// ==============================================================================
+// 测试：supports_feature 与 dx12_features 特性表逐项一致（方案 C14 诚实口径）
+// 基准 = rhi::directx12::get_dx12_features()（特性表是唯一基准，不许反向改表）。
+// 遍历表全部字段断言 supports_feature(f) == 表值；表外字符串一律 false。
+// 本用例是 dx12_device.h 镜像实现与 dx12_backend.h 特性表的防漂移守卫。
+// ==============================================================================
+DEBUG_TEST_F(dx12_compute_fixture, supports_feature_matches_dx12_features_table) {
+    const auto table = rhi::directx12::get_dx12_features();
+
+    struct feature_expect {
+        const char* name;
+        bool        table_value;
+    };
+    // 逐字段列出 dx12_features 的全部 10 个字段（与 dx12_backend.h:21-32 对应）
+    const feature_expect expected[] = {
+        {"compute_shader",              table.compute_shader},
+        {"tessellation",                table.tessellation},
+        {"geometry_shader",             table.geometry_shader},
+        {"raytracing",                  table.raytracing},
+        {"mesh_shader",                 table.mesh_shader},
+        {"variable_rate_shading",       table.variable_rate_shading},
+        {"sampler_feedback",            table.sampler_feedback},
+        {"conservative_rasterization",  table.conservative_rasterization},
+        {"tiled_resources",             table.tiled_resources},
+        {"root_signature_version_1_1",  table.root_signature_version_1_1},
+    };
+
+    for (const auto& e : expected) {
+        const bool actual = device_->supports_feature(e.name);
+        if (actual != e.table_value) {
+            // 失败时打印具体漂移项（宏只记录表达式与文件行号）
+            std::cout << "[supports_feature 表不一致] feature=" << e.name
+                      << " 表值=" << e.table_value
+                      << " 实际=" << actual << std::endl;
+        }
+        DEBUG_EXPECT_EQ(actual, e.table_value);
+    }
+
+    // 表外 feature 一律 false（不虚报未知能力）
+    DEBUG_EXPECT_FALSE(device_->supports_feature(""));
+    DEBUG_EXPECT_FALSE(device_->supports_feature("compute"));
+    DEBUG_EXPECT_FALSE(device_->supports_feature("no_such_feature"));
+    DEBUG_EXPECT_FALSE(device_->supports_feature("variable_rate_shading_v2"));
 }
 
 // ==============================================================================

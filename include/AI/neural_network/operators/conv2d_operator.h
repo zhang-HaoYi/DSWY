@@ -12,13 +12,19 @@
 
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/core/intraop_parallel.h"   // intraop_block_fn / intraop_op_kind
 #include "AI/neural_network/basic/parameter.h"
 #include "AI/neural_network/gpu/gpu_operator.h"
 
+#include <memory>
 #include <vector>
 #include <random>
 
 namespace AI::neural_network::operators {
+
+// T8 / S1-b：conv2d continuation 的**不透明**前向句柄（定义在 .cpp）。
+// 只有本算子能构造/解读它；调用方按下面的自由函数取「块数 / 块体 / 保活 / 失败旗标」。
+class Conv2dAsyncForward;
 
 // 卷积算子（正方形卷积核，具备 GPU 快路径）
 class Conv2dOperator : public OperatorBase, public gpu::GpuOperator {
@@ -37,6 +43,33 @@ public:
 
     // 前向传播：im2col -> gemm -> +bias
     mylib::result<Tensor> forward(const Tensor& input) override;
+
+    // ==========================================================================
+    // T8 / S1-b：continuation 前向（**新增入口**，`forward()` 一行不改）
+    // ==========================================================================
+    // 为什么必须是独立入口而不拆 `forward()`（方案 §6.6 F1）：`C2fOperator::run_chain`
+    // 是 `result = op->forward(result.value())` 逐个子算子串行调用并**立即使用返回值**，
+    // `SPPFOperator::forward` 同理。若 `forward()` 返回「未算完」，复合算子立刻读到
+    // 未写完的 Tensor。而 V2 图里 conv2d 的绝大多数调用恰恰来自复合算子 ⇒ continuation
+    // 只能给「叶子算子、值直接进 router」的形态用。
+    // 附带的结构性好处：V1 与复合算子**物理上走不到**新代码 ⇒ C1 位级不变不是纪律，
+    // 是结构保证，不需要任何 flag。
+    //
+    // 两段式契约：
+    //   · `begin_forward_async(input)`：在**持本算子守卫**的线程上调用。它做形状校验、
+    //     按负载/规模决策器定块数、并把「序」所需的一切（输入、col 缓冲、输出缓冲的所有权）
+    //     从算子成员里 **move 进返回的句柄**。返回 nullptr ⇒ 调用方走原 `forward()`
+    //     （单线程/复合算子/V1 语义完全不变）。
+    //   · 块体跑完后调 `finish_forward_async(handle)`：把输出缓冲 move 回一个 Tensor 返回，
+    //     并把 col 缓冲**归还到算子的空缓冲复用链**（见 .cpp 的 kColPoolMax 注释）。
+    //
+    // @note `begin_forward_async` 用的决策不预留同步执行器的在飞额度
+    //       （`decide_intraop(desc, /*reserve_quota=*/false)`），额度由 continuation 的
+    //       弹性份额统一发放 —— 否则两套账会互相挤占同一批池线程。
+    std::shared_ptr<Conv2dAsyncForward> begin_forward_async(const Tensor& input);
+
+    // 收：输出 Tensor（失败时 !ok() 且 message 说明原因）。
+    mylib::result<Tensor> finish_forward_async(std::shared_ptr<Conv2dAsyncForward> handle);
 
     // 反向传播：计算 dw/db，col2im 回传 dx
     mylib::result<Tensor> backward(const Tensor& grad_output) override;
@@ -134,6 +167,16 @@ private:
     // 基于 cached_input_（非空）重建 im2col 列缓存 cached_col_（越界防护：空输入不填充）
     void build_cached_col_();
 
+    // T8 / S1-b：空 col 缓冲复用链（continuation 下「一算子一份缓存」不变量被打破：
+    // 帧 A 的块还在池里跑时，帧 B 会立刻进入同一算子 ⇒ 每帧各持一份 col）。
+    // 不设复用链的话，@640 每帧都要新建 ~7.4MB 的 col（3 帧 ≈ 22MB/秒的分配释放抖动）。
+    // 链上限 `kColPoolMax = 3`（= max_concurrent_frames 缺省），取用时按 capacity 匹配
+    // 最近的一份。只在 continuation 路径上使用；`forward()` 完全不碰它（C1）。
+    static constexpr size_t kColPoolMax = 3;
+    std::vector<core::aligned_vector<float>> col_pool_;
+    core::aligned_vector<float> take_col_buffer(size_t need);
+    void give_col_buffer(core::aligned_vector<float>&& buf);
+
     // ── P2-D（2026-10-21）：CPU 反向缓存 half 存储（门控=compute::fp16_storage，
     //    即既有 TrainConfig::autocast 经 precision_scope 置位；C1b 零新增配置键）──
     // 约定（存储 half、计算 fp32——路线 A 同构，C4）：
@@ -190,5 +233,55 @@ private:
     gpu::GpuTensor gpu_pending_db_;
     bool has_pending_param_grads_ = false;
 };
+
+} // namespace AI::neural_network::operators
+
+// ==============================================================================
+// T8 / S1-b：continuation 句柄的**访问自由函数**（定义在 conv2d_operator.cpp）
+// ==============================================================================
+// 为什么用自由函数而不是把 `Conv2dAsyncForward` 定义到头文件：句柄里含
+// `core::aligned_vector<float>` / `Tensor` / `std::atomic` 等重头，而**调用方只有引擎**
+// （parallel_inference_engine.cpp）。前向声明 + 访问器既保住封装，也避免这里成为算子头
+// 的编译负担；同时也让「谁能碰 continuation 内部」在类型层面就到 `Conv2dOperator`
+// 为止（V1 / 复合算子物理上拿不到）。
+//
+// 命名空间留在 `operators`（本文件既有命名空间）：这些函数要用 `conv2d_operator.cpp`
+// 匿名命名空间里的 `conv_col_block`，从 `core` 命名空间**无法**非限定引用它；
+// 放到 `core` 还会让 core 层反向依赖 operators 层。
+namespace AI::neural_network::operators {
+
+// T8 / S1-b：continuation 的块体上下文（**不透明**，定义在 .cpp）。
+// 它从 `Conv2dAsyncForward` 里摊出块体要的裸指针/形状；与句柄分开是因为：
+//   · 块体签名是 C 风格 `void(*)(void*, int, int)`（`core::intraop_block_fn`），
+//     不能带类型；
+//   · 块任务与 on_complete 用**不同的** shared_ptr 保活（一个是 ctx、一个是句柄），
+//     分开更不容易误用。
+class Conv2dAsyncBlockCtx;
+
+// 本次要切的块数（>= 2）
+int conv2d_async_blocks(const std::shared_ptr<Conv2dAsyncForward>& h);
+
+// 由句柄造块体上下文（返回非空即成功；块体只读它，故可安全跨线程共享）。
+std::shared_ptr<Conv2dAsyncBlockCtx> conv2d_make_block_ctx(
+    const std::shared_ptr<Conv2dAsyncForward>& h);
+
+// 块体上下文 → `void*`（交给 `core::run_intraop_blocks_async` 的 ctx 形参）。
+// 调用方**必须**把同一个 `conv2d_make_block_ctx` 的 shared_ptr 作为 ctx_hold 传下去，
+// 否则块任务可能读到已释放的上下文。
+void* conv2d_block_ctx_raw(const std::shared_ptr<Conv2dAsyncBlockCtx>& ctx);
+
+// ── P0-3：块数口径回写（`ctx->blocks` 必须 == 执行器实际授予的块数）──────────
+// 块体按 `units*b/blocks` 均分工作单元，分母是 `ctx->blocks`；执行器只跑块号
+// `[0, granted)`。若 `ctx->blocks` 仍是决策器的 `want > granted` ⇒ 末尾
+// `[granted, want)` 段的行单元永远无人计算 ⇒ **输出静默截断**。
+// 调用方在**提交任何块之前**、于调用线程调用本函数一次（形参是最终授予块数）。
+// 签名与 `core::intraop_grant_fn` 一致，可直接作为 `on_grant` 传入。
+void conv2d_block_ctx_set_blocks(void* raw, int granted_blocks);
+
+// 块体入口（签名与 `core::intraop_block_fn` 一致）
+void conv2d_async_block_entry(void* ctx, int begin, int end);
+
+// 失败旗标（块内 gemm 失败会置位；引擎据此把节点判失败）
+const std::atomic<bool>& conv2d_async_failed(const std::shared_ptr<Conv2dAsyncForward>& h);
 
 } // namespace AI::neural_network::operators

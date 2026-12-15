@@ -25,7 +25,53 @@
 #include <any>
 #include <random>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
 #include <string>
+
+// ── T6：归一化 + 仿射循环（推理/训练共用，遍历方式重写）──
+// 改前：外层 c × 内层「扫描全部元素 + 逐元素 (idx/spatial)%C 过滤」，每通道扫一遍整块
+//       ⇒ O(N·C²·H·W) 次访存与两次整数整除/取模；实测 0.054 GB/s，非带宽受限而是标量开销。
+// 改后：按 [N,C,H,W] 连续布局「通道 → 样本 → 空间」连续遍历，每元素只碰一次。
+// 位级不变：每元素算式与运算顺序逐字保持（(x-mc)*inv_std 再 gc*xh+bc），不预计算
+//       scale/shift（那会改舍入）；xhat/y 每个下标恰写一次，无重叠无归约 ⇒ 顺序无关。
+// 为何放在任何 namespace 之外的全局作用域：MSVC 的 float_control 需要在文件（全局）
+//       作用域才生效——写在函数体内、乃至命名空间内都只报 C4177 并被忽略。隔离成
+//       独立函数 + 全局 pragma 才能做到「只有本段关 FMA 收缩」，训练态的均值/方差
+//       归约（顺序敏感）编译模式保持原样。
+#if defined(_MSC_VER)
+// 只包住下面的函数定义：push/pop 精确恢复外层浮点模式（/fp:precise 默认 + 允许 FMA 收缩）
+#pragma float_control(push)
+#pragma float_control(precise, on)
+#endif
+static void bn_normalize_affine_loop(const float* x, float* xhat, float* y,
+                                     size_t N, size_t C, size_t spatial,
+                                     const float* mean, const float* var,
+                                     const float* gamma, const float* beta,
+                                     float eps, float* inv_std_out) {
+    for (size_t c = 0; c < C; ++c) {
+        const float inv_std = 1.0f / std::sqrt(var[c] + eps);
+        inv_std_out[c] = inv_std;
+        const float mc = mean[c];
+        const float gc = gamma[c], bc = beta[c];
+        for (size_t n = 0; n < N; ++n) {
+            const size_t base = (n * C + c) * spatial;
+            const float* xp = x + base;
+            float* hp = xhat + base;
+            float* yp = y + base;
+            for (size_t s = 0; s < spatial; ++s) {
+                const float xh = (xp[s] - mc) * inv_std;
+                hp[s] = xh;
+                yp[s] = gc * xh + bc;
+            }
+        }
+    }
+}
+
+#if defined(_MSC_VER)
+#pragma float_control(pop)
+#endif
 
 namespace AI::neural_network::operators {
 
@@ -69,6 +115,31 @@ float get_float_param(const OperatorConfig& config, const std::string& key, floa
         }
     } catch (...) {}
     return default_val;
+}
+
+// ── T6 位级哈希探针（诊断用，默认关闭）──
+// 只有 MYLIB_BN_HASH 设置为非空且非 "0" 时才启用；未设时 bn_hash_enabled() 首调用即
+// 静态 false，前向既不读 env 也不再遍历输出缓冲（零输出、零额外开销）。
+// 用途：改前/改后同一参数跑同一图，逐行比对 [bn-hash] 序列，证明归一化循环重写位级不变。
+bool bn_hash_enabled() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("MYLIB_BN_HASH");
+        if (v == nullptr || v[0] == '\0') return false;
+        // "0" 视为关闭，便于显式关掉
+        return !(v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
+// 64 位 FNV-1a（按字节），对 out 缓冲区做与内容一一对应的稳定哈希
+uint64_t fnv1a64_bytes(const void* data, size_t nbytes) {
+    const unsigned char* p = static_cast<const unsigned char*>(data);
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < nbytes; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 } // namespace
@@ -205,17 +276,23 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
     // 归一化 + 仿射变换：out = gamma * ((x - mean)/sqrt(var+eps)) + beta
     Tensor out(x_4d.shape());
     float* y = out.data();
-    for (size_t c = 0; c < C; ++c) {
-        float inv_std = 1.0f / std::sqrt((*use_var)[c] + eps_);
-        cached_inv_std_[c] = inv_std;
-        float mc = (*use_mean)[c];
-        float gc = gamma[c], bc = beta[c];
-        for (size_t idx = 0; idx < x_4d.size(); ++idx) {
-            if ((idx / spatial) % C != c) continue;
-            float xh = (x[idx] - mc) * inv_std;
-            xhat[idx] = xh;
-            y[idx] = gc * xh + bc;
-        }
+    // T6：循环体见文件级 bn_normalize_affine_loop（通道→样本→空间连续遍历，
+    // 算式与顺序逐字不变；FMA 收缩仅在该段的编译作用域内关闭）。
+    bn_normalize_affine_loop(x, xhat, y, N, C, spatial,
+                             use_mean->data(), use_var->data(),
+                             gamma, beta, eps_, cached_inv_std_.data());
+
+    // T6 位级探针：MYLIB_BN_HASH 开启时打印输出缓冲哈希（默认零开销）
+    // 显示口径注意：H/W 取自 4D 视图的 dim(2)/dim(3)；2D 输入（[N,C]，空间维按 1 处理）
+    // 时这两个维不存在、返回 0 ⇒ 该行会打印成 in=[N,C,0,0]，是显示口径而不是形状错误。
+    if (bn_hash_enabled()) {
+        const uint64_t h = fnv1a64_bytes(y, x_4d.size() * sizeof(float));
+        std::printf("[bn-hash] in=[%llu,%llu,%llu,%llu] h=%016llx\n",
+                    static_cast<unsigned long long>(N),
+                    static_cast<unsigned long long>(C),
+                    static_cast<unsigned long long>(H),
+                    static_cast<unsigned long long>(W),
+                    static_cast<unsigned long long>(h));
     }
 
     // 训练态更新 running 统计（滑动平均）
@@ -224,6 +301,7 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
             running_mean_[c] = (1.0f - momentum_) * running_mean_[c] + momentum_ * batch_mean[c];
             running_var_[c] = (1.0f - momentum_) * running_var_[c] + momentum_ * batch_var[c];
         }
+        ++running_update_count_;   // 取证：一次训练态前向恰一次 running 更新
     }
 
     // 如果输入是 3D，输出也 squeeze 回 3D
@@ -272,22 +350,62 @@ mylib::result<Tensor> BatchNormOperator::backward(const Tensor& grad_output) {
     core::aligned_vector<float> dbeta(C, 0.0f);
     Tensor dx(g_4d.shape());
 
-    // 每通道统计（累加，不除以 batch 数）
-    for (size_t idx = 0; idx < g_4d.size(); ++idx) {
-        size_t c = (idx / spatial) % C;
-        dbeta[c] += g[idx];
-        dgamma[c] += g[idx] * xhat[idx];
+    // ── T7 C1：反向改为单趟遍历（O(C·E) → O(E)）──
+    // 改前的两段形态不同，只有 dx 段是病根：
+    //   · 统计段（dgamma/dbeta 累加）改前**已是单趟 O(E)**：idx 从 0 到 E-1 一次走完，
+    //     只是每元素多做两次整数除/取模 (idx / spatial) % C 来定通道，没有 C 倍访存；
+    //   · dx 段是「外层按通道 × 内层把整张量从头扫一遍再用 (idx / spatial) % C 过滤」，
+    //     即 C 遍访存 + C 倍整数除余 ⇒ 成本由 C·E 而非 E 决定（真网实测 BN 反向约 251 s，
+    //     占 epoch 约 59%；5 个 C·E 相同而 E 差 4 倍的节点实测耗时相同，反证此点）。
+    // 改后：外层按 样本 → 通道 → 空间 连续走位（base = (n * C + c) * spatial），每元素
+    //       只碰一次，无过滤、无整数除/取模；数学与逐元素算式一字未改。
+    // 位级不变量（只有 dbeta/dgamma 带累加）：改前固定通道 c 的元素按全局 idx 递增顺序
+    //       到达；改后同一通道仍按全局 idx 递增顺序到达（样本外层、通道次层、空间内层的
+    //       idx 分段连续推进），且每元素仍直接累加到该通道的累加链上（局部量承接上一段
+    //       的值，fp32 在 x64 上无扩展精度，等价于逐步写回累加器），故每个通道内部的
+    //       浮点求和顺序逐次相同 ⇒ dbeta/dgamma 逐位不变。dx 每元素只写一次、无归约，
+    //       遍历序不影响结果；元素算式 gc * inv_std * (g - sum_g - xhat * sum_gx) 保持原序。
+    // 边界假设：张量为连续布局，故 g_4d.size() == N * C * spatial（2D 时 spatial 取 1，
+    //       3D 已 unsqueeze 成 4D）；因此「每样本 C 段 × 每段 spatial 个元素」恰好整轮
+    //       覆盖 N 个样本，末尾不存在不整除的余段。
+    {
+        const float* gp = g;
+        const float* hp = xhat;
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t c = 0; c < C; ++c) {
+                const size_t base = (n * C + c) * spatial;
+                float sg = dbeta[c];
+                float sgx = dgamma[c];
+                for (size_t s = 0; s < spatial; ++s) {
+                    const size_t idx = base + s;
+                    sg += gp[idx];
+                    sgx += gp[idx] * hp[idx];
+                }
+                dbeta[c] = sg;
+                dgamma[c] = sgx;
+            }
+        }
     }
 
-    for (size_t c = 0; c < C; ++c) {
-        float inv_std = cached_inv_std_[c];
-        float gc = gamma[c];
-        float sum_g = dbeta[c] * inv_per_chan;   // (1/N·spatial) * Σg
-        float sum_gx = dgamma[c] * inv_per_chan;  // (1/N·spatial) * Σ(g·x̂)
-        for (size_t idx = 0; idx < g_4d.size(); ++idx) {
-            if ((idx / spatial) % C != c) continue;
-            dx.data()[idx] = gc * inv_std *
-                (g[idx] - sum_g - xhat[idx] * sum_gx);
+    // 逐元素反向：通道外层、样本 → 空间内层连续块，同样去掉每元素的整数除/取模。
+    // 每个下标恰写一次、写法与求和口径不变，故与改前逐位相同。
+    {
+        float* dxp = dx.data();
+        for (size_t c = 0; c < C; ++c) {
+            const float inv_std = cached_inv_std_[c];
+            const float gc = gamma[c];
+            const float sum_g = dbeta[c] * inv_per_chan;   // (1/N·spatial) * Σg
+            const float sum_gx = dgamma[c] * inv_per_chan;  // (1/N·spatial) * Σ(g·x̂)
+            for (size_t n = 0; n < N; ++n) {
+                const size_t base = (n * C + c) * spatial;
+                const float* gp = g + base;
+                const float* hp = xhat + base;
+                float* dp = dxp + base;
+                for (size_t s = 0; s < spatial; ++s) {
+                    dp[s] = gc * inv_std *
+                        (gp[s] - sum_g - hp[s] * sum_gx);
+                }
+            }
         }
     }
 
@@ -938,6 +1056,7 @@ void BatchNormOperator::apply_running_ema(const float* batch_mean, const float* 
         running_mean_[c] = (1.0f - momentum_) * running_mean_[c] + momentum_ * batch_mean[c];
         running_var_[c] = (1.0f - momentum_) * running_var_[c] + momentum_ * batch_var[c];
     }
+    ++running_update_count_;   // 取证：一次训练态前向恰一次 running 更新（GPU 回读路径）
 }
 
 // 读回本步 GPU 训练统计并做宿主侧 running EMA（每次 training_ GPU 前向恰一次）。

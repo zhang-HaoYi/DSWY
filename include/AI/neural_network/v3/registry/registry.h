@@ -86,6 +86,12 @@ using SetupFn = std::function<mylib::result<void>()>;
 struct OperatorDesc {
     std::string op_key;
     int version = 1;
+    // T3：operator 级 `snapshot_visible=false` 的语义与 ParamSpec 同名开关**同构**：
+    // 只影响 RuleSetVersion 快照/编译缓存版本，不改变任何既有 IR 的编译结果。
+    // 用例：pose_head 是新增复合算子（只出现在 pose 图），登记它不得改变既有
+    // det-only 计划的 rule_set_version ⇒ 整个算子条目（及其图级 onnx_expand 规则，
+    // 见 registry.cpp 的 snapshot）不进快照。缺省 true：既有算子逐字节不变。
+    bool snapshot_visible = true;
     std::vector<ParamSpec> params_schema;
     std::vector<PortSpec> ports;
     ShapeFn shape_fn;          // 可空：空则跳过形状校验

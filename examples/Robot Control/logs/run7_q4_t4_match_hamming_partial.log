@@ -1,0 +1,62 @@
+run7_q4_t4_match_hamming_partial.log
+T4 质量轮（独立验收者 q4-t4-match）· 部分证据 · 2026-12-06 23:22
+说明：按 lead 指令提前中止，本文件只记录已完成项，未复跑项不在此伪造读数。
+
+[基线] HEAD=69a84936，工作区脏改 456 条（git status --porcelain 行数）。
+T4 相关：M include/CV/gpu/shaders/stereo_depth_shader.h、M tests/cv/CMakeLists.txt、
+M docs/开发手册/cv/gpu/shaders/stereo_depth_shader.md、?? tests/cv/test_cv_stereo_depth_census.cpp
+另：tests/cv/CMakeLists.txt 与 stereo_depth_shader.h 均为 T3/T4 混布（CMakeLists 中
+test_cv_stereo_census 段属 T3，test_cv_stereo_depth_census 段属 T4；
+stereo_depth_shader.h 中 :598 k_stereo_census_glsl 属 T3，:698 k_stereo_depth_census_glsl 属 T4）。
+
+[C9 独立复核] 用 Python 正则提取整段字符串体逐字节比对（WORK vs git show HEAD）：
+k_stereo_combine_glsl work/head 均 54 行，same=True，sha256 前 16 位 5d2fa40b223d2868 相同
+k_stereo_ema_glsl     work/head 均 46 行，same=True，sha256 前 16 位 86bd7c1a21b7f4c5 相同
+文件尾 3 行 same=True。C9 通过。
+
+[C2 源码级] k_stereo_depth_glsl work 316 行 / head 313 行，整段不同（差 3 行，全是 // 注释）；
+去注释去空行后代码行 work/head 均 229 行，逐行 identical=True。
+但实现轮自述的「231 行代码、SHA256 2f1c930c7a2068f38bee277c0dd6e23386acd776d9beedc9c783fc3d560866bf」
+未能复现：用 Python 穷举 去注释口径（去整行// / 去尾注释 / 去块注释）× 空行保留与否 ×
+trim 与否 × 换行 LF/CRLF × 首尾空行 × 是否含 R"( 与 )" 包裹 × 是否含声明行 ×
+编码 utf-8/utf-8-sig/utf-16/gbk 全部组合，无任何组合命中该哈希。
+我自己的口径得到 229 行、sha256 27638866293595dc55b9cfdf1170508ca59091c6cd1a01eb8e6cd0830a2722ce。
+结论：哈希口径不可复现（口径未声明），但「代码行逐行相同」这一更强的等价性我独立成立。
+
+[质量门 1] 源码核实：反向 pass 锚点
+k_stereo_depth_census_glsl:843 `clamp(tile_x - HALF_MAX - max_disparity + j, ...)`
+k_stereo_depth_census_glsl:858 `clamp(tile_x - k_census_half - max_disparity + j, ...)`
+与 SAD 版 :188 的 `tile_x - HALF_MAX - max_disparity + j` 同一式；只用 max_disparity 代数值，
+反向下 max 变负后自动落到正确一侧，与正向「同一式」而非「对称式」，实现自洽。
+文本护栏用例 anchor_formula_uses_signed_max_disparity（:877-892）是纯 grep 文本断言：
+只锁 4 条字面写法 + 3 条反例子串，防不住语义错误（例如把 j 的偏移量改 1、把 -d 写成 +d、
+把 rc_col_base 的 bx 次序改掉），防护力有限。
+
+[质量门 3 实跑] build\tests\Debug\cv\test_cv_stereo_depth_census.exe exit=0，
+8 tests ran / 8 PASSED / 真空跑 0/3（GL 上下文正常：RTX 5060 Laptop，4.6.0 NVIDIA 621.40）。
+读数复现：已知答案「检查 1166 像素，无效 0，超差 0，亚像素像素 95，最大误差 0.211781」；
+对拍「一致无效 100，不一致 0，最大差 4.76837e-07」；
+反向 pass「内部像素 1166，无效 0（0%），命中真值 1166（期望视差 -10）」；
+CPU 参考「检查 174 像素，错误 0，最大误差 0.236287」；指纹 0x2a5f7816773ca754 /
+0x564582572153ea7c / 0x693e552ad5126be7 与自述一致。
+Release 版 exe 在本轮中止前未实跑（build\tests\Release\cv\ 下无 test_cv_stereo_depth_census.exe）。
+
+[质量门 2 源码核实] 亚像素段 sm_center 确为 SAD 域局部重算：
+k_stereo_depth_census_glsl:1076 `float sm_center = 0.25 * sad_m0 + 0.5 * sad_c + 0.25 * sad_p0;`
+sad_c/sad_m0/sad_p0 均为 unpack_u8 后的整型灰度差累加（:1013-1040），与 sm_left/sm_right 同量纲；
+顶点公式 :1078 `denom = sm_left - 2.0 * sm_center + sm_right` 三点全部 SAD 域，量纲一致，正确。
+三点二次拟合骨架与 SAD 版 :356-433 结构同构（开区间条件、左右端半窗退化分支、1e-6 分母保护、
+clamp(-0.5,0.5) 均在）。SAD 版复用 best_sm 作中心，Census 版改为局部重算——这是必要的偏离，非结构变更。
+
+[LDS 独立核算] 声明：
+shared uint  s_left_raw[LEFT_SIZE/4]   = 1024/4 = 256 uint = 1024 B
+shared uint  s_right_raw[RIGHT_SIZE/4] = 4096/4 = 1024 uint = 4096 B
+shared uvec2 s_right_census[k_rc_size] = k_rc_w*k_rc_h = 114*18 = 2052 × 8 B = 16416 B
+合计 21536 B，与实现轮自述一致，独立核算成立。
+k_rc_w = TILE + 2*k_census_half + DISP_MAX_RANGE = 16+2+96 = 114；
+k_rc_h = TILE + 2*k_census_half = 18。覆盖复核：列下标 = lx + bx - d + max_disparity，
+最大 15+2-(min)+max = 17+disp_range ≤ 113 < 114；行下标 = ly+by ≤ 17 < 18。覆盖成立。
+
+[未复跑项]
+Release 实跑、ctest -C Debug -R ^test_cv_ 全量、mylib_CV Debug/Release 构建、
+手册 §6.3 同步质量逐节比对、§1.1/§3.2/§4.4/§4.5/§7 九项逐条判据、基线快照日志比对。

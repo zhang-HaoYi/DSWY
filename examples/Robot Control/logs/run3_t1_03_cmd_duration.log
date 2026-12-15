@@ -1,0 +1,233 @@
+命令: rocore.exe --run sim_robot_node --cmd "--duration 3" --smoke 300
+退出码: 0
+时间: 2026-12-01T22:58:38.2227074+08:00
+对照见 run3_t1_05_control_no_cmd.log（不带 --cmd 时 sim 持续存活）
+---- 采样 ----
+[t=+4s] sim_alive=True ext_alive=True rocore_alive=True
+[t=+6s] sim_alive=True ext_alive=True rocore_alive=True
+[t=+8s] sim_alive=False ext_alive=True rocore_alive=True
+[t=+10s] sim_alive=False ext_alive=True rocore_alive=True
+[t=+11s] 进程已退出
+
+---- rocore 输出 ----
+[42832] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[22:58:38.412] [INF] Robot Control 主程序 T5 启动（rocore）
+[22:58:38.412] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[22:58:38.412] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[22:58:38.412] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[22:58:38.412] [INF] [run] 存活探测窗口: 1500ms
+[22:58:38.413] [INF] [run] 启动顺序（子先父后）: ext_node_demo -> sim_robot_node
+[22:58:38.413] [INF] [run] 命令行 [ext_node_demo]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\ext_node_demo\ext_node_demo.exe"
+[22:58:38.462] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): ext_node_demo pid=37184
+[22:58:39.963] [INF] [run] ready 判定 [存活]: 包 ext_node_demo pid=37184 等待 1500ms 未退出 → READY [job]
+[22:58:39.963] [INF] [run] 已启动包 ext_node_demo (exe) pid=37184 [job]
+[22:58:39.964] [INF] [run] 命令行 [sim_robot_node]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\sim_robot_node\sim_robot_node.exe" --duration 3
+[22:58:40.031] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): sim_robot_node pid=12876
+[22:58:41.537] [INF] [run] ready 判定 [存活]: 包 sim_robot_node pid=12876 等待 1500ms 未退出 → READY [job]
+[22:58:41.537] [INF] [run] 已启动包 sim_robot_node (exe) pid=12876 [job]
+[22:58:41.537] [INF] [run] 2 个包全部启动成功，继续进入 GUI
+[22:58:41.538] [INF] 配置: 已加载 config/robot_control.json
+[22:58:41.538] [INF] 组播: 239.255.42.97:14550  fixed_frame=map  ui_refresh_hz=30  log_level=info
+[22:58:41.538] [INF] 数据源: REAL 订阅 (§4.4 双轨)  | MOCK(4.9) src/ui/mock_data.h - T5 swaps to real subscription
+[42832] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[42832] [32m|INF|[37m<Network> Network subsystem initialized
+[42832] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[42832] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:6068
+[42832] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[42832] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[22:58:41.786] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+[22:58:41.787] [INF] 组播载荷 transport 已启用（§4.4 分片/重组），大数据话题走组播
+[22:58:41.787] [INF] [bridge] 已建立 11 个订阅（JSON 轨：odom/battery/tf/heartbeat/hello；二进制轨：scan/pointcloud/depth/map/costmap/path）
+[22:58:41.788] [INF] theme_manager 已显式初始化（内置4主题，默认 Fluent Light）
+[42832] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[42832] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[42832] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[42832] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[42832] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[42832] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[42832] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[42832] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[42832] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[42832] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[42832] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=5421MB
+[42832] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[42832] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[42832] [32m|INF|[37m<RHI_UI_Renderer> 着色器初始化成功
+[42832] [32m|INF|[37m<RHI_UI_Renderer> SDF 着色器初始化成功
+[42832] [32m|INF|[37m<RHI_UI_Renderer> SDF 文本着色器初始化成功
+[42832] [32m|INF|[37m<RHI_Device> 设备初始化完成
+[42832] [32m|INF|[37m<UI_Scene> 进入场景: 
+[22:58:42.223] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+[22:58:42.223] [INF] [tool] active tool -> Move Camera
+[22:58:42.225] [INF] [tab] left page -> rviz
+[22:58:42.225] [INF] [tab] right page -> rviz
+[22:58:42.225] [INF] five_zone_ui built, REAL(4.4) mcast bin: scan10Hz/cloud5Hz/depth5Hz/map1Hz | http json: odom20Hz
+[22:58:42.225] [INF] [model] 模型来源: 根包声明  根包=sim_robot_node  models[0]=models/robot.stl
+[22:58:42.225] [INF] [model] 模型来源: 根包声明  路径: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\sim_robot_node\models/robot.stl
+[22:58:42.240] [INF] [view] ready layers=9 robot_triangles=72 model_format=stl model_source=根包声明 model_error=none | REAL(4.4) layers <- scan/pointcloud/depth/map/costmap/path (udp_mcast fragments)
+[42832] [32m|INF|[37m<RHI_Font> fill_glyph 首次: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+[22:58:42.315] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":12728123}
+[22:58:42.315] [INF] 组播发现 peer(1): ext_node_demo[subs:robot_control/odom,robot_control/shutdown,]
+[22:58:42.789] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":0,"seq":92,"status":"ok","t":12728627}
+[22:58:42.949] [INF] [smoke] 推入 SDL_MOUSEMOTION (640,400)
+[22:58:43.159] [RX] topic=/robot_control/hello node=ext_node_demo payload={"node":"ext_node_demo","rx_odom":43,"seq":3,"t":12729050,"text":"hello from third-party node"}
+[22:58:43.249] [TX] topic=/robot_control/ui_status payload={"frame":58,"node":"robot_control_ui","seq":2,"t":12729126}
+[22:58:43.249] [TX] topic=/robot_control/ui_status payload={"fps":61.04186248779297,"node":"robot_control_ui","rx_heartbeat":1}
+[22:58:43.249] [INF] 组播发现 peer(2): ext_node_demo[subs:robot_control/odom,robot_control/shutdown,], sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[22:58:43.282] [INF] [fps] frame=60 fps=61.8 (target >= 30)
+[22:58:43.282] [INF] [bridge] rx odom=29 battery=1 tf=2 hb=1 hello=1 scan=15 cloud=7 depth=7 map=1 costmap=1 path=1 parse_failed=0
+[22:58:43.282] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+       topic=robot_control/costmap tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=5 reassembled=1 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=63 reassembled=7 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/map tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=11 reassembled=1 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/path tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1 reassembled=1 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=616 reassembled=7 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/scan tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=30 reassembled=15 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[22:58:43.282] [INF] [smoke] click left tab 基本 at (40,58)
+[22:58:43.283] [INF] 鼠标点击已响应: button=1 at (40,58) clicks=1
+[22:58:43.284] [INF] [tab] left page -> Basic
+[22:58:43.615] [INF] [smoke] click left tab rviz at (108,58)
+[22:58:43.616] [INF] 鼠标点击已响应: button=1 at (108,58) clicks=2
+[22:58:43.616] [INF] [tab] left page -> rviz
+[22:58:43.632] [INF] [smoke] verify left_page=1 (expect 1)
+[22:58:43.745] [RX] topic=/robot_control/heartbeat node=sim_robot_node payload={"node":"sim_robot_node","rx_home_point":0,"rx_quick_cmd":0,"rx_ui_status":2,"seq":140,"status":"ok","t":12729630}
+[22:58:43.949] [INF] [smoke] click right tab 快捷指令 at (1144,58)
+[22:58:43.950] [INF] 鼠标点击已响应: button=1 at (1144,58) clicks=3
+[22:58:43.950] [INF] [tab] right page -> Quick Cmds
+[22:58:43.965] [INF] [smoke] verify right_page=2 (expect 2)
+[22:58:44.163] [RX] topic=/robot_control/hello node=ext_node_demo payload={"node":"ext_node_demo","rx_odom":56,"seq":4,"t":12730055,"text":"hello from third-party node"}
+[22:58:44.266] [TX] topic=/robot_control/ui_status payload={"frame":119,"node":"robot_control_ui","seq":3,"t":12730143}
+[22:58:44.266] [INF] 组播发现 peer(2): ext_node_demo[subs:robot_control/odom,robot_control/shutdown,], sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[22:58:44.282] [INF] [fps] frame=120 fps=58.5 (target >= 30)
+[22:58:44.282] [INF] [bridge] rx odom=40 battery=2 tf=3 hb=2 hello=2 scan=20 cloud=10 depth=10 map=2 costmap=2 path=2 parse_failed=0
+[22:58:44.282] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+       topic=robot_control/costmap tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=10 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=90 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/map tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=22 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/path tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=2 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=880 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/scan tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=40 reassembled=20 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[22:58:44.282] [INF] [smoke] click quick cmd 回充电点 at (1120,121)
+[22:58:44.283] [INF] 鼠标点击已响应: button=1 at (1120,121) clicks=4
+[22:58:44.284] [TX] topic=/robot_control/quick_cmd payload={"action":"goto_dock","arg":"","node":"robot_control_ui","seq":1}
+[22:58:44.284] [INF] [tx] quick_cmd goto_dock -> {"action":"goto_dock","arg":"","node":"robot_control_ui","seq":1}
+[22:58:44.615] [INF] [smoke] click right tab 终端 at (1233,58)
+[22:58:44.616] [INF] 鼠标点击已响应: button=1 at (1233,58) clicks=5
+[22:58:44.616] [INF] [tab] right page -> Terminal
+[22:58:44.632] [INF] [smoke] verify right_page=3 console_lines=12 (expect 3)
+[22:58:44.949] [INF] [smoke] click right tab rviz at (1066,58)
+[22:58:44.950] [INF] 鼠标点击已响应: button=1 at (1066,58) clicks=6
+[22:58:44.950] [INF] [tab] right page -> rviz
+[22:58:45.224] [RX] topic=/robot_control/hello node=ext_node_demo payload={"node":"ext_node_demo","rx_odom":56,"seq":5,"t":12731115,"text":"hello from third-party node"}
+[22:58:45.249] [TX] topic=/robot_control/ui_status payload={"fps":59.02073287963867,"node":"robot_control_ui","rx_heartbeat":2}
+[22:58:45.266] [TX] topic=/robot_control/ui_status payload={"frame":179,"node":"robot_control_ui","seq":4,"t":12731143}
+[22:58:45.266] [INF] 组播发现 peer(2): ext_node_demo[subs:robot_control/odom,robot_control/shutdown,], sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[22:58:45.282] [INF] [fps] frame=180 fps=58.5 (target >= 30)
+[22:58:45.282] [INF] [bridge] rx odom=40 battery=2 tf=3 hb=2 hello=3 scan=20 cloud=10 depth=10 map=2 costmap=2 path=2 parse_failed=0
+[22:58:45.282] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+       topic=robot_control/costmap tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=10 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=90 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/map tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=22 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/path tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=2 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=880 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/scan tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=40 reassembled=20 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[22:58:45.282] [INF] [smoke] click grid checkbox Default Light at (1146,273) row_idx=7
+[22:58:45.283] [INF] 鼠标点击已响应: button=1 at (1146,273) clicks=7
+[22:58:45.283] [INF] [grid] select row=Default Light
+[22:58:45.283] [INF] [grid] value changed row=Default Light -> false (mock)
+[22:58:45.615] [INF] [smoke] click grid arrow Map at (986,299) row_idx=8
+[22:58:45.616] [INF] 鼠标点击已响应: button=1 at (986,299) clicks=8
+[22:58:45.616] [INF] [grid] select row=Map
+[22:58:45.616] [INF] [grid] collapse row=Map
+[22:58:45.949] [INF] [smoke] click tool 2D Nav Goal at (410,87)
+[22:58:45.950] [INF] 鼠标点击已响应: button=1 at (410,87) clicks=9
+[22:58:45.950] [INF] [tool] active tool -> 2D Nav Goal
+[22:58:45.950] [INF] [tool] view tool -> 2D Nav Goal
+[22:58:46.273] [RX] topic=/robot_control/hello node=ext_node_demo payload={"node":"ext_node_demo","rx_odom":56,"seq":6,"t":12732116,"text":"hello from third-party node"}
+[22:58:46.282] [TX] topic=/robot_control/ui_status payload={"frame":240,"node":"robot_control_ui","seq":5,"t":12732159}
+[22:58:46.282] [INF] [fps] frame=240 fps=61.2 (target >= 30)
+[22:58:46.282] [INF] [bridge] rx odom=40 battery=2 tf=3 hb=2 hello=4 scan=20 cloud=10 depth=10 map=2 costmap=2 path=2 parse_failed=0
+[22:58:46.283] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+       topic=robot_control/costmap tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=10 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=90 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/map tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=22 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/path tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=2 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=880 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/scan tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=40 reassembled=20 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[22:58:46.283] [INF] 组播发现 peer(2): ext_node_demo[subs:robot_control/odom,robot_control/shutdown,], sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[22:58:46.283] [INF] [smoke] click tool Set Home at (526,87)
+[22:58:46.283] [INF] 鼠标点击已响应: button=1 at (526,87) clicks=10
+[22:58:46.284] [INF] [tool] active tool -> Set Home
+[22:58:46.284] [INF] [tool] view tool -> Set Home
+[45856] [31m|ERR|<TCP_Client> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[45856] [31m|ERR|<HTTP_Conn> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[HTTP_POST] Exception: HTTP: Connection failed to 127.0.0.1:10771 - Pool connection failed
+[22:58:46.532] [INF] [smoke] click grid arrow Map (restore) at (986,299)
+[22:58:46.532] [INF] 鼠标点击已响应: button=1 at (986,299) clicks=11
+[22:58:46.533] [INF] [grid] expand row=Map
+[22:58:46.615] [INF] [smoke] click tool Move Camera at (63,87)
+[22:58:46.616] [INF] 鼠标点击已响应: button=1 at (63,87) clicks=12
+[22:58:46.617] [INF] [tool] active tool -> Move Camera
+[22:58:46.617] [INF] [tool] view tool -> Move Camera
+[22:58:46.699] [INF] [smoke] drag in view (595,440) -> (675,470)
+[22:58:46.700] [INF] 鼠标点击已响应: button=1 at (595,440) clicks=13
+[22:58:46.715] [INF] [smoke] verify camera yaw=-0.066667 distance=12.000000 (orbit drag applied)
+[22:58:46.782] [INF] [smoke] wheel +2 over view
+[22:58:46.783] [INF] [camera] zoom_toward cursor (px=595,440, steps=2) yaw=-0.0667 pitch=-1.1600 distance=9.2928 target=(-0.0000,0.0000,0.0000)
+[22:58:46.799] [INF] [smoke] verify zoom distance=9.292800 (wheel applied)
+[22:58:46.949] [INF] [smoke] click tool 2D Pose Estimate at (277,87)
+[22:58:46.950] [INF] 鼠标点击已响应: button=1 at (277,87) clicks=14
+[22:58:46.950] [INF] [tool] active tool -> 2D Pose Estimate
+[22:58:46.950] [INF] [tool] view tool -> 2D Pose Estimate
+[22:58:46.966] [INF] [smoke] verify tool=2D Pose Estimate (expect 2D Pose Estimate)
+[22:58:47.116] [INF] [smoke] pick 2D Pose Estimate at (522,473)
+[22:58:47.116] [INF] 鼠标点击已响应: button=1 at (522,473) clicks=15
+[22:58:47.117] [INF] [pick] tool=2D Pose Estimate frame=map px=(522,473) x=-0.87232 y=-1.11873 err=2.384e-07 m (limit 1e-3) t=8.249
+[22:58:47.132] [INF] [smoke] verify pose pick_count=1 (expect >= 1)
+[22:58:47.230] [RX] topic=/robot_control/hello node=ext_node_demo payload={"node":"ext_node_demo","rx_odom":56,"seq":7,"t":12733122,"text":"hello from third-party node"}
+[22:58:47.249] [TX] topic=/robot_control/ui_status payload={"fps":58.234676361083984,"node":"robot_control_ui","rx_heartbeat":2}
+[22:58:47.283] [TX] topic=/robot_control/ui_status payload={"frame":300,"node":"robot_control_ui","seq":6,"t":12733159}
+[22:58:47.283] [INF] [fps] frame=300 fps=61.5 (target >= 30)
+[22:58:47.283] [INF] [bridge] rx odom=40 battery=2 tf=3 hb=2 hello=5 scan=20 cloud=10 depth=10 map=2 costmap=2 path=2 parse_failed=0
+[22:58:47.283] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+       topic=robot_control/costmap tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=10 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=90 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/map tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=22 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/path tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=2 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=880 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/scan tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=40 reassembled=20 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[22:58:47.283] [INF] 组播发现 peer(2): ext_node_demo[subs:robot_control/odom,robot_control/shutdown,], sim_robot_node[subs:robot_control/ui_status,robot_control/home_point,robot_control/quick_cmd,robot_control/shutdown,]
+[22:58:47.283] [INF] [smoke] click tool 2D Nav Goal at (410,87)
+[22:58:47.283] [INF] [smoke] 帧数达到 300，推入 SDL_WINDOWEVENT_CLOSE 收尾
+[22:58:47.284] [INF] 鼠标点击已响应: button=1 at (410,87) clicks=16
+[22:58:47.284] [INF] 收到 window_close 事件（关闭按钮链路生效）
+[42832] [32m|INF|[37m<UI_Scene> 退出场景: 
+[42832] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[42832] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[42832] [32m|INF|[37m<SDL2_Window> 窗口资源已释放
+[42832] [32m|INF|[37m<SDL2> SDL2 析构
+[22:58:47.351] [TX] topic=/robot_control/shutdown payload={"frames":300,"node":"robot_control_ui","reason":"window_closed"}
+[22:58:47.358] [INF] 窗口已全部关闭
+[22:58:47.358] [INF] [bridge] 最终统计: rx odom=40 battery=2 tf=3 hb=2 hello=5 scan=20 cloud=10 depth=10 map=2 costmap=2 path=2 parse_failed=0
+[22:58:47.358] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+       topic=robot_control/costmap tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=10 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=90 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/map tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=22 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/path tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=2 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=880 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+       topic=robot_control/scan tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=40 reassembled=20 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[22:58:47.358] [INF] 开始注销订阅...
+[22:58:47.358] [INF] 订阅已注销，关闭 node...
+[45856] [31m|ERR|<TCP_Client> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[45856] [31m|ERR|<HTTP_Conn> Connection failed: 连接套接字失败: No connection could be made because the target machine actively refused it.[37m
+[HTTP_POST] Exception: HTTP: Connection failed to 127.0.0.1:10771 - Pool connection failed
+[42832] [32m|INF|[37m<TCP_Server> Server stopped
+[42832] [32m|INF|[37m<HTTP_Server> Server stopped
+[22:58:48.395] [INF] node 已关闭，socket 正常释放
+[22:58:48.395] [INF] rocore 正常退出，frames=300 rx_heartbeat=2 data_source=REAL(4.4)
+[22:58:48.409] [INF] [run] rocore 退出，回收子进程: 2 个子进程
+[42832] [32m|INF|[37m<UDP_Socket> Unbound
+[42832] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[42832] [32m|INF|[37m<uid_manager> 析构
+[0m
+---- 退出码: 0 ----

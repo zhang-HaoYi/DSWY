@@ -305,6 +305,9 @@ T3 阶段数据链路未通：状态条、Displays 树、视图占位一律用�
 - [2026-11-29T05:08:14.830Z] 提交 A 落地（3749abda，15 文件）后发现误吞 examples/python_sidecar/__pycache__/*.pyc 三个字节码缓存（git add 目录时未排除）——属过程残留非交付物，立即 git rm --cached 并 amend 修正该笔（提交未推送、amend 安全）。另注意到提交后自动 gc 报 bad tree object/repack 失败，稍后用 git fsck 核查（疑并发会话 git 操作竞态）。
 - [2026-11-29T05:09:50.153Z] git fsck 发现仓库对象缺失（环境问题，非本任务改动引起）：missing tree 19fae63d1ae2249ca0da4b02d32316baccc5dda8，被 tree 17e001f3cf135eed0bef232b78ed6ca2ae9f2d31 引用（broken link），exit=2；这正是提交后自动 gc 反复报 bad tree object/repack 失败的根因（时间上先于本会话任何提交，首笔提交 A 时即已出现）。git status/index/HEAD 读写均正常、提交 A 已成功落地，疑并发会话（AI/adb）中断的 gc 竞态所致。先诊断该树归属哪个 ref、是否影响 HEAD 可达性，再决定是否继续提交 B；不自主执行 git 修复（repack/gc 修复可能与并发会话冲突），最终向用户报告。
 - [2026-11-29T05:11:52.666Z] git 对象缺失定位完成（环境问题，不阻断本任务）：missing tree 19fae63=旧版 `docs/开发手册/ui/window_ui` 子树，被历史树 17e001f3 引用；**HEAD/fix 分支/origin/main 的当前树均完好**（ls-tree -r 全部 exit=0），仅历史版本对象丢失 → 旧历史 checkout 与 auto-gc repack 会失败，当前提交/status 不受影响（提交 A 已实证）。拟用 `git fetch origin` 尝试从远端补回缺失对象（非破坏性、不动工作树），fetch 后复跑 fsck；若补不回则保留现状、终局报告用户，不自主做 repack/gc 修复。
+- [2026-11-29T05:17:36.221Z] 提交 B 暂存完成（180 文件，+125265/−404，全部为白名单路径），提交前最后一步：过滤暂存清单中的可疑他任务模式（AI/adb/vk/vulkan/dx12/pmx/neural/yolov8/communication/tests-engine）确认零混入后执行 commit B。后台并行：git fetch origin（补缺失历史对象）仍在跑，与提交不同锁互不冲突。
+- [2026-11-29T05:19:24.317Z] 收尾载体删除前核对（同收尾序列）：docs/compose/checkpoints/ 下有 10+ 个他任务谱系载体（AI 推理、T10、rhi-dx12/vk、网关、engine-model、旧 T* 等），**只删本谱系载体 s-7f305e7a36（21 文件 + .handoff.json，与方案 §10 索引及 handoff 记录逐一吻合）**，他任务载体一律不动；本会话 s-5385d15151 的检查点在 %TEMP% 正式目录按 skill 不主动清理。提交 B（a1a02c4e，180 文件）已落地。
+- [2026-11-29T05:22:11.103Z] 收尾终验（同收尾序列）：载体 s-7f305e7a36 已删（21 md + .handoff.json，20 个他任务载体原样保留），两笔提交 f1a56b81 + a1a02c4e 已落地，残留删除完毕。最后核 git status/日志/遗留清单并汇总终局报告；git fetch（补历史缺失对象）后台仍无输出，若继续挂起将 kill 并把对象缺失作为环境问题交用户裁定。
 
 ## 8. 统一构建/测试/运行命令口径（C9）
 

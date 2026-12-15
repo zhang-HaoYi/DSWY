@@ -1,0 +1,24 @@
+命令: rocore.exe --run 不存在的包 --smoke 100
+退出码: 1
+时间: 2026-12-01T22:57:51.3060386+08:00
+口径: 非零退出 + 不建窗 + 无残留子进程
+---- 运行前进程清单 ----
+INFO: No tasks are running which match the specified criteria.
+INFO: No tasks are running which match the specified criteria.
+
+---- 运行后进程清单 ----
+INFO: No tasks are running which match the specified criteria.
+INFO: No tasks are running which match the specified criteria.
+INFO: No tasks are running which match the specified criteria.
+
+---- rocore 输出 ----
+[51992] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[22:57:48.027] [INF] Robot Control 主程序 T5 启动（rocore）
+[22:57:48.027] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[22:57:48.027] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[22:57:48.027] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[22:57:48.027] [INF] [run] 存活探测窗口: 1500ms
+[22:57:48.027] [INF] [run] 定位/校验/展开失败，中止: 包目录不存在: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\不存在的包
+[22:57:48.027] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+[51992] [32m|INF|[37m<uid_manager> 析构
+[0m

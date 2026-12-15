@@ -57,6 +57,12 @@
 #include "AI/neural_network/compute/compute_device.h"
 
 namespace AI::neural_network {
+
+// 前向声明必须留在 `inference` **之外**：若写进 `inference`，会创造出
+// `inference::core` 这个不存在的命名空间并**遮蔽** `AI::neural_network::core`
+// ⇒ 本文件里所有 `core::` 引用（intraop_subtask_scope / aligned_vector / ...）全部失配。
+namespace core { struct intraop_quota_ledger; }
+
 namespace inference {
 
 // 并行推理引擎（V2）
@@ -65,14 +71,38 @@ public:
     // 构建选项
     struct Options {
         // 同时可在引擎内推进的帧数上限（帧间流水线深度）。
-        // 缺省 4：≥ AsyncParallelEngine 缺省在途 3，留 1 帧余量给直接调用方。
-        size_t max_concurrent_frames = 4;
+        // T2 起缺省 3：与真实在途（AsyncParallelEngine::Options::max_inflight，缺省 3，
+        // async_parallel_engine.h:77）对齐。旧缺省 4 是「声明 4 实际 3」——demo 的
+        // DemoAsyncLayer 对 V2 不传 Options（走缺省）、而在途层用 AsyncParallelEngine
+        // 的缺省 3 ⇒ 引擎侧声明 4 而真帧数恒 3，多出的 1 份声明在「宽度 = hw / 帧数」
+        // 的旧式下是恒定的 8 核浪费（32/4=8 而非 32/3≈10）；在 T2 的新式（宽度取物理
+        // 并行度）下它影响的是帧级并发门与 RHI 帧槽请求数，同样没有理由比真实在途大。
+        // 直接调用方若确实要多帧，显式传更大的值即可（本缺省只对「不传」生效）。
+        size_t max_concurrent_frames = 3;
         // 算子内并行宽度（每帧声明的子任务数上限）。
-        // 0 = 自动 = max(1, 硬件并发数 / max_concurrent_frames)，让「在途帧数 × 每帧
-        // 宽度」落在硬件并发内（避免 3 帧各占满全核 → 相互拖慢）。
+        // 0 = 自动 = **物理并行度**（优先 thread_pool 的 core_threads，池未初始化时退化到
+        // std::thread::hardware_concurrency()）。
+        // T2 起与在途帧数**解耦**：不再除以 max_concurrent_frames。声明宽、实际块数由
+        // intraop_scheduler 的负载预算按「池线程数 − 有效负载，再除以在途帧数」动态收缩
+        // （见 core/intraop_scheduler.cpp 的 decide_intraop ③ 与头文件的预算式）。
         size_t intraop_subtasks = 0;
         // 帧内 inter-op 开关（缺省开）。关闭即整帧串行（诊断/对照用），并计入退化统计。
         bool enable_interop = true;
+        // ── T8 / S1-b：算子内 continuation（缺省 **false** 灰度）──
+        // 开启后，**叶子 conv2d 节点**改走 `Conv2dOperator::begin_forward_async` +
+        // `run_intraop_blocks_async`：驱动线程只提交块、不干活、不等待，最后一块在池线程
+        // 上触发 `finish` + `complete_node_` 推进 DAG。目的是消除帧驱动线程上的「等块」
+        // 时间，从而消除「先到帧一次吃掉全部块额度、后到帧整帧单线程」的饥饿链。
+        //
+        // 为什么缺省关（灰度）：
+        //   · 它是**帧驱动线程**形态的改造，只有「驱动线程不是池任务」时才成立
+        //     （`!runtime::in_pool_task()`，见 S1 启用判据），而 bench 的 V1 臂正在池任务里；
+        //   · **C1** 要求 V1 位级不变：V1 不传本 Option ⇒ 结构上关，且本 Option 只影响
+        //     V2 的 `parallel_inference_engine.cpp`，`inference_engine.cpp` 零 diff。
+        // 打开后的启用判据（全部满足才异步，缺一不可）：
+        //   enable_intraop_continuation && !runtime::in_pool_task()
+        //   && device_ == CPU && deps.size() == 1 && 算子是 Conv2dOperator
+        bool enable_intraop_continuation = false;
     };
 
     // 统计快照（任意线程可读；原子快照语义）
@@ -94,6 +124,12 @@ public:
         uint64_t interop_degraded_frames = 0; ///< 帧内 inter-op 退化为串行的帧数（池任务/池未就绪/开关关闭）
         uint64_t intraop_degraded_nodes = 0;  ///< 算子内并行因池任务上下文而回落的节点数
         uint64_t serial_frames = 0;           ///< 因帧级串行而串行执行的帧数（T5 后仅 GL 后端累计，DX12 恒 0）
+        // ── T8 / S1-b：continuation ──
+        uint64_t continuation_nodes = 0;        ///< 真正走 asynchronous continuation 的节点数
+        uint64_t continuation_blocks = 0;       ///< 经 continuation 提交的算子内块总数
+        uint64_t continuation_fallbacks = 0;    ///< 判据满足但提交退同步（拿不到额度/池不可用）的次数
+        uint64_t continuation_inline = 0;       ///< 提交失败后内联补跑的块数（F3 防线 3 的证据）
+        uint64_t continuation_watchdog = 0;     ///< watchdog 触发次数（非 0 ⇒ 曾有挂起被诊断出来）
         // ── 配置 ──
         size_t intraop_subtasks = 0;          ///< 生效的算子内并行宽度（声明上限）
         size_t max_inflight_hint = 0;         ///< = max_concurrent_frames（便于与 AsyncParallelEngine 对齐）
@@ -164,9 +200,23 @@ private:
         const std::vector<Tensor>& inputs,
         std::vector<Tensor>* out_detect_deps = nullptr);
     // 执行一个节点的前向并把输出交接进本帧 router（每算子守卫在此持有）
-    mylib::result<void> run_node_(FrameState& frame, int idx);
+    // @param async_started  非空时：节点改走 continuation（只提交块、不等待）则置 true，
+    //        此时**不得**由调用方记账（完成记账由最后一块的 on_complete 负责）。
+    // @param gpu_frame_slot RHI 帧槽（CPU 路径传 -1 = 不切换 TLS）
+    // @param frame_keep     帧的持有者（continuation 的 on_complete 要延后到块跑完，
+    //        必须由它保活 FrameState；同步路径可传空）
+    mylib::result<void> run_node_(FrameState& frame, int idx,
+                                  bool* async_started = nullptr, int gpu_frame_slot = -1,
+                                  std::shared_ptr<FrameState> frame_keep = nullptr);
     // 节点收尾：记完成、派生就绪下游、失败则作废未开始节点（池任务与内联共用）
-    void complete_node_(const std::shared_ptr<FrameState>& frame, int idx);
+    // @param executed     true = 节点已在别处算完（continuation 的 on_complete），本函数
+    //                     只做记账；false = 本函数自己调 run_node_ 算完。
+    // @param precomputed  executed==true 时携带那次计算的结果。
+    // @param async_started executed==false 时的出口：节点是否被交给 continuation。
+    void complete_node_(const std::shared_ptr<FrameState>& frame, int idx,
+                        bool executed = false,
+                        const mylib::result<void>& precomputed = {},
+                        bool* async_started = nullptr);
     // 带配置的批量预测（predict_batch / detect 共用；与 V1 同构）
     mylib::result<InferenceResult> predict_batch_with_config_(
         const std::vector<Tensor>& inputs, const PostProcessConfig& config);
@@ -187,6 +237,19 @@ private:
     std::vector<std::unique_ptr<std::mutex>> op_guards_;
     // 每节点声明的算子内并行宽度（来自 DAGNode::num_subtasks；0/1 = 单线程）
     std::vector<int> declared_subtasks_;
+
+    // ── T8 / S1-b 修复轮：continuation 额度的**实例级账本** ──
+    // 为什么需要（用户裁定：算子内多线程能力属于引擎，不属于配置）：
+    //   `g_cont_inflight` / `g_parallel_sections` 是**进程级**全局量（池是进程里唯一的
+    //   物理资源，C6 总量闸只有全局才拦得住）；而 `node idx` 是**每份 NetworkConfig /
+    //   每份 DAG 各自的局部编号**。引擎可被重新构造、demo 可切模型 ⇒ 若额度只记在全局，
+    //   切换配置会出现 ① 旧配置残留不归还 ⇒ 新配置 `room≈0` ⇒ 永不授予；② 归还按 idx
+    //   回查 ⇒ 命中新配置里同名下标的另一个节点。
+    // 本账本把「一次授予」的寿命绑到**本实例**：授予时同一次成功里记账、归还时只读块组
+    // 凭据并同步结清本实例；析构时把余额从全局计数器结清并记诊断（`_war` + 计数）。
+    // 作用域 = 本引擎对象；块组以 shared_ptr 共享持有 ⇒ 块活得比引擎久也不悬空。
+    // **不跨实例共享 ⇒ 不串味**（任何一次归还都只减「它自己那次授予」）。
+    std::shared_ptr<core::intraop_quota_ledger> quota_ledger_;
 
     // 帧级并发门（超过 max_concurrent_frames 则阻塞，形成背压）
     mutable std::mutex frame_m_;
@@ -214,6 +277,12 @@ private:
     std::atomic<uint64_t> stat_interop_degraded_frames_{0};
     std::atomic<uint64_t> stat_intraop_degraded_nodes_{0};
     std::atomic<uint64_t> stat_serial_frames_{0};
+    // T8 / S1-b：continuation 观测
+    std::atomic<uint64_t> stat_continuation_nodes_{0};
+    std::atomic<uint64_t> stat_continuation_blocks_{0};
+    std::atomic<uint64_t> stat_continuation_fallbacks_{0};
+    std::atomic<uint64_t> stat_continuation_inline_{0};
+    std::atomic<uint64_t> stat_continuation_watchdog_{0};
 };
 
 } // namespace inference

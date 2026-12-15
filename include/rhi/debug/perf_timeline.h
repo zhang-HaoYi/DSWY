@@ -15,8 +15,10 @@
  *
  * ## 编译期开关（C1 铁律：关闭态零开销）
  *
- * 定义 MYLIB_PERF_PROFILE ⇒ MYLIB_PERF_TIMELINE = 1，否则 = 0。
- * **关闭时整个接口定义消失**（不是空函数体）：不留符号、不留字符串、
+ * 定义 MYLIB_PERF_PROFILE ⇒ MYLIB_PERF_TIMELINE = 1；中立头
+ * include/mylib/debug_profile.h 的 MYLIB_DEBUG_PROFILE 为真时同样 = 1；
+ * 两者都不为真 ⇒ = 0（外部直接定义 MYLIB_PERF_TIMELINE 仍是最高优先）。
+ * 关闭时整个接口定义消失（不是空函数体）：不留符号、不留字符串、
  * 不留分支——调用方同样必须整段 #if 包起来，见各后端实现头。
  *
  * ## 语义契约（T2 消费方按此编码）
@@ -43,14 +45,31 @@
  */
 
 // ===== 编译期开关 =====
-// 只认 MYLIB_PERF_PROFILE（cpp 入口处声明变量 + rhi/v3 内部 #if 展开，
-// 不经 CMake option——方案 §4 用户裁定，避免触碰顶层 CMake 禁区）。
-// 允许外部先定义 MYLIB_PERF_TIMELINE 覆盖（探针/CI 反证用）。
+// 三个来源，任一为真即开（写死字面量，不经 CMake option——方案 §4 用户裁定，
+// 避免触碰顶层 CMake 禁区）：
+//   ① MYLIB_PERF_TIMELINE 外部先定义 —— 最强，直接覆盖（探针/CI 反证用）；
+//   ② MYLIB_PERF_PROFILE 已定义 —— 保留原语义，它仍能单独开启时间轴；
+//   ③ 中立头 include/mylib/debug_profile.h 的 MYLIB_DEBUG_PROFILE 为真 ——
+//      用户裁定（L）：AI v3 的调试层一开，rhi 时间轴跟着开，不必再单独记一个宏。
+//      否则「v3 调试层已开、时间轴却是死代码」这种半开状态会一直存在。
+//
+// 为什么 ③ 走中立头而不是 AI 头：C6 铁律 rhi 零 AI 依赖。该中立头只有预处理器
+// 逻辑（零 include、零类型、零函数），rhi_debug_config.h 已经在用同一条路径。
+// 相对路径核对：本文件在 include/rhi/debug/ 下，上溯两级到 include/
+// ⇒ ../../mylib/debug_profile.h（debug -> rhi -> include）。
+//
+// 关闭态（三者都不为真）本头整段消失：不留符号、不留字符串、不留分支，
+// 这是 rhi 侧自己的 C1 契约，不因多了一个来源而放宽。
 #ifndef MYLIB_PERF_TIMELINE
     #if defined(MYLIB_PERF_PROFILE)
         #define MYLIB_PERF_TIMELINE 1
     #else
-        #define MYLIB_PERF_TIMELINE 0
+        #include "../../mylib/debug_profile.h"
+        #if MYLIB_DEBUG_PROFILE
+            #define MYLIB_PERF_TIMELINE 1
+        #else
+            #define MYLIB_PERF_TIMELINE 0
+        #endif
     #endif
 #endif
 

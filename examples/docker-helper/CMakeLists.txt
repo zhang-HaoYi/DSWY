@@ -27,7 +27,7 @@ target_link_libraries(docker-helper PRIVATE
     mylib_file
     mylib_message
     mylib_communication
-    mylib_thread
+    mylib_runtime
     mylib_parser
 )
 

@@ -1,14 +1,20 @@
 /**
  * @file run_chat.cpp
- * @brief --run 交互循环实现（T8 从 role_run.cpp 抽出，行为逐字节等价）
+ * @brief --run 交互循环实现（T8 从 role_run.cpp 抽出；T6 改为后端 v1 API 客户端）
  *
- * 抽出契约见 run_chat.h：所有 IO 与进程探活、流式传输都从 ChatIo 注入，
- * 本文件不含任何 std::cin/std::cout 的硬编码，也不含进程/端口语义。
+ * 抽出契约见 run_chat.h：所有 IO 与后端探活、流式传输都从 ChatIo 注入，
+ * 本文件不含任何 std::cin/std::cout 的硬编码，也不含进程拉起语义。
  *
- * T10 起会话历史由本循环体自维护（前端内存，不进后端常驻进程）：每轮成功
+ * T6 起请求目标是灵枢后端的 POST /lingshu/v1/chat/completions（stream:true），
+ * 不再直连 llama 监听端口：llama-server 进程与闸门/注册表/任务 token 全归常驻
+ * 后端，本循环只作 API 客户端（所有权裁定，方案 §4）。
+ *
+ * 会话历史由本循环体自维护（前端内存，不进后端常驻进程，C12）：每轮成功
  * 回复后把 user/assistant 一轮追加进 history，下一轮请求全量带上；按轮数
- * 上限与估算文本长度裁剪最旧轮次。T10b 把轮数上限改为 cil_max_history
- * 配置、字符预算改为由有效上下文 token 推导（默认兜底引用模型上下文）。
+ * 上限与估算文本长度裁剪最旧轮次。轮数上限来自 cil_max_history（默认 8），
+ * 字符预算由有效上下文 token 推导（默认兜底引用模型上下文）。
+ *
+ * C8：读 SSE 只用 make_stream_socket_transport()，禁 http_client。
  */
 
 #include "roles/run_chat.h"
@@ -37,6 +43,9 @@ constexpr int kMaxNewTokens = 1024;
 constexpr int kMinNewTokens = 256;
 constexpr const char* kPlaceholderModel = "ling-shu-local";
 
+// T6：唯一出口是后端 v1 聊天端点；llama 直连端点从此不再由前端使用。
+constexpr const char* kBackendChatPath = "/lingshu/v1/chat/completions";
+
 struct ChatMessage {
     std::string role;
     std::string content;
@@ -44,7 +53,7 @@ struct ChatMessage {
 
 using HistoryTurn = std::pair<std::string, std::string>;  // user, assistant
 
-/// 构造 /v1/chat/completions 请求体：模型名 + 全量 messages + 流开关 + 禁思考
+/// 构造 /lingshu/v1/chat/completions 请求体：模型名 + 全量 messages + 流开关 + 禁思考
 std::string build_chat_body(const std::string& model,
                             const std::vector<ChatMessage>& messages,
                             int max_tokens) {
@@ -105,8 +114,13 @@ void trim_history(std::vector<HistoryTurn>& history, std::size_t max_turns,
     }
 }
 
-/// params 没有 model 键 -> 用占位名；llama-server 单模型加载时通常忽略该字段
-std::string model_from_params(const std::map<std::string, std::string>& params) {
+/// 请求体 model：优先调用方传入的模型名（--run 操作数），其次 params 的 model 键，
+/// 都没有才用占位名（后端 jit 按 model 解析，占位名只在测试注入场景出现）
+std::string resolve_model_name(const std::string& model_name,
+                               const std::map<std::string, std::string>& params) {
+    if (!model_name.empty()) {
+        return model_name;
+    }
     const auto it = params.find("model");
     if (it != params.end() && !it->second.empty()) {
         return it->second;
@@ -150,25 +164,91 @@ void write_err(const ChatIo& io, const std::string& text) {
     }
 }
 
+/// SSE data 载荷分类（T6）：正文增量 / 后端错误文本 / 可忽略载荷
+enum class SsePayloadKind {
+    delta,   ///< choices 增量（正常正文，走 extract_stream_delta）
+    error,   ///< 后端错误文本（JSON 字符串、带 error 字段的对象或裸文本）
+    ignore,  ///< [DONE] 结束标记、空载荷或无害的非正文对象
+};
+
+/// 去掉首尾 ASCII 空白（分类用，不动正文内容）
+std::string trim_ascii(const std::string& text) {
+    std::size_t begin = 0;
+    std::size_t end = text.size();
+    const auto is_space = [](char ch) {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+    };
+    while (begin < end && is_space(text[begin])) ++begin;
+    while (end > begin && is_space(text[end - 1])) --end;
+    return text.substr(begin, end - begin);
+}
+
+/**
+ * 分类一个 data 事件载荷。
+ *
+ * 后端错误形态（v1_api.cpp）：JSON 字符串（如 "未授权"、闸门拒绝文案）、
+ * 裸文本（invalid_request / method_not_allowed）、带 error 字段的对象
+ * （中继失败）。正文形态：带 choices 数组的对象。[DONE] 是结束标记。
+ * 解析异常一律不抛（C3：错误串走返回值）。
+ */
+SsePayloadKind classify_sse_payload(const std::string& raw, std::string& error_text) {
+    error_text.clear();
+    const std::string text = trim_ascii(raw);
+    if (text.empty() || text == "[DONE]") {
+        return SsePayloadKind::ignore;
+    }
+    try {
+        const parser::json::json_value value = parser::json::json_value::parse(text);
+        if (value.is_null()) {
+            // json_value 对非 JSON 文本按 null 返回：按裸文本错误报出
+            error_text = text;
+            return SsePayloadKind::error;
+        }
+        if (value.is_string()) {
+            error_text = value.as_string();
+            return SsePayloadKind::error;
+        }
+        if (value.is_object()) {
+            const parser::json::json_value& error = value["error"];
+            if (error.is_string()) {
+                error_text = error.as_string();
+                return SsePayloadKind::error;
+            }
+            const parser::json::json_value& choices = value["choices"];
+            if (choices.is_array()) {
+                return SsePayloadKind::delta;
+            }
+            return SsePayloadKind::ignore;  // 其他对象形态（如 usage 统计）不进正文
+        }
+        return SsePayloadKind::ignore;  // 数字/布尔等无害载荷
+    } catch (...) {
+        // 非 JSON 裸文本：后端在方法/解析失败时直接回裸文本，按错误报出
+        error_text = text;
+        return SsePayloadKind::error;
+    }
+}
+
 }  // namespace
 
-int run_chat_loop(uint16_t llama_port,
+int run_chat_loop(const std::string& model_name,
+                  uint16_t api_port,
                   const std::map<std::string, std::string>& params,
                   const ChatIo& io,
-                  std::size_t context_budget_chars) {
+                  std::size_t context_budget_chars,
+                  const std::string& bearer_token) {
     std::shared_ptr<comm::llama::StreamTransport> transport = io.stream_transport;
     if (!transport) {
         transport = comm::llama::make_stream_socket_transport();
     }
 
-    const std::string model_name = model_from_params(params);
+    const std::string request_model = resolve_model_name(model_name, params);
     const int max_tokens = max_tokens_from_params(params);
     // T10b：轮数来自 cil_max_history；预算 0 表示外部未知 gguf，自推导兜底
     const std::size_t max_turns = max_history_turns_from_params(params);
     const std::size_t budget_chars = context_budget_chars > 0
         ? context_budget_chars
         : history_char_budget(effective_context_tokens(params, 0));
-    std::vector<HistoryTurn> history;  // 前端内存，不进后端 /api/command
+    std::vector<HistoryTurn> history;  // 前端内存滑窗，后端不保存对话历史（C12）
 
     int consecutive_errors = 0;
     bool quit = false;
@@ -212,12 +292,16 @@ int run_chat_loop(uint16_t llama_port,
         const std::vector<ChatMessage> messages = build_messages(history, line);
         comm::llama::HttpRequest request;
         request.host = "127.0.0.1";
-        request.port = llama_port;
+        request.port = api_port;
         request.method = "POST";
-        request.path = "/v1/chat/completions";
-        request.body = build_chat_body(model_name, messages, max_tokens);
+        request.path = kBackendChatPath;
+        request.body = build_chat_body(request_model, messages, max_tokens);
         request.content_type = "application/json";
         request.timeout_ms = kStreamTimeoutMs;
+        if (!bearer_token.empty()) {
+            // C11：附的是 ctl 会话令牌（lingshu.ctl），与任务 token 严格分离
+            request.headers.emplace_back("Authorization", "Bearer " + bearer_token);
+        }
 
         bool stream_error = false;
         std::string stream_error_text;
@@ -229,6 +313,18 @@ int run_chat_loop(uint16_t llama_port,
             request, [&](const comm::llama::StreamEvent& event) {
                 switch (event.type) {
                     case comm::llama::StreamEvent::Type::data: {
+                        std::string payload_error;
+                        const SsePayloadKind kind =
+                            classify_sse_payload(event.data, payload_error);
+                        if (kind == SsePayloadKind::error) {
+                            // 后端错误载荷（闸门拒绝 / 未加载 / 鉴权失败 / 中继失败）
+                            stream_error = true;
+                            stream_error_text = payload_error;
+                            break;
+                        }
+                        if (kind == SsePayloadKind::ignore) {
+                            break;
+                        }
                         const StreamDelta delta = extract_stream_delta(event.data);
                         if (!delta.content.empty()) {
                             write_out(io, delta.content);
@@ -267,17 +363,17 @@ int run_chat_loop(uint16_t llama_port,
                                                            : stream_error_text));
             const bool alive = io.process_alive ? io.process_alive() : true;
             if (!alive) {
-                // 进程已死（例如被外部 /api/resource/release 强制终止）：退出循环
+                // 后端已死（例如被 /stop 或外部 /api/resource/unload 终止）：退出循环
                 const unsigned long exit_code =
                     io.process_exit_code ? io.process_exit_code() : 0UL;
-                write_err(io, "[会话] llama-server 进程已退出（exit_code="
+                write_err(io, "[会话] 灵枢后端进程已退出（exit_code="
                                   + std::to_string(exit_code) + "），结束会话");
                 quit = true;
                 break;
             }
             if (consecutive_errors >= kErrorHintThreshold) {
                 write_err(io, "[提示] 已连续 " + std::to_string(consecutive_errors) +
-                                  " 轮失败；可继续输入重试，或 exit 退出后检查 llama-server");
+                                  " 轮失败；可继续输入重试，或 exit 退出后检查灵枢后端");
             }
             continue;
         }

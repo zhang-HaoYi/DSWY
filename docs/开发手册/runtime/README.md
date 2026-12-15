@@ -67,6 +67,8 @@ include/runtime/
 │   ├── cpu_info.hpp         # CpuProbe 类
 │   ├── cpu_topology.hpp     # cpu_core_info / cpu_topology / query_topology() / logical_thread_count()
 │   ├── gpu_info.hpp         # GpuProbe / GpuProbeService
+│   ├── nvidia_smi_probe.hpp # NvidiaSmiProbe（nvidia-smi 子进程 GPU 探测后端）
+│   ├── memory_info.hpp      # memory_usage / query_memory_usage()（系统内存可用量）
 │   ├── performance_monitor.hpp # PerformanceMonitor 性能监视
 │   └── device.hpp           # query_device() / cached_device()
 └── registry/                # 通用注册表子模块
@@ -84,7 +86,9 @@ src/runtime/
 ├── device/                  # 设备能力检测实现（编译目标 runtime_device）
 │   ├── cpu_info.cpp         # CPU 指令集检测 + Linux 物理核数解析
 │   ├── cpu_topology.cpp     # Windows 拓扑（GetLogicalProcessorInformationEx）+ 单源逻辑线程数
-│   ├── gpu_info.cpp         # GPU 可插拔探测服务
+│   ├── gpu_info.cpp         # GPU 可插拔探测服务（默认注册 nvidia-smi）
+│   ├── nvidia_smi_probe.cpp # nvidia-smi 子进程探测实现（ProcessPipe + CSV 解析）
+│   ├── memory_info.cpp      # GlobalMemoryStatusEx 内存可用量实现
 │   ├── performance_monitor.cpp # 性能监视实现
 │   └── device.cpp           # 统一入口实现
 └── registry/
@@ -133,7 +137,8 @@ mylib_add_library(
 | 向后兼容 | ✅ | thread::thread_pool 转发头文件 |
 | CPU 架构/指令集检测 | ✅ | CpuProbe：x86 CPUID（SSE~AVX-512 + XCR0）/ ARM 编译宏 + /proc/cpuinfo |
 | 设备信息统一入口 | ✅ | query_device() / cached_device()（线程安全惰性缓存） |
-| GPU 可插拔探测 | ✅ | GpuProbe / GpuProbeService，默认无后端不探测、不依赖 RHI |
+| GPU 可插拔探测 | ✅ | GpuProbe / GpuProbeService，默认注册 nvidia-smi 后端（ProcessPipe 免链接图形 API，无 GPU 优雅降级） |
+| 系统内存可用量查询 | ✅ | memory_info.hpp：Windows GlobalMemoryStatusEx，其它平台 valid=false |
 | 性能监视 | ✅ | PerformanceMonitor：帧时间/均值最值/帧率（std::chrono 全平台） |
 | GPU 计时扩展点 | 🟡 | PerformanceMonitor::register_gpu_timer 预留，需上层接入后端 |
 | 线程安全键值注册表 | ✅ | KeyValueRegistry：set_*/get<T>/has_key/remove/clear/size/keys/dump |

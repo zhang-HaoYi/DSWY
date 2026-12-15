@@ -64,10 +64,14 @@ int run_launcher(const CliOptions& opts) {
     }
 
 #ifdef LINGSHU_BUILD_UI
-    // LINGSHU_BUILD_UI=ON：无参启动在后端就绪后进入 UI 占位接口
-    enter_ui_placeholder();
+    // LINGSHU_BUILD_UI=ON：无参启动在后端就绪后进入 UI 占位接口；
+    // --noui 三别名（opts.no_ui）置位时跳过 UI 循环。
+    if (!opts.no_ui) {
+        enter_ui_placeholder();
+    }
 #else
-    // LINGSHU_BUILD_UI=OFF：打印后端地址后退出 0（后端常驻，不退出）
+    // LINGSHU_BUILD_UI=OFF：打印后端地址后退出 0（后端常驻，不退出）；
+    // 无 UI 编译时三别名无副作用，本分支不含任何 no_ui 引用。
     std::cout << "灵枢后端地址：http://127.0.0.1:" << port << std::endl;
 #endif
 

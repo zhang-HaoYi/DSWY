@@ -100,7 +100,9 @@ struct socket_config {
     bool keep_alive = false;        ///< 保活机制
     uint32_t send_buffer_size = 0;  ///< 发送缓冲区大小
     uint32_t recv_buffer_size = 0;  ///< 接收缓冲区大小
-    uint32_t timeout_ms = 0;        ///< 超时时间（毫秒）
+    uint32_t timeout_ms = 0;        ///< 超时时间（毫秒），大于 0 时同时作为收发默认超时
+    uint32_t recv_timeout_ms = 0;   ///< 接收超时（毫秒），0 表示回落到 timeout_ms
+    uint32_t send_timeout_ms = 0;   ///< 发送超时（毫秒），0 表示回落到 timeout_ms
 };
 
 }

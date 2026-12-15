@@ -48,11 +48,12 @@ http_connection& http_connection::operator=(http_connection&& other) noexcept {
 }
 
 bool http_connection::connect() {
-    client_ = std::make_unique<network::tcp_client>();
-
     socket_config sock_config;
     sock_config.timeout_ms = config_.connect_timeout_ms;
     sock_config.keep_alive = config_.keep_alive;
+    sock_config.recv_timeout_ms = config_.read_timeout_ms;
+    sock_config.send_timeout_ms = config_.write_timeout_ms;
+    client_ = std::make_unique<network::tcp_client>(sock_config);
 
     auto result = client_->connect(config_.host, config_.port);
     if (!result.ok()) {

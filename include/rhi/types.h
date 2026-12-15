@@ -186,6 +186,9 @@ namespace rhi {
         r32g32_float,
         r32g32b32_float,
         r32g32b32a32_float,
+        // 整数格式（着色器侧以 uvecN 读写，采样必须用 NEAREST）
+        r32_uint,        // R32_UINT：单通道 32 位无符号整数
+        r32g32_uint,     // R32G32_UINT：双通道 32 位无符号整数（Census 48 bit 用 uvec2 承载）
         // 深度格式
         d16_unorm,
         d24_unorm_s8_uint,
@@ -533,6 +536,31 @@ namespace rhi {
         explicit rhi_error(const char* message) : std::runtime_error(message) {}
     };
 
+    // ===== T1：fence wait 埋点的编译期关闭通道（零开销）=====
+    //
+    // 现状（N3 + R5 + T5-R0）是**无条件**埋点：每个 wait 一次 relaxed 原子加、
+    // 每个 wait 区间一次 steady_clock 取时、每次提交一次线程局部 kind 写。
+    // 本块给出一条编译期通道：MYLIB_PERF_FENCE_STATS = 0 ⇒ 全部埋点**调用点**
+    // 整段被 #if 剔除（不留分支、不留计数、不留符号），getter / reset 仍然保留
+    // 并恒返回 0，从而不破坏既有引用与链接。
+    //
+    // 为什么缺省是 1（而不是跟着 MYLIB_PERF_PROFILE 走）：
+    // 本设施的读数已被**生产侧**与**既有测试**消费，默认关掉会直接改行为/红测试：
+    //   · src/AI/neural_network/compute/gpu_path_telemetry.cpp（fence_wait_* 快照）
+    //   · src/AI/neural_network/training/dag_trainer.cpp（逐轮打印）
+    //   · tests: test_fp16_perf_ab（DEBUG_EXPECT_GT(fence_total,0)）、
+    //     test_v2_dx12_parallel（断言 batch_tail 次数上下界）、
+    //     test_epoch_event_cost / test_vram_pool_baseline /
+    //     test_gpu_cpu_benchmark(_dx12)（读数并打印）
+    // 故缺省保持既有口径；要拿「零开销关闭态」构建时显式 -DMYLIB_PERF_FENCE_STATS=0。
+    // 定义 MYLIB_PERF_PROFILE 时同样为 1（profile 本身就要这些读数）。
+#ifndef MYLIB_PERF_FENCE_STATS
+    #define MYLIB_PERF_FENCE_STATS 1
+#endif
+
+    // 编译期常量形态（供调用方写 static_assert / if constexpr，避免 #if 满天飞）
+    inline constexpr bool rhi_perf_fence_stats_enabled = (MYLIB_PERF_FENCE_STATS != 0);
+
     // N3：fence wait 观测（进程级；DX12 wait_for_queue / GL submit_and_wait 埋点）
     // 纯计数、不改控制流；reset 供 benchmark 在两段测量间清零。
     //
@@ -592,7 +620,13 @@ namespace rhi {
     // T5-R0：fence 等待耗时累计 RAII —— 紧随 note_fence_wait()（次数）构造，
     // 析构时把本作用域墙钟按「构造时线程当前 kind」入 µs 桶（guard 内构造保证
     // kind 与同一次 note 一致；纯观测，不改控制流/次数）。
+    //
+    // T1：MYLIB_PERF_FENCE_STATS=0 时本类退化为**空类**（不取时、不入桶）——
+    // 调用点源码不变（仍可构造 fence_wait_elapsed waited;），但编译器优化后
+    // 不留 steady_clock 调用、不留原子加、不留成员。（不做成宏是因为调用点
+    // 很多，宏化会逼着改 6 处调用点源码，收益为零。）
     class fence_wait_elapsed {
+#if MYLIB_PERF_FENCE_STATS
     public:
         fence_wait_elapsed()
             : kind_(current_fence_wait_kind()),
@@ -607,6 +641,26 @@ namespace rhi {
     private:
         fence_wait_kind kind_;
         std::chrono::steady_clock::time_point t0_;
+#else
+    public:
+        fence_wait_elapsed() = default;
+        ~fence_wait_elapsed() = default;
+        fence_wait_elapsed(const fence_wait_elapsed&) = delete;
+        fence_wait_elapsed& operator=(const fence_wait_elapsed&) = delete;
+#endif
     };
+
+    // ── T1：埋点调用点的编译期门（源级 #if，供后端实现头统一使用）──
+    // 用法（DX12/GL 的 wait 路径）：
+    //     #if MYLIB_PERF_FENCE_STATS
+    //         note_fence_wait();
+    //         fence_wait_elapsed waited;
+    //     #endif
+    // 关闭时该段整段消失（无调用、无符号引用）。
+    // getter / reset 保留且恒返回 0：保证既有测试与 telemetry 引用照旧编译。
+    //
+    // fence_wait_kind_guard 不参与关闭：它只是线程局部 kind 的 RAII 标记，
+    // 且调用点分布广（compute_shader.h / dx12_device.h），关掉它会连带改控制流
+    // 观测形态；保留它为轻量空转（count=0 时读到的分项自然全 0）。
 
 }

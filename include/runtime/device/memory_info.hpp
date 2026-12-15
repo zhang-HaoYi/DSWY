@@ -19,6 +19,10 @@ namespace runtime::device {
 struct memory_usage {
     std::uint64_t total_bytes = 0;      // 物理内存总量（字节）
     std::uint64_t available_bytes = 0;  // 当前可用物理内存（字节）
+    // 提交上限（字节）：物理内存 + 页面文件的总提交额度，Windows 取
+    // GlobalMemoryStatusEx 的 ullTotalPageFile（它本身就是物理+页面文件之和）；
+    // 非 Windows 平台为 0 表示未知，调用方应跳过提交上限判定。
+    std::uint64_t commit_limit_bytes = 0;
     bool valid = false;                 // 查询是否成功（失败/不支持为 false）
 };
 

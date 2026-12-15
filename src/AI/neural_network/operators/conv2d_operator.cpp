@@ -86,10 +86,17 @@ void p2d_unpack(const core::aligned_vector<uint32_t>& words, size_t n, float* ds
 // T4b：conv2d 算子内多线程内核（按输出空间列切分）
 // ==============================================================================
 //
-// 切分方式：把「本批 N 个样本 × Hout 行输出」展开成 N*Hout 个**行单元**（每单元 =
-// 一整行输出 = Wout 个空间列），块 = 一段连续行单元。每个块在**自己的列区间**内
-// 完成 im2col → GEMM → +bias 三段，块与块之间没有任何共享写（列区间互不重叠），
-// 因此不存在跨块归约，也不需要汇总步骤。
+// 切分方式（T4 起：列单元 = 16 列 tile + 尾部单列，**不再是行单元/oh 段**）：
+// 每个样本的 out_spatial = Hout*Wout 个输出空间列切成 `ntiles + tail` 个**列单元**
+// （详见下方「列单元布局」），N 个样本各展开一份 ⇒ blocks 按 `units = N*(ntiles+tail)`
+// 均分。每个块在**自己的列区间**内完成 im2col → GEMM → +bias 三段，块与块之间没有任何
+// 共享写（列区间互不重叠），因此不存在跨块归约，也不需要汇总步骤。
+//
+// 为什么必须按 16 列 tile 切（T4 的根因与修法）：
+//   gemm 的列（N 维）路径分两类 —— 整 16 列走 AVX 微核 FMA 链、尾部 <16 列走标量余数。
+//   旧的「行单元」切法块首列 j0 = oh0*Wout（Wout=40/20/10/5 ⇒ 永远不是 16 的倍数），
+//   同一列在算子内并行与整段 gemm 里落到**不同路径** ⇒ 1~3 ULP 差异 ⇒ 位级门过不去。
+//   按 tile 切后块的列分类与整段 gemm 完全一致（论证见下），逐位相等。
 //
 // 为什么按“空间列（GEMM 的 N 维）”切，而不是按“输出通道（M 维）”切：
 // 推理卷积的 M = out_channels 常常只有 16~64，M 维即使切也只能切出 2~8 块（gemm_mt
@@ -121,6 +128,19 @@ void p2d_unpack(const core::aligned_vector<uint32_t>& words, size_t n, float* ds
 // `core::decide_intraop` 按「实测单位工作量耗时 + 实测派发/收割开销 + 当前负载」给出
 // （见 core/intraop_scheduler.h 与 docs/开发手册/ai/neural_network/core/intraop_scheduler.md）。
 
+// 列单元布局（T4「十六列对齐」）：把一个样本的 out_spatial 个输出空间列分成
+//   · 前 ntiles 个单元，每单元 = 1 个完整的 16 列 tile，列区间 [u*16, (u+1)*16)；
+//   · 尾部 tail = out_spatial % 16 个单元，每单元 = 1 列，列区间 [nvec + (u-ntiles), …)。
+// N 个样本各按同一布局展开 ⇒ 全局单元号 = 样本号 × units_per_sample + 样本内单元号。
+//
+// 为什么单元必须按 16 列 tile 切（而不是按整行/oh 段切）：
+//   gemm 的列（N 维）路径按「整 16 列的 AVX 微核（FMA 链）」与「尾部 <16 列的标量
+//   余数」分成两类；块首列若不落在 16 的倍数上，同一列在块内与整段 gemm 里会落到
+//   不同路径 ⇒ 1~3 ULP 差异 ⇒ 位级门（memcmp==0）过不去。按 tile 切后：
+//     · 全在 tile 区 ⇒ 块起止都是 16 的倍数，整段走向量路径；
+//     · 跨 tile 区与尾部 ⇒ 前 16k 列向量 + 末 r 列标量，与整段 gemm 的列分类相同；
+//     · 全在尾部 ⇒ 块内 N<16 ⇒ 全标量，与整段 gemm 的尾部列逐列同序。
+//   ⇒ 与 v3 块内核（`v3/run/executor.cpp` 的 tail/ntiles/units，实测 memcmp==0）同口径。
 struct ConvColBlockCtx {
     const float* in = nullptr;      ///< 输入 [N, C, H, W]（连续）
     float* out = nullptr;           ///< 输出 [N, M, out_spatial]
@@ -133,40 +153,67 @@ struct ConvColBlockCtx {
     int out_spatial = 0;            ///< Hout * Wout
     int M = 0, K = 0;               ///< 输出通道数 / 每列元素数（Cin*k*k）
     size_t col_size = 0;            ///< 单样本列缓冲元素数（K * out_spatial）
-    int units = 0;                  ///< 行单元总数（N * Hout）
+    int units = 0;                  ///< 列单元总数（= N * units_per_sample，块体按它均分）
     int blocks = 1;                 ///< 本次切分的块数
     std::atomic<bool>* failed = nullptr;  ///< gemm 失败旗标（块内不抛异常）
+    // ⚠ 不再有 ntiles / nvec / units_per_sample 字段：块体在 `conv_col_block` 开头用
+    //   `conv_col_layout(out_spatial, …)` 现算（T4 修复轮收敛，行为逐位不变）。
 };
 
-// 单样本、「行区间 [oh0, oh1) → 列区间 [oh0*Wout, oh1*Wout)」的 im2col + GEMM + bias
-void conv_col_slice(const ConvColBlockCtx& c, int n, int oh0, int oh1) {
-    const int j0 = oh0 * c.Wout;
-    const int ncols = (oh1 - oh0) * c.Wout;
+// out_spatial → 列单元布局（tail 尾部单列数 / nvec 16 倍前缀 / ntiles 16 列 tile 数）。
+// 与 v3 块内核 `v3/run/executor.cpp` 的 tail/nvec/ntiles 同式、同义（那边已实测 memcmp==0）。
+inline void conv_col_layout(int out_spatial, int& tail, int& nvec, int& ntiles) {
+    tail = out_spatial % 16;
+    nvec = out_spatial - tail;
+    ntiles = nvec / 16;
+}
+
+// 样本内单元号 u → 该单元的起始列（u == units_per_sample 是合法右端点 ⇒ out_spatial）
+// 参数 ntiles/nvec 由调用方用 conv_col_layout 算出：块体**内部现算**、不从 ctx 透传。
+inline int conv_col_unit_start(int u, int ntiles, int nvec) {
+    return (u < ntiles) ? u * 16 : nvec + (u - ntiles);
+}
+
+// 单样本、列区间 [j0, j0+ncols) 的 im2col + GEMM + bias
+// （块界由调用方保证落在 16 的倍数或尾部余数区内部；见 conv_col_unit_start/conv_col_block）
+void conv_col_slice(const ConvColBlockCtx& c, int n, int j0, int ncols) {
+    if (ncols <= 0) return;
     float* col = c.col + static_cast<size_t>(n) * c.col_size + static_cast<size_t>(j0);
     const float* sample_in = c.in + static_cast<size_t>(n) *
                                        static_cast<size_t>(c.C) *
                                        static_cast<size_t>(c.H) * static_cast<size_t>(c.W);
 
     // ── im2col（只写本块的列区间；行步长恒为 out_spatial）──
+    // 按「行段」遍历列区间：段 = 同一 oh 内的一段连续 ow，除法只在段边界发生。
+    // 每个 (ci,kh,kw) 行写入的**值**与整段 im2col 逐元素相同（同一 im_h/im_w 判据、
+    // 同一 zero-fill 语义），只是跳过区间外的列 ⇒ 纯拷贝/置零，无浮点运算顺序问题。
     for (int ci = 0; ci < c.C; ++ci) {
         for (int kh = 0; kh < c.k; ++kh) {
             for (int kw = 0; kw < c.k; ++kw) {
                 const int col_row = (ci * c.k + kh) * c.k + kw;
                 float* dst = col + static_cast<size_t>(col_row) * static_cast<size_t>(c.out_spatial);
-                for (int oh = oh0; oh < oh1; ++oh) {
-                    const int im_h = oh * c.s + kh - c.p;
-                    float* dst_row = dst + static_cast<size_t>(oh - oh0) * static_cast<size_t>(c.Wout);
+                const int ih_base = kh - c.p;
+                const int iw_base = kw - c.p;
+                int t = 0;
+                while (t < ncols) {
+                    const int j = j0 + t;
+                    const int oh = j / c.Wout;
+                    const int ow = j % c.Wout;
+                    const int len = std::min(ncols - t, c.Wout - ow);
+                    const int im_h = oh * c.s + ih_base;
                     if (im_h < 0 || im_h >= c.H) {
-                        std::memset(dst_row, 0, sizeof(float) * static_cast<size_t>(c.Wout));
-                        continue;
+                        std::memset(dst + t, 0, sizeof(float) * static_cast<size_t>(len));
+                    } else {
+                        const float* src = sample_in +
+                            (static_cast<size_t>(ci) * static_cast<size_t>(c.H) +
+                             static_cast<size_t>(im_h)) * static_cast<size_t>(c.W);
+                        const int iw0 = iw_base + ow * c.s;
+                        for (int u = 0; u < len; ++u) {
+                            const int im_w = iw0 + u * c.s;
+                            dst[t + u] = (im_w >= 0 && im_w < c.W) ? src[im_w] : 0.0f;
+                        }
                     }
-                    const float* src = sample_in +
-                        (static_cast<size_t>(ci) * static_cast<size_t>(c.H) +
-                         static_cast<size_t>(im_h)) * static_cast<size_t>(c.W);
-                    for (int ow = 0; ow < c.Wout; ++ow) {
-                        const int im_w = ow * c.s + kw - c.p;
-                        dst_row[ow] = (im_w >= 0 && im_w < c.W) ? src[im_w] : 0.0f;
-                    }
+                    t += len;
                 }
             }
         }
@@ -193,21 +240,46 @@ void conv_col_slice(const ConvColBlockCtx& c, int n, int oh0, int oh1) {
     }
 }
 
-// 块体：块号区间 [begin, end) → 行单元区间（按块号均分 units，末块吃到余数）
+// 块体：块号区间 [begin, end) → 列单元区间（按块号均分 units，末块吃到余数）
+//
+// 单元 → (样本 n, 列区间) 映射（T4 新口径，N > 1 时按「样本内列单元」展开）：
+//   units          = N * units_per_sample
+//   n              = u / units_per_sample          （全局单元号 → 样本号）
+//   us             = u % units_per_sample          （样本内单元号）
+//   j0(us)         = (us <  ntiles) ? us * 16 : nvec + (us - ntiles)
+//   其中 nvec = ntiles * 16 = out_spatial - tail。右端点 us == units_per_sample 也合法
+//   （= out_spatial），故一个块即使跨样本，也能拿到每段的精确列区间。
+// 块内一个样本的单元区间 [us0, us1) ⇒ 列区间 [j0(us0), j0(us1))：
+//   · 全在 tile 区 ⇒ 起止都是 16 的倍数（整段向量路径）；
+//   · 跨 tile 区与尾部 ⇒ 前 (ntiles-us0)*16 列向量 + 末 (us1-ntiles) 列标量；
+//   · 全在尾部 ⇒ 长度 < 16 ⇒ 全标量，与整段 gemm 的尾部列逐列同序。
+// ⇒ 块内每一列的「列分类」（向量/标量）与整段 gemm 完全一致 ⇒ 逐位相等。
+// N == 1 时退化为单样本同一口径（units_per_sample == units）。
+//
+// 布局在**块体内部现算**（T4 修复轮收敛）：`ntiles / nvec / units_per_sample` 全部
+// 可由 ctx 已持有的 `out_spatial` 推出（两次除法一次取模），故不再作为 ctx 字段透传
+// ⇒ continuation 链路（Conv2dAsyncForward / Conv2dAsyncBlockCtx / make_block_ctx /
+// async_block_entry）上的 3 字段 × 4 处改动点全部归零。纯函数、结果逐位不变。
 void conv_col_block(void* raw, int begin, int end) {
     auto& c = *static_cast<ConvColBlockCtx*>(raw);
+    int tail = 0, nvec = 0, ntiles = 0;
+    conv_col_layout(c.out_spatial, tail, nvec, ntiles);
+    const int ups = ntiles + tail;
+    if (ups <= 0) return;
     for (int b = begin; b < end; ++b) {
         const int u0 = static_cast<int>(static_cast<long long>(c.units) * b / c.blocks);
         const int u1 = static_cast<int>(static_cast<long long>(c.units) * (b + 1) / c.blocks);
         int u = u0;
         while (u < u1) {
-            const int n = u / c.Hout;
-            const int oh0 = u % c.Hout;
-            int oh1 = u1 - n * c.Hout;         // 本样本内的结束行（不含）
-            if (oh1 > c.Hout) oh1 = c.Hout;
-            if (oh1 <= oh0) break;
-            conv_col_slice(c, n, oh0, oh1);
-            u = n * c.Hout + oh1;
+            const int n = u / ups;
+            const int us0 = u - n * ups;
+            int us1 = u1 - n * ups;            // 本样本内的结束单元（不含）
+            if (us1 > ups) us1 = ups;
+            if (us1 <= us0) break;
+            const int j0 = conv_col_unit_start(us0, ntiles, nvec);
+            const int j1 = conv_col_unit_start(us1, ntiles, nvec);
+            conv_col_slice(c, n, j0, j1 - j0);
+            u = n * ups + us1;
         }
     }
 }
@@ -345,13 +417,23 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
     // 旧的静态阈值（每块 ≥256 空间列）已删除，阈值语义内化为决策器的
     // 「每块最少工作量 + 实测派发/收割开销」判据（见 core/intraop_scheduler.h）。
     const int intraop_hint = static_cast<int>(core::intraop_subtasks());
+    // T4：切分单元从「行单元 N*Hout」改为「列单元 N*(ntiles+tail)」（1 个单元 = 1 个
+    // 16 列 tile，或尾部 1 列）。决策器的 total_units 必须同步成新的单元语义，否则
+    // `blocks = min(grain_blocks, width_budget, hint, total_units)` 会用错的单元数封顶
+    // （例如 out_spatial=1600 时尾列数 0、旧口径 40 个行单元 vs 新口径 100 个列单元）。
+    int tail = 0, nvec = 0, ntiles = 0;
+    conv_col_layout(out_spatial, tail, nvec, ntiles);
+    const int units_per_sample = ntiles + tail;
+    const long long units = static_cast<long long>(N) *
+                            static_cast<long long>(units_per_sample);
     core::intraop_decision sched;
     if (intraop_hint > 1) {
-        const long long units = static_cast<long long>(N) * static_cast<long long>(Hout);
         core::intraop_work_desc wd;
         wd.kind = core::intraop_op_kind::conv2d;
-        // 归一化工作量 = MAC 数：N * M * Hout * Wout * K（K = Cin*k*k）
-        wd.work_units = units * static_cast<long long>(Wout) * static_cast<long long>(M) *
+        // 归一化工作量 = MAC 数：N * M * Hout * Wout * K（K = Cin*k*k）——**与单元口径无关**，
+        // 单元切法变了它也逐字不变（决策器的成本归一化必须跨版本可比）。
+        wd.work_units = static_cast<long long>(N) * static_cast<long long>(M) *
+                        static_cast<long long>(Hout) * static_cast<long long>(Wout) *
                         static_cast<long long>(K);
         wd.total_units = units;
         wd.hint = intraop_hint;
@@ -377,7 +459,7 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
         ctx.M = M;
         ctx.K = K;
         ctx.col_size = col_size;
-        ctx.units = static_cast<int>(N) * Hout;
+        ctx.units = static_cast<int>(units);
         ctx.blocks = sched.blocks;
         std::atomic<bool> gemm_failed{false};
         ctx.failed = &gemm_failed;
@@ -1748,6 +1830,359 @@ mylib::result<Tensor> Conv2dOperator::backward_gpu_impl(const Tensor& grad_outpu
                                  : std::vector<size_t>{dl.host_data().size()});
     std::copy(dl.host_data().begin(), dl.host_data().end(), result.data());
     return mylib::result<Tensor>::success(std::move(result));
+}
+
+// ==============================================================================
+// T8 / S1-b：conv2d continuation —— 句柄 + 块体适配（**定义顺序：先句柄后成员函数**）
+// ==============================================================================
+//
+// 为什么必须新增入口而不是拆 forward()（方案 §6.6 F1）：
+//   `C2fOperator::run_chain`（c2f_operator.cpp:340-341）是
+//   `result = op->forward(result.value())`，逐个子算子串行调用并**立即使用返回值**；
+//   `SPPFOperator::forward` 同理。把 `forward()` 改成「返回 pending」会让复合算子读到
+//   未写完的 Tensor，而 V2 图里 conv2d 的绝大多数调用恰恰来自复合算子。
+//   新增入口的附带好处：V1 与复合算子**物理上走不到**这段代码 ⇒ C1（V1 位级不变）从
+//   「设计纪律」变成「结构保证」，不需要任何 flag。
+//
+// 「序」的实质是 move 而非快照（方案 §6.6 末段）：
+//   块体跑在池线程上，而 `std::mutex` 必须由加锁线程解锁（池线程解锁是 UB）⇒ 算子守卫
+//   **必须在并行段开始前释放**。一旦释放，另一帧会立刻进入同一算子执行 `forward()`，
+//   那里会 `cached_input_ = input` / `cached_col_.resize(...)` / 新建 `out_buf`。若只
+//   「快照」（复制），数据安全但要多拷 4.9MB + 7.4MB；更关键的是**输出缓冲**根本没法
+//   快照（它是本次计算的产物）。故把 `cached_input_` / 输出缓冲 / col 缓冲的所有权
+//   **move 进句柄**：另一帧的 `forward()` 看到的是空 `cached_input_`/空 `cached_col_`，
+//   它自己会重新填 —— 互不踩。
+//   代价（方案已明示）：打破「一算子一份缓存」不变量，@640 conv_3 的 col ≈7.4MB/份 ×
+//   3 帧 ≈ +15MB。缓解手段是 `col_pool_` 空缓冲复用链（kColPoolMax=3）。
+//
+// 输出缓冲为什么用 `shared_ptr<aligned_vector<float>>`：
+//   `forward()` 的 `out_buf(N*M*out_spatial, 0.0f)` 被**构造函数零初始化**，而并行块体
+//   只写自己的列区间 ⇒ 必须保留同样的零初始化，否则「本该留下 0 的元素」会变成脏值
+//   ⇒ **破坏位级一致**。shared_ptr 保证只创建一次、块体共享同一份，且不会在块运行
+//   期间被移动/重分配。
+//
+// 与「收」阶段的关系（零新增锁序面）：
+//   `finish_forward_async` **不取**算子守卫、**不取** router：它只碰句柄自己持有的内存。
+//   router 写入与 `complete_node_` 由引擎在 `on_complete` 回调里做。于是今日「guard 与
+//   router_m 嵌套持有」在 continuation 下退化为「先后」，方向仍是 `op_guard → router_m`，
+//   不新增环（方案 §6.6「锁序不变（且更弱）」）。
+//
+// C1 的零开销面：
+//   `begin_forward_async` 里的 `decide_intraop(desc, /*reserve_quota=*‍/false)` 只在
+//   `intraop_hint > 1` 时才调用（与 `forward()` 同一条判据）⇒ V1 / 训练链 / 未声明
+//   `num_subtasks` 的调用**根本不进决策器**，零额外原子操作。
+
+// 句柄：把「一次 continuation 前向」所需的**全部状态**从算子成员里搬出来。
+// 生命周期：`begin_forward_async` 创建 → 引擎交给 continuation 执行器（块任务与
+// on_complete 共同以 shared_ptr 保活）→ `finish_forward_async` 消费。
+// 块体只读写这里、**绝不碰算子成员** ⇒ 守卫可以提前释放。
+class Conv2dAsyncForward {
+public:
+    // ── 形状 ──
+    size_t N = 1, C = 0;
+    int H = 0, W = 0;
+    int k = 0, s = 0, p = 0;
+    int Hout = 0, Wout = 0;
+    int M = 0, K = 0;
+    int out_spatial = 0;
+    size_t col_size = 0;
+    // 列单元布局（T4）：**只保留 units**。`ntiles / nvec / units_per_sample` 不再存字段
+    // ——块体 `conv_col_block` 在开头用 `conv_col_layout(out_spatial, …)` 现算
+    // （T4 修复轮收敛：纯函数、行为逐位不变，省掉 3 字段 × 4 处透传）。
+    int units = 0;        ///< 列单元总数 = N * units_per_sample（块体按它均分）
+    int blocks = 1;
+    bool is3d = false;
+
+    // ── 权重/偏置指针（只读；推理期权重不变，取用于持守卫期间）──
+    const float* wmat = nullptr;
+    const float* bias = nullptr;
+
+    // ── 「序」move 进来的缓存所有权 ──
+    Tensor input;
+    size_t batch_n = 1;
+    bool cache_half = false;
+    int out_h = 0, out_w = 0;
+    core::aligned_vector<float> col;
+    std::shared_ptr<core::aligned_vector<float>> out_buf;
+
+    // ── 决策与失败旗标 ──
+    core::intraop_decision decision;
+    std::shared_ptr<std::atomic<bool>> gemm_failed;
+};
+
+
+core::aligned_vector<float> Conv2dOperator::take_col_buffer(size_t need) {
+    for (size_t i = 0; i < col_pool_.size(); ++i) {
+        if (col_pool_[i].capacity() >= need) {
+            core::aligned_vector<float> buf = std::move(col_pool_[i]);
+            col_pool_.erase(col_pool_.begin() + static_cast<std::ptrdiff_t>(i));
+            buf.resize(need);   // capacity 足够时零分配
+            return buf;
+        }
+    }
+    return core::aligned_vector<float>(need);
+}
+
+void Conv2dOperator::give_col_buffer(core::aligned_vector<float>&& buf) {
+    // 复用链只保活「有容量」的空缓冲；超上限就丢掉（让 allocator 回收）。
+    if (buf.capacity() == 0) return;
+    if (col_pool_.size() >= kColPoolMax) return;
+    col_pool_.push_back(std::move(buf));
+}
+
+std::shared_ptr<Conv2dAsyncForward> Conv2dOperator::begin_forward_async(const Tensor& input) {
+    // ── 前置校验：任一不满足即返回 nullptr，调用方走原 `forward()` ──
+    if (in_channels_ == 0 || out_channels_ == 0 || kernel_size_ == 0) return nullptr;
+    if (!check_layout(input).ok()) return nullptr;
+    if (input.ndim() != 3 && input.ndim() != 4) return nullptr;
+
+    const bool is3d = (input.ndim() == 3);
+    const size_t N = is3d ? 1 : input.dim(0);
+    const size_t C = is3d ? input.dim(0) : input.dim(1);
+    const int H = static_cast<int>(is3d ? input.dim(1) : input.dim(2));
+    const int W = static_cast<int>(is3d ? input.dim(2) : input.dim(3));
+    if (C != in_channels_) return nullptr;
+
+    const int k = static_cast<int>(kernel_size_);
+    const int s = static_cast<int>(stride_);
+    const int p = static_cast<int>(padding_);
+    const int Hout = (H + 2 * p - k) / s + 1;
+    const int Wout = (W + 2 * p - k) / s + 1;
+    if (Hout <= 0 || Wout <= 0) return nullptr;
+
+    const size_t cnk = in_channels_ * kernel_size_ * kernel_size_;
+    const size_t col_size = cnk * static_cast<size_t>(Hout) * static_cast<size_t>(Wout);
+    const int M = static_cast<int>(out_channels_);
+    const int out_spatial = Hout * Wout;
+    const int K = static_cast<int>(cnk);
+
+    // ── 决策：只有调用方声明了并行宽度才问决策器（与 forward() 同一判据 ⇒ V1 零触达）──
+    // T4：单元口径 = 列单元（16 列 tile + 尾部单列），与 forward() 逐字同源。
+    // 决策期算一次 layout（块体不重算 layout 字段，见 conv_col_block 注释）。
+    const int intraop_hint = static_cast<int>(core::intraop_subtasks());
+    int col_tail = 0;
+    int col_nvec = 0;
+    int col_ntiles = 0;
+    conv_col_layout(out_spatial, col_tail, col_nvec, col_ntiles);
+    const int units_per_sample = col_ntiles + col_tail;
+    const long long units = static_cast<long long>(N) *
+                            static_cast<long long>(units_per_sample);
+    core::intraop_decision sched;
+    if (intraop_hint > 1) {
+        core::intraop_work_desc wd;
+        wd.kind = core::intraop_op_kind::conv2d;
+        wd.work_units = static_cast<long long>(N) * static_cast<long long>(M) *
+                        static_cast<long long>(Hout) * static_cast<long long>(Wout) *
+                        static_cast<long long>(K);
+        wd.total_units = units;
+        wd.hint = intraop_hint;
+        // ★ reserve_quota=false：额度由 continuation 的弹性份额统一发放（见头文件）
+        sched = core::decide_intraop(wd, /*reserve_quota=*/false);
+    }
+    // 决策说「不值得 / 切不出 / 无并行上下文」⇒ 让调用方走原 `forward()`。
+    // 拒绝路径的单线程计时采样（intraop_serial_timer）在 forward() 里，本入口只补记
+    // 「进来过、但判不并行」这一笔决策（对 hint<=1 内部直接 return，零开销）。
+    if (sched.blocks < 2) {
+        core::note_intraop_decision(sched);
+        return nullptr;
+    }
+
+    // ── 「序」：把成员缓存的所有权 move 进句柄 ──
+    auto h = std::make_shared<Conv2dAsyncForward>();
+    h->N = N;
+    h->C = C;
+    h->H = H;
+    h->W = W;
+    h->k = k;
+    h->s = s;
+    h->p = p;
+    h->Hout = Hout;
+    h->Wout = Wout;
+    h->M = M;
+    h->K = K;
+    h->out_spatial = out_spatial;
+    h->col_size = col_size;
+    h->units = static_cast<int>(units);
+    h->blocks = sched.blocks;
+    h->decision = sched;
+    h->is3d = is3d;
+    h->wmat = weight_.value().data();
+    h->bias = bias_.value().data();
+    h->gemm_failed = std::make_shared<std::atomic<bool>>(false);
+
+    // 输入：与 forward() 的 `cached_input_ = input` 等价（前向结束后算子持有的就是这份，
+    // backward 依赖它）。这里**move 进句柄**、成员清空 ⇒ 另一帧的 forward() 看不到旧值。
+    h->input = std::move(cached_input_);
+    h->input = input;
+    h->batch_n = N;
+    // P2-D：half 存储标记在**填充点**统一重置（与 forward() 同点、同语义）
+    h->cache_half = p2d_half_storage();
+    h->out_h = Hout;
+    h->out_w = Wout;
+
+    // col 缓冲：从复用链取（够容量则零分配）
+    h->col = take_col_buffer(N * col_size);
+
+    // 输出缓冲：shared_ptr + 零初始化（与 forward() 的 out_buf 构造语义逐字一致）
+    h->out_buf = std::make_shared<core::aligned_vector<float>>(
+        N * out_channels_ * static_cast<size_t>(out_spatial), 0.0f);
+
+    return h;
+}
+
+mylib::result<Tensor> Conv2dOperator::finish_forward_async(
+    std::shared_ptr<Conv2dAsyncForward> handle) {
+    if (!handle) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument,
+            "Conv2dOperator::finish_forward_async: 句柄为空");
+    }
+    if (handle->gemm_failed && handle->gemm_failed->load(std::memory_order_relaxed)) {
+        // 与 forward() 并行分支的失败文案同义（块内不抛异常，只置旗标）
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument,
+            "Conv2dOperator::forward: gemm 失败（算子内多线程内核）");
+    }
+
+    // ── 算子缓存的移交：输入与形状信息回填成员（backward 依赖它们）──
+    // 此时**不取守卫**（本线程不持有它）。这些成员只在「本算子下一次 forward 进入时」
+    // 被读取，而那次进入必须重新取守卫；本算子当前仍处于「已 begin 未 finish」的节点
+    // 独占期（引擎保证同一节点不会并发开始两次）⇒ 无竞争。
+    cached_input_ = std::move(handle->input);
+    cached_batch_n_ = handle->batch_n;
+    out_h_ = handle->out_h;
+    out_w_ = handle->out_w;
+    cache_half_ = handle->cache_half;
+    if (!cache_half_) cached_col_words_.clear();
+
+    // ── col 缓冲回填（与 forward() 的两条轨道逐字对齐）──
+    // · OFF 轨：col 留在 cached_col_ 供 backward 使用；多余的旧缓冲交复用链。
+    // · ON 轨 ：打包成 half 字后**真释放** fp32（与 forward() 的 `cached_col_ = {}` 同义）。
+    if (handle->cache_half) {
+        p2d_pack(handle->col.data(), handle->N * handle->col_size, cached_col_words_);
+        cached_col_ = {};                    // 真释放（归还容量）
+        give_col_buffer(std::move(handle->col));
+    } else {
+        give_col_buffer(std::move(cached_col_));
+        cached_col_ = std::move(handle->col);
+    }
+
+    // ── 输出 Tensor（与 forward() 同形/同序）──
+    Tensor out({handle->N, out_channels_,
+                static_cast<size_t>(handle->Hout), static_cast<size_t>(handle->Wout)});
+    std::copy(handle->out_buf->begin(), handle->out_buf->end(), out.data());
+
+    if (handle->is3d) {
+        return mylib::result<Tensor>::success(out.squeeze(0));
+    }
+    return mylib::result<Tensor>::success(std::move(out));
+}
+
+// ── 访问自由函数（引擎侧唯一入口）──
+int conv2d_async_blocks(const std::shared_ptr<Conv2dAsyncForward>& h) {
+    return h ? h->blocks : 1;
+}
+
+// 块体上下文：头文件里只有前向声明（`class Conv2dAsyncBlockCtx`），实现在此。
+// 块任务只在**读**这些字段，故块内无竞争。
+class Conv2dAsyncBlockCtx {
+public:
+    const float* in = nullptr;
+    float* out = nullptr;
+    float* col = nullptr;
+    const float* wmat = nullptr;
+    const float* bias = nullptr;
+    int C = 0, H = 0, W = 0;
+    int k = 0, s = 0, p = 0;
+    int Hout = 0, Wout = 0;
+    int out_spatial = 0;
+    int M = 0, K = 0;
+    size_t col_size = 0;
+    // 列单元布局只留 units：`ntiles / nvec / units_per_sample` 由 `conv_col_block`
+    // 用 `conv_col_layout(out_spatial, …)` 现算（T4 修复轮收敛，行为逐位不变）。
+    int units = 0;
+    int blocks = 1;
+    std::atomic<bool>* failed = nullptr;
+};
+
+std::shared_ptr<Conv2dAsyncBlockCtx> conv2d_make_block_ctx(
+    const std::shared_ptr<Conv2dAsyncForward>& h) {
+    if (!h) return nullptr;
+    auto c = std::make_shared<Conv2dAsyncBlockCtx>();
+    c->in = h->input.data();
+    c->out = h->out_buf ? h->out_buf->data() : nullptr;
+    c->col = h->col.data();
+    c->wmat = h->wmat;
+    c->bias = h->bias;
+    c->C = static_cast<int>(h->C);
+    c->H = h->H;
+    c->W = h->W;
+    c->k = h->k;
+    c->s = h->s;
+    c->p = h->p;
+    c->Hout = h->Hout;
+    c->Wout = h->Wout;
+    c->out_spatial = h->out_spatial;
+    c->M = h->M;
+    c->K = h->K;
+    c->col_size = h->col_size;
+    c->units = h->units;
+    c->blocks = h->blocks;
+    c->failed = h->gemm_failed.get();
+    return c;
+}
+
+void* conv2d_block_ctx_raw(const std::shared_ptr<Conv2dAsyncBlockCtx>& ctx) {
+    return ctx.get();
+}
+
+// P0-3：把**最终授予的块数**回写进块体上下文。
+// 为什么要这个钩子（而不是让块体自己读执行器）：`conv_col_block` 的切分是
+// `u0 = units*b/blocks`、`u1 = units*(b+1)/blocks`，分母是 `ctx->blocks`。执行器只跑
+// `granted` 个块号 [0, granted)。若 `ctx->blocks` 仍是决策器的 `want > granted`：
+//   块号 [granted, want) 对应的**列单元区间**永远不会被任何块覆盖 ⇒ 输出末段保持
+//   init 的 0.0f ⇒ **静默数值截断**（t10 因 granted==want==31 侥幸 memcmp=0，覆盖不到）。
+// 回写在**任何块被提交/执行之前**、由调用线程完成（此刻块体尚未启动 ⇒ 无竞争）。
+void conv2d_block_ctx_set_blocks(void* raw, int granted_blocks) {
+    auto* a = static_cast<Conv2dAsyncBlockCtx*>(raw);
+    if (!a) return;
+    a->blocks = (granted_blocks >= 2) ? granted_blocks : 1;
+}
+
+void conv2d_async_block_entry(void* ctx, int begin, int end) {
+    auto* a = static_cast<Conv2dAsyncBlockCtx*>(ctx);
+    if (!a) return;
+    // 复用现成的纯块体 `conv_col_block`（本文件匿名命名空间里已可见）：
+    // 「按块号区间算列单元区间 → im2col + gemm + bias」的完整实现。
+    // **不重写算术**是位级一致的唯一可靠做法（同一段代码、同一循环嵌套）。
+    ConvColBlockCtx c;
+    c.in = a->in;
+    c.out = a->out;
+    c.col = a->col;
+    c.wmat = a->wmat;
+    c.bias = a->bias;
+    c.C = a->C;
+    c.H = a->H;
+    c.W = a->W;
+    c.k = a->k;
+    c.s = a->s;
+    c.p = a->p;
+    c.Hout = a->Hout;
+    c.Wout = a->Wout;
+    c.out_spatial = a->out_spatial;
+    c.M = a->M;
+    c.K = a->K;
+    c.col_size = a->col_size;
+    c.units = a->units;
+    c.blocks = a->blocks;
+    c.failed = a->failed;
+    conv_col_block(&c, begin, end);
+}
+
+const std::atomic<bool>& conv2d_async_failed(const std::shared_ptr<Conv2dAsyncForward>& h) {
+    static const std::atomic<bool> never{false};
+    if (!h || !h->gemm_failed) return never;
+    return *h->gemm_failed;
 }
 
 } // namespace AI::neural_network::operators

@@ -22,6 +22,8 @@ memory_usage query_memory_usage() {
     if (GlobalMemoryStatusEx(&status)) {
         usage.total_bytes = static_cast<std::uint64_t>(status.ullTotalPhys);
         usage.available_bytes = static_cast<std::uint64_t>(status.ullAvailPhys);
+        // ullTotalPageFile 即物理内存 + 全部页面文件的提交上限（C4 拒绝线）
+        usage.commit_limit_bytes = static_cast<std::uint64_t>(status.ullTotalPageFile);
         usage.valid = true;
     }
 #endif

@@ -279,7 +279,8 @@ DEBUG_TEST_F(json_frontend_fixture, cbs_fold_via_registry) {
     v3r::Registry fused;
     v3c::ensure_builtin_registered(fused);
     v3r::ensure_builtin_fusion_rules(fused);
-    // T9 前置 D：CompileOptions::enable_fusion 缺省 false ⇒ 融合必须显式启用
+    // T9 起 CompileOptions::enable_fusion 缺省为 true；此处仍显式写出，
+    // 使本用例的「融合臂」语义与缺省值解耦（T9 前缺省 false）
     v3c::CompileOptions fused_opts = opts;
     fused_opts.enable_fusion = true;
     auto p1 = v3c::compile(ir, fused, fused_opts);

@@ -9,7 +9,9 @@
 //       B 轨 `rhi::g_dx12_native_fp16_avail_override = 1`（DXC cs_6_2 native）
 //     钉住后断言 `conv2d`/`dense` 的 A/B 数值**不恒等**（恒等 ⇒ 轨道未生效，FAIL）。
 //  ② 计数断言（按探针实测集）：`fp16_native_keys == {conv2d, dense}`（native fp16 源
-//     全仓只有这两个键）、`fp16_unsupported_keys ⊇ {conv_bn_silu}`（cbs 显式拒绝）。
+//     全仓只有这两个键）；`fp16_unsupported_keys == ∅`（13 键全部支持 fp16 ——
+//     `conv_bn_silu` 自 T6 起有 fp16 存储核（路线 A，无 native 源），执行器与其它键同口径
+//     计入 `fp16_nodes`，不再记 unsupported）。
 //     计数来源 = 执行器 `GpuFrameStats::fp16_native_nodes / fp16_unsupported_nodes`
 //     逐键单节点计划的实测累计（不是按注册表猜）。
 //  ③ 判定口径：fp16 `max_abs ≤ 5e-3`，**ULP 只打印不设门**；双参考（CPU fp32 判定、
@@ -53,6 +55,7 @@
 #include "rhi/fp16_env.h"
 
 #include "test_op_parity_common.h"  // op_parity::ulp_diff（T9 同口径）
+#include "t10_parity_keys.h"        // GPU 对拍键集 + 非 GPU 对拍排除集（T9 修复轮）
 
 using namespace AI::neural_network;
 using namespace AI::neural_network::v3;
@@ -493,7 +496,8 @@ int main(int argc, char** argv) {
     say("方案 docs/compose/plans/2026-11-18-t10-dx12-gpu-execplan.md §1 G2/G6 / §6 T10.4");
     say("口径 docs/开发手册/ai/neural_network/v3/gpu_backend.md §4.2 / §4.3 / §6");
     say("门：fp16 max_abs<=5e-3（ULP 只打印）；A/B 不恒等（native 键）；"
-        "fp16_native_keys=={conv2d,dense}；fp16_unsupported_keys⊇{conv_bn_silu}");
+        "fp16_native_keys=={conv2d,dense}；fp16_unsupported_keys==∅"
+        "（13 键全部支持 fp16；cbs 走路线 A 存储核）");
     say("========================================================================");
 
     sayf("[DEV] force_register_all -> %d", rhi::force_register_all());
@@ -532,10 +536,24 @@ int main(int argc, char** argv) {
     const std::vector<std::string> registry_keys = reg.operator_keys();
     std::vector<std::string> flat_keys;
     for (const auto& k : registry_keys) flat_keys.push_back(k);
-    sayf("[FP16-KEYS] registry_operator_keys=%zu", flat_keys.size());
-    if (flat_keys.size() != 13) {
-        say("[FP16-KEYS] FAIL: 注册表键数不等于 13");
+    // T9 修复轮：键数核对口径 = 注册表键集 − 非 GPU 对拍排除集（kNonGpuParityKeys，
+    // 语义 = CPU-only、阶段 1 无 GPU 入口，现为 pose_head）== kGpuParityKeys（13 键）。
+    const std::set<std::string> reg_set(flat_keys.begin(), flat_keys.end());
+    const std::set<std::string> excl_set = t10_parity::non_gpu_parity_key_set();
+    const std::set<std::string> reg_subset = t10_parity::gpu_parity_subset(reg_set);
+    const std::set<std::string> expect_set = t10_parity::probe_key_set();
+    sayf("[FP16-KEYS] registry_operator_keys=%zu excluded=%zu gpu_parity_subset=%zu",
+         flat_keys.size(), excl_set.size(), reg_subset.size());
+    if (reg_subset != expect_set) {
+        say("[FP16-KEYS] FAIL: 注册表键集(剔除排除集)与 GPU 对拍键集不一致");
         ++g_fail;
+    }
+    // 排除集自检：排除键必须真的在注册表里（过期排除会掩盖注册表缩键）。
+    for (const auto& k : excl_set) {
+        if (reg_set.count(k) == 0) {
+            sayf("[FP16-KEYS] FAIL: 排除键不在注册表中: %s", k.c_str());
+            ++g_fail;
+        }
     }
 
     // ── 逐档 A/B 两轨（算子级 = 官方门）─────────────────────────────────────
@@ -607,19 +625,9 @@ int main(int argc, char** argv) {
             counts[key] = run_executor_fp16(plan, inputs);
         }
 
-        if (key == "conv_bn_silu") {
-            sayf("[FP16] %-13s %-34s A=SKIP B=SKIP  conv_bn_silu 显式拒绝 fp16 存储"
-                 "（cbs 着色器无 fp16 变体）⇒ 不可测",
-                 key.c_str(), shape_label.c_str());
-            PairStat ps;
-            ps.key = key;
-            ps.shape_label = shape_label;
-            pair_stats.push_back(ps);
-            continue;
-        }
-
         // A 轨（legacy = fp32 算 + fp16 存）
         OpRun a;
+        double a_ms = 0.0;
         {
             Fp16PinScope pin(true, /*legacy=*/true, -1);
             // 钉住自证：A 轨必须 legacy=true（否则 DXC 可用时会自动选 native）
@@ -628,10 +636,14 @@ int main(int argc, char** argv) {
                 ++g_fail;
             }
             comp::precision_scope scope(true);
+            const auto ta0 = std::chrono::steady_clock::now();
             a = run_gpu_op(plan, inputs);
+            a_ms = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - ta0).count();
         }
         // B 轨（强制 DXC native；只有 conv2d/dense 有 native 源，其余键无源 ⇒ 仍走 legacy）
         OpRun b;
+        double b_ms = 0.0;
         {
             Fp16PinScope pin(true, /*legacy=*/false, 1);
             if (rhi::fp16_legacy_fp32 ||
@@ -640,7 +652,10 @@ int main(int argc, char** argv) {
                 ++g_fail;
             }
             comp::precision_scope scope(true);
+            const auto tb0 = std::chrono::steady_clock::now();
             b = run_gpu_op(plan, inputs);
+            b_ms = std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - tb0).count();
         }
 
         if (!a.dispatch_ok || !a.gpu_result || !b.dispatch_ok || !b.gpu_result) {
@@ -669,6 +684,12 @@ int main(int argc, char** argv) {
              native_key ? (mab.bit_equal ? "  [NATIVE-KEY-IDENTICAL]" : "  [NATIVE-KEY-DISTINCT]")
                         : "");
         if (!gate) ++g_fail;
+        // cbs：本轮新增 fp16 存储核（路线 A，无 native 源 ⇒ A/B 同源恒等），
+        // 报告单次 op 调用耗时（含上下载，无 baseline；首次含管线编译）
+        if (key == "conv_bn_silu") {
+            sayf("[FP16-TIME] conv_bn_silu %s 单次op调用(含上下载) A=%.3f ms B=%.3f ms",
+                 shape_label.c_str(), a_ms, b_ms);
+        }
 
         PairStat ps;
         ps.key = key;
@@ -699,7 +720,8 @@ int main(int argc, char** argv) {
         }
     }
     {
-        // native 源集合自证（G6：全仓仅 conv2d/dense）；cbs 只出现在 SKIP 分支
+        // native 源集合自证（G6：全仓仅 conv2d/dense）；cbs 只有存储变体（无 native 源），
+        // 不计入 native 集合，其 fp16 门由上面 A/B 轨直测
         bool conv_ok = native_key_distinct.count("conv2d") != 0 &&
                        native_key_distinct["conv2d"];
         bool dense_ok = native_key_distinct.count("dense") != 0 &&
@@ -712,7 +734,7 @@ int main(int argc, char** argv) {
 
     // ── 断言 2：计数断言（执行器实测）fp16_native_keys / fp16_unsupported_keys ──
     say("");
-    std::set<std::string> native_keys, unsupported_keys;
+    std::set<std::string> native_keys, unsupported_keys, fp16_keys;
     for (const auto& [key, kc] : counts) {
         sayf("[FP16-COUNT] %-13s ran=%d fp16_nodes=%d native_nodes=%d "
              "unsupported_nodes=%d gpu_nodes=%d internal_cpu=%d fail_fb=%d exc_fb=%d",
@@ -721,23 +743,33 @@ int main(int argc, char** argv) {
              kc.fail_fallback_nodes, kc.exception_fallback_nodes);
         if (kc.native_nodes > 0) native_keys.insert(key);
         if (kc.unsupported_nodes > 0) unsupported_keys.insert(key);
+        if (kc.fp16_nodes > 0) fp16_keys.insert(key);
     }
     {
-        std::string nk, uk;
+        std::string nk, uk, fk;
         for (const auto& k : native_keys) nk += (nk.empty() ? "" : ",") + k;
         for (const auto& k : unsupported_keys) uk += (uk.empty() ? "" : ",") + k;
+        for (const auto& k : fp16_keys) fk += (fk.empty() ? "" : ",") + k;
         const std::set<std::string> expect_native = {"conv2d", "dense"};
         const bool native_ok = native_keys == expect_native;
-        const bool unsupported_ok =
-            unsupported_keys.find("conv_bn_silu") != unsupported_keys.end();
+        // 13 键同口径：当前没有「显式拒绝 fp16」的键 ⇒ 该集合必须为空
+        const bool unsupported_ok = unsupported_keys.empty();
+        // cbs 自 T6 起有 fp16 存储核（路线 A，无 native 源）：执行器与其它键同口径
+        // 计入 fp16_nodes，且不再记 unsupported
+        const auto cbs_it = counts.find("conv_bn_silu");
+        const bool cbs_ok = cbs_it != counts.end() && cbs_it->second.ran &&
+                            cbs_it->second.fp16_nodes > 0 &&
+                            cbs_it->second.unsupported_nodes == 0;
         sayf("[FP16-COUNT] fp16_native_keys={%s} 期望={conv2d,dense} => %s", nk.c_str(),
              native_ok ? "PASS" : "FAIL");
-        sayf("[FP16-COUNT] fp16_unsupported_keys={%s} ⊇ {conv_bn_silu} => %s", uk.c_str(),
+        sayf("[FP16-COUNT] fp16_unsupported_keys={%s} 期望=∅ => %s", uk.c_str(),
              unsupported_ok ? "PASS" : "FAIL");
+        sayf("[FP16-COUNT] fp16_keys={%s} conv_bn_silu 计入 fp16_nodes 且 unsupported=0 => %s",
+             fk.c_str(), cbs_ok ? "PASS" : "FAIL");
         // 计数覆盖 13 键（dfl_anchor 编译期折叠无节点 ⇒ 无执行器产物，记 N/A）
         sayf("[FP16-COUNT] 执行器计数键数=%zu（13 键 - dfl_anchor 折叠 = 12 期望）",
              counts.size());
-        if (!native_ok || !unsupported_ok || counts.size() != 12) ++g_fail;
+        if (!native_ok || !unsupported_ok || !cbs_ok || counts.size() != 12) ++g_fail;
         if (counts.find("dfl_anchor") != counts.end()) {
             say("[FP16-COUNT] 注: dfl_anchor 不应有执行器计数（编译期折叠，无节点）");
             ++g_fail;

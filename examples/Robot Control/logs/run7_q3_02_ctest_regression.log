@@ -1,0 +1,65 @@
+=== T3 质量轮 门6 回归 2026-12-06 20:39:14 ===
+
+--- ctest --test-dir build -C Debug -R ^test_cv_ ---
+Test project E:/文档/work_space/C++/My_lib/build
+      Start 291: test_cv_scaling
+ 1/14 Test #291: test_cv_scaling ..................   Passed    1.06 sec
+      Start 292: test_cv_hash
+ 2/14 Test #292: test_cv_hash .....................   Passed    0.20 sec
+      Start 293: test_cv_interpolation
+ 3/14 Test #293: test_cv_interpolation ............   Passed    0.19 sec
+      Start 294: test_cv_algo
+ 4/14 Test #294: test_cv_algo .....................   Passed    0.16 sec
+      Start 295: test_cv_orb
+ 5/14 Test #295: test_cv_orb ......................   Passed    5.59 sec
+      Start 296: test_cv_io
+ 6/14 Test #296: test_cv_io .......................   Passed    0.26 sec
+      Start 297: test_cv_plot
+ 7/14 Test #297: test_cv_plot .....................   Passed    1.64 sec
+      Start 298: test_cv_depth_colormap
+ 8/14 Test #298: test_cv_depth_colormap ...........   Passed    1.90 sec
+      Start 299: test_cv_stereo_depth
+ 9/14 Test #299: test_cv_stereo_depth .............   Passed    0.08 sec
+      Start 300: test_cv_camera_interpolation
+10/14 Test #300: test_cv_camera_interpolation .....***Not Run (Disabled)   0.00 sec
+      Start 301: test_cv_camera_upscale
+11/14 Test #301: test_cv_camera_upscale ...........***Not Run (Disabled)   0.00 sec
+      Start 302: test_cv_stereo_camera
+12/14 Test #302: test_cv_stereo_camera ............***Not Run (Disabled)   0.00 sec
+      Start 303: test_cv_realsense_camera
+13/14 Test #303: test_cv_realsense_camera .........   Passed    7.55 sec
+      Start 304: test_cv_stereo_census
+14/14 Test #304: test_cv_stereo_census ............   Passed    0.72 sec
+
+100% tests passed, 0 tests failed out of 11
+
+Label Time Summary:
+interactive    =   0.00 sec*proc (3 tests)
+
+Total Test time (real) =  19.47 sec
+
+The following tests did not run:
+	300 - test_cv_camera_interpolation (Disabled)
+	301 - test_cv_camera_upscale (Disabled)
+	302 - test_cv_stereo_camera (Disabled)
+EXITCODE=0
+
+--- ctest --test-dir build -C Debug -R depth_backproject ---
+Test project E:/文档/work_space/C++/My_lib/build
+    Start 344: test_depth_backproject_cv
+1/1 Test #344: test_depth_backproject_cv ........   Passed    0.04 sec
+
+100% tests passed, 0 tests failed out of 1
+
+Total Test time (real) =   0.07 sec
+EXITCODE=0
+
+--- ctest --test-dir build -C Release -R depth_backproject ---
+Test project E:/文档/work_space/C++/My_lib/build
+    Start 344: test_depth_backproject_cv
+1/1 Test #344: test_depth_backproject_cv ........   Passed    0.03 sec
+
+100% tests passed, 0 tests failed out of 1
+
+Total Test time (real) =   0.06 sec
+EXITCODE=0

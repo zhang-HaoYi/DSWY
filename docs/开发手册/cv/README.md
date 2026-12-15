@@ -422,7 +422,7 @@ mylib_CV (STATIC)
 | Windows | camera 枚举 | MF 预筛（`MFEnumDeviceSources`）+ DSHOW 优先 + CAP_ANY 兜底；`enumerate_cameras` 单索引 3s 超时保险 |
 | Windows | camera 打开 | MSMF 提速：`_putenv("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0")`，须在任何 `VideoCapture` 前 |
 | Windows | camera RealSense | 四路流（彩色 BGR8 / 深度 Z16 / IR1 Y8 / IR2 Y8）走 librealsense2。`realsense2` 是 **SHARED** 库，`realsense2.dll` 需随 exe 部署（本仓库 vcpkg AppLocal 已生效）。需 USB3 才可能四路同开 640×480@30 |
-| 全平台 | camera RealSense | 无平台分支，SDK 支持处即可用；未找到 SDK 时 `src/CV/CMakeLists.txt` 自动降级为 `realsense_camera_stub.cpp`，消费方无需 `#if`。真机行为（四路协商、align 后 IR 帧是否保留、depth_scale 实测值）未验证，见 [camera/realsense_camera.md](./camera/realsense_camera.md) §8 |
+| 全平台 | camera RealSense | 无平台分支，SDK 支持处即可用；未找到 SDK 时 `src/CV/CMakeLists.txt` 自动降级为 `realsense_camera_stub.cpp`，消费方无需 `#if`。真机行为（四路协商、align 后 IR 帧是否保留、depth_scale 实测值）已于 2026-12-05 在 D435i（序列号 109622072395，固件 5.15.1）实测通过，见 [camera/realsense_camera.md](./camera/realsense_camera.md) §8 |
 | 全平台 | camera 深度单位 | 双目默认内置 HBVCAM-W2280U3-2 V22 规格推算的**名义标定**（非实测），默认输出公制米；生产前须实测覆盖。米制值域无上界，伪彩需百分位裁剪（`include/CV/camera/depth_colormap.h`，见 [camera/depth_colormap.md](./camera/depth_colormap.md)） |
 | Windows | capture | DXGI Desktop Duplication 屏幕捕获；`WindowManager` 依赖 Win32 `EnumWindows`/`FindWindowA`（头文件无条件 include `<windows.h>`） |
 | Windows | gpu | DX12 优先（`select_backend`），`TypedUAVLoadAdditionalFormats` 不支持时金字塔层数强制为 1、遮挡混合与中值批跳过 |

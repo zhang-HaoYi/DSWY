@@ -1,0 +1,126 @@
+================================================================================
+run7_t1_lds_probe.log
+T1 阻断项实测：AMD Radeon 610M 核显的 OpenGL 共享内存（LDS）上限
+================================================================================
+
+[1] 采集信息
+--------------------------------------------------------------------------------
+采集时间        : 2026-12-06 17:41:56（本机本地时间，复跑于 17:40:36 结果一致）
+采集人          : T1 实现者（子代理 t1-lds-probe）
+采集主机        : 本机（Windows，x64 进程）
+采集目的        : 判定 7x7 Census 方案所需 25,888 B 共享内存是否超出驱动上限，
+                  决定 census_window 默认值取 7 还是降级到 5
+探针程序        : %TEMP%\lds_probe\lds_probe.cpp 编译产物 %TEMP%\lds_probe\lds_probe.exe
+                  探针源码与二进制均位于 %TEMP%，未落入仓库
+探针实现要点    : CreateWindowA + ChoosePixelFormat + SetPixelFormat + wglCreateContext
+                  + wglMakeCurrent 建立真实 GL 上下文，经 wglGetProcAddress 加载 GL 4.3
+                  入口；未导出 NvOptimusEnablement，保证上下文落在核显而非 RTX 5060
+探针退出码      : 0
+
+[2] 上下文落点（证明跑在核显上，不是 RTX 5060）
+--------------------------------------------------------------------------------
+GL_VENDOR                     = ATI Technologies Inc.
+GL_RENDERER                   = AMD Radeon(TM) 610M
+GL_VERSION                    = 4.6.0 Compatibility Profile Context 26.11.2.261112
+GL_SHADING_LANGUAGE_VERSION   = 4.60
+GL_ARB_compute_shader         = YES
+GL_ARB_shader_storage_buffer_object = YES
+
+[3] 查询项、值、单位（逐项实测）
+--------------------------------------------------------------------------------
+查询项（GL 常量名 / 常量值）                        实测值              单位/说明
+--------------------------------------------------------------------------------
+GL_MAX_COMPUTE_SHARED_MEMORY_SIZE (0x8262)          65536               字节 (B)
+  ——换算                                            64.000              KiB
+GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS (0x90DF)      4                   个（异常，见 [5]）
+GL_MAX_COMPUTE_WORK_GROUP_SIZE[X]                   -1                  个（异常，见 [5]）
+GL_MAX_COMPUTE_WORK_GROUP_SIZE[Y]                   -1                  个（异常，见 [5]）
+GL_MAX_COMPUTE_WORK_GROUP_SIZE[Z]                   -1                  个（异常，见 [5]）
+GL_MAX_COMPUTE_WORK_GROUP_COUNT[X]                  2147483647          个（= 2^31-1）
+GL_MAX_COMPUTE_WORK_GROUP_COUNT[Y]                  65535               个
+GL_MAX_COMPUTE_WORK_GROUP_COUNT[Z]                  65535               个
+GL_MAX_SHADER_STORAGE_BLOCK_SIZE (0x90DE)           2147483647          字节 (B)
+
+[4] 真实着色器 dispatch 验证（比单纯查询更硬：查询值可能是驱动虚报）
+--------------------------------------------------------------------------------
+对每种共享内存尺寸，均编译并链接一个 local_size_x=16, local_size_y=16 的 compute
+shader，声明 shared uint s_buf[N]，写入后经 std430 SSBO 回读校验结果非零。
+N 的取值按目标字节数折算；每例都检查 glGetProgramiv(GL_LINK_STATUS) 与 glGetError。
+
+用例                                      申请共享内存   链接+执行   glError   回读校验
+--------------------------------------------------------------------------------
+5x5_census_15424B                         15424 B        OK          0x0000    256/256 非零
+7x7_census_25888B                         25888 B        OK          0x0000    256/256 非零
+driver_reported_limit                     65536 B        OK          0x0000    256/256 非零
+65536B                                    65536 B        OK          0x0000    256/256 非零
+
+结论：25,888 B（7x7 方案）与 65,536 B（驱动上报上限）均可真实链接并执行，
+不是「查询报大但链接失败」的假象。
+
+[5] 异常值与口径说明（如实记录，不掩盖）
+--------------------------------------------------------------------------------
+- GL_MAX_COMPUTE_WORK_GROUP_SIZE 三维全部返回 -1。该驱动对
+  glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_SIZE, i, ...) 返回 -1，
+  属驱动查询口径问题（真值应为每维上限，通常 X=1024）。本项数据不可信，
+  生产代码 info.max_compute_work_group_size 若取到 -1 会转成 4294967295，
+  属既有隐患，不在 T1 范围内修改，仅记录待后续任务处理。
+- GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS 返回 4。真值应 >= 1024（GL 规范下限
+  为 1024）。同为该驱动的查询口径问题，数据不可信。
+- 上述两项异常不影响本次 LDS 判定：LDS 值 65536 由真实着色器 dispatch
+  （[4] 中 65536 B 用例链接并执行成功）交叉验证，可信。
+
+[6] 判定结论
+--------------------------------------------------------------------------------
+实测 GL_MAX_COMPUTE_SHARED_MEMORY_SIZE = 65536 B（64 KiB）。
+
+对照 T1 判定表：
+  7x7 Census 方案所需共享内存 = 25,888 B <= 65536 B  -> 可行
+  设计报告中担心的「Windows AMD 驱动只报 32768」在本机不成立，实测为 65536
+  5x5 降级方案（15,424 B）同样可行，但无需降级
+
+判定：census_window 默认值取 7。
+依据：驱动上报 65536 B，且 25,888 B 的 7x7 用例已通过真实 compute shader
+链接与执行验证（[4]），余量 39,648 B（约 2.53 倍），不存在超限风险。
+
+[7] 对生产代码的落地要求（已在本轮实现）
+--------------------------------------------------------------------------------
+- include/rhi/device.h 的 struct device_info 新增
+  uint32_t max_compute_shared_memory_size = 0;（0 = 未知，调用方按 32768 兜底）
+- include/rhi/opengl/gl_device.h 的 get_device_info() 查询
+  GL_MAX_COMPUTE_SHARED_MEMORY_SIZE
+- include/rhi/vulkan/vk_device.h 的 get_device_info() 填
+  limits.maxComputeSharedMemorySize
+- include/rhi/directx12/dx12_device.h 的 get_device_info() 保持 0 并注释说明
+  DX12 无用户可寻址 LDS 上限概念
+
+[8] 探针原始输出（完整，未经删改）
+--------------------------------------------------------------------------------
+=== LDS PROBE START ===
+local_time=2026-12-06 17:41:56
+process_arch=x64
+NvOptimusEnablement_exported=NO (核显优先)
+GL_VENDOR=ATI Technologies Inc.
+GL_RENDERER=AMD Radeon(TM) 610M
+GL_VERSION=4.6.0 Compatibility Profile Context 26.11.2.261112
+GL_SHADING_LANGUAGE_VERSION=4.60
+has_GL_ARB_compute_shader=YES
+has_GL_ARB_shader_storage_buffer_object=YES
+GL_MAX_COMPUTE_SHARED_MEMORY_SIZE=0x8262 value=65536 bytes=65536
+GL_MAX_COMPUTE_SHARED_MEMORY_SIZE_kb=64.000
+GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS=0x90DF value=4
+GL_MAX_COMPUTE_WORK_GROUP_SIZE[X]=-1
+GL_MAX_COMPUTE_WORK_GROUP_SIZE[Y]=-1
+GL_MAX_COMPUTE_WORK_GROUP_SIZE[Z]=-1
+GL_MAX_COMPUTE_WORK_GROUP_COUNT[X]=2147483647
+GL_MAX_COMPUTE_WORK_GROUP_COUNT[Y]=65535
+GL_MAX_COMPUTE_WORK_GROUP_COUNT[Z]=65535
+GL_MAX_SHADER_STORAGE_BLOCK_SIZE=0x90DE value=2147483647 bytes=2147483647
+SHADER_CASE 5x5_census_15424B shared_bytes=15424 RESULT=OK glError=0x0000 nonzero_out=256/256
+SHADER_CASE 7x7_census_25888B shared_bytes=25888 RESULT=OK glError=0x0000 nonzero_out=256/256
+SHADER_CASE driver_reported_limit shared_bytes=65536 RESULT=OK glError=0x0000 nonzero_out=256/256
+SHADER_CASE 65536B shared_bytes=65536 RESULT=OK glError=0x0000 nonzero_out=256/256
+=== LDS PROBE END ===
+
+================================================================================
+日志结束
+================================================================================

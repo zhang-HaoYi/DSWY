@@ -322,6 +322,177 @@ DEBUG_TEST(multitask, executes_synthetic_input_with_kpt_channels) {
     DEBUG_EXPECT_TRUE(found_kpt);
 }
 
+// ── 5) T13-B：IR pose 事实 → 通用 kpt head spec（无 --task 兜底；不是草种表） ──
+DEBUG_TEST(multitask, pose_facts_generic_spec) {
+    const std::vector<std::int64_t> kshape{3, 3};
+    auto spec_r = v3::head_spec_from_pose(4, 9, kshape, "n37");
+    if (!spec_r.ok()) {
+        std::cout << "[multitask] pose-spec-fail: " << spec_r.message() << std::endl;
+    }
+    DEBUG_ASSERT_TRUE(spec_r.ok());
+    const v3::HeadSpec& spec = spec_r.value();
+    DEBUG_EXPECT_EQ(spec.kind, std::string("kpt"));
+    DEBUG_EXPECT_EQ(spec.branch_node, std::string("n37"));
+    DEBUG_EXPECT_EQ(spec.num_classes, std::int64_t{4});
+    DEBUG_EXPECT_EQ(spec.reg_max, std::int64_t{16});
+    DEBUG_EXPECT_EQ(spec.embed_dim, std::int64_t{0});
+    DEBUG_ASSERT_EQ(spec.species.size(), static_cast<std::size_t>(1));
+    DEBUG_EXPECT_EQ(spec.species[0].keypoints, std::int64_t{3});
+    DEBUG_EXPECT_FALSE(spec.species[0].crop);
+    DEBUG_ASSERT_EQ(spec.class_species.size(), static_cast<std::size_t>(4));
+    for (std::size_t c = 0; c < spec.class_species.size(); ++c) {
+        DEBUG_EXPECT_EQ(spec.class_species[c], std::int64_t{0});
+    }
+    // 单物种 + 全类别引用 ⇒ 每类 offset 0、通道 9（全部类别共享全部关键点通道）
+    auto lay_r = v3::derive_head_layout(spec);
+    if (!lay_r.ok()) {
+        std::cout << "[multitask] pose-layout-fail: " << lay_r.message() << std::endl;
+    }
+    DEBUG_ASSERT_TRUE(lay_r.ok());
+    const v3::HeadLayout& lay = lay_r.value();
+    DEBUG_EXPECT_EQ(lay.kpt_channels, std::int64_t{9});
+    DEBUG_ASSERT_EQ(lay.class_kpt_offset.size(), static_cast<std::size_t>(4));
+    DEBUG_ASSERT_EQ(lay.class_kpt_channels.size(), static_cast<std::size_t>(4));
+    for (std::size_t c = 0; c < 4; ++c) {
+        DEBUG_EXPECT_EQ(lay.class_kpt_offset[c], std::int64_t{0});
+        DEBUG_EXPECT_EQ(lay.class_kpt_channels[c], std::int64_t{9});
+    }
+
+    // 确定性拒绝：参数非法（确定性前缀 V3T1001）
+    const std::vector<std::int64_t> empty_shape{};
+    const std::vector<std::int64_t> zero_first{0, 3};
+    const std::vector<std::int64_t> mismatch{4, 3};   // 3*4=12 != kpt_channels 9
+    DEBUG_EXPECT_FALSE(v3::head_spec_from_pose(0, 9, kshape, "n37").ok());
+    DEBUG_EXPECT_FALSE(v3::head_spec_from_pose(4, 0, kshape, "n37").ok());
+    DEBUG_EXPECT_FALSE(v3::head_spec_from_pose(4, 9, empty_shape, "n37").ok());
+    DEBUG_EXPECT_FALSE(v3::head_spec_from_pose(4, 9, zero_first, "n37").ok());
+    DEBUG_EXPECT_FALSE(v3::head_spec_from_pose(4, 9, kshape, "").ok());
+    auto bad = v3::head_spec_from_pose(4, 9, mismatch, "n37");
+    DEBUG_EXPECT_FALSE(bad.ok());
+    if (!bad.ok()) {
+        std::cout << "[multitask] pose-spec-reject: " << bad.message() << std::endl;
+        DEBUG_EXPECT_TRUE(bad.message().find("V3T1001") != std::string::npos);
+    }
+}
+
+// ── 6) ★ T13-C C-4：通用 spec 的 K=2（kpt_shape=[2,3] ⇒ kpt_channels=6） ──
+// 与上游 YOLO 的 kpt_shape=[K,3] 对齐：K=1/2/4 都要能构造，且 kpt_channels 恒 = 3K。
+// K=2 在 T13-B 里只是「结构上不特殊」，没有用例；这里把 K=2 的单点/通道口径钉住。
+DEBUG_TEST(multitask, pose_facts_generic_spec_k2) {
+    const std::vector<std::int64_t> kshape{2, 3};
+    auto spec_r = v3::head_spec_from_pose(4, 6, kshape, "n37");
+    if (!spec_r.ok()) {
+        std::cout << "[multitask] pose-spec-k2-fail: " << spec_r.message() << std::endl;
+    }
+    DEBUG_ASSERT_TRUE(spec_r.ok());
+    const v3::HeadSpec& spec = spec_r.value();
+    DEBUG_EXPECT_EQ(spec.kind, std::string("kpt"));
+    DEBUG_EXPECT_EQ(spec.branch_node, std::string("n37"));
+    DEBUG_EXPECT_EQ(spec.num_classes, std::int64_t{4});
+    DEBUG_EXPECT_EQ(spec.reg_max, std::int64_t{16});
+    DEBUG_EXPECT_EQ(spec.embed_dim, std::int64_t{0});
+    DEBUG_ASSERT_EQ(spec.species.size(), static_cast<std::size_t>(1));
+    DEBUG_EXPECT_EQ(spec.species[0].keypoints, std::int64_t{2});
+    DEBUG_EXPECT_FALSE(spec.species[0].crop);
+    DEBUG_ASSERT_EQ(spec.class_species.size(), static_cast<std::size_t>(4));
+    DEBUG_ASSERT_EQ(spec.class_species[0], std::int64_t{0});
+
+    auto lay_r = v3::derive_head_layout(spec);
+    if (!lay_r.ok()) {
+        std::cout << "[multitask] pose-layout-k2-fail: " << lay_r.message() << std::endl;
+    }
+    DEBUG_ASSERT_TRUE(lay_r.ok());
+    const v3::HeadLayout& lay = lay_r.value();
+    DEBUG_EXPECT_EQ(lay.kpt_channels, std::int64_t{6});
+    DEBUG_ASSERT_EQ(lay.class_kpt_offset.size(), static_cast<std::size_t>(4));
+    DEBUG_ASSERT_EQ(lay.class_kpt_channels.size(), static_cast<std::size_t>(4));
+    for (std::size_t c = 0; c < 4; ++c) {
+        DEBUG_EXPECT_EQ(lay.class_kpt_offset[c], std::int64_t{0});
+        DEBUG_EXPECT_EQ(lay.class_kpt_channels[c], std::int64_t{6});
+    }
+
+    // 3*K 口径：K=1→3、K=4→12 同样可构造；K=2 配 9 通道必须被拒（V3T1001）
+    DEBUG_EXPECT_TRUE(v3::head_spec_from_pose(4, 3, {1, 3}, "n37").ok());
+    DEBUG_EXPECT_TRUE(v3::head_spec_from_pose(4, 12, {4, 3}, "n37").ok());
+    auto bad = v3::head_spec_from_pose(4, 9, kshape, "n37");
+    DEBUG_EXPECT_FALSE(bad.ok());
+    if (!bad.ok()) {
+        std::cout << "[multitask] pose-spec-k2-reject: " << bad.message() << std::endl;
+        DEBUG_EXPECT_TRUE(bad.message().find("V3T1001") != std::string::npos);
+    }
+    // kpt_shape 的校验口径（既有实现）：只按 3*kpt_shape[0] 定通道，第二维不参与判定。
+    // 这里把这个口径钉住，免得 T13-C 的启动期闸「额外加严」把 T13-B 能跑的 IR 变成退出。
+    DEBUG_EXPECT_TRUE(v3::head_spec_from_pose(4, 6, {2, 2}, "n37").ok());
+    DEBUG_EXPECT_TRUE(v3::head_spec_from_pose(4, 6, {2, 4}, "n37").ok());
+    DEBUG_EXPECT_TRUE(v3::head_spec_from_pose(4, 9, {3}, "n37").ok());
+}
+
+// ── 7) ★ T13-C C-1：启动期 pose 事实一致性闸（fail-fast 的可判定部分） ──
+// demo 在进入执行循环前用它判「事实自相矛盾」：此时能判的矛盾必须在启动期一次判死，
+// 不能等到逐帧后处理里刷屏。这里把「放行/拒绝」集合与 head_spec_from_pose 的口径对齐。
+DEBUG_TEST(multitask, pose_facts_consistency_gate) {
+    v3::PoseFacts f;   // present=false ⇒ 恒自洽（没有 pose 事实就没有矛盾）
+    DEBUG_EXPECT_TRUE(v3::pose_facts_consistency_error(f).empty());
+
+    f.present = true;
+    f.kpt_channels = 9;
+    f.kpt_shape = {3, 3};
+    f.head_node = "n37";
+    DEBUG_EXPECT_TRUE(v3::pose_facts_consistency_error(f).empty());
+    f.kpt_channels = 6;
+    f.kpt_shape = {2, 3};
+    DEBUG_EXPECT_TRUE(v3::pose_facts_consistency_error(f).empty());
+    f.kpt_channels = 12;
+    f.kpt_shape = {4, 3};
+    DEBUG_EXPECT_TRUE(v3::pose_facts_consistency_error(f).empty());
+
+    // ① kpt_channels <= 0
+    f.kpt_channels = 9;
+    f.kpt_shape = {3, 3};
+    f.kpt_channels = 0;
+    DEBUG_EXPECT_FALSE(v3::pose_facts_consistency_error(f).empty());
+    f.kpt_channels = -3;
+    DEBUG_EXPECT_FALSE(v3::pose_facts_consistency_error(f).empty());
+
+    // ② kpt_shape 为空 / kpt_shape[0] <= 0（长度/第二维不判 —— 与 head_spec_from_pose 对齐）
+    f.kpt_channels = 9;
+    f.kpt_shape = {};
+    DEBUG_EXPECT_FALSE(v3::pose_facts_consistency_error(f).empty());
+    f.kpt_shape = {0, 3};
+    DEBUG_EXPECT_FALSE(v3::pose_facts_consistency_error(f).empty());
+    // 只给第一维但 3*K 对得上：闸放行，库侧也构造得出（既有行为不变）
+    f.kpt_shape = {3};
+    DEBUG_EXPECT_TRUE(v3::pose_facts_consistency_error(f).empty());
+    DEBUG_EXPECT_TRUE(v3::head_spec_from_pose(4, 9, f.kpt_shape, f.head_node).ok());
+    f.kpt_shape = {3, 4};
+    DEBUG_EXPECT_TRUE(v3::pose_facts_consistency_error(f).empty());
+    DEBUG_EXPECT_TRUE(v3::head_spec_from_pose(4, 9, f.kpt_shape, f.head_node).ok());
+
+    // ③ kpt_channels != 3*K（自相矛盾的核心）
+    f.kpt_shape = {3, 3};
+    f.kpt_channels = 8;
+    DEBUG_EXPECT_FALSE(v3::pose_facts_consistency_error(f).empty());
+    f.kpt_channels = 12;
+    DEBUG_EXPECT_FALSE(v3::pose_facts_consistency_error(f).empty());
+    f.kpt_shape = {2, 3};
+    f.kpt_channels = 9;
+    DEBUG_EXPECT_FALSE(v3::pose_facts_consistency_error(f).empty());
+
+    // 口径对齐：闸放行的组合，head_spec_from_pose 也必须能构造
+    for (std::int64_t k : {std::int64_t{1}, std::int64_t{2}, std::int64_t{3},
+                           std::int64_t{4}, std::int64_t{6}}) {
+        v3::PoseFacts g;
+        g.present = true;
+        g.kpt_channels = 3 * k;
+        g.kpt_shape = {k, 3};
+        g.head_node = "n37";
+        DEBUG_EXPECT_TRUE(v3::pose_facts_consistency_error(g).empty());
+        DEBUG_EXPECT_TRUE(v3::head_spec_from_pose(4, g.kpt_channels, g.kpt_shape,
+                                                  g.head_node)
+                              .ok());
+    }
+}
+
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
     return debug::test::run_all_tests();

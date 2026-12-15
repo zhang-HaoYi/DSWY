@@ -1,0 +1,114 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-12-09-Robot-Control-红点追踪嘈杂背景误检治理.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-2e09ca9f9f",
+  "createdAt": "2026-12-09T15:06:33.378Z",
+  "updatedAt": "2026-12-11T07:46:52.199Z",
+  "sessions": [
+    {
+      "label": "s-2e09ca9f9f",
+      "id": "session-ab3f7e54-e299-461c-b883-f3856241b571",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-12-09T15:06:33.431Z",
+      "lastFrozen": "2026-12-09T15:10:22.801Z",
+      "checkpoints": [
+        {
+          "task": "T1",
+          "name": "laser-dual-criterion",
+          "round": "实现轮",
+          "file": "s-2e09ca9f9f__T1-laser-dual-criterion-实现轮.md"
+        },
+        {
+          "task": "T2",
+          "name": "laser-dual-criterion-qa",
+          "round": "质量轮",
+          "file": "s-2e09ca9f9f__T2-laser-dual-criterion-qa-质量轮.md"
+        },
+        {
+          "task": "T3",
+          "name": "laser-dark-recall-fix",
+          "round": "修复轮",
+          "file": "s-2e09ca9f9f__T3-laser-dark-recall-fix-修复轮.md"
+        },
+        {
+          "task": "T4",
+          "name": "laser-dark-recall-fixreview",
+          "round": "修复审查轮",
+          "file": "s-2e09ca9f9f__T4-laser-dark-recall-fixreview-修复审查轮.md"
+        },
+        {
+          "task": "T5",
+          "name": "laser-dye-gate-tune",
+          "round": "修复轮",
+          "file": "s-2e09ca9f9f__T5-laser-dye-gate-tune-修复轮.md"
+        },
+        {
+          "task": "T6",
+          "name": "laser-white-core-ringfill",
+          "round": "修复轮",
+          "file": "s-2e09ca9f9f__T6-laser-white-core-ringfill-修复轮.md"
+        },
+        {
+          "task": "T7",
+          "name": "laser-whitecore-fixreview",
+          "round": "修复审查轮",
+          "file": "s-2e09ca9f9f__T7-laser-whitecore-fixreview-修复审查轮.md"
+        },
+        {
+          "task": "T8",
+          "name": "laser-whitetophat",
+          "round": "修复轮",
+          "file": "s-2e09ca9f9f__T8-laser-whitetophat-修复轮.md"
+        },
+        {
+          "task": "T9",
+          "name": "laser-whitetophat-fixreview",
+          "round": "修复审查轮",
+          "file": "s-2e09ca9f9f__T9-laser-whitetophat-fixreview-修复审查轮.md"
+        },
+        {
+          "task": "T10",
+          "name": "laser-decouple-plateau",
+          "round": "修复轮",
+          "file": "s-2e09ca9f9f__T10-laser-decouple-plateau-修复轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-a675a962f9",
+      "id": "session-1684f57a-e8bb-4962-b194-b1a8bdc1a264",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-11T07:46:52.199Z",
+      "lastFrozen": "",
+      "checkpoints": []
+    }
+  ],
+  "tasks": [
+    "T1",
+    "T2",
+    "T3",
+    "T4",
+    "T5",
+    "T6",
+    "T7",
+    "T8",
+    "T9",
+    "T10"
+  ],
+  "files": [
+    "s-2e09ca9f9f__T1-laser-dual-criterion-实现轮.md",
+    "s-2e09ca9f9f__T2-laser-dual-criterion-qa-质量轮.md",
+    "s-2e09ca9f9f__T3-laser-dark-recall-fix-修复轮.md",
+    "s-2e09ca9f9f__T4-laser-dark-recall-fixreview-修复审查轮.md",
+    "s-2e09ca9f9f__T5-laser-dye-gate-tune-修复轮.md",
+    "s-2e09ca9f9f__T6-laser-white-core-ringfill-修复轮.md",
+    "s-2e09ca9f9f__T7-laser-whitecore-fixreview-修复审查轮.md",
+    "s-2e09ca9f9f__T8-laser-whitetophat-修复轮.md",
+    "s-2e09ca9f9f__T9-laser-whitetophat-fixreview-修复审查轮.md",
+    "s-2e09ca9f9f__T10-laser-decouple-plateau-修复轮.md"
+  ]
+}

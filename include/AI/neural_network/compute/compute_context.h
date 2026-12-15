@@ -24,6 +24,9 @@
 #include "rhi/compute_shader.h"
 #include "rhi/context.h"
 #include "rhi/backend_registry.h"
+// T16：设备发布时机。RHI 的服务定位器入口（set_active_device / get_active_device），
+// 方向恒为 AI -> rhi（C6 反向依赖为零：该头不含任何 AI 类型）。
+#include "rhi/active_device.h"
 #include "../../../message/print.hpp"
 #include "AI/neural_network/compute/compute_device.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
@@ -147,11 +150,22 @@ public:
         }
 
         initialized_ = true;
+        // T16：设备发布时机 —— 初始化成功出口把本上下文设备登记为进程级活跃设备。
+        // 放在 initialized_=true 之后：只有设备、调度器、缓冲池、显存限制全部就绪
+        // （= available() 为真的形态）才对外发布，中途失败不留半成品指针。
+        publish_active_device();
+        // T7-fusion-evidence（阻塞2）：重建成功 ⇒ 世代 +1（与 shutdown 各推一次，
+        // 一次完整 shutdown→initialize 恰好跨两个世代）。放最后：只有设备真正
+        // 可用才推进，初始化失败不虚增世代（失败路径的缓存无设备驻留可言）。
+        ++generation_;
         return true;
     }
 
     // 关闭并释放 GPU 资源（进程退出/显式调用）
     void shutdown() {
+        // T16：先撤销设备发布再销毁设备 —— 顺序不可颠倒，否则进程级活跃设备在
+        // 这两行之间指向已释放对象（悬垂）。撤销只回收本对象自己发布的那一次。
+        withdraw_active_device();
         dispatcher_.reset();   // 先断池联动回调（捕获 buffer_pool_ 的 shared_ptr）
         release_buffer_pool(); // 池内缓冲须在 GL/DX 上下文销毁前物理回收
         device_.reset();
@@ -159,6 +173,9 @@ public:
         if (context_) context_->shutdown();
         context_.reset();
         initialized_ = false;
+        // T7-fusion-evidence（阻塞2）：上下文生命周期边界 ⇒ 世代 +1。
+        // 关闭后旧世代的算子级缓存键（含本世代号）不再可能命中。
+        ++generation_;
     }
 
     // GPU 是否可用（初始化成功且符合大图预算前置）
@@ -206,6 +223,23 @@ public:
         return fp16_storage_ ? gpu::GpuDType::fp16 : gpu::GpuDType::fp32;
     }
 
+    // T7-fusion-evidence（阻塞2 补证据）：上下文世代标识。
+    // shutdown() 与成功 initialize() 都使世代 +1 ⇒ 世代在「上下文关闭→重建」边界
+    // 必然变化。持有跨世代驻留 GPU 资源的算子级缓存（如 ConvBnSiLUOperator 的
+    // fold_cache_，键含后端/dtype/layout 但不含设备世代）以此字段入键或据此失效，
+    // 杜绝「同后端 shutdown→initialize 后命中上一世代的已销毁设备驻留 buffer」。
+    // 纯追加：uint64_t 单调计数，初始 0（未 shutdown 未重建 = 第 0 世代，与改前
+    // 语义一致）；不改任何既有成员语义与调用点。
+    std::uint64_t generation() const { return generation_; }
+
+    // 手动推进世代（等价构造用）：仅测试/显式重建边界调用。语义 = 「一次上下文
+    // 生命周期边界的完整穿越」（shutdown→initialize 恰好推进两次：关闭 +1、重建 +1；
+    // 本钩子推进一次），供测试设施在无法物理重建设备时模拟世代失效。
+    // 生产路径不调用（世代推进只由 shutdown()/initialize() 承担）。
+    // 消费方：算子级跨世代 GPU 驻留缓存（ConvBnSiLUOperator::fold_cache_ 的键；
+    // invalidate_fold_cache 注释同记）。
+    std::uint64_t advance_generation_for_test() { return ++generation_; }
+
     // 最近一次错误信息
     const std::string& last_error() const { return last_error_; }
 
@@ -238,6 +272,48 @@ private:
     void setup_buffer_pool();
     // R2：退役并释放缓冲池（shutdown 在上下文销毁前调用）
     void release_buffer_pool();
+
+    // ── T16：设备发布（RHI 服务定位器）────────────────────────────────────
+    // 目的：让「惰性解析进程级活跃设备」的消费者在生产调用链上真能解析到设备。
+    // 典型消费者是 DX12 的 perf_timeline 后端（src/rhi_dx12/dx12_backend_register.cpp
+    // 的 resolve_active_dx12_target 走 rhi::get_active_device()）：v3 纯 compute 路径
+    // 与 bench 此前从不调 set_active_device ⇒ 时间轴恒不可用、timeline 恒为空。
+    //
+    // 边界与安全，逐条：
+    //   1) 方向 AI -> rhi，合规；rhi 侧的解析契约与 dx12_backend_register.cpp 一字未改。
+    //   2) 幂等：同一设备重复发布不产生副作用（RHI 侧该函数就是一次指针赋值，天然后写
+    //      覆盖前写）；因此宿主（UI/CV）已发布过的情形再被发布一次，行为等价。
+    //   3) 契约保护：本对象只覆盖「本就为空、或正是自己发布的那个设备」的槽位。
+    //      槽位被别的宿主占着（例如 UI 适配器发布的另一个设备）时不抢占 —— 那会把
+    //      既有宿主路径的活设备换掉，属于改变既有行为，不做。
+    //   4) 生命周期：shutdown 出口先撤销再销毁设备（顺序见 shutdown 首行），故关闭后
+    //      get_active_device() 不会返回悬垂指针；撤销同样只回收自己发布的那一次。
+    //   5) GL 后端不发布：GL 的 UI 资源路径把「无活跃设备」当作安全降级信号
+    //      （src/ui_rhi/glyph_atlas.cpp 无设备即报错返回、src/ui_rhi/rhi_ui_font_impl.cpp
+    //      按活跃设备后端分支处理 legacy GL 纹理），而这类界面控件的 GL 上下文与
+    //      compute 上下文并不保证同线程 current。发布 GL 设备会把这条既有的安全降级
+    //      翻成「拿到设备后去创建纹理」，属改变既有 UI 宿主行为，故不做；时间轴的唯一
+    //      消费方（DX12 惰性解析）也不认 GL。代价：GL 机型上时间轴保持不可用（本来
+    //      也没有 GL 时间戳实现），不伪造。
+    void publish_active_device() {
+        if (!device_) return;
+        if (backend_ == rhi::backend_type::opengl) return;
+        rhi::device* cur = rhi::get_active_device();
+        if (cur != nullptr && cur != device_.get()) {
+            // 槽位被其它宿主占有：不抢占、不记录（withdraw 时也不会误清别人的）。
+            return;
+        }
+        rhi::set_active_device(device_.get());
+        published_device_ = device_.get();
+    }
+
+    void withdraw_active_device() {
+        if (published_device_ == nullptr) return;
+        if (rhi::get_active_device() == published_device_) {
+            rhi::set_active_device(nullptr);
+        }
+        published_device_ = nullptr;
+    }
 
 public:
     // ── 显存预算（大图保护，方案 1.4）──
@@ -570,7 +646,7 @@ public:
 
 private:
     compute_context() = default;
-    ~compute_context() { release_vram_monitor(); }
+    ~compute_context() { withdraw_active_device(); release_vram_monitor(); }
     compute_context(const compute_context&) = delete;
     compute_context& operator=(const compute_context&) = delete;
 
@@ -593,6 +669,12 @@ private:
     void* vram_mon_ = nullptr;  // 显存监控器（gl_vram_monitor*，GPU 专属 TU 内管理）
     size_t memory_limit_ = 0;   // 0=不限制
     bool cpu_gpu_debug_ = false;
+    // T7-fusion-evidence（阻塞2）：上下文世代计数（见 generation() 注释）。
+    // shutdown() +1、成功 initialize() +1 ⇒ 世代严格单调、只在生命周期边界变化。
+    std::uint64_t generation_ = 0;
+    // T16：本对象最近一次经 publish_active_device() 写进 RHI 活跃设备槽位的那一个设备
+    // （只用于 shutdown/析构时精确撤销自己发布的那一次；nullptr = 本对象未曾发布）。
+    rhi::device* published_device_ = nullptr;
     // 混合精度：fp16 存储激活标志（P0 管道；缺省 false = OFF 轨现状位级一致）。
     // 仅 precision_scope 生活期内可为 true（DAGTrainer::run 包裹），析构复位 false；
     // 推理不构造 scope ⇒ 恒 false。P0 仅状态+查询，allocate/upload/download 消费在 P2。

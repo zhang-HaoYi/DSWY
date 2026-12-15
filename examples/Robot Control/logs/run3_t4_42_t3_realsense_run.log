@@ -1,0 +1,46 @@
+# run3_t4_42 T3 门⑧⑨⑩ realsense_camera_node 真机运行（Release）
+# CMD (cwd = build\bin\Release\Robot Control\package\realsense_camera_node):
+#   .\realsense_camera_node.exe --duration 20
+# EXITCODE: 0   stdout 353 行 / stderr 0 行
+
+--- 启动与设备 ---
+[15:23:28.661] [INF] realsense_camera_node 启动 device=0 serial=(未指定) fps=30 stride=8 rate=10.0Hz image_rate=5.0Hz max_range=8.0m duration=20s
+[15:23:29.367] [INF] 按索引打开设备: --device 0 -> 序列号 109622072395
+[15:23:30.659] [INF] align_to_color=开（默认开：深度与彩色逐像素配准，深度图尺寸 = 彩色分辨率）
+[15:23:30.659] [INF] [unit] 断言通过 depth_unit()==CV::DepthUnit::meters（库直出米，节点内不做换算，无效像素 0.0f 判据 z > 0）
+[15:23:31.293] [INF] 定时发布启动: depth/cloud=10.000000Hz stride=8  image=5.000000Hz 全分辨率
+
+--- [check] cloud 反投影（门⑩）---
+[15:23:35.352] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-2.4966,-1.7821,4.5910) 发布xyz=(4.5910,2.4966,1.7821) 期望机体系=(4.5910,2.4966,1.7821) OK | K 640x480 == depth 640x480  intrinsics=color
+[15:23:35.353] [check] cloud 样本 i=1139 (u,v)=(24,240) 光学=(-0.2933,0.0056,0.5820) 发布xyz=(0.5820,0.2933,-0.0056) 期望机体系=(0.5820,0.2933,-0.0056) OK | K 640x480 == depth 640x480  intrinsics=color
+[15:23:35.353] [check] cloud 样本 i=2712 (u,v)=(48,472) 光学=(-0.3598,0.3054,0.7750) 发布xyz=(0.7750,0.3598,-0.3054) 期望机体系=(0.7750,0.3598,-0.3054) OK | K 640x480 == depth 640x480  intrinsics=color
+[15:23:39.656] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-2.5739,-1.8372,4.7330) 发布xyz=(4.7330,2.5739,1.8372) 期望机体系=(4.7330,2.5739,1.8372) OK | K 640x480 == depth 640x480  intrinsics=color
+[15:23:39.657] [check] cloud 样本 i=1114 (u,v)=(40,240) 光学=(-0.2741,0.0055,0.5740) 发布xyz=(0.5740,0.2741,-0.0055) 期望机体系=(0.5740,0.2741,-0.0055) OK | K 640x480 == depth 640x480  intrinsics=color
+[15:23:39.657] [check] cloud 样本 i=2686 (u,v)=(48,472) 光学=(-0.3612,0.3066,0.7780) 发布xyz=(0.7780,0.3612,-0.3066) 期望机体系=(0.7780,0.3612,-0.3066) OK | K 640x480 == depth 640x480  intrinsics=color
+
+--- [probe] 三话题 RX 增长（门⑧）---
+[15:23:36.355] [probe] rx depth=25 (tx_match 25) cloud=25 (tx_match 25) image=5 (tx_match 5) | tx depth=25 cloud=25 image=11 skip_depth=0 skip_image=0 unit_reject=0
+[15:23:41.403] [probe] rx depth=47 (tx_match 47) cloud=47 (tx_match 47) image=9 (tx_match 9) | tx depth=48 cloud=48 image=23 skip_depth=0 skip_image=0 unit_reject=0
+[15:23:46.470] [probe] rx depth=72 (tx_match 72) cloud=71 (tx_match 71) image=15 (tx_match 15) | tx depth=73 cloud=73 image=36 skip_depth=0 skip_image=0 unit_reject=0
+
+--- [frag] 分片统计 ---
+[15:23:46.470] [frag] topic=robot_control/depth tx_msg=73 tx_frag=1095 tx_bytes=1403060 rx_frag=1095 reassembled=72 timeout=2 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=2.70%
+[15:23:46.471] [frag] topic=robot_control/image_realsense tx_msg=36 tx_frag=24264 tx_bytes=33178320 rx_frag=24917 reassembled=15 timeout=41 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=73.21%
+[15:23:46.471] [frag] topic=robot_control/pointcloud tx_msg=73 tx_frag=1822 tx_bytes=2435236 rx_frag=1822 reassembled=71 timeout=4 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=5.33%
+
+--- TX image_realsense 抽样（门⑨ image=彩色图）---
+[15:23:32.079] [TX] topic=/robot_control/image_realsense payload={"seq":2,"w":640,"h":480,"ch":3,"bytes":921620,"frags":674,"hash":"0x097f4999"}
+[15:23:32.140] [TX] topic=/robot_control/image_realsense payload={"seq":6,"w":640,"h":480,"ch":3,"bytes":921620,"frags":674,"hash":"0x221e905a"}
+[15:23:32.721] [TX] topic=/robot_control/image_realsense payload={"seq":8,"w":640,"h":480,"ch":3,"bytes":921620,"frags":674,"hash":"0x422bb66a"}
+
+--- 退出统计 ---
+[15:23:52.129] [INF] realsense_camera_node 正常退出 tx depth=96 cloud=96 image=47 rx depth=94 cloud=92 image=19
+
+--- 判定 ---
+门⑧ 三节点三话题 RX 持续增长：depth 25→47→72→94、cloud 25→47→71→92、image 5→9→15→19，tx_match 全等 → PASS
+门⑨ depth 米制：[unit] 断言通过 depth_unit()==meters、无效像素判据 z>0；image=彩色图 640x480x3 bytes=921620=frags 674 → PASS
+门⑩ cloud 与同帧 depth+get_color_intrinsics 反投影一致：3 个样本全 OK，K 640x480 == depth 640x480 intrinsics=color → PASS
+附注：image_realsense 640x480x3 一帧 674 片，5Hz 下部分帧可重组成功（reassembled=5），
+      stereo 的 1280x720x3 一帧 2022 片则几乎不可能在 500ms 窗口内收齐（O3，库侧 C2 禁改）。
+红外：本节点不发布红外话题（无 advertise infrared），与 README §5.4 说明一致。
+

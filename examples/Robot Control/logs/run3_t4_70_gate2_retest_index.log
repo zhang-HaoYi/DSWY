@@ -1,0 +1,47 @@
+# gate2 T1-T3 全部验收条目复跑索引（每条：方案门号 -> 复跑命令 -> 证据文件 -> 结论）
+# captured: 2026-12-06 15:39:13
+# 工作目录 build\bin\Release\Robot Control（除注明外）；均 Release 产物
+
+## T1（7 条）
+T1-① 多包链式+跨根去重: rocore.exe --run ext_node_demo sim_robot_node --smoke 100  -> run3_t4_21_t1_multi_root_dedup.log  PASS（启动顺序 ext->sim，ext 只出现一次，2 包全启动成功）
+T1-② --cmd 传参: rocore.exe --run sim_robot_node --cmd "--duration 3" --smoke 300  -> run3_t4_22_t1_cmd_duration.log  PASS（命令行 [sim_robot_node] 含 --duration 3；[ext_node_demo] 无附加参数；frames=300 正常退出）
+T1-③ 交错 --cmd: rocore.exe --run sim_robot_node --cmd "--duration 4" ext_node_demo --cmd "--duration 12" --smoke 900  -> run3_t4_23_t1_interleaved_cmd.log  PASS（ext 拿 12、sim 拿 4）
+T1-④ 重复根包首见生效: rocore.exe --run sim_robot_node sim_robot_node --smoke 100  -> run3_t4_24_t1_dup_root.log  PASS（WARN 重复根包，首见生效）
+T1-⑤ 失败中止无残留: rocore.exe --run no_such_pkg_t4 --smoke 100  -> run3_t4_25_t1_fail_nonexistent.log  PASS（exit 1，不建窗不进 GUI，前后进程空）
+      附加: rocore.exe --cmd "--duration 3"  -> run3_t4_26_t1_fail_cmd_no_root.log  PASS（exit 1，缺少包名参数）
+T1-⑥ 既有回归: --list -> run3_t4_20；单包 --run -> run3_t4_27；--ready-ms 300 -> run3_t4_30；venv 四段探测 -> run3_t4_29b（前置 PATH 修正后 PASS）；独立控制台+关窗回收 -> run3_t4_44  PASS
+T1-⑦ 检查点已写: 见 T1 实现轮/质量轮检查点（s-41a5e0cb8b / s-697abcc5bd） PASS
+
+## T2（5 条）
+T2-① --help 自身全表: rocore.exe --help  -> run3_t4_10_help_self.log  PASS（exit 0，全 flag + 新语法示例，不建窗）
+T2-② --help <包> 三包转发: --help sim_robot_node / ext_node_demo / python_sidecar  -> run3_t4_11/12/13  PASS（各 exit 0，输出为各自用法；python 走 .venv python -u announce.py --help）
+T2-③ 包名不存在/无效/非法: --help no_such_pkg_t4 / --help .venv / --help a/b  -> run3_t4_31/32/33  PASS（全 exit 1）
+T2-④ 优先级: --help --list / --run sim_robot_node --help --smoke 100  -> run3_t4_34/35  PASS（--help 胜出，28 行用法全表）
+T2-⑤ 检查点已写: s-697abcc5bd T2 实现轮/质量轮  PASS
+
+## T3（16 条）
+T3-① 产物落包目录 + --list 5 包: rocore.exe --list  -> run3_t4_20_t1_list.log  PASS（5 包名，字典序）
+T3-② stereo 真机 3 节点三话题 RX 增长: stereo_camera_node.exe --duration 22  -> run3_t4_40_t3_stereo_run.log  PASS（depth 14->33->54->63、cloud 18->40->63->75、image tx 2->3->7->9；tx_match 全等）
+T3-③ 米制断言+标定快照+d=fx*B/z: 同 run  -> run3_t4_40  PASS（[unit] 断言通过；[calib] fx=1000 fy=1000 cx=640 cy=360 W=1280 H=720 baseline=0.0600m；[check] u=120 v=0 z=0.6316m d=fx*B/z=95.00px）
+T3-④ cloud 与同帧 depth+内参反投影一致: 同 run  -> run3_t4_40  PASS（样本 i=0/621/1155 发布 xyz=(z,-x,-y) 与期望机体系全等 OK，零 MISMATCH）
+T3-⑤ image=左目原帧（RX 侧像素抽样）: 外部监听器 + stereo_camera_node.exe --duration 20 --image-rate 2  -> run3_t4_41_t3_image_rx_pixel.log  PASS
+      （11 个完整帧 frags=2022 bytes=2764820 hdr(1280,720,3,3840)；像素 FNV-1a32 与节点 TX hash 逐一相等：seq1 0xe2479d04==0xe2479d04、seq9 0xea95aa4a==0xea95aa4a）
+T3-⑥ --cmd "--baseline 65 --rate 5" 生效: stereo_camera_node.exe --duration 12 --baseline 65 --rate 5 --image-rate 1  -> run3_t4_43_t3_stereo_cmd_baseline.log  PASS（启动行 rate=5.0Hz image_rate=1.0Hz；[calib] baseline=0.0650m 来源=--cmd 覆盖，覆盖项 baseline=65mm）
+T3-⑦ --help stereo_camera_node exit 0: run3_t4_14_help_stereo.log  PASS
+T3-⑧ realsense 真机 3 节点三话题 RX 增长: realsense_camera_node.exe --duration 20  -> run3_t4_42_t3_realsense_run.log  PASS（depth 25->47->72->94、cloud 25->47->71->92、image 5->9->15->19，tx_match 全等）
+T3-⑨ 米制/无效 0(z>0)/彩色/无 IR: 同 run  -> run3_t4_42  PASS（[unit] 断言通过；align_to_color=开；TX image_realsense w=640 h=480 ch=3 bytes=921620；无红外话题）
+T3-⑩ cloud 与同帧 depth+get_color_intrinsics 反投影一致: 同 run  -> run3_t4_42  PASS（样本 i=0/1139/2712 全 OK，K 640x480 == depth 640x480 intrinsics=color）
+T3-⑪ --cmd "--rate 5" 生效: rocore.exe --run realsense_camera_node --cmd "--rate 5 --duration 15" --smoke 350 --ready-ms 6000  -> run3_t4_47_t3_realsense_cmd_rate.log  PASS（命令行回显含 --rate 5 --duration 15；bridge cloud=10 depth=10）
+T3-⑫ init 失败非零+整链中止+无残留: realsense_camera_node.exe --device 9 --duration 5 -> run3_t4_45（exit 1，设备索引越界）；rocore.exe --run realsense_camera_node --cmd "--device 9" --smoke 200 --ready-ms 6000 -> run3_t4_46（exit 1，ready 判定失败，不建窗，前后进程空） PASS
+T3-⑬ --help realsense_camera_node exit 0: run3_t4_15_help_realsense.log  PASS
+T3-⑭ Debug/Release 产物 realsense2 DLL 在位可加载: 64 位 python ctypes 探针 -> run3_t4_48_t3_dll_r9_o1_o2.log  PASS（Release realsense2.dll + Debug realsense2d.dll 均 LOAD OK 且 rs2_create_context 可解析）
+T3-⑮ 关 rocore 后无残留: rocore.exe --run stereo_camera_node --smoke 400 --ready-ms 6000 --stats-every 5000 -> run3_t4_44_t3_rocore_stereo_cleanup.log  PASS（[run] rocore 退出，回收子进程: 1 个子进程；前后进程清单空）
+T3-⑯ 检查点已写: s-d4fab9bfec T3 实现轮 + s-96bbeca8a1 T3 质量轮  PASS
+
+## T3 质量轮遗留缺口闭环
+  ②-image / ⑤ RX 侧像素抽样 -> run3_t4_41_t3_image_rx_pixel.log（本轮补齐，闭合）
+  点云轴向 before/after 原文回读: run3_t3_06（修复前 光学系 xyz=(-0.7450,-0.5737,1.4780)，零 MISMATCH）vs run3_t3_07（修复后 光学=(-1.9191,-1.3699,3.5290) -> 发布xyz=(3.5290,1.9191,1.3699)=期望机体系 OK，零 MISMATCH）
+  GUI 截图 run3_t3_08_gate8_gui.png 目视核验（read_image）：1296x839，标题 Robot Control - Main (T5)，Robot State: Online [real]，rviz 页签，中央 3D 视口含网格地面/红 +X/绿 +Y/白色机器人/蓝色细线/右侧彩色贴地点云 -> 点云沿 +X 贴地，与 §5.3 转轴修复一致 PASS
+  C4 回归四复跑: --list 优先(run3_t4_28)、单包 --run+ready-ms(run3_t4_30)、多包失败 exit1 无残留(run3_t4_46)、venv 四段探测(run3_t4_29b) 全 PASS
+  README §1-§8 逐项裁定: 见 run3_t4_61_gate6_docs_standards.log
+  C5 §8 索引逐条核对: 见 run3_t4_61（§8 收 run3_t2_*14 + run3_t3_*14，未收 run3_t1_*；run3_t1_* 索引在 §2.1 第 235 行）

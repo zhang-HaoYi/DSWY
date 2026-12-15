@@ -20,6 +20,7 @@
 #include "debug/test.hpp"
 #include "../asset_skip.h"
 #include "test_op_parity_common.h"
+#include "test_net_fusion_common.h"  // net_fusion::boxes_structure_equal（T9 S6 抽共享）
 
 #include "AI/neural_network/config/config_parser.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
@@ -657,6 +658,7 @@ DEBUG_TEST_F(fusion_parity_fixture, office_37nodes_fusion_end_to_end) {
     // 未融合臂（37 节点）
     v3c::CompileOptions off;
     off.thread_budget = kBudget;
+    off.enable_fusion = false;  // T9 起缺省 true，本臂要未融合形态
     auto p_off_r = v3c::compile(ir, reg, off);
     DEBUG_ASSERT_TRUE(p_off_r.ok());
     if (!p_off_r.ok()) return;
@@ -761,6 +763,20 @@ DEBUG_TEST_F(fusion_parity_fixture, office_37nodes_fusion_end_to_end) {
               << " max_abs=" << net_cr.max_abs << " max_ulp=" << net_cr.max_ulp
               << " 口径=整网非单组（不宣称位级）" << std::endl;
     DEBUG_EXPECT_LE(net_cr.max_abs, 1e-3);  // 健全性界（非融合门）
+
+    // T9 S6：检测结果级硬断言（与 GPU 档 test_gpu_net_fusion_parity.cpp 共用
+    // net_fusion::boxes_structure_equal）——office = 80 类 / reg_max=16，
+    // 与 GPU 档缺省同源；判据口径见 test_net_fusion_common.h。
+    // 注：本档输入是 1×3×160×160，输出 75600 元素 ⇒ 位置数 = 75600/144 = 525
+    // （GPU 档用 640 输入才得到 8400），故此处只断言 ok + 位置数自洽。
+    const net_fusion::BoxStructure bs = net_fusion::boxes_structure_equal(
+        out_on.value(), out_off.value(), 80, 16);
+    std::cout << "[office] boxes_structure: outputs=" << bs.outputs
+              << " num_classes=80 reg_max=16 positions=" << bs.blocks_compared
+              << " equal=" << (bs.ok ? "YES" : "NO")
+              << (bs.err.empty() ? "" : " err=") << bs.err << std::endl;
+    DEBUG_EXPECT_TRUE(bs.ok);
+    DEBUG_EXPECT_EQ(bs.blocks_compared, static_cast<int>(net_cr.elems / 144));
 
     {
         op_parity::Row row;

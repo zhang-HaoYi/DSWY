@@ -26,6 +26,10 @@ mylib_register_modules(MODULES ${MYLIB_MODULES_BUSINESS})
 # ==============================================================================
 # 第四层：大型模块（复杂依赖）
 # ==============================================================================
+# RHI 后端同层注册：rhi（核心接口）→ rhi_dx12 / rhi_opengl / rhi_vulkan（注册 TU）。
+# rhi_vulkan 由根 CMakeLists 计算的 MYLIB_RHI_VULKAN_ENABLED 门禁（同一变量即
+# MYLIB_RHI_HAS_VULKAN 宏的定义条件，同源同值）：开关 OFF 或 Vulkan 依赖缺失时
+# src/rhi_vulkan/CMakeLists.txt 直接 return()，不建目标、不定义宏。
 mylib_log_info("配置高级模块...")
 mylib_register_modules(MODULES ${MYLIB_MODULES_ADVANCED})
 

@@ -1,0 +1,153 @@
+# run7_q3r_01 — T3 修复审查轮：独立复算 / 三模式复现 / 实跑复跑 / 回归 / 边界
+
+时间: 2026-12-06 21:1x
+HEAD: 69a84936  分支: main  仓库: E:\文档\work_space\C++\My_lib
+验收者: t3-fix-review（只读复核者；本文件与本轮检查点为唯一新增物）
+
+## 0. 只读声明
+- 未修改任何生产代码 / 测试代码 / 手册 / 方案。
+- 未执行任何 git checkout / restore / clean / stash 或回滚动作。
+- 本轮新增文件仅: 本日志 + run7_q3r_02_verdict.log + 检查点。
+- 临时复现程序放在 %TEMP%\t3_review\（repro.cpp / repro.exe），未写入仓库。
+
+## 1. 被审对象与证据边界
+
+被审文件唯一: tests\cv\test_cv_stereo_census.cpp
+  size 48098 bytes  mtime 2026/12/6 21:01:03（落在修复轮窗口 20:55-21:05 内）
+  用例总数 11 -> 16（8 纯 CPU + 8 夹具）
+
+关键证据链弱点（自述未提及）:
+  git status --porcelain 基线第 421 行已是 "?? tests/cv/test_cv_stereo_census.cpp"
+  => 该文件在 git 中【未跟踪】，git 层面无法产出 diff 证明"只加了 5 个用例、
+     没改动既有 11 个用例"。只能靠 mtime + 通读 961 行维持。
+  => 这不是造假，但"只改一个文件"的证明强度低于已跟踪文件。
+
+未触碰核实（C9 / 边界）:
+  include\CV\gpu\shaders\stereo_depth_shader.h  mtime 2026/12/6 18:19:10
+                                                 size 39108 bytes
+                                                 SHA256 34C856921706B9D1398F4593FF82B1B7C9FD2857FEFB3EC35C5A962D10ADEBA3
+  tests\cv\CMakeLists.txt                        mtime 2026/12/6 18:14:50
+  两者 mtime 均早于修复轮窗口 => 本轮未触碰。C9（combine 与 EMA 零改动）不受影响。
+
+git status 对比基线 examples\Robot Control\logs\run7_q1_00_baseline_status.log:
+  基线 TOTAL: 430 行 / 当前 436 行
+  差集 = 新增 6 条 "??"，全部是 examples\Robot Control\logs\ 下的证据日志
+         （run7_env_00_gpu_topology_change / run7_q1_01_t1_lds_verdict /
+           run7_q2_01_t2_int_format_verdict / run7_q3_01_build_and_rerun /
+           run7_q3_02_ctest_regression / run7_q3_03_bitorder_samesource_and_spec）
+  无任何新增或消失的 " M" / " D" 行 => 本轮没有引入新的已跟踪文件改动。
+  注: 上述 6 条均为前序任务 19:41-20:49 所写，修复轮自身【未落任何证据日志】。
+
+## 2. 七个期望位的独立手算（本轮最关键一项）
+
+公式（GLSL 原文）: raw = (dy + 3) * 7 + (dx + 3)，中心 raw == 24 剔除，
+                   bit = raw < 24 ? raw : raw - 1
+
+  偏移(dx,dy)   raw    手算 bit   修复轮写死 expected_bits   一致?
+  (-3, -3)        0        0               0               是
+  ( 0, -3)        3        3               3               是
+  (-3,  0)       21       21              21               是
+  ( 1,  1)       32       31              31               是
+  ( 2,  1)       33       32              32               是
+  ( 0,  3)       45       44              44               是
+  ( 3,  3)       48       47              47               是
+  结论: 7/7 全部一致。期望位确为人手按 GLSL 公式算出并写死，
+        不是从被测实现跑出来的（修复轮 :906 注释 "期望位由 GLSL 公式手算，
+        不从 offset_to_bit 取" 与实况相符）。
+
+  GPU 实测 hex 与手算逐位吻合（Debug 与 Release 完全相同）:
+    bit 0  -> lo 0x00000001     bit 3  -> lo 0x00000008
+    bit21  -> lo 0x00200000     bit31  -> lo 0x80000000
+    bit32  -> hi 0x00000001     bit44  -> hi 0x00001000
+    bit47  -> hi 0x00008000     置位数均为 1
+
+## 3. 三条位号路径的独立性核实（重点 1）
+
+  A. offset_to_bit(:86-89) -> raw_index_to_bit(:81-83)
+     raw = (dy+3)*7+(dx+3); bit = (raw < k_center_raw_index) ? raw : raw-1
+  B. glsl_bit_of_offset(:98-101)
+     raw = (dy+3)*7+(dx+3); bit = (raw < 24) ? raw : raw-1
+  C. enumerated_bit_of_offset(:109-123)
+     双层 for（ey 外、ex 内）遍历 7x7，跳过 (0,0)，第 n 个命中返回 n，否则 -1
+
+  A 与 B 的关系: 公式本体逐字相同，差异仅在字面量 24 vs 具名常量 k_center_raw_index
+                 与函数封装。=> 同一份转写来源，【不独立】。
+                 B 的注释(:96-97)声称"避免与 CPU 参考实现共用同一个符号而丧失独立性"
+                 —— 避免共用符号不等于独立，这是措辞层面的自我安慰。
+  B 与 C 的关系: 实现路径确实不同（闭式算术 vs 遍历计数，C 不做任何 raw 算术、
+                 也不做减一），不是一份抄另一份。但二者共享同一语义前提
+                 （行优先 + 去中心）——而那个前提正是被测对象本身。
+                 => 属"定义复述"级独立: 能抓实现漂移，不能抓"定义本身选错"。
+                 但转置不属于"定义选错"而是"实现漂移"，故 C 仍有鉴别力
+                 （见第 4 节实测: 转置下 C 与 B 的交叉核对失败 42 条）。
+
+  逐行判定 5 个用例断言的数据来源:
+    bit_order_neighbor_adjacency(:470-514)     结构性质（差分 1 / 差分 7 + 对数 40/34）  非查表
+    bit_order_bijection_and_range(:524-556)    结构性质（双射 / 值域 / 无洞）+ 路径 C 交叉  非查表
+    bit_order_monotonic_in_raw_index(:564-592) 结构性质（严格递增 + 增量恒 1 + 首尾 0/47）  非查表
+    bit_order_crosses_word_boundary(:604-635)  结构性质（分界位置 + 偏移反解 + 邻位差 1）   非查表
+    known_pattern_lights_exactly_one_expected_bit(:894-950)
+                                               查表值，但表是人手算的 7 个数（已第 2 节核对）
+   => 4 个 CPU 用例确实不含"从被测实现取期望值"的断言；第 5 个含查表但表来自手算。
+   => 唯一真正绕开两侧公式的是第 5 个（真跑 shader）。
+
+## 4. 转置假设的可复现性（重点 3）
+
+修复轮的证明程序已找到（未被清理）:
+  C:\Users\QQ302\AppData\Local\Temp\t3_bitorder_proof\proof.cpp   202 行  21:04:41
+  ...\proof.exe  21:04:48   ...\build.bat
+  我复跑: 正确模式 334 checks / 0 failures -> PASS exit 0
+          转置模式 334 checks / 176 failures -> FAIL exit 1
+  数字与自述一致。但该程序有【方法学缺陷】:
+
+  缺陷1（半转置）: 它只在 glsl_bit_of_offset 内部把 raw 换成 (dx+3)*7+(dy+3)，
+    而用例自身的 raw 脚手架（raw_left/raw_right、raw_top/raw_bottom、
+    lo_raw/hi_raw 反解、monotonic 的 raw->dx/dy 反解）仍用未转置公式。
+    真实的转置实现是"照着转置版 GLSL 逐字转写"，脚手架也会跟着转置。
+    => 176 这个数字不是忠实转置下的失败数。
+  缺陷2（断言残缺）: proof.cpp 的 boundary 用例只有 6 条断言，漏掉了修复轮正文里的
+    hi_raw - lo_raw == 1、k_center_raw_index < lo_raw、两侧差为 1、<32、>=32 五条。
+    故 334 与真实用例的断言数不符。
+  缺陷3（GPU 侧缺位）: proof.cpp 的 known_patterns 用 glsl_bit_of_offset 算，
+    并未真跑 GPU。它只证明"期望位与转置公式不符"，不证明"转置版 shader 会失败"。
+
+  我重建的最小复现（%TEMP%\t3_review\repro.cpp，纯 ASCII 注释，382 条检查，
+  补齐了 proof.cpp 漏掉的断言，并新增全转置模式）:
+    mode 0 CORRECT          total failures =   0 -> PASS
+    mode 1 HALF-TRANSPOSED  total failures = 173 -> FAIL
+    mode 2 FULL-TRANSPOSED  total failures = 175 -> FAIL
+    分项（mode1）: adjacency 74/76 失败、bijection 42/195 失败、monotonic 53/98 失败、
+                  boundary 4/13 失败
+    mode2 的 boundary 与 monotonic 读数与 mode1 相同，adjacency 变为 76/77
+    （因为全转置下脚手架的对数统计本身变了: h=40 v=35，v 的 34 断言随即失败）
+    => 结论方向与自述一致（转置下必然失败），但失败条数与自述的 176 不可比。
+    => 4 个用例全部在转置下失败，独立性主张的"方向"成立。
+
+  附带发现: 转置模式下 raw32->bit31 仍成立、raw33 变成 bit38。
+    也就是说"raw 32 -> bit 31"这一条断言【单独】在转置下也能过
+    （因为 32 落在 4*7+4=32，转置不动它），真正崩掉的是 raw33 与偏移反解。
+    自述把它写成"raw32->bit31 与 raw33 变为 bit38（分界断言崩）"是对的。
+
+## 5. 实跑复跑（重点 4，我亲自执行）
+
+  build\tests\Debug\cv\test_cv_stereo_census.exe    3745280 bytes  21:02:40
+    exit 0   "[==========] 16 tests ran"   "[  PASSED  ] 16"   真空跑 0/8
+  build\tests\Release\cv\test_cv_stereo_census.exe   493056 bytes  21:02:59
+    exit 0   "[==========] 16 tests ran"   "[  PASSED  ] 16"   真空跑 0/8
+  两版逐字相同。真空跑 0/8 = 0 个夹具用例真空返回，8 个全部真跑。
+  真空跑计数机制核对: 8 个 DEBUG_TEST_F 用例，8 处 gl_ready 调用
+    (:787 :805 :817 :829 :841 :854 :867 :895)，k_vacuous_case_total = 8 (:66) 吻合。
+
+  7 个 GPU 对拍夹具读数（两版相同，不一致位全 0）:
+    平坦区 32x32 1024 像素 / 渐变 48x32 1536 / 棋盘 40x40 1600 / 硬边缘 32x32 1024
+    噪声 33x29 957 / 极小图 3x3 9 / 奇数尺寸 37x23 851
+
+## 6. 回归（重点 5）
+
+  ctest --test-dir build -C Debug -R "^test_cv_"
+  14 项: "100% tests passed, 0 tests failed out of 11"
+  3 项 ***Not Run (Disabled):
+    #300 test_cv_camera_interpolation  #301 test_cv_camera_upscale  #302 test_cv_stereo_camera
+  #304 test_cv_stereo_census ... Passed 0.67 sec
+  总耗时 14.58 sec   CTEST_EXIT=0
+  => 与自述"14 项、11 Passed、3 Disabled"一致（自述耗时 16.20s，本轮 14.58s，机器抖动）

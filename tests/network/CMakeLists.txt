@@ -10,7 +10,29 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/network"
 
 mylib_add_simple_test(test_network        network)
 mylib_add_simple_test(test_network_api    network)
+mylib_add_executable(
+    NAME test_http_server_stream
+    SOURCES test_http_server_stream.cpp
+    DEPENDS network debug_test message
+)
+add_test(NAME test_http_server_stream COMMAND test_http_server_stream)
 mylib_add_simple_test(test_ssl_connect    network)
+
+# SSL 逐帧日志门控测试：get/set、懒求值、两态输出（debug::test 框架）
+mylib_add_executable(
+    NAME test_ssl_frame_log
+    SOURCES test_ssl_frame_log.cpp
+    DEPENDS network debug_test message
+)
+add_test(NAME test_ssl_frame_log COMMAND test_ssl_frame_log)
+
+# T10 网络层超时分离反哺回归
+mylib_add_executable(
+    NAME test_network_timeout_split
+    SOURCES test_network_timeout_split.cpp
+    DEPENDS network debug_test message
+)
+add_test(NAME test_network_timeout_split COMMAND test_network_timeout_split)
 
 # httplib 对照测试（仅当依赖可用时编译）
 if(httplib_FOUND)

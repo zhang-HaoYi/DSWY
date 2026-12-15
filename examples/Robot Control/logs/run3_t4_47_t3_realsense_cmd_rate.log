@@ -1,0 +1,25 @@
+# run3_t4_47 T3 门⑪ --cmd 传参生效（realsense --rate 5 --duration 15）
+# CMD (cwd = build\bin\Release\Robot Control):
+#   .\rocore.exe --run realsense_camera_node --cmd "--rate 5 --duration 15" --smoke 350 --ready-ms 6000
+# EXITCODE: 0
+# PROCS after=[]
+
+[15:25:26.527] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Release\Robot Control\package
+[15:25:26.528] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[15:25:26.529] [INF] [run] 存活探测窗口: 6000ms
+[15:25:26.530] [INF] [run] 启动顺序（子先父后）: realsense_camera_node
+[15:25:26.531] [INF] [run] 命令行 [realsense_camera_node]: "E:\文档\work_space\C++\My_lib\build\bin\Release\Robot Control\package\realsense_camera_node\realsense_camera_node.exe" --rate 5 --duration 15
+[15:25:26.540] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): realsense_camera_node pid=40628
+[15:25:32.544] [INF] [run] ready 判定 [存活]: 包 realsense_camera_node pid=40628 等待 6000ms 未退出 → READY [job]
+[15:25:32.545] [INF] [run] 已启动包 realsense_camera_node (exe) pid=40628 [job]
+[15:25:32.545] [INF] [run] 1 个包全部启动成功，继续进入 GUI
+[15:25:32.857] [INF] [bridge] 已建立 11 个订阅（JSON 轨：odom/battery/tf/heartbeat/hello；二进制轨：scan/pointcloud/depth/map/costmap/path）
+[15:25:33.179] [INF] [view] ready layers=9 robot_triangles=72 model_format=stl model_source=回退默认 model_error=none | REAL(4.4) layers <- scan/pointcloud/depth/map/costmap/path (udp_mcast fragments)
+[15:25:33.476] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=2 depth=2 map=0 costmap=0 path=0 parse_failed=0
+[15:25:33.476] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+[15:25:33.813] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=4 depth=4 map=0 costmap=0 path=0 parse_failed=0
+
+--- 判定 ---
+门⑪ PASS：命令行 [realsense_camera_node] 完整携带 `--rate 5 --duration 15`（--cmd 绑定到根包），
+          ready [存活] → 进 GUI → bridge 收 cloud=10 depth=10 → 正常退出并回收 1 个子进程。
+

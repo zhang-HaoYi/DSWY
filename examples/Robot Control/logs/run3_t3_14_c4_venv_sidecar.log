@@ -1,0 +1,110 @@
+# T3 C4 回归复跑：--run python_sidecar venv 四段探测（探测→PASS/REUSE→幂等装依赖→启动）
+# captured: 2026-12-05T17:40:41+08:00
+# PATH 头部: E:\Environment\cmd\UV | E:\Environment\powershell\7 | E:\Environment\java\jdk-25.0.4\bin
+# command: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe --run python_sidecar --smoke 100
+[procs:before] none
+# started pid=52544  exit code: 0  our pid alive after: False
+-- rocore stdout full --
+[50680] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[17:40:42.005] [INF] Robot Control 主程序 T5 启动（rocore）
+[17:40:42.006] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[17:40:42.007] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[17:40:42.008] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[17:40:42.008] [INF] [run] 存活探测窗口: 1500ms
+[17:40:42.011] [INF] [run] 启动顺序（子先父后）: python_sidecar
+[17:40:42.013] [INF] [run] env 探测开始（先探测后创建）: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12  request.python=3.12  venv目录=存在
+[50680] [32m|INF|[37m<Python_UV> uv路径设置成功E:\Environment\cmd\UV\uv.exe
+[17:40:47.025] [INF] [run] env 探测1 uv 可调用: PASS | uv=E:\Environment\cmd\UV\uv.exe
+[17:40:48.092] [INF] [run] env 探测2 venv python 可执行: PASS | python.exe 可执行（-c print('this is python') 命中）
+[17:40:49.842] [INF] [run] env 探测3 版本匹配 request.python: PASS | venv=3.12 == request.python=3.12
+[17:40:50.739] [INF] [run] env 探测4 uv 侧 pip 可用: PASS | uv pip list --python 'E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12\Scripts\python.exe' exit=0
+[17:40:50.740] [INF] [run] env 判定: 四段探测全 PASS → REUSE（复用，不重建）: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12
+[17:40:51.466] [INF] [run] 依赖安装完成（幂等）: python_sidecar ← requirements.txt (uv exit=0)
+[17:40:51.467] [INF] [run] 命令行 [python_sidecar]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12\Scripts\python.exe" -u "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\python_sidecar\announce.py"
+[17:40:51.717] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): python_sidecar pid=50800
+[17:40:53.230] [INF] [run] ready 判定 [存活]: 包 python_sidecar pid=50800 等待 1500ms 未退出 → READY [job]
+[17:40:53.231] [INF] [run] 已启动包 python_sidecar (python) pid=50800 [job]
+[17:40:53.231] [INF] [run] 1 个包全部启动成功，继续进入 GUI
+[17:40:53.234] [INF] 配置: 已加载 config/robot_control.json
+[17:40:53.235] [INF] 组播: 239.255.42.97:14550  fixed_frame=map  ui_refresh_hz=30  log_level=info
+[17:40:53.235] [INF] 数据源: REAL 订阅 (§4.4 双轨)  | MOCK(4.9) src/ui/mock_data.h - T5 swaps to real subscription
+[50680] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[50680] [32m|INF|[37m<Network> Network subsystem initialized
+[50680] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[50680] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:5141
+[50680] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[50680] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[17:40:53.513] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+[17:40:53.513] [INF] 组播载荷 transport 已启用（§4.4 分片/重组），大数据话题走组播
+[17:40:53.514] [INF] [bridge] 已建立 11 个订阅（JSON 轨：odom/battery/tf/heartbeat/hello；二进制轨：scan/pointcloud/depth/map/costmap/path）
+[17:40:53.514] [INF] theme_manager 已显式初始化（内置4主题，默认 Fluent Light）
+[50680] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[50680] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[50680] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[50680] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[50680] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[50680] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[50680] [32m|INF|[37m  - 厂商: ATI Technologies Inc.
+[50680] [32m|INF|[37m  - 渲染器: AMD Radeon(TM) 610M
+[50680] [32m|INF|[37m  - 版本: 4.6.0 Core Profile Context 26.11.2.261112
+[50680] [32m|INF|[37m  - GLSL版本: 4.60
+[50680] [33m|WAR|<OpenGL_Context> 显存: GL_NVX_gpu_memory_info 不可用（非 NVIDIA 驱动或扩展被禁），NVX 口径诊断跳过[37m
+[50680] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="AMD Radeon(TM) 610M" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[50680] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[50680] [32m|INF|[37m<RHI_UI_Renderer> 着色器初始化成功
+[50680] [32m|INF|[37m<RHI_UI_Renderer> SDF 着色器初始化成功
+[50680] [32m|INF|[37m<RHI_UI_Renderer> SDF 文本着色器初始化成功
+[50680] [32m|INF|[37m<RHI_Device> 设备初始化完成
+[50680] [32m|INF|[37m<UI_Scene> 进入场景: 
+[17:40:54.062] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+[17:40:54.064] [INF] [tool] active tool -> Move Camera
+[17:40:54.066] [INF] [tab] left page -> rviz
+[17:40:54.067] [INF] [tab] right page -> rviz
+[17:40:54.067] [INF] five_zone_ui built, REAL(4.4) mcast bin: scan10Hz/cloud5Hz/depth5Hz/map1Hz | http json: odom20Hz
+[17:40:54.068] [INF] [model] 模型来源: 根包声明  根包=python_sidecar  models[0]=models/cup.pmx
+[17:40:54.068] [INF] [model] 模型来源: 根包声明  路径: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\python_sidecar\models/cup.pmx
+[17:40:54.082] [INF] [view] ready layers=9 robot_triangles=391 model_format=pmx model_source=根包声明 model_error=none | REAL(4.4) layers <- scan/pointcloud/depth/map/costmap/path (udp_mcast fragments)
+[50680] [32m|INF|[37m<RHI_Font> fill_glyph 首次: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+[17:40:54.184] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":13503967}
+[17:40:54.329] [INF] [smoke] 推入 SDL_MOUSEMOTION (640,400)
+[17:40:54.408] [INF] [fps] frame=60 fps=334.1 (target >= 30)
+[17:40:54.408] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=0 depth=0 map=0 costmap=0 path=0 parse_failed=0
+[17:40:54.409] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+[17:40:54.409] [INF] [smoke] click left tab 基本 at (40,58)
+[17:40:54.411] [INF] 鼠标点击已响应: button=1 at (40,58) clicks=1
+[17:40:54.412] [INF] [tab] left page -> Basic
+[17:40:54.476] [INF] [smoke] click left tab rviz at (108,58)
+[17:40:54.489] [INF] 鼠标点击已响应: button=1 at (108,58) clicks=2
+[17:40:54.489] [INF] [tab] left page -> rviz
+[17:40:54.493] [INF] [smoke] verify left_page=1 (expect 1)
+[17:40:54.555] [INF] [smoke] click right tab 快捷指令 at (1144,58)
+[17:40:54.555] [INF] [smoke] 帧数达到 100，推入 SDL_WINDOWEVENT_CLOSE 收尾
+[17:40:54.556] [INF] 鼠标点击已响应: button=1 at (1144,58) clicks=3
+[17:40:54.557] [INF] 收到 window_close 事件（关闭按钮链路生效）
+[50680] [32m|INF|[37m<UI_Scene> 退出场景: 
+[50680] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[50680] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[50680] [32m|INF|[37m<SDL2_Window> 窗口资源已释放
+[50680] [32m|INF|[37m<SDL2> SDL2 析构
+[17:40:54.583] [TX] topic=/robot_control/shutdown payload={"frames":100,"node":"robot_control_ui","reason":"window_closed"}
+[17:40:54.592] [INF] 窗口已全部关闭
+[17:40:54.593] [INF] [bridge] 最终统计: rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=0 depth=0 map=0 costmap=0 path=0 parse_failed=0
+[17:40:54.594] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+[17:40:54.595] [INF] 开始注销订阅...
+[17:40:54.596] [INF] 订阅已注销，关闭 node...
+[50680] [32m|INF|[37m<TCP_Server> Server stopped
+[50680] [32m|INF|[37m<HTTP_Server> Server stopped
+[17:40:54.624] [INF] node 已关闭，socket 正常释放
+[17:40:54.624] [INF] rocore 正常退出，frames=100 rx_heartbeat=0 data_source=REAL(4.4)
+[17:40:54.628] [INF] [run] rocore 退出，回收子进程: 1 个子进程
+[50680] [32m|INF|[37m<UDP_Socket> Unbound
+[50680] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[50680] [32m|INF|[37m<uid_manager> 析构
+[0m
+-- stderr --
+Using Python 3.12.7 environment at: build\bin\Debug\Robot Control\package\.venv\python-3.12
+warning: Requirements file `build\bin\Debug\Robot Control\package\python_sidecar\requirements.txt` does not contain any dependencies
+Using Python 3.12.7 environment at: build\bin\Debug\Robot Control\package\.venv\python-3.12
+Audited in 16ms
+
+[procs:after] none

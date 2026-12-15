@@ -10,7 +10,7 @@
 - 本 C++ 侧**不硬编码**类别索引 / 草种数 / slot 数：`nc`、类别名、`class→slot` 映射、
   `KPT_SHAPE` 全部来自声明式配置（JSON 或 T5 `HeadSpec`）⇒ 改表零代码
   （`KptSchemaConfig` 见 include/AI/neural_network/v3/data/schema.h:77）。
-- 数据层静态库 `ai_neural_network_v3_data`（src/AI/neural_network/CMakeLists.txt:284）
+- 数据层静态库 `ai_neural_network_v3_data`（src/AI/neural_network/CMakeLists.txt:296）
   只依赖 v3 IR / `multitask.h` 与 nlohmann_json；**不碰** `v3/train/**`、`v3/loss/**`（T7 冻结）、
   `v3/run/processors/**`（T6 冻结）与 v1/v2/runtime/rhi/examples。
 
@@ -72,7 +72,7 @@ slot 为**全局下标**（`struct Sample` 见 include/AI/neural_network/v3/data
 | 口径 | 入口 | 真 schema 结果 |
 |---|---|---|
 | 数据层（全局 slot） | `class_kpt_mask(..., MaskIndex::global_slot)`（include/AI/neural_network/v3/data/schema.h:128） | class 1/2/3 分别在 slot 0/1/2 的三元组为 1 |
-| T7 消费端（类内点序号 j） | `class_relative_index`（src/AI/neural_network/v3/data/schema.cpp:436）；T7 `LossSpec::kpt_class_mask` | 每草种类内只有 1 点 ⇒ j 恒 0，mask 落在第 0 个三元组 |
+| T7 消费端（类内点序号 j） | `class_relative_index`（src/AI/neural_network/v3/data/schema.cpp:441）；T7 `LossSpec::kpt_class_mask` | 每草种类内只有 1 点 ⇒ j 恒 0，mask 落在第 0 个三元组 |
 
 - 与 T7 的等价性断言（用例 `masks_match_head_layout_and_t7`，
   tests/ai/neural_network/v3/test_data_parse.cpp:366）：用**同一通道表**构造 `LossSpec`
@@ -173,9 +173,9 @@ schema 决定（每类 1 点，配置不是 1 点 ⇒ V3D3009），不硬编码�
 COCO 像素→归一化 + v=2 降级后仍触发作物出点、mask 与 T7/T5 对齐、letterbox/翻转可逆性与槽位不变、
 合成数据同种子同字节 + 落盘往返 + 遮挡/重叠语义。
 
-目标追加位置：src/AI/neural_network/CMakeLists.txt:284（数据层库）、
-tests/ai/neural_network/CMakeLists.txt:2668（`test_data_parse`）、
-tests/ai/neural_network/CMakeLists.txt:2688（`test_data_geometry`），均为文件末尾纯追加。
+目标追加位置：src/AI/neural_network/CMakeLists.txt:296（数据层库）、
+tests/ai/neural_network/CMakeLists.txt:2681（`test_data_parse`）、
+tests/ai/neural_network/CMakeLists.txt:2701（`test_data_geometry`），均为文件末尾纯追加。
 
 ### 7.1 真实 Python 数据联调（只读取证探针，非门禁）
 

@@ -6,7 +6,49 @@
 #include "communication/python/uv.hpp"
 #include "message/print.hpp"
 #include "communication/shell.hpp"
+#include "communication/shared_detail.hpp"
+#include "communication/python/process_capture.hpp"
 #include "file/path.hpp"                // file::get_executable_path（exe 旁 bin/UV 候选取法）
+
+#if defined(_WIN32) || defined(_WIN64)
+#include <Windows.h>
+#include <cstdlib>
+
+namespace {
+
+// UTF-8 窄串转宽串；用于把 PowerShell 命令编成 UTF-16LE 字节串，
+// 以及把 SystemRoot 路径转宽串后拼出 powershell.exe 绝对路径。
+std::wstring utf8_to_wide(const std::string& str) {
+    if (str.empty()) return L"";
+    const int size = MultiByteToWideChar(CP_UTF8, 0, str.c_str(), -1, nullptr, 0);
+    if (size <= 0) return L"";
+    std::wstring result(static_cast<size_t>(size - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, str.c_str(), -1, &result[0], size);
+    return result;
+}
+
+// 复用 comm::ProcessPipe 执行一条 PowerShell 命令并捕获 stdout。
+// 命令编成 UTF-16LE Base64 交给绝对路径的 powershell.exe -EncodedCommand，
+// 保留调用方既有的 PowerShell 语法（单引号、$LASTEXITCODE 等）。
+// 等待、flush、drain 逻辑统一在 python::detail::run_capture 中实现，
+// 与 venv.cpp、python.cpp 的捕获调用点共享同一套 ProcessPipe 时序。
+std::string run_powershell_via_process_pipe(const std::wstring& ps_command) {
+    // UTF-16LE 字节串交给 Base64 编码，避免命令里的引号经 cmd.exe 嵌套后被拆散。
+    const std::string command_bytes(
+        reinterpret_cast<const char*>(ps_command.data()),
+        ps_command.size() * sizeof(wchar_t));
+    const std::string encoded_command = comm::detail::base64_encode(command_bytes);
+
+    const char* system_root = std::getenv("SystemRoot");
+    const std::string powershell = std::string(system_root ? system_root : "C:\\Windows")
+        + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+
+    return python::detail::run_capture(powershell,
+        {"-NoProfile", "-EncodedCommand", encoded_command});
+}
+
+} // namespace
+#endif
 
 namespace python {
 
@@ -66,18 +108,23 @@ std::string uv(std::string cmd) {
         }
     }
 
-    // exe 路径可能含空格（如 Robot Control），须整体加引号否则 PowerShell 在
-    // 空格处截断；外层双引号会被参数拆分吃掉，实测单引号 + & 调用操作符可
-    // 穿过 cmd/powershell 整条链（裸名与含空格全路径均验证通过）
 #if defined(_WIN32) || defined(_WIN64)
-    std::string cmd_str = "& '" + g_uv_path.string() + "' " + cmd;
+    // g_uv_path.string() 是 UTF-8 窄串，先转宽串再拼进 PowerShell 命令；
+    // 命令整体编成 UTF-16LE Base64 传给绝对路径的 powershell.exe。
+    const std::wstring ps_command = L"& '" + utf8_to_wide(g_uv_path.string())
+        + L"' " + utf8_to_wide(cmd);
+    const std::string cmd_str = g_uv_path.string() + " " + cmd;
 #else
     std::string cmd_str = "'" + g_uv_path.string() + "' " + cmd;
 #endif
 
     print(MES::_log, "<Python_UV> 最终命令" + cmd_str);
 
+#if defined(_WIN32) || defined(_WIN64)
+    std::string return_ = run_powershell_via_process_pipe(ps_command);
+#else
     std::string return_ = comm::shell(cmd_str);
+#endif
     if (MES::get_log_enable()) {
         print(MES::_log, "<Python_UV> " + cmd_str + "命令返回:\n" + return_);
     }

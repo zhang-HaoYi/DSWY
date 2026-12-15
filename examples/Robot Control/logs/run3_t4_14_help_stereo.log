@@ -1,0 +1,34 @@
+CMD: "build\bin\Release\Robot Control\rocore.exe" --help stereo_camera_node
+TIME: 2026-12-06 14:55:36
+PRE-PROCS: 
+--- STDOUT/STDERR ---
+[17620] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[14:55:37.069] [INF] --help 转发 [stereo_camera_node]: "E:\文档\work_space\C++\My_lib\build\bin\Release\Robot Control\package\stereo_camera_node\stereo_camera_node.exe" --help  cwd=E:\文档\work_space\C++\My_lib\build\bin\Release\Robot Control\package\stereo_camera_node
+stereo_camera_node（双目深度相机官方包，3 期 T3）用法
+用法: stereo_camera_node.exe [--help] [--device <索引>] [--fps <帧率>] [--stride <步长>] [--rate <Hz>] [--image-rate <Hz>] [--max-range <米>]
+      [--fx <像素>] [--fy <像素>] [--cx <像素>] [--cy <像素>] [--baseline <毫米>] [--duration <秒>] [--quiet]
+
+参数:
+  --help                打印本用法后退出（退出码 0，不联网不起节点）
+  --device <索引>       双目设备索引，默认 0
+  --fps <帧率>          采集帧率，默认 30
+  --stride <步长>       depth/cloud 降采样步长，默认 8（1 = 全分辨率）
+  --rate <Hz>           depth/cloud 发布频率，默认 10
+  --image-rate <Hz>     左目 image 发布频率，默认 5
+  --max-range <米>      超过该距离按无效 0.0f 处理（与点云过滤同口径），默认 8.0
+  --fx <像素>           覆盖单目焦距 x（缺省沿用库内默认标定）
+  --fy <像素>           覆盖单目焦距 y（缺省沿用库内默认标定）
+  --cx <像素>           覆盖主点 x（缺省沿用库内默认标定）
+  --cy <像素>           覆盖主点 y（缺省沿用库内默认标定）
+  --baseline <毫米>     覆盖双目基线（缺省 60mm；传 0 使标定无效，
+                        节点按 D12 拒发并以非零退出码结束）
+  --duration <秒>       到时自动退出（0 = 直到收到 shutdown 话题）
+  --quiet               抑制逐帧 TX/RX 日志（保留周期统计）
+  未知参数: 忽略（与 sim_robot_node 同口径）
+深度口径: 库内置标定有效即直出米，节点不做视差换算（D12）；
+话题名见 exe 旁 config/robot_control.json 的 topics 段。
+[3804] [32m|INF|[37m<ShaderLoader> 已关闭
+[17620] [32m|INF|[37m<uid_manager> 析构
+
+--- EXITCODE: 0 ---
+POST-PROCS: 

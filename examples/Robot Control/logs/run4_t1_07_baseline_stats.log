@@ -1,0 +1,75 @@
+# T1 真机基线统计（CV 双目深度边缘保持滤波专项 4 期）
+# 采集日期: 2026-12-06
+# 可执行文件: build/bin/Release/Robot Control/package/stereo_camera_node/stereo_camera_node.exe
+#             构建时间 2026-12-06 16:28:41，含 [depth-timing] 打点（本轮内构建）
+# 采集参数: --duration <秒> --quiet（默认参数：min_disparity=0 num_disparities=96 block_size=9
+#           uniqueness_ratio=5 speckle_window_size=100 speckle_range=32 prefer_gpu=true lr_check=true）
+# 分辨率: 1280x720 单目；后端: GPU（RHI OpenGL 深度计算管线 6 步全就绪，AMD Radeon 610M / GL 4.6）
+
+## 一、原始 [depth-timing] 行（全部，跨 3 个 run）
+
+### run4_t1_04_probe_45s.log（45 秒）
+[48044] |INF|<StereoCamera> [depth-timing] 帧=30 匹配=1111.78ms 滤波=2.06ms 合计=1114.57ms
+
+### run4_t1_05_probe_150s.log（150 秒）
+[51388] |INF|<StereoCamera> [depth-timing] 帧=30 匹配=1103.41ms 滤波=1.63ms 合计=1106.30ms
+[51388] |INF|<StereoCamera> [depth-timing] 帧=60 匹配=920.57ms 滤波=0.70ms 合计=921.79ms
+[51388] |INF|<StereoCamera> [depth-timing] 帧=90 匹配=883.29ms 滤波=0.58ms 合计=884.35ms
+[51388] |INF|<StereoCamera> [depth-timing] 帧=120 匹配=883.35ms 滤波=0.53ms 合计=884.40ms
+[51388] |INF|<StereoCamera> [depth-timing] 帧=150 匹配=945.48ms 滤波=1.05ms 合计=947.05ms
+
+### run4_t1_06_baseline_330s.log（330 秒计划，因用户反馈机器卡顿中途终止，实际约 60 帧）
+[53048] |INF|<StereoCamera> [depth-timing] 帧=30 匹配=1009.53ms 滤波=1.21ms 合计=1011.85ms
+[53048] |INF|<StereoCamera> [depth-timing] 帧=60 匹配=1256.81ms 滤波=2.05ms 合计=1259.51ms
+
+## 二、统计口径说明
+
+[depth-timing] 是每 30 帧一条的**窗口均值**（三个累加器各自除以 30 后清零），
+不是单帧样本。因此下表的「中位 / P95」是对窗口均值序列做的统计，
+样本量 = 窗口数（不是帧数），统计意义弱于逐帧统计——这是 T1 打点粒度的
+既定设计（避免逐帧刷屏），要在后续 A/B 对照时注意区分。
+
+## 三、run4_t1_05（150 秒，主基线）统计
+
+窗口数 5 × 30 帧 = 150 帧深度计算
+
+匹配耗时（窗口均值序列，ms）:
+  中位 = 920.57
+  P95  = 1103.41
+  min  = 883.29
+  max  = 1103.41
+
+合计耗时（窗口均值序列，ms）:
+  中位 = 921.79
+  P95  = 1106.30
+  min  = 884.35
+  max  = 1106.30
+
+滤波耗时（本轮无滤波，该字段实际承载米制换算 + 打点开销，ms）:
+  中位 = 0.70
+  max  = 1.63
+
+## 四、同 run 对照基准
+
+采集 fps            = 27.1（DSHOW，请求 30）
+深度计算帧数        = 150（150 秒内），约 1.0 帧/秒
+发布帧数（rx depth）= 1308（节点以 10 Hz 定时器重复发布同一缓存，不是深度计算次数）
+skip_depth          = 19（采集侧跳帧计数）
+unit_reject         = 0
+z 样本              = 201 个反解样本，z_min = 0.6316 m，z_max = 7.5591 m
+calib               = fx=1000.00 fy=1000.00 cx=640.00 cy=360.00 baseline=0.0600m valid=true
+                      （来源=库内默认标定，仅校正 width/height 为实际单目尺寸）
+
+## 五、与质量门的偏差（必须记录）
+
+质量门原文要求「真机 off 模式 ≥300 帧给出中位/P95」。
+实测深度线程约 1.0 帧/秒（GPU SGBM 单帧 880–1260 ms），300 帧需约 300 秒
+满载运行，会明显拖慢用户机器（330 秒那轮因用户反馈卡顿被中途终止）。
+本轮实际达成 150 帧（run4_t1_05），**未达 300 帧**，按不伪造原则如实标注。
+补齐方式见回报中的建议（降 num_disparities 或用户空闲时段重采）。
+
+## 六、重要发现：滤波字段的语义
+
+本轮 `DisparityFilter` 尚未实现（T2 才做），`滤波` 字段当前测的是
+打点④之前的米制换算全图遍历（1280×720 ≈ 92 万像素）耗时，量级 0.5–2.1 ms。
+T2 插入导向滤波后该字段才会真正承载滤波耗时。字段本身按方案预留正确。

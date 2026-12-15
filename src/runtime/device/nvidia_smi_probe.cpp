@@ -2,10 +2,11 @@
 //
 // 通过 comm::ProcessPipe 执行 nvidia-smi 查询，解析 CSV 输出填充 gpu_info。
 // 不链接图形 API、不依赖 CUDA/NVML 开发库；nvidia-smi 不可用（无 GPU / 无驱动 /
-// 不在 PATH）时 query() 返回空列表，调用方据此优雅降级。
+// 不在 PATH 但位于 DriverStore）时 query() 返回空列表，调用方据此优雅降级。
 
 #include "runtime/device/nvidia_smi_probe.hpp"
 
+#include "runtime/device/gpu_discovery.hpp"
 #include "communication/process_pipe.hpp"
 
 #include <chrono>
@@ -89,11 +90,15 @@ std::vector<gpu_info> NvidiaSmiProbe::query() const {
         args.emplace_back(arg);
     }
 
-    comm::ProcessPipe pipe("nvidia-smi", args);
+    const std::string smi_path = default_smi_locator()();
+    if (smi_path.empty()) {
+        return {};
+    }
+    comm::ProcessPipe pipe(smi_path, args);
     pipe.set_max_buffer_size(kMaxOutputBytes);
     auto started = pipe.start();
     if (!started.ok()) {
-        // 未安装驱动 / 不在 PATH：视为不可用，返回空列表（优雅降级）。
+        // 未安装驱动 / 定位失败：视为不可用，返回空列表（优雅降级）。
         return {};
     }
 

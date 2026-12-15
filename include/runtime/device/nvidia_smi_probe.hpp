@@ -2,8 +2,8 @@
 //
 // 说明：
 //   本后端通过 comm::ProcessPipe 调用 nvidia-smi 查询 GPU 名称与显存容量，
-//   不链接任何图形 API，也不依赖 CUDA/NVML 开发库：只要系统 PATH 中存在
-//   nvidia-smi 可执行文件即可工作（NVIDIA 驱动安装后通常自带）。
+//   不链接任何图形 API，也不依赖 CUDA/NVML 开发库：通过公共 gpu_discovery
+//   定位 nvidia-smi（PATH 未包含时还会搜索 System32 与 DriverStore）。
 //
 //   当测试机没有 NVIDIA GPU、未安装驱动或 nvidia-smi 不可用时，query() 返回
 //   空列表（优雅降级），调用方不应将空列表视为错误。
@@ -22,7 +22,7 @@ namespace runtime::device {
 
 // nvidia-smi 探测后端（实现 GpuProbe 扩展点）
 //
-// 可执行文件固定为 "nvidia-smi"，查询参数：
+// 可执行文件由公共 gpu_discovery 定位器查找（含 DriverStore 回退），查询参数：
 //   --query-gpu=name,vendor,memory.total,memory.used,memory.free
 //   --format=csv,noheader,nounits
 // 显存容量以 MiB 返回，解析后换算为字节填入 gpu_info.vram_bytes。

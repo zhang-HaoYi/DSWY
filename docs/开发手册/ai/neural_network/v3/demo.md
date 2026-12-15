@@ -28,12 +28,12 @@ T11/D1 是**交付产物**，不是对拍臂：本页出现的任何耗时/校�
 
 D1-v3 之后的职责划分（用户 2026-11-21 裁定）：
 
-1. **demo = 真 demo**：V3 与 V1/V2 同构地走进**真实相机**并 `imshow` **实时显示**；推理**3 帧在途**（提交队列深度 3、队满丢最旧），显示循环按相机帧率继续刷新，**绝不等推理**。
+1. **demo = 真 demo**：V3 与 V1/V2 同构地走进**真实相机**并 `imshow` **实时显示**；推理**3 帧在途**（提交队列深度 3、队满丢最旧），显示循环按相机帧率继续刷新，**绝不等推理**。**T6（2026-11-22 用户裁定）以后**：3 帧队列只保留在 **GPU 臂**；**CPU 臂改为 latency 形态（`max_inflight=1` + `latest` + `inline_intraop=true`）+ 异步泵**（主线程只采集/显示），显示同样不等推理（见 §3.1）。
 2. **demo 零新增配置项**：V3 只复用既有「3. 模型选择」「6. 计算设备」「7. 混合精度」「9. 推理引擎」；入口（ONNX/JSON）由模型目录自动判定、后处理形态由编译后的 plan 自动推导、**编译预算取运行期池核心线程数**（本机 32，不是固定常量）、**不落盘**。
 3. **测试职能迁到 tests**：显式入口/线程预算/结构化落盘/逐节点 CPU 参考对拍/T5 合成多任务用例都在无人值守目标 `test_v3_acceptance`（§13），demo CLI 不再接受这些开关（给了会明确报错并指向该目标）。
 4. **V1/V2 分支保持可用且零改动**：不带参数进原交互菜单；`--engine v1|v2` 等价于回退菜单。
 
-入口参数结构见 examples/yolov8_demo/run_yolov8.cpp:1786（`V3DemoOptions`，含相机/设备/精度），执行入口见 examples/yolov8_demo/run_yolov8.cpp:2667（`run_v3_demo`）；配置面 → 参数映射见 examples/yolov8_demo/run_yolov8.cpp:1933（`v3_options_from_config`）。
+入口参数结构见 examples/yolov8_demo/run_yolov8.cpp:1916（`V3DemoOptions`，含相机/设备/精度），执行入口见 examples/yolov8_demo/run_yolov8.cpp:3144（`run_v3_demo`）；配置面 → 参数映射见 examples/yolov8_demo/run_yolov8.cpp:2122（`v3_options_from_config`）。
 
 ## 2. 构建目标与链接
 
@@ -71,11 +71,13 @@ run_yolov8 [--v3] [--engine v1|v2|v3] [--model <名>] [--image <路径>] [--fram
 |---|---|
 | `--v3` | 进入 V3 引擎分支（等价于菜单选「推理引擎 = V3」后「开始推理」）。**CLI 不打开相机/窗口**（无人值守），输入用确定性合成张量或 `--image` |
 | `--engine v1`\|`v2`\|`v3` | 选引擎分支：`v3` = 同 `--v3`；`v1`/`v2` = 不进 V3、退回原交互菜单 |
-| `--model <名>` | `res/models/` 下模型目录名（缺省 `yolov8n-office`）；**不接受路径/文件名**（含 `/`、`\` 或 `.onnx` 后缀 ⇒ 明确报错并指向 `--image` / 目录名，examples/yolov8_demo/run_yolov8.cpp:3340） |
+| `--model <名>` | `res/models/` 下模型目录名（缺省 `yolov8n-office`）；**不接受路径/文件名**（含 `/`、`\` 或 `.onnx` 后缀 ⇒ 明确报错并指向 `--image` / 目录名，examples/yolov8_demo/run_yolov8.cpp:4210）。**pose 模型同口径传目录名**：`--model yolov8n-pose-关键点-框选`（**中文目录名可用**——窄 argv 先按 ACP→UTF-8 归一，examples/yolov8_demo/run_yolov8.cpp:4179） |
 | `--image <路径>` | 真实图片输入（宽路径读取 + `imdecode`，中文路径可用）；缺省为确定性合成张量 |
-| `--frames N` | **总帧数**（缺省 **3**）；仍走**同一条 3 帧在途流水线**（不是串行整帧循环） |
-| `--conf X` | det-only 解码的 NMS 置信度门（缺省 0.25；与配置面第 4 项同一份值） |
-| `--help` | 打印用法（examples/yolov8_demo/run_yolov8.cpp:3314） |
+| `--frames N` | **总帧数**（缺省 **3**）；仍走**同一条 3 帧在途流水线**（不是串行整帧循环）。取值边界与历史容忍度见 §10.1 |
+| `--conf X` | det-only 解码的 NMS 置信度门（缺省 0.25；与配置面第 4 项同一份值）。取值边界与历史容忍度见 §10.1 |
+| `--task <json>` | **T6/T7**：真实 pose 的任务/草种表配置（UTF-8 JSON 路径）；缺省不给 ⇒ **不 attach**（类别↔关键点槽位的绑定是配置事实，图里没有）；**T13 起**：pose 图（IR 有 pose 事实）缺省时改由事实构造通用 spec（每类 3 点、`class_species` 全 0）而不是零框，需逐物种槽位语义仍须给 `--task`（见 §9.1），examples/yolov8_demo/run_yolov8.cpp:4247 |
+| `--npy-input <路径>` | **T6/T7**：T1 确定性 letterbox 张量（与 python 对拍用；几何仍取 `--image`，**必须与 `--image` 同用**，形状必须与计划输入一致），examples/yolov8_demo/run_yolov8.cpp:4253 / examples/yolov8_demo/run_yolov8.cpp:3578 |
+| `--help` | 打印用法（examples/yolov8_demo/run_yolov8.cpp:4258） |
 
 **D1-v3 删除的开关**（用户 2026-11-21 裁定；给了会 `LOG_ERROR` 并以退出码 2 拒绝，不静默忽略）：
 
@@ -86,13 +88,13 @@ run_yolov8 [--v3] [--engine v1|v2|v3] [--model <名>] [--image <路径>] [--fram
 | `--out <目录>` | 删除 | demo 无落盘；结构化落盘改用 `test_v3_acceptance --out` |
 | `--multitask` | 删除 | 后处理形态由编译后的 plan 推导（§9）；T5 合成用例改用 `test_v3_acceptance --multitask` |
 
-参数解析见 examples/yolov8_demo/run_yolov8.cpp:3340（`parse_v3_args`，三态 `ok` / `help` / `usage_error`）；`main` 在无 `--v3` 时保持原菜单流程（examples/yolov8_demo/run_yolov8.cpp:3431）。
+参数解析见 examples/yolov8_demo/run_yolov8.cpp:4175（`parse_v3_args`，三态 `ok` / `help` / `usage_error`）；`main` 在无 `--v3` 时保持原菜单流程（examples/yolov8_demo/run_yolov8.cpp:4277）。
 
 **退出码**（D1-v3 收口）：被删开关 / 非法参数（含未知参数、`--model` 传路径、数值非法——如 `--frames abc`、`--conf 2`；`--frames` 要求 1..1000000 整数、`--conf` 要求 0..1，整串必须被消费，尾随垃圾/空串同样拒绝）⇒ 打印 `LOG_ERROR` 并以 **2** 退出（脚本/CI 可与成功区分）；`--help` ⇒ 打印用法并 **0** 退出；正常路径 **0**、真失败路径 **1**（均不变）。
 
 ### 3.1 V3 作为引擎选项（终端菜单，D1-v3）
 
-无参数启动 `run_yolov8` 进入交互菜单，主菜单为 V1/V2 原形态（1 开始推理 / 2 配置参数 / 0 退出）；V3 是「配置参数 → 9. 推理引擎」的第三个选项（examples/yolov8_demo/run_yolov8.cpp:500 `config_menu`、examples/yolov8_demo/run_yolov8.cpp:3274 `main_menu`）。「开始推理」按引擎分发：V1/V2 ⇒ `run_inference`，V3 ⇒ `run_v3_demo`（examples/yolov8_demo/run_yolov8.cpp:3261 `start_inference`）。
+无参数启动 `run_yolov8` 进入交互菜单，主菜单为 V1/V2 原形态（1 开始推理 / 2 配置参数 / 0 退出）；V3 是「配置参数 → 9. 推理引擎」的第三个选项（examples/yolov8_demo/run_yolov8.cpp:547 `config_menu`、examples/yolov8_demo/run_yolov8.cpp:4104 `main_menu`）。「开始推理」按引擎分发：V1/V2 ⇒ `run_inference`，V3 ⇒ `run_v3_demo`（examples/yolov8_demo/run_yolov8.cpp:4091 `start_inference`）。
 
 **配置参数菜单 = 9 项**（D1-v3 删掉原第 10–15 项，**V3 不新增任何配置项**）
 
@@ -112,29 +114,36 @@ run_yolov8 [--v3] [--engine v1|v2|v3] [--model <名>] [--image <路径>] [--fram
 
 **V3 的四条「无开关」口径**（每条都在启动日志里显式打印依据与结论）
 
-1. **入口自动判定**：模型目录内存在 `<名>_config.json` ⇒ `json`（旧版兼容，如 `yolov8n-office-old`），否则 `onnx`（主路径）。日志形如 `[V3] 入口自动判定: onnx —— 依据: 模型目录 … 内不存在 …_config.json`。
-2. **后处理形态推导**（examples/yolov8_demo/run_yolov8.cpp:2298 `v3_derive_post_shape`）：优先级 ①IR `tasks[]` 声明了 `kpt` 任务；②编译后 plan 含 `kpt` 分支节点；③图输出 ≥ 2 ⇒ 多任务七步管线；三者皆不满足 ⇒ 单任务 det-only（**推导不出按单任务**）。office 命中第 3 类否定结论：`IR tasks[] 无 kpt 任务、plan 无 kpt 分支节点、图输出 1 个 ⇒ 单任务 det-only`。
-3. **编译预算 = 运行期池核心线程数（2026-11-21 口径变更）**：`v3_demo_thread_budget`（examples/yolov8_demo/run_yolov8.cpp:1775 声明、:3466 定义）取值链 = `thread::get_pool().core_threads()`（本机缺省 init = `default_core_threads()` = **32**）→ `std::thread::hardware_concurrency()` → 4，再 clamp 到 1..64（与 compile 的 `clamp_budget` 一致）。该值**既进** bitmap/plan_hash（`bitmap_version` 内含 `budget=`），**又是** `derive_bitmap()` 里 `blocks = min(ceil(cost/kGrain), budget)` 的**单节点列块并行上限**（src/AI/neural_network/v3/compile/exec_plan.cpp:156-158）——固定 4 会把 conv 节点压到 4 路。可复现口径因此改为「**同机同池配置下可复现**」：本机实测 budget=32 ⇒ `plan_hash=3438dcde6ccf0240`、`bitmap_version=0dd58424a8453268`；旧值 `041c8bda42cf7007`（budget=4）**保留为 tests `--threads 4` 验收台账**，不再是 demo 的启动值。启动日志原文：`[V3] 编译预算: budget=32（= runtime 池核心线程数；bitmap 的 blocks 上限，即单节点列块并行上限）；运行期线程来自同一池（core=32 max=64）`。
-4. **无落盘**：demo 运行期不写任何结构化候选 JSON；候选只打印日志、画在画面上（落盘改 `test_v3_acceptance --out`）。
+1. **入口自动判定**（**本节描述 examples/yolov8_demo**；examples/model 自 T5-C 起为 ONNX 优先 + 受控回退，权威段见 §16）：模型目录内存在 `<名>_config.json` ⇒ `json`（旧版兼容，如 `yolov8n-office-old`），否则 `onnx`（主路径）。日志形如 `[V3] 入口自动判定: onnx —— 依据: 模型目录 … 内不存在 …_config.json`。
+2. **后处理形态推导**（examples/yolov8_demo/run_yolov8.cpp:2424 `v3_derive_post_shape`）：优先级 ①IR `tasks[]` 声明了 `kpt` 任务；②plan 暴露的 **IR pose 事实**（`plan.pose_facts.present`：`kpt_channels=3K`、`kpt_shape={K,3}`、`head_node`，由 matcher 从 pose_head 节点参数读出并搬进计划；det-only 图 `present=false`）；③图输出 ≥ 2 ⇒ 多任务七步管线；三者皆不满足 ⇒ 单任务 det-only（**推导不出按单任务**）。office 命中第 3 类否定结论：`IR tasks[] 无 kpt 任务、plan 无 pose 事实、图输出 1 个 ⇒ 单任务 det-only`。★ 判据 ② 原先是「plan 里有名字含 `kpt` 的节点」，但 pose_head 的 canonical 名是 `n36`/`n37`、子串永不命中，T13-A 起改读事实（plan 上的 `pose_facts`）。
+3. **编译预算 = 运行期池核心线程数（2026-11-21 口径变更）**：`v3_demo_thread_budget`（examples/yolov8_demo/run_yolov8.cpp:1900 声明、examples/yolov8_demo/run_yolov8.cpp:4312 定义）取值链 = `thread::get_pool().core_threads()`（本机缺省 init = `default_core_threads()` = **32**）→ `std::thread::hardware_concurrency()` → 4，再 clamp 到 1..64（与 compile 的 `clamp_budget` 一致）。该值**既进** bitmap/plan_hash（`bitmap_version` 内含 `budget=`），**又是** `derive_bitmap()` 里 `blocks = min(ceil(cost/kGrain), budget)` 的**单节点列块并行上限**（src/AI/neural_network/v3/compile/exec_plan.cpp:167-169）——固定 4 会把 conv 节点压到 4 路。可复现口径因此改为「**同机同池配置下可复现**」：本机实测 budget=32 ⇒ **T9 起 `plan_hash=994217e5d4df800d`、`bitmap_version=8a4c6bbd819af8ed`、`rule_set_version=a2065fe544f6ef8f`、`nodes=23`**（T9 前为 `3438dcde6ccf0240` / `0dd58424a8453268`，因 demo 装配点现注册 `ensure_builtin_fusion_rules` 且融合缺省开 ⇒ office 37→23）；旧值 `041c8bda42cf7007`（budget=4）**保留为 tests `--threads 4` 验收台账的历史口径**（T9 起该台账换为 `f8efbc7059e7284a`），不再是 demo 的启动值。启动日志原文：`[V3] 编译预算: budget=32（= runtime 池核心线程数；bitmap 的 blocks 上限，即单节点列块并行上限）；运行期线程来自同一池（core=32 max=64）`。
+4. **无落盘**：demo 运行期不写任何结构化候选 JSON；候选画在画面上，逐条候选日志默认随日志门关闭（总数见退出汇总行，门开后按帧打印；落盘改 `test_v3_acceptance --out`）。
 
-**3 帧在途 + 实时显示（D1-v3 核心验收点）**
+**实时显示与在途形态（D1-v3 核心验收点；CPU 臂自 T6 改为 latency + 异步泵）**
 
-- **CPU 臂**：`run::Session{max_inflight=3, policy=DeliveryPolicy::latest}`（examples/yolov8_demo/run_yolov8.cpp:2667 内构造）。主线程循环 = 采集 → `submit()` 逐帧提交 → `try_take()` **非阻塞**取最新完成帧 → 后处理 → 在当前帧上画框 → `imshow` → `waitKey(1)`；ESC 退出。队满时执行器丢最旧；若在途 3 帧全在跑（无可丢），`submit` 返回 `V3R1008`，demo 计 `submit_rejected` 并继续显示（**等价丢最新，不阻塞**）。
-- **GPU 臂（DX12，用户 2026-11-21 裁定）**：T10.3 只交付**单帧** GPU 执行器（`gpu_output_cache_` 不可当帧数据），故保持**流水线级** 3 帧在途——提交队列深度 3、队满丢最旧，工作线程**串行**执行 `GpuExecSession::run_frame`（执行 inflight=1），主线程采集/显示不阻塞（examples/yolov8_demo/run_yolov8.cpp:2538 `V3GpuPipe`）。启动日志固定打印一行事实：`[V3] GPU 臂：队列在途=3，执行串行（inflight=1），显示不阻塞`。**每帧 GPU 槽/算子实例克隆超出 T10 范围**，登记为后续项（方案 §10）。
-- **GPU 臂 `compare_per_node=false`**：逐节点 CPU 参考对拍属测试职能，已迁到 `test_v3_acceptance --device dx12`（§13）；demo 只打印 `gpu_nodes/cpu_nodes/回退计数/帧耗时`（examples/yolov8_demo/run_yolov8.cpp:1952 `v3_print_gpu_frame_report`）。
+- **CPU 臂（T6 起，2026-11-22 用户裁定）**：`run::Session` 走 **latency 形态** —— `max_inflight=1`（`kDemoV3CpuInflight`，examples/yolov8_demo/run_yolov8.cpp:1907）+ `policy=DeliveryPolicy::latest` + **显式 `inline_intraop=true`**（examples/yolov8_demo/run_yolov8.cpp:3439；同时打一行日志说明「只有 max_inflight==1 时该开关才生效」），并配 **CPU 异步泵 `V3CpuPipe`**（examples/yolov8_demo/run_yolov8.cpp:2995）：
+  - **主线程**只做：相机取帧 → letterbox → `pipe.submit()`（**不阻塞**，只保留「最新待执行帧」单槽，旧待帧被顶掉计 `dropped` = 丢最旧）→ `pipe.try_take_latest()`（非阻塞）→ 在当前相机帧上画框 → `imshow` → `waitKey(1)`；**整段不调任何 `Session` 接口**（`Session` 唯一的调用者是 worker）。
+  - **worker 线程**：`session->submit()` + `wait_take(50ms)` 直到该帧交付（内联单块节点的执行就发生在 worker 的等待接口里）；结果单槽「最新覆盖」，未被取走即覆盖计 `dropped_output`。
+  - **为什么必须换线程**：latency 形态下内联执行发生在「调用等待接口的线程」上 ⇒ 相机循环自己调 `submit/wait_take/try_take` 会被推理整段阻塞，帧率被钳到推理速度（改前实测 **~0.5–0.9 s/帧**）。换线程后相机刷新与推理**解耦**。
+  - **实测（2026-11-22 本机，ASUS FHD webcam 索引 0 + 真实窗口）**：`相机帧(显示循环)=302 / 实际执行提交=25 / 完成=25 / 显示取走=24 / 待帧被顶掉(丢最旧)=276 / 结果覆盖丢弃=0 / 提交失败=0`，`nodes_inlined=750`（= 30 × 25）、`inline_waits=0`；**显示循环 ≈25–30 fps**（302 帧 / ~10–12 s，与相机 30 fps 标称吻合）而**推理 ≈2.5 fps**（p50 ≈390–400 ms/帧）⇒ 相机已不再被推理拖动。（该读数是**相机实时 + demo budget=32 + 未融合**配置；bench 口径的 CPU 单帧 p50 是另一套配置——BN 修复后 276 ms、`inline_intraop=true` 臂中位 202.8 ms，融合对 CPU 无已确认收益（比值中位 ≈1.03）——两者配置不同，**不可横比**。）
+  - **框的滞后（如实标注）**：画面是「最新相机帧 + 最近一次完成结果的框」，**最大滞后 ≈ 1 帧推理耗时**（本机 0.39–0.65 s）。没做「同帧叠加」——那需要 worker 回传该帧原图（每帧多一次 BGR 拷贝），本轮未做，代码注释已写明。
+  - **有限帧模式（`--v3 --frames N`）语义不变**：不进异步泵，仍是逐帧同步 `submit → wait_take(50ms) → try_take`；实测 `submitted=5 completed=5 delivered=5 dropped=0`、台账校验和 **15/15** 一致（3 跑 × 5 帧）、`nodes_inlined=150`、`blocks_dispatched==completed==1305`、`inline_waits=0`。
+- **CPU 臂（D1-v3 历史形态，2026-11-21）**：当时是 `run::Session{max_inflight=3, policy=latest}`、主线程自己采集/显示并调 `submit()` / `try_take()`（非阻塞）。该形态的读数（`在途=3 … 帧耗时 p50=5801.53ms`、显示循环 540 次）**保留为 D1-v3 历史证据**，但自 T6 起不再是 CPU 臂行为——**读 §3 的 b) 实测行时必须连同本条一起看**。
+- **GPU 臂（DX12，用户 2026-11-21 裁定，未受 T6 影响）**：T10.3 只交付**单帧** GPU 执行器（`gpu_output_cache_` 不可当帧数据），故保持**流水线级** 3 帧在途——提交队列深度 3、队满丢最旧，工作线程**串行**执行 `GpuExecSession::run_frame`（执行 inflight=1），主线程采集/显示不阻塞（examples/yolov8_demo/run_yolov8.cpp:2847 `V3GpuPipe`）。启动日志固定打印一行事实：`[V3] GPU 臂：队列在途=3，执行串行（inflight=1），显示不阻塞`。**每帧 GPU 槽/算子实例克隆超出 T10 范围**，登记为后续项（方案 §10）。
+- **GPU 臂 `compare_per_node=false`**：逐节点 CPU 参考对拍属测试职能，已迁到 `test_v3_acceptance --device dx12`（§13）；demo 的逐帧 `gpu_nodes/cpu_nodes/回退计数/帧耗时` 行随日志门默认关闭（examples/yolov8_demo/run_yolov8.cpp:2143 `v3_print_gpu_frame_report`，§7.4），回退节点逐条 WARN 保留，退出打 `[V3 GPU] 回退汇总`。
 - **相机不可用不静默**：相机初始化失败时打印 `[V3] **本次无相机**（索引 …）：日志告警后回退确定性合成输入继续跑（无实时画面），共 3 帧`，跑满一个在途窗口后回菜单（可自动化验证）。相机采集循环不因推理慢而阻塞。
-- **在途统计行**（examples/yolov8_demo/run_yolov8.cpp:2416 `v3_print_pipeline_stats`）：
-  `[V3 stats] CPU 在途=3 submitted=… completed=… delivered=… dropped=… submit_rejected=… 显示循环=… 帧耗时 p50=…ms p95=…ms 样本=…`
-  ⇒ 同一行里「显示循环」远大于「completed」即可证明显示未被推理阻塞（实时模式每 60 次显示打印一行）。
+- **在途统计行**（examples/yolov8_demo/run_yolov8.cpp:2664 `v3_print_pipeline_stats`）：
+  `[V3 stats] <臂> 在途=N submitted=… completed=… delivered=… dropped=… submit_rejected=… 显示循环=… 帧耗时 p50=…ms p95=…ms 样本=…`
+  ⇒ 同一行里「显示循环」远大于「completed」即可证明显示未被推理阻塞。**日志降噪（2026-12-02）**：实时模式每 60 次显示的周期行随日志门默认关闭（§7.4），退出的终态汇总行恒打印。CPU 实时臂的 `N` 自 T6 起是 **1**（latency），GPU 臂仍是 3。
 
 **设备/精度如何影响 V3**（选择面就是第 6/7 项那同一份 `RunAppConfig::gpu_backend / mixed_precision`）
 
 | 配置 | V3 执行器 | 语义 |
 |---|---|---|
-| 设备 = CPU（缺省） | `run::Session`（T4 并行执行器，max_inflight=3 + latest） | demo（budget=32）`plan_hash=3438dcde6ccf0240`；tests `--threads 4` 台账 `plan_hash=041c8bda42cf7007`、合成输入帧校验和 `0x9427604722699381522`（两种预算下校验和实测一致，位级不变） |
+| 设备 = CPU（缺省） | `run::Session`（T4 并行执行器）——**T6 起为 latency 形态：`max_inflight=1` + `latest` + `inline_intraop=true`**，相机实时路径再由 `V3CpuPipe` 异步泵承载（GPU 臂与有限帧模式不受影响） | demo（budget=32）**T9 起 `plan_hash=994217e5d4df800d`**（T9 前 `3438dcde6ccf0240`）；tests `--threads 4` 台账 **T9 起 `plan_hash=f8efbc7059e7284a`**（T9 前 `041c8bda42cf7007`）、合成输入帧校验和 **T9 起 `0x12695833469466058055`**（十进制真值 `12695833469466058055`；T9 前 `0x15335827622202720576`）（注：c2f 单 pass 融合（T11-D）后已重定基线；T9 CBS 融合缺省开后再重定一次，融合非位级，整网 `max_abs≈1.9e-5`） |
 | 设备 = RHI-DX12 | `run::GpuExecSession`（T10.3）+ `V3GpuPipe`（队列 3、串行执行） | 设备自证（adapter/feature_level/fp16/compute_queue/ssbo/vram）+ 后端计划（`gpu_nodes/cpu_nodes/multi_nodes`）；每帧路由与回退计数、回退节点逐条给确定性原因 |
 | 设备 = RHI-OpenGL | `run::Session` | V3 后端计划只认 DX12 ⇒ 打印告警后按 CPU 执行；混合精度同时 no-op（打印原因） |
-| 混合精度 = 开启 | `GpuExecOptions::fp16=true`（轨 A：fp32 算 + fp16 存） | 仅 DX12 生效；每帧打印 `fp16=1 fp16_nodes=… fp16_native=… fp16_unsupported=…` |
+| 混合精度 = 开启 | `GpuExecOptions::fp16=true`（轨 A：fp32 算 + fp16 存） | 仅 DX12 生效；逐帧精度档行随日志门默认关闭（门开后打印 `fp16=1 fp16_nodes=… fp16_native=… fp16_unsupported=…`）。**字段口径（T6 起）**：`fp16_unsupported` **恒 0**（13 键无显式拒绝 fp16 的键）；demo 侧格式串标签仍写着 `fp16_unsupported(cbs)=`，属**历史标签**，取值已不指代 cbs 拒绝 fp16 —— 读日志时以字段值（0）为准，不以标签字面为准。依据：`examples/yolov8_demo/run_yolov8.cpp:2157-2160`、`src/AI/neural_network/v3/run/gpu_executor.cpp:654-665` |
 | 混合精度 = 关闭 | `GpuExecOptions::fp16=false` | fp32 档 |
 
 CLI 的 `--v3` 没有设备参数 ⇒ `device=None` ⇒ CPU 路径（**不新增 CLI 开关**，与 D1-v2 一致）。
@@ -162,9 +171,9 @@ CLI 的 `--v3` 没有设备参数 ⇒ `device=None` ⇒ CPU 路径（**不新增
 
 D1-v3 实测（2026-11-21 本机 `build\bin\Release`；日志 `build/d1v3_logs/`）：
 
-- **b)** 真实相机打开成功（`<RgbCamera> 初始化成功: 后端 DSHOW 实测 fps 27.7`），实时循环连续刷新：`[V3 stats] CPU 实时 在途=3 submitted=12 completed=9 delivered=9 dropped=0 submit_rejected=528 显示循环=540 帧耗时 p50=5801.53ms`（单次实况读数，非门；门见下）——**单帧 ~5.8 s 而显示循环 540 次/约 9 帧推理**，证明显示未被阻塞；候选画在画面上（如 `person 0.91`）。
-- **d)** `[V3] **本次无相机**（索引 0，双目）：…回退确定性合成输入继续跑（无实时画面），共 3 帧` ⇒ `submitted=3 completed=3`；`delivered/dropped` 由 latest 语义与完成序决定（实测 `delivered=2..3 / dropped=0..1`），**不以计数为门**，验收以「已交付帧校验和 == 台账基线」为准（三帧校验和均 `0x9427604722699381522`）、`plan_hash=3438dcde6ccf0240`（demo budget=32），正常退出回菜单。
-- CLI：`--v3 --model yolov8n-office --frames 3` ⇒ 入口判定 onnx、`max_inflight=3 policy=latest`、`submitted=3 completed=3`；**`delivered/dropped` 不是定值**——由 latest 语义与完成序决定（同一命令实测 3 次：2 次 `delivered=3 dropped=0`、1 次 `delivered=2 dropped=1`，即 `delivered=2..3 / dropped=0..1`），**不以计数为门**；验收以「已交付帧校验和 == 台账基线」为准（合成输入各帧逐字节相同 ⇒ 任何已交付帧都等于帧 0 基线），三帧校验和同基线；`--v3 --model yolov8n-office-old` ⇒ 入口判定 json（`operators=37 connections=42 operator_fusion=false`）、`plan_hash=3438dcde6ccf0240`（demo budget=32 实测）、JSON 权重包的帧校验和 `0x9584091927318484525`（与 ONNX 导出权重不同值，如实登记）。**JSON 帧校验和的两臂实测归属**：**demo 真权重入口**（本命令 `--v3 --model yolov8n-office-old --frames 1`）= `0x9584091927318484525`（demo 的 `{:016x}` 按十进制输出、`0x` 为历史前缀，十进制真值即 `9584091927318484525`）；**tests 入口**（`build\tests\Release\neural_network\test_v3_acceptance.exe --entry json`，装载同一旧 JSON 权重与合成输入）= printf `%016llx` 的十六进制写法 `0x850188d44681d62d` = `9584091927318484525`，两臂 `plan_hash` 因编译预算不同而不同（demo budget=32 ⇒ `3438dcde6ccf0240`；tests `--threads 4` ⇒ `041c8bda42cf7007`），与上面的**帧校验和**归属无关。两者是**同一 uint64 的两种进制写法**（`0x850188d44681d62d` 换算十进制即 `9584091927318484525`），不是不同臂的不同值。
+- **b)** 真实相机打开成功（`<RgbCamera> 初始化成功: 后端 DSHOW 实测 fps 27.7`），实时循环连续刷新：`[V3 stats] CPU 实时 在途=3 submitted=12 completed=9 delivered=9 dropped=0 submit_rejected=528 显示循环=540 帧耗时 p50=5801.53ms`（**D1-v3 历史读数**，当时的 CPU 臂是 `max_inflight=3` 同步形态，非门；门见下）——**单帧 ~5.8 s 而显示循环 540 次/约 9 帧推理**，证明显示未被阻塞；候选画在画面上（如 `person 0.91`）。**T6（2026-11-22）起该形态已被替换**：CPU 臂改 latency+异步泵后同一相机路径实测 **显示循环 ≈25–30 fps、推理 ≈2.5 fps**（见 §3.1）。
+- **d)** `[V3] **本次无相机**（索引 0，双目）：…回退确定性合成输入继续跑（无实时画面），共 3 帧` ⇒ `submitted=3 completed=3`；`delivered/dropped` 由 latest 语义与完成序决定（实测 `delivered=2..3 / dropped=0..1`），**不以计数为门**，验收以「已交付帧校验和 == 台账基线」为准（三帧校验和均 **`0x12695833469466058055`**，T9 起；T9 前 `0x15335827622202720576`）、`plan_hash=994217e5d4df800d`（demo budget=32，T9 起），正常退出回菜单。
+- CLI：`--v3 --model yolov8n-office --frames 3` ⇒ 入口判定 onnx、`max_inflight=3 policy=latest`（**D1-v3 历史口径**；T6 起 CPU 臂为 `max_inflight=1 policy=latest inline_intraop=true`，有限帧模式自 T6 实测 `submitted=5 completed=5 delivered=5 dropped=0`、校验和 15/15）、`submitted=3 completed=3`；**`delivered/dropped` 不是定值**——由 latest 语义与完成序决定（同一命令实测 3 次：2 次 `delivered=3 dropped=0`、1 次 `delivered=2 dropped=1`，即 `delivered=2..3 / dropped=0..1`），**不以计数为门**；验收以「已交付帧校验和 == 台账基线」为准（合成输入各帧逐字节相同 ⇒ 任何已交付帧都等于帧 0 基线），三帧校验和同基线（T9 实跑 `样本=3 与台账基线一致=3/3`）；`--v3 --model yolov8n-office-old` ⇒ 入口判定 json（`operators=37 connections=42 operator_fusion=false`）、`plan_hash=994217e5d4df800d`（demo budget=32 实测，**T9 起**；T9 前 `3438dcde6ccf0240`）、JSON 权重包的帧校验和 **`0x16395558381906335156`**（T9 起；T9 前 `0x9584091927318484525`，与 ONNX 导出权重不同值，如实登记）。**JSON 帧校验和的两臂实测归属（T9 批）**：**demo 真权重入口**（本命令 `--v3 --model yolov8n-office-old --frames 1`）= `0x16395558381906335156`（demo 的 `{:016x}` 按十进制输出、`0x` 为历史前缀，十进制真值即 `16395558381906335156`）；**tests 入口**（`build\tests\Release\neural_network\test_v3_acceptance.exe --entry json`，装载同一旧 JSON 权重与合成输入）= printf `%016llx` 的十六进制写法 **`0xe388b97b1fb495b4`** = `16395558381906335156`（两臂本轮**同值**，已用十六进制换算核实），两臂 `plan_hash` 因编译预算不同而不同（demo budget=32 ⇒ `994217e5d4df800d`；tests `--threads 4` ⇒ `f8efbc7059e7284a`），与上面的**帧校验和**归属无关。两者是**同一 uint64 的两种进制写法**，不是不同臂的不同值。
 - `--image <中文绝对路径>` 可用：`输入源: 真实图片 E:\文档\…\img (57).jpg (1024x1024) letterbox 到 640x640`。
 
 ## 4. 运行链路：两条 office 入口
@@ -180,10 +189,10 @@ res/models/yolov8n-office/yolov8n-office.onnx
   → det-only NMS+DFL 解码            （见 §5/§6）
 ```
 
-- 前端：include/AI/neural_network/v3/frontend/onnx/frontend_onnx.h:52（`lower_onnx_file`）；
+- 前端：include/AI/neural_network/v3/frontend/onnx/frontend_onnx.h:67（`lower_onnx_file`）；
 - 编译：include/AI/neural_network/v3/compile/compile.h:72（`compile`）；
 - 权重回填：include/AI/neural_network/v3/frontend/weight_bind.h:49（`bind_frontend_weights`）；
-- 执行：include/AI/neural_network/v3/run/executor.h:139（`Session`）。
+- 执行：include/AI/neural_network/v3/run/executor.h:167（`Session`）。
 
 demo 会打印源图节点数、被展开规则消费的节点数、未识别节点数（失败时逐条打印节点名/op_type/原因）。ONNX 主路径的 IR 是 37 节点未融合形态，与 T3/T4 证据同一形态。
 
@@ -200,7 +209,7 @@ res/models/yolov8n-office-old/yolov8n-office-old.onnx
 
 - 前端：include/AI/neural_network/v3/frontend/json/frontend_json.h:37（`lower_json_file`）；
 - 旧版权重装载：include/AI/neural_network/runtime/dag_builder.h:78（`DAGBuilder::build`）+ include/AI/neural_network/versioning/checkpoint_io.h:137（`CheckpointIO::load_into`）；
-- 权重包转换：examples/yolov8_demo/run_yolov8.cpp:1835（`v3_bundle_from_dag`，demo 本地适配层，与 test_frontend_onnx_parity.cpp 的 `bundle_from_dag` 同构）。
+- 权重包转换：examples/yolov8_demo/run_yolov8.cpp:2024（`v3_bundle_from_dag`，demo 本地适配层，与 test_frontend_onnx_parity.cpp 的 `bundle_from_dag` 同构）。
 
 运行命令（D1-v3：不再有 `--entry`，入口由目录内容判定；旧资产目录名是 `yolov8n-office-old`）：
 
@@ -214,40 +223,49 @@ run_yolov8 --v3 --model yolov8n-office-old
 
 **decode-only（第 1 步 NMS + DFL 解码），第 2–7 步 `not_applicable`。**
 
-- 只调用 `v3.pp.nms` 语义的 `decode_detections`（include/AI/neural_network/v3/run/processors/decode.h:141）与 `make_head_binding`（include/AI/neural_network/v3/run/processors/decode.h:66）；
+- 只调用 `v3.pp.nms` 语义的 `decode_detections`（include/AI/neural_network/v3/run/processors/decode.h:235）与 `make_head_binding`（include/AI/neural_network/v3/run/processors/decode.h:75）；
 - 不调用 `run_postprocess`（include/AI/neural_network/v3/run/processors/pipeline.h:71），**绝不**把 COCO 类别塞进草种 slot；
-- 候选记录显式打印 `veto_reason=not_applicable_det_only`、`priority=not_applicable`，并列出被跳过的六步名；
+- 候选记录的逐条打印（`veto_reason=not_applicable_det_only`、`priority=not_applicable`）与六步名清单默认随日志门关闭，门开后按帧打印（§7.4；关闭时候选总数见退出汇总行）；
 - 结构化落盘（含 `det_only=true`、`not_applicable_steps` 与 NMS 参数）在 **tests 目标**的 `--out`（§13），demo 不落盘。
 
-实现：examples/yolov8_demo/run_yolov8.cpp:2240（`v3_decode_det_only`）；HeadSpec 由 `nc` 派生、`class_species` 全 -1（结构上无关键点通道），见 `v3_det_only_spec`。该口径同时写入 [postprocess.md](./postprocess.md) 的 det-only 节。
+实现：examples/yolov8_demo/run_yolov8.cpp:2309（`v3_decode_det_only`）；HeadSpec 由 `nc` 派生、`class_species` 全 -1（结构上无关键点通道），见 `v3_det_only_spec`。该口径同时写入 [postprocess.md](./postprocess.md) 的 det-only 节。
 
 ★ 读法：det-only 的 `priority` 是**占位/不适用**，不是 7 步定档的数值；任何下游不得把它当风险档位。
 
-★ 诊断口径：缺省 `--conf 0.25` 下合成噪声输入的候选 **0** 条是**空集证据**（不是链路失败）；真实图片则有非空候选（实测可复现：`--image "examples/ai_cli/tools/res/datasets/4/images/img (121).jpg"` ⇒ `person 0.755` / `vase 0.306` / `vase 0.278`；`examples/ai_cli/tools/res/datasets/123/images/img (57).jpg` 实测候选为 0，**不要**用它举例）。
+★ 诊断口径：缺省 `--conf 0.25` 下合成噪声输入的候选 **0** 条是**空集证据**（不是链路失败；退出汇总行 `总检出=0` 即该证据）；真实图片则有非空候选（实测可复现：`--image "examples/ai_cli/tools/res/datasets/4/images/img (121).jpg"` ⇒ `person 0.755` / `vase 0.306` / `vase 0.278`；`examples/ai_cli/tools/res/datasets/123/images/img (57).jpg` 实测候选为 0，**不要**用它举例）。
+
+### 5.1 两种 `not_applicable` 口径（demo det-only vs 原生 pose A 案）
+
+| 口径 | 清单 | 落点 |
+|---|---|---|
+| **demo det-only（office / COCO 80 类）** | 第 **2–7** 步共 6 项：`class_gather` / `box_gate` / `safety_zone` / `allowed_offset` / `temporal` / `risk_grading`（第 1 步 NMS **适用**，走 decode-only） | 本页 §5；[postprocess.md](./postprocess.md) §12 |
+| **原生 pose A 案（tests，`test_pose_e2e` 的 `native` 用例）** | **全 7 项**：`v3.pp.nms` / `v3.pp.class_gather` / `v3.pp.box_gate` / `v3.pp.safety_zone` / `v3.pp.allowed_offset` / `v3.pp.temporal` / `v3.pp.risk_grading` —— 逐条打印 `not_applicable`（原生 A 案只要求 lowering/执行/解 17 点，**不伪造作物/打击语义**），且 **`run_postprocess` 调用计数 delta=0** | tests/ai/neural_network/v3/test_pose_e2e.cpp:1157；清单与 fixture 口径见 [acceptance.md](./acceptance.md) §10.3/§10.4 |
+
+> ★ 两者的差别是**适用边界**不是实现差异：det-only 是「第 1 步适用、其余不适用」；原生 A 案是「**整条链都不适用**」（连 NMS 都不调，因为不产出可判定的候选语义）。魔改 pose 则相反——进 [postprocess.md](./postprocess.md) §13 的 4 步裁剪链。
 
 ## 6. RawPrediction 合并口径（T6 移交项）
 
-RawPrediction 是「4+nc+kpt_channels 行 × anchors」合并口径。实现见 examples/yolov8_demo/run_yolov8.cpp:2015（`v3_merge_det_kpt`，tests 侧同构实现在 tests/ai/neural_network/v3/test_v3_acceptance.cpp:419）。它做三件事：
+RawPrediction 是「4+nc+kpt_channels 行 × anchors」合并口径。**T6 起合并只剩一份实现**：`merge_det_kpt`（include/AI/neural_network/v3/run/raw_merge.h:100，全仓唯一定义），demo 与 tests 都调它——examples/yolov8_demo/run_yolov8.cpp:2733、tests/ai/neural_network/v3/test_v3_acceptance.cpp:1038（demo 本地的 `v3_merge_det_kpt` / tests 侧的同名实现已随 T6 删除）。它做三件事：
 
 1. **det 原始块 → 已解码行**：v3 的 `detect_head` 算子 forward 返回**未解码**拼接：每尺度按 `block_order`（缺省 `cls_first`）为 `[cls(nc) 块, reg(4*reg_max) 块]`。每尺度 H/W 优先取计划内 `detect_head` 输入 value 的形状；**真实 ONNX/JSON 前端的中间 value 不携带形状** ⇒ 退回 `detect_head` 算子缺省 strides `{8,16,32}` 由画布边长推导（640 → 80/40/20），并用「分尺度累加 == 输出元素数」做自证（不通过即确定性报错，不猜）。逐 anchor 将 reg 分布送入 `DetectHeadOperator::dfl_decode`（include/AI/neural_network/operators/detect_head_operator.h:110，与 v1 解码同一实现）。
-2. **kpt 合并**：多任务分支若与 det 同网格则按 (scale,row,col) 直接取；形状不同按最近网格比例映射（仅演示/合成用）。
+2. **kpt 合并**：**3D `[N,3K,A]` 且 `pose_head.decode_folded=true`（真实 pose，T5/T6 起）⇒ 按 anchor 列直接取已解码值**；4D `[1,C,H,W]`（合成 multitask 回归）⇒ 既有逐像素 gather；kpt 为空 ⇒ det-only。布局只按「张量维数 + 计划里 `pose_head.decode_folded`」两个图上事实判定，矛盾 ⇒ `V3P1001` 确定性失败（不猜）。
 3. **letterbox 反算参数**：`raw.letterbox_ratio` / `letterbox_pad` / `image_hw` 来自预处理同一 `letterbox_meta`（相机帧每帧由 `letterbox_bgr_to_nchw` 回填；合成输入为恒等 meta）。
 
-★ **残余（如实登记）**：真实多任务资产（单 ONNX 标注协议导出的 `[1, K, 3, anchors]` kpt 张量等）尚未接入；kpt 合并只覆盖同构分支形态。接入真实导出件时必须按导出布局复核行序/通道映射（见 §11）。
+★ **口径更新（T6/T7）**：真实魔改 pose 资产**已接入**（`merge_det_kpt` 3D 路径 + 4 步裁剪链，见 [postprocess.md](./postprocess.md) §13）；**仍未接入**的是「单 ONNX 标注协议导出件的再导入」与导出布局的独立复核（[frontend_onnx.md](./frontend_onnx.md) §11.2、§11.3），接导出件时必须按导出布局复核行序/通道映射（见 §11）。
 
 ## 7. 统计：在途/显示循环、Session::stats() 与时序计数
 
 ### 7.1 在途/显示循环（D1-v3 新增，证明显示不阻塞）
 
-`[V3 stats] <臂> 在途=3 submitted=… completed=… delivered=… dropped=… submit_rejected=… 显示循环=… 帧耗时 p50=…ms p95=…ms 样本=…`
+`[V3 stats] <臂> 在途=N submitted=… completed=… delivered=… dropped=… submit_rejected=… 显示循环=… 帧耗时 p50=…ms p95=…ms 样本=…`（CPU 实时臂 N=1，GPU 臂 N=3）
 
-- CPU 臂：`submitted/completed/delivered/dropped` 取自 `Session::stats()`（`frames_*`），`submit_rejected` 是 demo 侧 `V3R1008` 背压计数；实时模式每 60 次显示打印一行。
+- CPU 臂：**有限帧/无相机路径**的 `submitted/completed/delivered/dropped` 取自 `Session::stats()`（`frames_*`），`submit_rejected` 是 demo 侧 `V3R1008` 背压计数；**相机实时路径（T6 起）** 的计数取自 `V3CpuPipe`：`相机帧(显示循环)` = 主线程 `imshow` 次数、`实际执行提交` = worker 真正 submit 的帧数、`待帧被顶掉(丢最旧)` = `dropped`、`结果覆盖丢弃` = `dropped_output`、`提交失败` = submit 返回 `V3R1008` 的次数。实时模式每 60 次显示的周期行随日志门默认关闭（§7.4），退出时打一条终态汇总（恒打印）。
 - GPU 臂：取自 `V3GpuPipe`（队列 submitted/completed/丢最旧 dropped/丢最新 rejected）。
 - `显示循环` = `imshow` 次数（相机帧率驱动）；与 `completed` 对比即可判断「显示是否被推理拖住」。
 
 ### 7.2 Session::stats()（C16，CPU 路径退出打印）
 
-退出时打印 include/AI/neural_network/v3/run/executor.h:100（`SessionStats`）的全部可证字段（examples/yolov8_demo/run_yolov8.cpp:1896 `v3_print_session_stats`）：
+退出时打印 include/AI/neural_network/v3/run/executor.h:128（`SessionStats`）的全部可证字段（examples/yolov8_demo/run_yolov8.cpp:2085 `v3_print_session_stats`）：
 
 | 组 | 字段 |
 |---|---|
@@ -260,38 +278,127 @@ RawPrediction 是「4+nc+kpt_channels 行 × anchors」合并口径。实现见 
 
 demo 还会把 `stats.plan_hash` 与 `plan.plan_hash()` 现场比对并打印「一致: 是/否」。
 
-**DX12 路径的退出统计**：设备选 RHI-DX12 时 V3 走 `run::GpuExecSession`（不改 T4 `Session` 语义），每帧打印 `gpu_nodes/cpu_nodes/exception_fallback/fail_fallback/no_gpu_entry/internal_cpu/single_device_calls/multi_device_calls/fp16_*`、回退节点逐条原因、帧耗时（examples/yolov8_demo/run_yolov8.cpp:1952），退出时再打印后端计划摘要与设备自证。
+**DX12 路径的退出统计**：设备选 RHI-DX12 时 V3 走 `run::GpuExecSession`（不改 T4 `Session` 语义），逐帧路由/精度档/回退数行（`gpu_nodes/cpu_nodes/exception_fallback/fail_fallback/no_gpu_entry/internal_cpu/single_device_calls/multi_device_calls/fp16_*`、帧耗时）随日志门默认关闭（examples/yolov8_demo/run_yolov8.cpp:2143，§7.4），回退节点逐条 WARN 保留；退出时打印后端计划摘要、设备自证与 `[V3 GPU] 回退汇总`。
 
 ### 7.3 时序计数（迁到 tests）
 
-时序计数（`PerStreamStateStore::total_counters()` 等）随多任务七步后处理一起迁到 `test_v3_acceptance`（tests/ai/neural_network/v3/test_v3_acceptance.cpp:824 `print_temporal_stats`）。demo 只在推导出多任务时持有一个 store（examples/yolov8_demo/run_yolov8.cpp:2326 `v3_run_multitask_derived` 内创建）并打印帧级结构化候选，不再打印时序全表——**demo 不为测试口径服务**。
+时序计数（`PerStreamStateStore::total_counters()` 等）随多任务七步后处理一起迁到 `test_v3_acceptance`（tests/ai/neural_network/v3/test_v3_acceptance.cpp:669 `print_temporal_stats`）。demo 只在推导出多任务时持有一个 store（examples/yolov8_demo/run_yolov8.cpp:2462 `v3_run_multitask_derived` 内创建）；帧级结构化候选打印默认随日志门关闭（总数累计进退出 `[V3 multitask] 汇总` 行，§7.4），不再打印时序全表——**demo 不为测试口径服务**。
+
+### 7.4 逐帧日志门与结尾总结（日志降噪，2026-12-02 用户裁定）
+
+> demo 是交付物，缺省不带调试层跑：V2 滚动性能行与 V3 逐帧/周期行一律经日志门 `DEMO_TRACE` 打印，
+> 被抑制的信息由退出期结尾总结行覆盖。定义见 examples/yolov8_demo/run_yolov8.cpp:150（`DEMO_TRACE` / `DEMO_TRACE_ON`）。
+
+**开合语义（v3 调试层实例门；两条件同时满足才输出）**：
+
+| 条件 | 取值 |
+|---|---|
+| `MYLIB_V3_PROFILE`（中立开关 include/mylib/debug_profile.h，经 profile_layer.h 带入） | Release=0、Debug=1 |
+| `profile::layer::active()` 非空（调试层实例已声明且存活） | demo 从不声明 ⇒ 恒空 |
+
+⇒ Release / Debug **两种构型默认都关**；关闭态整段不求值（实参不进 AST、格式串不进二进制，与 profile_layer.h 关闭态同形）。
+取证开法：在 main 所在 TU 加一行 `MYLIB_V3_PROFILE_DECLARE_LAYER(g_v3_profile)`——Debug 构型直接生效，Release 构型还需把 debug_profile.h 的主开关置 1（开启后逐帧行恢复，且退出会另写 v3_profile.json/csv 调试层产物）。
+
+**被日志门收起的行（缺省不打印）**：
+
+| 分类 | 行 |
+|---|---|
+| V3 逐帧 | `[V3] seq=N 执行成功…校验和`、`帧校验和 vs 台账基线`、`detect_head 输入形状未进 IR…`、`[V3 det-only] frame=N 口径…`、`not_applicable…`、`[V3 候选]`（逐条）、`[V3 multitask] frame=N 结构化候选` |
+| V3 GPU 逐帧 | `[V3 GPU] frame=N 路由/精度档/回退数`（回退节点逐条 WARN 保留——异常面不属 inf 泛洪） |
+| V3 周期 | `[V3 stats] <臂> 在途=…` 每 60 显示循环一行（循环后的终态行恒打印） |
+| V2 滚动 | `性能 [V2] 窗口吞吐 / 单帧前向 / 感知延迟` 三行（每 60 帧或 1 秒一组）；V1 窗口行不收（既有不变量） |
+
+**结尾总结（恒打印；覆盖被抑制信息）**：
+
+| 行 | 覆盖内容 |
+|---|---|
+| `[V3] 校验和汇总: 样本=… 最近=… 与台账基线一致=M/N` | 逐帧校验和全程记账（非比对口径时明示） |
+| `[V3 det-only] 汇总: 交付帧=… 有检出帧=… 总检出=…（口径: nc/anchors/尺度数/conf/iou/class_agnostic）` | 逐帧口径行 + 候选计数 |
+| `[V3 multitask] 汇总: 帧=… n_records 累计=… n_vetoed 累计=… n_crop_records 累计=…` | 逐帧结构化候选行 |
+| `[V3 GPU] 回退汇总: 累计回退节点 N 次` | 逐帧回退数 |
+| `性能汇总 [V2]: 交付 N 帧 / 取回墙钟 …（fps=(N-1)/(t_last-t_first)）+ 前向与感知延迟 mean/p50/p95` | V2 滚动窗口三行的全程版本 |
+
+计数不受日志门影响：门关着也照常累计，保证结尾总结行永远完整。
 
 ## 8. 结构化候选字段
 
 ### 8.1 det-only（office）
 
-每条候选打印：`class_id` / `class_name` / `conf` / `bbox=[x1,y1,x2,y2]`（原图像素）/ `veto_reason=not_applicable_det_only` / `priority=not_applicable` / `anchor`；帧级打印 `nc` / `anchors` / 尺度数 / 候选数以及 NMS 参数。`--out` 的 JSON（**tests 目标**）同时含 `det_only`、`not_applicable_steps`、`priority=null`（见 §5、§13）。
+逐条候选打印（`class_id` / `class_name` / `conf` / `bbox=[x1,y1,x2,y2]`（原图像素）/ `veto_reason=not_applicable_det_only` / `priority=not_applicable` / `anchor`）与帧级打印（`nc` / `anchors` / 尺度数 / 候选数以及 NMS 参数）默认随日志门关闭（§7.4）；门开后按上述字段打印，关闭时候选总数与口径见退出 `[V3 det-only] 汇总` 行。`--out` 的 JSON（**tests 目标**）同时含 `det_only`、`not_applicable_steps`、`priority=null`（见 §5、§13）。
 
 ### 8.2 多任务
 
-使用 T6 的 `FrameDocument` / `Record`（include/AI/neural_network/v3/run/processors/postprocess_types.h:97），每条记录打印：`class_id` / `class_name` / `conf` / `priority` / `vision_pass` / `veto_reason` / `kp_slot` / `temporal_frames_seen` / `risk_flag`；帧级打印 `n_records / n_targets / n_vision_pass / n_vetoed / n_crop_records`。`--out` 落盘 `frame_<i>_candidates.json`（**tests 目标**，`frame_document_to_json`）。
+使用 T6 的 `FrameDocument` / `Record`（include/AI/neural_network/v3/run/processors/postprocess_types.h:97 / :166），逐条记录打印（`class_id` / `class_name` / `conf` / `priority` / `vision_pass` / `veto_reason` / `kp_slot` / `temporal_frames_seen` / `risk_flag`）与帧级打印（`n_records / n_targets / n_vision_pass / n_vetoed / n_crop_records`）默认随日志门关闭（§7.4）；帧级计数累计进退出 `[V3 multitask] 汇总` 行。`--out` 落盘 `frame_<i>_candidates.json`（**tests 目标**，`frame_document_to_json`）。
 
 ## 9. 多任务形态：demo 由 plan 推导，合成用例在 tests
 
-- **推导**（examples/yolov8_demo/run_yolov8.cpp:2298 `v3_derive_post_shape`）：IR `tasks[]` 含 `kpt` 任务 / plan 含 kpt 分支节点 / 图输出 ≥2 任一成立 ⇒ 多任务七步管线；否则单任务 det-only；head spec 由 IR task 的 `head_spec` 重建（不硬编码草种表）。推导成功后的通用七步入口见 examples/yolov8_demo/run_yolov8.cpp:2326（`v3_run_multitask_derived`），它**不落盘**。
-- **T5 nc=4 合成用例（无真实权重）已迁到 tests**：`test_v3_acceptance --multitask`（tests/ai/neural_network/v3/test_v3_acceptance.cpp:300 `make_multitask_ir`、:374 `multitask_task_json`、:394 `fill_synthetic_weights`、:729 `run_multitask_postprocess`）——stem + p3/p4/p5 + detect_head + 1×1 kpt 分支（det/kpt 共享 backbone，节点只实例化一次），4 类真 schema 草种表注入，kpt 通道派生为 9，走完整七步后处理并打印时序计数。
+- **推导**（examples/yolov8_demo/run_yolov8.cpp:2424 `v3_derive_post_shape`）：IR `tasks[]` 含 `kpt` 任务 / plan 暴露 IR pose 事实（`plan.pose_facts`，见 §3 第 2 条）/ 图输出 ≥2 任一成立 ⇒ 多任务七步管线；否则单任务 det-only。head spec 有两条来源：**带 `--task`** ⇒ 由 IR task 的 `head_spec` 重建（物种槽位，逐值口径不变）；**不带 `--task` 但有 pose 事实** ⇒ 由 `head_spec_from_pose` 按 `kpt_channels`/`kpt_shape`/`head_node` 构造通用 spec（`num_classes` 取运行时 det 输出的 `merged.nc`），`class_species` 全 0、每类都看到全部 K 个点（见 §9.1）。推导成功后的通用七步入口见 examples/yolov8_demo/run_yolov8.cpp:2462（`v3_run_multitask_derived`），它**不落盘**。
+- **T5 nc=4 合成用例（无真实权重）已迁到 tests**：`test_v3_acceptance --multitask`（tests/ai/neural_network/v3/test_v3_acceptance.cpp:350 `make_multitask_ir`、tests/ai/neural_network/v3/test_v3_acceptance.cpp:424 `multitask_task_json`、tests/ai/neural_network/v3/test_v3_acceptance.cpp:444 `fill_synthetic_weights`、tests/ai/neural_network/v3/test_v3_acceptance.cpp:574 `run_multitask_postprocess`）——stem + p3/p4/p5 + detect_head + 1×1 kpt 分支（det/kpt 共享 backbone，节点只实例化一次），4 类真 schema 草种表注入，kpt 通道派生为 9，走完整七步后处理并打印时序计数。**真实 pose 的 E2E / 原生 A 案 / 台账用例在 `test_pose_e2e`（进 ctest），见 [acceptance.md](./acceptance.md) §10。**
 
 ★ **不假装真实精度**：合成 IR + 合成权重只证明「编译→执行→后处理→结构化输出」链路可运行；不产生任何精度/安全结论。demo 侧不保留合成资产用例（用户 2026-11-21 裁定：测试职能迁 tests）。
+
+### 9.1 pose 模型接入（T13：IR pose 事实 ⇒ 通用 spec）
+
+**适用条件**：IR 里有 pose 事实——graph 上有带 `kpt` 输出的 `pose_head` 节点（`kpt_channels=3K>0`，demo 实测 `kpt_channels=9`、`kpt_shape=[3,3]`、`head=n37`），detector 段能给出 `detect_head`。这类资产（如 `res/models/yolov8n-pose-关键点-框选`）**不再需要 `--task`**：T13 之前无 `--task` 会在解码前以 `V3P1001`（`raw.kpt_channels=9` vs `head.kpt_channels=0`）早退、日志表现为静默零框；T13 起启动期由事实构造**通用 spec**，按多任务七步管线正常出框出点。（§14.3 第 5 条、§14.5 记的「无 `--task` 即 `V3P1001` 早退」是 T13 采样时点的读数条件，引用计时数据时须按时间点区分。）
+
+| 用法 | head spec 来源 | 结果 |
+|---|---|---|
+| **通用（无 `--task`）** | `head_spec_from_pose`：`num_classes` = 运行时 det 输出 `merged.nc`、`kpt_channels=9`、每类 3 点、`class_species` 全 0（每类都看到全部 3 个点） | 出框 + 出点；记录层每条**只带点 0** |
+| **物种槽位（带 `--task`）** | IR task 的 `head_spec`（如 `class_species=[0,1,2,3]` ⇒ class1↔点0、class2↔点1、class3↔点2） | 出框 + 出点，**逐值口径与 T7 台账一致**（未变） |
+
+**能出什么**：框走 det 段（`nms → class_gather → box_gate`），点给出 2D 坐标 + 单值 `kp_conf`。启动时打印一次构造自证：
+
+```
+[V3] 通用 pose spec: spec 来源=通用（由 IR pose 事实构造，nc 取自运行时 det 输出 merged.nc=4）、head=n37、
+     kpt_channels=9、kpt_shape=[3, 3]、每类关键点数=3 ⇒ 按多任务七步管线执行
+```
+
+**必须知道的局限（T13 口径，不是故障）**：
+
+1. **记录层只带点 0**：结构化记录是既有**单点 `Record` 契约**（`kp` 为 `optional<array<double,2>>`、`kp_conf` 单值），一条记录装不下 K 个点；多点 Record 不在本批。
+2. **槽位≠0 的类别在通用口径下读到的是点 0**：通用 spec 下 class2 的「点」就是通道 0–2，而 `--task` 下 class2 的槽 1 是通道 3–5——**两者不是同一语义**，点位/`kp_conf` 不可横向比对。实测 class2（grass_b）：通用 `kp=[416.265152633,566.227548213]`、`kp_conf=0.000027897`，被 `low_kp_conf` **veto**；带 `--task` 为 `kp=[381.249660764,524.307405828]`、`kp_conf=0.999907613`。因此 `n_vetoed=4`（通用）vs `2`（`--task`）是通用口径的**必然结果**。
+3. **要逐物种槽位/多点逐值语义必须给 `--task`**：通用口径只保证「点 0 的语义正确」（槽 0 类 `kp_conf=0.999986529`、坐标逐位不变）。
+4. **通用 spec 不读配置**：类别数取运行时 `merged.nc`，不硬编码；`nc<=0` 属运行期不可恢复错误，直接中止（见下）。
+
+**故障排查**：
+
+| 现象 | 含义与处置 |
+|---|---|
+| 启动即 `[V3] IR pose 事实自相矛盾（启动期 fail-fast，不进入执行循环）: …` + 非零退出 | IR 的 `kpt_channels` 与 `3*kpt_shape[0]` 不一致（或 `kpt_shape` 缺失/非正）。资产问题，重新导出/修 IR；demo 不做静默降级 |
+| 一次性 `WARN [V3 det-only] det 子集兜底：本次只解框、关键点被结构性丢弃 …` | `raw.kpt_channels>0` 但 head spec 无 kpt 通道 ⇒ 用结构子集视图只解 det 段（kpt 段整体丢弃，不是阈值过滤）；一次运行只提示一次 |
+| `V3P1001` | 解码前静态自检失败（nc / kpt_channels / anchors / letterbox_ratio / image_hw / 输出尺寸 / 非有限值）。只在解码入口确实被调用时出现；无 `--task` 的 pose 图**不再**因「head 无 kpt 通道」触发 |
+| `[V3] 通用 pose spec 不可构造（运行期不可恢复 ⇒ 中止本次运行）: …` + `[V3] 本次运行已中止 …` | `nc<=0` 等运行期不可恢复错误：只打一次，随后非零退出，后续帧不再刷日志 |
+
+> **运维提示（GATE4 波动）**：位级四门里的 `test_parallel_inference`（V1 同步 vs V2 continuation 的逐位断言）在高负载 / 并行重建窗口下**偶发不稳**（同一 exe 连跑即恢复 15/15、`max_abs_diff=0.000`）。跑四门前先确保**没有并行重型构建**在跑。这是既有断言的脆弱性（挂账 P2），不是本页链路的故障。
+
+**验证命令**（交付 exe，`--frames 3`；臂1/臂2 证据见 `build/t14_pose_evidence/t13/t13c_demo_arms.log`，臂3 office 见 `build/t14_pose_evidence/t13/qa_final/qa_final_arm3_office.log`）：
+
+```powershell
+# 臂1：无 --task ⇒ 通用 spec，出框 + 出点（plan_hash=105b9b343de0834a、校验和 0x13011407581550764724、n_vetoed=4）
+.\build\bin\Release\yolov8_demo\run_yolov8.exe --v3 --model yolov8n-pose-关键点-框选 `
+  --image build/t14_pose_evidence/input_C_real_20240315192826.png `
+  --npy-input build/t14_pose_evidence/input_letterbox_C_real.npy --frames 3
+
+# 臂2：带 --task ⇒ 物种槽位，逐值不变（plan_hash=9e52df37f3bf0049、n_vetoed=2）
+.\build\bin\Release\yolov8_demo\run_yolov8.exe --v3 --model yolov8n-pose-关键点-框选 `
+  --image build/t14_pose_evidence/input_C_real_20240315192826.png `
+  --npy-input build/t14_pose_evidence/input_letterbox_C_real.npy `
+  --task build/t14_pose_evidence/t6_pose_task.json --frames 3
+
+# 臂3：office det-only 回归（无 kpt 任务、plan 无 pose 事实 ⇒ 仍走单任务，plan_hash=994217e5d4df800d；T9 前 3438dcde6ccf0240）
+.\build\bin\Release\yolov8_demo\run_yolov8.exe --v3 --model yolov8n-office `
+  --image build/t14_pose_evidence/input_C_real_20240315192826.png --frames 3
+```
 
 ## 10. 复现与自检
 
 - **确定性输入**：合成输入用整数线性同余（不依赖 `rand`/时间/硬件），同参数两次运行逐字节一致；
-- **输出校验和**：每帧打印各输出张量形状 + FNV-1a 校验和（仅取证用途）；
-- **编译预算 = 运行期池核心线程数**：`v3_demo_thread_budget`（本机 32）⇒ `bitmap_version`/`plan_hash` **同机同池配置下**可复现；**不同池配置/不同机器会得到不同 `plan_hash`**（这是口径变更的代价，台账以 tests `--threads 4` 的 `041c8bda42cf7007` 为跨机对照）；
-- **CPU 定锚**：`--v3 --model yolov8n-office --frames 3` ⇒ `plan_hash=3438dcde6ccf0240`（budget=32 实测）、每帧校验和 `0x9427604722699381522`（ONNX / 合成输入；与 budget=4 的校验和实测一致，位级不变）；日志会额外打印一行 `帧校验和 vs 台账基线 …: 一致=是`；tests `--threads 4` 的台账 `plan_hash=041c8bda42cf7007` 仍由该目标断言；
+- **输出校验和**：校验和始终计算并累计；逐帧打印（各输出张量形状 + FNV-1a 校验和，仅取证用途）随日志门默认关闭，退出打 `[V3] 校验和汇总` 行（样本数、最近值、与台账基线一致数，见 §7.4）；
+- **编译预算 = 运行期池核心线程数**：`v3_demo_thread_budget`（本机 32）⇒ `bitmap_version`/`plan_hash` **同机同池配置下**可复现；**不同池配置/不同机器会得到不同 `plan_hash`**（这是口径变更的代价，台账以 tests `--threads 4` 的 `f8efbc7059e7284a`（T9 起；T9 前 `041c8bda42cf7007`）为跨机对照）；
+- **CPU 定锚**：`--v3 --model yolov8n-office --frames 3` ⇒ `plan_hash=994217e5d4df800d`（budget=32 实测，T9 起；T9 前 `3438dcde6ccf0240`）、每帧校验和 **`0x12695833469466058055`**（ONNX / 合成输入；T9 起，T9 前 `0x15335827622202720576`；T9 实跑 3 帧同值、`与台账基线一致=3/3`）；退出汇总行给 `与台账基线一致=N/N`（逐帧的 `帧校验和 vs 台账基线 …: 一致=是` 行随日志门）；tests `--threads 4` 的台账 `plan_hash=f8efbc7059e7284a`（T9 起）仍由该目标断言；
 - **实测（2026-11-21 本机，干净窗 `build/qa_perf_budget32/`）**：demo `--frames 1` 单帧 3.05–3.20 s（4 次）；`--frames 3` p50 3.59–3.65 s / p95 4.02–4.10 s（3 帧在途，吞吐更高）。同一 tests 目标的 `--threads 4` vs `--threads 32` 单帧 ≈3.16 s vs ≈3.06 s（≈1.03×，2 帧差值法口径）⇒ **把 budget 从 4 提到 32 对单帧耗时几乎无影响**，瓶颈不在列块并行上限；详见收口记录；
-- **3 帧在途**：`--frames N` 仍走提交队列深度 3 的流水线；`[V3 stats] CPU 在途=3 submitted=… completed=… delivered=… dropped=…` 为证；
-- **两次运行**：同命令跑两次，比较 `[V3] seq=… 校验和=` 行与 `[V3 stats]` 行。
+- **在途形态**：`--frames N` 的**有限帧模式**逐帧同步执行（`N` 帧全部交付，实测 5/5、校验和 15/15）；**相机实时**才走异步管道——CPU 臂是「最新待执行帧单槽 + worker 执行」、GPU 臂是队列深度 3（见 §3.1）。以退出的 `[V3 stats] CPU 实时异步泵: 相机帧(显示循环)=… 实际执行提交=…` 终态行与 GPU 臂的终态在途统计行为证（周期行随日志门默认关）；
+- **两次运行**：同命令跑两次，比较退出的 `[V3] 校验和汇总` 行与 `[V3 stats]` 行（逐帧 `[V3] seq=… 校验和=` 行随日志门，开后可逐帧比对）。
 
 自检命令（本机 `build/` 已有配置）：
 
@@ -323,6 +430,31 @@ build\tests\Release\neural_network\test_v3_acceptance.exe --device dx12 [--fp16]
 
 ★ 合成输入是确定性噪声，det-only 候选数在缺省 `--conf 0.25` 下为 **0**（空集证据，不是解码失效）；要看非空候选请用 `--image` 真实图片（office 是 COCO 80 类，对杂草域图片的类别/置信度无业务含义，仍只作运行实况）。
 
+### 10.1 日志数字格式与参数解析边界（挂账第 9 项零散文案，T8 落实）
+
+> 这两条都是**历史格式 / 解析容忍度**的登记：只说明、不改代码（改了会动既有日志口径与断言比对）。
+
+**① 日志里的 `0x` + 十进制是历史格式（不是十六进制）**
+
+| 项 | 说明 |
+|---|---|
+| 成因 | demo 的校验和用 message/fmt 的 `{:016x}` 打印——该格式串里的 `x` **不被 fmt 解析成十六进制类型符**，实际按**十进制**输出数字，再在前面带一个历史遗留的 `0x` 前缀 |
+| 读法 | `0x12695833469466058055`（T9 起；T9 前 `0x15335827622202720576`）的**十进制真值就是** `12695833469466058055`（T9 前 `15335827622202720576`）；比较时一律用十进制真值 |
+| 对照 | tests 入口用 printf `%016llx` 打印的才是**真十六进制**：ONNX 档 **`0x12695833469466058055` 按十进制输出**（tests 的 ONNX 校验和走 `std::printf("%llu")` 十进制），JSON 档 `0xe388b97b1fb495b4` = `16395558381906335156`（T9 起；T9 前 `0x850188d44681d62d` = `9584091927318484525`）（同一 uint64 的两种进制写法，不是不同臂的不同值） |
+| 风险 | 直接读原始日志会把它误读成十六进制字面量（`0x12695833469466058055` 也不是合法的 64 位十六进制字面量）；跨工具比对必须先按十进制换算 |
+| 落点 | 本页 §3 实测行、§10 CPU 定锚、§13 验收断言 2/4 已逐处注明；**不改日志格式本身**（超出 T8 范围） |
+
+**② `--frames` / `--conf` 的取值边界（前导空白与十六进制浮点）**
+
+| 边界 | 实际行为（入口 `parse_v3_args`，见下表逐行锚点） |
+|---|---|
+| 前导空白白名单 | `--frames` 与 `--conf` 只显式拒绝 ` `、`\t`、`\r`、`\n` 四种前导空白（`parse_v3_args`，examples/yolov8_demo/run_yolov8.cpp:4228 / examples/yolov8_demo/run_yolov8.cpp:4237）；**VT（`\v`，0x0B）与 FF（`\f`，0x0C）不在白名单** |
+| VT/FF 前导空白的后果 | 值以 `\v`/`\f` 开头时会落进 `strtol`/`strtod`——它们把 VT/FF 当空白吃掉后仍能**整串消费成功** ⇒ 该取值被**容忍接受**（如 `--frames "\v3"` 等价于 `3`），与前导空格被显式拒绝的行为**不一致** |
+| 整串消费 | `--frames` 走 `strtol(base=10)`、`--conf` 走 `strtod`；要求 `end == v + strlen(v)`（无尾随垃圾）且区间合规（frames 1..1000000 整数；conf 0..1），否则 `usage_error`（退出码 2） |
+| 十六进制浮点边界 | `--conf` 走 `strtod` ⇒ **C99 十六进制浮点字面量会被接受**（如 `0x0.8p0` = 0.5、`0x1p-1` = 0.5），只要整串被消费且落在 [0,1]；十进制科学计数（`1e-1`）同理。`--frames` 是 `strtol` 十进制 ⇒ `0x10` 只解析出 `0`、尾随 `x10` 未消费 ⇒ 拒绝 |
+| NaN / inf | `strtod` 能解析 `nan`/`inf`，但区间比较为假 ⇒ 一律拒绝 |
+| 口径 | **历史解析容忍度，只登记不改**（改前导空白白名单或改用 `from_chars` 会改变既有 CLI 行为与退出码口径，需另立裁定） |
+
 ## 11. 范围边界与残余
 
 **本轮做了**：V3 分支接真实相机 + 实时显示 + 3 帧在途（CPU 臂 `Session{3,latest}`、GPU 臂队列 3 串行执行）；配置面删回 9 项（V3 零新增）；入口自动判定、后处理形态推导、编译预算 = 运行期池核心线程数、无落盘；测试职能迁到 `tests/ai/neural_network/v3/test_v3_acceptance.cpp`（target `test_v3_acceptance`）。
@@ -331,30 +463,31 @@ build\tests\Release\neural_network\test_v3_acceptance.exe --device dx12 [--fp16]
 
 1. **GPU 臂执行 inflight=1**：T10.3 单帧 GPU 执行器（`gpu_output_cache_` 不可当帧数据）⇒ 3 帧在途只在**流水线级**（队列深度 3），执行串行。每帧 GPU 槽/算子实例克隆超出 T10 范围，登记为后续项（方案 §10）。
 2. **demo 无结构化落盘**：候选只打印/画框；落盘在 tests 的 `--out`。若后续需要 demo 落盘，需用户重新裁定（本轮明确「实时相机无落盘需求」）。
-3. **真实多任务资产未接入**：kpt 合并按同构分支形态实现；demo 的「多任务」分支只能靠 plan 推导触达，真实导出件需按导出布局复核（§6）。
+3. **真实多任务资产已接入（T6/T7 更新）**：`merge_det_kpt` 的 3D 已解码路径 + 4 步裁剪链已接真实魔改 pose 资产（本页 §6、[postprocess.md](./postprocess.md) §13）；**仍未接入**的是「单 ONNX 标注协议导出件的再导入」与导出布局独立复核；demo 的「多任务」分支靠 plan 推导触达（§9）：**带 `--task`** 按物种槽位解码、逐值口径不变；**不带 `--task`** 时由 IR pose 事实构造通用 spec（每类 3 点、`class_species` 全 0）**正常出框出点**，但记录层受单点 `Record` 契约限制每条只带点 0，槽位≠0 的类别在通用口径下读点 0、可能被 `low_kp_conf` veto（`n_vetoed` 4 vs 2 是这一口径的必然结果，不是故障）；需要多物种/多点逐值语义**必须提供 `--task`**（§9.1）。原生 17 点官方资产仍缺失（fixture 口径见 [acceptance.md](./acceptance.md) §10.3）。
 4. **JSON 前端非主路径**：仅用于旧资产兼容，不能承载新能力。
 5. **demo 数字不参与对拍**：本页任何数字都不作为 V1/V2/V3 性能结论。
 6. **资产缺失即报错/77**：office ONNX、旧 JSON+ONNX 缺失时 demo 明确报错退出（不静默）；测试侧沿用 77 跳过口径。
 7. **DX12 + fp16 下 `detect_head` 节点回退 CPU**：实测 #36 `detect_head` 在 fp16 档失败并回退（原因 `gpu_failure: … ConvBnSiLU GPU 回退缺少 CPU 输入（推理态）`），demo 按「逐节点回退 + 打印确定性原因」处理，不崩、不整帧失败；这是库侧 GPU 算子行为，本轮**未改**。fp32 档 37/37 节点走 GPU、回退 0。
 8. **设备初始化是进程级单例**：同进程先以 RHI-OpenGL 跑过 V1/V2 再切 V3+DX12，V3 会看到 GL 后端 ⇒ 按「未进 GPU 计划」回退 CPU 并打印原因；要得到 DX12 设备自证请在新进程里直接选 V3+DX12。
 9. **CLI 无设备/精度参数**：`--v3` 恒 CPU（DX12/fp16 走菜单或 tests）。若后续要给批处理加开关，需另行裁定 CLI 形态。
-10. **demo 实时模式的背压计数**：相机帧率（~28 fps）远高于 CPU V3 单帧耗时（~5.8 s @640），绝大多数采集帧被拒（`submit_rejected` 单调增），这是「不阻塞显示」的必然代价；日志只对首次若干次告警，避免刷屏。
+10. **demo 实时模式的背压/丢帧计数**：相机帧率（~25–30 fps）远高于 CPU V3 单帧耗时，绝大多数采集帧**不会被执行**——T6 前的同步形态表现为 `submit_rejected` 单调增（背压拒收），T6 后的异步泵表现为 `待帧被顶掉(丢最旧)` 单调增、`结果覆盖丢弃` 视主线程取走速度而定。两种都是「不阻塞显示」的必然代价，**不是缺陷**；日志只对首次若干次告警，避免刷屏。**它们的量级不能当性能读数**（要看 `帧耗时 p50` 与 `显示循环`）。
+11. **CPU 实时臂的框滞后 ≈ 1 帧推理耗时（T6 如实登记）**：异步显示 ⇒ 画面上是「**最新相机帧** + **最近一次完成结果的框**」，最大滞后约 1 帧推理耗时（本机 0.39–0.65 s），快速运动场景会看到框偏。**未做同帧叠加**（需 worker 回传该帧原图，每帧多一次 BGR 拷贝）；V3 无运动补偿（与既定口径一致，不新增）。另：主线程每帧做 letterbox（~4.9 MB 像素变换），实测 25–30 fps 可承受，更高分辨率/帧率相机会抬高主线程开销。
 
 ## 12. 锚点与用例索引
 
 - 代码锚点：见各节 file:line（run_yolov8.cpp 的 V3 段、tests 目标、CMake 追加、库公共头）；
-- 配置面：examples/yolov8_demo/run_yolov8.cpp:500（`config_menu`，9 项）；
-- V3 入口与装配：examples/yolov8_demo/run_yolov8.cpp:2667（`run_v3_demo`）、examples/yolov8_demo/run_yolov8.cpp:1786（`V3DemoOptions`）；
-- 推导/后处理：examples/yolov8_demo/run_yolov8.cpp:2298（`v3_derive_post_shape`）、examples/yolov8_demo/run_yolov8.cpp:2240（`v3_decode_det_only`）；
-- 在途与显示：examples/yolov8_demo/run_yolov8.cpp:2538（`V3GpuPipe`）、examples/yolov8_demo/run_yolov8.cpp:2506（`v3_draw_overlay`）、examples/yolov8_demo/run_yolov8.cpp:2416（`v3_print_pipeline_stats`）；
-- 测试目标：tests/ai/neural_network/v3/test_v3_acceptance.cpp:1299（`main`）、tests/ai/neural_network/CMakeLists.txt:2867（`NAME test_v3_acceptance` 目标声明）；
+- 配置面：examples/yolov8_demo/run_yolov8.cpp:547（`config_menu`，9 项）；
+- V3 入口与装配：examples/yolov8_demo/run_yolov8.cpp:3144（`run_v3_demo`）、examples/yolov8_demo/run_yolov8.cpp:1916（`V3DemoOptions`）；
+- 推导/后处理：examples/yolov8_demo/run_yolov8.cpp:2424（`v3_derive_post_shape`）、examples/yolov8_demo/run_yolov8.cpp:2309（`v3_decode_det_only`）、examples/yolov8_demo/run_yolov8.cpp:2462（`v3_run_multitask_derived`）；
+- 在途与显示：examples/yolov8_demo/run_yolov8.cpp:2866（`V3GpuPipe`）、examples/yolov8_demo/run_yolov8.cpp:2815（`v3_draw_overlay`）、examples/yolov8_demo/run_yolov8.cpp:2664（`v3_print_pipeline_stats`）；
+- 测试目标：tests/ai/neural_network/v3/test_v3_acceptance.cpp:1576（`main`）、tests/ai/neural_network/CMakeLists.txt:2867（`NAME test_v3_acceptance` 目标声明）；
 - 质量门回核：`check_anchors.ps1 -Md docs\开发手册\ai\neural_network\v3\demo.md`（与 postprocess.md 各跑一次）。
 
 ## 13. tests 目标 test_v3_acceptance（迁出的测试职能）
 
 **用途**：承接 D1-v3 从 demo 迁出的全部测试职能——显式入口、线程预算、结构化落盘、逐节点 CPU 参考对拍、T5 合成多任务用例——作为**无人值守验收**（非 0 退出即 FAIL，逐条打印 `[ACCEPT] PASS|FAIL`）。
 
-**形态**：独立 `main`、**不进 ctest**（无 `add_test`）、**不进默认构建**（`EXCLUDE_FROM_ALL`，无新增 `-D`/option），与 `t10_gpu_probe` 同一风格；链接配方照抄探针（DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12 + `if(TARGET mylib_rhi_vulkan)` + `SOURCE_DIR` + `/bigobj`）。CMake 见 tests/ai/neural_network/CMakeLists.txt:2854。
+**形态**：独立 `main`、**不进 ctest**（无 `add_test`）、**不进默认构建**（`EXCLUDE_FROM_ALL`，无新增 `-D`/option），与 `t10_gpu_probe` 同一风格；链接配方照抄探针（DEPENDS + WHOLE_ARCHIVE opengl + WIN32 dx12 + `if(TARGET mylib_rhi_vulkan)` + `SOURCE_DIR` + `/bigobj`）。CMake 见 tests/ai/neural_network/CMakeLists.txt:2866。
 
 | 开关 | 语义 |
 |---|---|
@@ -367,24 +500,221 @@ build\tests\Release\neural_network\test_v3_acceptance.exe --device dx12 [--fp16]
 | `--out <目录>` | 结构化候选 JSON 落盘（det-only → `frame_<i>_det_only_candidates.json`；多任务 → `frame_<i>_candidates.json`） |
 | `--device cpu\|dx12` | 执行设备（dx12 无设备 ⇒ `[SKIP]` + 退出码 77） |
 | `--fp16` | DX12 fp16 存储轨（track A） |
+| `--pose` | **T7**：pose 入口——由 **IR 图上事实**自动派生 task JSON（detect_head/pose_head 节点名、输出 value、nc/reg_max/branch_depth/strides），不硬编码分类数/关键点数；pose 分支接 **4 步裁剪链**（tests/ai/neural_network/v3/test_v3_acceptance.cpp:1364） |
+| `--task <json>` | **T7**：显式给任务/草种表配置（UTF-8 JSON）；缺省不给 ⇒ 不 attach（tests/ai/neural_network/v3/test_v3_acceptance.cpp:1365） |
+| `--model` 中文目录 | **T7**：`--model` 支持目录名/路径（UTF-8/ANSI 双候选）；Windows 下 `main` 改 `wmain` 重解析宽字符命令行，解决中文模型目录在 ANSI 代码页下 path 转换抛异常（tests/ai/neural_network/v3/test_v3_acceptance.cpp:1557） |
 | `--help` | 用法 |
 
 **验收断言（D1-v3 台账，改动即口径破了）**：
 
-1. **注册表组合与旧 demo 完全一致**（`ensure_built_in_registered` + `v3c::ensure_builtin_registered` + `v3r::ensure_builtin_onnx_rules` + `v3pp::ensure_builtin_processors`）⇒ ONNX office + `--threads 4` 的 `plan_hash` == **`041c8bda42cf7007`**。
-2. **CPU 单帧合成输入的帧校验和 == `0x9427604722699381522`**（十进制真值 `9427604722699381522`；日志里 `0x` 前缀是历史写法——message/fmt 的 `{:016x}` 不解析 x 类型符、按十进制输出，比较用十进制真值）。
+1. **注册表组合与旧 demo 完全一致**（`ensure_built_in_registered` + `v3c::ensure_builtin_registered` + `v3r::ensure_builtin_onnx_rules` + `v3r::ensure_builtin_fusion_rules`（**T9 起**）+ `v3pp::ensure_builtin_processors`）⇒ ONNX office + `--threads 4` 的 `plan_hash` == **`f8efbc7059e7284a`**（T9 起；T9 前 `041c8bda42cf7007`）。
+2. **CPU 单帧合成输入的帧校验和 == `0x12695833469466058055`**（十进制真值 `12695833469466058055`，T9 起；T9 前 `0x15335827622202720576` / `15335827622202720576`；日志里 `0x` 前缀是历史写法——message/fmt 的 `{:016x}` 不解析 x 类型符、按十进制输出，比较用十进制真值）。（T11-D：c2f 的 conv+bn+silu 三算子融合为单 pass 后**重定基线**，旧值 9427604722699381522 作废；数值变化用户 2026-12-05 11:03 已授权。T9：CBS 融合缺省开后**再重定一次**，旧值 15335827622202720576 作废，用户已授权。）
 3. **`--device dx12`**：设备自证（adapter/feature_level/fp16/compute_queue/ssbo/vram）+ 后端计划（`gpu_nodes/cpu_nodes/multi_nodes`）+ 逐节点 CPU 参考对拍（`compare_per_node=true`，打印 `max_abs`/良态 ULP）+ 回退计数与逐条原因；**fp32 门 `max_abs ≤ 1e-4`**，fp16 链级 `max_abs` **只作诊断不设门**（方案 §1 G2）；无 DX12 机器 ⇒ `[SKIP]` + 77。
-4. **JSON 旧版入口跑通并打印其 `plan_hash`**：实测 `041c8bda42cf7007`（与 ONNX 同 IR ⇒ 同值；「不与 041c 同值」的前提**不成立**，如实登记），JSON 权重包的帧校验和 `0x850188d44681d62d`（tests 用 printf `%016llx` 的十六进制写法；十进制真值 `9584091927318484525`，与 ONNX 导出权重不同值；demo 真权重入口日志同值写作 `0x9584091927318484525`，是十进制写法，见 §3 实测）。
+4. **JSON 旧版入口跑通并打印其 `plan_hash`**：实测 `f8efbc7059e7284a`（T9 起；T9 前 `041c8bda42cf7007`）（与 ONNX 同 IR ⇒ 同值），JSON 权重包的帧校验和 `0xe388b97b1fb495b4`（tests 用 printf `%016llx` 的十六进制写法；十进制真值 `16395558381906335156`，T9 起；T9 前 `0x850188d44681d62d` = `9584091927318484525`；与 ONNX 导出权重不同值；demo 真权重入口日志同值写作 `0x16395558381906335156`，是十进制写法，见 §3 实测）。
 
 **D1-v3 实测（2026-11-21 本机；日志 `build/d1v3_logs/`）**：
 
 | 命令 | 结果 |
 |---|---|
-| `--entry onnx --threads 4 --frames 1` | `ALL PASSED failures=0`；`plan_hash=041c8bda42cf7007`、`frame=0 校验和=9427604722699381522 期望=9427604722699381522`、det-only 候选 0 |
-| `--entry json --frames 1` | `ALL PASSED failures=0`；`json_plan_hash_recorded: plan_hash=041c8bda42cf7007`；帧校验和 `0x850188d44681d62d` |
+| `--entry onnx --threads 4 --frames 1` | `ALL PASSED failures=0`；`plan_hash=f8efbc7059e7284a`（T9 起；T9 前 `041c8bda42cf7007`）、`frame=0 校验和=12695833469466058055 期望=12695833469466058055`（T9 起；T9 前 `15335827622202720576`）、det-only 候选 0 |
+| `--entry json --frames 1` | `ALL PASSED failures=0`；`json_plan_hash_recorded: plan_hash=f8efbc7059e7284a`（T9 起）、帧校验和 `0xe388b97b1fb495b4`（T9 起；T9 前 `0x850188d44681d62d`） |
 | `--multitask --frames 3` | `ALL PASSED failures=0`；2 输出（`[52224x]` + `[1x9x16x16x]`）、`n_records=154`、时序 `frames_advanced=3 tracks_created=131 tracks_matched=220` |
 | `--device dx12 --frames 1` | `ALL PASSED failures=0`；`adapter="NVIDIA GeForce RTX 5060 Laptop GPU" feature_level=12_2 fp16_native=1 compute_queue=1`；`gpu_nodes=37 cpu_nodes=0 multi_nodes=5`；`max_abs=4.959e-05 门=fp32 1.0e-04`、良态 ULP 最差 2848（只诊断） |
-| `--device dx12 --fp16 --frames 1` | `ALL PASSED failures=0`；`fp16_nodes=37 fp16_native=7`；#36 `detect_head` 回退（`ConvBnSiLU GPU 回退缺少 CPU 输入`）；fp16 链级 `max_abs=3.708e-01` **只作诊断**、回退原因齐备 |
+| `--device dx12 --fp16 --frames 1` | `ALL PASSED failures=0`；`fp16_nodes=37 fp16_native=7`；**T6 起零回退**：`gpu_nodes=37/37 cpu_nodes=0 fallback_total=0`，`detect_head` **不再**回退（旧「#36 `detect_head` 回退 / `ConvBnSiLU GPU 回退缺少 CPU 输入`」与 `max_abs=3.708e-01` 是 **cbs 无 fp16 存储核时**的读数，**已作废**；该断言只在「有回退」分支生效）；fp16 链级 `max_abs` 仍**只作诊断**、不当门 |
 | `--entry onnx --out build\d1v3_logs\out_onnx` | 写出 `frame_0_det_only_candidates.json`（345 B，含 `det_only=true` / `not_applicable_steps`） |
+| `--pose --frames 1` / `--pose --frames 3`（**T7**） | `ALL PASSED failures=0`；`plan_hash=4cd7338e233d2fb5`（attach + threads 4 口径）；1f `records=2 targets=2 vision_pass=2`、3f frame0 `targets=0 temporal_unstable` / frame1/2 `=2`；trace 精确 4 步 |
+| `--model <中文 pose 目录> --pose --frames 1`（**T7**） | `ALL PASSED failures=0`（`wmain` UTF-8 argv 生效，中文目录名可用） |
+| `--multitask --device dx12 --frames 1`（**T7**） | `ALL PASSED failures=0`（`max_abs=1.192e-07`，解除 `--multitask` 与 `--device dx12` 互斥后同一后处理） |
+
+> **pose 的端到端真实帧数字不在本目标**：`test_v3_acceptance` 的 pose 分支用既有确定性合成输入（⇒ `records=0`），只证明入口/链路口径可用；真实帧数字与 5 值台账在 **`test_pose_e2e`**（ctest），见 [acceptance.md](./acceptance.md) §10。
 
 ★ 退出码：0 = 全 PASS、1 = 有 FAIL、77 = 资产缺失/无 DX12（skip 不是通过）。
+
+## 14. 端到端计时（可选编译期开关）
+
+**定位**：T12 增加的**画像工具**，不是交付功能。缺省关闭；交付 target 不定义宏，二进制内不含计时字符串。本节只讲怎么开、怎么读、哪些不能比。完整数据、位级证据与采样时刻见 `build/t14_pose_evidence/t12/REPORT_T12.md`。
+
+### 14.1 开关、target 与输出
+
+| 项 | 值 |
+|---|---|
+| 宏 | `MYLIB_V3_E2E_PROFILE`，定义在 `include/mylib/e2e_profile.h`，**缺省 0**（未定义即关闭） |
+| 打开方式 | 只在实验 target 的编译定义里置 1；不要在交付 target 或全局 `CMAKE_CXX_FLAGS` 里开 |
+| 实验 target | `run_yolov8_e2e`（`examples/yolov8_demo/CMakeLists.txt`），`EXCLUDE_FROM_ALL`，不进默认构建 |
+| 交付 target | `run_yolov8` **零定义**：工程文件 0 处、exe 内 12 个计时 token 0 命中；符号文本行数与 `E8/E9/0F84/0F85` 计数相同、`EB` +1（局部重排），**非逐字节相同** |
+| 输出 | CSV；路径由环境变量 `MYLIB_V3_E2E_PROFILE_CSV` 指定（宽字符路径）；未设置则默认落当前工作目录 `v3_e2e_profile.csv`（首条记录时惰性打开，失败静默） |
+
+```bat
+:: 构建前确认没有 msbuild/cl/link 在跑；不要加 --clean-first
+cmake --build build --config Release --target run_yolov8_e2e --parallel 1
+
+set MYLIB_V3_E2E_PROFILE_CSV=E:\文档\work_space\C++\My_lib\build\t14_pose_evidence\t12\sampling\pose_w1.csv
+```
+
+### 14.2 CSV 列
+
+```text
+frame,segment,wall_us,thread_hint
+```
+
+| 列 | 含义 |
+|---|---|
+| `frame` | 0 起的帧号 |
+| `segment` | `letterbox` / `post_total` / `decode_nms` / `det_decode` / `merge_raw` / `pose_crop`（`executor` 不写 CSV，见下） |
+| `wall_us` | 墙钟微秒（`steady_clock`），不是 CPU 时间 |
+| `thread_hint` | 采样线程提示，仅诊断，**不证明真实执行线程** |
+
+> **`executor` 不在 CSV 里**：执行器 submit→done 的耗时取 demo 退出时的统计行 `帧耗时 p50=…ms`（`[V3 stats]`，不含 letterbox 与后处理）。端到端 = 该 `帧耗时 p50` + `letterbox` + `post_total` 三段；CSV 只记录 letterbox 与后处理各段。头文件注释亦如此约定（`include/mylib/e2e_profile.h` 的段名清单无 `executor`）。
+
+### 14.3 口径注意（读之前先看）
+
+1. **帧 0 的 letterbox 是一次性路径**（每窗 n=1）：单列，不当稳态成本；表里它的“占比”只是名义值。
+2. **`post_total` 是父段**：`decode_nms ⊂ det_decode ⊂ post_total`，`merge_raw`/`pose_crop ⊂ post_total`。可加的只有 `executor（帧耗时 p50） + letterbox + post_total`；把子项再加一遍会重复计算。
+3. **overlay/画框不计**：计时只覆盖 letterbox、executor、内建后处理；显示循环与画框在 demo 主线程，未写入 CSV。
+4. **p50/p90 口径**：p50 = 中位数（n 为偶数取中间两值平均）；p90 = 最近秩 `ceil(0.9n)`。三窗占比取“逐窗比值的中位”，与“中位之比”可能差 0.1–0.5 pp，属口径差异。
+5. **`--task` 影响可测粒度**：pose 资产不给 `--task` 时在解码前以 `V3P1001` 早退，不会产生 `decode_nms`；NMS 计入 `pose_crop` 的第一步。
+
+### 14.4 噪声纪律
+
+- 采样窗口必须记录时刻与负载；与并行构建/其他重负载重叠时，**绝对毫秒只能当量级参考**。
+- **不可跨轮比单个值**：同一段在不同轮的 p50 差可能混入争用、频率与缓存状态；只报中位 + 极差%（`(max−min)/median`），并保留逐窗 p50/p90。
+- **“约 2 倍差”未证实**：仅有时间重叠证据不能归因整机争用；需要绝对基线时，应在无并行构建的干净窗口重采 3 窗。
+- 2026-12-05 15:14 那次采样的量级参考：office 端到端 **647.85 ms/帧** = executor 88.26% + letterbox 0.33% + post_total 11.40%（99.99%），post_total 内 decode/NMS 占 81.7%；pose 的 post_total 只占 executor 口径 **1.93%**。这只说明“时间主要在 executor”，不构成提速结论。
+
+### 14.5 已知不可测项
+
+| 项 | 原因 |
+|---|---|
+| pose 的 `decode_nms` 粒度 | pose 资产不带 `--task` 时 `V3P1001`（`raw.kpt_channels=9` vs `head.kpt_channels=0`）在解码前早退；NMS 计入 `pose_crop` |
+| `det_e2e.csv` 的 `det_decode` | 39–71 µs 是同一失败路径的耗时，不是真实解码成本，勿引用 |
+| GPU（DX12）与真实相机实时链路 | 本轮只覆盖 CPU V3 CLI 的两条 office/pose 离线入口 |
+| 显示/画框、采集与背压 | 不在计时段内；相关计数见 §7.1、§11 第 10 条 |
+
+### 14.6 两条链路的最小命令
+
+```bat
+:: pose：20 帧（需要 --task 才有 pose 后处理）
+build\bin\Release\yolov8_demo\run_yolov8_e2e.exe --v3 ^
+  --model yolov8n-pose-关键点-框选 ^
+  --image build\t14_pose_evidence\input_C_real_20240315192826.png ^
+  --npy-input build\t14_pose_evidence\input_letterbox_C_real.npy ^
+  --task build\t14_pose_evidence\t6_pose_task.json --frames 20
+
+:: office det-only：10 帧（不给 --task）
+build\bin\Release\yolov8_demo\run_yolov8_e2e.exe --v3 ^
+  --model yolov8n-office ^
+  --image build\t14_pose_evidence\input_C_real_20240315192826.png ^
+  --npy-input build\t14_pose_evidence\input_letterbox_C_real.npy --frames 10
+```
+
+> 本节的开关与 target 不改变 §11 的交付边界：`run_yolov8` 仍是唯一交付产物，`run_yolov8_e2e` 只是实验工具。
+
+## 15. model 交付程序的训练引擎 v1|v3（T5-B）
+
+> 模块文件：examples/model/app_config.h（`DemoTrainEngine` / `TrainAppConfig::train_engine`）、examples/model/ui/train_config_menu.cpp（第 19 项）、examples/model/ui/train_menu.cpp（状态行）、examples/model/train/start_training.cpp（单一分发）、examples/model/train/train_v3.cpp（v3 训练体）、include/AI/neural_network/v3/train/trainer.h（`Trainer::save_onnx`）
+> 交叉链接：[train.md](./train.md) §13（Trainer 装配/错误码）、[frontend_onnx.md](./frontend_onnx.md)（标准域导出）
+
+**定位**：examples/model 是训练 + 推理的交付程序；T5-B 把训练引擎做成 **v1|v3 并排可选**，界面形制照抄推理界面的引擎选择（枚举 + 状态行 + 子菜单 + 单一路由分发），产物与加载路径贴 v3 原生（ONNX-only）。
+
+| 引擎 | 实现 | 产物（`res/models/<name>/`） | 性质 |
+|---|---|---|---|
+| V1（缺省） | v1 B 栈 DAGTrainer（examples/model/train/start_training.cpp 的 `training_body_v1`） | `<name>_config.json` + `<name>.onnx` + `class_name.txt` | **冻结**，行为与输出逐字不变 |
+| V3 | `v3::train::Trainer` + `Trainer::save_onnx`（examples/model/train/train_v3.cpp） | `<name>.onnx` + `class_name.txt`（**不写 `_config.json`**） | v3 新训练后端 |
+
+**v1 训练冻结（唯一权威处）**
+
+v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它只作数据导出/功能基线，不再是性能门，也不接受顺手增强/修复。v1 分支的代码是原训练体**原样搬运**（仅函数名 `training_body` → `training_body_v1`，参数、语句顺序、日志文本零改动），`select`/`infer` 的 v1/v2 路径不受影响。任何要改 v1 训练语义的诉求都必须先经用户裁定，不得以「统一形制」为由改动。
+
+**界面接线（三处）**
+
+1. **训练子菜单状态行**（examples/model/ui/train_menu.cpp）：在模型名/数据集之后追加 `| 训练引擎: V1|V3`。
+2. **训练参数菜单第 19 项**（examples/model/ui/train_config_menu.cpp）：「训练引擎 (Train Engine)」，1..18 项的编号与语义不变；子菜单两项 `V1 DAGTrainer（冻结基线）` / `V3 训练后端（ONNX-only）` + `[返回]`，当前值带 `[已选]`，选中后 `LOG_INFO` 回显并写回 `app_cfg.train_engine`。
+3. **单一路由分发**（examples/model/train/start_training.cpp）：`training_body()` 只看 `app_cfg.train_engine`——`V3` ⇒ `run_training_v3()`，其余 ⇒ `training_body_v1()`；菜单路径与 `--train` 命令行路径共用该分发。
+
+**app 配置 → v3 TrainOptions 映射表**（train_v3.cpp）
+
+| TrainAppConfig | v3 `TrainOptions` | 说明 |
+|---|---|---|
+| epochs | `epochs` | 同义 |
+| batch_size | `batch_size` | 同义（逐样本前向，批只是优化器步长单位） |
+| optimizer | `optimizer` | `sgd`/`adam`/`adamw` 同键 |
+| learning_rate | `lr` | 起点取 `sample_scope_train_config()`（sample 口径默认 0.02），被本项覆盖 |
+| weight_decay | `weight_decay` | 同义 |
+| lr_scheduler_type | `lr_scheduler_type` | cosine/step/exponential/none |
+| warmup_epochs / warmup_lr / final_lr | 同名字段 | 同义 |
+| log_every / save_every | 同名字段 | 同义 |
+| val_interval > 0 | `evaluate_val` | 无 val 划分时 Trainer 自动跳过评估 |
+| checkpoint_dir | `checkpoint_dir` | 落 `res/models/<name>/`（与 v1 同址） |
+| （无对应项） | `momentum` / `max_grad_norm` / `seed` | 沿用 TrainOptions 缺省（0.937 / 10.0 / 42），不另造 demo 开关 |
+| gpu_backend | `device` | v3 训练一期只支持 CPU：选了 GPU 只告警并按 CPU 执行（GPU 训练属方案 T8） |
+
+**产物与落盘口径**
+
+- 目录：`res/models/<model_name>/`；`class_name.txt` 与 v1 同格式（逐行类名，按 class id 升序）。
+- `<name>.onnx`：结构取装配期同一份 IR（含 det 任务 head spec 与输入形状 `{1,3,img,img}`），权重取训练计划的算子表（只导前向节点）；导出走 T4 的标准域导出链路（`frontend::export_ir_to_onnx`，opset 13，自定义域计数 0），`input_dims` 按训练画布，`rule_set_version` / `bitmap_version` 取编译结果（导出端不编造）。
+- **不写 `_config.json`**（v3 弃用）；日志明确打印「产物: ONNX-only」与导出报告（nodes/initializers/elements/custom_nodes）。
+- 可视化与「导出格式 (Export)」两项属于 v1 路径，v3 训练不消费（产物固定 ONNX-only），日志会说明。
+
+**错误码**：`V3TR1027`（ONNX 产物导出失败；底层 `V3C*` 消息原样带在括号里，如写盘失败 `V3C1033`）。详见 [train.md](./train.md) §13.7。
+
+**取证**（ctest `test_trainer_onnx_export`，2 用例全绿）：合成 CBS 小网（画布 64、nc=2、reg_max=16，stride 4/8/16）+ 合成数据集，`max_train_samples=8`、batch=4 跑 1 epoch（train_loss=25.0118，batches=2，steps=2）⇒ 导出 `<name>.onnx` 21667 B，目录清单 `class_name.txt,<name>.onnx`（**无 `_config.json`**），report `nodes=37 initializers=41 elements=3902 outputs=1 custom_nodes=0`；`lower_onnx_file → compile → bind_frontend_weights` 回读后前向与训练计划（同权重、eval 语义）逐位相同：`len=22176`、`max_abs=0`。写盘失败路径（父路径是普通文件）确定性返回 `V3TR1027`，不抛异常。
+
+## 16. examples/model 的 v3 推理入口判定（T5-C：ONNX 优先 + 受控回退）
+
+> 模块文件：examples/model/run/v3_entry_decision.h（判定契约：`V3EntryKind` / `V3EntryDecision` / `decide_v3_entry`）、examples/model/run/v3_entry_decision.cpp（唯一实现）、examples/model/run/inference_v3_run.cpp（装配：主路径 / 旧版兼容 / 受控回退）、examples/model/CMakeLists.txt（末尾纯追加源文件）
+> 交叉链接：[frontend_onnx.md](./frontend_onnx.md)（ONNX 前端与 matcher 支持面）、[train.md](./train.md) §13.9（v3 训练产 ONNX-only）、本节对上位口径的落地见 §15（v3 训练产物不写 `_config.json`）
+
+**为什么要改**：v3 训练产物是 **ONNX-only**（`<name>.onnx` + `class_name.txt`，**无需 `_config.json`**）。改前入口判定的口径是「存在 `<名>_config.json` ⇒ 走 JSON」，于是三件套齐全的旧模型目录（`yolov8n-office-old`）会被旧配置劫持，而 v3 新产物只能靠「恰好没有配置文件」偶然走对主路径——语义与交付契约（§0.1）相反。T5-C 把优先级翻正。
+
+**判定优先级（唯一实现在 `decide_v3_entry`，三种组合全覆盖）**
+
+| 模型目录内容 | 判定 | 入口 | 说明 |
+|---|---|---|---|
+| `<名>.onnx` 存在（含 `_best` / 无后缀 / `_final` 三种候选） | `V3EntryKind::onnx` | ONNX 主路径 | **即使同时存在 `<名>_config.json` 也优先 ONNX** |
+| ONNX 不存在、`<名>_config.json` 存在 | `V3EntryKind::json_legacy` | JSON 旧版兼容 | 遗留入口（v1/v2 产物与旧模型）；日志标注「旧版兼容/遗留」 |
+| 两者都不存在 | `V3EntryKind::none` | 确定性失败 | 错误日志**同时列出两个候选路径**（候选一 ONNX / 候选二旧版配置）后返回 false |
+
+- ONNX 候选后缀顺序与 `ModelManager::resolve_model_file` 一致（`_best` > 无后缀 > `_final`）；判定只做存在性检查，实际打开的文件仍由 `ModelManager` 解析。
+
+**受控回退（只有一条，且必须出声）**
+
+| ONNX lowering 结果 | `_config.json` | 行为 |
+|---|---|---|
+| 成功 | 有无皆可 | 走 ONNX 主路径，不回退 |
+| 失败 | 存在 | **只打一行 `LOG_WARN`**：「受控回退: 该模型 ONNX 为旧版自定义域，v3 前端不支持，属预期（原因: …）且 <配置路径> 存在 ⇒ 已按遗留路径回退 JSON 旧版（旧版兼容，非主路径；ONNX 修复后应回到主路径）；未识别首项: <节点名> (<op_type>)」→ 仍出推理结果。失败要点不丢：V3C1021 与首个未识别节点类型并入该行，其余未识别节点降为 `LOG_INFO`；非自定义域失败时前缀改为「ONNX lowering 失败」（旧模型每次启动的注定失败不再刷 2×ERROR 噪音，见本节末「修复轮」） |
+| 失败 | 不存在 | **禁止回退**：三行 `LOG_ERROR`（lowering 失败原因 + 未识别节点清单 + 「无可回退的 JSON 旧版配置（… 不存在）⇒ 不回退，本次按确定性失败处理」）后返回 false |
+
+**日志齐全性**：①判定依据与两条候选的「存在=是/否」一次打全；②最终选中入口在启动行（`入口=onnx：…` / `入口=json（旧版兼容/遗留）：…`）与退出汇总行（`入口口径: …`）两处回显；③若发生回退，回退理由在 WARN 行里写明，`入口口径` 行同时标注回退形态。旧**判定分支**已删除：以「`_config.json` 存在 ⇒ 直接走 JSON」为判据的分支 0 处，判定唯一收口在 `decide_v3_entry`。新 reason 文本里仍含该子串 2 处（examples/model/run/v3_entry_decision.cpp:49、examples/model/run/v3_entry_decision.h:15），属**新语义**的「遗留入口」说明，不是旧判定逻辑。复核命令与命中数：`rg -n "存在 ⇒ JSON 旧版兼容路径" examples/model` ⇒ 2 命中（即上述两处）；`rg -n "has_legacy_cfg" examples/model` ⇒ 0 命中。
+
+**能力边界（勿外推为通用标准 ONNX 支持）**：v3 图加载成功依赖内置 ONNX 规则对 **Ultralytics 形态**的展开；非 Ultralytics 形态的标准图会**确定性失败**——实测自建最小标准域 `Conv + Relu` 图（opset 13、无自定义域）⇒ `V3C1021 [unrecognized_pattern]`（`Relu` 不属于任何已登记形态）。支持面为 yolov8 检测系列的 `Conv / SiLU / Split / Concat / Add / MaxPool / Resize` + detect 头。**不能**表述为通用「标准 ONNX 支持」。
+
+**易错点**
+
+- `_config.json` 在本方案里**只剩两个用途**：ONNX 缺失时的遗留入口、ONNX lowering 失败时的受控回退。它不是主路径，也不是新产物的依赖。
+- 回退**不得静默**：任何「降级到 JSON」都必须在日志里出现 WARN 与失败原因；无配置文件时禁止降级。
+- 本节的优先级属 **examples/model**；`examples/yolov8_demo` 仍是 §3.1 第 1 条的旧口径（T5-C 未改该程序，登记为后续同步项）。
+
+**取证（2026-12-13 本机 Release，`build\bin\Release\model\model.exe`；`--camera 9` 用于强制「本次无相机 ⇒ 确定性合成输入」的 3 帧无人值守路径）**
+
+| 命令（`--infer --engine v3 --camera 9`，追加 `--model`） | 实测判定 | 结果 |
+|---|---|---|
+| `yolov8n-office`（仅 `.onnx` + `class_name.txt`） | `入口判定: onnx`（依据「ONNX 存在且无 `_config.json` ⇒ ONNX 主路径」） | 主路径出结果：`入口=onnx`、源图 262 / 消费 262 / 未识别 0、IR nodes=37、`plan_hash=994217e5d4df800d`、`权重回填 nodes_bound=23`、`样本=3 与台账基线一致=3/3`（`0x12695833469466058055`，与 T9 台账同值 ⇒ 改前改后逐位一致）。该 ONNX 为**外部 PyTorch 2.9.1 导出**的 Ultralytics 形态标准图（`producer=pytorch`、opset 12、262 节点全标准域），**不是 v3 自产件**，来源与证据边界见下方「模型来源」 |
+| `yolov8n-office-old`（三件套齐全） | `入口判定: onnx`（依据「ONNX 与 `_config.json` 同时存在 ⇒ 按 ONNX 优先」） | **ONNX 失败 → 一行 WARN 受控回退**：`WARN 受控回退: 该模型 ONNX 为旧版自定义域，v3 前端不支持，属预期（原因: V3C1021 ONNX→IR 识别失败 [fused_graph_input]: 节点属于自定义算子域 "mylib" …）且 <配置路径> 存在 ⇒ 已按遗留路径回退 JSON 旧版…；未识别首项: op_0 (conv2d)` → `入口=json（旧版兼容/遗留）operators=37 connections=42`、`plan_hash=994217e5d4df800d`、JSON 权重帧校验和 `0x16395558381906335156`（与 §3.1 T9 台账同值 ⇒ 回退后的旧版链路数值未变）、`submitted=3 completed=3`。噪音计数：ONNX/回退相关 ERROR 2→0、WARN 1→1（整次运行另有相机 9 缺失的既有 WARN/ERROR 各若干，与本判定无关） |
+| `t5c-cfg-only`（仅 `<名>_config.json`，合成目录） | `入口判定: json`（依据「ONNX 不存在、`_config.json` 存在 ⇒ JSON 旧版兼容路径（遗留）」） | 走旧版链路后在权重装载处确定性失败：`ERR 旧版 ONNX 权重缺失: No model file found for 't5c-cfg-only'`（入口判定本身正确） |
+| `t5c-none`（空目录，合成目录） | `入口判定: none`（依据「ONNX 与 `_config.json` 都不存在 ⇒ 确定性失败」） | 三行 ERROR：判定失败 + `候选一(ONNX): …\t5c-none.onnx` + `候选二(旧版配置): …\t5c-none_config.json`，随后返回 false |
+
+> 无配置文件时的「禁止回退」分支已**实测触发**（2026-12-13 修复轮复核）：合成两套「ONNX 必失败 + 无 `_config.json`」资产——① 把 `yolov8n-office-old.onnx` 复制成独立的无配置目录；② 自建最小标准域 `Conv + Relu` 图（opset 13、无自定义域）。两者均打出 `ERROR ONNX lowering 失败: V3C1021 …` → `ERROR 未识别节点: …` → `ERROR 无可回退的 JSON 旧版配置（… 不存在）⇒ 不回退，本次按确定性失败处理`，随后 `return false`、不出推理结果。判据仍是同一处分支（`!entry.legacy_cfg_present` ⇒ ERROR + return false），不是静态推断。
+
+**模型来源（证据边界，勿误读）**
+
+- `yolov8n-office`：**外部 PyTorch 2.9.1 导出**的 Ultralytics YOLOv8n 标准 ONNX——`producer=pytorch`、`producer_version=2.9.1`、opset 12、262 节点全在标准域（`domain=""`）、127 initializer。**不是 v3 自产件**（v3 训练产物由 T4 标准域导出链路产出，见 §15：opset 13、生产者为库内导出端而非 pytorch）。office 的成功只证明「v3 matcher + 内置 ONNX 规则可加载 Ultralytics 形态的标准图」，不证明 v3 训练产物（`Trainer::save_onnx`）能经本 demo 端到端加载——后者是 T6 取证项（§15 已登记其库侧证据）。
+- `yolov8n-office-old`：`producer=mylib_neural_network`、37 节点**全在 `mylib` 自定义域**（`domain="mylib"`）、254 initializer 的旧版图；与 office **不同类**（旧版自定义域 vs 外部标准域）。它的 ONNX lowering 注定失败、按遗留路径回退 JSON 是设计行为。
+- 元数据由 onnx 1.23.2 读 `res/models/**/*.onnx` 复核（producer / opset / 节点域名 / 节点数）。
+
+**修复轮（2026-12-13）更动与自查**
+
+- F1 死 include：examples/model/run/inference_v3_run.cpp、examples/model/run/inference_v3_stage.cpp、examples/model/run/run_common.cpp、examples/model/run/start_inference.cpp、examples/model/ui/run_menu.cpp 中 `onnx_network_config.h` / `ultralytics_recognizer.h` 的 include 共 10 条（5 文件 × 2）已全部删除（五个文件里这两个文件的 include 命中数 0）；这两个头文件在这些文件里零符号使用，删除后 `model` 目标重编通过 ⇒ 既不引用其符号，也不靠它们间接取得任何符号。v1 识别器桥接只存在于 examples/model/run/inference_v1v2.cpp（v1/v2 路径，本轮未动）；§16 的 v3 前端无任何识别器调用。
+- F2 三处不精确：无配置不回退的脚注改为「已实测」；office 证据行与「模型来源」块标注外部 PyTorch 2.9.1 导出，并写明 office-old 是自定义域旧图且两者不同类；「旧文案 grep 0 命中」改为「旧判定分支 0 处 + 新 reason 文本 2 处属新语义」并给命令与命中数；补「能力边界」段。
+- F3 噪音降级：旧模型 ONNX lowering 失败后的回退路径由「2×`LOG_ERROR` + 1×`LOG_WARN`」改为「1×`LOG_WARN`」（V3C1021 与首个未识别节点并入同一行）；回退行为与判定优先级不变，无配置不回退分支复测仍为 3×ERROR + `return false`。
+- 自查：上面两张表（优先级三态、回退两条件）与 examples/model/run/v3_entry_decision.cpp 的 `decide_v3_entry`、examples/model/run/inference_v3_run.cpp 的装配与回退分支逐条一致。
+

@@ -61,13 +61,16 @@ inline const char* mode_command_name(RunMode mode) {
     }
 }
 
-/// 解析结果：模式 + --port + --update/--force + 位置操作数
+/// 解析结果：模式 + --port + --update/--force/--noui + 位置操作数
 struct CliOptions {
     RunMode mode = RunMode::none;   ///< 命令矩阵模式
     int port = 0;                     ///< --port 原值；0 = 未给；只允许随 --server（后端端口）
                                       ///< 或 --run（llama-server 端口，禁 8765）同现
     bool update = false;              ///< --update 附加限定；只允许与 --install llama 同现
     bool force = false;               ///< --force 附加限定；只允许与 --search <关键字> 同现
+    bool no_ui = false;               ///< --noui/--no_ui/--no-ui 三别名的统一映射：仅修饰
+                                      ///< 前端启动器的 UI 门（默认 false 保持原有行为）；
+                                      ///< 不是启动模式，不参与既有模式互斥矩阵
     std::vector<std::string> operands;///< 位置操作数：--set 的 k=v 对 / --search 等的名称
 };
 

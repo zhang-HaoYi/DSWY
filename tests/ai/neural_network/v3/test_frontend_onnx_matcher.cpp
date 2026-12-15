@@ -35,6 +35,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -558,10 +559,114 @@ DEBUG_TEST(matcher, detect_model_with_extra_graph_output_rejected) {
               << " source_outputs=" << diag.source_outputs.size() << std::endl;
 }
 
+// ── 7) pose 末路不可识别 ⇒ V3C1021（出口 Concat 第三路不是 kpt Reshape） ──────
+std::string pose_onnx_path() {
+    return std::string(SOURCE_DIR) +
+           "/examples/yolov8_demo/res/models/yolov8n-pose-关键点-框选/"
+           "yolov8n-pose-关键点-框选.onnx";
+}
+
+pnn::node* find_exit_concat3(pnn::graph& g) {
+    pnn::node* found = nullptr;
+    for (auto& np : g.node) {
+        if (np->op_type == "Concat" && np->input.size() == 3) found = np.get();
+    }
+    return found;
+}
+
+DEBUG_TEST(matcher, pose_exit_concat_third_path_unrecognized) {
+    const v3r::Registry reg = make_full_registry();
+    auto parsed = pnn::parse_from_file(pose_onnx_path());
+    DEBUG_ASSERT_TRUE(parsed.ok());
+    if (!parsed.ok()) return;
+    pnn::model m = parsed.value();
+    pnn::node* cat = find_exit_concat3(*m.graph);
+    DEBUG_ASSERT_TRUE(cat != nullptr);
+    if (!cat) return;
+    // 第三路从 kpt Reshape 改成 dbox 的 Mul 输出 ⇒ 末路不可识别（不是 Reshape）
+    cat->input[2] = cat->input[0];
+
+    v3f::FrontendDiagnostics diag;
+    auto r = v3f::lower_onnx_model(m, &reg, &diag);
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        std::cout << "[matcher] pose-bad-tail: " << r.message() << std::endl;
+        DEBUG_EXPECT_TRUE(r.message().find("V3C1021") != std::string::npos);
+        DEBUG_EXPECT_TRUE(r.message().find("第三路不是 Reshape") !=
+                          std::string::npos);
+        DEBUG_EXPECT_TRUE(!diag.unrecognized.empty());
+    }
+}
+
+// ── 8) pose 缺 kpt_shape 常量 ⇒ 确定性拒绝（V3C1021 [bad_tensor] + 具体报文）──
+DEBUG_TEST(matcher, pose_missing_kpt_shape_constant_rejected) {
+    const v3r::Registry reg = make_full_registry();
+    auto parsed = pnn::parse_from_file(pose_onnx_path());
+    DEBUG_ASSERT_TRUE(parsed.ok());
+    if (!parsed.ok()) return;
+    pnn::model m = parsed.value();
+    pnn::node* cat = find_exit_concat3(*m.graph);
+    DEBUG_ASSERT_TRUE(cat != nullptr);
+    if (!cat) return;
+    pnn::node* tail = nullptr;
+    for (auto& np : m.graph->node) {
+        if (!np->output.empty() && np->output[0] == cat->input[2]) tail = np.get();
+    }
+    DEBUG_ASSERT_TRUE(tail != nullptr && tail->op_type == "Reshape");
+    if (!tail || tail->input.size() < 2) return;
+    const std::string shape_tensor = tail->input[1];
+    bool removed = false;
+    auto& inits = m.graph->initializer;
+    for (auto it = inits.begin(); it != inits.end();) {
+        if (it->name == shape_tensor) {
+            it = inits.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (!removed) {
+        for (auto& np : m.graph->node) {
+            if (np->op_type != "Constant" || np->output.empty() ||
+                np->output[0] != shape_tensor) {
+                continue;
+            }
+            for (auto& at : np->attribute) {
+                if (at.name == "value") at.t.reset();  // 缺 kpt_shape 常量
+            }
+            removed = true;
+        }
+    }
+    DEBUG_ASSERT_TRUE(removed);
+    if (!removed) return;
+
+    v3f::FrontendDiagnostics diag;
+    auto r = v3f::lower_onnx_model(m, &reg, &diag);
+    DEBUG_EXPECT_FALSE(r.ok());
+    if (!r.ok()) {
+        std::cout << "[matcher] pose-missing-kpt-shape: " << r.message()
+                  << std::endl;
+        DEBUG_EXPECT_TRUE(r.message().find("V3C1021") != std::string::npos);
+        DEBUG_EXPECT_TRUE(r.message().find("bad_tensor") != std::string::npos);
+        DEBUG_EXPECT_TRUE(r.message().find("kpt 分支末段 Reshape") !=
+                          std::string::npos);
+        DEBUG_EXPECT_TRUE(!diag.unrecognized.empty());
+    }
+}
+
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
-    const auto missing = test_assets::missing_assets({official_onnx_path()}, false);
-    const int code = debug::test::run_all_tests();
-    if (code != 0) return code;
-    return test_assets::missing_assets_exit_code(missing);
+    if (const char* v = std::getenv("MYLIB_FORCE_ASSET_SKIP");
+        v != nullptr && v[0] != '\0') {
+        std::cout << "[SKIP] 强制模拟真实资产缺失（MYLIB_FORCE_ASSET_SKIP=" << v
+                  << "）" << std::endl;
+        return test_assets::k_skip_return_code;
+    }
+    // 资产缺失 ⇒ 先打印 [SKIP] 并返回 77（不进入断言；SKIP 不得被当成通过）
+    const auto missing = test_assets::missing_assets(
+        {official_onnx_path(), pose_onnx_path()}, true);
+    if (!missing.empty()) {
+        return test_assets::missing_assets_exit_code(missing);
+    }
+    return debug::test::run_all_tests();
 }

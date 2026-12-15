@@ -1,32 +1,39 @@
 /**
  * @file role_run.cpp
- * @brief 本地运行会话角色实现（--run <模型名>，T7）
+ * @brief 本地运行会话角色实现（--run <模型名>，T7 建立，T6 改为后端 v1 API 客户端）
  *
  * 主流程（每一步失败都给明确中文原因 + 对应退出码；任何失败路径都回滚已做
  * 的副作用）：
- *   1. exe 目录 -> 2. config 就绪 -> 3. 定位模型目录（与后端同一口径）
- *   -> 4. 定位唯一权重 gguf -> 5. 读运行参数 -> 6. 资源闸门 try_acquire
- *   -> 7. 拉起 llama-server（置空 shutdown_path 走强杀兜底）-> 8. 登记
- *   run_registry（真实 PID）-> 9. wait_ready -> 10. 交互循环
- *   -> 11. 统一收尾：stop() -> 清注册表 -> release(req)。
+ *   1. exe 目录 -> 2. config 就绪 -> 3. 读运行参数 -> 4. 定位模型目录与权重
+ *   gguf（与后端同一口径，前置校验）-> 5. 探活/复用灵枢后端（lingshu.ctl 优先），
+ *   没有可用实例则重入自身 --server 拉起 -> 6. 取 ctl 会话令牌（v1_auth=true
+ *   时必取，取不到明确报错、绝不绕过）-> 7. 交互循环：POST
+ *   /lingshu/v1/chat/completions 真流式读 SSE -> 8. 统一收尾：本会话亲自拉起
+ *   的后端才停（复用的实例不动）。
+ *
+ * 所有权（方案 4 关键决策「所有权」，T6 裁定，不得更改）：llama-server 进程、
+ * RunRegistry、闸门 acquire/release、任务 token 全归常驻后端；--run 与外部
+ * /v1/* 都只是 API 客户端。因此本文件不再拉起 LlamaServer、不再登记
+ * RunRegistry、不再走资源闸门、不再安装外部调控钩子（这些全在后端完成）。
  *
  * 传输口径：用 T1 交付的 comm::llama::StreamTransport（make_stream_socket_transport）
- * 直连 llama 监听端口读 SSE，逐 token 输出；结束判定只依据 SSE 事件边界
- * （done 事件 / stop 标志），绝不依赖 EOF（ProcessPipe::detach 的 stdout 无 EOF
- * 已知坑）。http_client 禁用于流式（chunked 4096 静默截断缺陷，C8）。
+ * 连后端 127.0.0.1:<后端端口> 读 SSE，逐 token 输出；结束判定只依据 SSE 事件
+ * 边界（done 事件 / stop 标志），绝不依赖 EOF（ProcessPipe::detach 的 stdout 无
+ * EOF 已知坑）。http_client 禁用于流式（chunked 4096 静默截断缺陷，C8）。
  *
  * 约束：
- *   C1 闸门与拉起都在本进程内用库接口完成，不反向调后端 /api/command 或
+ *   C1 与后端只经 /lingshu/v1/* 会话端点通信，不反向调 /api/command 或
  *      /api/resource/*；不联网、不访问魔搭/GitHub。
- *   C3 退出码 0/1/2/3（业务失败 1、参数类 2、探测/拉起/就绪失败 3）。
+ *   C3 退出码 0/1/2/3（业务失败 1、参数类 2、后端拉起/就绪失败 3）。
  *   C4 中文路径只走 path_text.h 的 u8 通道；输出只用 std::cout/std::cerr。
- *   C5 llama-server 主线无 shutdown 端点 ⇒ shutdown_path 置空，stop() 强杀兜底；
- *      不碰 --server 的 g_running -> http_server.stop() 链。
- *   C6 绝不 bind/探测/杀 8765 上的用户自有实例（端口由 run_plan 侧拒绝）。
+ *   C6 绝不 bind/探测/杀 8765 上的用户自有实例；停后端只走 POST
+ *      /admin/shutdown（Bearer ctl 令牌），绝不按端口扫杀任何进程。
+ *   C11 会话令牌只从 lingshu.ctl 取（ctl token），与任务 token 严格分离。
  */
 
 #include "roles/role_run.h"
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -34,6 +41,7 @@
 #include <map>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -51,16 +59,14 @@
 #include "commands/runtime_params.h"
 #include "config/lingshu_config.h"
 #include "config/path_text.h"
-#include "communication/llama/llama_server.hpp"
 #include "communication/llama/llama_stream_transport.hpp"
-#include "communication/llama/llama_types.hpp"
 #include "file/path.hpp"
 #include "registry/run_registry.h"
-#include "resource/resource_gate.h"
 #include "roles/cleanup_guard.h"
+#include "roles/frontend_protocol.h"
 #include "roles/interruptible_line_reader.h"
-#include "roles/job_object_guard.h"
 #include "roles/run_chat.h"
+#include "server/ctl_file.h"
 
 namespace fs = std::filesystem;
 
@@ -87,12 +93,84 @@ BOOL WINAPI on_console_ctrl(DWORD event) {
  * 控制台编码口径不变，只是把「阻塞等待」换成可按 g_run_interrupted 打断的轮询。
  */
 
-/// llama-server 就绪等待上限：模型加载慢，给足（方案 §6 T7「给足」）
-constexpr int kReadyTimeoutMs = 120000;
-constexpr int kReadyIntervalMs = 200;
+/// 后端就绪轮询：100 次 x 100ms（本机 loopback 拒连是即时的，正常 1~2 次命中）
+constexpr int kBackendReadyAttempts = 100;
+constexpr int kBackendReadyIntervalMs = 100;
+/// 后端退出确认轮询：/health 消失 10s 上限；注册表 jit 条目清理 15s 上限
+constexpr int kBackendStopHealthAttempts = 100;
+constexpr int kBackendStopRegistryAttempts = 150;
+constexpr int kPollIntervalMs = 100;
 
-// 交互循环的流超时（kStreamTimeoutMs）、连续失败提示阈值（kErrorHintThreshold）
-// 与请求体构造（build_stream_body）随循环一起搬到了 roles/run_chat.cpp。
+/// RunRegistry 里是否还有后端 jit 会话条目（条目在 llama 停止之后才被移除，
+/// 故条目清空即证明后端退出链已把 llama 收掉；只读查询，绝不删除任何条目）
+bool has_v1_jit_entries(const fs::path& exe_dir) {
+    RunRegistry reg(exe_dir / "run_registry.json");
+    for (const RunRegistryEntry& entry : reg.list_all()) {
+        if (entry.note == "v1-jit-session") {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 停掉本会话亲自拉起的后端（复用的实例绝不碰）。
+ *
+ * 只走 POST /admin/shutdown（Bearer ctl 令牌，与 --stop 同一端点），随后轮询
+ * /health 确认退出，再等 RunRegistry 的 jit 条目清空（后端退出链在 http 停止
+ * 之后才卸载 llama 并删条目）。任何一步失败只打印提示，绝不按端口扫杀进程（C6）。
+ */
+void stop_spawned_backend(uint16_t port, const std::string& token,
+                          const fs::path& exe_dir) {
+    if (port == 0) {
+        return;
+    }
+    if (token.empty()) {
+        std::cerr << "[停机] 取不到 ctl 令牌，本会话拉起的后端未停（可执行 ling_shu --stop）"
+                  << std::endl;
+        return;
+    }
+    int http_status = 0;
+    std::string error;
+    if (!request_shutdown(port, token, http_status, error)) {
+        std::cerr << "[停机] 后端停机请求失败：" << error << std::endl;
+        return;
+    }
+    if (http_status != 200) {
+        std::cerr << "[停机] 后端停机请求被拒（HTTP " << http_status
+                  << "），可执行 ling_shu --stop 重试" << std::endl;
+        return;
+    }
+
+    bool health_gone = false;
+    for (int i = 0; i < kBackendStopHealthAttempts; ++i) {
+        if (probe_health(port, 300).result != health_probe_result::healthy) {
+            health_gone = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
+    }
+    if (!health_gone) {
+        std::cerr << "[停机] 后端仍在响应 /health，未确认退出（可执行 ling_shu --stop 重试）"
+                  << std::endl;
+        return;
+    }
+
+    bool registry_clean = false;
+    for (int i = 0; i < kBackendStopRegistryAttempts; ++i) {
+        if (!has_v1_jit_entries(exe_dir)) {
+            registry_clean = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kPollIntervalMs));
+    }
+    if (!registry_clean) {
+        std::cerr << "[停机] 后端已退出，但 run_registry.json 仍有 v1 会话条目"
+                  << "（可检查注册表或执行 ling_shu --stop）" << std::endl;
+        return;
+    }
+    std::cout << "[停机] 本会话拉起的灵枢后端已退出（llama 与注册表条目已清理）" << std::endl;
+}
 
 }  // namespace
 
@@ -119,195 +197,112 @@ int run_session(const CliOptions& opts) {
     const std::map<std::string, std::string> params =
         load_runtime_params(exe_dir, param_warnings);
 
-    // ---- 3) 启动计划（模型目录 + 权重 gguf + 端口 + argv 映射；纯只读）----
+    // ---- 3) 启动计划（只读前置校验：模型目录 + 权重 gguf + 固定内参）----
+    // T6：llama 端口归后端分配，这里固定传 0，不在前端占用/选择任何 llama 端口；
+    // 闸门判定也已移到后端 v1 侧（四参 predict_requirement + config 预算）。
     int plan_exit = 0;
     std::string plan_error;
     const RunLaunchPlan plan = build_run_launch_plan(model_name, cfg.models_dir, params,
-                                                     opts.port, plan_exit, plan_error);
+                                                     0, plan_exit, plan_error,
+                                                     cfg.context_budget_tokens);
     if (plan_exit != 0) {
         std::cerr << plan_error << std::endl;
         return plan_exit;
     }
 
-    // ---- 4) llama-server 可执行文件（不存在只提示，绝不自动安装）----
-    const fs::path server_exe = exe_dir / "bin" / "llama-server.exe";
-    std::error_code ec;
-    if (!fs::is_regular_file(server_exe, ec) || ec) {
-        std::cerr << "未安装 llama-server，请先执行：ling_shu --install llama" << std::endl;
-        std::cerr << "（期望路径：" << to_utf8(server_exe) << "）" << std::endl;
-        return 1;
-    }
-
-    // ---- 5) 资源闸门：predict_requirement + try_acquire ----
-    // 口径与后端 /api/resource/query 完全一致：传模型目录（resource_api.cpp:256-259）
-    std::string predict_error;
-    const ResourceRequirement requirement =
-        predict_requirement(plan.model_dir, params, predict_error);
-    if (!requirement.input_valid) {
-        std::cerr << "资源闸门：模型路径无效（"
-                  << (predict_error.empty() ? requirement.note : predict_error) << "）"
-                  << std::endl;
-        return gate_exit_code(GateStatus::invalid_input);  // 2
-    }
-
-    const GateDecision decision = try_acquire(requirement);
-    if (decision.status != GateStatus::ok) {
-        std::cerr << "资源闸门拒绝加载：" << decision.reason << std::endl;
-        if (!decision.detail.empty()) {
-            std::cerr << "  明细：" << decision.detail << std::endl;
-        }
-        if (!requirement.note.empty()) {
-            std::cerr << "  预测说明：" << requirement.note << std::endl;
-        }
-        return gate_exit_code(decision.status);  // 1 / 2 / 3
-    }
-    const bool gate_acquired = true;
-    if (decision.degraded) {
-        std::cout << "[闸门] 降级放行：" << decision.reason << std::endl;
-    }
-
-    // ---- 6) 拉起 llama-server ----
-    comm::llama::LlamaServer srv;
-    comm::llama::ServerConfig sc;
-    sc.executable_path = to_utf8(server_exe);
-    sc.model_path = plan.gguf_path;
-    sc.host = "127.0.0.1";
-    sc.port = static_cast<std::uint16_t>(plan.llama_port);
-    sc.extra_args = plan.extra_args;
-    sc.shutdown_path = "";  // C5：主线无 shutdown 端点，stop() 走强杀兜底
-    sc.ready_timeout_ms = kReadyTimeoutMs;
-    sc.ready_interval_ms = kReadyIntervalMs;
-    sc.stop_grace_ms = 3000;
-
-    bool registry_registered = false;
-    std::string run_token;
-    RunRegistry reg(exe_dir / "run_registry.json");
-
-    // 启动期清理历史死条目：外部强杀或崩溃的旧 --run 进程不会走 cleanup，
-    // 注册表可能残留已退出进程的 token/PID。只删"确认已死"的条目、绝不 kill
-    // 任何进程（C6）；注册本会话新条目之前做一次，避免新旧条目混淆。
-    {
-        std::string prune_error;
-        const int pruned = reg.prune_dead_entries({}, &prune_error);
-        if (pruned > 0) {
-            std::cout << "[注册表] 已清理 " << pruned << " 条失效会话记录" << std::endl;
-        }
-        if (!prune_error.empty()) {
-            std::cerr << "[注册表] 清理失效会话记录失败：" << prune_error << std::endl;
-        }
-    }
-
-    // 统一收尾：停进程 -> 清注册表 -> 释放闸门记账（幂等，所有退出路径共用）
-    bool cleaned_up = false;  // 幂等标志：显式 cleanup 与 RAII guard 只允许生效一次
+    // ---- 收尾接线（在拉起后端之前武装：异常路径也要停掉自启实例）----
+    uint16_t backend_port = 0;
+    bool spawned_backend = false;  // 只有本进程亲自拉起的后端才由本会话停机
+    std::string ctl_token;         // ctl 会话令牌（C11，与任务 token 分离）
+    bool cleaned_up = false;       // 幂等标志：显式 cleanup 与 RAII guard 只生效一次
     const auto cleanup = [&](const char* reason) {
         if (cleaned_up) return;
         cleaned_up = true;
-        // 6a) 停 llama-server（未 start 时 stop() 返回 invalid_state，忽略）
-        if (srv.state() != comm::llama::ServerState::idle) {
-            const auto stopped = srv.stop();
-            if (stopped.ok()) {
-                std::cout << "[停机] llama-server 已停止（"
-                          << (stopped.value().graceful ? "优雅" : "强制兜底")
-                          << (stopped.value().was_running ? "" : "，进程已自行退出") << "）"
-                          << std::endl;
-            } else {
-                std::cerr << "[停机] 停止 llama-server 失败：" << stopped.error_string()
-                          << std::endl;
-            }
-        }
-        // 6b) 清运行注册表（失败只提示，不影响退出码）
-        if (registry_registered && !run_token.empty()) {
-            std::string remove_error;
-            if (!reg.remove_by_token(run_token, remove_error)) {
-                std::cerr << "[注册表] 清理会话记录失败：" << remove_error << std::endl;
-            }
-        }
-        // 6c) 释放闸门记账
-        if (gate_acquired) {
-            release(requirement);
+        if (spawned_backend) {
+            stop_spawned_backend(backend_port, ctl_token, exe_dir);
         }
         if (reason != nullptr && reason[0] != '\0') {
             std::cout << reason << std::endl;
         }
     };
-
-    // ---- 6) 拉起 + 登记 + 就绪（任何栈展开路径都必须走到 cleanup）----
-    // RAII 守卫在 start() 之前武装：即便后续某处抛出非 std::exception 的异常、
-    // 被 main.cpp 的 catch (...) 吞掉，本守卫的析构也会执行 cleanup()，
-    // 保证 stop / remove_by_token / release 三条收尾都跑到（T7 遗留项③）。
+    // RAII 守卫：即便后续某处抛出非 std::exception 异常、被 main.cpp 的
+    // catch (...) 吞掉，析构也会执行 cleanup() 停掉自启后端（T7 遗留项③同构）。
     CleanupGuard cleanup_guard([&]() { cleanup(""); });
 
-    // 强杀兜底（T11）：Windows Job Object 收管本次启动的 llama-server。正常退出
-    // 走 cleanup()（srv.stop）；外部 Stop-Process -Force 或异常崩溃时栈不展开、
-    // cleanup 不执行，OS 会在最后一个 Job 句柄关闭时按 KILL_ON_JOB_CLOSE 自动
-    // 终止收管的子进程，避免留下孤儿 llama-server。只对本次 srv 亲自启动的
-    // 进程 assign，绝不扫描/收管 8765/8081/8082 用户自有实例（C6）。
-    // 创建/收管失败都只打日志，回退到原有 cleanup 强杀路径，不影响会话功能。
-    JobObjectGuard job_guard;
-    const bool job_created = job_guard.create();
-    if (!job_created) {
-        std::cerr << "[进程守护] 创建 Job Object 失败：" << job_guard.error()
-                  << "；强杀场景回退到原 cleanup 兜底" << std::endl;
-    }
+    // ---- 4) 后端：复用 lingshu.ctl 记录的实例，否则重入自身 --server 拉起 ----
+    CtlInfo ctl;
+    std::string ctl_error;
+    const bool ctl_ok = ctl_usable(exe_dir, 0, ctl, ctl_error);
+    const bool explicit_port = opts.port >= 1 && opts.port <= 65535;
 
-    const auto started = srv.start(sc);
-    if (!started.ok()) {
-        std::cerr << "拉起 llama-server 失败：" << started.error_string() << std::endl;
-        std::cerr << "  可执行文件：" << sc.executable_path << std::endl;
-        cleanup("");
-        return 3;
-    }
-
-    // start() 已返回成功，原生进程 HANDLE 在进程存续期有效：立即 assign，
-    // 不经过 OpenProcess，既无 PID 复用竞态，也不会误收管外部进程（C6）。
-    if (job_created) {
-        std::string assign_error;
-        if (!job_guard.assign(srv.native_process_handle(), &assign_error)) {
-            std::cerr << "[进程守护] 收管 llama-server 失败：" << assign_error
-                      << "；强杀场景回退到原 cleanup 兜底" << std::endl;
+    if (ctl_ok && ctl.port > 0) {
+        // 单实例只观测不杀（与 --stop / 启动器同口径）：已有活实例一律复用
+        backend_port = ctl.port;
+        if (explicit_port && opts.port != static_cast<int>(backend_port)) {
+            std::cout << "[后端] 已有灵枢后端运行于 127.0.0.1:" << backend_port
+                      << "，复用该实例（--port " << opts.port << " 被忽略）" << std::endl;
+        }
+        const health_probe_report existing = probe_health(backend_port, 800);
+        if (existing.result != health_probe_result::healthy) {
+            std::cerr << "灵枢后端未就绪（lingshu.ctl 记录 PID " << ctl.pid
+                      << " 存活但 /health 无响应：" << existing.detail << "）" << std::endl;
+            std::cerr << "可执行 ling_shu --stop 清理残留实例后重试" << std::endl;
+            cleanup("");
+            return 3;
+        }
+        std::cout << "[后端] 复用已在运行的灵枢后端：http://127.0.0.1:" << backend_port
+                  << std::endl;
+    } else {
+        backend_port = explicit_port ? static_cast<uint16_t>(opts.port)
+                                     : launcher_resolve_port(false, 0, cfg.port);
+        const health_probe_report probe = probe_health(backend_port, 800);
+        if (probe.result == health_probe_result::healthy) {
+            // 端口上有健康后端但 ctl 不可用（并发实例或 ctl 被删）：复用且不接管
+            std::cout << "[后端] 复用端口 " << backend_port
+                      << " 上的灵枢后端（lingshu.ctl 不可用：" << ctl_error << "）"
+                      << std::endl;
+        } else {
+            std::string spawn_error;
+            if (!spawn_self_server(backend_port, spawn_error)) {
+                std::cerr << "灵枢后端拉起失败：" << spawn_error << std::endl;
+                cleanup("");
+                return 3;
+            }
+            spawned_backend = true;
+            std::string ready_detail;
+            if (!wait_until_ready(backend_port, kBackendReadyAttempts,
+                                  kBackendReadyIntervalMs, ready_detail)) {
+                std::cerr << "灵枢后端就绪等待失败：" << ready_detail << std::endl;
+                cleanup("");  // 自启实例未就绪也收掉，不留残进程
+                return 3;
+            }
+            std::cout << "[后端] 灵枢后端已就绪（本会话拉起）：" << ready_detail << std::endl;
         }
     }
 
-    // ---- 7) 登记运行注册表（拉起成功后一次性登记，PID 直接带上）----
-    // 时机理由：PID 只有 spawn 之后才有；登记放在 wait_ready 之前，使模型加载
-    // 期间（可能数十秒）外部 /api/resource/release 就能按 token/PID 定位并强制
-    // 终止本会话（resource_api.cpp:289-375 的契约），不必等就绪。
-    RunRegistryEntry entry;
-    entry.run_token = RunRegistry::generate_run_token();
-    entry.model = model_name;
-    entry.params = params;
-    entry.pid = static_cast<std::int64_t>(srv.process_id());
-    entry.note = "run-session";
-    if (entry.run_token.empty()) {
-        std::cerr << "生成 run-token 失败，无法登记运行会话" << std::endl;
-        cleanup("");
-        return 1;
-    }
-    std::string register_error;
-    if (!reg.register_entry(entry, register_error)) {
-        std::cerr << "登记运行会话失败：" << register_error << std::endl;
-        cleanup("");
-        return 1;
-    }
-    registry_registered = true;
-    run_token = entry.run_token;
-
-    // ---- 8) 等待就绪 ----
-    const auto ready = srv.wait_ready();
-    if (!ready.ok()) {
-        std::cerr << "llama-server 未就绪：" << ready.error_string() << std::endl;
+    // ---- 5) ctl 会话令牌（v1_auth=true 时必取；取不到就明确报错，绝不绕过）----
+    CtlInfo session_ctl;
+    std::string session_ctl_error;
+    if (ctl_usable(exe_dir, backend_port, session_ctl, session_ctl_error)) {
+        ctl_token = session_ctl.token;
+    } else if (cfg.v1_auth) {
+        std::cerr << "v1_auth 已开启，但取不到 ctl 会话令牌（" << session_ctl_error
+                  << "），拒绝匿名访问 /lingshu/v1/*（鉴权不绕过）" << std::endl;
         cleanup("");
         return 3;
+    } else {
+        std::cout << "[提示] lingshu.ctl 不可用（" << session_ctl_error
+                  << "），v1_auth=false 按匿名访问后端" << std::endl;
     }
 
-    // ---- 9) Ctrl+C handler（只置位，不打印不做业务）----
+    // ---- 6) Ctrl+C handler（只置位，不打印不做业务）----
     // T8 修复（原 T7 遗留④）：handler 只把 g_run_interrupted 置位，而主线程此前
     // 阻塞在同步的 std::getline(std::cin, line) 上，标志变化不会让阻塞读返回，
-    // 按 Ctrl+C 后必须**再敲一次回车**才退出会话。
+    // 按 Ctrl+C 后必须再敲一次回车才退出会话。
     // 现在读路径换成 InterruptibleLineReader（见本文件顶部注释）：后台线程仍用
     // std::getline 读原始字节流，主线程以 50ms 粒度 wait_for 轮询标志，因此
-    // Ctrl+C 后 ~50–100ms 内 read_line 即返回 false，循环补一条中断提示后退出，
-    // 之后照常走 cleanup()（stop / remove_by_token / release 全部执行）。
+    // Ctrl+C 后 ~50-100ms 内 read_line 即返回 false，循环补一条中断提示后退出，
+    // 之后照常走 cleanup()（停自启后端）。
     // 控制台编码口径不变：仍然只读字节流、不改成 ReadConsoleW 自读一行
     // （UTF-16→UTF-8、回显、提示串时序风险大），中文输入行为与 T7 一致。
     // 自动化侧：test_lingshu_run_e2e 的 interrupt_flag_exits_immediately 覆盖
@@ -320,10 +315,12 @@ int run_session(const CliOptions& opts) {
     }
 #endif
 
-    // ---- 10) 交互循环（仿 ollama；循环体抽在 roles/run_chat.cpp，依赖注入）----
+    // ---- 7) 交互循环（仿 ollama；循环体抽在 roles/run_chat.cpp，依赖注入）----
     std::cout << "\n灵枢会话已就绪\n"
               << "  模型：" << model_name << "\n"
-              << "  llama-server：http://127.0.0.1:" << plan.llama_port << "\n"
+              << "  后端：http://127.0.0.1:" << backend_port
+              << "（POST /lingshu/v1/chat/completions 真流式）\n"
+              << "  llama-server 由后端持有，本进程只作 v1 API 客户端\n"
               << "  输入内容回车提交；exit / quit / /bye 退出（Ctrl+C 同样退出）\n"
               << std::endl;
 
@@ -337,8 +334,11 @@ int run_session(const CliOptions& opts) {
     chat_io.out = [](const std::string& text) { std::cout << text << std::flush; };
     chat_io.err = [](const std::string& text) { std::cerr << text << std::endl; };
     chat_io.interrupted = &g_run_interrupted;
-    chat_io.process_alive = [&srv]() { return srv.process_alive(); };
-    chat_io.process_exit_code = [&srv]() { return srv.process_exit_code(); };
+    // 后端存活探活（T6）：流错误后据此判定「后端已死则结束会话」；后端退出码
+    // 探活口径取不到，留空按 0 打印。
+    chat_io.process_alive = [backend_port]() {
+        return probe_health(backend_port, 400).result == health_probe_result::healthy;
+    };
     chat_io.stream_transport = comm::llama::make_stream_socket_transport();
     // T10b：读 gguf 元数据上限，推导 history 字符预算（context_length 显式设置
     // 优先，否则兜底引用模型上下文，见 runtime_params.h 的 effective_context_tokens）。
@@ -346,8 +346,8 @@ int run_session(const CliOptions& opts) {
         inspect_model_fixed_params_in_dir(model_name, plan.model_dir);
     const int effective_tokens = effective_context_tokens(params, fixed.max_context_length);
     const std::size_t history_budget_chars = history_char_budget(effective_tokens);
-    run_chat_loop(static_cast<uint16_t>(plan.llama_port), params, chat_io,
-                  history_budget_chars);
+    run_chat_loop(model_name, backend_port, params, chat_io, history_budget_chars,
+                  ctl_token);
 
 #ifdef _WIN32
     if (ctrl_registered != FALSE) {
@@ -355,15 +355,12 @@ int run_session(const CliOptions& opts) {
     }
 #endif
 
-    // ---- 11) 统一收尾 + 退出摘要 ----
-    const unsigned long exit_code = srv.process_exit_code();
+    // ---- 8) 统一收尾 + 退出摘要 ----
     cleanup("");
-    std::cout << "[退出] 会话结束：模型 " << model_name << "，llama 端口 " << plan.llama_port
-              << "，run-token 已清理，闸门记账已释放";
-    if (exit_code != 0) {
-        std::cout << "（llama-server exit_code=" << exit_code << "）";
-    }
-    std::cout << std::endl;
+    std::cout << "[退出] 会话结束：模型 " << model_name << "，后端端口 " << backend_port
+              << (spawned_backend ? "，本会话拉起的后端已停机"
+                                  : "，复用的后端保持运行")
+              << "，前端历史与会话状态已随进程释放" << std::endl;
     return 0;
 }
 

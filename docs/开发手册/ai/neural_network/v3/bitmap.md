@@ -33,10 +33,10 @@
 
 | 类型/字段 | 定义位置 | 含义 |
 |---|---|---|
-| `BitmapEntry` | include/AI/neural_network/v3/compile/exec_plan.h:77 | 单节点条目：node / space / blocks / width / cost |
-| `Bitmap` | include/AI/neural_network/v3/compile/exec_plan.h:85 | thread_budget / entries[]（与 plan.nodes 同序）/ version |
-| `thread_budget` | include/AI/neural_network/v3/compile/exec_plan.h:86 | 线程预算，clamp 到 [1,64] |
-| `version` | include/AI/neural_network/v3/compile/exec_plan.h:88 | 16 位小写 hex，文本含预算（决策 22） |
+| `BitmapEntry` | include/AI/neural_network/v3/compile/exec_plan.h:129 | 单节点条目：node / space / blocks / width / cost |
+| `Bitmap` | include/AI/neural_network/v3/compile/exec_plan.h:137 | thread_budget / entries[]（与 plan.nodes 同序）/ version |
+| `thread_budget` | include/AI/neural_network/v3/compile/exec_plan.h:138 | 线程预算，clamp 到 [1,64] |
+| `version` | include/AI/neural_network/v3/compile/exec_plan.h:140 | 16 位小写 hex，文本含预算（决策 22） |
 
 `BitmapEntry::space` 取自该节点输出 value 的 `BitmapSpace`（none/channel/spatial/gemm，见 [ir.md](./ir.md)）。
 
@@ -55,7 +55,7 @@
 | silu / activation / pooling / upsample / concat | 固定小常数（64/32/16） |
 | 其它 | 512 |
 
-块划分（粒度 `kGrain = 4096`，src/AI/neural_network/v3/compile/exec_plan.cpp:136 内）：
+块划分（粒度 `kGrain = 4096`，src/AI/neural_network/v3/compile/exec_plan.cpp:94 内）：
 
 ```
 blocks = clamp(ceil(cost / 4096), 1, thread_budget)
@@ -70,10 +70,10 @@ width  = blocks
 
 | 函数 | 定义位置 | 说明 |
 |---|---|---|
-| `derive_bitmap(nodes, values, budget)` | src/AI/neural_network/v3/compile/exec_plan.cpp:136 | 由计划结构重派生位图（C10 删除重建的入口） |
-| `bitmap_version_of(bm)` | src/AI/neural_network/v3/compile/exec_plan.cpp:167 | 规范化文本（含预算）→ FNV-1a64 hex |
+| `derive_bitmap(nodes, values, budget)` | src/AI/neural_network/v3/compile/exec_plan.cpp:147 | 由计划结构重派生位图（C10 删除重建的入口） |
+| `bitmap_version_of(bm)` | src/AI/neural_network/v3/compile/exec_plan.cpp:178 | 规范化文本（含预算）→ FNV-1a64 hex |
 
-编译期在 P5 调用一次（src/AI/neural_network/v3/compile/compile.cpp:866），随后 P6 直接把 entries 抄进 `plan.schedule`（include/AI/neural_network/v3/compile/exec_plan.h:92 的 `ScheduleEntry`）。
+编译期在 P5 调用一次（src/AI/neural_network/v3/compile/compile.cpp:895），随后 P6 直接把 entries 抄进 `plan.schedule`（include/AI/neural_network/v3/compile/exec_plan.h:144 的 `ScheduleEntry`）。
 
 ## 5. 重建与预算区分口径
 

@@ -262,6 +262,16 @@ public:
                                      uint16_t port = 11312);
 
     /**
+     * @brief 启用组播发现并指定出口/入组接口
+     *
+     * 重载而非改签名：既有调用点保持原语义（不限定网卡，走内核选路）。
+     * @param iface_ip 接口地址（点分十进制）；传 127.0.0.1 可把发现链路
+     *                 限定在本机，跨机发现随之不可用
+     */
+    void enable_multicast_discovery(const std::string& group, uint16_t port,
+                                    const std::string& iface_ip);
+
+    /**
      * @brief 发现局域网内的其他节点
      * @param timeout_ms 发现超时（毫秒）
      * @return 发现的节点列表
@@ -284,6 +294,16 @@ public:
      * @return 是否成功（网络子系统未初始化 / socket 绑定失败 → false）
      */
     bool enable_udp_mcast(const std::string& group, uint16_t port);
+
+    /**
+     * @brief 启用 UDP 组播载荷传输并指定出口/入组接口
+     *
+     * 重载而非改签名：既有调用点保持原语义（不限定网卡，走内核选路）。
+     * @param iface_ip 接口地址（点分十进制）；传 127.0.0.1 可把载荷链路
+     *                 限定在本机，跨机收流随之不可用
+     */
+    bool enable_udp_mcast(const std::string& group, uint16_t port,
+                          const std::string& iface_ip);
 
     /// 组播载荷 transport（未启用返回 nullptr）
     std::shared_ptr<transport> get_mcast_transport() const;

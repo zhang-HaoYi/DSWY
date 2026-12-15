@@ -121,12 +121,15 @@ assertion_result expect_ne_impl(const std::string& expr1, const std::string& exp
 assertion_result expect_lt_impl(const std::string& expr1, const std::string& expr2,
                                 const std::string& actual1, const std::string& actual2,
                                 const char* file, int line) {
-    if (actual1 < actual2) {
-        return assertion_result{true, "", ""};
-    }
-    // 字符串比较不满足时，尝试数值回退比较
+    // 两边都能解析成数值时，必须走数值比较；绝不能再回退字典序。
+    // 反例：DEBUG_EXPECT_LT(120004, 5000) 按字符串比较是 "120004" < "5000" → '1'<'5' → 真，
+    // 会把「等满 120s 超时」误判成通过。字符串比较只在至少一边不是数值时才有意义。
     double v1 = 0.0, v2 = 0.0;
-    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2) && v1 < v2) {
+    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2)) {
+        if (v1 < v2) {
+            return assertion_result{true, "", ""};
+        }
+    } else if (actual1 < actual2) {
         return assertion_result{true, "", ""};
     }
     std::ostringstream oss;
@@ -138,11 +141,12 @@ assertion_result expect_lt_impl(const std::string& expr1, const std::string& exp
 assertion_result expect_le_impl(const std::string& expr1, const std::string& expr2,
                                 const std::string& actual1, const std::string& actual2,
                                 const char* file, int line) {
-    if (actual1 <= actual2) {
-        return assertion_result{true, "", ""};
-    }
     double v1 = 0.0, v2 = 0.0;
-    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2) && v1 <= v2) {
+    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2)) {
+        if (v1 <= v2) {
+            return assertion_result{true, "", ""};
+        }
+    } else if (actual1 <= actual2) {
         return assertion_result{true, "", ""};
     }
     std::ostringstream oss;
@@ -154,11 +158,12 @@ assertion_result expect_le_impl(const std::string& expr1, const std::string& exp
 assertion_result expect_gt_impl(const std::string& expr1, const std::string& expr2,
                                 const std::string& actual1, const std::string& actual2,
                                 const char* file, int line) {
-    if (actual1 > actual2) {
-        return assertion_result{true, "", ""};
-    }
     double v1 = 0.0, v2 = 0.0;
-    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2) && v1 > v2) {
+    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2)) {
+        if (v1 > v2) {
+            return assertion_result{true, "", ""};
+        }
+    } else if (actual1 > actual2) {
         return assertion_result{true, "", ""};
     }
     std::ostringstream oss;
@@ -170,11 +175,12 @@ assertion_result expect_gt_impl(const std::string& expr1, const std::string& exp
 assertion_result expect_ge_impl(const std::string& expr1, const std::string& expr2,
                                 const std::string& actual1, const std::string& actual2,
                                 const char* file, int line) {
-    if (actual1 >= actual2) {
-        return assertion_result{true, "", ""};
-    }
     double v1 = 0.0, v2 = 0.0;
-    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2) && v1 >= v2) {
+    if (try_parse_double(actual1, v1) && try_parse_double(actual2, v2)) {
+        if (v1 >= v2) {
+            return assertion_result{true, "", ""};
+        }
+    } else if (actual1 >= actual2) {
         return assertion_result{true, "", ""};
     }
     std::ostringstream oss;

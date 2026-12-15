@@ -52,7 +52,10 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | runtime | 4 | 4 | 4 |
 | training | 12 | 8 | 12 |
 | versioning | 10 | 9 | 9 |
-| 合计 | 106 | 68 | 103 |
+| v3（`v3/` 子目录，头文件在 include/AI/neural_network/v3/） | 41 | 39 | 17 |
+| 合计 | 147 | 107 | 120 |
+
+> 口径注：`v3` 行按 `include/AI/neural_network/v3/`（41 个 `.h`）与 `src/AI/neural_network/v3/`（39 个 `.cpp`）物理清点，`v3/` 手册 17 页；其余各行沿用原统计。
 
 ### 表 2：模块与手册对照（手册即导航）
 
@@ -163,6 +166,13 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | versioning/onnx | graph_ir | graph_ir.h + .cpp | [onnx_export.md](./versioning/onnx/onnx_export.md) |
 | versioning/onnx | standard_exporter | standard_exporter.h + .cpp | [onnx_export.md](./versioning/onnx/onnx_export.md) |
 | versioning/onnx | ultralytics_recognizer | ultralytics_recognizer.h + .cpp | [onnx_recognizer.md](./versioning/onnx/onnx_recognizer.md) |
+| v3 | v3/compile | compile/compile.h + .cpp | [v3/compile.md](./v3/compile.md) |
+| v3 | v3/exec_plan | compile/exec_plan.h + .cpp | [v3/exec_plan.md](./v3/exec_plan.md) |
+| v3 | v3/run/executor | run/executor.h + .cpp | [v3/executor.md](./v3/executor.md) |
+| v3 | v3/run/gpu_executor | run/gpu_executor.h + .cpp | [v3/gpu_backend.md](./v3/gpu_backend.md) |
+| v3 | v3/run/processors | run/processors/** | [v3/postprocess.md](./v3/postprocess.md) |
+
+v3 其余 12 页见 `v3/` 目录：[acceptance.md](./v3/acceptance.md) / [parity.md](./v3/parity.md) / [ir.md](./v3/ir.md) / [bitmap.md](./v3/bitmap.md) / [memory_plan.md](./v3/memory_plan.md) / [frontend_json.md](./v3/frontend_json.md) / [frontend_onnx.md](./v3/frontend_onnx.md) / [multitask.md](./v3/multitask.md) / [train.md](./v3/train.md) / [data.md](./v3/data.md) / [registry.md](./v3/registry.md) / [demo.md](./v3/demo.md)。
 
 特殊配对：core/operator.md 同时覆盖 `src/core/operator_base.cpp`；compute/compute_context.md 同时覆盖 `src/compute/compute_context_vram.cpp`。
 
@@ -353,3 +363,4 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 - 2026-11-01 ONNX 协议补全：新增 `versioning/onnx/onnx_export.md`（标准算子图双形态导出，覆盖 `graph_ir` + `standard_exporter` 两个模块），`versioning/checkpoint_io.md` 增补 §3.2 双形态字段、§3.4 metadata 键 `mylib_standard_form`、§5.7 双形态导出。**表 1 与表 2 的计数已按 `include/` `src/` `docs/开发手册/ai/neural_network/` 三处实际文件重新核对**：versioning 行 7/6/7 → 9/8/8，合计 97/60/96 → 99/62/97（表 2 数据行 96 → 98）。口径不变：`.cpp` 列只计被 CMake 收录的实现文件，故 `src/AI/neural_network/operators/operator_registry.cpp`（旧 API 遗留、未收录）不计入——这是表 1 里 operators 行 17 与物理文件数 18 的既有差异，非本次改动引入。
 - 2026-11-01（T3）标准图反向识别：新增 `versioning/onnx/onnx_recognizer.md`（覆盖 `ultralytics_recognizer` 模块：识别规则、与导出侧的对称性、支持面、错误码、skip 语义），`ultralytics_model_loading.md` 增补 §10「库内直读」并更新开头两条路径说明与 §9 源码索引。**表 1 与表 2 计数按实际文件重新盘点**：versioning 行 9/8/8 → 10/9/9，合计 99/62/97 → 100/63/98（表 2 数据行 98 → 99）；§3 文件引入树补 `ultralytics_recognizer.h`，§6 速查表补「标准算子图反向识别」一行。口径不变（`.cpp` 只计 CMake 收录文件）。
 - 2026-11-03（T4c）算子内并行宽度决策器：新增 `core/intraop_scheduler.md`（覆盖 `intraop_scheduler` 模块：决策模型公式、四个滑窗、常量与理由、拒绝原因表、帧上下文自动注入、`MYLIB_INTRAOP_TUNE` 标定、16/32 线程与异构核行为、本轮实测验证结论）。**表 1 与表 2 计数按 `include/`、`src/`、`docs/开发手册/ai/neural_network/` 三处物理清点**：core 行 12/4/12 → 13/5/13，合计 105/67/102 → 106/68/103；§3 引入树 core 行补 `intraop_parallel.h`（T4b 漏记）与 `intraop_scheduler.h`；`operators/{conv2d,pooling,concat}_operator.md` 的静态阈值章节改写为决策器（三处 `k*MinElemsPerBlock` 常量已从源码删除）。口径不变（`.cpp` 只计 CMake 收录文件）。
+- 2026-12（V3 执行器性能专项收尾，T8 docs-sync）：v3 手册补 **compute_context 世代 API（`generation()` / `advance_generation_for_test()`，一次 `shutdown`→`initialize` 跨两个世代）**、**ConvBnSiLU 折权缓存的世代入键与失效语义**、**cbs fp16 存储核（路线 A）的着色器常量与流程**、**BN 推理归一化循环重写的位级口径**、**conv 算子内并行十六列对齐的「83 更松 / 49 更紧」方向性**、**融合 arm 与 GPU 整网对拍的挂账 + 单次豁免口径**，并把 T5 旧性能数字统一标为历史值。**表 1 与表 2 补 v3 行**：v3 按 `include/AI/neural_network/v3/`（41 个 `.h`）与 `src/AI/neural_network/v3/`（39 个 `.cpp`）物理清点、`v3/` 手册 17 页，合计 106/68/103 → **147/107/120**（表 2 补 5 行导航 + 12 页索引）。口径不变（`.cpp` 只计 CMake 收录文件）。

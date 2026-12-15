@@ -51,7 +51,11 @@
 //   ②a 池任务上下文（in_pool_task）⇒ blocks=1、reject=in_pool_task（第一道闸，
 //       不读窗不比收益；调用方回原单线程路径）——见文件头硬约束 1
 //   load_effective = (瞬时 >= 均值) ? ceil(均值) : 瞬时   ← 削减求稳 / 恢复求快
-//   width_budget   = clamp(池线程数 − load_effective, 1, hint)
+//   width_budget   = clamp((池线程数 − load_effective) / max(1, 在途帧数), 1, hint)
+//                    ↑ T2 扩围：差额按「在途帧数」分摊，防止多帧各自吃掉全部余额。
+//                      max(1, …) 是 C1 的保命机制：V1 的 worker 从未注入帧上下文
+//                      （frame_context_inflight() == 0）⇒ 除数为 1，预算与 T2 之前
+//                      逐字相同（见 .cpp decide_intraop ③ 的注释）。
 //   serial_ns      = work_units × unit_cost_ns[kind]        ← 预计单线程耗时
 //   grain_blocks   = floor(serial_ns / kMinBlockWorkNs)     ← 每块至少这么多工作量
 //   blocks         = min(grain_blocks, width_budget, hint, total_units)
@@ -91,7 +95,7 @@ namespace AI::neural_network::core {
 struct intraop_work_desc {
     intraop_op_kind kind = intraop_op_kind::conv2d;
     long long work_units = 0;   ///< 归一化工作量（口径见文件头；<=0 ⇒ 拒绝）
-    long long total_units = 0;  ///< 可切分工作单元数（conv2d=行单元 N*Hout、
+    long long total_units = 0;  ///< 可切分工作单元数（conv2d=列单元 N·(ntiles+tail)、
                                 ///< pooling=输出行 N*C*out_h、concat=输出行）
     int hint = 0;               ///< 调用方声明的并行宽度上限（num_subtasks）
 };
@@ -135,6 +139,13 @@ struct intraop_decision {
     double load_mean = 0.0;                  ///< 负载滑窗均值
     double load_effective = 0.0;             ///< 削减求稳 / 恢复求快后的有效负载
     int width_budget = 1;                    ///< 负载允许的宽度预算
+    int inflight_frames = 0;                 ///< 本次决策时的在途帧数（**含自己**；T2 超订防线
+                                             ///< 的除数。V1 worker 从未注入帧上下文 ⇒ 恒 0）
+    int reserved_blocks = 0;                 ///< 决策器已**原子预留**的在飞块数（T2）。
+                                             ///< 0 = 本次决策不并行 / 没拿到额度（退回单线程）。
+                                             ///< `blocks` 按实际拿到的额度收缩（见 .cpp ⑦ 硬门）
+    bool load_measured = false;              ///< ③ 负载段是否执行过（早期拒绝档不执行 ⇒ 不压
+                                             ///< load_effective 滑窗，避免结构性 0 拉低均值）
 
     // 预计收益（纳秒）
     double unit_cost_ns = 0.0;               ///< 采用的单位工作量耗时（滑窗均值或引导常量）
@@ -146,7 +157,16 @@ struct intraop_decision {
 };
 
 // 只读决策：读滑窗与线程局部上下文，不写任何统计、不加样本（可反复调用，结果稳定）。
-intraop_decision decide_intraop(const intraop_work_desc& desc);
+//
+// @param reserve_quota  T8/S1-b：是否在判定并行后**原子预留**在飞块额度（⑦ 硬门）。
+//         缺省 true = 历史上唯一的语义（同步执行器 `run_intraop_decided` 依赖它）。
+//         false 供 **continuation 执行器**用：那条路径的额度由
+//         `core::acquire_continuation_blocks`（弹性份额 + 便宜的总量闸）统一发放，
+//         若这里也去 `reserve_inflight_blocks`，两套账会互相挤占同一批池线程。
+//         语义边界：false 只跳过 ⑦ 的**记账动作**，①②③④⑤⑥ 全部闸门一字不改地照跑
+//         ⇒ 决策本身的判据不变，调用方拿到的 `blocks` 是「建议值」，
+//         `reserved_blocks` 恒 0（收妥方无需回收，也不会触发下溢断言）。
+intraop_decision decide_intraop(const intraop_work_desc& desc, bool reserve_quota = true);
 
 // 拒绝路径记账：算子判定「不并行」后走自己的单线程路径时调用一次
 // （只记决策 / 拒绝原因分布 / 负载样本，不执行任何块体）。
@@ -240,9 +260,42 @@ struct intraop_sched_stats {
     // 拒绝原因分布（索引 = intraop_reject）
     uint64_t reject_reason[static_cast<size_t>(intraop_reject::kinds)] = {};
 
+    // ── 归属辨清（A3，**纯观测**：只加计数，不改任何决策判据）────────────────
+    // 问题：`reject_reason[grain]=252` 这类总数说不出「是哪个算子产生的」。`decisions`
+    // 与 `reject_reason` 都是**按原因**的一维账，而同一个原因可以由 conv2d / pooling /
+    // concat 三类算子中的任意一类贡献 —— 于是归因只能靠推理争论。
+    //
+    // 这里把同一批拒绝**再按算子种类切一刀**，形成 [原因][种类] 矩阵：行 = 拒绝原因
+    // （与 `reject_reason` 同一枚举、同一顺序），列 = 算子种类（与 `intraop_op_kind`
+    // 同序：conv2d / pooling / concat）。
+    //
+    // 记账口径（与 `reject_reason` **严格同源**，同一处代码同一条件内累加，不另立判据）：
+    //   · `reject_reason[r]` 与 `reject_reason_by_kind[r][k]` 在 `note_locked` 的
+    //     `!d.parallel()` 分支里成对 `+= 1`；块执行器退化（`rejected_degraded`）那一处
+    //     同样成对累加。
+    //   ⇒ 对任意原因 r：`Σ_k reject_reason_by_kind[r][k] == reject_reason[r]`
+    //     （除 `rejected_degraded` 之外，二者完全一致；这一点让矩阵可自证无漏记）。
+    uint64_t reject_reason_by_kind[static_cast<size_t>(intraop_reject::kinds)]
+                                  [static_cast<size_t>(intraop_op_kind::kinds)] = {};
+
+    // 决策次数按算子种类分解（同一口径：`Σ_k decisions_by_kind[k] == decisions`）。
+    // 用途：回答「每帧 18 次决策分别由哪类算子贡献」——只看 `decisions` 总数无法拆开，
+    // 而「conv2d 若干次 / pooling 若干次 / concat 若干次」正是归属争议的原始问题。
+    uint64_t decisions_by_kind[static_cast<size_t>(intraop_op_kind::kinds)] = {};
+
     // 块数
     uint64_t peak_blocks = 0;        ///< chosen_blocks 峰值
     uint64_t peak_width_budget = 0;  ///< 负载预算峰值（观测「负载真的把它压下来了」）
+    /// T2 扩围：**在飞块数峰值**（决策前预留 + 执行期补差额共同维护的
+    /// `g_inflight_blocks` 峰值）。这是 C6「宽度解耦后不得超订」的真判据：
+    ///   `peak_inflight_blocks <= cap` 才算没超订，其中 **cap = 池线程数 − 1**
+    ///   （块 0 由调用线程跑、不占池线程；硬门 `reserve_inflight_blocks` 用的就是这个 cap）。
+    /// ⚠ **不要用 `<= pool_threads()` 当判据**：cap 比它小 1 ⇒ 峰值结构性
+    /// `≤ threads−1 < threads`，用池线程数作分母的指示器**永不报警**（T2 质量轮 P1-2
+    /// 实测的结构性恒 0 缺陷，bench 侧已改判 `peak > cap`）。
+    /// 与 `peak_blocks` 的区别：后者只是**单次决策**给出的块数峰值，只能证明「被 hint
+    /// 截断」，证明不了「多帧叠加后的总在飞块数是否溢出池线程数」。
+    uint64_t peak_inflight_blocks = 0;
 
     // 滑窗（决策依据）
     double unit_cost_ns[static_cast<size_t>(intraop_op_kind::kinds)] = {};
@@ -252,6 +305,18 @@ struct intraop_sched_stats {
     double load_mean = 0.0;
     int load_instant = 0;
     uint64_t load_samples = 0;
+    /// T2 扩围：load_effective 的聚合字段（T1 曾按裁决声明「不可得」并推迟到此处）。
+    /// 独立滑窗（**不与 load 窗混用**，load_mean 的滑窗尾值语义保持不变）：
+    ///   只收「③ 负载段真的执行过」的决策；早期拒绝档（hint_off / grain / in_pool_task /
+    ///   env_off / pool_uninit）不压样本，否则结构性 0 会把均值拉成无意义值。
+    double load_effective_mean = 0.0;   ///< 有效负载均值（独立滑窗，长度同为 window_size）
+    double load_effective_peak = 0.0;   ///< 有效负载峰值
+    uint64_t load_effective_samples = 0;
+    /// 按在途上下文分档的负载峰值与样本数（bucket = min(在途帧数, 3)；
+    /// 0 档 = 无帧上下文：V1 worker / 测试 / 打印线程；1/2/3+ 档 = V2 在途帧数）。
+    /// 回答「负载是否真的随在途帧数上升」——T6 判 C6 的分档依据。
+    double load_peak_by_inflight[4] = {};
+    uint64_t load_samples_by_inflight[4] = {};
     double speedup_mean[static_cast<size_t>(intraop_op_kind::kinds)] = {};  ///< 实测加速比均值
     uint64_t speedup_samples = 0;   ///< 总加速比样本数
 
@@ -268,6 +333,20 @@ intraop_sched_stats get_intraop_sched_stats();
 
 // 清空统计**与三个滑窗**（测试要求可确定复现；运行期不用调）
 void reset_intraop_sched_stats();
+
+// ==============================================================================
+// 在飞块数（T8 / S1-b 新增的只读出口）
+// ==============================================================================
+// 返回 `g_inflight_blocks`：**同步**块执行器（`intraop_parallel.h` 的 `run_intraop_blocks`）
+// 里「已被 `reserve_inflight_blocks` 原子预留、尚未回收」的块数。
+//
+// 为什么需要它：T8 的 continuation 执行器（`intraop_continuation.h`）有自己的在飞块账
+// （`g_cont_inflight`），而 V2 一帧里两条路径**同时存在** —— 叶子 conv2d 走上游的异步
+// 执行器、复合算子（c2f/sppf）内部的 conv 仍走本模块的同步执行器。两条路径共用同一个
+// `runtime::thread_pool`，故 continuation 的弹性份额必须把这一半占用从 `room` 里扣掉，
+// 否则「每个执行器各自 ≤ cap」加起来会超订，进而打破「恒有 worker 空闲 ⇒ 不扩容到 64
+// 线程」的结构性前提。只读、无锁（atomic_relaxed），不改变任何决策语义。
+int intraop_inflight_blocks();
 
 // ==============================================================================
 // 常量面（手册与测试共用同一份数值；只读）

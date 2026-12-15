@@ -49,6 +49,9 @@
 // T4c：帧上下文注入（intraop_frame_context_scope）——把「在途帧数 + 本轮就绪节点数」
 // 告诉算子内并行宽度决策器（core/intraop_scheduler.h）
 #include "AI/neural_network/core/intraop_scheduler.h"
+// T8 / S1-b：算子内 continuation（叶子 conv2d 的异步块执行）
+#include "AI/neural_network/core/intraop_continuation.h"
+#include "AI/neural_network/compute/dispatcher_slot_scope.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
 // T5：RHI 多槽批提交（compute_context 访问调度器/缓冲池；buffer_pool 在途帧 epoch）
 #include "AI/neural_network/compute/compute_context.h"
@@ -111,19 +114,11 @@ std::vector<std::pair<int, std::string>> ordered_deps(
     return indexed_deps;
 }
 
-// ── T5：compute_shader 帧槽 TLS 作用域（异常安全；slot<0 = 不切换，析构恒还原）──
-// 池任务（帧内 inter-op）与帧驱动线程都用它把「本帧的帧槽」绑定到当前线程，
-// 保证录制落到同一 frame_slot、is_batching/批尾账本读到本帧状态。
-struct dispatcher_slot_scope {
-    int prev;
-    explicit dispatcher_slot_scope(int slot)
-        : prev(rhi::compute_shader_dispatcher::current_slot()) {
-        if (slot >= 0) rhi::compute_shader_dispatcher::set_current_slot(slot);
-    }
-    ~dispatcher_slot_scope() { rhi::compute_shader_dispatcher::set_current_slot(prev); }
-    dispatcher_slot_scope(const dispatcher_slot_scope&) = delete;
-    dispatcher_slot_scope& operator=(const dispatcher_slot_scope&) = delete;
-};
+// ── T5：compute_shader 帧槽 TLS 作用域 —— **T8/S1-b 起提升为公共头** ──
+// 原为这里的匿名命名空间局部件；continuation 的算子内块任务同样跑在池线程上、需要同一
+// 套绑定语义 ⇒ 移到 `compute/dispatcher_slot_scope.h`，避免第二份实现漂移。
+// 语义与 T5 版逐字一致（slot<0 = 不切换，析构恒还原）。
+using compute::dispatcher_slot_scope;
 
 // ── T5：帧级 GPU 作用域（DX12）──
 // 帧入口：acquire 槽 + TLS 绑定 + 缓冲池在途帧 epoch_begin + begin_batch（每帧一次批）；
@@ -218,18 +213,39 @@ struct ParallelInferenceEngine::FrameState {
 // ==============================================================================
 
 ParallelInferenceEngine::ParallelInferenceEngine(Options opts) : opts_(opts) {
+    // T8 / S1-b 修复轮：continuation 额度账本（实例级；见头文件 quota_ledger_）
+    quota_ledger_ = std::make_shared<core::intraop_quota_ledger>();
     if (opts_.max_concurrent_frames == 0) opts_.max_concurrent_frames = 1;
     if (opts_.intraop_subtasks == 0) {
-        size_t hw = std::thread::hardware_concurrency();
-        if (hw == 0) hw = 1;
-        // 在途帧数 × 每帧宽度 ≈ 硬件并发：避免多帧各自占满全核而互相拖慢
-        const size_t per = hw / std::max<size_t>(1, opts_.max_concurrent_frames);
-        intraop_subtasks_ = (per < 1) ? 1 : per;
+        // ── T2：宽度解耦。宽度取**物理并行度**，不再除以 max_concurrent_frames ──
+        // 旧式 `hw / max_concurrent_frames`（32/4 = 8）把「每帧声明的算子内宽度」与
+        // 「同时在途的帧数」静态耦合在一起 ⇒ 每帧被永久砍到 1/4 宽度，无论实际有几个
+        // 帧在飞。窄了 4 倍的直接后果是单帧前向变慢（方案 §2 基线：V1 ≈355ms 对
+        // V2 ≈700~1200ms），而帧级并行度两者本来就相同，于是 V2 反而比 V1 慢。
+        //
+        // 解耦后的分工：
+        //   · 这里只声明**上限**（物理并行度）；「一行代码能占几条线程」交给
+        //     intraop_scheduler 的负载预算按在途帧数动态收缩（见决定器 ③ 与 T2 的
+        //     超订防线）。声明得宽 + 预算收得紧，比静态砍窄更接近最优。
+        //   · 物理并行度优先取 thread_pool 的实际 core_threads（池是本进程真正能跑起来
+        //     的线程数；demo/bench 都是 pool.init() 缺省 = hardware_concurrency()），
+        //     池未初始化时才退化到 std::thread::hardware_concurrency()。选 core_threads
+        //     的理由：声明值经 build_dag → 节点 num_subtasks → 算子内 hint 一路传下去，
+        //     最终消费它的是池；与实际池线程数对齐才不会被池截断或反过来超订。
+        size_t par = 0;
+        {
+            auto& pool = ::runtime::get_pool();
+            if (pool.is_initialized()) par = pool.core_threads();
+        }
+        if (par == 0) par = std::thread::hardware_concurrency();
+        if (par == 0) par = 1;
+        intraop_subtasks_ = par;
     } else {
         intraop_subtasks_ = opts_.intraop_subtasks;
     }
     print(MES::_inf,
-          "<ParallelInferenceEngine> V2 就绪：帧并发上限={}，算子内并行宽度={}，帧内 inter-op={}",
+          "<ParallelInferenceEngine> V2 就绪：帧并发上限={}，算子内并行宽度={}（T2：取物理并行度，"
+          "实际块数由负载预算按在途帧数收缩），帧内 inter-op={}",
           opts_.max_concurrent_frames, intraop_subtasks_,
           opts_.enable_interop ? "启用" : "关闭");
 }
@@ -246,7 +262,17 @@ ParallelInferenceEngine::ParallelInferenceEngine(const std::vector<OperatorConfi
     }
 }
 
-ParallelInferenceEngine::~ParallelInferenceEngine() = default;
+ParallelInferenceEngine::~ParallelInferenceEngine() {
+    // T8 / S1-b 修复轮：额度寿命闭合（跨配置不串味）。
+    // 正常路径下每次授予都在 `on_complete` 的 finish 之后归还 ⇒ 账本恒为空 ⇒ 本调用
+    // 无副作用。若仍有残留（违反「收妥方归还」的路径，或调用方在帧在飞时析构 ——
+    // 那本身已是未定义行为），这里把余额从**进程级**计数器结清并记一条 `_war`，
+    // 绝不让它带进下一个配置（否则新配置一上来 `room≈0` ⇒ 永不授予）。
+    if (quota_ledger_) {
+        core::close_intraop_quota_ledger(quota_ledger_);
+        quota_ledger_.reset();
+    }
+}
 
 // ==============================================================================
 // 设备下发（单线程上下文：build_dag / 改设备时）
@@ -358,14 +384,32 @@ mylib::result<void> ParallelInferenceEngine::build_dag(const NetworkConfig& conf
 // get/get_as_cpu/store/store_compute 顺序、同样的 GPU→CPU 回退判据）——这是
 // C3（≤1e-5 + 框集合一致）的实现依据。V1 是语义锚点：改这里必须同步复核 V1。
 //
+// ── T8 / S1-b：continuation 分支的位置与形态 ──────────────────────────────
+// 单输入分支（② ）里，**叶子 conv2d** 在多一条判据下改走 continuation：
+//   驱动线程只「提交块」，不干活、不等待；最后一块在池线程上触发
+//   `finish` → 交接 router → `complete_node_(executed=true)` 推进 DAG。
+// 其余全部情形（V1 形态、复合算子内部、非叶子、池任务上下文、RHI、Option 关闭）
+// 走**逐字未变**的原同步路径 ⇒ C1 是结构保证，不是纪律。
+//
+// 关键交接点（三处，都在下面标注了）：
+//   · 守卫在**并行段之前**由本线程释放（池线程解 `std::mutex` 是 UB）；
+//   · 句柄把算子缓存的所有权 **move** 走（否则另一帧会 resize 踩掉）；
+//   · 回调里用自己的 `lock_guard` **重新取**守卫做 finish —— 同线程加/解锁，
+//     锁序仍是 `op_guard → router_m`，且由「嵌套」变「先后」⇒ 不新增锁序面。
+//
 // 帧内并发安全（修复轮 v2-core-race-fix）：本函数会被驱动线程与池任务**同时**执行
-// （同一帧的不同节点），所有 router 访问都经下面的四个小闭包在 frame.router_m 内完成
+// （同一帧的不同节点），所有 router 访问都经四个小闭包在 frame.router_m 内完成
 // （锁序：op_guards_[i] → router_m，见 FrameState 的注释）。读路径一律取**值**
 // （get/get_as_cpu 的返回值、ComputeOutput 拷贝持 shared_ptr），不在锁外长期持有
 // router 内部的引用——另一个线程插入新条目会让 map 结构变化。
 // ==============================================================================
 
-mylib::result<void> ParallelInferenceEngine::run_node_(FrameState& frame, int idx) {
+mylib::result<void> ParallelInferenceEngine::run_node_(FrameState& frame, int idx,
+                                                       bool* async_started,
+                                                       int gpu_frame_slot,
+                                                       std::shared_ptr<FrameState> frame_keep) {
+    if (async_started) *async_started = false;
+
     auto& op = dag_->dag->operators[static_cast<size_t>(idx)];
     const std::string& name = dag_->dag->operator_names[static_cast<size_t>(idx)];
     const std::vector<int>& deps = dag_->deps[static_cast<size_t>(idx)];
@@ -406,14 +450,56 @@ mylib::result<void> ParallelInferenceEngine::run_node_(FrameState& frame, int id
         std::lock_guard<std::mutex> lk(frame.router_m);
         return frame.router.get_as_cpu(n);
     };
-    auto router_cpu_value = [&frame](const std::string& n) {
+    // T3：源输入的**引用出口**（替代原先的 `router_cpu_value` 值返回）。
+    // 为什么返回指针而不是引用：引用不能「出闭包」——闭包内持 router_m、出闭包即解锁，
+    // 调用方要的是**解锁后**仍可用的地址；指针把「取址在锁内、使用在锁外」这一事实写明。
+    // 存活性论证见 ① 源算子分支的注释（容器类型 + 写入时机 + 无 erase/clear）。
+    auto router_cpu_ref = [&frame](const std::string& n) -> const Tensor* {
         std::lock_guard<std::mutex> lk(frame.router_m);
-        return frame.router.get(n);   // 值拷贝：relock 后引用可能失效
+        return &frame.router.get(n);
     };
 
     // ── ① 源算子：input 已由本帧持有并存在本帧 router 的该名下 ──
+    //
+    // ── T3：本分支的输入改为**引用**（去掉 @640 输入 ≈ 4.9MB 的整体值拷贝）───────
+    // 与 V1 同形（inference_engine.cpp:320 `const Tensor& input = router.get(name)`）。
+    //
+    // 解引用安全性逐条论证（改这里前必读，结论以代码为准）：
+    // ① 容器类型：`TensorRouter::tensors_` 是 `std::map<std::string, Tensor>`
+    //    （tensor_router.h:62）——**节点式**容器，插入/删除其它键只改指针链接、
+    //    不搬动已有元素 ⇒ 指向本元素的引用/指针在插入、再平衡后**仍然有效**。
+    //    若换成 unordered_map（rehash 会搬元素）或不连续容器，本引用写法立即失效。
+    // ② 本键 `name` 的写入时机只有两处，且都不与本次使用重叠：
+    //    (a) 帧首 `run_frame_` 的 `frame->router.store(...)`（:963-964）——那时本帧
+    //        尚未派发任何节点（独占，代码注释已写明）；
+    //    (b) 本分支 forward 成功后的 `router_store(name, fwd.value())`（:518）
+    //        ——发生在 `op->forward(input)` **返回之后**，晚于引用的全部使用点。
+    //    `TensorRouter::store` 是 `tensors_[name] = t`（既有元素赋值，不重建节点）。
+    // ③ 本帧路径上**没有任何对 router 的 erase/clear**：`TensorRouter::erase_cpu` 与
+    //    `clear()` 在本文件零调用点（本文件里唯一的 `.clear()` 是 `op_guards_`、
+    //    `frame->ready`、detect 配置的列表）；它们的调用方只有训练路径
+    //    （dag_trainer.cpp）与 V1（inference_engine.cpp:258），都不碰 V2 的 FrameState router。
+    // ④ 同帧其它节点并发 `store` 别的键：只插入、不失效（见 ①）；且各节点名唯一，
+    //    不会有第二个节点写同一键。跨帧更无关——每帧各自一个 router 实例。
+    // ⑤ 名字未命中时 `get` 返回函数内 `static const Tensor empty`（tensor_router.cpp:10-17
+    //    的实现），C++11 起 magic-static 初始化线程安全 ⇒ 指针不会指向析构中的对象。
+    //
+    // ⚠ **回退条件（照此改就必须回退成值拷贝，否则是悬垂引用 UB）**：
+    //   出现以下**任一**情形 ⇒ 下方 `:502` 的 `const Tensor& input = *router_cpu_ref(name);`
+    //   必须改回 `const Tensor input = router_cpu(name);`（值拷贝；GPU 直取块读到
+    //   临时量也是安全的，V1 即此形态），或改为「锁内取引用后立即在锁内用完」：
+    //     ① `TensorRouter::tensors_` 不再是节点式 `std::map`（换成 `unordered_map` /
+    //        `flat_map` / 任何会搬动元素的容器）；
+    //     ② 帧内路径引入对 router 的 `erase_cpu` / `clear`（含任何会删除本键的实现）；
+    //     ③ 出现**第二个**写同一键的节点（本键从「一处帧首写 + 一处本分支回写」变成
+    //        「多处并发写」）。
+    //   本写法**没有运行期断言**，也刻意不加（会进热路径）：正确性完全由上面 ①–⑤ 的
+    //   **结构性前提**保证，前提一旦被改动就没有任何运行期兜底，只能靠上面这段文字
+    //   和手册 parallel_inference_engine.md §2.2.2 拦住。手册与本处必须同步修改。
+    //
+    // 因此：**无需在锁内完成 forward**（那会串行化整帧），锁只覆盖一次 find。
     if (deps.empty()) {
-        const Tensor input = router_cpu_value(name);
+        const Tensor& input = *router_cpu_ref(name);
         if (rhi && op->supports_gpu()) {
             auto ci = gpu::ComputeInput::from_cpu(input, LayoutKind::image);
             auto fwd_r = op->forward_device(ci);
@@ -465,7 +551,184 @@ mylib::result<void> ParallelInferenceEngine::run_node_(FrameState& frame, int id
                 op->type().c_str(),
                 "V2 forward: forward_device 失败 → CPU forward", fwd_r.message());
         }
+
         Tensor fwd_input = router_cpu(dep_name);
+
+        // ══════════════════════════════════════════════════════════════════════
+        // ── T8 / S1-b：continuation 入口 ──
+        // ══════════════════════════════════════════════════════════════════════
+        // 启用判据（方案 §6.6 + 修复轮用户裁定，**缺一不可**）：
+        //   enable_intraop_continuation  引擎 Option，缺省 false 灰度
+        //   !::runtime::in_pool_task()   F3 死锁闸。**绝不能删** —— 池 worker 里
+        //                                「提交 + 等齐」会占线等自己派出的任务 ⇒ 死锁；
+        //                                bench 的 V1 臂/直接调用方的帧就跑在池任务里。
+        //   device_ == CPU               RHI 先不做（帧槽/批边界本轮零改动）
+        //   deps.size() == 1             单输入（本分支已满足）
+        //   *op 是 Conv2dOperator*       只有它有 continuation 入口
+        //   *下游数 <= 1*                ★ 修复轮裁定放宽（原「叶子」判据见下）
+        //
+        // ── 为什么把 leaf 判据放宽为「单输入 + 单下游（或零下游）」────────────
+        // 原判据 `dependents[idx].empty()`（零下游）在生产图里**恒不成立**：
+        // `yolov8n-office-old_config.json` 的 7 个 conv2d 里，conv_2..conv_7 的下游
+        // 各是 bn_2..bn_7（outdeg 全 = 1），全图唯一 outdeg=0 的是 detect ⇒ continuation
+        // 在真实图上永不激活（S1 等于死代码）。另注：conv_1 的 indeg=0（直接吃 input），
+        // 走的是 ① 源算子分支，本入口到不了它 ⇒ **可触发面是 6 个 conv2d**（conv_2..conv_7）。
+        //
+        // 输出交接语义（放宽后必须成立的**三条**，缺一则数值/时序错）：
+        //   ① **move 回在交接之前**：块体跑完 → `finish_forward_async` 把
+        //      `cached_input_`/`cached_col_`/输出缓冲 **move 回算子成员**，并产出输出
+        //      Tensor；这一句在下面的 `on_complete` 里**先于** router 写入与
+        //      `complete_node_` 执行。
+        //   ② **router 写在 move 回之后**：下游读的是 router 里的 Tensor 值，而它正是
+        //      finish 的产物 ⇒ 下游无论在哪个线程被驱动，看到的都是完整输出。
+        //   ③ **下游驱动在 complete_node_ 之后**：`complete_node_` 递减
+        //      `pending_deps[下游]`，归零才把下游压进 ready（并 `cv.notify_all()`）；
+        //      而 `complete_node_` 是 `on_complete` 的**最后一句** ⇒ 「输出已写回 + 已
+        //      交 router」严格先于「下游就绪」。零下游时该循环自然不执行。
+        // 为什么允许 1 个下游而不更多：多下游（广播）节点一次就绪多个后继，语义仍成立，
+        // 但会放大「一个 conv 的输出被多个节点同时读」的验证面；本轮按裁定只放到 1 个，
+        // 广播/多下游节点**仍走同步路径**（不改既有语义）。
+        const size_t n_down = dag_->dependents[static_cast<size_t>(idx)].size();
+        const bool cont_candidate =
+            opts_.enable_intraop_continuation &&
+            !::runtime::in_pool_task() &&
+            device_ == compute::compute_device::CPU &&
+            n_down <= 1;
+
+        if (cont_candidate && frame_keep) {
+            if (auto* conv = dynamic_cast<operators::Conv2dOperator*>(op.get())) {
+                // 「序」：句柄把算子缓存（input / col / 输出缓冲）的所有权 move 走。
+                // 此刻仍持守卫 ⇒ 与另一帧的 forward 互斥，move 是安全的。
+                auto handle = conv->begin_forward_async(fwd_input);
+                if (handle) {
+                    const int want = operators::conv2d_async_blocks(handle);
+                    if (want >= 2) {
+                        auto bctx = operators::conv2d_make_block_ctx(handle);
+                        if (bctx) {
+                            auto group = std::make_shared<core::intraop_block_group>();
+                            group->frame = std::static_pointer_cast<void>(frame_keep);
+                            group->node = idx;
+                            group->slot = gpu_frame_slot;   // CPU 路径恒 <0
+                            // 额度归属：记进**本引擎实例**的账（跨配置不串味，见头文件）
+                            group->quota = quota_ledger_;
+
+                            // 「收」：跑在**最后一块所在的池线程**上。
+                            //   ① 用自己的 lock_guard **重新取**守卫（同线程加/解锁，无 UB）
+                            //      做 finish（它写算子成员 cached_input_/cached_col_）；
+                            //   ② 归属：把本次授予的额度还回全局 + 本实例的账
+                            //      （**finish 之后、complete_node_ 之前**，见 P0-1）；
+                            //   ③ 释放守卫后再交 router（锁序 op_guard → router_m，更弱）；
+                            //   ④ 最后 complete_node_(executed=true) 推进 DAG（下游只能在此
+                            //      之后被驱动，见上面交接语义 ③）。
+                            std::mutex* guard_ptr =
+                                op_guards_[static_cast<size_t>(idx)].get();
+                            group->on_complete =
+                                [this, conv, handle, guard_ptr, frame_keep, idx, group]() {
+                                mylib::result<void> res;
+                                {
+                                    std::lock_guard<std::mutex> og(*guard_ptr);
+                                    auto out_res = conv->finish_forward_async(handle);
+                                    // ── P0-1：额度在 finish 之后、记账之前归还 ──
+                                    // 方案 §6.6 要求「finish_node_ 里 fetch_sub」（不是提交完
+                                    // 就减，否则整个并行段不计入除数）。放在守卫内、router 前：
+                                    // 此时本节点的计算段**确实已结束**，而「并行段登记」正是指
+                                    // 这一段 ⇒ 与语义同点。放在守卫外的同一处也等价（归还只碰
+                                    // 原子量）；选守卫内是因为「先放额度、再放守卫」能让下一个
+                                    // 抢到守卫的帧立刻看到额度已还（少一次无谓退同步）。
+                                    // ★ 归还量来自**凭据**（group->granted），不重算、不读全局。
+                                    core::release_continuation_blocks(group);
+                                    if (!out_res.ok()) {
+                                        res = mylib::result<void>::failure(
+                                            out_res.error(),
+                                            "ParallelInferenceEngine: 算子 continuation "
+                                            "finish 失败: " + out_res.message());
+                                    } else {
+                                        std::lock_guard<std::mutex> rk(frame_keep->router_m);
+                                        frame_keep->router.store(
+                                            dag_->dag->operator_names[
+                                                static_cast<size_t>(idx)],
+                                            out_res.value());
+                                    }
+                                }
+                                complete_node_(frame_keep, idx, /*executed=*/true, res);
+                            };
+
+                            auto rep = core::run_intraop_blocks_async(
+                                group, want, /*hint=*/0, core::intraop_op_kind::conv2d,
+                                &operators::conv2d_async_block_entry,
+                                operators::conv2d_block_ctx_raw(bctx), bctx,
+                                // P0-3：授予后、派发前把 granted 回写进块体上下文
+                                // ⇒ `ctx->blocks == granted`（否则末段工作单元无人计算）
+                                &operators::conv2d_block_ctx_set_blocks);
+                            if (rep.async()) {
+                                stat_continuation_nodes_.fetch_add(
+                                    1, std::memory_order_relaxed);
+                                stat_continuation_blocks_.fetch_add(
+                                    static_cast<uint64_t>(rep.blocks),
+                                    std::memory_order_relaxed);
+                                if (rep.inline_blocks > 0) {
+                                    stat_continuation_inline_.fetch_add(
+                                        static_cast<uint64_t>(rep.inline_blocks),
+                                        std::memory_order_relaxed);
+                                }
+                                // 完成记账交给 on_complete（executed=true）⇒ 本线程
+                                // 绝不能再 complete 一次。
+                                if (async_started) *async_started = true;
+                                // 块体只碰句柄、不碰算子成员 ⇒ 守卫可在并行段**之前**
+                                // 由本线程释放（不是池线程替你解，无 UB）。
+                                guard.unlock();
+                                return mylib::result<void>::success();
+                            }
+                            if (rep.completed_inline) {
+                                // ── P0-2：**全部块已在当前线程内联跑完** ──
+                                // 本线程正持 `op_guards_[idx]`，故执行器**不会**触发
+                                // on_complete（那会在同一个非递归 mutex 上重取 ⇒ 自死锁）。
+                                // 由这里收口：finish → 归还额度 → 交 router → 正常返回，
+                                // 让 `complete_node_`（executed=false）按原路记账。
+                                stat_continuation_nodes_.fetch_add(
+                                    1, std::memory_order_relaxed);
+                                stat_continuation_blocks_.fetch_add(
+                                    static_cast<uint64_t>(rep.blocks),
+                                    std::memory_order_relaxed);
+                                stat_continuation_inline_.fetch_add(
+                                    static_cast<uint64_t>(
+                                        rep.inline_blocks > 0 ? rep.inline_blocks
+                                                              : rep.blocks),
+                                    std::memory_order_relaxed);
+                                auto out_res = conv->finish_forward_async(handle);
+                                // 归还时机同异步分支：finish 之后、记账之前
+                                core::release_continuation_blocks(group);
+                                if (!out_res.ok()) {
+                                    return mylib::result<void>::failure(
+                                        out_res.error(),
+                                        "ParallelInferenceEngine: 算子 continuation "
+                                        "finish 失败: " + out_res.message());
+                                }
+                                router_store(name, out_res.value());
+                                return mylib::result<void>::success();
+                            }
+                            // ── 退同步（一块都没跑）──
+                            // 执行器契约：`async()==false && !completed_inline` ⇒ 块体一块
+                            // 都没执行。但句柄已经把算子缓存 move 走了 ⇒ 先把它 move 回去，
+                            // 否则随后的 forward() 会看到空的 cached_input_/cached_col_
+                            // （那不会错，但会丢掉一次可复用的缓冲，且 backward 依赖
+                            // cached_input_ 的语义会由 forward 自己重填 —— 仍然正确，
+                            // 只是多一次分配）。为「与从未尝试 continuation 完全等价」，
+                            // 这里显式把状态还原。此时也**没有**额度被授予（acquire 失败），
+                            // 故无需归还。
+                            stat_continuation_fallbacks_.fetch_add(
+                                1, std::memory_order_relaxed);
+                            (void)conv->finish_forward_async(handle);
+                        }
+                    } else {
+                        // 决策判不值得并行：句柄未创建，什么都没发生
+                        stat_continuation_fallbacks_.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+
         auto fwd = op->forward(fwd_input);
         if (!fwd.ok()) {
             return mylib::result<void>::failure(
@@ -533,10 +796,21 @@ mylib::result<void> ParallelInferenceEngine::run_node_(FrameState& frame, int id
 
 // ==============================================================================
 // 节点收尾（驱动线程与池任务共用）：记完成 → 派生就绪下游 / 失败作废未开始节点
+//
+// ── T8 / S1-b：`executed` 参数 ─────────────────────────────────────────────
+// `executed == false`（缺省，同步路径）：本函数自己调 `run_node_` 把节点算完 ——
+//   行为与 T8 之前**逐字相同**。
+// `executed == true`（continuation 路径）：调用方（`on_complete` 回调，跑在池线程上）
+//   **已经**把节点算完并把输出交接给了 router，这里只做「完成记账 + 派生下游」。
+//   为什么这样拆：continuation 的完成时机由最后一块决定，与「谁来记账」不是一回事；
+//   把记账留在本函数保证两条路径的 `outstanding`/`done`/失败作废逻辑**是同一段代码**
+//   （不复制一份平行实现，避免两套记账漂移）。
 // ==============================================================================
 
 void ParallelInferenceEngine::complete_node_(const std::shared_ptr<FrameState>& frame,
-                                             int idx) {
+                                             int idx, bool executed,
+                                             const mylib::result<void>& precomputed,
+                                             bool* async_started) {
     stat_node_executions_.fetch_add(1, std::memory_order_relaxed);
 
     // 在飞节点计数（观测 inter-op：>1 即同引擎内有节点重叠执行）
@@ -546,7 +820,24 @@ void ParallelInferenceEngine::complete_node_(const std::shared_ptr<FrameState>& 
            !stat_peak_nodes_.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
     }
 
-    auto res = run_node_(*frame, idx);
+    mylib::result<void> res;
+    if (executed) {
+        res = precomputed;
+    } else {
+        bool started = false;
+        // 传入的 gpu 帧槽只对 CPU continuation 有意义（恒 <0）；此处的 RHI 节点必走
+        // 同步路径（continuation 判据含 device_==CPU），故传 -1 让块体不切换 TLS。
+        res = run_node_(*frame, idx, &started, /*gpu_frame_slot=*/-1, frame);
+        if (started) {
+            // ── T8 / S1-b：节点已交给 continuation ──
+            // 完成记账由最后一块触发的 `on_complete` 负责（它以 executed=true 再进本
+            // 函数）。此处**必须什么都不做**：既不能减 outstanding，也不能派生下游，
+            // 更不能在失败时作废节点 —— 那些都由那一次调用统一处理。
+            stat_nodes_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+            if (async_started) *async_started = true;
+            return;
+        }
+    }
 
     stat_nodes_in_flight_.fetch_sub(1, std::memory_order_acq_rel);
 
@@ -727,6 +1018,8 @@ mylib::result<std::vector<Tensor>> ParallelInferenceEngine::run_frame_(
                         core::intraop_frame_context_scope worker_ctx(inflight, ready_batch);
                         // T5：TLS 绑定本帧槽 ⇒ 录制/is_batching/批尾读到同一 frame_slot
                         dispatcher_slot_scope slot_scope(frame_slot);
+                        // T8：池任务里 continuation 判据恒不满足（in_pool_task 闸），
+                        // 故这里不需要 async_started，也绝不会「返回而不记账」。
                         complete_node_(frame, idx);
                     });
                     stat_interop_tasks_.fetch_add(1, std::memory_order_relaxed);
@@ -738,9 +1031,21 @@ mylib::result<std::vector<Tensor>> ParallelInferenceEngine::run_frame_(
             }
         }
 
-        // 驱动线程自己也执行一个节点：intra-op 只在非池线程上真正生效
+        // 驱动线程自己也执行一个节点：intra-op 只在非池线程上真正生效。
+        //
+        // ── T8 / S1-b：驱动线程上的两态 ──────────────────────────────────────
+        // continuation 只可能出现在**这里**（池任务里被判据挡掉）。故本处必须区分：
+        //   · `async_started == false`：节点已在 complete_node_ 内部算完并记账 ⇒ 无事。
+        //   · `async_started == true` ：块已提交，**完成记账要等最后一块**在池线程上
+        //     触发 `on_complete` → `complete_node_(executed=true)` ⇒ 这里**必须不记账**，
+        //     否则同一节点会被 complete 两次（outstanding 提前归零 ⇒ 帧提前收工 ⇒ 读
+        //     未完成的 router，且 done[] 被重复递减）。
+        // `complete_node_` 的 executed 参数正是为此：把「算」与「记账」的时机解耦，
+        // 而不复制一份平行记账逻辑。
         stat_inline_nodes_.fetch_add(1, std::memory_order_relaxed);
-        complete_node_(frame, mine);
+        bool async_started = false;
+        complete_node_(frame, mine, /*executed=*/false, /*precomputed=*/{},
+                       &async_started);
     }
 
     if (frame->failed) {
@@ -1123,6 +1428,13 @@ ParallelInferenceEngine::Stats ParallelInferenceEngine::stats() const {
     s.interop_degraded_frames = stat_interop_degraded_frames_.load(std::memory_order_relaxed);
     s.intraop_degraded_nodes = stat_intraop_degraded_nodes_.load(std::memory_order_relaxed);
     s.serial_frames = stat_serial_frames_.load(std::memory_order_relaxed);
+    // T8 / S1-b：continuation 观测（引擎侧 = 本引擎实际走了异步的节点；
+    // 全局面另有 core::get_intraop_continuation_stats()，含全局在飞峰值与公平份额）
+    s.continuation_nodes = stat_continuation_nodes_.load(std::memory_order_relaxed);
+    s.continuation_blocks = stat_continuation_blocks_.load(std::memory_order_relaxed);
+    s.continuation_fallbacks = stat_continuation_fallbacks_.load(std::memory_order_relaxed);
+    s.continuation_inline = stat_continuation_inline_.load(std::memory_order_relaxed);
+    s.continuation_watchdog = stat_continuation_watchdog_.load(std::memory_order_relaxed);
     s.intraop_subtasks = intraop_subtasks_;
     s.max_inflight_hint = opts_.max_concurrent_frames;
     return s;

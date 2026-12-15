@@ -44,6 +44,9 @@ mylib_add_simple_test(test_device runtime runtime_device debug_test)
 # 设备显存/内存探测反哺测试（nvidia-smi 后端 + GlobalMemoryStatusEx）
 mylib_add_simple_test(test_device_probe runtime runtime_device debug_test)
 
+# 公共 GPU/显存探测能力桩测试（DriverStore 假 nvidia-smi + CIM 回退）
+mylib_add_simple_test(test_gpu_discovery runtime runtime_device debug_test)
+
 # CPU 拓扑查询测试（runtime/device/cpu_topology + Linux physical_cores 纯函数）
 mylib_add_simple_test(test_cpu_topology runtime runtime_device debug_test)
 

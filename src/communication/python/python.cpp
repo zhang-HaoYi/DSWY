@@ -1,4 +1,4 @@
-﻿/**
+/**
  * @file python.cpp
  * @brief Python 环境管理实现
  */
@@ -7,7 +7,7 @@
 #include "communication/python/venv.hpp"
 #include "communication/python/uv.hpp"
 #include "message/print.hpp"
-#include "communication/shell.hpp"
+#include "communication/python/process_capture.hpp"
 
 namespace python {
 
@@ -24,7 +24,7 @@ bool check_python() {
     }
 
     std::string str = "[option] ... [-c cmd | -m mod | file | -]";
-    std::string return_ = comm::shell(g_python_path.string() + " -h");
+    std::string return_ = python::detail::run_capture(g_python_path.string(), {"-h"});
 
     print(MES::_log, "<Python> 环境状态检测返回" + return_);
 
@@ -54,8 +54,7 @@ std::string python_run(std::filesystem::path py_path) {
         return "";
     }
 
-    std::string command = g_python_path.string() + " " + py_path.string();
-    std::string result = comm::shell(command);
+    std::string result = python::detail::run_capture(g_python_path.string(), {py_path.string()});
     return result;
 }
 

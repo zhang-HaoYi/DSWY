@@ -111,8 +111,9 @@ mylib_log_config("vcpkg模式" "${MYLIB_VCPKG_EFFECTIVE_MODE}")
 # 拓扑理由：宏对全部 TU 一致 ⇒ 同一 inline 函数定义处处相同（无 ODR 分裂）；
 #       符号「声明在头、实现随库、最终 exe 解析」，单后端目标只需链接它
 #       实际触达的后端（未构建的后端宏不存在 ⇒ 不产生符号引用）。
-# 一致性：条件与 src/rhi_opengl / src/rhi_dx12 的目标存在条件严格一致
-#       （OpenGL+GLEW 找到才建 GL 后端；WIN32 才建 DX12 后端）。
+# 一致性：条件与 src/rhi_opengl / src/rhi_dx12 / src/rhi_vulkan 的目标存在条件严格一致
+#       （OpenGL+GLEW 找到才建 GL 后端；WIN32 才建 DX12 后端；
+#        MYLIB_RHI_WITH_VULKAN 开关 + find_package(Vulkan) 成功才建 Vulkan 后端）。
 find_package(OpenGL QUIET)
 find_package(GLEW QUIET)
 if(OpenGL_FOUND AND GLEW_FOUND)
@@ -120,6 +121,25 @@ if(OpenGL_FOUND AND GLEW_FOUND)
 endif()
 if(WIN32)
     add_compile_definitions(MYLIB_RHI_HAS_DX12=1)
+endif()
+
+# ── Vulkan 后端（T3）：开关 + 依赖门禁，非平台门禁 ──
+# MYLIB_RHI_VULKAN_ENABLED 是宏与目标的**唯一事实源**：本处计算一次，
+# src/rhi_vulkan/CMakeLists.txt 用同一变量决定是否建目标（return() 跳过），
+# 因此「MYLIB_RHI_HAS_VULKAN 宏定义条件」与「mylib_rhi_vulkan 目标存在条件」
+# 严格一致（同源同值，不靠两处表达式各自求值）。
+# 开关 OFF 时不 find_package(Vulkan)、不定义宏 ⇒ 不带 vk 配置完全不需要 Vulkan。
+set(MYLIB_RHI_VULKAN_ENABLED OFF)
+if(MYLIB_RHI_WITH_VULKAN)
+    find_package(Vulkan QUIET)   # vulkan-loader + vulkan-headers（vcpkg）
+    if(Vulkan_FOUND)
+        set(MYLIB_RHI_VULKAN_ENABLED ON)
+    else()
+        message(STATUS "[RHI] Vulkan 未找到（vulkan-loader/vulkan-headers），本构建跳过 Vulkan 后端")
+    endif()
+endif()
+if(MYLIB_RHI_VULKAN_ENABLED)
+    add_compile_definitions(MYLIB_RHI_HAS_VULKAN=1)
 endif()
 
 # ==============================================================================
@@ -153,6 +173,17 @@ foreach(_t ${_MYLIB_UMBRELLA_SUBTARGETS})
 endforeach()
 add_library(mylib INTERFACE)
 target_link_libraries(mylib INTERFACE ${_MYLIB_UMBRELLA_LIBS})
+# T3 Vulkan 后端：伞状目标**仅以 BUILD_INTERFACE 挂入**。
+# 原因：cmake/InstallRules.cmake 的导出集 MYLIB_ALL_TARGETS 尚未收录
+# mylib_rhi_vulkan（该文件不在 T3 允许修改清单内），若直接放进上面的
+# INTERFACE 链接列表，install(EXPORT) 生成阶段会报
+# 「requires target "mylib_rhi_vulkan" that is not in any export set」而失败。
+# BUILD_INTERFACE 包装 ⇒ 安装树导出不引用它（安装树消费者重编译时
+# MYLIB_RHI_HAS_VULKAN 未定义、无需该符号），构建树消费者照常获得
+# 符号面补链（触达 instance()/force_register_all 的 TU 须链全部已构建后端）。
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(mylib INTERFACE $<BUILD_INTERFACE:mylib_rhi_vulkan>)
+endif()
 mylib_log_config("伞状目标 mylib" "已创建，包含 ${_MYLIB_UMBRELLA_LIBS} 个模块")
 
 # ==============================================================================

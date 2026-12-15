@@ -32,6 +32,9 @@ namespace opengl {
                 {texture_format::r32g32_float, GL_RG32F},
                 {texture_format::r32g32b32_float, GL_RGB32F},
                 {texture_format::r32g32b32a32_float, GL_RGBA32F},
+                // 整数格式
+                {texture_format::r32_uint, GL_R32UI},
+                {texture_format::r32g32_uint, GL_RG32UI},
                 // 深度格式
                 {texture_format::d16_unorm, GL_DEPTH_COMPONENT16},
                 {texture_format::d24_unorm_s8_uint, GL_DEPTH24_STENCIL8},
@@ -73,6 +76,9 @@ namespace opengl {
                 {texture_format::r32g32_float, GL_RG},
                 {texture_format::r32g32b32_float, GL_RGB},
                 {texture_format::r32g32b32a32_float, GL_RGBA},
+                // 整数格式：外部格式必须用 *_INTEGER，否则 GL 按归一化浮点解读整数纹理
+                {texture_format::r32_uint, GL_RED_INTEGER},
+                {texture_format::r32g32_uint, GL_RG_INTEGER},
                 // 深度格式
                 {texture_format::d16_unorm, GL_DEPTH_COMPONENT},
                 {texture_format::d24_unorm_s8_uint, GL_DEPTH_STENCIL},
@@ -105,6 +111,9 @@ namespace opengl {
                 {texture_format::r32g32_float, GL_FLOAT},
                 {texture_format::r32g32b32_float, GL_FLOAT},
                 {texture_format::r32g32b32a32_float, GL_FLOAT},
+                // 整数格式
+                {texture_format::r32_uint, GL_UNSIGNED_INT},
+                {texture_format::r32g32_uint, GL_UNSIGNED_INT},
                 // 深度格式
                 {texture_format::d16_unorm, GL_UNSIGNED_SHORT},
                 {texture_format::d24_unorm_s8_uint, GL_UNSIGNED_INT_24_8},
@@ -116,6 +125,17 @@ namespace opengl {
                 throw rhi_error("不支持的纹理格式");
             }
             return it->second;
+        }
+
+        // 是否为整数纹理格式（着色器侧以 uvecN/ivecN 采样，不能线性过滤）
+        static bool is_integer_format(texture_format format) {
+            switch (format) {
+                case texture_format::r32_uint:
+                case texture_format::r32g32_uint:
+                    return true;
+                default:
+                    return false;
+            }
         }
 
         // 将RHI纹理类型转换为OpenGL纹理目标

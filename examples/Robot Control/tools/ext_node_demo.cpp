@@ -19,6 +19,7 @@
 //   --duration <秒>   到时自动退出（0 = 直到收到 shutdown；自动化验收用）
 //   --name <节点名>   默认 ext_node_demo
 //   --interval <ms>   hello 发布间隔，默认 1000
+//   --help            打印参数表后退出（3 期 T2，退出码 0）
 //
 // 注意：本文件也必须让 winsock2 先于 windows.h 引入（node_handle.h 内部保证）。
 // ==============================================================================
@@ -70,6 +71,7 @@ int main(int argc, char** argv) {
     long duration_sec = 0;
     std::string node_name = "ext_node_demo";
     long interval_ms = 1000;
+    bool show_help = false;   // 3 期 T2：--help 打印参数表后退出（exit 0）
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i] ? argv[i] : "";
         if (a == "--duration" && i + 1 < argc && argv[i + 1]) {
@@ -79,7 +81,25 @@ int main(int argc, char** argv) {
         } else if (a == "--interval" && i + 1 < argc && argv[i + 1]) {
             interval_ms = std::strtol(argv[++i], nullptr, 10);
             if (interval_ms < 50) interval_ms = 50;
+        } else if (a == "--help") {
+            show_help = true;
         }
+    }
+
+    // 3 期 T2（方案 §6 T2）：--help 打印参数表后退出（退出码 0，不起节点、
+    // 不建窗不联网）；未知参数行为保持既有口径不变（继续忽略、不报错）。
+    if (show_help) {
+        log_line("ext_node_demo（外部第三方节点接入验收物）用法");
+        log_line("用法: ext_node_demo.exe [--help] [--duration <秒>] "
+                 "[--name <节点名>] [--interval <ms>]");
+        log_line("");
+        log_line("参数:");
+        log_line("  --help              打印本用法后退出（退出码 0）");
+        log_line("  --duration <秒>     到时自动退出（0 = 直到收到 shutdown 话题）");
+        log_line("  --name <节点名>     默认 ext_node_demo");
+        log_line("  --interval <ms>     hello 发布间隔（默认 1000，下限 50）");
+        log_line("  未知参数: 忽略（保持既有行为不变）");
+        return 0;
     }
 
     say("ext_node_demo (third-party node acceptance object, C3) 启动 name=" + node_name +

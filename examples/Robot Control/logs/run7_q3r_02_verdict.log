@@ -1,0 +1,146 @@
+# run7_q3r_02 — T3 修复审查轮：裁定 / 不一致点清单 / 规范核对
+
+时间: 2026-12-06 21:2x
+HEAD: 69a84936  分支: main
+验收者: t3-fix-review（只读复核者）
+
+## 1. 裁定
+
+T3 门2「同源对照」：**闭环，转为通过**（附 3 条残留风险，不阻断）。
+
+理由（三条独立证据，缺一不可）:
+
+  (a) GPU 侧已被真正独立的判据钉住。
+      known_pattern_lights_exactly_one_expected_bit(:894-950) 真跑 shader，
+      7 个期望位是人手按 GLSL 公式算出并写死的常量数组(:907)，
+      我独立手算 7/7 全部吻合（见 run7_q3r_01 第 2 节），
+      GPU 实测 hex 与手算逐位一致。这条完全不经过 offset_to_bit 与 glsl_bit_of_offset。
+
+  (b) 位序的"行优先去中心"定义有了第二条实现路径。
+      enumerated_bit_of_offset(:109-123) 按遍历顺序数位号，不做任何 raw 算术、
+      不做减一，与闭式公式 glsl_bit_of_offset(:98-101) 是不同实现。
+      我在全转置模式下实测：bijection 用例 42/195 断言失败，
+      恰好等于 48 个非中心偏移里非对角线的 42 个（对角 6 个转置不变）。
+      => 这条交叉核对确实能抓住转置，不是摆设。
+
+  (c) 4 个 CPU 用例的断言数据来源全是结构性质，不是查表值。
+      逐个核实：adjacency 是差分(1/7)+对数(40/34)；bijection 是双射+值域+路径交叉；
+      monotonic 是严格递增+增量恒 1+首尾 0/47；boundary 是分界位置+偏移反解+邻位差 1。
+      没有一个断言从被测实现或 CPU 参考实现取期望值。
+
+  即：门2 的闭环不依赖 glsl_bit_of_offset 的"独立性"（它确实不独立，修复轮自承属实），
+  而依赖 (a) 的 GPU 手算对拍 + (b) 的第二实现路径交叉。
+
+## 2. 残留风险（不阻断，但应登记）
+
+  R1. 7 个探针只钉住 48 位中的 7 位。若位序错误恰好不落在这 7 位上
+      （例如仅交换 bit 5 与 bit 6），GPU 用例会漏。当前靠 CPU 侧的
+      enumerated 交叉核对兜底，但那是转写层的兜底，不是 shader 层的。
+      建议后续加一组"逐位单点亮"探针（48 个探针覆盖全部位），成本低、闭环彻底。
+  R2. glsl_bit_of_offset 与 GLSL 源码之间没有任何自动化绑定。
+      若有人改了 stereo_depth_shader.h 的位序公式却忘了同步测试里的转写，
+      4 个 CPU 用例仍会全绿（它们测的是转写，不是 shader）。
+      唯一能发现的是 GPU 已知图案用例（4/7 探针会崩），但这依赖那 7 个探针。
+      建议：加一条编译期/运行期断言，从 k_stereo_census_glsl 字符串里
+      正则抽出 "(dy + k_census_radius) * k_census_window" 与 "< 24" 两处子串做存在性校验。
+  R3. 真空跑机制只打印不失败。GL 上下文不可用时 8 个夹具用例全部 PASSED，
+      main 打印"真空跑 8/8"但退出码仍是 0。本次实测 0/8 故无假绿，
+      但在无 GPU 的 CI 上会静默变绿。属既有设计，非本轮引入，建议后续接入
+      §4.8 的 SKIP_RETURN_CODE 机制。
+
+## 3. 与修复轮自述不一致的地方（逐条）
+
+  D1. 自述：「把四个 CPU 用例与已知图案期望位的断言逻辑**原样搬进**独立程序」
+      实况：并非原样。proof.cpp 的 case_word_boundary 只有 6 条断言，
+            漏掉修复轮正文里的 hi_raw - lo_raw == 1、k_center_raw_index < lo_raw、
+            两侧差为 1、< 32、>= 32 共 5 条（真实用例 :613-634 共 13 条）。
+            故 proof.cpp 的 334 次检查与真实用例的断言数不符。
+      影响：不影响结论方向，但"334/176"这两个数字不能当作用例断言数的实证。
+
+  D2. 自述：「转置位序：334 次检查 176 次失败」
+      实况：该程序的"转置"是**半转置**——只在 glsl_bit_of_offset 内部换 raw 公式，
+            用例自身的 raw 脚手架（raw_left/raw_right、raw_top/raw_bottom、
+            lo_raw/hi_raw 反解、monotonic 的 raw->dx/dy 反解）仍用未转置公式。
+            真实转置是"照着转置版 GLSL 逐字转写"，脚手架会一起转置。
+            我重建的三模式复现：正确 0 失败 / 半转置 173 失败 / 全转置 175 失败。
+            半转置的 176 与我的 173 不可比（检查集不同），全转置的 175 是新增数据点。
+      影响：结论方向成立（全转置下 4 个用例全部失败），但自述的 176 不是
+            "忠实转置下的失败数"，属方法学瑕疵。
+
+  D3. 自述：「分项：行内相邻差 1 失败（h_pairs 仍 40 但等式不成立）」
+      实况：这只在半转置下成立。**全转置下 v_pairs 变成 35**（不是 34），
+            于是 vertical_pairs == 34 这条计数断言本身也会失败（adjacency 76/77 失败）。
+            自述没观察到这个数据点，因为它的程序做不出全转置。
+
+  D4. 自述：「git status 确认仅 tests/cv/test_cv_stereo_census.cpp 时间戳为本次会话」
+      实况：git status 在这里无法证明"只改一个文件"——该文件在 git 中是
+            **未跟踪**状态（基线 run7_q1_00_baseline_status.log 第 421 行已是
+            "?? tests/cv/test_cv_stereo_census.cpp"），没有 diff 可看。
+            结论本身成立（靠 mtime 与通读 961 行），但证据强度是 mtime 级，
+            不是 git diff 级。措辞"git status 确认"不准确。
+
+  D5. 自述：「（无）」未完成项
+      实况：残留风险 R2（转写与 GLSL 源码无自动化绑定）应作为未完成项登记，
+            而不是只写在遗留风险里并声称"独立性成立"。自承的"共享同一份转写来源"
+            与本轮唯一目的（让新增用例独立于 CPU 参考实现）之间存在张力：
+            新增用例确实独立于 offset_to_bit，但仍不独立于 GLSL 转写本身。
+
+  一致的部分（已逐项核实，无异议）:
+    16 用例 = 8 纯 CPU + 8 夹具；Debug/Release 双 exit 0、16/16 PASS、真空跑 0/8；
+    7 个期望位 0/3/21/31/32/44/47 全部正确；GPU 实测 hex 与手算逐位一致；
+    ctest 14 项 / 11 Passed / 3 Disabled；k_vacuous_case_total 7->8；
+    注释合规（反引号 0、三反引号 0、emoji 0、** 仅 char** argv 一处属代码）。
+
+## 4. 规范核对（STANDARDS.md 271 行，逐条）
+
+  §1.1 命名:
+    用例名 bit_order_neighbor_adjacency / bit_order_bijection_and_range /
+    bit_order_monotonic_in_raw_index / bit_order_crosses_word_boundary /
+    known_pattern_lights_exactly_one_expected_bit —— 全部蛇形小写，合规。
+    变量/函数/参数/局部：ready_、gpu_lo、probe_dx、expected_bits、want、slot —— 合规。
+    全局变量 g_vacuous_case_count —— g_ 前缀 + 蛇形，合规。
+    **常量不合规**：k_census_window(:57)、k_census_radius(:58)、
+    k_center_raw_index(:60)、k_census_bits(:62)、k_vacuous_case_total(:66)
+    用的是 k_ + 蛇形；§1.1 常量栏要求 "k 前缀 + 大驼峰"（正例 kMaxFragmentBody、kUpAxis）。
+    因本文件在 git 中未跟踪（等同新建文件），§0 表"新建文件必须全套遵守本规范"适用，
+    不存在"历史容忍"。修复轮改了 :66 的取值（7->8）却未顺手整改命名，
+    与 §0"能顺手整改的不留待以后"相悖。
+    注：此偏差由实现轮引入，非修复轮新增，前序质量轮已登记，本轮重申。
+
+  §3.2 注释禁令:
+    反引号 0 处、三反引号 0 处、UTF-8 emoji 0 处（扫描 U+2000-U+2BFF 仅命中
+    '—' U+2014 破折号 8 处，非 emoji）。
+    "**" 仅 :954 `int main(int argc, char** argv) {`，属代码非注释，§3.2 明确不适用。
+    => 合规。
+
+  §4.4 debug::test:
+    引入 #include "debug/test.hpp"(:45) 合规。
+    用例宏 DEBUG_TEST(套件, 用例名) 与 DEBUG_TEST_F(夹具, 用例名) 合规。
+    断言宏 DEBUG_EXPECT_EQ / _FALSE / _GE / _LT / _GT / _TRUE 均在 §4.4 清单内，合规。
+    main：调用 init(&argc, argv) 但丢弃返回的 runner_config，改调无参
+      run_all_tests()（:955-956）。§4.4 表写的是"init 取 runner_config，
+      再 run_all_tests(config)"。属字面偏差，但无参重载确实存在
+      （include/debug/test/test_runner.h:26），且仓库内多处既有测试同款
+      （test_dag_scheduler.cpp:358 等），按 §0 历史惯性容忍，不判违规。
+    退出码 0/1 语义：main 返回 rc，实测 0，合规。
+    真空跑计数机制：不属 §4.4 明文条款；效果上是"GL 不可用时夹具用例仍记 PASSED"，
+    与 §4.2"断言空转的测试应修复或删除"存在张力，但该机制自带自描述输出
+    （真空跑 N/8），且本次实测 N=0，不构成本轮违规。见 R3。
+
+  §4.5 输出路径: build/tests/<Debug|Release>/cv/test_cv_stereo_census.exe
+    实测两版均在此路径，与 tests/cv/CMakeLists.txt:9 的 CMAKE_RUNTIME_OUTPUT_DIRECTORY
+    一致，合规。
+
+  §4.2 文件名: tests/cv/test_cv_stereo_census.cpp 蛇形 + test_ 前缀，合规。
+
+## 5. 边界与回滚核实
+
+  - include/CV/gpu/shaders/stereo_depth_shader.h: mtime 2026/12/6 18:19:10，
+    早于修复轮窗口（20:55-21:05），本轮未触碰。
+    SHA256 = 34C856921706B9D1398F4593FF82B1B7C9FD2857FEFB3EC35C5A962D10ADEBA3
+    => C9（combine 与 EMA 零改动）不受本轮影响。
+  - tests/cv/CMakeLists.txt: mtime 18:14:50，未触碰。
+  - git status 436 行 vs 基线 430 行，差集仅 6 条新增 "??"（均为前序任务证据日志），
+    无新增/消失的 " M"/" D" 行。
+  - 未执行任何 git checkout / restore / clean / stash。
+  - 未改动 HKCU 的 DirectX UserGpuPreferences。

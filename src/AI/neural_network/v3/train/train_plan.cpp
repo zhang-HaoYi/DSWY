@@ -2,11 +2,17 @@
 //
 // 派生顺序（全部在编译期，执行期零分支）：
 //   1) 按 infer 变体编译前向计划（前向节点与推理计划逐字一致）
+//   1b) 把前向算子置训练态（set_training(true)）：变体语义与 compile 的「infer ⇒ eval」
+//       对称地编进计划；否则 BN 会用 running 统计且永不更新、dropout 关闭
 //   2) 由 IR tasks（loss 非空）派生损失节点规格（head spec 表驱动）
 //   3) 追加损失节点 + 标量 loss value
 //   4) 由 plan 依赖图生成反向序（只含有梯度贡献的节点）
 //   5) 按 value 形状登记梯度缓冲，追加进内存计划（arena/峰值重新核算）
 //   6) 绑定优化器/调度器参数
+//
+// 训练口径：v3 训练是逐样本前向（不做批量栈化），故 batch_norm 的 batch 统计来自
+// 单样本——与 v1 整批前向的批维统计是设计差异，不是缺陷；门看训练效果（loss 下降 +
+// running 统计确实更新），不比 BN 统计数值。
 //
 // 注意：本 pass 不修改 compile/ 下任何既有文件；infer 变体的 plan_hash 行为不变。
 
@@ -77,6 +83,28 @@ mylib::result<TrainPlan> compile_train(const Ir& ir,
     tp.plan = std::move(fwd).value();
     tp.plan.variant = PlanVariant::train;
     tp.forward_node_count = tp.plan.nodes.size();
+
+    // ── 1b) 前向算子的训练态（F1：变体语义编进计划）───────────────────────────
+    // 上一步按 infer 变体编译 ⇒ compile.cpp:941-943 已对全部算子 set_training(false)。
+    // train 计划的语义必须相反：训练态用 batch 统计归一化并更新 running 统计、dropout
+    // 生效。这里在计划的归属处（派生完 plan、尚未追加损失节点时）反置回训练态，与
+    // compile 的「infer plan ⇒ eval」对称——执行体只消费 plan，不再依赖调用方切模式。
+    //
+    // 为什么放在此处而不是 TrainSession 构造期：变体语义属于编译产物（与 P8 的
+    // variant/backward_order 同一层），构造期置位会让「同一 plan 建两个 session」的
+    // 先后顺序影响算子的训练态；此处只执行一次、幂等（重复置 true 无副作用）。
+    // 为什么不会污染 infer 计划：compile 每次调用都 instantiate 新算子实例
+    // （compile.cpp:921-932），本计划的算子实例不与任何其它计划共享。
+    //
+    // 口径声明（设计差异，不是缺陷）：v3 训练是逐样本前向，故 batch_norm 的 batch
+    // 统计只有 1 个样本（v1 训练是整批一次前向、批维统计）。v3 不做批量栈化
+    // （用户裁定：允许贴合自身结构完成训练变体），故 BN 统计口径与 v1 不同，门看
+    // 训练效果（loss 下降 + running 统计确实更新），不比 BN 统计数值。验证期由
+    // Trainer::evaluate_val 临时切 eval 并复原（trainer.cpp 的 EvalModeGuard）。
+    for (auto& op : tp.plan.operators) {
+        if (op) op->set_training(true);
+    }
+
 
     // 值名 → Value（用于生产者/形状查询）与节点名 → 下标
     std::map<std::string, const Value*> value_of;
@@ -279,18 +307,10 @@ mylib::result<TrainPlan> compile_train(const Ir& ir,
     // 峰值取可核算上界：前向激活全部存活 + 梯度缓冲总和（保守，不宣称精确最优）
     tp.plan.memory.peak_bytes += grad_total;
 
-    // ── 6) 优化器/调度器绑定 ────────────────────────────────────────────────
-    tp.binding.optimizer = train_opts.optimizer;
-    tp.binding.lr = train_opts.lr;
-    tp.binding.momentum = train_opts.momentum;
-    tp.binding.weight_decay = train_opts.weight_decay;
-    tp.binding.stateful = (train_opts.optimizer != "sgd") || (train_opts.momentum != 0.0);
-    for (std::size_t i = 0; i < tp.forward_node_count; ++i) {
-        if (i >= tp.plan.operators.size() || !tp.plan.operators[i]) continue;
-        if (!tp.plan.operators[i]->parameters().empty()) {
-            tp.binding.param_owners.push_back(tp.plan.nodes[i].name);
-        }
-    }
+    // ── 6) 优化器/调度器绑定：配置随计划保存 ──────────────────────────────────
+    // 同一份 TrainOptions 直接进计划（不再抄字段到第二个结构），只补派生位 stateful
+    tp.options = train_opts;
+    tp.options.stateful = (train_opts.optimizer != "sgd") || (train_opts.momentum != 0.0);
 
     tp.hash_cache_ = tp.plan.plan_hash();
     return mylib::result<TrainPlan>::success(std::move(tp));

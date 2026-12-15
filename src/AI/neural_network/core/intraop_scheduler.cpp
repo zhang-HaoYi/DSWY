@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -199,6 +200,11 @@ struct sched_state {
     uint64_t rejected_calls = 0;
     uint64_t rejected_degraded = 0;
     uint64_t reject_reason[kRejectCount] = {};
+    /// A3 归属辨清（纯观测）：[原因][算子种类] 矩阵与按种类的决策计数。
+    /// 与 `reject_reason` / `decisions` **同源同点**累加（见 note_locked 与
+    /// run_intraop_decided 的退化分支）⇒ 行和恒等于原因总数，可直接自证无漏记。
+    uint64_t reject_reason_by_kind[kRejectCount][kKindCount] = {};
+    uint64_t decisions_by_kind[kKindCount] = {};
     uint64_t peak_blocks = 0;
     uint64_t peak_width_budget = 0;
 
@@ -209,6 +215,23 @@ struct sched_state {
     double last_serial_ns = 0.0;
     double last_save_ns = 0.0;
     double last_overhead_ns = 0.0;
+
+    // ── T2 扩围：超订防线的运行期判据 ──
+    /// load_effective 的**独立**滑窗（T1 曾因结构体无此字段而声明「不可得」，此处补齐）。
+    /// 刻意与 `load` 窗分开：`load` 窗是「瞬时负载」样本，load_mean 的语义不得改动
+    /// （T1 质量轮已把 load_mean 的滑窗尾值口径写进手册与 demo 注释）。
+    /// 只收「③ 负载段真的执行过」的决策（load_measured），早期拒绝档不压样本——
+    /// 否则 load_saturated 之前的 hint_off/grain 档会结构性灌 0，把均值拉成无意义值。
+    sample_window load_effective;
+    uint64_t load_effective_samples = 0;
+    double peak_load_effective = 0.0;
+    /// 在飞块数峰值：C6 的真判据（≤ 池线程数）。由 reserve/release 两侧共同维护。
+    uint64_t peak_inflight_blocks = 0;
+    /// 按在途上下文的负载峰值与样本数：bucket = min(在途帧数, 3)。
+    /// 0 档 = 无帧上下文（V1 worker / 测试 / 打印线程），1/2/3+ 档 = V2 在途帧数。
+    /// 用来回答「负载是否真的随在途帧数上升」——T6 判 C6 的分档依据。
+    double peak_load_by_inflight[4] = {};
+    uint64_t samples_by_inflight[4] = {};
 };
 
 sched_state& state() {
@@ -230,9 +253,121 @@ size_t reject_index(intraop_reject r) {
 /// 故自己记账）。跨线程可见 ⇒ 其它帧的决策能看到「池已经被占了几个块」。
 std::atomic<int> g_inflight_blocks{0};
 
+/// T2 扩围：把「预留在飞块」记进 g_inflight_blocks 并刷新峰值（C6 的运行期判据）。
+/// 预留点有两处：① `decide_intraop` 判并行成功、返回前（闭合多帧间的决策竞态）；
+/// ② `run_intraop_decided` 真正派发前补差额（一般差值为 0）。两处都经本函数记账，
+/// 保证 `peak_inflight_blocks` 覆盖「决策已预留、还没派发」的那个时间窗。
+void add_inflight_blocks(int n) {
+    if (n <= 0) return;
+    const int now = g_inflight_blocks.fetch_add(n, std::memory_order_relaxed) + n;
+    if (now <= 0) return;
+    auto& s = state();
+    std::lock_guard<std::mutex> lk(s.m);
+    if (static_cast<uint64_t>(now) > s.peak_inflight_blocks) {
+        s.peak_inflight_blocks = static_cast<uint64_t>(now);
+    }
+}
+
+/// **C6 的硬门**：原子地「在 cap 以内」预留最多 want 块，返回实际拿到的块数（可为 0）。
+///
+/// 为什么光有「决策前预留」还不够（本轮实测踩到）：
+///   `decide_intraop` 在 ③ 读 `current_load()`、在 ⑦ 预留 —— 但读负载与预留之间仍有
+///   **TOCTOU 窗口**：两个线程可以都读到「池还很空」，各自算出 ≈31 块，然后先后
+///   `fetch_add` ⇒ 合计 62 块对 32 线程。序列化「读+预留」也救不了：负载是**决策先验**，
+///   而预算是用旧负载算的，两个决策在时间上重叠时必然都以为自己独占。
+///   ⇒ 把「够不够」的裁决从**决策前的估值**换成**预留时的原子事实**：在同一个 CAS 循环里
+///   「读当前占用 → 算剩余额度 → 只占得下多少就占多少」。这样无论多少线程同时决策，
+///   `g_inflight_blocks` 都**不会超过 cap**，`peak_inflight_blocks ≤ cap` 变成结构性保证，
+///   而不是「希望估值够准」。
+///
+/// 拿不到额度（返回 0）时调用方必须退回 blocks=1（真单线程），**不能**硬占。
+/// @param want 期望预留的块数（= blocks − 1，不含调用线程自己干的那块）
+/// @param cap  在飞块数的硬上限（= 池线程数 − 1：块 0 由调用线程跑，不占池线程）
+int reserve_inflight_blocks(int want, int cap) {
+    if (want <= 0 || cap <= 0) return 0;
+    int cur = g_inflight_blocks.load(std::memory_order_relaxed);
+    for (;;) {
+        const int room = cap - cur;
+        if (room <= 0) return 0;                 // 池已满：本次不给并行额度
+        const int grant = (want < room) ? want : room;
+        if (g_inflight_blocks.compare_exchange_weak(cur, cur + grant,
+                                                    std::memory_order_relaxed)) {
+            const int now = cur + grant;
+            auto& s = state();
+            std::lock_guard<std::mutex> lk(s.m);
+            if (static_cast<uint64_t>(now) > s.peak_inflight_blocks) {
+                s.peak_inflight_blocks = static_cast<uint64_t>(now);
+            }
+            return grant;
+        }
+        // CAS 失败：cur 已被刷新为最新值，重算额度再来
+    }
+}
+
+/// 回收在飞块（派发结束 / 决策未派发而放弃预留）。与 add/reserve 必须成对。
+///
+/// **T2 修复轮：下溢保护（P1-1）**。回收量一旦大于实际占用，`g_inflight_blocks` 就会变成
+/// 负值，而它有三个下游消费者，每一个都会被负值反向放大：
+///   · `current_load()` 直接把它加进返回值 ⇒ 负载信号变成巨额负值（实跑
+///     `MYLIB_INTRAOP=0 --graphs synthetic --tiers intraop` 曾得 `load_instant=-10192`）；
+///   · `:note_locked` 把 `load_instant` clamp 到 ≥0 后入窗 ⇒ 负载滑窗被系统性拉低；
+///   · `reserve_inflight_blocks` 的 `room = cap - cur` ⇒ **硬门失效**（负的 cur 让 room
+///     大于 cap，一次能发出比池线程数还多的额度）。
+/// 根因是「无预占却无条件回收」（见 run_intraop_decided 的 keep 逻辑）。这里再做一道
+/// 记账层防线：CAS 循环保证计数器**永不小于 0**，并在 debug 构建里对真正的失衡
+/// （企图回收比当前占用更多的块）**响亮暴露**，而不是静默变成负值。
+///
+/// 为什么不用无符号类型：`current_load()` 与统计面都按有符号读，且 `add`/`reserve` 的
+/// 峰值比较签名一致；改成无符号会把「下溢」变成「巨大正数」，那是更坏的静默错误
+/// （硬门会永久拒绝一切并行）。有符号 + 显式下溢断言才是可诊断的形态。
+void sub_inflight_blocks(int n) {
+    if (n <= 0) return;
+    int cur = g_inflight_blocks.load(std::memory_order_relaxed);
+    for (;;) {
+        const int next = cur - n;
+        // ── 下溢保护：宁可少记（夹到 0），绝不让计数器变负 ──
+        // 少记只会让观测面短暂偏乐观（可能少算别的帧的占用），而负值会让负载信号与
+        // CAS 硬门**同时失效** —— 两者严重性不对等，故这里选「夹到 0」。
+        const int clamped = (next < 0) ? 0 : next;
+        if (!g_inflight_blocks.compare_exchange_weak(cur, clamped,
+                                                     std::memory_order_relaxed)) {
+            continue;   // CAS 失败：cur 已刷新，重算再来
+        }
+        // ── debug 期响亮暴露 ──
+        // 配对正确的 `reserve/add` ↔ `sub` 在**任何并发交错下**都不会走到这里：
+        // 本线程欠的块在它自己 sub 之前一直算在 cur 里，故 `cur >= n` 恒成立。
+        // 真的下溢 ⇒ 记账失衡（无预占却回收 / 跨线程误回收 / reset 与在飞预留交叠）。
+        // Release（NDEBUG）下编译掉，只剩上面的钳位。
+#ifndef NDEBUG
+        assert(next >= 0 && "g_inflight_blocks underflow: sub > occupied "
+                            "(预留与回收不成对；见 run_intraop_decided 的 keep 逻辑)");
+#endif
+        return;
+    }
+}
+
 /// 帧上下文（线程局部）：由 ParallelInferenceEngine（或测试）在跑节点前注入。
 thread_local int t_inflight_frames = 0;
 thread_local int t_ready_nodes = 0;
+
+/// T2 扩围：本线程「已在 decide_intraop 里预留、尚未交给 run_intraop_decided」的块数。
+///
+/// 存在的理由：预留必须发生在 **decide 返回之前**（否则多帧各自决策时彼此看不见，竞态
+/// 闭合不了），而 `run_intraop_decided` 只会在 `d.blocks >= 2` 的分支被调用。于是：
+///   · 正常的 decide → run 配对：run 入口把这块记回并结清（不重复累加）；
+///   · 只 decide 不 run（测试、诊断、以及任何「决策判并行后调用方临时改走单线程」的
+///     路径）：下一次 decide 入口把上一笔冲掉。**这是防 `g_inflight_blocks` 永久泄漏的
+///     唯一保险**——没有它，一个只调 decide 的循环会把计数器顶到天上，后续所有帧的
+///     `current_load()` 被永久抬高、budget 被永久压低（表现为「莫名不再并行」）。
+thread_local int t_reserved_blocks = 0;
+
+/// 结清本线程的未消费预留：把块数还给 g_inflight_blocks 并清零标记。
+/// @return 本次实际结清的块数（>=0）
+int take_pending_reservation() {
+    const int n = t_reserved_blocks;
+    t_reserved_blocks = 0;
+    return n;
+}
 
 int current_load() {
     const int frames = (t_inflight_frames > 0) ? t_inflight_frames : 0;
@@ -290,6 +425,9 @@ double overhead_locked(sched_state& s) {
 // ==============================================================================
 void note_locked(sched_state& s, const intraop_decision& d) {
     s.decisions += 1;
+    // A3 归属辨清（纯观测，与 decisions 同点累加）：按算子种类再切一刀，
+    // 使「每帧 N 次决策由谁贡献」可被直接读出，而不是靠推理。
+    s.decisions_by_kind[kind_index(d.kind)] += 1;
     s.last_reject = d.reject;
     s.last_work_units = d.work_units;
     s.last_blocks = d.blocks;
@@ -305,9 +443,27 @@ void note_locked(sched_state& s, const intraop_decision& d) {
     } else {
         s.rejected_calls += 1;
         s.reject_reason[reject_index(d.reject)] += 1;
+        // A3：同一处、同一条件内按算子种类再累加一格（口径与上一行严格同源）
+        s.reject_reason_by_kind[reject_index(d.reject)][kind_index(d.kind)] += 1;
     }
     const uint64_t budget = static_cast<uint64_t>(d.width_budget > 0 ? d.width_budget : 1);
     if (budget > s.peak_width_budget) s.peak_width_budget = budget;
+
+    // ── T2 扩围：load_effective 聚合（独立滑窗，绝不与 load 窗混用）──
+    // 只收「③ 负载段真的执行过」的决策：hint_off / grain / in_pool_task / env_off /
+    // pool_uninit 这些早期拒绝档的 load_effective 结构性为 0（或语义无关），若一并入库会
+    // 把均值拉成无意义的偏低值 —— 那正是 T1 质量轮点名「正反都不可用」的陷阱。
+    if (d.load_measured) {
+        s.load_effective.push(d.load_effective);
+        s.load_effective_samples += 1;
+        if (d.load_effective > s.peak_load_effective) s.peak_load_effective = d.load_effective;
+        // 按在途上下文分档的峰值（bucket = min(在途帧数, 3)；0 档 = 无帧上下文/V1）
+        const int bucket = (d.inflight_frames > 3) ? 3 : (d.inflight_frames > 0 ? d.inflight_frames : 0);
+        s.samples_by_inflight[bucket] += 1;
+        if (d.load_effective > s.peak_load_by_inflight[bucket]) {
+            s.peak_load_by_inflight[bucket] = d.load_effective;
+        }
+    }
 }
 
 // ==============================================================================
@@ -480,12 +636,19 @@ intraop_serial_timer::~intraop_serial_timer() noexcept {
 // ==============================================================================
 // 决策
 // ==============================================================================
-intraop_decision decide_intraop(const intraop_work_desc& desc) {
+intraop_decision decide_intraop(const intraop_work_desc& desc, bool reserve_quota) {
     intraop_decision d;
     d.kind = desc.kind;
     d.work_units = desc.work_units;
     d.total_units = desc.total_units;
     d.hint = desc.hint;
+
+    // ── ⓪ T2：结清本线程上一笔「只 decide 没 run」的预留 ──
+    // 必须在读 current_load() **之前**做：否则上一笔幽灵预留会把自己这次的负载读数顶高。
+    // 正常的 decide → run_intraop_decided 配对里 run 已经在入口取走了这笔，这里是 0。
+    // 存在意义见 t_reserved_blocks 的注释（防 g_inflight_blocks 永久泄漏）。
+    sub_inflight_blocks(take_pending_reservation());
+
     d.load_instant = current_load();
 
     // ── ① 调用方未声明并行（V1 / 训练链 / num_subtasks 缺省 0）：零开销直接拒绝 ──
@@ -544,11 +707,44 @@ intraop_decision decide_intraop(const intraop_work_desc& desc) {
     const double load_effective =
         loading ? std::ceil(load_mean) : static_cast<double>(d.load_instant);
     d.load_effective = load_effective;
+    d.load_measured = true;
+
+    // ── ③-T2 超订防线：预算按「在途帧数」分摊 ──
+    // 原式 `budget = clamp(threads − load_effective, 1, hint)` 缺一个除法：3 帧在飞时
+    // 每帧都算出 ≈29~30 的预算（32 线程机上），瞬时并发块 ≈3×29 ≈87 对 32 线程 ⇒
+    // 池一饱和，块执行器「提交 + 同步等 tokens[i].get()」的等待时间反噬，正是 C6 要防的
+    // 形态。故差额先除在途帧数，再双向 clamp。
+    //
+    // ★★ max(1, inflight) 是 C1 的**唯一**保命机制，不得省 ★★
+    //   inference_engine.cpp:517 给 V1 也声明了 hw 宽度的 intra-op 提示（hint=32>1），
+    //   故 V1 的 conv2d/pooling/concat **同样进本函数**；但 V1 worker 是普通
+    //   std::thread（inference_engine.cpp:154），**从未注入帧上下文** ⇒
+    //   frame_context_inflight() == 0。max(1, 0) == 1 ⇒ 除数退化为 1 ⇒
+    //   V1 的 budget 与 T2 之前逐字相同（threads − load_effective，再 clamp）。
+    //   省掉它：除以 0（UB）或出现行为漂移，V1 当场破 C1。
+    //
+    // 口径（★ 口径差 1，此处定死，手册同步）：除数是 frame_context_inflight() 的
+    //   **含自己**原值（3 帧在飞 ⇒ 除 3），不是 current_load() 里 other_frames = frames−1
+    //   那个「第 1 帧自身不算负载」的口径。理由：
+    //     · 除法的语义是「本帧可用的线程份额」= 池线程数 / **共享这个池的帧数**，
+    //       自己当然也是共享者之一 ⇒ 分母含自己才不超订（3 帧 ⇒ 每帧 ≈10 块 ⇒ 合计 ≈30 ≤32）；
+    //     · 若用 frames−1（3 帧 ⇒ 除 2 ⇒ 每帧 ≈15 块 ⇒ 合计 ≈45 > 32），超订依旧存在，
+    //       防线形同虚设——那正是本次扩围要消灭的 87 块形态的等比缩小版。
+    //   other_frames 的口径属于 `current_load()`（负载**求和**：我自己不算别人的负载），
+    //   两者语义不同、各管一段，不得互相套用。
+    const int inflight_frames_raw = frame_context_inflight();
+    d.inflight_frames = inflight_frames_raw;
+    const int inflight_div = (inflight_frames_raw > 1) ? inflight_frames_raw : 1;
 
     const int threads = pool_threads();
+    // clamp 顺序（T2）：先算差值、再除、再双向 clamp。原式「先 <1→1 再 >hint→hint」在
+    // 引入除法后会把「差值为负」的情形算成 1/div 之后再抬回 1 —— 结果虽然仍是 1，
+    // 但中间量不可读；显式按「差值 → 除法 → 双向 clamp」写，便于质量轮逐项复算。
     int budget = threads - static_cast<int>(load_effective);
+    if (budget < 0) budget = 0;                       // 先夹掉负差值（池被完全占满）
+    budget /= inflight_div;                            // 再按在途帧数分摊
+    if (budget > desc.hint) budget = desc.hint;        // 再双向 clamp 到 [1, hint]
     if (budget < 1) budget = 1;
-    if (budget > desc.hint) budget = desc.hint;
     d.width_budget = budget;
 
     // ── ④ 规模：预计单线程耗时 → 每块最小工作量 → 块数 ──
@@ -624,8 +820,63 @@ intraop_decision decide_intraop(const intraop_work_desc& desc) {
         return d;
     }
 
-    d.blocks = blocks;
-    d.reject = intraop_reject::none;
+    // ── ⑦ T2：决策前预留（闭合多帧间的决策竞态）+ C6 硬门 ──
+    // 这里是**唯一**的预留点：所有 blocks==1 的早期 return（hint_off / grain /
+    // in_pool_task / env_off / pool_uninit / load_saturated / grain / probe /
+    // not_worthwhile / 收益闸门）都在上面已经返回，**一个都没预留**。
+    //
+    // 为什么必须在返回前预留（而不是留给 run_intraop_decided 派发时累加）：
+    //   `decide_intraop` 在 ③ 读 current_load()，而旧实现的累加发生在
+    //   `run_intraop_decided` 里 `run_intraop_blocks` 之前 —— 那是**决策返回之后**。
+    //   多帧几乎同时决策时，每帧读到的 g_inflight_blocks 都不含其它帧刚要派的块 ⇒
+    //   各自算出 ≈29~30 的预算，瞬时并发块 ≈3×29 ≈87 对 32 线程。
+    //
+    // 为什么光「提前预留」还不够（本轮 synthetic 档实测 peak=37 > 32 踩到）：
+    //   ③ 读负载与 ⑦ 预留之间仍有 TOCTOU 窗口 —— 两个线程可以都读到「池很空」、
+    //   各自算出大预算，然后先后占用 ⇒ 合计溢出。故 ⑦ 不是「无条件占用 blocks-1」，
+    //   而是走 reserve_inflight_blocks()：在 CAS 里「读占用 → 算剩余 → 只占得下多少」。
+    //   拿不满就**按实际拿到的块数收缩**；一块都拿不到 ⇒ 退回 blocks=1 真单线程
+    //   （拒绝原因用 load_saturated，语义正是「负载把预算压到 1」）。
+    //   ⇒ `peak_inflight_blocks ≤ 池线程数−1` 成为**结构性保证**，可被 C6 直接断言。
+    //
+    // 记账口径：预留量 = blocks − 1（块 0 由调用线程自己干，work-sharing，不占池线程）。
+    // 归还在 run_intraop_decided 派发结束后一并做（与 T2 之前同点），故这里把同一笔
+    // 授予量写进线程局部的 t_reserved_blocks，由 run 入口取回（不重复累加）。
+    // cap = 池线程数 − 1：给「块 0 由调用线程跑」留出余量，保证「在飞块 + 各调用线程
+    // 自己那块」不超过池线程数。
+    //
+    // ── T8 / S1-b：reserve_quota == false 时不在这里记账 ──
+    // continuation 执行器（`intraop_continuation.h`）的额度由
+    // `acquire_continuation_blocks` 统一发放（弹性份额 + 总量闸已扣掉本路径的在飞块）。
+    // 若这里也预留，两套账会各自以为有空间 ⇒ 合计超订，进而打破「恒有 worker 空闲 ⇒
+    // 不扩容到 64 线程」的前提。故只跳过 ⑦ 的**记账动作**：①②③④⑤⑥ 的闸门全部照跑，
+    // 决策判据不变；`reserved_blocks` 恒 0（调用方据此知道无需回收）。
+    if (blocks >= 2 && !reserve_quota) {
+        d.blocks = blocks;
+        d.reserved_blocks = 0;
+        d.reject = intraop_reject::none;
+        return d;
+    }
+    if (blocks >= 2) {
+        const int want = blocks - 1;
+        const int cap = (threads > 0) ? (threads - 1) : 0;
+        const int granted = reserve_inflight_blocks(want, cap);
+        if (granted <= 0) {
+            // 一点额度都拿不到：本节点退回真单线程（不抢池）
+            d.blocks = 1;
+            d.reserved_blocks = 0;
+            d.reject = intraop_reject::load_saturated;
+            return d;
+        }
+        t_reserved_blocks += granted;
+        d.reserved_blocks = granted;
+        // 实际块数按拿到的额度收缩（granted 可能小于 want）
+        d.blocks = granted + 1;
+        d.reject = intraop_reject::none;
+        return d;
+    }
+    d.blocks = 1;
+    d.reject = intraop_reject::grain;
     return d;
 }
 
@@ -647,7 +898,13 @@ intraop_run_report run_intraop_decided(const intraop_decision& d, int block_hint
                                        intraop_block_fn fn, void* ctx) {
     intraop_run_report report;
     if (!fn || !d.parallel()) {
-        // 决策判「不并行」或块体为空：只记账、不执行（调用方走自己的单线程路径）
+        // 决策判「不并行」或块体为空：只记账、不执行（调用方走自己的单线程路径）。
+        // ★ T2 泄漏防线：这里必须回收本线程未消费的预留。`decide_intraop` 判并行成功
+        //   时已经把 (blocks-1) 预留进 g_inflight_blocks，而这一档是「决策说并行、
+        //   调用方却给了空块体 / 直接放弃执行」的唯一入口 ⇒ 不在这里回收，
+        //   g_inflight_blocks 就**永久泄漏**，后续每帧的 current_load() 被抬高、
+        //   budget 被永久压低（表现为「跑一阵之后莫名不再并行」）。
+        sub_inflight_blocks(take_pending_reservation());
         report.blocks = 1;
         report.reason = (!fn) ? intraop_fallback::too_small : to_fallback(d.reject);
         note_intraop_decision(d);
@@ -661,12 +918,53 @@ intraop_run_report run_intraop_decided(const intraop_decision& d, int block_hint
     tc.fn = fn;
     tc.user = ctx;
 
+    // ── T2：在飞块记账 = 「消费决策前预留」+「按实际占用量回收」──
+    // 预留已在 decide_intraop ⑦ 用 reserve_inflight_blocks 原子拿到（那是闭合多帧竞态
+    // 的必要位置：必须在决策返回前，后到帧的 current_load() 才看得见；且 CAS 保证了
+    // peak_inflight_blocks ≤ cap 是结构性事实而非估值）。
+    // 这里**绝不扩张**——扩张就会绕过 ⑦ 的硬门重新引入超订：
+    //   · 正常 decide→run 配对：pending == dispatched ⇒ 派发后一次性全额回收；
+    //   · 少派发（pending > dispatched，含 d.blocks 被调用方改小）：多预留的差额**派发前**退回；
+    //   · pending == 0 且 dispatched > 0（nominal_width_context 的 env_off / pool_uninit
+    //     回退，以及手工构造 / 跨线程传入、没走 decide 的决策）：这类**根本没有预占**，
+    //     按「不扩张」原则不补，也**绝不回收** dispatched —— 否则计数器负向漂移（P1-1）。
+    //     它占的块不记进 g_inflight_blocks，只影响观测面的乐观程度，不会造成真实超订。
+    //
+    // ⚠ **P1-1 的根因就是上一版的最后一句**：这里原本无条件 `sub(dispatched)`，
+    //   把「dispatched」错当成了「计数器真实加过的量」，于是任何没预占却派发的路径
+    //   （`MYLIB_INTRAOP=0` 的 nominal 回退首当其冲，实跑 `load_instant=-10192`）
+    //   都会把计数器推成负值。
+    //
+    // ── T2 修复轮（P1-1）：回收量改为「只回收实际占过的部分」，两种偏差在同一处闭合 ──
+    // BUG（修复前）：这里无条件 `sub_inflight_blocks(dispatched)`，而 `dispatched = d.blocks−1`
+    // 是**决策要派的块数**，不是**计数器真实加过的块数**。二者在 `decide_intraop` 的
+    // ②b `nominal_width_context()` 分支（`MYLIB_INTRAOP=0` 故障回退 / 池未初始化）不等：
+    // 该分支**不预留就返回 blocks ≥ 2**，于是 run 走正常分支、无条件回收 dispatched
+    // ⇒ `g_inflight_blocks` 负向漂移。
+    // 实跑铁证：`MYLIB_INTRAOP=0 --graphs synthetic --tiers intraop` 曾得
+    //   `load_instant=-10192`（本轮修复前复现为 **-24304**）、`peak_inflight_blocks=0`。
+    // 危害链：① 负载信号变成巨额负值；② `room = cap − cur` 被负值放大 ⇒ **CAS 硬门失效**；
+    //         ③ 脏值跨模式残留（进程级计数器）。
+    //
+    // FIX（质量轮给定，照做并补齐另一半）：回收量 = `keep = min(pending, dispatched)`，
+    // 即「只回收计数器真实加过、且确实要派的那部分」，没预占的部分**一律不回收**。
+    //
+    // ⚠ 补齐的一半：`pending > dispatched` 的差额（surplus）也必须在同一处退回。
+    //   只写 `sub(keep)` 会让 surplus **在计数器里永久泄漏**（把后续每帧的
+    //   `current_load()` 永久抬高、budget 永久压低 —— 与 t_reserved_blocks 要防的
+    //   「跑一阵之后莫名不再并行」是同一症状）。故本处一次算清两笔：
+    //       keep + surplus ≡ pending
+    //   即「净回收量恒等于 pending（计数器真实加过的量）」，且 surplus **在派发前**退回
+    //   （保持修复前的时序：那部分块并不真的占池线程，不该在派发窗口里充作占用）。
+    const int pending = take_pending_reservation();
     const int dispatched = d.blocks - 1;
-    g_inflight_blocks.fetch_add(dispatched, std::memory_order_relaxed);
+    const int keep = (pending < dispatched) ? pending : dispatched;   // 没预占的部分不回收
+    const int surplus = pending - keep;                               // 多预留的部分（须退回）
+    sub_inflight_blocks(surplus);
     const long long t0 = now_ns();
     report = run_intraop_blocks(d.blocks, block_hint, d.kind, &timed_block_entry, &tc);
     const long long total_ns = now_ns() - t0;
-    g_inflight_blocks.fetch_sub(dispatched, std::memory_order_relaxed);
+    sub_inflight_blocks(keep);
 
     const bool degraded = (report.reason != intraop_fallback::none) || report.blocks < 2;
     const long long block_ns = tc.max_ns.load(std::memory_order_relaxed);
@@ -683,6 +981,9 @@ intraop_run_report run_intraop_decided(const intraop_decision& d, int block_hint
             s.rejected_degraded += 1;
             const intraop_reject r = to_reject(report.reason);
             s.reject_reason[reject_index(r)] += 1;
+            // A3：退化档同样按算子种类分格（与上一行同源；本处原因取自执行器回来补记的 r，
+            // 种类取自决策 d.kind ⇒ 矩阵行和仍恒等于 reject_reason[r]）
+            s.reject_reason_by_kind[reject_index(r)][kind_index(d.kind)] += 1;
             s.last_reject = r;
         }
     }
@@ -731,8 +1032,16 @@ intraop_sched_stats get_intraop_sched_stats() {
     out.rejected_calls = s.rejected_calls;
     out.rejected_degraded = s.rejected_degraded;
     for (size_t i = 0; i < kRejectCount; ++i) out.reject_reason[i] = s.reject_reason[i];
+    // A3 归属辨清：按 [原因][算子种类] 的矩阵与按种类的决策计数（纯拷贝，无计算）
+    for (size_t i = 0; i < kRejectCount; ++i) {
+        for (size_t k = 0; k < kKindCount; ++k) {
+            out.reject_reason_by_kind[i][k] = s.reject_reason_by_kind[i][k];
+        }
+    }
+    for (size_t k = 0; k < kKindCount; ++k) out.decisions_by_kind[k] = s.decisions_by_kind[k];
     out.peak_blocks = s.peak_blocks;
     out.peak_width_budget = s.peak_width_budget;
+    out.peak_inflight_blocks = s.peak_inflight_blocks;
     for (size_t i = 0; i < kKindCount; ++i) {
         out.unit_cost_ns[i] = s.unit_cost[i].empty() ? 0.0 : s.unit_cost[i].mean();
     }
@@ -742,6 +1051,14 @@ intraop_sched_stats get_intraop_sched_stats() {
     out.load_mean = s.load.empty() ? 0.0 : s.load.mean();
     out.load_instant = current_load();
     out.load_samples = s.load_samples;
+    // T2：load_effective 聚合（T1 声明不可得、此处补齐）
+    out.load_effective_mean = s.load_effective.empty() ? 0.0 : s.load_effective.mean();
+    out.load_effective_peak = s.peak_load_effective;
+    out.load_effective_samples = s.load_effective_samples;
+    for (size_t i = 0; i < 4; ++i) {
+        out.load_peak_by_inflight[i] = s.peak_load_by_inflight[i];
+        out.load_samples_by_inflight[i] = s.samples_by_inflight[i];
+    }
     for (size_t i = 0; i < kKindCount; ++i) {
         out.speedup_mean[i] = s.speedup[i].empty() ? 0.0 : s.speedup[i].mean();
     }
@@ -775,8 +1092,22 @@ void reset_intraop_sched_stats() {
     s.rejected_calls = 0;
     s.rejected_degraded = 0;
     for (size_t i = 0; i < kRejectCount; ++i) s.reject_reason[i] = 0;
+    // A3 归属辨清：新增观测面一并清零（测试确定性复现的必要条件）
+    for (size_t i = 0; i < kRejectCount; ++i) {
+        for (size_t k = 0; k < kKindCount; ++k) s.reject_reason_by_kind[i][k] = 0;
+    }
+    for (size_t k = 0; k < kKindCount; ++k) s.decisions_by_kind[k] = 0;
     s.peak_blocks = 0;
     s.peak_width_budget = 0;
+    s.peak_inflight_blocks = 0;
+    // T2：load_effective 聚合与按在途上下文分档一并复位
+    s.load_effective.reset();
+    s.load_effective_samples = 0;
+    s.peak_load_effective = 0.0;
+    for (size_t i = 0; i < 4; ++i) {
+        s.peak_load_by_inflight[i] = 0.0;
+        s.samples_by_inflight[i] = 0;
+    }
     s.last_reject = intraop_reject::hint_off;
     s.last_work_units = 0;
     s.last_blocks = 1;
@@ -784,6 +1115,13 @@ void reset_intraop_sched_stats() {
     s.last_save_ns = 0.0;
     s.last_overhead_ns = 0.0;
     g_inflight_blocks.store(0, std::memory_order_relaxed);
+    t_reserved_blocks = 0;   // T2：连同本线程未消费的预留一起清掉（测试可确定复现）
+}
+
+// T8 / S1-b：只读出口，供 continuation 执行器的弹性份额做「总量闸」扣减。
+// 语义见头文件：**同步**路径的在飞块数（预留在飞、尚未回收）。无锁只读。
+int intraop_inflight_blocks() {
+    return g_inflight_blocks.load(std::memory_order_relaxed);
 }
 
 } // namespace AI::neural_network::core

@@ -121,6 +121,17 @@ std::int64_t node_cost(const PlanNode& n) {
     if (k == "detect_head") {
         return int_param(p, "in_channels_list", 0) * 512 + 4096;
     }
+    if (k == "pose_head") {
+        // 与 detect_head 同款：**只由 IR params 派生的整数成本**（无浮点、无形状/
+        // 运行期依赖、无随机或时间项）⇒ 同一 IR 在不同进程/不同运行下逐位相同，
+        // pose 图的 bitmap/schedule/plan_hash 因此可复现（C12）。算力主项是 cv4 三尺度
+        // CBS（每层 in×out）：Σ(in_channels_list) × kpt_channels × branch_depth × 256，
+        // 常数项 8192 与 detect_head 的 4096 同量级；det-only 图无 pose_head ⇒ 既有
+        // 5 个 plan_hash 台账不受影响。
+        return int_param(p, "in_channels_list", 0) * int_param(p, "kpt_channels", 1) *
+                   int_param(p, "branch_depth", 1) * 256 +
+               8192;
+    }
     return 512;
 }
 

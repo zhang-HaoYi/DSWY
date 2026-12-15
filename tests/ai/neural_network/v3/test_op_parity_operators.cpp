@@ -3,8 +3,8 @@
 // 方案 §6 T9 质量门 1/2/4（2026-11-15 用户裁定 C2 口径）：
 //   ① 覆盖门（清单 100% 以**运行时注册表**为准）：`Registry::operator_keys()` 与
 //      「本文件可构造并实际对拍的算子集合」做集合相等断言，多一个或少一个都失败。
-//      当前 13 个（conv2d / batch_norm / silu / max_pool2d / upsample / concat / c2f /
-//      sppf / detect_head / conv_bn_silu / dense / activation / dfl_anchor）。
+//      当前 14 个（conv2d / batch_norm / silu / max_pool2d / upsample / concat / c2f /
+//      sppf / detect_head / pose_head / conv_bn_silu / dense / activation / dfl_anchor）。
 //   ② 位级门：参考 = v3 解释器（顺序、逐算子整节点 forward）；优化 = v3 并行执行器
 //      （块内核开/关 × inline_policy auto/never/always × 在途 1/2）。除 C2 显式例外
 //      （conv(+bn)(+silu) 折叠，见 test_op_parity_fusion.cpp）外全部 memcmp==0，
@@ -26,6 +26,7 @@
 #include "test_op_parity_common.h"
 
 #include "AI/neural_network/config/config_parser.h"
+#include "AI/neural_network/core/intraop_scheduler.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/composite_operator.h"
 #include "AI/neural_network/registry/builtin_registry.h"
@@ -239,6 +240,31 @@ bool build_case(const std::string& key, OpCase& c) {
         c.ir.outputs = {"y"};
         c.inputs = {make_input({1, 8, 8, 8}, 10), make_input({1, 16, 4, 4}, 11),
                     make_input({1, 32, 2, 2}, 12)};
+    } else if (key == "pose_head") {
+        // pose_head 复合算子（与 detect_head 同构：三尺度输入 + 1 输出）。契约见
+        // lower.cpp 的 pose_head OperatorDesc 与 pose_head_shape_fn 的参数语义校验，
+        // 7 项参数全部必填，且必须同时满足：
+        //   kpt_shape = [K, 3]；kpt_channels = 3K；strides / in_channels_list 各 3 项；
+        //   decode_folded = true（图内已完成 dist2bbox 与 kpts_decode）；
+        //   cbs_channels 长度 = branch_depth 乘 3（scale-major），每尺度末项 = kpt_channels。
+        // 这里取 K=4（kpt_channels=12）、branch_depth=2（每尺度 1 层 CBS + 1 个 1x1 尾），
+        // 让该档真正走复合子算子链，不退化成单层直通；三尺度输入通道 8/16/32 与
+        // in_channels_list 一一对应（算子按通道数唯一匹配尺度，不假定入参顺序）。
+        c.ir.values.push_back(make_value("in0", "", ValueKind::input));
+        c.ir.values.push_back(make_value("in1", "", ValueKind::input));
+        c.ir.values.push_back(make_value("in2", "", ValueKind::input));
+        add_node(c.ir, "n", "pose_head",
+                 {{"input_00", "in0"}, {"input_01", "in1"}, {"input_02", "in2"}}, "y",
+                 {{"kpt_channels", I(12)},
+                  {"kpt_shape", IL({4, 3})},
+                  {"strides", IL({8, 16, 32})},
+                  {"in_channels_list", IL({8, 16, 32})},
+                  {"decode_folded", B(true)},
+                  {"branch_depth", I(2)},
+                  {"cbs_channels", IL({16, 12, 16, 12, 32, 12})}});
+        c.ir.outputs = {"y"};
+        c.inputs = {make_input({1, 8, 8, 8}, 17), make_input({1, 16, 4, 4}, 18),
+                    make_input({1, 32, 2, 2}, 19)};
     } else if (key == "conv_bn_silu") {
         c.ir.values.push_back(make_value("x", "", ValueKind::input));
         add_node(c.ir, "n", "conv_bn_silu", {{"input_00", "x"}}, "y",
@@ -292,7 +318,8 @@ bool build_case(const std::string& key, OpCase& c) {
 // 覆盖清单（与运行时注册表做双向集合断言；缺/多都失败）
 const char* kBuilderKeys[] = {"activation", "batch_norm", "c2f",  "concat",
                               "conv2d",     "conv_bn_silu", "dense", "detect_head",
-                              "dfl_anchor", "max_pool2d", "silu", "sppf", "upsample"};
+                              "dfl_anchor", "max_pool2d", "pose_head", "silu", "sppf",
+                              "upsample"};
 
 // ── 执行器配置矩阵（块内核开/关 × inline_policy × 在途） ────────────────────
 struct ExecCfg {
@@ -790,6 +817,120 @@ DEBUG_TEST_F(op_parity_fixture, dfl_anchor_fold_is_bit_exact) {
     }
 }
 
+// ── 门 6 补：输入高度参数化 + 决策器账（office@640 位级门用；纯增量） ────────
+//
+// 为什么需要：@160 的决策器被 grain 主导（bench 同图 160 实测 `parallel_calls=0`，
+// 本档实测 3~11 次/进程、随实测成本窗抖动），两臂位级相等**不足以**证明「并行路径
+// 被验过」——没有一行代码走 `intraop_subtask_scope` 时 bit_equal 只是「两臂都没并行」。
+// bench 在 @640 测得 `parallel_calls 680~735/帧组`，只有 640 档才真正验到算子内并行 ⇒
+// 高度必须能换到 640，并且必须能从**决策器自己的账**证明「这一臂真的并行了」。
+//
+// 输出契约（C1 兼容）：`T9_INLINE_INTRAOP_HW` 未设 ⇒ 高度 160、不打印 stats，
+// stdout 与本档引入时逐字一致（默认门的 SHA256 不受影响）。设了才多打一行
+// `[inline-intraop][stats] …`。stats 为**每臂 delta**（构造 Session 前 → 跑完一帧后
+// 快照 `core::get_intraop_sched_stats()` 相减），不受进程内其它用例的累计值干扰。
+int inline_intraop_hw() {
+    const char* s = std::getenv("T9_INLINE_INTRAOP_HW");
+    if (s == nullptr || s[0] == '\0') return 160;  // 缺省：与引入时逐字一致
+    const std::string t(s);
+    bool digits = !t.empty() && t.size() <= 5;
+    for (char c : t) {
+        if (c < '0' || c > '9') digits = false;
+    }
+    const int v = digits ? std::atoi(t.c_str()) : 0;
+    if (v <= 0) {
+        std::cout << "[inline_intraop] T9_INLINE_INTRAOP_HW=\"" << t
+                  << "\" 非法（需正整数）⇒ 回退 160" << std::endl;
+        return 160;
+    }
+    return v;
+}
+
+struct InlineIntraopStatsDelta {
+    std::uint64_t decisions = 0;
+    std::uint64_t parallel_calls = 0;
+    std::uint64_t rejected_calls = 0;
+    std::uint64_t rejected_degraded = 0;
+    std::uint64_t by_kind[static_cast<std::size_t>(core::intraop_op_kind::kinds)] = {};
+    std::uint64_t reject[static_cast<std::size_t>(core::intraop_reject::kinds)] = {};
+    // [原因][种类] 矩阵：与 `reject` 同源同点累加（scheduler 的 note_locked 保证
+    // Σ_r reject_by_kind[r][k] == 该种类的被拒次数，退化那笔另记 rejected_degraded）。
+    std::uint64_t reject_by_kind[static_cast<std::size_t>(core::intraop_reject::kinds)]
+                                [static_cast<std::size_t>(core::intraop_op_kind::kinds)] = {};
+};
+
+InlineIntraopStatsDelta inline_intraop_stats_delta(
+    const core::intraop_sched_stats& a, const core::intraop_sched_stats& b) {
+    InlineIntraopStatsDelta d;
+    d.decisions = b.decisions - a.decisions;
+    d.parallel_calls = b.parallel_calls - a.parallel_calls;
+    d.rejected_calls = b.rejected_calls - a.rejected_calls;
+    d.rejected_degraded = b.rejected_degraded - a.rejected_degraded;
+    for (std::size_t k = 0; k < static_cast<std::size_t>(core::intraop_op_kind::kinds); ++k) {
+        d.by_kind[k] = b.decisions_by_kind[k] - a.decisions_by_kind[k];
+    }
+    for (std::size_t r = 0; r < static_cast<std::size_t>(core::intraop_reject::kinds); ++r) {
+        d.reject[r] = b.reject_reason[r] - a.reject_reason[r];
+        for (std::size_t k = 0; k < static_cast<std::size_t>(core::intraop_op_kind::kinds); ++k) {
+            d.reject_by_kind[r][k] = b.reject_reason_by_kind[r][k] -
+                                     a.reject_reason_by_kind[r][k];
+        }
+    }
+    return d;
+}
+
+void print_inline_intraop_stats(const char* arm, const InlineIntraopStatsDelta& d) {
+    constexpr std::size_t kReasons =
+        static_cast<std::size_t>(core::intraop_reject::kinds);
+    std::uint64_t top_n = 0;
+    const char* top_name = "none";
+    for (std::size_t r = 0; r < kReasons; ++r) {
+        if (d.reject[r] > top_n) {
+            top_n = d.reject[r];
+            top_name = core::intraop_reject_name(static_cast<core::intraop_reject>(r));
+        }
+    }
+    std::cout << "[inline-intraop][stats] arm=" << arm
+              << " decisions=" << d.decisions
+              << " parallel_calls=" << d.parallel_calls
+              << " rejected_calls=" << d.rejected_calls
+              << " rejected_degraded=" << d.rejected_degraded
+              << " decisions_by_kind=conv2d:" << d.by_kind[0]
+              << "/pooling:" << d.by_kind[1] << "/concat:" << d.by_kind[2]
+              << " top_reject=" << top_name << ":" << top_n << std::endl;
+}
+
+// 按算子种类再拆一刀：回答「这几百次并行里有没有 conv2d」——位级门的强度取决于它
+// （concat/pooling 只是搬运/比较，conv2d 才有浮点归约顺序问题）。
+// `par_from_rej = decisions_by_kind[k] − Σ_r reject_reason_by_kind[r][k]`；
+// 该式在本进程 `rejected_degraded == 0` 时与真实并行次数**精确相等**（退化那笔不进
+// 矩阵，行 1 的 rejected_degraded 字段就是它的自证）。
+void print_inline_intraop_stats_by_kind(const char* arm, const InlineIntraopStatsDelta& d) {
+    static const char* const kKindNames[] = {"conv2d", "pooling", "concat"};
+    constexpr std::size_t kReasons =
+        static_cast<std::size_t>(core::intraop_reject::kinds);
+    constexpr std::size_t kKinds =
+        static_cast<std::size_t>(core::intraop_op_kind::kinds);
+    std::cout << "[inline-intraop][stats-kind] arm=" << arm;
+    for (std::size_t k = 0; k < kKinds; ++k) {
+        std::uint64_t rej = 0;
+        std::uint64_t top_n = 0;
+        const char* top_name = "none";
+        for (std::size_t r = 0; r < kReasons; ++r) {
+            rej += d.reject_by_kind[r][k];
+            if (d.reject_by_kind[r][k] > top_n) {
+                top_n = d.reject_by_kind[r][k];
+                top_name = core::intraop_reject_name(static_cast<core::intraop_reject>(r));
+            }
+        }
+        const std::uint64_t par = d.by_kind[k] >= rej ? d.by_kind[k] - rej : 0;
+        std::cout << " | " << kKindNames[k] << ": dec=" << d.by_kind[k]
+                  << " par_from_rej=" << par << " rej=" << rej
+                  << " top=" << top_name << ":" << top_n;
+    }
+    std::cout << std::endl;
+}
+
 // ── 门 6：inline_intraop 通道诊断档（office 37 节点；不参与位级 PASS/FAIL） ──
 //
 // 为什么用环境变量开关：该档按定义**非确定**（算子内 intraop 的块切分随运行变化，
@@ -851,7 +992,12 @@ DEBUG_TEST_F(op_parity_fixture, inline_intraop_channel_measurement) {
     if (!bind_r.ok()) return;
     ExecPlan& plan = plan_r.value();
 
-    const Tensor input = make_input({1, 3, 160, 160}, 160);
+    const char* hw_env = std::getenv("T9_INLINE_INTRAOP_HW");
+    const bool stats_on = hw_env != nullptr && hw_env[0] != '\0';
+    const int hw = inline_intraop_hw();
+    const Tensor input = make_input(
+        {1, 3, static_cast<std::size_t>(hw), static_cast<std::size_t>(hw)},
+        static_cast<std::uint32_t>(hw));
     v3run::Interpreter interp(plan);
     auto ref_r = interp.forward({input});
     DEBUG_ASSERT_TRUE(ref_r.ok());
@@ -864,7 +1010,7 @@ DEBUG_TEST_F(op_parity_fixture, inline_intraop_channel_measurement) {
     const Arm arms[] = {{"inline_intraop=false", false}, {"inline_intraop=true", true}};
     op_parity::Row row;
     row.op = "inline_intraop";
-    row.case_name = "office37@160";
+    row.case_name = "office37@" + std::to_string(hw);
     bool all_bit = true;  // 两档都位级才算「本轮位级」
     for (const Arm& arm : arms) {
         v3run::SessionOptions so;
@@ -873,6 +1019,8 @@ DEBUG_TEST_F(op_parity_fixture, inline_intraop_channel_measurement) {
         so.use_block_kernels = true;
         so.inline_policy = v3run::InlinePolicy::auto_single_frame;
         so.inline_intraop = arm.intraop;
+        // 决策器账（每臂 delta）：只观测，不参与任何断言/执行路径。
+        const core::intraop_sched_stats stats_before = core::get_intraop_sched_stats();
         v3run::Session session(plan, so);
         DEBUG_ASSERT_TRUE(session.valid());
         if (!session.valid()) return;
@@ -882,6 +1030,7 @@ DEBUG_TEST_F(op_parity_fixture, inline_intraop_channel_measurement) {
         const op_parity::CompareResult cr =
             op_parity::compare_outputs(run.value(), ref_r.value());
         const v3run::SessionStats st = session.stats();
+        const core::intraop_sched_stats stats_after = core::get_intraop_sched_stats();
         ++row.cases;
         if (cr.diff_elems > row.diff_elems) row.diff_elems = cr.diff_elems;
         if (cr.max_abs > row.max_abs) row.max_abs = cr.max_abs;
@@ -894,6 +1043,12 @@ DEBUG_TEST_F(op_parity_fixture, inline_intraop_channel_measurement) {
                   << " max_ulp=" << cr.max_ulp
                   << " nodes_inlined=" << st.nodes_inlined
                   << " inline_waits=" << st.inline_waits << std::endl;
+        if (stats_on) {
+            const InlineIntraopStatsDelta d =
+                inline_intraop_stats_delta(stats_before, stats_after);
+            print_inline_intraop_stats(arm.name, d);
+            print_inline_intraop_stats_by_kind(arm.name, d);
+        }
         DEBUG_EXPECT_EQ(st.inline_waits, static_cast<std::uint64_t>(0));
     }
     // 结论：该档是「显式登记的非位级诊断」——不参与位级 PASS/FAIL（缺省保持 false；

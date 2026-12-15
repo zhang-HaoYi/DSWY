@@ -29,6 +29,10 @@ const std::vector<HelpRow>& help_rows() {
         {"ling_shu",
          "前端启动器 #1",
          "探活后端 -> 拉起自身 --server -> UI=ON 进 UI 占位接口 / OFF 打印后端地址退出 0"},
+        {"ling_shu [--noui|--no_ui|--no-ui]",
+         "UI 门开关",
+         "三别名统一修饰前端启动器：拉起后端后跳过 UI 循环；不是启动模式、不参与既有互斥矩阵，"
+         "可与任意模式并存（非启动器模式无效果）"},
         {"ling_shu --server [--port N]",
          "后端常驻 #2",
          "常驻本地 HTTP 服务（127.0.0.1 三端点 + exe 旁 lingshu.ctl），不退出"},
@@ -57,8 +61,8 @@ const std::vector<HelpRow>& help_rows() {
          "模型详情、llama 运行配置，并追加全局运行参数现值与模型固定内参"},
         {"ling_shu --run <name> [--port N]",
          "本地运行",
-         "闸门放行后拉起 llama-server 进入交互会话（逐 token 流式输出，exit 退出）；"
-         "--port 指定 llama 端口（8765 为保留端口不可用），不给则自动从 8081 起选空闲端口"},
+         "复用或拉起灵枢后端进入交互会话（/lingshu/v1/chat/completions 逐 token 流式输出，"
+         "exit 退出；llama-server 由后端持有）；--port 指定灵枢后端端口（8765 保留不可用）"},
         {"ling_shu --help",
          "帮助 #9",
          "输出本帮助文本（前端本地静态输出，无业务逻辑）；-h 为等价别名"},
@@ -85,7 +89,7 @@ void print_help() {
               << "  3. --stop/#3-#8/--run 之间互斥：单次只能给一个；"
                  "--set 的多对 k=v 属同一命令的参数，不算多个命令。\n"
               << "  4. --port 只允许与 --server 或 --run 同现，单独出现按参数矛盾退出 2；"
-                 "--server 下为后端端口，--run 下为 llama-server 端口"
+                 "--server 下为后端端口，--run 下为灵枢后端端口（llama 端口由后端分配）"
                  "（8765 为保留端口，--run 显式指定即退 2）。\n"
               << "  5. --update 是 --install llama 的附加限定参数（不新增模式）："
                  "只能与 --install llama 同现，单独出现或与其他模式并存按参数矛盾退出 2。"

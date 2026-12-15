@@ -78,9 +78,13 @@ platform_result<void> socket::open() {
     if (config_.keep_alive) {
         platform::detail::set_keep_alive(handle_, true);
     }
-    if (config_.timeout_ms > 0) {
-        platform::detail::set_send_timeout(handle_, config_.timeout_ms);
-        platform::detail::set_recv_timeout(handle_, config_.timeout_ms);
+    const uint32_t effective_send_timeout = config_.send_timeout_ms > 0 ? config_.send_timeout_ms : config_.timeout_ms;
+    const uint32_t effective_recv_timeout = config_.recv_timeout_ms > 0 ? config_.recv_timeout_ms : config_.timeout_ms;
+    if (effective_send_timeout > 0) {
+        platform::detail::set_send_timeout(handle_, effective_send_timeout);
+    }
+    if (effective_recv_timeout > 0) {
+        platform::detail::set_recv_timeout(handle_, effective_recv_timeout);
     }
     if (config_.send_buffer_size > 0) {
         platform::detail::set_send_buffer_size(handle_, config_.send_buffer_size);
@@ -199,9 +203,13 @@ platform_result<void> socket::set_config(const socket_config& config) {
     if (config.keep_alive) {
         platform::detail::set_keep_alive(handle_, true);
     }
-    if (config.timeout_ms > 0) {
-        platform::detail::set_send_timeout(handle_, config.timeout_ms);
-        platform::detail::set_recv_timeout(handle_, config.timeout_ms);
+    const uint32_t effective_send_timeout = config.send_timeout_ms > 0 ? config.send_timeout_ms : config.timeout_ms;
+    const uint32_t effective_recv_timeout = config.recv_timeout_ms > 0 ? config.recv_timeout_ms : config.timeout_ms;
+    if (effective_send_timeout > 0) {
+        platform::detail::set_send_timeout(handle_, effective_send_timeout);
+    }
+    if (effective_recv_timeout > 0) {
+        platform::detail::set_recv_timeout(handle_, effective_recv_timeout);
     }
     if (config.send_buffer_size > 0) {
         platform::detail::set_send_buffer_size(handle_, config.send_buffer_size);

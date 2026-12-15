@@ -7,6 +7,7 @@
  * - 路径路由（精确匹配、前缀匹配）
  * - 请求处理器注册
  * - 错误处理（404、500）
+ * - 流式响应（chunked / SSE，附加 API）
  * - 优雅关闭
  */
 
@@ -24,6 +25,9 @@
 #include <mutex>
 #include <atomic>
 #include <regex>
+#include <thread>
+#include <unordered_set>
+#include <optional>
 #include "config.hpp"
 
 namespace network::api {
@@ -43,8 +47,73 @@ using http_handler_fn = std::function<network::http::response(const network::htt
  * @return HTTP 响应
  */
 using error_handler_fn = std::function<network::http::response(const network::http::request& req,
-                                                               int status_code,
-                                                               const std::string& message)>;
+                                                                int status_code,
+                                                                const std::string& message)>;
+
+/**
+ * @brief 流式分块写出器
+ *
+ * 由服务器在调用流式处理器时构造；每次 write 生成一个 HTTP chunked 分帧。
+ * 处理器返回后服务器自动写出结束分帧（0\r\n\r\n）。
+ */
+class MYLIB_API stream_writer {
+public:
+    stream_writer(const stream_writer&) = delete;
+    stream_writer& operator=(const stream_writer&) = delete;
+
+    /**
+     * @brief 写出一个 chunked 分帧
+     * @return 是否写出成功
+     */
+    bool write(const char* data, size_t length);
+
+    /**
+     * @brief 写出一个字符串分帧
+     */
+    bool write(const std::string& chunk);
+
+    /**
+     * @brief 写出是否已失败（断开或底层发送失败）
+     */
+    bool fail() const;
+
+    /**
+     * @brief 写出 chunked 结束分帧（幂等，重复调用不会重复写出）
+     */
+    bool finish();
+
+    /**
+     * @brief 是否已写出结束分帧
+     */
+    bool is_finished() const;
+
+private:
+    friend class http_server;
+    explicit stream_writer(network::handle_type client);
+
+    network::handle_type client_;
+    bool failed_ = false;
+    bool finished_ = false;
+};
+
+/**
+ * @brief 流式处理器类型
+ * @param req 原始 HTTP 请求
+ * @param writer 分块写出器
+ */
+using stream_handler_fn = std::function<void(const network::http::request& req,
+                                              stream_writer& writer)>;
+
+/**
+ * @brief 流式响应配置
+ */
+struct MYLIB_API stream_response {
+    int status_code = 200;
+    std::string reason_phrase;
+    std::string content_type = "text/event-stream";
+    network::http::headers_type headers;
+    stream_handler_fn handler;
+};
 
 /**
  * @brief 路由匹配类型
@@ -66,6 +135,16 @@ struct route_entry {
 };
 
 /**
+ * @brief 流式路由条目
+ */
+struct route_stream_entry {
+    std::string pattern;
+    route_match_type match_type;
+    network::http::method method;
+    stream_response response;
+};
+
+/**
  * @brief HTTP 服务器配置
  */
 struct MYLIB_API http_server_config {
@@ -77,7 +156,7 @@ struct MYLIB_API http_server_config {
 };
 
 /**
- * @brief HTTP 服务器
+ * @brief 轻量级 HTTP 服务器
  */
 class MYLIB_API http_server {
 public:
@@ -129,6 +208,19 @@ public:
     void route(const std::string& path, network::http::method method,
                http_handler_fn handler,
                route_match_type match_type = route_match_type::exact);
+
+    /**
+     * @brief 注册流式 GET 路由（附加 API，不影响普通路由）
+     */
+    void stream_get(const std::string& path, stream_response response,
+                    route_match_type match_type = route_match_type::exact);
+
+    /**
+     * @brief 注册流式任意方法路由（附加 API）
+     */
+    void stream_route(const std::string& path, network::http::method method,
+                      stream_response response,
+                      route_match_type match_type = route_match_type::exact);
 
     /**
      * @brief 注册中间件（所有路由前执行）
@@ -197,6 +289,17 @@ private:
     http_handler_fn find_handler(const network::http::request& req) const;
 
     /**
+     * @brief 流式路由匹配
+     */
+    std::optional<stream_response> find_stream_handler(const network::http::request& req) const;
+
+    /**
+     * @brief 启动流式响应（在专用线程写出）
+     */
+    bool handle_stream(network::handle_type client, const network::http::request& req,
+                       bool keep_alive);
+
+    /**
      * @brief 构建 404 响应
      */
     network::http::response make_404(const network::http::request& req) const;
@@ -210,8 +313,8 @@ private:
      * @brief 构建标准响应
      */
     network::http::response make_response(int status_code,
-                                           const std::string& body,
-                                           const std::string& content_type = "text/plain") const;
+                                          const std::string& body,
+                                          const std::string& content_type = "text/plain") const;
 
     /**
      * @brief 判断请求是否希望保持连接（Keep-Alive）
@@ -232,14 +335,25 @@ private:
     http_server_config config_;
     std::unique_ptr<network::tcp_server> tcp_server_;
     std::vector<route_entry> routes_;
+    std::vector<route_stream_entry> stream_routes_;
     std::vector<http_handler_fn> middlewares_;
     error_handler_fn error_handler_;
     std::atomic<bool> running_{ false };
-    std::mutex route_mutex_;
+    mutable std::mutex route_mutex_;
 
     // 每个客户端的接收缓冲区，用于流式解析 HTTP 请求
     std::map<network::handle_type, std::string> client_buffers_;
     std::mutex buffers_mutex_;
+
+    // 流式写出状态（shared_ptr 让写出线程不持有 this，stop() 超时后可安全 detach）
+    std::shared_ptr<std::unordered_set<network::handle_type>> streaming_clients_;
+    std::shared_ptr<std::mutex> stream_clients_mutex_;
+    struct stream_task {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+    std::vector<stream_task> stream_tasks_;
+    std::mutex stream_tasks_mutex_;
 };
 
 }

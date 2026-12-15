@@ -38,7 +38,7 @@ namespace rhi {
 
         // ===== 显存溢出模式接口（VRAM 卸载）=====
         // 默认空实现（非池化后端 / 无溢出支持时安全退化，行为与原来完全一致）：
-        // 溢出缓冲数据驻留主机内存（gpu_tensor.host_data），VRAM 仅在「使用期」
+        // 溢出缓冲数据驻留主机内存（调用方主机镜像），VRAM 仅在「使用期」
         // （upload→dispatch→download）分配；回池确认（GPU 已完成）后释放 VRAM。
         // 标记/查询溢出模式
         virtual void set_overflow(bool /*v*/) {}

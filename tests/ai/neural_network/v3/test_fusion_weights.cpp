@@ -7,8 +7,9 @@
 //      不启用融合时旧口径 V3W1001「37 vs 23」不再出现（本用例为 3 vs 1 的同型）
 //   ③ 与未融合三连（conv→bn→silu）的数值对比：**逐字节 memcmp + ULP 分布实测**，
 //      断言按实测口径写（阈值可翻红），并在日志里如实打印「位级 / 非位级」
-//   ④ 默认关闭：enable_fusion 缺省 false ⇒ 计划形态与 plan_hash 不变；
-//      显式启用才折成 conv_bn_silu（两条路径 plan_hash 必然不同）
+//   ④ 显式关闭：enable_fusion 缺省 true（T9 起；T9 前缺省 false）⇒ 显式 false
+//      才回到未融合形态，计划形态与 plan_hash 不变；
+//      缺省（或显式 true）折成 conv_bn_silu（两条路径 plan_hash 必然不同）
 //
 // 口径（与 parity.md 同源）：
 //   scale_o = γ_o / sqrt(σ²_o + eps)     —— double 逐通道
@@ -387,9 +388,10 @@ DEBUG_TEST_F(fusion_weights_fixture, fused_vs_unfused_memcmp_and_ulp) {
     const std::vector<float> mean = {0.12f, -0.08f, 0.21f, -0.05f, 0.17f, 0.03f};
     const std::vector<float> var = {0.85f, 1.21f, 0.64f, 1.55f, 0.92f, 1.12f};
 
-    // 未融合：enable_fusion=false（缺省）⇒ 3 节点逐节点回填
+    // 未融合：显式 enable_fusion=false（T9 起缺省为 true）⇒ 3 节点逐节点回填
     v3c::CompileOptions off;
     off.thread_budget = kBudget;
+    off.enable_fusion = false;
     auto plan_off = v3c::compile(ir, reg, off);
     DEBUG_ASSERT_TRUE(plan_off.ok());
     if (!plan_off.ok()) return;
@@ -467,13 +469,14 @@ DEBUG_TEST_F(fusion_weights_fixture, fused_vs_unfused_memcmp_and_ulp) {
     DEBUG_EXPECT_TRUE(sum > 0.0);
 }
 
-// ── ④ 默认关闭：不启用融合 ⇒ 计划形态与 plan_hash 不变 ──────────────────────
+// ── ④ 显式关闭：不启用融合 ⇒ 计划形态与 plan_hash 不变 ──────────────────────
 DEBUG_TEST_F(fusion_weights_fixture, default_off_keeps_unfused_plan) {
     auto reg = make_folding_reg();
     const Ir ir = make_cbs_ir(2, 4, 3);
 
     v3c::CompileOptions off;
-    off.thread_budget = kBudget;  // enable_fusion 缺省 = false
+    off.thread_budget = kBudget;
+    off.enable_fusion = false;  // T9 起缺省为 true，本用例考的是显式 false 的可逆性
     auto r1 = v3c::compile(ir, reg, off);
     auto r2 = v3c::compile(ir, reg, off);
     DEBUG_ASSERT_TRUE(r1.ok());
@@ -524,6 +527,7 @@ DEBUG_TEST_F(fusion_weights_fixture, fused_vs_unfused_well_conditioned_ulp) {
 
     v3c::CompileOptions off;
     off.thread_budget = kBudget;
+    off.enable_fusion = false;  // T9 起缺省 true，本臂要未融合形态
     auto plan_off = v3c::compile(ir, reg, off);
     DEBUG_ASSERT_TRUE(plan_off.ok());
     if (!plan_off.ok()) return;

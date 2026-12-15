@@ -68,6 +68,8 @@ set(LINGSHU_SOURCES
     src/registry/run_registry.cpp
     src/resource/resource_gate.h
     src/resource/resource_gate.cpp
+    src/resource/external_memory_client.h
+    src/resource/external_memory_client.cpp
     src/resource/resource_api.h
     src/resource/resource_api.cpp
     src/roles/role_server.h
@@ -91,6 +93,11 @@ set(LINGSHU_SOURCES
     src/roles/reply_format.cpp
     src/roles/stage_placeholder.h
     src/roles/stage_placeholder.cpp
+    src/v1/tool_call_detector.h
+    src/v1/v1_runtime.h
+    src/v1/v1_runtime.cpp
+    src/v1/v1_api.h
+    src/v1/v1_api.cpp
 )
 
 # LINGSHU_BUILD_UI=ON 才编译 UI 占位接口 TU（OFF 不参与编译，约束 C4）

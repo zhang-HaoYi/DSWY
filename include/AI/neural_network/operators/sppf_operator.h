@@ -2,10 +2,16 @@
 // 提供 SPPFOperator 类声明，继承 CompositeOperator
 //
 // SPPF（Spatial Pyramid Pooling - Fast）结构：
-//   cv1: Conv2d(in→mid, 1×1) + BN + SiLU
+//   cv1: Conv2d(in→mid, 1×1) + BN [+ SiLU]   ← cv1_act 参数决定是否建/调 SiLU
 //   mp1/mp2/mp3: MaxPool2d(kernel_size, stride=1, padding=kernel_size/2)
 //   cv2: Conv2d(mid×4→out, 1×1) + BN + SiLU
 //   （mid = 中间通道数，缺省 = out_channels，保持旧行为位级兼容）
+//
+// T3（C11-④ 配置构造自身）：cv1 的激活由 IR params 的 `cv1_act`（boolean，缺省 true）
+// 决定——true ⇒ 与既有结构完全一致（conv+bn+silu）；false ⇒ 建 conv+bn、**真不建**
+// cv1 的 SiLU（cv1_act_=false，不进入子算子链也不调用），对应 ultralytics 新版
+// SPPF(cv1 act=False) 导出的裸 Conv（BN 已折进权重，前端补恒等 BN 四元组）。
+// 结构只看参数，不看模型名/opset/节点名；缺省值复现既有全部模型的现状结构。
 //
 // Forward 逻辑：
 //   x0 = cv1(input)
@@ -85,6 +91,9 @@ private:
     // 中间通道数：cv1 输出通道 = cv2 输入通道（×4）的基数；缺省 = out_channels 保旧（位级兼容）
     int mid_channels_ = 0;
     int kernel_size_ = 5;
+    // T3：cv1 是否建/调 SiLU（IR params 的 `cv1_act`，缺省 true）。
+    // false ⇒ cv1 = Conv+BN（裸 Conv 形态：BN 已折进权重，前端补恒等 BN），不建 silu。
+    bool cv1_act_ = true;
 
     // 子算子指针（供 forward 直接访问）
     std::shared_ptr<OperatorBase> cv1_conv_;

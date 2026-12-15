@@ -282,6 +282,41 @@ void node_handle::enable_multicast_discovery(const std::string& group, uint16_t 
     }
 }
 
+void node_handle::enable_multicast_discovery(const std::string& group, uint16_t port,
+                                             const std::string& iface_ip) {
+    network::discovery::multicast_config config;
+    config.multicast_group = group;
+    config.multicast_port = port;
+    config.interface_ip = iface_ip;
+
+    impl_->discovery = std::make_unique<network::discovery::multicast_discovery>(config);
+
+    auto transport = impl_->transport;
+    impl_->discovery->set_topics_provider([transport]() {
+        return transport->get_subscribed_topics();
+    });
+
+    impl_->discovery->start(impl_->name, impl_->host, impl_->port);
+
+    auto* http = dynamic_cast<http_transport*>(impl_->transport.get());
+    if (http) {
+        auto* discovery = impl_->discovery.get();
+        http->set_peer_provider([discovery](const std::string& topic) {
+            std::vector<std::pair<std::string, int>> targets;
+            if (!discovery) return targets;
+            for (const auto& n : discovery->get_discovered_nodes()) {
+                for (const auto& t : n.subs) {
+                    if (t == topic) {
+                        targets.emplace_back(n.host, n.port);
+                        break;
+                    }
+                }
+            }
+            return targets;
+        });
+    }
+}
+
 std::vector<network::discovery::discovered_node> node_handle::discover_peers(int timeout_ms) {
     if (!impl_->discovery) return {};
 
@@ -322,6 +357,40 @@ bool node_handle::enable_udp_mcast(const std::string& group, uint16_t port) {
 
 std::shared_ptr<transport> node_handle::get_mcast_transport() const {
     return impl_->mcast;
+}
+
+bool node_handle::enable_udp_mcast(const std::string& group, uint16_t port,
+                                   const std::string& iface_ip) {
+    if (impl_->mcast) {
+        impl_->mcast->shutdown();
+        impl_->mcast.reset();
+    }
+    impl_->mcast = std::make_shared<udp_mcast_transport>(group, port);
+    // 接口必须在 start() 之前指定：start() 内据此设置 IP_MULTICAST_IF 与
+    // imr_interface，启动后再设不影响已打开的 socket
+    impl_->mcast->set_multicast_interface(iface_ip);
+    impl_->mcast->start();
+    if (!impl_->mcast->is_running()) {
+        impl_->mcast.reset();
+        return false;
+    }
+    if (impl_->discovery) {
+        auto mcast = impl_->mcast;
+        auto base = impl_->transport;
+        impl_->discovery->set_topics_provider([mcast, base]() {
+            std::vector<std::string> topics = base ? base->get_subscribed_topics()
+                                                   : std::vector<std::string>{};
+            if (mcast) {
+                for (const auto& t : mcast->get_subscribed_topics()) {
+                    if (std::find(topics.begin(), topics.end(), t) == topics.end()) {
+                        topics.push_back(t);
+                    }
+                }
+            }
+            return topics;
+        });
+    }
+    return true;
 }
 #endif
 

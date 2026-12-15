@@ -21,7 +21,7 @@
 ```cpp
 #include <communication/shell.hpp>
 ```
-依赖：`config.hpp`（`MYLIB_API`）、`<stdexcept>`；实现含 `message/print.hpp`、`<cstdio>`，Windows 用 `_popen/_wpopen/_pclose` 与 `WideCharToMultiByte`。
+依赖：`config.hpp`（`MYLIB_API`）、`<stdexcept>`；实现含 `message/print.hpp`、`<cstdio>`、`<cstdlib>`（`std::getenv("SystemRoot")`），Windows 用 `_popen/_wpopen/_pclose` 与 `WideCharToMultiByte`。
 
 ## 3. API 参考
 
@@ -32,12 +32,12 @@ MYLIB_API std::string shell_w(const std::wstring& cmd);
 
 | 函数 | 平台/解释器 | 编码 | 返回 | 异常 |
 |---|---|---|---|---|
-| `shell(cmd)` | Windows：`powershell.exe /c "<cmd>"`；Linux/macOS：`/bin/bash -c "<cmd>"` | 窄字符（按当前代码页） | 命令 stdout 全量 | `popen` 失败或 `pclose` 返回 -1 → `std::runtime_error` |
+| `shell(cmd)` | Windows：`""<powershell.exe>" /c "<cmd>""`（最外层再包一对引号，见「处理流程」①）；Linux/macOS：`/bin/bash -c "<cmd>"` | 窄字符（按当前代码页） | 命令 stdout 全量 | `popen` 失败或 `pclose` 返回 -1 → `std::runtime_error` |
 | `shell_w(cmd)` | Windows：`cmd.exe /c "<cmd>"`（用 `_wpopen`） | 宽字符输入，返回 **UTF-8** | 命令 stdout（UTF-8） | `_wpopen` 失败 → `std::runtime_error` |
 
 处理流程（与实现一致）：
 
-`shell`：① 拼 `powershell.exe /c "..."` 或 `/bin/bash -c "..."`；② 打 `<shell>收到命令` 日志；③ `_popen`/`popen` 打开，失败 `print(MES::_err)` 后抛 `runtime_error("popen() failed!")`；④ `fgets` 1024 字节循环累加；⑤ `_pclose`/`pclose`，返回 -1 抛 `runtime_error`；⑥ 返回累计串。
+`shell`：① 拼命令串——Windows 为 `""<powershell.exe>" /c "<cmd>""`，即在旧形态 `"<powershell.exe>" /c "<cmd>"`（以引号开头）的最外层**再包一对引号**（原因：`_popen` 把整串交给 `cmd.exe /c` 执行，cmd 的 `/c` 首引号剥除规则在整串以引号开头时会剥掉首尾引号并破坏内层结构，旧形态命令根本不执行、stdout 恒空、stderr 报 `The directory name is invalid.`，Windows 上所有调用方取不到数据）；Linux/macOS 为 `/bin/bash -c "<cmd>"`；② 打 `<shell>收到命令` 日志；③ `_popen`/`popen` 打开，失败 `print(MES::_err)` 后抛 `runtime_error("popen() failed!")`；④ `fgets` 1024 字节循环累加；⑤ `_pclose`/`pclose`，返回 -1 抛 `runtime_error`；⑥ 返回累计串。
 
 `shell_w`（Windows）：① 用 `cmd.exe`（**非** PowerShell，避免引号嵌套）；② `_wpopen`；③ `fgetws` 读宽字符；④ `_pclose`（不检查返回值）；⑤ `WideCharToMultiByte(CP_UTF8)` 转 UTF-8 返回。空结果直接返回 `""`。
 
@@ -57,7 +57,7 @@ MYLIB_API std::string shell_w(const std::wstring& cmd);
 
 int main() {
     try {
-        // Windows: powershell.exe /c "echo hi"; Linux: /bin/bash -c "echo hi"
+        // Windows: ""<powershell.exe>" /c "echo hi""（最外层再包一对引号）; Linux: /bin/bash -c "echo hi"
         std::string out = comm::shell("echo hi");
         std::cout << out;                       // "hi\n"
     } catch (const std::runtime_error& e) {
@@ -76,6 +76,7 @@ int main() {
 - **中文乱码**：窄 `shell` 走当前代码页，Windows 默认 GBK。非 ASCII 路径/输出改用 `shell_w`。
 - **想要 stderr**：`shell` 只捕获 stdout。需合并时自行加 `2>&1`（Windows PowerShell 语法不同，建议 `cmd`/`shell_w` 或改用 `ProcessPipe` 的独立 stderr）。
 - **命令很长或含特殊字符**：整串交给 shell 解释，存在注入与引号冲突风险；外部程序调用优先 `ProcessPipe`。
+- **Windows 下命令不执行、输出恒空**：`shell()` 在 Windows 把整串交给 `_popen` → `cmd.exe /c` 执行，命令串必须在最外层再包一对引号（`""<powershell.exe>" /c "<cmd>""`）；否则 cmd 的 `/c` 首引号剥除规则会静默吞掉整个命令——stdout 恒空、stderr 报 `The directory name is invalid.`（灵枢显存探测曾因此 `device_count=0`）。改动 `src/communication/core/shell.cpp` 的拼接逻辑时必须保留最外层那对引号。
 - **退出码拿不到**：见上文警告，`shell` 不暴露非零退出码。
 
 ## 待确认清单

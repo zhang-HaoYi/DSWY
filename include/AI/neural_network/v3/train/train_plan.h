@@ -6,7 +6,7 @@
 //     ① 追加损失节点（每任务一个，参数来自 task head spec / 配置，表驱动）
 //     ② 由 plan 的依赖图生成反向序（不是手写逆序循环；只含对损失有梯度贡献的节点）
 //     ③ 按 plan 的 value 形状登记梯度缓冲（追加到 plan.memory 槽表）
-//     ④ 绑定优化器/调度器参数（TrainBinding）
+//     ④ 绑定优化器/调度器参数（TrainOptions 随计划保存，执行体只读）
 // - plan_hash 可区分：train 计划含 variant=train、损失节点、梯度槽 ⇒ canonical_json
 //   与 infer 计划不同；infer 计划的 hash 行为一字未改（本 pass 不改 compile）。
 // - 派生发生在**编译期**；执行期 TrainRunner 只消费 plan，不做图变换、不分支图结构。
@@ -20,10 +20,12 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
+#include "AI/neural_network/compute/compute_device.h"
 #include "AI/neural_network/v3/compile/compile.h"
 #include "AI/neural_network/v3/compile/exec_plan.h"
 #include "AI/neural_network/v3/ir/ir.h"
@@ -33,15 +35,35 @@
 
 namespace AI::neural_network::v3::train {
 
-// ── 训练编译选项（损失参数表驱动；优化器/调度器绑定）────────────────────────
+// ── 训练选项（v3 自有，不借 v1 训练头）──────────────────────────────────────
+// 一份结构同时承担「编译期派生输入」与「计划内随存配置」两职：损失参数、优化器/调度器
+// 与训练循环参数都在这里定义语义，TrainPlan 原样保存一份，执行体只读不再另求配置。
 struct TrainOptions {
     // 全局损失配置（键见 loss::apply_loss_params）；任务 head spec 内的 loss_* 键
     // 可按任务覆盖（表驱动，改配置零代码）
     Params loss_params;
+    // 优化器 / 学习率调度（字段语义对齐 v1 TrainConfig，缺省值同 v1）
     std::string optimizer = "sgd";  // sgd | adam | adamw（经 training::Optimizer）
     double lr = 0.01;
-    double momentum = 0.0;          // >0 或 adam ⇒ binding.stateful（检查点不覆盖动量/矩）
-    double weight_decay = 0.0;
+    double momentum = 0.937;        // >0 或 adam ⇒ stateful（检查点不覆盖动量/矩）
+    double weight_decay = 0.0005;
+    double max_grad_norm = 10.0;    // 梯度裁剪阈值（0 = 关闭；裁剪在 Optimizer::step 首部）
+    std::string lr_scheduler_type = "cosine";  // cosine | step | exponential | none
+    int warmup_epochs = 3;
+    double warmup_lr = 0.001;
+    double final_lr = 0.0001;
+    // 训练循环
+    int epochs = 100;
+    std::size_t batch_size = 16;
+    unsigned seed = 42;
+    compute::compute_device device = compute::compute_device::CPU;
+    int log_every = 10;             // 每 N 批打印（0 关闭）
+    int save_every = 0;             // 每 N epoch 落检查点（0 关闭）
+    std::string checkpoint_dir;     // 检查点目录（空 = 不落盘）
+    bool log = true;                // 逐 epoch / 逐批日志总开关
+    bool evaluate_val = true;       // 每 epoch 末是否评估验证集
+    // 计划派生结果：由 compile_train 按 optimizer / momentum 算出，执行体只读
+    bool stateful = false;
 };
 
 // ── 损失节点（plan 内节点 + 消费端规格）────────────────────────────────────
@@ -60,20 +82,11 @@ struct GradBuffer {
     std::int64_t bytes = 0;      // 0 = 动态轴（形状符号维）
 };
 
-// ── 优化器/调度器绑定 ───────────────────────────────────────────────────────
-struct TrainBinding {
-    std::string optimizer = "sgd";
-    double lr = 0.01;
-    double momentum = 0.0;
-    double weight_decay = 0.0;
-    bool stateful = false;  // true ⇒ 动量/Adam 矩不在检查点内（本轮只验无状态 SGD 续训）
-    std::vector<std::string> param_owners;  // 有参数的节点名（节点序）
-};
-
 // ── train 计划 ──────────────────────────────────────────────────────────────
 struct TrainPlan {
     ExecPlan plan;                    // variant == train（含损失节点 / 反向序 / 梯度槽）
-    TrainBinding binding;
+    // 计划随存训练配置（优化器/调度器参数已由 compile_train 补齐 stateful）
+    TrainOptions options;
     std::vector<LossNodeSpec> losses;
     std::size_t forward_node_count = 0;  // plan.nodes[0, forward) = 前向（其余为损失节点）
     std::vector<GradBuffer> grad_buffers;

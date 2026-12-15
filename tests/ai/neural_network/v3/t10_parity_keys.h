@@ -7,12 +7,13 @@
 //   「自侧 kExpected」「probe 键集」「注册表 operator_keys()」三者交叉核对并打印
 //   `[KEYS] bind=header ... => SAME` / `[KEYS] bind=registry ... => SAME`。
 //
-// 键清单来源：src/AI/neural_network/v3/compile/lower.cpp 的注册（13 键，升序）。
+// 键清单来源：src/AI/neural_network/v3/compile/lower.cpp 的注册（GPU 对拍子集 13 键，
+//   升序；注册表全集现为 14 键，pose_head 属非 GPU 对拍排除集，见 kNonGpuParityKeys）。
 //   语义（两侧一致，写在本文件便于对照）：
 //   - concat / detect_head 只有 forward_multi_device（按输入数分流）；
 //   - dfl_anchor 编译期常量折叠（无算子实例/无节点）⇒ N/A（只验证折叠位级）；
-//   - conv_bn_silu 显式拒绝 fp16 存储（cbs 着色器无 fp16 变体）⇒ fp16 档轨道级 SKIP
-//     （注意：这是**轨道级**跳过，不是整键跳过，不进覆盖断言的 skipped 分区）。
+//   - conv_bn_silu 有 fp16 存储核（路线 A，无 native 源）⇒ 与其它键同口径实跑 fp16-A
+//     （自 T6 起不再有「显式拒绝 fp16 ⇒ 轨道级 SKIP」的特例）。
 //
 // 约束：只放清单与访问点；不 include 任何项目头（不把测试逻辑/库依赖耦合进头文件）。
 #pragma once
@@ -32,6 +33,31 @@ inline constexpr const char* kGpuParityKeys[] = {
 
 inline constexpr std::size_t kGpuParityKeyCount =
     sizeof(kGpuParityKeys) / sizeof(kGpuParityKeys[0]);
+
+// 非 GPU 对拍算子排除集（T9 修复轮）：注册表中存在、但不参与 GPU 对拍的算子键。
+// 语义 = CPU-only、阶段 1 无 GPU 入口（pose_head 由 T3 登记进注册表后 operator_keys()
+// 为 14 键，其 GPU 入口属阶段 2 提速范围）。键集三方交叉核对的口径为：
+//   注册表键集 − 本排除集 == kGpuParityKeys（GPU 对拍子集）。
+inline constexpr const char* kNonGpuParityKeys[] = {"pose_head"};
+
+inline constexpr std::size_t kNonGpuParityKeyCount =
+    sizeof(kNonGpuParityKeys) / sizeof(kNonGpuParityKeys[0]);
+
+// 访问点 1a：排除集（std::set 顺带去重，重复键由使用方与 probe_key_set 同口径核出）。
+inline std::set<std::string> non_gpu_parity_key_set() {
+    return std::set<std::string>(kNonGpuParityKeys,
+                                 kNonGpuParityKeys + kNonGpuParityKeyCount);
+}
+
+// 访问点 1b：注册表键集剔除排除集后的 GPU 对拍子集（三方核对用）。
+inline std::set<std::string> gpu_parity_subset(const std::set<std::string>& registry_keys) {
+    std::set<std::string> out;
+    const std::set<std::string> excl = non_gpu_parity_key_set();
+    for (const std::string& k : registry_keys) {
+        if (excl.count(k) == 0) out.insert(k);
+    }
+    return out;
+}
 
 // 访问点 1：键集合（覆盖断言用；std::set 顺带完成去重，重复键会被 probe_key_list_ok 抓出）。
 inline std::set<std::string> probe_key_set() {

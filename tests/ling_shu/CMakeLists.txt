@@ -180,9 +180,16 @@ if(TARGET mylib_runtime_device)
         NAME test_lingshu_resource_gate
         SOURCES test_lingshu_resource_gate.cpp
             ${LINGSHU_RESOURCE_GATE_SRC}
+            # T2：resource_gate 复用 run_plan 的 find_weight_gguf 与
+            # explicit_context_tokens（ctx 同源），需带上 run_plan 源
+            ${LINGSHU_RUN_PLAN_SRC}
         DEPENDS parser file debug_test runtime_device
     )
     target_include_directories(test_lingshu_resource_gate PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    # run_plan.cpp 直接使用 Winsock（pick_llama_port 的 bind 试探）
+    if(WIN32)
+        target_link_libraries(test_lingshu_resource_gate PRIVATE ws2_32)
+    endif()
     add_test(NAME test_lingshu_resource_gate COMMAND test_lingshu_resource_gate)
 else()
     message(WARNING "mylib_runtime_device 目标未定义，跳过 test_lingshu_resource_gate 构建")
@@ -196,9 +203,14 @@ if(TARGET mylib_network AND TARGET mylib_runtime_device)
         NAME test_lingshu_resource_api
         SOURCES test_lingshu_resource_api.cpp
             ${LINGSHU_RESOURCE_API_SRC}
+            # T2：闸门复用 run_plan 的 find_weight_gguf / explicit_context_tokens
+            ${LINGSHU_RUN_PLAN_SRC}
         DEPENDS parser file id network debug_test runtime_device
     )
     target_include_directories(test_lingshu_resource_api PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    if(WIN32)
+        target_link_libraries(test_lingshu_resource_api PRIVATE ws2_32)
+    endif()
     add_test(NAME test_lingshu_resource_api COMMAND test_lingshu_resource_api)
 else()
     message(WARNING "mylib_network / mylib_runtime_device 目标未定义，跳过 test_lingshu_resource_api 构建")
@@ -263,6 +275,113 @@ else()
 endif()
 
 # ------------------------------------------------------------------------------
+# T3 外部内存调控接口测试（注册→acquire→release 闭环 / fail-closed / 任务 token 独立 /
+#       config 四键白名单；假外部服务桩进程内闭环，不依赖真网络）
+# ------------------------------------------------------------------------------
+if(TARGET mylib_network AND TARGET mylib_id AND TARGET mylib_parser)
+    mylib_add_executable(
+        NAME test_lingshu_external_memory
+        SOURCES test_lingshu_external_memory.cpp
+            ${LINGSHU_DIR}/src/resource/external_memory_client.cpp
+            ${LINGSHU_RESOURCE_GATE_SRC}
+            # T2：闸门复用 run_plan 的 find_weight_gguf / explicit_context_tokens
+            ${LINGSHU_RUN_PLAN_SRC}
+        DEPENDS parser file id network debug_test runtime_device
+    )
+    target_include_directories(test_lingshu_external_memory PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    if(WIN32)
+        target_link_libraries(test_lingshu_external_memory PRIVATE ws2_32)
+    endif()
+    add_test(NAME test_lingshu_external_memory COMMAND test_lingshu_external_memory)
+endif()
+
+# ------------------------------------------------------------------------------
+# T7 --noui 测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   test_lingshu_noui      三别名解析 / 互斥无回归 / 帮助文本列别名
+#   test_lingshu_noui_gate UI 门桩（ON/OFF 两个编译链各一目标）
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_debug_test)
+    mylib_add_executable(
+        NAME test_lingshu_noui
+        SOURCES test_lingshu_noui.cpp
+            ${LINGSHU_DIR}/src/cli/cli_parser.cpp
+            ${LINGSHU_DIR}/src/cli/help_text.cpp
+        DEPENDS parser debug_test
+    )
+    target_include_directories(test_lingshu_noui PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_noui COMMAND test_lingshu_noui)
+
+    # 无 UI 编译链：不定义 LINGSHU_BUILD_UI，role_launcher 走打印地址分支。
+    mylib_add_executable(
+        NAME test_lingshu_noui_gate_off
+        SOURCES test_lingshu_noui_gate.cpp
+            ${LINGSHU_DIR}/src/roles/role_launcher.cpp
+        DEPENDS file debug_test
+    )
+    target_include_directories(test_lingshu_noui_gate_off PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_noui_gate_off COMMAND test_lingshu_noui_gate_off)
+
+    # UI 编译链：定义 LINGSHU_BUILD_UI，验证 no_ui 跳过 UI 循环。
+    mylib_add_executable(
+        NAME test_lingshu_noui_gate_on
+        SOURCES test_lingshu_noui_gate.cpp
+            ${LINGSHU_DIR}/src/roles/role_launcher.cpp
+        DEPENDS file debug_test
+        COMPILE_DEFS LINGSHU_BUILD_UI
+    )
+    target_include_directories(test_lingshu_noui_gate_on PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_noui_gate_on COMMAND test_lingshu_noui_gate_on)
+endif()
+
+# ------------------------------------------------------------------------------
+# T4 资源预算上限测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   test_lingshu_memory_budget 两预算键读写（含 3GiB 不截断）/ defaults 仍 9 键 /
+#   KV 预算 rejected 且不记账 / --ctx-size 钳制 / 先钳制后算 KV
+# ------------------------------------------------------------------------------
+if(TARGET mylib_runtime_device)
+    mylib_add_executable(
+        NAME test_lingshu_memory_budget
+        SOURCES test_lingshu_memory_budget.cpp
+            ${LINGSHU_RESOURCE_GATE_SRC}
+            ${LINGSHU_RUN_PLAN_SRC}
+        DEPENDS parser file id network debug_test runtime_device
+    )
+    target_include_directories(test_lingshu_memory_budget PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    # run_plan.cpp 直接使用 Winsock（pick_llama_port 的 bind 试探）
+    if(WIN32)
+        target_link_libraries(test_lingshu_memory_budget PRIVATE ws2_32)
+    endif()
+    add_test(NAME test_lingshu_memory_budget COMMAND test_lingshu_memory_budget)
+else()
+    message(WARNING "mylib_runtime_device 目标未定义，跳过 test_lingshu_memory_budget 构建")
+endif()
+
+# ------------------------------------------------------------------------------
+# T5 /lingshu/v1 API 测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   5 端点/配置键 / jit / model_ttl+cache_ttl / 两类 token / 流式 / 工具调用接缝
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_debug_test AND TARGET mylib_communication_llama)
+    mylib_add_executable(
+        NAME test_lingshu_v1_api
+        SOURCES test_lingshu_v1_api.cpp
+            ${LINGSHU_RUNTIME_PARAMS_SRC}
+            ${LINGSHU_REGISTRY_SRC}
+            ${LINGSHU_RESOURCE_GATE_SRC}
+            ${LINGSHU_RUN_PLAN_SRC}
+            ${LINGSHU_DIR}/src/resource/external_memory_client.cpp
+            ${LINGSHU_DIR}/src/v1/v1_runtime.cpp
+        DEPENDS parser file id network debug_test communication_llama runtime_device
+    )
+    target_include_directories(test_lingshu_v1_api PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    if(WIN32)
+        target_link_libraries(test_lingshu_v1_api PRIVATE ws2_32)
+    endif()
+    add_test(NAME test_lingshu_v1_api COMMAND test_lingshu_v1_api)
+else()
+    message(WARNING "T5 v1 API 测试依赖目标未齐备，跳过 test_lingshu_v1_api 构建")
+endif()
+
+# ------------------------------------------------------------------------------
 # 灵枢测试聚合目标：一键编译本目录全部测试（沿用 test_ai 先例）
 # ------------------------------------------------------------------------------
 add_custom_target(test_ling_shu DEPENDS
@@ -279,9 +398,113 @@ add_custom_target(test_ling_shu DEPENDS
     test_lingshu_run
     test_lingshu_run_e2e
 )
+if(TARGET test_lingshu_external_memory)
+    add_dependencies(test_ling_shu test_lingshu_external_memory)
+endif()
 if(TARGET test_lingshu_model_scope)
     add_dependencies(test_ling_shu test_lingshu_model_scope)
 endif()
 if(TARGET test_lingshu_llama_repo)
     add_dependencies(test_ling_shu test_lingshu_llama_repo)
+endif()
+if(TARGET test_lingshu_memory_budget)
+    add_dependencies(test_ling_shu test_lingshu_memory_budget)
+endif()
+if(TARGET test_lingshu_v1_api)
+    add_dependencies(test_ling_shu test_lingshu_v1_api)
+endif()
+
+# ------------------------------------------------------------------------------
+# T8 外部回调卸载测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   test_lingshu_external_unload 按 token 卸载闭环 / C6 身份确认桩拒绝不终止 /
+#   外部任务 token 别名 / token 校验失败退 3 语义不变
+# ------------------------------------------------------------------------------
+if(TARGET mylib_network AND TARGET mylib_runtime_device)
+    mylib_add_executable(
+        NAME test_lingshu_external_unload
+        SOURCES test_lingshu_external_unload.cpp
+            ${LINGSHU_RESOURCE_API_SRC}
+            # T2：闸门复用 run_plan 的 find_weight_gguf / explicit_context_tokens
+            ${LINGSHU_RUN_PLAN_SRC}
+        DEPENDS parser file id network debug_test runtime_device
+    )
+    target_include_directories(test_lingshu_external_unload PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    if(WIN32)
+        target_link_libraries(test_lingshu_external_unload PRIVATE ws2_32)
+    endif()
+    add_test(NAME test_lingshu_external_unload COMMAND test_lingshu_external_unload)
+else()
+    message(WARNING "mylib_network / mylib_runtime_device 目标未定义，跳过 test_lingshu_external_unload 构建")
+endif()
+
+# ------------------------------------------------------------------------------
+# T6 --run 经后端 /lingshu/v1/chat/completions 真流式集成测试（独立目标，
+# 不并入聚合列表，避免与并发任务改表冲突）：
+#   run_chat_loop 生产代码 -> 真实后端 v1 路由（stream_route + relay_stream）
+#   -> 进程内 llama 桩：多轮流式 / C12 前端 history 逐轮携带 / C11 v1_auth
+#   两态 / 后端拒绝经 SSE 透出
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_debug_test AND TARGET mylib_communication_llama
+        AND TARGET mylib_network AND TARGET mylib_runtime_device)
+    mylib_add_executable(
+        NAME test_lingshu_run_api
+        SOURCES test_lingshu_run_api.cpp
+            fake_llama_server.cpp
+            ${LINGSHU_DIR}/src/roles/run_chat.cpp
+            ${LINGSHU_DIR}/src/v1/v1_api.cpp
+            ${LINGSHU_DIR}/src/v1/v1_runtime.cpp
+            ${LINGSHU_RUN_PLAN_SRC}
+            ${LINGSHU_REGISTRY_SRC}
+            ${LINGSHU_RESOURCE_GATE_SRC}
+            ${LINGSHU_DIR}/src/resource/external_memory_client.cpp
+        DEPENDS parser file id network debug_test communication_llama runtime_device
+    )
+    target_include_directories(test_lingshu_run_api PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    # run_plan.cpp / fake_llama_server.cpp 直接使用 Winsock
+    if(WIN32)
+        target_link_libraries(test_lingshu_run_api PRIVATE ws2_32)
+    endif()
+    add_test(NAME test_lingshu_run_api COMMAND test_lingshu_run_api)
+else()
+    message(WARNING "T6 run API 测试依赖目标未齐备，跳过 test_lingshu_run_api 构建")
+endif()
+
+# ------------------------------------------------------------------------------
+# T6 进程级 llama-server 桩（fixture 可执行，先例 test_tool_exe_fixture，
+# 不注册 CTest）：以后端 argv（--host/--port）拉起，在指定端口模仿 llama 的
+# /health 与 /v1/chat/completions 流式应答，供 ling_shu --run 端到端人工验证
+# （真机 llama-server.exe 缺 DLL 无法运行）。用法见 fake_llama_server_main.cpp
+# 文件头：复制为 <ling_shu 输出目录>/bin/llama-server.exe。
+# ------------------------------------------------------------------------------
+add_executable(test_lingshu_fake_llama_fixture
+    fake_llama_server_main.cpp
+    fake_llama_server.cpp
+)
+target_include_directories(test_lingshu_fake_llama_fixture PRIVATE ${LINGSHU_INCLUDE_DIRS})
+if(WIN32)
+    target_link_libraries(test_lingshu_fake_llama_fixture PRIVATE ws2_32)
+endif()
+
+# ------------------------------------------------------------------------------
+# 聚合目标补齐（STANDARDS 4.6：test_<主分支> 覆盖 tests/ling_shu/ 下全部产物）：
+# T6 新增目标与此前未挂表的 T7/T8 目标统一以追加依赖的方式并入 test_ling_shu，
+# 不改动上方任何既有目标行与既有聚合列表行。
+# ------------------------------------------------------------------------------
+if(TARGET test_lingshu_run_api)
+    add_dependencies(test_ling_shu test_lingshu_run_api)
+endif()
+if(TARGET test_lingshu_external_unload)
+    add_dependencies(test_ling_shu test_lingshu_external_unload)
+endif()
+if(TARGET test_lingshu_noui)
+    add_dependencies(test_ling_shu test_lingshu_noui)
+endif()
+if(TARGET test_lingshu_noui_gate_off)
+    add_dependencies(test_ling_shu test_lingshu_noui_gate_off)
+endif()
+if(TARGET test_lingshu_noui_gate_on)
+    add_dependencies(test_ling_shu test_lingshu_noui_gate_on)
+endif()
+if(TARGET test_lingshu_fake_llama_fixture)
+    add_dependencies(test_ling_shu test_lingshu_fake_llama_fixture)
 endif()

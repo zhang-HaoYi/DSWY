@@ -116,8 +116,14 @@ void add_arg(std::vector<std::string>& argv, const std::string& flag,
 
 }  // namespace
 
+bool explicit_context_tokens(const std::map<std::string, std::string>& params,
+                             long long& out) {
+    // 与 --ctx-size 下发区间逐字对齐：闸门估算与实际 argv 同值同源（C2）
+    return numeric_in_range(params, "context_length", 1, 1048576, out);
+}
+
 std::vector<std::string> build_server_extra_args(
-    const std::map<std::string, std::string>& params) {
+    const std::map<std::string, std::string>& params, int context_budget_tokens) {
     std::vector<std::string> argv;
     argv.reserve(16);
 
@@ -126,7 +132,13 @@ std::vector<std::string> build_server_extra_args(
     // 便于测试按位置断言）
     long long value = 0;
 
-    if (numeric_in_range(params, "context_length", 1, 1048576, value)) {
+    if (explicit_context_tokens(params, value)) {
+        // T4 上下文预算：只做上限钳制、不拒绝（与 KV 预算的硬拒绝互为正交）。
+        // 钳制必须发生在 add_arg 之前且不新增 argv 项，保证 --ctx-size 仍在首个
+        // 位置、整体顺序与无预算时逐项一致。预算 0 表示不设限，等价于既有行为。
+        if (context_budget_tokens > 0 && value > context_budget_tokens) {
+            value = context_budget_tokens;
+        }
         add_arg(argv, "--ctx-size", std::to_string(value));
     }
 
@@ -312,7 +324,8 @@ std::string find_weight_gguf(const fs::path& model_dir, bool* only_mmproj) {
 RunLaunchPlan build_run_launch_plan(const std::string& model_name,
                                     const std::string& models_dir_utf8,
                                     const std::map<std::string, std::string>& params,
-                                    int preferred_port, int& exit_code, std::string& error) {
+                                    int preferred_port, int& exit_code, std::string& error,
+                                    int context_budget_tokens) {
     RunLaunchPlan plan;
     error.clear();
     exit_code = 0;
@@ -355,7 +368,7 @@ RunLaunchPlan build_run_launch_plan(const std::string& model_name,
         return plan;
     }
 
-    plan.extra_args = build_server_extra_args(params);
+    plan.extra_args = build_server_extra_args(params, context_budget_tokens);
     return plan;
 }
 

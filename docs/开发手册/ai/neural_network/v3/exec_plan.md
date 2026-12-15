@@ -38,44 +38,44 @@ ExecPlan 是编译器与执行器之间的唯一契约（方案 §0/§6 T2）：
 | 类型 | 定义位置 | 关键字段 |
 |---|---|---|
 | `PlanNode` | include/AI/neural_network/v3/compile/exec_plan.h:37 | name / op_key / version / inputs / outputs / params / `weight_axis_perm`（P2 声明布局） |
-| `PlanBridge` | include/AI/neural_network/v3/compile/exec_plan.h:56 | name / bridge_key / input / output / params —— 只从 IR 物化（C8） |
+| `PlanBridge` | include/AI/neural_network/v3/compile/exec_plan.h:64 | name / bridge_key / input / output / params —— 只从 IR 物化（C8） |
 | `PlanVariant` | include/AI/neural_network/v3/compile/exec_plan.h:32 | infer / train（C11 编译变体；IR 无 mode 字段） |
 
 ### 2.2 位图与调度
 
 | 类型 | 定义位置 | 关键字段 |
 |---|---|---|
-| `Bitmap` | include/AI/neural_network/v3/compile/exec_plan.h:85 | thread_budget / entries[] / version（含预算的 FNV-1a64） |
-| `ScheduleEntry` | include/AI/neural_network/v3/compile/exec_plan.h:92 | node / blocks / width / cost（整数） |
+| `Bitmap` | include/AI/neural_network/v3/compile/exec_plan.h:137 | thread_budget / entries[] / version（含预算的 FNV-1a64） |
+| `ScheduleEntry` | include/AI/neural_network/v3/compile/exec_plan.h:144 | node / blocks / width / cost（整数） |
 
 ### 2.3 内存计划
 
 | 类型 | 定义位置 | 关键字段 |
 |---|---|---|
-| `MemorySlot` | include/AI/neural_network/v3/compile/exec_plan.h:100 | slot / value / size_bytes / dynamic / first_step / last_step（每 value 一条） |
-| `MemoryPlan` | include/AI/neural_network/v3/compile/exec_plan.h:109 | slots[] / aliases[] / peak_bytes / arena_bytes（详见 [memory_plan.md](./memory_plan.md)） |
+| `MemorySlot` | include/AI/neural_network/v3/compile/exec_plan.h:152 | slot / value / size_bytes / dynamic / first_step / last_step（每 value 一条） |
+| `MemoryPlan` | include/AI/neural_network/v3/compile/exec_plan.h:161 | slots[] / aliases[] / peak_bytes / arena_bytes（详见 [memory_plan.md](./memory_plan.md)） |
 
 ### 2.4 ExecPlan 顶层
 
 | 字段 | 定义位置 | 含义 |
 |---|---|---|
-| `ExecPlan` | include/AI/neural_network/v3/compile/exec_plan.h:117 | 计划顶层结构 |
-| `nodes` | include/AI/neural_network/v3/compile/exec_plan.h:124 | 执行序（向量序 = 执行序） |
-| `values` | include/AI/neural_network/v3/compile/exec_plan.h:125 | 图值（canonical 按名排序） |
-| `input_values` | include/AI/neural_network/v3/compile/exec_plan.h:130 | 图输入 value 名（输入张量 i ↔ 此序；lowering 保证 = V1 源序） |
-| `outputs` | include/AI/neural_network/v3/compile/exec_plan.h:129 | 输出 value 收集序（镜像 V1 forward_dag） |
-| `backward_order` | include/AI/neural_network/v3/compile/exec_plan.h:135 | train 变体反向序；infer = 空 |
-| `operators` | include/AI/neural_network/v3/compile/exec_plan.h:139 | 算子实例（与 nodes 等长；**不入 plan_hash**） |
+| `ExecPlan` | include/AI/neural_network/v3/compile/exec_plan.h:169 | 计划顶层结构 |
+| `nodes` | include/AI/neural_network/v3/compile/exec_plan.h:176 | 执行序（向量序 = 执行序） |
+| `values` | include/AI/neural_network/v3/compile/exec_plan.h:177 | 图值（canonical 按名排序） |
+| `input_values` | include/AI/neural_network/v3/compile/exec_plan.h:184 | 图输入 value 名（输入张量 i ↔ 此序；lowering 保证 = V1 源序） |
+| `outputs` | include/AI/neural_network/v3/compile/exec_plan.h:183 | 输出 value 收集序（镜像 V1 forward_dag） |
+| `backward_order` | include/AI/neural_network/v3/compile/exec_plan.h:189 | train 变体反向序；infer = 空 |
+| `operators` | include/AI/neural_network/v3/compile/exec_plan.h:193 | 算子实例（与 nodes 等长；**不入 plan_hash**） |
 
 ## 3. API 参考
 
 | 函数 | 定义位置 | 说明 |
 |---|---|---|
-| `ExecPlan::canonical_json` | src/AI/neural_network/v3/compile/exec_plan.cpp:178 | 确定性结构文本：无权重、无指针、无时间戳 |
-| `ExecPlan::plan_hash` | src/AI/neural_network/v3/compile/exec_plan.cpp:309 | `fnv1a64_hex(canonical_json())`，16 位小写 hex |
-| `ExecPlan::cache_key` | src/AI/neural_network/v3/compile/exec_plan.cpp:315 | `ir_hash\|rule_set_version\|bitmap_version` 三元组（C12） |
-| `derive_bitmap` | src/AI/neural_network/v3/compile/exec_plan.cpp:136 | 位图派生（C10 删除重建；详见 [bitmap.md](./bitmap.md)） |
-| `bitmap_version_of` | src/AI/neural_network/v3/compile/exec_plan.cpp:167 | 位图版本文本（含 thread_budget） |
+| `ExecPlan::canonical_json` | src/AI/neural_network/v3/compile/exec_plan.cpp:189 | 确定性结构文本：无权重、无指针、无时间戳 |
+| `ExecPlan::plan_hash` | src/AI/neural_network/v3/compile/exec_plan.cpp:320 | `fnv1a64_hex(canonical_json())`，16 位小写 hex |
+| `ExecPlan::cache_key` | src/AI/neural_network/v3/compile/exec_plan.cpp:326 | `ir_hash\|rule_set_version\|bitmap_version` 三元组（C12） |
+| `derive_bitmap` | src/AI/neural_network/v3/compile/exec_plan.cpp:147 | 位图派生（C10 删除重建；详见 [bitmap.md](./bitmap.md)） |
+| `bitmap_version_of` | src/AI/neural_network/v3/compile/exec_plan.cpp:178 | 位图版本文本（含 thread_budget） |
 
 ## 4. 规范化与 hash 规则
 
@@ -91,7 +91,7 @@ ExecPlan 是编译器与执行器之间的唯一契约（方案 §0/§6 T2）：
 
 - **缓存键三元组**：`cache_key() = ir_hash | rule_set_version | bitmap_version`——同 IR、同规则集、同位图版本 ⇒ 同键（C12）；任一段变化 ⇒ 键变化 ⇒ 缓存失效重编译。
 - **变体不进缓存键**：train/infer 由 `variant` 字段与 `plan_hash` 区分（C11），缓存键保持方案原文的三元组口径。
-- **infer 计划 ⇒ 推理态（eval）**：infer 变体的计划在编译末尾把算子置推理态（`set_training(false)`，src/AI/neural_network/v3/compile/compile.cpp:905），train 变体保持训练态；解释器与执行器都只消费 plan、依赖该语义（BN 用 running 统计归一化，而非 batch 统计）。
+- **infer 计划 ⇒ 推理态（eval）**：infer 变体的计划在编译末尾把算子置推理态（`set_training(false)`，src/AI/neural_network/v3/compile/compile.cpp:942），train 变体保持训练态；解释器与执行器都只消费 plan、依赖该语义（BN 用 running 统计归一化，而非 batch 统计）。
 - **预算进位图版本**：`bitmap.version` 哈希含 `thread_budget` ⇒ 不同预算必产不同 `bitmap_version`，进而 `plan_hash` 可区分（C10）。
 
 ## 6. 完整示例
@@ -140,4 +140,4 @@ T2 的 ExecPlan 与参考解释器有两条明确边界（不属 T2 质量门失
 
 ## 10. T4 并行执行器（本计划的消费者）
 
-`AI::neural_network::v3::run::Session`（`class Session`，include/AI/neural_network/v3/run/executor.h:136）只消费 `const ExecPlan&`：节点执行序取 `nodes` 向量序，每节点块数取 `schedule[i].blocks`（执行期不再算宽度），每帧缓冲取 `memory.slots`（同槽即别名），输出取 `outputs`。块任务按节点派发到库统一线程池（`runtime::get_pool()`），提交后立即返回（不占线程等自己的子任务）；节点完成回调只递减消费者依赖并推入就绪队列（src/AI/neural_network/v3/run/executor.cpp:990），不递归执行下游。`plan` 在执行期只读，`plan_hash` 不因执行而变化。详见 [executor.md](./executor.md)。
+`AI::neural_network::v3::run::Session`（`class Session`，include/AI/neural_network/v3/run/executor.h:167）只消费 `const ExecPlan&`：节点执行序取 `nodes` 向量序，每节点块数取 `schedule[i].blocks`（执行期不再算宽度），每帧缓冲取 `memory.slots`（同槽即别名），输出取 `outputs`。块任务按节点派发到库统一线程池（`runtime::get_pool()`），提交后立即返回（不占线程等自己的子任务）；节点完成回调只递减消费者依赖并推入就绪队列（src/AI/neural_network/v3/run/executor.cpp:1361），不递归执行下游。`plan` 在执行期只读，`plan_hash` 不因执行而变化。详见 [executor.md](./executor.md)。

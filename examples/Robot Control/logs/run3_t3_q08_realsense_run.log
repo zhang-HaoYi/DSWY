@@ -1,0 +1,886 @@
+# command: rocore.exe --run realsense_camera_node --ready-ms 6000  [gate8_realsense_default]
+# captured: 2026-12-05 23:02:39
+[procs:before] none
+started rocore pid=48348
+child realsense_camera_node pid=3724
+-- child console (unique lines = 606):
+   [23:02:41.463] [INF] realsense_camera_node 启动 device=0 serial=(未指定) fps=30 stride=8 rate=10.0Hz image_rate=5.0Hz ma
+   x_range=8.0m duration=0s
+   [23:02:41.466] [INF] 配置: 已加载 config/robot_control.json
+   [23:02:41.466] [INF] 组播: 239.255.42.97:14550
+   [23:02:41.466] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_realsen
+   se
+   [51264] |INF|<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+   [23:02:41.557] [INF] 线程池已初始化 (runtime::get_pool().init())
+   [23:02:42.429] [INF] [enumerate] 可见 RealSense 设备 1 台: [0]109622072395
+   [23:02:42.431] [INF] 按索引打开设备: --device 0 -> 序列号 109622072395
+   [51264] |INF|<Network> Network subsystem initialized
+   [51264] |INF|<RealSenseCamera> 初始化成功: Intel RealSense D435I 序列号 109622072395 深度比例 0.001000 对齐彩色 开 四路
+   640x480@30
+   [23:02:52.704] [INF] align_to_color=开（默认开：深度与彩色逐像素配准，深度图尺寸 = 彩色分辨率）
+   [55316] |INF|<CameraBase> 采集线程启动
+   [23:02:52.834] [INF] [unit] 断言通过 depth_unit()==CV::DepthUnit::meters（库直出米，节点内不做换算，无效像素 0.0f 判据 z
+    > 0）
+   [23:02:53.114] [INF] [intrinsics] color fx=603.41 fy=603.42 cx=328.14 cy=234.23 640x480 | depth fx=603.41 fy=603.42 cx=3
+   28.14 cy=234.23 640x480 | align=开(两者应相等)
+   [51264] |INF|<TCP_Server> Listening on 127.0.0.1:0
+   [51264] |INF|<HTTP_Server> Server started on 127.0.0.1:10160
+   [51264] |INF|<HTTP_Server> Server started on 127.0.0.1:10161
+   [51264] |INF|<HTTP_Server> Server started on 127.0.0.1:10162
+   [51264] |INF|<UDP_Socket> Bound to 0.0.0.0:14550
+   [51264] |INF|<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+   [23:02:56.268] [INF] 三节点已创建并加入组播发现: realsense_camera_node_depth / realsense_camera_node_cloud / realsense_c
+   amera_node_rgb
+   [23:02:56.288] [INF] 组播载荷 transport 已启用（三路发布与 RX 探针共用）: 239.255.42.97:14550
+   [23:02:56.484] [INF] RX 探针已就位: depth(由 cloud 节点订) / cloud(由 rgb 节点订) / image(由 depth 节点订)，均为同进程真
+   实组播收包路径
+   [23:02:56.671] [INF] 定时发布启动: depth/cloud=10.000000Hz stride=8  image=5.000000Hz 全分辨率
+   [23:02:56.982] [RX] topic=/robot_control/depth node=realsense_camera_node_depth payload={"seq":1,"w":80,"h":60,"unit":"m
+   ","bytes":19200,"hash":"0xfa5943b9","tx_match":true}
+   [23:02:57.041] [TX] topic=/robot_control/depth payload={"seq":1,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.970,"va
+   lid":3278,"bytes":19220,"frags":15}
+   [23:02:57.637] [TX] topic=/robot_control/pointcloud payload={"seq":1,"points":3278,"bytes":39348,"frags":29}
+   [23:02:57.641] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud payload={"seq":1,"points":3278,"byt
+   es":39336,"hash":"0x75d5e965","tx_match":true}
+   [23:02:57.834] [TX] topic=/robot_control/depth payload={"seq":3,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"va
+   lid":3273,"bytes":19220,"frags":15}[23:02:58.011] [RX] topic=/robot_control/depth node=
+   lid":3273,"bytes":19220,"frags":15}[23:02:58.011] [RX] topic=/robot_control/depth node=realsense_camera_node_depth paylo
+   ad={"seq":3,"w":80,"h":60,"unit":"m","bytes":19200,"hash":"0x9b49fe3a","tx_match":true}
+   [23:02:58.420] [TX] topic=/robot_control/pointcloud payload={"seq":3,"points":3273,"bytes":39288,"frags":29}
+   [23:02:58.426] [TX] topic=/robot_control/image_realsense payload={"seq":2,"w":640,"h":480,"ch":3,"bytes":921620,"frags":
+   674,"hash":"0x999da967"}[23:02:58.424] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud payload={"s
+   eq":3,"points":3273,"bytes":39276,"hash":"0x39cd0859","tx_match":true}
+   [23:02:58.603] [TX] topic=/robot_control/depth payload={"seq":4,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"va
+   lid":3257,"bytes":19220,"frags":15}
+   [23:02:58.752] [TX] topic=/robot_control/pointcloud payload={"seq":4,"points":3257,"bytes":39096,"frags":29}
+   [23:02:58.891] [TX] topic=/robot_control/depth payload={"seq":6,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.963,"va
+   lid":3271,"bytes":19220,"frags":15}
+   [23:02:59.635] [TX] topic=/robot_control/pointcloud payload={"se
+   [23:02:59.635] [TX] topic=/robot_control/pointcloud payload={"seq":6,"points":3271,"bytes":39264,"frags":29}
+   [23:03:00.042] [TX] topic=/robot_control/depth payload={"seq":7,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.963,"va
+   lid":3287,"bytes":19220,"frags":15}
+   [23:03:00.243] [TX] topic=/robot_control/pointcloud payload={"seq":7,"points":3287,"bytes":39456,"frags":29}
+   [23:03:00.399] [TX] topic=/robot_control/image_realsense payload={"seq":5,"w":640,"h":480,"ch":3,"bytes":921620,"frags":
+   674,"hash":"0x0d6175ba"}
+   [23:03:00.725] [TX] topic=/robot_control/depth payload={"seq":8,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.932,"va
+   lid":3264,"bytes":19220,"frags":15}
+   [23:03:00.918] [TX] topic=/robot_control/pointcloud payload={"seq":8,"points":3264,"bytes":39180,"frags":29}
+   [23:03:00.946] [RX] topic=/robot_control/depth node=realsense_camera_node_depth payload={"seq":10,"w":80,"h":60,"unit":"
+   m","bytes":19200,"hash":"0xa3302a01","tx_match":true}[23:03:01.122] [TX] topic=/robot_control/depth payload={"seq":10,"w
+   ":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.963,"valid":3273,"bytes":19220,"frags":15}
+   [23:03:01.693] [INF] 组播发现 peer(3): robot_control_ui, realsense_camera_node_cloud, realsense_camera_node_rgb
+   [23:03:02.107] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud payload={"seq":10,"points":3273,"by
+   tes":39276,"hash":"0x82450e7c","tx_match":true}
+   [23:03:02.484] [TX] topic=/robot_control/image_realsense payload={"seq":9,"w":640,"h":480,"ch":3,"bytes":921620,"frags":
+   674,"hash":"0xc1762b58"}
+   [23:03:02.502] [probe] rx depth=7 (tx_match 7) cloud=7 (tx_match 7) image=0 (tx_match 0) | tx depth=7 cloud=7 image=3 sk
+   ip_depth=0 skip_image=0 unit_reject=0[23:03:02.100] [TX] topic=/robot_control/pointcloud payload={"seq":10,"points":3273
+   ,"bytes":39288,"frags":29}
+   [23:03:02.886] [frag] topic=robot_control/depth tx_msg=7 tx_frag=105 tx_bytes=134540 rx_frag=105 reassembled=7 timeout=0
+    version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:03.041] [TX] topic=/robot_control/depth payload={"seq":12,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   alid":3259,"bytes":19220,"frags":15}
+   [23:03:03.082] [TX] topic=/robot_control/pointcloud payload={"seq":12,"points":3259,"bytes":39120,"frags":29}
+   [23:03:03.082] [frag] topic=robot_control/image_realsense tx_msg=3 tx_frag=2022 tx_bytes=276
+   [23:03:03.082] [frag] topic=robot_control/image_realsense tx_msg=3 tx_frag=2022 tx_bytes=2764860 rx_frag=2101 reassemble
+   d=0 timeout=8 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+   [23:03:03.262] [TX] topic=/robot_control/depth payload={"seq":13,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.951,"v
+   alid":3278,"bytes":19220,"frags":15}
+   [23:03:03.285] [frag] topic=robot_control/pointcloud tx_msg=7 tx_frag=203 tx_bytes=274948 rx_frag=203 reassembled=7 time
+   out=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:03.465] [TX] topic=/robot_control/pointcloud payload={"seq":13,"points":3278,"bytes":39348,"frags":29}
+   [23:03:03.637] [timer] timer=depth+cloud period=100.0ms triggers=8 skipped=55 late=4 errors=0 max_jitter=72.882ms avg_ji
+   tter=44.273ms | timer=image period=200.0ms triggers=3 skipped=26 late=1 errors=0 max_jitter=120.671ms avg_jitter=53.729m
+   s
+   [23:03:03.819] [TX] topic=/robot_control/depth payload={"seq":14,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.932,"v
+   alid":3287,"bytes":19220,"frags":15}
+   [23:03:03.867] [TX] topic=/robot_control/pointcloud payload={"seq":14,"points":3287,"bytes":39456,"frags":29}
+   [23:03:04.044] [TX] topic=/robot_control/image_realsense payload={"seq":11,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x41b87725"}
+   [23:03:04.202] [TX] topic=/robot_control/depth payload={"seq":15,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.963,"v
+   alid":3238,"bytes":19220,"frags":15}
+   [23:03:04.242] [TX] topic=/robot_control/pointcloud payload={"seq":15,"points":3238,"bytes":38868,"frags":29}
+   [23:03:04.432] [TX] topic=/robot_control/depth payload={"seq":17,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.970,"v
+   alid":3279,"bytes":19220,"frags":15}
+   [23:03:04.628] [TX] topic=/robot_control/pointcloud payload={"seq":17,"points":3279,"bytes":39360,"frags":29}
+   [23:03:04.929] [TX] topic=/robot_control/depth payload={"seq":18,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.970,"v
+   alid":3239,"bytes":19220,"frags":15}
+   [23:03:05.305] [TX] topic=/robot_control/image_realsense payload={"seq":16,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x2dfaed08"}[23:03:05.398] [TX] topic=/robot_control/pointcloud payload={"seq":18,"points":3239,"bytes":388
+   80,"frags":29}
+   [23:03:05.663] [RX] topic=/robot_control/depth node=realsense_camera_node_depth payload={"seq":20,"w":80,"h":60,"unit":"
+   m","bytes":19200,"hash":"0x2cd6de98","tx_match":true}
+   [23:03:05.796] [TX] topic=/robot_control/depth payload={"seq":20,"w":80,"h":60,"unit":"m","z_min":0.20
+   [23:03:05.796] [TX] topic=/robot_control/depth payload={"seq":20,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.976,"v
+   alid":3250,"bytes":19220,"frags":15}
+   [23:03:06.583] [TX] topic=/robot_control/pointcloud payload={"seq":20,"points":3250,"bytes":39012,"frags":29}
+   [23:03:06.700] [INF] 组播发现 peer(3): robot_control_ui, realsense_camera_node_cloud, realsense_camera_node_rgb
+   [23:03:07.126] [probe] rx depth=14 (tx_match 14) cloud=14 (tx_match 14) image=0 (tx_match 0) | tx depth=15 cloud=15 imag
+   e=5 skip_depth=0 skip_image=0 unit_reject=0[23:03:06.590] [RX] topic=/robot_control/pointcloud node=realsense_camera_nod
+   e_cloud payload={"seq":20,"points":3250,"bytes":39000,"hash":"0xf18dcf0b","tx_match":true}[23:03:06.973] [TX] topic=/rob
+   ot_control/depth payload={"seq":21,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"valid":3244,"bytes":19220,"frag
+   s":15}
+   [23:03:07.337] [TX] topic=/robot_control/image_realsense payload={"seq":19,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x2754e72a"}
+   [23:03:07.560] [TX] topic=/robot_control/pointcloud payload={"seq":21,"points":3244,"bytes":38940,"frags":29}
+   [23:03:07.570] [frag] topic=robot_control/depth tx_msg=15 tx_frag=225 tx_bytes=288300 rx_frag=210 reassembled=14 timeout
+   =0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:07.746] [frag] topic=robot_control/image_realsense tx_msg=6 tx_frag=4044 tx_bytes=5529720 rx_frag=3411 reassemble
+   d=0 timeout=15 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+   [23:03:07.755] [TX] topic=/robot_control/depth payload={"seq":23,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":2.002,"v
+   alid":3264,"bytes":19220,"frags":15}
+   [23:03:07.767] [frag] topic=robot_control/pointcloud tx_msg=15 tx_frag=435 tx_bytes=587964 rx_frag=406 reassembled=14 ti
+   meout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:07.931] [TX] topic=/robot_control/pointcloud payload={"seq":23,"points":3264,"bytes":39180,"frags":29}
+   [23:03:07.957] [timer] timer=depth+cloud period=100.0ms triggers=15 skipped=93 late=8 errors=0 max_jitter=81.077ms avg_j
+   itter=47.533ms | timer=image period=200.0ms triggers=6 skipped=47 late=3 errors=0 max_jitter=176.986ms avg_jitter=87.688
+   ms
+   [23:03:08.326] [TX] topic=/robot_control/depth payload={"seq":24,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"v
+   [23:03:08.346] [TX] topic=/robot_control/pointcloud payload={"seq":24,"points":3279,"bytes":39360,"frags":29}
+   [23:03:08.537] [TX] topic=/robot_control/depth payload={"seq":25,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.957,"v
+   alid":3253,"bytes":19220,"frags":15}
+   [23:03:08.551] [TX] topic=/robot_control/pointcloud payload={"seq":25,"points":3253,"bytes":39048,"frags":29}
+   [23:03:08.732] [TX] topic=/robot_control/image_realsense payload={"seq":22,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x915dba82"}
+   [23:03:08.904] [TX] topic=/robot_control/depth payload={"seq":26,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.957,"v
+   alid":3262,"bytes":19220,"frags":15}
+   [23:03:08.941] [TX] topic=/robot_control/pointcloud payload={"seq":26,"points":3262,"bytes":39156,"frags":29}
+   [23:03:09.137] [TX] topic=/robot_control/depth payload={"seq":28,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max"
+   [23:03:09.137] [TX] topic=/robot_control/depth payload={"seq":28,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.945,"v
+   alid":3269,"bytes":19220,"frags":15}
+   [23:03:09.321] [TX] topic=/robot_control/pointcloud payload={"seq":28,"points":3269,"bytes":39240,"frags":29}
+   [23:03:09.329] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-0.2186,-0.1560,0.4020) 发布xyz=(0.4020,0.2186,0.1560) 期望机体
+   系=(0.4020,0.2186,0.1560) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:09.509] [check] cloud 样本 i=2149 (u,v)=(24,240) 光学=(-0.2455,0.0047,0.4870) 发布xyz=(0.4870,0.2455,-0.0047) 期
+   望机体系=(0.4870,0.2455,-0.0047) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:09.523] [check] cloud 样本 i=3265 (u,v)=(104,472) 光学=(-0.4573,0.4851,1.2310) 发布xyz=(1.2310,0.4573,-0.4851) 期
+   望机体系=(1.2310,0.4573,-0.4851) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:09.721] [TX] topic=/robot_control/depth payload={"seq":29,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.963,"v
+   alid":3243,"bytes":19220,"frags":15}
+   [23:03:09.734] [TX] topic=/robot_control/pointcloud payload={"seq":29,"points":3243,"bytes":38928,"frags":29}
+   [23:03:09.794] [RX] topic=/robot_control/depth node=realsense_camera_node_depth payload={"seq":30,"w":80,"h":60,"unit":"
+   m","bytes":19200,"hash":"0x6f74fd01","tx_match":true}
+   [23:03:09.809] [TX] topic=/robot_control/image_realsense payload={"seq":27,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0xdc3d8fc5"}[23:03:09.810] [TX] topic=/robot_control/depth payload={"seq":30,"w":80,"h":60,"unit":"m","z_mi
+   n":0.207,"z_max":1.963,"valid":3243,"bytes":19220,"frags":15}
+   [23:03:09.811] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud payload={"seq":30,"points":3243,"by
+   tes":38916,"hash":"0x16aeb487","tx_match":true}
+   [23:03:09.978] [TX] topic=/robot_control/pointcloud payload={"seq":30,"points":3243,"bytes":38928,"frags":29}
+   [23:03:10.022] [TX] topic=/robot_control/depth payload={"seq":32,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   [23:03:10.034] [TX] topic=/robot_control/pointcloud payload={"seq":32,"points":3259,"bytes":39120,"frags":29}
+   [23:03:10.123] [TX] topic=/robot_control/depth payload={"seq":33,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.970,"v
+   alid":3267,"bytes":19220,"frags":15}
+   [23:03:10.315] [TX] topic=/robot_control/pointcloud payload={"seq":33,"points":3267,"bytes":39216,"frags":29}
+   [23:03:10.505] [TX] topic=/robot_control/depth payload={"seq":34,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.982,"v
+   alid":3240,"bytes":19220,"frags":15}
+   [23:03:10.698] [TX] topic=/robot_control/pointcloud payload={"seq":34,"points":3240,"bytes":38892,"frags":29}
+   [23:03:11.061] [TX] topic=/robot_control/image_realsense payload={"seq":31,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x316f06b6"}
+   [23:03:11.068] [TX] topic=/robot_control/depth payload={"seq":35,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.963,"v
+   alid":3260,"bytes":19220,"frags":15}
+   [23:03:11.267] [TX] topic=/robot_control/pointcloud payload={"seq":35,"points":3260,"bytes":39132,"frags":29}
+   [23:03:11.460] [TX] topic=/robot_control/depth payload={"seq":37,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"v
+   [23:03:11.650] [TX] topic=/robot_control/pointcloud payload={"seq":37,"points":3264,"bytes":39180,"frags":29}
+   [23:03:11.752] [INF] 组播发现 peer(3): robot_control_ui, realsense_camera_node_cloud, realsense_camera_node_rgb
+   [23:03:11.764] [TX] topic=/robot_control/depth payload={"seq":38,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.976,"v
+   alid":3249,"bytes":19220,"frags":15}
+   [23:03:11.870] [probe] rx depth=28 (tx_match 28) cloud=28 (tx_match 28) image=0 (tx_match 0) | tx depth=28 cloud=28 imag
+   e=9 skip_depth=0 skip_image=0 unit_reject=0
+   [23:03:12.261] [TX] topic=/robot_control/image_realsense payload={"seq":36,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x735dcb29"}
+   [23:03:12.431] [frag] topic=robot_control/depth tx_msg=28 tx_frag=420 tx_bytes=538160 rx_frag=420 reassembled=28 timeout
+   [23:03:12.464] [TX] topic=/robot_control/pointcloud payload={"seq":38,"points":3249,"bytes":39000,"frags":29}
+   [23:03:12.464] [frag] topic=robot_control/image_realsense tx_msg=10 tx_frag=6740 tx_bytes=9216200 rx_frag=6740 reassembl
+   ed=0 timeout=26 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+   [23:03:12.835] [frag] topic=robot_control/pointcloud tx_msg=28 tx_frag=812 tx_bytes=1096396 rx_frag=812 reassembled=28 t
+   imeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%[23:03:12.847] [RX] topic=/robot_control/
+   depth node=realsense_camera_node_depth payload={"seq":40,"w":80,"h":60,"unit":"m","bytes":19200,"hash":"0xe2fadaf6","tx_
+   match":true}
+   [23:03:13.020] [TX] topic=/robot_control/depth payload={"seq":40,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   alid":3258,"bytes":19220,"frags":15}
+   [23:03:13.051] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud payload={"seq":40,"points":3258,"by
+   tes":39096,"hash":"0x061077b9","tx_match":true}
+   [23:03:13.237] [TX] topic=/robot_control/pointcloud payload={"seq":40,"points":3258,"bytes":39108,"frags":29}[23:03:13.2
+   37] [timer] timer=depth+cloud period=100.0ms triggers=28 skipped=132 late=14 errors=0 max_jitter=90.766ms avg_jitter=44.
+   201ms | timer=image period=200.0ms triggers=10 skipped=67 late=4 errors=0 max_jitter=176.986ms avg_jitter=81.821ms
+   [23:03:13.626] [TX] topic=/robot_control/image_realsense payload={"seq":39,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x6f3fb050"}
+   [2
+   [23:03:13.827] [TX] topic=/robot_control/depth payload={"seq":42,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.963,"v
+   alid":3245,"bytes":19220,"frags":15}
+   [23:03:13.994] [TX] topic=/robot_control/pointcloud payload={"seq":42,"points":3245,"bytes":38952,"frags":29}
+   [23:03:14.028] [TX] topic=/robot_control/depth payload={"seq":43,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.970,"v
+   alid":3248,"bytes":19220,"frags":15}
+   [23:03:14.042] [TX] topic=/robot_control/pointcloud payload={"seq":43,"points":3248,"bytes":38988,"frags":29}
+   [23:03:14.123] [TX] topic=/robot_control/depth payload={"seq":44,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.932,"v
+   alid":3284,"bytes":19220,"frags":15}
+   [23:03:14.132] [TX] topic=/robot_control/pointcloud payload={"seq":44,"points":3284,"bytes":39420,"frags":29}
+   [23:03:14.214] [TX] topic=/robot_control/depth payload={"seq":45,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.976,"v
+   [23:03:14.225] [TX] topic=/robot_control/pointcloud payload={"seq":45,"points":3287,"bytes":39456,"frags":29}
+   [23:03:14.234] [TX] topic=/robot_control/image_realsense payload={"seq":41,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x21356a47"}
+   [23:03:14.238] [RX] topic=/robot_control/image_realsense node=realsense_camera_node_rgb payload={"seq":41,"w":640,"h":48
+   0,"ch":3,"bytes":921600,"hash":"0x21356a47","tx_match":true}
+   [23:03:14.322] [TX] topic=/robot_control/depth payload={"seq":47,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   [23:03:14.682] [TX] topic=/robot_control/pointcloud payload={"seq":47,"points":3253,"bytes":39048,"frags":29}
+   [23:03:14.874] [TX] topic=/robot_control/depth payload={"seq":48,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"v
+   [23:03:14.895] [TX] topic=/robot_control/pointcloud payload={"seq":48,"points":3250,"bytes":39012,"frags":29}
+   [23:03:15.223] [TX] topic=/robot_control/depth payload={"seq":49,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.945,"v
+   alid":3265,"bytes":19220,"frags":15}
+   [23:03:15.281] [TX] topic=/robot_control/image_realsense payload={"seq":46,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x7a4ddd8d"}
+   [23:03:15.291] [TX] topic=/robot_control/pointcloud payload={"seq":49,"points":3265,"bytes":39192,"frags":29}
+   [23:03:15.873] [TX] topic=/robot_control/depth payload={"seq":51,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"v
+   alid":3276,"bytes":19220,"frags":15}
+   [23:03:16.069] [TX] topic=/robot_control/pointcloud payload={"seq":51,"points":3276,"bytes":39324,"frags":29}
+   [23:03:16.432] [TX] topic=/robot_control/depth payload={"seq":52,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.963,"v
+   [23:03:16.781] [INF] 组播发现 peer(3): robot_control_ui, realsense_camera_node_cloud, realsense_camera_node_rgb
+   [23:03:16.905] [TX] topic=/robot_control/image_realsense payload={"seq":50,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0xd634b51c"}[23:03:16.852] [TX] topic=/robot_control/pointcloud payload={"seq":52,"points":3264,"bytes":391
+   [23:03:17.621] [probe] rx depth=38 (tx_match 38) cloud=38 (tx_match 38) image=1 (tx_match 1) | tx depth=38 cloud=38 imag
+   e=14 skip_depth=0 skip_image=0 unit_reject=0[23:03:17.813] [TX] topic=/robot_control/depth payload={"seq":54,"w":80,"h":
+   60,"unit":"m","z_min":0.206,"z_max":1.976,"valid":3260,"bytes":19220,"frags":15}
+   [23:03:18.412] [TX] topic=/robot_control/pointcloud payload={"seq":54,"points":3260,"bytes":39132,"frags":29}[23:03:18.4
+   14] [frag] topic=robot_control/depth tx_msg=39 tx_frag=585 tx_bytes=749580 rx_frag=585 reassembled=39 timeout=0 version=
+   0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:18.608] [frag] topic=robot_control/image_realsense tx_msg=14 tx_frag=9436 tx_bytes=12902680 rx_frag=9815 reassemb
+   led=1 timeout=36 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=97.30%
+   [23:03:18.790] [TX] topic=/robot_control/depth payload={"seq":55,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"v
+   alid":3270,"bytes":19220,"frags":15}
+   [23:03:18.979] [frag] topic=robot_control/pointcloud tx_msg=39 tx_frag=1131 tx_bytes=1527252 rx_frag=1131 reassembled=39
+    timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:18.994] [TX] topic=/robot_control/image_realsense payload={"seq":53,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x5eeead4d"}
+   [23:03:18.997] [timer] timer=depth+cloud period=100.0ms triggers=39 skipped=179 late=15 errors=0 max_jitter=90.766ms avg
+   _jitter=38.062ms | timer=image period=200.0ms triggers=14 skipped=89 late=7 errors=0 max_jitter=176.986ms avg_jitter=88.
+   303ms[23:03:18.979] [TX] topic=/robot_control/pointcloud payload={"seq":55,"points":3270,"bytes":39252,"frags":29}
+   [23:03:19.214] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-0.2192,-0.1564,0.4030) 发布xyz=(0.4030,0.2192,0.1564) 期望机体
+   系=(0.4030,0.2192,0.1564) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:19.269] [check] cloud 样本 i=2150 (u,v)=(24,240) 光学=(-0.2460,0.0047,0.4880) 发布xyz=(0.4880,0.2460,-0.0047) 期
+   望机体系=(0.4880,0.2460,-0.0047) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:19.322] [check] cloud 样本 i=3267 (u,v)=(96,472) 光学=(-0.4509,0.4618,1.1720) 发布xyz=(1.1720,0.4509,-0.4618) 期
+   望机体系=(1.1720,0.4509,-0.4618) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:19.402] [TX] topic=/robot_control/depth payload={"seq":57,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"v
+   [23:03:19.578] [TX] topic=/robot_control/pointcloud payload={"seq":57,"points":3259,"bytes":39120,"frags":29}
+   [23:03:19.760] [TX] topic=/robot_control/depth payload={"seq":58,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"v
+   [23:03:19.770] [TX] topic=/robot_control/pointcloud payload={"seq":58,"points":3245,"bytes":38952,"frags":29}
+   [23:03:19.876] [TX] topic=/robot_control/depth payload={"seq":59,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.932,"v
+   alid":3268,"bytes":19220,"frags":15}
+   [23:03:19.991] [TX] topic=/robot_control/pointcloud payload={"seq":59,"points":3268,"bytes":39228,"frags":29}
+   [23:03:20.055] [RX] topic=/robot_control/depth node=realsense_camera_node_depth payload={"seq":60,"w":80,"h":60,"unit":"
+   m","bytes":19200,"hash":"0x49328a34","tx_match":true}
+   [23:03:20.167] [TX] topic=/robot_control/depth payload={"seq":60,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"v
+   alid":3242,"bytes":19220,"frags":15}[23:03:20.168] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud
+    payload={"seq":60,"points":3242,"bytes":38904,"hash":"0x849fe321","tx_match":true}
+   [23:03:20.187] [TX] topic=/robot_control/pointcloud payload={"seq":60,"points":3242,"bytes":38916,"frags":29}[23:03:20.3
+   59] [TX] topic=/robot_control/image_realsense payload={"seq":56,"w":640,"h":480,"ch":3,"bytes":921620,"frags":674,"hash"
+   :"0xd4bf5d56"}
+   [23:03:20.427] [TX] topic=/robot_control/depth payload={"seq":62,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.932,"v
+   alid":3244,"bytes":19220,"frags":15}
+   [23:03:20.557] [TX] topic=/robot_control/pointcloud payload={"seq":62,"points":3244,"bytes":38940,"frags":29}
+   [23:03:20.590] [TX] topic=/robot_control/depth payload={"seq":63,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"v
+   [23:03:20.596] [TX] topic=/robot_control/pointcloud payload={"seq":63,"points":3249,"bytes":39000,"frags":29}
+   [23:03:20.620] [TX] topic=/robot_control/depth payload={"seq":64,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"v
+   [23:03:20.630] [TX] topic=/robot_control/pointcloud payload={"seq":64,"points":3249,"bytes":39000,"frags":29}
+   [23:03:20.716] [TX] topic=/robot_control/depth payload={"seq":65,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.970,"v
+   [23:03:20.721] [TX] topic=/robot_control/pointcloud payload={"seq":65,"points":3260,"bytes":39132,"frags":29}
+   [23:03:20.823] [TX] topic=/robot_control/image_realsense payload={"seq":61,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x6c38cd2e"}
+   [23:03:20.959] [RX] topic=/robot_control/image_realsense node=realsense_camera_node_rgb payload={"seq":61,"w":640,"h":48
+   0,"ch":3,"bytes":921600,"hash":"0x6c38cd2e","tx_match":true}
+   [23:03:20.982] [TX] topic=/robot_control/depth payload={"seq":66,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   [23:03:20.993] [TX] topic=/robot_control/pointcloud payload={"seq":66,"points":3258,"bytes":39108,"frags":29}
+   [23:03:21.021] [TX] topic=/robot_control/depth payload={"seq":68,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   alid":3235,"bytes":19220,"frags":15}
+   [23:03:21.027] [TX] topic=/robot_control/pointcloud payload={"seq":68,"points":3235,"bytes":38832,"frags":29}
+   [23:03:21.118] [TX] topic=/robot_control/depth payload={"seq":69,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"v
+   [23:03:21.125] [TX] topic=/robot_control/pointcloud payload={"seq":69,"points":3270,"bytes":39252,"frags":29}
+   [23:03:21.198] [RX] topic=/robot_control/depth node=realsense_camera_node_depth payload={"seq":70,"w":80,"h":60,"unit":"
+   m","bytes":19200,"hash":"0x9521ce52","tx_match":true}
+   [23:03:21.214] [TX] topic=/robot_control/depth payload={"seq":70,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.938,"v
+   alid":3252,"bytes":19220,"frags":15}
+   [23:03:21.216] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud payload={"seq":70,"points":3252,"by
+   tes":39024,"hash":"0x1bb4e4aa","tx_match":true}
+   [23:03:21.220] [TX] topic=/robot_control/pointcloud payload={"seq":70,"points":3252,"bytes":39036,"frags":29}
+   [23:03:21.254] [TX] topic=/robot_control/image_realsense payload={"seq":67,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x4371b501"}
+   [23:03:21.258] [RX] topic=/robot_control/image_realsense node=realsense_camera_node_rgb payload={"seq":67,"w":640,"h":48
+   0,"ch":3,"bytes":921600,"hash":"0x4371b501","tx_match":true}
+   [23:03:21.330] [TX] topic=/robot_control/depth payload={"seq":72,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.945,"v
+   [23:03:21.336] [TX] topic=/robot_control/pointcloud payload={"seq":72,"points":3252,"bytes":39036,"frags":29}
+   [23:03:21.557] [TX] topic=/robot_control/depth payload={"seq":73,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   alid":3232,"bytes":19220,"frags":15}
+   [23:03:21.760] [TX] topic=/robot_control/pointcloud payload={"seq":73,"points":3232,"bytes":38796,"frags":29}
+   [23:03:21.846] [INF] 组播发现 peer(3): robot_control_ui, realsense_camera_node_cloud, realsense_camera_node_rgb
+   [23:03:21.863] [TX] topic=/robot_control/depth payload={"seq":74,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   [23:03:21.969] [probe] rx depth=55 (tx_match 55) cloud=55 (tx_match 55) image=3 (tx_match 3) | tx depth=55 cloud=55 imag
+   e=18 skip_depth=0 skip_image=0 unit_reject=0
+   [23:03:21.977] [TX] topic=/robot_control/pointcloud payload={"seq":74,"points":3248,"bytes":38988,"frags":29}
+   [23:03:21.986] [frag] topic=robot_control/depth tx_msg=55 tx_frag=825 tx_bytes=1057100 rx_frag=825 reassembled=55 timeou
+   t=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%[23:03:22.155] [TX] topic=/robot_control/image
+   _realsense payload={"seq":71,"w":640,"h":480,"ch":3,"bytes":921620,"frags":674,"hash":"0xe528261b"}
+   [23:03:22.179] [frag] topic=robot_control/image_realsense tx_msg=18 tx_frag=12132 tx_bytes=16589160 rx_frag=12741 reasse
+   mbled=3 timeout=42 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=93.33%[23:03:22.184] [TX] topic=/rob
+   ot_control/depth payload={"seq":75,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"valid":3250,"bytes":19220,"frag
+   [23:03:22.370] [TX] topic=/robot_control/pointcloud payload={"seq":75,"points":3250,"bytes":39012,"frags":29}
+   [23:03:22.370] [frag] topic=robot_control/pointcloud tx_msg=55 tx_frag=1595 tx_bytes=2151904 rx_frag=1595 reassembled=55
+   [23:03:22.739] [TX] topic=/robot_control/depth payload={"seq":77,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.982,"v
+   [23:03:22.955] [TX] topic=/robot_control/pointcloud payload={"seq":77,"points":3250,"bytes":39012,"frags":29}[23:03:22.9
+   55] [timer] timer=depth+cloud period=100.0ms triggers=56 skipped=199 late=22 errors=0 max_jitter=99.378ms avg_jitter=39.
+   194ms | timer=image period=200.0ms triggers=19 skipped=107 late=9 errors=0 max_jitter=176.986ms avg_jitter=95.142ms
+   [23:03:23.671] [TX] topic=/robot_control/depth payload={"seq":78,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.963,"v
+   alid":3231,"bytes":19220,"frags":15}
+   [23:03:23.746] [TX] topic=/robot_control/image_realsense payload={"seq":76,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x0c1e6967"}
+   [23:03:23.918] [TX] topic=/robot_control/pointcloud payload={"seq":78,"points":3231,"bytes":38784,"frags":29}
+   [23:03:24.120] [RX] topic=/robot_control/depth node=realsense_camera_node_depth payload={"seq":80,"w":80,"h":60,"unit":"
+   m","bytes":19200,"hash":"0x89ca8fa5","tx_match":true}
+   [23:03:24.175] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud payload={"seq":80,"points":3233,"by
+   tes":38796,"hash":"0xea6921b4","tx_match":true}
+   [23:03:24.176] [TX] topic=/robot_control/depth payload={"seq":80,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.976,"v
+   alid":3233,"bytes":19220,"frags":15}
+   [23:03:24.521] [TX] topic=/robot_control/pointcloud payload={"seq":80,"points":3233,"bytes":38808,"frags":29}
+   [23:03:24.853] [TX] topic=/robot_control/depth payload={"seq":81,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.957,"v
+   [23:03:24.897] [TX] topic=/robot_control/pointcloud payload={"seq":81,"points":3248,"bytes":38988,"frags":29}
+   [23:03:24.913] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-0.2197,-0.1568,0.4040) 发布xyz=(0.4040,0.2197,0.1568) 期望机体
+   系=(0.4040,0.2197,0.1568) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:25.274] [check] cloud 样本 i=2146 (u,v)=(24,240) 光学=(-0.2460,0.0047,0.4880) 发布xyz=(0.4880,0.2460,-0.0047) 期
+   [23:03:25.303] [TX] topic=/robot_control/image_realsense payload={"seq":79,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x74b479e6"}[23:03:25.304] [check] cloud 样本 i=3243 (u,v)=(96,472) 光学=(-0.4659,0.4772,1.2110) 发布xyz=(1
+   .2110,0.4659,-0.4772) 期望机体系=(1.2110,0.4659,-0.4772) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:25.686] [TX] topic=/robot_control/depth payload={"seq":83,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.957,"v
+   [23:03:25.863] [TX] topic=/robot_control/pointcloud payload={"seq":83,"points":3238,"bytes":38868,"frags":29}
+   [23:03:26.030] [TX] topic=/robot_control/depth payload={"seq":84,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.932,"v
+   [23:03:26.060] [TX] topic=/robot_control/pointcloud payload={"seq":84,"points":3264,"bytes":39180,"frags":29}
+   [23:03:26.093] [TX] topic=/robot_control/depth payload={"seq":85,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   alid":3257,"bytes":19220,"frags":15}
+   [23:03:26.150] [TX] topic=/robot_control/pointcloud payload={"seq":85,"points":3257,"bytes":39096,"frags":29}
+   [23:03:26.231] [TX] topic=/robot_control/depth payload={"seq":86,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"v
+   alid":3271,"bytes":19220,"frags":15}
+   [23:03:26.266] [TX] topic=/robot_control/pointcloud payload={"seq":86,"points":3271,"bytes":39264,"frags":29}
+   [23:03:26.433] [TX] topic=/robot_control/depth payload={"seq":87,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   alid":3274,"bytes":19220,"frags":15}
+   [23:03:26.454] [TX] topic=/robot_control/pointcloud payload={"seq":87,"points":3274,"bytes":39300,"frags":29}
+   [23:03:26.631] [TX] topic=/robot_control/depth payload={"seq":88,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"v
+   alid":3247,"bytes":19220,"frags":15}
+   [23:03:26.664] [TX] topic=/robot_control/pointcloud payload={"seq":88,"points":3247,"bytes":38976,"frags":29}
+   [23:03:26.670] [TX] topic=/robot_control/image_realsense payload={"seq":82,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x56fc9781"}
+   [23:03:26.843] [TX] topic=/robot_control/depth payload={"seq":89,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.976,"v
+   [23:03:26.849] [TX] topic=/robot_control/pointcloud payload={"seq":89,"points":3250,"bytes":39012,"frags":29}
+   [23:03:26.877] [TX] topic=/robot_control/depth payload={"seq":91,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.938,"v
+   alid":3273,"bytes":19220,"frags":15}
+   [23:03:26.884] [TX] topic=/robot_control/pointcloud payload={"seq":91,"points":3273,"bytes":39288,"frags":29}
+   [23:03:26.897] [INF] 组播发现 peer(3): robot_control_ui, realsense_camera_node_cloud, realsense_camera_node_rgb
+   [23:03:26.901] [probe] rx depth=69 (tx_match 69) cloud=68 (tx_match 68) image=3 (tx_match 3) | tx depth=68 cloud=68 imag
+   e=22 skip_depth=0 skip_image=0 unit_reject=0
+   [23:03:26.908] [frag] topic=robot_control/depth tx_msg=69 tx_frag=1035 tx_bytes=1326180 rx_frag=1035 reassembled=69 time
+   out=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%[23:03:26.919] [TX] topic=/robot_control/dep
+   th payload={"seq":92,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.957,"valid":3265,"bytes":19220,"frags":15}
+   [23:03:27.046] [TX] topic=/robot_control/pointcloud payload={"seq":92,"points":3265,"bytes":39192,"frags":29}
+   [23:03:27.047] [frag] topic=robot_control/image_realsense tx_msg=22 tx_frag=14828 tx_bytes=20275640 rx_frag=15112 reasse
+   mbled=3 timeout=51 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=94.44%
+   [23:03:27.155] [TX] topic=/robot_control/depth payload={"seq":93,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"v
+   [23:03:27.271] [frag] topic=robot_control/pointcloud tx_msg=68 tx_frag=1972 tx_bytes=2659544 rx_frag=1989 reassembled=68
+   [23:03:27.287] [TX] topic=/robot_control/pointcloud payload={"seq":93,"points":3253,"bytes":39048,"frags":29}
+   [23:03:27.485] [timer] timer=depth+cloud period=100.0ms triggers=70 skipped=237 late=30 errors=0 max_jitter=99.378ms avg
+   _jitter=41.341ms | timer=image period=200.0ms triggers=22 skipped=127 late=9 errors=0 max_jitter=176.986ms avg_jitter=87
+   .091ms
+   [23:03:27.660] [TX] topic=/robot_control/depth payload={"seq":94,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.989,"v
+   alid":3261,"bytes":19220,"frags":15}
+   [23:03:27.652] [TX] topic=/robot_control/image_realsense payload={"seq":90,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0xe13ef51d"}
+   [23:03:27.684] [TX] topic=/robot_control/pointcloud payload={"seq":94,"points":3261,"bytes":39144,"frags":29}
+   [23:03:27.873] [TX] topic=/robot_control/depth payload={"seq":96,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"v
+   [23:03:27.948] [TX] topic=/robot_control/pointcloud payload={"seq":96,"points":3274,"bytes":39300,"frags":29}
+   [23:03:28.589] [TX] topic=/robot_control/depth payload={"seq":97,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"v
+   alid":3266,"bytes":19220,"frags":15}
+   [23:03:28.789] [TX] topic=/robot_control/pointcloud payload={"seq":97,"points":3266,"bytes":39204,"frags":29}
+   [23:03:28.919] [TX] topic=/robot_control/image_realsense payload={"seq":95,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x5a5a6318"}
+   [23:03:28.993] [TX] topic=/robot_control/depth payload={"seq":98,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.951,"v
+   alid":3277,"bytes":19220,"frags":15}
+   [23:03:29.073] [TX] topic=/robot_control/pointcloud payload={"seq":98,"points":3277,"bytes":39336,"frags":29}
+   [23:03:29.155] [RX] topic=/robot_control/depth node=realsense_camera_node_depth payload={"seq":100,"w":80,"h":60,"unit":
+   "m","bytes":19200,"hash":"0xb734763e","tx_match":true}
+   [23:03:29.184] [TX] topic=/robot_control/depth payload={"seq":100,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.945,"
+   valid":3258,"bytes":19220,"frags":15}
+   [23:03:29.222] [TX] topic=/robot_control/pointcloud payload={"seq":100,"points":3258,"bytes":39108,"frags":29}
+   [23:03:29.261] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud payload={"seq":100,"points":3258,"b
+   ytes":39096,"hash":"0x86aa9552","tx_match":true}
+   [23:03:29.573] [TX] topic=/robot_control/depth payload={"seq":101,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.951,"
+   valid":3271,"bytes":19220,"frags":15}
+   [23:03:29.594] [TX] topic=/robot_control/pointcloud payload={"seq":101,"points":3271,"bytes":39264,"frags":29}
+   [23:03:29.801] [TX] topic=/robot_control/depth payload={"seq":102,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.951,"
+   valid":3276,"bytes":19220,"frags":15}
+   [23:03:29.813] [TX] topic=/robot_control/pointcloud payload={"seq":102,"points":3276,"bytes":39324,"frags":29}
+   [23:03:29.852] [TX] topic=/robot_control/depth payload={"seq":103,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.963,"
+   [23:03:29.855] [TX] topic=/robot_control/pointcloud payload={"seq":103,"points":3258,"bytes":39108,"frags":29}
+   [23:03:29.958] [TX] topic=/robot_control/depth payload={"seq":104,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.963,"
+   valid":3254,"bytes":19220,"frags":15}
+   [23:03:29.970] [TX] topic=/robot_control/pointcloud payload={"seq":104,"points":3254,"bytes":39060,"frags":29}
+   [23:03:30.152] [TX] topic=/robot_control/image_realsense payload={"seq":99,"w":640,"h":480,"ch":3,"bytes":921620,"frags"
+   :674,"hash":"0x8751b0da"}
+   [23:03:30.167] [TX] topic=/robot_control/depth payload={"seq":105,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.951,"
+   valid":3247,"bytes":19220,"frags":15}
+   [23:03:30.178] [TX] topic=/robot_control/pointcloud payload={"seq":105,"points":3247,"bytes":38976,"frags":29}
+   [23:03:30.353] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-0.2192,-0.1564,0.4030) 发布xyz=(0.4030,0.2192,0.1564) 期望机体
+   [23:03:30.723] [check] cloud 样本 i=2153 (u,v)=(32,240) 光学=(-0.2390,0.0047,0.4870) 发布xyz=(0.4870,0.2390,-0.0047) 期
+   望机体系=(0.4870,0.2390,-0.0047) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:30.744] [check] cloud 样本 i=3243 (u,v)=(96,472) 光学=(-0.4501,0.4610,1.1700) 发布xyz=(1.1700,0.4501,-0.4610) 期
+   望机体系=(1.1700,0.4501,-0.4610) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:30.948] [TX] topic=/robot_control/depth payload={"seq":107,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.938,"
+   valid":3249,"bytes":19220,"frags":15}
+   [23:03:31.123] [TX] topic=/robot_control/pointcloud payload={"seq":107,"points":3249,"bytes":39000,"frags":29}
+   [23:03:31.267] [TX] topic=/robot_control/depth payload={"seq":108,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.970,"
+   valid":3283,"bytes":19220,"frags":15}
+   [23:03:31.352] [TX] topic=/robot_control/pointcloud payload={"seq":108,"points":3283,"bytes":39408,"frags":29}
+   [23:03:31.509] [TX] topic=/robot_control/image_realsense payload={"seq":106,"w":640,"h":480,"ch":3,"bytes":921620,"frags
+   ":674,"hash":"0x94ba9540"}
+   [23:03:31.525] [TX] topic=/robot_control/depth payload={"seq":109,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"
+   [23:03:31.542] [TX] topic=/robot_control/pointcloud payload={"seq":109,"points":3247,"bytes":38976,"frags":29}
+   [23:03:31.717] [TX] topic=/robot_control/depth payload={"seq":111,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"
+   [23:03:31.900] [TX] topic=/robot_control/pointcloud payload={"seq":111,"points":3247,"bytes":38976,"frags":29}
+   [23:03:31.989] [INF] 组播发现 peer(3): robot_control_ui, realsense_camera_node_cloud, realsense_camera_node_rgb
+   [23:03:32.079] [TX] topic=/robot_control/depth payload={"seq":112,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.951,"
+   valid":3259,"bytes":19220,"frags":15}
+   [23:03:32.121] [probe] rx depth=84 (tx_match 84) cloud=85 (tx_match 85) image=3 (tx_match 3) | tx depth=85 cloud=85 imag
+   e=26 skip_depth=0 skip_image=0 unit_reject=0
+   [23:03:32.497] [TX] topic=/robot_control/pointcloud payload={"seq":112,"points":3259,"bytes":39120,"frags":29}
+   [23:03:32.497] [frag] topic=robot_control/depth tx_msg=85 tx_frag=1275 tx_bytes=1633700 rx_frag=1274 reassembled=84 time
+   out=1 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=1.18%[23:03:32.872] [TX] topic=/robot_control/dep
+   th payload={"seq":113,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"valid":3243,"bytes":19220,"frags":15}
+   [23:03:32.883] [TX] topic=/robot_control/image_realsense payload={"seq":110,"w":640,"h":480,"ch":3,"bytes":921620,"frags
+   ":674,"hash":"0xfd374f11"}[23:03:33.281] [TX] topic=/robot_control/pointcloud payload={"seq":113,"points":3243,"bytes":3
+   8928,"frags":29}[23:03:33.283] [frag] topic=robot_control/image_realsense tx_msg=26 tx_frag=17524 tx_bytes=23962120 rx_f
+   rag=18039 reassembled=3 timeout=64 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=95.52%
+   [23:03:33.486] [frag] topic=robot_control/pointcloud tx_msg=85 tx_frag=2465 tx_bytes=3325156 rx_frag=2465 reassembled=85
+   [23:03:33.641] [TX] topic=/robot_control/depth payload={"seq":115,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.957,"
+   valid":3273,"bytes":19220,"frags":15}
+   [23:03:33.653] [timer] timer=depth+cloud period=100.0ms triggers=86 skipped=281 late=37 errors=0 max_jitter=99.378ms avg
+   _jitter=42.279ms | timer=image period=200.0ms triggers=27 skipped=156 late=10 errors=0 max_jitter=176.986ms avg_jitter=8
+   3.222ms
+   [23:03:33.662] [TX] topic=/robot_control/pointcloud payload={"seq":115,"points":3273,"bytes":39288,"frags":29}
+   [23:03:33.790] [TX] topic=/robot_control/depth payload={"seq":116,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.957,"
+   valid":3233,"bytes":19220,"frags":15}
+   [23:03:33.881] [TX] topic=/robot_control/pointcloud payload={"seq":116,"points":3233,"bytes":38808,"frags":29}
+   [23:03:34.035] [TX] topic=/robot_control/depth payload={"seq":117,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.932,"
+   valid":3251,"bytes":19220,"frags":15}
+   [23:03:34.047] [TX] topic=/robot_control/pointcloud payload={"seq":117,"points":3251,"bytes":39024,"frags":29}
+   [23:03:34.075] [TX] topic=/robot_control/depth payload={"seq":118,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.938,"
+   valid":3234,"bytes":19220,"frags":15}
+   [23:03:34.083] [TX] topic=/robot_control/pointcloud payload={"seq":118,"points":3234,"bytes":38820,"frags":29}
+   [23:03:34.112] [TX] topic=/robot_control/depth payload={"seq":119,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.938,"
+   [23:03:34.121] [TX] topic=/robot_control/pointcloud payload={"seq":119,"points":3234,"bytes":38820,"frags":29}
+   [23:03:34.307] [RX] topic=/robot_control/depth node=realsense_camera_node_depth payload={"seq":120,"w":80,"h":60,"unit":
+   "m","bytes":19200,"hash":"0x0a737431","tx_match":true}
+   [23:03:34.322] [TX] topic=/robot_control/depth payload={"seq":120,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.938,"
+   [23:03:34.323] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud payload={"seq":120,"points":3258,"b
+   ytes":39096,"hash":"0x839e7cb3","tx_match":true}
+   [23:03:34.328] [TX] topic=/robot_control/pointcloud payload={"seq":120,"points":3258,"bytes":39108,"frags":29}
+   [23:03:34.341] [TX] topic=/robot_control/image_realsense payload={"seq":114,"w":640,"h":480,"ch":3,"bytes":921620,"frags
+   ":674,"hash":"0x24b5a9bd"}
+   [23:03:34.416] [TX] topic=/robot_control/depth payload={"seq":122,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"
+   valid":3265,"bytes":19220,"frags":15}
+   [23:03:34.421] [TX] topic=/robot_control/pointcloud payload={"seq":122,"points":3265,"bytes":39192,"frags":29}
+   [23:03:34.648] [TX] topic=/robot_control/depth payload={"seq":123,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.976,"
+   [23:03:34.675] [TX] topic=/robot_control/pointcloud payload={"seq":123,"points":3265,"bytes":39192,"frags":29}
+   [23:03:34.704] [TX] topic=/robot_control/depth payload={"seq":124,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.920,"
+   valid":3237,"bytes":19220,"frags":15}
+   [23:03:34.710] [TX] topic=/robot_control/pointcloud payload={"seq":124,"points":3237,"bytes":38856,"frags":29}
+   [23:03:34.735] [TX] topic=/robot_control/depth payload={"seq":125,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.920,"
+   [23:03:34.741] [TX] topic=/robot_control/pointcloud payload={"seq":125,"points":3237,"bytes":38856,"frags":29}
+   [23:03:34.765] [TX] topic=/robot_control/image_realsense payload={"seq":121,"w":640,"h":480,"ch":3,"bytes":921620,"frags
+   ":674,"hash":"0x67286dc1"}
+   [23:03:34.768] [RX] topic=/robot_control/image_realsense node=realsense_camera_node_rgb payload={"seq":121,"w":640,"h":4
+   80,"ch":3,"bytes":921600,"hash":"0x67286dc1","tx_match":true}
+   [23:03:34.816] [TX] topic=/robot_control/depth payload={"seq":127,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"
+   [23:03:34.822] [TX] topic=/robot_control/pointcloud payload={"seq":127,"points":3265,"bytes":39192,"frags":29}
+   [23:03:34.913] [TX] topic=/robot_control/depth payload={"seq":128,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.932,"
+   valid":3246,"bytes":19220,"frags":15}
+   [23:03:34.918] [TX] topic=/robot_control/pointcloud payload={"seq":128,"points":3246,"bytes":38964,"frags":29}
+   [23:03:35.023] [TX] topic=/robot_control/depth payload={"seq":129,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.982,"
+   valid":3199,"bytes":19220,"frags":15}[23:03:35.110] [TX] topic=/robot_control/image_realsense payload={"seq":126,"w":640
+   ,"h":480,"ch":3,"bytes":921620,"frags":674,"hash":"0x3c0ec8cb"}
+   [23:03:35.119] [RX] topic=/robot_control/image_realsense node=realsense_camera_node_rgb payload={"seq":126,"w":640,"h":4
+   80,"ch":3,"bytes":921600,"hash":"0x3c0ec8cb","tx_match":true}
+   [23:03:35.221] [TX] topic=/robot_control/pointcloud payload={"seq":129,"points":3199,"bytes":38400,"frags":29}
+   [23:03:35.540] [T
+   [23:03:35.540] [TX] topic=/robot_control/depth payload={"seq":131,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"
+   valid":3256,"bytes":19220,"frags":15}
+   [23:03:35.804] [TX] topic=/robot_control/pointcloud payload={"seq":131,"points":3256,"bytes":39084,"frags":29}
+   [23:03:35.853] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-0.2192,-0.1564,0.4030) 发布xyz=(0.4030,0.2192,0.1564) 期望机体
+   [23:03:35.968] [check] cloud 样本 i=2144 (u,v)=(24,240) 光学=(-0.2465,0.0047,0.4890) 发布xyz=(0.4890,0.2465,-0.0047) 期
+   望机体系=(0.4890,0.2465,-0.0047) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:35.982] [check] cloud 样本 i=3252 (u,v)=(96,472) 光学=(-0.4474,0.4583,1.1630) 发布xyz=(1.1630,0.4474,-0.4583) 期
+   望机体系=(1.1630,0.4474,-0.4583) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:36.162] [TX] topic=/robot_control/depth payload={"seq":132,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.989,"
+   valid":3245,"bytes":19220,"frags":15}
+   [23:03:36.170] [TX] topic=/robot_control/pointcloud payload={"seq":132,"points":3245,"bytes":38952,"frags":29}
+   [23:03:36.200] [TX] topic=/robot_control/depth payload={"seq":133,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.951,"
+   [23:03:36.207] [TX] topic=/robot_control/pointcloud payload={"seq":133,"points":3233,"bytes":38808,"frags":29}
+   [23:03:36.236] [TX] topic=/robot_control/depth payload={"seq":134,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.951,"
+   [23:03:36.242] [TX] topic=/robot_control/pointcloud payload={"seq":134,"points":3233,"bytes":38808,"frags":29}
+   [23:03:36.274] [TX] topic=/robot_control/image_realsense payload={"seq":130,"w":640,"h":480,"ch":3,"bytes":921620,"frags
+   ":674,"hash":"0x7ffa532b"}
+   [23:03:36.313] [TX] topic=/robot_control/depth payload={"seq":136,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"
+   [23:03:36.318] [TX] topic=/robot_control/pointcloud payload={"seq":136,"points":3247,"bytes":38976,"frags":29}
+   [23:03:36.422] [TX] topic=/robot_control/depth payload={"seq":137,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":2.009,"
+   valid":3263,"bytes":19220,"frags":15}
+   [23:03:36.426] [TX] topic=/robot_control/pointcloud payload={"seq":137,"points":3263,"bytes":39168,"frags":29}
+   [23:03:36.522] [TX] topic=/robot_control/depth payload={"seq":138,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"
+   valid":3255,"bytes":19220,"frags":15}
+   [23:03:36.529] [TX] topic=/robot_control/pointcloud payload={"seq":138,"points":3255,"bytes":39072,"frags":29}
+   [23:03:36.552] [TX] topic=/robot_control/image_realsense payload={"seq":135,"w":640,"h":480,"ch":3,"bytes":921620,"frags
+   ":674,"hash":"0x88cd0cfb"}
+   [23:03:36.554] [RX] topic=/robot_control/image_realsense node=realsense_camera_node_rgb payload={"seq":135,"w":640,"h":4
+   80,"ch":3,"bytes":921600,"hash":"0x88cd0cfb","tx_match":true}
+   [23:03:36.604] [RX] topic=/robot_control/depth node=realsense_camera_node_depth payload={"seq":140,"w":80,"h":60,"unit":
+   "m","bytes":19200,"hash":"0x47ceed16","tx_match":true}
+   [23:03:36.626] [TX] topic=/robot_control/depth payload={"seq":140,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.926,"
+   [23:03:36.722] [TX] topic=/robot_control/pointcloud payload={"seq":140,"points":3276,"bytes":39324,"frags":29}
+   [23:03:36.628] [RX] topic=/robot_control/pointcloud node=realsense_camera_node_cloud payload={"seq":140,"points":3276,"b
+   ytes":39312,"hash":"0x8ea9770a","tx_match":true}
+   [23:03:36.980] [TX] topic=/robot_control/depth payload={"seq":141,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.982,"
+   valid":3239,"bytes":19220,"frags":15}
+   [23:03:37.004] [TX] topic=/robot_control/pointcloud payload={"seq":141,"points":3239,"bytes":38880,"frags":29}
+   [23:03:37.010] [INF] 组播发现 peer(3): robot_control_ui, realsense_camera_node_cloud, realsense_camera_node_rgb
+   [23:03:37.021] [probe] rx depth=107 (tx_match 107) cloud=108 (tx_match 108) image=6 (tx_match 6) | tx depth=108 cloud=10
+   8 image=32 skip_depth=0 skip_image=0 unit_reject=0
+   [23:03:37.192] [TX] topic=/robot_control/depth payload={"seq":142,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"
+   valid":3260,"bytes":19220,"frags":15}
+   [23:03:37.200] [frag] topic=robot_control/depth tx_msg=109 tx_frag=1635 tx_bytes=2094980 rx_frag=1634 reassembled=108 ti
+   meout=1 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.92%
+   [23:03:37.215] [TX] topic=/robot_control/pointcloud payload={"seq":142,"points":3260,"bytes":39132,"frags":29}
+   [23:03:37.215] [frag] topic=robot_control/image_realsense tx_msg=32 tx_frag=21568 tx_bytes=29491840 rx_frag=22001 reasse
+   mbled=6 timeout=71 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=92.21%
+   [23:03:37.500] [frag] topic=robot_control/pointcloud tx_msg=109 tx_frag=3161 tx_bytes=4260904 rx_frag=3161 reassembled=1
+   09 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:37.513] [timer] timer=depth+cloud period=100.0ms triggers=109 skipped=298 late=41 errors=0 max_jitter=99.378ms av
+   g_jitter=38.804ms | timer=image period=200.0ms triggers=32 skipped=166 late=12 errors=0 max_jitter=197.876ms avg_jitter=
+   87.544ms
+   [23:03:37.515] [TX] topic=/robot_control/image_realsense payload={"seq":139,"w":640,"h":480,"ch":3,"bytes":921620,"frags
+   ":674,"hash":"0x070af1e5"}
+   [23:03:37.513] [TX] topic=/robot_control/depth payload={"seq":143,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"
+   [23:03:37.685] [TX] topic=/robot_control/pointcloud payload={"seq":143,"points":3255,"bytes":39072,"frags":29}
+   [23:03:37.713] [TX] topic=/robot_control/depth payload={"seq":145,"w":80,"h":60,"unit":"m","z_min":0.206,"z_max":1.945,"
+   valid":3267,"bytes":19220,"frags":15}
+   [23:03:37.719] [TX] topic=/robot_control/pointcloud payload={"seq":145,"points":3267,"bytes":39216,"frags":29}
+   [23:03:37.948] [TX] topic=/robot_control/depth payload={"seq":146,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"
+   [23:03:37.961] [TX] topic=/robot_control/pointcloud payload={"seq":146,"points":3249,"bytes":39000,"frags":29}
+   [23:03:38.043] [TX] topic=/robot_control/depth payload={"seq":147,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"
+   valid":3213,"bytes":19220,"frags":15}
+   [23:03:38.181] [TX] topic=/robot_control/pointcloud payload={"seq":147,"points":3213,"bytes":38568,"frags":29}
+   [23:03:38.358] [TX] topic=/robot_control/depth payload={"seq":148,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.926,"
+   valid":3229,"bytes":19220,"frags":15}
+   [23:03:38.368] [TX] topic=/robot_control/pointcloud payload={"seq":148,"points":3229,"bytes":38760,"frags":29}
+   [23:03:38.542] [TX] topic=/robot_control/depth payload={"seq":149,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.970,"
+   valid":3244,"bytes":19220,"frags":15}
+   [23:03:38.547] [TX] topic=/robot_control/image_realsense payload={"seq":144,"w":640,"h":480,"ch":3,"bytes":921620,"frags
+   ":674,"hash":"0x8dcadffc"}
+   [23:03:38.560] [TX] topic=/robot_control/pointcloud payload={"seq":149,"points":3244,"bytes":38940,"frags":29}
+   [23:03:38.754] [TX] topic=/robot_control/depth payload={"seq":151,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"
+   [23:03:38.771] [TX] topic=/robot_control/pointcloud payload={"seq":151,"points":3237,"bytes":38856,"frags":29}
+   [23:03:39.125] [TX] topic=/robot_control/depth payload={"seq":152,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.945,"
+   valid":3253,"bytes":19220,"frags":15}
+   [23:03:39.150] [TX] topic=/robot_control/pointcloud payload={"seq":152,"points":3253,"bytes":39048,"frags":29}
+   [23:03:39.328] [TX] topic=/robot_control/depth payload={"seq":153,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"
+   [23:03:39.339] [TX] topic=/robot_control/pointcloud payload={"seq":153,"points":3246,"bytes":38964,"frags":29}
+   [23:03:39.513] [TX] topic=/robot_control/depth payload={"seq":154,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.976,"
+   [23:03:39.537] [TX] topic=/robot_control/pointcloud payload={"seq":154,"points":3229,"bytes":38760,"frags":29}
+   [23:03:39.570] [TX] topic=/robot_control/depth payload={"seq":155,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.951,"
+   [23:03:39.577] [TX] topic=/robot_control/pointcloud payload={"seq":155,"points":3237,"bytes":38856,"frags":29}
+   [23:03:39.580] [TX] topic=/robot_control/image_realsense payload={"seq":150,"w":640,"h":480,"ch":3,"bytes":921620,"frags
+   ":674,"hash":"0xfb3c4959"}
+   [23:03:39.580] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-0.2197,-0.1568,0.4040) 发布xyz=(0.4040,0.2197,0.1568) 期望机体
+   [23:03:39.591] [check] cloud 样本 i=2144 (u,v)=(24,240) 光学=(-0.2455,0.0047,0.4870) 发布xyz=(0.4870,0.2455,-0.0047) 期
+   [23:03:39.597] [check] cloud 样本 i=3233 (u,v)=(96,472) 光学=(-0.4440,0.4547,1.1540) 发布xyz=(1.1540,0.4440,-0.4547) 期
+   望机体系=(1.1540,0.4440,-0.4547) OK | K 640x480 == depth 640x480  intrinsics=color
+   [23:03:39.628] [TX] topic=/robot_control/depth payload={"seq":157,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.938,"
+   [23:03:39.636] [TX] topic=/robot_control/pointcloud payload={"seq":157,"points":3254,"bytes":39060,"frags":29}
+   [23:03:39.722] [TX] topic=/robot_control/depth payload={"seq":158,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.926,"
+   [23:03:39.878] [TX] topic=/robot_control/pointcloud payload={"seq":158,"points":3263,"bytes":39168,"frags":29}
+   [23:03:39.908] [TX] topic=/robot_control/depth payload={"seq":159,"w":80,"h":60,"unit":"m","z_min":0.208,"z_max":1.957,"
+   [23:03:39.915] [TX] topic=/robot_control/pointcloud payload={"seq":159,"points":3249,"bytes":39000,"frags":29}
+   [23:03:39.973] [TX] topic=/robot_control/image_realsense payload={"seq":156,"w":640,"h":480,"ch":3,"bytes":921620,"frags
+   ":674,"hash":"0x25cef613"}
+   [23:03:39.977] [RX] topic=/robot_control/image_realsense node=realsense_camera_node_rgb payload={"seq":156,"w":640,"h":4
+   80,"ch":3,"bytes":921600,"hash":"0x25cef613","tx_match":true}
+   [23:03:40.017] [TX] topic=/robot_control/depth payload={"seq":161,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.963,"
+   valid":3242,"bytes":19220,"frags":15}
+   [23:03:40.022] [TX] topic=/robot_control/pointcloud payload={"seq":161,"points":3242,"bytes":38916,"frags":29}
+   [23:03:40.234] [TX] topic=/robot_control/depth payload={"seq":162,"w":80,"h":60,"unit":"m","z_min":0.207,"z_max":1.951,"
+# rocore exit code: 0
+-- rocore stdout (full):
+   [34976] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+   [23:02:40.002] [INF] Robot Control 主程序 T5 启动（rocore）
+   [23:02:40.002] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+   [23:02:40.002] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+   [23:02:40.002] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+   [23:02:40.002] [INF] [run] 存活探测窗口: 6000ms
+   [23:02:40.003] [INF] [run] 启动顺序（子先父后）: realsense_camera_node
+   [23:02:40.003] [INF] [run] 命令行 [realsense_camera_node]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense_camera_node.exe"
+   [23:02:40.090] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): realsense_camera_node pid=3724
+   [23:02:46.103] [INF] [run] ready 判定 [存活]: 包 realsense_camera_node pid=3724 等待 6000ms 未退出 → READY [job]
+   [23:02:46.103] [INF] [run] 已启动包 realsense_camera_node (exe) pid=3724 [job]
+   [23:02:46.103] [INF] [run] 1 个包全部启动成功，继续进入 GUI
+   [23:02:46.106] [INF] 配置: 已加载 config/robot_control.json
+   [23:02:46.106] [INF] 组播: 239.255.42.97:14550  fixed_frame=map  ui_refresh_hz=30  log_level=info
+   [23:02:46.106] [INF] 数据源: REAL 订阅 (§4.4 双轨)  | MOCK(4.9) src/ui/mock_data.h - T5 swaps to real subscription
+   [34976] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+   [34976] [32m|INF|[37m<Network> Network subsystem initialized
+   [34976] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+   [34976] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:5400
+   [34976] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+   [34976] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+   [23:02:46.452] [INF] node=robot_control_ui 已启动，组播发现 239.255.42.97:14550
+   [23:02:46.453] [INF] 组播载荷 transport 已启用（§4.4 分片/重组），大数据话题走组播
+   [23:02:46.453] [INF] [bridge] 已建立 11 个订阅（JSON 轨：odom/battery/tf/heartbeat/hello；二进制轨：scan/pointcloud/depth/map/costmap/path）
+   [23:02:46.453] [INF] theme_manager 已显式初始化（内置4主题，默认 Fluent Light）
+   [34976] [32m|INF|[37m<SDL2> SDL2 开始初始化
+   [34976] [32m|INF|[37m<SDL2> SDL2 初始化成功
+   [34976] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+   [34976] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+   [34976] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+   [34976] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+   [34976] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+   [34976] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+   [34976] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+   [34976] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+   [34976] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=5623MB
+   [34976] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+   [34976] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+   [34976] [32m|INF|[37m<RHI_UI_Renderer> 着色器初始化成功
+   [34976] [32m|INF|[37m<RHI_UI_Renderer> SDF 着色器初始化成功
+   [34976] [32m|INF|[37m<RHI_UI_Renderer> SDF 文本着色器初始化成功
+   [34976] [32m|INF|[37m<RHI_Device> 设备初始化完成
+   [34976] [32m|INF|[37m<UI_Scene> 进入场景: 
+   [23:02:48.422] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+   [23:02:48.423] [INF] [tool] active tool -> Move Camera
+   [23:02:48.427] [INF] [tab] left page -> rviz
+   [23:02:48.427] [INF] [tab] right page -> rviz
+   [23:02:48.427] [INF] five_zone_ui built, REAL(4.4) mcast bin: scan10Hz/cloud5Hz/depth5Hz/map1Hz | http json: odom20Hz
+   [23:02:48.427] [INF] [model] 模型来源: 回退默认  路径: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\assets\robot.stl
+   [23:02:48.594] [INF] [view] ready layers=9 robot_triangles=72 model_format=stl model_source=回退默认 model_error=none | REAL(4.4) layers <- scan/pointcloud/depth/map/costmap/path (udp_mcast fragments)
+   [34976] [32m|INF|[37m<RHI_Font> fill_glyph 首次: is_dx=0 in_atlas=0 atlas=1 legacy=1 active_dev=0
+   [23:02:49.006] [TX] topic=/robot_control/ui_status payload={"frame":1,"node":"robot_control_ui","seq":1,"t":13219416}
+   [23:02:49.551] [TX] topic=/robot_control/ui_status payload={"fps":32.703678131103516,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:02:49.580] [TX] topic=/robot_control/ui_status payload={"frame":9,"node":"robot_control_ui","seq":2,"t":13220444}
+   [23:02:50.746] [TX] topic=/robot_control/ui_status payload={"frame":22,"node":"robot_control_ui","seq":3,"t":13221461}
+   [23:02:51.545] [TX] topic=/robot_control/ui_status payload={"fps":5.329018592834473,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:02:51.598] [TX] topic=/robot_control/ui_status payload={"frame":48,"node":"robot_control_ui","seq":4,"t":13222465}
+   [23:02:51.788] [INF] [fps] frame=60 fps=60.2 (target >= 30)
+   [23:02:51.788] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=0 depth=0 map=0 costmap=0 path=0 parse_failed=0
+   [23:02:51.788] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+   [23:02:52.694] [TX] topic=/robot_control/ui_status payload={"frame":98,"node":"robot_control_ui","seq":5,"t":13223561}
+   [23:02:53.820] [TX] topic=/robot_control/ui_status payload={"frame":112,"node":"robot_control_ui","seq":6,"t":13224584}
+   [23:02:53.820] [TX] topic=/robot_control/ui_status payload={"fps":5.406998157501221,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:02:54.204] [INF] [fps] frame=120 fps=70.1 (target >= 30)
+   [23:02:54.204] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=0 depth=0 map=0 costmap=0 path=0 parse_failed=0
+   [23:02:54.205] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+   [23:02:54.726] [TX] topic=/robot_control/ui_status payload={"frame":129,"node":"robot_control_ui","seq":7,"t":13225604}
+   [23:02:54.726] [INF] 组播发现 peer(1): realsense_camera_node_depth[subs:]
+   [23:02:55.880] [TX] topic=/robot_control/ui_status payload={"frame":138,"node":"robot_control_ui","seq":8,"t":13226606}
+   [23:02:55.880] [TX] topic=/robot_control/ui_status payload={"fps":11.527921676635742,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:02:55.880] [INF] 组播发现 peer(2): realsense_camera_node_depth[subs:], realsense_camera_node_cloud[subs:]
+   [23:02:56.844] [TX] topic=/robot_control/ui_status payload={"frame":161,"node":"robot_control_ui","seq":9,"t":13227624}
+   [23:02:56.845] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:02:57.851] [TX] topic=/robot_control/ui_status payload={"frame":173,"node":"robot_control_ui","seq":10,"t":13228714}
+   [23:02:57.852] [TX] topic=/robot_control/ui_status payload={"fps":5.526825428009033,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:02:57.852] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:02:58.428] [INF] [fps] frame=180 fps=5.9 (target >= 30)
+   [23:02:58.428] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=2 depth=2 map=0 costmap=0 path=0 parse_failed=0
+   [23:02:58.428] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=30 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=58 reassembled=2 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:02:59.006] [TX] topic=/robot_control/ui_status payload={"frame":186,"node":"robot_control_ui","seq":11,"t":13229737}
+   [23:02:59.007] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:02:59.849] [TX] topic=/robot_control/ui_status payload={"fps":10.042671203613281,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:00.028] [TX] topic=/robot_control/ui_status payload={"frame":194,"node":"robot_control_ui","seq":12,"t":13230742}
+   [23:03:00.029] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:00.936] [TX] topic=/robot_control/ui_status payload={"frame":206,"node":"robot_control_ui","seq":13,"t":13231771}
+   [23:03:00.936] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:01.913] [TX] topic=/robot_control/ui_status payload={"fps":20.298181533813477,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:02.009] [TX] topic=/robot_control/ui_status payload={"frame":217,"node":"robot_control_ui","seq":14,"t":13232806}
+   [23:03:02.009] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:03.070] [TX] topic=/robot_control/ui_status payload={"frame":228,"node":"robot_control_ui","seq":15,"t":13233881}
+   [23:03:03.070] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:03.933] [TX] topic=/robot_control/ui_status payload={"fps":42.06222915649414,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:04.058] [TX] topic=/robot_control/ui_status payload={"frame":240,"node":"robot_control_ui","seq":16,"t":13234923}
+   [23:03:04.058] [INF] [fps] frame=240 fps=10.0 (target >= 30)
+   [23:03:04.058] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=10 depth=11 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:04.058] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=165 reassembled=11 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=290 reassembled=10 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:04.058] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:05.096] [TX] topic=/robot_control/ui_status payload={"frame":261,"node":"robot_control_ui","seq":17,"t":13235934}
+   [23:03:05.096] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:06.151] [TX] topic=/robot_control/ui_status payload={"fps":12.672311782836914,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:06.188] [TX] topic=/robot_control/ui_status payload={"frame":273,"node":"robot_control_ui","seq":18,"t":13237044}
+   [23:03:06.188] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:07.300] [TX] topic=/robot_control/ui_status payload={"frame":285,"node":"robot_control_ui","seq":19,"t":13238079}
+   [23:03:07.300] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:07.961] [TX] topic=/robot_control/ui_status payload={"fps":11.051103591918945,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:08.341] [TX] topic=/robot_control/ui_status payload={"frame":300,"node":"robot_control_ui","seq":20,"t":13239165}
+   [23:03:08.342] [INF] [fps] frame=300 fps=6.3 (target >= 30)
+   [23:03:08.342] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=17 depth=17 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:08.342] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=255 reassembled=17 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=493 reassembled=17 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:08.342] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:09.326] [TX] topic=/robot_control/ui_status payload={"frame":315,"node":"robot_control_ui","seq":21,"t":13240202}
+   [23:03:09.326] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:09.993] [TX] topic=/robot_control/ui_status payload={"fps":21.76752281188965,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:10.467] [TX] topic=/robot_control/ui_status payload={"frame":344,"node":"robot_control_ui","seq":22,"t":13241208}
+   [23:03:10.467] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:11.482] [TX] topic=/robot_control/ui_status payload={"frame":360,"node":"robot_control_ui","seq":23,"t":13242349}
+   [23:03:11.482] [INF] [fps] frame=360 fps=6.2 (target >= 30)
+   [23:03:11.482] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=27 depth=27 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:11.482] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=405 reassembled=27 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=783 reassembled=27 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:11.482] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:12.052] [TX] topic=/robot_control/ui_status payload={"fps":14.643003463745117,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:12.634] [TX] topic=/robot_control/ui_status payload={"frame":377,"node":"robot_control_ui","seq":24,"t":13243367}
+   [23:03:12.635] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:13.626] [TX] topic=/robot_control/ui_status payload={"frame":388,"node":"robot_control_ui","seq":25,"t":13244495}
+   [23:03:13.627] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:14.052] [TX] topic=/robot_control/ui_status payload={"fps":58.20789337158203,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:14.697] [TX] topic=/robot_control/ui_status payload={"frame":415,"node":"robot_control_ui","seq":26,"t":13245554}
+   [23:03:14.697] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:15.103] [INF] [fps] frame=420 fps=11.7 (target >= 30)
+   [23:03:15.103] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=35 depth=35 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:15.103] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=535 reassembled=35 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1015 reassembled=35 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:15.788] [TX] topic=/robot_control/ui_status payload={"frame":426,"node":"robot_control_ui","seq":27,"t":13246568}
+   [23:03:15.797] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:16.075] [TX] topic=/robot_control/ui_status payload={"fps":7.926562309265137,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:16.836] [TX] topic=/robot_control/ui_status payload={"frame":438,"node":"robot_control_ui","seq":28,"t":13247670}
+   [23:03:16.836] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:17.837] [TX] topic=/robot_control/ui_status payload={"frame":447,"node":"robot_control_ui","seq":29,"t":13248706}
+   [23:03:17.837] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:18.208] [TX] topic=/robot_control/ui_status payload={"fps":6.41046142578125,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:18.990] [TX] topic=/robot_control/ui_status payload={"frame":460,"node":"robot_control_ui","seq":30,"t":13249862}
+   [23:03:18.990] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:20.098] [TX] topic=/robot_control/ui_status payload={"frame":475,"node":"robot_control_ui","seq":31,"t":13250890}
+   [23:03:20.098] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:20.317] [TX] topic=/robot_control/ui_status payload={"fps":63.96970748901367,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:20.383] [INF] [fps] frame=480 fps=50.9 (target >= 30)
+   [23:03:20.383] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=44 depth=45 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:20.383] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=675 reassembled=45 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1276 reassembled=44 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:21.017] [TX] topic=/robot_control/ui_status payload={"frame":501,"node":"robot_control_ui","seq":32,"t":13251893}
+   [23:03:21.017] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:22.068] [TX] topic=/robot_control/ui_status payload={"frame":534,"node":"robot_control_ui","seq":33,"t":13252913}
+   [23:03:22.068] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:22.370] [TX] topic=/robot_control/ui_status payload={"fps":10.469395637512207,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:22.573] [INF] [fps] frame=540 fps=5.7 (target >= 30)
+   [23:03:22.573] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=56 depth=57 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:22.573] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=855 reassembled=57 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1636 reassembled=56 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:23.149] [TX] topic=/robot_control/ui_status payload={"frame":549,"node":"robot_control_ui","seq":34,"t":13253955}
+   [23:03:23.149] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:24.125] [TX] topic=/robot_control/ui_status payload={"frame":560,"node":"robot_control_ui","seq":35,"t":13254992}
+   [23:03:24.126] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:24.498] [TX] topic=/robot_control/ui_status payload={"fps":5.374922275543213,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:25.230] [TX] topic=/robot_control/ui_status payload={"frame":574,"node":"robot_control_ui","seq":36,"t":13255999}
+   [23:03:25.231] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:26.255] [TX] topic=/robot_control/ui_status payload={"frame":590,"node":"robot_control_ui","seq":37,"t":13257058}
+   [23:03:26.256] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:26.458] [TX] topic=/robot_control/ui_status payload={"fps":8.6923189163208,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:26.839] [INF] [fps] frame=600 fps=11.3 (target >= 30)
+   [23:03:26.839] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=66 depth=67 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:26.840] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1005 reassembled=67 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1935 reassembled=66 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:27.284] [TX] topic=/robot_control/ui_status payload={"frame":610,"node":"robot_control_ui","seq":38,"t":13258123}
+   [23:03:27.284] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:28.406] [TX] topic=/robot_control/ui_status payload={"frame":628,"node":"robot_control_ui","seq":39,"t":13259226}
+   [23:03:28.406] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:28.424] [TX] topic=/robot_control/ui_status payload={"fps":13.674466133117676,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:29.555] [TX] topic=/robot_control/ui_status payload={"frame":642,"node":"robot_control_ui","seq":40,"t":13260279}
+   [23:03:29.556] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:30.679] [TX] topic=/robot_control/ui_status payload={"frame":658,"node":"robot_control_ui","seq":41,"t":13261453}
+   [23:03:30.679] [TX] topic=/robot_control/ui_status payload={"fps":6.286485195159912,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:30.679] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:30.743] [INF] [fps] frame=660 fps=41.1 (target >= 30)
+   [23:03:30.743] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=80 depth=80 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:30.743] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1200 reassembled=80 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=2320 reassembled=80 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:31.626] [TX] topic=/robot_control/ui_status payload={"frame":675,"node":"robot_control_ui","seq":42,"t":13262503}
+   [23:03:31.626] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:32.874] [TX] topic=/robot_control/ui_status payload={"frame":689,"node":"robot_control_ui","seq":43,"t":13263642}
+   [23:03:32.874] [TX] topic=/robot_control/ui_status payload={"fps":4.407286167144775,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:32.874] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:33.880] [TX] topic=/robot_control/ui_status payload={"frame":700,"node":"robot_control_ui","seq":44,"t":13264674}
+   [23:03:33.880] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:34.505] [INF] [fps] frame=720 fps=58.2 (target >= 30)
+   [23:03:34.505] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=93 depth=93 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:34.506] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1404 reassembled=93 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=2697 reassembled=93 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:34.773] [TX] topic=/robot_control/ui_status payload={"fps":60.84982681274414,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:34.806] [TX] topic=/robot_control/ui_status payload={"frame":732,"node":"robot_control_ui","seq":45,"t":13265682}
+   [23:03:34.806] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:35.966] [TX] topic=/robot_control/ui_status payload={"frame":753,"node":"robot_control_ui","seq":46,"t":13266698}
+   [23:03:35.966] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:36.556] [INF] [fps] frame=780 fps=78.4 (target >= 30)
+   [23:03:36.556] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=106 depth=106 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:36.557] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1590 reassembled=106 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=3074 reassembled=106 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:36.815] [TX] topic=/robot_control/ui_status payload={"fps":8.258647918701172,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:36.987] [TX] topic=/robot_control/ui_status payload={"frame":788,"node":"robot_control_ui","seq":47,"t":13267708}
+   [23:03:36.987] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:37.955] [TX] topic=/robot_control/ui_status payload={"frame":809,"node":"robot_control_ui","seq":48,"t":13268778}
+   [23:03:37.955] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:38.966] [TX] topic=/robot_control/ui_status payload={"frame":826,"node":"robot_control_ui","seq":49,"t":13269840}
+   [23:03:38.967] [TX] topic=/robot_control/ui_status payload={"fps":6.019664764404297,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:38.967] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:39.644] [INF] [fps] frame=840 fps=67.8 (target >= 30)
+   [23:03:39.644] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=121 depth=121 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:39.644] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1815 reassembled=121 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=3509 reassembled=121 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:39.974] [TX] topic=/robot_control/ui_status payload={"frame":855,"node":"robot_control_ui","seq":50,"t":13270849}
+   [23:03:39.974] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:40.973] [TX] topic=/robot_control/ui_status payload={"frame":883,"node":"robot_control_ui","seq":51,"t":13271849}
+   [23:03:40.974] [TX] topic=/robot_control/ui_status payload={"fps":60.59320831298828,"node":"robot_control_ui","rx_heartbeat":0}
+   [23:03:40.974] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:41.423] [INF] [fps] frame=900 fps=63.3 (target >= 30)
+   [23:03:41.423] [INF] [bridge] rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=133 depth=133 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:41.423] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=1995 reassembled=133 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=3857 reassembled=133 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:41.975] [TX] topic=/robot_control/ui_status payload={"frame":913,"node":"robot_control_ui","seq":52,"t":13272851}
+   [23:03:41.975] [INF] 组播发现 peer(3): realsense_camera_node_depth[subs:robot_control/shutdown,robot_control/image_realsense,robot_control/depth,robot_control/pointcloud,], realsense_camera_node_cloud[subs:], realsense_camera_node_rgb[subs:]
+   [23:03:42.762] [INF] 收到 window_close 事件（关闭按钮链路生效）
+   [34976] [32m|INF|[37m<UI_Scene> 退出场景: 
+   [34976] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+   [34976] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+   [34976] [32m|INF|[37m<SDL2_Window> 窗口资源已释放
+   [34976] [32m|INF|[37m<SDL2> SDL2 析构
+   [23:03:42.930] [TX] topic=/robot_control/shutdown payload={"frames":923,"node":"robot_control_ui","reason":"window_closed"}
+   [23:03:42.958] [INF] 窗口已全部关闭
+   [23:03:42.958] [INF] [bridge] 最终统计: rx odom=0 battery=0 tf=0 hb=0 hello=0 scan=0 cloud=139 depth=139 map=0 costmap=0 path=0 parse_failed=0
+   [23:03:42.958] [INF] [bridge] group=239.255.42.97:14550 joined=yes
+          topic=robot_control/depth tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=2085 reassembled=139 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+          topic=robot_control/pointcloud tx_msg=0 tx_frag=0 tx_bytes=0 rx_frag=4031 reassembled=139 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+   [23:03:42.959] [INF] 开始注销订阅...
+   [23:03:42.959] [INF] 订阅已注销，关闭 node...
+   [34976] [32m|INF|[37m<TCP_Server> Server stopped
+   [34976] [32m|INF|[37m<HTTP_Server> Server stopped
+   [23:03:43.070] [INF] node 已关闭，socket 正常释放
+   [23:03:43.071] [INF] rocore 正常退出，frames=923 rx_heartbeat=0 data_source=REAL(4.4)
+   [23:03:43.090] [INF] [run] rocore 退出，回收子进程: 1 个子进程
+   [34976] [32m|INF|[37m<UDP_Socket> Unbound
+   [34976] [32m|INF|[37m<Network> Network subsystem cleanup completed
+   [34976] [32m|INF|[37m<uid_manager> 析构
+   [0m
+[procs:after] none
+[windows:after] residual procs=none
+# end

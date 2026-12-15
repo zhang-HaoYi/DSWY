@@ -397,6 +397,9 @@ std::string WebRHIBridge::rhi_to_webgl_texture_format(texture_format format) {
         case texture_format::r32g32b32a32_float: return "RGBA32F";
         case texture_format::r32g32_float: return "RG32F";
         case texture_format::r32_float: return "R32F";
+        // 整数格式：WebGL2 对应 R32UI / RG32UI（采样须 NEAREST）
+        case texture_format::r32_uint: return "R32UI";
+        case texture_format::r32g32_uint: return "RG32UI";
         default: return "RGBA";
     }
 }

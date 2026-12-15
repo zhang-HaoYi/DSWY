@@ -89,6 +89,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -223,19 +224,22 @@ void write_bin(const fs::path& p, const std::vector<uint8_t>& b) {
               static_cast<std::streamsize>(b.size()));
 }
 
-/// `_war` 捕获守卫：构造时装 message 回调，析构**必**还原为空回调——
+/// _war 捕获守卫：构造时保存进程级原回调再装本用例回调，析构还原原回调——
 /// DEBUG_ASSERT_* 失败会抛 fatal_exception 提前退出用例，若无守卫回调将悬挂
-/// 引用已析构的捕获对象（后续用例触发 UB）
+/// 引用已析构的捕获对象（后续用例触发 UB）；还原原值而非置空，避免覆盖
+/// 调用方或其它测试设置的全局回调
 struct war_capture_guard_t {
     std::vector<std::string> msgs;
+    std::function<void(MES::print_type, const std::string&)> saved_;
     war_capture_guard_t() {
+        saved_ = MES::get_output_callback();
         MES::set_output_callback([this](MES::print_type t, const std::string& s) {
             if (t == MES::_war) msgs.push_back(s);
         });
     }
     war_capture_guard_t(const war_capture_guard_t&) = delete;
     war_capture_guard_t& operator=(const war_capture_guard_t&) = delete;
-    ~war_capture_guard_t() { MES::set_output_callback({}); }
+    ~war_capture_guard_t() { MES::set_output_callback(std::move(saved_)); }
 };
 
 } // namespace
@@ -1078,7 +1082,7 @@ DEBUG_TEST(pmx, tail_blocks_ingest) {
             DEBUG_EXPECT_TRUE(d.type <= 4);  // 未知类型在 parse_core 即 parse_error
         }
     }
-    // 补充扫描：fixture 目录下**全部** .pmx（含 芙宁娜(13) / 明日方舟：终末地_祀(2)
+    // 补充扫描：fixture 目录下全部 .pmx（含 芙宁娜(13) / 明日方舟：终末地_祀(2)
     // 目录，共 20 个，2026-11-17 实数）都必须全量解析成功且平行数组等长——
     // 与独立 Python 探针的 20/20 EOF delta=0 结果互证（警告断言仍只对上列硬红线
     // 5 fixture 钉死，见下方 wars_after_fixtures 分段）
@@ -1163,7 +1167,7 @@ DEBUG_TEST(pmx, error_semantics_unchanged) {
         DEBUG_EXPECT_TRUE(r.message().find("未知变形类型 5") != std::string::npos);
     }
 
-    // ── D5-a：尾部块截断 → `_war` 停走、已解析核心内容照常返回成功 ──
+    // ── D5-a：尾部块截断 → _war 停走、已解析核心内容照常返回成功 ──
     wars.clear();
     {
         std::vector<uint8_t> b;

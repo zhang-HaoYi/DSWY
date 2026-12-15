@@ -155,7 +155,7 @@ DEBUG_TEST_F(interpreter_v1_fixture, office_v1_vs_v3_interpreter_memcmp) {
     DEBUG_EXPECT_TRUE(v1load.ok());
     if (!v1load.ok()) return;
 
-    // V1 生产推理路径由调用方切推理态（examples/yolov8_demo/run_yolov8.cpp:1338、
+    // V1 生产推理路径由调用方切推理态（examples/yolov8_demo/run_yolov8.cpp:1570、
     // tests/ai/neural_network/bench_inference_v1v2.cpp:830/838）；V3 infer 计划已在
     // 编译期统一置 eval（compile.cpp 的「infer⇒eval」段），两臂必须同口径（C4）。
     v1.set_training(false);

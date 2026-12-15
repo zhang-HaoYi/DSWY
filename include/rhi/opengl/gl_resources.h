@@ -263,8 +263,14 @@ namespace opengl {
             gl_bind_state_erase_key(gl_bind_kind_texture, bind_index);
 
             // 设置纹理参数
-            glTexParameteri(m_gl_target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(m_gl_target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            // 整数格式（r32_uint / r32g32_uint）必须强制 GL_NEAREST：GL 规范规定整数
+            // 颜色缓冲区的线性过滤行为未定义，采样到的是垃圾值（GL 3.3 核心规范
+            // 3.8.13 纹理放大/缩小：若内部格式为整数类型，仅 GL_NEAREST 合法）。
+            // 故这里按格式分流，其余格式保持既有 GL_LINEAR 不变。WRAP 模式不受整数
+            // 格式限制（规范只约束过滤），故仍保持 GL_REPEAT。
+            const GLint default_filter = gl_utils::is_integer_format(format) ? GL_NEAREST : GL_LINEAR;
+            glTexParameteri(m_gl_target, GL_TEXTURE_MIN_FILTER, default_filter);
+            glTexParameteri(m_gl_target, GL_TEXTURE_MAG_FILTER, default_filter);
             glTexParameteri(m_gl_target, GL_TEXTURE_WRAP_S, GL_REPEAT);
             glTexParameteri(m_gl_target, GL_TEXTURE_WRAP_T, GL_REPEAT);
             glTexParameteri(m_gl_target, GL_TEXTURE_WRAP_R, GL_REPEAT);

@@ -1,0 +1,342 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-11-18-t10-dx12-gpu-execplan.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-6be2ea3dcb",
+  "createdAt": "2026-11-20T13:38:21.014Z",
+  "updatedAt": "2026-11-21T07:47:40.871Z",
+  "sessions": [
+    {
+      "label": "s-6be2ea3dcb",
+      "id": "session-40bb1fe2-f456-4b7c-bbca-fb055c202179",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-11-20T13:38:21.022Z",
+      "lastFrozen": "2026-11-20T15:33:21.302Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-6be2ea3dcb__T-D1-demo-ui-menu-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6be2ea3dcb__T1-d1-demo-ui-menu-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-6be2ea3dcb__T1-d1-demo-ui-menu-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-6be2ea3dcb__T10-backward-diag-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-6be2ea3dcb__T10-d1-v3-acceptance-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-6be2ea3dcb__T10-d1-v3-clarify-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6be2ea3dcb__T10-demo-ui-align-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6be2ea3dcb__T10-dense-dx12-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-6be2ea3dcb__T10-dense-dx12-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-6be2ea3dcb__T10-doc-micro-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6be2ea3dcb__T10-doc-sync-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-6be2ea3dcb__T10-exec-doc-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复审查轮",
+          "file": "s-6be2ea3dcb__T10-final-review-修复审查轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6be2ea3dcb__T10-gpu-baseline-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6be2ea3dcb__T10-gpu-exec-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-6be2ea3dcb__T10-gpu-exec-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6be2ea3dcb__T10-plan-final-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-6be2ea3dcb__T10-plan-final-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复审查轮",
+          "file": "s-6be2ea3dcb__T10-plan-final-修复审查轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-6be2ea3dcb__T10-plan-final-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6be2ea3dcb__T10-probe-audit-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6be2ea3dcb__T10-probe-impl-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-6be2ea3dcb__T10-rhi-generic-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-6be2ea3dcb__T10-rhi-generic-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-6be2ea3dcb__T10-rhi-generic-质量轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-9d0c736af4",
+      "id": "session-99788fc5-3bf2-4ace-aee1-dc264a3a1788",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-11-21T01:50:28.217Z",
+      "lastFrozen": "2026-11-21T07:47:40.871Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-9d0c736af4__T10-d1-v3-budget32-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-9d0c736af4__T10-d1-v3-ui-camera-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-9d0c736af4__T10-d1-v3-ui-camera-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复审查轮",
+          "file": "s-9d0c736af4__T10-d1-v3-ui-camera-修复审查轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-9d0c736af4__T10-d1-v3-ui-camera-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-9d0c736af4__T10-t10-4-bench-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-9d0c736af4__T10-t10-4-benchdoc-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-9d0c736af4__T10-t10-4-build-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-9d0c736af4__T10-t10-4-build-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复审查轮",
+          "file": "s-9d0c736af4__T10-t10-4-build-修复审查轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-9d0c736af4__T10-t10-4-build-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-9d0c736af4__T10-t10-4-doc-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-9d0c736af4__T10-t10-4-parity-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-9d0c736af4__T10-t10-4-parity-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复审查轮",
+          "file": "s-9d0c736af4__T10-t10-4-parity-修复审查轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-9d0c736af4__T10-t10-4-parity-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-9d0c736af4__T10-t10-final-fix-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-9d0c736af4__T10-t10-final-review-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复审查轮",
+          "file": "s-9d0c736af4__T10-t10-final-review-fixcheck-修复审查轮.md"
+        }
+      ]
+    }
+  ],
+  "tasks": [],
+  "files": [
+    "s-6be2ea3dcb__T-D1-demo-ui-menu-修复轮.md",
+    "s-6be2ea3dcb__T1-d1-demo-ui-menu-实现轮.md",
+    "s-6be2ea3dcb__T1-d1-demo-ui-menu-质量轮.md",
+    "s-6be2ea3dcb__T10-backward-diag-质量轮.md",
+    "s-6be2ea3dcb__T10-d1-v3-acceptance-质量轮.md",
+    "s-6be2ea3dcb__T10-d1-v3-clarify-质量轮.md",
+    "s-6be2ea3dcb__T10-demo-ui-align-实现轮.md",
+    "s-6be2ea3dcb__T10-dense-dx12-实现轮.md",
+    "s-6be2ea3dcb__T10-dense-dx12-质量轮.md",
+    "s-6be2ea3dcb__T10-doc-micro-修复轮.md",
+    "s-6be2ea3dcb__T10-doc-sync-实现轮.md",
+    "s-6be2ea3dcb__T10-exec-doc-修复轮.md",
+    "s-6be2ea3dcb__T10-final-review-修复审查轮.md",
+    "s-6be2ea3dcb__T10-gpu-baseline-实现轮.md",
+    "s-6be2ea3dcb__T10-gpu-exec-实现轮.md",
+    "s-6be2ea3dcb__T10-gpu-exec-质量轮.md",
+    "s-6be2ea3dcb__T10-plan-final-修复审查轮.md",
+    "s-6be2ea3dcb__T10-plan-final-修复轮.md",
+    "s-6be2ea3dcb__T10-plan-final-实现轮.md",
+    "s-6be2ea3dcb__T10-plan-final-质量轮.md",
+    "s-6be2ea3dcb__T10-probe-audit-实现轮.md",
+    "s-6be2ea3dcb__T10-probe-impl-实现轮.md",
+    "s-6be2ea3dcb__T10-rhi-generic-修复轮.md",
+    "s-6be2ea3dcb__T10-rhi-generic-实现轮.md",
+    "s-6be2ea3dcb__T10-rhi-generic-质量轮.md",
+    "s-9d0c736af4__T10-d1-v3-budget32-实现轮.md",
+    "s-9d0c736af4__T10-d1-v3-ui-camera-修复审查轮.md",
+    "s-9d0c736af4__T10-d1-v3-ui-camera-修复轮.md",
+    "s-9d0c736af4__T10-d1-v3-ui-camera-实现轮.md",
+    "s-9d0c736af4__T10-d1-v3-ui-camera-质量轮.md",
+    "s-9d0c736af4__T10-t10-4-bench-实现轮.md",
+    "s-9d0c736af4__T10-t10-4-benchdoc-实现轮.md",
+    "s-9d0c736af4__T10-t10-4-build-修复审查轮.md",
+    "s-9d0c736af4__T10-t10-4-build-修复轮.md",
+    "s-9d0c736af4__T10-t10-4-build-实现轮.md",
+    "s-9d0c736af4__T10-t10-4-build-质量轮.md",
+    "s-9d0c736af4__T10-t10-4-doc-实现轮.md",
+    "s-9d0c736af4__T10-t10-4-parity-修复审查轮.md",
+    "s-9d0c736af4__T10-t10-4-parity-修复轮.md",
+    "s-9d0c736af4__T10-t10-4-parity-实现轮.md",
+    "s-9d0c736af4__T10-t10-4-parity-质量轮.md",
+    "s-9d0c736af4__T10-t10-final-fix-修复轮.md",
+    "s-9d0c736af4__T10-t10-final-review-fixcheck-修复审查轮.md",
+    "s-9d0c736af4__T10-t10-final-review-质量轮.md"
+  ]
+}

@@ -17,6 +17,7 @@
 
 #include <vector>
 #include <random>
+#include <cstdint>
 
 namespace AI::neural_network::operators {
 
@@ -46,6 +47,12 @@ public:
     const core::aligned_vector<float>& running_mean() const { return running_mean_; }
     const core::aligned_vector<float>& running_var() const { return running_var_; }
 
+    // 训练态 running EMA 的实际执行次数（纯观测，不参与任何数值）。
+    // 口径：每次 training 态前向做完一次 running 更新即 +1（CPU 路径与 GPU 宿主侧
+    // 回读路径都记；eval 态前向不更新统计也就不计数）。取证用途是把「每批更新次数
+    // == 批样本数」变成可读数的断言，而不是靠比较统计值推断。
+    std::uint64_t running_update_count() const { return running_update_count_; }
+
     // 覆盖 running 统计（长度须与特征数一致）
     mylib::result<void> set_running(const core::aligned_vector<float>& mean,
                                     const core::aligned_vector<float>& var) {
@@ -58,6 +65,12 @@ public:
         running_var_ = var;
         return mylib::result<void>::success();
     }
+
+    // 还原观测计数（纯观测字段，不参与任何数值）。
+    // 唯一用途：批维栈化的通用回退在反向期会按样本重放前向以重建算子反向缓存，重放会
+    // 再次执行 running EMA；调用方在重放窗口前后快照/还原统计与计数，使「每样本恰一次
+    // EMA」的口径与逐样本前向完全一致。不改任何数值路径，v1 与推理从不调用。
+    void restore_running_update_count(std::uint64_t count) { running_update_count_ = count; }
 
     // 前向传播：归一化 + 仿射变换
     mylib::result<Tensor> forward(const Tensor& input) override;
@@ -146,6 +159,9 @@ private:
     bool training_ = true;                  // 训练模式开关
     float momentum_ = 0.1f;                 // running 统计更新动量
     float eps_ = 1e-5f;                     // 数值稳定项
+
+    // 训练态 running EMA 执行次数（纯观测；见 running_update_count()）
+    std::uint64_t running_update_count_ = 0;
 
     // 反向缓存
     Tensor cached_xhat_;                    // 归一化后的输入（与输入同形状）

@@ -122,10 +122,10 @@ TrainRunner::TrainRunner(const TrainPlan& plan, ForwardMode mode)
     }
 
     training::OptimizerConfig cfg;
-    cfg.kind = optimizer_kind(plan_.binding.optimizer);
-    cfg.learning_rate = static_cast<float>(plan_.binding.lr);
-    cfg.momentum = static_cast<float>(plan_.binding.momentum);
-    cfg.weight_decay = static_cast<float>(plan_.binding.weight_decay);
+    cfg.kind = optimizer_kind(plan_.options.optimizer);
+    cfg.learning_rate = static_cast<float>(plan_.options.lr);
+    cfg.momentum = static_cast<float>(plan_.options.momentum);
+    cfg.weight_decay = static_cast<float>(plan_.options.weight_decay);
     opt_ = std::make_unique<training::Optimizer>(cfg);
 
     // 参数登记（去重：同一 Parameter* 只登一次；跨算子共享实例只出现一次）
@@ -500,7 +500,7 @@ mylib::result<std::string> TrainRunner::save_checkpoint() const {
     oss << "v3-train-ckpt/1\n";
     oss << "plan_hash " << plan_.plan_hash() << "\n";
     oss << "steps " << steps_ << "\n";
-    oss << "stateful " << (plan_.binding.stateful ? 1 : 0) << "\n";
+    oss << "stateful " << (plan_.options.stateful ? 1 : 0) << "\n";
     oss << "params " << params_.size() << "\n";
     for (std::size_t i = 0; i < params_.size(); ++i) {
         const auto& vals = params_[i]->value().values();
@@ -576,7 +576,7 @@ mylib::result<void> TrainRunner::load_checkpoint(const std::string& text) {
             "V3TR1008 检查点 plan_hash " + expect_hash + " 与当前计划 " +
                 plan_.plan_hash() + " 不符");
     }
-    if (stateful != 0 || plan_.binding.stateful) {
+    if (stateful != 0 || plan_.options.stateful) {
         return mylib::result<void>::failure(
             mylib::error_code::invalid_argument,
             "V3TR1008 有状态优化器（动量/Adam 矩）不在检查点内，拒绝非精确续训");

@@ -1,0 +1,308 @@
+================================================================================
+run7_q1_01_t1_lds_verdict.log —— T1 质量轮独立验收证据（只读轮）
+执行者：独立质量轮子代理 q1-t1-lds
+时间：2026-12-06 19:45 ~ 19:52
+仓库：E:\文档\work_space\C++\My_lib  分支 main  HEAD 69a84936992cb887bff1e0e58b22afa605cecd88
+本轮性质：只读。未修改任何生产代码 / 测试代码 / 手册 / 方案。本文件是本轮唯一写入的仓库内文件。
+================================================================================
+
+一、环境与上下文落点（本轮实测，非引用实现轮）
+--------------------------------------------------------------------------------
+[1] 独立探针（仓外 %TEMP%\q1_lds_probe\q1_lds_probe.cpp，不落仓库）
+    自建 wgl 上下文 + 裸 glGetIntegerv + 真实 compute dispatch，全程不链接 rhi。
+    编译：cl /std:c++17 /EHsc /W3 /link opengl32.lib gdi32.lib user32.lib（exit 0）
+
+    [probe] GL_VENDOR   = NVIDIA Corporation
+    [probe] GL_RENDERER = NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+    [probe] GL_VERSION  = 4.6.0 NVIDIA 621.40
+    [probe] GL_MAX_COMPUTE_SHARED_MEMORY_SIZE (0x8262) = 49152
+    [probe] GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS = 1024
+    [probe] GL_MAX_COMPUTE_WORK_GROUP_SIZE = -1 -1 -1
+    [probe] GL_MAX_COMPUTE_WORK_GROUP_COUNT = -1 -1 -1
+    [probe] GL_MAX_SHADER_STORAGE_BLOCK_SIZE = 2147483647
+    [probe] GL_MAX_UNIFORM_BLOCK_SIZE = 65536
+
+[2] 结论：本轮 GL 上下文落在 NVIDIA RTX 5060 Laptop GPU，不是实现轮记录的
+    AMD Radeon(TM) 610M。上下文落点由当前显示拓扑决定，与本任务代码无关。
+
+[3] 两卡 LDS 读数汇总（AMD 值注明来源，NVIDIA 值为本轮实测）
+    AMD Radeon(TM) 610M      GL 4.6.0 Compat 26.11.2.261112  LDS = 65536 B
+                             来源：实现轮证据 run7_t1_lds_probe.log（历史证据，本轮未复跑）
+    NVIDIA RTX 5060 Laptop   GL 4.6.0 NVIDIA 621.40          LDS = 49152 B
+                             来源：本轮独立探针 + test_gl_device_lds.exe 双路一致
+    => max_compute_shared_memory_size 是运行时查询值，随 GL 上下文所在 GPU 变化，
+       不是常量。任何把某一读数当常量的注释或文档都会失真。
+
+二、GL 真值独立复验（不采信被测方）
+--------------------------------------------------------------------------------
+[4] 独立探针 dispatch 实测（shared 数组逐元素求和后写回 SSBO，4 个 workgroup）
+    dispatch lds=15424 B -> OK   glError=0x0000  nonzero_out=4/4 out[0]=2
+    dispatch lds=25888 B -> OK   glError=0x0000  nonzero_out=4/4 out[0]=2
+    dispatch lds=49152 B -> OK   glError=0x0000  nonzero_out=4/4 out[0]=2
+    dispatch lds=65536 B -> FAIL glError=0x0003
+        0(4) : error C5041: cannot locate suitable resource to bind variable "lds".
+               Possibly large array.
+    判据：49152 B 恰好可跑、65536 B 直接编译失败 —— 与查询值 49152 自洽，
+          证明该查询值不是纸面数字，而是真实硬件/驱动约束。
+    探针自纠记录（供复核者辨别读数真伪）：
+      - 首版回读恒 0，根因是 SSBO 只 glBindBuffer 未 glBindBufferBase 到 binding=0；
+      - 次版 15424 档报 0x0500，根因是前一档失败遗留的粘滞 GL 错误；
+      - 两处修正后才得到上表读数，故 25888/49152 的 OK 不是假绿。
+
+[5] 被测测试 test_gl_device_lds.exe 真跑（build\tests\Debug\rhi\test_gl_device_lds.exe）
+    [LDS 探针] renderer=NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+               driver_limit=49152 device_info_limit=49152
+    [LDS 探针] lds=49152 5x5(15424B)=可行 7x7(25888B)=可行
+    [==========] 2 tests ran
+    [  PASSED  ] 2
+    [LDS 探针] 真空跑 0/2（N>0 表示本机无可用 GL 上下文，PASSED 不计覆盖；N=0 表示探针真跑）
+    exit 0
+    独立性判据：用例内 query_driver_lds_limit() 走裸 glGetIntegerv(0x8262)，
+    不取 device_info，与断言不同源；且与本轮仓外探针读数（49152）互相印证。
+
+三、7×7 可行性裁定
+--------------------------------------------------------------------------------
+[6] 方案 T1 要求裁定 25888 B 的 7×7 Census 是否可行：
+    NVIDIA RTX 5060 Laptop : 49152 - 25888 = 23264 B 余量，比值 1.90 倍 -> 可行
+    AMD Radeon 610M        : 65536 - 25888 = 39648 B 余量，比值 2.53 倍 -> 可行
+    5×5 (15424 B)：两卡均可行（NVIDIA 余量 33728 B / 3.19 倍，AMD 50112 B / 4.25 倍）
+    裁定：7×7 成立，无需降级 5×5。
+[7] 5×5 降级判定条件（供后续实现直接引用）：
+    若运行时 max_compute_shared_memory_size < 25888（且 >= 15424）-> 降级 5×5（24 bit，15424 B）；
+    若 < 15424 -> 该设备无法承载本方案，须走 SSBO 分块或 CPU 回退。
+    注意 GL 4.3 规范下限即 32768 B，故符合规范的实现不可能触发降级；
+    降级条件实际只对非规范驱动或 GL < 4.3 上下文有意义。
+
+四、回归复跑（本轮独立执行）
+--------------------------------------------------------------------------------
+[8] build\tests\Debug\rhi\test_device_caps.exe -> exit 0
+    [==========] 4 tests ran / [  PASSED  ] 4
+    [CAP] probe_backends: DirectX12 registered=1 available=1 reason=""
+    [CAP] probe_backends: Vulkan    registered=1 available=0 reason="initialize 失败"
+    [CAP] probe_backends: OpenGL    registered=1 available=1 reason=""
+    [CAP] device_info: backend=3 name="NVIDIA GeForce RTX 5060 Laptop GPU" feature_level=122 (12_2)
+          fp16_native=1(dev=1,compiler=1) compute_queue=1 ssbo=1099511627775 vram=8281653248
+    （该用例以 DX12 设备为对象，故 max_compute_shared_memory_size 断言恒为 0，口径正确）
+
+[9] cd build && ctest -C Debug -R test_rhi_vk_device_info -> exit 0
+    1/1 Test #278: test_rhi_vk_device_info .......... Passed 0.96 sec
+    100% tests passed, 0 tests failed out of 1
+
+[10] build\tests\Debug\rhi\test_rhi_dx12.exe -> exit 1（既有失败，非本任务引入）
+    [  FAILED  ] dx12_compute_fixture.vector_add (1 failure)
+    [  FAILED  ] dx12_compute_fixture.grayscale_conversion (1 failure)
+    Unexpected exception: 着色器编译失败: Shader@... (3,34): error X3000: syntax error: unexpected token ':'
+    [==========] 7 tests ran / [  PASSED  ] 5 / [  FAILED  ] 2
+    「既有」核实：git diff HEAD -- include/rhi/directx12/dx12_shader.h 输出为空（零改动），
+    HEAD 仍为 69a8493；失败点在 GLSL->HLSL 转译的 HLSL 语法层，与 T1 的 LDS 字段无因果关系。
+    裁定：「2 条既有失败」说法成立。
+
+[11] CTest 注册核实：ctest -C Debug -N -R "test_gl_device_lds|test_device_caps|test_rhi_vk_device_info"
+     Test #274: test_device_caps
+     Test #278: test_rhi_vk_device_info
+     Test #284: test_gl_device_lds
+     Total Tests: 3  -> 新测试确已注册进 CTest。
+
+五、构建复跑（本轮独立执行，全部 exit 0）
+--------------------------------------------------------------------------------
+[12] cmake --build build --config Debug   --target mylib_rhi -> 成功
+     build\src\rhi\Debug\mylib_rhi.lib   12462846 B  19:39:34
+[13] cmake --build build --config Release --target mylib_rhi -> 成功
+     build\src\rhi\Release\mylib_rhi.lib  6487748 B  19:39:02
+[14] cmake --build build --config Debug --target test_gl_device_lds test_device_caps
+     test_rhi_vk_device_info -> 三目标全部成功
+     build\tests\Debug\rhi\test_gl_device_lds.exe     2092544 B 19:39:23
+     build\tests\Debug\rhi\test_device_caps.exe       3311104 B 19:39:29
+     build\tests\Debug\rhi\test_rhi_vk_device_info.exe 3284992 B 19:39:35
+[15] 生成器为 Visual Studio 18 2026（多配置），故所有构建命令均带 --config。
+
+六、规范核对（逐条判据）
+--------------------------------------------------------------------------------
+[16] §1.1 成员变量命名 —— 有条件通过
+     判据：include/rhi/device.h 的 struct device_info 共 13 个成员，带尾下划线的 0 个；
+           新增 max_compute_shared_memory_size 与既有 12 个成员风格一致（同一结构体内 100% 一致）。
+     反面证据：§1.1 表格明文「成员变量 蛇形 + 尾下划线」，§1.4 历史容忍表无 DTO 豁免条目，
+           故严格按条文新增字段应带尾下划线。rhi 其它结构体确有带下划线者
+           （include/rhi/types.h 内 sample：polygon_mode_ / cull_mode_ / front_face_ /
+           compare_op_ / prev_ / kind_ / t0_ 等，include/rhi 头内共 80 处）。
+     裁定：属规范空白而非实现方擅自违例 —— device_info 是跨后端公开聚合 DTO，
+           单独给新字段加下划线会造成同结构体内两种风格并存，破坏一致性比遵守条文代价更大。
+           本轮不判不通过，但要求后续在 STANDARDS §1.4 登记「公开聚合结构成员沿用无尾下划线」，
+           或在独立任务中整结构体整改（二选一，不得长期悬空）。
+
+[17] §3.2 注释禁用 token —— 通过（逐行取证）
+     取证方法：git diff HEAD 的每一 + 行 + 新建文件全文，逐行匹配 ** / 反引号 / 三反引号 / emoji。
+     include/rhi/device.h       新增 5 行：无 **、无反引号、无围栏、无 emoji
+     include/rhi/opengl/gl_device.h 新增 9 行：同上无
+     include/rhi/directx12/dx12_device.h 新增 3 行：同上无
+     tests/rhi/test_gl_device_lds.cpp 全文 163 行：注释段无 ** / 反引号 / 围栏 / emoji
+     tests/rhi/test_device_caps.cpp 新增 3 行：无
+     tests/rhi/CMakeLists.txt 新增 5 行：无
+     全量扫描中命中的 `**` 与反引号均为既有历史行（device.h 的 /** Doxygen 头注、
+     test_device_caps.cpp:16-17 与 test_rhi_vk_device_info.cpp:7 的历史注释、
+     main(int argc, char** argv) 属代码非注释），不属本任务新增。
+     注：Doxygen 的 /** ... */ 是 §3.1 明文允许的头注风格，与 §3.2 的 `**` 加粗禁令不冲突。
+
+[18] §4.4 框架 —— 通过
+     判据：tests/rhi/test_gl_device_lds.cpp:32 #include "debug/test.hpp"；
+           用例用 DEBUG_TEST_F(gl_device_lds_fixture, ...)（:103 / :128）而非手写宏；
+           断言用 DEBUG_EXPECT_GT / DEBUG_EXPECT_EQ / DEBUG_EXPECT_GE（:110/:118/:121/:137/:148）；
+           夹具继承 ::debug::test::test_fixture（:56）并实现 set_up/tear_down（:58/:76）；
+           main 为 init(&argc, argv) + run_all_tests()（:155-156）。
+     判据补充：include/debug/test/test_runner.h:26 存在 int run_all_tests() 无参重载，
+           故「未用 config 版本」不构成违例；同类既有 test_gl_bind_state.cpp:402 亦如此。
+           退出码 rc 直接 return，符合 0=全过 / 1=有失败。
+
+[19] §4.5 注册与输出路径 —— 通过
+     判据：tests/rhi/CMakeLists.txt 用 mylib_add_simple_test(test_gl_device_lds rhi_opengl debug_test)
+           （源固定为 <目标名>.cpp，符合 §4.5 优先用法）；mylib_add_simple_test 内部
+           同时做 mylib_add_executable + add_test，故 CTest 注册自动成立（已由 ctest -N 证实 #284）。
+           产物路径 build\tests\Debug\rhi\test_gl_device_lds.exe 完全符合
+           「build/tests/<cfg>/<主分支>/<目标名>.exe」。
+           文件名 test_<单元>.cpp 蛇形，放 tests/rhi/ 镜像 include/rhi/，符合 §4.2/§4.3。
+           另：test_gl_device_lds 已追加进 tests/rhi/CMakeLists.txt 的 _RHI_ALL_TEST_TARGETS，
+           故 §4.6 的聚合目标 test_rhi 会连带构建它。
+
+[20] §7 九项自查逐项裁定
+     ① 命名：有条件通过 —— 见 [16]；其余（函数 query_driver_lds_limit、常量 k_case_total /
+        k_census_5x5_bytes / k_census_7x7_bytes、全局 g_vacuous_case_count、类
+        gl_device_lds_fixture）全部符合蛇形 / k 前缀 / g_ 前缀 / 大驼峰。
+     ② 命名空间：通过 —— 文件内 using namespace rhi / rhi::opengl，匿名 namespace 包内部符号，
+        未新造缩写，未多级嵌套规避。
+     ③ 头源分离与文件名：通过 —— 仅新增测试 TU 与头内联改动，文件名全蛇形；
+        gl_device.h 的查询写在头文件 get_device_info() 内联实现，与同函数既有查询
+        （max_work_group_count / max_ssbo / NVX 显存）完全同构，未破坏头源分离惯例。
+     ④ 注释无加粗/反引号/围栏/emoji：通过 —— 见 [17]。
+     ⑤ 新测试 test_ 命名 + debug::test + CTest 注册：通过 —— 见 [18][19]。
+     ⑥ 新增/变更库行为有测试覆盖且回归绿：通过 —— 字段新增由 test_gl_device_lds 两用例
+        + test_device_caps 的 DX12 恒 0 断言 + test_rhi_vk_device_info 的 VK 真值断言三方覆盖；
+        test_device_caps 4/4、test_gl_device_lds 2/2、ctest vk 1/1 全绿（见 [8][9][5]）。
+     ⑦ 受影响 test_rhi 与 examples 聚合构建通过：有条件通过 —— 本轮只构建了
+        mylib_rhi(Debug/Release) 与三个受影响测试目标（[12][13][14]），未整跑 test_rhi 聚合
+        与 examples 聚合（工作区有 431 条并行脏改，整跑会混入他人未完成改动，读数不可归因）。
+        本项建议由父会话在全量集成时补跑。
+     ⑧ examples 仅收交付产物：通过 —— 本轮仅新增日志 examples/Robot Control/logs/run7_q1_01_*.log，
+        与既有 run7_* 日志同构；无产物二进制入 examples。
+     ⑨ 手册 engine 样式 + README + 同轮同步：通过 —— 四处手册与代码同轮改动
+        （device.md 字段表 / opengl/gl_device.md 查询条目 / vulkan/vk_device.md 字段口径 /
+        dx12/dx12_device.md 字段表），措辞与代码注释口径一致。
+
+[21] §3.2 附带发现（不计入 T1 违规，但记录）：include/rhi/opengl/gl_device.h:389 新增注释
+     把「实测（2026-12-06，AMD Radeon 610M / 驱动 26.11.2）：65536 字节」写死进生产代码。
+     该值随上下文落点变化，当前 GL 上下文在 NVIDIA 上实测为 49152，注释已失真。
+     判据：这是「把一次性测量结论固化进生产代码」的口径问题，不是 token 违规。
+
+七、归因核对（逐路径，不凭自述）
+--------------------------------------------------------------------------------
+[22] 基线快照 examples/Robot Control/logs/run7_q1_00_baseline_status.log（末行 TOTAL: 430）。
+     当前 git status --porcelain = 431 条。Compare-Object 结果：
+       唯一新增 = ?? "examples/Robot Control/logs/run7_env_00_gpu_topology_change.log"
+       其余 430 条与基线逐字相同。
+     说明：本轮质量轮零代码改动；那 1 条新增来自父会话记录的显示拓扑变更，非本任务代码。
+     另一差异：实现轮自述「before 418 / after 425」，与基线 430 不符 —— 见第八节不一致项。
+
+[23] T1 声称的路径实际 git 状态（13 条，与实现轮自述的 7 项不符）
+     M  include/rhi/device.h
+     M  include/rhi/opengl/gl_device.h
+     M  include/rhi/directx12/dx12_device.h
+     M  tests/rhi/CMakeLists.txt
+     M  tests/rhi/test_device_caps.cpp
+     ?? tests/rhi/test_gl_device_lds.cpp
+     ?? examples/Robot Control/logs/run7_t1_lds_probe.log
+     M  docs/开发手册/rhi/device.md
+     M  docs/开发手册/rhi/opengl/gl_device.md
+     M  docs/开发手册/rhi/directx12/dx12_device.md
+     ?? include/rhi/vulkan/vk_device.h            （整目录未跟踪）
+     ?? docs/开发手册/rhi/vulkan/vk_device.md     （整目录未跟踪）
+     ?? tests/rhi/test_rhi_vk_device_info.cpp     （未跟踪）
+     实现轮自述「新增仅本任务 7 项」漏报后 6 条；但其正文另处又承认改了 vk 侧，
+     故属自述前后不一致，而非隐瞒改动。
+
+[24] 夹带白名单外改动（关键发现）
+     include/rhi/opengl/gl_device.h 的同一 diff 内，除 LDS 查询 +9 行外，还含 T2 的内容：
+        // 整数纹理（GL 3.0 起核心支持 GL_R32UI/GL_RG32UI；采样须 NEAREST，见 ...）
+        case texture_format::r32_uint:
+        case texture_format::r32g32_uint:
+     tests/rhi/CMakeLists.txt 的同一 hunk 内，除 test_gl_device_lds 注册外，还含 T2 的：
+        mylib_add_simple_test(test_rhi_int_format rhi_opengl debug_test)
+        target_compile_definitions(test_rhi_int_format PRIVATE USE_GLFW)
+        以及 _RHI_ALL_TEST_TARGETS 里并列追加 test_gl_device_lds test_rhi_int_format
+     => 文件级「T1 只动 7 项」不成立：T1 的两个文件被并行 T2 会话的改动污染。
+        这不是 T1 实现方越界（时间戳显示 T2 改动晚于 T1，见 [25]），
+        而是「按文件归因」在同文件多任务并行时失效的客观事实。
+
+[25] 时间戳（文件最后写入时间，用于区分先后）
+     17:40:58  include/rhi/device.h
+     17:41:45  include/rhi/opengl/gl_device.h
+     17:41:45  include/rhi/vulkan/vk_device.h
+     17:41:45  include/rhi/directx12/dx12_device.h
+     17:42:12  examples/Robot Control/logs/run7_t1_lds_probe.log
+     17:44:37  tests/rhi/test_gl_device_lds.cpp
+     17:44:41  tests/rhi/test_rhi_vk_device_info.cpp
+     17:44:45  tests/rhi/test_device_caps.cpp
+     17:46:31  docs/开发手册/rhi/vulkan/vk_device.md
+     17:48:28  tests/rhi/CMakeLists.txt   <- 最后写入，T2 的 test_rhi_int_format 在此刻并入
+     判据：T1 的 6 个文件集中在 17:40-17:44，CMakeLists 的 17:48 晚于 T1 主体，
+           故 T2 内容是在 T1 之后被追加进同一文件的。
+
+[26] vk 三文件不可归因（客观限制）
+     git ls-files --error-unmatch 对 include/rhi/vulkan/vk_device.h、
+     docs/开发手册/rhi/vulkan/vk_device.md、tests/rhi/test_rhi_vk_device_info.cpp 均报未跟踪，
+     即整目录从未入库。故无法用 git 证明这 3 个文件的 LDS 内容由 T1 加入还是并行
+     vulkan 会话产物；只能凭内容（:267-268 注释带「（字节）」口径、:111 注释带「（T1）」标记）
+     与时序（17:41-17:46 落在 T1 时间窗内）作间接归因。此项记为实现方归因证据不足。
+
+[27] C7/C8 合规：全仓 grep NvOptimusEnablement / AmdPowerXpressRequestHighPerformance
+     => 零命中，C8 未被违反；注册表未读写（本轮只读探测，未动 GpuPreference）。
+
+八、与实现轮自述不一致清单（本轮最有价值产出）
+--------------------------------------------------------------------------------
+[U1] GL 上下文落点与 LDS 读数不同：实现轮 AMD Radeon 610M / 65536 B；本轮 NVIDIA RTX 5060
+     / 49152 B。非实现方造假，而是显示拓扑在 19:37 后被用户改动（父会话已通报）。
+     后果：实现轮写进 gl_device.h:389 的「65536 字节」注释在当前环境下已失真。
+[U2] 实现轮自述「git status before 418 / after 425」，基线实测为 430 / 431。
+     该对数字对不上任何真实快照，属自述数据不可靠（结论方向对，数字错）。
+[U3] 实现轮自述「新增仅本任务 7 项」，实测 T1 相关路径 13 条；漏报 vk 侧 3 个未跟踪文件
+     与 3 个手册页。其正文另一段又承认改了 vk，属自述内部不一致。
+[U4] 实现轮称探针在 %TEMP%\lds_probe\lds_probe.exe；本轮核查该目录存在但为空，
+     探针源码与二进制均已不存在，其「真实 compute dispatch 15424/25888/65536 三档全 OK」
+     无法复跑核验。本轮改用自建仓外探针重做，得 25888/49152 OK、65536 FAIL 的结论，
+     与实现轮的「65536 也 OK」在 AMD 上未必矛盾（AMD 上限本就是 65536），
+     但该条证据链已不可独立复现，只能降级为「历史自述」。
+[U5] 实现轮未提及 gl_device.h 与 CMakeLists.txt 中已混入 T2 改动（见 [24]），
+     其「无任何删除行，未触碰用户并行文件」的表述在文件粒度上不成立。
+[U6] 实现轮未记录 GL_MAX_COMPUTE_WORK_GROUP_SIZE/COUNT 三维返回 -1 的驱动查询异常
+     在本轮独立探针上同样复现（COUNT 也是 -1，实现轮只提到 SIZE），
+     说明该异常是 NVIDIA 驱动在 Compatibility Profile 下的口径问题，范围比实现轮描述更广。
+
+九、逐门裁定
+--------------------------------------------------------------------------------
+G1 真机 GL 实测                    通过   独立探针 + 被测测试双路，49152 一致，dispatch 自证
+G2 7×7 可行性裁定                  通过   两卡余量 1.90 / 2.53 倍，7×7 成立，5×5 降级条件已给出
+G3 回归（caps / vk / dx12 既有失败）通过   4/4、1/1 绿；dx12 2 条经 dx12_shader.h 零 diff 证实既有
+G4 构建（Debug/Release/测试目标）   通过   三项全 exit 0，产物时间戳齐全
+G5 规范核对（§1.1/§3.2/§4.4/§4.5/§7）有条件通过  仅 §1.1 成员下划线与 §7⑦ 聚合构建待补
+G6 归因                            有条件通过  7 项核心改动确存在，但实为 13 条路径；
+                                              且 T1 两文件混入 T2 内容，vk 三文件不可 git 归因
+G7 方案内部矛盾裁定                通过（矛盾归方案，不归实现方）见第十节
+
+十、方案内部矛盾裁定（G7 详述）
+--------------------------------------------------------------------------------
+[28] 矛盾事实：方案 T1「改动意图」明文要求「给 gl_device.h 的 get_device_info() 补
+     GL_MAX_COMPUTE_SHARED_MEMORY_SIZE 查询」，同段「质量门」第 3 条却写
+     「测量结果写入证据日志，不改任何生产代码」。实现方按改动意图动了生产代码。
+[29] 裁定：以「改动意图」为准，T1 不因此不通过。理由三条：
+     (a) 「涉及范围」已显式列出 include/rhi/opengl/gl_device.h 与 device_info 结构，
+         与改动意图互相印证；质量门第 3 条是单条孤证，且与同段两处自相矛盾。
+     (b) 质量门第 3 条的立法本意可从句式读出：它紧接「测量结果写入证据日志」，
+         针对的是「测量动作本身」，即禁止用改生产代码的方式去伪造/影响测量读数；
+         实现方并未改测量路径（探针独立、测试内真值独立重查），故未违反其本意。
+     (c) 若按字面执行质量门第 3 条，T1 的改动意图与涉及范围将完全落空，
+         任务自相矛盾到无法执行，显然不是方案本意。
+[30] 但方案本身须整改：建议父会话回填该条为「测量过程不改生产代码；查询接口的补齐
+     按涉及范围执行」。不整改则后续任务会反复撞同一处歧义。
+
+================================================================================
+本轮写入的文件（唯一）：examples/Robot Control/logs/run7_q1_01_t1_lds_verdict.log
+本轮未修改：任何 include/ src/ tests/ docs/ 下文件；未执行任何 git 写操作。
+================================================================================

@@ -355,6 +355,9 @@ public:
             case texture_format::r32g32b32a32_float: return "RGBA32_FLOAT";
             case texture_format::r32g32_float:      return "RG32_FLOAT";
             case texture_format::r32_float:         return "R32_FLOAT";
+            // 整数格式：字节数按 4 字节/通道计入内存估算，名称带 _UINT 以免与浮点混淆
+            case texture_format::r32_uint:          return "R32_UINT";
+            case texture_format::r32g32_uint:       return "RG32_UINT";
             default:                                return "NONE";
         }
     }
@@ -372,7 +375,10 @@ public:
             case texture_format::r32g32_float:
                 return 8;
             case texture_format::r32_float:
+            case texture_format::r32_uint:
                 return 4;
+            case texture_format::r32g32_uint:
+                return 8;
             default:
                 return 0;
         }
@@ -407,6 +413,14 @@ public:
             case texture_format::r32_float:
                 info.is_srgb = false;
                 info.is_float = true;
+                info.has_alpha = false;
+                break;
+            case texture_format::r32_uint:
+            case texture_format::r32g32_uint:
+                // 整数格式既非 sRGB 也非浮点：调试转储须按无符号整数解读，
+                // 不能走浮点归一化路径
+                info.is_srgb = false;
+                info.is_float = false;
                 info.has_alpha = false;
                 break;
             default:

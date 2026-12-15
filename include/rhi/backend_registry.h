@@ -23,8 +23,9 @@
  *   mylib_rhi_opengl / mylib_rhi_dx12 的 CMake 链接依赖（合库前拓扑保持）。
  * - 符号引用本身（而非静态对象）把 register TU 拉进最终链接，
  *   因此不依赖 WHOLE_ARCHIVE、不依赖静态初始化顺序。
- * - MYLIB_RHI_HAS_OPENGL / MYLIB_RHI_HAS_DX12 为**全局构建期存在性宏**
- *   （顶层 CMake 按 OpenGL/GLEW 是否找到、WIN32 是否定义），全部 TU 一致，
+ * - MYLIB_RHI_HAS_OPENGL / MYLIB_RHI_HAS_DX12 / MYLIB_RHI_HAS_VULKAN 为
+ *   **全局构建期存在性宏**（顶层 CMake 按 OpenGL/GLEW 是否找到、WIN32 是否、
+ *   MYLIB_RHI_WITH_VULKAN 开关 + Vulkan 依赖是否找到定义），全部 TU 一致，
  *   避免"链接传播宏"导致同一 inline 函数在不同 TU 定义不同的 ODR 违规。
  *
  * @see rhi::backend_registry
@@ -50,6 +51,9 @@ namespace rhi {
     namespace opengl { void register_backend(); }
 #if defined(MYLIB_RHI_HAS_DX12)
     namespace directx12 { void register_backend(); }
+#endif
+#if defined(MYLIB_RHI_HAS_VULKAN)
+    namespace vulkan { void register_backend(); }
 #endif
 
     /**
@@ -94,6 +98,9 @@ namespace rhi {
 #endif
 #if defined(MYLIB_RHI_HAS_DX12)
                 directx12::register_backend();
+#endif
+#if defined(MYLIB_RHI_HAS_VULKAN)
+                vulkan::register_backend();
 #endif
                 done.store(true, std::memory_order_release);
             }

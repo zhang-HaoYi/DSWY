@@ -1,0 +1,13 @@
+命令: & "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe" --help .venv
+退出码: 1
+时间: 2026-12-03T21:35:58.6023469+08:00
+口径: T2质量门3c——包无效（目录存在但 request.json 缺失、未过 D2 校验）：明确报错 + 非零退出 + 无残留进程
+---- 运行前进程清单 ----
+(empty)
+---- 输出 ----
+[24940] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[21:35:58.718] [INF] --help 包无效（request.json 缺失或未通过 D2 校验）: .venv
+[24940] [32m|INF|[37m<uid_manager> 析构
+[0m
+---- 运行后进程清单（+2s）----
+(empty)

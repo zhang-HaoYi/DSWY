@@ -4,8 +4,8 @@
 > 职责：T7 —— 同一 IR 派生 **train 变体 ExecPlan**（损失节点 + 反向序 + 梯度缓冲 + 优化器绑定），并按其执行前向/损失/反向；多输出损失编排（det cls/box/dfl + kpt 类条件）与类条件 mask。
 > 交叉链接：[exec_plan.md](./exec_plan.md)、[compile.md](./compile.md)、[multitask.md](./multitask.md)、[postprocess.md](./postprocess.md)、[ir.md](./ir.md)、[../README.md](../README.md)
 > 命名空间：`AI::neural_network::v3::train` / `AI::neural_network::v3::loss`
-> 构建目标：`mylib_ai_neural_network_v3_train`（src/AI/neural_network/CMakeLists.txt:259，末尾纯追加）
-> 用例目标：`test_train_plan`（tests/ai/neural_network/CMakeLists.txt:2645）
+> 构建目标：`mylib_ai_neural_network_v3_train`（src/AI/neural_network/CMakeLists.txt:270，末尾纯追加）
+> 用例目标：`test_train_plan`（tests/ai/neural_network/CMakeLists.txt:2658）
 
 ## 目录
 
@@ -125,9 +125,9 @@ IR 只承载结构）。`compute_loss`（include/AI/neural_network/v3/loss/loss.
 > ②「按 cls_first 固定切片」**成立** —— cls 取 `a*dc + k`（k∈[0,nc)）、DFL 取
 > `a*dc + nc + s*reg_max`（src/AI/neural_network/v3/loss/loss.cpp:223-259），即
 > `[cls(nc) | reg(4*reg_max)]`，与 include/AI/neural_network/v3/loss/loss.h:15 的声明口径一致。
-> ③「不读 `block_order`」**成立，且是比原文更强的结论**：include/AI/neural_network/v3/ir/multitask.h:38 的 `HeadSpec` 里根本没有 `block_order` 字段，loss 路径
+> ③「不读 `block_order`」**成立，且是比原文更强的结论**：include/AI/neural_network/v3/ir/multitask.h:39 的 `HeadSpec` 里根本没有 `block_order` 字段，loss 路径
 > 拿不到该值；而 `detect_head` **算子**确实支持两种顺序
-> （`block_order_ ∈ {cls_first, reg_first}`，src/AI/neural_network/operators/detect_head_operator.cpp:270-272、:527、:684），IR 的 `detect_head` 参数 schema 也登记了 `block_order` 键（src/AI/neural_network/v3/compile/lower.cpp:206）。⇒ **若某个 plan 给 `detect_head` 声明
+> （`block_order_ ∈ {cls_first, reg_first}`，src/AI/neural_network/operators/detect_head_operator.cpp:270-272、:527、:684），IR 的 `detect_head` 参数 schema 也登记了 `block_order` 键（src/AI/neural_network/v3/compile/lower.cpp:360）。⇒ **若某个 plan 给 `detect_head` 声明
 > `block_order="reg_first"`，current loss 会把 reg 当 cls 读、结果静默错位**（本轮合成用例
 > 全部是缺省 cls_first，故未暴露）。这是 T11 接真实检测头时的必核项，也是 §8 的移交项。
 
@@ -341,3 +341,1102 @@ build\tests\Release\neural_network\test_train_plan.exe
   IR 校验，并在用例内**断言校验开启时该 IR 被拒绝**（`bad_head_spec`）——没有绕过生产校验；
 - 目标 spec 的字段以用户 Python 侧交付格式为准（T8 对齐），本轮字段是本实现的最小集，
   不宣称已冻结。
+
+## 11. 训练执行体 TrainSession（T1）
+
+`run::TrainSession`（`include/AI/neural_network/v3/run/train_session.h`）是执行器家族里
+面向训练的执行体：它只消费 `train::TrainPlan`，把训练步拆成可编排的三段
+（`forward` → `inject_dpred` → `backward`），供 T2/T3 的 Trainer 组合损失、优化器与调度器。
+`train::TrainRunner` 保持原样（零 diff），仍是整步实现与验收基准。
+
+### 11.1 前向驱动形态（唯一形态：driver）
+
+driver：调用线程按 plan.nodes[0, forward_node_count) 顺序执行整节点 forward，每个节点外层套
+core::intraop_subtask_scope(hardware_concurrency)；同时用入度/后继表做逐节点就绪校验。
+口径与 V1 InferenceEngine::predict、执行器内联路径一致：同一（非池）线程、整节点一次
+forward、外层 intraop 提示。反向一律按 plan.backward_order 在调用线程顺序执行（TAA/累积
+顺序敏感，不并行），每个节点外层同样套 intraop 作用域。
+
+driver 是唯一形态，构造期没有形态开关，运行期也没有切换入口。曾经实现的第二种形态（把
+整节点 forward 投 runtime::get_pool()，只复用不 init；池任务内显式
+core::intraop_subtask_scope(0) 关闭算子内并行；按依赖就绪集整层派发、整层等待）已按 T6
+的数据判死删除：
+
+- 数据：实测该形态单轮超过 9 分钟，而同机 driver 形态 7.3 分钟/轮，不具备保留价值；
+- 结构：池任务上下文里 runtime::in_pool_task() 为真时 core::decide_intraop 与 gemm_mt 的
+  第一道闸直接判单线程（嵌套防过载，合法且不可绕），故节点投池与节点外层取算子内并行
+  不可能在同一节点上同时生效，两种形态在节点上本就互斥。
+
+随该形态一并消失、且不引入替代形态的项：TrainExecMode 枚举（删除后只剩 driver 单值，已
+整个删除）、TrainSession 的 mode() / set_mode()、TrainerOptions::exec_mode、错误码
+V3TR1010（不复用该码）、剖面层的波次宽度宏（V3TPROF_WAVE_DECL / V3TPROF_CAPTURE，只被
+该形态使用）。构造签名因此改为只收计划：TrainSession(const train::TrainPlan&)；
+forward() / forward_with_grads() / inject_dpred() / backward() 的签名、语义与位级输出
+均不变（内部恒走原来的 driver 路径）。
+
+### 11.2 结构性禁用 conv2d 块内核
+
+训练执行体直接调用 `plan.operators[i]->forward / forward_multi` 整节点执行，不走执行器的
+conv2d 块拆分段。理由不是性能取舍而是正确性：块内核路径不调 `op->forward`、不填
+`cached_input_` / `cached_col_`，而 conv2d 的 CPU `backward` 硬依赖这两个前向缓存
+（`operators/conv2d_operator.cpp` 的 backward 入口与缓存复用处），误用会读到上一次的旧缓存
+或直接失败。故块内核在训练侧是结构性关闭，不是运行期开关。
+
+### 11.3 梯度槽口径
+
+唯一来源是 `plan.memory` 的 `grad/<value>` 槽：静态轴槽（`size_bytes > 0`）构造期分进单块
+arena（`offset` 为 arena 内 float 偏移），动态轴槽（`size_bytes == 0`）首次写入按需分配。
+参数梯度由算子自身的 `Parameter::grad` 承载，本类不建优化器、不更新参数。
+
+与 `TrainRunner` 的一处刻意差异：本类每次 `forward` 清空值梯度槽，并按梯度保留策略
+（见 11.4）决定是否同时清空参数梯度。缺省策略下一次 forward + 一次 backward 的梯度
+确定性可复现；`TrainRunner` 的梯度缓冲跨步累积是既有行为（不改它，也不照搬）。
+
+### 11.4 梯度保留策略 GradPolicy（X2，2026-12-12 R1）
+
+| 策略 | 每次 forward 清什么 | 用途 |
+|------|--------------------|------|
+| `clear`（缺省） | 值梯度槽 + 参数梯度 | 既有单步语义；T1 位级对拍与所有推理侧行为不变 |
+| `accumulate` | 只清值梯度槽 | 编排层跨样本原地累加参数梯度（T3 Trainer 用） |
+
+值梯度槽在两个策略下都每步清零：它们是本步的输出梯度，不是跨步状态，累积会污染下一步。
+参数梯度反过来是跨样本状态：批内逐样本反向要把整批的 Σ 交给优化器，若每次 forward 清零
+就必须在调用方另存一份全参数副本（约 12.6MB），`accumulate` 直接让算子 backward 的
+`add_grad_inplace` 原地累积，该副本与三处搬运/清零代码随之删除。
+
+切换接口：`set_grad_policy(GradPolicy)` / `grad_policy()`，运行期可切（缺省 `clear`，
+故 T1 的既有用例与位级对拍不需要任何改动）。
+
+另有两个只读取证读数：`forward_calls()`（成功前向的累计调用次数，用来把「一次前向配一次
+反向」变成可断言数值）与 `steps()`（既有）。
+
+### 11.5 错误码
+
+| 码 | 触发 |
+|----|------|
+| `V3TR1006` | 计划不是 train 变体 / 算子实例数少于前向节点数 / 无损失节点 / 反向序为空 / 无梯度缓冲 / 无可训练参数 |
+| `V3TR1007` | 前向或反向执行失败（取入失败、端口数不匹配、反向序节点不在计划中、算子异常） |
+| `V3TR1009` | 输入张量数或形状与计划不符 |
+| `V3TR1011` | 前向节点输入值既非图输入也无前向生产者（无就绪节点） |
+| `V3TR1012` | 前向依赖成环或就绪集提前为空（前向节点跑不完），含节点自引 |
+| `V3TR1013` | 未先 forward 就 backward 或注入 dPred（一次 forward 只允许一次 backward） |
+| `V3TR1014` | dPred 指向的 value 不在计划中、无 `plan.memory` 梯度槽，或静态槽注入尺寸与槽容量不符（超尺寸与欠尺寸同码；动态轴槽按需扩不受此限） |
+
+构造与执行都不抛异常：`valid()` / `error()` 与 `mylib::result` 双口径。
+
+### 11.6 与 TrainRunner 的关系
+
+- 前向节点范围、取入序（`PlanNode::inputs` 字典序）、梯度槽来源、反向累积顺序与
+  `TrainRunner(ForwardMode::sequential)` 同口径；验收用同权重同输入对拍。
+- 分工：`TrainRunner` 负责整步（含损失、优化器更新、检查点）；`TrainSession` 负责可编排的
+  三段动力，损失由 T2 实现、优化器更新由 T3 编排。
+- `run::Session` / `run::Interpreter` 行为未改，`V3R1006`（执行器仅支持 infer 变体）语义不变。
+
+### 11.7 取证
+
+`tests/ai/neural_network/v3/test_train_session.cpp`，注册 CTest 目标 `test_train_session`：
+
+| 用例 | 断言 |
+|------|------|
+| `driver_forward_matches_runner` | driver 前向 vs `TrainRunner(sequential)` memcmp 位级差 0 |
+| `backward_grads_match_runner` | 值梯度 + 参数梯度 vs `TrainRunner(sequential)` memcmp 位级差 0 |
+| `error_codes_deterministic` | 输入数 / 未前向就反向 / 坏 dPred / 依赖缺生产者 / 依赖成环 ⇒ 确定性错误码字符串 |
+| `rejects_infer_variant` | infer 变体计划 ⇒ `V3TR1006`（与执行器 `V3R1006` 各自独立） |
+
+## 12. v1 语义桥 LossBridge（T2）
+
+`train::LossBridge`（`include/AI/neural_network/v3/train/loss_bridge.h`）是 v3 训练侧唯一的
+损失入口。它本身不含任何损失数值与分配算法，而是把 v1 的 `loss::Yolov8Loss`
+（CIoU + BCE + DFL）经 `registry::LossRegistry::create("yolov8")` 取到 v3 命名空间下，
+按 `denom_scope=sample` 的单段逐样本形态驱动它，一次调用同时产出该样本的损失与 dPred，
+供 `run::TrainSession::inject_dpred` 注入后反向。
+
+### 12.1 职责边界
+
+| 属于本类 | 不属于本类 |
+|----------|------------|
+| 从同一份 `NetworkConfig` 派生 setup 参数表 | 损失数值（CIoU/BCE/DFL 全在 v1 实例里） |
+| 驱动单段逐样本节拍（一次调用 = 一次 assign + 损失 + dPred） | 目标分配算法（CQGLW-TAA 在 v1 分配器里） |
+| 逐样本 dPred 的非有限值归零清洗 | 反向传播与参数梯度（在 `TrainSession` 与算子） |
+| 诊断读数（assign 计数、派生口径、配置冲突） | 优化器更新、LR 调度（T3） |
+| 强制 `denom_scope=sample` + `assigner_type=cqglw_taa` 并读回核对 | 数据集与目标编码（`DetectDataset` / `DataLoader`） |
+
+本类不持有任何样本副本：v1 的 R2a 单槽缓存按「pred/target 数据指针 + 元素数」匹配，
+拷贝会改指针使缓存失效并导致每样本两次 assign。故 `step_sample` 直接用调用方传进来的
+那对张量对象完成 compute 与 gradient。
+
+### 12.2 单段节拍（历史形态：两遍协议，已移除）
+
+历史形态（2026-12-12 R1 之前）是 v1 的 `denom_scope=batch` 两遍协议，逐句对照
+`src/AI/neural_network/training/dag_trainer.cpp` 的 `two_pass` 分支：
+
+| 历史步 | 历史接口 | v1 对应调用 | 语义 |
+|--------|----------|-------------|------|
+| 1 | `begin_batch(nb)` | `begin_batch_denoms()` | 批前清零累积器与多槽，登记 1/nb |
+| 2 | `submit_sample` × nb | `compute` | pass1：真实 assign 恰 1 次/样本 + 累加 Σ |
+| 3 | `finish_pass1()` | `set_batch_denom_ready()` | Σ 集齐，开批分母消费门 |
+| 4 | `pass2_gradient(i)` × nb | `gradient` | pass2：消费批分母与多槽，不再 assign |
+| 5 | `end_batch()` | 无对应 | 校验全批梯度已取走 |
+
+当时的代价是每样本前向两次：pass2 的批分母要等全批 pass1 集齐，而 v3 的逐样本前向 +
+算子反向缓存只保最近一次前向，重算只能重新前向。用户 2026-12-12 裁定改走方案 1（这不是
+代价而是库的性能热点），于是分母口径改为 `sample`，pass1 那一轮整个不再需要：
+
+| 现行步 | 接口 | 语义 |
+|--------|------|------|
+| 1 | `step_sample(pred, target)` | compute（真实 assign 恰 1 次）→ gradient（命中 R2a 单槽缓存，不再 assign）→ 清洗 dPred |
+| 2 | 返回 `SampleStep{loss, dpred}` | 调用方 `inject_dpred` 后 `backward`，参数梯度原地累加 |
+
+收益（实测见 12.8 / 13.8）：前向次数从 2N 降到 N、BN running 统计的每批更新次数从 2N
+回到 N、桥侧状态机与 nb×det 深拷贝全部消失、Trainer 的批循环少一整段。
+
+被删除的接口（不得复活，编号 `V3TR1017` 一并作废）：`begin_batch`、`submit_sample`、
+`finish_pass1`、`pass2_gradient`、`end_batch`、`last_dpred`、`dpred(index)`、
+`batch_wsum_sum`、`batch_num_pos_sum`、`nominal_batch_size`、`assign_invoke_delta`，
+以及 `LossBridgeConfig::batch_size` 与内部的样本缓冲/状态位置位。
+
+### 12.3 梯度清洗口径（sample 口径不乘 1/nb）
+
+    逐样本：v = dPred[k]
+            非有限值（NaN/Inf）⇒ v = 0（防污染整批）
+            dPred[k] = v
+
+历史形态下这里还有一行 `nb > 1 ⇒ v *= 1/nb`（出处 `dag_trainer.cpp` 的
+`taa_clean_grad_slot`）。`sample` 口径没有批分母，该行随两遍协议一并移除：批内参数梯度
+因此是各样本梯度之和而不是批均值，量级约为批均值 × nb，学习率必须重标定（见 13.3）。
+
+### 12.4 配置键来源（同一份 NetworkConfig）
+
+| 键 | 来源 | 说明 |
+|----|------|------|
+| `num_classes` | detect_head 算子参数的 `num_classes`，缺键回退 `loss.params` | v1 setup 只认 `any_cast<int>` |
+| `reg_max` | detect_head 的 `reg_max`，缺键回退 `loss.params` | 同上 |
+| `block_order` | detect_head 的 `block_order`，缺键回退 `loss.params`，再缺省 `cls_first` | 非法值回退并记诊断 |
+| `scale_sizes` | `loss.params` 的 `scale_sizes`，缺键按 `img_size` 与 strides 派生 | 与 v1 自动推断同源（`img/stride` 三档） |
+| `box_weight` / `cls_weight` / `dfl_weight` | `loss.params` 原样透传 | 缺键不在本桥复制 v1 常量（避免双份事实源） |
+| `denom_scope` | 本桥强制 `sample` | 单段口径的唯一取值；配置写了别的值（如 `batch`）只记诊断 |
+| `assigner_type` | 本桥强制 `cqglw_taa` | v1 语义基线；配置冲突只记诊断不改写调用方配置 |
+| 其余分配器键（`topk`/`alpha`/`beta`/`min_pos_iou`/`behavior_rev` 等） | `loss.params` 原样透传 | 按 v1 分配器 `config_keys()` 权威表过滤累积 |
+| 损失类型 | `NetworkConfig.loss.type` | 只接受注册表里能建出 `Yolov8Loss` 的类型 |
+
+### 12.5 与 TrainSession 的配合（单段落地形态）
+
+| 动作 | 说明 |
+|------|------|
+| 逐样本 `forward` 取 det 输出 → `step_sample` | 一次调用 = 一次 assign + loss + dPred（不再有两段前向） |
+| `inject_dpred(det_value, dpred)` → `backward` | 参数梯度在 `Parameter::grad` 原地累加（GradPolicy::accumulate） |
+| 批末 `Optimizer::step()` → `zero_grad()` | 每批一次更新 |
+
+### 12.6 错误码
+
+| 码 | 触发 |
+|----|------|
+| `V3TR1015` | 损失类型为空 / 注册表无该工厂 / 创建失败 / 类型不是 v1 `Yolov8Loss` |
+| `V3TR1016` | 损失 setup 失败，含 `num_classes`、`reg_max` 无法解析与 det 输出 value 名为空 |
+| `V3TR1018` | 样本形状不符（pred 元素数与 nc/reg_max/scale_sizes 推出的布局不等，或 target 不是 [N,5]，或 v1 返回的梯度元素数与布局不等） |
+| `V3TR1017` | 已随两遍协议移除（两遍状态机不再存在：没有「未开批就提交」「重复取梯度」「关批」这类阶段违例可报）。该编号作废，不得复用 |
+
+损失自身的 `compute` / `gradient` 失败不改写错误码：原样透传 v1 的错误码与消息
+（与 v1 `DAGTrainer` 的处理一致，避免把 v1 的失败原因压成桥自己的编号）。
+构造与执行都不抛异常，全部走 `mylib::result`。
+
+### 12.7 「不得自造等价 loss / 分配器」如何被结构性保证
+
+| 保证 | 落地点 |
+|------|--------|
+| 不 new、不绕过注册表 | 只经 `LossRegistry::create(net.loss.type)` 取实例；`dynamic_cast` 到 `Yolov8Loss` 失败即 `V3TR1015` |
+| 不复制 v1 的配置解析 | setup 参数以 `NetworkConfig.loss.params` 为底，只补 detect_head 派生的布局键与两个强制口径键 |
+| 不实现第二条数值路径 | 本类无任何损失/分配数学；单段节拍调用的全是 v1 的接口（`compute` / `gradient` / `assign_invoke_count` / `assigner_type` / `denom_scope`） |
+| 分配器不可替换成等价实现 | `assigner_type` 由本桥写死 `cqglw_taa` 并交 v1 setup 经 `AssignerRegistry` 创建；读回不一致即记诊断 |
+| v1 代码零改动 | 本类只在 v3 侧新增文件；`training/dag_trainer.*`、`loss/yolov8_loss.*`、`data/detect_dataset.*`、`versioning/checkpoint_io.*` 本谱系均未改动（该文件在工作区中的既有未提交改动属其他并行工作）。v1 侧两遍协议接口原样保留，只是 v3 不再调用 |
+
+### 12.8 取证
+
+`tests/ai/neural_network/v3/test_train_loss_bridge.cpp`，注册 CTest 目标
+`test_train_loss_bridge`。参照侧在用例内按 v1 的 sample 口径手写一遍
+（`compute` → `gradient` 逐样本调用，配一份手写参数表），不复用本桥任何代码路径。
+
+真实 det 标注（`examples/model/res/datasets/` 下的数据集）是唯一外部资产：缺失时该用例
+不执行任何断言、`main` 返回 77，CTest 依 `SKIP_RETURN_CODE 77` 记 **Skipped**（既非
+Passed 也非 Failed；`MYLIB_REQUIRE_ASSETS` 置位时改记 Failed）。口径同
+`tests/ai/neural_network/asset_skip.h`；资产就位时该用例照旧跑完全部断言。
+
+| 用例 | 断言与实测读数 |
+|------|----------------|
+| `config_keys_from_same_source` | 派生表逐键等于手写表；打印实际生效 nc=4 reg_max=16 block_order=cls_first scale_sizes=4x4,2x2,1x1 denom_scope=sample assigner_type=cqglw_taa pred_size=1428 权重 7.5/0.5/1.5 |
+| `synthetic_sample_bitwise_parity` | nb=3 合成小图：逐样本 loss memcmp 差 0、dPred memcmp 差 0、每样本 assign 增量恰 1（3/3 样本）、assign 总数 3/3（桥侧与参照侧都 3）、经 `TrainSession::backward` 的参数梯度 memcmp 差 0（params=4）。参数梯度那道门自证：逐样本累加次数必须恰为 nb（实测 3/3、3/3），两个累加器与每样本快照都必须非空，尺寸/名字不符改判失败 |
+| `assign_once_per_sample` | nb=1/2/4 各喂一遍：assign 增量分别 1/2/4（恒等于样本数，不随批增长），同一循环里前向次数也分别 1/2/4（一次 `step_sample` 不额外前向） |
+| `real_det_sample_parity` | 真实 det 标注（`examples/model/res/datasets/weeds-and-crop-detection-v20v1iyolov8.ndjson` 的 3 框样本；输入张量与 det 头权重均为合成）：loss=33.7867，loss 与 dPred memcmp 差 0，max_abs=0，max_rel=0，assign=1（桥与参照各 1），两个参数梯度快照非空且 memcmp 差 0 |
+| `inject_dpred_size_guard` | 静态梯度槽注入尺寸不等于槽容量（1427 与 1429 两侧）⇒ `V3TR1014`；正确尺寸接受 |
+| `single_segment_and_error_codes` | pred 元素数不符 ⇒ `V3TR1018`（消息不含已作废的 `V3TR1017`）；target 不是 [N,5] ⇒ `V3TR1018`；形状失败不推进 assign 计数（校验在 compute 之前）；正常样本一次调用即成功且 assign 恰 +1，同一样本再走一次仍恰 +1（无状态机、无「重复取梯度」拒绝）；损失类型为空或非 v1 类型 ⇒ `V3TR1015`；det value 名为空 ⇒ `V3TR1016` |
+| `conflict_diagnostics_keep_forced_semantics` | 配置写 `assigner_type=task_aligned` 与 `denom_scope=batch`（都与强制值冲突）：桥不报错（`valid()` 为真、`error()` 为空），`config_notes()` 记下两条冲突诊断（各含配置值与强制改写说明），而 `derived_params()` 落给 v1 setup 的与 v1 实例读回的仍是 `denom_scope=sample`、`assigner_type=cqglw_taa`；冲突配置下 `step_sample` 仍成功、assign=1 |
+
+真实 det 标注用例的容差登记口径：本桥与参照侧调用同一个 v1 实例的同一组接口、喂同一份
+张量与同一份配置，因此期望位级相同；实测 max_abs 与 max_rel 均为 0，未放宽断言。
+
+## 13. 生产训练器 Trainer（T3）
+
+`train::Trainer`（`include/AI/neural_network/v3/train/trainer.h`）是 v3 训练侧唯一的训练循环
+入口：输入配置驱动的 `NetworkConfig` + `data::Dataset` + 训练选项 `train::TrainOptions`
+（v3 自带 TrainOptions，不依赖 v1 训练头 `training/dag_trainer.h`；epoch / batch / seed /
+学习率调度 / 梯度裁剪 / 日志与落盘间隔 / 验证开关都在其中定义，字段缺省值与 v1
+`TrainConfig` 同值），输出逐 epoch 读数与可保存的参数检查点。
+它不含任何损失、分配、优化或调度算法，全部动作都落到 T1 的执行体、T2 的损失桥与 v1 的
+优化器/调度器上。
+
+### 13.1 装配管线（配置来源）
+
+| 步 | 动作 | 失败码 |
+|----|------|--------|
+| 1 | 校验 `TrainOptions`（epochs / batch_size / lr / max_grad_norm / device 必须 CPU）与数据集非空，解析画布边长（`options.img_size` 优先，否则 `net.dataset.img_size`） | `V3TR1019` |
+| 2 | 定位 `detect_head` 算子，取 `num_classes` / `reg_max` / `branch_depth` / `strides` / `in_channels_list` | `V3TR1020` |
+| 3 | `num_classes` 为 `auto`（字符串 `auto`、`-1` 或缺键）时先解析真实类别数：优先 `dataset.class_names().size()`，其次 `DetectDataset::num_classes()`；解析不出就拒绝（不猜） | `V3TR1020` |
+| 4 | `frontend::lower_json_config`：`NetworkConfig` → 规范化 IR（复用 v1 JSON 语法解析与 v3 canonicalize） | `V3TR1020` |
+| 5 | 训练器声明 det 任务：`HeadSpec{kind=det, branch_node=detect_head 节点名, num_classes, reg_max, branch_depth, strides, 每类一个作物型占位物种}` → `apply_task_head_specs` 把布局写进节点参数 | `V3TR1020` |
+| 6 | 补声明图输入形状 `{1,3,img,img}`（v3 JSON 前端不携带形状，而 `TrainSession` 的输入校验与槽规划需要它）；图输入必须恰为 1 个 | `V3TR1020` |
+| 7 | `compile_train`（train 变体：损失节点 + 反向序 + 梯度槽），det 输出名与下标以计划的 `losses[0].pred_value` 为权威 | `V3TR1021` |
+| 8 | `run::TrainSession`（执行体）+ `train::LossBridge`（v1 语义桥）；两套注册表（v1 内置组件、v3 算子契约）都由训练器幂等注册，生产调用方无需先做注册准备 | `V3TR1022` |
+| 9 | 收集 `TrainSession::parameters()`，按 v1 同款 `mt19937(seed)` 逐算子 `init_params`，再建 `training::Optimizer` 与 `training::LRScheduler` | `V3TR1022` / `V3TR1024` |
+| 10 | 批次计划：`indices_by_split(train)`（空则全集）→ 取样上限 → `mt19937(seed)` + `std::shuffle` 洗一次 → 按 batch_size 顺序切块（末批不足整批保留） | `V3TR1019` |
+
+画布与三尺度：`strides` 缺键时缺省 `{8,16,32}`，且要求 `img_size % stride == 0`（与损失桥
+的 `scale_sizes` 派生同源）；det 输出元素数 = 各尺度网格面积之和 × `(nc + 4*reg_max)`，
+训练器在每次前向后按损失桥的期望尺寸校验。`strides` 各项必须全正、画布必须被每个 stride
+整除，两者都由装配期校验拒绝（`V3TR1020`，src/AI/neural_network/v3/train/trainer.cpp 的
+strides 循环）。
+
+**训练态口径（F1，2026-12-12 修复轮）**：train 计划的变体语义包含训练态——`compile_train`
+在派生完前向计划后对全部前向算子 `set_training(true)`（compile 只对 `infer` 变体置
+`false`，见 [compile.md](./compile.md)）。故 BN 用 batch 统计归一化并更新 running 统计、
+dropout 生效，与 v1 训练同口径；执行体只消费计划，不依赖调用方切模式，也不污染任何
+infer 计划（算子实例按计划私有）。
+
+**BN 统计口径是设计差异，不是缺陷**：v3 训练是逐样本前向，`batch_norm` 的 batch 统计只有
+1 个样本；v1 训练是整批一次前向、批维统计。用户 2026-12-12 裁定 v3 不做批量栈化（允许
+贴合自身结构完成训练变体），故门看**训练效果**：loss 下降 + BN running 统计确实更新
+（用例 `bn_training_mode_updates_running_stats` 给数值，见 §13.8），不比 BN 统计数值。
+
+### 13.2 单次前向节拍（历史形态：A/B/C 三段两次前向，已折叠）
+
+现行节拍（R1 2026-12-12 返工）：
+
+| 位置 | 动作 | 说明 |
+|------|------|------|
+| 每样本 | `session.forward` → `bridge.step_sample` | 一次前向同时产出 loss 与 dPred（一次 assign） |
+| 每样本 | `inject_dpred` → `backward` | 参数梯度在 `Parameter::grad` 原地累加（GradPolicy::accumulate） |
+| 批末 | `Optimizer::step()`（含裁剪）→ `zero_grad()` | 每批一次更新 |
+
+历史形态是 A/B/C 三段：A 段逐样本前向 + `submit_sample`（pass1 累批分母），B 段
+`finish_pass1` 开消费门，C 段逐样本重新前向 + `pass2_gradient` + 反向 + 本类自持的
+参数梯度累加。它每样本前向两次的根因是批分母要等整批分子汇总，而一次 forward 只配一次
+backward。分母口径改为 `sample` 后该前提消失，A/C 两段合并成一段，C 段重新前向整段删除。
+
+实测收益（用例 `single_forward_per_sample`，见 13.8）：一批 4 个样本的前向次数从 8 降到
+4、每个 `batch_norm` 的 running EMA 更新次数也从 8 降到 4，即回到「每批更新次数 == 批
+样本数」。不再需要逐 batch 缓存输入张量（C 段复用的那份），也不再有「重新前向是确定性
+复算」这个中间承诺要维护。
+
+### 13.3 参数梯度累加与位级对拍口径
+
+`TrainSession` 有梯度保留策略（11.4）：缺省 `clear` 保持既有单步语义，本类显式切到
+`accumulate`，算子 backward 的 `add_grad_inplace` 在跨样本之间原地累加，批末直接交
+`Optimizer::step()`。此前是「每次 forward 清零参数梯度 + 训练器自持 `param_grad_acc_`
+全参数副本（约 12.6MB）+ 逐样本搬运累加 + 批末写回 + 批末清零」四处代码，现全部删除；
+`V3TR1026` 的「参数梯度长度与参数不一致」检查随之消失（原地累加没有第二份长度可对）。
+
+参数梯度的位级对拍口径按 nb 分档登记（F5，R1 2026-12-12 复测；替换此前「nb=1 要求
+memcmp 为 0」的旧表述，该预期已被实测否证）：
+
+| 档 | 对照 | 实测 |
+|----|------|------|
+| 初始化（任何档的前提） | v3 计划参数 vs v1 检查点回填参数 | 20 个参数 / 3758 元素 memcmp 相同（diff=0、max_abs=0） |
+| `nb=1`，关梯度裁剪 | v3 一步 vs v1 一步（两侧都是单样本反向） | 472/3758 元素差 1~2 ULP，max_abs=5.96046e-08（v3 本步位移 0.214038）⇒「nb=1 即位级相同」被否证：v1 走 DAG 路由整批一次反向、v3 走 plan 槽逐样本反向，两条驱动链的舍入不同 |
+| `nb=1`，开裁剪（`max_grad_norm=10`，缺省训练配置同档） | 同上 | diff=0（v3 位移 0.058887）——位移被裁剪压小到参数 ULP 以下，该读数不具区分力，不当作位级相同 |
+| `nb=4`，关梯度裁剪 | v3 一步 vs v1 一步（v1 侧等效 lr = 0.05 × nb） | diff=0 / max_abs=0 / 位级相同=1（3758 元素）。之所以要对齐 lr：sample 口径下 v3 的批梯度是 Σg，v1 是 (1/nb)Σg，故 v1 侧取 lr×nb 后两侧意图相同的更新才可比 |
+
+结论写在口径里：`nb=1` 与 `nb>1` 都不做位级门，只登记实测读数的量级；
+真正钉住的是「同 seed 同配置两个 v3 实例逐位相同」（用例 `same_seed_bitwise_reproducible`）
+与「初始化逐位相同」这两条。
+
+学习率重标定（方案 1 的必付代价）：`sample` 口径没有批分母，一个批的参数梯度是各样本
+之和而不是批均值，量级约为批均值 × nb，原 batch 口径下可用的 lr 会发散或走坏。
+标定探针 `tests/ai/neural_network/v3/probe/t17_lr_sweep.cpp`（不进 ctest，EXCLUDE_FROM_ALL）
+在真实 det 数据集（`.../weeds-and-crop-detection-v20v1iyolov8` 的 `annotations/instances.json`
++ `images/` 下 2721 张真实 jpg，2 类）上跑 96 样本 × 6 epoch × batch ∈ {1,4,16} ×
+lr ∈ {0.2,0.1,0.05,0.02,0.01,0.005}（SGD momentum=0、weight_decay=0、max_grad_norm=10、
+无 lr 调度），逐 epoch 样本均值损失读数：
+
+| lr | batch=1 | batch=4 | batch=16 | 结论 |
+|----|---------|---------|----------|------|
+| 0.2 | 61.655 → 36.134（震荡：e2=53.47 e4=42.20） | 71.069 → 25.307（e0 起就爆：e0=71.07） | 204.373 → 26.228（首轮 204） | 排除（不稳） |
+| 0.1 | 19.189 → 12.426（e3=15.93 e4=18.15 回升） | 22.785 → 15.333（e5 回升） | 28.160 → 14.104（单调） | 不留作默认（批间不一致） |
+| 0.05 | 18.043 → 11.780（e5 回升到 11.78） | 23.108 → 11.998（e3=14.12 回升） | 26.401 → 17.502（e5 回升） | 快但三档都有回升点 |
+| **0.02** | **21.485 → 12.135（逐轮下降）** | **23.571 → 12.177（e3=12.4166 → e4=12.5372 回升 +0.97%）** | **25.508 → 20.689（逐轮下降）** | **取作默认** |
+| 0.01 | 22.357 → 11.869（单调，起步慢） | 24.008 → 15.769（单调） | 25.837 → 21.716（单调） | 可行但更慢 |
+| 0.005 | 23.286 → 13.830 | 24.521 → 20.198 | 26.796 → 21.999 | 过小 |
+
+据此把默认起点定为 `kSampleScopeLr = 2.0e-2f`（`include/AI/neural_network/v3/train/trainer.h`）：
+候选里 0.01 是唯一三档全单调的一档，但收敛明显更慢；0.02 收敛更快，回升幅度远小于
+0.05 / 0.1 / 0.2（只有 batch=4 出现一次 +0.97%），末值 batch=1 / batch=4 只比 0.05 差
+3% 量级以内（batch=16 差距更大：20.6891 对 17.5018，仍在下降一侧），故取 0.02 作默认。
+取值只作默认起点导出，`Trainer` 不擅自缩放调用方配置：
+`cfg.lr` 写什么就用什么；上层要默认值时取 `sample_scope_train_config()`。
+
+### 13.4 epoch / 学习率 / 梯度裁剪 / 批次序 与 v1 的口径对照
+
+| 口径 | v1 出处 | 本实现 |
+|------|---------|--------|
+| epoch 循环 | `dag_trainer.cpp` 的 `for (int epoch = 0; epoch < cfg.epochs; ++epoch)` | `fit()` 从已完成轮次起逐轮调 `train_epoch(epoch)`；单 epoch 入口对外可用 |
+| 学习率推进 | 同一函数内 `lr_scheduler.step(optimizer, epoch)`（epoch 起点，写进优化器） | `train_epoch` 开头调 `scheduler_->step(*optimizer_, epoch)`，同时记录本轮回读 lr |
+| 学习率取值 | batch 均值梯度 + v1 缺省 0.01 | sample 求和梯度 ⇒ 需按 nb 重标定；默认起点 `kSampleScopeLr=0.02`（试错表见 13.3），实际生效值仍取 `cfg.lr` |
+| 调度器配置 | `LRSchedulerConfig{kind, initial_lr, final_lr, total_epochs, warmup_epochs, warmup_initial_lr}`，step_size/gamma 留缺省 | 逐字段同款（键集合与 `resolve_lr_kind` 一致：cosine/step/exponential，其余为 None） |
+| 优化器更新 | 每批 `optimizer.step()` 后 `optimizer.zero_grad()` | 同款；步数按批累计（`steps()`） |
+| 梯度裁剪 | `ocfg.max_grad_norm = cfg.max_grad_norm`，裁剪与 NaN/inf 置零都在 `Optimizer::step` 首部 | 只把阈值交给优化器，不做第二处裁剪（避免阈值语义被放大） |
+| 权重初始化 | `std::mt19937(static_cast<unsigned>(cfg.seed))` 逐算子 `init_params` | 同款（顺序＝计划算子序） |
+| 批次顺序 | `DataLoader(batch_size, shuffle=true, seed)` 用 `mt19937(seed)` + `std::shuffle` 洗索引后顺序切块 | 逐语句同法（用例与 `DataLoader::load_batches` 对拍：参照侧输入首元素编码的样本下标与训练器批次下标逐项相同，mismatches=0；比的是样本下标，不是输入张量 memcmp）；差异只在取值方式：本实现逐批流式 `dataset.get()`，v1 一次性物化全部批次 |
+| epoch 间重排 | 只在训练前洗一次，epoch 间不再重排 | 同款（批次计划在构造期算定） |
+| 样本均值损失 | `epoch_loss / total_samples`（Σ 样本损失，不除 nb） | 同款（`EpochStats::train_loss`），并额外保留逐批样本均值 `batch_losses` |
+
+### 13.5 验证集口径
+
+`indices_by_split(val)` 非空且 `options.evaluate_val` 为真时，每 epoch 末评估：
+
+- 以 `dynamic_cast<Yolov8Loss*>(bridge.loss())` 取 v1 实例并 `set_eval_mode(true)`；
+  同时把训练计划的前向算子整表 `set_training(false)`（BN 用 running 统计、不更新统计）；
+  两者由同一个 RAII 守卫（`trainer.cpp` 的 `EvalModeGuard::enter_eval` / `restore`）在
+  任何早退路径上复原——损失回训练门、算子回训练态。与 v1 `evaluate_loss` 同款；
+- 逐样本前向 + `compute`，单样本失败跳过；不 backward、不更新参数、不注入 dPred；
+- 读数 = 样本均值（`EpochStats::val_loss` 与 `val_samples`）；
+- 训练态的分配器状态机与分母门由 v1 的 eval 门保护（v1 侧语义，不在本类重复）。
+  sample 口径下 v1 的批分母累积器本来就不参与（两遍协议已移除），val 的 eval 只读分配
+  因此仍是唯一的训练态状态隔离手段。
+
+F2 的取证口径（用例 `val_switches_eval_and_restores_training`）：同一小网跑 2 epoch，
+「带 val 划分」与「不带 val」两条训练臂的 BN running 统计逐位相同（diff=0）⇒ val 没在
+训练态前向里更新统计；两条臂跑完后 BN 的 `training()` 都为 true ⇒ 训练态没被 val 遗留。
+
+### 13.6 检查点能力边界
+
+| 能力 | 结论 | 证据/码 |
+|------|------|---------|
+| 参数张量恢复 | 支持，位精确 | 用例：载入后参数快照与保存时逐元素 memcmp 相同 |
+| 完成轮次 / 优化器步数 / 学习率 | 支持，恢复到检查点值 | `CheckpointInfo.completed_epochs` / `steps` / `lr` 与写入端相等 |
+| 位精确续训（参数 + 全部状态继续训练） | 不支持，确定性拒绝 | `load_checkpoint(path, exact_resume=true)` ⇒ `V3TR1025`，且在全量校验之后、应用参数之前拒绝（参数快照不变） |
+| 有状态优化器（SGD 动量 > 0 / Adam / AdamW）的检查点 | 不加载，确定性拒绝 | `V3TR1025`，消息点名缺的是动量缓冲/一阶二阶矩/时间步 |
+
+缺失的有状态部分（如实登记，不做假支持）：
+
+1. v1 `Yolov8Loss` 的 CQGLW-TAA 分配器状态机（`ema` / `last_neg_max` / `q_ema` / `q_align`）
+   跨批持续，参数恢复后从下一轮继续训练会走另一条分配路径，损失序列与直跑不同；v1 没有这组
+   状态的序列化接口。
+2. 有状态优化器的动量/矩/时间步：v1 `training::Optimizer` 同样没有状态序列化接口。
+
+检查点文件自带魔数、版本、优化器键、参数名/长度/数值与尾标；载入先全量校验再应用，失败不留
+半恢复状态。从参数继续训练（finetune 语义）是允许的，只是不保证与直跑逐位一致。
+
+### 13.7 错误码
+
+| 码 | 触发 |
+|----|------|
+| `V3TR1019` | 训练配置非法：epochs < 0 / batch_size == 0 / lr < 0 / max_grad_norm < 0 / device 非 CPU / 训练集为空 / 画布边长无法解析 / 无训练样本 / 批次划分失败（build_batches 返回失败，当前实现只有「批大小不能为 0」一条）/ epoch 超出范围 |
+| `V3TR1020` | 无法派生训练图：无 detect_head / 算子缺名 / reg_max 缺失或非正 / in_channels_list 非三尺度或含非正值 / **strides 必须全正 / 画布不能被 stride 整除** / `num_classes` 非法值（只接受正整数、-1 或 auto） / `num_classes` 为 auto 且无法从数据集解析 / lowering 失败 / IR 中没有 detect_head 节点 / detect_head 节点无 `output_00` 端口声明 / det 输出不是图输出（无法作为损失输入） / head spec 编码或注入失败 / 图输入个数不是 1 |
+| `V3TR1021` | train 计划不满足训练前提：`compile_train` 失败 / 无前向节点 / 无损失节点 / 计划输出表不含 det 输出 / 无可训练参数 |
+| `V3TR1022` | 执行体构造失败：`TrainSession` 或 `LossBridge` 不合法 / 损失布局总量为 0 / 权重初始化失败 |
+| `V3TR1023` | 单步执行失败：前向 / 样本损失与梯度（桥的单段调用）/ 注入 dPred / 反向（底层错误码原样带在消息里）。历史形态下这里还含「开批」「pass1 提交」「pass1 收尾」「pass2 取梯度」「关批」五个站点，随两遍协议一并移除 |
+| `V3TR1024` | 优化器或调度器失败：参数注册失败 / `step` 失败 |
+| `V3TR1025` | 检查点失败：文件读写 / 魔数或版本不符 / 尾标不符 / 优化器键不一致 / 参数个数、参数名或元素数不一致 / 有状态优化器拒绝续训 / 位精确续训不支持 |
+| `V3TR1026` | 样本或形状不符：样本读取失败 / 输入不是 3 或 4 维 / 画布与训练配置不一致 / det 输出元素数与损失布局不一致 / 验证集无有效样本可评估（count 为 0：全部读取、前向或损失计算失败）。历史形态下这里还含「参数梯度长度与参数不一致」，该检查随 `param_grad_acc_` 副本一并删除（原地累加没有第二份长度可对） |
+| `V3TR1027` | ONNX 产物导出失败（T5-B）：`save_onnx` 时计划未构建 / 结构 IR 无法 canonicalize / 权重缺项 / 写盘失败（底层 `V3C1030`/`V3C1033` 等消息原样带在括号里）。只走 `mylib::result`，不抛异常 |
+
+两条分支的边界登记（避免误读为常规路径）：
+
+1. `V3TR1019` 的「批次划分失败」是防御性分支：它在 `build_batches` 返回失败时触发
+   （src/AI/neural_network/v3/train/trainer.cpp:581-584），而 `build_batches` 的失败条件
+   只有「批大小不能为 0」（同文件 608-611），该值在装配第 1 步已由
+   `batch_size == 0` 前置校验拒绝（同文件 244-247），故正规路径下不可达；保留在表里是为
+   与代码分支一一对应。
+2. `V3TR1026` 的「验证集无有效样本可评估」只在验证阶段出现：调用点要求
+   `options.evaluate_val` 为真且 `val_indices_` 非空（同文件 852-853），进入
+   `evaluate_val` 后每个样本的读取失败、前向失败或损失计算失败都被 `continue` 跳过
+   （同文件 936-947），全部跳过时 count 仍为 0 才触发该码（同文件 949-953，消息原文为
+   「验证集无有效样本可评估（全部读取或前向失败）」）。该码在批步跑完之后才出现，
+   返回的错误使本 epoch 整体失败，不进入后续 epoch。
+
+全部走 `mylib::result`，构造与执行均不抛异常；损失与执行体的内部失败不改写错误码前缀，
+只在外层补一条带本类码的说明。
+
+### 13.8 取证
+
+用例 `tests/ai/neural_network/v3/test_v3_trainer.cpp`（12 个用例），注册 CTest 目标
+`test_v3_trainer`（`SKIP_RETURN_CODE 77`，真实数据集缺失时统一跳过语义）。小网几何：画布 64，
+conv2d 下采样链 + `detect_head`（`in_channels_list {8,8,8}`、`strides {4,8,16}`、`nc=2`、
+`reg_max=16`），det 输出 336 锚点 × 66 通道 = 22176 元素。BN 取证另有变体网
+`make_bn_net()`：同一几何上在 stem 之后与 p5 之后各插一个独立 `batch_norm`（8 通道），
+用于 F1/F2 的 running 统计读数（独立 `batch_norm` 而非 `conv_bn_silu`：后者的推理态融合
+前向不产出子链反向缓存，eval 态跑训练步不可达）。
+
+| 用例 | 断言与实测读数 |
+|------|----------------|
+| `batch_order_matches_v1_dataloader` | 10 样本 / batch 4 / seed 11：训练器的批次下标与 `DataLoader::load_batches` 逐样本相同（首批下标 3,6,5,4，mismatches=0） |
+| `synthetic_epoch_and_lr_schedule` | 合成 12 样本 4 epoch：train_loss 26.6447 → 24.9642 → 23.3899 → 22.3116（末轮均值 < 首轮均值）；warmup 1 轮 + cosine 的 lr 序列 0.01 → 0.05 → 0.0428241 → 0.0255（epoch0 为热身起点、epoch1 衔接初始 lr、之后单调下降）；步数 = 3 批 × 4 = 12；val_samples=2 |
+| `same_seed_bitwise_reproducible` | 同配置同 seed 两实例：9 个逐批损失元素 memcmp 为 0（first_diff=-1、max_abs=0），最终参数快照逐元素相同（首值位模式 0x41e29e5c） |
+| `checkpoint_restore_and_refuse_exact_resume` | 参数级恢复：params_bit_equal=1、epoch=1、steps=3；`exact_resume=true` ⇒ `V3TR1025 位精确续训不支持`（点名 CQGLW-TAA 状态机与优化器状态），拒绝后参数快照不变；登记边界：从参数继续 vs 直跑 epoch1 的批损失 max_abs=0.283854（非 0 即该边界的量化读数） |
+| `checkpoint_stateful_refused` | SGD momentum=0.937：保存成功，载入 ⇒ `V3TR1025 有状态优化器拒绝续训`（点名动量/矩/时间步） |
+| `error_paths_are_deterministic` | batch_size=0 / epochs=-1 / device=RHI ⇒ `V3TR1019`；无 detect_head、auto 且数据集无类别名 ⇒ `V3TR1020`；画布不符 ⇒ `V3TR1026`；epoch 越界 ⇒ `V3TR1019`；优化器键不一致、检查点不存在 ⇒ `V3TR1025` |
+| `nc_auto_resolved_from_dataset` | `num_classes=auto` 且数据集类别名 2 个 ⇒ nc=2、pred_size=22176、det_value=v_n04、params=20（3758 元素） |
+| `bn_training_mode_updates_running_stats` | F1：含两个独立 `batch_norm` 的小网（stem 后 8 通道 + p5 后 8 通道）训练 3 epoch（12 样本 / batch 4 / 9 步）：计划构造后两个 BN 的 `training()` 均为 true；train_loss 29.6216 → 23.3148；BN 的 running 统计**数值确实变化**——n01 mean 0 → 0.612843（8/8 元素变化，max_abs=1.10905）、var 1 → 0.237064（max_abs=0.885775），n05 mean 0 → 0.12823（max_abs=0.760041）、var 1 → 1.42983（max_abs=1.14707）。反证臂：同一小网先整表 `set_training(false)` 再跑同样 9 步，两个 BN 统计逐位不变（变化元素=0、max_abs=0；train_loss 25.9043 → 28.8917，说明不是没训练） |
+| `val_switches_eval_and_restores_training` | F2：带 val（每轮 2 个 val 样本、val_loss=24.3727）与不带 val 两条训练臂跑完 2 epoch 后，BN running 统计逐位相同（差值元素=0、max_abs=0）⇒ val 没污染统计；跑完后两个 BN 的 `training()` 都为 true ⇒ 训练态已复原 |
+| `single_forward_per_sample` | F4（R1 返工，取代此前的 `c_segment_reforward_bitwise`）：含两个独立 `batch_norm` 的小网，两个臂各跑 1 epoch。臂 A（4 样本 / batch 4 ⇒ 恰 1 批）：`session.forward_calls()` 增量 = 4、两个 BN 的 `running_update_count()` 增量 = 4/4、`steps()`=1；臂 B（4 样本 / batch 1 ⇒ 4 批）：两个增量仍各 4、`steps()`=4。即前向次数 == 样本数（两遍协议时代是 8）、BN running 每批更新次数 == 批样本数（时代是 2N） |
+| `param_grad_parity_vs_v1_by_batch_size` | F5：v1 侧经「1 epoch + `save_every=1` 的检查点」再用 `CheckpointIO::load_into` 回填读数（v1 算子 5 个：conv2d×4 + detect_head；v3 参数 20 个）。初始化对拍 memcmp 相同（3758 元素 diff=0）；`nb=1` 关裁剪实测 472/3758 元素差 1~2 ULP（max_abs=5.96046e-08，v3 位移 0.214038）；`nb=1` 开裁剪 diff=0 但位移仅 0.058887（分辨率不足，不作位级证明）；`nb=4` 关裁剪在「v1 等效 lr=0.2」下 diff=0 / max_abs=0（3758 元素）。定位明细：ULP 差异覆盖 conv0/conv1（104/248 元素）到 detect_head 的 4 个参数，属整链舍入而非单点 |
+| `real_dataset_train_epochs` | 真实 det 数据集（`.../weeds-and-crop-detection-v20v1iyolov8/annotations/instances.json` + `images/` 下 2721 张真实 jpg，2 类 crop/weed）：`nc=auto` 解析为 2；train 划分取前 32 样本 / batch 2 / 画布 64 / 3 epoch（每轮 16 批）⇒ epoch0 train=24.3028 val=22.0782、epoch1 train=20.6136 val=19.6231、epoch2 train=18.4932 val=18.7192（单轮 0.09~0.38s 量级），逐批损失 48 个、第 1 批 26.8809 → 末批 18.8197，首末 epoch 均值 24.3028 → 18.4932；真实图取证：训练划分前 8 个样本的输入都不等于占位噪声公式（8/8），即输入来自真实 jpg 而非占位噪声 |
+
+真实数据集取证的补充口径：`DetectDataset` 在图像缺失时退化为确定性占位噪声，故用例用
+`generate_placeholder` 的同一公式对输入做反证（真实图像不可能逐元素等于该公式），以此证明
+「用的是真实图像」，而不是只看目录存在。
+
+### 13.9 训练产物的 ONNX 出口（save_onnx，T5-B）
+
+`Trainer::save_onnx(path, opts, report)`（include/AI/neural_network/v3/train/trainer.h）把
+**当前参数（训练后权重）** + 装配期同一份结构 IR 导出为标准 ONNX（opset 13）：
+
+| 项 | 口径 |
+|----|------|
+| 结构来源 | 装配期在 `compile_train` 之前留存的同一份 IR（`export_ir_`）：已含 det 任务 head spec 与图输入形状 `{1,3,img,img}`；`lower_json_config` 已 canonicalize，导出端再 canonicalize 一次（幂等） |
+| 权重来源 | 训练计划的算子表（只取前向节点，损失节点没有算子实例也不进产物图）：`parameters()` 按算子原序，复合算子内部的 BN running 统计按递归出现序另存（与 `frontend.h` 的 `NodeWeights` 契约同源） |
+| 调用方填项 | `OnnxExportOptions::input_dims`（按训练画布，含 batch 维）/ `rule_set_version` / `bitmap_version` / `bitmap_hash`：都取编译结果，本类不编造 |
+| 产物 | 单个 `.onnx`（标准域，自定义域节点恒 0）；**不含 `_config.json`**（v3 弃用），`class_name.txt` 由调用方按 `dataset.class_names()` 落盘 |
+| 错误码 | `V3TR1027`（见 §13.7），底层 `V3C*` 消息带在括号里 |
+
+取证：`tests/ai/neural_network/v3/test_trainer_onnx_export.cpp`（2 用例，注册 CTest
+`test_trainer_onnx_export`）。合成 CBS 小网（画布 64、stride 4/8/16、nc=2、reg_max=16）+
+合成数据集 `max_train_samples=8`、batch=4 跑 1 epoch（train_loss=25.0118，batches=2、
+steps=2）⇒ 产物 `<name>.onnx` 21667 B，目录清单只有 `class_name.txt` 与 `<name>.onnx`
+（**无 `_config.json`**），report `nodes=37 initializers=41 elements=3902 outputs=1
+custom_nodes=0`；`lower_onnx_file → compile → bind_frontend_weights` 回读后前向与训练
+计划（同权重、eval 语义：参考臂先把计划算子置 eval，BN 用训练后的 running 统计）逐位
+相同：`len=22176`、`max_abs=0`。写盘失败路径（父路径是普通文件）确定性返回 `V3TR1027`
+（内含 `V3C1033`）。
+### 13.10 训练路径性能调试层与自产模型闭环（T6）
+
+**调试层（train_profile）**：与推理调试层共用编译期开关 `MYLIB_V3_PROFILE`，但产物独立
+（`v3_train_profile.csv` / `v3_train_profile_stages.csv` / `v3_train_profile.json`，
+schema `v3-train-profile/1`），**不改推理 13 字段 schema**。阶段口径：`data` / `forward` /
+`loss` / `backward` / `step`；逐前向与逐反向节点各一行（`wall_ms` / `concurrency` /
+`tasks` / `grad_bytes`），排序为 step → phase → node。插桩点见
+src/AI/neural_network/v3/train/trainer.cpp 与 src/AI/neural_network/v3/run/train_session.cpp。
+完整字段表、开关方式、关闭态零开销检索口径与 ctest 门见
+[executor.md](./executor.md) §10.4。
+
+**取数口径**：性能基线必须在**关闭构型**（Release 缺省）测；开态插桩每节点两次加锁 +
+一次堆分配，只用于阶段/热点归因。训练基线的三臂协议（数据集取样、batch、seed、epochs、
+3 次重复）固定在 T6 检查点里，T7/T8 沿用同一口径，否则前后读数不可比。
+
+**自产模型闭环（D 项证据）**：用 v3 训练体（`v3::train::Trainer`，真实 det 数据集
+train 划分前 4 张、画布 640、batch 2、1 epoch、lr=0.02）训练一个标准 stride 8/16/32 的
+CBS + detect_head 小网，`Trainer::save_onnx` 导出到
+`examples/model/res/models/t6-selfprod/`：目录清单只有 `class_name.txt` 与
+`t6-selfprod.onnx`（24599 B，**无 `_config.json`**），report
+`nodes=41 initializers=47 elements=4518 custom_nodes=0`。再用交付程序端到端加载：
+
+    build\bin\Release\model\model.exe --infer --engine v3 --model t6-selfprod --camera 9
+
+关键日志行：入口判定 `onnx`（ONNX 存在且无 `_config.json` ⇒ ONNX 主路径）、
+源图节点 41 / 被规则消费 41 / 未识别 0、`IR nodes=16 outputs=1`、权重回填
+`nodes_bound=6 tensors=32 elems=4422 bn_running=5`、帧 `submitted=3 completed=3
+delivered=3 failed=0`、校验和 `0x10721701973643881802`（3 帧，无后处理失败）。
+这是「v3 训练产物可被 v3 推理原生加载并出结果」的唯一自产证据（office 是外部 PyTorch 件、
+office-old 是旧自定义域件，均不能代替）。
+
+**易错点（画布与 stride 必须与推理端一致）**：
+
+- 训练/导出的画布必须与推理端强制的输入画布一致（examples/model 的 v3 推理路径按
+  640 输入）：用 64 训练再导出时，det 布局按 64 推导，640 运行期输出元素数放大 100 倍，
+  后处理会确定性失败 `V3P1001`。
+- det 头的 `strides` 必须用标准 8/16/32：非标准（如 4/8/16）的 scale_sizes 不随 ONNX
+  往返——回读后按标准 stride 重算，后处理同样报 `V3P1001`。该缺口登记给 T7（ONNX 侧
+  带出 det 布局元数据），本轮不修。
+
+### 13.11 CPU 热点修复：BN 反向 O(C·E) → O(E)（T7，2026-12-13）
+
+**热点来源**：真网 profile 的算子键口径里 `batch_norm` 反向 49.98 s（896 行、均 55.78 ms）单独成项，但它只是「独立 BN 节点」；c2f 内部每节点还挂 4–6 个 BN、sppf 有 2 个。T7 用 7 个独立 BN 节点反解出 BN 反向的成本模型（k = 0.673 ns/(C·E) 迭代，0.650–0.731，相对极差 12%；判据：5 个 C·E 相同而 E 差 4 倍的节点实测耗时相同 68.16–76.70 ms）外推内部项 ⇒ **BN 反向合计约 251 s，占 epoch 约 59%**，是本变体最大的单项。病根只在 `BatchNormOperator::backward` 的 **dx 段**：外层按通道、内层把整张量重扫一遍并带 `(idx / spatial) % C` 两次整数除余 ⇒ O(C·E)；**统计段（dgamma/dbeta 累加）改前本来就是单趟 O(E)**（全局 idx 一次走完，只是每元素也带那两次整数除/取模），不是病根（[batch_norm_operator.md](../operators/batch_norm_operator.md) §5.8 的形态对照为准）。
+
+**改法（只改循环结构）**：单趟遍历 + 每通道累加器；见 [batch_norm_operator.md](../operators/batch_norm_operator.md) §5.8。位级不变量：同一通道内部元素的浮点求和顺序与改前逐次相同 ⇒ dbeta/dgamma 逐位不变；dx 逐元素无归约 ⇒ 顺序无关。共享算子改动 ⇒ v1 训练同受益（v1 回归见下）。
+
+**读数（T6 协议：数据集 weeds-and-crop-detection-v20v1iyolov8、train 前 128 张、640、batch=4、seed=42、1 epoch、yolov8n 预设、operator_fusion=false、detect_head nc=2；命令见下）**：
+
+| 臂 | 改前 | 改后 | 变化 |
+|---|---|---|---|
+| v3 CPU（三次） | 中位 **436.732 s** | 158.419 / 155.834 / 154.078 s，中位 **155.834 s**（极差 4.341 s = 2.78%） | **−280.898 s（−64.32%）** |
+| v3 CPU ms/图 | 3414.16（T6 实现轮实测；按中位折算 3412.0） | 1237.65 / 1217.45 / 1203.74，中位 **1217.45** | −64.3% |
+| v3 loss | 36.2248（三次恒等） | 36.2248（三次恒等） | 打印 6 位一致；逐位结论来自求和序推导（见下） |
+| v1 CPU（一次，v1 冻结 shuffle=true） | 中位 **371.393 s** / 2909.49 ms 图 / loss 36.0795 | **105.015 s / 820.43 ms 图 / loss 36.0795** | **−266.378 s（−71.72%）**，loss 打印 6 位一致 |
+| 真网 profile epoch | 424.265 s | 152.411 s | −64.08% |
+| 真网 profile train_loss | 36.2248 | 36.2248 | 打印 6 位一致；逐位结论来自求和序推导 |
+
+> 上表两处 loss 列的**证据强度**如实登记：loss 打印默认 6 位有效数字，故「36.2248 不变」只到 6 位；
+> 逐位结论来自**求和序推导**（改前统计段是全局 idx 递增的单趟累加，改后同一通道仍按全局 idx 递增
+> 到达 ⇒ dbeta/dgamma 的浮点归约顺序不变；dx 每元素只写一次、无归约 ⇒ 遍历序无关）。BN 反向没有
+> 独立的哈希探针，严格字节级证据仍缺。
+
+**v1 逐算子反向（旧值 → 新值；取自 v1 自己的 `[t4-attr]` 归因行，同协议单次读数）**：
+
+| 段 | 改前（epoch 361.673 s 窗口） | 改后（epoch 105.015 s 窗口） | 变化 |
+|---|---:|---:|---:|
+| `bwd_cpu_multi_sum_ms`（反向多输出合计） | 284500 | 40540 | −85.7% |
+| `bwd_cpu_multi_batch_norm` | 49965 | 1575 | **−96.85%** |
+| `bwd_cpu_multi_c2f` | 212239 | 28044 | −86.8% |
+| `bwd_cpu_multi_sppf` | 11638 | 745 | −93.6% |
+| `bwd_cpu_multi_conv2d` | 9679 | 9082 | −6.2% |
+| `t4dh_branch_bwd`（detect_head 分支反向） | 24248 | 8017 | −66.9% |
+| `bwd_cpu_multi_silu` / `concat` / `upsample` | 708 / 142 / 97 | 793 / 158 / 99 | 噪声级（绝对值 ≤ 108 ms） |
+
+v1 的 batch_norm 反向段是同一共享算子的直接调用（−96.85%），c2f/sppf 的塌陷幅度与 v3 同源（内部 BN 减少）；conv2d 几乎不动（−6.2%）正是「只有 BN 被改」的反证。这是「旧值 → 新值」登记的共享算子侧口径。
+
+**阶段与算子归因（真网 profile；改前 = T6 质量轮 CSV，改后 = T7 CSV，同一聚合脚本 `build/t7_bn/aggregate_profile.py` 同口径）**：
+
+| 项 | 改前 | 改后 | 变化 |
+|---|---:|---:|---:|
+| backward 阶段占五阶段合计 | **86.21%**（365603.226 ms） | **64.37%**（98005.480 ms） | −73.19% |
+| backward batch_norm（独立 896 行） | 49980.089 ms，均 55.781 | 1365.288 ms，均 1.524 | **−97.27%** |
+| backward c2f（1024 行，含内部 BN） | 230199.789 ms | 41259.595 ms | −82.08% |
+| backward sppf（128 行，含 2 个内部 BN） | 12306.463 ms | 1079.712 ms | −91.23% |
+| forward 阶段占五阶段合计 | 13.19%（55943.798 ms） | 34.11%（51931.662 ms） | 份额上升（分母塌，非前向变慢：绝对 −7.17%） |
+
+**归因复算**：独立 BN 节点 −48.62 s + c2f 内部 −188.94 s + sppf 内部 −11.23 s = **约 248.7 s**，与此前模型外推的 251 s 差 1%（c2f 188.94 vs 189.7、sppf 11.23 vs 11.3）⇒ 加性检验闭合。占改前 epoch 436.732 s 的 **56.9%**，占本次 v3 总降幅 280.898 s 的 **88.5%**。把 280.898 s 拆干净：backward 阶段内降 267.598 s（其中 BN 248.782 s、非 BN 18.816 s——detect_head 17.049 s 与 conv2d 1.566 s 等）+ forward 阶段降 4.012 s + data/其他 0.24 s + **9.04 s 属两套测量语境差**（bench 三次中位 vs profile 单次；T6 质量轮已记录同窗口关态复跑比历史中位快 2.9–4.3%）。detect_head 的 17.0 s 也在复合算子内部，是否含 BN 未单独取证（该头内部无 BN 探针），故**未计入**上面的 BN 归因。口径注记（唯一定义处）：上面这两个数都是**下滑量**（C1 落在该算子反向上的减少额），不是该算子反向的剩余成本——剩下的 conv2d 反向成本见 §13.12.5 的实测（膨胀窗口 15.408 s）。
+
+**命令（关闭构型 = Release 缺省；读数口径见 §13.10）**：
+
+    build\tests\Release\neural_network\bench_train_baseline.exe v3cpu 3
+    build\tests\Release\neural_network\bench_train_baseline.exe v1cpu 1
+    build\tests\Release\neural_network\test_v3_train_profile.exe --real-dataset build\t7_bn\realnet
+    python build\t7_bn\aggregate_profile.py build/t7_bn/realnet build/t7_bn/realnet_run.log
+
+**回归与位级门（同轮）**：10 个锚定 ctest 全绿（含 `test_v3_train_profile` ON/OFF 指纹 `13099571715898345582`，= 改前基线；但该合成小网不含 BN，指纹是链接级证据，BN 位级由上面的 train_loss 承担）；v1 功能回归 `test_dag_trainer` / `test_yolov8_e2e` / `test_checkpoint` / `test_model_manager` 中仅 `test_dag_trainer` 的 1 例既有红（`run_injects_assigner_only_when_explicit`，与 BN 无关的分配器注入断言），无新增红。
+
+**未修（登记）**：
+
+- `sync_cpu_backward_cache_from_gpu` 末尾重建 `cached_xhat_` 的同款 O(C·E) 过滤（batch_norm_operator.cpp 约 :1318-1347）只在 GPU 反向回退到 CPU 时走，不在 CPU 训练热路径 ⇒ **T8**（GPU 回退路径同款清理）。
+- BN 训练态前向的均值/方差两趟（约 :258-267，O(E) 带整除，非 C× 冗余）、c2f 反向整张量深拷贝链、conv 反向 4 趟标量遍历、detect_head 反向并行粒度：均在 T7 候选表里，本轮按「一次只改第一热点」未动。
+
+
+### 13.12 C1 后的重新取证与 C2 池/调度配方结论（T7 第二波，2026-12-13）
+
+> 前情：C1（BN 反向 O(C·E) → O(E)，见 §13.11）把 v3 CPU 中位从 436.732 s 压到 155.834 s。本节是「C1 之后热点构成已变」的重新取证，以及 T7 候选表里池/调度配方（C2）与残余候选（C3-C6）的逐项闭环。全部读数与脚本留档 build\t7_c2\。
+
+#### 13.12.1 新热点表（真网协议，口径与 §13.10 / §13.11 逐项相同）
+
+协议不变：weeds-and-crop-detection-v20v1iyolov8、train 前 128 张、640、batch=4、seed=42、1 epoch、yolov8n 预设、operator_fusion=false、detect_head nc=2。下表取「生产池口径 + 未初始化 CPUDispatch」（见 13.12.2，本轮采用的配方）的一次真网 profile：epoch_s=187.808、ms/图=1467.25、train_loss=36.2248（= 改前基线，位级未变）、node_rows=9472、stage_total=187627.068 ms。
+
+| stage | total_ms | 占五阶段合计 | ms/图 |
+|---|---:|---:|---:|
+| data | 1174.634 | 0.63% | 9.18 |
+| forward | 62982.780 | 33.57% | 492.05 |
+| loss | 1790.798 | 0.95% | 13.99 |
+| backward | 121463.674 | 64.74% | 948.93 |
+| step | 215.183 | 0.11% | 1.68 |
+
+算子键（分母 = 全部节点 wall 178124.720 ms；fwd/bwd 列出单次均值）：
+
+| op_key | nodes | total_ms | 占比 | fwd_ms | fwd 均 | bwd_ms | bwd 均 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| c2f | 2048 | 85042.082 | 47.74% | 32892.275 | 32.12 | 52149.807 | 50.93 |
+| detect_head | 256 | 58818.512 | 33.02% | 14067.770 | 109.90 | 44750.742 | 349.62 |
+| conv2d | 1792 | 21427.927 | 12.03% | 6019.731 | 6.72 | 15408.196 | 17.20 |
+| batch_norm | 1792 | 5279.157 | 2.96% | 3779.356 | 4.22 | 1499.801 | 1.67 |
+| sppf | 256 | 2991.843 | 1.68% | 1271.842 | 9.94 | 1720.001 | 13.44 |
+| silu | 1792 | 2988.511 | 1.68% | 2003.124 | 2.24 | 985.387 | 1.10 |
+| concat | 1024 | 963.773 | 0.54% | 416.029 | 0.81 | 547.744 | 1.07 |
+| upsample | 512 | 612.916 | 0.34% | 450.416 | 1.76 | 162.500 | 0.63 |
+
+> **本表必须在窗口口径下读**（否则会把膨胀的绝对值当成本轮成本）：该窗口内同机其他进程平均占
+> **1.7–4.0 个核**（2 s 采样，峰值 4.73 核），绝对墙钟相对 §13.11 的 152.411 s 干净窗口膨胀约
+> **1.23 倍** ⇒ 表中每一行的 total_ms/fwd_ms/bwd_ms 都是被抬高的绝对值，**只能在同一窗口内做
+> 前后成对比较，不可与干净窗口相减或相除**。其中 `detect_head` 的反向绝对值（44750.742 ms）
+> 正是被这一窗口抬高的那一侧：T7 质量轮同协议干净窗实测 det 反向 37.004–37.502 s，量级吻合
+> 1.23 倍膨胀；占比重算不受影响（占比与排序在窗口内稳定，见下方「窗口污染登记」）。
+
+分阶段占比：forward 阶段（分母 60900.544 ms）c2f 54.01%、detect_head 23.10%、conv2d 9.88%、batch_norm 6.21%；backward 阶段（分母 117224.177 ms）c2f 44.49%、detect_head 38.18%、conv2d 13.14%、sppf 1.47%、batch_norm 1.28%。节点前三（合并壁钟）n36 detect_head 33.02%、n06 c2f 9.96%、n10 c2f 9.15%；反向节点前三 n36 38.18%、n06 8.88%、n10 8.77%。
+
+与 §13.11 的 C1 后读数对照：BN 反向 51479.182 → 1499.801 ms（同口径 −97.1%，与 §13.11 的 −97.27% 一致）；c2f+detect_head 合计 80.76%，仍是全部热点的绝对主体。
+
+**窗口污染登记（重要）**：本轮读数窗口被同机其他会话的构建与测试占用——四个 A/B 臂的 2 s 采样显示「其他进程」平均占 2.8-4.0 个核（整机 7.8-9.0 核，含本臂），使绝对墙钟相对 §13.11 的 152.411 s 干净窗口膨胀约 1.23 倍。占比与排序稳定（c2f 47.74% vs 46.66%、detect_head 33.02% vs 34.17%），故**排序可用、绝对值不可跨窗口比**；本节所有前后对比都在同一窗口内成对取得。
+
+#### 13.12.2 生产配方 vs 测量配方（C2 的真实内容）
+
+- **生产池配方**：examples/model/main.cpp:35-38 在进程启动时 `pool.init()`（无参）⇒ 核心线程 = `default_core_threads()` = `runtime::device::logical_thread_count()`（include/runtime/thread_pool.hpp:29-40、107-110；本机 32），最大线程数 = 2 × 核心 = 64（src/runtime/thread_pool.cpp:630-634），亲和性默认开启（thread_pool.hpp:104-110）。
+- **同一进程只有一个池、只 init 一次**（`thread::get_pool()` 是 `runtime::get_pool()` 单例；thread_pool.cpp:600-603 重复 init 直接抛异常）⇒ 交付程序里 v1 与 v3 共用 main 建的那个池。v1 的 DagBuilder 路径（src/AI/neural_network/runtime/dag_builder.cpp:651 → `RuntimeScheduler::init` → runtime_scheduler.cpp:61-74）在池已初始化时只是**复用**，不改宽度。
+- **结论 1（测量假象）**：T6/T7 基线里「v3 臂 16/32、v1 臂 32/64」不是生产差异，而是 bench/profile 自定的测量配方（旧 `ensure_pool()` 取 `hardware_concurrency()/2`）。本轮把 tests/ai/neural_network/v3/bench_train_baseline.cpp 与 test_v3_train_profile.cpp 的 `ensure_pool()` 改为无参 `pool.init()`，与交付程序逐字同源。
+- **结论 2（真实差异）**：`CPUDispatch::init()` 在**生产代码**里唯一调用点是 src/AI/neural_network/runtime/runtime_scheduler.cpp:77，只有走 DagBuilder 的 v1 会到达（**测试另有 4 处**调用点：test_gemm.cpp:31 / test_gemm_mt.cpp:110 / test_gemm_f16.cpp:120 / test_conv2d_half_cache.cpp:63，故不能写成「全仓唯一」）；v3 训练路径（examples/model/train/train_v3.cpp → v3::train::Trainer → TrainSession）不经 RuntimeScheduler ⇒ **生产 v3 训练确实缺 CPUDispatch 初始化**（gemm 的 micro 块取 AUTO=1、gemm.cpp:477-488 的 AVX-512 原生内核不可用）。
+
+#### 13.12.3 A/B 分离（同一二进制族、顺序窗口，各 1 次）
+
+| 臂 | 池 | CPUDispatch | epoch_s | ms/图 | loss | 窗口内其他进程均核 |
+|---|---|---|---:|---:|---:|---:|
+| A 现状（T6 口径） | 16/32 | 未初始化 | 194.83 | 1522.11 | 36.2248 | 3.64 |
+| B2 只对齐池（**本轮采用**） | 32/64 | 未初始化 | 181.51 | 1418.02 | 36.2248 | 2.81 |
+| B 生产池 + 补 CPUDispatch（不采用） | 32/64 | AVX-512 / 64B 对齐 | 163.32 | 1275.96 | **36.747** | 4.01 |
+| v1cpu 同窗口参照 | 32/64 | 有（经 dag_builder） | 126.50 | 988.32 | 36.0795 | 3.54 |
+
+> **本表口径限制（必读）**：**每臂只有 1 次读数**，且 B 臂**未做单变量隔离** —— 它同时改了
+> 「池 32/64」与「补 CPUDispatch」两件事，所以 B 的 −10% 不能归给 CPUDispatch 一项；同理 A→B2
+> 的 −6.8% 也只在这个顺序窗口内成立（A 与 B2 的背景负载分别 3.64 / 2.81 核，未交替复跑）。
+> **干净的单变量 A/B（无 init vs +init，其余全同；同窗交替 A,B,A,B,A,B 各 3 次；≥3 epoch
+> loss 曲线）已列入 T8 的裁定项**，在给出该结果之前本节只作为方向性证据，不作定论。
+
+#### 13.12.4 采用哪个配方及理由
+
+采用 **池 32/64 + 不初始化 CPUDispatch**（B2）：
+
+1. 位级：B2 的 train_loss 仍是 36.2248（真网单次）与三次 bench 同值，合成门指纹 `13099571715898345582` 不变；而 B（补 CPUDispatch）实测 train_loss 变成 36.747 —— 同池 32/64 下唯一差异就是 `CPUDispatch::init()`，说明 AVX-512 实现选路**改变了数值路径**（不是位级等价），直接作废本谱系已登记的 v3 loss 基线。
+2. 速度：B2 相对 A 是 −6.8%（194.83 → 181.51 s），但它只是把「测量配方」改成生产口径，**生产侧本来就是这个口径 ⇒ C2 对生产速度的真实收益为 0**，这一项的价值是让跨轮读数可比。
+3. CPUDispatch 的 −10%（181.51 → 163.32 s）看起来可观，但它与 loss 改变捆绑，且两臂窗口背景负载差 1.2 核 ⇒ 本轮不作采纳结论，登记为**待裁定项**：要么把 v3 的 loss 基线/质量门改成「CPUDispatch 开」的路径并整体重跑，要么长期接受 v1 有、v3 无这条执行面配方差异（本轮选择后者，一致性让位于位级基线）。
+
+#### 13.12.5 残余候选逐项闭环
+
+- **C5 c2f 反向深拷贝链 + sanitize 全扫：不修（量化否掉；本项量级为外推/待验，见下）**。c2f 反向 grad_bytes 合计 1.966 GB/128 图（15.4 MB/图，占全部 9.65 GB 的 20.4%）；该链最多把这份量复制 2-3 倍（`g`、`chunk`、逐 bottleneck 的 `g_residual`、`add` 新张量、`cat`）⇒ ≤6 GB/epoch，按 8-10 GB/s 内存带宽折算 **0.6-0.75 s/epoch（<0.5%）**（原写「≤0.1 s」是算术错，6 GB ÷ 8-10 GB/s 差 6-7.5 倍；结论仍不变）。不是热点，不做。
+- **外推/待验标签**：C3（conv 反向四趟遍历的 62-104 s → 上限 ≤2%）、C4（会话层梯度拷贝 1-1.5%）、C5（如上 0.6-0.75 s）三项的**时间量级都是按假设带宽/命中律外推出来的，没有单变量 A/B 实测**，只能当「不够格进本轮」的排序依据，不能当已证收益引用；C3 的「≤2%」已被本轮 profile 的 conv 反向实测（15.408 s，膨胀窗口）反证为高估侧，其余两项未复测。
+- **C6 detect_head 反向并行粒度：不修，留 T8**。三条理由叠加：①现有「6 链投池」已是反向唯一的并行入口，链内 gemm 被 `in_pool_task` 压成单线程是 gemm.cpp:308-316 有意规避「池任务内再提交并同步等待」的过载/死锁面；②若改成「链串行 + 链内 gemm_mt」，收益受 M 维约束——该头的 reg 末层 M=4*reg_max=64、cls 末层 M=nc=2、中间层 16-64，而 gemm_mt 只沿 M 行切块（gemm.cpp:325-343）⇒ 并行宽度最多十几路，与现有 6 路同数量级；③本函数是 v1 唯一的反向并行来源（v1 也由主线程调用它），改动会同时改掉 v1 的反向执行面，而本轮窗口被外部负载污染，不支撑 3-6% 级改动的可信前后对比。⇒ 收益无证据、风险不可控。
+- **C3 conv 反向四趟标量遍历：移出 T7**。第一波模型（build\t7_diag\conv_traversal.txt）给 62-104 s/epoch，但本轮 profile 实测「独立 conv2d 反向」只有 15.408 s（膨胀窗口；按 1.23 倍折算 ≈12.5 s），即四趟遍历 + gemm 合计都只有这个量级 ⇒ 模型按 1.2-2.0 ns/元素 的假设高估 3-8 倍，C3 的可优化上限按同比例 ≤2%，不够格进本轮（风险中、窗口不支撑）。§13.11 那两个「1.566 s / 17.049 s 是下滑量而非剩余成本」的口径更正已并入 §13.11 的归因复算段（单一处定义），此处不再重复。
+- **C4 v3 会话层梯度拷贝：不动**（1-1.5% 量级，且属会话层，建议与 T8 的 GPU 边界搬运一并评估）。
+
+**命令（同 13.12 窗口；脚本与产物全部在 build\t7_c2\）**：
+
+    build\tests\Release\neural_network\bench_train_baseline.exe v3cpu 1
+    build\tests\Release\neural_network\bench_train_baseline.exe v1cpu 1
+    build\tests\Release\neural_network\test_v3_train_profile.exe --real-dataset build\t7_c2\realnet_b2
+    python build\t7_c2\agg_t7c2.py build\t7_c2\realnet_b2 build\t7_c2\realnet_b2_run.log
+
+**回归与位级门（同轮）**：10 个锚定 ctest 全绿（2.94 s 级），`test_v3_train_profile` ON/OFF 两份 exe 均打印 `outputs fnv1a64=13099571715898345582`（= 基线，未变）；v1 功能回归 `test_checkpoint` / `test_yolov8_e2e` / `test_model_manager` 全 Passed，`test_dag_trainer` 11 例 10 过 1 红且红例仍是既有的 `run_injects_assigner_only_when_explicit`（分配器注入语义，不属本谱系）；v1 loss 36.0795、v3 loss 36.2248 均未变。
+
+**本轮改动面**：只有 `ensure_pool()` 的两处测量口径（bench_train_baseline.cpp、test_v3_train_profile.cpp）——生产代码零改动（补 CPUDispatch 的改动已在实测 loss 变化后撤回）。
+
+### 13.13 训练执行体的计算设备（DX12 一期，T8 2026-12-13）
+
+> 本节只登记**拿到硬证据的部分**与**没通过的部分**。结论先行：前向的 DX12 路由已可用并与 CPU 前向
+> 数值等价（det 输出 max_abs 1.06e-06、max_rel 3.9e-04）；**反向的「算子级 GPU 反向 + CPU 边界」形态
+> 在复合算子（c2f/sppf/detect_head）上数值错误**（同窗口 loss 91.10 vs CPU 36.2248，并伴随 c2f 的
+> NaN 梯度告警）⇒ 本阶段 DX12 训练**不可用于生产**，只作为设备/路由/证据链的可运行形态。
+
+#### 13.13.1 设备选项与证据行
+
+- 选项落点：`train::TrainOptions::device`（已有字段，复用 `compute::compute_device`，缺省 CPU）→
+  `TrainerOptions` 新增 `gpu_diag_csv`（空 = 不写）。CPU 缺省路径与改前**位级相同**（见 13.13.4 的
+  指纹与 10 锚定）。
+- 设备建立（`TrainSession::set_device`）：`rhi::force_register_all()` → 已初始化则复用 → 否则
+  `compute_context::initialize(directx12)` → **硬校验后端必须真为 directx12**（GL 回退不算）→ 建逐节点
+  路由 → 逐算子 `set_compute_device` → 权重编译期一次驻留（`warm_prologue_params`）。失败给确定性错误码
+  `V3TR1016`，不回退当 GPU 报数 —— 这正是 v1 `dag_trainer.cpp:707` 只看枚举留下的那个洞，v3 侧显式补上。
+- 证据行（`[gpu-evidence]` 前缀，两条）：
+
+      [gpu-evidence] backend=directx12 device=non-null device_name="NVIDIA GeForce RTX 5060 Laptop GPU" plan_gpu_nodes=37 plan_cpu_nodes=0
+      [gpu-evidence] device_summary=backend=directx12 adapter="NVIDIA GeForce RTX 5060 Laptop GPU" cached_adapter="NVIDIA GeForce RTX 5060 Laptop GPU" feature_level=122 compute_queue=1 ssbo=1099511627775
+
+#### 13.13.2 前向路由与计数（本机实测）
+
+逐节点路由判据（本类自建，形制与 `compile::build_gpu_device_plan` 一致；不引跨库依赖）：编译期后端为
+`dx12` + 算子有 GPU 入口（`supports_gpu()` 且是多继承的 `GpuOperator`）⇒ dx12，否则 CPU 并记原因
+（`plan_backend=…` / `no_gpu_entry`）。前向走 `forward_device` / `forward_multi_device`（按输入数分流），
+成功后**立刻下载一份 CPU 镜像**写回值槽（训练的 CPU 边界：损失、反向与 CPU 消费者都读它），GPU 槽保留
+共享缓冲供后层零传输复用。
+
+真网协议（128 图/640/batch=4/seed=42/1 epoch/yolov8n/nc=2）一行的路由计数：
+
+      [v3-gpu-evidence] device=directx12 requested=RHI plan_gpu=37 plan_cpu=0 fwd_gpu=37 fwd_plan_cpu=0 fwd_operator_cpu=0 fwd_gpu_failed=0 bwd_gpu=23 bwd_cpu=14 bwd_no_gpu_impl=5 bwd_plan_cpu=0 bwd_gpu_failed=9 bwd_sync_failed=0 up_bytes=6768266904 down_bytes=35245424640 param_resync=32/386102016B
+
+读法：前向 37/37 全部由 GPU 产出（零回退）；反向 23 个节点由算子级 GPU 反向完成，14 个走 CPU（其中 5 个
+是算子没有算子级 GPU 反向入口的多输入节点，9 个是 c2f×8 + sppf×1 的「无 backward_gpu_impl」）；参数重传
+32 次（= 32 个优化器 step）×12.06 MB/次。传输量：上传 6.77 GB、下载 35.25 GB（**逐节点 eager CPU 镜像**
+的代价，见 13.13.5 的未完成项）。
+
+#### 13.13.3 前向数值等价（可发车的部分）
+
+`tests/ai/neural_network/v3/test_v3_train_gpu.cpp` 的 `dx12_forward_parity`：同一份计划（同一批算子实例、
+同一批 Parameter、确定性权重初始化）、同一输入，先 CPU 前向再让另一会话切 RHI 前向，比较 det 输出：
+
+| 项 | 读数 |
+|---|---|
+| 画布 / 节点数 | 64 / 37（节点集与 640 相同） |
+| det 输出元素 | 5544 |
+| max_abs | 1.05798e-06 |
+| max_rel | 3.90041e-04 |
+| NaN / 形状不符 | 0 / 0 |
+
+#### 13.13.4 同窗口三臂读数（协议同上；**每臂 1 次**，窗口内其他进程负载未采样 ⇒ 绝对值只作同窗对照）
+
+| 臂 | epoch_s | ms/图 | loss | c2f NaN 梯度告警 |
+|---|---:|---:|---:|---|
+| v3 CPU（本轮同窗） | 195.645 | 1528.47 | **36.2248** | 无 |
+| v3 DX12（本轮同窗） | 195.636 | 1528.40 | **91.1043** | 有（409600 个/次） |
+| v3 DX12 + `MYLIB_V3_TRAIN_GPU_BWD=0`（反向全 CPU） | 200.354 | 1565.27 | **92.0197** | 有（8 次，204800/409600） |
+| v1 DX12（T6 既有证据，**不同窗口**） | 51.1 | — | 36.0795 | — |
+
+结论：**v3 DX12 与 v3 CPU 同速**（195.636 vs 195.645 s，差 9 ms 属噪声）⇒ 本期**没有任何可宣称的加速**。
+关掉算子级 GPU 反向（反向全走 CPU 边界）后 loss 仍是 92.02 ⇒ 偏差不在 GPU 反向核，而在「GPU 前向 + CPU
+反向」这条链的 CPU 反向缓存上（c2f/sppf/detect_head 的 `sync_cpu_backward_cache_from_gpu` 报成功但重建的
+统计不可用）。v1 DX12 的 51.1 s 是**不同窗口**的既有读数，不可与本表相减。
+
+#### 13.13.5 独立产物与开关
+
+- 调试层产物：`TrainerOptions::gpu_diag_csv`（示例 `build/t8_gpu/v3_train_gpu_bench_v3dx12.csv`）。与训练
+  profile 的三份产物**不共用文件、不共用表头**（profile schema 冻结不动）。列：`kind,node,name,op_key,
+  exec_backend,reason`（`kind=fwd|bwd|stat`；stat 段给 20 个计数/字节/设备字段）。`TrainSession` 析构时
+  若设了路径会再写一次（幂等覆盖）。
+- 环境开关：`MYLIB_V3_TRAIN_GPU_BWD=0` ⇒ 反向整段回 CPU 边界（其余不变），用于 A/B 归因；只认 `0`/`1`。
+
+#### 13.13.6 未完成（下一轮）
+
+1. **CPU 边界反向的复合算子数值错误**（本节的主阻塞项）：c2f/sppf/detect_head 走 `run_gpu_backward` 失败 →
+   `sync_cpu_backward_cache_from_gpu` → CPU backward 后，梯度含 NaN（c2f 的 `sanitize_grad` 告警）且 loss
+   91-92 而非 36.2248。修法候选：① 这些算子改走 `backward_gpu_tensor` 常驻反向（v1 训练实际走的就是这条，
+   需要 GPU 梯度路由器 + `add_gpu` 累加，属后续阶段）；② 或补一个「GPU 前向后重建 CPU 反向缓存」的对拍
+   用例把 BN/conv 的缓存逐项与 CPU 前向对拍，定位是哪一层缓存错。
+2. **传输量**：逐节点 eager CPU 镜像 = 35.25 GB/epoch 下载；惰性镜像 + 边界按需物化可显著减少，但需要与
+   CPU 反向缓存的重建一起设计（否则就是本条 1 的同一片区域）。
+3. **fp16**：本阶段明确不做。命令批（每帧一次批）也未接：现为逐 dispatch 提交，故每节点后读回参数梯度。
+4. 调试层 GPU 侧时间轴（`rhi::debug::perf_timeline`）未挂接到训练路径；本轮产物只到「路由 + 计数 +
+   字节」粒度。
+5. **T7 带入的裁定项（仍未做）**：`CPUDispatch::init()` 的干净单变量 A/B —— 两臂 = 池 32/64 下
+   「无 init」vs「+init」，其余（seed/数据/batch/代码）全同；同窗交替 A,B,A,B,A,B 各 3 次、背景
+   other<0.5 核、2 s 采样留档、≥3 epoch loss 曲线。在给出该结果前 §13.12.3 的 −10%（连带 loss
+   36.2248→36.747 的位级影响）只能作方向性证据。
+
+#### 13.13.7 回归（同轮）
+
+- 10 个锚定 ctest **10/10 Passed**（3.79 s）；两 profile exe 指纹均 `13099571715898345582`（= 基线）、
+  `train_loss=23.6758` 未变。
+- 新增 `test_v3_train_gpu`（3 例）Passed：CPU 缺省零副作用 + 设备/路由/产物 + 前向 parity。
+- v1 冻结：`test_checkpoint` / `test_yolov8_e2e` / `test_model_manager` 全绿；`test_dag_trainer` 11 例
+  10 过 1 红，红例仍是既有的 `run_injects_assigner_only_when_explicit`（无新增红）；numstat 仍 7/1 与 29/22。
+- 推理台账：`test_plan_repro` 4/4，`plan_hash=dc1972e3b1876bbb` 未变。
+- 一处**既有用例口径变更**（必读）：`test_v3_trainer` 的 `error_paths_are_deterministic` 原断言
+  「device=RHI 必须报 `kErrTrainerConfig`」，而 T8 一期正是解除该限制的任务 ⇒ 该档改为「要么装配成功
+  （`device()==RHI` 且 `gpu_stats().device_ready`），要么给 `V3TR` 前缀的设备错误，绝不静默降级成 CPU」。
+
+#### 13.13.8 命令（关闭构型；产物在 build/t8_gpu/）
+
+    build\tests\Release\neural_network\bench_train_baseline.exe v3dx12 1
+    build\tests\Release\neural_network\bench_train_baseline.exe v3cpu 1
+    build\tests\Release\neural_network\test_v3_train_gpu.exe
+    set MYLIB_V3_TRAIN_GPU_BWD=0 && build\tests\Release\neural_network\bench_train_baseline.exe v3dx12 1
+
+---
+
+### 13.14 A1 批维栈化（CPU 批化 + 语义验收，T8-2/A1 2026-12-13）
+
+把 v3 训练从「逐样本前向/反向」改成「批维栈化前向/反向」：一个 batch=4 一次前向、一次反向，
+节点调用数由 128×37 降到 32×37。语义目标是「数学与今天等价、只是打包方式不同」。
+本节记录设计、支持集与回退、BN 口径、A/B 读数、R1 门改登记、内存峰值与未做项。
+
+#### 13.14.1 执行形态
+
+- 新增入口 `run::TrainSession::forward_batch(samples)`：N 个同形样本沿 dim0 栈成 `[N,C,H,W]`
+  注入图输入，跑一遍前向驱动；反向仍是一次 `backward()`，dPred 用栈化后的批梯度注入。
+- 新增 `Trainer` 批节拍：一批 N 个样本一次性取材 → 一次批前向 → 逐样本在批输出的切片上算
+  损失（`LossBridge::step_sample` 逐样本，不改）→ dPred 逐样本产出后沿 dim0 栈回 → 一次注入
+  → 一次批反向 → 批末一次优化器 step。
+- 梯度口径不变：`Parameter::grad` 由算子内部跨样本累加（`add_grad_inplace`），**不除 nb**，
+  与逐样本节拍完全同口径。故学习率标定（§13.3 的 `kSampleScopeLr`）无需重标。
+- A/B 开关 `MYLIB_V3_TRAIN_BATCH`（只认 0/1，缺省 1=批化；0=回到逐样本，即改动前行为）。
+  **每次读取 env**（不做 static 缓存），因为 A/B 归因要求同一进程内切档。
+  逐样本档的代码路径与改动前逐字相同（`Trainer::train_epoch` 里整段分支，不是只换前向）。
+
+#### 13.14.2 支持集与通用切片回退（白名单只由对拍证明）
+
+批能力不是二值开关，而是「算子键 → 允许的 n 集合」。判定口径：对给定 n，
+`N=n 一次调用` 与 `N=1 连续 n 次调用` 的输出必须**逐元素位级相同**（memcmp==0）。
+
+| 算子键 | 支持集 | 理由 |
+|--------|--------|------|
+| conv2d | {1,2,3,4,8} | forward/backward 都按 dim0 逐样本循环（im2col+GEMM 逐 n），权重梯度跨样本累加，累加链同序 |
+| silu | {1,2,3,4,8} | 逐元素映射，无归约、无跨样本耦合 |
+| upsample | {1,2,3,4,8} | nearest 逐元素复制，无归约 |
+| maxpool | {1,2,3,4,8} | argmax 逐 (n,c) 独立，无跨样本耦合 |
+| concat | {1,2,3,4,8} | 沿 dim!=0 拼接，dim0 是样本维，逐样本独立 |
+| batch_norm | 空集（恒回退） | 训练态统计是每通道跨 N×spatial 归约，N=n 会跨样本混合 ⇒ 与逐样本统计数值不同 |
+| c2f / sppf / detect_head | 空集（恒回退） | 内部含 BN 子算子（c2f 有 cv1/cv2/bottleneck 的 BN，sppf 有 cv1/cv2 的 BN，detect_head 的 branch_depth=3 分支含 BN），且整链缓存只保最近一次前向 |
+| 其它未登记键 | 空集（恒回退） | 未取证即回退，默认安全侧 |
+
+- **通用回退**：不在支持集的节点，把输入按 dim0 切成 N 份、逐份调用 `forward`/`forward_multi`、
+  把 N 份输出沿 dim0 栈回原值槽。切片/栈化对 NCHW 通用，不改任何算子。
+- **回退反向**：算子反向缓存只保最近一次前向，故回退节点在反向期按样本「回放该节点前向
+  → 反向」。回放会重复 BN 的 running EMA，故整段回放窗口前后对节点子树的 BN 做
+  统计+计数快照/还原，**净增 0 次 EMA**。
+- **回退非静默**：`batch_native_nodes` / `batch_fallback_nodes` 两个计数 + 逐节点
+  `batch_native`/`batch_n`/`batch_reason` + 支持集摘要 `batch_support_summary()`。
+  bench 每次运行打印 `[v3-batch-evidence]` 与 `[v3-batch-support]` 两行。
+- **n > 8 未取证**：本轮取证范围是 {1,2,3,4,8}。n>8 登记为未覆盖项，
+  **不写成「任意 n 都成立」**。N=4 只是 batch=4 协议下的一个点。
+
+#### 13.14.3 与方案 §6 T8-2 的字面差异（BN 不加算子模式分支）
+
+方案 §6 T8-2 的涉及范围写的是「operators/batch_norm_operator.*（新增按样本统计模式分支）」。
+**本轮未采纳这条字面写法**，改为一律走通用切片回退（n 次 N=1 调用）。理由：
+
+1. 通用回退已经达成完全相同的语义——BN 逐样本统计、running 更新次数与逐样本前向逐位一致
+   （实测见 §13.14.6 的 F4 断言：两档 bn_updates 均为 4），无需再给共享算子加第二条数值路径。
+2. 给共享算子加「按样本统计」模式分支，对数值零收益，却给 v1 冻结面（C1）增加风险：
+   BN 是 v1 训练与 v1/v2/v3 推理共用的算子，任何新分支都要在 v1 的整批语义上重新取证。
+3. 这是用户 2026-12-13 的明确裁决（原文：「BN 不加新算子模式分支」）。
+   差异由父会话记进方案 §7 偏差台账。
+
+#### 13.14.4 R1 门改登记
+
+原门「`forward_calls == 样本数`」改为「`forward_calls × batch_size == 样本数`」。
+改前一次前向吃一张图；批化后一次前向吃整个批，故次数落到 `样本数 / batch_size`，乘积恒等于样本数。
+
+阶段打点口径（`V3TPROF_STAGE` 的参数序是 calls, samples）：
+
+| 阶段 | calls | samples | 说明 |
+|------|-------|---------|------|
+| data | nb | nb | 逐样本取材，节拍不变 |
+| forward | 1 | nb | 一次批前向覆盖整批 |
+| loss | nb | nb | 损失仍逐样本在批输出切片上算 |
+| backward | 1 | nb | 一次批反向配一次批前向 |
+| step | 1 | nb | 批末一次优化器 step |
+
+同步改动的用例：`test_v3_train_profile.cpp`（阶段 calls/samples 与节点行数按批数）、
+`test_v3_trainer.cpp`（F4 用例的 `forward_calls` 断言改成乘积口径）、
+新增 `test_v3_train_batch.cpp`（多档 batch 的 R1 断言）。
+
+#### 13.14.5 判定矩阵（键 × n，实测数字）
+
+`build\tests\Release\neural_network\test_v3_train_batch.exe` 打印。前向（N=n 一次 vs N=1 n 次）：
+
+| 键 | n=1 | n=2 | n=3 | n=4 | n=8 |
+|----|-----|-----|-----|-----|-----|
+| conv2d | 0 | 0 | 0 | 0 | 0 |
+| silu | 0 | 0 | 0 | 0 | 0 |
+| upsample | 0 | 0 | 0 | 0 | 0 |
+| maxpool | 0 | 0 | 0 | 0 | 0 |
+| batch_norm（回退键，仅记录） | 0 | 512 | 768 | 1024 | 2048 |
+
+表内数字 = 逐元素 memcmp 不同的个数。支持集里的键全 0（位级相同）；
+batch_norm 是「若强行原生批执行」的差异量化证据（512/768/1024/2048 个元素不同，
+max_abs 0.0287/0.0467/0.0781/0.1191）——这正是它必须回退的数值依据。
+
+反向（n 份 N=1 反向累积的 Parameter::grad vs N=n 一次批反向）：
+
+| 键 | n=1 | n=2 | n=3 | n=4 | n=8 |
+|----|-----|-----|-----|-----|-----|
+| conv2d | 0 | 0 | 0 | 0 | 0 |
+| silu | 0 | 0 | 0 | 0 | 0 |
+| upsample | 0 | 0 | 0 | 0 | 0 |
+| maxpool | 0 | 0 | 0 | 0 | 0 |
+| batch_norm（回退键，仅记录） | 0 | 8 | 7 | 7 | 7 |
+
+conv2d 的反向在 n=1..8 全部位级相同，这就是「批维归约等价性」的直接证据。
+
+#### 13.14.6 BN running 更新次数（重新取证）
+
+`MYLIB_BN_HASH=1` 探针在 `test_v3_train_batch` 上实测：批化档与逐样本档都打印
+**46 条 `[bn-hash]` 行**。按用例边界归因，这 46 条全部来自两个算子级矩阵用例
+`forward_matrix_by_op_key_and_n`（23 条）与 `backward_matrix_by_op_key_and_n`（23 条），
+`trainer_batch_equals_per_sample` 贡献 0 条——即这些哈希来自算子级前向/反向矩阵，
+不是「同一个小网同一次 8 样本训练」。
+
+口径说明：`[bn-hash]` 是前向输出哈希探针（每次训练态 BN 前向一条），不是 EMA 计数本身；
+这 46 条只说明矩阵用例里的 BN 前向次数在两档相同，不能单独支撑 trainer 的真实训练口径。
+BN EMA 次数批化后不变的结论由 `test_v3_trainer` 的 F4 用例直接断言：
+`bn_updates == 4`（4 样本 / batch 4 一批）与 `bn_updates == 4`（4 样本 / batch 1 四批）
+两档都必须是 4，批化后仍成立。结论成立，证据以 F4 为准。
+
+#### 13.14.7 同窗口 A/B 读数（协议：128 图 / 640 / batch4 / seed42 / 1 epoch / yolov8n / nc=2）
+
+同一二进制、同一窗口，各跑 2 次，用 `MYLIB_V3_TRAIN_BATCH` 切档：
+
+| 臂 | 第 1 次 s/epoch | 第 2 次 s/epoch | ms/图（第 2 次） | loss | 峰值 WS |
+|----|-----------------|-----------------|------------------|------|---------|
+| 逐样本（=0） | 184.466 | 180.403 | 1409.39 | 36.2248 | 1015.9 MB |
+| 批化（=1） | 242.822 | 243.568 | 1902.88 | 36.2248 | 1962.0 MB |
+
+- **loss 硬门通过**：两档都是 36.2248（与历史恒等值一致，6 位打印口径）。
+- **批化在本机 CPU 上更慢**（约 1.34×），且内存峰值约 ×1.93（不是 ×4）。
+  这是必须如实登记的负面读数，不宣称加速。
+- 原因判断（待 A2/后续取证，本节只登记现象）：37 个前向节点里 20 个原生批执行、
+  **17 个回退**（batch_norm 14 + c2f/sppf/detect_head 等复合算子）。回退节点的反向还要
+  「逐样本重放前向 + 反向」，等于把该节点的工作量从 1 次变成 N 次前向 + N 次反向
+  （净多一轮前向），而 conv2d 的原生批执行只省下每调用固定开销、GEMM 的 N 维从 1 提到 4
+  在本机这种小通道网上摊不开。两个效应相抵后净亏。
+- 峰值 WS 的来源：批化把激活按 N 倍放大（`[4,C,H,W]`），且回退节点反向要逐样本
+  重放前向、回放窗口内保存 n 份逐样本输入切片与梯度，两份叠加。
+- **窗口纪律**：绝对值跨窗口不可相减；本轮两档是同一窗口内成对读数，比值可用。
+  背景负载未做 2 s 采样，故只登记单次原始值。
+
+#### 13.14.8 回归（同轮）
+
+- 10 锚定 + 新增 A1 用例：`ctest -C Release -R "^(test_v3_trainer|test_train_loss_bridge|test_train_session|test_train_plan|test_onnx_roundtrip|test_onnx_export_multitask|test_op_parity_fusion|test_trainer_onnx_export|test_v3_train_profile|test_v3_train_profile_off|test_v3_train_batch)$"`
+  ⇒ **11/11 Passed**。
+- 两 profile 指纹：`test_v3_train_profile` 与 `_off` 的 `outputs fnv1a64` **同为
+  13099571715898345582**、`train_loss=23.6758`（与历史恒等值一致）。
+- v1 冻结面：`test_checkpoint` / `test_yolov8_e2e` / `test_model_manager` 全绿；
+  `test_dag_trainer` **11 例 10 过 1 红**，红例仍是既有的
+  `run_injects_assigner_only_when_explicit`（无新增红）。`test_bn_op` 绿。
+- `test_v3_train_batch` 7 例全绿，覆盖：前向矩阵、反向矩阵、支持集一致性、
+  批化 vs 逐样本位级、回退计数可证、R1 门多档、batch=3/6/8。
+
+#### 13.14.9 未做与未覆盖（如实登记）
+
+- **n > 8 未取证**：支持集只到 8，n>8 一律回退。不宣称「任意 n 都成立」。
+- **GPU 侧未动**：本轮是 A1（CPU 批化 + 语义验收）。A2（GPU 在批化后正确化 + 读数）
+  与 T8 一期的主阻塞（GPU 前向 + CPU 边界反向缓存不可用 ⇒ c2f NaN）都未做。
+- **批化在本机 CPU 上净亏**（见 §13.14.7）。要让它变收益，得先让复合算子
+  （c2f/sppf/detect_head）与 BN 进支持集——那需要给这些算子做真正的批维实现与对拍，
+  属后续轮次。本轮**不宣称任何加速**。
+- **回退节点的反向重放**是当前的主要成本项（每个回退节点每批多做 N 次前向）。
+  候选改进：把复合算子整链改成批维原生（A2 的另一半），或缓存回退节点的逐样本
+  前向中间态避免重放。
+- 内存峰值 ×1.93（非 ×4），但**没有做峰值优化**（逐样本重放窗口的激活留存可
+  改成惰性/按需）。
+
+#### 13.14.10 命令
+
+    # 参数化对拍矩阵（前向 + 反向 + 支持集 + 回退计数 + R1 + batch 3/6/8）
+    build\tests\Release\neural_network\test_v3_train_batch.exe
+
+    # 同窗口 A/B（同一二进制，只切 env）
+    set MYLIB_V3_TRAIN_BATCH=0 && build\tests\Release\neural_network\bench_train_baseline.exe v3cpu 1
+    set MYLIB_V3_TRAIN_BATCH=1 && build\tests\Release\neural_network\bench_train_baseline.exe v3cpu 1
+
+    # BN running 更新次数口径（探针）
+    set MYLIB_BN_HASH=1 && build\tests\Release\neural_network\test_v3_train_batch.exe
+
+产物留档：`build\a1_batch\`（off_run1/off_run2/on_run1/on_run2 的 log 与 err）。
+
+---
+
+### 13.15 A2 GPU 正确化 + 读数（T8-2，2026-12-14）
+
+三处改动都按用户裁定先问「贴合 v3 还是照抄 v1」：选更贴合 v3 结构净减少的一侧，
+不为对齐 v1 堆结构。
+
+#### 13.15.1 第 1 步裁定：device=RHI + 批化显式拒绝（V3TR1022）
+
+- 事实：`forward_batch_driver` → `run_forward_node_batched` 只调 CPU
+  `op->forward` / `forward_multi`，从不调 `run_forward_node_gpu`；`forward_batch` 只让
+  `gpu_slots_` 失效，不像 `forward_slots` 那样重置 `gpu_stats_` 前向计数。若放行，
+  device=RHI + batch_enabled + n>1 就是**静默全 CPU + 陈旧 GPU 计数**。
+- 二选一取舍：**选 (b) 显式拒绝，不选 (a) 接 GPU 分派**。取舍依据（贴合 v3 优先）：
+  ① v3 批化的回退节点（batch_norm/c2f/sppf/detect_head）反向要逐样本「重放前向 →
+  反向」，接 GPU 分派后这些回退边界必须重建 GPU 前向后被清空的 CPU 反向缓存，
+  正是 T8 一期 c2f NaN 的病根（见 §13.15.2），(a) 会在回退节点边界把病根重新引入；
+  ② (a) 要同时处理 gpu_slots_/CPU 镜像、多输入 GPU 入口、回退缓存重建，是与
+  「结构净减少」相悖的大改；(b) 只加一个确定性错误码与守卫，结构净减少。
+- 落地：`forward_batch` 在 `batched && gpu_active_` 时返回 `V3TR1022`（新码，与既有
+  V3TR1006..1017 不冲突），并清零本批前向/反向计数；`run_forward_node_batched` 再加
+  一道防御性守卫。拒绝计数 `batch_rejected_calls` 进 `gpu_stats().summary()`，非静默。
+- 使用约束：**GPU 训练请用逐样本档 `MYLIB_V3_TRAIN_BATCH=0`**；Trainer 配置与本节即为
+  书面说明（当前 env 门不改公共配置结构，保持 v3 结构净）。CPU 批化不受影响。
+- 用例：`test_v3_train_gpu.rhi_batch_rejected` 断言返回 V3TR1022、拒绝计数=1、
+  前向计数全 0（绝不静默全 CPU）。
+
+#### 13.15.2 第 2 步裁定：复合算子整节点退回 CPU 前向
+
+- 病根回顾（T8 一期，逐字登记）：GPU 前向 + CPU 边界反向拿到不可用复合算子缓存 ⇒
+  c2f 每次 20–41 万 NaN 置零、loss 91.10（正确 36.2248）；关掉 GPU 反向更错 92.02、
+  bwd_cpu=37、34.16 GB D2H。病根是「GPU 前向之后复合算子（无 backward_gpu_impl）的
+  边界缓存重建」，不是 GPU 反向核。
+- 二选一取舍：**选 (a) 复合算子整节点退回 CPU 前向，不选 (b) v1 常驻反向缓存重建**。
+  取舍依据：用户裁定「贴合 v3、结构净减少」——c2f/sppf/detect_head 从 GPU 前向路由表
+  排除（判据按 `op_key`：route_device 里记 `composite_cpu_boundary`），GPU 前向 → CPU
+  反向这条坏链**从源头不存在**，算子零改动；(b) 需要 run_gpu_backward 常驻路径 +
+  梯度路由器 + ElementwiseAdd GPU 累加，是照抄 v1 的大改，结构不减反增。
+- 实测：路由从逐样本全 GPU（plan_gpu=37/plan_cpu=0）变为 **plan_gpu=27/plan_cpu=10**
+  （10 = 8×c2f + 1×sppf + 1×detect_head；另有 concat 算子内部回退 4 个），前向 parity
+  仍 nan=0（max_abs≈1.16e-06、max_rel≈3.78e-04）。真网逐样本 DX12 档 loss=37.8367
+  （CPU 36.2248），NaN=51651 ⇒ (a) **消掉了 91.10 那档的病根表现，但没让 DX12 数值
+  完全收敛**。BWD=0 归因（build/a2_qa/v3dx12_bwdoff_run.log）仍 NaN=250820、
+  loss=38.3531、bwd_gpu=0 ⇒ 剩余 NaN 同样不在 GPU 反向核，而在其余 GPU 前向节点
+  （23 个，含 4 个 concat 内部回退）→ CPU 反向的缓存边界。**T8 质量门第 1 条仍未过**，
+  不得接生产；(b) 仍未动。
+
+#### 13.15.3 第 3 步：惰性物化压 D2H
+
+T8 一期逐节点 eager CPU 镜像 = 35.25 GB/epoch D2H。改为按需物化：GPU 产出只驻留
+`gpu_slots_`，CPU 镜像仅在三类消费者需要时下载一次——plan.outputs（损失）、反向边界
+（需要输出真实形状）、无 GPU 入口的回退算子/白名单外算子的输入镜像。白名单与
+`gpu_executor::op_gpu_path_never_needs_cpu_input` 同源（成功 GPU 路径只读 GPU 缓冲，
+不读 ci.cpu）。每轮前向开头 `cpu_ready_` 全失效，CPU 产出即置 fresh。
+
+D2H 前后对比（字节口径取 `gpu_stats().download_bytes`，会话累计；parity 用例 37 节点
+单前向、plan.outputs=1）：
+
+| 形态 | down_bytes（同一 parity 用例口径） | lazy 下载次数 |
+|---|---:|---:|
+| T8 一期 eager（逐节点镜像） | 全 37 节点逐节点下载（历史量级 35.25 GB/epoch） | 逐节点 |
+| A2 惰性（本轮实测） | **122240 B**（= 4 个未审计/回退节点镜像 + 输出） | `lazy_mirror_downloads=4` |
+
+真网逐样本 GPU 档的 down_bytes 由 bench 的 `[v3-gpu-evidence]` 行给出（见 §13.15.5）；
+跨窗口绝对值不可与历史 35.25 GB 相减，只作同窗形态对比。
+
+#### 13.15.4 NaN 显式计数
+
+`EpochStats` 新增 `nan_grad_count` / `nan_batches`：在优化器把非法梯度置零之前逐元素
+统计非有限参数梯度，bench 打印 `[v3-nan]` 行。这是硬门证据，不靠「loss 看着正常」。
+
+#### 13.15.5 四臂读数（同窗协议：128 图 / 640 / batch4 / seed42 / 1 epoch / yolov8n / nc=2）
+
+本轮（2026-12-15 22:24-23:07 修复轮同窗，单进程单次 ×3，日志 build\a2_qa\closeout_*.log）原始值与中位；背景 CPU 采样 343 点 min=5 max=100 avg=38.8（采样含基准自身负载，非独立「其他进程」口径）。作废读数：closeout_v3dx12_env0_3runs.log run=1 因进程随后异常终止（exit -1073740791）不计入。
+
+| 臂 | s/epoch 原始值 | 中位 | ms/图 原始值 | loss | NaN 计数 |
+|---|---|---|---|---:|---|
+| v1 CPU | 116.028 / 97.0562 / 98.3663 | 98.3663 | 906.466 / 758.251 / 768.486 | 36.0795 ×3 | 不统计（v1 无计数） |
+| v1 DX12 | 52.8944 / 53.4528 / 53.9917 | 53.4528 | 413.238 / 417.6 / 421.81 | 36.3156 ×3 | 不统计（v1 无计数） |
+| v3 CPU 批化（env=1） | 228.047 / 228.924 / 423.13 | 228.924 | 1781.62 / 1788.47 / 3305.7 | 36.2248 ×3 | **0 ×3** |
+| v3 CPU 逐样本（env=0） | 173.66 / 233.406 / 237.442 | 233.406 | 1356.72 / 1823.48 / 1855.02 | 36.2248 ×3 | **0 ×3** |
+| v3 DX12 逐样本（env=0，裁定后的可用 GPU 形态） | 209.186 / 247.039 / 177.235 | 209.186 | 1634.26 / 1929.99 / 1384.65 | **36.4148 ×3** | **0 ×3** |
+| v3 DX12 批化（env 缺省/1） | 无有效读数 | — | — | — | V3TR1022 确定性拒绝 ×3（[baseline][fail]，exit=1） |
+
+回退计数（逐字摘录）：v3 CPU 批化 [v3-batch-evidence] batched=1 n=4 batch_calls=32 batch_native_nodes=20 batch_fallback_nodes=17 env_MYLIB_V3_TRAIN_BATCH=1；v3 DX12 逐样本
+[v3-gpu-evidence] device=directx12 requested=RHI plan_gpu=27 plan_cpu=10 fwd_gpu=23 fwd_plan_cpu=10 fwd_operator_cpu=4 fwd_gpu_failed=0 bwd_gpu=23 bwd_cpu=4 bwd_no_gpu_impl=4 bwd_plan_cpu=10 bwd_gpu_failed=0 bwd_sync_failed=0 up_bytes=7654637056 down_bytes=12827377664 param_resync=32/74047488B batch_rejected=0 lazy_mirror_downloads=2944。
+DX12 设备自证（每个 DX12 读数日志内均有）：<DX12_Context> DirectX 12上下文初始化成功、<RHI> 设备选择: backend=DirectX12 ... caps=adapter="NVIDIA GeForce RTX 5060 Laptop GPU"、[dx12-evidence] stage=post_v3 available=true backend=directx12 device=non-null device_name="NVIDIA GeForce RTX 5060 Laptop GPU"（v1 DX12 日志为 stage=pre / stage=post 同形行）。
+
+**结论：v3 DX12 逐样本修后 NaN=0、loss=36.4148 三次恒等；与 v3 CPU 36.2248 差 0.19，登记为「已登记待解释差异（DX12 逐样本 vs CPU 逐样本）」，不放宽门。v3 CPU 两档 loss 与历史恒等值 36.2248 一致。v1 两臂本轮同窗已跑（各 3 次），只作本窗参照，与前轮历史读数不可相减。**
+
+#### 13.15.6 回归（同轮）
+
+- 锚定 ctest 11/11 Passed（含 test_v3_trainer、test_v3_train_batch）；两 profile exe
+  指纹同为 `13099571715898345582`、`train_loss=23.6758`（forward_rows=15）。
+- `test_v3_train_gpu` 4/4 Passed（新增 `rhi_batch_rejected`），DX12 设备自证行：
+  `[dx12-evidence] stage=pre_v3 ... backend=directx12 device=non-null device_name="NVIDIA GeForce RTX 5060 Laptop GPU" ...`、
+  `caps=adapter="NVIDIA GeForce RTX 5060 Laptop GPU"` 与 `<DX12_Context> DirectX 12上下文初始化成功`。
+- v1 冻结：test_checkpoint / test_yolov8_e2e / test_model_manager 全绿；
+  test_dag_trainer 11 例 10 过 1 红（唯一红 `run_injects_assigner_only_when_explicit`，既有基线）。
+- 注释纪律：本轮改动注释无 `**`/反引号/围栏/emoji；禁区（顶层 CMake、cmake/、runtime、
+  v3 推理 Session/plan_hash）零改动。
+
+#### 13.15.7 命令
+
+    set MYLIB_V3_TRAIN_BATCH=0 && build\tests\Release\neural_network\bench_train_baseline.exe v3dx12 3
+    set MYLIB_V3_TRAIN_BATCH=1 && build\tests\Release\neural_network\bench_train_baseline.exe v3cpu 3
+    build\tests\Release\neural_network\bench_train_baseline.exe v1cpu 3
+    build\tests\Release\neural_network\bench_train_baseline.exe v1dx12 3
+    build\tests\Release\neural_network\test_v3_train_gpu.exe
+
+产物留档：`build\a2_qa\`。
+
+#### 13.15.8 修复轮（2026-12-15）：A2 主阻塞根因与根因锁定用例
+
+**假设证伪**：用户假设「通道切分后回拼错位」不成立。算子级对拍 concat GPU 16/16、channel_slice 10/10、c2f 28/28 全绿；前向逐节点逐元素对拍（CPU 会话 vs DX12 会话，独立计划/算子实例，640）bad_nodes=0、worst_max_abs=5.4419e-05（64 画布 8.40612e-06），无错位元素、无形状不一致（日志 `build\a2_qa\fwd_per_node_640.log` 等）。
+
+**真根因**：Trainer 装配顺序缺陷。第 8 步 `set_device(RHI)` 把构造期缺省权重上传 GPU 并绑定 Parameter 版本；第 9 步 `init_params` 只写 `value()` 不 `touch()`，GPU 参数缓存认为版本未变不重传。真实训练于是始终用初始化前权重：前向激活全零（取证 n00..n35 max=0，仅 n36 detect_head max=4.59512），dPred 相对零预测算损失，反向量级逐层爆炸（n34 9e3、n11 6.7e37）后溢出为 NaN（BWD 开 51651，BWD 关 250820）。既有 parity 用例在 init_weights（含 touch）后才建会话，掩盖了该缺陷。
+
+**修法**：`Trainer::init_params` 循环后对全部 `params_` 调 `touch()`（约 trainer.cpp:580-582），按 Parameter 版本契约让首次 `ensure_params_on_gpu` 重传初始化后权重；贴合 v3、不新增结构。
+
+**修复后读数**（同 §13.15.5 表格）：v3dx12 env=0 三次 nan_grad_count=0、nan_batches=0、loss=36.4148 恒等；epoch_s 177.235-247.039（中位 209.186）。DX12 与 CPU loss 差 0.19（36.4148 vs 36.2248）登记为「已登记待解释差异（DX12 逐样本 vs CPU 逐样本）」，未定位，不放宽门。
+
+**根因锁定用例**（永久验收，默认运行，不靠 env 跳过）：`test_v3_trainer.first_forward_uses_initialized_weights_on_rhi`。同配置、同 seed 的两个 Trainer（仅 device 不同，权重初始化逐位相同、各自独立计划）分别在装配完成后做首次前向，CPU 参考与 RHI 输出按既有 parity 容差（无 NaN、max_rel <= 5e-2）对拍；DX12 不可用时打印明确原因跳过。实测 4 次均 `elems=22176 max_abs=0 max_rel=0 nan=0`；该用例在修复前会失败（GPU 首步仍用旧权重）。
+
+**诊断面收口**：删除上一轮新增的 `TrainSession::debug_value/debug_value_materialized`、`MYLIB_V3_TRAIN_NAN_DIAG` 取证代码与 3 条 `MYLIB_T8_DIAG`/`MYLIB_T8_IMG` 一次性诊断用例；`test_v3_train_gpu` 保留 4 条正式用例。
+
+**本轮回填回归**：锚定 ctest 11/11 Passed（含 test_v3_trainer）；两 profile 指纹 13099571715898345582、train_loss=23.6758；`test_v3_train_gpu` 4/4（存在低频 Access violation 崩溃，隔离见检查点遗留风险）；v1 回归 test_checkpoint 20/20、test_yolov8_e2e 6/6、test_model_manager Passed、test_bn_op Passed、test_dag_trainer 11 例 10 过 1 红（既有 `run_injects_assigner_only_when_explicit`，未修）。
+
+**命令**（本轮）：
+
+    build\tests\Release\neural_network\bench_train_baseline.exe v3dx12 1   # MYLIB_V3_TRAIN_BATCH=0
+    build\tests\Release\neural_network\bench_train_baseline.exe v1dx12 1
+    build\tests\Release\neural_network\bench_train_baseline.exe v3cpu 1    # env=1 与 env=0 各 3 次
+    build\tests\Release\neural_network\bench_train_baseline.exe v1cpu 1
+    build\tests\Release\neural_network\test_v3_train_gpu.exe
+    build\tests\Release\neural_network\test_v3_trainer.exe
+
+逐次日志：`build\a2_qa\closeout_*.log`；汇总 `build\a2_qa\closeout_runner.log`；背景采样 `load_sampler_v3dx12.log`。

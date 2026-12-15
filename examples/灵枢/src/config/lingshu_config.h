@@ -25,6 +25,12 @@
  * 这些键的缺省值同时供 --show 展示；每模型固定内参由 gguf 元数据推导，
  * 仅作 --set 合理性校验基准，不写入本配置文件。
  *
+ * T5 v1 API 键（布尔量用 0/1，ttl 为非负整数秒）：
+ *   jit          0 或 1       未加载模型时按需拉起（默认 1；0 仅转发已加载）
+ *   model_ttl    整数 >= 0    模型空闲卸载秒数（默认 0 不卸载）
+ *   cache_ttl    整数 >= 0    非流式响应缓存秒数（默认 0 不缓存）
+ *   v1_auth      0 或 1       /lingshu/v1/* 是否需 Bearer ctl token（默认 0）
+ *
  * 三档优先级：命令行显式值（--port / --set 结果）> config.json > 内置默认。
  * 首次自动生成（T9 推翻 T4 缺省不生成）：load_config 仍只读不写；缺省文件的
  * 自动生成分离为 ensure_default_config，由 --server 启动路径与业务命令路径
@@ -36,6 +42,7 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <utility>
@@ -49,7 +56,32 @@ struct LingshuConfig {
     std::string models_dir;       ///< 模型目录（UTF-8 绝对路径）
     bool from_file = false;       ///< 是否成功读到 config.json
     std::vector<std::string> warnings;  ///< 读取期告警（类型错误/未知键/解析失败）
+
+    // T3 外部内存调控键（默认关闭 / 空地址 / 2000ms / 空回调 token）
+    bool external_memory_control = false;       ///< 外部内存调控总开关
+    std::string external_memory_base_url;       ///< 外部调控基础地址（非空字符串）
+    int external_memory_timeout_ms = 2000;      ///< 外部调控 HTTP 超时（毫秒，正整数）
+    std::string external_callback_token;        ///< 外部回调灵枢时的令牌（非空字符串）
+
+    // T4 资源预算键（0 = 该项不设限；两键互为正交，见 resource_gate.h 三步串行）
+    std::uint64_t kv_cache_budget_bytes = 0;    ///< KV cache 字节预算（超限硬拒绝）
+    int context_budget_tokens = 0;              ///< 上下文 token 预算（超限钳制不拒绝）
+
+    // T5 v1 API 键（jit 默认开；两个 ttl 单位为秒，0 表示不启用；v1_auth 默认 false 匿名可访）
+    bool jit = true;                            ///< 未加载模型时按需拉起（false 仅转发已加载）
+    int model_ttl = 0;                          ///< 模型空闲卸载秒数（0 表示不自动卸载）
+    int cache_ttl = 0;                          ///< 非流式响应缓存秒数（0 表示不缓存）
+    bool v1_auth = false;                       ///< /lingshu/v1/* 是否需 Bearer ctl token
 };
+
+/// T3 外部内存调控键表（--show 键表可见；与 lingshu_config.cpp 写入白名单同源）
+std::vector<std::string> external_config_keys();
+
+/// T4 资源预算键表（两项；写入白名单/校验共用，与运行参数键面分离）
+std::vector<std::string> budget_config_keys();
+
+/// T5 v1 API 键表（jit/model_ttl/cache_ttl/v1_auth；写入白名单/校验共用）
+std::vector<std::string> v1_config_keys();
 
 /// config.json 路径（exe 目录 / config.json）
 std::filesystem::path config_file_path(const std::filesystem::path& exe_dir);

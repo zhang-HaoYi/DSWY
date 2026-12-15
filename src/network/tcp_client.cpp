@@ -35,6 +35,14 @@ tcp_client::tcp_client() : socket(protocol_type::tcp, socket_config{false, false
 }
 
 /**
+ * @brief 使用指定套接字配置构造客户端
+ * @param config 套接字配置，超时字段在 connect 触发 open 时生效
+ */
+tcp_client::tcp_client(const socket_config& config) : socket(protocol_type::tcp, config) {
+    print(MES::_log, "<TCP_Client> TCP client created with config");
+}
+
+/**
  * @brief 从现有套接字构造客户端
  * @param existing_socket 已存在的套接字句柄
  * @param remote_address 远程地址
@@ -318,7 +326,16 @@ platform_result<void> tcp_client::receive_data(uint8_t* buffer, size_t buffer_si
     int received = platform::detail::receive_socket(get_handle(), reinterpret_cast<char*>(buffer), buffer_size);
     if (received < 0) {
         bytes_received = 0;
-        return platform::detail::get_last_error();
+        auto error_result = platform::detail::get_last_error();
+        const uint32_t effective_recv_timeout = config_.recv_timeout_ms > 0 ? config_.recv_timeout_ms : config_.timeout_ms;
+        // Windows 下 WSAETIMEDOUT 已映射为 connection_timeout；Linux 下配置了接收超时时 EAGAIN 需显式改判
+        if (error_result.error() == platform_error::connection_timeout ||
+            (effective_recv_timeout > 0 && error_result.error() == platform_error::would_block)) {
+            return platform_result<void>::failure(
+                platform_error::connection_timeout,
+                "接收数据超时: " + std::to_string(effective_recv_timeout) + "ms");
+        }
+        return error_result;
     }
 
     bytes_received = static_cast<size_t>(received);

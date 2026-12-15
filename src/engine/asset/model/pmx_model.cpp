@@ -4,13 +4,15 @@
 //
 // 落地 include/engine/asset/model/pmx_model.h 的设计：
 //   · 解析通路：UTF-8 路径经 file 模块宽路径读字节 → 头部校验（magic/
-//     版本/globals）→ 依序解析 核心块：模型信息 4 文本 → 顶点 → 面 →
-//     纹理表 → 材质 → 产出 pmxDocument；随后**跳过尾部块**（骨骼/IK/
-//     morph/显示帧/刚体/关节，2.1 另有软体）——逐条目按规格步进偏移、
-//     只记条目数进 `*_count` 扩展点字段，不存内容（D13 r1 子集）。
+//     版本/globals）→ 依序解析 核心块：模型信息 4 文本 → 顶点（含追加 UV
+//     与蒙皮 deform 入库）→ 面 → 纹理表 → 材质 → 产出 pmxDocument；
+//     随后解析尾部块（骨骼/IK、morph、显示帧、刚体、关节，2.1 另有软体）
+//     ——逐条目按规格读字段入库（P-T1：原「整体跳过只计数」改「解析入库」），
+//     偏移推进与跳过版逐字节相同（D1 硬红线，块顺序与门控表达式不动）。
 //   · 【布局依据】顶点 deform 之后才是 edge scale（felixjones PMX 2.1 规范
 //     gist + 5 个真样本全量走到文件尾 EOF delta=0 双重实测，2026-10-24）；
-//     尾部块跳过公式同样经 5 真样本 EOF 验证。
+//     尾部块布局同样经 5 真样本 EOF 验证；软体物理头的 25 字节步进与规范
+//     24 字节的差额已按「读同样 n 字节」保留（见 pmxSoftBody 结构注）。
 //   · 【宽松校验 + 错误恢复（2026-10-24 用户授权）】可恢复的不规范处打
 //     `_war` 警告后**继续加载**：magic 首三字节 "PMX" 而第 4 字节异常、
 //     2.x 未知小版本、globals>8、encoding 标志越界（回退 UTF-8）、追加 UV
@@ -58,6 +60,19 @@ namespace engine::asset {
 namespace {
 
 static_assert(sizeof(pmxVertex) == 36, "pmxVertex 应为 9 个 float 的无填充 POD（36 字节）");
+
+// P-T1 入库结构的纯值布局钉死（byte_size 按 size()*sizeof 整块计的依据，
+// 手册 §5.5 公式与测试金标手算式均引用这些数值——改布局必须同步三处）
+static_assert(sizeof(pmxVertexDeform) == 72, "pmxVertexDeform = type1+pad3+bones16+weights16+sdef36");
+static_assert(sizeof(pmxBoneIkLink) == 32, "pmxBoneIkLink = bone_index4+limit_flag1+pad3+limits24");
+static_assert(sizeof(pmxMorphGroupOffset) == 8, "pmxMorphGroupOffset = index4+influence4");
+static_assert(sizeof(pmxMorphVertexOffset) == 16, "pmxMorphVertexOffset = index4+offset12");
+static_assert(sizeof(pmxMorphBoneOffset) == 32, "pmxMorphBoneOffset = index4+translation12+rotation16");
+static_assert(sizeof(pmxMorphUvOffset) == 20, "pmxMorphUvOffset = index4+offset16");
+static_assert(sizeof(pmxMorphMaterialOffset) == 120, "pmxMorphMaterialOffset = index4+op1+pad3+params112");
+static_assert(sizeof(pmxMorphImpulseOffset) == 32, "pmxMorphImpulseOffset = index4+flag1+pad3+impulse24");
+static_assert(sizeof(pmxDisplayElement) == 8, "pmxDisplayElement = type1+pad3+index4");
+static_assert(sizeof(pmxSoftBodyAnchor) == 12, "pmxSoftBodyAnchor = rb4+vertex4+near1+pad3");
 
 // ---------------------------------------------------------------------------
 // 错误与警告：失败值携带 错误码 + 块名/偏移定位（T4 按计划 §5.6 转 unavailable）
@@ -435,6 +450,7 @@ bool parse_core(const std::vector<uint8_t>& data, pmxDocument& doc,
         notes.add("追加 UV 数 " + std::to_string(hi.adduv) +
                   " 超出规范 0..4，按实际值推进顶点偏移");
     }
+    doc.add_uv_count = hi.adduv;  // 每顶点追加 vec4 组数（P-T1：随扁平 add_uv 一并入库）
     hi.vidx = g[2];
     hi.tidx = g[3];
     hi.midx = g[4];
@@ -477,6 +493,12 @@ bool parse_core(const std::vector<uint8_t>& data, pmxDocument& doc,
                         " 个顶点，剩余空间不足 @偏移 " + std::to_string(c.off));
     }
     doc.vertices.reserve(static_cast<size_t>(vcount));
+    doc.vertex_deforms.reserve(static_cast<size_t>(vcount));
+    if (hi.adduv > 0) {
+        // 最小步长预检已保证 vcount×adduv×16 ≤ 剩余字节 ⇒ reserve 有界
+        doc.add_uv.reserve(static_cast<size_t>(vcount) *
+                           static_cast<size_t>(hi.adduv) * 4u);
+    }
     notes.vertex_count = static_cast<size_t>(vcount);
     for (int32_t i = 0; i < vcount; ++i) {
         const char* blk = "顶点";
@@ -487,22 +509,71 @@ bool parse_core(const std::vector<uint8_t>& data, pmxDocument& doc,
             !c.f32v(v.uv[0], blk) || !c.f32v(v.uv[1], blk)) {
             return fail(e, mylib::error_code::parse_error, c.err);
         }
-        if (hi.adduv > 0 && !c.skip(static_cast<size_t>(hi.adduv) * 16, blk)) {
-            return fail(e, mylib::error_code::parse_error, c.err);
+        // ① 追加 UV（每顶点 adduv 组 vec4 = adduv×16 字节）：P-T1 由 skip 改为
+        //    逐 float 读入扁平容器（顶点序；步进字节数与原 skip 完全一致）
+        for (int k = 0; k < hi.adduv; ++k) {
+            for (int t = 0; t < 4; ++t) {
+                float f = 0.0f;
+                if (!c.f32v(f, blk)) {
+                    return fail(e, mylib::error_code::parse_error, c.err);
+                }
+                doc.add_uv.push_back(f);
+            }
         }
         uint8_t deform = 0;
         if (!c.u8v(deform, blk)) {
             return fail(e, mylib::error_code::parse_error, c.err);
         }
-        // 蒙皮 deform 数据（BDEF/SDEF/QDEF）按宽度跳过不存——骨骼缺席时无
-        // 消费方（D13 扩展点，r2+ 骨骼轮再入库）
+        // ② 蒙皮 deform（BDEF1/2/4、SDEF、QDEF）：P-T1 由按宽跳过改为读字段
+        //    入平行数组 vertex_deforms（D2：pmxVertex 保持 36 字节不动）；
+        //    各分支读取的字节数与原 skip 完全一致（D1 步进红线）。
+        pmxVertexDeform vd;
+        vd.type = deform;
         bool ok = true;
         switch (deform) {
-            case 0: ok = c.skip(hi.bidx, "deform(BDEF1)"); break;
-            case 1: ok = c.skip(hi.bidx * 2 + 4, "deform(BDEF2)"); break;
-            case 2: ok = c.skip(hi.bidx * 4 + 16, "deform(BDEF4)"); break;
-            case 3: ok = c.skip(hi.bidx * 2 + 4 + 36, "deform(SDEF)"); break;
-            case 4: ok = c.skip(hi.bidx * 4 + 16, "deform(QDEF)"); break;
+            case 0:  // BDEF1：1 个骨骼索引；权重语义恒 1.0（文件不存权重）
+                ok = c.sidx(hi.bidx, vd.bones[0], "deform(BDEF1)");
+                vd.weights[0] = 1.0f;
+                break;
+            case 1:  // BDEF2：2 索引 + bone1 权重（bone2 = 1 - w 由消费方推）
+                ok = c.sidx(hi.bidx, vd.bones[0], "deform(BDEF2)") &&
+                     c.sidx(hi.bidx, vd.bones[1], "deform(BDEF2)") &&
+                     c.f32v(vd.weights[0], "deform(BDEF2)");
+                break;
+            case 2:  // BDEF4：4 索引 + 4 权重
+                ok = c.sidx(hi.bidx, vd.bones[0], "deform(BDEF4)") &&
+                     c.sidx(hi.bidx, vd.bones[1], "deform(BDEF4)") &&
+                     c.sidx(hi.bidx, vd.bones[2], "deform(BDEF4)") &&
+                     c.sidx(hi.bidx, vd.bones[3], "deform(BDEF4)") &&
+                     c.f32v(vd.weights[0], "deform(BDEF4)") &&
+                     c.f32v(vd.weights[1], "deform(BDEF4)") &&
+                     c.f32v(vd.weights[2], "deform(BDEF4)") &&
+                     c.f32v(vd.weights[3], "deform(BDEF4)");
+                break;
+            case 3:  // SDEF：2 索引 + 权重 + C/R0/R1（3×vec3 = 9 float）
+                ok = c.sidx(hi.bidx, vd.bones[0], "deform(SDEF)") &&
+                     c.sidx(hi.bidx, vd.bones[1], "deform(SDEF)") &&
+                     c.f32v(vd.weights[0], "deform(SDEF)") &&
+                     c.f32v(vd.sdef_c[0], "deform(SDEF)") &&
+                     c.f32v(vd.sdef_c[1], "deform(SDEF)") &&
+                     c.f32v(vd.sdef_c[2], "deform(SDEF)") &&
+                     c.f32v(vd.sdef_r0[0], "deform(SDEF)") &&
+                     c.f32v(vd.sdef_r0[1], "deform(SDEF)") &&
+                     c.f32v(vd.sdef_r0[2], "deform(SDEF)") &&
+                     c.f32v(vd.sdef_r1[0], "deform(SDEF)") &&
+                     c.f32v(vd.sdef_r1[1], "deform(SDEF)") &&
+                     c.f32v(vd.sdef_r1[2], "deform(SDEF)");
+                break;
+            case 4:  // QDEF（2.1）：布局与 BDEF4 相同（双四元数混合）
+                ok = c.sidx(hi.bidx, vd.bones[0], "deform(QDEF)") &&
+                     c.sidx(hi.bidx, vd.bones[1], "deform(QDEF)") &&
+                     c.sidx(hi.bidx, vd.bones[2], "deform(QDEF)") &&
+                     c.sidx(hi.bidx, vd.bones[3], "deform(QDEF)") &&
+                     c.f32v(vd.weights[0], "deform(QDEF)") &&
+                     c.f32v(vd.weights[1], "deform(QDEF)") &&
+                     c.f32v(vd.weights[2], "deform(QDEF)") &&
+                     c.f32v(vd.weights[3], "deform(QDEF)");
+                break;
             default:
                 return fail(e, mylib::error_code::parse_error,
                             "顶点 " + std::to_string(i) + "：未知变形类型 " +
@@ -517,6 +588,7 @@ bool parse_core(const std::vector<uint8_t>& data, pmxDocument& doc,
             return fail(e, mylib::error_code::parse_error, c.err);
         }
         doc.vertices.push_back(v);
+        doc.vertex_deforms.push_back(vd);
     }
 
     // ⑥ 面块：vidx 宽度索引 → uint32；越界钳 0（宽松恢复，保索引流与材质
@@ -674,17 +746,17 @@ bool parse_core(const std::vector<uint8_t>& data, pmxDocument& doc,
 }
 
 // ---------------------------------------------------------------------------
-// 尾部块跳过（骨骼/IK/morph/显示帧/刚体/关节[/软体]）：只步进偏移 + 计数，
-// 不存内容（D13 r1 子集）。布局经 mmd-parser（three.js MMDLoader 引用的
-// 权威实现）仲裁 + 5 真样本全量走到 EOF delta=0 双重验证；**外部父
-// (bit13) 为 uint32 key 而非骨骼索引**（mmd-parser `key: getUint32()` 仲裁，
-// 5 样本均无 bit13 覆盖）。任何失败 → cursor.err 置位，由调用方转 `_war`
-// 并停走（保已解析内容），**不**判失败。
+// 尾部块解析入库（骨骼/IK、morph、显示帧、刚体、关节[/软体]）：P-T1 由
+// 「跳过只计数」改为「读字段入库」，块顺序、门控表达式与偏移推进逐字节
+// 不变（D1 硬红线：只把 c.skip(n) 换成读同样 n 字节的字段）。布局经
+// mmd-parser（three.js MMDLoader 引用的权威实现）仲裁 + 5 真样本全量走到
+// EOF delta=0 双重验证；外部父 (bit13) 为 uint32 key 而非骨骼索引
+// （mmd-parser key: getUint32() 仲裁，5 样本均无 bit13 覆盖）。任何失败
+// → cursor.err 置位，由调用方转 _war 并停走（保已解析内容），不判
+// 失败（D5 失败语义不变）；*_count 随入库同步更新，恒 == 容器 size()。
 // ---------------------------------------------------------------------------
 
-void skip_trailing(cursor_t& c, pmxDocument& doc, const hdr_t& hi) {
-    std::string s;
-
+void parse_tail_blocks(cursor_t& c, pmxDocument& doc, const hdr_t& hi) {
     // ── 骨骼块（含 IK）──
     int32_t n = 0;
     if (!c.i32v(n, "骨骼计数")) return;
@@ -692,35 +764,59 @@ void skip_trailing(cursor_t& c, pmxDocument& doc, const hdr_t& hi) {
         c.fail("骨骼计数为负（" + std::to_string(n) + "）");
         return;
     }
-    doc.bone_count = static_cast<uint32_t>(n);
     for (int32_t i = 0; i < n; ++i) {
-        if (!c.text(hi.utf16, s, "骨骼名(local)") ||
-            !c.text(hi.utf16, s, "骨骼名(universal)") ||
-            !c.skip(12, "骨骼位置") || !c.skip(hi.bidx, "骨骼父索引") ||
-            !c.skip(4, "骨骼变形层级")) {
+        pmxBone b;
+        if (!c.text(hi.utf16, b.name, "骨骼名(local)") ||
+            !c.text(hi.utf16, b.name_en, "骨骼名(universal)") ||
+            !c.f32v(b.position[0], "骨骼位置") ||
+            !c.f32v(b.position[1], "骨骼位置") ||
+            !c.f32v(b.position[2], "骨骼位置") ||
+            !c.sidx(hi.bidx, b.parent_index, "骨骼父索引") ||
+            !c.i32v(b.layer, "骨骼变形层级")) {
             return;
         }
         uint16_t fl = 0;
         if (!c.u16v(fl, "骨骼标志")) return;
+        b.flags = fl;
         if (fl & 0x0001) {  // 尾接点为骨骼索引
-            if (!c.skip(hi.bidx, "骨骼尾索引")) return;
-        } else if (!c.skip(12, "骨骼尾向量")) {
-            return;
+            if (!c.sidx(hi.bidx, b.tail_bone_index, "骨骼尾索引")) return;
+        } else {
+            if (!c.f32v(b.tail_offset[0], "骨骼尾向量") ||
+                !c.f32v(b.tail_offset[1], "骨骼尾向量") ||
+                !c.f32v(b.tail_offset[2], "骨骼尾向量")) {
+                return;
+            }
         }
         if (fl & 0x0300) {  // 继承（回转/移动任一标志置位 → 单个继承块）
-            if (!c.skip(hi.bidx, "骨骼继承父") || !c.skip(4, "骨骼继承影响率"))
+            if (!c.sidx(hi.bidx, b.inherit_parent_index, "骨骼继承父") ||
+                !c.f32v(b.inherit_influence, "骨骼继承影响率")) {
                 return;
+            }
         }
-        if ((fl & 0x0400) != 0 && !c.skip(12, "骨骼固定轴")) return;
-        if ((fl & 0x0800) != 0 && !c.skip(24, "骨骼局部坐标轴")) return;
+        if ((fl & 0x0400) != 0 &&
+            (!c.f32v(b.fixed_axis[0], "骨骼固定轴") ||
+             !c.f32v(b.fixed_axis[1], "骨骼固定轴") ||
+             !c.f32v(b.fixed_axis[2], "骨骼固定轴"))) {
+            return;
+        }
+        if ((fl & 0x0800) != 0 &&
+            (!c.f32v(b.local_axis_x[0], "骨骼局部坐标轴") ||
+             !c.f32v(b.local_axis_x[1], "骨骼局部坐标轴") ||
+             !c.f32v(b.local_axis_x[2], "骨骼局部坐标轴") ||
+             !c.f32v(b.local_axis_z[0], "骨骼局部坐标轴") ||
+             !c.f32v(b.local_axis_z[1], "骨骼局部坐标轴") ||
+             !c.f32v(b.local_axis_z[2], "骨骼局部坐标轴"))) {
+            return;
+        }
         if ((fl & 0x2000) != 0 &&
-            !c.skip(4, "骨骼外部父key(uint32)")) {  // mmd-parser 仲裁：4 字节键
+            !c.u32v(b.external_parent_key,
+                    "骨骼外部父key(uint32)")) {  // mmd-parser 仲裁：4 字节键
             return;
         }
         if (fl & 0x0020) {  // IK：目标 + 循环 + 角度 + 链表
-            ++doc.ik_bone_count;
-            if (!c.skip(hi.bidx, "IK目标") || !c.skip(4, "IK循环次数") ||
-                !c.skip(4, "IK限制角度")) {
+            if (!c.sidx(hi.bidx, b.ik.target_index, "IK目标") ||
+                !c.i32v(b.ik.loop_count, "IK循环次数") ||
+                !c.f32v(b.ik.limit_radian, "IK限制角度")) {
                 return;
             }
             int32_t lc = 0;
@@ -730,88 +826,150 @@ void skip_trailing(cursor_t& c, pmxDocument& doc, const hdr_t& hi) {
                 return;
             }
             for (int32_t k = 0; k < lc; ++k) {
-                if (!c.skip(hi.bidx, "IK链骨骼")) return;
-                uint8_t hl = 0;
-                if (!c.u8v(hl, "IK链角度限制标志")) return;
-                if (hl == 1 && !c.skip(24, "IK链角度上下限")) return;
+                pmxBoneIkLink lk;
+                if (!c.sidx(hi.bidx, lk.bone_index, "IK链骨骼")) return;
+                if (!c.u8v(lk.limit_flag, "IK链角度限制标志")) return;
+                if (lk.limit_flag == 1) {
+                    for (int m = 0; m < 6; ++m) {
+                        if (!c.f32v(lk.limits[static_cast<size_t>(m)],
+                                    "IK链角度上下限")) {
+                            return;
+                        }
+                    }
+                }
+                b.ik.links.push_back(std::move(lk));
             }
         }
+        const bool has_ik = (fl & 0x0020) != 0;
+        doc.bones.push_back(std::move(b));
+        doc.bone_count = static_cast<uint32_t>(doc.bones.size());
+        if (has_ik) ++doc.ik_bone_count;
     }
 
-    // ── morph 块（11 种类型按偏移表步进）──
+    // ── morph 块（11 种类型按偏移表步进；偏移随类型入库，门控/步进不变）──
     if (!c.i32v(n, "morph计数")) return;
     if (n < 0) {
         c.fail("morph 计数为负（" + std::to_string(n) + "）");
         return;
     }
-    doc.morph_count = static_cast<uint32_t>(n);
     for (int32_t i = 0; i < n; ++i) {
-        if (!c.text(hi.utf16, s, "morph名(local)") ||
-            !c.text(hi.utf16, s, "morph名(universal)")) {
+        pmxMorph m;
+        if (!c.text(hi.utf16, m.name, "morph名(local)") ||
+            !c.text(hi.utf16, m.name_en, "morph名(universal)")) {
             return;
         }
-        uint8_t panel = 0;
-        uint8_t ty = 0;
-        if (!c.u8v(panel, "morph面板") || !c.u8v(ty, "morph类型")) return;
-        (void)panel;
+        if (!c.u8v(m.panel, "morph面板") || !c.u8v(m.type, "morph类型")) return;
         int32_t oc = 0;
         if (!c.i32v(oc, "morph偏移数")) return;
         if (oc < 0) {
             c.fail("morph 偏移数为负（" + std::to_string(oc) + "）");
             return;
         }
-        for (int32_t k = 0; k < oc; ++k) {
-            bool ok = true;
-            switch (ty) {
-                case 0:    // group
-                case 9:    // flip (2.1)
-                    ok = c.skip(hi.moidx, "morph引用") && c.skip(4, "morph权重");
-                    break;
-                case 1:  // vertex
-                    ok = c.skip(hi.vidx, "morph顶点索引") &&
-                         c.skip(12, "morph顶点位移");
-                    break;
-                case 2:  // bone
-                    ok = c.skip(hi.bidx, "morph骨骼索引") &&
-                         c.skip(28, "morph骨骼变换");
-                    break;
-                case 3:
-                case 4:
-                case 5:
-                case 6:
-                case 7:  // UV / UV ext 1..4
-                    ok = c.skip(hi.vidx, "morphUV顶点索引") &&
-                         c.skip(16, "morphUV偏移");
-                    break;
-                case 8:  // material：索引 + op 字节 + 112 字节参数
-                    ok = c.skip(hi.midx, "morph材质索引") &&
-                         c.skip(113, "morph材质参数");
-                    break;
-                case 10:  // impulse (2.1)：刚体索引 + 局部标志 + 2×vec3
-                    ok = c.skip(hi.rbidx, "morph冲量刚体索引") &&
-                         c.skip(25, "morph冲量参数");
-                    break;
-                default:
-                    c.fail("morph " + std::to_string(i) + "：未知类型 " +
-                           std::to_string(ty) + "（无法推进偏移）@偏移 " +
-                           std::to_string(c.off));
-                    return;
+        // 门控与 r1 逐字对齐：偏移数为 0 时不进入类型分派（原版循环体不执行
+        // ⇒ 未知类型 + 0 偏移同样静默通过，失败语义不变）
+        bool ok = true;
+        if (oc > 0) switch (m.type) {
+            case 0:    // group
+            case 9: {  // flip (2.1)
+                for (int32_t k = 0; k < oc && ok; ++k) {
+                    pmxMorphGroupOffset o;
+                    ok = c.sidx(hi.moidx, o.morph_index, "morph引用") &&
+                         c.f32v(o.influence, "morph权重");
+                    if (ok) m.group_offsets.push_back(o);
+                }
+                break;
             }
-            if (!ok) return;
+            case 1: {  // vertex
+                for (int32_t k = 0; k < oc && ok; ++k) {
+                    pmxMorphVertexOffset o;
+                    ok = c.idx(hi.vidx, o.vertex_index, "morph顶点索引") &&
+                         c.f32v(o.offset[0], "morph顶点位移") &&
+                         c.f32v(o.offset[1], "morph顶点位移") &&
+                         c.f32v(o.offset[2], "morph顶点位移");
+                    if (ok) m.vertex_offsets.push_back(o);
+                }
+                break;
+            }
+            case 2: {  // bone（平移 vec3 + 旋转 vec4 = 28 字节）
+                for (int32_t k = 0; k < oc && ok; ++k) {
+                    pmxMorphBoneOffset o;
+                    ok = c.sidx(hi.bidx, o.bone_index, "morph骨骼索引") &&
+                         c.f32v(o.translation[0], "morph骨骼变换") &&
+                         c.f32v(o.translation[1], "morph骨骼变换") &&
+                         c.f32v(o.translation[2], "morph骨骼变换") &&
+                         c.f32v(o.rotation[0], "morph骨骼变换") &&
+                         c.f32v(o.rotation[1], "morph骨骼变换") &&
+                         c.f32v(o.rotation[2], "morph骨骼变换") &&
+                         c.f32v(o.rotation[3], "morph骨骼变换");
+                    if (ok) m.bone_offsets.push_back(o);
+                }
+                break;
+            }
+            case 3:
+            case 4:
+            case 5:
+            case 6:
+            case 7: {  // UV / UV ext 1..4（顶点下标 + vec4 = 20 字节）
+                for (int32_t k = 0; k < oc && ok; ++k) {
+                    pmxMorphUvOffset o;
+                    ok = c.idx(hi.vidx, o.vertex_index, "morphUV顶点索引") &&
+                         c.f32v(o.offset[0], "morphUV偏移") &&
+                         c.f32v(o.offset[1], "morphUV偏移") &&
+                         c.f32v(o.offset[2], "morphUV偏移") &&
+                         c.f32v(o.offset[3], "morphUV偏移");
+                    if (ok) m.uv_offsets.push_back(o);
+                }
+                break;
+            }
+            case 8: {  // material：索引 + op 字节 + 112 字节参数（D7 原样入库）
+                for (int32_t k = 0; k < oc && ok; ++k) {
+                    pmxMorphMaterialOffset o;
+                    ok = c.sidx(hi.midx, o.material_index, "morph材质索引") &&
+                         c.u8v(o.op, "morph材质参数");
+                    for (int t = 0; t < 28 && ok; ++t) {
+                        ok = c.f32v(o.params[static_cast<size_t>(t)],
+                                    "morph材质参数");
+                    }
+                    if (ok) m.material_offsets.push_back(o);
+                }
+                break;
+            }
+            case 10: {  // impulse (2.1)：刚体索引 + 局部标志 + 2×vec3 = 25 字节
+                for (int32_t k = 0; k < oc && ok; ++k) {
+                    pmxMorphImpulseOffset o;
+                    ok = c.sidx(hi.rbidx, o.rigid_body_index,
+                                "morph冲量刚体索引") &&
+                         c.u8v(o.local_flag, "morph冲量参数");
+                    for (int t = 0; t < 6 && ok; ++t) {
+                        ok = c.f32v(o.impulse[static_cast<size_t>(t)],
+                                    "morph冲量参数");
+                    }
+                    if (ok) m.impulse_offsets.push_back(o);
+                }
+                break;
+            }
+            default:
+                c.fail("morph " + std::to_string(i) + "：未知类型 " +
+                       std::to_string(m.type) + "（无法推进偏移）@偏移 " +
+                       std::to_string(c.off));
+                return;
         }
+        if (!ok) return;
+        doc.morphs.push_back(std::move(m));
+        doc.morph_count = static_cast<uint32_t>(doc.morphs.size());
     }
 
-    // ── 显示帧块（元素类型 0=骨骼，其余按 morph 索引宽步进——宽松口径）──
+    // ── 显示帧块（元素类型 0=骨骼，其余按 morph 索引宽步进——宽松口径不变）──
     if (!c.i32v(n, "显示帧计数")) return;
     if (n < 0) {
         c.fail("显示帧计数为负（" + std::to_string(n) + "）");
         return;
     }
-    doc.display_frame_count = static_cast<uint32_t>(n);
     for (int32_t i = 0; i < n; ++i) {
-        if (!c.text(hi.utf16, s, "显示帧名(local)") ||
-            !c.text(hi.utf16, s, "显示帧名(universal)") ||
-            !c.skip(1, "显示帧特殊标志")) {
+        pmxDisplayFrame f;
+        if (!c.text(hi.utf16, f.name, "显示帧名(local)") ||
+            !c.text(hi.utf16, f.name_en, "显示帧名(universal)") ||
+            !c.u8v(f.special, "显示帧特殊标志")) {
             return;
         }
         int32_t fc = 0;
@@ -821,59 +979,127 @@ void skip_trailing(cursor_t& c, pmxDocument& doc, const hdr_t& hi) {
             return;
         }
         for (int32_t k = 0; k < fc; ++k) {
-            uint8_t ty = 0;
-            if (!c.u8v(ty, "显示帧元素类型")) return;
-            if (!c.skip(ty == 0 ? hi.bidx : hi.moidx, "显示帧元素索引")) return;
+            pmxDisplayElement el;
+            if (!c.u8v(el.type, "显示帧元素类型")) return;
+            if (!c.sidx(el.type == 0 ? hi.bidx : hi.moidx, el.index,
+                        "显示帧元素索引")) {
+                return;
+            }
+            f.elements.push_back(el);
         }
+        doc.display_frames.push_back(std::move(f));
+        doc.display_frame_count =
+            static_cast<uint32_t>(doc.display_frames.size());
     }
 
-    // ── 刚体块（定长 61 字节 + 名称）──
+    // ── 刚体块（名称 + 骨骼索引 + 61 字节物理参数；字段序按规范：
+    //    bone → group → mask → shape → size/position/rotation → 5 标量 →
+    //    physics mode，合计 1+2+1+12+12+12+4×5+1 = 61）──
     if (!c.i32v(n, "刚体计数")) return;
     if (n < 0) {
         c.fail("刚体计数为负（" + std::to_string(n) + "）");
         return;
     }
-    doc.rigid_body_count = static_cast<uint32_t>(n);
     for (int32_t i = 0; i < n; ++i) {
-        if (!c.text(hi.utf16, s, "刚体名(local)") ||
-            !c.text(hi.utf16, s, "刚体名(universal)") ||
-            !c.skip(hi.bidx, "刚体骨骼索引") ||
-            !c.skip(61, "刚体物理参数")) {
+        pmxRigidBody r;
+        if (!c.text(hi.utf16, r.name, "刚体名(local)") ||
+            !c.text(hi.utf16, r.name_en, "刚体名(universal)") ||
+            !c.sidx(hi.bidx, r.bone_index, "刚体骨骼索引") ||
+            !c.u8v(r.group_id, "刚体物理参数") ||
+            !c.u16v(r.no_collision_mask, "刚体物理参数") ||
+            !c.u8v(r.shape, "刚体物理参数") ||
+            !c.f32v(r.size[0], "刚体物理参数") ||
+            !c.f32v(r.size[1], "刚体物理参数") ||
+            !c.f32v(r.size[2], "刚体物理参数") ||
+            !c.f32v(r.position[0], "刚体物理参数") ||
+            !c.f32v(r.position[1], "刚体物理参数") ||
+            !c.f32v(r.position[2], "刚体物理参数") ||
+            !c.f32v(r.rotation[0], "刚体物理参数") ||
+            !c.f32v(r.rotation[1], "刚体物理参数") ||
+            !c.f32v(r.rotation[2], "刚体物理参数") ||
+            !c.f32v(r.mass, "刚体物理参数") ||
+            !c.f32v(r.move_attenuation, "刚体物理参数") ||
+            !c.f32v(r.rotation_damping, "刚体物理参数") ||
+            !c.f32v(r.repulsion, "刚体物理参数") ||
+            !c.f32v(r.friction, "刚体物理参数") ||
+            !c.u8v(r.physics_mode, "刚体物理参数")) {
             return;
         }
+        doc.rigid_bodies.push_back(std::move(r));
+        doc.rigid_body_count = static_cast<uint32_t>(doc.rigid_bodies.size());
     }
 
-    // ── 关节块（定长 96 字节 + 类型与双刚体索引 + 名称）──
+    // ── 关节块（名称 + 类型 1 字节 + 双刚体索引 + 96 字节 = 8 组 vec3）──
     if (!c.i32v(n, "关节计数")) return;
     if (n < 0) {
         c.fail("关节计数为负（" + std::to_string(n) + "）");
         return;
     }
-    doc.joint_count = static_cast<uint32_t>(n);
     for (int32_t i = 0; i < n; ++i) {
-        if (!c.text(hi.utf16, s, "关节名(local)") ||
-            !c.text(hi.utf16, s, "关节名(universal)") ||
-            !c.skip(1, "关节类型") || !c.skip(hi.rbidx * 2, "关节双刚体索引") ||
-            !c.skip(96, "关节位姿与限位")) {
+        pmxJoint j;
+        if (!c.text(hi.utf16, j.name, "关节名(local)") ||
+            !c.text(hi.utf16, j.name_en, "关节名(universal)") ||
+            !c.u8v(j.type, "关节类型") ||
+            !c.sidx(hi.rbidx, j.rigid_body_a, "关节双刚体索引") ||
+            !c.sidx(hi.rbidx, j.rigid_body_b, "关节双刚体索引")) {
             return;
         }
+        // 96 字节 = 位姿 / 旋转 / 平移上下限 / 旋转上下限 / 平移弹簧 / 旋转弹簧
+        auto rd3 = [&](std::array<float, 3>& a) {
+            return c.f32v(a[0], "关节位姿与限位") &&
+                   c.f32v(a[1], "关节位姿与限位") &&
+                   c.f32v(a[2], "关节位姿与限位");
+        };
+        if (!rd3(j.position) || !rd3(j.rotation) || !rd3(j.position_min) ||
+            !rd3(j.position_max) || !rd3(j.rotation_min) ||
+            !rd3(j.rotation_max) || !rd3(j.position_spring) ||
+            !rd3(j.rotation_spring)) {
+            return;
+        }
+        doc.joints.push_back(std::move(j));
+        doc.joint_count = static_cast<uint32_t>(doc.joints.size());
     }
 
-    // ── 软体块（仅 PMX 2.1；2.0 文件无此块）──
+    // ── 软体块（仅 PMX 2.1；2.0 文件无此块；version>=2.05f 门控不变）──
     if (hi.version >= 2.05f) {
         if (!c.i32v(n, "软体计数")) return;
         if (n < 0) {
             c.fail("软体计数为负（" + std::to_string(n) + "）");
             return;
         }
-        doc.soft_body_count = static_cast<uint32_t>(n);
         for (int32_t i = 0; i < n; ++i) {
-            if (!c.text(hi.utf16, s, "软体名(local)") ||
-                !c.text(hi.utf16, s, "软体名(universal)") ||
-                !c.skip(1, "软体形状") || !c.skip(hi.midx, "软体材质索引") ||
-                !c.skip(25, "软体物理头") || !c.skip(100, "软体配置参数")) {
+            pmxSoftBody sb;
+            if (!c.text(hi.utf16, sb.name, "软体名(local)") ||
+                !c.text(hi.utf16, sb.name_en, "软体名(universal)") ||
+                !c.u8v(sb.shape, "软体形状") ||
+                !c.sidx(hi.midx, sb.material_index, "软体材质索引")) {
                 return;
             }
+            // 物理头：规范字段合计 24 字节（group1 + mask2 + flag1 + b_link4 +
+            // clusters4 + mass4 + margin4 + aero4）+ 重点 步进差额 1 字节 = 现行
+            // 固定 25 字节（D1「读同样 n 字节」硬红线；2.1 真样本缺失、差额
+            // 归属未裁定 —— 见 pmxSoftBody 结构注与手册 §5.2 风险登记）
+            if (!c.u8v(sb.group_id, "软体物理头") ||
+                !c.u16v(sb.no_collision_mask, "软体物理头") ||
+                !c.u8v(sb.flags, "软体物理头") ||
+                !c.i32v(sb.b_link_create_distance, "软体物理头") ||
+                !c.i32v(sb.cluster_count, "软体物理头") ||
+                !c.f32v(sb.total_mass, "软体物理头") ||
+                !c.f32v(sb.collision_margin, "软体物理头") ||
+                !c.i32v(sb.aero_model, "软体物理头") ||
+                !c.u8v(sb.reserved, "软体物理头")) {
+                return;
+            }
+            // 配置 100 字节 = 18 float + 7 int32（与原 skip(100) 等长等序）
+            bool ok = true;
+            for (int t = 0; t < 18 && ok; ++t) {
+                ok = c.f32v(sb.config[static_cast<size_t>(t)], "软体配置参数");
+            }
+            for (int t = 0; t < 7 && ok; ++t) {
+                ok = c.i32v(sb.iterations_stiffness[static_cast<size_t>(t)],
+                            "软体配置参数");
+            }
+            if (!ok) return;
             int32_t ac = 0;
             if (!c.i32v(ac, "软体锚定数")) return;
             if (ac < 0) {
@@ -881,7 +1107,13 @@ void skip_trailing(cursor_t& c, pmxDocument& doc, const hdr_t& hi) {
                 return;
             }
             for (int32_t k = 0; k < ac; ++k) {
-                if (!c.skip(hi.rbidx + hi.vidx + 1, "软体锚定项")) return;
+                pmxSoftBodyAnchor an;
+                if (!c.sidx(hi.rbidx, an.rigid_body_index, "软体锚定项") ||
+                    !c.idx(hi.vidx, an.vertex_index, "软体锚定项") ||
+                    !c.u8v(an.near_mode, "软体锚定项")) {
+                    return;
+                }
+                sb.anchors.push_back(an);
             }
             int32_t pc = 0;
             if (!c.i32v(pc, "软体顶点针数")) return;
@@ -890,8 +1122,12 @@ void skip_trailing(cursor_t& c, pmxDocument& doc, const hdr_t& hi) {
                 return;
             }
             for (int32_t k = 0; k < pc; ++k) {
-                if (!c.skip(hi.vidx, "软体顶点针")) return;
+                uint32_t vi = 0;
+                if (!c.idx(hi.vidx, vi, "软体顶点针")) return;
+                sb.vertex_pins.push_back(vi);
             }
+            doc.soft_bodies.push_back(std::move(sb));
+            doc.soft_body_count = static_cast<uint32_t>(doc.soft_bodies.size());
         }
     }
 }
@@ -946,6 +1182,9 @@ size_t pmxModel::byte_size() const noexcept {
     // 计划 §5.4 公式：容器 size()*sizeof（非 capacity）、string 按 size()、
     // 行内标量不计；pmxVertex 为 36 字节无填充 POD 可整块计（objVertex 先例），
     // pmxMaterial 含 string 故逐成员递归（gltf 先例：数组计 size()*4、标量不计）。
+    // P-T1 起新入库容器同口径：纯值布局元素（无 string/vector）整块 sizeof、
+    // 含 string 的结构逐成员（string→size()、std::array→sizeof、标量不计）。
+    // 逐项公式与真样本手算式见手册 §5.5 与测试注释。
     size_t total = 0;
     total += document_.vertices.size() * sizeof(pmxVertex);
     total += document_.indices.size() * sizeof(uint32_t);
@@ -962,7 +1201,55 @@ size_t pmxModel::byte_size() const noexcept {
     }
     total += document_.name.size() + document_.name_en.size() +
              document_.comment.size() + document_.comment_en.size();
-    // version 与 *_count 扩展点为行内标量，不计
+
+    // ── P-T1 新入库容器（2026-10-27 方案 T1）──
+    total += document_.add_uv.size() * sizeof(float);  // 扁平追加 UV
+    total +=
+        document_.vertex_deforms.size() * sizeof(pmxVertexDeform);  // 72，POD 整块
+    for (const auto& b : document_.bones) {
+        total += b.name.size() + b.name_en.size();
+        total += b.position.size() * sizeof(float) +
+                 b.tail_offset.size() * sizeof(float) +
+                 b.fixed_axis.size() * sizeof(float) +
+                 b.local_axis_x.size() * sizeof(float) +
+                 b.local_axis_z.size() * sizeof(float);  // 5×12 = 60
+        total += b.ik.links.size() * sizeof(pmxBoneIkLink);  // 32，POD 整块
+        // 行内标量（parent_index/layer/flags/继承/external_parent_key/IK 三标量）不计
+    }
+    for (const auto& mo : document_.morphs) {
+        total += mo.name.size() + mo.name_en.size();
+        total += mo.group_offsets.size() * sizeof(pmxMorphGroupOffset);
+        total += mo.vertex_offsets.size() * sizeof(pmxMorphVertexOffset);
+        total += mo.bone_offsets.size() * sizeof(pmxMorphBoneOffset);
+        total += mo.uv_offsets.size() * sizeof(pmxMorphUvOffset);
+        total += mo.material_offsets.size() * sizeof(pmxMorphMaterialOffset);
+        total += mo.impulse_offsets.size() * sizeof(pmxMorphImpulseOffset);
+    }
+    for (const auto& f : document_.display_frames) {
+        total += f.name.size() + f.name_en.size();
+        total += f.elements.size() * sizeof(pmxDisplayElement);  // 8，POD 整块
+    }
+    for (const auto& r : document_.rigid_bodies) {
+        total += r.name.size() + r.name_en.size();
+        total += (r.size.size() + r.position.size() + r.rotation.size()) *
+                 sizeof(float);  // 3×12 = 36
+    }
+    for (const auto& j : document_.joints) {
+        total += j.name.size() + j.name_en.size();
+        total += (j.position.size() + j.rotation.size() + j.position_min.size() +
+                  j.position_max.size() + j.rotation_min.size() +
+                  j.rotation_max.size() + j.position_spring.size() +
+                  j.rotation_spring.size()) *
+                 sizeof(float);  // 8×12 = 96
+    }
+    for (const auto& sb : document_.soft_bodies) {
+        total += sb.name.size() + sb.name_en.size();
+        total += sb.config.size() * sizeof(float) +
+                 sb.iterations_stiffness.size() * sizeof(int32_t);  // 72+28 = 100
+        total += sb.anchors.size() * sizeof(pmxSoftBodyAnchor);     // 12，POD 整块
+        total += sb.vertex_pins.size() * sizeof(uint32_t);
+    }
+    // add_uv_count 与 *_count 条目数为行内标量，不计
     return total;
 }
 
@@ -1035,9 +1322,9 @@ mylib::result<pmxDocument> parse_pmx(const std::string& path) {
             return res::failure(e.code, e.msg);
         }
 
-        // ③ 尾部块跳过（D13）：失败/多余字节 → `_war` 保已解析内容继续
-        //    （宽松恢复边界：核心块完整即可加载，见头注与手册）
-        skip_trailing(c, doc, hi);
+        // ③ 尾部块入库（P-T1）：失败/多余字节 → _war 保已解析内容继续
+        //    （宽松恢复边界：核心块完整即可加载，见头注与手册；D5 失败语义不变）
+        parse_tail_blocks(c, doc, hi);
         if (!c.err.empty()) {
             notes.add("尾部块（骨骼/morph/显示帧/刚体/关节）不完整：" + c.err +
                       "；核心内容已完整解析，继续加载");

@@ -20,7 +20,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -75,6 +78,18 @@ mylib::result<HeadBinding> make_head_binding(const HeadSpec& spec,
 // ── 原始预测（与 Python RawModelOutput 同构；两条后端共用这一层） ───────────
 // 行布局：0:4 = box cx,cy,w,h（letterbox 像素）| 4:4+nc = 各类 sigmoid 概率 |
 //         4+nc: = kpt 段，每 KEYPOINT_DIM=3 行一组 (x, y, vis)，按 class_kpt_channel 定位。
+//
+// ★★ kpt 解码约定（C7，逐条硬性；由 v3/run/raw_merge.h 的公共适配层填写）★★
+// - **坐标域 = letterbox 像素**（640 画布），不是原图像素：任何消费方只能经
+//   `to_origin_coord` / `to_origin_box` 做**一次**逆映射（除以 letterbox_ratio、
+//   减 letterbox_pad、再夹到 image_hw），不得自己另做一套换算。
+// - **vis 原样**：图内已完成 sigmoid（值域 (0,1)），`gather_keypoint` / 框滤 / 时序
+//   一律直接使用该数值，**绝不再做 sigmoid**（再 sigmoid 是静默数值错，不是恒等）。
+// - **decode_folded 语义**：true = 上游（pose 图的 pose_head / ONNX output0）已经完成
+//   `dist2bbox × stride` 与 `sigmoid(vis)` 全部解码，本对象只是「按 anchor 列好的表」；
+//   false = 旧口径（det 侧原始拼接 + 4D 空间 kpt 张量），由公共适配层解码/搬运。
+//   声明 true 后，任何再次 dfl_decode / 再次 sigmoid(vis) 的路径都必须先过
+//   `check_decode_op`（否则确定性拒绝），见下方注释。
 struct RawPrediction {
     std::int64_t nc = 0;
     std::int64_t kpt_channels = 0;
@@ -85,12 +100,91 @@ struct RawPrediction {
     double letterbox_ratio = 1.0;
     std::array<double, 2> letterbox_pad{0.0, 0.0};
     std::array<std::int64_t, 2> image_hw{0, 0};  // 原图 (高, 宽)
+    // 上游是否已完成解码（坐标 = letterbox 像素、vis 已 sigmoid）。缺省 false 保持旧口径。
+    bool decode_folded = false;
 
     std::int64_t rows() const noexcept { return 4 + nc + kpt_channels; }
     double at(std::int64_t row, std::int64_t anchor) const noexcept {
         return values[static_cast<std::size_t>(row * anchors + anchor)];
     }
 };
+
+// ── [T13-C] det 子集兜底：结构视图 / 结构条件 / 一次性提示门（纯结构化，无副作用）──
+// 场景（C-2）：上游原始预测仍带 kpt 段（kpt_channels > 0），但本次要用的 head 侧
+// **没有任何 kpt 通道**（kpt_channels == 0，例如 IR pose 事实不可用 ⇒ 通用 pose spec
+// 构造不出来，只能按 det-only 解码）。这不是数据错误：kpt 段只是 det 段之后的结构
+// 后缀（行布局「det 行在前」，见上文 RawPrediction 注释），det 解码只读 0:4+nc 行。
+// 直接把带 kpt 段的 raw 交给 det-only head 会让 check_raw_prediction 报 V3P1001
+// （通道数不一致），所以这里给一个**只解框**的结构子集视图。
+//
+// det_only_view：按既有行布局把 raw 截成 kpt_channels=0、values.size()==(4+nc)*anchors
+// 的视图。**纯结构化**：不重排、不重算、不改任何数值，det 段逐位相同（逐行逐列可对拍），
+// 入参不被修改；det 段之外的元信息（letterbox / image_hw / decode_folded）原样保留
+// （反算口径不变，框坐标域仍是 letterbox 像素）。
+// 越界不读：values 尺寸不足时按 min 截断（此时 rows×anchors 与尺寸不符，交给
+// check_raw_prediction 报 V3P1001，不在这里猜）。
+inline RawPrediction det_only_view(const RawPrediction& raw) {
+    RawPrediction v;
+    v.nc = raw.nc;
+    v.kpt_channels = 0;   // ⇒ rows() == 4 + nc（kpt 段被结构性丢弃）
+    v.anchors = raw.anchors;
+    const std::int64_t det_rows = 4 + (raw.nc > 0 ? raw.nc : 0);
+    const std::size_t want =
+        (det_rows > 0 && raw.anchors > 0)
+            ? static_cast<std::size_t>(det_rows) * static_cast<std::size_t>(raw.anchors)
+            : 0;
+    const std::size_t n = std::min(want, raw.values.size());
+    v.values.assign(raw.values.begin(),
+                    raw.values.begin() + static_cast<std::ptrdiff_t>(n));
+    v.letterbox_ratio = raw.letterbox_ratio;
+    v.letterbox_pad = raw.letterbox_pad;
+    v.image_hw = raw.image_hw;
+    v.decode_folded = raw.decode_folded;
+    return v;
+}
+
+// 结构条件（纯判断）：raw 侧带 kpt 段、head 侧没有 kpt 通道 ⇒ 只能只解框。
+// 负向边界很重要：正常 pose（head 有 kpt 通道）与 office（raw 无 kpt 段）都必须为
+// false —— 兜底绝不能在正常路径上生效（C-2）。
+inline bool needs_det_only_fallback(const RawPrediction& raw,
+                                    const HeadBinding& head) noexcept {
+    return raw.kpt_channels > 0 && head.kpt_channels == 0;
+}
+
+// 一次性提示门：调用方在首次触发时打一行日志，之后静默（C4：绝不逐帧刷同一行）。
+// 线程安全（compare_exchange）：多线程下也只有一次返回 true。
+struct OnceNotice {
+    std::atomic<bool> fired{false};
+    bool first() noexcept {
+        bool expected = false;
+        return fired.compare_exchange_strong(expected, true);
+    }
+    void reset() noexcept { fired.store(false, std::memory_order_relaxed); }
+};
+
+// ── 解码契约静态自检入口（C7：解码不重复执行） ─────────────────────────────
+// 任何「二次解码」的实现（det 的 8 行 DFL、kpt vis 的 sigmoid）在动手前必须先过这里：
+//   decode_folded == false ⇒ 放行（原始拼接/合成路径，本来就要解码）；
+//   decode_folded == true  ⇒ 确定性拒绝（V3P1001），报文点名被禁止的操作。
+// 负向自检见 test/probe：对同一份 decode_folded=true 的 RawPrediction 分别请求
+// dfl_decode 与 sigmoid_vis，两次都必须失败（证明「禁止位」真的生效）。
+enum class DecodeOp {
+    dfl_decode = 0,   // det 原始拼接的 8 行 DFL → bbox（dist2bbox × stride）
+    sigmoid_vis = 1,  // kpt 段 vis 的 sigmoid（图内已完成 ⇒ 禁止再做）
+};
+
+mylib::result<void> check_decode_op(const RawPrediction& raw, DecodeOp op);
+
+// ── vis 不二次 sigmoid 的负向自检（可执行） ────────────────────────────────
+// 前提：raw.decode_folded == true。断言两件事：
+//   ① `gather_keypoint` 取出的 conf 与 raw 中存储的 vis **逐位相等**（没有任何变换）；
+//   ② 该值若被误当作 logits 再做一次 sigmoid 会得到**不同**的数值
+//      （⇒「二次 sigmoid」是可检测的变换，自检不是形式主义）。
+// 任一不成立 ⇒ 确定性失败（V3P1001），自检失败即表示解码契约被破坏。
+mylib::result<void> check_vis_not_resigmoided(const RawPrediction& raw,
+                                              const HeadBinding& head,
+                                              std::int64_t class_id,
+                                              std::int64_t anchor);
 
 // 形状/通道自检（确定性错误 V3P1001）：nc / kpt_channels 必须与 head 绑定一致
 mylib::result<void> check_raw_prediction(const RawPrediction& raw,
@@ -150,6 +244,14 @@ struct GatheredKeypoint {
 
 // 取**本类那一个** slot 的第一个关键点（激光有效破坏点 = 主茎基部）。
 // 作物类（class_kpt_channels == 0）恒返回 nullopt —— 结构上没有通道，与阈值无关。
+//
+// ★ 已解码通道的取值口径（C7）：
+//   - 只做「本类 slot 通道 → 行号」的**直接取值**（行 = 4 + nc + class_kpt_channel），
+//     不做任何空间张量 gather（4D [1,C,H,W] 的逐像素搬运属于上游合并适配层，
+//     不在这里做）；
+//   - 坐标原样返回（letterbox 像素），由 `to_origin_coord` 只做**一次**逆映射；
+//   - vis 原样返回（图内已 sigmoid），**不再做 sigmoid、不做阈值处理**
+//     （low_kp_conf 是第 3 步的 veto 判据，不是本函数的解码动作）。
 std::optional<GatheredKeypoint> gather_keypoint(const RawPrediction& raw,
                                                 const HeadBinding& head,
                                                 std::int64_t class_id,

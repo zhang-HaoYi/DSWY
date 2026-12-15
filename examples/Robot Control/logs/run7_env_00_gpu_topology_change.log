@@ -1,0 +1,19 @@
+== 环境变更取证：GPU 拓扑改变（用户告知 2026-12-06 19:41） ==
+采集时间：2026-12-06T19:41:48.1085448+08:00
+分支：main  HEAD：69a84936992cb887bff1e0e58b22afa605cecd88
+
+-- 用户原话（m00109）--
+「记录环境改变：当前显示为5060，所以深度会变快，但不是问题解决。
+建议：运行时，用临时变量挂在核显上，以测试算法改进的成果」
+
+-- 显示适配器（Win32_VideoController） --
+
+Name                               Status CurrentHorizontalResolution CurrentVerticalResolution DriverVersion
+----                               ------ --------------------------- ------------------------- -------------
+GameViewer Virtual Display Adapter OK                                                           15.6.5.199
+MuMu Virtual Display Adapter       OK                                                           20.36.41.498
+AMD Radeon(TM) 610M                OK                                                           32.0.21045.29003
+NVIDIA GeForce RTX 5060 Laptop GPU OK     1920                        1080                      32.0.16.2140
+
+
+-- 说明：有分辨率的适配器即当前接屏者 --

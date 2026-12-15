@@ -92,6 +92,10 @@ DEBUG_TEST(device_caps, device_info_fields_present_and_in_range) {
     DEBUG_EXPECT_TRUE(g_info.max_compute_work_group_size >= 64);
     DEBUG_EXPECT_TRUE(g_info.max_compute_work_group_count[0] > 0);
 
+    // T1：DX12 无用户可寻址的共享内存（LDS）上限概念，D3D12 不提供对应查询接口，
+    // 故该字段保持默认 0（未知）；GL/VK 后端才上报真值。
+    DEBUG_EXPECT_EQ(g_info.max_compute_shared_memory_size, 0u);
+
     // 与设备自身后端类型一致
     DEBUG_EXPECT_TRUE(g_dev->get_backend_type() == g_info.backend);
 }

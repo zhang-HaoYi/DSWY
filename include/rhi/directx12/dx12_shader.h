@@ -3,6 +3,7 @@
 #include "../resources.h"
 #include "../types.h"
 #include "../fp16_env.h"  // P6-B R1：_fp16_native 标记 / name 提示 / 可用性缓存
+#include "../debug/rhi_debug_config.h"  // RHI_DEBUG_ENABLE：谓词内调试日志的编译期门
 #include "dx12_utils.h"
 #include "dx12_shader_reflection.h"
 #include "../../message/print.hpp"
@@ -289,24 +290,36 @@ namespace directx12 {
             return bytecode;
         }
 
+        // 以下 4 个 has_ 谓词是热路径（dx12_pipeline 每次建管线都调用），
+        // 日志包在 RHI_DEBUG_ENABLE 内：关闭态整段不进 obj，开启态输出与旧实现
+        // 逐字一致（仍走 print(MES::_log, ...)，未加追踪前缀）。返回值与日志无关，
+        // 两态都只看成员指针。
         bool has_vertex_shader() const { 
+#if RHI_DEBUG_ENABLE
             print(MES::_log, "<DX12_Shader> [DEBUG] has_vertex_shader=" + 
                   std::to_string(m_vertex_shader != nullptr));
+#endif
             return m_vertex_shader != nullptr; 
         }
         bool has_pixel_shader() const { 
+#if RHI_DEBUG_ENABLE
             print(MES::_log, "<DX12_Shader> [DEBUG] has_pixel_shader=" + 
                   std::to_string(m_pixel_shader != nullptr));
+#endif
             return m_pixel_shader != nullptr; 
         }
         bool has_geometry_shader() const { 
+#if RHI_DEBUG_ENABLE
             print(MES::_log, "<DX12_Shader> [DEBUG] has_geometry_shader=" + 
                   std::to_string(m_geometry_shader != nullptr));
+#endif
             return m_geometry_shader != nullptr; 
         }
         bool has_compute_shader() const { 
+#if RHI_DEBUG_ENABLE
             print(MES::_log, "<DX12_Shader> [DEBUG] has_compute_shader=" + 
                   std::to_string(m_compute_shader != nullptr));
+#endif
             return m_compute_shader != nullptr; 
         }
 

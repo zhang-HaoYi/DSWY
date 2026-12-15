@@ -1,0 +1,85 @@
+# gate7 观察项 O1-O4 + T1 质量轮遗留观察项裁定（只读取证）
+# captured: 2026-12-06 15:38:19
+
+=== O1: 包内 release 变体 realsense2.dll 缺 lz4.dll（err=126）===
+# command: Get-ChildItem build\bin\<cfg>\Robot Control\package\{stereo,realsense}_camera_node\*.dll
+  Debug/stereo_camera_node: realsense2.dll(4946432), realsense2d.dll(16176640)
+  Debug/realsense_camera_node: lz4d.dll(198656), realsense2.dll(4946432), realsense2d.dll(16176640)
+  Release/stereo_camera_node: realsense2.dll(4946432), realsense2d.dll(16176640)
+  Release/realsense_camera_node: lz4.dll(124416), realsense2.dll(4946432), realsense2d.dll(16176640)
+  实测：stereo_camera_node 两配置均只有 realsense2.dll + realsense2d.dll，无 lz4.dll/lz4d.dll；
+        realsense_camera_node 两配置均含 lz4.dll/lz4d.dll + realsense2.dll/realsense2d.dll。
+  探针（%TEMP%\t4img\dllprobe.py，64 位 python，见 run3_t4_48）：
+    Release/realsense_camera_node realsense2.dll  -> LOAD OK, rs2_create_context resolved
+    Debug/realsense_camera_node   realsense2d.dll -> LOAD OK, rs2_create_context resolved
+    Release/stereo_camera_node    realsense2.dll  -> LOAD FAIL (缺 lz4.dll, err=126)
+    Debug/stereo_camera_node      realsense2d.dll -> LOAD FAIL (缺 lz4d.dll, err=126)
+    stereo_camera_node.exe 导入表 -> realsense2 条目数 = 0（不依赖）
+  裁定：需修复（非阻断）。运行时零影响（stereo exe 不导入 realsense2），但包内留了不可加载的 DLL。
+        建议从 stereo_camera_node 包移除 realsense2{,d}.dll（首选），或补拷 lz4{,d}.dll。
+
+=== O2: stereo 包内 realsense2{,d}.dll 是 12-03 遗留惰性文件 ===
+  与 O1 同根因：stereo_camera_node 的 CMake POST_BUILD 复制了 realsense2 两变体但从不使用。
+  裁定：需修复（清理项，与 O1 一并处理）。
+
+=== O3: image 组播重组 500ms 库侧超时 ===
+  库常量：include/message/node/fragment_codec.h:74 kReassemblyTimeoutMs = 500
+           include/message/node/fragment_codec.h:72 kMaxFragmentBody = 1368
+  单帧尺寸：1280*720*3 + 20 = 2764820 B -> 2022 片/帧
+  T4 实测（run3_t4_41）：外部监听器 11 个完整帧，分片到达跨度 span_ms min/med/max = 1124.7 / 1427.6 / 2364.8
+  节点侧同 run：[frag] image_stereo reassembled=0 timeout=39 drop_rate=100.00%（默认 image-rate 5Hz）
+  降速 --image-rate 2 时最短跨度 211.5ms -> 节点侧出现 image=2 (tx_match 2)、reassembled=2
+  裁定：仅记录（接受）。C2 禁改库；README §2.1.1 第 233 行 + §5.4 第 437 行已记录该口径。
+        非实现缺陷：分片全部到达、CRC 全对、像素与 TX 一致，仅整帧重组超窗口。
+
+=== O4: 0 字节 .log.err 杂散文件 ===
+  .err 文件总数=15，0 字节数=15
+    fix1_sim.err                                         0 B
+    fix1_ui.err                                          0 B
+    main.log.err                                         0 B
+    run10_sim_cfg.err                                    0 B
+    run10_ui_cfg.err                                     0 B
+    run13_ext.err                                        0 B
+    run13_sim.err                                        0 B
+    run13_ui.err                                         0 B
+    run3_mock.err                                        0 B
+    run3_t3_07_cloud_axis_after_g9_g10.log.err           0 B
+    run3_t4_40_t3_stereo_run.log.err                     0 B
+    run9_sim.err                                         0 B
+    run9_ui.err                                          0 B
+    sim_robot_node.log.err                               0 B
+    sim_run1.log.err                                     0 B
+  来源：证据采集脚本的 stderr 重定向（Start-Process -RedirectStandardError）产物，stderr 为空时留 0 字节文件。
+  裁定：仅记录（接受）。非仓库代码问题；本轮 run3_t4_40 亦产生 1 个同类文件，属同一采集模式。
+
+=== T1 质量轮遗留观察项裁定 ===
+  C1 README D2 字段表 models 行描述：已更新 —— README 第 144 行现写「首个 CLI 根包的 models[0] 决定主界面模型（2 期 T4 单根、3 期 T1 多根改取首根，§6.1；未声明回退 assets/robot.stl）」
+     -> 已闭环，无需再改。
+  C5 证据索引 §8 与 §2.1 双口径不一致：确认存在 —— README §8（510-536）收录 run3_t2_*(14) 与 run3_t3_*(14)，未收录任何 run3_t1_*；
+     run3_t1_* 的索引写在 §2.1 第 235 行「证据索引」段内。两处口径不统一但信息不缺失。
+     -> 仅记录（低优先级文档整理项）；本轮为只读，未改 README。
+  门 2/3 子进程 stdout 不落日志：确认 —— --run 拉起的包进程用 CREATE_NEW_CONSOLE，stdout 进各自控制台，不落文件；
+     故 argv 取证只能靠 [run] 命令行回显 + 行为采样（--cmd "--duration 3" 后进程 3s 消失）+ 对照组。属 D1/D2 既定语义，非缺陷。
+     -> 结论中须写明该取证限制（已在最终答复列明）。
+  门 5 中途 reap 未复现：本轮未复现，run3_t4_22/23 均在 --smoke 结束后正常 reap（[run] rocore 退出，回收子进程: 2 个子进程）。
+     -> 仅记录（历史偶发，未复现）。
+  1s 采样时序漂移：属采样脚本 sleep 精度，预期行为，非缺陷 -> 仅记录。
+
+=== README 与实现不一致项（只读发现，未修改）===
+  1) README:34（§1.1 stereo 行）仍写「真机未接入，记未验证」——T4 环境双目相机已在线并全部取证通过。
+  2) README:425（§5.3 未验证口径段）仍写「stereo 双目相机未接入（2026-12-05 用户确认）→ 门②③④⑤⑥ 与门⑮-stereo 全部记未验证」。
+  3) CHANGELOG.md 无 3 期（--run 多包/--cmd、--help 双形态、stereo/realsense 两包）任何记录；最近小节为 2026-12-06 灵枢，2 期有独立小节（第 76 行）。
+  -> 三项均属「文档未跟上实现」，非实现缺陷；本轮只读不得修改，须在最终答复中列为需父会话补写的文档项。
+
+=== O1/O2 精确 DLL 矩阵（实测，2026-12-06 15:37）===
+  Debug   /stereo_camera_node    : realsense2.dll, realsense2d.dll
+  Debug   /realsense_camera_node : lz4d.dll, realsense2.dll, realsense2d.dll
+  Release /stereo_camera_node    : realsense2.dll, realsense2d.dll
+  Release /realsense_camera_node : lz4.dll, realsense2.dll, realsense2d.dll
+  读法：stereo 两配置均无 lz4/lz4d -> 包内 realsense2.dll 与 realsense2d.dll 均无法加载（err=126）。
+        realsense 的 Debug 目录只有 lz4d.dll（无 lz4.dll）-> release 变体 realsense2.dll 加载失败；
+        realsense 的 Release 目录只有 lz4.dll（无 lz4d.dll）-> debug 变体 realsense2d.dll 实测仍可加载（惰性依赖）。
+        两个包各自需要的变体（Debug 用 realsense2d.dll / Release 用 realsense2.dll）在 realsense_camera_node 包内均加载成功。
+  根因（examples/Robot Control/CMakeLists.txt:391-407）：R9 部署块对 stereo_camera_node 与 realsense_camera_node 两个 target 都复制 realsense2 两变体，
+        但从未复制 lz4/lz4d 依赖；且 stereo_camera_node 根本不链接 realsense2（导入表 0 条），属无谓复制。
+  修法建议（下一轮实现）：把 :397 的 foreach 限定为 realsense_camera_node，或补拷 lz4 两变体。

@@ -1,0 +1,26 @@
+命令: rocore.exe --help python_sidecar
+退出码: 0
+时间: 2026-12-03T22:00:13.2144592+08:00
+口径: 质量轮门2复跑——--help python_sidecar 转发 python entry
+---- 运行前进程清单 ----
+(empty)
+---- 输出 ----
+[2348] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[22:00:10.766] [INF] --help 转发 [python_sidecar]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\.venv\python-3.12\Scripts\python.exe" -u "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\python_sidecar\announce.py" --help  cwd=E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\python_sidecar
+usage: announce.py [-h] [--name NAME] [--host HOST] [--port PORT]
+                   [--subs SUBS] [--group GROUP] [--gport GPORT]
+
+无 Master 组播侧载（公告订阅表 + 双向收发）
+
+options:
+  -h, --help     show this help message and exit
+  --name NAME    本节点名（公告用）
+  --host HOST    对外可达地址（公告给 C++，须可访问）
+  --port PORT    HTTP 收消息端口
+  --subs SUBS    本节点订阅的 topic，逗号分隔（进公告 subs）
+  --group GROUP
+  --gport GPORT
+[2348] [32m|INF|[37m<uid_manager> 析构
+[0m
+---- 运行后进程清单（+2s）----
+(empty)

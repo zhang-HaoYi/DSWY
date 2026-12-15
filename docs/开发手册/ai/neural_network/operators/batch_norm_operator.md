@@ -13,6 +13,7 @@
 - [5. 行为详解](#5-行为详解)
 - [6. 完整示例](#6-完整示例)
 - [7. 常见问题](#7-常见问题)
+- [8. 批维栈化下的口径](#8-批维栈化下的口径)
 
 ## 1. 模块定位
 
@@ -127,7 +128,7 @@ mylib::result<Tensor> forward(const Tensor& input) override;
 
 1. 内部统一为 4D `[N, C, H, W]`，3D 输入在返回时 squeeze 回 3D。
 2. 训练态逐通道算 batch 均值与有偏方差；推理态取 `running_mean_` / `running_var_`。
-3. 归一化 `xhat = (x - mean) / sqrt(var + eps)`，输出 `y = gamma * xhat + beta`，同时缓存 `cached_xhat_` 与 `cached_inv_std_`。
+3. 归一化 `xhat = (x - mean) / sqrt(var + eps)`，输出 `y = gamma * xhat + beta`，同时缓存 `cached_xhat_` 与 `cached_inv_std_`。推理态的归一化+仿射循环自 **T6（2026-11-22）** 起为「通道→样本→空间」连续遍历（每元素算式与顺序逐字不变），病根/改法/位级证据见 **§5.7**。
 4. 训练态滑动更新 running 统计：`running = 0.9 * running + 0.1 * batch`。**CPU 路径在本函数内即时完成；GPU 路径只置 `pending_running_stats_`，实际读回与 EMA 在每步 grad epilogue（collect→multi 下载→finish）执行**（非批录制场景立即 flush；批内禁止热路径同步，见 §5.6）。
 5. 返回与输入同 rank 的输出。
 
@@ -146,8 +147,10 @@ mylib::result<Tensor> backward(const Tensor& grad_output) override;
 处理流程（与实现一致）：
 
 1. `cached_xhat_` 为空时先 `ensure_cpu_backward_cache_from_gpu_stats()` 惰性取回 GPU 驻留统计。
-2. 逐元素累加 `dbeta = Σg`、`dgamma = Σ(g·xhat)`。
-3. 逐通道求 `dx = gamma * inv_std * (g - mean(g) - xhat * mean(g·xhat))`，其中两个 mean 都除以 `N*H*W`。
+2. **单趟**遍历累加 `dbeta = Σg`、`dgamma = Σ(g·xhat)`（每元素只碰一次、无过滤、无整数除余；T7 起，
+   改前这一段本来就是单趟 O(E)，只是每元素带 `(idx/spatial)%C` 两次整数除/取模；真正的
+   「外层按通道 × 内层整张量重扫」的 O(C·E) 只在 dx 段，见 §5.8）。
+3. 逐通道、逐样本→空间连续块求 `dx = gamma * inv_std * (g - mean(g) - xhat * mean(g·xhat))`，其中两个 mean 都除以 `N*H*W`（同样是单趟、每元素只写一次）。
 4. `add_grad_inplace` 累积 dgamma/dbeta 到参数，返回 `dx`。
 
 > ⚠️ dgamma/dbeta 是纯累积，不除 batch 数。梯度清零与归一化属于训练器职责。
@@ -269,6 +272,106 @@ forward 先过 `check_layout(input)` 运行期布局断言，失败透传其错�
 5. 复合算子（ConvBnSiLU/C2f/SPPF/DetectHead）的 collect/finish/flush 经 `sub_operators()` 递归转发，修复自动全覆盖。
 6. 已知暖机：小数据集下 running 以 momentum=0.1 洗掉 0/1 初值需数十轮，早期 eval 数字可能偏怪——BN 标准语义、随训练收敛。
 
+### 5.7 推理归一化循环重写（T6，2026-11-22）
+
+**病根**（只影响**推理**路径的归一化+仿射循环，`training_ == false` 分支）：原实现按通道遍历，但内层是**整块全元素扫描 + 过滤**——
+
+```text
+for c in [0, C):                       // 每通道扫一遍整块
+    for idx in [0, N*C*H*W):
+        if ((idx / spatial) % C != c) continue;   // 每个元素两次整数除/取模
+        ... xhat = (x - mc) * inv_std; y = gc * xhat + bc; ...
+```
+
+⇒ 走满 **O(N·C²·H·W)** 次判断、每元素两次整数除/取模；office@640 上 BN 单次前向 **49.215 ms**、占 c2f 墙钟 **91.77%**，是当时整帧最大热点。
+
+**改法（每元素算式与顺序逐字不变）**：
+
+- 遍历顺序改为「**通道 → 样本 → 空间**」连续遍历（`base = (n*C + c) * spatial`，`idx = base .. base+spatial`），**无过滤、无除法/取模**，每元素只碰一次；
+- 每个元素的算术与原来**逐字相同**：仍是 `xhat = (x − mean_c) * inv_std_c` → `y = gamma_c * xhat + beta_c`（**刻意不预计算 `scale/shift`**，否则会改变舍入点、破位级）；
+- **训练态归约未动**：`batch_mean` / `batch_var` 两趟归约、running EMA 路径、GPU 路径全部零改动。
+
+**FMA 收缩防护（关键约束，改这段前必读）**：新循环与旧循环的元素算式逐字相同，但编译器仍可能在收缩开启时把 `xhat` 的乘加并成 FMA。为使**推理输出逐位不变**，循环体被隔离为**文件级 `static` 函数** `bn_normalize_affine_loop(...)`，并在其定义前后用 `#pragma float_control(push)` / `(precise, on)` / `(pop)` 包住——只关这一段，训练态归约的编译模式保持原样，构建无 C4177。
+
+> ⚠ **`float_control(precise, on)` 在 MSVC 上只接受文件作用域**：写在函数体内或命名空间内都报 **C4177 并被忽略**（本项目已实测）。因此：**若将来有人把这个 `static` 函数内联回成员函数，防护会静默失效**，只剩一条 C4177 告警 ⇒ 改这一段时必须检查构建告警、不要"顺手内联"。
+
+**性能（office@640、`MYLIB_C2F_PROFILE=1`、3 帧；`old/t6_bn_logs/REPORT.md` §3）**：
+
+| 项 | 改前 | 改后 |
+|---|---|---|
+| BN 每帧（c2f 内 8 次） | **1771.729 ms** | **17.746 ms**（−99.0%，≈100×） |
+| BN 单次 | 49.215 ms | **0.493 ms** |
+| BN 占 c2f 墙钟 | **91.77%** | **13.01%** |
+| BN 有效带宽（3 遍×4 B） | 0.054 GB/s | **2.5966 GB/s**（≈48×） |
+| c2f 每帧 | 1930.6 ms | **136.368 ms** |
+| office@640 单帧帧时（bench latency 5 帧，V3-manual） | 2309.5 ms（T5 历史基线，BN 修复前）/ 2499.887 ms（改前同参含探针开销） | **276.224 / 274.262 ms**（BN 修复后）→ **中位 202.8 ms**（185.0–238.4，`AB2` §2，`inline_intraop=true` 臂）；融合 arm 的 CPU 比值中位 ≈ **1.03**（`old/t6_fusion_arm/REPORT.md` §4）⇒ **融合对 CPU 无已确认收益**，只登记量级 |
+
+**位级证据（2115 条哈希、0 差异）**：**env 门控的常驻哈希探针**（`MYLIB_BN_HASH=1`，缺省零开销）对**每次 CPU 前向的输出缓冲**打印 FNV-1a64（`[bn-hash] in=[N,C,H,W] h=…`），未设 env 时静态 false ⇒ 零输出、零额外遍历（实测未设时行数 **0**）。
+
+- 640 与 160 两档各 **2115 条 `[bn-hash]` 行**，改前 vs 改后 **排序多重集逐行 0 差异**；
+- 为什么用多重集：**行序本身不确定**——同一改后二进制连跑两次逐行差 **307/2115**（多线程交错决定顺序），故「逐行位置比对」不可行；任何单个元素的位变化都会改变该行哈希 ⇒ 多重集不等。
+- **强度与遗留**：强度依赖「每个前向输出都进哈希 + 2115 行覆盖 V1/V2/V3 全臂 + FNV 无碰撞」；**训练态未做位级基线**（本轮只证推理路径，训练归约代码与编译作用域均未变）。`plan_hash` 两档逐字不变（`5952f002b21f1ab6` / `bb0067336ec62d80`）——**T9（融合缺省开）后仍逐字不变**：bench 侧 `opts.enable_fusion = fusion_arm` 是显式赋值、且该两档的注册表不含融合规则，缺省翻转对它们零影响（T9 实跑复核）。
+
+**残余风险**：①FMA 防护依赖文件作用域（见上）；②哈希证明是多重集口径，不是逐行；③训练态位级未验；④c2f 探针自身带 `steady_clock` 观测开销（改前/改后同口径，可比）。
+
+### 5.8 反向单趟重写（T7，2026-12-13）
+
+**病根**（只影响 CPU `backward`，且**只有 dx 段**是 C×E）：改前两段形态不同 ——
+
+- 统计段（累加 `dbeta`/`dgamma`）改前**已是单趟 O(E)**：`for idx in [0, N*C*H*W)` 一次走完，
+  只是每元素多做两次整数除/取模 `(idx / spatial) % C` 来决定通道；
+- dx 段是「外层按通道 × 内层整张量重扫 + 同款过滤」的 **O(C·E)**，C 遍访存与 C 倍整数除余，
+  这才是成本由 C·E 而非 E 决定的来源：
+
+```text
+for c in [0, C):                                   // C 遍整张量（仅 dx 段如此）
+    for idx in [0, N*C*H*W):
+        if ((idx / spatial) % C != c) continue;    // 每元素两次整数除/取模
+        ...
+```
+
+⇒ 访存与判断量是 **O(C·E)**（E = N·C·H·W）：E 固定时随 C 线性放大，且每元素两次整数除余。
+
+**为什么它是训练第一热点**：真网口径（weeds-and-crop-detection-v20v1iyolov8、train 前 128 张、640、batch 4、yolov8n）下独立 BN 节点反向只有 49.98 s（896 行），但 c2f 内部每节点还挂 4–6 个 BN、sppf 有 2 个；按 7 个独立 BN 节点反解出的成本模型（k = 0.673 ns/(C·E) 迭代，0.650–0.731，相对极差 12%）外推内部项 ⇒ **BN 反向合计约 251 s，占 epoch 约 59%**。同一模型的独立判据：5 个 C·E 完全相同而 E 差 4 倍的节点实测耗时相同（68.16–76.70 ms）⇒ 成本由 C·E 而非 E 决定。
+
+**改法（数学与逐元素算式一字未改，只改循环结构）**：
+
+- 统计段：外层「样本 → 通道 → 空间」连续走位（`base = (n * C + c) * spatial`），每元素只碰一次，无过滤、无整数除余；
+- 逐元素段：通道外层、样本→空间内层连续块写 dx，同样无整除；
+- **位级不变量**：`dbeta`/`dgamma` 是唯一带累加的路径。改前固定通道 c 的元素按全局 idx 递增顺序到达；改后同一通道仍按全局 idx 递增顺序到达（样本外层、通道次层、空间内层是 idx 的分段连续推进），且每元素仍直接累加到该通道的累加链上（局部量承接上一段的值，x64 上 fp32 无扩展精度 ⇒ 等价于逐步写回累加器）⇒ **每个通道内部的浮点求和顺序逐次相同 ⇒ dbeta/dgamma 逐位不变**。`dx` 每元素只写一次、无归约 ⇒ 遍历序不影响结果。
+- **边界假设**：张量为连续布局 ⇒ `g_4d.size() == N * C * spatial`（2D 时 spatial 取 1、3D 已 unsqueeze 成 4D）⇒「每样本 C 段 × 每段 spatial 元素」恰好整轮覆盖，末尾不存在不整除余段。
+- **未动**：不新增 `float_control` 段（不借机改 FMA 收缩模式）、GPU 反向、训练态前向的均值/方差归约、running EMA。
+
+**性能（真网 profile，改前= T6 质量轮 CSV、改后= T7 CSV，同一聚合脚本 `build/t7_bn/aggregate_profile.py` 同口径）**：
+
+| 项 | 改前 | 改后 | 变化 |
+|---|---:|---:|---:|
+| 阶段 backward 合计 | 365603.226 ms（占五阶段 **86.21%**） | 98005.480 ms（**64.37%**） | −73.19% |
+| backward batch_norm（896 行独立节点） | 49980.089 ms，均 55.781 ms | 1365.288 ms，均 1.524 ms | **−97.27%** |
+| backward c2f（1024 行，含内部 BN） | 230199.789 ms | 41259.595 ms | −82.08% |
+| backward sppf（128 行，含 2 个内部 BN） | 12306.463 ms | 1079.712 ms | −91.23% |
+| batch_norm 算子键合计 | 53573.993 ms | 4924.204 ms | −90.81% |
+| epoch（同协议） | 424.265 s | 152.411 s | −64.08% |
+| train_loss | 36.2248 | 36.2248 | 打印 6 位一致（见下方证据强度） |
+
+**归因复算**：独立 BN 节点 −48.62 s + c2f 内部 −188.94 s + sppf 内部 −11.23 s = **约 248.7 s**，与此前模型外推的 251 s 差 1%（c2f 单项 188.94 vs 预测 189.7；sppf 11.23 vs 11.3）⇒ 加性检验闭合。
+
+**位级证据（推导级 + 6 位一致，不是逐字节哈希）**：真网 train_loss 打印 6 位与改前一致（36.2248）；v3 CPU 三次读数 loss 三次恒 36.2248；v1 CPU（共享算子受益方）loss 恒 36.0795（与改前同值）。这两条只证明「6 位有效数字内没变」，强度到不了逐位：loss 打印默认 6 位有效数字，且合成小网指纹不含 BN。逐位结论来自**求和序推导**——改前统计段是全局 idx 递增的单趟累加，改后同一通道仍按全局 idx 递增到达（样本外层、通道次层、空间内层是 idx 的分段连续推进），累加顺序逐次相同 ⇒ dbeta/dgamma 的浮点归约顺序不变；dx 每元素只写一次、无归约 ⇒ 遍历序无关。严格的逐字节证据仍缺（BN 反向没有独立的哈希探针），本项按「推导级 + 6 位一致」登记。镜像开/关两 exe 指纹仍为 13099571715898345582（= 改前基线；该小网不含 BN，属链接级证据）。
+
+**取证命令**（T6 口径，关闭构型）：
+
+    build\tests\Release\neural_network\bench_train_baseline.exe v3cpu 3
+    build\tests\Release\neural_network\bench_train_baseline.exe v1cpu 1
+    build\tests\Release\neural_network\test_v3_train_profile.exe --real-dataset build\t7_bn\realnet
+    python build\t7_bn\aggregate_profile.py build/t7_bn/realnet build/t7_bn/realnet_run.log
+
+**同 idiom 的其余位置（本模块内，本轮未动）**：
+
+| 位置 | 形态 | 是否 CPU 热路径 | 处置 |
+|---|---|---|---|
+| `forward` 训练态均值/方差两趟（约 :258-267） | O(E) 带 `(idx/spatial)%C`（**不是** C× 冗余，只需 2 遍） | 是，但 BN 前向节点仅 3558.917 ms（全部节点 2.47%） | 后续候选，收益小 |
+| `sync_cpu_backward_cache_from_gpu` 末尾重建 `cached_xhat_`（约 :1318-1347） | 同款 O(C·E) 过滤（第三处） | **否**：唯一调用点是 `dag_trainer.cpp:1901-1908` 的 `use_gpu && supports_gpu()` 真回退分支（GPU 多输出反向未完成时），CPU 训练不进入；v3 训练执行体不调它 | 登记 T8（GPU 回退路径同款清理） |
+
 ## 6. 完整示例
 
 示例未在本环境编译，属源码推导。
@@ -362,3 +465,42 @@ if (!fr.success) {
 **serialize 能保存 running 统计吗？**
 
 算子自身的 `serialize` 不能（恒返回 `"{}"`）。持久化走 `CheckpointIO::save_onnx`：以 `op_{i}_bn_{k}_running_mean/_var` initializer 写出（i=顶层算子索引、k=算子树内 BN 的 `collect_bn_in_tree` DFS 序），`load_onnx_into` 回填 `set_running`；旧名 `op_{i}_running_*` 只读兼容（细节见 [../versioning/checkpoint_io.md](../versioning/checkpoint_io.md)）。单测/链内搬运仍可用 `set_running` / `running_mean` / `running_var` 显式拷贝。
+
+---
+
+## 8. 批维栈化下的口径（A1，2026-12-13）
+
+v3 训练在 A1 之后改成批维栈化前向（一次 `[N,C,H,W]`）。本算子的口径如下，**没有任何代码改动**：
+
+**统计口径仍然是「每次前向的批维统计」。** 算子的 `forward` 对输入的 dim0 做跨样本归约
+（`per_chan = N * spatial`），这是 v1 训练与推理共用的既有语义，A1 没有改它、也不该改它
+（v1 冻结面 C1）。
+
+**v3 训练要求 BN 逐样本统计，靠调用侧达成，不靠算子模式分支。** 批维栈化的执行体
+（`v3::run::TrainSession`）把 `batch_norm` 排除在「原生批执行支持集」之外，改走通用切片回退：
+把 `[N,C,H,W]` 按 dim0 切成 N 份 `[1,C,H,W]`、逐份调用本算子、再把 N 份输出栈回。
+于是每次前向看到的 N 恒为 1，统计天然逐样本，`running_update_count_` 的增量与逐样本前向
+完全一致（实测：同一小网同一次 8 样本训练，批化档与逐样本档都打印 46 条 `[bn-hash]` 行）。
+
+**为什么不给本算子加「按样本统计」模式分支。** 三条理由：
+
+1. 通用回退已达成完全相同的语义（逐样本统计 + 每次前向恰一次 EMA），无需第二条数值路径。
+2. 本算子是 v1 训练与 v1/v2/v3 推理共用算子，任何新分支都要在 v1 的整批语义上重新取证，
+   对数值零收益却增加冻结面风险。
+3. 这是用户 2026-12-13 的明确裁决。
+
+**数值证据（若强行让本算子原生批执行会错多少）。** `test_v3_train_batch` 的参数化矩阵
+（N=n 一次调用 vs N=1 连续 n 次调用，逐元素 memcmp 不同的个数）：
+
+| n | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|
+| 输出 bitdiff | 512 | 768 | 1024 | 2048 |
+| max_abs | 0.0287 | 0.0467 | 0.0781 | 0.1191 |
+
+差异全部来自「N=n 的批统计 ≠ n 份单样本统计」。这就是本算子必须回退的数值依据，也是
+「支持集只由对拍证明」这条纪律的具体落地。
+
+**`running_update_count()` 的用途不变**：纯观测，不参与任何数值。批化回退的**反向**期会按
+样本重放前向以重建算子反向缓存，重放会再跑一次 EMA；执行体在回放窗口前后对该节点子树的
+BN 做统计与计数快照/还原，故净增 0 次（为此新增了 `restore_running_update_count`，只写观测
+字段，不改任何数值路径，v1 与推理从不调用）。

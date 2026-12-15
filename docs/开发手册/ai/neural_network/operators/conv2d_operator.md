@@ -290,20 +290,82 @@ ON 轨（`cache_half_`）且 `core::gemm_f16_native_available()`（AVX-512 档�
 `DAGNode::num_subtasks` 用 `core::intraop_subtask_scope` 包住节点 forward（`src/AI/neural_network/inference/parallel_inference_engine.cpp:383`）；
 V1 推理链与训练链缺省 0 ⇒ 本段整段不进，**零开销、零行为变化**（C1）。
 
-**切分方式**（`src/AI/neural_network/operators/conv2d_operator.cpp:85-215` 论证 + 内核）：
-把本批 `N` 个样本 × `Hout` 行的输出展开成 `N*Hout` 个**行单元**
-（每单元 = 一整行输出 = `Wout` 个空间列），块 = 一段连续行单元；每个块在自己的**列区间**
-`[oh0*Wout, oh1*Wout)` 内完成 im2col → GEMM → +bias 三段（`conv_col_slice`，`:142`）。
-块间输出列区间互不重叠 ⇒ 无共享写、无归约、无汇总步骤。
+**切分方式**（`src/AI/neural_network/operators/conv2d_operator.cpp:85-290` 论证 + 内核）：
 
-**切几块 / 要不要并行（T4c：静态阈值已删除）**：由决策器给出，接线在 `:347-399`：
+**T4 起：切「列单元」，不再切「行单元」。** 每个样本的 `out_spatial = Hout·Wout` 个输出
+空间列按「16 列 tile + 尾部单列」展开成 `units_per_sample = ntiles + tail` 个**列单元**：
+
+```cpp
+tail   = out_spatial % 16;          // 尾部单列数（每列 1 个单元）
+nvec   = out_spatial - tail;        // 16 的整数倍前缀
+ntiles = nvec / 16;                 // 16 列 tile 数（每 tile 1 个单元）
+units  = N * (ntiles + tail);       // 全局单元数（N 个样本各一份）
+
+// 样本内单元号 u → 起始列（u == units_per_sample 是合法右端点 ⇒ out_spatial）
+j0(u) = (u < ntiles) ? u * 16 : nvec + (u - ntiles);
+```
+
+块 = 一段连续单元；块内按「样本内单元区间 `[us0, us1)` ⇒ 列区间
+`[j0(us0), j0(us1))`」在多样本间逐段展开（`conv_col_block` 的 `n = u / ups`、
+`us = u % ups`；N == 1 时退化为单样本同口径）。每个块在自己的列区间内完成
+im2col → GEMM → +bias 三段（`conv_col_slice(c, n, j0, ncols)`），块间列区间互不重叠
+⇒ 无共享写、无归约、无汇总步骤。
+
+**为什么必须按 16 列 tile 切（T4 病根 + 修法）**：`gemm` 的列（N 维）路径分两类 ——
+整 16 列走 AVX 微核 FMA 链、尾部 < 16 列走标量余数。T4b 的旧切法是「行单元」（每单元
+= 一整行 `Wout` 列），块首列 `j0 = oh0·Wout`；而 `Wout = 40 / 20 / 10 / 5`（640/320/160
+各 stage）**永远不是 16 的倍数** ⇒ 同一列在算子内并行与整段 gemm 里落到**不同微核
+路径** ⇒ 1~3 ULP 差异 ⇒ `memcmp` 位级门过不去。这正是 **2026-11-15 关闭
+`inline_intraop`（V3 内联算子内并行）的原因**。按 tile 切后：
+
+| 块的列区间形态 | 块内列分类 | 与整段 gemm |
+|---|---|---|
+| 全在 tile 区（`[16a, 16b)`） | 整段向量微核 | 逐列同路径 |
+| 跨 tile 区与尾部（长度 `16k + r`） | 前 `16k` 列向量 + 末 `r` 列标量 | 同上（尾部本来就是标量） |
+| 全在尾部（长度 < 16） | 全标量 | 与整段 gemm 的尾列逐列同序 |
+
+⇒ 每列的「向量/标量」归属与整段 gemm 完全一致，逐位相等（`memcmp == 0`），
+**不是** ≤1e-5 之类容差。此口径与 v3 块内核（`src/AI/neural_network/v3/run/executor.cpp`
+的 `tail/ntiles/units` + `conv_col_chunk`，早已实测 `memcmp = 0`）同源同式。
+
+位级门 = `test_intra_op_parallel` 在 `inline_intraop` 开/关两态 **`memcmp==0`**（不是
+「误差在容差内」），并附连跑三次归一化输出 SHA256 相同。依据：
+[../v3/parity.md](../v3/parity.md):149。
+
+> 为什么能重新打开 `inline_intraop`：`inline_intraop` 关的是「V3 单帧内联路径下仍允许
+> 算子内并行」。它当初被关是因为上述非确定性（同一输入两次跑出 1~3 ULP 的差异，跨臂
+> 对拍会偶发失败），而不是性能问题。T4 把块界钉到 16 列口径后，非确定性根因消失
+> （`test_intra_op_parallel` 连跑 3 次、6 个 hint 档 × 6 个形状全部 `max_abs=0`），
+> ⇒ 位级障碍已移除（**但「可以恢复」≠「已恢复」**：`SessionOptions::inline_intraop`
+> 缺省仍为 `false`，用户 2026-11-22 已裁定**不翻缺省**，demo 的 CPU 臂显式开；翻缺省
+> 须另立裁定 + 全量回归）。依据：[../v3/parity.md](../v3/parity.md):242、:249、:324、
+> [../v3/executor.md](../v3/executor.md):97。
+
+**im2col 改列区间后的运算顺序**：`conv_col_slice` 的 im2col 改为按「行段」遍历列区间
+（段 = 同一 `oh` 内一段连续 `ow`，除法只在段边界发生），写入的值与整段 im2col 逐元素
+相同（同一 `im_h/im_w` 判据、同一 zero-fill 语义），只是跳过区间外的列 ⇒ 纯拷贝/置零，
+**不引入任何浮点运算**；GEMM 与 +bias 的浮点运算与顺序由与单线程**同一份**
+`gemm_with_impl` 内核决定 ⇒ 位级一致。
+
+**切几块 / 要不要并行（T4c：静态阈值已删除）**：由决策器给出，接线在 `forward()` 的
+`intraop_hint > 1` 段：
 
 | 步骤 | 位置 | 含义 |
 |---|---|---|
-| `decide_intraop(wd)` | `:358` | `work_units = N·M·Hout·Wout·K`（MAC 数）、`total_units = N·Hout`、`hint = intraop_subtasks()`；hint <= 1 时**不询问决策器**（零开销面，C1） |
-| `sched.blocks >= 2` ⇒ 并行 | `:385` | `run_intraop_decided(sched, block_hint=0, …)`：按列切块 + 逐块计时 + 学习实测加速比 |
-| 否则 ⇒ 单线程 | `:391-399` | `note_intraop_decision` 记账 → `intraop_serial_timer` 采**真实单线程成本** → `intraop_subtask_scope(0)` 清零提示 → 原单线程路径 |
-| 旧静态阈值 | **已删除** | `kConvColMinColsPerBlock = 256` 列（原 `:116`）与 `choose_intraop_blocks` 调用一并移除 |
+| `conv_col_layout` | `forward()` / `begin_forward_async()` 决策前 | 算出 `tail / nvec / ntiles / units_per_sample`，供决策器算 `total_units`；**块体不重算决策口径**：`conv_col_block` 只按 ctx 已有的 `out_spatial` 调一次 `conv_col_layout` 得到列映射，ctx 里不再透传那 3 个字段 |
+| `decide_intraop(wd)` | 同段 | `work_units = N·M·Hout·Wout·K`（MAC 数，口径不变）、`total_units = N·(ntiles+tail)`（**T4 新口径**，见 [../core/intraop_scheduler.md](../core/intraop_scheduler.md) §5.1）、`hint = intraop_subtasks()`；hint <= 1 时**不询问决策器**（零开销面，C1） |
+| `sched.blocks >= 2` ⇒ 并行 | `sched.blocks >= 2` 分支 | `run_intraop_decided(sched, block_hint=0, …)`：按列单元切块 + 逐块计时 + 学习实测加速比 |
+| 否则 ⇒ 单线程 | 同分支的 `else` | `note_intraop_decision` 记账 → `intraop_serial_timer` 采**真实单线程成本** → `intraop_subtask_scope(0)` 清零提示 → 原单线程路径 |
+| 旧静态阈值 | **已删除** | `kConvColMinColsPerBlock = 256` 列与 `choose_intraop_blocks` 调用一并移除 |
+
+> `work_units` 的 MAC 口径**不随单元切法改变**：决策器的 `unit_cost_ns` 是「每单位
+> 工作量的实测耗时」，口径一改，历史滑窗样本立刻失真。故 T4 只改 `total_units`。
+>
+> **方向性提醒**：单元数由行单元改列单元后**并非单向放松**——144 组合中 83 组更松 /
+> 49 组更紧（宽图尾列少 ⇒ 单元变多；窄高图 ⇒ 单元变少）⇒ 不得把该改动当作「并行度
+> 只增不减」的收益来源；`blocks = min(grain_blocks, width_budget, hint, total_units)`
+> 的封顶可能双向变化。依据：[../v3/parity.md](../v3/parity.md):155、
+> `src/AI/neural_network/operators/conv2d_operator.cpp:421-438`。
 
 **为什么按空间列（GEMM 的 N 维）切**：推理卷积的 `M = out_channels` 常常只有 16~64，
 M 维切分块数被 M 卡死（`gemm_mt` 的行块还受微核 M=8 对齐下限约束）；而空间维动辄上万列。

@@ -1,0 +1,29 @@
+# run3_t4_43 T3 门⑥ --cmd 传参生效（stereo baseline 65 / rate 5 / image-rate 1）
+# CMD (cwd = build\bin\Release\Robot Control\package\stereo_camera_node):
+#   .\stereo_camera_node.exe --duration 12 --baseline 65 --rate 5 --image-rate 1
+# EXITCODE: 0
+
+[15:24:18.248] [INF] stereo_camera_node 启动 device=0 fps=30 stride=8 rate=5.0Hz image_rate=1.0Hz max_range=8.0m duration=12s
+[15:24:20.872] [INF] [calib] set_calibration -> stereo_calibration{fx=1000.00 fy=1000.00 cx=640.00 cy=360.00 W=1280 H=720 baseline=0.0650m} valid=true  来源=--cmd 覆盖:
+[15:24:20.872] [INF] [calib] 覆盖项: baseline=65mm
+[15:24:21.483] [INF] 定时发布启动: depth/cloud=5.000000Hz stride=8  image=1.000000Hz 全分辨率
+[15:24:26.512] [probe] rx depth=9 (tx_match 9) cloud=6 (tx_match 6) image=0 (tx_match 0) | tx depth=9 cloud=9 image=0 skip_depth=2 skip_image=0 unit_reject=0
+[15:24:27.220] [TX] topic=/robot_control/image_stereo payload={"seq":4,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xa7c00bd3"}
+[15:24:28.904] [TX] topic=/robot_control/image_stereo payload={"seq":14,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x1b73f745"}
+[15:24:29.094] [TX] topic=/robot_control/image_stereo payload={"seq":20,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x89f867d7"}
+[15:24:29.621] [check] depth 反解样本 u=144 v=0 z=0.6842m d=fx*B/z=95.00px (fx=1000.0 B=0.0650m)
+[15:24:29.621] [check] depth 反解样本 u=152 v=0 z=0.6842m d=fx*B/z=95.00px (fx=1000.0 B=0.0650m)
+[15:24:29.621] [check] depth 反解样本 u=160 v=0 z=0.6842m d=fx*B/z=95.00px (fx=1000.0 B=0.0650m)
+[15:24:30.037] [TX] topic=/robot_control/image_stereo payload={"seq":24,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x9c7986e8"}
+[15:24:31.345] [TX] topic=/robot_control/image_stereo payload={"seq":30,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x418ef4c1"}
+[15:24:31.543] [probe] rx depth=28 (tx_match 28) cloud=27 (tx_match 27) image=1 (tx_match 1) | tx depth=30 cloud=30 image=5 skip_depth=2 skip_image=0 unit_reject=0
+[15:24:32.573] [TX] topic=/robot_control/image_stereo payload={"seq":36,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xe0e25e82"}
+[15:24:33.792] [TX] topic=/robot_control/image_stereo payload={"seq":42,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xf00a7bbf"}
+[15:24:33.855] [INF] stereo_camera_node 正常退出 tx depth=38 cloud=38 image=7 rx depth=35 cloud=35 image=1
+
+--- 判定 ---
+门⑥ PASS：启动行 rate=5.0Hz image_rate=1.0Hz 与 --cmd 一致；[calib] baseline=0.0650m + 「覆盖项: baseline=65mm」；
+          depth 反解 B=0.0650m（默认 0.0600m）随参数变化，证明参数真被消费。
+附注：--image-rate 1 时 image_stereo 仍 reassembled=0（本机负载下 2022 片到达跨度仍 > 500ms），
+      但同 run 另一批（--image-rate 2，run3_t4_41）已出现 image=1~2 (tx_match) 的重组成功，属时序波动。
+

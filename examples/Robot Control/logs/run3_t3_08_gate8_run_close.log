@@ -1,0 +1,100 @@
+# command: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe --run realsense_camera_node --ready-ms 6000
+# captured: 2026-12-05T16:50:08+08:00
+[procs:before] none
+started rocore pid=32752
+child pid=36332
+rocore attach: ok console hwnd=0x8F0DA4 buf=120x30 cursor=(0,10)
+rocore resize: resized to 200x4000
+child attach: ok console hwnd=0x1560E0C buf=120x30 cursor=(0,0)
+child resize: resized to 200x6000
+-- child console read#1 lines=122 --
+[16:50:09.723] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_realsense
+[16:50:10.932] [INF] 线程池已初始化 (runtime::get_pool().init())
+[16:50:11.664] [INF] [enumerate] 可见 RealSense 设备 1 台: [0]109622072395
+[22832] |INF|<Network> Network subsystem initialized                                                                                                                                                    �
+[16:50:13.093] [INF] [unit] 断言通过 depth_unit()==CV::DepthUnit::meters（库直出米，节点内不做换算，无效像素 0.0f 判据 z > 0）
+[16:50:13.764] [INF] 三节点已创建并加入组播发现: realsense_camera_node_depth / realsense_camera_node_cloud / realsense_camera_node_rgb
+[16:50:15.912] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9420,-1.3862,3.5710) 发布xyz=(3.5710,1.9420,1.3862) 期望机体系=(3.5710,1.9420,1.3862) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:15.918] [check] cloud 样本 i=1786 (u,v)=(0,240) 光学=(-1.9762,0.0348,3.6340) 发布xyz=(3.6340,1.9762,-0.0348) 期望机体系=(3.6340,1.9762,-0.0348) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:15.926] [check] cloud 样本 i=3274 (u,v)=(0,472) 光学=(-1.8044,1.3074,3.3180) 发布xyz=(3.3180,1.8044,-1.3074) 期望机体系=(3.3180,1.8044,-1.3074) OK | K 640x480 == depth 640x480  intrinsics=color
+-- child console read#2 lines=296 --
+[16:50:09.723] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_realsense
+[16:50:10.932] [INF] 线程池已初始化 (runtime::get_pool().init())
+[16:50:11.664] [INF] [enumerate] 可见 RealSense 设备 1 台: [0]109622072395
+[22832] |INF|<Network> Network subsystem initialized                                                                                                                                                    �
+[16:50:13.093] [INF] [unit] 断言通过 depth_unit()==CV::DepthUnit::meters（库直出米，节点内不做换算，无效像素 0.0f 判据 z > 0）
+[16:50:13.764] [INF] 三节点已创建并加入组播发现: realsense_camera_node_depth / realsense_camera_node_cloud / realsense_camera_node_rgb
+[16:50:15.912] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9420,-1.3862,3.5710) 发布xyz=(3.5710,1.9420,1.3862) 期望机体系=(3.5710,1.9420,1.3862) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:15.918] [check] cloud 样本 i=1786 (u,v)=(0,240) 光学=(-1.9762,0.0348,3.6340) 发布xyz=(3.6340,1.9762,-0.0348) 期望机体系=(3.6340,1.9762,-0.0348) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:15.926] [check] cloud 样本 i=3274 (u,v)=(0,472) 光学=(-1.8044,1.3074,3.3180) 发布xyz=(3.3180,1.8044,-1.3074) 期望机体系=(3.3180,1.8044,-1.3074) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:18.325] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9762,-1.4106,3.6340) 发布xyz=(3.6340,1.9762,1.4106) 期望机体系=(3.6340,1.9762,1.4106) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:18.352] [check] cloud 样本 i=1780 (u,v)=(0,240) 光学=(-1.9305,0.0340,3.5500) 发布xyz=(3.5500,1.9305,-0.0340) 期望机体系=(3.5500,1.9305,-0.0340) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:18.381] [check] cloud 样本 i=3274 (u,v)=(0,472) 光学=(-1.8044,1.3074,3.3180) 发布xyz=(3.3180,1.8044,-1.3074) 期望机体系=(3.3180,1.8044,-1.3074) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:18.851] [probe] rx depth=43 (tx_match 43) cloud=42 (tx_match 42) image=5 (tx_match 5) | tx depth=42 cloud=42 image=8 skip_depth=0 skip_image=0 unit_reject=0                                     �
+[16:50:21.175] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.8653,-1.3314,3.4300) 发布xyz=(3.4300,1.8653,1.3314) 期望机体系=(3.4300,1.8653,1.3314) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:21.196] [check] cloud 样本 i=1794 (u,v)=(0,240) 光学=(-1.9648,0.0346,3.6130) 发布xyz=(3.6130,1.9648,-0.0346) 期望机体系=(3.6130,1.9648,-0.0346) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:21.217] [check] cloud 样本 i=3287 (u,v)=(0,472) 光学=(-1.8653,1.3516,3.4300) 发布xyz=(3.4300,1.8653,-1.3516) 期望机体系=(3.4300,1.8653,-1.3516) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:23.768] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9420,-1.3862,3.5710) 发布xyz=(3.5710,1.9420,1.3862) 期望机体系=(3.5710,1.9420,1.3862) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:23.791] [check] cloud 样本 i=1792 (u,v)=(0,240) 光学=(-2.0126,0.0354,3.7010) 发布xyz=(3.7010,2.0126,-0.0354) 期望机体系=(3.7010,2.0126,-0.0354) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:23.812] [check] cloud 样本 i=3285 (u,v)=(0,472) 光学=(-1.8044,1.3074,3.3180) 发布xyz=(3.3180,1.8044,-1.3074) 期望机体系=(3.3180,1.8044,-1.3074) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:23.870] [probe] rx depth=81 (tx_match 81) cloud=80 (tx_match 80) image=5 (tx_match 5) | tx depth=80 cloud=80 image=15 skip_depth=0 skip_image=0 unit_reject=0                                    �
+-- child console read#3 lines=486 --
+[16:50:09.723] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_realsense
+[16:50:10.932] [INF] 线程池已初始化 (runtime::get_pool().init())
+[16:50:11.664] [INF] [enumerate] 可见 RealSense 设备 1 台: [0]109622072395
+[22832] |INF|<Network> Network subsystem initialized                                                                                                                                                    �
+[16:50:13.093] [INF] [unit] 断言通过 depth_unit()==CV::DepthUnit::meters（库直出米，节点内不做换算，无效像素 0.0f 判据 z > 0）
+[16:50:13.764] [INF] 三节点已创建并加入组播发现: realsense_camera_node_depth / realsense_camera_node_cloud / realsense_camera_node_rgb
+[16:50:15.912] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9420,-1.3862,3.5710) 发布xyz=(3.5710,1.9420,1.3862) 期望机体系=(3.5710,1.9420,1.3862) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:15.918] [check] cloud 样本 i=1786 (u,v)=(0,240) 光学=(-1.9762,0.0348,3.6340) 发布xyz=(3.6340,1.9762,-0.0348) 期望机体系=(3.6340,1.9762,-0.0348) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:15.926] [check] cloud 样本 i=3274 (u,v)=(0,472) 光学=(-1.8044,1.3074,3.3180) 发布xyz=(3.3180,1.8044,-1.3074) 期望机体系=(3.3180,1.8044,-1.3074) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:18.325] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9762,-1.4106,3.6340) 发布xyz=(3.6340,1.9762,1.4106) 期望机体系=(3.6340,1.9762,1.4106) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:18.352] [check] cloud 样本 i=1780 (u,v)=(0,240) 光学=(-1.9305,0.0340,3.5500) 发布xyz=(3.5500,1.9305,-0.0340) 期望机体系=(3.5500,1.9305,-0.0340) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:18.381] [check] cloud 样本 i=3274 (u,v)=(0,472) 光学=(-1.8044,1.3074,3.3180) 发布xyz=(3.3180,1.8044,-1.3074) 期望机体系=(3.3180,1.8044,-1.3074) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:18.851] [probe] rx depth=43 (tx_match 43) cloud=42 (tx_match 42) image=5 (tx_match 5) | tx depth=42 cloud=42 image=8 skip_depth=0 skip_image=0 unit_reject=0                                     �
+[16:50:21.175] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.8653,-1.3314,3.4300) 发布xyz=(3.4300,1.8653,1.3314) 期望机体系=(3.4300,1.8653,1.3314) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:21.196] [check] cloud 样本 i=1794 (u,v)=(0,240) 光学=(-1.9648,0.0346,3.6130) 发布xyz=(3.6130,1.9648,-0.0346) 期望机体系=(3.6130,1.9648,-0.0346) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:21.217] [check] cloud 样本 i=3287 (u,v)=(0,472) 光学=(-1.8653,1.3516,3.4300) 发布xyz=(3.4300,1.8653,-1.3516) 期望机体系=(3.4300,1.8653,-1.3516) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:23.768] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9420,-1.3862,3.5710) 发布xyz=(3.5710,1.9420,1.3862) 期望机体系=(3.5710,1.9420,1.3862) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:23.791] [check] cloud 样本 i=1792 (u,v)=(0,240) 光学=(-2.0126,0.0354,3.7010) 发布xyz=(3.7010,2.0126,-0.0354) 期望机体系=(3.7010,2.0126,-0.0354) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:23.812] [check] cloud 样本 i=3285 (u,v)=(0,472) 光学=(-1.8044,1.3074,3.3180) 发布xyz=(3.3180,1.8044,-1.3074) 期望机体系=(3.3180,1.8044,-1.3074) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:23.870] [probe] rx depth=81 (tx_match 81) cloud=80 (tx_match 80) image=5 (tx_match 5) | tx depth=80 cloud=80 image=15 skip_depth=0 skip_image=0 unit_reject=0                                    �
+[16:50:26.273] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9534,-1.3943,3.5920) 发布xyz=(3.5920,1.9534,1.3943) 期望机体系=(3.5920,1.9534,1.3943) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:26.293] [check] cloud 样本 i=1799 (u,v)=(0,240) 光学=(-1.9648,0.0346,3.6130) 发布xyz=(3.6130,1.9648,-0.0346) 期望机体系=(3.6130,1.9648,-0.0346) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:26.315] [check] cloud 样本 i=3297 (u,v)=(0,472) 光学=(-1.8343,1.3291,3.3730) 发布xyz=(3.3730,1.8343,-1.3291) 期望机体系=(3.3730,1.8343,-1.3291) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:28.548] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9648,-1.4025,3.6130) 发布xyz=(3.6130,1.9648,1.4025) 期望机体系=(3.6130,1.9648,1.4025) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:28.572] [check] cloud 样本 i=1779 (u,v)=(0,240) 光学=(-1.8865,0.0332,3.4690) 发布xyz=(3.4690,1.8865,-0.0332) 期望机体系=(3.4690,1.8865,-0.0332) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:28.598] [check] cloud 样本 i=3274 (u,v)=(0,472) 光学=(-1.8653,1.3516,3.4300) 发布xyz=(3.4300,1.8653,-1.3516) 期望机体系=(3.4300,1.8653,-1.3516) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:28.884] [probe] rx depth=123 (tx_match 123) cloud=123 (tx_match 123) image=6 (tx_match 6) | tx depth=123 cloud=123 image=22 skip_depth=0 skip_image=0 unit_reject=0                              �
+[16:50:30.804] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9648,-1.4025,3.6130) 发布xyz=(3.6130,1.9648,1.4025) 期望机体系=(3.6130,1.9648,1.4025) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:30.824] [check] cloud 样本 i=1787 (u,v)=(0,240) 光学=(-1.9082,0.0336,3.5090) 发布xyz=(3.5090,1.9082,-0.0336) 期望机体系=(3.5090,1.9082,-0.0336) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:30.846] [check] cloud 样本 i=3291 (u,v)=(0,472) 光学=(-1.8446,1.3366,3.3920) 发布xyz=(3.3920,1.8446,-1.3366) 期望机体系=(3.3920,1.8446,-1.3366) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:32.982] [check] cloud 样本 i=0 (u,v)=(0,0) 光学=(-1.9082,-1.3621,3.5090) 发布xyz=(3.5090,1.9082,1.3621) 期望机体系=(3.5090,1.9082,1.3621) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:33.003] [check] cloud 样本 i=1793 (u,v)=(0,240) 光学=(-2.0246,0.0356,3.7230) 发布xyz=(3.7230,2.0246,-0.0356) 期望机体系=(3.7230,2.0246,-0.0356) OK | K 640x480 == depth 640x480  intrinsics=color
+[16:50:33.023] [check] cloud 样本 i=3286 (u,v)=(0,472) 光学=(-1.7951,1.3007,3.3010) 发布xyz=(3.3010,1.7951,-1.3007) 期望机体系=(3.3010,1.7951,-1.3007) OK | K 640x480 == depth 640x480  intrinsics=color
+-- rocore console full --
+[16:50:09.297] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[16:50:09.300] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[16:50:09.302] [INF] [run] 存活探测窗口: 6000ms
+[16:50:09.304] [INF] [run] 启动顺序（子先父后）: realsense_camera_node
+[16:50:09.306] [INF] [run] 命令行 [realsense_camera_node]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\realsense_camera_node\realsense_camera_node.exe"
+[16:50:09.339] [INF] [run] 已分配独立控制台窗口 (CREATE_NEW_CONSOLE): realsense_camera_node pid=36332
+[16:50:15.347] [INF] [run] ready 判定 [存活]: 包 realsense_camera_node pid=36332 等待 6000ms 未退出 → READY [job]
+[16:50:15.354] [INF] [run] 已启动包 realsense_camera_node (exe) pid=36332 [job]
+[16:50:15.361] [INF] [run] 1 个包全部启动成功，继续进入 GUI
+[21740] |INF|<SDL2_Window> 获取Windows原生窗口句柄成功
+[21740] |INF|<SDL2_Window> 创建窗口成功
+[21740] |INF|<OpenGL_Context> 开始初始化OpenGL上下文（绑定外部窗口）...
+[16:50:16.250] [INF] 窗口已创建: 1280x800 backend=rhi/opengl native_id=1
+[16:50:16.295] [INF] [view] ready layers=9 robot_triangles=72 model_format=stl model_source=回退默认 model_error=none | REAL(4.4) layers <- scan/pointcloud/depth/map/costmap/path (udp_mcast fragments)
+sdl hwnd = 0x13B1140
+sdl focus: foreground ok
+rect 376,220 1296x839
+screenshot saved: E:\文档\work_space\C++\My_lib\examples\Robot Control\logs\run3_t3_08_gate8_gui.png (1296 x 839)
+sdl windows by pid: hwnd=0x3A1192 class=GDI+ Hook Window Class visible=False title=GDI+ Window (rocore.exe) | hwnd=0x13B1140 class=SDL_app visible=True title=Robot Control - Main (T5) | hwnd=0x8F0DA4 class=PseudoConsoleWindow visible=True title= | hwnd=0x4E0E4A class=IME visible=False title=Default IME | hwnd=0x1870C42 class=MSCTFIME UI visible=False title=MSCTFIME UI | hwnd=0xBA1042 class=IME visible=False title=Default IME
+close sdl: WM_CLOSE posted to 0x13B1140
+after sdl close: rocore exited=True code=0
+[procs:after] none
+[windows:after] residual procs=none
+# exit code: 0
+# reads=3

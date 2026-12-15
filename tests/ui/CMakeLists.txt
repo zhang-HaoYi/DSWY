@@ -11,6 +11,9 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/ui")
 # 终端 UI 测试
 mylib_add_simple_test(test_terminal_ui ui_terminal debug_test message)
 
+# 终端输入链 UTF-8 兼容与 Ctrl+V 粘贴测试
+mylib_add_simple_test(test_terminal_input_utf8 ui_terminal debug_test message)
+
 # 跨平台控制台写入器测试
 mylib_add_executable(
     NAME test_console_writer
@@ -89,6 +92,20 @@ elseif(TARGET mylib_ui_rhi)
     target_compile_definitions(test_window_ui PRIVATE MYLIB_UI_RHI_ENABLED)
 endif()
 add_test(NAME test_window_ui COMMAND test_window_ui)
+# 上面这个是**引导式人工验收程序，不是自动化测试**：开屏导航界面 + 数字键跳转，
+# 30 项验收全靠人看窗口、按鼠标键盘逐项判定，无头运行没有窗口也没有输入，只会
+# SegFault 或 Timeout，把全量 CTest 结论污染成失败。
+# 处置与 tests/cv/CMakeLists.txt:42-45（test_cv_camera_interpolation /
+# test_cv_camera_upscale / test_cv_stereo_camera）同范式：DISABLED TRUE 从默认
+# CTest 集摘出，同时打 LABELS "interactive" 让它们仍可被成组列出
+# （ctest -N -L interactive 可见，输出带 "(Disabled)" 标记，自解释"存在且有意不
+# 自动跑"）。目标本身照常构建，手动验收方式不变：
+#   cmake --build build --target test_window_ui
+#   build/tests/<配置>/ui/test_window_ui.exe
+# 注意 DISABLED 不可被 -R 覆盖（ctest -R test_window_ui 仍报 "Not Run (Disabled)"）。
+set_tests_properties(test_window_ui PROPERTIES
+    DISABLED TRUE
+    LABELS "interactive")
 
 # 声明式主题令牌（theme tokens）解析与失效订阅测试（S0）
 mylib_add_simple_test(test_theme_tokens ui_core debug_test message)

@@ -176,8 +176,22 @@ if(OpenGL_FOUND AND glfw3_FOUND)
     # GL 缓冲池溢出模式状态机单测（纯逻辑，无需 GL 上下文；回归 2026-11-01
     # 显存假告警：采样失败不得借 85/80 滞回自激振荡）
     mylib_add_simple_test(test_gl_buffer_pool_overflow rhi_opengl debug_test)
+
+    # T1：device_info 的共享内存（LDS）上限字段探针——钉住 GL 后端确实查询并上报
+    # GL_MAX_COMPUTE_SHARED_MEMORY_SIZE（0x8262），真值独立重查、不取自被测方。
+    # 需真实 GL 上下文（同 test_gl_bind_state 的 GLFW 隐藏窗口夹具）。
+    mylib_add_simple_test(test_gl_device_lds rhi_opengl debug_test)
+    target_compile_definitions(test_gl_device_lds PRIVATE USE_GLFW)
+
+    # T2：RHI 整数纹理格式（r32_uint / r32g32_uint）探针——钉住三后端映射表齐备、
+    # 整数格式强制 GL_NEAREST（线性过滤在整数格式上行为未定义）、非整数格式不受影响。
+    # 需真实 GL 上下文（同 test_gl_bind_state 的 GLFW 隐藏窗口夹具）。
+    mylib_add_simple_test(test_rhi_int_format rhi_opengl debug_test)
+    target_compile_definitions(test_rhi_int_format PRIVATE USE_GLFW)
+
     list(APPEND _RHI_ALL_TEST_TARGETS
-        test_gl_bind_state test_rhi_fp16_ext_probe test_gl_buffer_pool_overflow)
+        test_gl_bind_state test_rhi_fp16_ext_probe test_gl_buffer_pool_overflow
+        test_gl_device_lds test_rhi_int_format)
 endif()
 # 说明：原 else() 分支只创建一个 OpenGL 后端冒烟目标（纯 print、无断言），已按
 # STANDARDS §4.2/§4.6 于 2026-12-01 摘除（源文件与目标一并删除，见方案 §7.6）。

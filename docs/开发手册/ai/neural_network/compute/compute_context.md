@@ -85,20 +85,24 @@ const std::string& last_error() const;
 `initialize` 处理流程（与实现一致）：
 
 1. 已初始化直接返回 `true`。
-2. `preferred` 非 `none` 用之，否则 `select_best_backend()`；结果为 `none` 时 `last_error_ = "没有可用的 GPU 后端"`，返回 `false`。
-3. `rhi::context_factory::create(bt)` 包在 try 里，异常记 `"创建上下文失败: <what>"`；`context_->initialize()` 失败记 `"上下文初始化失败"`。
+2. 走 `rhi::context_factory::select_with_report(preferred, excluded)` 统一选择，`excluded = { rhi::backend_type::vulkan }`（vk 有 9 处 `not_implemented`，只保留图形能力；GL 记「能力不足、暂不接」）。指定后端失败由 RHI 自动回退，`preferred == none` 时按平台优先级；**没有**本地 `select_best_backend()`（已删除，见 `compute_context.h:604` 注释），也**没有** `context_factory::create(bt)` / `context_->initialize()` 这两步。
+3. 选择期异常在本边界捕获降级、不穿出：`std::exception` 记 `"设备选择异常: <what>"`，其它记 `"设备选择异常: 未知异常"`，返回 `false`。`selection.ctx` 为空（全部候选失败）时：`preferred != none` 记 `"指定后端不可用（含回退）"`，否则记 `"自动后端均不可用（含回退）"`，并**逐候选追加 reason**（`; <name>=<reason>`，空 reason 记 `ok`）后按 `backend=none vk=placeholder(excluded) gl=deferred(capability)` 打警告日志，返回 `false`。
 4. 取设备失败记 `"创建设备失败"`；调度器 `initialize` 失败记 `"计算着色器调度器初始化失败"`。
 5. `setup_buffer_pool()` 建缓冲池并接 `dispatcher_->set_pool_linkage`（源码内 `#if 1` 反例开关可停用池联动）。
 6. 尽力 `device_->get_device_info()` 填 `limits_`，异常忽略。
-7. `initialized_ = true`，返回 `true`。
+7. `initialized_ = true`。
+8. `++generation_`：只有设备真正可用才推进（放最后，初始化失败路径不虚增世代），随后返回 `true`。
 
-`shutdown` 顺序：`dispatcher_.reset()`（断池联动回调）→ `release_buffer_pool()`（缓冲在 GL/DX 上下文销毁前回收）→ `device_.reset()` → `release_vram_monitor()` → `context_->shutdown()` → 复位状态。
+`shutdown` 顺序：`dispatcher_.reset()`（断池联动回调）→ `release_buffer_pool()`（缓冲在 GL/DX 上下文销毁前回收）→ `device_.reset()` → `release_vram_monitor()` → `context_->shutdown()` → `context_.reset()` → `initialized_ = false` → **`++generation_`**（关闭边界同样推一次，旧世代缓存键不再可能命中）。
 
 | 状态查询 | 语义 |
 |---|---|
 | `available()` | `initialized_ && device_ && dispatcher_` |
 | `backend()` | 当前后端类型 |
 | `last_error()` | 最近一次错误文本 |
+| `generation()` | 上下文世代，`uint64` 单调计数（见下） |
+
+**上下文世代 `generation()`**：`std::uint64_t` 单调计数，初始 0。`shutdown()` 末尾与**成功**的 `initialize()` 出口各 +1 ⇒ **一次完整 `shutdown`→`initialize` 跨两个世代（增量 = 2）**；初始化失败路径不推进（失败路径的缓存无设备驻留可言）。用途：算子级跨世代 GPU 驻留缓存以它入键或据此失效，杜绝「同后端 `shutdown`→`initialize` 后命中上一世代已销毁设备的驻留 buffer」。当前唯一消费方 = `ConvBnSiLUOperator` 的 `fold_cache_`（见 [../operators/conv_bn_silu_operator.md](../operators/conv_bn_silu_operator.md)）。纯追加字段：不改任何既有成员语义与调用点，未 `shutdown` 未重建 = 第 0 世代，与改前逐位一致。依据：`include/AI/neural_network/compute/compute_context.h:149-154`、`:158-169`、`:216-223`。
 
 ### 4.2 精度状态
 
@@ -224,15 +228,23 @@ bool cpu_gpu_debug() const;
 
 可写引用 + 常量查询，供算子数值验证使用。
 
+### 4.10 世代推进钩子
+
+```cpp
+std::uint64_t advance_generation_for_test();
+```
+
+手动推进一次（等价「一次上下文生命周期边界穿越」），返回推进后的世代号。仅供测试设施在无法物理重建设备时模拟世代失效。**注意**：`tests/ai/neural_network/test_gpu_dx12_cbs_silu.cpp:388-404` 的世代失效用例**并不调用**本钩子，它走真实 `ctx.shutdown()` → `ctx.initialize(preferred)` 路径，断言 `gen2 == gen0 + 2`；本钩子目前**无现成用例**（全仓仅定义处一处、调用者 0）。**生产代码零调用**——世代推进只由 `shutdown()` / 成功的 `initialize()` 承担。消费方指针：`ConvBnSiLUOperator::fold_cache_` 的键，以及 `invalidate_fold_cache()` 的注释同记（见 [../operators/conv_bn_silu_operator.md](../operators/conv_bn_silu_operator.md)）。依据：`include/AI/neural_network/compute/compute_context.h:225-231`。
+
 ## 5. 行为详解
 
 ### 5.1 错误消息对照
 
 | 失败点 | `last_error_` |
 |---|---|
-| 无可用后端 | `没有可用的 GPU 后端` |
-| 后端创建异常 | `创建上下文失败: <what>` |
-| 上下文初始化失败 | `上下文初始化失败` |
+| 选择期异常 | `设备选择异常: <what>` / `设备选择异常: 未知异常` |
+| 全部候选失败（指定后端） | `指定后端不可用（含回退）` + 逐候选 `; <name>=<reason>`（空 reason 记 `ok`） |
+| 全部候选失败（自动选择） | `自动后端均不可用（含回退）` + 逐候选 `; <name>=<reason>`（空 reason 记 `ok`） |
 | 设备创建失败 | `创建设备失败` |
 | 调度器初始化失败 | `计算着色器调度器初始化失败` |
 | 缓冲分配失败 | `GPU 缓冲分配失败（显存不足）` |

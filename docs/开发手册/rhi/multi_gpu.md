@@ -33,6 +33,12 @@
 - `gpu_selection_result`：multi_gpu.h * @brief 多GPU适配器管理及计算着色器高级调度 * * 提供多GPU环境下的适配器枚举、GPU选择策略（默认/手动/最佳性能/最大显存等）、 * 多GPU负载均衡与任务调度（AFR交替帧渲染、负载均衡、优先级调度）
 - `gpu_work_item`：multi_gpu.h * @brief 多GPU适配器管理及计算着色器高级调度 * * 提供多GPU环境下的适配器枚举、GPU选择策略（默认/手动/最佳性能/最大显存等）、 * 多GPU负载均衡与任务调度（AFR交替帧渲染、负载均衡、优先级调度）
 
+与 `runtime::device` 的职责边界（两者共存，不是替换）：
+
+- `runtime::device::GpuProbe`（`include/runtime/device/gpu_info.hpp`，默认注册 nvidia-smi 后端）面向灵枢资源闸门/非图形场景，只给静态容量（`vram_bytes`）+ 设备清单 + 系统 RAM 可用量，**无 `used_bytes`/`usage_pct`**；本模块与 `dx12_vram_monitor`/`gl_vram_monitor`/`vk_vram_monitor` 负责适配器枚举、选择策略与上下文绑定（LUID 对齐）的实时水位监控，供 buffer pool 溢出控制使用。
+- `nvidia-smi` 输出不含 LUID，无法与 GL/DX12 上下文所在适配器对齐；用它替代 rhi 监视器会复现 2026-11-01 绑错适配器事故（GL 在独显跑却按核显预算报 100%），故两条链路各守其职，不互相替换。
+- `runtime::device::query_gpu_usage`（`include/runtime/device/gpu_discovery.hpp`）是资源闸门侧的容量取数口：nvidia-smi 主腿 + CIM Win32_VideoController 回退，命令腿非零退出/空输出/解析不出都会上抛为 `gpu_usage::probe_failed` 与 `probe_error`，与「确认无 GPU」严格区分；本模块的适配器枚举、选择策略与 LUID 水位监控不依赖它，也不被它替换。
+
 ## 2. 引入方式与依赖
 
 引入路径：

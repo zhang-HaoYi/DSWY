@@ -34,7 +34,7 @@
 
 | 字段 | 内容 |
 |------|------|
-| 现状 | 质量轮门4 **抽核约 120 条即发现 9 处**锚点缺陷（T4 质量轮:17、:20），修复轮A 落盘 **8/9**（移交提示词:65、:77-87）。剩余：① A 项——`run_yolov8.cpp:1037` 的注释仍写 `intraop_scheduler.cpp:515-529`，应为 `525-538`，目标行号已复核但**未写入**（移交提示词:90-92；2026-11-13 实读：该注释确在 `examples/yolov8_demo/run_yolov8.cpp:1037`，`intraop_reject_name` 实际位于 `src/AI/neural_network/core/intraop_scheduler.cpp:525-538`）；② B 项——「`async_parallel_engine.md` 全部 `:NNN` 锚点 + `run_yolov8.cpp` 全部跨文件/自锚」的**强制全量回核脚本**（显式规格表、落 `t4_fix_logs\`、输出规模/OK/MISMATCH/NOTFOUND 计数）**未跑**（移交提示词:93-96）；③ E 项——`longrun` 修复轮检查点**未写**（移交提示词:102）。 |
+| 现状 | 质量轮门4 **抽核约 120 条即发现 9 处**锚点缺陷（T4 质量轮:17、:20），修复轮A 落盘 **8/9**（移交提示词:65、:77-87）。剩余：① A 项——`run_yolov8.cpp:1266` 的注释仍写 `intraop_scheduler.cpp:515-529`，应为 `525-538`，目标行号已复核但**未写入**（移交提示词:90-92；2026-11-13 实读：该注释确在 `examples/yolov8_demo/run_yolov8.cpp:1266`，`intraop_reject_name` 实际位于 `src/AI/neural_network/core/intraop_scheduler.cpp:525-538`）；② B 项——「`async_parallel_engine.md` 全部 `:NNN` 锚点 + `run_yolov8.cpp` 全部跨文件/自锚」的**强制全量回核脚本**（显式规格表、落 `t4_fix_logs\`、输出规模/OK/MISMATCH/NOTFOUND 计数）**未跑**（移交提示词:93-96）；③ E 项——`longrun` 修复轮检查点**未写**（移交提示词:102）。 |
 | 未闭环原因 | 修复轮A 经用户批准「提前返回」，8/9 即止（移交提示词:65）；实现轮自述「86 条全部回核」已被质量轮抽核**证伪**，全量回核必须真跑、不许只改清单了事（移交提示词:97-98；对照 `docs/compose/checkpoints/T4-T4-try-take-latest/T4-T4-try-take-latest-实现轮.md:13` 的「脚本回核 86 个 :NNN 锚点」自述）。 |
 | 不再施工的裁定 | V3 方案:54「V2 收口」行明列本项未闭环并裁定**不再施工**；不得再以修复轮B 名义修改 V2 的代码注释、手册锚点或补写该检查点。 |
 | 弃用条件 | **V3 上线且良好 → v1/v2 随即废弃**；不拆除前的保留义务：基线对拍仍要用（bench `tp_ratio>=2.5`、`lat_ratio<=1.0`、`t9_v1_v2_outputs_memcmp_identical`），细则见 [§3](#3-统一弃用条件与保留义务)。 |
@@ -253,7 +253,7 @@
 | `src/AI/neural_network/core/intraop_scheduler.cpp:525-538` | `intraop_reject_name` 函数完整区间 ✓ |
 | `src/AI/neural_network/core/intraop_scheduler.cpp:75` | `constexpr double kMinSpeedup = 1.25;` ✓ |
 | `src/AI/neural_network/core/intraop_scheduler.cpp:192` | `sample_window speedup[kKindCount]`（单窗、无在途分档）✓ |
-| `examples/yolov8_demo/run_yolov8.cpp:1037` | 注释仍写 `intraop_scheduler.cpp:515-529`（条目 1 的第 9 处锚点，未修）✓ |
+| `examples/yolov8_demo/run_yolov8.cpp:1266` | 注释仍写 `intraop_scheduler.cpp:515-529`（条目 1 的第 9 处锚点，未修）✓ |
 | `src/AI/neural_network/runtime/dag_builder.cpp:103-116` | `intraop_subtasks_for_operator` 声明表 ✓ |
 | `tests/ai/neural_network/bench_inference_v1v2.cpp:1825` / `:1831` | `tp_ratio >= 2.5` / `lat_ratio <= 1.0` ✓ |
 | `tests/ai/neural_network/test_parallel_inference.cpp:1079` | `t9_v1_v2_outputs_memcmp_identical` ✓ |

@@ -15,6 +15,7 @@
 //   V3T1001 head spec 参数缺失/类型错误        V3T1002 类别→物种映射非法
 //   V3T1003 作物物种声明了关键点（结构冲突）    V3T1004 kpt 任务没有任何关键点通道
 //   V3T1005 任务分支节点缺失 / 算子种类不符     V3T1006 embed_dim / reg_max 非法
+//   V3T1007 草种表派生 kpt_channels 与 pose_head 的 kpt_shape 图声明不一致
 
 #pragma once
 
@@ -69,8 +70,30 @@ mylib::result<HeadLayout> derive_head_layout(const HeadSpec& spec);
 mylib::result<Params> head_spec_to_params(const HeadSpec& spec);
 mylib::result<HeadSpec> head_spec_from_params(const Params& params);
 
+// 由 IR pose 事实构造「无 --task 时的通用 kpt head spec」（T13-B）。
+//
+// 口径：这是通用兜底 spec，不是草种表 —— 不派生任何草种/作物表，只把 IR pose 事实
+// （kpt_channels、kpt_shape、head_node；num_classes 由调用方从运行时 det 输出的权威 nc
+// 给出）翻译成一个结构占位物种：该物种 keypoints = kpt_shape[0]、crop = false，
+// class_species 全部指向它 ⇒ 每个类别都看到同一批全部关键点通道。
+//
+// 与带 --task 的差异（刻意保留）：--task 的草种表把 3*K 通道按物种切成每类各自的单点槽
+// （本模型 9 通道切成 3 个单点槽），通用 spec 让每个类别看到全部 K 个点（每类 3*K 通道）。
+// 二者共用同一 raw 通道排布，故同一 raw_index 上通用 spec 的第 s 个点与 --task 里映射到
+// 槽 s 的类别的单点落在同一组通道上（T13-B 质量门逐位对照即此口径）。
+//
+// 校验（确定性错误，前缀 V3T1001）：num_classes > 0、kpt_channels > 0、kpt_shape 非空、
+// kpt_shape[0] > 0、kpt_channels == 3*kpt_shape[0]、head_node 非空。
+mylib::result<HeadSpec> head_spec_from_pose(std::int64_t num_classes,
+                                            std::int64_t kpt_channels,
+                                            const std::vector<std::int64_t>& kpt_shape,
+                                            const std::string& head_node);
+
 // 把任务 head spec 应用到 IR 的分支节点：det 任务写 detect_head 的 num_classes/reg_max…；
-// kpt 任务写分支卷积的 out_channels（= kpt_channels）与通道切片/embedding/mask 形状参数。
+// kpt 任务的分支算子为 conv2d（1×1 关键点分支）或 pose_head（复合关键点头）之一：
+//   - conv2d   ：写 out_channels（= kpt_channels）与通道切片/embedding/mask 形状参数；
+//   - pose_head：只写 kpt_channels 与任务级通道布局（class_kpt_offset / class_kpt_channels
+//                / species_kpt_channels / loss_mask_shape），不写 conv2d 专属结构键。
 // 成功后 IR 的节点参数即携带完整布局（plan_hash 可区分不同草种表）。
 mylib::result<void> apply_task_head_specs(Ir& ir);
 

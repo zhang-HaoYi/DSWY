@@ -19,11 +19,12 @@
 
 | 边界对象 | 本模块负责 | 与相邻模块的关系 |
 |---|---|---|
-| `dx12_vram_monitor` | 显存查询器：提供总量 + 当前使用量（字节），DXGI 链路 | 具体后端或调用方按接口使用 |
+| `dx12_vram_monitor` | 显存查询器：提供总量 + 当前使用量（字节），DXGI 链路 | 与 `gl_vram_monitor` 接口一致、与 `runtime::device::GpuProbe` 共存（不是替换） |
 
 设计要点：
 
-- `dx12_vram_monitor`：显存查询器：提供总量 + 当前使用量（字节），DXGI 链路
+- `dx12_vram_monitor`：显存查询器：提供总量 + 当前使用量（字节），DXGI 链路；适配器取「显存最大的非软件适配器」，`Budget` 作总量并随每次查询刷新缓存。
+- 与 `runtime::device` 的职责边界（两者共存，不是替换）：`runtime::device::GpuProbe`（默认注册 nvidia-smi 后端）面向灵枢资源闸门/非图形场景，只给静态容量（`vram_bytes`）+ 设备清单 + 系统 RAM 可用量，**无 `used_bytes`/`usage_pct`**；本监视器保留与渲染设备一致的适配器选择与实时水位查询，供 buffer pool 溢出控制使用。`nvidia-smi` 无 LUID，用它替代本监视器会复现 2026-11-01 绑错适配器事故。
 
 ## 2. 引入方式与依赖
 

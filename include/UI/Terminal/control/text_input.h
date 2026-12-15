@@ -119,6 +119,12 @@ public:
         if (key == KEY_HOME) { move_cursor_home(); return false; }
         if (key == KEY_END) { move_cursor_end(); return false; }
 
+        // Ctrl+V 粘贴键：接进已有剪贴板粘贴（剪贴板仅粘贴进输入框，不做复制）
+        if (key == terminal_ui_manager::kPasteKey) {
+            paste_clipboard();
+            return false;
+        }
+
         // ASCII 可打印字符和 Unicode 字符
         if ((key >= 32 && key < 127) || (key >= 0x100 && key < 0x110000))
             insert_char(static_cast<char32_t>(key));
@@ -132,9 +138,20 @@ public:
      * @param draw_y 局部画布在屏幕上的 y 起点
      */
     void handle_mouse(const terminal_mouse_event& m, int draw_x = 0, int draw_y = 0) {
-        // 插件支持：右键(button == 2)粘贴剪贴板最新文本到光标处
+        // 插件支持：右键(button == 2)粘贴剪贴板最新文本到光标处。
+        // 右键双份缺陷：Windows Terminal 默认右键即粘贴，且会把点击转发给启用
+        // 鼠标的应用，应用侧再粘一次会得到两份。WT 会话（Windows Terminal 注入
+        // 的 WT_SESSION 环境变量）跳过应用侧粘贴，由宿主注入的按键流进 text_input；
+        // 经典 conhost 的原生右键粘贴依赖快速编辑模式，raw 模式已清
+        // ENABLE_QUICK_EDIT_MODE，仍由应用侧粘贴，右键粘贴能力两宿主各保留一次。
         if (m.type == terminal_mouse_event::kind::press && m.button == 2) {
-            paste_clipboard();
+#ifndef _WIN32
+            const bool host_pastes = false;
+#else
+            const bool host_pastes =
+                GetEnvironmentVariableW(L"WT_SESSION", nullptr, 0) > 0;
+#endif
+            if (!host_pastes) paste_clipboard();
             return;
         }
         if (m.type != terminal_mouse_event::kind::press || m.button != 1) return;
@@ -167,6 +184,10 @@ public:
 
     text_input_result run(int screen_x = 0, int screen_y = 0) {
         auto& ui = terminal_ui_manager::instance();
+
+        // 未初始化时补默认初始化：保障 CP_UTF8 输入输出编码（B7）；
+        // 已初始化的调用方跳过，避免覆盖其 terminal_config
+        if (!ui.is_initialized()) ui.initialize();
 
         if (!ui.enable_raw_mode())
             return fallback_run();

@@ -4,6 +4,12 @@
 //   1. context 创建 DIRECT/COMPUTE/COPY 三条硬件队列，各配独立 fence
 //   2. 上传/读回改走 COPY 队列（device->upload_buffer_to_gpu/download_buffer_from_gpu），数据正确
 //   3. 三队列 fence 衔接：COPY signal → COMPUTE wait → 计算 signal → COPY wait（dx12_submitter），读回正确
+//   4.（T1）dx12_submitter 真实实现：submit_recorder 真翻译 + 真提交到硬件队列、
+//      try_dequeue/wait_dequeue 真出队（旧桩恒 false / 恒空 / 只计数）
+//   5.（T1）三队列路由（draw→DIRECT、dispatch→COMPUTE、barrier/custom→默认队列可切 COPY）
+//      与在飞登记语义：pending == 已提交未取回，排空后归零；队列满返回 false
+//   6.（T1）dispatch 翻译的状态前置条件：未绑定计算 PSO 跳过并计数（D3D12 非法调用），
+//      绑定真实 PSO 后真发射并执行
 //
 // DX12 无需窗口：直接创建上下文（GPU 选择失败自动回退 WARP），初始化失败则用例 SKIP 而非失败。
 
@@ -15,8 +21,10 @@
 #include "rhi/directx12/dx12_command_queue.h"
 #include "rhi/directx12/dx12_staging_buffer.h"
 #include "message/print.hpp"
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace {
@@ -197,6 +205,196 @@ DEBUG_TEST_F(dx12_triple_fixture, fence_handshake_upload_compute_readback) {
     for (size_t i = 0; i < ELEM_COUNT; ++i) {
         DEBUG_EXPECT_FLOAT_EQ(dst[i], src[i], 1e-4f);
     }
+}
+
+// 用例4（T1）：submitter 真实实现 —— submit_recorder 真翻译 + 真提交到硬件队列，
+// try_dequeue/wait_dequeue 真出队（旧桩：submit 只计数、submit_recorder 恒 false、
+// try_dequeue/wait_dequeue 恒空）。
+DEBUG_TEST_F(dx12_triple_fixture, submitter_translates_and_executes) {
+    if (!gpu_ready_) return;
+
+    rhi::command_queue q(std::make_unique<rhi::directx12::dx12_submitter>(dx12_ctx_));
+    auto* sub = dynamic_cast<rhi::directx12::dx12_submitter*>(q.get_submitter());
+    DEBUG_EXPECT_TRUE(sub != nullptr);
+    if (!sub) return;
+
+    // 空队列：非阻塞/阻塞出队均无批次（不是「恒空」——提交后即可取回）
+    DEBUG_EXPECT_TRUE(!q.try_dequeue());
+    DEBUG_EXPECT_TRUE(!q.wait_dequeue(std::chrono::milliseconds(20)));
+    DEBUG_EXPECT_EQ(q.get_pending_count(), size_t{0});
+
+    int custom_hits = 0;
+    rhi::command_recorder rec;
+    rec.begin();
+    rec.record_barrier();
+    rec.record_custom("t1_custom_probe", [&custom_hits] { ++custom_hits; });
+    rec.end();
+
+    // ① submit_recorder 真翻译路径（旧桩恒 false ⇒ 此处必须为 true）
+    DEBUG_EXPECT_TRUE(q.submit_recorder(rec, "t1_translate_batch"));
+
+    // ② 真翻译证据：resource_barrier → DX12 ResourceBarrier；custom 回调立即执行
+    DEBUG_EXPECT_EQ(sub->translated_count(rhi::command_type::resource_barrier), uint64_t{1});
+    DEBUG_EXPECT_EQ(sub->translated_count(rhi::command_type::custom), uint64_t{1});
+    DEBUG_EXPECT_EQ(custom_hits, 1);
+    DEBUG_EXPECT_EQ(sub->submit_count_to(rhi::command_queue_type::graphics), uint64_t{1});
+
+    // ③ 真提交证据：自持 fence 已 Signal 且 GPU 已消化（wait_all 等 fence 全值）
+    q.wait_all();
+    DEBUG_EXPECT_TRUE(sub->last_signal_value() > 0);
+    DEBUG_EXPECT_TRUE(sub->completed_fence_value() >= sub->last_signal_value());
+
+    // ④ 在飞登记可取回（旧桩 try_dequeue 恒空 ⇒ 此处必须取到批次）
+    auto got = q.try_dequeue();
+    DEBUG_EXPECT_TRUE(got.has_value());
+    if (got) DEBUG_EXPECT_EQ(got->label, std::string("t1_translate_batch"));
+
+    const auto st = q.get_statistics();
+    DEBUG_EXPECT_EQ(st.total_submitted, uint64_t{1});
+    DEBUG_EXPECT_EQ(st.total_executed, uint64_t{1});
+    DEBUG_EXPECT_EQ(q.get_pending_count(), size_t{0});   // 排空后归零
+
+    // ⑤ 批次提交回调（旧桩忽略 ⇒ 现在每成功提交一批调用一次）
+    int cb_hits = 0;
+    sub->set_batch_submit_callback([&cb_hits] { ++cb_hits; });
+    rhi::command_recorder rec2;
+    rec2.begin();
+    rec2.record_barrier();
+    rec2.end();
+    DEBUG_EXPECT_TRUE(q.submit_recorder(rec2, "t1_cb_batch"));
+    DEBUG_EXPECT_EQ(cb_hits, 1);
+    q.wait_all();
+    auto got2 = q.try_dequeue();
+    DEBUG_EXPECT_TRUE(got2.has_value());
+}
+
+// 用例5（T1）：三队列路由 + 在飞登记/出队/容量/清空 语义
+DEBUG_TEST_F(dx12_triple_fixture, queue_routing_and_pending_semantics) {
+    if (!gpu_ready_) return;
+
+    rhi::directx12::dx12_submitter sub(dx12_ctx_);
+
+    // ① 默认队列 = DIRECT：barrier 批路由到 graphics 队列
+    rhi::command_recorder rec;
+    rec.begin();
+    rec.record_barrier();
+    rec.end();
+    DEBUG_EXPECT_TRUE(sub.submit_recorder(rec, "route_default"));
+    DEBUG_EXPECT_EQ(sub.submit_count_to(rhi::command_queue_type::graphics), uint64_t{1});
+
+    // ② 默认队列切到 COPY：barrier 批路由到 copy 队列（COPY 列表只发 0 条屏障，合法）
+    sub.set_default_queue(rhi::command_queue_type::copy);
+    DEBUG_EXPECT_TRUE(sub.default_queue() == rhi::command_queue_type::copy);
+    rhi::command_recorder rec2;
+    rec2.begin();
+    rec2.record_barrier();
+    rec2.end();
+    DEBUG_EXPECT_TRUE(sub.submit_recorder(rec2, "route_copy"));
+    DEBUG_EXPECT_EQ(sub.submit_count_to(rhi::command_queue_type::copy), uint64_t{1});
+    DEBUG_EXPECT_EQ(sub.submit_count_to(rhi::command_queue_type::graphics), uint64_t{1});
+
+    // ③ 在飞登记：未取回前 pending == 已提交数（DX 侧 pending = 在飞登记，非待执行 CPU 工作）
+    const auto st_before = sub.get_statistics();
+    DEBUG_EXPECT_EQ(st_before.pending_count, size_t{2});
+    DEBUG_EXPECT_EQ(st_before.total_submitted, uint64_t{2});
+
+    // ④ 阻塞出队（fence 完成后返回）×2，排空后 pending == 0、total_executed == 2
+    auto b1 = sub.wait_dequeue(std::chrono::milliseconds(5000));
+    DEBUG_EXPECT_TRUE(b1.has_value());
+    auto b2 = sub.wait_dequeue(std::chrono::milliseconds(5000));
+    DEBUG_EXPECT_TRUE(b2.has_value());
+    DEBUG_EXPECT_EQ(sub.get_pending_count(), size_t{0});
+    const auto st_after = sub.get_statistics();
+    DEBUG_EXPECT_EQ(st_after.total_executed, uint64_t{2});
+
+    // ⑤ 容量：队列已满返回 false（真失败路径，非「只计数恒真」）
+    // 注：变量名避开 `small`——Windows SDK rpcndr.h 有 `#define small char`
+    rhi::directx12::dx12_submitter capped(dx12_ctx_, 2);
+    rhi::command_recorder r1;
+    r1.begin();
+    r1.record_barrier();
+    r1.end();
+    rhi::command_recorder r2;
+    r2.begin();
+    r2.record_barrier();
+    r2.end();
+    rhi::command_recorder r3;
+    r3.begin();
+    r3.record_barrier();
+    r3.end();
+    DEBUG_EXPECT_TRUE(capped.submit_recorder(r1, "cap1"));
+    DEBUG_EXPECT_TRUE(capped.submit_recorder(r2, "cap2"));
+    DEBUG_EXPECT_FALSE(capped.submit_recorder(r3, "cap3"));   // 已满 ⇒ 拒绝
+    DEBUG_EXPECT_EQ(capped.get_pending_count(), size_t{2});
+
+    // ⑥ clear() 丢弃登记，之后可继续提交；再排空归零
+    capped.clear();
+    DEBUG_EXPECT_EQ(capped.get_pending_count(), size_t{0});
+    DEBUG_EXPECT_TRUE(capped.submit_recorder(r3, "cap_after_clear"));
+    capped.wait_all();
+    auto drained = capped.wait_dequeue(std::chrono::milliseconds(5000));
+    DEBUG_EXPECT_TRUE(drained.has_value());
+    DEBUG_EXPECT_EQ(capped.get_pending_count(), size_t{0});
+}
+
+// 用例6（T1）：dispatch 翻译的状态前置条件 —— 未绑定计算 PSO 跳过并计数；
+// 绑定真实计算管线后真发射并执行（无 PSO 的 Dispatch 是 D3D12 非法调用，
+// 原样发射会触发调试层错误/设备移除，故按 README 对照表的前置条件处理）。
+DEBUG_TEST_F(dx12_triple_fixture, dispatch_translation_state_guard) {
+    if (!gpu_ready_) return;
+
+    rhi::command_queue q(std::make_unique<rhi::directx12::dx12_submitter>(dx12_ctx_));
+    auto* sub = dynamic_cast<rhi::directx12::dx12_submitter*>(q.get_submitter());
+    DEBUG_EXPECT_TRUE(sub != nullptr);
+    if (!sub) return;
+
+    // ① 未绑定状态：dispatch 被跳过并计数（不发射无 PSO 调用），但仍按内容路由到 COMPUTE
+    rhi::command_recorder rec;
+    rec.begin();
+    rec.record_dispatch(1, 1, 1);
+    rec.end();
+    DEBUG_EXPECT_TRUE(q.submit_recorder(rec, "dispatch_unbound"));
+    DEBUG_EXPECT_EQ(sub->translated_count(rhi::command_type::dispatch), uint64_t{0});
+    DEBUG_EXPECT_EQ(sub->skipped_count(rhi::command_type::dispatch), uint64_t{1});
+    DEBUG_EXPECT_EQ(sub->submit_count_to(rhi::command_queue_type::compute), uint64_t{1});
+    q.wait_all();
+    DEBUG_EXPECT_TRUE(sub->completed_fence_value() >= sub->last_signal_value());
+    auto b0 = q.try_dequeue();
+    DEBUG_EXPECT_TRUE(b0.has_value());
+
+    // ② 绑定真实计算状态后：dispatch 真翻译并执行（管线创建失败则 SKIP 本子项）
+    auto cs_shader = device_->create_shader(
+        "[numthreads(1,1,1)]\nvoid main() { }\n", "main");
+    auto cs_layout = device_->create_pipeline_layout();
+    if (!cs_shader || !cs_layout) {
+        print(MES::_war, "[command_queue_triple] 无资源计算着色器/布局创建失败，② 子项 SKIP");
+        return;
+    }
+    auto cs_pipeline = device_->create_compute_pipeline(cs_shader.get(), cs_layout.get());
+    auto* dx12_cs = dynamic_cast<rhi::directx12::dx12_compute_pipeline*>(cs_pipeline.get());
+    auto* dx12_layout = dynamic_cast<rhi::directx12::dx12_pipeline_layout*>(cs_layout.get());
+    if (!cs_pipeline || !dx12_cs || !dx12_layout) {
+        print(MES::_war, "[command_queue_triple] 计算管线创建失败（DX12 需 cs_5_0 可编译源），② 子项 SKIP");
+        return;
+    }
+
+    sub->bind_compute_state_for_translation(dx12_cs, dx12_layout);
+    rhi::command_recorder rec2;
+    rec2.begin();
+    rec2.record_dispatch(1, 1, 1);
+    rec2.end();
+    DEBUG_EXPECT_TRUE(q.submit_recorder(rec2, "dispatch_bound"));
+    DEBUG_EXPECT_EQ(sub->translated_count(rhi::command_type::dispatch), uint64_t{1});
+    DEBUG_EXPECT_EQ(sub->skipped_count(rhi::command_type::dispatch), uint64_t{1});   // ① 的计数不变
+
+    q.wait_all();
+    DEBUG_EXPECT_TRUE(sub->completed_fence_value() >= sub->last_signal_value());
+    auto b1 = q.try_dequeue();
+    DEBUG_EXPECT_TRUE(b1.has_value());
+    DEBUG_EXPECT_EQ(q.get_pending_count(), size_t{0});
+
+    // 管线状态在断言完成前保持存活（绑定的是裸指针）
+    sub->bind_compute_state_for_translation(nullptr, nullptr);
 }
 
 // 主函数：解析框架参数并运行全部用例

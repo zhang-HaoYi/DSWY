@@ -22,6 +22,7 @@ namespace network {
 class MYLIB_API tcp_client : public socket {
 public:
     tcp_client();
+    explicit tcp_client(const socket_config& config);
     explicit tcp_client(handle_type existing_socket, const address& remote_address);
     ~tcp_client() override;
 

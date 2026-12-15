@@ -1,0 +1,245 @@
+[16:36:12.201] [INF] stereo_camera_node 启动 device=0 fps=30 stride=8 rate=10.0Hz image_rate=5.0Hz max_range=8.0m duration=45s
+[16:36:12.202] [INF] 配置: 已加载 config/robot_control.json
+[16:36:12.202] [INF] 组播: 239.255.42.97:14550
+[16:36:12.202] [INF] 话题: depth=/robot_control/depth cloud=/robot_control/pointcloud image=/robot_control/image_stereo
+[17516] [32m|INF|[37m<Thread_pool> 线程池初始化成功，当前核心线程数32，最大线程数64，亲和性已启用
+[16:36:12.235] [INF] 线程池已初始化 (runtime::get_pool().init())
+[17516] [32m|INF|[37m<Network> Network subsystem initialized
+[16:36:12.235] [INF] 双目 init: device=0 layout=left_right mono=1280x720 fps=30
+[17516] [32m|INF|[37m<StereoCamera> 设备 0 打开成功: 后端 DSHOW 耗时 551 ms
+[17516] [32m|INF|[37m<StereoCamera> set 宽度=2560 耗时 0 ms
+[17516] [32m|INF|[37m<StereoCamera> set 高度=720 耗时 576 ms
+[17516] [32m|INF|[37m<StereoCamera> 分辨率协商完成: 耗时 576 ms
+[17516] [32m|INF|[37m<StereoCamera> DSHOW MJPG 请求后实际 FOURCC: MJPG
+[17516] [32m|INF|[37m<StereoCamera> 探测帧读取成功: 2560x720 耗时 845 ms
+[17516] [32m|INF|[37m<StereoCamera> 后端选择完成: DSHOW 实测 fps 27.6（请求 30）总耗时 2689 ms
+[17516] [32m|INF|[37m<StereoCamera> 初始化成功: 设备 0 布局 left_right 单目 1280x720
+[48044] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[54312] [32m|INF|[37m<CameraBase> 采集线程启动
+[16:36:14.977] [INF] 实测单目尺寸 1280x720（来自首帧左目）
+[17516] [32m|INF|[37m<StereoCamera> 标定已设置：fx=1000.0 fy=1000.0 cx=640.0 cy=360.0 1280x720 基线=0.0600 m，深度单位切换为米（Z = fx * B / d）
+[16:36:14.977] [INF] [calib] set_calibration -> stereo_calibration{fx=1000.00 fy=1000.00 cx=640.00 cy=360.00 W=1280 H=720 baseline=0.0600m} valid=true  来源=库内默认标定（仅校正 width/height 为实际单目尺寸）
+[16:36:14.977] [INF] [unit] 断言通过 depth_unit()==CV::DepthUnit::meters（D12: 深度由库直出米，节点内不做视差换算）
+[17516] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[17516] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:7850
+[48044] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[48044] [32m|INF|[37m  - 厂商: ATI Technologies Inc.
+[48044] [32m|INF|[37m  - 渲染器: AMD Radeon(TM) 610M
+[48044] [32m|INF|[37m  - 版本: 4.6.0 Core Profile Context 26.11.2.261112
+[48044] [32m|INF|[37m  - GLSL版本: 4.60
+[48044] [33m|WAR|<OpenGL_Context> 显存: GL_NVX_gpu_memory_info 不可用（非 NVIDIA 驱动或扩展被禁），NVX 口径诊断跳过[37m
+[48044] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="AMD Radeon(TM) 610M" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[48044] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[48044] [32m|INF|[37m<StereoCamera> [GPU] 步1/6 上下文初始化成功 190 ms
+[48044] [32m|INF|[37m<StereoCamera> [GPU] 步2/6 获取设备成功 190 ms
+[48044] [32m|INF|[37m<StereoCamera> [GPU] 步3/6 主调度器初始化成功 190 ms
+[48044] [32m|INF|[37m<StereoCamera> [GPU] 步4/6 主着色器编译成功 223 ms
+[48044] [32m|INF|[37m<StereoCamera> [GPU] 步5/6 combine 调度器+着色器就绪 224 ms
+[48044] [32m|INF|[37m<StereoCamera> [GPU] 步6/6 EMA 调度器+着色器就绪 226 ms
+[48044] [32m|INF|[37m<StereoCamera> RHI OpenGL 深度计算管线就绪
+[17516] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[17516] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:7851
+[17516] [32m|INF|[37m<TCP_Server> Listening on 127.0.0.1:0
+[17516] [32m|INF|[37m<HTTP_Server> Server started on 127.0.0.1:7852
+[17516] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[17516] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[17516] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[17516] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[17516] [32m|INF|[37m<UDP_Socket> Bound to 0.0.0.0:14550
+[17516] [32m|INF|[37m<MulticastDiscovery> 启动，组播地址: 239.255.42.97:14550
+[16:36:15.582] [INF] 三节点已创建并加入组播发现: stereo_camera_node_depth / stereo_camera_node_cloud / stereo_camera_node_rgb
+[16:36:15.582] [INF] 组播载荷 transport 已启用（三路发布与 RX 探针共用）: 239.255.42.97:14550
+[16:36:15.582] [INF] RX 探针已就位: depth(由 cloud 节点订) / cloud(由 rgb 节点订) / image(由 depth 节点订)，均为同进程真实组播收包路径
+[16:36:15.582] [INF] 定时发布启动: depth/cloud=10.000000Hz stride=8  image=5.000000Hz 全分辨率
+[16:36:18.037] [check] depth 反解样本 u=664 v=0 z=0.6877m d=fx*B/z=87.25px (fx=1000.0 B=0.0600m)
+[16:36:18.037] [check] depth 反解样本 u=824 v=0 z=1.1765m d=fx*B/z=51.00px (fx=1000.0 B=0.0600m)
+[16:36:18.037] [check] depth 反解样本 u=832 v=0 z=0.6316m d=fx*B/z=95.00px (fx=1000.0 B=0.0600m)
+[16:36:18.037] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0165,-0.2476,0.6877) 发布xyz=(0.6877,-0.0165,0.2476) 期望机体系=(0.6877,-0.0165,0.2476) OK | K 1280x720 == depth 1280x720
+[16:36:18.037] [check] cloud 样本 i=730 (u,v)=(440,360) 光学=(-0.2124,0.0000,1.0619) 发布xyz=(1.0619,0.2124,-0.0000) 期望机体系=(1.0619,0.2124,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:18.038] [check] cloud 样本 i=1896 (u,v)=(80,712) 光学=(-1.5101,0.9492,2.6966) 发布xyz=(2.6966,1.5101,-0.9492) 期望机体系=(2.6966,1.5101,-0.9492) OK | K 1280x720 == depth 1280x720
+[16:36:20.024] [check] depth 反解样本 u=664 v=0 z=0.6877m d=fx*B/z=87.25px (fx=1000.0 B=0.0600m)
+[16:36:20.024] [check] depth 反解样本 u=824 v=0 z=1.1736m d=fx*B/z=51.12px (fx=1000.0 B=0.0600m)
+[16:36:20.024] [check] depth 反解样本 u=1240 v=0 z=2.0126m d=fx*B/z=29.81px (fx=1000.0 B=0.0600m)
+[16:36:20.024] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0165,-0.2476,0.6877) 发布xyz=(0.6877,-0.0165,0.2476) 期望机体系=(0.6877,-0.0165,0.2476) OK | K 1280x720 == depth 1280x720
+[16:36:20.024] [check] cloud 样本 i=746 (u,v)=(112,360) 光学=(-0.4490,0.0000,0.8503) 发布xyz=(0.8503,0.4490,-0.0000) 期望机体系=(0.8503,0.4490,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:20.024] [check] cloud 样本 i=1932 (u,v)=(80,712) 光学=(-1.5101,0.9492,2.6966) 发布xyz=(2.6966,1.5101,-0.9492) 期望机体系=(2.6966,1.5101,-0.9492) OK | K 1280x720 == depth 1280x720
+[16:36:20.611] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:36:20.611] [probe] rx depth=46 (tx_match 46) cloud=45 (tx_match 45) image=0 (tx_match 0) | tx depth=45 cloud=45 image=5 skip_depth=4 skip_image=0 unit_reject=0
+[16:36:20.611] [frag] topic=robot_control/depth tx_msg=46 tx_frag=1978 tx_bytes=2650520 rx_frag=1978 reassembled=46 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:20.611] [frag] topic=robot_control/image_stereo tx_msg=5 tx_frag=10110 tx_bytes=13824100 rx_frag=11963 reassembled=0 timeout=12 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:36:20.611] [frag] topic=robot_control/pointcloud tx_msg=45 tx_frag=797 tx_bytes=1062360 rx_frag=803 reassembled=45 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:20.611] [timer] timer=depth+cloud period=100.0ms triggers=49 skipped=0 late=0 errors=0 max_jitter=6.479ms avg_jitter=1.043ms | timer=image period=200.0ms triggers=5 skipped=14 late=2 errors=0 max_jitter=166.963ms avg_jitter=64.991ms
+[16:36:22.004] [check] depth 反解样本 u=376 v=0 z=0.8503m d=fx*B/z=70.56px (fx=1000.0 B=0.0600m)
+[16:36:22.004] [check] depth 反解样本 u=384 v=0 z=0.8297m d=fx*B/z=72.31px (fx=1000.0 B=0.0600m)
+[16:36:22.004] [check] depth 反解样本 u=1080 v=0 z=0.8067m d=fx*B/z=74.37px (fx=1000.0 B=0.0600m)
+[16:36:22.004] [check] cloud 样本 i=0 (u,v)=(376,0) 光学=(-0.2245,-0.3061,0.8503) 发布xyz=(0.8503,0.2245,0.3061) 期望机体系=(0.8503,0.2245,0.3061) OK | K 1280x720 == depth 1280x720
+[16:36:22.004] [check] cloud 样本 i=801 (u,v)=(112,360) 光学=(-0.4478,0.0000,0.8481) 发布xyz=(0.8481,0.4478,-0.0000) 期望机体系=(0.8481,0.4478,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:22.004] [check] cloud 样本 i=2086 (u,v)=(80,712) 光学=(-1.5059,0.9466,2.6891) 发布xyz=(2.6891,1.5059,-0.9466) 期望机体系=(2.6891,1.5059,-0.9466) OK | K 1280x720 == depth 1280x720
+[16:36:24.029] [check] depth 反解样本 u=368 v=0 z=1.1881m d=fx*B/z=50.50px (fx=1000.0 B=0.0600m)
+[16:36:24.030] [check] depth 反解样本 u=1240 v=0 z=1.9672m d=fx*B/z=30.50px (fx=1000.0 B=0.0600m)
+[16:36:24.030] [check] depth 反解样本 u=1248 v=0 z=2.0870m d=fx*B/z=28.75px (fx=1000.0 B=0.0600m)
+[16:36:24.030] [check] cloud 样本 i=0 (u,v)=(368,0) 光学=(-0.3232,-0.4277,1.1881) 发布xyz=(1.1881,0.3232,0.4277) 期望机体系=(1.1881,0.3232,0.4277) OK | K 1280x720 == depth 1280x720
+[16:36:24.030] [check] cloud 样本 i=937 (u,v)=(160,360) 光学=(-0.3032,0.0000,0.6316) 发布xyz=(0.6316,0.3032,-0.0000) 期望机体系=(0.6316,0.3032,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:24.030] [check] cloud 样本 i=2738 (u,v)=(80,712) 光学=(-1.5059,0.9466,2.6891) 发布xyz=(2.6891,1.5059,-0.9466) 期望机体系=(2.6891,1.5059,-0.9466) OK | K 1280x720 == depth 1280x720
+[16:36:25.640] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:36:25.640] [probe] rx depth=96 (tx_match 96) cloud=96 (tx_match 96) image=0 (tx_match 0) | tx depth=96 cloud=96 image=12 skip_depth=4 skip_image=0 unit_reject=0
+[16:36:25.640] [frag] topic=robot_control/depth tx_msg=96 tx_frag=4128 tx_bytes=5531520 rx_frag=4128 reassembled=96 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:25.640] [frag] topic=robot_control/image_stereo tx_msg=12 tx_frag=24264 tx_bytes=33177840 rx_frag=26096 reassembled=0 timeout=27 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:36:25.640] [frag] topic=robot_control/pointcloud tx_msg=96 tx_frag=1892 tx_bytes=2528976 rx_frag=1892 reassembled=96 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:25.640] [timer] timer=depth+cloud period=100.0ms triggers=100 skipped=0 late=0 errors=0 max_jitter=11.852ms avg_jitter=1.010ms | timer=image period=200.0ms triggers=12 skipped=32 late=6 errors=0 max_jitter=191.458ms avg_jitter=87.067ms
+[16:36:26.028] [check] depth 反解样本 u=368 v=0 z=1.0469m d=fx*B/z=57.31px (fx=1000.0 B=0.0600m)
+[16:36:26.028] [check] depth 反解样本 u=1048 v=0 z=1.0702m d=fx*B/z=56.06px (fx=1000.0 B=0.0600m)
+[16:36:26.028] [check] depth 反解样本 u=1240 v=0 z=2.0084m d=fx*B/z=29.87px (fx=1000.0 B=0.0600m)
+[16:36:26.028] [check] cloud 样本 i=0 (u,v)=(368,0) 光学=(-0.2848,-0.3769,1.0469) 发布xyz=(1.0469,0.2848,0.3769) 期望机体系=(1.0469,0.2848,0.3769) OK | K 1280x720 == depth 1280x720
+[16:36:26.028] [check] cloud 样本 i=831 (u,v)=(272,360) 光学=(-0.2324,0.0000,0.6316) 发布xyz=(0.6316,0.2324,-0.0000) 期望机体系=(0.6316,0.2324,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:26.028] [check] cloud 样本 i=2489 (u,v)=(80,712) 光学=(-1.5059,0.9466,2.6891) 发布xyz=(2.6891,1.5059,-0.9466) 期望机体系=(2.6891,1.5059,-0.9466) OK | K 1280x720 == depth 1280x720
+[16:36:28.022] [check] depth 反解样本 u=664 v=0 z=0.6877m d=fx*B/z=87.25px (fx=1000.0 B=0.0600m)
+[16:36:28.022] [check] depth 反解样本 u=672 v=0 z=0.6936m d=fx*B/z=86.50px (fx=1000.0 B=0.0600m)
+[16:36:28.022] [check] depth 反解样本 u=1080 v=0 z=0.8649m d=fx*B/z=69.37px (fx=1000.0 B=0.0600m)
+[16:36:28.022] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0165,-0.2476,0.6877) 发布xyz=(0.6877,-0.0165,0.2476) 期望机体系=(0.6877,-0.0165,0.2476) OK | K 1280x720 == depth 1280x720
+[16:36:28.022] [check] cloud 样本 i=855 (u,v)=(120,360) 光学=(-0.3846,0.0000,0.7396) 发布xyz=(0.7396,0.3846,-0.0000) 期望机体系=(0.7396,0.3846,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:28.022] [check] cloud 样本 i=2473 (u,v)=(80,712) 光学=(-1.5017,0.9439,2.6816) 发布xyz=(2.6816,1.5017,-0.9439) 期望机体系=(2.6816,1.5017,-0.9439) OK | K 1280x720 == depth 1280x720
+[16:36:30.025] [check] depth 反解样本 u=1240 v=0 z=2.0339m d=fx*B/z=29.50px (fx=1000.0 B=0.0600m)
+[16:36:30.025] [check] depth 反解样本 u=1248 v=0 z=2.1719m d=fx*B/z=27.62px (fx=1000.0 B=0.0600m)
+[16:36:30.025] [check] depth 反解样本 u=376 v=8 z=1.9672m d=fx*B/z=30.50px (fx=1000.0 B=0.0600m)
+[16:36:30.025] [check] cloud 样本 i=0 (u,v)=(1240,0) 光学=(1.2203,-0.7322,2.0339) 发布xyz=(2.0339,-1.2203,0.7322) 期望机体系=(2.0339,-1.2203,0.7322) OK | K 1280x720 == depth 1280x720
+[16:36:30.025] [check] cloud 样本 i=817 (u,v)=(112,360) 光学=(-0.3920,0.0000,0.7425) 发布xyz=(0.7425,0.3920,-0.0000) 期望机体系=(0.7425,0.3920,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:30.025] [check] cloud 样本 i=2445 (u,v)=(16,712) 光学=(-4.6080,2.5994,7.3846) 发布xyz=(7.3846,4.6080,-2.5994) 期望机体系=(7.3846,4.6080,-2.5994) OK | K 1280x720 == depth 1280x720
+[16:36:30.673] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:36:30.673] [probe] rx depth=146 (tx_match 146) cloud=146 (tx_match 146) image=0 (tx_match 0) | tx depth=146 cloud=146 image=17 skip_depth=4 skip_image=0 unit_reject=0
+[16:36:30.673] [frag] topic=robot_control/depth tx_msg=146 tx_frag=6278 tx_bytes=8412520 rx_frag=6278 reassembled=146 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:30.673] [frag] topic=robot_control/image_stereo tx_msg=17 tx_frag=34374 tx_bytes=47001940 rx_frag=35288 reassembled=0 timeout=39 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:36:30.673] [frag] topic=robot_control/pointcloud tx_msg=146 tx_frag=3033 tx_bytes=4036472 rx_frag=3033 reassembled=146 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:30.673] [timer] timer=depth+cloud period=100.0ms triggers=150 skipped=0 late=0 errors=0 max_jitter=16.567ms avg_jitter=1.093ms | timer=image period=200.0ms triggers=17 skipped=55 late=9 errors=0 max_jitter=191.458ms avg_jitter=96.166ms
+[16:36:32.016] [check] depth 反解样本 u=368 v=0 z=1.2632m d=fx*B/z=47.50px (fx=1000.0 B=0.0600m)
+[16:36:32.016] [check] depth 反解样本 u=376 v=0 z=1.2245m d=fx*B/z=49.00px (fx=1000.0 B=0.0600m)
+[16:36:32.016] [check] depth 反解样本 u=384 v=0 z=1.3026m d=fx*B/z=46.06px (fx=1000.0 B=0.0600m)
+[16:36:32.016] [check] cloud 样本 i=0 (u,v)=(368,0) 光学=(-0.3436,-0.4547,1.2632) 发布xyz=(1.2632,0.3436,0.4547) 期望机体系=(1.2632,0.3436,0.4547) OK | K 1280x720 == depth 1280x720
+[16:36:32.016] [check] cloud 样本 i=861 (u,v)=(128,360) 光学=(-0.3758,0.0000,0.7339) 发布xyz=(0.7339,0.3758,-0.0000) 期望机体系=(0.7339,0.3758,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:32.016] [check] cloud 样本 i=2487 (u,v)=(24,712) 光学=(-3.0018,1.7153,4.8731) 发布xyz=(4.8731,3.0018,-1.7153) 期望机体系=(4.8731,3.0018,-1.7153) OK | K 1280x720 == depth 1280x720
+[16:36:34.013] [check] depth 反解样本 u=368 v=0 z=1.3223m d=fx*B/z=45.37px (fx=1000.0 B=0.0600m)
+[16:36:34.013] [check] depth 反解样本 u=664 v=0 z=0.6887m d=fx*B/z=87.13px (fx=1000.0 B=0.0600m)
+[16:36:34.013] [check] depth 反解样本 u=672 v=0 z=0.6921m d=fx*B/z=86.69px (fx=1000.0 B=0.0600m)
+[16:36:34.013] [check] cloud 样本 i=0 (u,v)=(368,0) 光学=(-0.3597,-0.4760,1.3223) 发布xyz=(1.3223,0.3597,0.4760) 期望机体系=(1.3223,0.3597,0.4760) OK | K 1280x720 == depth 1280x720
+[16:36:34.013] [check] cloud 样本 i=863 (u,v)=(192,360) 光学=(-0.2829,0.0000,0.6316) 发布xyz=(0.6316,0.2829,-0.0000) 期望机体系=(0.6316,0.2829,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:34.013] [check] cloud 样本 i=2476 (u,v)=(80,712) 光学=(-1.5101,0.9492,2.6966) 发布xyz=(2.6966,1.5101,-0.9492) 期望机体系=(2.6966,1.5101,-0.9492) OK | K 1280x720 == depth 1280x720
+[16:36:35.728] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:36:35.728] [probe] rx depth=197 (tx_match 197) cloud=197 (tx_match 197) image=0 (tx_match 0) | tx depth=197 cloud=197 image=22 skip_depth=4 skip_image=0 unit_reject=0
+[16:36:35.728] [frag] topic=robot_control/depth tx_msg=197 tx_frag=8471 tx_bytes=11351140 rx_frag=8471 reassembled=197 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:35.728] [frag] topic=robot_control/image_stereo tx_msg=22 tx_frag=44484 tx_bytes=60826040 rx_frag=45611 reassembled=0 timeout=51 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:36:35.728] [frag] topic=robot_control/pointcloud tx_msg=197 tx_frag=4204 tx_bytes=5597024 rx_frag=4204 reassembled=197 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:35.728] [timer] timer=depth+cloud period=100.0ms triggers=201 skipped=0 late=0 errors=0 max_jitter=21.950ms avg_jitter=1.215ms | timer=image period=200.0ms triggers=22 skipped=74 late=11 errors=0 max_jitter=191.458ms avg_jitter=98.655ms
+[16:36:36.079] [check] depth 反解样本 u=1240 v=0 z=2.0339m d=fx*B/z=29.50px (fx=1000.0 B=0.0600m)
+[16:36:36.079] [check] depth 反解样本 u=1248 v=0 z=2.1192m d=fx*B/z=28.31px (fx=1000.0 B=0.0600m)
+[16:36:36.079] [check] depth 反解样本 u=1256 v=0 z=2.0382m d=fx*B/z=29.44px (fx=1000.0 B=0.0600m)
+[16:36:36.079] [check] cloud 样本 i=0 (u,v)=(1240,0) 光学=(1.2203,-0.7322,2.0339) 发布xyz=(2.0339,-1.2203,0.7322) 期望机体系=(2.0339,-1.2203,0.7322) OK | K 1280x720 == depth 1280x720
+[16:36:36.079] [check] cloud 样本 i=858 (u,v)=(120,360) 光学=(-0.3808,0.0000,0.7323) 发布xyz=(0.7323,0.3808,-0.0000) 期望机体系=(0.7323,0.3808,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:36.079] [check] cloud 样本 i=2427 (u,v)=(80,712) 光学=(-1.5059,0.9466,2.6891) 发布xyz=(2.6891,1.5059,-0.9466) 期望机体系=(2.6891,1.5059,-0.9466) OK | K 1280x720 == depth 1280x720
+[16:36:38.037] [check] depth 反解样本 u=368 v=0 z=1.0667m d=fx*B/z=56.25px (fx=1000.0 B=0.0600m)
+[16:36:38.037] [check] depth 反解样本 u=1240 v=0 z=2.0168m d=fx*B/z=29.75px (fx=1000.0 B=0.0600m)
+[16:36:38.037] [check] depth 反解样本 u=1248 v=0 z=2.0690m d=fx*B/z=29.00px (fx=1000.0 B=0.0600m)
+[16:36:38.037] [check] cloud 样本 i=0 (u,v)=(368,0) 光学=(-0.2901,-0.3840,1.0667) 发布xyz=(1.0667,0.2901,0.3840) 期望机体系=(1.0667,0.2901,0.3840) OK | K 1280x720 == depth 1280x720
+[16:36:38.037] [check] cloud 样本 i=900 (u,v)=(192,360) 光学=(-0.2829,0.0000,0.6316) 发布xyz=(0.6316,0.2829,-0.0000) 期望机体系=(0.6316,0.2829,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:38.038] [check] cloud 样本 i=2589 (u,v)=(24,712) 光学=(-2.7634,1.5791,4.4860) 发布xyz=(4.4860,2.7634,-1.5791) 期望机体系=(4.4860,2.7634,-1.5791) OK | K 1280x720 == depth 1280x720
+[16:36:40.013] [check] depth 反解样本 u=392 v=0 z=0.9990m d=fx*B/z=60.06px (fx=1000.0 B=0.0600m)
+[16:36:40.013] [check] depth 反解样本 u=1096 v=0 z=0.7748m d=fx*B/z=77.44px (fx=1000.0 B=0.0600m)
+[16:36:40.013] [check] depth 反解样本 u=1240 v=0 z=1.9917m d=fx*B/z=30.12px (fx=1000.0 B=0.0600m)
+[16:36:40.013] [check] cloud 样本 i=0 (u,v)=(392,0) 光学=(-0.2477,-0.3596,0.9990) 发布xyz=(0.9990,0.2477,0.3596) 期望机体系=(0.9990,0.2477,0.3596) OK | K 1280x720 == depth 1280x720
+[16:36:40.013] [check] cloud 样本 i=878 (u,v)=(112,360) 光学=(-0.4439,0.0000,0.8406) 发布xyz=(0.8406,0.4439,-0.0000) 期望机体系=(0.8406,0.4439,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:40.013] [check] cloud 样本 i=2554 (u,v)=(80,712) 光学=(-1.5059,0.9466,2.6891) 发布xyz=(2.6891,1.5059,-0.9466) 期望机体系=(2.6891,1.5059,-0.9466) OK | K 1280x720 == depth 1280x720
+[16:36:40.756] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:36:40.756] [probe] rx depth=247 (tx_match 247) cloud=247 (tx_match 247) image=0 (tx_match 0) | tx depth=247 cloud=247 image=28 skip_depth=4 skip_image=0 unit_reject=0
+[16:36:40.756] [frag] topic=robot_control/depth tx_msg=247 tx_frag=10621 tx_bytes=14232140 rx_frag=10621 reassembled=247 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:40.756] [frag] topic=robot_control/image_stereo tx_msg=28 tx_frag=56616 tx_bytes=77414960 rx_frag=58026 reassembled=0 timeout=64 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:36:40.756] [frag] topic=robot_control/pointcloud tx_msg=247 tx_frag=5356 tx_bytes=7134496 rx_frag=5356 reassembled=247 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:40.756] [timer] timer=depth+cloud period=100.0ms triggers=251 skipped=0 late=0 errors=0 max_jitter=21.950ms avg_jitter=1.144ms | timer=image period=200.0ms triggers=28 skipped=94 late=13 errors=0 max_jitter=191.458ms avg_jitter=91.239ms
+[16:36:42.013] [check] depth 反解样本 u=1072 v=0 z=0.9023m d=fx*B/z=66.50px (fx=1000.0 B=0.0600m)
+[16:36:42.013] [check] depth 反解样本 u=1080 v=0 z=0.6828m d=fx*B/z=87.87px (fx=1000.0 B=0.0600m)
+[16:36:42.013] [check] depth 反解样本 u=1240 v=0 z=2.0211m d=fx*B/z=29.69px (fx=1000.0 B=0.0600m)
+[16:36:42.013] [check] cloud 样本 i=0 (u,v)=(1072,0) 光学=(0.3898,-0.3248,0.9023) 发布xyz=(0.9023,-0.3898,0.3248) 期望机体系=(0.9023,-0.3898,0.3248) OK | K 1280x720 == depth 1280x720
+[16:36:42.013] [check] cloud 样本 i=887 (u,v)=(120,360) 光学=(-0.3805,0.0000,0.7317) 发布xyz=(0.7317,0.3805,-0.0000) 期望机体系=(0.7317,0.3805,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:42.013] [check] cloud 样本 i=2577 (u,v)=(24,712) 光学=(-2.8431,1.6246,4.6154) 发布xyz=(4.6154,2.8431,-1.6246) 期望机体系=(4.6154,2.8431,-1.6246) OK | K 1280x720 == depth 1280x720
+[16:36:44.012] [check] depth 反解样本 u=664 v=0 z=0.6872m d=fx*B/z=87.31px (fx=1000.0 B=0.0600m)
+[16:36:44.012] [check] depth 反解样本 u=672 v=0 z=0.6916m d=fx*B/z=86.75px (fx=1000.0 B=0.0600m)
+[16:36:44.012] [check] depth 反解样本 u=1040 v=0 z=0.6957m d=fx*B/z=86.25px (fx=1000.0 B=0.0600m)
+[16:36:44.012] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0165,-0.2474,0.6872) 发布xyz=(0.6872,-0.0165,0.2474) 期望机体系=(0.6872,-0.0165,0.2474) OK | K 1280x720 == depth 1280x720
+[16:36:44.012] [check] cloud 样本 i=910 (u,v)=(120,360) 光学=(-0.3828,0.0000,0.7362) 发布xyz=(0.7362,0.3828,-0.0000) 期望机体系=(0.7362,0.3828,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:44.012] [check] cloud 样本 i=2563 (u,v)=(80,712) 光学=(-1.5059,0.9466,2.6891) 发布xyz=(2.6891,1.5059,-0.9466) 期望机体系=(2.6891,1.5059,-0.9466) OK | K 1280x720 == depth 1280x720
+[16:36:45.786] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:36:45.786] [probe] rx depth=297 (tx_match 297) cloud=297 (tx_match 297) image=0 (tx_match 0) | tx depth=297 cloud=297 image=35 skip_depth=4 skip_image=0 unit_reject=0
+[16:36:45.786] [frag] topic=robot_control/depth tx_msg=297 tx_frag=12771 tx_bytes=17113140 rx_frag=12771 reassembled=297 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:45.786] [frag] topic=robot_control/image_stereo tx_msg=35 tx_frag=70770 tx_bytes=96768700 rx_frag=71515 reassembled=0 timeout=76 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:36:45.786] [frag] topic=robot_control/pointcloud tx_msg=297 tx_frag=6506 tx_bytes=8682048 rx_frag=6506 reassembled=297 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:45.786] [timer] timer=depth+cloud period=100.0ms triggers=301 skipped=0 late=0 errors=0 max_jitter=21.950ms avg_jitter=1.105ms | timer=image period=200.0ms triggers=35 skipped=113 late=15 errors=0 max_jitter=191.458ms avg_jitter=87.974ms
+[16:36:46.011] [check] depth 反解样本 u=1072 v=0 z=0.8735m d=fx*B/z=68.69px (fx=1000.0 B=0.0600m)
+[16:36:46.011] [check] depth 反解样本 u=1080 v=0 z=0.8362m d=fx*B/z=71.75px (fx=1000.0 B=0.0600m)
+[16:36:46.011] [check] depth 反解样本 u=1240 v=0 z=2.0382m d=fx*B/z=29.44px (fx=1000.0 B=0.0600m)
+[16:36:46.011] [check] cloud 样本 i=0 (u,v)=(1072,0) 光学=(0.3774,-0.3145,0.8735) 发布xyz=(0.8735,-0.3774,0.3145) 期望机体系=(0.8735,-0.3774,0.3145) OK | K 1280x720 == depth 1280x720
+[16:36:46.011] [check] cloud 样本 i=879 (u,v)=(160,360) 光学=(-0.3032,0.0000,0.6316) 发布xyz=(0.6316,0.3032,-0.0000) 期望机体系=(0.6316,0.3032,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:46.011] [check] cloud 样本 i=2532 (u,v)=(80,712) 光学=(-1.5101,0.9492,2.6966) 发布xyz=(2.6966,1.5101,-0.9492) 期望机体系=(2.6966,1.5101,-0.9492) OK | K 1280x720 == depth 1280x720
+[16:36:48.412] [check] depth 反解样本 u=1048 v=0 z=1.5635m d=fx*B/z=38.37px (fx=1000.0 B=0.0600m)
+[16:36:48.412] [check] depth 反解样本 u=1240 v=0 z=2.0296m d=fx*B/z=29.56px (fx=1000.0 B=0.0600m)
+[16:36:48.412] [check] depth 反解样本 u=1248 v=0 z=2.1239m d=fx*B/z=28.25px (fx=1000.0 B=0.0600m)
+[16:36:48.412] [check] cloud 样本 i=0 (u,v)=(1048,0) 光学=(0.6379,-0.5629,1.5635) 发布xyz=(1.5635,-0.6379,0.5629) 期望机体系=(1.5635,-0.6379,0.5629) OK | K 1280x720 == depth 1280x720
+[16:36:48.412] [check] cloud 样本 i=879 (u,v)=(112,360) 光学=(-0.4494,0.0000,0.8511) 发布xyz=(0.8511,0.4494,-0.0000) 期望机体系=(0.8511,0.4494,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:48.412] [check] cloud 样本 i=2516 (u,v)=(80,712) 光学=(-1.5101,0.9492,2.6966) 发布xyz=(2.6966,1.5101,-0.9492) 期望机体系=(2.6966,1.5101,-0.9492) OK | K 1280x720 == depth 1280x720
+[48044] [32m|INF|[37m<StereoCamera> [depth-timing] 帧=30 匹配=1111.78ms 滤波=2.06ms 合计=1114.57ms
+[16:36:50.532] [check] depth 反解样本 u=360 v=0 z=1.5023m d=fx*B/z=39.94px (fx=1000.0 B=0.0600m)
+[16:36:50.532] [check] depth 反解样本 u=664 v=0 z=0.6872m d=fx*B/z=87.31px (fx=1000.0 B=0.0600m)
+[16:36:50.532] [check] depth 反解样本 u=744 v=0 z=0.6562m d=fx*B/z=91.44px (fx=1000.0 B=0.0600m)
+[16:36:50.532] [check] cloud 样本 i=0 (u,v)=(360,0) 光学=(-0.4207,-0.5408,1.5023) 发布xyz=(1.5023,0.4207,0.5408) 期望机体系=(1.5023,0.4207,0.5408) OK | K 1280x720 == depth 1280x720
+[16:36:50.532] [check] cloud 样本 i=927 (u,v)=(120,360) 光学=(-0.3834,0.0000,0.7373) 发布xyz=(0.7373,0.3834,-0.0000) 期望机体系=(0.7373,0.3834,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:50.532] [check] cloud 样本 i=2186 (u,v)=(80,712) 光学=(-1.5144,0.9519,2.7042) 发布xyz=(2.7042,1.5144,-0.9519) 期望机体系=(2.7042,1.5144,-0.9519) OK | K 1280x720 == depth 1280x720
+[16:36:50.814] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:36:50.814] [probe] rx depth=343 (tx_match 343) cloud=342 (tx_match 342) image=0 (tx_match 0) | tx depth=343 cloud=343 image=40 skip_depth=4 skip_image=0 unit_reject=0
+[16:36:50.814] [frag] topic=robot_control/depth tx_msg=343 tx_frag=14749 tx_bytes=19763660 rx_frag=14749 reassembled=343 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:50.814] [frag] topic=robot_control/image_stereo tx_msg=40 tx_frag=80880 tx_bytes=110592800 rx_frag=81196 reassembled=0 timeout=89 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:36:50.814] [frag] topic=robot_control/pointcloud tx_msg=343 tx_frag=7527 tx_bytes=10042552 rx_frag=7527 reassembled=342 timeout=2 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.58%
+[16:36:50.814] [timer] timer=depth+cloud period=100.0ms triggers=347 skipped=5 late=5 errors=0 max_jitter=96.120ms avg_jitter=2.440ms | timer=image period=200.0ms triggers=40 skipped=134 late=16 errors=0 max_jitter=191.458ms avg_jitter=86.738ms
+[16:36:52.514] [check] depth 反解样本 u=664 v=0 z=0.6867m d=fx*B/z=87.37px (fx=1000.0 B=0.0600m)
+[16:36:52.514] [check] depth 反解样本 u=672 v=0 z=0.6916m d=fx*B/z=86.75px (fx=1000.0 B=0.0600m)
+[16:36:52.514] [check] depth 反解样本 u=744 v=0 z=0.9065m d=fx*B/z=66.19px (fx=1000.0 B=0.0600m)
+[16:36:52.514] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0165,-0.2472,0.6867) 发布xyz=(0.6867,-0.0165,0.2472) 期望机体系=(0.6867,-0.0165,0.2472) OK | K 1280x720 == depth 1280x720
+[16:36:52.514] [check] cloud 样本 i=839 (u,v)=(176,360) 光学=(-0.2931,0.0000,0.6316) 发布xyz=(0.6316,0.2931,-0.0000) 期望机体系=(0.6316,0.2931,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:52.514] [check] cloud 样本 i=2085 (u,v)=(80,712) 光学=(-1.5144,0.9519,2.7042) 发布xyz=(2.7042,1.5144,-0.9519) 期望机体系=(2.7042,1.5144,-0.9519) OK | K 1280x720 == depth 1280x720
+[16:36:54.525] [check] depth 反解样本 u=664 v=0 z=0.6857m d=fx*B/z=87.50px (fx=1000.0 B=0.0600m)
+[16:36:54.525] [check] depth 反解样本 u=744 v=0 z=0.6460m d=fx*B/z=92.88px (fx=1000.0 B=0.0600m)
+[16:36:54.525] [check] depth 反解样本 u=1240 v=0 z=2.0296m d=fx*B/z=29.56px (fx=1000.0 B=0.0600m)
+[16:36:54.525] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0165,-0.2469,0.6857) 发布xyz=(0.6857,-0.0165,0.2469) 期望机体系=(0.6857,-0.0165,0.2469) OK | K 1280x720 == depth 1280x720
+[16:36:54.525] [check] cloud 样本 i=865 (u,v)=(416,360) 光学=(-0.5001,0.0000,2.2326) 发布xyz=(2.2326,0.5001,-0.0000) 期望机体系=(2.2326,0.5001,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:54.525] [check] cloud 样本 i=2091 (u,v)=(80,712) 光学=(-1.5144,0.9519,2.7042) 发布xyz=(2.7042,1.5144,-0.9519) 期望机体系=(2.7042,1.5144,-0.9519) OK | K 1280x720 == depth 1280x720
+[16:36:55.843] [INF] 组播发现 peer(2): stereo_camera_node_cloud, stereo_camera_node_rgb
+[16:36:55.843] [probe] rx depth=393 (tx_match 393) cloud=392 (tx_match 392) image=0 (tx_match 0) | tx depth=393 cloud=393 image=46 skip_depth=4 skip_image=0 unit_reject=0
+[16:36:55.843] [frag] topic=robot_control/depth tx_msg=393 tx_frag=16899 tx_bytes=22644660 rx_frag=16899 reassembled=393 timeout=0 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.00%
+[16:36:55.843] [frag] topic=robot_control/image_stereo tx_msg=46 tx_frag=93012 tx_bytes=127181720 rx_frag=93637 reassembled=0 timeout=102 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[16:36:55.843] [frag] topic=robot_control/pointcloud tx_msg=393 tx_frag=8477 tx_bytes=11311464 rx_frag=8477 reassembled=392 timeout=2 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=0.51%
+[16:36:55.843] [timer] timer=depth+cloud period=100.0ms triggers=397 skipped=5 late=5 errors=0 max_jitter=96.120ms avg_jitter=2.347ms | timer=image period=200.0ms triggers=46 skipped=152 late=19 errors=0 max_jitter=192.044ms avg_jitter=88.173ms
+[16:36:57.078] [check] depth 反解样本 u=664 v=0 z=0.6862m d=fx*B/z=87.44px (fx=1000.0 B=0.0600m)
+[16:36:57.078] [check] depth 反解样本 u=744 v=0 z=0.9658m d=fx*B/z=62.13px (fx=1000.0 B=0.0600m)
+[16:36:57.078] [check] depth 反解样本 u=752 v=0 z=0.9766m d=fx*B/z=61.44px (fx=1000.0 B=0.0600m)
+[16:36:57.078] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0165,-0.2470,0.6862) 发布xyz=(0.6862,-0.0165,0.2470) 期望机体系=(0.6862,-0.0165,0.2470) OK | K 1280x720 == depth 1280x720
+[16:36:57.078] [check] cloud 样本 i=862 (u,v)=(120,360) 光学=(-0.3855,0.0000,0.7413) 发布xyz=(0.7413,0.3855,-0.0000) 期望机体系=(0.7413,0.3855,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:57.078] [check] cloud 样本 i=2064 (u,v)=(80,712) 光学=(-1.5059,0.9466,2.6891) 发布xyz=(2.6891,1.5059,-0.9466) 期望机体系=(2.6891,1.5059,-0.9466) OK | K 1280x720 == depth 1280x720
+[16:36:58.919] [check] depth 反解样本 u=664 v=0 z=0.6872m d=fx*B/z=87.31px (fx=1000.0 B=0.0600m)
+[16:36:58.919] [check] depth 反解样本 u=672 v=0 z=0.6967m d=fx*B/z=86.12px (fx=1000.0 B=0.0600m)
+[16:36:58.919] [check] depth 反解样本 u=744 v=0 z=0.6316m d=fx*B/z=95.00px (fx=1000.0 B=0.0600m)
+[16:36:58.919] [check] cloud 样本 i=0 (u,v)=(664,0) 光学=(0.0165,-0.2474,0.6872) 发布xyz=(0.6872,-0.0165,0.2474) 期望机体系=(0.6872,-0.0165,0.2474) OK | K 1280x720 == depth 1280x720
+[16:36:58.919] [check] cloud 样本 i=849 (u,v)=(192,360) 光学=(-0.2829,0.0000,0.6316) 发布xyz=(0.6316,0.2829,-0.0000) 期望机体系=(0.6316,0.2829,-0.0000) OK | K 1280x720 == depth 1280x720
+[16:36:58.919] [check] cloud 样本 i=2129 (u,v)=(80,712) 光学=(-1.5101,0.9492,2.6966) 发布xyz=(2.6966,1.5101,-0.9492) 期望机体系=(2.6966,1.5101,-0.9492) OK | K 1280x720 == depth 1280x720
+[16:37:00.668] [INF] duration 到时，准备退出
+[16:37:00.668] [INF] 停止定时发布...
+[17516] [32m|INF|[37m<TCP_Server> Server stopped
+[17516] [32m|INF|[37m<HTTP_Server> Server stopped
+[17516] [32m|INF|[37m<TCP_Server> Server stopped
+[17516] [32m|INF|[37m<HTTP_Server> Server stopped
+[17516] [32m|INF|[37m<TCP_Server> Server stopped
+[17516] [32m|INF|[37m<HTTP_Server> Server stopped
+[54312] [32m|INF|[37m<CameraBase> 采集线程退出
+[16:37:01.075] [INF] stereo_camera_node 正常退出 tx depth=437 cloud=437 image=52 rx depth=437 cloud=436 image=0
+[17516] [32m|INF|[37m<UDP_Socket> Unbound
+[17516] [32m|INF|[37m<UDP_Socket> Unbound
+[17516] [32m|INF|[37m<UDP_Socket> Unbound
+[17516] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[17516] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[17516] [32m|INF|[37m<Network> Network subsystem cleanup completed
+[0m[17516] [32m|INF|[37m<ShaderLoader> 已关闭

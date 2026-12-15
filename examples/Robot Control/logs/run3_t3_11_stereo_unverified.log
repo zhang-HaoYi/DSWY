@@ -1,0 +1,115 @@
+# T3 stereo 未验证记录 + 产物/DLL 清单（静态取证，不跑设备门）
+# captured: 2026-12-05T17:17:53+08:00
+
+## 1. 设备在位实时检查（Get-PnpDevice -PresentOnly）
+  Camera     Intel(R) RealSense(TM) Depth Camera 435i Depth OK  USB\VID_8086&PID_0B3A&MI_00\8&24A1F5DA&1&0000
+  USBDevice  Camera DFU Device                             OK  USB\VID_3277&PID_0096&MI_04\7&EAD33BB&0&0004
+  Camera     ASUS IR camera                                OK  USB\VID_3277&PID_0096&MI_02\7&EAD33BB&0&0002
+  Camera     ASUS FHD webcam                               OK  USB\VID_3277&PID_0096&MI_00\7&EAD33BB&0&0000
+  Camera     Intel(R) RealSense(TM) Depth Camera 435i RGB  OK  USB\VID_8086&PID_0B3A&MI_03\8&24A1F5DA&1&0003
+  stereo(HBVCAM-W2280U3-2) 在位: 否
+
+## 2. 未验证声明
+  未验证：双目相机未接入（2026-12-05 用户确认）
+  设备型号：HBVCAM-W2280U3-2（stereo 双目相机）
+  口径：D15 —— 不加 --mock、不造假、不 mock；设备缺失时该批门记「未验证」并停止，顺延至设备接入后取证。
+
+## 3. 影响范围（全部顺延至设备接入后）
+  门②  --run stereo_camera_node 真机起 3 节点，三话题 RX 计数持续增长 —— 未验证
+  门③  stereo depth_msg 单位米：depth_unit()==meters 断言 + calibration() 快照/库内标定日志 + 抽样 z 与 d 反解 d=fx*B/z 一致（节点侧不得再做视差换算） —— 未验证
+  门④  stereo cloud_msg xyz 与同帧 depth+内参反投影一致（K.width/height=深度图尺寸，抽样比对） —— 未验证
+  门⑤  stereo image_msg 为左目图：分辨率/编码/抽样像素与 get_left_image 原帧一致 —— 未验证
+  门⑥  --run stereo_camera_node --cmd "--baseline 65 --rate 5" 生效（set_calibration 组装覆盖日志回显 + 行为差异） —— 未验证
+  门⑮  关 rocore 后 stereo 包三节点进程与控制台窗口无残留（正常 --run 路径 Job 回收） —— 未验证（无设备无法走正常 --run 路径）
+  说明：realsense 部分的门⑮ 已由 run3_t3_08 / run3_t3_09 取证（WM_CLOSE → rocore exit 0 → 进程清单 none），stereo 部分因设备缺失顺延。
+
+## 4. 不受影响、已取证的 stereo 相关门（对照）
+  门①  构建产物落 package/{stereo,realsense}_camera_node/ + --list 5 包 —— 已取证：run3_t3_01_list.log + 下方第 5 节产物清单
+  门⑦  --help stereo_camera_node exit 0 完整参数表 —— 已取证：run3_t3_02_help_stereo.log
+  构建  stereo_camera_node target 编译链接通过（build 工具，2026-12-05）
+
+## 5. 门① 构建产物清单（package/{stereo,realsense}_camera_node/）
+  [stereo_camera_node]
+    concrt140.dll                                  374200 bytes  2026-12-03 23:16:09
+    robot_control.json                               1023 bytes  2026-12-05 16:30:03
+    glew32d.dll                                    794624 bytes  2026-01-13 12:22:39
+    glfw3.dll                                      481280 bytes  2026-02-03 19:34:09
+    jpeg62.dll                                    1460224 bytes  2026-01-13 13:00:31
+    libcrypto-3-x64.dll                           9061888 bytes  2026-03-15 17:01:00
+    liblzma.dll                                    544768 bytes  2026-01-13 13:00:52
+    libpng16d.dll                                  423936 bytes  2026-01-13 12:15:54
+    libsharpyuv.dll                                 80384 bytes  2025-12-02 22:01:57
+    libssl-3-x64.dll                              1947648 bytes  2026-03-15 17:01:00
+    libwebp.dll                                    876544 bytes  2025-12-02 22:01:58
+    libwebpdecoder.dll                             412672 bytes  2025-12-02 22:01:58
+    libwebpdemux.dll                                78336 bytes  2025-12-02 22:01:59
+    libwebpmux.dll                                 158208 bytes  2025-12-02 22:01:59
+    msvcp140.dll                                   643432 bytes  2026-12-03 23:16:09
+    opencv_calib3d4d.dll                          8280064 bytes  2026-04-10 22:08:46
+    opencv_core4d.dll                            10921984 bytes  2026-04-10 22:08:46
+    opencv_features2d4d.dll                       2699776 bytes  2026-04-10 22:08:46
+    opencv_flann4d.dll                            1648640 bytes  2026-04-10 22:08:46
+    opencv_highgui4d.dll                          1545728 bytes  2026-04-10 22:08:46
+    opencv_imgcodecs4d.dll                        2187776 bytes  2026-04-10 22:08:46
+    opencv_imgproc4d.dll                         15966720 bytes  2026-04-10 22:08:46
+    opencv_videoio4d.dll                          2280448 bytes  2026-04-10 22:08:46
+    realsense2.dll                                4946432 bytes  2026-12-03 23:16:09
+    realsense2d.dll                              16176640 bytes  2026-12-03 23:16:10
+    request.json                                       89 bytes  2026-12-03 23:16:09
+    stereo_camera_node.exe                        6884864 bytes  2026-12-05 16:29:58
+    stereo_camera_node.pdb                       65392640 bytes  2026-12-05 16:29:58
+    tiffd.dll                                     1098752 bytes  2026-01-13 13:03:47
+    vcomp140.dll                                   212920 bytes  2026-12-03 23:16:09
+    vcruntime140_1.dll                              50032 bytes  2026-12-03 23:16:09
+    vcruntime140.dll                               178536 bytes  2026-12-03 23:16:09
+    vulkan-1.dll                                  2642432 bytes  2026-02-03 13:59:35
+    zlibd1.dll                                     207872 bytes  2025-11-21 19:23:47
+  [realsense_camera_node]
+    concrt140.dll                                  374200 bytes  2026-12-03 23:16:34
+    robot_control.json                               1023 bytes  2026-12-05 16:30:31
+    jpeg62.dll                                    1460224 bytes  2026-01-13 13:00:31
+    libcrypto-3-x64.dll                           9061888 bytes  2026-03-15 17:01:00
+    liblzma.dll                                    544768 bytes  2026-01-13 13:00:52
+    libpng16d.dll                                  423936 bytes  2026-01-13 12:15:54
+    libsharpyuv.dll                                 80384 bytes  2025-12-02 22:01:57
+    libssl-3-x64.dll                              1947648 bytes  2026-03-15 17:01:00
+    libwebp.dll                                    876544 bytes  2025-12-02 22:01:58
+    libwebpdecoder.dll                             412672 bytes  2025-12-02 22:01:58
+    libwebpdemux.dll                                78336 bytes  2025-12-02 22:01:59
+    libwebpmux.dll                                 158208 bytes  2025-12-02 22:01:59
+    log_2026-12-05_16-41-31_0012.log                 5788 bytes  2026-12-05 16:40:09
+    log_2026-12-05_16-45-33_0013.log                 5417 bytes  2026-12-05 16:41:38
+    log_2026-12-05_16-50-09_0014.log                 5823 bytes  2026-12-05 16:48:28
+    log_2026-12-05_16-59-29_0015.log                 5829 bytes  2026-12-05 16:50:35
+    log_2026-12-05_17-02-32_0016.log                 5826 bytes  2026-12-05 16:59:45
+    log_2026-12-05_17-08-32_0017.log                 5829 bytes  2026-12-05 17:02:48
+    log_2026-12-05_17-09-14_0018.log                 5952 bytes  2026-12-05 17:08:49
+    log_2026-12-05_17-09-16_0019.log                 2387 bytes  2026-12-05 17:09:14
+    log_2026-12-05_17-11-18_0020.log                 2382 bytes  2026-12-05 17:09:16
+    log_2026-12-05_17-11-23_0021.log                 2384 bytes  2026-12-05 17:11:19
+    log_2026-12-05.txt                               2390 bytes  2026-12-05 17:11:23
+    log_manager.txt                                   271 bytes  2026-12-05 17:11:23
+    startup_count.txt                                   2 bytes  2026-12-05 17:11:23
+    lz4d.dll                                       198656 bytes  2026-03-29 22:22:17
+    msvcp140.dll                                   643432 bytes  2026-12-03 23:16:34
+    opencv_core4d.dll                            10921984 bytes  2026-04-10 22:08:46
+    opencv_highgui4d.dll                          1545728 bytes  2026-04-10 22:08:46
+    opencv_imgcodecs4d.dll                        2187776 bytes  2026-04-10 22:08:46
+    opencv_imgproc4d.dll                         15966720 bytes  2026-04-10 22:08:46
+    opencv_videoio4d.dll                          2280448 bytes  2026-04-10 22:08:46
+    realsense_camera_node.exe                     4386816 bytes  2026-12-05 16:30:22
+    realsense_camera_node.pdb                    46075904 bytes  2026-12-05 16:30:22
+    realsense2.dll                                4946432 bytes  2026-12-03 23:16:34
+    realsense2d.dll                              16176640 bytes  2026-03-29 22:24:35
+    request.json                                       95 bytes  2026-12-03 23:16:34
+    tiffd.dll                                     1098752 bytes  2026-01-13 13:03:47
+    vcomp140.dll                                   212920 bytes  2026-12-03 23:16:34
+    vcruntime140_1.dll                              50032 bytes  2026-12-03 23:16:34
+    vcruntime140.dll                               178536 bytes  2026-12-03 23:16:34
+    zlibd1.dll                                     207872 bytes  2025-11-21 19:23:47
+
+## 6. 门⑭ Debug 产物目录 realsense2.dll/realsense2d.dll 在位（R9）
+  realsense2.dll  4946432 bytes  2026-12-03 23:16:34  sha256=3A63A792E744102B1437AE7E6902A93C0B3254F4519EC342B6A2BE3107C8056A
+  realsense2d.dll  16176640 bytes  2026-03-29 22:24:35  sha256=76973696A7292CD1F5662F4CBAA06F247E3EE492E14E4898BC5D40FA94E9AD34
+  可加载佐证：run3_t3_07/08/09/10 中 realsense_camera_node.exe 均从该目录成功启动并完成 SDK 枚举/init
+  （[enumerate] 可见 RealSense 设备 1 台 + 采集线程启动 + 三话题发布），即两 DLL 从 exe 同目录加载成功。

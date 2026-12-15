@@ -377,11 +377,16 @@ mylib::result<KptSchemaConfig> kpt_schema_from_head_spec(const HeadSpec& spec) {
             continue;
         }
         if (s.keypoints != 1) {
+            // 硬约束（配置级，不是运行时过滤）：非作物物种每类**恰好 1 个**关键点
+            // ⇒ 每类恰好独占 1 个 slot（slot 被多类占用由 KptSchemaConfig::validate
+            // 报 V3D3011）。新口径：保护作物（无关键点）>=1、打击作物（有且只有
+            // 一个关键点）>=0 —— 两者都由草种表表达，代码里不写死任何类别数。
             return mylib::result<KptSchemaConfig>::failure(
                 mylib::error_code::invalid_argument,
                 data_error_code(DataError::config_invalid) + " 物种 " + s.name + " 有 " +
                     std::to_string(s.keypoints) +
-                    " 个关键点：数据层每个实例每类恰好 1 个 slot（KPT_SHAPE=(3,3)），"
+                    " 个关键点：数据层每个实例每类恰好 1 个 slot（新口径：保护作物"
+                    "（无关键点）>=1、打击作物（有且只有一个关键点）每类恰好 1 点）；"
                     "多关键点物种属 T11 复核项");
         }
         cfg.class_slot[c] = next_slot++;

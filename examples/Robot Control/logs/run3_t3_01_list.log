@@ -1,0 +1,12 @@
+# command: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe" --list
+# captured: 2026-12-03T23:17:19+08:00
+# exit code: 0
+# ---- output ----
+[53084] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+ext_node_demo
+python_sidecar
+realsense_camera_node
+sim_robot_node
+stereo_camera_node
+[53084] [32m|INF|[37m<uid_manager> 析构
+[0m

@@ -293,6 +293,33 @@ CommandResult do_show(const std::vector<std::string>& args, const fs::path& exe_
     }
     data["global_runtime_params"] = parser::json::json_value(std::move(global_obj));
 
+    // T3 外部内存调控配置（键表随 cfg 展开，--show 可见；不动 help_text.cpp 的键白名单展示段）
+    parser::json::json_value::object_type external_obj;
+    external_obj["external_memory_control"] =
+        parser::json::json_value(cfg.external_memory_control);
+    external_obj["external_memory_base_url"] =
+        parser::json::json_value(cfg.external_memory_base_url);
+    external_obj["external_memory_timeout_ms"] =
+        json_ll(cfg.external_memory_timeout_ms);
+    external_obj["external_callback_token"] =
+        parser::json::json_value(cfg.external_callback_token);
+    data["external_memory_config"] = parser::json::json_value(std::move(external_obj));
+
+    // T4 资源预算（两键：kv 超限拒绝、ctx 超限钳制），纯追加，不动既有段
+    parser::json::json_value::object_type budget_obj;
+    budget_obj["kv_cache_budget_bytes"] =
+        json_ll(static_cast<long long>(cfg.kv_cache_budget_bytes));
+    budget_obj["context_budget_tokens"] = json_ll(cfg.context_budget_tokens);
+    data["memory_budget_config"] = parser::json::json_value(std::move(budget_obj));
+
+    // T5 v1 API 键（jit 开关、两个 ttl 与 v1_auth，纯追加不动既有段）
+    parser::json::json_value::object_type v1_obj;
+    v1_obj["jit"] = parser::json::json_value(cfg.jit);
+    v1_obj["model_ttl"] = json_ll(cfg.model_ttl);
+    v1_obj["cache_ttl"] = json_ll(cfg.cache_ttl);
+    v1_obj["v1_auth"] = parser::json::json_value(cfg.v1_auth);
+    data["v1_api_config"] = parser::json::json_value(std::move(v1_obj));
+
     const ModelFixedParams fixed =
         inspect_model_fixed_params_in_dir(args[0], show_exists ? model_dir : fs::path());
     parser::json::json_value::object_type fixed_obj;

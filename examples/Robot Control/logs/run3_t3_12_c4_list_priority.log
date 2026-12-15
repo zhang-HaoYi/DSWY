@@ -1,0 +1,63 @@
+# T3 C4 回归复跑：--list 优先 + 失败用例（含新增多包失败用例）
+# captured: 2026-12-05T17:30:46+08:00
+# command: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe --list
+[procs:before] none
+# started pid=13212  exit code: 0  our pid alive after: False
+-- output --
+[54048] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+ext_node_demo
+python_sidecar
+realsense_camera_node
+sim_robot_node
+stereo_camera_node
+[54048] [32m|INF|[37m<uid_manager> 析构
+[0m
+[procs:after] none
+
+# command: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe --list --run no_such_pkg_q13 --cmd "--duration 3"
+[procs:before] none
+# started pid=47392  exit code: 0  our pid alive after: False
+-- output --
+[51404] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+ext_node_demo
+python_sidecar
+realsense_camera_node
+sim_robot_node
+stereo_camera_node
+[51404] [32m|INF|[37m<uid_manager> 析构
+[0m
+# --list 优先判定: 输出含 [run] 启动行或包不存在报错 = False（应为 False）
+[procs:after] none
+
+# command: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe --run sim_robot_node --run no_such_pkg_q13 --smoke 100
+[procs:before] none
+# started pid=46132  exit code: 1  our pid alive after: False
+-- output --
+[34388] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[17:30:48.340] [INF] Robot Control 主程序 T5 启动（rocore）
+[17:30:48.342] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[17:30:48.343] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[17:30:48.344] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[17:30:48.345] [INF] [run] 存活探测窗口: 1500ms
+[17:30:48.347] [INF] [run] 定位/校验/展开失败，中止: 包目录不存在: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\no_such_pkg_q13
+[17:30:48.347] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+[34388] [32m|INF|[37m<uid_manager> 析构
+[0m
+# 不进 GUI 判定: 输出含「窗口已创建」 = False（应为 False）
+[procs:after] none
+
+# command: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe --run no_such_pkg_q13
+[procs:before] none
+# started pid=23992  exit code: 1  our pid alive after: False
+-- output --
+[19300] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[17:30:49.158] [INF] Robot Control 主程序 T5 启动（rocore）
+[17:30:49.159] [INF] argv0=E:\�ĵ�\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe
+[17:30:49.160] [INF] [run] 包根: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package
+[17:30:49.161] [INF] [run] Job Object: 已创建(KILL_ON_JOB_CLOSE)
+[17:30:49.162] [INF] [run] 存活探测窗口: 1500ms
+[17:30:49.163] [INF] [run] 定位/校验/展开失败，中止: 包目录不存在: E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\no_such_pkg_q13
+[17:30:49.163] [INF] --run 启动失败 → rocore 退出（不建窗、不进 GUI）
+[19300] [32m|INF|[37m<uid_manager> 析构
+[0m
+[procs:after] none

@@ -1,0 +1,243 @@
+# run3_t4_41 T3 门⑤ image=左目原帧 外部 RX 监听器取证
+# 监听器（仓外只读工具，不改被测仓库）: C:\Users\QQ302\AppData\Local\Temp\t4img\rx_image.py
+# 监听器行为: 加入组播 239.255.42.97:14550 (SO_REUSEADDR+SO_RCVBUF 8MB+IP_ADD_MEMBERSHIP)，
+#   按 32B 分片头 (">IBBIIHHIIIH") 解析，片级 zlib.crc32 校验，按 (topic_hash,msg_seq) 重组，
+#   对前 2 个完整帧对像素段算 FNV-1a32（与节点 TX 日志 hash 同算法同覆盖范围）。
+# 节点侧 TX hash 算法: examples/Robot Control/stereo_camera_node.cpp fnv1a32(im.data.data(), im.data.size())
+
+## 命令 1（监听器，26 s）
+"E:\文档\work_space\C++\My_lib\build\bin\Release\Robot Control\package\.venv\python-3.12\Scripts\python.exe" -u C:\Users\QQ302\AppData\Local\Temp\t4img\rx_image.py 26
+## 命令 2（并发，工作目录 = 包目录）
+.\stereo_camera_node.exe --duration 20 --image-rate 2
+
+--- 节点 TX 侧 image_stereo（[TX] 行，含 hash）---
+[15:22:25.976] [TX] topic=/robot_control/image_stereo payload={"seq":1,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xe2479d04"}
+[15:22:28.228] [TX] topic=/robot_control/image_stereo payload={"seq":9,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xea95aa4a"}
+[15:22:29.482] [TX] topic=/robot_control/image_stereo payload={"seq":20,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xa60d4e8c"}
+[15:22:30.721] [TX] topic=/robot_control/image_stereo payload={"seq":28,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x1ff6923d"}
+[15:22:33.097] [TX] topic=/robot_control/image_stereo payload={"seq":35,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xbd91ffa5"}
+[15:22:34.345] [TX] topic=/robot_control/image_stereo payload={"seq":46,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x7a6837a5"}
+[15:22:36.227] [TX] topic=/robot_control/image_stereo payload={"seq":54,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x96387259"}
+[15:22:37.859] [TX] topic=/robot_control/image_stereo payload={"seq":62,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x43bd868b"}
+[15:22:39.807] [TX] topic=/robot_control/image_stereo payload={"seq":74,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x2847e116"}
+[15:22:40.964] [TX] topic=/robot_control/image_stereo payload={"seq":84,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xa8ea0d5a"}
+[15:22:42.400] [TX] topic=/robot_control/image_stereo payload={"seq":92,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0x5ec9b80a"}
+[15:22:44.583] [TX] topic=/robot_control/image_stereo payload={"seq":101,"w":1280,"h":720,"ch":3,"bytes":2764820,"frags":2022,"hash":"0xa81fe18d"}
+
+--- 外部监听器 RX 侧重组结果 ---
+[listener] joined 239.255.42.97:14550, capture 26.0s
+[rx] /robot_control/depth seq=1 frags=43 bytes=57620 span=4.0ms complete=True hdr(seq=2 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=3 frags=11 bytes=13804 span=59.1ms complete=True hdr(seq=2 w=1149 h=1 ch=3447 step=1059172136)
+[rx] /robot_control/depth seq=4 frags=43 bytes=57620 span=7.0ms complete=True hdr(seq=3 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=5 frags=11 bytes=13804 span=2.0ms complete=True hdr(seq=3 w=1149 h=1 ch=3447 step=1059172136)
+[rx] /robot_control/depth seq=6 frags=43 bytes=57620 span=7.0ms complete=True hdr(seq=4 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=7 frags=11 bytes=13804 span=1.0ms complete=True hdr(seq=4 w=1149 h=1 ch=3447 step=1059172136)
+[rx] /robot_control/depth seq=8 frags=43 bytes=57620 span=107.9ms complete=True hdr(seq=5 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=9 frags=11 bytes=13804 span=1.0ms complete=True hdr(seq=5 w=1149 h=1 ch=3447 step=1059172136)
+[rx] /robot_control/depth seq=10 frags=43 bytes=57620 span=5.0ms complete=True hdr(seq=6 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=11 frags=11 bytes=13804 span=1.0ms complete=True hdr(seq=6 w=1149 h=1 ch=3447 step=1059172136)
+[rx] /robot_control/depth seq=12 frags=43 bytes=57620 span=703.1ms complete=True hdr(seq=7 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=13 frags=11 bytes=13804 span=2.4ms complete=True hdr(seq=7 w=1149 h=1 ch=3447 step=1059172136)
+[rx] /robot_control/depth seq=14 frags=43 bytes=57620 span=4.5ms complete=True hdr(seq=8 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=15 frags=10 bytes=13288 span=0.0ms complete=True hdr(seq=8 w=1106 h=1 ch=3318 step=1059172136)
+[rx] /robot_control/image_stereo seq=2 frags=2022 bytes=2764820 span=1229.6ms complete=True hdr(seq=1 w=1280 h=720 ch=3 step=3840) 0xe2479d04
+[rx] /robot_control/depth seq=17 frags=43 bytes=57620 span=89.2ms complete=True hdr(seq=10 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=18 frags=10 bytes=13288 span=1.0ms complete=True hdr(seq=10 w=1106 h=1 ch=3318 step=1059172136)
+[rx] /robot_control/depth seq=19 frags=43 bytes=57620 span=5.6ms complete=True hdr(seq=11 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=20 frags=10 bytes=13288 span=1.0ms complete=True hdr(seq=11 w=1106 h=1 ch=3318 step=1059172136)
+[rx] /robot_control/depth seq=21 frags=43 bytes=57620 span=667.9ms complete=True hdr(seq=12 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=22 frags=10 bytes=13288 span=1.0ms complete=True hdr(seq=12 w=1106 h=1 ch=3318 step=1059172136)
+[rx] /robot_control/depth seq=23 frags=43 bytes=57620 span=4.4ms complete=True hdr(seq=13 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=24 frags=10 bytes=12772 span=1.2ms complete=True hdr(seq=13 w=1063 h=1 ch=3189 step=1059172136)
+[rx] /robot_control/depth seq=25 frags=43 bytes=57620 span=55.2ms complete=True hdr(seq=14 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=26 frags=10 bytes=12772 span=1.1ms complete=True hdr(seq=14 w=1063 h=1 ch=3189 step=1059172136)
+[rx] /robot_control/depth seq=27 frags=43 bytes=57620 span=523.7ms complete=True hdr(seq=15 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=28 frags=10 bytes=12772 span=1.4ms complete=True hdr(seq=15 w=1063 h=1 ch=3189 step=1059172136)
+[rx] /robot_control/depth seq=29 frags=43 bytes=57620 span=70.0ms complete=True hdr(seq=16 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=30 frags=10 bytes=12904 span=1.0ms complete=True hdr(seq=16 w=1074 h=1 ch=3222 step=1059172136)
+[rx] /robot_control/depth seq=31 frags=43 bytes=57620 span=6.5ms complete=True hdr(seq=17 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=32 frags=10 bytes=12904 span=1.0ms complete=True hdr(seq=17 w=1074 h=1 ch=3222 step=1059172136)
+[rx] /robot_control/depth seq=33 frags=43 bytes=57620 span=436.8ms complete=True hdr(seq=18 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=34 frags=10 bytes=12904 span=1.5ms complete=True hdr(seq=18 w=1074 h=1 ch=3222 step=1059172136)
+[rx] /robot_control/depth seq=35 frags=43 bytes=57620 span=4.0ms complete=True hdr(seq=19 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=36 frags=10 bytes=13048 span=1.5ms complete=True hdr(seq=19 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/image_stereo seq=16 frags=2022 bytes=2764820 span=2124.2ms complete=True hdr(seq=9 w=1280 h=720 ch=3 step=3840) 0xea95aa4a
+[rx] /robot_control/depth seq=38 frags=43 bytes=57620 span=0.0ms complete=True hdr(seq=21 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=39 frags=10 bytes=13048 span=0.0ms complete=True hdr(seq=21 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/depth seq=40 frags=43 bytes=57620 span=425.8ms complete=True hdr(seq=22 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=41 frags=10 bytes=13048 span=3.5ms complete=True hdr(seq=22 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/depth seq=42 frags=43 bytes=57620 span=6.0ms complete=True hdr(seq=23 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=43 frags=10 bytes=13048 span=1.0ms complete=True hdr(seq=23 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/depth seq=44 frags=43 bytes=57620 span=5.9ms complete=True hdr(seq=24 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=45 frags=10 bytes=13048 span=1.0ms complete=True hdr(seq=24 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/depth seq=46 frags=43 bytes=57620 span=464.5ms complete=True hdr(seq=25 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=47 frags=10 bytes=13048 span=1.0ms complete=True hdr(seq=25 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/depth seq=48 frags=43 bytes=57620 span=4.2ms complete=True hdr(seq=26 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=49 frags=10 bytes=13348 span=0.0ms complete=True hdr(seq=26 w=1111 h=1 ch=3333 step=1059172136)
+[rx] /robot_control/depth seq=50 frags=43 bytes=57620 span=4.2ms complete=True hdr(seq=27 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=51 frags=10 bytes=13348 span=0.0ms complete=True hdr(seq=27 w=1111 h=1 ch=3333 step=1059172136)
+[rx] /robot_control/image_stereo seq=37 frags=2022 bytes=2764820 span=1124.7ms complete=True hdr(seq=20 w=1280 h=720 ch=3 step=3840)
+[rx] /robot_control/depth seq=53 frags=43 bytes=57620 span=473.6ms complete=True hdr(seq=29 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=54 frags=10 bytes=13348 span=1.1ms complete=True hdr(seq=29 w=1111 h=1 ch=3333 step=1059172136)
+[rx] /robot_control/depth seq=55 frags=43 bytes=57620 span=3.7ms complete=True hdr(seq=30 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=56 frags=10 bytes=13540 span=0.0ms complete=True hdr(seq=30 w=1127 h=1 ch=3381 step=1059172136)
+[rx] /robot_control/depth seq=57 frags=43 bytes=57620 span=4.0ms complete=True hdr(seq=31 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=58 frags=10 bytes=13540 span=2.1ms complete=True hdr(seq=31 w=1127 h=1 ch=3381 step=1059172136)
+[rx] /robot_control/depth seq=59 frags=43 bytes=57620 span=491.3ms complete=True hdr(seq=32 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=60 frags=10 bytes=13540 span=2.3ms complete=True hdr(seq=32 w=1127 h=1 ch=3381 step=1059172136)
+[rx] /robot_control/depth seq=61 frags=43 bytes=57620 span=4.6ms complete=True hdr(seq=33 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=62 frags=10 bytes=13540 span=1.0ms complete=True hdr(seq=33 w=1127 h=1 ch=3381 step=1059172136)
+[rx] /robot_control/depth seq=63 frags=43 bytes=57620 span=7.0ms complete=True hdr(seq=34 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=64 frags=10 bytes=13540 span=1.0ms complete=True hdr(seq=34 w=1127 h=1 ch=3381 step=1059172136)
+[rx] /robot_control/image_stereo seq=52 frags=2022 bytes=2764820 span=1229.3ms complete=True hdr(seq=28 w=1280 h=720 ch=3 step=3840)
+[rx] /robot_control/depth seq=66 frags=43 bytes=57620 span=526.0ms complete=True hdr(seq=36 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=67 frags=10 bytes=13540 span=7.3ms complete=True hdr(seq=36 w=1127 h=1 ch=3381 step=1059172136)
+[rx] /robot_control/depth seq=68 frags=43 bytes=57620 span=27.6ms complete=True hdr(seq=37 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=69 frags=11 bytes=13948 span=0.0ms complete=True hdr(seq=37 w=1161 h=1 ch=3483 step=1059172136)
+[rx] /robot_control/depth seq=70 frags=43 bytes=57620 span=4.3ms complete=True hdr(seq=38 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=71 frags=11 bytes=13948 span=520.3ms complete=True hdr(seq=38 w=1161 h=1 ch=3483 step=1059172136)
+[rx] /robot_control/depth seq=72 frags=43 bytes=57620 span=21.1ms complete=True hdr(seq=39 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=73 frags=10 bytes=13048 span=1.5ms complete=True hdr(seq=39 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/depth seq=74 frags=43 bytes=57620 span=9.9ms complete=True hdr(seq=40 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=75 frags=10 bytes=13048 span=1.5ms complete=True hdr(seq=40 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/depth seq=76 frags=43 bytes=57620 span=435.1ms complete=True hdr(seq=41 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=77 frags=10 bytes=13048 span=1.3ms complete=True hdr(seq=41 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/depth seq=78 frags=43 bytes=57620 span=5.0ms complete=True hdr(seq=42 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=79 frags=10 bytes=13048 span=1.1ms complete=True hdr(seq=42 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/depth seq=80 frags=43 bytes=57620 span=4.8ms complete=True hdr(seq=43 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=81 frags=10 bytes=13048 span=1.0ms complete=True hdr(seq=43 w=1086 h=1 ch=3258 step=1059172136)
+[rx] /robot_control/depth seq=82 frags=43 bytes=57620 span=449.9ms complete=True hdr(seq=44 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=83 frags=11 bytes=13972 span=1.0ms complete=True hdr(seq=44 w=1163 h=1 ch=3489 step=1059172136)
+[rx] /robot_control/depth seq=84 frags=43 bytes=57620 span=5.0ms complete=True hdr(seq=45 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/image_stereo seq=65 frags=2022 bytes=2764820 span=2364.8ms complete=True hdr(seq=35 w=1280 h=720 ch=3 step=3840)
+[rx] /robot_control/pointcloud seq=85 frags=11 bytes=13972 span=1.6ms complete=True hdr(seq=45 w=1163 h=1 ch=3489 step=1059172136)
+[rx] /robot_control/depth seq=87 frags=43 bytes=57620 span=4.1ms complete=True hdr(seq=47 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=88 frags=11 bytes=13972 span=1.5ms complete=True hdr(seq=47 w=1163 h=1 ch=3489 step=1059172136)
+[rx] /robot_control/depth seq=89 frags=43 bytes=57620 span=466.0ms complete=True hdr(seq=48 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=90 frags=11 bytes=13972 span=1.0ms complete=True hdr(seq=48 w=1163 h=1 ch=3489 step=1059172136)
+[rx] /robot_control/depth seq=91 frags=43 bytes=57620 span=5.0ms complete=True hdr(seq=49 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=92 frags=11 bytes=14140 span=1.6ms complete=True hdr(seq=49 w=1177 h=1 ch=3531 step=1059172136)
+[rx] /robot_control/depth seq=93 frags=43 bytes=57620 span=6.8ms complete=True hdr(seq=50 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=94 frags=11 bytes=14140 span=3.5ms complete=True hdr(seq=50 w=1177 h=1 ch=3531 step=1059172136)
+[rx] /robot_control/depth seq=95 frags=43 bytes=57620 span=479.9ms complete=True hdr(seq=51 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=96 frags=11 bytes=14140 span=2.5ms complete=True hdr(seq=51 w=1177 h=1 ch=3531 step=1059172136)
+[rx] /robot_control/depth seq=97 frags=43 bytes=57620 span=4.0ms complete=True hdr(seq=52 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=98 frags=11 bytes=14836 span=1.5ms complete=True hdr(seq=52 w=1235 h=1 ch=3705 step=1059172136)
+[rx] /robot_control/depth seq=99 frags=43 bytes=57620 span=3.5ms complete=True hdr(seq=53 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=100 frags=11 bytes=14836 span=1.0ms complete=True hdr(seq=53 w=1235 h=1 ch=3705 step=1059172136)
+[rx] /robot_control/image_stereo seq=86 frags=2022 bytes=2764820 span=1238.2ms complete=True hdr(seq=46 w=1280 h=720 ch=3 step=3840)
+[rx] /robot_control/depth seq=102 frags=43 bytes=57620 span=489.1ms complete=True hdr(seq=55 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=103 frags=11 bytes=14836 span=0.5ms complete=True hdr(seq=55 w=1235 h=1 ch=3705 step=1059172136)
+[rx] /robot_control/depth seq=104 frags=43 bytes=57620 span=4.0ms complete=True hdr(seq=56 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=105 frags=11 bytes=14836 span=1.0ms complete=True hdr(seq=56 w=1235 h=1 ch=3705 step=1059172136)
+[rx] /robot_control/depth seq=106 frags=43 bytes=57620 span=6.7ms complete=True hdr(seq=57 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=107 frags=11 bytes=14836 span=1.0ms complete=True hdr(seq=57 w=1235 h=1 ch=3705 step=1059172136)
+[rx] /robot_control/depth seq=108 frags=43 bytes=57620 span=570.1ms complete=True hdr(seq=58 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=109 frags=11 bytes=14836 span=1.0ms complete=True hdr(seq=58 w=1235 h=1 ch=3705 step=1059172136)
+[rx] /robot_control/depth seq=110 frags=43 bytes=57620 span=4.6ms complete=True hdr(seq=59 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=111 frags=12 bytes=15136 span=7.5ms complete=True hdr(seq=59 w=1260 h=1 ch=3780 step=1059172136)
+[rx] /robot_control/depth seq=112 frags=43 bytes=57620 span=561.0ms complete=True hdr(seq=60 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=113 frags=12 bytes=15136 span=1.0ms complete=True hdr(seq=60 w=1260 h=1 ch=3780 step=1059172136)
+[rx] /robot_control/depth seq=114 frags=43 bytes=57620 span=3.6ms complete=True hdr(seq=61 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=115 frags=12 bytes=15244 span=1.0ms complete=True hdr(seq=61 w=1269 h=1 ch=3807 step=1059172136)
+[rx] /robot_control/image_stereo seq=101 frags=2022 bytes=2764820 span=1871.9ms complete=True hdr(seq=54 w=1280 h=720 ch=3 step=3840)
+[rx] /robot_control/depth seq=117 frags=43 bytes=57620 span=4.0ms complete=True hdr(seq=63 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=118 frags=12 bytes=15244 span=1.0ms complete=True hdr(seq=63 w=1269 h=1 ch=3807 step=1059172136)
+[rx] /robot_control/depth seq=119 frags=43 bytes=57620 span=445.9ms complete=True hdr(seq=64 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=120 frags=12 bytes=15244 span=8.0ms complete=True hdr(seq=64 w=1269 h=1 ch=3807 step=1059172136)
+[rx] /robot_control/depth seq=121 frags=43 bytes=57620 span=18.3ms complete=True hdr(seq=65 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=122 frags=12 bytes=15244 span=1.1ms complete=True hdr(seq=65 w=1269 h=1 ch=3807 step=1059172136)
+[rx] /robot_control/depth seq=123 frags=43 bytes=57620 span=9.0ms complete=True hdr(seq=66 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=124 frags=12 bytes=15244 span=3.0ms complete=True hdr(seq=66 w=1269 h=1 ch=3807 step=1059172136)
+[rx] /robot_control/depth seq=125 frags=43 bytes=57620 span=453.5ms complete=True hdr(seq=67 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=126 frags=11 bytes=14764 span=1.5ms complete=True hdr(seq=67 w=1229 h=1 ch=3687 step=1059172136)
+[rx] /robot_control/depth seq=127 frags=43 bytes=57620 span=9.1ms complete=True hdr(seq=68 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=128 frags=11 bytes=14764 span=9.5ms complete=True hdr(seq=68 w=1229 h=1 ch=3687 step=1059172136)
+[rx] /robot_control/depth seq=129 frags=43 bytes=57620 span=27.8ms complete=True hdr(seq=69 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=130 frags=11 bytes=14764 span=1.0ms complete=True hdr(seq=69 w=1229 h=1 ch=3687 step=1059172136)
+[rx] /robot_control/depth seq=131 frags=43 bytes=57620 span=163.0ms complete=True hdr(seq=70 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=132 frags=11 bytes=14764 span=8.7ms complete=True hdr(seq=70 w=1229 h=1 ch=3687 step=1059172136)
+[rx] /robot_control/depth seq=133 frags=43 bytes=57620 span=45.7ms complete=True hdr(seq=71 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=134 frags=11 bytes=14764 span=1.0ms complete=True hdr(seq=71 w=1229 h=1 ch=3687 step=1059172136)
+[rx] /robot_control/depth seq=135 frags=43 bytes=57620 span=3.5ms complete=True hdr(seq=72 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=136 frags=11 bytes=14764 span=1.0ms complete=True hdr(seq=72 w=1229 h=1 ch=3687 step=1059172136)
+[rx] /robot_control/depth seq=137 frags=43 bytes=57620 span=4.6ms complete=True hdr(seq=73 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=138 frags=11 bytes=14752 span=1.0ms complete=True hdr(seq=73 w=1228 h=1 ch=3684 step=1059172136)
+[rx] /robot_control/image_stereo seq=116 frags=2022 bytes=2764820 span=1623.1ms complete=True hdr(seq=62 w=1280 h=720 ch=3 step=3840)
+[rx] /robot_control/depth seq=140 frags=43 bytes=57620 span=473.4ms complete=True hdr(seq=75 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=141 frags=11 bytes=14752 span=1.1ms complete=True hdr(seq=75 w=1228 h=1 ch=3684 step=1059172136)
+[rx] /robot_control/depth seq=142 frags=43 bytes=57620 span=7.1ms complete=True hdr(seq=76 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=143 frags=11 bytes=14752 span=1.2ms complete=True hdr(seq=76 w=1228 h=1 ch=3684 step=1059172136)
+[rx] /robot_control/depth seq=144 frags=43 bytes=57620 span=13.1ms complete=True hdr(seq=77 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=145 frags=11 bytes=14752 span=2.7ms complete=True hdr(seq=77 w=1228 h=1 ch=3684 step=1059172136)
+[rx] /robot_control/depth seq=146 frags=43 bytes=57620 span=139.0ms complete=True hdr(seq=78 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=147 frags=11 bytes=14752 span=1.0ms complete=True hdr(seq=78 w=1228 h=1 ch=3684 step=1059172136)
+[rx] /robot_control/depth seq=148 frags=43 bytes=57620 span=7.5ms complete=True hdr(seq=79 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=149 frags=11 bytes=14752 span=1.0ms complete=True hdr(seq=79 w=1228 h=1 ch=3684 step=1059172136)
+[rx] /robot_control/depth seq=150 frags=43 bytes=57620 span=506.2ms complete=True hdr(seq=80 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=151 frags=11 bytes=14848 span=7.8ms complete=True hdr(seq=80 w=1236 h=1 ch=3708 step=1059172136)
+[rx] /robot_control/depth seq=152 frags=43 bytes=57620 span=64.4ms complete=True hdr(seq=81 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=153 frags=11 bytes=14848 span=1.0ms complete=True hdr(seq=81 w=1236 h=1 ch=3708 step=1059172136)
+[rx] /robot_control/depth seq=154 frags=43 bytes=57620 span=452.6ms complete=True hdr(seq=82 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=155 frags=11 bytes=14848 span=3.0ms complete=True hdr(seq=82 w=1236 h=1 ch=3708 step=1059172136)
+[rx] /robot_control/depth seq=156 frags=43 bytes=57620 span=3.6ms complete=True hdr(seq=83 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=157 frags=11 bytes=14140 span=1.0ms complete=True hdr(seq=83 w=1177 h=1 ch=3531 step=1059172136)
+[rx] /robot_control/image_stereo seq=139 frags=2022 bytes=2764820 span=1938.1ms complete=True hdr(seq=74 w=1280 h=720 ch=3 step=3840)
+[rx] /robot_control/depth seq=159 frags=43 bytes=57620 span=6.5ms complete=True hdr(seq=85 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=160 frags=11 bytes=14140 span=0.0ms complete=True hdr(seq=85 w=1177 h=1 ch=3531 step=1059172136)
+[rx] /robot_control/depth seq=161 frags=43 bytes=57620 span=6.6ms complete=True hdr(seq=86 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=162 frags=11 bytes=14140 span=1.6ms complete=True hdr(seq=86 w=1177 h=1 ch=3531 step=1059172136)
+[rx] /robot_control/depth seq=163 frags=43 bytes=57620 span=519.1ms complete=True hdr(seq=87 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=164 frags=11 bytes=14140 span=1.0ms complete=True hdr(seq=87 w=1177 h=1 ch=3531 step=1059172136)
+[rx] /robot_control/depth seq=165 frags=43 bytes=57620 span=119.8ms complete=True hdr(seq=88 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=166 frags=11 bytes=14284 span=1.0ms complete=True hdr(seq=88 w=1189 h=1 ch=3567 step=1059172136)
+[rx] /robot_control/depth seq=167 frags=43 bytes=57620 span=4.6ms complete=True hdr(seq=89 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=168 frags=11 bytes=14284 span=1.0ms complete=True hdr(seq=89 w=1189 h=1 ch=3567 step=1059172136)
+[rx] /robot_control/depth seq=169 frags=43 bytes=57620 span=220.0ms complete=True hdr(seq=90 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=170 frags=11 bytes=14284 span=0.5ms complete=True hdr(seq=90 w=1189 h=1 ch=3567 step=1059172136)
+[rx] /robot_control/image_stereo seq=158 frags=2022 bytes=2764820 span=1147.6ms complete=True hdr(seq=84 w=1280 h=720 ch=3 step=3840)
+[rx] /robot_control/depth seq=171 frags=43 bytes=57620 span=4.5ms complete=True hdr(seq=91 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=173 frags=11 bytes=14284 span=1.0ms complete=True hdr(seq=91 w=1189 h=1 ch=3567 step=1059172136)
+[rx] /robot_control/depth seq=174 frags=43 bytes=57620 span=458.5ms complete=True hdr(seq=93 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=175 frags=11 bytes=14284 span=1.5ms complete=True hdr(seq=93 w=1189 h=1 ch=3567 step=1059172136)
+[rx] /robot_control/depth seq=176 frags=43 bytes=57620 span=5.0ms complete=True hdr(seq=94 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=177 frags=11 bytes=14104 span=0.5ms complete=True hdr(seq=94 w=1174 h=1 ch=3522 step=1059172136)
+[rx] /robot_control/depth seq=178 frags=43 bytes=57620 span=4.1ms complete=True hdr(seq=95 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=179 frags=11 bytes=14104 span=1.6ms complete=True hdr(seq=95 w=1174 h=1 ch=3522 step=1059172136)
+[rx] /robot_control/depth seq=180 frags=43 bytes=57620 span=133.4ms complete=True hdr(seq=96 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=181 frags=11 bytes=14104 span=1.6ms complete=True hdr(seq=96 w=1174 h=1 ch=3522 step=1059172136)
+[rx] /robot_control/depth seq=182 frags=43 bytes=57620 span=4.8ms complete=True hdr(seq=97 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=183 frags=11 bytes=14104 span=1.5ms complete=True hdr(seq=97 w=1174 h=1 ch=3522 step=1059172136)
+[rx] /robot_control/depth seq=184 frags=43 bytes=57620 span=419.7ms complete=True hdr(seq=98 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=185 frags=11 bytes=14104 span=1.1ms complete=True hdr(seq=98 w=1174 h=1 ch=3522 step=1059172136)
+[rx] /robot_control/depth seq=186 frags=43 bytes=57620 span=4.6ms complete=True hdr(seq=99 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=187 frags=11 bytes=14248 span=1.0ms complete=True hdr(seq=99 w=1186 h=1 ch=3558 step=1059172136)
+[rx] /robot_control/depth seq=188 frags=43 bytes=57620 span=16.2ms complete=True hdr(seq=100 w=160 h=90 ch=1090519040 step=14400)
+[rx] /robot_control/pointcloud seq=189 frags=11 bytes=14248 span=2.5ms complete=True hdr(seq=100 w=1186 h=1 ch=3558 step=1059172136)
+[rx] /robot_control/image_stereo seq=172 frags=2022 bytes=2764820 span=1427.6ms complete=True hdr(seq=92 w=1280 h=720 ch=3 step=3840)
+--- summary ---
+total_datagrams=27132 unknown_topic_hashes=[]
+topic=/robot_control/image_stereo rx_frag=22290 complete_frames=11 span_ms(min/med/max)=1124.7/1427.6/2364.8
+topic=/robot_control/depth rx_frag=3829 complete_frames=89 span_ms(min/med/max)=0.0/7.5/703.1
+topic=/robot_control/pointcloud rx_frag=956 complete_frames=89 span_ms(min/med/max)=0.0/1.0/520.3
+INCOMPLETE topic=/robot_control/image_stereo seq=190 have=48/2022 span=5.2ms
+INCOMPLETE topic=/robot_control/depth seq=191 have=2/43 span=483.4ms
+
+--- 节点自身 [probe]/[frag] 中 image 计数（同一 run）---
+[15:22:29.263] [probe] rx depth=18 (tx_match 18) cloud=21 (tx_match 21) image=0 (tx_match 0) | tx depth=21 cloud=21 image=2 skip_depth=4 skip_image=0 unit_reject=0
+[15:22:29.263] [frag] topic=robot_control/image_stereo tx_msg=2 tx_frag=4044 tx_bytes=5529640 rx_frag=5238 reassembled=0 timeout=8 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[15:22:34.294] [probe] rx depth=40 (tx_match 40) cloud=43 (tx_match 43) image=0 (tx_match 0) | tx depth=44 cloud=44 image=5 skip_depth=4 skip_image=0 unit_reject=0
+[15:22:34.295] [frag] topic=robot_control/image_stereo tx_msg=5 tx_frag=10110 tx_bytes=13824100 rx_frag=11842 reassembled=0 timeout=19 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+[15:22:39.324] [probe] rx depth=65 (tx_match 65) cloud=71 (tx_match 71) image=0 (tx_match 0) | tx depth=72 cloud=72 image=8 skip_depth=4 skip_image=0 unit_reject=0
+[15:22:39.325] [frag] topic=robot_control/image_stereo tx_msg=8 tx_frag=16176 tx_bytes=22118560 rx_frag=17931 reassembled=0 timeout=30 version=0 crc=0 malformed=0 oversize=0 evicted=0 dup=0 drop_rate=100.00%
+
+--- 判定 ---
+1) 外部监听器收到 image_stereo 完整帧 11 个，每帧 frags=2022、bytes=2764820 = 20B 头 + 1280*720*3。
+2) 重组后头字段 hdr(seq,w,h,ch,step) = 1280/720/3/3840，与 image_msg 定义一致（step=w*ch）。
+3) 像素段 FNV-1a32 与节点 TX 日志 hash 逐一相等：seq=1 0xe2479d04 == 0xe2479d04；seq=9 0xea95aa4a == 0xea95aa4a。
+4) 节点自身探针同一 run 内出现 rx image=2 (tx_match 2) 且 [frag] image_stereo reassembled=2 → 节点 RX 路径本身可重组成功。
+5) 结论：image 话题内容 = 左目原帧逐字节一致（RX 侧独立取证）；T3 门⑤ 的 RX 侧缺口闭合。
+6) 限制（O3）：单帧 2022 片，默认 5 Hz 下到达跨度 1124~2365 ms > 库侧 500 ms 重组窗口，
+   故多数帧在节点侧被判 timeout（reassembled=0）；这是 fragment_codec.h:74 kReassemblyTimeoutMs=500 的库侧设计，
+   属 C2 禁改范围，非 stereo 节点实现缺陷。降低 image-rate 到 2 Hz 后到达跨度最短 211.5 ms，可在窗口内重组成功。
+

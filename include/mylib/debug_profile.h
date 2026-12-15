@@ -30,7 +30,26 @@
 //   · 新：Debug 构型（_DEBUG 由 /MDd、/MTd、/LDd 定义）⇒ 1 ⇒ 调试层开启。
 // 影响面（Debug 构型的 v3 执行器/GPU 执行器/调试层 TU 由关闭态翻为开启态）逐 TU
 // 记录在方案文件 docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md §6 R1。
-// 要恢复「全构型关闭」的旧行为：把下面的 1 改回 0。
+//
+// ── 怎么手动开（三态）────────────────────────────────────────────────────
+// 用户裁定：调试层可手动定义打开，不必强绑 Debug 构型 —— 强绑 Debug 等于把「能否
+// 观测」交给构型，Release 下永远无法取证。因此加一个显式强制旋钮
+// MYLIB_DEBUG_PROFILE_FORCE，语义三态：
+//
+//   MYLIB_DEBUG_PROFILE_FORCE 未定义  ⇒ 沿用构型缺省 _DEBUG ? 1 : 0
+//                                      （Debug 开、Release 关；与加本旋钮之前逐字一致）
+//   MYLIB_DEBUG_PROFILE_FORCE = 1     ⇒ 强制开启：Release 构型也能开，且
+//                                      MYLIB_DEBUG_PROFILE 随之 = 1 ⇒ rhi 调试层同步开
+//   MYLIB_DEBUG_PROFILE_FORCE = 0     ⇒ 强制关闭：Debug 构型也关 ⇒ rhi 调试层同步关
+//
+// 开关就是下面这几行里的普通宏：按需把 MYLIB_DEBUG_PROFILE_FORCE 写成 1 或 0
+// （或加一行 #define），重建相关目标即可。不经过 CMake option、不需要 -D、不改缓存
+// （顶层 CMakeLists.txt 与 cmake/ 是禁区）。
+// 用完请改回未定义（或删掉那一行）：留着 1 会把 Release 构型的缺省语义永久改写，
+// 后续任何人重建都在「开态」，很容易把调试开销误当成性能基线。
+//
+// 优先级：外部已定义 MYLIB_V3_PROFILE（见下面 #ifndef）时以外部值为准，
+// 本旋钮不覆盖它 —— 外部覆盖是最强的一层，命令行/上层头可以压过它。
 //
 // ── 关闭态零成本 ─────────────────────────────────────────────────────────
 // 关闭态下两个宏都展开成字面量 0，只参与 #if；不含任何符号、字符串、类型。
@@ -38,14 +57,30 @@
 #pragma once
 
 // ════════════════════════════════════════════════════════════════════════════
+// 强制旋钮：MYLIB_DEBUG_PROFILE_FORCE（0 = 强制关，1 = 强制开，未定义 = 跟构型）
+// ════════════════════════════════════════════════════════════════════════════
+// 用法见文件头「怎么手动开（三态）」。合法性自检与主开关同形态：#ifdef 判定
+// 「有没有定义」而非「值真不真」，故 FORCE = 0 与「未定义」是两件不同的事。
+#ifdef MYLIB_DEBUG_PROFILE_FORCE
+#  if MYLIB_DEBUG_PROFILE_FORCE != 0 && MYLIB_DEBUG_PROFILE_FORCE != 1
+#    error "MYLIB_DEBUG_PROFILE_FORCE 只允许 0（强制关）或 1（强制开）；不定义表示跟构型"
+#  endif
+#endif
+
+// ════════════════════════════════════════════════════════════════════════════
 // 主开关：MYLIB_V3_PROFILE（0 = 关闭，1 = 开启）
 // ════════════════════════════════════════════════════════════════════════════
 // 保留 #ifndef ⇒ 外部（命令行 / 上层头）已定义时以它为准，不在本头强行覆盖。
+// 外部覆盖优先级最高：它压过下面的强制旋钮，也压过构型缺省。
 #ifndef MYLIB_V3_PROFILE
-#  ifdef _DEBUG
-#    define MYLIB_V3_PROFILE 1
+#  ifdef MYLIB_DEBUG_PROFILE_FORCE
+#    define MYLIB_V3_PROFILE MYLIB_DEBUG_PROFILE_FORCE
 #  else
-#    define MYLIB_V3_PROFILE 0
+#    ifdef _DEBUG
+#      define MYLIB_V3_PROFILE 1
+#    else
+#      define MYLIB_V3_PROFILE 0
+#    endif
 #  endif
 #endif
 

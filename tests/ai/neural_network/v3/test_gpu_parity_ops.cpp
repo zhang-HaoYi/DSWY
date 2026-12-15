@@ -9,7 +9,7 @@
 //   dfl_anchor, max_pool2d, silu, sppf, upsample
 //   - concat / detect_head 只有 forward_multi_device（按输入数分流）；
 //   - dfl_anchor 编译期常量折叠（无算子实例/无节点）⇒ N/A（只验证折叠位级）；
-//   - conv_bn_silu 显式拒绝 fp16 存储（cbs 着色器无 fp16 变体）⇒ fp16 档 SKIP。
+//   - conv_bn_silu 有 fp16 存储核（路线 A，无 native 源）⇒ 与其它键同口径实跑 fp16-A。
 //   运行期交叉核对（T10.4 修复轮②）：`[KEYS] bind=header`（本侧 kExpected vs
 //   probe_key_set）与 `[KEYS] bind=registry`（vs operator_keys()）必须都 SAME。
 //
@@ -28,8 +28,8 @@
 //  ③ 双向集合断言（T10.4 修复轮①改为**纯集合代数**，不写死 12/1）：
 //     tested ∪ skipped ∪ na == probe_key_set（两向）、两两互斥、
 //     |tested|+|skipped|+|na| == |probe_key_set|；缺一即 FAIL 并打印差集。
-//     skipped 分区的唯一写入口是 mark_key_skipped()（整键 SKIP 必须走它；conv_bn_silu
-//     的 fp16 档是**轨道级** SKIP，不写 skipped）。另加负向自检 `[COV-SELFTEST]`：
+//     skipped 分区的唯一写入口是 mark_key_skipped()（整键 SKIP 必须走它；「fp32 GPU 档
+//     未成立 ⇒ fp16 档不可测」是**轨道级** SKIP，不写 skipped）。另加负向自检 `[COV-SELFTEST]`：
 //     故意少一键 / 故意重叠的临时分区必须被判 FAIL，证明断言不是空转。
 //
 // 报告表列（gpu_backend.md §4.4）：op_key / track / backend / max_abs / max_ulp /
@@ -595,9 +595,9 @@ bool key_in(const std::vector<std::string>& v, const std::string& k) {
 
 // 整键 SKIP 的唯一写入口（修复轮①）：任何「整个键一档都没测」的分支必须走这里，
 // 把键写进 skipped 分区；覆盖断言靠它才能把该键算作「已登记跳过」而不是 UNCOVERED。
-// 注意：**轨道级** SKIP 不得调用本函数——conv_bn_silu 的 fp16-A 档跳过（cbs 无 fp16
-// 变体）以及「fp32 GPU 档未成立 ⇒ fp16 档不可测」都只是某一轨跳过，键本身已在 fp32
-// 轨测过，硬把它们塞进 skipped 会让 skipped 分区失真、掩盖真正的覆盖缺口。
+// 注意：**轨道级** SKIP 不得调用本函数——「fp32 GPU 档未成立 ⇒ fp16 档不可测」只是某一轨
+// 跳过，键本身已在 fp32 轨测过，硬把它塞进 skipped 会让 skipped 分区失真、掩盖真正的
+// 覆盖缺口（13 键当前无「显式拒绝 fp16」的整键跳过）。
 void mark_key_skipped(const std::string& key, const std::string& why, bool verbose = true) {
     if (!key_in(g_skipped_keys, key)) g_skipped_keys.push_back(key);
     if (verbose) sayf("[COV] SKIP-KEY %-13s reason=%s", key.c_str(), why.c_str());
@@ -703,18 +703,9 @@ void run_case(const std::string& key, int tier, v3r::Registry& reg,
     }
 
     // ③ fp16 双轨（A：legacy fp32 存储；B：强制 DXC native，仅 conv2d/dense 有 native 源）
-    if (key == "conv_bn_silu") {
-        // 轨道级 SKIP：只跳过 fp16 这一轨，键本身已在 ① fp32 轨记录进 g_tested_keys
-        // ⇒ 不调用 mark_key_skipped（那不是整键 SKIP，见其函数注释）。
-        Row r;
-        r.key = key;
-        r.shape_label = shape_label;
-        r.track = "fp16-A";
-        r.backend = "-";
-        r.verdict = "SKIP";
-        r.note = "conv_bn_silu 显式拒绝 fp16 存储（cbs 着色器无 fp16 变体）⇒ 不可测";
-        push_row(r);
-    } else if (fp32.dispatch_ok && fp32.gpu_result) {
+    // 13 键同口径：cbs 自 T6 起有 fp16 存储核（路线 A，无 native 源）⇒ 与其它键一样实跑
+    // fp16-A，不再有「显式拒绝 fp16 ⇒ 轨道级 SKIP」的特例。
+    if (fp32.dispatch_ok && fp32.gpu_result) {
         struct TrackDef {
             const char* name;
             bool legacy;
@@ -916,12 +907,17 @@ void run_dfl(v3r::Registry& reg) {
 // ── 键清单绑定（修复轮②）：kExpected == probe 键集 == 注册表键集 ────────────
 // kExpected 与 probe 的 kKeys 同源（t10_parity_keys.h）：任何一侧单方面改键名/漏键，
 // 这条绑定核对都会在运行期以 MISMATCH / 差集行暴露，而不是等到人工核对。
+// T9 修复轮：注册表键集先剔除非 GPU 对拍排除集（kNonGpuParityKeys，语义 = CPU-only、
+// 阶段 1 无 GPU 入口，现为 pose_head），再与 kExpected 比对 —— kExpected 的语义是
+// 「GPU 对拍子集」而非「注册表全集」；排除集内但不在注册表的键另行报 EXCL-MISSING。
 void check_key_binding(const v3r::Registry& reg) {
     const std::set<std::string> probe_set = t10_parity::probe_key_set();
     const std::set<std::string> expected(std::begin(t10_parity::kGpuParityKeys),
                                          std::end(t10_parity::kGpuParityKeys));
     const std::vector<std::string> reg_keys = reg.operator_keys();
     const std::set<std::string> reg_set(reg_keys.begin(), reg_keys.end());
+    const std::set<std::string> excl_set = t10_parity::non_gpu_parity_key_set();
+    const std::set<std::string> reg_subset = t10_parity::gpu_parity_subset(reg_set);
 
     std::vector<std::string> hdr_missing, hdr_extra;
     for (const auto& k : probe_set) {
@@ -941,18 +937,26 @@ void check_key_binding(const v3r::Registry& reg) {
 
     std::vector<std::string> reg_missing, reg_extra;
     for (const auto& k : expected) {
-        if (reg_set.count(k) == 0) reg_missing.push_back(k);
+        if (reg_subset.count(k) == 0) reg_missing.push_back(k);
     }
-    for (const auto& k : reg_set) {
+    for (const auto& k : reg_subset) {
         if (expected.count(k) == 0) reg_extra.push_back(k);
     }
-    const bool reg_same = reg_missing.empty() && reg_extra.empty();
-    sayf("[KEYS] bind=registry registry_operator_keys=%zu kExpected=%zu missing=%zu "
-         "extra=%zu => %s",
-         reg_keys.size(), expected.size(), reg_missing.size(), reg_extra.size(),
+    // 排除集自检：排除键必须真的在注册表里（否则是过期排除，会掩盖注册表缩键）。
+    std::vector<std::string> excl_missing;
+    for (const auto& k : excl_set) {
+        if (reg_set.count(k) == 0) excl_missing.push_back(k);
+    }
+    const bool reg_same = reg_missing.empty() && reg_extra.empty() && excl_missing.empty();
+    sayf("[KEYS] bind=registry registry_operator_keys=%zu kExpected=%zu "
+         "excluded=%zu subset=%zu missing=%zu extra=%zu excl_missing=%zu => %s",
+         reg_keys.size(), expected.size(), excl_set.size(), reg_subset.size(),
+         reg_missing.size(), reg_extra.size(), excl_missing.size(),
          reg_same ? "SAME" : "MISMATCH");
     for (const auto& k : reg_missing) sayf("[KEYS] REG-MISSING %s", k.c_str());
     for (const auto& k : reg_extra) sayf("[KEYS] REG-EXTRA %s", k.c_str());
+    for (const auto& k : excl_missing) sayf("[KEYS] EXCL-MISSING %s", k.c_str());
+    for (const auto& k : excl_set) sayf("[KEYS] REG-EXCLUDED %s", k.c_str());
     if (!header_same || !reg_same) ++g_fail;
 }
 

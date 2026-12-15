@@ -1,0 +1,113 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-12-01-robot-control-phase3-run-multi-help-stereo-node.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-41a5e0cb8b",
+  "createdAt": "2026-12-01T15:09:09.162Z",
+  "updatedAt": "2026-12-06T06:35:03.493Z",
+  "sessions": [
+    {
+      "label": "s-41a5e0cb8b",
+      "id": "session-43b3ca14-4cfa-4b6d-b530-9e1b2d249755",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-12-01T15:09:09.184Z",
+      "lastFrozen": "2026-12-01T15:09:09.162Z",
+      "checkpoints": [
+        {
+          "task": "T1",
+          "name": "run-multi-cmd",
+          "round": "实现轮",
+          "file": "s-41a5e0cb8b__T1-run-multi-cmd-实现轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-697abcc5bd",
+      "id": "session-bd801dfc-6980-4036-b2b8-7bd4bf1eadf2",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-03T12:18:37.539Z",
+      "lastFrozen": "2026-12-03T15:23:23.739Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-697abcc5bd__T1-run-multi-cmd-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-697abcc5bd__T2-help-forward-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-697abcc5bd__T2-help-forward-质量轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-d4fab9bfec",
+      "id": "session-ad78ff5e-2c08-4fdb-8b45-bc4103c69aea",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-05T07:28:43.275Z",
+      "lastFrozen": "2026-12-05T10:20:09.534Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-d4fab9bfec__T3-camera-packages-实现轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-96bbeca8a1",
+      "id": "session-42ec88c5-2cdb-4599-8ceb-ac77781dae71",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-05T12:37:30.490Z",
+      "lastFrozen": "2026-12-05T15:26:06.372Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-96bbeca8a1__T3-camera-packages-质量轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-387df643e8",
+      "id": "session-fc8e9070-e6fd-4af0-ae1f-04acf84312b5",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-06T06:35:03.493Z",
+      "lastFrozen": "",
+      "checkpoints": []
+    }
+  ],
+  "tasks": [
+    "T1",
+    "T2",
+    "T3",
+    "T4"
+  ],
+  "files": [
+    "s-41a5e0cb8b__T1-run-multi-cmd-实现轮.md",
+    "s-697abcc5bd__T1-run-multi-cmd-质量轮.md",
+    "s-697abcc5bd__T2-help-forward-实现轮.md",
+    "s-697abcc5bd__T2-help-forward-质量轮.md",
+    "s-96bbeca8a1__T3-camera-packages-质量轮.md",
+    "s-d4fab9bfec__T3-camera-packages-实现轮.md"
+  ]
+}

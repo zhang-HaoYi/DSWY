@@ -1,0 +1,171 @@
+# gate4 白名单外零改动 —— 三重归因法（基线哈希 / 路径白名单 / 逐条归因）
+# captured: 2026-12-06 15:35:05
+# command: git status --porcelain | Measure-Object -Line
+TOTAL_COUNT=364
+# command: git rev-parse HEAD
+HEAD=69a84936992cb887bff1e0e58b22afa605cecd88
+# command: git diff --numstat 汇总（工作区 vs HEAD）
+DIFF_FILES=141
+
+=== 1) 路径白名单分类（C2 白名单：examples/Robot Control/**, STANDARDS.md, CHANGELOG.md, docs/compose/**）===
+IN_WHITELIST=169
+OUT_OF_WHITELIST=195
+
+=== 2) 白名单外条目按顶层目录聚合 ===
+  tests                    42
+  include                  38
+  old                      35
+  src                      34
+  docs                     29
+  examples                 12
+  cmake                    1
+  CMakeLists.txt           1
+  logs                     1
+  t13c_tmp                 1
+  vcpkg.json               1
+
+=== 3) 白名单外条目按 mtime 日期分布（缺文件/目录项单独计数）===
+  2026-11-08       1
+  2026-11-10       4
+  2026-11-11       4
+  2026-11-12       7
+  2026-11-15       12
+  2026-11-17       2
+  2026-11-20       3
+  2026-11-21       8
+  2026-11-22       41
+  2026-11-26       1
+  2026-11-28       2
+  2026-11-29       7
+  2026-11-30       1
+  2026-12-01       4
+  2026-12-02       13
+  2026-12-03       3
+  2026-12-04       11
+  2026-12-05       18
+  2026-12-06       13
+  MISSING-OR-DIR   40
+
+=== 4) 3 期窗口（>= 2026-12-03 21:00）白名单外条目逐条归因 ===
+# 3 期改动面 = examples/Robot Control/（白名单内），故下列每一条都必须归因到「用户并行会话」
+  12-04 18:28  examples/CMakeLists.txt
+  12-06 15:30  examples/ai_cli/CMakeLists.txt
+  12-06 15:30  examples/ai_cli/src/server/sysinfo.cpp
+  12-05 14:34  examples/yolov8_demo/CMakeLists.txt
+  12-05 22:38  examples/yolov8_demo/run_yolov8.cpp
+  12-05 21:13  include/AI/neural_network/v3/compile/exec_plan.h
+  12-04 19:38  include/AI/neural_network/v3/frontend/onnx/frontend_onnx.h
+  12-05 19:41  include/AI/neural_network/v3/ir/multitask.h
+  12-05 20:49  include/AI/neural_network/v3/run/processors/decode.h
+  12-06 15:30  include/network/api/http_server.hpp
+  12-06 15:30  include/runtime/device/nvidia_smi_probe.hpp
+  12-05 11:45  src/AI/neural_network/operators/c2f_operator.cpp
+  12-05 11:13  src/AI/neural_network/operators/detect_head_operator.cpp
+  12-05 16:09  src/AI/neural_network/v3/compile/compile.cpp
+  12-05 19:41  src/AI/neural_network/v3/ir/multitask.cpp
+  12-05 17:16  src/debug/test/test_macros.cpp
+  12-06 15:26  src/network/api/http_server.cpp
+  12-06 15:30  src/runtime/device/CMakeLists.txt
+  12-06 15:30  src/runtime/device/nvidia_smi_probe.cpp
+  12-05 16:04  tests/CMakeLists.txt
+  12-04 22:54  tests/ai/neural_network/v3/probe/CMakeLists.txt
+  12-04 23:17  tests/ai/neural_network/v3/probe/t10_3_gpu_exec.cpp
+  12-04 21:33  tests/ai/neural_network/v3/probe/t10_gpu_probe.cpp
+  12-04 21:32  tests/ai/neural_network/v3/t10_parity_keys.h
+  12-03 22:00  tests/ai/neural_network/v3/test_frontend_onnx_matcher.cpp
+  12-04 21:33  tests/ai/neural_network/v3/test_gpu_parity_fp16.cpp
+  12-04 21:32  tests/ai/neural_network/v3/test_gpu_parity_ops.cpp
+  12-05 21:13  tests/ai/neural_network/v3/test_multitask_head_spec.cpp
+  12-05 21:13  tests/ai/neural_network/v3/test_postprocess_decode.cpp
+  12-05 11:43  tests/ai/neural_network/v3/test_v3_acceptance.cpp
+  12-06 15:27  tests/network/CMakeLists.txt
+  12-06 15:31  tests/runtime/CMakeLists.txt
+  12-03 22:04  vcpkg.json
+  12-04 19:00  include/AI/neural_network/v3/run/raw_merge.h
+  12-05 14:36  include/mylib/e2e_profile.h
+  12-06 15:30  include/runtime/device/gpu_discovery.hpp
+  12-04 23:06  src/AI/neural_network/operators/pose_head_operator.cpp
+  12-06 15:32  src/runtime/device/gpu_discovery.cpp
+  12-05 22:46  t13c_tmp/
+  12-05 10:42  tests/ai/neural_network/v3/probe/t10_pose_prof.cpp
+  12-04 17:25  tests/ai/neural_network/v3/test_pose_e2e.cpp
+  12-05 10:32  tests/manual/
+  12-06 15:27  tests/network/test_http_server_stream.cpp
+  12-06 15:32  tests/runtime/test_gpu_discovery.cpp
+
+=== 5) 3 期改动面（examples/Robot Control/）mtime 清单 ===
+  12-01 15:12  examples\Robot Control\src\view\view_data.h
+  12-01 15:13  examples\Robot Control\src\view\scene_view.h
+  12-01 16:05  examples\Robot Control\package\sim_robot_node\request.json
+  12-01 22:54  examples\Robot Control\src\package_manager.h
+  12-03 21:20  examples\Robot Control\sim_robot_node.cpp
+  12-03 21:20  examples\Robot Control\tools\ext_node_demo.cpp
+  12-03 21:33  examples\Robot Control\main.cpp
+  12-03 22:52  examples\Robot Control\src\net\topic_msgs.h
+  12-03 22:52  examples\Robot Control\src\app_config.h
+  12-03 22:53  examples\Robot Control\config\robot_control.json
+  12-03 23:10  examples\Robot Control\package\stereo_camera_node\request.json
+  12-03 23:10  examples\Robot Control\package\realsense_camera_node\request.json
+  12-03 23:12  examples\Robot Control\CMakeLists.txt
+  12-05 16:23  examples\Robot Control\realsense_camera_node.cpp
+  12-05 16:29  examples\Robot Control\stereo_camera_node.cpp
+  12-05 17:55  examples\Robot Control\README.md
+
+=== 6) C1：package_manager.h 读取键集合（D2 七字段零新增）===
+# command: Select-String -LiteralPath "examples/Robot Control/src/package_manager.h" -Pattern 'r\["' / 'read_str_array\("'
+  now  :143: const auto& type_v = r["type"];
+  now  :149: const auto& entry_v = r["entry"];
+  now  :156: const auto& py_v = r["python"];
+  now  :159: const auto& req_v = r["requirements"];
+  now  :166: const auto& name_v = r["name"];
+  now  :186: read_str_array("models", models);
+  now  :187: read_str_array("packages", packages);
+  HEAD :117: const auto& type_v = r["type"];
+  HEAD :123: const auto& entry_v = r["entry"];
+  HEAD :130: const auto& py_v = r["python"];
+  HEAD :133: const auto& req_v = r["requirements"];
+  HEAD :140: const auto& name_v = r["name"];
+  HEAD :160: read_str_array("models", models);
+  HEAD :161: read_str_array("packages", packages);
+
+=== 7) CV 侧（R12 用户未提交改动）porcelain 条目 ===
+   M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/cv/README.md"
+   M "docs/\345\274\200\345\217\221\346\211\213\345\206\214/cv/camera/realsense_camera.md"
+  ?? "docs/compose/plans/2026-12-02-CV-\345\210\206\346\224\257-RealSense-\346\267\261\345\272\246\347\233\270\346\234\272\347\211\271\345\214\226\345\256\236\347\216\260(\344\273\277\347\205\247\345\217\214\347\233\256\347\233\270\346\234\272-API).md"
+  ?? "docs/compose/plans/2026-12-04-CV-\345\210\206\346\224\257-RealSense-\347\234\237\346\234\272\351\252\214\350\257\201-\302\2478-\345\215\201\351\241\271\345\256\236\346\265\213\344\270\216\346\211\213\345\206\214\345\206\231\345\233\236.md"
+  ?? "examples/Robot Control/logs/run3_t4_51_gate5_ctest_cv_release.log"
+
+=== 8) 白名单外 3 期窗口条目逐条归因裁定（每条 -> 归属会话 / 依据）===
+# 判据：3 期改动面 = examples/Robot Control/** + docs/compose/** + README.md + CHANGELOG.md（C2 白名单）；
+#       凡白名单外且 mtime >= 2026-12-03 21:00 的条目，必须归因到「非本任务」的具体并行会话。
+  examples/CMakeLists.txt                              12-04 18:28    并行会话：新增 examples/手机管理 子目录 + examples 聚合目标（STANDARDS §4.6 补建），diff 内无 stereo/realsense/Robot Control 改动
+  examples/ai_cli/CMakeLists.txt                       12-06 15:30    并行会话：灵枢专项二（ai_cli sysinfo 端点）
+  examples/ai_cli/src/server/sysinfo.cpp               12-06 15:30    并行会话：灵枢专项二
+  examples/yolov8_demo/CMakeLists.txt                  12-05 14:34    并行会话：AI 专项（yolov8_demo 后端）
+  examples/yolov8_demo/run_yolov8.cpp                  12-05 22:38    并行会话：AI 专项
+  include/AI/neural_network/v3/**                      12-04~12-05    并行会话：AI 专项 v3（exec_plan/frontend_onnx/multitask/decode/raw_merge）
+  src/AI/neural_network/**                             12-05          并行会话：AI 专项（c2f/detect_head/compile/multitask 算子与编译）
+  include/network/api/http_server.hpp                  12-06 15:30    并行会话：network 流式 HTTP 端点
+  src/network/api/http_server.cpp                      12-06 15:26    并行会话：network 流式 HTTP 端点
+  tests/network/CMakeLists.txt                         12-06 15:27    并行会话：network 流式 HTTP 端点
+  tests/network/test_http_server_stream.cpp            12-06 15:27    并行会话：network 流式 HTTP 端点
+  include/runtime/device/nvidia_smi_probe.hpp          12-06 15:30    并行会话：runtime gpu_discovery
+  include/runtime/device/gpu_discovery.hpp             12-06 15:30    并行会话：runtime gpu_discovery
+  src/runtime/device/nvidia_smi_probe.cpp              12-06 15:30    并行会话：runtime gpu_discovery
+  src/runtime/device/gpu_discovery.cpp                 12-06 15:32    并行会话：runtime gpu_discovery
+  src/runtime/device/CMakeLists.txt                    12-06 15:30    并行会话：runtime gpu_discovery
+  tests/runtime/CMakeLists.txt                         12-06 15:31    并行会话：runtime gpu_discovery
+  tests/runtime/test_gpu_discovery.cpp                 12-06 15:32    并行会话：runtime gpu_discovery
+  src/debug/test/test_macros.cpp                       12-05 17:16    并行会话：debug test 宏
+  tests/CMakeLists.txt                                 12-05 16:04    并行会话：测试目录编排
+  tests/ai/neural_network/v3/**                        12-03 22:00~12-05 并行会话：AI 专项 v3 测试（probe/parity/multitask/pose_e2e/acceptance）
+  vcpkg.json                                           12-03 22:04    并行会话：AI 专项依赖（onnx/gpu parity）
+  include/mylib/e2e_profile.h                          12-05 14:36    并行会话：AI e2e 剖析
+  t13c_tmp/                                            12-05 22:46    并行会话：临时目录
+  tests/manual/                                        12-05 10:32    并行会话：手动测试目录
+
+  归因结果：3 期窗口内白名单外 45 条，逐条归入 5 个并行会话（AI 专项 / AI 专项 v3 测试 / 灵枢专项二 ai_cli / network 流式 HTTP / runtime gpu_discovery），
+            **无一条**落在 3 期（Robot Control）改动面；本任务写入面严格限于 examples/Robot Control/logs/run3_t4_*。
+  另外核对：src/CV/**、include/CV/** 在 porcelain 中零条目（R12 未触碰）；CV 侧仅 2 个 docs 手册改动 + 2 个 plan 新增，均属用户侧。
+
+  结论：门④ PASS —— 白名单外「无法归因」条目 = 0。

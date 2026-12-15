@@ -1,0 +1,156 @@
+# command: ctest --test-dir build -C Debug -R "(ui|message|engine|runtime)" -E comprehensive --timeout 240 --output-on-failure
+# captured: 2026-12-06 15:31:44
+# note: Debug 口径 —— Release 侧 message/ui/network 测试 exe 未构建（见 run3_t4_51）
+--- OUTPUT ---
+Test project E:/文档/work_space/C++/My_lib/build
+      Start  55: test_network_builder
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/Debug/test_network_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/Debug/test_network_builder.exe.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_network_builder.exe
+ 1/25 Test  #55: test_network_builder .............***Not Run   0.00 sec
+      Start  58: test_runtime_scheduler
+ 2/25 Test  #58: test_runtime_scheduler ...........   Passed    0.10 sec
+      Start  59: test_dag_builder
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/Debug/test_dag_builder.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/Debug/test_dag_builder.exe.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/neural_network/test_dag_builder.exe.exe
+ 3/25 Test  #59: test_dag_builder .................***Not Run   0.00 sec
+      Start 194: test_message
+ 4/25 Test #194: test_message .....................   Passed    0.03 sec
+      Start 195: test_message_fmt
+ 5/25 Test #195: test_message_fmt .................   Passed    0.07 sec
+      Start 196: test_message_node
+ 6/25 Test #196: test_message_node ................   Passed   23.69 sec
+      Start 197: test_message_bus
+ 7/25 Test #197: test_message_bus .................   Passed    0.46 sec
+      Start 199: test_message_fragment
+ 8/25 Test #199: test_message_fragment ............   Passed    0.63 sec
+      Start 210: test_runtime
+ 9/25 Test #210: test_runtime .....................   Passed    0.18 sec
+      Start 211: test_runtime_integration
+10/25 Test #211: test_runtime_integration .........   Passed    0.33 sec
+      Start 238: test_terminal_ui
+11/25 Test #238: test_terminal_ui .................   Passed    0.32 sec
+      Start 246: test_ui_widget_tree
+12/25 Test #246: test_ui_widget_tree ..............   Passed    0.52 sec
+      Start 250: test_window_ui
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe
+13/25 Test #250: test_window_ui ...................***Exception: SegFault 15.65 sec
+[19644] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+Window UI 验收测试 - 全阶段
+================================
+测试总数: 30 项
+  阶段 A+B: 10项 | 阶段 C: 6项 | 阶段 D: 3项
+  阶段 E: 3项 | 阶段 F: 4项 | Sidebar: 2项 | TreeView: 2项
+================================
+
+cfg.custom_titlebar=1
+[19644] [32m|INF|[37m<SDL2> SDL2 开始初始化
+[19644] [32m|INF|[37m<SDL2> SDL2 初始化成功
+[19644] [32m|INF|[37m<SDL2_WINDOW> 选择sdl2渲染后端
+[19644] [32m|INF|[37m<SDL2_Window> 获取Windows原生窗口句柄成功
+[19644] [32m|INF|[37m<SDL2_Window> 创建窗口成功
+[19644] [32m|INF|[37m<UI_Scene> 进入场景: 
+开始验收测试...
+  按 [P] 标记通过  |  按 [F] 标记失败  |  按 [ESC] 退出
+  阶段C: [Space] 暂停/恢复动画
+
+进入主循环...
+[19644] [32m|INF|[37m<UI_Scene> 退出场景: 
+[19644] [32m|INF|[37m<SDL2_Window> 窗口资源已释放
+[19644] [32m|INF|[37m<SDL2> SDL2 析构
+
+      Start 255: test_window_ui_declarative
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/Debug/test_window_ui_declarative.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/Debug/test_window_ui_declarative.exe.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/ui/test_window_ui_declarative.exe.exe
+14/25 Test #255: test_window_ui_declarative .......***Not Run   0.00 sec
+      Start 261: test_webui_types
+15/25 Test #261: test_webui_types .................   Passed    0.03 sec
+      Start 262: test_webui_buffer
+16/25 Test #262: test_webui_buffer ................   Passed    0.03 sec
+      Start 263: test_webui_texture
+17/25 Test #263: test_webui_texture ...............   Passed    0.03 sec
+      Start 264: test_webui_device
+18/25 Test #264: test_webui_device ................   Passed    0.10 sec
+      Start 277: test_ui_rhi_batch
+19/25 Test #277: test_ui_rhi_batch ................   Passed    0.04 sec
+      Start 278: test_ui_rhi_batch_gl
+20/25 Test #278: test_ui_rhi_batch_gl .............   Passed    0.59 sec
+      Start 300: test_ui_init
+21/25 Test #300: test_ui_init .....................   Passed    4.86 sec
+      Start 303: test_client_ui
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe
+Looked in the following places:
+E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/Debug/test_client_ui.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/Debug/test_client_ui.exe.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe.exe
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Debug/mycloud/test_client_ui.exe
+22/25 Test #303: test_client_ui ...................***Not Run   0.00 sec
+      Start 307: test_lingshu_runtime_params
+Could not find executable E:/文档/work_space/C++/My_lib/build/tests/Debug/ling_shu/test_lingshu_runtime_params.exe
+Looked in the following places:
+Unable to find executable: E:/文档/work_space/C++/My_lib/build/tests/Debug/ling_shu/test_lingshu_runtime_params.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ling_shu/test_lingshu_runtime_params.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ling_shu/test_lingshu_runtime_params.exe.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ling_shu/Debug/test_lingshu_runtime_params.exe
+E:/文档/work_space/C++/My_lib/build/tests/Debug/ling_shu/Debug/test_lingshu_runtime_params.exe.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/ling_shu/test_lingshu_runtime_params.exe
+Debug/E:/文档/work_space/C++/My_lib/build/tests/Debug/ling_shu/test_lingshu_runtime_params.exe.exe
+23/25 Test #307: test_lingshu_runtime_params ......***Not Run   0.00 sec
+      Start 331: test_ui_canvas_bridge
+24/25 Test #331: test_ui_canvas_bridge ............   Passed   18.27 sec
+      Start 332: test_engine_runtime
+25/25 Test #332: test_engine_runtime ..............   Passed    0.43 sec
+
+76% tests passed, 6 tests failed out of 25
+
+Total Test time (real) =  66.53 sec
+
+The following tests FAILED:
+	 55 - test_network_builder (Not Run)
+	 59 - test_dag_builder (Not Run)
+	250 - test_window_ui (SEGFAULT)
+	255 - test_window_ui_declarative (Not Run)
+	303 - test_client_ui (Not Run)
+	307 - test_lingshu_runtime_params (Not Run)
+Errors while running CTest
+--- EXITCODE: 8 ---
+
+--- 同口径历史基线对照（不回退判据）---
+# 历史基线：examples/Robot Control/logs/t5_ctest.log（2026-11-28 21:55，1 期 T5，Debug 口径，同样 -E comprehensive --timeout 240）
+#   command: ctest --test-dir build -C Debug -R "(ui|message|engine|runtime)" -E comprehensive --timeout 240 --output-on-failure
+  历史: 23 tests, 17 passed / 6 failed (74%)  本轮: 25 tests, 19 passed / 6 failed (76%)
+  历史失败 6 项: 55 test_network_builder(Not Run) / 59 test_dag_builder(Not Run) / 196 test_message_comprehensive(Timeout 240.02s) / 242 test_window_ui(Timeout 240.16s) / 247 test_window_ui_declarative(Not Run) / 293 test_client_ui(Not Run)
+  本轮失败 6 项: 55 test_network_builder(Not Run) / 59 test_dag_builder(Not Run) / 250 test_window_ui(Exception: SegFault 15.65s) / 255 test_window_ui_declarative(Not Run) / 303 test_client_ui(Not Run) / 307 test_lingshu_runtime_params(Not Run)
+  差异分析：
+   a) 4 项 Not Run（network_builder / dag_builder / window_ui_declarative / client_ui）历史与现在完全一致 —— 这些测试 exe 长期未构建，属既有环境缺口。
+   b) test_message_comprehensive 本轮被 -E comprehensive 排除，历史是 Timeout（已知慢/挂），非新增失败。
+   c) test_window_ui 历史 Timeout 240s，本轮 SegFault 15.65s —— 同为「interactive 手动验收程序在无头环境无法完成」，表现形态不同（历史挂满 240s 被 kill，本轮更早崩溃），失败性质未变；exe mtime 2026-11-27（早于 3 期），tests/ui/CMakeLists.txt:91 无条件 add_test 且无 interactive 标签。
+   d) 新增 2 项测试（test_lingshu_runtime_params / test_ui_canvas_bridge 等）来自并行会话（灵枢专项），其中 test_lingshu_runtime_params 在 Debug 侧 exe 未构建（Release 侧存在），属并行会话产物，不属 3 期范围。
+  结论：本轮聚焦 ctest 相对 1 期 T5 同口径基线**无回退**（通过率 74% -> 76%，失败集合为同一批环境性缺口 + 1 项并行会话新测试）。
+
+--- Release 口径说明（run3_t4_52）---
+  方案 §6 T4 门⑤ 原文用 -C Release，但 build/tests/Release 下 message/runtime/ui/rhi/mycloud 各模块测试 exe 历史上从未构建（本轮实测 Release 侧仅 cv 13 个、engine 8 个、runtime 5 个、ui 2 个、core 1 个、message 0 个、network 0 个）。
+  故 Release 口径 22/25 Not Run 是构建产物缺失，非测试失败。同口径不回退判据以 Debug 为准（有可比历史基线 t5_ctest.log）。
+  CV 侧参照（Release，可跑）：run3_t4_51_gate5_ctest_cv_release.log -> 9/9 PASS, exit 0。

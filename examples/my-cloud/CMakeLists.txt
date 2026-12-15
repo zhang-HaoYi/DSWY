@@ -53,7 +53,6 @@ add_executable(my-cloud-server ${SERVER_SOURCES})
 target_link_libraries(my-cloud-server PRIVATE
     mylib_network
     mylib_file
-    mylib_thread
     mylib_message
     mylib_config
     mylib_id

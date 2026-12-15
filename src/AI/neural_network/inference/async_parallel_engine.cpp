@@ -4,6 +4,9 @@
 // - 派发线程只做「取帧 → 投池」，不等结果；结果由池任务写回 slot。
 // - 交付按 seq 单调：done 帧先落在 in_flight_ 里，release_locked_() 从
 //   next_deliver_seq_ 起按序搬进 delivery_，被丢弃的 seq 直接越过。
+// - [T4] 两个取结果出口：try_take_result/wait_take_result 走保序通道（语义不变）；
+//   try_take_latest() 直接交付在途表中 seq 最大且 done 的帧（不等前序慢帧），
+//   被取走的 seq 记入 skipped_seq_，由 release_locked_ 与 dropped_seq_ 同型越过。
 // - 满队列丢最旧：在途（in_flight_）达到 max_inflight 时，丢 pending_ 队首；
 //   若 pending_ 为空（在途帧全部已进入引擎、不可取消），则丢本次提交。
 // - **错峰派发**：派发间隔下限 = 滚动估计的单帧服务时长 / max_inflight（service/N），
@@ -13,11 +16,13 @@
 #include "AI/neural_network/inference/async_parallel_engine.h"
 
 #include <exception>
+#include <iterator>
 #include <string>
 #include <utility>
 
 #include "runtime/thread_pool.hpp"
 #include "message/print.hpp"
+#include "AI/neural_network/data/letterbox.h"
 
 namespace AI::neural_network {
 namespace inference {
@@ -80,22 +85,11 @@ size_t AsyncParallelEngine::submit(Tensor input, uint64_t frame_id) {
     // 引擎无效或已 stop：不入队、返回 0（语义同 AsyncInferenceEngine——调用方勿再压配对帧）
     if (!engine_ || stop_.load(std::memory_order_acquire)) return 0;
 
-    size_t dropped = 0;
-    if (in_flight_.size() >= opts_.max_inflight) {
-        if (!pending_.empty()) {
-            // 满队列丢最旧：丢弃 pending_ 队首（最旧的「尚未进入引擎」的帧）
-            auto victim = pending_.front();
-            pending_.pop_front();
-            victim->st = frame_slot::state::dropped;
-            in_flight_.erase(victim->seq);
-            dropped_seq_.insert(victim->seq);
-            ++stat_dropped_;
-            dropped = 1;
-        } else {
-            // 在途帧已全部进入引擎（无法取消）：丢弃本次提交
-            ++stat_dropped_;
-            return 1;
-        }
+    // 满队列丢最旧（准入判定与裸帧入口**共用**本函数，两者口径逐字相同）
+    size_t dropped = admit_locked_();
+    if (dropped == 1 && !admit_granted_) {
+        // 在途帧已全部进入引擎（无法取消）：丢弃本次提交，不入队
+        return 1;
     }
 
     auto slot = std::make_shared<frame_slot>();
@@ -117,6 +111,91 @@ size_t AsyncParallelEngine::submit(Tensor input, uint64_t frame_id) {
     lock.unlock();
     dispatch_cv_.notify_one();
     return dropped;
+}
+
+size_t AsyncParallelEngine::submit_frame(const uint8_t* bgr, int width, int height,
+                                         uint64_t frame_id) {
+    std::unique_lock lock(mutex_);
+    ++stat_submitted_;
+
+    // 非法参数 / 引擎无效 / 已 stop：不入队、返回 0（与 submit 同语义）
+    if (!engine_ || stop_.load(std::memory_order_acquire)) return 0;
+    if (bgr == nullptr || width <= 0 || height <= 0) return 0;
+
+    // 画布边长：从接管引擎的 postprocess_config 推导（要求方图且 >0），口径与
+    // AsyncInferenceEngine::submit_frame 同源。刻意在**入队前**校验一次：口径非法时
+    // 早退比「入队后每帧在执行侧失败」省一次像素拷贝，且与 V1 的拒绝语义一致。
+    // 线程安全：本类从不调用 set_postprocess_config（引擎配置构造前冻结），无写者。
+    // 注意此处持 mutex_ 读引擎配置：predict 在锁外执行、且配置冻结 ⇒ 不存在
+    // 「持锁等引擎」的环（锁序仍只有 mutex_ 一把）。
+    const auto& pcfg = engine_->postprocess_config();
+    const size_t canvas = pcfg.input_h;
+    if (canvas == 0 || pcfg.input_h != pcfg.input_w) {
+        if (!canvas_guard_warned_) {
+            print(MES::_war, "<AsyncParallelEngine> submit_frame 拒绝入队："
+                  "postprocess_config 画布非方图或为 0（input_h={} input_w={}），"
+                  "须先 set_postprocess_config 配置方图输入尺寸",
+                  pcfg.input_h, pcfg.input_w);
+            canvas_guard_warned_ = true;
+        }
+        return 0;
+    }
+
+    size_t dropped = admit_locked_();
+    if (dropped == 1 && !admit_granted_) {
+        return 1;   // 在途帧全部已进入引擎：丢弃本次提交（连像素拷贝都不做）
+    }
+
+    auto slot = std::make_shared<frame_slot>();
+    slot->seq = next_seq_++;
+    slot->frame_id = frame_id;
+    slot->submit_tp = std::chrono::steady_clock::now();
+    slot->st = frame_slot::state::pending;
+    // **只拷贝像素**：letterbox 的所有像素变换（等比缩放 / 灰边 padding / HWC→NCHW /
+    // uint8→float / 4.9MB 张量零初始化）都推迟到执行侧（execute_frame_）。本处一次
+    // memcpy 是「调用方可立即复用源缓冲」的代价（与 V1 的 submit_frame 同）。
+    slot->raw_bgr.assign(bgr, bgr + static_cast<size_t>(width) *
+                                      static_cast<size_t>(height) * 3u);
+    slot->raw_w = width;
+    slot->raw_h = height;
+    slot->is_raw_frame = true;
+    in_flight_.emplace(slot->seq, slot);
+    pending_.push_back(slot);
+    ++stat_accepted_;
+    if (in_flight_.size() > stat_peak_in_flight_) {
+        stat_peak_in_flight_ = in_flight_.size();
+    }
+
+    release_locked_();
+
+    lock.unlock();
+    dispatch_cv_.notify_one();
+    return dropped;
+}
+
+// 满队列丢最旧的准入判定（调用方须已持 mutex_）。
+// 与 T3 前的 submit 内联逻辑**逐字等价**，抽出的唯一目的是让 submit / submit_frame
+// 共用同一份判定（两个入口口径必须完全一致，绝不能各写一遍同步演进）。
+// @return 本次丢弃的帧数（0 或 1）
+// @out admit_granted_ 调用方随后判断：true ⇒ 本次提交可以入队；false ⇒ 已丢弃本次提交。
+size_t AsyncParallelEngine::admit_locked_() {
+    admit_granted_ = true;
+    if (in_flight_.size() < opts_.max_inflight) return 0;
+
+    if (!pending_.empty()) {
+        // 满队列丢最旧：丢弃 pending_ 队首（最旧的「尚未进入引擎」的帧）
+        auto victim = pending_.front();
+        pending_.pop_front();
+        victim->st = frame_slot::state::dropped;
+        in_flight_.erase(victim->seq);
+        dropped_seq_.insert(victim->seq);
+        ++stat_dropped_;
+        return 1;   // 丢了最旧 ⇒ 本次提交仍可入队
+    }
+    // 在途帧已全部进入引擎（无法取消）：调用方须丢弃本次提交
+    ++stat_dropped_;
+    admit_granted_ = false;
+    return 1;
 }
 
 // ==============================================================================
@@ -223,12 +302,51 @@ void AsyncParallelEngine::dispatcher_loop() {
 void AsyncParallelEngine::execute_frame_(const std::shared_ptr<frame_slot>& slot) {
     InferenceResult result;
     try {
-        auto pred = engine_->predict(slot->input);
-        if (pred.ok()) {
-            result = std::move(pred.value());
-        } else {
-            result.ok = false;
-            result.error = pred.message();
+        // ── T3：letterbox 相位 = 执行侧（池任务 / 专用帧线程），predict 之前 ──
+        // 裸帧形态在这里才做像素变换：被「满队列丢最旧」丢弃的帧**根本没走到这里**，
+        // 故不再为丢弃帧白做 4.9MB 级缩放/NCHW/零初始化（这是本入口的全部收益）。
+        // 与 AsyncInferenceEngine::worker_loop 的形状一致：letterbox 失败与 predict 异常
+        // 都转成 ok=false 结果（下面的 catch 兜异常），绝不向 worker 线程外抛。
+        bool ready = true;      // 载荷是否可用（letterbox 成功 / 本就是 Tensor）
+        // 裸帧形态的 letterbox 产物只在本作用域存活；Tensor 形态**不复制**载荷
+        // （4.9MB 级 Tensor 的按值拷贝会被算进单帧服务时长，是本轮要消掉的东西）。
+        Tensor lb_input;
+        const Tensor* net_input = &slot->input;
+        if (slot->is_raw_frame) {
+            // double-check 画布口径：submit_frame 入队时已校验，此处防「日后配置可变」
+            // 把非法值带到这里（当前配置构造前冻结，故实际不会触发）。
+            const auto& pcfg = engine_->postprocess_config();
+            if (pcfg.input_h == 0 || pcfg.input_h != pcfg.input_w) {
+                result.ok = false;
+                result.error = "submit_frame: postprocess_config 画布非方图或为 0"
+                               "（input_h != input_w 或 input_h == 0）";
+                ready = false;
+            } else {
+                const size_t canvas = pcfg.input_h;
+                data::letterbox_meta meta;
+                auto lb = data::letterbox_bgr_to_nchw(
+                    slot->raw_bgr.data(), slot->raw_w, slot->raw_h, canvas, meta);
+                if (!lb.ok()) {
+                    result.ok = false;
+                    result.error = std::string("letterbox 失败: ") + lb.message();
+                    ready = false;
+                } else {
+                    // 数据搬运语义与 V1 worker 逐字同形（同一 letterbox_bgr_to_nchw、
+                    // 同一 NCHW 形状 [1,3,canvas,canvas]）⇒ 两臂数值同源。
+                    lb_input = Tensor({1u, 3u, canvas, canvas}, lb.value());
+                    net_input = &lb_input;
+                }
+            }
+        }
+
+        if (ready) {
+            auto pred = engine_->predict(*net_input);
+            if (pred.ok()) {
+                result = std::move(pred.value());
+            } else {
+                result.ok = false;
+                result.error = pred.message();
+            }
         }
     } catch (const std::exception& ex) {
         // 异常转失败结果：单帧失败不得影响后续帧的次序，也不得让池线程 terminate
@@ -273,7 +391,10 @@ void AsyncParallelEngine::release_locked_() {
     bool released_any = false;
     while (true) {
         // 1) 被丢弃的 seq：交付序列直接越过（不产生结果，也不阻塞后续帧）
-        if (dropped_seq_.erase(next_deliver_seq_) > 0) {
+        //    [T4] 被 try_take_latest 取走的 seq（skipped_seq_）同型越过——它已交出过，
+        //    同样不能让交付序列卡在这个序号上死等
+        if (dropped_seq_.erase(next_deliver_seq_) > 0 ||
+            skipped_seq_.erase(next_deliver_seq_) > 0) {
             ++next_deliver_seq_;
             continue;
         }
@@ -323,6 +444,57 @@ AsyncParallelEngine::try_take_result() {
     return take_locked_();
 }
 
+// ==============================================================================
+// 取最新（[T4] 非保序出口）
+// ==============================================================================
+//
+// 动机：保序通道在「队头慢帧」时会把**后序已完成帧**一起压住（P1-2）——在途 3 时
+// 显示端（demo V2 本就只显示最新一帧）的感知延迟会从「快帧量级」跳到「慢帧量级」。
+// 本出口只改「交付谁」，不改准入、派发、统计口径与保序通道本身。
+//
+// 正确性三条：
+//  ① 取到的一定是**最新**：in_flight_ 是按 seq 升序的 std::map，且其中所有 seq 都
+//     ≥ next_deliver_seq_（比它小的 seq 要么已进 delivery_、要么已丢/已跳过并被擦除）
+//     ⇒ 在途表里的 done 帧必然比 delivery_ 里的任何一帧新，故先查在途表；
+//  ② 不死等：取走即把该 seq 记入 skipped_seq_，release_locked_ 用与 dropped_seq_
+//     完全相同的越序机制越过它（否则保序通道 find 不到该序号会 break ⇒ 后续帧死等）；
+//  ③ 不重复交付：取走即从 in_flight_ 擦除，与 release_locked_ 同一把 mutex_ ⇒
+//     同一帧不可能既被本出口交出、又被保序通道交出。
+std::optional<AsyncParallelEngine::AsyncResult>
+AsyncParallelEngine::try_take_latest() {
+    std::lock_guard lock(mutex_);
+
+    // ① 在途表中 seq 最大且已完成的帧（map 升序 ⇒ 从尾部回扫第一个 done 即为最大）
+    auto newest_done = in_flight_.end();
+    for (auto rit = in_flight_.rbegin(); rit != in_flight_.rend(); ++rit) {
+        if (rit->second->st == frame_slot::state::done) {
+            newest_done = std::prev(rit.base());   // reverse_iterator → 正向迭代器
+            break;
+        }
+    }
+
+    if (newest_done != in_flight_.end()) {
+        AsyncResult ar;
+        ar.result = std::move(newest_done->second->result);
+        ar.frame_id = newest_done->second->frame_id;
+        ar.seq = newest_done->second->seq;
+        ar.submit_tp = newest_done->second->submit_tp;
+        const uint64_t skipped = newest_done->first;
+
+        in_flight_.erase(newest_done);            // 出表 ⇒ 保序通道不会再交它一次
+        skipped_seq_.insert(skipped);             // 保序序列越过它（见 ②）
+        ++stat_taken_latest_;
+        ++stat_delivered_;                        // delivered 口径含两个出口（手册 §4.4）
+        // 立刻推进一次保序通道：越过刚跳过的 seq 与此前已跳过/已丢弃的前缀，
+        // 把仍可按序交付的帧搬进 delivery_（调用方随后用 try_take_result 照常能取到）。
+        release_locked_();
+        return ar;
+    }
+
+    // ② 在途表里没有已完成帧：退回保序通道，交出已按序释放的结果（最旧一份）
+    return take_locked_();
+}
+
 std::optional<AsyncParallelEngine::AsyncResult>
 AsyncParallelEngine::wait_take_result(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
@@ -345,6 +517,7 @@ AsyncParallelEngine::Stats AsyncParallelEngine::stats() const {
     s.completed = stat_completed_;
     s.failed = stat_failed_;
     s.delivered = stat_delivered_;
+    s.taken_latest = stat_taken_latest_;
     s.dropped_output = stat_dropped_output_;
     s.in_flight = in_flight_.size();
     s.peak_in_flight = stat_peak_in_flight_;
@@ -355,7 +528,7 @@ AsyncParallelEngine::Stats AsyncParallelEngine::stats() const {
 }
 
 void AsyncParallelEngine::stop() {
-    stop_.store(true, std::memory_order_release);
+    { std::lock_guard lock(mutex_); stop_.store(true, std::memory_order_release); }  // 锁内发布 stop_：防丢唤醒
     dispatch_cv_.notify_all();
     result_cv_.notify_all();
     if (dispatcher_.joinable()) dispatcher_.join();

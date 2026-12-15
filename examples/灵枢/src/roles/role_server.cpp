@@ -59,8 +59,11 @@
 #include "message/print.hpp"
 #include "parser/json/json_value.h"  // C10：仅此 JSON 头
 #include "resource/resource_api.h"  // T6：/api/resource/* 旁路端点
+#include "resource/external_memory_client.h"  // T3：外部内存调控注册/acquire/release
 #include "server/ctl_file.h"
 #include "thread/pool.hpp"
+#include "v1/v1_api.h"       // T5：/lingshu/v1/* OpenAI 兼容端点
+#include "v1/v1_runtime.h"   // T5：jit/ttl/缓存运行时
 
 namespace fs = std::filesystem;
 
@@ -80,7 +83,8 @@ constexpr std::chrono::seconds k_model_scan_interval{30};
  * 不阻塞 HTTP 处理（独立线程）；g_running 置位后按扫描周期粒度及时收线，
  * 与优雅停机链兼容：stop 等待 join，不拦住退出。
  */
-void model_scan_loop(ModelCache& cache, const std::atomic<bool>& running) {
+void model_scan_loop(ModelCache& cache, const std::atomic<bool>& running,
+                     v1::V1Runtime* v1_runtime) {
     // 分片数 = 周期 / 100ms：每片检查一次退出位，避免 30s 粒度拖慢停机
     constexpr int k_slices =
         static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -95,6 +99,10 @@ void model_scan_loop(ModelCache& cache, const std::atomic<bool>& running) {
             break;
         }
         cache.refresh();
+        // T5 model_ttl：空闲卸载挂在既有扫描链上（同一专用线程，不占线程池 worker）
+        if (v1_runtime != nullptr) {
+            v1_runtime->sweep_idle();
+        }
     }
 }
 
@@ -261,9 +269,10 @@ void silence_stdout_for_exit() {
 
 #endif
 
-/// 注册端点（0.2 端点表逐字实现 + T6 /api/resource/* 旁路端点）
+/// 注册端点（0.2 端点表逐字实现 + T6 /api/resource/* 旁路端点 + T5 /lingshu/v1/*）
 void register_routes(network::api::http_server& server, const fs::path& exe_dir,
-                     ModelCache* model_cache) {
+                     ModelCache* model_cache, v1::V1Runtime* v1_runtime,
+                     const LingshuConfig& cfg) {
     // ---- GET /health：无鉴权，service 字段是握手契约 ----
     // 库的 method::get 为任意方法通配，handler 内自行判方法（非 GET/HEAD 回 405）
     server.get("/health",
@@ -351,6 +360,15 @@ void register_routes(network::api::http_server& server, const fs::path& exe_dir,
     // 端点内部负责 Bearer ctl token 鉴权与 run-token 双通道核验；
     // method::get 通配坑与 prefix 吞段由端点 handler 内自判规避。
     register_resource_routes(server, exe_dir, g_ctl_token);
+
+    // ---- T3 POST /api/resource/external/register：外部启动注册（Bearer ctl token）----
+    // 端点实现与 401/405/400/200 四态判定在 external_memory_client 模块，
+    // 便于自动化直接覆盖；method::get 通配坑由模块内 exact 路由 + handler 自判规避。
+    register_external_memory_routes(server, g_ctl_token);
+
+    // ---- T5 /lingshu/v1/*：OpenAI 兼容端点（v1_auth 可选 ctl token 鉴权）----
+    // 只读追加路由，既有 /health /api/command /admin/shutdown /api/resource/* 零修改（C13）
+    v1::register_v1_routes(server, exe_dir, v1_runtime, cfg, g_ctl_token);
 }
 
 } // namespace
@@ -367,6 +385,18 @@ int run_server(const CliOptions& opts) {
     }
 
     const LingshuConfig cfg = load_config(exe_dir);
+
+    // T3 外部内存调控：config 预置 + 安装闸门钩子（进程内存态，重启失效）
+    {
+        ExternalMemoryConfig external_cfg;
+        external_cfg.control = cfg.external_memory_control;
+        external_cfg.base_url = cfg.external_memory_base_url;
+        external_cfg.timeout_ms = cfg.external_memory_timeout_ms;
+        external_cfg.callback_token = cfg.external_callback_token;
+        configure_external_memory(external_cfg);
+        install_external_gate_hooks();
+    }
+
     const int port = resolve_port(opts.port, cfg);
     if (port < 1 || port > 65535) {  // config.json 越界已在 load 侧回默认，此为兜底
         std::cout << "端口非法：" << port << "（需 1-65535）" << std::endl;
@@ -437,8 +467,18 @@ int run_server(const CliOptions& opts) {
     srv_config.port = static_cast<uint16_t>(port);
     srv_config.server_name = "Lingshu/1.0";
 
+    // T5：v1 运行时（jit 拉起 / model_ttl 卸载 / cache_ttl 缓存；任务 token 与 ctl token 分离）
+    v1::V1Config v1_cfg;
+    v1_cfg.jit = cfg.jit;
+    v1_cfg.model_ttl = cfg.model_ttl;
+    v1_cfg.cache_ttl = cfg.cache_ttl;
+    v1_cfg.models_dir_utf8 = cfg.models_dir;
+    v1_cfg.kv_cache_budget_bytes = cfg.kv_cache_budget_bytes;
+    v1_cfg.context_budget_tokens = cfg.context_budget_tokens;
+    v1::V1Runtime v1_runtime(exe_dir, &model_cache, v1_cfg);
+
     network::api::http_server server(srv_config);
-    register_routes(server, exe_dir, &model_cache);
+    register_routes(server, exe_dir, &model_cache, &v1_runtime, cfg);
 
     {
         std::string write_error;
@@ -465,7 +505,8 @@ int run_server(const CliOptions& opts) {
 
     // ==================== 模型清单定期增量扫描线程（T9）====================
     model_cache.start(cfg.models_dir);
-    std::thread scan_thread(model_scan_loop, std::ref(model_cache), std::cref(g_running));
+    std::thread scan_thread(model_scan_loop, std::ref(model_cache), std::cref(g_running),
+                            &v1_runtime);
 
     LOG_INFO("灵枢后端已启动: http://127.0.0.1:{}/health", port);
     LOG_INFO("控制文件: {}（token/pid/port/issued）", to_utf8(ctl_path(exe_dir)));
@@ -485,6 +526,8 @@ int run_server(const CliOptions& opts) {
     std::cout << "灵枢后端: 收到退出信号，正在优雅关闭（等待在途请求）..." << std::endl;
     silence_stdout_for_exit();  // 此后库内 |INF|（stop/静态清理）不再落地
     server.stop();
+    uninstall_external_gate_hooks();  // T3：卸载外部钩子 + 清注册信息（重启失效）
+    external_clear_registration();
     scan_thread.join();      // 扫描线程干净收线（分片等待，不拦住退出）
     model_cache.shutdown();  // 缓存清空（退出后不留残余状态）
     remove_ctl(exe_dir);  // 退出清理（幂等；强杀残留由读取侧 PID 校验兜底）

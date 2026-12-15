@@ -1,0 +1,26 @@
+命令: & "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe" --help sim_robot_node
+退出码: 0
+时间: 2026-12-03T21:34:59.9809334+08:00
+口径: T2质量门2a——--help sim_robot_node 管道转发 entry 自身 --help（二进制原样透传），输出为 sim 用法表，exit 0
+---- 运行前进程清单 ----
+(empty)
+---- 输出 ----
+[11372] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[21:35:00.145] [INF] --help 转发 [sim_robot_node]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\sim_robot_node\sim_robot_node.exe" --help  cwd=E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\sim_robot_node
+[7080] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+sim_robot_node（模拟机器人驱动节点）用法
+用法: sim_robot_node.exe [--help] [--duration <秒>] [--name <节点名>] [--drop-rate <0..1>] [--reorder] [--quiet]
+
+参数:
+  --help              打印本用法后退出（退出码 0）
+  --duration <秒>     到时自动退出（0 = 直到收到 shutdown 话题）
+  --name <节点名>     默认 sim_robot_node
+  --drop-rate <0..1>  发送侧人为丢片概率（默认 0，验收重组超时丢弃）
+  --reorder           分片发送前打乱顺序（验收乱序归位）
+  --quiet             抑制每帧话题日志（只保留心跳/统计）
+  未知参数: 忽略（保持既有行为不变）
+[7080] [32m|INF|[37m<uid_manager> 析构
+[0m[11372] [32m|INF|[37m<uid_manager> 析构
+[0m
+---- 运行后进程清单（+2s）----
+(empty)

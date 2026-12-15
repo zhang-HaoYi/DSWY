@@ -104,6 +104,10 @@ struct TrainConfig {
     struct VisualizationConfig {
         bool enabled = false;
         std::string output_dir;
+        // C11 探针图片禁令（用户裁定）：逐样本原尺寸 PNG（val_epoch_N_s<idx>.png）
+        // 落盘开关。缺省 true 保持现状（既有依赖该文件名的测试不破）；
+        // model 训练配置显式置 false，只保留 val_epoch_N.png 拼图与曲线
+        bool per_sample_dump = true;
         struct CurveConfig {
             bool enabled = true;
             bool smooth = true;
@@ -288,6 +292,7 @@ private:
 
     // 推理可视化：batch 前向 → 解码 → 画图 → 保存
     // metrics_collector: 可选，用于收集检测指标（PR/F1/混淆矩阵）
+    // per_sample_dump: 逐样本原尺寸 PNG 落盘开关（vis_cfg.per_sample_dump 透传）
     void run_inference_vis_(
         const data::DetectDataset& ds,
         const std::vector<size_t>& indices,
@@ -295,7 +300,8 @@ private:
         const std::string& save_path,
         const std::string& split_name,
         int epoch,
-        TrainingMetricsCollector* metrics_collector = nullptr);
+        TrainingMetricsCollector* metrics_collector = nullptr,
+        bool per_sample_dump = true);
 };
 
 } // namespace AI::neural_network::training

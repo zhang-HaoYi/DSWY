@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "communication/shell.hpp"
+#include "runtime/device/gpu_discovery.hpp"
 
 namespace app {
 
@@ -65,79 +66,12 @@ void sysinfo_poll() {
     } catch (...) {}
 #endif
 
-    // 显卡信息：多卡加权汇总（NVIDIA / AMD / 虚拟适配器均适用）
-    // 不再依赖 nvidia-smi 位于 PATH——其在 DriverStore 的哈希目录下，直接调用会失败。
-    float gpu_u = 0.0f, gpu_mu = 0.0f, gpu_mt = 0.0f;
-    int gpu_count = 0;
-    try {
-#ifdef _WIN32
-        static const char* kSmi =
-            "$cands=@("
-            "'C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe',"
-            "'C:\\Windows\\System32\\nvidia-smi.exe'"
-            ");"
-            "$found='';"
-            "$cands | ForEach-Object { if (!$found -and (Test-Path $_)) { $found=$_ } };"
-            "if (!$found) { "
-            "$d=Get-ChildItem -Path 'C:\\Windows\\System32\\DriverStore\\FileRepository' "
-            "-Filter 'nvidia-smi.exe' -Recurse -ErrorAction SilentlyContinue | "
-            "Select-Object -First 1; if ($d) { $found=$d.FullName } };"
-            "$found";
-        std::string smi_path = trim_text(comm::shell(kSmi));
-        std::string gpu;
-        if (!smi_path.empty())
-            gpu = comm::shell("& '" + smi_path +
-                              "' --query-gpu=utilization.gpu,memory.used,memory.total "
-                              "--format=csv,noheader,nounits");
-        if (trim_text(gpu).empty()) {
-            // 无可执行 nvidia-smi → 回退 CIM 探测物理显卡，仅汇总显存
-            std::string cim = comm::shell(
-                "Get-CimInstance Win32_VideoController | "
-                "Where-Object { $_.Name -notmatch 'Virtual|Remote|Basic Display|Microsoft' } | "
-                "ForEach-Object { [int]($_.AdapterRAM/1048576) }");
-            std::istringstream ciss(cim);
-            std::string n;
-            while (std::getline(ciss, n)) {
-                size_t v = std::strtoul(trim_text(n).c_str(), nullptr, 10);
-                gpu_mt += static_cast<float>(v);
-            }
-            gpu_count = gpu_mt > 0 ? 1 : 0;
-        } else {
-            std::istringstream iss(gpu);
-            std::string line;
-            while (std::getline(iss, line)) {
-                if (trim_text(line).empty()) continue;
-                float u = 0, mu = 0, mt = 0;
-                if (std::sscanf(line.c_str(), "%f, %f, %f", &u, &mu, &mt) == 3) {
-                    gpu_u += u;
-                    gpu_mu += mu;
-                    gpu_mt += mt;
-                    ++gpu_count;
-                }
-            }
-        }
-#else
-        // Linux：nvidia-smi（若存在）多卡加权
-        std::string gpu = comm::shell("nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total "
-                                      "--format=csv,noheader,nounits 2>/dev/null || true");
-        std::istringstream iss(gpu);
-        std::string line;
-        while (std::getline(iss, line)) {
-            if (trim_text(line).empty()) continue;
-            float u = 0, mu = 0, mt = 0;
-            if (std::sscanf(line.c_str(), "%f, %f, %f", &u, &mu, &mt) == 3) {
-                gpu_u += u;
-                gpu_mu += mu;
-                gpu_mt += mt;
-                ++gpu_count;
-            }
-        }
-#endif
-    } catch (...) {}
-
-    g_sys.gpu = gpu_count > 0 ? gpu_u / gpu_count : 0.0f;
-    g_sys.gpu_mem_used_mb = gpu_mu;
-    g_sys.gpu_mem_total_mb = gpu_mt;
+    // 显卡信息统一走公共探测能力：显式候选 + DriverStore 搜索 + CIM 回退，
+    // 保持原有对外口径（多卡利用率取平均、显存汇总）。
+    const runtime::device::gpu_usage gpu = runtime::device::query_gpu_usage();
+    g_sys.gpu = gpu.device_count > 0 ? gpu.utilization_pct : 0.0f;
+    g_sys.gpu_mem_used_mb = gpu.vram_used_mib;
+    g_sys.gpu_mem_total_mb = gpu.vram_total_mib;
     g_sys.valid = true;
 }
 

@@ -25,7 +25,10 @@
 
 #include <algorithm>
 #include <any>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <string>
 
@@ -57,6 +60,43 @@ bool get_bool_param(const OperatorConfig& config, const std::string& key, bool d
     } catch (...) {}
     return default_val;
 }
+
+// ==============================================================================
+// c2f 内部构成探针（env 门控 MYLIB_C2F_PROFILE=1；纯只读计时，不改数值/顺序）
+// 未设该环境变量时：不读时钟、不打印、无任何行为变化。
+// ==============================================================================
+
+struct C2fProfAccum {
+    double conv_ms = 0.0;  size_t conv_n = 0;
+    double bn_ms   = 0.0;  size_t bn_n   = 0;
+    double silu_ms = 0.0;  size_t silu_n = 0;
+    double other_ms = 0.0; size_t other_n = 0;
+};
+
+// thread_local：c2f 内部是串行算子链，但不同线程可同时前向不同样本
+thread_local C2fProfAccum g_c2f_prof;
+
+inline bool c2f_prof_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("MYLIB_C2F_PROFILE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+// enabled=false 时构造/析构都不读 steady_clock
+struct C2fProfTimer {
+    bool on;
+    std::chrono::steady_clock::time_point t0;
+    explicit C2fProfTimer(bool enabled) : on(enabled) {
+        if (on) t0 = std::chrono::steady_clock::now();
+    }
+    double stop_ms() const {
+        if (!on) return 0.0;
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+    }
+};
 
 } // anonymous namespace
 
@@ -332,13 +372,121 @@ void C2fOperator::sanitize_grad(Tensor& g) {
 // 辅助函数: run_chain — 顺序执行算子链
 // ==============================================================================
 
+namespace {
+
+// T11-D：三元组融合判定 —— ops[i]=conv2d、ops[i+1]=batch_norm（推理态）、ops[i+2]=silu
+// 时返回可融合的 bn，否则返回 nullptr（原链照跑）。
+// 只在推理态融合：训练态 bn 会更新 running 统计、且 silu/bn 的 backward 依赖各自前向缓存，
+// 一旦跳过其 forward，反向会读到陈旧缓存 ⇒ 训练态必须回落原链。
+BatchNormOperator* c2f_fusable_bn(
+    const std::vector<std::shared_ptr<OperatorBase>>& ops, std::size_t i)
+{
+    if (i + 2 >= ops.size()) { return nullptr; }
+    if (ops[i]->type() != "conv2d" || ops[i + 1]->type() != "batch_norm"
+        || ops[i + 2]->type() != "silu") {
+        return nullptr;
+    }
+    auto* bn = dynamic_cast<BatchNormOperator*>(ops[i + 1].get());
+    if (bn == nullptr || bn->training() || bn->parameters().size() < 2) {
+        return nullptr;
+    }
+    return bn;
+}
+
+// T11-D：BN(推理态)+SiLU 单 pass，原地写回 conv 输出。
+// 算式与 BatchNormOperator 推理态（xh=(x-mean)*inv_std；y=gamma*xh+beta）及
+// SiluOperator（y=u/(1+exp(-u))）逐字同源，只把两遍逐元素遍历合成一遍、省掉中间张量与
+// silu 的三份缓冲；契约允许浮点末位差（T11-D 接受数值变化，须重定 golden）。
+mylib::result<Tensor> c2f_fused_bn_silu(BatchNormOperator& bn, Tensor z)
+{
+    if (z.ndim() != 4 || z.size() == 0) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument,
+            "C2fOperator: 融合 BN+SiLU 仅支持非空 4D [N,C,H,W] 卷积输出");
+    }
+    const std::size_t C = z.dim(1);
+    const std::size_t spatial = z.dim(2) * z.dim(3);
+    const auto& mean = bn.running_mean();
+    const auto& var = bn.running_var();
+    if (mean.size() != C || var.size() != C) {
+        return mylib::result<Tensor>::failure(
+            mylib::error_code::invalid_argument,
+            "C2fOperator: 融合 BN+SiLU 的运行统计与通道数不一致");
+    }
+    const float* gamma = bn.parameters()[0]->value().data();
+    const float* beta = bn.parameters()[1]->value().data();
+    const float eps = bn.eps();
+
+    core::aligned_vector<float> inv_std(C);
+    for (std::size_t c = 0; c < C; ++c) {
+        inv_std[c] = 1.0f / std::sqrt(var[c] + eps);
+    }
+
+    float* y = z.data();
+    for (std::size_t idx = 0; idx < z.size(); ++idx) {
+        const std::size_t c = (idx / spatial) % C;
+        const float u = gamma[c] * ((y[idx] - mean[c]) * inv_std[c]) + beta[c];
+        y[idx] = u / (1.0f + std::exp(-u));
+    }
+    return mylib::result<Tensor>::success(std::move(z));
+}
+
+} // anonymous namespace
+
 mylib::result<Tensor> C2fOperator::run_chain(
     const std::vector<std::shared_ptr<OperatorBase>>& ops,
     const Tensor& input)
 {
+    const bool prof = c2f_prof_enabled();
     auto result = mylib::result<Tensor>::success(input);
-    for (auto& op : ops) {
-        result = op->forward(result.value());
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        const auto& op = ops[i];
+        // T11-D：cv1/bottleneck/cv2 的 [conv2d, batch_norm, silu] 三元组走单 pass 融合，
+        // 融合后跳过紧随的 bn 与 silu 两个子算子（i += 2），收益 = 省一次中间张量 + 一次遍历
+        // + silu 的两份缓存拷贝；非三元组或训练态自然回落下面的原链。
+        if (BatchNormOperator* fbn = c2f_fusable_bn(ops, i)) {
+            if (!prof) {
+                result = op->forward(result.value());
+            } else {
+                const C2fProfTimer t(true);
+                result = op->forward(result.value());
+                g_c2f_prof.conv_ms += t.stop_ms();
+                ++g_c2f_prof.conv_n;
+            }
+            if (!result.ok()) {
+                return mylib::result<Tensor>::failure(
+                    result.error(),
+                    "C2fOperator::run_chain: conv2d forward 失败: "
+                    + result.error_string());
+            }
+            const C2fProfTimer tf(prof);
+            auto fused = c2f_fused_bn_silu(*fbn, std::move(result.value()));
+            if (prof) {
+                g_c2f_prof.other_ms += tf.stop_ms();
+                ++g_c2f_prof.other_n;
+            }
+            if (!fused.ok()) {
+                return mylib::result<Tensor>::failure(
+                    fused.error(),
+                    "C2fOperator::run_chain: 融合 BN+SiLU 失败: "
+                    + fused.error_string());
+            }
+            result = std::move(fused);
+            i += 2;
+            continue;
+        }
+        if (!prof) {
+            result = op->forward(result.value());
+        } else {
+            const C2fProfTimer t(true);
+            result = op->forward(result.value());
+            const double ms = t.stop_ms();
+            const std::string ty = op->type();
+            if (ty == "conv2d")          { g_c2f_prof.conv_ms  += ms; ++g_c2f_prof.conv_n; }
+            else if (ty == "batch_norm") { g_c2f_prof.bn_ms    += ms; ++g_c2f_prof.bn_n;   }
+            else if (ty == "silu")       { g_c2f_prof.silu_ms  += ms; ++g_c2f_prof.silu_n; }
+            else                         { g_c2f_prof.other_ms += ms; ++g_c2f_prof.other_n; }
+        }
         if (!result.ok()) {
             return mylib::result<Tensor>::failure(
                 result.error(),
@@ -373,6 +521,17 @@ mylib::result<Tensor> C2fOperator::forward(const Tensor& input) {
 
     const size_t hidden = out_channels_ / 2;
 
+    // ── 探针（env 门控）：未启用时不读时钟、不打印、行为与数值完全不变 ──
+    const bool prof = c2f_prof_enabled();
+    std::chrono::steady_clock::time_point prof_t0{};
+    if (prof) {
+        g_c2f_prof = C2fProfAccum{};
+        prof_t0 = std::chrono::steady_clock::now();
+    }
+    double prof_chunk_ms = 0.0;
+    double prof_add_ms   = 0.0;
+    double prof_cat_ms   = 0.0;
+
     // 1. cv1: Conv2d + BN + SiLU，整批 4D 输入 → [N, out_channels, H, W]
     auto cv1_result = run_chain(cv1_ops_, input);
     if (!cv1_result.ok()) {
@@ -383,7 +542,12 @@ mylib::result<Tensor> C2fOperator::forward(const Tensor& input) {
     Tensor cv1_out = std::move(cv1_result.value());
 
     // 2. chunk(2): 沿通道维等分 → 2 × [N, hidden, H, W]
-    auto chunks = chunk_along_channels(cv1_out, 2);
+    std::vector<Tensor> chunks;
+    {
+        C2fProfTimer t(prof);
+        chunks = chunk_along_channels(cv1_out, 2);
+        prof_chunk_ms = t.stop_ms();
+    }
 
     // 3. flows = [chunk[0], chunk[1]]
     std::vector<Tensor> flows;
@@ -405,7 +569,9 @@ mylib::result<Tensor> C2fOperator::forward(const Tensor& input) {
 
         // shortcut: 残差连接（4D 逐元素相加）
         if (shortcut_) {
+            C2fProfTimer t(prof);
             auto add_result = bn_out.add(residual);
+            prof_add_ms += t.stop_ms();
             if (!add_result.ok()) {
                 return mylib::result<Tensor>::failure(
                     add_result.error(),
@@ -422,7 +588,12 @@ mylib::result<Tensor> C2fOperator::forward(const Tensor& input) {
     cached_flows_ = flows;
 
     // 5. cat: 沿通道维拼接 (n+2) 个 [N, hidden, H, W] → [N, (n+2)*hidden, H, W]
-    Tensor cat_result = cat_along_channels(flows);
+    Tensor cat_result;
+    {
+        C2fProfTimer t(prof);
+        cat_result = cat_along_channels(flows);
+        prof_cat_ms = t.stop_ms();
+    }
 
     // 6. cv2: Conv2d + BN + SiLU → [N, out_channels, H, W]
     auto cv2_result = run_chain(cv2_ops_, cat_result);
@@ -430,6 +601,29 @@ mylib::result<Tensor> C2fOperator::forward(const Tensor& input) {
         return mylib::result<Tensor>::failure(
             cv2_result.error(),
             "C2fOperator::forward: cv2 失败: " + cv2_result.error_string());
+    }
+
+    // ── 探针输出：每次 forward 一行到 stderr（不走 message 模块） ──
+    if (prof) {
+        const double total_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - prof_t0).count();
+        std::fprintf(stderr,
+            "[c2f-prof] in=[%llu,%llu,%llu,%llu] total_ms=%.3f "
+            "conv=%.3f/%llu bn=%.3f/%llu silu=%.3f/%llu "
+            "chunk=%.3f add=%.3f/%llu cat=%.3f other=%.3f/%llu\n",
+            static_cast<unsigned long long>(input.dim(0)),
+            static_cast<unsigned long long>(input.dim(1)),
+            static_cast<unsigned long long>(input.dim(2)),
+            static_cast<unsigned long long>(input.dim(3)),
+            total_ms,
+            g_c2f_prof.conv_ms,  static_cast<unsigned long long>(g_c2f_prof.conv_n),
+            g_c2f_prof.bn_ms,    static_cast<unsigned long long>(g_c2f_prof.bn_n),
+            g_c2f_prof.silu_ms,  static_cast<unsigned long long>(g_c2f_prof.silu_n),
+            prof_chunk_ms,
+            prof_add_ms,         static_cast<unsigned long long>(shortcut_ ? n_ : 0),
+            prof_cat_ms,
+            g_c2f_prof.other_ms, static_cast<unsigned long long>(g_c2f_prof.other_n));
+        std::fflush(stderr);
     }
 
     return cv2_result;

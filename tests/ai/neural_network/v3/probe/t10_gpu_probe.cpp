@@ -23,7 +23,7 @@
 // 其中：
 //   - concat / detect_head 只有 forward_multi_device（无 forward_device）⇒ 按输入数分流；
 //   - dfl_anchor 编译期常量折叠（lower.cpp:228-236 无算子）⇒ 标「编译期折叠，无需执行」；
-//   - conv_bn_silu 显式拒绝 fp16（conv_bn_silu_operator.cpp:338-342）⇒ fp16 档标不可测。
+//   - conv_bn_silu 有 fp16 存储核（路线 A，无 native 源）⇒ 与其它键同口径实跑 fp16-A 档。
 //
 // 退出码：0 = 数据齐；2 = 硬失败（CPU 重复非位级 / 参考失败）；77 = 无 GPU/DX12（跳过）。
 //
@@ -505,7 +505,7 @@ const KeyMeta kKeyMeta[] = {
     {"c2f", 2, ""},
     {"concat", 3, "多输入：只有 forward_multi_device"},
     {"conv2d", 4, "B 轨 native fp16 专用"},
-    {"conv_bn_silu", 3, "显式拒绝 fp16（cbs 着色器无 fp16 变体）⇒ fp16 档不可测"},
+    {"conv_bn_silu", 3, "fp16 存储核（路线 A，无 native 源）⇒ fp16-A 实跑"},
     {"dense", 2, "B 轨 native fp16 专用"},
     {"detect_head", 2, "多输入：只有 forward_multi_device"},
     {"dfl_anchor", 0, "编译期常量折叠，无需执行"},
@@ -1010,20 +1010,11 @@ void run_key_tier(const std::string& key, int tier, const KeyDef& kd,
     };
     std::vector<Track> tracks;
     tracks.push_back({"fp32", false, false});
-    if (key == "conv_bn_silu") {
-        Row r;
-        r.key = key;
-        r.shape = shape_label;
-        r.track = "fp16-A";
-        r.status = "SKIP";
-        r.note = "conv_bn_silu 显式拒绝 fp16 存储（cbs 着色器无 fp16 变体）⇒ 不可测";
-        g_rows.push_back(r);
-        print_row(g_rows.back());
-    } else {
-        tracks.push_back({"fp16-A", true, false});
-        if (key == "conv2d" || key == "dense") {
-            tracks.push_back({"fp16-B", true, true});
-        }
+    // 13 键同口径：cbs 自 T6 起有 fp16 存储核（路线 A，无 native 源）⇒ 实跑 fp16-A，
+    // 不再有「显式拒绝 fp16 ⇒ SKIP」的特例。
+    tracks.push_back({"fp16-A", true, false});
+    if (key == "conv2d" || key == "dense") {
+        tracks.push_back({"fp16-B", true, true});
     }
 
     for (const Track& tr : tracks) {
@@ -1766,22 +1757,37 @@ int run_parent_mode() {
 
     std::vector<std::string> builder_keys;
     for (const KeyDef& kd : kKeys) builder_keys.push_back(kd.key);
+    // T9 修复轮：核对口径 = 注册表键集 − 非 GPU 对拍排除集（kNonGpuParityKeys，
+    // 语义 = CPU-only、阶段 1 无 GPU 入口，现为 pose_head）== 探针键集（kKeys）。
+    const std::set<std::string> reg_set(keys.begin(), keys.end());
+    const std::set<std::string> excl_set = t10_parity::non_gpu_parity_key_set();
+    const std::set<std::string> reg_subset = t10_parity::gpu_parity_subset(reg_set);
     std::vector<std::string> missing, extra;
-    for (const std::string& k : keys) {
+    for (const std::string& k : reg_subset) {
         if (std::find(builder_keys.begin(), builder_keys.end(), k) == builder_keys.end()) {
             missing.push_back(k);
         }
     }
     for (const std::string& k : builder_keys) {
-        if (std::find(keys.begin(), keys.end(), k) == keys.end()) extra.push_back(k);
+        if (reg_subset.count(k) == 0) extra.push_back(k);
     }
-    sayf("[COV] registry_operator_keys=%zu builder_keys=%zu missing=%zu extra=%zu",
-         keys.size(), builder_keys.size(), missing.size(), extra.size());
+    // 排除集自检：排除键必须真的在注册表里（过期排除会掩盖注册表缩键）。
+    std::vector<std::string> excl_missing;
+    for (const std::string& k : excl_set) {
+        if (reg_set.count(k) == 0) excl_missing.push_back(k);
+    }
+    sayf("[COV] registry_operator_keys=%zu excluded=%zu gpu_parity_subset=%zu "
+         "builder_keys=%zu missing=%zu extra=%zu excl_missing=%zu",
+         keys.size(), excl_set.size(), reg_subset.size(), builder_keys.size(),
+         missing.size(), extra.size(), excl_missing.size());
     for (const auto& k : missing) sayf("[COV] MISSING %s", k.c_str());
     for (const auto& k : extra) sayf("[COV] EXTRA %s", k.c_str());
+    for (const auto& k : excl_missing) sayf("[COV] EXCL-MISSING %s", k.c_str());
+    for (const auto& k : excl_set) sayf("[COV] REG-EXCLUDED %s", k.c_str());
     int hard = 0;
     if (!key_bind_ok) ++hard;
-    if (!missing.empty() || !extra.empty() || builder_keys.size() != keys.size()) ++hard;
+    if (!missing.empty() || !extra.empty() || !excl_missing.empty() ||
+        builder_keys.size() != reg_subset.size()) ++hard;
 
     std::vector<Row> rows;
     int child_count = 0;

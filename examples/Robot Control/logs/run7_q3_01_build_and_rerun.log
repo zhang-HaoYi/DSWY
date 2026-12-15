@@ -1,0 +1,240 @@
+=== T3 质量轮 门1/门7 独立复跑 2026-12-06 20:38:28 ===
+HEAD: 69a84936992cb887bff1e0e58b22afa605cecd88
+branch: main
+
+--- 构建前进程检测（cmake/ninja/msbuild/cl） ---
+无活跃构建进程
+
+--- Debug 可执行文件 ---
+E:\文档\work_space\C++\My_lib\build\tests\Debug\cv\test_cv_stereo_census.exe  3687424 bytes  12/06/2026 20:24:02
+
+--- 运行 Debug ---
+[ RUN      ] census_cpu_reference.bit_order_maps_each_offset
+[       OK ] census_cpu_reference.bit_order_maps_each_offset
+[ RUN      ] census_cpu_reference.strict_greater_equal_yields_zero
+[       OK ] census_cpu_reference.strict_greater_equal_yields_zero
+[ RUN      ] census_cpu_reference.boundary_clamps_edges_not_zero_fill
+[       OK ] census_cpu_reference.boundary_clamps_edges_not_zero_fill
+[ RUN      ] census_cpu_reference.ramp_pattern_matches_hand_derived_mask
+[       OK ] census_cpu_reference.ramp_pattern_matches_hand_derived_mask
+[ RUN      ] census_fixture.flat_image_yields_zero_descriptor
+[13456] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[13456] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[13456] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[13456] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[13456] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[13456] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[13456] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 平坦区 尺寸 32x32，像素 1024，不一致像素 0，不一致位 0
+[13456] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.flat_image_yields_zero_descriptor
+[ RUN      ] census_fixture.gradient_image_matches_cpu
+[13456] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[13456] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[13456] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[13456] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[13456] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[13456] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[13456] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 渐变 尺寸 48x32，像素 1536，不一致像素 0，不一致位 0
+[13456] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.gradient_image_matches_cpu
+[ RUN      ] census_fixture.checker_texture_matches_cpu
+[13456] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[13456] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[13456] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[13456] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[13456] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[13456] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[13456] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 棋盘 尺寸 40x40，像素 1600，不一致像素 0，不一致位 0
+[13456] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.checker_texture_matches_cpu
+[ RUN      ] census_fixture.hard_edge_matches_cpu
+[13456] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[13456] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[13456] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[13456] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[13456] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[13456] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[13456] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 硬边缘 尺寸 32x32，像素 1024，不一致像素 0，不一致位 0
+[13456] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.hard_edge_matches_cpu
+[ RUN      ] census_fixture.noise_matches_cpu
+[13456] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[13456] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[13456] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[13456] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[13456] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[13456] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[13456] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 噪声 尺寸 33x29，像素 957，不一致像素 0，不一致位 0
+[13456] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.noise_matches_cpu
+[ RUN      ] census_fixture.tiny_image_clamp_matches_cpu
+[13456] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[13456] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[13456] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[13456] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[13456] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[13456] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[13456] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 极小图 clamp 尺寸 3x3，像素 9，不一致像素 0，不一致位 0
+[13456] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.tiny_image_clamp_matches_cpu
+[ RUN      ] census_fixture.odd_size_matches_cpu
+[13456] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[13456] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[13456] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[13456] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[13456] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[13456] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[13456] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 奇数尺寸 尺寸 37x23，像素 851，不一致像素 0，不一致位 0
+[13456] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[13456] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.odd_size_matches_cpu
+
+[==========] 11 tests ran
+[  PASSED  ] 11
+[Census 探针] 真空跑 0/7（N>0 表示本机无可用 GL 上下文，GPU 用例未构成覆盖；纯 CPU 用例不受影响）
+[0m
+EXITCODE=0
+
+--- Release 可执行文件 ---
+E:\文档\work_space\C++\My_lib\build\tests\Release\cv\test_cv_stereo_census.exe  462848 bytes  12/06/2026 20:27:10
+
+--- 运行 Release ---
+[ RUN      ] census_cpu_reference.bit_order_maps_each_offset
+[       OK ] census_cpu_reference.bit_order_maps_each_offset
+[ RUN      ] census_cpu_reference.strict_greater_equal_yields_zero
+[       OK ] census_cpu_reference.strict_greater_equal_yields_zero
+[ RUN      ] census_cpu_reference.boundary_clamps_edges_not_zero_fill
+[       OK ] census_cpu_reference.boundary_clamps_edges_not_zero_fill
+[ RUN      ] census_cpu_reference.ramp_pattern_matches_hand_derived_mask
+[       OK ] census_cpu_reference.ramp_pattern_matches_hand_derived_mask
+[ RUN      ] census_fixture.flat_image_yields_zero_descriptor
+[21648] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[21648] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[21648] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[21648] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[21648] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[21648] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[21648] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 平坦区 尺寸 32x32，像素 1024，不一致像素 0，不一致位 0
+[21648] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.flat_image_yields_zero_descriptor
+[ RUN      ] census_fixture.gradient_image_matches_cpu
+[21648] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[21648] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[21648] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[21648] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[21648] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[21648] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[21648] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 渐变 尺寸 48x32，像素 1536，不一致像素 0，不一致位 0
+[21648] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.gradient_image_matches_cpu
+[ RUN      ] census_fixture.checker_texture_matches_cpu
+[21648] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[21648] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[21648] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[21648] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[21648] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[21648] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[21648] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 棋盘 尺寸 40x40，像素 1600，不一致像素 0，不一致位 0
+[21648] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.checker_texture_matches_cpu
+[ RUN      ] census_fixture.hard_edge_matches_cpu
+[21648] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[21648] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[21648] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[21648] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[21648] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[21648] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[21648] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 硬边缘 尺寸 32x32，像素 1024，不一致像素 0，不一致位 0
+[21648] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.hard_edge_matches_cpu
+[ RUN      ] census_fixture.noise_matches_cpu
+[21648] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[21648] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[21648] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[21648] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[21648] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[21648] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[21648] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 噪声 尺寸 33x29，像素 957，不一致像素 0，不一致位 0
+[21648] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.noise_matches_cpu
+[ RUN      ] census_fixture.tiny_image_clamp_matches_cpu
+[21648] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[21648] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[21648] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[21648] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[21648] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[21648] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[21648] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 极小图 clamp 尺寸 3x3，像素 9，不一致像素 0，不一致位 0
+[21648] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.tiny_image_clamp_matches_cpu
+[ RUN      ] census_fixture.odd_size_matches_cpu
+[21648] [32m|INF|[37m<OpenGL_Context> 开始初始化OpenGL上下文（无窗口模式）...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL信息:
+[21648] [32m|INF|[37m  - 厂商: NVIDIA Corporation
+[21648] [32m|INF|[37m  - 渲染器: NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2
+[21648] [32m|INF|[37m  - 版本: 4.6.0 NVIDIA 621.40
+[21648] [32m|INF|[37m  - GLSL版本: 4.60 NVIDIA
+[21648] [32m|INF|[37m<OpenGL_Context> 显存(NVX): 专用容量=8151MB, ded+shared可用=8151MB, 专用可用=6672MB
+[21648] [32m|INF|[37m<GL_VRAM> 上下文身份快照: renderer="NVIDIA GeForce RTX 5060 Laptop GPU/PCIe/SSE2" luid=不可用 (via 后续按渲染器名称匹配 DXGI 适配器)
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文初始化成功
+[Census 探针] 奇数尺寸 尺寸 37x23，像素 851，不一致像素 0，不一致位 0
+[21648] [32m|INF|[37m<OpenGL_Context> 关闭OpenGL上下文...
+[21648] [32m|INF|[37m<OpenGL_Context> OpenGL上下文已关闭
+[       OK ] census_fixture.odd_size_matches_cpu
+
+[==========] 11 tests ran
+[  PASSED  ] 11
+[Census 探针] 真空跑 0/7（N>0 表示本机无可用 GL 上下文，GPU 用例未构成覆盖；纯 CPU 用例不受影响）
+[0m
+EXITCODE=0

@@ -17,6 +17,9 @@
 
 #include "AI/neural_network/registry/builtin_registry.h"
 
+#include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/operators/composite_operator.h"
+
 #include "AI/neural_network/v3/compile/compile.h"
 #include "AI/neural_network/v3/compile/exec_plan.h"
 #include "AI/neural_network/v3/compile/lower.h"
@@ -33,12 +36,14 @@
 
 #include <algorithm>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -224,6 +229,476 @@ v3f::WeightBundle rebind_bundle(const v3f::WeightBundle& src,
     std::sort(out.nodes.begin(), out.nodes.end(),
               [](const auto& a, const auto& b) { return a.node < b.node; });
     return out;
+}
+
+// ==============================================================================
+// T4-A：同权重前向对拍（原 plan vs 导出件重新 lower+compile+bind）
+//
+// 口径：
+// - 权重只有一份来源 —— 原计划按 parameters() 递归序 / BN 出现序填好后整包 dump，
+//   既供导出端写 initializer，又供原计划前向；重导入侧的权重完全由导出件里的
+//   initializer 经 matcher 重建，故比较的是「同一份权重走了两条路径」。
+// - 断言是完整张量比较：长度相等 + 逐元素 max_abs（零容差或登记容差，如实打印）。
+// ==============================================================================
+
+void collect_bns_in_plan(OperatorBase* op,
+                         std::vector<operators::BatchNormOperator*>& out) {
+    if (!op) return;
+    if (auto* bn = dynamic_cast<operators::BatchNormOperator*>(op)) {
+        out.push_back(bn);  // BN 自身命中即停（与 bind_frontend_weights 同一遍历契约）
+        return;
+    }
+    if (auto* comp = dynamic_cast<operators::CompositeOperator*>(op)) {
+        for (auto& sub : comp->sub_operators()) collect_bns_in_plan(sub.get(), out);
+    }
+}
+
+// 确定性填权重：同一 seed ⇒ 同一组字节；BN running 统计取非恒等值（避免识别侧
+// 把恒等 BN 归一到规范常量后掩盖导出/导入的权重错位）。
+void fill_plan_weights(v3::ExecPlan& plan, std::uint32_t seed) {
+    for (std::size_t i = 0; i < plan.operators.size(); ++i) {
+        OperatorBase* op = plan.operators[i].get();
+        if (!op) continue;
+        auto& params = op->parameters();
+        for (std::size_t pi = 0; pi < params.size(); ++pi) {
+            Parameter* p = params[pi];
+            if (!p) continue;
+            Tensor& t = p->value();
+            float* d = t.data();
+            for (std::size_t k = 0; k < t.size(); ++k) {
+                const std::int64_t v = static_cast<std::int64_t>(k) +
+                                       13 * static_cast<std::int64_t>(pi) +
+                                       7 * static_cast<std::int64_t>(seed + i);
+                d[k] = (static_cast<float>(v % 197) - 98.0f) / 400.0f;  // ±0.245
+            }
+            p->touch();
+        }
+        std::vector<operators::BatchNormOperator*> bns;
+        collect_bns_in_plan(op, bns);
+        for (std::size_t bi = 0; bi < bns.size(); ++bi) {
+            const std::size_t C = bns[bi]->running_mean().size();
+            core::aligned_vector<float> mean(C), var(C);
+            for (std::size_t c = 0; c < C; ++c) {
+                mean[c] = 0.05f * static_cast<float>((c + 1) % 5) - 0.10f;
+                var[c] = 0.45f + 0.10f * static_cast<float>((c + bi + i) % 7);
+            }
+            (void)bns[bi]->set_running(mean, var);
+        }
+    }
+}
+
+// 计划 → 前端权重包（键 = 计划节点名；params 与 parameters() 同序）
+v3f::WeightBundle bundle_of_plan(v3::ExecPlan& plan) {
+    v3f::WeightBundle b;
+    for (std::size_t i = 0; i < plan.operators.size(); ++i) {
+        v3f::NodeWeights nw;
+        nw.node = plan.nodes[i].name;
+        OperatorBase* op = plan.operators[i].get();
+        if (op) {
+            for (Parameter* p : op->parameters()) {
+                if (!p) continue;
+                v3f::WeightTensor t;
+                t.shape.assign(p->value().shape().begin(), p->value().shape().end());
+                t.values.assign(p->value().values().begin(), p->value().values().end());
+                nw.params.push_back(std::move(t));
+            }
+            std::vector<operators::BatchNormOperator*> bns;
+            collect_bns_in_plan(op, bns);
+            for (auto* bn : bns) {
+                // shape 先算好再 move（move 后的 m.shape 是空 vector，不能当模板复用）
+                const std::vector<std::size_t> stat_shape{bn->running_mean().size()};
+                v3f::WeightTensor m;
+                m.shape = stat_shape;
+                m.values.assign(bn->running_mean().begin(), bn->running_mean().end());
+                nw.running_mean.push_back(std::move(m));
+                v3f::WeightTensor v;
+                v.shape = stat_shape;
+                v.values.assign(bn->running_var().begin(), bn->running_var().end());
+                nw.running_var.push_back(std::move(v));
+            }
+        }
+        b.nodes.push_back(std::move(nw));
+    }
+    return b;
+}
+
+// 完整张量比较：先比长度（不等 ⇒ 返回 -1），再逐元素 max_abs
+float compare_full_tensor(const Tensor& a, const Tensor& b, std::size_t& len_a,
+                          std::size_t& len_b) {
+    len_a = a.size();
+    len_b = b.size();
+    if (a.size() != b.size()) return -1.0f;
+    float m = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const float d = std::fabs(a.data()[i] - b.data()[i]);
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+struct RoundtripFacts {
+    bool canonical_ok = false;
+    bool compile1_ok = false;
+    bool forward1_ok = false;
+    bool export_ok = false;
+    bool parse_ok = false;
+    bool import_ok = false;
+    bool compile2_ok = false;
+    bool bind2_ok = false;
+    bool forward2_ok = false;
+    std::size_t ir_nodes = 0;
+    std::size_t ir2_nodes = 0;
+    std::size_t ir2_outputs = 0;
+    std::size_t custom_nodes = 0;    // 导出报告里的自定义域节点数
+    std::size_t export_nodes = 0;    // 导出报告里的 ONNX 节点数
+    std::size_t export_init = 0;     // 导出报告里的 initializer 条目数
+    std::size_t parsed_custom = 0;   // 读回文件里 domain 非空的节点数
+    bool has_custom_opset = false;   // opset_import 是否含 com.mylib.v3
+    std::set<std::string> op_types;  // 读回文件里的标准算子集合
+    std::size_t out_len1 = 0;
+    std::size_t out_len2 = 0;
+    float max_abs = -1.0f;
+    std::string ir_hash_a;
+    std::string ir_hash_b;
+    std::string plan_hash1;
+    std::string plan_hash2;
+    std::string detail;
+};
+
+const char* kCustomDomainT4 = "com.mylib.v3";
+
+std::string utf8_of_path(const std::filesystem::path& p) {
+    const std::u8string u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+// 导出件里出现的标准算子集合（用于核对「没有非标准算子漏进来」）
+std::set<std::string> op_types_of(const parser::onnx::model& m) {
+    std::set<std::string> ops;
+    for (const auto& n : m.graph->node) ops.insert(n->op_type);
+    return ops;
+}
+
+// IR → (原 plan 前向) 与 (导出 → 重导入 → plan 前向) 的对拍。
+// check_reimport=false 只做导出+读回取证（用于「matcher 无发射路径」的算子，见调用点）。
+RoundtripFacts run_roundtrip(const v3::Ir& ir, const std::vector<std::size_t>& in_dims,
+                             std::uint32_t seed, const std::string& tag,
+                             const std::filesystem::path& tmp, bool check_reimport) {
+    RoundtripFacts f;
+    const v3r::Registry reg = make_registry();
+
+    v3::Ir canonical = ir;
+    auto cm = v3f::canonicalize_ir(canonical);
+    if (!cm.ok()) {
+        f.detail = "canonicalize: " + cm.message();
+        return f;
+    }
+    f.canonical_ok = true;
+    f.ir_nodes = canonical.nodes.size();
+    f.ir_hash_a = v3::ir_hash(canonical);
+
+    auto plan1_r = v3c::compile(canonical, reg, {});
+    if (!plan1_r.ok()) {
+        f.detail = "compile(原 IR): " + plan1_r.message();
+        return f;
+    }
+    v3::ExecPlan plan1 = std::move(plan1_r).value();
+    f.compile1_ok = true;
+    f.plan_hash1 = plan1.plan_hash();
+    fill_plan_weights(plan1, seed);
+
+    // 输入张量（确定性；同一张量喂两条路径）
+    Tensor input(in_dims);
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        input.values()[i] = 0.03f * static_cast<float>(i % 17) - 0.25f;
+    }
+
+    v3::run::Interpreter interp1(plan1);
+    auto out1 = interp1.forward({input});
+    if (!out1.ok()) {
+        f.detail = "forward(原 plan): " + out1.message();
+        return f;
+    }
+    f.forward1_ok = true;
+    f.out_len1 = out1.value().empty() ? 0 : out1.value()[0].size();
+
+    // 同一份权重整包喂给导出端
+    const v3f::WeightBundle bundle = bundle_of_plan(plan1);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    v3f::OnnxExportOptions opts;
+    opts.input_dims.assign(in_dims.begin(), in_dims.end());
+    opts.rule_set_version = reg.rule_set_version();
+    v3f::OnnxExportReport rep;
+    auto ex = v3f::export_ir_to_onnx(canonical, bundle, tmp, opts, &rep);
+    if (!ex.ok()) {
+        f.detail = "export: " + ex.message();
+        return f;
+    }
+    f.export_ok = true;
+    f.custom_nodes = rep.custom_nodes;
+    f.export_nodes = rep.nodes;
+    f.export_init = rep.initializers;
+
+    // 读回取证：自定义域节点数 + opset_import 是否声明自定义域
+    auto parsed = parser::onnx::parse_from_file(utf8_of_path(tmp));
+    if (!parsed.ok()) {
+        f.detail = "parse: " + parsed.error_string();
+        return f;
+    }
+    f.parse_ok = true;
+    for (const auto& n : parsed.value().graph->node) {
+        if (!n->domain.empty()) ++f.parsed_custom;
+    }
+    for (const auto& os : parsed.value().opset_import) {
+        if (os.domain == kCustomDomainT4) f.has_custom_opset = true;
+    }
+    f.op_types = op_types_of(parsed.value());
+
+    std::cout << "[" << tag << "] export nodes=" << rep.nodes
+              << " custom=" << rep.custom_nodes << " init=" << rep.initializers
+              << " elems=" << rep.elements << " | parsed_nodes="
+              << parsed.value().graph->node.size() << " parsed_custom=" << f.parsed_custom
+              << " custom_opset=" << (f.has_custom_opset ? 1 : 0) << std::endl;
+
+    if (!check_reimport) return f;
+
+    // 导出件 → 自家前端重新导入（lower_onnx_file 主路径）
+    v3f::FrontendDiagnostics diag;
+    auto fr = v3f::lower_onnx_file(tmp, &reg, &diag);
+    if (!fr.ok()) {
+        f.detail = "lower_onnx_file: " + fr.message() + " | diag=" + diag.detail;
+        return f;
+    }
+    f.import_ok = true;
+    f.ir2_nodes = fr.value().ir.nodes.size();
+    f.ir2_outputs = fr.value().ir.outputs.size();
+    f.ir_hash_b = v3::ir_hash(fr.value().ir);
+
+    auto plan2_r = v3c::compile(fr.value().ir, reg, {});
+    if (!plan2_r.ok()) {
+        f.detail = "compile(重导入 IR): " + plan2_r.message();
+        return f;
+    }
+    v3::ExecPlan plan2 = std::move(plan2_r).value();
+    f.compile2_ok = true;
+    f.plan_hash2 = plan2.plan_hash();
+    auto bind2 = v3f::bind_frontend_weights(plan2, fr.value().weights);
+    if (!bind2.ok()) {
+        f.detail = "bind_frontend_weights: " + bind2.message();
+        return f;
+    }
+    f.bind2_ok = true;
+
+    v3::run::Interpreter interp2(plan2);
+    auto out2 = interp2.forward({input});
+    if (!out2.ok()) {
+        f.detail = "forward(重导入 plan): " + out2.message();
+        return f;
+    }
+    f.forward2_ok = true;
+    f.out_len2 = out2.value().empty() ? 0 : out2.value()[0].size();
+    f.max_abs = compare_full_tensor(out1.value()[0], out2.value()[0], f.out_len1, f.out_len2);
+
+    std::cout << "[" << tag << "] forward len1=" << f.out_len1 << " len2=" << f.out_len2
+              << " max_abs=" << f.max_abs << " ir_nodes=" << f.ir_nodes
+              << "->" << f.ir2_nodes << " ir_hash_eq="
+              << (f.ir_hash_a == f.ir_hash_b ? 1 : 0) << " plan_hash_eq="
+              << (f.plan_hash1 == f.plan_hash2 ? 1 : 0) << std::endl;
+    std::cout << "[" << tag << "] ir_hash_a=" << f.ir_hash_a << " ir_hash_b=" << f.ir_hash_b
+              << " plan_hash1=" << f.plan_hash1 << " plan_hash2=" << f.plan_hash2
+              << std::endl;
+    return f;
+}
+
+// ── 标准算子链 IR（conv/bn/silu ×2 分支 + upsample + concat）─────────────────
+v3::Ir make_std_chain_ir() {
+    v3::Ir ir;
+    ir.name = "std_chain";
+    v3::Value in;
+    in.name = "input";
+    in.kind = v3::ValueKind::input;
+    in.dtype = v3::DType::f32;
+    in.layout = v3::Layout::nchw;
+    ir.values.push_back(in);
+
+    add_node(ir, "conv1", "conv2d", {{"input_00", "input"}}, "v_c1", conv_params(3, 8, 3));
+    add_node(ir, "bn1", "batch_norm", {{"input_00", "v_c1"}}, "v_b1", bn_params(8));
+    add_node(ir, "silu1", "silu", {{"input_00", "v_b1"}}, "v_s1", {});
+    v3::Params up;
+    up["mode"] = std::string("nearest");
+    up["scale_factor"] = std::int64_t{2};
+    add_node(ir, "up1", "upsample", {{"input_00", "v_s1"}}, "v_up", up);
+    add_node(ir, "conv2", "conv2d", {{"input_00", "v_up"}}, "v_c2", conv_params(8, 4, 1));
+    add_node(ir, "bn2", "batch_norm", {{"input_00", "v_c2"}}, "v_b2", bn_params(4));
+    add_node(ir, "silu2", "silu", {{"input_00", "v_b2"}}, "v_s2", {});
+    add_node(ir, "conv3", "conv2d", {{"input_00", "v_up"}}, "v_c3", conv_params(8, 6, 1));
+    add_node(ir, "bn3", "batch_norm", {{"input_00", "v_c3"}}, "v_b3", bn_params(6));
+    add_node(ir, "silu3", "silu", {{"input_00", "v_b3"}}, "v_s3", {});
+    v3::Params cat;
+    cat["dim"] = std::int64_t{1};
+    add_node(ir, "concat", "concat",
+             {{"input_00", "v_s2"}, {"input_01", "v_s3"}}, "v_cat", cat);
+    ir.outputs = {"v_cat"};
+    ir.rebuild_connectivity();
+    return ir;
+}
+
+// ── 单 max_pool2d 图（导出面取证；重导入不在 matcher 支持面）────────────────
+v3::Ir make_pool_ir() {
+    v3::Ir ir;
+    ir.name = "pool_only";
+    v3::Value in;
+    in.name = "input";
+    in.kind = v3::ValueKind::input;
+    in.dtype = v3::DType::f32;
+    in.layout = v3::Layout::nchw;
+    ir.values.push_back(in);
+    add_node(ir, "conv1", "conv2d", {{"input_00", "input"}}, "v_c1", conv_params(3, 8, 3));
+    v3::Params pool;
+    pool["kernel_size"] = std::int64_t{2};
+    pool["stride"] = std::int64_t{2};
+    pool["padding"] = std::int64_t{0};
+    add_node(ir, "pool1", "max_pool2d", {{"input_00", "v_c1"}}, "v_pool", pool);
+    ir.outputs = {"v_pool"};
+    ir.rebuild_connectivity();
+    return ir;
+}
+
+// ── c2f 单节点 IR（结构参数与 matcher 回灌口径逐字一致）──────────────────────
+v3::Ir make_c2f_ir(std::int64_t in_c, std::int64_t out_c, std::int64_t n, bool shortcut) {
+    v3::Ir ir;
+    ir.name = "c2f_only";
+    v3::Value in;
+    in.name = "input";
+    in.kind = v3::ValueKind::input;
+    in.dtype = v3::DType::f32;
+    in.layout = v3::Layout::nchw;
+    ir.values.push_back(in);
+    v3::Params p;
+    p["in_channels"] = in_c;
+    p["out_channels"] = out_c;
+    p["n"] = n;
+    p["shortcut"] = shortcut;
+    add_node(ir, "c2f0", "c2f", {{"input_00", "input"}}, "v_c2f", p);
+    ir.outputs = {"v_c2f"};
+    ir.rebuild_connectivity();
+    return ir;
+}
+
+// ── sppf 单节点 IR（结构参数与 matcher 回灌口径逐字一致）─────────────────────
+// 四个键都是 sppf 的 schema 必填项；cv1_act 只在 false（≠ 缺省）时才写，此处用缺省
+// true（CBS 三连形态），故不写该键 —— 与重导入侧 matcher 的写键铁律对齐。
+v3::Ir make_sppf_ir(std::int64_t in_c, std::int64_t out_c, std::int64_t mid_c,
+                    std::int64_t k) {
+    v3::Ir ir;
+    ir.name = "sppf_only";
+    v3::Value in;
+    in.name = "input";
+    in.kind = v3::ValueKind::input;
+    in.dtype = v3::DType::f32;
+    in.layout = v3::Layout::nchw;
+    ir.values.push_back(in);
+    v3::Params p;
+    p["in_channels"] = in_c;
+    p["out_channels"] = out_c;
+    p["kernel_size"] = k;
+    p["mid_channels"] = mid_c;
+    add_node(ir, "sppf0", "sppf", {{"input_00", "input"}}, "v_sppf", p);
+    ir.outputs = {"v_sppf"};
+    ir.rebuild_connectivity();
+    return ir;
+}
+
+// ── detect_head（T4-B2）：三尺度特征图 conv 链 + 单个检测头节点 ────────────────
+// 结构口径与识别侧同源：三路数据输入必须是算子输出（前端只支持"图输入作为源节点的
+// 唯一数据输入"，故检测头不能直接吃图输入），逐尺度特征图由 stride=1/2 的标准 conv
+// 产生。检测头参数只写 matcher::recognize_detect_head 会回写的 6 个键（in_channels_list
+// / num_classes / reg_max / branch_depth / cls_branch_channels / reg_branch_channels），
+// 这样重导入后的 ir_hash 才有机会逐字相同（block_order / strides / det_channels 不写，
+// 缺省即 cls_first / {8,16,32} / 4+nc）。
+v3::Params conv_s_params(std::int64_t ic, std::int64_t oc, std::int64_t k,
+                         std::int64_t stride, std::int64_t pad) {
+    v3::Params p;
+    p["in_channels"] = ic;
+    p["out_channels"] = oc;
+    p["kernel_size"] = k;
+    p["stride"] = stride;
+    p["padding"] = pad;
+    return p;
+}
+
+v3::Ir make_detect_head_ir(std::int64_t in_c, std::int64_t nc, std::int64_t reg_max,
+                           std::int64_t branch_depth, std::int64_t cls_mid,
+                           std::int64_t reg_mid) {
+    v3::Ir ir;
+    ir.name = "detect_head_only";
+    v3::Value in;
+    in.name = "input";
+    in.kind = v3::ValueKind::input;
+    in.dtype = v3::DType::f32;
+    in.layout = v3::Layout::nchw;
+    ir.values.push_back(in);
+    // 三尺度特征图：s1 保持尺寸、两次 s2 下采样，走标准 CBS 三连（识别侧只认
+    // Conv→BN→Sig→Mul 形态的顶层 Conv 链，裸 Conv 会按"不属于任何已登记形态"拒绝）。
+    const std::int64_t strides[3] = {1, 2, 2};
+    const char* names[3] = {"f0", "f1", "f2"};
+    std::string src = "input";
+    for (int i = 0; i < 3; ++i) {
+        const std::string tag = names[i];
+        const std::string cv = std::string("v_") + tag + "c";
+        const std::string bv = std::string("v_") + tag + "b";
+        const std::string sv = std::string("v_") + tag;
+        add_node(ir, tag + "c", "conv2d", {{"input_00", src}}, cv,
+                 conv_s_params(in_c, in_c, 3, strides[i], 1));
+        add_node(ir, tag + "b", "batch_norm", {{"input_00", cv}}, bv, bn_params(in_c));
+        add_node(ir, tag + "s", "silu", {{"input_00", bv}}, sv, {});
+        src = sv;
+    }
+    v3::Params p;
+    p["in_channels_list"] = std::vector<std::int64_t>{in_c, in_c, in_c};
+    p["num_classes"] = nc;
+    p["reg_max"] = reg_max;
+    p["branch_depth"] = branch_depth;
+    p["cls_branch_channels"] = std::vector<std::int64_t>{cls_mid, cls_mid, cls_mid};
+    p["reg_branch_channels"] = std::vector<std::int64_t>{reg_mid, reg_mid, reg_mid};
+    add_node(ir, "det", "detect_head",
+             {{"input_00", "v_f0"}, {"input_01", "v_f1"}, {"input_02", "v_f2"}}, "v_det", p);
+    ir.outputs = {"v_det"};
+    ir.rebuild_connectivity();
+    return ir;
+}
+
+// detect_head 的标准域断言（两种分支深度共用）：自定义域计数为 0 + 标准算子集合 +
+// 重导入回吸成单个节点 + 同 ir_hash/plan_hash + 完整张量 max_abs。
+// custom 的三路统计方式：导出报告的 custom_nodes、读回文件里 domain 非空的节点数、
+// opset_import 是否声明 com.mylib.v3 —— 三者分别断言为 0 / 0 / false。
+void expect_detect_head_standard(const RoundtripFacts& f, const char* tag,
+                                 const std::vector<const char*>& want_ops,
+                                 std::size_t want_export_nodes) {
+    DEBUG_EXPECT_EQ(f.custom_nodes, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_EQ(f.parsed_custom, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_FALSE(f.has_custom_opset);
+    for (const char* want : want_ops) {
+        if (f.op_types.count(want) == 0) {
+            std::cout << "[" << tag << "] 缺标准算子: " << want << std::endl;
+        }
+        DEBUG_EXPECT_TRUE(f.op_types.count(want) != 0);
+    }
+    // 导出节点数逐层对结构：三尺度各 1 条 CBS 三连（4 个节点）+ 检测头子图
+    DEBUG_EXPECT_EQ(f.export_nodes, want_export_nodes);
+    // 标准子图在重导入时被回吸成 1 个 detect_head 节点（+ 三尺度各 1 条 CBS 三连）
+    DEBUG_EXPECT_EQ(f.ir2_nodes, static_cast<std::size_t>(10));
+    DEBUG_EXPECT_EQ(f.ir2_nodes, f.ir_nodes);
+    DEBUG_EXPECT_EQ(f.ir2_outputs, static_cast<std::size_t>(1));
+    DEBUG_EXPECT_STREQ(f.ir_hash_b.c_str(), f.ir_hash_a.c_str());
+    DEBUG_EXPECT_STREQ(f.plan_hash2.c_str(), f.plan_hash1.c_str());
+    DEBUG_EXPECT_EQ(f.out_len2, f.out_len1);
+    std::cout << "[" << tag << "] custom(报告/读回/opset)=0/0/false max_abs=" << f.max_abs
+              << " len1=" << f.out_len1 << " len2=" << f.out_len2
+              << " nodes=" << f.export_nodes << " init=" << f.export_init
+              << " ir_nodes=" << f.ir_nodes << "->" << f.ir2_nodes << std::endl;
+    DEBUG_EXPECT_TRUE(f.max_abs == 0.0f);
 }
 
 }  // namespace
@@ -516,6 +991,276 @@ DEBUG_TEST(roundtrip, export_surface_rejections_v3c1030) {
         }
         std::filesystem::remove(tmp, ec);
     }
+}
+
+// ── D) 标准算子链同权重对拍：conv/bn/silu ×2 分支 + upsample + concat ────────
+// 断言口径：完整张量比较（长度相等 + 逐元素 max_abs），并打印真实 max_abs。
+DEBUG_TEST(roundtrip, standard_ops_forward_parity) {
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "mylib_t4a_std_chain.onnx";
+    const RoundtripFacts f =
+        run_roundtrip(make_std_chain_ir(), {1, 3, 16, 16}, 21, "t4a-std", tmp, true);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    if (!f.detail.empty()) std::cout << "[t4a-std] fail: " << f.detail << std::endl;
+
+    DEBUG_ASSERT_TRUE(f.canonical_ok);
+    DEBUG_ASSERT_TRUE(f.compile1_ok);
+    DEBUG_ASSERT_TRUE(f.forward1_ok);
+    DEBUG_ASSERT_TRUE(f.export_ok);
+    DEBUG_ASSERT_TRUE(f.parse_ok);
+    DEBUG_ASSERT_TRUE(f.import_ok);
+    DEBUG_ASSERT_TRUE(f.compile2_ok);
+    DEBUG_ASSERT_TRUE(f.bind2_ok);
+    DEBUG_ASSERT_TRUE(f.forward2_ok);
+
+    // 导出面：全标准域（conv/bn/silu/concat/upsample 都在标准算子集合里）
+    DEBUG_EXPECT_EQ(f.custom_nodes, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_EQ(f.parsed_custom, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_FALSE(f.has_custom_opset);
+    for (const char* want : {"Conv", "BatchNormalization", "Sigmoid", "Mul", "Resize",
+                             "Concat"}) {
+        if (f.op_types.count(want) == 0) {
+            std::cout << "[t4a-std] 缺标准算子: " << want << std::endl;
+        }
+        DEBUG_EXPECT_TRUE(f.op_types.count(want) != 0);
+    }
+
+    // 图同构：节点数/输出数/ir_hash/plan_hash 一致
+    DEBUG_EXPECT_EQ(f.ir2_nodes, f.ir_nodes);
+    DEBUG_EXPECT_EQ(f.ir2_outputs, static_cast<std::size_t>(1));
+    DEBUG_EXPECT_STREQ(f.ir_hash_b.c_str(), f.ir_hash_a.c_str());
+    DEBUG_EXPECT_STREQ(f.plan_hash2.c_str(), f.plan_hash1.c_str());
+
+    // 前向：完整张量比较（长度相等 + 逐元素 max_abs）
+    DEBUG_EXPECT_EQ(f.out_len2, f.out_len1);
+    std::cout << "[t4a-std] full-tensor max_abs=" << f.max_abs
+              << " len1=" << f.out_len1 << " len2=" << f.out_len2 << std::endl;
+    DEBUG_EXPECT_TRUE(f.max_abs == 0.0f);
+}
+
+// ── E1) c2f（shortcut=true, n=2）：标准域分解 + 同权重前向对拍 ────────────────
+DEBUG_TEST(roundtrip, c2f_standard_decomposition_parity_shortcut) {
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "mylib_t4a_c2f_shortcut.onnx";
+    const RoundtripFacts f =
+        run_roundtrip(make_c2f_ir(8, 8, 2, true), {1, 8, 8, 8}, 31, "t4a-c2f-s", tmp, true);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    if (!f.detail.empty()) std::cout << "[t4a-c2f-s] fail: " << f.detail << std::endl;
+
+    DEBUG_ASSERT_TRUE(f.canonical_ok);
+    DEBUG_ASSERT_TRUE(f.compile1_ok);
+    DEBUG_ASSERT_TRUE(f.forward1_ok);
+    DEBUG_ASSERT_TRUE(f.export_ok);
+    DEBUG_ASSERT_TRUE(f.parse_ok);
+    DEBUG_ASSERT_TRUE(f.import_ok);
+    DEBUG_ASSERT_TRUE(f.compile2_ok);
+    DEBUG_ASSERT_TRUE(f.bind2_ok);
+    DEBUG_ASSERT_TRUE(f.forward2_ok);
+
+    // 质量门：c2f 分解后自定义域计数 = 0，且 opset_import 不含 com.mylib.v3
+    DEBUG_EXPECT_EQ(f.custom_nodes, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_EQ(f.parsed_custom, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_FALSE(f.has_custom_opset);
+    for (const char* want : {"Conv", "BatchNormalization", "Sigmoid", "Mul", "Split",
+                             "Concat", "Add"}) {
+        if (f.op_types.count(want) == 0) {
+            std::cout << "[t4a-c2f-s] 缺标准算子: " << want << std::endl;
+        }
+        DEBUG_EXPECT_TRUE(f.op_types.count(want) != 0);
+    }
+
+    // 重导入把标准子图按同一结构回吸成 1 个 c2f 节点 ⇒ 图同构 + 同 plan_hash
+    DEBUG_EXPECT_EQ(f.ir2_nodes, static_cast<std::size_t>(1));
+    DEBUG_EXPECT_EQ(f.ir2_nodes, f.ir_nodes);
+    DEBUG_EXPECT_STREQ(f.ir_hash_b.c_str(), f.ir_hash_a.c_str());
+    DEBUG_EXPECT_STREQ(f.plan_hash2.c_str(), f.plan_hash1.c_str());
+
+    DEBUG_EXPECT_EQ(f.out_len2, f.out_len1);
+    std::cout << "[t4a-c2f-s] full-tensor max_abs=" << f.max_abs
+              << " len1=" << f.out_len1 << " len2=" << f.out_len2 << std::endl;
+    DEBUG_EXPECT_TRUE(f.max_abs == 0.0f);
+}
+
+// ── E2) c2f（shortcut=false, n=1）：无残差分支形态 ───────────────────────────
+DEBUG_TEST(roundtrip, c2f_standard_decomposition_parity_plain) {
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "mylib_t4a_c2f_plain.onnx";
+    const RoundtripFacts f =
+        run_roundtrip(make_c2f_ir(8, 8, 1, false), {1, 8, 8, 8}, 41, "t4a-c2f-p", tmp, true);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    if (!f.detail.empty()) std::cout << "[t4a-c2f-p] fail: " << f.detail << std::endl;
+
+    DEBUG_ASSERT_TRUE(f.canonical_ok);
+    DEBUG_ASSERT_TRUE(f.compile1_ok);
+    DEBUG_ASSERT_TRUE(f.forward1_ok);
+    DEBUG_ASSERT_TRUE(f.export_ok);
+    DEBUG_ASSERT_TRUE(f.parse_ok);
+    DEBUG_ASSERT_TRUE(f.import_ok);
+    DEBUG_ASSERT_TRUE(f.compile2_ok);
+    DEBUG_ASSERT_TRUE(f.bind2_ok);
+    DEBUG_ASSERT_TRUE(f.forward2_ok);
+
+    DEBUG_EXPECT_EQ(f.custom_nodes, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_EQ(f.parsed_custom, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_FALSE(f.has_custom_opset);
+    DEBUG_EXPECT_TRUE(f.op_types.count("Split") != 0);
+    DEBUG_EXPECT_TRUE(f.op_types.count("Concat") != 0);
+    // 无残差 ⇒ 图上不应出现 Add（shortcut=false 的结构事实）
+    DEBUG_EXPECT_EQ(f.op_types.count("Add"), static_cast<std::size_t>(0));
+
+    DEBUG_EXPECT_EQ(f.ir2_nodes, f.ir_nodes);
+    DEBUG_EXPECT_STREQ(f.ir_hash_b.c_str(), f.ir_hash_a.c_str());
+    DEBUG_EXPECT_STREQ(f.plan_hash2.c_str(), f.plan_hash1.c_str());
+
+    DEBUG_EXPECT_EQ(f.out_len2, f.out_len1);
+    std::cout << "[t4a-c2f-p] full-tensor max_abs=" << f.max_abs
+              << " len1=" << f.out_len1 << " len2=" << f.out_len2 << std::endl;
+    DEBUG_EXPECT_TRUE(f.max_abs == 0.0f);
+}
+
+// ── F) max_pool2d：导出面取证（标准域 MaxPool + 属性齐全）────────────────────
+// 说明：本轮的 matcher 只有 sppf 内部形态会发射 max_pool2d（顶层 MaxPool 没有
+// 发射路径与 onnx_expand 规则），故这里只核导出/读回，不做重导入（缺口登记在手册
+// 与检查点里，属 T4-B 范围）。
+DEBUG_TEST(roundtrip, max_pool2d_export_standard_domain) {
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "mylib_t4a_pool.onnx";
+    const RoundtripFacts f =
+        run_roundtrip(make_pool_ir(), {1, 3, 16, 16}, 51, "t4a-pool", tmp, false);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    if (!f.detail.empty()) std::cout << "[t4a-pool] fail: " << f.detail << std::endl;
+
+    DEBUG_ASSERT_TRUE(f.canonical_ok);
+    DEBUG_ASSERT_TRUE(f.compile1_ok);
+    DEBUG_ASSERT_TRUE(f.forward1_ok);
+    DEBUG_ASSERT_TRUE(f.export_ok);
+    DEBUG_ASSERT_TRUE(f.parse_ok);
+    DEBUG_EXPECT_EQ(f.custom_nodes, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_EQ(f.parsed_custom, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_FALSE(f.has_custom_opset);
+    DEBUG_EXPECT_TRUE(f.op_types.count("MaxPool") != 0);
+    std::cout << "[t4a-pool] MaxPool 导出为标准域；顶层 MaxPool 的重导入路径仍缺"
+                 "（matcher 只在 sppf 内发射 max_pool2d，待 T4-B）"
+              << std::endl;
+}
+
+// ── G) sppf（T4-B1）：标准域分解 + 同权重前向对拍 ─────────────────────────────
+// 分解口径逐层对 SPPFOperator::setup / forward：cv1 CBS → 3×MaxPool(5, stride=1,
+// padding=2) → Concat(4, axis=1) → cv2 CBS。断言 = 自定义域计数 0 + 标准算子集合
+// + 图同构/同 plan_hash + 完整张量 max_abs。
+DEBUG_TEST(roundtrip, sppf_standard_decomposition_parity) {
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "mylib_t4b1_sppf.onnx";
+    const RoundtripFacts f =
+        run_roundtrip(make_sppf_ir(8, 8, 4, 5), {1, 8, 16, 16}, 61, "t4b1-sppf", tmp, true);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    if (!f.detail.empty()) std::cout << "[t4b1-sppf] fail: " << f.detail << std::endl;
+
+    DEBUG_ASSERT_TRUE(f.canonical_ok);
+    DEBUG_ASSERT_TRUE(f.compile1_ok);
+    DEBUG_ASSERT_TRUE(f.forward1_ok);
+    DEBUG_ASSERT_TRUE(f.export_ok);
+    DEBUG_ASSERT_TRUE(f.parse_ok);
+    DEBUG_ASSERT_TRUE(f.import_ok);
+    DEBUG_ASSERT_TRUE(f.compile2_ok);
+    DEBUG_ASSERT_TRUE(f.bind2_ok);
+    DEBUG_ASSERT_TRUE(f.forward2_ok);
+
+    // 质量门：sppf 分解后自定义域计数 = 0，且 opset_import 不含 com.mylib.v3
+    DEBUG_EXPECT_EQ(f.custom_nodes, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_EQ(f.parsed_custom, static_cast<std::size_t>(0));
+    DEBUG_EXPECT_FALSE(f.has_custom_opset);
+    for (const char* want : {"Conv", "BatchNormalization", "Sigmoid", "Mul", "MaxPool",
+                             "Concat"}) {
+        if (f.op_types.count(want) == 0) {
+            std::cout << "[t4b1-sppf] 缺标准算子: " << want << std::endl;
+        }
+        DEBUG_EXPECT_TRUE(f.op_types.count(want) != 0);
+    }
+    // 三连 MaxPool 事实：4 路 Concat 的形态事实由 matcher 的结构判定反证，这里只核
+    // 算子集合与节点数（1 个 sppf = cv1 Conv/BN/Sigmoid/Mul + 3 MaxPool + Concat +
+    // cv2 Conv/BN/Sigmoid/Mul = 12 个标准节点）。
+    DEBUG_EXPECT_EQ(f.ir2_nodes, f.ir_nodes);
+    DEBUG_EXPECT_EQ(f.ir2_nodes, static_cast<std::size_t>(1));
+    DEBUG_EXPECT_STREQ(f.ir_hash_b.c_str(), f.ir_hash_a.c_str());
+    DEBUG_EXPECT_STREQ(f.plan_hash2.c_str(), f.plan_hash1.c_str());
+
+    DEBUG_EXPECT_EQ(f.out_len2, f.out_len1);
+    std::cout << "[t4b1-sppf] full-tensor max_abs=" << f.max_abs
+              << " len1=" << f.out_len1 << " len2=" << f.out_len2
+              << " custom=" << f.custom_nodes << std::endl;
+    DEBUG_EXPECT_TRUE(f.max_abs == 0.0f);
+}
+
+// ── H1) detect_head（T4-B2，branch_depth=1）：标准域分解 + 同权重前向对拍 ──────
+// 分解口径逐层对 DetectHeadOperator::setup / forward_multi：每尺度 cls/reg 各一个
+// 1x1 尾（depth=1 时整条分支就是它），逐尺度展平 → 跨尺度 Concat(axis=2) →
+// 单份 DFL（Reshape/Transpose/Softmax/Conv(arange 权重)/Reshape）→ cls Sigmoid →
+// 出口 Concat([dbox, cls], axis=1)。
+DEBUG_TEST(roundtrip, detect_head_standard_decomposition_parity_depth1) {
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "mylib_t4b2_detect_head_d1.onnx";
+    // in_c=8 / nc=4 / reg_max=4 / 三尺度 16→8→4 ⇒ 锚点 336；
+    // branch_depth=1 时 matcher 会把分支通道回写成 {nc,...} / {4*reg_max,...}。
+    const RoundtripFacts f = run_roundtrip(make_detect_head_ir(8, 4, 4, 1, 4, 16),
+                                          {1, 8, 16, 16}, 71, "t4b2-dh-d1", tmp, true);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    if (!f.detail.empty()) std::cout << "[t4b2-dh-d1] fail: " << f.detail << std::endl;
+
+    DEBUG_ASSERT_TRUE(f.canonical_ok);
+    DEBUG_ASSERT_TRUE(f.compile1_ok);
+    DEBUG_ASSERT_TRUE(f.forward1_ok);
+    DEBUG_ASSERT_TRUE(f.export_ok);
+    DEBUG_ASSERT_TRUE(f.parse_ok);
+    DEBUG_ASSERT_TRUE(f.import_ok);
+    DEBUG_ASSERT_TRUE(f.compile2_ok);
+    DEBUG_ASSERT_TRUE(f.bind2_ok);
+    DEBUG_ASSERT_TRUE(f.forward2_ok);
+
+    // depth=1：分支里没有 BN/SiLU，标准子图 = 6 个 1x1 尾 Conv + 6 Reshape +
+    // 1 reg Concat + 1 Reshape + 1 Transpose + 1 Softmax + 1 DFL Conv + 1 Reshape +
+    // 1 cls Concat + 1 Sigmoid + 1 出口 Concat = 21 个节点；加三尺度 CBS 三连 12 个 = 33。
+    // （图里的 BatchNormalization / Mul 只来自尺度特征图的三条 CBS，检测头本身不产它们）
+    expect_detect_head_standard(f, "t4b2-dh-d1",
+                                {"Conv", "Reshape", "Transpose", "Softmax", "Concat",
+                                 "Sigmoid"},
+                                static_cast<std::size_t>(33));
+}
+
+// ── H2) detect_head（T4-B2，branch_depth=3）：CBS×2 + 1x1 尾 + DFL ─────────────
+// 中间通道显式取非缺省值（cls 12 / reg 20），证明通道口径来自 IR params（与 setup 的
+// 缺省公式区分），且权重槽按 CompositeOperator::parameters() 的递归序逐支对上。
+DEBUG_TEST(roundtrip, detect_head_standard_decomposition_parity_depth3) {
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "mylib_t4b2_detect_head_d3.onnx";
+    const RoundtripFacts f = run_roundtrip(make_detect_head_ir(8, 4, 4, 3, 12, 20),
+                                          {1, 8, 16, 16}, 72, "t4b2-dh-d3", tmp, true);
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    if (!f.detail.empty()) std::cout << "[t4b2-dh-d3] fail: " << f.detail << std::endl;
+
+    DEBUG_ASSERT_TRUE(f.canonical_ok);
+    DEBUG_ASSERT_TRUE(f.compile1_ok);
+    DEBUG_ASSERT_TRUE(f.forward1_ok);
+    DEBUG_ASSERT_TRUE(f.export_ok);
+    DEBUG_ASSERT_TRUE(f.parse_ok);
+    DEBUG_ASSERT_TRUE(f.import_ok);
+    DEBUG_ASSERT_TRUE(f.compile2_ok);
+    DEBUG_ASSERT_TRUE(f.bind2_ok);
+    DEBUG_ASSERT_TRUE(f.forward2_ok);
+
+    // depth=3：每支 CBS×2 各 4 个节点（Conv/BN/Sigmoid/Mul）+ 1x1 尾 1 个 = 9 个，
+    // 6 支 = 54 个；加展平/DFL/出口 15 个 = 69 个；加三尺度 CBS 三连 12 个 = 81。
+    expect_detect_head_standard(f, "t4b2-dh-d3",
+                                {"Conv", "BatchNormalization", "Sigmoid", "Mul", "Reshape",
+                                 "Transpose", "Softmax", "Concat"},
+                                static_cast<std::size_t>(81));
 }
 
 int main(int argc, char** argv) {

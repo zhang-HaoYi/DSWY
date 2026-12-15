@@ -1,0 +1,256 @@
+# run7_q3_03 — T3 质量轮：位序独立核验 / 同源对照实证 / 规范核对 / GL_UNPACK_ALIGNMENT 裁定
+
+时间: 2026-12-06 20:46:58
+HEAD: 69a84936  分支: main  仓库: E:\文档\work_space\C++\My_lib
+验收者: q3-t3-census（只读质量轮；本文件为唯一新增证据之一）
+
+## 0. 本轮只读声明
+- 未修改任何生产代码 / 测试代码 / 手册 / 方案。
+- 本轮新增文件仅: 本日志 + run7_q3_01/02 日志 + 检查点；build\q3_*.py 为临时复算脚本（非生产路径）。
+- 未执行任何 git checkout/restore/clean/stash 或回滚动作。
+
+## 1. 门5 既有三段着色器零改动（硬证据）
+
+### 1.1 numstat
+  git diff --numstat HEAD = 93	0	include/CV/gpu/shaders/stereo_depth_shader.h
+  => 93 新增 / 0 删除。删除行为 0，物理上既有代码不可能被改写。
+
+### 1.2 hunk 清单
+  @@ -61,0 +62,9 @@
+  @@ -546,0 +556,84 @@ void main() {
+
+### 1.3 三段块 SHA256 逐字节比对（HEAD vs 工作树）
+  HEAD 三段块 (102..545, 444 行) SHA256 = 43-B3-C1-07-2B-E5-E6-A9-BA-60-FF-37-82-A0-95-24-45-5F-A6-E3-66-1C-FC-1F-10-7B-B3-1E-13-89-26-23
+  WORK 三段块 (111..554, 444 行) SHA256 = 43-B3-C1-07-2B-E5-E6-A9-BA-60-FF-37-82-A0-95-24-45-5F-A6-E3-66-1C-FC-1F-10-7B-B3-1E-13-89-26-23
+  逐字节相同 = True
+
+### 1.4 常量行号（HEAD vs 工作树）
+  HEAD :102  k_stereo_depth_glsl   WORK :111
+  HEAD :428  k_stereo_combine_glsl WORK :437
+  HEAD :500  k_stereo_ema_glsl     WORK :509
+  (新增)                          WORK :582  k_stereo_census_glsl
+  => 行号整体位移 +9（文件头 binding 说明块 9 行），三段内部无位移差。C9 成立。
+
+## 2. 门2 位序等价性：同源对照（不是独立参考实现）
+
+### 2.1 GLSL 侧实测代码（stereo_depth_shader.h census 段）
+  const int k_census_window = 7;  const int k_census_radius = 3;  const float k_unorm_scale = 255.0;
+  int center_v = int(imageLoad(src_image, coord).r * k_unorm_scale + 0.5);
+  int raw_index = (dy + k_census_radius) * k_census_window + (dx + k_census_radius);
+  if (raw_index == k_census_radius * k_census_window + k_census_radius) continue;
+  int ix = clamp(coord.x + dx, 0, width - 1);  int iy = clamp(coord.y + dy, 0, height - 1);
+  if (nb_v > center_v) { int bit = (raw_index < 24) ? raw_index : (raw_index - 1); ... }
+  imageStore(census_image, coord, uvec4(lo_bits, hi_bits, 0u, 0u));
+
+### 2.2 CPU 侧实测代码（tests/cv/test_cv_stereo_census.cpp:50-110）
+  constexpr int k_center_raw_index = k_census_radius * k_census_window + k_census_radius;  // = 24
+  int raw_index_to_bit(int raw_index) { return (raw_index < k_center_raw_index) ? raw_index : (raw_index - 1); }
+  int offset_to_bit(int dx, int dy) { const int raw_index = (dy + k_census_radius) * k_census_window + (dx + k_census_radius); ... }
+  const int ix = std::min(std::max(x + dx, 0), width - 1);
+  if (neighbor > center) { desc.lo |= (1u << bit); ... }
+
+### 2.3 判定：同构 = 同源对照
+  相同: raw 公式、中心特判、<24 原样/否则减 1 的映射、clamp 边界、32 位分界、严格大于判据。
+  不同: 字面量 24 vs 具名常量; 内联三元 vs 具名函数; clamp() vs std::min/std::max。
+  => 结构同构，属「同源对照实现」，不构成独立第二参考实现。
+
+### 2.4 削弱程度实证（build\q3_same_source_proof.py，独立于测试代码）
+  实验：把两侧位序同时替换为「邻域转置」(bit 由 raw_of(dy,dx) 决定)，重算 4 个纯 CPU 用例。
+  结果：bit_order_maps_each_offset / strict_greater_equal_yields_zero /
+        boundary_clamps_edges_not_zero_fill / ramp_pattern_matches_hand_derived_mask
+        => 全部仍 PASS。
+  => 若 GLSL 与 CPU 同时犯位序转置错，现有 11 个用例全绿也无法发现。
+
+### 2.5 位序判别力反证（build\q3_bitorder_check.py，独立重建）
+  raw->bit 对 48 个非中心偏移是 0..47 的双射: True
+  位序表: dy=-3:[0..6] dy=-2:[7..13] dy=-1:[14..20] dy=0:[21,22,23,C,24,25,26]
+          dy=+1:[27..33] dy=+2:[34..40] dy=+3:[41..47]
+  dx/dy 互换后 48 个偏移中 42 个位序号不同；渐变图 48x32 上邻域转置致 1504/1536 像素描述子不同。
+  => 位序若只在 GPU 侧单独写错必被抓；抓不到的是「两侧同时写错同一处」。
+
+## 3. 门3 边界 clamp + 0 填充反证（build\q3_zerofill_check.py 独立复算）
+  GLSL 用 clamp 复制边缘（stereo_depth_shader.h:621-622），无 0 填充分支。
+  3x3 图（中心 10 / 四周 200）：
+    clamp    : lo=FFFFFFFF hi=FFFF popcount=48
+    0 填充   : lo=E1870000 hi=0000 popcount=8
+    差异 40 位；0填充 popcount==8 与测试 :345 DEBUG_EXPECT_EQ(zero_fill_popcount, 8) 对应。
+  37x23 随机图：clamp 与 0 填充有 265/851 像素描述子不同。
+  => 反证可执行、可复现，不是纸面表。
+
+## 4. 门4 严格大于语义
+  GLSL: if (nb_v > center_v)  => 相等取 0。
+  测试直接构造 (:291-311)：中心 100；equal(1,0)=100；greater(-1,2)=101；less(0,-3)=99。
+  断言 popcount==1、greater 位 TRUE、equal 位 FALSE、less 位 FALSE。
+  => 相等取 0 有直接断言，非仅平坦图间接覆盖。
+
+## 5. 门8 规范核对读数
+
+### 5.1 §3.2 注释禁令（stereo_depth_shader.h 93 行新增，git diff -U0 提取）
+  新增行数 = 93
+  **           命中 = 0
+  反引号      命中 = 0
+  三反引号 ` 命中 = 0
+  emoji(码点区间扫描) 命中 = 0
+  非 ASCII 码点数 = 275
+  其中非中文符号: U+00D7 × x2; U+2014 — x2; U+2550 ═ x150; U+3001 、 x3; U+3002 。 x11; U+3010 【 x2; U+3011 】 x2; U+FF08 （ x24; U+FF09 ） x26; U+FF0C ， x42; U+FF1A ： x15; U+FF1B ； x7
+  §3.1 允许项：整行分隔线（═）明确允许；中英混写允许；全角标点允许。
+  => 禁令四项全 0 命中，合规。但实现轮「唯一非 ASCII 是 ×」不属实。
+  ═ 分隔线先例：HEAD stereo_depth_shader.h 已有 6 处；其他 9 个 shader 头各 4-10 处。
+
+### 5.2 §1.1 命名
+  通过: 新增变量/函数/结构体成员全蛇形；g_vacuous_case_count 符合 g_ 前缀；命名空间 CV::gpu::shaders 合规。
+  偏差1: 常量用 k_蛇形（k_census_window 等），§1.1 要求 k+大驼峰。
+         全仓 k_蛇形 611 处 vs kCamel 1770 处；CV/gpu/shaders 既有 4 个 GLSL 常量全 k_蛇形。
+         => 既有惯例延续，不阻断，但与 §1.1 字面冲突；实现轮自述「常量 k 前缀大驼峰」与实况不符。
+  偏差2: tests/cv/test_cv_stereo_census.cpp:404 class census_fixture 蛇形类名，违反「类大驼峰」。
+         先例：test_gl_bind_state.cpp:154 gl_bind_state_fixture / test_gl_device_lds.cpp:56 /
+               test_rhi_int_format.cpp:146 全为蛇形夹具 => 全仓测试夹具惯例，判轻微偏差。
+
+### 5.3 §4.4 debug::test
+  通过: DEBUG_TEST x4 (:248/:277/:319/:355) + DEBUG_TEST_F x7 (:535/:553/:565/:577/:589/:602/:615)；
+        断言全用 DEBUG_EXPECT_*；真空跑自描述 [Census 探针] 真空跑 N/7，实测 N=0。
+  偏差3: main(:628-635) 丢弃 init() 返回值，未显式取 runner_config 传 run_all_tests(config)。
+         先例全同: test_rhi_int_format.cpp:352-354 / test_gl_bind_state.cpp:400-402 / test_gl_device_lds.cpp:154-156。
+         test_runner.h:26 有无参重载 run_all_tests()（实现 test_runner.cpp:211），功能等价。
+
+### 5.4 §4.5 CTest 注册与输出路径
+  mylib_add_simple_test(test_cv_stereo_census CV debug_test message) 用法正确（第三参数为 DEPENDS 依赖名）。
+  产物 build\tests\Debug\cv\ 与 build\tests\Release\cv\ 符合 §4.5。
+  => 合规。
+
+### 5.5 §7 聚合目标
+  全仓 add_custom_target: tests/rhi:304 test_rhi、tests/ai:587、tests/ling_shu:322。
+  不存在 test_cv 聚合目标 => CV 分支无适用聚合目标（既有缺口，非 T3 引入）。
+  cmake --build build --target help 被 [BUILD-EXEC-GUARD] 拦截，未重试，改用静态 grep。
+
+## 6. GL_UNPACK_ALIGNMENT 缺陷裁定
+
+### 6.1 缺陷真实存在
+  include/rhi/opengl/gl_resources.h:328-352 gl_texture::upload_data：
+    glBindTexture -> glTexSubImage2D(:343-344, texture_2d) / glTexSubImage3D(:346-347, texture_3d)
+    -> glBindTexture(0) -> gl_bind_state_set。
+    全函数无 glPixelStorei，未设 GL_UNPACK_ALIGNMENT(默认 4) / GL_UNPACK_ROW_LENGTH。
+  => r8 宽度非 4 倍数时行尾按 4 字节补齐，行错位。缺陷成立。
+### 6.2 对称第二处
+  readback_pixels:355-370 未设 GL_PACK_ALIGNMENT(默认 4)。
+  本测试读回 r32g32_uint（8 B/像素，行宽 width*8 恒为 4 倍数）未受影响。
+### 6.3 测试侧规避正确性
+  tests/cv/test_cv_stereo_census.cpp:227-229
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1); tex->upload_data(gray.data()); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  设置与恢复之间无 return/分支/异常路径（upload_data 返回 void 且当前不抛）；恢复为默认 4，不跨用例泄漏。
+  => 规避写法正确。
+### 6.4 是否掩盖缺陷：会，且生产代码仍错
+  全仓 glPixelStorei 仅 test_cv_stereo_census.cpp:227/229 两处（grep include/src/tests）。
+  生产路径 src/CV/camera/stereo_camera.cpp:835-836 left_tex->upload_data(...) / right_tex->upload_data(...)
+  上传 r8_unorm（纹理创建 :1067-1072）无任何对齐设置 => 生产代码仍错。
+  缓解事实：D435i 常用宽 640/848/1280/424 均为 4 的倍数（640%4=0, 848%4=0, 1280%4=0, 424%4=0），
+           当前真机不触发；奇数宽（测试尺寸或未来 ROI 裁剪）必触发。
+### 6.5 处置裁定：属 RHI 独立任务，不在 T3 内修
+  理由:
+   (1) 缺陷位于 include/rhi/opengl/gl_resources.h，属 RHI 分支（T2 已验收同文件），跨分支修复污染 T3 改动面与归因；
+   (2) 修法需按 texture_format 计算行对齐，成对处理 GL_PACK_ALIGNMENT，覆盖 texture_3d 与 readback 对称路径，
+       属 RHI 行为变更，按 STANDARDS §4.1 须配 RHI 侧新测试；
+   (3) T3 已在测试侧正确规避并在注释(:212-216)指向 gl_resources.h 上传路径，信息已完整移交。
+  建议新任务: 「gl_texture::upload_data / readback_pixels 按格式设置 GL_UNPACK/PACK_ALIGNMENT
+              （含 texture_3d 与 r8 等非 4 字节对齐格式），配 r8 奇数宽往返测试」，
+              并把 stereo_camera.cpp:835-836 的 r8 上传纳入验收（当前无护栏）。
+
+## 7. 与实现轮自述不一致点
+  1. 「独立 CPU 参考实现」-> 实为同源对照（§2.3/§2.4 实证削弱）。
+  2. 「常量 k 前缀大驼峰」-> 实为 k_蛇形。
+  3. 「唯一非 ASCII 是数学乘号 ×」-> 不属实，另有 —、【】、═、全角标点与中文（均允许，不违规）。
+  4. main 未接 runner_config（自述未提，与全仓先例一致的字面偏差）。
+  5. 「约 630 行」-> 实测 635 行；「约 85 行 GLSL + 25 行注释」-> census 段实测 84 行。
+  6. 自述「既有三段一行未动」-> 核实为真，且更强（主匹配段亦未动，SHA256 全同）。
+  7. 自述 7001 像素/336048 位、真空跑 0/7、ctest 11 项 -> 逐项一致。
+
+## 8. 逐门裁定汇总
+  门1 逐位对拍复跑          : 通过
+  门2 位序等价性独立核验    : 有条件通过（同源对照，独立判据不足）
+  门3 边界 clamp + 0 填充反证: 通过
+  门4 严格大于语义          : 通过
+  门5 既有三段零改动(C9)    : 通过（93+/0-，SHA256 全同）
+  门6 回归                  : 通过（11/11 + depth_backproject Debug/Release 全绿）
+  门7 构建                  : 通过（Debug/Release exit 0）
+  门8 规范核对              : 有条件通过（3 处字面偏差：k_蛇形常量/蛇形夹具类/main 未接 runner_config）
+  门9 归因                  : 通过（T3 四路径清晰，混布路径已辨识）
+
+
+## 9. 复算脚本可复现性（第二次实跑，2026-12-06 20:5x）
+  说明：三个脚本均在 build\ 下，不引用 tests/ 的任何代码，位序与 clamp 语义从 GLSL/CPU 源码独立重建。
+
+  $ python build\q3_bitorder_check.py
+    offsets = 48
+    bit range = 0 .. 47 count = 48
+    bijective over 0..47 = True
+    raw->bit 表（中心 raw 24 被跳过）:
+      dy=-3:   0   1   2   3   4   5   6
+      dy=-2:   7   8   9  10  11  12  13
+      dy=-1:  14  15  16  17  18  19  20
+      dy=+0:  21  22  23   C  24  25  26
+      dy=+1:  27  28  29  30  31  32  33
+      dy=+2:  34  35  36  37  38  39  40
+      dy=+3:  41  42  43  44  45  46  47
+    dx/dy 互换后与 GLSL 位序不同 的偏移数 = 42 / 48
+    渐变图 48x32 邻域转置后描述子不同的像素数 = 1504 / 1536
+
+  $ python build\q3_zerofill_check.py
+    3x3 clamp    lo=FFFFFFFF hi=FFFF popcount=48
+    3x3 zerofill lo=E1870000 hi=0000 popcount=8
+    两者是否可区分(不同) = True   差异位数 = 40
+    0填充 popcount == 8 ? True
+    37x23 随机图 clamp vs 0填充 不同像素数 = 265 / 851
+
+  $ python build\q3_same_source_proof.py
+    === transpose = False ===
+       bit_order_maps_each_offset               PASS
+       strict_greater_equal_yields_zero         PASS
+       boundary_clamps_edges_not_zero_fill      PASS
+       ramp_pattern_matches_hand_derived_mask   PASS
+    === transpose = True ===
+       bit_order_maps_each_offset               PASS
+       strict_greater_equal_yields_zero         PASS
+       boundary_clamps_edges_not_zero_fill      PASS
+       ramp_pattern_matches_hand_derived_mask   PASS
+  => 两侧同犯位序转置错时 4 个纯 CPU 用例仍全绿，同源对照的验证强度削弱被实证；
+     同时位序本身对「仅 GPU 侧写错」有 42/48 偏移 + 1504/1536 像素的判别力。
+
+## 10. 门9 归因（基线快照逐条比对，2026-12-06 20:52）
+  基线: examples/Robot Control/logs/run7_q1_00_baseline_status.log（430 条脏改 + 5 行头信息）
+  当前: git status --porcelain = 436 条
+  增量（当前有、基线无）共 6 条，全部为日志文件:
+    + examples/Robot Control/logs/run7_env_00_gpu_topology_change.log   (环境会话)
+    + examples/Robot Control/logs/run7_q1_01_t1_lds_verdict.log         (T1 质量轮)
+    + examples/Robot Control/logs/run7_q2_01_t2_int_format_verdict.log  (T2 质量轮)
+    + examples/Robot Control/logs/run7_q3_01_build_and_rerun.log        (本轮)
+    + examples/Robot Control/logs/run7_q3_02_ctest_regression.log       (本轮)
+    + examples/Robot Control/logs/run7_q3_03_bitorder_samesource_and_spec.log (本轮)
+  减少（基线有、当前无）0 条（基线 5 行是头信息非路径条目）。
+  => 本轮只新增 3 个证据日志，未新增/删除任何代码路径条目。T3 未扩大改动面。
+
+  T3 相关路径（4 条，与基线一致，说明 T3 开工后已计入基线）:
+    M include/CV/gpu/shaders/stereo_depth_shader.h                 93+/0-
+    M docs/开发手册/cv/gpu/shaders/stereo_depth_shader.md          78+/11-
+    M tests/cv/CMakeLists.txt                                      18+/0-（其中 3 行为并行会话的 test_cv_stereo_depth）
+    ?? tests/cv/test_cv_stereo_census.cpp                          635 行
+  混布/非 T3 路径（基线里已存在，非 T3 引入）:
+    M include/rhi/types.h（T2）、M include/rhi/opengl/gl_device.h（T1/T2）、
+    M include/rhi/opengl/gl_resources.h（T2）、M tests/rhi/CMakeLists.txt（T2）
+    M src/CV/camera/stereo_camera.cpp（并行会话：depth-timing 打点 + normalize_disparity_sentinel）
+    M include/CV/camera/stereo_camera.h、M docs/开发手册/cv/camera/stereo_camera.md、
+    ?? include/CV/camera/stereo_depth_filter.h、?? tests/cv/test_cv_stereo_depth.cpp（并行会话：滤波专项）
+
+## 11. 门9 补充：glPixelStorei 全仓分布（支撑第 6 节裁定）
+  grep include/ src/ tests/ examples/ *.h/*.cpp 结果:
+    tests/cv/test_cv_stereo_census.cpp:227  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);   ← 本测试的规避
+    tests/cv/test_cv_stereo_census.cpp:229  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);   ← 恢复默认
+    examples/Robot Control/main.cpp:193     glPixelStorei(GL_PACK_ALIGNMENT, 1);     ← 另一处调用方规避，且未恢复
+  结论:
+    - include/rhi/ 下 0 处 => RHI 库内从未处理像素存储对齐，缺陷确凿。
+    - 生产路径 src/CV/camera/stereo_camera.cpp:835-836 left_tex->upload_data(...) /
+      right_tex->upload_data(...) 上传 r8_unorm 无任何对齐声明 => 生产代码仍错。
+    - 缺陷已出现「调用方各自打补丁」的扩散迹象（测试 + example 两处独立规避），
+      越晚在库内修复，补丁点越多。
+
+## 12. 检查点
+  C:\Users\QQ302\AppData\Local\Temp\dsh-checkpoints\s-bcdc0356df\T3-census-shader-质量轮.md

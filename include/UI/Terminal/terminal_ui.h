@@ -260,6 +260,9 @@ public:
     /// 无按键
     static constexpr int KEY_NONE = -1;
 
+    /// Ctrl+V 粘贴键码（翻译层产出，文本输入框消费；新键码按 k 前缀命名，KEY_* 为历史键码家族）
+    static constexpr int kPasteKey = 0x16;
+
     /**
      * @brief 检查是否有按键输入
      */
@@ -377,8 +380,10 @@ private:
     bool read_input_record_nowait(INPUT_RECORD& rec) {
 #ifdef _WIN32
         DWORD read = 0;
-        if (PeekConsoleInput(h_stdin_, &rec, 1, &read) && read > 0) {
-            ReadConsoleInput(h_stdin_, &rec, 1, &read);
+        // 显式 W 版：代码页恒 CP_UTF8（console.cpp set_console_utf8），A 版读取在 UTF-8
+        // 代码页下会被 conhost 转换/毒化，导致中文 IME 上屏记录读取卡死（R1）
+        if (PeekConsoleInputW(h_stdin_, &rec, 1, &read) && read > 0) {
+            ReadConsoleInputW(h_stdin_, &rec, 1, &read);
             return read > 0;
         }
 #else
@@ -393,7 +398,7 @@ private:
     bool read_input_record_blocking(INPUT_RECORD& rec) {
 #ifdef _WIN32
         DWORD read = 0;
-        return ReadConsoleInput(h_stdin_, &rec, 1, &read) && read > 0;
+        return ReadConsoleInputW(h_stdin_, &rec, 1, &read) && read > 0;
 #else
         (void)rec;
         return false;
@@ -402,14 +407,19 @@ private:
 
     /**
      * @brief 将 INPUT_RECORD 翻译为统一输入事件
+     *
+     * 暴露为 public 供单元测试构造 INPUT_RECORD 验证翻译链（纯函数，无副作用）。
      */
+public:
     static input_event translate_record(const INPUT_RECORD& rec) {
         input_event ev;
         if (rec.EventType == KEY_EVENT) {
             if (!rec.Event.KeyEvent.bKeyDown) return ev;  // 按键释放：忽略
             ev.type = input_event::kind::key;
-            ev.key = translate_key(rec.Event.KeyEvent.uChar.AsciiChar,
-                                   rec.Event.KeyEvent.wVirtualScanCode);
+            // 读 UnicodeChar：AsciiChar 只是 uChar 联合体的低字节，中文等非 ASCII 会被误当 ASCII
+            ev.key = translate_key(rec.Event.KeyEvent.uChar.UnicodeChar,
+                                   rec.Event.KeyEvent.wVirtualScanCode,
+                                   rec.Event.KeyEvent.dwControlKeyState);
             return ev;
         }
         if (rec.EventType == MOUSE_EVENT) {
@@ -441,6 +451,7 @@ private:
         return ev;  // 其他事件（窗口尺寸、菜单等）：忽略
     }
 
+private:
     /**
      * @brief 从按钮状态位提取按钮掩码（1=左 2=右 3=左右）
      */
@@ -452,10 +463,19 @@ private:
     }
 
     /**
-     * @brief 将 INPUT_RECORD 翻译为内部键码
+     * @brief 将按键记录翻译为内部键码
+     *
+     * 暴露为 public 供单元测试直接验证键码翻译（纯函数，无副作用）。
+     * @param unicode_char 按键字符（uChar.UnicodeChar；uChar 为联合体，AsciiChar 即其
+     *                      低字节，历史 ascii==0/0xE0 特殊键判定等价于本参数为 0）
+     * @param scan_code 虚拟扫描码（无字符键按扫描码映射方向键等）
+     * @param control_state 控制键状态位（识别 Ctrl+V 粘贴键）
+     * @return 可打印字符返回其码点；特殊键返回 0x0100 起键码；其余返回 0
      */
-    static int translate_key(char ascii, WORD scan_code) {
-        if (ascii == 0 || ascii == 0xE0) {
+public:
+    static int translate_key(WCHAR unicode_char, WORD scan_code, DWORD control_state) {
+        // 特殊键（方向键、Delete、Home 等）：无字符时按扫描码映射，键码域 0x0100 起保持不变
+        if (unicode_char == 0) {
             switch (scan_code) {
                 case 72: return 0x0100;  // ↑
                 case 80: return 0x0101;  // ↓
@@ -469,13 +489,19 @@ private:
                 default: return 0;
             }
         }
-        if (ascii == '\r' || ascii == '\b' || ascii == '\t' || ascii == '\n')
-            return ascii;
+        // Ctrl+V：产出粘贴键码 kPasteKey，由文本输入框消费（剪贴板仅粘贴进输入框，不做复制）
+        if ((control_state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0
+            && unicode_char == 0x16)
+            return kPasteKey;
+        if (unicode_char == L'\r' || unicode_char == L'\b' || unicode_char == L'\t'
+            || unicode_char == L'\n')
+            return unicode_char;
         // ESC（0x1b）必须显式返回，否则上层 ev.key == '\x1b' 判断永远不成立
-        if (ascii == '\x1b')
-            return ascii;
-        if (static_cast<unsigned char>(ascii) >= 32)
-            return ascii;
+        if (unicode_char == L'\x1b')
+            return unicode_char;
+        // 可打印字符：ASCII 与非 ASCII 码点统一放行（修复中文低字节被误当 ASCII 插入）
+        if (unicode_char >= 32)
+            return unicode_char;
         return 0;
     }
 

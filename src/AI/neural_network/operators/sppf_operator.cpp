@@ -2,9 +2,12 @@
 // 实现 SPPFOperator 的 setup、forward 和注册
 //
 // 实现要点：
-// - setup: 从 params 读取 in_channels, out_channels, mid_channels, kernel_size，构建子算子链
-//   - cv1: Conv2d(in→mid, 1×1) + BN + SiLU；cv2: Conv2d(mid×4→out, 1×1) + BN + SiLU
+// - setup: 从 params 读取 in_channels, out_channels, mid_channels, kernel_size, cv1_act，
+//   构建子算子链
+//   - cv1: Conv2d(in→mid, 1×1) + BN [+ SiLU]（cv1_act=false ⇒ 真不建 SiLU）；
+//     cv2: Conv2d(mid×4→out, 1×1) + BN + SiLU
 //   - mid_channels 缺省 = out_channels（保持旧行为，位级兼容）
+//   - cv1_act 缺省 true（与既有结构逐字节一致）；false 对应裸 Conv 导出形态
 // - forward: override CompositeOperator 的默认 forward，处理分支逻辑和 batch 维度
 //   - 统一 4D [N,C,H,W] 整批处理（Conv2d/BN/SiLU/MaxPool 原生支持 4D）
 //   - cv1 → x0; mp1(x0)→x1; mp2(x1)→x2; mp3(x2)→x3
@@ -52,6 +55,17 @@ size_t get_int_param(const OperatorConfig& config, const std::string& key, size_
         if (auto p = std::any_cast<float>(&it->second)) {
             return static_cast<size_t>(*p);
         }
+    } catch (...) {}
+    return default_val;
+}
+
+// T3：cv1_act 读取（照 c2f_operator.cpp 的 get_bool_param 写法；缺省 true）。
+bool get_bool_param(const OperatorConfig& config, const std::string& key, bool default_val) {
+    auto it = config.params.find(key);
+    if (it == config.params.end()) return default_val;
+    try {
+        if (auto p = std::any_cast<bool>(&it->second)) return *p;
+        if (auto p = std::any_cast<int>(&it->second)) return (*p) != 0;
     } catch (...) {}
     return default_val;
 }
@@ -113,6 +127,8 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
     mid_channels_ = static_cast<int>(get_int_param(config, "mid_channels",
                                                    static_cast<size_t>(out_channels_)));
     kernel_size_ = static_cast<int>(get_int_param(config, "kernel_size", 5));
+    // T3：cv1 的激活由 IR params 的 cv1_act 决定（缺省 true = 既有结构）。
+    cv1_act_ = get_bool_param(config, "cv1_act", true);
 
     if (in_channels_ <= 0 || out_channels_ <= 0) {
         return mylib::result<void>::failure(
@@ -130,7 +146,9 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
             "SPPFOperator::setup: kernel_size 必须为正数");
     }
 
-    // ── cv1: Conv2d(in_channels → mid_channels, 1×1) + BN + SiLU ──
+    // ── cv1: Conv2d(in_channels → mid_channels, 1×1) + BN [+ SiLU] ──
+    // cv1_act=false ⇒ 对应裸 Conv 形态（BN 已折进权重，前端补恒等 BN 四元组）：
+    // **真不建 cv1 的 silu 子算子**（也不加入子算子链），其余结构不变。
     OperatorConfig conv1_cfg;
     conv1_cfg.params["in_channels"] = in_channels_;
     conv1_cfg.params["out_channels"] = mid_channels_;
@@ -155,14 +173,20 @@ mylib::result<void> SPPFOperator::setup(const OperatorConfig& config) {
     cv1_bn_ = r.value();
     add_sub_operator(r.value());
 
-    OperatorConfig silu1_cfg;
-    r = create_sub("silu", silu1_cfg);
-    if (!r.ok()) {
-        return mylib::result<void>::failure(
-            r.error(), "SPPFOperator::setup: 创建 cv1 silu 失败: " + r.error_string());
+    if (cv1_act_) {
+        OperatorConfig silu1_cfg;
+        r = create_sub("silu", silu1_cfg);
+        if (!r.ok()) {
+            return mylib::result<void>::failure(
+                r.error(), "SPPFOperator::setup: 创建 cv1 silu 失败: " + r.error_string());
+        }
+        cv1_silu_ = r.value();
+        add_sub_operator(r.value());
+    } else {
+        // 裸 Conv 形态：cv1_silu_ 保持 nullptr，**不加入 subs_**（参数槽数不受影响：
+        // SiLU 无参数；权重槽仍为每个 conv 6 槽：conv w/b + BN γ/β + running μ/σ²）。
+        cv1_silu_.reset();
     }
-    cv1_silu_ = r.value();
-    add_sub_operator(r.value());
 
     // ── mp1, mp2, mp3: MaxPool2d(kernel_size, stride=1, padding=kernel_size/2) ──
     auto mp = std::make_shared<MaxPoolOperator>(static_cast<size_t>(kernel_size_), 1, static_cast<size_t>(kernel_size_ / 2));
@@ -250,16 +274,18 @@ mylib::result<Tensor> SPPFOperator::forward(const Tensor& input) {
             "SPPFOperator::forward: 输入须为 4D [N, C, H, W]");
     }
 
-    // ── cv1: Conv2d → BN → SiLU（整批 4D） → x0 [N, mid_channels, H, W] ──
+    // ── cv1: Conv2d → BN [→ SiLU]（整批 4D） → x0 [N, mid_channels, H, W] ──
     auto r = cv1_conv_->forward(input);
     if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
         "SPPFOperator::forward: cv1 conv 失败: " + r.error_string());
     r = cv1_bn_->forward(r.value());
     if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
         "SPPFOperator::forward: cv1 bn 失败: " + r.error_string());
-    r = cv1_silu_->forward(r.value());
-    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
-        "SPPFOperator::forward: cv1 silu 失败: " + r.error_string());
+    if (cv1_act_) {
+        r = cv1_silu_->forward(r.value());
+        if (!r.ok()) return mylib::result<Tensor>::failure(r.error(),
+            "SPPFOperator::forward: cv1 silu 失败: " + r.error_string());
+    }
     Tensor x0 = std::move(r.value());
 
     // ── 缓存 x0 供 backward 判定前向已完成 ──
@@ -356,9 +382,14 @@ mylib::result<Tensor> SPPFOperator::backward(const Tensor& grad_output) {
     if (add0.ok()) grad_x0 = std::move(add0.value());
 
     // 6. cv1 逆序 backward: grad_x0 → grad_input (4D)
-    r = cv1_silu_->backward(grad_x0);
-    if (!r.ok()) return mylib::result<Tensor>::failure(r.error(), "SPPF backward: cv1 silu");
-    g = std::move(r.value());
+    // 前向 cv1 = conv → bn [→ silu] ⇒ 反向按同一结构逆序（cv1_act=false 时无 silu 段）。
+    if (cv1_act_) {
+        r = cv1_silu_->backward(grad_x0);
+        if (!r.ok()) return mylib::result<Tensor>::failure(r.error(), "SPPF backward: cv1 silu");
+        g = std::move(r.value());
+    } else {
+        g = std::move(grad_x0);
+    }
     r = cv1_bn_->backward(g);
     if (!r.ok()) return mylib::result<Tensor>::failure(r.error(), "SPPF backward: cv1 bn");
     g = std::move(r.value());
@@ -469,17 +500,22 @@ mylib::result<gpu::ComputeOutput> SPPFOperator::forward_device(
     push_device(slice_op_.get());
     push_device(add_op_.get());
 
-    // ── cv1: conv → bn → silu → x0（GPU 驻留）──
+    // ── cv1: conv → bn [→ silu] → x0（GPU 驻留）──
     auto r0 = cv1_conv_->forward_device(in);
     if (!r0.ok()) return mylib::result<gpu::ComputeOutput>::failure(r0.error(),
         "SPPF GPU: cv1 conv 失败: " + r0.message());
     auto r1 = cv1_bn_->forward_device(gpu::ComputeInput::from_gpu(r0.value().gpu, r0.value().layout));
     if (!r1.ok()) return mylib::result<gpu::ComputeOutput>::failure(r1.error(),
         "SPPF GPU: cv1 bn 失败: " + r1.message());
-    auto x0 = cv1_silu_->forward_device(gpu::ComputeInput::from_gpu(r1.value().gpu, r1.value().layout));
-    if (!x0.ok()) return mylib::result<gpu::ComputeOutput>::failure(x0.error(),
-        "SPPF GPU: cv1 silu 失败: " + x0.message());
-    gpu_x0_ = x0.value();
+    if (cv1_act_) {
+        auto x0 = cv1_silu_->forward_device(gpu::ComputeInput::from_gpu(r1.value().gpu, r1.value().layout));
+        if (!x0.ok()) return mylib::result<gpu::ComputeOutput>::failure(x0.error(),
+            "SPPF GPU: cv1 silu 失败: " + x0.message());
+        gpu_x0_ = x0.value();
+    } else {
+        // cv1_act=false：cv1 的最后一个子算子是 BN ⇒ 直接驻留其输出（不调 silu）。
+        gpu_x0_ = r1.value();
+    }
 
     // ── mp1→x1, mp2→x2, mp3→x3（GPU 驻留，链式共享）──
     auto x1 = mp1_->forward_device(gpu::ComputeInput::from_gpu(gpu_x0_.gpu, gpu_x0_.layout));
@@ -626,10 +662,14 @@ mylib::result<gpu::GpuTensor> SPPFOperator::backward_gpu_tensor(
     }
 
     // 4. cv1 逆序 backward → grad_input [B, in_channels, H, W]
-    // 同 cv2：前向 cv1 = conv → bn → silu ⇒ 反向 silu → bn → conv。
+    // 同 cv2：前向 cv1 = conv → bn [→ silu] ⇒ 反向按同一结构逆序；
+    // cv1_act=false 时链上**没有** silu 段（cv1_silu_ 为 nullptr，不得入链）。
     gpu::GpuTensor gc = grad_x[0].share_buffer();
     {
-        std::shared_ptr<OperatorBase> cv1_chain[] = {cv1_silu_, cv1_bn_, cv1_conv_};
+        std::vector<std::shared_ptr<OperatorBase>> cv1_chain;
+        if (cv1_act_ && cv1_silu_) cv1_chain.push_back(cv1_silu_);
+        cv1_chain.push_back(cv1_bn_);
+        cv1_chain.push_back(cv1_conv_);
         for (auto& sub : cv1_chain) {
             auto* gop = dynamic_cast<gpu::GpuOperator*>(sub.get());
             if (!gop) return mylib::result<gpu::GpuTensor>::failure(

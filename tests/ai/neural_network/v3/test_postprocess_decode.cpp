@@ -429,6 +429,113 @@ DEBUG_TEST(postprocess_decode, decode_is_reproducible) {
     std::cout << "[decode] reproducible json bytes=" << j0.size() << std::endl;
 }
 
+// ── 11) ★ T13-C C-2：det 子集视图（raw 有 kpt 段、head 无 kpt 通道 ⇒ 只解框） ──
+// 该助手是纯结构化的（不改算子数值）：按 decode.h「det 行在前」的既有约定把 values 截到
+// (4+nc)*anchors，并把 kpt_channels 归零。这里验证：
+//   ① 截断前：det-only head 上 check_raw_prediction 必报 V3P1001（前提成立，才有兜底需求）；
+//   ② 截断后：rows()/values 长度 == (4+nc)*anchors、check_raw_prediction 通过（无 V3P1001）；
+//   ③ det 段（box/cls 行）逐位等于截断前的前 (4+nc) 行，且解码出的框与 det 段一致；
+//   ④ needs_det_only_fallback 的门：只对「raw 有 kpt、head 无 kpt」为真；
+//   ⑤ OnceNotice 只放行第一次（demo 靠它保证 WARN 在本运行只出现一次）。
+DEBUG_TEST(postprocess_decode, det_subset_view_drops_kpt_segment) {
+    const std::int64_t nc = 4;
+    const std::int64_t kpt = 9;   // 3 点 × 3
+    const std::int64_t anchors = 3;
+    PredBuilder p(nc, kpt, anchors);
+    p.box(0, 80, 80, 60, 60);
+    p.box(1, 240, 240, 60, 60);
+    p.box(2, 600, 600, 60, 60);
+    one_hot(p, 0, 1, 0.90);
+    one_hot(p, 1, 2, 0.75);
+    one_hot(p, 2, 0, 0.95);
+    p.kpt_at(0, 0, 70.0, 90.0, 0.8);
+    p.kpt_at(1, 3, 230.0, 250.0, 0.7);
+    p.kpt_at(2, 6, 590.0, 610.0, 0.6);
+    const auto raw = p.build();
+
+    // det-only head（kind="det"、class_species 全 -1、无 species ⇒ kpt_channels == 0）
+    AI::neural_network::v3::HeadSpec det_spec;
+    det_spec.kind = "det";
+    det_spec.branch_node = "head_det";
+    det_spec.num_classes = nc;
+    det_spec.reg_max = 16;
+    det_spec.class_species.assign(static_cast<std::size_t>(nc), -1);  // 无物种 ⇒ 无 kpt 通道
+    const auto det_head = pp::make_head_binding(det_spec);
+    DEBUG_ASSERT_TRUE(det_head.ok());
+    DEBUG_EXPECT_EQ(det_head.value().kpt_channels, std::int64_t{0});
+
+    // ① 前提：raw 带 kpt 段而 head 无 kpt 通道 ⇒ 原本结构上必然被拒（V3P1001）
+    DEBUG_EXPECT_TRUE(pp::needs_det_only_fallback(raw, det_head.value()));
+    const auto before = pp::check_raw_prediction(raw, det_head.value());
+    DEBUG_EXPECT_FALSE(before.ok());
+    if (!before.ok()) {
+        std::cout << "[decode] det-subset before: " << before.message() << std::endl;
+        DEBUG_EXPECT_TRUE(before.message().find("V3P1001") != std::string::npos);
+    }
+
+    // ② 截断：kpt_channels=0、values 恰好 (4+nc)*anchors
+    const pp::RawPrediction det = pp::det_only_view(raw);
+    DEBUG_EXPECT_EQ(det.nc, nc);
+    DEBUG_EXPECT_EQ(det.kpt_channels, std::int64_t{0});
+    DEBUG_EXPECT_EQ(det.anchors, anchors);
+    DEBUG_EXPECT_EQ(det.rows(), std::int64_t{4 + nc});
+    DEBUG_EXPECT_EQ(det.values.size(),
+                    static_cast<std::size_t>((4 + nc) * anchors));
+    // 几何/布局字段原样保留（截断只动 kpt 段）
+    DEBUG_EXPECT_FLOAT_EQ(det.letterbox_ratio, raw.letterbox_ratio, 1e-12);
+    DEBUG_EXPECT_EQ(det.image_hw[0], raw.image_hw[0]);
+    DEBUG_EXPECT_EQ(det.image_hw[1], raw.image_hw[1]);
+    DEBUG_EXPECT_FALSE(pp::needs_det_only_fallback(det, det_head.value()));
+    const auto after = pp::check_raw_prediction(det, det_head.value());
+    DEBUG_ASSERT_TRUE(after.ok());
+
+    // ③ det 段逐位一致（box 与类别分数都取截断前的前 (4+nc) 行）
+    int mismatched = 0;
+    for (std::int64_t row = 0; row < 4 + nc; ++row) {
+        for (std::int64_t a = 0; a < anchors; ++a) {
+            if (det.values[static_cast<std::size_t>(row * anchors + a)] !=
+                raw.values[static_cast<std::size_t>(row * anchors + a)]) {
+                ++mismatched;
+            }
+        }
+    }
+    DEBUG_EXPECT_EQ(mismatched, 0);
+
+    // 用 det 子集视图解码：框与「直接按 det 段解」一致、且不带任何关键点
+    const auto d_det = pp::decode_detections(det, det_head.value(),
+                                             pp::PostprocessConfig{}.nms);
+    const auto d_raw_det = pp::decode_detections(
+        pp::det_only_view(raw), det_head.value(), pp::PostprocessConfig{}.nms);
+    DEBUG_EXPECT_EQ(d_det.size(), d_raw_det.size());
+    DEBUG_EXPECT_EQ(d_det.size(), static_cast<std::size_t>(3));
+    for (std::size_t i = 0; i < d_det.size() && i < d_raw_det.size(); ++i) {
+        DEBUG_EXPECT_EQ(d_det[i].anchor_index, d_raw_det[i].anchor_index);
+        for (int k = 0; k < 4; ++k) DEBUG_EXPECT_EQ(d_det[i].bbox[k], d_raw_det[i].bbox[k]);
+    }
+    // Detection 结构本身不含关键点字段（det-only 解码的结构性保证），无需逐条断言
+
+    // ④ 门的反例：正常多任务 head（kpt 通道 9）不触发兜底；det raw 也不触发
+    const auto kpt_head = pp::make_head_binding(real_spec());
+    DEBUG_ASSERT_TRUE(kpt_head.ok());
+    DEBUG_EXPECT_FALSE(pp::needs_det_only_fallback(raw, kpt_head.value()));
+    PredBuilder pd(nc, 0, anchors);
+    pd.box(0, 80, 80, 60, 60);
+    const auto raw_det = pd.build();
+    DEBUG_EXPECT_FALSE(pp::needs_det_only_fallback(raw_det, det_head.value()));
+
+    // ⑤ 提示门：第一次 true，之后 false；reset 后可再放行一次
+    pp::OnceNotice notice;
+    DEBUG_EXPECT_TRUE(notice.first());
+    DEBUG_EXPECT_FALSE(notice.first());
+    DEBUG_EXPECT_FALSE(notice.first());
+    notice.reset();
+    DEBUG_EXPECT_TRUE(notice.first());
+    std::cout << "[decode] det-subset: raw_rows=" << raw.rows()
+              << " det_rows=" << det.rows()
+              << " det_values=" << det.values.size() << " mismatched=" << mismatched
+              << std::endl;
+}
+
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);
     return debug::test::run_all_tests();

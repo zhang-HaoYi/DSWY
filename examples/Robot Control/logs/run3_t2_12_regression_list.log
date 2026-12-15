@@ -1,0 +1,15 @@
+命令: & "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\rocore.exe" --list
+退出码: 0
+时间: 2026-12-03T21:39:27.6482951+08:00
+口径: T2 C4回归——--list 恰 3 包名（字典序）exit 0，与 T1 口径一致（临时测试包已清理）
+---- 运行前进程清单 ----
+(empty)
+---- 输出 ----
+[21844] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+ext_node_demo
+python_sidecar
+sim_robot_node
+[21844] [32m|INF|[37m<uid_manager> 析构
+[0m
+---- 运行后进程清单（+2s）----
+(empty)

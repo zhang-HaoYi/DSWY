@@ -1,0 +1,22 @@
+命令: rocore.exe --help ext_node_demo
+退出码: 0
+时间: 2026-12-03T22:00:10.6308225+08:00
+口径: 质量轮门2复跑——--help ext_node_demo 转发 exe entry
+---- 运行前进程清单 ----
+(empty)
+---- 输出 ----
+[38024] [32m|INF|[37m<Language> 语言管理器初始化完成，默认语言：中文
+[22:00:08.409] [INF] --help 转发 [ext_node_demo]: "E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\ext_node_demo\ext_node_demo.exe" --help  cwd=E:\文档\work_space\C++\My_lib\build\bin\Debug\Robot Control\package\ext_node_demo
+ext_node_demo（外部第三方节点接入验收物）用法
+用法: ext_node_demo.exe [--help] [--duration <秒>] [--name <节点名>] [--interval <ms>]
+
+参数:
+  --help              打印本用法后退出（退出码 0）
+  --duration <秒>     到时自动退出（0 = 直到收到 shutdown 话题）
+  --name <节点名>     默认 ext_node_demo
+  --interval <ms>     hello 发布间隔（默认 1000，下限 50）
+  未知参数: 忽略（保持既有行为不变）
+[38024] [32m|INF|[37m<uid_manager> 析构
+[0m
+---- 运行后进程清单（+2s）----
+(empty)
