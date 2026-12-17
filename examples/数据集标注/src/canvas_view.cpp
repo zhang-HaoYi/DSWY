@@ -401,7 +401,7 @@ void canvas_view::place_point(int box_idx, float ix, float iy) {
         if (on_message_)
             on_message_(std::string("已为「") + proj_->label_name(bx.label_id) + "」添加" +
                         (attach ? "附属关键点" : "普通关键点") + "·" + kind_name +
-                        (attach ? "（跟随框，coco-pose-json 用，右键可切换/删除）"
+                        (attach ? "（跟随框，DSWY 用，右键可切换/删除）"
                                 : "（不限数量，右键可切换/删除）"));
     }
     notify_change();
@@ -468,8 +468,8 @@ void canvas_view::toggle_point_role(int box_idx, int pt_idx) {
                                                     : anno::point_role::attached;
     if (on_message_)
         on_message_(p.role == anno::point_role::attached
-                        ? "命中点已转为附属关键点（coco-pose-json 跟随点）"
-                        : "命中点已转为普通关键点（coco-pose 不再使用该点）");
+                        ? "命中点已转为附属关键点（DSWY 跟随点）"
+                        : "命中点已转为普通关键点（DSWY 不再使用该点）");
     notify_change();
 }
 

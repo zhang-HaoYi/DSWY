@@ -126,6 +126,13 @@ public:
     // 已有同名记录保留标注。成功后 image_dir = dir。
     bool load_image_dir(const std::string& dir, std::string* err = nullptr);
 
+    // 按 image_dir 增量补扫磁盘上标注文件未登记的图片与视频：
+    // 目录存在但 images[] 无对应条目的文件，新建空 boxes 的 image_record 追加进列表；
+    // 已匹配条目（精确 file 或 basename）不动其标注。视频作为普通待标注条目进入 images[]，
+    // 与 videos[]/帧条目共存：本函数不写 videos[]、不设 is_frame，仅让新视频文件可见。
+    // 返回本次新增条目数。重复调用不会重复添加。
+    int rescan_image_dir();
+
     // 追加指定图片文件（绝对路径，可来自多个目录）；
     // image_dir 为空时取第一张所在目录。
     bool add_image_files(const std::vector<std::string>& files, std::string* err = nullptr);

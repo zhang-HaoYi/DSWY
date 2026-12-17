@@ -542,7 +542,7 @@ void app::build_start_overlay() {
     start_ov_.widgets.push_back(start_hint_);
 
     start_hint2_ = sc.add_control_model<label>();
-    start_hint2_->set_text("支持 jpg / png / bmp / webp；标注自动保存，可导入/导出 COCO-Pose JSON");
+    start_hint2_->set_text("支持 jpg / png / bmp / webp；标注自动保存，可导入/导出 DSWY");
     start_hint2_->set_font_size(11);
     start_hint2_->set_text_color(color::from_hex(theme::text_3));
     start_hint2_->set_background_color(color(0, 0, 0, 0));
@@ -600,7 +600,7 @@ void app::build_menu_overlay() {
     const item items[] = {
         {"打开图片文件夹", [this] { open_folder(); }},
         {"选择图片文件", [this] { open_image_files(); }},
-        {"打开数据集（COCO-Pose）", [this] { open_dataset(); }},
+        {"打开数据集（DSWY）", [this] { open_dataset(); }},
         {"编辑标签", [this] { open_label_dialog(false); }},
         {"导入标注", [this] { import_annotations(); }},
         {"导出标注", [this] { open_export_dialog(); }},
@@ -788,7 +788,7 @@ void app::build_export_dialog() {
     // coco-pose v 映射反转：默认准确=1/遮挡=2（当前框架约定），勾选后=准确2/遮挡1
     export_v_invert_check_ = sc.add_control_model<checkbox>();
     export_v_invert_check_->set_text(
-        "COCO-Pose v 映射反转（默认：准确点=1、遮挡点=2；勾选：准确点=2、遮挡点=1）");
+        "DSWY v 映射反转（默认：准确点=1、遮挡点=2；勾选：准确点=2、遮挡点=1）");
     export_v_invert_check_->set_checked(false);
     export_ov_.widgets.push_back(export_v_invert_check_);
 
@@ -957,7 +957,7 @@ void app::activate_point_tool() {
     set_status(std::string("工具：点标注（") + (attach ? "附属关键点·" : "普通关键点·") +
                (canvas_.tool_point_kind() == anno::point_kind::accurate ? "准确点，"
                                                                         : "遮挡点，") +
-               (attach ? "跟随框，每框 1 个，coco-pose-json 用）"
+               (attach ? "跟随框，每框 1 个，DSWY 用）"
                        : "不限数量，YOLO 语义，导出待定）"));
 }
 
@@ -1120,6 +1120,8 @@ void app::load_folder(const std::string& dir) {
         set_status("打开失败: " + err);
         return;
     }
+    // 打开文件夹后补扫：load_image_dir 已收录图片，这里把目录内新增视频也补进列表。
+    proj_.rescan_image_dir();
     // 已有标注则合并载入：优先 res/temp 工作文件，回退旧位置 <image_dir>/annotations.json
     anno::project tmp;
     bool loaded = tmp.load(proj_.working_file(), nullptr);
@@ -1233,7 +1235,7 @@ void app::open_dataset() {
 bool app::open_dataset_file(const std::string& path) {
     auto* imp = anno::imp::registry::get().sniff(path);
     if (!imp) {
-        set_status("无法识别的数据集格式（当前支持 COCO-Pose JSON）");
+        set_status("无法识别的数据集格式（当前支持 DSWY）");
         return false;
     }
     anno::project tmp;
@@ -1253,6 +1255,8 @@ bool app::open_dataset_file(const std::string& path) {
     proj_ = std::move(tmp);
     // 裁定 A：源路径保持被打开的原始 instances.json，保存原地写回该文件本身。
     // 改名仅指协议/称呼命名，不改写磁盘文件名或扩展名。
+    // 打开后按 image_dir 增量补扫磁盘：目录新增的图片与视频补入列表（空标注=浅灰）。
+    proj_.rescan_image_dir();
     current_label_ = proj_.labels.empty() ? -1 : proj_.labels[0].id;
     proj_name_input_->set_text(proj_.name);
     canvas_.set_project(&proj_);
@@ -1344,6 +1348,8 @@ void app::import_annotations() {
             ++merged;
         }
     }
+    // 导入后同样补扫磁盘：目录新增的图片/视频不因 import 的跳过逻辑而漏掉。
+    proj_.rescan_image_dir();
     refresh_image_list();
     refresh_label_list();
     refresh_box_list();

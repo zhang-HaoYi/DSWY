@@ -289,3 +289,8 @@ target_link_libraries(benchmark_terminal
 # 覆盖：可见列表 DFS/展开折叠、回声安全（set_row_value 不触发回调）、
 #       底部按钮组使能联动、remove_row 递归删除
 mylib_add_simple_test(test_property_grid ui_core debug_test message)
+
+# T6 反哺：scroll_list 通用滚动条拖动与命中单元测试
+# 覆盖：mouse_motion 拖动真实更新 offset、滑块/轨道命中判定、clamp 边界、
+#       指针移出控件仍继续拖动、内容不足一屏不命中滚条
+mylib_add_simple_test(test_scroll_list_scrollbar ui_core debug_test message)

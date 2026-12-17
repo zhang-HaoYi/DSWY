@@ -198,6 +198,20 @@ public:
         auto* m = e.mouse();
         if (!m) return false;
 
+        // 拖动优先（全局最高优先级，指针移出控件范围也应继续更新）
+        if (e.type == ui_event_type::mouse_button_up && is_dragging_scrollbar_) {
+            is_dragging_scrollbar_ = false;
+            return true;
+        }
+
+        if (e.type == ui_event_type::mouse_motion && is_dragging_scrollbar_) {
+            int delta = m->y - scrollbar_drag_start_y_;
+            scroll_offset_ = std::clamp(
+                scrollbar_drag_start_offset_ + delta,
+                0, get_max_scroll());
+            return true;
+        }
+
         if (!bounds_.contains(m->x, m->y)) {
             hovered_index_ = -1;
             return false;
@@ -205,8 +219,7 @@ public:
 
         if (e.type == ui_event_type::mouse_wheel) {
             int delta = m->wheel_y * item_height_;
-            int max_scroll = (std::max)(0, static_cast<int>(items_.size()) * item_height_ - bounds_.height);
-            scroll_offset_ = std::clamp(scroll_offset_ - delta, 0, max_scroll);
+            scroll_offset_ = std::clamp(scroll_offset_ - delta, 0, get_max_scroll());
             return true;
         }
 
@@ -216,7 +229,13 @@ public:
         }
 
         if (e.type == ui_event_type::mouse_button_down) {
-            if (is_scrollbar_area(m->x)) {
+            if (is_scrollbar_area(m->x, m->y)) {
+                int thumb_y = 0;
+                int thumb_h = 0;
+                get_scrollbar_thumb(thumb_y, thumb_h);
+                if (m->y < thumb_y || m->y >= thumb_y + thumb_h) {
+                    page_jump_scrollbar(m->y < thumb_y ? -1 : 1);
+                }
                 is_dragging_scrollbar_ = true;
                 scrollbar_drag_start_y_ = m->y;
                 scrollbar_drag_start_offset_ = scroll_offset_;
@@ -234,10 +253,6 @@ public:
             return true;
         }
 
-        if (e.type == ui_event_type::mouse_button_up) {
-            is_dragging_scrollbar_ = false;
-        }
-
         return false;
     }
 
@@ -248,6 +263,9 @@ public:
     void set_icon_color(const color& c) { icon_color_ = c; }
 
 private:
+    static constexpr int kScrollbarWidth = 10;
+    static constexpr int kScrollbarMinThumbHeight = 20;
+
     std::vector<list_item> items_;
     int item_height_ = 28;
     int scroll_offset_ = 0;
@@ -284,9 +302,31 @@ private:
         return -1;
     }
 
-    bool is_scrollbar_area(int mouse_x) const {
-        int scrollbar_x = bounds_.x + bounds_.width - 12;
-        return mouse_x >= scrollbar_x && mouse_x <= bounds_.x + bounds_.width;
+    bool is_scrollbar_area(int mouse_x, int mouse_y) const {
+        if (static_cast<int>(items_.size()) * item_height_ <= bounds_.height) {
+            return false;
+        }
+        int scrollbar_x = bounds_.x + bounds_.width - kScrollbarWidth;
+        return mouse_x >= scrollbar_x && mouse_x <= bounds_.x + bounds_.width
+            && mouse_y >= bounds_.y && mouse_y <= bounds_.y + bounds_.height;
+    }
+
+    int get_max_scroll() const {
+        return (std::max)(0, static_cast<int>(items_.size()) * item_height_ - bounds_.height);
+    }
+
+    void get_scrollbar_thumb(int& thumb_y, int& thumb_h) const {
+        int content_height = static_cast<int>(items_.size()) * item_height_;
+        int track_h = bounds_.height;
+        thumb_h = (std::max)(kScrollbarMinThumbHeight, track_h * track_h / (std::max)(1, content_height));
+        int max_scroll = get_max_scroll();
+        thumb_y = bounds_.y + (max_scroll > 0
+            ? (track_h - thumb_h) * scroll_offset_ / max_scroll
+            : 0);
+    }
+
+    void page_jump_scrollbar(int direction) {
+        scroll_offset_ = std::clamp(scroll_offset_ + direction * bounds_.height, 0, get_max_scroll());
     }
 
     void render_scrollbar(ui_renderer* renderer) {
@@ -294,15 +334,15 @@ private:
         int content_height = static_cast<int>(items_.size()) * item_height_;
         if (content_height <= bounds_.height) return;
 
-        int scrollbar_track_h = bounds_.height;
-        int scrollbar_thumb_h = (std::max)(20, scrollbar_track_h * bounds_.height / content_height);
-        int max_scroll = content_height - bounds_.height;
-        int scrollbar_thumb_y = bounds_.y + (scrollbar_track_h - scrollbar_thumb_h) * scroll_offset_ / (std::max)(1, max_scroll);
+        int scrollbar_x = bounds_.x + bounds_.width - kScrollbarWidth;
+        int thumb_y = 0;
+        int thumb_h = 0;
+        get_scrollbar_thumb(thumb_y, thumb_h);
 
-        rect track_rect(bounds_.x + bounds_.width - 8, bounds_.y, 4, scrollbar_track_h);
+        rect track_rect(scrollbar_x, bounds_.y, kScrollbarWidth, bounds_.height);
         renderer->draw_rect(track_rect, pal.outline_variant, color::transparent(), 0);
 
-        rect thumb_rect(bounds_.x + bounds_.width - 8, scrollbar_thumb_y, 4, scrollbar_thumb_h);
+        rect thumb_rect(scrollbar_x, thumb_y, kScrollbarWidth, thumb_h);
         renderer->draw_rect(thumb_rect, pal.outline, color::transparent(), 0);
     }
 };

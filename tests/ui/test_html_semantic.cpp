@@ -18,6 +18,11 @@
 // （create_js_context 在未启用时返回 null 上下文，值绑定将求值为空串）。
 // ============================================================================
 
+// 本测试自带 main，include 链经 UI/Window/control/model.h 引入 text_input.h →
+// <SDL2/SDL.h> 会把 main 重命名为 SDL_main；本目标未链接 SDL2main。沿用
+// test_property_grid.cpp 的配方，先声明 SDL_MAIN_HANDLED 保留原生 main 入口。
+#define SDL_MAIN_HANDLED
+
 #include <debug/test.hpp>
 
 #include <atomic>

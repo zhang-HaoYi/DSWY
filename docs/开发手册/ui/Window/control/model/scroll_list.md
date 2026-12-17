@@ -3,6 +3,7 @@
 > 模块文件：`include/UI/Window/control/model/scroll_list.h`（声明与实现同文件，全部内联）
 > 职责：提供带滚动条的竖向列表控件 scroll_list，支持选中、hover、图标色块与副标题
 > 交叉链接：[base.md §4](../base.md)、[theme.md §4](../../theme.md)
+> 验收测试：[tests/ui/test_scroll_list_scrollbar.cpp](../../../../../tests/ui/test_scroll_list_scrollbar.cpp)（T6 反哺：拖动、命中、clamp 边界）
 
 - [1 模块定位](#1-模块定位)
 - [2 引入方式与依赖](#2-引入方式与依赖)
@@ -76,9 +77,11 @@ scroll_list 渲染一个可滚动的竖向列表，每行包含主文字、可�
 
 ## 5 行为详解
 
-渲染先画整块背景（surface_variant 填充、outline_variant 描边），随后 push_scissor 裁剪到 bounds_ 内逐行绘制。可见行范围由 start_idx = scroll_offset_ / item_height_ 与 pixel_offset = scroll_offset_ % item_height_ 推出，行 y 坐标扣除 pixel_offset 实现像素级滚动。行背景优先级为：选中（含 items_[i].selected 或 i 等于 selected_index_）取 primary_container 并带 alpha 120，hover 取 surface_variant 并带 alpha 80，否则取 list_item::bg_color。图标只是一块 14x14 的 icon_color 实心矩形。主文字基线在有字体时按 (行高 + ascent - descent) / 2 垂直居中，副标题画在行中部偏下，颜色 on_surface_variant。滚动条在内容高度超过可视高度时绘制，轨道宽 4 像素位于右边缘内侧 8 像素处，滑块高度不小于 20 像素。
+渲染先画整块背景（surface_variant 填充、outline_variant 描边），随后 push_scissor 裁剪到 bounds_ 内逐行绘制。可见行范围由 start_idx = scroll_offset_ / item_height_ 与 pixel_offset = scroll_offset_ % item_height_ 推出，行 y 坐标扣除 pixel_offset 实现像素级滚动。行背景优先级为：选中（含 items_[i].selected 或 i 等于 selected_index_）取 primary_container 并带 alpha 120，hover 取 surface_variant 并带 alpha 80，否则取 list_item::bg_color。图标只是一块 14x14 的 icon_color 实心矩形。主文字基线在有字体时按 (行高 + ascent - descent) / 2 垂直居中，副标题画在行中部偏下，颜色 on_surface_variant。
 
-事件处理要求鼠标先落在 bounds_ 内，否则清空 hovered_index_ 并返回 false。滚轮事件按 wheel_y * item_height_ 移动像素滚动并 clamp，返回 true。移动事件更新 hovered_index_ 并返回 true。按下事件先判断是否落在滚动条热区（bounds 右侧 12 像素带），是则记录拖拽起点并返回 true；否则命中行时，enabled 的行调用 select_item 单选并触发 on_select 回调，任何命中都返回 true。抬起事件结束滚动条拖拽。select_item 会清掉上一个选中行的 selected 标志再写入新行。
+滚动条几何（内容高度超过可视高度时才出现）：轨道宽 10 像素，紧贴 bounds 右边缘（x 从 right-10 到 right），绘制区与命中区完全一致。滑块高度 thumb_h = max(20, track_h * track_h / content_height)，滑块 y 由 scroll_offset_ 在 [0, max_scroll] 的比例线性映射到轨道剩余空间。绘制色沿用调色板：轨道 outline_variant，滑块 outline。
+
+事件处理采用「拖动优先」：先处理滚动条拖动相关的抬起与移动，再判 bounds_ 内命中。鼠标抬起若正在拖动，结束拖动并返回 true；鼠标移动若正在拖动，按 delta = 当前 y - 按下时记录的 y 计算 scroll_offset_ = clamp(起始 offset + delta, 0, max_scroll)，指针移出控件范围仍持续更新，返回 true。非拖动状态下，鼠标需先落在 bounds_ 内，否则清空 hovered_index_ 并返回 false。滚轮事件按 wheel_y * item_height_ 移动像素滚动并 clamp，返回 true；普通移动更新 hovered_index_ 并返回 true。按下事件先判断是否落在滚动条热区（bounds 右侧 10 像素带，且内容超一屏）：若按在滑块上则进入拖动；若按在轨道空白处则先按方向翻一页（一个可视高度）再进入拖动；两种情况都记录起始 y 与起始 offset 并返回 true。否则命中行时，enabled 的行调用 select_item 单选并触发 on_select 回调。select_item 会清掉上一个选中行的 selected 标志再写入新行。
 
 > ⚠️ set_on_double_click 注册的 on_double_click_ 在整个源文件中没有任何调用点，handle_event 不做双击检测。该接口是预留位，当前不会触发回调。
 
@@ -128,3 +131,6 @@ list.render(renderer);
 
 **get_item 会检查越界吗？**
 不会。get_item 直接按索引取 vector 元素，越界是未定义行为，调用方先用 get_item_count 判断。
+
+**滚动条怎么拖？点轨道会怎样？**
+在右侧 10 像素滚动条带内按下滑块即可拖动，鼠标移动实时改变可见内容；按在滑块上方的轨道空白处向上翻一页，按在下方的轨道空白处向下翻一页，随后可继续拖动。拖动时指针移出列表仍生效，抬起结束拖动。内容不足一屏时不显示滚动条，也不响应滚动条命中。

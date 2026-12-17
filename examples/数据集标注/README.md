@@ -9,7 +9,9 @@
 
 ## 功能
 
-- **图片集导入**：打开文件夹批量扫描（jpg / png / bmp / webp / tiff），或选择多个图片文件
+- **图片集导入**：打开文件夹批量扫描（jpg / png / bmp / webp / tiff），或选择多个图片文件；
+  打开数据集或导入标注后按 image_dir 增量补扫磁盘新增项：目录内未登记的图片与视频补入左侧
+  图像列表，显示浅灰（未标注），已在标注文件登记的图片保留原标注、不重复添加
 - **标注绘制**：画布内拖拽绘制矩形框；点击选中、拖拽移动、8 个控制点缩放
 - **框类型**：普通框可打点，保护框（保护作物）用虚线边框标识、禁止打点；右键菜单可互相转换
 - **关键点**：点工具下点击普通框内任意位置打点。点的类型是两维正交的：归属分附属点、
@@ -32,7 +34,8 @@
   「导入标注」按文件名合并标注框
 - **视频支持**：videos[] 登记视频元数据，images[] 帧条目带 video_id + frame_index，
   帧看作图片复用标注逻辑，支持多视频混合；库内无逐帧解码 API，协议字段落地即可，
-  真实解码依赖外部媒体层（ffmpeg CLI），不作阻断
+  真实解码依赖外部媒体层（ffmpeg CLI），不作阻断；目录补扫发现的视频以空标注的普通条目
+  进入图像列表，不写 videos[]、不设 video_id/frame_index，与既有帧条目共存
 - **标注导出**：YOLO（labels/*.txt + classes.txt）、VOC XML（Annotations/*.xml）、CSV 单文件、
   COCO-Pose JSON（annotations/instances.json + images/）
 - **撤销/重做**：Ctrl+Z / Ctrl+Y（跨图像生效）
@@ -174,7 +177,7 @@ src/
   canvas_view.h/.cpp  标注画布：视图变换、标注框/关键点交互、撤销重做、快捷键
   annotation.h/.cpp   数据模型（含源路径/结构口径/视频登记）、旧格式读写、YOLO/VOC/CSV 导出实现
   dataset_io.h/.cpp   数据集写盘适配层：命名规则、coco 实例表序列化复用、原地保存（DSWY 标识）
-  import.h/.cpp   【扩展口】导入器接口 + 注册器 + 内置 COCO-Pose 导入器（含 detect 兼容）
+  import.h/.cpp   【扩展口】导入器接口 + 注册器 + 内置 DSWY 导入器（含 detect 兼容）
   export.h/.cpp   【扩展口】导出器接口 + 注册器 + 内置导出器（coco 序列化复用 dataset_io）
   theme.h         暗色主题
 ```

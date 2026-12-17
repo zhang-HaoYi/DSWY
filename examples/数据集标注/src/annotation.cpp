@@ -50,6 +50,21 @@ static bool is_image_ext(const std::string& name) {
     return kExts.count(lower_ext(name)) > 0;
 }
 
+static bool is_video_ext(const std::string& name) {
+    static const std::set<std::string> kExts = {
+        ".mp4", ".avi", ".mov", ".mkv", ".flv", ".wmv", ".m4v", ".mpg", ".mpeg", ".3gp"};
+    return kExts.count(lower_ext(name)) > 0;
+}
+
+static bool is_scannable_media(const std::string& name) {
+    return is_image_ext(name) || is_video_ext(name);
+}
+
+static std::string media_basename(const std::string& file) {
+    auto pos = file.find_last_of("/\\");
+    return (pos == std::string::npos) ? file : file.substr(pos + 1);
+}
+
 static std::string file_stem(const std::string& file) {
     auto pos = file.find_last_of("/\\");
     std::string base = (pos == std::string::npos) ? file : file.substr(pos + 1);
@@ -159,6 +174,17 @@ int project::find_image(const std::string& file) const {
     return -1;
 }
 
+// 补扫去重：先按整串精确匹配（find_image），再按 basename 兜底，兼容标注文件里
+// 带 train/ 等子目录前缀的 file_name 与磁盘扁平目录里的同名文件。
+static int find_image_media(const project& proj, const std::string& file) {
+    int exact = proj.find_image(file);
+    if (exact >= 0) return exact;
+    std::string base = media_basename(file);
+    for (int i = 0; i < (int)proj.images.size(); ++i)
+        if (media_basename(proj.images[i].file) == base) return i;
+    return -1;
+}
+
 int project::annotated_count() const {
     int n = 0;
     for (const auto& img : images)
@@ -201,6 +227,36 @@ bool project::load_image_dir(const std::string& dir, std::string* err) {
     images = std::move(merged);
     image_dir = dir;
     return true;
+}
+
+int project::rescan_image_dir() {
+    if (image_dir.empty()) return 0;
+    std::error_code ec;
+    fs::path root = to_fs(image_dir);
+    if (!fs::is_directory(root, ec)) return 0;
+
+    std::vector<std::string> files;
+    fs::directory_iterator it(root, ec), end;
+    while (!ec && it != end) {
+        const auto& entry = *it;
+        std::error_code tec;
+        if (entry.is_regular_file(tec)) {
+            std::string name = from_fs(entry.path().filename());
+            if (is_scannable_media(name)) files.push_back(name);
+        }
+        it.increment(ec);
+    }
+    std::sort(files.begin(), files.end());
+
+    int added = 0;
+    for (const auto& f : files) {
+        if (find_image_media(*this, f) >= 0) continue;
+        image_record rec;
+        rec.file = f;
+        images.push_back(std::move(rec));
+        ++added;
+    }
+    return added;
 }
 
 bool project::add_image_files(const std::vector<std::string>& files, std::string* err) {

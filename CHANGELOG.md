@@ -6,6 +6,25 @@
 **更新日期**: 2026-12-17（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+## [Unreleased] - 2026-12-17（标注软件增量：目录补扫新增项 + 滚动条反哺，T5–T6 完成）
+
+> 方案 `docs/compose/plans/2026-12-17-标注软件增量-目录补扫新增项与滚动条反哺.md`（会话 s-98f7ff4ba8，路线 1）。用户原话：「在image下扫到的图片与视频，如果在标注文件内找到了该图片的标注，在左侧的图像列表栏显示为绿色（当前逻辑就是），但缺陷：程序不找image中新增的，没有标注的图片，新逻辑要找到它们，显示为列表栏处名称为白色，其他的格式同理」；后裁定「白色就指现在这个浅灰，不改颜色」；「滑块问题 走反哺路径」。
+
+### ✨ Added
+- **feat(examples/数据集标注) · 打开数据集后按 image_dir 增量补扫**：磁盘存在但标注 images[]/videos[] 无条目的图片与视频补入左侧列表（空 boxes、显示浅灰、与从头标注未标注项同口径），不动已有标注项；find_image_media 整串精确 + basename 兜底去重，重复打开不重复添加。覆盖 dswy / legacy COCO / 私有工作文件三格式（annotation.cpp rescan_image_dir，app.cpp 三公共路径调用）。视频作为独立普通列表条目进入，不写 videos[]/不设帧字段。
+- **feat(examples/数据集标注) · UI 可见文案改名**：开始页/菜单/状态提示/canvas 点工具提示中的 COCO-Pose JSON → DSWY（用户 sdjw 系笔误，按协议真名）；内部 importer/exporter id、类名、注释与技术文档表述保持不变。
+- **refactor(UI/Window/scroll_list) · 滚动条反哺（库内通用控件）**：mouse_motion 补 is_dragging_scrollbar_ 拖动更新（参照 tree_view/sidebar，delta 算 offset 并 clamp、拖动优先、指针移出控件仍更新）；mouse_down 按 thumb 判定滑块/轨道翻页；滑块绘制与命中区统一为 10px（消除原 4px 绘制 vs 12px 命中不一致）。补 tests/ui/test_scroll_list_scrollbar 7 用例与开发手册 §5/§8 同步。property_grid 独立滚动条实现评估后不强制同步。
+
+### ✅ 验证
+- T5：ctest -R test_dataset_annotator 2/2（rescan 9/9 + io 8 回归绿）；app.cpp:1522-1523 着色三元式 git diff 无变化（SHA BF848517…B79D40B）。
+- T6：test_scroll_list_scrollbar 7/7、test_declarative_basic/test_property_grid 全绿；examples 聚合除 dataset_annotator 曾受并行进程占用外全绿（用户裁定「僵尸进程，杀了就好」，清理后重链成功落盘）；scroll_list.h SHA 893249FB…→FE931E4F…。
+- 最终质量轮全量覆盖 T5+T6：DSWY + io + rescan + scrollbar ctest 5/5 全绿，上一轮 DSWY 交付（HEAD 2b89a46e）共存无回归。
+
+### 📌 挂账 / 注意
+- **test_html_semantic 2 个 JS 绑定用例失败**（js_binding_wires_events_and_values / js_binding_eval_empty_and_failure）：独立复跑 14/16，git diff 该文件仅 SDL_MAIN_HANDLED 守卫，判定非本轮引入、非阻断；补扫新增项 width/height=0、basename 去重极端场景已由各轮判定可接受。
+
+---
+
 ## [Unreleased] - 2026-12-17（DSWY 数据 JSON 协议与两期改造：协议核心 + 一期原地保存 + 二期 dswy 直读，T1–T4 完成）
 
 > 方案 `docs/compose/plans/2026-12-17-DSWY数据JSON协议与两期改造(原地保存+dswy直读).md`（会话 s-98f7ff4ba8，路线 1 串行）与协议真源 `docs/compose/plans/2026-12-16-dswy-data-json-protocol.md`。裁定 R1–R11：DSWY 统一 v 口径 0=不存在/1=遮挡/2=准确（与官方 COCO 一致）；一期「打开即修改现有数据集」，所有保存（含静默自动保存）原地写回被打开数据集自身、结构保真——legacy 写 legacy、DSWY 写 DSWY、v 不翻转；用户原话「『原 coco-pose-json 改名为 DSWY』只是指的命名字，落盘还是 instances.json，格式不变」，即改名仅为协议/称呼命名，磁盘仍写回原 instances.json、不改文件名/扩展名；新建数据集首次弹窗定路径写 DSWY、之后原地。二期新增 type=dswy 直读，旧 ndjson→instances.json 缓存链、coco 工厂、type 默认值零改动（R11）；「同名 dswy = ndjson 缓存」按平铺布局（xxx.ndjson ↔ res/datasets/xxx/、stem 相同）判定，命中直读跳过转换/下载，优先级低于既有 instances.json。
