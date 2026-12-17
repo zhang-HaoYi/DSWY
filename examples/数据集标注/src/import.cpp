@@ -256,6 +256,8 @@ public:
             }
             rec.width = iv["width"].is_number() ? iv["width"].as_int() : 0;
             rec.height = iv["height"].is_number() ? iv["height"].as_int() : 0;
+            // 源 images[].split 真实保留（保存/导出写回原值；缺失回退 image_record 缺省）
+            if (iv["split"].is_string()) rec.split = iv["split"].as_string();
             if (iv["video_id"].is_number()) {
                 rec.is_frame = true;
                 rec.video_id = iv["video_id"].as_int();

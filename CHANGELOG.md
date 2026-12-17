@@ -6,6 +6,31 @@
 **更新日期**: 2026-12-17（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+## [Unreleased] - 2026-12-17（DSWY 系列图片路径 basename 回退修复，T7 完成）
+
+> 方案 `docs/compose/plans/2026-12-17-DSWY系列图片路径basename回退修复.md`（会话 s-fe4c688a60 接续，路线 2 独立闭环；T7 实现轮 → 全量质量轮 → 修复轮 → 修复审查轮）。用户裁定：「这是DSWY系列数据集，图片是平铺在image里的，不分train文件夹，按照json里的字段区分图片类型」；「DSWY系列不读train/img (220).jpg，类似的目录仅读取img (220).jpg，图片平铺在image下，按照json字段区分类型」；「实际上，ndjson的缓存也属于DSWY系列，同样做一个不读train/img (220).jpg，类似的目录仅读取img (220).jpg」；「写端一并修」。根因：读端 detect_dataset.cpp 图片路径逐字拼接 images_dir_/file_name，file_name 带 ndjson 历史遗留的 "train/" 前缀而磁盘 images/ 平铺 → exists 失败 → 占位图。
+
+### 🐞 Fixed
+- **fix(AI/neural_network/data) · 读端 basename 回退（M1）**：`detect_dataset.cpp` `load_and_letterbox` 改为回退式拼接——先 `images_dir_/file_name` 原样，exists 失败回退 `images_dir_/basename(file_name)`（命中打 INFO 日志），两级都失败才走既有 `generate_placeholder` 占位分支；合法嵌套布局（images/train/xxx 真实存在）原样优先不回归。`DswyDataset` 继承 DetectDataset 复用同一 `load_and_letterbox`，dswy 直读链与 model 侧 type=ndjson 缓存链均自动获益，无需额外改动。
+- **fix(examples/数据集标注) · 写端去硬编码 train/ 前缀与 split 写真实值（M3）**：`dataset_io.cpp` 写回 `img["file_name"]` 去掉 "train/" 硬编码前缀（写回 `im.file` 本身、平铺口径），`split` 写 `im.split` 真实值（空时回退 "train" 缺省）；`annotation.h` 的 `image_record` 新增缺省 "train" 的 `split` 字段，`import.cpp` 导入期读取源 `images[].split` 真实保留，`export.cpp` 注释同步；帧条目 file_name=所属视频 file_name 的协议语义不变。
+- **fix(AI/neural_network/data) · ndjson 转换链平铺口径（M5，用户追加裁定）**：`include/AI/neural_network/data/ndjson_converter.h` `parse_image` 解析 file 字段后恒取 basename（转换产物 `images[].file_name` 恒纯文件名），`download_images_to_dir` 落盘 `images_dir/filename(file_name)` 恒平铺不建子目录；`build_coco_json` 函数体零改动；旧缓存（带 train/ 前缀的 instances.json）不迁移、由读端 M1 回退兼容（手册 FAQ 已登记）。`parse_image`/`download_images_to_dir`/`build_coco_json` 因测试直调提为 public，`convert_bbox`/`write_file` 等其余成员保持 private（最小暴露面）。
+- **fix(tests) · 测试钉住**：`tests/ai/neural_network/test_dataset.cpp` 新增 6 用例（train/ 前缀+images/ 平铺回退命中真图、真实嵌套不回归、空格括号名 "img (220).bmp" 直接命中、parse_image 恒 basename、build_coco_json file_name 平铺、download_images_to_dir 落盘恒平铺——预置平铺文件断言 ok_count==1 且不建 images/train）；`tests/dataset_annotator/test_dataset_annotator_io.cpp` 新增 3 用例（写回无前缀且与磁盘平铺一致、split 真实值保留写回、帧条目语义不误伤）。全部用自建 1×1 BMP/JSON 夹具，不读任何真实图片。
+- **docs(开发手册) · 手册镜像同步**：`docs/开发手册/ai/neural_network/data/detect_dataset.md` §5.4 判定顺序改回退式（原样→basename 回退→占位）；`ndjson_converter.md` §3.3/§5.3/§5.5/§5.6 + FAQ（file_name 恒 basename、file 字段剥离、下载平铺、旧缓存不迁移）；`examples/数据集标注/README.md` 导入规则与写回口径同步。
+
+### ✅ 验证
+- T7 全量质量轮（只读独立复跑）：构建 `test_dataset`/`test_dswy_dataset`/`test_dataset_annotator_io`/`test_dataset_annotator_rescan`/`dataset_annotator` 与 `examples` 聚合目标全部成功（0 error）；`test_dataset` 23 ran/22 passed（唯一失败 `detect_dataset_multibox_target_shape` 为挂账存量红，非本轮引入，不涉改动路径）；`test_dswy_dataset` 5/5、`test_dataset_annotator_io` 10/10、`test_dataset_annotator_rescan` 9/9；ctest 4 目标 3 Passed/1 Failed（即存量红）。
+- 质量轮结论：未通过（M5 下载用例 `ndjson_download_target_stays_flat` 原 url 空导致空转假通过；`ndjson_converter.h` `public:` 段无收口导致 `convert_bbox`/`write_file` 连带公开）→ 修复轮两项最小修复 → 修复审查轮通过（只读复核：断言可区分改前 0/改后 1、`ok_count==1`；仅 parse_image/download_images_to_dir/build_coco_json 为 public，convert_bbox/write_file 恢复 private，注释一致；复跑 test_dataset 23/22、test_dswy_dataset 5/5；git diff 净改动仅两文件）。
+- 范围核对：T7 共 11 个路径（detect_dataset.cpp、examples/数据集标注/src/{dataset_io.cpp,annotation.h,import.cpp,export.cpp}、ndjson_converter.h、test_dataset.cpp、test_dataset_annotator_io.cpp、手册×2、examples/数据集标注/README.md）；`dswy_validator`/`dswy_codec`/`ndjson_converter.cpp`/`src/ai_network` 零改动；并行会话 debug/AI-v3 改动未混入；未读真实图片；未升号（权威版本仍 1.14.35）。
+
+### 📌 挂账 / 注意
+- ndjson 转换产物契约变化：新转换数据集 `file_name` 恒 basename；旧缓存不迁移、靠读端回退兼容。若同一数据集同时存在 `images/train/a.jpg` 与 `images/a.jpg`，转换后统一指向平铺 `a.jpg`（平铺口径下该歧义由用户裁定接受）。
+- `image_record` 新增 split 字段缺省 "train"：从头标注/源缺 split 时写回 train，与改前硬编码行为逐字等价；M1 回退命中会打 INFO 日志（日志量随样本数增加）。
+- 帧条目用例绕过 importer 直接构造 project，未覆盖 `import.cpp` 对带子目录 videoname 的既有 basename 化（既有遗留问题，非 T7 引入，另案）。
+- 读端回退仅测试 `/` 分隔符单级前缀；Windows 反斜杠/多级前缀未单独断言（实现用 find_last_of 兼容）。
+- 收尾提交不在本轮做（父会话收尾阶段执行）：严格只暂存 T7 的 11 个路径，勿混入并行会话 debug/AI-v3 改动与其余预存/未跟踪文件。
+
+---
+
 ## [Unreleased] - 2026-12-17（标注软件增量：目录补扫新增项 + 滚动条反哺，T5–T6 完成）
 
 > 方案 `docs/compose/plans/2026-12-17-标注软件增量-目录补扫新增项与滚动条反哺.md`（会话 s-98f7ff4ba8，路线 1）。用户原话：「在image下扫到的图片与视频，如果在标注文件内找到了该图片的标注，在左侧的图像列表栏显示为绿色（当前逻辑就是），但缺陷：程序不找image中新增的，没有标注的图片，新逻辑要找到它们，显示为列表栏处名称为白色，其他的格式同理」；后裁定「白色就指现在这个浅灰，不改颜色」；「滑块问题 走反哺路径」。

@@ -13,6 +13,9 @@
 
 ## 当前要点
 
+### DSWY 系列图片路径 basename 回退修复（2026-12-17，T7 完成）
+- 一句话摘要：DSWY 系列数据集图片平铺在 images/ 下，读端 detect_dataset 改为「原样→basename 回退→占位」拼接（旧 ndjson 缓存带 train/ 前缀不再 404 占位、嵌套布局不回归）；写端数据集标注不再注入 train/ 前缀、split 写真实值；ndjson 转换链 file_name 恒 basename、落盘平铺；配套 6+3 用例与手册同步。详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-17 条目，方案见 [基名回退方案](<docs/compose/plans/2026-12-17-DSWY系列图片路径basename回退修复.md>)。
+
 ### 标注软件增量：目录补扫 + 滚动条反哺（2026-12-17，T5–T6 完成）
 - 一句话摘要：数据集标注软件打开数据集后按 image_dir 增量补扫磁盘新增图片/视频进列表（浅灰不改色、去重、三格式覆盖），UI 可见文案 COCO-Pose→DSWY；并把滚动条问题反哺到库内通用 scroll_list（拖动生效、滑块与命中区统一 10px）+ tests/ui 与手册；详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-17 条目，方案见 [标注增量方案](<docs/compose/plans/2026-12-17-标注软件增量-目录补扫新增项与滚动条反哺.md>)。
 

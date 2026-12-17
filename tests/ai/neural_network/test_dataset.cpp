@@ -5,15 +5,18 @@
 #include "debug/test.hpp"
 #include "AI/neural_network/data/dataset.h"
 #include "AI/neural_network/data/ndjson_dataset.h"
+#include "AI/neural_network/data/ndjson_converter.h"
 #include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/core/tensor.h"
 #include "AI/neural_network/training/task_aligned_assigner.h"
 #include "AI/neural_network/registry/dataset_registry.h"
+#include "parser/json/json_value.h"
 
 #include <vector>
 #include <string>
 #include <fstream>
 #include <filesystem>
+#include <cmath>
 #include <cstdint>
 
 using namespace AI::neural_network;
@@ -242,6 +245,110 @@ static std::string create_coco_json_empty(
       << R"(}],"annotations":[],"categories":[{"id":1,"name":"cat"}]})";
     return path;
 }
+
+// ═══════════════════ DetectDataset 图像路径 basename 回退测试 ═══════════════════
+// 用户裁定：DSWY 系列不读 train/xxx.jpg，图片平铺在 images/ 下，仅按 basename 读图；
+// file_name 带子目录前缀（历史 ndjson 转义遗留）而磁盘平铺时回退命中，合法嵌套布局不回归。
+
+// 占位噪声与真图可区分：letterbox 后任一像素 != 占位图案即视为命中真图。
+// 占位图案确定：((index*31 + c*17 + th*7 + tw*3) % 256) / 255。
+static bool contains_non_placeholder_pixel(const Tensor& input, size_t index) {
+    const auto& data = input.data();
+    const size_t hw = static_cast<size_t>(input.dim(1)) * input.dim(2);
+    for (size_t c = 0; c < 3; ++c) {
+        for (size_t th = 0; th < static_cast<size_t>(input.dim(1)); ++th) {
+            for (size_t tw = 0; tw < static_cast<size_t>(input.dim(2)); ++tw) {
+                size_t idx = c * hw + th * input.dim(2) + tw;
+                float ph = static_cast<float>(
+                    ((index * 31 + c * 17 + th * 7 + tw * 3) % 256)) / 255.0f;
+                // BMP 纯色图 letterbox 后含大量 114/255 灰底与色块值，
+                // 与占位伪随机图案的逐位一致几乎不可能，取极小容差判异。
+                if (std::fabs(data[idx] - ph) > 1e-4f) return true;
+            }
+        }
+    }
+    return false;
+}
+
+// (a)+(c) file_name 带 train/ 前缀 + images/ 平铺（含空格括号文件名）→ 回退命中真图不占位
+DEBUG_TEST_F(dataset_fixture, detect_dataset_basename_fallback_flat_images) {
+    const std::string tmp_dir = "tmp_detect_basename_flat";
+    std::filesystem::create_directories(tmp_dir);
+    // 空格/括号文件名兼容（用户原话场景 img (220).jpg 风格）
+    const std::string base_name = "img (220).bmp";
+    create_minimal_bmp(tmp_dir + "/" + base_name);
+
+    // COCO annotations：file_name 带子目录前缀，磁盘上并无 train/ 子目录
+    std::string coco_path = create_coco_json(tmp_dir, "train/" + base_name, 1, 100, 100,
+                                             {{10, 10, 30, 40}}, {1});
+
+    data::DetectDataset ds(std::filesystem::path(coco_path),
+                           std::filesystem::path(tmp_dir), 64);
+    DEBUG_ASSERT_TRUE(ds.size() > 0);
+
+    auto sample = ds.get(0);
+    DEBUG_EXPECT_TRUE(sample.ok());
+    if (!sample.ok()) {
+        std::filesystem::remove_all(tmp_dir);
+        return;
+    }
+    // 命中真图（1x1 纯色 BMP letterbox 结果）而非确定性占位噪声（改前此处 404 占位）
+    DEBUG_EXPECT_TRUE(contains_non_placeholder_pixel(sample.value().input, 0));
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
+// (b) 真实嵌套布局 images/train/xxx 存在 → 仍按原样路径命中，不回归
+DEBUG_TEST_F(dataset_fixture, detect_dataset_nested_layout_no_regression) {
+    const std::string tmp_dir = "tmp_detect_basename_nested";
+    std::filesystem::create_directories(tmp_dir + "/train");
+    const std::string base_name = "nested_img.bmp";
+    create_minimal_bmp(tmp_dir + "/train/" + base_name);
+
+    std::string coco_path = create_coco_json(tmp_dir, "train/" + base_name, 1, 100, 100,
+                                             {{10, 10, 30, 40}}, {1});
+
+    data::DetectDataset ds(std::filesystem::path(coco_path),
+                           std::filesystem::path(tmp_dir), 64);
+    DEBUG_ASSERT_TRUE(ds.size() > 0);
+
+    auto sample = ds.get(0);
+    DEBUG_EXPECT_TRUE(sample.ok());
+    if (!sample.ok()) {
+        std::filesystem::remove_all(tmp_dir);
+        return;
+    }
+    // 原样路径存在时按原样优先（不取平铺兜底），命中真图
+    DEBUG_EXPECT_TRUE(contains_non_placeholder_pixel(sample.value().input, 0));
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
+// 空格/括号文件名 + 纯 basename 的 file_name → 原样命中（回退不干扰既有平铺场景）
+DEBUG_TEST_F(dataset_fixture, detect_dataset_space_paren_filename_direct_hit) {
+    const std::string tmp_dir = "tmp_detect_space_paren";
+    std::filesystem::create_directories(tmp_dir);
+    const std::string base_name = "img (220).bmp";
+    create_minimal_bmp(tmp_dir + "/" + base_name);
+
+    std::string coco_path = create_coco_json(tmp_dir, base_name, 1, 100, 100,
+                                             {{10, 10, 30, 40}}, {1});
+
+    data::DetectDataset ds(std::filesystem::path(coco_path),
+                           std::filesystem::path(tmp_dir), 64);
+    DEBUG_ASSERT_TRUE(ds.size() > 0);
+
+    auto sample = ds.get(0);
+    DEBUG_EXPECT_TRUE(sample.ok());
+    if (!sample.ok()) {
+        std::filesystem::remove_all(tmp_dir);
+        return;
+    }
+    DEBUG_EXPECT_TRUE(contains_non_placeholder_pixel(sample.value().input, 0));
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
 
 DEBUG_TEST_F(dataset_fixture, detect_dataset_multibox_target_shape) {
     // 创建临时目录和测试文件
@@ -474,6 +581,105 @@ DEBUG_TEST_F(dataset_fixture, dataset_registry_empty_type_fails) {
     auto result = registry::DatasetRegistry::create(cfg);
     DEBUG_EXPECT_FALSE(result.ok());
 }
+
+// ═══════════════════ ndjson_converter 平铺口径（M5）测试 ═══════════════════
+// 用户裁定：ndjson 的缓存也属于 DSWY 系列，同样不读 train/xxx.jpg、仅按 basename；
+// 转换产物 images[].file_name 恒为 basename，下载落盘平铺不建子目录。
+// 旧缓存（已带前缀的 instances.json）不迁移，由读端 basename 回退兼容。
+
+// parse_image：file 带 train/ 前缀（含空格括号名）→ 解析产物 file_name 为 basename
+DEBUG_TEST_F(dataset_fixture, ndjson_parse_image_strips_prefix) {
+    using AI::neural_network::data::ndjson_converter;
+    using AI::neural_network::data::coco_image_info;
+    using AI::neural_network::data::ndjson_metadata;
+    using AI::neural_network::data::ndjson_error;
+
+    auto jv = parser::json::json_value::parse(
+        R"({"type":"image","file":"train/img (220).jpg","width":100,"height":80,)"
+        R"("annotations":{"boxes":[[0,0.5,0.5,0.2,0.3]]}})");
+    DEBUG_EXPECT_TRUE(jv.is_object());
+    if (!jv.is_object()) return;
+
+    coco_image_info img;
+    ndjson_metadata meta;
+    std::vector<std::array<float, 6>> anns_raw;
+    bool ok = ndjson_converter::parse_image(jv, img, 1, meta, anns_raw);
+    DEBUG_EXPECT_TRUE(ok);
+    if (!ok) return;
+    // 转换产物口径：恒为 basename，无子目录前缀
+    DEBUG_EXPECT_STREQ(img.file_name.c_str(), "img (220).jpg");
+    // 标注归属不受前缀剥离影响
+    DEBUG_EXPECT_EQ(anns_raw.size(), static_cast<size_t>(1));
+}
+
+// build_coco_json：images[].file_name 按传入值原样写（parse 侧已保证 basename），
+// split 非空才写——钉住转换产物契约
+DEBUG_TEST_F(dataset_fixture, ndjson_build_coco_json_flat_file_name) {
+    using AI::neural_network::data::ndjson_converter;
+    using AI::neural_network::data::coco_image_info;
+    using AI::neural_network::data::ndjson_metadata;
+
+    ndjson_metadata meta;
+    meta.task = "detect";
+    meta.name = "flat";
+
+    coco_image_info img;
+    img.id = 1;
+    img.file_name = "img (220).jpg";
+    img.width = 100;
+    img.height = 80;
+    img.split = "train";
+
+    auto json_text = ndjson_converter::build_coco_json(meta, {img}, {});
+    DEBUG_EXPECT_FALSE(json_text.empty());
+    if (json_text.empty()) return;
+    // file_name 为平铺 basename，不带任何子目录前缀
+    DEBUG_EXPECT_TRUE(json_text.find("\"file_name\":\"img (220).jpg\"")
+                      != std::string::npos);
+    DEBUG_EXPECT_TRUE(json_text.find("train/") == std::string::npos);
+    DEBUG_EXPECT_TRUE(json_text.find("\"split\":\"train\"") != std::string::npos);
+}
+
+// 下载落盘：file_name 带前缀也不在 images/ 下建子目录（save_path 恒 basename 平铺）。
+// 可区分改前/改后：images/ 下预置平铺文件 img (220).jpg（空文件占位字节即可），
+// file_name 带 train/ 前缀、url 为空（不发真实网络请求，也不读任何真实图片）。
+// 改前 save_path=images/train/img (220).jpg 不存在且 url 为空 → 警告跳过 ok_count=0；
+// 改后 save_path=images/img (220).jpg 已存在 → 跳过下载 ++ok_count=1。
+DEBUG_TEST_F(dataset_fixture, ndjson_download_target_stays_flat) {
+    using AI::neural_network::data::ndjson_converter;
+    using AI::neural_network::data::coco_image_info;
+
+    std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "tmp_ndjson_download_flat";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp / "images");
+    // 平铺预置文件：exists(save_path) 为 true → 走「已存在跳过下载」分支
+    {
+        std::ofstream pre(tmp / "images" / "img (220).jpg", std::ios::binary);
+        pre << "placeholder";
+    }
+    DEBUG_ASSERT_TRUE(std::filesystem::exists(tmp / "images" / "img (220).jpg"));
+
+    coco_image_info img;
+    img.id = 1;
+    img.file_name = "train/img (220).jpg";
+    img.width = 100;
+    img.height = 80;
+    // url 留空 → 即便进入下载分支也不会发网络请求
+
+    size_t ok_count = ndjson_converter::download_images_to_dir({img}, tmp / "images");
+    // 改后：basename 落在 images/img (220).jpg 且已存在 → ok_count=1（改前恒为 0）
+    DEBUG_EXPECT_EQ(ok_count, static_cast<size_t>(1));
+    // 未建 images/train 子目录、未在 train 下建文件
+    DEBUG_EXPECT_FALSE(std::filesystem::exists(tmp / "images" / "train"));
+    DEBUG_EXPECT_FALSE(std::filesystem::exists(
+        tmp / "images" / "train" / "img (220).jpg"));
+    // 平铺文件仍在，未被删除或改写
+    DEBUG_EXPECT_TRUE(std::filesystem::exists(tmp / "images" / "img (220).jpg"));
+
+    std::filesystem::remove_all(tmp);
+}
+
 
 int main(int argc, char** argv) {
     debug::test::init(&argc, argv);

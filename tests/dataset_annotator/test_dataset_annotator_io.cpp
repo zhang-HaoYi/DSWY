@@ -280,6 +280,102 @@ DEBUG_TEST(dataset_annotator_io, external_name_rule) {
     DEBUG_EXPECT_STREQ(empty.c_str(), "");
 }
 
+// 平铺口径写回：file_name 不再注入 train/ 前缀（历史 ndjson 转义遗留 bug），
+// 写回 im.file 本身，与磁盘 images/ 平铺文件一致。
+DEBUG_TEST(dataset_annotator_io, file_name_flat_no_prefix) {
+    fs::path dir = unique_dir("flat");
+    fs::path target = dir / "instances.json";
+
+    anno::project p = make_project();
+    p.images[0].file = "img (220).jpg";
+    p.source_path = u8(target);
+    p.source_is_legacy = true;
+    p.source_v_accurate = 1;
+
+    std::string err;
+    bool ok = anno::dsio::save_in_place(p, &err);
+    DEBUG_EXPECT_TRUE(ok);
+    if (!ok) return;
+    std::string text = read_text(target);
+    // file_name 为平铺 basename 本身，不带任何子目录前缀
+    DEBUG_EXPECT_TRUE(contains(text, "\"file_name\":\"img (220).jpg\""));
+    DEBUG_EXPECT_TRUE(contains(text, "\"file_name\":\"train/") == false);
+    DEBUG_EXPECT_TRUE(contains(text, "train/img") == false);
+}
+
+// split 写真实值：源 images[].split 保留并原样写回；缺失时回退 train 缺省口径。
+DEBUG_TEST(dataset_annotator_io, split_real_value) {
+    fs::path dir = unique_dir("split_real");
+    fs::path src = dir / "instances.json";
+    // 源文件带 val split（含子目录前缀 file_name，验证导入期 basename 定位与 split 保留）
+    write_text(src, R"({
+      "info": { "task": "detect" },
+      "categories": [ { "id": 1, "name": "face" } ],
+      "images": [ { "id": 1, "file_name": "val/b.jpg", "width": 100, "height": 80,
+                    "split": "val" } ],
+      "annotations": []
+    })");
+
+    anno::imp::register_builtin_importers();
+    auto* imp = anno::imp::registry::get().sniff(u8(src));
+    DEBUG_EXPECT_TRUE(imp != nullptr);
+    if (!imp) return;
+    anno::project p;
+    std::string err;
+    bool ok = imp->import_from(u8(src), p, &err);
+    DEBUG_EXPECT_TRUE(ok);
+    if (!ok) return;
+    // 导入侧：split 真实保留，file 定位为 basename（磁盘上并无 images/val/ 子目录）
+    DEBUG_EXPECT_STREQ(p.images[0].split.c_str(), "val");
+    DEBUG_EXPECT_STREQ(p.images[0].file.c_str(), "b.jpg");
+
+    // 原地写回：split 写真实值 val，file_name 平铺
+    ok = anno::dsio::save_in_place(p, &err);
+    DEBUG_EXPECT_TRUE(ok);
+    if (!ok) return;
+    std::string text = read_text(src);
+    DEBUG_EXPECT_TRUE(contains(text, "\"split\":\"val\""));
+    DEBUG_EXPECT_TRUE(contains(text, "\"split\":\"train\"") == false);
+    DEBUG_EXPECT_TRUE(contains(text, "\"file_name\":\"b.jpg\""));
+}
+
+// 帧条目语义保持：帧条目 file_name = 所属视频 file_name（协议 §5.4），
+// video_id/frame_index 成对写出，不受平铺口径改动影响。
+DEBUG_TEST(dataset_annotator_io, frame_entry_file_name_semantics_kept) {
+    fs::path dir = unique_dir("frame_semantics");
+    fs::path target = dir / "video.dswy.json";
+
+    anno::project p = make_project();
+    p.source_path = u8(target);
+    p.source_is_legacy = false;
+    p.source_v_accurate = 2;
+    anno::video_record v;
+    v.id = 1;
+    v.file = "clips/weed_01.mp4";
+    v.width = 1920;
+    v.height = 1080;
+    v.fps = 30.0;
+    v.frame_count = 900;
+    v.split = "train";
+    p.videos.push_back(v);
+    p.images[0].is_frame = true;
+    p.images[0].video_id = 1;
+    p.images[0].frame_index = 125;
+    p.images[0].file = "clips/weed_01.mp4";
+
+    std::string err;
+    bool ok = anno::dsio::save_in_place(p, &err);
+    DEBUG_EXPECT_TRUE(ok);
+    if (!ok) return;
+    std::string text = read_text(target);
+    // 帧条目 file_name 仍为视频 file_name（协议语义），images 与 videos 双处一致
+    DEBUG_EXPECT_TRUE(contains(text, "\"file_name\":\"clips/weed_01.mp4\""));
+    DEBUG_EXPECT_TRUE(contains(text, "\"frame_index\":125"));
+    DEBUG_EXPECT_TRUE(contains(text, "\"video_id\":1"));
+    DEBUG_EXPECT_TRUE(contains(text, "\"split\":\"train\""));
+}
+
+
 int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
     return debug::test::run_all_tests(config);

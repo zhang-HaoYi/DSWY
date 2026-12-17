@@ -62,7 +62,7 @@ coco-pose-json，导出时在状态栏提示跳过的数量。
   建出来的点都是附属点，v 值按 `info.keypoint_v_mapping` 映射回准确/遮挡
 （缺省为准确1/遮挡2），反转状态随项目保存，回导时 v 值与原文件一致
 - `images[].file_name`（如 `train/xxx.jpg`）取 basename 在 images/ 下定位图片；
-  点 id 导入时重新编号
+  点 id 导入时重新编号；源 `split` 字段真实保留（缺失按 train 口径）
 - 保护框不建点（维持禁止打点与 9 零占位的不变量），全零槽位不建点
 
 当前项目已有图片时，「导入标注」会把外部数据集按文件名合并进现有图片；
@@ -80,6 +80,12 @@ coco-pose-json，导出时在状态栏提示跳过的数量。
 | legacy coco-pose-json | legacy（info 无 protocol、无 videos） | 被打开的原 `instances.json` 本身 | 按 `source_v_accurate` 原样写回，不翻转 |
 | DSWY（含 info.protocol） | DSWY（含 info.protocol/protocol_version、videos[]） | 被打开的 DSWY 文件本身 | 按源 v 口径写回，不强制翻转 |
 | 从头标注（无源路径） | DSWY | 首次 Ctrl+S 弹窗确定的路径（默认 `.dswy.json`） | 准确=2/遮挡=1（官方 COCO 口径） |
+
+从源数据集打开（导入期 file 已按 basename 定位、split 已保留）后保存/导出：
+`images[].file_name` 写平铺 basename 本身（不注入 train/ 等子目录前缀，历史前缀是
+ndjson 转义遗留 bug），`images[].split` 写真实值（源无 split 时按 train 缺省口径）；
+帧条目 file_name 语义不变（= 所属视频 file_name）。口径由
+`tests/dataset_annotator/test_dataset_annotator_io.cpp` 钉住。
 
 裁定 A：「原 coco-pose-json 改名为 DSWY」仅指协议/称呼命名，落盘还是原
 `instances.json`、格式不变。对外名由 `dataset_io::external_name_for` 恒等返回源路径，

@@ -96,7 +96,7 @@ enum class ndjson_error {
 | 字段 | 类型 | 含义 |
 |------|------|------|
 | id | int = 0 | COCO 图像 ID，从 1 递增 |
-| file_name | std::string | 图像文件名（如 "img (82).jpg"） |
+| file_name | std::string | 图像文件名（如 "img (82).jpg"）；解析期恒取 basename（源 file 带子目录前缀时剥离，见 §5.3） |
 | url | std::string | 下载 URL |
 | width / height | int = 0 | 像素尺寸 |
 | split | std::string | train / val / test，可为空 |
@@ -190,6 +190,8 @@ h     = height * img_height
 
 类别 id 做一次偏移：`category_id = class_id + 1`，因为 COCO 约定 category_id 从 1 开始而 YOLO class_id 从 0 开始。下游 [detect_dataset.md §5.3](./detect_dataset.md) 会再做稠密化，把任意稀疏 id 重映射为 0-based 连续 id，训练侧不受这层偏移影响。
 
+file 字段恒取 basename：源 file 带子目录前缀（历史 ndjson 转义遗留，如 `train/img (82).jpg`）时在 parse_image 阶段剥离，转换产物 images[].file_name 恒为纯文件名，与 images/ 平铺落盘对齐（ndjson 缓存同属 DSWY 系列的平铺口径裁定）。已有非空 split 等其余字段语义不变。
+
 ### 5.4 自动分流
 
 `auto_split_images` 在解析完成后、写盘前运行：
@@ -204,7 +206,7 @@ h     = height * img_height
 
 ### 5.5 图像下载
 
-`download_images_to_dir` 用单个 http_client 复用连接池（connect 15000ms、read 60000ms、follow_redirects=true）逐张下载到 `images/<file_name>`：
+`download_images_to_dir` 用单个 http_client 复用连接池（connect 15000ms、read 60000ms、follow_redirects=true）逐张下载到 `images/<basename(file_name)>`（落盘恒平铺，不在 images/ 下建子目录）：
 
 | 情况 | 行为 | 计数 |
 |------|------|------|
@@ -224,7 +226,7 @@ h     = height * img_height
 |------|------|
 | info | description、task、date_created（本地时间 "YYYY-MM-DD HH:MM:SS"，Windows 用 localtime_s，其余 localtime_r） |
 | categories | metadata.class_names 每项输出 `{id: class_id+1, name}`；表为空且有图像时回填默认类别 `{id:1, name:"object"}` |
-| images | id、file_name、width、height，split 非空才写 |
+| images | id、file_name（parse 侧已保证 basename 平铺口径）、width、height，split 非空才写 |
 | annotations | id 从 1 递增、image_id、category_id、bbox [x_min,y_min,w,h]、area=w*h、iscrowd=0 |
 
 生成空串视为失败（coco_build_failed）。`write_file` 会先建父目录，二进制截断写入，异常时返回 false。
@@ -279,6 +281,9 @@ bool cache_ready(const std::filesystem::path& ndjson_path) {
 
 **Q：缓存命中时会不会自动重新转换？**
 A：不会。instances.json 存在就直接返回，这是刻意设计（共享旧分支缓存、避免重下 70MB 数据）。改了 NDJSON 后要手动删掉 `<dataset_dir>/annotations/instances.json` 才会重新生成。
+
+**Q：旧缓存里 file_name 带 train/ 前缀的 instances.json 需要迁移吗？**
+A：不需要。旧缓存按原样保留，读端 [detect_dataset.md §5.4](./detect_dataset.md) 的 basename 回退会在原样路径不存在时按文件名兜底命中平铺图片；本转换器只保证新产出的 file_name 恒为 basename（平铺口径）。
 
 **Q：同名 dswy 文件会被本转换器当缓存吗？**
 A：不会。本模块只认 instances.json。同名 dswy 的缓存推导在调用方 dataset_registry 的 ndjson 工厂增量分支中完成（见 [../registry/dataset_registry.md](../registry/dataset_registry.md) §5.5），命中后直接走 DswyDataset 直读，不会进入本转换器。

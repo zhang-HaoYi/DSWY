@@ -217,11 +217,13 @@ b = ((y + bh) * scale + pad_y) / img_size
 
 `load_and_letterbox(index)` 的判定顺序：
 
-1. file_name 为空或文件不存在 → 占位噪声；
-2. `USE_OPENCV` 未定义 → 打警告日志后占位噪声；
-3. `cv::imread` 失败（空 Mat）→ 占位噪声；
-4. `letterbox_bgr_to_nchw` 失败 → 打警告后占位噪声（imread 成功时宽高必为正，理论不可达）；
-5. 成功 → NCHW float 0~1 RGB。
+1. file_name 为空 → 占位噪声；
+2. 原样路径 `images_dir/file_name` 存在 → 按原样加载（合法嵌套布局不回归）；
+3. 原样不存在且 file_name 带子目录分隔符时回退 basename `images_dir/<basename>`，命中则按 basename 加载（历史 ndjson 转义遗留 train/ 前缀与磁盘平铺的对齐口径；回退命中打 INFO 日志「图像路径回退 basename 命中」）；
+4. 两级都未命中，或 `USE_OPENCV` 未定义（打警告）→ 占位噪声；
+5. `cv::imread` 失败（空 Mat）→ 占位噪声；
+6. `letterbox_bgr_to_nchw` 失败 → 打警告后占位噪声（imread 成功时宽高必为正，理论不可达）；
+7. 成功 → NCHW float 0~1 RGB。
 
 占位噪声 `generate_placeholder(index)` 是确定性图案：`((index*31 + c*17 + th*7 + tw*3) % 256) / 255`，同一 index 每次生成完全相同，保证训练可复现且流程不因缺图中断。每次生成会打警告日志 `使用占位图像（样本 i/N，源图像缺失）`。
 

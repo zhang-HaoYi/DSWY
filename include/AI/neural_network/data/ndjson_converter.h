@@ -409,6 +409,9 @@ private:
 
     // 解析图像记录（type=image 行）
     // 成功返回 true；image_id 自动分配并写入 img.id
+    // （测试可见：仅 parse_image / download_images_to_dir / build_coco_json 三件套
+    //   供平铺口径用例直接调用，其余成员——含 convert_bbox、write_file——保持私有）
+public:
     static bool parse_image(const parser::json::json_value& jv,
                             coco_image_info& img,
                             int image_id,
@@ -420,7 +423,14 @@ private:
             return false;
         }
 
-        if (jv["file"].is_string()) img.file_name = jv["file"].as_string();
+        if (jv["file"].is_string()) {
+            img.file_name = jv["file"].as_string();
+            // 平铺口径：file 带子目录前缀（历史 ndjson 转义遗留，如 train/xxx.jpg）时
+            // 取 basename；转换产物 images[].file_name 恒为纯文件名，与 images/ 平铺落盘
+            // 和下载目录对齐（用户裁定：ndjson 缓存同属 DSWY 系列，仅按 basename 读图）。
+            const size_t sep = img.file_name.find_last_of("/\\");
+            if (sep != std::string::npos) img.file_name = img.file_name.substr(sep + 1);
+        }
         if (jv["url"].is_string()) img.url = jv["url"].as_string();
         if (jv["width"].is_number()) img.width = static_cast<int>(jv["width"].as_number());
         if (jv["height"].is_number()) img.height = static_cast<int>(jv["height"].as_number());
@@ -481,6 +491,7 @@ private:
     // 坐标转换：YOLO 归一化中心坐标 -> COCO 像素左上角坐标
     // 输入：[x_center, y_center, width, height]（归一化 0~1）
     // 输出：[x_min, y_min, width, height]（像素坐标）
+private:
     static std::array<float, 4> convert_bbox(
         float x_center, float y_center, float width, float height,
         int img_width, int img_height
@@ -494,6 +505,7 @@ private:
 
     // 下载所有图像到指定目录
     // 返回成功下载数量；已存在的文件视为成功
+public:
     static size_t download_images_to_dir(
         const std::vector<coco_image_info>& images,
         const std::filesystem::path& images_dir
@@ -510,8 +522,10 @@ private:
         for (size_t i = 0; i < images.size(); ++i) {
             const auto& img = images[i];
 
-            // 目标路径：images_dir/<file_name>
-            auto save_path = images_dir / img.file_name;
+            // 目标路径：images_dir/<basename(file_name)>——parse_image 已统一 basename，
+            // 这里再取一次 filename 防御其他调用来源，保证落盘平铺不建子目录。
+            auto save_path = images_dir /
+                std::filesystem::path(img.file_name).filename();
 
             // 已存在则跳过下载
             if (std::filesystem::exists(save_path)) {
@@ -634,6 +648,7 @@ private:
     }
 
     // 写字符串到文件
+private:
     static bool write_file(const std::filesystem::path& path, const std::string& content) {
         try {
             // 确保父目录存在

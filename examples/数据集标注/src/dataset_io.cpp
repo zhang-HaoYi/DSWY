@@ -96,10 +96,15 @@ bool build_instances_json(const project& proj, std::string& out_text, std::strin
         const auto& im = proj.images[i];
         json_value img;
         img["id"] = json_value(i + 1);
-        img["file_name"] = json_value("train/" + im.file);
+        // 平铺口径：file_name 写回 im.file 本身（导入侧已按 basename 在 images/ 下定位），
+        // 不再注入 train/ 等子目录前缀（前缀是历史 ndjson 转义遗留 bug，用户裁定一并修）；
+        // 帧条目的 file 语义按协议为所属视频 file_name，保持原样不动。
+        img["file_name"] = json_value(im.file);
         img["width"] = json_value(im.width);
         img["height"] = json_value(im.height);
-        img["split"] = json_value("train");
+        // split 写真实值：优先用源文件 images[].split（导入期保留），缺失时回退既有的
+        // train 缺省口径，保证旧链路（indices_by_split("train") 等）行为不回归。
+        img["split"] = json_value(im.split.empty() ? "train" : im.split);
         // 帧即图片：video_id + frame_index 成对写出，标注照常挂 image_id。
         if (im.is_frame) {
             img["video_id"] = json_value(im.video_id);

@@ -98,6 +98,8 @@ public:
 // info/categories/images/annotations。关键点跟随框：杂草1→生长点1（slot 0）；
 // v 映射默认 准确点=1/遮挡点=2（当前框架约定），可反转为 2/1；
 // v==0 存 0、保护框恒 9 零占位（不参与关键点学习）是项目不变量。
+// images[].file_name 平铺口径（写 im.file 本身，不注入子目录前缀），
+// images[].split 写真实值（缺省 train），均由 build_instances_json 统一承载。
 class coco_pose_exporter : public exporter {
 public:
     std::string id() const override { return "coco-pose-json"; }

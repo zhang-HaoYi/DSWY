@@ -75,6 +75,9 @@ struct image_record {
     bool is_frame = false;
     int video_id = 0;
     int frame_index = 0;
+    // 数据集划分（train/val/test 等）：导入期从源 images[].split 保留，
+    // 保存/导出写回该真实值（缺失时写端回退 train 缺省口径）。
+    std::string split = "train";
 };
 
 // ---- 视频元数据（协议字段落地；库内无逐帧解码 API，帧看作图片复用标注逻辑）----

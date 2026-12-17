@@ -387,7 +387,24 @@ core::aligned_vector<float> DetectDataset::load_and_letterbox(size_t index) cons
 
     if (!img_info.file_name.empty()) {
         auto ip = images_dir_ / img_info.file_name;
-        if (std::filesystem::exists(ip)) {
+        // basename 回退：file_name 带子目录前缀（历史 ndjson 转义遗留，如 train/xxx.jpg）
+        // 而磁盘 images/ 平铺时，按文件名兜底定位（用户裁定：DSWY 系列不读子目录前缀，
+        // 仅按 basename 读图）；原样路径存在（合法嵌套布局）仍按原样优先，不回归。
+        bool found = std::filesystem::exists(ip);
+        if (!found) {
+            const size_t sep = img_info.file_name.find_last_of("/\\");
+            if (sep != std::string::npos && sep + 1 < img_info.file_name.size()) {
+                const std::string base = img_info.file_name.substr(sep + 1);
+                auto bp = images_dir_ / base;
+                if (std::filesystem::exists(bp)) {
+                    print(MES::_inf, "图像路径回退 basename 命中: {} -> {}",
+                          img_info.file_name, base);
+                    ip = bp;
+                    found = true;
+                }
+            }
+        }
+        if (found) {
 #ifdef USE_OPENCV
             cv::Mat img = cv::imread(ip.string(), cv::IMREAD_COLOR);
             if (!img.empty()) {
