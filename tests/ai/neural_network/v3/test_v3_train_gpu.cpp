@@ -7,7 +7,7 @@
 //      非空回退原因、独立诊断 CSV 写出且非空；
 //   ③ 前向数值：同一份权重、同一输入，CPU 前向与 DX12 前向的 det 输出逐元素比较
 //      （max_abs / max_rel / NaN 计数；硬门 = 无 NaN 且 max_rel <= 5e-2）；
-//   ④ device=RHI + 批化 n>1 的确定性拒绝（V3TR1022，非静默）。
+//   ④ device=RHI + 批化 n>1 的确定性拒绝（V3TR1030，非静默）。
 //
 // 根因锁定（Trainer 装配后首次 GPU 前向用初始化后权重）在 test_v3_trainer.cpp 的
 // first_forward_uses_initialized_weights_on_rhi 用例，因为它需要构造真实 Trainer。
@@ -33,6 +33,7 @@
 #include "AI/neural_network/v3/registry/registry.h"
 #include "AI/neural_network/v3/run/train_session.h"
 #include "AI/neural_network/v3/train/train_plan.h"
+#include "AI/neural_network/v3/train/trainer.h"
 #include "rhi/force_register_all.h"
 
 #include <algorithm>
@@ -287,6 +288,24 @@ DEBUG_TEST(train_gpu, default_cpu_no_side_effects) {
     std::cout << "[t8-gpu] cpu 缺省: device=CPU gpu_active=0 fwd_gpu=0 bytes=0/0 "
                  "两次前向逐位相同"
               << std::endl;
+
+    // T8 修复轮 B2：错误码契约（TrainSession 不与 LossBridge / Trainer 同号；
+    // 旧 V3TR1016 归 LossBridge 损失 setup、V3TR1017 作废不得复用）。
+    DEBUG_EXPECT_TRUE(std::string(v3run::kErrDeviceUnavailable) == "V3TR1028");
+    DEBUG_EXPECT_TRUE(std::string(v3run::kErrGpuOutput) == "V3TR1029");
+    DEBUG_EXPECT_TRUE(std::string(v3run::kErrDeviceBatch) == "V3TR1030");
+    DEBUG_EXPECT_TRUE(std::string(v3run::kErrDeviceUnavailable) != v3train::kErrLossSetup);
+    DEBUG_EXPECT_TRUE(std::string(v3run::kErrGpuOutput) != v3train::kErrLossSetup);
+    DEBUG_EXPECT_TRUE(std::string(v3run::kErrDeviceUnavailable) != v3train::kErrSampleShape);
+    DEBUG_EXPECT_TRUE(std::string(v3run::kErrGpuOutput) != v3train::kErrSampleShape);
+    DEBUG_EXPECT_TRUE(std::string(v3run::kErrDeviceBatch) != v3train::kErrTrainerRuntime);
+    // 已跑过前向再切设备：确定性 V3TR1028（该检查在设备可用性分支之前，不依赖 DX12）。
+    auto dev_after = s1.set_device(compute::compute_device::RHI);
+    DEBUG_EXPECT_TRUE(!dev_after.ok());
+    if (!dev_after.ok()) {
+        DEBUG_EXPECT_TRUE(dev_after.message().find("V3TR1028") != std::string::npos);
+        std::cout << "[t8-gpu] 切设备拒绝: " << dev_after.message() << std::endl;
+    }
 }
 
 // ── ② 设备证据 + 逐节点路由 + 独立诊断产物 ─────────────────────────────────
@@ -345,11 +364,71 @@ DEBUG_TEST(train_gpu, dx12_evidence_and_routing) {
         DEBUG_EXPECT_TRUE(nd.fwd_backend != "-");
         if (nd.fwd_backend == "cpu") DEBUG_EXPECT_TRUE(!nd.fwd_reason.empty());
     }
+    // T8-3：GPU 常驻前向+反向路由（用户 2026-12-16 裁定：c2f/sppf/detect_head 与多输入
+    // concat 重新上 GPU）。全 37 节点路由 dx12；前向全 GPU；反向由 GPU 常驻入口完成、
+    // 0 CPU 回退；梯度累加走 GPU（add_gpu）。完整反向计数断言在下方注入 dPred 后检查。
+    DEBUG_EXPECT_TRUE(s.gpu_stats().plan_gpu_nodes == static_cast<int>(fwd_nodes));
+    DEBUG_EXPECT_TRUE(s.gpu_stats().plan_cpu_nodes == 0);
+    DEBUG_EXPECT_TRUE(st.fwd_gpu_nodes == static_cast<std::uint64_t>(fwd_nodes));
+    DEBUG_EXPECT_TRUE(st.fwd_operator_cpu_nodes == 0 && st.fwd_gpu_failed_nodes == 0);
+    for (std::size_t i = 0; i < fwd_nodes; ++i) {
+        const auto& nd = s.node_devices()[i];
+        DEBUG_EXPECT_TRUE(nd.fwd_backend == "dx12" && nd.fwd_reason.empty());
+    }
     std::cout << "[t8-gpu] 前向路由: " << st.summary() << std::endl;
 
     // 独立产物非空（与训练 profile 的 schema 不共用文件）
     auto csv = s.write_gpu_diag_csv();
     DEBUG_EXPECT_TRUE(csv.ok());
+
+    // T8-3：GPU 常驻反向——对 det 输出注入全零 dPred（只验路径与计数，不验数值），
+    // 反向应全走 GPU 常驻入口：32 单输入 + 5 多输入，0 CPU 回退，参数梯度读回 37 节点。
+    // det 值名以计划损失节点 pred_value 为权威（与 Trainer 的 det_value_ 同源）。
+    const std::string det_value =
+        s.plan().losses.empty() ? std::string() : s.plan().losses.front().pred_value;
+    const auto* det_slot = det_value.empty() ? nullptr : s.grad_slot("grad/" + det_value);
+    DEBUG_EXPECT_TRUE(det_slot != nullptr);
+    if (det_slot != nullptr) {
+        // det 梯度槽可能是动态槽（计划字节 0，count=0）⇒ 注入尺寸取前向输出元素数
+        const std::size_t det_size =
+            (det_slot->dynamic || det_slot->count == 0)
+                ? (o.value().empty() ? 0 : o.value().front().size())
+                : det_slot->count;
+        auto inj = s.inject_dpred(det_value, std::vector<float>(det_size, 0.0f));
+        DEBUG_EXPECT_TRUE(inj.ok());
+        if (!inj.ok()) {
+            std::cout << "[t8-gpu] 注入 dPred 失败: " << inj.message() << std::endl;
+            return;
+        }
+        auto bwd = s.backward();
+        DEBUG_EXPECT_TRUE(bwd.ok());
+        if (!bwd.ok()) {
+            std::cout << "[t8-gpu] 反向失败: " << bwd.message() << std::endl;
+            return;
+        }
+        const auto& bst = s.gpu_stats();
+        DEBUG_EXPECT_TRUE(bst.bwd_gpu_nodes + bst.bwd_gpu_multi_nodes ==
+                          static_cast<std::uint64_t>(fwd_nodes));
+        DEBUG_EXPECT_TRUE(bst.bwd_cpu_nodes == 0 && bst.bwd_no_gpu_impl_nodes == 0 &&
+                          bst.bwd_plan_cpu_nodes == 0 && bst.bwd_gpu_failed_nodes == 0);
+        DEBUG_EXPECT_TRUE(bst.bwd_gpu_multi_nodes > 0);
+        DEBUG_EXPECT_TRUE(bst.gpu_grad_add_gpu_calls > 0);
+        DEBUG_EXPECT_TRUE(bst.param_flush_calls > 0);
+        for (std::size_t i = 0; i < fwd_nodes; ++i) {
+            const auto& nd = s.node_devices()[i];
+            DEBUG_EXPECT_TRUE(nd.bwd_backend == "dx12" && nd.bwd_reason.empty());
+        }
+        std::cout << "[t8-gpu] 常驻反向计数: bwd_gpu=" << bst.bwd_gpu_nodes
+                  << " bwd_gpu_multi=" << bst.bwd_gpu_multi_nodes
+                  << " bwd_cpu=" << bst.bwd_cpu_nodes
+                  << " gpu_grad_add=" << bst.gpu_grad_add_gpu_calls
+                  << " gpu_grad_dl=" << bst.gpu_grad_downloads
+                  << " gpu_grad_ul=" << bst.gpu_grad_uploads
+                  << " param_flush=" << bst.param_flush_calls
+                  << " lazy_mirror_downloads=" << bst.lazy_mirror_downloads
+                  << " down_bytes=" << bst.download_bytes
+                  << " up_bytes=" << bst.upload_bytes << std::endl;
+    }
 }
 
 // ── ③ 前向数值：CPU vs DX12（同一份权重、同一输入）────────────────────────
@@ -402,7 +481,7 @@ DEBUG_TEST(train_gpu, dx12_forward_parity) {
     }
 }
 
-// ── ④ A2 第 1 步：device=RHI + 批化 n>1 必须确定性拒绝（V3TR1022），绝不静默全 CPU ──
+// ── ④ A2 第 1 步：device=RHI + 批化 n>1 必须确定性拒绝（V3TR1030），绝不静默全 CPU ──
 DEBUG_TEST(train_gpu, rhi_batch_rejected) {
     // 显式钉住 env=1（不受外部 MYLIB_V3_TRAIN_BATCH 影响），退出恢复。
     const char* saved = std::getenv("MYLIB_V3_TRAIN_BATCH");
@@ -430,8 +509,8 @@ DEBUG_TEST(train_gpu, rhi_batch_rejected) {
     auto r = s.forward_batch(samples);
     DEBUG_EXPECT_TRUE(!r.ok());
     if (!r.ok()) {
-        const bool is_1022 = r.message().find("V3TR1022") != std::string::npos;
-        DEBUG_EXPECT_TRUE(is_1022);
+        const bool is_1030 = r.message().find("V3TR1030") != std::string::npos;
+        DEBUG_EXPECT_TRUE(is_1030);
         std::cout << "[t8-gpu] 批化拒绝: " << r.message() << std::endl;
     }
     // 拒绝计数非静默：拒绝后前向计数为 0，不会「全 CPU 却 GPU 计数看似在跑」。

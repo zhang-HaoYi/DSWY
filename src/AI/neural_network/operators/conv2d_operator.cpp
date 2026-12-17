@@ -480,26 +480,23 @@ mylib::result<Tensor> Conv2dOperator::forward(const Tensor& input) {
         core::intraop_serial_timer serial_time(sched);
         core::intraop_subtask_scope no_inner(0);
         // ── 原单线程路径（V1 / 训练链 / 决策器判定不值得并行；逐位不变）──
-        core::aligned_vector<float> col_buf(col_size, 0.0f);
-
-        // 逐样本 im2col + GEMM
+        // T8-4：im2col 直接写入 cached_col_ 的本样本槽位，省去 col_buf 分配与逐样本
+        // 整块 memcpy（im2col 覆盖全部元素，值不变 ⇒ 与改前位级一致）。
         for (size_t n = 0; n < N; ++n) {
             // 定位当前样本输入 [C, H, W]
             const float* sample_in = input.data() + n * C * H * W;
+            float* col_dst = cached_col_.data() + n * col_size;
 
-            // im2col
+            // im2col（直接落缓存）
             im2col(sample_in, static_cast<int>(C), H, W,
                    k, k, p, p, s, s,
-                   col_buf.data(), Hout, Wout);
-
-            // 缓存当前样本的 col 数据
-            std::memcpy(cached_col_.data() + n * col_size, col_buf.data(), col_size * sizeof(float));
+                   col_dst, Hout, Wout);
 
             // GEMM: out = W * col + bias
             float* sample_out = out_buf.data() + n * out_channels_ * out_spatial;
             auto gr = core::gemm(M, out_spatial, K,
                                  Wmat, K,
-                                 col_buf.data(), out_spatial,
+                                 col_dst, out_spatial,
                                  sample_out, out_spatial);
             if (!gr.success) {
                 return mylib::result<Tensor>::failure(

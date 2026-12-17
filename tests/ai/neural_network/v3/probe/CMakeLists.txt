@@ -221,3 +221,53 @@ endif()
 if(MSVC)
     target_compile_options(t17_lr_sweep PRIVATE /bigobj)
 endif()
+
+# ==============================================================================
+# T8 调试层采证探针：开态（MYLIB_V3_PROFILE=1，连带 RHI_DEBUG_ENABLE）真实训练
+# CPU / DX12 两臂性能产物 + 调试层开销证据（2026-12-16 追加）
+#
+# 不进 ctest、不进默认构建（EXCLUDE_FROM_ALL）；无 option、不改缓存。定向：
+#   cmake --build build --config Release --target train_profile_probe
+#   build\tests\Release\neural_network\train_profile_probe.exe
+#       --dataset examples/model/res/datasets/123 --out build/profile_evidence/cpu_123
+#       --device cpu|dx12 [--batch 1] [--img 640] [--epochs 1] [--seed 42] [--take 1]
+#
+# 配方照 tests/ai/neural_network/CMakeLists.txt 的 test_v3_train_profile（镜像开态）：
+#   T2 起开态由统一 cmake 入口提供（原目标级 COMPILE_DEFS MYLIB_V3_PROFILE=1 已按
+#   C3 移除：调试开关禁止目标级私带，ODR 混态清零）——取证前先
+#   cmake -S . -B build -DMYLIB_DEBUG_LAYER=ON 配置，全局 -DMYLIB_V3_PROFILE=1
+#   同时作用于探针与其链接的生产库（同值无分叉，同样不改公共头）；
+#   把 v3/train 的 7 个 TU 与本探针一起编（不链接
+#   ai_neural_network_v3_train，否则同名符号重复）；依赖面与 TEST_TRAIN_PROFILE 同形。
+# ==============================================================================
+mylib_add_executable(
+    NAME train_profile_probe
+    SOURCES train_profile_probe.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/loss/loss.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/train/train_plan.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/train/train_runner.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/run/train_session.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/train/loss_bridge.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/train/trainer.cpp
+            ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/train/train_profile.cpp
+    DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
+)
+set_target_properties(train_profile_probe PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+target_link_libraries(train_profile_probe PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(train_profile_probe PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(train_profile_probe PRIVATE mylib_rhi_vulkan)
+endif()
+target_compile_definitions(train_profile_probe PRIVATE
+    SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+if(MSVC)
+    target_compile_options(train_profile_probe PRIVATE /bigobj)
+endif()

@@ -368,15 +368,17 @@ c2f 构成复测（`MYLIB_C2F_PROFILE=1`，640，3 帧）：c2f 每帧 **1930.6 
 
 schema id = `v3-train-profile/1`。推理 13 字段 schema（v3_profile.csv / v3_profile.json）**不受影响、不被追加键、不与本层同名**。
 
-**阶段定义（trainer.cpp 的插桩点，逐样本或逐批调用）**：
+**阶段定义（trainer.cpp 的插桩点；A1 批维栈化后：逐样本节拍每样本一次，批化节拍 forward/backward 每批一次、data/loss 仍逐样本）**：
 
 | stage | 粒度为 | 计时区间 | calls 口径 |
 |---|---|---|---|
-| data | 每样本 | `Trainer::fetch`（Dataset::get + 画布校验） | 每次 1 |
-| forward | 每样本 | `Trainer::forward_det`（一次 `TrainSession::forward`，含全部前向节点） | 每次 1 |
-| loss | 每样本 | `LossBridge::step_sample`（assign + loss + dPred） | 每次 1 |
-| backward | 每样本 | `TrainSession::backward`（含全部反向节点） | 每次 1 |
+| data | 每样本（两节拍同） | `Trainer::fetch`（Dataset::get + 画布校验） | 每次 1（批化节拍一次记 nb） |
+| forward | 逐样本节拍每样本；批化节拍每批 | `Trainer::forward_det`（逐样本）或 `TrainSession::forward_batch`（批化），含全部前向节点 | 每次 1 |
+| loss | 每样本（两节拍同） | `LossBridge::step_sample`（assign + loss + dPred）；批化节拍在批输出切片上逐样本算 | 每次 1 |
+| backward | 逐样本节拍每样本；批化节拍每批 | `TrainSession::backward`（含全部反向节点） | 每次 1 |
 | step | 每批 | `Optimizer::step`（含梯度裁剪；不含 zero_grad） | 每次 1 |
+
+A1 批化后 R1 门改登记为 `forward_calls × batch_size == 样本数`（backward 同；data/loss 的 calls 仍等于样本数，step 的 calls 等于样本数 / batch_size），`samples` 列始终是实际覆盖的样本数；节点数仍等于同阶段节点行数。
 
 **节点行口径**：
 
@@ -384,7 +386,8 @@ schema id = `v3-train-profile/1`。推理 13 字段 schema（v3_profile.csv / v3
 - wall_ms：该节点在本执行线程上的实际墙钟。训练执行体只有 driver 一种前向形态（见 [train.md](./train.md) §11.1），故每节点就是一个执行单元、落在调用线程上。
 - concurrency：该节点投递的执行单元数。driver 恒 1。曾经试验的 pool 形态（整节点投线程池、取同波次派发宽度）已删除，字段保留恒 1，schema 不变。
 - `tasks`：节点执行任务数（本执行体一个节点就是一个任务，恒 1）。
-- `grad_bytes`：仅反向节点有意义 = 该节点产出的输入梯度总字节数（`gin` 各张量元素数 × 4）；前向节点恒 0。
+- `grad_bytes`：仅反向节点有意义 = 该节点产出的输入梯度总字节数（CPU 路径 = `gin` 各张量元素数 × 4；T8-3 GPU 常驻反向 = 经 `backward_gpu_tensor` / `backward_gpu_multi_tensor` 返回的 GPU 梯度张量 `size_bytes()` 之和，不下载）；前向节点恒 0。
+- T8-3 调试层：GPU 常驻反向的节点墙钟含 `backward_gpu_tensor` / `backward_gpu_multi_tensor` 调用与 GPU 梯度累加；输入梯度留在 `gpu_grads_` 不回写 CPU 梯度槽，故 `grad_bytes` 照常非零（仅节点数/行数口径不变）。关闭态该累加仅为编译期空闲变量，零运行时开销。
 - `epoch / batch / step`：训练上下文，由 `Trainer` 每个样本设置一次；`step` = session 的累计前向次数（一次前向 + 一次反向为一步）。
 - 输出排序：step 升序 → phase（forward 先）→ node 升序。
 - 阶段行 `nodes` 列由节点行本身累加（唯一事实源）⇒ 恒等于同阶段节点行数。
@@ -407,27 +410,29 @@ schema id = `v3-train-profile/1`。推理 13 字段 schema（v3_profile.csv / v3
 | `test_v3_train_profile` | 镜像开态（7 个 v3/train TU 按 `MYLIB_V3_PROFILE=1` 编译） | 产物字段表/键序冻结；前向行数 = 前向调用数 × 计划前向节点数（逐 step 亦校验）；阶段 `nodes` 列 = 节点行数；阶段总时长 ≥ 同阶段节点墙钟之和；反向行节点都在 `plan.backward_order` 内且 `grad_bytes` 非零；**同 seed 有层/无层两次训练的参数快照与批 loss 序列逐位相同** |
 | `test_v3_train_profile_off` | 生产库关态（Release 缺省） | 关态两次训练逐位相同，并打印跨构建输出指纹 |
 
-两个可执行都打印 `[v3-train-profile][gate] outputs fnv1a64=…`；T6 实现轮两值同为 **13099571715898345582**（合成小网 12 样本 / batch 4 / 1 epoch / seed 42），即插桩对训练数值零影响。
+两个可执行都打印 `[v3-train-profile][gate] outputs fnv1a64=…`；T6 实现轮两值同为 **13099571715898345582**（合成小网 12 样本 / batch 4 / 1 epoch / seed 42），即插桩对训练数值零影响。T8-7（2026-12-17）v3 训练入口初始化 `CPUDispatch` 后 GEMM 由 NAIVE 改走 AVX-512，两值实测同为 **11893204974600576721**（旧值归档，合成小网 `train_loss` 仍为 23.6758）；on/off 位级相等的门不变。
 
 **执行面配方：生产口径 vs 测量口径（T7 第二波，2026-12-13）**——真网读数的分母不止受算子实现影响，还受线程池配方影响，两者必须分开登记：
 
 | 项 | 生产口径（交付程序） | T6/T7 前期的测量口径 | 现在 |
 |---|---|---|---|
 | 线程池宽度 | `examples/model/main.cpp:35-38` 无参 `pool.init()` ⇒ 核心 = `runtime::device::logical_thread_count()`（本机 32）、最大 = 2×核心 = 64、亲和性默认开（`src/runtime/thread_pool.cpp:630-634`、`include/runtime/thread_pool.hpp:104-110`） | bench/profile 的 `ensure_pool()` 取 `hardware_concurrency()/2`（16/32） | 已改为无参 `pool.init()`，与生产逐字同源（`bench_train_baseline.cpp`、`test_v3_train_profile.cpp`） |
-| `CPUDispatch` | v1 经 `dag_builder.cpp:651` → `runtime_scheduler.cpp:77` 初始化；**v3 训练路径不经 RuntimeScheduler ⇒ 生产 v3 未初始化** | 同生产（两臂不同：v1 有、v3 无） | 仍然保持「v3 不初始化」：实测补上它会把真网 train_loss 从 36.2248 改成 36.747（AVX-512 实现选路改数值路径），见 train.md §13.12.4 |
+| `CPUDispatch` | v1 经 `dag_builder.cpp:651` → `runtime_scheduler.cpp:77` 初始化；T7 时 v3 训练路径不经 RuntimeScheduler ⇒ 未初始化 | 同生产（两臂不同：v1 有、v3 无） | T8-7（2026-12-17）起 v3 训练在 `Trainer::init` 与 `TrainSession::init` 调用 `CPUDispatch::instance().init()`：GEMM 走 AVX-512、BN 归一化内核走 AVX-512（本机），真网 loss 由 36.2248 改走 AVX-512 路径（重新标定，见 train.md §13.15.14）；v3 推理执行器仍不初始化（C8 范围外，仅登记）；§13.12.4 的「v3 不初始化」旧配方作废 |
 | 池实例 | 同一进程只有一个池、只 init 一次（`thread_pool.cpp:600-603`），v1/v3 共用 | 同样共用，但 v3 臂自建了更窄的池 | 同生产 |
 
 跨轮比较纪律：真网/bench 读数必须标明池宽度与 `CPUDispatch` 状态；16/32 口径的历史读数（T6 基线、§13.11 的 155.834 s 等）不可与生产口径（32/64）混比。详细 A/B 与数值证据见 train.md §13.12。
 
-**取证读数（合成小网，64×64、5 前向节点、12 样本、batch 4、1 epoch；仅示字段完整性与量级，不作为性能结论）**：
+**取证读数（合成小网，64×64、5 前向节点、12 样本、batch 4、1 epoch；A1 批化口径，仅示字段完整性与量级，不作为性能结论）**：
 
 | stage | calls | samples | nodes | total_ms |
 |---|---|---|---|---|
-| data | 12 | 12 | 0 | 0.515 |
-| forward | 12 | 12 | 60 | 5.048 |
-| loss | 12 | 12 | 0 | 36.191 |
-| backward | 12 | 12 | 60 | 8.145 |
-| step | 3 | 12 | 0 | 0.029 |
+| data | 12 | 12 | 0 | 0.5461 |
+| forward | 3 | 12 | 15 | 4.9815 |
+| loss | 12 | 12 | 0 | 34.0606 |
+| backward | 3 | 12 | 15 | 8.0911 |
+| step | 3 | 12 | 0 | 0.0495 |
+
+节点行口径：nodes = 批次数 × 节点数（forward/backward 3 × 5 = 15；T6 逐样本时代的旧表为 12 × 5 = 60，已作废，保留为历史理由说明）。上表读数取自 2026-12-16 T8 修复轮自跑 test_v3_train_profile（v3_train_profile_stages.csv），用例断言见 test_v3_train_profile.cpp：forward/backward calls × batch == 样本数。
 
 **易错点**：
 

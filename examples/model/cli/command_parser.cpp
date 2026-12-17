@@ -98,6 +98,15 @@ bool parse_engine_str(const std::string& s, DemoEngine& out) {
     return false;
 }
 
+// T8-5：训练引擎（v1=冻结 DAGTrainer，v3=新训练后端 ONNX-only）。与推理引擎枚举分开：
+// 训练没有 v2 档。
+bool parse_train_engine_str(const std::string& s, DemoTrainEngine& out) {
+    const std::string k = to_lower_copy(s);
+    if (k == "v1") { out = DemoTrainEngine::V1; return true; }
+    if (k == "v3") { out = DemoTrainEngine::V3; return true; }
+    return false;
+}
+
 /// 文件系统路径 -> UTF-8 显示串（Windows 中文路径安全；仅用于日志与列表输出）
 std::string path_to_utf8(const fs::path& p) {
     const std::u8string u8 = p.u8string();
@@ -282,6 +291,13 @@ bool apply_train_section(const json& section, CommandPlan& plan, std::string& er
                       "（可用: cpu / opengl / dx12）";
                 return false;
             }
+        } else if (k == "engine") {
+            if (!v.is_string()) return type_fail();
+            if (!parse_train_engine_str(v.get<std::string>(), plan.train_.train_engine)) {
+                err = "配置文件 train.engine 取值无效: " + v.get<std::string>() +
+                      "（可用: v1 / v3）";
+                return false;
+            }
         } else if (k == "checkpoint_dir") {
             if (!v.is_string()) return type_fail();
             plan.train_.checkpoint_dir = v.get<std::string>();
@@ -301,7 +317,7 @@ bool apply_train_section(const json& section, CommandPlan& plan, std::string& er
         } else {
             err = "配置文件 train 节未知键: " + k +
                   "（可用键: model, dataset, epochs, batch_size, learning_rate, "
-                  "weight_decay, optimizer, device, checkpoint_dir, vis_dir, "
+                  "weight_decay, optimizer, device, engine, checkpoint_dir, vis_dir, "
                   "val_interval, log_every；见 --help）";
             return false;
         }
@@ -542,6 +558,13 @@ bool parse_train_args(const std::vector<std::string>& rest,
             if (!v) return false;
             if (!parse_device_str(*v, plan.train_.gpu_backend)) {
                 err = "选项 --device 取值无效: " + *v + "（可用: cpu / opengl / dx12）";
+                return false;
+            }
+        } else if (t == "--engine") {
+            const std::string* v = value_of("--engine");
+            if (!v) return false;
+            if (!parse_train_engine_str(*v, plan.train_.train_engine)) {
+                err = "选项 --engine 取值无效: " + *v + "（训练可用: v1 / v3）";
                 return false;
             }
         } else if (t == "--checkpoint-dir") {
@@ -800,13 +823,15 @@ std::vector<std::string> help_lines() {
         "    --lr <正数>                初始学习率",
         "    --weight-decay <非负数>    权重衰减",
         "    --optimizer <名称>         优化器（如 sgd / adam）",
-        "    --device <cpu|opengl|dx12> 计算设备",
+        "    --device <cpu|opengl|dx12> 计算设备（v3 训练只支持 cpu / dx12；opengl 确定性拒绝）",
+        "    --engine <v1|v3>           训练引擎，缺省 v1（v1=冻结 DAGTrainer；v3=ONNX-only）",
         "    --checkpoint-dir <路径>    模型输出目录（缺省 res/models/<模型名>）",
         "    --vis-dir <路径>           可视化目录（缺省 <checkpoint-dir>/visualization）",
         "    --val-interval <非负整数>  验证间隔轮数",
         "    --log-every <非负整数>     日志间隔轮数",
         "  示例:",
         "    model --train yolov8n 4 100 --batch-size 8 --device dx12",
+        "    model --train yolov8n 123 1 --device dx12 --engine v3（v3 训练 DX12，产物 ONNX-only）",
         "    model --train net_cfg.json 4 50（模型参数用网络配置路径）",
         "    model --config train_cfg.json --train（三项位置参数与超参来自配置）",
         "",
@@ -844,7 +869,7 @@ std::vector<std::string> help_lines() {
         "                                        （命令行位置参数与超参选项覆盖配置）",
         "    model --config cfg.json --run       链式: 按配置超参执行推理",
         "  train 节键: model, dataset, epochs, batch_size, learning_rate, weight_decay,",
-        "              optimizer, device, checkpoint_dir, vis_dir, val_interval, log_every",
+        "              optimizer, device, engine, checkpoint_dir, vis_dir, val_interval, log_every",
         "  run 节键:   model, engine, device, conf, iou, video, camera",
         "  配置示例（train_cfg.json）:",
         "    {",
@@ -981,7 +1006,8 @@ int execute(CommandPlan& plan, const CommandWriter& w) {
                 << " 批大小=" << plan.train_.batch_size
                 << " 学习率=" << plan.train_.learning_rate
                 << " 优化器=" << plan.train_.optimizer
-                << " 设备=" << device_to_string(plan.train_.gpu_backend);
+                << " 设备=" << device_to_string(plan.train_.gpu_backend)
+                << " 引擎=" << demo_train_engine_name(plan.train_.train_engine);
             w.line(oss.str());
             if (!plan.train_.network_config_path.empty()) {
                 w.line("网络配置文件: " + plan.train_.network_config_path);

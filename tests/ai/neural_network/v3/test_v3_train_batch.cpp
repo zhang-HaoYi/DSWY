@@ -566,6 +566,8 @@ struct train_arm {
     std::size_t samples = 0;
     std::size_t fallback_nodes = 0;
     std::size_t native_nodes = 0;
+    std::vector<char> batch_native;
+    std::vector<std::string> batch_reason;
 };
 
 train_arm run_train(std::size_t samples, std::size_t batch) {
@@ -623,6 +625,8 @@ train_arm run_train(std::size_t samples, std::size_t batch) {
     const auto& bs = tr.value()->session()->batch_stats();
     out.fallback_nodes = static_cast<std::size_t>(bs.batch_fallback_nodes);
     out.native_nodes = static_cast<std::size_t>(bs.batch_native_nodes);
+    out.batch_native = bs.batch_native;
+    out.batch_reason = bs.batch_reason;
     out.ok = true;
     return out;
 }
@@ -864,6 +868,16 @@ DEBUG_TEST_F(a1_batch_fixture, fallback_count_provable) {
     // 小网 4 个 conv2d 是 native，detect_head 是 fallback ⇒ native=4, fallback=1
     DEBUG_EXPECT_EQ(arm.native_nodes, static_cast<std::size_t>(4));
     DEBUG_EXPECT_EQ(arm.fallback_nodes, static_cast<std::size_t>(1));
+    // 回退原因非空：逐节点 reason 与计数同源，fallback 节点必须带原因（不得静默回退）。
+    DEBUG_EXPECT_EQ(arm.batch_native.size(), arm.batch_reason.size());
+    std::size_t fallback_with_reason = 0;
+    for (std::size_t i = 0; i < arm.batch_native.size(); ++i) {
+        if (arm.batch_native[i]) continue;
+        if (!arm.batch_reason[i].empty()) ++fallback_with_reason;
+        std::cout << "[a1-batch-fallback] node=" << i
+                  << " reason=" << arm.batch_reason[i] << std::endl;
+    }
+    DEBUG_EXPECT_EQ(fallback_with_reason, arm.fallback_nodes);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════

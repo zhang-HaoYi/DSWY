@@ -177,6 +177,16 @@ mylib_add_executable(
     SOURCES test_conv2d_op.cpp
     DEPENDS ai_neural_network debug_test
 )
+# T8-4：补链 GL/DX12 后端解析 GLEW 符号（compute_context_vram TU 的存量 LNK2001，
+# 同 test_bn_op / test_conv_bn_silu_fusion 先例，与该测试的算子断言无关）
+target_link_libraries(test_conv2d_op PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_conv2d_op PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 add_test(NAME test_conv2d_op COMMAND test_conv2d_op)
 
 # ------------------------------------------------------------------------------

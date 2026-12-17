@@ -665,21 +665,40 @@ build\tests\Release\neural_network\t10_3_gpu_exec.exe [onnx|json|both|keys|syn|f
 > 三条裁定，避免把推理的容差门/回退位级承诺误套到训练。
 
 1. **批维栈化 + RHI 显式拒绝**：训练侧 `forward_batch` 在 device=RHI 且 n>1 时返回
-   `V3TR1022`，GPU 训练请用 `MYLIB_V3_TRAIN_BATCH=0` 逐样本档。理由：批化驱动只调
+   `V3TR1030`（T8 修复轮自原 V3TR1022 重编号，避开 Trainer 的 kErrTrainerRuntime），GPU 训练请用 `MYLIB_V3_TRAIN_BATCH=0` 逐样本档。理由：批化驱动只调
    CPU 算子入口，放行就是静默全 CPU 且 GPU 计数陈旧（详见 train.md §13.15.1）。
-2. **复合算子 CPU 边界**：c2f/sppf/detect_head 无 `backward_gpu_impl`，从训练 GPU 前向
-   路由排除（`composite_cpu_boundary`），从源头消除 T8 一期的 NaN 病根；其余节点仍走
-   DX12 前向（plan_gpu=27/plan_cpu=10，10 个 CPU 含 8 c2f + 1 sppf + 1 detect_head）。
-   前向 parity nan=0、max_abs≈1.16e-06，仍落在训练侧登记容差内。
-3. **惰性镜像**：训练侧 CPU 镜像只在 plan.outputs / 反向边界 / 回退算子输入需要时
-   下载（`lazy_mirror_downloads` 计数），替代 T8 一期逐节点 eager 镜像。白名单与本章
-   §11 推理 `op_gpu_path_never_needs_cpu_input` 同源。down_bytes 前后见 train.md §13.15.3。
+2. **复合算子 CPU 边界（A2 历史口径；T8-3 已撤销）**：A2 曾把 c2f/sppf/detect_head 从训练 GPU 前向路由排除（`composite_cpu_boundary`，plan_gpu=27/plan_cpu=10），理由是没有 `backward_gpu_impl` 导致 T8 一期的 NaN 病根。**T8-3（2026-12-16 用户裁定 B）已移除该排除**：复合算子与多输入 concat 重新路由 dx12，改用 GPU 常驻反向（`backward_gpu_tensor` / `backward_gpu_multi_tensor`），实测 plan_gpu=37/plan_cpu=0、fwd_gpu=37、bwd_gpu=32 + bwd_gpu_multi=5、bwd_cpu=0。以下两段「A2」读数保留为历史。
+3. **惰性镜像（A2 历史口径；T8-3 继续沿用）**：训练侧 CPU 镜像只在 plan.outputs / CPU 消费者 / 回退算子输入需要时下载（`lazy_mirror_downloads` 计数），替代 T8 一期逐节点 eager 镜像。白名单与本章 §11 推理 `op_gpu_path_never_needs_cpu_input` 同源。T8-3 后数据集 123 单图 `lazy_mirror_downloads` 从 23 降到 1（只剩 plan.outputs），down_bytes 从 100,213,888 降到 14,290,508（详见 train.md §13.16）。
 4. **修复轮根因（2026-12-15，train.md §13.15.8）**：`Trainer::init` 第 8 步
    `set_device(RHI)` 把初始化前权重传到 GPU 并绑定 Parameter 版本，第 9 步
    `init_params` 只写 `value()` 不 `touch()`，导致首次 GPU 前向用旧权重（激活全零、
    反向量级爆炸成 NaN）。修法：初始化循环后对全部参数 `touch()`，按 Parameter 版本
    契约让首次前向重传。根因锁定用例 =
    `test_v3_trainer.first_forward_uses_initialized_weights_on_rhi`（装配后首步 GPU
-   前向与 CPU 参考会话对拍，无 NaN、max_rel <= 5e-2；DX12 不可用时打印原因跳过）。
+   前向与 CPU 参考会话对拍，无 NaN、max_rel <= 5e-2；DX12 不可用时降级为 CPU 白盒
+   版本断言，不再静默跳过，见 train.md §13.15.9）。
+5. **修复轮二（2026-12-16，train.md §13.15.9）**：`load_checkpoint` 写完参数后对全部
+   参数 `touch()`（防 GPU 续训首步命中旧权重）；`test_v3_trainer` 的 checkpoint 用例
+   增加载入前后 version 递增断言（实测 params=20 bumped=20）。DX12 逐样本 arm 与
+   v3 CPU 同协议 epoch train_loss 的登记容差为相对 2%（依据：v3 默认臂 +0.524%、
+   GPU_BWD=0 诊断臂 -1.774%、v1 自身先例 +0.654%；来源为 fp32 累加/算子序的训练
+   轨迹漂移，非语义/缓存错误）；NaN=0 硬门不变。`test_v3_train_gpu` 进程级
+   Access violation（no RTTI data，落在 rhi_batch_rejected 或 dx12_forward_parity 入口，
+   实测各若干次；均为进程级崩溃、非断言失败，单次重跑 4/4）实测频率 4/12（约 1/3），
+   bench v3dx12 偶发启动期 exit -1073740791；未改行为修 flake。
+6. **GPU 常驻前向+反向（T8-3，2026-12-16 用户裁定 B）**：训练反向改接
+   `backward_gpu_tensor`（单输入）/ `backward_gpu_multi_tensor`（多输入），前向输出与值梯度
+   留在 GPU：`gpu_slots_`（激活）+ `gpu_grads_`（值梯度，权威位 `gpu_grad_ready_` /
+   `cpu_grad_ready_` 互斥，形制同 v1 TensorRouter 但不改 v1）；输入梯度在 GPU 侧由
+   `ElementwiseAdd::add_gpu` 累加（计数 `gpu_grad_add`），GPU 反向节点需要 CPU 权威梯度时
+   上传一次（`gpu_grad_ul`），CPU 反向节点需要 GPU 权威梯度时下载一次（`gpu_grad_dl`）；
+   参数梯度在每轮反向末尾对全部 GPU 前向节点统一 `flush_param_grads_to_parameters`
+   （计数 `param_flush`）。`MYLIB_V3_TRAIN_GPU_BWD=0` 保留为 T8 一期「算子级 GPU 反向 +
+   CPU 边界」A/B 对照档。数据集 123 单图实测：plan_gpu=37/plan_cpu=0、fwd_gpu=37、
+   bwd_gpu=32 + bwd_gpu_multi=5、bwd_cpu=0、bwd_gpu_failed=0、bwd_sync_failed=0、
+   lazy_mirror_downloads=1、gpu_grad_add=6/gpu_grad_dl=0/gpu_grad_ul=1/param_flush=37；
+   反向回退仍逐节点记 `bwd_reason` 并 `note_gpu_fallback`，不静默。V3TR1030（device=RHI
+   且批化 n>1 拒绝）保持不变。`gpu_stats().summary()` 与 `v3_train_gpu.csv` 新增
+   `bwd_gpu_multi`、`bwd_fwd_cpu`、`gpu_grad_add/dl/ul`、`param_flush` 字段。
 
 

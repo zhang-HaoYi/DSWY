@@ -32,6 +32,10 @@ mylib::result<Tensor> SiluOperator::forward(const Tensor& input) {
     cached_sigmoid_ = Tensor(input.shape());
     Tensor out(input.shape());
 
+    // T8-4 评估记录：曾试将 std::exp 换为 core::exp_neg_clamp 向量近似以提速，
+    // 但该近似在 fp32 下与 libm 有 1e-7 量级差异，会使 v3 训练产物指纹
+    // （test_v3_train_profile 的 fnv1a64 门）与 v1 loss 读数漂移；为守住位级指纹门
+    // 与 v1 零数值回退，本轮保持 libm 精确 exp 不改。改进方向另登记于 train.md §13.15.12。
     for (size_t i = 0; i < input.size(); ++i) {
         float x = input.data()[i];
         float sig = 1.0f / (1.0f + std::exp(-x));

@@ -13,6 +13,7 @@
 //   转置恒等 BN 场景（γ=1,β=0,mean=0,var=1）设 eps=0 达位级精确
 
 #include "AI/neural_network/operators/batch_norm_operator.h"
+#include "AI/neural_network/core/cpu_dispatch.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/gpu/shaders/batch_norm_shader.h"
@@ -30,48 +31,11 @@
 #include <cstdint>
 #include <string>
 
-// ── T6：归一化 + 仿射循环（推理/训练共用，遍历方式重写）──
-// 改前：外层 c × 内层「扫描全部元素 + 逐元素 (idx/spatial)%C 过滤」，每通道扫一遍整块
-//       ⇒ O(N·C²·H·W) 次访存与两次整数整除/取模；实测 0.054 GB/s，非带宽受限而是标量开销。
-// 改后：按 [N,C,H,W] 连续布局「通道 → 样本 → 空间」连续遍历，每元素只碰一次。
-// 位级不变：每元素算式与运算顺序逐字保持（(x-mc)*inv_std 再 gc*xh+bc），不预计算
-//       scale/shift（那会改舍入）；xhat/y 每个下标恰写一次，无重叠无归约 ⇒ 顺序无关。
-// 为何放在任何 namespace 之外的全局作用域：MSVC 的 float_control 需要在文件（全局）
-//       作用域才生效——写在函数体内、乃至命名空间内都只报 C4177 并被忽略。隔离成
-//       独立函数 + 全局 pragma 才能做到「只有本段关 FMA 收缩」，训练态的均值/方差
-//       归约（顺序敏感）编译模式保持原样。
-#if defined(_MSC_VER)
-// 只包住下面的函数定义：push/pop 精确恢复外层浮点模式（/fp:precise 默认 + 允许 FMA 收缩）
-#pragma float_control(push)
-#pragma float_control(precise, on)
-#endif
-static void bn_normalize_affine_loop(const float* x, float* xhat, float* y,
-                                     size_t N, size_t C, size_t spatial,
-                                     const float* mean, const float* var,
-                                     const float* gamma, const float* beta,
-                                     float eps, float* inv_std_out) {
-    for (size_t c = 0; c < C; ++c) {
-        const float inv_std = 1.0f / std::sqrt(var[c] + eps);
-        inv_std_out[c] = inv_std;
-        const float mc = mean[c];
-        const float gc = gamma[c], bc = beta[c];
-        for (size_t n = 0; n < N; ++n) {
-            const size_t base = (n * C + c) * spatial;
-            const float* xp = x + base;
-            float* hp = xhat + base;
-            float* yp = y + base;
-            for (size_t s = 0; s < spatial; ++s) {
-                const float xh = (xp[s] - mc) * inv_std;
-                hp[s] = xh;
-                yp[s] = gc * xh + bc;
-            }
-        }
-    }
-}
-
-#if defined(_MSC_VER)
-#pragma float_control(pop)
-#endif
+// T8-6：归一化 + 仿射循环已移入 core/cpu_dispatch.cpp 的可路由内核
+// bn_normalize_affine（AVX-512F 16 宽 -> AVX2 8 宽 -> 标量，运行时按 CPU 能力选择）。
+// 本文件不再包含裸 SIMD 指令；三条实现同算式同阶（mul/sub 分离、无 FMA），
+// 与 T6/T8-4 的标量算式逐元素位级一致。T6 的通道 -> 样本 -> 空间连续遍历与
+// FMA 收缩隔离（float_control precise）随内核一起迁移到 core/cpu_dispatch.cpp。
 
 namespace AI::neural_network::operators {
 
@@ -252,20 +216,31 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
     const core::aligned_vector<float>* use_var = nullptr;
 
     if (training_) {
-        // 计算每通道 batch 均值/方差（有偏）
-        // 4D [N,C,H,W]: 通道 c 的数据在 (n, c, h, w) → flat_idx = ((n*C + c)*H + h)*W + w
-        // 每通道的 flat_idx 满足：(idx / spatial) % C == c
-        for (size_t idx = 0; idx < x_4d.size(); ++idx) {
-            size_t c = (idx / spatial) % C;
-            batch_mean[c] += x[idx];
+        // ── T8-4：统计量循环改为「通道 → 样本 → 空间」连续遍历 ──
+        // 改前每元素做一次 (idx / spatial) % C 的整数除/取模（两次 O(E) 整块扫描，
+        // 实测 c2f 内 BN 前向约 70 ms/图）。改后按通道独立累加，无除/取模、无过滤，
+        // 且同一通道内部元素到达顺序仍是全局 idx 递增（n 外层、s 内层）⇒ 逐通道
+        // 浮点求和顺序与改前逐字相同，batch_mean/batch_var 位级不变。
+        for (size_t c = 0; c < C; ++c) {
+            float acc = 0.0f;
+            for (size_t n = 0; n < N; ++n) {
+                const float* xp = x + (n * C + c) * spatial;
+                for (size_t s = 0; s < spatial; ++s) acc += xp[s];
+            }
+            batch_mean[c] = acc / static_cast<float>(per_chan);
         }
-        for (size_t c = 0; c < C; ++c) batch_mean[c] /= static_cast<float>(per_chan);
-        for (size_t idx = 0; idx < x_4d.size(); ++idx) {
-            size_t c = (idx / spatial) % C;
-            float d = x[idx] - batch_mean[c];
-            batch_var[c] += d * d;
+        for (size_t c = 0; c < C; ++c) {
+            const float mc = batch_mean[c];
+            float acc = 0.0f;
+            for (size_t n = 0; n < N; ++n) {
+                const float* xp = x + (n * C + c) * spatial;
+                for (size_t s = 0; s < spatial; ++s) {
+                    const float d = xp[s] - mc;
+                    acc += d * d;
+                }
+            }
+            batch_var[c] = acc / static_cast<float>(per_chan);
         }
-        for (size_t c = 0; c < C; ++c) batch_var[c] /= static_cast<float>(per_chan);
         use_mean = &batch_mean;
         use_var = &batch_var;
     } else {
@@ -276,11 +251,11 @@ mylib::result<Tensor> BatchNormOperator::forward(const Tensor& input) {
     // 归一化 + 仿射变换：out = gamma * ((x - mean)/sqrt(var+eps)) + beta
     Tensor out(x_4d.shape());
     float* y = out.data();
-    // T6：循环体见文件级 bn_normalize_affine_loop（通道→样本→空间连续遍历，
-    // 算式与顺序逐字不变；FMA 收缩仅在该段的编译作用域内关闭）。
-    bn_normalize_affine_loop(x, xhat, y, N, C, spatial,
-                             use_mean->data(), use_var->data(),
-                             gamma, beta, eps_, cached_inv_std_.data());
+    // T8-6：归一化 + 仿射循环由 core/cpu_dispatch 的运行时自动分派内核完成
+    //（AVX-512F 16 宽 -> AVX2 8 宽 -> 标量；每条路径逐元素位级一致）。
+    core::bn_normalize_affine(x, xhat, y, N, C, spatial,
+                              use_mean->data(), use_var->data(),
+                              gamma, beta, eps_, cached_inv_std_.data());
 
     // T6 位级探针：MYLIB_BN_HASH 开启时打印输出缓冲哈希（默认零开销）
     // 显示口径注意：H/W 取自 4D 视图的 dim(2)/dim(3)；2D 输入（[N,C]，空间维按 1 处理）

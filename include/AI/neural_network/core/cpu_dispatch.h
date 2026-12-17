@@ -45,6 +45,49 @@ const char* gemm_impl_to_string(GemmImpl impl);
 void exp_neg_clamp(const float* x, float* w, std::size_t n, float w_min);
 
 // ==============================================================================
+// 向量化 BN 归一化 + 仿射内核（运行时自动分派）
+//
+// 计算（布局 [N,C,spatial] 连续，逐通道参数）：
+//   inv_std[c] = 1 / sqrt(var[c] + eps)
+//   xhat[(n*C+c)*spatial+s] = (x[...] - mean[c]) * inv_std[c]
+//   y[(n*C+c)*spatial+s]    = gamma[c] * xhat[...] + beta[c]
+// 路由：AVX-512F 16 宽 -> AVX2 8 宽 -> 标量（未初始化或无能力回退标量）。
+// 位级契约：三条路径逐元素同算式同阶（mul/sub 分离，不使用 FMA），结果逐位一致；
+// 尾元素走标量。BN 算子前向/训练态归一化统一走本内核，算子内不再硬编码一轮 AVX2。
+// ==============================================================================
+
+enum class BnNormImpl {
+    AUTO,    // 按 CPUDispatch 能力自动选择
+    AVX512,  // AVX-512F 16 宽（仅测试/诊断显式指定，须当前 CPU 支持）
+    AVX2,    // AVX2 8 宽（仅测试/诊断显式指定，须当前 CPU 支持）
+    SCALAR   // 标量
+};
+
+// BnNormImpl 转字符串
+const char* bn_norm_impl_to_string(BnNormImpl impl);
+
+// 运行时 AUTO 路由结果（供诊断与测试核对选路；未初始化或能力不足时为 SCALAR）
+BnNormImpl bn_normalize_affine_resolve_impl();
+
+// AUTO 路由入口：等价于 bn_normalize_affine_with_impl(BnNormImpl::AUTO, ...)
+void bn_normalize_affine(const float* x, float* xhat, float* y,
+                         std::size_t N, std::size_t C, std::size_t spatial,
+                         const float* mean, const float* var,
+                         const float* gamma, const float* beta,
+                         float eps, float* inv_std_out);
+
+// 显式指定实现入口（测试对拍/诊断用）：
+// AUTO 按 CPUDispatch 能力解析；显式 AVX512/AVX2 在未初始化或当前 CPU 不支持、
+// 或编译期未启用时回退标量（不会在不支持的 CPU 上执行对应指令）。
+// 任一指针为空或 N/C/spatial 为 0 时静默返回（与 exp_neg_clamp 防御口径一致）。
+void bn_normalize_affine_with_impl(BnNormImpl impl,
+                                   const float* x, float* xhat, float* y,
+                                   std::size_t N, std::size_t C, std::size_t spatial,
+                                   const float* mean, const float* var,
+                                   const float* gamma, const float* beta,
+                                   float eps, float* inv_std_out);
+
+// ==============================================================================
 // CPU 能力检测和路由（单例）
 // ==============================================================================
 

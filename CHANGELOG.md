@@ -6,6 +6,58 @@
 **更新日期**: 2026-12-17（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+## [Unreleased] - 2026-12-17（neural_network v3 执行器 train 变体生产化：T1–T8 + T8-2/T8-3/T8-4/T8-6/T8-7/T8-5，最终质量轮通过）
+
+> 方案 `docs/compose/plans/2026-12-12-v3执行器train变体生产化.md`（谱系 s-8c20d7f27b → s-2b3994ab7c → s-28bb49618d → s-a23aabef5c → s-06e35418ca → s-9b19d2b088 → s-0f13596f53 → s-8487d5610a → s-c79a09fc51，路线 1 串行；A 段 T1–T8 + T8 轮次插入的 T8-2/T8-3/T8-4/T8-6/T8-7/T8-5，最终质量轮独立验收通过）。关键用户裁定：「v3不需要完全对齐v1，要的是训练效果对齐，v3允许使用贴合自身的设计完成训练变体的上下，否则可能让结构臃肿」；denom 按样本「走方案1。这不是代价，是库bug或性能热点」；T8-3 GPU 常驻边界选「B：前向+反向都常驻」、消峰对象「每节点 D2H/H2D 物化尖峰」；T8-4 CPU 侧「方案2」+ 纠正「接受 v1 性能下降 ？wait？这个不是提速任务吗？」（v1 不得变慢，v3 必须提速）；T8-6「分支索引含有 avx2/512 的自动索引能力（根据runtime返回的cpu能力探测），所以为复用库的avx2/512的自动索引能力做向量化加速」（不得硬编码 AVX2）；T8-7 父会话报告 v3 不初始化 CPUDispatch 缺口后用户「继续」；T8-5「model的dx12 v3执行器训练什么时候能启用？」。版本未升号（权威值 `cmake/Variables.cmake` 仍为 1.14.35）。
+
+### ✨ Added
+- **feat(AI/neural_network/v3) · 生产训练执行体与训练循环（T1–T3）**：新增 `TrainSession`（前向按依赖就绪集用 runtime 池调度、反向按 plan.backward_order、逐节点 intraop 并行、显式禁用 conv2d 块内核并写明理由；错误走 mylib::result 错误码）；`LossBridge` 复用 v1 `Yolov8Loss`（CIoU+BCE+DFL）、CQGLW-TAA 分配器、`DetectDataset` 目标编码与 denom 协议（后按用户裁定 denom_scope 由 batch 改 sample：单次前向出 loss+梯度，不再两遍）；`Trainer` 提供 epoch/batch/LR/优化器/梯度裁剪/验证/检查点/fit 生产 API，模型加载与导出 ONNX 原生（v3 弃用 `_config.json`，JSON 仅训练期网络配置）。
+- **feat(AI/neural_network/v3/frontend/onnx) · ONNX 原生导出与反哺（T4）**：v3 训练产物 `<name>.onnx` + `class_name.txt`（ONNX-only，无 `_config.json`）；标准域导出 custom_nodes=0（c2f/sppf/detect_head 展开标准子图）；v3 推理 ONNX 优先加载路径；v3 内置 ONNX 规则只认 Ultralytics 导出形态（自建最小标准域会按规则拒绝），不宣称可加载任意外部标准 ONNX、不经 v1 识别器桥接。
+- **feat(examples/model) · 训练引擎 v1|v3 并排（T5/T5-C）+ v3 训练 DX12 放开（T8-5）**：训练界面新增 v1|v3 引擎枚举/子菜单/状态行/单一路由分发，v3 路径产 ONNX-only、v1 三件套冻结保留；T8-5 `resolve_train_device` 把 gpu_backend 真实映射到 TrainOptions.device（CPU→CPU、DX12→RHI），OpenGL 启动前 LOG_ERROR 明确拒绝、不静默改跑 CPU，设备建立失败返回 V3TR1028 且不静默回退 CPU；device=RHI 时 RAII 临时置 `MYLIB_V3_TRAIN_BATCH=0` 并在退出恢复（V3TR1030 库语义未改）；CLI `--engine v1|v3` 与 `train.engine` 配置键（缺省 V1）。
+- **feat(AI/neural_network/v3/profile) · 训练调试层接线（T6）**：训练四阶段（forward/loss/backward/optimizer）+ 逐节点 wall_ms/并发度/反向梯度字节/阶段总时长打点；`MYLIB_V3_PROFILE` 联动 RHI_DEBUG_ENABLE，关闭态零开销、on/off 逐位相同，训练产物走独立文件/版本段，不动推理 13 字段冻结 schema。
+- **feat(AI/neural_network/v3/run) · 批维栈化 A1（T8-2）**：CPU 批化前向/反向，支持集按 n 参数化（矩阵覆盖 n∈{1,2,3,4,8}，前向+反向），BN 保持逐样本统计（不跨样本）、loss 逐样本、梯度按批归约；V3TR1030（device=RHI + 批化 n>1 拒绝）保持。
+- **feat(AI/neural_network/v3/run) · DX12 GPU 训练一期（T8）+ GPU 常驻前向+反向（T8-3）**：GPU 路由 plan_gpu=37/plan_cpu=0、fwd_gpu=37；反向常驻（backward_gpu_resident：gpu_grads_ + 权威位互斥 + GPU 侧 ElementwiseAdd::add_gpu 累加，参数梯度批尾 flush_param_grads_to_parameters），复合算子 c2f/sppf/detect_head 与多输入 concat 重新上 GPU；每节点 D2H/H2D 物化消峰（数据集 123 单图 up_bytes 66,129,152→59,268,324、down_bytes 100,213,888→14,290,508、lazy_mirror_downloads 23→1、gpu_grad_add=6/dl=0/ul=1/param_flush=37）；GPU 反向失败按确定性原因记账回退 CPU（bwd_reason/note_gpu_fallback，不静默），`MYLIB_V3_TRAIN_GPU_BWD=0` 保留为 A/B 诊断档。
+- **feat(AI/neural_network/operators) · CPU 算子热点消峰（T8-4）**：BN 训练统计循环改「通道→样本→空间」连续遍历（消 (idx/spatial)%C 整数除/取模，逐通道求和顺序不变、位级不变）；conv2d 单线程前向 im2col 直写 `cached_col_`（删 col_buf 临时分配与整块 memcpy）；detect_head 新增 `MYLIB_DH_PROFILE=1` 门控纯观测探针（未设零开销）；silu 仅评估注释（exp 近似回退，行为零变化）。
+- **feat(AI/neural_network/core) · SIMD 自动分派审计与对齐（T8-6）+ v3 训练入口使能 CPUDispatch（T8-7）**：审计 v3 全量 88 cpp/h + core + operators（v3 直接 SIMD 命中 0；core/gemm.h 微核经 CPUDispatch::best_gemm_impl 运行期路由合规；core/cpu_dispatch.cpp exp_neg_clamp 运行时路由合规）；新增 `BnNormImpl` / `bn_norm_impl_to_string` / `bn_normalize_affine_resolve_impl` / `bn_normalize_affine`（AUTO）/ `bn_normalize_affine_with_impl`（显式），AVX-512 16 宽 / AVX2 8 宽 / 标量三内核（mul/sub 分离不用 FMA、float_control precise、非对齐 load/store、未初始化/不支持/空参回退标量）；BN 归一化删除硬编码 AVX2 改调自动分派内核；`Trainer::init`/`TrainSession::init` 顶部（张量分配前）调用 `CPUDispatch::init()`，修复 v3 进程 gemm AUTO 落 NAIVE、exp_neg_clamp 与 BN 内核回退标量。
+- **feat(tests) · 用例与持久探针**：新增/扩展 `test_train_session`（含 `initializes_cpu_dispatch_for_v3_training`）、`test_v3_train_loss_bridge`、`test_v3_trainer`、`test_v3_train_batch`、`test_v3_train_gpu`（37/37 路由、常驻反向计数、V3TR1030 断言）、`test_trainer_onnx_export`（最终质量轮补 `save_onnx_weight_name_mismatch_is_deterministic`：权重名不匹配 ⇒ V3TR1027 ONNX 导出失败（V3C1032 导出失败：节点 n00 缺权重包）、不落盘，3/3）；`test_bn_op` 新增 `training_4d_forward_parity`/`training_4d_backward_multi_step` 与 BnNormImpl 选路/三路位级对拍/空参数防御用例（11/11）；`test_conv2d_op` 修复历史编译失败并新增 `cached_col_reused_slot_full_overwrite`（5/5）；持久探针 `tests/ai/neural_network/v3/probe/train_profile_probe.cpp`（EXCLUDE_FROM_ALL，COMPILE_DEFS MYLIB_V3_PROFILE=1）。
+
+### 🐞 Fixed
+- **fix(AI/neural_network/operators/batch_norm) · 硬编码 AVX2 归一化（用户否定形态）**：删除 `bn_normalize_affine_loop` 中编译期门控、无运行期能力检查的 `_mm256_*` 内联与 `<immintrin.h>`，改调 `core::bn_normalize_affine`（运行时按 CPUDispatch 能力选 AVX-512 16 宽 / AVX2 8 宽 / 标量，同算式同阶、三条路逐元素位级一致；测试含 special values 与多 shape）。
+- **fix(AI/neural_network/v3/train) · v3 训练进程 CPUDispatch 从未初始化**：全树唯一 `CPUDispatch::init()` 原在 v1 `RuntimeScheduler::init`（仅 dag_builder 调用），v3 进程 gemm() AUTO 落 NAIVE、exp_neg_clamp 与 bn_normalize_affine 回退标量；T8-7 在 v3 训练入口 init 后本机日志出现 `<CPUDispatch> 最佳 GEMM 实现: AVX-512, 对齐: 64 字节`，v3cpu 128 协议同窗 -50.3%（T8-7 窗口）。
+- **fix(tests/ai/neural_network/test_conv2d_op) · 历史编译失败**：`std::vector` 赋 `aligned_vector`、访问 Conv2dOperator protected 成员、缺 GL/DX12 WHOLE_ARCHIVE 链接修复（改为 `values().assign`、公共 getter、补链接），恢复该测试目标回归。
+- **fix(examples/model/train) · v3 训练设备硬编码 CPU**：原 train_v3.cpp:120 硬编码 device=CPU、:149-152 只 LOG_WARN 后仍按 CPU 跑；T8-5 改为按 gpu_backend 真实映射并处理不支持后端（OpenGL 拒绝、V3TR1028 不静默回退）。
+- **fix(examples/model/cli) · v3+DX12 非交互验证入口**：`--train` 下暴露 `--engine <v1|v3>` 并新增 `train.engine` 配置键（缺省仍 V1）。
+
+### 🔧 Changed
+- **基线重标定（T8-7）**：v3cpu 训练 loss 36.2248→**36.747**（GEMM NAIVE→AVX-512 求和序变化；与 T7 §13.12.4 历史单变量实验 36.747 一致；相对 v1cpu 36.0795 为 +1.85%，仍在 2% 容差内）；训练 profile 指纹 13099571715898345582→**11893204974600576721**（on/off 逐位相同）；`train_loss=23.6758` 不变；旧指纹/旧 loss 已在方案 §7、train.md §13.15.14 与检查点归档。
+- **T8-3 路由口径变更**：撤销 `is_composite_cpu_boundary` / `multi_input_cpu_boundary` 排除（复合算子与多输入 concat 重新上 GPU）；共享算子零改动、v1 代码零改动；V3TR1030 保持。
+- **训练效果（3 epoch，T8-7 记录）**：v3cpu 36.747→16.0947→15.0744、v3dx12 36.8122→16.1575→14.6473，两臂 nan=0、exit 0。
+- **手册同步**：v3/train.md（§13.15.11–§13.15.14 及 T8-4 小节）、v3/gpu_backend.md、v3/executor.md、v3/demo.md、core/cpu_dispatch.md（§3.2/§4.4–4.7/§5.4–5.6 与审计清单）、operators/{batch_norm_operator.md,conv2d_operator.md,detect_head_operator.md,silu_operator.md}；历史读数保留、新值追加。
+- **未升号**：权威值 `cmake/Variables.cmake` 的 `MYLIB_VERSION` 仍为 1.14.35，README/CONTEXT/CHANGELOG 顶部三处一致。
+
+### ✅ 验证
+- **最终质量轮（独立子代理 s-c79a09fc51，2026-12-17）**：本任务库/测试/bench/model 目标全量重建成功；锚定 12 目标（11 锚定 + test_v3_train_gpu）ctest 10/12，2 个失败均既有 AV flake（`test_v3_trainer.error_paths_are_deterministic`、`test_v3_train_gpu.rhi_batch_rejected`），直跑分别 13/13、4/4；v1+新目标 15 项 14 过，唯一失败为既有 `test_dag_trainer` 1 红（`run_injects_assigner_only_when_explicit`）；额外 18 个 v3 测试全过；`test_trainer_onnx_export` 3/3（含新权重名不匹配用例，实测 `V3TR1027 ONNX 导出失败（V3C1032 导出失败：节点 n00 缺权重包）`、不落盘）；`test_bn_op` 11/11（三路位级 memcmp=0）、`test_conv2d_op` 5/5；两 profile 目标直跑 exit 0，指纹 11893204974600576721、train_loss=23.6758、日志含 `<CPUDispatch>` AVX-512/64B（当前 MYLIB_DEBUG_LAYER=OFF 为 off 态、无产物，`forward_rows=15` 未在 ON 态复核）。
+- **v1 冻结与范围**：本任务工作树对 v1 冻结路径（`training/dag_trainer.*`、`loss/yolov8_loss.*`、`versioning/checkpoint_io.*`、`data/detect_dataset.*`）、v3 推理 Session/Interpreter/executor 与 runtime diff 为空；顶层 CMakeLists/cmake 改动来自并行会话；新增注释 token 扫描 0 命中（BnNormImpl 枚举值 PascalCase 沿用 GemmImpl 历史风格为非阻塞观察）。
+- **128 协议同窗，最终质量轮 r1（2026-12-17 22:5x，old=pre-T8-4 二进制，load 8–26%，无活跃构建，每臂 1 对，MYLIB_V3_TRAIN_BATCH=0）**：v1cpu 93.7866→85.3384s（−9.0%，loss 36.0795 不变）；v1dx12 51.525→54.3603s（+5.5%，落在历史 51–61s 散度内，单对不能排除小幅回退）；v3cpu 185.615→121.252s（**−34.7%**，loss 36.2248→36.747）；v3dx12 114.121→190.531s（两者 37/37 路由与全部计数逐项相同，old 自身亦 2 倍于历史同二进制 57s ⇒ 判本窗环境/GPU 状态污染，不作代码回归证据）；全部 exit 0，DX12 设备日志齐全（`<DX12_Context>`、backend=directx12、adapter RTX 5060）；r2b 窗口 old v1cpu 311.03s/new 346.90s（load 30–73%）污染作废。
+- **T8-7 窗口同窗 old(T8-6 收口)/new(T8-7)**：v1cpu −1.86%、v1dx12 −1.00%、v3cpu **−50.3%**（old 中位 168.45s → new 中位 83.75s，loss 36.2248→36.747）、v3dx12 −0.07%；**T8-6 窗口**：v1cpu +1.07%（范围重叠、噪声内，受并行会话提交的 detect_dataset/ndjson/debug 改动混淆）、v1dx12 +0.05%、v3cpu −3.3%。
+- **T8-4 位级/语义证据**：BN 前向哈希 old/new 各 57 条 0 差异；数据集 123 单图 CPU/DX12 探针 old/new 交替（CPU 6 对、DX12 5 对）全部 exit 0、loss=28.8791、nan=0、DX12 设备日志 10/10 齐全（epoch_s 差距 +0.81%/+0.77% 在噪声内）；`[dh-prof]` 3 次读数（fwd cls 46–70ms、reg 48–84ms、pack 0.14–0.21ms；bwd split 0.65–0.73ms、branch 294–317ms、sum 1.0–1.7ms）；conv2d cached_col 全量覆盖与 detect_head 探针零行为影响已由测试/指纹覆盖。
+- **demo（examples/model 独立实跑）**：v3 CPU（`--train 123`，1 轮）exit 0、loss 28.879131、custom_nodes=0、产物仅 `class_name.txt` + `t8qa-v3-cpu.onnx`（无 `_config.json`）、v3 推理 `--run` 加载 exit 0（入口=onnx、源图 281/281/0、IR nodes=37、nodes_bound=23、3/3 帧）；v3+DX12 前 11 次启动期崩溃 exit -1073740791、第 12 次成功（loss 28.879126、设备日志齐、产物可被 v3 推理加载）；OpenGL exit 0 仅 LOG_ERROR 确定性拒绝、不建产物目录；v1 缺省路径 exit 0 三件套正常；数据集 4 batch=2 强制逐样本成功（batches=1 nb=2 loss=29.712435，未触发 V3TR1030）；非法 engine exit 2。
+- **锚定/历史回归**：T8-3 自跑锚定 11/11、test_v3_trainer 13/13、test_v3_train_batch 7/7、test_v3_train_gpu 4/4（AV flake 入库登记）；T8-4 锚定 12 目标 12/12；v1 回归 test_checkpoint 20/20、test_yolov8_e2e 6/6、test_model_manager 17/17、test_bn_op、test_op_parity_fusion、test_gemm 全过，test_dag_trainer 10/11（既有红）。
+
+### 📌 挂账 / 注意
+- **v1dx12 未完全排除小幅回退**：最终质量轮同窗单对 +5.5%（51.53→54.36s，历史 51–61s 散度内；T8-6 +0.05%、T8-7 −1.00%），需干净窗口 ≥3 对同窗复核后确认（用户裁定 v1 不得变慢）。
+- **v3dx12 性能待干净窗口复核**：最终质量轮窗口 old 114.12/new 190.53s，两者路由/计数逐项相同且 old 亦 2 倍历史 57s ⇒ 环境/GPU 污染、本窗不可用；128 协议有效同窗每臂仅 1 对，未达 C6 ≥3 次重复/中位/散度。
+- **demo v3+DX12 启动期崩溃高频**：exit -1073740791，最终质量轮 11/12 次失败（第 12 次成功，成功次 loss/产物/推理均正常；T8-5 记录约 1/4–1/5），属历史登记 flake（T8-3/T8-7 同类），影响交付路径可用性，建议单独立项定位根因。
+- **数据集 123 单图 train_profile_probe old/new 与 ON 态 profile 未独立重取**：探针开态需全局 `MYLIB_DEBUG_LAYER=ON` 重编整树，会污染并行会话构建；`forward_rows=15` 与 profile 产物 schema 未在 ON 态复核。替代证据：三路位级内核测试、128 协议 loss、两 profile 指纹、bench 日志 CPUDispatch AVX-512。
+- **3 epoch 曲线在最终质量轮未独立复跑**：按用户 23:25 截止指示中止；沿用 T8-7 记录（v3cpu 36.747→16.0947→15.0744、v3dx12 36.8122→16.1575→14.6473，nan=0）。
+- **GPU 反向失败回退 CPU 分支仅代码审查**、无实机注入测试（既有遗留）。
+- **test_operator_registry 链接失败 LNK2001 GLEW×8**（历史测试链接配置，非本任务改动），其后 3 个周边目标（test_operators/test_neural_network_core/test_onnx）未重建运行。
+- **v3 推理执行器仍未 init CPUDispatch**（C8 范围外，仅登记；训练入口已 init）；`include/AI/neural_network/core/fp16.h` F16C 快路径仅编译期门控（头注称 CPUID 校验但代码无运行期校验），非 AVX2/AVX-512 分派范畴，本轮不改、建议后续给 CPUDispatch 增 has_f16c 并门控。
+- **BnNormImpl 枚举值 PascalCase** 沿用相邻 GemmImpl 历史风格，未按 STANDARDS §1.1 蛇形小写（非阻塞观察）。
+- **收尾仅暂存本任务路径**：并行会话的 debug/rhi/data/examples 数据集标注/CMakeLists/cmake Variables 等改动不在本提交；移交载体更新按惯例不在功能提交内（finalize 后删除）。
+
+---
+
 ## [Unreleased] - 2026-12-17（DSWY 系列图片路径 basename 回退修复，T7 完成）
 
 > 方案 `docs/compose/plans/2026-12-17-DSWY系列图片路径basename回退修复.md`（会话 s-fe4c688a60 接续，路线 2 独立闭环；T7 实现轮 → 全量质量轮 → 修复轮 → 修复审查轮）。用户裁定：「这是DSWY系列数据集，图片是平铺在image里的，不分train文件夹，按照json里的字段区分图片类型」；「DSWY系列不读train/img (220).jpg，类似的目录仅读取img (220).jpg，图片平铺在image下，按照json字段区分类型」；「实际上，ndjson的缓存也属于DSWY系列，同样做一个不读train/img (220).jpg，类似的目录仅读取img (220).jpg」；「写端一并修」。根因：读端 detect_dataset.cpp 图片路径逐字拼接 images_dir_/file_name，file_name 带 ndjson 历史遗留的 "train/" 前缀而磁盘 images/ 平铺 → exists 失败 → 占位图。

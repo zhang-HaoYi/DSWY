@@ -7,7 +7,10 @@
 //   TrainSession + LossBridge），本文件只做「配置映射 + 产物落盘」。
 // - 产物 ONNX-only：<name>.onnx（结构 + 训练后权重，走 T4 的标准域导出链路）+
 //   class_name.txt（与 v1 同格式：逐行类名）；不写 _config.json（v3 弃用）。
-// - 设备一期固定 CPU：v3 训练 GPU 路径属方案 T8，未落地前不静默换设备，只告警。
+// - 设备（T8-5）：CPU 与 RHI-DX12 可选；DX12 由 v3 Trainer/TrainSession 建立设备，失败
+//   给确定性错误码 V3TR1028 硬失败，不静默改跑 CPU；OpenGL 不支持 v3 训练，确定性拒绝。
+//   GPU 训练必须逐样本节拍（库侧 V3TR1030 拒绝 device=RHI + 批维栈化 n>1），本文件在
+//   训练期间强制 MYLIB_V3_TRAIN_BATCH=0 并在退出时恢复原值。
 // - 不虚构 v1 语义：v1 训练体的网络解析优先级（配置文件 > 显式预设 > model_name 匹配 >
 //   默认预设）在本文件独立实现，而不是抽公共函数——v1 训练体冻结，抽公共会改动其代码。
 
@@ -17,9 +20,11 @@
 #include "train/train_presets.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -96,10 +101,74 @@ bool resolve_network_config(const TrainAppConfig& app_cfg, NetworkConfig& net_co
     return true;
 }
 
+// app 设备枚举 -> v3 TrainOptions.device（T8-5）。OpenGL 明确拒绝（v3 训练只接 CPU 与
+// DX12），不做静默降级；DX12 的设备建立与硬校验由 Trainer/TrainSession 负责（失败码
+// V3TR1028），这里只做枚举映射。
+bool resolve_train_device(const TrainAppConfig& app_cfg, compute::compute_device& out) {
+    switch (app_cfg.gpu_backend) {
+        case GpuBackendType::None:
+            out = compute::compute_device::CPU;
+            return true;
+        case GpuBackendType::DirectX12:
+            out = compute::compute_device::RHI;
+            return true;
+        case GpuBackendType::OpenGL:
+            LOG_ERROR("[v3] v3 训练只支持 CPU 与 RHI-DX12，不支持 RHI-OpenGL；请改选 DX12 或 CPU（本次不启动训练）");
+            return false;
+    }
+    LOG_ERROR("[v3] 未知计算设备取值，拒绝启动训练");
+    return false;
+}
+
+// GPU 训练的逐样本档强制开关（T8-5）。库侧 V3TR1030 明确拒绝 device=RHI + 批维栈化
+// n>1，而 TrainSession::batch_enabled() 每批读一次 env，故 GPU 训练期间必须置
+// MYLIB_V3_TRAIN_BATCH=0。RAII 保存旧值并在退出时恢复，避免影响同进程后续的 v1 训练
+// 或再次运行；旧值非 0 时由调用方显式日志说明被覆盖，不静默改档。
+class ScopedGpuSampleScopeEnv {
+public:
+    ScopedGpuSampleScopeEnv() {
+        const char* old = std::getenv("MYLIB_V3_TRAIN_BATCH");
+        if (old != nullptr) {
+            had_old_ = true;
+            old_value_ = old;
+        }
+        set("0");
+    }
+
+    ~ScopedGpuSampleScopeEnv() {
+        if (had_old_) set(old_value_.c_str());
+        else clear();
+    }
+
+    ScopedGpuSampleScopeEnv(const ScopedGpuSampleScopeEnv&) = delete;
+    ScopedGpuSampleScopeEnv& operator=(const ScopedGpuSampleScopeEnv&) = delete;
+
+private:
+    static void set(const char* v) {
+#if defined(_WIN32)
+        _putenv_s("MYLIB_V3_TRAIN_BATCH", v);
+#else
+        setenv("MYLIB_V3_TRAIN_BATCH", v, 1);
+#endif
+    }
+
+    static void clear() {
+#if defined(_WIN32)
+        _putenv_s("MYLIB_V3_TRAIN_BATCH", "");
+#else
+        unsetenv("MYLIB_V3_TRAIN_BATCH");
+#endif
+    }
+
+    bool had_old_ = false;
+    std::string old_value_;
+};
+
 // app 配置 -> v3 TrainOptions 的映射表（字段语义与 v1 TrainConfig 同值；
 // 起点取 sample_scope_train_config()：sample 口径没有批分母，lr 默认值按该口径标定）。
 v3train::TrainOptions map_train_options(const TrainAppConfig& app_cfg,
-                                        const std::string& out_dir) {
+                                        const std::string& out_dir,
+                                        compute::compute_device device) {
     v3train::TrainOptions cfg = v3train::sample_scope_train_config();
     cfg.epochs = app_cfg.epochs;
     cfg.batch_size = static_cast<std::size_t>(app_cfg.batch_size);
@@ -115,9 +184,10 @@ v3train::TrainOptions map_train_options(const TrainAppConfig& app_cfg,
     cfg.checkpoint_dir = out_dir;
     cfg.log = true;
     cfg.evaluate_val = app_cfg.val_interval > 0;
-    // 一期固定 CPU（GPU 训练属方案 T8）；momentum / max_grad_norm / seed 沿用
-    // TrainOptions 缺省（0.937 / 10.0 / 42），demo 无对应配置项，不另造开关
-    cfg.device = compute::compute_device::CPU;
+    // 设备由调用方按 app_cfg.gpu_backend 解析（T8-5：CPU / RHI-DX12）；
+    // momentum / max_grad_norm / seed 沿用 TrainOptions 缺省（0.937 / 10.0 / 42），
+    // demo 无对应配置项，不另造开关
+    cfg.device = device;
     return cfg;
 }
 
@@ -146,11 +216,21 @@ void run_training_v3(TrainAppConfig& app_cfg) {
     // 内置算子/组件注册（与 v1 训练同一前置；幂等）
     ensure_built_in_registered();
 
-    if (app_cfg.gpu_backend != GpuBackendType::None) {
-        LOG_WARN("[v3] 训练一期只支持 CPU 执行；当前设备={}，本次按 CPU 执行（GPU 训练属 T8）",
-                 device_to_string(app_cfg.gpu_backend));
-    }
+    // 计算设备（T8-5）：CPU / RHI-DX12；OpenGL 确定性拒绝，不静默改跑 CPU。
+    compute::compute_device device = compute::compute_device::CPU;
+    if (!resolve_train_device(app_cfg, device)) return;
     LOG_INFO("[v3] 可视化/导出格式配置项属于 v1 路径；v3 产物固定为 ONNX-only，不消费这两项");
+
+    // GPU 强制逐样本档（V3TR1030）；RAII 在退出时恢复原 env 值。放在任何训练器装配之前，
+    // 使 Trainer 构造与 fit 全程读到 MYLIB_V3_TRAIN_BATCH=0。
+    std::optional<ScopedGpuSampleScopeEnv> sample_scope_env;
+    if (device == compute::compute_device::RHI) {
+        LOG_INFO("[v3] 计算设备: {} -> RHI（DX12）；GPU 训练仅支持逐样本节拍，本次强制 MYLIB_V3_TRAIN_BATCH=0（退出时恢复原值）",
+                 device_to_string(app_cfg.gpu_backend));
+        sample_scope_env.emplace();
+    } else {
+        LOG_INFO("[v3] 计算设备: {}", device_to_string(app_cfg.gpu_backend));
+    }
 
     // 网络结构（与 v1 同优先级解析）
     NetworkConfig net_config;
@@ -184,7 +264,7 @@ void run_training_v3(TrainAppConfig& app_cfg) {
     write_class_names(out_dir, dataset.value()->class_names());
 
     // 训练配置与训练器装配
-    const v3train::TrainOptions train_cfg = map_train_options(app_cfg, out_dir);
+    const v3train::TrainOptions train_cfg = map_train_options(app_cfg, out_dir, device);
     v3train::TrainerOptions trainer_opts;
     trainer_opts.train = train_cfg;
     trainer_opts.img_size = net_config.dataset.img_size;
@@ -192,13 +272,19 @@ void run_training_v3(TrainAppConfig& app_cfg) {
 
     auto trainer_r = v3train::Trainer::create(net_config, *dataset.value(), train_cfg, trainer_opts);
     if (!trainer_r.ok()) {
-        LOG_ERROR("[v3] 构造训练器失败: {}", trainer_r.message());
+        if (device == compute::compute_device::RHI) {
+            LOG_ERROR("[v3] 构造训练器失败: {}（DX12 设备建立失败即终止，不静默回退 CPU）",
+                      trainer_r.message());
+        } else {
+            LOG_ERROR("[v3] 构造训练器失败: {}", trainer_r.message());
+        }
         return;
     }
     std::unique_ptr<v3train::Trainer> trainer = std::move(trainer_r).value();
 
-    LOG_INFO("[v3] 开始训练: {} 轮, 批大小={}, 优化器={}, lr={}, seed=42",
-             train_cfg.epochs, train_cfg.batch_size, train_cfg.optimizer, train_cfg.lr);
+    LOG_INFO("[v3] 开始训练: {} 轮, 批大小={}, 优化器={}, lr={}, seed=42, 设备={}",
+             train_cfg.epochs, train_cfg.batch_size, train_cfg.optimizer, train_cfg.lr,
+             device == compute::compute_device::CPU ? "CPU" : "RHI");
     auto fit_r = trainer->fit();
     if (!fit_r.ok()) {
         LOG_ERROR("[v3] 训练失败: {}", fit_r.message());

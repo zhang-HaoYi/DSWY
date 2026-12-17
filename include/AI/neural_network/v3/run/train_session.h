@@ -48,16 +48,18 @@
 // 若每次 forward 清零就必须在调用方另存一份全参数副本（约 12.6MB 的第三份），
 // accumulate 消除该副本。
 //
-// 计算设备（T8 一期）：
+// 计算设备（T8 一期；T8-3 改为 GPU 常驻前向 + 反向）：
 // 缺省 CPU = 本文档之上全部行为的原样（逐位不变）。set_device(RHI) 后本类按
 // compile::build_gpu_device_plan 的逐节点路由把「有 GPU 入口 + 编译期后端为 dx12 + 设备
-// 真是 DX12」的节点投到 GPU：前向走 forward_device / forward_multi_device（结果取返回值，
-// 随即下载一次 CPU 镜像写回值槽，供反向与 CPU 消费者使用，即「CPU 边界」）；反向走
-// GpuOperator::run_gpu_backward（算子级 GPU 反向 + CPU 边界，v1 DAGTrainer 的旧通道形态），
-// 参数梯度在节点后经 flush_param_grads_to_parameters 批外读回。
-// 不做的事（一期边界，别处标明）：不做 fp16 autocast；不做 backward_gpu_tensor 常驻反向；
-// 不做命令批（逐 dispatch 提交）。任何 GPU→CPU 回退都按节点记原因并计数（gpu_stats()），
-// 退出前打印，绝不静默。设备初始化失败给确定性错误码 V3TR1016，不降级当 GPU 报数。
+// 真是 DX12」的节点投到 GPU：前向走 forward_device / forward_multi_device，输出驻留
+// gpu_slots_（惰性 CPU 镜像，只在真 CPU 消费者处下载）；反向按 backward_order 走
+// backward_gpu_tensor（单输入）/ backward_gpu_multi_tensor（多输入），输入梯度留在
+// gpu_grads_ 由 ElementwiseAdd::add_gpu 在 GPU 侧累加；只在 loss/optimizer/CPU 回退节点
+// 边界上传或下载梯度；参数梯度由 flush_param_grads_to_parameters 在本轮反向末尾统一读回。
+// 复合算子（c2f/sppf/detect_head）与多输入 concat 自 T8-3 起重新路由到 DX12。
+// 不做的事：不做 fp16 autocast；不做命令批（逐 dispatch 提交）。任何 GPU→CPU 回退都按
+// 节点记原因并计数（gpu_stats()），退出前打印，绝不静默。设备初始化失败给确定性错误码
+// V3TR1028，不降级当 GPU 报数。
 // 参数重传：优化器 step 之后由编排层调 sync_params_to_gpu()，内部走 v1 同款
 // warm_prologue_params → ensure_params_on_gpu（Parameter::version 未变则 0 字节）。
 //
@@ -71,10 +73,12 @@
 //   V3TR1013 未先 forward 就 backward / 注入 dPred
 //   V3TR1014 dPred 指向的 value 不在计划中、或该 value 无 plan.memory 梯度槽、
 //            或静态槽注入尺寸与槽容量不符（超尺寸与欠尺寸同码；动态槽按需扩不受此限）
-//   V3TR1016 计算设备不可用（DX12 未建成 / 后端不是 directx12 / 已跑过前向再切设备）
-//   V3TR1017 GPU 结果物化（下载 CPU 镜像）失败或 GPU 输出为空（无 CPU 结果可接管）
-//   V3TR1022 device=RHI 且批维栈化开启（n>1）时拒绝：缓存复用/回退边界语义未收口，
+//   V3TR1028 计算设备不可用（DX12 未建成 / 后端不是 directx12 / 已跑过前向再切设备）
+//   V3TR1029 GPU 结果物化（下载 CPU 镜像）失败或 GPU 输出为空（无 CPU 结果可接管）
+//   V3TR1030 device=RHI 且批维栈化开启（n>1）时拒绝：缓存复用/回退边界语义未收口，
 //            须改用逐样本档 MYLIB_V3_TRAIN_BATCH=0（见 forward_batch 与手册 13.15）
+//   （T8 修复轮重编号：原 V3TR1016 与 LossBridge 损失 setup 码冲突、原 V3TR1017 已随
+//   两遍协议作废不得复用、原 V3TR1022 与 Trainer::kErrTrainerRuntime 冲突；旧值不再由本类产出）
 
 #pragma once
 
@@ -103,9 +107,9 @@ inline constexpr const char* kErrNoReadyNode = "V3TR1011";
 inline constexpr const char* kErrDependencyCycle = "V3TR1012";
 inline constexpr const char* kErrNoForward = "V3TR1013";
 inline constexpr const char* kErrBadDpred = "V3TR1014";
-inline constexpr const char* kErrDeviceUnavailable = "V3TR1016";
-inline constexpr const char* kErrGpuOutput = "V3TR1017";
-inline constexpr const char* kErrDeviceBatch = "V3TR1022";
+inline constexpr const char* kErrDeviceUnavailable = "V3TR1028";
+inline constexpr const char* kErrGpuOutput = "V3TR1029";
+inline constexpr const char* kErrDeviceBatch = "V3TR1030";
 
 // 梯度保留策略（见文件头「梯度保留策略」段；缺省 clear = 原单步语义）
 enum class GradPolicy { clear, accumulate };
@@ -180,20 +184,27 @@ struct TrainGpuStats {
     std::uint64_t fwd_cpu_plan_nodes = 0;    // 计划 CPU（含路由原因）
     std::uint64_t fwd_operator_cpu_nodes = 0;// 路由 dx12 但算子返回 CPU 结果
     std::uint64_t fwd_gpu_failed_nodes = 0;  // GPU 调用失败/异常 ⇒ 回退 CPU
-    std::uint64_t bwd_gpu_nodes = 0;         // 反向由 run_gpu_backward 完成
+    std::uint64_t bwd_gpu_nodes = 0;         // 反向由 GPU 常驻入口（backward_gpu_tensor）完成
+    std::uint64_t bwd_gpu_multi_nodes = 0;   // 反向由 GPU 多输入常驻入口完成
     std::uint64_t bwd_cpu_nodes = 0;         // 反向走 CPU（含三档原因）
-    std::uint64_t bwd_no_gpu_impl_nodes = 0; // 算子无算子级 GPU 反向入口（含多输入）
+    std::uint64_t bwd_no_gpu_impl_nodes = 0; // 无可用 GPU 反向入口 / env 关闭 GPU 反向
     std::uint64_t bwd_plan_cpu_nodes = 0;    // 计划路由本就是 CPU
+    std::uint64_t bwd_fwd_cpu_nodes = 0;     // 路由 dx12 但前向实际落 CPU（算子内回退）⇒ 反向只走 CPU
     std::uint64_t bwd_gpu_failed_nodes = 0;  // GPU 反向失败 ⇒ 回退 CPU
     std::uint64_t bwd_sync_failed_nodes = 0; // CPU 回退前取不回 CPU 反向缓存 ⇒ 跳过该节点
     std::uint64_t upload_bytes = 0;          // 本会话真实上传字节（激活 + 权重）
     std::uint64_t download_bytes = 0;        // 本会话真实下载字节（CPU 镜像 + 梯度边界）
     std::uint64_t param_resync_calls = 0;    // 参数重传调用次数
     std::uint64_t param_resync_bytes = 0;    // 参数重传真实上传字节（version 未变则 0）
-    // A2：device=RHI + 批化 n>1 被确定性拒绝的次数（V3TR1022）。非静默证据：
+    // A2：device=RHI + 批化 n>1 被确定性拒绝的次数（V3TR1030）。非静默证据：
     // 拒绝时前向/反向计数同时清零，不会出现「全 CPU 却 GPU 计数看似在跑」。
     std::uint64_t batch_rejected_calls = 0;
     std::uint64_t lazy_mirror_downloads = 0; // 惰性物化实际下载次数（vs eager 逐节点下载）
+    // T8-3 GPU 常驻反向：GPU 侧梯度累加次数、梯度下载/上传次数、参数梯度读回节点数
+    std::uint64_t gpu_grad_add_gpu_calls = 0;
+    std::uint64_t gpu_grad_downloads = 0;
+    std::uint64_t gpu_grad_uploads = 0;
+    std::uint64_t param_flush_calls = 0;
     std::string summary() const;             // 一行可打印摘要（不含设备证据串）
 };
 
@@ -224,7 +235,7 @@ public:
     // 切计算设备（构造后、首次 forward 之前调用；缺省 CPU 即改前行为）。
     // device=RHI 时：force_register_all → initialize(directx12) → 硬校验后端为 directx12
     // → 建逐节点路由 → 逐算子 set_compute_device → 权重编译期一次驻留。
-    // 失败返回 V3TR1016 且 gpu_stats().device_ready 保持 false（不回退当 GPU 报数）。
+    // 失败返回 V3TR1028 且 gpu_stats().device_ready 保持 false（不回退当 GPU 报数）。
     mylib::result<void> set_device(compute::compute_device device);
     compute::compute_device device() const noexcept { return device_; }
     bool gpu_active() const noexcept { return gpu_active_; }
@@ -312,6 +323,25 @@ private:
     mylib::result<void> run_forward_node(std::size_t ni);
     mylib::result<void> run_forward_node_gpu(std::size_t ni, const std::vector<std::size_t>& inv,
                                              bool& done);
+    // T8-3：GPU 常驻反向（前向输出与梯度都留在 GPU，按 backward_order 逐节点调用
+    // backward_gpu_tensor / backward_gpu_multi_tensor，输入梯度在 GPU 侧 add_gpu 累加）
+    mylib::result<void> backward_gpu_resident();
+    // 记录某 value 的激活形状（GPU 梯度张量需要 shape 才能通过算子的形状校验）
+    // T8-3：GPU 权威梯度累加（已有 CPU 梯度则上传合并，CPU 槽失效）
+    mylib::result<void> accumulate_gpu_grad(std::size_t value_index, const gpu::GpuTensor& part);
+    // T8-3：CPU 侧梯度累加（若该值已有 GPU 权威则上传后在 GPU 合并，否则写 CPU 梯度槽）
+    mylib::result<void> accumulate_cpu_grad(std::size_t value_index, const Tensor& part);
+    void invalidate_cpu_value_grad(std::size_t value_index);
+    std::vector<std::size_t> value_grad_shape(std::size_t value_index) const;
+    // T8-3：把 CPU 侧 float 数据上传为 GPU 梯度张量（带 shape）
+    mylib::result<gpu::GpuTensor> upload_grad(const float* data, std::size_t count,
+                                              const std::vector<std::size_t>& shape);
+    // T8-3：写入 CPU 梯度槽（覆盖式；供 GPU→CPU 权威切换）
+    bool set_value_grad_copy(std::size_t value_index, const float* data, std::size_t count);
+    // T8-3：取某 value 的 CPU 侧梯度（GPU 权威时下载一次，计数 gpu_grad_downloads）
+    mylib::result<Tensor> fetch_cpu_value_grad(std::size_t value_index);
+    // T8-3：取某 value 的 GPU 侧梯度（CPU 权威时上传一次，计数 gpu_grad_uploads）
+    mylib::result<gpu::GpuTensor> fetch_gpu_value_grad(std::size_t value_index);
     float* grad_slot_buffer(std::size_t view);
     std::size_t grad_slot_capacity(std::size_t view) const;
     bool add_value_grad(std::size_t value_index, const float* data, std::size_t count);
@@ -390,6 +420,14 @@ private:
     std::vector<char> route_dx12_;        // 前向节点 → 是否路由 dx12
     std::vector<std::string> route_reason_;
     std::vector<gpu::GpuTensor> gpu_slots_;  // 按 plan.values 下标的 GPU 槽（共享缓冲）
+    // T8-3：按 plan.values 下标的 GPU 梯度槽（值梯度，GPU 常驻反向期间使用）
+    std::vector<gpu::GpuTensor> gpu_grads_;
+    std::vector<std::size_t> gpu_grad_size_;
+    std::vector<std::vector<std::size_t>> value_shape_;
+    // T8-3 梯度权威标记：gpu_grad_ready_ = GPU 侧梯度为权威；cpu_grad_ready_ = CPU 梯度槽为权威
+    std::vector<char> gpu_grad_ready_;
+    std::vector<char> cpu_grad_ready_;
+    std::vector<std::vector<std::size_t>> value_grad_shape_;
     // A2 惰性物化：某槽是否持有本轮新鲜的 CPU 镜像。GPU 产出/CPU 产出/图输入时刷新，
     // 只在真有 CPU 消费者时才下载 GPU 缓冲。CPU 设备下整个向量不参与（恒空）。
     std::vector<char> cpu_ready_;

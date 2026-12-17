@@ -416,3 +416,29 @@ if (!fr.success) {
 **backward 能用单输入接口吗？**
 
 不能。`backward` 只返回全零占位。真实梯度走 `backward_multi`，它按前向布局拆分并委托各子头 backward。
+
+## 8. T8-4 内部构成探针 `[dh-prof]`（2026-12-16）
+
+**门控**：环境变量 `MYLIB_DH_PROFILE=1`，进程内首次调用时读取一次并缓存（`dh_prof_enabled()`
+的静态局部变量）；未设该变量时不读时钟、不打印、零行为影响。**纯只读计时**，不改变
+`forward_multi` / `backward_multi` 的数值、顺序、缓存或错误路径。
+
+**输出**（stderr）：
+
+- 前向：`[dh-prof] fwd cls=<ms> reg=<ms> pack=<ms> n=<尺度数>`——各尺度 cls 子头链整链前向
+  合计、reg 子头链整链前向合计、最终按样本/尺度/块顺序打包 1D 输出的拷贝耗时；
+- 反向：`[dh-prof] bwd split=<ms> branch=<ms> sum=<ms>`——梯度拆分（零填充分配 + 1D→各尺度
+  cls/reg 提取拷贝）合计、6 条分支链逆序反向合计、逐尺度汇合（dx 求和 + 结果装配）合计。
+
+**构成读数**（数据集 123 单图 CPU、`MYLIB_V3_TRAIN_BATCH=0`、nc=1、3 次，日志
+build/t8_4/logs/dhprof_1..3.log）：
+
+| 运行 | fwd cls | fwd reg | fwd pack | bwd split | bwd branch | bwd sum | epoch_s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 51.42 | 54.03 | 0.14 | 0.65 | 316.70 | 1.00 | 1.35132 |
+| 2 | 70.23 | 84.35 | 0.21 | 0.73 | 294.08 | 1.45 | 1.30590 |
+| 3 | 45.99 | 48.12 | 0.14 | 0.68 | 294.07 | 1.67 | 1.28881 |
+
+结论：detect_head 前向由 3 尺度 cls/reg 1x1 卷积子头主导（pack 可忽略），反向由分支链
+（conv2d + BN + SiLU 的链体反向）主导（split/sum 可忽略）。T8-4 没有对 detect_head 本体
+继续做优化，证据表明进一步收益在子头卷积/BN/SiLU 的反向内核，属后续任务范围。

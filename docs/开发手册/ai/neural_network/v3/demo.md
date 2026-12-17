@@ -630,6 +630,7 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 1. **训练子菜单状态行**（examples/model/ui/train_menu.cpp）：在模型名/数据集之后追加 `| 训练引擎: V1|V3`。
 2. **训练参数菜单第 19 项**（examples/model/ui/train_config_menu.cpp）：「训练引擎 (Train Engine)」，1..18 项的编号与语义不变；子菜单两项 `V1 DAGTrainer（冻结基线）` / `V3 训练后端（ONNX-only）` + `[返回]`，当前值带 `[已选]`，选中后 `LOG_INFO` 回显并写回 `app_cfg.train_engine`。
 3. **单一路由分发**（examples/model/train/start_training.cpp）：`training_body()` 只看 `app_cfg.train_engine`——`V3` ⇒ `run_training_v3()`，其余 ⇒ `training_body_v1()`；菜单路径与 `--train` 命令行路径共用该分发。
+4. **CLI / 配置文件暴露（T8-5）**：`--train ... --engine <v1|v3>` 与 `--config` 的 `train.engine`（键值校验 v1/v3，其余按参数错误拒绝）；缺省仍为 V1（冻结基线）。该项只把既有 `TrainAppConfig::train_engine` 从 TUI 暴露到命令行，既有命令缺省行为不变；`--run` 的 `--engine v1|v2|v3` 语义不变。
 
 **app 配置 → v3 TrainOptions 映射表**（train_v3.cpp）
 
@@ -646,7 +647,7 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 | val_interval > 0 | `evaluate_val` | 无 val 划分时 Trainer 自动跳过评估 |
 | checkpoint_dir | `checkpoint_dir` | 落 `res/models/<name>/`（与 v1 同址） |
 | （无对应项） | `momentum` / `max_grad_norm` / `seed` | 沿用 TrainOptions 缺省（0.937 / 10.0 / 42），不另造 demo 开关 |
-| gpu_backend | `device` | v3 训练一期只支持 CPU：选了 GPU 只告警并按 CPU 执行（GPU 训练属方案 T8） |
+| gpu_backend | `device` | T8-5 起真映射：CPU（`None`）→ `CPU`；`DirectX12`（RHI-DX12）→ `RHI`（DX12 设备由 Trainer/TrainSession 建立，失败 V3TR1028 硬失败，不静默回退 CPU）；`OpenGL` → 启动训练前 `LOG_ERROR` 确定性拒绝（v3 训练只支持 CPU 与 DX12，不支持 OpenGL） |
 
 **产物与落盘口径**
 
@@ -655,7 +656,28 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 - **不写 `_config.json`**（v3 弃用）；日志明确打印「产物: ONNX-only」与导出报告（nodes/initializers/elements/custom_nodes）。
 - 可视化与「导出格式 (Export)」两项属于 v1 路径，v3 训练不消费（产物固定 ONNX-only），日志会说明。
 
-**错误码**：`V3TR1027`（ONNX 产物导出失败；底层 `V3C*` 消息原样带在括号里，如写盘失败 `V3C1033`）。详见 [train.md](./train.md) §13.7。
+**错误码**：`V3TR1027`（ONNX 产物导出失败；底层 `V3C*` 消息原样带在括号里，如写盘失败 `V3C1033`）；`V3TR1028`（设备建立失败：DX12 不可用/后端不是 directx12，详见 [train.md](./train.md) §13.7）。详见 [train.md](./train.md) §13.7。
+
+**v3 训练设备（T8-5：放开 DX12）**
+
+- **设备映射**（`examples/model/train/train_v3.cpp` 的 `resolve_train_device`）：
+  - `GpuBackendType::None`（CPU）→ `compute_device::CPU`；
+  - `GpuBackendType::DirectX12`（RHI-DX12）→ `compute_device::RHI`；`Trainer/TrainSession::set_device` 按 v1 训练体同款配方建立设备（`force_register_all` → `compute_context.initialize(directx12)` → 硬校验后端 == directx12）。失败返回 `V3TR1028`；`run_training_v3` 打印 `构造训练器失败: …（DX12 设备建立失败即终止，不静默回退 CPU）` 并返回，**不**改跑 CPU。
+  - `GpuBackendType::OpenGL` → 训练开始前 `LOG_ERROR` 确定性拒绝：`v3 训练只支持 CPU 与 RHI-DX12，不支持 RHI-OpenGL；请改选 DX12 或 CPU（本次不启动训练）`，不初始化 GPU、不写产物。
+- **GPU 强制逐样本档**：库侧 `V3TR1030` 明确拒绝 `device=RHI` 且批维栈化开启（`MYLIB_V3_TRAIN_BATCH` 缺省 1 / 非 "0"）的 `n>1` 批；`TrainSession::batch_enabled()` 每批读一次 env。`run_training_v3` 在 `device=RHI` 时用 RAII 临时把 `MYLIB_V3_TRAIN_BATCH` 置 `0`（退出时恢复原值，不影响同进程后续 v1 训练），并显式 `LOG_INFO`「GPU 训练仅支持逐样本节拍，本次强制 MYLIB_V3_TRAIN_BATCH=0（退出时恢复原值）」。`batch_size` 仍作为优化器步长单位（批内逐样本前向/反向、梯度累加）。库侧 `V3TR1030` 语义未改。
+- **T8-5 取证**（本机 Release，2026-12-17，`build/bin/Release/model/model.exe`，日志 `build/t8_5/logs/`）：
+
+| 命令 | 结果 |
+|---|---|
+| `model --train t85-v3-dx12 123 1 --device dx12 --engine v3 --batch-size 1 --lr 0.02 --log-every 1` | exit 0；日志 `<CPUDispatch> 最佳 GEMM 实现: AVX-512, 对齐: 64 字节`、`<DX12_Context> DirectX 12上下文初始化成功`、`caps=adapter="NVIDIA GeForce RTX 5060 Laptop GPU" feature_level=12_2 fp16_native=1`、`[gpu-evidence] backend=directx12 device=non-null device_name="NVIDIA GeForce RTX 5060 Laptop GPU" plan_gpu_nodes=37 plan_cpu_nodes=0`；`train_loss=28.879126`（同协议 CPU 臂 28.879131）；产物目录仅 `class_name.txt` + `t85-v3-dx12.onnx`（**无 `_config.json`**）；导出 `nodes=281 initializers=361 elements=3026651 outputs=1 custom_nodes=0` |
+| `model --run --model t85-v3-dx12 --engine v3 --camera 9`（`--infer` 等价） | exit 0；`入口判定: onnx —— 依据: ONNX 存在且无 _config.json ⇒ ONNX 主路径`；`入口=onnx：… 源图节点 281、被规则消费 281、未识别 0；IR nodes=37 outputs=1`；`权重回填: nodes_bound=23 tensors=240 elems=3016227 bn_running=57`；3/3 帧交付；`入口口径: onnx（标准 ONNX 直接 lowering 到 IR（主路径，不落盘中间 ONNX））` |
+| `model --train t85-v3-dx12-try2 4 1 --device dx12 --engine v3 --batch-size 2 --lr 0.02 --log-every 1`（数据集 4：2 train / 2 val；`batch_size=2`） | 成功次 exit 0；`[trainer] 装配完成: … batches=1 train_samples=2 val_samples=2 … batch_size=2`；`epoch 0/1 batch 1/1 nb=2 loss=29.712435`、`train_loss=29.712435 val_loss=25.583385`；产物仅 `class_name.txt` + `t85-v3-dx12-try2.onnx`。证明 GPU 逐样本强制在 `n>1` 批下不触发 `V3TR1030` |
+| `model --train t85-v3-gl 123 1 --device opengl --engine v3` | exit 0（CLI 执行完毕）；仅打印 `ERROR [v3] 训练引擎=V3…` 后的确定性拒绝行，未创建产物目录（`t85-v3-gl` 不存在） |
+| `model --train t85-v3-bad 123 1 --device cpu --engine v2` | exit 2；`选项 --engine 取值无效: v2（训练可用: v1 / v3）` |
+| `model --train t85-v1-cpu 123 1 --batch-size 1 --device cpu`（缺省引擎 V1） | exit 0；v1 三件套产物（`*_config.json` + `*_best.onnx` + `*_final.onnx` + `class_name.txt`）、`网络配置 roundtrip 自证通过`、`训练完成！最终损失: 28.879131`，缺省行为未变 |
+| `model --config train_cfg_v3_dx12.json`（`train.engine=v3`、`device=dx12`） | 单独打印配置：`[train] engine = v3` 等键值；`--config … --train` 成功次 exit 0，日志与 `--engine v3 --device dx12` 路径一致（`gpu-evidence` 37/0、`train_loss=28.879126`、ONNX-only 产物），配置键 `train.engine` 生效 |
+
+- **既有 flake 登记**：T8-5 取证窗口内 v3+DX12 出现**启动期进程崩溃 `exit -1073740791`**，崩溃点在校验设备已初始化之后、`[gpu-evidence]` 之前（日志停在 `<NN_Compute> 设备选择日志`）：数据集 4 共 4 次尝试 1 次成功；`--config` 路径 5 次尝试 1 次成功；同一条数据集 123 命令重复运行也出现成功/崩溃交替。成功运行读数一致（`gpu-evidence` 37/0、loss 与产物同上）。该 flake 与 T8-3/T8-7 已登记的「探针/bench 偶发启动期崩溃 exit -1073740791」及 `test_v3_train_gpu` 的 AV flake 同类，**非 T8-5 改动引入**（本轮只改 examples/model 设备映射/CLI/UI 文本 + 训练期间 env 开关，未改库）。最终质量轮需重试取有效读数、登记频率并考虑定位根因。
 
 **取证**（ctest `test_trainer_onnx_export`，2 用例全绿）：合成 CBS 小网（画布 64、nc=2、reg_max=16，stride 4/8/16）+ 合成数据集，`max_train_samples=8`、batch=4 跑 1 epoch（train_loss=25.0118，batches=2，steps=2）⇒ 导出 `<name>.onnx` 21667 B，目录清单 `class_name.txt,<name>.onnx`（**无 `_config.json`**），report `nodes=37 initializers=41 elements=3902 outputs=1 custom_nodes=0`；`lower_onnx_file → compile → bind_frontend_weights` 回读后前向与训练计划（同权重、eval 语义）逐位相同：`len=22176`、`max_abs=0`。写盘失败路径（父路径是普通文件）确定性返回 `V3TR1027`，不抛异常。
 

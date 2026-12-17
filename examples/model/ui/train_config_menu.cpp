@@ -326,7 +326,7 @@ void train_config_menu(TrainAppConfig& app_cfg) {
                     if (app_cfg.train_engine == DemoTrainEngine::V1) {
                         LOG_INFO("V1 训练为冻结基线（仅作数据导出/功能基线；产物三件套逐字不变）");
                     } else {
-                        LOG_INFO("V3 训练产物: ONNX-only（不写 _config.json；设备一期为 CPU）");
+                        LOG_INFO("V3 训练产物: ONNX-only（不写 _config.json；设备支持 CPU 与 RHI-DX12，DX12 强制逐样本档）");
                     }
                 }
             }

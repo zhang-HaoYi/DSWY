@@ -11,6 +11,7 @@
 
 #include "debug/test.hpp"
 
+#include "AI/neural_network/core/cpu_dispatch.h"
 #include "AI/neural_network/registry/builtin_registry.h"
 #include "AI/neural_network/registry/operator_registry.h"
 #include "AI/neural_network/v3/compile/compile.h"
@@ -312,6 +313,35 @@ class train_session_fixture : public debug::test::test_fixture {
 protected:
     void set_up() override { ensure_built_in_registered(); }
 };
+
+// ── ⓪ T8-7：直连 TrainSession 的调用方也要使能 CPUDispatch 运行时自动分派 ──
+DEBUG_TEST_F(train_session_fixture, initializes_cpu_dispatch_for_v3_training) {
+    auto reg = make_reg();
+    const Ir ir = make_ir();
+    auto trn = v3train::compile_train(ir, reg, base_opts(), train_opts());
+    DEBUG_ASSERT_TRUE(trn.ok());
+    if (!trn.ok()) return;
+    auto& tp = trn.value();
+    init_weights(tp.plan);
+    const core::CPUDispatch& pre = core::CPUDispatch::instance();
+    const bool was_initialized = pre.is_initialized();
+    v3run::TrainSession ses(tp);
+    DEBUG_ASSERT_TRUE(ses.valid());
+    const core::CPUDispatch& cpu = core::CPUDispatch::instance();
+    DEBUG_EXPECT_TRUE(cpu.is_initialized());
+    core::GemmImpl expected = core::GemmImpl::NAIVE;
+    if (cpu.has_avx512()) {
+        expected = core::GemmImpl::AVX512;
+    } else if (cpu.has_avx2() && cpu.has_fma()) {
+        expected = core::GemmImpl::AVX2;
+    } else if (cpu.has_sse2()) {
+        expected = core::GemmImpl::SSE;
+    }
+    DEBUG_EXPECT_EQ(static_cast<int>(cpu.best_gemm_impl()), static_cast<int>(expected));
+    std::cout << "[session] t8-7 cpudispatch initialized=" << (was_initialized ? 1 : 0)
+              << "->" << (cpu.is_initialized() ? 1 : 0)
+              << " impl=" << core::gemm_impl_to_string(cpu.best_gemm_impl()) << std::endl;
+}
 
 // ── ① driver 前向与 TrainRunner(sequential) 位级相同 ───────────────────────
 DEBUG_TEST_F(train_session_fixture, driver_forward_matches_runner) {

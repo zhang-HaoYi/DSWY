@@ -550,3 +550,37 @@ GPU 权重驻留按 `Parameter::version` 判脏。绕过 `Parameter::dec_inplace
 **GPU 前向失败会丢结果吗？**
 
 不会。`forward_device` 在 GPU 失败后只要 `in` 携带 CPU 数据就回退 CPU forward，并记 `diagnostics::note_gpu_fallback`。无 CPU 输入时才报 `internal_error`。
+
+## 8. T8-4 单线程前向 im2col 直写列缓存（2026-12-16）
+
+**改动**：单线程前向路径（`sched.blocks < 2`，含 `intraop_subtasks() <= 1` 的 V1 / 训练链 /
+决策器判定不值得并行的全部调用）在 `forward` 内不再临时分配 `col_buf` 并逐样本
+`memcpy` 到 `cached_col_`，而是把本样本槽位 `cached_col_.data() + n * col_size` 直接
+传给 `im2col` 写入 (src/AI/neural_network/operators/conv2d_operator.cpp)。
+
+**等价性依据**：
+
+- `im2col`（同文件 `Conv2dOperator::im2col`）对 `[C*k*k, Hout*Wout]` 的每个元素都赋值：
+  越界位置写 0、合法位置写 `data_im[...]`；循环覆盖全部 `channels * ksize_h * ksize_w *
+  col_h * col_w` 个槽位，因此旧 `col_buf` 初值 0 依赖的「未写残留」不存在；
+- `cached_col_` 在 forward 开头已 `resize(N * col_size)`，本样本槽位从 `n * col_size` 起
+  到下一槽位前恰为 `col_size` 个元素，样本间不重叠；
+- `cache_half_` ON 轨仍在本路径结束后统一 `p2d_pack(cached_col_, ...)` 并释放 fp32
+  （行为不变）；OFF 轨保留 fp32 `cached_col_` 供 backward 直读，位级不变；
+- 并行块内核路径（`sched.blocks >= 2`，`conv_col_block`）未改。
+
+**验证**（`tests/ai/neural_network/test_conv2d_op.cpp`）：
+
+- 目标 `test_conv2d_op` 的编译失败经核对属历史陈旧测试（源文件 2026-08-29 提交，早于
+  `Tensor::values()` 改用 `aligned_vector` 的时间；`values() = std::vector<float>` 无法编译；
+  另有 3 处调用 protected 的 `in_channels()/out_channels()/kernel_size()`，应走公共
+  `get_in_channels()/get_out_channels()/get_kernel_size()`），与 T8-4 改动无关。最小修复：
+  4 处赋值改为 `values().assign(v.begin(), v.end())`、3 处 accessor 改公共 getter（不放宽任何断言）。
+- 新增用例 `cached_col_reused_slot_full_overwrite`（仅公共 API）：同一算子先 `forward(xa)`
+  再 `forward(xb)`（同形状、不同输入），断言第二次前向输出与以 xb 计算的朴素卷积一致，
+  再反向断言 dW/db/dX 全部与 xb 的朴素参照一致（`2e-4` 绝对容差）。若列缓存残留 xa 会被
+  该对拍抓到；不需要访问 private 的 `cached_col_`/`im2col`。
+- 原 `forward_correctness` / `backward_gradients` 等用例恢复可跑，见 §8 所在轮的检查点。
+- 数据集 123 CPU 探针 old/new 6 对（build/t8_4/evidence2）：c2f 前向节点中位改善见
+  [batch_norm_operator.md](batch_norm_operator.md) §9.4；1 epoch 总耗时差异在噪声内；
+  128 协议与 v1 回归见 [v3/train.md](../v3/train.md) §13.15.12。

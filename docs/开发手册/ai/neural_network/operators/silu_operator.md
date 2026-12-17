@@ -283,3 +283,11 @@ GPU 前向在 `from_gpu` 链上不填 CPU 缓存，直接调 `backward` 会报 `
 **Q：dtype 混合链上 GPU 反向会静默算错吗？**
 
 不会。dy 与前向输入缓存 dtype 不一致时 `backward_gpu_tensor` 返回 `unavailable` 并注明回退 CPU，由调用方走 CPU 反向。
+
+## 8. T8-4 评估记录（2026-12-16）
+
+T8-4 曾评估用 `core::exp_neg_clamp`（向量化 2^r 多项式近似）替换前向/反向里的
+`std::exp` 以求 SiLU 提速。评估结论是**不采用**：该近似与 libm 的最多 1 ulp 差异会改变
+fp32 末位，进而漂移冻结的 v3 训练 profile 输出指纹（fnv1a64=13099571715898345582）与 v1
+数值不回退门。本轮只在 `src/AI/neural_network/operators/silu_operator.cpp` 增加评估注释，
+行为零变化；路径仍为 libm 精确 exp。

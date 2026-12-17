@@ -96,6 +96,18 @@ constexpr std::size_t kProtocolBatch = 4;
 constexpr unsigned kProtocolSeed = 42;
 constexpr int kProtocolEpochs = 1;
 
+// T8 修复轮 B1（方案 :199 趋势门）：缺省协议不变（1 epoch）。环境变量 MYLIB_T8_EPOCHS
+// 只覆盖 v3 两臂的 epoch 数（用于多 epoch loss 曲线取证），不改变任何训练语义、不改
+// v1 臂（v1 固定 kProtocolEpochs）、不改缺省协议行。非法值或未设 = 缺省 1。
+int protocol_epochs() {
+    const char* raw = std::getenv("MYLIB_T8_EPOCHS");
+    if (raw == nullptr || raw[0] == '\0') return kProtocolEpochs;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0' || v < 1 || v > 100) return kProtocolEpochs;
+    return static_cast<int>(v);
+}
+
 std::string locate_rel(const std::string& rel) {
     namespace fs = std::filesystem;
     std::vector<fs::path> cands;
@@ -291,7 +303,7 @@ arm_result run_v3(const loaded_data& data, bool shuffle,
     const int nc = static_cast<int>(data.ds->class_names().size());
     NetworkConfig net = load_yolov8n(nc > 0 ? nc : 2);
     if (net.operators.empty()) return r;
-    v3train::TrainerOptions opts = make_v3_opts(kProtocolEpochs, shuffle, dev, gpu_diag_csv);
+    v3train::TrainerOptions opts = make_v3_opts(protocol_epochs(), shuffle, dev, gpu_diag_csv);
     opts.max_train_samples = data.train_idx.size();
     auto tr = v3train::Trainer::create(net, *data.ds, opts.train, opts);
     if (!tr.ok()) {
@@ -310,15 +322,34 @@ arm_result run_v3(const loaded_data& data, bool shuffle,
         return r;
     }
     r.seconds = std::chrono::duration<double>(t1 - t0).count();
-    r.samples = fit.value().empty() ? 0 : fit.value().front().train_samples;
-    r.loss = fit.value().empty() ? 0.0f : fit.value().front().train_loss;
-    // A2 硬门证据：显式打印 NaN/非有限梯度计数（不只看 loss 数值）。
+    r.samples = fit.value().empty() ? 0 : fit.value().back().train_samples;
+    r.loss = fit.value().empty() ? 0.0f : fit.value().back().train_loss;
+    const char* arm_name = (dev == compute::compute_device::RHI) ? "v3dx12" : "v3cpu";
+    // 逐 epoch loss 曲线（T8 修复轮 B1）：epoch 日志来自 Trainer::fit 的 EpochStats
+    // 历史（fit 内部 train_epoch 逐轮推进学习率/优化器状态，不是重复调用单 epoch）。
+    for (const auto& es : fit.value()) {
+        std::cout << "[v3-epoch] arm=" << arm_name
+                  << " epoch=" << es.epoch
+                  << " train_loss=" << es.train_loss
+                  << " epoch_s=" << es.seconds
+                  << " batches=" << es.batches
+                  << " samples=" << es.train_samples
+                  << " lr=" << es.lr << std::endl;
+    }
+    // A2 硬门证据：显式打印 NaN/非有限梯度计数（不只看 loss 数值）。多 epoch 时
+    // 是所有 epoch 的累计值（epoch_nan_batches 为含非有限梯度的批次数）。
     if (!fit.value().empty()) {
-        const auto& es = fit.value().front();
-        std::cout << "[v3-nan] arm=" << (dev == compute::compute_device::RHI ? "v3dx12" : "v3cpu")
-                  << " nan_grad_count=" << es.nan_grad_count
-                  << " nan_batches=" << es.nan_batches
-                  << " samples=" << es.train_samples << std::endl;
+        std::uint64_t nan_grad = 0;
+        std::size_t nan_batches = 0;
+        for (const auto& es : fit.value()) {
+            nan_grad += es.nan_grad_count;
+            nan_batches += es.nan_batches;
+        }
+        std::cout << "[v3-nan] arm=" << arm_name
+                  << " nan_grad_count=" << nan_grad
+                  << " nan_batches=" << nan_batches
+                  << " samples=" << fit.value().back().train_samples
+                  << " epochs=" << fit.value().size() << std::endl;
     }
     if (dev == compute::compute_device::RHI) {
         // 路由/回退计数：GPU 训练有没有真的走 GPU、回退了多少，都以这一行为准
@@ -334,6 +365,25 @@ arm_result run_v3(const loaded_data& data, bool shuffle,
                   << (v3run::TrainSession::batch_enabled() ? "1" : "0") << std::endl;
         std::cout << "[v3-batch-support] "
                   << tr.value()->session()->batch_support_summary() << std::endl;
+        // 逐节点回退原因的可读读者：计数之外把每个回退节点的原因列出来，回退不静默。
+        {
+            const auto& bstats = tr.value()->session()->batch_stats();
+            const auto& bnodes = tr.value()->plan()->plan.nodes;
+            std::size_t fallback_printed = 0;
+            for (std::size_t ni = 0;
+                 bstats.batched && ni < bstats.batch_native.size() && ni < bnodes.size(); ++ni) {
+                if (bstats.batch_native[ni]) continue;
+                const std::string reason =
+                    (ni < bstats.batch_reason.size()) ? bstats.batch_reason[ni] : std::string();
+                std::cout << "[v3-batch-reason] node=" << ni
+                          << " op=" << bnodes[ni].op_key
+                          << " reason=" << (reason.empty() ? std::string("<empty>") : reason)
+                          << std::endl;
+                ++fallback_printed;
+            }
+            std::cout << "[v3-batch-reason-summary] printed=" << fallback_printed
+                      << " batch_fallback_nodes=" << bstats.batch_fallback_nodes << std::endl;
+        }
     }
     r.ok = r.samples > 0;
     if (!r.ok) r.note = "0 样本";
@@ -477,7 +527,7 @@ int bench_arm(const char* arm, int runs) {
     std::cout << "[baseline] dataset samples=" << data.ds->size()
               << " train_split=" << data.train_idx.size() << " take=" << samples
               << " img=" << kProtocolImg << " batch=" << kProtocolBatch
-              << " seed=" << kProtocolSeed << " epochs=" << kProtocolEpochs << std::endl;
+              << " seed=" << kProtocolSeed << " epochs=" << protocol_epochs() << std::endl;
     arm_stats st;
     const std::string arm_key(arm);
     if (arm_key == "v1dx12") {
@@ -523,7 +573,10 @@ int bench_arm(const char* arm, int runs) {
         st.losses.push_back(r.loss);
         std::cout << "[baseline][run] arm=" << arm << " run=" << (i + 1)
                   << " samples=" << r.samples << " epoch_s=" << r.seconds
-                  << " ms_per_image=" << ms << " loss=" << r.loss << std::endl;
+                  << " ms_per_image=" << ms << " loss=" << r.loss
+                  << " epochs=" << ((key == "v3cpu" || key == "v3dx12") ? protocol_epochs()
+                                                                        : kProtocolEpochs)
+                  << std::endl;
     }
     print_stats(arm, st, samples);
     return st.seconds.empty() ? 1 : 0;
@@ -790,7 +843,8 @@ void print_protocol() {
     std::cout << "protocol: dataset=weeds-and-crop-detection-v20v1iyolov8 take=128(img train split "
                  "first 128) img=640 batch=4 seed=42 epochs=1 net=yolov8n preset\n"
                  "modes: probe | v1cpu | v1dx12 | v3cpu | v3dx12 | copies | selfprod   (arg2=runs, "
-                 "default 3; selfprod arg2=out_root)" << std::endl;
+                 "default 3; selfprod arg2=out_root); v3 arms only: env MYLIB_T8_EPOCHS=<1..100> "
+                 "overrides epoch count for loss-curve evidence (default 1)" << std::endl;
 }
 
 }  // namespace

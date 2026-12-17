@@ -7,6 +7,9 @@
 //      lower_onnx_file → compile → bind_frontend_weights 回读 ⇒ 前向与训练计划前向对拍。
 //   ② save_onnx_io_failure_is_deterministic：
 //      导出目标父路径是普通文件 ⇒ 走 mylib::result 确定性失败（消息带 V3TR1027）。
+//   ③ save_onnx_weight_name_mismatch_is_deterministic：
+//      计划侧前向节点名与结构 IR 名不一致（权重名不匹配）⇒ 导出失败且消息带
+//      V3TR1027 与底层 V3C1032，不抛出异常、不落盘半成品。
 //
 // 说明：本用例只消费库侧入口（Trainer::fit / Trainer::save_onnx），不复制 demo 的训练实现；
 // demo 侧只做配置映射与落盘，形态由 examples/model/train/train_v3.cpp 承载。
@@ -417,6 +420,41 @@ DEBUG_TEST(trainer_onnx_export, save_onnx_io_failure_is_deterministic) {
     DEBUG_ASSERT_FALSE(ex.ok());
     std::cout << "[t5b] io failure message=" << ex.message() << std::endl;
     DEBUG_ASSERT_TRUE(ex.message().find("V3TR1027") != std::string::npos);
+
+    std::filesystem::remove_all(base, ec);
+}
+
+// ── ③ 权重名不匹配必须确定性失败（V3TR1027 + 底层 V3C1032），不落盘半成品 ──
+DEBUG_TEST(trainer_onnx_export, save_onnx_weight_name_mismatch_is_deterministic) {
+    stub_dataset ds;
+    auto trainer_r = v3train::Trainer::create(make_net(), ds, make_train_cfg(), make_trainer_opts());
+    DEBUG_ASSERT_TRUE(trainer_r.ok());
+    auto trainer = std::move(trainer_r).value();
+    DEBUG_ASSERT_TRUE(trainer->plan() != nullptr);
+
+    // 权重包由计划节点名生成，结构 IR 仍持原名：改写计划侧前向节点名即可构造
+    // 权重名不匹配，导出端按名查权重包必然缺失（底层 V3C1032）。
+    auto* plan = const_cast<v3train::TrainPlan*>(trainer->plan());
+    DEBUG_ASSERT_TRUE(plan->forward_node_count > 0);
+    for (std::size_t i = 0; i < plan->forward_node_count; ++i) {
+        plan->plan.nodes[i].name = "t5b_mismatch_" + std::to_string(i);
+    }
+
+    const std::filesystem::path base =
+        std::filesystem::temp_directory_path() / "mylib_t5b_weight_mismatch";
+    std::error_code ec;
+    std::filesystem::create_directories(base, ec);
+    const std::filesystem::path onnx_path = base / "out.onnx";
+    std::filesystem::remove(onnx_path, ec);
+
+    v3f::OnnxExportOptions eopts;
+    eopts.input_dims = {1, 3, kImg, kImg};
+    auto ex = trainer->save_onnx(onnx_path, eopts, nullptr);
+    DEBUG_ASSERT_FALSE(ex.ok());
+    std::cout << "[t5b] weight mismatch message=" << ex.message() << std::endl;
+    DEBUG_ASSERT_TRUE(ex.message().find("V3TR1027") != std::string::npos);
+    DEBUG_ASSERT_TRUE(ex.message().find("V3C1032") != std::string::npos);
+    DEBUG_ASSERT_FALSE(std::filesystem::exists(onnx_path));
 
     std::filesystem::remove_all(base, ec);
 }

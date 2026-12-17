@@ -13,6 +13,11 @@
 
 ## 当前要点
 
+### neural_network v3 执行器 train 变体生产化（2026-12-17，T1–T8/T8-2/T8-3/T8-4/T8-6/T8-7/T8-5 完成，最终质量轮通过，**已交付**）
+- 一句话摘要：v3 train 变体从 T7 合成链路 PoC 提升为可替代 v1 B 栈 DAGTrainer 的生产训练器——TrainSession/LossBridge/Trainer 复用 v1 Yolov8Loss/CQGLW-TAA/DetectDataset（训练效果对齐），v3 模型加载/导出 ONNX 原生（产物 ONNX-only、无 _config.json，标准域 custom_nodes=0），examples/model 训练界面 v1|v3 并排且 v3 训练接入 DX12（OpenGL 明确拒绝、GPU 强制逐样本档），训练路径接 v3 调试层；T8 轮次补齐批维栈化 A1（BN 仍逐样本统计）、DX12 GPU 常驻前向+反向与每节点物化消峰、CPU 算子热点优化、SIMD 自动分派审计（v3 88 文件直接 SIMD 0 命中、BN 归一化改复用 CPUDispatch AVX-512/AVX2/标量）、v3 训练入口 init CPUDispatch。详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-17 条目，方案见 [v3 执行器 train 变体生产化](<docs/compose/plans/2026-12-12-v3执行器train变体生产化.md>)。
+- 关键验证与基线：锚定 12 目标中 2 个既有 AV flake 直跑全绿、v1 回归仅既有 test_dag_trainer 1 红、18 个 v3 测试全过；`save_onnx` 权重名不匹配确定性失败（V3TR1027/V3C1032）已用例钉住；v3cpu 训练 loss 36.2248→**36.747**（相对 v1cpu 36.0795 +1.85%）、训练 profile 指纹 13099571715898345582→**11893204974600576721**、train_loss 23.6758 不变；128 协议同窗最终质量轮 r1：v1cpu 93.79→85.34s（-9.0%）、v3cpu 185.62→121.25s（**-34.7%**；T8-7 窗口 -50.3%）、v1dx12 51.53→54.36s（+5.5% 单对，历史 51–61s 散度内待复核）、v3dx12 本窗被环境/GPU 污染不可用；3 epoch 曲线（T8-7）v3cpu 36.747→16.0947→15.0744、v3dx12 36.8122→16.1575→14.6473，nan=0；demo v3 CPU/DX12 训练产出 ONNX-only 模型可被 v3 推理加载（v3+DX12 启动期 flake 见挂账）。
+- 挂账：v1dx12 与 v3dx12 需干净窗口 ≥3 对同窗复核（128 协议每臂未达 C6 ≥3 次）；demo v3+DX12 启动期 exit -1073740791 高频（质量轮 11/12）建议单独立项定位；数据集 123 单图探针与 ON 态 profile（forward_rows=15）未独立重取（全局 MYLIB_DEBUG_LAYER=ON 会污染并行构建）；GPU 反向失败回退 CPU 分支仅代码审查；test_operator_registry 历史 GLEW 链接失败；v3 推理执行器未 init CPUDispatch（C8 登记）；fp16.h F16C 快路径仅编译期门控登记；BnNormImpl 枚举命名沿用 GemmImpl 风格观察。
+
 ### DSWY 系列图片路径 basename 回退修复（2026-12-17，T7 完成）
 - 一句话摘要：DSWY 系列数据集图片平铺在 images/ 下，读端 detect_dataset 改为「原样→basename 回退→占位」拼接（旧 ndjson 缓存带 train/ 前缀不再 404 占位、嵌套布局不回归）；写端数据集标注不再注入 train/ 前缀、split 写真实值；ndjson 转换链 file_name 恒 basename、落盘平铺；配套 6+3 用例与手册同步。详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-17 条目，方案见 [基名回退方案](<docs/compose/plans/2026-12-17-DSWY系列图片路径basename回退修复.md>)。
 

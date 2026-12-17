@@ -480,7 +480,12 @@ v3 训练在 A1 之后改成批维栈化前向（一次 `[N,C,H,W]`）。本算�
 （`v3::run::TrainSession`）把 `batch_norm` 排除在「原生批执行支持集」之外，改走通用切片回退：
 把 `[N,C,H,W]` 按 dim0 切成 N 份 `[1,C,H,W]`、逐份调用本算子、再把 N 份输出栈回。
 于是每次前向看到的 N 恒为 1，统计天然逐样本，`running_update_count_` 的增量与逐样本前向
-完全一致（实测：同一小网同一次 8 样本训练，批化档与逐样本档都打印 46 条 `[bn-hash]` 行）。
+完全一致。证据以 `test_v3_trainer` 的 F4 用例直接断言为准（`bn_updates == 4` 在 4 样本 /
+batch 4 一批与 4 样本 / batch 1 四批两档都成立，详见 [v3/train.md](../v3/train.md) §13.14.6）。
+`MYLIB_BN_HASH=1` 探针在 `test_v3_train_batch` 上打印的 46 条 `[bn-hash]` 行全部来自两个
+算子级矩阵用例 `forward_matrix_by_op_key_and_n`（23 条）与 `backward_matrix_by_op_key_and_n`
+（23 条），`trainer_batch_equals_per_sample` 贡献 0 条；它们不是「同一小网同一次 8 样本训练」
+的产物，不能当作 trainer 真实训练口径的证据。
 
 **为什么不给本算子加「按样本统计」模式分支。** 三条理由：
 
@@ -504,3 +509,139 @@ v3 训练在 A1 之后改成批维栈化前向（一次 `[N,C,H,W]`）。本算�
 样本重放前向以重建算子反向缓存，重放会再跑一次 EMA；执行体在回放窗口前后对该节点子树的
 BN 做统计与计数快照/还原，故净增 0 次（为此新增了 `restore_running_update_count`，只写观测
 字段，不改任何数值路径，v1 与推理从不调用）。
+
+---
+
+## 9. T8-4 训练态统计循环与归一化向量化（2026-12-16）
+
+用户裁定：T8-4 针对 CPU 算子内计算热点，共享算子可改（一套算子），v1 行为不变、回归全绿、
+v1 性能不得回退、v3 CPU 必须提速。同时用户纠正（2026-12-16）：向量化必须复用库的 CPU 能力
+自动分派（`core::CPUDispatch`），不得在算子内硬编码一轮 AVX2。本轮只落了两处改动，其中
+归一化循环的 AVX2 内联是**过渡形态**，由后续 T8-6 改为复用自动分派（见 §9.3）。
+
+### 9.1 训练态统计量循环重写（通道 → 样本 → 空间）
+
+`training_` 分支的 `batch_mean` / `batch_var` 统计循环改前逐元素做
+`(idx / spatial) % C` 整数除/取模过滤；改后按通道独立累加、连续遍历：
+
+- 均值循环：`c` 外层、`n` 次层、`s` 内层，每个通道一个局部 `acc`，最后除 `per_chan` 写回；
+- 方差循环：同遍历序，`d = x - mc; acc += d * d`，最后除 `per_chan` 写回；
+- 位级不变量：固定通道内元素到达顺序仍是全局 `idx` 递增（`n` 外层、`s` 内层），与改前
+  逐通道求和顺序一致；浮点求和次数与顺序不变 ⇒ `batch_mean` / `batch_var` 位级不变，
+  `running_mean` / `running_var` 的 EMA 结果也不变。
+
+### 9.2 归一化 + 仿射循环（`bn_normalize_affine_loop`）的 AVX2 8 宽内联
+
+`spatial >= 8` 时以 `_mm256_loadu_ps` 读输入，按与标量完全相同的算式与运算级数
+（先 `sub` 再 `mul` 求 xhat，再 `mul` 后 `add` 求 y；显式使用 `_mm256_mul_ps` /
+`_mm256_add_ps`，不调用 FMA）逐 8 元素处理，尾部与不足 8 的元素走原标量循环。
+`xhat` 与 `y` 每元素只写一次，运算顺序与标量一致，f32 位级应与标量相同（本机 `MYLIB_BN_HASH`
+前后 57 条哈希 0 差异；见 §9.4）。
+
+### 9.3 向 T8-6 的过渡说明（已在 T8-6 改正）
+
+T8-4 的 AVX2 内联只靠编译期门控（`_MSC_VER` / `__AVX2__`），运行时没有 `CPUDispatch`
+能力检查：`/arch:AVX2` 只是编译期基线，不代表运行期 CPU 一定支持 AVX2，也无法在有 AVX-512
+的机器上自动切到 16 宽。这是用户明确否定的形态。T8-6 已把归一化内核移入
+`core/cpu_dispatch.cpp` 的 `bn_normalize_affine`，按 `CPUDispatch` 的 `has_avx512()` /
+`has_avx2()` 在运行期选择 16 宽 / 8 宽 / 标量，并完成三路位级对拍；本算子内不再含裸
+`_mm256_*` 与 `<immintrin.h>`。实现与证据见 §10。
+
+### 9.4 验证方式与结果（2026-12-16 T8-4 续做）
+
+- **单元测试**（`tests/ai/neural_network/test_bn_op.cpp` 新增 2 例）：
+  `training_4d_forward_parity`（N=2, C=4, H=3, W=5，spatial=15 覆盖 8 宽块 + 7 尾部；
+  独立标量参照，前向输出 `1e-5` 绝对容差、running EMA `1e-6`、`running_update_count()==1`）；
+  `training_4d_backward_multi_step`（N=2, C=3, H=4, W=5，连续 3 步训练，校验每步
+  dx/dgamma/dbeta 与 running EMA 累计；dx `1e-4`、dgamma/dbeta `2e-4`、EMA `2e-5` 绝对容差）。
+- **位级哈希**：`MYLIB_BN_HASH=1` 在数据集 123 单图 CPU 开态下，old/new 二进制各 57 条
+  `[bn-hash]` 0 差异（build/t8_4/logs/old_bnhash.log、new_bnhash.log），两者 train_loss 均
+  28.8791、nan=0。
+- **两 profile 指纹**：test_v3_train_profile 与 _off 直跑 output fnv1a64=13099571715898345582、
+  train_loss=23.6758、forward_rows=15（build/t8_4/logs/root_profile_on.log / root_profile_off.log）。
+- **数据集 123 单图 CPU 探针 old/new 交替 6 对**（build/t8_4/evidence2/probe2_summary.csv，
+  20:04:32-20:05:13，load 采样 4-18%）：epoch_s 中位 old 1.31611 s、new 1.32680 s
+  （+0.81%）；逐对 stage 总耗时比值中位 0.9918（约 -0.8%）。**总 epoch 无法证明实质提速**；
+  c2f 前向节点中位改善（n06 50.26→41.58 ms、n10 50.89→38.67 ms、n14 29.54→25.53 ms、
+  n25 35.05→31.69 ms、n30 20.61→17.68 ms、n35 18.74→17.37 ms），但 n36/detect_head 前向
+  中位 113.43→132.28 ms（逐对波动 98-158 ms，未归因）、反向节点波动 ±10% 抵消了前向收益。
+  结论以实测为准：BN 统计循环与归一化向量化对 c2f 前向其一部分，但 1 epoch 总耗时差异在
+  噪声内，T8-4 单轮不足以宣称「实质提速」。
+- **128 协议四臂 old/new**：见 `v3/train.md` §13.15.12（同窗结果以该节为准）。
+- **锚定**：11 目标 + test_v3_train_gpu 全过；v1 回归见 train.md §13.15.12。
+
+---
+
+## 10. T8-6：归一化内核改为复用 CPUDispatch 自动分派（2026-12-17）
+
+### 10.1 实现
+
+- `bn_normalize_affine_loop` 从本文件删除；`forward()` 的归一化 + 仿射改为调用
+  `core::bn_normalize_affine`（声明与文档见
+  `docs/开发手册/ai/neural_network/core/cpu_dispatch.md` §4.6/§5.4）。
+- 内核位于 `src/AI/neural_network/core/cpu_dispatch.cpp`，运行时按
+  `CPUDispatch::has_avx512()` / `has_avx2()` 路由：AVX-512F 16 宽 → AVX2 8 宽 → 标量；
+  `CPUDispatch` 未初始化或不支持时回退标量。三条路径同算式同阶（`(x-mean)*inv_std`
+  后 `gamma*xhat+beta`；mul/sub 分离、不使用 FMA；MSVC `float_control precise` 在文件
+  作用域包住内核），逐元素位级一致，尾部走标量。
+- 本文件不再包含 `<immintrin.h>` 与任何 `_mm256_*`；通道 → 样本 → 空间遍历与
+  `inv_std = 1/sqrt(var+eps)` 的逐通道标量计算随内核迁移。训练态统计量循环（§9.1）
+  仍是刻意标量（求和顺序位级不变），不在本轮向量化。
+- 审计结论（v3 全量源码 SIMD 命中 0；GEMM 经 CPUDispatch 路由；`core/fp16.h` 的 F16C
+  仅编译期门控已登记；v3 独立进程未初始化 CPUDispatch 的缺口）见
+  `core/cpu_dispatch.md` §5.5。
+
+### 10.2 验证（同窗口 old = T8-4 收口二进制，new = T8-6 后二进制）
+
+- `test_bn_op` 新增 3 例：`simd_dispatch_resolves_by_cpu_capability`（选路：有
+  AVX-512 → AVX512、否则 AVX2 或 SCALAR）、`simd_kernel_paths_bitwise_identical`
+  （spatial ∈ {1,7,8,9,15,16,17,37,64} 与负零/次正规/大幅值特殊值，SCALAR/AUTO/AVX2/AVX-512
+  的 xhat、y、inv_std 逐位 memcmp==0）、`simd_kernel_guards_deterministic`（空维度/空
+  指针静默返回）。`test_bn_op` 11/11 Passed（本机 AMD Ryzen 9 9955HX，AVX2/AVX-512 均 true）。
+- 锚定 11/11（`build/t8_6/logs/anchor_ctest.log`；`test_v3_trainer` 该次 12/13 为既有
+  `first_forward_uses_initialized_weights_on_rhi` flake，直跑 13/13），`test_v3_train_gpu`
+  Passed；两 profile 指纹均 `fnv1a64=13099571715898345582`、`train_loss=23.6758`
+  （当前 `MYLIB_DEBUG_LAYER=OFF`，profile 产物按 off 态）。
+- v1 回归：`test_checkpoint`、`test_yolov8_e2e`、`test_model_manager`、`test_bn_op`、
+  `test_conv2d_op`、`test_gemm`、`test_op_parity_fusion` 全过；`test_dag_trainer` 10/11
+  （既有 `run_injects_assigner_only_when_explicit` 红，未新增）。
+- 128 协议 old/new 同窗（2026-12-17 21:00-21:30，`MYLIB_V3_TRAIN_BATCH=0`，
+  `bench_train_baseline.exe <arm> 1`，每次运行内有负载采样、运行中每 15 s 检查构建进程；
+  日志 `build/t8_6/logs2/t86_{old,new}_{arm}.log`，台账 `t86_runner.log`）：
+
+| 臂 | old epoch_s（中位/范围） | new epoch_s（中位/范围） | 变化 | loss old→new | 备注 |
+|---|---:|---:|---:|---|---|
+| v1cpu | 82.00（79.37-82.25，3 对） | 82.88（80.83-84.61，3 对） | +1.07%（范围重叠，噪声内） | 36.0795→36.0795 | 另 1 次 old 196.01 离群作废 |
+| v1dx12 | 51.65（clean 1 对） | 51.68（clean 1 对） | +0.05% | 36.3156→36.3156 | 设备日志 ctx/adapter/dxi 齐全；首对被并行构建污染作废 |
+| v3cpu | 170.24（clean 1 对） | 164.60（clean 1 对） | -3.3% | 36.2248→36.2248 | 另 1 对 old 223.79 疑受同窗负载污染，登记作废 |
+| v3dx12 | 未取 | 未取 | - | - | 本轮可选，未做，交最终质量轮 |
+
+- 说明：T8-6 的改动是把 BN 归一化从硬编码 AVX2 8 宽改为运行时 AVX-512 16 宽（v1 路径
+  CPUDispatch 已初始化）；v1cpu 三对 new 略慢 1-3% 但两组范围重叠，无法归因到本改动
+  （new 二进制还包含并行会话 12-17 提交的 detect_dataset/ndjson/debug 改动，old 二进制
+  早于它们），v1dx12 基本相等。最终质量轮需以更多重复和干净窗口复核。
+- 数据集 123 探针 old/new 未取：`train_profile_probe` 源码要求 `MYLIB_V3_PROFILE=1`，
+  当前 build 缓存 `MYLIB_DEBUG_LAYER=OFF`，按 C3 只能全局 `-DMYLIB_DEBUG_LAYER=ON`
+  重编整棵依赖树；为不重编译整树、不污染并行会话构建，本轮未开关全局缓存，登记为
+  未完成取证项。替代证据：三路位级内核测试 + 128 协议 loss 与旧值逐字相同 + 两 profile
+  指纹不变。
+
+---
+
+## 11. T8-7：v3 训练进程实际走 AVX-512 内核（2026-12-17）
+
+T8-6 审计发现 v3 训练进程未调用 `CPUDispatch::init()`，因此本页 §10 的
+`bn_normalize_affine` 在 v3 训练里实际回退标量（仅 v1 经 `RuntimeScheduler::init`
+走 AVX-512）。T8-7 在 `v3::train::Trainer::init` 与 `v3::run::TrainSession::init`
+入口调用 `CPUDispatch::instance().init()`（任何张量分配之前；幂等），使 v3 训练
+（含直连 `TrainSession` 的测试/bench/探针）的 BN 归一化真正走运行时自动分派。
+
+- 本机（AMD Ryzen 9 9955HX，AVX2/AVX-512 均 true）v3 训练日志出现
+  `<CPUDispatch> 最佳 GEMM 实现: AVX-512, 对齐: 64 字节`（T8-7 bench
+  `build/t8_7/logs/run6_new_v3cpu.log`；`test_train_session` 新用例
+  `initializes_cpu_dispatch_for_v3_training` 日志 `initialized=0->1 impl=AVX-512`）。
+- `test_bn_op` 维持 11/11（三路位级对拍 memcmp==0）；v3 训练 loss 因 GEMM 由 NAIVE
+  改走 AVX-512 而重新标定（128 协议 v3cpu 36.2248→36.747），BN 内核本身的位级契约
+  不变；完整前后读数与指纹见
+  `docs/开发手册/ai/neural_network/v3/train.md` §13.15.14。
+- v3 推理执行器未初始化 `CPUDispatch`（C8 不改），其 BN 归一化仍走标量，仅登记。

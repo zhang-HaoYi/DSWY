@@ -9,6 +9,133 @@
 #include "message/message.h"
 
 #include <thread>
+#include <cmath>
+#include <cstddef>
+
+#if defined(_MSC_VER) || defined(__AVX2__) || defined(__AVX512F__)
+#include <immintrin.h>
+#endif
+
+// ==============================================================================
+// T8-6：BN 归一化 + 仿射可路由内核（实现段）
+//
+// 三条实现（AVX-512F 16 宽 / AVX2 8 宽 / 标量）同算式同阶：先 (x - mean) * inv_std
+// 写 xhat，再 gamma * xhat + beta 写 y；向量路径 mul/sub 分离调用，不使用 FMA。
+// 标量段与向量段都放在文件作用域并关闭 FMA 收缩（MSVC 的 float_control 需在
+// 文件作用域生效），保证三条路径逐元素位级一致。inv_std 为逐通道标量，
+// 公式 1 / sqrt(var + eps) 与 BN 算子训练统计口径一字不差。
+// ==============================================================================
+#if defined(_MSC_VER)
+#pragma float_control(push)
+#pragma float_control(precise, on)
+#endif
+
+static void bn_norm_scalar_kernel(const float* x, float* xhat, float* y,
+                                  std::size_t N, std::size_t C, std::size_t spatial,
+                                  const float* mean, const float* var,
+                                  const float* gamma, const float* beta,
+                                  float eps, float* inv_std_out) {
+    for (std::size_t c = 0; c < C; ++c) {
+        const float inv_std = 1.0f / std::sqrt(var[c] + eps);
+        inv_std_out[c] = inv_std;
+        const float mc = mean[c];
+        const float gc = gamma[c];
+        const float bc = beta[c];
+        for (std::size_t n = 0; n < N; ++n) {
+            const std::size_t base = (n * C + c) * spatial;
+            const float* xp = x + base;
+            float* hp = xhat + base;
+            float* yp = y + base;
+            for (std::size_t s = 0; s < spatial; ++s) {
+                const float xh = (xp[s] - mc) * inv_std;
+                hp[s] = xh;
+                yp[s] = gc * xh + bc;
+            }
+        }
+    }
+}
+
+#if defined(__AVX2__) || (defined(_MSC_VER) && defined(__AVX__))
+static void bn_norm_avx2_kernel(const float* x, float* xhat, float* y,
+                                std::size_t N, std::size_t C, std::size_t spatial,
+                                const float* mean, const float* var,
+                                const float* gamma, const float* beta,
+                                float eps, float* inv_std_out) {
+    for (std::size_t c = 0; c < C; ++c) {
+        const float inv_std = 1.0f / std::sqrt(var[c] + eps);
+        inv_std_out[c] = inv_std;
+        const float mc = mean[c];
+        const float gc = gamma[c];
+        const float bc = beta[c];
+        const __m256 vmc = _mm256_set1_ps(mc);
+        const __m256 vinv = _mm256_set1_ps(inv_std);
+        const __m256 vgc = _mm256_set1_ps(gc);
+        const __m256 vbc = _mm256_set1_ps(bc);
+        for (std::size_t n = 0; n < N; ++n) {
+            const std::size_t base = (n * C + c) * spatial;
+            const float* xp = x + base;
+            float* hp = xhat + base;
+            float* yp = y + base;
+            std::size_t s = 0;
+            for (; s + 8 <= spatial; s += 8) {
+                const __m256 xv = _mm256_loadu_ps(xp + s);
+                const __m256 xh = _mm256_mul_ps(_mm256_sub_ps(xv, vmc), vinv);
+                _mm256_storeu_ps(hp + s, xh);
+                const __m256 yv = _mm256_add_ps(_mm256_mul_ps(vgc, xh), vbc);
+                _mm256_storeu_ps(yp + s, yv);
+            }
+            for (; s < spatial; ++s) {
+                const float xh = (xp[s] - mc) * inv_std;
+                hp[s] = xh;
+                yp[s] = gc * xh + bc;
+            }
+        }
+    }
+}
+#endif
+
+#if defined(_MSC_VER) || defined(__AVX512F__)
+static void bn_norm_avx512_kernel(const float* x, float* xhat, float* y,
+                                  std::size_t N, std::size_t C, std::size_t spatial,
+                                  const float* mean, const float* var,
+                                  const float* gamma, const float* beta,
+                                  float eps, float* inv_std_out) {
+    for (std::size_t c = 0; c < C; ++c) {
+        const float inv_std = 1.0f / std::sqrt(var[c] + eps);
+        inv_std_out[c] = inv_std;
+        const float mc = mean[c];
+        const float gc = gamma[c];
+        const float bc = beta[c];
+        const __m512 vmc = _mm512_set1_ps(mc);
+        const __m512 vinv = _mm512_set1_ps(inv_std);
+        const __m512 vgc = _mm512_set1_ps(gc);
+        const __m512 vbc = _mm512_set1_ps(bc);
+        for (std::size_t n = 0; n < N; ++n) {
+            const std::size_t base = (n * C + c) * spatial;
+            const float* xp = x + base;
+            float* hp = xhat + base;
+            float* yp = y + base;
+            std::size_t s = 0;
+            for (; s + 16 <= spatial; s += 16) {
+                const __m512 xv = _mm512_loadu_ps(xp + s);
+                const __m512 xh = _mm512_mul_ps(_mm512_sub_ps(xv, vmc), vinv);
+                _mm512_storeu_ps(hp + s, xh);
+                const __m512 yv = _mm512_add_ps(_mm512_mul_ps(vgc, xh), vbc);
+                _mm512_storeu_ps(yp + s, yv);
+            }
+            for (; s < spatial; ++s) {
+                const float xh = (xp[s] - mc) * inv_std;
+                hp[s] = xh;
+                yp[s] = gc * xh + bc;
+            }
+        }
+    }
+}
+#endif
+
+#if defined(_MSC_VER)
+#pragma float_control(pop)
+#endif
 
 namespace AI::neural_network::core {
 
@@ -147,6 +274,82 @@ void exp_neg_clamp(const float* x, float* w, std::size_t n, float w_min) {
 #endif
 
     exp_neg_clamp_scalar(x, w, n, w_min);
+}
+
+// ==============================================================================
+// T8-6：BN 归一化 + 仿射内核的运行时路由入口
+// ==============================================================================
+
+const char* bn_norm_impl_to_string(BnNormImpl impl) {
+    switch (impl) {
+        case BnNormImpl::AUTO:   return "AUTO";
+        case BnNormImpl::AVX512: return "AVX-512";
+        case BnNormImpl::AVX2:   return "AVX2";
+        case BnNormImpl::SCALAR: return "SCALAR";
+    }
+    return "UNKNOWN";
+}
+
+BnNormImpl bn_normalize_affine_resolve_impl() {
+    const CPUDispatch& cpu = CPUDispatch::instance();
+    if (!cpu.is_initialized()) {
+        return BnNormImpl::SCALAR;
+    }
+#if defined(_MSC_VER) || defined(__AVX512F__)
+    if (cpu.has_avx512()) {
+        return BnNormImpl::AVX512;
+    }
+#endif
+#if defined(__AVX2__) || (defined(_MSC_VER) && defined(__AVX__))
+    if (cpu.has_avx2()) {
+        return BnNormImpl::AVX2;
+    }
+#endif
+    return BnNormImpl::SCALAR;
+}
+
+void bn_normalize_affine_with_impl(BnNormImpl impl,
+                                   const float* x, float* xhat, float* y,
+                                   std::size_t N, std::size_t C, std::size_t spatial,
+                                   const float* mean, const float* var,
+                                   const float* gamma, const float* beta,
+                                   float eps, float* inv_std_out) {
+    if (N == 0 || C == 0 || spatial == 0) return;
+    if (!x || !xhat || !y || !mean || !var || !gamma || !beta || !inv_std_out) return;
+
+    BnNormImpl resolved = impl;
+    if (resolved == BnNormImpl::AUTO) {
+        resolved = bn_normalize_affine_resolve_impl();
+    }
+
+#if defined(_MSC_VER) || defined(__AVX512F__)
+    if (resolved == BnNormImpl::AVX512 &&
+        CPUDispatch::instance().is_initialized() &&
+        CPUDispatch::instance().has_avx512()) {
+        bn_norm_avx512_kernel(x, xhat, y, N, C, spatial, mean, var, gamma, beta, eps, inv_std_out);
+        return;
+    }
+#endif
+
+#if defined(__AVX2__) || (defined(_MSC_VER) && defined(__AVX__))
+    if (resolved == BnNormImpl::AVX2 &&
+        CPUDispatch::instance().is_initialized() &&
+        CPUDispatch::instance().has_avx2()) {
+        bn_norm_avx2_kernel(x, xhat, y, N, C, spatial, mean, var, gamma, beta, eps, inv_std_out);
+        return;
+    }
+#endif
+
+    bn_norm_scalar_kernel(x, xhat, y, N, C, spatial, mean, var, gamma, beta, eps, inv_std_out);
+}
+
+void bn_normalize_affine(const float* x, float* xhat, float* y,
+                         std::size_t N, std::size_t C, std::size_t spatial,
+                         const float* mean, const float* var,
+                         const float* gamma, const float* beta,
+                         float eps, float* inv_std_out) {
+    bn_normalize_affine_with_impl(BnNormImpl::AUTO, x, xhat, y, N, C, spatial,
+                                  mean, var, gamma, beta, eps, inv_std_out);
 }
 
 // ==============================================================================

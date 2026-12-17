@@ -631,6 +631,42 @@ DEBUG_TEST_F(trainer_fixture, checkpoint_restore_and_refuse_exact_resume) {
               << params_bits_equal(saved_params, resumed.parameter_snapshot())
               << " exact_resume=" << info.value().exact_resume << std::endl;
 
+    // GPU 权重缓存契约：load_checkpoint 直接写 value() 必须推进 Parameter::version，否则
+    // GPU 续训首步命中载入前的旧权重。另建一个训练器，载入前后逐参数比对 version 单调递增。
+    {
+        v3train::Trainer version_probe(make_net(), ds, opts);
+        DEBUG_ASSERT_TRUE(version_probe.valid());
+        if (version_probe.valid()) {
+            const auto before_versions = [&version_probe]() {
+                std::vector<std::uint64_t> vs;
+                for (Parameter* p : version_probe.session()->parameters()) {
+                    vs.push_back(p != nullptr ? p->version() : 0);
+                }
+                return vs;
+            }();
+            auto probe_info = version_probe.load_checkpoint(ckpt);
+            DEBUG_EXPECT_TRUE(probe_info.ok());
+            if (probe_info.ok()) {
+                const auto after_versions = [&version_probe]() {
+                    std::vector<std::uint64_t> vs;
+                    for (Parameter* p : version_probe.session()->parameters()) {
+                        vs.push_back(p != nullptr ? p->version() : 0);
+                    }
+                    return vs;
+                }();
+                std::size_t bumped = 0;
+                for (std::size_t i = 0;
+                     i < std::min(before_versions.size(), after_versions.size()); ++i) {
+                    if (after_versions[i] > before_versions[i]) ++bumped;
+                }
+                std::cout << "[trainer] load_checkpoint version: params="
+                          << before_versions.size() << " bumped=" << bumped << std::endl;
+                DEBUG_EXPECT_TRUE(!before_versions.empty());
+                DEBUG_EXPECT_TRUE(bumped == before_versions.size());
+            }
+        }
+    }
+
     // 位精确续训：确定性拒绝，且不应用任何参数（参数快照不变）
     const auto before_refuse = resumed.parameter_snapshot();
     auto exact = resumed.load_checkpoint(ckpt, /*exact_resume=*/true);
@@ -1390,21 +1426,35 @@ DEBUG_TEST_F(trainer_fixture, param_grad_parity_vs_v1_by_batch_size) {
 // 初始化前权重，表现为 GPU 前向全零、反向 NaN。本用例锁行为：同配置、同 seed 的两个
 // Trainer（仅计算设备不同 ⇒ 权重初始化逐位相同，各自持有独立计划/算子实例），
 // CPU 训练器与 RHI 训练器各自做「装配后首次前向」，两者 det 输出按既有 parity 容差
-// （无 NaN、max_rel <= 5e-2）对拍。GPU 不可用（非 DX12 环境）时打印明确原因并跳过。
+// （无 NaN、max_rel <= 5e-2）对拍。DX12 不可用时不做静默跳过：降级为白盒断言
+// 「构造完成后参数版本已推进」（init_params 后 touch 的契约），避免无设备环境假绿。
 DEBUG_TEST_F(trainer_fixture, first_forward_uses_initialized_weights_on_rhi) {
     ::rhi::force_register_all();
     auto& ctx = ::AI::neural_network::compute::compute_context::instance();
     if (!ctx.available() &&
         !ctx.initialize(::rhi::backend_type::directx12)) {
-        std::cout << "[trainer][A2-lock] skip: DX12 不可用（initialize(directx12) 失败: "
-                  << ctx.last_error() << "）" << std::endl;
-        return;
+        std::cout << "[trainer][A2-lock] DX12 不可用（initialize(directx12) 失败: "
+                  << ctx.last_error() << "）→ 降级为 CPU 白盒版本断言" << std::endl;
+    } else if (!ctx.available() ||
+               ctx.backend() != ::rhi::backend_type::directx12) {
+        std::cout << "[trainer][A2-lock] DX12 不可用（后端不是 directx12: "
+                  << ::AI::neural_network::compute::backend_label(ctx.backend())
+                  << "）→ 降级为 CPU 白盒版本断言" << std::endl;
     }
-    if (!ctx.available() ||
-        ctx.backend() != ::rhi::backend_type::directx12) {
-        std::cout << "[trainer][A2-lock] skip: DX12 不可用（后端不是 directx12: "
-                  << ::AI::neural_network::compute::backend_label(ctx.backend()) << "）"
-                  << std::endl;
+    if (!ctx.available() || ctx.backend() != ::rhi::backend_type::directx12) {
+        stub_dataset wb_ds(4, kImg, kNc, {"crop", "weed"}, /*with_split=*/false);
+        v3train::Trainer wb_tr(make_net(), wb_ds, make_opts(1, 2));
+        DEBUG_ASSERT_TRUE(wb_tr.valid());
+        if (!wb_tr.valid()) return;
+        const auto& wb_params = wb_tr.session()->parameters();
+        std::size_t wb_locked = 0;
+        for (Parameter* p : wb_params) {
+            if (p != nullptr && p->version() > 0) ++wb_locked;
+        }
+        std::cout << "[trainer][A2-lock] 白盒版本断言: params=" << wb_params.size()
+                  << " version_gt_0=" << wb_locked << std::endl;
+        DEBUG_EXPECT_TRUE(!wb_params.empty());
+        DEBUG_EXPECT_TRUE(wb_locked == wb_params.size());
         return;
     }
     stub_dataset ds(4, kImg, kNc, {"crop", "weed"}, /*with_split=*/false);

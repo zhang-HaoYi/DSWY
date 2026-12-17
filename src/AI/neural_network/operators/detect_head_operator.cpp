@@ -35,6 +35,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <any>
 #include <exception>
@@ -244,6 +246,34 @@ public:
             g = std::move(r).value();
         }
         return mylib::result<gpu::GpuTensor>::success(std::move(g));
+    }
+};
+
+} // anonymous namespace
+
+// T8-4：detect_head 内部构成探针（env 门控 MYLIB_DH_PROFILE=1；纯只读计时，
+// 不改数值/顺序；未设该环境变量时不读时钟、不打印）。字段：
+//   forward：各尺度 cls/reg 头前向 ms（两链各自整链）；backward：拆分/分支反向/求和 ms。
+namespace {
+
+inline bool dh_prof_enabled() {
+    static const bool on = []() {
+        const char* v = std::getenv("MYLIB_DH_PROFILE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+struct DhProfTimer {
+    bool on;
+    std::chrono::steady_clock::time_point t0;
+    explicit DhProfTimer(bool enabled) : on(enabled) {
+        if (on) t0 = std::chrono::steady_clock::now();
+    }
+    double stop_ms() const {
+        if (!on) return 0.0;
+        return std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
     }
 };
 
@@ -538,24 +568,34 @@ mylib::result<Tensor> DetectHeadOperator::forward_multi(
     // 1) 逐尺度整 batch 子头前向（depth=1：单层 1x1 Conv；depth=3：BranchComposite
     //    整链自动展开）：[N, C_in, H, W] → cls[N, num_classes, H, W] 与
     //    reg[N, reg_max*4, H, W]（forward 为虚接口，heads_ 装 Conv2d 或分支容器均可）
+    const bool dh_prof = dh_prof_enabled();
+    double dh_ms_cls = 0.0, dh_ms_reg = 0.0, dh_ms_pack = 0.0;
     std::vector<Tensor> cls_fwd(inputs.size()), reg_fwd(inputs.size());
     std::vector<size_t> spatial_per_scale(inputs.size());
     for (size_t i = 0; i < inputs.size(); ++i) {
         spatial_per_scale[i] = inputs[i].dim(2) * inputs[i].dim(3);
-        auto c = cls_heads_[i]->forward(inputs[i]);
-        if (!c.ok()) {
-            return mylib::result<Tensor>::failure(c.error(),
-                "DetectHeadOperator::forward_multi: cls_heads[" + std::to_string(i) +
-                "] forward 失败: " + c.error_string());
+        {
+            DhProfTimer tp(dh_prof);
+            auto c = cls_heads_[i]->forward(inputs[i]);
+            dh_ms_cls += tp.stop_ms();
+            if (!c.ok()) {
+                return mylib::result<Tensor>::failure(c.error(),
+                    "DetectHeadOperator::forward_multi: cls_heads[" + std::to_string(i) +
+                    "] forward 失败: " + c.error_string());
+            }
+            cls_fwd[i] = std::move(c.value());
         }
-        cls_fwd[i] = std::move(c.value());
-        auto r = reg_heads_[i]->forward(inputs[i]);
-        if (!r.ok()) {
-            return mylib::result<Tensor>::failure(r.error(),
-                "DetectHeadOperator::forward_multi: reg_heads[" + std::to_string(i) +
-                "] forward 失败: " + r.error_string());
+        {
+            DhProfTimer tp(dh_prof);
+            auto r = reg_heads_[i]->forward(inputs[i]);
+            dh_ms_reg += tp.stop_ms();
+            if (!r.ok()) {
+                return mylib::result<Tensor>::failure(r.error(),
+                    "DetectHeadOperator::forward_multi: reg_heads[" + std::to_string(i) +
+                    "] forward 失败: " + r.error_string());
+            }
+            reg_fwd[i] = std::move(r.value());
         }
-        reg_fwd[i] = std::move(r.value());
     }
 
     // 2) 按「样本外层 + 尺度内层 + [reg|cls]（按块顺序）」组装 1D 输出
@@ -566,19 +606,28 @@ mylib::result<Tensor> DetectHeadOperator::forward_multi(
     }
     core::aligned_vector<float> out_buf(static_cast<size_t>(batch_size) * total_per_sample);
     float* ob = out_buf.data();
-    for (size_t n = 0; n < static_cast<size_t>(batch_size); ++n) {
-        for (size_t i = 0; i < inputs.size(); ++i) {
-            size_t sp = spatial_per_scale[i];
-            const float* cs = cls_fwd[i].data() + n * cls_out * sp;
-            const float* rs = reg_fwd[i].data() + n * reg_out * sp;
-            if (reg_first) {
-                std::copy(rs, rs + reg_out * sp, ob); ob += reg_out * sp;
-                std::copy(cs, cs + cls_out * sp, ob); ob += cls_out * sp;
-            } else {
-                std::copy(cs, cs + cls_out * sp, ob); ob += cls_out * sp;
-                std::copy(rs, rs + reg_out * sp, ob); ob += reg_out * sp;
+    {
+        DhProfTimer tp(dh_prof);
+        for (size_t n = 0; n < static_cast<size_t>(batch_size); ++n) {
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                size_t sp = spatial_per_scale[i];
+                const float* cs = cls_fwd[i].data() + n * cls_out * sp;
+                const float* rs = reg_fwd[i].data() + n * reg_out * sp;
+                if (reg_first) {
+                    std::copy(rs, rs + reg_out * sp, ob); ob += reg_out * sp;
+                    std::copy(cs, cs + cls_out * sp, ob); ob += cls_out * sp;
+                } else {
+                    std::copy(cs, cs + cls_out * sp, ob); ob += cls_out * sp;
+                    std::copy(rs, rs + reg_out * sp, ob); ob += reg_out * sp;
+                }
             }
         }
+        dh_ms_pack = tp.stop_ms();
+    }
+
+    if (dh_prof) {
+        std::fprintf(stderr, "[dh-prof] fwd cls=%.3f reg=%.3f pack=%.3f n=%zu\n",
+                     dh_ms_cls, dh_ms_reg, dh_ms_pack, inputs.size());
     }
 
     Tensor output({out_buf.size()}, out_buf);
@@ -676,6 +725,9 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
 
     // T4-R1 阶段打点起点（其上的两个前置校验错误路径不计，属零头）
     t4_dh_watch w;
+    const bool dh_prof = dh_prof_enabled();
+    double dh_ms_split = 0.0, dh_ms_branch = 0.0, dh_ms_sum = 0.0;
+    const auto dh_t0 = std::chrono::steady_clock::now();
 
     const size_t num_scales = cached_input_shapes_.size();
     const size_t N = cached_input_shapes_[0][0];
@@ -738,6 +790,10 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
         reg4d_v[s] = Tensor({N, reg_out, H, W}, std::move(reg_g));
     }
     w.lap("t4_dh_split");  // T4-R1：零填充分配 + 1D→各尺度 cls/reg 梯度提取拷贝（全尺度合计）
+    if (dh_prof) {
+        dh_ms_split = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - dh_t0).count();
+    }
 
     // ===== 阶段2：6 条链反向（每尺度 cls 链 + reg 链）—— 池并行，条件不满足即串行兜底 =====
     // 位级等价前提（T4-R1 静态核验）：6 链为完全独立实例、参数梯度私有、链间无共享可变
@@ -808,6 +864,10 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
         }
     }
     w.lap("t4_dh_branch_bwd");  // T4-R1：6 条分支链逆序反向（并行=屏障墙钟；键与口径不变）
+    const auto dh_t1 = std::chrono::steady_clock::now();
+    if (dh_prof) {
+        dh_ms_branch = std::chrono::duration<double, std::milli>(dh_t1 - dh_t0).count() - dh_ms_split;
+    }
 
     // ===== 阶段3：汇合 —— 逐尺度双链确认 + dx 求和 + result 装配（原序原槽位） =====
     std::vector<Tensor> result;
@@ -836,6 +896,13 @@ mylib::result<std::vector<Tensor>> DetectHeadOperator::backward_multi(
         }
         result.push_back(sum.value());
         w.lap("t4_dh_sum");  // T4-R1：per-scale 汇合（dx_cls+dx_reg）+ 结果装配
+    }
+
+    if (dh_prof) {
+        dh_ms_sum = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - dh_t1).count();
+        std::fprintf(stderr, "[dh-prof] bwd split=%.3f branch=%.3f sum=%.3f\n",
+                     dh_ms_split, dh_ms_branch, dh_ms_sum);
     }
 
     return mylib::result<std::vector<Tensor>>::success(std::move(result));

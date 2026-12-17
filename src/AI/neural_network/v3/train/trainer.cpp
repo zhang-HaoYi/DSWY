@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "AI/neural_network/core/cpu_dispatch.h"
 #include "AI/neural_network/data/detect_dataset.h"
 #include "AI/neural_network/loss/yolov8_loss.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
@@ -252,6 +253,10 @@ const run::TrainGpuStats& Trainer::gpu_stats() const noexcept {
 }
 
 void Trainer::init(const NetworkConfig& net) {
+    // T8-7：v3 训练入口使能库的运行时 CPU 能力自动分派。init 幂等，同时设置
+    // aligned_allocator 的全局对齐值，必须在任何张量分配之前执行；v1 由
+    // RuntimeScheduler::init 初始化，v3 此前没有入口调用它，GEMM 只能落 NAIVE。
+    core::CPUDispatch::instance().init();
     // ── 1) 训练配置校验（全部确定性拒绝，不静默兜底）────────────────────────────
     if (cfg_.epochs < 0) {
         fail(kErrTrainerConfig, "epochs 不能为负（" + std::to_string(cfg_.epochs) + "）");
@@ -270,7 +275,7 @@ void Trainer::init(const NetworkConfig& net) {
         return;
     }
     // 计算设备：T8 一期起支持 RHI（DX12）。非 CPU 时的设备建立、逐节点路由与证据行
-    // 全部在 TrainSession::set_device 里做（失败给确定性错误码 V3TR1016，不回退当 GPU）。
+    // 全部在 TrainSession::set_device 里做（失败给确定性错误码 V3TR1028，不回退当 GPU）。
     // 这里只拒绝枚举之外的值（当前枚举只有 CPU/RHI，故只需防「不是 CPU 也不是 RHI」）。
     if (cfg_.device != compute::compute_device::CPU &&
         cfg_.device != compute::compute_device::RHI) {
@@ -1349,6 +1354,9 @@ mylib::result<CheckpointInfo> Trainer::load_checkpoint(const std::filesystem::pa
         auto& values = params_[i]->value().values();
         std::copy(staged[i].begin(), staged[i].end(), values.begin());
         params_[i]->zero_grad();
+        // 外部写入权重同样要推进参数版本（与 init_params 后 touch 同一契约）：GPU 参数缓存
+        // 按 version 判失效，不 touch 会让续训首步命中载入前的旧 GPU 权重。
+        params_[i]->touch();
     }
     steps_ = saved_steps;
     if (saved_epochs >= 0) completed_epochs_ = saved_epochs;
