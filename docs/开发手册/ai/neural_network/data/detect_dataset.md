@@ -2,7 +2,7 @@
 
 > **模块文件**：`include/AI/neural_network/data/detect_dataset.h` + `src/AI/neural_network/data/detect_dataset.cpp`
 > **职责**：基于 COCO annotations 的流式检测数据集，构造时只解析元数据，get() 时按需加载图像并做 letterbox 预处理，用 LRU 缓存控制内存峰值。
-> **相关手册**：[dataset.md](./dataset.md)、[letterbox.md](./letterbox.md)、[ndjson_converter.md](./ndjson_converter.md)、[batch_visualizer.md](./batch_visualizer.md)
+> **相关手册**：[dataset.md](./dataset.md)、[letterbox.md](./letterbox.md)、[ndjson_converter.md](./ndjson_converter.md)、[dswy_dataset.md](./dswy_dataset.md)、[batch_visualizer.md](./batch_visualizer.md)
 
 ## 目录
 
@@ -180,7 +180,7 @@ bool supports_visualization() const override { return true; }
 
 ### 5.2 坐标映射：COCO 像素框到画布系 ltrb
 
-匿名命名空间的 `coco_bbox_to_canvas_ltrb(x, y, bw, bh, img_width, img_height, img_size)` 施加与 letterbox 完全相同的正映射：
+保护成员 `coco_bbox_to_canvas_ltrb(x, y, bw, bh, img_width, img_height, img_size)` 施加与 letterbox 完全相同的正映射（由匿名命名空间提升为保护静态成员，供 [dswy_dataset.md](./dswy_dataset.md) 复用；函数体与行为未变）：
 
 ```
 scale  = img_size / max(img_width, img_height)

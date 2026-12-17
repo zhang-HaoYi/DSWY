@@ -3,8 +3,35 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
-**更新日期**: 2026-12-13（最新 Unreleased 条目；最近提交 `729ef158`）
+**更新日期**: 2026-12-17（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
+
+## [Unreleased] - 2026-12-17（DSWY 数据 JSON 协议与两期改造：协议核心 + 一期原地保存 + 二期 dswy 直读，T1–T4 完成）
+
+> 方案 `docs/compose/plans/2026-12-17-DSWY数据JSON协议与两期改造(原地保存+dswy直读).md`（会话 s-98f7ff4ba8，路线 1 串行）与协议真源 `docs/compose/plans/2026-12-16-dswy-data-json-protocol.md`。裁定 R1–R11：DSWY 统一 v 口径 0=不存在/1=遮挡/2=准确（与官方 COCO 一致）；一期「打开即修改现有数据集」，所有保存（含静默自动保存）原地写回被打开数据集自身、结构保真——legacy 写 legacy、DSWY 写 DSWY、v 不翻转；用户原话「『原 coco-pose-json 改名为 DSWY』只是指的命名字，落盘还是 instances.json，格式不变」，即改名仅为协议/称呼命名，磁盘仍写回原 instances.json、不改文件名/扩展名；新建数据集首次弹窗定路径写 DSWY、之后原地。二期新增 type=dswy 直读，旧 ndjson→instances.json 缓存链、coco 工厂、type 默认值零改动（R11）；「同名 dswy = ndjson 缓存」按平铺布局（xxx.ndjson ↔ res/datasets/xxx/、stem 相同）判定，命中直读跳过转换/下载，优先级低于既有 instances.json。
+
+### ✨ Added
+- **feat(parser/dswy) · T1 协议核心**：新增 `include/parser/dswy/` 与 `src/parser/dswy/` 四模块——`dswy_data`（§5 各表结构、segmentation polygon|RLE 双形态、visibility 枚举、未知字段 extra 透传）、`dswy_codec`（复用 parser::json::json_value + file::read_text/write_text 的 load_string/load_file/to_string/save_file/mark_dswy，auto_detect legacy 分支），`dswy_validator`（V1–V12 逐条可判定，V12 提示级）、`dswy_flags`（1↔2 机械翻转、0 不变、双向无损）；无第三方 JSON 依赖。新增 `tests/parser/test_dswy.cpp`（42 用例，debug::test）与 CTest 目标 test_dswy。
+- **feat(examples/数据集标注) · T2 一期原地保存与 DSWY 写盘**：project 增 `source_path/source_is_legacy/source_v_accurate`；新增 `dataset_io.h/.cpp` 写盘适配层（复用 export.cpp 实例表序列化 + T1 dswy_codec 落地协议标识）；打开 A 后所有保存写回 A 自身、不再写 res/temp，结构保真（legacy 无 protocol、v 不翻转；DSWY 保留 protocol）；新建首次定路径写 DSWY 后原地；face-dataset2 detect 集可打开；videos[]/帧即图片字段落地。新增 `tests/dataset_annotator/test_dataset_annotator_io.cpp`（7 用例）与 CTest 目标 test_dataset_annotator_io。
+- **feat(AI/neural_network) · T3 二期 dswy 直读与同名缓存**：新增 `DswyDataset`（继承 DetectDataset 复用 [N,5] 保护构造与坐标映射）与 `type=dswy` 工厂（`create_dswy_dataset`）；ndjson 工厂在缓存判定处新增 R10 增量分支——instances.json 不存在时查同 stem 平铺缓存目录内 DSWY（校验 info.protocol==DSWY_data_json）直读、跳过转换/下载；消费所属/通识关键点与视频帧条目，v=2 不降级。`include/AI/neural_network/core/config.h` type 注释扩为 ndjson/coco/dswy，默认值仍 ndjson。新增 `tests/ai/neural_network/test_dswy_dataset.cpp`（5 用例）。
+- **docs(开发手册) · 手册镜像同步**：新增 `docs/开发手册/parser/dswy/` 5 页（README + 4 分册）并更新 `parser/README.md` 索引；新增 `docs/开发手册/ai/neural_network/data/dswy_dataset.md`，同步 `dataset_registry.md`/`ndjson_converter.md`/`detect_dataset.md`/`ai/neural_network/README.md`；`examples/数据集标注/README.md` 同步一期口径。均按 engine 样式，手册↔源码同轮同步。
+
+### 🐞 Fixed
+- **fix(文档) · T4 dswy_dataset 手册类别名口径订正**：T3 质量轮回读发现 `src/AI/neural_network/data/dswy_dataset.cpp:150-154` 未调用 fill_class_names、class_names 为空；手册 §4.3/§5.1/§7 原「与既有加载链完全同构」易误读为已填类别名，现按源码如实说明 DswyDataset 的 class_names() 为空向量、不要求 C9 类别名、调用方回退显示 cls 数值，NDJSON/COCO 两路仍按 DetectDataset 既有逻辑填充（不改源码、不改协议设计）。
+
+### 📊 验证
+- T1 质量轮 PASS（独立复跑）：`test_dswy` exe 42/42、ctest 1/1；§10 最小示例往返、A2 legacy 不翻转、V1–V11 每条正反例、A4 双翻转还原、无第三方 JSON 依赖全验。
+- T2 修复审查轮闭环 PASS：test_dataset_annotator_io 7/7、ctest 2/2（含 T1）；物理落盘证据确认写回原 instances.json、无改名产物、无 res/temp；从头标注路径未改（C1）。
+- T3 质量轮 PASS：test_dswy_dataset 5/5、ctest 2/2；同名缓存命中/instances.json 优先/legacy 候选拒绝三行日志实证；R11 零改动经 git diff 逐函数核对（create/create_coco_dataset 函数体零改动，ndjson 工厂仅前置增量分支，config.h 默认仍 ndjson）。
+- T4 聚合回归（STANDARDS §4.6）：`cmake --build build --target test_ai examples --config Release` 实跑，退出码 1——失败集中在 2026-08/09 的存量腐化 `tests/ai` 测试（aligned_allocator 类型不匹配 C2440/C2664、RHI register_backend 未解析 LNK2001、C2872 debug 歧义、load_from_ndjson 旧签名 C2664），失败源文件最后改动均久远且 git 无本次改动；按 §4.6「久远腐化可摘除、近期改动须查明」判为存量腐化，本任务不擅自摘除，交质量轮判定。库侧目标（mylib_parser/mylib_ai_network 等）与已构建测试目标（test_ndjson、test_all_gpu 等）正常产出；用户已自行重跑编译，最新结果以用户为准。
+
+### 📌 挂账 / 注意
+- **存量红 test_dataset 陈旧断言**：`detect_dataset_multibox_target_shape` 期望 class_id=2，但基线 densify_class_ids 把 {1,2} 稠密化为 {0,1}；T3 对 detect_dataset.cpp 仅作函数可见性提升、函数体逐字等价（git diff 已核），非本任务引入，未改既有测试（见 T3 实现/质量轮检查点）。
+- **test_overfit_single_image CTest 工作目录失败**：从项目根运行 1/1 PASSED（首 loss 0.567520 → 末 loss 0.000009），CTest 下因工作目录为 build、相对资产路径找不到而失败，属既有路径假设问题；WIN32 dx12 补链属 CMake 层存量缺陷修复（未改测试源码）。
+- 视频逐帧解码库内无 API（ffmpeg 仅 CLI），videos[]/帧即图片仅协议字段落地，真实解码依赖外部媒体层，按方案风险缓解不作阻断。
+- DswyDataset 的 class_names() 为空（见上 Fixed），所属点 type_id 固定 -1（无类型登记）；同名 DSWY 候选文件名固定 dataset.dswy.json / <stem>.dswy.json / annotations/<stem>.dswy.json。
+- 收尾提交不在本轮做（用户授权后由父会话执行）：严格只暂存基线之外本任务路径，勿混入并行会话 debug 改动与其余预存/未跟踪文件；会话 s-191055e0d5 的并行 debug 计划文件（现名 `docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md`）全程未触碰。
+- 版本未升号：权威值 `cmake/Variables.cmake` 的 MYLIB_VERSION 仍为 1.14.35，README/CONTEXT/CHANGELOG 顶部三处一致。
 
 ## [Unreleased] - 2026-12-13（核显性能基线与效果取证专项：P0 三行自检 → P1 工具链 → P2 基线 → P3 字段改名 + 效果取证）
 

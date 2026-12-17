@@ -310,6 +310,16 @@ mylib_add_executable(
 add_test(NAME test_dataset COMMAND test_dataset)
 
 # ------------------------------------------------------------------------------
+# T3：DSWY 直读与同名缓存推导测试（type=dswy + R10 增量分支 + §9.3 v 口径隔离）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_dswy_dataset
+    SOURCES test_dswy_dataset.cpp
+    DEPENDS ai_neural_network debug_test parser
+)
+add_test(NAME test_dswy_dataset COMMAND test_dswy_dataset)
+
+# ------------------------------------------------------------------------------
 # 训练器端到端测试（Trainer：MSE/梯度积累/保存加载）
 # ------------------------------------------------------------------------------
 mylib_add_executable(
@@ -862,6 +872,14 @@ mylib_add_executable(
 target_link_libraries(test_overfit_single_image PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
 )
+# 符号面补链（全局存在性宏口径，同 test_operators/test_trainer 等先例）：
+# WHOLE_ARCHIVE opengl 触达 backend_registry 须链全部已构建后端，WIN32 需 dx12 解析
+# register_backend，否则 LNK2001。此为存量链接缺口，非本轮 DSWY 改动引入。
+if(WIN32)
+    target_link_libraries(test_overfit_single_image PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
 set_target_properties(test_overfit_single_image PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>"
 )

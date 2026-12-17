@@ -102,7 +102,13 @@ public:
     // 可视化支持
     bool supports_visualization() const override { return true; }
 
-private:
+protected:
+    // COCO 像素框 [x,y,w,h]（相对原图）→ 画布系归一化 ltrb（0~1）
+    // 与 load_and_letterbox 的 letterbox 正映射一致：等比缩放后居中 padding 再归一化
+    static Box coco_bbox_to_canvas_ltrb(
+        float x, float y, float bw, float bh,
+        int img_width, int img_height, float img_size);
+
     // 图像内部条目
     struct ImageEntry {
         std::string file_name;
@@ -128,6 +134,7 @@ private:
     // 从 COCO categories 元数据填充 class_names_（在 densify_class_ids 之后调用，
     // 依赖 dense_orig_ids_ 还原「稠密 id → 原始 category_id → 名字」）
     // categories 缺失/无类别名时保持空向量（调用方回退显示 cls 数值）
+    // 提升为保护成员，供 DSWY 直读分支复用同一类别名口径（R11：既有行为零改动）
     void fill_class_names(const parser::json::json_value& categories);
 
     // 加载图像并执行 YOLOv8 letterbox 预处理（对齐旧分支）

@@ -3,17 +3,23 @@
 //
 // 内置自注册：
 // - "ndjson"：经 ndjson_converter::load_or_convert 转换后创建 DetectDataset
+//             （缓存判定处增量：同名 DSWY 缓存命中时直读，跳过转换/下载）
 // - "coco"：直接从 COCO JSON 创建 DetectDataset
+// - "dswy"：DSWY_data_json 直读，产出 [N,5] 与关键点（§9.3 v 口径）
 //
 // fallback 逻辑：主类型失败（返回 nullptr 或 size()==0）时，依次尝试 fallback 列表
 
 #include "AI/neural_network/registry/dataset_registry.h"
 #include "AI/neural_network/data/detect_dataset.h"
+#include "AI/neural_network/data/dswy_dataset.h"
 #include "AI/neural_network/data/ndjson_converter.h"
 #include "runtime/registry/type_registry.hpp"
 #include "message/print.hpp"
+#include "parser/dswy/dswy_codec.h"
+#include "parser/dswy/dswy_data.h"
 
 #include <filesystem>
+#include <vector>
 
 namespace AI::neural_network::registry {
 
@@ -114,9 +120,65 @@ bool DatasetRegistry::is_registered(const std::string& type) {
 // ==============================================================================
 namespace {
 
+// R10 同名 DSWY 缓存候选查找：平铺布局 xxx.ndjson ↔ res/datasets/xxx/
+// 当 instances.json 不存在时，检查同 stem 缓存目录内的 DSWY 文件：
+//   <dataset_dir>/annotations/dataset.dswy.json 或 <dataset_dir>/<stem>.dswy.json
+// 必须 info.protocol=="DSWY_data_json" 才认（避免误读 legacy/旧 instances.json）。
+// 命中返回该路径；instances.json 与 dswy 同时存在时不调用本函数（走原路径）。
+std::filesystem::path find_cached_dswy(const std::string& dataset_name) {
+    const auto dataset_dir = data::ndjson_converter::get_dataset_dir(dataset_name);
+    std::vector<std::filesystem::path> candidates;
+    candidates.push_back(dataset_dir / "annotations" / "dataset.dswy.json");
+    candidates.push_back(dataset_dir / (dataset_name + ".dswy.json"));
+    candidates.push_back(dataset_dir / "annotations" / (dataset_name + ".dswy.json"));
+
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (!std::filesystem::exists(candidate, ec)) continue;
+        auto res = parser::dswy::load_file(candidate,
+                                           parser::dswy::read_mode::auto_detect);
+        if (!res.ok()) continue;
+        const auto& ds = res.value();
+        if (ds.info_data.has_protocol &&
+            ds.info_data.protocol == parser::dswy::kProtocolName) {
+            print(MES::_inf, "DatasetRegistry[ndjson]: 同名 DSWY 缓存命中: {}",
+                  candidate.string());
+            return candidate;
+        }
+    }
+    return {};
+}
+
 // "ndjson" 工厂：经 ndjson_converter 转换后创建 DetectDataset
 std::shared_ptr<data::Dataset> create_ndjson_dataset(
         const data::DatasetConfig& config) {
+    // R10 增量分支：instances.json 不存在时，先查同名 DSWY 缓存（直读、跳过转换/下载）
+    {
+        const std::string dataset_name =
+            data::ndjson_converter::extract_dataset_name(config.path);
+        if (!dataset_name.empty() &&
+            !data::ndjson_converter::has_coco_dataset(dataset_name)) {
+            auto dswy_cached = find_cached_dswy(dataset_name);
+            if (!dswy_cached.empty()) {
+                std::filesystem::path images_dir;
+                if (!config.images_dir.empty()) {
+                    images_dir = std::filesystem::path(config.images_dir);
+                } else {
+                    images_dir = dswy_cached.parent_path().parent_path() / "images";
+                }
+                auto load_res = data::DswyDataset::load_file(
+                    dswy_cached, images_dir,
+                    static_cast<size_t>(config.img_size),
+                    static_cast<size_t>(config.cache_size));
+                if (load_res.ok()) {
+                    return std::make_shared<data::DswyDataset>(std::move(load_res.value()));
+                }
+                print(MES::_war, "DatasetRegistry[ndjson]: 同名 DSWY 缓存直读失败: {}",
+                      load_res.message());
+            }
+        }
+    }
+
     // 1. 调用 ndjson_converter::load_or_convert 获取 COCO JSON 路径
     auto coco_result = data::ndjson_converter::load_or_convert(
         std::filesystem::path(config.path), config.download_images);
@@ -167,6 +229,33 @@ std::shared_ptr<data::Dataset> create_coco_dataset(
     }
 }
 
+// "dswy" 工厂：DSWY_data_json 直读，产出 [N,5] 与关键点
+std::shared_ptr<data::Dataset> create_dswy_dataset(
+        const data::DatasetConfig& config) {
+    std::filesystem::path dswy_path(config.path);
+    if (!std::filesystem::exists(dswy_path)) {
+        print(MES::_war, "DatasetRegistry[dswy]: DSWY 文件不存在: {}", config.path);
+        return nullptr;
+    }
+    std::filesystem::path images_dir;
+    if (!config.images_dir.empty()) {
+        images_dir = std::filesystem::path(config.images_dir);
+    } else {
+        images_dir = dswy_path.parent_path() / "images";
+    }
+
+    auto load_res = data::DswyDataset::load_file(
+        dswy_path, images_dir,
+        static_cast<size_t>(config.img_size),
+        static_cast<size_t>(config.cache_size));
+    if (!load_res.ok()) {
+        print(MES::_war, "DatasetRegistry[dswy]: DSWY 直读失败: {}",
+              load_res.message());
+        return nullptr;
+    }
+    return std::make_shared<data::DswyDataset>(std::move(load_res.value()));
+}
+
 // 静态注册器：确保内置数据集类型在程序启动时注册
 struct DatasetRegistrar {
     DatasetRegistrar() {
@@ -175,6 +264,9 @@ struct DatasetRegistrar {
 
         // "coco" -> 直接 DetectDataset
         DatasetRegistry::register_dataset("coco", create_coco_dataset);
+
+        // "dswy" -> DSWY 直读 + 关键点（R11 增量注册）
+        DatasetRegistry::register_dataset("dswy", create_dswy_dataset);
     }
 };
 

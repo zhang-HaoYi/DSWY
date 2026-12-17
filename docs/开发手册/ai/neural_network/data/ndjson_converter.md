@@ -2,7 +2,7 @@
 
 > **模块文件**：`include/AI/neural_network/data/ndjson_converter.h` + `src/AI/neural_network/data/ndjson_converter.cpp`（实现整体内联于头文件，cpp 仅承载编译单元）
 > **职责**：把 Ultralytics 风格 NDJSON 数据集转换为标准 COCO instances.json，负责解析、坐标换算、图像下载与本地缓存管理。
-> **相关手册**：[detect_dataset.md §4.2](./detect_dataset.md)、[dataset.md](./dataset.md)、[letterbox.md](./letterbox.md)
+> **相关手册**：[detect_dataset.md §4.2](./detect_dataset.md)、[dataset.md](./dataset.md)、[letterbox.md](./letterbox.md)、[dswy_dataset.md](./dswy_dataset.md)、[../registry/dataset_registry.md §5.5](../registry/dataset_registry.md)
 
 ## 目录
 
@@ -156,6 +156,8 @@ static mylib::result<std::filesystem::path, ndjson_error> load_or_convert(
 
 `load_or_convert` 第一步就查 `has_coco_dataset(dataset_name)`。只要 instances.json 存在，直接返回该路径，不重新解析 NDJSON、不比对新旧内容。这条设计服务于"共享旧分支缓存"的搬迁目标，副作用是更新 NDJSON 后旧缓存仍会被复用，需要手动删除 `<dataset_dir>/annotations/instances.json` 才会重新转换。
 
+本模块自身不识别 DSWY 文件。同名 dswy 作为 ndjson 缓存的增量判定位于调用方 [../registry/dataset_registry.md](../registry/dataset_registry.md) §5.5：ndjson 工厂在调用本转换器之前，若 instances.json 不存在则检查同 stem 平铺缓存目录内的 DSWY 文件，命中即直读并跳过本转换器的解析与下载；两者共存时仍走本转换器（instances.json 优先）。转换器函数体与本模块的缓存判据零改动。
+
 ### 5.2 逐行解析与坏行处理
 
 `parse_ndjson` 逐行读取，处理规则：
@@ -277,6 +279,9 @@ bool cache_ready(const std::filesystem::path& ndjson_path) {
 
 **Q：缓存命中时会不会自动重新转换？**
 A：不会。instances.json 存在就直接返回，这是刻意设计（共享旧分支缓存、避免重下 70MB 数据）。改了 NDJSON 后要手动删掉 `<dataset_dir>/annotations/instances.json` 才会重新生成。
+
+**Q：同名 dswy 文件会被本转换器当缓存吗？**
+A：不会。本模块只认 instances.json。同名 dswy 的缓存推导在调用方 dataset_registry 的 ndjson 工厂增量分支中完成（见 [../registry/dataset_registry.md](../registry/dataset_registry.md) §5.5），命中后直接走 DswyDataset 直读，不会进入本转换器。
 
 **Q：图像下载失败会中断转换吗？**
 A：不会。单张失败只删残留文件并继续，全部失败也只警告。下游 get() 时找不到图像会用确定性占位噪声顶上（[detect_dataset.md §5.4](./detect_dataset.md)），训练流程不断。

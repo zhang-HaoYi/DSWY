@@ -2,8 +2,8 @@
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
-**版本**: 1.14.35（与构建侧 `cmake/Variables.cmake`、`include/version.hpp` 已统一）
-**更新日期**: 2026-12-13（最新 Unreleased 条目；最近提交 `729ef158`）
+**版本**: 1.14.35（权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，与 `include/version.hpp` 已统一）
+**更新日期**: 2026-12-17（最新 Unreleased 条目；版本未升号）
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
@@ -12,6 +12,9 @@
 **开发规范（命名 / 文件编排 / 注释 / 测试 / examples 交付 / 开发手册）见 [STANDARDS.md](STANDARDS.md)——新增与变更代码必须遵守，历史存量按其 §0 渐进整改。**
 
 ## 当前要点
+
+### DSWY 数据 JSON 协议与两期改造（2026-12-17，T1–T4 完成，**已交付未提交**）
+- 一句话摘要：新增本库专用单文件数据集协议 DSWY_data_json 及读写器/校验器，标注软件「打开即修改」原地保存、AI 加载链新增 type=dswy 直读与同名缓存判定，配套手册与测试；详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-17 条目，方案见 [DSWY 两期改造方案](<docs/compose/plans/2026-12-17-DSWY数据JSON协议与两期改造(原地保存+dswy直读).md>)。
 
 ### CV 双目核显性能基线与效果取证专项（2026-12-13，P0–P3 全完成，**已交付未提交**）
 - **一句话摘要**：P0 三行自检 PASS（AMD Radeon(TM) 610M / LDS=65536 / ICD atio6axx）→ P2 基线（SAD 口径，Census 因 610M 驱动 abort 降级）匹配中位 472.46 ms、~2.1 fps，性能目标未达标（如实）、vs 12-06 历史 SAD −51.3% → P3 [depth-timing] 日志字段「匹配=」改「match=」+ 效果取证（ORB dy 中位 6.0 px 未校正原图口径、valid 中位 46.77%、伪彩图）；真机 dy<0.5 与棋盘格标定工具仍挂账。详见 [CHANGELOG.md](CHANGELOG.md) 2026-12-13 条目。

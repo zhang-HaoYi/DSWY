@@ -239,6 +239,12 @@ std::string project::working_file() const {
     return from_fs(dir / "annotations.json");
 }
 
+std::string project::save_target() const {
+    // 打开已有数据集：保存目标就是被打开数据集自身（含静默自动保存）。
+    // 无源路径（从头标注）：返回空，由调用方首次弹窗确定路径。
+    return source_path;
+}
+
 // ---- 持久化 ----
 bool project::save(const std::string& path, std::string* err) const {
     using parser::json::json_value;

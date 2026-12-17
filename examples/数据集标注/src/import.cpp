@@ -97,16 +97,20 @@ public:
         if (!read_json_file(source, root, nullptr)) return false;
         if (!root.is_object()) return false;
         const json_value& info = root["info"];
-        if (info.is_object() && info["task"].is_string() &&
-            lower_ascii(info["task"].as_string()) == "pose")
-            return true;
-        // 兜底嗅探：categories[].supercategory / keypoints 的位姿结构
+        if (info.is_object() && info["task"].is_string()) {
+            std::string task = lower_ascii(info["task"].as_string());
+            // 兼容 detect 任务集（如 face-dataset2）：按 A2 legacy 可读，无关键点时仍可打开。
+            if (task == "pose" || task == "detect") return true;
+            if (task.find("pose") != std::string::npos ||
+                task.find("detect") != std::string::npos) return true;
+        }
+        // 兜底嗅探：coco 骨架（images/annotations/categories 三表齐全）即认领。
+        // detect 集（face-dataset2）类别无 supercategory/keypoints，原兜底会失败，
+        // 这里放宽到 coco 三表结构，保证 legacy 可读。
         const json_value& cats = root["categories"];
         if (root["images"].is_array() && root["annotations"].is_array() &&
             cats.is_array() && !cats.as_array().empty()) {
-            const auto& c0 = cats.as_array().front();
-            return c0.is_object() &&
-                   (c0["supercategory"].is_string() || c0["keypoints"].is_array());
+            return true;
         }
         return false;
     }
@@ -150,6 +154,29 @@ public:
             if (o != vm.end() && o->second.is_number()) v_occluded = o->second.as_int();
         }
         proj.kpt_v_invert = (v_accurate == 2 && v_occluded == 1);
+
+        // ---- 源路径回填（R8：打开即修改现有数据集）----
+        proj.source_path = source;
+        // DSWY 文件 info.protocol 存在且合法时为 DSWY 口径；否则 legacy。
+        const bool has_protocol = info.is_object() && info["protocol"].is_string();
+        proj.source_is_legacy = !has_protocol;
+        proj.source_v_accurate = v_accurate;
+
+        // ---- videos[]（协议字段落地；帧即图片，解码不作阻断）----
+        const json_value& vids_v = root["videos"];
+        if (vids_v.is_array()) {
+            for (const auto& vv : vids_v.as_array()) {
+                video_record vr;
+                vr.id = vv["id"].is_number() ? vv["id"].as_int() : 0;
+                vr.file = vv["file_name"].is_string() ? vv["file_name"].as_string() : "";
+                vr.width = vv["width"].is_number() ? vv["width"].as_int() : 0;
+                vr.height = vv["height"].is_number() ? vv["height"].as_int() : 0;
+                vr.fps = vv["fps"].is_number() ? vv["fps"].as_number() : 0.0;
+                vr.frame_count = vv["frame_count"].is_number() ? vv["frame_count"].as_int() : 0;
+                vr.split = vv["split"].is_string() ? vv["split"].as_string() : "";
+                proj.videos.push_back(vr);
+            }
+        }
 
         // ---- 槽位表：info.keypoint_slot_by_category（{"1":null,"2":0,...}）----
         bool have_slot_map = false;
@@ -229,6 +256,11 @@ public:
             }
             rec.width = iv["width"].is_number() ? iv["width"].as_int() : 0;
             rec.height = iv["height"].is_number() ? iv["height"].as_int() : 0;
+            if (iv["video_id"].is_number()) {
+                rec.is_frame = true;
+                rec.video_id = iv["video_id"].as_int();
+                rec.frame_index = iv["frame_index"].is_number() ? iv["frame_index"].as_int() : 0;
+            }
             int iid = iv["id"].is_number() ? iv["id"].as_int() : (int)i + 1;
             img_id_to_idx[iid] = proj.images.size();
             proj.images.push_back(std::move(rec));

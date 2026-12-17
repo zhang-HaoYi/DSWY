@@ -14,6 +14,10 @@ set(MYLIB_PARSER_SOURCES
     onnx_parser.cpp    # ONNX protobuf 解析（自研，无第三方依赖）
     onnx_writer.cpp    # ONNX protobuf 序列化（自研）
     yaml_parser.cpp    # 通用 YAML 解析（自研，无第三方依赖）
+    dswy/dswy_data.cpp       # DSWY 数据结构辅助
+    dswy/dswy_codec.cpp      # DSWY JSON 读写器
+    dswy/dswy_validator.cpp  # DSWY 校验器 V1-V12
+    dswy/dswy_flags.cpp      # DSWY 可见性 flag 翻转工具
 )
 
 set(MYLIB_PARSER_HEADERS
@@ -32,6 +36,10 @@ set(MYLIB_PARSER_HEADERS
     ${PROJECT_SOURCE_DIR}/include/parser/onnx/onnx_writer.h
     ${PROJECT_SOURCE_DIR}/include/parser/yaml/yaml_value.h
     ${PROJECT_SOURCE_DIR}/include/parser/yaml/yaml_parser.h
+    ${PROJECT_SOURCE_DIR}/include/parser/dswy/dswy_data.h
+    ${PROJECT_SOURCE_DIR}/include/parser/dswy/dswy_codec.h
+    ${PROJECT_SOURCE_DIR}/include/parser/dswy/dswy_validator.h
+    ${PROJECT_SOURCE_DIR}/include/parser/dswy/dswy_flags.h
     # argparse 仍为 HEADER_ONLY，不参与编译
 )
 

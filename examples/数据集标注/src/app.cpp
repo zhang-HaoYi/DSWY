@@ -9,6 +9,7 @@
 // ============================================================================
 
 #include "app.h"
+#include "dataset_io.h"
 #include "import.h"
 #include "paths.h"
 #include "theme.h"
@@ -1184,13 +1185,36 @@ void app::open_image_files() {
 }
 
 void app::save_project(bool silent) {
-    if (proj_.image_dir.empty()) {
+    if (proj_.images.empty()) {
         if (!silent) set_status("请先打开图片集");
         return;
     }
+    std::string target = proj_.save_target();
+
+    // R9 新建数据集：无源路径时首次保存弹窗定路径（写 DSWY），之后回填、原地。
+    if (target.empty()) {
+        if (silent) return;   // 静默自动保存不弹窗，等用户主动保存定路径
+        ui::file_dialog_options opt;
+        opt.title = "保存数据集（DSWY）";
+        opt.default_filename = anno::paths::sanitize_dataset_name(proj_.name) + ".dswy.json";
+        opt.filters.push_back({"DSWY 数据集", "*.dswy.json;*.dswy;*.json"});
+        opt.filters.push_back({"所有文件", "*.*"});
+        opt.must_exist = false;
+        target = ui::file_dialog::save_file(opt);
+        if (target.empty()) {
+            set_status("已取消保存");
+            return;
+        }
+        proj_.source_path = target;
+        proj_.source_is_legacy = false;
+        // 从头标注按 DSWY 口径（准确=2/遮挡=1 与官方 COCO 一致）。
+        proj_.source_v_accurate = 2;
+        proj_.kpt_v_invert = true;
+    }
+
     std::string err;
-    if (proj_.save(proj_.working_file(), &err)) {
-        set_status(silent ? "已自动保存 → res/temp" : "已保存 → res/temp（按图片目录哈希归档）");
+    if (anno::dsio::save_in_place(proj_, &err)) {
+        set_status(silent ? "已自动保存 → " + target : "已保存 → " + target);
     } else {
         set_status("保存失败: " + err);
     }
@@ -1223,10 +1247,12 @@ bool app::open_dataset_file(const std::string& path) {
         return false;
     }
 
-    // 旧项目先落盘（工作文件自动保存），再整体替换
-    if (!proj_.images.empty()) save_project(true);
+    // R8 打开即修改现有数据集：旧项目若有源路径则先原地落盘，再整体替换。
+    if (!proj_.images.empty() && !proj_.source_path.empty()) save_project(true);
     canvas_.reset_history();
     proj_ = std::move(tmp);
+    // 裁定 A：源路径保持被打开的原始 instances.json，保存原地写回该文件本身。
+    // 改名仅指协议/称呼命名，不改写磁盘文件名或扩展名。
     current_label_ = proj_.labels.empty() ? -1 : proj_.labels[0].id;
     proj_name_input_->set_text(proj_.name);
     canvas_.set_project(&proj_);
@@ -1234,7 +1260,7 @@ bool app::open_dataset_file(const std::string& path) {
     refresh_image_list();
     refresh_label_list();
     set_current_image(0);
-    save_project(true);   // 立即建立 res/temp 工作文件
+    // 不在打开时立即写盘：后续编辑经静默自动保存原地写回被打开数据集自身。
 
     hide_overlay(start_ov_);
     std::string msg = "已打开数据集「" + proj_.name + "」：" +

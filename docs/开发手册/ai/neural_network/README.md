@@ -42,7 +42,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | compute | 3 | 2 | 3 |
 | config | 2 | 1 | 2 |
 | core | 13 | 5 | 13 |
-| data | 6 | 6 | 6 |
+| data | 7 | 7 | 7 |
 | gpu（含 shaders） | 19 | 0 | 18 |
 | inference | 7 | 6 | 6 |
 | loss | 1 | 1 | 1 |
@@ -53,7 +53,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | training | 12 | 8 | 12 |
 | versioning | 10 | 9 | 9 |
 | v3（`v3/` 子目录，头文件在 include/AI/neural_network/v3/） | 41 | 39 | 17 |
-| 合计 | 147 | 107 | 120 |
+| 合计 | 148 | 108 | 121 |
 
 > 口径注：`v3` 行按 `include/AI/neural_network/v3/`（41 个 `.h`）与 `src/AI/neural_network/v3/`（39 个 `.cpp`）物理清点，`v3/` 手册 17 页；其余各行沿用原统计。
 
@@ -86,6 +86,7 @@ NDJSON/COCO 数据 → data/letterbox 预处理 → DataLoader
 | data | batch_visualizer | batch_visualizer.h + .cpp | [batch_visualizer.md](./data/batch_visualizer.md) |
 | data | dataset | dataset.h + .cpp | [dataset.md](./data/dataset.md) |
 | data | detect_dataset | detect_dataset.h + .cpp | [detect_dataset.md](./data/detect_dataset.md) |
+| data | dswy_dataset | dswy_dataset.h + .cpp | [dswy_dataset.md](./data/dswy_dataset.md) |
 | data | letterbox | letterbox.h + .cpp | [letterbox.md](./data/letterbox.md) |
 | data | ndjson_converter | ndjson_converter.h + .cpp | [ndjson_converter.md](./data/ndjson_converter.md) |
 | data | ndjson_dataset | ndjson_dataset.h + .cpp | [ndjson_dataset.md](./data/ndjson_dataset.md) |
@@ -198,8 +199,8 @@ AI/neural_network/
 ├── core/         aligned_allocator.h  ciou_geometry.h  config.h  cpu_dispatch.h
 │                 fp16.h  gemm.h  intraop_parallel.h  intraop_scheduler.h
 │                 layout.h  loss.h  network.h  operator.h  tensor.h
-├── data/         batch_visualizer.h  dataset.h  detect_dataset.h  letterbox.h
-│                 ndjson_converter.h  ndjson_dataset.h
+├── data/         batch_visualizer.h  dataset.h  detect_dataset.h  dswy_dataset.h
+│                 letterbox.h  ndjson_converter.h  ndjson_dataset.h
 ├── gpu/          compute_io.h  gpu_operator.h  gpu_tensor.h
 │   └── shaders/  batch_norm_shader.h  cbs_shader.h  center_weight_shader.h
 │                 channel_slice_shader.h  concat_shader.h  conv2d_gemm_shader.h
@@ -285,6 +286,7 @@ auto res = engine.predict(input);          // detections 为画布系 ltrb
 | 要做的事 | 入口模块 |
 |----------|---------|
 | 读 NDJSON/COCO 数据集 | [data/detect_dataset.md](./data/detect_dataset.md)、[data/ndjson_converter.md](./data/ndjson_converter.md) |
+| 直读 DSWY 数据集 | [data/dswy_dataset.md](./data/dswy_dataset.md)、[registry/dataset_registry.md](./registry/dataset_registry.md) §5.5 |
 | 图像预处理与框还原 | [data/letterbox.md](./data/letterbox.md) |
 | 组网（DAG） | [runtime/dag_builder.md](./runtime/dag_builder.md)、[core/config.md](./core/config.md) |
 | 加算子 | [operators/](./operators/conv2d_operator.md)、[registry/operator_registry.md](./registry/operator_registry.md) |

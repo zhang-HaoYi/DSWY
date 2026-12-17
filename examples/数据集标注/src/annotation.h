@@ -70,6 +70,22 @@ struct image_record {
     int width = 0;                    // 加载后回填
     int height = 0;
     std::vector<bbox> boxes;
+    // 视频帧条目：video_id 指向 videos[]，frame_index 为 0 基帧序号；
+    // 普通图片两字段缺省，file 仍为图片名；帧条目的 file 为所属视频文件名。
+    bool is_frame = false;
+    int video_id = 0;
+    int frame_index = 0;
+};
+
+// ---- 视频元数据（协议字段落地；库内无逐帧解码 API，帧看作图片复用标注逻辑）----
+struct video_record {
+    int id = 0;
+    std::string file;
+    int width = 0;
+    int height = 0;
+    double fps = 0.0;
+    int frame_count = 0;
+    std::string split;
 };
 
 // ---- 项目聚合 ----
@@ -79,9 +95,20 @@ public:
     std::string image_dir;            // 图片目录（UTF-8）
     std::vector<label_def> labels;
     std::vector<image_record> images;
+    std::vector<video_record> videos;  // 多视频登记（帧即图片，标注挂 image_id）
     // coco-pose-json 的 v 映射反转开关：false = 准确点1/遮挡点2（当前框架约定），
     // true = 准确点2/遮挡点1（标准 COCO 语义）。只影响导出，不影响标注数据。
     bool kpt_v_invert = false;
+
+    // 被打开数据集的源标注文件路径（UTF-8）。非空时所有保存原地写回此路径，
+    // 不再写 res/temp 工作文件；为空表示从头标注（首次保存需弹窗定路径）。
+    std::string source_path;
+    // 源数据集内部结构口径：true = legacy coco-pose-json（写出不带 protocol、v 不翻转），
+    // false = DSWY（写出带 info.protocol/protocol_version）。
+    bool source_is_legacy = false;
+    // 打开数据集时嗅探出的 v 口径：准确点对应的数值（默认 1；魔改文件2 为 2）。
+    // 写回时据此把标注点还原为源文件的 v 值，结构保真、不强制翻转。
+    int source_v_accurate = 1;
 
     // 标签管理
     int add_label(const std::string& label_name);
@@ -107,6 +134,8 @@ public:
     std::string default_project_file() const;
     // 标注临时工作文件：<程序目录>/res/temp/<图片目录路径哈希>/annotations.json
     std::string working_file() const;
+    // 本次保存的目标路径：有 source_path 时即其自身，否则为空（从头标注需先定路径）
+    std::string save_target() const;
     bool save(const std::string& path, std::string* err = nullptr) const;
     bool load(const std::string& path, std::string* err = nullptr);   // 覆盖式载入
 

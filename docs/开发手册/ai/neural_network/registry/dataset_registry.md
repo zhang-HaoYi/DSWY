@@ -1,8 +1,8 @@
 # dataset_registry
 
 > 模块文件：include/AI/neural_network/registry/dataset_registry.h（声明）+ src/AI/neural_network/registry/dataset_registry.cpp（实现）
-> 职责：数据集全局注册表，注册接收 DatasetConfig 的数据集工厂，create 按 `type` 加 `fallback` 回退链依次尝试创建，并内置 ndjson 与 coco 两种静态自注册工厂。
-> 交叉链接：[../README.md](../README.md)、[../data/dataset.md](../data/dataset.md)、[../data/detect_dataset.md](../data/detect_dataset.md)、[../data/ndjson_converter.md](../data/ndjson_converter.md)、[../core/config.md](../core/config.md)
+> 职责：数据集全局注册表，注册接收 DatasetConfig 的数据集工厂，create 按 type 加 fallback 回退链依次尝试创建，并内置 ndjson、coco 与 dswy 三种静态自注册工厂。
+> 交叉链接：[../README.md](../README.md)、[../data/dataset.md](../data/dataset.md)、[../data/detect_dataset.md](../data/detect_dataset.md)、[../data/dswy_dataset.md](../data/dswy_dataset.md)、[../data/ndjson_converter.md](../data/ndjson_converter.md)、[../core/config.md](../core/config.md)
 
 ## 目录
 
@@ -23,16 +23,18 @@ DatasetRegistry 托管数据集工厂映射，是四个注册表里唯一带 fal
 | 能力 | 归属 | 说明 |
 |---|---|---|
 | 工厂注册、回退链创建 | 本模块 | 类型名到 DatasetFactory 的映射 |
-| 内置数据集工厂 | 本模块（静态 DatasetRegistrar） | ndjson / coco，不走 [builtin_registry.md](./builtin_registry.md) |
+| 内置数据集工厂 | 本模块（静态 DatasetRegistrar） | ndjson / coco / dswy，不走 [builtin_registry.md](./builtin_registry.md) |
 | 数据集读取语义 | [../data/dataset.md](../data/dataset.md)、[../data/detect_dataset.md](../data/detect_dataset.md) | 本模块不涉及 |
 | ndjson 转换 | [../data/ndjson_converter.md](../data/ndjson_converter.md) | ndjson 工厂的第一步 |
+| DSWY 直读 | [../data/dswy_dataset.md](../data/dswy_dataset.md) | dswy 工厂与 ndjson 同名缓存命中分支 |
 
 设计要点：
 
 1. 工厂失败的判定是「返回 nullptr 或 `size() == 0`」，两者都触发回退链的下一个类型。
 2. 回退链顺序为 `config.type` 在前、`config.fallback` 依次在后，只对主类型去重。
-3. ndjson 与 coco 两个内置工厂在程序启动时由文件级静态 `DatasetRegistrar` 注册，早于任何调用。
+3. ndjson、coco 与 dswy 三个内置工厂在程序启动时由文件级静态 `DatasetRegistrar` 注册，早于任何调用。
 4. 工厂内部捕获 `std::exception` 转为 nullptr（返回失败），不把异常抛给调用方。
+5. ndjson 工厂在缓存判定处有增量分支：instances.json 不存在时查同名平铺的 DSWY 文件，命中则直读并跳过转换与下载；该分支不改既有 has_coco_dataset 命中路径（R11）。
 
 ## 2. 引入方式与依赖
 
@@ -56,9 +58,12 @@ dataset_registry.h
 ```text
 dataset_registry.cpp
 ├── #include "AI/neural_network/data/detect_dataset.h"
+├── #include "AI/neural_network/data/dswy_dataset.h"  → DSWY 直读工厂
 ├── #include "AI/neural_network/data/ndjson_converter.h"
+├── #include "parser/dswy/dswy_codec.h"   → 同名缓存协议校验
 ├── #include "message/print.hpp"          → print / MES 日志
-└── #include <filesystem>
+├── #include <filesystem>
+└── #include <vector>
 ```
 
 链接目标：静态库 `mylib_ai_neural_network`。
@@ -84,18 +89,19 @@ DatasetConfig 消费的字段：
 |---|---|---|
 | type | create | 主类型名，可为空（此时全靠 fallback） |
 | fallback | create | 回退类型名列表 |
-| path | ndjson / coco 工厂 | 数据集路径（ndjson 源文件或 COCO JSON） |
-| images_dir | ndjson / coco 工厂 | 图片目录；ndjson 为空时自动推导 |
+| path | ndjson / coco / dswy 工厂 | 数据集路径（ndjson 源文件、COCO JSON 或 DSWY JSON） |
+| images_dir | ndjson / coco / dswy 工厂 | 图片目录；ndjson 与 dswy 为空时自动推导 |
 | download_images | ndjson 工厂 | 是否下载图片 |
-| img_size | 两个工厂 | 传给 DetectDataset |
-| cache_size | 两个工厂 | 传给 DetectDataset |
+| img_size | 三个工厂 | 传给 DetectDataset |
+| cache_size | 三个工厂 | 传给 DetectDataset |
 
 内置工厂行为：
 
 | 类型名 | 流程 | images_dir 缺省 |
 |---|---|---|
-| ndjson | `ndjson_converter::load_or_convert(path, download_images)` 得 COCO JSON 路径，再建 DetectDataset | `<数据集根>/images`（由 COCO 路径 `annotations/instances.json` 的父目录的父目录推导） |
+| ndjson | 缓存判定处增量查同名 DSWY，未命中则 `ndjson_converter::load_or_convert(path, download_images)` 得 COCO JSON 路径，再建 DetectDataset | `<数据集根>/images`（由 COCO 路径 `annotations/instances.json` 的父目录的父目录推导；DSWY 命中时由 DSWY 文件的父目录的父目录推导） |
 | coco | 直接 `DetectDataset(path, images_dir, img_size, cache_size)` | 无推导，原样传入 |
+| dswy | 校验文件存在后 `DswyDataset::load_file` 直读，产出 [N,5] 与关键点 | DSWY 文件所在目录下的 images 子目录 |
 
 ## 4. API 参考
 
@@ -203,18 +209,43 @@ static bool is_registered(const std::string& type);
 
 ### 5.3 内置工厂的失败处理
 
-两个内置工厂捕获 `std::exception` 并打 warning 日志后返回 nullptr：
+三个内置工厂捕获 `std::exception` 并打 warning 日志后返回 nullptr：
 
 | 工厂 | 日志前缀 | 典型异常来源 |
 |---|---|---|
-| ndjson | `DatasetRegistry[ndjson]` | ndjson_converter 失败（打 warning 后返回 nullptr，不进 catch）、DetectDataset 构造异常 |
+| ndjson | `DatasetRegistry[ndjson]` | ndjson_converter 失败（打 warning 后返回 nullptr，不进 catch）、DetectDataset 构造异常、同名 DSWY 缓存直读失败 |
 | coco | `DatasetRegistry[coco]` | DetectDataset 构造异常 |
+| dswy | `DatasetRegistry[dswy]` | 文件不存在、DswyDataset 直读失败 |
 
-> ⚠️ ndjson 工厂对 `load_or_convert` 的失败先打 warning 再返回 nullptr，create 侧看到的失败原因只有「工厂返回 nullptr」这一层，转换的具体原因要查日志。
+> 注意：ndjson 工厂对 `load_or_convert` 的失败先打 warning 再返回 nullptr，create 侧看到的失败原因只有「工厂返回 nullptr」这一层，转换的具体原因要查日志。
 
 ### 5.4 注册时机
 
-ndjson / coco 由文件级静态 `DatasetRegistrar` 在程序启动期注册（静态初始化），不依赖 `ensure_built_in_registered()`。这与 [builtin_registry.md](./builtin_registry.md) 的注释一致：数据集工厂涉及 DetectDataset 与 ndjson_converter 的复杂逻辑，保留在本文件的静态 Registrar。
+ndjson / coco / dswy 由文件级静态 `DatasetRegistrar` 在程序启动期注册（静态初始化），不依赖 `ensure_built_in_registered()`。这与 [builtin_registry.md](./builtin_registry.md) 的注释一致：数据集工厂涉及 DetectDataset 与 ndjson_converter 的复杂逻辑，保留在本文件的静态 Registrar。
+
+### 5.5 同名 DSWY 缓存推导（R10 增量分支）
+
+ndjson 工厂在调用 `load_or_convert` 之前插入只读判定，不改动转换器本身：
+
+| 步骤 | 判定 |
+|---|---|
+| 1 | 取 `extract_dataset_name(path)` 得到 stem（如 `123.ndjson` 得 `123`） |
+| 2 | `has_coco_dataset(stem)` 为真（instances.json 存在）→ 跳过增量分支，走原路径（旧行为零改动） |
+| 3 | instances.json 不存在 → 依次查候选：`res/datasets/<stem>/annotations/dataset.dswy.json`、`res/datasets/<stem>/<stem>.dswy.json`、`res/datasets/<stem>/annotations/<stem>.dswy.json` |
+| 4 | 候选文件经 `dswy_codec::load_file` 读入，必须 `info.has_protocol` 且 `info.protocol == DSWY_data_json` 才认；legacy 文件或解析失败一律跳过 |
+| 5 | 命中 → `DswyDataset::load_file` 直读，返回数据集，跳过 NDJSON 转换与图像下载 |
+| 6 | 未命中 → 原 `load_or_convert` 路径不变 |
+
+该分支解决「同名 dswy = ndjson 缓存」的平铺布局判定，优先级低于既有 instances.json（两者共存时走 instances.json）。
+
+### 5.6 v 口径分流（协议 §9.3）
+
+| 路径 | 口径 | 是否降级 |
+|---|---|---|
+| dswy 工厂与 ndjson 同名缓存命中（DSWY 文件） | 统一 0=不存在、1=遮挡、2=准确 | v=2 不降级 |
+| legacy / ndjson 转换的既有路径 | 文件2 式魔改口径（1=准确、2=遮挡） | 既有行为不变 |
+
+两侧互不串：DSWY 读入全程经 T1 `dswy_codec` 的 auto_detect 分支，legacy 文件读入不翻转 v。
 
 ## 6. 完整示例
 
@@ -302,3 +333,11 @@ create_or_null(const AI::neural_network::data::DatasetConfig& config) {
 **Q：为什么 ndjson 转换失败的原因在错误消息里看不到？**
 
 ndjson 工厂把转换失败转成 nullptr，`create` 只知道「工厂返回 nullptr」，具体原因打在 warning 日志（前缀 `DatasetRegistry[ndjson]`）里。排查要结合日志。
+
+**Q：同名 dswy 与 instances.json 同时存在时走哪条？**
+
+走既有 instances.json 路径。增量分支只在 instances.json 不存在时才查 DSWY 文件，旧缓存命中行为零改动。
+
+**Q：怎样直接读一份 DSWY 文件而不经 NDJSON 转换？**
+
+把 `DatasetConfig.type` 设为 `"dswy"`，`path` 指向 DSWY JSON 文件即可。数据集类型默认仍是 `"ndjson"`（R11 零改动）。

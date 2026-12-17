@@ -9,6 +9,7 @@ set(ANNOTATOR_SOURCES
     src/app.cpp
     src/canvas_view.cpp
     src/annotation.cpp
+    src/dataset_io.cpp
     src/import.cpp
     src/export.cpp
 )

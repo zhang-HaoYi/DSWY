@@ -4,6 +4,7 @@
 // ----------------------------------------------------------------------------
 
 #include "export.h"
+#include "dataset_io.h"
 #include "paths.h"
 
 #include <parser/json/json_value.h>
@@ -110,12 +111,7 @@ public:
     }
     bool export_to(const project& proj, const std::string& target, std::string* err) override {
         namespace fsx = std::filesystem;
-        using parser::json::json_value;
         using paths::to_fs;
-
-        // 位姿 schema 与上游 keypoint_schema.py 对齐（3 类别槽 x 3 值）
-        static const char* kKptNames[3] = {
-            "grass_a_stem_base", "grass_b_stem_base", "grass_c_stem_base"};
 
         fsx::path root = to_fs(target);
         fsx::path img_dir = root / "images";
@@ -125,61 +121,20 @@ public:
             return false;
         }
 
-        // ---- categories：按标签顺序 id 从 1 开始 ----
-        // 受保护作物（asparagus/crop/作物）无关键点槽；其余按出现顺序取草类槽 0-2
-        json_value::array_type cats;
-        json_value::object_type slots;   // keypoint_slot_by_category
-        std::vector<int> label_to_cat;
-        std::vector<int> label_to_slot;  // 类别 → 关键点槽位（-1=无槽）
-        int weed_slot = 0;
-        for (int i = 0; i < (int)proj.labels.size(); ++i) {
-            const auto& l = proj.labels[i];
-            std::string lname = l.name;
-            std::string low = lname;
-            for (auto& c : low) c = (char)std::tolower((unsigned char)c);
-            bool is_crop = low.find("asparagus") != std::string::npos ||
-                           low.find("crop") != std::string::npos ||
-                           lname.find("作物") != std::string::npos;
-
-            json_value cat;
-            cat["id"] = json_value(i + 1);
-            cat["name"] = json_value(l.name);
-            cat["supercategory"] = json_value(is_crop ? "crop" : "weed");
-            json_value::array_type kp, sk;
-            int nk = 0;
-            int slot = -1;
-            if (!is_crop && weed_slot < 3) {
-                slot = weed_slot++;
-                for (int k = 0; k < 3; ++k) kp.push_back(json_value(kKptNames[k]));
-                nk = 3;
-            }
-            cat["keypoints"] = json_value(kp);
-            cat["skeleton"] = json_value(sk);
-            cat["num_keypoints"] = json_value(nk);
-            slots[std::to_string(i + 1)] = slot >= 0 ? json_value(slot) : json_value();
-            cats.push_back(cat);
-            label_to_cat.push_back(i + 1);
-            label_to_slot.push_back(slot);
+        // 实例表序列化复用 dataset_io（与原地保存同一套逻辑，STANDARDS §8）。
+        // 导出沿用导出对话框的 v 反转开关：用临时副本覆盖源 v 口径。
+        project export_proj = proj;
+        export_proj.source_v_accurate = proj.kpt_v_invert ? 2 : 1;
+        std::string text;
+        std::string build_err;
+        if (!dsio::build_instances_json(export_proj, text, &build_err)) {
+            if (err) *err = build_err;
+            return false;
         }
 
-        // v 映射：默认 准确点=1/遮挡点=2（当前框架约定）；反转后=准确2/遮挡1
-        const int v_accurate = proj.kpt_v_invert ? 2 : 1;
-        const int v_occluded = proj.kpt_v_invert ? 1 : 2;
-
-        // ---- images / annotations ----
-        json_value::array_type imgs, anns;
-        int ann_id = 1, skipped = 0, normal_pts = 0;
-        for (int i = 0; i < (int)proj.images.size(); ++i) {
-            const auto& im = proj.images[i];
-            json_value img;
-            img["id"] = json_value(i + 1);
-            img["file_name"] = json_value("train/" + im.file);
-            img["width"] = json_value(im.width);
-            img["height"] = json_value(im.height);
-            img["split"] = json_value("train");
-            imgs.push_back(img);
-
-            // 复制图片到 images/
+        // 复制图片到 images/
+        int skipped = 0, normal_pts = 0;
+        for (const auto& im : proj.images) {
             fsx::path src = to_fs(im.file);
             if (!src.is_absolute()) src = to_fs(proj.image_dir) / src;
             fsx::path dst = img_dir / to_fs(im.file).filename();
@@ -190,94 +145,14 @@ public:
             } else {
                 ++skipped;
             }
-
-            int cat_idx = 0;
-            for (const auto& b : im.boxes) {
-                for (int k = 0; k < (int)proj.labels.size(); ++k)
-                    if (proj.labels[k].id == b.label_id) { cat_idx = k; break; }
-                int slot = label_to_slot.empty() ? -1 : label_to_slot[cat_idx];
-                json_value ann;
-                ann["id"] = json_value(ann_id++);
-                ann["image_id"] = json_value(i + 1);
-                ann["category_id"] = json_value(label_to_cat.empty() ? 1 : label_to_cat[cat_idx]);
-                json_value::array_type bbox;
-                bbox.push_back(json_value(b.x));
-                bbox.push_back(json_value(b.y));
-                bbox.push_back(json_value(b.w));
-                bbox.push_back(json_value(b.h));
-                ann["bbox"] = json_value(bbox);
-                ann["area"] = json_value(b.w * b.h);
-                ann["iscrowd"] = json_value(0);
-                // 关键点：3 槽 x (x,y,v)，v==0 坐标存 0（项目不变量）。
-                // 保护框恒 9 零占位（不参与关键点学习）；普通框的跟随点写入
-                // 自身类别的槽位（如杂草1→生长点1=slot 0），每框至多 1 个点。
-                json_value::array_type kpts;
-                for (int k = 0; k < 9; ++k) kpts.push_back(json_value(0.0));
-                int nk = 0;
-                bool prot = (b.kind == anno::box_kind::protected_box);
-                // coco-pose-json 只认附属关键点（每框至多 1 个）；
-                // 普通关键点（YOLO 语义）不进 coco，导出时计数提醒
+            for (const auto& b : im.boxes)
                 for (const auto& p : b.points)
                     if (p.role == anno::point_role::normal) ++normal_pts;
-                const anno::keypoint* ap = prot ? nullptr : b.attached_point();
-                if (ap && slot >= 0) {
-                    kpts[slot * 3 + 0] = json_value(ap->x);
-                    kpts[slot * 3 + 1] = json_value(ap->y);
-                    kpts[slot * 3 + 2] = json_value(
-                        (ap->kind == anno::point_kind::accurate) ? v_accurate : v_occluded);
-                    nk = 1;
-                }
-                ann["keypoints"] = json_value(kpts);
-                ann["num_keypoints"] = json_value(nk);
-                anns.push_back(ann);
-            }
         }
-
-        // ---- info ----
-        json_value info;
-        info["description"] = json_value("Dataset exported by 数据集标注工具 (coco-pose-json)");
-        info["task"] = json_value("pose");
-        info["schema_source"] = json_value("src/keypoint_schema.py");
-        info["num_classes"] = json_value((int)proj.labels.size());
-        json_value::array_type class_names;
-        for (const auto& l : proj.labels) class_names.push_back(json_value(l.name));
-        info["class_names"] = json_value(class_names);
-        json_value::array_type kpt_shape;
-        kpt_shape.push_back(json_value(3));
-        kpt_shape.push_back(json_value(3));
-        info["kpt_shape"] = json_value(kpt_shape);
-        json_value::array_type flip_idx;
-        flip_idx.push_back(json_value(0));
-        flip_idx.push_back(json_value(1));
-        flip_idx.push_back(json_value(2));
-        info["flip_idx"] = json_value(flip_idx);
-        info["keypoint_slot_by_category"] = json_value(slots);
-        json_value::object_type vmap;
-        vmap["accurate"] = json_value(v_accurate);
-        vmap["occluded"] = json_value(v_occluded);
-        info["keypoint_v_mapping"] = json_value(vmap);
-        info["keypoint_meaning_ascii"] = json_value(
-            "stem base / growth point (laser-effective destruction point), NOT leaf center");
-        info["zero_coord_when_absent"] = json_value(true);
-        info["protected_crop_keypoint_placeholder"] = json_value(true);
-        info["note"] = json_value(
-            "keypoints are absolute pixels and follow their box's category slot (weed1 -> growth "
-            "point 1); keypoint_v_mapping states the v code for accurate/occluded points "
-            "(default accurate=1/occluded=2 per project framework, invertible to 2/1); "
-            "v==0 always stores coordinates 0 (project invariant); protected boxes always export "
-            "a 9-zeros structural placeholder to survive ultralytics convert_coco(use_keypoints=True), "
-            "NOT ground truth and NOT keypoint-learned; images[].split records the ultralytics split");
-
-        json_value root_val;
-        root_val["info"] = info;
-        root_val["categories"] = json_value(cats);
-        root_val["images"] = json_value(imgs);
-        root_val["annotations"] = json_value(anns);
 
         file::write_options wopts;
         wopts.create_parents = true;
-        auto wr = file::write_text(root / "annotations" / "instances.json",
-                                   root_val.serialize(), wopts);
+        auto wr = file::write_text(root / "annotations" / "instances.json", text, wopts);
         if (!wr.ok()) {
             if (err) *err = "写 instances.json 失败: " + wr.error_string();
             return false;

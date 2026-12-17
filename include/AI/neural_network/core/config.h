@@ -21,7 +21,7 @@ namespace AI::neural_network {
 // 数据集配置（用于 DatasetRegistry 驱动数据集创建）
 namespace data {
 struct DatasetConfig {
-    std::string type = "ndjson";                       // 数据集类型（ndjson / coco）
+    std::string type = "ndjson";                       // 数据集类型（ndjson / coco / dswy）
     std::vector<std::string> fallback;                 // 回退类型列表（主类型失败时依次尝试）
     std::string path;                                  // 数据集文件路径（NDJSON 或 COCO JSON）
     std::string images_dir;                            // 图像目录

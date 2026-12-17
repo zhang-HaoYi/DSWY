@@ -30,16 +30,15 @@ namespace AI::neural_network::data {
 
 // ========== 坐标映射辅助 ==========
 
-namespace {
-
 // COCO 像素框 [x,y,w,h]（相对原图）→ 画布系归一化 ltrb（0~1）
 // 施加与 load_and_letterbox 完全一致的 letterbox 正映射：
 //   等比缩放（scale = img_size / max(w,h)）后居中 padding，再归一化到 [0,img_size]
 // 这是「内部统一 ltrb + 画布系」的关键：保证 GT 盒与神经网络输入（letterbox 后）同坐标系
-DetectDataset::Box coco_bbox_to_canvas_ltrb(
+// 提升为保护成员，供 DSWY 直读分支复用同一映射口径（R11：既有行为零改动）
+DetectDataset::Box DetectDataset::coco_bbox_to_canvas_ltrb(
     float x, float y, float bw, float bh,
     int img_width, int img_height, float img_size) {
-    DetectDataset::Box b;
+    Box b;
     if (img_width <= 0 || img_height <= 0 || img_size <= 0.0f) {
         b.l = x; b.t = y; b.r = x + bw; b.b = y + bh;
         return b;
@@ -55,8 +54,6 @@ DetectDataset::Box coco_bbox_to_canvas_ltrb(
     b.b = ((y + bh) * scale + pad_y) / img_size;
     return b;
 }
-
-} // anonymous namespace
 
 // ========== 构造 / 工厂 ==========
 

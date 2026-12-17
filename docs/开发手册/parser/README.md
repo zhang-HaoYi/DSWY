@@ -1,8 +1,8 @@
 # parser 分支开发手册
 
 > 适用范围：My_lib/include/parser/ 与 My_lib/src/parser/
-> 模块总数：18 个模块，覆盖统一错误、文本流、HTML DOM 与 JS 桥、JSON、YAML、ONNX、命令行解析。
-> 手册拆分：按源码目录同构拆成 6 个子目录 18 本手册，入口为本文件的 [§2 文件清单与归属](#2-文件清单与归属)。
+> 模块总数：18 个模块，覆盖统一错误、文本流、HTML DOM 与 JS 桥、JSON、YAML、ONNX、命令行解析；另有 dswy 子分支 4 个模块。
+> 手册拆分：按源码目录同构拆成 7 个子目录，入口为本文件的 [§2 文件清单与归属](#2-文件清单与归属)。
 
 ## 1. 这个分支是什么
 
@@ -40,6 +40,10 @@ parser 是文本与数据结构的统一解析分支，解决四件事：
 | `include/parser/json/json_parser.h` | [json/json_parser.md](json/json_parser.md) | JSON 解析抽象接口（预留，无实现） |
 | `include/parser/json/model_json_parser.h` | [json/model_json_parser.md](json/model_json_parser.md) | 模型 JSON 与伴生 .bin 读写 |
 | `include/parser/json/nlohmann_compat.h` | [json/nlohmann_compat.md](json/nlohmann_compat.md) | nlohmann::json 兼容转换（宏开关） |
+| `include/parser/dswy/dswy_data.h` | [dswy/dswy_data.md](dswy/dswy_data.md) | DSWY 数据结构与枚举 |
+| `include/parser/dswy/dswy_codec.h` | [dswy/dswy_codec.md](dswy/dswy_codec.md) | DSWY JSON 读写器 |
+| `include/parser/dswy/dswy_validator.h` | [dswy/dswy_validator.md](dswy/dswy_validator.md) | DSWY 校验器 V1 至 V12 |
+| `include/parser/dswy/dswy_flags.h` | [dswy/dswy_flags.md](dswy/dswy_flags.md) | DSWY 可见性 flag 翻转 |
 | `include/parser/yaml/yaml_value.h` | [yaml/yaml_value.md](yaml/yaml_value.md) | YAML 值（保序映射） |
 | `include/parser/yaml/yaml_parser.h` | [yaml/yaml_parser.md](yaml/yaml_parser.md) | YAML 文本与文件解析 |
 | `include/parser/onnx/onnx_proto.h` | [onnx/onnx_proto.md](onnx/onnx_proto.md) | ONNX 消息结构与枚举 |
@@ -67,6 +71,7 @@ parser 是文本与数据结构的统一解析分支，解决四件事：
 | `src/parser/js_bridge.cpp` | JS 工厂与 null 实现 |
 | `src/parser/quickjs_ng_context.cpp` | QuickJS-ng 实现（条件编译） |
 | `src/parser/json_value.cpp` | json_value 实现 |
+| `src/parser/dswy/*.cpp` | dswy 子分支实现（数据结构辅助、读写器、校验器、翻转工具） |
 | `src/parser/yaml_parser.cpp` | yaml_value 与 yaml_parser 实现 |
 | `src/parser/onnx_parser.cpp` | ONNX 解析实现 |
 | `src/parser/onnx_writer.cpp` | ONNX 序列化实现 |
@@ -88,6 +93,11 @@ parser 是文本与数据结构的统一解析分支，解决四件事：
 | [json/json_parser.md](json/json_parser.md) | JSON 抽象接口 |
 | [json/model_json_parser.md](json/model_json_parser.md) | 模型 JSON 读写 |
 | [json/nlohmann_compat.md](json/nlohmann_compat.md) | nlohmann 兼容层 |
+| [dswy/README.md](dswy/README.md) | dswy 子分支总览（DSWY 协议核心） |
+| [dswy/dswy_data.md](dswy/dswy_data.md) | DSWY 数据结构 |
+| [dswy/dswy_codec.md](dswy/dswy_codec.md) | DSWY 读写器 |
+| [dswy/dswy_validator.md](dswy/dswy_validator.md) | DSWY 校验器 |
+| [dswy/dswy_flags.md](dswy/dswy_flags.md) | DSWY flag 翻转 |
 | [yaml/yaml_value.md](yaml/yaml_value.md) | YAML 值 |
 | [yaml/yaml_parser.md](yaml/yaml_parser.md) | YAML 解析 |
 | [onnx/onnx_proto.md](onnx/onnx_proto.md) | ONNX 结构定义 |
@@ -242,6 +252,9 @@ my_lib
 | ONNX 解析 | onnx/onnx_parser | `parse_from_buffer/file` | [onnx/onnx_parser.md §4](onnx/onnx_parser.md#4-api-参考) |
 | ONNX 导出 | onnx/onnx_writer | `to_buffer`、`to_file` | [onnx/onnx_writer.md §4](onnx/onnx_writer.md#4-api-参考) |
 | 命令行解析 | argparse（二选一） | `ArgumentParser::parse_args` | [argparse/argparse.md §4.4](argparse/argparse.md#44-argumentparser)、[argparse/argument_parser.md §4.3](argparse/argument_parser.md#43-argumentparser) |
+| DSWY 读写 | dswy/dswy_codec | `load_file`、`save_file` | [dswy/dswy_codec.md](dswy/dswy_codec.md) |
+| DSWY 校验 | dswy/dswy_validator | `validate` | [dswy/dswy_validator.md](dswy/dswy_validator.md) |
+| DSWY flag 翻转 | dswy/dswy_flags | `flip_json_flags` | [dswy/dswy_flags.md](dswy/dswy_flags.md) |
 
 ## 7. 依赖与平台
 

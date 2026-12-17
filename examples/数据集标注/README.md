@@ -1,8 +1,10 @@
 # 数据集标注工具
 
 基于 My_lib WindowUI（SDL2 后端）构建的图像标注软件。支持矩形框的绘制、选中、移动、
-缩放，在普通框上打关键点（附属 / 普通两类归属，各自分准确 / 遮挡），标签管理，标注数据的自动保存，
-COCO-Pose JSON 外部数据集的导入与回导，以及 YOLO / VOC XML / CSV / COCO-Pose JSON
+缩放，在普通框上打关键点（附属 / 普通两类归属，各自分准确 / 遮挡），标签管理，
+打开现有数据集即修改（所有保存含静默自动保存原地写回被打开数据集自身、结构保真），
+新建数据集首次弹窗定路径写 DSWY 后原地，视频 videos[] 登记与帧即图片标注（协议字段落地，
+真实解码依赖外部媒体层不作阻断），以及 YOLO / VOC XML / CSV / COCO-Pose JSON
 四种内置格式导出。导入与导出层都留了扩展口，可接入自定义数据集格式。
 
 ## 功能
@@ -18,10 +20,19 @@ COCO-Pose JSON 外部数据集的导入与回导，以及 YOLO / VOC XML / CSV /
   右键框弹出框菜单，只含框级操作
 - **画布视图**：滚轮以光标为锚缩放，中键/右键拖拽平移，F 复位视图
 - **标签管理**：创建 / 重命名 / 删除标签，从 txt 标签表批量加载，标签颜色自动分配
-- **数据持久化**：标注自动保存到程序目录 `res/temp/<图片目录哈希>/annotations.json`，
-  打开目录时自动合并载入（旧位置 `<图片目录>/annotations.json` 仍可读取回退）
+- **数据持久化（打开即修改）**：打开外部数据集后，所有保存（含每次编辑触发的静默自动保存）
+  直接写回被打开数据集自身路径，不再写 res/temp 工作文件、不再「打开A另存B」；
+  结构保真：legacy coco-pose-json 写回 legacy 结构（info 无 protocol、v 不翻转），
+  DSWY 写回 DSWY（含 info.protocol/protocol_version）；从头标注（无源路径）时首次
+  Ctrl+S/保存弹窗定路径写 DSWY，之后写回同一路径不再弹窗
 - **外部数据集**：打开 COCO-Pose JSON 数据集（annotations/instances.json + images/），
-  导入后继续标注并可原样回导；已有图片时「导入标注」按文件名合并标注框、按名称合并标签
+  含 detect 任务集（如 face-dataset2）也能打开；保存仍写回原 instances.json，
+  文件名/扩展名/格式都不变（改名仅指协议/称呼命名，不新建 .dswy.json 文件，
+  由 dataset_io 的 external_name_for 恒等规则实现并测试钉住）；已有图片时
+  「导入标注」按文件名合并标注框
+- **视频支持**：videos[] 登记视频元数据，images[] 帧条目带 video_id + frame_index，
+  帧看作图片复用标注逻辑，支持多视频混合；库内无逐帧解码 API，协议字段落地即可，
+  真实解码依赖外部媒体层（ffmpeg CLI），不作阻断
 - **标注导出**：YOLO（labels/*.txt + classes.txt）、VOC XML（Annotations/*.xml）、CSV 单文件、
   COCO-Pose JSON（annotations/instances.json + images/）
 - **撤销/重做**：Ctrl+Z / Ctrl+Y（跨图像生效）
@@ -54,6 +65,25 @@ coco-pose-json，导出时在状态栏提示跳过的数量。
 当前项目已有图片时，「导入标注」会把外部数据集按文件名合并进现有图片；
 合并时点 id 重新编号避免冲突。
 
+## 打开即修改与结构保真（一期改造）
+
+打开数据集后，project 记录源路径（`source_path`）、结构口径（`source_is_legacy`）与
+源 v 口径（`source_v_accurate`）；每次编辑经画布回调触发静默自动保存，全部走
+`dataset_io::save_in_place` 原地写回该路径。写盘复用 `coco_pose_exporter` 的实例表
+序列化，再交给 T1 的 `parser::dswy::to_string` 落地协议标识，不另写一套 JSON 序列化。
+
+| 源数据集 | 写回结构 | 落盘文件（文件名/扩展名不变） | v 处理 |
+| --- | --- | --- | --- |
+| legacy coco-pose-json | legacy（info 无 protocol、无 videos） | 被打开的原 `instances.json` 本身 | 按 `source_v_accurate` 原样写回，不翻转 |
+| DSWY（含 info.protocol） | DSWY（含 info.protocol/protocol_version、videos[]） | 被打开的 DSWY 文件本身 | 按源 v 口径写回，不强制翻转 |
+| 从头标注（无源路径） | DSWY | 首次 Ctrl+S 弹窗确定的路径（默认 `.dswy.json`） | 准确=2/遮挡=1（官方 COCO 口径） |
+
+裁定 A：「原 coco-pose-json 改名为 DSWY」仅指协议/称呼命名，落盘还是原
+`instances.json`、格式不变。对外名由 `dataset_io::external_name_for` 恒等返回源路径，
+不追加 `.dswy.json` 后缀、不新建文件；仅「从头标注」首次定路径时按 R9 使用默认
+`.dswy.json` 名（定路径后同样原地写回）。该规则与写回行为均由
+`tests/dataset_annotator/test_dataset_annotator_io.cpp` 钉住。
+
 ## 快捷键
 
 | 按键 | 功能 |
@@ -73,7 +103,12 @@ coco-pose-json，导出时在状态栏提示跳过的数量。
 
 ## 数据格式
 
-`annotations.json`（图片目录下，自动保存）：
+外部数据集写回采用 COCO 骨架（info/categories/images/annotations，DSWY 另含
+videos[]/keypoint_types/generic_keypoints），字段详见 DSWY 协议方案
+`docs/compose/plans/2026-12-16-dswy-data-json-protocol.md`。
+
+从头标注的历史私有工作格式 `annotations.json`（图片目录下，早期版本自动保存，
+仅供旧数据回读兼容，新保存不再产生）：
 
 ```json
 {
@@ -137,11 +172,15 @@ src/
   main.cpp        程序入口
   app.h/.cpp      窗口组装、菜单栏、面板、覆盖层（开始页/标签/导出）、布局
   canvas_view.h/.cpp  标注画布：视图变换、标注框/关键点交互、撤销重做、快捷键
-  annotation.h/.cpp   数据模型、annotations.json 读写、YOLO/VOC/CSV 导出实现
-  import.h/.cpp   【扩展口】导入器接口 + 注册器 + 内置 COCO-Pose 导入器
-  export.h/.cpp   【扩展口】导出器接口 + 注册器 + 内置导出器
+  annotation.h/.cpp   数据模型（含源路径/结构口径/视频登记）、旧格式读写、YOLO/VOC/CSV 导出实现
+  dataset_io.h/.cpp   数据集写盘适配层：命名规则、coco 实例表序列化复用、原地保存（DSWY 标识）
+  import.h/.cpp   【扩展口】导入器接口 + 注册器 + 内置 COCO-Pose 导入器（含 detect 兼容）
+  export.h/.cpp   【扩展口】导出器接口 + 注册器 + 内置导出器（coco 序列化复用 dataset_io）
   theme.h         暗色主题
 ```
+
+原地保存与 DSWY 写盘的单元测试位于 tests/dataset_annotator/test_dataset_annotator_io.cpp，
+注册到 CTest（目标 test_dataset_annotator_io）。
 
 ## 本期范围说明
 
