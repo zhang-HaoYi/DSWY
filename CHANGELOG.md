@@ -3,8 +3,35 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
-**更新日期**: 2026-12-17（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
+**更新日期**: 2026-12-18（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
+
+## [Unreleased] - 2026-12-18（根文档按 STANDARDS §9 编排整改：越界内容压缩 + 死链清零 + 历史补录迁入）
+
+> 任务来源：按根目录编排手册 `STANDARDS.md` 调整 README 等根目录 md 文档。用户裁定：「严格按 §9 压缩」（README 当前要点/项目里程碑压为一句话摘要 + CHANGELOG 链接；CONTEXT 里程碑表压为「阶段+状态+一句话要点」，完整叙述只留 CHANGELOG）与「删除三节」（CONTEXT 技术架构/关键文件/开发环境，模块清单权威在 README）。未升号（仍 1.14.35）。
+
+### ✨ Added
+- **docs(CHANGELOG) · 历史补录 3 组**：① 2026-09-13 AI 模块 Phase 1 调研（H1/H3/H4/H5/T2-VRAM/HLSL cbuffer/算子 DX12 分支/benchmark，指向 `docs/compose/reports/2025-07-13-ai-module-phase1-report.md`）；② 2026-10-24 engine 模型层「模型类+分发器」T1–T7 + 云杼「模型预览」T8（原仅存于 CONTEXT 里程碑表，grep 确认无覆盖）；③ 早期里程碑迁入（1.14.10 GPU 路由、GL 加速链 T13–T16、32 字节对齐、GL Forward/Backward GPU 常驻、Runtime 内存池+线程池统一、YOLOv8 线程架构重构、DAG workspace 重构、测试目录重组 117 文件、统一错误处理迁移、AI 客户端框架 v2 等）——按 git 提交日期归位；被压缩前逐条核对无信息丢失（1.14.12–16 已有「里程碑概括」段覆盖，未重复迁入）。
+
+### 🐞 Fixed
+- **docs(README) · 死链 41 处清零**：`docs/ai/client`、`docs/ai/network`（章节名同步为实有 8 章）、`docs/debug`、`docs/ui/window_ui` 四组链接改指 `docs/开发手册/` 实际路径（ai/client 补 09 章，debug 与 Window 改按实有文件分册）；`docs/development/parser/` 与 `include/argparse/README.md` 改指 `docs/开发手册/parser/`；`window_ui_code_review_2026-06-16` 与 `sidebar_dock_design` 并入 `docs/window_ui_dev_log.md`；LICENSE 与 `../../python` 三工具脚本改纯文本（核查脚本已不在该目录）。
+- **docs(README) · 测试输出路径改 §4.5 口径**：`tests/release/<模块>/` 平铺 → `build/tests/<Release|Debug>/<主分支>/`（历史输出仅存量容忍），项目结构树同步。
+- **docs(CONTEXT) · 死链 2 处清零 + 过时表述修正**：两死链改指 `docs/window_ui_dev_log.md`；「STANDARDS.md 未纳入版本控制」经 `git ls-files` 复核已过时，移入已修。
+
+### 🔧 Changed
+- **docs(README) · 压缩与职责归位**：「当前要点」与「项目里程碑」两节整节移除（用户裁定职责越界——变更流水归 CHANGELOG、活跃方向/里程碑归 CONTEXT；头部改为纯指针，rhi 模块行两处引用改指 CHANGELOG）；「示例程序」补 15 个交付示例总览（原仅列 4 个）。
+- **docs(CONTEXT) · 压缩**：「当前状态·活跃方向」15 项压为现在时短句；「当前里程碑」92 行压为「阶段+状态+一句话要点」；「神经网络分支架构审查」压为摘要 + CHANGELOG 1.14.25 链接；删除「技术架构」「关键文件」「开发环境」三节（§9.1 划归 README 职责，避免重复记载）。
+- **未升号**：权威值 `cmake/Variables.cmake` 的 `MYLIB_VERSION` 仍为 1.14.35，README/CONTEXT/CHANGELOG 三处一致。
+
+### 📊 验证
+- 死链复扫：README 0（原 41）、CONTEXT 0（原 2）；体量：README 759 行 ≤2000、CONTEXT 230 行 ≤600 且单格最大 875 字符 ≤4000、本条目 <120 行、STANDARDS 315 行 ≤500；版本指针三处 1.14.35 一致。
+- 压缩前逐项核对 CHANGELOG 覆盖：2026-09-22 之后各行均有对应条目；无覆盖的 3 组先行迁入后再压缩，无信息丢失。
+
+### 📌 挂账 / 注意
+- `DX12_已知缺损问题.md` 不属 §9 四文档框架（被多份方案引用为历史依据），本轮未改动。
+- 本轮为纯文档改动，未做构建与 ctest；已按用户要求提交并推送（仅 README/CONTEXT/CHANGELOG 三文件，不裹带工作区其他改动）。
+
+---
 
 ## [Unreleased] - 2026-12-17（neural_network v3 执行器 train 变体生产化：T1–T8 + T8-2/T8-3/T8-4/T8-6/T8-7/T8-5，最终质量轮通过）
 
@@ -766,6 +793,22 @@
 - `test_yolov8_e2e` 退出阶段偶发 AV（线程池 × 日志管理已知竞态，**用例全绿之后**才崩）——退出码不作判据，只看 `[  PASSED  ]`
 - 记忆逐出仍是 `mem_store_.erase(begin())` 任意淘汰（容量 1024，数据集 ≪ 容量时不可达）——按用户口径本轮不动，后续单独议
 - 24 键默认组合对旧路径 1 金标的遮蔽效应（§8.4 靠显式关开关复原）——本轮不涉，`behavior_rev` 设想未落地
+
+## [Unreleased] - 2026-10-24（engine 模型层「模型类+分发器」T1–T7 + 云杼「模型预览」示例 T8，未提交；2026-12-18 迁入）
+
+> 原仅存于 CONTEXT 里程碑表，按 STANDARDS §9 迁入唯一详载源。
+
+### ✨ Added
+- **模型层（`engine/asset/model/`，18 文件=6 头/6 源/6 手册同构，零 rhi 依赖 D11）**：`modelFormat`（含 pmx/D13）、`model` 基类（非拷贝非移动）、自研解析器 glTF2.0/GLB（JSON 走自研 parser，D12）/OBJ（三角化+负索引）/PMX2.0/2.1（UTF-16LE↔UTF-8 统一转码 D16、r1 子集=头/顶点/面/材质/纹理路径、骨骼等 `_count` 留接口）、pmx 目录=模型组（D14）；`modelDispatcher` 懒加载共享缓存（key=规范化路径+格式、单锁双查、借出计数+LRU+预算 enforce 两检查点、失效口径/配对契约、错误六级短路、弱一致 stats、异常不外泄）；`rhi/asset` 三头 deprecated 标注（仅加注零逻辑）；构建 SOURCES+parser 依赖（D12 授权）；`test_model_dispatcher` 17 用例（13 基线逐字+4 pmx 增补）+ fixture 入库（cube.obj/minimal.gltf+bin + PMX 组，.gitignore `res/` 例外）；计划 `docs/compose/plans/2026-10-23-engine-model-dispatch.md` 四轮修订 D1–D16+第五轮澄清。
+- **T8 示例（`examples/云杼/模型预览/`，计划 `2026-10-24-t8-model-preview.md`）**：终端 UI（mylib_ui_terminal 零重库）扫描 exe 旁 res/models、后端菜单 auto/dx12/gl（映射 backend_type+候选序回退，P3 经 q7 裁定）、SDL2 窗口八步直绘（照 ui_canvas_bridge 母本+深度 attachment）、mesh_converter 四形态转换（SoA→交错 vertex）。
+
+### 📊 验证
+- 每子任务实现轮→独立质量轮，q1–q6+qf1+q7 八轮全过 0 阻塞；ctest tests/engine 7/7 含 test_model_dispatcher 17/17 真跑；模型预览 smoke 3 后端×4 形态 12/12。
+
+### 📌 挂账 / 注意
+- 已知边界（用户裁定）：DX12 直绘无深度遮挡（r1 降级、完整遮挡选 gl）、gltf 节点矩阵不应用、材质/纹理不上；PMX bit13/2.1 软体无真样本（降级路径已验证优雅）；release O(n) 反查；组扫描非递归（用户确认）；计划文件未入库（用户裁定）。
+
+---
 
 ## [Unreleased] - 2026-10-23（游戏引擎 r5 ECS 组件全阶段 r5.1–r5.4，未提交）
 
@@ -1815,6 +1858,19 @@
 
 ---
 
+## [历史补录] - 2026-09-13（AI 模块 Phase 1 调研与 DX12 路径启用差距分析，2026-12-18 迁入）
+
+> 原仅存于 README「AI 模块 Phase 1 调研与 DX12 路径启用」与 CONTEXT，按 STANDARDS §9 迁入唯一详载源。详细报告 `docs/compose/reports/2025-07-13-ai-module-phase1-report.md`；其中 DX12 批处理悬垂缓冲崩溃已同日根因修复并记入 [1.14.20]。
+
+### ✨ Added
+- **调研范围**：新神经网络分支内存泄漏排查 + 旧分支显存管理迁移评估 + DX12 路径启用差距分析。
+- **已完成修复（8 项）**：H1 `compute_context` 析构释放 `vram_mon_` 裸指针泄漏；H3 `TensorRouter::store_compute()` 移除双重 CPU 数据存储（内存减半）；H4 Conv2d GPU backward 复用 forward 权重缓存（消除冗余上传）；H5 Conv2d CPU backward 预分配临时缓冲（减少峰值内存）；T2-VRAM `compute_context_vram.cpp` 接入 DX12 VRAM 查询 + `vram_info.usage_pct`；HLSL cbuffer 22 个 shader 统一 `register(b0)` + 16 字节对齐填充；全部算子补 DX12 后端 shader 选择逻辑；新建 `test_gpu_cpu_benchmark_dx12.cpp`。
+
+### 📌 挂账 / 注意
+- 可考量（本次未改动，候选后续项）：`ensure_descriptor_set()` 位于 `dispatch()` 的 `try` 之外，构造期异常会中断整个前向而非降级为 `result.error_message`；神经网络分支 DX12 全程未使用 `dx12_buffer_pool`（日志无 `<DX12_Buffer_Pool>`，与 GL 侧「池化 + 延迟退役」模型不对称——悬垂问题得以出现的结构性背景）。
+
+---
+
 ## [1.14.19] - 2026-09-12
 
 ### 神经网络显存监控 + RHI GL 错误捕获链路 + batch=16 大图回归
@@ -1888,3 +1944,26 @@
 - `command_queue_type{graphics,compute,copy}`（GL 三枚举值多对一软映射）；`dx12_context` 创建 DIRECT/COMPUTE/COPY 三硬件队列 + 独立 fence；上传/读回走 COPY 队列（两段式：DIRECT 转状态 + COPY 仅 CopyBufferRegion）；`dx12_submitter::submit_transfer_compute_readback` fence 跨队列衔接
 - **修复 COPY 列表内 TRANSITION 屏障非法致 DEVICE_REMOVED**（test_copy_isolate 隔离实验铁证）
 - 验证：test_command_queue_triple 3/3、test_all_gpu --dx12/--opengl 双臂 16/16
+
+---
+
+## [历史补录] - 2026-06 ~ 2026-08-23（早期里程碑，2026-12-18 迁入）
+
+> 原仅存于 README「项目里程碑」与 CONTEXT 里程碑表远期行（其历史版本段已裁剪），按 STANDARDS §9 迁入唯一详载源。日期以 git 提交为准；未注明确日期者为更早工作（2026 上半年～07）。
+
+### ✨ Added
+- **YOLOv8 GPU 路由完善（1.14.10，2026-08-23，`22269ab3`）**：DETECT 头权重 GPU 常驻缓存 + 特征图惰性读回 + CONCAT CPU 回退去重下载（L2-B）。
+- **GL 加速链优化（11 任务计划，2026-08-19~21）**：T13 真 GEMM（im2col+tile shader、小特征图直卷路径、统一 16M 分块调度器，`6c2a79da`）；T14 Buffer 池（2 幂分桶 + 提交序号退役）；T15 Descriptor 池（绑定镜像缓存 + 指纹复用）；T16 命令批处理；P0 修批处理空批次 flush 丢 recorder 状态（SPPF 多次 download 后 UPSAMPLE/CONCAT dispatch 静默丢弃 → head 全零 → loss 恒定，`bb68a44b`），GL loss 22.30→7.30；08-21 修复系列闭合（GEMM_ONLY 索引、host_data 惰性镜像、C2F 权重缓存失效、churn 泄漏、RHI 显存溢出、健康统计融合，`6011ad57`/`4390c7aa`；当时记于 CHANGELOG 1.13.12/1.13.15，现随早期版本段裁剪迁此）。
+- **AI 网络 32 字节内存对齐重构（2026-08-17，`f7b92e76`/`eb22e0a9`）**：`aligned_allocator`（MSVC/POSIX）+ 全面 `aligned_vector` 替换 + GEMM/im2col AVX 路径运行时 32 字节对齐检测回退兜底（解 AVX 对齐崩溃）；2026-08-30 补运行时动态对齐分配器 + Tensor 全面 `aligned_vector`（`2be6873f`）。
+- **GL Forward GPU 常驻路径（2026-08-17，`c6bad9aa`）**：`forward_gpu_sequential`——CONV 走 GPU GEMM + CPU BN/Activation（避免 fused shader 跳过 bn→forward 导致 backward crash），非 CONV 层走 GPU dispatch；已修 6 个 crash 根因；性能问题：CPU 20.7s vs GL 33.4s（C2F 每 conv 多一轮 download+CPU BN+upload）；GL loss 收敛差距 <3%。
+- **RHI-GL AI 网络 Backward GPU 加速（2026-08-17~19）**：`gpu_backward_dispatcher` 全 backward 操作 GPU 加速 + TDR 防护（16M 元素/块分块）；`gpu_backend`→`gpu_device_manager`；GL uniform 命名约束 `push_constant_1_N`（`shader_registry.h` 与开发手册 06 章记录）。
+- **Runtime 内存池 + 线程池统一架构（2026-07-27~30）**：三层内存分配器 MemoryToken（预算控制/扩容/嵌套）→ MemoryAllocator → BufferPool/Arena/TypedPool；thread 接口向后兼容；20+ 测试（C2F BufferPool 集成/重构/线程安全 `9936bbfc`→`fe3b5e7c`；MemoryToken 扩容 + 子令牌归还 `a94210fe`）。
+- **YOLOv8 线程架构重构 / Thread 线程池优化 / AI 模块关键 Bug 修复（2026-07-21，`e7595d3c`）**：单调度器 + 算子内并行（forward_batch、backward_dag 三阶段）；核心线程状态位图 + 智能临时线程 + ASan 验证；修 bias Broadcasting 错误（`bias[i]` 非 `bias[j]`）+ col_buffer 预分配。
+- **DAG workspace 重构 + backward 全链路修复（2026-07-31，`6ea347ad`）**：prepare_fn 状态分离到 workspace；DETECT backward 计算 C2f 维度输入梯度 + workspace 重建 feature maps；修 bottleneck 残差梯度丢失、C2F merge 布局、route_gradient 梯度覆盖、submit_lightweight 并发竞争（08-20~21 续修：`saved_layer_outputs_` 预分配+索引赋值、backward_dag CONV/SPPF 零拷贝读取、废弃 workspace 字段清理）。
+- **测试目录系统化重组（2026-08-22，`5701528a`/`1b8b1e5b`）**：117 个测试文件按模块分目录（`tests/ai`、`message`、`runtime`、`network`、`communication`、`parser`、`ui`、`rhi`、`cv`、`mycloud`、`core`、`misc`）；各模块独立 CMakeLists + `test_ai` 聚合目标 + 输出统一 `tests/release/<模块>/`（⚠ 该输出路径口径已由 STANDARDS §4.5 更新为 `build/tests/<Release|Debug>/<主分支>/`）。
+- **统一错误处理迁移（2026-07-02~03）**：config / network/platform / ai_network / AI/client / communication 陆续接入 `mylib::result<T, E>`，ADL 中文错误描述；全量迁移完成文档同轮入库。
+- **AI 客户端框架 v2（2026-06~07）**：5 后端统一 HTTPS、SSE 解析、LRU 缓存、并发池。
+- **GPU 反向传播（早期，日期不详）**：7 种 backward 着色器、dispatch 调用、CPU/GPU 基准测试。
+- **配置驱动数据加载 + 统一推理契约（早期，日期不详）**：DatasetConfig 并入 NetworkConfig.dataset；数据集注册（`[type]`+fallback 回退）；统一 InferenceResult + 可插拔 PostProcessor 解码器。
+- **YOLOv8 功能完善（早期，日期不详）**：真实数据集训练、推理接口、GPU 后端。
+- **其他早期里程碑**：DX12 缓冲池落地（不照搬 GL 模型，按后端自身语义统一接口）；UI 统一控件树 + 终端 HTML 解析；ai-cli 前后端分离 + Training API；Network SSL/TLS；Docker IPC（Linux 完整、Windows 空桩）；JSON 本地化 + QuickJS-ng（71 项测试）；argparse 迁移（30 项）；debug::test 框架（51 个测试迁移）；GPU 后端全量测试（test_all_gpu 16 项双后端）；Window UI 审查修复 P0-P3 共 20+ 项（布局引擎、Sidebar、控件重构）；终端 UI 重构（代码量 −53%，Canvas 差异渲染）；Message Node 第三方库剥离（14 项）；RHI WebUI 后端重写（WebGL 2.0 命令翻译）；CV C++20 Concepts + 图像哈希子模块；CV 绘图子模块 + save_image 落盘。
