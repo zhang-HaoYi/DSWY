@@ -50,6 +50,11 @@ if(WIN32)
 endif()
 # 相机采集/枚举（CV 模块含 OpenCV、MF 预筛等平台依赖）
 target_link_libraries(model PRIVATE mylib_CV)
+# 实时截图流：六 scheme 统一入口（聚合 cv_screenshot + rhi_hook，经 hook 覆盖工厂分派）
+# WHOLE_ARCHIVE 确保 rhi present 钩子后端静态注册符号不被裁剪（参照 rhi 后端先例）
+target_link_libraries(model PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_cv_screenshot_hook>
+)
 # V3 引擎：前端 / 编译 / 执行器 / 后处理
 target_link_libraries(model PRIVATE
     mylib_ai_neural_network_v3

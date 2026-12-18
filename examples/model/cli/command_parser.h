@@ -7,7 +7,8 @@
  * 命令集（方案 C5 原文）：
  * - --help / -h：全量帮助（每命令参数、位置参数含义、示例）
  * - --train <模型名称或模型配置路径> <数据集名称或数据集路径> <次数> ......（超参选项）
- * - --run / --infer：执行推理（C13：可选视频源 --video，与 --camera 互斥）
+ * - --run / --infer：执行推理（可选输入源 --video / --camera / --screenshot-window
+ *   三选一；--screenshot-scheme 选六 scheme 之一）
  * - --list-models：列出 res/models 下模型
  * - --list-datasets：列出 res/datasets 下数据集
  * - --config <路径>：加载 JSON 配置，可链式接 --train / --run 按超参执行

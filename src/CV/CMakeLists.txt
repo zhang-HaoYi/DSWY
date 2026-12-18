@@ -15,7 +15,6 @@ add_library(mylib_CV STATIC
     algo/orb.cpp
     camera/stereo_camera.cpp
     gpu/gpu_backend.cpp
-    capture/screen_capture.cpp
 )
 
 target_include_directories(mylib_CV PUBLIC
@@ -67,3 +66,50 @@ if(WIN32)
     # SDK 10.0.26100 无独立 mfidl.lib）所需
     target_link_libraries(mylib_CV PUBLIC d3d11 dxgi mfplat mfuuid mf)
 endif()
+
+# ==============================================================================
+# CV 侧系统截图库（T1）：mylib_cv_screenshot
+# ==============================================================================
+# 独立 STATIC 库，遵循 C1 mylib_ 前缀（mylib_add_library NAME cv_screenshot）。
+# 系统三方案 GDI / GDI+ / BitBlt 各有独立实现；dx12/opengl/vulkan 在本库
+# 独立构建下软失败 unsupported（联合构建由 T3 的 mylib_cv_screenshot_hook 提供）。
+# runtime 为显式直接依赖（不经伞状目标、不 find_package）：线程池异步抓取、
+# MemoryToken+BufferPool 帧缓冲、TypeRegistry scheme 分派。
+# OpenCV 缺失时定义 MYLIB_CV_HAS_OPENCV=0，公共头用空壳 cv::Mat 保持可编译，
+# 实现 TU 提供软失败空实现。
+find_package(OpenCV QUIET)
+if(OpenCV_FOUND)
+    set(_CV_SCREENSHOT_HAS_OPENCV 1)
+else()
+    set(_CV_SCREENSHOT_HAS_OPENCV 0)
+endif()
+
+mylib_add_library(
+    NAME cv_screenshot
+    TYPE STATIC
+    SOURCES
+        capture/screenshot/screenshot_scheme.cpp
+        capture/screenshot/screenshot_windows.cpp
+        capture/screenshot/screenshot_unsupported.cpp
+    DEPENDS runtime runtime_memory runtime_registry
+)
+# 该宏必须 PUBLIC：消费者（测试/perception）包含 screenshot.h 时据此选择
+# 真 cv::Mat 还是空壳声明；mylib_add_library 的 COMPILE_DEFS 恒为 PRIVATE，故在此单独设定。
+target_compile_definitions(mylib_cv_screenshot PUBLIC MYLIB_CV_HAS_OPENCV=${_CV_SCREENSHOT_HAS_OPENCV})
+
+if(OpenCV_FOUND)
+    target_link_libraries(mylib_cv_screenshot PUBLIC ${OpenCV_LIBS})
+    target_include_directories(mylib_cv_screenshot PUBLIC ${OpenCV_INCLUDE_DIRS})
+endif()
+
+if(WIN32)
+    target_link_libraries(mylib_cv_screenshot PUBLIC gdiplus user32 gdi32)
+endif()
+
+# ------------------------------------------------------------------------------
+# T3：CV 与 rhi::hook 联合聚合库 mylib_cv_screenshot_hook（C1 / C9 / C14）
+# ------------------------------------------------------------------------------
+# 本子目录由 src/CV/CMakeLists.txt 创建；mylib_cv_screenshot_hook 聚合链接
+# mylib_cv_screenshot + mylib_rhi_hook + runtime 三库，覆盖 rhi 三值工厂，
+# 六 scheme 同一 API 分派。放在最后确保两个被依赖目标已创建。
+add_subdirectory(capture/screenshot_hook)

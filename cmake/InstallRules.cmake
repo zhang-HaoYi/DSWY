@@ -39,7 +39,10 @@ set(MYLIB_ALL_TARGETS
     mylib_ai_tool
     mylib_ai_agent
     mylib_CV
+    mylib_cv_screenshot
+    mylib_cv_screenshot_hook
     mylib_rhi
+    mylib_rhi_hook
     mylib_rhi_dx12
     mylib_rhi_opengl
     mylib_engine

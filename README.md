@@ -179,7 +179,10 @@ cmake --preset x64-debug-manifest
 | `mylib_ai_network` | 神经网络框架 | STATIC |
 | `mylib_ai_network_gpu` | AI GPU 后端 | STATIC |
 | `mylib_CV` | 计算机视觉 | STATIC |
+| `mylib_cv_screenshot` | CV 系统截图（GDI / GDI+ / BitBlt，六 scheme 统一 API，全屏/窗口抓取） | STATIC |
 | `mylib_rhi` | 渲染硬件接口 | STATIC |
+| `mylib_rhi_hook` | RHI present 帧抓取钩子（DX12/GL 探针，不依赖 CV） | STATIC |
+| `mylib_cv_screenshot_hook` | CV+RHI 联合聚合截图库（同一 API 六 scheme 切换） | STATIC |
 | `mylib_rhi_dx12` | DX12 后端 | STATIC |
 | `mylib_rhi_opengl` | OpenGL 后端 | STATIC |
 | `mylib_engine` | 游戏引擎基建（r4 注册表接线 engine_registry + 主循环 engine_loop + r3 ui 画布承接 + r2 上下文宿主层；r1 坐标层仍 header-only；r3 源需 SDL2 门禁；r4 起 DEPENDS +runtime） | STATIC |
@@ -244,7 +247,7 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera / StereoCamera 双目：拼接布局自动判定 + 深度图 GPU compute 四段管线（匹配→左右一致性→EMA 时域平滑，7 张常驻纹理复用）回退 SGBM；打开提速/验收/兜底两处共享同源实现 `camera/camera_backend_utils.h`（`CV::camera_backend`，header-only）——MSMF 提速 env + 启动后端候选 DSHOW→CAP_ANY + 6帧丢2实测帧率 0.8×验收 + 兜底重开，RgbCamera 仍不 set 分辨率/帧率）、屏幕捕获（DXGI Desktop Duplication）、GPU 加速后端（RHI OpenGL/DX12 双后端 5 算子全支持、大图 tile 切分保护、纹理/staging LRU 缓存、插帧批处理、金字塔光流（低分辨率反向流 + FP16 rg16f 链路）、插帧质量补偿（软空洞标记/空洞填充/边缘感知混合）、CAS 锐化 GPU 入口；着色器按文件拆分于 gpu/shaders/） | STATIC | [开发手册](docs/开发手册/cv/) |
+| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera / StereoCamera 双目：拼接布局自动判定 + 深度图 GPU compute 四段管线（匹配→左右一致性→EMA 时域平滑，7 张常驻纹理复用）回退 SGBM；打开提速/验收/兜底两处共享同源实现 `camera/camera_backend_utils.h`（`CV::camera_backend`，header-only）——MSMF 提速 env + 启动后端候选 DSHOW→CAP_ANY + 6帧丢2实测帧率 0.8×验收 + 兜底重开，RgbCamera 仍不 set 分辨率/帧率）、系统截图（GDI / GDI+ / BitBlt 方案，scheme 统一 API 支持全屏/指定窗口抓取，联合构建可切六 scheme）、GPU 加速后端（RHI OpenGL/DX12 双后端 5 算子全支持、大图 tile 切分保护、纹理/staging LRU 缓存、插帧批处理、金字塔光流（低分辨率反向流 + FP16 rg16f 链路）、插帧质量补偿（软空洞标记/空洞填充/边缘感知混合）、CAS 锐化 GPU 入口；着色器按文件拆分于 gpu/shaders/） | STATIC | [开发手册](docs/开发手册/cv/) |
 
 ### 图形渲染模块
 
@@ -462,7 +465,7 @@ My_lib/
 | Robot Control | 机器人控制系统主程序：仿 ROS 三 exe + rviz 式 UI + 跨进程组播 | [README](<examples/Robot Control/README.md>) |
 | Robot Control Python Node | Python 侧交付物集：python_sidecar 脚本 + yolov8-pose 推理节点 | 目录内源码 |
 | ai_cli | AI 统一命令行工具（前后端职责分离） | [README](examples/ai_cli/README.md) |
-| model | 模型训练/推理 demo（训练引擎 v1\|v3 并排、ONNX 原生导出） | 目录内源码 |
+| model | 模型训练/推理 demo（训练引擎 v1\|v3 并排、ONNX 原生导出、推理侧实时截图流三源互斥） | 目录内源码 |
 | my-cloud | 私有云存储系统（已搁置） | [README](examples/my-cloud/README.md) |
 | docker-helper | Docker 容器管理平台 | [README](examples/docker-helper/README.md) |
 | yolov8_demo | YOLOv8 实时推理 demo（run_yolov8：运动补偿、混合精度开关） | 目录内源码 |

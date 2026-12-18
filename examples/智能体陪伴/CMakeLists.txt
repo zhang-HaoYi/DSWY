@@ -46,7 +46,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/res")
     )
 endif()
 
-# OpenCV DLL：默认感知适配器经 mylib_CV 使用 CV::capture::ScreenCapture，
+# OpenCV DLL：默认感知适配器经 mylib_cv_screenshot 使用 CV::capture::screenshot 的新截图 API，
 # 运行期需要 opencv_*.dll 在 exe 旁（复制口径与 tests/ai/demo 一致；
 # vcpkg 工具链的 applocal 也会复制一份，这里作为无 vcpkg 环境的兜底）
 find_package(OpenCV QUIET)

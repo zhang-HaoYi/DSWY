@@ -6,6 +6,44 @@
 **更新日期**: 2026-12-18（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+## [Unreleased] - 2026-12-18（CV/RHI 截图函数重写与 present 钩子联合开发 + examples/model 实时截图流图像口集成，质量轮通过）
+
+> 方案 `docs/compose/plans/2026-12-18-CV截图函数重写与RHI图形API钩子联合开发.md`（T1 CV 截图重写 → T2 RHI present 钩子 → T3 联合聚合库 → 最终质量轮）与 `docs/compose/plans/2026-12-18-model推理侧实时截图流图像口集成.md`（T4）+ OpenCV 宏判定修复轮/宏=0 门控互补修复轮与修复审查轮。任务范围：CV 侧旧 DXGI ScreenCapture 整体重写为系统 API（GDI/GDI+/BitBlt）六 scheme 统一 API、rhi 侧 present 帧抓取钩子独立子库、CV+rhi 联合聚合库（同一 API 六 scheme 切换）、examples/model 推理侧新增实时截图流输入源（与相机/视频三源互斥）。**版本未升号**（`cmake/Variables.cmake` 的 MYLIB_VERSION 仍 1.14.35，README/CHANGELOG/CONTEXT 顶部一致）。
+
+### ✨ Added
+- **feat(CV/capture/screenshot) · 系统截图重写（T1）**：新增 `mylib_cv_screenshot`（STATIC）：`capture_scheme` 六值枚举 `gdi / gdi_plus / bitblt / dx12 / opengl / vulkan`（系统三值独立实现）+ `capture_scope`（全屏 / 指定窗口句柄，与 scheme 正交，窗口抓取直接 PrintWindow/窗口 DC BitBlt 不先全屏再裁剪）；输出 `cv::Mat`（CV_8UC3 BGR，BGRA→BGR 转换）；GDI+ `GdiplusStartup/Shutdown` RAII；PrintWindow 黑屏检测返回 `io_error` 软失败；Linux/非 WIN32 全部 scheme 返回 unsupported（不引 X11）；`grab_screenshot` / `grab_screenshot_async`（`runtime::get_pool().is_initialized()` 守卫、不自行 init、帧缓冲经 `MemoryToken + BufferPool`）；scheme 经 `runtime::registry::TypeRegistry` 注册无参工厂分派（键 `screenshot.` 前缀，`strategy_registry::register_strategy(overwrite)` 可覆盖，修复轮改为真实 `create_typed` 调用）。迁移 `src/AI/agent/perception_cv.cpp` 到新 API 并清零旧 ScreenCapture 源码/注释引用；删除 `include/CV/capture/screen_capture.h`、`src/CV/capture/screen_capture.cpp` 旧 DXGI 实现。
+- **feat(rhi/hook) · present 抓帧钩子（T2）**：新增 `mylib_rhi_hook`（STATIC，不依赖 CV/OpenCV）：复用 rhi 既有 `backend_type / context / device / swapchain / backend_registry` 与原子槽范式（`std::atomic<std::shared_ptr>` 快照槽，默认未安装=透明、显式安装）；DX12 在 present 前 CopyTextureRegion→READBACK→Map（屏障成对还原、RowPitch 跨 padding 拷贝）、GL `glReadPixels`、VK 接口预留软失败；输出原始像素 + 宽高 + backend_type + 帧号 + 缓冲所有权（`runtime` 线程池 + `BufferPool`/`MemoryToken`）；`RHI_HOOK_ENABLE` 派生自 `mylib/debug_profile.h`（外部 `#define` 触发 `#error`、0/1 自检），关闭态整头为空。
+- **feat(CV/capture/screenshot_hook) · 联合聚合库（T3）**：新增 `mylib_cv_screenshot_hook`（STATIC）：聚合链接 `mylib_cv_screenshot` + `mylib_rhi_hook`，自身只做覆盖工厂安装 + context 注入 + 像素转 `cv::Mat` 薄桥接（C9）；同一 `grab_screenshot` API 六 scheme 切换，系统三值保留 T1 内置；`install_rhi_overrides` 经 `TypeRegistry`（overwrite）覆盖 dx12/opengl/vulkan 三键、`set_active_context` 进程级 `rhi::context*` 注入槽、`grab_screenshot_with_context`；三目标均显式链 `mylib_runtime / mylib_runtime_memory / mylib_runtime_registry`，登记根伞状 `mylib` 与 `cmake/InstallRules.cmake` 的 `MYLIB_ALL_TARGETS`。
+- **feat(examples/model) · 推理侧实时截图流（T4）**：`app_config` 新增截图流字段（`screenshot_scheme / screenshot_window_handle / screenshot_window_title / screenshot_chosen`）与三源互斥统一辅助 `input_source()` / `validate_mutex()` / `select_input_source()`（`ModelInputSource::{camera,video,screenshot}`）；推理配置菜单扩为 **11 项**（新增 10. 视频源、11. 实时截图流），新增二级「实时截图流配置」界面（三级：六 scheme 截图函数子菜单 + 经 `WindowManager::enum_visible_windows` 枚举并按可打印字符过滤的目标窗口列表，选中直接用 `hwnd` 不按标题回查；推理引擎在上级共用）；V3 `fetch_frame` 与 V1/V2 循环取帧均加截图分支（`CV::capture::screenshot_hook::grab_screenshot`，`IsWindow` 句柄守卫、失败按读帧失败口径），显示缩放覆盖截图流、`key_delay` 固定 40ms、ESC 退出；同一 `cv::Mat` 走现有 letterbox→Tensor→submit / `submit_frame`，推理后端零改动；CLI 新增 `--screenshot-window` / `--screenshot-scheme` 与 `config.run` 键 `screenshot_window` / `screenshot_scheme`，`--screenshot-window`/`--video`/`--camera` 三选一互斥（冲突/非法 scheme/找不到窗口标题均参数错误退出码 2）；`examples/model/CMakeLists.txt` 追加 `$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_cv_screenshot_hook>`。
+- **docs · 开发手册建册**：`docs/开发手册/cv/capture/screenshot.md`、`screenshot_hook.md`、`docs/开发手册/rhi/hook/rhi_hook.md`（engine 样式：目录/文件清单/API/行为/最小示例/易错点），更新 `docs/开发手册/cv/README.md`、`docs/开发手册/rhi/README.md`、`include/CV/README.md`、`docs/开发手册/ai/neural_network/v3/demo.md`（§3/§17 补 11 项菜单、三源互斥、二级配置与 CLI 口径）。
+- **tests**：新增 `tests/cv/capture/test_cv_screenshot.cpp`、`test_cv_screenshot_hook.cpp`、`tests/rhi/hook/test_rhi_hook.cpp`（debug::test + CTest，覆盖六 scheme 枚举/分派、覆盖工厂、范围透传、rhi 钩子透明与假钩子转换链路）。
+
+### 🐞 Fixed
+- **fix(CV/OpenCV 软失败) · 存在性判断宏改值判断 + 两 TU 互补门控**：`include/CV/capture/screenshot/screenshot.h`（`#ifdef`→`#if MYLIB_CV_HAS_OPENCV`）、`src/CV/capture/screenshot_hook/screenshot_hook.cpp`（`#ifndef`→`#if !MYLIB_CV_HAS_OPENCV`）；`screenshot_windows.cpp` 门控改 `#if defined(_WIN32) && MYLIB_CV_HAS_OPENCV`、`screenshot_unsupported.cpp` 改 `#if !defined(_WIN32) || !MYLIB_CV_HAS_OPENCV`（德摩根互补，符号集恒完整、无 LNK2019；无 OpenCV 构型可整树构建）。
+
+### 🔧 Changed
+- **旧实现删除与消费者迁移**：`src/CV/CMakeLists.txt` 删旧 `capture/screen_capture.cpp`、新增三目标子目录；`src/rhi/CMakeLists.txt` 增 `add_subdirectory(hook)`；`src/AI/agent/CMakeLists.txt` 改链 `mylib_cv_screenshot`；`include/AI/agent/perception.hpp`、`examples/智能体陪伴/CMakeLists.txt` 注释同步新 API。
+- **未升号**：权威值 `cmake/Variables.cmake` 的 `MYLIB_VERSION` 仍为 1.14.35；README/CONTEXT/CHANGELOG 顶部三处一致。
+
+### 📊 验证
+- **T1–T3 与最终质量轮（独立子代理，2026-12-18）**：Debug（`MYLIB_DEBUG_LAYER=ON`→`RHI_HOOK_ENABLE=1`）/Release（`OFF`→`0`）两构型隔离树全量构建三目标 + 三测试通过（`mylib_cv_screenshot / mylib_rhi_hook / mylib_cv_screenshot_hook` + `test_cv_screenshot / test_rhi_hook / test_cv_screenshot_hook`），CTest 3/3 Passed，直跑 9/9 + 6/6 + 8/8（Release 1/1 + 7/7，假钩子用例按门控不编入）；数据提取对照验收基线、跨模块对比、C1–C16 逐条核对全过；Debug 真实 GDI 全屏抓屏落盘 `test_cv_screenshot_full.bmp`（1920x1080、6220854 B）；rhi_hook 源码零 CV/OpenCV 依赖；`install(EXPORT)` 含三目标。
+- **T4 质量轮（独立子代理，2026-12-18）**：C1–C7 逐条通过；独立 Release/Debug 构建 model.exe 链接成功；CLI 冒烟覆盖三源两两冲突与三源并存均 exit 2、非法 scheme exit 2、不存在窗口标题 exit 2、`--config` 摘要/互斥/非法 scheme；TUI fallback 管道驱动覆盖 11 项菜单、二级/三级界面路径、六 scheme 列表、可打印标题过滤与选中、相机两项禁用不可绕过；V3 截图流用户人工验收「v3人工验收正常」；V1/V2 走 `yolov8n-office-old` 实跑进入截图流循环（V1 性能窗口 7 帧 / 5.2 FPS、V2 正常进入循环无 ERROR）。
+- **OpenCV 宏=1/宏=0 双构型**（修复轮 + 修复审查轮）：`build-fix-macro1-gate` 与 `build-fix-macro0-gate` 隔离树三目标全量编译链接通过、宏=1 三测试 CTest 3/3 Passed；宏=0 下 `mylib_cv_screenshot.lib` 恰含 6 个公开符号、TU 级 `dumpbin /SYMBOLS` 证明 windows=0/unsupported=6、强制宏=1 反向 windows=6/unsupported=0，符号互补无重复。
+
+### 📌 挂账 / 注意
+- **context 注入为裸指针槽**：`CV::capture::screenshot_hook` 的进程级 `rhi::context*` 注入槽（`set_active_context`）为原子裸指针，生命周期依赖调用方保证（`grab_screenshot_with_context` 之外须先注入有效 context）；可改强引用快照槽留作后续。
+- **真机 GPU DX12/GL 抓帧未独立验证**：本环境无 GPU 真上下文；rhi scheme 路径由假钩子测试（2x1 BGRA→BGR 链路）+ 代码审阅 + 软失败分支覆盖，不构成真机端到端证据。
+- **OpenCV 缺失构型运行期测试未跑**：`CMAKE_DISABLE_FIND_PACKAGE_OpenCV=TRUE` 下 tests/cv 的截图测试目标不生成，软失败承诺由宏=0 全量构建 + 符号互补 + TU 级编译佐证。
+- **WHOLE_ARCHIVE 补链清单随拓扑维护**：`tests/cv/CMakeLists.txt` 按条件补链 `mylib_rhi_opengl/dx12/vulkan`（与 tests/rhi 先例同款），新增 rhi 后端注册时须同步。
+- **interactive_menu 既有缺陷（非本次改动）**：raw 模式数字键 `'0'` 使 `selected_index_ = -1` 并访问 `items_[-1]`（`include/UI/Terminal/control/interactive_menu.h`，另行挂账）。
+- **纯空白标题仍会显示（可选 nit）**：`std::isprint(' ')=true`，目标窗口列表对纯空格标题不过滤；空标题/纯控制字符已排除；中文标题按 ≥0x80 多字节视为可打印（否则中文窗口被单字节 isprint 全部滤掉）。
+- **Debug 构型运行期既有 0xC0000005**：vcpkg debug DLL/环境问题（旧 Debug exe 同样），不归因本次。
+- **V1/V2 走 `yolov8n-office-old`**：模型资产差异（V1/V2 内置配置路径），非缺陷。
+- **005xc 退出阶段偶发**：属线程池与日志模块退出竞态，按用户裁定不归因本次变更、不声称规避、对逻辑无影响。
+- **并行改动边界**：工作区基线既有 105 项并行改动未触碰；根文档 CHANGELOG 含并行注记（T3.5 修复行），本次仅暂存本次新增片段；`examples/model/train/train_v3.cpp/.h` 为基线并行改动未纳入本次提交。
+
+---
+
 ## [Unreleased] - 2026-12-18（根文档按 STANDARDS §9 编排整改：越界内容压缩 + 死链清零 + 历史补录迁入）
 
 > 任务来源：按根目录编排手册 `STANDARDS.md` 调整 README 等根目录 md 文档。用户裁定：「严格按 §9 压缩」（README 当前要点/项目里程碑压为一句话摘要 + CHANGELOG 链接；CONTEXT 里程碑表压为「阶段+状态+一句话要点」，完整叙述只留 CHANGELOG）与「删除三节」（CONTEXT 技术架构/关键文件/开发环境，模块清单权威在 README）。未升号（仍 1.14.35）。

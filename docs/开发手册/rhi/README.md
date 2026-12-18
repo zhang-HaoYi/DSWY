@@ -1,9 +1,9 @@
 # rhi 分支开发手册
 
 > 适用范围：`My_lib/include/rhi/` 与 `My_lib/src/rhi/`  
-> 源文件总数：头文件 **133**（`include/rhi/` 下 .h/.hpp）＋ 实现 **6**（`src/rhi/` 下 .cpp）；手册总数：**133** 份（本 README ＋ 132 份分册），覆盖渲染硬件接口、资源、后端、窗口、场景、材质、调试与 WebUI。  
+> 源文件总数：头文件 **138**（`include/rhi/` 下 .h/.hpp）＋ 实现 **9**（`src/rhi/` 下 .cpp）；手册总数：**135** 份（本 README ＋ 134 份分册），覆盖渲染硬件接口、资源、后端、窗口、场景、材质、调试、图形 API 钩子与 WebUI。  
 > 手册拆分方案：按源码目录同构拆分；头文件与同名实现合并成册；`fence_wait_counter.cpp` 无同名头文件，单独成册。  
-> 计数口径：`include/rhi/` 头文件与分册一一对应，例外两条 —— `include/rhi/directx12/dx12_perf_timeline.h` 暂无独立分册（存量缺口），`fence_wait_counter.md` 是纯实现 TU 分册（无同名头）。`include/rhi/debug/` 现为 **16 头 / 15 册**（R1b 新增 `metrics_timer.h`，R2 新增 `debug_exit_report.h` 与 `debug_hook.h`，后者暂无独立分册，存量缺口）。索引表另有存量缺口：`include/rhi/vulkan/` 的 7 头 / 7 册未登记在 §2 的两张索引表中（本次修复轮只补 `debug/perf_timeline`，不改动其它存量登记面）。
+> 计数口径：`include/rhi/` 头文件与分册一一对应，例外两条 —— `include/rhi/directx12/dx12_perf_timeline.h` 暂无独立分册（存量缺口），`fence_wait_counter.md` 是纯实现 TU 分册（无同名头）。`include/rhi/debug/` 现为 **16 头 / 15 册**（R1b 新增 `metrics_timer.h`，R2 新增 `debug_exit_report.h` 与 `debug_hook.h`，后者暂无独立分册，存量缺口）。`include/rhi/hook/` 为 T2 新增 **5 头 / 1 册**（`rhi_hook.md` 合并收录 5 个钩子头）。索引表另有存量缺口：`include/rhi/vulkan/` 的 7 头 / 7 册未登记在 §2 的两张索引表中（本次修复轮只补 `debug/perf_timeline`，不改动其它存量登记面）。
 
 本手册采用无示例体例：只记录源码中可核对的类型、签名、参数、返回值、行为边界和构建信息，不附完整运行示例；
 唯一例外是 §5.2 的最小示例（`STANDARDS.md` §6.2 要求分支 README 含「最小开始」与可编译的最小示例）。
@@ -75,6 +75,11 @@
 | `include/rhi/error_recovery.h` | [error_recovery](error_recovery.md) | 定义 error_context、recovery_result、error_recovery_manager、error_statistics 等接口。 |
 | `include/rhi/event_test.h` | [event_test](event_test.md) | 提供 run_event_test_sdl2、window、run_event_test_glfw、run_event_test、print 等函数。 |
 | `include/rhi/force_register_all.h` | [force_register_all](force_register_all.md) | 提供 force_register_all 等函数。 |
+| `include/rhi/hook/rhi_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：present 抓帧钩子公共入口（原子槽 install/get/capture，默认透明、显式安装）。整头 `#if RHI_HOOK_ENABLE`。 |
+| `include/rhi/hook/rhi_hook_config.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：编译开关 RHI_HOOK_ENABLE（派生自中立头 mylib/debug_profile.h）。 |
+| `include/rhi/hook/rhi_hook_types.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：frame_capture / capture_status 数据形态，复用 rhi::backend_type。 |
+| `include/rhi/hook/dx12_present_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：DX12 present 前抓帧声明（平台 `#if` 门控）。 |
+| `include/rhi/hook/gl_present_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：GL glReadPixels 抓帧声明（平台 `#if` 门控）。 |
 | `include/rhi/fp16_env.h` | [fp16_env](fp16_env.md) | 定义 shader_name_hint_guard 等接口。 |
 | `include/rhi/glfw/event.h` | [event](glfw/event.md) | 定义 event_dispatcher 等接口。 |
 | `include/rhi/glfw/glfw_context_manager.h` | [glfw_context_manager](glfw/glfw_context_manager.md) | 定义 rhi_internal_event、glfw_context_manager 等接口。 |
@@ -157,7 +162,11 @@
 
 | 相对路径 | 归属模块 | 作用 |
 |---|---|---|
-| `src/rhi/CMakeLists.txt` | 构建配置 | 定义 `mylib_rhi` 静态库、依赖和 WebUI 选项 |
+| `src/rhi/CMakeLists.txt` | 构建配置 | 定义 `mylib_rhi` 静态库、依赖和 WebUI 选项；`add_subdirectory(hook)` 创建 `mylib_rhi_hook` |
+| `src/rhi/hook/CMakeLists.txt` | 构建配置 | T2 新增：`mylib_add_library(NAME rhi_hook ...)` 独立 STATIC 库，显式链 runtime 三库，无 CV/OpenCV 依赖 |
+| `src/rhi/hook/rhi_hook.cpp` | [rhi_hook](hook/rhi_hook.md) | T2 新增：查槽/转发/软失败与默认钩子安装 |
+| `src/rhi/hook/rhi_hook_dx12.cpp` | [rhi_hook](hook/rhi_hook.md) | T2 新增：DX12 present 前 CopyTextureRegion → READBACK → Map 抓帧（平台 `#if`） |
+| `src/rhi/hook/rhi_hook_gl.cpp` | [rhi_hook](hook/rhi_hook.md) | T2 新增：GL glReadPixels 抓帧（平台 `#if`） |
 | `src/rhi/active_device.cpp` | [active_device](active_device.md) | 实现文件，并入对应头文件手册 |
 | `src/rhi/event_manager.cpp` | [event_manager](window/event_manager.md) | 实现文件，并入对应头文件手册 |
 | `src/rhi/fence_wait_counter.cpp` | [fence_wait_counter](fence_wait_counter.md) | 无同名头文件，单独成册 |
@@ -229,6 +238,7 @@
 | [event_test.md](event_test.md) | 提供 run_event_test_sdl2、window、run_event_test_glfw、run_event_test、print 等函数。 |
 | [force_register_all.md](force_register_all.md) | 提供 force_register_all 等函数。 |
 | [fp16_env.md](fp16_env.md) | 定义 shader_name_hint_guard 等接口。 |
+| [hook/rhi_hook.md](hook/rhi_hook.md) | T2 新增：rhi::hook present 抓帧原子槽、DX12/GL/VK 路径、runtime 缓冲所有权与门控。 |
 | [glfw/event.md](glfw/event.md) | 定义 event_dispatcher 等接口。 |
 | [glfw/glfw_context_manager.md](glfw/glfw_context_manager.md) | 定义 rhi_internal_event、glfw_context_manager 等接口。 |
 | [glfw/init.md](glfw/init.md) | 定义 glfw_init 等接口。 |
@@ -325,6 +335,7 @@
 | 队列类型 | `include/rhi/types.h` | `graphics`、`compute`、`copy`；DX12 原生三队列，OpenGL 软映射到同一队列 |
 | 延迟提交句柄 | `include/rhi/resources.h` | `0` 无效，`~0ull` 表示无可等待 GPU 工作，其余为后端句柄 |
 | 构建目标 | `src/rhi/CMakeLists.txt` | `mylib_rhi`，Windows 额外链接 `d3d12`、`dxgi`、`dxguid` |
+| 钩子构建目标 | `src/rhi/hook/CMakeLists.txt` | `mylib_rhi_hook`（T2，独立 STATIC 库），显式链 `mylib_rhi` / `mylib_runtime` / `mylib_runtime_memory` / `mylib_runtime_registry`；开关 `RHI_HOOK_ENABLE` |
 
 错误处理以各接口返回值为准，源码没有统一异常错误码。失败返回值包括 `false`、`nullptr`、空 `unique_ptr` 或空句柄。
 

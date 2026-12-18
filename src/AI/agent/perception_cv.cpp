@@ -1,9 +1,9 @@
 // 默认感知适配器：agent 目录下唯一允许引用 CV 头 / OpenCV 头的文件
 //
 // 分工：
-//   screen_grabber   —— Windows 上委托 CV::capture::ScreenCapture 抓整屏；每次调用新建实例，
-//                       start() 后按「短暂等待再取图」轮询，规避 CV 手册登记的 start() 竞态
-//                       （线程创建先于 m_running 置位，线程可能立刻退出、get_image 恒空）。
+//   screen_grabber   —— Windows 上委托 CV::capture::screenshot 统一截图 API
+//                       （CV::capture::screenshot::grab_screenshot），同步抓整屏；
+//                       不再使用旧捕获类的 start() 轮询与竞态规避。
 //   foreground_prober —— 仓库内没有前台窗口 API（全仓无 GetForegroundWindow 类调用），
 //                       默认实现返回空 + error，且只打一次 _war，不阻断轮转。
 //
@@ -17,14 +17,13 @@
 #include "message/print.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <exception>
-#include <thread>
+#include <string>
 
 #ifdef _WIN32
-#include "CV/capture/screen_capture.h" // 全仓 agent 目录内唯一 CV 头引用点
-#include <opencv2/core.hpp>            // cv::Mat / CV_8UC3（经 screen_capture.h 也已传递引入，显式写明）
+#include "CV/capture/screenshot/screenshot.h" // 全仓 agent 目录内唯一 CV 头引用点
+#include <opencv2/core.hpp>                   // cv::Mat / CV_8UC3（经 screenshot.h 也已传递引入）
 #endif
 
 namespace AI::agent {
@@ -64,62 +63,35 @@ namespace AI::agent {
         };
 
 #ifdef _WIN32
-        // 规避 start() 竞态的抓帧参数：
-        //   单次尝试最多 kPollTimes × kPollWait = 300ms 轮询，start() 返回后先等一帧再判空；
-        //   kAttempts 次全新实例重试 —— ScreenCapture 的 init 失败不可重入（m_is_init 不清），
-        //   每次新建实例可绕开该限制。
-        constexpr int kPollTimes = 12;
-        constexpr std::chrono::milliseconds kPollWait{25};
-        constexpr int kAttempts = 3;
-
-        // Windows 默认屏幕抓取：委托 CV::capture::ScreenCapture
+        // Windows 默认屏幕抓取：直接调新截图 API 同步取帧，不轮询、不规避 start() 竞态。
         ScreenImage grab_with_cv() noexcept {
-            std::string last_error = "屏幕抓取未开始";
             try {
-                for (int attempt = 1; attempt <= kAttempts; ++attempt) {
-                    CV::capture::ScreenCapture cap;
-                    cap.init(0, 30, false); // show=false：感知层不弹预览窗
-                    if (!cap.start()) {
-                        last_error = "第 " + std::to_string(attempt) + " 次尝试 start() 失败";
-                        continue;
-                    }
-
-                    // start() 后短暂等待再取图：CV 手册登记的竞态会让捕获线程立刻退出，
-                    // 此时 get_image() 恒空，只能靠轮询超时发现并重试
-                    cv::Mat frame;
-                    for (int i = 0; i < kPollTimes; ++i) {
-                        frame = cap.get_image();
-                        if (!frame.empty()) {
-                            break;
-                        }
-                        std::this_thread::sleep_for(kPollWait);
-                    }
-                    cap.stop();
-
-                    if (frame.empty()) {
-                        last_error = "第 " + std::to_string(attempt) + " 次尝试 300ms 内无画面帧";
-                        continue;
-                    }
-                    if (frame.type() != CV_8UC3) {
-                        // 期望 DXGI 路径输出 CV_8UC3；其他通道布局不在本适配器契约内
-                        return fail_image("画面帧类型异常（type=" + std::to_string(frame.type()) +
-                                          "），期望 CV_8UC3");
-                    }
-                    if (!frame.isContinuous()) {
-                        frame = frame.clone();
-                    }
-
-                    ScreenImage r;
-                    r.ok = true;
-                    r.width = frame.cols;
-                    r.height = frame.rows;
-                    const std::size_t bytes =
-                        static_cast<std::size_t>(frame.cols) * static_cast<std::size_t>(frame.rows) * 3u;
-                    r.bgr.resize(bytes);
-                    std::memcpy(r.bgr.data(), frame.data, bytes);
-                    return r;
+                CV::capture::screenshot::capture_request request;
+                request.scheme = CV::capture::screenshot::capture_scheme::gdi;
+                request.scope = CV::capture::screenshot::capture_scope::full();
+                const auto captured = CV::capture::screenshot::grab_screenshot(request);
+                if (!captured.ok()) {
+                    return fail_image("屏幕抓取失败: " + captured.error_string());
                 }
-                return fail_image(last_error + "（已重试 " + std::to_string(kAttempts) + " 次全新实例）");
+                const cv::Mat& frame = captured.value();
+                if (frame.empty()) {
+                    return fail_image("屏幕抓取返回空画面帧");
+                }
+                if (frame.type() != CV_8UC3) {
+                    return fail_image("画面帧类型异常（type=" + std::to_string(frame.type()) +
+                                      "），期望 CV_8UC3");
+                }
+                cv::Mat continuous = frame.isContinuous() ? frame : frame.clone();
+                ScreenImage r;
+                r.ok = true;
+                r.width = continuous.cols;
+                r.height = continuous.rows;
+                const std::size_t bytes =
+                    static_cast<std::size_t>(continuous.cols) *
+                    static_cast<std::size_t>(continuous.rows) * 3u;
+                r.bgr.resize(bytes);
+                std::memcpy(r.bgr.data(), continuous.data, bytes);
+                return r;
             } catch (const std::exception& e) {
                 return fail_image(std::string("屏幕抓取异常: ") + e.what());
             } catch (...) {
@@ -133,11 +105,12 @@ namespace AI::agent {
             ScreenImage grab() noexcept override { return grab_with_cv(); }
         };
 #else
-        // 非 Windows：CV 模块的 ScreenCapture 仅在 Windows 可用，这里提供恒失败降级实现
+        // 非 Windows：CV 截图 API 在平台软失败路径下恒返回 unsupported，
+        // 这里提供恒失败降级实现，不引 X11。
         class unsupported_screen_grabber final : public screen_grabber {
         public:
             ScreenImage grab() noexcept override {
-                return fail_image("屏幕抓取仅支持 Windows（默认适配器依赖 CV::capture::ScreenCapture）");
+                return fail_image("屏幕抓取仅支持 Windows（当前构建为非 WIN32，截图 API 软失败）");
             }
         };
 #endif

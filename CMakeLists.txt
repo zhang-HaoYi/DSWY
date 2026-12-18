@@ -159,6 +159,7 @@ set(_MYLIB_UMBRELLA_SUBTARGETS
     mylib_ai_network    mylib_ai_network_gpu
     mylib_ai_tool       mylib_ai_agent
     mylib_CV        mylib_rhi       mylib_rhi_dx12      mylib_rhi_opengl
+    mylib_cv_screenshot    mylib_rhi_hook    mylib_cv_screenshot_hook
     mylib_engine
     mylib_UI        mylib_ui_sdl2   mylib_ui_rhi        mylib_ui_core
     mylib_ui_terminal

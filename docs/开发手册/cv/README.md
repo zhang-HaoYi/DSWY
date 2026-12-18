@@ -12,7 +12,7 @@ CV 分支解决以下几件事：
 2. **帧率提升**：Farneback 光流（CPU）与块匹配光流（GPU）驱动的中间帧插值，含场景切换检测与快速运动回退（`interpolation/`、`gpu/`）。
 3. **以图搜图**：aHash/dHash/pHash/颜色直方图四种感知哈希 + 汉明距离检索 + 二进制持久化数据库与 JSON 素材库（`hash/`）。
 4. **特征与分割**：ORB 特征检测/描述/匹配（BF、Good、FLANN-LSH）与 Felzenszwalb 图像分割（`algo/`）。
-5. **图像采集**：单目 / 双目 / 深度相机（单目与双目走 USB 后端候选 + 实测帧率验收 + 兜底回退；深度相机走 Intel RealSense SDK 四路硬件同步流，深度直出公制米）、Windows 屏幕捕获（DXGI Desktop Duplication）、窗口枚举（`camera/`、`capture/`）。
+5. **图像采集**：单目 / 双目 / 深度相机（单目与双目走 USB 后端候选 + 实测帧率验收 + 兜底回退；深度相机走 Intel RealSense SDK 四路硬件同步流，深度直出公制米）、系统截图（GDI / GDI+ / BitBlt 三方案、scheme 统一 API、全屏/指定窗口抓取）、窗口枚举（`camera/`、`capture/`）。
 6. **深度伪彩渲染**：深度图 → 伪彩图的百分位裁剪（1%/99%）+ 固定量程钳制 + 近暖远冷色表 + 无效像素置黑，并把本次实际使用的区间交回调用方（`camera/depth_colormap.h`，header-only）。
 7. **辅助能力**：不依赖 highgui 的 stb_image 读写、基于 OpenCV 绘图原语的轻量图表（`io/`、`plot/`）、图像容器 concept 与 RHI 零拷贝桥接（`concepts/`）。
 
@@ -66,7 +66,10 @@ CV 分支解决以下几件事：
 | `include/CV/camera/realsense_camera.h` | camera | `RealSenseCamera`：Intel RealSense 四路硬件同步流 + `enumerate_realsense_devices` |
 | `include/CV/camera/depth_colormap.h` | camera | 深度图 → 伪彩图：百分位裁剪 + 固定量程钳制 + 近暖远冷 + 无效置黑（header-only） |
 | `include/CV/capture/com_ptr.h` | capture | RAII COM 指针（仅 `_WIN32`） |
-| `include/CV/capture/screen_capture.h` | capture | `ScreenCapture`：DXGI Desktop Duplication（仅 `_WIN32`） |
+| `include/CV/capture/screen_capture.h` | capture（历史页） | 旧 `ScreenCapture` 手册历史留档；源码头已删除，仅手册 `capture/screen_capture.md` 保留作历史参考 |
+| `include/CV/capture/screenshot/screenshot_scheme.h` | capture/screenshot | `capture_scheme` 六值枚举与 `capture_scope` 抓取范围 |
+| `include/CV/capture/screenshot/screenshot.h` | capture/screenshot | 统一截图 API `grab_screenshot` / `grab_screenshot_async` / `strategy_registry` |
+| `include/CV/capture/screenshot_hook/screenshot_hook.h` | capture/screenshot_hook | 联合聚合统一入口：六 scheme 切换 + `grab_screenshot_with_context` + context 注入槽 |
 | `include/CV/capture/window_manager.h` | capture | `WindowManager` 静态窗口枚举/查找（Win32） |
 | `include/CV/gpu/compute_shaders.h` | gpu | 着色器门面：`gpu_backend_type` 枚举 + 11 个后端选择器 |
 | `include/CV/gpu/gpu_backend_decl.h` | gpu | `GpuBackend`/`ComputeManager` 声明（库模式） |
@@ -103,7 +106,11 @@ CV 分支解决以下几件事：
 | `src/CV/camera/stereo_camera.cpp` | camera/stereo_camera.md | 双目初始化、深度线程、GPU/CPU 深度管线、标定换算 |
 | `src/CV/camera/realsense_camera.cpp` | camera/realsense_camera.md | RealSense 实装 TU（找到 `realsense2` 时编入） |
 | `src/CV/camera/realsense_camera_stub.cpp` | camera/realsense_camera.md | RealSense 降级 TU（未找到 `realsense2` 时编入） |
-| `src/CV/capture/screen_capture.cpp` | capture/screen_capture.md | DXGI 捕获实现（整文件包在 `#ifdef _WIN32`） |
+| `src/CV/capture/screen_capture.cpp` | capture/screen_capture.md（历史页） | 旧 DXGI 捕获实现已删除，手册历史页保留，源码不再引用 |
+| `src/CV/capture/screenshot/screenshot_scheme.cpp` | capture/screenshot.md | 六值枚举字符串与注册表键映射 |
+| `src/CV/capture/screenshot/screenshot_windows.cpp` | capture/screenshot.md | GDI / GDI+ / BitBlt 三方案实现（仅 `_WIN32`） |
+| `src/CV/capture/screenshot/screenshot_unsupported.cpp` | capture/screenshot.md | 非 WIN32 软失败实现（不引 X11） |
+| `src/CV/capture/screenshot_hook/screenshot_hook.cpp` | capture/screenshot_hook.md | 联合聚合入口：rhi 三值覆盖工厂 + context 注入 + 软失败门控 |
 | `src/CV/gpu/gpu_backend.cpp` | gpu/gpu_backend.md | GL/DX12 两后端全部 impl、缓存、tile、push constants |
 
 以下模块**无配套 .cpp**（header-only，手册内注明）：`error.h`、`concepts/*` 全部、`scaling/scaling_config.h`、`scaling/image_scaling.h` 模板层（Mat 层在 cpp）、`interpolation/interpolation_config.h`、`interpolation/scene_change_detect.h`、`hash/hash_types.h`、`hash/hash_utils.h`、`hash/image_hash.h`、`camera/camera_base.h`、`camera/camera_backend_utils.h`、`camera/rgb_camera.h`、`camera/depth_colormap.h`、`capture/com_ptr.h`、`capture/window_manager.h`、`gpu/compute_shaders.h`、`gpu/gpu.h`、`gpu/gpu_backend_decl.h`、`gpu/shaders/*` 全部 10 本。其中 `gpu/gpu_backend.h` 的 header-only 分支内联了 `ComputeManager`，声明的库实现由 `gpu_backend_decl.h` + `gpu_backend.cpp` 承担。
@@ -142,7 +149,9 @@ CV 分支解决以下几件事：
 | [camera/realsense_camera.md](./camera/realsense_camera.md) | `RealSenseCamera` + 四路流与对齐 |
 | [camera/depth_colormap.md](./camera/depth_colormap.md) | 深度伪彩渲染：百分位裁剪 + 近暖远冷 |
 | [capture/com_ptr.md](./capture/com_ptr.md) | `ComPtr` |
-| [capture/screen_capture.md](./capture/screen_capture.md) | `ScreenCapture` |
+| [capture/screen_capture.md](./capture/screen_capture.md) | 旧 `ScreenCapture`（历史页，源码已删，仅作参考） |
+| [capture/screenshot.md](./capture/screenshot.md) | 系统截图统一 API（GDI / GDI+ / BitBlt、scheme、全屏/窗口抓取） |
+| [capture/screenshot_hook.md](./capture/screenshot_hook.md) | 联合聚合统一入口（六 scheme 切换、rhi present 抓帧、context 注入） |
 | [capture/window_manager.md](./capture/window_manager.md) | `WindowManager` |
 | [gpu/compute_shaders.md](./gpu/compute_shaders.md) | 后端枚举与着色器选择器 |
 | [gpu/gpu_backend_decl.md](./gpu/gpu_backend_decl.md) | 两各类声明（库模式） |
@@ -200,8 +209,8 @@ include/CV/cv.h
 #include "CV/camera/stereo_camera.h"     // cv.h 未含 stereo_camera.h，用双目需单独引入
 #include "CV/camera/realsense_camera.h"  // cv.h 未含 realsense_camera.h，用 RealSense 需单独引入
 #include "CV/camera/depth_colormap.h"    // cv.h 未含 depth_colormap.h，做深度伪彩需单独引入（header-only）
-#include "CV/capture/screen_capture.h"   // 屏幕捕获（Windows）
-#include "CV/capture/window_manager.h"   // 窗口枚举（Windows）
+#include "CV/capture/screenshot/screenshot.h"  // 系统截图统一 API（GDI/GDI+/BitBlt，scheme 驱动）
+#include "CV/capture/window_manager.h"         // 窗口枚举（Windows）
 ```
 
 ## 4. 公共约定
@@ -220,7 +229,7 @@ include/CV/cv.h
 | CUDA 设备数 | `include/CV/cv.h` | `CV::cuda_device_count()` 当前恒返回 `0`（未接入 CUDA） |
 | UID | `include/id/uid.hpp` | `uid::UID`，`hash` 模块的条目主键；持久化时按 `long long` 落盘 |
 | RHI | `include/rhi/*` | GPU 后端与零拷贝桥接的底座；`rhi::buffer`、`rhi::texture`、`rhi::compute_shader_dispatcher`、`rhi::backend_registry` |
-| 平台隔离 | 各头文件 | `capture/com_ptr.h`、`capture/screen_capture.*`、`camera` 的 MF 预筛、`gpu` 的 DX12 路径全部包在 `#ifdef _WIN32`；非 Windows 下这些接口不存在或空实现 |
+| 平台隔离 | 各头文件 | `capture/com_ptr.h`、`capture/screenshot/screenshot_windows.cpp`、`camera` 的 MF 预筛、`gpu` 的 DX12 路径全部包在 `_WIN32` 门禁；非 WIN32 编入 `screenshot_unsupported.cpp`（接口存在、返回 unsupported、不引 X11） |
 | GPU 着色器常量约定 | `include/CV/gpu/shaders/*` | GLSL uniform 命名 `push_constant_1_N`，全 int（float 以 uint32 位表示），N 与 HLSL cbuffer b0 字段顺序严格一致，GL/DX12 共用同一套 `make_xxx_push_constants` |
 
 ## 5. 最小开始
@@ -394,7 +403,9 @@ int main() {
 | 深度相机 RealSense | camera | `CV::RealSenseCamera`、`CV::enumerate_realsense_devices` | [camera/realsense_camera.md](./camera/realsense_camera.md) |
 | 枚举相机 | camera | `CV::enumerate_cameras` | [camera/camera_base.md](./camera/camera_base.md) |
 | 深度伪彩渲染 | camera | `CV::depth_to_colormap`、`CV::depth_range_percentile` | [camera/depth_colormap.md](./camera/depth_colormap.md) |
-| 屏幕捕获 | capture | `CV::capture::ScreenCapture` | [capture/screen_capture.md](./capture/screen_capture.md) |
+| 系统截图（GDI/GDI+/BitBlt） | capture/screenshot | `CV::capture::screenshot::grab_screenshot` | [capture/screenshot.md](./capture/screenshot.md) |
+| 联合截图（六 scheme 切换） | capture/screenshot_hook | `CV::capture::screenshot_hook::grab_screenshot` / `grab_screenshot_with_context` | [capture/screenshot_hook.md](./capture/screenshot_hook.md) |
+| 屏幕捕获（旧，已删实现） | capture | `CV::capture::ScreenCapture` | [capture/screen_capture.md](./capture/screen_capture.md)（历史页） |
 | 窗口查找 | capture | `CV::capture::WindowManager` | [capture/window_manager.md](./capture/window_manager.md) |
 | GPU 加速放大/锐化/插帧 | gpu | `CV::gpu::initialize` + `upscale`/`cas_sharpen`/`interpolate_frames` | [gpu/gpu.md](./gpu/gpu.md)、[gpu/gpu_backend.md](./gpu/gpu_backend.md) |
 | GPU 光流（中间表示，非公开入口） | gpu | `GpuBackend::compute_optical_flow` | [gpu/gpu_backend.md](./gpu/gpu_backend.md) §4.4 |
@@ -413,22 +424,27 @@ mylib_CV (STATIC)
 ├── file::path           （include/file/path.hpp，hash 落盘定位可执行目录）
 ├── id::uid              （include/id/uid.hpp，hash 主键）
 ├── runtime::memory      （buffer_pool.hpp，StereoCamera 中间缓冲池）
+├── mylib_cv_screenshot （独立 STATIC 库：GDI/GDI+/BitBlt 系统截图，显式链 runtime/runtime_memory/runtime_registry）
+├── mylib_rhi_hook （T2 独立 STATIC 库：present 抓帧钩子，显式链 runtime/runtime_memory/runtime_registry）
+├── mylib_cv_screenshot_hook （T3 联合聚合 STATIC 库：聚合 cv_screenshot + rhi_hook + runtime 三库，覆盖 rhi 三值工厂）
 ├── stb_image / stb_image_write （include/stb_image.h，仅 io/stb_image.cpp 展开实现）
-└── Windows 系统库：d3d11、dxgi、mfplat、mfuuid、mf
+└── Windows 系统库：d3d11、dxgi、mfplat、mfuuid、mf、gdiplus、user32、gdi32
 ```
 
 | 平台 | 模块 | 实现方式 / 限制 |
 |---|---|---|
+| Windows | capture 系统截图 | `mylib_cv_screenshot`：GDI/GDI+/BitBlt 三方案 + scheme 统一 API；全屏/指定窗口抓取，窗口路径 PrintWindow/窗口 DC 直取（黑屏软失败） |
+| Windows | capture 联合截图 | `mylib_cv_screenshot_hook`：同一 API 六 scheme 切换，dx12/opengl/vk 经 rhi present 钩子抓帧转 BGR；关闭态 rhi 三值软失败 |
 | Windows | camera 枚举 | MF 预筛（`MFEnumDeviceSources`）+ DSHOW 优先 + CAP_ANY 兜底；`enumerate_cameras` 单索引 3s 超时保险 |
 | Windows | camera 打开 | MSMF 提速：`_putenv("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS=0")`，须在任何 `VideoCapture` 前 |
 | Windows | camera RealSense | 四路流（彩色 BGR8 / 深度 Z16 / IR1 Y8 / IR2 Y8）走 librealsense2。`realsense2` 是 **SHARED** 库，`realsense2.dll` 需随 exe 部署（本仓库 vcpkg AppLocal 已生效）。需 USB3 才可能四路同开 640×480@30 |
 | 全平台 | camera RealSense | 无平台分支，SDK 支持处即可用；未找到 SDK 时 `src/CV/CMakeLists.txt` 自动降级为 `realsense_camera_stub.cpp`，消费方无需 `#if`。真机行为（四路协商、align 后 IR 帧是否保留、depth_scale 实测值）已于 2026-12-05 在 D435i（序列号 109622072395，固件 5.15.1）实测通过，见 [camera/realsense_camera.md](./camera/realsense_camera.md) §8 |
 | 全平台 | camera 深度单位 | 双目默认内置 HBVCAM-W2280U3-2 V22 规格推算的**名义标定**（非实测），默认输出公制米；生产前须实测覆盖。米制值域无上界，伪彩需百分位裁剪（`include/CV/camera/depth_colormap.h`，见 [camera/depth_colormap.md](./camera/depth_colormap.md)） |
-| Windows | capture | DXGI Desktop Duplication 屏幕捕获；`WindowManager` 依赖 Win32 `EnumWindows`/`FindWindowA`（头文件无条件 include `<windows.h>`） |
+| Windows | capture（旧） | 旧 DXGI Desktop Duplication 实现已删除；`WindowManager` 仍依赖 Win32 `EnumWindows`/`FindWindowA`（头文件无条件 include `<windows.h>`） |
 | Windows | gpu | DX12 优先（`select_backend`），`TypedUAVLoadAdditionalFormats` 不支持时金字塔层数强制为 1、遮挡混合与中值批跳过 |
 | Windows | highgui 窗口标题 | 中文标题须先 UTF-8→ACP 转码（`CreateWindowA` 按 CP_ACP 解释），见 §5 易错点 |
 | Linux/macOS | camera | 后端候选仅 `CAP_ANY`；无 MF 预筛（`count_video_inputs_win_mf()` 返回 0，不收缩探测上界） |
-| Linux/macOS | capture | `com_ptr.h`、`screen_capture.cpp` 整体被 `#ifdef _WIN32` 排除；`window_manager.h` 无平台保护，在非 Windows 下不可编译 |
+| Linux/macOS | capture | `com_ptr.h` 整体被 `#ifdef _WIN32` 排除；`screenshot_unsupported.cpp` 提供接口软失败（不引 X11）；`window_manager.h` 无平台保护，在非 Windows 下不可编译 |
 | Linux/macOS | gpu | 仅 OpenGL 后端可用（`is_dx12_available()` 恒 false）；`occlusion_aware` 被 GL 路径忽略 |
 | 全平台 | plot | Hershey 字体不支持非 ASCII，中文标题/标签被忽略或以序号代替（带警告） |
 | 全平台 | hash | 无平台分支；`color_hist_hash` 的位打包方式在 64 位内循环写入（实现细节见其手册） |

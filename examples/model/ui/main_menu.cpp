@@ -61,7 +61,7 @@ int run_tui_session() {
         menu.set_subtitle("选择操作");
 
         menu.add_item(ui::menu_item(1, "训练", "进入 YOLOv8 训练工具（18 项配置菜单）"));
-        menu.add_item(ui::menu_item(2, "推理", "进入实时推理工具（9 项配置菜单 + V1/V2/V3 引擎）"));
+        menu.add_item(ui::menu_item(2, "推理", "进入实时推理工具（11 项配置菜单 + V1/V2/V3 引擎）"));
         menu.add_item(ui::menu_item(3, "命令行",
             "执行一次性命令（--help / --train / --run / --list-models / --list-datasets / --config）"));
         menu.add_item(ui::menu_item(0, "退出", "结束程序"));

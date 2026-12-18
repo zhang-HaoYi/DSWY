@@ -149,9 +149,15 @@ namespace app {
 // V3 ⇒ run_v3_demo（RunAppConfig → V3DemoOptions，设备/精度一并传下去）。
 // 主菜单回到 V1/V2 原形态（1 开始推理 / 2 配置参数 / 0 退出），引擎三选在配置项里。
 void start_inference(RunAppConfig& app_cfg) {
+    // 运行期统一互斥校验（与 UI/CLI 同口径）：三源并存拒绝启动
+    const auto mutex = validate_mutex(app_cfg);
+    if (!mutex.ok()) {
+        LOG_ERROR("[菜单] 输入源互斥校验失败，拒绝推理: {}", mutex.message());
+        return;
+    }
     if (app_cfg.engine == DemoEngine::V3) {
-        // C13 视频输入源已接入 V3 分支（三处取帧点 + 播放节拍 + 等比缩放，见
-        // run_v3_demo）；视频模式与相机互斥在输入源打开处落地（二选一）。
+        // 三源（视频/截图流/相机）已接入 V3 分支（三处取帧点 + 播放节拍 + 等比缩放，
+        // 见 run_v3_demo）；互斥在输入源打开处与上方法同口径落地。
         LOG_INFO("[菜单] 开始推理：引擎=V3（v3 编译执行；设备={}，混合精度={}）",
                  device_to_string(app_cfg.gpu_backend),
                  app_cfg.mixed_precision ? "fp16" : "fp32");

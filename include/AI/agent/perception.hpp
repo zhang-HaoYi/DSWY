@@ -56,7 +56,8 @@ namespace AI::agent {
     /// 屏幕抓取接口（纯抽象，宿主可注入替换）
     ///
     /// 失败语义：返回 ok=false 且 error 非空，绝不抛异常。
-    /// 默认实现在 Windows 上委托 CV::capture::ScreenCapture，其余平台返回空 + error。
+    /// 默认实现在 Windows 上经 CV::capture::screenshot 的 grab_screenshot 抓帧，
+    /// 其余平台返回空 + error（新 API 见 include/CV/capture/screenshot/screenshot.h）。
     class screen_grabber {
     public:
         virtual ~screen_grabber() = default;
@@ -78,8 +79,8 @@ namespace AI::agent {
     };
 
     /// 默认屏幕抓取适配器工厂（实现在 src/AI/agent/perception_cv.cpp）
-    /// Windows：每次调用新建 CV::capture::ScreenCapture 实例并规避其 start() 竞态；
-    /// 非 Windows：返回一个恒失败（空 + error 文本）的实现。
+    /// Windows：每次调用直接 grab_screenshot(gdi, full()) 同步取一帧，
+    /// 不再轮询、无 start() 竞态；非 Windows：返回一个恒失败（空 + error 文本）的实现。
     std::shared_ptr<screen_grabber> make_default_screen_grabber();
 
     /// 默认前台窗口适配器工厂（实现在 src/AI/agent/perception_cv.cpp）

@@ -16,10 +16,16 @@
 #include <vector>
 
 #include "AI/neural_network/inference/infer_rev.h"
+#include "CV/capture/screenshot/screenshot_scheme.h"
+#include "mylib/result.hpp"
 
 namespace app {
 
 using AI::neural_network::inference::InferRev;
+// 截图 scheme / 窗口句柄类型在本 demo 内沿用 CV 侧定义（唯一事实源），
+// 不另造平行枚举；to_string / parse_scheme 也直接复用其实现。
+using CV::capture::screenshot::capture_scheme;
+using CV::capture::screenshot::window_handle;
 
 // letterbox 画布边长（与训练侧 DatasetConfig.img_size=640 一致；原 run 侧
 // 文件级常量 k_input_size，按命名规范改为 kInputSize 并上移公共头）
@@ -147,6 +153,16 @@ struct RunAppConfig {
     // C13 反向互斥提示：用户在配置菜单显式选择过相机后，视频项显示锁定提示
     //（与 video_path 的视频模式锁定互为反向；切换动作在视频子菜单内显式解除）
     bool camera_chosen = false;
+    // 实时截图流输入源：与视频/相机三者互斥。scheme 六值（gdi/gdi_plus/bitblt/
+    // dx12/opengl/vulkan）沿用库侧 capture_scheme；窗口句柄来自窗口枚举后的
+    // WindowInfo.hwnd 或 CLI 标题查找结果，标题仅作回显/查找用。
+    capture_scheme screenshot_scheme = capture_scheme::gdi;
+    window_handle screenshot_window_handle = nullptr;
+    std::string screenshot_window_title;
+    // 显式选择过截图流的标记。缺省为相机路径（camera_chosen=false 且 video_path 空），
+    // 输入源统一由 input_source() 从其三源标记推导；互斥动作由 select_input_source()
+    // 统一设置三个标记，保证 UI/CLI/运行期三处同口径。
+    bool screenshot_chosen = false;
 };
 
 // ==================== V3 演示选项 ====================
@@ -158,6 +174,8 @@ struct V3DemoOptions {
     std::string image;
     // 相机（菜单路径 = 真 demo）：打开真实摄像机 + imshow 实时显示，ESC 退出；
     // 相机不可用 => 告警 + 回退合成/图片输入（无实时画面），本次跑 kDemoV3FallbackFrames 帧
+    // 相机显式标记：V3DemoOptions 侧用 use_camera 表达（缺省 false 表示合成输入，
+    // 菜单路径由 v3_options_from_config 按 input_source 结果显式置位）。
     bool use_camera = false;
     int camera_index = 0;
     CameraKind camera_kind = CameraKind::Rgb;
@@ -173,6 +191,14 @@ struct V3DemoOptions {
     std::string npy_input;
     // C13 视频输入模式：与相机互斥的第三种输入源（非空 = 播放该视频文件）
     std::string video_path;
+    // 实时截图流：与视频/相机三者互斥；由 v3_options_from_config 从 RunAppConfig
+    // 映射而来，字段语义与 RunAppConfig 同名成员一致。
+    capture_scheme screenshot_scheme = capture_scheme::gdi;
+    window_handle screenshot_window_handle = nullptr;
+    std::string screenshot_window_title;
+    bool screenshot_chosen = false;
+    // 相机侧字段 use_camera 见上：true = 打开真实相机 + 实时显示；视频/截图流
+    // 模式由 v3_options_from_config 按 input_source 结果置 false（三源互斥）。
 };
 
 // ==================== 公共辅助声明 ====================
@@ -195,5 +221,35 @@ const char* demo_engine_name(DemoEngine e);
 InferRev demo_engine_to_infer_rev(DemoEngine e);
 /// 训练引擎名（训练子菜单状态行 / 配置菜单当前值 / 日志）
 const char* demo_train_engine_name(DemoTrainEngine e);
+
+// ==================== 输入源互斥统一辅助 ====================
+
+// 三源统一判定：视频 / 截图流 / 相机。UI 状态行与禁用项、CLI 校验、运行期
+// 打开块三处共用此推导，不再各写各的（用户裁定：保留字段组合、不做单一枚举
+// 替换配置结构，只在判定面收敛）。
+enum class ModelInputSource {
+    camera,
+    video,
+    screenshot,
+};
+
+/// 由 RunAppConfig 的字段组合推导当前输入源。
+/// 优先级：显式截图 > 视频路径 > 相机（缺省都是相机）。
+ModelInputSource input_source(const RunAppConfig& cfg);
+/// 由 V3DemoOptions 的字段组合推导当前输入源（口径与 RunAppConfig 一致）。
+ModelInputSource input_source(const V3DemoOptions& opt);
+/// 多源并存校验：三者同时有任两项生效即返回 invalid_argument 且写明冲突组合。
+mylib::result<void> validate_mutex(const RunAppConfig& cfg);
+mylib::result<void> validate_mutex(const V3DemoOptions& opt);
+
+/// 把配置结构切到指定输入源：清除另两源字段，设置本源生效标记。
+/// 供 TUI 三个子菜单共用，保证 UI 动作与运行期判定同口径。
+void select_input_source(RunAppConfig& cfg, ModelInputSource source);
+/// 输入源名（状态行 / CLI 摘要 / 日志，三态）
+const char* model_input_source_name(ModelInputSource source);
+/// 截图 scheme 名（复用库侧 to_string，空指针安全）
+const char* screenshot_scheme_name(capture_scheme scheme);
+/// 由字符串解析截图 scheme（复用库侧 parse_scheme，未知返回 false）
+bool parse_screenshot_scheme(const std::string& name, capture_scheme& out_scheme);
 
 }  // namespace app

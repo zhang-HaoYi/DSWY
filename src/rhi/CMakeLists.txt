@@ -30,6 +30,14 @@ if(WIN32)
     target_link_libraries(mylib_rhi PUBLIC d3d12 dxgi dxguid)
 endif()
 
+# ------------------------------------------------------------------------------
+# T2：rhi 图形 API present 钩子（独立子库，显式 mylib_ 前缀，C1/C16）
+# ------------------------------------------------------------------------------
+# 见 include/rhi/hook/ 与 src/rhi/hook/；CMake 依赖只指向 runtime 三库与 rhi，
+# 绝不出现 CV / OpenCV 字样（C6 依赖单向）。本目标由 src/rhi/CMakeLists.txt
+# 的 add_subdirectory(hook) 创建，配置阶段即存在，供上层聚合库链接。
+add_subdirectory(hook)
+
 # WebUI 模块
 option(BUILD_WEBUI "Build WebUI module" ON)
 

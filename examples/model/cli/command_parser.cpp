@@ -15,6 +15,7 @@
 #include "cli/command_parser.h"
 
 #include "app_config.h"
+#include "CV/capture/window_manager.h"
 #include "run/run_common.h"
 #include "run/start_inference.h"
 #include "train/start_training.h"
@@ -80,6 +81,36 @@ bool parse_float_str(const std::string& s, float& out) {
 bool has_suffix_ci(const std::string& s, const std::string& suffix) {
     if (s.size() < suffix.size()) return false;
     return to_lower_copy(s.substr(s.size() - suffix.size())) == to_lower_copy(suffix);
+}
+
+// 截图流的 scheme 解析委托给 app_config 的统一 helper（库侧 parse_scheme），
+// 错误文案含六值全集，供 --screenshot-scheme 与 config.run.screenshot_scheme 共用。
+std::string screenshot_scheme_choices() {
+    return "gdi / gdi_plus / bitblt / dx12 / opengl / vulkan";
+}
+
+bool parse_screenshot_scheme_str(const std::string& s, capture_scheme& out) {
+    return parse_screenshot_scheme(s, out);
+}
+
+// 按窗口标题查找目标窗口（CLI 无 TUI 枚举交互）：找到返回 true 并写入句柄，
+// 找不到报错软失败（不静默回退到相机/视频）。
+bool resolve_screenshot_window(const std::string& title,
+                               window_handle& handle, std::string& err) {
+    if (title.empty()) {
+        err = "截图流目标窗口标题不能为空";
+        return false;
+    }
+    // 内部标题为 UTF-8；FindWindowA 按系统 ANSI 代码页匹配窗口标题，
+    // 故查找前统一经 path_utf8_to_acp 转 ACP（与视频路径边界同口径）。
+    const std::string title_acp = path_utf8_to_acp(title);
+    HWND hwnd = CV::capture::WindowManager::find_window_by_title(title_acp);
+    if (!hwnd || !IsWindow(hwnd)) {
+        err = "未找到可截图的窗口标题: " + title;
+        return false;
+    }
+    handle = reinterpret_cast<window_handle>(hwnd);
+    return true;
 }
 
 bool parse_device_str(const std::string& s, GpuBackendType& out) {
@@ -155,8 +186,13 @@ struct CommandPlan {
 };
 
 const char* kMutexMessage =
-    "视频源与相机互斥（C13）：--video / config.run.video 与 --camera / "
-    "config.run.camera 不能同时生效，二选一";
+    "实时截图流、视频源与相机三选一互斥：--screenshot-window / --video / --camera "
+    "（config.run 对应 screenshot_window / video / camera）不能同时生效";
+
+// CLI 互斥报错：具体冲突组合来自统一辅助 validate_mutex，后附三选一选项说明。
+std::string cli_mutex_error(const mylib::result<void>& mutex) {
+    return mutex.message() + std::string("；") + kMutexMessage;
+}
 
 // ==================== 位置参数解析（--train） ====================
 
@@ -377,10 +413,23 @@ bool apply_run_section(const json& section, CommandPlan& plan, std::string& err)
             const int n = v.get<int>();
             if (n < 0) { err = "配置文件 run.camera 索引不能为负数"; return false; }
             plan.run_.camera_index = n;
-            plan.run_.camera_chosen = true;  // 显式配置相机 = 选择相机（C13 互斥面）
+            plan.run_.camera_chosen = true;  // 显式配置相机 = 选择相机（互斥面）
+        } else if (k == "screenshot_window") {
+            if (!v.is_string()) return type_fail();
+            plan.run_.screenshot_window_title = v.get<std::string>();
+            plan.run_.screenshot_chosen = true;  // 显式配置截图流
+        } else if (k == "screenshot_scheme") {
+            if (!v.is_string()) return type_fail();
+            if (!parse_screenshot_scheme_str(v.get<std::string>(),
+                                             plan.run_.screenshot_scheme)) {
+                err = "配置文件 run.screenshot_scheme 取值无效: " + v.get<std::string>() +
+                      "（可用: " + screenshot_scheme_choices() + "）";
+                return false;
+            }
         } else {
             err = "配置文件 run 节未知键: " + k +
-                  "（可用键: model, engine, device, conf, iou, video, camera；见 --help）";
+                  "（可用键: model, engine, device, conf, iou, video, camera, "
+                  "screenshot_window, screenshot_scheme；见 --help）";
             return false;
         }
         if (v.is_string()) {
@@ -456,16 +505,20 @@ bool finalize_train(CommandPlan& plan, std::string& err) {
 }
 
 bool finalize_run(CommandPlan& plan, std::string& err) {
-    if (!plan.run_.video_path.empty() && plan.run_.camera_chosen) {
-        err = kMutexMessage;
-        return false;
-    }
+    // 三源互斥统一经辅助函数判定（UI/CLI/运行期同口径）
+    const auto mutex = validate_mutex(plan.run_);
+    if (!mutex.ok()) { err = cli_mutex_error(mutex); return false; }
     if (!plan.run_.video_path.empty()) {
         std::error_code ec;
         if (!fs::is_regular_file(plan.run_.video_path, ec)) {
             err = "视频文件不存在: " + plan.run_.video_path;
             return false;
         }
+    }
+    if (plan.run_.screenshot_chosen &&
+        !resolve_screenshot_window(plan.run_.screenshot_window_title,
+                                   plan.run_.screenshot_window_handle, err)) {
+        return false;
     }
     if (plan.run_.model_name.empty()) {
         if (plan.run_.engine != DemoEngine::V3) {
@@ -486,10 +539,8 @@ bool finalize_run(CommandPlan& plan, std::string& err) {
 
 /// 单独 --config（不链式命令）的收口校验
 bool finalize_config_standalone(CommandPlan& plan, std::string& err) {
-    if (!plan.run_.video_path.empty() && plan.run_.camera_chosen) {
-        err = kMutexMessage;
-        return false;
-    }
+    const auto mutex = validate_mutex(plan.run_);
+    if (!mutex.ok()) { err = cli_mutex_error(mutex); return false; }
     if (!plan.run_.video_path.empty()) {
         std::error_code ec;
         if (!fs::is_regular_file(plan.run_.video_path, ec)) {
@@ -497,6 +548,8 @@ bool finalize_config_standalone(CommandPlan& plan, std::string& err) {
             return false;
         }
     }
+    // 单独 --config 不实际截图：标题存在性可校验，但句柄解析留到 --run 执行期，
+    // 避免仅为打印摘要就要求目标窗口此刻仍开着。
     return true;
 }
 
@@ -700,9 +753,19 @@ bool parse_run_args(const std::vector<std::string>& rest,
                 return false;
             }
             plan.run_.camera_index = n;
-            plan.run_.camera_chosen = true;   // C13：显式选相机
-            if (!plan.run_.video_path.empty()) {
-                err = kMutexMessage;
+            plan.run_.camera_chosen = true;   // 显式选相机
+        } else if (t == "--screenshot-window") {
+            const std::string* v = value_of("--screenshot-window");
+            if (!v) return false;
+            if (v->empty()) { err = "选项 --screenshot-window 取值不能为空"; return false; }
+            plan.run_.screenshot_window_title = *v;
+            plan.run_.screenshot_chosen = true;  // 显式选截图流，互斥由 finalize_run 统一校验
+        } else if (t == "--screenshot-scheme") {
+            const std::string* v = value_of("--screenshot-scheme");
+            if (!v) return false;
+            if (!parse_screenshot_scheme_str(*v, plan.run_.screenshot_scheme)) {
+                err = "选项 --screenshot-scheme 取值无效: " + *v +
+                      "（可用: " + screenshot_scheme_choices() + "）";
                 return false;
             }
         } else {
@@ -843,13 +906,18 @@ std::vector<std::string> help_lines() {
         "    --device <cpu|opengl|dx12> 计算设备，缺省 cpu",
         "    --conf <0~1>               置信度阈值，缺省 0.25",
         "    --iou <0~1>                NMS IoU 阈值，缺省 0.45",
-        "    --video <路径>             视频文件输入源（C13；与 --camera 互斥）",
-        "    --camera <非负整数>        相机输入源（与 --video 互斥；索引缺省 0）",
-        "  输入源: --video 与 --camera 二选一；都不给 = 相机索引 0（与配置菜单口径一致）。",
-        "          同时给出（含来自 --config 的取值）按参数错误拒绝，退出码 2。",
+        "    --video <路径>             视频文件输入源（三选一；与 --camera/截图流互斥）",
+        "    --camera <非负整数>        相机输入源（三选一；索引缺省 0）",
+        "    --screenshot-window <标题> 实时截图流目标窗口标题（三选一；按标题查找可见窗口，",
+        "                               找不到按参数错误拒绝）",
+        "    --screenshot-scheme <名>   截图函数，缺省 gdi；可取 " +
+            std::string(screenshot_scheme_choices().c_str()),
+        "  输入源: --screenshot-window / --video / --camera 三选一；都不给 = 相机索引 0。",
+        "          同时给出两个及以上（含来自 --config 的取值）按参数错误拒绝，退出码 2。",
         "  示例:",
         "    model --run --model yolov8n-office --video demo.avi",
         "    model --infer --model yolov8n-office --engine v3 --device dx12 --camera 0",
+        "    model --run --model yolov8n-office --screenshot-window 记事本 --screenshot-scheme gdi",
         "    model --run --model yolov8n-office --video a.avi --camera 1（互斥，退出码 2）",
         "",
         "命令 4: --list-models",
@@ -870,7 +938,8 @@ std::vector<std::string> help_lines() {
         "    model --config cfg.json --run       链式: 按配置超参执行推理",
         "  train 节键: model, dataset, epochs, batch_size, learning_rate, weight_decay,",
         "              optimizer, device, engine, checkpoint_dir, vis_dir, val_interval, log_every",
-        "  run 节键:   model, engine, device, conf, iou, video, camera",
+        "  run 节键:   model, engine, device, conf, iou, video, camera,",
+        "              screenshot_window, screenshot_scheme",
         "  配置示例（train_cfg.json）:",
         "    {",
         "      \"train\": { \"model\": \"yolov8n\", \"dataset\": \"4\", \"epochs\": 1,",
@@ -1024,10 +1093,18 @@ int execute(CommandPlan& plan, const CommandWriter& w) {
                 << " 设备=" << device_to_string(plan.run_.gpu_backend)
                 << " 置信度=" << plan.run_.conf_threshold
                 << " IoU=" << plan.run_.iou_threshold;
-            if (!plan.run_.video_path.empty()) {
-                oss << " 输入源=视频 " << path_to_utf8(fs::path(plan.run_.video_path));
-            } else {
-                oss << " 输入源=相机 " << plan.run_.camera_index;
+            switch (input_source(plan.run_)) {
+                case ModelInputSource::screenshot:
+                    oss << " 输入源=实时截图流 " << screenshot_scheme_name(plan.run_.screenshot_scheme)
+                        << " 窗口=" << plan.run_.screenshot_window_title;
+                    break;
+                case ModelInputSource::video:
+                    oss << " 输入源=视频 " << path_to_utf8(fs::path(plan.run_.video_path));
+                    break;
+                case ModelInputSource::camera:
+                default:
+                    oss << " 输入源=相机 " << plan.run_.camera_index;
+                    break;
             }
             w.line(oss.str());
             start_inference(plan.run_);

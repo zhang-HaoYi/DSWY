@@ -150,7 +150,7 @@ namespace app {
 //
 // 用户 2026-11-20 23:30/23:40 人工验收 + 2026-11-21 裁定的 D1-v3 整改（方案 §6 D1 节）：
 //
-// 1) V3 零新增配置项：模型一律取配置面「3. 模型选择」的 app_cfg.model_name（目录名，
+// 1) V3 不另立模型/设备配置项：模型一律取配置面「3. 模型选择」的 app_cfg.model_name（目录名，
 //    res/models/<名>）；入口（ONNX/JSON）由模型目录内是否存在 <名>_config.json 自动判定；
 //    后处理形态（单任务/多任务）从编译后的 plan 自行推导；帧数不再可配（固定 3 帧在途）；
 //    编译预算 = 运行期池核心线程数（v3_demo_thread_budget；同机同池配置下可复现）；不落盘任何候选。
@@ -358,21 +358,28 @@ void v3_print_session_stats(const v3ns::ExecPlan& plan,
 }
 
 // ── RunAppConfig → V3DemoOptions（配置面 → v3 装配参数的唯一映射）──────────
-// D1-v3：V3 不新增任何配置项。模型取「3. 模型选择」的 model_name（目录名，空 ⇒ 日志说明
-// 后用缺省 yolov8n-office）；设备/混合精度取第 6/7 项同一份字段；帧数固定 3 帧在途（菜单
-// 走相机实时直到 ESC：frames=0）；入口/后处理形态/编译预算都不从配置面来（代码判定 / 池核心线程数）。
+// 模型取「3. 模型选择」的 model_name（目录名，空 ⇒ 日志说明后用缺省 yolov8n-office）；
+// 设备/混合精度取第 6/7 项同一份字段；帧数固定 3 帧在途（菜单走相机实时直到 ESC：frames=0）；
+// 入口/后处理形态/编译预算都不从配置面来（代码判定 / 池核心线程数）。
+// 图像获取口三选一（相机/视频/实时截图流）：字段组合原样映射，判定统一走 input_source()；
+// 截图流不新增专属后端，同一 cv::Mat 仍走既有 letterbox→Tensor→submit 链路。
 V3DemoOptions v3_options_from_config(const RunAppConfig& c) {
     V3DemoOptions o;
     o.model = c.model_name;                // 空 ⇒ run_v3_demo 内说明并取缺省
-    o.use_camera = true;                   // 菜单路径 = 真 demo：真实相机 + 实时显示
+    // 菜单缺省是真 demo（真实相机 + 实时显示）；显式选视频/截图流时按三源口径关闭相机标记
+    const ModelInputSource src = input_source(c);
+    o.use_camera = src == ModelInputSource::camera;
     o.camera_index = c.camera_index;
     o.camera_kind = c.camera_kind;
     o.frames = 0;                          // 0 = 相机实时直到 ESC（相机不可用 ⇒ 回退固定帧数）
     o.conf_threshold = c.conf_threshold;   // 与 V1/V2 共用「4. 置信度阈值」
     o.device = c.gpu_backend;              // CPU / RHI-OpenGL / RHI-DX12
     o.mixed_precision = c.mixed_precision; // fp16 = GpuExecOptions::fp16（仅 DX12 生效）
-    o.video_path = c.video_path;           // C13：视频输入源载体（非空 ⇒ V3 走视频
-                                            // 播放臂，与相机互斥，见 run_v3_demo）
+    o.video_path = c.video_path;           // 视频输入源载体（非空 ⇒ 走视频播放臂）
+    o.screenshot_scheme = c.screenshot_scheme;
+    o.screenshot_window_handle = c.screenshot_window_handle;
+    o.screenshot_window_title = c.screenshot_window_title;
+    o.screenshot_chosen = src == ModelInputSource::screenshot;
     return o;
 }
 
@@ -600,7 +607,7 @@ std::vector<v3pp::Detection> v3_decode_det_only(
     return dets;
 }
 
-// ── 后处理形态自动推导（V3 零新增配置项：不再有「单任务/多任务」开关）──────────
+// ── 后处理形态自动推导（不另立单任务/多任务开关，由 plan 推导）──────────
 // 判据（按优先级，逐条打印依据与结论；推导不出 ⇒ 按单任务）：
 //   ① IR tasks[] 声明了 kpt 任务（多任务资产：task 配置带草种表/关键点任务）；
 //   ② plan 暴露的 IR pose 事实（matcher 算出的 kpt_channels / kpt_shape 经 IR

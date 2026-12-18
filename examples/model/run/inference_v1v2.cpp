@@ -72,6 +72,8 @@
 #include "CV/camera/realsense_camera.h"
 #include "CV/camera/rgb_camera.h"
 #include "CV/camera/stereo_camera.h"
+// 实时截图流：统一入口走 hook 聚合库（六 scheme 覆盖工厂）
+#include "CV/capture/screenshot_hook/screenshot_hook.h"
 #include "thread/pool.hpp"
 #include "mylib/result.hpp"
 #include "network/network.hpp"
@@ -1055,13 +1057,23 @@ void run_inference(RunAppConfig& app_cfg) {
     DemoAsyncLayer async_engine(app_cfg.infer_rev, std::move(engine_v1),
                                 std::move(engine_v2), async_opts);
 
-    // 7. 打开输入源（C13）：配置了视频路径则播放视频文件（与相机互斥），否则开相机
+    // 7. 打开输入源：三源互斥统一经 validate_mutex 校验，再按 input_source 分派
+    //（视频 > 截图流 > 相机），与 UI/CLI 同口径
+    {
+        const auto mutex = validate_mutex(app_cfg);
+        if (!mutex.ok()) {
+            LOG_ERROR("输入源互斥校验失败: {}", mutex.message());
+            return;
+        }
+    }
     std::unique_ptr<CV::CameraBase> camera;
     // 深度来源：双目与 RealSense 都挂到这里，框内深度后处理只认这一个指针，
     // 不按相机类型分支（两种相机的深度都是 CV_32FC1 公制米，无效像素 0.0f）
     CV::CameraBase* depth_ptr = nullptr;
     cv::VideoCapture video_cap;
-    const bool video_mode = !app_cfg.video_path.empty();
+    const ModelInputSource source = input_source(app_cfg);
+    const bool video_mode = source == ModelInputSource::video;
+    const bool screenshot_mode = source == ModelInputSource::screenshot;
     double video_fps = 0.0;
     if (video_mode) {
         // C13 视频输入源：打开视频文件循环播放，相机不打开（互斥的运行期落地）。
@@ -1073,6 +1085,16 @@ void run_inference(RunAppConfig& app_cfg) {
         video_fps = video_cap.get(cv::CAP_PROP_FPS);
         LOG_INFO("视频输入源: {}（帧率 {:.2f}，循环播放，ESC 退出）",
                  app_cfg.video_path, video_fps > 0.0 ? video_fps : 25.0);
+    } else if (screenshot_mode) {
+        if (app_cfg.screenshot_window_handle == nullptr ||
+            !IsWindow(reinterpret_cast<HWND>(app_cfg.screenshot_window_handle))) {
+            LOG_ERROR("截图流目标窗口句柄无效（窗口已关闭或未选择）: {}",
+                      app_cfg.screenshot_window_title);
+            return;
+        }
+        LOG_INFO("实时截图流输入源: scheme={} 窗口={}（ESC 退出）",
+                 screenshot_scheme_name(app_cfg.screenshot_scheme),
+                 app_cfg.screenshot_window_title);
     } else if (app_cfg.camera_kind == CameraKind::Stereo) {
         auto stereo = std::make_unique<CV::StereoCamera>();
         if (!stereo->init(app_cfg.camera_index, CV::StereoCamera::stereo_layout::automatic,
@@ -1132,8 +1154,8 @@ void run_inference(RunAppConfig& app_cfg) {
     // namedWindow/imshow/destroyWindow 共用此同一字符串，保证窗口身份键一致
     const std::string win_name =
         win_title_to_ansi("YOLOv8 实时推理 - " + app_cfg.model_name);
-    LOG_INFO("推理循环启动（ESC 退出，异步流水线 queue_depth={}，最新框表模式）...",
-             async_opts.input_queue_depth);
+    LOG_INFO("推理循环启动（ESC 退出，异步流水线 queue_depth={}，最新框表模式，输入源={}）...",
+             async_opts.input_queue_depth, model_input_source_name(source));
     LOG_INFO("运动补偿: {}", app_cfg.motion_compensation ? "开启" : "关闭");
     // [T7] V2 在途层与运动补偿生效面的启动自证（V1 分支不打，改前输出不变）
     if (app_cfg.infer_rev == InferRev::V2) {
@@ -1149,8 +1171,27 @@ void run_inference(RunAppConfig& app_cfg) {
     std::string last_pred_error;             // 失败结果去重日志（防每帧刷屏）
     while (true) {
         cv::Mat frame;
-        if (video_mode) {
-            // C13 视频帧：读到尾先回卷，MSMF 后端回卷不生效时重新打开视频文件
+        if (screenshot_mode) {
+            // 实时截图流：经 hook 聚合库按 scheme 抓目标窗口帧，失败按读帧失败口径
+            //（允许 ESC 退出，不 break 的分支与相机一致）。目标窗口关闭后
+            // IsWindow 失败，抓帧必然失败，同样 30ms 轮询 ESC 不静默换源。
+            if (app_cfg.screenshot_window_handle == nullptr ||
+                !IsWindow(reinterpret_cast<HWND>(app_cfg.screenshot_window_handle))) {
+                if (cv::waitKey(30) == 27) break;
+                continue;
+            }
+            namespace shot = CV::capture::screenshot_hook;
+            const auto r = shot::grab_screenshot(
+                app_cfg.screenshot_scheme,
+                CV::capture::screenshot::capture_scope::for_window(
+                    app_cfg.screenshot_window_handle));
+            if (!r.ok() || r.value().empty()) {
+                if (cv::waitKey(30) == 27) break;
+                continue;
+            }
+            frame = r.value();
+        } else if (video_mode) {
+            // 视频帧：读到尾先回卷，MSMF 后端回卷不生效时重新打开视频文件
             //（路径同 open 边界的 ACP 转码）实现真循环，cv 窗口持续实时刷新
             if (!video_cap.read(frame) || frame.empty()) {
                 video_cap.set(cv::CAP_PROP_POS_FRAMES, 0);
@@ -1239,11 +1280,11 @@ void run_inference(RunAppConfig& app_cfg) {
                             cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 0), 1);
             }
         }
-        // C13 视频帧按比例缩放显示（保持宽高比不畸形；检测框按原图坐标绘制，
+        // 视频/截图流帧按比例缩放显示（保持宽高比不畸形；检测框按原图坐标绘制，
         // 随帧整体缩放不移位），相机路径保持原尺寸显示（与改前一致）
         const cv::Mat* display_frame = &frame;
         cv::Mat scaled_frame;
-        if (video_mode) {
+        if (video_mode || screenshot_mode) {
             const double fit = (std::min)(1.0, (std::min)(1280.0 / frame.cols, 720.0 / frame.rows));
             if (fit < 1.0) {
                 cv::resize(frame, scaled_frame, cv::Size(), fit, fit, cv::INTER_AREA);
@@ -1256,10 +1297,13 @@ void run_inference(RunAppConfig& app_cfg) {
         // 用于退出块给出 Little 检查 L 的真实分母（两臂皆采，库层零改动）。
         async_engine.sample_inflight();
 
-        // C13 视频按自身帧率节拍播放（兼作 ESC 轮询与 cv 窗口刷新）；相机维持原节奏
-        const int key_delay = video_mode
-            ? (video_fps > 1.0 ? static_cast<int>(1000.0 / video_fps + 0.5) : 40)
-            : 1;
+        // 视频按自身帧率节拍播放（兼作 ESC 轮询与 cv 窗口刷新）；截图流固定 40ms；
+        // 相机维持原节奏
+        const int key_delay = screenshot_mode
+            ? 40
+            : (video_mode
+                ? (video_fps > 1.0 ? static_cast<int>(1000.0 / video_fps + 0.5) : 40)
+                : 1);
         if (cv::waitKey(key_delay) == 27) break;   // ESC 退出
     }
     async_engine.stop();

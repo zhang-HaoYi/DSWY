@@ -1,5 +1,5 @@
 // examples/model/app_config.cpp
-// 应用配置与公共辅助实现：资源路径扫描、枚举转字符串、引擎映射。
+// 应用配置与公共辅助实现：资源路径扫描、枚举转字符串、引擎映射、输入源互斥判定。
 // GpuBackendType 与 device_to_string 原本 train/run 两文件各写一份，此处合并为唯一一份。
 
 #include "app_config.h"
@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "CV/capture/screenshot/screenshot_scheme.h"
 #include "message/print.hpp"
 
 namespace app {
@@ -130,6 +131,99 @@ const char* demo_train_engine_name(DemoTrainEngine e) {
         case DemoTrainEngine::V3: return "V3";
         default: return "Unknown";
     }
+}
+
+// ==================== 输入源互斥统一辅助 ====================
+
+// 三源生效标记：显式截图标记 / 视频路径非空 / 相机显式选择（含 use_camera）。
+// 注意：缺省状态下三者全假，input_source 回退到相机，与既有缺省行为一致。
+struct SourceFlags {
+    bool screenshot = false;
+    bool video = false;
+    bool camera = false;
+};
+
+static SourceFlags source_flags(const RunAppConfig& cfg) {
+    // 相机是缺省输入源（两个反向标记皆假）。选相机置 camera_chosen=true；
+    // 选视频置 video_path 非空；选截图置 screenshot_chosen=true。三标记恒最多一真。
+    return SourceFlags{cfg.screenshot_chosen, !cfg.video_path.empty(), cfg.camera_chosen};
+}
+
+static SourceFlags source_flags(const V3DemoOptions& opt) {
+    return SourceFlags{opt.screenshot_chosen, !opt.video_path.empty(), opt.use_camera};
+}
+
+static ModelInputSource derive_source(const SourceFlags& flags) {
+    if (flags.screenshot) return ModelInputSource::screenshot;
+    if (flags.video) return ModelInputSource::video;
+    return ModelInputSource::camera;
+}
+
+static mylib::result<void> check_mutex(const SourceFlags& flags) {
+    const int count = (flags.screenshot ? 1 : 0) + (flags.video ? 1 : 0) +
+                      (flags.camera ? 1 : 0);
+    if (count <= 1) return mylib::result<void>::success();
+    if (flags.screenshot && flags.video && flags.camera) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "截图流、视频源与相机三者互斥，只能选其一");
+    }
+    if (flags.screenshot && flags.video) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "实时截图流与视频源互斥，只能选其一");
+    }
+    if (flags.screenshot && flags.camera) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "实时截图流与相机互斥，只能选其一");
+    }
+    return mylib::result<void>::failure(
+        mylib::error_code::invalid_argument,
+        "视频源与相机互斥，只能选其一");
+}
+
+ModelInputSource input_source(const RunAppConfig& cfg) {
+    return derive_source(source_flags(cfg));
+}
+
+ModelInputSource input_source(const V3DemoOptions& opt) {
+    return derive_source(source_flags(opt));
+}
+
+mylib::result<void> validate_mutex(const RunAppConfig& cfg) {
+    return check_mutex(source_flags(cfg));
+}
+
+mylib::result<void> validate_mutex(const V3DemoOptions& opt) {
+    return check_mutex(source_flags(opt));
+}
+
+void select_input_source(RunAppConfig& cfg, ModelInputSource source) {
+    cfg.screenshot_chosen = source == ModelInputSource::screenshot;
+    cfg.video_path.clear();
+    cfg.camera_chosen = source == ModelInputSource::camera;
+    if (source != ModelInputSource::screenshot) {
+        cfg.screenshot_window_handle = nullptr;
+        cfg.screenshot_window_title.clear();
+    }
+}
+
+const char* model_input_source_name(ModelInputSource source) {
+    switch (source) {
+        case ModelInputSource::camera: return "相机";
+        case ModelInputSource::video: return "视频";
+        case ModelInputSource::screenshot: return "实时截图流";
+        default: return "未知";
+    }
+}
+
+const char* screenshot_scheme_name(capture_scheme scheme) {
+    return CV::capture::screenshot::to_string(scheme);
+}
+
+bool parse_screenshot_scheme(const std::string& name, capture_scheme& out_scheme) {
+    return CV::capture::screenshot::parse_scheme(name.c_str(), out_scheme);
 }
 
 } // namespace app

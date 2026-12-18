@@ -11,7 +11,7 @@ namespace app {
 
 /// 推理子菜单：开始推理 / 配置参数 / 返回（对应原 run 主菜单）
 void run_run_menu(RunAppConfig& app_cfg);
-/// 推理参数配置菜单（9 项 + 返回，与原 yolov8_demo 逐项一致）
+/// 推理参数配置菜单（11 项 + 返回，含相机/视频/实时截图流三源配置）
 void run_config_menu(RunAppConfig& app_cfg);
 
 }  // namespace app

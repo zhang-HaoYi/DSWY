@@ -8,6 +8,9 @@
 # ------------------------------------------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/rhi")
 
+# 子目录测试源（tests/rhi/hook/）相对 CMAKE_CURRENT_SOURCE_DIR 解析：
+# mylib_add_executable 的 SOURCES 是相对路径，显式给出 hook/ 前缀即可。
+
 # ------------------------------------------------------------------------------
 # 聚合构建目标 test_rhi 的目标收集列表（STANDARDS §4.6）
 # ------------------------------------------------------------------------------
@@ -257,6 +260,22 @@ list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_deferred_submit)
 # （走关闭态分支），两态都必须编过 —— 见 tests/rhi/test_rhi_debug_layer.cpp。
 mylib_add_simple_test(test_rhi_debug_layer rhi debug_test)
 list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_debug_layer)
+
+# ------------------------------------------------------------------------------
+# T2：rhi::hook present 抓帧钩子测试（源码在 tests/rhi/hook/ 子分支）
+# ------------------------------------------------------------------------------
+# 门禁：rhi_hook + debug_test，不需要真实 GPU（用例用假 context 覆盖默认透明、
+# 换槽、backend_type 映射、软失败与 runtime 缓冲所有权）。
+# 两态兜底：Debug 构型 RHI_HOOK_ENABLE=1（钩子 API 存在），Release=0（整头为空）；
+# 本测试两态都编得过、都跑。子目录源不能用 mylib_add_simple_test（它按当前目录
+# 找 <target>.cpp），故显式 mylib_add_executable + add_test，并追加到聚合列表。
+mylib_add_executable(
+    NAME test_rhi_hook
+    SOURCES hook/test_rhi_hook.cpp
+    DEPENDS rhi_hook rhi debug_test runtime runtime_memory
+)
+add_test(NAME test_rhi_hook COMMAND test_rhi_hook)
+list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_hook)
 
 # ------------------------------------------------------------------------------
 # 符号面补链（RHI 显式注册改造，2026-10；T3 增 Vulkan 后端）

@@ -21,6 +21,7 @@
 - [11. 范围边界与残余](#11-范围边界与残余)
 - [12. 锚点与用例索引](#12-锚点与用例索引)
 - [13. tests 目标 test_v3_acceptance（迁出的测试职能）](#13-tests-目标-test_v3_acceptance迁出的测试职能)
+- [17. examples/model 推理侧实时截图流输入源（T4，2026-12-18）](#17-examplesmodel-推理侧实时截图流输入源t42026-12-18)
 
 ## 1. 定位、范围与数字口径
 
@@ -79,7 +80,9 @@ run_yolov8 [--v3] [--engine v1|v2|v3] [--model <名>] [--image <路径>] [--fram
 | `--npy-input <路径>` | **T6/T7**：T1 确定性 letterbox 张量（与 python 对拍用；几何仍取 `--image`，**必须与 `--image` 同用**，形状必须与计划输入一致），examples/yolov8_demo/run_yolov8.cpp:4253 / examples/yolov8_demo/run_yolov8.cpp:3578 |
 | `--help` | 打印用法（examples/yolov8_demo/run_yolov8.cpp:4258） |
 
-**D1-v3 删除的开关**（用户 2026-11-21 裁定；给了会 `LOG_ERROR` 并以退出码 2 拒绝，不静默忽略）：
+> **补充（T4，2026-12-18）**：上表为 `run_yolov8`（examples/yolov8_demo）的 V3 CLI 口径；`examples/model` 的推理 CLI（`model --run/--infer`）选项为 `--model/--engine/--device/--conf/--iou/--video/--camera/--screenshot-window/--screenshot-scheme`、配置键 `run.*`（含 `video/camera/screenshot_window/screenshot_scheme`）；输入源 `--screenshot-window`/`--video`/`--camera` 三选一互斥（含来自 `--config` 的取值），两源及以上并存、非法 scheme、找不到窗口标题均按参数错误打印并退出码 2（`--help` 退出码 0）。详见 §17。
+>
+> **D1-v3 删除的开关**（用户 2026-11-21 裁定；给了会 `LOG_ERROR` 并以退出码 2 拒绝，不静默忽略）：
 
 | 旧开关 | 现状 | 替代 |
 |---|---|---|
@@ -96,7 +99,9 @@ run_yolov8 [--v3] [--engine v1|v2|v3] [--model <名>] [--image <路径>] [--fram
 
 无参数启动 `run_yolov8` 进入交互菜单，主菜单为 V1/V2 原形态（1 开始推理 / 2 配置参数 / 0 退出）；V3 是「配置参数 → 9. 推理引擎」的第三个选项（examples/yolov8_demo/run_yolov8.cpp:547 `config_menu`、examples/yolov8_demo/run_yolov8.cpp:4104 `main_menu`）。「开始推理」按引擎分发：V1/V2 ⇒ `run_inference`，V3 ⇒ `run_v3_demo`（examples/yolov8_demo/run_yolov8.cpp:4091 `start_inference`）。
 
-**配置参数菜单 = 9 项**（D1-v3 删掉原第 10–15 项，**V3 不新增任何配置项**）
+**配置参数菜单 = 9 项**（`run_yolov8` / examples/yolov8_demo 口径：D1-v3 删掉原第 10–15 项，**V3 不新增任何配置项**）
+
+> **T4（2026-12-18）更新**：`examples/model` 的推理参数配置菜单为 **11 项**：1–9 项语义同下表，新增 **10. 视频源 (Video Source)** 与 **11. 实时截图流 (Screenshot Stream)**；三源（相机/视频/实时截图流）为 **V1/V2/V3 共用配置面**（「V3 不新增任何配置项」原口径收敛为「V3 不另立模型/设备配置项」：模型取第 3 项、设备取第 6 项、混合精度取第 7 项）；截图流二级配置、六 scheme 与 CLI 见 §17。
 
 | 项 | 取值 | V3 的用法 |
 |---|---|---|
@@ -110,7 +115,7 @@ run_yolov8 [--v3] [--engine v1|v2|v3] [--model <名>] [--image <路径>] [--fram
 | 8 运动补偿 | 开 / 关 | V1 在途层用（V3 无运动补偿，行为见 §11） |
 | 9 推理引擎 | **V1 / V2 / V3** | 三选；V1/V2 映射到 `infer_rev`（库头 `InferRev` 不动），V3 走 v3 编译执行链路 |
 
-★ 『[返回主菜单]』由控件按**显示位置**编号（本菜单显示为 `10.`），**不是配置项**；配置项恒为 1–9。
+★ 『[返回主菜单]』由控件按**显示位置**编号（`run_yolov8` 本菜单显示为 `10.`，配置项恒为 1–9；`examples/model` 11 项菜单显示为 `12.`，配置项恒为 1–11）。
 
 **V3 的四条「无开关」口径**（每条都在启动日志里显式打印依据与结论）
 
@@ -739,4 +744,60 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 - F2 三处不精确：无配置不回退的脚注改为「已实测」；office 证据行与「模型来源」块标注外部 PyTorch 2.9.1 导出，并写明 office-old 是自定义域旧图且两者不同类；「旧文案 grep 0 命中」改为「旧判定分支 0 处 + 新 reason 文本 2 处属新语义」并给命令与命中数；补「能力边界」段。
 - F3 噪音降级：旧模型 ONNX lowering 失败后的回退路径由「2×`LOG_ERROR` + 1×`LOG_WARN`」改为「1×`LOG_WARN`」（V3C1021 与首个未识别节点并入同一行）；回退行为与判定优先级不变，无配置不回退分支复测仍为 3×ERROR + `return false`。
 - 自查：上面两张表（优先级三态、回退两条件）与 examples/model/run/v3_entry_decision.cpp 的 `decide_v3_entry`、examples/model/run/inference_v3_run.cpp 的装配与回退分支逐条一致。
+
+## 17. examples/model 推理侧实时截图流输入源（T4，2026-12-18）
+
+> 模块文件：examples/model/app_config.h（`ModelInputSource` / `input_source()` / `validate_mutex()` / `select_input_source()` / 截图流字段）、examples/model/app_config.cpp（三源互斥统一辅助实现与 scheme 委托）、examples/model/ui/run_menu.cpp（11 项配置菜单 + 实时截图流二级配置界面）、examples/model/cli/command_parser.cpp（`--screenshot-window` / `--screenshot-scheme` 与 `run.screenshot_window` / `run.screenshot_scheme`）、examples/model/run/inference_v3_run.cpp（V3 fetch_frame 截图分支）、examples/model/run/inference_v1v2.cpp（V1/V2 循环取帧截图分支）、examples/model/run/inference_v3_stage.cpp（`v3_options_from_config` 映射）、examples/model/CMakeLists.txt（链 `mylib_cv_screenshot_hook`）
+> 交叉链接：[screenshot.md](../../../cv/capture/screenshot.md)、[screenshot_hook.md](../../../cv/capture/screenshot_hook.md)、[rhi_hook.md](../../../rhi/hook/rhi_hook.md)、§15（examples/model 训练引擎）、§16（examples/model 推理入口判定）
+
+**定位**：examples/model（模型训练/推理交付程序）的推理侧新增第三图像获取口「实时截图流」，与既有「相机」「视频流」三者互斥；复用已完成且通过质量门的 CV/RHI 截图能力（`CV::capture::screenshot_hook::grab_screenshot` 六 scheme + `CV::capture::WindowManager::enum_visible_windows()` 窗口枚举）。图像获取口是 **V1/V2/V3 共用配置面**，推理后端在上级共用：同一 `cv::Mat` 走现有 letterbox→Tensor→submit（V3）/ `submit_frame`（V1/V2）链路，**推理后端零改动**。
+
+**11 项配置面与三源互斥**（上承 §3.1 的 9 项口径，`examples/model` 适用）
+
+| 项 | 取值 | 说明 |
+|---|---|---|
+| 1 相机位置 | 索引 | 输入源=相机/视频/截图流共用；已选视频或截图流时显示 `[已锁定：…]` 并禁用 |
+| 2 相机类型 | RGB / 深度相机 (RealSense) / 双目 | 同上（锁定规则同第 1 项） |
+| 3–8 | 同 §3.1 | 模型选择 / 置信度阈值 / NMS IoU 阈值 / 计算设备 / 混合精度 / 运动补偿 |
+| 9 推理引擎 | V1 / V2 / V3 | 同 §3.1 |
+| 10 视频源 (Video Source) | 子菜单：选择视频文件 / 改用相机 | 已选截图流时显示 `[已锁定：已选实时截图流]`；选视频后相机与截图流锁定 |
+| 11 实时截图流 (Screenshot Stream) | 子菜单：截图函数 / 目标窗口 / 返回配置界面 | 见下「二级配置界面」 |
+
+- 三源互斥收敛到统一辅助函数：`ModelInputSource`（`camera` / `video` / `screenshot` 三值 snake_case 枚举）、`input_source(cfg|opt)` 推导当前输入源、`validate_mutex(cfg|opt)` 返回多源并存的 `invalid_argument`（含具体冲突组合文案）、`select_input_source(cfg, source)` 清另两源字段并置本源标记。UI 状态行/禁用项、CLI 校验、运行期打开输入源三处均走同一辅助，不再各写各的判断；保留既有 `video_path` / `camera_chosen` / `use_camera` 字段组合，不引入单一枚举替换配置结构。
+- 主菜单推理项描述更新为「11 项配置菜单 + V1/V2/V3 引擎」（examples/model/ui/main_menu.cpp:64）；推理子菜单状态行显示当前输入源三态：`输入: 相机` / `输入: 视频 <文件名>` / `输入: 实时截图流 <scheme> (<窗口标题>)`（examples/model/ui/run_menu.cpp:196-206）。
+- 二级「实时截图流配置」界面（examples/model/ui/run_menu.cpp:512-591）：项 1 截图函数、项 2 目标窗口、0 返回配置界面；两个三级子菜单选完返回二级，二级返回配置界面。推理后端在上级配置界面共用。
+
+**截图函数（六 scheme）**：三级子菜单列出 `gdi` / `gdi_plus` / `bitblt` / `dx12` / `opengl` / `vulkan` 六项，当前值带 `[已选]`；名称/解析委托库侧 `CV::capture::screenshot::to_string` / `parse_scheme`（examples/model/app_config.cpp 的 `screenshot_scheme_name` / `parse_screenshot_scheme`）。缺省 `gdi`。rhi 三值（dx12/opengl/vulkan）在 Release（`RHI_HOOK_ENABLE=0`）下整头为空、走软失败分支返回 unsupported（联合聚合库口径见 [screenshot_hook.md](../../../cv/capture/screenshot_hook.md)）。
+
+**目标窗口列表**：复用 `CV::capture::WindowManager::enum_visible_windows()`（可见、非最小化、标题非空）；demo 侧再经 `title_has_printable_char` 过滤——ASCII 字节按 `std::isprint` 判定，字节 ≥ 0x80 视为多字节字符（中文标题存在即可打印）以保中文窗口不被单字节 isprint 误滤（examples/model/ui/run_menu.cpp:164-172）；显示与日志标题按 ACP(ANSI)→UTF-8 转码（`demo_ansi_to_utf8`），与 CLI/运行期口径一致。选中后用 `WindowInfo.hwnd` 直接传入 `capture_scope::for_window(handle)`，**不按标题回查**（避免同名窗口歧义）；选中窗口即视作显式选择截图流（调 `select_input_source` 清相机/视频字段并清互斥动作）。
+
+**运行期取帧（不改后端）**：
+
+- **V3（examples/model/run/inference_v3_run.cpp）**：入口先 `validate_mutex(opt)` 拒绝多源并存（:822-829）；`input_source(opt)` 推导三源，`screenshot` 分支校验 `IsWindow(hwnd)` 有效后置 `screenshot_mode=true`、`live_display=true`（:851-860），与视频/相机同一条实时显示循环；`fetch_frame`（:1144-1160）的截图分支经 `CV::capture::screenshot_hook::grab_screenshot(opt.screenshot_scheme, capture_scope::for_window(hwnd))` 抓目标窗口帧，失败按读帧失败口径返回 false（不静默回退相机/视频）；`show_frame`（:1180）对截图流帧按 1280x720 以内等比缩放显示（框仍在原图坐标绘制）；`key_delay` 截图流固定 **40ms**（:1194-1198）、`cv::waitKey(key_delay)` 轮询 **ESC** 退出；目标窗口关闭后 `IsWindow` 失败，按读帧失败口径等待 ESC，不回退其他输入源。
+- **V1/V2（examples/model/run/inference_v1v2.cpp）**：打开输入源前 `validate_mutex(app_cfg)`（:1060-1068），`input_source` 分派三源；截图流分支校验句柄（:1088-1097）；主循环 `screenshot_mode` 分支（:1174-1192）抓窗口帧，失败时 `cv::waitKey(30)` 轮询 ESC 并继续，不回退其他源；显示缩放覆盖 `screenshot_mode`（:1287）；`key_delay` 截图流固定 40ms（:1302-1307）；推理循环启动日志带输入源名（`推理循环启动（… 输入源=实时截图流）`，:1157）。同一 `cv::Mat` 走 `submit_frame`，`letterbox` 在执行侧，后端零改动。
+- **映射（examples/model/run/inference_v3_stage.cpp）**：`v3_options_from_config` 按 `input_source(c)` 置 `o.use_camera = (src == camera)`，并映射 `screenshot_scheme` / `screenshot_window_handle` / `screenshot_window_title` / `screenshot_chosen`；`start_inference`（examples/model/run/start_inference.cpp:151-157）入口统一 `validate_mutex` 拒绝三源并存。
+- **链接**：examples/model/CMakeLists.txt 追加 `$<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_cv_screenshot_hook>`（六 scheme 经 hook 聚合库覆盖工厂分派；WHOLE_ARCHIVE 保 rhi present 钩子静态注册符号）。
+
+**CLI 与配置键**（examples/model/cli/command_parser.cpp）
+
+| 来源 | 选项/键 | 语义 |
+|---|---|---|
+| `--run` / `--infer` 选项 | `--screenshot-window <标题>` | 实时截图流目标窗口标题（三选一）；按 `path_utf8_to_acp` 转 ACP 后 `WindowManager::find_window_by_title`（`FindWindowA`）查找；空标题或找不到 ⇒ 参数错误退出码 2 |
+| `--run` / `--infer` 选项 | `--screenshot-scheme <名>` | 截图函数，缺省 `gdi`；取值 `gdi / gdi_plus / bitblt / dx12 / opengl / vulkan`，非法 ⇒ 参数错误退出码 2 |
+| 配置 `run` 节键 | `screenshot_window` / `screenshot_scheme` | 字符串；`screenshot_window` 显式给出即置 `screenshot_chosen`；`screenshot_scheme` 非法 ⇒ 参数/配置错误退出码 2 |
+| 配置文件 `--config` 单独使用 | — | 只做键值摘要与互斥校验，标题存在性校验与句柄解析留到链式 `--run` 执行期（`finalize_config_standalone`） |
+
+- **三选一互斥**：`--screenshot-window` / `--video` / `--camera`（以及 `--config` 的 `run.screenshot_window` / `run.video` / `run.camera`）两两或三者同时给出 ⇒ `validate_mutex` 判定冲突，错误文案写明具体冲突组合并附三选一说明（`kMutexMessage` / `cli_mutex_error`），打印后**退出码 2**；什么都不给 = 相机索引 0。CLI 帮助（`--help`）含两选项与三选一说明，`--help` 退出码 0。
+- 摘要行 `CLI 推理开始` 按 `input_source(plan.run_)` 打印三态：`输入源=实时截图流 <scheme> 窗口=<标题>` / `输入源=视频 <路径>` / `输入源=相机 <索引>`（:1096-1108）。
+
+**验收记录（2026-12-18）**：T4 质量轮独立 Release/Debug 构建链接通过（model.exe）；CLI 冒烟覆盖三源两两冲突与三源并存均 exit 2、非法 scheme exit 2、不存在窗口标题 exit 2、`--config` 摘要与 `run` 内互斥/非法 scheme；TUI fallback 管道驱动覆盖 11 项菜单、二级/三级界面路径、六 scheme 列表、可打印标题窗口过滤与选中、相机两项禁用（禁用项不可绕过）；V3 截图流经用户人工验收「v3人工验收正常」；V1/V2 走 `yolov8n-office-old` 实跑进入截图流循环（V1 输出性能行、V2 进入循环无 ERROR）。详见 CHANGELOG 2026-12-18 条目。
+
+**挂账 / 注意**
+
+- `rhi::context*` 注入为进程级原子裸指针槽（`set_active_context`，`screenshot_hook` 侧），生命周期由调用方保证；`grab_screenshot_with_context` 之外需先注入有效 context 才能走 rhi 抓帧，未注入/关闭态走 unsupported 软失败。
+- 真机 GPU DX12/GL 抓帧未独立验证（本环境无 GPU 真上下文，假钩子用例 + 代码审阅 + 软失败覆盖）；OPENCV 缺失构型（`MYLIB_CV_HAS_OPENCV=0`）与非 Windows 联合构型未实跑（仅代码层互补门控与 TU 级验证）。
+- 纯空白标题（`std::isprint(' ')` 为真）仍会显示在目标窗口列表；空标题/纯控制字符已被过滤。
+- `interactive_menu` 的 raw 模式数字键 `'0'` 会令 `selected_index_ = -1` 并访问 `items_[-1]`（既有控件缺陷，非本次改动）；交互约定用 ESC/q 返回，fallback 模式用 0。另行挂账。
+- Debug 构型运行期 0xC0000005 为既有 vcpkg debug DLL/环境问题（旧 Debug exe 同样），不归因本次；V1/V2 用 `yolov8n-office-old` 属模型资产差异（`v3` 与 `v1/v2` 各自可用模型），非缺陷。
+- 退出阶段偶发 005xc 属线程池与日志模块的既有退出竞态，按用户裁定不归因本次变更、不声称已规避、对逻辑无影响。
 

@@ -71,6 +71,8 @@
 #include "CV/camera/realsense_camera.h"
 #include "CV/camera/rgb_camera.h"
 #include "CV/camera/stereo_camera.h"
+// 实时截图流：统一入口走 hook 聚合库，六 scheme 经其覆盖工厂分派
+#include "CV/capture/screenshot_hook/screenshot_hook.h"
 #include "thread/pool.hpp"
 #include "mylib/result.hpp"
 #include "network/network.hpp"
@@ -495,7 +497,8 @@ bool run_v3_demo(const V3DemoOptions& opt) {
 
     ModelManager mgr;
 
-    // ── 模型：配置面「3. 模型选择」的目录名（D1-v3：V3 零新增配置项）──
+    // ── 模型：配置面「3. 模型选择」的目录名（D1-v3：V3 不另立模型/设备配置项；
+    //    输入源三选一为 V1/V2/V3 共用配置面，见上方 input_source 口径）──
     std::string model = opt.model;
     if (model.empty()) {
         model = "yolov8n-office";
@@ -816,14 +819,26 @@ bool run_v3_demo(const V3DemoOptions& opt) {
     LOG_INFO("[V3] 输入张量: N={} C={} H={} W={}", in_shape[0], in_shape[1],
              in_shape[2], in_shape[3]);
 
-    // ── 输入源：视频（C13，与相机互斥，读到尾回卷循环）＞ 相机（每帧 letterbox）
-    //    ＞ --image（一次 letterbox 后复用）＞ 合成 ──
+    // 三源互斥：运行期统一经 validate_mutex 校验（与 UI/CLI 同口径）
+    {
+        const auto mutex = validate_mutex(opt);
+        if (!mutex.ok()) {
+            LOG_ERROR("[V3] 输入源互斥校验失败: {}", mutex.message());
+            return false;
+        }
+    }
+    // ── 输入源：视频（读到尾回卷循环）＞ 实时截图流（无需 open，仅校验句柄）
+    //    ＞ 相机（每帧 letterbox）＞ --image（一次 letterbox 后复用）＞ 合成 ──
     std::unique_ptr<CV::CameraBase> camera;
-    cv::VideoCapture video_cap;             // C13 视频输入源载体（与相机二选一打开）
+    cv::VideoCapture video_cap;             // 视频输入源载体（与截图流/相机三选一打开）
     bool video_mode = false;
+    bool screenshot_mode = false;
     double video_fps = 0.0;
     bool live_display = false;
-    if (!opt.video_path.empty()) {
+    // 输入源统一经 input_source() 推导（与 UI/CLI 同口径）；use_camera=false 且无
+    // 视频/截图标记 = 合成或 --image 输入（无实时显示臂），区别于菜单默认相机。
+    const ModelInputSource source = input_source(opt);
+    if (source == ModelInputSource::video) {
         // C13 视频输入源运行期落地：打开视频文件，相机不打开（互斥的运行期落地）。
         // 路径边界：内部通道统一 UTF-8，MSMF 后端按 CP_ACP 解窄路径 ⇒ 先转 ACP
         if (!video_cap.open(path_utf8_to_acp(opt.video_path))) {
@@ -833,7 +848,17 @@ bool run_v3_demo(const V3DemoOptions& opt) {
         video_mode = true;
         video_fps = video_cap.get(cv::CAP_PROP_FPS);
         live_display = true;                // 视频走实时显示臂（与相机实时同一条循环）
-    } else if (opt.use_camera) {
+    } else if (source == ModelInputSource::screenshot) {
+        // 实时截图流无需 open：只校验窗口句柄仍有效（目标窗口关闭后 IsWindow 失败）
+        if (opt.screenshot_window_handle == nullptr ||
+            !IsWindow(reinterpret_cast<HWND>(opt.screenshot_window_handle))) {
+            LOG_ERROR("[V3] 截图流目标窗口句柄无效（窗口已关闭或未选择）: {}",
+                      opt.screenshot_window_title);
+            return false;
+        }
+        screenshot_mode = true;
+        live_display = true;                // 与视频/相机同一条实时显示循环
+    } else if (source == ModelInputSource::camera && opt.use_camera) {
         if (opt.camera_kind == CameraKind::Stereo) {
             auto stereo = std::make_unique<CV::StereoCamera>();
             if (stereo->init(opt.camera_index, CV::StereoCamera::stereo_layout::automatic,
@@ -912,6 +937,10 @@ bool run_v3_demo(const V3DemoOptions& opt) {
             LOG_INFO("[V3] 输入源: 视频文件 {}（帧率 {:.2f}，循环回卷播放，实时显示，"
                      "ESC 退出）",
                      opt.video_path, video_fps > 0.0 ? video_fps : 25.0);
+        } else if (screenshot_mode) {
+            LOG_INFO("[V3] 输入源: 实时截图流（scheme={}，窗口={}）—— 实时显示，ESC 退出",
+                     screenshot_scheme_name(opt.screenshot_scheme),
+                     opt.screenshot_window_title);
         } else {
             LOG_INFO("[V3] 输入源: 真实相机（索引 {}，{}）—— 实时显示，ESC 退出",
                      opt.camera_index, camera_kind_to_string(opt.camera_kind));
@@ -1007,7 +1036,9 @@ bool run_v3_demo(const V3DemoOptions& opt) {
         cv::namedWindow(win_name, cv::WINDOW_AUTOSIZE);
         LOG_INFO("[V3] 实时显示已启动（ESC 退出）：采集/显示由{}驱动，"
                  "在途={} 帧、显示不等推理（{}）",
-                 video_mode ? "视频帧率节拍（读到尾回卷）" : "相机帧率", inflight_hint,
+                 video_mode ? "视频帧率节拍（读到尾回卷）"
+                            : (screenshot_mode ? "截图流固定节拍（40ms）" : "相机帧率"),
+                 inflight_hint,
                  session ? "CPU 臂：推理在 worker 线程，取帧循环不碰 Session"
                          : "GPU 臂：队列在途，执行在 worker");
     } else {
@@ -1107,10 +1138,26 @@ bool run_v3_demo(const V3DemoOptions& opt) {
         last = std::move(out);
     };
 
-    // ── C13 视频输入源接线：统一取帧 / 显示缩放 / 播放节拍（三处取帧点共用）──
+    // ── 三源接线：统一取帧 / 显示缩放 / 播放节拍（三处取帧点共用）──
     // 取帧：视频模式读 VideoCapture（读到尾先回卷；MSMF 后端回卷不生效时重新
-    // 打开视频文件实现真循环），否则读相机（原语义不变）
+    // 打开视频文件实现真循环）；截图流模式经 hook 聚合库抓窗口帧；否则读相机
     auto fetch_frame = [&](cv::Mat& out) -> bool {
+        if (screenshot_mode) {
+            // 目标窗口生命周期守卫：窗口关闭后抓帧必然失败，按读帧失败口径返回
+            // false（调用方 30ms 轮询 ESC 退出），不静默回退相机/视频。
+            if (opt.screenshot_window_handle == nullptr ||
+                !IsWindow(reinterpret_cast<HWND>(opt.screenshot_window_handle))) {
+                return false;
+            }
+            namespace shot = CV::capture::screenshot_hook;
+            const auto r = shot::grab_screenshot(
+                opt.screenshot_scheme,
+                CV::capture::screenshot::capture_scope::for_window(
+                    opt.screenshot_window_handle));
+            if (!r.ok() || r.value().empty()) return false;
+            out = r.value();
+            return true;
+        }
         if (video_mode) {
             if (video_cap.read(out) && !out.empty()) return true;
             video_cap.set(cv::CAP_PROP_POS_FRAMES, 0);   // 回卷：读到尾从头再放
@@ -1127,10 +1174,10 @@ bool run_v3_demo(const V3DemoOptions& opt) {
         }
         return camera && camera->get_color_image(out) && !out.empty();
     };
-    // 显示：视频帧等比缩放到 1280x720 以内（INTER_AREA 不畸形）后 imshow；检测框
-    // 在原图坐标绘制、随帧整体缩放不移位。相机路径原尺寸显示（与改前一致）
+    // 显示：视频/截图流帧等比缩放到 1280x720 以内（INTER_AREA 不畸形）后 imshow；
+    // 检测框在原图坐标绘制、随帧整体缩放不移位。相机路径原尺寸显示（与改前一致）
     auto show_frame = [&](const cv::Mat& frame) {
-        if (video_mode && frame.cols > 0 && frame.rows > 0) {
+        if ((video_mode || screenshot_mode) && frame.cols > 0 && frame.rows > 0) {
             const double fit =
                 (std::min)(1.0, (std::min)(1280.0 / frame.cols, 720.0 / frame.rows));
             if (fit < 1.0) {
@@ -1143,10 +1190,12 @@ bool run_v3_demo(const V3DemoOptions& opt) {
         cv::imshow(win_name, frame);
     };
     // 播放节拍：视频按自身帧率 waitKey（兼作 ESC 轮询与 cv 窗刷新，与 V1/V2 同一
-    // 公式）；相机维持原节奏 waitKey(1)
-    const int key_delay = video_mode
-        ? (video_fps > 1.0 ? static_cast<int>(1000.0 / video_fps + 0.5) : 40)
-        : 1;
+    // 公式）；截图流无原生 fps，固定 40ms；相机维持原节奏 waitKey(1)
+    const int key_delay = screenshot_mode
+        ? 40
+        : (video_mode
+            ? (video_fps > 1.0 ? static_cast<int>(1000.0 / video_fps + 0.5) : 40)
+            : 1);
 
     if (session) {
         // ── CPU 臂：相机实时 = 异步泵（worker 执行，主线程只采集/显示）；有限帧 = 逐帧同步 ──

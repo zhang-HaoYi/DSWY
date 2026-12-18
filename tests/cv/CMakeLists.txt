@@ -10,6 +10,38 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/cv")
 
 # --- 基础功能测试（依赖 CV 核心 + OpenCV） ---
 if(OpenCV_FOUND)
+    # T1 CV 系统截图测试：tests/cv/capture/（小写 tests/cv，保持既有编排）
+    # 源在 capture/ 子目录（镜像 include/CV/capture/screenshot 层级），
+    # 故不用 mylib_add_simple_test（其源固定为调用目录 <目标名>.cpp），
+    # 改显式 add_executable + CTest 注册，链接 mylib_cv_screenshot + runtime + debug_test。
+    add_executable(test_cv_screenshot capture/test_cv_screenshot.cpp)
+    target_link_libraries(test_cv_screenshot PRIVATE
+        mylib_cv_screenshot mylib_runtime mylib_debug_test)
+    add_test(NAME test_cv_screenshot COMMAND test_cv_screenshot)
+    set_tests_properties(test_cv_screenshot PROPERTIES
+        ENVIRONMENT "MYLIB_SCREENSHOT_TEST_OUTPUT=${CMAKE_BINARY_DIR}/tests")
+
+    # T3 联合聚合库测试：六 scheme 统一 API 切换、范围透传、context* 注入、
+    # rhi 覆盖工厂经 TypeRegistry 分派。不依赖真实 GPU。
+    # 链接聚合库即传递获得 cv_screenshot + rhi_hook + runtime 三库；
+    # 源在 capture/ 子目录，故显式 add_executable + CTest（同 test_cv_screenshot）。
+    add_executable(test_cv_screenshot_hook capture/test_cv_screenshot_hook.cpp)
+    target_link_libraries(test_cv_screenshot_hook PRIVATE
+        mylib_cv_screenshot_hook mylib_runtime mylib_debug_test)
+    # WHOLE_ARCHIVE 符号面（方案风险节 / 参照 tests/rhi 先例）：rhi_hook 触达
+    # backend_registry::instance()，会引用本构建全部已构建后端的 register_backend
+    # 符号（声明在头、实现随后端库、最终 exe 解析）。普通静态链接会裁掉这些 obj，
+    # 故按条件补链 backend 注册库（未触达 instance() 的 TU 零成本）。
+    if(TARGET mylib_rhi_opengl)
+        target_link_libraries(test_cv_screenshot_hook PRIVATE mylib_rhi_opengl)
+    endif()
+    if(WIN32 AND TARGET mylib_rhi_dx12)
+        target_link_libraries(test_cv_screenshot_hook PRIVATE mylib_rhi_dx12)
+    endif()
+    if(TARGET mylib_rhi_vulkan)
+        target_link_libraries(test_cv_screenshot_hook PRIVATE mylib_rhi_vulkan)
+    endif()
+    add_test(NAME test_cv_screenshot_hook COMMAND test_cv_screenshot_hook)
     mylib_add_simple_test(test_cv_scaling       CV debug_test)
     mylib_add_simple_test(test_cv_hash          CV debug_test)
     mylib_add_simple_test(test_cv_interpolation CV debug_test)

@@ -1,6 +1,6 @@
 // examples/model/ui/run_menu.cpp
-// 推理子菜单（顶层「推理」进入）与推理参数配置菜单（9 项 + 返回，逐项与原一致）。
-// 0 项由「退出」改为「[返回]」（顶层新增）。
+// 推理子菜单（顶层「推理」进入）与推理参数配置菜单（11 项 + 返回；含相机/视频/
+// 实时截图流三源配置）。0 项由「退出」改为「[返回]」（顶层新增）。
 
 #include "ui/run_menu.h"
 
@@ -11,6 +11,7 @@
 
 #include <string>
 #include <vector>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
@@ -71,6 +72,9 @@
 #include "CV/camera/realsense_camera.h"
 #include "CV/camera/rgb_camera.h"
 #include "CV/camera/stereo_camera.h"
+// 实时截图流：window_manager 枚举可见窗口（header-only），scheme 名/解析来自 app_config
+#include "CV/capture/window_manager.h"
+#include "CV/capture/screenshot/screenshot_scheme.h"
 #include "thread/pool.hpp"
 #include "mylib/result.hpp"
 #include "network/network.hpp"
@@ -157,6 +161,16 @@ namespace v1rt = AI::neural_network::runtime;
 #endif
 namespace app {
 
+// 窗口标题可打印判定：GetWindowTextA 返回系统 ANSI 代码页标题，ASCII 字节按
+// std::isprint 判定；非 ASCII 字节属于多字节字符（如中文标题），存在即视为
+// 含可打印字符，否则中文窗口会被单字节 isprint 全部过滤掉。
+static bool title_has_printable_char(const std::string& ansi_title) {
+    for (unsigned char ch : ansi_title) {
+        if (std::isprint(ch) || ch >= 0x80) return true;
+    }
+    return false;
+}
+
 static void run_submenu(RunAppConfig& app_cfg) {
     while (true) {
         ui::interactive_menu menu;
@@ -179,10 +193,17 @@ static void run_submenu(RunAppConfig& app_cfg) {
         }
         status += " | 相机: " + std::to_string(app_cfg.camera_index) + " (" +
                   camera_kind_to_string(app_cfg.camera_kind) + ")";
-        // C13 输入源指示：视频模式下相机锁定，状态行明示当前输入源
-        status += app_cfg.video_path.empty()
-            ? " | 输入: 相机"
-            : " | 输入: 视频 " + basename_of(app_cfg.video_path);
+        // 输入源指示：统一经 input_source() 推导三态（相机/视频/实时截图流）
+        const ModelInputSource source = input_source(app_cfg);
+        status += std::string(" | 输入: ") + model_input_source_name(source);
+        if (source == ModelInputSource::video) {
+            status += " " + basename_of(app_cfg.video_path);
+        } else if (source == ModelInputSource::screenshot) {
+            status += std::string(" ") + screenshot_scheme_name(app_cfg.screenshot_scheme) +
+                      " (" + (app_cfg.screenshot_window_title.empty()
+                                  ? std::string("未选窗口")
+                                  : app_cfg.screenshot_window_title) + ")";
+        }
         menu.add_item(ui::menu_item(1, "开始推理", status));
         menu.add_item(ui::menu_item(2, "配置参数", "修改推理参数"));
         menu.add_item(ui::menu_item(0, "[返回]"));
@@ -206,14 +227,18 @@ void run_config_menu(RunAppConfig& app_cfg) {
         menu.set_title("推理参数配置");
         menu.set_subtitle("选择要修改的参数，ESC 返回主菜单");
 
-        // C13 双向互斥（方向一）：已选视频时相机两项禁用并给出锁定提示
-        const bool camera_locked = !app_cfg.video_path.empty();
+        // 三源互斥：相机两项仅在当前输入源为相机时可用（视频/截图流锁定）
+        const ModelInputSource current_source = input_source(app_cfg);
+        const bool camera_locked = current_source != ModelInputSource::camera;
+        const char* lock_reason = current_source == ModelInputSource::screenshot
+            ? " [已锁定：已选实时截图流]"
+            : " [已锁定：已选视频源]";
         menu.add_item(ui::menu_item(1, "相机位置 (Camera Index)",
             "当前: " + std::to_string(app_cfg.camera_index) +
-                (camera_locked ? " [已锁定：已选视频源]" : ""), !camera_locked));
+                (camera_locked ? lock_reason : ""), !camera_locked));
         menu.add_item(ui::menu_item(2, "相机类型 (Camera Type)",
             "当前: " + camera_kind_to_string(app_cfg.camera_kind) +
-                (camera_locked ? " [已锁定：已选视频源]" : ""), !camera_locked));
+                (camera_locked ? lock_reason : ""), !camera_locked));
         menu.add_item(ui::menu_item(3, "模型选择 (Model)",
             app_cfg.model_name.empty() ? "当前: (未设置)" : "当前: " + app_cfg.model_name));
         menu.add_item(ui::menu_item(4, "置信度阈值 (Conf Threshold)",
@@ -227,8 +252,9 @@ void run_config_menu(RunAppConfig& app_cfg) {
         menu.add_item(ui::menu_item(8, "运动补偿 (Motion Compensation)",
             app_cfg.motion_compensation ? "当前: 开启" : "当前: 关闭"));
         // [D1-v2] 引擎三选（demo 层唯一选择面；缺省 V1）。V1/V2 映射到 InferRev；
-        // V3 走 v3 链路。D1-v3：V3 不新增任何配置项——模型取第 3 项、设备取第 6 项、
-        // 混合精度取第 7 项；入口/后处理形态由模型目录与编译后的 plan 自行判定，
+        // V3 走 v3 链路。D1-v3：V3 不另立模型/设备配置项——模型取第 3 项、设备取
+        // 第 6 项、混合精度取第 7 项；图像获取口（相机/视频/实时截图流）为
+        // V1/V2/V3 共用配置面。入口/后处理形态由模型目录与编译后的 plan 自行判定，
         // 帧数固定 3 帧在途、编译预算 = 运行期池核心线程数（见 v3_demo_thread_budget）、无落盘。
         menu.add_item(ui::menu_item(9, "推理引擎 (Engine)",
             std::string("当前: ") + demo_engine_name(app_cfg.engine) +
@@ -237,7 +263,9 @@ void run_config_menu(RunAppConfig& app_cfg) {
         // 视频模式 → 本项显示视频路径、相机两项锁定；显式选过相机 → 本项显示
         // 锁定提示（解除与切换动作在本项子菜单内，避免死锁）
         std::string video_desc;
-        if (!app_cfg.video_path.empty()) {
+        if (current_source == ModelInputSource::screenshot) {
+            video_desc = "[已锁定：已选实时截图流]（三源互斥，子菜单内可切换）";
+        } else if (!app_cfg.video_path.empty()) {
             video_desc = "当前: " + basename_of(app_cfg.video_path) + "（视频模式，相机已锁定）";
         } else if (app_cfg.camera_chosen) {
             video_desc = "[已锁定：已选相机]（与相机互斥，子菜单内可切换）";
@@ -245,6 +273,18 @@ void run_config_menu(RunAppConfig& app_cfg) {
             video_desc = "当前: 未设置（与相机互斥）";
         }
         menu.add_item(ui::menu_item(10, "视频源 (Video Source)", video_desc));
+        std::string shot_desc;
+        if (current_source == ModelInputSource::screenshot) {
+            shot_desc = std::string("当前: ") + screenshot_scheme_name(app_cfg.screenshot_scheme) +
+                        " / " + (app_cfg.screenshot_window_title.empty()
+                                     ? std::string("未选窗口")
+                                     : app_cfg.screenshot_window_title);
+        } else if (current_source == ModelInputSource::video) {
+            shot_desc = "[已锁定：已选视频源]（三源互斥，子菜单内可切换）";
+        } else {
+            shot_desc = "[已锁定：已选相机]（三源互斥，子菜单内可切换）";
+        }
+        menu.add_item(ui::menu_item(11, "实时截图流 (Screenshot Stream)", shot_desc));
         menu.add_item(ui::menu_item(0, "[返回主菜单]"));
 
         auto result = run_menu(menu);
@@ -283,9 +323,9 @@ void run_config_menu(RunAppConfig& app_cfg) {
                 }
                 if (cam_result.selected_id != 0 &&
                     cam_result.action == ui::menu_action::selected) {
-                    // C13 反向互斥提示：显式选择相机后视频项显示锁定
-                    app_cfg.camera_chosen = true;
-                    LOG_INFO("已选择相机输入（C13 互斥）：视频源已锁定，如需视频请在第 10 项切换");
+                    // 统一互斥动作：显式选相机，清视频/截图字段
+                    select_input_source(app_cfg, ModelInputSource::camera);
+                    LOG_INFO("已选择相机输入（三源互斥）：视频源与实时截图流已锁定");
                 }
             }
         }
@@ -307,9 +347,9 @@ void run_config_menu(RunAppConfig& app_cfg) {
                 else if (kind_result.selected_id == 2) app_cfg.camera_kind = CameraKind::Depth;
                 else if (kind_result.selected_id == 3) app_cfg.camera_kind = CameraKind::Stereo;
                 LOG_INFO("相机类型: {}", camera_kind_to_string(app_cfg.camera_kind));
-                // C13 反向互斥提示：选择相机类型同样视为显式选择相机
-                app_cfg.camera_chosen = true;
-                LOG_INFO("已选择相机输入（C13 互斥）：视频源已锁定，如需视频请在第 10 项切换");
+                // 统一互斥动作：选择相机类型同样视为显式选择相机
+                select_input_source(app_cfg, ModelInputSource::camera);
+                LOG_INFO("已选择相机输入（三源互斥）：视频源与实时截图流已锁定");
             }
         }
         else if (choice == 3) {
@@ -459,16 +499,93 @@ void run_config_menu(RunAppConfig& app_cfg) {
                 if (vid_result.selected_id == 1) {
                     std::string p = ::app::input_text("输入视频文件路径:", app_cfg.video_path);
                     if (!p.empty()) {
+                        select_input_source(app_cfg, ModelInputSource::video);
                         app_cfg.video_path = p;
-                        app_cfg.camera_chosen = false;
-                        // 方向一锁定提示：选择视频后相机两项被禁用
-                        LOG_INFO("已选择视频源: {}（C13 互斥：相机输入已锁定）", basename_of(p));
+                        LOG_INFO("已选择视频源: {}（三源互斥：相机与截图流已锁定）", basename_of(p));
                     }
                 } else if (vid_result.selected_id == 2) {
-                    app_cfg.video_path.clear();
-                    app_cfg.camera_chosen = true;
-                    // 方向二锁定提示：改用相机后视频项转为锁定提示
-                    LOG_INFO("已改用相机输入（C13 互斥）：视频源已清除并锁定");
+                    select_input_source(app_cfg, ModelInputSource::camera);
+                    LOG_INFO("已改用相机输入（三源互斥）：视频源与截图流已清除");
+                }
+            }
+        }
+        else if (choice == 11) {
+            // 实时截图流二级配置界面：截图函数（六 scheme 三级子菜单）+ 目标窗口
+            //（枚举可见窗口 + isprint 过滤三级子菜单）；推理后端在上级共用。
+            while (true) {
+                ui::interactive_menu shot_menu;
+                shot_menu.set_title("实时截图流配置");
+                shot_menu.set_subtitle("与相机/视频三选一；同一画面走现有推理引擎");
+                shot_menu.add_item(ui::menu_item(1, "截图函数 (Capture Scheme)",
+                    "当前: " + std::string(screenshot_scheme_name(app_cfg.screenshot_scheme))));
+                shot_menu.add_item(ui::menu_item(2, "目标窗口 (Target Window)",
+                    app_cfg.screenshot_window_title.empty()
+                        ? std::string("当前: 未选择")
+                        : std::string("当前: ") + app_cfg.screenshot_window_title));
+                shot_menu.add_item(ui::menu_item(0, "[返回配置界面]"));
+
+                auto shot_result = run_menu(shot_menu);
+                if (shot_result.action != ui::menu_action::selected ||
+                    shot_result.selected_id == 0) break;
+
+                if (shot_result.selected_id == 1) {
+                    // 三级：六 scheme 子菜单，选完返回二级
+                    ui::interactive_menu scheme_menu;
+                    scheme_menu.set_title("选择截图函数 (Capture Scheme)");
+                    const capture_scheme schemes[] = {
+                        capture_scheme::gdi, capture_scheme::gdi_plus,
+                        capture_scheme::bitblt, capture_scheme::dx12,
+                        capture_scheme::opengl, capture_scheme::vulkan
+                    };
+                    for (size_t i = 0; i < 6; ++i) {
+                        scheme_menu.add_item(ui::menu_item(static_cast<int>(i + 1),
+                            screenshot_scheme_name(schemes[i]),
+                            schemes[i] == app_cfg.screenshot_scheme ? "[已选]" : ""));
+                    }
+                    scheme_menu.add_item(ui::menu_item(0, "[返回]"));
+                    auto scheme_result = run_menu(scheme_menu);
+                    if (scheme_result.action == ui::menu_action::selected &&
+                        scheme_result.selected_id >= 1 &&
+                        scheme_result.selected_id <= 6) {
+                        app_cfg.screenshot_scheme = schemes[scheme_result.selected_id - 1];
+                        LOG_INFO("截图函数: {}", screenshot_scheme_name(app_cfg.screenshot_scheme));
+                    }
+                } else if (shot_result.selected_id == 2) {
+                    // 三级：可见窗口列表，标题含可打印字符才显示；选中直接用 hwnd
+                    //（不按标题回查，避免同名窗口歧义）
+                    ui::interactive_menu win_menu;
+                    win_menu.set_title("选择目标窗口 (Target Window)");
+                    const auto windows = CV::capture::WindowManager::enum_visible_windows();
+                    std::vector<size_t> printable;
+                    for (size_t i = 0; i < windows.size(); ++i) {
+                        if (title_has_printable_char(windows[i].title)) printable.push_back(i);
+                    }
+                    for (size_t i = 0; i < printable.size(); ++i) {
+                        const auto& info = windows[printable[i]];
+                        // 标题按 ACP(ANSI) -> UTF-8 转入 UI 与日志，避免控制台乱码
+                        const std::string title_utf8 = demo_ansi_to_utf8(info.title.c_str());
+                        win_menu.add_item(ui::menu_item(static_cast<int>(i + 1), title_utf8,
+                            info.hwnd == app_cfg.screenshot_window_handle ? "[已选]" : ""));
+                    }
+                    if (printable.empty()) {
+                        win_menu.add_item(ui::menu_item(-1, "未发现可打印标题的可见窗口",
+                            "请先打开一个带标题的窗口", false));
+                    }
+                    win_menu.add_item(ui::menu_item(0, "[返回]"));
+                    auto win_result = run_menu(win_menu);
+                    if (win_result.action == ui::menu_action::selected &&
+                        win_result.selected_id >= 1 &&
+                        win_result.selected_id <= static_cast<int>(printable.size())) {
+                        const auto& picked = windows[printable[win_result.selected_id - 1]];
+                        // 选中窗口即显式选择截图流：统一互斥动作清相机/视频字段；
+                        // 标题按 ACP(ANSI) -> UTF-8 保存，与 UI/CLI 口径一致
+                        const std::string picked_title = demo_ansi_to_utf8(picked.title.c_str());
+                        select_input_source(app_cfg, ModelInputSource::screenshot);
+                        app_cfg.screenshot_window_handle = picked.hwnd;
+                        app_cfg.screenshot_window_title = picked_title;
+                        LOG_INFO("已选择截图流目标窗口: {}（三源互斥：相机与视频已锁定）",
+                                 picked_title);
+                    }
                 }
             }
         }
