@@ -3506,3 +3506,131 @@ if(TARGET mylib_rhi_vulkan)
 endif()
 add_test(NAME test_v3_train_batch COMMAND test_v3_train_batch)
 set_tests_properties(test_v3_train_batch PROPERTIES TIMEOUT 600)
+
+# ==============================================================================
+# V3 T2 落盘（save-artifacts，2026-12-18）：产物清单断言（class_name.txt +
+# <name>.onnx + _best/_final + validation/ + visualization/，无 _config.json）+
+# 曲线数值与训练读数抽样一致 + 主产物导出失败确定性 V3TR1027。
+# 末尾纯追加（本任务 C1 预授权的登记行），配方照 test_trainer_onnx_export 块：
+# 补 ai_neural_network_v3_frontend（导出选项/报告）与 ai_neural_network_v3_processors
+# （Artifacts 的 det 解码经 run/processors）。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_v3_save_artifacts
+    SOURCES v3/test_v3_save_artifacts.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3_frontend ai_neural_network_v3
+            ai_neural_network_v3_processors ai_neural_network debug_test
+)
+target_link_libraries(test_v3_save_artifacts PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_v3_save_artifacts PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_v3_save_artifacts PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_v3_save_artifacts COMMAND test_v3_save_artifacts)
+set_tests_properties(test_v3_save_artifacts PROPERTIES TIMEOUT 300)
+
+# ==============================================================================
+# V3 T3 批处理打通（gpu-batch-enable，2026-12-18）：批化 vs 逐样本的 loss/梯度对拍
+# （CPU 紧容差 + DX12 跨设备 5e-2 容差 + DX12 批化 vs CPU 批化紧容差），并断言
+# 批节拍读数（forward_calls=1）与 RHI 批化落 CPU 的非静默记账（fwd/bwd_batch_cpu）。
+# 末尾纯追加（本任务 C1 预授权的登记行），配方照 test_v3_train_gpu 块（同用 DX12
+# 设备就绪跳过口径：无 DX12 时设备两例跳过，CPU 例恒跑）。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_v3_batch_parity
+    SOURCES v3/test_v3_batch_parity.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_v3_batch_parity PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_v3_batch_parity PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_v3_batch_parity PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_v3_batch_parity COMMAND test_v3_batch_parity)
+set_tests_properties(test_v3_batch_parity PROPERTIES TIMEOUT 600)
+
+# ==============================================================================
+# V3 T4 批次预览（batch-preview，2026-12-18）：开关/降频语义（BatchPreviewGate
+# 关态零触发、every=3 取模触发）+ 整训关态触发计数恒 0 + 开态降频计数
+# == ceil(总批数/3) + MYLIB_V3_TRAIN_BATCH=0 逐样本逃生路径同口径。
+# 末尾纯追加（本任务 C1 预授权的登记行），配方照 test_v3_trainer 块。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_v3_batch_preview
+    SOURCES v3/test_v3_batch_preview.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_v3_batch_preview PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_v3_batch_preview PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_v3_batch_preview PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_v3_batch_preview COMMAND test_v3_batch_preview)
+set_tests_properties(test_v3_batch_preview PROPERTIES TIMEOUT 600)
+
+# ==============================================================================
+# V3 T5 训练提速（perf-optimize，2026-12-19）：
+#   test_v3_train_cmd_epilogue —— 批尾合并读回 / 节点级命令批两项会话层优化的
+#   开关开/关同源对拍（loss 与全参数梯度逐位一致 + 计数可证）。配置照 test_v3_train_gpu。
+#   登记行末尾纯追加（C1 预授权），不改既有行。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_v3_train_cmd_epilogue
+    SOURCES v3/test_v3_train_cmd_epilogue.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_v3_train_cmd_epilogue PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_v3_train_cmd_epilogue PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_v3_train_cmd_epilogue PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_v3_train_cmd_epilogue COMMAND test_v3_train_cmd_epilogue)
+set_tests_properties(test_v3_train_cmd_epilogue PROPERTIES TIMEOUT 600)
+
+# ==============================================================================
+# V3 T5 训练提速 bench（zhizhiworkroom 固定协议；无参只打印协议 ⇒ 秒级 CTest 登记项）
+#   build\tests\Release\neural_network\bench_train_perf.exe --arms batch,persample --epochs 5
+# 真实测量不入常规定时回归（TIMEOUT 仅保护无参登记项）。
+# ==============================================================================
+mylib_add_executable(
+    NAME bench_train_perf
+    SOURCES v3/bench_train_perf.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network
+)
+target_link_libraries(bench_train_perf PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(bench_train_perf PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(bench_train_perf PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME bench_train_perf COMMAND bench_train_perf)
+set_tests_properties(bench_train_perf PROPERTIES TIMEOUT 60)

@@ -3,8 +3,47 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
-**更新日期**: 2026-12-18（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
+**更新日期**: 2026-12-19（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
+
+## [Unreleased] - 2026-12-19（v3 执行器 GPU 批处理加速与批次预览 T1–T6，T1–T6 质量轮通过、最终质量轮通过）
+
+> 方案 `docs/compose/plans/2026-12-18-v3执行器GPU批处理加速与批次预览.md`（T1 首跑审计与基线 → T2 落盘对齐 → T3 批处理打通 → T3.5 启动崩溃修复 → T4 批次预览 → T5 训练提速 → T6 文档收口；路线 1 A 段串行，T1–T6 各自实现轮+质量轮通过，最终质量轮通过（2026-12-19，独立子代理，读数见验证段））。用户裁定原话：C4「3x是预期，2x为必须完成，<1s为最终方向，使劲往上靠」；数据集「后续数据集使用zhizhiworkroom」；缺省档「C：接 GPU 批前向/批反向（推荐）」；BN「接受标准 mini-batch BN（推荐）」；退出段「退出段 0xC0000005 为预存，成因复杂但无害。」；电源「由于电源策略改变，计时阶段会出现相同频次的时间膨胀，不计为性能退化」；C10 禁读图（范围「4 123」与 puss-anime，其他数据集正常）。版本未升号（仍 1.14.35）。
+
+### ✨ Added
+- **feat(AI/neural_network/v3/train) · 全套训练产物落盘（T2）**：新增库侧 `v3::train::Artifacts`（include/AI/neural_network/v3/train/artifacts.h、src/AI/neural_network/v3/train/artifacts.cpp），训练收尾落盘恰为 `class_name.txt` + `<name>.onnx` + `<name>_best.onnx` + `<name>_final.onnx` + `validation/epoch_N/val_epoch_N.png` + `visualization/{loss_curve,lr_curve,pr_curve,f1_curve}.{csv,png}` + `confusion_matrix.png` + `summary.png`；曲线与混淆矩阵复用 CV 分支 `CV::plot` / v1 `TrainingVisualizer` 封装，不新写绘图；`_config.json` 永不写（v1 专属，用户裁定）；主产物导出失败确定性 `V3TR1027`（保留底层 `V3C*` 细节），`_best`/`_final` 失败记 `_err` 日志不中断收尾；新增 `test_v3_save_artifacts` 2 用例钉住产物清单/CSV 读数/失败路径。
+- **feat(AI/neural_network/v3/train) · 批次训练图像预览（T4）**：复用 `data::batch_visualizer`（`to_batch_inputs` / `to_batch_targets` / `draw_batch_preview`）在每批取材后把原图 + GT 框画进独立窗口「训练样本」（`cv::imshow`，与 v1 DAGTrainer 同款）；开关接 `visualize` / `visualize_every`（与菜单项16 同款链路，库侧缺省关、model 侧 vis 缺省开），`visualize_every>1` 按 N 批取模降频；预览数据取 CPU 侧批数据、零 GPU readback、关态零开销；无 OpenCV/无头环境软失败。修复轮：`Trainer::~Trainer()` 在触发过预览时 `cv::destroyAllWindows()` 收口窗口，解决带预览训练退出段 0xC0000409（调试器栈取证根因：退出期 HighGUI 销毁残留窗口经本机第三方消息钩子抛异常逃出窗口回调；普通运行修复后 10/10 exit 0）。新增 `test_v3_batch_preview` 8 用例（含 `trainer_destroy_closes_window`）。
+- **feat(AI/neural_network/v3) · DX12 批处理打通 + 对拍（T3）**：移除 `examples/model/train/train_v3.cpp` 强制关批与 `TrainSession` 的 `V3TR1030` 两道拒绝门（`forward_batch` 入口与 `run_forward_node_batched` 守卫），RHI 批化按批节拍执行并逐节点记 `backend=cpu, reason=batch_rhi`；新增 `test_v3_batch_parity` 3 用例（CPU 批 vs 逐样本紧容差 1e-5；RHI 批 vs 逐样本跨设备相对 5e-2；RHI 批 vs CPU 批跨设备相对 5e-2）。
+- **feat(AI/neural_network/v3) · GPU 批前向/批反向接线 + 算子内核提速（T5）**：缺省 `MYLIB_V3_TRAIN_BATCH_GPU=1` 时 `run_forward_node_batched_gpu` 整批 B=n 调 `forward_device` / `forward_multi_device`，`backward_batched` 调 `backward_gpu_tensor` / `backward_gpu_multi_tensor`，输入梯度 GPU 侧累加、参数梯度 pending 批尾 `finish_gpu_pending` 读回；BN 按用户裁定标准 mini-batch 统计；GPU 未接住节点回落 CPU 批/回放并记 `batch_rhi`。开关缺省：`MYLIB_V3_TRAIN_BATCH_GPU`、`MYLIB_V3_TRAIN_CMD_BATCH`、`MYLIB_V3_TRAIN_GRAD_EPILOGUE`、`MYLIB_V3_CONV_BWD_PARALLEL`、`MYLIB_V3_BN_FAST` 均开，`MYLIB_V3_CONV_GEMM8`=0，`MYLIB_V3_TRAIN_NODE_TIMING`=0。内核：conv2d fp32 前向 32×32 分块（每线程 4×4 输出）、反向 dW 组归约限 WN=OC*IC*K*K≤1024 + db 并行（空间分段+二段归约版弃用）、dX 预计算快速路径；BN 训练态 fp32 前向/反向空间并行（仅 T=EC/C≥4096 生效）。新增 `bench_train_perf`（无参打印固定协议）与 `test_v3_train_cmd_epilogue` 2 用例。
+- **feat(tests) · 登记**：`tests/ai/neural_network/CMakeLists.txt` 末尾纯追加 `test_v3_save_artifacts` / `test_v3_batch_parity` / `test_v3_batch_preview` / `test_v3_train_cmd_epilogue` / `bench_train_perf` 登记块（C1 预授权，只追加不改既有行）。
+
+### 🐞 Fixed
+- **fix(AI/neural_network/v3/run) · 启动期 0xC0000409（T3.5）**：根因 `TrainSession::route_device` 逐算子循环按 `nodes.size()` 索引 `plan.operators` 越界读（训练计划 nodes 含无算子实例的损失节点，实测 nodes=38/ops=37），越界堆字节被 `dynamic_cast` 打成 `std::__non_rtti_object` 访问违例 → `std::terminate` → 0xC0000409；修复为 `src/AI/neural_network/v3/run/train_session.cpp` route_device 循环加 `i < plan_.plan.operators.size()` 边界守卫；修复后 `model.exe --train yolov8n puss-anime 1 --engine v3` 连续 10 次 exit=0。
+- **fix(AI/neural_network/v3/train) · 带预览训练退出段 0xC0000409（T4 修复轮）**：见 Added 预览条（Trainer 析构销毁预览窗口，窗口存在是退出崩溃的必要条件；与 T3.5 启动段不同位点）。
+- **fix(AI/neural_network/v3/run) · 回退档 `MYLIB_V3_TRAIN_BATCH_GPU=0` 的 V3TR1029**：GPU 批关闭时把栈化输入镜像的新鲜度置位，T3 CPU 批回退路径可用（质量轮冒烟 1391.23 ms/图）。
+
+### 🔧 Changed
+- **T1 首跑审计与基线（不改码）**：定案训练产物现场清单与 ONNX 缺失事实；原始基线（缺省 batch=10/640/DX12、逐样本 GPU 档、puss-anime 261 图）462–478 ms/图，并完成阶段/逐节点归因；据此报用户敲定 C4 目标（用户原「~1s/批」为体感口径，作废）。
+- **手册收口（T6）**：`docs/开发手册/ai/neural_network/v3/train.md` §13.19 补 `MYLIB_V3_BN_FAST` 开关行、T5 质量轮独立读数（180.10/180.50 ms/图）与电源方案口径（实现轮 Silent、质量轮 Turbo，按用户裁定不判退化）；§13.16/§13.15.1/§13.15.9 标注 T3/T5 口径更替（GPU 批接线、BN mini-batch 语义、对拍容差与 `last_batch_gpu_fwd_cpu` 含义），新增「T5 更新」段；`gpu_backend.md` §12 为历史裁定加注 T3/T5 更替、§12.7 补 `MYLIB_V3_BN_FAST` 与质量轮读数；`executor.md` §10.4 注明 GPU 批不改批节拍/节点行数口径；代码注释同步（`conv2d_operator.cpp` 缺省并行口径、`train_session.h` 对拍措辞与 RHI 臂口径、`train_session.cpp` T3 批节拍注释），均为注释级、无行为改动。
+- **根文档**：CHANGELOG 增本条（Added/Fixed/Changed/验证/挂账）；CONTEXT 同步活跃方向、里程碑与已知问题；README 仅更新日期指针（§9.2），无正文改动。
+- **未升号**：权威值 `cmake/Variables.cmake` 的 `MYLIB_VERSION` 仍为 1.14.35；README/CONTEXT/CHANGELOG 顶部三处一致。
+
+### 📊 验证
+- **T5 质量轮（独立子代理，2026-12-19）**：构建 model + 14 测试 + bench_train_perf 共 16 目标通过；14 项回归全绿；独立 bench 缺省 batch 档 median 180.099 / 180.497 ms/图（zhizhiworkroom take=8、batch=10、640、DX12、epochs=5；相对 T1 基线 462–478 ms/图 ≈2.56–2.65×，达 ≥2× 硬线、未达 3× 预期 157 ms/图、未进 <1s/批）；persample 355.748 ms/图（同窗 batch/persample=1.98×）；回退档 `MYLIB_V3_TRAIN_BATCH_GPU=0` 1391.23 ms/图；C1/C10/§7 合规；fwd_gpu=37、bwd_gpu=32+5、fwd/bwd_batch_cpu=0。
+- **T6 收口（2026-12-19）**：仅文档/注释改动；CTest `-C Release` 复跑本专项相关 18 项全绿（`test_v3_batch_parity` / `test_v3_save_artifacts` / `test_v3_batch_preview` / `test_v3_train_cmd_epilogue` / `bench_train_perf`（无参打印协议） + `test_v3_train_gpu` / `test_v3_train_batch` / `test_v3_trainer` / `test_train_plan` / `test_train_session` / `test_train_loss_bridge` / `test_gpu_parity_ops` / `test_op_parity_operators` / `test_op_parity_fusion` / `test_gpu_dense_backward_dx12` / `test_trainer_onnx_export` / `test_v3_train_profile` / `test_v3_train_profile_off`，18/18 Passed，16.63 s；二进制为 T5 终验重建版，注释改动未重建）；文档事实/默认值/开关名与代码 diff 核对；仓库内链接与版本指针三处一致。
+- **T1–T4 质量轮**：各自实现轮+质量轮通过（T2 产物清单/CSV/失败路径断言；T3 批节拍与对拍；T3.5 连续 10 次启动成功；T4 修复轮+审查轮带预览短训练 exit 0 连续 10/10、8 用例）；最终质量轮见下。
+- **最终质量轮（独立子代理，2026-12-19）**：聚合构建 examples 0 error、model 与 18 个受影响测试及 bench_train_perf 0 error（test_ai 聚合既有失败非本专项）；全量 CTest 本专项 18/18 Passed（既有失败/挂起项已归因，非本专项）；独立 bench 缺省 batch 档 median 178.724 ms/图（zhizhiworkroom take=8、batch=10、640、DX12、epochs=5；相对 T1 基线 462–478 ≈2.59–2.67×，达 ≥2× 硬线、未达 3× 与 <1s/批）；persample 345.434 ms/图（同窗 batch/persample=1.93×）；缺省档走 GPU 批（fwd_gpu=37、fwd_batch_cpu=0、bwd_gpu=32+5、bwd_batch_cpu=0）；T2 短训练 3 次 exit 0、产物恰 15 件无 _config.json；T3/T4/T3.5 回归全绿；C1/C10/§7 合规；判定通过。
+
+### 📌 挂账 / 注意
+- **3× 预期未达**：当前 180.10–187.12 ms/图（≈2.47–2.65× T1 基线），距 157 ms/图仍有差距；可继续方向：c2f/detect_head 等算子内核、GPU 批路径 BN 统计/命令批合并与损失输出下载削减。
+- **最终质量轮已完成（2026-12-19）**：全量/聚合构建 + 全量 CTest + 独立 bench/对拍/落盘断言已跑，本专项 18/18 绿；既有 test_ai 失败与全量 CTest 失败/挂起项已归因非本专项；3× 预期仍未达（178.72 vs ≤157），留挂账。
+- **BN mini-batch 语义**：GPU 批路径含 BN 节点按整批 n 样本统计（用户裁定），batch 与逐样本训练轨迹不同（epoch-0 loss n=8 47.2747 vs 逐样本 46.9285，约 +0.7%），对拍按跨设备 5e-2；对拍主用例无 BN 节点，BN 语义主要由手册与用户裁定钉住。
+- **退出段 0xC0000005**：调试器下偶见（`model.exe` 静态析构段，读地址 -1），用户裁定「退出段 0xC0000005 为预存，成因复杂但无害。」，不作否决项。
+- **电源策略口径**：实现轮 Silent、质量轮 Turbo 的跨窗口读数按用户裁定不计为性能退化；性能判定用同次运行相对值/相对基线倍数，读数须注明窗口与电源方案。
+- **既有基线红/并行会话项**：`test_trainer`（register_backend LNK2001 族）、`test_dag_trainer`（既有断言红）、`test_pose_e2e`（SKIP 语义）等既有登记不作本专项红；并行会话文件（`cmake/Variables.cmake`、根 `CMakeLists.txt`、`compute_shader.h`、`docs/开发手册/debug/**`、`docs/开发手册/rhi/debug/**`、`docs/compose/checkpoints/s-feec21ec2f/` 等）未触碰。
+- **`MYLIB_V3_TRAIN_BATCH_GPU=0` 回退档**性能受窗口负载影响大（1391–2471 ms/图），仅作 A/B 能力保留，不可作默认。
+
+---
 
 ## [Unreleased] - 2026-12-18（CV/RHI 截图函数重写与 present 钩子联合开发 + examples/model 实时截图流图像口集成，质量轮通过）
 
@@ -112,7 +151,7 @@
 ### 📌 挂账 / 注意
 - **v1dx12 未完全排除小幅回退**：最终质量轮同窗单对 +5.5%（51.53→54.36s，历史 51–61s 散度内；T8-6 +0.05%、T8-7 −1.00%），需干净窗口 ≥3 对同窗复核后确认（用户裁定 v1 不得变慢）。
 - **v3dx12 性能待干净窗口复核**：最终质量轮窗口 old 114.12/new 190.53s，两者路由/计数逐项相同且 old 亦 2 倍历史 57s ⇒ 环境/GPU 污染、本窗不可用；128 协议有效同窗每臂仅 1 对，未达 C6 ≥3 次重复/中位/散度。
-- **demo v3+DX12 启动期崩溃高频**：exit -1073740791，最终质量轮 11/12 次失败（第 12 次成功，成功次 loss/产物/推理均正常；T8-5 记录约 1/4–1/5），属历史登记 flake（T8-3/T8-7 同类），影响交付路径可用性，建议单独立项定位根因。
+- **demo v3+DX12 启动期崩溃高频**：exit -1073740791，最终质量轮 11/12 次失败（第 12 次成功，成功次 loss/产物/推理均正常；T8-5 记录约 1/4–1/5），属历史登记 flake（T8-3/T8-7 同类），影响交付路径可用性；**已修复（T3.5）**：根因是 `TrainSession::route_device` 逐算子下发设备循环按 `nodes.size()` 索引 `plan.operators` 越界读（训练计划 nodes 含无算子实例的损失节点，实测 nodes=38/ops=37），越界堆字节被 `dynamic_cast` 打成 `std::__non_rtti_object` 访问违例、未捕获 → `std::terminate` → 0xC0000409；修复处 `src/AI/neural_network/v3/run/train_session.cpp` route_device 循环加 operators 边界守卫，验证见 train.md §13.17。
 - **数据集 123 单图 train_profile_probe old/new 与 ON 态 profile 未独立重取**：探针开态需全局 `MYLIB_DEBUG_LAYER=ON` 重编整树，会污染并行会话构建；`forward_rows=15` 与 profile 产物 schema 未在 ON 态复核。替代证据：三路位级内核测试、128 协议 loss、两 profile 指纹、bench 日志 CPUDispatch AVX-512。
 - **3 epoch 曲线在最终质量轮未独立复跑**：按用户 23:25 截止指示中止；沿用 T8-7 记录（v3cpu 36.747→16.0947→15.0744、v3dx12 36.8122→16.1575→14.6473，nan=0）。
 - **GPU 反向失败回退 CPU 分支仅代码审查**、无实机注入测试（既有遗留）。

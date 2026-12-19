@@ -2,7 +2,7 @@
 
 > 模块文件：include/AI/neural_network/data/batch_visualizer.h（声明）+ src/AI/neural_network/data/batch_visualizer.cpp（实现）
 > 职责：训练批与推理批的可视化拼图，把 CHW float 图像与 GT/预测框画成 OpenCV 画布，并提供 Sample 到绘图格式的转换。
-> 交叉链接：[../README.md](../README.md)、[dataset.md](./dataset.md)、[../training/training_visualizer.md](../training/training_visualizer.md)、[../inference/post_processor.md](../inference/post_processor.md)
+> 交叉链接：[../README.md](../README.md)、[dataset.md](./dataset.md)、[../training/training_visualizer.md](../training/training_visualizer.md)、[../inference/post_processor.md](../inference/post_processor.md)、[../v3/train.md](../v3/train.md)（T4：v3 训练批次预览调用侧）
 
 ## 目录
 
@@ -23,7 +23,7 @@ batch_visualizer 是绘图辅助层。to_batch_inputs/to_batch_targets 把 [data
 | 能力 | 归属 | 说明 |
 |---|---|---|
 | 张量转绘图格式、拼图绘制 | 本模块 | USE_OPENCV 门控 |
-| 训练预览触发 | [../training/dag_trainer.md](../training/dag_trainer.md) | cfg.visualize 开关 |
+| 训练预览触发 | [../training/dag_trainer.md](../training/dag_trainer.md)（v1）与 [../v3/train.md](../v3/train.md)（v3，T4） | v1 `cfg.visualize` / v3 `TrainOptions.visualize` 开关 |
 | 推理结果生成 | [../inference/post_processor.md](../inference/post_processor.md) | detections 来源 |
 
 ## 2. 引入方式与依赖

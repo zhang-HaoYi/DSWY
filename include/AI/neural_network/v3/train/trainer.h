@@ -193,6 +193,16 @@ struct EpochStats {
     std::size_t nan_batches = 0;           // 本 epoch 有多少个批次的梯度含非有限元素
 };
 
+// 单样本验证预览的原始数据（T2 落盘：validation 拼图与检测指标的共同数据源）。
+// 三个张量逐样本对齐：input 是 eval 态前向所用的画布输入、target 是该样本标注
+// （{N,5}，cls + 画布系归一化 ltrb）、det_raw 是检测头原始输出（未解码）。
+// 解码（v3 公共合并适配 + det NMS）放在产物落盘侧，本类不引入解码依赖。
+struct ValPreviewItem {
+    Tensor input;
+    Tensor target;
+    Tensor det_raw;
+};
+
 // 检查点信息（保存与载入共用）
 struct CheckpointInfo {
     bool stateful_optimizer = false;  // 保存时优化器是否带状态（true ⇒ 拒绝续训）
@@ -209,6 +219,24 @@ struct CheckpointInfo {
     std::uint64_t parameter_elements = 0;
 };
 
+// ─── T4 批次预览触发门（关态零开销的可测载体）────────────────────────────────
+// 每批调用一次 tick()：关态（enabled=false 或 every<=0）恒返回 false 且不推进游标，
+// 批循环侧因此只读两个配置字段即短路（无拷贝、无绘制、无窗口调用）；开态按游标对
+// every 取模降频——every=1 每批触发（v1 缺省逐批语义），every=3 在第 0/3/6... 批触发，
+// 即每 3 批一次。游标跨 epoch 连续推进（预览是全局节拍，不按轮重置）。
+struct BatchPreviewGate {
+    bool enabled = false;
+    int every = 1;
+    std::uint64_t cursor = 0;
+
+    bool tick() {
+        if (!enabled || every <= 0) return false;
+        const bool fire = (cursor % static_cast<std::uint64_t>(every)) == 0;
+        ++cursor;
+        return fire;
+    }
+};
+
 class Trainer {
 public:
     // net 只在构造期借用（失败信息里的诊断用）；训练期全部从计划读参数
@@ -220,6 +248,15 @@ public:
     static mylib::result<std::unique_ptr<Trainer>> create(
         const NetworkConfig& net, ::AI::neural_network::data::Dataset& ds,
         const TrainOptions& train, const TrainerOptions& opts = TrainerOptions());
+
+    // 析构（T4 修复轮）：USE_OPENCV 下销毁本训练器开出的 HighGUI 预览窗口
+    // （cv::destroyAllWindows），把窗口生命周期在训练器析构时收口、即进程退出段
+    // 之前。否则「训练样本」窗口留到进程退出，退出期 HighGUI onexit 清理
+    // （execute_onexit_table 调用栈上的 cvDestroyAllWindows）派发窗口消息时，
+    // 消息回调链中的第三方消息钩子模块抛出的异常会逃出窗口回调，进程以
+    // 0xC0000409 失败（带预览完整训练 A/B 复现）。析构覆盖正常收尾与训练失败/
+    // 提前返回等全部路径（调用方以 unique_ptr 持有本对象）。
+    ~Trainer();
 
     Trainer(const Trainer&) = delete;
     Trainer& operator=(const Trainer&) = delete;
@@ -235,6 +272,14 @@ public:
 
     // 跑完剩余轮次（从已完成轮次起），逐轮读数进 history()
     mylib::result<std::vector<EpochStats>> fit();
+
+    // 取第 epoch 轮的验证预览数据（T2 落盘：validation/epoch_N 拼图与检测指标的数据源）。
+    // 取样口径与 v1 dag_trainer.cpp:2665-2674 一致：val 划分非空取 val，空则回退训练集
+    // 索引池，mt19937(seed+epoch) 洗牌后截断到 max_samples（0 = 不截断）。逐样本在
+    // eval 态前向（EvalModeGuard：BN 用 running 统计、不更新，退出恢复训练态），
+    // 单样本读取或前向失败跳过（与 evaluate_val 同）。无可用样本返回空表（不报错）。
+    mylib::result<std::vector<ValPreviewItem>> collect_val_preview(int epoch,
+                                                                   std::size_t max_samples);
 
     // ─── 检查点 ───
     mylib::result<void> save_checkpoint(const std::filesystem::path& path) const;
@@ -284,6 +329,9 @@ public:
     std::uint64_t parameter_elements() const noexcept { return param_elements_; }
     // 参数快照（名字 + 逐元素值；同 seed 两次运行应逐位相同）
     std::vector<std::pair<std::string, std::vector<float>>> parameter_snapshot() const;
+    // T4 批次预览：实际触发绘制的次数（关态恒 0；触发即计数，窗口绘制失败不回滚）。
+    // 用例据此断言关态零调用与 visualize_every 降频语义。
+    std::uint64_t preview_fire_count() const noexcept { return preview_fire_count_; }
 
 private:
     void init(const NetworkConfig& net);
@@ -295,6 +343,11 @@ private:
                                       std::vector<std::vector<std::size_t>>& out) const;
     // 逐样本前向并返回 det 输出（尺寸校验在调用处）
     mylib::result<Tensor> forward_det(const Tensor& input);
+    // T4 批次预览：当前批次图像网格 + GT 框（v1 dag_trainer 同款窗口「训练样本」）。
+    // 输入全部来自 CPU 侧批数据，实现内无 download/同步等 GPU readback 调用。
+    void show_batch_preview(const std::vector<Tensor>& inputs,
+                            const std::vector<Tensor>& targets,
+                            int epoch, std::size_t batch_no);
     // 批内取出一个样本（画布校验）
     mylib::result<::AI::neural_network::data::Sample> fetch(::AI::neural_network::data::Dataset& ds,
                                                                    std::size_t index) const;
@@ -332,6 +385,9 @@ private:
     std::vector<EpochStats> history_;
     int completed_epochs_ = 0;
     std::uint64_t steps_ = 0;
+    // T4 批次预览：触发门（构造期从 cfg_ 装载，批循环每批 tick 一次）与触发计数
+    BatchPreviewGate preview_gate_;
+    std::uint64_t preview_fire_count_ = 0;
 
     std::string code_;
     std::string error_;

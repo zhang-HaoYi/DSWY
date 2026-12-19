@@ -142,20 +142,30 @@ inline mylib::result<MergedRaw> merge_det_kpt(const v3::ExecPlan& plan,
     }
     if (!all_shaped) {
         hw.clear();
-        if (det_node->inputs.size() == 3 && canvas_h > 0 && canvas_w > 0) {
-            constexpr std::int64_t kStrides[3] = {8, 16, 32};
-            for (int s = 0; s < 3; ++s) {
-                const std::int64_t h = canvas_h / kStrides[s];
-                const std::int64_t w = canvas_w / kStrides[s];
+        // 第二来源：detect_head 声明的 strides（图上事实；detect_head 契约要求该键，
+        // lower.cpp 对缺失直接拒绝）。缺键时保持既有缺省 {8,16,32} 推导——非缺省
+        // strides 的网络（如小画布 4/8/16）必须用声明值，否则分尺度锚点数与真实输出
+        // 元素数不符，必被下方元素数校验以 V3P1001 拒绝。
+        std::vector<std::int64_t> strides = {8, 16, 32};
+        if (auto it = det_node->params.find("strides"); it != det_node->params.end()) {
+            if (auto* v = std::get_if<std::vector<std::int64_t>>(&it->second)) {
+                if (!v->empty()) strides = *v;
+            }
+        }
+        if (det_node->inputs.size() == strides.size() && canvas_h > 0 && canvas_w > 0) {
+            for (std::size_t s = 0; s < strides.size(); ++s) {
+                const std::int64_t st = strides[s];
+                const std::int64_t h = canvas_h / st;
+                const std::int64_t w = canvas_w / st;
                 if (h <= 0 || w <= 0) {
                     return fail("画布 " + std::to_string(canvas_h) + "x" +
-                                std::to_string(canvas_w) +
-                                " 对三尺度 strides 8/16/32 过小");
+                                std::to_string(canvas_w) + " 对 strides " +
+                                std::to_string(st) + " 过小");
                 }
                 hw.emplace_back(h, w);
             }
         } else {
-            return fail("detect_head 输入 value 无形状，且无法按三尺度 strides 推导");
+            return fail("detect_head 输入 value 无形状，且无法按声明 strides 推导");
         }
     }
     if (hw.empty()) return fail("detect_head 没有输入");

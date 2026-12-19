@@ -658,8 +658,9 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 
 - 目录：`res/models/<model_name>/`；`class_name.txt` 与 v1 同格式（逐行类名，按 class id 升序）。
 - `<name>.onnx`：结构取装配期同一份 IR（含 det 任务 head spec 与输入形状 `{1,3,img,img}`），权重取训练计划的算子表（只导前向节点）；导出走 T4 的标准域导出链路（`frontend::export_ir_to_onnx`，opset 13，自定义域计数 0），`input_dims` 按训练画布，`rule_set_version` / `bitmap_version` 取编译结果（导出端不编造）。
-- **不写 `_config.json`**（v3 弃用）；日志明确打印「产物: ONNX-only」与导出报告（nodes/initializers/elements/custom_nodes）。
-- 可视化与「导出格式 (Export)」两项属于 v1 路径，v3 训练不消费（产物固定 ONNX-only），日志会说明。
+- **T2 落盘对齐（2026-12-18）起**，训练完成后的目录恰为 `class_name.txt` + `<name>.onnx` + `<name>_best.onnx` + `<name>_final.onnx` + `validation/epoch_N/val_epoch_N.png` + `visualization/`（loss/lr/pr/f1 曲线 csv+png、混淆矩阵、summary），写盘全部落在库侧 `v3::train::Artifacts`（demo 只做配置映射与目录定位），口径与取证见 [train.md](./train.md) §13.9.1。
+- **不写 `_config.json`**（v3 弃用）；日志打印导出报告（nodes/initializers/elements/custom_nodes）与产物清单行。
+- 「导出格式 (Export)」属于 v1 路径，v3 训练不消费；可视化相关项中 `vis_enabled` 接 `visualization/` 总开关、`val_interval > 0` 接验证图开关（与 v1 同门），逐曲线开关 v3 缺省全开、不消费。
 
 **错误码**：`V3TR1027`（ONNX 产物导出失败；底层 `V3C*` 消息原样带在括号里，如写盘失败 `V3C1033`）；`V3TR1028`（设备建立失败：DX12 不可用/后端不是 directx12，详见 [train.md](./train.md) §13.7）。详见 [train.md](./train.md) §13.7。
 
@@ -682,16 +683,16 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 | `model --train t85-v1-cpu 123 1 --batch-size 1 --device cpu`（缺省引擎 V1） | exit 0；v1 三件套产物（`*_config.json` + `*_best.onnx` + `*_final.onnx` + `class_name.txt`）、`网络配置 roundtrip 自证通过`、`训练完成！最终损失: 28.879131`，缺省行为未变 |
 | `model --config train_cfg_v3_dx12.json`（`train.engine=v3`、`device=dx12`） | 单独打印配置：`[train] engine = v3` 等键值；`--config … --train` 成功次 exit 0，日志与 `--engine v3 --device dx12` 路径一致（`gpu-evidence` 37/0、`train_loss=28.879126`、ONNX-only 产物），配置键 `train.engine` 生效 |
 
-- **既有 flake 登记**：T8-5 取证窗口内 v3+DX12 出现**启动期进程崩溃 `exit -1073740791`**，崩溃点在校验设备已初始化之后、`[gpu-evidence]` 之前（日志停在 `<NN_Compute> 设备选择日志`）：数据集 4 共 4 次尝试 1 次成功；`--config` 路径 5 次尝试 1 次成功；同一条数据集 123 命令重复运行也出现成功/崩溃交替。成功运行读数一致（`gpu-evidence` 37/0、loss 与产物同上）。该 flake 与 T8-3/T8-7 已登记的「探针/bench 偶发启动期崩溃 exit -1073740791」及 `test_v3_train_gpu` 的 AV flake 同类，**非 T8-5 改动引入**（本轮只改 examples/model 设备映射/CLI/UI 文本 + 训练期间 env 开关，未改库）。最终质量轮需重试取有效读数、登记频率并考虑定位根因。
+- **既有 flake 登记**：T8-5 取证窗口内 v3+DX12 出现**启动期进程崩溃 `exit -1073740791`**，崩溃点在校验设备已初始化之后、`[gpu-evidence]` 之前（日志停在 `<NN_Compute> 设备选择日志`）：数据集 4 共 4 次尝试 1 次成功；`--config` 路径 5 次尝试 1 次成功；同一条数据集 123 命令重复运行也出现成功/崩溃交替。成功运行读数一致（`gpu-evidence` 37/0、loss 与产物同上）。该 flake 与 T8-3/T8-7 已登记的「探针/bench 偶发启动期崩溃 exit -1073740791」及 `test_v3_train_gpu` 的 AV flake 同类，**非 T8-5 改动引入**（本轮只改 examples/model 设备映射/CLI/UI 文本 + 训练期间 env 开关，未改库）。**根因已于 T3.5 定位并修复**（train.md §13.17），本条保留为修复前状态。
 
 **取证**（ctest `test_trainer_onnx_export`，2 用例全绿）：合成 CBS 小网（画布 64、nc=2、reg_max=16，stride 4/8/16）+ 合成数据集，`max_train_samples=8`、batch=4 跑 1 epoch（train_loss=25.0118，batches=2，steps=2）⇒ 导出 `<name>.onnx` 21667 B，目录清单 `class_name.txt,<name>.onnx`（**无 `_config.json`**），report `nodes=37 initializers=41 elements=3902 outputs=1 custom_nodes=0`；`lower_onnx_file → compile → bind_frontend_weights` 回读后前向与训练计划（同权重、eval 语义）逐位相同：`len=22176`、`max_abs=0`。写盘失败路径（父路径是普通文件）确定性返回 `V3TR1027`，不抛异常。
 
 ## 16. examples/model 的 v3 推理入口判定（T5-C：ONNX 优先 + 受控回退）
 
 > 模块文件：examples/model/run/v3_entry_decision.h（判定契约：`V3EntryKind` / `V3EntryDecision` / `decide_v3_entry`）、examples/model/run/v3_entry_decision.cpp（唯一实现）、examples/model/run/inference_v3_run.cpp（装配：主路径 / 旧版兼容 / 受控回退）、examples/model/CMakeLists.txt（末尾纯追加源文件）
-> 交叉链接：[frontend_onnx.md](./frontend_onnx.md)（ONNX 前端与 matcher 支持面）、[train.md](./train.md) §13.9（v3 训练产 ONNX-only）、本节对上位口径的落地见 §15（v3 训练产物不写 `_config.json`）
+> 交叉链接：[frontend_onnx.md](./frontend_onnx.md)（ONNX 前端与 matcher 支持面）、[train.md](./train.md) §13.9（v3 训练产物清单与 ONNX 出口）、本节对上位口径的落地见 §15（v3 训练产物不写 `_config.json`）
 
-**为什么要改**：v3 训练产物是 **ONNX-only**（`<name>.onnx` + `class_name.txt`，**无需 `_config.json`**）。改前入口判定的口径是「存在 `<名>_config.json` ⇒ 走 JSON」，于是三件套齐全的旧模型目录（`yolov8n-office-old`）会被旧配置劫持，而 v3 新产物只能靠「恰好没有配置文件」偶然走对主路径——语义与交付契约（§0.1）相反。T5-C 把优先级翻正。
+**为什么要改**：v3 训练产物不含 `_config.json`（T2 起为 `<name>.onnx`/`_best`/`_final` + `class_name.txt` + `validation/` + `visualization/`，仍无 `_config.json`）。改前入口判定的口径是「存在 `<名>_config.json` ⇒ 走 JSON」，于是三件套齐全的旧模型目录（`yolov8n-office-old`）会被旧配置劫持，而 v3 新产物只能靠「恰好没有配置文件」偶然走对主路径——语义与交付契约（§0.1）相反。T5-C 把优先级翻正。
 
 **判定优先级（唯一实现在 `decide_v3_entry`，三种组合全覆盖）**
 

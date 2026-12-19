@@ -188,8 +188,10 @@ struct ExecPlan {
     MemoryPlan memory;
     std::vector<std::string> backward_order;  // train 变体：反向序；infer = 空
 
-    // 权重承载（不入 hash）：与 nodes 等长的算子实例，由编译 keyed factory 创建，
-    // 权重由 compile::bind_weights 按算子名回填
+    // 权重承载（不入 hash）：由编译 keyed factory 创建，权重由 compile::bind_weights
+    // 按算子名回填。编译期与 nodes 等长；train 变体在 train_plan 段 3 追加损失节点后
+    // nodes 会比 operators 多出损失节点数（损失节点无算子实例），按节点下标索引
+    // operators 时必须带 operators 边界守卫。
     std::vector<std::shared_ptr<OperatorBase>> operators;
 
     // 确定性结构文本（排除 operators 权重/实例；无指针、无时间戳）

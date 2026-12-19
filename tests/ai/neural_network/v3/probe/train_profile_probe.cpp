@@ -8,8 +8,9 @@
 //       img=640、batch=1、seed=42、epochs=1、yolov8n 预设、operator_fusion=false、
 //       detect_head num_classes 按数据集类别数显式钉住（1）、lr_scheduler=none、
 //       sgd momentum=0.937 wd=0.0005（sample_scope_train_config 的 lr=0.02）。
-//       CPU 臂按 MYLIB_V3_TRAIN_BATCH=0（逐样本节拍）；DX12 臂必须 MYLIB_V3_TRAIN_BATCH=0
-//       （批化 n>1 被 V3TR1030 拒绝）。退出码：0 = 正常跑完；1 = 硬失败。
+//       CPU 臂缺省批化（本探针协议 batch=1，逐样本语义天然成立）；DX12 臂自 T3 起
+//       批化放行（V3TR1030 不再产出），batch=1 同样按逐样本语义执行；如需显式逐样本
+//       档可置 MYLIB_V3_TRAIN_BATCH=0。退出码：0 = 正常跑完；1 = 硬失败。
 //
 // 定向（不进 ctest、不进默认构建）：
 //   cmake --build build --config Release --target train_profile_probe

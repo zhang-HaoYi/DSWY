@@ -40,6 +40,12 @@
 #include "AI/neural_network/v3/train/train_profile.h"
 #include "message/print.hpp"
 #include "rhi/device.h"
+// T4 批次预览：复用 data::batch_visualizer 绘制（与 v1 DAGTrainer 同一实现，不新写
+// 绘图）。无 OpenCV 构建下只保留触发计数与日志，绘制/窗口段整段被宏门控剔除。
+#ifdef USE_OPENCV
+#include <opencv2/highgui.hpp>
+#include "AI/neural_network/data/batch_visualizer.h"
+#endif
 
 namespace AI::neural_network::v3::train {
 
@@ -257,6 +263,10 @@ void Trainer::init(const NetworkConfig& net) {
     // aligned_allocator 的全局对齐值，必须在任何张量分配之前执行；v1 由
     // RuntimeScheduler::init 初始化，v3 此前没有入口调用它，GEMM 只能落 NAIVE。
     core::CPUDispatch::instance().init();
+    // T4 批次预览触发门：从配置装载一次；关态（visualize=false 或 visualize_every<=0）
+    // 下批循环每次 tick 只读两个字段即短路，不拷贝、不绘制、不调窗口。
+    preview_gate_.enabled = cfg_.visualize;
+    preview_gate_.every = cfg_.visualize_every;
     // ── 1) 训练配置校验（全部确定性拒绝，不静默兜底）────────────────────────────
     if (cfg_.epochs < 0) {
         fail(kErrTrainerConfig, "epochs 不能为负（" + std::to_string(cfg_.epochs) + "）");
@@ -737,6 +747,64 @@ mylib::result<Tensor> Trainer::forward_det(const Tensor& input) {
 }
 
 // ==============================================================================
+// T4 批次预览
+// ==============================================================================
+
+// 窗口生命周期收口（T4 修复轮）：预览窗口由 show_batch_preview 开出后必须在训练器
+// 析构时销毁，不得带进进程退出段。修复前 src/ 全仓没有任何 destroyAllWindows 调用，
+// 「训练样本」窗口一直开到进程退出；退出期 HighGUI 的 onexit 清理
+// （ucrtbase!execute_onexit_table 调用栈上的 cvDestroyAllWindows）向窗口派发消息时，
+// 消息回调链中的第三方消息钩子模块（取证机为 MyDockFinder 的 dockmod64.dll）抛出的
+// 异常逃出窗口回调，进程以 0xC0000409（调试器观测为 0xC000041D 用户回调异常）失败，
+// 崩点在全部清理日志（Network cleanup / DX12 关闭 / ShaderLoader 已关闭）之后。
+// 析构路径覆盖 train_epoch/fit 的正常收尾与训练失败、提前返回等全部出口（调用方以
+// unique_ptr 持有）；未触发过预览则不发任何 GUI 调用（关闭态零开销口径延伸到析构），
+// 销毁异常吞掉（析构不得抛出）。
+Trainer::~Trainer() {
+#ifdef USE_OPENCV
+    if (preview_fire_count_ == 0) return;
+    try {
+        cv::destroyAllWindows();
+    } catch (...) {
+        // 无 GUI 环境或窗口已由外部关闭：销毁失败不改变训练结果，静默降级
+    }
+#endif
+}
+
+// 当前批次图像网格 + GT 框（v1 dag_trainer.cpp:2119-2131 同款：data::batch_visualizer
+// 绘制 + cv::imshow 独立窗口「训练样本」+ waitKey(1)）。输入是 CPU 侧批数据（取材后、
+// 上 GPU 前），实现内不出现 download / 同步等 GPU readback 调用。触发即计数：窗口绘制
+// 失败（无头/无窗口环境）降级为告警日志，不中断训练也不回滚计数。
+void Trainer::show_batch_preview(const std::vector<Tensor>& inputs,
+                                 const std::vector<Tensor>& targets,
+                                 int epoch, std::size_t batch_no) {
+    ++preview_fire_count_;
+    if (cfg_.log) {
+        print(MES::_inf, "[trainer] 批次预览: epoch {} batch {} 样本={} 窗口=训练样本",
+              epoch, batch_no, inputs.size());
+    }
+#ifdef USE_OPENCV
+    if (inputs.empty()) return;
+    const auto batch_inputs = ::AI::neural_network::data::to_batch_inputs(inputs);
+    const auto batch_targets = ::AI::neural_network::data::to_batch_targets(targets);
+    if (batch_inputs.empty()) return;
+    // 画布边长由数据反推（与 v1 dag_trainer.cpp:2122-2123 同式）：CHW 展平元素数 / 3
+    // 开平方；非方图或元素数不足时 draw_batch_preview 返回空图，直接跳过窗口。
+    const int flat_per_ch = static_cast<int>(batch_inputs[0].size() / 3);
+    const int img_size = static_cast<int>(std::sqrt(static_cast<double>(flat_per_ch)));
+    const auto preview = ::AI::neural_network::data::draw_batch_preview(
+        batch_inputs, batch_targets, img_size);
+    if (preview.empty()) return;
+    try {
+        cv::imshow("训练样本", preview);
+        cv::waitKey(1);
+    } catch (const cv::Exception& e) {
+        print(MES::_war, "[trainer] 批次预览窗口打开失败（训练继续）: {}", e.what());
+    }
+#endif
+}
+
+// ==============================================================================
 // 单 epoch
 // ==============================================================================
 
@@ -768,6 +836,15 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
     std::vector<float> batch_losses;
     batch_losses.reserve(train_batches_.size());
 
+    // 批节拍证据的 epoch 级口径（T3）：前向与批前向计数取本 epoch 增量；批化读数取本
+    // epoch 最后一个 n>1 批（末批常为 nb=1 的退化批，其 batch_stats 是逐样本态，直接
+    // 打末批会误导）。env=0 逃生开关下 saw_batched 恒假，证据行同样自证逐样本。
+    const std::uint64_t fwd_calls_epoch_begin = session_->forward_calls();
+    const std::uint64_t batch_calls_epoch_begin = session_->batch_stats().batch_calls;
+    bool saw_batched = false;
+    std::string last_batched_summary;
+    std::uint64_t last_batched_gpu_fwd_cpu = 0;
+
     for (std::size_t bi = 0; bi < train_batches_.size(); ++bi) {
         const auto& idxs = train_batches_[bi];
         const std::size_t nb = idxs.size();
@@ -781,6 +858,15 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
         // forward_batch 内部退化。
         if (!run::TrainSession::batch_enabled()) {
             // ── 逐样本节拍（A1 之前的行为，一字不改）──
+            // T4 批次预览（逐样本逃生路径同样覆盖）：触发判定在批首做一次；命中批才
+            // 分配并复制预览缓冲（取材后、前向之前的数据），关态两个空向量零分配。
+            const bool preview_now = preview_gate_.tick();
+            std::vector<Tensor> preview_inputs;
+            std::vector<Tensor> preview_targets;
+            if (preview_now) {
+                preview_inputs.reserve(nb);
+                preview_targets.reserve(nb);
+            }
             for (std::size_t s = 0; s < nb; ++s) {
                 V3TPROF_TICK(t_data);
                 auto sample = fetch(*train_ds_, idxs[s]);
@@ -793,6 +879,10 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                 Tensor target = std::move(sample_value.target);
                 if (input.ndim() == 3) input = input.unsqueeze(0);
                 V3TPROF_STAGE("data", t_data, 1, 1);
+                if (preview_now) {
+                    preview_inputs.push_back(input);
+                    preview_targets.push_back(target);
+                }
                 V3TPROF_CONTEXT(static_cast<std::uint64_t>(epoch),
                                 static_cast<std::uint64_t>(bi), session_->forward_calls());
                 V3TPROF_TICK(t_forward);
@@ -826,6 +916,11 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                 }
                 V3TPROF_STAGE("backward", t_backward, 1, 1);
             }
+            // 逐样本路径在整批取材完成后出图（与批化路径的批首出图观感一致：窗口
+            // 每批刷新一次，内容都是「本批原图 + GT 框」）
+            if (preview_now) {
+                show_batch_preview(preview_inputs, preview_targets, epoch, bi + 1);
+            }
         } else {
         // ── 批维栈化节拍（A1，2026-12-13）───────────────────────────────────
         // 一批 N 个样本沿 dim0 栈成 [N,...] 跑一遍前向（节点调用数 N×节点数 → 1×节点数），
@@ -855,6 +950,17 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
         // 于是 R1 门（calls × 批大小 == 样本数）在 data/loss 上是恒等式，在
         // forward/backward 上正是「一次前向吃整批」的新口径。
         V3TPROF_STAGE("data", t_data, nb, nb);
+        // T4 批次预览：取材后、上 GPU 前的 CPU 侧批数据直绘（批化路径在批首出图，
+        // 与 v1 dag_trainer.cpp:2119-2131 同位置同观感）。触发门每批 tick 一次，
+        // 关态只读两个字段即短路；路径内零 GPU readback（无 download/同步调用）。
+        if (preview_gate_.tick()) {
+            std::vector<Tensor> preview_inputs;
+            preview_inputs.reserve(nb);
+            for (const auto& slot : batch_inputs) {
+                if (!slot.empty()) preview_inputs.push_back(slot.front());
+            }
+            show_batch_preview(preview_inputs, batch_targets, epoch, bi + 1);
+        }
         V3TPROF_CONTEXT(static_cast<std::uint64_t>(epoch), static_cast<std::uint64_t>(bi),
                         session_->forward_calls());
         V3TPROF_TICK(t_forward);
@@ -865,6 +971,11 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                 err(kErrTrainerStep, "批前向失败（" + batch_out.message() + "）"));
         }
         V3TPROF_STAGE("forward", t_forward, 1, nb);
+        if (nb > 1 && session_->batch_stats().batched) {
+            saw_batched = true;
+            last_batched_summary = session_->batch_stats().summary();
+            last_batched_gpu_fwd_cpu = session_->gpu_stats().fwd_batch_cpu_nodes;
+        }
 
         // ── 逐样本损失（在批输出的切片上算）+ 批梯度栈化 ──
         // dPred 逐样本产出后沿 dim0 栈回成 [N,...]，一次注入一次反向。
@@ -975,6 +1086,20 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                   epoch, cfg_.epochs, bi + 1, train_batches_.size(), nb, batch_mean,
                   optimizer_->learning_rate());
         }
+    }
+
+    // 批节拍证据行（T3）：每 epoch 一条，随 cfg_.log 输出。批化档 forward_calls_delta
+    // 约等于批数、batch_calls_delta 等于 n>1 批数 ⇒ 一次前向吃整批；MYLIB_V3_TRAIN_BATCH=0
+    // 逃生开关下 forward_calls_delta 等于样本数、batch_calls_delta=0 ⇒ 逐样本节拍。
+    // last_batched 是本 epoch 最后一个 n>1 批的读数（native/fallback 与批内 GPU 落点）。
+    if (cfg_.log) {
+        print(MES::_inf,
+              "[trainer] epoch {} 批节拍: forward_calls_delta={} batch_calls_delta={} "
+              "last_batched={} last_batch_gpu_fwd_cpu={}",
+              epoch, session_->forward_calls() - fwd_calls_epoch_begin,
+              session_->batch_stats().batch_calls - batch_calls_epoch_begin,
+              saw_batched ? last_batched_summary : std::string("none"),
+              last_batched_gpu_fwd_cpu);
     }
 
     st.batches = batch_losses.size();
@@ -1089,6 +1214,64 @@ mylib::result<std::pair<float, std::size_t>> Trainer::evaluate_val() {
     }
     return mylib::result<std::pair<float, std::size_t>>::success(
         {static_cast<float>(sum / static_cast<double>(count)), count});
+}
+
+// ==============================================================================
+// 验证预览（T2：validation/epoch_N 拼图与检测指标的原始数据源）
+// ==============================================================================
+
+mylib::result<std::vector<ValPreviewItem>> Trainer::collect_val_preview(
+    int epoch, std::size_t max_samples) {
+    std::vector<ValPreviewItem> out;
+    if (!valid()) {
+        return mylib::result<std::vector<ValPreviewItem>>::failure(
+            mylib::error_code::invalid_argument, error_);
+    }
+
+    // 取样池：val 划分非空取 val（索引与 evaluate_val 同源），空则回退训练集索引
+    // （v1 dag_trainer.cpp:2665-2669 同口径：val 为空时回退到训练集抽样）
+    ::AI::neural_network::data::Dataset* vds =
+        (val_ds_ != nullptr) ? val_ds_ : train_ds_;
+    std::vector<std::size_t> indices;
+    if (!val_indices_.empty()) {
+        indices = val_indices_;
+    } else {
+        for (const auto& batch : train_batches_) {
+            indices.insert(indices.end(), batch.begin(), batch.end());
+        }
+    }
+    if (vds == nullptr || indices.empty()) {
+        return mylib::result<std::vector<ValPreviewItem>>::success(std::move(out));
+    }
+
+    // 洗牌与截断：与 v1 dag_trainer.cpp:2671-2674 逐语句同法（seed+epoch 可复现）
+    std::mt19937 rng(cfg_.seed + static_cast<unsigned>(epoch));
+    std::shuffle(indices.begin(), indices.end(), rng);
+    if (max_samples > 0 && indices.size() > max_samples) {
+        indices.resize(max_samples);
+    }
+
+    // eval 态前向：只切前向算子 eval（BN 用 running 统计），不触损失 eval 门
+    // （预览不解码损失）；析构恢复训练态，与 evaluate_val 的守卫同款
+    EvalModeGuard guard;
+    guard.enter_eval(*plan_, nullptr);
+
+    out.reserve(indices.size());
+    for (std::size_t idx : indices) {
+        auto sample = fetch(*vds, idx);
+        if (!sample.ok()) continue;  // 与 evaluate_val 一致：单样本失败跳过
+        auto value = std::move(sample).value();
+        Tensor input = std::move(value.input);
+        if (input.ndim() == 3) input = input.unsqueeze(0);
+        auto pred = forward_det(input);
+        if (!pred.ok()) continue;
+        ValPreviewItem item;
+        item.input = std::move(input);
+        item.target = std::move(value.target);
+        item.det_raw = std::move(pred).value();
+        out.push_back(std::move(item));
+    }
+    return mylib::result<std::vector<ValPreviewItem>>::success(std::move(out));
 }
 
 // ==============================================================================

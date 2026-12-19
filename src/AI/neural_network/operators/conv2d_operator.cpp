@@ -32,11 +32,32 @@
 #include <any>
 #include <random>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 
 namespace AI::neural_network::operators {
 
 namespace {
+
+// T5：反向 dW/db 并行开关（MYLIB_V3_CONV_BWD_PARALLEL，每调用读 env，同进程可切）：
+//   "0" = 旧内核（dW/db 均逐元素串行）；"2" = 仅 db 并行（dW 旧内核）；其余（含未设，
+//   缺省）= db 恒走 256 线程组归约，dW 仅小 WN（OC*IC*K*K<=1024）走组归约（大 WN 与
+//   fp16 仍走旧内核）。空间分段+二段归约版 dW 已弃用（同窗配对 A/B 与旧内核持平）。
+inline bool conv_bwd_parallel_enabled() {
+    const char* e = std::getenv("MYLIB_V3_CONV_BWD_PARALLEL");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
+inline bool conv_bwd_dw_parallel_enabled() {
+    const char* e = std::getenv("MYLIB_V3_CONV_BWD_PARALLEL");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0') &&
+           !(e != nullptr && e[0] == '2' && e[1] == '\0');
+}
+// T5 归因开关：MYLIB_V3_CONV_GEMM8=1 时 fp32 前向 GEMM 回到改动前的 8×8 分块内核
+//（缺省 0 = 32×32 分块）。仅用于同窗 A/B 判定分块收益；取值由检查点记录后固定。
+inline bool conv_gemm8_enabled() {
+    const char* e = std::getenv("MYLIB_V3_CONV_GEMM8");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
 
 // 从配置读取整数结构参数（支持 int / double），缺失返回默认值
 size_t get_uint_param(const OperatorConfig& config, const std::string& key, size_t default_val) {
@@ -1306,7 +1327,17 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
         // ── Stage B: 共享内存分块 GEMM — C[OC, S] = W[OC, R] × col[R, S] ──
         {
             rhi::compute_shader_config cfg;
-            {
+            const bool gemm8 = (input.dtype() == gpu::GpuDType::fp32) && conv_gemm8_enabled();
+            if (gemm8) {
+                // T5 A/B 对照：改动前的 8×8 分块（每线程 1 输出）
+                const auto pick = gpu::shaders::pick_shader(
+                    gpu::shaders::k_conv2d_gemm_tiled8_glsl, nullptr,
+                    gpu::shaders::k_conv2d_gemm_tiled8_hlsl, nullptr,
+                    "conv2d_gemm_tiled8",
+                    ctx.backend() == rhi::backend_type::directx12, false);
+                cfg.shader_source = pick.source;
+                cfg.name = pick.name;
+            } else {
                 // 【P6-B R2】GEMM 接 native 源（half 乘 + float 累加，C4）；与
                 // Stage A im2col 同批同 dtype（两阶段 native/路线 A 联动切换）
                 const auto pick = gpu::shaders::pick_shader(
@@ -1349,10 +1380,17 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
             disp->bind_buffer(2, &gpu_bias.buffer(), rhi::descriptor_type::storage_buffer);
             disp->bind_buffer(3, &out.buffer(), rhi::descriptor_type::storage_buffer);
 
-            // dispatch_global(OC, tile_count, 1) — 每个线程算一个输出元素
-            auto dr = disp->dispatch_global(
-                static_cast<uint32_t>(OC),
-                static_cast<uint32_t>(tile_count), 1);
+            // T5：fp32 分块 GEMM 为 32×32 一组（每线程 4×4 输出，算术/同步比 16×）；
+            // 组数按 ceil(M/32) / ceil(count/32) 取，再乘 local_size(8) 换算成 global 线程数。
+            // fp16 变体与 GEMM8 A/B 对照仍是 8×8 一组（每线程 1 输出）。
+            const bool tiled32 = (input.dtype() == gpu::GpuDType::fp32) && !gemm8;
+            const uint32_t gemm_gx = tiled32
+                ? static_cast<uint32_t>(((OC + 31) / 32) * 8)
+                : static_cast<uint32_t>(OC);
+            const uint32_t gemm_gy = tiled32
+                ? static_cast<uint32_t>(((tile_count + 31) / 32) * 8)
+                : static_cast<uint32_t>(tile_count);
+            auto dr = disp->dispatch_global(gemm_gx, gemm_gy, 1);
             if (!dr.success) {
                 return mylib::result<gpu::GpuTensor>::failure(
                     mylib::error_code::internal_error, "GEMM 调度失败: " + dr.error_message);
@@ -1687,8 +1725,26 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             mylib::error_code::internal_error, "backward grad_weights 分配失败");
     }
 
+    // T5：fp32 时 dW 仅小 WN（≤1024）走「256 线程组归约一个元素」的组归约版；大 WN 与
+    // fp16 走旧内核。依据同窗配对 A/B（--breakdown --ab-env）：组归约版对小 WN（如 stem
+    // 3→16@640，WN=432）有效，db 并行亦有净收益；大 WN 的 WN*256 线程发射/同步爆炸反而
+    // 更慢；空间分段+二段归约版与旧内核持平（不计入收益），故不采用。
+    const bool par_fp32 = (grad_output.dtype() == gpu::GpuDType::fp32) &&
+                          conv_bwd_parallel_enabled();
+    const bool par_dw_fp32 = (grad_output.dtype() == gpu::GpuDType::fp32) &&
+                             conv_bwd_dw_parallel_enabled();
+    const std::size_t wn = static_cast<std::size_t>(OC) * KK;
+    const bool par_dw = par_dw_fp32 && wn <= 1024u;
     rhi::compute_shader_config cfg2;
-    {
+    if (par_dw) {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_conv2d_backward_weight_par_glsl, nullptr,
+            gpu::shaders::k_conv2d_backward_weight_par_hlsl, nullptr,
+            "conv2d_backward_weight_par",
+            ctx.backend() == rhi::backend_type::directx12, false);
+        cfg2.shader_source = pick.source;
+        cfg2.name = pick.name;
+    } else {
         // 变体按 dy 轴选择（fp16 变体读 packed dy/x、写 plain fp32 dW）
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_conv2d_backward_weight_glsl,
@@ -1722,7 +1778,9 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     disp->bind_buffer(1, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
     disp->bind_buffer(2, &gpu_dw.buffer(), rhi::descriptor_type::storage_buffer);
 
-    auto dr2 = disp->dispatch_global(static_cast<uint32_t>(OC * KK), 1, 1);
+    // 组归约版按「每元素一个 256 线程组」换算全局线程数（dispatch_global 内部再除以 local）。
+    auto dr2 = disp->dispatch_global(
+        static_cast<uint32_t>(par_dw ? wn * 256u : wn), 1, 1);
     if (!dr2.success) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward grad_weights 调度失败: " + dr2.error_message);
@@ -1738,7 +1796,15 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     }
 
     rhi::compute_shader_config cfg3;
-    {
+    if (par_fp32) {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_conv2d_backward_bias_par_glsl, nullptr,
+            gpu::shaders::k_conv2d_backward_bias_par_hlsl, nullptr,
+            "conv2d_backward_bias_par",
+            ctx.backend() == rhi::backend_type::directx12, false);
+        cfg3.shader_source = pick.source;
+        cfg3.name = pick.name;
+    } else {
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_conv2d_backward_bias_glsl,
             gpu::shaders::k_conv2d_backward_bias_fp16_glsl,
@@ -1767,7 +1833,9 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
     disp->bind_buffer(1, &gpu_db.buffer(), rhi::descriptor_type::storage_buffer);
 
-    auto dr3 = disp->dispatch_global(static_cast<uint32_t>(OC), 1, 1);
+    auto dr3 = par_fp32
+                   ? disp->dispatch_global(static_cast<uint32_t>(OC) * 256u, 1, 1)
+                   : disp->dispatch_global(static_cast<uint32_t>(OC), 1, 1);
     if (!dr3.success) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward grad_bias 调度失败: " + dr3.error_message);

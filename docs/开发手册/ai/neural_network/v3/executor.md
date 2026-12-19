@@ -380,6 +380,8 @@ schema id = `v3-train-profile/1`。推理 13 字段 schema（v3_profile.csv / v3
 
 A1 批化后 R1 门改登记为 `forward_calls × batch_size == 样本数`（backward 同；data/loss 的 calls 仍等于样本数，step 的 calls 等于样本数 / batch_size），`samples` 列始终是实际覆盖的样本数；节点数仍等于同阶段节点行数。
 
+T5（2026-12-19）GPU 批前向/批反向接线不改变本节口径：批化节拍仍每批一次 `TrainSession::forward_batch` / 反向驱动，前向/反向节点行 = 批数 × 节点数，calls 与 samples 口径不变（GPU 节点与 CPU 回落节点都按节点各记一行；接线与读数见 [train.md](./train.md) §13.19）。
+
 **节点行口径**：
 
 - `phase`：`forward` / `backward`；`node` 为计划节点下标；`op_key` 为算子键（计划节点名）。

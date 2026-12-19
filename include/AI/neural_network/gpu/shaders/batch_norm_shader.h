@@ -959,4 +959,402 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// T5：BN 训练态前向/反向的空间并行版本（fp32 专用；fp16 仍走上面单通道线程版本）
+// 旧版每个通道只有 1 个线程串行扫 N*S 个元素（C=16 时 1 个半 warp），在大画布上
+// 是全网最大热点之一。新版把每通道的 N*S 切成 G 段，每段一个 256 线程组做固定顺序
+// 的部分和（组内树形归约），再由归约核按段号升序合并；归一化/输出/输入梯度改按元素
+// 并行。数值与旧版只在求和结合序上不同，仍在既有容差内。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 部分和（前向）：u0=X, u1=partial（sum 在前 C*G，sum_sq 在后 C*G）
+// push: [0]=C, [1]=EC, [2]=S, [3]=G
+inline const char* k_bn_stats_partial_hlsl = R"(
+RWStructuredBuffer<float> Xbuf : register(u0);
+RWStructuredBuffer<float> Pabuf : register(u1);
+cbuffer BNStatsPartialParams : register(b0) {
+    int p_c; int p_ec; int p_s; int p_g;
+}
+groupshared float s_sum[256];
+groupshared float s_sq[256];
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID, uint3 GTid : SV_GroupThreadID) {
+    int C = p_c; int EC = p_ec; int S = p_s; int G = p_g;
+    int gid = int(GroupID.x);
+    int c = gid / G;
+    int g = gid - c * G;
+    if (c >= C) return;
+    int N = EC / (C * S);
+    int T = N * S;
+    int chunk = (T + G - 1) / G;
+    int t0 = g * chunk;
+    int t1 = t0 + chunk;
+    if (t1 > T) t1 = T;
+    int lane = int(GTid.x);
+    float sum = 0.0;
+    float sq = 0.0;
+    for (int i = t0 + lane; i < t1; i += 256) {
+        int b = i / S;
+        int s = i - b * S;
+        float v = Xbuf[b * C * S + c * S + s];
+        sum += v;
+        sq += v * v;
+    }
+    s_sum[lane] = sum;
+    s_sq[lane] = sq;
+    GroupMemoryBarrierWithGroupSync();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (lane < off) {
+            s_sum[lane] += s_sum[lane + off];
+            s_sq[lane] += s_sq[lane + off];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0) {
+        Pabuf[c * G + g] = s_sum[0];
+        Pabuf[C * G + c * G + g] = s_sq[0];
+    }
+}
+)";
+
+// 归约（前向）：u0=partial, u1=mean, u2=var, u3=inv_std
+// push: [0]=C, [1]=G, [2]=count(N*S), [3]=eps_bits
+inline const char* k_bn_stats_finalize_hlsl = R"(
+RWStructuredBuffer<float> Pabuf : register(u0);
+RWStructuredBuffer<float> Mbuf : register(u1);
+RWStructuredBuffer<float> Vbuf : register(u2);
+RWStructuredBuffer<float> Ibuf : register(u3);
+cbuffer BNStatsFinalizeParams : register(b0) {
+    int p_c; int p_g; int p_count; int p_eps;
+}
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int f = int(DTid.x);
+    int C = p_c; int G = p_g;
+    if (f >= C) return;
+    float sum = 0.0;
+    float sq = 0.0;
+    for (int g = 0; g < G; ++g) {
+        sum += Pabuf[f * G + g];
+        sq += Pabuf[C * G + f * G + g];
+    }
+    float cnt = float(p_count);
+    float m = sum / cnt;
+    float v = sq / cnt - m * m;
+    if (v < 0.0) v = 0.0;
+    Mbuf[f] = m;
+    Vbuf[f] = v;
+    Ibuf[f] = 1.0 / sqrt(v + asfloat(p_eps));
+}
+)";
+
+// 归一化（前向）：u0=X, u1=mean, u2=inv_std, u3=xhat
+// push: [0]=C, [1]=EC, [2]=S
+inline const char* k_bn_normalize_hlsl = R"(
+RWStructuredBuffer<float> Xbuf : register(u0);
+RWStructuredBuffer<float> Mbuf : register(u1);
+RWStructuredBuffer<float> Ibuf : register(u2);
+RWStructuredBuffer<float> Hbuf : register(u3);
+cbuffer BNNormalizeParams : register(b0) {
+    int p_c; int p_ec; int p_s;
+}
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int idx = int(DTid.x);
+    if (idx >= p_ec) return;
+    int c = (idx / p_s) % p_c;
+    Hbuf[idx] = (Xbuf[idx] - Mbuf[c]) * Ibuf[c];
+}
+)";
+
+// 部分和（反向）：u0=xhat, u1=dy, u2=partial（sum_dy 在前 C*G，sum_dy_xhat 在后）
+// push: [0]=C, [1]=EC, [2]=S, [3]=G
+inline const char* k_bn_bwd_partial_hlsl = R"(
+RWStructuredBuffer<float> Hbuf : register(u0);
+RWStructuredBuffer<float> Dybuf : register(u1);
+RWStructuredBuffer<float> Pabuf : register(u2);
+cbuffer BNBwdPartialParams : register(b0) {
+    int p_c; int p_ec; int p_s; int p_g;
+}
+groupshared float s_a[256];
+groupshared float s_b[256];
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID, uint3 GTid : SV_GroupThreadID) {
+    int C = p_c; int EC = p_ec; int S = p_s; int G = p_g;
+    int gid = int(GroupID.x);
+    int c = gid / G;
+    int g = gid - c * G;
+    if (c >= C) return;
+    int N = EC / (C * S);
+    int T = N * S;
+    int chunk = (T + G - 1) / G;
+    int t0 = g * chunk;
+    int t1 = t0 + chunk;
+    if (t1 > T) t1 = T;
+    int lane = int(GTid.x);
+    float sum_dy = 0.0;
+    float sum_dyh = 0.0;
+    for (int i = t0 + lane; i < t1; i += 256) {
+        int b = i / S;
+        int s = i - b * S;
+        int idx = b * C * S + c * S + s;
+        float dy = Dybuf[idx];
+        sum_dy += dy;
+        sum_dyh += dy * Hbuf[idx];
+    }
+    s_a[lane] = sum_dy;
+    s_b[lane] = sum_dyh;
+    GroupMemoryBarrierWithGroupSync();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (lane < off) {
+            s_a[lane] += s_a[lane + off];
+            s_b[lane] += s_b[lane + off];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0) {
+        Pabuf[c * G + g] = s_a[0];
+        Pabuf[C * G + c * G + g] = s_b[0];
+    }
+}
+)";
+
+// 归约（反向）：u0=partial, u1=dgamma, u2=dbeta
+// push: [0]=C, [1]=G
+inline const char* k_bn_bwd_finalize_hlsl = R"(
+RWStructuredBuffer<float> Pabuf : register(u0);
+RWStructuredBuffer<float> Dgbuf : register(u1);
+RWStructuredBuffer<float> Dbbuf : register(u2);
+cbuffer BNBwdFinalizeParams : register(b0) {
+    int p_c; int p_g;
+}
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int f = int(DTid.x);
+    int C = p_c; int G = p_g;
+    if (f >= C) return;
+    float sdy = 0.0;
+    float sdyh = 0.0;
+    for (int g = 0; g < G; ++g) {
+        sdy += Pabuf[f * G + g];
+        sdyh += Pabuf[C * G + f * G + g];
+    }
+    Dbbuf[f] = sdy;
+    Dgbuf[f] = sdyh;
+}
+)";
+
+// 输入梯度（反向）：u0=xhat, u1=dy, u2=gamma, u3=var, u4=dx, u5=dgamma, u6=dbeta
+// push: [0]=C, [1]=EC, [2]=eps_bits, [3]=S
+inline const char* k_bn_bwd_dx_hlsl = R"(
+RWStructuredBuffer<float> Hbuf : register(u0);
+RWStructuredBuffer<float> Dybuf : register(u1);
+RWStructuredBuffer<float> Gbuf : register(u2);
+RWStructuredBuffer<float> Vbuf : register(u3);
+RWStructuredBuffer<float> Xbuf : register(u4);
+RWStructuredBuffer<float> Dgbuf : register(u5);
+RWStructuredBuffer<float> Dbbuf : register(u6);
+cbuffer BNBwdDxParams : register(b0) {
+    int p_c; int p_ec; int p_eps; int p_s;
+}
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int idx = int(DTid.x);
+    if (idx >= p_ec) return;
+    int C = p_c;
+    int c = (idx / p_s) % C;
+    int T = p_ec / C;
+    float inv_std = 1.0 / sqrt(Vbuf[c] + asfloat(p_eps));
+    float scale = Gbuf[c] * inv_std / float(T);
+    float dy = Dybuf[idx];
+    Xbuf[idx] = scale * (float(T) * dy - Dbbuf[c] - Hbuf[idx] * Dgbuf[c]);
+}
+)";
+
+inline const char* k_bn_stats_partial_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float Xb[]; };
+layout(std430, binding = 1) buffer P { float Pb[]; };
+uniform int p_c; uniform int p_ec; uniform int p_s; uniform int p_g;
+shared float s_sum[256];
+shared float s_sq[256];
+void main() {
+    int C = p_c; int EC = p_ec; int S = p_s; int G = p_g;
+    int gid = int(gl_WorkGroupID.x);
+    int c = gid / G;
+    int g = gid - c * G;
+    if (c >= C) return;
+    int N = EC / (C * S);
+    int T = N * S;
+    int chunk = (T + G - 1) / G;
+    int t0 = g * chunk;
+    int t1 = t0 + chunk;
+    if (t1 > T) t1 = T;
+    int lane = int(gl_LocalInvocationID.x);
+    float sum = 0.0;
+    float sq = 0.0;
+    for (int i = t0 + lane; i < t1; i += 256) {
+        int b = i / S;
+        int s = i - b * S;
+        float v = Xb[b * C * S + c * S + s];
+        sum += v;
+        sq += v * v;
+    }
+    s_sum[lane] = sum;
+    s_sq[lane] = sq;
+    barrier();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (lane < off) {
+            s_sum[lane] += s_sum[lane + off];
+            s_sq[lane] += s_sq[lane + off];
+        }
+        barrier();
+    }
+    if (lane == 0) {
+        Pb[c * G + g] = s_sum[0];
+        Pb[C * G + c * G + g] = s_sq[0];
+    }
+}
+)";
+
+inline const char* k_bn_stats_finalize_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer P { float Pb[]; };
+layout(std430, binding = 1) buffer M { float Mb[]; };
+layout(std430, binding = 2) buffer V { float Vb[]; };
+layout(std430, binding = 3) buffer I { float Ib[]; };
+uniform int p_c; uniform int p_g; uniform int p_count; uniform int p_eps;
+void main() {
+    int f = int(gl_GlobalInvocationID.x);
+    int C = p_c; int G = p_g;
+    if (f >= C) return;
+    float sum = 0.0;
+    float sq = 0.0;
+    for (int g = 0; g < G; ++g) {
+        sum += Pb[f * G + g];
+        sq += Pb[C * G + f * G + g];
+    }
+    float cnt = float(p_count);
+    float m = sum / cnt;
+    float v = sq / cnt - m * m;
+    if (v < 0.0) v = 0.0;
+    Mb[f] = m;
+    Vb[f] = v;
+    Ib[f] = 1.0 / sqrt(v + uintBitsToFloat(uint(p_eps)));
+}
+)";
+
+inline const char* k_bn_normalize_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float Xb[]; };
+layout(std430, binding = 1) buffer M { float Mb[]; };
+layout(std430, binding = 2) buffer I { float Ib[]; };
+layout(std430, binding = 3) buffer H { float Hb[]; };
+uniform int p_c; uniform int p_ec; uniform int p_s;
+void main() {
+    int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= p_ec) return;
+    int c = (idx / p_s) % p_c;
+    Hb[idx] = (Xb[idx] - Mb[c]) * Ib[c];
+}
+)";
+
+inline const char* k_bn_bwd_partial_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer H { float Hb[]; };
+layout(std430, binding = 1) buffer DY { float Dy[]; };
+layout(std430, binding = 2) buffer P { float Pb[]; };
+uniform int p_c; uniform int p_ec; uniform int p_s; uniform int p_g;
+shared float s_a[256];
+shared float s_b[256];
+void main() {
+    int C = p_c; int EC = p_ec; int S = p_s; int G = p_g;
+    int gid = int(gl_WorkGroupID.x);
+    int c = gid / G;
+    int g = gid - c * G;
+    if (c >= C) return;
+    int N = EC / (C * S);
+    int T = N * S;
+    int chunk = (T + G - 1) / G;
+    int t0 = g * chunk;
+    int t1 = t0 + chunk;
+    if (t1 > T) t1 = T;
+    int lane = int(gl_LocalInvocationID.x);
+    float sum_dy = 0.0;
+    float sum_dyh = 0.0;
+    for (int i = t0 + lane; i < t1; i += 256) {
+        int b = i / S;
+        int s = i - b * S;
+        int idx = b * C * S + c * S + s;
+        float dy = Dy[idx];
+        sum_dy += dy;
+        sum_dyh += dy * Hb[idx];
+    }
+    s_a[lane] = sum_dy;
+    s_b[lane] = sum_dyh;
+    barrier();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (lane < off) {
+            s_a[lane] += s_a[lane + off];
+            s_b[lane] += s_b[lane + off];
+        }
+        barrier();
+    }
+    if (lane == 0) {
+        Pb[c * G + g] = s_a[0];
+        Pb[C * G + c * G + g] = s_b[0];
+    }
+}
+)";
+
+inline const char* k_bn_bwd_finalize_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer P { float Pb[]; };
+layout(std430, binding = 1) buffer DG { float Dg[]; };
+layout(std430, binding = 2) buffer DB { float Db[]; };
+uniform int p_c; uniform int p_g;
+void main() {
+    int f = int(gl_GlobalInvocationID.x);
+    int C = p_c; int G = p_g;
+    if (f >= C) return;
+    float sdy = 0.0;
+    float sdyh = 0.0;
+    for (int g = 0; g < G; ++g) {
+        sdy += Pb[f * G + g];
+        sdyh += Pb[C * G + f * G + g];
+    }
+    Db[f] = sdy;
+    Dg[f] = sdyh;
+}
+)";
+
+inline const char* k_bn_bwd_dx_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer H { float Hb[]; };
+layout(std430, binding = 1) buffer DY { float Dy[]; };
+layout(std430, binding = 2) buffer G { float Gb[]; };
+layout(std430, binding = 3) buffer V { float Vb[]; };
+layout(std430, binding = 4) buffer DX { float Dx[]; };
+layout(std430, binding = 5) buffer DG { float Dg[]; };
+layout(std430, binding = 6) buffer DB { float Db[]; };
+uniform int p_c; uniform int p_ec; uniform int p_eps; uniform int p_s;
+void main() {
+    int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= p_ec) return;
+    int C = p_c;
+    int c = (idx / p_s) % C;
+    int T = p_ec / C;
+    float inv_std = 1.0 / sqrt(Vb[c] + uintBitsToFloat(uint(p_eps)));
+    float scale = Gb[c] * inv_std / float(T);
+    float dy = Dy[idx];
+    Dx[idx] = scale * (float(T) * dy - Db[c] - Hb[idx] * Dg[c]);
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

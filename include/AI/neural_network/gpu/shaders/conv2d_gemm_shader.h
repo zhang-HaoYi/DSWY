@@ -117,46 +117,75 @@ uniform int push_constant_1_4;  // n_count（本块空间列数，兼作 col 行
 uniform int push_constant_1_5;  // has_bias (0/1)
 uniform int push_constant_1_6;  // OH*OW（单张图空间元素数，NCHW 写回用）
 
-shared float sW[8][8];
-shared float sCol[8][8];
+// T5：32×32 寄存器分块（每线程 4×4 输出）。原实现 8×8 分块、每线程 1 输出，
+// 每个 K=8 tile 只有 8 次 FMA 却要 2 次 barrier，算术/同步比极低；新实现每 tile
+// 128 次 FMA 对应同样 2 次 barrier（16×），并把 W/col 的共享内存读取复用 4 倍。
+// 累加序保持 K 升序逐项累加（与旧实现逐项顺序一致，数值不变）。
+shared float sW[32][8];
+shared float sCol[8][32];
 
 void main() {
     int M   = push_constant_1_0;
-    int N   = push_constant_1_1;
     int Kdim = push_constant_1_2;
     int offset = push_constant_1_3;
     int count  = push_constant_1_4;
     int has_bias = push_constant_1_5;
     int OH_OW = push_constant_1_6;
+    int Nlimit = offset + count;   // plan_tiles 保证 offset+count ≤ N
 
     int lx = int(gl_LocalInvocationID.x);
     int ly = int(gl_LocalInvocationID.y);
+    int row_base = int(gl_WorkGroupID.x) * 32;
+    int col_base = int(gl_WorkGroupID.y) * 32 + offset;
 
-    int row = int(gl_WorkGroupID.x) * 8 + lx;                  // OC（M 维）
-    int col_idx = int(gl_WorkGroupID.y) * 8 + ly + offset;     // 全局空间列（N 维）
-
-    bool row_ok = row < M;
-    bool col_ok = col_idx < offset + count;   // plan_tiles 保证 offset+count ≤ N
-    float acc = 0.0;
+    float acc[4][4];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
+    }
 
     for (int kk = 0; kk < Kdim; kk += 8) {
-        // W tile [BM×BK]：sW[lx][ly] = W[row][kk+ly]
-        sW[lx][ly] = (row_ok && kk + ly < Kdim) ? W[row * Kdim + kk + ly] : 0.0;
-        // col tile [BK×BN]：sCol[lx][ly] = col[kk+lx][col_idx - offset]（本块局部索引）
-        sCol[lx][ly] = (col_ok && kk + lx < Kdim) ? col[(kk + lx) * count + (col_idx - offset)] : 0.0;
+        // W tile [32×8]：线程 (lx,ly) 载 4 行 × k=lx；相邻线程读相邻 k，合并访问
+        for (int t = 0; t < 4; ++t) {
+            int r = t * 8 + ly;
+            int grow = row_base + r;
+            sW[r][lx] = (grow < M && kk + lx < Kdim) ? W[grow * Kdim + kk + lx] : 0.0;
+        }
+        // col tile [8×32]：线程载 4 个元素，c 相邻线程连续，合并访问
+        for (int t = 0; t < 4; ++t) {
+            int e = t * 64 + ly * 8 + lx;
+            int r = e >> 5;      // k 维（tile 内 0..7）
+            int c = e & 31;      // n 维（tile 内 0..31）
+            int gcol = col_base + c;
+            sCol[r][c] = (gcol < Nlimit && kk + r < Kdim)
+                             ? col[(kk + r) * count + int(gl_WorkGroupID.y) * 32 + c]
+                             : 0.0;
+        }
         barrier();
 
-        for (int i = 0; i < 8; i++) {
-            acc += sW[lx][i] * sCol[i][ly];
+        // 4×4 寄存器分块：每个输出元素仍按 K 升序逐项累加
+        for (int k = 0; k < 8; ++k) {
+            for (int i = 0; i < 4; ++i) {
+                float wv = sW[lx * 4 + i][k];
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] += wv * sCol[k][ly * 4 + j];
+                }
+            }
         }
         barrier();
     }
 
-    if (row_ok && col_ok) {
-        // col_idx 分解为 (b, hw)，按 NCHW 布局写回：Y[((b*OC+row)*OH)*OW + hw]
-        int b = col_idx / OH_OW;
-        int hw = col_idx % OH_OW;
-        Y[(b * M + row) * OH_OW + hw] = acc + (has_bias != 0 ? bias[row] : 0.0);
+    for (int i = 0; i < 4; ++i) {
+        int row = row_base + lx * 4 + i;
+        if (row >= M) continue;
+        float bv = (has_bias != 0) ? bias[row] : 0.0;
+        for (int j = 0; j < 4; ++j) {
+            int col_idx = col_base + ly * 4 + j;
+            if (col_idx >= Nlimit) continue;
+            // col_idx 分解为 (b, hw)，按 NCHW 布局写回：Y[((b*OC+row)*OH)*OW + hw]
+            int b = col_idx / OH_OW;
+            int hw = col_idx % OH_OW;
+            Y[(b * M + row) * OH_OW + hw] = acc[i][j] + bv;
+        }
     }
 }
 )";
@@ -255,44 +284,69 @@ cbuffer GEMMTiledParams : register(b0) {
     int push_constant_1_7;  // placeholder (alignment)
 }
 
-groupshared float sW[8][8];
-groupshared float sCol[8][8];
+// T5：32×32 寄存器分块（每线程 4×4 输出），与 GLSL 版逐项同构；累加序保持 K 升序。
+groupshared float sW[32][8];
+groupshared float sCol[8][32];
 
 [numthreads(8, 8, 1)]
 void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
     int M    = push_constant_1_0;
-    int N    = push_constant_1_1;
     int Kdim = push_constant_1_2;
     int offset = push_constant_1_3;
     int count  = push_constant_1_4;
     int has_bias = push_constant_1_5;
     int OH_OW = push_constant_1_6;
+    int Nlimit = offset + count;   // N（push_constant_1_1）仅语义参考，不参与寻址
 
-    int lx = int(DTid.x) & 7;   // GroupThreadID.x
-    int ly = int(DTid.y) & 7;   // GroupThreadID.y
+    int lx = int(DTid.x) & 7;
+    int ly = int(DTid.y) & 7;
+    int row_base = int(GroupID.x) * 32;
+    int col_base = int(GroupID.y) * 32 + offset;
 
-    int row = int(GroupID.x) * 8 + lx;
-    int col_idx = int(GroupID.y) * 8 + ly + offset;
-
-    bool row_ok = row < M;
-    bool col_ok = col_idx < offset + count;
-    float acc = 0.0;
+    float acc[4][4];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
+    }
 
     for (int kk = 0; kk < Kdim; kk += 8) {
-        sW[lx][ly] = (row_ok && kk + ly < Kdim) ? Wbuf[row * Kdim + kk + ly] : 0.0;
-        sCol[lx][ly] = (col_ok && kk + lx < Kdim) ? col_buf[(kk + lx) * count + (col_idx - offset)] : 0.0;
+        for (int t = 0; t < 4; ++t) {
+            int r = t * 8 + ly;
+            int grow = row_base + r;
+            sW[r][lx] = (grow < M && kk + lx < Kdim) ? Wbuf[grow * Kdim + kk + lx] : 0.0;
+        }
+        for (int t = 0; t < 4; ++t) {
+            int e = t * 64 + ly * 8 + lx;
+            int r = e >> 5;
+            int c = e & 31;
+            int gcol = col_base + c;
+            sCol[r][c] = (gcol < Nlimit && kk + r < Kdim)
+                             ? col_buf[(kk + r) * count + int(GroupID.y) * 32 + c]
+                             : 0.0;
+        }
         GroupMemoryBarrierWithGroupSync();
 
-        for (int i = 0; i < 8; i++) {
-            acc += sW[lx][i] * sCol[i][ly];
+        for (int k = 0; k < 8; ++k) {
+            for (int i = 0; i < 4; ++i) {
+                float wv = sW[lx * 4 + i][k];
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] += wv * sCol[k][ly * 4 + j];
+                }
+            }
         }
         GroupMemoryBarrierWithGroupSync();
     }
 
-    if (row_ok && col_ok) {
-        int b = col_idx / OH_OW;
-        int hw = col_idx % OH_OW;
-        Ybuf[(b * M + row) * OH_OW + hw] = acc + (has_bias != 0 ? bias_buf[row] : 0.0);
+    for (int i = 0; i < 4; ++i) {
+        int row = row_base + lx * 4 + i;
+        if (row >= M) continue;
+        float bv = (has_bias != 0) ? bias_buf[row] : 0.0;
+        for (int j = 0; j < 4; ++j) {
+            int col_idx = col_base + ly * 4 + j;
+            if (col_idx >= Nlimit) continue;
+            int b = col_idx / OH_OW;
+            int hw = col_idx % OH_OW;
+            Ybuf[(b * M + row) * OH_OW + hw] = acc[i][j] + bv;
+        }
     }
 }
 )";
@@ -957,6 +1011,128 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
         int hw = col_idx % OH_OW;
         float y = acc + (has_bias != 0 ? load_bias(row) : 0.0);
         store_y((b * M + row) * OH_OW + hw, y);
+    }
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// T5 A/B 对照：改动前的 8×8 分块 GEMM（每线程 1 输出）。fp32 专用；由
+// MYLIB_V3_CONV_GEMM8=1 选择（缺省走上面 32×32 版）。保留原实现逐行不变，
+// 用于同窗配对 A/B 判定 32×32 分块在各形状上的净收益；选定后由调用侧固定。
+// ═══════════════════════════════════════════════════════════════════════════════
+inline const char* k_conv2d_gemm_tiled8_glsl = R"(
+#version 430
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) buffer Weight { float W[]; };
+layout(std430, binding = 1) buffer Col { float col[]; };
+layout(std430, binding = 2) buffer Bias { float bias[]; };
+layout(std430, binding = 3) buffer Output { float Y[]; };
+
+uniform int push_constant_1_0;  // M = OC
+uniform int push_constant_1_1;  // N = S_total（仅语义参考）
+uniform int push_constant_1_2;  // Kdim = IC*K*K
+uniform int push_constant_1_3;  // n_offset
+uniform int push_constant_1_4;  // n_count（兼 col 行 stride）
+uniform int push_constant_1_5;  // has_bias (0/1)
+uniform int push_constant_1_6;  // OH*OW
+
+shared float sW[8][8];
+shared float sCol[8][8];
+
+void main() {
+    int M   = push_constant_1_0;
+    int N   = push_constant_1_1;
+    int Kdim = push_constant_1_2;
+    int offset = push_constant_1_3;
+    int count  = push_constant_1_4;
+    int has_bias = push_constant_1_5;
+    int OH_OW = push_constant_1_6;
+
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+
+    int row = int(gl_WorkGroupID.x) * 8 + lx;
+    int col_idx = int(gl_WorkGroupID.y) * 8 + ly + offset;
+
+    bool row_ok = row < M;
+    bool col_ok = col_idx < offset + count;
+    float acc = 0.0;
+
+    for (int kk = 0; kk < Kdim; kk += 8) {
+        sW[lx][ly] = (row_ok && kk + ly < Kdim) ? W[row * Kdim + kk + ly] : 0.0;
+        sCol[lx][ly] = (col_ok && kk + lx < Kdim) ? col[(kk + lx) * count + (col_idx - offset)] : 0.0;
+        barrier();
+
+        for (int i = 0; i < 8; i++) {
+            acc += sW[lx][i] * sCol[i][ly];
+        }
+        barrier();
+    }
+
+    if (row_ok && col_ok) {
+        int b = col_idx / OH_OW;
+        int hw = col_idx % OH_OW;
+        Y[(b * M + row) * OH_OW + hw] = acc + (has_bias != 0 ? bias[row] : 0.0);
+    }
+}
+)";
+
+inline const char* k_conv2d_gemm_tiled8_hlsl = R"(
+RWStructuredBuffer<float> Wbuf    : register(u0);
+RWStructuredBuffer<float> col_buf : register(u1);
+RWStructuredBuffer<float> bias_buf: register(u2);
+RWStructuredBuffer<float> Ybuf    : register(u3);
+
+cbuffer GEMMTiled8Params : register(b0) {
+    int push_constant_1_0;  // M
+    int push_constant_1_1;  // N（语义参考）
+    int push_constant_1_2;  // Kdim
+    int push_constant_1_3;  // n_offset
+    int push_constant_1_4;  // n_count
+    int push_constant_1_5;  // has_bias
+    int push_constant_1_6;  // OH*OW
+    int push_constant_1_7;  // placeholder (alignment)
+}
+
+groupshared float sW[8][8];
+groupshared float sCol[8][8];
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int M    = push_constant_1_0;
+    int N    = push_constant_1_1;
+    int Kdim = push_constant_1_2;
+    int offset = push_constant_1_3;
+    int count  = push_constant_1_4;
+    int has_bias = push_constant_1_5;
+    int OH_OW = push_constant_1_6;
+
+    int lx = int(DTid.x) & 7;
+    int ly = int(DTid.y) & 7;
+
+    int row = int(GroupID.x) * 8 + lx;
+    int col_idx = int(GroupID.y) * 8 + ly + offset;
+
+    bool row_ok = row < M;
+    bool col_ok = col_idx < offset + count;
+    float acc = 0.0;
+
+    for (int kk = 0; kk < Kdim; kk += 8) {
+        sW[lx][ly] = (row_ok && kk + ly < Kdim) ? Wbuf[row * Kdim + kk + ly] : 0.0;
+        sCol[lx][ly] = (col_ok && kk + lx < Kdim) ? col_buf[(kk + lx) * count + (col_idx - offset)] : 0.0;
+        GroupMemoryBarrierWithGroupSync();
+
+        for (int i = 0; i < 8; i++) {
+            acc += sW[lx][i] * sCol[i][ly];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (row_ok && col_ok) {
+        int b = col_idx / OH_OW;
+        int hw = col_idx % OH_OW;
+        Ybuf[(b * M + row) * OH_OW + hw] = acc + (has_bias != 0 ? bias_buf[row] : 0.0);
     }
 }
 )";

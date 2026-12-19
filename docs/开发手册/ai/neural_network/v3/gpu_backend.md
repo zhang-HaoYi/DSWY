@@ -662,11 +662,11 @@ build\tests\Release\neural_network\t10_3_gpu_exec.exe [onnx|json|both|keys|syn|f
 
 > 本章 §1 的承诺只覆盖推理（`PlanVariant::infer`）。训练执行体的 DX12 在 T8 一期与 A2
 > 有独立口径，见 [train.md](./train.md) §13.13 / §13.15；此处只登记与 GPU 后端语义相关的
-> 三条裁定，避免把推理的容差门/回退位级承诺误套到训练。
+> 七条裁定，避免把推理的容差门/回退位级承诺误套到训练。
 
-1. **批维栈化 + RHI 显式拒绝**：训练侧 `forward_batch` 在 device=RHI 且 n>1 时返回
-   `V3TR1030`（T8 修复轮自原 V3TR1022 重编号，避开 Trainer 的 kErrTrainerRuntime），GPU 训练请用 `MYLIB_V3_TRAIN_BATCH=0` 逐样本档。理由：批化驱动只调
-   CPU 算子入口，放行就是静默全 CPU 且 GPU 计数陈旧（详见 train.md §13.15.1）。
+1. **批维栈化 + RHI 显式拒绝（历史口径）**：训练侧 `forward_batch` 在 device=RHI 且 n>1 时曾返回
+   `V3TR1030`（T8 修复轮自原 V3TR1022 重编号，避开 Trainer 的 kErrTrainerRuntime），当时 GPU 训练请用 `MYLIB_V3_TRAIN_BATCH=0` 逐样本档。理由：批化驱动只调
+   CPU 算子入口，放行就是静默全 CPU 且 GPU 计数陈旧（详见 train.md §13.15.1）。T3（2026-12-18）两道门已解除、V3TR1030 不再产出；T5（2026-12-19）缺省 RHI 批路径接入 GPU 批前向/批反向（见本条第 7 项）。
 2. **复合算子 CPU 边界（A2 历史口径；T8-3 已撤销）**：A2 曾把 c2f/sppf/detect_head 从训练 GPU 前向路由排除（`composite_cpu_boundary`，plan_gpu=27/plan_cpu=10），理由是没有 `backward_gpu_impl` 导致 T8 一期的 NaN 病根。**T8-3（2026-12-16 用户裁定 B）已移除该排除**：复合算子与多输入 concat 重新路由 dx12，改用 GPU 常驻反向（`backward_gpu_tensor` / `backward_gpu_multi_tensor`），实测 plan_gpu=37/plan_cpu=0、fwd_gpu=37、bwd_gpu=32 + bwd_gpu_multi=5、bwd_cpu=0。以下两段「A2」读数保留为历史。
 3. **惰性镜像（A2 历史口径；T8-3 继续沿用）**：训练侧 CPU 镜像只在 plan.outputs / CPU 消费者 / 回退算子输入需要时下载（`lazy_mirror_downloads` 计数），替代 T8 一期逐节点 eager 镜像。白名单与本章 §11 推理 `op_gpu_path_never_needs_cpu_input` 同源。T8-3 后数据集 123 单图 `lazy_mirror_downloads` 从 23 降到 1（只剩 plan.outputs），down_bytes 从 100,213,888 降到 14,290,508（详见 train.md §13.16）。
 4. **修复轮根因（2026-12-15，train.md §13.15.8）**：`Trainer::init` 第 8 步
@@ -685,7 +685,9 @@ build\tests\Release\neural_network\t10_3_gpu_exec.exe [onnx|json|both|keys|syn|f
    轨迹漂移，非语义/缓存错误）；NaN=0 硬门不变。`test_v3_train_gpu` 进程级
    Access violation（no RTTI data，落在 rhi_batch_rejected 或 dx12_forward_parity 入口，
    实测各若干次；均为进程级崩溃、非断言失败，单次重跑 4/4）实测频率 4/12（约 1/3），
-   bench v3dx12 偶发启动期 exit -1073740791；未改行为修 flake。
+   bench v3dx12 偶发启动期 exit -1073740791；**该 flake 根因已于 T3.5 定位并修复**
+   （train.md §13.17：route_device 逐算子循环按 nodes.size() 索引 operators 越界读，
+   损失节点无算子实例 ⇒ nodes=38/ops=37），历史频率读数保留为修复前状态。
 6. **GPU 常驻前向+反向（T8-3，2026-12-16 用户裁定 B）**：训练反向改接
    `backward_gpu_tensor`（单输入）/ `backward_gpu_multi_tensor`（多输入），前向输出与值梯度
    留在 GPU：`gpu_slots_`（激活）+ `gpu_grads_`（值梯度，权威位 `gpu_grad_ready_` /
@@ -698,7 +700,33 @@ build\tests\Release\neural_network\t10_3_gpu_exec.exe [onnx|json|both|keys|syn|f
    bwd_gpu=32 + bwd_gpu_multi=5、bwd_cpu=0、bwd_gpu_failed=0、bwd_sync_failed=0、
    lazy_mirror_downloads=1、gpu_grad_add=6/gpu_grad_dl=0/gpu_grad_ul=1/param_flush=37；
    反向回退仍逐节点记 `bwd_reason` 并 `note_gpu_fallback`，不静默。V3TR1030（device=RHI
-   且批化 n>1 拒绝）保持不变。`gpu_stats().summary()` 与 `v3_train_gpu.csv` 新增
+   且批化 n>1 拒绝）为 T8 修复轮当时口径，T3 起已解除（见 train.md §13.16），T5 起缺省 GPU 批见本条第 7 项。`gpu_stats().summary()` 与 `v3_train_gpu.csv` 新增
    `bwd_gpu_multi`、`bwd_fwd_cpu`、`gpu_grad_add/dl/ul`、`param_flush` 字段。
+7. **GPU 批训练接线（T5 C2，2026-12-19 用户裁定 C）**：`forward_batch` 的 RHI 批驱动不再只调
+   算子 CPU 入口——`run_forward_node_batched_gpu` 把整批 `[n,...]` 交算子 `forward_device` /
+   `forward_multi_device`（B=n 一次算完），`backward_batched` 对前向 GPU 完成的节点调
+   `backward_gpu_tensor` / `backward_gpu_multi_tensor`（输入梯度 GPU 累加、参数梯度 pending
+   批尾统一 `finish_gpu_pending` 读回）；GPU 未接住的节点逐节点回落 CPU 批/回放并记
+   `backend=cpu, reason=batch_rhi`（GPU 节点记 `backend=dx12`），两种计数之和覆盖全部节点。
+   开关 `MYLIB_V3_TRAIN_BATCH_GPU`（缺省开；"0" 回 T3 的批化全 CPU 形态）。语义：含 BN 的节点
+   按整批 n 样本统计（标准 mini-batch BN，用户裁定原文选项「接受标准 mini-batch BN（推荐）」；
+   不采用逐样本 BN 回放），batch 与逐样本 loss 不要求逐位相同、按既有跨设备容差（相对 5e-2）
+   对拍。实测（zhizhiworkroom 8/640/DX12/batch=10，epochs=5，调试层 OFF；T5 实现轮三个窗口 +
+   质量轮独立复跑两个窗口）：缺省 batch 档 median 180.10–187.12 ms/图（冷启 265–282）= 相对 T1
+   基线 462–478ms/图 ≈2.47–2.65×（达 ≥2× 硬线、未达 3× 预期 157ms/图；质量轮 180.10/180.50 ⇒
+   2.56–2.65×）；persample GPU 档 339–360 ms/图；CPU 批档
+   （GPU 批接入前）980–1160 ms/图，回退档 `MYLIB_V3_TRAIN_BATCH_GPU=0` 终验窗冒烟可用
+   （2471 ms/图，质量轮 1391 ms/图，受窗口负载影响不作定论）。电源方案 T5 实现轮 Silent、质量轮 Turbo，
+   按用户裁定（电源策略改变造成的同频次时间膨胀不计为性能退化）以同一次运行内相对值判定。T5 其它 GPU 口径：节点级命令批 `MYLIB_V3_TRAIN_CMD_BATCH`（缺省开；整段
+   跨节点命令批为负结果不采用，同 §11.7 缓冲池不回池）、批尾合并读回
+   `MYLIB_V3_TRAIN_GRAD_EPILOGUE`（缺省开）、conv2d 反向 dW/db 并行
+   `MYLIB_V3_CONV_BWD_PARALLEL`（缺省开，dW 仅 WN≤1024 走 256 线程组归约，db 恒并行；空间分段+
+   二段归约版已弃用）、fp32
+   前向 GEMM 32×32 分块（旧 8×8 经 `MYLIB_V3_CONV_GEMM8=1` 可 A/B，配对 A/B 116.0 vs
+   124.3 ms）、BN 训练态空间并行版（开关 `MYLIB_V3_BN_FAST` 缺省开，仅 fp32 且每通道元素数
+   T=EC/C≥4096 生效，"0"=旧单通道核；fp16 恒走旧路径）、节点计时诊断 `MYLIB_V3_TRAIN_NODE_TIMING`（缺省关）。
+   测试：`test_v3_batch_parity`（RHI 批化 GPU vs 逐样本，loss |diff|=0、梯度 max_abs=1.86e-4；
+   RHI 批化 vs CPU 批化跨设备容差）、`test_v3_train_gpu`（`rhi_batch_allowed`：fwd_gpu=37、
+   fwd_batch_cpu=0、bwd_gpu=32+5、bwd_batch_cpu=0）等 14 项全绿（实现轮与质量轮独立复跑；明细见 train.md §13.19）。
 
 

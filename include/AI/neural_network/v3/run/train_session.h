@@ -57,11 +57,34 @@
 // gpu_grads_ 由 ElementwiseAdd::add_gpu 在 GPU 侧累加；只在 loss/optimizer/CPU 回退节点
 // 边界上传或下载梯度；参数梯度由 flush_param_grads_to_parameters 在本轮反向末尾统一读回。
 // 复合算子（c2f/sppf/detect_head）与多输入 concat 自 T8-3 起重新路由到 DX12。
-// 不做的事：不做 fp16 autocast；不做命令批（逐 dispatch 提交）。任何 GPU→CPU 回退都按
-// 节点记原因并计数（gpu_stats()），退出前打印，绝不静默。设备初始化失败给确定性错误码
-// V3TR1028，不降级当 GPU 报数。
+// 命令批与合并读回（T5，2026-12-19）：节点级命令批——单个 GPU 前向节点的一次
+// forward_device 调用录进一个批（含复合算子子树），批尾 end_batch_submit 之后由
+// settle_gpu_node_batch 的 collect_pending_param_grads → download_from_gpu_multi_ptrs →
+// finish 把该节点 BN 挂起的 running 统计一次读回；反向末尾把全网 pending 参数梯度收集后
+// 一次 multi 下载（fence 3N→3）再统一 finish，不再逐算子 flush。任何批内下载仍自动拆批
+// （正确性优先）；批不跨节点（跨节点录制会让逐算子新分配的中间缓冲到批尾都不能回池，
+// 实测反而变慢）。CPU 设备下整段不参与。不做的事：不做 fp16 autocast。任何 GPU→CPU
+// 回退都按节点记原因并计数（gpu_stats()），退出前打印，绝不静默。设备初始化失败给确定性
+// 错误码 V3TR1028，不降级当 GPU 报数。归因开关（缺省 1，=0 回到旧行为）：
+// MYLIB_V3_TRAIN_CMD_BATCH、MYLIB_V3_TRAIN_GRAD_EPILOGUE（见 train_session.cpp）。
 // 参数重传：优化器 step 之后由编排层调 sync_params_to_gpu()，内部走 v1 同款
 // warm_prologue_params → ensure_params_on_gpu（Parameter::version 未变则 0 字节）。
+//
+// 批维栈化与设备（T3 解除两道门 + T5 C2 GPU 批接入）：device=RHI 下 forward_batch /
+// backward 照批节拍执行，n>1 不再被 V3TR1030 拒绝；逐样本逃生开关不变
+// （MYLIB_V3_TRAIN_BATCH=0）。T5（C2，用户裁定 C）起批驱动接 GPU 分派：批前向节点
+// 整批 [n,...] 调算子 forward_device / forward_multi_device（B=n 一次算完），批反向调
+// backward_gpu_tensor / backward_gpu_multi_tensor；输入梯度在 GPU 侧累加，参数梯度挂
+// pending 到批反向末尾统一 finish_gpu_pending 读回（与逐样本常驻反向同口径）。GPU 未
+// 接住的节点逐节点回落原 CPU 批/回放路径并记 backend=cpu、reason=batch_rhi，计入
+// fwd_batch_cpu_nodes / bwd_batch_cpu_nodes；真正走 GPU 的节点记 backend=dx12 并计入
+// fwd_gpu_nodes / bwd_gpu_nodes(+multi)（非静默纪律不破，两者之和覆盖全部节点）。
+// 开关 MYLIB_V3_TRAIN_BATCH_GPU（缺省开；"0" 回到 T3 的「批化计算全落 CPU」形态，供
+// 同窗 A/B 与回退）。语义注意：GPU 批路径下含 BatchNorm 的节点按整批 n 样本统计
+// （标准 mini-batch BN），与 T3 CPU 批路径的逐样本 BN 回放不同；对拍用例
+// test_v3_batch_parity 按既定容差钉住同输入 loss 与梯度（CPU 批 vs 逐样本为紧容差
+// 1e-5；RHI 批 vs 逐样本、RHI 批 vs CPU 批按跨设备相对 5e-2），不要求逐位相同；
+// 真实数据 epoch loss 实测差 <1%。
 //
 // 错误码（确定性前缀 V3TR；构造与执行均不抛异常）：
 //   V3TR1006 计划不是 train 变体 / 算子数与节点数不符 / 无损失节点 / 反向序为空 /
@@ -75,8 +98,9 @@
 //            或静态槽注入尺寸与槽容量不符（超尺寸与欠尺寸同码；动态槽按需扩不受此限）
 //   V3TR1028 计算设备不可用（DX12 未建成 / 后端不是 directx12 / 已跑过前向再切设备）
 //   V3TR1029 GPU 结果物化（下载 CPU 镜像）失败或 GPU 输出为空（无 CPU 结果可接管）
-//   V3TR1030 device=RHI 且批维栈化开启（n>1）时拒绝：缓存复用/回退边界语义未收口，
-//            须改用逐样本档 MYLIB_V3_TRAIN_BATCH=0（见 forward_batch 与手册 13.15）
+//   V3TR1030 （T3 起不再产出；常量保留仅为错误码表与既有断言兼容）历史上用于
+//            device=RHI 且批维栈化 n>1 的确定性拒绝。批化已放行：RHI 下按批节拍执行、
+//            计算落 CPU 并逐节点记账（见 forward_batch 与手册 13.15）
 //   （T8 修复轮重编号：原 V3TR1016 与 LossBridge 损失 setup 码冲突、原 V3TR1017 已随
 //   两遍协议作废不得复用、原 V3TR1022 与 Trainer::kErrTrainerRuntime 冲突；旧值不再由本类产出）
 
@@ -127,6 +151,12 @@ const char* grad_policy_name(GradPolicy p) noexcept;
 //
 // 回退是非静默的：batch_native_nodes / batch_fallback_nodes 两个计数 + 逐节点
 // batch_native / batch_n / batch_reason 三个字段，另可打印支持集摘要。
+//
+// RHI 臂口径（T3 解除两道门；T5 接入 GPU 批）：批化在 device=RHI 下先尝试 GPU 批前向/
+// 批反向（整批 B=n 调算子 forward_device / backward_gpu_tensor，见文件头「批维栈化与
+// 设备」段与 train.md §13.19）；GPU 未接住的节点回落 CPU 批/回放，仍按本支持集判定并
+// 记 batch_rhi。MYLIB_V3_TRAIN_BATCH_GPU=0 时回到 T3 形态（CPU 批，逐节点 batch_rhi）。
+// 批化 vs 逐样本的 loss/梯度对拍见 tests/ai/neural_network/v3/test_v3_batch_parity.cpp。
 struct TrainBatchStats {
     // 本批是否走批化路径（false = 逐样本，即改动前行为）
     bool batched = false;
@@ -196,15 +226,24 @@ struct TrainGpuStats {
     std::uint64_t download_bytes = 0;        // 本会话真实下载字节（CPU 镜像 + 梯度边界）
     std::uint64_t param_resync_calls = 0;    // 参数重传调用次数
     std::uint64_t param_resync_bytes = 0;    // 参数重传真实上传字节（version 未变则 0）
-    // A2：device=RHI + 批化 n>1 被确定性拒绝的次数（V3TR1030）。非静默证据：
-    // 拒绝时前向/反向计数同时清零，不会出现「全 CPU 却 GPU 计数看似在跑」。
+    // A2 历史计数：device=RHI + 批化 n>1 被 V3TR1030 拒绝的次数。T3 起批化放行，本字段
+    // 不再产出（恒 0），保留仅为诊断 CSV 字段兼容；批化在 RHI 下的 CPU 落点由下方
+    // fwd_batch_cpu_nodes / bwd_batch_cpu_nodes 记账。
     std::uint64_t batch_rejected_calls = 0;
+    // T3：批化在 device=RHI 下由算子 CPU 入口执行的前向/反向节点数（每前向/每反向重置；
+    // 节点级原因 batch_rhi 记在 node_devices_，两者共同构成非静默纪律的计数面）
+    std::uint64_t fwd_batch_cpu_nodes = 0;
+    std::uint64_t bwd_batch_cpu_nodes = 0;
     std::uint64_t lazy_mirror_downloads = 0; // 惰性物化实际下载次数（vs eager 逐节点下载）
     // T8-3 GPU 常驻反向：GPU 侧梯度累加次数、梯度下载/上传次数、参数梯度读回节点数
     std::uint64_t gpu_grad_add_gpu_calls = 0;
     std::uint64_t gpu_grad_downloads = 0;
     std::uint64_t gpu_grad_uploads = 0;
     std::uint64_t param_flush_calls = 0;
+    // T5 命令批：会话累计的 end_batch_submit 次数、epilogue 合并读回批次数、参与合并读回
+    // 的算子数（param_flush_calls 的读法：T5 起一次合并读回按参与算子逐个计数）
+    std::uint64_t command_batch_submits = 0;
+    std::uint64_t param_readback_batches = 0;
     std::string summary() const;             // 一行可打印摘要（不含设备证据串）
 };
 
@@ -272,6 +311,9 @@ public:
     std::string batch_support_summary() const;
     // env 门 MYLIB_V3_TRAIN_BATCH（缺省 1 = 批化；0 = 回到逐样本，改动前行为）
     static bool batch_enabled() noexcept;
+    // T5（C2）：批前向/批反向的 GPU 分派开关（MYLIB_V3_TRAIN_BATCH_GPU，缺省开；"0"=关，
+    // 回到 T3 的「批化计算全落 CPU」形态，供同窗 A/B 与回退）
+    static bool batch_gpu_enabled() noexcept;
 
     // 前向：只跑 plan.nodes[0, forward_node_count)，返回 plan.outputs 序张量。
     // 成功后可 inject_dpred 再 backward（诊断/对拍路径）。
@@ -326,6 +368,16 @@ private:
     // T8-3：GPU 常驻反向（前向输出与梯度都留在 GPU，按 backward_order 逐节点调用
     // backward_gpu_tensor / backward_gpu_multi_tensor，输入梯度在 GPU 侧 add_gpu 累加）
     mylib::result<void> backward_gpu_resident();
+    // T5 命令批：按需开批（已在批内则 no-op）、关批（未开则 no-op，提交失败返回错误）、
+    // 批尾合并读回（apply=false 时只丢弃 pending，不下载；供失败路径清理）。
+    void open_gpu_command_batch();
+    mylib::result<void> close_gpu_command_batch();
+    void finish_gpu_pending(bool apply, bool count_param_flush);
+    // T5 节点级命令批收口：关批 + 读回/丢弃本节点的挂起（BN running 统计）。ok=false 时丢弃。
+    mylib::result<void> settle_gpu_node_batch(std::size_t ni, bool ok);
+    // T5 诊断（MYLIB_V3_TRAIN_NODE_TIMING=1 时启用）：逐前向节点的累计墙钟与次数，
+    // 析构时按节点打印（含 op_key），用于算子/内核层归因；缺省关、零开销分支。
+    void note_node_timing(std::size_t ni, double ms, bool forward);
     // 记录某 value 的激活形状（GPU 梯度张量需要 shape 才能通过算子的形状校验）
     // T8-3：GPU 权威梯度累加（已有 CPU 梯度则上传合并，CPU 槽失效）
     mylib::result<void> accumulate_gpu_grad(std::size_t value_index, const gpu::GpuTensor& part);
@@ -356,6 +408,9 @@ private:
     // 批前向驱动：与 forward_driver 同序，但逐节点按 native/fallback 分派
     mylib::result<void> forward_batch_driver(std::size_t n);
     mylib::result<void> run_forward_node_batched(std::size_t ni, std::size_t n);
+    // T5（C2）：device=RHI 时批前向单节点走 GPU——整批 [n,...] 直接调算子 forward_device /
+    // forward_multi_device（B=n 一次算完）；done=false 表示本节点交回 CPU 批/回放路径。
+    mylib::result<void> run_forward_node_batched_gpu(std::size_t ni, std::size_t n, bool& done);
     // 批反向：与 backward 同序；native 节点一次整批，fallback 节点逐样本重跑前向再反向
     mylib::result<void> backward_batched();
     // 节点子树的 BN 集合（fallback 回放前向会重复 EMA ⇒ 回放前后快照/还原）
@@ -406,6 +461,7 @@ private:
     TrainBatchStats batch_stats_;
     TrainBatchSupport batch_support_;
     std::vector<char> node_batch_native_;        // 前向节点 → 1 = 原生批执行
+    std::vector<char> node_batch_gpu_;           // 前向节点 → 1 = 批前向由 GPU 完成（批反向走 GPU）
     std::vector<std::string> node_batch_reason_; // 空 = 原生；否则回退原因
     // fallback 节点子树的 BN 集合 + 回放前的 running 快照（还原用，防重复 EMA）
     std::vector<std::vector<operators::BatchNormOperator*>> node_bns_;
@@ -438,6 +494,12 @@ private:
     std::uint64_t last_bytes_down_ = 0;
     std::string gpu_diag_csv_;
     bool gpu_diag_written_ = false;
+    // T5 节点计时诊断（缺省关）
+    bool node_timing_ = false;
+    std::vector<double> node_fwd_ms_;
+    std::vector<double> node_bwd_ms_;
+    std::vector<std::uint64_t> node_fwd_count_;
+    std::vector<std::uint64_t> node_bwd_count_;
 };
 
 }  // namespace AI::neural_network::v3::run

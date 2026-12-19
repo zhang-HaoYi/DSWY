@@ -7,7 +7,9 @@
 //      非空回退原因、独立诊断 CSV 写出且非空；
 //   ③ 前向数值：同一份权重、同一输入，CPU 前向与 DX12 前向的 det 输出逐元素比较
 //      （max_abs / max_rel / NaN 计数；硬门 = 无 NaN 且 max_rel <= 5e-2）；
-//   ④ device=RHI + 批化 n>1 的确定性拒绝（V3TR1030，非静默）。
+//   ④ T3 两道门解除：device=RHI + 批化 n>1 放行——forward_batch 成功、批节拍读数
+//      正确、拒绝计数恒 0，且批化执行的节点逐个记 backend=cpu、reason=batch_rhi
+//      （非静默记账，含反向）。
 //
 // 根因锁定（Trainer 装配后首次 GPU 前向用初始化后权重）在 test_v3_trainer.cpp 的
 // first_forward_uses_initialized_weights_on_rhi 用例，因为它需要构造真实 Trainer。
@@ -481,12 +483,24 @@ DEBUG_TEST(train_gpu, dx12_forward_parity) {
     }
 }
 
-// ── ④ A2 第 1 步：device=RHI + 批化 n>1 必须确定性拒绝（V3TR1030），绝不静默全 CPU ──
-DEBUG_TEST(train_gpu, rhi_batch_rejected) {
-    // 显式钉住 env=1（不受外部 MYLIB_V3_TRAIN_BATCH 影响），退出恢复。
-    const char* saved = std::getenv("MYLIB_V3_TRAIN_BATCH");
-    const std::string saved_str = (saved == nullptr) ? std::string() : std::string(saved);
-    _putenv_s("MYLIB_V3_TRAIN_BATCH", "1");
+// ── ④ T3 两道门解除：device=RHI + 批化 n>1 放行（批节拍 + 非静默记账）───────────────
+DEBUG_TEST(train_gpu, rhi_batch_allowed) {
+    // 显式钉住 env=1（批化缺省档，不受外部 MYLIB_V3_TRAIN_BATCH 影响），析构恢复原值。
+    struct EnvGuard {
+        std::string old_value_;
+        bool had_old_ = false;
+        explicit EnvGuard(const char* v) {
+            const char* s = std::getenv("MYLIB_V3_TRAIN_BATCH");
+            if (s != nullptr) {
+                had_old_ = true;
+                old_value_ = s;
+            }
+            _putenv_s("MYLIB_V3_TRAIN_BATCH", v);
+        }
+        ~EnvGuard() {
+            _putenv_s("MYLIB_V3_TRAIN_BATCH", had_old_ ? old_value_.c_str() : "");
+        }
+    } guard("1");
     std::string why;
     if (!dx12_ready(why)) {
         std::cout << "[t8-gpu] skip: DX12 不可用（" << why << "）" << std::endl;
@@ -503,23 +517,87 @@ DEBUG_TEST(train_gpu, rhi_batch_rejected) {
     DEBUG_EXPECT_TRUE(dev.ok());
     if (!dev.ok()) return;
 
-    // 造两个同形样本（栈化前提），device=RHI + batch_enabled 下 forward_batch 必拒绝。
+    // 造两个同形样本（栈化前提），device=RHI + batch_enabled 下 forward_batch 必须成功。
     const Tensor x = make_input();
     std::vector<std::vector<Tensor>> samples = {{x}, {x}};
     auto r = s.forward_batch(samples);
-    DEBUG_EXPECT_TRUE(!r.ok());
+    DEBUG_EXPECT_TRUE(r.ok());
     if (!r.ok()) {
-        const bool is_1030 = r.message().find("V3TR1030") != std::string::npos;
-        DEBUG_EXPECT_TRUE(is_1030);
-        std::cout << "[t8-gpu] 批化拒绝: " << r.message() << std::endl;
+        std::cout << "[t8-gpu] 批前向失败（T3 放行后不应发生）: " << r.message() << std::endl;
+        return;
     }
-    // 拒绝计数非静默：拒绝后前向计数为 0，不会「全 CPU 却 GPU 计数看似在跑」。
+    DEBUG_EXPECT_TRUE(r.value().size() == samples.size());
+
+    // 批节拍读数：走的是批化路径，且拒绝计数不再产出。
+    const auto& bs = s.batch_stats();
+    DEBUG_EXPECT_TRUE(bs.batched);
+    DEBUG_EXPECT_TRUE(bs.batch_size == samples.size());
+    DEBUG_EXPECT_TRUE(bs.batch_calls == 1);
+    DEBUG_EXPECT_TRUE(s.gpu_stats().batch_rejected_calls == 0);
+
+    // 非静默记账（前向，T5 C2）：缺省走 GPU 批前向——节点记 backend=dx12 并计入
+    // fwd_gpu_nodes；GPU 未接住的节点落 CPU 批路径记 cpu 并计入 fwd_batch_cpu_nodes。
+    // 两类之和必须等于全部前向节点（无静默漏记），且至少一个节点真正走 GPU。
     const auto& st = s.gpu_stats();
-    DEBUG_EXPECT_TRUE(st.batch_rejected_calls == 1);
-    DEBUG_EXPECT_TRUE(st.fwd_gpu_nodes == 0 && st.fwd_cpu_plan_nodes == 0);
-    std::cout << "[t8-gpu] 拒绝后计数: " << st.summary() << std::endl;
-    if (saved == nullptr) _putenv_s("MYLIB_V3_TRAIN_BATCH", "");
-    else _putenv_s("MYLIB_V3_TRAIN_BATCH", saved_str.c_str());
+    const std::size_t fwd_nodes = s.forward_node_count();
+    DEBUG_EXPECT_TRUE(st.fwd_gpu_nodes > 0);
+    DEBUG_EXPECT_TRUE(st.fwd_gpu_nodes + st.fwd_batch_cpu_nodes ==
+                      static_cast<std::uint64_t>(fwd_nodes));
+    for (std::size_t i = 0; i < fwd_nodes && i < s.node_devices().size(); ++i) {
+        const auto& nd = s.node_devices()[i];
+        DEBUG_EXPECT_TRUE(nd.fwd_backend == "dx12" || nd.fwd_backend == "cpu");
+    }
+
+    // 反向记账：注入全零 dPred（栈化批梯度，与生产批节拍同一注入形态）跑一次批反向，
+    // 实际执行的反向节点同样记 batch_rhi 并计入 bwd_batch_cpu_nodes。
+    const std::string det_value =
+        s.plan().losses.empty() ? std::string() : s.plan().losses.front().pred_value;
+    const auto* det_slot = det_value.empty() ? nullptr : s.grad_slot("grad/" + det_value);
+    DEBUG_EXPECT_TRUE(det_slot != nullptr);
+    if (det_slot != nullptr) {
+        // det 输出在计划输出表中的下标（与 Trainer 的 det_output_index_ 同口径）
+        std::size_t det_idx = 0;
+        bool det_found = false;
+        for (std::size_t i = 0; i < s.plan().plan.outputs.size(); ++i) {
+            if (s.plan().plan.outputs[i] == det_value) {
+                det_idx = i;
+                det_found = true;
+                break;
+            }
+        }
+        DEBUG_EXPECT_TRUE(det_found);
+        const std::size_t per_sample =
+            (det_found && !r.value().empty() && det_idx < r.value().front().size())
+                ? r.value().front()[det_idx].size()
+                : 0;
+        const std::size_t det_size = per_sample * samples.size();
+        DEBUG_EXPECT_TRUE(det_size > 0);
+        auto inj = s.inject_dpred(det_value, std::vector<float>(det_size, 0.0f));
+        DEBUG_EXPECT_TRUE(inj.ok());
+        if (!inj.ok()) {
+            std::cout << "[t8-gpu] 注入批 dPred 失败: " << inj.message() << std::endl;
+            return;
+        }
+        auto bwd = s.backward();
+        DEBUG_EXPECT_TRUE(bwd.ok());
+        if (!bwd.ok()) {
+            std::cout << "[t8-gpu] 批反向失败: " << bwd.message() << std::endl;
+            return;
+        }
+        const auto& bst = s.gpu_stats();
+        // T5 C2：批反向同样缺省走 GPU（整批 B=n 张量反向）——至少一个节点走 GPU；
+        // CPU 批反向节点与 GPU 节点之和覆盖全部实际执行的反向节点（无静默漏记）。
+        DEBUG_EXPECT_TRUE(bst.bwd_gpu_nodes + bst.bwd_gpu_multi_nodes > 0);
+        const std::uint64_t bwd_exec = bst.bwd_gpu_nodes + bst.bwd_gpu_multi_nodes +
+                                       bst.bwd_batch_cpu_nodes;
+        DEBUG_EXPECT_TRUE(bwd_exec > 0);
+        for (const auto& nd : s.node_devices()) {
+            if (nd.bwd_backend == "-") continue;
+            DEBUG_EXPECT_TRUE(nd.bwd_backend == "dx12" || nd.bwd_backend == "cpu");
+        }
+    }
+    std::cout << "[t8-gpu] T3 放行: " << st.summary() << std::endl;
+    std::cout << "[t8-gpu] 批节拍: " << bs.summary() << std::endl;
 }
 
 int main(int argc, char** argv) {

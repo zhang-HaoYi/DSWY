@@ -5,12 +5,17 @@
 // - v1（DAGTrainer）训练路径冻结，仅作数据导出/功能基线；本文件是新后端 v3 在 demo
 //   侧的接线，训练语义全部落在库侧 v3::train::Trainer（配置 -> IR -> train 计划 ->
 //   TrainSession + LossBridge），本文件只做「配置映射 + 产物落盘」。
-// - 产物 ONNX-only：<name>.onnx（结构 + 训练后权重，走 T4 的标准域导出链路）+
-//   class_name.txt（与 v1 同格式：逐行类名）；不写 _config.json（v3 弃用）。
+// - 产物（T2 落盘对齐 v1，去掉 _config.json）：<name>.onnx + <name>_best.onnx +
+//   <name>_final.onnx 快照、class_name.txt（与 v1 同格式：逐行类名）、
+//   validation/epoch_N/val_epoch_N.png 每轮验证拼图、visualization/ 曲线
+//   （loss/lr/pr/f1 的 csv+png）与混淆矩阵与 summary.png；全部由库侧
+//   v3::train::Artifacts 落盘（本文件只做配置映射与目录定位），测试
+//   tests/ai/neural_network/v3/test_v3_save_artifacts.cpp 钉住产物清单。
+//   不写 _config.json（v3 弃用，用户裁定）。
 // - 设备（T8-5）：CPU 与 RHI-DX12 可选；DX12 由 v3 Trainer/TrainSession 建立设备，失败
 //   给确定性错误码 V3TR1028 硬失败，不静默改跑 CPU；OpenGL 不支持 v3 训练，确定性拒绝。
-//   GPU 训练必须逐样本节拍（库侧 V3TR1030 拒绝 device=RHI + 批维栈化 n>1），本文件在
-//   训练期间强制 MYLIB_V3_TRAIN_BATCH=0 并在退出时恢复原值。
+//   批节拍（T3 解除两道门）：device=RHI 缺省走批维栈化节拍，本文件不再强制关批；
+//   逐样本逃生开关保留——环境变量 MYLIB_V3_TRAIN_BATCH=0 时逐样本训练（库侧每批读 env）。
 // - 不虚构 v1 语义：v1 训练体的网络解析优先级（配置文件 > 显式预设 > model_name 匹配 >
 //   默认预设）在本文件独立实现，而不是抽公共函数——v1 训练体冻结，抽公共会改动其代码。
 
@@ -24,7 +29,6 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,6 +40,7 @@
 #include "AI/neural_network/v3/compile/lower.h"
 #include "AI/neural_network/v3/frontend/onnx/export_ir.h"
 #include "AI/neural_network/v3/registry/registry.h"
+#include "AI/neural_network/v3/train/artifacts.h"
 #include "AI/neural_network/v3/train/trainer.h"
 #include "message/print.hpp"
 #include "mylib/result.hpp"
@@ -120,49 +125,9 @@ bool resolve_train_device(const TrainAppConfig& app_cfg, compute::compute_device
     return false;
 }
 
-// GPU 训练的逐样本档强制开关（T8-5）。库侧 V3TR1030 明确拒绝 device=RHI + 批维栈化
-// n>1，而 TrainSession::batch_enabled() 每批读一次 env，故 GPU 训练期间必须置
-// MYLIB_V3_TRAIN_BATCH=0。RAII 保存旧值并在退出时恢复，避免影响同进程后续的 v1 训练
-// 或再次运行；旧值非 0 时由调用方显式日志说明被覆盖，不静默改档。
-class ScopedGpuSampleScopeEnv {
-public:
-    ScopedGpuSampleScopeEnv() {
-        const char* old = std::getenv("MYLIB_V3_TRAIN_BATCH");
-        if (old != nullptr) {
-            had_old_ = true;
-            old_value_ = old;
-        }
-        set("0");
-    }
-
-    ~ScopedGpuSampleScopeEnv() {
-        if (had_old_) set(old_value_.c_str());
-        else clear();
-    }
-
-    ScopedGpuSampleScopeEnv(const ScopedGpuSampleScopeEnv&) = delete;
-    ScopedGpuSampleScopeEnv& operator=(const ScopedGpuSampleScopeEnv&) = delete;
-
-private:
-    static void set(const char* v) {
-#if defined(_WIN32)
-        _putenv_s("MYLIB_V3_TRAIN_BATCH", v);
-#else
-        setenv("MYLIB_V3_TRAIN_BATCH", v, 1);
-#endif
-    }
-
-    static void clear() {
-#if defined(_WIN32)
-        _putenv_s("MYLIB_V3_TRAIN_BATCH", "");
-#else
-        unsetenv("MYLIB_V3_TRAIN_BATCH");
-#endif
-    }
-
-    bool had_old_ = false;
-    std::string old_value_;
-};
+// 批节拍开关说明（T3）：缺省批化由库侧 TrainSession::batch_enabled() 每批读环境变量
+// MYLIB_V3_TRAIN_BATCH 决定（未设或非 0 = 批化，0 = 逐样本）。本文件不改写该环境变量：
+// 逐样本逃生开关因此天然保留，用户置 0 即回到改动前的逐样本节拍。
 
 // app 配置 -> v3 TrainOptions 的映射表（字段语义与 v1 TrainConfig 同值；
 // 起点取 sample_scope_train_config()：sample 口径没有批分母，lr 默认值按该口径标定）。
@@ -184,6 +149,12 @@ v3train::TrainOptions map_train_options(const TrainAppConfig& app_cfg,
     cfg.checkpoint_dir = out_dir;
     cfg.log = true;
     cfg.evaluate_val = app_cfg.val_interval > 0;
+    // T4 批次预览：与 v1 同款链路——菜单项16 只翻转 app_cfg.vis_enabled，v1 在
+    // examples/model/train/train_common.cpp:61-62 消费，v3 在本函数消费（同一字段
+    // 同时作用两个引擎）。缺省值同 v1 dag_trainer.h:82-83（库侧 false/1，这里按
+    // vis_enabled 缺省 true 映射为每批预览）。
+    cfg.visualize = app_cfg.vis_enabled;
+    cfg.visualize_every = app_cfg.vis_enabled ? 1 : 0;
     // 设备由调用方按 app_cfg.gpu_backend 解析（T8-5：CPU / RHI-DX12）；
     // momentum / max_grad_norm / seed 沿用 TrainOptions 缺省（0.937 / 10.0 / 42），
     // demo 无对应配置项，不另造开关
@@ -211,7 +182,8 @@ void write_class_names(const std::string& dir, const std::vector<std::string>& n
 
 void run_training_v3(TrainAppConfig& app_cfg) {
     using namespace AI::neural_network;
-    LOG_INFO("[v3] 训练引擎=V3（新训练后端；产物 ONNX-only，不写 _config.json）");
+    LOG_INFO("[v3] 训练引擎=V3（新训练后端；产物为 ONNX 三件套 + class_name.txt + "
+             "validation/ + visualization/，不写 _config.json）");
 
     // 内置算子/组件注册（与 v1 训练同一前置；幂等）
     ensure_built_in_registered();
@@ -219,15 +191,19 @@ void run_training_v3(TrainAppConfig& app_cfg) {
     // 计算设备（T8-5）：CPU / RHI-DX12；OpenGL 确定性拒绝，不静默改跑 CPU。
     compute::compute_device device = compute::compute_device::CPU;
     if (!resolve_train_device(app_cfg, device)) return;
-    LOG_INFO("[v3] 可视化/导出格式配置项属于 v1 路径；v3 产物固定为 ONNX-only，不消费这两项");
+    LOG_INFO("[v3] 导出格式配置项属于 v1 路径；v3 产物为 ONNX（<name>/ _best/ _final）"
+             "三件套，不消费导出格式项");
 
-    // GPU 强制逐样本档（V3TR1030）；RAII 在退出时恢复原 env 值。放在任何训练器装配之前，
-    // 使 Trainer 构造与 fit 全程读到 MYLIB_V3_TRAIN_BATCH=0。
-    std::optional<ScopedGpuSampleScopeEnv> sample_scope_env;
+    // 批节拍（T3）：device=RHI 不再强制关批——缺省走批维栈化节拍（forward_batch 一次吃整批）。
+    // 逐样本逃生开关保留：环境变量 MYLIB_V3_TRAIN_BATCH=0 时 Trainer 每批读到 0 即逐样本，
+    // 与改动前行为逐位一致；本文件只读该 env 做日志说明，不改写它。
     if (device == compute::compute_device::RHI) {
-        LOG_INFO("[v3] 计算设备: {} -> RHI（DX12）；GPU 训练仅支持逐样本节拍，本次强制 MYLIB_V3_TRAIN_BATCH=0（退出时恢复原值）",
-                 device_to_string(app_cfg.gpu_backend));
-        sample_scope_env.emplace();
+        const char* batch_env = std::getenv("MYLIB_V3_TRAIN_BATCH");
+        const bool per_sample =
+            (batch_env != nullptr && std::string(batch_env) == std::string("0"));
+        LOG_INFO("[v3] 计算设备: {} -> RHI（DX12）；批节拍：{}（MYLIB_V3_TRAIN_BATCH=0 可切回逐样本）",
+                 device_to_string(app_cfg.gpu_backend),
+                 per_sample ? "逐样本（env 显式关批）" : "批化（缺省）");
     } else {
         LOG_INFO("[v3] 计算设备: {}", device_to_string(app_cfg.gpu_backend));
     }
@@ -285,19 +261,12 @@ void run_training_v3(TrainAppConfig& app_cfg) {
     LOG_INFO("[v3] 开始训练: {} 轮, 批大小={}, 优化器={}, lr={}, seed=42, 设备={}",
              train_cfg.epochs, train_cfg.batch_size, train_cfg.optimizer, train_cfg.lr,
              device == compute::compute_device::CPU ? "CPU" : "RHI");
-    auto fit_r = trainer->fit();
-    if (!fit_r.ok()) {
-        LOG_ERROR("[v3] 训练失败: {}", fit_r.message());
-        return;
-    }
-    if (!fit_r.value().empty()) {
-        const auto& last = fit_r.value().back();
-        LOG_INFO("[v3] 训练完成: 完成轮次={} 末轮 train_loss={:.6f} steps={}",
-                 trainer->completed_epochs(), last.train_loss, trainer->steps());
-    }
 
-    // ── 产物导出：标准 ONNX（结构 + 训练后权重）──────────────────────────────
-    // rule_set_version 与 bitmap 声明取编译侧事实（导出端不编造）。
+    // ── 产物落盘器（T2）：对齐 v1 去掉 _config.json 的全套产物 ────────────────
+    // <name>.onnx / <name>_best.onnx / <name>_final.onnx 快照、
+    // validation/epoch_N/val_epoch_N.png 每轮验证拼图、
+    // visualization/ 曲线（loss/lr/pr/f1 的 csv+png）与混淆矩阵与 summary.png。
+    // 导出选项先按编译事实填好（计划在装配期已就绪），best 快照与收尾共用同一份。
     std::string rule_set_version;
     {
         v3registry::Registry reg;
@@ -316,9 +285,37 @@ void run_training_v3(TrainAppConfig& app_cfg) {
         eopts.bitmap_hash = plan->plan.bitmap_version;
     }
 
-    const std::string onnx_path = out_dir + "/" + app_cfg.model_name + ".onnx";
+    v3train::ArtifactsOptions art_opts;
+    art_opts.out_dir = out_dir;
+    art_opts.model_name = app_cfg.model_name;
+    art_opts.val_conf = 0.25f;               // v1 TrainConfig.val_conf 同值
+    art_opts.val_preview_samples = 4;        // v1 TrainConfig.val_samples 同值
+    // 验证图开关与 v1 同门（v1 由 val_interval>0 控制 val 可视化）；
+    // visualization/ 主开关接可视化总开关（v1 vis_cfg.enabled 同义），曲线缺省全开
+    art_opts.write_validation = app_cfg.val_interval > 0;
+    art_opts.write_visualization = app_cfg.vis_enabled;
+    v3train::Artifacts artifacts(art_opts, eopts);
+
+    // 逐轮训练 + 每轮产物钩子（与 Trainer::fit 同一循环语义：从已完成轮次跑到
+    // 配置轮数；差异只在于每轮追加验证拼图与 best 快照判定）
+    for (int e = trainer->completed_epochs(); e < train_cfg.epochs; ++e) {
+        auto epoch_r = trainer->train_epoch(e);
+        if (!epoch_r.ok()) {
+            LOG_ERROR("[v3] 训练失败: {}", epoch_r.message());
+            return;
+        }
+        artifacts.on_epoch(*trainer, epoch_r.value());
+    }
+    if (!trainer->history().empty()) {
+        const auto& last = trainer->history().back();
+        LOG_INFO("[v3] 训练完成: 完成轮次={} 末轮 train_loss={:.6f} steps={}",
+                 trainer->completed_epochs(), last.train_loss, trainer->steps());
+    }
+
+    // ── 产物收尾：标准 ONNX（结构 + 训练后权重）+ _final 快照 + visualization/ ──
+    // 导出失败走确定性 LOG_ERROR（消息保留 V3TR1027 与底层 V3C* 细节），不静默。
     v3front::OnnxExportReport report;
-    auto export_r = trainer->save_onnx(onnx_path, eopts, &report);
+    auto export_r = artifacts.finalize(*trainer, &report);
     if (!export_r.ok()) {
         LOG_ERROR("[v3] 导出 ONNX 失败: {}", export_r.message());
         return;
@@ -326,8 +323,10 @@ void run_training_v3(TrainAppConfig& app_cfg) {
     LOG_INFO("[v3] 导出报告: nodes={} initializers={} elements={} outputs={} custom_nodes={}",
              report.nodes, report.initializers, report.elements, report.outputs,
              report.custom_nodes);
-    LOG_INFO("[v3] 导出件: {}", onnx_path);
-    LOG_INFO("[v3] 产物: ONNX-only（.onnx + class_name.txt；不写 _config.json），目录: {}", out_dir);
+    LOG_INFO("[v3] 导出件: {}",
+             out_dir + "/" + app_cfg.model_name + ".onnx");
+    LOG_INFO("[v3] 产物: ONNX（<name>.onnx + _best/_final 快照）+ class_name.txt + "
+             "validation/ + visualization/；不写 _config.json，目录: {}", out_dir);
 }
 
 }  // namespace app

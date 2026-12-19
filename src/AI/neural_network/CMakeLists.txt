@@ -334,3 +334,14 @@ endif()
 # 用 target_sources 追加而不改上方既有 mylib_add_library 块（保持既有块逐字不变）。
 # ==============================================================================
 target_sources(mylib_ai_neural_network_v3_train PRIVATE v3/train/train_profile.cpp)
+
+# ==============================================================================
+# T2（末尾纯追加）：训练产物落盘器（<name>.onnx / _best / _final 快照 +
+# validation/epoch_N 验证图 + visualization/ 曲线与混淆矩阵）。
+# 与 trainer 同库：消费 Trainer 的验证预览与 save_onnx；det 解码走 v3 公共合并适配
+# （raw_merge.h，header-only）+ run/processors 的 det NMS 解码，故对 processors 库
+# 追加 PUBLIC 链接——processors 只依赖 v3 IR，无循环依赖。用 target_sources /
+# target_link_libraries 追加，不改上方既有 mylib_add_library 块。
+# ==============================================================================
+target_sources(mylib_ai_neural_network_v3_train PRIVATE v3/train/artifacts.cpp)
+target_link_libraries(mylib_ai_neural_network_v3_train PUBLIC mylib_ai_neural_network_v3_processors)

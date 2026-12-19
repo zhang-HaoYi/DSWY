@@ -62,6 +62,13 @@ struct TrainOptions {
     std::string checkpoint_dir;     // 检查点目录（空 = 不落盘）
     bool log = true;                // 逐 epoch / 逐批日志总开关
     bool evaluate_val = true;       // 每 epoch 末是否评估验证集
+    // 训练批次预览（T4：移植 v1 DAGTrainer 的当前批次图像预览，绘制复用
+    // data::batch_visualizer）。缺省值与 v1 同源：visualize=false / visualize_every=1
+    // 对齐 dag_trainer.h:82-83；model 侧由训练配置菜单项16 的 vis_enabled 映射为
+    // true，v1 映射口径见 examples/model/train/train_common.cpp:61-62，v3 同款映射在
+    // examples/model/train/train_v3.cpp 的 map_train_options。
+    bool visualize = false;         // 是否绘制当前批次图像网格（关态零拷贝零窗口）
+    int visualize_every = 1;        // 降频：1=每批；>1 每 N 批取模触发一次；<=0 关闭
     // 计划派生结果：由 compile_train 按 optimizer / momentum 算出，执行体只读
     bool stateful = false;
 };

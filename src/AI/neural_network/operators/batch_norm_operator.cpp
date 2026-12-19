@@ -504,6 +504,119 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         uint32_t eps_bits;
         std::memcpy(&eps_bits, &eps_, sizeof(float));
 
+        // T5：fp32 走空间并行统计（多段部分和 + 归约 + 元素并行归一化）；fp16 与
+        // MYLIB_V3_BN_FAST=0 时保持旧单通道线程路径（开关用于同窗 A/B 与逐位对照）。
+        const char* fast_env = std::getenv("MYLIB_V3_BN_FAST");
+        // T >= 4096 才值得走 3 次 dispatch 的空间并行路径；小空间层旧单通道路径更快
+        // （旧版每通道 1 线程，T 小则无瓶颈，而多出的 dispatch 反而贵）。
+        const bool bn_fast = (input.dtype() == gpu::GpuDType::fp32) && (EC / C) >= 4096 &&
+                             !(fast_env != nullptr && std::string(fast_env) == "0");
+        const bool d12 = (ctx.backend() == rhi::backend_type::directx12);
+        if (bn_fast) {
+            static constexpr std::size_t kLocal = 256;
+            const std::size_t T = EC / C;   // 每通道元素数 = B*H*W
+            std::size_t G = (T + 2047) / 2048;   // 每段约 2048 元素
+            if (G < 1) G = 1;
+            if (G > 64) G = 64;
+            gpu::GpuTensor part;
+            if (!ctx.allocate_gpu_tensor(part, 2 * C * G, input.layout(),
+                                         gpu::GpuDType::fp32)) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, "BN 部分和缓冲分配失败");
+            }
+            // A：部分和（每通道 G 段，每段 256 线程组）
+            {
+                rhi::compute_shader_config cfg;
+                cfg.shader_source = d12 ? gpu::shaders::k_bn_stats_partial_hlsl
+                                        : gpu::shaders::k_bn_stats_partial_glsl;
+                cfg.name = d12 ? "bn_stats_partial_hlsl" : "bn_stats_partial_gl";
+                cfg.entry_point = "main";
+                cfg.local_size_x = static_cast<uint32_t>(kLocal);
+                cfg.push_constants = {static_cast<uint32_t>(C), static_cast<uint32_t>(EC),
+                                      static_cast<uint32_t>(HxW), static_cast<uint32_t>(G)};
+                std::vector<rhi::descriptor_binding> bd = {
+                    {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {1, rhi::descriptor_type::storage_buffer, 1, 0}};
+                if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bd)) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error, "BN 统计部分和着色器设置失败");
+                }
+                disp->bind_buffer(0,
+                    &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                    rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(1, &part.buffer(), rhi::descriptor_type::storage_buffer);
+                auto dr = disp->dispatch_global(
+                    static_cast<uint32_t>(C * G * kLocal), 1, 1);
+                if (!dr.success) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error,
+                        "BN 统计部分和调度失败: " + dr.error_message);
+                }
+            }
+            // B：按段序归约 → mean/var/inv_std
+            {
+                rhi::compute_shader_config cfg;
+                cfg.shader_source = d12 ? gpu::shaders::k_bn_stats_finalize_hlsl
+                                        : gpu::shaders::k_bn_stats_finalize_glsl;
+                cfg.name = d12 ? "bn_stats_finalize_hlsl" : "bn_stats_finalize_gl";
+                cfg.entry_point = "main";
+                cfg.local_size_x = static_cast<uint32_t>(kLocal);
+                cfg.push_constants = {static_cast<uint32_t>(C), static_cast<uint32_t>(G),
+                                      static_cast<uint32_t>(T), eps_bits};
+                std::vector<rhi::descriptor_binding> bd = {
+                    {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {1, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {2, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {3, rhi::descriptor_type::storage_buffer, 1, 0}};
+                if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bd)) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error, "BN 统计归约着色器设置失败");
+                }
+                disp->bind_buffer(0, &part.buffer(), rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(1, &gpu_mean.buffer(), rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(2, &gpu_var.buffer(), rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(3, &gpu_std_dev.buffer(), rhi::descriptor_type::storage_buffer);
+                auto dr = disp->dispatch_global(static_cast<uint32_t>(C), 1, 1);
+                if (!dr.success) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error,
+                        "BN 统计归约调度失败: " + dr.error_message);
+                }
+            }
+            // C：元素并行归一化（写入驻留 xhat 缓冲）
+            {
+                rhi::compute_shader_config cfg;
+                cfg.shader_source = d12 ? gpu::shaders::k_bn_normalize_hlsl
+                                        : gpu::shaders::k_bn_normalize_glsl;
+                cfg.name = d12 ? "bn_normalize_hlsl" : "bn_normalize_gl";
+                cfg.entry_point = "main";
+                cfg.local_size_x = static_cast<uint32_t>(kLocal);
+                cfg.push_constants = {static_cast<uint32_t>(C), static_cast<uint32_t>(EC),
+                                      static_cast<uint32_t>(HxW)};
+                std::vector<rhi::descriptor_binding> bd = {
+                    {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {1, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {2, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {3, rhi::descriptor_type::storage_buffer, 1, 0}};
+                if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bd)) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error, "BN 归一化着色器设置失败");
+                }
+                disp->bind_buffer(0,
+                    &const_cast<std::shared_ptr<rhi::buffer>&>(input.buffer()),
+                    rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(1, &gpu_mean.buffer(), rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(2, &gpu_std_dev.buffer(), rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(3, &gpu_normalized.buffer(),
+                                  rhi::descriptor_type::storage_buffer);
+                auto dr = disp->dispatch_global(static_cast<uint32_t>(EC), 1, 1);
+                if (!dr.success) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error,
+                        "BN 归一化调度失败: " + dr.error_message);
+                }
+            }
+        } else {
         rhi::compute_shader_config cfg1;
         {
             // P3：三轴选择（backend × 存储精度）；fp16 name 自动带 `_fp16` 后缀（R6）
@@ -553,6 +666,7 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         if (!dr1.success) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, "BN stats GPU 调度失败: " + dr1.error_message);
+        }
         }
 
         // Pass 2: bn_output = gamma * normalized + beta
@@ -965,6 +1079,115 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
     uint32_t eps_bits;
     std::memcpy(&eps_bits, &eps_, sizeof(float));
 
+    // T5：fp32 反向走空间并行（部分和 + 归约 + 元素并行 dx）；fp16 与关闭开关保持旧核。
+    const char* bwd_fast_env = std::getenv("MYLIB_V3_BN_FAST");
+    const bool bwd_fast = (bdt == gpu::GpuDType::fp32) && (EC / C) >= 4096 &&
+                          !(bwd_fast_env != nullptr && std::string(bwd_fast_env) == "0");
+    const bool bwd_d12 = (ctx.backend() == rhi::backend_type::directx12);
+    if (bwd_fast) {
+        static constexpr std::size_t kLocal = 256;
+        const std::size_t T = EC / C;
+        std::size_t G = (T + 2047) / 2048;
+        if (G < 1) G = 1;
+        if (G > 64) G = 64;
+        gpu::GpuTensor part;
+        if (!ctx.allocate_gpu_tensor(part, 2 * C * G, LayoutKind::image,
+                                     gpu::GpuDType::fp32)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "BN 反向部分和缓冲分配失败");
+        }
+        // 部分和：u0=xhat, u1=dy, u2=part
+        {
+            rhi::compute_shader_config cfg;
+            cfg.shader_source = bwd_d12 ? gpu::shaders::k_bn_bwd_partial_hlsl
+                                        : gpu::shaders::k_bn_bwd_partial_glsl;
+            cfg.name = bwd_d12 ? "bn_bwd_partial_hlsl" : "bn_bwd_partial_gl";
+            cfg.entry_point = "main";
+            cfg.local_size_x = static_cast<uint32_t>(kLocal);
+            cfg.push_constants = {static_cast<uint32_t>(C), static_cast<uint32_t>(EC),
+                                  static_cast<uint32_t>(spatial), static_cast<uint32_t>(G)};
+            std::vector<rhi::descriptor_binding> bd = {
+                {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                {1, rhi::descriptor_type::storage_buffer, 1, 0},
+                {2, rhi::descriptor_type::storage_buffer, 1, 0}};
+            if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bd)) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, "BN 反向部分和着色器设置失败");
+            }
+            disp->bind_buffer(0, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(1, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(2, &part.buffer(), rhi::descriptor_type::storage_buffer);
+            auto dr = disp->dispatch_global(static_cast<uint32_t>(C * G * kLocal), 1, 1);
+            if (!dr.success) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error,
+                    "BN 反向部分和调度失败: " + dr.error_message);
+            }
+        }
+        // 归约：u0=part, u1=dgamma, u2=dbeta
+        {
+            rhi::compute_shader_config cfg;
+            cfg.shader_source = bwd_d12 ? gpu::shaders::k_bn_bwd_finalize_hlsl
+                                        : gpu::shaders::k_bn_bwd_finalize_glsl;
+            cfg.name = bwd_d12 ? "bn_bwd_finalize_hlsl" : "bn_bwd_finalize_gl";
+            cfg.entry_point = "main";
+            cfg.local_size_x = static_cast<uint32_t>(kLocal);
+            cfg.push_constants = {static_cast<uint32_t>(C), static_cast<uint32_t>(G)};
+            std::vector<rhi::descriptor_binding> bd = {
+                {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                {1, rhi::descriptor_type::storage_buffer, 1, 0},
+                {2, rhi::descriptor_type::storage_buffer, 1, 0}};
+            if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bd)) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, "BN 反向归约着色器设置失败");
+            }
+            disp->bind_buffer(0, &part.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(1, &gpu_dgamma.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(2, &gpu_dbeta.buffer(), rhi::descriptor_type::storage_buffer);
+            auto dr = disp->dispatch_global(static_cast<uint32_t>(C), 1, 1);
+            if (!dr.success) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error,
+                    "BN 反向归约调度失败: " + dr.error_message);
+            }
+        }
+        // dx：u0=xhat, u1=dy, u2=gamma, u3=var, u4=dx, u5=dgamma, u6=dbeta
+        {
+            rhi::compute_shader_config cfg;
+            cfg.shader_source = bwd_d12 ? gpu::shaders::k_bn_bwd_dx_hlsl
+                                        : gpu::shaders::k_bn_bwd_dx_glsl;
+            cfg.name = bwd_d12 ? "bn_bwd_dx_hlsl" : "bn_bwd_dx_gl";
+            cfg.entry_point = "main";
+            cfg.local_size_x = static_cast<uint32_t>(kLocal);
+            cfg.push_constants = {static_cast<uint32_t>(C), static_cast<uint32_t>(EC), eps_bits,
+                                  static_cast<uint32_t>(spatial)};
+            std::vector<rhi::descriptor_binding> bd = {
+                {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                {1, rhi::descriptor_type::storage_buffer, 1, 0},
+                {2, rhi::descriptor_type::storage_buffer, 1, 0},
+                {3, rhi::descriptor_type::storage_buffer, 1, 0},
+                {4, rhi::descriptor_type::storage_buffer, 1, 0},
+                {5, rhi::descriptor_type::storage_buffer, 1, 0},
+                {6, rhi::descriptor_type::storage_buffer, 1, 0}};
+            if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bd)) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error, "BN 反向 dx 着色器设置失败");
+            }
+            disp->bind_buffer(0, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(1, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(2, &gpu_gamma.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(3, &gpu_var.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(4, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(5, &gpu_dgamma.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(6, &gpu_dbeta.buffer(), rhi::descriptor_type::storage_buffer);
+            auto dr = disp->dispatch_global(static_cast<uint32_t>(EC), 1, 1);
+            if (!dr.success) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error,
+                    "BN 反向 dx 调度失败: " + dr.error_message);
+            }
+        }
+    } else {
     rhi::compute_shader_config cfg;
     {
         // P3：三轴选择（backend × dy 存储精度）；fp16 name 自动带 `_fp16` 后缀（R6）
@@ -1011,6 +1234,7 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
     if (!dr.success) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "backward BN 调度失败: " + dr.error_message);
+    }
     }
 
     // T-P1B：参数梯度只写 GPU scratch，批内禁止 download（否则首次下载即 flush 拆批）。
