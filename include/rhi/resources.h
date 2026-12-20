@@ -297,6 +297,38 @@ namespace rhi {
             uint32_t slot, texture* tex
         ) = 0;
 
+        /// 一次绑定多张贴图到连续槽位（多贴图材质：base / sphere / toon 三槽）
+        ///
+        /// 默认实现（非纯虚，只增不改）：循环调用 bind_graphics_texture，即
+        /// 旧接口逐槽位绑定的等价展开 —— 未覆写的后端（GL / WebUI / 调试包装）
+        /// 行为与逐次调用旧接口逐位一致，无需任何改动。
+        ///
+        /// @param first_slot 起始槽位（着色器纹理寄存器号，t0 起）
+        /// @param textures   纹理指针数组（可为 nullptr 元素，交由各后端按旧口径处理）
+        /// @param count      数组元素个数（0 表示无操作）
+        ///
+        /// 槽位契约（两后端一致）：textures[i] 落到 first_slot + i 槽。非零
+        /// first_slot 是受支持的用法，不是保留值；DX12 覆写同样按 first_slot + i
+        /// 落槽（见 dx12_command.h 的表堆实现），同一调用在 GL 与 DX12 上落到
+        /// 同一组槽位。
+        ///
+        /// 差异边界（DX12 描述符表结构决定，不是静默错位）：默认实现完全不触碰
+        /// first_slot 之前的槽位；DX12 覆写因描述符表从 0 号寄存器起整体映射，
+        /// 会把 t0 到 t(first_slot - 1) 这些低位槽位填成本批第一个有效 SRV 的
+        /// 占位描述符。因此需要保留低位槽位既有绑定时，必须从 t0 起一次绑全
+        /// （把要保留的贴图一并放进本次数组）；在 DX12 上分批绑定（先绑低位再
+        /// 绑高位）会让第二批的低位占位覆盖第一批已绑的贴图，不能用来保留。
+        ///
+        /// DX12 覆写为设备级共享 SRV 表堆 + 一次描述符表绑定（见 dx12_command.h）。
+        virtual void bind_graphics_texture_table(
+            uint32_t first_slot, texture* const* textures, uint32_t count
+        ) {
+            if (!textures) return;
+            for (uint32_t i = 0; i < count; ++i) {
+                bind_graphics_texture(first_slot + i, textures[i]);
+            }
+        }
+
         /// 启用/禁用混合，设置混合因子
         /// OpenGL: glEnable(GL_BLEND) + glBlendFuncSeparate
         /// DX12:   在 PSO 中预设，此处仅开关

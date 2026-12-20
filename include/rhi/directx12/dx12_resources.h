@@ -280,6 +280,16 @@ namespace directx12 {
             return {};
         }
 
+        // 获取 SRV 的 CPU 描述符句柄（供 CopyDescriptorsSimple 拷进共享表堆）
+        // 未建好返回空句柄（ptr == 0），调用方据此跳过该槽位
+        D3D12_CPU_DESCRIPTOR_HANDLE get_srv_cpu_handle() {
+            ensure_srv();
+            if (m_srv_ready) {
+                return m_srv_heap->GetCPUDescriptorHandleForHeapStart();
+            }
+            return D3D12_CPU_DESCRIPTOR_HANDLE{};
+        }
+
         ID3D12DescriptorHeap* get_srv_heap() {
             ensure_srv();
             return m_srv_ready ? m_srv_heap.Get() : nullptr;

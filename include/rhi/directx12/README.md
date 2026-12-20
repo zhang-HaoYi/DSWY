@@ -259,6 +259,112 @@ DX12 深度只由调用方在命令侧 `begin_ui_render_pass(..., true)` 开启�
 
 ---
 
+### 12b. 多贴图绑定与设备级共享 SRV 表堆（T2b，2026-12-19）
+
+> 范围：`include/rhi/resources.h` 新增一个带默认实现的非纯虚函数；
+> DX12 侧新增设备级共享 shader-visible SRV 表堆与表绑定覆写。
+> 权威范围见 `docs/compose/plans/2026-10-27-pmx-loading-and-preview-enhance.md` §6 的 T2。
+
+**抽象面（只增不改）**：`include/rhi/resources.h:300-328` 新增
+
+| 项 | 口径 |
+|---|---|
+| 声明 | `virtual void bind_graphics_texture_table(uint32_t first_slot, texture* const* textures, uint32_t count)` |
+| 纯虚性 | **非纯虚**（带默认实现）。既有三个调用方（`src/ui_rhi/rhi_ui_renderer.cpp`、`examples/云杼/模型预览/preview_app.cpp`、`include/rhi/debug/debug_resource.h`）零改动、行为逐位不变 |
+| 默认体 | 循环 `count` 次调用既有 `bind_graphics_texture(first_slot + i, textures[i])`；`textures == nullptr` 或 `count == 0` 直接返回 |
+| 槽位契约 | `textures[i]` 落到 `first_slot + i` 槽；**非零 `first_slot` 是受支持用法**，DX12 覆写按同一偏移落槽（见下「槽位契约」小节） |
+| 未覆写后端 | GL / WebUI / 调试包装一律走默认实现 ⇒ 等价于逐槽旧接口调用，无需任何改动 |
+
+**设备级共享 SRV 表堆（`include/rhi/directx12/dx12_context.h`）**：
+
+| 项 | 取证位置 | 口径 |
+|---|---|---|
+| 容量常量 | `k_srv_table_capacity = 256`（T2c-a 由 64 扩到 256） | 与既有 `m_dsv_heap` 同构的「上下文持有、命令侧只写槽」归属；扩容依据见下「容量复算」小节 |
+| `ensure_srv_table_heap()` | 公共区 | **幂等**懒建：`CBV_SRV_UAV` + `SHADER_VISIBLE`，失败打 `_err` 并保持空 |
+| 建堆时机 | `create_descriptor_heaps()` 末尾（有窗口路径）+ 命令侧按需（无窗口路径） | 失败**不阻断**建堆流程（`_war` 后由命令侧退回单贴图旧路径） |
+| 槽位句柄 | `get_srv_table_cpu_handle(slot)` / `get_srv_table_gpu_handle()` | 越界（`slot >= 256`）或未建堆返回空句柄（`ptr == 0`） |
+| 释放 | `shutdown()` 内 `m_srv_table_heap.Reset()` + 步长归零 | 命令侧**不得**跨 `shutdown` 持有该堆裸指针 |
+
+**表绑定覆写（`include/rhi/directx12/dx12_command.h`）**：
+
+1. 逐槽 `ID3D12Device::CopyDescriptorsSimple(1, 表堆第 base+i 槽, 该纹理自己的 SRV, CBV_SRV_UAV)`
+   —— 注意该 API 在**设备**上而非命令列表上。
+2. `SetDescriptorHeaps(1, &heap)` 一次（整段录制只需要一个 shader-visible 堆）。
+3. `SetGraphicsRootDescriptorTable(m_srv_table_root_index, 表堆起始 + base × 步长)` ⇒ t0 起连续 N 槽。
+
+**槽位契约（两后端一致，修复轮 2026-12-19）**：`textures[i]` 落到 `first_slot + i` 槽，
+与基类默认实现同一口径。DX12 的描述符表把 t0 起连续 `srv_count` 个槽整体映射到表堆的
+一段，故要落到 `first_slot` 就必须从段起点 `base` 起先把 t0..t(first_slot-1) 填成占位
+描述符，再把本批纹理写进 `base + first_slot + i`，一次占用 `first_slot + n` 个连续槽
+（该占用量记作 span，与槽数 n 不是同一个量）。`first_slot + n > capacity` 时退回默认
+实现逐槽绑（不静默错位）。差异边界：默认实现完全不触碰 `first_slot` 之前的槽位，DX12
+覆写会把它们填成本批第一个有效 SRV 的占位描述符——故需要保留低位既有绑定时**必须从 t0
+起一次绑全**，分批绑定在 DX12 上会让第二批的低位占位覆盖第一批。
+
+**槽位分配（环形游标 + 三元组缓存，T2c-a 定案）**：`CopyDescriptorsSimple` 是设备侧
+CPU 立即拷贝，而 GPU 在 `ExecuteCommandLists` 之后才读堆 ⇒ 同一段录制里第二次写同一槽会
+覆盖第一次的内容，先录的 draw 会读到后绑的贴图。故每次绑定从 `m_srv_table_cursor` 取一段
+连续 span 槽并前移，`begin()` 复位为 0，录满 capacity 槽才回绕并打 `RHI_TRACE` 告警。
+
+**容量复算（按 span 口径，T2c-a）**：三槽材质逐 draw 从 t0 起一次绑全 ⇒ 每次占 span = 3。
+实测 PMX 资产（`tests/engine/res/models` 全部 20 个 .pmx）：
+
+| 资产 | 材质数 | span=3 逐材质占用 | 唯一 (base, sphere, toon) 三元组 | 缓存后占用 |
+|---|---|---|---|---|
+| `茜特拉莉_夏日/茜特拉莉_夏日.pmx` | 24 | 72 | 13 | 39 |
+| `芙宁娜/【芙宁娜】.pmx` | 32 | 96 | 11 | 33 |
+| `明日方舟：终末地_祀/祀.pmx` | 34 | 102 | 18 | 54 |
+| 目录组 `芙宁娜`（15 个 .pmx） | 80 | 240 | 32 | 96 |
+| 目录组 `明日方舟：终末地_祀`（2 个 .pmx） | 64 | 192 | 32 | 96 |
+| 目录组 `茜特拉莉_夏日`（5 个 .pmx） | 31 | 93 | 18 | 54 |
+
+结论：64 槽在「34 材质单模型」（102 槽）与全部三个目录组（93 / 192 / 240 槽）上都会回绕，
+故容量扩到 **256**；三元组缓存把实际占用降到最多 96 槽（利用率 37.5%），256 留足余量。
+单次绑定占 span 最多 3，256 也仍远低于 D3D12 单堆 100 万描述符上限。
+
+**三元组缓存表槽**（2026-10-27 方案 §5 登记的退路，T2c-a 落地）：同一段录制内，多个材质
+常共用同一组 (first_slot, n, 纹理指针序列)。命中缓存时直接复用已拷好的那一段槽位并重发
+`SetGraphicsRootDescriptorTable`，既不重复拷贝也不消耗新 span ⇒ 实际占用槽数 = 该段内不同
+贴图组合数，而非材质数。缓存键为 FNV-1a 64 位哈希（`first_slot`、`n`、各槽纹理指针），
+**按录制段失效**（`begin()` 与 `end()` 都清空），不会跨段引用被覆写的槽位。
+
+**已知限制（deferred 提交与 begin() 复位）**：`begin()` 无条件把游标复位为 0，其前提是
+「上一段录制提交的 GPU 工作已完成」——即上一段走 `submit_and_wait()`，或走
+`submit_deferred()` 后调用方已 `wait_deferred()` 等到对应 fence 值。`begin()` 本身不查询
+fence 状态，故该前提对 deferred 提交路径**不成立**：上一段 `submit_deferred()` 后未等待就
+`begin()`，游标回 0 会重写仍在途 GPU 读取的槽位。使用 deferred 提交时必须先
+`wait_deferred()` 再 `begin()`。详见 `docs/rhi_dev_log.md` 的 T2b 已知限制节。
+
+**已知限制（count 超容量静默截断）**：`count > capacity` 时取 `n = min(count, capacity)`
+（约 `dx12_command.h:807`），超出的纹理不绑、不报错。三槽调用（`count == 3`）不触发；
+若将来有调用方一次传超过 capacity 张纹理，须自行分批或改用非零 `first_slot`。已登记在
+`docs/rhi_dev_log.md`，无用例覆盖。
+
+**空指针槽位**：拷「本批第一个有效 SRV」占位（不得留未初始化槽，否则着色器采样到非法
+描述符）。整批无一有效 SRV（全空或全部未就绪）⇒ 退回默认实现（逐槽旧接口）。
+
+**退化路径**（三处，行为与旧路径逐位一致）：无 context/device、表堆不可用、
+整批无有效 SRV —— 一律调 `command_buffer::bind_graphics_texture_table(...)` 走默认体。
+
+**根签名 srv_count 不动**：仍由 `dx12_pipeline.h` 的反射循环
+（`for (const auto& tex : refl->textures) srv_count += ...`）自动决定，**未改任何构建逻辑**。
+HLSL 声明 t0/t1/t2 ⇒ 反射 3 槽 ⇒ `NumDescriptors = 3`。新增只读查询
+`dx12_pipeline_layout::get_srv_table_descriptor_count()` 供测试断言该反射结果。
+
+**采样器**：三张贴图共用既有静态采样器 s0，**未新增采样器**。
+
+**测试取证**（`tests/rhi/test_rhi_dx12.cpp`，均在既有目标内，未新增目标）：
+
+| 用例 | 断言 |
+|---|---|
+| `rhi_multi_texture.default_table_bind_equals_sequential_single_binds` | 默认实现与 N 次旧接口调用的槽号/指针序列逐项相同；非零 `first_slot` 递增正确；`count=0` 与 `nullptr` 不产生调用 |
+| `dx12_compute_fixture.shared_srv_table_heap_lifecycle` | 容量 = 256；懒建幂等；槽 0 句柄非空、槽 1 > 槽 0；越界返回空句柄 |
+| `dx12_compute_fixture.three_slot_reflection_sets_srv_count_three` | HLSL 三槽 ⇒ 反射 `textures.size()==3`、`srv_count==3`、根参数索引 == 1（根常量在前） |
+| `dx12_compute_fixture.three_slot_bind_and_sample_end_to_end` | 三张纯色纹理经表绑定真被采样：主路径读回 `(255,255,255)`；**判别力对照**把 t0 换黑后读回 `(0,255,255)` |
+| `dx12_compute_fixture.three_slot_bind_respects_nonzero_first_slot` | `bind_graphics_texture_table(1, {绿, 蓝}, 2)` ⇒ t1 拿到绿（绿通道 255）、t2 拿到蓝（蓝通道 255）、t0 为低位占位（红 0）；读回 `(0,255,255)`。旧实现忽略 `first_slot` 时 t1 会拿到蓝纹理的绿 0 ⇒ 绿通道归零，即判别力所在 |
+
+---
+
 ### 13. dx12_submitter 真实实现与 command_type 对照表（T1，2026-11-15）
 
 > 范围：`dx12_command_queue.h` 由桩修成真实实现（计划 C13「submitter 双侧真实化」）。

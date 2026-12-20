@@ -396,6 +396,9 @@ namespace directx12 {
 
             m_rtv_heap.Reset();
             m_dsv_heap.Reset();
+            // T2b：共享 SRV 表堆随上下文释放（命令侧不得持有该堆的裸指针跨 shutdown）
+            m_srv_table_heap.Reset();
+            m_srv_table_descriptor_size = 0;
             m_swap_chain.Reset();
             for (auto& buffer : m_render_targets) {
                 buffer.Reset();
@@ -463,6 +466,78 @@ namespace directx12 {
         UINT get_rtv_descriptor_size() const {
             return m_rtv_descriptor_size;
         }
+
+        // ===== T2b：设备级共享 shader-visible SRV 表堆（多贴图绑定）=====
+        // 归属口径与 m_dsv_heap 同构：堆由本上下文持有、只建一次、shutdown 释放；
+        // 命令侧只往槽位拷描述符，不新建堆、不持有堆。
+        //
+        // 容量 256（k_srv_table_capacity）：T2c-a 按 span 口径复算后由 64 扩到 256。
+        // 复算依据（实测 PMX 资产，见 docs/rhi_dev_log.md 的 T2c-a 节）：三槽材质
+        // 逐 draw 从 t0 起一次绑全 ⇒ 每次占 span = 3 槽；单段录制内需要的槽数
+        // = 3 * 该段绘制材质数。实测最大单模型 34 材质（102 槽）、最大目录组
+        // 80 材质（240 槽），故 64 会在 22 个材质后回绕，256 留出余量；
+        // 命令侧另有「三元组缓存表槽」复用相同 (base, sphere, toon) 组合，
+        // 实测最大唯一三元组 32（96 槽）⇒ 256 槽利用率不超过 37.5%。
+        // 每 draw 只需拷 N <= 3 个描述符；256 仍远低于 D3D12 单堆 100 万上限。
+        // 创建时机两处：create_descriptor_heaps()（有窗口路径，与 rtv/dsv 同批）
+        // 与 ensure_srv_table_heap()（无窗口路径的按需懒建），二者幂等。
+        static const UINT k_srv_table_capacity = 256;
+
+        /// 确保共享 SRV 表堆已建好（幂等；无设备时返回 false）
+        bool ensure_srv_table_heap() {
+            if (m_srv_table_heap) return true;
+            if (!m_device) return false;
+
+            D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
+            heap_desc.NumDescriptors = k_srv_table_capacity;
+            heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            heap_desc.NodeMask = 0;
+
+            HRESULT hr = m_device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&m_srv_table_heap));
+            if (FAILED(hr)) {
+                print(MES::_err, "<DX12_Context> 创建共享 SRV 表堆失败, HR=" +
+                      std::to_string(static_cast<unsigned long>(hr)));
+                m_srv_table_heap.Reset();
+                return false;
+            }
+            m_srv_table_descriptor_size = m_device->GetDescriptorHandleIncrementSize(
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            print(MES::_inf, "<DX12_Context> 共享 SRV 表堆已创建: " +
+                  std::to_string(k_srv_table_capacity) + " 个描述符");
+            return true;
+        }
+
+        /// 共享 SRV 表堆（未建好返回 nullptr）
+        ID3D12DescriptorHeap* get_srv_table_heap() {
+            if (!m_srv_table_heap) ensure_srv_table_heap();
+            return m_srv_table_heap.Get();
+        }
+
+        /// 表堆第 slot 个描述符的 CPU 句柄（越界或未建堆返回空句柄）
+        D3D12_CPU_DESCRIPTOR_HANDLE get_srv_table_cpu_handle(uint32_t slot) {
+            if (!get_srv_table_heap() || slot >= k_srv_table_capacity) {
+                return D3D12_CPU_DESCRIPTOR_HANDLE{};
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE handle =
+                m_srv_table_heap->GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += static_cast<SIZE_T>(slot) * m_srv_table_descriptor_size;
+            return handle;
+        }
+
+        /// 表堆起始的 GPU 句柄（供 SetGraphicsRootDescriptorTable）
+        D3D12_GPU_DESCRIPTOR_HANDLE get_srv_table_gpu_handle() {
+            if (!get_srv_table_heap()) {
+                return D3D12_GPU_DESCRIPTOR_HANDLE{};
+            }
+            return m_srv_table_heap->GetGPUDescriptorHandleForHeapStart();
+        }
+
+        /// 表堆容量（描述符个数）
+        UINT srv_table_capacity() const { return k_srv_table_capacity; }
+
+        /// 表堆描述符步长（CBV_SRV_UAV；未建堆时为 0）
+        UINT get_srv_table_descriptor_size() const { return m_srv_table_descriptor_size; }
 
         // 诊断：从当前 back buffer 读回 (0,0) 像素，确认渲染是否真的写入 swapchain
         uint32_t readback_pixel_debug() {
@@ -1175,6 +1250,12 @@ namespace directx12 {
                 return false;
             }
 
+            // T2b：共享 shader-visible SRV 表堆（与 rtv/dsv 同批建；失败不阻断出图，
+            // 由 ensure_srv_table_heap() 在命令侧按需重试，最坏退回单贴图旧路径）
+            if (!ensure_srv_table_heap()) {
+                print(MES::_war, "<DX12_Context> 共享 SRV 表堆创建失败，多贴图绑定将退回单贴图路径");
+            }
+
             return true;
         }
 
@@ -1285,6 +1366,9 @@ namespace directx12 {
         ComPtr<IDXGISwapChain3> m_swap_chain;
         ComPtr<ID3D12DescriptorHeap> m_rtv_heap;
         ComPtr<ID3D12DescriptorHeap> m_dsv_heap;
+        // T2b：设备级共享 shader-visible SRV 表堆（多贴图绑定，容量 k_srv_table_capacity）
+        ComPtr<ID3D12DescriptorHeap> m_srv_table_heap;
+        UINT m_srv_table_descriptor_size = 0;   ///< 表堆描述符步长（CBV_SRV_UAV）
         std::vector<ComPtr<ID3D12Resource>> m_render_targets;
         // 回缓冲资源状态跟踪（与 m_render_targets 一一对应；UI 出图链路用）
         std::vector<D3D12_RESOURCE_STATES> m_backbuffer_states;

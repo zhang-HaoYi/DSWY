@@ -552,7 +552,9 @@ namespace rhi {
     //     test_v2_dx12_parallel（断言 batch_tail 次数上下界）、
     //     test_epoch_event_cost / test_vram_pool_baseline /
     //     test_gpu_cpu_benchmark(_dx12)（读数并打印）
-    // 故缺省保持既有口径；要拿「零开销关闭态」构建时显式 -DMYLIB_PERF_FENCE_STATS=0。
+    // 故缺省保持既有口径；缺省值已在 cmake/Variables.cmake 统一登记（口径唯一，
+    // 旁路开关映射表见 docs/开发手册/rhi/debug/README.md），要拿「零开销关闭态」
+    // 构建时配置期传 -DMYLIB_PERF_FENCE_STATS=0（非缺省值才全局下发）。
     // 定义 MYLIB_PERF_PROFILE 时同样为 1（profile 本身就要这些读数）。
 #ifndef MYLIB_PERF_FENCE_STATS
     #define MYLIB_PERF_FENCE_STATS 1

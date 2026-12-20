@@ -64,6 +64,12 @@ namespace directx12 {
             return m_srv_table_root_index;
         }
 
+        // SRV 描述符表容量（描述符个数）。由反射纹理槽位总数决定，至少 1；
+        // 空根签名（未反射到纹理）时为 0。供测试断言「HLSL 声明 t0/t1/t2 ⇒ 3」。
+        uint32_t get_srv_table_descriptor_count() const {
+            return m_srv_table_descriptor_count;
+        }
+
         // 创建图形根签名。
         //   refl 为空 ⇒ 保持旧行为：空根签名（仅允许 IA 输入布局），兼容无 uniform 的调用方。
         //   refl 非空 ⇒ 按反射数据构建：
@@ -120,6 +126,7 @@ namespace directx12 {
                 table_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
                 root_params.push_back(table_param);
                 m_srv_table_root_index = static_cast<uint32_t>(root_params.size() - 1);
+                m_srv_table_descriptor_count = srv_count;
 
                 // ---- 静态采样器 s0：线性过滤、CLAMP 寻址 ----
                 D3D12_STATIC_SAMPLER_DESC sampler = {};
@@ -182,6 +189,8 @@ namespace directx12 {
         ComPtr<ID3D12RootSignature> m_root_signature;
         std::vector<descriptor_set*> m_descriptor_sets;
         uint32_t m_srv_table_root_index = 1;  // 反射式根签名中 SRV 表参数索引（默认1）
+        // 反射式根签名中 SRV 表的描述符个数（未反射到纹理时为 0，见 get_srv_table_descriptor_count）
+        uint32_t m_srv_table_descriptor_count = 0;
     };
 
     class dx12_graphics_pipeline : public graphics_pipeline {

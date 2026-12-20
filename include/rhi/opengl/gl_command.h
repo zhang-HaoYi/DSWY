@@ -20,6 +20,8 @@ namespace opengl {
     // 默认 = 优化路径：热路径零日志 / 批尾一次错误探测 / 窄化屏障。
     // 回退方式：设置对应环境变量=1（进程启动时读取），或运行时直接赋 true（诊断/A/B 反证用）。
     // 与 compute_shader_dispatcher::enable_debug_log（实例开关）配合：两者默认皆关。
+    // 环境变量不带 MYLIB 前缀（RHI_* 旁路），全集登记见
+    // docs/开发手册/rhi/debug/README.md 统一映射表。
     inline bool gl_env_on(const char* name) {
         const char* v = std::getenv(name);
         return v != nullptr && v[0] == '1';

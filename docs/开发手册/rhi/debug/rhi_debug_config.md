@@ -2,7 +2,7 @@
 
 > 模块文件：`include/rhi/debug/rhi_debug_config.h`（**宏层**，R1a 新增） / 无独立 `.cpp`
 > 职责：定义 `RHI_DEBUG_ENABLE`、`debug_level`、`should_log` 等实体与 `RHI_TRACE` / `RHI_DEBUG_*` 全部宏体。
-> 交叉链接：[rhi 分支总览](../README.md) · [debug_macros](debug_macros.md) · 方案 `docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md` §4 / §6 R1
+> 交叉链接：[rhi 分支总览](../README.md) · [本分支开关与旁路映射表](README.md) · [debug_macros](debug_macros.md) · 方案 `docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md` §4 / §6 R1、`docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md` §6 T2
 
 ## 目录
 
@@ -43,19 +43,28 @@ rhi 调试层的头分两层（R0 修复审查轮实验裁定，方案 §4）：
 ## 3. 缺省派生链
 
 ```
+cmake/Variables.cmake（T2 唯一入口）
+    MYLIB_DEBUG_LAYER=ON ⇒ 全局 -DMYLIB_V3_PROFILE=1
 include/mylib/debug_profile.h      中立主开关（唯一定义点）
-    #define MYLIB_V3_PROFILE   _DEBUG ? 1 : 0     ← 沿用 AI 旧名
-    #define MYLIB_DEBUG_PROFILE  MYLIB_V3_PROFILE
+    #ifndef MYLIB_V3_PROFILE
+    #  define MYLIB_V3_PROFILE   _DEBUG ? 1 : 0     ← 沿用 AI 旧名（缺省）
+    #define MYLIB_DEBUG_PROFILE  MYLIB_V3_PROFILE    ← 严格派生，无覆盖口
 include/rhi/debug/rhi_debug_config.h
-    #ifndef RHI_DEBUG_ENABLE
-    #  define RHI_DEBUG_ENABLE  MYLIB_DEBUG_PROFILE
+    #ifdef RHI_DEBUG_ENABLE
+    #  error "…禁止外部覆盖，请走 -DMYLIB_DEBUG_LAYER=ON…"   ← T2 封死
     #endif
+    #define RHI_DEBUG_ENABLE  MYLIB_DEBUG_PROFILE    ← 无条件派生
 ```
 
 - 改 `include/mylib/debug_profile.h` **一处**，AI 侧调试层与 rhi 调试层同时开/关；
-- 保留 `#ifndef` ⇒ 命令行 `-DRHI_DEBUG_ENABLE=0|1` 仍可覆盖（命令行优先）；
+- **覆盖口已封死（T2，C2 联动不变量）**：原 `#ifndef RHI_DEBUG_ENABLE` 允许命令行
+  `-DRHI_DEBUG_ENABLE=0|1` 覆盖，会造成本宏与 `MYLIB_DEBUG_PROFILE` 取值分叉（ODR 混态）；
+  现在外部一旦定义本宏（命令行 -D 或上层头私带）即编译期 `#error`，报错文本提示改走
+  统一入口 `-DMYLIB_DEBUG_LAYER=ON`；`RHI_DEBUG_ENABLE == MYLIB_DEBUG_PROFILE ==
+  MYLIB_V3_PROFILE` 因此结构性成立；
 - 只接受 0/1，写错值是编译期 `#error`，不会静默当成「未定义」；
-- 两态取值：**Release 缺省 0 / Debug 缺省 1**（`_DEBUG` 由 /MDd、/MTd、/LDd 定义）。
+- 两态取值：**Release 缺省 0 / Debug 缺省 1**（`_DEBUG` 由 /MDd、/MTd、/LDd 定义）；
+  Release 下要开态必须配置入口 `MYLIB_DEBUG_LAYER=ON`。
 
 ## 4. API 参考
 
@@ -148,6 +157,11 @@ E0/E1 **两态都编不过**（C2065 `verbose`、C3861 `RHI_TRACE`）。
 **为什么宏层在关闭态还要保留 `should_log` 等实体？**  
 两个原因：① C3 反证的前提（见 §6）；② 跨轮优雅降级 —— 重头引用它们，
 删掉会让两态报错集从 R0 基线 5 条涨到 22 条。
+
+**外部 `-DRHI_DEBUG_ENABLE=1`（或 `=0`）会怎样？**  
+编译期 `#error`，这是 T2 刻意封死的覆盖口（原 `#ifndef` 允许覆盖，会造成
+与 `MYLIB_DEBUG_PROFILE` 的取值分叉）。开态请走统一入口 `-DMYLIB_DEBUG_LAYER=ON`
+（`cmake/Variables.cmake`），全部旁路开关见[统一映射表](README.md)。
 
 **为什么关闭态不拉 `print.hpp`？**  
 `print.hpp` 拖进 `<mutex>/<thread>/<filesystem>/<chrono>/<map>/<sstream>/<fstream>`，

@@ -40,11 +40,48 @@ option(MYLIB_ENABLE_ASAN "启用 AddressSanitizer (仅 Debug 模式)" OFF)
 # 启用——依赖缺失自动跳过（C8：非平台门禁，纯开关+依赖门禁）。
 option(MYLIB_RHI_WITH_VULKAN "构建 Vulkan RHI 后端（需 vulkan-loader/vulkan-headers）" ON)
 
+# 联合调试层唯一入口（T2，方案 docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md §6 T2）：
+#   ON  ⇒ 全局下发 -DMYLIB_V3_PROFILE=1，派生链严格同值：
+#          MYLIB_V3_PROFILE → MYLIB_DEBUG_PROFILE（include/mylib/debug_profile.h 严格派生）
+#          → RHI_DEBUG_ENABLE（include/rhi/debug/rhi_debug_config.h 无条件派生）
+#          ⇒ rhi 追踪层与 NN v3 profile 层一处同开，两层不存在取值分叉。
+#   OFF ⇒ 不下发任何定义，沿用头文件缺省（_DEBUG ? 1 : 0：Debug 开、Release 关）。
+# 纪律（C3，ODR 混态清零）：调试开关禁止目标级 COMPILE_DEFS 私带
+# MYLIB_V3_PROFILE / MYLIB_DEBUG_PROFILE，一律经本入口全局传播；
+# RHI_DEBUG_ENABLE 的外部 -D 覆盖口已在头内封死（#error 提示走本入口）。
+option(MYLIB_DEBUG_LAYER "联合调试层唯一入口：ON 时全局 MYLIB_V3_PROFILE=1（rhi/NN 两层同开）" OFF)
+if(MYLIB_DEBUG_LAYER)
+    add_compile_definitions(MYLIB_V3_PROFILE=1)
+endif()
+
+# debug::test 框架组件开关（T2：定义点自 src/debug/CMakeLists.txt 上移本处，
+# 默认值与消费点不变——src/debug/CMakeLists.txt 仍按它决定是否 add_subdirectory(test)）。
+option(DEBUG_BUILD_TESTING "Build the debug::test framework" OFF)
+
 # JS 引擎选择（仅在 MYLIB_PARSER_ENABLE_JS=ON 时生效）
 # 默认使用 quickjs-ng，支持 quickjs / quickjs-ng 两种后端
 if(MYLIB_PARSER_ENABLE_JS)
     set(MYLIB_JS_ENGINE "quickjs-ng" CACHE STRING "JS引擎后端 (quickjs / quickjs-ng)")
     set_property(CACHE MYLIB_JS_ENGINE PROPERTY STRINGS "quickjs" "quickjs-ng")
+endif()
+
+# ==============================================================================
+# 调试/性能旁路开关缺省登记（T2：口径唯一登记点）
+# ==============================================================================
+# 登记不等于全局下发：取值等于头文件缺省时不下发 -D（下发无意义，且会与
+# 目标级定义重定义冲突，如 examples/yolov8_demo 的 run_yolov8_e2e 私带
+# MYLIB_V3_E2E_PROFILE=1）；显式改为非缺省值时才经 add_compile_definitions
+# 全局下发。两个头文件的 #ifndef 缺省必须与本处登记值逐字一致：
+#   MYLIB_PERF_FENCE_STATS = 1（定义点 include/rhi/types.h）
+#   MYLIB_V3_E2E_PROFILE   = 0（定义点 include/mylib/e2e_profile.h）
+# 全部调试/性能旁路开关见统一映射表 docs/开发手册/rhi/debug/README.md。
+set(MYLIB_PERF_FENCE_STATS "1" CACHE STRING "rhi fence wait 埋点（1=记账开；0=零开销关闭态）")
+set(MYLIB_V3_E2E_PROFILE "0" CACHE STRING "v3 端到端分段计时（0=关；1=开）")
+if(NOT MYLIB_PERF_FENCE_STATS STREQUAL "1")
+    add_compile_definitions(MYLIB_PERF_FENCE_STATS=${MYLIB_PERF_FENCE_STATS})
+endif()
+if(NOT MYLIB_V3_E2E_PROFILE STREQUAL "0")
+    add_compile_definitions(MYLIB_V3_E2E_PROFILE=${MYLIB_V3_E2E_PROFILE})
 endif()
 
 # ==============================================================================

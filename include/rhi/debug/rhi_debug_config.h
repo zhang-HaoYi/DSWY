@@ -59,17 +59,22 @@
 // ════════════════════════════════════════════════════════════════════════════
 // 主开关：RHI_DEBUG_ENABLE
 // ════════════════════════════════════════════════════════════════════════════
-// 缺省派生自中立头（include/mylib/debug_profile.h）的 MYLIB_DEBUG_PROFILE
-// —— 那个头又派生自 MYLIB_V3_PROFILE（_DEBUG ? 1 : 0）。所以「打开 AI 调试层」
+// 无条件派生自中立头（include/mylib/debug_profile.h）的 MYLIB_DEBUG_PROFILE
+// —— 那个头又派生自 MYLIB_V3_PROFILE（缺省 _DEBUG ? 1 : 0；全局置 1 走统一
+// cmake 入口 cmake/Variables.cmake 的 MYLIB_DEBUG_LAYER）。所以「打开 AI 调试层」
 // 与「打开 rhi 追踪」是同一个开关，一处生效，且没有 rhi→AI 依赖。
 //
-// 保留 #ifndef：显式 -D RHI_DEBUG_ENABLE=0|1（或上层头）仍可覆盖，
-// 与旧 debug_macros.h 的语义一致（命令行优先）。
+// 覆盖口已封死（T2，C2 联动不变量）：原先的 #ifndef 允许外部 -D RHI_DEBUG_ENABLE
+// 覆盖，会造成本宏与 MYLIB_DEBUG_PROFILE 取值分叉（同一 exe 内两层开关不一致的
+// ODR 混态）。现在外部一旦定义本宏（命令行 -D 或上层头私带）直接编译期 #error，
+// 提示改走统一 cmake 入口；派生链 RHI_DEBUG_ENABLE == MYLIB_DEBUG_PROFILE ==
+// MYLIB_V3_PROFILE 严格成立，是结构性保证而非约定。
 #include "../../mylib/debug_profile.h"
 
-#ifndef RHI_DEBUG_ENABLE
-#  define RHI_DEBUG_ENABLE MYLIB_DEBUG_PROFILE
+#ifdef RHI_DEBUG_ENABLE
+#  error "RHI_DEBUG_ENABLE 禁止外部覆盖：请走统一 cmake 入口 -DMYLIB_DEBUG_LAYER=ON（cmake/Variables.cmake）；派生链 RHI_DEBUG_ENABLE == MYLIB_DEBUG_PROFILE == MYLIB_V3_PROFILE 必须严格相等"
 #endif
+#define RHI_DEBUG_ENABLE MYLIB_DEBUG_PROFILE
 
 // 合法性自检：只接受 0/1（写错值 = 编译期确定性报错，而不是静默当成「未定义」）。
 #if RHI_DEBUG_ENABLE != 0 && RHI_DEBUG_ENABLE != 1

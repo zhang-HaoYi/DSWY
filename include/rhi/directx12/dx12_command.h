@@ -20,6 +20,7 @@
 #include <memory>
 #include <vector>
 #include <functional>
+#include <algorithm>
 #include <cstdlib>
 #include <mutex>
 
@@ -85,6 +86,17 @@ namespace directx12 {
             }
             // V6：上一段录制必然经 end() flush（防御性清空，防跳过 end 的残留）
             m_pending_uav_barriers_.clear();
+            // T2b：新录制段重新从表堆 0 号槽开始分配。
+            // 前提（如实）：上一段录制提交的 GPU 工作已完成——即上一段走的是
+            // submit_and_wait()，或走 submit_deferred() 后调用方已 wait_deferred()
+            // 等到对应 fence 值。本函数不查询 fence 状态，对 deferred 提交路径
+            // 不成立：若上一段 submit_deferred() 后未等待就 begin()，游标回 0 会
+            // 重写仍在途 GPU 读取的槽位（先提交的 draw 读到后绑的贴图）。
+            // 该局限已登记在 docs/rhi_dev_log.md 的 T2b 已知限制节；
+            // 调用方使用 deferred 提交时必须先 wait_deferred() 再 begin()。
+            m_srv_table_cursor = 0;
+            // T2c-a：三元组缓存随录制段失效（段内槽位不跨段复用）
+            m_srv_table_cache.clear();
 
             // 重置命令分配器（上一次提交的命令必须已完成）
             HRESULT hr = m_allocator->Reset();
@@ -116,6 +128,8 @@ namespace directx12 {
             flush_uav_barriers();  // V6：关单前发射聚合屏障
             m_command_list->Close();
             m_is_recording = false;
+            // T2c-a：段末清空三元组缓存（下次 begin() 亦清，双保险防跨段误用）
+            m_srv_table_cache.clear();
             RHI_TRACE(info, "<DX12_Command_Buffer> 结束记录命令");
         }
 
@@ -754,6 +768,136 @@ namespace directx12 {
             m_command_list->SetGraphicsRootDescriptorTable(m_srv_table_root_index, gpu_handle);
         }
 
+        // ===== T2b：多贴图绑定（三槽 t0/t1/t2）=====
+        // 与单贴图路径的差异只在「描述符从哪来」：单贴图直接指向该纹理自己的 1 描述符
+        // 堆；多贴图必须让 t0..t(N-1) 落在同一堆的连续槽位，故改走设备级共享表堆
+        // （dx12_context 持有，容量 k_srv_table_capacity，先例 m_dsv_heap）：
+        //   ① 逐槽 CopyDescriptorsSimple(1) 把各纹理自己的 SRV 拷进表堆的连续槽；
+        //   ② SetDescriptorHeaps 一次（整段录制只需要一个 shader-visible 堆）；
+        //   ③ SetGraphicsRootDescriptorTable 指向该段起始槽 ⇒ t0 起连续 N 槽。
+        //
+        // 槽位分配（环形游标 m_srv_table_cursor）：
+        //   CopyDescriptorsSimple 是设备侧 CPU 立即拷贝，而 GPU 在 ExecuteCommandLists
+        //   之后才读堆 ⇒ 同一次录制里第二次绑同一槽会覆盖第一次的内容，先录的 draw
+        //   会读到后绑的贴图。故每次绑定从游标处取一段连续 span 槽并前移，span 的
+        //   口径是 first_slot + n（不是 n：DX12 从段起点 base 起把 t0..t(first_slot-1)
+        //   也占掉做占位），录满一圈（capacity 槽）才回绕，回绕时打印告警。
+        //   容量 64 时 span = 3 的三槽材质只能绑 21 次；容量现为 256（T2c-a 复算扩容）。
+        //
+        // 三元组缓存表槽（2026-10-27 方案 §5 登记的退路，T2c-a 落地）：
+        //   同一段录制内，多个材质经常共用同一组 (base, sphere, toon) 贴图。命中缓存
+        //   时直接复用已拷好的那一段槽位，既不重复拷贝也不消耗新的 span ⇒ 实际占用
+        //   槽数 = 该段内不同贴图组合的个数，而不是材质数。缓存按录制段失效（begin
+        //   清空），故不会跨段引用被覆写的槽位。
+        //
+        // 槽位契约（与 resources.h 默认实现一致）：textures[i] 落到 first_slot + i 槽。
+        // DX12 的描述符表把 t0 起连续 srv_count 个槽整体映射到表堆的一段，故要落到
+        // first_slot 就必须从段起点 base 起先把 t0..t(first_slot-1) 填成占位描述符，
+        // 再把本批纹理写进 base + first_slot + i。这样同一调用在 GL（默认实现逐槽
+        // bind_graphics_texture(first_slot + i)）与 DX12 上落到同一组槽位。
+        //
+        // 空指针槽位：拷「本批第一个有效 SRV」占位（不得留未初始化槽，否则着色器
+        // 采样到非法描述符）。整批无一有效 SRV ⇒ 退回默认实现（逐槽旧接口）。
+        void bind_graphics_texture_table(
+            uint32_t first_slot, texture* const* textures, uint32_t count
+        ) override {
+            if (!textures || count == 0 || !m_context || !m_device) {
+                // 无上下文/无设备（纯 COPY/COMPUTE 列表或未绑定 context）⇒ 默认实现
+                command_buffer::bind_graphics_texture_table(first_slot, textures, count);
+                return;
+            }
+
+            ID3D12DescriptorHeap* heap = m_context->get_srv_table_heap();
+            const UINT capacity = m_context->srv_table_capacity();
+            if (!heap || capacity == 0) {
+                // 表堆不可用 ⇒ 逐槽退化为旧接口（行为与旧路径逐位一致）
+                command_buffer::bind_graphics_texture_table(first_slot, textures, count);
+                return;
+            }
+
+            const uint32_t n = (std::min)(count, capacity);
+            if (n == 0) return;
+
+            // first_slot 必须能整段放进表堆（t0..t(first_slot+n-1) 共 first_slot + n 槽）。
+            // 放不下就退回默认实现逐槽绑，绝不做「静默绑到 t0」这类错位。
+            if (first_slot >= capacity || first_slot + n > capacity) {
+                RHI_TRACE(info, "<DX12_Command_Buffer> 表绑定槽位越界，退回逐槽旧接口: first_slot=" +
+                      std::to_string(first_slot) + " count=" + std::to_string(n) +
+                      " capacity=" + std::to_string(capacity));
+                command_buffer::bind_graphics_texture_table(first_slot, textures, count);
+                return;
+            }
+
+            // 占位描述符：整批里第一个有效 SRV（用于填充空指针槽位与 t0 起的低位槽）
+            D3D12_CPU_DESCRIPTOR_HANDLE placeholder{};
+            for (uint32_t i = 0; i < n; ++i) {
+                auto* t = dynamic_cast<dx12_texture*>(textures[i]);
+                if (!t) continue;
+                D3D12_CPU_DESCRIPTOR_HANDLE src = t->get_srv_cpu_handle();
+                if (src.ptr != 0) { placeholder = src; break; }
+            }
+            if (placeholder.ptr == 0) {
+                // 整批无可用 SRV（全空或全部未就绪）⇒ 旧路径逐槽处理
+                command_buffer::bind_graphics_texture_table(first_slot, textures, count);
+                return;
+            }
+
+            // 三元组缓存：本段内同一 (first_slot, n, 纹理指针序列) 复用同一段槽位
+            const uint64_t cache_key = make_srv_table_cache_key(first_slot, textures, n);
+            const uint32_t cached_base = find_srv_table_cache(cache_key);
+            if (cached_base != k_srv_table_cache_miss) {
+                m_command_list->SetDescriptorHeaps(1, &heap);
+                D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle = m_context->get_srv_table_gpu_handle();
+                gpu_handle.ptr += static_cast<UINT64>(cached_base) *
+                                  m_context->get_srv_table_descriptor_size();
+                m_command_list->SetGraphicsRootDescriptorTable(
+                    m_srv_table_root_index, gpu_handle);
+                return;
+            }
+
+            // 环形分配：本批占用 span = first_slot + n 个连续槽（t0 起整体映射，
+            // 故含低位占位槽）。不足则回绕到 0（并告警），保证整段连续。
+            const uint32_t span = first_slot + n;
+            if (m_srv_table_cursor + span > capacity) {
+                RHI_TRACE(info, "<DX12_Command_Buffer> 共享 SRV 表堆回绕: cursor=" +
+                      std::to_string(m_srv_table_cursor) + " need=" + std::to_string(span) +
+                      " capacity=" + std::to_string(capacity) +
+                      "（本次录制内已绑定次数过多，先录的 draw 可能读到后绑贴图）");
+                m_srv_table_cursor = 0;
+            }
+            const uint32_t base = m_srv_table_cursor;
+
+            // t0..t(first_slot-1)：本批不涉及的低位槽位，用占位描述符填满，不留未初始化槽
+            for (uint32_t slot = 0; slot < first_slot; ++slot) {
+                m_device->CopyDescriptorsSimple(
+                    1, m_context->get_srv_table_cpu_handle(base + slot), placeholder,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            // t(first_slot)..t(first_slot+n-1)：本批纹理按 first_slot + i 落槽
+            for (uint32_t i = 0; i < n; ++i) {
+                auto* t = dynamic_cast<dx12_texture*>(textures[i]);
+                D3D12_CPU_DESCRIPTOR_HANDLE src = placeholder;
+                if (t) {
+                    D3D12_CPU_DESCRIPTOR_HANDLE candidate = t->get_srv_cpu_handle();
+                    if (candidate.ptr != 0) src = candidate;
+                }
+                m_device->CopyDescriptorsSimple(
+                    1, m_context->get_srv_table_cpu_handle(base + first_slot + i), src,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            m_srv_table_cursor = base + span;
+            remember_srv_table_cache(cache_key, base);
+
+            // 表堆始终从 0 号槽起，故 t0 对应 base 槽 ⇒ GPU 句柄按 base 偏移
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle = m_context->get_srv_table_gpu_handle();
+            gpu_handle.ptr += static_cast<UINT64>(base) *
+                              m_context->get_srv_table_descriptor_size();
+
+            m_command_list->SetDescriptorHeaps(1, &heap);
+            m_command_list->SetGraphicsRootDescriptorTable(
+                m_srv_table_root_index, gpu_handle);
+        }
+
         // ===== UI 出图链路便捷封装（里程碑A）=====
         // 回缓冲「当前跟踪态 → RENDER_TARGET」+ 清色 + 设为渲染目标。
         // 状态取自 dx12_context 的回缓冲状态跟踪（首帧 COMMON，后续帧 PRESENT），
@@ -871,6 +1015,48 @@ namespace directx12 {
         dx12_graphics_pipeline* m_current_pipeline;
         D3D12_PRIMITIVE_TOPOLOGY m_current_primitive_topology;
         uint32_t m_srv_table_root_index = 1;  // 当前根签名中 SRV 描述符表参数索引（绑定管线时同步）
+        // T2b：共享 SRV 表堆的环形分配游标（每次表绑定占一段连续槽，begin() 复位）
+        uint32_t m_srv_table_cursor = 0;
+        // T2c-a：三元组缓存表槽（同一录制段内 (first_slot, n, 纹理指针序列) → 表堆基槽）。
+        // 缓存按录制段失效：begin() 与 end() 都清空，避免跨段引用被覆写的槽位。
+        struct srv_table_cache_entry {
+            uint64_t key;
+            uint32_t base;
+        };
+        std::vector<srv_table_cache_entry> m_srv_table_cache;
+        static constexpr uint32_t k_srv_table_cache_miss = 0xFFFFFFFFu;
+
+        /// 三元组缓存键：first_slot + n + 各槽纹理指针（指针本身即 SRV 身份，
+        /// 同一纹理对象在同一段录制内不会换 SRV）。
+        static uint64_t make_srv_table_cache_key(uint32_t first_slot,
+                                                 texture* const* textures,
+                                                 uint32_t n) {
+            uint64_t h = 1469598103934665603ull;   // FNV-1a 64 位偏移基
+            const auto mix = [&h](uint64_t v) {
+                for (int b = 0; b < 8; ++b) {
+                    h ^= (v >> (b * 8)) & 0xFFull;
+                    h *= 1099511628211ull;
+                }
+            };
+            mix(static_cast<uint64_t>(first_slot) << 32 | n);
+            for (uint32_t i = 0; i < n; ++i) {
+                mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(textures[i])));
+            }
+            return h;
+        }
+
+        /// 查缓存：命中返回已分配的表堆基槽，未命中返回 k_srv_table_cache_miss
+        uint32_t find_srv_table_cache(uint64_t key) const {
+            for (const auto& e : m_srv_table_cache) {
+                if (e.key == key) return e.base;
+            }
+            return k_srv_table_cache_miss;
+        }
+
+        /// 登记缓存（只在真正新分配一段槽位后调用）
+        void remember_srv_table_cache(uint64_t key, uint32_t base) {
+            m_srv_table_cache.push_back(srv_table_cache_entry{key, base});
+        }
         // 混合状态缓存（DX12 PSO 动态切换用）
         bool m_blend_enabled = false;
         blend_factor m_blend_src_color = blend_factor::src_alpha;
