@@ -649,7 +649,7 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 | lr_scheduler_type | `lr_scheduler_type` | cosine/step/exponential/none |
 | warmup_epochs / warmup_lr / final_lr | 同名字段 | 同义 |
 | log_every / save_every | 同名字段 | 同义 |
-| val_interval > 0 | `evaluate_val` | 无 val 划分时 Trainer 自动跳过评估 |
+| val_interval | `val_interval`（+ `evaluate_val = val_interval > 0`） | T5：库侧 `val_interval` 缺省 1（保留每 epoch 验证），model 侧缺省 10；`<=0` 关闭验证；仅 `(epoch+1)%val_interval==0` 的 1-based 轮次运行验证并计算/输出 `val_loss`；无 val 划分时 Trainer 自动跳过评估。`ArtifactsOptions.val_interval` 取同一字段门控验证图/best（见 [train.md](./train.md) §13.21） |
 | checkpoint_dir | `checkpoint_dir` | 落 `res/models/<name>/`（与 v1 同址） |
 | （无对应项） | `momentum` / `max_grad_norm` / `seed` | 沿用 TrainOptions 缺省（0.937 / 10.0 / 42），不另造 demo 开关 |
 | gpu_backend | `device` | T8-5 起真映射：CPU（`None`）→ `CPU`；`DirectX12`（RHI-DX12）→ `RHI`（DX12 设备由 Trainer/TrainSession 建立，失败 V3TR1028 硬失败，不静默回退 CPU）；`OpenGL` → 启动训练前 `LOG_ERROR` 确定性拒绝（v3 训练只支持 CPU 与 DX12，不支持 OpenGL） |
@@ -660,7 +660,7 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 - `<name>.onnx`：结构取装配期同一份 IR（含 det 任务 head spec 与输入形状 `{1,3,img,img}`），权重取训练计划的算子表（只导前向节点）；导出走 T4 的标准域导出链路（`frontend::export_ir_to_onnx`，opset 13，自定义域计数 0），`input_dims` 按训练画布，`rule_set_version` / `bitmap_version` 取编译结果（导出端不编造）。
 - **T2 落盘对齐（2026-12-18）起**，训练完成后的目录恰为 `class_name.txt` + `<name>.onnx` + `<name>_best.onnx` + `<name>_final.onnx` + `validation/epoch_N/val_epoch_N.png` + `visualization/`（loss/lr/pr/f1 曲线 csv+png、混淆矩阵、summary），写盘全部落在库侧 `v3::train::Artifacts`（demo 只做配置映射与目录定位），口径与取证见 [train.md](./train.md) §13.9.1。
 - **不写 `_config.json`**（v3 弃用）；日志打印导出报告（nodes/initializers/elements/custom_nodes）与产物清单行。
-- 「导出格式 (Export)」属于 v1 路径，v3 训练不消费；可视化相关项中 `vis_enabled` 接 `visualization/` 总开关、`val_interval > 0` 接验证图开关（与 v1 同门），逐曲线开关 v3 缺省全开、不消费。
+- 「导出格式 (Export)」属于 v1 路径，v3 训练不消费；可视化相关项中 `vis_enabled` 接 `visualization/` 总开关、`val_interval > 0` 接验证图开关（与 v1 同门），逐曲线开关 v3 缺省全开、不消费；T5 起验证图/指标只在 `(epoch+1)%val_interval==0` 的验证轮触发，best 仅在验证轮用 `val_loss` 更新（非验证轮不以 `train_loss` 混比）。
 
 **错误码**：`V3TR1027`（ONNX 产物导出失败；底层 `V3C*` 消息原样带在括号里，如写盘失败 `V3C1033`）；`V3TR1028`（设备建立失败：DX12 不可用/后端不是 directx12，详见 [train.md](./train.md) §13.7）。详见 [train.md](./train.md) §13.7。
 
@@ -677,7 +677,7 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 |---|---|
 | `model --train t85-v3-dx12 123 1 --device dx12 --engine v3 --batch-size 1 --lr 0.02 --log-every 1` | exit 0；日志 `<CPUDispatch> 最佳 GEMM 实现: AVX-512, 对齐: 64 字节`、`<DX12_Context> DirectX 12上下文初始化成功`、`caps=adapter="NVIDIA GeForce RTX 5060 Laptop GPU" feature_level=12_2 fp16_native=1`、`[gpu-evidence] backend=directx12 device=non-null device_name="NVIDIA GeForce RTX 5060 Laptop GPU" plan_gpu_nodes=37 plan_cpu_nodes=0`；`train_loss=28.879126`（同协议 CPU 臂 28.879131）；产物目录仅 `class_name.txt` + `t85-v3-dx12.onnx`（**无 `_config.json`**）；导出 `nodes=281 initializers=361 elements=3026651 outputs=1 custom_nodes=0` |
 | `model --run --model t85-v3-dx12 --engine v3 --camera 9`（`--infer` 等价） | exit 0；`入口判定: onnx —— 依据: ONNX 存在且无 _config.json ⇒ ONNX 主路径`；`入口=onnx：… 源图节点 281、被规则消费 281、未识别 0；IR nodes=37 outputs=1`；`权重回填: nodes_bound=23 tensors=240 elems=3016227 bn_running=57`；3/3 帧交付；`入口口径: onnx（标准 ONNX 直接 lowering 到 IR（主路径，不落盘中间 ONNX））` |
-| `model --train t85-v3-dx12-try2 4 1 --device dx12 --engine v3 --batch-size 2 --lr 0.02 --log-every 1`（数据集 4：2 train / 2 val；`batch_size=2`） | 成功次 exit 0；`[trainer] 装配完成: … batches=1 train_samples=2 val_samples=2 … batch_size=2`；`epoch 0/1 batch 1/1 nb=2 loss=29.712435`、`train_loss=29.712435 val_loss=25.583385`；产物仅 `class_name.txt` + `t85-v3-dx12-try2.onnx`。证明 GPU 逐样本强制在 `n>1` 批下不触发 `V3TR1030` |
+| `model --train t85-v3-dx12-try2 4 1 --device dx12 --engine v3 --batch-size 2 --lr 0.02 --log-every 1`（数据集 4：2 train / 2 val；`batch_size=2`） | 成功次 exit 0；`[trainer] 装配完成: … batches=1 train_samples=2 val_samples=2 … batch_size=2`；`epoch 0/1 batch 1/1 nb=2 loss=29.712435`（历史日志格式；T5 起逐批行改为 YOLOv8 风格列头 + 批行，见 [train.md](./train.md) §13.21）、`train_loss=29.712435 val_loss=25.583385`；产物仅 `class_name.txt` + `t85-v3-dx12-try2.onnx`。证明 GPU 逐样本强制在 `n>1` 批下不触发 `V3TR1030` |
 | `model --train t85-v3-gl 123 1 --device opengl --engine v3` | exit 0（CLI 执行完毕）；仅打印 `ERROR [v3] 训练引擎=V3…` 后的确定性拒绝行，未创建产物目录（`t85-v3-gl` 不存在） |
 | `model --train t85-v3-bad 123 1 --device cpu --engine v2` | exit 2；`选项 --engine 取值无效: v2（训练可用: v1 / v3）` |
 | `model --train t85-v1-cpu 123 1 --batch-size 1 --device cpu`（缺省引擎 V1） | exit 0；v1 三件套产物（`*_config.json` + `*_best.onnx` + `*_final.onnx` + `class_name.txt`）、`网络配置 roundtrip 自证通过`、`训练完成！最终损失: 28.879131`，缺省行为未变 |

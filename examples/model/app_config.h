@@ -95,7 +95,7 @@ struct TrainAppConfig {
 
     // 训练超参数
     int epochs = 100;
-    int batch_size = 10;                // 实测，10为最快的batch_size
+    int batch_size = 8;                 // 用户裁定：默认 n=8（n=10 为未做优化的档位）
     GpuBackendType gpu_backend = GpuBackendType::DirectX12;  // GPU 后端选择
     float learning_rate = 0.01f;
     float weight_decay = 0.0005f;

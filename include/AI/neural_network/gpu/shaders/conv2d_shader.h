@@ -1535,4 +1535,352 @@ void main() {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// T2：conv2d 反向 dW 的 32x32 分块 GEMM 内核（DX12 HLSL，fp32 专用）
+//
+// dW[OC, KK] = dy[OC, S_total] x x_col^T[S_total, KK]，其中 KK = IC*K*K，
+// S_total = B*OH*OW。旧逐元素内核每线程算一个 dW 元素并串行扫全空间，
+// 大空间/小通道时线程数极少（如 1x1 64->64@160 只有 4096 线程）导致 GPU
+// 利用率很低；本内核按 32x32 输出块共享内存分块，每线程算 4x4 输出，
+// 并沿空间维 split-K（写 partial 缓冲，再由 reduce 内核按 split 升序求和，
+// 避免依赖浮点原子加）。split 内 K 升序、split 间升序合并，与旧内核的
+// b->oh->ow 累加序一致（仅跨 split 的合并次序带来容差内差异）。
+//
+// push_constants: [0]=OC,[1]=IC,[2]=K,[3]=OH,[4]=OW,[5]=KK,[6]=S,[7]=P,
+//                 [8]=IH,[9]=IW,[10]=B,[11]=split_count,[12]=chunk,[13]=unused
+// binding: u0=G(dy),[1]=X,[2]=dW_partial [split][OC][KK]
+// grid: x=ceil(OC/32), y=ceil(KK/32), z=split_count（local 8x8x1）
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_conv2d_backward_weight_gemm_hlsl = R"(
+RWStructuredBuffer<float> Gbuf : register(u0);
+RWStructuredBuffer<float> Xbuf : register(u1);
+RWStructuredBuffer<float> dWbuf : register(u2);
+
+cbuffer Conv2dBackwardWeightGemmParams : register(b0) {
+    int push_constant_1_0;   // OC
+    int push_constant_1_1;   // IC
+    int push_constant_1_2;   // K
+    int push_constant_1_3;   // OH
+    int push_constant_1_4;   // OW
+    int push_constant_1_5;   // KK = IC*K*K
+    int push_constant_1_6;   // S
+    int push_constant_1_7;   // P
+    int push_constant_1_8;   // IH
+    int push_constant_1_9;   // IW
+    int push_constant_1_10;  // B
+    int push_constant_1_11;  // split_count
+    int push_constant_1_12;  // chunk（每个 split 覆盖的连续 k 段长度）
+    int push_constant_1_13;  // unused
+    int push_constant_1_14;  // unused
+    int push_constant_1_15;  // unused
+}
+
+groupshared float sA[32][8];
+groupshared float sB[8][32];
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int OC = push_constant_1_0;
+    int IC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int KK = push_constant_1_5;
+    int S  = push_constant_1_6;
+    int P  = push_constant_1_7;
+    int IH = push_constant_1_8;
+    int IW = push_constant_1_9;
+    int B  = push_constant_1_10;
+    int chunk = push_constant_1_12;
+
+    int Ktot = B * OH * OW;
+    int ohw = OH * OW;
+    int k2 = K * K;
+    int lx = int(DTid.x) & 7;
+    int ly = int(DTid.y) & 7;
+    int row_base = int(GroupID.x) * 32;
+    int col_base = int(GroupID.y) * 32;
+    int split = int(GroupID.z);
+    int kbeg = split * chunk;
+    int kend = kbeg + chunk;
+    if (kend > Ktot) kend = Ktot;
+
+    float acc[4][4];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
+    }
+
+    for (int kk = kbeg; kk < kend; kk += 8) {
+        // A 块：A[m=oc, k] = dy[b, oc, hw]
+        for (int t = 0; t < 4; ++t) {
+            int r = t * 8 + ly;
+            int m = row_base + r;
+            int ki = kk + lx;
+            float v = 0.0;
+            if (m < OC && ki < kend) {
+                int b = ki / ohw;
+                int hw = ki - b * ohw;
+                v = Gbuf[(b * OC + m) * ohw + hw];
+            }
+            sA[r][lx] = v;
+        }
+        // B 块：B[k, n] = x[b, ic, oh*S+ky-P, ow*S+kx-P]
+        for (int t = 0; t < 4; ++t) {
+            int e = t * 64 + ly * 8 + lx;
+            int r = e >> 5;
+            int c = e & 31;
+            int n = col_base + c;
+            int ki = kk + r;
+            float v = 0.0;
+            if (n < KK && ki < kend) {
+                int b = ki / ohw;
+                int rem = ki - b * ohw;
+                int oh = rem / OW;
+                int ow = rem - oh * OW;
+                int ic = n / k2;
+                int nr = n - ic * k2;
+                int ky = nr / K;
+                int kx = nr - ky * K;
+                int ih = oh * S + ky - P;
+                int iw = ow * S + kx - P;
+                if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
+                    v = Xbuf[(b * IC + ic) * IH * IW + ih * IW + iw];
+                }
+            }
+            sB[r][c] = v;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        for (int k = 0; k < 8; ++k) {
+            for (int i = 0; i < 4; ++i) {
+                float av = sA[lx * 4 + i][k];
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] += av * sB[k][ly * 4 + j];
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        int row = row_base + lx * 4 + i;
+        if (row >= OC) continue;
+        for (int j = 0; j < 4; ++j) {
+            int col = col_base + ly * 4 + j;
+            if (col >= KK) continue;
+            dWbuf[(split * OC + row) * KK + col] = acc[i][j];
+        }
+    }
+}
+)";
+
+// T2：dW split-K 合并内核（按 split 升序求和，写回 dW[OC*KK]）
+// push_constants: [0]=count(=OC*KK), [1]=split_count, [2]=stride(=OC*KK)
+// binding: u0=partial [split][stride], u1=dW
+inline const char* k_conv2d_backward_weight_reduce_hlsl = R"(
+RWStructuredBuffer<float> Sbuf : register(u0);
+RWStructuredBuffer<float> Dbuf : register(u1);
+
+cbuffer Conv2dBackwardWeightReduceParams : register(b0) {
+    int push_constant_1_0;   // count
+    int push_constant_1_1;   // split_count
+    int push_constant_1_2;   // stride
+    int push_constant_1_3;   // unused
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int idx = int(DTid.x);
+    int count = push_constant_1_0;
+    int splits = push_constant_1_1;
+    int stride = push_constant_1_2;
+    if (idx >= count) return;
+    float s = 0.0;
+    for (int k = 0; k < splits; ++k) {
+        s += Sbuf[k * stride + idx];
+    }
+    Dbuf[idx] = s;
+}
+)";
+
+// ═══════════════════════════════════════════════════════════════════════════
+// T2：conv2d 反向 dX 的 col 构造 + 分块 GEMM（DX12 HLSL，fp32 专用）
+//
+// dX[B,IC,IH,IW] = W^T[IC, OC*K*K] x col_dy[OC*K*K, B*IH*IW]
+// col_dy[(oc,ky,kx), (b,ih,iw)] = dy[b, oc, (ih+P-ky)/S, (iw+P-kx)/S]（可整除且
+// 在范围内时取值，否则 0）。旧逐元素内核每个输出要读 OC*K*K 对全局内存；
+// 本路径先把 dy 展开成 col（按输出位置），再由 GEMM 共享内存复用，沿
+// K=oc,ky,kx 升序累加，与旧内核累加序一致（仅 FMA 收缩差异，容差内）。
+//
+// col 构造 push_constants: [0]=OC,[1]=K,[2]=OH,[3]=OW,[4]=IH,[5]=IW,
+//   [6]=S,[7]=P,[8]=IH*IW,[9]=S_total,[10]=tile_offset,[11]=tile_count,
+//   [12]=col_rows(=OC*K*K)
+// binding: u0=dy, u1=col [col_rows, tile_count]
+// grid: x=tile_count, y=col_rows（local 8x8）
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_conv2d_backward_input_col_hlsl = R"(
+RWStructuredBuffer<float> Gbuf : register(u0);
+RWStructuredBuffer<float> Colbuf : register(u1);
+
+cbuffer Conv2dBackwardInputColParams : register(b0) {
+    int push_constant_1_0;   // OC
+    int push_constant_1_1;   // K
+    int push_constant_1_2;   // OH
+    int push_constant_1_3;   // OW
+    int push_constant_1_4;   // IH
+    int push_constant_1_5;   // IW
+    int push_constant_1_6;   // S
+    int push_constant_1_7;   // P
+    int push_constant_1_8;   // IH*IW
+    int push_constant_1_9;   // S_total = B*IH*IW
+    int push_constant_1_10;  // tile_offset
+    int push_constant_1_11;  // tile_count
+    int push_constant_1_12;  // col_rows = OC*K*K
+    int push_constant_1_13;  // unused
+    int push_constant_1_14;  // unused
+    int push_constant_1_15;  // unused
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int OC = push_constant_1_0;
+    int K  = push_constant_1_1;
+    int OH = push_constant_1_2;
+    int OW = push_constant_1_3;
+    int IH = push_constant_1_4;
+    int IW = push_constant_1_5;
+    int S  = push_constant_1_6;
+    int P  = push_constant_1_7;
+    int IHIW = push_constant_1_8;
+    int offset = push_constant_1_10;
+    int count = push_constant_1_11;
+    int col_rows = push_constant_1_12;
+
+    int c = int(DTid.x) + offset;
+    int row = int(DTid.y);
+    if (c >= offset + count || row >= col_rows) return;
+
+    int b = c / IHIW;
+    int hw = c - b * IHIW;
+    int ih = hw / IW;
+    int iw = hw - ih * IW;
+
+    int k2 = K * K;
+    int oc = row / k2;
+    int rem = row - oc * k2;
+    int ky = rem / K;
+    int kx = rem - ky * K;
+
+    int t = ih + P - ky;
+    int u = iw + P - kx;
+    float v = 0.0;
+    if (t >= 0 && u >= 0 && t % S == 0 && u % S == 0) {
+        int oh = t / S;
+        int ow = u / S;
+        if (oh < OH && ow < OW) {
+            v = Gbuf[(b * OC + oc) * OH * OW + oh * OW + ow];
+        }
+    }
+    Colbuf[row * count + (c - offset)] = v;
+}
+)";
+
+// dX 分块 GEMM：C[M=IC, N=B*IH*IW] = W^T[M, Kdim] x col[Kdim, N]
+// A 读取按权重原生布局 [OC][IC][K][K] 做转置索引：A[m, k] =
+//   W[(oc*IC + m)*K*K + rem], k = oc*K*K + rem，省去单独转置权重缓冲。
+// push_constants: [0]=M(IC),[1]=N(S_total),[2]=Kdim(OC*K*K),[3]=n_offset,
+//   [4]=n_count,[5]=OH_OW(IH*IW),[6]=K2(K*K)
+// binding: u0=W, u1=col, u2=dummy, u3=dX
+// grid: x=ceil(M/32)*8, y=ceil(n_count/32)*8（local 8x8）
+inline const char* k_conv2d_backward_input_gemm_hlsl = R"(
+RWStructuredBuffer<float> Wbuf : register(u0);
+RWStructuredBuffer<float> col_buf : register(u1);
+RWStructuredBuffer<float> dummy_buf : register(u2);
+RWStructuredBuffer<float> Cbuf : register(u3);
+
+cbuffer Conv2dBackwardInputGemmParams : register(b0) {
+    int push_constant_1_0;   // M = IC
+    int push_constant_1_1;   // N (only semantic)
+    int push_constant_1_2;   // Kdim = OC*K*K
+    int push_constant_1_3;   // n_offset
+    int push_constant_1_4;   // n_count
+    int push_constant_1_5;   // OH_OW = IH*IW
+    int push_constant_1_6;   // K2 = K*K
+    int push_constant_1_7;   // unused
+}
+
+groupshared float sW[32][8];
+groupshared float sCol[8][32];
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int M    = push_constant_1_0;
+    int Kdim = push_constant_1_2;
+    int offset = push_constant_1_3;
+    int count  = push_constant_1_4;
+    int OH_OW = push_constant_1_5;
+    int K2    = push_constant_1_6;
+    int Nlimit = offset + count;
+
+    int lx = int(DTid.x) & 7;
+    int ly = int(DTid.y) & 7;
+    int row_base = int(GroupID.x) * 32;
+    int col_base = int(GroupID.y) * 32 + offset;
+
+    float acc[4][4];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
+    }
+
+    for (int kk = 0; kk < Kdim; kk += 8) {
+        // A 块：转置索引读权重
+        for (int t = 0; t < 4; ++t) {
+            int r = t * 8 + ly;
+            int m = row_base + r;
+            int ki = kk + lx;
+            float v = 0.0;
+            if (m < M && ki < Kdim) {
+                int oc = ki / K2;
+                int rem = ki - oc * K2;
+                v = Wbuf[(oc * M + m) * K2 + rem];
+            }
+            sW[r][lx] = v;
+        }
+        // B 块：col_dy
+        for (int t = 0; t < 4; ++t) {
+            int e = t * 64 + ly * 8 + lx;
+            int r = e >> 5;
+            int c = e & 31;
+            int gcol = col_base + c;
+            sCol[r][c] = (gcol < Nlimit && kk + r < Kdim)
+                             ? col_buf[(kk + r) * count + int(GroupID.y) * 32 + c]
+                             : 0.0;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        for (int k = 0; k < 8; ++k) {
+            for (int i = 0; i < 4; ++i) {
+                float wv = sW[lx * 4 + i][k];
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] += wv * sCol[k][ly * 4 + j];
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        int row = row_base + lx * 4 + i;
+        if (row >= M) continue;
+        for (int j = 0; j < 4; ++j) {
+            int col_idx = col_base + ly * 4 + j;
+            if (col_idx >= Nlimit) continue;
+            int b = col_idx / OH_OW;
+            int hw = col_idx - b * OH_OW;
+            Cbuf[(b * M + row) * OH_OW + hw] = acc[i][j];
+        }
+    }
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

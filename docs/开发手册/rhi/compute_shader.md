@@ -585,6 +585,14 @@
 - V1/训练锚点不动：`inference_engine.cpp:373/:387-392/:552/:600` 零改动；
   `test_parallel_inference` 9/9、`test_rhi_deferred_submit_{gl,dx12}` 全绿。
 
+## 8. T2 增补（2026-12-19）：描述符缓存跨批保留（仅 DX12）
+
+- 旧口径：批尾只要 `retired_this_batch > 0` 就整体清空 `descriptor_set_cache_`（无池联动的单算子路径也清）。
+- 新口径（DX12，池联动时）：批尾退役不再清空缓存；仅当无池联动时清。安全依据：缓存完整键与指纹都混入池纪元 `pool_generation`；只有池发生物理驱逐（delete 资源）才推进纪元，届时旧键自然 miss，pending→free 的复用不改变资源地址。
+- GL 保持旧口径：`gl_descriptor_set` 以 `captured_buffer` 持有 buffer 的 shared_ptr（批内重放保活），跨批保留缓存会延长缓冲寿命、使池不能在批尾按预期退役复用（`test_gl_command_batch::batch_release_reacquire` 钉住该语义）。因此保留条件限定 `device_->get_backend_type() == backend_type::directx12`。
+- 缓存条目上限 `k_descriptor_cache_max` 从 32 提到 256（DX12 节点内同批不同绑定的多 set 组合更易命中；超限仍整体清空，有界）。
+- 训练会话另见 `v3/train.md §13.20`（DX12 缓冲池每桶驻留预算提高后，缓存跨批保留的收益才稳定显现）。
+
 ## 待确认清单
 
 当前模块未发现必须跨模块确认的事项。若后端实现与本手册的通用约定不一致，以对应后端实现为准。

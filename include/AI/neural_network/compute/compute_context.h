@@ -208,6 +208,13 @@ public:
     // 调用方要触成员函数须自含 rhi/buffer_pool.h 完整类型）。
     std::shared_ptr<rhi::buffer_pool> buffer_pool() const { return buffer_pool_; }
 
+    // T2：设置后端缓冲池「每桶空闲驻留字节预算」（DX12 缺省 64MB；GL 无此调优面）。
+    // 仅影响之后 retire_until 的 LRU 驱逐判定，不改变缓冲对象复用与描述符缓存语义。
+    // 未接入池或后端不支持时返回 false（no-op）；成功返回 true。
+    // 训练会话用它提高驻留预算，避免复合算子节点内多中间缓冲在批尾被按 64MB 上限
+    // 驱逐、下一节点重新创建造成的池抖动（只影响显存驻留，不改数值/控制流）。
+    bool set_buffer_pool_bucket_budget(size_t bytes);
+
     // ── 混合精度状态（P0 管道；方案 §2.2）──
     // fp16 存储激活标志：缺省 false = OFF 轨（autocast=0）与现状位级一致（C1）。
     // 仅 DAGTrainer::run 生活期内经 compute::precision_scope 置位，析构复位 false；

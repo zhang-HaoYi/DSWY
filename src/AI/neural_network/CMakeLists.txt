@@ -345,3 +345,9 @@ target_sources(mylib_ai_neural_network_v3_train PRIVATE v3/train/train_profile.c
 # ==============================================================================
 target_sources(mylib_ai_neural_network_v3_train PRIVATE v3/train/artifacts.cpp)
 target_link_libraries(mylib_ai_neural_network_v3_train PUBLIC mylib_ai_neural_network_v3_processors)
+
+# ==============================================================================
+# T6（末尾纯追加）：v3 检测评估指标（P/R/mAP50/mAP50-95），纯计算 TU，只被
+# artifacts.cpp 的验证轮诊断表消费；与 artifacts 同库，不改上方既有块。
+# ==============================================================================
+target_sources(mylib_ai_neural_network_v3_train PRIVATE v3/train/validation_metrics.cpp)

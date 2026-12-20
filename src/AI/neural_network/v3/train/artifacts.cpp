@@ -28,6 +28,7 @@
 #include "AI/neural_network/training/training_visualizer.h"
 #include "AI/neural_network/v3/run/processors/decode.h"
 #include "AI/neural_network/v3/run/raw_merge.h"
+#include "AI/neural_network/v3/train/validation_metrics.h"
 #include "message/print.hpp"
 
 #ifdef USE_OPENCV
@@ -70,13 +71,38 @@ Artifacts::Artifacts(const ArtifactsOptions& opts,
 // ==============================================================================
 
 void Artifacts::on_epoch(Trainer& trainer, const EpochStats& stats) {
-    if (opts_.write_validation) {
+    // T5：验证图/指标只在验证轮（1-based (epoch+1)%val_interval==0）触发；无 val 划分
+    // 时 collect_val_preview 既有「回退训练集抽样」行为不变（默认 val_interval=1 下
+    // 每轮到期的既有测试仍走回退臂）。
+    const bool val_due =
+        opts_.val_interval > 0 &&
+        ((stats.epoch + 1) % opts_.val_interval == 0);
+    if (opts_.write_validation && val_due) {
         write_validation_image(trainer, stats);
+    }
+    // T6：验证轮（到期）打印检测评估表，逐类 + all 的 P/R/mAP50/mAP50-95；
+    // 低 conf 单独解码，只用于显示诊断，不改验证图/可视化/best 数值语义。
+    // 该轮 val_loss 由 trainer.cpp 的 epoch 完成行同轮显示（同一 epoch 可见）。
+    if (val_due) {
+        print_validation_metrics(trainer, stats.epoch + 1);
     }
     // best 判定指标（v1 dag_trainer.cpp:2719-2721 同口径）：本轮取得 val_loss 只看
     // val_loss（验证指标更能反映泛化），未触发 val / val 集为空时回退训练 avg_loss。
-    const float metric = stats.has_val ? stats.val_loss : stats.train_loss;
-    if (!has_best_ || metric < best_metric_) {
+    // T5 修正：val_available=true 表示验证启用；若本轮未到期（has_val=false）则不更新
+    // best（避免 train_loss 与 val_loss 混比）。val_available=false（无 val 划分或验证
+    // 关闭）才保留既有 train_loss 回退。
+    float metric = 0.0f;
+    bool have_metric = false;
+    if (stats.val_available) {
+        if (stats.has_val) {
+            metric = stats.val_loss;
+            have_metric = true;
+        }
+    } else {
+        metric = stats.train_loss;
+        have_metric = true;
+    }
+    if (have_metric && (!has_best_ || metric < best_metric_)) {
         best_metric_ = metric;
         has_best_ = true;
         export_snapshot(trainer, "_best");
@@ -198,6 +224,129 @@ void Artifacts::write_validation_image(Trainer& trainer, const EpochStats& stats
 #else
     print(MES::_war, "[v3][artifacts] 本构建未启用 OpenCV，跳过验证图写出: {}", path);
 #endif
+}
+
+void Artifacts::print_validation_metrics(Trainer& trainer, int epoch_n) {
+    // T6：验证轮检测评估表。与验证图同批取样（collect_val_preview），但用低 conf
+    // 0.001 单独解码，只用于显示诊断；不改验证图 0.25 口径、不改可视化/best 数值。
+    auto items_r = trainer.collect_val_preview(epoch_n - 1, opts_.val_preview_samples);
+    if (!items_r.ok()) {
+        print(MES::_war, "[v3][artifacts] epoch {} 指标表取样失败（跳过）: {}",
+              epoch_n, items_r.message());
+        return;
+    }
+    std::vector<ValPreviewItem> items = std::move(items_r).value();
+    if (items.empty()) {
+        print(MES::_war, "[v3][artifacts] epoch {} 指标表无可用验证样本（输出空表）", epoch_n);
+    }
+
+    const int img = trainer.img_size();
+    if (img <= 0 || trainer.plan() == nullptr) {
+        print(MES::_war, "[v3][artifacts] epoch {} 指标表画布非法或计划缺失（输出空表）",
+              epoch_n);
+        items.clear();
+    }
+
+    const int nc = trainer.num_classes();
+    if (nc <= 0) {
+        print(MES::_war, "[v3][artifacts] epoch {} 指标表类别数为 0（输出空表）", epoch_n);
+        items.clear();
+    }
+
+    nn_data::letterbox_meta meta;
+    meta.scale = 1.0f;
+    meta.pad_x = 0.0f;
+    meta.pad_y = 0.0f;
+    meta.orig_w = img;
+    meta.orig_h = img;
+    meta.canvas_size = img;
+
+    HeadSpec spec = det_only_spec(static_cast<std::int64_t>(nc), trainer.reg_max());
+    std::vector<std::string> names = trainer.class_names();
+    if (names.size() != static_cast<std::size_t>(nc)) names.clear();
+
+    std::vector<std::vector<ValDetection>> dets;
+    std::vector<std::vector<ValGroundTruth>> grounds;
+    bool any_fail = false;
+    std::string first_fail;
+
+    if (!items.empty() && nc > 0 && img > 0 && trainer.plan() != nullptr) {
+        auto binding_r = v3pp::make_head_binding(spec, names);
+        if (!binding_r.ok()) {
+            any_fail = true;
+            first_fail = binding_r.message();
+        } else {
+            v3pp::NmsConfig eval_nms;
+            eval_nms.conf_threshold = 0.001;  // 评估低 conf 解码，只用于指标表
+            const float inv_img = 1.0f / static_cast<float>(img);
+            for (auto& item : items) {
+                auto merged = v3::run::merge_det_kpt(trainer.plan()->plan, item.det_raw,
+                                                     nullptr, meta, img, img);
+                if (!merged.ok()) {
+                    any_fail = true;
+                    if (first_fail.empty()) first_fail = merged.message();
+                    dets.emplace_back();
+                    grounds.push_back(std::vector<ValGroundTruth>());
+                    continue;
+                }
+                auto check = v3pp::check_raw_prediction(merged.value().raw, binding_r.value());
+                if (!check.ok()) {
+                    any_fail = true;
+                    if (first_fail.empty()) first_fail = check.message();
+                    dets.emplace_back();
+                    grounds.push_back(std::vector<ValGroundTruth>());
+                    continue;
+                }
+                auto decoded =
+                    v3pp::decode_detections(merged.value().raw, binding_r.value(), eval_nms);
+                std::vector<ValDetection> one_det;
+                one_det.reserve(decoded.size());
+                for (const auto& d : decoded) {
+                    ValDetection v;
+                    v.l = normalize_px(d.bbox[0], inv_img);
+                    v.t = normalize_px(d.bbox[1], inv_img);
+                    v.r = normalize_px(d.bbox[2], inv_img);
+                    v.b = normalize_px(d.bbox[3], inv_img);
+                    v.class_id = static_cast<int>(d.class_id);
+                    v.confidence = static_cast<float>(d.class_conf);
+                    one_det.push_back(v);
+                }
+                dets.push_back(std::move(one_det));
+
+                std::vector<ValGroundTruth> one_gt;
+                const auto tgt = nn_data::to_batch_targets({item.target})[0];
+                for (std::size_t b = 0; b + 4 < tgt.size(); b += 5) {
+                    ValGroundTruth g;
+                    g.class_id = static_cast<int>(tgt[b + 0]);
+                    g.l = tgt[b + 1];
+                    g.t = tgt[b + 2];
+                    g.r = tgt[b + 3];
+                    g.b = tgt[b + 4];
+                    one_gt.push_back(g);
+                }
+                grounds.push_back(std::move(one_gt));
+            }
+        }
+    }
+
+    if (any_fail) {
+        print(MES::_war, "[v3][artifacts] epoch {} 指标表有样本解码失败（按空样本计）: {}",
+              epoch_n, first_fail);
+    }
+
+    if (names.empty()) {
+        names.resize(static_cast<std::size_t>(nc));
+        for (int c = 0; c < nc; ++c) names[static_cast<std::size_t>(c)] = "class" + std::to_string(c);
+    }
+    const ValMetricsResult metrics = compute_validation_metrics(dets, grounds, names);
+
+    print(MES::_inf, "[trainer] Class Images Instances Box(P R mAP50 mAP50-95)");
+    auto print_row = [](const ValClassMetrics& m) {
+        print(MES::_inf, "[trainer] {} {} {} {:.6f} {:.6f} {:.6f} {:.6f}",
+              m.name, m.images, m.instances, m.precision, m.recall, m.map50, m.map50_95);
+    };
+    for (const auto& m : metrics.classes) print_row(m);
+    print_row(metrics.all);
 }
 
 void Artifacts::record_metrics(

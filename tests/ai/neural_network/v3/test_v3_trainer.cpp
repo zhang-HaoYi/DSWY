@@ -37,6 +37,7 @@
 #include "AI/neural_network/runtime/dag_builder.h"
 #include "AI/neural_network/versioning/checkpoint_io.h"
 #include "AI/neural_network/v3/train/trainer.h"
+#include "message/print.hpp"
 #include "rhi/force_register_all.h"
 
 #include <algorithm>
@@ -45,6 +46,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <string>
@@ -1602,6 +1604,202 @@ DEBUG_TEST_F(trainer_fixture, real_dataset_train_epochs) {
     DEBUG_EXPECT_TRUE(hist.front().has_val);
     // 每 epoch 都有真实 val 读数
     DEBUG_EXPECT_TRUE(hist.front().val_samples == 8);
+}
+
+// ── T5：val_interval 与 val_loss 可见性 ─────────────────────────────────────
+// 7 epoch / interval=3 ⇒ 仅 1-based 第 3、6 轮（epoch 2、5）走验证并给出有限 val_loss；
+// 其余轮 has_val=false 且 val_loss 保持缺省 0；val_available 始终为真（具备验证数据）。
+DEBUG_TEST_F(trainer_fixture, val_interval_gates_val_epochs) {
+    stub_dataset ds(12, kImg, kNc, {"crop", "weed"}, /*with_split=*/true);
+    auto opts = make_opts(7, 4, /*with_val=*/true);
+    opts.train.val_interval = 3;
+    v3train::Trainer tr(make_net(), ds, opts);
+    DEBUG_ASSERT_TRUE(tr.valid());
+    if (!tr.valid()) {
+        std::cout << "[trainer][T5] 构造失败: " << tr.error() << std::endl;
+        return;
+    }
+    auto fit = tr.fit();
+    DEBUG_ASSERT_TRUE(fit.ok());
+    if (!fit.ok()) {
+        std::cout << "[trainer][T5] fit 失败: " << fit.message() << std::endl;
+        return;
+    }
+    const auto& hist = fit.value();
+    DEBUG_EXPECT_TRUE(hist.size() == 7);
+    if (hist.size() != 7) return;
+    for (std::size_t i = 0; i < hist.size(); ++i) {
+        const bool due = ((i + 1) % 3) == 0;
+        DEBUG_EXPECT_TRUE(hist[i].has_val == due);
+        DEBUG_EXPECT_TRUE(hist[i].val_available);
+        if (due) {
+            DEBUG_EXPECT_TRUE(std::isfinite(hist[i].val_loss));
+            DEBUG_EXPECT_TRUE(hist[i].val_samples == 2);
+        } else {
+            DEBUG_EXPECT_TRUE(hist[i].val_loss == 0.0f);
+            DEBUG_EXPECT_TRUE(hist[i].val_samples == 0);
+        }
+        std::cout << "[trainer][T5] epoch " << hist[i].epoch
+                  << " has_val=" << (hist[i].has_val ? 1 : 0)
+                  << " val_available=" << (hist[i].val_available ? 1 : 0)
+                  << " val_loss=" << (hist[i].has_val ? hist[i].val_loss : -1.0f)
+                  << " val_samples=" << hist[i].val_samples << std::endl;
+    }
+}
+
+// val_interval=0 关闭验证（即使 evaluate_val=true 且有 val 划分）：无 val、val_available=false。
+DEBUG_TEST_F(trainer_fixture, val_interval_zero_disables_val) {
+    stub_dataset ds(12, kImg, kNc, {"crop", "weed"}, /*with_split=*/true);
+    auto opts = make_opts(2, 4, /*with_val=*/true);
+    opts.train.val_interval = 0;
+    v3train::Trainer tr(make_net(), ds, opts);
+    DEBUG_ASSERT_TRUE(tr.valid());
+    if (!tr.valid()) return;
+    auto fit = tr.fit();
+    DEBUG_ASSERT_TRUE(fit.ok());
+    if (!fit.ok()) return;
+    const auto& hist = fit.value();
+    DEBUG_EXPECT_TRUE(hist.size() == 2);
+    for (const auto& st : hist) {
+        DEBUG_EXPECT_TRUE(!st.has_val);
+        DEBUG_EXPECT_TRUE(!st.val_available);
+        DEBUG_EXPECT_TRUE(st.val_samples == 0);
+    }
+    std::cout << "[trainer][T5] val_interval=0: has_val=0, has_any_val="
+              << (hist.size() > 0 && hist.front().has_val ? 1 : 0) << std::endl;
+}
+
+// 库侧缺省 val_interval=1 保留既有每 epoch 验证行为（make_train_cfg 不显式设置）。
+DEBUG_TEST_F(trainer_fixture, val_interval_default_is_one) {
+    v3train::TrainOptions cfg;
+    DEBUG_EXPECT_TRUE(cfg.val_interval == 1);
+    stub_dataset ds(12, kImg, kNc, {"crop", "weed"}, /*with_split=*/true);
+    auto opts = make_opts(2, 4, /*with_val=*/true);
+    v3train::Trainer tr(make_net(), ds, opts);
+    DEBUG_ASSERT_TRUE(tr.valid());
+    if (!tr.valid()) return;
+    auto fit = tr.fit();
+    DEBUG_ASSERT_TRUE(fit.ok());
+    if (!fit.ok()) return;
+    for (const auto& st : fit.value()) {
+        DEBUG_EXPECT_TRUE(st.has_val);
+        DEBUG_EXPECT_TRUE(std::isfinite(st.val_loss));
+        DEBUG_EXPECT_TRUE(st.val_samples == 2);
+    }
+}
+
+// ── T5：YOLOv8 风格输出辅助函数（解析/格式化）与训练输出门控 ────────────────
+DEBUG_TEST_F(trainer_fixture, trainlog_parse_and_format) {
+    // v1 Yolov8Loss::format_loss_batch() 的实际文本形态（std::to_string 6 位小数）
+    const auto ok = v3train::trainlog::parse_loss_window(
+        "loss 47.274700 (box=7.500000 cls=0.250000 dfl=1.500000 pos=0.000000 "
+        "negHi=0.000000 negMax=0.000000)");
+    DEBUG_EXPECT_TRUE(ok.parsed);
+    DEBUG_EXPECT_TRUE(ok.box == 7.5f);
+    DEBUG_EXPECT_TRUE(ok.cls == 0.25f);
+    DEBUG_EXPECT_TRUE(ok.dfl == 1.5f);
+    // 缺值/缺键 ⇒ parsed=false（调用方退化显示 ?），不崩不伪造
+    const auto bad = v3train::trainlog::parse_loss_window("loss 1.0 (box= cls=0.2 dfl=0.3)");
+    DEBUG_EXPECT_TRUE(!bad.parsed);
+    const auto bad2 = v3train::trainlog::parse_loss_window("loss 1.0 (cls=0.2 dfl=0.3)");
+    DEBUG_EXPECT_TRUE(!bad2.parsed);
+    const auto empty = v3train::trainlog::parse_loss_window("");
+    DEBUG_EXPECT_TRUE(!empty.parsed);
+
+    DEBUG_EXPECT_TRUE(v3train::trainlog::progress_bar(32, 57) == "#####-----");
+    DEBUG_EXPECT_TRUE(v3train::trainlog::progress_bar(57, 57) == "##########");
+    DEBUG_EXPECT_TRUE(v3train::trainlog::progress_bar(0, 0) == "----------");
+    DEBUG_EXPECT_TRUE(v3train::trainlog::format_duration(65.0) == "01:05");
+    DEBUG_EXPECT_TRUE(v3train::trainlog::format_duration(-3.0) == "00:00");
+
+    v3train::trainlog::BatchLine line;
+    line.epoch = 15;
+    line.epochs = 100;
+    line.gpu_mem = "13.7G";
+    line.has_loss = true;
+    line.box = 1.054f;
+    line.cls = 0.965f;
+    line.dfl = 1.025f;
+    line.instances = 221;
+    line.img_size = 640;
+    line.done = 32;
+    line.total = 57;
+    line.elapsed_seconds = 10.96;
+    const std::string text = v3train::trainlog::format_batch_line(line);
+    DEBUG_EXPECT_TRUE(text.find("[trainer] 15/100  13.7G  1.054  0.965  1.025  221  640: ") == 0);
+    DEBUG_EXPECT_TRUE(text.find("56%|#####-----| 32/57 [") != std::string::npos);
+    DEBUG_EXPECT_TRUE(text.find("0.34s/it]") != std::string::npos);
+    line.has_loss = false;
+    const std::string degraded = v3train::trainlog::format_batch_line(line);
+    DEBUG_EXPECT_TRUE(degraded.find("?  ?  ?") != std::string::npos);
+    const std::string header = v3train::trainlog::format_epoch_header();
+    DEBUG_EXPECT_TRUE(header.find("Epoch") != std::string::npos);
+    DEBUG_EXPECT_TRUE(header.find("GPU_mem") != std::string::npos);
+    DEBUG_EXPECT_TRUE(header.find("box_loss") != std::string::npos);
+    std::cout << "[trainer][T5] header=" << header << std::endl;
+    std::cout << "[trainer][T5] batch line=" << text << std::endl;
+}
+
+// 训练输出门控：log=true/log_every=1 时每 epoch 一行头 + 每批一行（含进度/速率/实例数）；
+// log_every=0 时不得产生批行（也不产头行）。捕获 MES::print 输出（不依赖控制台颜色）。
+DEBUG_TEST_F(trainer_fixture, trainlog_batch_lines_gated_by_log_every) {
+    auto run_and_capture = [](int log_every) {
+        stub_dataset ds(12, kImg, kNc, {"crop", "weed"}, /*with_split=*/false);
+        auto opts = make_opts(1, 4, /*with_val=*/false);
+        opts.train.log = true;
+        opts.train.log_every = log_every;
+        std::vector<std::string> lines;
+        {
+            struct guard {
+                std::vector<std::string>* out;
+                std::function<void(MES::print_type, const std::string&)> prev;
+                guard(std::vector<std::string>* o) : out(o), prev(MES::get_output_callback()) {
+                    MES::set_output_callback([o](MES::print_type, const std::string& s) {
+                        o->push_back(s);
+                    });
+                }
+                ~guard() { MES::set_output_callback(prev); }
+            } g(&lines);
+            v3train::Trainer tr(make_net(), ds, opts);
+            if (!tr.valid()) return lines;
+            auto fit = tr.fit();
+            if (!fit.ok()) {
+                std::cout << "[trainer][T5] fit 失败: " << fit.message() << std::endl;
+            }
+        }
+        return lines;
+    };
+
+    const auto with_lines = run_and_capture(1);
+    int headers = 0;
+    int batch_lines = 0;
+    bool instances_seen = false;
+    for (const auto& s : with_lines) {
+        if (s.find("[trainer]") == std::string::npos) continue;
+        if (s.find("GPU_mem") != std::string::npos) ++headers;
+        if (s.find("s/it]") != std::string::npos) {
+            ++batch_lines;
+            if (s.find("  4  64: ") != std::string::npos) instances_seen = true;
+            std::cout << "[trainer][T5] batch-line: " << s << std::endl;
+        }
+    }
+    // 12 样本 / batch 4 = 3 批，每批 4 个 GT 框，画布 64
+    DEBUG_EXPECT_TRUE(headers == 1);
+    DEBUG_EXPECT_TRUE(batch_lines == 3);
+    DEBUG_EXPECT_TRUE(instances_seen);
+
+    const auto no_lines = run_and_capture(0);
+    int no_headers = 0;
+    int no_batch_lines = 0;
+    for (const auto& s : no_lines) {
+        if (s.find("GPU_mem") != std::string::npos) ++no_headers;
+        if (s.find("s/it]") != std::string::npos) ++no_batch_lines;
+    }
+    DEBUG_EXPECT_TRUE(no_headers == 0);
+    DEBUG_EXPECT_TRUE(no_batch_lines == 0);
+    std::cout << "[trainer][T5] log_every=1 headers=" << headers << " batch_lines=" << batch_lines
+              << " | log_every=0 headers=" << no_headers
+              << " batch_lines=" << no_batch_lines << std::endl;
 }
 
 int main(int argc, char** argv) {

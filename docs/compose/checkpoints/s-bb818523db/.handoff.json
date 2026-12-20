@@ -1,0 +1,154 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-12-19-v3训练器专项三-性能线10图1s.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-bb818523db",
+  "createdAt": "2026-12-19T10:40:26.621Z",
+  "updatedAt": "2026-12-20T02:45:56.102Z",
+  "sessions": [
+    {
+      "label": "s-bb818523db",
+      "id": "session-12a82423-3c5a-483c-b763-273158fde3db",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-12-19T10:40:26.638Z",
+      "lastFrozen": "2026-12-19T10:40:26.621Z",
+      "checkpoints": [
+        {
+          "task": "T1",
+          "name": "baseline-profile",
+          "round": "实现轮",
+          "file": "s-bb818523db__T1-baseline-profile-实现轮.md"
+        },
+        {
+          "task": "T1",
+          "name": "baseline-profile",
+          "round": "修复轮",
+          "file": "s-bb818523db__T1-baseline-profile-修复轮.md"
+        },
+        {
+          "task": "T1",
+          "name": "baseline-profile",
+          "round": "修复审查轮",
+          "file": "s-bb818523db__T1-baseline-profile-修复审查轮.md"
+        },
+        {
+          "task": "T1",
+          "name": "baseline-profile",
+          "round": "质量轮",
+          "file": "s-bb818523db__T1-baseline-profile-质量轮.md"
+        },
+        {
+          "task": "T2",
+          "name": "hotspot-opt",
+          "round": "实现轮",
+          "file": "s-bb818523db__T2-hotspot-opt-实现轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-a6dd9fc60f",
+      "id": "session-2ab00dfe-e3f0-4c65-80af-59df626c986d",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-19T12:54:13.628Z",
+      "lastFrozen": "2026-12-19T14:34:13.724Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-a6dd9fc60f__T2-hotspot-opt-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-a6dd9fc60f__T3-final-qa-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-a6dd9fc60f__T4-doc-errata-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-a6dd9fc60f__T4-doc-errata-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-a6dd9fc60f__T5-v3-output-val-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-a6dd9fc60f__T5-v3-output-val-质量轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-5c556860f8",
+      "id": "session-218bc3a5-48b2-4519-9cc2-386a3a404cc4",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-20T01:58:02.826Z",
+      "lastFrozen": "2026-12-20T02:45:56.102Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-5c556860f8__T5-v3-output-val-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-5c556860f8__T6-v3-val-metrics-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-5c556860f8__T6-v3-val-metrics-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-5c556860f8__T7-final-qa-质量轮.md"
+        }
+      ]
+    }
+  ],
+  "tasks": [
+    "T1",
+    "T2",
+    "T3"
+  ],
+  "files": [
+    "s-5c556860f8__T5-v3-output-val-质量轮.md",
+    "s-5c556860f8__T6-v3-val-metrics-实现轮.md",
+    "s-5c556860f8__T6-v3-val-metrics-质量轮.md",
+    "s-5c556860f8__T7-final-qa-质量轮.md",
+    "s-a6dd9fc60f__T2-hotspot-opt-质量轮.md",
+    "s-a6dd9fc60f__T3-final-qa-质量轮.md",
+    "s-a6dd9fc60f__T4-doc-errata-实现轮.md",
+    "s-a6dd9fc60f__T4-doc-errata-质量轮.md",
+    "s-a6dd9fc60f__T5-v3-output-val-实现轮.md",
+    "s-a6dd9fc60f__T5-v3-output-val-质量轮.md",
+    "s-bb818523db__T1-baseline-profile-修复审查轮.md",
+    "s-bb818523db__T1-baseline-profile-修复轮.md",
+    "s-bb818523db__T1-baseline-profile-实现轮.md",
+    "s-bb818523db__T1-baseline-profile-质量轮.md",
+    "s-bb818523db__T2-hotspot-opt-实现轮.md"
+  ]
+}

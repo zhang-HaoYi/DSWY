@@ -717,7 +717,7 @@ build\tests\Release\neural_network\t10_3_gpu_exec.exe [onnx|json|both|keys|syn|f
    2.56–2.65×）；persample GPU 档 339–360 ms/图；CPU 批档
    （GPU 批接入前）980–1160 ms/图，回退档 `MYLIB_V3_TRAIN_BATCH_GPU=0` 终验窗冒烟可用
    （2471 ms/图，质量轮 1391 ms/图，受窗口负载影响不作定论）。电源方案 T5 实现轮 Silent、质量轮 Turbo，
-   按用户裁定（电源策略改变造成的同频次时间膨胀不计为性能退化）以同一次运行内相对值判定。T5 其它 GPU 口径：节点级命令批 `MYLIB_V3_TRAIN_CMD_BATCH`（缺省开；整段
+   按用户裁定（电源策略改变造成的同频次时间膨胀不计为性能退化）以同一次运行内相对值判定。（历史口径：以上 batch=10 是 T5 时期测量协议；T2 起 examples/model 与 bench_train_perf 缺省已改 batch=8，当前缺省见 train.md §13.20。）T5 其它 GPU 口径：节点级命令批 `MYLIB_V3_TRAIN_CMD_BATCH`（缺省开；整段
    跨节点命令批为负结果不采用，同 §11.7 缓冲池不回池）、批尾合并读回
    `MYLIB_V3_TRAIN_GRAD_EPILOGUE`（缺省开）、conv2d 反向 dW/db 并行
    `MYLIB_V3_CONV_BWD_PARALLEL`（缺省开，dW 仅 WN≤1024 走 256 线程组归约，db 恒并行；空间分段+

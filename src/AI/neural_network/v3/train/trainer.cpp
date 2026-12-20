@@ -19,9 +19,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <random>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -209,6 +212,110 @@ struct EvalModeGuard {
         }
     }
 };
+
+}  // namespace
+
+// ==============================================================================
+// 训练/验证日志显示辅助（T5；纯显示，不触碰训练数值）
+// ==============================================================================
+
+namespace trainlog {
+
+LossBreakdown parse_loss_window(const std::string& text) {
+    LossBreakdown out;
+    auto parse_field = [&text](const char* key, float& dst) -> bool {
+        const std::string k(key);
+        const std::size_t pos = text.find(k);
+        if (pos == std::string::npos) return false;
+        const char* begin = text.c_str() + pos + k.size();
+        char* end = nullptr;
+        const float v = std::strtof(begin, &end);
+        if (end == begin) return false;  // 缺值/非数字 ⇒ 确定退化
+        dst = v;
+        return true;
+    };
+    float box = 0.0f;
+    float cls = 0.0f;
+    float dfl = 0.0f;
+    if (!parse_field("box=", box) || !parse_field("cls=", cls) ||
+        !parse_field("dfl=", dfl)) {
+        return out;  // parsed=false，调用方显示 ?
+    }
+    out.box = box;
+    out.cls = cls;
+    out.dfl = dfl;
+    out.parsed = true;
+    return out;
+}
+
+std::string progress_bar(std::size_t done, std::size_t total, int width) {
+    if (width <= 0) return std::string();
+    if (total == 0) return std::string(static_cast<std::size_t>(width), '-');
+    const std::size_t w = static_cast<std::size_t>(width);
+    std::size_t filled = (done >= total) ? w : (done * w) / total;
+    if (filled > w) filled = w;
+    return std::string(filled, '#') + std::string(w - filled, '-');
+}
+
+std::string format_duration(double seconds) {
+    if (!(seconds > 0.0) || !std::isfinite(seconds)) seconds = 0.0;
+    const long long total = static_cast<long long>(seconds);
+    const long long minutes = total / 60;
+    const long long secs = total % 60;
+    std::ostringstream oss;
+    oss << std::setfill('0') << std::setw(2) << minutes << ':' << std::setw(2) << secs;
+    return oss.str();
+}
+
+std::string format_epoch_header() {
+    // 与 YOLOv8 Python 训练输出形制接近（列头固定一行），按本库 print 行日志输出
+    return "[trainer] Epoch  GPU_mem  box_loss  cls_loss  dfl_loss  Instances  Size";
+}
+
+std::string format_batch_line(const BatchLine& line) {
+    std::ostringstream oss;
+    oss << "[trainer] " << line.epoch << '/' << line.epochs << "  " << line.gpu_mem << "  ";
+    if (line.has_loss) {
+        oss << std::fixed << std::setprecision(3) << line.box << "  " << line.cls << "  "
+            << line.dfl;
+    } else {
+        oss << "?  ?  ?";  // 损失窗口缺失/解析失败：确定退化，不伪造数值
+    }
+    oss << "  " << line.instances << "  " << line.img_size << ": ";
+    const int pct =
+        (line.total > 0)
+            ? static_cast<int>((line.done * 100) / line.total)
+            : 0;
+    const double sec_per_it =
+        (line.done > 0) ? line.elapsed_seconds / static_cast<double>(line.done) : 0.0;
+    const std::size_t left = (line.total > line.done) ? (line.total - line.done) : 0;
+    const double remaining = sec_per_it * static_cast<double>(left);
+    oss << pct << "%|" << progress_bar(line.done, line.total) << "| " << line.done << '/'
+        << line.total << " [" << format_duration(line.elapsed_seconds) << "<"
+        << format_duration(remaining) << ", " << std::fixed << std::setprecision(2) << sec_per_it
+        << "s/it]";
+    return oss.str();
+}
+
+}  // namespace trainlog
+
+namespace {
+
+// GPU_mem 列：真实读取 compute_context::query_vram 的 used_bytes（GiB），按实际后端
+// （DX12/GL/VK 各自由 query_vram 分派）取值；CPU 或查询不可用显示 "---"，不编造。
+// 只在日志开启且 log_every>0 的批行里调用。
+std::string gpu_mem_text(compute::compute_device device) {
+    if (device == compute::compute_device::CPU) return "---";
+    compute::compute_context::vram_info vi;
+    if (compute::compute_context::instance().query_vram(vi) && vi.total_bytes > 0) {
+        const double gb =
+            static_cast<double>(vi.used_bytes) / (1024.0 * 1024.0 * 1024.0);
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1) << gb << 'G';
+        return oss.str();
+    }
+    return "---";
+}
 
 }  // namespace
 
@@ -779,10 +886,7 @@ void Trainer::show_batch_preview(const std::vector<Tensor>& inputs,
                                  const std::vector<Tensor>& targets,
                                  int epoch, std::size_t batch_no) {
     ++preview_fire_count_;
-    if (cfg_.log) {
-        print(MES::_inf, "[trainer] 批次预览: epoch {} batch {} 样本={} 窗口=训练样本",
-              epoch, batch_no, inputs.size());
-    }
+
 #ifdef USE_OPENCV
     if (inputs.empty()) return;
     const auto batch_inputs = ::AI::neural_network::data::to_batch_inputs(inputs);
@@ -836,6 +940,18 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
     std::vector<float> batch_losses;
     batch_losses.reserve(train_batches_.size());
 
+    // T5：日志开关（log 且 log_every>0 才做 YOLOv8 风格批行/进度计算；log_every=0 时
+    // 不产生批行、不做进度/损失窗口文本读取等额外工作）。开关在 epoch 内固定。
+    const bool train_log_enabled = cfg_.log && cfg_.log_every > 0;
+    // 显示用的 epoch 运行均值（按样本数加权；来自 v1 Yolov8Loss 批次窗口的只读解析）
+    float log_box_sum = 0.0f;
+    float log_cls_sum = 0.0f;
+    float log_dfl_sum = 0.0f;
+    std::size_t log_loss_weight = 0;
+    if (train_log_enabled) {
+        print(MES::_inf, "{}", trainlog::format_epoch_header());
+    }
+
     // 批节拍证据的 epoch 级口径（T3）：前向与批前向计数取本 epoch 增量；批化读数取本
     // epoch 最后一个 n>1 批（末批常为 nb=1 的退化批，其 batch_stats 是逐样本态，直接
     // 打末批会误导）。env=0 逃生开关下 saw_batched 恒假，证据行同样自证逐样本。
@@ -851,6 +967,7 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
         if (nb == 0) continue;
 
         float batch_loss = 0.0f;
+        std::size_t batch_instances = 0;  // T5 显示：本批 GT 框数（target.size()/5 求和）
 
         // ── A/B 分档：MYLIB_V3_TRAIN_BATCH=0 走逐样本节拍（改动前行为，逐位相同）──
         // 批化与逐样本是两条完整节拍，不能只把前向换掉：逐样本节拍里每次 forward 都重建
@@ -877,6 +994,8 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                 auto sample_value = std::move(sample).value();
                 Tensor input = std::move(sample_value.input);
                 Tensor target = std::move(sample_value.target);
+                // T5 显示：当前批 GT 框数（逐样本路径按样本累加）
+                batch_instances += target.size() / 5;
                 if (input.ndim() == 3) input = input.unsqueeze(0);
                 V3TPROF_STAGE("data", t_data, 1, 1);
                 if (preview_now) {
@@ -941,6 +1060,8 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
             if (input.ndim() == 3) input = input.unsqueeze(0);
             batch_inputs.push_back({std::move(input)});
             batch_targets.push_back(std::move(sample_value.target));
+            // T5 显示：当前批 GT 框数（批化路径按样本累加）
+            batch_instances += batch_targets.back().size() / 5;
         }
         // 阶段打点口径（V3TPROF_STAGE 的参数序是 calls, samples）：
         //   data   —— 逐样本取材，calls = nb、samples = nb（与逐样本节拍同口径）
@@ -1080,11 +1201,49 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
         epoch_loss += batch_loss;
         total_samples += nb;
 
-        if (cfg_.log && cfg_.log_every > 0 &&
-            ((bi + 1) % static_cast<std::size_t>(cfg_.log_every) == 0)) {
-            print(MES::_inf, "[trainer] epoch {}/{} batch {}/{} nb={} loss={:.6f} lr={:.6f}",
-                  epoch, cfg_.epochs, bi + 1, train_batches_.size(), nb, batch_mean,
-                  optimizer_->learning_rate());
+        // ── T5：YOLOv8 风格批行（库侧 print 行日志；显示专用，不改训练数值）──
+        // 损失分项从 v1 Yolov8Loss 的批次日志窗口只读解析（format_loss_batch）；
+        // 每个批取完立即清窗（不显示也要清，避免窗口随训练无限增长），并在日志开
+        // （log && log_every>0）时累计 epoch 运行均值（按样本数加权，覆盖每个批）。
+        // 显示用文本读取/解析只在日志开时做；log 关闭或 log_every<=0 时只清窗。
+        const bool log_this_batch =
+            train_log_enabled &&
+            ((bi + 1) % static_cast<std::size_t>(cfg_.log_every) == 0);
+        trainlog::LossBreakdown breakdown;
+        const LossBase* loss_obj = bridge_->loss();
+        if (loss_obj != nullptr) {
+            if (train_log_enabled && loss_obj->has_loss_report_window()) {
+                breakdown = trainlog::parse_loss_window(loss_obj->format_loss_batch());
+            }
+            const_cast<LossBase*>(loss_obj)->reset_loss_report_window();
+        }
+        if (breakdown.parsed) {
+            const float w = static_cast<float>(nb);
+            log_box_sum += breakdown.box * w;
+            log_cls_sum += breakdown.cls * w;
+            log_dfl_sum += breakdown.dfl * w;
+            log_loss_weight += nb;
+        }
+        if (log_this_batch) {
+            trainlog::BatchLine line;
+            line.epoch = epoch + 1;
+            line.epochs = cfg_.epochs;
+            line.gpu_mem = gpu_mem_text(cfg_.device);
+            line.has_loss = log_loss_weight > 0;
+            if (line.has_loss) {
+                const float w = static_cast<float>(log_loss_weight);
+                line.box = log_box_sum / w;
+                line.cls = log_cls_sum / w;
+                line.dfl = log_dfl_sum / w;
+            }
+            line.instances = batch_instances;
+            line.img_size = img_size_;
+            line.done = bi + 1;
+            line.total = train_batches_.size();
+            line.elapsed_seconds = std::chrono::duration<double>(
+                                       std::chrono::steady_clock::now() - epoch_start)
+                                       .count();
+            print(MES::_inf, "{}", trainlog::format_batch_line(line));
         }
     }
 
@@ -1110,7 +1269,12 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                         : 0.0f;
 
     // ── 验证（v1 evaluate_loss 同口径：eval 模式、逐样本前向 + compute、不更新参数）──
-    if (cfg_.evaluate_val && !val_indices_.empty()) {
+    // T5：只控制「何时调用」，evaluate_val 的数值口径/采样语义不变。验证间隔条件：
+    // evaluate_val && val_interval>0 && (epoch+1)%val_interval==0（1-based 轮次）；
+    // 非验证轮不计算 val_loss（has_val=false），val_available 表示本轮是否具备验证数据。
+    st.val_available = !val_indices_.empty() && cfg_.val_interval > 0;
+    if (cfg_.evaluate_val && cfg_.val_interval > 0 &&
+        ((epoch + 1) % cfg_.val_interval == 0) && !val_indices_.empty()) {
         auto val = evaluate_val();
         if (!val.ok()) {
             return mylib::result<EpochStats>::failure(

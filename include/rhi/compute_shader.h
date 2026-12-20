@@ -220,7 +220,9 @@ namespace rhi {
         // 是否已初始化
         bool is_initialized() const { return initialized_; }
 
-        // 调试日志开关（默认关：训练路径零日志；诊断排障时可打开）
+        // 调试日志开关（默认关：训练路径零日志；诊断排障时可打开）。
+        // 实例级成员：恒 false 起步、无环境变量通道，运行期直接赋 true 才生效；
+        // 旁路登记见 docs/开发手册/rhi/debug/README.md 统一映射表。
         bool enable_debug_log = false;
 
         // DX3：批内 UAV barrier 缩窄开关（默认开）。
@@ -994,7 +996,7 @@ namespace rhi {
             std::shared_ptr<descriptor_set_layout> layout;  // 布局对象需与 set 同生命周期（DX12 依赖布局计数）
             std::shared_ptr<descriptor_set> set;
         };
-        static constexpr size_t k_descriptor_cache_max = 32;
+        static constexpr size_t k_descriptor_cache_max = 256;
         // 指纹全序的栈上索引上限（典型 binding 数 ≤16；超限退堆，仅罕见路径分配）
         static constexpr size_t k_key_stack_items = 64;
         // 反证注入下的强制指纹值（FORCE=1 时所有键收敛到此桶）
@@ -1238,7 +1240,16 @@ namespace rhi {
             // 本项只做目标1（分项计数），评估记录于此。
             {
                 std::lock_guard<std::mutex> cklk(cache_mutex_);
-                if (!on_pool_retire_batch_ || retired_this_batch > 0) {
+                // T2：DX12 下池联动时不再因「本批有退役」无条件清空描述符缓存。
+                // 依据：缓存完整键与指纹均混入池纪元（pool_generation），只有物理
+                // 驱逐（delete 资源）才推进纪元，届时旧键自然 miss；pending→free 的
+                // 退役复用不改变资源地址。GL 的描述符集持有 buffer 的 shared_ptr
+                // 保活（gl_descriptor_set::captured_buffer），保留缓存会延长缓冲
+                // 生命周期、使池无法按用例预期退役复用，故 GL 仍按旧口径清空。
+                const bool keep_on_retire =
+                    on_pool_retire_batch_ && device_ &&
+                    device_->get_backend_type() == backend_type::directx12;
+                if (!on_pool_retire_batch_ || (retired_this_batch > 0 && !keep_on_retire)) {
                     descriptor_set_cache_.clear();
                     desc_cache_clear_count_.fetch_add(1, std::memory_order_relaxed);
                 } else {
@@ -1314,7 +1325,10 @@ namespace rhi {
             // retired>0 或无池联动 ⇒ 清；有池联动且 retired==0 ⇒ 保留）
             {
                 std::lock_guard<std::mutex> cklk(cache_mutex_);
-                if (!on_pool_retire_batch_ || retired_this_batch > 0) {
+                const bool keep_on_retire =
+                    on_pool_retire_batch_ && device_ &&
+                    device_->get_backend_type() == backend_type::directx12;
+                if (!on_pool_retire_batch_ || (retired_this_batch > 0 && !keep_on_retire)) {
                     descriptor_set_cache_.clear();
                     desc_cache_clear_count_.fetch_add(1, std::memory_order_relaxed);
                 } else {

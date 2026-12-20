@@ -1,7 +1,7 @@
 # conv2d_shader 开发手册
 
 > 模块文件：include/AI/neural_network/gpu/shaders/conv2d_shader.h（header-only，内核以 `inline const char*` 字符串常量内联在头文件中，无对应 .cpp）
-> 职责：提供卷积的直卷（im2col-free）前向与三个反向计算着色器（grad_input 融合 col2im、grad_weights 融合 im2col、grad_bias），各配 GLSL/HLSL 与 fp32/fp16 变体。
+> 职责：提供卷积的直卷（im2col-free）前向与三个反向计算着色器（grad_input 融合 col2im、grad_weights 融合 im2col、grad_bias），各配 GLSL/HLSL 与 fp32/fp16 变体；T2 起另含 DX12 专用 fp32 分块 GEMM 反向内核（dX col+GEMM、dW split-K 分块+reduce）。
 > 交叉链接：[../../README.md](../../README.md)（分支总览）、[../../core/fp16.md](../../core/fp16.md)（fp16 packed 约定）、[./conv2d_gemm_shader.md](./conv2d_gemm_shader.md)（im2col+GEMM 路径）、[./fp16_select.md](./fp16_select.md)（内核变体选择）。
 
 ## 目录
@@ -16,7 +16,7 @@
 
 ## 1. 模块定位
 
-本模块提供 16 个内核常量：直卷前向与三个反向方向，各乘 GLSL/HLSL、fp32/fp16。宿主侧 `src/AI/neural_network/operators/conv2d_operator.cpp` 负责权重上传、常量填充与 dispatch。
+本模块提供 16 个内核常量：直卷前向与三个反向方向，各乘 GLSL/HLSL、fp32/fp16；另有 T2 新增的 4 个 DX12 专用 fp32 反向分块内核（`k_conv2d_backward_input_col_hlsl`、`k_conv2d_backward_input_gemm_hlsl`、`k_conv2d_backward_weight_gemm_hlsl`、`k_conv2d_backward_weight_reduce_hlsl`）。宿主侧 `src/AI/neural_network/operators/conv2d_operator.cpp` 负责权重上传、常量填充与 dispatch。
 
 | 边界对象 | 本模块负责 | 对方负责 |
 |---|---|---|
@@ -64,6 +64,17 @@ conv2d_shader.h
 | grad_input | `k_conv2d_backward_input_glsl` | `k_conv2d_backward_input_hlsl` | `k_conv2d_backward_input_fp16_glsl` | `k_conv2d_backward_input_fp16_hlsl` |
 | grad_weights | `k_conv2d_backward_weight_glsl` | `k_conv2d_backward_weight_hlsl` | `k_conv2d_backward_weight_fp16_glsl` | `k_conv2d_backward_weight_fp16_hlsl` |
 | grad_bias | `k_conv2d_backward_bias_glsl` | `k_conv2d_backward_bias_hlsl` | `k_conv2d_backward_bias_fp16_glsl` | `k_conv2d_backward_bias_fp16_hlsl` |
+
+T2 新增（仅 DX12 HLSL、仅 fp32；由 `MYLIB_V3_CONV_BWD_GEMM` 缺省开启，`0` 回退旧内核）：
+
+| 方向 | 内核 | 说明 |
+|---|---|---|
+| dX | `k_conv2d_backward_input_col_hlsl` | 构造 `col_dy[OC*K*K, B*IH*IW]`（dy 按输出位置展开，1/S 取样与边界置 0），按 SSBO 预算切 tile |
+| dX | `k_conv2d_backward_input_gemm_hlsl` | 32x32 分块 GEMM：`dx = W^T * col_dy`；权重按原生 `[OC][IC][K][K]` 转置读取，写 NCHW dX；IC>=32 用新路径 |
+| dW | `k_conv2d_backward_weight_gemm_hlsl` | 32x32 分块 GEMM + 空间 split-K（partial 写 `[split][OC][KK]`），K 截断到 split 段；OC*KK>=1024 用新路径 |
+| dW | `k_conv2d_backward_weight_reduce_hlsl` | 按 split 升序合并 partial 写回 dW；split=1 时跳过 |
+
+数值口径：K 方向累加序与旧内核一致，但分方向不同：dX 为 `oc->ky->kx` 升序（col 行序 OC*K*K，GEMM 沿 K 维），dW 为 `b->oh->ow` 升序（空间 split 后由 reduce 按 split 升序合并）；split-K 的分段合并与 32x32 分块内部次序改变的是浮点结合序（既有容差内）。GL 与 fp16 不选新内核，行为与改前一致。
 
 ### 3.2 push_constants 槽位
 

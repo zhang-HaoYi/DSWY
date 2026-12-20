@@ -127,6 +127,13 @@ T10.2（G3）引入的池化缓冲通用句柄——`buffer_pool` 与调用方�
 **接口返回值如何理解？**  
 按 API 表中的返回类型读取；源码未提供统一错误码。
 
+## 7. T2 增补（2026-12-19）：每桶驻留预算调优接口
+
+- DX12 池已有 `dx12_buffer_pool::set_bucket_vram_budget(bytes)`（后端缺省每桶 64MB，空闲退休按 `max(2, 预算/桶大小)` 截断）。
+- AI 计算上下文新增 `compute_context::set_buffer_pool_bucket_budget(size_t bytes)`（compute_context.h 声明、compute_context_vram.cpp 实现；DX12 后端转向该 setter，GL/未接池返回 false 为 no-op）。
+- v3 训练会话（`TrainSession::route_device`）在设备确认 DX12 后将其提到 512MB（只改显存驻留/驱逐阈值，不改数值、控制流、描述符缓存键）。回退：环境变量 `MYLIB_V3_TRAIN_POOL_BUDGET_MB`，缺省 512；设 0、负值或非法值时**不调用** setter、保持后端缺省 64MB；正的小值会按该 MB 数设为对应小预算（空闲退休按 `max(2, 预算/桶大小)` 截断），不会回落到 64MB。依据：复合算子（c2f/detect_head）单节点内同时活跃多个中间缓冲，64MB/桶会在批尾驱逐、下一节点重建（池抖动）；同窗 OFF bench（日志在 `build/profile_on/evidence_t2/`，详见 train.md §13.20）有日志支撑的读数：17:45 窗口（描述符缓存跨批保留）64MB 151.957 ms/图（`off_desckeep_pool64_batch8.log`）、256MB 115.794 ms/图（`off_desckeep_pool256_batch8.log`）；17:42 窗口（描述符缓存旧口径）256MB 129.879、512MB 129.770（`off_pool256_batch8.log` / `off_pool512_batch8.log`）。17:52 窗口的 256/512MB 交替 A/B（256MB 131.9/137.1 vs 512MB 123.1/126.5）当时未落盘、仅命令回显。
+- 影响范围：只影响 AI 计算上下文（训练/推理的 GPU 路径），不改变 RHI 其他调用方；显存驻留会上升（以 512MB 为每桶上限），同机显存紧张时可回落 256 或 64。
+
 ## 待确认清单
 
 当前模块未发现必须跨模块确认的事项。若后端实现与本手册的通用约定不一致，以对应后端实现为准。

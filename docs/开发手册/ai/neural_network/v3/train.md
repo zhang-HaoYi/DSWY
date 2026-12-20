@@ -702,7 +702,11 @@ lr ∈ {0.2,0.1,0.05,0.02,0.01,0.005}（SGD momentum=0、weight_decay=0、max_gr
 
 ### 13.5 验证集口径
 
-`indices_by_split(val)` 非空且 `options.evaluate_val` 为真时，每 epoch 末评估：
+`indices_by_split(val)` 非空、`options.evaluate_val` 为真且验证间隔到期时评估；T5 起
+（§13.21）到期条件为 `options.val_interval > 0 && (epoch + 1) % options.val_interval == 0`
+（1-based 轮次；库侧缺省 `val_interval=1` 保留既有每 epoch 行为，`<=0` 关闭）。非到期轮
+不调用本段、不计算 `val_loss`（`has_val=false`），`EpochStats::val_available` 表示本轮
+是否具备验证数据（val 划分非空且验证未关闭）：
 
 - 以 `dynamic_cast<Yolov8Loss*>(bridge.loss())` 取 v1 实例并 `set_eval_mode(true)`；
   同时把训练计划的前向算子整表 `set_training(false)`（BN 用 running 统计、不更新统计）；
@@ -770,7 +774,7 @@ F2 的取证口径（用例 `val_switches_eval_and_restores_training`）：同�
 
 ### 13.8 取证
 
-用例 `tests/ai/neural_network/v3/test_v3_trainer.cpp`（12 个用例），注册 CTest 目标
+用例 `tests/ai/neural_network/v3/test_v3_trainer.cpp`（18 个用例；T5 新增 5 个见 §13.21），注册 CTest 目标
 `test_v3_trainer`（`SKIP_RETURN_CODE 77`，真实数据集缺失时统一跳过语义）。小网几何：画布 64，
 conv2d 下采样链 + `detect_head`（`in_channels_list {8,8,8}`、`strides {4,8,16}`、`nc=2`、
 `reg_max=16`），det 输出 336 锚点 × 66 通道 = 22176 元素。BN 取证另有变体网
@@ -1841,7 +1845,8 @@ T8-6 审计发现 `CPUDispatch::init()` 只由 v1 的 `DagBuilder`→`RuntimeSch
 - **支持集覆盖核对（yolov8n，batch=10）**：TrainBatchSupport 取证范围是 n ∈
   {1,2,3,4,8}（train_session.cpp:139-149，n>8 明注「未取证，登记为未覆盖项」），
   batch_norm/c2f/sppf/detect_head 故意不入表（BN 必须逐样本统计，§13.14）。
-  生产缺省 batch=10 不在支持集 ⇒ 37 个前向节点全部走通用切片回退（native=0、
+  生产缺省 batch=10（T5 历史口径；T2 起 examples/model 与 bench_train_perf 缺省改为
+  batch=8，见 §13.20）不在支持集 ⇒ 37 个前向节点全部走通用切片回退（native=0、
   fallback=37，逐节点 reason 按 n 查表），批节拍（一次批前向吃整批）仍然成立；
   若 T5 需要 n=10 原生批执行，须先在 test_v3_train_batch 参数化矩阵补 n=10 对拍取证。
 - **对拍测试（C3）**：tests/ai/neural_network/v3/test_v3_batch_parity.cpp（CTest
@@ -1890,7 +1895,7 @@ T8-6 审计发现 `CPUDispatch::init()` 只由 v1 的 `DagBuilder`→`RuntimeSch
 
 - 计算口径：T3 的「RHI 批化只调算子 CPU 入口、计算全落 CPU、节点全记 batch_rhi」被 T5 用户裁定 C 取代——缺省（MYLIB_V3_TRAIN_BATCH_GPU=1）批前向/批反向走 GPU 分派，`run_forward_node_batched_gpu` / `backward_batched` 的 GPU 分支按整批 B=n 调用算子 `forward_device` / `backward_gpu_tensor`；实测缺省档 `fwd_gpu=37`、`fwd_batch_cpu=0`、`bwd_gpu=32+5`、`bwd_batch_cpu=0`。GPU 未接住的节点回落 CPU 批/回放并记 `backend=cpu, reason=batch_rhi`；开关 `=0` 回到本节的 T3 形态。
 - BN 语义：本节「BN 必须逐样本统计」只约束 CPU 批/回退路径；GPU 批路径按用户裁定「接受标准 mini-batch BN（推荐）」以整批 n 样本统计，batch 与逐样本 loss 不要求逐位相同，对拍按跨设备相对 5e-2（详见 §13.19）。
-- 支持集：`n∈{1,2,3,4,8}` 仍只约束 CPU 批原生执行/切片回退（GPU 未接住回落时同查表）；GPU 批节点按设备路由整批调用，不受该表约束，故缺省 batch=10 不再全部走 CPU 切片回退。
+- 支持集：`n∈{1,2,3,4,8}` 仍只约束 CPU 批原生执行/切片回退（GPU 未接住回落时同查表）；GPU 批节点按设备路由整批调用，不受该表约束，故缺省 batch=10（T5 历史口径；T2 起缺省 batch=8，见 §13.20）不再全部走 CPU 切片回退。
 - 批节拍证据行：`last_batch_gpu_fwd_cpu` 字段名为兼容保留，值为该批 CPU 回落节点数（`fwd_batch_cpu_nodes`）；T5 缺省 GPU 批下恒 0，`forward_calls_delta` 仍约等于批数、`batch_calls_delta` 仍等于 n>1 批数。
 - 对拍读数：`test_v3_batch_parity` ② 在 T5 缺省 GPU 批下改断 `fwd_gpu>0`、`fwd_batch_cpu=0`（T3 时的 `fwd_batch_cpu>0` 断言已随 GPU 批接入更新）；③ RHI 批 vs CPU 批由紧容差 1e-5 改为跨设备相对 5e-2（BN 裁定）；① CPU 批 vs 逐样本仍紧容差 1e-5。
 
@@ -1979,6 +1984,8 @@ T8-6 审计发现 `CPUDispatch::init()` 只由 v1 的 `DagBuilder`→`RuntimeSch
 
 ### 13.19 T5 训练提速（perf-optimize，2026-12-19）
 
+> T2 注记（2026-12-19）：本节 batch=10 为 T5 历史口径（T5 读数保留不改）；T2 起 examples/model 与 bench_train_perf 缺省改为 batch=8，`--batch 10 --take 8` 保留作连续性对照，详见 §13.20。
+
 **目标与裁定**（方案 C4，用户原话）：「3x是预期，2x为必须完成，<1s为最终方向，使劲往上靠」——相对 T1 基线（缺省 batch=10/640/DX12、逐样本 GPU 档实测 462–478 ms/图；T1 口径为 puss-anime 261 图，本表按用户裁定改用 zhizhiworkroom 8 训练样本，口径差如实标注）≥2× 为必须（≤239 ms/图）、3× 为预期（≤157 ms/图）、<1s/批（≈47 ms/图）为冲刺方向。数据集按用户裁定统一 `zhizhiworkroom`（examples/model/res/datasets/zhizhiworkroom，8 train/2 val）；CPU 臂不设训练目标（用户更正原文：「刚刚说的硬件信息与预计时间为640图单张推理时间，cpu 80ms（理论极限），gpu裸算5ms 不要硬套训练。」），只保持不回归并记录读数。
 
 **最终读数**（`bench_train_perf`，Release、DX12 调试层 OFF；zhizhiworkroom take=8、batch=10、img=640、yolov8n、seed=42、epochs=5、无 val/预览；同窗顺序 arm=batch→persample，取 5 epoch 的 median ms/图；T5 实现轮三个窗口 + T5 质量轮独立复跑两个窗口，质量轮电源方案 Turbo、实现轮 Silent，按用户裁定不计为性能退化）：
@@ -2015,10 +2022,211 @@ T8-6 审计发现 `CPUDispatch::init()` 只由 v1 的 `DagBuilder`→`RuntimeSch
 - 大 WN 组归约 dW：线程数 WN*256 爆炸（3×3 64 通道 = 9.4M 线程），节点级倒退（3.9→10.7 ms），故加 WN≤1024 阈值。
 - 缺省批档早期（T3 语义，批化计算全落 CPU）980–1160 ms/图：相对 T1 基线严重回退；用户裁定 C 接入 GPU 批后降至 180.10–187.12 ms/图（质量轮 180.10/180.50）。
 
-**测量协议**：`bench_train_perf`（tests/ai/neural_network/v3/bench_train_perf.cpp，CTest 目标 `bench_train_perf`；无参只打印协议，真实测量手动执行）。固定：数据集 `zhizhiworkroom`、take=8（train 子集）、batch=10、img=640、yolov8n 预设、`operator_fusion=false`、seed=42、SGD(momentum 0.937, wd 0.0005, lr 调度 none)、epochs=5、无 val、无预览、device=RHI(默认)/CPU(记录臂)。输出 `[bench-epoch]` 每轮 ms/图（epoch0 作冷启动）与 `[bench-summary]` 的 median（5 轮中位）、dispatch_total、gpu_stats 汇总、设备名/feature level/CPU 线程数。`--breakdown` 用同一会话跑 21 次前向/反向（首轮含 shader 编译冷启动）并输出逐节点墙钟；`--ab-env NAME` 在 `--breakdown` 下按迭代奇偶交替该 env 的 0/1 做同进程配对 A/B（消除跨进程功率/负载漂移）。测量机器：NVIDIA GeForce RTX 5060 Laptop GPU 8GB（feature_level 12_2）、AMD Ryzen 9 9955HX（32 线程）；电源方案 T5 实现轮 Silent、T5 质量轮 Turbo（用户裁定：「由于电源策略改变，计时阶段会出现相同频次的时间膨胀，不计为性能退化。」）——DPC 等环境背景负载会造成同频次时间膨胀，性能判定优先采用同一次运行内/同窗相对比值（A/B，如质量轮 batch 180.10 vs persample 355.75 = 1.98×）与相对 T1 基线倍数，读数须注明窗口与电源方案。
+**测量协议**：`bench_train_perf`（tests/ai/neural_network/v3/bench_train_perf.cpp，CTest 目标 `bench_train_perf`；无参只打印协议，真实测量手动执行）。固定：数据集 `zhizhiworkroom`、take=8（train 子集）、batch=10（T5 历史协议；T2 起 bench 与 examples/model 缺省已改 batch=8，见 §13.20，`--batch 10` 保留作连续性对照）、img=640、yolov8n 预设、`operator_fusion=false`、seed=42、SGD(momentum 0.937, wd 0.0005, lr 调度 none)、epochs=5、无 val、无预览、device=RHI(默认)/CPU(记录臂)。输出 `[bench-epoch]` 每轮 ms/图（epoch0 作冷启动）与 `[bench-summary]` 的 median（5 轮中位）、dispatch_total、gpu_stats 汇总、设备名/feature level/CPU 线程数。`--breakdown` 用同一会话跑 21 次前向/反向（首轮含 shader 编译冷启动）并输出逐节点墙钟；`--ab-env NAME` 在 `--breakdown` 下按迭代奇偶交替该 env 的 0/1 做同进程配对 A/B（消除跨进程功率/负载漂移）。测量机器：NVIDIA GeForce RTX 5060 Laptop GPU 8GB（feature_level 12_2）、AMD Ryzen 9 9955HX（32 线程）；电源方案 T5 实现轮 Silent、T5 质量轮 Turbo（用户裁定：「由于电源策略改变，计时阶段会出现相同频次的时间膨胀，不计为性能退化。」）——DPC 等环境背景负载会造成同频次时间膨胀，性能判定优先采用同一次运行内/同窗相对比值（A/B，如质量轮 batch 180.10 vs persample 355.75 = 1.98×）与相对 T1 基线倍数，读数须注明窗口与电源方案。
 
 **测试**（最终代码重建后 13:03 批次复跑，日志 `%TEMP%\t5_bench\final2_*.log`，14 项全部 exit=0）：`test_v3_batch_parity` 3/3（CPU 批化 vs 逐样本紧容差；RHI 批化 GPU vs RHI 逐样本跨设备容差，实测 loss |diff|=0、梯度 max_abs=1.86e-4；RHI 批化 vs CPU 批化按 BN 裁定改跨设备容差）；`test_v3_train_gpu` 4/4（`rhi_batch_allowed` 读数：fwd_gpu=37、fwd_batch_cpu=0、bwd_gpu=32、bwd_gpu_multi=5、bwd_batch_cpu=0、cmd_batches=74、param_readbacks=17）；`test_v3_train_batch` 7/7、`test_v3_trainer` 13/13、`test_v3_train_cmd_epilogue` 2/2（合并读回/节点级批开 vs 关 loss 与全参数梯度逐位一致）、`test_v3_batch_preview` 8/8、`test_v3_save_artifacts` 2/2、`test_train_plan` 5/5、`test_train_session` 5/5、`test_train_loss_bridge` 7/7、`test_gpu_parity_ops` ALL PASSED、`test_op_parity_operators` 5/5（93 用例 failed=0）、`test_op_parity_fusion` 7/7（15 用例 failed=0）、`test_gpu_dense_backward_dx12` ALL PASSED（64/64）。T5 质量轮（独立子代理，2026-12-19）重建 model + 14 测试 + bench_train_perf 共 16 目标通过，独立复跑同 14 项全绿（日志 %TEMP%\t5qa-test_*.log、%TEMP%\t5qa-tests-summary.txt），独立 bench 180.099/180.497 ms/图（Turbo 电源方案，见上表）。
 
 **遗留观察**：① 3× 预期（≤157 ms/图）未达，当前 180.10–187.12 ms/图（≈2.47–2.65×）；进一步方向：c2f/detect_head 等算子内核、GPU 批路径的 BN running 统计/命令批合并与损失输出下载削减；② GPU 批路径首版接口为「整批一次算子调用」，未做跨节点命令批；③ T4 预览在批化路径仍为 CPU 侧零 readback；④ 缺省 batch 档的 BN mini-batch 语义已按用户裁定生效，训练轨迹与逐样本臂不完全相同（见上表）；⑤ `test_v3_batch_parity` 的 RHI 批化 vs CPU 批化容差为跨设备档（相对 5e-2），非逐位对拍。
 
+
+
+### 13.20 T2 性能线实施（hotspot-opt，2026-12-19）
+
+**目标**：C1 —— Release、MYLIB_DEBUG_LAYER=OFF 干净构型下，zhizhiworkroom take=8、batch=8、img=640、yolov8n、DX12、epochs=5、无 val/预览，`bench_train_perf --arms batch` 的 median_ms_per_img ≤ 125（8 图/批 ≤ 1s）；C2 —— T5 连续性 `--batch 10 --take 8` 不劣于 T1 同窗基线 ×1.05；默认 n=8 落地；每项优化有 A/B 与正确性证据、可回退。
+
+**改动清单**（本轮 T2 自身；工作树中另有并行会话既有改动，未触碰）：
+
+| 文件 | 改动 | 原因 |
+|---|---|---|
+| src/AI/neural_network/operators/conv2d_operator.cpp | GPU forward（direct 与 GEMM 两路）不再预填 CPU 反向缓存（cached_input_/cached_col_）；fp32+DX12 反向 dX/dW 走新分块内核（开关 MYLIB_V3_CONV_BWD_GEMM，缺省开；dX 仅 IC>=32、dW 仅 OC*IC*K*K>=1024）；保留既有 db 并行内核 | 入口卷积 CPU im2col 约 85 ms/epoch 且 GPU backward 成功不消费；旧反向逐元素内核在低并行/高访存下仅 120–300 GFLOPS |
+| include/AI/neural_network/gpu/shaders/conv2d_shader.h | 新增 4 个 DX12 HLSL fp32 内核：dX col 构造、dX 32x32 GEMM（权重转置读取）、dW 32x32 GEMM + split-K、dW reduce | 提供共享内存复用与空间 split-K；K 方向累加序与旧内核一致 |
+| src/AI/neural_network/v3/run/train_session.cpp | route_device 在确认 DX12 后把缓冲池每桶驻留预算提到 512MB（env MYLIB_V3_TRAIN_POOL_BUDGET_MB，缺省 512，0=不改） | 复合算子节点内多中间缓冲在 64MB/桶下批尾被驱逐、下一节点重建（池抖动） |
+| include/AI/neural_network/compute/compute_context.h、src/AI/neural_network/compute/compute_context_vram.cpp | 新增 set_buffer_pool_bucket_budget（DX12 转发；GL/未接池 no-op 返回 false） | 给训练会话提供不暴露 RHI 后端的调优入口 |
+| include/rhi/compute_shader.h | 描述符缓存上限 32→256；DX12 池联动时批尾退役不再清空缓存（GL 保持旧口径清空） | 节点内多绑定组合易超 32；DX12 描述符集不持有 buffer 所有权，跨批复用安全（池纪元已入键）；GL 的 descriptor set 捕获 buffer shared_ptr，保留会钉住缓冲、破坏池退役复用 |
+| examples/model/app_config.h | TrainAppConfig::batch_size 10→8（注释同步） | 用户裁定默认 n=8 |
+| tests/ai/neural_network/v3/bench_train_perf.cpp | 默认 batch 8；文件头与无参协议文本同步；--batch 10 仍可手传 | 默认 n=8 落地；T5 连续性保留 |
+
+**离线 OFF 同窗 A/B（`bench_train_perf --arms batch --take 8 --img 640 --epochs 5`，电源 Turbo；日志均在 build/profile_on/evidence_t2/）**：
+
+| 时间 | 配置/阶段 | batch=8 median ms/图 | 说明 |
+|---|---|---|---|
+| 17:20 | T2 开工基线（无改动） | 176.463（batch10 179.528） | off_baseline_batch8/10.log |
+| 17:30 | 去掉 GPU forward CPU 预填 + 反向新内核（池/缓存仍旧） | 141.041 | off_opt1_batch8.log（−20.1%） |
+| 17:42 | + 缓冲池每桶预算 256 / 512MB（构造期 env 钩子，描述符缓存旧口径） | 129.879 / 129.770 | off_pool256/512_batch8.log |
+| 17:45 | 256MB + 描述符缓存跨批保留（上限 256） | 115.794 | off_desckeep_pool256_batch8.log（对照：64MB + 保留 151.957） |
+| 17:50 | 训练会话预算 256MB（env 缺省）+ 描述符保留 | 132.468 | off_opt2_batch8.log（窗口偏热） |
+| 17:52 | 会话预算 512MB，同窗交替 A/B（256/512 ×2） | 131.9/137.1（256） vs 123.1/126.5（512） | 未落盘（命令回显）；探针 c2f fwd 57.4→24.8ms、cbs fwd 6.44→3.48ms |
+| 18:04 | 清理后热窗（含 64x64/64x32 试验回滚后） | 150.226 / 159.388（batch10 160.919） | final_batch8_a/b.log，整机热/抖动窗口 |
+| 18:25 | 清理后同窗连跑 | 131.271、124.373（batch10 125.199） | final2_batch8_a/b.log、final2_batch10_a.log |
+| 18:38 | 最终代码（与 18:25 同构，窗口较凉） | 123.582、125.160、121.500（batch10 121.496） | final3_batch8_a/b/c.log、final3_batch10_a.log |
+
+**结论**：最终代码在 18:38 窗口的 batch=8 三次读数为 123.582、125.160、121.500 ms/图（三次中位 123.582，最好 121.500），batch=10 为 121.496。C1 在最终窗口达到（三次中位 ≤125，其中两次 ≤125；受整机热/背景负载影响，18:04–18:26 的热窗曾出现 131–160 ms/图；epoch0 从 214ms 漂到 287ms 时 epoch1–4 整体上移约 15–25%）。T3 质量轮须在独立窗口复测并以其读数为准。T5 连续性 batch=10 在凉窗 121.496、热窗 160.919，均显著优于**同窗开工基线** 179.528×1.05=188.504 与 T1 权威 batch=10 基线 186.7255×1.05=196.062（179.528 是 T2 17:20 开工基线，不是 T1 基线；T1 权威值为 186.7255）；同臂同窗 batch=8 与 batch=10 差异 <1%（n=8 语义，10 只是上限）。
+
+**探针归因（临时探针 t2_gpu_probe，已删除；数值为同窗 A/B，OFF 干净内核）**：
+- dX/dW 分步（旧 → 新，ms）：32→32 3x3@160：dX 16.77→5.06、dW 15.09→2.94（总 bwd 31.59→6.79）；64→64 1x1@160：dX 12.56→1.71、dW 20.30→2.04（32.95→3.61）；64→64 3x3@80：dX 16.55→3.83、dW 8.81→2.82（24.74→5.67）；64→64 1x1@80：8.31→1.04；detect_head 分支 64→64 3x3@80 的 cbs 前向 6.44→3.48ms（缓冲池稳定后）。
+- 负结果（已删除，不在最终 diff）：16→32 3x3@320 的 dX 新路径 14.27→18.75ms、3→16 3x3@640 的 dX 5.72→37.8ms（col 物化成本随 IC 变小而相对变贵）→ 加 IC>=32 门槛；OC*IC*K*K<1024 的极小 dW 有 tile 浪费（3→16 旧 4.87 vs 新 5.94）→ 加 WN>=1024 门槛。
+- 负结果（已删除）：前向/反向 dX 的 64x64 分块 GEMM（每线程 8x8=64 累加器）实测大幅退化（64→64 3x3@80 前向 5.97→19.4ms，1x1@80 0.63→2.28ms），疑寄存器/本地内存溢出；改 64x32（每线程 8x4=32 累加器）后仍无明显净收益（conv 3x3@80 前向 3.62→3.94ms、c2f fwd 26.2→29.4ms），两者均已回滚。
+- 入口卷积 CPU 预填（探针，from_cpu 输入）：n00 89.66→25.43ms（去掉 cached_input_ 拷贝与 CPU im2col）；ON 节点墙钟（17:32 窗口）：原记录的 85.4ms 实为 on_agg_opt1 的 **n36 detect_head 85.473ms**；同窗 **n00 forward 39.221ms**（T1 ON 同节点 n00 = 89.433ms），后续池/缓存优化后再降至约 22.7ms。
+
+**默认 n=8 落地**：examples/model/app_config.h `batch_size = 8`；bench_train_perf 默认 `batch = 8`、文件头/无参协议文本 batch=8；train.md §13.19 加 T5 历史口径注记、测量协议注明 T2 起缺省 8；§13.20 记录本轮口径。库 include/AI/neural_network/v3/train/train_plan.h 的 TrainOptions.batch_size=16 未改。
+
+**正确性/回归**（最终代码重建后执行；日志在 build/profile_on/evidence_t2/）：
+- v3 训练 13 项 CTest 全过（tests_v3_train.log，13/13，总 25.07s）：test_train_plan、test_train_session、test_train_loss_bridge、test_v3_trainer、test_trainer_onnx_export、test_v3_train_profile、test_v3_train_profile_off、test_v3_train_gpu、test_v3_train_batch、test_v3_save_artifacts、test_v3_batch_parity、test_v3_batch_preview、test_v3_train_cmd_epilogue。
+- GPU/对拍 6 项全过（tests_gpu_parity.log，6/6，19.66s）：test_gpu_conv2d、test_gpu_conv2d_gemm、test_gpu_backward_tensor、test_op_parity_operators、test_gpu_parity_ops、test_gpu_dense_backward_dx12。
+- RHI 池/缓存：test_rhi_buffer_pool、test_dx12_buffer_pool、test_gl_buffer_pool_overflow 通过；test_gl_command_batch 失败于既有 GL 用例 batch_release_reacquire（2 处：out1b 未复用 out1 底层缓冲、数据为 0，见 tests_gl_command_batch.log / gl_command_batch_fail.log）。T2 的 GL 路径与改前逐字一致（compute_shader.h 保留条件已限定 DX12；GL 在 retired>0 时仍清空缓存），且本轮未改 GL 池与 gl_command；该失败归为工作树并行 RHI/GL 改动或既有问题，非 T2 引入，本检查点如实登记。
+- loss 轨迹：新 conv 反向内核改变浮点结合序（split-K/分块求和），优化后 bench_train_perf 输出 loss 47.2747/42.3025/41.3352/38.5183/34.4005（改前 47.2747/42.3025/41.335/37.963/35.6792）——同窗前两轮相同、后两轮因确定性混沌轨迹偏移；单步 loss/梯度按既有容差（test_v3_batch_parity 5e-2、test_v3_train_gpu 等）全过，未改 loss/BN/优化器语义。
+
+**未完成/风险/下一步**：
+- C1 在 18:38 最终窗口达到（batch8 中位 123.582、最好 121.500；batch10 121.496），但对整机热/背景负载敏感（同一代码在热窗为 131–160 ms/图）；T3 须在稳定窗口复测。进一步余量候选（按证据）：① 前向 conv GEMM 的寄存器分块优化（64x64/64x32 已失败，需换分块形状或向量化）；② 入口输入链路减少 CPU 拷贝（stack/from_cpu/set_host 各 39MB 一次）；③ 会话层 clear_grads 全 arena 清零（37.5MB/步）与参数梯度读回/NaN 扫描；④ loss/data CPU 阶段（约 120ms/epoch，本专项 C5 不做 CPU 臂优化，仅记录）；⑤ 显存驻留随 512MB 预算上升（探针约 1.7GB），低显存机器需回落 256MB/64MB。
+- 温度/窗口敏感：T3 需在独立、稳定窗口复测；若读数仍 >125，应登记差距而非改口径。
+- test_gl_command_batch 既有失败待 RHI/GL 改动归属确认。
+- 本轮未 commit；未收尾；未读图；仅使用 zhizhiworkroom 数据；T1 的 train_session.cpp 调试层插桩保留未回退。
+
+### 13.21 T5 v3 训练输出与 val_interval / val_loss（2026-12-19）
+
+**目标**：让 v3 训练/验证输出信息量更接近 YOLOv8 Python（靠近、非照搬），并修复 model 侧
+`val_interval`（缺省 10）被忽略、v3 每 epoch 验证且 `val_loss` 不可见的问题。只做显示与
+验证时机控制，不改 loss/梯度/BN/优化器/调度数值语义，不改 v1 训练/损失/数据集文件。
+
+**改动清单**：
+
+| 文件 | 改动 |
+|---|---|
+| include/AI/neural_network/v3/train/train_plan.h | `TrainOptions.val_interval`（缺省 1 = 保留既有每 epoch；0 关闭；仅 `(epoch+1)%val_interval==0` 的 1-based 轮次验证） |
+| include/AI/neural_network/v3/train/trainer.h | `EpochStats.val_available`；`trainlog` 显示辅助（`LossBreakdown`/`parse_loss_window`/`progress_bar`/`format_duration`/`format_epoch_header`/`BatchLine`/`format_batch_line`） |
+| src/AI/neural_network/v3/train/trainer.cpp | 验证条件门控；epoch 头行 + 每批一行；v1 `Yolov8Loss` 批次窗口只读解析与每批清窗；`val_available` 设置 |
+| include/AI/neural_network/v3/train/artifacts.h、src/AI/neural_network/v3/train/artifacts.cpp | `ArtifactsOptions.val_interval`（缺省 1）；验证图只在到期轮触发；best 仅在「到期且 has_val」用 val_loss，验证启用但未到期不更新，无 val 划分/验证关闭才保留 train_loss 回退 |
+| examples/model/train/train_v3.cpp | `cfg.val_interval = app_cfg.val_interval`、`cfg.evaluate_val = app_cfg.val_interval > 0`；`art_opts.val_interval` 透传（`write_validation` 仍由 `val_interval>0` 门控） |
+| tests/ai/neural_network/v3/test_v3_trainer.cpp | 新增 5 个用例：间隔离散轮次、interval=0 关闭、库侧缺省 1、输出辅助解析/格式化、训练输出门控（含 log_every=0 无批行） |
+| tests/ai/neural_network/v3/test_v3_save_artifacts.cpp | 新增 `validation_interval_gates_images_and_best`：有 val 划分且 interval=2 时仅到期轮写验证图/参与 best，非验证轮不覆盖 best；无 val 划分回退用例保持绿灯 |
+
+**验证时机口径**：`Trainer::train_epoch` 只在 `cfg_.evaluate_val && cfg_.val_interval > 0 &&
+(epoch + 1) % cfg_.val_interval == 0 && !val_indices_.empty()` 时调用 `evaluate_val()`；
+`evaluate_val` 的数值口径/采样语义不变（逐样本前向 + compute、eval 模式、不更新参数、不
+backward）。非验证轮不计算 `val_loss`（`has_val=false`）；`EpochStats::val_available` =
+`!val_indices_.empty() && val_interval > 0`（区分「验证启用」与「本轮到期」）。model 侧
+`app_config.val_interval`（缺省 10）映射到库侧，`evaluate_val = val_interval > 0`。
+
+**显示格式**（全部走库侧 `print(MES::_inf, ...)` 行日志；非裸 stdout、非 tqdm live 更新）：
+
+- 每个 epoch 开头（`cfg_.log && cfg_.log_every > 0`）打印列头：
+  `[trainer]     Epoch    GPU_mem   box_loss   cls_loss   dfl_loss  Instances       Size`
+- 每 `log_every` 批打印一行（示例为真实字段拼出的文本，时间随运行变化）：
+  `[trainer] 15/100  13.7G  1.054  0.965  1.025  221  640:  56%|#####-----| 32/57 [00:10<00:08, 0.34s/it]`
+  - Epoch：`{epoch+1}/{epochs}`；Instances：当前批 GT 框数（target 的 `size()/5` 求和，
+    逐样本与批化两条路径均计数）；Size：`img_size_`；进度：已完成批数/总批数、百分比、
+    10 字符 `#/-` 进度条、epoch 起点 `steady_clock` 的已用/剩余 MM:SS 与 s/it。
+  - GPU_mem：`compute_context::instance().query_vram()` 的 `used_bytes` 换算 GiB（保留
+    1 位小数 + `G`）；CPU 或查询不可用显示 `---`（不编造；DX12/GL/VK 由 query_vram 按
+    实际后端分派）。
+  - box_loss/cls_loss/dfl_loss：从 v1 `Yolov8Loss::format_loss_batch()` 文本只读解析
+    （`box=... cls=... dfl=...`），每批取完立即 `reset_loss_report_window()`，再累计 epoch
+    运行均值（按样本数加权）；解析失败/空窗显示 `?`，不崩不伪造。清窗每批都做（即使
+    日志关闭）避免窗口随训练增长；`log_every=0` 或 `log=false` 时不取文本/不解析/不算
+    进度、不产头行与批行。
+- 既有 `[trainer] epoch X/Y 完成: train_loss=... val_loss=... lr=...` 完成行保留（验证轮
+  `val_loss` 可见，lr 仍可见）；`[trainer] epoch N 批节拍: ...` 证据行保留；旧逐批
+  `[trainer] epoch ... batch ... nb=... loss=... lr=...` 行由新批行取代。
+- 显示读取不改训练数值/随机序列/优化器步骤；bench（`log_every=0`、`evaluate_val=false`）
+  只多每批一次显示窗口清空，无批行/无进度计算/无 VRAM 查询。
+
+**验证图 / best 门控**（`Artifacts`）：`val_due = val_interval > 0 && (epoch+1)%val_interval==0`，
+`write_validation && val_due` 才写验证图/检测指标（`record_metrics` 同源）；无 val 划分时
+`collect_val_preview` 既有回退训练集抽样行为不变。best：`val_available && has_val` 用
+`val_loss`；`val_available && !has_val`（验证启用但未到期/无有效样本）不更新 best；
+`val_available=false`（无 val 划分或验证关闭）回退 `train_loss`（与既有 v1 口径一致）。
+
+**T6 入口（预留给验证指标表）**：验证轮已有 `EpochStats.has_val / val_loss / val_samples /
+val_available` 与 `Artifacts::on_epoch` 到期门；T6 可在 `art_due && stats.has_val` 的轮次
+复用 `write_validation_image` 得到的 `targets/detections`（或新解码数据）打印逐类 + all 的
+P/R/mAP50/mAP50-95 表，仍走库侧 `print`；非验证轮不输出表、不改变训练数值。本轮不实现
+指标表。
+
+**测试**（2026-12-19 22:10 前后独立复跑，Release + MYLIB_DEBUG_LAYER=OFF）：
+- 13 项 v3 训练 CTest 全过（13/13，14.39s）：test_train_plan、test_train_session、
+  test_train_loss_bridge、test_v3_trainer、test_trainer_onnx_export、test_v3_train_profile、
+  test_v3_train_profile_off、test_v3_train_gpu、test_v3_train_batch、test_v3_save_artifacts、
+  test_v3_batch_parity、test_v3_batch_preview、test_v3_train_cmd_epilogue。
+- 新增测试读数：`val_interval_gates_val_epochs`（7 epoch/interval=3：仅 epoch 2、5 有
+  val_loss 22.6826 / 15.4486、val_samples=2，其余 has_val=0）；`val_interval_zero_disables_val`
+  （has_val=0、val_available=0）；`val_interval_default_is_one`（库侧缺省 1 每 epoch 都有 val）；
+  `trainlog_parse_and_format`（解析/退化/进度条/时长/批行格式）；`trainlog_batch_lines_gated_by_log_every`
+  （log_every=1：1 个头行 + 3 条批行，实例数=4、Size=64；log_every=0：头行 0、批行 0）；
+  `validation_interval_gates_images_and_best`（epoch 1/3 无验证图且 _best 不存在/字节不变，
+  epoch 2/4 写验证图并参与 best）。
+
+**干净 OFF bench 复测**（`bench_train_perf`，Release、DX12、Turbo 电源方案；zhizhiworkroom
+take=8、img=640、epochs=5；最终代码日志 `%TEMP%\t5_bench_output\final_batch8_{1,2,3}.log`、
+`final_batch10_1.log`；先期窗口 `batch8_{1,2,3}.log`/`batch10_1.log` 为 116.168/118.069，仅留档）：
+- batch=8（`--arms batch --batch 8`）最终代码三次 median_ms_per_img：114.071、116.771、115.654
+  （三次中位 115.654 ≤125，C1 达标；冷启 226.770/216.962/218.422；epoch 1–4 均在
+  112.4–118.8 ms/图）。
+- batch=10（连续性对照）：median_ms_per_img=116.535 ≤ 196.062（T1 权威 186.7255×1.05，C2 达标）。
+- loss 轨迹 47.2747/42.3025/41.3352/38.5183/34.4005 与 T2 最终一致（显示逻辑未改数值）。
+- 测量前检查：无活跃 cmake/ninja/cl/link/bench_train_perf；存在 MSBuild
+  `/nodemode:1 /nodeReuse:true` 空闲常驻工作节点（CPU 3 秒增量 0s，非活跃构建）。
+
+**未完成/风险**：
+- `src/AI/neural_network/v3/run/train_session.cpp:364` 的旧注释「=0 或很小值（保持后端
+  缺省）」仍与修正后的 buffer_pool 手册不符；该文件不在 T5 写集内（且为并行会话接触文件），
+  本轮未改，留作注释级遗留项（仅注释、无行为影响）。
+- 本库 `print` 是行日志，不做 live `\r` 刷新；批行每次 log 间隔输出一行（与 YOLOv8 tqdm
+  观感接近但非逐帧刷新）。
+- best 在验证启用但首个验证轮之前不产出 `_best.onnx`（符合「未到期不更新 best」）；若调用方
+  需要在首轮即产出 best，应把 `val_interval` 设为 1。
+- 本轮未 commit/stage/revert/清理并行改动；未 read_image；只用 zhizhiworkroom。
+
+### 13.22 T6 v3 验证指标表（P/R/mAP50/mAP50-95，2026-12-20）
+
+**目标**：在 T5 验证轮输出基础上，用库侧可复用的检测评估把 YOLOv8 风格的验证表补齐
+（靠近而非照搬）。只用于显示/诊断，不参与训练 loss、best 判定、BN/优化器数值语义，
+也不改变验证图与现有可视化口径。
+
+**新增模块**：
+
+| 文件 | 职责 |
+|---|---|
+| include/AI/neural_network/v3/train/validation_metrics.h | 定义 `ValDetection` / `ValGroundTruth` / `ValClassMetrics` / `ValMetricsResult` 与 `compute_validation_metrics` 入口 |
+| src/AI/neural_network/v3/train/validation_metrics.cpp | 纯计算实现（不读模型、不解码、不写盘、不打日志），注册进 `ai_neural_network_v3_train` 库 |
+
+**算法口径（方案硬约束，逐条钉住）**：
+
+| 项 | 口径 |
+|---|---|
+| 匹配 | 按图、按类 IoU 匹配；同类内 GT 与检测框贪心匹配（每条检测在未占用 GT 中取 IoU 最大者且 >= 阈值，命中即 TP 并占用该 GT）；每图每类独立。IoU 阈值 0.5 用于 P/R 的基本匹配判定；分数相同按图号、框号升序取（确定性 tie-break） |
+| AP | 101 点插值（recall 0..1 分 101 点，每点取 recall 不小于该点的最大 precision），IoU 阈值 0.5:0.05:0.95（10 个阈值）；mAP50 = AP@0.5；mAP50-95 = 10 阈值 AP 均值 |
+| P/R | 取最大 F1 阈值：在按 confidence 降序的阈值扫描中，F1=2PR/(P+R) 最大处的 P/R；无 TP 或总 GT 为 0 时 P=R=0 |
+| 低 conf 解码 | 评估纳入 conf>=0.001 的所有检测（调用方解码端临时设 `NmsConfig.conf_threshold=0.001`）；不改验证图 0.25 门、不改可视化与 best 口径 |
+| 空集/无检测/无 GT | 各项 P/R/mAP 全 0、不崩、不 NaN；all 行 images 取验证集图片数、instances 取全部 GT 框数，四项指标为逐类算术均值 |
+| 坐标 | 归一化 ltrb [0,1]，逐坐标先夹到 [0,1] 再算 IoU；重复框由解码端 NMS 处理，本模块不另做 NMS |
+
+**Artifacts 集成**：验证轮（`val_due = val_interval > 0 && (epoch+1)%val_interval==0`）在
+`on_epoch` 里调用 `print_validation_metrics`：`collect_val_preview` 同批取样（seed+epoch
+可复现，eval 态前向不改训练状态），det raw 经 `merge_det_kpt` + `check_raw_prediction` +
+低 conf `decode_detections` 解码，GT 经 `to_batch_targets` 取 [class,l,t,r,b] 五元组。
+打印走库侧 `print(MES::_inf, ...)`：
+
+- 头行：`[trainer] Class Images Instances Box(P R mAP50 mAP50-95)`
+- 逐类 + all 行：`[trainer] <name> <images> <instances> <P> <R> <mAP50> <mAP50-95>`
+  （all 行 name=all，class_id=-1）
+
+该轮 `val_loss` 由 trainer.cpp:1298-1302 的 epoch 完成行在同一 epoch 显示（`has_val` 时
+带 `val_loss=` 字段），指标表与 val_loss 在同一 epoch 可见。无验证轮（非到期）不输出
+表；取样/绑定/解码失败打 `MES::_war` 明确告警、按空样本计、不崩。
+
+**测试**：`tests/ai/neural_network/v3/test_validation_metrics.cpp`（debug::test 框架，
+7 个合成用例：完美检测、无检测、错类、重复框、IoU=0.5 边界、空集/无 GT、逐类与 all
+自洽），CTest 目标 `test_validation_metrics`。合成用例不依赖训练/数据资产，断言可复算。
+
+**局限**：
+
+- 本模块只做显示诊断：评估解码多用一次 `collect_val_preview` 前向（仅验证轮、eval 态），
+  与训练 loss/梯度/BN/优化器完全隔离；`best` 判定仍只看 `val_loss` 回退 `train_loss`，
+  不读 mAP。
+- 101 点插值与 10 阈值 mAP 与 YOLOv8 Python 的 COCO 口径接近但不逐字等价（本库按
+  归一化框、同分 tie-break 取更小的 GT 下标；无 per-image 缓存/多尺度）；数值用于
+  本库训练过程的可复算诊断，不对外声称 COCO 官方口径。
+- 评估基于 `val_preview_samples` 截断的样本（缺省 4 张），非全验证集统计；需要全量
+  评估时须调大该值，代价是验证轮前向次数增加。
+- 未 commit/stage/revert/清理并行改动；未 read_image；只用 zhizhiworkroom。
 

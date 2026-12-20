@@ -204,6 +204,9 @@ GPU 前向两个实现：`forward_gpu_impl` 走 [../gpu/shaders/conv2d_shader.md
 
 `backward_gpu_tensor` 是 3 步 dispatch：`k_conv2d_backward_input` → `k_conv2d_backward_weight` → `k_conv2d_backward_bias`，dX 全程不出 GPU。参数梯度写 `gpu_pending_dw_` / `gpu_pending_db_` scratch，批尾由 `flush_param_grads_to_parameters` 或 `collect_pending_param_grads` + `finish_pending_param_grads` 读回累加，失败或回退前 `clear_pending_param_grads` 丢弃防双重累加。
 
+T2（2026-12-19）：fp32 + DX12 的反向 dX/dW 走新的分块 GEMM 内核（环境变量 `MYLIB_V3_CONV_BWD_GEMM`，缺省开；`0` 回退旧逐元素/组归约内核）。dX 为 `col_dy` 构造 + 32x32 分块 GEMM（权重按原生 `[OC][IC][K][K]` 转置读取），仅 `IC >= 32` 时启用；dW 为 32x32 分块 GEMM + 空间 split-K（partial 缓冲 + reduce 按 split 升序求和），仅 `OC*IC*K*K >= 1024` 时启用；不满足门槛的组合与 fp16/GL 保持旧内核。db 仍走既有并行内核（`MYLIB_V3_CONV_BWD_PARALLEL`）。新内核 K 方向累加序与旧内核一致，但分方向不同：dX 沿 `oc->ky->kx` 升序（`col_dy` 行序 OC*K*K，GEMM 沿 K 维）；dW 沿 `b->oh->ow` 升序（空间 split 后由 reduce 按 split 升序合并）；跨 split 合并会带来既有容差内差异。
+GPU forward（direct 与 GEMM 两路）不再预填 CPU 反向缓存（`cached_input_`/`cached_col_`）：旧实现会在入口卷积上传后立即做一次 CPU im2col（640 图实测约 85 ms/epoch），而 GPU backward 成功时不消费该缓存。改为一律清空，只有真正回退 CPU backward 时才由 `sync_cpu_backward_cache_from_gpu` 下载重建。
+
 `ensure_params_on_gpu(layout, dtype)` 按 `gamma` 式版本判脏：版本、尺寸、布局、存储精度都未变时零重传；optimizer step 触发 `Parameter::version` 递增后下一前向重传一次。dtype 跟链路精度（fp16 轨缓存 packed half，主权重仍 fp32）。权重被绕过 `Parameter::dec_inplace` 直接改写后必须调 `invalidate_gpu_param_cache()`。
 
 `sync_cpu_backward_cache_from_gpu` 从 GPU 输入缓存下载并 `build_cached_col_` 重建 im2col 列缓存，供回退 CPU backward 使用。

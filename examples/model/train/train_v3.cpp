@@ -149,6 +149,9 @@ v3train::TrainOptions map_train_options(const TrainAppConfig& app_cfg,
     cfg.checkpoint_dir = out_dir;
     cfg.log = true;
     cfg.evaluate_val = app_cfg.val_interval > 0;
+    // T5：v1 语义的验证间隔（app_config.val_interval 缺省 10）显式映射到库侧；
+    // evaluate_val 仍是总开关，val_interval<=0 时两者同时关闭验证。
+    cfg.val_interval = app_cfg.val_interval;
     // T4 批次预览：与 v1 同款链路——菜单项16 只翻转 app_cfg.vis_enabled，v1 在
     // examples/model/train/train_common.cpp:61-62 消费，v3 在本函数消费（同一字段
     // 同时作用两个引擎）。缺省值同 v1 dag_trainer.h:82-83（库侧 false/1，这里按
@@ -293,6 +296,8 @@ void run_training_v3(TrainAppConfig& app_cfg) {
     // 验证图开关与 v1 同门（v1 由 val_interval>0 控制 val 可视化）；
     // visualization/ 主开关接可视化总开关（v1 vis_cfg.enabled 同义），曲线缺省全开
     art_opts.write_validation = app_cfg.val_interval > 0;
+    // T5：验证图/指标只在验证轮触发（与库侧 Trainer 的 val_interval 同源）
+    art_opts.val_interval = app_cfg.val_interval;
     art_opts.write_visualization = app_cfg.vis_enabled;
     v3train::Artifacts artifacts(art_opts, eopts);
 

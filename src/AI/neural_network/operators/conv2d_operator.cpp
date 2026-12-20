@@ -58,6 +58,13 @@ inline bool conv_gemm8_enabled() {
     const char* e = std::getenv("MYLIB_V3_CONV_GEMM8");
     return e != nullptr && e[0] == '1' && e[1] == '\0';
 }
+// T2：conv2d GPU 反向（fp32 + DX12）新分块内核开关（MYLIB_V3_CONV_BWD_GEMM，缺省开；
+// "0" 回退旧逐元素/组归约内核，供同窗 A/B 与回退）。仅影响反向 dX 与 dW；db 仍走
+// 既有并行内核。
+inline bool conv_bwd_gemm_enabled() {
+    const char* e = std::getenv("MYLIB_V3_CONV_BWD_GEMM");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
 
 // 从配置读取整数结构参数（支持 int / double），缺失返回默认值
 size_t get_uint_param(const OperatorConfig& config, const std::string& key, size_t default_val) {
@@ -1159,31 +1166,15 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_impl(
     out.set_shape({B, static_cast<size_t>(OC), static_cast<size_t>(OH), static_cast<size_t>(OW)});
 
     // ── 最少传输：GPU forward 零下载 ──
-    // CPU 反向缓存（cached_input_/cached_col_）仅在「不下载即可获得」时填充：
-    //   - from_cpu：run_gpu_forward 在 upload 前已把 CPU 数据存入 gpu_input_cache_
-    //     的 host_data（天然有 CPU 镜像），此处直接拷贝，免费、不下载。
-    //   - from_gpu：前层 GPU 共享，无 host 镜像，本轮不填 cached_input_（保持空），
-    //     GPU backward 直接复用 gpu_input_cache_（零重传）；仅当真正回退 CPU backward
-    //     时才由 sync_cpu_backward_cache_from_gpu() 下载一次重建。
-    if (input.has_host()) {
-        cached_input_ = Tensor({B, (size_t)IC, (size_t)H, (size_t)W});
-        const size_t n_in = std::min(cached_input_.size(), input.host_data().size());
-        std::copy(input.host_data().begin(),
-                  input.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
-                  cached_input_.data());
-        // 补齐 CPU backward 需要 im2col 列缓存（越界防护见 build_cached_col_）
-        // P2-D：GPU 填充点同样置精度标记（build_cached_col_ 据此决定是否转 half），
-        // 否则 cache_half_ 会残留上一轮填充的陈旧值（C1 门控须每填充点重置）。
-        cache_half_ = p2d_half_storage();
-        if (!cache_half_) cached_col_words_.clear();
-        build_cached_col_();
-    } else {
-        // 无 CPU 镜像：清空 CPU 反向缓存，防止上轮陈旧数据污染本轮回退/反向
-        cached_input_ = Tensor();
-        cached_col_.clear();
-        cached_col_words_.clear();   // P2-D：无输入亦清 half 字，防陈旧
-        cache_half_ = false;
-    }
+    // T2：GPU forward 不再预填 CPU 反向缓存（cached_input_/cached_col_）。
+    // 旧 from_cpu 路径会在入口卷积上传后立刻做一次 CPU im2col（cached_col_），
+    // 实测 640x640 入口卷积这一步约 85 ms/epoch，而 GPU backward 成功时这份缓存
+    // 完全不被使用。改为一律清空 CPU 反向缓存；只有真正回退 CPU backward 时才由
+    // sync_cpu_backward_cache_from_gpu() 下载一次并重建 col（惰性路径）。
+    cached_input_ = Tensor();
+    cached_col_.clear();
+    cached_col_words_.clear();
+    cache_half_ = false;
 
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
 }
@@ -1388,7 +1379,7 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
                 ? static_cast<uint32_t>(((OC + 31) / 32) * 8)
                 : static_cast<uint32_t>(OC);
             const uint32_t gemm_gy = tiled32
-                ? static_cast<uint32_t>(((tile_count + 31) / 32) * 8)
+                ? static_cast<uint32_t>(((static_cast<int>(tile_count) + 31) / 32) * 8)
                 : static_cast<uint32_t>(tile_count);
             auto dr = disp->dispatch_global(gemm_gx, gemm_gy, 1);
             if (!dr.success) {
@@ -1409,22 +1400,11 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
     out.set_shape({B, static_cast<size_t>(OC), static_cast<size_t>(OH), static_cast<size_t>(OW)});
 
     // ── 最少传输：GPU forward 零下载 ──
-    if (input.has_host()) {
-        cached_input_ = Tensor({B, static_cast<size_t>(IC), static_cast<size_t>(H), static_cast<size_t>(W)});
-        const size_t n_in = std::min(cached_input_.size(), input.host_data().size());
-        std::copy(input.host_data().begin(),
-                  input.host_data().begin() + static_cast<std::ptrdiff_t>(n_in),
-                  cached_input_.data());
-        // P2-D：GPU 填充点同样置精度标记（防 cache_half_ 残留上轮陈旧值，C1 门控）
-        cache_half_ = p2d_half_storage();
-        if (!cache_half_) cached_col_words_.clear();
-        build_cached_col_();
-    } else {
-        cached_input_ = Tensor();
-        cached_col_.clear();
-        cached_col_words_.clear();   // P2-D：无输入亦清 half 字，防陈旧
-        cache_half_ = false;
-    }
+    // T2：与 direct 路径一致，GPU forward 不预填 CPU 反向缓存（懒加载到真回退点）。
+    cached_input_ = Tensor();
+    cached_col_.clear();
+    cached_col_words_.clear();
+    cache_half_ = false;
 
     return mylib::result<gpu::GpuTensor>::success(std::move(out));
 }
@@ -1666,6 +1646,17 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
 
     auto* disp = ctx.dispatcher();
     size_t grad_input_elements = B * IC * H * W;
+    // T2：fp32 + DX12 走新的分块 GEMM 反向（col_dy + tiled GEMM；dW 走 split-K 分块）；
+    // 其他组合（fp16 / GL）保持旧内核不变。环境变量可回退（缺省开）。
+    const bool use_gemm_bwd = (grad_output.dtype() == gpu::GpuDType::fp32) &&
+                              (ctx.backend() == rhi::backend_type::directx12) &&
+                              conv_bwd_gemm_enabled();
+    // 探针同窗 A/B 结论：dX 的 col 物化成本随 IC 变小而相对变贵，IC<32 时旧逐元素内核更快
+    // （如 3→16@640 旧 5.7 ms vs 新 37.8 ms；16→32@320 旧 14.3 vs 新 18.7）；
+    // dW 的 32x32 分块对极小输出（OC*KK<1024）有 tile 浪费，旧组归约更快（3→16@640 旧 4.9 vs 新 5.9）。
+    const bool use_dx_gemm = use_gemm_bwd && IC >= 32;
+    const bool use_dw_gemm = use_gemm_bwd &&
+                             (static_cast<std::size_t>(OC) * static_cast<std::size_t>(KK) >= 1024u);
 
     // Step 1: grad_input（dx = W^T * dy，融合 col2im）
     // P2：dx 存储随 dy（与反向着色器变体同轴）
@@ -1676,44 +1667,160 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             mylib::error_code::internal_error, "backward grad_input 分配失败");
     }
 
-    rhi::compute_shader_config cfg1;
-    {
-        const auto pick = gpu::shaders::pick_shader(
-            gpu::shaders::k_conv2d_backward_input_glsl,
-            gpu::shaders::k_conv2d_backward_input_fp16_glsl,
-            gpu::shaders::k_conv2d_backward_input_hlsl,
-            gpu::shaders::k_conv2d_backward_input_fp16_hlsl,
-            "conv2d_backward_input",
-            ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
-        cfg1.shader_source = pick.source;
-        cfg1.name = pick.name;
-    }
-    cfg1.entry_point = "main";
-    cfg1.local_size_x = 256;
-    cfg1.push_constants = {
-        static_cast<uint32_t>(IC), static_cast<uint32_t>(OC), static_cast<uint32_t>(k),
-        static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
-        static_cast<uint32_t>(S), static_cast<uint32_t>(P),
-        static_cast<uint32_t>(H), static_cast<uint32_t>(W), static_cast<uint32_t>(B)
-    };
+    if (use_dx_gemm) {
+        // ── T2 新路径：col_dy[OC*K*K, B*H*W] × W^T[IC, OC*K*K] → dx[B,IC,H,W] ──
+        // 与 forward 的 im2col+GEMM 同构：按 SSBO 预算切 tile，逐 tile 构造 col 后 GEMM。
+        const std::size_t k2 = static_cast<std::size_t>(k) * static_cast<std::size_t>(k);
+        const std::size_t kdim = static_cast<std::size_t>(OC) * k2;
+        const std::size_t s_total = static_cast<std::size_t>(B) * static_cast<std::size_t>(H) *
+                                    static_cast<std::size_t>(W);
+        const std::size_t budget =
+            std::min<std::size_t>(16u * 1024 * 1024, ctx.max_tile_elements());
+        std::size_t tile_max = (kdim > 0) ? budget / kdim : s_total;
+        if (tile_max == 0) tile_max = 1;
+        if (tile_max > s_total) tile_max = s_total;
+        const auto& limits = ctx.device_limits();
+        const std::size_t max_groups_x = limits.max_compute_work_group_count[0]
+            ? limits.max_compute_work_group_count[0] : 65535;
+        const std::size_t max_groups_y = limits.max_compute_work_group_count[1]
+            ? limits.max_compute_work_group_count[1] : 65535;
+        const std::size_t max_tile_by_groups = std::min(max_groups_x, max_groups_y) * 8;
+        if (tile_max > max_tile_by_groups) tile_max = max_tile_by_groups;
 
-    std::vector<rhi::descriptor_binding> bindings1 = {
-        {0, rhi::descriptor_type::storage_buffer, 1, 0},
-        {1, rhi::descriptor_type::storage_buffer, 1, 0},
-        {2, rhi::descriptor_type::storage_buffer, 1, 0}
-    };
-    if (!disp->set_shader(cfg1) || !disp->create_and_bind_descriptor_set(bindings1)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, "backward grad_input 着色器设置失败");
-    }
-    disp->bind_buffer(0, &gpu_w.buffer(), rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(1, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(2, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+        gpu::GpuTensor gpu_col;
+        if (!ctx.allocate_gpu_tensor(gpu_col, kdim * tile_max, LayoutKind::image,
+                                     gpu::GpuDType::fp32)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "backward grad_input col 分配失败: " +
+                                                       ctx.last_error());
+        }
 
-    auto dr1 = disp->dispatch_global(static_cast<uint32_t>(grad_input_elements), 1, 1);
-    if (!dr1.success) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, "backward grad_input 调度失败: " + dr1.error_message);
+        std::size_t remaining = s_total;
+        std::size_t tile_offset = 0;
+        while (remaining > 0) {
+            const std::size_t tile_count = std::min(remaining, tile_max);
+            {
+                rhi::compute_shader_config cfg;
+                cfg.shader_source = gpu::shaders::k_conv2d_backward_input_col_hlsl;
+                cfg.name = "conv2d_backward_input_col";
+                cfg.entry_point = "main";
+                cfg.local_size_x = 8;
+                cfg.local_size_y = 8;
+                cfg.push_constants = {
+                    static_cast<uint32_t>(OC), static_cast<uint32_t>(k),
+                    static_cast<uint32_t>(OH), static_cast<uint32_t>(OW),
+                    static_cast<uint32_t>(H), static_cast<uint32_t>(W),
+                    static_cast<uint32_t>(S), static_cast<uint32_t>(P),
+                    static_cast<uint32_t>(H * W),
+                    static_cast<uint32_t>(s_total),
+                    static_cast<uint32_t>(tile_offset),
+                    static_cast<uint32_t>(tile_count),
+                    static_cast<uint32_t>(kdim)
+                };
+                std::vector<rhi::descriptor_binding> bindings = {
+                    {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {1, rhi::descriptor_type::storage_buffer, 1, 0}
+                };
+                if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error,
+                        "backward grad_input col 着色器设置失败");
+                }
+                disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(1, &gpu_col.buffer(), rhi::descriptor_type::storage_buffer);
+                auto dr = disp->dispatch_global(static_cast<uint32_t>(tile_count),
+                                                static_cast<uint32_t>(kdim), 1);
+                if (!dr.success) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error,
+                        "backward grad_input col 调度失败: " + dr.error_message);
+                }
+            }
+            {
+                rhi::compute_shader_config cfg;
+                cfg.shader_source = gpu::shaders::k_conv2d_backward_input_gemm_hlsl;
+                cfg.name = "conv2d_backward_input_gemm";
+                cfg.entry_point = "main";
+                cfg.local_size_x = 8;
+                cfg.local_size_y = 8;
+                cfg.push_constants = {
+                    static_cast<uint32_t>(IC),
+                    static_cast<uint32_t>(s_total),
+                    static_cast<uint32_t>(kdim),
+                    static_cast<uint32_t>(tile_offset),
+                    static_cast<uint32_t>(tile_count),
+                    static_cast<uint32_t>(H * W),
+                    static_cast<uint32_t>(k2)
+                };
+                std::vector<rhi::descriptor_binding> bindings = {
+                    {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {1, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {2, rhi::descriptor_type::storage_buffer, 1, 0},
+                    {3, rhi::descriptor_type::storage_buffer, 1, 0}
+                };
+                if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error,
+                        "backward grad_input GEMM 着色器设置失败");
+                }
+                disp->bind_buffer(0, &gpu_w.buffer(), rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(1, &gpu_col.buffer(), rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(2, &gpu_col.buffer(), rhi::descriptor_type::storage_buffer);
+                disp->bind_buffer(3, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+                const uint32_t gemm_gx =
+                    static_cast<uint32_t>(((IC + 31) / 32) * 8);
+                const uint32_t gemm_gy =
+                    static_cast<uint32_t>(((static_cast<int>(tile_count) + 31) / 32) * 8);
+                auto dr = disp->dispatch_global(gemm_gx, gemm_gy, 1);
+                if (!dr.success) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error,
+                        "backward grad_input GEMM 调度失败: " + dr.error_message);
+                }
+            }
+            tile_offset += tile_count;
+            remaining -= tile_count;
+        }
+    } else {
+        rhi::compute_shader_config cfg1;
+        {
+            const auto pick = gpu::shaders::pick_shader(
+                gpu::shaders::k_conv2d_backward_input_glsl,
+                gpu::shaders::k_conv2d_backward_input_fp16_glsl,
+                gpu::shaders::k_conv2d_backward_input_hlsl,
+                gpu::shaders::k_conv2d_backward_input_fp16_hlsl,
+                "conv2d_backward_input",
+                ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
+            cfg1.shader_source = pick.source;
+            cfg1.name = pick.name;
+        }
+        cfg1.entry_point = "main";
+        cfg1.local_size_x = 256;
+        cfg1.push_constants = {
+            static_cast<uint32_t>(IC), static_cast<uint32_t>(OC), static_cast<uint32_t>(k),
+            static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
+            static_cast<uint32_t>(S), static_cast<uint32_t>(P),
+            static_cast<uint32_t>(H), static_cast<uint32_t>(W), static_cast<uint32_t>(B)
+        };
+
+        std::vector<rhi::descriptor_binding> bindings1 = {
+            {0, rhi::descriptor_type::storage_buffer, 1, 0},
+            {1, rhi::descriptor_type::storage_buffer, 1, 0},
+            {2, rhi::descriptor_type::storage_buffer, 1, 0}
+        };
+        if (!disp->set_shader(cfg1) || !disp->create_and_bind_descriptor_set(bindings1)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "backward grad_input 着色器设置失败");
+        }
+        disp->bind_buffer(0, &gpu_w.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(2, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+
+        auto dr1 = disp->dispatch_global(static_cast<uint32_t>(grad_input_elements), 1, 1);
+        if (!dr1.success) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "backward grad_input 调度失败: " + dr1.error_message);
+        }
     }
 
     // Step 2: grad_weights（dw = dy^T * x_im2col，融合 im2col）
@@ -1731,59 +1838,156 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     // 更慢；空间分段+二段归约版与旧内核持平（不计入收益），故不采用。
     const bool par_fp32 = (grad_output.dtype() == gpu::GpuDType::fp32) &&
                           conv_bwd_parallel_enabled();
-    const bool par_dw_fp32 = (grad_output.dtype() == gpu::GpuDType::fp32) &&
-                             conv_bwd_dw_parallel_enabled();
-    const std::size_t wn = static_cast<std::size_t>(OC) * KK;
-    const bool par_dw = par_dw_fp32 && wn <= 1024u;
-    rhi::compute_shader_config cfg2;
-    if (par_dw) {
-        const auto pick = gpu::shaders::pick_shader(
-            gpu::shaders::k_conv2d_backward_weight_par_glsl, nullptr,
-            gpu::shaders::k_conv2d_backward_weight_par_hlsl, nullptr,
-            "conv2d_backward_weight_par",
-            ctx.backend() == rhi::backend_type::directx12, false);
-        cfg2.shader_source = pick.source;
-        cfg2.name = pick.name;
+    if (use_dw_gemm) {
+        // ── T2 新路径：32x32 分块 dW + 空间 split-K ──
+        // 块数不足时按空间维切 split（每 split 写 partial，reduce 按 split 升序合并）。
+        const std::size_t ktot = static_cast<std::size_t>(B) *
+                                 static_cast<std::size_t>(OH) *
+                                 static_cast<std::size_t>(OW);
+        const std::size_t mn_tiles =
+            static_cast<std::size_t>((OC + 31) / 32) *
+            static_cast<std::size_t>((KK + 31) / 32);
+        std::size_t splits = 1;
+        if (mn_tiles > 0 && mn_tiles < 512) {
+            splits = std::min<std::size_t>(64, (512 + mn_tiles - 1) / mn_tiles);
+        }
+        if (splits > ktot && ktot > 0) splits = ktot;
+        if (splits == 0) splits = 1;
+        const std::size_t chunk = (ktot + splits - 1) / splits;
+        if (chunk > 0) splits = (ktot + chunk - 1) / chunk;
+
+        gpu::GpuTensor gpu_dw_partial;
+        gpu::GpuTensor* dw_target = &gpu_dw;
+        if (splits > 1) {
+            const std::size_t partial_elems = splits * static_cast<std::size_t>(OC) *
+                                              static_cast<std::size_t>(KK);
+            if (!ctx.allocate_gpu_tensor(gpu_dw_partial, partial_elems, LayoutKind::image,
+                                         gpu::GpuDType::fp32)) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error,
+                    "backward grad_weights 分块 partial 分配失败: " + ctx.last_error());
+            }
+            dw_target = &gpu_dw_partial;
+        }
+        {
+            rhi::compute_shader_config cfg;
+            cfg.shader_source = gpu::shaders::k_conv2d_backward_weight_gemm_hlsl;
+            cfg.name = "conv2d_backward_weight_gemm";
+            cfg.entry_point = "main";
+            cfg.local_size_x = 8;
+            cfg.local_size_y = 8;
+            cfg.push_constants = {
+                static_cast<uint32_t>(OC), static_cast<uint32_t>(IC),
+                static_cast<uint32_t>(k), static_cast<uint32_t>(OH),
+                static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
+                static_cast<uint32_t>(S), static_cast<uint32_t>(P),
+                static_cast<uint32_t>(H), static_cast<uint32_t>(W),
+                static_cast<uint32_t>(B), static_cast<uint32_t>(splits),
+                static_cast<uint32_t>(chunk), 0u, 0u, 0u
+            };
+            std::vector<rhi::descriptor_binding> bindings = {
+                {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                {1, rhi::descriptor_type::storage_buffer, 1, 0},
+                {2, rhi::descriptor_type::storage_buffer, 1, 0}
+            };
+            if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error,
+                    "backward grad_weights GEMM 着色器设置失败");
+            }
+            disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(1, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(2, &dw_target->buffer(), rhi::descriptor_type::storage_buffer);
+            const uint32_t gx = static_cast<uint32_t>(((OC + 31) / 32) * 8);
+            const uint32_t gy = static_cast<uint32_t>(((KK + 31) / 32) * 8);
+            auto dr = disp->dispatch_global(gx, gy, static_cast<uint32_t>(splits));
+            if (!dr.success) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error,
+                    "backward grad_weights GEMM 调度失败: " + dr.error_message);
+            }
+        }
+        if (splits > 1) {
+            rhi::compute_shader_config cfg;
+            cfg.shader_source = gpu::shaders::k_conv2d_backward_weight_reduce_hlsl;
+            cfg.name = "conv2d_backward_weight_reduce";
+            cfg.entry_point = "main";
+            cfg.local_size_x = 256;
+            const uint32_t wn = static_cast<uint32_t>(OC * KK);
+            cfg.push_constants = { wn, static_cast<uint32_t>(splits), wn };
+            std::vector<rhi::descriptor_binding> bindings = {
+                {0, rhi::descriptor_type::storage_buffer, 1, 0},
+                {1, rhi::descriptor_type::storage_buffer, 1, 0}
+            };
+            if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error,
+                    "backward grad_weights reduce 着色器设置失败");
+            }
+            disp->bind_buffer(0, &gpu_dw_partial.buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(1, &gpu_dw.buffer(), rhi::descriptor_type::storage_buffer);
+            auto dr = disp->dispatch_global(wn, 1, 1);
+            if (!dr.success) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error,
+                    "backward grad_weights reduce 调度失败: " + dr.error_message);
+            }
+        }
     } else {
-        // 变体按 dy 轴选择（fp16 变体读 packed dy/x、写 plain fp32 dW）
-        const auto pick = gpu::shaders::pick_shader(
-            gpu::shaders::k_conv2d_backward_weight_glsl,
-            gpu::shaders::k_conv2d_backward_weight_fp16_glsl,
-            gpu::shaders::k_conv2d_backward_weight_hlsl,
-            gpu::shaders::k_conv2d_backward_weight_fp16_hlsl,
-            "conv2d_backward_weight",
-            ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
-        cfg2.shader_source = pick.source;
-        cfg2.name = pick.name;
-    }
-    cfg2.entry_point = "main";
-    cfg2.local_size_x = 256;
-    cfg2.push_constants = {
-        static_cast<uint32_t>(OC), static_cast<uint32_t>(IC), static_cast<uint32_t>(k),
-        static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
-        static_cast<uint32_t>(S), static_cast<uint32_t>(P),
-        static_cast<uint32_t>(H), static_cast<uint32_t>(W), static_cast<uint32_t>(B)
-    };
+        const bool par_dw_fp32 = (grad_output.dtype() == gpu::GpuDType::fp32) &&
+                                 conv_bwd_dw_parallel_enabled();
+        const std::size_t wn = static_cast<std::size_t>(OC) * KK;
+        const bool par_dw = par_dw_fp32 && wn <= 1024u;
+        rhi::compute_shader_config cfg2;
+        if (par_dw) {
+            const auto pick = gpu::shaders::pick_shader(
+                gpu::shaders::k_conv2d_backward_weight_par_glsl, nullptr,
+                gpu::shaders::k_conv2d_backward_weight_par_hlsl, nullptr,
+                "conv2d_backward_weight_par",
+                ctx.backend() == rhi::backend_type::directx12, false);
+            cfg2.shader_source = pick.source;
+            cfg2.name = pick.name;
+        } else {
+            // 变体按 dy 轴选择（fp16 变体读 packed dy/x、写 plain fp32 dW）
+            const auto pick = gpu::shaders::pick_shader(
+                gpu::shaders::k_conv2d_backward_weight_glsl,
+                gpu::shaders::k_conv2d_backward_weight_fp16_glsl,
+                gpu::shaders::k_conv2d_backward_weight_hlsl,
+                gpu::shaders::k_conv2d_backward_weight_fp16_hlsl,
+                "conv2d_backward_weight",
+                ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
+            cfg2.shader_source = pick.source;
+            cfg2.name = pick.name;
+        }
+        cfg2.entry_point = "main";
+        cfg2.local_size_x = 256;
+        cfg2.push_constants = {
+            static_cast<uint32_t>(OC), static_cast<uint32_t>(IC), static_cast<uint32_t>(k),
+            static_cast<uint32_t>(OH), static_cast<uint32_t>(OW), static_cast<uint32_t>(KK),
+            static_cast<uint32_t>(S), static_cast<uint32_t>(P),
+            static_cast<uint32_t>(H), static_cast<uint32_t>(W), static_cast<uint32_t>(B)
+        };
 
-    std::vector<rhi::descriptor_binding> bindings2 = {
-        {0, rhi::descriptor_type::storage_buffer, 1, 0},
-        {1, rhi::descriptor_type::storage_buffer, 1, 0},
-        {2, rhi::descriptor_type::storage_buffer, 1, 0}
-    };
-    if (!disp->set_shader(cfg2) || !disp->create_and_bind_descriptor_set(bindings2)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, "backward grad_weights 着色器设置失败");
-    }
-    disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(1, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(2, &gpu_dw.buffer(), rhi::descriptor_type::storage_buffer);
+        std::vector<rhi::descriptor_binding> bindings2 = {
+            {0, rhi::descriptor_type::storage_buffer, 1, 0},
+            {1, rhi::descriptor_type::storage_buffer, 1, 0},
+            {2, rhi::descriptor_type::storage_buffer, 1, 0}
+        };
+        if (!disp->set_shader(cfg2) || !disp->create_and_bind_descriptor_set(bindings2)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "backward grad_weights 着色器设置失败");
+        }
+        disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(2, &gpu_dw.buffer(), rhi::descriptor_type::storage_buffer);
 
-    // 组归约版按「每元素一个 256 线程组」换算全局线程数（dispatch_global 内部再除以 local）。
-    auto dr2 = disp->dispatch_global(
-        static_cast<uint32_t>(par_dw ? wn * 256u : wn), 1, 1);
-    if (!dr2.success) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, "backward grad_weights 调度失败: " + dr2.error_message);
+        // 组归约版按「每元素一个 256 线程组」换算全局线程数（dispatch_global 内部再除以 local）。
+        auto dr2 = disp->dispatch_global(
+            static_cast<uint32_t>(par_dw ? wn * 256u : wn), 1, 1);
+        if (!dr2.success) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "backward grad_weights 调度失败: " + dr2.error_message);
+        }
     }
 
     // Step 3: grad_bias（db = sum_spatial(dy)）

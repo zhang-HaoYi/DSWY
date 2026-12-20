@@ -55,6 +55,18 @@
 #include "rhi/device.h"
 #include "rhi/force_register_all.h"
 
+// T1 修复轮（质量轮窄例外）：批反向 GPU 成功路径的输入梯度保存在 gouts（GpuTensor）里，
+// 不能复用按 CPU Tensor::values() 计字节的 V3TPROF_GRAD_BYTES_ADD，故补一个只计
+// GpuTensor::size_bytes() 的调试层局部宏；MYLIB_V3_PROFILE=0 时与其余 V3TPROF 宏一样展开为空。
+#if MYLIB_V3_PROFILE
+#  define V3TPROF_GRAD_BYTES_ADD_GPU_TENSORS(var, grads)                        \
+       for (const auto& v3tprof_g : (grads)) {                                  \
+           var += static_cast<std::uint64_t>(v3tprof_g.size_bytes());           \
+       }
+#else
+#  define V3TPROF_GRAD_BYTES_ADD_GPU_TENSORS(var, grads) ((void)0)
+#endif
+
 namespace AI::neural_network::v3::run {
 
 namespace {
@@ -343,6 +355,20 @@ mylib::result<void> TrainSession::route_device() {
             err(kErrDeviceUnavailable,
                 std::string("后端不是 directx12（实际 ") + compute::backend_label(ctx.backend()) +
                     "）⇒ 本会话不得当 GPU 训练登记"));
+    }
+
+    // T2：训练会话提高 DX12 缓冲池每桶驻留预算（只改显存驻留，不改数值/控制流）。
+    // 背景：复合算子（c2f/detect_head）一个节点内同时活跃多个中间缓冲，节点批尾退役时
+    // 按 64MB/桶上限被驱逐，下一节点/下一轮又重新创建资源，形成池抖动。同窗 A/B
+    // （后端缺省 64MB -> 512MB）median_ms_per_img 约降 20%。回退：环境变量
+    // MYLIB_V3_TRAIN_POOL_BUDGET_MB=0 或很小值（保持后端缺省）。
+    {
+        const char* e = std::getenv("MYLIB_V3_TRAIN_POOL_BUDGET_MB");
+        long mb = 512;
+        if (e != nullptr) mb = std::atol(e);
+        if (mb > 0) {
+            (void)ctx.set_buffer_pool_bucket_budget(static_cast<size_t>(mb) * 1024u * 1024u);
+        }
     }
 
     // 逐节点路由（本类自建，形制与 compile::build_gpu_device_plan / gpu_executor 一致）。
@@ -1952,6 +1978,11 @@ mylib::result<void> TrainSession::backward_batched() {
         // T5（C2）：本节点前向由 GPU 完成 ⇒ 批反向也走 GPU（整批 B=n 的张量反向；输入
         // 梯度在 GPU 侧累加，参数梯度挂 pending 到反向末尾统一 flush）。GPU 反向失败则
         // 清 pending 并回落 CPU 路径（回放前向重建 CPU 反向缓存，不静默降级）。
+        // T1 修复轮：节点插桩前移到 GPU 反向块之前，使 GPU 反向内核与该节点命令批
+        // close 一并计入节点 wall；grad_bytes 计数声明同步前移。MYLIB_V3_PROFILE=0 时
+        // 三个宏展开为空，行为与改前逐位一致。
+        V3TPROF_NODE_DECL(bwd_node, "backward", static_cast<int>(ni), node.name.c_str());
+        V3TPROF_GRAD_BYTES_DECL(bwd_grad_bytes);
         bool gpu_bwd_done = false;
         const bool node_was_gpu = gpu_active_ && ni < node_batch_gpu_.size() &&
                                   node_batch_gpu_[ni] != 0;
@@ -2002,6 +2033,9 @@ mylib::result<void> TrainSession::backward_batched() {
                                 "batch_gpu_backward_bad_output_count";
                             ++gpu_stats_.bwd_gpu_failed_nodes;
                         } else {
+                            // GPU 成功路径：输入梯度在 gouts 中，按 GpuTensor 字节数计入
+                            // grad_bytes（此时 gin 为空，末尾对 gin 的累加不会重复计数）。
+                            V3TPROF_GRAD_BYTES_ADD_GPU_TENSORS(bwd_grad_bytes, gouts);
                             std::size_t k = 0;
                             bool acc_ok = true;
                             std::string acc_msg;
@@ -2024,6 +2058,7 @@ mylib::result<void> TrainSession::backward_batched() {
                             if (!acc_ok) {
                                 gop->clear_pending_param_grads();
                                 (void)close_gpu_command_batch();
+                                V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                                 return mylib::result<void>::failure(
                                     mylib::error_code::internal_error,
                                     err(kErrExecFailed,
@@ -2051,6 +2086,7 @@ mylib::result<void> TrainSession::backward_batched() {
                     auto closed = close_gpu_command_batch();
                     if (!closed.ok()) {
                         finish_gpu_pending(false, false);
+                        V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                         return mylib::result<void>::failure(closed.error(), closed.message());
                     }
                 } else {
@@ -2061,8 +2097,6 @@ mylib::result<void> TrainSession::backward_batched() {
             }
         }
         std::vector<Tensor> gin;
-        V3TPROF_NODE_DECL(bwd_node, "backward", static_cast<int>(ni), node.name.c_str());
-        V3TPROF_GRAD_BYTES_DECL(bwd_grad_bytes);
         if (!gpu_bwd_done) {
             // CPU 批反向记账（T3 非静默纪律）：只有确实走 CPU 的节点才计 batch_cpu。
             if (gpu_active_ && ni < node_devices_.size()) {
@@ -2074,9 +2108,11 @@ mylib::result<void> TrainSession::backward_batched() {
             if (gpu_active_ && oidx < gpu_grad_ready_.size() && gpu_grad_ready_[oidx]) {
                 auto cg = fetch_cpu_value_grad(oidx);
                 if (!cg.ok()) {
+                    V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                     return mylib::result<void>::failure(cg.error(), cg.message());
                 }
                 if (!set_value_grad_copy(oidx, cg.value().data(), cg.value().size())) {
+                    V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                     return mylib::result<void>::failure(
                         mylib::error_code::internal_error,
                         err(kErrExecFailed, "值 " + node.outputs.begin()->second +
@@ -2101,7 +2137,10 @@ mylib::result<void> TrainSession::backward_batched() {
                     auto it = value_idx_.find(entry.second);
                     if (it == value_idx_.end()) continue;
                     auto m = ensure_cpu_mirror(it->second);
-                    if (!m.ok()) return m;
+                    if (!m.ok()) {
+                        V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
+                        return m;
+                    }
                 }
             }
         {
@@ -2112,6 +2151,7 @@ mylib::result<void> TrainSession::backward_batched() {
                 if (node.inputs.size() == 1) {
                     auto r = op->backward(gout);
                     if (!r.ok()) {
+                        V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                         return mylib::result<void>::failure(
                             r.error(), err(kErrExecFailed, "节点 [" + node.name + "] 批 backward 失败: " + r.message()));
                     }
@@ -2119,6 +2159,7 @@ mylib::result<void> TrainSession::backward_batched() {
                 } else {
                     auto r = op->backward_multi(gout);
                     if (!r.ok()) {
+                        V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                         return mylib::result<void>::failure(
                             r.error(), err(kErrExecFailed, "节点 [" + node.name + "] 批 backward_multi 失败: " + r.message()));
                     }
@@ -2140,6 +2181,7 @@ mylib::result<void> TrainSession::backward_batched() {
                     for (const auto& entry : node.inputs) {
                         auto it = value_idx_.find(entry.second);
                         if (it == value_idx_.end()) {
+                            V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                             return mylib::result<void>::failure(
                                 mylib::error_code::invalid_argument,
                                 err(kErrExecFailed, "节点 " + node.name + " 的输入值未知: " + entry.second));
@@ -2148,6 +2190,7 @@ mylib::result<void> TrainSession::backward_batched() {
                     }
                     auto rf = (sin.size() == 1) ? op->forward(sin[0]) : op->forward_multi(sin);
                     if (!rf.ok()) {
+                        V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                         return mylib::result<void>::failure(
                             rf.error(), err(kErrExecFailed, "节点 [" + node.name + "] 回放前向失败（样本 " +
                                                                std::to_string(s) + "）: " + rf.message()));
@@ -2157,6 +2200,7 @@ mylib::result<void> TrainSession::backward_batched() {
                     const std::size_t per_s = rf.value().size();
                     if (grad_off + per_s > out_count) {
                         restore_bns(ni);
+                        V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                         return mylib::result<void>::failure(
                             mylib::error_code::internal_error,
                             err(kErrExecFailed, "节点 [" + node.name + "] 逐样本梯度超出整批梯度长度（样本 " +
@@ -2169,6 +2213,7 @@ mylib::result<void> TrainSession::backward_batched() {
                         auto r = op->backward(gs);
                         if (!r.ok()) {
                             restore_bns(ni);
+                            V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                             return mylib::result<void>::failure(
                                 r.error(), err(kErrExecFailed, "节点 [" + node.name + "] 回退 backward 失败（样本 " +
                                                                    std::to_string(s) + "）: " + r.message()));
@@ -2178,6 +2223,7 @@ mylib::result<void> TrainSession::backward_batched() {
                         auto r = op->backward_multi(gs);
                         if (!r.ok()) {
                             restore_bns(ni);
+                            V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                             return mylib::result<void>::failure(
                                 r.error(), err(kErrExecFailed, "节点 [" + node.name + "] 回退 backward_multi 失败（样本 " +
                                                                    std::to_string(s) + "）: " + r.message()));
@@ -2197,6 +2243,7 @@ mylib::result<void> TrainSession::backward_batched() {
                     }
                     gin[k] = stack_dim0(parts);
                     if (gin[k].size() == 0) {
+                        V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                         return mylib::result<void>::failure(
                             mylib::error_code::internal_error,
                             err(kErrExecFailed, "节点 [" + node.name + "] 输入梯度栈化失败（端口 " +
@@ -2206,6 +2253,7 @@ mylib::result<void> TrainSession::backward_batched() {
             }
         }
         if (node.inputs.size() > 1 && gin.size() != node.inputs.size()) {
+            V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
             return mylib::result<void>::failure(
                 mylib::error_code::internal_error,
                 err(kErrExecFailed, "节点 [" + node.name + "] 输入梯度数 " + std::to_string(gin.size()) +
@@ -2231,6 +2279,7 @@ mylib::result<void> TrainSession::backward_batched() {
             }
             const auto& gvals = gin[k].values();
             if (!add_value_grad(iit->second, gvals.data(), gvals.size())) {
+                V3TPROF_NODE_END(bwd_node, 1, 1, bwd_grad_bytes);
                 return mylib::result<void>::failure(
                     mylib::error_code::internal_error,
                     err(kErrExecFailed, "值 " + entry.second +

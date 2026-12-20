@@ -61,7 +61,12 @@ struct TrainOptions {
     int save_every = 0;             // 每 N epoch 落检查点（0 关闭）
     std::string checkpoint_dir;     // 检查点目录（空 = 不落盘）
     bool log = true;                // 逐 epoch / 逐批日志总开关
-    bool evaluate_val = true;       // 每 epoch 末是否评估验证集
+    bool evaluate_val = true;       // 验证总开关（false = 不评估验证集）
+    // 验证间隔（epoch 粒度，T5）：仅当 evaluate_val 为真、val_interval > 0 且
+    // (epoch + 1) % val_interval == 0 的 epoch（1-based 轮次）才运行验证；<=0 关闭验证。
+    // 库侧缺省 1 = 保留既有「每 epoch 验证」行为；model 侧 app_config.val_interval
+    // （缺省 10）映射到本字段，使 v3 与 v1 的 val_interval 语义一致。
+    int val_interval = 1;
     // 训练批次预览（T4：移植 v1 DAGTrainer 的当前批次图像预览，绘制复用
     // data::batch_visualizer）。缺省值与 v1 同源：visualize=false / visualize_every=1
     // 对齐 dag_trainer.h:82-83；model 侧由训练配置菜单项16 的 vis_enabled 映射为

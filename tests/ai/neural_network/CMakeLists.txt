@@ -3634,3 +3634,27 @@ if(TARGET mylib_rhi_vulkan)
 endif()
 add_test(NAME bench_train_perf COMMAND bench_train_perf)
 set_tests_properties(bench_train_perf PROPERTIES TIMEOUT 60)
+
+# V3 T6 验证指标表（validation-metrics，2026-12-20）：合成用例钉住 P/R/mAP50/
+# mAP50-95 的 101 点插值、IoU 0.5:0.05:0.95、最大 F1、低 conf 与空集确定性。
+# 末尾纯追加，配方照 test_v3_save_artifacts 块：DEPENDS train 库 + v3 库 +
+# ai_neural_network + debug_test + WHOLE_ARCHIVE opengl/dx12 + vfulkan if target。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_validation_metrics
+    SOURCES v3/test_validation_metrics.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_validation_metrics PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_validation_metrics PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_validation_metrics PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_validation_metrics COMMAND test_validation_metrics)
+set_tests_properties(test_validation_metrics PROPERTIES TIMEOUT 300)

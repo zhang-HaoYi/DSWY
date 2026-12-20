@@ -5,7 +5,8 @@
 // 固定协议（改口径须在检查点登记）：
 //   数据集：examples/model/res/datasets/zhizhiworkroom（train 8 张 / val 2 张）
 //   取样：train 划分前 8 个，不洗牌（shuffle=false）
-//   画布 img_size=640，batch=10（8 张一整个缺省批），seed=42，yolov8n 预设，
+//   画布 img_size=640，batch=8（默认，8 张一整个缺省批；--batch 10 可手传做 T5 连续性对照），
+//   seed=42，yolov8n 预设，
 //   operator_fusion=false，detect_head num_classes=数据集类别数，sgd momentum=0.937
 //   weight_decay=0.0005，lr_scheduler=none，warmup_epochs=0，evaluate_val=false，
 //   log=false，device=dx12（RHI），epochs 缺省 5
@@ -22,7 +23,7 @@
 //
 // 运行（构建后；无参只打印协议，CTest 登记用）：
 //   build\tests\Release\neural_network\bench_train_perf.exe [--arms batch,persample]
-//       [--epochs 5] [--take 8] [--batch 10] [--breakdown]
+//       [--epochs 5] [--take 8] [--batch 8] [--breakdown]
 // --breakdown：逐样本 GPU 档下单独计时 forward / backward 两段（同源样本、零 dPred），
 //   用于算子/内核层归因；不参与训练损失读数。
 // 退出码：0 = 跑完；1 = 硬失败。
@@ -84,7 +85,7 @@ struct bench_args {
     std::vector<std::string> arms = {"batch", "persample"};
     int epochs = 5;
     std::size_t take = 8;
-    std::size_t batch = 10;
+    std::size_t batch = 8;
     int img = 640;
     bool breakdown = false;
     std::string dataset = "examples/model/res/datasets/zhizhiworkroom";
@@ -167,7 +168,7 @@ double median_of(std::vector<double> v) {
 int main(int argc, char** argv) {
     bench_args a;
     if (argc <= 1) {
-        std::cout << "[bench] T5 训练提速 bench（协议：zhizhiworkroom train 8 / batch 10 / "
+        std::cout << "[bench] T5 训练提速 bench（协议：zhizhiworkroom train 8 / batch 8 / "
                      "img 640 / yolov8n / seed 42 / epochs 5 / A/B: batch vs persample vs cpu）"
                   << std::endl;
         return 0;

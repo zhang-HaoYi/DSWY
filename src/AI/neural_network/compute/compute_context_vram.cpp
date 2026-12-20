@@ -124,6 +124,21 @@ void compute_context::setup_buffer_pool() {
           pool->stats_summary());
 }
 
+// T2：每桶空闲驻留预算（DX12）。GL 池无对应驻留字节预算调优面，返回 false；
+// 池未接入时同样返回 false（调用方忽略即可，不影响既有行为）。
+bool compute_context::set_buffer_pool_bucket_budget(size_t bytes) {
+#ifdef _WIN32
+    if (backend_ == rhi::backend_type::directx12 && buffer_pool_) {
+        if (auto* p = dynamic_cast<rhi::directx12::dx12_buffer_pool*>(buffer_pool_.get())) {
+            p->set_bucket_vram_budget(bytes);
+            return true;
+        }
+    }
+#endif
+    (void)bytes;
+    return false;
+}
+
 // 退役并释放缓冲池。调用方（shutdown）须保证：
 //   ① dispatcher 已 reset（联动回调不再持有 pool）
 //   ② GL/DX 上下文尚未销毁（池析构要 glDeleteBuffers / 释放 COM）

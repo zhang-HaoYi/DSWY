@@ -154,6 +154,50 @@ inline TrainOptions sample_scope_train_config() {
     return cfg;
 }
 
+// ─── 训练/验证日志显示辅助（T5：YOLOv8 风格行日志）────────────────────────────
+// 只做显示：不参与训练数值。拆成纯函数是为了让测试可直接钉住解析/格式化口径，
+// 不必依赖控制台颜色或终端换行刷新（本库 print 是行日志，非 tqdm live 更新）。
+// 约定：缺失数据一律显示 ?（不编造数值）；所有行都应由 trainer.cpp 走 MES::print 输出。
+namespace trainlog {
+
+// 从 v1 Yolov8Loss::format_loss_batch() 的文本（"loss X (box=... cls=... dfl=...)"）
+// 只读解析三个分项。缺键/值无法解析时 parsed=false，调用方退化显示 ?。
+struct LossBreakdown {
+    bool parsed = false;
+    float box = 0.0f;
+    float cls = 0.0f;
+    float dfl = 0.0f;
+};
+LossBreakdown parse_loss_window(const std::string& text);
+
+// 进度条（例如 done=32,total=57,width=10 ⇒ "#####-----"）；total==0 返回全 '-'。
+std::string progress_bar(std::size_t done, std::size_t total, int width = 10);
+
+// MM:SS 时长文本；负数/非有限按 0 处理（确定性，不抛异常）。
+std::string format_duration(double seconds);
+
+// 每 epoch 开头打印的固定列头（与 YOLOv8 Python 训练输出形制接近，非照搬）。
+std::string format_epoch_header();
+
+// 单条训练批输出行的全部字段（值全部来自真实读数；has_loss=false 时显示 ?）。
+struct BatchLine {
+    int epoch = 0;                  // 1-based
+    int epochs = 0;
+    std::string gpu_mem = "---";    // 例如 "13.7G"；CPU/不可用统一 "---"（不编造）
+    bool has_loss = false;          // 损失分项是否可用
+    float box = 0.0f;               // 本轮运行均值（按样本数加权）
+    float cls = 0.0f;
+    float dfl = 0.0f;
+    std::size_t instances = 0;      // 当前批 GT 框数
+    int img_size = 0;
+    std::size_t done = 0;           // 已完成批数（1-based 计数的当前批）
+    std::size_t total = 0;          // 本 epoch 总批数
+    double elapsed_seconds = 0.0;   // epoch 起点到打印时刻
+};
+std::string format_batch_line(const BatchLine& line);
+
+}  // namespace trainlog
+
 // 训练器选项（训练配置 + 数据划分 / 画布）。训练配置是 v3 自有的
 // train::TrainOptions：epoch / batch / seed / 学习率调度 / 梯度裁剪 / 日志与落盘间隔 /
 // 验证开关都在那里定义，本结构只补训练器自己的数据面选项，不再借 v1 结构。
@@ -181,8 +225,13 @@ struct EpochStats {
     std::size_t train_samples = 0;
     std::size_t batches = 0;
     float val_loss = 0.0f;         // 样本均值（v1 evaluate_loss 同口径）
-    bool has_val = false;
+    bool has_val = false;          // 本轮是否真的执行了验证且取得有效样本
     std::size_t val_samples = 0;
+    // 本轮是否具备可验证的数据（val 划分非空且验证未被关闭）。它是「验证启用」与
+    // 「本轮是否到期」的区分位：T5 起 Artifacts 只在 val_available && has_val 时用
+    // val_loss 更新 best；验证启用但本轮未到期（has_val=false）时不得回退 train_loss，
+    // val_available=false（无 val 划分或验证关闭）时才保留既有 train_loss 回退。
+    bool val_available = false;
     float lr = 0.0f;               // 本 epoch 生效的学习率（调度器在 epoch 起点写入）
     double seconds = 0.0;
     // 逐批样本均值损失（顺序 = 批次序；同 seed 两次运行应逐位相同）

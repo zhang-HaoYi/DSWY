@@ -6,6 +6,34 @@
 **更新日期**: 2026-12-19（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+## [Unreleased] - 2026-12-20（v3 训练器专项三：性能线 + 模型侧输出/验证线 T1–T7）
+
+> 方案 `docs/compose/plans/2026-12-19-v3训练器专项三-性能线10图1s.md`（接续谱系 s-bb818523db / s-a6dd9fc60f / s-5c556860f8，检查点载体 `docs/compose/checkpoints/s-bb818523db/`）。用户裁定原话：「你先拿性能线把，开调试层，tests内或者开发手册里有写。」「由于多数训练集图片违规，使用zhizhiworkroom训练集。」「另外，由于n=10为做优化，以后默认n=8。」（更正「未做，打错了，是未做优化」→ n=10 未做优化，以后默认 n=8）；「修正，另外，加一个model侧，v3执行器的一个输出优化（应该是库代码）... 就yolov8在py侧训练输出的格式转化为本库的print形式。」「另外，v3在model侧有一个问题，即val的验证间隔...v3一个epoch验证一次且没有计算val_loss的值。」「靠近，不是照搬，因为现有的输出看不出什么」「之后就能收尾了，记得总结一下还能优化的位置（py侧8batch一个前向加反向为0.4s，cuda版本，实际测出来的且py测还多训练关键点，这说明我们的dx12还没到极限甚至是中位数）」。版本未升号（仍 1.14.35）。
+
+### ✨ Added
+- **feat(v3/train) · 检测评估指标表（T6）**：新增 `validation_metrics.{h,cpp}`（按图按类 IoU 贪心匹配、AP 101 点插值、IoU 0.5:0.05:0.95 十阈值、P/R 取最大 F1、低 conf 0.001 解码、空集确定返回 0、all=逐类算术均值）；`Artifacts` 在验证轮经库侧 `print` 输出 `[trainer] Class Images Instances Box(P R mAP50 mAP50-95)` 逐类+all 行，`val_loss` 同轮可见；新增 `test_validation_metrics.cpp` 7 合成用例；手册 §13.22。
+- **feat(v3/train) · val_interval 与 val_loss（T5）**：库侧 `TrainOptions.val_interval`（缺省 1，0 关闭，1-based 到期轮验证）；model 缺省 10 显式映射，仅到期轮 `evaluate_val` 并计算/显示 `val_loss`；`EpochStats.val_available`、`ArtifactsOptions.val_interval`；验证图/快照仅到期轮，best 只在 `val_available&&has_val` 用 val_loss、未到期不更新、无 val 划分回退 train_loss。
+
+### 🔧 Changed
+- **perf(v3/train) · 性能线（T1–T3）**：T1 调试层取证（唯一入口 `-DMYLIB_DEBUG_LAYER=ON`，开态只归因）；T2 conv2d GPU 反向 GEMM（MYLIB_V3_CONV_BWD_GEMM 缺省开）、前向去 CPU 预填、512MB/桶池预算、DX12 描述符缓存 32→256 跨批保留；默认 n=8（app_config.h、bench 缺省、协议说明）。T3 最终质量轮。
+- **style(v3/train) · 输出靠近 YOLOv8（T5）**：库侧 `[trainer]` epoch 头行 + 每批行（Epoch/GPU_mem/box_loss/cls_loss/dfl_loss/Instances/Size + 进度/速率），box/cls/dfl 从 `Yolov8Loss.format_loss_batch()` 只读解析，GPU_mem 走 `query_vram`，Instances 双路径 GT 计数；`log_every=0` 不产头/批行。
+- **docs · 手册勘误**：T4 四份文档（buffer_pool/conv2d_operator/conv2d_shader/gpu_backend）+ T5 train.md §13.20–13.21、demo.md + T6 §13.22。
+
+### 🐞 Fixed
+- **fix(v3/train) · val_interval 被忽略（T5）**：v3 原先每 epoch 验证一次且不计算 val_loss；现按 1-based 到期间隔验证并输出 val_loss，非验证轮不与 train_loss 混比更新 best。
+
+### 📊 验证
+- C1/C2（T7 独立复跑，Turbo 主稳定窗 10:25:45–10:26:54，预热丢弃、3+3 次）：batch8 中位 **124.518 ms/图 ≤125**；batch10 中位 125.789 ≤196.062；6 次 exit=0。次优有效窗 batch8 129.342 如实登记（整机负载波动，C1 余量仅 0.482ms）。
+- 回归：ctest -R 'v3|validation_metrics' 11/11；test_validation_metrics 7/7、test_v3_trainer 18/18、test_v3_save_artifacts 3/3 全绿。既有红 test_gl_command_batch::batch_release_reacquire 同签名复现，登记既有红非本线引入。
+- model 侧真实 CLI（zhizhiworkroom，val_interval=10，12 epoch）：重建后 epoch 10 出现 `[trainer] Class Images Instances Box(P R mAP50 mAP50-95)` 逐类+all + val_loss=27.138695 + 验证图 + _best；非验证轮无表/val_loss。首跑无表系 model.exe 陈旧（mtime 早于 artifacts.cpp），重建后 PASS。
+
+### 📌 挂账 / 注意
+- v1 训练零改动、默认 n=8、T1 插桩 OFF 空展开、无读图、无 C5 越界；并行既有改动未触碰。
+- 剩余优化位置（T7 汇总，只读）：c2f 反向 440.72ms / detect_head 反向 236.96ms（P0）；前向 conv GEMM 仍 32×32、入口 39MB CPU 拷贝、clear_grads 37.5MB、loss/data CPU≈120ms/epoch（P1/P2）。Py 侧「8 batch 前向+反向 0.4s（CUDA，py 还多训练关键点）」是 fwd+bwd-only 口径，本库 bench 为完整训练步，两者不可直接等同。
+- 全量 ctest 385 项因 legacy 缺失 exe/挂起跑至 149/385 取消，以 scoped 11/11 + 三 exe 计数为准。
+
+---
+
 ## [Unreleased] - 2026-12-19（v3 执行器 GPU 批处理加速与批次预览 T1–T6，T1–T6 质量轮通过、最终质量轮通过）
 
 > 方案 `docs/compose/plans/2026-12-18-v3执行器GPU批处理加速与批次预览.md`（T1 首跑审计与基线 → T2 落盘对齐 → T3 批处理打通 → T3.5 启动崩溃修复 → T4 批次预览 → T5 训练提速 → T6 文档收口；路线 1 A 段串行，T1–T6 各自实现轮+质量轮通过，最终质量轮通过（2026-12-19，独立子代理，读数见验证段））。用户裁定原话：C4「3x是预期，2x为必须完成，<1s为最终方向，使劲往上靠」；数据集「后续数据集使用zhizhiworkroom」；缺省档「C：接 GPU 批前向/批反向（推荐）」；BN「接受标准 mini-batch BN（推荐）」；退出段「退出段 0xC0000005 为预存，成因复杂但无害。」；电源「由于电源策略改变，计时阶段会出现相同频次的时间膨胀，不计为性能退化」；C10 禁读图（范围「4 123」与 puss-anime，其他数据集正常）。版本未升号（仍 1.14.35）。

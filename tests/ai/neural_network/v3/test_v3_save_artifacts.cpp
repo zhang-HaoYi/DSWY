@@ -43,6 +43,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -153,6 +154,10 @@ NetworkConfig make_net() {
 // 只有 train 划分 ⇒ 同时覆盖「val 空回退训练集抽样」的预览取样路径）
 class stub_dataset final : public data::Dataset {
 public:
+    // with_val=false：无 val 划分（既有 T2 用例覆盖 val 空回退路径）；
+    // with_val=true：末 2 个样本为 val 划分（T5 验证间隔/best 门控用例）。
+    explicit stub_dataset(bool with_val = false) : with_val_(with_val) {}
+
     std::size_t size() const override { return kTrainSamples; }
 
     mylib::result<data::Sample> get(std::size_t index) const override {
@@ -186,17 +191,20 @@ public:
     }
 
     std::vector<std::size_t> indices_by_split(const std::string& split) const override {
+        std::vector<std::size_t> out;
         if (split == "train") {
-            std::vector<std::size_t> out;
-            for (std::size_t i = 0; i < kTrainSamples; ++i) out.push_back(i);
-            return out;
+            const std::size_t end = with_val_ ? kTrainSamples - 2 : kTrainSamples;
+            for (std::size_t i = 0; i < end; ++i) out.push_back(i);
+        } else if (split == "val" && with_val_) {
+            for (std::size_t i = kTrainSamples - 2; i < kTrainSamples; ++i) out.push_back(i);
         }
-        return {};  // 无 val 划分 ⇒ 覆盖 val 空回退路径
+        return out;  // 无 val 划分 ⇒ 空（覆盖 val 空回退路径）
     }
 
     const std::vector<std::string>& class_names() const override { return names_; }
 
 private:
+    bool with_val_ = false;
     std::vector<std::string> names_ = {"crop", "weed"};
 };
 
@@ -253,6 +261,11 @@ std::string dir_inventory(const std::filesystem::path& dir) {
     std::string out;
     for (const auto& n : names) out += (out.empty() ? "" : ",") + n;
     return out;
+}
+
+std::vector<char> read_file_bytes(const std::filesystem::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<char>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
 std::filesystem::path fresh_out_dir(const std::string& leaf) {
@@ -430,6 +443,83 @@ DEBUG_TEST(v3_save_artifacts, main_export_failure_is_deterministic) {
     DEBUG_ASSERT_FALSE(std::filesystem::exists(blocker / "t2_blocked.onnx"));
 
     std::filesystem::remove_all(base, ec);
+}
+
+// ── ③ T5：验证间隔门控验证图/best（有 val 划分、interval=2、4 epoch）────────────
+// 只在 1-based 第 2/4 轮（epoch 1/3）写验证图并参与 best；第 1/3 轮（epoch 0/2）即使
+// train_loss 更低也不得覆盖 best（_best.onnx 字节不变），首个验证轮之前不产 _best。
+DEBUG_TEST(v3_save_artifacts, validation_interval_gates_images_and_best) {
+    stub_dataset ds(/*with_val=*/true);
+    const std::filesystem::path out_dir = fresh_out_dir("val_interval");
+    const std::string model_name = "t5_val_gate";
+
+    v3train::TrainOptions train_cfg = make_train_cfg();
+    train_cfg.epochs = 4;
+    train_cfg.val_interval = 2;
+    auto trainer_r =
+        v3train::Trainer::create(make_net(), ds, train_cfg, make_trainer_opts());
+    DEBUG_ASSERT_TRUE(trainer_r.ok());
+    if (!trainer_r.ok()) return;
+    auto trainer = std::move(trainer_r).value();
+    DEBUG_ASSERT_TRUE(trainer->valid());
+
+    v3train::ArtifactsOptions art_opts;
+    art_opts.out_dir = out_dir.string();
+    art_opts.model_name = model_name;
+    art_opts.write_validation = true;
+    art_opts.write_visualization = false;
+    art_opts.val_interval = 2;
+    v3train::Artifacts artifacts(art_opts, make_export_opts(*trainer));
+
+    const auto best_path = out_dir / (model_name + "_best.onnx");
+    std::vector<char> best_bytes;
+    bool had_best = false;
+    int non_due_checked = 0;
+    for (int e = 0; e < train_cfg.epochs; ++e) {
+        auto epoch_r = trainer->train_epoch(e);
+        DEBUG_ASSERT_TRUE(epoch_r.ok());
+        if (!epoch_r.ok()) break;
+        const v3train::EpochStats& stats = epoch_r.value();
+        const bool due = ((e + 1) % art_opts.val_interval) == 0;
+        DEBUG_EXPECT_TRUE(stats.has_val == due);
+        DEBUG_EXPECT_TRUE(stats.val_available);
+        artifacts.on_epoch(*trainer, stats);
+
+        const auto epoch_png =
+            out_dir / "validation" / ("epoch_" + std::to_string(e + 1)) /
+            ("val_epoch_" + std::to_string(e + 1) + ".png");
+        const bool best_exists = std::filesystem::exists(best_path);
+        if (!due) {
+            // 非验证轮：不写验证图；best 不被 train_loss 覆盖（首个验证轮前不存在）
+            ++non_due_checked;
+            DEBUG_EXPECT_TRUE(!std::filesystem::exists(epoch_png));
+            if (!had_best) {
+                DEBUG_EXPECT_TRUE(!best_exists);
+            } else {
+                DEBUG_EXPECT_TRUE(best_exists);
+                DEBUG_EXPECT_TRUE(read_file_bytes(best_path) == best_bytes);
+            }
+        } else {
+            DEBUG_EXPECT_TRUE(std::filesystem::exists(epoch_png));
+            DEBUG_EXPECT_TRUE(best_exists);
+            best_bytes = read_file_bytes(best_path);
+            had_best = true;
+        }
+        std::cout << "[t5] epoch " << (e + 1) << " due=" << (due ? 1 : 0)
+                  << " has_val=" << (stats.has_val ? 1 : 0)
+                  << " val_loss=" << (stats.has_val ? stats.val_loss : -1.0f)
+                  << " best_exists=" << (best_exists ? 1 : 0) << std::endl;
+    }
+    DEBUG_EXPECT_TRUE(non_due_checked == 2);
+    DEBUG_EXPECT_TRUE(had_best);
+    // 到期轮各有一张验证图，非到期轮没有目录
+    for (int e = 1; e <= 4; ++e) {
+        const auto dir = out_dir / "validation" / ("epoch_" + std::to_string(e));
+        const bool due = (e % 2) == 0;
+        DEBUG_EXPECT_TRUE(std::filesystem::exists(dir) == due);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(out_dir, ec);
 }
 
 int main(int argc, char** argv) {

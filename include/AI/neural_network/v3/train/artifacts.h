@@ -17,6 +17,9 @@
 //     逐轮累积；val 划分为空时回退训练集抽样，见 collect_val_preview）
 //   - best 判定指标   <- v1 dag_trainer.cpp:2719-2721：本轮取得 val_loss 只看
 //     val_loss，否则回退训练 avg_loss（v3 无 val 划分时恒走回退臂）
+//     T5 修正：验证启用（val_available）但本轮未到期/无有效样本（has_val=false）时
+//     **不更新 best**（不能拿 train_loss 与 val_loss 混比）；val_available=false 时
+//     （无 val 划分或验证关闭）才保留 train_loss 回退。
 //
 // 失败口径（确定性、不静默）：
 //   - 主产物 <name>.onnx 导出失败：返回 mylib::result 失败，消息带 V3TR1027 与底层
@@ -50,6 +53,10 @@ struct ArtifactsOptions {
                                             // 0 = 不截断，取回退池全量）
     bool write_validation = true;           // validation/epoch_N/val_epoch_N.png 开关
                                             //（v1 由 val_interval>0 控制，同门）
+    // 验证间隔（T5）：验证图/检测指标只在 (epoch+1) % val_interval == 0 的验证轮触发
+    //（1-based 轮次；<=0 关闭，与 v1 val_interval>0 门同义）。缺省 1 = 保留既有
+    // 每轮写验证图行为；model 侧映射 app_config.val_interval（缺省 10）。
+    int val_interval = 1;
     bool write_visualization = true;        // visualization/ 曲线与混淆矩阵开关
 };
 
@@ -76,6 +83,10 @@ public:
 private:
     // 每轮验证拼图落盘（validation/epoch_N/val_epoch_N.png）；失败只打日志不中断
     void write_validation_image(Trainer& trainer, const EpochStats& stats);
+    // T6：验证轮检测评估表（逐类 + all 的 P/R/mAP50/mAP50-95）。
+    // 用低 conf（0.001）单独解码，只用于显示诊断，不改验证图/现有可视化口径；
+    // 失败/解码失败打 _war 告警、不崩。仅在验证轮（val_due）调用。
+    void print_validation_metrics(Trainer& trainer, int epoch_n);
     // 检测指标累积（混淆矩阵 / PR / F1 的数据源，v1 逐 val 轮累积同口径）；
     // targets/detections 与验证图同批（图与指标一份数据）
     void record_metrics(const std::vector<std::vector<float>>& targets,
