@@ -26,7 +26,7 @@
 
 设计要点：
 
-1. 处理器是全局单指针 `s_handler`，注册、替换、卸载都走 `set_assert_handler`，返回旧指针支持链式恢复。
+1. 处理器是全局单指针 `g_handler`，注册、替换、卸载都走 `set_assert_handler`，返回旧指针支持链式恢复。
 2. `debug_assertion_failed` 与处理器是否存在、是否 Release 构建无关，只要调用就走处理器；`DEBUG_ASSERT` 宏才受 `NDEBUG` 控制。
 3. 默认处理器的输出走 `detail::crash_safe_vprintf`，断言现场不依赖 `iostream` 一类可能已损坏的设施。
 
@@ -91,13 +91,13 @@ void debug_assertion_failed(const char* expression,
 
 处理流程（`debug_assertion_failed`，与实现一致）：
 
-1. 读取全局 `s_handler`，非空则调用它，得到 `cont`；未注册处理器时 `cont` 保持 `true`。
+1. 读取全局 `g_handler`，非空则调用它，得到 `cont`；未注册处理器时 `cont` 保持 `true`。
 2. `cont` 为假时中断：`_MSC_VER` 下执行 `__debugbreak()`，其余平台执行 `std::abort()`。
 3. `cont` 为真时函数返回，调用方继续执行。
 
 处理流程（`set_assert_handler`，与实现一致）：
 
-1. 保存旧指针 `s_handler`，把全局指针换成 `handler`。
+1. 保存旧指针 `g_handler`，把全局指针换成 `handler`。
 2. 非 `NDEBUG` 且 `_MSC_VER` 时，调用 `_CrtSetReportHook2(_CRT_RPTHOOK_INSTALL, msvc_hook)` 注册 CRT 报告钩子（每次调用都会再注册一次）。
 3. 返回旧指针。
 
@@ -169,7 +169,7 @@ void debug_assertion_failed(const char* expression,
 
 | 项目 | 行为 |
 |---|---|
-| `s_handler` 的读写 | 普通全局指针，无锁无原子（与实现一致） |
+| `g_handler` 的读写 | 普通全局指针，无锁无原子（与实现一致） |
 | 处理器上下文 | 任意线程触发就调用注册的函数，处理器内部的线程安全由实现者负责 |
 | 堆分配 | `debug_assertion_failed` 本身不分配；默认处理器在打印栈时会分配（`stack_trace` 内部） |
 

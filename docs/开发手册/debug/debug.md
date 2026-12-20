@@ -79,7 +79,7 @@ debug.hpp
 | `DEBUG_ASSERT` 编译为空 | 定义了 `NDEBUG` | 宏分支，见 [assert.md §5](./assert.md) |
 | `debug_assertion_failed` 照常调用处理器 | 任意构建模式 | 与 `NDEBUG` 无关，见 [assert.md §5](./assert.md) |
 
-> ⚠️ 源码内 `include/debug/README.md` 写的"Release 下内部逻辑自动为空"只对栈捕获和 `DEBUG_ASSERT` 宏成立。`set_assert_handler`、`debug_assertion_failed`、`resolve_symbol` 在 Release 构建里照常执行，手册以实现为准。
+> ⚠️ 源码内 `include/debug/README.md` 曾写"Release 下内部逻辑自动为空"（过宽），已修正为"仅 `DEBUG_ASSERT` 宏与栈捕获为空实现"，与本手册 §4 对照表一致。`set_assert_handler`、`debug_assertion_failed`、`resolve_symbol` 在 Release 构建里照常执行，以实现为准。
 
 ## 6. 旧版兼容接口
 

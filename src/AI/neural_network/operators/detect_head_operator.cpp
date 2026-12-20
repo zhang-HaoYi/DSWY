@@ -264,6 +264,16 @@ inline bool dh_prof_enabled() {
     return on;
 }
 
+// T9：阶段 C 头 dx 就地融合加开关（每调用读 env，缺省关、仅精确 "1" 开；按 T8 SANITIZE
+// 先例，batch8 同窗 A/B 未能证明缺省开不劣：off 124.304 / on 124.471，+0.13% 噪声）。
+// =1 且 DX12 + fp32 + 1..4 尺度时一次 dispatch 覆盖 ns 个尺度的 cls_dx += reg_dx（就地
+// 写回 cls 缓冲，result 复用，省 ns 次分配与 ns-1 次 dispatch）；条件不满足或未开（缺省）
+// 回退既有逐尺度 ElementwiseAddOperator::add_gpu(cls, reg) 新分配路径。
+inline bool dh_bwd_add_fused_enabled() {
+    const char* e = std::getenv("MYLIB_DH_BWD_ADD_FUSED");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
 struct DhProfTimer {
     bool on;
     std::chrono::steady_clock::time_point t0;
@@ -977,6 +987,17 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
                     "DetectHead backward: 梯度总长非法");
     }
 
+    // T9 归因探针（MYLIB_DH_PROFILE=1，缺省不读时钟/不打印）：阶段 A/B/C 的 CPU 录制墙钟
+    // 与 dispatch 数增量；纯只读，不改数值/顺序。
+    const bool dh_prof_gpu = dh_prof_enabled();
+    std::chrono::steady_clock::time_point prof_t0{}, prof_tA{}, prof_tB{}, prof_tC{};
+    unsigned long long prof_d0 = 0, prof_dA = 0, prof_dB = 0, prof_dC = 0;
+    if (dh_prof_gpu) {
+        prof_t0 = std::chrono::steady_clock::now();
+        auto* pd0 = ctx.dispatcher();
+        prof_d0 = pd0 ? pd0->dispatch_count() : 0;
+    }
+
     // ── 阶段 A：按 n_inputs 分配 ns 对头梯度 + dispatch disassemble ──
     // 双射：assemble 每输出元素恰读一个头元素 ⇒ 逆向每 flat 元素恰写一个头
     // 元素；Σ_{s<ns} N*(co+ro)*sp[s] == total_out ⇒ 头缓冲全量覆盖，无需预清零。
@@ -1076,6 +1097,10 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
         return fail(mylib::error_code::internal_error,
                     "DetectHead backward: 拆分 dispatch 失败: " + dr.error_message);
     }
+    if (dh_prof_gpu) {
+        prof_tA = std::chrono::steady_clock::now();
+        prof_dA = disp->dispatch_count();
+    }
 
     // ── 阶段 B：逐尺度 ns 对链 GPU 反向（串行提交；GPU 批内 dispatch 本身并行）──
     // depth=1 头为 Conv2d（有 backward_gpu_tensor）；depth=3 为 BranchComposite
@@ -1119,20 +1144,114 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
         reg_g[s] = std::move(rr).value();
     }
 
+    if (dh_prof_gpu) {
+        prof_tB = std::chrono::steady_clock::now();
+        prof_dB = disp ? disp->dispatch_count() : 0;
+    }
+
     // ── 阶段 C：逐尺度 dx_cls + dx_reg → result[s] ──
+    // T9：MYLIB_DH_BWD_ADD_FUSED（缺省开）且 DX12 + fp32 + 各尺度 cls/reg 等长时，用一次
+    // k_detect_bwd_add_fused_hlsl dispatch 就地写回 cls 头 dx（cls += reg），result 复用该
+    // 缓冲（省 ns 次分配与 ns-1 次 dispatch）；否则按既有逐尺度 add_gpu 新分配路径。
     std::vector<gpu::GpuTensor> result;
     result.reserve(n_inputs);
-    for (size_t s = 0; s < n_inputs; ++s) {
-        auto sum = ElementwiseAddOperator::add_gpu(cls_g[s], reg_g[s]);
-        if (!sum.ok()) {
-            return fail(sum.error(),
-                        "DetectHead backward: 第 " + std::to_string(s) +
-                        " 尺度 dx 累加失败: " + sum.message());
+    bool fused_add = dh_bwd_add_fused_enabled() &&
+                     (ctx.backend() == rhi::backend_type::directx12) &&
+                     (dt == gpu::GpuDType::fp32) && n_inputs >= 1 && n_inputs <= 4;
+    size_t dx_total = 0;
+    if (fused_add) {
+        for (size_t s = 0; s < n_inputs; ++s) {
+            if (!cls_g[s].has_gpu_buffer() || !reg_g[s].has_gpu_buffer() ||
+                cls_g[s].element_count() != reg_g[s].element_count() ||
+                cls_g[s].element_count() == 0) {
+                fused_add = false;
+                break;
+            }
+            dx_total += cls_g[s].element_count();
+            if (dx_total > 0x7fffffffull) {
+                fused_add = false;
+                break;
+            }
         }
-        gpu::GpuTensor out = std::move(sum).value();
-        // 输出形状与 CPU result 同形（cached_input_shapes_[s]）
-        out.set_shape(cached_input_shapes_[s]);
-        result.push_back(std::move(out));
+    }
+    if (fused_add) {
+        std::vector<uint32_t> off_pc(4, 0), cnt_pc(4, 0);
+        size_t running = 0;
+        for (size_t s = 0; s < n_inputs; ++s) {
+            off_pc[s] = static_cast<uint32_t>(running);
+            cnt_pc[s] = static_cast<uint32_t>(cls_g[s].element_count());
+            running += cls_g[s].element_count();
+        }
+        rhi::compute_shader_config cfg;
+        cfg.shader_source = gpu::shaders::k_detect_bwd_add_fused_hlsl;
+        cfg.name = "detect_bwd_add_fused";
+        cfg.entry_point = "main";
+        cfg.local_size_x = 256;
+        cfg.push_constants = {
+            static_cast<uint32_t>(dx_total), static_cast<uint32_t>(n_inputs),
+            off_pc[0], off_pc[1], off_pc[2], off_pc[3],
+            cnt_pc[0], cnt_pc[1], cnt_pc[2], cnt_pc[3],
+            0u, 0u, 0u, 0u, 0u, 0u
+        };
+        std::vector<rhi::descriptor_binding> bindings;
+        for (int i = 0; i < 8; ++i) {
+            bindings.push_back({static_cast<uint32_t>(i),
+                                rhi::descriptor_type::storage_buffer, 1, 0});
+        }
+        if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+            return fail(mylib::error_code::internal_error,
+                        "DetectHead backward: 设置阶段 C 融合着色器失败");
+        }
+        // u0..u7 = cls0,reg0,...,cls3,reg3；未用尺度槽绑 cls0（shader 按 cnt 判定不触碰）
+        for (int slot = 0; slot < 8; ++slot) {
+            const size_t scale = static_cast<size_t>(slot) / 2;
+            const bool is_reg = (slot % 2) == 1;
+            gpu::GpuTensor* src = nullptr;
+            if (scale < n_inputs) {
+                src = is_reg ? &reg_g[scale] : &cls_g[scale];
+            } else {
+                src = &cls_g[0];
+            }
+            disp->bind_buffer(static_cast<uint32_t>(slot),
+                              &src->buffer(), rhi::descriptor_type::storage_buffer);
+        }
+        auto dr = disp->dispatch_global(static_cast<uint32_t>(dx_total), 1, 1);
+        if (!dr.success) {
+            return fail(mylib::error_code::internal_error,
+                        "DetectHead backward: 阶段 C 融合调度失败: " + dr.error_message);
+        }
+        for (size_t s = 0; s < n_inputs; ++s) {
+            cls_g[s].set_shape(cached_input_shapes_[s]);
+            result.push_back(std::move(cls_g[s]));
+        }
+    } else {
+        for (size_t s = 0; s < n_inputs; ++s) {
+            auto sum = ElementwiseAddOperator::add_gpu(cls_g[s], reg_g[s]);
+            if (!sum.ok()) {
+                return fail(sum.error(),
+                            "DetectHead backward: 第 " + std::to_string(s) +
+                            " 尺度 dx 累加失败: " + sum.message());
+            }
+            gpu::GpuTensor out = std::move(sum).value();
+            // 输出形状与 CPU result 同形（cached_input_shapes_[s]）
+            out.set_shape(cached_input_shapes_[s]);
+            result.push_back(std::move(out));
+        }
+    }
+
+    if (dh_prof_gpu) {
+        prof_tC = std::chrono::steady_clock::now();
+        prof_dC = disp ? disp->dispatch_count() : 0;
+        const auto ms = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        std::fprintf(stderr,
+                     "[dh-prof] bwd_gpu disasm=%.3f branch=%.3f sum=%.3f fused_add=%d "
+                     "disp=%llu/%llu/%llu\n",
+                     ms(prof_t0, prof_tA), ms(prof_tA, prof_tB), ms(prof_tB, prof_tC),
+                     fused_add ? 1 : 0,
+                     prof_dA - prof_d0, prof_dB - prof_dA, prof_dC - prof_dB);
+        std::fflush(stderr);
     }
 
     return mylib::result<std::vector<gpu::GpuTensor>>::success(std::move(result));

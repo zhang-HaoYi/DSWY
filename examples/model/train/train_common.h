@@ -18,6 +18,11 @@ using AI::neural_network::NetworkConfig;
 using AI::neural_network::OperatorConfig;
 using AI::neural_network::training::TrainConfig;
 
+/// 按数据集路径形态配置 DatasetConfig：完整目录（annotations/instances.json）或
+/// .json 文件按 dswy 语义直读（保留关键点/v 口径/视频帧）；ndjson 等既有形态保持原路径。
+/// 不修改库代码 dataset_registry/ndjson_converter（T5 范围）。
+void configure_dataset(NetworkConfig& cfg, const TrainAppConfig& app_cfg);
+
 /// 构建 TrainConfig
 TrainConfig build_train_config(const TrainAppConfig& app_cfg);
 /// 构建训练配置摘要文本（供确认菜单展示，不走控制台日志输出）

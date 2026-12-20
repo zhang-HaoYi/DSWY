@@ -2,6 +2,7 @@
 
 #include "types.h"
 #include "descriptor_set.h"
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -322,6 +323,17 @@ namespace rhi {
             for (const auto& r : reqs) {
                 if (!download_buffer_from_gpu(r.staging, r.out_data, r.size)) return false;
             }
+            return true;
+        }
+
+        // ===== 后端唯一执行线程（GL 提交执行器）接入 =====
+        // 资源创建/上传这类「会触达 GPU 的设备调用」同样受 GL 单线程约束：跨线程
+        // 调用须投递到执行线程。缺省三件套 = 无此概念（DX12/VK/WebUI 原地执行）。
+        // 语义与 command_buffer 的同名三件套一致。
+        virtual bool has_submit_executor() const { return false; }
+        virtual bool is_executor_thread() const { return true; }
+        virtual bool run_on_submit_executor(const std::function<void()>& fn) {
+            if (fn) fn();
             return true;
         }
     };

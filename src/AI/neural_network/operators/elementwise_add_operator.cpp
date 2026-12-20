@@ -26,7 +26,10 @@
 #include "AI/neural_network/gpu/shaders/fp16_select.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 namespace AI::neural_network::operators {
 
@@ -36,6 +39,10 @@ namespace {
 inline float sanitize(float v) {
     return (std::isnan(v) || std::isinf(v)) ? 0.0f : v;
 }
+
+// T8 诊断（MYLIB_C2F_BWD_TRACE=3）：非 dst 版 add_gpu 的分配段耗时，供 dst 版统一打点
+//（dst 版本身无分配段，恒 0）。仅诊断用，缺省不读时钟。
+thread_local double g_t8_add_alloc_ms = 0.0;
 
 } // anonymous namespace
 
@@ -147,12 +154,70 @@ mylib::result<gpu::GpuTensor> ElementwiseAddOperator::add_gpu(
     }
 
     gpu::GpuTensor out;
-    if (!ctx.allocate_gpu_tensor(out, n, a.layout(), a.dtype())) {
+    {
+        const char* tr_e = std::getenv("MYLIB_C2F_BWD_TRACE");
+        const bool tr3 = (tr_e != nullptr && tr_e[0] == '3' && tr_e[1] == '\0');
+        // 仅在 TRACE=3 时读时钟：缺省路径无 steady_clock 计时开销（env 仍按每调用读纪律读取）
+        std::chrono::steady_clock::time_point ta0{};
+        if (tr3) ta0 = std::chrono::steady_clock::now();
+        const bool ok = ctx.allocate_gpu_tensor(out, n, a.layout(), a.dtype());
+        if (tr3) {
+            g_t8_add_alloc_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - ta0).count();
+        }
+        if (!ok) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, ctx.last_error());
+        }
+    }
+    // 形状/shader/绑定/调度全在 dst 重载里（与 in-place 路径同一实现，避免两份漂移）
+    return add_gpu(a, b, out);
+}
+
+mylib::result<gpu::GpuTensor> ElementwiseAddOperator::add_gpu(
+    const gpu::GpuTensor& a, const gpu::GpuTensor& b, gpu::GpuTensor& dst) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
         return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, ctx.last_error());
+            mylib::error_code::unavailable, "ElementwiseAdd: GPU 上下文不可用");
+    }
+    if (!a.has_gpu_buffer() || !b.has_gpu_buffer()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "ElementwiseAdd: 输入缺少 GPU 缓冲");
+    }
+    const size_t n = a.element_count();
+    if (n == 0 || b.element_count() != n) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument, "ElementwiseAdd: 元素数不匹配");
+    }
+    if (a.dtype() != b.dtype()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "ElementwiseAdd: 双操作数存储精度不一致，回退 CPU");
+    }
+    // T8 dst 守卫：目标缓冲必须已就位且与操作数同轴（元素数/存储精度），
+    // 不满足即 failure —— 绝不静默改回「新分配」（那会让 in-place 开关假生效）。
+    if (!dst.has_gpu_buffer() || dst.element_count() != n) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "ElementwiseAdd: 目标缓冲未就位或元素数不一致（dst 需预分配）");
+    }
+    if (dst.dtype() != a.dtype()) {
+        return mylib::result<gpu::GpuTensor>::failure(
+            mylib::error_code::invalid_argument,
+            "ElementwiseAdd: 目标缓冲存储精度与操作数不一致");
     }
     // 形状随 a 传播（逐元素加不改变形状）；调用方据此解析 B/C/H/W
-    if (a.has_shape()) out.set_shape(a.shape());
+    // （in-place 时 dst 即 a，形状相同，重复设置为幂等）
+    if (a.has_shape()) dst.set_shape(a.shape());
+
+    // T8 诊断（MYLIB_C2F_BWD_TRACE=3）：add_gpu 四段计时（alloc/shader/bind/dispatch），
+    // 用于定位 c2f 反向「每 dispatch 录制 1.36ms」的去向；缺省（未设/≠3）零行为变化。
+    // alloc 段取非 dst 版的分配耗时（dst 版本身无分配，g_t8_add_alloc_ms 恒 0）。
+    const char* tr_e = std::getenv("MYLIB_C2F_BWD_TRACE");
+    const bool tr3 = (tr_e != nullptr && tr_e[0] == '3' && tr_e[1] == '\0');
+    std::chrono::steady_clock::time_point t_v{}, t_s1{}, t_b1{};
+    if (tr3) t_v = std::chrono::steady_clock::now();
 
     auto* disp = ctx.dispatcher();
     rhi::compute_shader_config cfg;
@@ -180,20 +245,34 @@ mylib::result<gpu::GpuTensor> ElementwiseAddOperator::add_gpu(
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "ElementwiseAdd 着色器设置失败");
     }
+    if (tr3) t_s1 = std::chrono::steady_clock::now();
     // a/b 为 const&：bind_buffer 只借用 shared_ptr 的地址做描述符写入与保活快照，
     // 不修改指针本身，故 const_cast 安全（与 channel_slice_operator.cpp 同写法）
     disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(a.buffer()),
                       rhi::descriptor_type::storage_buffer);
     disp->bind_buffer(1, &const_cast<std::shared_ptr<rhi::buffer>&>(b.buffer()),
                       rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(2, &out.buffer(), rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(2, &dst.buffer(), rhi::descriptor_type::storage_buffer);
+    if (tr3) t_b1 = std::chrono::steady_clock::now();
 
     auto dr = disp->dispatch_global(static_cast<uint32_t>(n), 1, 1);
     if (!dr.success) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "ElementwiseAdd 调度失败: " + dr.error_message);
     }
-    return mylib::result<gpu::GpuTensor>::success(std::move(out));
+    if (tr3) {
+        const auto t_d1 = std::chrono::steady_clock::now();
+        const auto ms = [](auto x, auto y) {
+            return std::chrono::duration<double, std::milli>(y - x).count();
+        };
+        std::fprintf(stderr,
+                     "[c2f-add-trace] n=%llu alloc=%.3f shader=%.3f bind=%.3f disp=%.3f batch=%d\n",
+                     static_cast<unsigned long long>(n), g_t8_add_alloc_ms, ms(t_v, t_s1),
+                     ms(t_s1, t_b1), ms(t_b1, t_d1), (disp && disp->is_batching()) ? 1 : 0);
+        std::fflush(stderr);
+    }
+    // 返回缓冲共享视图（**不 move dst**：in-place 调用方的驻留槽必须保留缓冲）
+    return mylib::result<gpu::GpuTensor>::success(dst.share_buffer());
 }
 
 mylib::result<gpu::ComputeOutput> ElementwiseAddOperator::forward_device(

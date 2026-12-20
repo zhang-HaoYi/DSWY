@@ -36,6 +36,27 @@ using namespace AI::neural_network;
 using namespace AI::neural_network::training;
 namespace app {
 
+void configure_dataset(NetworkConfig& cfg, const TrainAppConfig& app_cfg) {
+    namespace fs = std::filesystem;
+    const std::string& path = app_cfg.dataset_path;
+    std::error_code ec;
+    bool dswy = false;
+    if (fs::is_regular_file(path, ec) || fs::is_directory(path, ec)) {
+        const fs::path p(path);
+        // 完整目录：path 为目录且含 annotations/instances.json；或 path 直接指向 instances.json。
+        if (fs::is_directory(p, ec)) {
+            dswy = fs::is_regular_file(p / "annotations" / "instances.json", ec);
+        } else if (p.filename() == "instances.json") {
+            dswy = true;
+        }
+    }
+    cfg.dataset.type = dswy ? "dswy" : "ndjson";
+    cfg.dataset.path = path;
+    cfg.dataset.img_size = 640;
+    cfg.dataset.cache_size = 32;
+    cfg.dataset.download_images = true;
+}
+
 /// 构建 TrainConfig
 TrainConfig build_train_config(const TrainAppConfig& app_cfg) {
     TrainConfig cfg;

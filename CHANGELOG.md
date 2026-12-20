@@ -7,6 +7,41 @@
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
 
+## [Unreleased] - 2026-12-20（rhi/GL 唯一执行线程：提交执行器落地）]
+
+> 前置：为可整体回退先做 rhi 快照提交 `630021e5`（DX12 多贴图表堆 + fence 埋点缺省登记 + rhi 手册/检查点）与 `5c24e9c8`（根目录 rhi 旧文档删除）。
+> 用户裁定原话：「你先把整个rhi提交一下」；「rhi的全部代码，到时候错了好回退」；「然后，按照理论最优解实时一下上述方案」；「dx12的错误如果是预存的着色器转换则不需要顾虑。」
+> 方案背景：OpenGL 上下文同一时刻只绑一个线程（spike GL-③ 实测），多线程各自 make_current_on_thread 抢占带来切换开销与持有者追踪的复杂状态；改为「唯一执行线程 + 其它线程经 submit_and_wait 投递」。版本未升号（仍 1.14.35）。
+
+### ✨ Added
+- **feat(rhi/opengl) · gl_submit_executor（GL 唯一执行线程）**：新增 `include/rhi/opengl/gl_submit_executor.h`（header-only 进程级单例）——执行线程登记/接管/交还/撤销、post 投递（执行线程原地执行、其它线程入队阻塞）、pump 与 pump_until、执行权交接等在执行任务结束后才改写、无执行线程时拒绝投递（不隐式在无线程上下文执行）、诊断计数（pending/executed/owner_epoch）。
+- **feat(rhi) · 后端三件套虚接口**：`resources.h` 的 command_buffer 与 `device.h` 新增 has_submit_executor / is_executor_thread / run_on_submit_executor（缺省 = 无执行线程概念、原地执行），DX12/VK/WebUI 零改动；GL 后端在 `gl_command.h` / `gl_device.h` 覆写为转发到提交执行器。
+- **feat(rhi/opengl) · 执行权生命周期接线**：`gl_context.h` initialize 成功登记执行线程、make_current_on_thread 经执行器串行接管、done_current 交还执行权、shutdown 撤销执行权（在队任务按失败回传，投递方不悬挂）。
+- **feat(rhi) · 计算路径五处投递**：`compute_shader.h` 的单算子发射段（begin→发射→提交→错误取走→池账本整段）、批尾 consume_batch（同整段，错误线程局部必须与发射同线程）、begin_batch 的 cmd_buffer->begin、create_shader / create_compute_pipeline / create_buffer / create_texture（仅 device 调用本体投递、结果回填调用线程绑定态）。
+- **test(rhi) · test_gl_submit_executor**：五用例（原地投递、跨线程投递真跑 glFinish、设备级创建跨线程、执行权交接纪元与收回、无执行线程拒绝），真实 GL 上下文夹具 + 真空跑自描述汇总行，注册进 `tests/rhi/CMakeLists.txt` 聚合列表。
+- **docs(rhi) · 手册与登记同轮**：新增 `docs/开发手册/rhi/opengl/gl_submit_executor.md`（概念模型/API/行为/接入点清单/开关/测试/易错点），`rhi/README.md` 两处索引登记，`rhi/debug/README.md` 统一映射表登记 `RHI_GL_SUBMIT_EXECUTOR`。
+
+### 🔧 Changed
+- **perf(rhi/opengl) · 发行段跨线程投递**：`gl_command.h` 的 submit_and_wait（glFinish）、submit_deferred（glFenceSync）、wait_deferred（glClientWaitSync + 句柄消费）抽为发行段 helper，跨线程时投递到执行线程执行；执行线程原地等待时等待前后各 pump(0) 推进他人排队的投递。
+- **refactor(rhi) · consume_batch 拆分**：原函数体改名 consume_batch_inline，新增 consume_batch 入口按「后端无执行线程或当前即执行线程 → 原地」分流，DX12 路径逐位不变。
+
+### 📊 验证
+- `test_gl_submit_executor` 5/5 真跑（真空跑 0/5，真实 GL 上下文，AMD Radeon 610M / GL 4.6）。
+- 聚合目标 `test_rhi` 构建通过；ctest rhi 相关 34 项：31 Passed / 3 Failed，三条失败经 `git stash` 基线复跑逐条相同（同用例、同数量）⇒ 均为既有失败：`test_gl_layer_consistency` 4 条（activation_backward relu6/silu、fused_dual_output_batch_tiling、sppf_backward_no_download）、`test_gl_command_batch` 1 条（batch_release_reacquire）、`test_rhi_dx12` 2 条（vector_add / grayscale_conversion，按用户裁定为预存着色器转换问题，不追）。
+- GL 既有回归全绿：test_gl_bind_state、test_rhi_fp16_ext_probe、test_gl_buffer_pool_overflow、test_gl_device_lds、test_rhi_int_format、test_ui_rhi_batch_gl、test_rhi_deferred_submit_gl/dx12。
+
+### 📌 挂账 / 注意
+- 批尾同步仍为 glFinish（在执行线程上等待，队列被 GPU 节拍化）：fence 化 + 投递方等 CV、执行线程空闲 0 超时轮询为下一步（T2-A 的 submit_deferred/wait_deferred 基建已具备）。
+- 执行线程的阻塞等待点必须泵：已接入 gl_command 两处原地等待；上层等待点（如 AsyncInferenceEngine 主线程等结果处）尚未接入，跨线程投递在这些场景会饿死。
+- AI 推理 worker 仍走 make_current_on_thread 抢占（legacy 路径行为不变）：改为纯投递需先处理 ensure_descriptor_set 等触碰 thread_local 绑定态 bs() 的段（不得整体投递，见手册 §4.5）。
+- 未接入投递的裸 GL 仍直接在调用线程执行：postprocess / src/CV/gpu / src/ui_rhi / UI 窗口适配层等约 450 处，须随引擎侧渲染线程化一并迁移。
+- 死锁窗口（本轮未消除）：投递方持有 frame_slot::m 期间投递并阻塞，若执行线程同时要取同一槽互斥即互相等待；规避口径为跨线程双方使用不同帧槽（acquire_frame_slot / set_current_slot），已写入手册易错点。
+- 仓库既有损坏对象：`git fsck` 报 broken tree `19fae63d1ae2249ca0da4b02d32316baccc5dda8`（引用者 tree `17e001f3`），导致每次提交后的 auto-gc repack 失败；与本次改动无关，建议单独排查。
+
+---
+
+
+
 ## [Unreleased] - 2026-12-20（example 数据集标注专项：train/val/test 划分与 DSWY 视频帧正式支持 T1–T5）
 
 > 方案 `docs/compose/plans/2026-12-20-example数据集标注专项-数据集划分与视频帧解码.md`（会话 s-a699184535，13 检查点齐全，含 T3 阻断缺陷修复+审查闭环、T6 收尾前小修）。用户裁定原话：「那就是记错了，不用管他」（cvs 笔误，后覆盖为「CSV 也要纳入」）；「目标是数据集标注软件，跟旧分支无关」；「软件导出的json文件为 名称.dswy.json，期望是一个完整的数据集集且标注文件名称为instances.json」；「硬约束：子代理不要读图片，图片都是违规的」；「instances.json就是DSWY语义，ndjson转换出来的文件就是DSWY语义」；「ndjson文件靠同名的缓存命中规避下载，这个不要删，即暴露当前走ndjson的路径并扩充dswy数据集」；「新导出的完整目录…但加载时说资源不存在，使用了噪声图」；「我确定数据集不存在损坏的图片」。版本未升号（仍 1.14.35）。

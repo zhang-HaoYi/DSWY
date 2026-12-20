@@ -22,6 +22,7 @@
 #include "train/train_v3.h"
 
 #include "app_config.h"
+#include "train/train_common.h"
 #include "train/train_presets.h"
 
 #include <cstdint>
@@ -148,6 +149,12 @@ v3train::TrainOptions map_train_options(const TrainAppConfig& app_cfg,
     cfg.save_every = app_cfg.save_every;
     cfg.checkpoint_dir = out_dir;
     cfg.log = true;
+    // T13：混合精度与动态 loss scale 真实映射到 v3（此前 V3 静默忽略 app_cfg.autocast，
+    // 同一菜单项只对 v1 生效）。库侧 TrainOptions 缺省 false 不改；CPU/非 DX12 由
+    // Trainer 打告警 no-op/拒绝，主权重/优化器/BN 统计/loss 保持 fp32。
+    cfg.autocast = app_cfg.autocast;
+    cfg.loss_scale_init = app_cfg.loss_scale_init;
+    cfg.loss_scale_growth_interval = app_cfg.loss_scale_growth_interval;
     cfg.evaluate_val = app_cfg.val_interval > 0;
     // T5：v1 语义的验证间隔（app_config.val_interval 缺省 10）显式映射到库侧；
     // evaluate_val 仍是总开关，val_interval<=0 时两者同时关闭验证。
@@ -215,12 +222,9 @@ void run_training_v3(TrainAppConfig& app_cfg) {
     NetworkConfig net_config;
     if (!resolve_network_config(app_cfg, net_config)) return;
 
-    // 数据集（与 v1 同一份 DatasetConfig 口径）
-    net_config.dataset.type = "ndjson";
-    net_config.dataset.path = app_cfg.dataset_path;
-    net_config.dataset.img_size = 640;
-    net_config.dataset.cache_size = 32;
-    net_config.dataset.download_images = true;
+    // 数据集（与 v1 同一份 DatasetConfig 口径）：完整目录/instances.json 走 dswy 语义，
+    // 其余形态保持 ndjson 原路径（T5 库代码去 ndjson 依赖不在此改）。
+    configure_dataset(net_config, app_cfg);
 
     LOG_INFO("[v3] 创建数据集...");
     auto dataset = registry::DatasetRegistry::create(net_config.dataset);
@@ -264,6 +268,18 @@ void run_training_v3(TrainAppConfig& app_cfg) {
     LOG_INFO("[v3] 开始训练: {} 轮, 批大小={}, 优化器={}, lr={}, seed=42, 设备={}",
              train_cfg.epochs, train_cfg.batch_size, train_cfg.optimizer, train_cfg.lr,
              device == compute::compute_device::CPU ? "CPU" : "RHI");
+    // T13：让「V3 是否走 fp16」可见（V3 不再静默忽略 UI 的 autocast 项）。
+    if (train_cfg.autocast) {
+        if (device == compute::compute_device::CPU) {
+            LOG_WARN("[v3] 混合精度 autocast=开启，但设备为 CPU：库侧 no-op（保持 fp32）");
+        } else {
+            LOG_INFO("[v3] 混合精度 autocast=开启：路线 A（存储 fp16 + 计算 fp32）；"
+                     "loss_scale_init={}, growth_interval={}",
+                     train_cfg.loss_scale_init, train_cfg.loss_scale_growth_interval);
+        }
+    } else {
+        LOG_INFO("[v3] 混合精度 autocast=关闭（fp32 缺省路径）");
+    }
 
     // ── 产物落盘器（T2）：对齐 v1 去掉 _config.json 的全套产物 ────────────────
     // <name>.onnx / <name>_best.onnx / <name>_final.onnx 快照、

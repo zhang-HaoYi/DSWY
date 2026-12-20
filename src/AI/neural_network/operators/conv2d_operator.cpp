@@ -65,6 +65,28 @@ inline bool conv_bwd_gemm_enabled() {
     const char* e = std::getenv("MYLIB_V3_CONV_BWD_GEMM");
     return !(e != nullptr && e[0] == '0' && e[1] == '\0');
 }
+// T9：1x1 卷积反向直达路径开关（每调用读 env，同进程可切；缺省开、仅精确 "0" 关；
+// 缺省极性由 batch8 同窗 A/B 决定，见 train.md 开关表）：
+//   MYLIB_V3_CONV_BWD_1X1_DX：k=1,S=1,P=0 且 IC>=32 的 dX 免 col_dy 物化，直接以 dy 为
+//       右矩阵做 32x32 分块 GEMM（单 dispatch，省一次 col dispatch 与 col 缓冲）；0=回退
+//       既有 col_dy + GEMM 路径。累加序与 col+GEMM 逐项一致（均沿 OC 升序）。
+//   MYLIB_V3_CONV_BWD_1X1_DW：k=1 的 dW 绕过 OC*IC*K*K>=1024 规模门槛走 GEMM（split-K +
+//       reduce）；0=回退既有 WN<=1024 组归约 / 逐元素核。非 1x1 卷积仍守原门槛。
+//   MYLIB_V3_CONV_BWD_DWDB_FUSE：dW GEMM 链顺带产出 db（GEMM 核按 split 累加 dy 行和，
+//       splits==1 直写 db；splits>1 由 reduce 核同时收口 dW 与 db），省去 Step 3 的独立
+//       db dispatch；0=db 仍走独立 256 线程组归约核。仅 use_dw_gemm 路径生效。
+inline bool conv_bwd_1x1_dx_enabled() {
+    const char* e = std::getenv("MYLIB_V3_CONV_BWD_1X1_DX");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
+inline bool conv_bwd_1x1_dw_enabled() {
+    const char* e = std::getenv("MYLIB_V3_CONV_BWD_1X1_DW");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
+inline bool conv_bwd_dwdb_fuse_enabled() {
+    const char* e = std::getenv("MYLIB_V3_CONV_BWD_DWDB_FUSE");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
 
 // 从配置读取整数结构参数（支持 int / double），缺失返回默认值
 size_t get_uint_param(const OperatorConfig& config, const std::string& key, size_t default_val) {
@@ -1655,8 +1677,22 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     // （如 3→16@640 旧 5.7 ms vs 新 37.8 ms；16→32@320 旧 14.3 vs 新 18.7）；
     // dW 的 32x32 分块对极小输出（OC*KK<1024）有 tile 浪费，旧组归约更快（3→16@640 旧 4.9 vs 新 5.9）。
     const bool use_dx_gemm = use_gemm_bwd && IC >= 32;
+    // T9：1x1 无 im2col 直达 dX（只限 k=1,S=1,P=0，输出与输入同 H/W）。col_dy 对 1x1 只是
+    // 把 dy 按 (oc,b,hw) 重排，直接读 dy 省一次 col dispatch 与 kdim*s_total 缓冲；累加序与
+    // col+GEMM 相同（K=oc 升序，kk 步长 8，块内 k 升序）。IC>=32 与 N 维工作组分块上限
+    // 仍守既有门槛（超限回退 col+GEMM）。
+    const std::size_t dx_s_total = static_cast<std::size_t>(B) *
+                                   static_cast<std::size_t>(H) *
+                                   static_cast<std::size_t>(W);
+    const std::size_t dx_max_groups_y = ctx.device_limits().max_compute_work_group_count[1]
+                                            ? ctx.device_limits().max_compute_work_group_count[1]
+                                            : 65535u;
+    const bool use_dx_direct_1x1 = use_gemm_bwd && IC >= 32 && k == 1 && S == 1 && P == 0 &&
+                                   conv_bwd_1x1_dx_enabled() &&
+                                   ((dx_s_total + 31) / 32) <= dx_max_groups_y;
     const bool use_dw_gemm = use_gemm_bwd &&
-                             (static_cast<std::size_t>(OC) * static_cast<std::size_t>(KK) >= 1024u);
+                             ((static_cast<std::size_t>(OC) * static_cast<std::size_t>(KK) >= 1024u) ||
+                              (k == 1 && conv_bwd_1x1_dw_enabled()));
 
     // Step 1: grad_input（dx = W^T * dy，融合 col2im）
     // P2：dx 存储随 dy（与反向着色器变体同轴）
@@ -1667,7 +1703,45 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             mylib::error_code::internal_error, "backward grad_input 分配失败");
     }
 
-    if (use_dx_gemm) {
+    if (use_dx_direct_1x1) {
+        // ── T9：1x1 直达 dX GEMM（k_conv2d_backward_input_gemm_1x1_hlsl）──
+        // dX[M=IC, N=B*H*W] = W^T[IC, OC] x dy[OC, B*H*W]；A 按权重原生 [OC][IC] 转置读，
+        // B 按 (b,oc,hw) 直接读 dy，单 dispatch 覆盖全部 N（无 col 缓冲、无 tile 循环）。
+        rhi::compute_shader_config cfg;
+        cfg.shader_source = gpu::shaders::k_conv2d_backward_input_gemm_1x1_hlsl;
+        cfg.name = "conv2d_backward_input_gemm_1x1";
+        cfg.entry_point = "main";
+        cfg.local_size_x = 8;
+        cfg.local_size_y = 8;
+        cfg.push_constants = {
+            static_cast<uint32_t>(IC),                         // [0] M = IC
+            static_cast<uint32_t>(OC),                         // [1] Kdim = OC
+            static_cast<uint32_t>(H * W),                      // [2] HW
+            static_cast<uint32_t>(dx_s_total),                 // [3] Nlimit = B*HW
+            0u, 0u, 0u, 0u
+        };
+        std::vector<rhi::descriptor_binding> bindings = {
+            {0, rhi::descriptor_type::storage_buffer, 1, 0},
+            {1, rhi::descriptor_type::storage_buffer, 1, 0},
+            {2, rhi::descriptor_type::storage_buffer, 1, 0}
+        };
+        if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error,
+                "backward grad_input 1x1 GEMM 着色器设置失败");
+        }
+        disp->bind_buffer(0, &gpu_w.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(2, &gpu_dx.buffer(), rhi::descriptor_type::storage_buffer);
+        const uint32_t gx_1x1 = static_cast<uint32_t>(((IC + 31) / 32) * 8);
+        const uint32_t gy_1x1 = static_cast<uint32_t>(((dx_s_total + 31) / 32) * 8);
+        auto dr = disp->dispatch_global(gx_1x1, gy_1x1, 1);
+        if (!dr.success) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error,
+                "backward grad_input 1x1 GEMM 调度失败: " + dr.error_message);
+        }
+    } else if (use_dx_gemm) {
         // ── T2 新路径：col_dy[OC*K*K, B*H*W] × W^T[IC, OC*K*K] → dx[B,IC,H,W] ──
         // 与 forward 的 im2col+GEMM 同构：按 SSBO 预算切 tile，逐 tile 构造 col 后 GEMM。
         const std::size_t k2 = static_cast<std::size_t>(k) * static_cast<std::size_t>(k);
@@ -1838,6 +1912,19 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     // 更慢；空间分段+二段归约版与旧内核持平（不计入收益），故不采用。
     const bool par_fp32 = (grad_output.dtype() == gpu::GpuDType::fp32) &&
                           conv_bwd_parallel_enabled();
+    // T9：dW GEMM 链内融合 db（MYLIB_V3_CONV_BWD_DWDB_FUSE）。GEMM 核在 A 块载入时按
+    // split 累加 dy 行和；splits==1 由 GEMM 直写 db，splits>1 写 db partial 后由 reduce 核
+    // 同时收口 dW 与 db。省去 Step 3 的独立 db dispatch（保留原 fp32 组归约核为回退）。
+    const bool db_fuse = use_dw_gemm && conv_bwd_dwdb_fuse_enabled();
+    gpu::GpuTensor gpu_db;
+    bool db_done = false;   // true = db 已由 dW GEMM 链写出，Step 3 跳过
+    if (db_fuse) {
+        if (!ctx.allocate_gpu_tensor(gpu_db, OC, LayoutKind::image,
+                                     gpu::GpuDType::fp32)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "backward grad_bias 分配失败");
+        }
+    }
     if (use_dw_gemm) {
         // ── T2 新路径：32x32 分块 dW + 空间 split-K ──
         // 块数不足时按空间维切 split（每 split 写 partial，reduce 按 split 升序合并）。
@@ -1857,6 +1944,7 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
         if (chunk > 0) splits = (ktot + chunk - 1) / chunk;
 
         gpu::GpuTensor gpu_dw_partial;
+        gpu::GpuTensor gpu_db_partial;
         gpu::GpuTensor* dw_target = &gpu_dw;
         if (splits > 1) {
             const std::size_t partial_elems = splits * static_cast<std::size_t>(OC) *
@@ -1868,6 +1956,15 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
                     "backward grad_weights 分块 partial 分配失败: " + ctx.last_error());
             }
             dw_target = &gpu_dw_partial;
+            if (db_fuse) {
+                if (!ctx.allocate_gpu_tensor(gpu_db_partial,
+                                             splits * static_cast<std::size_t>(OC),
+                                             LayoutKind::image, gpu::GpuDType::fp32)) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error,
+                        "backward grad_bias 分块 partial 分配失败: " + ctx.last_error());
+                }
+            }
         }
         {
             rhi::compute_shader_config cfg;
@@ -1876,6 +1973,8 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             cfg.entry_point = "main";
             cfg.local_size_x = 8;
             cfg.local_size_y = 8;
+            // [13]=db_mode：0=不写 db，1=直写 gpu_db（splits==1），2=写 db partial
+            const uint32_t db_mode = db_fuse ? ((splits > 1) ? 2u : 1u) : 0u;
             cfg.push_constants = {
                 static_cast<uint32_t>(OC), static_cast<uint32_t>(IC),
                 static_cast<uint32_t>(k), static_cast<uint32_t>(OH),
@@ -1883,12 +1982,13 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
                 static_cast<uint32_t>(S), static_cast<uint32_t>(P),
                 static_cast<uint32_t>(H), static_cast<uint32_t>(W),
                 static_cast<uint32_t>(B), static_cast<uint32_t>(splits),
-                static_cast<uint32_t>(chunk), 0u, 0u, 0u
+                static_cast<uint32_t>(chunk), db_mode, 0u, 0u
             };
             std::vector<rhi::descriptor_binding> bindings = {
                 {0, rhi::descriptor_type::storage_buffer, 1, 0},
                 {1, rhi::descriptor_type::storage_buffer, 1, 0},
-                {2, rhi::descriptor_type::storage_buffer, 1, 0}
+                {2, rhi::descriptor_type::storage_buffer, 1, 0},
+                {3, rhi::descriptor_type::storage_buffer, 1, 0}
             };
             if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
                 return mylib::result<gpu::GpuTensor>::failure(
@@ -1898,6 +1998,10 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
             disp->bind_buffer(1, &gpu_x.buffer(), rhi::descriptor_type::storage_buffer);
             disp->bind_buffer(2, &dw_target->buffer(), rhi::descriptor_type::storage_buffer);
+            // db_mode==0 时 shader 不访问 u3；仍绑定合法缓冲以满足描述符校验
+            gpu::GpuTensor* db_bind = db_fuse
+                ? ((splits > 1) ? &gpu_db_partial : &gpu_db) : &gpu_dw;
+            disp->bind_buffer(3, &db_bind->buffer(), rhi::descriptor_type::storage_buffer);
             const uint32_t gx = static_cast<uint32_t>(((OC + 31) / 32) * 8);
             const uint32_t gy = static_cast<uint32_t>(((KK + 31) / 32) * 8);
             auto dr = disp->dispatch_global(gx, gy, static_cast<uint32_t>(splits));
@@ -1914,10 +2018,14 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             cfg.entry_point = "main";
             cfg.local_size_x = 256;
             const uint32_t wn = static_cast<uint32_t>(OC * KK);
-            cfg.push_constants = { wn, static_cast<uint32_t>(splits), wn };
+            // [3]=db_count：0=不写 db；>0=同时把各 split 的 db partial 按 split 升序求和
+            cfg.push_constants = { wn, static_cast<uint32_t>(splits), wn,
+                                   db_fuse ? static_cast<uint32_t>(OC) : 0u };
             std::vector<rhi::descriptor_binding> bindings = {
                 {0, rhi::descriptor_type::storage_buffer, 1, 0},
-                {1, rhi::descriptor_type::storage_buffer, 1, 0}
+                {1, rhi::descriptor_type::storage_buffer, 1, 0},
+                {2, rhi::descriptor_type::storage_buffer, 1, 0},
+                {3, rhi::descriptor_type::storage_buffer, 1, 0}
             };
             if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
                 return mylib::result<gpu::GpuTensor>::failure(
@@ -1926,6 +2034,10 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             }
             disp->bind_buffer(0, &gpu_dw_partial.buffer(), rhi::descriptor_type::storage_buffer);
             disp->bind_buffer(1, &gpu_dw.buffer(), rhi::descriptor_type::storage_buffer);
+            gpu::GpuTensor* db_partial_bind = db_fuse ? &gpu_db_partial : &gpu_dw_partial;
+            gpu::GpuTensor* db_out_bind = db_fuse ? &gpu_db : &gpu_dw;
+            disp->bind_buffer(2, &db_partial_bind->buffer(), rhi::descriptor_type::storage_buffer);
+            disp->bind_buffer(3, &db_out_bind->buffer(), rhi::descriptor_type::storage_buffer);
             auto dr = disp->dispatch_global(wn, 1, 1);
             if (!dr.success) {
                 return mylib::result<gpu::GpuTensor>::failure(
@@ -1933,6 +2045,7 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
                     "backward grad_weights reduce 调度失败: " + dr.error_message);
             }
         }
+        db_done = db_fuse;
     } else {
         const bool par_dw_fp32 = (grad_output.dtype() == gpu::GpuDType::fp32) &&
                                  conv_bwd_dw_parallel_enabled();
@@ -1992,58 +2105,62 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
 
     // Step 3: grad_bias（db = sum_spatial(dy)）
     // P2：db = 参数梯度 scratch 保持 fp32（同 Step 2）
-    gpu::GpuTensor gpu_db;
-    if (!ctx.allocate_gpu_tensor(gpu_db, OC, LayoutKind::image,
-                                 gpu::GpuDType::fp32)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, "backward grad_bias 分配失败");
-    }
+    // T9：db 已由 dW GEMM 链产出（db_fuse）时整段跳过，省一次 db dispatch。
+    if (!db_done) {
+        if (!gpu_db.has_gpu_buffer() &&
+            !ctx.allocate_gpu_tensor(gpu_db, OC, LayoutKind::image,
+                                     gpu::GpuDType::fp32)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "backward grad_bias 分配失败");
+        }
 
-    rhi::compute_shader_config cfg3;
-    if (par_fp32) {
-        const auto pick = gpu::shaders::pick_shader(
-            gpu::shaders::k_conv2d_backward_bias_par_glsl, nullptr,
-            gpu::shaders::k_conv2d_backward_bias_par_hlsl, nullptr,
-            "conv2d_backward_bias_par",
-            ctx.backend() == rhi::backend_type::directx12, false);
-        cfg3.shader_source = pick.source;
-        cfg3.name = pick.name;
-    } else {
-        const auto pick = gpu::shaders::pick_shader(
-            gpu::shaders::k_conv2d_backward_bias_glsl,
-            gpu::shaders::k_conv2d_backward_bias_fp16_glsl,
-            gpu::shaders::k_conv2d_backward_bias_hlsl,
-            gpu::shaders::k_conv2d_backward_bias_fp16_hlsl,
-            "conv2d_backward_bias",
-            ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
-        cfg3.shader_source = pick.source;
-        cfg3.name = pick.name;
-    }
-    cfg3.entry_point = "main";
-    cfg3.local_size_x = 256;
-    cfg3.push_constants = {
-        static_cast<uint32_t>(OC), static_cast<uint32_t>(OH), static_cast<uint32_t>(OW),
-        static_cast<uint32_t>(B)
-    };
+        rhi::compute_shader_config cfg3;
+        if (par_fp32) {
+            const auto pick = gpu::shaders::pick_shader(
+                gpu::shaders::k_conv2d_backward_bias_par_glsl, nullptr,
+                gpu::shaders::k_conv2d_backward_bias_par_hlsl, nullptr,
+                "conv2d_backward_bias_par",
+                ctx.backend() == rhi::backend_type::directx12, false);
+            cfg3.shader_source = pick.source;
+            cfg3.name = pick.name;
+        } else {
+            const auto pick = gpu::shaders::pick_shader(
+                gpu::shaders::k_conv2d_backward_bias_glsl,
+                gpu::shaders::k_conv2d_backward_bias_fp16_glsl,
+                gpu::shaders::k_conv2d_backward_bias_hlsl,
+                gpu::shaders::k_conv2d_backward_bias_fp16_hlsl,
+                "conv2d_backward_bias",
+                ctx.backend() == rhi::backend_type::directx12, grad_output.dtype());
+            cfg3.shader_source = pick.source;
+            cfg3.name = pick.name;
+        }
+        cfg3.entry_point = "main";
+        cfg3.local_size_x = 256;
+        cfg3.push_constants = {
+            static_cast<uint32_t>(OC), static_cast<uint32_t>(OH), static_cast<uint32_t>(OW),
+            static_cast<uint32_t>(B)
+        };
 
-    std::vector<rhi::descriptor_binding> bindings3 = {
-        {0, rhi::descriptor_type::storage_buffer, 1, 0},
-        {1, rhi::descriptor_type::storage_buffer, 1, 0}
-    };
-    if (!disp->set_shader(cfg3) || !disp->create_and_bind_descriptor_set(bindings3)) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, "backward grad_bias 着色器设置失败");
-    }
-    disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
-    disp->bind_buffer(1, &gpu_db.buffer(), rhi::descriptor_type::storage_buffer);
+        std::vector<rhi::descriptor_binding> bindings3 = {
+            {0, rhi::descriptor_type::storage_buffer, 1, 0},
+            {1, rhi::descriptor_type::storage_buffer, 1, 0}
+        };
+        if (!disp->set_shader(cfg3) || !disp->create_and_bind_descriptor_set(bindings3)) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error, "backward grad_bias 着色器设置失败");
+        }
+        disp->bind_buffer(0, &gpu_dy.buffer(), rhi::descriptor_type::storage_buffer);
+        disp->bind_buffer(1, &gpu_db.buffer(), rhi::descriptor_type::storage_buffer);
 
-    auto dr3 = par_fp32
-                   ? disp->dispatch_global(static_cast<uint32_t>(OC) * 256u, 1, 1)
-                   : disp->dispatch_global(static_cast<uint32_t>(OC), 1, 1);
-    if (!dr3.success) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error, "backward grad_bias 调度失败: " + dr3.error_message);
-    }
+        auto dr3 = par_fp32
+                       ? disp->dispatch_global(static_cast<uint32_t>(OC) * 256u, 1, 1)
+                       : disp->dispatch_global(static_cast<uint32_t>(OC), 1, 1);
+        if (!dr3.success) {
+            return mylib::result<gpu::GpuTensor>::failure(
+                mylib::error_code::internal_error,
+                "backward grad_bias 调度失败: " + dr3.error_message);
+        }
+    }  // if (!db_done)
 
     // T-P1B：参数梯度只写 GPU scratch，批内禁止 download（否则下载即 flush 拆批）。
     // Epilogue 在 end_batch_submit 之后经 flush_param_grads_to_parameters 统一读回累加。

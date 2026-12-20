@@ -18,6 +18,10 @@
 //   batch     —— DX12 缺省（MYLIB_V3_TRAIN_BATCH 未设，批化节拍）
 //   persample —— DX12 逐样本 GPU 常驻档（MYLIB_V3_TRAIN_BATCH=0）
 //   cpu       —— CPU 臂（device=CPU，缺省批化节拍；MYLIB_V3_TRAIN_BATCH 未设）
+// T13 fp16 开关（显式开启才走，库侧缺省仍 fp32）：臂名加 `_fp16` 后缀即把
+//   TrainOptions.autocast=true（路线 A：存储 fp16 + 计算 fp32；CPU 臂为 no-op）。
+//   同进程 A/B 例：`--arms batch,batch_fp16`（同窗 off/on 配对，epoch0 各自丢弃），
+//   `--arms cpu,cpu_fp16` 验证 CPU no-op，`--arms persample_fp16` 逐样本 fp16。
 // 进程级开关（归因用，须跨进程切换；未设=开）：
 //   MYLIB_V3_TRAIN_CMD_BATCH=0 / MYLIB_V3_TRAIN_GRAD_EPILOGUE=0
 //
@@ -26,6 +30,12 @@
 //       [--epochs 5] [--take 8] [--batch 8] [--breakdown]
 // --breakdown：逐样本 GPU 档下单独计时 forward / backward 两段（同源样本、零 dPred），
 //   用于算子/内核层归因；不参与训练损失读数。
+// --ab-env NAME[,NAME...]：同进程配对 A/B，按迭代/轮次奇偶交替把列出的 env 置 "0"/"1"。
+//   · 与 --breakdown 同用：强制 MYLIB_V3_TRAIN_BATCH=0（逐样本臂），按迭代奇偶交替，
+//     打印 [bench-ab] 的 fwd/bwd 中位（n_each≈10）——内核级归因，不是 batch8 门协议。
+//   · 不带 --breakdown：对非 CPU 臂按 epoch 交替，epoch0 丢弃、其余按 epoch 奇偶配对，
+//     打印 [bench-ab] 的 ms_per_img 中位（batch 臂即 batch8 端到端同窗配对门协议）。
+//     例：--arms batch --epochs 9 --ab-env MYLIB_V3_C2F_BWD_RESIDENT,MYLIB_V3_C2F_BWD_ADD_INPLACE,MYLIB_V3_C2F_BWD_SLICE_FIXED,MYLIB_V3_C2F_BWD_SANITIZE
 // 退出码：0 = 跑完；1 = 硬失败。
 //
 // 说明：本 bench 不读图（C10），数据由 DetectDataset 解码；证据只取日志/读数。
@@ -89,10 +99,20 @@ struct bench_args {
     int img = 640;
     bool breakdown = false;
     std::string dataset = "examples/model/res/datasets/zhizhiworkroom";
-    // T5 同进程 A/B：--breakdown 下按迭代奇偶交替该环境变量的 "0"/"1"（配对消噪）。
-    // 空 = 不切换。仅用于内核级归因（如 MYLIB_V3_CONV_BWD_PARALLEL）。
+    // T5 同进程 A/B：--breakdown 下按迭代奇偶交替该环境变量的 "0"/"1"（配对消噪）；
+    // 不带 --breakdown 时按 epoch 奇偶交替（batch 臂 = batch8 端到端配对）。
+    // 支持逗号分隔多个 env 名（整组同开/同关）；空 = 不切换。
     std::string ab_env;
 };
+
+// T13：臂名后缀 `_fp16` 表示 TrainOptions.autocast=true（显式 fp16 存储开关；
+// 缺省臂名不带后缀 = fp32）。base 名校验/切换环境变量用去掉后缀的名字。
+bool arm_has_fp16(const std::string& arm) {
+    return arm.size() > 5 && arm.compare(arm.size() - 5, 5, "_fp16") == 0;
+}
+std::string arm_base_name(const std::string& arm) {
+    return arm_has_fp16(arm) ? arm.substr(0, arm.size() - 5) : arm;
+}
 
 bool parse_args(int argc, char** argv, bench_args& a) {
     for (int i = 1; i < argc; ++i) {
@@ -143,7 +163,8 @@ bool parse_args(int argc, char** argv, bench_args& a) {
     }
     if (a.epochs <= 0 || a.take == 0 || a.batch == 0 || a.img <= 0 || a.arms.empty()) return false;
     for (const auto& arm : a.arms) {
-        if (arm != "batch" && arm != "persample" && arm != "cpu") {
+        const std::string base = arm_base_name(arm);
+        if (base != "batch" && base != "persample" && base != "cpu") {
             std::cerr << "[bench] 未知臂: " << arm << std::endl;
             return false;
         }
@@ -154,6 +175,19 @@ bool parse_args(int argc, char** argv, bench_args& a) {
 std::string env_or_unset(const char* name) {
     const char* e = std::getenv(name);
     return (e == nullptr) ? std::string("<unset>") : std::string(e);
+}
+
+// --ab-env 支持逗号分隔的 env 名列表：value 为 "0"/"1" 时逐个设置，"" 时逐个清除。
+void set_env_csv(const std::string& names, const char* value) {
+    std::size_t pos = 0;
+    while (pos <= names.size()) {
+        const std::size_t comma = names.find(',', pos);
+        const std::string name = names.substr(
+            pos, (comma == std::string::npos) ? std::string::npos : comma - pos);
+        if (!name.empty()) _putenv_s(name.c_str(), value);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
 }
 
 double median_of(std::vector<double> v) {
@@ -284,7 +318,7 @@ int main(int argc, char** argv) {
         std::vector<double> ab0_bwd, ab1_bwd, ab0_fwd, ab1_fwd;
         for (int it = 0; it < 21; ++it) {
             if (!a.ab_env.empty()) {
-                _putenv_s(a.ab_env.c_str(), (it % 2 == 0) ? "0" : "1");
+                set_env_csv(a.ab_env, (it % 2 == 0) ? "0" : "1");
             }
             const auto d0 = disp ? disp->dispatch_count() : 0;
             const auto t0 = std::chrono::steady_clock::now();
@@ -349,20 +383,23 @@ int main(int argc, char** argv) {
                       << " bwd_first_off=" << (ab0_bwd.empty() ? 0.0 : ab0_bwd.front())
                       << " bwd_first_on=" << (ab1_bwd.empty() ? 0.0 : ab1_bwd.front())
                       << std::endl;
-            _putenv_s(a.ab_env.c_str(), "");
+            set_env_csv(a.ab_env, "");
         }
         _putenv_s("MYLIB_V3_TRAIN_BATCH", "");
         return 0;
     }
 
     for (const auto& arm : a.arms) {
-        // 臂切换：逐样本臂显式 env=0；批化/CPU 臂恢复未设（缺省批化）
-        if (arm == "persample") {
+        // 臂切换：逐样本臂显式 env=0；批化/CPU 臂恢复未设（缺省批化）。
+        // `_fp16` 后缀臂只影响 TrainOptions.autocast（显式开关），不改批节拍。
+        const bool arm_fp16 = arm_has_fp16(arm);
+        const std::string base_arm = arm_base_name(arm);
+        if (base_arm == "persample") {
             _putenv_s("MYLIB_V3_TRAIN_BATCH", "0");
         } else {
             _putenv_s("MYLIB_V3_TRAIN_BATCH", "");
         }
-        const bool cpu_arm = (arm == "cpu");
+        const bool cpu_arm = (base_arm == "cpu");
         v3train::TrainerOptions opts;
         opts.train = v3train::sample_scope_train_config();
         opts.train.epochs = a.epochs;
@@ -379,6 +416,8 @@ int main(int argc, char** argv) {
         opts.train.evaluate_val = false;
         opts.train.device = cpu_arm ? compute::compute_device::CPU
                                     : compute::compute_device::RHI;
+        // T13：显式 fp16 开关（缺省 false = fp32）；CPU 臂 fp16 由库侧 no-op。
+        opts.train.autocast = arm_fp16;
         opts.img_size = a.img;
         opts.shuffle = false;
         opts.max_train_samples = train_idx.size();
@@ -392,33 +431,68 @@ int main(int argc, char** argv) {
         auto* disp = compute::compute_context::instance().dispatcher();
         const auto disp0 = disp ? disp->dispatch_count() : 0;
         const auto wall0 = std::chrono::steady_clock::now();
-        auto fit = tr.value()->fit();
-        const auto wall1 = std::chrono::steady_clock::now();
-        if (!fit.ok()) {
-            std::cerr << "[bench] fit 失败: " << fit.message() << std::endl;
-            return 1;
+        // 非 breakdown 下的 --ab-env：非 CPU 臂按 epoch 交替 env（epoch0 作冷启动丢弃），
+        // 同一 Trainer 对象 / 同进程配对，消跨进程功率与负载漂移；CPU 臂不做 GPU 开关 A/B。
+        const bool ab_epoch = !a.ab_env.empty() && !cpu_arm;
+        std::vector<v3train::EpochStats> epoch_stats;
+        if (ab_epoch) {
+            for (int ep = 0; ep < a.epochs; ++ep) {
+                set_env_csv(a.ab_env, (ep % 2 == 0) ? "0" : "1");
+                auto er = tr.value()->train_epoch(ep);
+                if (!er.ok()) {
+                    std::cerr << "[bench] train_epoch 失败: " << er.message() << std::endl;
+                    return 1;
+                }
+                epoch_stats.push_back(er.value());
+            }
+            set_env_csv(a.ab_env, "");
+        } else {
+            auto fit = tr.value()->fit();
+            if (!fit.ok()) {
+                std::cerr << "[bench] fit 失败: " << fit.message() << std::endl;
+                return 1;
+            }
+            epoch_stats = fit.value();
         }
+        const auto wall1 = std::chrono::steady_clock::now();
         const double wall_s = std::chrono::duration<double>(wall1 - wall0).count();
         const auto disp1 = disp ? disp->dispatch_count() : 0;
-        std::vector<double> ms_per_img;
+        std::vector<double> ms_per_img, ab0_ms, ab1_ms;
         double warm_ms_per_img = 0.0;
-        for (const auto& es : fit.value()) {
+        for (const auto& es : epoch_stats) {
             const double ms = es.seconds * 1000.0 / static_cast<double>(es.train_samples);
             if (es.epoch == 0) {
                 warm_ms_per_img = ms;
             } else {
                 ms_per_img.push_back(ms);
+                if (ab_epoch) {
+                    if (es.epoch % 2 == 0) ab0_ms.push_back(ms);
+                    else ab1_ms.push_back(ms);
+                }
             }
             std::cout << "[bench-epoch] arm=" << arm << " epoch=" << es.epoch
                       << " epoch_s=" << es.seconds << " samples=" << es.train_samples
                       << " batches=" << es.batches << " ms_per_img=" << ms
-                      << " loss=" << es.train_loss << std::endl;
+                      << " loss=" << es.train_loss
+                      << (ab_epoch ? ((es.epoch % 2 == 0) ? " ab=0" : " ab=1") : "")
+                      << std::endl;
         }
         const double med = median_of(ms_per_img);
         std::cout << "[bench-summary] arm=" << arm << " wall_s=" << wall_s
                   << " cold_ms_per_img=" << warm_ms_per_img << " median_ms_per_img=" << med
                   << " dispatch_total=" << (disp1 - disp0)
+                  << " autocast=" << (tr.value()->autocast_active() ? 1 : 0)
+                  << " loss_scale_enabled=" << (tr.value()->loss_scale_enabled() ? 1 : 0)
+                  << " loss_scale=" << tr.value()->loss_scale()
+                  << " skipped_steps=" << tr.value()->skipped_steps()
                   << " gpu=" << tr.value()->gpu_stats().summary() << std::endl;
+        if (ab_epoch) {
+            std::cout << "[bench-ab] env=" << a.ab_env << " arm=" << arm
+                      << " mode=epoch-paired n_each=" << ab0_ms.size()
+                      << " ms_per_img_median off=" << median_of(ab0_ms)
+                      << " on=" << median_of(ab1_ms)
+                      << " (epoch0 warmup dropped; off=env 0, on=env 1)" << std::endl;
+        }
     }
     _putenv_s("MYLIB_V3_TRAIN_BATCH", "");
     return 0;

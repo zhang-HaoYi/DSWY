@@ -24,7 +24,7 @@ namespace debug::test {
 namespace {
 
 // ── 命令行过滤匹配（简单通配符：* 匹配任意字符，? 匹配单个字符） ──
-bool WildcardMatch(const std::string& pattern, const std::string& text) {
+bool wildcard_match(const std::string& pattern, const std::string& text) {
     std::size_t p = 0, t = 0;
     std::size_t star = std::string::npos, match = 0;
 
@@ -51,17 +51,17 @@ bool WildcardMatch(const std::string& pattern, const std::string& text) {
 }
 
 // ── 测试全名：suite.test ──
-std::string FullName(const test_info& info) {
+std::string full_name(const test_info& info) {
     return info.suite_name + "." + info.test_name;
 }
 
 // ── 崩溃信息格式化 ──
-std::string FormatCrashMessage(const std::string& what) {
+std::string format_crash_message(const std::string& what) {
     return "CRASH: " + what;
 }
 
 // ── 运行单个测试（包含致命异常捕获） ──
-void RunTestCase(test_case* tc, test_result& result) {
+void run_test_case(test_case* tc, test_result& result) {
     set_current_test_result(&result);
 
     try {
@@ -110,7 +110,7 @@ void RunTestCase(test_case* tc, test_result& result) {
 // ── Windows SEH 崩溃拦截 ──
 #ifdef _WIN32
 
-LONG WINAPI GlobalExceptionFilter(EXCEPTION_POINTERS* info) {
+LONG WINAPI global_exception_filter(EXCEPTION_POINTERS* info) {
     // 全局兜底：打印崩溃堆栈后退出进程
     std::cerr << "\n[ UNHANDLED EXCEPTION ]\n";
     debug::stack_trace trace(2);
@@ -118,10 +118,10 @@ LONG WINAPI GlobalExceptionFilter(EXCEPTION_POINTERS* info) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-thread_local char s_crash_buffer[256];
+thread_local char g_crash_buffer[256];
 
 // 在 SEH 过滤表达式中使用，仅操作线程局部 POD 缓冲区，避免堆分配
-DWORD CaptureExceptionMessage(DWORD code) {
+DWORD capture_exception_message(DWORD code) {
     const char* msg = "unknown exception";
     switch (code) {
         case EXCEPTION_ACCESS_VIOLATION:          msg = "access violation"; break;
@@ -139,24 +139,24 @@ DWORD CaptureExceptionMessage(DWORD code) {
         default: break;
     }
     std::size_t len = std::strlen(msg);
-    if (len >= sizeof(s_crash_buffer)) {
-        len = sizeof(s_crash_buffer) - 1;
+    if (len >= sizeof(g_crash_buffer)) {
+        len = sizeof(g_crash_buffer) - 1;
     }
-    std::memcpy(s_crash_buffer, msg, len);
-    s_crash_buffer[len] = '\0';
+    std::memcpy(g_crash_buffer, msg, len);
+    g_crash_buffer[len] = '\0';
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
 // SEH 保护函数不能包含需要栈展开的 C++ 对象，因此参数使用原始 void*
-void RunTestSehBodyRaw(void* tc_void, void* result_void) {
-    RunTestCase(static_cast<test_case*>(tc_void),
+void run_test_seh_body_raw(void* tc_void, void* result_void) {
+    run_test_case(static_cast<test_case*>(tc_void),
                 *static_cast<test_result*>(result_void));
 }
 
-void RunTestWithSehRaw(void* tc_void, void* result_void) {
+void run_test_with_seh_raw(void* tc_void, void* result_void) {
     __try {
-        RunTestSehBodyRaw(tc_void, result_void);
-    } __except (CaptureExceptionMessage(GetExceptionCode())) {
+        run_test_seh_body_raw(tc_void, result_void);
+    } __except (capture_exception_message(GetExceptionCode())) {
         auto* result = static_cast<test_result*>(result_void);
         result->crashed = true;
     }
@@ -166,8 +166,8 @@ void RunTestWithSehRaw(void* tc_void, void* result_void) {
 
 // POSIX 崩溃拦截扩展点：使用 sigsetjmp/longjmp
 // 当前保留结构，完整实现可在需要时补充
-void RunTestWithSignal(test_case* tc, test_result& result) {
-    RunTestCase(tc, result);
+void run_test_with_signal(test_case* tc, test_result& result) {
+    run_test_case(tc, result);
 }
 
 #endif
@@ -215,7 +215,7 @@ int run_all_tests() {
 int run_all_tests(const runner_config& config) {
     // 注册全局未处理异常过滤器（Windows）
 #ifdef _WIN32
-    SetUnhandledExceptionFilter(GlobalExceptionFilter);
+    SetUnhandledExceptionFilter(global_exception_filter);
 #endif
 
     // 安装默认断言处理器，让 DEBUG_ASSERT 进入框架钩子
@@ -230,7 +230,7 @@ int run_all_tests(const runner_config& config) {
     // 仅列出测试名
     if (config.list_tests) {
         for (const auto& info : tests) {
-            std::cout << FullName(info) << "\n";
+            std::cout << full_name(info) << "\n";
         }
         return 0;
     }
@@ -241,10 +241,10 @@ int run_all_tests(const runner_config& config) {
     std::size_t crashed = 0;
 
     for (const auto& info : tests) {
-        const std::string full = FullName(info);
+        const std::string full = full_name(info);
 
         // 应用过滤
-        if (!config.filter.empty() && !WildcardMatch(config.filter, full)) {
+        if (!config.filter.empty() && !wildcard_match(config.filter, full)) {
             continue;
         }
 
@@ -258,14 +258,14 @@ int run_all_tests(const runner_config& config) {
         std::cout << "[ RUN      ] " << full << "\n";
 
 #ifdef _WIN32
-        RunTestWithSehRaw(tc.get(), &result);
+        run_test_with_seh_raw(tc.get(), &result);
 #else
-        RunTestWithSignal(tc.get(), result);
+        run_test_with_signal(tc.get(), result);
 #endif
 
         if (result.crashed) {
             ++crashed;
-            result.crash_message = FormatCrashMessage(s_crash_buffer);
+            result.crash_message = format_crash_message(g_crash_buffer);
             std::cerr << result.crash_message << "\n";
             debug::stack_trace trace(2);
             trace.print();

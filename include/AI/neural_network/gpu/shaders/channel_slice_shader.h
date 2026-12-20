@@ -393,4 +393,144 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// T8 融合拆分（MYLIB_V3_C2F_BWD_SLICE_FIXED）：把 grad_cat 的 (n+2) 个通道段
+// **一次 dispatch** 写进各自目标缓冲，替代 (n+2) 次 k_channel_slice_into_*。
+// c2f 反向的段→目标映射（与逐段版逐位一致）：
+//   seg0        → dst0 = grad_cv1（通道步长 2h、基址 0 —— 直接落进 grad_cv1 的
+//                  前半 [0,h)，使后面的 merge 只需回填 grad_f[1] 一段）
+//   seg i (i≥1) → dst_i = grad_f[i]（通道步长 h、基址 0）
+// 语义仍是「只写本段、区间外一个字节不碰」（与 k_channel_slice_into_* 相同）。
+//
+// binding: [0]=src, [1]=dst0, [2..8]=dst1..dst7（未用到的 dst 绑到 dst0：根签名
+//          要求全部绑定；shader 只在 seg<count 时写对应槽，未用槽永不写）
+// push_constants: [0]=B, [1]=C_src(=count*h), [2]=HW, [3]=count, [4]=total,
+//                 [5]=h, [6..7]=占位（cbuffer 16B 对齐）
+// 覆盖上限 count ≤ 8（= n+2 ≤ 8 ⇒ n ≤ 6）；超出时 c2f 回退逐段路径。
+// 仅提供 fp32 变体：融合路径在 c2f 内按 dtype==fp32 门控，fp16 走回退路径。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_channel_split_fused_glsl = R"(
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Src { float d[]; } src_buf;
+layout(std430, binding = 1) buffer Dst0 { float d[]; } dst0;
+layout(std430, binding = 2) buffer Dst1 { float d[]; } dst1;
+layout(std430, binding = 3) buffer Dst2 { float d[]; } dst2;
+layout(std430, binding = 4) buffer Dst3 { float d[]; } dst3;
+layout(std430, binding = 5) buffer Dst4 { float d[]; } dst4;
+layout(std430, binding = 6) buffer Dst5 { float d[]; } dst5;
+layout(std430, binding = 7) buffer Dst6 { float d[]; } dst6;
+layout(std430, binding = 8) buffer Dst7 { float d[]; } dst7;
+
+uniform int push_constant_1_0;  // B
+uniform int push_constant_1_1;  // C_src = count*h
+uniform int push_constant_1_2;  // HW
+uniform int push_constant_1_3;  // count
+uniform int push_constant_1_4;  // total = count*B*h*HW
+uniform int push_constant_1_5;  // h（每段通道数）
+uniform int push_constant_1_6;  // 占位
+uniform int push_constant_1_7;  // 占位
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    int total = push_constant_1_4;
+    if (gid >= uint(total)) return;
+
+    int B = push_constant_1_0;
+    int C_src = push_constant_1_1;
+    int HW = push_constant_1_2;
+    int count = push_constant_1_3;
+    int h = push_constant_1_5;
+
+    int segvol = B * h * HW;
+    int idx = int(gid);
+    int seg = idx / segvol;
+    if (seg >= count) return;            // 未用到的 dst 槽永不写
+    int rem = idx - seg * segvol;
+    int s = rem % HW;
+    int c = (rem / HW) % h;
+    int b = rem / (HW * h);
+
+    int src_idx = b * C_src * HW + (seg * h + c) * HW + s;
+    float v = src_buf.d[src_idx];
+
+    if (seg == 0) {
+        // dst0 = grad_cv1：通道步长 2h、基址 0（只写前半 [0,h)）
+        dst0.d[b * (2 * h) * HW + c * HW + s] = v;
+        return;
+    }
+    int d = b * h * HW + c * HW + s;
+    if (seg == 1)      dst1.d[d] = v;
+    else if (seg == 2) dst2.d[d] = v;
+    else if (seg == 3) dst3.d[d] = v;
+    else if (seg == 4) dst4.d[d] = v;
+    else if (seg == 5) dst5.d[d] = v;
+    else if (seg == 6) dst6.d[d] = v;
+    else               dst7.d[d] = v;
+}
+)";
+
+// HLSL（DX12 原生）：u0=src, u1=dst0, u2..u8=dst1..dst7；push_constants 同上（8 个 int）
+inline const char* k_channel_split_fused_hlsl = R"(
+RWStructuredBuffer<float> src_buf : register(u0);
+RWStructuredBuffer<float> dst0 : register(u1);
+RWStructuredBuffer<float> dst1 : register(u2);
+RWStructuredBuffer<float> dst2 : register(u3);
+RWStructuredBuffer<float> dst3 : register(u4);
+RWStructuredBuffer<float> dst4 : register(u5);
+RWStructuredBuffer<float> dst5 : register(u6);
+RWStructuredBuffer<float> dst6 : register(u7);
+RWStructuredBuffer<float> dst7 : register(u8);
+
+cbuffer ChannelSplitFusedParams : register(b0) {
+    int push_constant_1_0;  // B
+    int push_constant_1_1;  // C_src = count*h
+    int push_constant_1_2;  // HW
+    int push_constant_1_3;  // count
+    int push_constant_1_4;  // total = count*B*h*HW
+    int push_constant_1_5;  // h（每段通道数）
+    int push_constant_1_6;  // 占位
+    int push_constant_1_7;  // 占位
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    int total = push_constant_1_4;
+    if (gid >= uint(total)) return;
+
+    int B = push_constant_1_0;
+    int C_src = push_constant_1_1;
+    int HW = push_constant_1_2;
+    int count = push_constant_1_3;
+    int h = push_constant_1_5;
+
+    int segvol = B * h * HW;
+    int idx = int(gid);
+    int seg = idx / segvol;
+    if (seg >= count) return;
+    int rem = idx - seg * segvol;
+    int s = rem % HW;
+    int c = (rem / HW) % h;
+    int b = rem / (HW * h);
+
+    int src_idx = b * C_src * HW + (seg * h + c) * HW + s;
+    float v = src_buf[src_idx];
+
+    if (seg == 0) {
+        dst0[b * (2 * h) * HW + c * HW + s] = v;
+        return;
+    }
+    int d = b * h * HW + c * HW + s;
+    if (seg == 1)      dst1[d] = v;
+    else if (seg == 2) dst2[d] = v;
+    else if (seg == 3) dst3[d] = v;
+    else if (seg == 4) dst4[d] = v;
+    else if (seg == 5) dst5[d] = v;
+    else if (seg == 6) dst6[d] = v;
+    else               dst7[d] = v;
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

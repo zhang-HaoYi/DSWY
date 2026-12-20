@@ -98,12 +98,12 @@ int run_all_tests(const runner_config& config);
 
 处理流程（`run_all_tests(config)`，与实现一致）：
 
-1. Windows 下 `SetUnhandledExceptionFilter(GlobalExceptionFilter)`，进程级兜底见 §5.4。
+1. Windows 下 `SetUnhandledExceptionFilter(global_exception_filter)`，进程级兜底见 §5.4。
 2. `install_default_assert_handler()` 覆盖当前断言处理器。
 3. `set_stacktrace_enabled(!config.no_stacktrace)`。
 4. `list_tests` 为真时打印全部用例全名（不应用过滤），返回 `0`。
-5. 遍历注册表：`WildcardMatch(config.filter, 全名)` 不匹配则跳过；匹配则计数、工厂创建实例、回填套件名与用例名、打印 `[ RUN      ]` 行。
-6. Windows 用 `RunTestWithSehRaw` 包住执行，SEH 异常置 `result.crashed`；POSIX 直接调 `RunTestCase`。
+5. 遍历注册表：`wildcard_match(config.filter, 全名)` 不匹配则跳过；匹配则计数、工厂创建实例、回填套件名与用例名、打印 `[ RUN      ]` 行。
+6. Windows 用 `run_test_with_seh_raw` 包住执行，SEH 异常置 `result.crashed`；POSIX 直接调 `run_test_case`。
 7. 按结果打 `[       OK ]`、`[  FAILED  ]` 或 `[  CRASHED ]` 行。
 8. 打印汇总行，按 §5.5 返回。
 
@@ -111,7 +111,7 @@ int run_all_tests(const runner_config& config);
 
 ### 5.1 过滤规则
 
-匹配对象是用例全名 `suite_name + "." + test_name`，通配符语义（`WildcardMatch`，与实现一致）：
+匹配对象是用例全名 `suite_name + "." + test_name`，通配符语义（`wildcard_match`，与实现一致）：
 
 | 字符 | 含义 | 示例 |
 |---|---|---|
@@ -123,7 +123,7 @@ int run_all_tests(const runner_config& config);
 
 ### 5.2 用例执行序列
 
-`RunTestCase` 的调用序列与异常路径（与实现一致）：
+`run_test_case` 的调用序列与异常路径（与实现一致）：
 
 | 阶段 | 正常 | `fatal_exception` | `std::exception` | 其他异常 |
 |---|---|---|---|---|
@@ -136,7 +136,7 @@ int run_all_tests(const runner_config& config);
 
 > ⚠️ `test_body` 或 `set_up` 抛标准异常时，运行器会在捕获分支里补调 `tear_down`；如果第一次 `tear_down` 自己抛了 `std::exception`，外层捕获会再调一次 `tear_down`。夹具清理要写成可重复执行（与实现一致）。
 
-> ⚠️ Windows 下 SEH 崩溃让 `RunTestCase` 中途跳出，函数末尾的 `set_current_test_result(nullptr)` 不会执行，指针在下一个用例开始时才被覆盖。崩溃之后、下一个用例之前不要在别的线程里触发断言（与实现一致）。
+> ⚠️ Windows 下 SEH 崩溃让 `run_test_case` 中途跳出，函数末尾的 `set_current_test_result(nullptr)` 不会执行，指针在下一个用例开始时才被覆盖。崩溃之后、下一个用例之前不要在别的线程里触发断言（与实现一致）。
 
 ### 5.3 输出格式
 
@@ -158,11 +158,11 @@ int run_all_tests(const runner_config& config);
 
 | 平台 | 机制 | 崩溃后 |
 |---|---|---|
-| Windows | `RunTestWithSehRaw` 的 `__try` / `__except` 捕获 SEH 异常，过滤函数 `CaptureExceptionMessage` 按异常码写线程局部 256 字节缓冲 | 记 `crashed`，用例继续判定为 `[  CRASHED ]`，进程继续 |
-| Windows（进程级） | `GlobalExceptionFilter`（未处理异常过滤器） | 打印 `[ UNHANDLED EXCEPTION ]` 加栈后按 `EXCEPTION_EXECUTE_HANDLER` 终止进程 |
-| POSIX | `RunTestWithSignal` 直接调 `RunTestCase` | 无信号拦截，段错误等直接终止进程，源码留有 `sigsetjmp` 扩展点 |
+| Windows | `run_test_with_seh_raw` 的 `__try` / `__except` 捕获 SEH 异常，过滤函数 `capture_exception_message` 按异常码写线程局部 256 字节缓冲 | 记 `crashed`，用例继续判定为 `[  CRASHED ]`，进程继续 |
+| Windows（进程级） | `global_exception_filter`（未处理异常过滤器） | 打印 `[ UNHANDLED EXCEPTION ]` 加栈后按 `EXCEPTION_EXECUTE_HANDLER` 终止进程 |
+| POSIX | `run_test_with_signal` 直接调 `run_test_case` | 无信号拦截，段错误等直接终止进程，源码留有 `sigsetjmp` 扩展点 |
 
-崩溃消息映射（`CaptureExceptionMessage`，与实现一致）：
+崩溃消息映射（`capture_exception_message`，与实现一致）：
 
 | 异常码 | 消息 |
 |---|---|
@@ -181,7 +181,7 @@ int run_all_tests(const runner_config& config);
 
 汇总时该消息加 `CRASH: ` 前缀写入 `crash_message` 并打印。
 
-> ⚠️ Windows 的崩溃拦截用 MSVC 的 `__try` / `__except` 语法（`RunTestWithSehRaw`），MinGW g++ 编译 `test_runner.cpp` 直接报错（g++ 15.2 实测）。Windows 下构建 `mylib_debug_test` 需用 MSVC；`mylib_debug` 的断言、栈、符号部分 MinGW 可编译。
+> ⚠️ Windows 的崩溃拦截用 MSVC 的 `__try` / `__except` 语法（`run_test_with_seh_raw`），MinGW g++ 编译 `test_runner.cpp` 直接报错（g++ 15.2 实测）。Windows 下构建 `mylib_debug_test` 需用 MSVC；`mylib_debug` 的断言、栈、符号部分 MinGW 可编译。
 
 ### 5.5 返回值与计数
 

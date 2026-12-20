@@ -99,6 +99,7 @@
 // 训练配置用 v3 自有的 train::TrainOptions（见 v3/train/train_plan.h）。下面两个是执行体
 // 直接消费的 v1 组件接口（优化器与调度器），不是配置结构，故仍按需包含；v1 训练器头
 // （其 TrainConfig 结构）不再被本类依赖，包含序契约也随之消失。
+#include "AI/neural_network/training/grad_scaler.h"
 #include "AI/neural_network/training/lr_scheduler.h"
 #include "AI/neural_network/training/optimizer.h"
 #include "AI/neural_network/v3/ir/ir.h"
@@ -113,6 +114,12 @@ namespace AI::neural_network::v3::frontend {
 struct OnnxExportOptions;
 struct OnnxExportReport;
 }  // namespace AI::neural_network::v3::frontend
+
+// T13：整 run 精度 scope（定义在 compute_context.h；Trainer 析构由 trainer.cpp 定义，
+// 只要析构在完整类型可见处即可持有 unique_ptr<precision_scope>）。
+namespace AI::neural_network::compute {
+class precision_scope;
+}  // namespace AI::neural_network::compute
 
 namespace AI::neural_network::v3::train {
 
@@ -381,6 +388,12 @@ public:
     // T4 批次预览：实际触发绘制的次数（关态恒 0；触发即计数，窗口绘制失败不回滚）。
     // 用例据此断言关态零调用与 visualize_every 降频语义。
     std::uint64_t preview_fire_count() const noexcept { return preview_fire_count_; }
+    // T13 混合精度状态（诊断/验收用）：autocast 是否实际生效（仅 GPU/DX12 + 显式开启）、
+    // 动态 scaler 是否启用、当前缩放倍率 S、累计丢步数（非有限梯度跳过的优化器步）。
+    bool autocast_active() const noexcept { return fp16_active_; }
+    bool loss_scale_enabled() const noexcept { return grad_scaler_.enabled(); }
+    float loss_scale() const noexcept { return grad_scaler_.scale(); }
+    std::uint64_t skipped_steps() const noexcept { return skipped_steps_; }
 
 private:
     void init(const NetworkConfig& net);
@@ -437,6 +450,21 @@ private:
     // T4 批次预览：触发门（构造期从 cfg_ 装载，批循环每批 tick 一次）与触发计数
     BatchPreviewGate preview_gate_;
     std::uint64_t preview_fire_count_ = 0;
+
+    // ── T13 混合精度（路线 A）与动态 loss scale ──
+    // 整 run 的精度 scope：init 中 session set_device（权重预热）之前建立，Trainer 析构
+    // 由成员析构恢复进入前状态；因此 set_device 预热、前向、反向、sync_params_to_gpu
+    // 与验证前向全部落在同一 precision_scope 内。fp32 缺省时不构造（零状态变化）。
+    std::unique_ptr<compute::precision_scope> precision_scope_;
+    // 路线 A 钉住（rhi::fp16_legacy_fp32=true，语义同 GpuExecSession 的 track="A"）：
+    // 保证 v3 训练在 fp16 存储下不被 DXC native `_fp16_native`/路线 B 抢走；
+    // 析构恢复进入前值，不改变 v1 与 v3 推理既有行为。
+    bool saved_fp16_legacy_ = false;
+    bool route_a_pinned_ = false;
+    bool fp16_active_ = false;
+    // scaler 实例随 Trainer（run 局部持有，纯 CPU 可测；配置/丢步语义见 grad_scaler.h）
+    training::internal::GradScaler grad_scaler_;
+    std::uint64_t skipped_steps_ = 0;
 
     std::string code_;
     std::string error_;

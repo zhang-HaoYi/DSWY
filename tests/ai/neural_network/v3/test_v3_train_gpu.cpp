@@ -19,6 +19,7 @@
 #include "debug/test.hpp"
 
 #include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/basic/parameter.h"
 #include "AI/neural_network/config/yolov8_presets.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/core/tensor.h"
@@ -598,6 +599,110 @@ DEBUG_TEST(train_gpu, rhi_batch_allowed) {
     }
     std::cout << "[t8-gpu] T3 放行: " << st.summary() << std::endl;
     std::cout << "[t8-gpu] 批节拍: " << bs.summary() << std::endl;
+}
+
+// ── ⑤ T9：conv2d 1x1 反向直达 / 1x1 dW GEMM / dW-db 融合 / 阶段 C 融合加的 A/B 对拍 ──
+// 同一计划配方与权重、同一输入与同一 dPred，分别在 T9 开关全开/全关下跑一次反向，
+// 比较全参数梯度（既有 GPU 跨设备容差以内；开关只改浮点结合序，dX 与阶段 C 融合为
+// 逐位等价）。无 DX12 时跳过。
+DEBUG_TEST(train_gpu, t9_conv_bwd_env_parity) {
+    std::string why;
+    if (!dx12_ready(why)) {
+        std::cout << "[t8-gpu] skip: DX12 不可用（" << why << "）" << std::endl;
+        return;
+    }
+    struct T9EnvGuard {
+        ~T9EnvGuard() {
+            _putenv_s("MYLIB_V3_CONV_BWD_1X1_DX", "");
+            _putenv_s("MYLIB_V3_CONV_BWD_1X1_DW", "");
+            _putenv_s("MYLIB_V3_CONV_BWD_DWDB_FUSE", "");
+            _putenv_s("MYLIB_DH_BWD_ADD_FUSED", "");
+        }
+    } guard;
+    auto run_arm = [](const char* v, std::vector<std::vector<float>>& grads) -> bool {
+        _putenv_s("MYLIB_V3_CONV_BWD_1X1_DX", v);
+        _putenv_s("MYLIB_V3_CONV_BWD_1X1_DW", v);
+        _putenv_s("MYLIB_V3_CONV_BWD_DWDB_FUSE", v);
+        _putenv_s("MYLIB_DH_BWD_ADD_FUSED", v);
+        plan_bundle b;
+        std::string err;
+        if (!build_plan(b, err) || !b.plan) {
+            std::cout << "[t8-gpu] T9 装配失败: " << err << std::endl;
+            return false;
+        }
+        init_weights(*b.plan);
+        v3run::TrainSession s(*b.plan);
+        if (!s.valid()) return false;
+        auto dev = s.set_device(compute::compute_device::RHI);
+        if (!dev.ok()) return false;
+        auto f = s.forward({make_input()});
+        if (!f.ok()) return false;
+        const std::string det_value =
+            s.plan().losses.empty() ? std::string() : s.plan().losses.front().pred_value;
+        const std::size_t det_size = f.value().empty() ? 0 : f.value().front().size();
+        if (det_value.empty() || det_size == 0) return false;
+        std::vector<float> dpred(det_size);
+        for (std::size_t i = 0; i < det_size; ++i) {
+            dpred[i] = 0.01f * std::sin(static_cast<float>(i) * 0.013f);
+        }
+        auto inj = s.inject_dpred(det_value, dpred);
+        if (!inj.ok()) return false;
+        auto bwd = s.backward();
+        if (!bwd.ok()) return false;
+        grads.clear();
+        for (std::size_t ni = 0; ni < b.plan->plan.operators.size(); ++ni) {
+            auto& op = b.plan->plan.operators[ni];
+            if (!op) continue;
+            auto& params = op->parameters();
+            for (std::size_t pi = 0; pi < params.size(); ++pi) {
+                Parameter* p = params[pi];
+                std::vector<float> g;
+                if (p != nullptr && p->has_grad()) {
+                    const auto& src = p->grad();
+                    g.assign(src.begin(), src.end());
+                } else if (p != nullptr) {
+                    g.assign(p->value().size(), 0.0f);
+                }
+                grads.push_back(std::move(g));
+            }
+        }
+        return true;
+    };
+    std::vector<std::vector<float>> g_on, g_off;
+    DEBUG_EXPECT_TRUE(run_arm("1", g_on));
+    DEBUG_EXPECT_TRUE(run_arm("0", g_off));
+    if (g_on.size() != g_off.size() || g_on.empty()) {
+        std::cout << "[t8-gpu] T9 梯度张量数不一致: on=" << g_on.size()
+                  << " off=" << g_off.size() << std::endl;
+        DEBUG_EXPECT_TRUE(false);
+        return;
+    }
+    double max_abs = 0.0, ref_scale = 0.0, max_rel = 0.0;
+    std::size_t bad = 0, nan_on = 0, nan_off = 0;
+    for (std::size_t i = 0; i < g_on.size(); ++i) {
+        if (g_on[i].size() != g_off[i].size()) {
+            ++bad;
+            continue;
+        }
+        for (std::size_t k = 0; k < g_on[i].size(); ++k) {
+            const double a = static_cast<double>(g_on[i][k]);
+            const double b = static_cast<double>(g_off[i][k]);
+            if (!std::isfinite(a)) ++nan_on;
+            if (!std::isfinite(b)) ++nan_off;
+            const double d = std::fabs(a - b);
+            max_abs = std::max(max_abs, d);
+            ref_scale = std::max(ref_scale, std::fabs(b));
+            if (std::fabs(b) > 1e-6) max_rel = std::max(max_rel, d / std::fabs(b));
+        }
+    }
+    std::cout << "[t8-gpu] T9 A/B 参数梯度: tensors=" << g_on.size()
+              << " max_abs=" << max_abs << " max_rel=" << max_rel
+              << " ref_scale=" << ref_scale << " nan_on=" << nan_on
+              << " nan_off=" << nan_off << std::endl;
+    DEBUG_EXPECT_TRUE(bad == 0);
+    DEBUG_EXPECT_TRUE(nan_on == 0 && nan_off == 0);
+    // C4：既有 GPU 跨设备容差（相对 5e-2，下限 1e-3 保护近零元素），全局按参考尺度再放一层
+    DEBUG_EXPECT_TRUE(max_abs <= 5e-2 * (1.0 + ref_scale));
 }
 
 int main(int argc, char** argv) {

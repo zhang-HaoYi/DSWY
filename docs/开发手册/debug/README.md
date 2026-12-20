@@ -43,7 +43,7 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 | `test/test_assertions.h` + `src/debug/test/test_macros.cpp` | [test/test_assertions.md](test/test_assertions.md) | 断言宏族、失败记录、异常与死亡断言 |
 | `test/test_runner.h` + `src/debug/test/test_runner.cpp` | [test/test_runner.md](test/test_runner.md) | 命令行解析、运行循环、崩溃拦截 |
 
-`include/debug/README.md` 是源码自带说明文档，属背景资料，不生成模块手册。它与实现有两处出入：其一，"Release 下内部逻辑自动为空"只对栈捕获和 `DEBUG_ASSERT` 宏成立；其二，"详细开发手册见 `docs/debug/`"指向的路径已过时，手册实际在 `docs/开发手册/debug/`。两处均以本手册为准。
+`include/debug/README.md` 是源码自带说明文档，属背景资料，不生成模块手册。它与实现曾有两处出入（"Release 下内部逻辑自动为空"的过宽表述、指向 `docs/debug/` 的失效路径），现已与本手册同轮对齐：Release 行为按 §4 对照表口径写明（仅 `DEBUG_ASSERT` 与栈捕获为空实现，其余 API 照常工作），手册路径改指 `docs/开发手册/debug/`。以本手册为准的口径不变。
 
 ### 2.2 实现与构建（src/debug）
 
@@ -58,11 +58,24 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 | `src/debug/CMakeLists.txt` | 目标 `mylib_debug`，平台源选择与链接配置 |
 | `src/debug/test/CMakeLists.txt` | 目标 `mylib_debug_test`，测试框架可选组件 |
 
-`src/debug/CMakeLists.txt` 用 `mylib_add_library(NAME debug ...)` 建目标，`DEPENDS message`，Windows 加链 `dbghelp`，UNIX 加链 `${CMAKE_DL_LIBS}`。测试框架由选项 `DEBUG_BUILD_TESTING`（默认 `OFF`）或 `MYLIB_BUILD_TESTS` 控制是否 `add_subdirectory(test)`。
+`src/debug/CMakeLists.txt` 用 `mylib_add_library(NAME debug ...)` 建目标，`DEPENDS message`，Windows 加链 `dbghelp`，UNIX 加链 `${CMAKE_DL_LIBS}`。测试框架由选项 `DEBUG_BUILD_TESTING`（默认 `OFF`）或 `MYLIB_BUILD_TESTS` 控制是否 `add_subdirectory(test)`；`DEBUG_BUILD_TESTING` 的定义点已上移 `cmake/Variables.cmake`（T2），`src/debug/CMakeLists.txt` 只保留消费。rhi 侧调试层唯一入口与全部调试/性能旁路开关的统一映射表见 [rhi/debug 统一映射表](../rhi/debug/README.md)。
 
 ### 2.3 手册文件
 
 共 10 个文件：本 README 加 9 本模块手册，目录树与源码树同构（`debug/` 根加 `debug/test/` 子目录）。
+
+### 2.4 测试目标（tests/debug）
+
+测试层级镜像源码树放在 `tests/debug/`（STANDARDS §4.3），全部经 `mylib_add_simple_test` 注册 CTest（STANDARDS §4.5），输出到 `build/tests/<构建类型>/debug/`；聚合目标 `test_debug`（STANDARDS §4.6）覆盖本目录全部目标：
+
+| 目标 | 源文件 | 覆盖 |
+|---|---|---|
+| `test_debug_test_sample` | `tests/debug/test_debug_test_sample.cpp` | 框架样例：断言、夹具、异常、死亡测试（自 `tests/misc/` 迁入） |
+| `test_assert` | `tests/debug/test_assert.cpp` | 断言处理器注册/卸载/字段传递、`DEBUG_ASSERT` 宏（仅未定义 `NDEBUG` 时注册该用例） |
+| `test_stacktrace` | `tests/debug/test_stacktrace.cpp` | 栈捕获帧、`to_string` 格式、`print` 冒烟（Debug / Release 两态分支） |
+| `test_symbol` | `tests/debug/test_symbol.cpp` | 空地址解析失败、有效地址解析自洽（成功须有字段、失败不写脏）、Windows 系统 DLL 导出符号正向路径、重复调用结果稳定 |
+
+回归构建：`cmake --build build --target test_debug`；聚焦运行：`ctest --test-dir build -C Debug -R "test_debug|test_assert|test_stacktrace|test_symbol"`。条件式基线：`test_debug_test_sample` 仅在**显式定义 `NDEBUG`** 的构建（如手工加 `/DNDEBUG`）下因死亡测试依赖 `DEBUG_ASSERT` 必失败；本仓 Release 配置并不定义 `NDEBUG`（`cmake/Variables.cmake` 未下发该宏，2026-12-17 实测 Release 7/7 通过），Debug 下绿（见 CHANGELOG 挂账口径）。
 
 ## 3 引入关系
 
@@ -217,5 +230,5 @@ mylib_debug_test ──── mylib_debug ──── message（CMake DEPENDS�
 > 1. `mylib_add_library` 的实现、产物类型与语言标准未核对（不在授权读取范围）；目标名 `mylib_debug`、`mylib_debug_test` 取自构建文件中的显式引用。
 > 2. CMake `DEPENDS message` 指向的 `message` 模块交叉行为未核对。
 > 3. 示例已用 MinGW g++ 15.2 编译核对；assert、stacktrace、symbol、test_case、debug 的示例已运行验证。test、test_assertions、test_runner 与 test_fixture 的示例因 `test_runner.cpp` 的 MSVC SEH 语法在 MinGW 下无法链接运行，输出按源码推导。
-> 4. `include/debug/README.md` 与实现的差异（Release 行为描述、手册路径）已按实现写，见 §2.1。
+> 4. `include/debug/README.md` 与实现的差异（Release 行为描述、手册路径）已修复，现状与本手册一致，见 §2.1。
 > 5. POSIX 的 `__assert_fail` 拦截与信号级崩溃拦截是源码注释中的扩展点，现状不生效。

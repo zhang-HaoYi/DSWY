@@ -81,10 +81,12 @@ endif()
 #   cmake --build build --config Release --target t10_pose_prof
 #   build\tests\Release\neural_network\t10_pose_prof.exe
 #
-# 与 t10_gpu_probe / t10_3_gpu_exec 的差别（**只此一处**）：
-#   - 本 target 用 COMPILE_DEFS 带 MYLIB_V3_PROFILE=1（include/mylib/debug_profile.h
-#     有 #ifndef 保护 ⇒ 尊重外部定义），因此**不改任何生产头、不加命令行 -D、
-#     不碰 CMakeCache、不新增 option**（C7/C9）；
+# 与 t10_gpu_probe / t10_3_gpu_exec 的差别：
+#   - 本 target 原先用 COMPILE_DEFS 带 MYLIB_V3_PROFILE=1；T2 起目标级私带已移除
+#     （C3：调试开关禁止目标级 COMPILE_DEFS 传播，ODR 混态清零），开态取证改走
+#     统一 cmake 入口：先 cmake -S . -B build -DMYLIB_DEBUG_LAYER=ON 配置（全局
+#     -DMYLIB_V3_PROFILE=1），再定向构建本探针——探针与其链接的库同值无分叉，
+#     同样不改任何生产头；入口关闭时按构型缺省（Debug 开 / Release 关）；
 #   - 为了让库侧 V3PROF_* 插桩也真正展开，把 executor.cpp 与 profile_layer.cpp
 #     **直接编进本 target**（两个 TU 都不依赖 rhi，已核对），因此 DEPENDS 里
 #     **不写 ai_neural_network_v3_executor**（否则 run::Session 符号重复）。
@@ -97,7 +99,6 @@ mylib_add_executable(
             ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/run/profile_layer.cpp
     DEPENDS ai_neural_network_v3_processors ai_neural_network_v3_frontend
             ai_neural_network_v3 ai_neural_network
-    COMPILE_DEFS MYLIB_V3_PROFILE=1
 )
 set_target_properties(t10_pose_prof PROPERTIES EXCLUDE_FROM_ALL TRUE)
 

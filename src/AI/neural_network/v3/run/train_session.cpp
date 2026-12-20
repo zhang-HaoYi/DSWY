@@ -25,7 +25,9 @@
 // begin_batch/end_batch_submit，批尾合并读回该节点 BN 挂起统计）+ 反向末尾全网 pending
 // 参数梯度一次 multi 下载（fence 3N→3）再统一 finish；两项各有 A/B 开关
 // （MYLIB_V3_TRAIN_CMD_BATCH / MYLIB_V3_TRAIN_GRAD_EPILOGUE，=0 回到旧行为）。
-// 不做：fp16 autocast。MYLIB_V3_TRAIN_GPU_BWD=0 保留 T8 一期
+// T13（fp16 路线 A）：本类不自行开精度 scope，精度由上层 Trainer 整 run 持有；
+// upload_grad 的 GPU 梯度缓冲按 compute_context::active_dtype() 分配（OFF 轨 fp32
+// 逐位不变，ON 轨 fp16 存储）。MYLIB_V3_TRAIN_GPU_BWD=0 保留 T8 一期
 // 的算子级 GPU 反向 + CPU 边界对照档（只作 A/B 诊断）。
 
 #include "AI/neural_network/v3/run/train_session.h"
@@ -2385,7 +2387,11 @@ mylib::result<gpu::GpuTensor> TrainSession::upload_grad(const float* data, std::
                                                         const std::vector<std::size_t>& shape) {
     auto& ctx = compute::compute_context::instance();
     gpu::GpuTensor g;
-    if (!ctx.allocate_gpu_tensor(g, count, LayoutKind::image, gpu::GpuDType::fp32)) {
+    // T13：梯度缓冲存储精度跟随当前链（active_dtype）。OFF 轨（autocast=0）恒 fp32，
+    // 与改前逐位一致；路线 A ON 轨为 fp16（packed），upload 边界自动从 CPU fp32 转换，
+    // 与算子反向的 dtype 锚（前向输入缓存）一致，避免 upload_grad 硬编码 fp32 触发
+    // dtype 守卫失败/节点回退。
+    if (!ctx.allocate_gpu_tensor(g, count, LayoutKind::image, ctx.active_dtype())) {
         return mylib::result<gpu::GpuTensor>::failure(
             mylib::error_code::internal_error, "梯度上传分配失败: " + ctx.last_error());
     }

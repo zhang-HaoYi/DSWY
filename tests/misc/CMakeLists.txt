@@ -8,13 +8,7 @@
 # ------------------------------------------------------------------------------
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>/misc")
 
-# 框架自身示例测试
-mylib_add_executable(
-    NAME test_debug_test_sample
-    SOURCES test_debug_test_sample.cpp
-    DEPENDS debug_test
-)
-add_test(NAME test_debug_test_sample COMMAND test_debug_test_sample)
+# 框架自身示例测试已迁移至 tests/debug/（test_debug_test_sample，随 test_debug 聚合目标构建）
 
 # 测试报告生成器测试
 mylib_add_executable(

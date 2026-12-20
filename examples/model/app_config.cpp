@@ -43,6 +43,12 @@ std::vector<std::string> scan_datasets() {
             }
             continue;
         }
+        // 完整 DSWY 目录（annotations/instances.json）优先识别为数据集。
+        const auto instances = entry.path() / "annotations" / "instances.json";
+        if (std::filesystem::exists(instances)) {
+            datasets.push_back(entry.path().string());
+            continue;
+        }
         for (const auto& f : std::filesystem::directory_iterator(entry.path())) {
             auto ext = f.path().extension().string();
             if (ext == ".ndjson" || ext == ".yaml" || ext == ".json") {

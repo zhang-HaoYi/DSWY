@@ -192,9 +192,14 @@ if(OpenGL_FOUND AND glfw3_FOUND)
     mylib_add_simple_test(test_rhi_int_format rhi_opengl debug_test)
     target_compile_definitions(test_rhi_int_format PRIVATE USE_GLFW)
 
+    # GL 唯一执行线程（提交执行器）：原地投递 / 跨线程投递 / 设备级创建 /
+    # 执行权交接 / 无执行线程拒绝 五用例；需真实 GL 上下文（同上夹具）
+    mylib_add_simple_test(test_gl_submit_executor rhi_opengl debug_test)
+    target_compile_definitions(test_gl_submit_executor PRIVATE USE_GLFW)
+
     list(APPEND _RHI_ALL_TEST_TARGETS
         test_gl_bind_state test_rhi_fp16_ext_probe test_gl_buffer_pool_overflow
-        test_gl_device_lds test_rhi_int_format)
+        test_gl_device_lds test_rhi_int_format test_gl_submit_executor)
 endif()
 # 说明：原 else() 分支只创建一个 OpenGL 后端冒烟目标（纯 print、无断言），已按
 # STANDARDS §4.2/§4.6 于 2026-12-01 摘除（源文件与目标一并删除，见方案 §7.6）。

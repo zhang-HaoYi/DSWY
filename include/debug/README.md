@@ -2,7 +2,7 @@
 
 ## 模块概述
 
-debug 模块提供跨编译器的调试工具集：断言钩子框架、栈回溯捕获、符号解析与崩溃安全输出。设计遵循**无条件 API / Debug 下零开销**原则——头文件完整暴露，Release 下内部逻辑自动为空。
+debug 模块提供跨编译器的调试工具集：断言钩子框架、栈回溯捕获、符号解析与崩溃安全输出。设计遵循**无条件 API / Debug 下零开销**原则——头文件完整暴露；Release（`NDEBUG`）下仅 `DEBUG_ASSERT` 宏与栈捕获为空实现，其余 API（`debug_assertion_failed`、`resolve_symbol`、测试断言宏等）照常工作。
 
 ### 主要功能
 
@@ -50,4 +50,4 @@ int main() {
 | `resolve_symbol(addr, info)` | 解析地址到符号信息 |
 | `detail::crash_safe_print(msg)` | 崩溃安全输出（无堆分配） |
 
-详细开发手册见 `docs/debug/`。
+详细开发手册见 `docs/开发手册/debug/`。

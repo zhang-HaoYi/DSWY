@@ -8,6 +8,7 @@
 #include "gl_utils.h"
 #include "../../message/print.hpp"
 #include "glew_init.h"
+#include "gl_submit_executor.h"
 #include <memory>
 #include <vector>
 #include <functional>
@@ -645,6 +646,26 @@ namespace opengl {
             }
         }
 
+        // ===== GL 唯一执行线程（提交执行器）接入 =====
+        // 跨线程提交时把发射段投递到执行线程（上下文绑在那里），调用线程不碰上下文。
+        bool has_submit_executor() const override {
+            return gl_submit_executor::instance().enabled();
+        }
+        bool is_executor_thread() const override {
+            auto& ex = gl_submit_executor::instance();
+            return !ex.enabled() || ex.is_owner_thread();
+        }
+        bool run_on_submit_executor(const std::function<void()>& fn) override {
+            if (!fn) return true;
+            auto& ex = gl_submit_executor::instance();
+            if (!ex.enabled() || ex.is_owner_thread()) {
+                fn();
+                return true;
+            }
+            // 无执行线程登记（上下文未初始化/已关闭）：退回原地执行，与旧行为一致
+            return ex.post(std::function<void()>(fn)) || !ex.has_owner();
+        }
+
         bool submit_and_wait() override {
             // N3 观测：与 DX12 wait_for_queue 对称记一次 fence/同步等待（glFinish）
             // T1：MYLIB_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
@@ -653,7 +674,16 @@ namespace opengl {
             // T5-R0：次数旁增加耗时累计（本作用域=glFinish 阻塞段；kind 取调用方 guard）
             fence_wait_elapsed waited;
 #endif
+            auto& ex = gl_submit_executor::instance();
+            if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
+                // 跨线程：glFinish 必须在绑定上下文的执行线程上发起，投递并等待
+                return ex.post([] { glFinish(); });
+            }
+            // 执行线程（或无执行线程的旧行为）：原地等待；等待前后各泵一次，
+            // 推进其它线程排队的投递，避免本线程长等待时队列饿死
+            if (ex.enabled()) ex.pump(0);
             glFinish();
+            if (ex.enabled()) ex.pump(0);
             return true;
         }
 
@@ -669,6 +699,18 @@ namespace opengl {
                 print(MES::_err, "<OpenGL_Command_Buffer> 延迟提交失败: 命令仍在记录中");
                 return false;
             }
+            auto& ex = gl_submit_executor::instance();
+            if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
+                // 跨线程：fence 登记必须在执行线程上做（glFenceSync 需当前上下文）
+                bool ok = ex.post([this, &out_token] { issue_fence(out_token); });
+                return ok && out_token != k_deferred_invalid_token;
+            }
+            if (ex.enabled()) ex.pump(0);
+            return issue_fence(out_token);
+        }
+
+        // fence 登记发行段（必须在绑定上下文的执行线程上调用）
+        bool issue_fence(uint64_t& out_token) {
             GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
             if (!sync) {
                 // 【P2-1】该 glFinish 是延迟提交的同步兜底等待（位于 consume 的
@@ -708,7 +750,33 @@ namespace opengl {
 #if MYLIB_PERF_FENCE_STATS
             note_fence_wait();
 #endif
-            GLenum st;
+            auto& ex = gl_submit_executor::instance();
+            GLenum st = GL_WAIT_FAILED;
+            bool ok = false;
+            if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
+                // 跨线程：glClientWaitSync 需当前上下文，投递到执行线程等待
+                bool inner_ok = false;
+                ok = ex.post([this, sync, &st, &inner_ok] {
+                    inner_ok = wait_fence_blocking(sync, st);
+                });
+                ok = ok && inner_ok;
+            } else {
+                if (ex.enabled()) ex.pump(0);
+                ok = wait_fence_blocking(sync, st);
+            }
+            if (!ok) {
+                // 超时/失败：保留 sync 不删（compute_shader.h:1131 契约「失败不退役、
+                // 可原 token 重试」）——句柄由 m_pending_sync_ 随本对象保活，析构兜底释放
+                print(MES::_err, "<OpenGL_Command_Buffer> 延迟等待GPU完成失败, status=0x{}, sync 保留可原 token 重试",
+                      static_cast<unsigned>(st));
+                return false;
+            }
+            return true;
+        }
+
+        // fence 等待发行段（必须在绑定上下文的执行线程上调用）：
+        // 成功才一次性消费句柄；超时/失败保留 sync 供原 token 重试
+        bool wait_fence_blocking(GLsync sync, GLenum& st) {
             {
                 // T5-R0：耗时只圈住 glClientWaitSync 阻塞段（后续错误打印/删句柄不入桶）
 #if MYLIB_PERF_FENCE_STATS
@@ -719,11 +787,7 @@ namespace opengl {
                 st = glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 5ull * 1000 * 1000 * 1000);
             }
             if (st == GL_TIMEOUT_EXPIRED || st == GL_WAIT_FAILED) {
-                // 超时/失败：**保留** sync 不删（compute_shader.h:1131 契约「失败不退役、
-                // 可原 token 重试」）——句柄由 m_pending_sync_ 随本对象保活，析构兜底释放
-                print(MES::_err, "<OpenGL_Command_Buffer> 延迟等待GPU完成失败, status=0x{}, sync 保留可原 token 重试",
-                      static_cast<unsigned>(st));
-                return false;
+                return false;  // 保留 sync（调用方打印明细并按契约不消费句柄）
             }
             // 成功：一次性消费，交还即删（二次 wait 由 m_pending_sync_ 不匹配拦下）
             glDeleteSync(sync);

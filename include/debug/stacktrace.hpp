@@ -23,7 +23,7 @@ public:
     explicit stack_trace(int skip_frames = 0, int max_frames = 62);
 
     /// 获取捕获的原始帧（未填充 symbol）
-    const std::vector<stack_frame>& frames() const noexcept { return m_frames; }
+    const std::vector<stack_frame>& frames() const noexcept { return frames_; }
 
     /// 惰性解析所有符号并格式化为字符串
     std::string to_string() const;
@@ -32,7 +32,7 @@ public:
     void print() const;
 
 private:
-    std::vector<stack_frame> m_frames;
+    std::vector<stack_frame> frames_;
 };
 
 /// 便利函数：快速打印调用栈到 stderr

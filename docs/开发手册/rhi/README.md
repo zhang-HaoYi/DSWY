@@ -104,6 +104,7 @@
 | `include/rhi/opengl/gl_shader.h` | [gl_shader](opengl/gl_shader.md) | 定义 gl_shader 等接口。 |
 | `include/rhi/opengl/gl_shader_reflection.h` | [gl_shader_reflection](opengl/gl_shader_reflection.md) | 定义 gl_shader_reflector 等接口。 |
 | `include/rhi/opengl/gl_shader_variant.h` | [gl_shader_variant](opengl/gl_shader_variant.md) | 定义 gl_shader_variant_compiler、gl_shader_variant_cache 等接口。 |
+| `include/rhi/opengl/gl_submit_executor.h` | [gl_submit_executor](opengl/gl_submit_executor.md) | 定义 gl_submit_executor（GL 唯一执行线程，投递/泵/执行权交接）等接口。 |
 | `include/rhi/opengl/gl_utils.h` | [gl_utils](opengl/gl_utils.md) | 定义 gl_utils 等接口。 |
 | `include/rhi/opengl/gl_vram_monitor.h` | [gl_vram_monitor](opengl/gl_vram_monitor.md) | 定义 gl_vram_monitor 等接口。 |
 | `include/rhi/opengl/glew_init.h` | [glew_init](opengl/glew_init.md) | 定义 glew_manager 等接口。 |
@@ -262,6 +263,7 @@
 | [opengl/gl_shader.md](opengl/gl_shader.md) | 定义 gl_shader 等接口。 |
 | [opengl/gl_shader_reflection.md](opengl/gl_shader_reflection.md) | 定义 gl_shader_reflector 等接口。 |
 | [opengl/gl_shader_variant.md](opengl/gl_shader_variant.md) | 定义 gl_shader_variant_compiler、gl_shader_variant_cache 等接口。 |
+| [opengl/gl_submit_executor.md](opengl/gl_submit_executor.md) | 定义 gl_submit_executor（GL 唯一执行线程，投递/泵/执行权交接）等接口。 |
 | [opengl/gl_utils.md](opengl/gl_utils.md) | 定义 gl_utils 等接口。 |
 | [opengl/gl_vram_monitor.md](opengl/gl_vram_monitor.md) | 定义 gl_vram_monitor 等接口。 |
 | [opengl/glew_init.md](opengl/glew_init.md) | 定义 glew_manager 等接口。 |

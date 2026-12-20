@@ -38,9 +38,9 @@ endif()
 
 # ==============================================================================
 # debug::test 单元测试框架（可选组件）
+# 选项 DEBUG_BUILD_TESTING 的定义点已上移 cmake/Variables.cmake（T2 统一登记），
+# 本处只保留消费：默认 OFF，或由 MYLIB_BUILD_TESTS 打开。
 # ==============================================================================
-option(DEBUG_BUILD_TESTING "Build the debug::test framework" OFF)
-
 if(DEBUG_BUILD_TESTING OR MYLIB_BUILD_TESTS)
     add_subdirectory(test)
 endif()

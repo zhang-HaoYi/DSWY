@@ -29,6 +29,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -171,17 +172,23 @@ void t9_install_veh() {}
 // 着色器源码（内嵌；两后端各自一套）
 //   GL：组合源码 "#vertex\n"+vs+"\n#fragment\n"+fs（gl_shader::parse_shader_code 按标记切分）
 //   DX12：VS/PS 独立 HLSL，入口 "main"，语义 POSITION0/NORMAL0/TEXCOORD0
-// 着色：法线 Lambert + 环境项，输出恒非纯白（基色×[0.30,1.00]），背景为暗色 ⇒ 上屏非纯白。
-// 顶点已在 CPU 侧归一到 NDC（fit_to_view）⇒ 无 MVP uniform，规避 DX12 根常量复杂度。
+// 顶点已在 CPU 侧归一到 NDC（fit_to_view / rebuild_transformed）⇒ 无 MVP uniform。
 //
-// ===== T9：贴图与材质色 =====
-//   · UV 传入片元；采样 u_texture（槽 0）→ albedo = tex × diffuse。
-//   · alpha cutoff：两后端统一 `if (albedo.a < 0.5) discard;`（D16；两后端行为一致）。
-//   · **无贴图材质**回退到 1×1 白纹理（D15）⇒ 着色器单一路径、无分支、DX12 少一个 PSO 变体。
-//   · DX12 的 diffuse 走**根常量 b0**（VS 声明 cbuffer，PS 经插值器接收）：
-//     根签名的根常量项 ShaderVisibility = VERTEX（D2 约束，不得动根签名），
-//     故 cbuffer 只能声明在 VS；PS 的输入结构须与 VS 输出结构逐语义对齐。
-//   · GL 的 diffuse 是普通 uniform（u_diffuse），由 example 用 glProgramUniform4f 直写。
+// ===== P-T3：主通道 + 描边两条管线，GLSL 与 HLSL 双写 =====
+//   · 主通道 PS 结构：半球环境光 + 主/补双向光 + Blinn-Phong 高光 + 片末 gamma。
+//     光照常数目前是结构占位值（P-T5 才逐个钉死并对齐两后端），但两后端此处
+//     已取同一组数值，改任一处必须同步另一处。
+//   · sphere 贴图 t1 按 sphere_mode 采样：0 关、1 乘算、2 加算、3 追加 UV
+//     （本 example 的顶点布局不携带 add_uv，D16 规定该情形退化为普通 uv）。
+//   · toon 贴图 t2 双来源（D17）：toon_flag=0 采样外部纹理并相乘；toon_flag=1
+//     用内置 0..9 编号走解析式阶梯近似（无官方贴图，手册如实标注）。
+//   · 描边是独立第二遍（D18）：独立 program / 独立 PSO，VS 沿法线在 NDC 外扩
+//     edge_scale，剔正面（cull front），在主通道之前绘制；仅 flags bit4 材质进。
+//   · alpha cutoff 两后端统一 if (albedo.a < 0.5) discard。
+//   · 无贴图槽回退 1x1 白纹理（D15）：t0/t1/t2 三槽都由调用方补真实指针，
+//     不依赖 DX12 表堆的空指针占位（那是「绑了别人的贴图」语义）。
+//   · 材质参数：GL 走 vec4 uniform，DX12 走 b0 根常量 4 个 float4 槽 + COLOR0..3
+//     插值器（根签名把 b0 可见性定为 VERTEX，故 cbuffer 只能声明在 VS）。
 // ==============================================================================
 
 #ifdef MYLIB_RHI_HAS_OPENGL
@@ -197,24 +204,107 @@ void main() {
     v_uv = in_uv;
 }
 )";
+
+// 主通道片元：半球环境光 + 主/补双向光 + Blinn-Phong + sphere 三 mode + toon 双来源 + gamma
 const char* k_fs_glsl = R"(#version 460 core
 layout(location = 0) in vec3 v_normal;
 layout(location = 1) in vec2 v_uv;
 uniform sampler2D u_texture;
+uniform sampler2D u_sphere;
+uniform sampler2D u_toon;
 uniform vec4 u_diffuse;
+uniform vec4 u_specular;
+uniform vec4 u_ambient;
+uniform vec4 u_flags;
 layout(location = 0) out vec4 out_color;
+
+const vec3  k_sky_dir    = vec3(0.0, 1.0, 0.0);
+const vec3  k_sky_color  = vec3(0.62, 0.70, 0.86);
+const vec3  k_ground_col = vec3(0.22, 0.20, 0.18);
+const float k_hemi       = 0.30;
+const vec3  k_key_dir    = vec3(0.35, 0.65, 0.65);
+const float k_key        = 0.50;
+const vec3  k_fill_dir   = vec3(-0.45, -0.25, -0.55);
+const float k_fill       = 0.15;
+const float k_shininess  = 32.0;
+const float k_gamma      = 1.0 / 2.2;
+
+// 内置卡通 0..9 的解析式阶梯近似（无官方贴图，D17；与 HLSL 同式同值）
+float builtin_toon(float ndl, float index) {
+    float t   = clamp(index, 0.0, 9.0);
+    float thr = 0.15 + 0.06 * t;
+    float e   = 0.05;
+    float s   = smoothstep(thr - e, thr + e, ndl);
+    return mix(0.55, 1.0, s);
+}
+
 void main() {
     vec4 albedo = texture(u_texture, v_uv) * u_diffuse;
     if (albedo.a < 0.5) discard;
+
     vec3 n = v_normal;
     float len = length(n);
     n = (len > 1e-5) ? (n / len) : vec3(0.0, 0.0, 1.0);
-    vec3 light_dir = normalize(vec3(0.35, 0.65, 0.65));
-    float diff = max(dot(n, light_dir), 0.0);
-    // 色调基底：近白微蓝（R/G 恒 < 1 ⇒ 输出恒非纯白，仍满足「非纯白」证据口径）
-    vec3 base = vec3(0.85, 0.90, 1.0);
-    float shade = 0.30 + 0.70 * diff;      // [0.30, 1.00]
-    out_color = vec4(base * shade * albedo.rgb, 1.0);
+
+    int smode = int(u_flags.x + 0.5);
+    if (smode >= 1) {
+        vec3 sph = texture(u_sphere, v_uv).rgb;
+        if (smode == 1)      albedo.rgb *= sph;
+        else if (smode == 2) albedo.rgb += sph;
+        else                 albedo.rgb *= sph;
+    }
+
+    float ndl = max(dot(n, normalize(k_key_dir)), 0.0);
+    float hemi_mix = n.y * 0.5 + 0.5;
+    vec3 hemi = mix(k_ground_col, k_sky_color, hemi_mix) * k_hemi;
+    float key  = max(dot(n, normalize(k_key_dir)), 0.0) * k_key;
+    float fill = max(dot(n, normalize(k_fill_dir)), 0.0) * k_fill;
+
+    vec3 view_dir = vec3(0.0, 0.0, 1.0);
+    vec3 half_dir = normalize(normalize(k_key_dir) + view_dir);
+    float spec = pow(max(dot(n, half_dir), 0.0), k_shininess) * u_specular.w;
+
+    vec3 color = albedo.rgb * (hemi + vec3(key + fill) + u_ambient.rgb)
+                 + u_specular.rgb * spec;
+
+    if (u_flags.y > 0.5) {
+        color *= texture(u_toon, vec2(clamp(ndl, 0.0, 1.0), 0.5)).rgb;
+    } else {
+        color *= builtin_toon(ndl, u_flags.z);
+    }
+
+    color = pow(clamp(color, 0.0, 1.0), vec3(k_gamma));
+    out_color = vec4(color, 1.0);
+}
+)";
+
+// 描边顶点：沿法线在 NDC 外扩（正交投影下等价于屏幕空间外扩）
+//
+// 不做 z 偏移：GL 与 DX12 的 NDC z 方向相反（GL 里 +z 朝观察者，DX12 裁剪空间
+// z 朝远），在着色器里加减同一个常量会让两个后端朝相反方向推，其中一个必然把
+// 外壳推到主通道前面而遮住整个模型。深度关系改由管线的深度偏移（两后端同一套
+// rasterization.depth_bias_* 参数）表达。
+const char* k_vs_outline_glsl = R"(#version 460 core
+layout(location = 0) in vec3 in_pos;
+layout(location = 1) in vec3 in_normal;
+uniform float u_edge_scale;
+uniform float u_edge_px;
+void main() {
+    vec2 dir = in_normal.xy;
+    float l = length(dir);
+    dir = (l > 1e-5) ? (dir / l) : vec2(0.0, 0.0);
+    vec3 p = in_pos;
+    p.xy += dir * (u_edge_scale * u_edge_px);
+    gl_Position = vec4(p, 1.0);
+}
+)";
+
+// 描边片元：纯 edge_color（不做贴图采样与光照）
+const char* k_fs_outline_glsl = R"(#version 460 core
+uniform vec4 u_edge_color;
+layout(location = 0) out vec4 out_color;
+void main() {
+    out_color = vec4(u_edge_color.rgb, 1.0);
 }
 )";
 #endif
@@ -222,9 +312,13 @@ void main() {
 #if defined(_WIN32) && defined(MYLIB_RHI_HAS_DX12)
 const char* k_vs_hlsl = R"(
 cbuffer PreviewParams : register(b0) {
-    // 根常量 b0 的可见性被 DX12 根签约定为 **仅 VERTEX**（D2 约束，不得动根签名）
-    // ⇒ cbuffer 只能声明在 VS；PS 的 diffuse 经插值器接收。
-    // 布局：4 个 float4 槽（root constants 固定 16×32bit）；diffuse 取 u_params[0]。
+    // 根常量 b0 的可见性被 DX12 根签约定为仅 VERTEX（D2 约束，不得动根签名）
+    // ⇒ cbuffer 只能声明在 VS；材质参数经 COLOR0..3 插值器送到 PS。
+    // 布局：4 个 float4 槽（root constants 固定 16 个 32bit）
+    //   [0] diffuse.rgba
+    //   [1] specular.rgb + specular_strength
+    //   [2] ambient.rgb + edge_scale
+    //   [3] sphere_mode, toon_flag, toon_index, edge_flag
     float4 u_params[4];
 };
 struct VSInput {
@@ -236,46 +330,157 @@ struct PSInput {
     float4 pos     : SV_Position;
     float3 normal  : NORMAL0;
     float2 uv      : TEXCOORD0;
-    float4 diffuse : COLOR0;
+    float4 params0 : COLOR0;
+    float4 params1 : COLOR1;
+    float4 params2 : COLOR2;
+    float4 params3 : COLOR3;
 };
 PSInput main(VSInput input) {
     PSInput o;
-    // T9 z 口径修复：DX12 裁剪空间 z∈[0,w]，NDC z∈[-1,1] ⇒ 须 z*0.5+0.5
+    // DX12 z 口径：裁剪空间 z 属于 [0,w]，NDC z 属于 [-1,1]，故须 z*0.5+0.5
     o.pos     = float4(input.pos.xy, input.pos.z * 0.5 + 0.5, 1.0);
     o.normal  = input.normal;
     o.uv      = input.uv;
-    o.diffuse = u_params[0];
+    o.params0 = u_params[0];
+    o.params1 = u_params[1];
+    o.params2 = u_params[2];
+    o.params3 = u_params[3];
     return o;
 }
 )";
+
+// 主通道片元：与 GLSL 逐常数同值（半球光 + 主/补光 + Blinn-Phong + sphere 三 mode + toon + gamma）
 const char* k_fs_hlsl = R"(
 Texture2D    u_texture : register(t0);
+Texture2D    u_sphere  : register(t1);
+Texture2D    u_toon    : register(t2);
 SamplerState u_sampler : register(s0);
 
 struct PSInput {
     float4 pos     : SV_Position;
     float3 normal  : NORMAL0;
     float2 uv      : TEXCOORD0;
-    float4 diffuse : COLOR0;
+    float4 params0 : COLOR0;
+    float4 params1 : COLOR1;
+    float4 params2 : COLOR2;
+    float4 params3 : COLOR3;
 };
+
+static const float3 k_sky_color  = float3(0.62, 0.70, 0.86);
+static const float3 k_ground_col = float3(0.22, 0.20, 0.18);
+static const float  k_hemi       = 0.30;
+static const float3 k_key_dir    = float3(0.35, 0.65, 0.65);
+static const float  k_key        = 0.50;
+static const float3 k_fill_dir   = float3(-0.45, -0.25, -0.55);
+static const float  k_fill       = 0.15;
+static const float  k_shininess  = 32.0;
+static const float  k_gamma      = 1.0 / 2.2;
+
+// 内置卡通 0..9 的解析式阶梯近似（与 GLSL 同式同值，D17）
+float builtin_toon(float ndl, float index) {
+    float t   = clamp(index, 0.0, 9.0);
+    float thr = 0.15 + 0.06 * t;
+    float e   = 0.05;
+    float s   = smoothstep(thr - e, thr + e, ndl);
+    return lerp(0.55, 1.0, s);
+}
+
 float4 main(PSInput input) : SV_Target {
-    float4 albedo = u_texture.Sample(u_sampler, input.uv) * input.diffuse;
+    float4 albedo = u_texture.Sample(u_sampler, input.uv) * input.params0;
     if (albedo.a < 0.5) discard;
+
     float3 n = input.normal;
     float len = length(n);
-    n = (len > 1e-5) ? (n / len) : float3(0, 0, 1);
-    float3 light_dir = normalize(float3(0.35, 0.65, 0.65));
-    float diff = max(dot(n, light_dir), 0.0);
-    // 色调基底：近白微蓝（R/G 恒 < 1 ⇒ 输出恒非纯白，仍满足「非纯白」证据口径）
-    float3 base = float3(0.85, 0.90, 1.0);
-    float shade = 0.30 + 0.70 * diff;
-    return float4(base * shade * albedo.rgb, 1.0);
+    n = (len > 1e-5) ? (n / len) : float3(0.0, 0.0, 1.0);
+
+    int smode = (int)(input.params3.x + 0.5);
+    if (smode >= 1) {
+        float3 sph = u_sphere.Sample(u_sampler, input.uv).rgb;
+        if (smode == 1)      albedo.rgb *= sph;
+        else if (smode == 2) albedo.rgb += sph;
+        else                 albedo.rgb *= sph;
+    }
+
+    float ndl = max(dot(n, normalize(k_key_dir)), 0.0);
+    float hemi_mix = n.y * 0.5 + 0.5;
+    float3 hemi = lerp(k_ground_col, k_sky_color, hemi_mix) * k_hemi;
+    float key  = max(dot(n, normalize(k_key_dir)), 0.0) * k_key;
+    float fill = max(dot(n, normalize(k_fill_dir)), 0.0) * k_fill;
+
+    float3 view_dir = float3(0.0, 0.0, 1.0);
+    float3 half_dir = normalize(normalize(k_key_dir) + view_dir);
+    float spec = pow(max(dot(n, half_dir), 0.0), k_shininess) * input.params1.w;
+
+    float3 color = albedo.rgb * (hemi + (key + fill) + input.params2.rgb)
+                   + input.params1.rgb * spec;
+
+    if (input.params3.y > 0.5) {
+        color *= u_toon.Sample(u_sampler, float2(clamp(ndl, 0.0, 1.0), 0.5)).rgb;
+    } else {
+        color *= builtin_toon(ndl, input.params3.z);
+    }
+
+    color = pow(saturate(color), float3(k_gamma, k_gamma, k_gamma));
+    return float4(color, 1.0);
+}
+)";
+
+// 描边顶点：与 GLSL 同式（沿法线 NDC 外扩）。不做 z 偏移——GL 与 DX12 的 NDC z
+// 方向相反，在着色器里加减同一常量必然让一个后端把外壳推到主通道前面遮住模型；
+// 深度关系改由管线的深度偏移表达（两后端同一套 depth_bias 参数）。
+const char* k_vs_outline_hlsl = R"(
+cbuffer OutlineParams : register(b0) {
+    // [0] edge_color.rgba
+    // [1] edge_scale, edge_px, 0, 0
+    float4 u_params[4];
+};
+struct VSInput {
+    float3 pos    : POSITION0;
+    float3 normal : NORMAL0;
+};
+struct PSInput {
+    float4 pos   : SV_Position;
+    float4 color : COLOR0;
+};
+PSInput main(VSInput input) {
+    float2 dir = input.normal.xy;
+    float l = length(dir);
+    dir = (l > 1e-5) ? (dir / l) : float2(0.0, 0.0);
+    float3 p = input.pos;
+    p.xy += dir * (u_params[1].x * u_params[1].y);
+    PSInput o;
+    o.pos   = float4(p.xy, p.z * 0.5 + 0.5, 1.0);
+    o.color = u_params[0];
+    return o;
+}
+)";
+
+const char* k_fs_outline_hlsl = R"(
+// 注意：本段必须保留大写 SV_POSITION。dx12_shader 的 HLSL 探测只认大写
+// SV_POSITION（或 register(/cbuffer 等特征），写成混合大小写 SV_Position 会被
+// 当成 GLSL 处理并按 vs_5_1 编译，报 error X4502 invalid vs_5_1 output semantic。
+struct PSInput {
+    float4 pos   : SV_POSITION;
+    float4 color : COLOR0;
+};
+float4 main(PSInput input) : SV_Target {
+    return float4(input.color.rgb, 1.0);
 }
 )";
 #endif
 
 /// 画布背景 = 暗色（模型着色恒亮于背景 ⇒ 非纯白非背景）
 constexpr int k_bg_rgb = 18;
+
+/// 描边外扩的像素基准（两后端同值）
+/// NDC 纵向跨度 2.0 对应 kH = 600 像素 ⇒ 1 像素 = 2/600 约 0.00333 NDC。
+/// PMX 的 edge_scale 实测落在 0.5 到 1.0 之间，故取 3 像素作基准，
+/// 实际外扩 = edge_scale * 3 像素（0.5 到 1.0 缩放 ⇒ 1.5 到 3 像素）。
+constexpr float k_edge_px = 0.010f;
+
+/// 描边外壳的深度偏移（两后端同一套 rasterization.depth_bias_* 参数，同值）
+/// 正偏移把外壳整体推远，使主通道几何在共享位置上胜出，只在轮廓外侧留下外壳。
+constexpr float k_edge_depth_bias = 1000.0f;
 
 /// 一条绘制范围（合并顶点/索引缓冲后的绝对区间 + 顶点基址，draw_indexed vertex_offset）
 struct draw_range {
@@ -284,7 +489,11 @@ struct draw_range {
     int32_t  vertex_base;
     int32_t  material_index = -1;   ///< -1 = 无材质（obj/gltf）
     int32_t  mesh_index     = -1;   ///< 来源网格下标（PMX 组内定位材质绑定表）
-    int32_t  texture_slot   =  0;   ///< 纹理槽（0 = 1×1 白纹理；>0 = 已加载贴图）
+    int32_t  texture_slot   =  0;   ///< t0 主贴图槽（0 = 1x1 白纹理）
+    int32_t  sphere_slot    =  0;   ///< t1 球面贴图槽（0 = 1x1 白纹理）
+    int32_t  toon_slot      =  0;   ///< t2 卡通贴图槽（0 = 1x1 白纹理）
+    uint8_t  sphere_mode    =  0;   ///< 生效的 sphere mode（贴图缺失时归 0，见下）
+    bool     has_edge       = false; ///< flags bit4：该材质是否进描边第二遍
 };
 
 /// 把多个 mesh_data 合并为单顶点/索引缓冲，并登记每条绘制范围
@@ -297,13 +506,22 @@ void build_merged(const std::vector<mesh_data>& meshes, mesh_data& merged,
         merged.vertices.insert(merged.vertices.end(), m.vertices.begin(), m.vertices.end());
         merged.indices.insert(merged.indices.end(), m.indices.begin(), m.indices.end());
         if (m.sub_meshes.empty()) {
-            ranges.push_back({ibase, static_cast<uint32_t>(m.indices.size()),
-                              static_cast<int32_t>(vbase), -1, static_cast<int32_t>(mi), 0});
+            draw_range r;
+            r.first_index    = ibase;
+            r.index_count    = static_cast<uint32_t>(m.indices.size());
+            r.vertex_base    = static_cast<int32_t>(vbase);
+            r.material_index = -1;
+            r.mesh_index     = static_cast<int32_t>(mi);
+            ranges.push_back(r);
         } else {
             for (const auto& sm : m.sub_meshes) {
-                ranges.push_back({ibase + sm.index_start, sm.index_count,
-                                  static_cast<int32_t>(vbase + sm.vertex_start),
-                                  sm.material_index, static_cast<int32_t>(mi), 0});
+                draw_range r;
+                r.first_index    = ibase + sm.index_start;
+                r.index_count    = sm.index_count;
+                r.vertex_base    = static_cast<int32_t>(vbase + sm.vertex_start);
+                r.material_index = sm.material_index;
+                r.mesh_index     = static_cast<int32_t>(mi);
+                ranges.push_back(r);
             }
         }
     }
@@ -744,10 +962,12 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
         const bool is_dx = (dev->get_backend_type() == rhi::backend_type::directx12);
 
         // ── rhi 图形管线资源（一次建好，跨帧复用）────────────────────────────
+        // 主通道与描边各一套（D18：描边是独立管线，GL 独立 program / DX12 独立 PSO）
         std::unique_ptr<rhi::shader> vs, fs;
+        std::unique_ptr<rhi::shader> vs_edge, fs_edge;
         std::unique_ptr<rhi::render_pass> render_pass;
-        std::unique_ptr<rhi::pipeline_layout> layout;
-        std::unique_ptr<rhi::graphics_pipeline> pipeline;
+        std::unique_ptr<rhi::pipeline_layout> layout, layout_edge;
+        std::unique_ptr<rhi::graphics_pipeline> pipeline, pipeline_edge;
         std::unique_ptr<rhi::buffer> vbuf, ibuf;
         std::unique_ptr<rhi::command_pool> cmd_pool;
         std::unique_ptr<rhi::command_buffer> cmd;
@@ -757,14 +977,27 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
 #if defined(_WIN32) && defined(MYLIB_RHI_HAS_DX12)
             vs = dev->create_shader(k_vs_hlsl, "main");
             fs = dev->create_shader(k_fs_hlsl, "main");
-            if (!vs || !fs) { print(MES::_err, "<模型预览> DX12 着色器编译失败"); rc = 6; }
+            if (!vs || !fs) { print(MES::_err, "<模型预览> DX12 主通道着色器编译失败"); rc = 6; }
+            if (rc == 0) {
+                vs_edge = dev->create_shader(k_vs_outline_hlsl, "main");
+                fs_edge = dev->create_shader(k_fs_outline_hlsl, "main");
+                if (!vs_edge || !fs_edge) {
+                    print(MES::_err, "<模型预览> DX12 描边着色器编译失败"); rc = 6;
+                }
+            }
 #endif
         } else {
 #ifdef MYLIB_RHI_HAS_OPENGL
             const std::string combined = std::string("#vertex\n") + k_vs_glsl +
                                          "\n#fragment\n" + k_fs_glsl;
             vs = dev->create_shader(combined, "main");
-            if (!vs) { print(MES::_err, "<模型预览> GL 着色器编译失败"); rc = 6; }
+            if (!vs) { print(MES::_err, "<模型预览> GL 主通道着色器编译失败"); rc = 6; }
+            if (rc == 0) {
+                const std::string combined_edge = std::string("#vertex\n") + k_vs_outline_glsl +
+                                                  "\n#fragment\n" + k_fs_outline_glsl;
+                vs_edge = dev->create_shader(combined_edge, "main");
+                if (!vs_edge) { print(MES::_err, "<模型预览> GL 描边着色器编译失败"); rc = 6; }
+            }
 #endif
         }
 
@@ -776,13 +1009,14 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
             rp.attachments[0].color_load_op  = rhi::load_op::load;
             rp.attachments[0].color_store_op = rhi::store_op::store;
             render_pass = dev->create_render_pass(rp);
-            layout = dev->create_pipeline_layout();
+            layout      = dev->create_pipeline_layout();
+            layout_edge = dev->create_pipeline_layout();
         }
 
-        // graphics_pipeline（vertex_input 三属性 + index u32；深度两后端对称开启）
+        // 主通道 graphics_pipeline（vertex_input 三属性 + index u32；深度两后端对称开启）
         if (rc == 0) {
             rhi::graphics_pipeline_create_info info;
-            info.name = "model_preview";
+            info.name = "model_preview_main";
             info.vertex_input.bindings.push_back(
                 {0, sizeof(rhi::asset::vertex), false});
             info.vertex_input.attributes.push_back(
@@ -798,7 +1032,7 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
             info.rasterization.polygon_mode_       = rhi::polygon_mode::fill;
             info.rasterization.line_width          = 1.0f;
             info.multisample.rasterization_samples = 1;
-            // 深度（T9 ②）：**两后端对称开启**。
+            // 深度（T9 ②）：两后端对称开启。
             //   GL：默认帧缓冲自带深度附件（SDL_GL_DEPTH_SIZE=24）⇒ 真深度遮挡。
             //   DX12：深度资源归 rhi 的 dx12_context 持有（D32_FLOAT），格式必须与
             //          PSO 的 depth_attachment_format 严格一致（D2），否则校验层报错。
@@ -813,7 +1047,49 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
 
             pipeline = dev->create_graphics_pipeline(
                 info, vs.get(), is_dx ? fs.get() : nullptr, layout.get(), render_pass.get());
-            if (!pipeline) { print(MES::_err, "<模型预览> 创建图形管线失败"); rc = 6; }
+            if (!pipeline) { print(MES::_err, "<模型预览> 创建主通道管线失败"); rc = 6; }
+        }
+
+        // 描边 graphics_pipeline（D18）：独立 PSO / 独立 program，剔正面 + 深度测试开。
+        //   · cull front：只画背面外壳 ⇒ 正面被主通道几何遮住，露出的边缘即描边。
+        //   · 深度测试开、深度写开：外壳参与遮挡关系。
+        //   · 深度偏移（两后端同一套 rasterization.depth_bias_*）：外壳与主通道几何
+        //     共享同一批顶点位置，靠深度偏移把外壳整体略微推远，避免同深度 z-fighting；
+        //     不在着色器里改 z（GL 与 DX12 的 NDC z 方向相反，改 z 会让一个后端翻车）。
+        //   · 顶点输入只要 pos + normal（描边不采样贴图）。
+        if (rc == 0) {
+            rhi::graphics_pipeline_create_info edge_info;
+            edge_info.name = "model_preview_outline";
+            edge_info.vertex_input.bindings.push_back(
+                {0, sizeof(rhi::asset::vertex), false});
+            edge_info.vertex_input.attributes.push_back(
+                {0, 0, rhi::vertex_format::float32x3, offsetof(rhi::asset::vertex, position)});
+            edge_info.vertex_input.attributes.push_back(
+                {1, 0, rhi::vertex_format::float32x3, offsetof(rhi::asset::vertex, normal)});
+            edge_info.input_assembly.topology           = rhi::primitive_topology::triangle_list;
+            edge_info.viewport_state                    = {0, 0, (float)kW, (float)kH, 0.0f, 1.0f};
+            edge_info.rasterization.cull_mode_          = rhi::cull_mode::front;
+            edge_info.rasterization.front_face_         = rhi::front_face::counter_clockwise;
+            edge_info.rasterization.polygon_mode_       = rhi::polygon_mode::fill;
+            edge_info.rasterization.line_width          = 1.0f;
+            edge_info.rasterization.depth_bias_enable        = true;
+            edge_info.rasterization.depth_bias_constant_factor = k_edge_depth_bias;
+            edge_info.rasterization.depth_bias_slope_factor    = k_edge_depth_bias;
+            edge_info.multisample.rasterization_samples = 1;
+            edge_info.depth_stencil.depth_test_enable   = true;
+            edge_info.depth_stencil.depth_write_enable  = true;
+            edge_info.depth_stencil.depth_compare_op    = rhi::compare_op::less;
+            rhi::color_blend_attachment_state edge_blend;
+            edge_blend.blend_enable = false;
+            edge_info.color_blend.attachments.push_back(edge_blend);
+            edge_info.rendering.color_attachment_formats.push_back(
+                rhi::texture_format::r8g8b8a8_unorm);
+            edge_info.rendering.depth_attachment_format = rhi::texture_format::d32_float;
+
+            pipeline_edge = dev->create_graphics_pipeline(
+                edge_info, vs_edge.get(), is_dx ? fs_edge.get() : nullptr,
+                layout_edge.get(), render_pass.get());
+            if (!pipeline_edge) { print(MES::_err, "<模型预览> 创建描边管线失败"); rc = 6; }
         }
 
         // 顶点/索引缓冲（host_visible：可反复 map 重写 ⇒ 支撑 CPU 侧重算，D21）
@@ -838,8 +1114,10 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
             }
         }
 
-        // ── T9 ③：贴图数组（engine 解码 + 上传；槽 0 = 1×1 白纹理）──────────
-        // 纹理槽 0 恒为白纹理（D15：无贴图材质的回退，着色器单一路径无分支）。
+        // ── T9 / P-T3：贴图数组（engine 解码 + 上传；槽 0 = 1x1 白纹理）─────────
+        // 纹理槽 0 恒为白纹理（D15：无贴图槽的回退，着色器单一路径无分支）。
+        // 槽 1 起为真实贴图；t0/t1/t2 三槽缺任何一个都由调用方补槽 0 的真实指针，
+        // 不依赖 DX12 表堆的空指针占位（占位语义是「绑了别人的贴图」）。
         std::vector<std::unique_ptr<rhi::texture>> textures;
         std::unordered_map<std::string, int32_t> path_to_slot;
         if (rc == 0) {
@@ -884,12 +1162,26 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
                     member_paths.push_back(mem->path());
                 }
             }
+            // P-T3 缺陷修复②：收集阶段就判重。
+            // 旧实现只在随后的上传循环里回填 path_to_slot，收集时该表恒空 ⇒ 判重失效，
+            // 多材质共用同一贴图会重复上传（24 材质 / 11 纹理表却上传 24 张）。
+            // 现在用本地集合在收集阶段判重，「待加载贴图数」== 去重后的文件数，
+            // 必然不超过该模型的纹理表条数。
+            std::unordered_map<std::string, int32_t> seen_paths;
             for (size_t mi = 0; mi < mesh_bindings.size() && mi < member_docs.size(); ++mi) {
                 for (const auto& b : mesh_bindings[mi]) {
-                    if (b.texture_path.empty() || b.texture_index < 0) continue;
-                    if (path_to_slot.count(b.texture_path)) continue;
-                    requests.push_back({b.texture_path, member_docs[mi],
-                                       member_paths[mi], b.texture_index});
+                    // 三条路径统一收集（t0/t1/t2 同一条去重通道）
+                    const std::string* paths[3] = { &b.texture_path, &b.sphere_path,
+                                                    &b.toon_path };
+                    const int32_t indices[3] = { b.texture_index, b.sphere_index,
+                                                 b.toon_index };
+                    for (int k = 0; k < 3; ++k) {
+                        if (paths[k]->empty() || indices[k] < 0) continue;
+                        if (seen_paths.count(*paths[k])) continue;
+                        seen_paths.emplace(*paths[k], static_cast<int32_t>(requests.size()));
+                        requests.push_back({*paths[k], member_docs[mi],
+                                            member_paths[mi], indices[k]});
+                    }
                 }
             }
             print(MES::_inf, "<模型预览> 待加载贴图数: " + std::to_string(requests.size()));
@@ -898,13 +1190,13 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
                 // 解码归 engine（路径解析 + 图像解码；禁止 stbi_load(filename)）
                 auto img = engine::asset::load_pmx_texture(*req.doc, req.model_path, req.index);
                 if (!img.ok()) {
-                    print(MES::_war, "<模型预览> 贴图加载失败（回退纯 diffuse 色）: " +
+                    print(MES::_war, "<模型预览> 贴图加载失败（回退 1x1 白纹理）: " +
                           req.path + " → " + img.message());
                     continue;
                 }
                 const auto& im = img.value();
                 if (im.width == 0 || im.height == 0 || im.rgba8.empty()) {
-                    print(MES::_war, "<模型预览> 贴图为空（回退纯 diffuse 色）: " + req.path);
+                    print(MES::_war, "<模型预览> 贴图为空（回退 1x1 白纹理）: " + req.path);
                     continue;
                 }
                 auto tex = dev->create_texture(rhi::texture_type::texture_2d,
@@ -922,31 +1214,100 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
                 textures.push_back(std::move(tex));
             }
             print(MES::_inf, "<模型预览> 贴图就绪: " + std::to_string(textures.size() - 1) +
-                  " 张（不含槽 0 的 1×1 白纹理回退）");
+                  " 张（不含槽 0 的 1x1 白纹理回退）");
         }
 
-        // 绘制范围 → 纹理槽（材质 → 贴图路径 → 槽位；无贴图 → 槽 0 白纹理）
+        // 绘制范围 → 三槽纹理槽位 + 描边标志（材质 → 三条路径 → 槽位；缺失 → 槽 0）
         if (rc == 0) {
             for (auto& r : ranges) {
                 r.texture_slot = 0;
+                r.sphere_slot  = 0;
+                r.toon_slot    = 0;
+                r.sphere_mode  = 0;
+                r.has_edge     = false;
                 if (r.mesh_index < 0 || r.material_index < 0) continue;
                 if (static_cast<size_t>(r.mesh_index) >= mesh_bindings.size()) continue;
                 const auto& binds = mesh_bindings[static_cast<size_t>(r.mesh_index)];
                 if (static_cast<size_t>(r.material_index) >= binds.size()) continue;
                 const auto& b = binds[static_cast<size_t>(r.material_index)];
-                if (b.texture_path.empty()) continue;
-                auto it = path_to_slot.find(b.texture_path);
-                if (it != path_to_slot.end()) r.texture_slot = it->second;
+                const auto slot_of = [&path_to_slot](const std::string& p) -> int32_t {
+                    if (p.empty()) return 0;
+                    auto it = path_to_slot.find(p);
+                    return (it != path_to_slot.end()) ? it->second : 0;
+                };
+                r.texture_slot = slot_of(b.texture_path);
+                // sphere：mode 0 = 关；mode 非 0 但贴图缺失/解码失败 ⇒ 降级为 mode 0。
+                // 不能只把 t1 换成白纹理而留着 mode 2（加算）：白纹理加算会把整个材质
+                // 提亮到过曝，观感上像「光照坏了」，实际是贴图缺失的连带效应。
+                if (b.sphere_mode != 0) {
+                    const int32_t sph = slot_of(b.sphere_path);
+                    if (sph > 0) {
+                        r.sphere_slot = sph;
+                        r.sphere_mode = b.sphere_mode;
+                    }
+                }
+                // toon：flag 1 = 内置阶梯（不走 t2 采样）；flag 0 才用外部纹理。
+                // flag 0 但路径缺失/解码失败 ⇒ toon_slot 留 0，着色器改走内置阶梯，
+                // 否则「采样白纹理再相乘」等价于无 toon，会掩盖缺失。
+                if (b.toon_flag == 0) {
+                    const int32_t tn = slot_of(b.toon_path);
+                    if (tn > 0) r.toon_slot = tn;
+                }
+                r.has_edge     = b.has_edge();
             }
+        }
+
+        // 三槽绑定的表堆占用预估（DX12 共享 SRV 表堆的环形游标容量核算）
+        //
+        // 口径（与 dx12_command.h 的 span 一致）：一次 bind_graphics_texture_table(0, {3}, 3)
+        // 占 span = 3 个表堆槽。命令侧另有三元组缓存：同一段录制内相同
+        // (t0, t1, t2) 组合复用同一段槽位 ⇒ 实际占用 = 唯一三元组数 * 3。
+        // 本段打印的是「按缓存后的真实占用」，用于验收「全部材质绑完不发生回绕」。
+        if (rc == 0) {
+            size_t draws = 0;
+            std::vector<std::array<int32_t, 3>> triples;
+            for (const auto& r : ranges) {
+                if (r.index_count == 0) continue;
+                ++draws;
+                const std::array<int32_t, 3> key = { r.texture_slot, r.sphere_slot,
+                                                     r.toon_slot };
+                bool seen = false;
+                for (const auto& t : triples) {
+                    if (t == key) { seen = true; break; }
+                }
+                if (!seen) triples.push_back(key);
+            }
+            const size_t need_span = triples.size() * 3u;
+            std::string cap_str = "n/a（GL 无共享表堆）";
+            bool wrapped = false;
+            if (is_dx) {
+#if defined(_WIN32) && defined(MYLIB_RHI_HAS_DX12)
+                if (auto* dx_dev2 = dynamic_cast<rhi::directx12::dx12_device*>(dev)) {
+                    if (auto* dx_ctx = dx_dev2->get_context()) {
+                        const unsigned cap = dx_ctx->srv_table_capacity();
+                        cap_str = std::to_string(cap);
+                        wrapped = (need_span > cap);
+                    }
+                }
+#endif
+            }
+            print(MES::_inf, "<模型预览> 三槽绑定占用: 绘制材质数=" + std::to_string(draws) +
+                  " 唯一贴图三元组=" + std::to_string(triples.size()) +
+                  " 需表堆槽=" + std::to_string(need_span) +
+                  " 容量=" + cap_str +
+                  " 回绕=" + (wrapped ? "是" : "否"));
         }
 
         // GL：手工 VAO 顶点属性（先绑 VBO 再 attrib——母本教训；每 mesh 复用同 VAO，
         //   帧内绑定 vbuf 后重述属性以捕获本缓冲，见帧循环）
+        // 主通道与描边各有独立 program ⇒ 各有独立 VAO，两者都要按同一 vbuf 建属性。
         if (rc == 0 && is_gl) {
 #ifdef MYLIB_RHI_HAS_OPENGL
             auto* gl_pipe = dynamic_cast<rhi::opengl::gl_graphics_pipeline*>(pipeline.get());
+            auto* gl_edge_pipe = dynamic_cast<rhi::opengl::gl_graphics_pipeline*>(
+                pipeline_edge.get());
             auto* gl_vbuf = dynamic_cast<rhi::opengl::gl_buffer*>(vbuf.get());
-            if (gl_pipe && gl_vbuf) {
+            if (gl_pipe && gl_edge_pipe && gl_vbuf) {
                 glBindBuffer(GL_ARRAY_BUFFER, gl_vbuf->get_gl_buffer());
                 gl_pipe->create_internal_vao();
                 gl_pipe->add_vertex_attribute(0, 3, sizeof(rhi::asset::vertex),
@@ -955,6 +1316,12 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
                                               offsetof(rhi::asset::vertex, normal), GL_FLOAT);
                 gl_pipe->add_vertex_attribute(2, 2, sizeof(rhi::asset::vertex),
                                               offsetof(rhi::asset::vertex, tex_coord), GL_FLOAT);
+                // 描边 program 只要 pos + normal（不采样贴图，无需 uv 属性）
+                gl_edge_pipe->create_internal_vao();
+                gl_edge_pipe->add_vertex_attribute(0, 3, sizeof(rhi::asset::vertex),
+                                              offsetof(rhi::asset::vertex, position), GL_FLOAT);
+                gl_edge_pipe->add_vertex_attribute(1, 3, sizeof(rhi::asset::vertex),
+                                              offsetof(rhi::asset::vertex, normal), GL_FLOAT);
                 glBindBuffer(GL_ARRAY_BUFFER, 0);
             } else {
                 print(MES::_err, "<模型预览> GL VAO 配置失败（concrete 类型转换失败）"); rc = 6;
@@ -969,21 +1336,57 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
             if (!cmd) { print(MES::_err, "<模型预览> 创建命令缓冲区失败"); rc = 6; }
         }
 
-        // GL：材质 diffuse uniform 的定位（u_diffuse 在片元着色器中）
+        // GL：主通道材质 uniform 与描边 uniform 的定位
 #ifdef MYLIB_RHI_HAS_OPENGL
-        GLint gl_diffuse_loc = -1;
-        GLuint gl_program = 0;
+        GLint gl_diffuse_loc   = -1;
+        GLint gl_specular_loc  = -1;
+        GLint gl_ambient_loc   = -1;
+        GLint gl_flags_loc     = -1;
+        GLint gl_tex_loc       = -1;
+        GLint gl_sphere_loc    = -1;
+        GLint gl_toon_loc      = -1;
+        GLint gl_edge_color_loc = -1;
+        GLint gl_edge_scale_loc = -1;
+        GLint gl_edge_px_loc    = -1;
+        GLuint gl_program      = 0;
+        GLuint gl_edge_program = 0;
         if (rc == 0 && is_gl) {
             auto* gl_pipe = dynamic_cast<rhi::opengl::gl_graphics_pipeline*>(pipeline.get());
             if (gl_pipe) {
                 auto* gl_vs = gl_pipe->get_vertex_shader();   // GL 侧为「组合 program」
                 if (gl_vs) {
                     gl_program = gl_vs->get_gl_program();
-                    gl_diffuse_loc = gl_vs->get_uniform_location("u_diffuse");
+                    gl_diffuse_loc  = gl_vs->get_uniform_location("u_diffuse");
+                    gl_specular_loc = gl_vs->get_uniform_location("u_specular");
+                    gl_ambient_loc  = gl_vs->get_uniform_location("u_ambient");
+                    gl_flags_loc    = gl_vs->get_uniform_location("u_flags");
+                    gl_tex_loc      = gl_vs->get_uniform_location("u_texture");
+                    gl_sphere_loc   = gl_vs->get_uniform_location("u_sphere");
+                    gl_toon_loc     = gl_vs->get_uniform_location("u_toon");
+                }
+            }
+            auto* gl_edge_pipe = dynamic_cast<rhi::opengl::gl_graphics_pipeline*>(
+                pipeline_edge.get());
+            if (gl_edge_pipe) {
+                auto* gl_vs_edge = gl_edge_pipe->get_vertex_shader();
+                if (gl_vs_edge) {
+                    gl_edge_program = gl_vs_edge->get_gl_program();
+                    gl_edge_color_loc = gl_vs_edge->get_uniform_location("u_edge_color");
+                    gl_edge_scale_loc = gl_vs_edge->get_uniform_location("u_edge_scale");
+                    gl_edge_px_loc    = gl_vs_edge->get_uniform_location("u_edge_px");
                 }
             }
             if (gl_diffuse_loc < 0) {
                 print(MES::_war, "<模型预览> GL 未定位到 u_diffuse uniform（材质色将退化为白）");
+            }
+            if (gl_edge_color_loc < 0) {
+                print(MES::_war, "<模型预览> GL 未定位到 u_edge_color uniform（描边色将退化为黑）");
+            }
+            // 采样器单元固定：t0→unit0、t1→unit1、t2→unit2（与绑定槽位号一致）
+            if (gl_program != 0) {
+                if (gl_tex_loc    >= 0) glProgramUniform1i(gl_program, gl_tex_loc,    0);
+                if (gl_sphere_loc >= 0) glProgramUniform1i(gl_program, gl_sphere_loc, 1);
+                if (gl_toon_loc   >= 0) glProgramUniform1i(gl_program, gl_toon_loc,   2);
             }
         }
 #endif
@@ -1166,45 +1569,137 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
             }
 
             // 绑定顶点/索引缓冲并逐范围绘制（单缓冲 + draw_indexed vertex_offset）
-            // GL：setup 期 VAO 已捕获 vbuf，绑定后直接绘制即可（索引缓冲进 VAO 状态）
+            // GL：VAO 已捕获 vbuf 与 attrib；但 GL 的 GL_ELEMENT_ARRAY_BUFFER 绑定
+            // 属于 VAO 状态 ⇒ 主通道与描边各有独立 VAO 时，切管线后必须重绑一次
+            // 索引缓冲，否则描边 VAO 没有 EBO（draw 会读缓冲 0）。DX12 侧索引缓冲
+            // 是命令列表状态，重复绑定无害。
             cmd->bind_vertex_buffer(0, *vbuf, 0, sizeof(rhi::asset::vertex));
+
+            // ── 描边第二遍（D18）：在主通道之前绘制，只画 flags bit4 的材质 ──
+            // 独立 PSO / 独立 program + cull front：先铺背面外壳，随后主通道把内部
+            // 盖住，露出的边缘即描边。顺序不可颠倒（颠倒则外壳盖住整个模型）。
+            if (pipeline_edge) {
+                bool edge_bound = false;
+                for (const auto& r : ranges) {
+                    if (r.index_count == 0 || !r.has_edge) continue;
+                    if (!edge_bound) {
+                        cmd->bind_graphics_pipeline(pipeline_edge.get(), layout_edge.get());
+                        cmd->bind_index_buffer(*ibuf, 0, rhi::index_type::uint32);
+                        // 描边 PSO 的根签名同样带一个 SRV 描述符表参数（反射自动得出，
+                        // 因描边 HLSL 不声明 Texture2D ⇒ 反射 0 槽 ⇒ 下限 1 槽）。着色器
+                        // 不采样，但仍绑一次白纹理把该根参数填实，避免留下「根参数未设置」
+                        // 的未定义状态。同一段只绑 1 槽（span = 1），不浪费表堆。
+                        rhi::texture* white_one[1] = { textures[0].get() };
+                        cmd->bind_graphics_texture_table(0, white_one, 1);
+                        edge_bound = true;
+                    }
+                    // 描边材质参数：edge_color + edge_scale
+                    float ecol[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                    float escale  = 1.0f;
+                    if (r.mesh_index >= 0 && r.material_index >= 0 &&
+                        static_cast<size_t>(r.mesh_index) < mesh_bindings.size()) {
+                        const auto& binds = mesh_bindings[static_cast<size_t>(r.mesh_index)];
+                        if (static_cast<size_t>(r.material_index) < binds.size()) {
+                            const auto& b = binds[static_cast<size_t>(r.material_index)];
+                            ecol[0] = b.edge_color[0]; ecol[1] = b.edge_color[1];
+                            ecol[2] = b.edge_color[2]; ecol[3] = b.edge_color[3];
+                            escale  = b.edge_scale;
+                        }
+                    }
+                    if (is_dx) {
+                        // DX12：根常量 b0 的 4 个 float4 槽 —— [0] 描边色、[1] 缩放与像素基准
+                        float params[16] = {0.0f};
+                        params[0] = ecol[0]; params[1] = ecol[1];
+                        params[2] = ecol[2]; params[3] = ecol[3];
+                        params[4] = escale;  params[5] = k_edge_px;
+                        cmd->set_graphics_uniform_matrix4f(0, params);
+                    }
+#ifdef MYLIB_RHI_HAS_OPENGL
+                    else if (gl_edge_program != 0) {
+                        if (gl_edge_color_loc >= 0) {
+                            glProgramUniform4f(gl_edge_program, gl_edge_color_loc,
+                                               ecol[0], ecol[1], ecol[2], ecol[3]);
+                        }
+                        if (gl_edge_scale_loc >= 0) {
+                            glProgramUniform1f(gl_edge_program, gl_edge_scale_loc, escale);
+                        }
+                        if (gl_edge_px_loc >= 0) {
+                            glProgramUniform1f(gl_edge_program, gl_edge_px_loc, k_edge_px);
+                        }
+                    }
+#endif
+                    cmd->draw_indexed(r.index_count, 1, r.first_index, r.vertex_base, 0);
+                }
+            }
+
+            // ── 主通道：切回主 PSO/program，逐范围绘制 ──────────────────────
+            cmd->bind_graphics_pipeline(pipeline.get(), layout.get());
             cmd->bind_index_buffer(*ibuf, 0, rhi::index_type::uint32);
             for (const auto& r : ranges) {
                 if (r.index_count == 0) continue;
-                // 逐 draw 绑定该材质的主贴图（槽 0 = 白纹理回退）
-                const int32_t slot = (r.texture_slot >= 0 &&
-                                      static_cast<size_t>(r.texture_slot) < textures.size())
-                                     ? r.texture_slot : 0;
-                if (slot > 0 && textures[slot]) {
-                    cmd->bind_graphics_texture(0, textures[slot].get());
-                } else {
-                    cmd->bind_graphics_texture(0, textures[0].get());
-                }
-                // 材质 diffuse（GL：普通 uniform；DX12：根常量 b0）
-                float diffuse[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                // 逐 draw 一次绑全三槽（父会话裁定：禁止非零 first_slot 分批绑）
+                // t0 = 主贴图、t1 = sphere、t2 = toon；缺任一槽都补槽 0 的真实白纹理指针，
+                // 不依赖 DX12 表堆的空指针占位（那是「绑了别人的贴图」语义）。
+                const auto slot_ptr = [&textures](int32_t s) -> rhi::texture* {
+                    if (s < 0 || static_cast<size_t>(s) >= textures.size() || !textures[s]) {
+                        return textures[0].get();
+                    }
+                    return textures[s].get();
+                };
+                rhi::texture* tri[3] = { slot_ptr(r.texture_slot),
+                                         slot_ptr(r.sphere_slot),
+                                         slot_ptr(r.toon_slot) };
+                cmd->bind_graphics_texture_table(0, tri, 3);
+
+                // 材质参数（GL：vec4 uniform；DX12：根常量 b0 的 4 个 float4 槽）
+                float diffuse[4]  = {1.0f, 1.0f, 1.0f, 1.0f};
+                float specular[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // rgb + 强度
+                float ambient[4]  = {0.0f, 0.0f, 0.0f, 0.0f};   // rgb + edge_scale
+                // flags 语义：[0] 生效的 sphere mode、[1] 是否走 t2 采样（1=是）、
+                //            [2] 内置卡通编号（0..9）、[3] 是否描边材质
+                float flags[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
                 if (r.mesh_index >= 0 && r.material_index >= 0 &&
                     static_cast<size_t>(r.mesh_index) < mesh_bindings.size()) {
                     const auto& binds = mesh_bindings[static_cast<size_t>(r.mesh_index)];
                     if (static_cast<size_t>(r.material_index) < binds.size()) {
-                        const auto& d = binds[static_cast<size_t>(r.material_index)].diffuse;
-                        diffuse[0] = d[0]; diffuse[1] = d[1];
-                        diffuse[2] = d[2]; diffuse[3] = d[3];
+                        const auto& b = binds[static_cast<size_t>(r.material_index)];
+                        diffuse[0]  = b.diffuse[0];  diffuse[1]  = b.diffuse[1];
+                        diffuse[2]  = b.diffuse[2];  diffuse[3]  = b.diffuse[3];
+                        specular[0] = b.specular[0]; specular[1] = b.specular[1];
+                        specular[2] = b.specular[2]; specular[3] = b.specular_strength;
+                        ambient[0]  = b.ambient[0];  ambient[1]  = b.ambient[1];
+                        ambient[2]  = b.ambient[2];  ambient[3]  = b.edge_scale;
+                        flags[2]    = static_cast<float>(b.toon_index);
+                        flags[3]    = b.has_edge() ? 1.0f : 0.0f;
                     }
                 }
+                // [0] 与 [1] 取「生效值」而非文件原值：贴图缺失时按退化路径走
+                flags[0] = static_cast<float>(r.sphere_mode);
+                flags[1] = (r.toon_slot > 0) ? 1.0f : 0.0f;
                 if (is_dx) {
-                    // DX12：根常量 b0（float4x4 = 16 个 32bit 槽；diffuse 占前 4 个）
-                    // set_graphics_uniform_matrix4f 固定写 16 个 float ⇒ 必须给 16 长度数组
+                    // DX12：根常量 b0 共 16 个 32bit（4 个 float4 槽），一次写全
+                    // set_graphics_uniform_matrix4f 固定写 16 个 float
                     float params[16] = {0.0f};
-                    params[0] = diffuse[0];
-                    params[1] = diffuse[1];
-                    params[2] = diffuse[2];
-                    params[3] = diffuse[3];
+                    params[0]  = diffuse[0];  params[1]  = diffuse[1];
+                    params[2]  = diffuse[2];  params[3]  = diffuse[3];
+                    params[4]  = specular[0]; params[5]  = specular[1];
+                    params[6]  = specular[2]; params[7]  = specular[3];
+                    params[8]  = ambient[0];  params[9]  = ambient[1];
+                    params[10] = ambient[2];  params[11] = ambient[3];
+                    params[12] = flags[0];    params[13] = flags[1];
+                    params[14] = flags[2];    params[15] = flags[3];
                     cmd->set_graphics_uniform_matrix4f(0, params);
                 }
 #ifdef MYLIB_RHI_HAS_OPENGL
-                else if (gl_diffuse_loc >= 0 && gl_program != 0) {
-                    glProgramUniform4f(gl_program, gl_diffuse_loc,
-                                       diffuse[0], diffuse[1], diffuse[2], diffuse[3]);
+                else if (gl_program != 0) {
+                    if (gl_diffuse_loc  >= 0) glProgramUniform4f(gl_program, gl_diffuse_loc,
+                                                diffuse[0], diffuse[1], diffuse[2], diffuse[3]);
+                    if (gl_specular_loc >= 0) glProgramUniform4f(gl_program, gl_specular_loc,
+                                                specular[0], specular[1], specular[2], specular[3]);
+                    if (gl_ambient_loc  >= 0) glProgramUniform4f(gl_program, gl_ambient_loc,
+                                                ambient[0], ambient[1], ambient[2], ambient[3]);
+                    if (gl_flags_loc    >= 0) glProgramUniform4f(gl_program, gl_flags_loc,
+                                                flags[0], flags[1], flags[2], flags[3]);
                 }
 #endif
                 cmd->draw_indexed(r.index_count, 1, r.first_index, r.vertex_base, 0);
@@ -1265,9 +1760,13 @@ int run(const std::string& u8_path, engine::asset::modelFormat format,
         vbuf.reset();
         ibuf.reset();
         t9_mark("reset pipeline");
+        pipeline_edge.reset();
         pipeline.reset();
+        layout_edge.reset();
         layout.reset();
         render_pass.reset();
+        vs_edge.reset();
+        fs_edge.reset();
         vs.reset();
         fs.reset();
 #ifdef MYLIB_RHI_HAS_OPENGL

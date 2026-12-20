@@ -138,12 +138,9 @@ static void training_body_v1(TrainAppConfig& app_cfg) {
         net_config.operator_fusion = false;
     }
 
-    // 设置数据集配置（通过 config.dataset 驱动）
-    net_config.dataset.type = "ndjson";
-    net_config.dataset.path = app_cfg.dataset_path;
-    net_config.dataset.img_size = 640;
-    net_config.dataset.cache_size = 32;
-    net_config.dataset.download_images = true;
+    // 设置数据集配置（通过 config.dataset 驱动）：完整目录/instances.json 走 dswy 语义，
+    // 其余形态保持 ndjson 原路径（T5 库代码去 ndjson 依赖不在此改）。
+    configure_dataset(net_config, app_cfg);
 
     // 创建数据集
     LOG_INFO("创建数据集...");

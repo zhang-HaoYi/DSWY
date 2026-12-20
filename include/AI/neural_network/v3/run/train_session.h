@@ -63,7 +63,11 @@
 // finish 把该节点 BN 挂起的 running 统计一次读回；反向末尾把全网 pending 参数梯度收集后
 // 一次 multi 下载（fence 3N→3）再统一 finish，不再逐算子 flush。任何批内下载仍自动拆批
 // （正确性优先）；批不跨节点（跨节点录制会让逐算子新分配的中间缓冲到批尾都不能回池，
-// 实测反而变慢）。CPU 设备下整段不参与。不做的事：不做 fp16 autocast。任何 GPU→CPU
+// 实测反而变慢）。CPU 设备下整段不参与。T13：本类本身不配置精度，精度状态由上层
+// Trainer（或测试 scope）经 compute::precision_scope 持有；upload_grad 的 GPU 梯度
+// 存储按 compute_context::active_dtype() 分配（OFF 轨 fp32 逐位不变；ON 轨路线 A
+// 为 fp16 存储），因此 set_device 权重预热、前向、反向与 sync_params_to_gpu 必须落在
+// 该 scope 内（Trainer 整 run 持有，见 trainer.cpp）。任何 GPU→CPU
 // 回退都按节点记原因并计数（gpu_stats()），退出前打印，绝不静默。设备初始化失败给确定性
 // 错误码 V3TR1028，不降级当 GPU 报数。归因开关（缺省 1，=0 回到旧行为）：
 // MYLIB_V3_TRAIN_CMD_BATCH、MYLIB_V3_TRAIN_GRAD_EPILOGUE（见 train_session.cpp）。

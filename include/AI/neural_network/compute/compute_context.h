@@ -217,8 +217,9 @@ public:
 
     // ── 混合精度状态（P0 管道；方案 §2.2）──
     // fp16 存储激活标志：缺省 false = OFF 轨（autocast=0）与现状位级一致（C1）。
-    // 仅 DAGTrainer::run 生活期内经 compute::precision_scope 置位，析构复位 false；
-    // 推理（InferenceEngine）不构造 scope ⇒ 单例恒 false，推理零影响。
+    // 由 compute::precision_scope 置位/恢复（T13 起嵌套安全：析构恢复进入前状态）；
+    // v1 DAGTrainer::run 与 v3::train::Trainer（T13）整 run 持有；v3 推理（GpuExecSession）
+    // 自身按节点构造 scope，不构造 scope 时单例恒 false，推理零影响。
     bool fp16_storage() const { return fp16_storage_; }
 
     // P2：当前精度状态下「链路入口」应分配的存储精度。
@@ -683,15 +684,18 @@ private:
     // （只用于 shutdown/析构时精确撤销自己发布的那一次；nullptr = 本对象未曾发布）。
     rhi::device* published_device_ = nullptr;
     // 混合精度：fp16 存储激活标志（P0 管道；缺省 false = OFF 轨现状位级一致）。
-    // 仅 precision_scope 生活期内可为 true（DAGTrainer::run 包裹），析构复位 false；
-    // 推理不构造 scope ⇒ 恒 false。P0 仅状态+查询，allocate/upload/download 消费在 P2。
+    // 由 precision_scope 置位/恢复（T13 起嵌套安全）；v1 DAGTrainer::run 与 v3 Trainer
+    // run 生活期内可为 true；推理不构造 scope 时恒 false。P0 仅状态+查询，消费在 P2。
     bool fp16_storage_ = false;
 };
 
-// ── 精度 scope（RAII，方案 §2.2/§3.3 #6）──
-// 构造按 activate 置位单例 fp16_storage_（false 时不置位，不干扰既有状态），
-// 析构复位 false。拷贝/赋值删除（RAII 独占生命周期）。
-// 用法（dag_trainer.cpp run 入口）：
+// ── 精度 scope（RAII，方案 §2.2/§3.3 #6；T13 起嵌套安全）──
+// 构造：activate=true 置位单例 fp16_storage_；activate=false 不置位（保持既有 no-op 语义，
+//       外层已置位时也不改动它）。
+// 析构：恢复构造前状态（旧实现无条件复位 false，内层 scope 析构会把外层 scope 的 fp16
+//       存储状态打回 fp32；T13 起改为保存/恢复，v1/v3 推理既有单层 scope 行为不变）。
+// 拷贝/赋值删除（RAII 独占生命周期）。
+// 用法（dag_trainer.cpp run 入口 / v3 trainer init）：
 //   const bool autocast_gpu = cfg.autocast && cfg.device != compute_device::CPU;
 //   if (cfg.autocast && cfg.device == compute_device::CPU)
 //       print(MES::_war, "autocast 仅 GPU 路径生效，本设备 no-op");
@@ -700,18 +704,19 @@ private:
 class precision_scope {
 public:
     explicit precision_scope(bool activate)
-        : ctx_(compute_context::instance()) {
+        : ctx_(compute_context::instance()), prev_(ctx_.fp16_storage_) {
         if (activate) ctx_.fp16_storage_ = true;
     }
-    ~precision_scope() { ctx_.fp16_storage_ = false; }
+    ~precision_scope() { ctx_.fp16_storage_ = prev_; }
     precision_scope(const precision_scope&) = delete;
     precision_scope& operator=(const precision_scope&) = delete;
 
     // 本 scope 活跃期间精度状态是否为 fp16 存储
-    bool active() const { return ctx_.fp16_storage(); }
+    bool active() const { return ctx_.fp16_storage_; }
 
 private:
     compute_context& ctx_;
+    bool prev_ = false;  // 进入本 scope 前的 fp16_storage_（T13 嵌套安全）
 };
 
 } // namespace AI::neural_network::compute

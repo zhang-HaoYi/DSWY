@@ -1,0 +1,93 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-12-19-v3训练器专项三-性能线10图1s.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-3fa33b221d",
+  "createdAt": "2026-12-20T07:11:33.790Z",
+  "updatedAt": "2026-12-20T12:29:52.777Z",
+  "sessions": [
+    {
+      "label": "s-3fa33b221d",
+      "id": "session-db04cd53-0973-4e10-a6aa-1d9569540ae4",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-12-20T07:11:33.818Z",
+      "lastFrozen": "2026-12-20T10:34:57.851Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-3fa33b221d__T8-c2f-bwd-opt-实现轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-74b49e076e",
+      "id": "session-b2f681b4-e043-4612-b512-2e622f8bd54b",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-20T07:20:48.291Z",
+      "lastFrozen": "2026-12-20T10:34:57.851Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-74b49e076e__T13-fp16-route-a-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复轮",
+          "file": "s-74b49e076e__T8-c2f-bwd-opt-修复轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "修复审查轮",
+          "file": "s-74b49e076e__T8-c2f-bwd-opt-修复审查轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-74b49e076e__T8-c2f-bwd-opt-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-74b49e076e__T9-detect-head-bwd-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-74b49e076e__T9-detect-head-bwd-质量轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-91b320d47a",
+      "id": "session-940deddf-6f43-4292-8f0c-677ade24388e",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-20T12:29:52.777Z",
+      "lastFrozen": "",
+      "checkpoints": []
+    }
+  ],
+  "tasks": [],
+  "files": [
+    "s-3fa33b221d__T8-c2f-bwd-opt-实现轮.md",
+    "s-74b49e076e__T13-fp16-route-a-实现轮.md",
+    "s-74b49e076e__T8-c2f-bwd-opt-修复审查轮.md",
+    "s-74b49e076e__T8-c2f-bwd-opt-修复轮.md",
+    "s-74b49e076e__T8-c2f-bwd-opt-质量轮.md",
+    "s-74b49e076e__T9-detect-head-bwd-实现轮.md",
+    "s-74b49e076e__T9-detect-head-bwd-质量轮.md"
+  ]
+}

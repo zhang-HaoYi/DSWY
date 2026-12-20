@@ -256,6 +256,68 @@ GPU 路径典型失败点：
 
 GPU 路径在前向与反向都做元素数与 4D shape 的交叉守卫，防止错形梯度静默产出体积不同的结果。
 
+### 5.5 T8 反向减分配与驻留复用（MYLIB_V3_C2F_BWD_*，2026-12-20）
+
+GPU 反向 `backward_gpu_tensor` 的编排开销优化（P0：c2f 反向 440.72 ms，占 backward 50.5%）。
+四个开关纪律同 `conv2d_operator.cpp:42-67`：**每调用读 getenv**（同进程可切）；RESIDENT /
+ADD_INPLACE / SLICE_FIXED 缺省开、只认精确 `"0"` 关；SANITIZE 缺省关、只认精确 `"1"` 开
+（缺省极性由 batch8 同窗配对 A/B 裁定，见下）。
+
+| 开关 | 缺省 | 语义 | 关闭时 |
+|---|---|---|---|
+| `MYLIB_V3_C2F_BWD_RESIDENT` | 1（开） | `grad_f[0..n+1]` 与 `grad_cv1` 的目标缓冲**跨调用驻留复用**（`bwd_grad_f_slots_` / `bwd_grad_cv1_slot_`；元素数/存储精度/布局匹配才复用，不匹配照旧新分配） | 每次反向新分配 |
+| `MYLIB_V3_C2F_BWD_ADD_INPLACE` | 1（开） | 两处 add 累加 `grad_f[i+1] += g_res` / `+= g_out` 结果**写回 grad_f 槽本身**（`ElementwiseAddOperator::add_gpu(a,b,dst)`，dst 可与 a/b 同缓冲） | 结果缓冲新分配（原路径） |
+| `MYLIB_V3_C2F_BWD_SLICE_FIXED` | 1（开） | **融合拆分**：grad_cat 的 (n+2) 段一次 dispatch 写入（seg0 直落 grad_cv1 前半 `[0,h)`、seg i≥1 落 `grad_f[i]`），merge 随之缩为 1 段回填；门控 fp32 且 count=(n+2)≤8，任一校验/调度失败打 `note_gpu_fallback` 并**回退逐段原路径**（该路径重写全部段，结果与未试融合一致） | 恒走 (n+2) 次 `copy_into_gpu` + 2 次回填 |
+| `MYLIB_V3_C2F_BWD_SANITIZE` | 0（关，2026-12-20 修复轮改） | **=1 时**：sanitize 全零加数首建/尺寸变化时用批内清零核 `k_fill_zero_*`（`c2f_fill_zero_gpu`，计算段 dispatch，不关批、不上传）；失败回退原 T-P2「关批→上传→开批」 | T-P2 关批上传（缺省，与 T8 前一致） |
+
+- **缺省极性（batch8 端到端同窗配对 A/B）**：`bench_train_perf --arms batch --epochs 13
+  --ab-env NAME[,NAME...]` 新增非 breakdown 的按 epoch 奇偶配对（epoch0 丢弃；`[bench-ab]`
+  报 off/on 中位）。最终构建、Turbo、无并行构建、GPU 空闲窗口 2026-12-20 16:14，n_each=6：
+  四开关整组 off 119.736 / on 116.699 ms/图（−2.5%；前一同窗 127.217/124.929，−1.8%）；
+  RESIDENT off 115.881 / on 114.285（−1.4%）；ADD_INPLACE 117.532/113.668（−3.3%）；
+  SLICE_FIXED 118.880/115.700（−2.7%）⇒ 三项保留缺省开。SANITIZE off 115.323 / on 116.414
+  （+0.9%，噪声）：该开关只在**每个 C2fOperator 一次**的全零缓冲首建时生效（落在 epoch0 预热
+  轮），epoch0 之后两臂执行同一代码路径，batch8 门协议（丢弃 epoch0）无法证明缺省开不劣 ⇒ 按
+  D1「中间态优先」改为缺省 OFF（`=1` 显式开启）。其一次性收益可核：`up_bytes` 392,998,356（开）
+  vs 515,878,356（关），约 122.88 MB 主机上传被各 C2fOperator 的批内清零核取代（yolov8n 预设 8 个 C2f 实例，仅首建）。
+- **口径**：`--breakdown --ab-env` 强制 `MYLIB_V3_TRAIN_BATCH=0`（逐样本臂、n_each=11），只作
+  内核级归因，**不是** batch8 门协议；本次 bench exe 已编入并行未提交的 RHI/debug/data 改动，
+  跨窗口与 T7 基线 124.518 的差值不作 T8 归因，T8 归因以同窗 A/B 为准。干净默认构型 batch8
+  （默认 = 前三开关开、SANITIZE 关）3 次：115.219 / 119.995 / 116.173 → 中位 116.173 ms/图
+  （≤125 硬线；仍 >115 的 D1 必达线，如实记录）。
+- **位级等价与正确性（真实 GPU 证据）**：融合拆分与逐段拆分是同一读写映射的纯拷贝；in-place
+  add 与出点分配版跑同一 elementwise_add shader（线程 i 只读写下标 i，fp16 打包写的原子只碰
+  自己半字），结果位级一致。GPU 实测：`bench_train_perf --arms batch` 的 5 epoch loss 在 T8
+  开关开/关下逐位相同（47.2747 / 42.3025 / 41.3352 / 38.5183 / 34.4005）；最终构建默认构型下
+  `test_gpu_c2f` 28/28、`test_gpu_elementwise_add` 10/10、`test_gpu_channel_slice` 10/10、
+  `test_gpu_parity_ops` ALL PASSED、`test_op_parity_operators` 93 用例 failed=0、
+  `test_op_parity_fusion` 15 用例 failed=0、`test_v3_batch_parity` 3/3、`test_v3_train_gpu` 4/4、
+  `test_v3_train_batch` 7/7、`test_v3_trainer` 18/18、`test_train_session` 5/5、
+  `test_gpu_training_e2e` 1/1、`test_gpu_backward_tensor` 18/18、
+  `test_v3_train_cmd_epilogue` 2/2、`test_yolov8_batch_train` 1/1 全 exit=0。`test_dag_trainer`
+  走 CPU 路径、不覆盖 T8 的 GPU 开关，且其 `run_injects_assigner_only_when_explicit`（10/11）
+  是 T7/HEAD 既有红（assigner 注入路径，非 T8 引入），不能作为 T8 位级证据。
+- **NaN 语义（§5.3）不变**：add 累加点仍由 elementwise_add shader 早置零、链尾仍做一次
+  `sanitize_grad_gpu`；本轮未增删 sanitize 时机，参数梯度仍不 sanitize。
+- **驻留槽安全边界**：`grad_f`/`grad_cv1` 不逃逸出 `backward_gpu_tensor`（只被本层反向读，
+  子链输出一律新分配），返回给上层的是 sanitize 输出（仍为新缓冲）。
+- **降级项（2026-12-20 修复轮明确记录）**：
+  1. 意图④「sanitize 与链尾 add 融合」未实现，且按当前算子结构不可在 T8 范围内等价实施：
+     cv1 链为 conv→bn→silu，逆序链尾是 conv2d backward（`c2f_operator.cpp:219-252`），不存在
+     可融合的 elementwise add；sanitize 自身已是单次 `add_gpu(g, zero)`（1 dispatch）。再融合
+     须改 conv2d backward 的输出写回（跨 T8 范围，且会改变非 c2f 调用点的 NaN 行为，违反
+     §5.3 语义不变约束）。④ 的另一半「避免首建关批同步」已实现（`MYLIB_V3_C2F_BWD_SANITIZE=1`
+     显式开启，缺省关见上）。
+  2. 意图① 的「中间梯度缓冲池驻留」只覆盖 c2f 自有 `grad_f`/`grad_cv1`；子链中间梯度
+     （`g_res`/`gc` 等）由 conv/bn/silu backward 内部 `allocate_gpu_tensor` 分配，已走
+     `create_gpu_buffer`→`rhi::buffer_pool::acquire`（`compute_context_vram.cpp:157-170`）
+     自动池化复用；要由 c2f 驻留需给子算子 backward 增输出目标参数（跨 T8 范围、别名风险）。
+     实测 allocate 段中位 0.001–0.002 ms（`trace_add*.log` 882 点），无收益空间。
+- **归因探针** `MYLIB_C2F_BWD_TRACE`（缺省关）：=1 每阶段末关批同步（阶段 wall = 录制+GPU 执行）；
+  =2 只计 CPU 录制；=3 另在 `ElementwiseAddOperator::add_gpu` 打分段计时（alloc/shader/bind/disp）。
+  `steady_clock` 仅在 TRACE=3 时读取；TRACE≠3 时 add_gpu 无计时开销（env 仍按每调用 getenv
+  读取，这是开关/探针纪律）。
+
 ## 6. 完整示例
 
 示例未在本环境编译，属源码推导。

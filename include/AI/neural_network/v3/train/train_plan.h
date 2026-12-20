@@ -74,6 +74,16 @@ struct TrainOptions {
     // examples/model/train/train_v3.cpp 的 map_train_options。
     bool visualize = false;         // 是否绘制当前批次图像网格（关态零拷贝零窗口）
     int visualize_every = 1;        // 降频：1=每批；>1 每 N 批取模触发一次；<=0 关闭
+    // ── 混合精度（T13；路线 A：存储 fp16 + 计算 fp32）──
+    // 库侧缺省 false = 既有 fp32 路径逐位不变；仅显式开启且设备为 GPU/DX12 时生效。
+    // CPU/GL 路径 no-op/拒绝（Trainer init 打告警，v3 训练设备只支持 CPU 与 RHI-DX12）。
+    // 主权重/优化器状态/BN 统计/loss 仍为 CPU fp32；仅 GPU 激活与梯度缓冲以 fp16 存储，
+    // 计算核保持路线 A（fp32 算）；TrainSession 的 upload_grad 等按 active_dtype 收口。
+    bool autocast = false;
+    // 动态 loss scaling（语义对齐 v1 TrainConfig）：仅 autocast 且 GPU 生效；
+    // loss_scale_init=0 取默认 2^16，growth_interval=0 取默认 2000。
+    float loss_scale_init = 0.0f;
+    int loss_scale_growth_interval = 0;
     // 计划派生结果：由 compile_train 按 optimizer / momentum 算出，执行体只读
     bool stateful = false;
 };

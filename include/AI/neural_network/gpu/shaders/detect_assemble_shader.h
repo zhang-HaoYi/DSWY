@@ -861,4 +861,68 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// T9：阶段 C 头 dx 就地融合加（DX12 HLSL，fp32 专用；每尺度 cls_dx += reg_dx）
+//
+// 把 ns 次 add 合并为 1 次 dispatch，并就地写回 cls 头 dx（result 复用该缓冲，省 ns 次
+// 分配）。binding u0..u7 = cls0,reg0,cls1,reg1,cls2,reg2,cls3,reg3；输出写回 cls 槽。
+// push_constants: [0]=total（Σ cnt）, [1]=ns, [2..5]=off0..off3（虚拟拼接起点）,
+//                 [6..9]=cnt0..cnt3（各尺度 dx 元素数）
+// grid: total 线程（local 256）
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_detect_bwd_add_fused_hlsl = R"(
+RWStructuredBuffer<float> C0 : register(u0);
+RWStructuredBuffer<float> R0 : register(u1);
+RWStructuredBuffer<float> C1 : register(u2);
+RWStructuredBuffer<float> R1 : register(u3);
+RWStructuredBuffer<float> C2 : register(u4);
+RWStructuredBuffer<float> R2 : register(u5);
+RWStructuredBuffer<float> C3 : register(u6);
+RWStructuredBuffer<float> R3 : register(u7);
+
+cbuffer DetectBwdAddFusedParams : register(b0) {
+    int push_constant_1_0;   // total
+    int push_constant_1_1;   // ns
+    int push_constant_1_2;   // off0
+    int push_constant_1_3;   // off1
+    int push_constant_1_4;   // off2
+    int push_constant_1_5;   // off3
+    int push_constant_1_6;   // cnt0
+    int push_constant_1_7;   // cnt1
+    int push_constant_1_8;   // cnt2
+    int push_constant_1_9;   // cnt3
+    int push_constant_1_10;  // placeholder
+    int push_constant_1_11;  // placeholder
+    int push_constant_1_12;  // placeholder
+    int push_constant_1_13;  // placeholder
+    int push_constant_1_14;  // placeholder
+    int push_constant_1_15;  // placeholder
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int idx = int(DTid.x);
+    int total = push_constant_1_0;
+    if (idx >= total) return;
+    int ns = push_constant_1_1;
+    int o0 = push_constant_1_2, o1 = push_constant_1_3;
+    int o2 = push_constant_1_4, o3 = push_constant_1_5;
+    int c0 = push_constant_1_6, c1 = push_constant_1_7;
+    int c2 = push_constant_1_8, c3 = push_constant_1_9;
+    if (idx >= o0 && idx < o0 + c0) {
+        int l = idx - o0;
+        C0[l] = C0[l] + R0[l];
+    } else if (ns > 1 && idx >= o1 && idx < o1 + c1) {
+        int l = idx - o1;
+        C1[l] = C1[l] + R1[l];
+    } else if (ns > 2 && idx >= o2 && idx < o2 + c2) {
+        int l = idx - o2;
+        C2[l] = C2[l] + R2[l];
+    } else if (ns > 3 && idx >= o3 && idx < o3 + c3) {
+        int l = idx - o3;
+        C3[l] = C3[l] + R3[l];
+    }
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

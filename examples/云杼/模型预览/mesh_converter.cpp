@@ -119,18 +119,33 @@ rhi::asset::mesh_data convert(const engine::asset::pmxDocument& doc) {
     }
     m.indices = doc.indices;   // 全局索引（0..N-1），每 3 个一角
 
-    // 材质 → sub_meshes：按 surface_count（=索引数）顺序切分索引缓冲
+    // 材质 → sub_meshes：按 surface_count（=索引数）顺序切分索引缓冲。
+    //
+    // P-T3 缺陷修复 ①：surface_count 必须钳到「剩余索引数」——PMX 的
+    // surface_count 来自文件，损坏/截断文件里可能大于剩余索引数，直接采信会让
+    // draw_indexed 越过索引缓冲末尾（越界读，debug layer 报 ERROR 或读到垃圾顶点）。
+    // 钳位后 index_count = min(surface_count, indices.size() - index_cursor)；
+    // 钳到 0 的材质（零面数）不产生 sub_mesh ⇒ 该材质不绘制，但 index_cursor
+    // 仍按钳位结果推进，保证后续材质切分位置正确。
     uint32_t index_cursor = 0;
+    const size_t total_indices = doc.indices.size();
     for (size_t i = 0; i < doc.materials.size(); ++i) {
+        if (index_cursor >= total_indices) break;   // 索引已用尽：后续材质无面可画
+        const int32_t declared = doc.materials[i].surface_count;
+        const size_t remaining = total_indices - index_cursor;
+        size_t count = (declared > 0) ? static_cast<size_t>(declared) : 0u;
+        if (count > remaining) count = remaining;
+        if (count == 0) continue;                   // 零面数材质跳过（不产 sub_mesh）
+
         sub_mesh sm;
         sm.name          = doc.materials[i].name;
         sm.index_start   = index_cursor;
-        sm.index_count   = static_cast<uint32_t>(doc.materials[i].surface_count);
+        sm.index_count   = static_cast<uint32_t>(count);
         sm.vertex_start  = 0;   // PMX 索引是全局的，顶点起始不参与偏移
         sm.vertex_count  = static_cast<uint32_t>(doc.vertices.size());
         sm.material_index= static_cast<int32_t>(i);
         m.sub_meshes.push_back(sm);
-        index_cursor += sm.index_count;
+        index_cursor += static_cast<uint32_t>(count);
     }
 
     const bool has_uv = any_uv_nonzero(doc.vertices,
@@ -151,9 +166,22 @@ std::vector<rhi::asset::mesh_data> convert(const engine::asset::pmxGroupModel& g
     return out;
 }
 
-// ── T9：PMX 材质绑定表（材质 → 贴图路径 + diffuse）─────────────────────────
-// 路径解析归 engine（resolve_pmx_texture_path）；本 TU 只消费其结果，
-// 并把材质自身的 diffuse 因子一并带出（着色器侧做 diffuse × albedo 乘算）。
+// ── T9 / P-T3：PMX 材质绑定表（材质全字段 + 三条贴图路径）────────────────────
+// 路径解析归 engine（resolve_pmx_texture_path）；本 TU 只消费其结果，并把材质
+// 自身的全部渲染参数一并带出。三条路径走同一个 engine 函数，不区分用途。
+namespace {
+
+/// 解析某贴图下标的路径（失败或下标非法 ⇒ 返回空串，消费方回退白纹理）
+std::string resolve_one(const engine::asset::pmxDocument& doc,
+                        const std::string& model_path,
+                        int32_t index) {
+    if (index < 0) return std::string();
+    auto resolved = engine::asset::resolve_pmx_texture_path(doc, model_path, index);
+    return resolved.ok() ? resolved.value() : std::string();
+}
+
+} // namespace
+
 std::vector<pmx_material_binding> build_pmx_material_bindings(
     const engine::asset::pmxDocument& doc,
     const std::string& model_path) {
@@ -162,17 +190,34 @@ std::vector<pmx_material_binding> build_pmx_material_bindings(
     for (size_t i = 0; i < doc.materials.size(); ++i) {
         const auto& mat = doc.materials[i];
         pmx_material_binding b;
-        b.material_index = static_cast<int32_t>(i);
-        b.texture_index  = mat.texture_index;
-        b.diffuse = mat.diffuse;
-        if (mat.texture_index >= 0) {
-            // 路径解析失败 ⇒ texture_path 留空 ⇒ 消费方回退纯 diffuse 色
-            auto resolved = engine::asset::resolve_pmx_texture_path(
-                doc, model_path, mat.texture_index);
-            if (resolved.ok()) {
-                b.texture_path = resolved.value();
-            }
-        }
+        b.material_index    = static_cast<int32_t>(i);
+
+        // 三条贴图引用下标与路径（sphere / toon 同走 resolve_pmx_texture_path）
+        b.texture_index = mat.texture_index;
+        b.sphere_index  = mat.sphere_index;
+        b.toon_index    = mat.toon_index;
+        b.texture_path  = resolve_one(doc, model_path, mat.texture_index);
+        b.sphere_path   = resolve_one(doc, model_path, mat.sphere_index);
+        // toon_flag == 1 是内置卡通编号（0..9），不是纹理表下标 ⇒ 不解析路径
+        b.toon_path     = (mat.toon_flag == 0)
+                          ? resolve_one(doc, model_path, mat.toon_index)
+                          : std::string();
+
+        // 材质颜色与高光
+        b.diffuse           = mat.diffuse;
+        b.specular          = mat.specular;
+        b.specular_strength = mat.specular_strength;
+        b.ambient           = mat.ambient;
+
+        // 绘制标志与描边
+        b.flags      = mat.flags;
+        b.edge_color = mat.edge_color;
+        b.edge_scale = mat.edge_scale;
+
+        // 球面 / 卡通来源
+        b.sphere_mode = mat.sphere_mode;
+        b.toon_flag   = mat.toon_flag;
+
         out.push_back(std::move(b));
     }
     return out;

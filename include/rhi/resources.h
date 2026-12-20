@@ -1,6 +1,7 @@
 #pragma once
 
 #include "types.h"
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -244,6 +245,20 @@ namespace rhi {
         // 默认无记录（返回空串）；GL 后端覆写，用于把 dispatch/绑定阶段的错误细节
         // 传递给 compute_shader_dispatcher 的 result.error_message（DX12 挂起，暂用默认实现）
         virtual std::string take_last_error() { return {}; }
+
+        // ===== 后端唯一执行线程（GL 提交执行器）接入 =====
+        // GL 上下文同一时刻只绑一个线程，跨线程的命令发射必须投递到该执行线程；
+        // DX12/VK/WebUI 等后端无此约束，保持缺省（无执行线程概念、原地执行）。
+        // has_submit_executor      ：本后端是否存在可投递的执行线程（缺省 false）
+        // is_executor_thread       ：当前线程是否即执行线程（缺省 true = 无需投递）
+        // run_on_submit_executor   ：把发射段投递到执行线程执行并等待其完成，
+        //                            返回 false 表示投递失败（未登记执行线程）
+        virtual bool has_submit_executor() const { return false; }
+        virtual bool is_executor_thread() const { return true; }
+        virtual bool run_on_submit_executor(const std::function<void()>& fn) {
+            if (fn) fn();
+            return true;
+        }
 
         // 复制命令
         virtual void copy_buffer(const buffer& src, const buffer& dst, size_t size) = 0;

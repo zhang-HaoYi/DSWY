@@ -273,9 +273,10 @@ namespace rhi {
             s.recorder.begin();
             s.cmd_buffer = command_pool_->create_command_buffer();
             // DX12: 命令缓冲区必须 begin() 进入录制状态才能记录 Dispatch 等命令；
-            // GL: begin() 是空操作（立即模式，dispatch 直接执行，无需录制）
+            // GL: begin() 立即排空 GL 错误队列（触达 GL），故跨线程时投递到执行线程
             if (s.cmd_buffer) {
-                s.cmd_buffer->begin();
+                command_buffer* cb = s.cmd_buffer.get();
+                cb->run_on_submit_executor([cb] { cb->begin(); });
             }
 #if RHI_DEBUG_ENABLE
             print(MES::_log, "<ComputeDispatcher> 开始批次录制");
@@ -473,7 +474,12 @@ namespace rhi {
             // 不含 name）：dx12_shader 据 `_fp16_native` 标记选 DXC 分支；GL 后端忽略。
             // guard 保证异常路径也清空提示（不留跨着色器污染）。
             rhi::shader_name_hint_guard _name_hint(config.name);
-            auto shader_unique = device_->create_shader(config.shader_source, config.entry_point);
+            // 着色器编译触达后端（GL 编译/链接在执行线程上做）；name 提示为线程局部，
+            // 跨线程投递后执行线程读不到——GL 后端本就忽略该提示，DX12 无执行线程概念
+            std::unique_ptr<shader> shader_unique;
+            device_->run_on_submit_executor([&] {
+                shader_unique = device_->create_shader(config.shader_source, config.entry_point);
+            });
             if (!shader_unique) {
 #if RHI_DEBUG_ENABLE
                 print(MES::_err, "<ComputeDispatcher> 创建计算着色器失败");
@@ -497,8 +503,12 @@ namespace rhi {
                       reinterpret_cast<uintptr_t>(B.layout_.get()));
             }
 
-            // 创建计算管线
-            B.pipeline_ = device_->create_compute_pipeline(B.shader_.get(), B.layout_.get());
+            // 创建计算管线（触达后端：跨线程时投递到执行线程；结果回填本线程绑定态）
+            std::unique_ptr<compute_pipeline> pipeline_unique;
+            device_->run_on_submit_executor([&] {
+                pipeline_unique = device_->create_compute_pipeline(B.shader_.get(), B.layout_.get());
+            });
+            B.pipeline_ = std::move(pipeline_unique);
             if (!B.pipeline_) {
                 print(MES::_err, "<ComputeDispatcher> 创建计算管线失败");
                 return false;
@@ -748,109 +758,120 @@ namespace rhi {
                     return result;
                 }
 
-                cmd_buffer->begin();
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DIAG] cmd_buffer->begin() OK");
-                }
-
-                // 诊断：检查关键对象是否有效（仅调试日志开启时打印）
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DEBUG] 开始记录命令");
-                    print(MES::_log, "<ComputeDispatcher> [DEBUG] pipeline_to_use=" + 
-                          std::to_string(reinterpret_cast<uintptr_t>(pipeline_to_use)));
-                    print(MES::_log, "<ComputeDispatcher> [DEBUG] layout_to_use=" + 
-                          std::to_string(reinterpret_cast<uintptr_t>(layout_to_use)));
-                    print(MES::_log, "<ComputeDispatcher> [DEBUG] descriptor_set_=" + 
-                          std::to_string(reinterpret_cast<uintptr_t>(B.descriptor_set_.get())));
-                }
-
-                // 统一路径：通过基类虚方法绑定
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_pipeline");
-                }
-                cmd_buffer->bind_compute_pipeline(pipeline_to_use, layout_to_use);
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DIAG] bind_compute_pipeline OK");
-                }
-
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_descriptor_set");
-                }
-                cmd_buffer->bind_compute_descriptor_set(B.descriptor_set_.get(), 0);
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DIAG] bind_compute_descriptor_set OK");
-                }
-
-                if (!B.push_constant_data_.empty()) {
+                // ===== GL 唯一执行线程：发射段整体投递 =====
+                // begin（排空 GL 错误队列）→ 绑定/发射 → end → 批尾提交 → 错误取走与
+                // 池账本，全部触达 GL 或读发射线程的线程局部状态，整段在执行线程上执行：
+                // 调用线程阻塞等待，闭包按引用捕获且等待期间不改动这些对象。
+                const bool issue_ok = cmd_buffer->run_on_submit_executor([&]() {
+                    cmd_buffer->begin();
                     if (enable_debug_log) {
-                        print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 set_compute_root_constants, 索引=1, 数量=" + 
-                              std::to_string(B.push_constant_data_.size()));
+                        print(MES::_log, "<ComputeDispatcher> [DIAG] cmd_buffer->begin() OK");
                     }
-                    cmd_buffer->set_compute_root_constants(
-                        1,
-                        static_cast<uint32_t>(B.push_constant_data_.size()),
-                        B.push_constant_data_.data());
+
+                    // 诊断：检查关键对象是否有效（仅调试日志开启时打印）
                     if (enable_debug_log) {
-                        print(MES::_log, "<ComputeDispatcher> [DIAG] set_compute_root_constants OK");
+                        print(MES::_log, "<ComputeDispatcher> [DEBUG] 开始记录命令");
+                        print(MES::_log, "<ComputeDispatcher> [DEBUG] pipeline_to_use=" + 
+                              std::to_string(reinterpret_cast<uintptr_t>(pipeline_to_use)));
+                        print(MES::_log, "<ComputeDispatcher> [DEBUG] layout_to_use=" + 
+                              std::to_string(reinterpret_cast<uintptr_t>(layout_to_use)));
+                        print(MES::_log, "<ComputeDispatcher> [DEBUG] descriptor_set_=" + 
+                              std::to_string(reinterpret_cast<uintptr_t>(B.descriptor_set_.get())));
                     }
-                } else if (enable_debug_log) {
-                    print(MES::_war, "<ComputeDispatcher> [DEBUG] push_constant_data_ 为空!");
-                }
 
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 dispatch, 组数=(" + 
-                          std::to_string(dims.group_count_x) + "," + 
-                          std::to_string(dims.group_count_y) + "," + 
-                          std::to_string(dims.group_count_z) + ")");
-                }
-                cmd_buffer->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DIAG] dispatch OK, groups=({},{},{})",
-                          dims.group_count_x, dims.group_count_y, dims.group_count_z);
-                }
-
-                // 对 storage buffer 插入 UAV barrier，确保后续读回能看到写入结果
-                // 注意：必须在 end() 之前添加，否则 barrier 不会被录制到命令列表
-                for (auto* buf : B.bound_storage_buffers_) {
-                    if (buf) {
-                        cmd_buffer->uav_barrier(*buf);
+                    // 统一路径：通过基类虚方法绑定
+                    if (enable_debug_log) {
+                        print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_pipeline");
                     }
-                }
+                    cmd_buffer->bind_compute_pipeline(pipeline_to_use, layout_to_use);
+                    if (enable_debug_log) {
+                        print(MES::_log, "<ComputeDispatcher> [DIAG] bind_compute_pipeline OK");
+                    }
 
-                cmd_buffer->end();
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DIAG] cmd_buffer->end() OK");
-                }
+                    if (enable_debug_log) {
+                        print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 bind_compute_descriptor_set");
+                    }
+                    cmd_buffer->bind_compute_descriptor_set(B.descriptor_set_.get(), 0);
+                    if (enable_debug_log) {
+                        print(MES::_log, "<ComputeDispatcher> [DIAG] bind_compute_descriptor_set OK");
+                    }
 
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DIAG] calling submit_and_wait...");
-                }
-                // R5：单算子同步（非批录制路径的 submit_and_wait / 拆批）记 batch_tail
-                bool submitted_ok = false;
-                {
-                    fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
-                    submitted_ok = cmd_buffer->submit_and_wait();
-                }
-                result.success = submitted_ok;
-                if (enable_debug_log) {
-                    print(MES::_log, "<ComputeDispatcher> [DIAG] submit_and_wait returned: {}",
-                          result.success ? "true" : "false");
-                }
-                if (!result.success) {
-                    result.error_message = "GPU提交并等待失败";
-                } else {
-                    // 取走后端（GL）记录的错误细节：dispatch 组数越界 / 描述符绑定失败等
-                    // 在此回填到 result.error_message（后端无记录时保持原成功语义不变）
-                    std::string backend_error = cmd_buffer->take_last_error();
-                    if (!backend_error.empty()) {
-                        result.success = false;
-                        result.error_message = backend_error;
-                        print(MES::_err, "<ComputeDispatcher> " + result.error_message);
+                    if (!B.push_constant_data_.empty()) {
+                        if (enable_debug_log) {
+                            print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 set_compute_root_constants, 索引=1, 数量=" + 
+                                  std::to_string(B.push_constant_data_.size()));
+                        }
+                        cmd_buffer->set_compute_root_constants(
+                            1,
+                            static_cast<uint32_t>(B.push_constant_data_.size()),
+                            B.push_constant_data_.data());
+                        if (enable_debug_log) {
+                            print(MES::_log, "<ComputeDispatcher> [DIAG] set_compute_root_constants OK");
+                        }
+                    } else if (enable_debug_log) {
+                        print(MES::_war, "<ComputeDispatcher> [DEBUG] push_constant_data_ 为空!");
+                    }
+
+                    if (enable_debug_log) {
+                        print(MES::_log, "<ComputeDispatcher> [DEBUG] 调用 dispatch, 组数=(" + 
+                              std::to_string(dims.group_count_x) + "," + 
+                              std::to_string(dims.group_count_y) + "," + 
+                              std::to_string(dims.group_count_z) + ")");
+                    }
+                    cmd_buffer->dispatch(dims.group_count_x, dims.group_count_y, dims.group_count_z);
+                    if (enable_debug_log) {
+                        print(MES::_log, "<ComputeDispatcher> [DIAG] dispatch OK, groups=({},{},{})",
+                              dims.group_count_x, dims.group_count_y, dims.group_count_z);
+                    }
+
+                    // 对 storage buffer 插入 UAV barrier，确保后续读回能看到写入结果
+                    // 注意：必须在 end() 之前添加，否则 barrier 不会被录制到命令列表
+                    for (auto* buf : B.bound_storage_buffers_) {
+                        if (buf) {
+                            cmd_buffer->uav_barrier(*buf);
+                        }
+                    }
+
+                    cmd_buffer->end();
+                    if (enable_debug_log) {
+                        print(MES::_log, "<ComputeDispatcher> [DIAG] cmd_buffer->end() OK");
+                    }
+
+                    if (enable_debug_log) {
+                        print(MES::_log, "<ComputeDispatcher> [DIAG] calling submit_and_wait...");
+                    }
+                    // R5：单算子同步（非批录制路径的 submit_and_wait / 拆批）记 batch_tail
+                    bool submitted_ok = false;
+                    {
+                        fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
+                        submitted_ok = cmd_buffer->submit_and_wait();
+                    }
+                    result.success = submitted_ok;
+                    if (enable_debug_log) {
+                        print(MES::_log, "<ComputeDispatcher> [DIAG] submit_and_wait returned: {}",
+                              result.success ? "true" : "false");
+                    }
+                    if (!result.success) {
+                        result.error_message = "GPU提交并等待失败";
                     } else {
-                        // 单算子同步后：推进提交序号并全量退役（非批处理路径保持池复用）
-                        if (on_pool_advance_) on_pool_advance_();
-                        if (on_pool_retire_all_) on_pool_retire_all_();
+                        // 取走后端（GL）记录的错误细节：dispatch 组数越界 / 描述符绑定失败等
+                        // 在此回填到 result.error_message（后端无记录时保持原成功语义不变）
+                        std::string backend_error = cmd_buffer->take_last_error();
+                        if (!backend_error.empty()) {
+                            result.success = false;
+                            result.error_message = backend_error;
+                            print(MES::_err, "<ComputeDispatcher> " + result.error_message);
+                        } else {
+                            // 单算子同步后：推进提交序号并全量退役（非批处理路径保持池复用）
+                            if (on_pool_advance_) on_pool_advance_();
+                            if (on_pool_retire_all_) on_pool_retire_all_();
+                        }
                     }
+                });
+                if (!issue_ok) {
+                    result.error_message = "命令发射失败（执行线程投递失败或任务异常）";
+                    print(MES::_err, "<ComputeDispatcher> " + result.error_message);
+                    return result;
                 }
 
                 // 单算子路径统一失效描述符集缓存：
@@ -895,7 +916,11 @@ namespace rhi {
         std::unique_ptr<buffer> create_buffer(size_t size, buffer_type type,
                                                 buffer_usage usage, memory_property props) {
             if (!device_) return nullptr;
-            return device_->create_buffer(size, type, usage, props);
+            std::unique_ptr<buffer> out;
+            device_->run_on_submit_executor([&] {
+                out = device_->create_buffer(size, type, usage, props);
+            });
+            return out;
         }
 
         // 创建纹理（辅助方法）
@@ -903,7 +928,11 @@ namespace rhi {
                                                   extents3d extents, uint32_t mips = 1,
                                                   uint32_t layers = 1, texture_usage usage = texture_usage::storage) {
             if (!device_) return nullptr;
-            return device_->create_texture(type, format, extents, mips, layers, usage);
+            std::unique_ptr<texture> out;
+            device_->run_on_submit_executor([&] {
+                out = device_->create_texture(type, format, extents, mips, layers, usage);
+            });
+            return out;
         }
 
         // 获取设备
@@ -1346,8 +1375,8 @@ namespace rhi {
         // error_out 非空时取走后端（GL）记录的错误细节（多个 dispatch 的记录分号拼接累积）
         // T2-A：defer_token 非空 = 批尾改走 submit_deferred（提交不等待，句柄回填 defer_token）
         // T5：命令缓冲取**本帧槽** s.cmd_buffer（调用方持 s.m；闭包亦按帧绑定同一槽）
-        bool consume_batch(frame_slot& s, const command_batch& batch, std::string* error_out = nullptr,
-                           uint64_t* defer_token = nullptr) {
+        bool consume_batch_inline(frame_slot& s, const command_batch& batch, std::string* error_out = nullptr,
+                                  uint64_t* defer_token = nullptr) {
             if (!s.cmd_buffer) return false;
             for (const auto& cmd : batch.commands) {
                 if (cmd.type == command_type::custom && cmd.custom_executor) {
@@ -1374,6 +1403,28 @@ namespace rhi {
                 *error_out = s.cmd_buffer->take_last_error();
             }
             return ok && (!error_out || error_out->empty());
+        }
+
+        // 批尾执行入口：跨线程提交时把整段发射投递到后端唯一执行线程执行。
+        // 错误细节（take_last_error）存于发射线程的线程局部状态，必须与发射同线程
+        // 取走，故闭包执行、批尾提交与错误取走一并投递；调用线程阻塞等待结果。
+        // 后端无执行线程（DX12/VK/WebUI）或当前即执行线程时原地执行，行为不变。
+        bool consume_batch(frame_slot& s, const command_batch& batch, std::string* error_out = nullptr,
+                           uint64_t* defer_token = nullptr) {
+            command_buffer* cb = s.cmd_buffer.get();
+            if (!cb || !cb->has_submit_executor() || cb->is_executor_thread()) {
+                return consume_batch_inline(s, batch, error_out, defer_token);
+            }
+            bool ok = false;
+            std::string err;
+            uint64_t token = k_deferred_completed_token;
+            const bool posted = cb->run_on_submit_executor([&] {
+                ok = consume_batch_inline(s, batch, &err, defer_token ? &token : nullptr);
+            });
+            if (!posted) return false;
+            if (error_out) *error_out = err;
+            if (defer_token) *defer_token = token;
+            return ok;
         }
 
         // 当前池纪元（P1-1）：generation 回调未接线视作恒 0（旧行为，无按纪元失效）

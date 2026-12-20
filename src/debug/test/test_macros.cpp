@@ -13,33 +13,33 @@
 namespace debug::test {
 
 // ── 当前用例结果上下文 ──
-thread_local test_result* s_current_result = nullptr;
-thread_local bool s_stacktrace_enabled = true;
+thread_local test_result* g_current_result = nullptr;
+thread_local bool g_stacktrace_enabled = true;
 
 test_result* current_test_result() noexcept {
-    return s_current_result;
+    return g_current_result;
 }
 
 void set_current_test_result(test_result* result) noexcept {
-    s_current_result = result;
+    g_current_result = result;
 }
 
 bool is_stacktrace_enabled() noexcept {
-    return s_stacktrace_enabled;
+    return g_stacktrace_enabled;
 }
 
 void set_stacktrace_enabled(bool enabled) noexcept {
-    s_stacktrace_enabled = enabled;
+    g_stacktrace_enabled = enabled;
 }
 
 // ── 失败记录 ──
 void record_failure(const assertion_result& result) {
-    if (s_current_result) {
-        s_current_result->failures.push_back(result);
+    if (g_current_result) {
+        g_current_result->failures.push_back(result);
     }
     // 即使无上下文也打印到 stderr，避免静默失败
     std::cerr << result.message << "\n";
-    if (s_stacktrace_enabled && !result.stacktrace.empty()) {
+    if (g_stacktrace_enabled && !result.stacktrace.empty()) {
         std::cerr << result.stacktrace << "\n";
     }
 }
@@ -60,7 +60,7 @@ assertion_result make_failure(const std::string& message,
     oss << message << "\n         at " << (file ? file : "?") << ":" << line;
     result.message = oss.str();
 
-    if (s_stacktrace_enabled) {
+    if (g_stacktrace_enabled) {
         // 跳过本函数 + make_failure 调用方（expect_xxx_impl）+ 宏内部帧
         debug::stack_trace trace(3);
         result.stacktrace = trace.to_string();
@@ -308,13 +308,13 @@ struct death_test_state {
     std::string message;
 };
 
-thread_local death_test_state s_death_state;
+thread_local death_test_state g_death_state;
 
 bool death_assert_handler(const char* expression,
                           const char* file,
                           int line,
                           const char* message) {
-    s_death_state.triggered = true;
+    g_death_state.triggered = true;
     std::ostringstream oss;
     oss << (message ? message : "assertion failed");
     if (expression && expression[0]) {
@@ -323,7 +323,7 @@ bool death_assert_handler(const char* expression,
     if (file) {
         oss << " at " << file << ":" << line;
     }
-    s_death_state.message = oss.str();
+    g_death_state.message = oss.str();
     // 继续执行，让 expect_death_impl 检测并安全返回
     return true;
 }
@@ -335,23 +335,23 @@ assertion_result expect_death_impl(void (*stmt)(), const char* stmt_text,
                                    const char* file, int line) {
     // 安装临时断言钩子
     auto* old_handler = ::debug::set_assert_handler(death_assert_handler);
-    s_death_state.triggered = false;
-    s_death_state.message.clear();
+    g_death_state.triggered = false;
+    g_death_state.message.clear();
 
     try {
         stmt();
     } catch (...) {
         // 任何未处理异常都视为死亡触发
-        s_death_state.triggered = true;
-        if (s_death_state.message.empty()) {
-            s_death_state.message = "unhandled exception";
+        g_death_state.triggered = true;
+        if (g_death_state.message.empty()) {
+            g_death_state.message = "unhandled exception";
         }
     }
 
     // 恢复旧处理器
     ::debug::set_assert_handler(old_handler);
 
-    if (!s_death_state.triggered) {
+    if (!g_death_state.triggered) {
         std::ostringstream oss;
         oss << "Expected: " << stmt_text << " dies"
             << "\n  Actual: did not die";
@@ -359,11 +359,11 @@ assertion_result expect_death_impl(void (*stmt)(), const char* stmt_text,
     }
 
     if (expected_msg && expected_msg[0] &&
-        s_death_state.message.find(expected_msg) == std::string::npos) {
+        g_death_state.message.find(expected_msg) == std::string::npos) {
         std::ostringstream oss;
         oss << "Expected: " << stmt_text << " dies with message containing \""
             << expected_msg << "\""
-            << "\n  Actual: died with \"" << s_death_state.message << "\"";
+            << "\n  Actual: died with \"" << g_death_state.message << "\"";
         return make_failure(oss.str(), file, line);
     }
 

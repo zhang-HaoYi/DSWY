@@ -23,12 +23,12 @@ public:
         void test_body() override;                                              \
     };                                                                          \
     namespace {                                                                 \
-        ::debug::test::test_case* _debug_factory_##fixture##_##name() {         \
+        ::debug::test::test_case* debug_test_factory_##fixture##_##name() {         \
             return new fixture##_##name##_fixture_test();                       \
         }                                                                       \
-        static bool _debug_reg_##fixture##_##name = []() {                      \
+        static bool g_test_reg_##fixture##_##name = []() {                      \
             ::debug::test::test_registry::instance().register_test(             \
-                #fixture, #name, &_debug_factory_##fixture##_##name);           \
+                #fixture, #name, &debug_test_factory_##fixture##_##name);           \
             return true;                                                        \
         }();                                                                    \
     }                                                                           \

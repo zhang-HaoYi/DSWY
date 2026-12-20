@@ -224,7 +224,17 @@ bool resolve_model_arg(const std::string& arg, TrainAppConfig& cfg, std::string&
     return true;
 }
 
-/// 数据集参数：已有文件路径，或 res/datasets 下的数据集名（含同名图像目录）
+/// 数据集完整目录的显式标注：含 annotations/instances.json 的目录，或该文件本身。
+/// 命中返回 instances.json 路径（训练侧据此按 dswy 语义直读，不依赖 ndjson 占位）。
+std::string full_dir_instances(const std::string& dir) {
+    const fs::path instances = fs::path(dir) / "annotations" / "instances.json";
+    std::error_code ec;
+    if (fs::is_regular_file(instances, ec)) return instances.string();
+    return {};
+}
+
+/// 数据集参数：已有文件路径，完整目录（annotations/instances.json），
+/// 或 res/datasets 下的数据集名（含同名图像目录）。
 bool resolve_dataset_arg(const std::string& arg, std::string& out, std::string& err) {
     if (arg.empty()) {
         err = "数据集参数为空";
@@ -235,21 +245,28 @@ bool resolve_dataset_arg(const std::string& arg, std::string& out, std::string& 
         out = arg;
         return true;
     }
+    // 目录形式：完整 DSWY 目录（含 annotations/instances.json）优先识别为数据集。
+    if (fs::is_directory(arg, ec)) {
+        const std::string instances = full_dir_instances(arg);
+        if (!instances.empty()) {
+            out = instances;
+            return true;
+        }
+    }
     const std::string base = get_resource_path("res/datasets");
     const std::string direct = base + "/" + arg;
     if (fs::is_regular_file(direct, ec)) {
         out = direct;
         return true;
     }
-    if (!has_suffix_ci(arg, ".ndjson") && !has_suffix_ci(arg, ".yaml") &&
-        !has_suffix_ci(arg, ".json")) {
-        const std::string with_ext = direct + ".ndjson";
-        if (fs::is_regular_file(with_ext, ec)) {
-            out = with_ext;
+    // res/datasets 下的目录形式：完整目录优先（instances.json），
+    // 兼容既有平铺目录（扫描 .ndjson/.yaml/.json 标注文件）。
+    if (fs::is_directory(direct, ec)) {
+        const std::string instances = full_dir_instances(direct);
+        if (!instances.empty()) {
+            out = instances;
             return true;
         }
-    }
-    if (fs::is_directory(direct, ec)) {
         std::vector<std::string> marks;
         fs::directory_iterator it(direct, ec);
         if (!ec) {
@@ -266,8 +283,16 @@ bool resolve_dataset_arg(const std::string& arg, std::string& out, std::string& 
             out = marks.front();
             return true;
         }
-        err = "数据集目录内没有标注文件（.ndjson/.yaml/.json）: " + direct;
+        err = "数据集目录内没有标注文件（.ndjson/.yaml/.json，或 annotations/instances.json）: " + direct;
         return false;
+    }
+    if (!has_suffix_ci(arg, ".ndjson") && !has_suffix_ci(arg, ".yaml") &&
+        !has_suffix_ci(arg, ".json")) {
+        const std::string with_ext = direct + ".ndjson";
+        if (fs::is_regular_file(with_ext, ec)) {
+            out = with_ext;
+            return true;
+        }
     }
     err = "数据集不存在: " + arg + "（可用 --list-datasets 查看 res/datasets 下可用数据集）";
     return false;
@@ -893,9 +918,10 @@ std::vector<std::string> help_lines() {
         "    --val-interval <非负整数>  验证间隔轮数",
         "    --log-every <非负整数>     日志间隔轮数",
         "  示例:",
+        "    model --train yolov8n 完整目录 100 --device dx12（完整 DSWY 目录：annotations/instances.json + images/）",
         "    model --train yolov8n 4 100 --batch-size 8 --device dx12",
-        "    model --train yolov8n 123 1 --device dx12 --engine v3（v3 训练 DX12，产物 ONNX-only）",
         "    model --train net_cfg.json 4 50（模型参数用网络配置路径）",
+        "    model --train yolov8n 123 1 --device dx12 --engine v3（v3 训练 DX12，产物 ONNX-only）",
         "    model --config train_cfg.json --train（三项位置参数与超参来自配置）",
         "",
         "命令 3: --run / --infer [选项]（两个名字等价；与菜单「推理」同一执行体）",
@@ -982,15 +1008,21 @@ std::vector<std::string> list_model_lines() {
 
 std::vector<std::string> list_dataset_lines() {
     const std::string dir = get_resource_path("res/datasets");
-    std::vector<std::string> datasets;   // 标注文件（.ndjson/.yaml/.json）
-    std::vector<std::string> image_dirs; // 同名图像目录
+    std::vector<std::string> datasets;      // 标注文件（.ndjson/.yaml/.json）
+    std::vector<std::string> full_datasets; // 完整 DSWY 目录（annotations/instances.json）
+    std::vector<std::string> image_dirs;    // 同名图像目录
     std::error_code ec;
     if (fs::is_directory(dir, ec)) {
         fs::directory_iterator it(dir, ec);
         if (!ec) {
             for (const auto& entry : it) {
                 if (entry.is_directory()) {
-                    image_dirs.push_back(path_to_utf8(entry.path().filename()));
+                    const std::string instances = full_dir_instances(path_to_utf8(entry.path()));
+                    if (!instances.empty()) {
+                        full_datasets.push_back(path_to_utf8(entry.path().filename()));
+                    } else {
+                        image_dirs.push_back(path_to_utf8(entry.path().filename()));
+                    }
                 } else {
                     const std::string ext = to_lower_copy(entry.path().extension().string());
                     if (ext == ".ndjson" || ext == ".yaml" || ext == ".json") {
@@ -1001,6 +1033,7 @@ std::vector<std::string> list_dataset_lines() {
         }
     }
     std::sort(datasets.begin(), datasets.end());
+    std::sort(full_datasets.begin(), full_datasets.end());
     std::sort(image_dirs.begin(), image_dirs.end());
 
     auto has_dir = [&](const std::string& stem) {
@@ -1009,17 +1042,21 @@ std::vector<std::string> list_dataset_lines() {
 
     std::vector<std::string> lines;
     lines.push_back("数据集列表（res/datasets，共 " + std::to_string(datasets.size()) +
-                    " 个数据集，图像目录 " + std::to_string(image_dirs.size()) + " 个）:");
+                    " 个标注文件，" + std::to_string(full_datasets.size()) +
+                    " 个完整目录，图像目录 " + std::to_string(image_dirs.size()) + " 个）:");
     for (const auto& stem : datasets) {
         lines.push_back("  [数据集] " + stem + "（标注 " + stem +
                         ".ndjson，图像目录 " + (has_dir(stem) ? stem : std::string("缺少")) + "）");
+    }
+    for (const auto& d : full_datasets) {
+        lines.push_back("  [完整目录] " + d + "（annotations/instances.json + images/，DSWY 语义）");
     }
     for (const auto& d : image_dirs) {
         if (std::find(datasets.begin(), datasets.end(), d) == datasets.end()) {
             lines.push_back("  [仅图像目录] " + d);
         }
     }
-    if (datasets.empty() && image_dirs.empty()) {
+    if (datasets.empty() && full_datasets.empty() && image_dirs.empty()) {
         lines.push_back("  （空：未找到 res/datasets）");
     }
     return lines;

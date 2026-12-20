@@ -62,12 +62,12 @@ private:
         void test_body() override;                                              \
     };                                                                          \
     namespace {                                                                 \
-        ::debug::test::test_case* _debug_factory_##suite##_##name() {           \
+        ::debug::test::test_case* debug_test_factory_##suite##_##name() {           \
             return new suite##_##name##_test();                                 \
         }                                                                       \
-        static bool _debug_reg_##suite##_##name = []() {                        \
+        static bool g_test_reg_##suite##_##name = []() {                        \
             ::debug::test::test_registry::instance().register_test(             \
-                #suite, #name, &_debug_factory_##suite##_##name);               \
+                #suite, #name, &debug_test_factory_##suite##_##name);               \
             return true;                                                        \
         }();                                                                    \
     }                                                                           \

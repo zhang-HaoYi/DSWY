@@ -108,8 +108,12 @@ struct TrainAppConfig {
     int log_every = 1;  // 默认每轮输出日志
     int val_interval = 10;  // 默认每10轮验证一次
     bool test_on_finish = false;
-    bool autocast = true;   // fp16 混合精度训练（demo 默认开启；库层 TrainConfig::autocast 缺省仍为 false）
+    bool autocast = true;   // fp16 混合精度训练（demo 默认开启；库层 TrainConfig/TrainOptions 缺省仍为 false）
                             // 仅 GPU 路径生效，CPU 下 no-op——OFF 轨位级铁律由库层缺省保证
+    // T13：动态 loss scaling（与 v1 TrainConfig 同字段、同默认；0=库侧默认 65536/2000）。
+    // v3 消费；v1 的 train_common 映射保持原样（字段默认 0 时行为不变）。
+    float loss_scale_init = 0.0f;
+    int loss_scale_growth_interval = 0;
 
     // 可视化配置
     bool vis_enabled = true;   // 默认开启可视化

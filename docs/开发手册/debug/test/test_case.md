@@ -114,12 +114,12 @@ virtual void test_body() = 0;
         void test_body() override;                                              \
     };                                                                          \
     namespace {                                                                 \
-        ::debug::test::test_case* _debug_factory_##suite##_##name() {           \
+        ::debug::test::test_case* debug_test_factory_##suite##_##name() {           \
             return new suite##_##name##_test();                                 \
         }                                                                       \
-        static bool _debug_reg_##suite##_##name = []() {                        \
+        static bool g_test_reg_##suite##_##name = []() {                        \
             ::debug::test::test_registry::instance().register_test(             \
-                #suite, #name, &_debug_factory_##suite##_##name);               \
+                #suite, #name, &debug_test_factory_##suite##_##name);               \
             return true;                                                        \
         }();                                                                    \
     }                                                                           \
@@ -129,8 +129,8 @@ virtual void test_body() = 0;
 | 产物 | 命名 | 说明 |
 |---|---|---|
 | 用例类 | `suite_name_test` | 继承 `test_case`，声明 `test_body() override` |
-| 工厂函数 | `_debug_factory_suite_name`（匿名命名空间） | 返回 `new suite_name_test()` |
-| 注册变量 | `_debug_reg_suite_name`（静态 `bool`） | 静态初始化时调用 `register_test` |
+| 工厂函数 | `debug_test_factory_suite_name`（匿名命名空间） | 返回 `new suite_name_test()` |
+| 注册变量 | `g_test_reg_suite_name`（静态 `bool`） | 静态初始化时调用 `register_test` |
 | 宏尾 | `void suite_name_test::test_body()` | 宏后直接接用例体的 `{ ... }` |
 
 参数：`suite`、`name` 必须是标识符（宏内做 `##` 拼接与 `#` 字符串化），注册时记为字符串字面量。

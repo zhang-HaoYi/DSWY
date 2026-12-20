@@ -87,6 +87,7 @@ include/rhi/debug/rhi_debug_config.h
 | `RHI_GL_DISPATCH_DEBUG_LOG` | 环境变量 | 关 | 进程启动前 `=1`（或运行期赋 `gl_dispatch_debug_log`） | `include/rhi/opengl/gl_command.h` |
 | `RHI_GL_FULL_ERROR_CHECK` | 环境变量 | 关 | 同上（恢复逐 dispatch 全量 `glGetError` 诊断） | `include/rhi/opengl/gl_command.h` |
 | `RHI_GL_LEGACY_ALL_BARRIERS` | 环境变量 | 关 | 同上（uav_barrier 回退 ALL 掩码旧行为） | `include/rhi/opengl/gl_command.h` |
+| `RHI_GL_SUBMIT_EXECUTOR` | 环境变量 | 开 | 进程启动前 `=0` 关闭（所有投递退回原地执行 = 旧路径） | `include/rhi/opengl/gl_submit_executor.h` |
 | `RHI_DESC_CACHE_FORCE_HASH_COLLISION` | 环境变量 | 关 | `=1` 强制全部描述符指纹同哈希（反证臂） | `include/rhi/compute_shader.h` |
 | `RHI_DESC_CACHE_NO_BUCKET_COMPARE` | 环境变量 | 关 | `=1` 跳过桶内完整键二次比对（反证臂） | `include/rhi/compute_shader.h` |
 | `DEBUG_BUILD_TESTING` | cmake option | `OFF` | `-DDEBUG_BUILD_TESTING=ON` 构建 `mylib_debug_test` 框架组件（定义点 T2 上移） | `cmake/Variables.cmake`，消费 `src/debug/CMakeLists.txt` |

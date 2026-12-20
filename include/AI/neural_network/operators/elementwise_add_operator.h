@@ -83,6 +83,16 @@ public:
     static mylib::result<gpu::GpuTensor> add_gpu(const gpu::GpuTensor& a,
                                                  const gpu::GpuTensor& b);
 
+    // T8（MYLIB_V3_C2F_BWD_ADD_INPLACE）：结果写入调用方提供的目标缓冲 dst（**不再分配**）。
+    // dst 允许与 a 或 b 同一缓冲（in-place）：shader 逐元素、线程 i 只读写下标 i，
+    // 无跨线程依赖 ⇒ dst==a / dst==b 与出点分配版位级同结果（fp16 打包写的半字原子
+    // 只碰自己那半字，读的是本线程自己的半字，同样安全）。
+    // 前置校验：dst 必须已持 GPU 缓冲、元素数 == a 元素数、dtype 与 a 一致；
+    // 任一不满足 → failure（调用方回退到 add_gpu(a,b)），绝不静默改分配。
+    static mylib::result<gpu::GpuTensor> add_gpu(const gpu::GpuTensor& a,
+                                                 const gpu::GpuTensor& b,
+                                                 gpu::GpuTensor& dst);
+
 private:
     std::vector<Parameter*> parameters_;
 };

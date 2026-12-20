@@ -1138,7 +1138,7 @@ v1 的 batch_norm 反向段是同一共享算子的直接调用（−96.85%）�
    用例把 BN/conv 的缓存逐项与 CPU 前向对拍，定位是哪一层缓存错。
 2. **传输量**：逐节点 eager CPU 镜像 = 35.25 GB/epoch 下载；惰性镜像 + 边界按需物化可显著减少，但需要与
    CPU 反向缓存的重建一起设计（否则就是本条 1 的同一片区域）。
-3. **fp16**：本阶段明确不做。命令批（每帧一次批）也未接：现为逐 dispatch 提交，故每节点后读回参数梯度。
+3. **fp16**：本阶段明确不做（T8 历史口径；T13 2026-12-20 已接路线 A：存储 fp16 + 计算 fp32，见 §13.23）。命令批（每帧一次批）也未接：现为逐 dispatch 提交，故每节点后读回参数梯度。
 4. 调试层 GPU 侧时间轴（`rhi::debug::perf_timeline`）未挂接到训练路径；本轮产物只到「路由 + 计数 +
    字节」粒度。
 5. **T7 带入的裁定项（仍未做）**：`CPUDispatch::init()` 的干净单变量 A/B —— 两臂 = 池 32/64 下
@@ -2013,6 +2013,34 @@ T8-6 审计发现 `CPUDispatch::init()` 只由 v1 的 `DagBuilder`→`RuntimeSch
 | `MYLIB_V3_CONV_BWD_PARALLEL` | 1（开） | conv2d 反向 dW/db 并行内核：db 恒走 256 线程组归约；dW 仅 WN=OC*IC*K*K≤1024 走组归约（大 WN 仍走旧逐元素内核）；2=仅 db 并行；0=旧内核 | 同窗配对 A/B（`--breakdown --ab-env`）：bwd 中位 285.73→258.60 ms（−9.5%）；大 WN 组归约版更慢（如 3×3 64 通道节点 3.9→10.7 ms）；空间分段+二段归约版与旧内核持平（230.18→230.73 ms），不采用 |
 | `MYLIB_V3_CONV_GEMM8` | 0（走 32×32 分块） | 1=fp32 前向 GEMM 回改动前 8×8 分块（每线程 1 输出） | 同窗配对 A/B：前向中位 32×32 116.02 vs 8×8 124.33 ms（32×32 −6.7%），保持 32×32 |
 | `MYLIB_V3_TRAIN_NODE_TIMING` | 0（关） | 逐节点前向/反向墙钟累计（析构打印 `node=... fwd=x ms bwd=y ms`） | 仅诊断，缺省零分支开销 |
+| `MYLIB_V3_C2F_BWD_RESIDENT` | 1（开，T8 新增） | c2f GPU 反向 `grad_f[0..n+1]`/`grad_cv1` 目标缓冲跨调用驻留复用（匹配才复用）；0=每次新分配 | T8 实现轮/质量轮 `--breakdown --ab-env`（**逐样本臂**，强制 `MYLIB_V3_TRAIN_BATCH=0`，n_each=11）配对：bwd 中位 414.798→403.727 ms（−2.7%）；batch8 端到端同窗 epoch 配对 A/B：off 115.881→on 114.285 ms/图（−1.4%，n_each=6，见下）；缺省保留开 |
+| `MYLIB_V3_C2F_BWD_ADD_INPLACE` | 1（开，T8 新增） | 两处 add 累加结果写回 grad_f 槽本身（dst==src，位级等价）；0=原「结果新分配」路径 | 逐样本 breakdown（n_each=11，MYLIB_V3_TRAIN_BATCH=0）748.521→720.084 ms（−3.8%）；batch8 同窗 A/B 117.532→113.668 ms/图（−3.3%）；缺省保留开 |
+| `MYLIB_V3_C2F_BWD_SLICE_FIXED` | 1（开，T8 新增） | 融合拆分：grad_cat 的 (n+2) 段一次 dispatch（seg0 直落 grad_cv1 前半），merge 缩为 1 段；fp32 且 n+2≤8 才融合，失败自动回退逐段；0=恒逐段 | 逐样本 breakdown（n_each=11，MYLIB_V3_TRAIN_BATCH=0）：bwd_dispatches 555→529（−26/反向，= split −18 + merge −8）、bwd 408.852→404.562 ms；batch8 同窗 A/B 118.880→115.700 ms/图（−2.7%）；缺省保留开 |
+| `MYLIB_V3_C2F_BWD_SANITIZE` | 0（关，T8 修复轮改） | **=1 时**：sanitize 全零加数首建改批内清零核（不关批不上传），失败回退 T-P2 关批上传；缺省关 = 恒 T-P2 关批上传 | 逐样本 breakdown（n_each=11，MYLIB_V3_TRAIN_BATCH=0）444.472→417.428 ms（首建每进程一次，含窗口噪声）；batch8 稳态 A/B：off 115.323 / on 116.414 ms/图（+0.9%，噪声；首建后两臂同一路径）。按 D1 改缺省 0，`=1` 显式开启 |
+| `MYLIB_C2F_BWD_TRACE` | 0（关） | c2f 反向归因探针：=1 每阶段关批同步计时；=2 只计 CPU 录制；=3 另加 add_gpu 分段计时（alloc/shader/bind/disp） | T8 取证用；`steady_clock` 仅 TRACE=3 时读取（TRACE≠3 时 add_gpu 无计时开销），env 仍按每调用 getenv 读取 |
+| `MYLIB_V3_CONV_BWD_1X1_DX` | 1（开，T9 新增） | conv2d 反向 1x1 直达 dX：`k=1,S=1,P=0,IC>=32` 时免 `col_dy` 物化，直接以 dy 为右矩阵做 32x32 分块 GEMM（单 dispatch）；`N` 工作组分块超设备上限自动回退 col+GEMM；0=既有 `col_dy+GEMM` | T9 实现轮：同进程 batch8 每 epoch dispatch −24（`=0` 时 +24）；batch8 同窗 epoch 配对 A/B：off 124.562 / on 123.325 ms/图（−1.0%，n_each=6）；另一窗 off 112.254 / on 112.347（+0.08%，噪声内）⇒ 两窗 on 不劣且逐位等价、dispatch/col 缓冲严格下降，缺省保留开 |
+| `MYLIB_V3_CONV_BWD_1X1_DW` | 1（开，T9 新增） | conv2d 反向 1x1 dW 绕过 `OC*IC*K*K>=1024` 门槛走 GEMM+split-K+reduce（非 1x1 仍在门槛内守旧）；0=既有 `WN<=1024` 组归约/逐元素核 | T9 实现轮：`=0` 与默认 dispatch 数相同（1x1 尾回归组归约+独立 db 仍为 2 次）；batch8 同窗 A/B：off 125.007 / on 123.030 ms/图（−1.6%，n_each=6）；另一窗 off 206.240 / on 203.120（−1.5%，噪声窗）⇒ 缺省保留开；多 epoch loss 轨迹因 dW 结合序与全关路径确定性偏移（既有容差内） |
+| `MYLIB_V3_CONV_BWD_DWDB_FUSE` | 1（开，T9 新增） | dW GEMM 链内融合 db：GEMM 载入 dy 时按 split 累加行和，splits==1 直写 db；splits>1 写 db partial、由 reduce 同 dispatch 收口 dW+db（省 Step 3 独立 db dispatch）；0=既有 256 线程组归约 db 核 | T9 实现轮：同进程 batch8 每 epoch dispatch −62（`=0` 时 +62）；batch8 同窗 A/B：off 125.843 / on 120.961 ms/图（−3.9%，n_each=6）；另一窗 off 226.541 / on 217.286（−4.1%，噪声窗）⇒ 两窗一致收益，缺省保留开；db 结合序改变，既有容差内 |
+| `MYLIB_DH_BWD_ADD_FUSED` | 0（关，T9 新增） | detect_head GPU 反向阶段 C：=1 且 DX12+fp32+1..4 尺度+各尺度 cls/reg dx 等长时，一次 `k_detect_bwd_add_fused_hlsl` dispatch 覆盖 ns 尺度并就地写回 cls 头 dx（result 复用，省 ns 次分配与 ns−1 次 dispatch）；否则回退逐尺度 `add_gpu` 新分配路径；缺省 0=恒逐尺度 | T9 实现轮：同进程 batch8 每 epoch dispatch −2（`=0` 时 +2）；batch8 同窗 A/B：off 124.304 / on 124.471 ms/图（+0.13%，n_each=6）；另一窗 off 205.364 / on 204.161（−0.6%，噪声窗）——两窗方向不一致、未能证明缺省开不劣，按 T8 `MYLIB_V3_C2F_BWD_SANITIZE` 先例改缺省 0、`=1` 显式开启（单次 fp32 加法逐位等价） |
+| `MYLIB_DH_PROFILE` | 0（关） | detect_head 内部构成探针（既有 T8-4）；T9 起 GPU 反向路径额外打印 `[dh-prof] bwd_gpu disasm/branch/sum + fused_add + disp A/B/C` | 纯只读计时；未设 env 时不读时钟、不打印 |
+
+**T8 缺省极性、A/B 口径与降级项（2026-12-20 修复轮）**：
+- 口径：`bench_train_perf --breakdown --ab-env` 强制 `MYLIB_V3_TRAIN_BATCH=0`（**逐样本臂**，n_each=11），只作内核级归因，不是 batch8 门协议；batch8 门协议用新增的非 breakdown 按 epoch 奇偶配对（`--arms batch --epochs 13 --ab-env NAME[,NAME...]`，epoch0 丢弃，`[bench-ab]` 报 off/on 中位，n_each=6）。
+- batch8 同窗配对（最终构建、Turbo、无并行构建、GPU 空闲；2026-12-20 16:14）：四开关整组 off 119.736 / on 116.699 ms/图（−2.5%；前一同窗 127.217/124.929，−1.8%）；逐开关 RESIDENT 115.881→114.285（−1.4%）、ADD_INPLACE 117.532→113.668（−3.3%）、SLICE_FIXED 118.880→115.700（−2.7%）⇒ 缺省保留开；SANITIZE 115.323→116.414（+0.9%，噪声；该开关只在每 C2fOperator 一次的首建生效、落在 epoch0，此后两臂同路径，batch8 门无法证明缺省开不劣）⇒ 按 D1「中间态优先」改缺省 0、`=1` 显式开启。
+- 干净默认构型 batch8（前三开关开、SANITIZE 关）3 次：115.219 / 119.995 / 116.173 → 中位 116.173 ms/图（≤125 硬线；仍 >115 的 D1 必达线，如实记录）。本次 bench exe 已编入并行未提交的 RHI/debug/data 改动，跨窗口与 T7 基线 124.518 的绝对差值不作纯 T8 归因，T8 归因以同窗 A/B 为准。
+- 降级项（详见 `operators/c2f_operator.md` §5.5）：④「sanitize 与链尾 add 融合」不可在 T8 范围内等价实施（cv1 逆序链尾是 conv2d backward，无 elementwise add；sanitize 已是单次零加 add；再融合须改 conv2d backward，跨范围且改 NaN 语义），其「避免首建关批同步」部分以 `MYLIB_V3_C2F_BWD_SANITIZE=1` 实现；① 子链中间梯度已由子算子内部 `allocate_gpu_tensor`→`rhi::buffer_pool::acquire` 自动池化复用，c2f 驻留需改子算子 backward 输出接口，实测 allocate 段中位 0.001–0.002 ms、无收益空间。
+- 回归（最终构建，exe 直跑；ctest 写 build/Testing 受限未用）：16 项中 15 项 exit=0（`test_gpu_c2f` 28/28、`test_gpu_elementwise_add` 10/10、`test_gpu_channel_slice` 10/10、`test_gpu_parity_ops` ALL PASSED、`test_op_parity_operators` 93 用例 failed=0、`test_op_parity_fusion` 15 用例 failed=0、`test_v3_batch_parity` 3/3、`test_v3_train_gpu` 4/4、`test_v3_train_batch` 7/7、`test_v3_trainer` 18/18、`test_train_session` 5/5、`test_gpu_training_e2e` 1/1、`test_gpu_backward_tensor` 18/18、`test_v3_train_cmd_epilogue` 2/2、`test_yolov8_batch_train` 1/1）；`test_dag_trainer` 10/11 为 T7/HEAD 既有红（`run_injects_assigner_only_when_explicit`，CPU 路径/assigner 注入，非 T8 引入），按既有红登记、本轮不修。真实 GPU ON/OFF loss 逐位一致（47.2747/42.3025/41.3352/38.5183/34.4005）是 T8 位级等价证据，`test_dag_trainer` 不作 T8 GPU 证据。
+
+**T9：detect_head 反向 1x1 直达 GEMM 与阶段融合（2026-12-20 实现轮）**：
+- 改动范围：`src/AI/neural_network/operators/conv2d_operator.cpp`（1x1 反向 dX 直达 GEMM、1x1 dW 绕过规模门槛、dW 链内融合 db 三个开关与实现）、`include/AI/neural_network/gpu/shaders/conv2d_shader.h`（`k_conv2d_backward_input_gemm_1x1_hlsl`、weight GEMM 加 db 输出、reduce 核同收 db）、`src/AI/neural_network/operators/detect_head_operator.cpp` + `include/AI/neural_network/gpu/shaders/detect_assemble_shader.h`（阶段 C 融合加开关、`[dh-prof] bwd_gpu` 探针）、`tests/ai/neural_network/v3/test_v3_train_gpu.cpp`（新增 `t9_conv_bwd_env_parity` 用例）、`conv2d_operator.md` §5.8 / `detect_head_operator.md` §5.5 与 §8；开关表见 §13.19 上表（新增 4 行）。
+- 归因（沿用 T8 结论：反向主成本是每 dispatch 的 RHI 描述符集创建/录制，T9 优先减少 dispatch 数）：同进程 batch8 `--epochs 3`，最终默认构型（DX/DW/FUSE 开，ADD 关）972 dispatch/epoch，四开关全 0 为 1055/epoch（与 T8 基线 5275/5 一致）⇒ −83 dispatch/epoch；其中 1x1 dX 直达 −24、dW-db 融合 −62（交互 +3）。1x1 dW 门槛旁路单独不增减 dispatch（cls 尾由「组归约 dW + 独立 db」=2 次改为「GEMM + reduce 融合 db」=2 次），收益来自 GPU 分块 GEMM 计算/访存。
+- 同窗 A/B（`bench_train_perf --arms batch --epochs 13 --ab-env NAME`，epoch0 丢弃，n_each=6，Turbo 6fecc5ae，无并行构建）：
+  - 最终构建（ADD 缺省 0）三开关组（DX,DW,FUSE）：off 116.938 / on 114.419 ms/图（**−2.2%**；窗口 CPU perf 152–164%）；
+  - 四开关组（含 ADD=1）：off 122.861 / on 119.610（−2.6%，窗口 perf 约 150–170%）；
+  - 逐开关：DX off 124.562→on 123.325（−1.0%）、DW 125.007→123.030（−1.6%）、FUSE 125.843→120.961（−3.9%）、ADD 124.304→124.471（+0.13% 噪声）；另一窗：DX 112.254→112.347（+0.08%）、DW 206.240→203.120（−1.5%）、FUSE 226.541→217.286（−4.1%）、ADD 205.364→204.161（−0.6%，该窗受硬件 perf 回落影响，取同窗相对）。⇒ DX/DW/FUSE 缺省保留开；ADD 两窗方向不一致、不能证明缺省开不劣，按 T8 SANITIZE 先例缺省 0、`=1` 显式开启。
+- 干净默认 batch8（最终默认构型：`MYLIB_V3_CONV_BWD_1X1_DX=1`、`_1X1_DW=1`、`_DWDB_FUSE=1`、`MYLIB_DH_BWD_ADD_FUSED=0`（缺省）；`--arms batch --take 8 --batch 8 --img 640 --epochs 5`，Turbo 6fecc5ae，无并行构建，epoch0 丢弃后每进程取 epoch1–4 中位）：有效主窗（CPU perf 采样 162.1/164.6/165.1%）3 次 = **110.531 / 109.849 / 109.963 ms/图 → 三次中位 109.963 ms/图**（≤115 D1 必达线、≤125 C1 硬线；≤100 冲刺未达）；每次 dispatch_total=4860（972/epoch）、up_bytes=515,878,356、bwd_gpu=32+5、bwd_gpu_failed=0、loss 轨迹 47.2747/42.3025/41.3352/38.4803/34.9219。另两窗（CPU perf 150–177%，与其他会话/后台负载重叠）3 次中位 119.156、118.435 ms/图（各次 115.8–120.7），记录为窗口抖动；一窗 CPU perf 80–101% 时读数 263.205/242.375/239.568（判 INVALID，不作门，与 T7 的 81–92% 无效窗同因）。
+- 数值/回归：dX 直达与阶段 C 融合加逐位等价；dW 1x1 与 db 融合改变结合序 → 多 epoch loss 轨迹与全关路径确定性偏移（全关 47.2747/42.3025/41.3352/38.5183/34.4005/32.9668；全开 47.2747/42.3025/41.3352/38.4803/34.9219/33.5804——属既有容差内口径，登记备查）。`test_v3_train_gpu` 5/5（新增 `t9_conv_bwd_env_parity`：192 参数张量 max_abs≈1.9e-7、max_rel≈1.2e-6）、`test_v3_trainer` 18/18、`test_v3_train_batch` 7/7、`test_v3_batch_parity` 3/3、`test_op_parity_operators` 93 用例 failed=0、`test_op_parity_fusion` 15 用例 failed=0、`test_gpu_parity_ops` PASS=44/FAIL=0、`test_gpu_training_e2e` 1/1、`test_gpu_conv2d` 4/4、`test_gpu_conv2d_gemm` 7/7、`test_detect_head` 20/20、`test_gpu_backward_tensor` 18/18、`test_train_session` 5/5、`test_v3_train_cmd_epilogue` 2/2、`test_gpu_c2f` 28/28、`test_gpu_elementwise_add` 10/10、`test_yolov8_batch_train` 1/1、`test_conv2d_op` 5/5、`test_conv_bn_silu_fusion` 3/3、`test_gpu_parity_fp16`/`fallback` ALL PASSED、`test_v3_batch_preview` 8/8；全开与全关四开关各跑一遍均 exit=0。
+- 降级/未做项：① 「8 头梯度缓冲复用」未实施——T8 归因已证 `allocate_gpu_tensor` 段中位 0.001–0.002 ms/次且走 buffer_pool，阶段 A 的 8 次分配收益上限低于一次 dispatch，且需给 `DetectHeadOperator` 增成员状态（超出本轮 T9 文件范围）；② 「阶段 B 链合并提交」——detect_head 反向节点在 `TrainSession::settle_gpu_node_batch` 下已是单节点一次命令批，阶段 A/B/C 全程同一批录制，无可再合并的提交；跨节点整段合批为 D3 禁区不再试；③ 1x1 dW 门槛旁路在 dispatch 数上中性，A/B 时间收益 −1.6%（同窗）。
 
 **其它已落地优化**：conv2d 前向 fp32 GEMM 改 32×32 共享内存分块（每线程 4×4 输出，累加序不变）；conv2d 直接卷积（反向 dX）核预计算 `(ky,kx)` 有效性与 `oh/ow`（K≤8 快速路径，K>8 回退原逐项）；BN 训练态前向/反向空间并行版（每通道 N*S 切 G 段，256 线程组分段固定顺序求和 + 归约核按段号升序合并；开关 `MYLIB_V3_BN_FAST` 缺省开，仅 fp32 且 T=EC/C≥4096 生效，fp16 与 T 小仍走旧单线程版本）；节点级命令批与批尾合并读回（T5 初段）。BN 内核早期同窗 A/B：persample 中位 431.66→376.80 / 447.00→404.60 ms/图（约 −10~13%）。
 
@@ -2022,7 +2050,7 @@ T8-6 审计发现 `CPUDispatch::init()` 只由 v1 的 `DagBuilder`→`RuntimeSch
 - 大 WN 组归约 dW：线程数 WN*256 爆炸（3×3 64 通道 = 9.4M 线程），节点级倒退（3.9→10.7 ms），故加 WN≤1024 阈值。
 - 缺省批档早期（T3 语义，批化计算全落 CPU）980–1160 ms/图：相对 T1 基线严重回退；用户裁定 C 接入 GPU 批后降至 180.10–187.12 ms/图（质量轮 180.10/180.50）。
 
-**测量协议**：`bench_train_perf`（tests/ai/neural_network/v3/bench_train_perf.cpp，CTest 目标 `bench_train_perf`；无参只打印协议，真实测量手动执行）。固定：数据集 `zhizhiworkroom`、take=8（train 子集）、batch=10（T5 历史协议；T2 起 bench 与 examples/model 缺省已改 batch=8，见 §13.20，`--batch 10` 保留作连续性对照）、img=640、yolov8n 预设、`operator_fusion=false`、seed=42、SGD(momentum 0.937, wd 0.0005, lr 调度 none)、epochs=5、无 val、无预览、device=RHI(默认)/CPU(记录臂)。输出 `[bench-epoch]` 每轮 ms/图（epoch0 作冷启动）与 `[bench-summary]` 的 median（5 轮中位）、dispatch_total、gpu_stats 汇总、设备名/feature level/CPU 线程数。`--breakdown` 用同一会话跑 21 次前向/反向（首轮含 shader 编译冷启动）并输出逐节点墙钟；`--ab-env NAME` 在 `--breakdown` 下按迭代奇偶交替该 env 的 0/1 做同进程配对 A/B（消除跨进程功率/负载漂移）。测量机器：NVIDIA GeForce RTX 5060 Laptop GPU 8GB（feature_level 12_2）、AMD Ryzen 9 9955HX（32 线程）；电源方案 T5 实现轮 Silent、T5 质量轮 Turbo（用户裁定：「由于电源策略改变，计时阶段会出现相同频次的时间膨胀，不计为性能退化。」）——DPC 等环境背景负载会造成同频次时间膨胀，性能判定优先采用同一次运行内/同窗相对比值（A/B，如质量轮 batch 180.10 vs persample 355.75 = 1.98×）与相对 T1 基线倍数，读数须注明窗口与电源方案。
+**测量协议**：`bench_train_perf`（tests/ai/neural_network/v3/bench_train_perf.cpp，CTest 目标 `bench_train_perf`；无参只打印协议，真实测量手动执行）。固定：数据集 `zhizhiworkroom`、take=8（train 子集）、batch=10（T5 历史协议；T2 起 bench 与 examples/model 缺省已改 batch=8，见 §13.20，`--batch 10` 保留作连续性对照）、img=640、yolov8n 预设、`operator_fusion=false`、seed=42、SGD(momentum 0.937, wd 0.0005, lr 调度 none)、epochs=5、无 val、无预览、device=RHI(默认)/CPU(记录臂)。输出 `[bench-epoch]` 每轮 ms/图（epoch0 作冷启动）与 `[bench-summary]` 的 median（5 轮中位）、dispatch_total、gpu_stats 汇总、设备名/feature level/CPU 线程数。`--breakdown` 用同一会话跑 21 次前向/反向（首轮含 shader 编译冷启动）并输出逐节点墙钟；`--ab-env NAME[,NAME...]`：在 `--breakdown` 下按迭代奇偶交替该（组）env 的 0/1 做同进程配对 A/B（强制 `MYLIB_V3_TRAIN_BATCH=0` 逐样本臂、n_each=11，仅内核归因）；不带 `--breakdown` 时对非 CPU 臂按 epoch 奇偶交替（epoch0 丢弃，`[bench-ab]` 报 off/on 的 ms_per_img 中位，batch 臂即 batch8 端到端门协议，n_each 由 `--epochs` 决定）。测量机器：NVIDIA GeForce RTX 5060 Laptop GPU 8GB（feature_level 12_2）、AMD Ryzen 9 9955HX（32 线程）；电源方案 T5 实现轮 Silent、T5 质量轮 Turbo（用户裁定：「由于电源策略改变，计时阶段会出现相同频次的时间膨胀，不计为性能退化。」）——DPC 等环境背景负载会造成同频次时间膨胀，性能判定优先采用同一次运行内/同窗相对比值（A/B，如质量轮 batch 180.10 vs persample 355.75 = 1.98×）与相对 T1 基线倍数，读数须注明窗口与电源方案。
 
 **测试**（最终代码重建后 13:03 批次复跑，日志 `%TEMP%\t5_bench\final2_*.log`，14 项全部 exit=0）：`test_v3_batch_parity` 3/3（CPU 批化 vs 逐样本紧容差；RHI 批化 GPU vs RHI 逐样本跨设备容差，实测 loss |diff|=0、梯度 max_abs=1.86e-4；RHI 批化 vs CPU 批化按 BN 裁定改跨设备容差）；`test_v3_train_gpu` 4/4（`rhi_batch_allowed` 读数：fwd_gpu=37、fwd_batch_cpu=0、bwd_gpu=32、bwd_gpu_multi=5、bwd_batch_cpu=0、cmd_batches=74、param_readbacks=17）；`test_v3_train_batch` 7/7、`test_v3_trainer` 13/13、`test_v3_train_cmd_epilogue` 2/2（合并读回/节点级批开 vs 关 loss 与全参数梯度逐位一致）、`test_v3_batch_preview` 8/8、`test_v3_save_artifacts` 2/2、`test_train_plan` 5/5、`test_train_session` 5/5、`test_train_loss_bridge` 7/7、`test_gpu_parity_ops` ALL PASSED、`test_op_parity_operators` 5/5（93 用例 failed=0）、`test_op_parity_fusion` 7/7（15 用例 failed=0）、`test_gpu_dense_backward_dx12` ALL PASSED（64/64）。T5 质量轮（独立子代理，2026-12-19）重建 model + 14 测试 + bench_train_perf 共 16 目标通过，独立复跑同 14 项全绿（日志 %TEMP%\t5qa-test_*.log、%TEMP%\t5qa-tests-summary.txt），独立 bench 180.099/180.497 ms/图（Turbo 电源方案，见上表）。
 
@@ -2229,4 +2257,52 @@ take=8、img=640、epochs=5；最终代码日志 `%TEMP%\t5_bench_output\final_b
 - 评估基于 `val_preview_samples` 截断的样本（缺省 4 张），非全验证集统计；需要全量
   评估时须调大该值，代价是验证轮前向次数增加。
 - 未 commit/stage/revert/清理并行改动；未 read_image；只用 zhizhiworkroom。
+
+### 13.23 T13 v3 训练 fp16 路线 A 接线（存储 fp16 + 计算 fp32，2026-12-20）
+
+**目标与边界**（方案 §11 T13 / E2 / E4）：接通 v3 训练 fp16 存储、计算仍 fp32；库侧缺省保持 fp32；CPU no-op、只 DX12 生效；主权重/优化器状态/BN 统计/loss 保持 fp32；v1 训练零改动；不做 native half（T14）、不碰 Agility/SM 6.10。
+
+**配置与实现落点：**
+
+- `include/AI/neural_network/v3/train/train_plan.h`：`TrainOptions` 新增 `autocast=false`、`loss_scale_init=0`、`loss_scale_growth_interval=0`；0 分别对应 GradScaler 缺省 65536 / 2000（与 v1 TrainConfig 同义）。不参与 plan canonical hash。
+- `src/AI/neural_network/v3/train/trainer.{h,cpp}`：`Trainer::init` 在 session `set_device`（权重预热）之前建立**整 run** `compute::precision_scope` 并把 `rhi::fp16_legacy_fp32=true` 钉在路线 A（语义同 v3 推理 `GpuExecSession` 的 `track="A"`），析构恢复进入前值；`set_device`、前向/反向、`sync_params_to_gpu`、验证前向均落在 scope 内。CPU 下 `autocast` 打 `_war` no-op。新增只读状态：`autocast_active()/loss_scale_enabled()/loss_scale()/skipped_steps()`。
+- `include/AI/neural_network/compute/compute_context.h`：`precision_scope` 改为保存/恢复 `fp16_storage_`（T13 嵌套安全：内层 true/false 不再把外层 true 打回 false；`activate=false` 仍是不置位 no-op）。
+- `src/AI/neural_network/v3/run/train_session.cpp`：`upload_grad` 的 GPU 梯度缓冲由 `active_dtype()` 分配（OFF 轨 fp32 逐位不变；ON 轨 fp16 packed，upload 边界自动转换），覆盖 `dPred`/CPU 梯度上传/GPU 梯度权威切换；权重预热与 `sync_params_to_gpu` 因 scope 覆盖而使用同一存储精度。
+- **GradScaler**（复用 `include/AI/neural_network/training/grad_scaler.h`）：dPred 注入前整块 ×S（逐样本与批化两条路径）；批末 `optimizer.step()` 前 `unscale_and_check(params_)`；非有限 ⇒ 梯度清零、S 减半、丢本步（不调用 step、`steps_` 不递增、参数不变、不重传 GPU 权重）；OFF 轨 enabled=false 整段短路。与 v1 对齐，缩放点在 store/inject 前、解除点在 step 前。
+- `examples/model/app_config.{h,cpp}`：`TrainAppConfig` 增加 `loss_scale_init=0` / `loss_scale_growth_interval=0` 字段；`examples/model/train/train_v3.cpp` 把 `autocast` 与两项 loss_scale 真实映射到 `TrainOptions`（V3 不再静默忽略 UI 的 autocast；CPU no-op 日志；V3 默认引擎仍为 V1，选 V3 时 app 缺省 autocast=true 生效）。
+- `tests/ai/neural_network/v3/test_v3_train_fp16.cpp`（新增，CTest `test_v3_train_fp16`）：嵌套 scope、CPU no-op 逐位一致、DX12 路线 A 钉住 + 单 epoch 对拍、GradScaler 增长与丢步。
+- `tests/ai/neural_network/v3/bench_train_perf.cpp`：臂名后缀 `_fp16` 开启 `TrainOptions.autocast`（如 `--arms batch,batch_fp16`；`cpu_fp16` 验证 no-op；`persample_fp16` 逐样本）；summary 增加 `autocast/loss_scale_enabled/loss_scale/skipped_steps`。autocast 是运行级配置（非 env），无法逐 epoch 翻转，A/B 以同进程双 arm 为口径。
+
+**干净 batch8 读数**（Release、MYLIB_DEBUG_LAYER=OFF、Turbo `6fecc5ae`、DX12、zhizhiworkroom take=8/batch=8/img=640/yolov8n/epochs=5、无 val/预览；命令 `bench_train_perf --dataset examples/model/res/datasets/zhizhiworkroom --take 8 --batch 8 --img 640 --epochs 5 --arms batch,batch_fp16`；每 arm 各自 epoch0 丢弃、epoch1–4 取中位；同进程顺序 `batch→batch_fp16`）：
+
+| 运行 | fp32 median ms/图 | fp16 median ms/图 | fp16/fp32 |
+|---|---|---|---|
+| 1（18:30 窗口） | 125.121 | 341.942 | 2.73× |
+| 2 | 117.195 | 341.793 | 2.92× |
+| 3 | 121.883 | 365.043 | 2.995× |
+| **3 次中位** | **121.883** | **341.942** | **2.81×** |
+
+- 每次 fp32 原始 epoch1–4：run1 125.006/125.235/125.549/122.462，run2 116.778/117.241/117.149/120.467，run3 124.562/117.182/119.608/124.158；每次 fp16 原始 epoch1–4：run1 344.26/343.523/339.578/340.361，run2 343.318/343.401/340.268/339.791，run3 341.59/371.75/461.598/358.336。全部 `autocast=1/0` 与 arm 一致、`loss_scale=65536`（fp16）、`skipped_steps=0`、`fwd_gpu=37 bwd_gpu=32+5`、0 CPU 回退；dispatch_total：fp32 4860（972/epoch），fp16 3835（767/epoch）。
+- 同窗 13-epoch A/B（`--epochs 13 --arms batch,batch_fp16`）：fp32 median 127.887、fp16 median 345.420（2.70×）；dispatch_total 12636 vs 9971；skipped=0。
+- 环境（三次运行窗口 18:30–18:32）：电源 Turbo 6fecc5ae；CPU `% Processor Performance` 166–178（非低窗）；GPU NVIDIA RTX 5060 Laptop 8GB，SM 时钟采样 2422–2467 MHz、显存 12101 MHz、util 61–77%、温度 63–68°C、power 29–93W；无 cmake/MSBuild/cl/link/ninja 活跃构建、无其他 bench/test 进程；LM Studio 空闲（2 进程，约 1.9GB）。跨窗口绝对读数不纯归因。
+- 结论与极性：**路线 A 纯接线在现有 fp32-only 快路（conv bwd GEMM/c2f 反向融合/detect_head 融合/BN fast 等）下全部回退旧核，fp16 反而约 2.7–3.0× 慢**；E1 ≤100 ms 未达（此读数不宣称性能收益）。库侧缺省 `autocast=false` 保持 fp32 默认；examples 的 autocast=true 已真实生效（默认 V1 引擎不受影响，选 V3 时生效）；CPU no-op。下一步 T14 native half/补 fp16 快路后再看 E1。
+
+**loss 轨迹**（`--epochs 13` 同协议，确定性、每次相同）：
+- fp32：47.2747/42.3025/41.3352/38.4803/34.9219/33.5804/31.2849/28.6327/27.2321/23.8791/20.0614/16.4374/13.3282
+- fp16：46.1486/43.3818/40.9295/36.8399/36.7446/34.7058/30.7734/27.2986/26.6615/24.9933/19.8784/17.1334/13.6066
+- 轨迹偏移自 epoch0 起（fp16 存储量化），按 T2 先例登记为确定性混沌轨迹，不作多 epoch 容差门；单步/单 epoch 对拍在既有 GPU 跨设备容差内（见下）。skipped=0，故偏移不是丢步引起。
+
+**测试与回归（exe 直跑；日志 `%TEMP%\\t13_regs\\`、`%TEMP%\\t13_measure\\`）：**
+
+- `test_v3_train_fp16` 4/4：scope 嵌套；CPU no-op loss/参数逐位 0 diff；DX12 batch loss max_abs=8.997e-3/max_rel=3.13e-4、params max_abs=2.379e-5（max_rel=0.106 出现在近零元素，ref_scale=4.6）、0 NaN、`fwd_gpu=5 bwd_gpu=4+1`、路线 A 钉住并在析构后恢复；scaler 增长 S 1→2；丢步 S=2^24 时 nanGrad=567、skipped=1、steps=0、参数逐位不变、S→2^23。
+- exit=0：`test_v3_train_gpu` 5/5、`test_v3_batch_parity` 3/3、`test_gpu_parity_fp16` ALL PASSED、`test_gpu_parity_ops` PASS=44/FAIL=0/SKIP=0/N/A=1（回退 12 行 FAIL=0）、`test_gpu_parity_fallback` ALL PASSED、`test_yolov8_fp16_e2e` 2/2、`test_v3_trainer` 18/18、`test_train_session` 5/5、`test_v3_train_batch` 7/7、`test_v3_train_cmd_epilogue` 2/2、`test_v3_batch_preview` 8/8、`test_grad_scaler` 6/6、`test_fp16_convert` 8/8、`test_gpu_training_e2e` 1/1、`test_op_parity_operators` rows=15 cases=93 failed=0、`test_op_parity_fusion` rows=9 cases=15 failed=0。
+- 既有红/边界失败（非 T13 引入，待质量轮复核）：`test_dag_trainer` 10/11（`run_injects_assigner_only_when_explicit`，T7/HEAD 既有红）；`test_gpu_batch_norm_fp16` 8/9（GL `bn_inference_on_vs_cpu_gl`，1 half-ULP 边界，gpu_backend.md §9.1 已登记）；`test_fp16_ops` 32/33（GL `gpu_fp16_gl_fixture.upsample_backward_on_vs_cpu`，worst_tol_ratio=1.01152，稳定复现；本轮未改 upsample/BN 算子，DX12 全过）。
+- examples 映射冒烟：`model --train t13-v3-smoke 123 1 --device dx12 --engine v3 --batch-size 1 --lr 0.02 --log-every 1` exit 0，日志出现 `[v3] 混合精度 autocast=开启：路线 A（存储 fp16 + 计算 fp32）；loss_scale_init=0.000000, growth_interval=0`，train_loss=28.887331。产物落在 exe 相对 `res/models/t13-v3-smoke`（build 输出目录内），未入库。
+
+**未完成 / 风险 / 下一步：**
+
+- E1 ≤100 ms 未达成：T13 只接路线 A，fp16 当前 2.7–3.0× 慢于 fp32；需 T14 native half / fp16 快路变体（conv bwd GEMM、c2f/detect_head 融合、BN fast 等）后再评估收益。T14 前不应把 V3 训练默认 fp16 当作性能默认（demo 仍按 UI 缺省 autocast=true 映射）。
+- GradScaler 状态（S/healthy）未写入 v3 checkpoint（与 v1 一致：续训按配置重新初始化）；`app_config` 的 loss_scale 字段只有库侧透传，无 UI/CLI 入口。
+- 多 epoch 轨迹偏移已登记；真实数据 epoch 间 loss 相对差可从约 2.4% 增至 5%+（T13 13-epoch 末值 13.3282 vs 13.6066）。
+- diff 只动 T13 范围：train_plan.h、trainer.{h,cpp}、train_session.{h,cpp}、compute_context.h、examples/model/app_config.h、train_v3.cpp、tests/ai/neural_network/v3/test_v3_train_fp16.cpp（新增）、bench_train_perf.cpp、tests/ai/neural_network/CMakeLists.txt、本手册三处；未改 v1 训练/数据集/CPU loss/data/算子；工作区并行改动保持不动。
 

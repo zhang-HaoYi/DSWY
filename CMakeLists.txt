@@ -40,6 +40,7 @@ mylib_log_config("项目名称" "${MYLIB_PROJECT_NAME}")
 mylib_log_config("版本" "${MYLIB_VERSION}")
 mylib_log_config("C++标准" "C++${MYLIB_CXX_STANDARD}")
 mylib_log_config("构建类型" "${CMAKE_BUILD_TYPE}")
+mylib_log_config("调试层 MYLIB_DEBUG_LAYER" "${MYLIB_DEBUG_LAYER}")
 
 # 检测平台特性
 mylib_check_platform_features()

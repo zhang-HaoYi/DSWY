@@ -15,9 +15,11 @@
 // 可行解（本文件）：把主开关的定义点提到两边都能包含的中立头。
 //   · 这里定义 MYLIB_V3_PROFILE（沿用 AI 侧旧名，语义不变：0 关 / 1 开）；
 //   · 这里派生 MYLIB_DEBUG_PROFILE；
-//   · rhi/debug/rhi_debug_config.h 的 RHI_DEBUG_ENABLE 缺省取自 MYLIB_DEBUG_PROFILE；
+//   · rhi/debug/rhi_debug_config.h 的 RHI_DEBUG_ENABLE 无条件取自 MYLIB_DEBUG_PROFILE
+//     （T2 起覆盖口封死，外部 -D 该宏直接 #error）；
 //   · AI/neural_network/v3/run/profile_switch.h 改为只包含本头（保留 0/1 自检）。
 // ⇒ 一处 MYLIB_V3_PROFILE=1，两个调试层同时编译开启；零 rhi→AI 依赖、零运行期分支。
+// 全局置 1 的统一 CMake 入口是 cmake/Variables.cmake 的 MYLIB_DEBUG_LAYER（T2）。
 //
 // ── C1 边界（硬性）────────────────────────────────────────────────────────
 // 本头只含预处理器逻辑：不包含任何头（rhi/、AI/ 一律禁止，标准库也不需要），
@@ -43,13 +45,17 @@
 //   MYLIB_DEBUG_PROFILE_FORCE = 0     ⇒ 强制关闭：Debug 构型也关 ⇒ rhi 调试层同步关
 //
 // 开关就是下面这几行里的普通宏：按需把 MYLIB_DEBUG_PROFILE_FORCE 写成 1 或 0
-// （或加一行 #define），重建相关目标即可。不经过 CMake option、不需要 -D、不改缓存
-// （顶层 CMakeLists.txt 与 cmake/ 是禁区）。
+// （或加一行 #define），重建相关目标即可。这是不改缓存、不动 CMake 的手动通道。
+// 统一的 CMake 通道（T2 新增）是入口 MYLIB_DEBUG_LAYER（cmake/Variables.cmake）：
+// 它经下面 MYLIB_V3_PROFILE 的 #ifndef 通道全局下发 -DMYLIB_V3_PROFILE=1，
+// 不手改本头也能开，日常开态取证推荐走入口。
 // 用完请改回未定义（或删掉那一行）：留着 1 会把 Release 构型的缺省语义永久改写，
 // 后续任何人重建都在「开态」，很容易把调试开销误当成性能基线。
 //
 // 优先级：外部已定义 MYLIB_V3_PROFILE（见下面 #ifndef）时以外部值为准，
 // 本旋钮不覆盖它 —— 外部覆盖是最强的一层，命令行/上层头可以压过它。
+// 统一入口 MYLIB_DEBUG_LAYER 正是经这条通道下发，因此入口 ON 时本旋钮的
+// 强制关（=0）不生效；两者同时使用请二选一。
 //
 // ── 关闭态零成本 ─────────────────────────────────────────────────────────
 // 关闭态下两个宏都展开成字面量 0，只参与 #if；不含任何符号、字符串、类型。

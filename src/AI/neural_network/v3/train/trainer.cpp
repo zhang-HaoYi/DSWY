@@ -43,6 +43,7 @@
 #include "AI/neural_network/v3/train/train_profile.h"
 #include "message/print.hpp"
 #include "rhi/device.h"
+#include "rhi/fp16_env.h"
 // T4 批次预览：复用 data::batch_visualizer 绘制（与 v1 DAGTrainer 同一实现，不新写
 // 绘图）。无 OpenCV 构建下只保留触发计数与日志，绘制/窗口段整段被宏门控剔除。
 #ifdef USE_OPENCV
@@ -629,6 +630,28 @@ void Trainer::init(const NetworkConfig& net) {
         return;
     }
 
+    // ── 7.5) 混合精度（T13 路线 A）+ 动态 loss scale 配置 ───────────────────────
+    // 库侧缺省 autocast=false ⇒ 不构造 scope、不钉路线、scaler enabled=false ⇒
+    // 与改动前 fp32 路径逐位一致。CPU 下 autocast 仅告警 no-op（与 v1 同口径）。
+    const bool autocast_gpu = cfg_.autocast && cfg_.device != compute::compute_device::CPU;
+    if (cfg_.autocast && cfg_.device == compute::compute_device::CPU) {
+        print(MES::_war, "[trainer] autocast 仅 GPU（DX12）路径生效，本设备 no-op");
+    }
+    if (autocast_gpu) {
+        // 整 run 精度 scope：这里建立，覆盖后续 session set_device 的权重预热、
+        // 每步前向/反向、sync_params_to_gpu 与验证前向；Trainer 析构由成员析构恢复。
+        // 路线 A 钉住（与 v3 推理 GpuExecSession track="A" 同语义）：训练只做
+        // 存储 fp16 + 计算 fp32，不被 DXC native `_fp16_native`/路线 B 抢走。
+        saved_fp16_legacy_ = rhi::fp16_legacy_fp32;
+        rhi::fp16_legacy_fp32 = true;
+        route_a_pinned_ = true;
+        precision_scope_ = std::make_unique<compute::precision_scope>(true);
+    }
+    fp16_active_ = autocast_gpu;
+    // scaler 与 precision scope 同门：仅 autocast 且非 CPU 启用；OFF 轨 S≡1、缩放/解除
+    // 两处调用方短路与 v1 对齐。
+    grad_scaler_.configure(cfg_.loss_scale_init, cfg_.loss_scale_growth_interval, autocast_gpu);
+
     // ── 8) 执行体 + 损失桥 ────────────────────────────────────────────────────
     session_ = std::make_unique<run::TrainSession>(*plan_);
     if (!session_->valid()) {
@@ -868,6 +891,18 @@ mylib::result<Tensor> Trainer::forward_det(const Tensor& input) {
 // unique_ptr 持有）；未触发过预览则不发任何 GUI 调用（关闭态零开销口径延伸到析构），
 // 销毁异常吞掉（析构不得抛出）。
 Trainer::~Trainer() {
+    // T13：路线 A 钉住必须在任何 return 之前复原（局部 RAII；precision_scope_ 由成员
+    // 析构复原，二者独立）。不改变 v1 / v3 推理既有行为。
+    struct LegacyPinRestore {
+        bool* pinned;
+        bool* saved;
+        ~LegacyPinRestore() {
+            if (pinned != nullptr && *pinned) {
+                rhi::fp16_legacy_fp32 = *saved;
+                *pinned = false;
+            }
+        }
+    } restore_pin{&route_a_pinned_, &saved_fp16_legacy_};
 #ifdef USE_OPENCV
     if (preview_fire_count_ == 0) return;
     try {
@@ -1020,6 +1055,11 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                 }
                 V3TPROF_STAGE("loss", t_loss, 1, 1);
                 batch_loss += step.value().loss;
+                // T13 loss scaling 缩放点（与 v1 同位置语义：dPred 进反向链之前整块 ×S）：
+                // OFF 轨（scaler 未启用）短路，不改 dPred 一个位；ON 轨 S==1 也短路。
+                if (grad_scaler_.enabled()) {
+                    grad_scaler_.scale_buffer(step.value().dpred.data(), step.value().dpred.size());
+                }
                 auto injected = session_->inject_dpred(det_value_, step.value().dpred);
                 if (!injected.ok()) {
                     return mylib::result<EpochStats>::failure(
@@ -1139,6 +1179,11 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                                step.value().dpred.end());
         }
         V3TPROF_STAGE("loss", t_loss, nb, nb);
+        // T13 loss scaling 缩放点（批化节拍）：整批 dPred 栈化之后、注入之前整块 ×S；
+        // 与逐样本路径同义（每个样本的 dPred 都放大 S，反向产出的参数梯度同样带 S）。
+        if (grad_scaler_.enabled()) {
+            grad_scaler_.scale_buffer(dpred_parts.data(), dpred_parts.size());
+        }
         auto injected = session_->inject_dpred(det_value_, dpred_parts);
         if (!injected.ok()) {
             return mylib::result<EpochStats>::failure(
@@ -1174,26 +1219,46 @@ mylib::result<EpochStats> Trainer::train_epoch(int epoch) {
                       epoch, bi + 1, batch_nan);
             }
         }
-        V3TPROF_TICK(t_step);
-        auto stepped = optimizer_->step();
-        if (!stepped.ok()) {
-            return mylib::result<EpochStats>::failure(
-                mylib::error_code::invalid_argument,
-                err(kErrTrainerOptimize, "优化器 step 失败（" + stepped.message() + "）"));
-        }
-        V3TPROF_STAGE("step", t_step, 1, nb);
-        optimizer_->zero_grad();
-        ++steps_;
-        // T8 一期：优化器 step 后把改过的参数重传到 GPU（v1 同款 version 判定：未变 0 字节）。
-        // CPU 设备下是 no-op。失败即硬失败，绝不带着陈旧 GPU 权重继续训练。
-        {
-            auto resync = session_->sync_params_to_gpu();
-            if (!resync.ok()) {
-                return mylib::result<EpochStats>::failure(
-                    mylib::error_code::internal_error,
-                    err(kErrTrainerStep, "优化器 step 后参数重传 GPU 失败（" + resync.message() +
-                                             "）"));
+        // T13：loss scaling 解除点（与 v1 对齐：全部 backward 完成后、optimizer.step
+        // 之前；先 ÷S 再让 step 首部裁剪/NaN 防御消费，避免裁剪阈值语义被 S 放大）；
+        // 非有限 ⇒ GradScaler 已把全部梯度置零、S 减半，本步丢步（不调用 step）。
+        // OFF 轨（autocast=0 / CPU no-op）scaler 未启用，整段短路，步路径逐位不变。
+        bool scaler_skip_step = false;
+        if (grad_scaler_.enabled() && !grad_scaler_.unscale_and_check(params_)) {
+            scaler_skip_step = true;
+            ++skipped_steps_;
+            if (cfg_.log) {
+                print(MES::_war,
+                      "[trainer][fp16] epoch {} batch {} 非有限梯度，丢步（loss_scale -> {:.1f}）",
+                      epoch, bi + 1, grad_scaler_.scale());
             }
+        }
+        if (!scaler_skip_step) {
+            V3TPROF_TICK(t_step);
+            auto stepped = optimizer_->step();
+            if (!stepped.ok()) {
+                return mylib::result<EpochStats>::failure(
+                    mylib::error_code::invalid_argument,
+                    err(kErrTrainerOptimize, "优化器 step 失败（" + stepped.message() + "）"));
+            }
+            V3TPROF_STAGE("step", t_step, 1, nb);
+            optimizer_->zero_grad();
+            ++steps_;
+            // T8 一期：优化器 step 后把改过的参数重传到 GPU（v1 同款 version 判定：未变 0 字节）。
+            // CPU 设备下是 no-op。失败即硬失败，绝不带着陈旧 GPU 权重继续训练。
+            {
+                auto resync = session_->sync_params_to_gpu();
+                if (!resync.ok()) {
+                    return mylib::result<EpochStats>::failure(
+                        mylib::error_code::internal_error,
+                        err(kErrTrainerStep, "优化器 step 后参数重传 GPU 失败（" + resync.message() +
+                                                 "）"));
+                }
+            }
+        } else {
+            // 丢步：梯度已由 unscale_and_check 清零，仍按 v1 语义 zero_grad；参数未更新，
+            // 不递增优化器步数，也不需要重传 GPU 权重（version 未变）。
+            optimizer_->zero_grad();
         }
 
         const float batch_mean = batch_loss / static_cast<float>(nb);

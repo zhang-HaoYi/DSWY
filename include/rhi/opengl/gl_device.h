@@ -339,6 +339,26 @@ namespace opengl {
             return backend_type::opengl;
         }
 
+        // ===== GL 唯一执行线程（提交执行器）接入 =====
+        // 资源创建/上传等设备调用同样受 GL 单线程约束：跨线程调用投递到执行线程。
+        // 语义与 gl_command_buffer 的同名三件套一致（无执行线程时退回原地执行）。
+        bool has_submit_executor() const override {
+            return gl_submit_executor::instance().enabled();
+        }
+        bool is_executor_thread() const override {
+            auto& ex = gl_submit_executor::instance();
+            return !ex.enabled() || ex.is_owner_thread();
+        }
+        bool run_on_submit_executor(const std::function<void()>& fn) override {
+            if (!fn) return true;
+            auto& ex = gl_submit_executor::instance();
+            if (!ex.enabled() || ex.is_owner_thread()) {
+                fn();
+                return true;
+            }
+            return ex.post(std::function<void()>(fn)) || !ex.has_owner();
+        }
+
         bool supports_feature(const std::string& feature) const override {
             if (feature == "compute_shader") {
                 return true;

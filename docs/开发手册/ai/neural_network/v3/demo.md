@@ -653,6 +653,8 @@ v1 训练（DAGTrainer 路径与三件套产物）自 T5-B 起**冻结**：它�
 | checkpoint_dir | `checkpoint_dir` | 落 `res/models/<name>/`（与 v1 同址） |
 | （无对应项） | `momentum` / `max_grad_norm` / `seed` | 沿用 TrainOptions 缺省（0.937 / 10.0 / 42），不另造 demo 开关 |
 | gpu_backend | `device` | T8-5 起真映射：CPU（`None`）→ `CPU`；`DirectX12`（RHI-DX12）→ `RHI`（DX12 设备由 Trainer/TrainSession 建立，失败 V3TR1028 硬失败，不静默回退 CPU）；`OpenGL` → 启动训练前 `LOG_ERROR` 确定性拒绝（v3 训练只支持 CPU 与 DX12，不支持 OpenGL） |
+| autocast | `autocast` | T13：真实映射（V3 不再静默忽略训练配置的混合精度项；库侧 `TrainOptions` 缺省仍 false）。CPU 下 no-op 告警；DX12 下路线 A（存储 fp16 + 计算 fp32，权重/优化器/BN 统计/loss 保持 fp32）。T13 实测 fp16 慢于 fp32（2.7–3.0×），收益待 T14 native half/快路 |
+| loss_scale_init / loss_scale_growth_interval | 同名字段 | T13：新增 app 字段（缺省 0=库侧默认 65536/2000），真实透传到 v3 TrainOptions；无独立 UI/CLI 入口，默认 0 与 v1 同口径 |
 
 **产物与落盘口径**
 

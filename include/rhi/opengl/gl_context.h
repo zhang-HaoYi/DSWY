@@ -6,6 +6,7 @@
 #include "glew_init.h"
 #include "gl_utils.h"
 #include "gl_descriptor_set.h"  // reset_gl_bind_state（绑定镜像随上下文重建失效）
+#include "gl_submit_executor.h"  // GL 唯一执行线程（上下文初始化登记执行权）
 #include "gl_vram_monitor.h"     // capture_gl_context_identity（显存适配器绑定的身份快照）
 #include "../../message/print.hpp"
 
@@ -137,13 +138,16 @@ namespace opengl {
             return finish_initialization();
         }
 
-        // GL 上下文线程亲和：跨线程（如推理 worker）使用前调用，切绑到当前线程
+        // GL 上下文线程亲和：跨线程（如推理 worker）使用前调用，切绑到当前线程。
+        // 经提交执行器串行化：接管执行权前先等正在执行的任务结束，防止任务执行到
+        // 一半上下文被换绑。
         bool make_current_on_thread() override {
 #ifdef USE_GLFW
             if (!m_initialized || !m_window) {
                 return false;
             }
             glfwMakeContextCurrent(m_window);
+            gl_submit_executor::instance().assume_ownership();
             return true;
 #else
             return false;
@@ -154,6 +158,9 @@ namespace opengl {
             if (!m_initialized) {
                 return;
             }
+
+            // 撤销执行权：在队任务按失败回传，投递方不会永久悬挂
+            gl_submit_executor::instance().unregister_owner();
 
             print(MES::_inf, "<OpenGL_Context> 关闭OpenGL上下文...");
 
@@ -185,8 +192,9 @@ namespace opengl {
             return false;
         }
 
-        // 解除本上下文
+        // 解除本上下文（同时交还执行权：排队任务保持排队，等待下一位执行线程）
         bool done_current() {
+            gl_submit_executor::instance().release_ownership();
             if (m_attachment.is_valid()) {
                 return m_attachment.done_current();
             }
@@ -304,6 +312,9 @@ namespace opengl {
             reset_gl_bind_state();
 
             m_initialized = true;
+            // 登记本线程为 GL 唯一执行线程：此后跨线程的命令发射经
+            // gl_submit_executor 投递到本线程执行，不再各自抢占上下文
+            gl_submit_executor::instance().register_owner();
             print(MES::_inf, "<OpenGL_Context> OpenGL上下文初始化成功");
             return true;
         }

@@ -18,21 +18,21 @@ void capture_stack_frames(std::vector<stack_frame>& out_frames,
 // ── stack_trace ──
 
 stack_trace::stack_trace(int skip_frames, int max_frames) {
-    capture_stack_frames(m_frames, skip_frames, max_frames);
+    capture_stack_frames(frames_, skip_frames, max_frames);
 }
 
 std::string stack_trace::to_string() const {
-    if (m_frames.empty()) {
+    if (frames_.empty()) {
         return {};
     }
 
     std::string result;
     result.reserve(512);
 
-    for (std::size_t i = 0; i < m_frames.size(); ++i) {
+    for (std::size_t i = 0; i < frames_.size(); ++i) {
         // 惰性解析符号
         symbol_info info;
-        resolve_symbol(m_frames[i].address, info);
+        resolve_symbol(frames_[i].address, info);
 
         char line_buf[256];
         if (!info.file_name.empty()) {
@@ -51,7 +51,7 @@ std::string stack_trace::to_string() const {
             std::snprintf(line_buf, sizeof(line_buf),
                 "  [%zu] %p\n",
                 i,
-                m_frames[i].address);
+                frames_[i].address);
         }
         result += line_buf;
     }

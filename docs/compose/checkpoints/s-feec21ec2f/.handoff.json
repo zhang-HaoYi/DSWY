@@ -1,0 +1,62 @@
+{
+  "version": 2,
+  "planFile": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\plans\\2026-12-17-debug联合调试层与diag融合.md",
+  "carrier": "E:\\文档\\work_space\\C++\\My_lib\\docs\\compose\\checkpoints\\s-feec21ec2f",
+  "createdAt": "2026-12-17T10:12:47.120Z",
+  "updatedAt": "2026-12-17T15:20:17.441Z",
+  "sessions": [
+    {
+      "label": "s-feec21ec2f",
+      "id": "session-21fca458-0dfe-4c4f-9bba-d5780cdab250",
+      "title": "",
+      "role": "origin",
+      "parentSession": "",
+      "firstSeen": "2026-12-17T10:12:47.148Z",
+      "lastFrozen": "2026-12-17T10:12:47.120Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-feec21ec2f__T1-debug-baggage-cleanup-实现轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-feec21ec2f__T1-debug-baggage-cleanup-质量轮.md"
+        },
+        {
+          "task": "",
+          "name": "",
+          "round": "实现轮",
+          "file": "s-feec21ec2f__T2-debug-switch-aggregation-实现轮.md"
+        }
+      ]
+    },
+    {
+      "label": "s-a71eec9005",
+      "id": "session-5831f749-3f95-4d00-9dbf-9b97d0f32338",
+      "title": "",
+      "role": "successor",
+      "parentSession": "",
+      "firstSeen": "2026-12-17T11:57:45.023Z",
+      "lastFrozen": "2026-12-17T15:20:17.441Z",
+      "checkpoints": [
+        {
+          "task": "",
+          "name": "",
+          "round": "质量轮",
+          "file": "s-a71eec9005__T2-debug-switch-aggregation-质量轮.md"
+        }
+      ]
+    }
+  ],
+  "tasks": [],
+  "files": [
+    "s-a71eec9005__T2-debug-switch-aggregation-质量轮.md",
+    "s-feec21ec2f__T1-debug-baggage-cleanup-实现轮.md",
+    "s-feec21ec2f__T1-debug-baggage-cleanup-质量轮.md",
+    "s-feec21ec2f__T2-debug-switch-aggregation-实现轮.md"
+  ]
+}

@@ -205,6 +205,7 @@ GPU 前向两个实现：`forward_gpu_impl` 走 [../gpu/shaders/conv2d_shader.md
 `backward_gpu_tensor` 是 3 步 dispatch：`k_conv2d_backward_input` → `k_conv2d_backward_weight` → `k_conv2d_backward_bias`，dX 全程不出 GPU。参数梯度写 `gpu_pending_dw_` / `gpu_pending_db_` scratch，批尾由 `flush_param_grads_to_parameters` 或 `collect_pending_param_grads` + `finish_pending_param_grads` 读回累加，失败或回退前 `clear_pending_param_grads` 丢弃防双重累加。
 
 T2（2026-12-19）：fp32 + DX12 的反向 dX/dW 走新的分块 GEMM 内核（环境变量 `MYLIB_V3_CONV_BWD_GEMM`，缺省开；`0` 回退旧逐元素/组归约内核）。dX 为 `col_dy` 构造 + 32x32 分块 GEMM（权重按原生 `[OC][IC][K][K]` 转置读取），仅 `IC >= 32` 时启用；dW 为 32x32 分块 GEMM + 空间 split-K（partial 缓冲 + reduce 按 split 升序求和），仅 `OC*IC*K*K >= 1024` 时启用；不满足门槛的组合与 fp16/GL 保持旧内核。db 仍走既有并行内核（`MYLIB_V3_CONV_BWD_PARALLEL`）。新内核 K 方向累加序与旧内核一致，但分方向不同：dX 沿 `oc->ky->kx` 升序（`col_dy` 行序 OC*K*K，GEMM 沿 K 维）；dW 沿 `b->oh->ow` 升序（空间 split 后由 reduce 按 split 升序合并）；跨 split 合并会带来既有容差内差异。
+T9（2026-12-20）：1x1 卷积反向新增直达路径与 dW/db 融合（见 §5.8）。dX 对 `k=1,S=1,P=0` 直接读 dy 做 32x32 分块 GEMM，免 col 物化；dW 对 `k=1` 绕过 `OC*IC*K*K>=1024` 规模门槛走 GEMM（非 1x1 仍守门槛）；dW GEMM 链顺带产出 db，省去独立 db dispatch。三开关缺省开、`0` 回退，详见 §5.8 开关表。
 GPU forward（direct 与 GEMM 两路）不再预填 CPU 反向缓存（`cached_input_`/`cached_col_`）：旧实现会在入口卷积上传后立即做一次 CPU im2col（640 图实测约 85 ms/epoch），而 GPU backward 成功时不消费该缓存。改为一律清空，只有真正回退 CPU backward 时才由 `sync_cpu_backward_cache_from_gpu` 下载重建。
 
 `ensure_params_on_gpu(layout, dtype)` 按 `gamma` 式版本判脏：版本、尺寸、布局、存储精度都未变时零重传；optimizer step 触发 `Parameter::version` 递增后下一前向重传一次。dtype 跟链路精度（fp16 轨缓存 packed half，主权重仍 fp32）。权重被绕过 `Parameter::dec_inplace` 直接改写后必须调 `invalidate_gpu_param_cache()`。
@@ -463,6 +464,37 @@ DX12 主战场的判定仍留 T5。
 
 **观测面**：`core::get_intraop_op_stats(core::intraop_op_kind::conv2d)`
 → `parallel_calls / fallback_calls / fallback_in_pool / peak_blocks`。
+
+### 5.8 T9：1x1 反向直达 GEMM 与 dW-db 融合（2026-12-20）
+
+**开关表**（每调用读 `getenv`，同进程可切；缺省开、仅精确 `"0"` 关）：
+
+| 开关 | 缺省 | 语义 | 回退面 |
+|---|---|---|---|
+| `MYLIB_V3_CONV_BWD_1X1_DX` | 1（开） | `k=1,S=1,P=0` 且 `IC>=32` 的 dX 走 `k_conv2d_backward_input_gemm_1x1_hlsl`：直接以 dy 为右矩阵，免 `col_dy` 物化（省一次 col dispatch 与 `OC*B*H*W` 缓冲）；单 dispatch 覆盖全部 N。N 维工作组分块超设备 `max_compute_work_group_count[1]` 时自动回退 col+GEMM | `=0` 回退既有 `col_dy` + `k_conv2d_backward_input_gemm_hlsl`；`IC<32`、非 1x1（`k!=1` 或 `S!=1` 或 `P!=0`）仍走原路径 |
+| `MYLIB_V3_CONV_BWD_1X1_DW` | 1（开） | `k=1` 的 dW 绕过 `OC*IC*K*K>=1024` 规模门槛，走 T2 的 32x32 分块 GEMM + 空间 split-K + reduce（即 `dW=dy^T·x` 直达乘，无单独 im2col 缓冲，GEMM 核内联读取 dy/x）。非 1x1 卷积继续守原 `OC*IC*K*K>=1024` 门槛（保留 T2 的负结果保护） | `=0` 回退既有 `WN=OC*KK<=1024` 走 256 线程组归约、否则逐元素核；注意 `use_dw_gemm` 决定后续 db 融合是否可用 |
+| `MYLIB_V3_CONV_BWD_DWDB_FUSE` | 1（开） | dW GEMM 链顺带产出 db：GEMM 核在 A 块（dy）载入时按 split 累加行和，splits==1 直写 db；splits>1 写 db partial 后由 reduce 核同一次 dispatch 收口 dW 与 db。省去 Step 3 独立 db dispatch | `=0` 回退既有 fp32 256 线程组归约 db 核（`MYLIB_V3_CONV_BWD_PARALLEL` 路径）；仅 `use_dw_gemm` 路径参与融合 |
+
+**门槛条件与 1x1 现状（源码级）**：
+- dX 门槛：`use_gemm_bwd && IC>=32`，`use_gemm_bwd = fp32 && DX12 && MYLIB_V3_CONV_BWD_GEMM`。T9 增加 `k==1 && S==1 && P==0 && conv_bwd_1x1_dx_enabled()` 与工作组分块上限检查；不满足即走既有 `col_dy + GEMM` 或旧逐元素核。
+- dW 门槛：`use_dw_gemm = use_gemm_bwd && (OC*KK >= 1024 || (k==1 && conv_bwd_1x1_dw_enabled()))`。`OC*KK` 即 `OC*IC*K*K`。yolov8n/nc=1 的 cls 尾卷积为 `64->1, k=1`（`OC*IC*K*K=64<1024`，方案原文示例 160 同样 `<1024`），故此前走 `WN<=1024` 组归约核；reg 尾为 `64->64, k=1`（4096>=1024）已走 GEMM。开启后 cls 尾进入 GEMM+reduce；与 `DWDB_FUSE=1` 组合时 db 一并收口，dispatch 数与原「组归约 dW + 独立 db」持平（均为 2 次），但 GPU 计算/访存改走分块 GEMM。
+- 1x1 dX 的 K 维是 `oc`，累加序（`kk` 步长 8、块内 k 升序）与 col+GEMM 完全相同，且 col 对 1x1 只是按 `(oc,b,hw)` 重排 dy，因此数值逐位等价（只改访存来源）。T9 阶段 C 融合加同理逐位等价。
+
+**归因读数（T9 实现轮，2026-12-20）**：
+- 同进程 batch8 `--epochs 3`（最终默认构型 = 前三个 conv 开关开、检测头阶段 C 开关关）dispatch_total=2916/3 轮=972/epoch；四开关全 `0` 为 3165/3=1055/epoch（与 T8 基线一致）⇒ **默认构型 −83 dispatch/epoch**（dX 直达 −24、dW-db 融合 −62，另有 DW/FUSE 交互 +3；ADD 开关若开再 −2）。单开关 dispatch 增量实测（其余开）：`1X1_DX=0` +24、`1X1_DW=0` 0、`DWDB_FUSE=0` +62、`DH_BWD_ADD_FUSED=0` +2（均为每 epoch）。
+- batch8 同窗 epoch 配对 A/B（`--arms batch --epochs 13 --ab-env NAME`，epoch0 丢弃，n_each=6；Turbo，无并行构建）：
+  - 最终构建（检测头 ADD 缺省 0）三开关组（DX,DW,FUSE）：off 116.938 / on 114.419 ms/图（−2.2%；窗口 CPU perf 152–164%）；
+  - 四开关组（含 ADD=1）：off 122.861 / on 119.610 ms/图（−2.6%）；
+  - `1X1_DX`：off 124.562 / on 123.325（−1.0%）；`1X1_DW`：off 125.007 / on 123.030（−1.6%）；`DWDB_FUSE`：off 125.843 / on 120.961（−3.9%）；`DH_BWD_ADD_FUSED`：off 124.304 / on 124.471（+0.13%，噪声）。
+  - 另一窗：DX off 112.254 / on 112.347（+0.08%）、DW off 206.240 / on 203.120（−1.5%）、FUSE off 226.541 / on 217.286（−4.1%）、ADD off 205.364 / on 204.161（−0.6%，该窗受硬件 perf 回落影响，取同窗相对）。
+- 干净默认 batch8（最终默认构型；Turbo；epoch0 丢弃后每进程 epoch1–4 中位）：有效主窗（CPU perf 162.1/164.6/165.1%）3 次 = 110.531 / 109.849 / 109.963 ms/图 → 中位 **109.963 ms/图**（≤115 D1、≤125 C1）。另两窗（perf 150–177%）中位 119.156、118.435；perf 80–101% 窗 239–263 ms/图判 INVALID。
+- 数值对拍：`test_v3_train_gpu::t9_conv_bwd_env_parity`（同一 yolov8n 计划、权重、输入、dPred，四开关全开 vs 全关，192 个参数张量）max_abs≈1.9e-7、max_rel≈1.2e-6（既有 GPU 跨设备容差内）；`test_v3_batch_parity` 3/3、`test_gpu_conv2d` 4/4、`test_gpu_conv2d_gemm` 7/7、`test_gpu_parity_ops` ALL PASSED、`test_gpu_parity_fp16`/`fallback` ALL PASSED。dX 直达与阶段 C 融合加逐位等价；dW 1x1 与 db 融合改变浮点结合序（split 间与块内 lx 序），多 epoch loss 轨迹会与全关路径确定性偏移（属于 T2 已接受的同类口径）。
+
+**风险与回退**：
+- 新路径只在 `fp32 && DX12` 生效；fp16/GL 全部走既有内核，未引入新变体。
+- dW GEMM 的 db 行和复用 `sA` 共享内存并在 K 循环后做组内树形合并；`db_mode=0` 时该段不执行，回退路径保持原 db 核。
+- 4 个开关全部 `=0` 时 dispatch 计数与 T8 基线一致（1055/epoch），可整体或逐项回退。
+- 1x1 dX 绑定 `W[OC][IC]` 原生布局，若未来权重布局改变需同步复核；当前由 `ensure_params_on_gpu` 固定为 image 布局 `[OC][IC][K][K]`。
 
 ## 6. 完整示例
 

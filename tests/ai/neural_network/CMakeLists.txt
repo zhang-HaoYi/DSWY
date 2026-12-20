@@ -3671,3 +3671,28 @@ if(TARGET mylib_rhi_vulkan)
 endif()
 add_test(NAME test_validation_metrics COMMAND test_validation_metrics)
 set_tests_properties(test_validation_metrics PROPERTIES TIMEOUT 300)
+
+# ==============================================================================
+# V3 T13：训练 fp16 路线 A（存储 fp16 + 计算 fp32）——末尾纯追加。
+#   精度 scope 嵌套 / CPU autocast no-op 逐位一致 / DX12 路线 A 钉住 + 对拍 /
+#   GradScaler 增长与丢步。DX12 不可用的用例打印 skip 行（不依赖外部数据集）。
+# 配方照 test_v3_train_gpu 块：WHOLE_ARCHIVE opengl/dx12 + vulkan if target。
+# ==============================================================================
+mylib_add_executable(
+    NAME test_v3_train_fp16
+    SOURCES v3/test_v3_train_fp16.cpp
+    DEPENDS ai_neural_network_v3_train ai_neural_network_v3 ai_neural_network debug_test
+)
+target_link_libraries(test_v3_train_fp16 PRIVATE
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
+)
+if(WIN32)
+    target_link_libraries(test_v3_train_fp16 PRIVATE
+        $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
+    )
+endif()
+if(TARGET mylib_rhi_vulkan)
+    target_link_libraries(test_v3_train_fp16 PRIVATE mylib_rhi_vulkan)
+endif()
+add_test(NAME test_v3_train_fp16 COMMAND test_v3_train_fp16)
+set_tests_properties(test_v3_train_fp16 PROPERTIES TIMEOUT 600)

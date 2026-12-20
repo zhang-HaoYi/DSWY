@@ -110,156 +110,156 @@ std::string debug_test_to_string(const T& value) {
 } // namespace debug::test
 
 // ── 通用比较宏实现 ──
-#define _debug_test_record_expect(result)                                       \
+#define DEBUG_TEST_RECORD_EXPECT(result)                                       \
     do {                                                                        \
         if (!(result).success) {                                                \
             ::debug::test::record_failure(result);                              \
         }                                                                       \
     } while (false)
 
-#define _debug_test_record_assert(result)                                       \
+#define DEBUG_TEST_RECORD_ASSERT(result)                                       \
     do {                                                                        \
         if (!(result).success) {                                                \
             ::debug::test::record_fatal_failure(result);                        \
         }                                                                       \
     } while (false)
 
-#define _debug_expect_binary(op, a, b)                                          \
+#define DEBUG_EXPECT_BINARY(op, a, b)                                          \
     do {                                                                        \
-        const auto& _debug_a = (a);                                             \
-        const auto& _debug_b = (b);                                             \
-        auto _debug_res = ::debug::test::expect_##op##_impl(                    \
+        const auto& debug_a = (a);                                             \
+        const auto& debug_b = (b);                                             \
+        auto debug_res = ::debug::test::expect_##op##_impl(                    \
             #a, #b,                                                             \
-            ::debug::test::debug_test_to_string(_debug_a),                      \
-            ::debug::test::debug_test_to_string(_debug_b),                      \
+            ::debug::test::debug_test_to_string(debug_a),                      \
+            ::debug::test::debug_test_to_string(debug_b),                      \
             __FILE__, __LINE__);                                                \
-        _debug_test_record_expect(_debug_res);                                  \
+        DEBUG_TEST_RECORD_EXPECT(debug_res);                                  \
     } while (false)
 
-#define _debug_assert_binary(op, a, b)                                          \
+#define DEBUG_ASSERT_BINARY(op, a, b)                                          \
     do {                                                                        \
-        const auto& _debug_a = (a);                                             \
-        const auto& _debug_b = (b);                                             \
-        auto _debug_res = ::debug::test::expect_##op##_impl(                    \
+        const auto& debug_a = (a);                                             \
+        const auto& debug_b = (b);                                             \
+        auto debug_res = ::debug::test::expect_##op##_impl(                    \
             #a, #b,                                                             \
-            ::debug::test::debug_test_to_string(_debug_a),                      \
-            ::debug::test::debug_test_to_string(_debug_b),                      \
+            ::debug::test::debug_test_to_string(debug_a),                      \
+            ::debug::test::debug_test_to_string(debug_b),                      \
             __FILE__, __LINE__);                                                \
-        _debug_test_record_assert(_debug_res);                                  \
+        DEBUG_TEST_RECORD_ASSERT(debug_res);                                  \
     } while (false)
 
 // ── 布尔断言 ──
 #define DEBUG_EXPECT_TRUE(cond)                                                 \
     do {                                                                        \
-        auto _debug_res = ::debug::test::expect_true_impl(                      \
+        auto debug_res = ::debug::test::expect_true_impl(                      \
             #cond, static_cast<bool>(cond), __FILE__, __LINE__);                \
-        _debug_test_record_expect(_debug_res);                                  \
+        DEBUG_TEST_RECORD_EXPECT(debug_res);                                  \
     } while (false)
 
 #define DEBUG_ASSERT_TRUE(cond)                                                 \
     do {                                                                        \
-        auto _debug_res = ::debug::test::expect_true_impl(                      \
+        auto debug_res = ::debug::test::expect_true_impl(                      \
             #cond, static_cast<bool>(cond), __FILE__, __LINE__);                \
-        _debug_test_record_assert(_debug_res);                                  \
+        DEBUG_TEST_RECORD_ASSERT(debug_res);                                  \
     } while (false)
 
 #define DEBUG_EXPECT_FALSE(cond)                                                \
     do {                                                                        \
-        auto _debug_res = ::debug::test::expect_false_impl(                     \
+        auto debug_res = ::debug::test::expect_false_impl(                     \
             #cond, static_cast<bool>(cond), __FILE__, __LINE__);                \
-        _debug_test_record_expect(_debug_res);                                  \
+        DEBUG_TEST_RECORD_EXPECT(debug_res);                                  \
     } while (false)
 
 #define DEBUG_ASSERT_FALSE(cond)                                                \
     do {                                                                        \
-        auto _debug_res = ::debug::test::expect_false_impl(                     \
+        auto debug_res = ::debug::test::expect_false_impl(                     \
             #cond, static_cast<bool>(cond), __FILE__, __LINE__);                \
-        _debug_test_record_assert(_debug_res);                                  \
+        DEBUG_TEST_RECORD_ASSERT(debug_res);                                  \
     } while (false)
 
 // ── 比较断言 ──
-#define DEBUG_EXPECT_EQ(a, b) _debug_expect_binary(eq, a, b)
-#define DEBUG_EXPECT_NE(a, b) _debug_expect_binary(ne, a, b)
-#define DEBUG_EXPECT_LT(a, b) _debug_expect_binary(lt, a, b)
-#define DEBUG_EXPECT_LE(a, b) _debug_expect_binary(le, a, b)
-#define DEBUG_EXPECT_GT(a, b) _debug_expect_binary(gt, a, b)
-#define DEBUG_EXPECT_GE(a, b) _debug_expect_binary(ge, a, b)
+#define DEBUG_EXPECT_EQ(a, b) DEBUG_EXPECT_BINARY(eq, a, b)
+#define DEBUG_EXPECT_NE(a, b) DEBUG_EXPECT_BINARY(ne, a, b)
+#define DEBUG_EXPECT_LT(a, b) DEBUG_EXPECT_BINARY(lt, a, b)
+#define DEBUG_EXPECT_LE(a, b) DEBUG_EXPECT_BINARY(le, a, b)
+#define DEBUG_EXPECT_GT(a, b) DEBUG_EXPECT_BINARY(gt, a, b)
+#define DEBUG_EXPECT_GE(a, b) DEBUG_EXPECT_BINARY(ge, a, b)
 
-#define DEBUG_ASSERT_EQ(a, b) _debug_assert_binary(eq, a, b)
-#define DEBUG_ASSERT_NE(a, b) _debug_assert_binary(ne, a, b)
-#define DEBUG_ASSERT_LT(a, b) _debug_assert_binary(lt, a, b)
-#define DEBUG_ASSERT_LE(a, b) _debug_assert_binary(le, a, b)
-#define DEBUG_ASSERT_GT(a, b) _debug_assert_binary(gt, a, b)
-#define DEBUG_ASSERT_GE(a, b) _debug_assert_binary(ge, a, b)
+#define DEBUG_ASSERT_EQ(a, b) DEBUG_ASSERT_BINARY(eq, a, b)
+#define DEBUG_ASSERT_NE(a, b) DEBUG_ASSERT_BINARY(ne, a, b)
+#define DEBUG_ASSERT_LT(a, b) DEBUG_ASSERT_BINARY(lt, a, b)
+#define DEBUG_ASSERT_LE(a, b) DEBUG_ASSERT_BINARY(le, a, b)
+#define DEBUG_ASSERT_GT(a, b) DEBUG_ASSERT_BINARY(gt, a, b)
+#define DEBUG_ASSERT_GE(a, b) DEBUG_ASSERT_BINARY(ge, a, b)
 
 // ── 字符串断言 ──
 #define DEBUG_EXPECT_STREQ(a, b)                                                \
     do {                                                                        \
-        auto _debug_res = ::debug::test::expect_str_eq_impl(                    \
+        auto debug_res = ::debug::test::expect_str_eq_impl(                    \
             #a, #b, (a), (b), __FILE__, __LINE__);                              \
-        _debug_test_record_expect(_debug_res);                                  \
+        DEBUG_TEST_RECORD_EXPECT(debug_res);                                  \
     } while (false)
 
 #define DEBUG_ASSERT_STREQ(a, b)                                                \
     do {                                                                        \
-        auto _debug_res = ::debug::test::expect_str_eq_impl(                    \
+        auto debug_res = ::debug::test::expect_str_eq_impl(                    \
             #a, #b, (a), (b), __FILE__, __LINE__);                              \
-        _debug_test_record_assert(_debug_res);                                  \
+        DEBUG_TEST_RECORD_ASSERT(debug_res);                                  \
     } while (false)
 
 #define DEBUG_EXPECT_STRNE(a, b)                                                \
     do {                                                                        \
-        auto _debug_res = ::debug::test::expect_str_ne_impl(                    \
+        auto debug_res = ::debug::test::expect_str_ne_impl(                    \
             #a, #b, (a), (b), __FILE__, __LINE__);                              \
-        _debug_test_record_expect(_debug_res);                                  \
+        DEBUG_TEST_RECORD_EXPECT(debug_res);                                  \
     } while (false)
 
 #define DEBUG_ASSERT_STRNE(a, b)                                                \
     do {                                                                        \
-        auto _debug_res = ::debug::test::expect_str_ne_impl(                    \
+        auto debug_res = ::debug::test::expect_str_ne_impl(                    \
             #a, #b, (a), (b), __FILE__, __LINE__);                              \
-        _debug_test_record_assert(_debug_res);                                  \
+        DEBUG_TEST_RECORD_ASSERT(debug_res);                                  \
     } while (false)
 
 // ── 浮点断言 ──
 #define DEBUG_EXPECT_FLOAT_EQ(a, b, eps)                                        \
     do {                                                                        \
-        auto _debug_res = ::debug::test::expect_float_eq_impl(                  \
+        auto debug_res = ::debug::test::expect_float_eq_impl(                  \
             #a, #b, static_cast<double>(a), static_cast<double>(b),             \
             static_cast<double>(eps), __FILE__, __LINE__);                      \
-        _debug_test_record_expect(_debug_res);                                  \
+        DEBUG_TEST_RECORD_EXPECT(debug_res);                                  \
     } while (false)
 
 #define DEBUG_ASSERT_FLOAT_EQ(a, b, eps)                                        \
     do {                                                                        \
-        auto _debug_res = ::debug::test::expect_float_eq_impl(                  \
+        auto debug_res = ::debug::test::expect_float_eq_impl(                  \
             #a, #b, static_cast<double>(a), static_cast<double>(b),             \
             static_cast<double>(eps), __FILE__, __LINE__);                      \
-        _debug_test_record_assert(_debug_res);                                  \
+        DEBUG_TEST_RECORD_ASSERT(debug_res);                                  \
     } while (false)
 
 // ── 异常断言 ──
 #define DEBUG_EXPECT_THROW(stmt, ex_type)                                       \
     do {                                                                        \
-        auto _debug_lambda = []() { stmt; };                                   \
-        auto _debug_res = ::debug::test::expect_throw_impl(                     \
-            +_debug_lambda, #stmt, #ex_type, __FILE__, __LINE__);               \
-        _debug_test_record_expect(_debug_res);                                  \
+        auto debug_lambda = []() { stmt; };                                   \
+        auto debug_res = ::debug::test::expect_throw_impl(                     \
+            +debug_lambda, #stmt, #ex_type, __FILE__, __LINE__);               \
+        DEBUG_TEST_RECORD_EXPECT(debug_res);                                  \
     } while (false)
 
 #define DEBUG_EXPECT_NO_THROW(stmt)                                             \
     do {                                                                        \
-        auto _debug_lambda = []() { stmt; };                                   \
-        auto _debug_res = ::debug::test::expect_no_throw_impl(                  \
-            +_debug_lambda, #stmt, __FILE__, __LINE__);                         \
-        _debug_test_record_expect(_debug_res);                                  \
+        auto debug_lambda = []() { stmt; };                                   \
+        auto debug_res = ::debug::test::expect_no_throw_impl(                  \
+            +debug_lambda, #stmt, __FILE__, __LINE__);                         \
+        DEBUG_TEST_RECORD_EXPECT(debug_res);                                  \
     } while (false)
 
 // ── 死亡测试 ──
 #define DEBUG_EXPECT_DEATH(stmt, msg)                                           \
     do {                                                                        \
-        auto _debug_lambda = []() { stmt; };                                   \
-        auto _debug_res = ::debug::test::expect_death_impl(                     \
-            +_debug_lambda, #stmt, msg, __FILE__, __LINE__);                    \
-        _debug_test_record_expect(_debug_res);                                  \
+        auto debug_lambda = []() { stmt; };                                   \
+        auto debug_res = ::debug::test::expect_death_impl(                     \
+            +debug_lambda, #stmt, msg, __FILE__, __LINE__);                    \
+        DEBUG_TEST_RECORD_EXPECT(debug_res);                                  \
     } while (false)

@@ -65,12 +65,12 @@ test_fixture.h
         void test_body() override;                                              \
     };                                                                          \
     namespace {                                                                 \
-        ::debug::test::test_case* _debug_factory_##fixture##_##name() {         \
+        ::debug::test::test_case* debug_test_factory_##fixture##_##name() {         \
             return new fixture##_##name##_fixture_test();                       \
         }                                                                       \
-        static bool _debug_reg_##fixture##_##name = []() {                      \
+        static bool g_test_reg_##fixture##_##name = []() {                      \
             ::debug::test::test_registry::instance().register_test(             \
-                #fixture, #name, &_debug_factory_##fixture##_##name);           \
+                #fixture, #name, &debug_test_factory_##fixture##_##name);           \
             return true;                                                        \
         }();                                                                    \
     }                                                                           \
@@ -80,8 +80,8 @@ test_fixture.h
 | 产物 | 命名 | 说明 |
 |---|---|---|
 | 用例类 | `fixture_name_fixture_test` | 继承 `fixture` 而非 `test_case`，多一层继承 |
-| 工厂函数 | `_debug_factory_fixture_name`（匿名命名空间） | 返回 `new fixture_name_fixture_test()` |
-| 注册变量 | `_debug_reg_fixture_name` | 静态初始化时注册 |
+| 工厂函数 | `debug_test_factory_fixture_name`（匿名命名空间） | 返回 `new fixture_name_fixture_test()` |
+| 注册变量 | `g_test_reg_fixture_name` | 静态初始化时注册 |
 | 注册的套件名 | `#fixture` 字符串 | 即夹具类名，不是用例类名 |
 | 宏尾 | `void fixture_name_fixture_test::test_body()` | 宏后直接接用例体的 `{ ... }` |
 

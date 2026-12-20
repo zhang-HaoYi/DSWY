@@ -728,5 +728,6 @@ build\tests\Release\neural_network\t10_3_gpu_exec.exe [onnx|json|both|keys|syn|f
    测试：`test_v3_batch_parity`（RHI 批化 GPU vs 逐样本，loss |diff|=0、梯度 max_abs=1.86e-4；
    RHI 批化 vs CPU 批化跨设备容差）、`test_v3_train_gpu`（`rhi_batch_allowed`：fwd_gpu=37、
    fwd_batch_cpu=0、bwd_gpu=32+5、bwd_batch_cpu=0）等 14 项全绿（实现轮与质量轮独立复跑；明细见 train.md §13.19）。
+8. **训练 fp16 路线 A（T13，2026-12-20）**：`TrainOptions.autocast` 显式开启后，`Trainer` 在 `set_device` 前建立整 run `compute::precision_scope`，并钉 `rhi::fp16_legacy_fp32=true`（与推理 `GpuExecSession` track="A" 同义，避免 DXC native `_fp16_native`/路线 B 被选中）；析构恢复进入前状态，不改变 v1/推理既有行为。GPU 激活与梯度缓冲走 fp16 存储（`upload_grad` 按 `active_dtype()` 分配），计算核仍为路线 A（fp32 算）；主权重/优化器状态/BN 统计/loss 仍 fp32。GPU 梯度上传/累加/下载边界按 GpuTensor dtype 自动转换，`SKIPPED` 丢步由 GradScaler 在 step 前处理。实测（train.md §13.23）：干净 batch8 fp32 3 次中位 121.883、fp16 341.942 ms/图（2.81× 慢，现有 fp32-only 快路回退旧核）；`skipped_steps=0`、`loss_scale=65536`、`fwd_gpu=37 bwd_gpu=32+5`、0 CPU 回退。CPU/非 DX12 下 autocast no-op/拒绝；T13 只做路线 A，E1 ≤100 未达，native half 与 fp16 快路属 T14。
 
 

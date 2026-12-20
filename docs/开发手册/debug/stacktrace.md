@@ -82,13 +82,13 @@ public:
     std::string to_string() const;
     void print() const;
 private:
-    std::vector<stack_frame> m_frames;
+    std::vector<stack_frame> frames_;
 };
 ```
 
 | 成员 | 说明 |
 |---|---|
-| `m_frames` | 构造时由 `capture_stack_frames` 填充的地址列表 |
+| `frames_` | 构造时由 `capture_stack_frames` 填充的地址列表 |
 
 ## 4. API 参考
 
@@ -105,7 +105,7 @@ const std::vector<stack_frame>& frames() const noexcept;
 | `max_frames` | 最大捕获帧数，平台上限见 §5.2 |
 | `frames()` | 返回内部帧列表的常引用，只含 `address`（见 §3.1） |
 
-处理流程（构造函数，与实现一致）：调用 `capture_stack_frames(m_frames, skip_frames, max_frames)`，其余字段不动。
+处理流程（构造函数，与实现一致）：调用 `capture_stack_frames(frames_, skip_frames, max_frames)`，其余字段不动。
 
 ### 4.2 格式化与打印
 
@@ -171,7 +171,7 @@ void crash_safe_vprintf(const char* fmt, ...);
 | 构建模式 | 捕获行为 |
 |---|---|
 | 未定义 `NDEBUG`（Debug） | 真实捕获 |
-| 定义 `NDEBUG`（Release） | 空实现，`m_frames` 清空，`to_string()` 返回空串，`print()` 无输出 |
+| 定义 `NDEBUG`（Release） | 空实现，`frames_` 清空，`to_string()` 返回空串，`print()` 无输出 |
 
 ### 5.3 并发与内存
 

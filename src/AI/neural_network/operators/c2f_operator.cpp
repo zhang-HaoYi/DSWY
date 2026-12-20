@@ -22,11 +22,16 @@
 #include "AI/neural_network/compute/compute_context.h"
 // 静默回退可见化（spec S7）：C2f 的 CPU 回退发生在**算子内部**，DAG 层观察不到 ⇒ 在此埋点
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
+// T8：融合拆分核 + sanitize 全零缓冲批内清零核
+#include "AI/neural_network/gpu/shaders/channel_slice_shader.h"
+#include "AI/neural_network/gpu/shaders/fill_zero_shader.h"
+#include "AI/neural_network/gpu/shaders/fp16_select.h"
 
 #include <algorithm>
 #include <any>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -97,6 +102,94 @@ struct C2fProfTimer {
             std::chrono::steady_clock::now() - t0).count();
     }
 };
+
+// ==============================================================================
+// T8：c2f 反向减分配 A/B 开关（MYLIB_V3_C2F_BWD_* 系列）
+//
+// 纪律仿 conv2d_operator.cpp:42-67（MYLIB_V3_CONV_BWD_GEMM 等）：
+// - **每调用读 getenv**（不缓存 static）⇒ 同进程可切，`bench_train_perf --ab-env`
+//   的奇偶配对 A/B 才有效；
+// - 只认**精确** "0"/"1"：缺省（未设）与拼写错误值一律走缺省档，不静默换档到别的档位；
+// - 极性：①②③ 为「缺省开、"0" 关」（与 conv_bwd_gemm 同型）；④ SANITIZE 为「缺省关、
+//   "1" 开」——其收益只在首建（每 C2fOperator 实例一次、落在 bench epoch0 预热轮），
+//   batch8 门协议（丢弃 epoch0）无法证明缺省开不劣 ⇒ 按 D1「中间态优先」保持旧路径为
+//   缺省，需显式 "1" 开启（见修复轮检查点与 c2f_operator.md §5.5）。
+// ==============================================================================
+
+// T8-①：grad_f/grad_cv1 拆分/合并目标缓冲跨调用驻留复用（消除每节点 (n+2)+1 次
+// allocate_gpu_tensor）。只改「分配来源」，split/merge 的 dispatch 与数值逐位不变。
+inline bool c2f_bwd_resident_enabled() {
+    const char* e = std::getenv("MYLIB_V3_C2F_BWD_RESIDENT");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
+
+// T8-②：add 累加 in-place（结果写回 grad_f 槽本身，dst==src），消除 2n 次新缓冲分配。
+// shader 逐元素同索引读写（线程 i 只碰下标 i）⇒ dst==a 位级等价于出点分配版。
+inline bool c2f_bwd_add_inplace_enabled() {
+    const char* e = std::getenv("MYLIB_V3_C2F_BWD_ADD_INPLACE");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
+
+// T8-③：拆分/合并结果缓冲固定复用（split 的 n+2 个目标 + merge 的 grad_cv1 固定槽，
+// 与 ① 同槽但独立开关：① 管「跨调用驻留」，③ 管「本调用内固定槽不换缓冲」）。
+inline bool c2f_bwd_slice_fixed_enabled() {
+    const char* e = std::getenv("MYLIB_V3_C2F_BWD_SLICE_FIXED");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
+
+// T8-④：全零缓冲首建改批内清零核（不关批、不上传）。仅精确 "1" 开启；缺省关 = 原 T-P2
+// 关批上传路径（见上方极性说明）。
+inline bool c2f_bwd_sanitize_enabled() {
+    const char* e = std::getenv("MYLIB_V3_C2F_BWD_SANITIZE");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
+// T8 归因探针（MYLIB_C2F_BWD_TRACE，缺省关）：GPU 反向按阶段切分打点到 stderr。
+//   =1：每阶段末**关批同步一次**（sanitize 首建同法）⇒ 该阶段 wall = 录制 + 本阶段
+//        GPU 执行 + 一次批尾同步；
+//   =2：不同步 ⇒ 该阶段 wall 纯 CPU 录制（GPU 执行统一发生在节点收口）。
+// 两档差值 = 本阶段 GPU 执行 + 同步开销。未设/其他值 = 零行为变化。
+inline int c2f_bwd_trace_mode() {
+    const char* v = std::getenv("MYLIB_C2F_BWD_TRACE");
+    if (v == nullptr || v[1] != '\0') return 0;
+    if (v[0] == '1') return 1;
+    if (v[0] == '2') return 2;
+    return 0;
+}
+
+// T8-④ 辅助：把已分配的 GPU 存储缓冲**就地清零**（批内计算段 dispatch，不关批、不上传）。
+// 用于 sanitize 全零加数首建，替代 T-P2 的「关批 → host 上传 → 开批」同步路径。
+// 返回 true = 已清零；false = 失败（调用方回退原关批上传路径，行为与改前一致）。
+// 屏障安全性：本 dispatch 绑定该缓冲 ⇒ 记录进 dirty 集；随后 sanitize 的读 dispatch
+// 命中 dirty 才插 UAV barrier（compute_shader.h record_batch_dispatch 缩窄逻辑），
+// 批内写→读顺序有保证；批尾 submit_and_wait 后内容持久，后续批次只读不写。
+inline bool c2f_fill_zero_gpu(compute::compute_context& ctx, gpu::GpuTensor& t) {
+    if (!t.has_gpu_buffer() || t.size_bytes() == 0) return false;
+    auto* disp = ctx.dispatcher();
+    if (!disp) return false;
+    const size_t bytes = t.size_bytes();
+    const size_t words = (bytes + 3) / 4;  // 按 32 位字清零（fp32 与 fp16 打包均被覆盖）
+    rhi::compute_shader_config cfg;
+    {
+        // 清零核与存储精度无关（0 的位型在 fp32/fp16 下都是 0）⇒ 四个变体同源；
+        // name 仍按 dtype 轴由 pick_shader 加后缀，避免与别的核共名错命中缓存。
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_fill_zero_glsl, gpu::shaders::k_fill_zero_glsl,
+            gpu::shaders::k_fill_zero_hlsl, gpu::shaders::k_fill_zero_hlsl,
+            "c2f_fill_zero", ctx.backend() == rhi::backend_type::directx12, t.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    cfg.push_constants = {static_cast<uint32_t>(words), 0, 0, 0};
+    std::vector<rhi::descriptor_binding> bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0}};
+    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) return false;
+    disp->bind_buffer(0, &t.buffer(), rhi::descriptor_type::storage_buffer);
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(words), 1, 1);
+    return dr.success;
+}
 
 } // anonymous namespace
 
@@ -1078,7 +1171,13 @@ mylib::result<gpu::GpuTensor> C2fOperator::sanitize_grad_gpu(const gpu::GpuTenso
                 "C2f GPU 反向: sanitize 全零缓冲分配失败: " + ctx.last_error());
         }
         gpu_sanitize_zero_.set_host(std::vector<float>(n, 0.0f), g.layout());
-        {
+        // T8-④（MYLIB_V3_C2F_BWD_SANITIZE=1）：批内清零核就地初始化，**不关批、不上传**
+        // —— 消除首建（或尺寸/精度变化）那次 end_batch_submit 同步。失败即回退下方原路径。
+        bool zero_ok = false;
+        if (c2f_bwd_sanitize_enabled()) {
+            zero_ok = c2f_fill_zero_gpu(ctx, gpu_sanitize_zero_);
+        }
+        if (!zero_ok) {
             // T-P2：全零加数首建（或尺寸变化）时关批再传，避免 batch_io_up（c2f_sanitize_zero）
             auto* disp = ctx.dispatcher();
             const bool was_batching = disp && disp->is_batching();
@@ -1103,6 +1202,109 @@ mylib::result<gpu::GpuTensor> C2fOperator::sanitize_grad_gpu(const gpu::GpuTenso
             r.error(), "C2f GPU 反向: grad_input sanitize 失败: " + r.message());
     }
     return r;
+}
+
+// ==============================================================================
+// T8-③ 融合拆分（MYLIB_V3_C2F_BWD_SLICE_FIXED）：grad_cat 的 (n+2) 段一次 dispatch
+// 写入各自目标，替代 (n+2) 次 slice_op_->copy_into_gpu：
+//   seg0        → dst_cv1 的前半 [0, h)（通道步长 2h、基址 0）
+//   seg i (i≥1) → grad_f[i]（通道步长 h、基址 0）
+// 读写映射与逐段 copy_into_gpu **逐位一致**（纯拷贝、只写本段、区间外不碰）。
+// 门控（调用方已检）：count=(n+2)∈[2,8]、fp32；任一前置/调度失败 ⇒ 返回 failure，
+// 由调用方回退逐段原路径（该路径会重写全部段，覆盖融合尝试可能已写出的部分）。
+// ==============================================================================
+mylib::result<void> C2fOperator::split_grad_cat_fused(
+    const gpu::GpuTensor& src, gpu::GpuTensor& dst_cv1,
+    std::vector<gpu::GpuTensor>& grad_f, size_t B, size_t h, size_t HW, size_t count) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::unavailable, "C2f 融合拆分: GPU 上下文不可用");
+    }
+    if (count < 2 || count > 8 || B == 0 || h == 0 || HW == 0) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument,
+            "C2f 融合拆分: 参数越界（count 需在 [2,8]，B/h/HW 非 0）");
+    }
+    if (src.dtype() != gpu::GpuDType::fp32) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, "C2f 融合拆分: 仅支持 fp32 存储");
+    }
+    if (!src.has_gpu_buffer() || src.element_count() != B * count * h * HW) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, "C2f 融合拆分: src 缓冲与形状不自洽");
+    }
+    if (!dst_cv1.has_gpu_buffer() || dst_cv1.element_count() != B * 2 * h * HW
+        || dst_cv1.dtype() != src.dtype()) {
+        return mylib::result<void>::failure(
+            mylib::error_code::invalid_argument, "C2f 融合拆分: grad_cv1 目标缓冲不自洽");
+    }
+    for (size_t i = 1; i < count; ++i) {
+        if (i >= grad_f.size() || !grad_f[i].has_gpu_buffer()
+            || grad_f[i].element_count() != B * h * HW || grad_f[i].dtype() != src.dtype()) {
+            return mylib::result<void>::failure(
+                mylib::error_code::invalid_argument,
+                "C2f 融合拆分: grad_f[" + std::to_string(i) + "] 目标缓冲不自洽");
+        }
+    }
+
+    const size_t total = count * B * h * HW;
+    auto* disp = ctx.dispatcher();
+    if (!disp) {
+        return mylib::result<void>::failure(
+            mylib::error_code::unavailable, "C2f 融合拆分: 无可用调度器");
+    }
+    rhi::compute_shader_config cfg;
+    {
+        const auto pick = gpu::shaders::pick_shader(
+            gpu::shaders::k_channel_split_fused_glsl,
+            gpu::shaders::k_channel_split_fused_glsl,
+            gpu::shaders::k_channel_split_fused_hlsl,
+            gpu::shaders::k_channel_split_fused_hlsl,
+            "channel_split_fused", ctx.backend() == rhi::backend_type::directx12,
+            src.dtype());
+        cfg.shader_source = pick.source;
+        cfg.name = pick.name;
+    }
+    cfg.entry_point = "main";
+    cfg.local_size_x = 256;
+    // [0]=B [1]=C_src=count*h [2]=HW [3]=count [4]=total [5]=h [6..7]=占位（16B 对齐）
+    cfg.push_constants = {
+        static_cast<uint32_t>(B), static_cast<uint32_t>(count * h),
+        static_cast<uint32_t>(HW), static_cast<uint32_t>(count),
+        static_cast<uint32_t>(total), static_cast<uint32_t>(h), 0, 0};
+
+    // 根签名按 shader 声明的 u0..u8 全量给出（与 concat 的 9 绑定同型）
+    std::vector<rhi::descriptor_binding> bindings;
+    bindings.reserve(9);
+    for (uint32_t i = 0; i <= 8; ++i) {
+        bindings.push_back({i, rhi::descriptor_type::storage_buffer, 1, 0});
+    }
+    if (!disp->set_shader(cfg) || !disp->create_and_bind_descriptor_set(bindings)) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, "C2f 融合拆分: 着色器设置失败");
+    }
+    // src 为 const&：bind_buffer 只借用 shared_ptr 地址做描述符写入与保活快照（同文件内写法）
+    disp->bind_buffer(0, &const_cast<std::shared_ptr<rhi::buffer>&>(src.buffer()),
+                      rhi::descriptor_type::storage_buffer);
+    disp->bind_buffer(1, &dst_cv1.buffer(), rhi::descriptor_type::storage_buffer);
+    for (size_t i = 1; i < count; ++i) {
+        disp->bind_buffer(static_cast<uint32_t>(1 + i), &grad_f[i].buffer(),
+                          rhi::descriptor_type::storage_buffer);
+    }
+    // 未用到的 dst 槽绑 dst_cv1（根签名要求全部绑定；shader 只在 seg<count 时写对应槽，
+    // 未用槽永不写 —— 绑定同一缓冲不产生额外写，屏障脏登记对它是幂等的）
+    for (size_t b = count + 1; b <= 8; ++b) {
+        disp->bind_buffer(static_cast<uint32_t>(b), &dst_cv1.buffer(),
+                          rhi::descriptor_type::storage_buffer);
+    }
+
+    auto dr = disp->dispatch_global(static_cast<uint32_t>(total), 1, 1);
+    if (!dr.success) {
+        return mylib::result<void>::failure(
+            mylib::error_code::internal_error, "C2f 融合拆分: 调度失败: " + dr.error_message);
+    }
+    return mylib::result<void>::success();
 }
 
 mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
@@ -1168,6 +1370,39 @@ mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
         return e;
     };
 
+    // ── T8 归因探针（env MYLIB_C2F_BWD_TRACE=1；缺省关 ⇒ 未设时零行为变化）──
+    // 每阶段末关批同步一次（sanitize 首建的关批同法）⇒ 该阶段 wall = 录制 + 本阶段
+    // GPU 执行，可把 440.72ms 拆到 cv2/split/bottleneck/merge/cv1/sanitize 六段。
+    const int bwd_trace = c2f_bwd_trace_mode();
+    auto* trace_disp = bwd_trace ? ctx.dispatcher() : nullptr;
+    std::chrono::steady_clock::time_point trace_t0{};
+    std::uint64_t trace_d0 = 0;
+    if (bwd_trace) {
+        trace_t0 = std::chrono::steady_clock::now();
+        trace_d0 = trace_disp ? static_cast<std::uint64_t>(trace_disp->dispatch_count()) : 0;
+    }
+    auto trace_mark = [&](const char* phase) {
+        if (!bwd_trace) return;
+        const bool was_batching = trace_disp && trace_disp->is_batching();
+        if (bwd_trace == 1 && was_batching) {
+            trace_disp->end_batch_submit();
+            trace_disp->begin_batch();
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const std::uint64_t d1 =
+            trace_disp ? static_cast<std::uint64_t>(trace_disp->dispatch_count()) : 0;
+        std::fprintf(stderr,
+                     "[c2f-bwd-trace] B=%llu OC=%llu n=%llu sc=%d phase=%s ms=%.3f disp=%llu\n",
+                     static_cast<unsigned long long>(B),
+                     static_cast<unsigned long long>(out_channels_),
+                     static_cast<unsigned long long>(n_), shortcut_ ? 1 : 0, phase,
+                     std::chrono::duration<double, std::milli>(t1 - trace_t0).count(),
+                     static_cast<unsigned long long>(d1 - trace_d0));
+        std::fflush(stderr);
+        trace_t0 = t1;
+        trace_d0 = d1;
+    };
+
     // ── 1. cv2 逆序 backward → grad_cat [B, (n+2)h, H, W] ──
     gpu::GpuTensor g = grad_output.share_buffer();
 
@@ -1200,28 +1435,95 @@ mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
     // grad_cat：通道维 = (n+2)h（'copy_into_gpu' 要求 src 带 4D shape，见下方拆分段）
     const size_t cat_c = (n_ + 2) * h;
     g.set_shape({B, cat_c, H, W});
+    trace_mark("cv2");
+
+    // ── T8 开关（每调用读 getenv；纪律仿 conv2d_operator.cpp:42-67，只认 "0" = 关，
+    //    未设/拼写错误一律缺省档；同进程可切 ⇒ --ab-env 奇偶配对 A/B 有效）──
+    const bool t8_resident = c2f_bwd_resident_enabled();
+    const bool t8_inplace  = c2f_bwd_add_inplace_enabled();
+    const bool t8_fused    = c2f_bwd_slice_fixed_enabled();
+
+    // ── 2-pre. grad_cv1 目标缓冲（融合路径的 seg0 要在拆分期就写它，故提前到拆分前）──
+    // P2：存储随 c2f 入口梯度 g（copy_into_gpu 的 src/dst 守卫同轴）
+    gpu::GpuTensor grad_cv1;
+    {
+        const size_t cv1_elems = B * out_channels_ * HW;
+        if (t8_resident && bwd_grad_cv1_slot_.has_gpu_buffer()
+            && bwd_grad_cv1_slot_.element_count() == cv1_elems
+            && bwd_grad_cv1_slot_.dtype() == g.dtype()
+            && bwd_grad_cv1_slot_.layout() == LayoutKind::image) {
+            grad_cv1 = bwd_grad_cv1_slot_.share_buffer();   // 跨调用驻留复用
+        } else {
+            if (!ctx.allocate_gpu_tensor(grad_cv1, cv1_elems, LayoutKind::image,
+                                         g.dtype())) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    mylib::error_code::internal_error,
+                    "C2f GPU 反向: grad_cv1 分配失败: " + ctx.last_error());
+            }
+            if (t8_resident) bwd_grad_cv1_slot_ = grad_cv1.share_buffer();
+        }
+        grad_cv1.set_shape({B, out_channels_, H, W});
+    }
 
     // ── 2. 拆分 grad_cat 为 (n+2) 份 [B, h, H, W] ──
-    // copy_into_gpu 是**部分写**（区间外保留原值），此处 dst 为新分配缓冲、dst_off=0、
+    // copy_into_gpu 是**部分写**（区间外保留原值），此处 dst 为目标缓冲、dst_off=0、
     // 通道维恰为 h ⇒ 每段都铺满目标通道维，不存在「未覆盖通道保留未定义值」的风险。
     std::vector<gpu::GpuTensor> grad_f(n_ + 2);
-    for (size_t i = 0; i < n_ + 2; ++i) {
-        // P2：grad_f 存储随 c2f 入口梯度 g（与 copy_into_gpu 的 src/dst 守卫同轴）
-        if (!ctx.allocate_gpu_tensor(grad_f[i], B * h * HW, LayoutKind::image,
-                                     g.dtype())) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                mylib::error_code::internal_error,
-                "C2f GPU 反向: grad_f[" + std::to_string(i) + "] 分配失败: " + ctx.last_error());
+    {
+        const size_t felems = B * h * HW;
+        for (size_t i = 0; i < n_ + 2; ++i) {
+            // T8-①：驻留槽复用（形状/元素数/存储精度匹配才复用，否则照旧新分配）
+            if (t8_resident && bwd_grad_f_slots_.size() == n_ + 2
+                && bwd_grad_f_slots_[i].has_gpu_buffer()
+                && bwd_grad_f_slots_[i].element_count() == felems
+                && bwd_grad_f_slots_[i].dtype() == g.dtype()
+                && bwd_grad_f_slots_[i].layout() == LayoutKind::image) {
+                grad_f[i] = bwd_grad_f_slots_[i].share_buffer();
+            } else {
+                // P2：grad_f 存储随 c2f 入口梯度 g（与 copy_into_gpu 的 src/dst 守卫同轴）
+                if (!ctx.allocate_gpu_tensor(grad_f[i], felems, LayoutKind::image,
+                                             g.dtype())) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::internal_error,
+                        "C2f GPU 反向: grad_f[" + std::to_string(i) + "] 分配失败: "
+                        + ctx.last_error());
+                }
+            }
+            grad_f[i].set_shape({B, h, H, W});
         }
-        grad_f[i].set_shape({B, h, H, W});
-        auto w = slice_op_->copy_into_gpu(g, grad_f[i], /*src_off=*/i * h, /*dst_off=*/0,
-                                          /*count=*/h, /*batch=*/B, /*hw=*/HW);
-        if (!w.ok()) {
-            return mylib::result<gpu::GpuTensor>::failure(
-                w.error(), "C2f GPU 反向: grad 拆分第 " + std::to_string(i) + " 段失败: "
-                + w.message());
+        if (t8_resident) {
+            bwd_grad_f_slots_.resize(n_ + 2);
+            for (size_t i = 0; i < n_ + 2; ++i) {
+                bwd_grad_f_slots_[i] = grad_f[i].share_buffer();
+            }
         }
     }
+
+    // T8-③：融合拆分（1 次 dispatch 写全部段，seg0 直落 grad_cv1 前半）。
+    // 门控：开 + count=(n+2)≤8 + fp32（fp16 无融合变体 ⇒ 走回退，行为同改前）。
+    // 任一校验/调度失败 ⇒ 打回退台账并**回退逐段原路径**（该路径会重写全部段，
+    // 覆盖融合尝试可能已写出的部分，结果与「从没试过融合」一致）。
+    bool fused_done = false;
+    if (t8_fused && (n_ + 2) <= 8 && g.dtype() == gpu::GpuDType::fp32) {
+        auto fr = split_grad_cat_fused(g, grad_cv1, grad_f, B, h, HW, n_ + 2);
+        if (fr.ok()) {
+            fused_done = true;
+        } else {
+            diagnostics::note_gpu_fallback("c2f_split_fused", fr.message());
+        }
+    }
+    if (!fused_done) {
+        for (size_t i = 0; i < n_ + 2; ++i) {
+            auto w = slice_op_->copy_into_gpu(g, grad_f[i], /*src_off=*/i * h, /*dst_off=*/0,
+                                              /*count=*/h, /*batch=*/B, /*hw=*/HW);
+            if (!w.ok()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    w.error(), "C2f GPU 反向: grad 拆分第 " + std::to_string(i) + " 段失败: "
+                    + w.message());
+            }
+        }
+    }
+    trace_mark("split");
 
     // ── 3. 逆序 bottleneck（shortcut 恒等分支梯度累加，与 CPU 版同构）──
     // flows = [f0, f1, ..., f_{n+1}]；flows[i+2] = bottleneck[i](flows[i+1]) (+ flows[i+1])
@@ -1263,67 +1565,95 @@ mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
         }
         g_res.set_shape({B, h, H, W});
 
-        // grad_f[i+1] += g_res（`_elementwise_add`：结果缓冲新分配，两输入均只被读）
+        // grad_f[i+1] += g_res（T8-② in-place：结果写回 grad_f[i+1] 槽本身，
+        // 消除每次新缓冲分配；否则走原路径（结果缓冲新分配，两输入均只被读））
         {
-            std::vector<gpu::ComputeInput> add_in = {
-                gpu::ComputeInput::from_gpu(grad_f[ii + 1], LayoutKind::image),
-                gpu::ComputeInput::from_gpu(g_res, LayoutKind::image)
-            };
-            auto r = add_op_->forward_multi_device(add_in);
             const std::string stage = "grad_f[" + std::to_string(ii + 1) + "] 累加 bottleneck 梯度";
-            if (!r.ok()) {
-                return mylib::result<gpu::GpuTensor>::failure(
-                    r.error(), "C2f GPU 反向: " + stage + " 失败: " + r.message());
+            if (t8_inplace) {
+                auto r = ElementwiseAddOperator::add_gpu(grad_f[ii + 1], g_res,
+                                                         grad_f[ii + 1]);
+                if (!r.ok()) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        r.error(), "C2f GPU 反向: " + stage + " 失败: " + r.message());
+                }
+                // 结果已就地写入 grad_f[ii+1]（缓冲不变、形状由 add_gpu 随 a 幂等重设）
+            } else {
+                std::vector<gpu::ComputeInput> add_in = {
+                    gpu::ComputeInput::from_gpu(grad_f[ii + 1], LayoutKind::image),
+                    gpu::ComputeInput::from_gpu(g_res, LayoutKind::image)
+                };
+                auto r = add_op_->forward_multi_device(add_in);
+                if (!r.ok()) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        r.error(), "C2f GPU 反向: " + stage + " 失败: " + r.message());
+                }
+                if (auto e = relay_output_error(r.value(), stage); !e.empty()) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::invalid_argument, e);
+                }
+                grad_f[ii + 1] = r.value().gpu.share_buffer();
+                grad_f[ii + 1].set_shape({B, h, H, W});
             }
-            if (auto e = relay_output_error(r.value(), stage); !e.empty()) {
-                return mylib::result<gpu::GpuTensor>::failure(
-                    mylib::error_code::invalid_argument, e);
-            }
-            grad_f[ii + 1] = r.value().gpu.share_buffer();
-            grad_f[ii + 1].set_shape({B, h, H, W});
         }
 
         // shortcut 恒等分支：flows[i+1] 的梯度还需累加 flows[i+2] 的梯度（即 g_out）
         if (shortcut_) {
-            std::vector<gpu::ComputeInput> add_in = {
-                gpu::ComputeInput::from_gpu(grad_f[ii + 1], LayoutKind::image),
-                gpu::ComputeInput::from_gpu(g_out, LayoutKind::image)
-            };
-            auto r = add_op_->forward_multi_device(add_in);
-            const std::string stage = "grad_f[" + std::to_string(ii + 1) + "] 累加恒等分支梯度";
-            if (!r.ok()) {
-                return mylib::result<gpu::GpuTensor>::failure(
-                    r.error(), "C2f GPU 反向: " + stage + " 失败: " + r.message());
+            const std::string stage =
+                "grad_f[" + std::to_string(ii + 1) + "] 累加恒等分支梯度";
+            if (t8_inplace) {
+                // dst=grad_f[ii+1]、b=g_out=grad_f[ii+2]：两槽恒不同缓冲（相邻下标），
+                // 线程 i 只读写下标 i ⇒ 位级等价于出点分配版
+                auto r = ElementwiseAddOperator::add_gpu(grad_f[ii + 1], g_out,
+                                                         grad_f[ii + 1]);
+                if (!r.ok()) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        r.error(), "C2f GPU 反向: " + stage + " 失败: " + r.message());
+                }
+            } else {
+                std::vector<gpu::ComputeInput> add_in = {
+                    gpu::ComputeInput::from_gpu(grad_f[ii + 1], LayoutKind::image),
+                    gpu::ComputeInput::from_gpu(g_out, LayoutKind::image)
+                };
+                auto r = add_op_->forward_multi_device(add_in);
+                if (!r.ok()) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        r.error(), "C2f GPU 反向: " + stage + " 失败: " + r.message());
+                }
+                if (auto e = relay_output_error(r.value(), stage); !e.empty()) {
+                    return mylib::result<gpu::GpuTensor>::failure(
+                        mylib::error_code::invalid_argument, e);
+                }
+                grad_f[ii + 1] = r.value().gpu.share_buffer();
+                grad_f[ii + 1].set_shape({B, h, H, W});
             }
-            if (auto e = relay_output_error(r.value(), stage); !e.empty()) {
-                return mylib::result<gpu::GpuTensor>::failure(
-                    mylib::error_code::invalid_argument, e);
-            }
-            grad_f[ii + 1] = r.value().gpu.share_buffer();
-            grad_f[ii + 1].set_shape({B, h, H, W});
         }
     }
+    trace_mark("bottleneck");
 
-    // ── 4. 合并 grad_f[0] / grad_f[1] → grad_cv1 [B, out_channels, H, W] ──
-    // 两次写入的通道区间 [0, h) 与 [h, 2h) 恰好铺满 C_dst = out_channels_ = 2h（同 cat 的约束）
-    gpu::GpuTensor grad_cv1;
-    // P2：存储随 grad_f（= c2f 入口梯度；copy_into_gpu 一致性守卫同轴）
-    if (!ctx.allocate_gpu_tensor(grad_cv1, B * out_channels_ * HW, LayoutKind::image,
-                                 g.dtype())) {
-        return mylib::result<gpu::GpuTensor>::failure(
-            mylib::error_code::internal_error,
-            "C2f GPU 反向: grad_cv1 分配失败: " + ctx.last_error());
-    }
-    grad_cv1.set_shape({B, out_channels_, H, W});
-    for (size_t i = 0; i < 2; ++i) {
-        auto w = slice_op_->copy_into_gpu(grad_f[i], grad_cv1, /*src_off=*/0, /*dst_off=*/i * h,
+    // ── 4. 合并 → grad_cv1 [B, out_channels, H, W] ──
+    // 两段写入的通道区间 [0, h) 与 [h, 2h) 恰好铺满 C_dst = out_channels_ = 2h（同 cat 的约束）
+    // grad_cv1 缓冲已在拆分前获取（2-pre）；融合拆分已把 seg0 直落 [0, h)，
+    // 此时只需回填 grad_f[1] → [h, 2h)（1 次 dispatch）；否则维持原两段回填。
+    if (fused_done) {
+        auto w = slice_op_->copy_into_gpu(grad_f[1], grad_cv1, /*src_off=*/0, /*dst_off=*/h,
                                           /*count=*/h, /*batch=*/B, /*hw=*/HW);
         if (!w.ok()) {
             return mylib::result<gpu::GpuTensor>::failure(
-                w.error(), "C2f GPU 反向: grad_cv1 回填第 " + std::to_string(i) + " 段失败: "
-                + w.message());
+                w.error(), "C2f GPU 反向: grad_cv1 回填第 1 段失败: " + w.message());
+        }
+    } else {
+        for (size_t i = 0; i < 2; ++i) {
+            auto w = slice_op_->copy_into_gpu(grad_f[i], grad_cv1, /*src_off=*/0,
+                                              /*dst_off=*/i * h,
+                                              /*count=*/h, /*batch=*/B, /*hw=*/HW);
+            if (!w.ok()) {
+                return mylib::result<gpu::GpuTensor>::failure(
+                    w.error(), "C2f GPU 反向: grad_cv1 回填第 " + std::to_string(i)
+                    + " 段失败: " + w.message());
+            }
         }
     }
+    trace_mark("merge");
 
     // ── 5. cv1 逆序 backward → grad_input [B, in_channels, H, W] ──
     gpu::GpuTensor gc = grad_cv1.share_buffer();
@@ -1353,6 +1683,7 @@ mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
             gc = r.value().share_buffer();
         }
     }
+    trace_mark("cv1");
 
     // 形状/元素数守卫：grad_input 必须是 [B, in_channels, H, W]（上层据此解析维度）
     if (gc.element_count() != B * in_channels_ * HW) {
@@ -1374,6 +1705,7 @@ mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
     }
     gpu::GpuTensor grad_input = sg.value().share_buffer();
     grad_input.set_shape({B, in_channels_, H, W});
+    trace_mark("sanitize");
     return mylib::result<gpu::GpuTensor>::success(std::move(grad_input));
 }
 

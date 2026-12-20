@@ -281,7 +281,7 @@ scale2: [reg 或 cls 块][另一块] * H2*W2
 |---|---|---|
 | A 拆分 | 分配 `ns` 对头梯度 GPU 张量（`N*co*sp` / `N*ro*sp`），`k_detect_disassemble_*` 单次 dispatch | 与 assemble 同 11 槽 push_constants；绑定 u0=flat、u1..u8=八头（cls0,reg0,...,cls3,reg3，4 尺度）、ns<4 未用槽绑 flat |
 | B 链反向 | 逐尺度 `cls_heads_[s]` / `reg_heads_[s]` 的 `backward_gpu_tensor`（串行提交） | depth=1 为 Conv2d；depth=3 为 BranchComposite 逆序子链委托；任一失败整体失败 |
-| C 求和 | `ElementwiseAddOperator::add_gpu(dx_cls, dx_reg)` → `result[s]` | 输出 `set_shape(cached_input_shapes_[s])`，与 CPU result 同形 |
+| C 求和 | `ElementwiseAddOperator::add_gpu(dx_cls, dx_reg)` → `result[s]`；`MYLIB_DH_BWD_ADD_FUSED=1` 时（缺省关）改走 `k_detect_bwd_add_fused_hlsl` 一次 dispatch 覆盖 ns 尺度并就地写回 cls 头 dx（见下） | 输出 `set_shape(cached_input_shapes_[s])`，与 CPU result 同形 |
 
 #### 守卫（前缀 `"DetectHead backward"`）
 
@@ -312,6 +312,14 @@ disassemble 逆向：同一 `gid→(n,scale,is_reg,head_local)` 映射，改为 
 #### 钩子下沉与 BranchComposite
 
 `BranchCompositeOperator`（cpp 匿名 ns，depth=3 分支容器）补 `backward_gpu_tensor`：逆序子链委托（末层 Conv1x1 → CBS → CBS），照 `ConvBnSiLUOperator::backward_gpu_tensor` 模式；不需自身 `gpu_input_cache_`（子链各自持有前向缓存）。GPU 钩子（prologue/flush/collect/finish/clear/sync）已递归下沉各带参层，DetectHead 侧钩子继续逐 sub 转发。
+
+#### T9 阶段 C 融合加（`MYLIB_DH_BWD_ADD_FUSED`，2026-12-20）
+
+- 开关：每调用读 `getenv("MYLIB_DH_BWD_ADD_FUSED")`；**缺省关、仅精确 `"1"` 开**（T9 实现轮 batch8 同窗 A/B：off 124.304 / on 124.471 ms/图，+0.13% 噪声；另一噪声窗 off 205.364 / on 204.161，−0.6%——两窗方向不一致、未能证明缺省开不劣，按 T8 `MYLIB_V3_C2F_BWD_SANITIZE` 先例缺省关）。仅当 `ctx.backend()==directx12`、`dt==fp32`、`n_inputs` 在 1..4、各尺度 cls/reg 两路 dx 均持 GPU 缓冲且元素数相等时才融合；否则回退既有逐尺度 `add_gpu(cls, reg)` 新分配路径（fp16、GL、异常形状均走回退）。
+- 语义：一次 `k_detect_bwd_add_fused_hlsl` dispatch 覆盖虚拟拼接的 `Σ N*in_ch[s]*H*W` 元素，每个元素就地执行 `cls_dx[i] = cls_dx[i] + reg_dx[i]`，`result[s]` 复用 cls 头 dx 缓冲并 `set_shape(cached_input_shapes_[s])`。单次 fp32 加法与 `add_gpu` 逐位等价，只省 `ns` 次分配与 `ns-1` 次 dispatch（yolov8n ns=3 时省 2 次 dispatch/反向）。
+- 绑定：u0..u7 = cls0,reg0,...,cls3,reg3（未用尺度槽绑 cls0，shader 按 cnt 判断不触碰）；push_constants 10 槽：`total, ns, off0..off3, cnt0..cnt3`。`off/cnt` 超 32 位或总长非法时回退。
+- 归因：`MYLIB_DH_PROFILE=1` 新增一行 `[dh-prof] bwd_gpu disasm=<ms> branch=<ms> sum=<ms> fused_add=<0|1> disp=<A>/<B>/<C>`（阶段 A/B/C 的 CPU 录制墙钟与 dispatch 增量；缺省不读时钟/不打印）。
+- T9 阶段 C 的 `add` 融合不是「8 头梯度缓冲复用」；后者（阶段 A 的 ns 对头梯度缓冲跨调用驻留）未实施：T8 归因已证 `allocate_gpu_tensor` 段约 0.001–0.002 ms/次且走 buffer_pool，收益上限低于一次 dispatch，且需要新增算子成员状态（超出本轮 T9 文件范围）。
 
 ## 6. 完整示例
 
@@ -429,6 +437,7 @@ if (!fr.success) {
   合计、reg 子头链整链前向合计、最终按样本/尺度/块顺序打包 1D 输出的拷贝耗时；
 - 反向：`[dh-prof] bwd split=<ms> branch=<ms> sum=<ms>`——梯度拆分（零填充分配 + 1D→各尺度
   cls/reg 提取拷贝）合计、6 条分支链逆序反向合计、逐尺度汇合（dx 求和 + 结果装配）合计。
+- T9 新增（仅 GPU 常驻多输出反向路径）：`[dh-prof] bwd_gpu disasm=<ms> branch=<ms> sum=<ms> fused_add=<0|1> disp=<A>/<B>/<C>`——阶段 A/B/C 的 CPU 录制墙钟与 dispatch 数增量，`fused_add` 标明阶段 C 是否走融合加。
 
 **构成读数**（数据集 123 单图 CPU、`MYLIB_V3_TRAIN_BATCH=0`、nc=1、3 次，日志
 build/t8_4/logs/dhprof_1..3.log）：

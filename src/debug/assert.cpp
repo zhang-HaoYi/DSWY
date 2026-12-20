@@ -13,7 +13,7 @@ namespace debug {
 
 namespace {
 
-    assert_callback* s_handler = nullptr;
+    assert_callback* g_handler = nullptr;
 
     // ── 默认断言处理器 ──
     bool default_handler(const char* expression, const char* file,
@@ -45,7 +45,7 @@ namespace {
             return TRUE;
         }
 
-        if (s_handler) {
+        if (g_handler) {
             // 从 CRT 消息中提取字段
             // 典型格式:
             //   Assertion failed: <expr>\nFile: <path>\nLine: <N>\n\n[msg]
@@ -78,7 +78,7 @@ namespace {
                 if (body[0]) msg = body;
             }
 
-            bool cont = s_handler(expr, fname, lnum, msg);
+            bool cont = g_handler(expr, fname, lnum, msg);
             *returnValue = cont ? 0 : 1;
         }
 
@@ -94,8 +94,8 @@ namespace {
 // ── 公共 API ──
 
 assert_callback* set_assert_handler(assert_callback* handler) {
-    assert_callback* old = s_handler;
-    s_handler = handler;
+    assert_callback* old = g_handler;
+    g_handler = handler;
 
 #ifndef NDEBUG
 #  ifdef _MSC_VER
@@ -114,8 +114,8 @@ void debug_assertion_failed(const char* expression,
                             int         line,
                             const char* message) {
     bool cont = true;
-    if (s_handler) {
-        cont = s_handler(expression, file, line, message);
+    if (g_handler) {
+        cont = g_handler(expression, file, line, message);
     }
     if (!cont) {
 #ifdef _MSC_VER

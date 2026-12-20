@@ -150,6 +150,14 @@ private:
     // 全零加数按（元素数, 布局）缓存于 gpu_sanitize_zero_（只被 bind 为**输入**，永不被写）。
     mylib::result<gpu::GpuTensor> sanitize_grad_gpu(const gpu::GpuTensor& g);
 
+    // ─── T8 反向减分配（MYLIB_V3_C2F_BWD_* 系列，见 .cpp 内开关注释）───
+    // 融合拆分：grad_cat 的 (n+2) 段一次 dispatch 写入各目标（seg0 直落 grad_cv1 前半，
+    // seg i≥1 落 grad_f[i]）；fp32 且 count≤8 时由调用方选用，失败由调用方回退逐段路径。
+    mylib::result<void> split_grad_cat_fused(const gpu::GpuTensor& src,
+                                             gpu::GpuTensor& dst_cv1,
+                                             std::vector<gpu::GpuTensor>& grad_f,
+                                             size_t B, size_t h, size_t HW, size_t count);
+
     // ─── 结构参数 ───
     size_t in_channels_  = 0;
     size_t out_channels_ = 0;
@@ -180,6 +188,14 @@ private:
     gpu::ComputeOutput gpu_cat_;                      // cat 输出 [B, (n+2)*hidden, H, W]
     bool gpu_forward_valid_ = false;                  // GPU 前向是否成功（sync 的前置判据）
     gpu::GpuTensor gpu_sanitize_zero_;                // 最终 sanitize 的全零加数（只读缓存，见 sanitize_grad_gpu）
+
+    // ─── T8 反向驻留槽（缺省开；MYLIB_V3_C2F_BWD_RESIDENT=0 关）───
+    // grad_f[i]（拆分目标/累加基）与 grad_cv1（合并目标）的缓冲**跨调用复用**：
+    // 形状/元素数/存储精度匹配即复用，不匹配才重新 allocate（每调用读 env，同进程可切）。
+    // 安全性：这两个张量都不逃逸出 backward_gpu_tensor —— 只被本层反向**读**（子链输入、
+    // add 加数、merge 源），子链的输出一律是新分配缓冲；返回给调用方的是 sanitize 输出。
+    std::vector<gpu::GpuTensor> bwd_grad_f_slots_;
+    gpu::GpuTensor bwd_grad_cv1_slot_;
 };
 
 } // namespace AI::neural_network::operators
