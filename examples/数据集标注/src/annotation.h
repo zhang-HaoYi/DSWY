@@ -125,6 +125,12 @@ public:
     int find_image(const std::string& file) const;
     int annotated_count() const;
 
+    // 设置第 index 张图/帧的数据集划分（train/val/test，空串按 train 缺省口径）。
+    // UI 的划分切换入口统一走这里写回 image_record::split，导出与原地保存再读同一字段。
+    // 帧条目与普通图片共用本接口（帧即 image_record，仅多 is_frame/video_id/frame_index）。
+    // 返回 false 表示 index 越界；返回 true 表示已写入。
+    bool set_image_split(int index, const std::string& split);
+
     // 扫描目录加载图片（jpg/png/bmp/webp/tiff），按文件名排序；
     // 已有同名记录保留标注。成功后 image_dir = dir。
     bool load_image_dir(const std::string& dir, std::string* err = nullptr);

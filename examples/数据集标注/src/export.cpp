@@ -50,12 +50,15 @@ exporter* registry::find(const std::string& id) const {
 
 // ---- 内置导出器（委托 project 的实现）----
 
-// YOLO：目录型，labels/*.txt + classes.txt
+// YOLO：目录型，images/{split}/ + labels/{split}/ + classes.txt（根目录）
 class yolo_exporter : public exporter {
 public:
     std::string id() const override { return "yolo"; }
-    std::string name() const override { return "YOLO 格式（labels/*.txt + classes.txt）"; }
-    std::string description() const override { return "每图一个 txt，归一化 cx cy w h"; }
+    std::string name() const override { return "YOLO 格式（images/labels 按 train val test 分目录）"; }
+    std::string description() const override {
+        return "按 split 分目录：images/{train,val,test}/ 与 labels/{train,val,test}/，"
+               "每图一个 txt，归一化 cx cy w h；classes.txt 在根目录";
+    }
     bool target_is_directory() const override { return true; }
     std::string default_target(const project& proj) const override {
         return (proj.name.empty() ? "dataset" : proj.name) + "_yolo";
@@ -85,7 +88,9 @@ class csv_exporter : public exporter {
 public:
     std::string id() const override { return "csv"; }
     std::string name() const override { return "单一 CSV 文件"; }
-    std::string description() const override { return "filename,label,xmin,ymin,xmax,ymax,width,height"; }
+    std::string description() const override {
+        return "filename,label,xmin,ymin,xmax,ymax,width,height,split（末列 split 为真值）";
+    }
     bool target_is_directory() const override { return false; }
     std::string default_target(const project&) const override { return "annotations.csv"; }
     bool export_to(const project& proj, const std::string& target, std::string* err) override {
@@ -172,6 +177,29 @@ public:
     }
 };
 
+// DSWY 完整目录：annotations/instances.json（info.protocol=DSWY_data_json）+ images/（复制图片）。
+// 与 coco_pose_exporter 同为目录型；区别是实例表带 DSWY 标识、videos[]，文件名固定 instances.json。
+// 序列化与图片复制统一委托 dsio::save_full_directory（STANDARDS §8 复用），与从头标注首次保存同一份实现。
+class dswy_exporter : public exporter {
+public:
+    std::string id() const override { return "dswy"; }
+    std::string name() const override { return "DSWY 完整目录（annotations/instances.json + images/）"; }
+    std::string description() const override {
+        return "带 info.protocol=DSWY_data_json 的 instances.json，图片复制到 images/，"
+               "视频登记 videos[] 一并写出；model/CLI 可直接传此目录训练";
+    }
+    bool target_is_directory() const override { return true; }
+    std::string default_target(const project& proj) const override {
+        return (proj.name.empty() ? "dataset" : proj.name) + "_dswy";
+    }
+    bool export_to(const project& proj, const std::string& target, std::string* err) override {
+        project export_proj = proj;
+        // 导出沿用导出对话框的 v 反转开关：用临时副本覆盖源 v 口径（同 coco_pose_exporter）。
+        export_proj.source_v_accurate = proj.kpt_v_invert ? 2 : 1;
+        return dsio::save_full_directory(export_proj, target, err);
+    }
+};
+
 void register_builtin_exporters() {
     auto& reg = registry::get();
     // 【扩展口】自定义数据集导出器在此追加 reg.add(std::make_unique<my_exporter>());
@@ -179,6 +207,7 @@ void register_builtin_exporters() {
     reg.add(std::make_unique<voc_exporter>());
     reg.add(std::make_unique<csv_exporter>());
     reg.add(std::make_unique<coco_pose_exporter>());
+    reg.add(std::make_unique<dswy_exporter>());
 }
 
 } // namespace exp

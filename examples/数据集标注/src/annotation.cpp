@@ -192,6 +192,14 @@ int project::annotated_count() const {
     return n;
 }
 
+bool project::set_image_split(int index, const std::string& split) {
+    if (index < 0 || index >= (int)images.size()) return false;
+    // 统一约定：train/val/test 自由字符串；空串归一为 train 缺省口径，
+    // 与保存/导出侧的回退保持一致（DSWY 的 build_instances_json 亦按此口径）。
+    images[index].split = split.empty() ? "train" : split;
+    return true;
+}
+
 bool project::load_image_dir(const std::string& dir, std::string* err) {
     std::error_code ec;
     fs::path root = to_fs(dir);
@@ -481,14 +489,16 @@ bool project::load_labels_file(const std::string& path,
     return true;
 }
 
-// ---- 导出 ----
+// YOLO 导出按数据集划分分目录：images/{train,val,test}/ 与 labels/{train,val,test}/。
+// 划分取 image_record::split 真值（空串按 train 缺省），与 CSV / DSWY 共用同一字段。
+// 只创建实际有图片落入的 split 子目录，不预建空目录；classes.txt 沿用既有约定放根目录。
 bool project::export_yolo(const std::string& out_dir, std::string* err) const {
     fs::path root = to_fs(out_dir);
-    fs::path labels_dir = root / "labels";
     std::error_code ec;
-    fs::create_directories(labels_dir, ec);
+    // 先建根目录：classes.txt 写在根，split 子目录随后按实际落入的图片创建。
+    fs::create_directories(root, ec);
 
-    // classes.txt
+    // classes.txt：沿用既有约定放根目录，不随 split 分目录。
     {
         std::ostringstream ss;
         for (const auto& l : labels) ss << l.name << "\n";
@@ -500,7 +510,27 @@ bool project::export_yolo(const std::string& out_dir, std::string* err) const {
     }
 
     int skipped = 0;
+    int copy_failed = 0;
     for (const auto& img : images) {
+        // 同一 split 约定：空串按 train 缺省；未知值按原样作为子目录名（不新造枚举）。
+        const std::string split = img.split.empty() ? "train" : img.split;
+        fs::path imgs_dir = root / "images" / to_fs(split);
+        fs::path labels_dir = root / "labels" / to_fs(split);
+        fs::create_directories(imgs_dir, ec);
+        fs::create_directories(labels_dir, ec);
+
+        // 图片落对应 split 子目录：源文件缺失按部分跳过高口径（返回 true + 提示）。
+        fs::path src = to_fs(img.file);
+        if (!src.is_absolute()) src = to_fs(image_dir) / src;
+        fs::path img_dst = imgs_dir / to_fs(img.file).filename();
+        if (fs::exists(src)) {
+            fs::copy_file(src, img_dst, fs::copy_options::overwrite_existing, ec);
+            if (ec) ++copy_failed;
+        } else {
+            ++copy_failed;
+        }
+
+        // 框标注落对应 split 子目录：宽高缺失的旧图跳过其 .txt（沿用既有口径）。
         if (img.boxes.empty()) continue;
         if (img.width <= 0 || img.height <= 0) { ++skipped; continue; }
         std::ostringstream ss;
@@ -525,8 +555,16 @@ bool project::export_yolo(const std::string& out_dir, std::string* err) const {
             return false;
         }
     }
-    if (err && skipped > 0)
-        *err = "提示: " + std::to_string(skipped) + " 张图片缺少尺寸信息被跳过（先浏览一遍图片可补齐）";
+    if (err && (skipped > 0 || copy_failed > 0)) {
+        std::string note = "提示: ";
+        if (skipped > 0)
+            note += std::to_string(skipped) + " 张图片缺少尺寸信息标注被跳过（先浏览一遍图片可补齐）";
+        if (copy_failed > 0) {
+            if (skipped > 0) note += "；";
+            note += std::to_string(copy_failed) + " 张图片复制失败（源文件缺失或无权限）";
+        }
+        *err = note;
+    }
     return true;
 }
 
@@ -579,8 +617,11 @@ bool project::export_voc(const std::string& out_dir, std::string* err) const {
 
 bool project::export_csv(const std::string& out_file, std::string* err) const {
     std::ostringstream ss;
-    ss << "filename,label,xmin,ymin,xmax,ymax,width,height\n";
+    // 末列追加 split：逐图写真值（缺省 train），与 DSWY/YOLO 共用 image_record::split 同一字段。
+    ss << "filename,label,xmin,ymin,xmax,ymax,width,height,split\n";
     for (const auto& img : images) {
+        // 缺省口径：空串按 train 写回，与 DSWY 的 split 回退保持一致。
+        const std::string split = img.split.empty() ? "train" : img.split;
         for (const auto& b : img.boxes) {
             int x1 = (int)std::lround(b.x);
             int y1 = (int)std::lround(b.y);
@@ -588,7 +629,7 @@ bool project::export_csv(const std::string& out_file, std::string* err) const {
             int y2 = (int)std::lround(b.y + b.h);
             ss << img.file << ',' << label_name(b.label_id) << ','
                << x1 << ',' << y1 << ',' << x2 << ',' << y2 << ','
-               << img.width << ',' << img.height << '\n';
+               << img.width << ',' << img.height << ',' << split << '\n';
         }
     }
     auto wr = file::write_text(to_fs(out_file), ss.str());

@@ -55,6 +55,7 @@ private:
     void build_context_menu();
     void build_point_context_menu();
     void build_tool_dropdown();
+    void build_split_dropdown();
 
     void relayout_all(int w, int h);
     void relayout_overlay(overlay_ui& ov);
@@ -80,11 +81,15 @@ private:
     void show_context_menu(int box_idx, int x, int y);
     void show_point_context_menu(int box_idx, int pt_idx, int x, int y);
     void open_tool_dropdown(int kind, int anchor_x, int anchor_y);
+    void open_split_dropdown(int anchor_x, int anchor_y);
+    void set_current_split(const std::string& split);
     void activate_box_tool();
     void activate_point_tool();
     void update_tool_buttons();
 
     void set_current_image(int index);
+    // 当前标签唯一写入口：同时更新 UI 显示与画布绘制用标签，杜绝两处状态不同步。
+    void set_current_label(int label_id);
     bool handle_shortcut(ui::ui_event& e);
     const anno::image_record* current_record() const;
     void refresh_image_list();
@@ -127,6 +132,8 @@ private:
 
     ui::control::panel* right_bg_ = nullptr;
     ui::control::label* tool_hdr_ = nullptr;
+    // 当前图/帧的数据集划分切换：显示当前值，点击展开 train/val/test 菜单
+    ui::control::button* split_btn_ = nullptr;
     // 框/点分体按钮：主区=应用上一次选择，右侧 ^=展开子型菜单（下拉/上拉）
     ui::control::button* box_tool_btn_ = nullptr;
     ui::control::button* box_tool_arrow_ = nullptr;
@@ -201,6 +208,12 @@ private:
     int tool_drop_count_ = 2;               // 当前下拉展示项数（框 2 项 / 点 4 项）
     int tool_drop_x_ = 0, tool_drop_y_ = 0;
     bool tool_drop_up_ = false;             // 空间不足时上拉
+
+    overlay_ui split_ov_;                   // 数据集划分下拉（轻量叠加，train/val/test）
+    ui::control::panel* split_drop_card_ = nullptr;
+    std::vector<ui::control::button*> split_drop_items_;
+    int split_drop_x_ = 0, split_drop_y_ = 0;
+    bool split_drop_up_ = false;            // 空间不足时上拉
 
     overlay_ui export_ov_;
     ui::control::panel* export_card_ = nullptr;

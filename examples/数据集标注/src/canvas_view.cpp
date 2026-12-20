@@ -4,6 +4,7 @@
 // ----------------------------------------------------------------------------
 
 #include "canvas_view.h"
+#include "video_frame.h"
 
 #include <UI/Window/core/font_manager.h>
 
@@ -61,8 +62,11 @@ void canvas_view::set_project(anno::project* proj) {
     proj_ = proj;
     current_ = -1;
     selected_ = -1;
+    // 先释放当前引用再清缓存：current_tex_ 与 textures_ 共享控制块，
+    // 若先清缓存会让 current_tex_ 成为缓存对象析构后的唯一持有者悬垂。
     current_tex_.reset();
     textures_.clear();
+    frame_error_reported_.clear();
     undo_stack_.clear();
     redo_stack_.clear();
     view_inited_ = false;
@@ -73,8 +77,10 @@ void canvas_view::set_device_provider(std::function<ui::ui_device*()> provider) 
 }
 
 void canvas_view::clear_texture_cache() {
-    textures_.clear();
+    // 同 set_project：先卸当前引用，再清缓存，避免双重释放顺序窗口。
     current_tex_.reset();
+    textures_.clear();
+    frame_error_reported_.clear();
 }
 
 void canvas_view::set_bounds(const ui::rect& r) {
@@ -103,6 +109,17 @@ ui::ui_texture* canvas_view::current_texture() {
     if (current_tex_) return current_tex_.get();
 
     const auto& rec = proj_->images[current_];
+
+    // 视频帧条目：按 video_id + frame_index 解码真实帧（C5），不走 IMG_Load。
+    // 帧条目的 file 只是所属视频文件名（静态图路径必然失败），不作为定位依据。
+    if (rec.is_frame) {
+        // 直接持有 frame_texture 返回的 shared_ptr（与 textures_[key] 共享控制块），
+        // 禁止从裸指针另建 shared_ptr，否则同一纹理被两个控制块双重拥有。
+        current_tex_ = frame_texture(rec);
+        return current_tex_.get();
+    }
+
+    // 普通图片：原有 IMG_Load 静态图路径，零回归。
     auto it = textures_.find(rec.file);
     if (it != textures_.end()) {
         current_tex_ = it->second;
@@ -124,6 +141,62 @@ ui::ui_texture* canvas_view::current_texture() {
         mutable_rec.height = current_tex_->get_height();
     }
     return current_tex_.get();
+}
+
+std::shared_ptr<ui::ui_texture> canvas_view::frame_texture(const anno::image_record& rec) {
+    const int image_index = current_;
+    const std::string key = "frame:" + std::to_string(rec.video_id) + ":" +
+                            std::to_string(rec.frame_index);
+    auto it = textures_.find(key);
+    if (it != textures_.end()) return it->second;   // 共享 textures_ 的控制块，不另建
+
+    if (!get_device_) {
+        if (on_message_ && frame_error_reported_.insert(key).second)
+            on_message_("视频帧解码失败：无可用渲染设备，无法创建纹理");
+        return {};
+    }
+
+    const std::string video_path = anno::video::video_path_for(*proj_, rec.video_id);
+    std::vector<unsigned char> rgba;
+    int width = 0, height = 0;
+    std::string err;
+    if (!anno::video::decode_frame_rgba(video_path, rec.frame_index, rgba, width, height, &err)) {
+        if (on_message_ && frame_error_reported_.insert(key).second)
+            on_message_(std::string("视频帧解码失败（不作阻断）：") + err);
+        return {};
+    }
+
+    std::unique_ptr<ui::ui_texture> tex;
+    try {
+        tex = get_device_()->create_texture(width, height, ui::texture_format::rgba8);
+        if (tex && !tex->update_data(rgba.data(), width, height, ui::texture_format::rgba8))
+            tex.reset();
+    } catch (const std::exception&) {
+        tex.reset();
+    }
+    if (!tex) {
+        if (on_message_ && frame_error_reported_.insert(key).second)
+            on_message_("视频帧解码失败：纹理创建/上传失败（不作阻断）");
+        return {};
+    }
+
+    std::shared_ptr<ui::ui_texture> shared(std::move(tex));
+    textures_[key] = shared;
+    // 回填帧条目尺寸（letterbox 导出与状态栏沿用同一尺寸口径）
+    if (image_index >= 0 && image_index < (int)proj_->images.size()) {
+        auto& mutable_rec = proj_->images[image_index];
+        mutable_rec.width = width;
+        mutable_rec.height = height;
+    }
+    return shared;   // 与 textures_[key] 共享控制块
+}
+
+bool canvas_view::navigate_frame(int direction) {
+    if (!proj_ || current_ < 0 || direction == 0) return false;
+    int target = anno::video::adjacent_frame_index(*proj_, current_, direction);
+    if (target < 0) return false;
+    set_current_image(target);
+    return true;
 }
 
 // ---- 坐标变换 ----

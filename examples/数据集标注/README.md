@@ -3,9 +3,11 @@
 基于 My_lib WindowUI（SDL2 后端）构建的图像标注软件。支持矩形框的绘制、选中、移动、
 缩放，在普通框上打关键点（附属 / 普通两类归属，各自分准确 / 遮挡），标签管理，
 打开现有数据集即修改（所有保存含静默自动保存原地写回被打开数据集自身、结构保真），
-新建数据集首次弹窗定路径写 DSWY 后原地，视频 videos[] 登记与帧即图片标注（协议字段落地，
-真实解码依赖外部媒体层不作阻断），以及 YOLO / VOC XML / CSV / COCO-Pose JSON
-四种内置格式导出。导入与导出层都留了扩展口，可接入自定义数据集格式。
+从头标注首次保存直接产出完整 DSWY 目录（annotations/instances.json + images/，无需人工拼目录），
+视频 videos[] 登记与帧即图片标注（按 video_id +
+frame_index 经 cv::VideoCapture 解码真实帧、逐帧导航，解码失败不阻断），以及
+YOLO / VOC XML / CSV / COCO-Pose JSON / DSWY 完整目录
+五种内置格式导出。导入与导出层都留了扩展口，可接入自定义数据集格式。
 
 ## 功能
 
@@ -21,23 +23,34 @@
   实心是准确点、空心加叉是遮挡点。右键点本身弹出点菜单（切换精度、切换归属、删除该点），
   右键框弹出框菜单，只含框级操作
 - **画布视图**：滚轮以光标为锚缩放，中键/右键拖拽平移，F 复位视图
-- **标签管理**：创建 / 重命名 / 删除标签，从 txt 标签表批量加载，标签颜色自动分配
+- **标签管理**：创建 / 重命名 / 删除标签，从 txt 标签表批量加载，标签颜色自动分配；
+  切换标签经统一入口同步显示与绘制状态，导入顺序为 a、b 时从 b 切回 a，画布绘制用 a
+- **数据集划分编辑**：右侧「划分」按钮显示当前图/帧的 train/val/test，点击展开菜单切换；
+  切换后立即写入 image_record::split 并静默写回 DSWY 的 images[].split；普通图片与视频帧条目
+  共用同一入口（帧即 image_record）；状态栏同步显示当前划分
 - **数据持久化（打开即修改）**：打开外部数据集后，所有保存（含每次编辑触发的静默自动保存）
   直接写回被打开数据集自身路径，不再写 res/temp 工作文件、不再「打开A另存B」；
   结构保真：legacy coco-pose-json 写回 legacy 结构（info 无 protocol、v 不翻转），
   DSWY 写回 DSWY（含 info.protocol/protocol_version）；从头标注（无源路径）时首次
-  Ctrl+S/保存弹窗定路径写 DSWY，之后写回同一路径不再弹窗
+  Ctrl+S/保存弹窗选目录，产出完整 DSWY 目录（annotations/instances.json + images/），
+  之后所有编辑写回目录内同一 instances.json 不再弹窗
 - **外部数据集**：打开 COCO-Pose JSON 数据集（annotations/instances.json + images/），
   含 detect 任务集（如 face-dataset2）也能打开；保存仍写回原 instances.json，
   文件名/扩展名/格式都不变（改名仅指协议/称呼命名，不新建 .dswy.json 文件，
   由 dataset_io 的 external_name_for 恒等规则实现并测试钉住）；已有图片时
   「导入标注」按文件名合并标注框
 - **视频支持**：videos[] 登记视频元数据，images[] 帧条目带 video_id + frame_index，
-  帧看作图片复用标注逻辑，支持多视频混合；库内无逐帧解码 API，协议字段落地即可，
-  真实解码依赖外部媒体层（ffmpeg CLI），不作阻断；目录补扫发现的视频以空标注的普通条目
-  进入图像列表，不写 videos[]、不设 video_id/frame_index，与既有帧条目共存
-- **标注导出**：YOLO（labels/*.txt + classes.txt）、VOC XML（Annotations/*.xml）、CSV 单文件、
-  COCO-Pose JSON（annotations/instances.json + images/）
+  帧看作图片复用标注逻辑，支持多视频混合；画布按 video_id → videos[].file_name 定位视频，
+  经 cv::VideoCapture 的 CAP_PROP_POS_FRAMES=frame_index 解码真实帧，转成 RGBA 内存纹理
+  直接显示（不落临时图片文件）；q / e 逐帧导航（上一帧 / 下一帧），列表与状态栏显示
+  "视频xxx 第N帧" 可辨识信息；视频缺失/解码失败时状态栏明确提示、不作阻断，画布显示空。
+  帧定位以 video_id + frame_index 为准，帧条目的 file 仅为所属视频名、不参与定位。
+  目录补扫发现的视频以空标注的普通条目进入图像列表，不写 videos[]、不设 video_id/frame_index，
+  与既有帧条目共存
+- **标注导出**：YOLO（images/{split}/ + labels/{split}/ + classes.txt，按 train/val/test 分目录）、
+  VOC XML（Annotations/*.xml）、CSV 单文件（末列 split）、
+  COCO-Pose JSON（annotations/instances.json + images/）、
+  DSWY 完整目录（带 info.protocol 的 annotations/instances.json + images/，model/CLI 可直接传目录训练）
 - **撤销/重做**：Ctrl+Z / Ctrl+Y（跨图像生效）
 
 ## 关键点与 COCO-Pose 导出
@@ -79,7 +92,7 @@ coco-pose-json，导出时在状态栏提示跳过的数量。
 | --- | --- | --- | --- |
 | legacy coco-pose-json | legacy（info 无 protocol、无 videos） | 被打开的原 `instances.json` 本身 | 按 `source_v_accurate` 原样写回，不翻转 |
 | DSWY（含 info.protocol） | DSWY（含 info.protocol/protocol_version、videos[]） | 被打开的 DSWY 文件本身 | 按源 v 口径写回，不强制翻转 |
-| 从头标注（无源路径） | DSWY | 首次 Ctrl+S 弹窗确定的路径（默认 `.dswy.json`） | 准确=2/遮挡=1（官方 COCO 口径） |
+| 从头标注（无源路径） | DSWY 完整目录（info.protocol/protocol_version、videos[]） | 首次 Ctrl+S 弹窗选定的目录，产出 `annotations/instances.json` + `images/`（后续原地写回该 instances.json） | 准确=2/遮挡=1（官方 COCO 口径） |
 
 从源数据集打开（导入期 file 已按 basename 定位、split 已保留）后保存/导出：
 `images[].file_name` 写平铺 basename 本身（不注入 train/ 等子目录前缀，历史前缀是
@@ -89,9 +102,26 @@ ndjson 转义遗留 bug），`images[].split` 写真实值（源无 split 时按
 
 裁定 A：「原 coco-pose-json 改名为 DSWY」仅指协议/称呼命名，落盘还是原
 `instances.json`、格式不变。对外名由 `dataset_io::external_name_for` 恒等返回源路径，
-不追加 `.dswy.json` 后缀、不新建文件；仅「从头标注」首次定路径时按 R9 使用默认
-`.dswy.json` 名（定路径后同样原地写回）。该规则与写回行为均由
-`tests/dataset_annotator/test_dataset_annotator_io.cpp` 钉住。
+不追加 `.dswy.json` 后缀、不新建文件；仅「从头标注」首次保存按用户增补裁定产出完整目录
+（`annotations/instances.json` + `images/`，定路径后原地写回该 instances.json）。
+该规则与写回行为均由 `tests/dataset_annotator/test_dataset_annotator_io.cpp` 钉住。
+
+## 数据集划分（train/val/test）
+
+CSV / YOLO / DSWY 三种格式共用 image_record::split 同一个字段，约定为 train/val/test
+自由字符串，缺省按 train 处理。UI 右侧「划分」按钮显示当前图/帧的 split 真值，
+点击展开 train/val/test 菜单切换；切换经 project::set_image_split 写入 image_record::split，
+并触发静默自动保存，把真值写回 DSWY 的 images[].split。视频帧条目（video_id+frame_index）
+与普通图片共用该入口，不改协议字段、不新造枚举。
+
+| 格式 | split 落点 | 约定 |
+| --- | --- | --- |
+| DSWY | images[].split | 写 image_record::split 真值，空值回退 train；结构保真不变 |
+| CSV | 末列 split | 表头 filename,label,xmin,ymin,xmax,ymax,width,height,split；逐图写真值，空值回退 train |
+| YOLO | images/{train,val,test}/ 与 labels/{train,val,test}/ | 图片复制到对应 split 子目录，框 txt 落对应 labels 子目录；classes.txt 仍在根目录；只创建实际有图落入的 split 子目录，空 split 不预建 |
+
+相应测试见 tests/dataset_annotator/test_dataset_annotator_split.cpp
+（目标 test_dataset_annotator_split，注册 CTest）。
 
 ## 快捷键
 
@@ -105,9 +135,11 @@ ndjson 转义遗留 bug），`images[].split` 写真实值（源无 split 时按
 | Ctrl+Z / Ctrl+Y | 撤销 / 重做 |
 | Ctrl+S | 保存标注 |
 | ← / →、A / D、PgUp / PgDn | 上一张 / 下一张图片 |
+| Q / E | 同视频上一帧 / 下一帧（按 video_id + frame_index 导航） |
 | W | 框工具（沿用上次选择：普通框 / 保护框） |
 | P | 点工具（沿用上次选择：附属 / 普通 × 准确 / 遮挡） |
 | F | 视图复位（适应窗口） |
+| 点击右侧「划分」按钮 | 展开 train/val/test 菜单，切换当前图/帧的数据集划分 |
 | Esc | 取消当前绘制 / 取消选中 / 关闭对话框 |
 
 ## 数据格式
@@ -115,6 +147,19 @@ ndjson 转义遗留 bug），`images[].split` 写真实值（源无 split 时按
 外部数据集写回采用 COCO 骨架（info/categories/images/annotations，DSWY 另含
 videos[]/keypoint_types/generic_keypoints），字段详见 DSWY 协议方案
 `docs/compose/plans/2026-12-16-dswy-data-json-protocol.md`。
+
+DSWY 完整目录（从头标注首次保存、DSWY 导出器、打开已有数据集的原地保存均按此结构）：
+
+```
+<数据集目录>/
+  annotations/
+    instances.json    info.protocol=DSWY_data_json、protocol_version、
+                      categories/images/annotations/videos[]；文件名固定 instances.json
+  images/             从项目 image_dir 复制的图片（file_name 取 basename）
+```
+
+model/CLI 训练入口可直接传该目录或 `annotations/instances.json`：`--train <模型> <数据集目录> <次数>`
+（或配置文件 `train.dataset` 写目录路径），训练侧按 DSWY 语义直读，保留关键点/v 口径/视频帧。
 
 从头标注的历史私有工作格式 `annotations.json`（图片目录下，早期版本自动保存，
 仅供旧数据回读兼容，新保存不再产生）：
@@ -151,7 +196,7 @@ COCO-Pose 导入器只是第一个普通导入器。新增格式：继承 `anno:
 ## 导出扩展口（自定义数据集格式接入）
 
 导出层基于 `src/export.h` 的 `anno::exp::exporter` 接口 + 注册器实现，内置
-YOLO / VOC / CSV 只是三个普通导出器。新增自定义数据集格式：
+YOLO / VOC / CSV / COCO-Pose JSON / DSWY 完整目录五个普通导出器。新增自定义数据集格式：
 
 1. 继承 `anno::exp::exporter`，实现 `id()` / `name()` / `export_to()`；
    `description()` / `target_is_directory()` / `default_target()` 按需覆写。
@@ -181,15 +226,23 @@ src/
   main.cpp        程序入口
   app.h/.cpp      窗口组装、菜单栏、面板、覆盖层（开始页/标签/导出）、布局
   canvas_view.h/.cpp  标注画布：视图变换、标注框/关键点交互、撤销重做、快捷键
+  video_frame.h/.cpp  视频帧解码：video_id→file_name、frame_index 取帧、RGBA 内存纹理
   annotation.h/.cpp   数据模型（含源路径/结构口径/视频登记）、旧格式读写、YOLO/VOC/CSV 导出实现
-  dataset_io.h/.cpp   数据集写盘适配层：命名规则、coco 实例表序列化复用、原地保存（DSWY 标识）
+  dataset_io.h/.cpp   数据集写盘适配层：命名规则、coco 实例表序列化复用、原地保存（DSWY 标识）、完整目录导出（save_full_directory）
   import.h/.cpp   【扩展口】导入器接口 + 注册器 + 内置 DSWY 导入器（含 detect 兼容）
-  export.h/.cpp   【扩展口】导出器接口 + 注册器 + 内置导出器（coco 序列化复用 dataset_io）
+  export.h/.cpp   【扩展口】导出器接口 + 注册器 + 内置导出器（含 DSWY 目录型，coco 序列化复用 dataset_io）
   theme.h         暗色主题
 ```
 
 原地保存与 DSWY 写盘的单元测试位于 tests/dataset_annotator/test_dataset_annotator_io.cpp，
-注册到 CTest（目标 test_dataset_annotator_io）。
+注册到 CTest（目标 test_dataset_annotator_io）。数据集划分与三格式导出、
+标签切换同步的单元测试位于 tests/dataset_annotator/test_dataset_annotator_split.cpp
+（目标 test_dataset_annotator_split）。视频帧解码与逐帧导航的单元测试位于
+tests/dataset_annotator/test_dataset_annotator_video_frame.cpp
+（目标 test_dataset_annotator_video_frame）。DSWY 完整目录导出、从头标注首次保存完整目录、
+打开已有数据集原地保存结构保真的单元测试位于
+tests/dataset_annotator/test_dataset_annotator_dswy_dir.cpp
+（目标 test_dataset_annotator_dswy_dir）。
 
 ## 本期范围说明
 

@@ -114,6 +114,8 @@ static std::filesystem::path get_coco_annotations_path(const std::string& datase
 static bool has_coco_dataset(const std::string& dataset_name);
 static bool ensure_dataset_dirs(const std::string& dataset_name);
 static std::string extract_dataset_name(const std::filesystem::path& ndjson_path);
+static std::string extract_dataset_name_from_path(const std::filesystem::path& path);
+static std::filesystem::path find_instances_in_dir(const std::filesystem::path& dataset_dir);
 ```
 
 | 成员 | 返回 |
@@ -126,6 +128,8 @@ static std::string extract_dataset_name(const std::filesystem::path& ndjson_path
 | has_coco_dataset | instances.json 是否存在（缓存判据） |
 | ensure_dataset_dirs | 建 annotations + images 目录，filesystem_error 时返回 false |
 | extract_dataset_name | 文件名去扩展名（"123.ndjson" → "123"） |
+| extract_dataset_name_from_path | T5 新增：从任意路径提目录标识——完整目录取目录名、instances.json 取 annotations 的父目录名、其余取文件名去扩展名 |
+| find_instances_in_dir | T5 新增：给定数据集根目录，返回其中的 annotations/instances.json（存在才返回，否则空路径）；不锚 exe 目录 |
 
 ### 4.2 load_or_convert
 
@@ -134,13 +138,30 @@ static mylib::result<std::filesystem::path, ndjson_error> load_or_convert(
     const std::filesystem::path& ndjson_path,
     bool download_images = true
 );
+
+// T5 重载：显式指定 dataset_name，用于 config.path 指向目录/instances.json 的场景
+static mylib::result<std::filesystem::path, ndjson_error> load_or_convert(
+    const std::filesystem::path& path,
+    const std::string& dataset_name,
+    bool download_images = true
+);
 ```
 
-智能入口：缓存命中直接返回 `instances.json` 路径；未命中则执行解析、自动分流、建目录、下载图像、生成并写入 COCO JSON。
+智能入口：完整目录早退或缓存命中直接返回 `instances.json` 路径；未命中则执行解析、自动分流、建目录、下载图像、生成并写入 COCO JSON。
+
+T5 早退顺序（在 ndjson 存在性硬校验之前）：
+
+| 顺序 | 候选 | 说明 |
+|------|------|------|
+| 1 | `find_instances_in_dir(path)` | path 指向完整目录时，直接取其中的 annotations/instances.json |
+| 2 | path 本身为 instances.json | 直接返回该路径 |
+| 3 | exe 侧同名缓存 `<datasets_dir>/<stem>/annotations/instances.json` | 存在即返回，等价于把原缓存命中前移 |
+
+早退命中即返回，去掉"必须放一个空白 ndjson 占位"的隐式依赖。早退未命中时保持旧口径：ndjson 文件必须存在，dataset_name 显式传入优先、否则从文件名提取。
 
 | 失败分支 | ndjson_error | message |
 |----------|-------------|---------|
-| 文件不存在或路径为空 | file_not_found | "NDJSON 文件不存在: <path>" |
+| 早退未命中且文件不存在或路径为空 | file_not_found | "NDJSON 文件不存在: <path>" |
 | 文件名提不出数据集名 | file_not_found | "无法从文件名提取数据集名称" |
 | 打不开文件（parse_ndjson） | file_not_found | "无法打开 NDJSON 文件: <path>" |
 | 解析后 images 为空 | no_images | "NDJSON 中未找到图像记录" |
@@ -148,13 +169,13 @@ static mylib::result<std::filesystem::path, ndjson_error> load_or_convert(
 | build_coco_json 返回空串 | coco_build_failed | "COCO JSON 生成失败" |
 | write_file 失败 | write_failed | "无法写入 COCO 标注文件: <path>" |
 
-成功路径的 INFO 日志报告图像数、标注数、类别数与输出路径。
+成功路径的 INFO 日志报告图像数、标注数、类别数与输出路径。早退命中打 INFO "完整目录 early-return"。
 
 ## 5. 行为详解
 
 ### 5.1 缓存优先策略
 
-`load_or_convert` 第一步就查 `has_coco_dataset(dataset_name)`。只要 instances.json 存在，直接返回该路径，不重新解析 NDJSON、不比对新旧内容。这条设计服务于"共享旧分支缓存"的搬迁目标，副作用是更新 NDJSON 后旧缓存仍会被复用，需要手动删除 `<dataset_dir>/annotations/instances.json` 才会重新转换。
+`load_or_convert` 第一步做 T5 早退：path 自身是完整目录或 instances.json 时直接返回其中的标注文件；否则查 exe 侧同名缓存 `has_coco_dataset(dataset_name)`。只要 instances.json 存在，直接返回该路径，不重新解析 NDJSON、不比对新旧内容。这条设计服务于"共享旧分支缓存"的搬迁目标，副作用是更新 NDJSON 后旧缓存仍会被复用，需要手动删除 `<dataset_dir>/annotations/instances.json` 才会重新转换。早退使"加载完整目录"不再要求旁边放一个空白 ndjson 文件占位。
 
 本模块自身不识别 DSWY 文件。同名 dswy 作为 ndjson 缓存的增量判定位于调用方 [../registry/dataset_registry.md](../registry/dataset_registry.md) §5.5：ndjson 工厂在调用本转换器之前，若 instances.json 不存在则检查同 stem 平铺缓存目录内的 DSWY 文件，命中即直读并跳过本转换器的解析与下载；两者共存时仍走本转换器（instances.json 优先）。转换器函数体与本模块的缓存判据零改动。
 
@@ -281,6 +302,9 @@ bool cache_ready(const std::filesystem::path& ndjson_path) {
 
 **Q：缓存命中时会不会自动重新转换？**
 A：不会。instances.json 存在就直接返回，这是刻意设计（共享旧分支缓存、避免重下 70MB 数据）。改了 NDJSON 后要手动删掉 `<dataset_dir>/annotations/instances.json` 才会重新生成。
+
+**Q：完整目录旁边没有 ndjson 文件还能加载吗？**
+A：能。T5 早退在 ndjson 存在性校验之前，path 指向完整目录或 instances.json 时直接返回标注文件路径，不再要求空白 ndjson 占位。同名缓存命中语义前移，转换/下载链路（早退未命中时）保持不变。
 
 **Q：旧缓存里 file_name 带 train/ 前缀的 instances.json 需要迁移吗？**
 A：不需要。旧缓存按原样保留，读端 [detect_dataset.md §5.4](./detect_dataset.md) 的 basename 回退会在原样路径不存在时按文件名兜底命中平铺图片；本转换器只保证新产出的 file_name 恒为 basename（平铺口径）。

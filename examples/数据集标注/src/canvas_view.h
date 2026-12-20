@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,10 @@ public:
     // 图像切换（index 为 project::images 下标，-1 清空）
     void set_current_image(int index);
     int current_image() const { return current_; }
+
+    // 逐帧导航：按当前帧 video_id 在 project.images 找同视频相邻 frame_index 条目并切换。
+    // direction = -1 上一帧，+1 下一帧；返回是否切换成功。普通图片条目返回 false。
+    bool navigate_frame(int direction);
 
     // 标签
     void set_current_label(int label_id) { current_label_ = label_id; }
@@ -153,6 +158,12 @@ private:
     // 纹理
     ui::ui_texture* current_texture();
     void clear_texture_cache();
+    // 视频帧取纹理：video_id + frame_index 解码 RGBA 像素经设备 create_texture/update_data
+    // 直接生成纹理（不落临时图片文件）；命中缓存时返回与 textures_[key] 共享控制块的 shared_ptr，
+    // 调用方直接持有它，不得从裸指针另建 shared_ptr，否则会双重拥有导致悬垂/重复释放。
+    // 失败返回空 shared_ptr 并经 on_message_ 给出降级提示。
+    std::shared_ptr<ui::ui_texture> frame_texture(const anno::image_record& rec);
+
 
     anno::project* proj_ = nullptr;
     std::function<ui::ui_device*()> get_device_;
@@ -166,9 +177,11 @@ private:
     anno::point_kind tool_point_kind_ = anno::point_kind::accurate;
     anno::point_role tool_point_role_ = anno::point_role::attached;
 
-    // 纹理缓存
+    // 纹理缓存（普通图片按 file 键；视频帧按 video_id/frame_index 键，避免与同名视频静态条目冲突）
     std::map<std::string, std::shared_ptr<ui::ui_texture>> textures_;
     std::shared_ptr<ui::ui_texture> current_tex_;
+    // 帧解码失败去重：同一失败帧只提示一次，避免每帧重绘刷屏；换项目/清缓存时重置。
+    std::set<std::string> frame_error_reported_;
 
     // 视图变换
     float scale_ = 1.0f;

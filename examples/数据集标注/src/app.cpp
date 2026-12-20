@@ -13,6 +13,7 @@
 #include "import.h"
 #include "paths.h"
 #include "theme.h"
+#include "video_frame.h"
 
 #include <UI/Window/core/font_manager.h>
 
@@ -198,8 +199,7 @@ bool app::initialize(const char* startup_folder) {
     canvas_.set_on_create_label([this]() -> int {
         if (!proj_.labels.empty()) return current_label_;
         int id = proj_.add_label("目标" + std::to_string(proj_.labels.size() + 1));
-        current_label_ = id;
-        refresh_label_list();
+        set_current_label(id);
         save_project(true);
         set_status("已自动创建标签「" + proj_.label_name(id) + "」，可在右侧管理");
         return id;
@@ -218,6 +218,7 @@ bool app::initialize(const char* startup_folder) {
     build_context_menu();
     build_point_context_menu();
     build_tool_dropdown();
+    build_split_dropdown();
 
     // 【关键】覆盖层控件创建后默认可见，必须先全部隐藏，
     // 否则启动时开始页/菜单/标签/导出四层叠在一起（初始界面错误）
@@ -227,6 +228,7 @@ bool app::initialize(const char* startup_folder) {
     hide_overlay(ctx_ov_);
     hide_overlay(pt_ctx_ov_);
     hide_overlay(tool_ov_);
+    hide_overlay(split_ov_);
     update_tool_buttons();
 
     // 初始布局 + resize 钩子
@@ -384,6 +386,16 @@ void app::build_right_panel() {
     tool_hdr_->set_text_color(color::from_hex(theme::text_2));
     main_controls_.push_back(tool_hdr_);
 
+    // 数据集划分切换：显示当前图/帧的 split，点击展开 train/val/test 菜单
+    split_btn_ = sc.add_control_model<button>();
+    split_btn_->set_text("划分：train ▼");
+    style_outline_button(split_btn_, theme::border_light, theme::text, 12);
+    split_btn_->on_click([this] {
+        if (split_ov_.visible) hide_overlay(split_ov_);
+        else open_split_dropdown(split_btn_->get_bounds().x, split_btn_->get_bounds().y);
+    });
+    main_controls_.push_back(split_btn_);
+
     // 框 / 点分体按钮：主区点击=应用上一次选择的子型，右侧 ^=展开菜单（下拉/上拉）
     auto make_split = [&](button*& main_btn, button*& arrow_btn,
                           std::function<void()> on_main) {
@@ -424,8 +436,8 @@ void app::build_right_panel() {
     label_list_ = sc.add_control_model<scroll_list>();
     label_list_->set_on_select([this](int idx) {
         if (idx < 0 || idx >= (int)proj_.labels.size()) return;
-        current_label_ = proj_.labels[idx].id;
-        refresh_label_list();
+        // 显示与绘制统一走 set_current_label：避免切换后显示 a 但画出 b。
+        set_current_label(proj_.labels[idx].id);
     });
     main_controls_.push_back(label_list_);
 
@@ -661,9 +673,8 @@ void app::build_label_dialog() {
             return;
         }
         int id = proj_.add_label(name);
-        current_label_ = id;
+        set_current_label(id);
         label_name_input_->set_text("");
-        refresh_label_list();
         refresh_box_list();
         save_project(true);
         set_status("已添加标签「" + name + "」");
@@ -690,8 +701,10 @@ void app::build_label_dialog() {
         }
         int id = proj_.labels[idx].id;
         proj_.remove_label(id);
-        if (current_label_ == id) current_label_ = proj_.labels.empty() ? -1 : proj_.labels[0].id;
-        refresh_label_list();
+        if (current_label_ == id)
+            set_current_label(proj_.labels.empty() ? -1 : proj_.labels[0].id);
+        else
+            refresh_label_list();
         refresh_box_list();
         save_project(true);
     });
@@ -702,10 +715,8 @@ void app::build_label_dialog() {
     style_outline_button(label_done_btn_, theme::accent, theme::accent, 12);
     label_done_btn_->on_click([this] {
         hide_overlay(label_ov_);
-        if (current_label_ < 0 && !proj_.labels.empty()) {
-            current_label_ = proj_.labels[0].id;
-            refresh_label_list();
-        }
+        if (current_label_ < 0 && !proj_.labels.empty())
+            set_current_label(proj_.labels[0].id);
         set_status(label_dialog_first_run_ ? "项目就绪，开始标注" : "标签已更新");
     });
     label_ov_.widgets.push_back(label_done_btn_);
@@ -941,6 +952,65 @@ void app::build_tool_dropdown() {
     add_overlay_sink(sc, tool_ov_, [this] { hide_overlay(tool_ov_); });
 }
 
+void app::build_split_dropdown() {
+    auto& sc = ui::window_manager::get().get_window(wid_).get_scene();
+    // 数据集划分下拉（轻量叠加，同子型下拉：不挂 scrim，sink 兜底点击外部/ESC 关闭）
+
+    auto* card = sc.add_control_model<panel>();
+    card->set_background_color(color::from_hex(theme::surface_2));
+    card->set_border_color(color::from_hex(theme::border_c));
+    card->set_border_width(1);
+    card->set_border_radius(6);
+    split_ov_.widgets.push_back(card);
+    split_drop_card_ = card;
+
+    // train/val/test 三项：点击即写回当前图/帧的 image_record::split 并静默保存
+    static const char* kSplitItems[3] = {"train（训练）", "val（验证）", "test（测试）"};
+    static const char* kSplitValues[3] = {"train", "val", "test"};
+    for (int i = 0; i < 3; ++i) {
+        auto* b = sc.add_control_model<button>();
+        style_flat_button(b, theme::surface_2, theme::border_c, theme::text, 12);
+        b->on_click([this, i] {
+            hide_overlay(split_ov_);
+            set_current_split(kSplitValues[i]);
+        });
+        split_drop_items_.push_back(b);
+        split_ov_.widgets.push_back(b);
+    }
+
+    add_overlay_sink(sc, split_ov_, [this] { hide_overlay(split_ov_); });
+}
+
+void app::open_split_dropdown(int anchor_x, int anchor_y) {
+    split_drop_x_ = anchor_x;
+    split_drop_y_ = anchor_y;
+    const std::string cur = current_record() ? current_record()->split : "train";
+    static const char* kSplitValues[3] = {"train", "val", "test"};
+    for (int i = 0; i < (int)split_drop_items_.size(); ++i) {
+        split_drop_items_[i]->set_text(std::string(kSplitValues[i]) +
+                                       (kSplitValues[i] == cur ? "  ← 当前" : ""));
+        split_drop_items_[i]->set_text_color(
+            color::from_hex(kSplitValues[i] == cur ? theme::accent : theme::text));
+    }
+    hide_all_overlays();
+    relayout_all(width_, height_);   // 按锚点计算下拉/上拉位置
+    show_overlay(split_ov_);
+}
+
+void app::set_current_split(const std::string& split) {
+    int cur = canvas_.current_image();
+    if (cur < 0 || cur >= (int)proj_.images.size()) {
+        set_status("请先选择一张图/帧再设置划分");
+        return;
+    }
+    if (!proj_.set_image_split(cur, split)) return;
+    // 划分变更属数据编辑，走既有静默自动保存链路写回 DSWY 的 images[].split。
+    save_project(true);
+    refresh_image_list();
+    refresh_status();
+    set_status("已把当前图/帧划分设为 " + split);
+}
+
 // ---- 工具激活：主按钮点击=应用“上一次选择”的子型 ----
 void app::activate_box_tool() {
     canvas_.set_tool(tool_rect);
@@ -1084,7 +1154,8 @@ void app::hide_overlay(overlay_ui& ov) {
     if (ov.sink) ov.sink->set_visible(false);
     ov.visible = false;
     if (!start_ov_.visible && !menu_ov_.visible && !label_ov_.visible &&
-        !export_ov_.visible && !ctx_ov_.visible && !pt_ctx_ov_.visible && !tool_ov_.visible)
+        !export_ov_.visible && !ctx_ov_.visible && !pt_ctx_ov_.visible && !tool_ov_.visible &&
+        !split_ov_.visible)
         set_main_enabled(true);
 }
 
@@ -1095,6 +1166,7 @@ void app::hide_all_overlays() {
     if (ctx_ov_.visible) hide_overlay(ctx_ov_);
     if (pt_ctx_ov_.visible) hide_overlay(pt_ctx_ov_);
     if (tool_ov_.visible) hide_overlay(tool_ov_);
+    if (split_ov_.visible) hide_overlay(split_ov_);
     // 开始页只有在已有图片时才允许隐藏
     if (start_ov_.visible && !proj_.images.empty()) hide_overlay(start_ov_);
 }
@@ -1193,25 +1265,33 @@ void app::save_project(bool silent) {
     }
     std::string target = proj_.save_target();
 
-    // R9 新建数据集：无源路径时首次保存弹窗定路径（写 DSWY），之后回填、原地。
+    // 从头标注首次保存：弹窗选定输出目录，直接产出完整 DSWY 目录
+    // （annotations/instances.json + images/），不再要求人工拼目录。
+    // 打开已有数据集的原地保存仍走 save_in_place，守 C3 结构保真，不受此处影响。
     if (target.empty()) {
         if (silent) return;   // 静默自动保存不弹窗，等用户主动保存定路径
-        ui::file_dialog_options opt;
-        opt.title = "保存数据集（DSWY）";
-        opt.default_filename = anno::paths::sanitize_dataset_name(proj_.name) + ".dswy.json";
-        opt.filters.push_back({"DSWY 数据集", "*.dswy.json;*.dswy;*.json"});
-        opt.filters.push_back({"所有文件", "*.*"});
-        opt.must_exist = false;
-        target = ui::file_dialog::save_file(opt);
-        if (target.empty()) {
+        std::string root = ui::file_dialog::select_folder(
+            "保存数据集（DSWY 完整目录：annotations/instances.json + images/）");
+        if (root.empty()) {
             set_status("已取消保存");
             return;
         }
-        proj_.source_path = target;
         proj_.source_is_legacy = false;
         // 从头标注按 DSWY 口径（准确=2/遮挡=1 与官方 COCO 一致）。
         proj_.source_v_accurate = 2;
         proj_.kpt_v_invert = true;
+
+        std::string err;
+        if (anno::dsio::save_full_directory(proj_, root, &err)) {
+            // 回填 source_path 指向目录内的 instances.json：后续编辑静默原地写回同一文件。
+            proj_.source_path = anno::paths::from_fs(
+                anno::paths::to_fs(root) / "annotations" / "instances.json");
+            set_status("已保存完整目录 → " + root +
+                       (err.empty() ? std::string() : std::string("；") + err));
+        } else {
+            set_status("保存失败: " + err);
+        }
+        return;
     }
 
     std::string err;
@@ -1453,8 +1533,10 @@ void app::load_labels_from_file() {
         set_status("加载失败: " + err);
         return;
     }
-    if (current_label_ < 0 && !proj_.labels.empty()) current_label_ = proj_.labels[0].id;
-    refresh_label_list();
+    if (current_label_ < 0 && !proj_.labels.empty())
+        set_current_label(proj_.labels[0].id);
+    else
+        refresh_label_list();
     save_project(true);
     set_status("已加载 " + std::to_string(proj_.labels.size() - before) + " 个标签");
 }
@@ -1477,6 +1559,14 @@ void app::set_current_image(int index) {
     refresh_status();
 }
 
+void app::set_current_label(int label_id) {
+    // 显示与绘制共用同一真源：先写 app 侧（驱动标签列表/状态栏显示），
+    // 再同步画布侧（驱动新框绘制的 label_id），切换后立即一致。
+    current_label_ = label_id;
+    canvas_.set_current_label(label_id);
+    refresh_label_list();
+}
+
 bool app::handle_shortcut(ui::ui_event& e) {
     auto* k = e.key();
     if (!k) return false;
@@ -1494,6 +1584,16 @@ bool app::handle_shortcut(ui::ui_event& e) {
     if (k->key_code == (int)ui::ui_key_code::right || k->key_code == (int)ui::ui_key_code::page_down ||
         (k->key_code == (int)ui::ui_key_code::d && !ctrl)) {
         if (cur + 1 < (int)proj_.images.size()) set_current_image(cur + 1);
+        return true;
+    }
+    // 逐帧导航专用键：Q 上一帧 / E 下一帧，按 video_id + frame_index 在同视频帧间切换。
+    // 与切图键（←/→、A/D、PgUp/PgDn）分开，保证普通图片导航语义零回归。
+    if (k->key_code == (int)ui::ui_key_code::q && !ctrl) {
+        if (!canvas_.navigate_frame(-1)) set_status("已经是该视频的第一帧");
+        return true;
+    }
+    if (k->key_code == (int)ui::ui_key_code::e && !ctrl) {
+        if (!canvas_.navigate_frame(1)) set_status("已经是该视频的最后一帧");
         return true;
     }
     if (k->key_code == (int)ui::ui_key_code::f) {
@@ -1518,7 +1618,10 @@ void app::refresh_image_list() {
     for (int i = 0; i < (int)proj_.images.size(); ++i) {
         const auto& rec = proj_.images[i];
         list_item it;
-        it.text = std::to_string(i + 1) + ". " + trim_file_name(rec.file);
+        std::string base = rec.is_frame
+                               ? anno::video::frame_display_label(proj_, rec)
+                               : trim_file_name(rec.file);
+        it.text = std::to_string(i + 1) + ". " + base;
         it.text_color = rec.boxes.empty() ? color::from_hex(theme::text_2)
                                           : color::from_hex(theme::ok_green);
         it.selected = (i == cur);
@@ -1590,18 +1693,29 @@ void app::refresh_box_list() {
 
 void app::refresh_status() {
     const auto* rec = current_record();
-    if (file_lbl_)
-        file_lbl_->set_text(rec ? rec->file : "未选择图像");
+    if (file_lbl_) {
+        std::string title = rec ? rec->file : "未选择图像";
+        if (rec && rec->is_frame) {
+            std::string frame_label = anno::video::frame_display_label(proj_, *rec);
+            if (!frame_label.empty()) title = frame_label;
+        }
+        file_lbl_->set_text(title);
+    }
     if (info_lbl_) {
         std::string info;
         if (rec) {
             info += std::to_string(rec->width) + "x" + std::to_string(rec->height);
             info += " · 缩放 " + std::to_string((int)canvas_.zoom_percent()) + "%";
             info += " · 标注 " + std::to_string((int)rec->boxes.size());
+            info += " · 划分 " + (rec->split.empty() ? "train" : rec->split);
             info += " · 光标(" + std::to_string(cursor_x_) + "," + std::to_string(cursor_y_) + ")";
         }
         info_lbl_->set_text(info);
     }
+    // 划分按钮跟随当前图/帧刷新显示真值（缺省按 train）
+    if (split_btn_)
+        split_btn_->set_text("划分：" + (rec ? (rec->split.empty() ? "train" : rec->split)
+                                             : "train") + " ▼");
 }
 
 void app::set_status(const std::string& msg) {
@@ -1650,27 +1764,29 @@ void app::relayout_all(int w, int h) {
     const int rw = kRightW - 20;
     if (right_bg_) right_bg_->set_bounds(rect(w - kRightW, y1, kRightW, y2 - y1));
     if (tool_hdr_) tool_hdr_->set_bounds(rect(rx, y1 + 10, rw, 18));
+    // 数据集划分切换按钮（居首，紧接着是框/点工具）
+    if (split_btn_) split_btn_->set_bounds(rect(rx, y1 + 32, rw, 28));
     // 框/点分体按钮：主区 + 30px ^ 展开区；箭头方向随下方空间下拉/上拉
     auto split_row = [&](button* main_btn, button* arrow_btn, int y) {
         if (main_btn) main_btn->set_bounds(rect(rx, y, rw - 30, 28));
         if (arrow_btn) arrow_btn->set_bounds(rect(rx + rw - 30, y, 30, 28));
     };
-    split_row(box_tool_btn_, box_tool_arrow_, y1 + 32);
-    split_row(point_tool_btn_, point_tool_arrow_, y1 + 64);
+    split_row(box_tool_btn_, box_tool_arrow_, y1 + 64);
+    split_row(point_tool_btn_, point_tool_arrow_, y1 + 96);
     auto arrow_glyph = [&](int row_y, int items) -> const char* {
         int menu_h = items * 32 + 16;
         return (row_y + 30 + menu_h + 8 <= h - kStatusH) ? "▼" : "▲";
     };
-    if (box_tool_arrow_) box_tool_arrow_->set_text(arrow_glyph(y1 + 32, 2));
-    if (point_tool_arrow_) point_tool_arrow_->set_text(arrow_glyph(y1 + 64, 4));
-    if (tool_hint_lbl_) tool_hint_lbl_->set_bounds(rect(rx, y1 + 96, rw, 16));
-    if (cur_label_lbl_) cur_label_lbl_->set_bounds(rect(rx, y1 + 118, rw, 18));
-    if (label_list_) label_list_->set_bounds(rect(rx, y1 + 140, rw, 140));
-    if (add_label_btn_) add_label_btn_->set_bounds(rect(rx, y1 + 288, (rw - 8) / 2, 28));
-    if (manage_label_btn_) manage_label_btn_->set_bounds(rect(rx + (rw - 8) / 2 + 8, y1 + 288,
+    if (box_tool_arrow_) box_tool_arrow_->set_text(arrow_glyph(y1 + 64, 2));
+    if (point_tool_arrow_) point_tool_arrow_->set_text(arrow_glyph(y1 + 96, 4));
+    if (tool_hint_lbl_) tool_hint_lbl_->set_bounds(rect(rx, y1 + 128, rw, 16));
+    if (cur_label_lbl_) cur_label_lbl_->set_bounds(rect(rx, y1 + 150, rw, 18));
+    if (label_list_) label_list_->set_bounds(rect(rx, y1 + 172, rw, 140));
+    if (add_label_btn_) add_label_btn_->set_bounds(rect(rx, y1 + 320, (rw - 8) / 2, 28));
+    if (manage_label_btn_) manage_label_btn_->set_bounds(rect(rx + (rw - 8) / 2 + 8, y1 + 320,
                                                               (rw - 8) / 2, 28));
-    if (boxes_hdr_) boxes_hdr_->set_bounds(rect(rx, y1 + 328, rw, 18));
-    if (box_list_) box_list_->set_bounds(rect(rx, y1 + 350, rw, y2 - y1 - 398));
+    if (boxes_hdr_) boxes_hdr_->set_bounds(rect(rx, y1 + 360, rw, 18));
+    if (box_list_) box_list_->set_bounds(rect(rx, y1 + 382, rw, y2 - y1 - 430));
     if (del_box_btn_) del_box_btn_->set_bounds(rect(rx, y2 - 40, rw, 28));
 
     // ---- 状态栏 ----
@@ -1689,6 +1805,7 @@ void app::relayout_all(int w, int h) {
     relayout_overlay(ctx_ov_);    // 右键菜单 sink 兜底需覆盖整窗（scrim 已不创建）
     relayout_overlay(pt_ctx_ov_); // 点右键菜单同为轻量叠加
     relayout_overlay(tool_ov_);   // 子型下拉同为轻量叠加
+    relayout_overlay(split_ov_);  // 划分下拉同为轻量叠加
 
     // 开始页
     if (start_card_) {
@@ -1804,6 +1921,27 @@ void app::relayout_all(int w, int h) {
         tool_drop_card_->set_bounds(rect(cx, cy, cw, ch));
         for (int i = 0; i < n; ++i)
             tool_drop_items_[i]->set_bounds(rect(cx + 8, cy + 8 + i * 32, cw - 16, 28));
+    }
+
+    // 数据集划分下拉（3 项：train/val/test；默认下拉，下方空间不足时上拉）
+    if (split_drop_card_) {
+        int n = (int)split_drop_items_.size();
+        if (n < 1) n = 1;
+        int cw = 190, ch = n * 32 + 16;
+        int cx = split_drop_x_ - (cw - 30);   // 右缘与按钮右缘对齐
+        if (cx + cw > w - 8) cx = w - cw - 8;
+        if (cx < 8) cx = 8;
+        int cy;
+        split_drop_up_ = (split_drop_y_ + 30 + ch + 8 > h - kStatusH);
+        if (split_drop_up_) {
+            cy = split_drop_y_ - ch - 2;
+            if (cy < kTitlebarH + 4) cy = kTitlebarH + 4;
+        } else {
+            cy = split_drop_y_ + 30;
+        }
+        split_drop_card_->set_bounds(rect(cx, cy, cw, ch));
+        for (int i = 0; i < n; ++i)
+            split_drop_items_[i]->set_bounds(rect(cx + 8, cy + 8 + i * 32, cw - 16, 28));
     }
 }
 

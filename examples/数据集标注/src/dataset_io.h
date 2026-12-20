@@ -30,6 +30,11 @@ bool is_dswy_requested(const project& proj);
 // 复用 coco_pose_exporter::export_to 的序列化逻辑；不复制图片、不依赖 UI。
 bool build_instances_json(const project& proj, std::string& out_text, std::string* err);
 
+// 将项目导出为完整 DSWY 目录：<root>/annotations/instances.json（带 protocol/
+// protocol_version、videos[]）+ <root>/images/（复制图片）。文件名固定 instances.json。
+// 供目录型 DSWY 导出器与从头标注首次保存共用（STANDARDS §8 复用）；err 承载部分跳过提示。
+bool save_full_directory(const project& proj, const std::string& root, std::string* err);
+
 // 将项目原地写回 source_path。结构保真由 proj.source_is_legacy 决定。
 bool save_in_place(const project& proj, std::string* err);
 

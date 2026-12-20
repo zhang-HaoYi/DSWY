@@ -32,6 +32,38 @@ std::string lower_ascii(std::string s) {
     return s;
 }
 
+// 从项目构造 DSWY 数据集：复用 build_instances_json 的实例表文本，经
+// load_string(legacy) 重解析后打 DSWY 标识并追加 videos[]。导出与原地保存共用。
+bool make_dswy_data(const project& proj, parser::dswy::dataset& out, std::string* err) {
+    std::string instances_text;
+    std::string build_err;
+    if (!build_instances_json(proj, instances_text, &build_err)) {
+        if (err) *err = build_err;
+        return false;
+    }
+    auto parsed = parser::dswy::load_string(instances_text,
+                                            parser::dswy::read_mode::legacy);
+    if (!parsed.ok()) {
+        if (err) *err = "实例表重解析失败: " + parsed.error_string();
+        return false;
+    }
+    out = std::move(parsed.value());
+    parser::dswy::mark_dswy(out);
+    for (const auto& v : proj.videos) {
+        parser::dswy::video d;
+        d.id = v.id;
+        d.file_name = v.file;
+        d.width = v.width;
+        d.height = v.height;
+        d.fps = v.fps;
+        d.frame_count = v.frame_count;
+        d.split = v.split;
+        out.videos.push_back(d);
+    }
+    out.has_videos = !proj.videos.empty();
+    return true;
+}
+
 } // namespace
 
 std::string external_name_for(const std::string& source_path, bool is_legacy) {
@@ -228,6 +260,56 @@ bool save_in_place(const project& proj, std::string* err) {
     if (!wr.ok()) {
         if (err) *err = "写回失败: " + wr.error_string();
         return false;
+    }
+    return true;
+}
+
+bool save_full_directory(const project& proj, const std::string& root, std::string* err) {
+    if (root.empty()) {
+        if (err) *err = "导出目录为空";
+        return false;
+    }
+    namespace fsx = std::filesystem;
+    fsx::path root_path = to_fs(root);
+    fsx::path img_dir = root_path / "images";
+    auto mk = file::mkdir(img_dir, true);
+    if (!mk.ok() && !fsx::is_directory(img_dir)) {
+        if (err) *err = "创建 images/ 目录失败: " + mk.error_string();
+        return false;
+    }
+
+    // 构造 DSWY 数据集（带 protocol/protocol_version 与 videos[]），复用原地保存同一套
+    // 实例表序列化 + DSWY 标识逻辑（STANDARDS §8），不另写一套 JSON 序列化。
+    parser::dswy::dataset data;
+    std::string build_err;
+    if (!make_dswy_data(proj, data, &build_err)) {
+        if (err) *err = build_err;
+        return false;
+    }
+
+    // 复制图片到 images/：文件名固定取 im.file 的 basename，与原 coco_pose_exporter 同口径。
+    int skipped = 0;
+    for (const auto& im : proj.images) {
+        fsx::path src = to_fs(im.file);
+        if (!src.is_absolute()) src = to_fs(proj.image_dir) / src;
+        fsx::path dst = img_dir / to_fs(im.file).filename();
+        std::error_code ec;
+        if (fsx::exists(src)) {
+            fsx::copy_file(src, dst, fsx::copy_options::overwrite_existing, ec);
+            if (ec) ++skipped;
+        } else {
+            ++skipped;
+        }
+    }
+
+    auto wr = parser::dswy::save_file(root_path / "annotations" / "instances.json", data);
+    if (!wr.ok()) {
+        if (err) *err = "写 instances.json 失败: " + wr.error_string();
+        return false;
+    }
+    if (skipped > 0 && err) {
+        *err = "已导出，" + std::to_string(skipped) +
+               " 张图片复制失败（源文件缺失或无权限）";
     }
     return true;
 }

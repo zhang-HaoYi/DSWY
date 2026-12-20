@@ -120,6 +120,79 @@ bool DatasetRegistry::is_registered(const std::string& type) {
 // ==============================================================================
 namespace {
 
+// T5：从 dataset path 推导 images_dir，覆盖"新导出完整目录在任意位置"的场景。
+// 优先使用 config.images_dir（调用方显式指定）；否则按输入路径形态推导：
+//   - 完整目录 <root> 或 <root>/annotations/instances.json -> <root>/images
+//   - 直接路径指向 <file>.dswy.json / instances.json        -> 其父目录的 images 子目录
+//   - ndjson 文件 / 其他                                    -> exe 侧同名缓存目录 images（旧口径回退）
+// 最后做存在性校验：推导出的目录不存在时回退 exe 锚，保证既有缓存行为零回归。
+std::filesystem::path resolve_images_dir(
+        const data::DatasetConfig& config,
+        const std::filesystem::path& dataset_path) {
+    if (!config.images_dir.empty()) {
+        return std::filesystem::path(config.images_dir);
+    }
+    if (dataset_path.empty()) return {};
+
+    std::error_code ec;
+    std::filesystem::path root;
+    if (std::filesystem::is_directory(dataset_path, ec) && !ec) {
+        root = dataset_path;
+    } else if (dataset_path.filename() == "instances.json" &&
+               dataset_path.has_parent_path()) {
+        root = dataset_path.parent_path().filename() == "annotations" &&
+               dataset_path.parent_path().has_parent_path()
+                   ? dataset_path.parent_path().parent_path()
+                   : dataset_path.parent_path();
+    } else if (dataset_path.has_parent_path()) {
+        root = dataset_path.parent_path();
+    }
+
+    if (!root.empty()) {
+        auto candidate = root / "images";
+        if (std::filesystem::is_directory(candidate, ec) && !ec) return candidate;
+    }
+
+    // exe 侧同名缓存回退（旧行为）
+    const std::string dataset_name =
+        data::ndjson_converter::extract_dataset_name_from_path(dataset_path);
+    if (!dataset_name.empty()) {
+        auto fallback = data::ndjson_converter::get_images_dir(dataset_name);
+        if (std::filesystem::is_directory(fallback, ec) && !ec) return fallback;
+    }
+    return root.empty() ? std::filesystem::path(dataset_path) / "images" : root / "images";
+}
+
+// T5：判断 instances.json 是否带 DSWY 协议标识（info.protocol=DSWY_data_json）。
+// 仅做轻量 JSON 文本解析（复用 dswy_codec::load_file 的 auto_detect），
+// 调用方据此决定是否按 DswyDataset 语义直读。ndjson 转出的无 protocol 文件
+// 亦按用户口径走 DswyDataset（DetectDataset 超集，向下兼容普通 COCO 框），
+// 因此本函数返回 false 时调用方仍然使用 DswyDataset，仅用于日志区分。
+bool is_dswy_protocol(const std::filesystem::path& json_path) {
+    auto res = parser::dswy::load_file(json_path, parser::dswy::read_mode::auto_detect);
+    return res.ok() && res.value().info_data.has_protocol &&
+           res.value().info_data.protocol == parser::dswy::kProtocolName;
+}
+
+// T5：统一按 DswyDataset 语义直读任意 instances.json / DSWY JSON。
+// auto_detect 对无 protocol 的 legacy/ndjson 转出文件同样可读（v 口径不翻转），
+// DswyDataset 是 DetectDataset 超集，普通 COCO 框逐位兼容。
+std::shared_ptr<data::Dataset> load_as_dswy(
+        const std::filesystem::path& json_path,
+        const data::DatasetConfig& config,
+        const std::filesystem::path& images_dir) {
+    auto load_res = data::DswyDataset::load_file(
+        json_path, images_dir,
+        static_cast<size_t>(config.img_size),
+        static_cast<size_t>(config.cache_size));
+    if (!load_res.ok()) {
+        print(MES::_war, "DatasetRegistry[T5]: instances.json 按 DSWY 语义直读失败: {}",
+              load_res.message());
+        return nullptr;
+    }
+    return std::make_shared<data::DswyDataset>(std::move(load_res.value()));
+}
+
 // R10 同名 DSWY 缓存候选查找：平铺布局 xxx.ndjson ↔ res/datasets/xxx/
 // 当 instances.json 不存在时，检查同 stem 缓存目录内的 DSWY 文件：
 //   <dataset_dir>/annotations/dataset.dswy.json 或 <dataset_dir>/<stem>.dswy.json
@@ -160,12 +233,7 @@ std::shared_ptr<data::Dataset> create_ndjson_dataset(
             !data::ndjson_converter::has_coco_dataset(dataset_name)) {
             auto dswy_cached = find_cached_dswy(dataset_name);
             if (!dswy_cached.empty()) {
-                std::filesystem::path images_dir;
-                if (!config.images_dir.empty()) {
-                    images_dir = std::filesystem::path(config.images_dir);
-                } else {
-                    images_dir = dswy_cached.parent_path().parent_path() / "images";
-                }
+                auto images_dir = resolve_images_dir(config, dswy_cached);
                 auto load_res = data::DswyDataset::load_file(
                     dswy_cached, images_dir,
                     static_cast<size_t>(config.img_size),
@@ -180,35 +248,31 @@ std::shared_ptr<data::Dataset> create_ndjson_dataset(
     }
 
     // 1. 调用 ndjson_converter::load_or_convert 获取 COCO JSON 路径
+    //    传入显式 dataset_name：config.path 为完整目录/instances.json 时也能走缓存命中与早退。
+    const std::filesystem::path dataset_path(config.path);
+    const std::string dataset_name =
+        data::ndjson_converter::extract_dataset_name_from_path(dataset_path);
     auto coco_result = data::ndjson_converter::load_or_convert(
-        std::filesystem::path(config.path), config.download_images);
+        dataset_path, dataset_name, config.download_images);
     if (!coco_result.ok()) {
         print(MES::_war, "DatasetRegistry[ndjson]: ndjson_converter 失败: {}",
               coco_result.error_string());
         return nullptr;
     }
 
-    // 2. 确定 images_dir：为空时从数据集名自动推导
-    std::filesystem::path images_dir;
-    if (!config.images_dir.empty()) {
-        images_dir = std::filesystem::path(config.images_dir);
-    } else {
-        // 对齐旧分支：从 COCO 路径推导 images 目录
-        // coco_path = <dataset_root>/annotations/instances.json
-        // images_dir = <dataset_root>/images
-        images_dir = coco_result.value().parent_path().parent_path() / "images";
-    }
+    // 2. images_dir：优先 config.images_dir，否则由 dataset path 推导，exe 目录回退
+    auto images_dir = resolve_images_dir(config, dataset_path);
 
-    // 3. 用 COCO 路径创建 DetectDataset
+    // 3. T5：instances.json 一律按 DswyDataset 语义直读
+    //    带 info.protocol=DSWY_data_json 时保留关键点/v口径/视频帧；
+    //    ndjson 转出的无 protocol 文件亦走 DswyDataset（DetectDataset 超集，向下兼容普通 COCO 框）。
+    if (is_dswy_protocol(coco_result.value())) {
+        print(MES::_inf, "DatasetRegistry[ndjson]: instances.json 带 DSWY 协议，按 DswyDataset 语义直读");
+    }
     try {
-        auto ds = std::make_shared<data::DetectDataset>(
-            coco_result.value(),
-            images_dir,
-            static_cast<size_t>(config.img_size),
-            static_cast<size_t>(config.cache_size));
-        return ds;
+        return load_as_dswy(coco_result.value(), config, images_dir);
     } catch (const std::exception& e) {
-        print(MES::_war, "DatasetRegistry[ndjson]: DetectDataset 构造异常: {}", e.what());
+        print(MES::_war, "DatasetRegistry[ndjson]: DswyDataset 构造异常: {}", e.what());
         return nullptr;
     }
 }
@@ -230,6 +294,8 @@ std::shared_ptr<data::Dataset> create_coco_dataset(
 }
 
 // "dswy" 工厂：DSWY_data_json 直读，产出 [N,5] 与关键点
+// 支持三种入口：完整目录（含 annotations/instances.json）、instances.json 文件、
+// 任意 .dswy.json 文件。images_dir 由 dataset path 推导，不锚 exe 目录。
 std::shared_ptr<data::Dataset> create_dswy_dataset(
         const data::DatasetConfig& config) {
     std::filesystem::path dswy_path(config.path);
@@ -237,13 +303,18 @@ std::shared_ptr<data::Dataset> create_dswy_dataset(
         print(MES::_war, "DatasetRegistry[dswy]: DSWY 文件不存在: {}", config.path);
         return nullptr;
     }
-    std::filesystem::path images_dir;
-    if (!config.images_dir.empty()) {
-        images_dir = std::filesystem::path(config.images_dir);
-    } else {
-        images_dir = dswy_path.parent_path() / "images";
+    std::error_code ec;
+    if (std::filesystem::is_directory(dswy_path, ec) && !ec) {
+        auto instances = dswy_path / "annotations" / "instances.json";
+        if (!std::filesystem::is_regular_file(instances, ec) || ec) {
+            print(MES::_war, "DatasetRegistry[dswy]: 完整目录缺少 annotations/instances.json: {}",
+                  config.path);
+            return nullptr;
+        }
+        dswy_path = instances;
     }
 
+    auto images_dir = resolve_images_dir(config, std::filesystem::path(config.path));
     auto load_res = data::DswyDataset::load_file(
         dswy_path, images_dir,
         static_cast<size_t>(config.img_size),

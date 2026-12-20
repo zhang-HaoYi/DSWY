@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <unordered_map>
 #include <vector>
 
 #include "mylib/result.hpp"
@@ -74,7 +75,8 @@ private:
                 size_t cache_size,
                 std::vector<std::vector<DswyKeypoint>> keypoints_by_image,
                 bool has_video_frames,
-                bool is_legacy);
+                bool is_legacy,
+                std::unordered_map<int, std::string> video_files);
 
     std::vector<std::vector<DswyKeypoint>> keypoints_by_image_;
     bool has_video_frames_ = false;

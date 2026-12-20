@@ -894,6 +894,13 @@ set_target_properties(test_overfit_single_image PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests/$<CONFIG>"
 )
 add_test(NAME test_overfit_single_image COMMAND test_overfit_single_image)
+# T6 收尾小修：本测试用仓库根相对路径加载真实数据集
+# （tests/ai/neural_network/test_overfit_single_image.cpp:48 `examples/ai_cli/tools/res/datasets/123.ndjson`）；
+# ctest 缺省 cwd=build 找不到文件而硬失败。固定 cwd=仓库根，不改任何断言/阈值。
+# 写法照抄本文件 test_gpu_cpu_benchmark 条目（set_tests_properties + WORKING_DIRECTORY）。
+set_tests_properties(test_overfit_single_image PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
 
 # ------------------------------------------------------------------------------
 # 激活算子 GPU/CPU 数值对拍（最少传输/对拍/回退验证）
@@ -3367,18 +3374,24 @@ endif()
 add_test(NAME test_trainer_onnx_export COMMAND test_trainer_onnx_export)
 set_tests_properties(test_trainer_onnx_export PROPERTIES TIMEOUT 300)
 # ==============================================================================
-# T6：训练路径调试层（train profile）—— 两个同源 target，只差 MYLIB_V3_PROFILE 一个宏
+# T6：训练路径调试层（train profile）—— 两个同源 target（宏值随统一入口）
 #
-# 方案 docs/compose/plans/2026-12-12-v3执行器train变体生产化.md §6 T6（C7）。
+# 方案 docs/compose/plans/2026-12-12-v3执行器train变体生产化.md §6 T6（C7）；
+# 开关口径见 docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md §6 T2。
 #
-# ① test_v3_train_profile（镜像开态）：把 v3/train 的全部 7 个 TU 与本用例一起按
-#    MYLIB_V3_PROFILE=1 编译（COMPILE_DEFS 是目标级宏，与 t10_pose_prof 同一先例：
-#    不改生产头、不改 CMakeCache、不新增 option）。因此不链接 ai_neural_network_v3_train
-#    （否则同名符号重复），其余依赖与 test_trainer_onnx_export 同形。
-#    它验证产物 schema 自洽、阶段/节点行数与计划/步数一致、开态与关态位级相同。
-# ② test_v3_train_profile_off（生产库关态）：只编译本用例并链接生产 train 库，
-#    Release 缺省 MYLIB_V3_PROFILE=0 ⇒ 插桩整段消失；验证关态两次训练位级相同，
-#    并打印与 ① 必须相同的输出指纹 [v3-train-profile][gate] outputs fnv1a64=...
+# ① test_v3_train_profile（镜像开态）：把 v3/train 的全部 7 个 TU 与本用例一起
+#    编译（不链接 ai_neural_network_v3_train，否则同名符号重复），其余依赖与
+#    test_trainer_onnx_export 同形。原目标级 COMPILE_DEFS MYLIB_V3_PROFILE=1 已按
+#    T2 移除（C3：调试开关禁止目标级私带，ODR 混态清零）——开态改由统一 cmake
+#    入口提供：cmake -S . -B build -DMYLIB_DEBUG_LAYER=ON 配置后，全局
+#    -DMYLIB_V3_PROFILE=1 同时作用于本 target 与其链接的生产库（同值无分叉）；
+#    入口关闭时本 target 走构型缺省（Debug 开 / Release 关，同样与生产库同值）。
+#    用例内 #if MYLIB_V3_PROFILE 两态分支保证两种取值下都编得过、跑得绿，
+#    并验证产物 schema 自洽、阶段/节点行数与计划/步数一致、开态与关态位级相同。
+# ② test_v3_train_profile_off（生产库对照）：只编译本用例并链接生产 train 库，
+#    与 ① 的差异只剩「7 个 TU 内联编译 vs 链接生产库」，宏值两者恒同；
+#    打印的输出指纹 [v3-train-profile][gate] outputs fnv1a64=... 必须相同
+#    （关态位级由入口关闭 + Release 构型回归，开态位级由入口开启配置回归）。
 #
 # 定向：
 #   cmake --build build --config Release --target test_v3_train_profile test_v3_train_profile_off
@@ -3395,7 +3408,6 @@ mylib_add_executable(
             ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/train/trainer.cpp
             ${CMAKE_SOURCE_DIR}/src/AI/neural_network/v3/train/train_profile.cpp
     DEPENDS ai_neural_network_v3_frontend ai_neural_network_v3 ai_neural_network debug_test
-    COMPILE_DEFS MYLIB_V3_PROFILE=1
 )
 target_link_libraries(test_v3_train_profile PRIVATE
     $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_opengl>
@@ -3635,6 +3647,7 @@ endif()
 add_test(NAME bench_train_perf COMMAND bench_train_perf)
 set_tests_properties(bench_train_perf PROPERTIES TIMEOUT 60)
 
+# ==============================================================================
 # V3 T6 验证指标表（validation-metrics，2026-12-20）：合成用例钉住 P/R/mAP50/
 # mAP50-95 的 101 点插值、IoU 0.5:0.05:0.95、最大 F1、低 conf 与空集确定性。
 # 末尾纯追加，配方照 test_v3_save_artifacts 块：DEPENDS train 库 + v3 库 +

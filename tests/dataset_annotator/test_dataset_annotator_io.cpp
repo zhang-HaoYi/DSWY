@@ -188,15 +188,17 @@ DEBUG_TEST(dataset_annotator_io, dswy_structure_fidelity) {
     DEBUG_EXPECT_TRUE(contains(text, "\"protocol_version\":\"1.0\""));
 }
 
-// 新建数据集：无源路径时 save_target 为空（UI 首次弹窗定路径），
-// 定路径后回填 source_path、再保存原地写回同一路径（不弹窗）。
+// 新建数据集：无源路径时 save_target 为空（UI 首次弹窗定目录）。
+// 新口径（用户增补裁定）：首次保存产出完整目录 annotations/instances.json + images/，
+// 不再写单文件 名称.dswy.json；完整目录构造由 dsio::save_full_directory 承担，
+// 本用例仍钉住」定路径后 source_path 指向 instances.json、save_target 非空、原地写回同一路径」。
 DEBUG_TEST(dataset_annotator_io, new_dataset_first_path_then_inplace) {
     anno::project p = make_project();
     DEBUG_EXPECT_TRUE(p.source_path.empty());
     DEBUG_EXPECT_TRUE(p.save_target().empty());
 
     fs::path dir = unique_dir("new_dataset");
-    fs::path target = dir / "new.dswy.json";
+    fs::path target = dir / "annotations" / "instances.json";
     p.source_path = u8(target);
     p.source_is_legacy = false;
     p.source_v_accurate = 2;
@@ -210,6 +212,8 @@ DEBUG_TEST(dataset_annotator_io, new_dataset_first_path_then_inplace) {
     std::string text = read_text(target);
     DEBUG_EXPECT_TRUE(contains(text, "\"protocol\":\"DSWY_data_json\""));
     DEBUG_EXPECT_FALSE(fs::exists(anno::paths::to_fs(p.working_file())));
+    // 旧口径单文件不再产生
+    DEBUG_EXPECT_FALSE(fs::exists(dir / "new.dswy.json"));
 }
 
 // face-dataset2 detect 集按现状 can_import 失败，现可打开（A2 legacy）。

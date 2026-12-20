@@ -26,7 +26,7 @@ DatasetRegistry 托管数据集工厂映射，是四个注册表里唯一带 fal
 | 内置数据集工厂 | 本模块（静态 DatasetRegistrar） | ndjson / coco / dswy，不走 [builtin_registry.md](./builtin_registry.md) |
 | 数据集读取语义 | [../data/dataset.md](../data/dataset.md)、[../data/detect_dataset.md](../data/detect_dataset.md) | 本模块不涉及 |
 | ndjson 转换 | [../data/ndjson_converter.md](../data/ndjson_converter.md) | ndjson 工厂的第一步 |
-| DSWY 直读 | [../data/dswy_dataset.md](../data/dswy_dataset.md) | dswy 工厂与 ndjson 同名缓存命中分支 |
+| DSWY 直读 | [../data/dswy_dataset.md](../data/dswy_dataset.md) | dswy 工厂、ndjson 同名缓存命中分支与 instances.json 统一直读分支 |
 
 设计要点：
 
@@ -35,6 +35,7 @@ DatasetRegistry 托管数据集工厂映射，是四个注册表里唯一带 fal
 3. ndjson、coco 与 dswy 三个内置工厂在程序启动时由文件级静态 `DatasetRegistrar` 注册，早于任何调用。
 4. 工厂内部捕获 `std::exception` 转为 nullptr（返回失败），不把异常抛给调用方。
 5. ndjson 工厂在缓存判定处有增量分支：instances.json 不存在时查同名平铺的 DSWY 文件，命中则直读并跳过转换与下载；该分支不改既有 has_coco_dataset 命中路径（R11）。
+6. T5：instances.json 一律按 DswyDataset 语义直读（DswyDataset 是 DetectDataset 超集，向下兼容普通 COCO 框，保留关键点/v 口径/视频帧）；images_dir 从 dataset path 推导，不再只锚 exe 目录；ndjson 工厂在完整目录无 ndjson 文件时也可经转换器早退加载。
 
 ## 2. 引入方式与依赖
 
@@ -99,9 +100,18 @@ DatasetConfig 消费的字段：
 
 | 类型名 | 流程 | images_dir 缺省 |
 |---|---|---|
-| ndjson | 缓存判定处增量查同名 DSWY，未命中则 `ndjson_converter::load_or_convert(path, download_images)` 得 COCO JSON 路径，再建 DetectDataset | `<数据集根>/images`（由 COCO 路径 `annotations/instances.json` 的父目录的父目录推导；DSWY 命中时由 DSWY 文件的父目录的父目录推导） |
+| ndjson | 缓存判定处增量查同名 DSWY，未命中则 `ndjson_converter::load_or_convert(path, dataset_name, download_images)` 得 COCO JSON 路径，再按 DswyDataset 语义直读 | T5 统一由 `resolve_images_dir` 推导：config.images_dir 优先，否则从 dataset path 结构定位 `<root>/images`，exe 侧同名缓存目录回退 |
 | coco | 直接 `DetectDataset(path, images_dir, img_size, cache_size)` | 无推导，原样传入 |
-| dswy | 校验文件存在后 `DswyDataset::load_file` 直读，产出 [N,5] 与关键点 | DSWY 文件所在目录下的 images 子目录 |
+| dswy | 支持完整目录（含 annotations/instances.json）、instances.json 文件、任意 dswy JSON；校验后 `DswyDataset::load_file` 直读，产出 [N,5] 与关键点 | T5 统一由 `resolve_images_dir` 推导，不再只锚 `dswy_path.parent()/images` |
+
+T5 的 `resolve_images_dir` 推导规则（config.images_dir 非空时直接采用）：
+
+| 输入形态 | images_dir |
+|---|---|
+| 完整目录 `<root>` | `<root>/images`（存在性校验，不存在则回退 exe 侧同名缓存） |
+| `<root>/annotations/instances.json` | `<root>/images` |
+| `<root>/xxx.dswy.json` | `<root>/images` |
+| ndjson 文件 / 其他 | exe 侧 `<datasets_dir>/<stem>/images` 回退 |
 
 ## 4. API 参考
 
@@ -238,7 +248,19 @@ ndjson 工厂在调用 `load_or_convert` 之前插入只读判定，不改动转
 
 该分支解决「同名 dswy = ndjson 缓存」的平铺布局判定，优先级低于既有 instances.json（两者共存时走 instances.json）。
 
-### 5.6 v 口径分流（协议 §9.3）
+### 5.6 instances.json 统一 DSWY 语义（T5）
+
+instances.json 一律用 `DswyDataset::load_file` 直读，不再用 DetectDataset：
+
+| 判定 | 处理 |
+|---|---|
+| info.protocol=DSWY_data_json | 按 DSWY 语义直读，保留关键点、v 口径、视频帧 |
+| 无 protocol（ndjson 转出 / legacy COCO） | 仍按 DswyDataset 语义直读，DetectDataset 超集向下兼容普通 COCO 框；auto_detect 走 legacy 分支，v 不翻转 |
+| 直读失败 | 打 warning 后返回 nullptr，触发 fallback |
+
+`is_dswy_protocol` 仅做轻量判定用于日志区分，不改变"一律走 DswyDataset"的分流结果。ndjson 工厂在完整目录无 ndjson 文件时，经 `load_or_convert` 的 T5 早退拿到 instances.json 路径后同样走此语义。
+
+### 5.7 v 口径分流（协议 §9.3）
 
 | 路径 | 口径 | 是否降级 |
 |---|---|---|
@@ -326,9 +348,9 @@ create_or_null(const AI::neural_network::data::DatasetConfig& config) {
 
 只尝试 `fallback` 列表。type 与 fallback 都为空才报 `invalid_argument`。
 
-**Q：ndjson 的 images_dir 不填会用哪里？**
+**Q：ndjson / dswy 的 images_dir 不填会用哪里？**
 
-从转换出的 COCO JSON 路径推导：COCO 路径是 `<数据集根>/annotations/instances.json`，图片目录取 `<数据集根>/images`。显式填写 `images_dir` 则用填写值。
+T5 起统一由 `resolve_images_dir` 从 dataset path 推导：完整目录或 instances.json 取 `<root>/images`，dswy JSON 取同目录 images，ndjson 文件回退 exe 侧同名缓存目录。显式填写 `images_dir` 则用填写值。推导出的目录不存在时回退 exe 侧缓存，保证旧行为不回归。
 
 **Q：为什么 ndjson 转换失败的原因在错误消息里看不到？**
 
@@ -336,7 +358,7 @@ ndjson 工厂把转换失败转成 nullptr，`create` 只知道「工厂返回 n
 
 **Q：同名 dswy 与 instances.json 同时存在时走哪条？**
 
-走既有 instances.json 路径。增量分支只在 instances.json 不存在时才查 DSWY 文件，旧缓存命中行为零改动。
+走既有 instances.json 路径。增量分支只在 instances.json 不存在时才查 DSWY 文件，旧缓存命中行为零改动。T5 起这条 instances.json 路径按 DswyDataset 语义直读（见 §5.6）。
 
 **Q：怎样直接读一份 DSWY 文件而不经 NDJSON 转换？**
 

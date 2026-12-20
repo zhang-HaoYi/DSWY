@@ -12,6 +12,7 @@ set(ANNOTATOR_SOURCES
     src/dataset_io.cpp
     src/import.cpp
     src/export.cpp
+    src/video_frame.cpp
 )
 
 add_executable(dataset_annotator ${ANNOTATOR_SOURCES})
@@ -27,6 +28,17 @@ target_link_libraries(dataset_annotator PRIVATE
     mylib_parser
     mylib_message
 )
+
+# 视频帧解码底座：cv::VideoCapture（C4，不引 FFmpeg CLI）。
+# OpenCV 可选：未找到时 video_frame.cpp 走无解码降级分支，标注软件其余功能不受影响。
+find_package(OpenCV QUIET)
+if(OpenCV_FOUND)
+    target_link_libraries(dataset_annotator PRIVATE ${OpenCV_LIBS})
+    target_compile_definitions(dataset_annotator PRIVATE USE_OPENCV)
+    message(STATUS "数据集标注: OpenCV ${OpenCV_VERSION} 已找到，视频帧真实解码已启用")
+else()
+    message(STATUS "数据集标注: OpenCV 未找到，视频帧走降级提示（不阻断）")
+endif()
 
 # 输出目录：项目约定 build/bin/<配置>/数据集标注/
 set_target_properties(dataset_annotator PROPERTIES

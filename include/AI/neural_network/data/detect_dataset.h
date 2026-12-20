@@ -21,6 +21,12 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef USE_OPENCV
+#include <opencv2/videoio.hpp>
+#else
+namespace cv { class Mat; }
+#endif
+
 #include "mylib/result.hpp"
 #include "AI/neural_network/data/dataset.h"
 #include "AI/neural_network/data/ndjson_converter.h"
@@ -110,12 +116,19 @@ protected:
         int img_width, int img_height, float img_size);
 
     // 图像内部条目
+    // 视频帧条目（has_video_id/has_frame_index 均为 true）以 video_id + frame_index
+    // 定位真实帧；file_name 此时仅为视频文件名，不参与帧定位（协议 §5.4）
     struct ImageEntry {
         std::string file_name;
         int width = 0;
         int height = 0;
         std::string split;
         std::vector<Box> boxes;
+        int video_id = 0;
+        int frame_index = 0;
+        int frame_count = 0;   // 协议 videos[].frame_count，<=0 表示未知，不做越界校验
+        bool has_video_id = false;
+        bool has_frame_index = false;
     };
 
     // LRU 缓存类型
@@ -123,10 +136,12 @@ protected:
     using cache_map_t = std::unordered_map<size_t, cache_list_t::iterator>;
 
     // 私有构造：从已解析的图像条目直接构建（供 load_coco 使用）
+    // video_files：video_id → videos[].file_name，供帧条目按 video_id 定位视频文件
     DetectDataset(std::vector<ImageEntry> images,
                   const std::filesystem::path& images_dir,
                   size_t img_size,
-                  size_t cache_size);
+                  size_t cache_size,
+                  std::unordered_map<int, std::string> video_files = {});
 
     // 解析 COCO annotations
     mylib::result<void> load_annotations_(const std::filesystem::path& coco_path);
@@ -146,7 +161,14 @@ protected:
     // 从缓存数据构建 Sample
     Sample build_sample(size_t index, const core::aligned_vector<float>& pixel_data) const;
 
+    // 视频帧解码：按 video_id 找到视频文件，用视频取帧缓存定位 frame_index 解码 BGR 帧。
+    // 成功返回非空 Mat；视频文件缺失、越界或解码失败返回空 Mat（调用方落占位噪声）。
+    cv::Mat decode_video_frame(const ImageEntry& img_info) const;
+
     std::vector<ImageEntry> images_;
+
+    // video_id → videos[].file_name（仅 DSWY 直读分支非空）
+    std::unordered_map<int, std::string> video_files_;
 
     // 类别 id 稠密化：原始 category_id（可能非 0 起始/稀疏）按升序重映射为 0-based 连续 id。
     // loss 端以 cid 直接作为 cls 通道下标，id >= num_classes 会越界且正样本失去正类监督
@@ -161,6 +183,18 @@ protected:
     // LRU 缓存（mutable 允许 const get() 修改）
     mutable cache_list_t cache_list_;
     mutable cache_map_t cache_map_;
+
+    // 视频取帧缓存：同一 video_id 复用已打开的 VideoCapture，避免每帧重复 open。
+    // 按 video_id 缓存，切换视频时重开；生命周期随数据集，析构自动释放。
+    struct VideoCaptureEntry {
+#ifdef USE_OPENCV
+        cv::VideoCapture cap;
+#endif
+        std::string path;
+        int frame_count = 0;
+        bool valid = false;
+    };
+    mutable std::unordered_map<int, VideoCaptureEntry> video_caps_;
 };
 
 } // namespace AI::neural_network::data

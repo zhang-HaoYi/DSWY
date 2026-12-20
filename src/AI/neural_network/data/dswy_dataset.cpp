@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <unordered_map>
 
 #include "parser/dswy/dswy_codec.h"
 #include "parser/dswy/dswy_data.h"
@@ -36,8 +37,10 @@ DswyDataset::DswyDataset(std::vector<ImageEntry> images,
                          size_t cache_size,
                          std::vector<std::vector<DswyKeypoint>> keypoints_by_image,
                          bool has_video_frames,
-                         bool is_legacy)
-    : DetectDataset(std::move(images), images_dir, img_size, cache_size)
+                         bool is_legacy,
+                         std::unordered_map<int, std::string> video_files)
+    : DetectDataset(std::move(images), images_dir, img_size, cache_size,
+                    std::move(video_files))
     , keypoints_by_image_(std::move(keypoints_by_image))
     , has_video_frames_(has_video_frames)
     , is_legacy_(is_legacy) {}
@@ -61,6 +64,15 @@ mylib::result<DswyDataset> DswyDataset::load_file(
             "DswyDataset::load_file: DSWY images 为空");
     }
 
+    // videos[]：video_id → file_name / frame_count，供帧条目按 video_id 定位视频文件
+    std::unordered_map<int, std::string> video_files;
+    std::unordered_map<int, int> video_frame_counts;
+    for (const auto& v : ds.videos) {
+        if (v.file_name.empty()) continue;
+        video_files[v.id] = v.file_name;
+        video_frame_counts[v.id] = v.frame_count;
+    }
+
     // 第一遍：images（含视频帧条目）→ ImageEntry，建立 COCO id → 内部索引映射
     std::vector<ImageEntry> images;
     std::map<int, size_t> id_to_index;
@@ -72,7 +84,17 @@ mylib::result<DswyDataset> DswyDataset::load_file(
         e.width = im.width;
         e.height = im.height;
         e.split = im.split;
-        if (im.has_video_id) has_video_frames = true;
+        if (im.has_video_id) {
+            has_video_frames = true;
+            e.has_video_id = true;
+            e.video_id = im.video_id;
+            auto fc = video_frame_counts.find(im.video_id);
+            if (fc != video_frame_counts.end()) e.frame_count = fc->second;
+        }
+        if (im.has_frame_index) {
+            e.has_frame_index = true;
+            e.frame_index = im.frame_index;
+        }
         id_to_index[im.id] = images.size();
         images.push_back(std::move(e));
     }
@@ -146,7 +168,7 @@ mylib::result<DswyDataset> DswyDataset::load_file(
 
     DswyDataset result(std::move(images), images_dir, img_size, cache_size,
                        std::move(keypoints_by_image), has_video_frames,
-                       ds.is_legacy);
+                       ds.is_legacy, std::move(video_files));
     // 类别名（稠密 id 升序；categories 缺失时保持空向量）
     // DetectDataset 从 parser::json 填充；DSWY 的 categories 经 T1 透传在 extra 中不直接可用，
     // 这里以轻量 json_value 重建 categories 数组复用 fill_class_names（不引入第三方依赖）

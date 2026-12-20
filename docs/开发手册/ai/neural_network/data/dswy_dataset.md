@@ -22,13 +22,15 @@ DswyDataset 是 DetectDataset 的派生类，承接 DSWY_data_json 协议文件�
 
 | 上游 | 本模块 | 下游 |
 |---|---|---|
-| DSWY JSON 文件（由 Registry 的 dswy 工厂或 ndjson 同名缓存命中触发） | 读入 images/annotations/所属关键点/通识关键点，产出 [N,5] 与关键点表 | DataLoader / trainer，关键点供需要姿态监督的消费方 |
+| DSWY JSON 文件 / instances.json（由 Registry 的 dswy 工厂、ndjson 同名缓存命中或 instances.json 统一 DSWY 语义分支触发） | 读入 images/annotations/所属关键点/通识关键点，产出 [N,5] 与关键点表 | DataLoader / trainer，关键点供需要姿态监督的消费方 |
+
+T5 起 Registry 的 ndjson 与 dswy 工厂对 instances.json 一律走本模块的 `load_file`：带 info.protocol=DSWY_data_json 时保留关键点/v 口径/视频帧；ndjson 转出的无 protocol 文件亦走本模块（DetectDataset 超集，向下兼容普通 COCO 框，auto_detect 走 legacy 分支且 v 不翻转）。普通 jpg/png 完整目录（instances.json + images/）无需空白 ndjson 占位即可加载，images_dir 由 dataset path 定位。
 
 贯穿本模块的口径：
 
 - [N,5] 与 detect_dataset 完全一致：每行 class_id（稠密化后 0-based）加画布系归一化 ltrb（0~1），复用 DetectDataset::coco_bbox_to_canvas_ltrb，保证 bbox 映射不与训练/推理路径分叉。
 - v 口径按协议 §9.3：DSWY 文件按统一口径 0=不存在、1=遮挡、2=准确，v=2 逐值透传不降级；legacy 文件（无 info.protocol）走 dswy_codec 的 legacy 分支，v 不翻转，且不被当作 DSWY 缓存命中。
-- 视频帧条目（images 中带 video_id 与 frame_index）作为普通 ImageEntry 参与 [N,5] 与关键点挂载；无视频解码器时不影响其它样本（帧图像走占位噪声回退）。
+- 视频帧条目（images 中带 video_id 与 frame_index）作为普通 ImageEntry 参与 [N,5] 与关键点挂载；load_file 把 video_id、frame_index 与 videos[].frame_count 填入 ImageEntry，并建立 video_id 到 videos[].file_name 的映射传给基类，get() 阶段按 video_id 加 frame_index 解码真实帧；无视频解码器或视频缺失/解码失败时不影响其它样本（帧图像走占位噪声回退）。
 - 全程 mylib::result，不抛异常穿透。
 
 ## 2. 引入方式与依赖
@@ -87,7 +89,7 @@ static mylib::result<DswyDataset> load_file(
 | 参数 | 说明 |
 |---|---|
 | dswy_path | DSWY JSON 文件路径；经 dswy_codec::load_file 以 auto_detect 读入 |
-| images_dir | 图像目录；Registry 的 dswy 工厂在缺省时取 DSWY 文件父目录下的 images 子目录 |
+| images_dir | 图像目录；Registry 在缺省时由 dataset path 推导（完整目录取 `<root>/images`、dswy JSON 取同目录 images、ndjson 回退 exe 侧同名缓存），见 [../registry/dataset_registry.md](../registry/dataset_registry.md) §3 |
 | img_size | letterbox 目标尺寸 |
 | cache_size | LRU 缓存容量 |
 
@@ -110,7 +112,7 @@ DswyDataset 继承 DetectDataset 的全部公共接口：size()、get(index)、i
 ### 5.1 读入与转换流程
 
 1. dswy_codec::load_file 读入，auto_detect 识别 protocol：有 DSWY_data_json 走 DSWY 分支，无 protocol 走 legacy 分支（v 不翻转）。
-2. images[] 转成 ImageEntry，建立 COCO image id 到内部索引的映射；带 video_id 的条目标记 has_video_frames。
+2. videos[] 建立 video_id 到 file_name、frame_count 的映射；images[] 转成 ImageEntry，建立 COCO image id 到内部索引的映射；带 video_id 的条目标记 has_video_frames，并把 video_id、frame_index、frame_count、has_video_id、has_frame_index 填入 ImageEntry，映射传给基类。
 3. annotations[] 的 bbox 经 coco_bbox_to_canvas_ltrb 转成 Box，所属关键点三元组按 [x,y,v] 顺序收集（v 逐值透传）。
 4. generic_keypoints[] 按 image_id 挂载，有 annotation_id 时同时记录 annotation_index；type_id、instance_id 保留。
 5. 调用 DetectDataset 保护构造：类别 id 稠密化、num_classes 计算、LRU 初始化，与既有加载链同构。类别名口径例外：源码 load_file 未调用 fill_class_names（src/AI/neural_network/data/dswy_dataset.cpp:150-154 注明 DSWY 的 categories 经 T1 透传在 extra 中不直接可用，class_names 仅作展示），因此 DswyDataset 的 class_names() 为空向量；不要求 C9 类别名，调用方按 cls 数值回退显示。NDJSON/COCO 两路仍按 DetectDataset 既有逻辑填充类别名，行为未变。
@@ -126,7 +128,7 @@ V3 分支 parse_coco_pose 的 v=2 降级规则只属于 V3 synthetic/测试链�
 
 ### 5.3 视频帧
 
-帧条目作为 images[] 的普通成员参与 [N,5] 与关键点挂载，其标注、分割、关键点逻辑与图片条目一致。库内无逐帧解码 API 时，帧图像在 get() 阶段走 DetectDataset 的确定性占位噪声回退，不阻断其它功能。
+帧条目作为 images[] 的普通成员参与 [N,5] 与关键点挂载，其标注、分割、关键点逻辑与图片条目一致。帧图像在 get() 阶段按 video_id 到 videos[].file_name 找到视频文件，用 cv::VideoCapture 打开后 set(CAP_PROP_POS_FRAMES, frame_index) 定位并 read 解码真实帧，走 letterbox 产出 [N,5] 语义的 float；与标注软件侧取帧语义一致。视频文件缺失、frame_index 越界或解码失败时打明确警告并落回 DetectDataset 的确定性占位噪声，不阻断其它功能。同一 video_id 的多次取帧复用已打开的 VideoCapture（成员级缓存，按 video_id 索引，切换视频时重开），缓存随数据集生命周期自动释放。
 
 ## 6. 完整示例
 
@@ -169,6 +171,14 @@ auto ds_res = AI::neural_network::registry::DatasetRegistry::create(cfg);
 **Q：同名 dswy 缓存命中时下载/转换会发生吗？**
 
 不会。命中分支在 ndjson 工厂的缓存判定处直读 DSWY 并返回，不再调用 ndjson_converter::load_or_convert。判定细节见 [../registry/dataset_registry.md](../registry/dataset_registry.md) §5.5。
+
+**Q：ndjson 转出的 instances.json（无 protocol）能被本模块读入吗？**
+
+能。load_file 用 dswy_codec::load_file 的 auto_detect 读入，无 protocol 时走 legacy 分支，v 不翻转；box 与类别按普通 COCO 语义解析，产出 [N,5] 与 DetectDataset 逐位一致。Registry 的 instances.json 统一 DSWY 语义分支正依赖此兼容性（见 [../registry/dataset_registry.md](../registry/dataset_registry.md) §5.6）。
+
+**Q：完整目录（instances.json + images/）旁边没有 ndjson 文件能加载吗？**
+
+能。T5 起 ndjson_converter::load_or_convert 在 ndjson 存在性校验前早退，完整目录直接返回 instances.json；Registry 用 resolve_images_dir 从 dataset path 定位 images/，普通 jpg/png 不占位。无需空白 ndjson 占位，也保留 ndjson 同名缓存命中规避下载机制。
 
 **Q：legacy 文件会被当成 DSWY 缓存吗？**
 

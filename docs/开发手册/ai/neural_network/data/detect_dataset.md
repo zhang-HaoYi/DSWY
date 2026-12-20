@@ -46,7 +46,7 @@ DetectDataset 是 `Dataset` 基类（见 [dataset.md §3](./dataset.md)）的检
 | `AI/neural_network/data/ndjson_converter.h` | create() 的 NDJSON 转换、数据集名提取、图像目录定位 |
 | `AI/neural_network/core/aligned_allocator.h` | `core::aligned_vector<float>` 像素缓冲 |
 | `parser::json` | 项目自研 JSON 解析器，解析 COCO annotations |
-| OpenCV（`USE_OPENCV` 宏门控） | `cv::imread` 读图；未启用时 get() 全部返回占位噪声 |
+| OpenCV（`USE_OPENCV` 宏门控） | `cv::imread` 读图；`cv::VideoCapture` 解码视频帧；未启用时 get() 全部返回占位噪声 |
 
 ## 3. 类型定义
 
@@ -73,7 +73,7 @@ struct Box {
 
 | 类型 | 说明 |
 |------|------|
-| ImageEntry（私有） | file_name、width、height、split、boxes 列表，构造期解析的最小元数据 |
+| ImageEntry（私有） | file_name、width、height、split、boxes 列表，以及 video_id、frame_index、frame_count、has_video_id、has_frame_index（帧条目定位用），构造期解析的最小元数据 |
 | cache_list_t | `std::list<std::pair<size_t, core::aligned_vector<float>>>`，LRU 链表 |
 | cache_map_t | `std::unordered_map<size_t, cache_list_t::iterator>`，索引到链表节点 |
 
@@ -215,11 +215,18 @@ b = ((y + bh) * scale + pad_y) / img_size
 
 ### 5.4 图像加载、letterbox 与占位噪声
 
-`load_and_letterbox(index)` 的判定顺序：
+帧条目的真实帧解码（has_video_id 与 has_frame_index 均为 true）：
+
+- 以 video_id 在 videos[] 的 id 到 file_name 映射中定位视频文件（images_dir 下），不依赖帧条目的 file_name。
+- `cv::VideoCapture::open` 打开视频，`set(CAP_PROP_POS_FRAMES, frame_index)` 定位后 `read` 取真实 BGR 帧，走 letterbox_bgr_to_nchw 产出 [N,5] 语义的 float。
+- 同一 video_id 复用已打开的 VideoCapture（成员级缓存，按 video_id 索引），避免同视频多帧重复 open；切换视频时重开，缓存随数据集生命周期自动释放。
+- frame_count 大于 0 时校验 frame_index 越界，越界、视频缺失或解码失败均打明确警告并落回确定性占位噪声，不中断训练。
+
+普通图片条目 `load_and_letterbox(index)` 的判定顺序：
 
 1. file_name 为空 → 占位噪声；
 2. 原样路径 `images_dir/file_name` 存在 → 按原样加载（合法嵌套布局不回归）；
-3. 原样不存在且 file_name 带子目录分隔符时回退 basename `images_dir/<basename>`，命中则按 basename 加载（历史 ndjson 转义遗留 train/ 前缀与磁盘平铺的对齐口径；回退命中打 INFO 日志「图像路径回退 basename 命中」）；
+3. 原样不存在且 file_name 带子目录分隔符时回退 basename `images_dir/<basename>`，命中则按 basename 加载（历史 ndjson 转义遗留 train/ 前缀与磁盘平铺的对齐口径；回退命中不打 INFO 日志——该日志已注释，避免刷屏）；
 4. 两级都未命中，或 `USE_OPENCV` 未定义（打警告）→ 占位噪声；
 5. `cv::imread` 失败（空 Mat）→ 占位噪声；
 6. `letterbox_bgr_to_nchw` 失败 → 打警告后占位噪声（imread 成功时宽高必为正，理论不可达）；

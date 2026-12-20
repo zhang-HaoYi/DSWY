@@ -160,6 +160,36 @@ public:
         return ndjson_path.stem().string();
     }
 
+    // 从任意数据集路径提取目录布局标识（T5：去空白 ndjson 依赖）。
+    // 支持三种入口形态：
+    //   <root>/annotations/instances.json -> <root>    （取 annotations 的父目录名）
+    //   <root>/（完整目录）                 -> <root>    （取目录自身名）
+    //   <stem>.ndjson                      -> <stem>    （文件名去扩展名）
+    // 返回空串表示无法识别。仅用于定位 exe 侧同名缓存，不改变调用方传入的路径语义。
+    static std::string extract_dataset_name_from_path(const std::filesystem::path& path) {
+        std::error_code ec;
+        if (path.empty()) return {};
+        if (std::filesystem::is_directory(path, ec) && !ec) {
+            return path.filename().string();
+        }
+        if (path.filename() == "instances.json" && path.has_parent_path() &&
+            path.parent_path().filename() == "annotations" &&
+            path.parent_path().has_parent_path()) {
+            return path.parent_path().parent_path().filename().string();
+        }
+        return path.stem().string();
+    }
+
+    // 从给定的数据集根目录直接返回 annotations/instances.json（T5 早退）。
+    // 根目录可以是任意位置的新导出完整目录，不锚 exe 目录；存在才返回，否则空路径。
+    static std::filesystem::path find_instances_in_dir(const std::filesystem::path& dataset_dir) {
+        if (dataset_dir.empty()) return {};
+        auto candidate = dataset_dir / "annotations" / "instances.json";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec) && !ec) return candidate;
+        return {};
+    }
+
     // ────────────────────────────────────────────────────────────────
     // 智能加载：优先检查默认位置，不存在则转换 + 下载
     // 成功返回转换后的 COCO 标注文件路径（instances.json）
@@ -169,36 +199,78 @@ public:
         const std::filesystem::path& ndjson_path,
         bool download_images = true
     ) {
-        // 1. 校验输入文件
-        if (ndjson_path.empty() || !std::filesystem::exists(ndjson_path)) {
-            print(MES::_err, "NDJSON 文件不存在: " + ndjson_path.string());
-            return mylib::result<std::filesystem::path, ndjson_error>::failure(
-                ndjson_error::file_not_found, "NDJSON 文件不存在: " + ndjson_path.string());
+        // T5：dataset_name 由调用方显式给出时，即使没有 ndjson 文件也允许走缓存命中/早退。
+        // 留空时保持旧口径：从 ndjson 文件名提取，且 ndjson 文件必须存在。
+        const std::string dataset_name =
+            extract_dataset_name_from_path(ndjson_path);
+        return load_or_convert_impl(ndjson_path, dataset_name, download_images);
+    }
+
+    // T5 重载：dataset_name 显式指定，用于 config.path 指向目录/instances.json 的场景。
+    static mylib::result<std::filesystem::path, ndjson_error> load_or_convert(
+        const std::filesystem::path& path,
+        const std::string& dataset_name,
+        bool download_images = true
+    ) {
+        return load_or_convert_impl(path, dataset_name, download_images);
+    }
+
+private:
+    static mylib::result<std::filesystem::path, ndjson_error> load_or_convert_impl(
+        const std::filesystem::path& path,
+        const std::string& dataset_name,
+        bool download_images
+    ) {
+        // T5 早退：任何入口形态若自身就是完整目录（含 annotations/instances.json），
+        // 直接使用该 instances.json，去掉"必须放一个空白 ndjson 占位"的隐式依赖。
+        // 候选顺序：path 指向完整目录 / path 指向 instances.json / exe 侧同名缓存。
+        {
+            auto direct = find_instances_in_dir(path);
+            if (direct.empty() && path.filename() == "instances.json") direct = path;
+            std::filesystem::path cached;
+            if (direct.empty() && !dataset_name.empty()) {
+                cached = get_coco_annotations_path(dataset_name);
+                std::error_code ec;
+                if (!std::filesystem::is_regular_file(cached, ec) || ec) cached.clear();
+            }
+            const auto& hit = direct.empty() ? cached : direct;
+            if (!hit.empty()) {
+                print(MES::_inf, "完整目录 early-return，直接加载 instances.json: " + hit.string());
+                return mylib::result<std::filesystem::path, ndjson_error>::success(hit);
+            }
         }
 
-        // 2. 提取数据集名并检查缓存
-        std::string dataset_name = extract_dataset_name(ndjson_path);
-        if (dataset_name.empty()) {
+        // 1. 校验输入文件（早退未命中时，ndjson 必须存在）
+        if (path.empty() || !std::filesystem::exists(path)) {
+            print(MES::_err, "NDJSON 文件不存在: " + path.string());
+            return mylib::result<std::filesystem::path, ndjson_error>::failure(
+                ndjson_error::file_not_found, "NDJSON 文件不存在: " + path.string());
+        }
+
+        // 2. 数据集名（显式传入优先，否则从 ndjson 文件名提取）
+        std::string resolved_name = dataset_name;
+        if (resolved_name.empty()) resolved_name = extract_dataset_name(path);
+        if (resolved_name.empty()) {
             return mylib::result<std::filesystem::path, ndjson_error>::failure(
                 ndjson_error::file_not_found, "无法从文件名提取数据集名称");
         }
 
-        auto coco_path = get_coco_annotations_path(dataset_name);
-        if (has_coco_dataset(dataset_name)) {
+        auto coco_path = get_coco_annotations_path(resolved_name);
+        if (has_coco_dataset(resolved_name)) {
             // 缓存命中：直接返回路径
             print(MES::_inf, "缓存命中，直接加载已转换数据集: " + coco_path.string());
             return mylib::result<std::filesystem::path, ndjson_error>::success(coco_path);
         }
 
         // 3. 缓存未命中，开始转换
-        print(MES::_inf, "未找到缓存数据集，开始转换: " + ndjson_path.string());
+        print(MES::_inf, "未找到缓存数据集，开始转换: " + path.string());
 
         ndjson_metadata metadata;
         std::vector<coco_image_info> images;
         // 每项为 [image_id, category_id, x_min, y_min, width, height]（像素坐标）
         std::vector<std::array<float, 6>> annotations_raw;
 
-        auto parse_res = parse_ndjson(ndjson_path, metadata, images, annotations_raw);
+        auto parse_res = parse_ndjson(path, metadata, images, annotations_raw);
         if (!parse_res.ok()) {
             return mylib::result<std::filesystem::path, ndjson_error>::failure(
                 parse_res.error(), parse_res.error_string());
@@ -214,17 +286,17 @@ public:
         auto_split_images(images);
 
         // 4. 创建目录结构
-        if (!ensure_dataset_dirs(dataset_name)) {
+        if (!ensure_dataset_dirs(resolved_name)) {
             print(MES::_err, "无法创建数据集目录: " +
-                  get_dataset_dir(dataset_name).string());
+                  get_dataset_dir(resolved_name).string());
             return mylib::result<std::filesystem::path, ndjson_error>::failure(
                 ndjson_error::mkdir_failed,
-                "无法创建数据集目录: " + get_dataset_dir(dataset_name).string());
+                "无法创建数据集目录: " + get_dataset_dir(resolved_name).string());
         }
 
         // 5. 下载图像（如启用）
         if (download_images) {
-            auto images_dir = get_images_dir(dataset_name);
+            auto images_dir = get_images_dir(resolved_name);
             size_t ok_count = download_images_to_dir(images, images_dir);
             if (ok_count == 0) {
                 print(MES::_war, "全部 {} 张图像下载失败，训练时将使用占位图像",
@@ -257,7 +329,6 @@ public:
         return mylib::result<std::filesystem::path, ndjson_error>::success(coco_path);
     }
 
-private:
     // 自动分流：当 NDJSON 未提供任何 split 字段时，为图像划分 train/val/test
     //
     // 规则：

@@ -24,6 +24,7 @@
 
 #ifdef USE_OPENCV
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/videoio.hpp>
 #endif
 
 namespace AI::neural_network::data {
@@ -142,15 +143,17 @@ void DetectDataset::fill_class_names(const parser::json::json_value& categories)
     }
 }
 
-// 私有构造：从已解析的图像条目直接构建（供 load_coco 使用）
+// 私有构造：从已解析的图像条目直接构建（供 load_coco / DswyDataset 使用）
 DetectDataset::DetectDataset(std::vector<ImageEntry> images,
                              const std::filesystem::path& images_dir,
                              size_t img_size,
-                             size_t cache_size)
+                             size_t cache_size,
+                             std::unordered_map<int, std::string> video_files)
     : images_(std::move(images))
     , images_dir_(images_dir)
     , img_size_(img_size)
     , cache_size_(cache_size)
+    , video_files_(std::move(video_files))
     , num_classes_(0) {
     // 类别数 = 稠密化后的 unique 数量（原始 id 可能非 0 起始/稀疏）
     densify_class_ids();
@@ -385,6 +388,25 @@ void DetectDataset::clear_cache() const {
 core::aligned_vector<float> DetectDataset::load_and_letterbox(size_t index) const {
     const auto& img_info = images_[index];
 
+    // 帧条目：以 video_id + frame_index 为准解码真实帧（协议 §5.4），
+    // 不走 imread（帧条目的 file_name 是视频名，不是图片）。
+    if (img_info.has_video_id && img_info.has_frame_index) {
+        cv::Mat frame = decode_video_frame(img_info);
+        if (!frame.empty()) {
+            letterbox_meta meta;
+            auto lb = letterbox_bgr_to_nchw(frame.data, frame.cols, frame.rows,
+                                            img_size_, meta);
+            if (lb.ok()) {
+                return std::move(lb.value());
+            }
+            print(MES::_war, "视频帧 letterbox 变换失败: {}", lb.message());
+        }
+        // 视频缺失/解码失败：明确警告后落回确定性占位噪声（不中断训练）
+        print(MES::_war, "视频帧解码失败，使用占位图像（样本 {}/{}，video_id={}，frame_index={}）",
+              index + 1, images_.size(), img_info.video_id, img_info.frame_index);
+        return generate_placeholder(index);
+    }
+
     if (!img_info.file_name.empty()) {
         auto ip = images_dir_ / img_info.file_name;
         // basename 回退：file_name 带子目录前缀（历史 ndjson 转义遗留，如 train/xxx.jpg）
@@ -397,8 +419,7 @@ core::aligned_vector<float> DetectDataset::load_and_letterbox(size_t index) cons
                 const std::string base = img_info.file_name.substr(sep + 1);
                 auto bp = images_dir_ / base;
                 if (std::filesystem::exists(bp)) {
-                    print(MES::_inf, "图像路径回退 basename 命中: {} -> {}",
-                          img_info.file_name, base);
+                    //print(MES::_inf, "图像路径回退 basename 命中: {} -> {}",img_info.file_name, base); 啰嗦。
                     ip = bp;
                     found = true;
                 }
@@ -427,6 +448,64 @@ core::aligned_vector<float> DetectDataset::load_and_letterbox(size_t index) cons
 
     // 图像加载失败：生成确定性占位噪声（依赖 index，保证可复现）
     return generate_placeholder(index);
+}
+
+// ========== 视频帧解码（video_id → file_name + frame_index）==========
+
+// 按 video_id 在视频取帧缓存中复用已打开的 VideoCapture：
+// - 首次访问或视频文件变化时 open(images_dir / video_file_name)
+// - set(CAP_PROP_POS_FRAMES, frame_index) 定位后 read 取真实帧（与 T3 标注侧同语义）
+// - frame_count > 0 时做越界校验，越界直接返回空 Mat
+// - 解码失败返回空 Mat，由调用方落占位噪声；缓存随数据集生命周期自动释放
+cv::Mat DetectDataset::decode_video_frame(const ImageEntry& img_info) const {
+#ifdef USE_OPENCV
+    auto vit = video_files_.find(img_info.video_id);
+    if (vit == video_files_.end() || vit->second.empty()) {
+        print(MES::_war, "视频帧未找到 video_id={} 对应的视频文件", img_info.video_id);
+        return {};
+    }
+
+    auto& entry = video_caps_[img_info.video_id];
+    const std::string video_path = (images_dir_ / vit->second).string();
+
+    if (!entry.valid || entry.path != video_path) {
+        cv::VideoCapture cap;
+        if (!cap.open(video_path)) {
+            print(MES::_war, "视频打开失败: {}", video_path);
+            entry.valid = false;
+            return {};
+        }
+        entry.cap = std::move(cap);
+        entry.path = video_path;
+        entry.frame_count = static_cast<int>(entry.cap.get(cv::CAP_PROP_FRAME_COUNT));
+        entry.valid = true;
+    }
+
+    // frame_count 优先取协议 videos[].frame_count（可能更准），否则用 VideoCapture 探测值
+    const int count = img_info.frame_count > 0 ? img_info.frame_count : entry.frame_count;
+    if (count > 0 && (img_info.frame_index < 0 || img_info.frame_index >= count)) {
+        print(MES::_war, "视频帧索引越界: video_id={} frame_index={} frame_count={}",
+              img_info.video_id, img_info.frame_index, count);
+        return {};
+    }
+
+    if (!entry.cap.set(cv::CAP_PROP_POS_FRAMES, img_info.frame_index)) {
+        print(MES::_war, "视频帧定位失败: video_id={} frame_index={}",
+              img_info.video_id, img_info.frame_index);
+        return {};
+    }
+    cv::Mat frame;
+    if (!entry.cap.read(frame) || frame.empty()) {
+        print(MES::_war, "视频帧解码失败: video_id={} frame_index={}",
+              img_info.video_id, img_info.frame_index);
+        return {};
+    }
+    return frame;
+#else
+    (void)img_info;
+    print(MES::_war, "OpenCV 未启用，无法解码视频帧");
+    return {};
+#endif
 }
 
 // ========== 确定性占位噪声 ==========
