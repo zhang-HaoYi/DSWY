@@ -4,6 +4,7 @@
 #include "../types.h"
 #include "../shader_reflection.h"
 #include "gl_utils.h"
+#include "gl_post.h"
 #include "gl_shader_reflection.h"
 #include "../../message/print.hpp"
 #include "glew_init.h"
@@ -29,10 +30,17 @@ namespace opengl {
                 throw rhi_error("未找到有效的着色器代码");
             }
 
+            // GL 唯一执行线程：整段编译/链接投递到执行线程。异常信息回填调用线程后
+            // 原样重抛，保留旧的抛错语义（compute_shader.h 走 device 级 posting 时
+            // 本段在闭包里原地执行，不会重复投递）。
+            std::string compile_error;
+            gl_post([&] {
+            try {
             // 创建着色器程序
             m_program_id = glCreateProgram();
             if (m_program_id == 0) {
-                throw rhi_error("创建OpenGL着色器程序失败");
+                compile_error = "创建OpenGL着色器程序失败";
+                return;
             }
 
             // 编译所有着色器阶段
@@ -69,7 +77,8 @@ namespace opengl {
                 glDeleteProgram(m_program_id);
                 m_program_id = 0;
 
-                throw rhi_error("着色器程序链接失败: " + log_str);
+                compile_error = "着色器程序链接失败: " + log_str;
+                return;
             }
 
             // 清理着色器对象（已链接到程序中）
@@ -83,16 +92,28 @@ namespace opengl {
 
             // 缓存uniform位置
             cache_uniform_locations();
+            } catch (const std::exception& e) {
+                compile_error = e.what();
+            } catch (...) {
+                compile_error = "着色器编译未知异常";
+            }
+            });
+            if (!compile_error.empty()) {
+                throw rhi_error(compile_error);
+            }
         }
 
         ~gl_shader() override {
             if (m_program_id != 0) {
-                glDeleteProgram(m_program_id);
+                gl_post([&] { glDeleteProgram(m_program_id); });
                 print(MES::_log, "<OpenGL_Shader> 销毁着色器程序: ID=" + std::to_string(m_program_id));
             }
         }
 
         // 使用着色器程序
+        // 本类下列发射方法（use/unuse/set_uniform*/get_uniform_location/反射）均由
+        // gl_command_buffer 的 bind/dispatch 段或 compute_shader.h 的投递闭包内调用，
+        // 已在执行线程上；此处不重复投递（嵌套 gl_post 虽安全但徒增开销）。
         void use() const {
             if (m_is_linked) {
                 glUseProgram(m_program_id);
@@ -182,7 +203,10 @@ namespace opengl {
         // 获取着色器反射数据
         const shader_reflection_data& get_reflection() const {
             if (!m_reflection_cached) {
-                m_reflection_data = gl_shader_reflector::reflect(m_program_id);
+                // 反射读取 GL 程序状态：投递执行线程，结果回填调用线程。
+                gl_post([&] {
+                    m_reflection_data = gl_shader_reflector::reflect(m_program_id);
+                });
                 m_reflection_cached = true;
             }
             return m_reflection_data;
@@ -190,7 +214,9 @@ namespace opengl {
         
         // 刷新着色器反射数据
         void refresh_reflection() {
-            m_reflection_data = gl_shader_reflector::reflect(m_program_id);
+            gl_post([&] {
+                m_reflection_data = gl_shader_reflector::reflect(m_program_id);
+            });
             m_reflection_cached = true;
         }
 
@@ -340,7 +366,7 @@ namespace opengl {
             return result;
         }
 
-        // 编译单个着色器
+        // 编译单个着色器（仅由构造函数的 gl_post 闭包调用，执行线程）
         GLuint compile_shader(shader_stage stage, const std::string& source) {
             GLenum shader_type = gl_utils::to_gl_shader_type(stage);
             GLuint shader_id = glCreateShader(shader_type);
@@ -387,7 +413,7 @@ namespace opengl {
             return shader_id;
         }
 
-        // 缓存uniform位置
+        // 缓存uniform位置（仅由构造函数的 gl_post 闭包调用，执行线程）
         void cache_uniform_locations() {
             GLint uniform_count;
             glGetProgramiv(m_program_id, GL_ACTIVE_UNIFORMS, &uniform_count);

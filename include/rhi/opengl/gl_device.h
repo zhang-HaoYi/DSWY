@@ -4,6 +4,7 @@
 #include "../descriptor_set.h"
 #include "../types.h"
 #include "gl_context.h"
+#include "gl_post.h"
 #include "gl_resources.h"
 #include "gl_shader.h"
 #include "gl_pipeline.h"
@@ -20,34 +21,38 @@ namespace opengl {
     // OpenGL同步对象实现
     class gl_fence : public fence {
     public:
-        gl_fence([[maybe_unused]] bool signaled = false) : m_fence(glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)) {
+        gl_fence([[maybe_unused]] bool signaled = false) : m_fence(nullptr) {
+            // 投递执行线程创建 sync 对象；回填调用线程。
+            gl_post([&] { m_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); });
             print(MES::_log, "<OpenGL_Fence> 创建栅栏");
         }
 
         ~gl_fence() override {
             if (m_fence) {
-                glDeleteSync(m_fence);
+                gl_post([&] { glDeleteSync(m_fence); });
             }
         }
 
         void wait() override {
             if (m_fence) {
-                glClientWaitSync(m_fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000); // 等待1秒
+                gl_post([&] { glClientWaitSync(m_fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000); }); // 等待1秒
             }
         }
 
         void reset() override {
-            if (m_fence) {
-                glDeleteSync(m_fence);
-            }
-            m_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            gl_post([&] {
+                if (m_fence) {
+                    glDeleteSync(m_fence);
+                }
+                m_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            });
         }
 
         bool is_signaled() override {
             if (!m_fence) return false;
             
-            GLint result;
-            glGetSynciv(m_fence, GL_SYNC_STATUS, sizeof(GLint), nullptr, &result);
+            GLint result = GL_UNSIGNALED;
+            gl_post([&] { glGetSynciv(m_fence, GL_SYNC_STATUS, sizeof(GLint), nullptr, &result); });
             return result == GL_SIGNALED;
         }
 
@@ -92,7 +97,7 @@ namespace opengl {
         gl_framebuffer([[maybe_unused]] render_pass* render_pass, extents2d extents)
             : m_extents(extents), m_fbo_id(0) {
             
-            glGenFramebuffers(1, &m_fbo_id);
+            gl_post([&] { glGenFramebuffers(1, &m_fbo_id); });
             if (m_fbo_id == 0) {
                 throw rhi_error("创建OpenGL帧缓冲区失败");
             }
@@ -103,7 +108,7 @@ namespace opengl {
 
         ~gl_framebuffer() override {
             if (m_fbo_id != 0) {
-                glDeleteFramebuffers(1, &m_fbo_id);
+                gl_post([&] { glDeleteFramebuffers(1, &m_fbo_id); });
                 print(MES::_log, "<OpenGL_Framebuffer> 销毁帧缓冲区: ID=" + std::to_string(m_fbo_id));
             }
         }
@@ -113,18 +118,21 @@ namespace opengl {
         }
 
         void bind() const {
-            glBindFramebuffer(GL_FRAMEBUFFER, m_fbo_id);
+            gl_post([&] { glBindFramebuffer(GL_FRAMEBUFFER, m_fbo_id); });
         }
 
         static void unbind() {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            gl_post([] { glBindFramebuffer(GL_FRAMEBUFFER, 0); });
         }
 
         void attach_texture(GLenum attachment, gl_texture* texture, uint32_t level = 0) {
-            bind();
-            glFramebufferTexture2D(GL_FRAMEBUFFER, attachment, 
-                                   texture->get_gl_target(), texture->get_gl_texture(), level);
-            unbind();
+            // 整段投递（含 bind/unbind），绑定自洽。
+            gl_post([&] {
+                glBindFramebuffer(GL_FRAMEBUFFER, m_fbo_id);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, attachment, 
+                                       texture->get_gl_target(), texture->get_gl_texture(), level);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            });
         }
 
         GLuint get_fbo() const {
@@ -154,10 +162,12 @@ namespace opengl {
         }
 
         void present([[maybe_unused]] uint32_t image_index) override {
-            // OpenGL的呈现由GLFW处理
+            // 用户裁定：present 归执行线程。GLFW 交换缓冲须在绑定上下文的执行线程上做。
 #ifdef USE_GLFW
-            GLFWwindow* window = static_cast<GLFWwindow*>(m_window_handle);
-            glfwSwapBuffers(window);
+            gl_post([&] {
+                GLFWwindow* window = static_cast<GLFWwindow*>(m_window_handle);
+                glfwSwapBuffers(window);
+            });
 #endif
         }
 
@@ -199,10 +209,13 @@ namespace opengl {
                     [[maybe_unused]] uint32_t mip_level = 0
                 ) override {
                     if (!dst) return false;
-                    GLenum gl_fmt = (fmt == texture_format::r8g8b8a8_unorm || fmt == texture_format::b8g8r8a8_unorm) 
-                                    ? GL_RGBA : GL_RGBA;
-                    GLenum gl_type = GL_UNSIGNED_BYTE;
-                    glReadPixels(x, y, w, h, gl_fmt, gl_type, dst);
+                    // readback 归执行线程：glReadPixels 投递；dst 按引用捕获。
+                    gl_post([&] {
+                        GLenum gl_fmt = (fmt == texture_format::r8g8b8a8_unorm || fmt == texture_format::b8g8r8a8_unorm) 
+                                        ? GL_RGBA : GL_RGBA;
+                        GLenum gl_type = GL_UNSIGNED_BYTE;
+                        glReadPixels(x, y, w, h, gl_fmt, gl_type, dst);
+                    });
                     return true;
                 }
 
@@ -387,7 +400,8 @@ namespace opengl {
         // ===== 新增：设备信息查询 =====
         device_info get_device_info() const override {
             device_info info;
-            
+            // 设备信息查询触达 GL：投递执行线程，结果回填调用线程。
+            gl_post([&] {
             const GLubyte* renderer = glGetString(GL_RENDERER);
             if (renderer) {
                 info.device_name = reinterpret_cast<const char*>(renderer);
@@ -436,6 +450,7 @@ namespace opengl {
                     info.dedicated_video_memory = total;
                 }
             }
+            });
             
             return info;
         }
@@ -505,10 +520,12 @@ namespace opengl {
         ) override {
             // 非法入参先于全卡等待拒绝（错误路径不付同步成本）
             if (!staging || !out_data) return false;
-            // 确保 GPU 计算完成后再读取（旧序为 ensure_storage 在前；溢出重分配
-            // 不产生需等待的 GPU 写——存储释放发生在回池 GPU 确认完成之后——前移无语义差）
-            glMemoryBarrier(GL_ALL_BARRIER_BITS);
-            glFinish();
+            // 用户裁定：download 路径与发射同线程。就绪等待（barrier+finish）
+            // 投递执行线程；map/memcpy/unmap 由 gl_buffer 方法各自投递。
+            gl_post([&] {
+                glMemoryBarrier(GL_ALL_BARRIER_BITS);
+                glFinish();
+            });
             return download_one_mapped(staging, out_data, size);
         }
 
@@ -534,8 +551,11 @@ namespace opengl {
                 if (!r.staging || !r.out_data) return false;
             }
             // 一次性就绪等待：覆盖本批全部目标缓冲（与单条路径同一屏障口径）
-            glMemoryBarrier(GL_ALL_BARRIER_BITS);
-            glFinish();
+            // download 路径与发射同线程：投递执行线程。
+            gl_post([&] {
+                glMemoryBarrier(GL_ALL_BARRIER_BITS);
+                glFinish();
+            });
             for (const auto& r : reqs) {
                 if (!download_one_mapped(r.staging, r.out_data, r.size)) return false;
             }
@@ -563,7 +583,7 @@ namespace opengl {
         void set_resource_barrier_dx12_style([[maybe_unused]] const std::string& resource_name,
                                              [[maybe_unused]] resource_state from,
                                              [[maybe_unused]] resource_state to) {
-            glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            gl_post([] { glMemoryBarrier(GL_ALL_BARRIER_BITS); });
         }
 
         void execute_indirect_dx12_style([[maybe_unused]] uint32_t max_command_count,

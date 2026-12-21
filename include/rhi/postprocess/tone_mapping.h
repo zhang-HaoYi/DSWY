@@ -3,6 +3,7 @@
 #include "post_effect.h"
 #include "fullscreen_quad.h"
 #include "../opengl/gl_shader.h"
+#include "../opengl/gl_post.h"
 #include "../opengl/gl_utils.h"
 #include "../../message/print.hpp"
 #include "../opengl/glew_init.h"
@@ -40,28 +41,43 @@ namespace postprocess {
                   uint32_t width, uint32_t height) override {
             if (!enabled_ || program_id_ == 0) return;
 
-            glBindFramebuffer(GL_FRAMEBUFFER, output_fbo);
-            glViewport(0, 0, width, height);
+            // 参数先在本线程取好（get_param 非 GL 调用），整段发射投递执行线程。
+            // 无 bs()；FBO/program/纹理绑定自洽；quad_->render 改为闭包内直接展开。
+            const float exposure = get_param("exposure")->as_float();
+            const float gamma = get_param("gamma")->as_float();
+            const float white_point = get_param("white_point")->as_float();
+            const int enable_gamma = get_param("enable_gamma")->as_bool() ? 1 : 0;
+            const int mode = static_cast<int>(current_mode_);
+            opengl::gl_post([&] {
+                glBindFramebuffer(GL_FRAMEBUFFER, output_fbo);
+                glViewport(0, 0, width, height);
 
-            glDisable(GL_DEPTH_TEST);
-            glDisable(GL_CULL_FACE);
-            glDisable(GL_BLEND);
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_CULL_FACE);
+                glDisable(GL_BLEND);
 
-            glUseProgram(program_id_);
+                glUseProgram(program_id_);
 
-            set_uniforms();
+                set_uniform_1f("u_exposure", exposure);
+                set_uniform_1f("u_gamma", gamma);
+                set_uniform_1f("u_white_point", white_point);
+                set_uniform_1i("u_enable_gamma", enable_gamma);
 
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, input_texture_id);
-            set_uniform_1i("u_screen_texture", 0);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, input_texture_id);
+                set_uniform_1i("u_screen_texture", 0);
 
-            set_uniform_1i("u_tone_map_mode", static_cast<int>(current_mode_));
+                set_uniform_1i("u_tone_map_mode", mode);
 
-            quad_->render();
+                // quad_->render() 内联：VAO 绑定自洽
+                glBindVertexArray(quad_->get_vao());
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glBindVertexArray(0);
 
-            glBindTexture(GL_TEXTURE_2D, 0);
-            glUseProgram(0);
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glUseProgram(0);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            });
         }
 
         void shutdown() override {
@@ -135,13 +151,8 @@ void main() {
             return false;
         }
 
-        void set_uniforms() {
-            set_uniform_1f("u_exposure", get_param("exposure")->as_float());
-            set_uniform_1f("u_gamma", get_param("gamma")->as_float());
-            set_uniform_1f("u_white_point", get_param("white_point")->as_float());
-            set_uniform_1i("u_enable_gamma", get_param("enable_gamma")->as_bool() ? 1 : 0);
-        }
-
+        // 下列 set_uniform_* 仅在 apply() 的投递闭包内被调用（执行线程），
+        // 无需在此重复投递。参数求值已前移到调用线程，避免闭包读 get_param。
         void set_uniform_1f(const char* name, float val) {
             GLint loc = glGetUniformLocation(program_id_, name);
             if (loc >= 0) glUniform1f(loc, val);

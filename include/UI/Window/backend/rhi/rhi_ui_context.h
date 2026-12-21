@@ -27,8 +27,10 @@ namespace ui {
      * - 自建窗口：initialize()
      * - 接入外部原生窗口：initialize_from_native()
      * 
-     * @note Phase 4 完成前使用 OpenGL 直接渲染，present() 仅调用 glFlush()
-     *       确保命令提交到 GPU，实际的 swap 操作由外部窗口管理。
+     * @note Phase 4 完成前使用 OpenGL 直接渲染，present() 走 submit-and-wait 语义
+     *       （有 RHI 设备走 command_buffer::submit_and_wait；无设备时经 gl_post
+     *       投递 GL owner 并阻塞等待，关闭态/无 owner 原地 glFlush），确保命令提交
+     *       到 GPU；实际的 swap 操作由外部窗口管理。
      */
     class rhi_ui_context : public ui_context {
     public:
@@ -146,7 +148,8 @@ namespace ui {
         /**
          * @brief 提交当前帧到 GPU
          * 
-         * 优先通过 RHI 抽象接口提交（跨后端），无 RHI 设备时降级到 glFlush。
+         * 优先通过 RHI 抽象接口提交（跨后端），无 RHI 设备时降级到 submit-and-wait
+         * 语义的 gl_post 提交（关闭态/无 owner 原地 glFlush）。
          * 
          * @note 若接入外部窗口，实际的缓冲区交换 (SwapBuffers) 由外部管理，
          *       本方法仅负责提交渲染命令，不执行 swap 操作。

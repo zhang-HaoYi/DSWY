@@ -504,6 +504,10 @@ if(WIN32)
         $<LINK_LIBRARY:WHOLE_ARCHIVE,mylib_rhi_dx12>
     )
 endif()
+# T3（C）：GL 真机位级对拍 + 无饿死/无死锁 + grep 断言（推理路径无 make_current_on_thread）。
+# 新用例以 debug::test 的 DEBUG_TEST_F / DEBUG_TEST 注册在本目标内，CTest 名即
+# test_async_inference（见下）；SOURCE_DIR 供 grep 断言定位推理路径源码。
+target_compile_definitions(test_async_inference PRIVATE SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_async_inference COMMAND test_async_inference)
 
 # ------------------------------------------------------------------------------

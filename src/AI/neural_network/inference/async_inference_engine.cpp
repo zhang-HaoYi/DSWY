@@ -7,9 +7,24 @@
 
 #include "AI/neural_network/compute/compute_context.h"
 #include "AI/neural_network/data/letterbox.h"
+#include "rhi/opengl/gl_submit_executor.h"
 #include "message/print.hpp"
 
 namespace AI::neural_network::inference {
+
+namespace {
+
+// T3：泵一次 GL 提交执行器（仅执行线程生效；关闭态 / 非执行线程为 no-op，
+// 见 gl_submit_executor.h）。pump(0) 排空投递队列，并在队列空时 0 超时轮询在飞
+// fence，唤醒等待中的 worker——这是纯投递路径不被饿死的关键。
+void pump_gpu_once() {
+    auto& ex = rhi::opengl::gl_submit_executor::instance();
+    if (ex.enabled()) {
+        (void)ex.pump(0);
+    }
+}
+
+} // namespace
 
 // ==================== motion_compensator ====================
 
@@ -159,17 +174,12 @@ AsyncInferenceEngine::~AsyncInferenceEngine() {
 }
 
 void AsyncInferenceEngine::worker_loop() {
-    // GL 上下文线程亲和：initialize 在调用方线程完成，worker 消费前切绑一次。
-    // DX12 基类 no-op true；CPU 推理 context 未初始化 → false 但无影响。
-    if (opts_.gl_make_current_on_worker) {
-        auto& ctx = compute::compute_context::instance();
-        if (ctx.available()) {
-            if (!ctx.make_current_on_thread()) {
-                print(MES::_war, "<AsyncInferenceEngine> GPU 上下文切绑当前线程失败，"
-                      "GPU 推理可能不可用（CPU 路径不受影响）");
-            }
-        }
-    }
+    // T3：worker 为纯投递方——不再抢占 / 切绑 GPU 上下文（推理路径无该调用）。
+    // predict 内的 GL 工作经 RHI 唯一执行线程投递执行，worker 只投递并等待 fence。
+    // 帧槽与执行线程分用（compute_context::acquire_worker_slot_scope）：worker 持
+    // 本槽锁等待 fence 时，执行线程闭包在自己的槽上运行，不争用同一把槽锁（避死锁）。
+    // 未初始化 / 无 dispatcher 时为空 scope，纯 CPU 路径零开销。
+    auto worker_slot = compute::compute_context::instance().acquire_worker_slot_scope();
 
     while (!stop_.load(std::memory_order_acquire)) {
         InputItem item;
@@ -263,6 +273,9 @@ void AsyncInferenceEngine::worker_loop() {
 
 size_t AsyncInferenceEngine::submit(Tensor input, uint64_t frame_id) {
     stat_submitted_.fetch_add(1, std::memory_order_relaxed);
+    // C9 主循环兜底泵：submit/submit_frame 被主循环每帧调用，入口泵一次保证
+    // worker 投递的 GPU 工作被推进（仅执行线程生效，关闭态 / 非执行线程 no-op）。
+    pump_gpu_once();
     // 引擎无效或已 stop：不入队、返回 0（语义见头文件——调用方勿再压配对帧）
     if (!engine_ || stop_.load(std::memory_order_acquire)) return 0;
 
@@ -289,6 +302,8 @@ size_t AsyncInferenceEngine::submit(Tensor input, uint64_t frame_id) {
 size_t AsyncInferenceEngine::submit_frame(const uint8_t* bgr, int width, int height,
                                           uint64_t frame_id) {
     stat_submitted_.fetch_add(1, std::memory_order_relaxed);
+    // C9 主循环兜底泵：同 submit，每帧入口泵一次（见 submit 注释）
+    pump_gpu_once();
     // 引擎无效或已 stop：不入队、返回 0（与 submit 同语义）
     if (!engine_ || stop_.load(std::memory_order_acquire)) return 0;
     if (bgr == nullptr || width <= 0 || height <= 0) return 0;
@@ -371,6 +386,9 @@ AsyncInferenceEngine::take_result_locked_() {
 
 std::optional<AsyncInferenceEngine::AsyncResult>
 AsyncInferenceEngine::try_take_result() {
+    // C9 等待点之一：非阻塞取结果前泵一次（0 超时轮询在飞 fence），
+    // 主循环每帧调用 try_take_result 即每帧兜底推进投递队列。
+    pump_gpu_once();
     std::lock_guard lock(result_mutex_);
     return take_result_locked_();
 }
@@ -378,10 +396,27 @@ AsyncInferenceEngine::try_take_result() {
 std::optional<AsyncInferenceEngine::AsyncResult>
 AsyncInferenceEngine::wait_take_result(std::chrono::milliseconds timeout)
 {
-    std::unique_lock lock(result_mutex_);
-    result_cv_.wait_for(lock, timeout, [this]() {
+    // C9 等待点之二：执行线程边等边泵（pump_until 内部反复 pump + 0 超时轮询
+    // 在飞 fence），否则 worker 投递的 GPU 工作无人推进，会拖到 wait_fence 的
+    // 5s 超时。done 谓词在 result_mutex_ 下读，避免与 worker 写结果槽竞态。
+    // 关闭态（RHI_GL_SUBMIT_EXECUTOR=0）pump_until 直接返回 done()，故保留
+    // result_cv_ 等待以维持 CPU-only 路径语义逐位不变（C3/C5）。
+    auto& ex = rhi::opengl::gl_submit_executor::instance();
+    const auto done = [this]() {
+        std::lock_guard lock(result_mutex_);
         return has_new_result_ || stop_.load(std::memory_order_acquire);
-    });
+    };
+    // 无执行线程（CPU-only）时 pump_until 会直接返回 done()，故必须回退 cv 等待。
+    if (ex.enabled() && ex.is_owner_thread() &&
+        timeout > std::chrono::milliseconds::zero()) {
+        ex.pump_until(done, static_cast<uint64_t>(timeout.count()));
+    } else {
+        std::unique_lock lock(result_mutex_);
+        result_cv_.wait_for(lock, timeout, [this]() {
+            return has_new_result_ || stop_.load(std::memory_order_acquire);
+        });
+    }
+    std::lock_guard lock(result_mutex_);
     return take_result_locked_();
 }
 

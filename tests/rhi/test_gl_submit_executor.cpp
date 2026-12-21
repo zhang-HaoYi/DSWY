@@ -13,12 +13,16 @@
 //   ⑤ 无执行线程登记时投递被拒绝（不隐式在无上下文线程执行）
 //   ⑥ 压力：4 线程 x 250 次并发投递，串行不变量 + 计数守恒 + 限时不死锁
 //   ⑦ 压力：执行权 15 轮反复交接，每轮限时完成、纪元单调、主线程可收回
+//   ⑧ B5 压力：多生产者投递 + 在飞 fence 未完成时执行线程仍能执行后续批次
+//      （提交执行器不再被 GPU 等待节拍化；fence 探测回调模拟 GPU 忙窗口）
+//   ⑨ R1 加固：探测回调执行期间析构线程无法撤销注册/删同步对象（持锁探测闭环 UAF）
 //
 // 口径：无可用 GL 上下文时用例提前返回 = debug::test 记 PASS 但不构成覆盖，
 // main 末尾打印自描述汇总行（判覆盖须连它一起读，N=0 才是真跑）。
 // ==============================================================================
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -38,7 +42,7 @@ using namespace rhi::opengl;
 
 namespace {
 
-    constexpr int k_case_total = 7;
+    constexpr int k_case_total = 9;
     int g_vacuous_case_count = 0;
 
 } // namespace
@@ -351,6 +355,150 @@ DEBUG_TEST_F(gl_submit_executor_fixture, stress_ownership_churn_no_hang) {
     DEBUG_EXPECT_EQ(transfer_ok.load(), k_rounds);
     DEBUG_EXPECT_TRUE(ex.is_owner_thread());
     DEBUG_EXPECT_TRUE(ex.owner_epoch() >= epoch_before + 2 * k_rounds);
+}
+
+// ==============================================================================
+// ⑧ B5 压力：多生产者持续投递下，GPU 忙批未完成窗口内执行线程仍能执行后续批次。
+//    用执行器的 fence 注册表模拟「在飞 GPU 工作」：探测回调在 g_gpu_done 置位前
+//    恒返回 false；投递方等 fence，执行线程须仍能把后续批次（普通 post）泵完。
+// ==============================================================================
+DEBUG_TEST_F(gl_submit_executor_fixture, stress_fence_pending_does_not_block_queue) {
+    if (!ready("stress_fence_pending_does_not_block_queue")) return;
+
+    auto& ex = gl_submit_executor::instance();
+    constexpr uint64_t k_fence_token = 0x5A5A5A5A5A5A5A5Aull;
+    constexpr int k_producers = 3;
+    constexpr int k_per_producer = 40;
+    constexpr int k_total = k_producers * k_per_producer;
+
+    std::atomic<bool> gpu_done{false};
+    std::atomic<bool> probe_called{false};
+    // 探测回调只在执行线程上被调用（执行器契约）；返回 false 模拟 GPU 忙
+    const bool registered = ex.register_fence(k_fence_token, [&](uint64_t token) {
+        probe_called = true;
+        if (token != k_fence_token) return false;
+        return gpu_done.load();
+    });
+    DEBUG_EXPECT_TRUE(registered);
+    DEBUG_EXPECT_EQ(ex.fence_count(), static_cast<size_t>(1));
+
+    std::atomic<int> failed_post{0};
+    std::atomic<bool> waiter_done{false};
+    std::atomic<bool> waiter_ok{false};
+    std::thread waiter([&] {
+        waiter_ok = ex.wait_fence(k_fence_token, 10000000ull);  // 10s 超时
+        waiter_done = true;
+    });
+
+    std::atomic<int> finished{0};
+    std::vector<std::thread> producers;
+    producers.reserve(k_producers);
+    for (int p = 0; p < k_producers; ++p) {
+        producers.emplace_back([&] {
+            for (int i = 0; i < k_per_producer; ++i) {
+                const bool ok = ex.post([&] { finished.fetch_add(1); });
+                if (!ok) failed_post.fetch_add(1);
+            }
+        });
+    }
+
+    // 执行线程限时泵完所有后续批次：断言 GPU 忙窗口内队列没被 fence 等待阻塞
+    const bool drained = ex.pump_until([&] { return finished.load() >= k_total; }, 15000);
+    DEBUG_EXPECT_TRUE(drained);
+    DEBUG_EXPECT_EQ(finished.load(), k_total);
+    DEBUG_EXPECT_EQ(failed_post.load(), 0);
+    // 此时 fence 仍未完成、等待方仍在等：证明队列推进与 fence 等待解耦
+    DEBUG_EXPECT_TRUE(ex.fence_count() >= 1);
+    DEBUG_EXPECT_FALSE(waiter_done.load());
+
+    // 模拟 GPU 完成：执行线程轮询探测到完成并唤醒投递方
+    gpu_done = true;
+    const size_t woke = ex.poll_fences();
+    DEBUG_EXPECT_EQ(woke, static_cast<size_t>(1));
+    const bool waiter_joined = ex.pump_until([&] { return waiter_done.load(); }, 5000);
+    waiter.join();
+    for (auto& t : producers) t.join();
+    DEBUG_EXPECT_TRUE(waiter_joined);
+    DEBUG_EXPECT_TRUE(waiter_ok.load());
+    DEBUG_EXPECT_TRUE(probe_called.load());
+    DEBUG_EXPECT_EQ(ex.fence_count(), static_cast<size_t>(0));
+
+    // B4 读数：执行线程轮询 / 投递方等待（µs）随用例输出
+    std::cout << "[提交执行器][B4] fence_poll_count=" << rhi::fence_poll_count()
+              << " fence_poll_us=" << rhi::fence_poll_us()
+              << " fence_poster_wait_us=" << rhi::fence_poster_wait_us()
+              << " fence_poster_wait_us(batch_tail)="
+              << rhi::fence_poster_wait_us(rhi::fence_wait_kind::batch_tail)
+              << std::endl;
+
+    // C6：交接/撤销须失效在飞 fence 并唤醒投递方，不得悬挂
+    constexpr uint64_t k_handover_token = 0x123456789ABCDEFull;
+    const bool registered2 = ex.register_fence(k_handover_token, [](uint64_t) { return false; });
+    DEBUG_EXPECT_TRUE(registered2);
+    std::atomic<bool> handover_waiter_done{false};
+    std::atomic<bool> handover_waiter_ok{true};
+    std::thread handover_waiter([&] {
+        handover_waiter_ok = ex.wait_fence(k_handover_token, 10000000ull);  // 10s 超时
+        handover_waiter_done = true;
+    });
+    // 让等待方先进入 wait_fence
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ex.unregister_owner();  // 撤销执行权：在飞 fence 标失败并唤醒
+    handover_waiter.join();  // 投递方须被唤醒并退出，不得悬挂
+    DEBUG_EXPECT_TRUE(handover_waiter_done.load());
+    DEBUG_EXPECT_FALSE(handover_waiter_ok.load());
+    DEBUG_EXPECT_EQ(ex.fence_count(), static_cast<size_t>(0));
+    // 恢复执行权供夹具 tear_down 与后续用例使用
+    ex.register_owner();
+}
+
+// ==============================================================================
+// ⑨ R1 加固：探测回调执行期间，析构线程的 unregister_fence 被同一把锁挡住，
+//    回调返回后才得以撤销——闭环原 unlock→probe 窗口的 UAF。
+//    用原子标志协调，不依赖时序 sleep：探测回调内先置位，再等撤销线程确认已尝试；
+//    若探针对执行器无重入且持锁，则撤销线程在探测返回前无法完成 unregister。
+// ==============================================================================
+DEBUG_TEST_F(gl_submit_executor_fixture, probe_holds_lock_against_unregister) {
+    if (!ready("probe_holds_lock_against_unregister")) return;
+
+    auto& ex = gl_submit_executor::instance();
+    constexpr uint64_t k_r1_token = 0x7A7A7A7A7A7A7A7Aull;
+
+    std::atomic<bool> probe_entered{false};
+    std::atomic<bool> unregister_attempted{false};
+    std::atomic<bool> unregister_done{false};
+    std::atomic<bool> probe_release{false};
+    std::atomic<int> probe_calls{0};
+
+    const bool registered = ex.register_fence(k_r1_token, [&](uint64_t token) {
+        if (token != k_r1_token) return false;
+        probe_calls.fetch_add(1);
+        probe_entered = true;
+        // 等撤销线程表明已尝试撤销；持锁探测下它会被挡在 unregister_fence 上。
+        while (!unregister_attempted.load()) std::this_thread::yield();
+        // 给撤销线程一点时间真正进入 unregister_fence（持锁则必然阻塞在此）。
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        // 探测仍在执行 ⇒ unregister 不可能已完成（若已完成即 R1 UAF 窗口未闭合）。
+        DEBUG_EXPECT_FALSE(unregister_done.load());
+        probe_release = true;
+        return false;  // 保留在册，随后由撤销线程清理
+    });
+    DEBUG_EXPECT_TRUE(registered);
+
+    std::thread destructor_thread([&] {
+        while (!probe_entered.load()) std::this_thread::yield();
+        unregister_attempted = true;
+        ex.unregister_fence(k_r1_token);
+        unregister_done = true;
+    });
+
+    const size_t probes = ex.poll_fences();
+    DEBUG_EXPECT_EQ(probes, static_cast<size_t>(0));  // 探测返回 false
+    DEBUG_EXPECT_EQ(probe_calls.load(), 1);
+    destructor_thread.join();
+    DEBUG_EXPECT_TRUE(unregister_done.load());
+    DEBUG_EXPECT_TRUE(probe_release.load());
+    DEBUG_EXPECT_EQ(ex.fence_count(), static_cast<size_t>(0));
 }
 
 // ==============================================================================

@@ -14,8 +14,9 @@
 #include "rhi/hook/rhi_hook_types.h"
 #include "rhi/hook/gl_present_hook.h"
 #include "rhi/opengl/gl_context.h"
+#include "rhi/opengl/gl_post.h"          // GL 唯一执行线程（post 投递）
 #include "rhi/opengl/glew_init.h"        // GL/glew.h（必须在其它 GL 头之前）
-#include "frame_buffer_pool.h"           // runtime MemoryToken + BufferPool 租借
+#include <vector>
 
 namespace rhi {
 namespace hook {
@@ -31,38 +32,41 @@ namespace hook {
             return out; // 非 GL 上下文 → 软失败
         }
 
-        // GL 上下文线程亲和：先在调用线程把它切为当前（不自行 init glew，
-        // glew_manager 的初始化由后端 initialize 负责，本层只做 make_current）。
-        if (!gl_ctx->make_current_on_thread()) {
-            return out;
-        }
-
-        // 从 gl_context 关联的窗口取当前帧缓冲尺寸：用 glGetIntegerv 读
-        // DRAW_FRAMEBUFFER_BINDING 对应尺寸；无附件时按 0×0 软失败。
+        // T1 hook 抢权改 post：不再在此线程 make_current_on_thread（那会触发
+        // 执行权抢占而抢走执行线程），改为把整段读取投递到唯一执行线程，
+        // 上下文已在那里绑定。错误取走 glGetError 与发射同线程（闭包内）。
+        // 调用线程阻塞等待，尺寸/像素/状态回填调用线程后组装 frame_capture。
         GLint viewport[4] = { 0, 0, 0, 0 };
-        glGetIntegerv(GL_VIEWPORT, viewport);
-        const uint32_t width = static_cast<uint32_t>(viewport[2]);
-        const uint32_t height = static_cast<uint32_t>(viewport[3]);
+        uint32_t width = 0, height = 0;
+        bool gl_ok = false;
+        std::vector<uint8_t> pixels;
+        const bool posted = opengl::gl_post([&] {
+            glGetIntegerv(GL_VIEWPORT, viewport);
+            width = static_cast<uint32_t>(viewport[2]);
+            height = static_cast<uint32_t>(viewport[3]);
+            if (width == 0 || height == 0) return;
+            const size_t tight_pitch = static_cast<size_t>(width) * 4u; // GL_RGBA8
+            std::vector<uint8_t> local(tight_pitch * height);
+            glReadPixels(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height),
+                         GL_RGBA, GL_UNSIGNED_BYTE, local.data());
+            if (glGetError() != GL_NO_ERROR) {
+                gl_ok = false;
+                return;
+            }
+            pixels = std::move(local);
+            gl_ok = true;
+        });
+        (void)posted; // 关闭态/无执行线程时 gl_post 仍原地执行；下方按 gl_ok 判定
+
         if (width == 0 || height == 0) {
-            return out;
+            return out; // 无附件 → 0×0 软失败（与旧路径一致）
         }
-
-        const size_t tight_pitch = static_cast<size_t>(width) * 4u; // GL_RGBA8
-        detail::frame_buffer_lease lease(tight_pitch * height);
-        if (!lease) {
+        if (!gl_ok) {
             out.status = capture_status::failed;
             return out;
         }
 
-        glReadPixels(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height),
-                     GL_RGBA, GL_UNSIGNED_BYTE, lease.data());
-        if (glGetError() != GL_NO_ERROR) {
-            out.status = capture_status::failed;
-            return out;
-        }
-
-        auto* bytes = static_cast<uint8_t*>(lease.data());
-        out.pixels.assign(bytes, bytes + tight_pitch * height);
+        out.pixels = std::move(pixels);
         out.width = width;
         out.height = height;
         out.status = capture_status::ok;

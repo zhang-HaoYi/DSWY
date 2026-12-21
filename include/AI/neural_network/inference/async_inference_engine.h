@@ -21,9 +21,11 @@
 //   裸 map 无锁，双线程并发 predict 必互踩；本类即该约束的应用层封装。
 //   例外：submit_frame 读画布须持 config_mutex_ 与 worker 应用热更新互斥
 //   （防跨线程裸读数据竞争）；读完立即释放再取 input_mutex_，两锁永不嵌套。
-// - GL 后端：上下文线程亲和。Options::gl_make_current_on_worker 默认 true，
-//   worker 线程启动时调用 compute_context::make_current_on_thread() 切绑；
-//   DX12 无亲和约束，该调用为 no-op true。
+// - GL 后端（T3 纯投递）：worker 不再切绑 GPU 上下文，predict 内的 GL 工作经
+//   RHI 唯一执行线程投递执行，worker 只投递并等待 fence。Options::gl_make_current_on_worker
+//   默认 false（保留该字段仅为兼容既有调用形态，当前实现置 true 亦不切绑）；
+//   主线程等待点（try/wait_take_result）与每帧 submit 负责泵执行器，保证投递不被饿死。
+//   worker 与执行线程分用不同帧槽，避开持槽锁等待死锁。DX12 无亲和约束，行为不变。
 // - 引擎其余配置接口（build/load/set_device 等）须在构造前用完，运行期冻结；
 //   后处理配置经 update_postprocess_config 帧间热更新（最多晚一帧生效）。
 // - submit_frame 依赖 postprocess_config 的 input_h==input_w>0 作为 letterbox
@@ -131,7 +133,7 @@ public:
     struct Options {
         size_t input_queue_depth = 2;   ///< 输入队列深度（0 视为 1）；2 ≈ 吸收一帧抖动
         overflow_policy overflow = overflow_policy::drop_oldest;
-        bool gl_make_current_on_worker = true;  ///< worker 启动时切绑 GL 上下文（CPU 推理无影响）
+        bool gl_make_current_on_worker = false;  ///< 兼容旧调用形态的保留开关；worker 纯投递，不再切绑（CPU 推理无影响）
         // 运动补偿：取结果侧按检测框速度×实测延迟线性外推，抵消感知滞后。
         // 关闭时取结果位级不变（零状态更新、零位移）。
         bool motion_compensation = true;

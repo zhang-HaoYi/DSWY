@@ -19,6 +19,9 @@
 // ==============================================================================
 
 #include <GL/glew.h>
+#include "../../../rhi/opengl/gl_submit_executor.h"
+
+#include <cassert>
 
 #include "layer_state.h"
 #include "view_scene_data.h"
@@ -30,6 +33,18 @@
 namespace ui {
 namespace render {
 
+// T4/F1 同线程自证（C8）：3D 视图渲染件族只在 opengl_window_adapter 的
+// begin_3d_scene ... end_3d_scene 段内由窗口线程（GL context owner）调用；下列裸 GL
+// 调用与 owner 同线程，调用结构保持不变。只在开启执行器且有 owner 时断言；关闭态
+// （RHI_GL_SUBMIT_EXECUTOR=0）或无 owner 时不断言，保持旧路径逐位一致（C3）。
+inline void assert_ui_gl_owner_thread() {
+    auto& ex = rhi::opengl::gl_submit_executor::instance();
+    if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
+        print(MES::_err, "<UI_RHI> F1 契约破坏：3D 视图渲染不在 GL owner 线程");
+        assert(false && "UI GL 入口必须运行在 GL owner 线程");
+    }
+}
+
 class view_renderer {
 public:
     view_renderer() = default;
@@ -39,6 +54,7 @@ public:
 
     /// 惰性初始化（首次进入 3D 段时调用，此时 GL 上下文已 current）
     bool init() {
+        assert_ui_gl_owner_thread();  // F1：着色器/VAO 初始化的裸 GL 调用与 owner 同线程
         if (ready_) return true;
 
         static const char* k_vs = R"(#version 460 core
@@ -92,6 +108,7 @@ void main() { frag_color = v_col; }
 
     /// 画一帧（mvp = 列主序 proj · view；调用方负责 glViewport 与深度测试）
     void render(const view_scene_data& d, const layer_state& ls, const float mvp[16]) {
+        assert_ui_gl_owner_thread();  // F1：本函数及其 draw() 内裸 GL 调用与 owner 同线程
         if (!ready_ || !mvp) return;
 
         std::vector<vtx> lines;
@@ -125,6 +142,7 @@ void main() { frag_color = v_col; }
     }
 
     void destroy() {
+        assert_ui_gl_owner_thread();  // F1：GL 对象删除与 owner 同线程
         if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
         if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
         if (prog_) { glDeleteProgram(prog_); prog_ = 0; }

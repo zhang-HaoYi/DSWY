@@ -2,6 +2,7 @@
 
 #include "../types.h"
 #include "../opengl/gl_resources.h"
+#include "../opengl/gl_post.h"
 #include "../opengl/gl_device.h"
 #include "../opengl/gl_utils.h"
 #include "../opengl/glew_init.h"
@@ -35,28 +36,41 @@ namespace postprocess {
                 texture_usage::color_attachment | texture_usage::sampled
             );
 
-            // 设置纹理过滤参数
-            glBindTexture(GL_TEXTURE_2D, color_texture_->get_gl_texture());
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glBindTexture(GL_TEXTURE_2D, 0);
+            // GL 唯一执行线程：纹理参数 + FBO 创建 + 完整性检查整段投递。
+            // 无 bs()；FBO 绑定自洽（结尾解绑）；status 回填调用线程判错。
+            // 注意：create_depth_attachment 改在闭包内直接展开，避免重复投递。
+            const GLuint color_tex = color_texture_->get_gl_texture();
+            GLenum status = GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+            opengl::gl_post([&] {
+                // 设置纹理过滤参数
+                glBindTexture(GL_TEXTURE_2D, color_tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glBindTexture(GL_TEXTURE_2D, 0);
 
-            // 创建帧缓冲区
-            glGenFramebuffers(1, &fbo_id_);
-            glBindFramebuffer(GL_FRAMEBUFFER, fbo_id_);
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                   GL_TEXTURE_2D, color_texture_->get_gl_texture(), 0);
+                // 创建帧缓冲区
+                glGenFramebuffers(1, &fbo_id_);
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo_id_);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                       GL_TEXTURE_2D, color_tex, 0);
 
-            // 可选的深度附件
-            if (create_depth) {
-                create_depth_attachment();
-            }
+                // 可选的深度附件（原 create_depth_attachment 内容，闭包内直接展开）
+                if (create_depth) {
+                    glGenRenderbuffers(1, &depth_rbo_id_);
+                    glBindRenderbuffer(GL_RENDERBUFFER, depth_rbo_id_);
+                    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8,
+                                          width_, height_);
+                    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                                              GL_RENDERBUFFER, depth_rbo_id_);
+                    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+                }
 
-            // 检查帧缓冲区完整性
-            GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                // 检查帧缓冲区完整性
+                status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            });
 
             if (status != GL_FRAMEBUFFER_COMPLETE) {
                 print(MES::_err, "<PostProcess::RenderTarget> 帧缓冲区不完整: 0x" +
@@ -71,14 +85,17 @@ namespace postprocess {
 
         // 销毁资源
         void destroy() {
-            if (depth_rbo_id_ != 0) {
-                glDeleteRenderbuffers(1, &depth_rbo_id_);
-                depth_rbo_id_ = 0;
-            }
-            if (fbo_id_ != 0) {
-                glDeleteFramebuffers(1, &fbo_id_);
-                fbo_id_ = 0;
-            }
+            // GL 删除整段投递；句柄回填调用线程（color_texture_.reset 留在调用线程）。
+            opengl::gl_post([&] {
+                if (depth_rbo_id_ != 0) {
+                    glDeleteRenderbuffers(1, &depth_rbo_id_);
+                    depth_rbo_id_ = 0;
+                }
+                if (fbo_id_ != 0) {
+                    glDeleteFramebuffers(1, &fbo_id_);
+                    fbo_id_ = 0;
+                }
+            });
             color_texture_.reset();
         }
 
@@ -88,13 +105,18 @@ namespace postprocess {
 
         // 绑定为渲染目标
         void bind() const {
-            glBindFramebuffer(GL_FRAMEBUFFER, fbo_id_);
-            glViewport(0, 0, width_, height_);
+            // 绑定态是 GL 上下文态（非 bs()），整段投递；调用线程不碰上下文。
+            opengl::gl_post([&] {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo_id_);
+                glViewport(0, 0, width_, height_);
+            });
         }
 
         // 解绑（恢复默认帧缓冲区）
         static void unbind() {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            opengl::gl_post([] {
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            });
         }
 
         // 绑定颜色纹理到指定纹理单元
@@ -123,14 +145,18 @@ namespace postprocess {
         }
 
     private:
+        // 深度附件创建已内联到 create() 的投递闭包内（避免重复投递），本函数保留为
+        // 兼容占位：若被调用则同样整段投递。
         void create_depth_attachment() {
-            glGenRenderbuffers(1, &depth_rbo_id_);
-            glBindRenderbuffer(GL_RENDERBUFFER, depth_rbo_id_);
-            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8,
-                                  width_, height_);
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
-                                      GL_RENDERBUFFER, depth_rbo_id_);
-            glBindRenderbuffer(GL_RENDERBUFFER, 0);
+            opengl::gl_post([&] {
+                glGenRenderbuffers(1, &depth_rbo_id_);
+                glBindRenderbuffer(GL_RENDERBUFFER, depth_rbo_id_);
+                glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8,
+                                      width_, height_);
+                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                                          GL_RENDERBUFFER, depth_rbo_id_);
+                glBindRenderbuffer(GL_RENDERBUFFER, 0);
+            });
         }
 
         uint32_t width_ = 0;

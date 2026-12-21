@@ -372,6 +372,8 @@ inline int make_max_tile_dim(const rhi::device* device, int local_size, int text
 }
 
 // 查询 GL 最大纹理边长（GL_MAX_TEXTURE_SIZE；查询失败按共用上限兜底）
+// T4/C4 自证：本查询在设备初始化期由 GL owner（上下文登记线程）调用，结果回填
+// 调用线程；非发射段、无错误取走需求，保持原地调用不投递、调用结构不变。
 inline int query_gl_max_texture_size() {
     GLint max_size = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
@@ -688,8 +690,11 @@ cv::Mat upscale_opengl_impl(rhi::device* device,
         }
     }
 
-    // image 写对 CPU 读回可见（非批模式 dispatch 已全量同步，barrier 保证读回一致性）
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    // image 写对 CPU 读回可见：dispatch 已全量同步，barrier 并入其已投递发射闭包
+    // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——dispatch_global 的
+    // 单算子路径在闭包内发 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT），
+    // 并以 submit_and_wait 的 fence/glFinish 保证 GPU 完成；此处不再单独发射，
+    // 不新增独立投递（C4 裸调用归位）。
 
     cv::Mat output(dst_height, dst_width, CV_8UC4);
     if (!output_tex->readback_pixels(output.data, rhi::texture_format::r8g8b8a8_unorm,
@@ -849,7 +854,10 @@ cv::Mat compute_optical_flow_opengl_impl(rhi::device* device,
             }
         }
 
-        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——dispatch_global 的
+    // 单算子路径在闭包内发 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT），
+    // 并以 submit_and_wait 的 fence/glFinish 保证 GPU 完成；此处不再单独发射，
+    // 不新增独立投递（C4 裸调用归位）。
 
         // 光流 rg16f 纹理读回半精度 → 转 CV_32FC2（R2：FP16 存储、公共 API
         // 语义保持 FP32，边界处成对转换）
@@ -937,7 +945,10 @@ cv::Mat motion_compensate_opengl_impl(rhi::device* device,
         }
     }
 
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——dispatch_global 的
+    // 单算子路径在闭包内发 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT），
+    // 并以 submit_and_wait 的 fence/glFinish 保证 GPU 完成；此处不再单独发射，
+    // 不新增独立投递（C4 裸调用归位）。
 
     cv::Mat output(height, width, CV_8UC4);
     if (!output_tex->readback_pixels(output.data, rhi::texture_format::r8g8b8a8_unorm,
@@ -1024,7 +1035,10 @@ cv::Mat blend_frames_opengl_impl(rhi::device* device,
         }
     }
 
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——dispatch_global 的
+    // 单算子路径在闭包内发 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT），
+    // 并以 submit_and_wait 的 fence/glFinish 保证 GPU 完成；此处不再单独发射，
+    // 不新增独立投递（C4 裸调用归位）。
 
     cv::Mat output(height, width, CV_8UC4);
     if (!output_tex->readback_pixels(output.data, rhi::texture_format::r8g8b8a8_unorm,
@@ -1328,7 +1342,10 @@ cv::Mat generate_interpolated_frame_opengl_impl(
         }
     }
 
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——dispatch_global 的
+    // 单算子路径在闭包内发 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT），
+    // 并以 submit_and_wait 的 fence/glFinish 保证 GPU 完成；此处不再单独发射，
+    // 不新增独立投递（C4 裸调用归位）。
 
     // ④ 读回 blend 输出（R9 起批内纹理由纹理缓存持有，生命期覆盖本函数与批尾）
     cv::Mat output(height, width, CV_8UC4);
@@ -1412,7 +1429,10 @@ cv::Mat cas_sharpen_opengl_impl(rhi::device* device,
         }
     }
 
-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——dispatch_global 的
+    // 单算子路径在闭包内发 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT），
+    // 并以 submit_and_wait 的 fence/glFinish 保证 GPU 完成；此处不再单独发射，
+    // 不新增独立投递（C4 裸调用归位）。
 
     cv::Mat output(height, width, CV_8UC4);
     if (!output_tex->readback_pixels(output.data, rhi::texture_format::r8g8b8a8_unorm,

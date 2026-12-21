@@ -1100,7 +1100,10 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
                 }
                 return false;
             }
-            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——每段
+            // dispatch_global 的闭包内 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT）
+            // 与 submit_and_wait 的 fence/glFinish 已保证下一段读到本段输出；此处不再
+            // 单独发射，不新增独立投递（C4 裸调用归位）。
 
             // 右目 census：src=right_tex → dst=m_right_census_tex
             if (!m_census_dispatcher->create_and_bind_descriptor_set(census_bindings)) {
@@ -1122,7 +1125,10 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
                 }
                 return false;
             }
-            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——每段
+            // dispatch_global 的闭包内 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT）
+            // 与 submit_and_wait 的 fence/glFinish 已保证下一段读到本段输出；此处不再
+            // 单独发射，不新增独立投递（C4 裸调用归位）。
             const auto t_census_end = std::chrono::steady_clock::now();
             m_depth_census_ms_last = std::chrono::duration<double, std::milli>(t_census_end - t_census_start).count();
 
@@ -1204,10 +1210,13 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
             }
             return false;
         }
-        // image 写→读链必须逐段同步（项目铁律）：每段 dispatch 后立即插 barrier，
-        // 保证下一段读到的是本段输出而非过期数据（原单次 readback 前 barrier
-        // 拆分为每段一次）
-        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        // image 写→读链逐段同步（项目铁律）由 dispatcher 已投递的发射闭包承担：
+        // 每段 dispatch_global 内 uav_barrier + submit_and_wait 保证下一段读到本段输出；
+        // 原「每段后单独 barrier」已并入闭包，不再单独发射（T4/A3）。
+        // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——dispatch_global
+        // 闭包内 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT）与
+        // submit_and_wait 的 fence/glFinish 已保证后续读回可见；此处不再单独发射，
+        // 不新增独立投递（C4 裸调用归位）。
 
         // ---------- 第 2 段反向 + 第 3 段 combine（lr_check 诊断开关控制） ----------
         // 诊断用途：真机过度剔除（杂乱纹理场景深度图大面积无效）时逐层定位——
@@ -1269,7 +1278,10 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
                 }
                 return false;
             }
-            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——每段
+            // dispatch_global 的闭包内 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT）
+            // 与 submit_and_wait 的 fence/glFinish 已保证下一段读到本段输出；此处不再
+            // 单独发射，不新增独立投递（C4 裸调用归位）。
 
             // ---------- 第 3 段 combine：左右一致性检验 → final_disp ----------
             // 用独立 combine dispatcher（一个 dispatcher 只绑定一个着色器）；push 仅需
@@ -1297,7 +1309,10 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
                 }
                 return false;
             }
-            glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——每段
+            // dispatch_global 的闭包内 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT）
+            // 与 submit_and_wait 的 fence/glFinish 已保证下一段读到本段输出；此处不再
+            // 单独发射，不新增独立投递（C4 裸调用归位）。
         }  // need_lr：关闭时反向/combine 均跳过，EMA 输入直接取正向视差
            //（第 1 段后的 image barrier 已保证 fwd_disp 就绪，无需额外同步）
 
@@ -1332,7 +1347,10 @@ bool StereoCamera::stereo_depth_gpu(const stereo_depth_params& p,
             }
             return false;
         }
-        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+        // T4/A3：image 写可见性屏障并入 dispatcher 已投递的发射闭包——dispatch_global
+        // 闭包内 uav_barrier（掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT）与
+        // submit_and_wait 的 fence/glFinish 已保证后续读回可见；此处不再单独发射，
+        // 不新增独立投递（C4 裸调用归位）。
 
         disparity.create(h, w, CV_32FC1);
         // 读 EMA 平滑后的视差（原三元 readback 分流删除：EMA 段已按 need_lr 汇流到 out）

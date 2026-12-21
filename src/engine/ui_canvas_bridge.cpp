@@ -38,6 +38,7 @@
 #ifdef MYLIB_RHI_HAS_OPENGL
 #include "UI/Window/adapter/opengl_window_adapter.h"
 #include "rhi/opengl/gl_context.h"
+#include "rhi/opengl/gl_post.h"   // T4/A3：截图读回走三件套（gl_post）
 #include "rhi/opengl/gl_device.h"      // gl_context::get_device() inline 定义
 #include "rhi/opengl/gl_pipeline.h"    // create_internal_vao / add_vertex_attribute
 #endif
@@ -366,6 +367,8 @@ struct uiCanvasBridge::impl {
 
             // 6. GL：手工 VAO 顶点属性（gl_graphics_pipeline 构造器不配置 VAO；
             //    配置前先绑定 vbuf，使属性指针捕获本桥顶点缓冲）
+            //    T4/C4 自证：本段在 rhi 资源初始化期由 GL owner（窗口线程）调用，
+            //    glBindBuffer 两处裸调用与 owner 同线程，不投递、调用结构不变。
 #ifdef MYLIB_RHI_HAS_OPENGL
             auto* gl_pipe = dynamic_cast<rhi::opengl::gl_graphics_pipeline*>(pipeline.get());
             auto* gl_vbuf = dynamic_cast<rhi::opengl::gl_buffer*>(vbuf.get());
@@ -461,11 +464,22 @@ struct uiCanvasBridge::impl {
         const bool is_last  = (frame_seq + 1 == run_total);
         if (capture_dir.empty() || !(is_first || is_last)) return;
 
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-        glReadBuffer(GL_BACK);
         std::vector<uint8_t> px(static_cast<size_t>(st.width) * st.height * 4);
-        glReadPixels(0, 0, st.width, st.height,
-                     GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        // T4/A3：截图读回走三件套（gl_post）——READ FBO / read buffer / glReadPixels
+        // 与发射同闭包，开启且有 owner 时投递并阻塞等待；关闭态 / 无 owner 原地执行
+        // （逐位一致）。像素与尺寸回填调用线程，可见语义不变。
+        auto do_readback = [&] {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            glReadBuffer(GL_BACK);
+            glReadPixels(0, 0, st.width, st.height,
+                         GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        };
+        auto& ex = rhi::opengl::gl_submit_executor::instance();
+        if (ex.enabled() && ex.has_owner()) {
+            rhi::opengl::gl_post(do_readback);
+        } else {
+            do_readback();  // 无执行线程/关闭态：原地读回，自证见上
+        }
         cap_w = st.width;
         cap_h = st.height;
         if (is_first) cap_first = px;

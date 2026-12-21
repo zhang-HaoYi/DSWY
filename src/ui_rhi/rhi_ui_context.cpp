@@ -2,6 +2,9 @@
 #include "../../include/rhi/device.h"
 #include "../../include/rhi/command_queue.h"
 #include "../../include/message/print.hpp"
+#include "../../include/rhi/opengl/gl_post.h"
+
+#include <cassert>
 
 // 窗口属性补齐（S4.5）：有外部窗口且 SDL 可用时用 SDL 原生 API 下发；
 // 否则走「记录缓存 + 安全空转」软实现。SDL 依赖仅在编译期可用时引入，
@@ -22,6 +25,17 @@
 #endif
 
 namespace ui {
+
+// T4/F1 同线程自证（C8）：UI present 由窗口线程（GL context owner）驱动，调用结构
+// 保持不变。只在开启执行器且有 owner 时断言；关闭态（RHI_GL_SUBMIT_EXECUTOR=0）
+// 或无 owner 时不断言，保持旧路径逐位一致（C3）。
+static void assert_ui_gl_owner_thread() {
+    auto& ex = rhi::opengl::gl_submit_executor::instance();
+    if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
+        print(MES::_err, "<UI_RHI> F1 契约破坏：present 不在 GL owner 线程");
+        assert(false && "UI GL 入口必须运行在 GL owner 线程");
+    }
+}
 
 // 返回可直接按 SDL_Window* 使用的外部窗口句柄。
 // 结论：rhi_ui_context 由 initialize_from_native(void* window_handle, ...) 接入外部窗口，
@@ -187,6 +201,7 @@ void rhi_ui_context::set_size(int width, int height) {
 // present() 实现：提交当前帧到 GPU
 // 优先通过 RHI 抽象接口提交（跨后端），无 RHI 设备时降级到 glFlush
 void rhi_ui_context::present() {
+    assert_ui_gl_owner_thread();  // F1：present 的 GL 提交与 owner 同线程
     // RHI-only 模式（如 DX12，注入了外部设备）：渲染命令已在 flush_batch_rhi 中
     // 通过 submit_and_wait 提交，这里不再 glFlush（DX 无 GL 上下文，触碰即 AV）。
     if (m_rhi_device) {
@@ -198,8 +213,16 @@ void rhi_ui_context::present() {
         auto cmd = dev->create_command_pool()->create_command_buffer();
         cmd->submit_and_wait();
     } else {
-        // 降级到传统 OpenGL 提交
-        glFlush();
+        // T4/A2：降级提交改走 submit-and-wait 语义——经 gl_post 投递到 GL 唯一执行线程
+        // 并阻塞等待，返回时命令已提交（可见语义与旧路径一致）。关闭态 / 无 owner /
+        // 当前即 owner 时原地 glFlush，逐位一致且无「无 owner 时闭包不执行」的缺口。
+        auto do_flush = [] { glFlush(); };
+        auto& ex = rhi::opengl::gl_submit_executor::instance();
+        if (ex.enabled() && ex.has_owner()) {
+            rhi::opengl::gl_post(do_flush);
+        } else {
+            do_flush();  // 无执行线程/关闭态：原地提交，自证见上
+        }
     }
 }
 

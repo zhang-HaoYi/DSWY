@@ -48,6 +48,10 @@ namespace opengl {
             // 等待再次超时后本对象被销毁）——析构时删除，防句柄泄漏。glDeleteSync 对
             // 未完成的 fence 是标记删除，驱动待其信号完成后回收，不会打断 GPU 执行。
             if (m_pending_sync_) {
+                // T2-A：先从执行器注册表撤销，确保探测回调不再访问本对象，
+                // 再删 GLsync（回调内持有 this 指针）。
+                gl_submit_executor::instance().unregister_fence(m_fence_token_);
+                m_fence_token_ = 0;
                 glDeleteSync(m_pending_sync_);
                 m_pending_sync_ = nullptr;
             }
@@ -667,23 +671,51 @@ namespace opengl {
         }
 
         bool submit_and_wait() override {
-            // N3 观测：与 DX12 wait_for_queue 对称记一次 fence/同步等待（glFinish）
+            // N3 观测：与 DX12 wait_for_queue 对称记一次 fence/同步等待
             // T1：MYLIB_PERF_FENCE_STATS=0 时本段整段消失（见 rhi/types.h）
-#if MYLIB_PERF_FENCE_STATS
-            note_fence_wait();
-            // T5-R0：次数旁增加耗时累计（本作用域=glFinish 阻塞段；kind 取调用方 guard）
-            fence_wait_elapsed waited;
-#endif
+            // T2-A B2：跨线程时执行线程只发射 + 登记 fence，调用方等完成信号；
+            // 执行线程空闲轮询推进，队列不再被 glFinish 节拍化。
             auto& ex = gl_submit_executor::instance();
             if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
-                // 跨线程：glFinish 必须在绑定上下文的执行线程上发起，投递并等待
-                return ex.post([] { glFinish(); });
+#if MYLIB_PERF_FENCE_STATS
+                note_fence_wait();
+                fence_wait_elapsed waited;
+#endif
+                // 跨线程：fence 登记（glFenceSync）必须在执行线程上做；投递闭包
+                // 只做发射段登记、立即返回；等待提升到投递方线程。
+                uint64_t token = k_deferred_invalid_token;
+                const bool posted = ex.post([this, &token] { issue_fence(token); });
+                if (!posted) return false;
+                return ex.wait_fence(token);
             }
-            // 执行线程（或无执行线程的旧行为）：原地等待；等待前后各泵一次，
-            // 推进其它线程排队的投递，避免本线程长等待时队列饿死
+            // 执行线程（或无执行线程的旧行为）：原地 glFinish；等待前后各泵一次，
+            // 推进其它线程排队的投递，避免本线程长等待时队列饿死。执行线程是唯一
+            // 执行者，没有别的线程可代等，故此处保留同步等待（关闭态逐位一致）。
+#if MYLIB_PERF_FENCE_STATS
+            note_fence_wait();
+            fence_wait_elapsed waited;
+#endif
             if (ex.enabled()) ex.pump(0);
             glFinish();
             if (ex.enabled()) ex.pump(0);
+            return true;
+        }
+
+        // ===== T2-A B2：发射 + 登记 fence（不等待），等待提升到投递方 =====
+        bool submit_and_register_fence(uint64_t& out_token) override {
+            out_token = k_deferred_invalid_token;
+            auto& ex = gl_submit_executor::instance();
+            if (ex.enabled() && ex.has_owner() && ex.is_owner_thread()) {
+                // 执行线程只做 glFenceSync + 登记，立即返回；0 超时探测由注册回调承担
+                return issue_fence(out_token);
+            }
+            // 无执行线程 / 非执行线程：退回原地同步（旧行为）
+            return submit_and_wait();
+        }
+
+        bool wait_fence_token(uint64_t token) override {
+            auto& ex = gl_submit_executor::instance();
+            if (ex.enabled() && ex.has_owner()) return ex.wait_fence(token);
             return true;
         }
 
@@ -729,6 +761,24 @@ namespace opengl {
             }
             m_pending_sync_ = sync;  // 在册保活：超时/失败后随本对象存活，供原 token 重试
             out_token = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sync));
+            // T2-A B1/B2：登记到执行器的 fence 注册表。探测回调只做 0 超时
+            // glClientWaitSync，绝不长阻塞；成功完成时才删 sync（必须执行线程调用）。
+            auto& ex = gl_submit_executor::instance();
+            if (ex.enabled() && ex.has_owner() && ex.is_owner_thread()) {
+                m_fence_token_ = out_token;
+                ex.register_fence(out_token, [this](uint64_t token) {
+                    GLsync s = reinterpret_cast<GLsync>(static_cast<uintptr_t>(token));
+                    if (s != m_pending_sync_) return false;  // 已消费/非本缓冲句柄
+                    GLenum st = glClientWaitSync(s, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+                    if (st == GL_ALREADY_SIGNALED || st == GL_CONDITION_SATISFIED) {
+                        glDeleteSync(s);
+                        m_pending_sync_ = nullptr;
+                        m_fence_token_ = 0;
+                        return true;
+                    }
+                    return false;  // 未完成/失败保留 sync，供原 token 重试
+                });
+            }
             return true;
         }
 
@@ -740,9 +790,13 @@ namespace opengl {
                 return true;  // 无待等（0/哨兵由 dispatcher 层先行过滤，此处防御性放行）
             }
             GLsync sync = reinterpret_cast<GLsync>(static_cast<uintptr_t>(token));
-            if (sync != m_pending_sync_) {
+            auto& ex = gl_submit_executor::instance();
+            const bool cross_thread = ex.enabled() && ex.has_owner() && !ex.is_owner_thread();
+            if (!cross_thread && sync != m_pending_sync_) {
                 // 句柄已成功消费（sync 已删）或非本缓冲在册句柄——明确失败，
                 // 绝不把 glClientWaitSync 打在已删除的句柄上（返回值未定义）
+                // 跨线程路径由执行器的 fence 注册表担保唯一性，sync 可能已被轮询
+                // 回调删除，故只在本线程原地路径做指针比对。
                 print(MES::_err, "<OpenGL_Command_Buffer> 延迟等待失败: token 不是本缓冲在册的待等 sync");
                 return false;
             }
@@ -750,17 +804,15 @@ namespace opengl {
 #if MYLIB_PERF_FENCE_STATS
             note_fence_wait();
 #endif
-            auto& ex = gl_submit_executor::instance();
             GLenum st = GL_WAIT_FAILED;
             bool ok = false;
-            if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
-                // 跨线程：glClientWaitSync 需当前上下文，投递到执行线程等待
-                bool inner_ok = false;
-                ok = ex.post([this, sync, &st, &inner_ok] {
-                    inner_ok = wait_fence_blocking(sync, st);
-                });
-                ok = ok && inner_ok;
+            if (cross_thread) {
+                // T2-A B3：跨线程等待提升到投递方——执行线程只登记 0 超时探测
+                // 回调（issue_fence 已登记），投递方在 wait_fence 上阻塞；不再
+                // 把 glClientWaitSync 长阻塞投递到执行线程。
+                ok = ex.wait_fence(token);
             } else {
+                // 执行线程（或无执行线程的旧行为）：原地 glClientWaitSync（旧路径一致）
                 if (ex.enabled()) ex.pump(0);
                 ok = wait_fence_blocking(sync, st);
             }
@@ -792,6 +844,10 @@ namespace opengl {
             // 成功：一次性消费，交还即删（二次 wait 由 m_pending_sync_ 不匹配拦下）
             glDeleteSync(sync);
             m_pending_sync_ = nullptr;
+            if (m_fence_token_) {
+                gl_submit_executor::instance().unregister_fence(m_fence_token_);
+                m_fence_token_ = 0;
+            }
             return true;
         }
 
@@ -819,6 +875,9 @@ namespace opengl {
         // 超时/失败保留（供原 token 重试）；析构兜底删除（覆盖 shutdown 兜底等待
         // 失败后命令缓冲被销毁的路径，防未删 sync 句柄泄漏）。
         GLsync m_pending_sync_ = nullptr;
+        // T2-A：登记到执行器 fence 表的 token（析构/成功消费时用于撤销注册，
+        // 避免探测回调在对象销毁后仍持有 this）
+        uint64_t m_fence_token_ = 0;
     };
 
     // OpenGL命令池实现

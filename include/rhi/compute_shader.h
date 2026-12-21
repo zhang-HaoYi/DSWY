@@ -762,6 +762,12 @@ namespace rhi {
                 // begin（排空 GL 错误队列）→ 绑定/发射 → end → 批尾提交 → 错误取走与
                 // 池账本，全部触达 GL 或读发射线程的线程局部状态，整段在执行线程上执行：
                 // 调用线程阻塞等待，闭包按引用捕获且等待期间不改动这些对象。
+                // T2-A B2：跨线程时批尾提交改为「发射 + 登记 fence」不等待，等待与
+                // 错误取走之后的 CPU 账本提升到投递方；执行线程不再被 glFinish 阻塞。
+                const bool cross_thread = cmd_buffer->has_submit_executor() &&
+                                          !cmd_buffer->is_executor_thread();
+                uint64_t single_token = k_deferred_invalid_token;
+                bool single_submitted = false;
                 const bool issue_ok = cmd_buffer->run_on_submit_executor([&]() {
                     cmd_buffer->begin();
                     if (enable_debug_log) {
@@ -842,10 +848,14 @@ namespace rhi {
                     }
                     // R5：单算子同步（非批录制路径的 submit_and_wait / 拆批）记 batch_tail
                     bool submitted_ok = false;
-                    {
+                    if (cross_thread) {
+                        // 执行线程只登记 fence，等待提升到投递方
+                        submitted_ok = cmd_buffer->submit_and_register_fence(single_token);
+                    } else {
                         fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
                         submitted_ok = cmd_buffer->submit_and_wait();
                     }
+                    single_submitted = submitted_ok;
                     result.success = submitted_ok;
                     if (enable_debug_log) {
                         print(MES::_log, "<ComputeDispatcher> [DIAG] submit_and_wait returned: {}",
@@ -856,13 +866,15 @@ namespace rhi {
                     } else {
                         // 取走后端（GL）记录的错误细节：dispatch 组数越界 / 描述符绑定失败等
                         // 在此回填到 result.error_message（后端无记录时保持原成功语义不变）
+                        // T2-A B2：错误取走必须与发射同线程，故留在闭包内；跨线程时
+                        // fence 等待与池账本提升到投递方（见下方 issue_ok 之后）。
                         std::string backend_error = cmd_buffer->take_last_error();
                         if (!backend_error.empty()) {
                             result.success = false;
                             result.error_message = backend_error;
                             print(MES::_err, "<ComputeDispatcher> " + result.error_message);
-                        } else {
-                            // 单算子同步后：推进提交序号并全量退役（非批处理路径保持池复用）
+                        } else if (!cross_thread) {
+                            // 同线程/无执行线程：旧路径原样在此完成池账本
                             if (on_pool_advance_) on_pool_advance_();
                             if (on_pool_retire_all_) on_pool_retire_all_();
                         }
@@ -872,6 +884,20 @@ namespace rhi {
                     result.error_message = "命令发射失败（执行线程投递失败或任务异常）";
                     print(MES::_err, "<ComputeDispatcher> " + result.error_message);
                     return result;
+                }
+                if (cross_thread && single_submitted) {
+                    // T2-A B2：投递方等 fence 完成；执行线程空闲轮询推进，不再被
+                    // glFinish 阻塞。R5：批尾等待记 batch_tail。
+                    fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
+                    const bool waited = cmd_buffer->wait_fence_token(single_token);
+                    if (!waited) {
+                        result.success = false;
+                        result.error_message = "GPU fence 等待失败或超时";
+                    } else if (result.success) {
+                        // 同步完成后才推进提交序号并全量退役（与同线程路径同位）
+                        if (on_pool_advance_) on_pool_advance_();
+                        if (on_pool_retire_all_) on_pool_retire_all_();
+                    }
                 }
 
                 // 单算子路径统一失效描述符集缓存：
@@ -1408,6 +1434,8 @@ namespace rhi {
         // 批尾执行入口：跨线程提交时把整段发射投递到后端唯一执行线程执行。
         // 错误细节（take_last_error）存于发射线程的线程局部状态，必须与发射同线程
         // 取走，故闭包执行、批尾提交与错误取走一并投递；调用线程阻塞等待结果。
+        // T2-A B2：同步批尾的 fence 等待提升到投递方——闭包内只做发射 + 登记 fence，
+        // 返回后投递方在 wait_fence_token 上阻塞；不变式「返回时 GPU 工作已完成」保持。
         // 后端无执行线程（DX12/VK/WebUI）或当前即执行线程时原地执行，行为不变。
         bool consume_batch(frame_slot& s, const command_batch& batch, std::string* error_out = nullptr,
                            uint64_t* defer_token = nullptr) {
@@ -1418,13 +1446,35 @@ namespace rhi {
             bool ok = false;
             std::string err;
             uint64_t token = k_deferred_completed_token;
+            // 同步批尾（defer_token==nullptr）走拆分路径：发射段内登记 fence，
+            // 等待提升到投递方；延迟批尾（defer_token!=nullptr）保持原样（本就不等）。
+            const bool split_fence = (defer_token == nullptr);
             const bool posted = cb->run_on_submit_executor([&] {
-                ok = consume_batch_inline(s, batch, &err, defer_token ? &token : nullptr);
+                if (split_fence) {
+                    for (const auto& cmd : batch.commands) {
+                        if (cmd.type == command_type::custom && cmd.custom_executor) {
+                            cmd.custom_executor();
+                        }
+                    }
+                    s.cmd_buffer->end();
+                    ok = s.cmd_buffer->submit_and_register_fence(token);
+                    err = s.cmd_buffer->take_last_error();  // 与发射同线程取走
+                } else {
+                    ok = consume_batch_inline(s, batch, &err, &token);
+                }
             });
             if (!posted) return false;
+            if (split_fence && ok && token != k_deferred_invalid_token) {
+                // R5：批尾等待记 batch_tail；投递方阻塞，执行线程空闲轮询推进
+                fence_wait_kind_guard fg(fence_wait_kind::batch_tail);
+                if (!cb->wait_fence_token(token)) {
+                    ok = false;
+                    if (err.empty()) err = "批尾 fence 等待失败或超时";
+                }
+            }
             if (error_out) *error_out = err;
             if (defer_token) *defer_token = token;
-            return ok;
+            return ok && (!error_out || error_out->empty());
         }
 
         // 当前池纪元（P1-1）：generation 回调未接线视作恒 0（旧行为，无按纪元失效）

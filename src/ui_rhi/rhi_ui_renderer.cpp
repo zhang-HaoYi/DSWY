@@ -9,6 +9,10 @@
 #include "../../include/rhi/opengl/gl_pipeline.h"
 #include "../../include/rhi/opengl/gl_shader.h"
 #include "../../include/rhi/opengl/gl_resources.h"
+#include "../../include/rhi/opengl/gl_submit_executor.h"
+#include "../../include/message/print.hpp"
+
+#include <cassert>
 
 // DX12 后端（里程碑A：UI 出图链路）：header-only 实现，仅需 include 路径，
 // d3d12/dxgi/d3dcompiler 符号经 mylib_rhi 传递依赖与 #pragma comment 在 exe 解析
@@ -33,6 +37,18 @@ struct ui::ui_renderer_opengl_state {
 };
 
 namespace ui {
+
+// T4/F1 同线程自证（C8）：UI 渲染链路由窗口线程（GL context owner）驱动，本文件
+// 下列裸 GL 调用（初始化/帧边界/批处理提交/着色器与缓冲创建）与 owner 同线程，
+// 调用结构保持不变。只在开启执行器且有 owner 时断言；关闭态（RHI_GL_SUBMIT_EXECUTOR=0）
+// 或无 owner 时不断言，保持旧路径逐位一致（C3）。
+static void assert_ui_gl_owner_thread() {
+    auto& ex = rhi::opengl::gl_submit_executor::instance();
+    if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
+        print(MES::_err, "<UI_RHI> F1 契约破坏：UI 渲染入口不在 GL owner 线程");
+        assert(false && "UI GL 入口必须运行在 GL owner 线程");
+    }
+}
 
     // 从 ui_texture 提取底层 rhi::texture（RHI 路径创建的纹理才有；纯 GL 纹理返回 nullptr）。
     // 覆盖 rhi_ui_texture / rhi_backed_ui_texture / atlas_texture（字形图集）三种实现。
@@ -63,6 +79,7 @@ namespace ui {
     // ============================================================
 
     bool rhi_ui_renderer::initialize(int width, int height) {
+        assert_ui_gl_owner_thread();  // F1：GL 初始化段与 owner 同线程
         // 创建 PIMPL OpenGL 状态
         m_gl_state = std::make_unique<ui_renderer_opengl_state>();
 
@@ -109,6 +126,7 @@ namespace ui {
 
     // Phase 4a: RHI 设备感知初始化（后端无关，逐步替代直接 GL 调用）
     bool rhi_ui_renderer::initialize(int width, int height, rhi::device* device) {
+        assert_ui_gl_owner_thread();  // F1：GL 初始化段与 owner 同线程（RHI 感知入口）
         m_rhi_device = device;
         if (!device) {
             // 无 device：等价于传统直接 GL 路径（OpenGL 适配器使用）
@@ -318,6 +336,7 @@ namespace ui {
     }
 
     void rhi_ui_renderer::shutdown() {
+        assert_ui_gl_owner_thread();  // F1：GL 资源删除与 owner 同线程
         // 清理 OpenGL 传统资源
         if (m_gl_state) {
             if (m_gl_state->vao != 0) {
@@ -372,6 +391,7 @@ namespace ui {
     }
 
     void rhi_ui_renderer::resize(int width, int height) {
+        assert_ui_gl_owner_thread();  // F1：viewport 裸 GL 调用与 owner 同线程
         m_current_width = width;
         m_current_height = height;
 
@@ -394,6 +414,7 @@ namespace ui {
     // ============================================================
 
     void rhi_ui_renderer::begin_frame() {
+        assert_ui_gl_owner_thread();  // F1：帧起始 GL 状态设置与 owner 同线程
         m_draw_call_count = 0;
         m_vertex_count = 0;
         m_vertices.clear();
@@ -421,6 +442,7 @@ namespace ui {
     }
 
     void rhi_ui_renderer::end_frame() {
+        assert_ui_gl_owner_thread();  // F1：帧末 GL 错误取走与 owner 同线程
         if (m_rhi_only_mode) {
             /*print(MES::_inf, "<RHI_Renderer> end_frame: 总顶点=" +
                   std::to_string(m_vertex_count) + " drawCalls=" +
@@ -1250,6 +1272,7 @@ namespace ui {
     }
 
     bool rhi_ui_renderer::create_shader_program() {
+        assert_ui_gl_owner_thread();  // F1：着色器编译/链接的裸 GL 调用与 owner 同线程
         // 确保有 OpenGL 上下文
         GLint current_program = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &current_program);
@@ -1312,6 +1335,7 @@ namespace ui {
     }
 
     bool rhi_ui_renderer::create_sdf_shader() {
+        assert_ui_gl_owner_thread();  // F1：SDF 着色器编译的裸 GL 调用与 owner 同线程
         // 单一真源：ui_sdf_shader.h（顶点与主批同布局，片段为 SDF 圆角矩形）
         const char* sdf_vertex = rhi_shaders::k_ui_sdf_vs_glsl;
         const char* sdf_fragment = rhi_shaders::k_ui_sdf_fs_glsl;
@@ -1424,6 +1448,7 @@ namespace ui {
     }
 
     void rhi_ui_renderer::create_buffers() {
+        assert_ui_gl_owner_thread();  // F1：VAO/VBO/纹理创建的裸 GL 调用与 owner 同线程
         glGenVertexArrays(1, &m_gl_state->vao);
         glGenBuffers(1, &m_gl_state->vbo);
         glGenBuffers(1, &m_gl_state->ibo);
@@ -1664,6 +1689,7 @@ namespace ui {
 
     // 刷新当前批次到 GPU
     void rhi_ui_renderer::flush_batch() {
+        assert_ui_gl_owner_thread();  // F1：批提交内全部裸 GL 调用与 owner 同线程
         if (m_rhi_only_mode && !m_dx_frame_cleared) {
             print(MES::_inf, "<RHI_Renderer> flush_batch 首帧: verts=" +
                   std::to_string(m_vertices.size()) + " rhi_valid=" +

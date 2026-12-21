@@ -3,11 +3,25 @@
 #include "../../include/rhi/device.h"
 #include "../../include/rhi/resources.h"
 #include "../../include/message/print.hpp"
+#include "../../include/rhi/opengl/gl_submit_executor.h"
+
+#include <cassert>
 
 #include <GL/glew.h>
 #include <cstring> // memcpy
 
 namespace ui {
+
+// T4/F1 同线程自证（C8）：字形纹理创建/删除由窗口线程（GL context owner）驱动，
+// 下列裸 GL 调用与 owner 同线程，调用结构保持不变。只在开启执行器且有 owner 时断言；
+// 关闭态（RHI_GL_SUBMIT_EXECUTOR=0）或无 owner 时不断言，保持旧路径逐位一致（C3）。
+static void assert_ui_gl_owner_thread() {
+    auto& ex = rhi::opengl::gl_submit_executor::instance();
+    if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
+        print(MES::_err, "<UI_RHI> F1 契约破坏：字形纹理入口不在 GL owner 线程");
+        assert(false && "UI GL 入口必须运行在 GL owner 线程");
+    }
+}
 
 // ==================== rhi_ui_font_impl 实现 ====================
 
@@ -184,6 +198,7 @@ int rhi_ui_font_impl::get_descent() const {
 // ==================== 私有方法 ====================
 
 void rhi_ui_font_impl::cleanup() {
+    assert_ui_gl_owner_thread();  // F1：legacy GL 纹理删除与 owner 同线程
     // 仅在 GL 后端（或无设备）下删除 legacy GL 纹理；
     // DX12 无当前 GL 上下文，调用 glDeleteTextures 属未定义行为。
     auto* active_dev = rhi::get_active_device();
@@ -398,6 +413,7 @@ void rhi_ui_font_impl::preload_common_glyphs() {
 }
 
 bool rhi_ui_font_impl::rasterize_glyph(char32_t codepoint, glyph_data& gd) {
+    assert_ui_gl_owner_thread();  // F1：per-glyph 纹理创建的裸 GL 调用与 owner 同线程
     if (!m_initialized || !m_font_info) return false;
 
     float scale = stbtt_ScaleForPixelHeight(m_font_info, static_cast<float>(m_font_size));

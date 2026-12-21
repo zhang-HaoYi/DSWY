@@ -2,6 +2,7 @@
 
 #include "../multi_gpu.h"
 #include "../opengl/gl_device.h"
+#include "../opengl/gl_post.h"
 #include "../../message/print.hpp"
 #include <vector>
 #include <string>
@@ -58,7 +59,9 @@ namespace opengl {
 
     private:
         static gpu_vendor determine_vendor_from_gl() {
-            const char* vendor_str = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+            // 初始化期查询：投递执行线程，结果回填调用线程。
+            const char* vendor_str = nullptr;
+            gl_post([&] { vendor_str = reinterpret_cast<const char*>(glGetString(GL_VENDOR)); });
             if (!vendor_str) return gpu_vendor::unknown;
 
             std::string vendor(vendor_str);
@@ -86,9 +89,10 @@ namespace opengl {
         // 当前可用）与 GL_TEXTURE_FREE_MEMORY_ATI（当前空闲）——把「可用/空闲」
         // 当容量上报，采样时机不同结果漂移，且与 device_info 口径互相矛盾。
         static size_t estimate_vram() {
+            // 初始化期查询：投递执行线程，结果回填。
             // ① NVX：专用显存物理容量（本 GPU，静态）
             GLint vram_kb = 0;
-            glGetIntegerv(GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, &vram_kb);
+            gl_post([&] { glGetIntegerv(GL_GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, &vram_kb); });
             if (vram_kb > 0) {
                 return static_cast<size_t>(vram_kb) * 1024;
             }
@@ -96,7 +100,7 @@ namespace opengl {
 #ifdef GL_MEM_TOTAL_VIDEO_MEMORY_ATI
             // ② ATI：GL_MEM_TOTAL_VIDEO_MEMORY_ATI 才是总容量
             //（GL_TEXTURE_FREE_MEMORY_ATI 是「当前空闲」，不能当容量）
-            glGetIntegerv(GL_MEM_TOTAL_VIDEO_MEMORY_ATI, &vram_kb);
+            gl_post([&] { glGetIntegerv(GL_MEM_TOTAL_VIDEO_MEMORY_ATI, &vram_kb); });
             if (vram_kb > 0) {
                 return static_cast<size_t>(vram_kb) * 1024;
             }
@@ -114,7 +118,7 @@ namespace opengl {
 
         static uint32_t get_max_work_group_size() {
             GLint max_size = 0;
-            glGetIntegerv(GL_MAX_COMPUTE_WORK_GROUP_SIZE, &max_size);
+            gl_post([&] { glGetIntegerv(GL_MAX_COMPUTE_WORK_GROUP_SIZE, &max_size); });
             return static_cast<uint32_t>(max_size > 0 ? max_size : 1024);
         }
     };
@@ -239,7 +243,7 @@ namespace opengl {
 
         bool initialize([[maybe_unused]] std::shared_ptr<device> dev) {
             GLint compute_supported = 0;
-            glGetIntegerv(GL_MAX_COMPUTE_WORK_GROUP_SIZE, &compute_supported);
+            gl_post([&] { glGetIntegerv(GL_MAX_COMPUTE_WORK_GROUP_SIZE, &compute_supported); });
             
             if (compute_supported == 0) {
                 print(MES::_err, "<GL_ComputePipeline> 计算着色器不支持");
@@ -258,6 +262,9 @@ namespace opengl {
         bool set_shader_source(const std::string& source, [[maybe_unused]] const std::string& entry_point = "main") {
             if (!m_initialized) return false;
 
+            // GL 发射段整段投递执行线程；bool 结果回填调用线程。
+            bool ok = false;
+            gl_post([&] {
             m_program = glCreateProgram();
             GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
 
@@ -274,7 +281,7 @@ namespace opengl {
                 glGetShaderInfoLog(shader, log_len, nullptr, log.data());
                 print(MES::_err, "<GL_ComputePipeline> 着色器编译失败: " + std::string(log.data()));
                 glDeleteShader(shader);
-                return false;
+                return;
             }
 
             glAttachShader(m_program, shader);
@@ -289,20 +296,25 @@ namespace opengl {
                 glGetProgramInfoLog(m_program, log_len, nullptr, log.data());
                 print(MES::_err, "<GL_ComputePipeline> 程序链接失败: " + std::string(log.data()));
                 glDeleteShader(shader);
-                return false;
+                return;
             }
 
             glDeleteShader(shader);
             print(MES::_inf, "<GL_ComputePipeline> 计算着色器设置成功");
-            return true;
+            ok = true;
+            });
+            return ok;
         }
 
         void dispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1) {
             if (!m_initialized || m_program == 0) return;
 
-            glUseProgram(m_program);
-            glDispatchCompute(x, y, z);
-            glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            // dispatch 发射段整段投递执行线程。
+            gl_post([&] {
+                glUseProgram(m_program);
+                glDispatchCompute(x, y, z);
+                glMemoryBarrier(GL_ALL_BARRIER_BITS);
+            });
         }
 
         void dispatch_indirect([[maybe_unused]] void* indirect_buffer, 
@@ -312,34 +324,42 @@ namespace opengl {
 
         void set_uniform_1i(const std::string& name, int value) {
             if (m_program == 0) return;
-            GLint loc = glGetUniformLocation(m_program, name.c_str());
-            if (loc >= 0) glUniform1i(loc, value);
+            gl_post([&] {
+                GLint loc = glGetUniformLocation(m_program, name.c_str());
+                if (loc >= 0) glUniform1i(loc, value);
+            });
         }
 
         void set_uniform_1f(const std::string& name, float value) {
             if (m_program == 0) return;
-            GLint loc = glGetUniformLocation(m_program, name.c_str());
-            if (loc >= 0) glUniform1f(loc, value);
+            gl_post([&] {
+                GLint loc = glGetUniformLocation(m_program, name.c_str());
+                if (loc >= 0) glUniform1f(loc, value);
+            });
         }
 
         void set_uniform_3f(const std::string& name, float v0, float v1, float v2) {
             if (m_program == 0) return;
-            GLint loc = glGetUniformLocation(m_program, name.c_str());
-            if (loc >= 0) glUniform3f(loc, v0, v1, v2);
+            gl_post([&] {
+                GLint loc = glGetUniformLocation(m_program, name.c_str());
+                if (loc >= 0) glUniform3f(loc, v0, v1, v2);
+            });
         }
 
         void set_uniform_4f(const std::string& name, float v0, float v1, float v2, float v3) {
             if (m_program == 0) return;
-            GLint loc = glGetUniformLocation(m_program, name.c_str());
-            if (loc >= 0) glUniform4f(loc, v0, v1, v2, v3);
+            gl_post([&] {
+                GLint loc = glGetUniformLocation(m_program, name.c_str());
+                if (loc >= 0) glUniform4f(loc, v0, v1, v2, v3);
+            });
         }
 
         void bind_storage_buffer(uint32_t binding, GLuint buffer) {
-            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, buffer);
+            gl_post([&] { glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, buffer); });
         }
 
         void bind_image_texture(uint32_t unit, GLuint texture, GLenum access, GLenum format) {
-            glBindImageTexture(unit, texture, 0, GL_FALSE, 0, access, format);
+            gl_post([&] { glBindImageTexture(unit, texture, 0, GL_FALSE, 0, access, format); });
         }
 
         bool is_initialized() const { return m_initialized; }

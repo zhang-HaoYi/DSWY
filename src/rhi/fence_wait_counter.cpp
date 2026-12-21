@@ -33,6 +33,13 @@ std::atomic<uint64_t> g_fence_wait_us_total{0};
 std::atomic<uint64_t> g_fence_wait_us_by_kind[
     static_cast<int>(fence_wait_kind::count)] = {};
 
+// T2-A B4：执行线程 0 超时轮询（次数/µs）与投递方等待墙钟（µs，按 kind）
+std::atomic<uint64_t> g_fence_poll_count{0};
+std::atomic<uint64_t> g_fence_poll_us{0};
+std::atomic<uint64_t> g_fence_poster_wait_us_total{0};
+std::atomic<uint64_t> g_fence_poster_wait_us_by_kind[
+    static_cast<int>(fence_wait_kind::count)] = {};
+
 // 线程局部当前 kind（guard 设置；未标注 = other）
 thread_local fence_wait_kind g_current_kind = fence_wait_kind::other;
 
@@ -56,6 +63,44 @@ void note_fence_wait(fence_wait_kind kind) {
 void add_fence_wait_us(fence_wait_kind kind, uint64_t us) {
     g_fence_wait_us_by_kind[kind_index(kind)].fetch_add(us, std::memory_order_relaxed);
     g_fence_wait_us_total.fetch_add(us, std::memory_order_relaxed);
+}
+
+void add_fence_poll_sample(uint64_t us) {
+    g_fence_poll_count.fetch_add(1, std::memory_order_relaxed);
+    g_fence_poll_us.fetch_add(us, std::memory_order_relaxed);
+}
+
+uint64_t fence_poll_count() {
+    return g_fence_poll_count.load(std::memory_order_relaxed);
+}
+
+uint64_t fence_poll_us() {
+    return g_fence_poll_us.load(std::memory_order_relaxed);
+}
+
+uint64_t fence_poll_ms() {
+    return fence_poll_us() / 1000;
+}
+
+void add_fence_poster_wait_us(fence_wait_kind kind, uint64_t us) {
+    g_fence_poster_wait_us_by_kind[kind_index(kind)].fetch_add(us, std::memory_order_relaxed);
+    g_fence_poster_wait_us_total.fetch_add(us, std::memory_order_relaxed);
+}
+
+uint64_t fence_poster_wait_us() {
+    return g_fence_poster_wait_us_total.load(std::memory_order_relaxed);
+}
+
+uint64_t fence_poster_wait_us(fence_wait_kind kind) {
+    return g_fence_poster_wait_us_by_kind[kind_index(kind)].load(std::memory_order_relaxed);
+}
+
+uint64_t fence_poster_wait_ms() {
+    return fence_poster_wait_us() / 1000;
+}
+
+uint64_t fence_poster_wait_ms(fence_wait_kind kind) {
+    return fence_poster_wait_us(kind) / 1000;
 }
 
 void set_current_fence_wait_kind(fence_wait_kind kind) {
@@ -100,6 +145,13 @@ void reset_fence_wait_count() {
     for (auto& c : g_fence_wait_us_by_kind) {
         c.store(0, std::memory_order_relaxed);
     }
+    // T2-A B4：轮询与投递方等待一并复位（同一测量段语义）
+    g_fence_poll_count.store(0, std::memory_order_relaxed);
+    g_fence_poll_us.store(0, std::memory_order_relaxed);
+    g_fence_poster_wait_us_total.store(0, std::memory_order_relaxed);
+    for (auto& c : g_fence_poster_wait_us_by_kind) {
+        c.store(0, std::memory_order_relaxed);
+    }
     // 与计数一并复位：避免上一段测量残留的 kind 污染下一段
     g_current_kind = fence_wait_kind::other;
 }
@@ -113,6 +165,15 @@ namespace rhi {
 void note_fence_wait() {}
 void note_fence_wait(fence_wait_kind) {}
 void add_fence_wait_us(fence_wait_kind, uint64_t) {}
+void add_fence_poll_sample(uint64_t) {}
+uint64_t fence_poll_count() { return 0; }
+uint64_t fence_poll_us() { return 0; }
+uint64_t fence_poll_ms() { return 0; }
+void add_fence_poster_wait_us(fence_wait_kind, uint64_t) {}
+uint64_t fence_poster_wait_us() { return 0; }
+uint64_t fence_poster_wait_us(fence_wait_kind) { return 0; }
+uint64_t fence_poster_wait_ms() { return 0; }
+uint64_t fence_poster_wait_ms(fence_wait_kind) { return 0; }
 void set_current_fence_wait_kind(fence_wait_kind) {}
 fence_wait_kind current_fence_wait_kind() { return fence_wait_kind::other; }
 

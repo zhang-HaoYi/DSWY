@@ -29,7 +29,12 @@
 #include "rhi/active_device.h"
 #include "../../../message/print.hpp"
 #include "AI/neural_network/compute/compute_device.h"
+#include "AI/neural_network/compute/dispatcher_slot_scope.h"
 #include "AI/neural_network/compute/gpu_path_telemetry.h"
+// T3：worker 纯投递后本身无 GL 上下文；GPU 缓冲分配经 gl_post 落到唯一执行线程，
+// 避免缓冲池内的裸 GL 调用（glGetError / vram 采样）在 worker 线程上出现。
+// gl_post.h 只含 gl_submit_executor.h，不引入 GL 头，不影响 glew 包含顺序。
+#include "rhi/opengl/gl_post.h"
 #include "AI/neural_network/gpu/gpu_tensor.h"
 // P2 边界转换收口：host fp32 ↔ GPU packed fp16 打包/解包单源（core/fp16.h）
 #include "AI/neural_network/core/fp16.h"
@@ -195,6 +200,14 @@ public:
     std::shared_ptr<rhi::device> device() const { return device_; }
     rhi::compute_shader_dispatcher* dispatcher() const { return dispatcher_.get(); }
 
+    // T3：为推理 worker 分配独立帧槽（worker 与 GL 执行线程分槽，避开持槽锁等待死锁）。
+    // 返回 RAII scope：构造 acquire_frame_slot + set_current_slot，析构还原 + release。
+    // 未初始化 / 无 dispatcher 时返回空 unique_ptr（no-op，纯 CPU 路径零开销）。
+    std::unique_ptr<frame_slot_scope> acquire_worker_slot_scope() {
+        if (!dispatcher_) return nullptr;
+        return std::make_unique<frame_slot_scope>(dispatcher_.get());
+    }
+
     // ── T5：帧数配置（DX12 帧槽数从硬编码 2 改可配，应 ≥ V2 max_inflight）──
     // 后端不支持（GL 等返回 false）/ 时机不合适（交换链已建）时返回 false，
     // 调用方按旧值（2）继续，不视为错误。
@@ -359,7 +372,17 @@ public:
             return element_count * sizeof(float);
         }();
         if (exceeds_budget(total_bytes)) return false;
-        auto buf = create_gpu_buffer(total_bytes);
+        // T3：worker 纯投递后无 GL 上下文，缓冲分配整段投递到 GL 执行线程，
+        // 避开缓冲池内裸 GL 调用（glGetError / vram 采样）在非上下文线程上执行。
+        // 仅当「开启且有执行线程且本线程非执行线程」时投递；DX12 / 关闭态 / 无执行线程
+        // 一律原地执行，与既有路径逐位一致（gl_post 在无 owner 时不执行 fn，故须显式分流）。
+        std::shared_ptr<rhi::buffer> buf;
+        auto& ex = rhi::opengl::gl_submit_executor::instance();
+        if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
+            rhi::opengl::gl_post([&] { buf = create_gpu_buffer(total_bytes); });
+        } else {
+            buf = create_gpu_buffer(total_bytes);
+        }
         if (!buf) {
             last_error_ = "GPU 缓冲分配失败（显存不足）";
             // 大图切分保护诊断：失败时输出当前显存水位

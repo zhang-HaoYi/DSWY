@@ -2,6 +2,7 @@
 
 #include "../descriptor_set.h"
 #include "gl_resources.h"
+#include "gl_post.h"
 #include "gl_bind_state.h"  // 绑定状态镜像（登记/失效分处 bind 与销毁两条路径，独立成头避免循环依赖）
 #include "gl_shader.h"
 #include "gl_utils.h"
@@ -101,6 +102,10 @@ namespace opengl {
         }
         
         void bind(GLuint program, const std::unordered_map<std::string, GLint>& uniform_locations) {
+            // 本类的绑定操作触达 g_gl_bind_state（进程级全局镜像，非 bs()），
+            // 可整段投递。注意：调用方 compute_shader.h 已在发射段外层投递同段，
+            // gl_post 在执行线程上原地执行，不会重复投递。
+            gl_post([&] {
             for (const auto& [binding, data] : m_bindings) {
                 switch (data.type) {
                     case descriptor_type::uniform_buffer:
@@ -167,9 +172,11 @@ namespace opengl {
                         break;
                 }
             }
+            });
         }
         
         void bind_uniform_buffer(const std::string& name, gl_buffer* buffer, GLuint program) {
+            gl_post([&] {
             GLint location = glGetUniformLocation(program, name.c_str());
             if (location >= 0) {
                 GLuint block_index = glGetUniformBlockIndex(program, name.c_str());
@@ -185,9 +192,11 @@ namespace opengl {
                     }
                 }
             }
+            });
         }
         
         void bind_texture(const std::string& name, gl_texture* texture, gl_sampler* sampler, GLuint program) {
+            gl_post([&] {
             GLint location = glGetUniformLocation(program, name.c_str());
             if (location >= 0) {
                 glProgramUniform1i(program, location, m_next_texture_unit);
@@ -203,9 +212,11 @@ namespace opengl {
                 }
                 m_next_texture_unit++;
             }
+            });
         }
         
         void bind_storage_buffer(const std::string& name, gl_buffer* buffer, GLuint program) {
+            gl_post([&] {
             GLuint block_index = glGetProgramResourceIndex(program, GL_SHADER_STORAGE_BLOCK, name.c_str());
             if (block_index != GL_INVALID_INDEX) {
                 // 绑定前置校验：失败细节写入错误状态并随 dispatch 结果传播
@@ -218,10 +229,13 @@ namespace opengl {
                     m_next_ssbo_binding++;
                 }
             }
+            });
         }
 
     private:
         // 查询 GL 缓冲绑定点上限（进程内缓存一次，避免热路径反复 glGetIntegerv）
+        // 仅由 validate_buffer_binding 调用，而后者在上述投递闭包内执行（执行线程），
+        // 无需在此重复投递。
         static uint32_t query_max_buffer_bindings(GLenum pname) {
             static std::unordered_map<GLenum, uint32_t> cache;
             auto it = cache.find(pname);
@@ -297,6 +311,7 @@ namespace opengl {
         gl_descriptor_manager() = default;
         
         void bind_resources(GLuint program) {
+            gl_post([&] {
             for (const auto& [name, info] : m_bindings) {
                 switch (info.type) {
                     case descriptor_type::uniform_buffer:
@@ -332,6 +347,7 @@ namespace opengl {
                         break;
                 }
             }
+            });
         }
     };
 

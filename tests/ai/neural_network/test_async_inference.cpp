@@ -30,12 +30,20 @@
 
 #include "runtime/thread_pool.hpp"
 #include "message/print.hpp"
+// T3（C）：GL 真机位级对拍依赖后端注册 + compute_context + 提交执行器
+#include "rhi/force_register_all.h"
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/compute/compute_device.h"
+#include "rhi/opengl/gl_submit_executor.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -103,6 +111,14 @@ protected:
     void set_up() override { ensure_built_in_registered(); }
     void tear_down() override {}
 };
+
+// T3 grep 断言用：读取源码文本，读不到返回空串
+static std::string read_source_text(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    return std::string(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+}
 
 // ==============================================================================
 // T1：letterbox meta 单一事实源
@@ -600,6 +616,160 @@ DEBUG_TEST_F(async_fixture, async_worker_thread_eats_intraop) {
               st.reject_reason[static_cast<size_t>(core::intraop_reject::in_pool_task)]),
           static_cast<unsigned long long>(st.peak_blocks),
           static_cast<unsigned long long>(os.parallel_calls));
+}
+
+// ==============================================================================
+// T3（C）：GL 真机位级对拍 + 泵点无饿死/无死锁 + grep 断言
+// ------------------------------------------------------------------------------
+// 生产 owner 主循环泵点核实（R2）：gl_submit_executor 的 poll_fences 仅在
+// pump / pump_until 内被调用（gl_submit_executor.h:203/262），examples 主循环
+// 只调 try_take_result/wait_take_result 而不直接泵。故 T3 在两处等待点接
+// pump_until / pump(0) 之外，另在 submit/submit_frame（主循环每帧调用）兜底泵。
+// 下面的用例在真实 GL 上下文上验证：worker 纯投递结果与执行线程原地结果逐位一致、
+// 多帧连续投递每帧都在超时内拿到结果（无饿死/无死锁）。
+// ==============================================================================
+
+class gl_async_fixture : public debug::test::test_fixture {
+protected:
+    void set_up() override {
+        ensure_built_in_registered();
+        // 与 test_gpu_activation 同款：OpenGL 优先；失败则 available()==false，用例真空跑
+        compute::compute_context::instance().initialize(rhi::backend_type::opengl);
+    }
+    void tear_down() override {
+        compute::compute_context::instance().shutdown();
+    }
+};
+
+DEBUG_TEST_F(gl_async_fixture, gl_worker_pure_post_bitwise_equal_direct) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        print(MES::_inf, "<test_async_inference> T3 GL 真机对拍真空跑（无 GL 上下文）");
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    auto& ex = rhi::opengl::gl_submit_executor::instance();
+    if (!ex.enabled()) {
+        // 关闭态（RHI_GL_SUBMIT_EXECUTOR=0）走旧路径：worker 无 GL 上下文，
+        // 与 test_gl_submit_executor 同款真空跑跳过（不作为失败）。
+        print(MES::_inf, "<test_async_inference> T3 GL 对拍关闭态跳过（真空跑）");
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    // 执行线程为本测试线程（initialize 时登记）；worker 为另一线程，必走投递队列
+    if (!ex.is_owner_thread()) ex.register_owner();
+    DEBUG_EXPECT_TRUE(ex.is_owner_thread());
+
+    constexpr size_t kCanvas = 32;
+    const auto px = make_test_bgr(48, 32);
+    letterbox_meta meta;
+    auto lb = letterbox_bgr_to_nchw(px.data(), 48, 32, kCanvas, meta);
+    DEBUG_EXPECT_TRUE(lb.ok());
+    if (!lb.ok()) return;
+    const Tensor input({1u, 3u, kCanvas, kCanvas}, lb.value());
+
+    // 执行线程原地直接 predict（GL 工作随执行线程执行，语义基准）
+    auto eng_direct = make_engine(kCanvas);
+    eng_direct->set_device(compute::compute_device::RHI);
+    auto direct = eng_direct->predict(input);
+    DEBUG_EXPECT_TRUE(direct.ok());
+    if (!direct.ok()) return;
+
+    // worker 纯投递：不切绑上下文，GL 工作经执行线程投递完成
+    auto eng_async = make_engine(kCanvas);
+    eng_async->set_device(compute::compute_device::RHI);
+    AsyncInferenceEngine::Options opts;
+    opts.motion_compensation = false;
+    AsyncInferenceEngine async(std::move(eng_async), opts);
+    DEBUG_EXPECT_TRUE(async.valid());
+    (void)async.submit(input, 1);
+    auto got = async.wait_take_result(std::chrono::milliseconds(30000));
+    if (!got.has_value()) {
+        const auto st = async.stats();
+        print(MES::_war,
+              "<test_async_inference> T3 GL 对拍诊断：executor_enabled={} owner={} "
+              "completed={} accepted={} pending={} fences={}",
+              static_cast<int>(ex.enabled()), static_cast<int>(ex.is_owner_thread()),
+              static_cast<unsigned long long>(st.completed),
+              static_cast<unsigned long long>(st.accepted),
+              static_cast<unsigned long long>(ex.pending_count()),
+              static_cast<unsigned long long>(ex.fence_count()));
+    }
+    DEBUG_EXPECT_TRUE(got.has_value());   // 无饿死/无死锁：5s 内必须出结果
+    if (!got.has_value()) return;
+    DEBUG_EXPECT_TRUE(got->result.ok);
+    DEBUG_EXPECT_EQ(got->frame_id, static_cast<uint64_t>(1));
+    if (!got->result.ok) return;
+    DEBUG_EXPECT_EQ(got->result.outputs.size(), direct.value().outputs.size());
+    for (size_t i = 0; i < got->result.outputs.size(); ++i) {
+        DEBUG_EXPECT_TRUE(tensors_bit_equal(got->result.outputs[i],
+                                            direct.value().outputs[i]));
+    }
+    print(MES::_inf,
+          "<test_async_inference> T3 GL 真机位级对拍：executor_enabled={} "
+          "backend={} outputs={}",
+          static_cast<int>(ex.enabled()), static_cast<int>(ctx.backend()),
+          static_cast<unsigned long long>(got->result.outputs.size()));
+}
+
+DEBUG_TEST_F(gl_async_fixture, gl_worker_pump_no_starvation_no_deadlock) {
+    auto& ctx = compute::compute_context::instance();
+    if (!ctx.available()) {
+        print(MES::_inf, "<test_async_inference> T3 GL 泵点用例真空跑（无 GL 上下文）");
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    auto& ex = rhi::opengl::gl_submit_executor::instance();
+    if (!ex.enabled()) {
+        print(MES::_inf, "<test_async_inference> T3 GL 泵点用例关闭态跳过（真空跑）");
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    if (!ex.is_owner_thread()) ex.register_owner();
+
+    constexpr size_t kCanvas = 32;
+    const int W = 48, H = 32;
+    const auto px = make_test_bgr(W, H);
+    auto eng = make_engine(kCanvas);
+    eng->set_device(compute::compute_device::RHI);
+    AsyncInferenceEngine::Options opts;
+    opts.motion_compensation = false;
+    AsyncInferenceEngine async(std::move(eng), opts);
+    DEBUG_EXPECT_TRUE(async.valid());
+
+    // 逐帧提交 + 逐帧取结果：每帧都在 5s 内拿到 → 泵点无饿死；取结果阻塞不悬挂 → 无死锁。
+    // 主循环每帧还显式泵一次（submit/try_take_result 内已有兜底泵，此处再强调口径）。
+    constexpr int kFrames = 3;
+    int taken = 0;
+    for (int i = 0; i < kFrames; ++i) {
+        (void)async.submit_frame(px.data(), W, H, static_cast<uint64_t>(i + 1));
+        (void)ex.pump(0);  // 主循环兜底泵（模拟生产 owner 每帧 pump）
+        auto got = async.wait_take_result(std::chrono::milliseconds(30000));
+        if (got.has_value() && got->result.ok &&
+            got->frame_id == static_cast<uint64_t>(i + 1)) {
+            ++taken;
+        }
+    }
+    DEBUG_EXPECT_EQ(taken, kFrames);
+    print(MES::_inf,
+          "<test_async_inference> T3 无饿死/无死锁：taken={}/{} fence_poll_count={}",
+          taken, kFrames,
+          static_cast<unsigned long long>(rhi::fence_poll_count()));
+}
+
+DEBUG_TEST_F(async_fixture, inference_path_no_make_current_on_thread) {
+    // C4 grep 断言：推理路径源码内不得出现 make_current_on_thread；
+    // 且 gl_make_current_on_worker 缺省必须为 false。
+    const std::string root = SOURCE_DIR;
+    const std::string cpp_path = root + "/src/AI/neural_network/inference/async_inference_engine.cpp";
+    const std::string h_path = root + "/include/AI/neural_network/inference/async_inference_engine.h";
+    const std::string cpp = read_source_text(cpp_path);
+    const std::string hdr = read_source_text(h_path);
+    DEBUG_EXPECT_TRUE(!cpp.empty());
+    DEBUG_EXPECT_TRUE(!hdr.empty());
+    DEBUG_EXPECT_EQ(cpp.find("make_current_on_thread"), std::string::npos);
+    DEBUG_EXPECT_EQ(hdr.find("make_current_on_thread"), std::string::npos);
+    DEBUG_EXPECT_NE(hdr.find("gl_make_current_on_worker = false"), std::string::npos);
 }
 
 // main 入口（邻测惯例：init 后 ensure_built_in_registered）

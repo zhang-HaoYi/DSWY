@@ -4,6 +4,9 @@
 #include "../backend/rhi/rhi_ui_context.h"
 #include "../core/font_manager.h"
 #include "../../../rhi/opengl/gl_context.h"
+#include "../../../rhi/opengl/gl_submit_executor.h"
+
+#include <cassert>
 #include "../../../rhi/opengl/gl_device.h"
 #include "../../../rhi/sdl2/window.h"
 #include "../../../rhi/window/rhi_utils.h"
@@ -17,6 +20,17 @@ namespace ui {
     class opengl_window_adapter : public ui_window_adapter_base<win::window> {
     public:
         using base_type = ui_window_adapter_base<win::window>;
+
+    // T4/F1 同线程自证（C8）：窗口适配器的 GL 调用均在窗口线程（GL context owner）
+    // 上完成（make_current 所在线程），调用结构保持不变。只在开启执行器且有 owner 时
+    // 断言；关闭态（RHI_GL_SUBMIT_EXECUTOR=0）或无 owner 时不断言，保持旧路径逐位一致（C3）。
+    void assert_ui_gl_owner_thread() const {
+        auto& ex = rhi::opengl::gl_submit_executor::instance();
+        if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
+            print(MES::_err, "<UI_RHI> F1 契约破坏：窗口适配器 GL 入口不在 owner 线程");
+            assert(false && "UI GL 入口必须运行在 GL owner 线程");
+        }
+    }
 
         opengl_window_adapter(win::window* window, bool owns_window = false)
             : base_type(window, owns_window), m_gl_context(nullptr) {}
@@ -125,6 +139,7 @@ namespace ui {
 
         void begin_frame() override {
             if (!m_initialized) return;
+            assert_ui_gl_owner_thread();  // F1：clear/深度态裸 GL 调用与 owner 同线程
 
             m_gl_context->make_current();
 
@@ -148,6 +163,7 @@ namespace ui {
 
         void render_ui() override {
             if (!m_initialized) return;
+            assert_ui_gl_owner_thread();  // F1：present 前后裸 GL 调用与 owner 同线程
 
             m_ui_context->present();
 
@@ -199,6 +215,7 @@ namespace ui {
 
         void begin_3d_scene() {
             if (!m_initialized) return;
+            assert_ui_gl_owner_thread();  // F1：深度态裸 GL 调用与 owner 同线程
             m_gl_context->make_current();
 
             glEnable(GL_DEPTH_TEST);
@@ -227,6 +244,7 @@ namespace ui {
 
         void finish_ui_overlay() {
             if (!m_initialized) return;
+            assert_ui_gl_owner_thread();  // F1：overlay 收尾 GL 调用与 owner 同线程
             m_ui_context->end_frame();
 
             // 确保 GPU 完成渲染命令，避免 swap_buffers 时画面未就绪

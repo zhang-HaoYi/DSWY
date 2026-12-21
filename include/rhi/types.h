@@ -619,6 +619,24 @@ namespace rhi {
     uint64_t fence_wait_ms();
     uint64_t fence_wait_ms(fence_wait_kind kind);
 
+    // ── T2-A B4：执行线程轮询 / 投递方等待观测（纯观测，不改控制流）──
+    // 与既有 fence_wait 次数/墙钟分桶并列，新增三组读数：
+    //   fence_poll_count / fence_poll_us  —— 执行线程 0 超时轮询次数与其耗时（kind 取
+    //                                        轮询时线程当前 kind，通常 other）
+    //   fence_poster_wait_us             —— 投递方在 wait_fence 上的墙钟（kind 取等待
+    //                                        时调用方 guard，通常 batch_tail）
+    // 既有 fence_wait_count / fence_wait_us 的次数与语义零改动；MYLIB_PERF_FENCE_STATS=0
+    // 时这些 getter 恒返回 0（关闭态恒 0），reset_fence_wait_count 一并清零。
+    void add_fence_poll_sample(uint64_t us);
+    uint64_t fence_poll_count();
+    uint64_t fence_poll_us();
+    uint64_t fence_poll_ms();
+    void add_fence_poster_wait_us(fence_wait_kind kind, uint64_t us);
+    uint64_t fence_poster_wait_us();
+    uint64_t fence_poster_wait_us(fence_wait_kind kind);
+    uint64_t fence_poster_wait_ms();
+    uint64_t fence_poster_wait_ms(fence_wait_kind kind);
+
     // T5-R0：fence 等待耗时累计 RAII —— 紧随 note_fence_wait()（次数）构造，
     // 析构时把本作用域墙钟按「构造时线程当前 kind」入 µs 桶（guard 内构造保证
     // kind 与同一次 note 一致；纯观测，不改控制流/次数）。

@@ -34,7 +34,7 @@ Worker:              输入 FIFO → letterbox → predict → 结果单槽（�
 | 同一时刻仅 worker 线程触碰引擎本体 | `TensorRouter` 裸 `std::map` 无锁；`execute_dag_forward_` 入口 `router.clear()`——并发 `predict` 必互踩 |
 | **例外**：`submit_frame` 在 `config_mutex_` 内**只读** `postprocess_config()` 画布字段 | 画布读与热更新写同锁互斥；worker 内双重校验路径仍仅 worker 访问（无双锁嵌套：画布锁域独立、先于 `input_mutex_` 释放） |
 | 引擎其余配置接口须在构造前用完 | build_dag / load / set_device / set_postprocess_config 一次配置后移交所有权 |
-| GL 后端：worker 线程启动时 `compute_context::make_current_on_thread()` 切绑 | GL 上下文线程亲和（`gl_context` override `glfwMakeContextCurrent`）；DX12 基类默认 `true` no-op |
+| GL 后端（T3 纯投递）：worker 不切绑上下文，`predict` 内 GL 工作经 RHI 唯一执行线程投递执行，worker 只投递并等 fence | `Options::gl_make_current_on_worker` 默认 `false`（保留字段仅为兼容旧调用形态，置 true 亦不切绑）；DX12 无亲和约束，行为不变 |
 | 训练器不经本类 | `DAGTrainer::evaluate_loss` / `run_inference_vis_` 走自有前向 + `PostProcessorRegistry`，与异步封装零接触 |
 | 禁止拷贝/移动；析构自动 `stop()`+join | `std::thread` 成员生命周期 |
 
@@ -48,7 +48,7 @@ Worker:              输入 FIFO → letterbox → predict → 结果单槽（�
 | 接口 | 说明 |
 |------|------|
 | `AsyncInferenceEngine(unique_ptr<InferenceEngine>, Options)` | 接管已配置完成的引擎；空指针→警告后所有操作空转 |
-| `struct Options { size_t input_queue_depth=2; overflow_policy overflow=drop_oldest; bool gl_make_current_on_worker=true; bool motion_compensation=true; }` | 队列深度 0 视为 1；v1 仅 DropOldest；**运动补偿默认开**（用户要求；demo 菜单可关） |
+| `struct Options { size_t input_queue_depth=2; overflow_policy overflow=drop_oldest; bool gl_make_current_on_worker=false; bool motion_compensation=true; }` | 队列深度 0 视为 1；v1 仅 DropOldest；**运动补偿默认开**（用户要求；demo 菜单可关）；`gl_make_current_on_worker` 默认 `false`（T3 保留字段兼容旧调用形态，不再切绑） |
 | `size_t submit(Tensor, uint64_t frame_id=0)` | 入队一帧；队满丢最旧并返回丢弃数；stop/空引擎不入队返回 0 |
 | `size_t submit_frame(const uint8_t* bgr, int w, int h, uint64_t frame_id=0)` | **裸帧提交**：拷贝 HWC BGR 像素入队（调用方可立即复用源缓冲），worker 内 letterbox 再 predict；画布边长从 `postprocess_config()` 推导（要求 input_h==input_w>0，不满足拒入队返回 0 + 一次性 `_war`）；与 `submit` 可混用 |
 | `std::optional<AsyncResult> try_take_result()` | 非阻塞取最新结果；无新结果 nullopt；运动补偿开时取前外推（见 §5） |
@@ -86,9 +86,25 @@ Worker:              输入 FIFO → letterbox → predict → 结果单槽（�
 - 历史教训：`pending_frames` 按 frame_id 逐帧配对时，输入队满丢弃若在提交侧按 id 清 pending，会把「仍在队列、稍后会出结果」的帧一并误删——持续过载下结果永远对不上 front，检测框永画不上（真机「框被刷没了」）。
 - 正确取舍（固定分辨率下 letterbox meta 每帧相同，归一化框可用当前 meta 映射）：`last_detections` 只保留最近一次成功解码框表；**成功空结果立刻清框**；失败保留旧框；每迭代画在当前帧。物理滞后≈排队+推理周期，由运动补偿（§5）压感知滞后。
 
-### GL 切绑
+### GL 纯投递与泵点（T3）
 
-`rhi::context::make_current_on_thread()`：基类默认 `return true`（DX12 等无亲和约束）；`gl_context` override 检查 `m_initialized && m_window` 后 `glfwMakeContextCurrent`。`compute_context::make_current_on_thread()` 转发；未初始化返回 false（CPU 推理无影响）。
+worker 不再调用 `make_current_on_thread()` 抢占 GPU 上下文（推理路径源码内无该调用，测试有 grep 断言）。`predict` 内 GL 工作经 `gl_submit_executor` 唯一执行线程投递执行，worker 只投递并等待 fence。执行线程在等待点必须泵，否则投递饿死；本类有三处泵点：
+
+| 泵点 | 位置 | 做法 |
+|---|---|---|
+| 等待点一 | `wait_take_result` | 执行线程 `pump_until`（边等边泵 + 0 超时轮询在飞 fence）；关闭态回退 `result_cv_` 等待 |
+| 等待点二 | `try_take_result` | 取结果前 `pump(0)` 一次（主循环每帧调用即每帧兜底推进） |
+| 主循环兜底 | `submit` / `submit_frame` | 每帧入口 `pump(0)` 一次（生产 owner 主循环每帧调用，补齐无显式泵点的缺口） |
+
+`pump(0)` 排空投递队列，队列空时 0 超时轮询在飞 fence 并唤醒等待中的 worker；仅执行线程生效，关闭态（`RHI_GL_SUBMIT_EXECUTOR=0`）与非执行线程为 no-op。
+
+worker 与执行线程分用不同帧槽：`compute_context::acquire_worker_slot_scope()` 经 `dispatcher_slot_scope.h` 的 `frame_slot_scope`（acquire + set_current_slot / 还原 + release）把 worker 绑到独立槽，避开 worker 持槽锁等 fence 时执行线程闭包争用同一槽锁的死锁。
+
+worker 纯投递后自身无 GL 上下文，GPU 缓冲分配（`compute_context::allocate_gpu_tensor` → `create_gpu_buffer`）在「开启且有 GL 执行线程且本线程非执行线程」时经 `rhi::opengl::gl_post` 整段投递到执行线程，避开 `gl_buffer_pool` 内裸 `glGetError` / 显存采样在非上下文线程上执行导致的悬挂；DX12 / 关闭态 / 无执行线程仍原地执行，与既有路径逐位一致。
+
+R2 核实结论：`gl_submit_executor` 的 `poll_fences` 仅在 `pump` / `pump_until` 内被调用（`gl_submit_executor.h:203/262`），`examples` 主循环只调 `try_take_result` / `wait_take_result` 而不直接泵；故 T3 在上表三处补齐泵点，跨线程 fence 等待不再拖到 5s 超时。
+
+R-T3-1 支持边界（收口文档化）：T3 已把 worker 改为纯投递并移除推理路径内的上下文切绑；关闭态（`RHI_GL_SUBMIT_EXECUTOR=0`）下 worker 不再切绑 GL 上下文，也没有唯一执行线程可承接投递，因此「关闭态 + GL 后端异步推理」不受支持——使用 GL 后端经本类做异步推理必须开启执行器（缺省 `RHI_GL_SUBMIT_EXECUTOR=1`）。不要为关闭态恢复 `make_current_on_thread`：它会重新引入多进程抢占上下文的复杂度与线程归属状态，并使 T3 门 2 的源码 grep 断言（推理路径内无该字面量）失败。关闭态下 DX12 / CPU-only 推理路径行为不变。
 
 ## 5. 运动补偿 motion_compensator
 
@@ -146,4 +162,7 @@ demo 配置菜单：编号 8「运动补偿」二级子菜单（照混合精度�
 - demo 最新框表模式下 frame_id 未消费——后续若做「框钉帧」显示可直接启用 `AsyncResult::frame_id`。
 - 运动补偿不覆盖多目标交叉换位（IoU 贪心固有局限，实时 demo 可接受）；速度 EMA 首帧 `vel=α·raw_v`（初速 0 被折半）是 α=0.5 的规格行为。
 - 相机层 `CameraBase` 后台采集本身为覆盖式缓存，中间帧在源头即可能丢失；`submit_tp` 记于入队时刻，采集→入队的短暂拷贝间隔未单独补偿。
-- 单元测试：`tests/ai/neural_network/test_async_inference.cpp` 14 用例（meta 单源位级一致 / 裸帧 vs Tensor 路径位级一致 / 补偿关=直接 predict 位级一致 / 开=合成序列全分支含 TTL 崩溃现场回归 / submit_frame 守卫）。
+- 单元测试：`tests/ai/neural_network/test_async_inference.cpp` 18 用例（meta 单源位级一致 / 裸帧 vs Tensor 路径位级一致 / 补偿关=直接 predict 位级一致 / 开=合成序列全分支含 TTL 崩溃现场回归 / submit_frame 守卫 / T3 三项：GL 真机位级对拍、泵点无饿死无死锁、推理路径 grep 断言）。
+- T3 纯投递依赖执行线程泵：若宿主完全不调 `try/wait_take_result` 也不调 `submit`，且无其它每帧泵点，worker 的 fence 等待仍可能拖到 5s 超时——本类已在自身所有对外入口兜底泵，但宿主若有长阻塞（如模态对话框）应自行保证每帧泵一次。
+- `gl_make_current_on_worker` 置 true 不再产生切绑行为（纯投递路径无切绑语义）；需要切绑的旧调用方应改用 `compute_context::make_current_on_thread()` 显式调用。
+- 关闭态（`RHI_GL_SUBMIT_EXECUTOR=0`）：worker 不切绑 GL 上下文，「关闭态 + GL 后端异步推理」不受支持，须开启执行器；不要恢复 `make_current_on_thread`（见 §4 R-T3-1）。

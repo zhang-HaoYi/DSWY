@@ -3,6 +3,7 @@
 #include "../resources.h"
 #include "../types.h"
 #include "gl_utils.h"
+#include "gl_post.h"        // GL 唯一执行线程（map/unmap/upload/readback 投递）
 #include "gl_bind_state.h"  // gl_bind_state_erase_handle（对象销毁时按句柄失效绑定镜像）
 #include "../../message/print.hpp"
 #include "glew_init.h"
@@ -29,15 +30,21 @@ namespace opengl {
                 default: throw rhi_error("未知的缓冲区类型");
             }
             
-            glGenBuffers(1, &m_buffer_id);
+            // GL 创建整段投递；句柄回填调用线程。g_gl_bind_state 是全局镜像（非 bs()），
+            // 绑定在闭包内执行、结尾解绑，自洽。错误取走与发射同线程。
+            gl_post([&] {
+                glGenBuffers(1, &m_buffer_id);
+            });
             if (m_buffer_id == 0) {
                 throw rhi_error("创建OpenGL缓冲区失败");
             }
 
-            // 分配缓冲区存储
-            glBindBuffer(m_gl_target, m_buffer_id);
-            glBufferData(m_gl_target, size, nullptr, get_gl_usage());
-            glBindBuffer(m_gl_target, 0);
+            gl_post([&] {
+                // 分配缓冲区存储
+                glBindBuffer(m_gl_target, m_buffer_id);
+                glBufferData(m_gl_target, size, nullptr, get_gl_usage());
+                glBindBuffer(m_gl_target, 0);
+            });
 
             print(MES::_log, "<OpenGL_Buffer> 创建缓冲区: 大小=" + std::to_string(size) + 
                             ", ID=" + std::to_string(m_buffer_id));
@@ -53,8 +60,10 @@ namespace opengl {
                 // 绑定点上被 gl_bind_cached 误判为"已绑定"而跳过 bind ⇒ 静默错值。
                 // 注：池化缓冲归还池（延迟退役）时不走析构、句柄仍有效，无需清除；
                 // 仅真正 glDelete 的路径（池超限物理回收 / 池销毁 / 非池化析构）到达此处。
-                gl_bind_state_erase_handle(m_buffer_id);
-                glDeleteBuffers(1, &m_buffer_id);
+                gl_post([&] {
+                    gl_bind_state_erase_handle(m_buffer_id);
+                    glDeleteBuffers(1, &m_buffer_id);
+                });
                 print(MES::_log, "<OpenGL_Buffer> 销毁缓冲区: ID=" + std::to_string(m_buffer_id));
             }
         }
@@ -75,24 +84,25 @@ namespace opengl {
                 throw rhi_error("缓冲区未创建或已销毁");
             }
 
-            // 绑定缓冲区
-            glBindBuffer(m_gl_target, m_buffer_id);
-            
-            // 清除之前的错误
-            while (glGetError() != GL_NO_ERROR);
-            
-            // 使用简单的读写映射
-            m_mapped_data = glMapBuffer(m_gl_target, GL_READ_WRITE);
-            
-            GLenum error = glGetError();
-            
-            if (!m_mapped_data || error != GL_NO_ERROR) {
+            // GL 映射投递执行线程；错误取走与发射同线程（闭包内），
+            // m_mapped_data 指针回填调用线程后返回。
+            void* mapped = nullptr;
+            GLenum error = GL_NO_ERROR;
+            gl_post([&] {
+                glBindBuffer(m_gl_target, m_buffer_id);
+                while (glGetError() != GL_NO_ERROR) {}
+                mapped = glMapBuffer(m_gl_target, GL_READ_WRITE);
+                error = glGetError();
+                if (!mapped || error != GL_NO_ERROR) {
+                    glBindBuffer(m_gl_target, 0);
+                }
+            });
+            if (!mapped || error != GL_NO_ERROR) {
                 m_mapped_data = nullptr;
-                glBindBuffer(m_gl_target, 0);
-                throw rhi_error("映射OpenGL缓冲区失败，错误码: " + std::to_string(error) + 
+                throw rhi_error("映射OpenGL缓冲区失败，错误码: " + std::to_string(error) +
                               "，缓冲区ID: " + std::to_string(m_buffer_id));
             }
-
+            m_mapped_data = mapped;
             return m_mapped_data;
         }
 
@@ -101,9 +111,11 @@ namespace opengl {
                 return;
             }
 
-            glBindBuffer(m_gl_target, m_buffer_id);
-            glUnmapBuffer(m_gl_target);
-            glBindBuffer(m_gl_target, 0);
+            gl_post([&] {
+                glBindBuffer(m_gl_target, m_buffer_id);
+                glUnmapBuffer(m_gl_target);
+                glBindBuffer(m_gl_target, 0);
+            });
             m_mapped_data = nullptr;
         }
 
@@ -120,17 +132,23 @@ namespace opengl {
             if (!dst || size == 0 || offset + size > m_size) return false;
             // 溢出缓冲可能处于「存储已释放」状态：先确保 VRAM 已分配再读回
             if (!ensure_storage()) return false;
-            glBindBuffer(m_gl_target, m_buffer_id);
-            void* mapped = glMapBufferRange(m_gl_target, static_cast<GLintptr>(offset),
-                                            static_cast<GLsizeiptr>(size), GL_MAP_READ_BIT);
-            if (!mapped) {
+            // readback 归执行线程：映射、memcpy、解映射整段投递；dst 按引用捕获，
+            // 结果写入调用方缓冲区。g_gl_bind_state 是全局镜像（非 bs()），闭包内自洽。
+            bool ok = false;
+            gl_post([&] {
+                glBindBuffer(m_gl_target, m_buffer_id);
+                void* mapped = glMapBufferRange(m_gl_target, static_cast<GLintptr>(offset),
+                                                static_cast<GLsizeiptr>(size), GL_MAP_READ_BIT);
+                if (!mapped) {
+                    glBindBuffer(m_gl_target, 0);
+                    return;
+                }
+                memcpy(dst, mapped, size);
+                glUnmapBuffer(m_gl_target);
                 glBindBuffer(m_gl_target, 0);
-                return false;
-            }
-            memcpy(dst, mapped, size);
-            glUnmapBuffer(m_gl_target);
-            glBindBuffer(m_gl_target, 0);
-            return true;
+                ok = true;
+            });
+            return ok;
         }
 
         // 上传数据到缓冲区
@@ -144,9 +162,12 @@ namespace opengl {
                 throw rhi_error("缓冲区数据上传超出范围");
             }
 
-            glBindBuffer(m_gl_target, m_buffer_id);
-            glBufferSubData(m_gl_target, offset, size, data);
-            // 不解绑，保持绑定状态以便后续操作
+            // upload 归执行线程；不解绑（保持绑定状态）的语义原样保留。
+            gl_post([&] {
+                glBindBuffer(m_gl_target, m_buffer_id);
+                glBufferSubData(m_gl_target, offset, size, data);
+                // 不解绑，保持绑定状态以便后续操作
+            });
         }
 
         // 获取OpenGL缓冲区ID
@@ -174,11 +195,15 @@ namespace opengl {
             if (!m_storage_released) return true;
             if (m_buffer_id == 0) return false;
 
-            glBindBuffer(m_gl_target, m_buffer_id);
-            while (glGetError() != GL_NO_ERROR) {}  // 清空历史错误队列
-            glBufferData(m_gl_target, static_cast<GLsizeiptr>(m_size), nullptr, get_gl_usage());
-            const GLenum err = glGetError();
-            glBindBuffer(m_gl_target, 0);
+            // 错误取走与发射同线程（闭包内）；err 回填调用线程判错。
+            GLenum err = GL_NO_ERROR;
+            gl_post([&] {
+                glBindBuffer(m_gl_target, m_buffer_id);
+                while (glGetError() != GL_NO_ERROR) {}  // 清空历史错误队列
+                glBufferData(m_gl_target, static_cast<GLsizeiptr>(m_size), nullptr, get_gl_usage());
+                err = glGetError();
+                glBindBuffer(m_gl_target, 0);
+            });
             if (err == GL_OUT_OF_MEMORY) {
                 print(MES::_err, "<OpenGL_Buffer> 显存重新分配失败: GL_OUT_OF_MEMORY (ID={}, 大小={} 字节)",
                       m_buffer_id, m_size);
@@ -188,13 +213,15 @@ namespace opengl {
             return true;
         }
 
-        // 释放 VRAM 但保留 GL 句柄：glBufferData(size=0) 归还显存，
+        // 释放 VRAM 但保留 GL 句柄：以零尺寸重新分配归还显存，
         // 对象句柄保留，后续 ensure_storage 可重新分配（构造后立即释放的稳妥方案）
         void release_storage() override {
             if (m_storage_released || m_buffer_id == 0) return;
-            glBindBuffer(m_gl_target, m_buffer_id);
-            glBufferData(m_gl_target, 0, nullptr, get_gl_usage());
-            glBindBuffer(m_gl_target, 0);
+            gl_post([&] {
+                glBindBuffer(m_gl_target, m_buffer_id);
+                glBufferData(m_gl_target, 0, nullptr, get_gl_usage());
+                glBindBuffer(m_gl_target, 0);
+            });
             m_storage_released = true;
         }
 
@@ -234,29 +261,35 @@ namespace opengl {
             : m_type(type), m_format(format), m_extents(extents),
               m_mip_levels(mip_levels), m_array_layers(array_layers), m_usage(usage), m_texture_id(0) {
             
-            glGenTextures(1, &m_texture_id);
+            gl_post([&] {
+                glGenTextures(1, &m_texture_id);
+            });
             if (m_texture_id == 0) {
                 throw rhi_error("创建OpenGL纹理失败");
             }
 
             m_gl_target = gl_utils::to_gl_target(type);
 
-            // 隐式绑定路径（不经 gl_bind_cached）：本路径在**当前活跃纹理单元**上裸绑
+            // 隐式绑定路径（不经 gl_bind_cached）：本路径在当前活跃纹理单元上裸绑
             // 本对象、随后裸解绑为 0，实际 GL 状态已变而不经镜像登记 ⇒ 若镜像中该单元
             // 仍记着旧句柄，后继 gl_bind_cached 会对该绑定点误判命中而跳过 bind（着色器
-            // 读到空绑定点且全程 success —— 静默错值）。故进路径前先读出活跃单元，
+            // 读到空绑定点且全程 success —— 静默错值）。故在闭包内读取活跃单元，
             // 并在"绑"端擦除该键（旧值必然过期）、在"解绑"端登记 0（与解绑后的实际状态
-            // 一致）。两端都做是为了覆盖两端之间的抛异常点（`to_gl_internal_format`
+            // 一致）。两端都做是为了覆盖两端之间的抛异常点（to_gl_internal_format
             // 会抛）；只修正单条目而非 reset_gl_bind_state()：后者令 T15 镜像缓存
             // 全量失效，而本路径在 UI 建纹理热路径上（见 gl_bind_state.h 规则③）。
+
+            // 隐含前提（"解绑"端登记 0 之所以安全的依据，须保持）：闭包内读到的 bind_unit 必须
+            // == 本区间内真正被改的单元（本区间内无 glActiveTexture、无重入）。
+            // 若将来在此区间插入 glActiveTexture 或再次触发隐式绑定路径，则"解绑"端的 0 会落到
+            // 过期键上、而真正被改单元的旧非零句柄残留 ⇒ 那才产生新误跳（后继
+            // gl_bind_cached 误判命中而跳过 bind）。
+
+            // GL 唯一执行线程：绑定/参数/存储分配整段投递。g_gl_bind_state 是全局镜像
+            // （非 bs()），活跃单元须在闭包内读取才能与实际被改的单元一致。
+            gl_post([&] {
             const uint32_t bind_unit = gl_current_texture_unit();
             const uint64_t bind_index = (uint64_t(m_gl_target) << 32) | bind_unit;
-
-            // 隐含前提（"解绑"端登记 0 之所以安全的依据，须保持）：入口读到的 bind_unit 必须
-            // == 本区间内**真正被改的单元**（本区间内**无** glActiveTexture、**无**重入）。
-            // 若将来在此区间插入 glActiveTexture 或再次触发隐式绑定路径，则"解绑"端的 0 会落到
-            // **过期键**上、而真正被改单元的旧非零句柄残留 ⇒ **那才产生新误跳**（后继
-            // gl_bind_cached 误判命中而跳过 bind）。
 
             // 绑定并分配纹理存储
             glBindTexture(m_gl_target, m_texture_id);
@@ -287,6 +320,7 @@ namespace opengl {
 
             glBindTexture(m_gl_target, 0);
             gl_bind_state_set(gl_bind_kind_texture, bind_index, 0);
+            });
 
             print(MES::_log, "<OpenGL_Texture> 创建纹理: ID=" + std::to_string(m_texture_id) +
                             ", 大小=" + std::to_string(extents.width) + "x" + 
@@ -298,8 +332,10 @@ namespace opengl {
                 // 同 ~gl_buffer：glDeleteTextures 解除该纹理在所有纹理单元的绑定，
                 // 句柄（名字空间独立于 buffer/sampler）可能被后续 glGenTextures 复用，
                 // 故按句柄清除镜像全部条目，避免复用同名后误跳 bind。
-                gl_bind_state_erase_handle(m_texture_id);
-                glDeleteTextures(1, &m_texture_id);
+                gl_post([&] {
+                    gl_bind_state_erase_handle(m_texture_id);
+                    glDeleteTextures(1, &m_texture_id);
+                });
                 print(MES::_log, "<OpenGL_Texture> 销毁纹理: ID=" + std::to_string(m_texture_id));
             }
         }
@@ -331,14 +367,16 @@ namespace opengl {
             // 否则活跃单元上的旧镜像条目会让后继 gl_bind_cached 误判命中而跳过 bind。
             // 本路径是活路径：调用点见 src/ui_rhi/glyph_atlas.cpp 与
             // src/ui_rhi/rhi_ui_renderer.cpp 的纹理创建后上传。
+
+            // 隐含前提同构造函数（须保持）：本区间内无 glActiveTexture、无重入。
+            // GL 唯一执行线程：上传整段投递；活跃单元在闭包内读取才与实际一致。
+            gl_post([&] {
             const uint32_t bind_unit = gl_current_texture_unit();
             const uint64_t bind_index = (uint64_t(m_gl_target) << 32) | bind_unit;
 
-            // 隐含前提同构造函数（须保持）：本区间内无 glActiveTexture、无重入。
-
             glBindTexture(m_gl_target, m_texture_id);
             gl_bind_state_erase_key(gl_bind_kind_texture, bind_index);
-            
+
             if (m_type == texture_type::texture_2d) {
                 glTexSubImage2D(m_gl_target, mip_level, 0, 0, m_extents.width, m_extents.height,
                                gl_utils::to_gl_format(m_format), gl_utils::to_gl_type(m_format), data);
@@ -349,6 +387,7 @@ namespace opengl {
 
             glBindTexture(m_gl_target, 0);
             gl_bind_state_set(gl_bind_kind_texture, bind_index, 0);
+            });
         }
 
         // GPU→CPU 纹理像素读回
@@ -359,13 +398,16 @@ namespace opengl {
             uint32_t mip_level = 0
         ) override {
             if (!dst) return false;
-            glBindTexture(m_gl_target, m_texture_id);
-            GLenum gl_format = gl_utils::to_gl_format(fmt);
-            GLenum gl_type = gl_utils::to_gl_type(fmt);
-            // 使用兼容性更好的 glGetTexImage（通过绑定纹理操作）
-            glGetTexImage(m_gl_target, static_cast<GLint>(mip_level),
-                         gl_format, gl_type, dst);
-            glBindTexture(m_gl_target, 0);
+            // readback 归执行线程：绑定、读回、解绑整段投递；dst 按引用捕获。
+            gl_post([&] {
+                glBindTexture(m_gl_target, m_texture_id);
+                GLenum gl_format = gl_utils::to_gl_format(fmt);
+                GLenum gl_type = gl_utils::to_gl_type(fmt);
+                // 使用兼容性更好的 glGetTexImage（通过绑定纹理操作）
+                glGetTexImage(m_gl_target, static_cast<GLint>(mip_level),
+                             gl_format, gl_type, dst);
+                glBindTexture(m_gl_target, 0);
+            });
             return true;
         }
 
@@ -376,12 +418,15 @@ namespace opengl {
 
         // 生成Mipmap
         void generate_mipmaps() {
-            glBindTexture(m_gl_target, m_texture_id);
-            glGenerateMipmap(m_gl_target);
-            glBindTexture(m_gl_target, 0);
+            gl_post([&] {
+                glBindTexture(m_gl_target, m_texture_id);
+                glGenerateMipmap(m_gl_target);
+                glBindTexture(m_gl_target, 0);
+            });
         }
 
-        // 绑定到纹理单元
+        // 绑定到纹理单元（活路径：由 gl_command_buffer::bind_texture 等持有
+        // gl_bind_cached 登记的上下文调用；该层已归执行线程，此处不重复投递）
         void bind(uint32_t unit) const {
             glActiveTexture(GL_TEXTURE0 + unit);
             glBindTexture(m_gl_target, m_texture_id);
@@ -396,9 +441,11 @@ namespace opengl {
         // 内的 `texture->bind(m_next_texture_unit)` 与 `sampler->bind(...)`）均为
         // "先 gl_bind_cached 登记、后 bind"的既有顺序，结构上已然安全，故未改动 bind()。
         void unbind(uint32_t unit) const {
-            glActiveTexture(GL_TEXTURE0 + unit);
-            glBindTexture(m_gl_target, 0);
-            gl_bind_state_set(gl_bind_kind_texture, (uint64_t(m_gl_target) << 32) | unit, 0);
+            gl_post([&] {
+                glActiveTexture(GL_TEXTURE0 + unit);
+                glBindTexture(m_gl_target, 0);
+                gl_bind_state_set(gl_bind_kind_texture, (uint64_t(m_gl_target) << 32) | unit, 0);
+            });
         }
 
         // 获取OpenGL纹理ID
@@ -432,23 +479,27 @@ namespace opengl {
               m_address_u(address_u), m_address_v(address_v), m_address_w(address_w),
               m_compare_op(compare_op), m_sampler_id(0) {
             
-            glGenSamplers(1, &m_sampler_id);
+            gl_post([&] {
+                glGenSamplers(1, &m_sampler_id);
+            });
             if (m_sampler_id == 0) {
                 throw rhi_error("创建OpenGL采样器失败");
             }
 
-            // 设置采样器参数
-            glSamplerParameteri(m_sampler_id, GL_TEXTURE_MAG_FILTER, gl_utils::to_gl_filter(mag_filter));
-            glSamplerParameteri(m_sampler_id, GL_TEXTURE_MIN_FILTER, gl_utils::to_gl_filter(min_filter));
-            glSamplerParameteri(m_sampler_id, GL_TEXTURE_WRAP_S, gl_utils::to_gl_wrap(address_u));
-            glSamplerParameteri(m_sampler_id, GL_TEXTURE_WRAP_T, gl_utils::to_gl_wrap(address_v));
-            glSamplerParameteri(m_sampler_id, GL_TEXTURE_WRAP_R, gl_utils::to_gl_wrap(address_w));
+            gl_post([&] {
+                // 设置采样器参数
+                glSamplerParameteri(m_sampler_id, GL_TEXTURE_MAG_FILTER, gl_utils::to_gl_filter(mag_filter));
+                glSamplerParameteri(m_sampler_id, GL_TEXTURE_MIN_FILTER, gl_utils::to_gl_filter(min_filter));
+                glSamplerParameteri(m_sampler_id, GL_TEXTURE_WRAP_S, gl_utils::to_gl_wrap(address_u));
+                glSamplerParameteri(m_sampler_id, GL_TEXTURE_WRAP_T, gl_utils::to_gl_wrap(address_v));
+                glSamplerParameteri(m_sampler_id, GL_TEXTURE_WRAP_R, gl_utils::to_gl_wrap(address_w));
 
-            // 如果是比较采样
-            if (compare_op != compare_op::never) {
-                glSamplerParameteri(m_sampler_id, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
-                glSamplerParameteri(m_sampler_id, GL_TEXTURE_COMPARE_FUNC, gl_utils::to_gl_compare_op(compare_op));
-            }
+                // 如果是比较采样
+                if (compare_op != compare_op::never) {
+                    glSamplerParameteri(m_sampler_id, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+                    glSamplerParameteri(m_sampler_id, GL_TEXTURE_COMPARE_FUNC, gl_utils::to_gl_compare_op(compare_op));
+                }
+            });
 
             print(MES::_log, "<OpenGL_Sampler> 创建采样器: ID=" + std::to_string(m_sampler_id));
         }
@@ -457,23 +508,29 @@ namespace opengl {
             if (m_sampler_id != 0) {
                 // 同 ~gl_buffer：glDeleteSamplers 解除该采样器在所有采样器单元的绑定，
                 // 句柄可能被后续 glGenSamplers 复用，故按句柄清除镜像条目。
-                gl_bind_state_erase_handle(m_sampler_id);
-                glDeleteSamplers(1, &m_sampler_id);
+                gl_post([&] {
+                    gl_bind_state_erase_handle(m_sampler_id);
+                    glDeleteSamplers(1, &m_sampler_id);
+                });
                 print(MES::_log, "<OpenGL_Sampler> 销毁采样器: ID=" + std::to_string(m_sampler_id));
             }
         }
 
         // 绑定到纹理单元
         void bind(uint32_t unit) const {
-            glBindSampler(unit, m_sampler_id);
+            gl_post([&] {
+                glBindSampler(unit, m_sampler_id);
+            });
         }
 
         // 解绑
         // ⚠️ 预防性登记（非缺陷修复）：本方法当前全仓**零生产调用者**，理由同
         // gl_texture::unbind —— 只为满足"所有经由本后端发出的绑定都登记到镜像"。
         void unbind(uint32_t unit) const {
-            glBindSampler(unit, 0);
-            gl_bind_state_set(gl_bind_kind_sampler, unit, 0);
+            gl_post([&] {
+                glBindSampler(unit, 0);
+                gl_bind_state_set(gl_bind_kind_sampler, unit, 0);
+            });
         }
 
         // 获取OpenGL采样器ID

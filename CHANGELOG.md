@@ -3,9 +3,64 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
-**更新日期**: 2026-12-20（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
+**更新日期**: 2026-12-21（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+
+## [Unreleased] - 2026-12-21（T4 · A2/A3/A4 UI、引擎、CV 侧与收口）
+
+> 方案 `docs/compose/plans/2026-12-20-2026-12-20-GL裸调用清理与T2A批尾fence化派生任务.md` 的 T4，基线提交 4d69a7d7。用户裁定原话：「ai侧为神经网络，不是network」（AI 侧 = AI/neural_network，不迁 network）；「一个测试不够，加一个压力测试」（B5 压力用例保持）；「损坏时预期的，旁路了」（git broken tree 不处理）；F1「同一线程，证明+注释即可」。版本未升号（仍 1.14.35）。
+
+### ✨ Added
+- **feat(ui/rhi) · F1 同线程自证（C8）**：`src/ui_rhi/rhi_ui_texture_impl.cpp`、`rhi_ui_font_impl.cpp`、`rhi_ui_renderer.cpp`、`rhi_ui_context.cpp` 与 `include/UI/Window/render/view_renderer.h`、`adapter/opengl_window_adapter.h` 的关键入口新增 `is_owner_thread` 运行期断言（仅开启执行器且有 owner 时生效，关闭态/无 owner 不断言以保持 C3 逐位一致）与自证注释；UI 侧保持原调用结构，不改投递形态。
+- **docs(rhi) · T4 接入点清单与 R1 加固说明**：`docs/开发手册/rhi/opengl/gl_submit_executor.md` §4.5 增 T4 逐段归位/自证表、§5 增 UI/引擎/CV/探测持锁接入点、§3.4 补「poll_fences 持锁调用 probe（消除 UAF 窗口）」、§7 用例数同步到第 9 用例与 N/9（STANDARDS §6.3 同轮同步）。
+- **docs(ai) · R-T3-1 支持边界**：`docs/开发手册/ai/neural_network/inference/async_inference_engine.md` §4/§7 文档化——关闭态 `RHI_GL_SUBMIT_EXECUTOR=0` 下 worker 不再切绑 GL 上下文，「关闭态 + GL 后端异步推理」需开启执行器方受支持；不恢复 `make_current_on_thread`（避免破坏 T3 门 2 源码 grep 断言）。
+
+### 🔧 Changed
+- **perf(ui/rhi) · present 走 submit-and-wait（C5）**：`src/ui_rhi/rhi_ui_context.cpp::present` 的无 RHI 设备降级路径由裸 `glFlush` 改走 `gl_post` 投递 GL owner 并阻塞等待；关闭态 / 无 owner / 当前即 owner 时原地 glFlush（逐位一致、可见语义不变）。`rhi_ui_context.h` 头部注释同轮同步。
+- **perf(engine) · 截图读回走三件套**：`src/engine/ui_canvas_bridge.cpp::capture_backbuffer` 的 READ FBO / glReadBuffer / glReadPixels 整段改走 `gl_post`，像素与尺寸回填调用线程；关闭态 / 无 owner 原地执行。
+- **perf(CV) · barrier 并入已投递闭包**：`src/CV/gpu/gpu_backend.cpp` 与 `src/CV/camera/stereo_camera.cpp` 的 12 处 image `glMemoryBarrier` 归位到 dispatcher 已投递的发射闭包（`uav_barrier` 掩码含 GL_SHADER_IMAGE_ACCESS_BARRIER_BIT + submit_and_wait 的 fence/glFinish），不新增独立投递；`glGetIntegerv(GL_MAX_TEXTURE_SIZE)` 与 VAO 属性配置的裸调用补自证注释。
+
+### 📊 验证
+- 构建：`cmake --build build --config Release --target mylib_ui_rhi mylib_CV mylib_engine test_rhi` 成功（exit 0，仅既有 C4530/LNK4075 警告）。构建前 `Get-CimInstance Win32_Process` 确认无外部 cmake/MSBuild/cl/link 构建。
+- ctest rhi 相关：`ctest --test-dir build -C Release -R '(rhi|gl_|ui_rhi|hook|deferred)'` 23 项 20 Passed / 3 Failed，失败恰为既有基线（`test_gl_layer_consistency`、`test_gl_command_batch`、`test_rhi_dx12`），无新增失败。
+- `test_gl_submit_executor` 直跑 9/9 真跑（真空跑 0/9，NVIDIA RTX 5060 Laptop GPU / GL 4.6）；关闭态 `RHI_GL_SUBMIT_EXECUTOR=0` 9/9 真空跑 PASS（9/9），与既有约定一致。
+- A 区裸调用复扫：src/ui_rhi 与 include/UI 的裸 GL 调用全部位于 F1 自证入口之后（同线程/初始化期，逐条说明见手册 §4.5 T4 表）；src/CV 的 12 处 image barrier 已归位、`glGetIntegerv` 1 处带初始化期自证注释；src/engine 读回与 VAO 配置已走三件套/带自证注释。
+
+### 📌 挂账 / 注意
+- git broken tree 19fae63d… 按用户裁定「损坏时预期的，旁路了」，不处理、不跑 fsck 修复/repack。
+- 不追 `test_rhi_dx12` 2 条既有失败；外部 AI v3 train / shaders / operators / docs/ai 其它文件为并行工作，本任务未触碰。
+- 未做质量轮、未 commit（按子代理指示，由父会话统一处理）。
+
+---
+
+## [Unreleased] - 2026-12-20（T2 · T2-A 批尾 fence 化：投递方等待 + 执行线程 0 超时轮询）
+
+> 方案 `docs/compose/plans/2026-12-20-2026-12-20-GL裸调用清理与T2A批尾fence化派生任务.md` 的 T2（B1–B5），基线提交 4d69a7d7。用户裁定原话：「一个测试不够，加一个压力测试」（B5）；「损坏时预期的，旁路了」（git broken tree 不处理）；关闭态 RHI_GL_SUBMIT_EXECUTOR=0 逐位一致；错误取走 take_last_error/glGetError 必须与发射同线程；不得把触碰 bs() 的段整体投递。版本未升号（仍 1.14.35）。
+
+### ✨ Added
+- **feat(rhi/opengl) · fence 注册表（B1）**：`include/rhi/opengl/gl_submit_executor.h` 新增 `uint64_t token + 0 超时探测回调` 的在飞 fence 注册表（本头不 include GL 头、不持有 GLsync，避免破坏 glew 包含顺序），提供 `register_fence / wait_fence / poll_fences / fence_count`；`pump` 空队列出口与 `pump_until` 的 1ms 窗口挂 0 超时轮询，完成即唤醒投递方；`release_ownership / unregister_owner` 交接时把在飞 fence 标失败并唤醒等待方（C6 不悬挂）。
+- **feat(rhi) · 发射+登记 fence 虚接口（B2）**：`include/rhi/resources.h` 的 command_buffer 新增 `submit_and_register_fence` / `wait_fence_token` 缺省实现（退化为 submit_and_wait + completed 哨兵，DX12/VK/WebUI 零改动）；`gl_command.h` 覆写为 glFenceSync + 登记 + 探测回调（成功时在执行线程 glDeleteSync，超时/失败保留 sync 供原 token 重试）。
+- **feat(rhi) · B4 观测读数**：`include/rhi/types.h` 与 `src/rhi/fence_wait_counter.cpp` 新增 `fence_poll_count / fence_poll_us`、`fence_poster_wait_us(kind)`（µs 原子，按 batch_tail/other 分桶），`reset_fence_wait_count()` 一并清零；`MYLIB_PERF_FENCE_STATS=0` 时恒 0；既有 `fence_wait_count / fence_wait_us` 次数与语义零改动。
+
+### 🔧 Changed
+- **perf(rhi/opengl) · 批尾 fence 化（B2）**：`gl_command.h submit_and_wait` 跨线程改为「发射 + 登记 fence → 投递方 wait_fence」，执行线程不再被 glFinish 节拍化；`compute_shader.h` 的批尾 `consume_batch` 与单算子发射段拆分：发射 + 错误取走留在执行线程闭包，fence 等待与池账本提升到投递方（保持 submit_and_wait 返回时 GPU 工作已完成、错误取走同线程）。同线程/无执行线程路径保持原地同步旧行为（关闭态逐位一致）。
+- **perf(rhi/opengl) · wait_deferred 同口径（B3）**：跨线程 wait_deferred 改为投递方 `wait_fence`，不再把 glClientWaitSync 长阻塞投递到执行线程；执行线程原地路径保留旧行为。
+- **test(rhi) · B5 压力用例**：`tests/rhi/test_gl_submit_executor.cpp` 新增第 8 用例 `stress_fence_pending_does_not_block_queue`（3 生产者持续投递 + 在飞 fence 未完成时执行线程仍能执行后续批次，含交接失效在飞 fence 不悬挂断言），并打印 B4 读数。
+
+### 📊 验证
+- `test_gl_submit_executor` 8/8 真跑（真空跑 0/8，真实 GL 上下文 NVIDIA GeForce RTX 5060 Laptop GPU / GL 4.6）；B4 读数 `fence_poll_count=136, fence_poll_us=18, fence_poster_wait_us=39709, batch_tail=0`。
+- `test_rhi_deferred_submit_gl/_dx12` 3/3 全绿；计时粗证 `sync_batch=58.302ms, deferred_submit=1.535ms, wait=29.818ms`（提交段不再阻塞）。
+- 关闭态 `RHI_GL_SUBMIT_EXECUTOR=0`：executor 8/8 真空跑 PASS、deferred GL 3/3 PASS（旧路径逐位一致）。
+- 聚合目标 `test_rhi` 构建通过；ctest rhi 相关 23 项 20 Passed / 3 Failed，三条均为既有基线（`test_gl_layer_consistency`、`test_gl_command_batch`、`test_rhi_dx12`），失败数不高于基线。
+- 交接用例：`unregister_owner` 失效在飞 fence 并唤醒投递方（10s 超时内退出，返回 false），无悬挂。
+
+### 📌 挂账 / 注意
+- `git fsck` broken tree 19fae63d… 按用户裁定「损坏时预期的，旁路了」，不处理、不阻塞。
+- 轮询粒度（当前 0 超时探测 + 1ms 等待窗口）对小批次延迟的影响已有读数（B4），是否需自适应 0.2–1ms 留待实测评估；备选 share group 第二 context 看守线程不实现（开放问题）。
+- 外部并发构建（AI v3 train 测试）曾多次抢占 build 树导致 LNK1104，已串行等待并恢复受影响库；本次最终构建/回归在无并发构建窗口完成。
+
+---
 
 ## [Unreleased] - 2026-12-20（rhi/GL 唯一执行线程：提交执行器落地）]
 

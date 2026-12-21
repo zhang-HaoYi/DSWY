@@ -4,6 +4,7 @@
 #include "fullscreen_quad.h"
 #include "render_target.h"
 #include "../opengl/gl_shader.h"
+#include "../opengl/gl_post.h"
 #include "../opengl/gl_utils.h"
 #include "../../message/print.hpp"
 #include "../opengl/glew_init.h"
@@ -180,65 +181,94 @@ void main() {
         }
 
         void extract_bright(GLuint input_texture) {
-            bloom_target_->bind();
+            // 参数先在本线程取好；整段发射投递。无 bs()；FBO/program/纹理绑定自洽。
+            const float threshold = get_param("threshold")->as_float();
+            const float soft_knee = get_param("soft_knee")->as_float();
+            GLuint fbo = bloom_target_->get_fbo_id();
+            GLuint vao = quad_->get_vao();
+            const uint32_t tw = bloom_target_->get_width();
+            const uint32_t th = bloom_target_->get_height();
+            opengl::gl_post([&] {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                glViewport(0, 0, tw, th);
 
-            glDisable(GL_DEPTH_TEST);
-            glDisable(GL_BLEND);
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_BLEND);
 
-            glUseProgram(extract_program_);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, input_texture);
-            glUniform1i(glGetUniformLocation(extract_program_, "u_screen_texture"), 0);
-            glUniform1f(glGetUniformLocation(extract_program_, "u_threshold"),
-                       get_param("threshold")->as_float());
-            glUniform1f(glGetUniformLocation(extract_program_, "u_soft_knee"),
-                       get_param("soft_knee")->as_float());
+                glUseProgram(extract_program_);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, input_texture);
+                glUniform1i(glGetUniformLocation(extract_program_, "u_screen_texture"), 0);
+                glUniform1f(glGetUniformLocation(extract_program_, "u_threshold"), threshold);
+                glUniform1f(glGetUniformLocation(extract_program_, "u_soft_knee"), soft_knee);
 
-            quad_->render();
-            glUseProgram(0);
-            bloom_target_->unbind();
+                glBindVertexArray(vao);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glBindVertexArray(0);
+
+                glUseProgram(0);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            });
         }
 
         void blur_bright() {
+            // 参数与资源句柄先在本线程取好；整段发射投递。无 bs()；绑定自洽。
             float radius = get_param("radius")->as_float();
             uint32_t w = bloom_target_->get_width();
             uint32_t h = bloom_target_->get_height();
+            GLuint bloom_tex = bloom_target_->get_color_texture_id();
+            GLuint temp_tex = blur_temp_->get_color_texture_id();
+            GLuint bloom_fbo = bloom_target_->get_fbo_id();
+            GLuint temp_fbo = blur_temp_->get_fbo_id();
+            GLuint vao = quad_->get_vao();
+            opengl::gl_post([&] {
+                glUseProgram(blur_program_);
+                GLint loc_tex = glGetUniformLocation(blur_program_, "u_screen_texture");
+                GLint loc_horiz = glGetUniformLocation(blur_program_, "u_horizontal");
+                GLint loc_radius = glGetUniformLocation(blur_program_, "u_radius");
+                GLint loc_texel = glGetUniformLocation(blur_program_, "u_texel_size");
 
-            glUseProgram(blur_program_);
-            GLint loc_tex = glGetUniformLocation(blur_program_, "u_screen_texture");
-            GLint loc_horiz = glGetUniformLocation(blur_program_, "u_horizontal");
-            GLint loc_radius = glGetUniformLocation(blur_program_, "u_radius");
-            GLint loc_texel = glGetUniformLocation(blur_program_, "u_texel_size");
+                // 水平模糊（blur_temp_ FBO）
+                glBindFramebuffer(GL_FRAMEBUFFER, temp_fbo);
+                glViewport(0, 0, w, h);
+                glDisable(GL_DEPTH_TEST);
+                glDisable(GL_BLEND);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, bloom_tex);
+                if (loc_tex >= 0) glUniform1i(loc_tex, 0);
+                if (loc_horiz >= 0) glUniform1i(loc_horiz, 1);
+                if (loc_radius >= 0) glUniform1f(loc_radius, radius);
+                if (loc_texel >= 0) glUniform2f(loc_texel, 1.0f / w, 1.0f / h);
+                glBindVertexArray(vao);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glBindVertexArray(0);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-            // 水平模糊
-            blur_temp_->bind();
-            glDisable(GL_DEPTH_TEST);
-            glDisable(GL_BLEND);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, bloom_target_->get_color_texture_id());
-            if (loc_tex >= 0) glUniform1i(loc_tex, 0);
-            if (loc_horiz >= 0) glUniform1i(loc_horiz, 1);
-            if (loc_radius >= 0) glUniform1f(loc_radius, radius);
-            if (loc_texel >= 0) glUniform2f(loc_texel, 1.0f / w, 1.0f / h);
-            quad_->render();
-            blur_temp_->unbind();
+                // 垂直模糊（bloom_target_ FBO）
+                glBindFramebuffer(GL_FRAMEBUFFER, bloom_fbo);
+                glViewport(0, 0, w, h);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, temp_tex);
+                if (loc_tex >= 0) glUniform1i(loc_tex, 0);
+                if (loc_horiz >= 0) glUniform1i(loc_horiz, 0);
+                if (loc_radius >= 0) glUniform1f(loc_radius, radius);
+                if (loc_texel >= 0) glUniform2f(loc_texel, 1.0f / w, 1.0f / h);
+                glBindVertexArray(vao);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glBindVertexArray(0);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-            // 垂直模糊
-            bloom_target_->bind();
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, blur_temp_->get_color_texture_id());
-            if (loc_tex >= 0) glUniform1i(loc_tex, 0);
-            if (loc_horiz >= 0) glUniform1i(loc_horiz, 0);
-            if (loc_radius >= 0) glUniform1f(loc_radius, radius);
-            if (loc_texel >= 0) glUniform2f(loc_texel, 1.0f / w, 1.0f / h);
-            quad_->render();
-            bloom_target_->unbind();
-
-            glUseProgram(0);
+                glUseProgram(0);
+            });
         }
 
         void composite(GLuint input_texture, GLuint output_fbo,
                       uint32_t width, uint32_t height) {
+            // 参数与资源句柄先在本线程取好；整段发射投递。无 bs()；绑定自洽。
+            const float intensity = get_param("intensity")->as_float();
+            const GLuint bloom_tex = bloom_target_->get_color_texture_id();
+            const GLuint vao = quad_->get_vao();
+            opengl::gl_post([&] {
             glBindFramebuffer(GL_FRAMEBUFFER, output_fbo);
             glViewport(0, 0, width, height);
 
@@ -252,15 +282,19 @@ void main() {
             glUniform1i(glGetUniformLocation(composite_program_, "u_screen_texture"), 0);
 
             glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, bloom_target_->get_color_texture_id());
+            glBindTexture(GL_TEXTURE_2D, bloom_tex);
             glUniform1i(glGetUniformLocation(composite_program_, "u_bloom_texture"), 1);
 
             glUniform1f(glGetUniformLocation(composite_program_, "u_intensity"),
-                       get_param("intensity")->as_float());
+                       intensity);
 
-            quad_->render();
+            glBindVertexArray(vao);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glBindVertexArray(0);
+
             glUseProgram(0);
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            });
         }
 
         GLuint extract_program_ = 0;

@@ -2,6 +2,7 @@
 
 #include "post_effect.h"
 #include "render_target.h"
+#include "../opengl/gl_post.h"
 #include "fullscreen_quad.h"
 #include "../../message/print.hpp"
 #include <vector>
@@ -201,28 +202,45 @@ namespace postprocess {
     private:
         // 直接将输入纹理blit到输出
         void blit_to_output(GLuint input_texture_id, GLuint output_fbo) {
-            if (output_fbo == 0) {
-                // 输出到默认帧缓冲区，使用全屏四边形
-                quad_.render_with_texture(quad_.get_shader_program(),
-                                         input_texture_id, 0, "u_screen_texture");
-            } else {
-                // 输出到指定FBO，使用glBlitFramebuffer
-                GLint prev_read_fbo, prev_draw_fbo;
-                glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
-                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
+            // 保存/恢复 FBO 绑定态是 GL 上下文态（非 bs()），整段投递自洽。
+            // 无 bs()；quad_.render_with_texture 改为闭包内直接发射，避免重复投递。
+            const GLuint program = quad_.get_shader_program();
+            const GLuint quad_vao = quad_.get_vao();
+            const GLuint ping_fbo = ping_target_ ? ping_target_->get_fbo_id() : 0;
+            const uint32_t w = width_, h = height_;
+            opengl::gl_post([&] {
+                if (output_fbo == 0) {
+                    // 输出到默认帧缓冲区，使用全屏四边形（内联 render_with_texture）
+                    if (program == 0 || input_texture_id == 0) return;
+                    glUseProgram(program);
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, input_texture_id);
+                    GLint loc = glGetUniformLocation(program, "u_screen_texture");
+                    if (loc >= 0) glUniform1i(loc, 0);
+                    glBindVertexArray(quad_vao);
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    glBindVertexArray(0);
+                    glBindTexture(GL_TEXTURE_2D, 0);
+                    glUseProgram(0);
+                } else {
+                    // 输出到指定FBO，使用glBlitFramebuffer
+                    GLint prev_read_fbo, prev_draw_fbo;
+                    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read_fbo);
+                    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw_fbo);
 
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, ping_target_->get_fbo_id());
-                // 先将输入纹理附加到ping FBO的color attachment
-                glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                       GL_TEXTURE_2D, input_texture_id, 0);
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, ping_fbo);
+                    // 先将输入纹理附加到ping FBO的color attachment
+                    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                           GL_TEXTURE_2D, input_texture_id, 0);
 
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, output_fbo);
-                glBlitFramebuffer(0, 0, width_, height_, 0, 0, width_, height_,
-                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, output_fbo);
+                    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h,
+                                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
 
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read_fbo);
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw_fbo);
-            }
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, prev_read_fbo);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prev_draw_fbo);
+                }
+            });
         }
 
         uint32_t width_ = 0;

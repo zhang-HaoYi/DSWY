@@ -4,6 +4,7 @@
 #include "../descriptor_set.h"
 #include "../types.h"
 #include "gl_shader.h"
+#include "gl_post.h"
 #include "gl_resources.h"
 #include "gl_descriptor_set.h"
 #include "gl_utils.h"
@@ -77,7 +78,7 @@ namespace opengl {
 
         ~gl_graphics_pipeline() override {
             if (m_vao_id != 0 && m_use_internal_vao) {
-                glDeleteVertexArrays(1, &m_vao_id);
+                gl_post([&] { glDeleteVertexArrays(1, &m_vao_id); });
                 print(MES::_log, "<OpenGL_Graphics_Pipeline> 销毁图形管线: VAO ID=" + std::to_string(m_vao_id));
             }
         }
@@ -85,7 +86,7 @@ namespace opengl {
         // 创建内部VAO（可选）
         void create_internal_vao() {
             if (m_vao_id == 0) {
-                glGenVertexArrays(1, &m_vao_id);
+                gl_post([&] { glGenVertexArrays(1, &m_vao_id); });
                 if (m_vao_id == 0) {
                     throw rhi_error("创建OpenGL VAO失败");
                 }
@@ -95,6 +96,9 @@ namespace opengl {
         }
 
         // 绑定管线状态（不绑定VAO）
+        // 以下 bind/bind_state/unbind 由 gl_command_buffer::bind_graphics_pipeline
+        // 在发射段内调用，已随 command_buffer 投递到执行线程（逐调用方核验），
+        // 此处不重复投递。
         void bind_state() const {
             apply_pipeline_state();
         }
@@ -132,6 +136,7 @@ namespace opengl {
                 create_internal_vao();
             }
             
+            gl_post([&] {
             glBindVertexArray(m_vao_id);
             glEnableVertexAttribArray(location);
             if (type == GL_FLOAT) {
@@ -144,12 +149,13 @@ namespace opengl {
                                       reinterpret_cast<void*>(offset));
             }
             glBindVertexArray(0);
+            });
             print(MES::_log, "<OpenGL_Graphics_Pipeline> 添加顶点属性: location=" + 
                            std::to_string(location) + ", size=" + std::to_string(size));
         }
 
     private:
-        // 配置顶点属性
+        // 配置顶点属性（仅由随 command_buffer 投递的 bind 段调用，执行线程）
         void configure_vertex_attributes() {
             const auto& vertex_input = m_create_info.vertex_input;
 
@@ -176,7 +182,7 @@ namespace opengl {
                 }
 
                 // 根据类型设置顶点属性指针
-                // unorm8x4：归一化字节属性，必须走 glVertexAttribPointer(normalized=GL_TRUE)，
+                // unorm8x4：归一化字节属性，必须走归一化顶点属性指针（normalized=GL_TRUE），
                 // 不能进整数属性分支（glVertexAttribIPointer 不做归一化，语义不符）
                 if (attr.format == vertex_format::unorm8x4) {
                     glVertexAttribPointer(attr.location, size, type, GL_TRUE, stride,
@@ -191,7 +197,7 @@ namespace opengl {
             }
         }
 
-        // 应用管线状态
+        // 应用管线状态（仅由随 command_buffer 投递的 bind/bind_state 段调用，执行线程）
         void apply_pipeline_state() const {
             // 应用光栅化状态
             apply_rasterization_state();

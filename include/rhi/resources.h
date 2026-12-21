@@ -217,6 +217,17 @@ namespace rhi {
         // DX12:   ExecuteCommandLists + fence wait
         virtual bool submit_and_wait() = 0;
 
+        // ===== T2-A B2：发射 + 登记 fence（不等待）=====
+        // 供「发射闭包在执行线程、等待提升到投递方」的拆分路径使用：
+        // 执行线程侧只做 glFenceSync + 登记到执行器 fence 表，返回 token；
+        // 投递方调用 wait_fence_token(token) 等待完成。缺省实现退化为 submit_and_wait
+        // + completed 哨兵（无执行线程的后端行为不变）。
+        virtual bool submit_and_register_fence(uint64_t& /*out_token*/) {
+            bool ok = submit_and_wait();
+            return ok;
+        }
+        virtual bool wait_fence_token(uint64_t /*token*/) { return true; }
+
         // ===== T2-A：延迟提交（提交不等待）——批尾同步收窄(T5)/亚批流水(T13)基建 =====
         // 提交命令但不阻塞等 GPU：DX12 = ExecuteCommandLists + Signal（返回 DIRECT 队列
         // fence 值，wait 只等该值 = 提交时刻前缀，非整卡 wait）；GL = glFenceSync 登记

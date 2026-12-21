@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../opengl/gl_shader.h"
+#include "../opengl/gl_post.h"
 #include "../opengl/gl_utils.h"
 #include "../../message/print.hpp"
 #include "../opengl/glew_init.h"
@@ -30,25 +31,29 @@ namespace postprocess {
                 -1.0f,  3.0f,     0.0f, 2.0f,
             };
 
-            glGenVertexArrays(1, &vao_id_);
-            glGenBuffers(1, &vbo_id_);
+            // GL 唯一执行线程：整段 VAO/VBO 初始化投递。无 bs() 参与；
+            // 保存/恢复绑定自洽（结尾解绑），闭包按引用捕获、调用线程阻塞等待。
+            opengl::gl_post([&] {
+                glGenVertexArrays(1, &vao_id_);
+                glGenBuffers(1, &vbo_id_);
 
-            glBindVertexArray(vao_id_);
-            glBindBuffer(GL_ARRAY_BUFFER, vbo_id_);
-            glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
+                glBindVertexArray(vao_id_);
+                glBindBuffer(GL_ARRAY_BUFFER, vbo_id_);
+                glBufferData(GL_ARRAY_BUFFER, sizeof(vertices), vertices, GL_STATIC_DRAW);
 
-            // 位置属性 (location = 0)
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE,
-                                  4 * sizeof(float), reinterpret_cast<void*>(0));
+                // 位置属性 (location = 0)
+                glEnableVertexAttribArray(0);
+                glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE,
+                                      4 * sizeof(float), reinterpret_cast<void*>(0));
 
-            // 纹理坐标属性 (location = 1)
-            glEnableVertexAttribArray(1);
-            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE,
-                                  4 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
+                // 纹理坐标属性 (location = 1)
+                glEnableVertexAttribArray(1);
+                glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE,
+                                      4 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
 
-            glBindVertexArray(0);
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
+                glBindVertexArray(0);
+                glBindBuffer(GL_ARRAY_BUFFER, 0);
+            });
 
             initialized_ = true;
             print(MES::_inf, "<PostProcess::FullscreenQuad> 初始化完成");
@@ -57,14 +62,17 @@ namespace postprocess {
 
         // 销毁资源
         void destroy() {
-            if (vbo_id_ != 0) {
-                glDeleteBuffers(1, &vbo_id_);
-                vbo_id_ = 0;
-            }
-            if (vao_id_ != 0) {
-                glDeleteVertexArrays(1, &vao_id_);
-                vao_id_ = 0;
-            }
+            // GL 删除整段投递；句柄回填调用线程（shader_.reset 留在调用线程）。
+            opengl::gl_post([&] {
+                if (vbo_id_ != 0) {
+                    glDeleteBuffers(1, &vbo_id_);
+                    vbo_id_ = 0;
+                }
+                if (vao_id_ != 0) {
+                    glDeleteVertexArrays(1, &vao_id_);
+                    vao_id_ = 0;
+                }
+            });
             shader_.reset();
             initialized_ = false;
         }
@@ -76,17 +84,25 @@ namespace postprocess {
         // 直接渲染全屏四边形（使用当前绑定的着色器）
         void render() const {
             if (!initialized_) return;
-            glBindVertexArray(vao_id_);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
-            glBindVertexArray(0);
+            // 发射段整段投递；VAO 绑定自洽，无 bs()。
+            opengl::gl_post([&] {
+                glBindVertexArray(vao_id_);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glBindVertexArray(0);
+            });
         }
 
         // 使用指定的着色器程序渲染
         void render_with_shader(GLuint program_id) const {
             if (!initialized_ || program_id == 0) return;
-            glUseProgram(program_id);
-            render();
-            glUseProgram(0);
+            // 整段投递（含 render 的 VAO 段）；program 绑定自洽，无 bs()。
+            opengl::gl_post([&] {
+                glUseProgram(program_id);
+                glBindVertexArray(vao_id_);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glBindVertexArray(0);
+                glUseProgram(0);
+            });
         }
 
         // 渲染，并在渲染前绑定纹理
@@ -95,21 +111,26 @@ namespace postprocess {
                                 const std::string& uniform_name = "u_screen_texture") const {
             if (!initialized_ || program_id == 0 || texture_id == 0) return;
 
-            glUseProgram(program_id);
+            // 整段投递（含 render 的 VAO 段）；program/纹理单元绑定自洽，无 bs()。
+            opengl::gl_post([&] {
+                glUseProgram(program_id);
 
-            // 绑定纹理
-            glActiveTexture(GL_TEXTURE0 + texture_unit);
-            glBindTexture(GL_TEXTURE_2D, texture_id);
-            GLint loc = glGetUniformLocation(program_id, uniform_name.c_str());
-            if (loc >= 0) {
-                glUniform1i(loc, static_cast<GLint>(texture_unit));
-            }
+                // 绑定纹理
+                glActiveTexture(GL_TEXTURE0 + texture_unit);
+                glBindTexture(GL_TEXTURE_2D, texture_id);
+                GLint loc = glGetUniformLocation(program_id, uniform_name.c_str());
+                if (loc >= 0) {
+                    glUniform1i(loc, static_cast<GLint>(texture_unit));
+                }
 
-            render();
+                glBindVertexArray(vao_id_);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                glBindVertexArray(0);
 
-            glActiveTexture(GL_TEXTURE0 + texture_unit);
-            glBindTexture(GL_TEXTURE_2D, 0);
-            glUseProgram(0);
+                glActiveTexture(GL_TEXTURE0 + texture_unit);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glUseProgram(0);
+            });
         }
 
         // 编译并缓存着色器

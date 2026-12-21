@@ -34,4 +34,33 @@ struct dispatcher_slot_scope {
     dispatcher_slot_scope& operator=(const dispatcher_slot_scope&) = delete;
 };
 
+// T3：帧槽占用作用域（worker 与 GL 执行线程分槽）。
+// 进入时 acquire 一个空闲帧槽并把当前线程 current_slot 绑到该槽，析构先还原 TLS
+// 再 release 槽。用途：AI 推理 worker 在自己的槽上录制/投递，执行线程在自己的
+// 槽上执行闭包；worker 持槽锁等待 fence 时不会与执行线程争用同一把槽锁（死锁）。
+// 与 parallel_inference_engine.cpp 的 frame_gpu_scope 同模板（acquire+set /
+// 还原+release），只裁掉 epoch/batch 两域——本类消费方不自行开批。
+// 无 dispatcher 时整段 no-op（纯 CPU 路径零开销）。
+struct frame_slot_scope {
+    rhi::compute_shader_dispatcher* disp = nullptr;
+    int prev = 0;
+    int slot = -1;
+
+    explicit frame_slot_scope(rhi::compute_shader_dispatcher* d) : disp(d) {
+        if (!disp) return;
+        prev = rhi::compute_shader_dispatcher::current_slot();
+        slot = disp->acquire_frame_slot();
+        rhi::compute_shader_dispatcher::set_current_slot(slot);
+    }
+    ~frame_slot_scope() {
+        if (!disp) return;
+        rhi::compute_shader_dispatcher::set_current_slot(prev);
+        if (slot >= 0) disp->release_frame_slot(slot);
+    }
+    frame_slot_scope(const frame_slot_scope&) = delete;
+    frame_slot_scope& operator=(const frame_slot_scope&) = delete;
+
+    int value() const { return slot; }
+};
+
 } // namespace AI::neural_network::compute

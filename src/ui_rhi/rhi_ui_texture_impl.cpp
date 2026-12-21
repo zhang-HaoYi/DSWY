@@ -1,6 +1,9 @@
 #include "../../include/UI/Window/backend/rhi/rhi_ui_texture_impl.h"
 #include "../../include/rhi/resources.h"
 #include "../../include/message/print.hpp"
+#include "../../include/rhi/opengl/gl_submit_executor.h"
+
+#include <cassert>
 
 #ifdef _WIN32
     #include <GL/glew.h>
@@ -14,6 +17,17 @@
 #include <cstring>
 
 namespace ui {
+
+// T4/F1 同线程自证（C8）：UI 纹理入口由窗口线程（GL context owner）驱动，本文件下列
+// 裸 GL 调用与 owner 同线程，调用结构保持不变。只在开启执行器且有 owner 时断言；
+// 关闭态（RHI_GL_SUBMIT_EXECUTOR=0）或无 owner 时不断言，保持旧路径逐位一致（C3）。
+static void assert_ui_gl_owner_thread() {
+    auto& ex = rhi::opengl::gl_submit_executor::instance();
+    if (ex.enabled() && ex.has_owner() && !ex.is_owner_thread()) {
+        print(MES::_err, "<UI_RHI> F1 契约破坏：UI 纹理入口不在 GL owner 线程");
+        assert(false && "UI GL 入口必须运行在 GL owner 线程");
+    }
+}
 
 // ==================== rhi_ui_texture 实现 ====================
 
@@ -79,6 +93,7 @@ int rhi_ui_texture::get_height() const { return m_height; }
 texture_format rhi_ui_texture::get_format() const { return m_format; }
 
 bool rhi_ui_texture::update_data(const void* data, int width, int height, texture_format format) {
+    assert_ui_gl_owner_thread();  // F1：update_data 裸 GL 调用与 owner 同线程
     if (m_texture_id == 0 || !data) return false;
 
     GLenum gl_format = to_gl_format(format);
@@ -114,6 +129,7 @@ void rhi_ui_texture::set_owns_texture(bool owns) { m_owns_texture = owns; }
 const std::string& rhi_ui_texture::get_path() const { return m_path; }
 
 void rhi_ui_texture::bind(int slot) {
+    assert_ui_gl_owner_thread();  // F1：bind 裸 GL 调用与 owner 同线程
     if (m_valid && m_texture_id != 0) {
         glActiveTexture(GL_TEXTURE0 + slot);
         glBindTexture(GL_TEXTURE_2D, m_texture_id);
@@ -121,11 +137,13 @@ void rhi_ui_texture::bind(int slot) {
 }
 
 void rhi_ui_texture::unbind(int slot) {
+    assert_ui_gl_owner_thread();  // F1：unbind 裸 GL 调用与 owner 同线程
     glActiveTexture(GL_TEXTURE0 + slot);
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
 void rhi_ui_texture::set_filter(bool linear) {
+    assert_ui_gl_owner_thread();  // F1：set_filter 裸 GL 调用与 owner 同线程
     if (!m_valid || m_texture_id == 0) return;
     GLenum filter = linear ? GL_LINEAR : GL_NEAREST;
     glBindTexture(GL_TEXTURE_2D, m_texture_id);
@@ -150,6 +168,7 @@ size_t rhi_ui_texture::get_memory_size() const {
 // ===== 私有方法 =====
 
 void rhi_ui_texture::destroy() {
+    assert_ui_gl_owner_thread();  // F1：destroy 裸 GL 调用与 owner 同线程
     m_rhi_tex.reset();
     if (m_texture_id != 0 && m_owns_texture) {
         glDeleteTextures(1, &m_texture_id);
@@ -177,6 +196,7 @@ bool rhi_ui_texture::load_from_file(const std::string& path) {
 }
 
 bool rhi_ui_texture::create_from_pixels(const uint8_t* pixels, int width, int height, texture_format format) {
+    assert_ui_gl_owner_thread();  // F1：create_from_pixels 裸 GL 调用与 owner 同线程（含各构造入口）
     if (width <= 0 || height <= 0) {
         print(MES::_err, "<RHI_Texture> 无效的纹理尺寸");
         return false;
