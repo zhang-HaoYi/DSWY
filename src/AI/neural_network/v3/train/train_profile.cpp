@@ -3,11 +3,12 @@
 // 关闭态（MYLIB_V3_PROFILE == 0）：本文件整体被 #if 剔除 ⇒ 空 TU，不产出任何符号、
 // 表头、JSON 键名或文件路径字符串（C7 零开销）。开启态见 train_profile.h 的文件头。
 //
-// 退出期铁律（沿用推理层）：本文件不包含 message 模块，析构路径只调 std::fopen /
-// std::fwrite / std::fflush / std::fclose / stderr —— 不 print、不用 MES::、也不用
-// std::cout / std::cerr。文件句柄在 flush_now() 内显式关闭。
+// 退出期铁律（沿用推理层）：不走 message、不用 iostream，风险论证统一见
+// include/debug/exit_io.hpp 与 docs/开发手册/debug/exit_io.md，本文件不再复述。
+// 所有退出期文件写经 debug::detail::exit_write_file 共享原语落地。
 
 #include "AI/neural_network/v3/train/train_profile.h"
+#include "debug/exit_io.hpp"  // T3：退出期安全写共享原语
 
 #if MYLIB_V3_PROFILE
 
@@ -175,15 +176,7 @@ int phase_rank(const std::string& phase) {
 }
 
 bool write_file_raw(const std::string& path, const std::string& content) {
-    std::FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
-    bool ok = true;
-    if (!content.empty()) {
-        ok = std::fwrite(content.data(), 1, content.size(), f) == content.size();
-    }
-    if (std::fflush(f) != 0) ok = false;
-    if (std::fclose(f) != 0) ok = false;
-    return ok;
+    return ::debug::detail::exit_write_file(path.c_str(), content.data(), content.size());
 }
 
 void write_stderr_raw(const std::string& text) noexcept {

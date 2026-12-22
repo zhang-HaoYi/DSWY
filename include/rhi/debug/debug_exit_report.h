@@ -10,6 +10,7 @@
 // switch -> #if wrapping both the #include block and the namespace open/close.
 // Wrapping only the inside of the namespaces unbalances the braces (C1075).
 #include "rhi_debug_config.h"
+#include "../../debug/exit_io.hpp"  // T3：退出期安全写共享原语
 
 #if RHI_DEBUG_ENABLE // whole-head wrap: closed state => this header is empty
 
@@ -27,17 +28,10 @@
  *
  * ## C6 硬约束（退出期不得走 message）
  *
- * 历史事故：退出期 message 模块静态析构竞态导致 0xC0000409 / 0xC00005。
- * 因此本文件：
- *   - 不调用 print / 任何 MES 入口；
- *   - 不注册 atexit（回调顺序不可控，且会把报告拖到静态析构之后）；
- *   - 只用 std::fwrite / std::fputs / std::fopen / std::fflush 到 stderr 或
- *     显式文件句柄（路径取环境变量 MYLIB_RHI_DEBUG_REPORT，未设则 stderr）。
- *
- * ## 幂等
- *
- * 进程内只输出一次（静态布尔闸门）。debug_context 的析构与显式 shutdown 都
- * 会触发，先到者落地，后来者空转 —— 避免「shutdown + 析构」打两份。
+ * 风险论证与直接 I/O 纪律已统一收敛到 include/debug/exit_io.hpp，本文件不再复述。
+ * 本文件只采集快照与组织报告文本；写句柄、一次性闸门与 fflush/fclose 全部调用
+ * debug::detail::exit_write_file / exit_claim_once。路径取环境变量
+ * MYLIB_RHI_DEBUG_REPORT，未设则写 stderr。详见 docs/开发手册/debug/exit_io.md。
  *
  * @see rhi::debug::debug_context
  * @see docs/compose/plans/2026-11-29-rhi-debug-layer-rework.md section 6 R2
@@ -152,28 +146,17 @@ inline void report_body(std::FILE* out, const exit_report_snapshot& s) {
 // 输出一次退出报告（幂等；直接 I/O；不走 message / atexit）
 // 返回 true = 本次真正输出了报告，false = 已输出过或输出失败。
 inline bool write_exit_report_once() {
-    static bool s_written = false;
-    if (s_written) return false;
-
-    // 目标句柄：MYLIB_RHI_DEBUG_REPORT 指定文件（追加写），未设则 stderr
-    std::FILE* out = stderr;
-    bool owns = false;
-    if (const char* path = std::getenv("MYLIB_RHI_DEBUG_REPORT"); path && *path) {
-        if (std::FILE* f = std::fopen(path, "ab")) {   // 显式文件句柄（C6）
-            out = f;
-            owns = true;
-        }
-    }
+    if (!::debug::detail::exit_claim_once()) return false;
 
     const exit_report_snapshot s = collect_exit_report_snapshot();
-    detail::report_body(out, s);
-
-    if (owns) {
-        std::fclose(out);
-    } else {
-        std::fflush(stderr);
+    // 目标句柄：MYLIB_RHI_DEBUG_REPORT 指定文件（追加写），未设则 stderr。
+    // 打开失败时沿用原行为回退 stderr，不静默丢报告。
+    if (const char* path = std::getenv("MYLIB_RHI_DEBUG_REPORT"); path && *path) {
+        const auto writer = [&s](std::FILE* out) { detail::report_body(out, s); };
+        if (::debug::detail::exit_write_file_callback(path, writer, true)) return true;
     }
-    s_written = true;
+    detail::report_body(stderr, s);
+    std::fflush(stderr);
     return true;
 }
 

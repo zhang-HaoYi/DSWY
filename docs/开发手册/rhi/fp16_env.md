@@ -66,7 +66,7 @@ thread_local：多线程各自独立、无共享竞争
 
 | API | 参数 | 返回 | 说明 |
 |---|---|---|---|
-| `bool fp16_env_on(const char* name)` | name: const char* | `bool` | env 读取（模式同 opengl/gl_command.h:23-32 gl_env_on） |
+| `mylib::debug::env_on(name)` | name: const char* | `bool` | env 读取（统一真值表，见 debug/env.md） |
 | `bool name_is_fp16_native(const std::string& name)` | name: const std::string& | `bool` | name 标记：name 含 "_fp16_native" ⇒ 该变体走路线 B （DX12=DXC cs_6_2 -enable-16bit-types |
 | `std::string& pending_shader_name_hint()` | 无 | `std::string&` | ===== name 提示（shader 创建链路小改：仅传 name 标记，不动公有虚接口）===== set_shader 在 create_shader 前写入 config.name，dx12_shader 构造时读取 |
 | `bool gl_native_fp16_available()` | 无 | `bool` | 未提供说明 |

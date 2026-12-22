@@ -32,7 +32,12 @@ option(MYLIB_INSTALL "安装目标" ON)
 option(MYLIB_ENABLE_GPU "启用GPU支持" ON)
 option(MYLIB_ENABLE_PYTHON "启用Python绑定" ON)
 option(MYLIB_PARSER_ENABLE_JS "启用HTML解析器JS引擎集成" OFF)
-option(MYLIB_ENABLE_ASAN "启用 AddressSanitizer (仅 Debug 模式)" OFF)
+# T6：多配置感知开关（VS 多配置与 Ninja/Unix Makefiles 单配置均生效），
+# 启用态全局下发 MYLIB_ASAN_ACTIVE，使测试框架走 ASAN 自拉起管道。
+option(MYLIB_ENABLE_ASAN "启用 AddressSanitizer（多配置感知；传导 MYLIB_ASAN_ACTIVE）" OFF)
+if(MYLIB_ENABLE_ASAN)
+    add_compile_definitions(MYLIB_ASAN_ACTIVE=1)
+endif()
 
 # Vulkan RHI 后端开关（T3）：默认 ON；OFF 时不定义 MYLIB_RHI_HAS_VULKAN、
 # 不创建 mylib_rhi_vulkan 目标（= 「不带 vk」配置路径）。

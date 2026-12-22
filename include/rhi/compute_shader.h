@@ -10,6 +10,7 @@
  */
 
 #include "types.h"
+#include "../debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
 #include "device.h"
 #include "resources.h"
 #include "descriptor_set.h"
@@ -39,14 +40,10 @@ namespace rhi {
     // SKIP ：桶内不做完整键二次比对（反证臂）——与 FORCE 同开应能复现错命中。
     // 读环境变量（进程启动生效），也可运行时直接赋值（A/B 反证，模式同
     // gl_uav_barrier_all_bits / RHI_GL_LEGACY_ALL_BARRIERS）。
-    inline bool rhi_env_on(const char* name) {
-        const char* v = std::getenv(name);
-        return v && v[0] == '1';
-    }
     inline bool desc_cache_force_hash_collision =
-        rhi_env_on("RHI_DESC_CACHE_FORCE_HASH_COLLISION");
+        mylib::debug::env_on("RHI_DESC_CACHE_FORCE_HASH_COLLISION");
     inline bool desc_cache_skip_bucket_compare =
-        rhi_env_on("RHI_DESC_CACHE_NO_BUCKET_COMPARE");
+        mylib::debug::env_on("RHI_DESC_CACHE_NO_BUCKET_COMPARE");
 
     // 计算着色器调度维度
     struct compute_dispatch_dims {

@@ -20,7 +20,8 @@
 // hazard_heavythen_trace.cpp 在 E0/E1 两态都编不过（C2065 verbose、C3861 RHI_TRACE）。
 //
 // ── 依赖边界（C1）────────────────────────────────────────────────────────
-// 只允许：标准库 + ../../message/print.hpp + 中立头 ../../mylib/debug_profile.h。
+// 只允许：标准库 + ../../message/print.hpp + 中立头 ../../mylib/debug_profile.h
+// + 零依赖的纯头 ../../debug/env.hpp（T3 统一 env 解析，仅开启态包含）。
 // 不含任何 AI/ 头，RHI_DEBUG_ENABLE 也不由 AI 头派生：它取自中立头里的
 // MYLIB_DEBUG_PROFILE，而那里只有预处理器逻辑。
 //
@@ -96,6 +97,7 @@
 #  include <string>
 #  include <string_view>
 
+#  include "../../debug/env.hpp"
 #  include "../../message/print.hpp"
 #endif
 
@@ -117,13 +119,51 @@ enum class debug_level {
     all = 5         // 输出所有可能的调试信息
 };
 
+#if RHI_DEBUG_ENABLE
+// ── 运行期日志级别 env（T3）：MYLIB_DEBUG_LOG_LEVEL ─────────────────────────
+// 补齐「运行期级别无 env 通道」缺口：统一走 mylib::debug::env_canonical 解析，
+// 取值 none/error/warning/info/verbose/all；非法或未设置回退开启态缺省 info。
+inline debug_level debug_level_from_env() {
+    const std::string value = mylib::debug::env_canonical("MYLIB_DEBUG_LOG_LEVEL");
+    if (value == "none") return debug_level::none;
+    if (value == "error") return debug_level::error;
+    if (value == "warning" || value == "warn") return debug_level::warning;
+    if (value == "info") return debug_level::info;
+    if (value == "verbose") return debug_level::verbose;
+    if (value == "all") return debug_level::all;
+    return debug_level::info;
+}
+#endif
+
 // 全局调试级别（运行时可配置）。开启态缺省 info（与旧 debug_macros.h 一致），
 // 关闭态留 error（无输出路径）。两态都是常量初始化 ⇒ 无动态初始化开销。
 inline debug_level current_debug_level =
 #if RHI_DEBUG_ENABLE
-    debug_level::info;
+    debug_level_from_env();
 #else
     debug_level::error;
+#endif
+
+#if RHI_DEBUG_ENABLE
+// 重读 env 并刷新当前级别（运行期 A/B 与测试用）。
+inline debug_level refresh_debug_level_from_env() {
+    current_debug_level = debug_level_from_env();
+    return current_debug_level;
+}
+
+// debug_level 到 MES::print_type 的映射（T3）：RHI_TRACE 出口不再把级别压平成
+// MES::_log，而是按级别携带 error/warning/info 三种类型。none/all 走 _log 中性。
+inline MES::print_type to_print_type(debug_level level) {
+    switch (level) {
+        case debug_level::error:   return MES::_err;
+        case debug_level::warning: return MES::_war;
+        case debug_level::info:    return MES::_log;
+        case debug_level::verbose: return MES::_inf;
+        case debug_level::none:
+        case debug_level::all:
+        default: return MES::_log;
+    }
+}
 #endif
 
 // 判断是否应该输出指定级别的日志。
@@ -255,7 +295,8 @@ inline void reset_trace_stats() {
 #  define RHI_TRACE_IMPL(level, prefix, expr)                                \
       do {                                                                  \
           if (::rhi::debug::should_log(::rhi::debug::debug_level::level)) {  \
-              ::rhi::debug::trace_write(MES::_log, (prefix), (expr));        \
+              ::rhi::debug::trace_write(::rhi::debug::to_print_type(::rhi::debug::debug_level::level), \
+                                  (prefix), (expr));        \
           }                                                                 \
       } while (0)
 

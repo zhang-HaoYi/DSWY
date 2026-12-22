@@ -48,6 +48,8 @@ test_runner.h
 
 实现文件 `src/debug/test/test_runner.cpp` 引入五个框架与调试头（`test_runner.h`、`test_assertions.h`、`test_case.h`、`<debug/assert.hpp>`、`<debug/stacktrace.hpp>`）以及 `<algorithm>`、`<cctype>`、`<csetjmp>`、`<csignal>`、`<cstdlib>`、`<cstring>`、`<iostream>`、`<memory>`、`<regex>`、`<sstream>`；`_WIN32` 下再引入 `<windows.h>`。链接目标 `mylib_debug_test`。
 
+T6 ASAN 自拉起管道另由独立目标 `mylib_debug_test_asan`（源 `src/debug/test/asan/asan_pipeline.cpp`、头 `include/debug/test/asan_pipeline.hpp`）提供，仅 `MYLIB_ENABLE_ASAN=ON` 时构建，链接 `mylib_debug_test` 与 `mylib_communication`（`comm::ProcessPipe`）；`mylib_debug` 核心与 `mylib_debug_test` 均不新增 comm 依赖。
+
 ## 3. 类型定义
 
 ### 3.1 struct runner_config
@@ -57,6 +59,7 @@ test_runner.h
 | `filter` | `std::string` | 空 | 用例全名的通配符过滤，空表示不过滤 |
 | `list_tests` | `bool` | `false` | 只列出用例名不执行 |
 | `no_stacktrace` | `bool` | `false` | 关闭失败堆栈输出 |
+| `asan_test_target` | `std::string` | 空 | `ASAN-TEST-<测试项目>` 的项目名；空表示非 ASAN 子实例 |
 
 ## 4. API 参考
 
@@ -79,8 +82,9 @@ runner_config init(int* argc, char** argv);
 | `--debug_filter_msg=<pattern>` | 同上（旧参数名，见 §6） |
 | `--debug_list_tests` | `config.list_tests = true` |
 | `--debug_no_stacktrace` | `config.no_stacktrace = true` |
+| `ASAN-TEST-<测试项目>` | `config.asan_test_target = <测试项目>`（项目名非空才识别；从业务 `argv` 移除并透传给 ASAN 子实例） |
 
-处理流程（与实现一致）：从下标 1 起线性扫描 `argv`，逐个与四个前缀比对；命中就把值写进配置，未命中的参数写回 `argv` 的紧凑位置；最后 `*argc` 置为剩余个数。
+处理流程（与实现一致）：从下标 1 起线性扫描 `argv`，逐个与五个前缀比对；命中就把值写进配置，未命中的参数写回 `argv` 的紧凑位置；最后 `*argc` 置为剩余个数。`init` 同时缓存解析结果、自身项目名与透传参数，供 ASAN 父实例拉起钩子使用。
 
 ### 4.2 运行
 
@@ -98,6 +102,7 @@ int run_all_tests(const runner_config& config);
 
 处理流程（`run_all_tests(config)`，与实现一致）：
 
+0. 仅 `MYLIB_ASAN_ACTIVE` 启用态：若 `config.asan_test_target` 与 `init` 缓存值均为空（父实例）且已注册拉起钩子，则直接返回父实例 ASAN 管道结果，不再执行本地用例，详见 §5.6；收到指令的子实例与关闭态不进入本步。
 1. Windows 下 `SetUnhandledExceptionFilter(global_exception_filter)`，进程级兜底见 §5.4。
 2. `install_default_assert_handler()` 覆盖当前断言处理器。
 3. `set_stacktrace_enabled(!config.no_stacktrace)`。
@@ -199,6 +204,22 @@ int run_all_tests(const runner_config& config);
 
 > 💡 要在程序里按条件跑子集，自己填 `runner_config` 传给重载，不必走命令行，见 §7。
 
+### 5.6 ASAN 自拉起管道（T6）
+
+`MYLIB_ENABLE_ASAN` 是唯一入口（`cmake/Variables.cmake` 登记并全局下发 `MYLIB_ASAN_ACTIVE=1`；根 `CMakeLists.txt` 按编译器分别下发 MSVC `/fsanitize=address` 与 `/RTC1`、`/INCREMENTAL` 摘除，或 GCC/Clang `-fsanitize=address -fno-omit-frame-pointer`）。判定多配置感知，不再依赖 `CMAKE_BUILD_TYPE STREQUAL "Debug"`，因此 VS 多配置与 Ninja 单配置下开关均生效。
+
+按 C10 用户裁定，拉起自身复用库的 ipc 通讯分支 `communication/comm`（`comm::ProcessPipe` 三管道），不做裸 `CreateProcessW` 拼装。因 debug 引入 comm 构建依赖，ASAN 功能经独立 cmake 目标与 debug 核心分离：框架目标名核实为 `mylib_debug_test`（`src/debug/test/CMakeLists.txt`），ASAN 目标定名 `mylib_debug_test_asan`，仅在启用态构建；`mylib_debug` 核心与 `mylib_debug_test` 不新增 comm 依赖，关闭态链接集与现状一致。
+
+执行链路：
+
+1. `tests/CMakeLists.txt` 在启用态以 `WHOLE_ARCHIVE` 挂入 `mylib_debug_test_asan`，其静态初始化调用 `set_asan_launch_handler` 注册父实例钩子，并在 `init`/`run_all_tests` 既有 argv 通道上识别 `ASAN-TEST-<测试项目>`。既有测试 `main`（init + run_all_tests 骨架）零修改兼容。
+2. 子实例（收到指令）：走原逻辑跑真测试，`--debug_filter` 等既有参数行为不变。
+3. 父实例（未收到指令、启用态、钩子已注册）：经 `comm::ProcessPipe` 拉起自身可执行路径，透传原参数并追加 `ASAN-TEST-<自身测试项目>`；不执行本地用例。
+4. `ProcessPipe::read_output`/`read_error` 为消费型接口且读线程在子进程退出后冲刷管道，因此等待退出（有界超时）后留 50ms flush 窗口，再循环排空 stdout 与 stderr；stdout 转发到父进程标准输出；stderr 仅在未检出 ASAN 报告时透传，避免报告原文污染外层父实例判定。
+5. 解析 stderr 含 `ERROR: AddressSanitizer` 即判失败返回 1；未检出时按子实例退出码返回。超时同样返回 1，`pipe.stop()` 负责回收残留进程与句柄。
+
+开态注入验证：`tests/debug/test_asan_pipeline.cpp` 注册 `test_asan_pipeline`（两态：指令解析与报告检测单元测试），启用态另注册 `test_asan_pipeline_injected`（环境变量 `MYLIB_ASAN_PIPELINE_TEST_LIVE=1` 门控，避免普通运行递归自拉起）。该用例先以 `MYLIB_ASAN_TEST_INJECT_REPORT=0` 验证正常自拉起返回 0，再置 `1` 令子实例向 stderr 写一条 `ERROR: AddressSanitizer: injected report for pipeline test` 并以 1 退出，断言父实例检出并返回 1。此注入开关仅存在于 `mylib_debug_test_asan` 目标，关闭态不编译。
+
 ## 6. 旧版兼容接口
 
 `--debug_filter_msg=<pattern>` 是保留的旧参数名，效果与 `--debug_filter=` 相同，写入同一个 `config.filter` 字段。同时出现时，命令行里靠后的那个生效。新代码统一用 `--debug_filter=`。
@@ -252,3 +273,5 @@ int main(int argc, char** argv) {
 **POSIX 下测试段错误，为什么没有 `[  CRASHED ]`？** POSIX 分支没有信号拦截，进程直接终止，见 §5.4。当前要捕获得自己接信号，源码里 `sigsetjmp` 是留白的扩展点。
 
 **失败的堆栈怎么关？** `--debug_no_stacktrace`，或代码里设 `runner_config config; config.no_stacktrace = true;` 后传给重载。注意这只影响 `debug::test` 的失败堆栈字段，`debug::print_stack_trace` 等独立接口不受影响。
+
+**为什么 ASAN 启用态下运行一次测试会多一个子进程？** 启用态的无指令实例作为父实例，经 `comm::ProcessPipe` 拉起自身并传 `ASAN-TEST-<测试项目>`，由子实例跑真测试、父实例解析 stderr 的 AddressSanitizer 报告；`MYLIB_ENABLE_ASAN=OFF` 时无此行为，见 §5.6。

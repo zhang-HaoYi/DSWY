@@ -7,11 +7,13 @@ if(WIN32)
     set(PLATFORM_SOURCES
         stacktrace_win.cpp
         symbol_win.cpp
+        crash_context_win.cpp
     )
 else()
     set(PLATFORM_SOURCES
         stacktrace_posix.cpp
         symbol_posix.cpp
+        crash_context_posix.cpp
     )
 endif()
 
@@ -21,6 +23,7 @@ mylib_add_library(
         assert.cpp
         stacktrace.cpp
         symbol.cpp
+        crash_context.cpp
         ${PLATFORM_SOURCES}
     DEPENDS
         message

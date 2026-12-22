@@ -16,6 +16,7 @@
 //
 // 计数语义：
 //   · `note_gpu_fallback`          —— 记录一次「本可走 GPU、实际落到 CPU」的回退。
+//     T4：回退台账同时记录首次发生点栈（复用 debug::stack_trace），供「回退发生在哪」取证。
 //   · `note_gpu_resident_backward` —— 记录一次「GPU 常驻反向」尝试及其成败
 //     （`dag_trainer.cpp` 反向循环新块的唯一入口，Task 6 缺运行时证据的那条路径）。
 //
@@ -61,6 +62,7 @@ struct gpu_fallback_entry {
     std::string op;        ///< 算子类型（或框架层标签，如 "DAGTrainer"/"InferenceEngine"）
     std::string category;  ///< 回退类别（稳定字符串；去重键 = (op, category)）
     std::string detail;    ///< 该类首次出现时的具体消息（仅供打印，不参与去重键）
+    std::string stack;     ///< T4：首次发生点栈（复用 debug::stack_trace；不参与去重键）
     uint64_t    count = 0; ///< 该组合累计回退次数
 };
 
@@ -83,6 +85,9 @@ uint64_t gpu_fallback_total();
 
 // 台账快照（供断言/报告；按 (op, category) 字典序）
 std::vector<gpu_fallback_entry> gpu_fallback_snapshot();
+
+// T4：指定 (op, category) 的首次发生点栈（无记录返回空串）；供回退取证与测试断言。
+std::string gpu_fallback_stack(const char* op, const std::string& category);
 
 // ==============================================================================
 // GPU 常驻路径命中计数（DAGTrainer 反向新块）

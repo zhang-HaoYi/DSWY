@@ -49,6 +49,7 @@
 
 #include "rhi/force_register_all.h"
 #include "debug/test.hpp"
+#include "debug/env.hpp"
 
 #include "AI/neural_network/core/fp16.h"
 #include "AI/neural_network/compute/compute_context.h"
@@ -387,7 +388,7 @@ DEBUG_TEST_F(fp16_ops_fixture, pick_shader_native_axis_cpu) {
         DEBUG_EXPECT_TRUE(pd.source == h16);
     }
 
-    // ⑤ RHI_FP16_LEGACY_FP32=1（进程内赋值，模式同 gl_env_on 运行时开关）：
+    // ⑤ RHI_FP16_LEGACY_FP32=1（进程内赋值，模式同统一 env_on 运行时开关）：
     //    即使 native 非空 + 后端可用 ⇒ 强制回 _fp16（路线 B 分钟级回退）
     rhi::fp16_legacy_fp32 = true;
     rhi::g_gl_native_fp16_avail.store(true, std::memory_order_relaxed);
@@ -416,16 +417,16 @@ DEBUG_TEST_F(fp16_ops_fixture, pick_shader_native_axis_cpu) {
         DEBUG_EXPECT_TRUE(p32.source == g32);
     }
 
-    // ⑦ env 解析纯函数（进程启动读取逻辑本体）：fp16_env_on 值首字符 '1' 判真
+    // ⑦ env 解析纯函数（进程启动读取逻辑本体）：统一真值表 1/on/enable/true/yes
     {
         _putenv_s("RHI_FP16_ENV_PARSE_PROBE", "1");
-        DEBUG_EXPECT_TRUE(rhi::fp16_env_on("RHI_FP16_ENV_PARSE_PROBE"));
+        DEBUG_EXPECT_TRUE(mylib::debug::env_on("RHI_FP16_ENV_PARSE_PROBE"));
         _putenv_s("RHI_FP16_ENV_PARSE_PROBE", "0");
-        DEBUG_EXPECT_FALSE(rhi::fp16_env_on("RHI_FP16_ENV_PARSE_PROBE"));
-        _putenv_s("RHI_FP16_ENV_PARSE_PROBE", "10");  // 首字符 '1' 即真（同 gl_env_on 口径）
-        DEBUG_EXPECT_TRUE(rhi::fp16_env_on("RHI_FP16_ENV_PARSE_PROBE"));
+        DEBUG_EXPECT_FALSE(mylib::debug::env_on("RHI_FP16_ENV_PARSE_PROBE"));
+        _putenv_s("RHI_FP16_ENV_PARSE_PROBE", "10");  // 不再按首字符判真：10 不在统一真值表
+        DEBUG_EXPECT_FALSE(mylib::debug::env_on("RHI_FP16_ENV_PARSE_PROBE"));
         _putenv_s("RHI_FP16_ENV_PARSE_PROBE", "");    // MSVC CRT：空串 = 摘除变量
-        DEBUG_EXPECT_FALSE(rhi::fp16_env_on("RHI_FP16_ENV_PARSE_PROBE"));
+        DEBUG_EXPECT_FALSE(mylib::debug::env_on("RHI_FP16_ENV_PARSE_PROBE"));
     }
 
     std::cout << "[pick] native 轴/LEGACY 开关 6 象限 + env 解析断言完成（纯 CPU）" << std::endl;

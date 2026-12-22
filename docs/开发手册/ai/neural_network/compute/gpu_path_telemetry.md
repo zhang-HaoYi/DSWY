@@ -28,6 +28,7 @@ GPU 链路的安全策略是任一步失败就整体回退 CPU，但回退点原
 2. 抗日志洪泛：每 (算子, 类别) 首次以 `_war` 打印一条，之后静默累计；计数每越过 2 的幂再提示一条。
 3. 线程安全：内部单锁；站点标签用线程局部 RAII 作用域。
 4. 测试可读：`gpu_fallback_count*`、`gpu_resident_backward_*` 等计数用于断言“新路径被走到”与“回退到 CPU”的区分。
+5. 证据复用（T4）：每个 (算子, 类别) 首次出现时复用 `debug::stack_trace` 捕获一次发生点栈，随首次告警打印并存入 `gpu_fallback_entry.stack`；`gpu_fallback_stack(op, category)` 供取证与断言。后续计数不再捕获，热路径零额外栈开销。
 
 ## 2. 引入方式与依赖
 
@@ -40,6 +41,7 @@ GPU 链路的安全策略是任一步失败就整体回退 CPU，但回退点原
 | `<chrono>` `<cstdint>` `<map>` `<string>` `<vector>` | 标准库 | 计时、计数、分桶快照 |
 | `message/message.h` | 库内模块（实现文件） | `print(MES::_war/_err, ...)` 日志 |
 | `mylib_ai_neural_network` | 链接目标 | `src/AI/neural_network/CMakeLists.txt` 中的静态库目标 |
+| `debug/stacktrace.hpp` ＋ `mylib_debug` | 库内模块（实现文件） | T4 发生点栈捕获；AI 库 DEPENDS 已登记 `debug` |
 
 ## 3. 类型定义
 
@@ -313,3 +315,9 @@ int main() {
 - **取证桶收口后不再生成**：`bwd_oc_sync_<op->type()>` 为 Phase 0 临时取证桶（从未进 git HEAD）；随 G2 把 sync 迁出旧通道后不再产生（M1 实测 `bwd_oc_sync_detect_head` 463.8ms A 轨 = 旧通道窗口 70.5%，提前 sync 100% 白传）；`bwd_old_channel` 键**位置不动**，P1-A 后仅装 run-fail 回退型残留，生产趋 0。
 - **新拆批站点**：`split_bwd_cpu_sync`（sync 前关批，仅 CPU 回退路径触发）；配套 `end_batch_for_cpu_b` 观测面口径不变。
 - 语义变更详情见 `training/dag_trainer.md` §5.3 反向三路径与 §9。
+
+## 10. 变更记录（2026-12-21 · T4 证据复用）
+
+- **回退台账补发生点栈**：`gpu_fallback_entry` 新增 `stack` 字段（首次发生点，复用 `debug::stack_trace::to_string()`）；首次告警多带一项 `发生点栈=`，后续 2 的幂次提示不变。去重键仍为 (op, category)，计数与快照既有字段零变化。
+- **新接口**：`std::string gpu_fallback_stack(const char* op, const std::string& category)`，无记录返回空串；供回退取证与测试断言。
+- **验收**：`tests/debug/test_joint_debug_layer.cpp` 断言回退记录含栈帧（与 RHI 分配点栈、profile 产出同用例）。

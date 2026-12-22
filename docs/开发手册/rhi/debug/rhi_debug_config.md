@@ -26,7 +26,7 @@ rhi 调试层的头分两层（R0 修复审查轮实验裁定，方案 §4）：
 | **重头** | `profiler.h`、`statistics.h`、`frame_history.h`、`debug_device.h`、`debug_resource.h`、`debug_layer.h`、`resource_viewer.h`、`buffer_inspector.h`、`texture_preview.h`、`gpu_timer.h`、`metrics_timer.h` | **整头包裹**（R1b 落地） |
 | 例外 | `perf_timeline.h` | **不包裹**，由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约；被 `dx12_perf_timeline.h`、`dx12_backend_register.cpp`、`profile_layer.cpp` 真实包含，叠加包裹会在 `MYLIB_PERF_TIMELINE=1 && RHI_DEBUG_ENABLE=0` 时把其 `#if` 段打残成 C2039） |
 
-宏层只允许三类依赖：标准库 + `../../message/print.hpp` + 中立头 `../../mylib/debug_profile.h`。
+宏层允许四类依赖：标准库 + `../../message/print.hpp` + 中立头 `../../mylib/debug_profile.h` + 零依赖纯头 `../../debug/env.hpp`（T3 统一 env 解析，仅开启态包含）。
 **不含任何 `AI/` 头**（C1），`RHI_DEBUG_ENABLE` 也不由 AI 头派生。
 
 ## 2. 引入方式与依赖
@@ -38,7 +38,7 @@ rhi 调试层的头分两层（R0 修复审查轮实验裁定，方案 §4）：
 | 构型 | 拉入的 include |
 |---|---|
 | `RHI_DEBUG_ENABLE=0` | `../../mylib/debug_profile.h`（中立头，零依赖）+ 标准头 —— **不拉 `print.hpp`** |
-| `RHI_DEBUG_ENABLE=1` | 上者 + `<atomic>` `<chrono>` `<cstdint>` `<sstream>` `<string>` `<string_view>` + `../../message/print.hpp`（R4 起开启态多拉三个标准头：`<atomic>`/`<chrono>`/`<cstdint>`） |
+| `RHI_DEBUG_ENABLE=1` | 上者 + `<atomic>` `<chrono>` `<cstdint>` `<sstream>` `<string>` `<string_view>` + `../../debug/env.hpp` + `../../message/print.hpp`（T3 起多拉统一 env 纯头；R4 起多拉三个标准头：`<atomic>`/`<chrono>`/`<cstdint>`） |
 
 ## 3. 缺省派生链
 
@@ -75,6 +75,24 @@ include/rhi/debug/rhi_debug_config.h
 | `debug_level get_debug_level()` | 无 | `debug_level` | |
 | `bool is_debug_enabled()` | 无 | `bool` | 开启态恒 `true`、关闭态恒 `false` |
 | `void trace_write(MES::print_type, std::string_view, std::string_view)` | — | `void` | 仅开启态存在；一次分配落地 |
+| `debug_level debug_level_from_env()` | 无 | `debug_level` | 仅开启态；读 `MYLIB_DEBUG_LOG_LEVEL`，非法值回退 info |
+| `debug_level refresh_debug_level_from_env()` | 无 | `debug_level` | 仅开启态；重读 env 并刷新当前级别 |
+| `MES::print_type to_print_type(debug_level)` | level | `MES::print_type` | 仅开启态；RHI_TRACE 出口按级别选类型 |
+
+### 4.1 级别映射表（T3）
+
+`RHI_TRACE` 出口不再把级别压平成 `MES::_log`，而是经 `to_print_type` 按级别携带类型：
+
+| `debug_level` | `MES::print_type` | 说明 |
+|---|---|---|
+| `none` | `_log` | 中性映射，级别门先拦掉，不进 trace_write |
+| `error` | `_err` | 错误 |
+| `warning` | `_war` | 警告 |
+| `info` | `_log` | 信息（旧实现的唯一出口） |
+| `verbose` | `_inf` | 详细跟踪 |
+| `all` | `_log` | 中性映射，verbose 门已先放行 |
+
+`MYLIB_DEBUG_LOG_LEVEL` 在静态初始化期由 `debug_level_from_env()` 求值一次；运行期切换显式调用 `refresh_debug_level_from_env()`。解析走 [debug/env.md](../../debug/env.md) 的 `env_canonical`，真值表不另立一套。
 
 宏：`RHI_TRACE(level, expr)`、`RHI_DEBUG_LOG/WARN/INFO/VERBOSE/ERROR`、
 `RHI_DEBUG_API_CALL(api_name)`、`RHI_DEBUG_RESOURCE_CREATE/DESTROY`。
@@ -162,6 +180,9 @@ E0/E1 **两态都编不过**（C2065 `verbose`、C3861 `RHI_TRACE`）。
 编译期 `#error`，这是 T2 刻意封死的覆盖口（原 `#ifndef` 允许覆盖，会造成
 与 `MYLIB_DEBUG_PROFILE` 的取值分叉）。开态请走统一入口 `-DMYLIB_DEBUG_LAYER=ON`
 （`cmake/Variables.cmake`），全部旁路开关见[统一映射表](README.md)。
+
+**`MYLIB_DEBUG_LOG_LEVEL` 怎么生效？**  
+仅开启态消费：进程启动读一次 none/error/warning/info/verbose/all，非法值回退 info；运行期用 `refresh_debug_level_from_env()` 重读。关闭态无输出路径，不解析该 env。
 
 **为什么关闭态不拉 `print.hpp`？**  
 `print.hpp` 拖进 `<mutex>/<thread>/<filesystem>/<chrono>/<map>/<sstream>/<fstream>`，

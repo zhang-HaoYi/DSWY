@@ -2,6 +2,7 @@
 
 #include "../resources.h"
 #include "../types.h"
+#include "../../debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
 #include "dx12_utils.h"
 #include "dx12_resources.h"
 #include "dx12_pipeline.h"
@@ -33,11 +34,7 @@ namespace directx12 {
     // 语义等价性：UAV 屏障只需严格位于「写者 dispatch 之后、读者 dispatch 之前」；
     // flush 点全部选在下一次资源访问（dispatch/draw/copy/transition/clear/end…）之前，
     // 段内相对顺序不变，GL 后端不受影响。
-    inline bool rhi_dx12_env_on(const char* name) {
-        const char* v = std::getenv(name);
-        return v && v[0] == '1';
-    }
-    inline bool dx12_batch_uav_barriers = !rhi_dx12_env_on("RHI_DX12_LEGACY_PER_BARRIERS");
+    inline bool dx12_batch_uav_barriers = !mylib::debug::env_on("RHI_DX12_LEGACY_PER_BARRIERS");
 
     class dx12_command_buffer : public command_buffer {
     public:

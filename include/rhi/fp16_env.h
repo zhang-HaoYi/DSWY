@@ -2,7 +2,7 @@
 //
 // 职责（方案 §8.2 / §10 P6 / 交接 §5 T6）：
 // - RHI_FP16_LEGACY_FP32 回退开关：进程启动读 env=1 即开（模式同
-//   opengl/gl_command.h:23-32 gl_env_on）；开关开 ⇒ AI 着色器选择层绝不选
+//   统一 env 原语 mylib::debug::env_on）；开关开 ⇒ AI 着色器选择层绝不选
 //   路线 B 原生 half 变体（强制回路线 A `_fp16` 变体 = fp32 计算 + fp16 存储）。
 //   与 TrainConfig::autocast 正交（autocast=0 本就不进变体）。用于路线 B 上线后
 //   真机故障的分钟级回退。
@@ -26,19 +26,14 @@
 
 #include <atomic>
 #include <cstdlib>
+#include "../debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
 #include <string>
 
 namespace rhi {
 
-// env 读取（模式同 opengl/gl_command.h:23-32 gl_env_on）
-inline bool fp16_env_on(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1';
-}
-
 // RHI_FP16_LEGACY_FP32：进程启动读 env；也可运行时直接赋值（诊断/A-B/单测，
 // 模式同 gl_dispatch_debug_log 等 V1/V2/V3 开关）。
-inline bool fp16_legacy_fp32 = fp16_env_on("RHI_FP16_LEGACY_FP32");
+inline bool fp16_legacy_fp32 = mylib::debug::env_on("RHI_FP16_LEGACY_FP32");
 
 // name 标记：name 含 "_fp16_native" ⇒ 该变体走路线 B
 // （DX12=DXC cs_6_2 -enable-16bit-types；GL=原生 half 扩展变体，R2 接线）

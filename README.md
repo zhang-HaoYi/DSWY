@@ -3,7 +3,7 @@
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
 **版本**: 1.14.35（权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，与 `include/version.hpp` 已统一）
-**更新日期**: 2026-12-21（最新 Unreleased 条目；版本未升号）
+**更新日期**: 2026-12-22（最新 Unreleased 条目；版本未升号）
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 

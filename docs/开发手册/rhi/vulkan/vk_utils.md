@@ -102,7 +102,7 @@ immediate 拷贝的临时 host 缓冲（`buffer/memory/size`），由 `vk_create
 |---|---|
 | `vk_validation_requested()` | 请求判定：`MYLIB_RHI_VK_VALIDATION=1/on/enable/true` 强制开；`0/off/disable/false` 强制关；未设置 → debug 默认开、Release 默认关 |
 | `vk_validation_error_count()/warning_count()/info_count()/reset_counters()` | 进程级计数（门禁断言口径） |
-| `vk_env_get/vk_env_set` | 环境变量读写薄封装（跨平台） |
+| `mylib::debug::env_on` / `vk_env_set` | 读统一走 debug/env.hpp 的原始值重载，写保留薄封装（跨平台） |
 | `vk_ensure_layer_search_path()` | VK_LAYER_PATH best-effort 注入（见上「不硬编码」） |
 | `vk_validation_layer_satisfied(layers, missing)` | 纯判定：枚举结果含 `VK_LAYER_KHRONOS_validation`？（可单测） |
 | `vk_validation_layer_available(missing)` | 真实枚举 + 判定（枚举失败按不满足处理） |

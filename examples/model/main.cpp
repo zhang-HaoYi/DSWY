@@ -3,7 +3,7 @@
 // （一次性通道，成功 0、参数错误 2，文本直写控制台——TUI 未激活）。
 //
 // C14 调试层全关（用户裁定）：本入口不声明 MYLIB_V3_PROFILE_DECLARE_LAYER 静态实例、
-// 不调用 rhi::debug::enable_debug_layer()、不定义任何强制开宏——Release 构型下
+// 不调用 rhi::debug::debug_layer::enable()、不定义任何强制开宏——Release 构型下
 // V3 profile 层 / RHI 调试层 / DX12 原生调试层 / Vulkan validation 四层全关。
 
 #include "cli/command_parser.h"

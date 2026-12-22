@@ -70,7 +70,7 @@ include/rhi/debug/rhi_debug_config.h
 
 ## 4 旁路开关统一映射表
 
-全部绕过统一入口的开关登记于此（登记制：新增旁路必须同轮补行）。层级分四类：cmake option（配置期）、编译宏（预处理期）、实例成员（运行期、逐对象）、环境变量（进程启动读取，均为无 `MYLIB` 前缀的 `RHI_*` 旁路）。
+全部绕过统一入口的开关登记于此（登记制：新增旁路必须同轮补行）。层级分四类：cmake option（配置期）、编译宏（预处理期）、实例成员（运行期、逐对象）、环境变量（进程启动读取；`RHI_*` 旁路无 `MYLIB` 前缀，`MYLIB_DEBUG_LOG_LEVEL` 为 T3 新增的统一运行期级别通道）。
 
 | 开关 | 层级 | 缺省 | 生效方式 | 定义点 / 代码位置 |
 |---|---|---|---|---|
@@ -92,13 +92,14 @@ include/rhi/debug/rhi_debug_config.h
 | `RHI_DESC_CACHE_NO_BUCKET_COMPARE` | 环境变量 | 关 | `=1` 跳过桶内完整键二次比对（反证臂） | `include/rhi/compute_shader.h` |
 | `DEBUG_BUILD_TESTING` | cmake option | `OFF` | `-DDEBUG_BUILD_TESTING=ON` 构建 `mylib_debug_test` 框架组件（定义点 T2 上移） | `cmake/Variables.cmake`，消费 `src/debug/CMakeLists.txt` |
 | `MYLIB_ENABLE_ASAN` | cmake option | `OFF` | ASAN 管道链路，T6 接线 | `cmake/Variables.cmake`，消费根 `CMakeLists.txt` |
+| `MYLIB_DEBUG_LOG_LEVEL` | 环境变量（T3 新增） | 开态 `info` / 关态 `error` | 进程启动读一次；取值 none/error/warning/info/verbose/all，非法值回退缺省；运行期可用 `refresh_debug_level_from_env()` 重新求值 | `include/rhi/debug/rhi_debug_config.h`，解析走 [debug/env.md](../../debug/env.md) |
 
 ## 5 易错点
 
 - 外部 `-DRHI_DEBUG_ENABLE=0` 或 `=1` 现在是**编译期错误**，不是覆盖：报错文本会提示改走 `-DMYLIB_DEBUG_LAYER=ON`。旧脚本里的这条 -D 必须删除。
 - Debug 构型缺省就是开态（`_DEBUG ⇒ MYLIB_V3_PROFILE=1`）：验证「关态」要在 Release 配型且入口 `OFF`，验证「开态差异」要在 Release 配型且入口 `ON`；Debug 下两态同值，测不出差异。
 - 目标级私带宏（`COMPILE_DEFS MYLIB_V3_PROFILE=1`）已被 C3 禁止并全部移除：探针（`t10_pose_prof`、`train_profile_probe`）与镜像测试（`test_v3_train_profile`）的开态取证必须先配置入口再定向构建，否则拿到的是构型缺省态。
-- 环境变量旁路是进程启动时读一次：先设 `RHI_GL_*=1` 再启动进程，运行中改环境变量无效（实例成员可运行期赋值，两者通道不同）。
+- 环境变量旁路是进程启动时读一次：先设 `RHI_GL_*=1` 再启动进程，运行中改环境变量无效（实例成员可运行期赋值，两者通道不同）。`MYLIB_DEBUG_LOG_LEVEL` 在静态初始化期求值；需要运行期切换时显式调用 `refresh_debug_level_from_env()`。
 - 入口 `ON` 与手动旋钮 `MYLIB_DEBUG_PROFILE_FORCE=0` 同时存在时以入口（外部 -D）为准，强制关被压过：二选一，不要混用。
 
 ## 6 分册索引

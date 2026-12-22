@@ -8,8 +8,6 @@ tests/release/
 #old
 old/
 
-# 诊断参考资料（非库文件：探针源码副本、构建产物、反汇编/日志快照，不入库）
-/include/debug/diag后期增强参考/
 
 # IDE files
 .vscode/

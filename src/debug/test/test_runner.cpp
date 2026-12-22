@@ -172,7 +172,32 @@ void run_test_with_signal(test_case* tc, test_result& result) {
 
 #endif
 
+// ── ASAN 自拉起管道状态（仅 MYLIB_ASAN_ACTIVE 启用态消费） ──
+// 供父实例拉起钩子取用：init() 保存解析后的配置、透传参数与自身项目名。
+runner_config g_init_config;
+std::vector<std::string> g_asan_child_args;
+std::string g_asan_project_name;
+asan_launch_handler g_asan_launch_handler = nullptr;
+
+std::string project_name_from_path(const char* path) {
+    if (!path || path[0] == '\0') {
+        return "test";
+    }
+    const std::string raw(path);
+    std::size_t slash = raw.find_last_of("/\\");
+    std::string name = (slash == std::string::npos) ? raw : raw.substr(slash + 1);
+    const std::size_t dot = name.find_last_of('.');
+    if (dot != std::string::npos && dot > 0) {
+        name = name.substr(0, dot);
+    }
+    return name.empty() ? "test" : name;
+}
+
 } // anonymous namespace
+
+void set_asan_launch_handler(asan_launch_handler handler) {
+    g_asan_launch_handler = handler;
+}
 
 // ── 命令行解析 ──
 runner_config init(int* argc, char** argv) {
@@ -181,7 +206,11 @@ runner_config init(int* argc, char** argv) {
         return config;
     }
 
+    g_asan_project_name = project_name_from_path(argv[0]);
+    g_asan_child_args.clear();
+
     int write = 1;
+    const std::size_t asan_prefix_len = std::strlen(kAsanTestDirectivePrefix);
     for (int read = 1; read < *argc; ++read) {
         const char* arg = argv[read];
         const char* prefix_filter = "--debug_filter=";
@@ -189,30 +218,55 @@ runner_config init(int* argc, char** argv) {
 
         if (std::strncmp(arg, prefix_filter, std::strlen(prefix_filter)) == 0) {
             config.filter = arg + std::strlen(prefix_filter);
+            g_asan_child_args.emplace_back(arg);
         } else if (std::strncmp(arg, prefix_msg_filter,
                                 std::strlen(prefix_msg_filter)) == 0) {
             // 保留兼容旧参数名（不强制要求）
             config.filter = arg + std::strlen(prefix_msg_filter);
+            g_asan_child_args.emplace_back(arg);
         } else if (std::strcmp(arg, "--debug_list_tests") == 0) {
             config.list_tests = true;
+            g_asan_child_args.emplace_back(arg);
         } else if (std::strcmp(arg, "--debug_no_stacktrace") == 0) {
             config.no_stacktrace = true;
+            g_asan_child_args.emplace_back(arg);
+        } else if (std::strncmp(arg, kAsanTestDirectivePrefix, asan_prefix_len) == 0 &&
+                   arg[asan_prefix_len] != '\0') {
+            // ASAN-TEST-<测试项目>：子实例标记，从业务 argv 中移除并透传给子进程
+            config.asan_test_target = arg + asan_prefix_len;
         } else {
-            // 未识别参数保留
+            // 未识别参数保留，并透传给 ASAN 子实例
             argv[write++] = argv[read];
+            g_asan_child_args.emplace_back(arg);
         }
     }
 
     *argc = write;
+    g_init_config = config;
     return config;
 }
 
 // ── 运行所有测试 ──
 int run_all_tests() {
-    return run_all_tests(runner_config{});
+    // 既有 main 常调用无参重载；只透传 ASAN 指令字段，其余过滤/堆栈语义保持现状。
+    runner_config config;
+    config.asan_test_target = g_init_config.asan_test_target;
+    return run_all_tests(config);
 }
 
 int run_all_tests(const runner_config& config) {
+#ifdef MYLIB_ASAN_ACTIVE
+    // ASAN 启用态：未收到 ASAN-TEST-<测试项目> 指令的实例作为父实例，
+    // 经独立目标 mylib_debug_test_asan 注册的钩子拉起自身并解析子进程 stderr；
+    // 收到指令的子实例走原有测试执行逻辑。关闭态本段完全不编译。
+    const bool asan_child = !config.asan_test_target.empty() ||
+                            !g_init_config.asan_test_target.empty();
+    if (!asan_child && g_asan_launch_handler != nullptr) {
+        const std::string project = g_asan_project_name.empty() ? "test" : g_asan_project_name;
+        return g_asan_launch_handler(project, g_asan_child_args);
+    }
+#endif
+
     // 注册全局未处理异常过滤器（Windows）
 #ifdef _WIN32
     SetUnhandledExceptionFilter(global_exception_filter);

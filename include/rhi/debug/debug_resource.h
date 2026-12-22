@@ -27,9 +27,13 @@
 #include "../resources.h"
 #include "../descriptor_set.h"
 #include <unordered_set>
+#include <unordered_map>
 #include <sstream>
 #include <mutex>
 #include <memory>
+
+// T4：泄漏报告复用 debug 主分支的调用栈证据（本头整段仅在开态参与编译）。
+#include "debug/stacktrace.hpp"
 
 namespace rhi {
 namespace debug {
@@ -49,6 +53,10 @@ public:
         oss << type << "_" << ptr;
         std::string key = oss.str();
         allocated_resources.insert(key);
+        // T4：在注册点（分配点）捕获一次调用栈，泄漏报告据此给出「谁分配的」证据。
+        // 符号解析放在捕获时而非退出期，避免退出期析构里再做符号解析。
+        ::debug::stack_trace trace(2);
+        allocation_stacks_[key] = trace.to_string();
         
 #if RHI_DEBUG_ENABLE
         if (should_log(debug_level::verbose)) {
@@ -68,6 +76,7 @@ public:
         auto it = allocated_resources.find(key);
         if (it != allocated_resources.end()) {
             allocated_resources.erase(it);
+            allocation_stacks_.erase(key);
             
 #if RHI_DEBUG_ENABLE
             if (should_log(debug_level::verbose)) {
@@ -101,11 +110,27 @@ public:
                               "... 还有 " + std::to_string(allocated_resources.size() - 10) + " 个未显示");
                     break;
                 }
-                RHI_TRACE(error, "  - " + resource);
+                // T4：泄漏条目附带分配点栈（复用 debug::stack_trace）。
+                RHI_TRACE(error, "  - " + resource + " 分配点栈:");
+                const auto stack_it = allocation_stacks_.find(resource);
+                if (stack_it != allocation_stacks_.end() && !stack_it->second.empty()) {
+                    RHI_TRACE(error, stack_it->second);
+                } else {
+                    RHI_TRACE(error, "    <无分配点栈>");
+                }
             }
         } else {
             RHI_DEBUG_INFO("所有资源已正确释放，无内存泄漏");
         }
+    }
+
+    // T4：返回指定资源的分配点栈（未注册或无可证据返回空串），供泄漏取证与测试断言。
+    std::string allocation_stack_of(const std::string& type, void* ptr) {
+        std::lock_guard<std::mutex> lock(tracker_mutex);
+        std::ostringstream oss;
+        oss << type << "_" << ptr;
+        const auto it = allocation_stacks_.find(oss.str());
+        return (it == allocation_stacks_.end()) ? std::string() : it->second;
     }
 
     // 获取资源统计信息
@@ -144,6 +169,7 @@ public:
     void clear() {
         std::lock_guard<std::mutex> lock(tracker_mutex);
         allocated_resources.clear();
+        allocation_stacks_.clear();
         RHI_DEBUG_INFO("资源追踪记录已清空");
     }
 
@@ -157,6 +183,7 @@ private:
     resource_tracker& operator=(const resource_tracker&) = delete;
 
     std::unordered_set<std::string> allocated_resources;
+    std::unordered_map<std::string, std::string> allocation_stacks_;  // T4：资源键 -> 分配点栈
     std::mutex tracker_mutex;
 };
 

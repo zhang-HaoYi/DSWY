@@ -315,7 +315,7 @@
 
 | API | 参数 | 返回 | 说明 |
 |---|---|---|---|
-| `bool rhi_dx12_env_on(const char* name)` | name: const char* | `bool` | ==================== V6 UAV 屏障聚合开关（进程级，默认开） ==================== 开：同录制段内多次 uav_barrier 聚合去重，flush 时一次 ResourceBarrier(N) 发射 |
+| `mylib::debug::env_on(name)` | name: const char* | `bool` | 统一 env 解析（旧 rhi_dx12_env_on 已收敛，见 debug/env.md） | ==================== V6 UAV 屏障聚合开关（进程级，默认开） ==================== 开：同录制段内多次 uav_barrier 聚合去重，flush 时一次 ResourceBarrier(N) 发射 |
 
 ## 5. 行为详解
 

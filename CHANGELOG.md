@@ -3,9 +3,71 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
-**更新日期**: 2026-12-21（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
+**更新日期**: 2026-12-22（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+
+## [Unreleased] - 2026-12-22（debug 联合调试层与 diag 融合：T1–T6 全部完成 + A 段最终质量轮通过）
+
+> 方案 `docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md`，路线 A 段（路线 1）串行 T1→T6，六个任务各自实现轮+质量轮全部通过，A 段最终质量轮（全量编译 + 全量 CTest + 跨模块对比）通过。版本未升号（仍 1.14.35）。基线 HEAD=8837e8f0（用户并行会话持续落盘，以实测为准）。按 C1 白名单提交 debug 专项路径，未触碰用户 T13/T14、灵枢、shader 等在途改动。
+
+### ✨ Added
+- **feat(debug) · T1 包袱清理**：`m_frames`→尾下划线、9 个大驼峰自由函数蛇形化、`s_`→`g_` 全局、`_debug_*`→全大写宏；补 `tests/debug/` 层级与 `test_debug` 聚合目标，assert/stacktrace/symbol 新测试绿；蛇形类名按 STANDARDS §1.4 容忍不动。
+- **feat(debug) · T2 开关聚合**：封死 `include/rhi/debug/rhi_debug_config.h` 的 `#ifndef RHI_DEBUG_ENABLE` 覆盖口（改 `#error` 提示走统一入口），`cmake/Variables.cmake` 新增唯一入口 `MYLIB_DEBUG_LAYER`，移除 3 处目标级 `COMPILE_DEFS`（ODR 混态清零），旁路开关映射表入手册。
+- **feat(debug) · T3 输出原语统一**：新增 `include/debug/env.hpp`（`mylib::debug::env_on` 统一真值表，6 份解析器收敛）与 `include/debug/exit_io.hpp`（退出期共享原语，3 处安全写收编）；新增 `MYLIB_DEBUG_LOG_LEVEL` 运行期级别映射与测试，退出期产物 schema 零变化。
+- **feat(rhi/nn) · T4 证据复用与不变量**：`resource_tracker`/`gpu_path_telemetry` 补分配点/发生点栈（复用 `debug::stacktrace`）；新增 `tests/debug/test_joint_debug_layer.cpp`（CTest #384）三宏相等 `static_assert` + 运行期 `DEBUG_EXPECT_EQ` 双重钉住两层同开不变量；修正过期 API 名 `enable_debug_layer`→`debug_layer::enable`。
+- **feat(debug) · T6 ASAN 自拉起管道**：`MYLIB_ENABLE_ASAN` 改多配置感知单一入口并全局下发 `MYLIB_ASAN_ACTIVE`；测试框架 `init()`/`run_all_tests()` 新增 `ASAN-TEST-<项目>` argv 指令（既有 main 零适配）；父实例经 `comm::ProcessPipe` 三管道拉起自身并解析子进程 stderr 的 ASAN 报告，注入故障可检出。独立 cmake 目标 `mylib_debug_test_asan`（核心 `mylib_debug` comm_ref=0），仅 ON 态构建。
+
+### 🔧 Changed
+- **docs(debug) · diag 融合与手册同步（T5）**：崩溃语境诊断能力（VEH 现场报告、可选符号服务器、POSIX 留白）吸收进 debug 模块，13 份日志结论沉淀入 CHANGELOG 与手册；`docs/开发手册/debug/{README,debug,env,exit_io,crash_context}.md`、`docs/开发手册/debug/test/test_runner.md` 与 rhi/debug 手册同轮同步。
+
+### 🗑 Removed
+- **chore(debug) · diag 参考目录清退**：`include/debug/diag后期增强参考/`（109 项 243.6MB、git 零跟踪）结论落盘后删除，`.gitignore` 两行回收（详见 2026-12-21 T5 条目）。
+
+### 📊 验证（A 段最终质量轮，独立子代理，2026-12-22）
+- 全量编译：`build`(OFF/Release)、`build/t3-on`(DEBUG_LAYER=ON)、`build/t6-asan`(ASAN=ON) 三树 test_debug/test_rhi/examples/profile/ASAN 独立目标/test_asan_pipeline 均 exit 0；`mylib_communication.lib` 三树构建成功，debug/rhi/neural-network/comm 共存无编译链接冲突。
+- 全量 CTest（`-E "comprehensive|test_thread_pool_dispatch" -j 8`）：OFF 388 总 268 通过（69%）、t3-on 388 总 41 通过、t6-asan 389 总 39 通过；失败逐类归因=Not Run（未构建目标）+ 既有基线红（test_rhi_dx12 X3000 (3,34)/(3,37)、test_ai 15 目标等）+ 配置 artifact（t6-asan Release `/DNDEBUG` 下 `test_debug_test_sample` 死亡测试），T1–T6 触碰面零失败、无跨模块回归信号。
+- #385/#386/#387 独立现跑：#385 ASAN ON + DEBUG_LAYER=ON 复现 120s Timeout（T5 已挂账根因，非 T6 回归）；DEBUG_LAYER=OFF 绿 0.36s。#386 3/3 cases 全绿，#387 注入用例 Passed（clean_rc=0/injected_rc=1）。
+- C2/C3/C5/C10 抽查在 HEAD 8837e8f0 成立：三宏相等断言、ODR grep 仅 3 处注释、diag 目录不存在且 git ls-files=0、`mylib_debug`/`mylib_debug_test` comm_ref=0 而 `mylib_debug_test_asan` comm_ref=2。
+- GCC/Clang 分支：`g++ -fsanitize=address -fno-omit-frame-pointer -c` 最小 TU 编译 exit 0（选项被接受）；完整链接因本机 MinGW 缺 `libasan`（cannot find -lasan）未成，全量 TU 仍受 MinGW `__try` 不兼容限制（T6 已提交理由）。
+- 临时构建树 `build/t3-on`、`build/t6-asan` 用户裁定删除；全程只读验收、零暂存、未 add/commit/还原。
+
+### ⚠️ 挂账（非阻断）
+- **#385 ASAN ON 态 test_joint_debug_layer heap-use-after-free + 父实例判活超时**（wait 上界 600s > CTest 60s）：根因链 T5 已挂账（退出期 `compute_context` 静态析构→`compute_shader_dispatcher::shutdown` 悬垂），非 T6 回归；OFF 态绿。
+- **test_rhi_dx12 X3000 (3,34)/(3,37)**：既有基线红，CHANGELOG 留档不修。用户裁定原话：「dx12报错应该是glsl到hsls的转换器吧？挂账即可。」——按用户裁定挂账（疑 GLSL→HLSL 转换器所致），不计本任务回归。
+- test_ai 15 目标既有基线红（C2664 aligned_allocator / LNK2001 register_backend / C2872 debug 歧义）；test_thread_pool_dispatch Timeout、comprehensive 900s 压测（均已 -E）。
+- GL/VK RHI_TRACE 插桩缺口（方案 P4，DX12 为当前主取证路径，本轮不补齐，旁路开关已纳入统一映射表）。
+- Ninja 单配置 ASAN ON 未实测（环境无 ninja）；GCC/Clang 完整链接 ASAN 未成（本机 MinGW 缺 libasan，编译选项已验证）。
+- 显式跨配置差分用例、`RHI_TRACE` 端到端 print_type 断言（台账 accessor + 产出文件 + 栈帧断言已覆盖，非端到端）、POSIX 崩溃分支运行时验证（Windows 开发环境，§4.1 理由已披露）未做。
+
+## [Unreleased] - 2026-12-21（T5 · debug-diag-fusion：崩溃语境吸收与 diag 参考目录清退）
+
+> 方案 `docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md` 的 T5（路线 A 段串行，T1-T4 质量轮已过），基线 HEAD=8837e8f0。C5 次序：先完成能力吸收与结论沉淀，再删除参考目录，最后回收 .gitignore 两行。版本未升号（仍 1.14.35）。
+
+### ✨ Added
+- **feat(debug) · 进程内崩溃语境报告 API**：新增 `include/debug/crash_context.hpp` 与 `src/debug/crash_context.cpp`、`crash_context_win.cpp`、`crash_context_posix.cpp`。Windows 侧 VEH 报告 AV 读/写/DEP 类型、故障地址及 `VirtualQueryEx` 页状态、故障模块加 RVA、Rip/Rsp/Rbp；栈证据复用 `debug::stack_trace` 并经 `debug::symbol` 解析行号；返回 `EXCEPTION_CONTINUE_SEARCH` 不吞异常。`build_crash_report` 为 VEH 与单测共用入口，`capture_synthetic` 提供无崩溃字段断言通道。
+- **feat(debug) · 栈内存启发式兜底扫描**：`scan_stack_memory` 从合法 Rsp 读取候选返回地址并挑出落在可执行页的值，仅当常规栈回溯无帧时启用，上限 24 条；非 Windows 返回空串。
+- **docs(debug) · 13 份诊断日志结论沉淀**：结论写入 `docs/开发手册/debug/crash_context.md` 第 7 节，只记因果与验证事实，不搬运日志正文、反汇编、PDB、dll 或可执行文件等产物本体。逐份结论：① run1_fix.log 外部取证仅见系统 DLL 浅栈，非库内根因；② run2_fix.log 复跑同址浅栈，确认第一份不可作根因证据；③ run3_nodbg.log 完整 bench real/latency 两档 V1/V2 均完成，常规基准不崩；④ run4_fix.log 外部取证栈多为未知地址、符号不足；⑤ run5_fix.log 进程内取证见故障地址 0x8 与 C 运行库退出期函数表执行链，首次指向静态析构；⑥ probe_direct.log 直连 60 次全成功、退出期 AV，栈锁定 binding_state 哈希查找至 dispatcher::shutdown 至 compute_context 析构链；⑦ probe_bench.log 完整场景复现同一退出期链，带行号栈定位到启动退出文件；⑧ probe_v1only.log 只跑 V1 正常收尾，排除 V1；⑨ probe_warmup.log 十次 V2 预热全成功，排除预热；⑩ probe_shutdown.log 退出前显式 `compute_context::shutdown()` 后进程正常退出、无 AV，修复有效；⑪ probe_v2only.log 只跑 V2 real/latency 均完成，V2 推理本身不崩；⑫ probe_directmt.log 多线程直连 40 次全成功，排除并发预测；⑬ probe_direct_min.log 单帧直连仍复现同一退出期 AV，证明与帧数无关。根因=退出期静态析构 compute_context 到 compute_shader_dispatcher::shutdown 悬垂；显式 shutdown 修复验证有效；V2 推理本身不崩。
+
+### 🔧 Changed
+- **feat(debug) · 符号服务器可选机制**：`CrashSymbolOptions::enable_symbol_server` 缺省 false，无网环境零阻断不触网；显式开启时组装 `srv*缓存*https://msdl.microsoft.com/download/symbols`，设置 `SYMOPT_LOAD_LINES` 等选项，调用 `SymInitialize` 后 `SymRefreshModuleList`。
+- **feat(debug) · POSIX 两处留白补全**：`sigaction` 拦截 SIGSEGV/SIGBUS/SIGFPE/SIGILL/SIGABRT 并从 ucontext 取上下文，恢复默认处置后重抛信号；glibc 平台拦截 `__assert_fail`，经 `dlsym(RTLD_NEXT)` 转发真实实现。Windows 开发环境下 POSIX 分支未做运行时验证，已披露。
+- **test(debug) · test_crash_context**：六个用例（类别名、合成 AV 现场字段、故障页查询、栈兜底扫描、符号服务器可选、监视器生命周期）用 debug::test 注册 CTest，并加入 `test_debug` 聚合目标。
+
+### 🗑 Removed
+- **chore(debug) · diag 参考目录清退**：`include/debug/diag后期增强参考/`（109 项、243.6MB、git 零跟踪）在结论落盘核验后整体删除；`.gitignore` 第 11 至 12 行两条忽略规则随之回收。目录不含产物本体，删除不影响 git 跟踪状态。
+
+### 📊 验证
+- 构建：`cmake --build build --config Release --target test_debug` 成功（exit 0），新增源与测试目标均编译链接通过；仅既有 LNK4075/C4530 提示性警告，宏重定义警告已消。
+- CTest：`ctest --test-dir build -C Release -R "test_crash_context" --output-on-failure` 1/1 Passed（6 用例全绿），exit 0。
+- 文件系统核验：删除前后核对参考目录绝对路径与 109 项清单，删除后目录不存在；`git check-ignore` 对该路径不再命中；`.gitignore` 两行已回收且无其它忽略缺口。
+
+### 📌 挂账 / 注意
+- POSIX 分支（信号与 `__assert_fail` 拦截）仅静态实现、未在 Windows 开发环境实跑，按 STANDARDS §4.1 以理由说明代替运行时测试。
+- 外部调试器工具形态（dbgmon.exe）未吸收为库 API，仅沉淀诊断结论。
+- 用户并行改动（AI operators/train/shaders、docs、examples 等）原样保留；本任务未 add/commit/还原。
+
+---
 
 ## [Unreleased] - 2026-12-21（T4 · A2/A3/A4 UI、引擎、CV 侧与收口）
 

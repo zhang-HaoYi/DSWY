@@ -6,6 +6,8 @@
 
 #include "message/print.hpp"
 #include "rhi/types.h"
+// T4：回退台账复用 debug 主分支的调用栈证据。
+#include <debug/stacktrace.hpp>
 
 #include <map>
 #include <mutex>
@@ -81,6 +83,7 @@ void note_gpu_fallback(const char* op, const std::string& category,
     uint64_t count = 0;
     bool     first = false;
     bool     report = false;
+    std::string first_stack;  // T4：首次发生点栈，随首次告警一起打印（后续计数不再捕获）
     {
         std::lock_guard<std::mutex> lk(state().mtx);
         auto key = std::make_pair(op_s, category);
@@ -91,6 +94,10 @@ void note_gpu_fallback(const char* op, const std::string& category,
             e.category = category;
             e.detail = detail;
             e.count = 1;
+            // T4：只在去重键新建时捕获一次发生点栈，训练热路径后续零额外开销。
+            ::debug::stack_trace trace(2);
+            first_stack = trace.to_string();
+            e.stack = first_stack;
             state().fallbacks.emplace(std::move(key), std::move(e));
             first = true;
             report = true;
@@ -106,8 +113,8 @@ void note_gpu_fallback(const char* op, const std::string& category,
     if (first) {
         // 首次：带上类别与具体消息（此后同类回退静默计数）
         print(MES::_war,
-              "<NN_GPU> [回退可见化] 算子={} 类别={} 累计=1（同一组合仅首次与 2 的幂次提示）原因={}",
-              op_s, category, detail);
+              "<NN_GPU> [回退可见化] 算子={} 类别={} 累计=1（同一组合仅首次与 2 的幂次提示）原因={} 发生点栈={}",
+              op_s, category, detail, first_stack);
     } else {
         print(MES::_war, "<NN_GPU> [回退可见化] 算子={} 类别={} 累计={}", op_s, category, count);
     }
@@ -143,6 +150,13 @@ std::vector<gpu_fallback_entry> gpu_fallback_snapshot() {
     out.reserve(state().fallbacks.size());
     for (const auto& kv : state().fallbacks) out.push_back(kv.second);
     return out;
+}
+
+std::string gpu_fallback_stack(const char* op, const std::string& category) {
+    const std::string op_s = (op != nullptr) ? std::string(op) : std::string("?");
+    std::lock_guard<std::mutex> lk(state().mtx);
+    const auto it = state().fallbacks.find(std::make_pair(op_s, category));
+    return (it == state().fallbacks.end()) ? std::string() : it->second.stack;
 }
 
 // ==============================================================================

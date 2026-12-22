@@ -23,6 +23,7 @@
 #endif
 
 #include "runtime/thread_pool.hpp"
+#include "debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
 #include "runtime/device/cpu_topology.hpp"
 
 #include <algorithm>
@@ -44,32 +45,13 @@ namespace runtime
         // 调用方（其他模块）经导出函数读取，避免 thread_local 变量跨 DLL 双拷贝。
         thread_local bool t_in_pool_task = false;
 
-        // 读取环境变量并归一化（去首尾空白 + 转小写）；未设置返回空串。
-        std::string normalized_env(const char *name)
-        {
-            const char *raw = std::getenv(name);
-            if (raw == nullptr)
-                return {};
-
-            std::string value(raw);
-            const auto not_space = [](unsigned char ch)
-            { return std::isspace(ch) == 0; };
-            value.erase(value.begin(), std::find_if(value.begin(), value.end(), not_space));
-            value.erase(std::find_if(value.rbegin(), value.rend(), not_space).base(), value.end());
-            std::transform(value.begin(), value.end(), value.begin(),
-                           [](unsigned char ch)
-                           { return static_cast<char>(std::tolower(ch)); });
-            return value;
-        }
-
         // 每任务执行日志开关的取值解析：MYLIB_THREAD_POOL_LOG 为 "1" 或 "true" 时开启，
         // 未设置/其它值一律关闭。
         // 旧版 worker 每执行一个任务打印一条日志，是吞吐基准最大的单线程噪声源；
         // 默认关闭后由 init() 读一次环境变量缓存，worker 热路径不再查环境。
         bool read_task_log_env()
         {
-            const std::string value = normalized_env("MYLIB_THREAD_POOL_LOG");
-            return value == "1" || value == "true";
+            return mylib::debug::env_on("MYLIB_THREAD_POOL_LOG");
         }
 
         // 跨组全局 LP 键：Windows 处理器组恒 64 LP（与 runtime::device::cpu_topology 同口径）
@@ -151,7 +133,7 @@ namespace runtime
         // 受控测试注入（不伪造硬件即可真实走一遍退化分支）：
         //   MYLIB_POOL_FORCE_TOPOLOGY=invalid       → 模拟拓扑查询失败
         //   MYLIB_POOL_FORCE_TOPOLOGY=heterogeneous → 模拟异构核心（大小核）
-        const std::string forced = normalized_env("MYLIB_POOL_FORCE_TOPOLOGY");
+        const std::string forced = mylib::debug::env_canonical("MYLIB_POOL_FORCE_TOPOLOGY");
         if (forced == "invalid" || forced == "heterogeneous")
         {
             print(MES::_war, "<Thread_pool> 测试注入 MYLIB_POOL_FORCE_TOPOLOGY=" + forced +
@@ -886,7 +868,7 @@ namespace runtime
         // 受控测试注入：MYLIB_POOL_FORCE_BIND_FAIL
         //   all / 1（兼容旧写法）→ 所有核心线程的每次尝试都失败（覆盖「全部持久失败」）
         //   first               → 仅 1 号核心线程的每次尝试都失败（覆盖「单线程持久失败 → 整机回退」）
-        const std::string forced = normalized_env("MYLIB_POOL_FORCE_BIND_FAIL");
+        const std::string forced = mylib::debug::env_canonical("MYLIB_POOL_FORCE_BIND_FAIL");
         if (forced == "all" || forced == "1" || (forced == "first" && thread_index == 1))
         {
             return false;

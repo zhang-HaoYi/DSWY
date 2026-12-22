@@ -15,7 +15,7 @@
 //   tests/rhi/test_dx12_buffer_pool.cpp:52、test_copy_isolate.cpp:71、
 //   test_command_queue_triple.cpp:54、tests/engine/test_context_host.cpp 多处），
 //   DX12 缓冲池会退化成「直接创建」分支 ⇒ 行为改变，违反 C4。
-//   故包装必须显式开启（rhi::debug::enable_debug_layer()），默认透明。
+//   故包装必须显式开启（rhi::debug::debug_layer::enable()），默认透明。
 //
 // 关闭态（RHI_DEBUG_ENABLE == 0）：本头整体为空 —— 不产生槽位、不产生符号、
 // 不产生字符串（C3）。context.h 的调用点同样整段在 #if 内，关闭构型的

@@ -27,6 +27,7 @@
 
 #include "vk_backend.h"          // vk_features 表 + set_vk_features_cache（T4 填充）
 #include "../types.h"
+#include "../../debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
 #include "../../message/print.hpp"
 
 #include <vulkan/vulkan.h>
@@ -134,19 +135,8 @@ namespace vulkan {
         s.infos.store(0, std::memory_order_relaxed);
     }
 
-    /// 环境变量读取（跨平台薄封装）
-    inline bool vk_env_get(const char* name, std::string& out) {
-#ifdef _WIN32
-        char buf[256] = {};
-        DWORD n = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
-        if (n > 0 && n < sizeof(buf)) { out.assign(buf, n); return true; }
-        return false;
-#else
-        const char* v = std::getenv(name);
-        if (v && *v) { out.assign(v); return true; }
-        return false;
-#endif
-    }
+    // 环境变量读取统一走 include/debug/env.hpp 的 mylib::debug::env_on（T3）：
+    // 原始值读取用 env_on(name, out)，真值判定用 env_on(name)，不再各自实现。
 
     /// 环境变量写入（VK_LAYER_PATH 自动注入用）
     inline void vk_env_set(const char* name, const std::string& value) {
@@ -163,7 +153,7 @@ namespace vulkan {
     ///   未设置 → debug 构建（_DEBUG）默认开、Release 默认关
     inline bool vk_validation_requested() {
         std::string v;
-        if (vk_env_get("MYLIB_RHI_VK_VALIDATION", v)) {
+        if (mylib::debug::env_on("MYLIB_RHI_VK_VALIDATION", v)) {
             for (auto& c : v) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
             if (v == "1" || v == "on" || v == "enable" || v == "true") return true;
             if (v == "0" || v == "off" || v == "disable" || v == "false") return false;
@@ -193,7 +183,8 @@ namespace vulkan {
 
     inline void vk_ensure_layer_search_path() {
         std::string existing;
-        if (vk_env_get("VK_LAYER_PATH", existing) || vk_env_get("VK_ADD_LAYER_PATH", existing)) {
+        if (mylib::debug::env_on("VK_LAYER_PATH", existing) ||
+            mylib::debug::env_on("VK_ADD_LAYER_PATH", existing)) {
             return;  // 调用方已指定，不覆盖
         }
 #ifdef _WIN32

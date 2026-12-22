@@ -3,12 +3,12 @@
 // 关闭态（MYLIB_V3_PROFILE == 0）：本文件整体被 `#if` 剔除 ⇒ 空 TU，不产出任何
 // 符号/字符串（C1）。开启态见 profile_layer.h 的文件头说明。
 //
-// 退出期铁律（C3 / 用户硬裁定）：本文件**不包含 message 模块**，析构路径只调
-// std::fopen / std::fwrite / std::fflush / std::fclose / stderr —— 绝不 print、不用
-// MES::、也不用 std::cout / std::cerr（它们的静态析构与线程池/日志静态析构竞态，
-// 历史已复现 0xC0000409 与 0xC00005）。文件句柄在 flush_now() 内显式关闭。
+// 退出期铁律（C3 / 用户硬裁定）：不走 message、不用 iostream，风险论证统一见
+// include/debug/exit_io.hpp 与 docs/开发手册/debug/exit_io.md，本文件不再复述。
+// 所有退出期文件写经 debug::detail::exit_write_file 共享原语落地。
 
 #include "AI/neural_network/v3/run/profile_layer.h"
+#include "debug/exit_io.hpp"  // T3：退出期安全写共享原语
 
 #if MYLIB_V3_PROFILE
 
@@ -169,17 +169,9 @@ double percentile_nearest_rank(const std::vector<double>& sorted, double pct) {
     return sorted[idx];
 }
 
-// ── 直接 I/O（退出期唯一允许的写通道；不用 ofstream / iostream）──────────────
+// ── 退出期写统一走 debug/exit_io.hpp 共享原语（不再复述风险论证）──────────────
 bool write_file_raw(const std::string& path, const std::string& content) {
-    std::FILE* f = std::fopen(path.c_str(), "wb");
-    if (!f) return false;
-    bool ok = true;
-    if (!content.empty()) {
-        ok = std::fwrite(content.data(), 1, content.size(), f) == content.size();
-    }
-    if (std::fflush(f) != 0) ok = false;
-    if (std::fclose(f) != 0) ok = false;
-    return ok;
+    return ::debug::detail::exit_write_file(path.c_str(), content.data(), content.size());
 }
 
 void write_stderr_raw(const std::string& text) noexcept {

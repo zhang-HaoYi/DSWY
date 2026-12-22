@@ -149,8 +149,11 @@
 （父会话直接改、跳过派发或偏离 skill 的地方逐条记录：`longrun {action:"note"}` 追加到这里）
 - [2026-12-17T14:45:03.487Z] T2 质量轮唯一未完成项 E（两态 ctest 独立复跑）在质量轮子代理 qa-t2 会话内三条通道全部实测阻断（pwsh 沙箱拒写 build/、danger-full-access 提权被拒、build 工具不收 ctest），而父会话为 danger-full-access 可写 build/。ctest 属机械执行命令、判定权仍在 qa-t2（父会话只回传原始输出、不自下结论），故由父会话代跑两态 ctest。
 
+- [2026-12-21T23:05:45+08:00] 看门狗更正（用户原话）：先说「定一个20分支后的看门狗，到点后要求子代理立刻返回，移交会话。」，随即纠正「卧槽，打错了，20分钟，就是11：25pm」。以更正为准：时间看门狗 = 2026-12-21 23:25 Asia/Shanghai（约 20 分钟后），不是 20 轮。落地：create_goal 已 edit 为时间口径（goal-44b9d7a9，rev2；max_goal_rounds 调到 1000 仅作兜底、不再作触发），并起后台定时器在 23:25 触发。到点动作：interrupt_agent/send_message 要求当前子代理立刻返回（带完成项/未完成项/检查点路径/遗留风险），父会话 longrun handoff 一次固化全谱系并直出接续提示词 txt，不自动 finalize。看门狗优先于继续等待任务完成。
+
 ## 8. 检查点索引
 
 （`longrun {action:"checkpoint"}` 追加：`<任务>-<轮次> → 路径`）
 - [s-feec21ec2f] 固化全部任务 → E:\文档\work_space\C++\My_lib\docs\compose\checkpoints\s-feec21ec2f（本次 3 个文件，载体共 3 个）
 - [s-a71eec9005] 固化全部任务 → E:\文档\work_space\C++\My_lib\docs\compose\checkpoints\s-feec21ec2f（本次 1 个文件，载体共 4 个）
+- [s-bd2bb1ba8e] 固化全部任务 → E:\文档\work_space\C++\My_lib\docs\compose\checkpoints\s-feec21ec2f（本次 9 个文件，载体共 13 个）

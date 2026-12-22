@@ -71,17 +71,32 @@ if(MSVC)
     # /FS: 强制同步 PDB 写入，解决 /MP + /Zi 的竞争问题
     add_compile_options("/FS")
 
-    # AddressSanitizer (ASan) 配置：检测内存越界、堆损坏等问题
-    if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND MYLIB_ENABLE_ASAN)
-        # 开启 AddressSanitizer
-        add_compile_options("/fsanitize=address")
+endif()
 
-        # 必须关闭 /RTC (栈帧检查) 和 /INCREMENTAL (增量链接)，否则与 ASan 冲突
+# ==============================================================================
+# AddressSanitizer (ASan) 配置（T6：多配置感知，VS 多配置与 Ninja 单配置均生效）
+# ==============================================================================
+# 旧实现把 ASan 藏在 if(MSVC) 内且要求 CMAKE_BUILD_TYPE STREQUAL "Debug"；
+# VS 多配置生成器下 CMAKE_BUILD_TYPE 为空，开关永不生效。现按 MYLIB_ENABLE_ASAN
+# 单一入口判定，编译器分支分别下发编译与链接选项；MYLIB_ASAN_ACTIVE 在
+# cmake/Variables.cmake 全局下发，用于传导启用态给 debug::test 测试框架。
+if(MYLIB_ENABLE_ASAN)
+    if(MSVC)
+        add_compile_options("/fsanitize=address")
+        # MSVC 由 cl 的 /fsanitize=address 驱动 ASAN 运行时链接，link.exe 不识别该开关
+        # /RTC (栈帧检查) 与 /INCREMENTAL (增量链接) 与 ASan 冲突；
+        # CMAKE_CXX_FLAGS_DEBUG 与 CMAKE_EXE_LINKER_FLAGS_DEBUG 为 VS 与 Ninja 共用。
         string(REPLACE "/RTC1" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
         string(REPLACE "/RTC" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+        string(REPLACE "/INCREMENTAL" "" CMAKE_EXE_LINKER_FLAGS_DEBUG "${CMAKE_EXE_LINKER_FLAGS_DEBUG}")
         set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /INCREMENTAL:NO")
-
-        message(STATUS "✅ AddressSanitizer (ASan) 已开启！")
+        message(STATUS "AddressSanitizer (ASan) 已开启 [MSVC]")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address)
+        message(STATUS "AddressSanitizer (ASan) 已开启 [${CMAKE_CXX_COMPILER_ID}]")
+    else()
+        message(WARNING "MYLIB_ENABLE_ASAN=ON，但编译器 ${CMAKE_CXX_COMPILER_ID} 未配置 ASan 选项")
     endif()
 endif()
 

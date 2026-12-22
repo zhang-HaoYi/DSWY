@@ -2,6 +2,7 @@
 
 #include "../resources.h"
 #include "../types.h"
+#include "../../debug/env.hpp"  // T3：统一 env 解析 mylib::debug::env_on
 #include "gl_resources.h"
 #include "gl_shader.h"
 #include "gl_pipeline.h"
@@ -23,16 +24,12 @@ namespace opengl {
     // 与 compute_shader_dispatcher::enable_debug_log（实例开关）配合：两者默认皆关。
     // 环境变量不带 MYLIB 前缀（RHI_* 旁路），全集登记见
     // docs/开发手册/rhi/debug/README.md 统一映射表。
-    inline bool gl_env_on(const char* name) {
-        const char* v = std::getenv(name);
-        return v != nullptr && v[0] == '1';
-    }
     // V1：逐 dispatch 日志（创建/开始/结束/销毁命令缓冲区 + glDispatchCompute 日志）
-    inline bool gl_dispatch_debug_log = gl_env_on("RHI_GL_DISPATCH_DEBUG_LOG");
+    inline bool gl_dispatch_debug_log = mylib::debug::env_on("RHI_GL_DISPATCH_DEBUG_LOG");
     // V2：逐 dispatch 前后全量 glGetError（诊断）；关 = 绑定段末/批尾统一一次探测
-    inline bool gl_dispatch_full_error_check = gl_env_on("RHI_GL_FULL_ERROR_CHECK");
+    inline bool gl_dispatch_full_error_check = mylib::debug::env_on("RHI_GL_FULL_ERROR_CHECK");
     // V3：uav_barrier 回退 GL_ALL_BARRIER_BITS 旧行为（含关闭同段去重的掩码覆盖判定）
-    inline bool gl_uav_barrier_all_bits = gl_env_on("RHI_GL_LEGACY_ALL_BARRIERS");
+    inline bool gl_uav_barrier_all_bits = mylib::debug::env_on("RHI_GL_LEGACY_ALL_BARRIERS");
 
     // OpenGL命令缓冲区实现
     class gl_command_buffer : public command_buffer {

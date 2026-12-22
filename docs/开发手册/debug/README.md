@@ -15,7 +15,7 @@
 
 ## 1 分支职责
 
-debug 分支提供两组能力。第一组是运行期调试设施：断言钩子注册与拦截、调用栈捕获与打印、地址符号解析，以及断言、信号处理器可用的崩溃安全输出。第二组是 `debug::test` 单元测试框架：用例定义与自动注册、夹具、EXPECT 与 ASSERT 两档断言、命令行过滤与结果汇总、Windows 下的 SEH 崩溃拦截。
+debug 分支提供两组能力。第一组是运行期调试设施：断言钩子注册与拦截、调用栈捕获与打印、地址符号解析，以及断言、信号处理器可用的崩溃安全输出。第二组是 `debug::test` 单元测试框架：用例定义与自动注册、夹具、EXPECT 与 ASSERT 两档断言、命令行过滤与结果汇总、Windows 下的 SEH 崩溃拦截。T3 另提供两个跨模块共享原语：统一 env 解析 [env.md](env.md) 与退出期安全写 [exit_io.md](exit_io.md)。T5 新增进程内崩溃语境诊断 [crash_context.md](crash_context.md)：VEH 现场报告、可选符号服务器、栈内存启发式兜底与 POSIX 两处留白补全；13 份诊断日志结论沉淀于该手册第 7 节。
 
 各模块共同遵守的硬约定：
 
@@ -26,6 +26,7 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 | 输出目标 | 断言现场与失败详情写 `stderr`，用例状态与汇总行写 `stdout` |
 | 断言处理器 | 全局单槽位，返回 `true` 继续执行、`false` 中断 |
 | 失败档位 | `DEBUG_EXPECT_*` 记录后继续，`DEBUG_ASSERT_*` 抛 `fatal_exception` 终止用例体 |
+| 崩溃语境 | 进程内监视器保持原崩溃语义（Windows 返回 `EXCEPTION_CONTINUE_SEARCH`，POSIX 重抛信号），符号服务器默认关闭 |
 
 ## 2 文件清单
 
@@ -42,6 +43,9 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 | `test/test_fixture.h` | [test/test_fixture.md](test/test_fixture.md) | 夹具基类、`DEBUG_TEST_F`（header-only） |
 | `test/test_assertions.h` + `src/debug/test/test_macros.cpp` | [test/test_assertions.md](test/test_assertions.md) | 断言宏族、失败记录、异常与死亡断言 |
 | `test/test_runner.h` + `src/debug/test/test_runner.cpp` | [test/test_runner.md](test/test_runner.md) | 命令行解析、运行循环、崩溃拦截 |
+| `env.hpp` | [env.md](env.md) | 统一 env 解析：真值表、原始值与规范化读取 |
+| `exit_io.hpp` | [exit_io.md](exit_io.md) | 退出期安全写共享原语：一次性闸门 + 文件句柄 |
+| `crash_context.hpp` + `src/debug/crash_context*.cpp` | [crash_context.md](crash_context.md) | 崩溃语境报告：VEH 现场、可选符号服务器、栈兜底扫描、POSIX 留白补全 |
 
 `include/debug/README.md` 是源码自带说明文档，属背景资料，不生成模块手册。它与实现曾有两处出入（"Release 下内部逻辑自动为空"的过宽表述、指向 `docs/debug/` 的失效路径），现已与本手册同轮对齐：Release 行为按 §4 对照表口径写明（仅 `DEBUG_ASSERT` 与栈捕获为空实现，其余 API 照常工作），手册路径改指 `docs/开发手册/debug/`。以本手册为准的口径不变。
 
@@ -52,6 +56,7 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 | `assert.cpp` | 并入 [assert.md](assert.md) |
 | `stacktrace.cpp`、`stacktrace_win.cpp`、`stacktrace_posix.cpp` | 并入 [stacktrace.md](stacktrace.md)（平台捕获分文件） |
 | `symbol.cpp`（空桩）、`symbol_win.cpp`、`symbol_posix.cpp` | 并入 [symbol.md](symbol.md) |
+| `crash_context.cpp`、`crash_context_win.cpp`、`crash_context_posix.cpp` | 并入 [crash_context.md](crash_context.md)（平台处理器分文件） |
 | `test/test_registry.cpp` | 并入 [test/test_case.md](test/test_case.md) |
 | `test/test_macros.cpp` | 并入 [test/test_assertions.md](test/test_assertions.md) |
 | `test/test_runner.cpp` | 并入 [test/test_runner.md](test/test_runner.md) |
@@ -62,7 +67,7 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 
 ### 2.3 手册文件
 
-共 10 个文件：本 README 加 9 本模块手册，目录树与源码树同构（`debug/` 根加 `debug/test/` 子目录）。
+共 13 个文件：本 README 加 12 本模块手册，目录树与源码树同构（`debug/` 根加 `debug/test/` 子目录）。
 
 ### 2.4 测试目标（tests/debug）
 
@@ -74,6 +79,10 @@ debug 分支提供两组能力。第一组是运行期调试设施：断言钩�
 | `test_assert` | `tests/debug/test_assert.cpp` | 断言处理器注册/卸载/字段传递、`DEBUG_ASSERT` 宏（仅未定义 `NDEBUG` 时注册该用例） |
 | `test_stacktrace` | `tests/debug/test_stacktrace.cpp` | 栈捕获帧、`to_string` 格式、`print` 冒烟（Debug / Release 两态分支） |
 | `test_symbol` | `tests/debug/test_symbol.cpp` | 空地址解析失败、有效地址解析自洽（成功须有字段、失败不写脏）、Windows 系统 DLL 导出符号正向路径、重复调用结果稳定 |
+| `test_env_primitives` | `tests/debug/test_env_primitives.cpp` | 统一真值表、原始值与规范化读取、`MYLIB_DEBUG_LOG_LEVEL` 生效、级别到 print_type 映射（后两项仅调试层开启态） |
+| `test_joint_debug_layer` | `tests/debug/test_joint_debug_layer.cpp` | T4 两层同开不变量：三宏相等（静态＋运行时）、开态 RHI 分配点栈／NN 回退发生点栈／profile 产出同时成立、关闭态零输出反证 |
+| `test_crash_context` | `tests/debug/test_crash_context.cpp` | T5 崩溃语境：类别名映射、合成 AV 现场字段断言、故障页查询、栈兜底扫描、符号服务器可选、监视器生命周期与合成现场注入 |
+| `test_asan_pipeline` | `tests/debug/test_asan_pipeline.cpp` | T6 ASAN 自拉起管道：`ASAN-TEST-<测试项目>` 指令解析与报告检测（两态），启用态另以 `test_asan_pipeline_injected` 验证 comm::ProcessPipe 自拉起与注入故障检出 |
 
 回归构建：`cmake --build build --target test_debug`；聚焦运行：`ctest --test-dir build -C Debug -R "test_debug|test_assert|test_stacktrace|test_symbol"`。条件式基线：`test_debug_test_sample` 仅在**显式定义 `NDEBUG`** 的构建（如手工加 `/DNDEBUG`）下因死亡测试依赖 `DEBUG_ASSERT` 必失败；本仓 Release 配置并不定义 `NDEBUG`（`cmake/Variables.cmake` 未下发该宏，2026-12-17 实测 Release 7/7 通过），Debug 下绿（见 CHANGELOG 挂账口径）。
 
@@ -127,7 +136,7 @@ test.hpp                                     测试框架胖接口
 | `[ RUN      ]`、`[       OK ]` 等状态行 | `stdout` | 用例执行各阶段 |
 | 汇总行 `[==========]` | `stdout` | 运行结束 |
 
-线程约定：测试结果上下文与堆栈开关是 thread_local；断言处理器槽位是无锁全局指针；崩溃安全输出不加锁不分配堆。
+线程约定：测试结果上下文与堆栈开关是 thread_local；断言处理器槽位是无锁全局指针；崩溃安全输出不加锁不分配堆。env 解析真值表统一为 1/on/enable/true/yes（见 [env.md §5.1](env.md)）；退出期写只走 [exit_io.md](exit_io.md) 共享原语，不走 message。
 
 ## 5 最小开始
 

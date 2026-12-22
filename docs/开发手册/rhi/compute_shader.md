@@ -493,7 +493,7 @@
 
 | API | 参数 | 返回 | 说明 |
 |---|---|---|---|
-| `bool rhi_env_on(const char* name)` | name: const char* | `bool` | 计算着色器调度器及模板代码 |
+| `mylib::debug::env_on(name)` | name: const char* | `bool` | 统一 env 解析（旧 rhi_env_on 已收敛，见 debug/env.md） |
 | `void main()` | 无 | `void` | 计算着色器调度器及模板代码 |
 | `void main()` | 无 | `void` | 计算着色器调度器及模板代码 |
 | `void main()` | 无 | `void` | 计算着色器调度器及模板代码 |

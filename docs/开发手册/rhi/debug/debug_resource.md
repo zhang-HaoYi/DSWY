@@ -9,6 +9,8 @@
 > 例外：`perf_timeline.h` **不做**整头包裹，它由自有开关 `MYLIB_PERF_TIMELINE` 控制（T1 契约，且被
 > `dx12_perf_timeline.h` / `dx12_backend_register.cpp` / `profile_layer.cpp` 真实包含）。
 > 运行期级别 `debug_level` 与 `RHI_TRACE` 宏在**两态都存在**，定义点见 [rhi_debug_config](rhi_debug_config.md)。
+>
+> **T4 起泄漏报告带分配点栈**：`resource_tracker` 在注册资源时用 `debug::stack_trace` 捕获一次分配点栈并保存，`check_leaks()` 的每个泄漏条目都附带该栈；符号解析在捕获时完成，退出期只打印已存字符串。
 
 ## 目录
 
@@ -55,6 +57,8 @@
 | `#include` | `../resources.h` | 由源码声明引入 |
 | `#include` | `../descriptor_set.h` | 由源码声明引入 |
 | `#include` | `unordered_set` | 由源码声明引入 |
+| `#include` | `unordered_map` | T4：资源键到分配点栈的映射 |
+| `#include` | `debug/stacktrace.hpp` | T4：分配点栈捕获（复用 debug 主分支） |
 | `#include` | `sstream` | 由源码声明引入 |
 | `#include` | `mutex` | 由源码声明引入 |
 | `#include` | `memory` | 由源码声明引入 |
@@ -216,6 +220,7 @@
 | `private: resource_tracker() = default` | 无 | `private:` | 未提供说明 |
 | `~resource_tracker() { check_leaks(); }` | 无 | `析构` | 未提供说明 |
 | `check_leaks()` | 无 | `构造` | 未提供说明 |
+| `std::string allocation_stack_of(const std::string& type, void* ptr)` | type: const std::string&, ptr: void* | `std::string` | T4：返回该资源注册时捕获的分配点栈，未注册返回空串；供泄漏取证与测试断言 |
 
 ### `debug_buffer`
 

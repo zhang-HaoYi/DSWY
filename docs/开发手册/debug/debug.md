@@ -28,7 +28,7 @@
 
 设计要点：
 
-1. 头文件本身不定义任何类型、函数或宏，只做引入聚合，编译开销等于三个子头之和。
+1. 头文件本身不定义任何类型、函数或宏，只做引入聚合，编译开销等于三个子头之和。T3 新增的 env 与 exit_io 是独立原语头，T5 新增的 crash_context 亦为独立头，均不进本聚合头。
 2. 三个子头各自独立成册，单独引入任意一个也能编译，不依赖聚合头的存在。
 3. 聚合范围固定为运行期调试设施；测试框架的四件套走 `test.hpp`，避免把宏族带进普通业务代码。
 
@@ -68,6 +68,9 @@ debug.hpp
 | `print_stack_trace` | `include/debug/stacktrace.hpp` | [stacktrace.md §4.3](./stacktrace.md) |
 | `detail::crash_safe_print`、`detail::crash_safe_vprintf` | `include/debug/stacktrace.hpp` | [stacktrace.md §4.4](./stacktrace.md) |
 | `symbol_info`、`resolve_symbol` | `include/debug/symbol.hpp` | [symbol.md §3](./symbol.md)、[symbol.md §4](./symbol.md) |
+| `mylib::debug::env_on`、`env_canonical` | `include/debug/env.hpp` | [env.md](./env.md)（独立原语，不被本头引入） |
+| `debug::detail::exit_write_file`、`exit_claim_once` | `include/debug/exit_io.hpp` | [exit_io.md](./exit_io.md)（独立原语，不被本头引入） |
+| `CrashReport`、`CrashContextMonitor`、`build_crash_report` | `include/debug/crash_context.hpp` | [crash_context.md](./crash_context.md)（独立诊断头，不被本头引入） |
 
 ## 5. 行为详解
 

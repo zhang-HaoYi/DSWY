@@ -168,7 +168,7 @@ DEBUG_TEST(vk_context, layer_missing_fails_explicitly) {
 
     // ② 真实路径：VK_LAYER_PATH 指向空目录 ⇒ 枚举不到 layer ⇒ 显式失败
     std::string old_path;
-    const bool had_path = rhi::vulkan::vk_env_get("VK_LAYER_PATH", old_path);
+    const bool had_path = mylib::debug::env_on("VK_LAYER_PATH", old_path);
     const std::string empty_dir = "C:\\Windows\\Temp\\vk_empty_layer_dir_nonexistent";
     rhi::vulkan::vk_env_set("VK_LAYER_PATH", empty_dir);
     rhi::vulkan::vk_env_set("MYLIB_RHI_VK_VALIDATION", "1");

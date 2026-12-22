@@ -251,7 +251,7 @@ OpenGL命令池实现
 
 | API | 参数 | 返回 | 说明 |
 |---|---|---|---|
-| `bool gl_env_on(const char* name)` | name: const char* | `bool` | ===== 运行时诊断/回退开关（V1/V2/V3，GL 后端内部） ===== 默认 = 优化路径：热路径零日志 / 批尾一次错误探测 / 窄化屏障 |
+| `mylib::debug::env_on(name)` | name: const char* | `bool` | 统一 env 解析（旧 gl_env_on 已收敛，见 debug/env.md） | ===== 运行时诊断/回退开关（V1/V2/V3，GL 后端内部） ===== 默认 = 优化路径：热路径零日志 / 批尾一次错误探测 / 窄化屏障 |
 
 ## 5. 行为详解
 

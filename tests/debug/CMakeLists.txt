@@ -23,6 +23,20 @@ mylib_add_simple_test(test_debug_test_sample debug_test)
 mylib_add_simple_test(test_assert debug_test)
 mylib_add_simple_test(test_stacktrace debug_test)
 mylib_add_simple_test(test_symbol debug_test)
+mylib_add_simple_test(test_env_primitives debug_test)
+mylib_add_simple_test(test_crash_context debug_test)
+
+# T4 两层同开不变量：三宏相等 + 分配点/发生点栈证据 + profile 产出（rhi 与 NN 双侧）
+mylib_add_simple_test(test_joint_debug_layer rhi debug_test ai_neural_network_v3_executor ai_neural_network_v3 ai_neural_network)
+
+# T6 ASAN 自拉起管道：指令解析与报告检测两态可执行，ProcessPipe 自拉起仅开态运行
+mylib_add_simple_test(test_asan_pipeline debug_test)
+if(TARGET mylib_debug_test_asan)
+    add_test(NAME test_asan_pipeline_injected
+             COMMAND test_asan_pipeline --debug_filter=asan_pipeline.injected_fault_detection)
+    set_tests_properties(test_asan_pipeline_injected PROPERTIES
+        ENVIRONMENT "MYLIB_ASAN_PIPELINE_TEST_LIVE=1")
+endif()
 
 # ------------------------------------------------------------------------------
 # test_debug 聚合目标（STANDARDS §4.6）
@@ -33,6 +47,10 @@ set(_DEBUG_ALL_TEST_TARGETS
     test_assert
     test_stacktrace
     test_symbol
+    test_env_primitives
+    test_crash_context
+    test_joint_debug_layer
+    test_asan_pipeline
 )
 list(LENGTH _DEBUG_ALL_TEST_TARGETS _DEBUG_ALL_TEST_TARGETS_LEN)
 if(_DEBUG_ALL_TEST_TARGETS_LEN EQUAL 0)

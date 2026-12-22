@@ -1,0 +1,61 @@
+#pragma once
+
+/**
+ * @file env.hpp
+ * @brief debug 层统一环境变量解析原语
+ *
+ * 收编六份平行实现（rhi 侧四份布尔解析、vk 原始值读取、runtime 归一化读取）
+ * 到一个 mylib::debug::env_on 入口：真值表统一为
+ * 1 / on / enable / true / yes（大小写不敏感、去首尾空白），求值时机统一为
+ * 每次调用即时读取；进程级开关在静态初始化期调用一次即固定，调用点自行缓存。
+ * 头文件仅依赖标准库，不产生链接依赖。
+ */
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <string>
+
+namespace mylib {
+namespace debug {
+
+namespace detail {
+
+// 去首尾空白并转小写，供真值表与枚举类 env 复用；不改动调用方传入的原始串。
+inline std::string canonical_value(const char* raw) {
+    if (raw == nullptr) return {};
+    std::string value(raw);
+    const auto not_space = [](unsigned char ch) { return std::isspace(ch) == 0; };
+    value.erase(value.begin(), std::find_if(value.begin(), value.end(), not_space));
+    value.erase(std::find_if(value.rbegin(), value.rend(), not_space).base(), value.end());
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value;
+}
+
+} // namespace detail
+
+// 原始值读取：已设置且非空时写入 out 并返回 true，供路径类 env 使用（如
+// VK_LAYER_PATH，不做大小写折叠以免破坏路径）。未设置或空值返回 false 且 out 不变。
+inline bool env_on(const char* name, std::string& out) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || *raw == '\0') return false;
+    out.assign(raw);
+    return true;
+}
+
+// 规范化读取：返回去首尾空白并转小写后的值，供日志级别等枚举类 env 使用。
+inline std::string env_canonical(const char* name) {
+    return detail::canonical_value(std::getenv(name));
+}
+
+// 统一真值判定：1 / on / enable / true / yes 为真；0 / off / disable / false /
+// no、未设置与其它值一律为假。大小写不敏感，去首尾空白。
+inline bool env_on(const char* name) {
+    const std::string value = detail::canonical_value(std::getenv(name));
+    return value == "1" || value == "on" || value == "enable" ||
+           value == "true" || value == "yes";
+}
+
+} // namespace debug
+} // namespace mylib
