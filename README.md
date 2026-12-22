@@ -7,7 +7,7 @@
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
-最新变更见 [CHANGELOG.md](CHANGELOG.md)（唯一详载源）；当前活跃方向、里程碑与挂账见 [CONTEXT.md](CONTEXT.md)。v3 训练器专项三（性能线 + 模型侧输出/验证线 T1–T7）已完成：默认 n=8、val_interval/val_loss、检测指标表 P/R/mAP50/mAP50-95；详见 CHANGELOG 2026-12-20 条目。数据集标注工具（examples/数据集标注）新增 train/val/test 划分编辑与 CSV/YOLO/DSWY 导出体现、DSWY 视频逐帧解码与导航、完整目录导出（annotations/instances.json + images/）；库侧加载 DSWY 不再依赖空白 ndjson 且图片按 dataset 路径定位；详见 CHANGELOG 2026-12-20 条目。
+最新变更见 [CHANGELOG.md](CHANGELOG.md)（唯一详载源）；当前活跃方向、里程碑与挂账见 [CONTEXT.md](CONTEXT.md)。v3 训练器专项三（性能线 + 模型侧输出/验证线 T1–T7）已完成：默认 n=8、val_interval/val_loss、检测指标表 P/R/mAP50/mAP50-95；详见 CHANGELOG 2026-12-20 条目。数据集标注工具（examples/数据集标注）新增 train/val/test 划分编辑与 CSV/YOLO/DSWY 导出体现、DSWY 视频逐帧解码与导航、完整目录导出（annotations/instances.json + images/）；库侧加载 DSWY 不再依赖空白 ndjson 且图片按 dataset 路径定位；详见 CHANGELOG 2026-12-20 条目。runtime/device 显存与静态清单增强（2026-12-22，T0–T5）已完成：DXGI 进程内枚举取代 CIM 回退，显存真值不再受 32 位 AdapterRAM 截断，新增 hwinfo 可信字段静态清单（电池数据标注不准确）与 additive 环境拦截诊断，消费者零改动；详见 CHANGELOG 2026-12-22 条目。
 
 **开发规范（命名 / 文件编排 / 注释 / 测试 / examples 交付 / 开发手册）见 [STANDARDS.md](STANDARDS.md)——新增与变更代码必须遵守，历史存量按其 §0 渐进整改。**
 

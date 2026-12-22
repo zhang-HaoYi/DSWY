@@ -1,6 +1,6 @@
 # Runtime 模块 开发者手册
 
-> 版本：v1.3.0 | 最后更新：2026-11-28 | 状态：维护中（线程池计算位图 / 物理核优先定向投递 / 亲和性绑定；新增 CPU 拓扑查询；**T5 新增周期定时采样 periodic_timer**）
+> 版本：v1.3.0 | 最后更新：2026-12-22 | 状态：维护中（线程池计算位图 / 物理核优先定向投递 / 亲和性绑定；CPU 拓扑查询；周期定时采样 periodic_timer；device 侧新增 DXGI 进程内显存枚举、hwinfo 可信静态清单与 additive 环境拦截诊断）
 
 ## 📖 文档导航
 
@@ -10,7 +10,7 @@
 | 2 | [内存池 API 字典](./02_api_memory.md) | MemoryToken / MemoryAllocator / BufferPool / Arena / TypedPool | 所有开发者 |
 | 3 | [线程池 API 字典](./03_api_thread_pool.md) | thread_pool 单例完整接口：init 新签名、compute_bitmap、三层定向投递、退化条件表、关闭语义、日志开关 | 所有开发者 |
 | 4 | [集成指南](./04_integration_guide.md) | 模块依赖、CMake 配置、向后兼容 | 高级用户、模块集成 |
-| 5 | [设备能力检测 API 字典](./05_api_device.md) | types / CpuProbe / cpu_topology / GpuProbe / GpuProbeService / PerformanceMonitor / query_device | 所有开发者 |
+| 5 | [设备能力检测 API 字典](./05_api_device.md) | types / CpuProbe / cpu_topology / GpuProbe / DXGI GpuProbe / gpu_discovery / hwinfo 静态清单 / PerformanceMonitor / query_device | 所有开发者 |
 | 6 | [通用注册表 API 字典](./06_api_registry.md) | RegistryValue / KeyValueRegistry / TypeRegistry / registry / thread_registry | 所有开发者 |
 | 7 | [周期定时采样 API 字典](./07_api_periodic_timer.md) | periodic_timer：独立线程固定节拍、绝对时刻不累积漂移、skipped/late/jitter 统计、stop 幂等 | 所有开发者 |
 
@@ -66,11 +66,14 @@ include/runtime/
 │   ├── types.hpp            # 枚举 + cpu_info / gpu_info / device_info
 │   ├── cpu_info.hpp         # CpuProbe 类
 │   ├── cpu_topology.hpp     # cpu_core_info / cpu_topology / query_topology() / logical_thread_count()
-│   ├── gpu_info.hpp         # GpuProbe / GpuProbeService
+│   ├── gpu_info.hpp         # GpuProbe / GpuProbeService（DXGI 优先短路）
+│   ├── dxgi_gpu_probe.hpp   # DxgiGpuProbe / DxgiStaticInventory（进程内 DXGI 枚举）
+│   ├── gpu_discovery.hpp    # query_gpu_usage / gpu_usage（含 additive 诊断字段）
 │   ├── nvidia_smi_probe.hpp # NvidiaSmiProbe（nvidia-smi 子进程 GPU 探测后端）
+│   ├── hwinfo_snapshot.hpp  # lfreist-hwinfo 可信字段封装（仅 Windows）
 │   ├── memory_info.hpp      # memory_usage / query_memory_usage()（系统内存可用量）
 │   ├── performance_monitor.hpp # PerformanceMonitor 性能监视
-│   └── device.hpp           # query_device() / cached_device()
+│   └── device.hpp           # query_device() / cached_device() / StaticInventory
 └── registry/                # 通用注册表子模块
     ├── registry.hpp         # RegistryValue / KeyValueRegistry / registry() / thread_registry()
     └── type_registry.hpp    # TypeRegistry / type_registry_index()
@@ -86,11 +89,14 @@ src/runtime/
 ├── device/                  # 设备能力检测实现（编译目标 runtime_device）
 │   ├── cpu_info.cpp         # CPU 指令集检测 + Linux 物理核数解析
 │   ├── cpu_topology.cpp     # Windows 拓扑（GetLogicalProcessorInformationEx）+ 单源逻辑线程数
-│   ├── gpu_info.cpp         # GPU 可插拔探测服务（默认注册 nvidia-smi）
+│   ├── gpu_info.cpp         # GPU 可插拔探测服务（DXGI 优先 + nvidia-smi 兼容）
+│   ├── dxgi_gpu_probe.cpp   # 进程内 DXGI 枚举、虚拟适配器过滤与 LUID 去重
+│   ├── gpu_discovery.cpp    # DXGI 主腿 + nvidia-smi 条件腿 + additive 诊断
 │   ├── nvidia_smi_probe.cpp # nvidia-smi 子进程探测实现（ProcessPipe + CSV 解析）
+│   ├── hwinfo_snapshot.cpp  # hwinfo 可信字段采集与 WMI/COM 异常降级
 │   ├── memory_info.cpp      # GlobalMemoryStatusEx 内存可用量实现
 │   ├── performance_monitor.cpp # 性能监视实现
-│   └── device.cpp           # 统一入口实现
+│   └── device.cpp           # 统一入口实现 + 静态清单映射
 └── registry/
     └── registry.cpp         # 占位 TU（主体 header-only）
 ```
@@ -135,9 +141,13 @@ mylib_add_library(
 | 作用域分配 | ✅ | Arena 批量分配-批量释放 |
 | 类型安全对象池 | ✅ | TypedPool<T> 自动扩展 |
 | 向后兼容 | ✅ | thread::thread_pool 转发头文件 |
-| CPU 架构/指令集检测 | ✅ | CpuProbe：x86 CPUID（SSE~AVX-512 + XCR0）/ ARM 编译宏 + /proc/cpuinfo |
-| 设备信息统一入口 | ✅ | query_device() / cached_device()（线程安全惰性缓存） |
-| GPU 可插拔探测 | ✅ | GpuProbe / GpuProbeService，默认注册 nvidia-smi 后端（ProcessPipe 免链接图形 API，无 GPU 优雅降级） |
+| CPU 架构/指令集检测 | ✅ | CpuProbe：x86 CPUID（SSE~AVX-512 + XCR0）/ ARM 编译宏 + /proc/cpuinfo；os_version 取 RtlGetVersion 真实版本，base_freq_ghz 取 CPUID leaf 0x16 或注册表 ~MHz 兜底，ARM 填 brand |
+| 设备信息统一入口 | ✅ | query_device() / cached_device()（线程安全惰性缓存）；additive 重载 query_device(const HwinfoSnapshot&) |
+| GPU 可插拔探测 | ✅ | GpuProbe / GpuProbeService，默认注册 DXGI 后端并优先短路，nvidia-smi 后端保留可注册性兼容既有调用方 |
+| GPU 显存与多卡枚举（DXGI） | ✅ | dxgi_gpu_probe.hpp/.cpp：进程内 CreateDXGIFactory1 枚举，64 位 DedicatedVideoMemory 无 32 位截断，滤软件/远程/D3DKMT 虚拟适配器并按 LUID 去重；填 vendor/kind/backend=d3d12 |
+| GPU/显存统一探测与诊断 | ✅ | gpu_discovery.hpp：DXGI 主腿（静态总量/卡数/是否 NVIDIA）+ nvidia-smi 条件腿（利用率/已用显存）；probe_failed 语义不变，additive 诊断字段与告警日志暴露疑似环境拦截与 NVIDIA 驱动上下文 |
+| hwinfo 可信字段封装 | ✅ | hwinfo_snapshot.hpp/.cpp：仅 Windows 接入 lfreist-hwinfo，取 CPU/内存条/主板/磁盘/网络/OS/电池/GPU 名厂商驱动可信字段；WMI/COM 异常降级，非 Windows 全无效；不可信字段无暴露口 |
+| 静态清单（磁盘/网络/主板/电池） | ✅ | device_info::inventory_：主板/磁盘/网络与电池占位；电池数据不准确（data_accurate_ 恒 false）；网络 IPv6 本机为空属已知限制 |
 | 系统内存可用量查询 | ✅ | memory_info.hpp：Windows GlobalMemoryStatusEx，其它平台 valid=false |
 | 性能监视 | ✅ | PerformanceMonitor：帧时间/均值最值/帧率（std::chrono 全平台） |
 | GPU 计时扩展点 | 🟡 | PerformanceMonitor::register_gpu_timer 预留，需上层接入后端 |

@@ -1,11 +1,14 @@
 // gpu_discovery.cpp - 公共 GPU/显存探测能力实现
 //
-// 复用 ai_cli 既有的 nvidia-smi 定位策略：显式候选目录 + DriverStore 递归搜索，
-// 找不到时回退 CIM Win32_VideoController。所有文件/命令操作使用 error_code 或
-// 捕获异常，保证接口不跨模块抛异常；命令腿报错（非零退出/空输出/解析不出）
-// 不再静默归零，写入 gpu_usage::probe_failed 与 probe_error 供上层分流。
+// 编排：DXGI 进程内枚举为主腿（静态显存总量/卡数/是否 NVIDIA），
+// nvidia-smi 为条件化腿（仅当 DXGI 识别到 NVIDIA 卡时执行，保留利用率/已用显存
+// 及 WOW64/超时容错）。旧 WMI 回退腿与主路径 DriverStore 递归已从主路径移除。
+// 所有命令执行与 DXGI 枚举均可通过 gpu_discovery_io 注入桩。
+// probe_failed 判定规则保持 device_count==0 && 非空 failures 不变；
+// additive 诊断字段暴露疑似环境拦截信号与 NVIDIA 驱动上下文，不参与判定。
 
 #include "runtime/device/gpu_discovery.hpp"
+#include "runtime/device/dxgi_gpu_probe.hpp"
 
 #include "communication/shell.hpp"
 #include "message/print.hpp"
@@ -124,7 +127,29 @@ std::string locate_in_path(const std::string& executable) {
     return std::string();
 }
 
-std::string locate_from(const gpu_search_paths& paths) {
+// 轻量定位：仅显式候选 + PATH，不做 DriverStore 递归（query_gpu_usage 主路径口径）
+std::string locate_from_lightweight(const gpu_search_paths& paths) {
+    for (const std::string& candidate : paths.smi_candidates) {
+        if (candidate.empty()) {
+            continue;
+        }
+        if (!has_dir_separator(candidate)) {
+            const std::string found = locate_in_path(candidate);
+            if (!found.empty()) {
+                return found;
+            }
+            continue;
+        }
+        if (is_regular_file(candidate)) {
+            return candidate;
+        }
+    }
+    return std::string();
+}
+
+// 兼容定位：显式候选 + PATH + DriverStore 递归。
+// 仅保留给 NvidiaSmiProbe 的既有可注册路径，主路径不再调用。
+std::string locate_from_compat(const gpu_search_paths& paths) {
     for (const std::string& candidate : paths.smi_candidates) {
         if (candidate.empty()) {
             continue;
@@ -192,45 +217,12 @@ void parse_smi_output(const std::string& output, gpu_usage& usage) {
     }
 }
 
-void parse_cim_output(const std::string& output, gpu_usage& usage) {
-    std::size_t start = 0;
-    while (start < output.size()) {
-        std::size_t end = output.find('\n', start);
-        if (end == std::string::npos) {
-            end = output.size();
-        }
-        const std::string line = trim(output.substr(start, end - start));
-        start = end + 1;
-        if (line.empty()) {
-            continue;
-        }
-        char* tail = nullptr;
-        const unsigned long mib = std::strtoul(line.c_str(), &tail, 10);
-        if (tail != nullptr && *tail == '\0' && mib > 0UL) {
-            usage.vram_total_mib += static_cast<float>(mib);
-        }
-    }
-    usage.device_count = usage.vram_total_mib > 0.0f ? 1 : 0;
-}
-
 }  // namespace
 
 std::string default_gpu_command_runner(const std::string& command) {
     // 严格执行：非零退出码与空输出都上抛，失败不再被吞成空串。
-    // nvidia-smi 只要有设备就必然输出 CSV 行，空输出即异常，必须暴露。
     return comm::shell(command, true);
 }
-
-namespace {
-
-// CIM 腿执行器：只把非零退出码判为失败。
-// CIM 查询带适配器过滤器，「0 行输出」是合法的无适配器答案；
-// 若把空输出也判失败，无显卡机器会被误标成探测失败，走不到 CPU 回退口径。
-std::string cim_command_runner(const std::string& command) {
-    return comm::shell(command);
-}
-
-}  // namespace
 
 gpu_search_paths default_gpu_search_paths() {
     gpu_search_paths paths;
@@ -242,6 +234,10 @@ gpu_search_paths default_gpu_search_paths() {
     if (!windows_dir.empty()) {
         const std::string system32 = join_path(windows_dir, "System32");
         paths.smi_candidates.push_back(join_path(system32, "nvidia-smi.exe"));
+        // 32 位进程 WOW64 重定向容错：sysnative 可见 64 位 System32 下的 nvidia-smi
+        paths.smi_candidates.push_back(
+            join_path(join_path(windows_dir, "sysnative"), "nvidia-smi.exe"));
+        // 保留字段兼容：主路径轻量定位器不递归该目录
         paths.driver_store_root = join_path(join_path(system32, "DriverStore"), "FileRepository");
     }
     const std::string program_files = env_value("ProgramFiles");
@@ -257,10 +253,20 @@ gpu_search_paths default_gpu_search_paths() {
     return paths;
 }
 
+smi_locator make_lightweight_smi_locator(const gpu_search_paths& paths) {
+    return [paths]() -> std::string {
+        try {
+            return locate_from_lightweight(paths);
+        } catch (...) {
+            return std::string();
+        }
+    };
+}
+
 smi_locator make_smi_locator(const gpu_search_paths& paths) {
     return [paths]() -> std::string {
         try {
-            return locate_from(paths);
+            return locate_from_compat(paths);
         } catch (...) {
             return std::string();
         }
@@ -272,13 +278,8 @@ smi_locator default_smi_locator() {
 }
 
 std::string default_cim_vram_query() {
-#if defined(_WIN32)
-    return "Get-CimInstance Win32_VideoController | "
-           "Where-Object { $_.Name -notmatch 'Virtual|Remote|Basic Display|Microsoft' } | "
-           "ForEach-Object { [int]($_.AdapterRAM/1048576) }";
-#else
+    // CIM 腿已移除：保留公开签名兼容，恒返回空串，调用方据此跳过该腿。
     return std::string();
-#endif
 }
 
 std::string smi_query_command(const std::string& smi_path) {
@@ -291,6 +292,10 @@ std::string smi_query_command(const std::string& smi_path) {
 #endif
 }
 
+DxgiInventoryProbe default_dxgi_inventory_probe() {
+    return []() -> DxgiStaticInventory { return probe_dxgi_inventory(); };
+}
+
 gpu_usage query_gpu_usage() {
     return query_gpu_usage(gpu_discovery_io{});
 }
@@ -298,6 +303,7 @@ gpu_usage query_gpu_usage() {
 gpu_usage query_gpu_usage(const gpu_discovery_io& io) {
     gpu_usage usage;
     std::string failures;
+    int smi_device_count = 0;
 
     // 逐腿收集失败原因：只有「腿报错」才记，未定位到 nvidia-smi 这类
     // 合法的无设备状态不记，否则无 NVIDIA 驱动的机器会被误判成探测失败。
@@ -307,50 +313,98 @@ gpu_usage query_gpu_usage(const gpu_discovery_io& io) {
         }
         failures += reason;
     };
+    // additive 诊断上下文，与 failures / probe_failed 完全解耦
+    auto append_detail = [&usage](const std::string& text) {
+        if (!usage.diagnostic_detail_.empty()) {
+            usage.diagnostic_detail_ += "；";
+        }
+        usage.diagnostic_detail_ += text;
+    };
+    auto append_nvidia_context = [&usage, &append_detail]() {
+        append_detail(std::string("本机 NVIDIA 驱动检出=") +
+                      (usage.nvidia_driver_detected_ ? "是" : "否"));
+    };
+    auto mark_intercept = [&usage, &append_detail, &append_nvidia_context](
+                              const std::string& reason) {
+        usage.env_intercept_suspected_ = true;
+        append_detail(reason);
+        append_nvidia_context();
+    };
 
     try {
-        const smi_locator locate = io.locate_smi ? io.locate_smi : default_smi_locator();
-        const gpu_command_runner run_smi =
-            io.run_smi ? io.run_smi : default_gpu_command_runner;
-        const gpu_command_runner run_cim =
-            io.run_cim ? io.run_cim : cim_command_runner;
-        const std::string cim_query =
-            io.cim_query.empty() ? default_cim_vram_query() : io.cim_query;
-
-        const std::string smi_path = locate ? locate() : std::string();
-        // 未定位到 nvidia-smi：无 NVIDIA 驱动的正常状态，不算失败，直接走回退
-        if (!smi_path.empty()) {
-            const int before = usage.device_count;
-            try {
-                const std::string output = run_smi(smi_query_command(smi_path));
-                if (output.empty()) {
-                    record_failure("nvidia-smi 执行无输出（命令失败或输出被拦截）");
-                } else {
-                    parse_smi_output(output, usage);
-                    if (usage.device_count == before) {
-                        record_failure("nvidia-smi 输出解析不出设备行：" + preview_line(output));
-                    }
-                }
-            } catch (const std::exception& e) {
-                record_failure(std::string("nvidia-smi 执行失败：") + e.what());
-            } catch (...) {
-                record_failure("nvidia-smi 执行失败：未知异常");
-            }
+        // 主腿：DXGI 进程内枚举，静态显存总量/卡数/是否 NVIDIA 由此供给
+        const DxgiInventoryProbe probe_dxgi =
+            io.probe_dxgi_ ? io.probe_dxgi_ : default_dxgi_inventory_probe();
+        DxgiStaticInventory inv;
+        try {
+            inv = probe_dxgi();
+        } catch (const std::exception& e) {
+            inv.environment_intercepted_ = true;
+            inv.detail_ = std::string("DXGI 枚举异常：") + e.what();
+            record_failure(inv.detail_);
+        } catch (...) {
+            inv.environment_intercepted_ = true;
+            inv.detail_ = "DXGI 枚举异常：未知异常";
+            record_failure(inv.detail_);
         }
-        if (usage.device_count == 0 && !cim_query.empty()) {
-            try {
-                const std::string cim_output = run_cim(cim_query);
-                // 空输出 = 过滤后没有可用适配器，属于确认无 GPU，不记失败
-                if (!cim_output.empty()) {
-                    parse_cim_output(cim_output, usage);
-                    if (usage.device_count == 0) {
-                        record_failure("CIM 输出解析不出显存行：" + preview_line(cim_output));
+        usage.dxgi_available_ = inv.enumeration_succeeded_;
+        usage.nvidia_driver_detected_ = inv.has_nvidia_;
+        usage.env_intercept_suspected_ = inv.environment_intercepted_;
+        usage.diagnostic_detail_ = inv.detail_;
+        usage.device_count = inv.adapter_count_;
+        usage.vram_total_mib = inv.vram_total_mib_;
+        if (inv.environment_intercepted_) {
+            if (usage.diagnostic_detail_.empty()) {
+                append_detail("DXGI 枚举疑似环境拦截");
+            }
+            append_nvidia_context();
+        }
+
+        // 条件腿：仅当 DXGI 识别到 NVIDIA 卡时执行 nvidia-smi，
+        // 只取利用率与已用显存；静态总量与卡数仍以 DXGI 为准。
+        if (inv.has_nvidia_) {
+            const smi_locator locate =
+                io.locate_smi ? io.locate_smi
+                              : make_lightweight_smi_locator(default_gpu_search_paths());
+            const gpu_command_runner run_smi =
+                io.run_smi ? io.run_smi : default_gpu_command_runner;
+            const std::string smi_path = locate ? locate() : std::string();
+            if (smi_path.empty()) {
+                // 未定位到 nvidia-smi：additive 诊断，不算失败也不算显式拦截
+                // （WOW64/未安装/PATH 缺失）；域 D 静默旁路在此留下可辨识上下文。
+                append_detail("nvidia-smi 未定位（可能未安装或 WOW64 重定向）");
+                append_nvidia_context();
+            } else {
+                try {
+                    const std::string output = run_smi(smi_query_command(smi_path));
+                    if (output.empty()) {
+                        const std::string reason =
+                            "nvidia-smi 执行无输出（命令失败或输出被拦截）";
+                        record_failure(reason);
+                        mark_intercept(reason);
+                    } else {
+                        gpu_usage smi_usage;
+                        parse_smi_output(output, smi_usage);
+                        if (smi_usage.device_count == 0) {
+                            const std::string reason =
+                                "nvidia-smi 输出解析不出设备行：" + preview_line(output);
+                            record_failure(reason);
+                            mark_intercept(reason);
+                        } else {
+                            smi_device_count = smi_usage.device_count;
+                            usage.utilization_pct += smi_usage.utilization_pct;
+                            usage.vram_used_mib += smi_usage.vram_used_mib;
+                        }
                     }
+                } catch (const std::exception& e) {
+                    const std::string reason = std::string("nvidia-smi 执行失败：") + e.what();
+                    record_failure(reason);
+                    mark_intercept(reason);
+                } catch (...) {
+                    const std::string reason = "nvidia-smi 执行失败：未知异常";
+                    record_failure(reason);
+                    mark_intercept(reason);
                 }
-            } catch (const std::exception& e) {
-                record_failure(std::string("CIM 查询执行失败：") + e.what());
-            } catch (...) {
-                record_failure("CIM 查询执行失败：未知异常");
             }
         }
     } catch (...) {
@@ -363,8 +417,14 @@ gpu_usage query_gpu_usage(const gpu_discovery_io& io) {
         // 探测失败必须留痕：旧实现两腿全空也无声无息，上层只能看到 0 设备
         print(MES::_war, "<gpu_discovery> GPU 探测失败：" + usage.probe_error);
     }
-    if (usage.device_count > 0) {
-        usage.utilization_pct /= static_cast<float>(usage.device_count);
+    if (usage.env_intercept_suspected_) {
+        // additive 告警：即使 DXGI 已给出静态清单（probe_failed=false），
+        // 受限上下文下的子进程被拒/输出被拦/DXGI 异常也须留痕。
+        print(MES::_war, "<gpu_discovery> 疑似环境拦截：" + usage.diagnostic_detail_ +
+                             "；probe_failed=" + (usage.probe_failed ? "true" : "false"));
+    }
+    if (smi_device_count > 0) {
+        usage.utilization_pct /= static_cast<float>(smi_device_count);
     }
     return usage;
 }

@@ -21,6 +21,7 @@ set(MYLIB_ALL_TARGETS
     mylib_parser
     mylib_runtime
     mylib_runtime_memory
+    mylib_runtime_hwinfo
     mylib_runtime_device
     mylib_runtime_registry
     mylib_network

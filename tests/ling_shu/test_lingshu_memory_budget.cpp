@@ -2,13 +2,13 @@
 /// @brief 资源预算上限测试（T4：KV 字节预算硬拒绝 + 上下文 token 预算钳制）
 ///
 /// 覆盖 T4 质量门①③ 与四条坑位钉：
-/// - 两预算键 config 读写 round-trip，非法值写入侧拒绝，键表大小 2
+/// - 两预算键 params.json 读写 round-trip（T1 从 config.json 迁出），非法值写入侧拒绝，键表大小 2
 /// - 大值不截断：kv_cache_budget_bytes = 3 GiB 写后读回仍精确相等
 /// - runtime_param_defaults() 仍为 9 键且不含预算键（不污染运行参数键面）
 /// - 手造超预算 requirement -> can_load/try_acquire 均 rejected（退 1，非 2）
 /// - 拒绝不记账：current_committed_bytes 保持 {0,0}，release 不产生负值
 /// - --ctx-size 被 context_budget_tokens 钳制且位置不变；预算 0 时行为不变
-/// - predict 的 ctx 推导统一走 effective_context_tokens 口径
+/// - predict 的 ctx 推导统一走 explicit_context_tokens 口径
 /// - 先钳制 ctx 再算 KV：钳制后的 KV 与直接用钳制值计算的 KV 完全一致
 
 #include <debug/test.hpp>
@@ -22,6 +22,7 @@
 #include "commands/run_plan.h"
 #include "commands/runtime_params.h"
 #include "config/lingshu_config.h"
+#include "config/model_config.h"
 #include "config/path_text.h"
 #include "resource/resource_gate.h"
 
@@ -116,67 +117,80 @@ std::string arg_value(const std::vector<std::string>& argv, const std::string& f
     return std::string();
 }
 
-std::string budget_keyfile_text(const lingshu::LingshuConfig& cfg) {
-    return std::to_string(cfg.kv_cache_budget_bytes) + "/" +
-           std::to_string(cfg.context_budget_tokens);
+/// 预算键现值（T1 起读自模型 params.json）
+std::string budget_params_text(const std::map<std::string, std::string>& params) {
+    return params.at("kv_cache_budget_bytes") + "/" +
+           params.at("context_budget_tokens");
 }
 
 } // namespace
 
-// 两预算键写入 -> 读回一致；非法值写入侧拒绝；键表恰为 2 项
-DEBUG_TEST(lingshu_memory_budget, config_budget_keys_roundtrip) {
-    const fs::path dir = make_test_dir("lingshu_budget_config");
+// T1：两预算键写入 -> 读回一致；非法值写入侧拒绝；键表恰为 2 项
+// （T1 起预算键落 config/model/<模型>/params.json，必须带 model= 的目标模型名）
+DEBUG_TEST(lingshu_memory_budget, model_params_budget_keys_roundtrip) {
+    const fs::path dir = make_test_dir("lingshu_budget_model_params");
     std::string error;
 
     DEBUG_EXPECT_EQ(lingshu::budget_config_keys().size(), static_cast<std::size_t>(2));
 
-    const bool ok = lingshu::write_config_pairs(
-        dir, {{"kv_cache_budget_bytes", "1073741824"}, {"context_budget_tokens", "8192"}},
+    const bool ok = lingshu::write_model_params(
+        dir, "my-local-model",
+        {{"kv_cache_budget_bytes", "1073741824"}, {"context_budget_tokens", "8192"}},
         error);
     DEBUG_EXPECT_TRUE(ok);
     DEBUG_EXPECT_TRUE(error.empty());
 
-    const lingshu::LingshuConfig cfg = lingshu::load_config(dir);
-    DEBUG_EXPECT_TRUE(cfg.from_file);
-    DEBUG_EXPECT_EQ(cfg.kv_cache_budget_bytes, static_cast<std::uint64_t>(1073741824ULL));
-    DEBUG_EXPECT_EQ(cfg.context_budget_tokens, 8192);
-    DEBUG_EXPECT_TRUE(cfg.warnings.empty());
+    std::vector<std::string> warnings;
+    const std::map<std::string, std::string> params =
+        lingshu::load_model_params(dir, "my-local-model", warnings);
+    DEBUG_EXPECT_TRUE(warnings.empty());
+    DEBUG_EXPECT_EQ(params.at("kv_cache_budget_bytes"), std::string("1073741824"));
+    DEBUG_EXPECT_EQ(params.at("context_budget_tokens"), std::string("8192"));
 
-    // 非法值：0（不设限请直接删键）、负数、非数字一律拒绝写
-    DEBUG_EXPECT_FALSE(
-        lingshu::write_config_pairs(dir, {{"kv_cache_budget_bytes", "0"}}, error));
-    DEBUG_EXPECT_FALSE(
-        lingshu::write_config_pairs(dir, {{"kv_cache_budget_bytes", "-1"}}, error));
-    DEBUG_EXPECT_FALSE(
-        lingshu::write_config_pairs(dir, {{"kv_cache_budget_bytes", "abc"}}, error));
-    DEBUG_EXPECT_FALSE(
-        lingshu::write_config_pairs(dir, {{"context_budget_tokens", "0"}}, error));
-    DEBUG_EXPECT_FALSE(
-        lingshu::write_config_pairs(dir, {{"context_budget_tokens", "-8"}}, error));
+    // 非法值：0（不设限请直接删键）、负数、非数字、ctx 超上限一律拒绝写
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"kv_cache_budget_bytes", "0"}}, error));
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"kv_cache_budget_bytes", "-1"}}, error));
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"kv_cache_budget_bytes", "abc"}}, error));
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"context_budget_tokens", "0"}}, error));
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"context_budget_tokens", "-8"}}, error));
 
     // 拒绝后原文件内容不变
-    const lingshu::LingshuConfig after = lingshu::load_config(dir);
-    DEBUG_EXPECT_EQ(budget_keyfile_text(after), std::string("1073741824/8192"));
+    const std::map<std::string, std::string> after =
+        lingshu::load_model_params(dir, "my-local-model", warnings);
+    DEBUG_EXPECT_EQ(budget_params_text(after), std::string("1073741824/8192"));
+
+    // config.json 侧改道：预算键必须带 model=，不再写入全局文件
+    DEBUG_EXPECT_FALSE(
+        lingshu::write_config_pairs(dir, {{"kv_cache_budget_bytes", "1073741824"}}, error));
+    DEBUG_EXPECT_TRUE(error.find("model=") != std::string::npos);
 }
 
 // 大值不截断：3 GiB 预算写后读回仍精确等于 3221225472
-// 钉死两处坑位：读取侧不能用 as_int()，写入侧不能用 stoi
-DEBUG_TEST(lingshu_memory_budget, config_large_bytes_not_truncated) {
+// 钉死两处坑位：读取侧不能用 as_int()，写入侧不能用 stoi（T1 起落 params.json）
+DEBUG_TEST(lingshu_memory_budget, model_params_large_bytes_not_truncated) {
     const fs::path dir = make_test_dir("lingshu_budget_large");
     std::string error;
 
     const std::uint64_t three_gib = 3221225472ULL;
-    DEBUG_EXPECT_TRUE(lingshu::write_config_pairs(
-        dir, {{"kv_cache_budget_bytes", std::to_string(three_gib)}}, error));
+    DEBUG_EXPECT_TRUE(lingshu::write_model_params(
+        dir, "my-local-model",
+        {{"kv_cache_budget_bytes", std::to_string(three_gib)}}, error));
     DEBUG_EXPECT_TRUE(error.empty());
 
-    const lingshu::LingshuConfig cfg = lingshu::load_config(dir);
-    DEBUG_EXPECT_EQ(cfg.kv_cache_budget_bytes, three_gib);
+    std::vector<std::string> warnings;
+    const std::map<std::string, std::string> params =
+        lingshu::load_model_params(dir, "my-local-model", warnings);
+    DEBUG_EXPECT_EQ(params.at("kv_cache_budget_bytes"), std::to_string(three_gib));
     // 3 GiB 若被 int 截断会落到 1073741824（或溢出为负），这里显式排除
-    DEBUG_EXPECT_TRUE(cfg.kv_cache_budget_bytes != static_cast<std::uint64_t>(1073741824ULL));
+    DEBUG_EXPECT_TRUE(params.at("kv_cache_budget_bytes") != std::string("1073741824"));
 
     // 落盘文本也应是完整十进制整数（不是 1e+09 之类的科学计数）
-    std::ifstream in(lingshu::config_file_path(dir), std::ios::binary);
+    std::ifstream in(lingshu::model_params_file(dir, "my-local-model"), std::ios::binary);
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     DEBUG_EXPECT_TRUE(text.find("3221225472") != std::string::npos);
 }
@@ -275,8 +289,8 @@ DEBUG_TEST(lingshu_memory_budget, ctx_size_mapped_to_budget) {
     DEBUG_EXPECT_EQ(arg_value(loose, "--ctx-size"), std::string("200000"));
 }
 
-// predict 的 ctx 推导走 effective_context_tokens：显式非哨兵优先、哨兵回 gguf 上限
-DEBUG_TEST(lingshu_memory_budget, predict_uses_effective_context) {
+// predict 的 ctx 推导走 explicit_context_tokens：显式合法值原样采用，4096 不作哨兵回落 gguf
+DEBUG_TEST(lingshu_memory_budget, predict_uses_explicit_context) {
     const fs::path dir = make_test_dir("lingshu_budget_predict_ctx");
     const fs::path model_dir = dir / "ctxmodel";
     std::error_code ec;
@@ -291,22 +305,37 @@ DEBUG_TEST(lingshu_memory_budget, predict_uses_effective_context) {
         lingshu::predict_requirement(model_dir, params, error);
     DEBUG_EXPECT_TRUE(explicit_req.input_valid);
     DEBUG_EXPECT_EQ(explicit_req.ctx_tokens_requested, static_cast<std::int64_t>(8192));
+    DEBUG_EXPECT_FALSE(explicit_req.ctx_clamped);
 
-    // 显式 4096（内置哨兵）+ gguf 上限 4096 -> 4096
+    // 显式 4096（内置缺省同值）+ gguf 上限 4096 -> 4096
     params["context_length"] = "4096";
     const lingshu::ResourceRequirement sentinel_req =
         lingshu::predict_requirement(model_dir, params, error);
     DEBUG_EXPECT_TRUE(sentinel_req.input_valid);
     DEBUG_EXPECT_EQ(sentinel_req.ctx_tokens_requested, static_cast<std::int64_t>(4096));
 
-    // 换一个 gguf 上限 32768 的模型：哨兵 4096 应回落到 gguf 上限
+    // 换一个 gguf 上限 32768 的模型：显式 4096 仍原样采用，不回落到 gguf 上限
     const fs::path wide_dir = dir / "widemodel";
     fs::create_directories(wide_dir, ec);
     write_minimal_gguf(wide_dir / "model.gguf", 32768, 16, 32ULL * 1024 * 1024);
     const lingshu::ResourceRequirement wide_req =
         lingshu::predict_requirement(wide_dir, params, error);
     DEBUG_EXPECT_TRUE(wide_req.input_valid);
-    DEBUG_EXPECT_EQ(wide_req.ctx_tokens_requested, static_cast<std::int64_t>(32768));
+    DEBUG_EXPECT_EQ(wide_req.ctx_tokens_requested, static_cast<std::int64_t>(4096));
+
+    // 缺键与越界值一律回落内置缺省 4096，同样不回落到 gguf 上限
+    std::map<std::string, std::string> missing = default_params();
+    missing.erase("context_length");
+    const lingshu::ResourceRequirement missing_req =
+        lingshu::predict_requirement(wide_dir, missing, error);
+    DEBUG_EXPECT_TRUE(missing_req.input_valid);
+    DEBUG_EXPECT_EQ(missing_req.ctx_tokens_requested, static_cast<std::int64_t>(4096));
+
+    params["context_length"] = "2000000";
+    const lingshu::ResourceRequirement out_of_range_req =
+        lingshu::predict_requirement(wide_dir, params, error);
+    DEBUG_EXPECT_TRUE(out_of_range_req.input_valid);
+    DEBUG_EXPECT_EQ(out_of_range_req.ctx_tokens_requested, static_cast<std::int64_t>(4096));
 }
 
 // 先钳制 ctx 再算 KV：钳制后的 KV 必须等于直接用钳制值算出的 KV

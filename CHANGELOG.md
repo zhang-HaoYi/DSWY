@@ -7,6 +7,39 @@
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
 
+## [Unreleased] - 2026-12-22（runtime/device 显存与静态清单增强：T0–T5 实现与逐轮质量门）
+
+> 方案 `docs/compose/plans/2026-12-21-runtime-device-hwinfo-enhance.md`（C1–C9，路线 A 段串行 T0→T5；T0–T5 各轮质量轮全部通过，T2 经质量轮 P1 修复审查闭环，A 段最终质量轮通过）。用户裁定原话：「混合，但注意，显存总量与现有的显卡探测存在测试正常但实际使用存在问题的现状，作为bug多次修复未果，需要注意」；路径2 项目侧规避；「新增诊断不改 probe_failed 语义」；「先纳入吧，标注不准确。」版本未升号（仍 1.14.35）。本条目为 device 增强唯一详载源，12-10 资源闸门 bugfix 见下方独立条目，不重复叙述。
+
+### ✨ Added
+- **feat(runtime/device) · T1 hwinfo 可信字段封装**：vcpkg.json 声明 lfreist-hwinfo（仅 Windows），根 CMake 条件 find_package + 独立静态目标 mylib_runtime_hwinfo；新增 include/runtime/device/hwinfo_snapshot.hpp/.cpp 与 tests/runtime/test_hwinfo_snapshot.cpp（5 例 debug::test），只暴露 CPU/内存条/主板/磁盘/网络/OS/电池/GPU 名厂商驱动可信字段，WMI/COM 异常双层捕获降级、非 Windows 全无效；显存、RAM available/free、CPU 缓存利用率、GPU 频率核心数无暴露口。
+- **feat(runtime/device) · T2 DXGI 进程内枚举与编排**：新增 dxgi_gpu_probe.hpp/.cpp（CreateDXGIFactory1 枚举、64 位 DedicatedVideoMemory、滤软件/远程/D3DKMT 虚拟适配器、按 AdapterLuid 去重、填 vendor/kind/backend=d3d12）；query_gpu_usage 改 DXGI 主腿 + nvidia-smi 条件腿（仅利用率/已用显存），删 CIM 腿与主路径 DriverStore 递归，轻量定位器保留 sysnative WOW64 容错；GpuProbeService 默认注册 dxgi 优先短路、nvidia_smi 保留兼容；gpu_usage 增 dxgi_available_/nvidia_driver_detected_/env_intercept_suspected_/diagnostic_detail_（additive）。
+- **feat(runtime/device) · T3 空位字段填充**：os_version 经 ntdll.RtlGetVersion 取真实 major.minor.build；base_freq_ghz 优先 CPUID leaf 0x16、注册表 ~MHz 兜底（100~10000 MHz 校验）；ARM 分支填 brand；gpu_backend/kind 由 DXGI 供给，to_string 同步透出；types.hpp 增 detail 纯函数缝，test_device.cpp 补 4 例。
+- **feat(runtime/device) · T4 静态清单**：types.hpp 追加 DiskInventory/NetworkInventory/MainboardInventory/BatteryInventoryInaccurate/StaticInventory 与 device_info::inventory_（末尾 additive）；device.hpp 增 query_device(const HwinfoSnapshot&) 注入缝，device.cpp 进程内只采一次快照并映射，电池 data_accurate_ 恒 false、to_string 标明「数据不准确」；test_device.cpp 补 5 例。
+- **feat(runtime/device) · T5 环境拦截诊断与手册同步**：gpu_discovery.hpp/.cpp 补全 diagnostic_detail_ 上下文（原因/输出预览/本机 NVIDIA 驱动检出=是/否）与 MES::_war 疑似环境拦截告警，未定位 nvidia-smi 保留诊断上下文但不置拦截标志；新增 tests/runtime/test_gpu_discovery_diagnostics.cpp（11 例 debug::test）注入子进程被拒/输出被拦/解析失败/DXGI 异常并钉住 probe_failed 不变量；gpu_info.hpp/.cpp query_all 注释澄清为 DXGI 优先短路；docs/开发手册/runtime/{README.md,05_api_device.md} 同步能力矩阵、不可信字段清单、电池不准确标注与 IPv6 缺失限制。
+- **fix(构建规则) · CMake 安装导出集补录**：cmake/InstallRules.cmake 的 MYLIB_ALL_TARGETS 增 mylib_runtime_hwinfo（T4 接线后的潜在导出错误），根 CMakeLists.txt 对 lfreist-hwinfo::hwinfo 用 BUILD_INTERFACE 包装，避免 install(EXPORT) 引用外部 imported 目标。
+- **docs(CHANGELOG) · T0 前置债务**：补录 2026-12-10 资源闸门 bugfix 条目（见下方）。
+
+### 🐞 Fixed
+- **fix(runtime/device) · T2 P1 虚拟适配器漏滤**：质量轮实测 3 条 AMD Radeon(TM) 610M 中 2 条为 ROOT\DISPLAY 虚拟适配器，device_count=4、vram_total 多计 2×483.414 MiB；修复轮增 D3DKMT 适配器类型位判据（IndirectDisplayDevice/SoftwareDevice，动态取 gdi32.dll 导出）+ LUID 去重，修复审查轮独立复跑确认 device_count=2、vram_total_mib=8381.41。
+- **fix(examples/灵枢) · T0 必红用例**：test_lingshu_memory_budget.cpp 的 predict_uses_effective_context 按 explicit_context_tokens 现码口径改写为 predict_uses_explicit_context，绿；灵枢手册同步 probe_error/三级判定与提交上限。
+- **fix(runtime/device) · 12-10 静默旁路**：「未定位 nvidia-smi + CIM 0 行 → probe_failed=false」在 DXGI 主腿 + additive 诊断下有可辨识上下文与告警，probe_failed 判定语义严格不变（C1）。
+
+### 📊 验证
+- 构建：`cmake --build build --config Release --target test_runtime test_gpu_discovery test_device test_dxgi_gpu_probe test_gpu_discovery_diagnostics` exit 0（仅 LNK4075 /LTCG 提示）；构建前检测活跃 cmake/ninja/msbuild/cl/link 进程为 0，串行构建。
+- 回归：`ctest --test-dir build -C Release -R 'test_gpu_discovery|test_device|test_runtime|test_dxgi_gpu_probe' --output-on-failure` exit 0，9/9 Passed（含新 #236 test_gpu_discovery_diagnostics 11/11）；test_gpu_discovery.exe 16/16、test_dxgi_gpu_probe.exe 17/17、test_device.exe 15/15。
+- A 段最终质量轮（2026-12-22）：独立复跑 8 目标全量构建 exit 0、examples 聚合目标首次独立构建 exit 0、定向 ctest 12/12 Passed、6 个 exe 全绿；device_count=2（修复前 4）、vram_total_mib=8381.41（修复前 9348.24，恰减 2×483.414），NVIDIA 7898 MiB 未回退 4095/4608，probe_failed=false；C1–C9 逐条落地检查通过。
+- 真机对照：DXGI 2 卡（NVIDIA RTX 5060 Laptop 7898 MiB、AMD 610M 483.414 MiB），device_count=2，vram_total_mib=8381.41，>4GiB 卡无 4095/4608 截断；device_info 主板/4 盘/17 网口与 CIM 一致；电池 data_accurate=false 与 CIM 82%/充电中矛盾已标注。取证见检查点 T2-gpu-probe-measurements.md、T4-static-inventory-measurements.md。
+- 范围：对照 baseline-manifest-T5-start.txt 核对，无 src/communication、AI/rhi/debug、rhi、灵枢、ai_cli 改动；未 git add/commit。
+
+### 📌 挂账 / 注意
+- 非 Windows（C7）未实跑编译与运行：Windows 环境，仅代码审查确认条件化与空降级口径。
+- hwinfo 网络 IPv6 本机为空（CIM 有值），静态清单 ip6_ 可能持续缺失；hwinfo Memory::Module 的 total_Bytes/frequency_Hz 无默认初始化（T1 封装层仍有 UB 风险，T4 不读取）；hwinfo 在宿主已 MTA 初始化 COM 的线程上可能泄漏 COM 初始化计数。
+- D3DKMT 查询失败或虚拟驱动未置 IndirectDisplayDevice/SoftwareDevice 位时保守保留适配器，少数环境仍可能漏滤；32 位 WOW64 sysnative 候选未实机验证。
+- examples 聚合目标已由 A 段最终质量轮独立构建通过（exit 0）；现场受限上下文未复现，仅注入缝模拟，真实拒绝点仍未确认。
+
+---
+
 ## [Unreleased] - 2026-12-22（debug 联合调试层与 diag 融合：T1–T6 全部完成 + A 段最终质量轮通过）
 
 > 方案 `docs/compose/plans/2026-12-17-debug联合调试层与diag融合.md`，路线 A 段（路线 1）串行 T1→T6，六个任务各自实现轮+质量轮全部通过，A 段最终质量轮（全量编译 + 全量 CTest + 跨模块对比）通过。版本未升号（仍 1.14.35）。基线 HEAD=8837e8f0（用户并行会话持续落盘，以实测为准）。按 C1 白名单提交 debug 专项路径，未触碰用户 T13/T14、灵枢、shader 等在途改动。
@@ -545,6 +578,26 @@
 ### 📌 挂账 / 注意
 - **STANDARDS.md 仍未纳入 git 跟踪**（`git ls-files` 不可见），待用户授权 `git add`。
 - 未做全量构建与 ctest 验证（本轮仅文档与两个版本常量改动）；CMake 版本号变更需下次 configure 才会刷新产物 VERSION 元数据。
+
+## [Unreleased] - 2026-12-10（examples/灵枢 资源闸门 bugfix：探测失败分流 · 三级判定 · 提交上限 · ctx 同源）
+
+> 会话 s-fe2b6dee03（T1 probe-hwinfo-hardening / T2 gate-demand-decision），2026-12-22 T0 补录条目并收尾断言与手册债务。版本未升号（仍 1.14.35）。前因见 12-08 条目「fix(communication/core) · Windows shell() 引号剥除修复」与本文件 12-08 挂账观察项。
+
+### 🐞 Fixed
+- **fix(runtime/device) · T1 GPU 探测失败信号与退出码加固**：症状=现场日志两腿全空却只记「收到命令/执行成功」，无输出无退出码，显存探不到后并入 RAM；根因=旧 comm::shell Windows 分支先打印「执行成功」再取 _pclose 且只判 -1，非零退出码被当成功，CIM 查询 0 行输出（合法无 GPU 答案）与命令失败无法区分；修复=default_gpu_command_runner 改严格执行 comm::shell(command, true)，新增 cim_command_runner 只判非零退出，query_gpu_usage 逐腿捕获异常/空输出/解析不出设备并写 probe_failed 与 probe_error、打 MES::_war 留痕；语义为 device_count==0 且至少一条腿报错才置 probe_failed=true，gpu_usage 两字段为 additive（未定位 nvidia-smi 与 CIM 0 行均不算失败）。
+- **fix(examples/灵枢) · T2 闸门三级判定与 probe_error 分流**：症状=真实模型加载报 87488/139370 MiB 量级「内存不足」荒谬拒绝，且探测失败与确认无 GPU 混同；根因=evaluate 用含 KV 估算与 25% 余量的总需求直接对可用 RAM/显存硬判，未消费 T1 失败信号；修复=evaluate 重写为三级判定，probe_failed=true 一律 GateStatus::probe_error 退 3（fail-closed，显存需求不并入 RAM），确认无 GPU 才走 CPU 回退合并 + degraded，权重本体 + 最小驻留脚注硬拒（RAM/显存两口径），总需求超过物理内存 + 页面文件提交上限拒，KV 等动态估算项超出只告警放行；ResourceSnapshot 增 probe_failed/probe_error/ram_commit_bytes，ResourceRequirement 尾部增 weights_ram_bytes/weights_vram_bytes/ram_footnote_bytes，runtime::device memory_usage 增 commit_limit_bytes（Windows 取 GlobalMemoryStatusEx 的 ullTotalPageFile，非 Windows 为 0）。
+- **fix(examples/灵枢) · T2 ctx 同源与权重 gguf 挑选**：症状=闸门按 gguf 广告上限估算 KV 比实际下发 --ctx-size 高估 32–64 倍，目录输入可能把 mmproj 视觉投影当权重；根因=predict_requirement 走 effective_context_tokens 的 4096 哨兵回落 gguf 上限，目录选文件未排除 mmproj；修复=新增 run_plan::explicit_context_tokens（整数且落在 [1,1048576]，含内置缺省 4096 原样采用，缺键/非法回落 4096），build_server_extra_args 与 predict_requirement 共用该实现，v1_runtime.cpp ensure_model 空 params 显式置 context_length=4096；目录选 gguf 改复用 find_weight_gguf（排序 + 排除 mmproj）；tests/ling_shu/CMakeLists.txt 四个目标追加 LINGSHU_RUN_PLAN_SRC 与 ws2_32 以满足链接。
+
+### 📊 验证
+- T1：`test_gpu_discovery.exe` 16 tests PASSED exit 0，live probe device_count=1 / vram_total_mib=8151 / probe_failed=false；ctest -C Release -R "test_(gpu_discovery|communication|device|device_probe|cpu_topology|runtime|runtime_integration)" 7/7 passed exit 0；shell_nonzero_exit_throws 独立通过（退出码 1 抛 runtime_error 含 exit code，不再报执行成功）。
+- T1 hwinfo 对照（2026-12-10，%TEMP%/t1_hwinfo_probe/hwinfo_compare_2026-12-10.txt）：显存 8151 vs 4095（AdapterRam uint32 截断）、合计 8151 vs 4607（未滤核显/虚拟适配器）→ 对照不通过，降级不接入 hwinfo，只保留 shell 退出码加固与 probe_failed 信号。
+- T2：examples 构建产出 ling_shu.exe；本机端到端 --run gemma-4-E2B-it-GGUF 与 Qwen3-4B-Thinking-2507-GGUF 两轮首轮真实回复、EXIT=0，无 87488/139370 量级「内存不足」拒绝。
+- T0 补尾（2026-12-22）：cmake --build build --config Release --target test_lingshu_memory_budget exit 0；ctest --test-dir build -C Release -R "^test_lingshu_memory_budget$" --output-on-failure → 1/1 Passed（0.20 sec，exit 0），exe 直跑 8 tests ran / 8 PASSED；原 predict_uses_effective_context 按 explicit_context_tokens 口径改写为 predict_uses_explicit_context（显式 4096 不回落 gguf 32768、缺键/越界回落 4096），config.md 同步 probe_error/三级判定/提交上限。
+
+### 📌 挂账 / 注意
+- 现场两腿全空的具体拒绝点在受限/沙箱上下文复现不出，未确认；修复后由 probe_failed + probe_error + MES::_war 显式暴露。「未定位 nvidia-smi + CIM 0 行 → probe_failed=false」静默旁路仍在位，与 CIM 32 位截断 + 核显相加（本机 4608，仅主腿失效时暴露）同属已知探测风险。
+- T2 质量轮与 T3 最终质量轮未独立补做；T2 轮新增 C2/C3/C4/C5 钉住用例当时未写，T0 仅改写与本条目直接冲突的 test_lingshu_memory_budget 用例，未扩写其它用例。
+- examples 聚合中 docker-helper 与 my-cloud-server 的 LNK1181 mylib_thread.lib 为 HEAD 既有失效引用，与本条目无关。
 
 ## [Unreleased] - 2026-12-09（Robot Control 相机→yolov8-pose 链路提效 + py 红点追踪，T1–T15/还债/T5 全过）
 

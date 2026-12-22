@@ -44,11 +44,25 @@ mylib_add_simple_test(test_device runtime runtime_device debug_test)
 # 设备显存/内存探测反哺测试（nvidia-smi 后端 + GlobalMemoryStatusEx）
 mylib_add_simple_test(test_device_probe runtime runtime_device debug_test)
 
-# 公共 GPU/显存探测能力桩测试（DriverStore 假 nvidia-smi + CIM 回退）
+# 公共 GPU/显存探测能力桩测试（DXGI 主腿 + nvidia-smi 条件腿注入缝）
 mylib_add_simple_test(test_gpu_discovery runtime runtime_device debug_test)
+
+# DXGI 进程内枚举后端单测（过滤/字段填充纯函数缝 + 真机冒烟取证）
+mylib_add_simple_test(test_dxgi_gpu_probe runtime runtime_device debug_test)
+if(MSVC)
+    # 异常注入用例需要完整 C++ 栈展开语义，消除 C4530
+    target_compile_options(test_dxgi_gpu_probe PRIVATE /EHsc)
+endif()
+
+# 受限上下文 additive 诊断单测（子进程被拒/输出被拦/DXGI 异常，probe_failed 语义不变）
+mylib_add_simple_test(test_gpu_discovery_diagnostics runtime runtime_device debug_test)
+if(MSVC)
+    target_compile_options(test_gpu_discovery_diagnostics PRIVATE /EHsc)
+endif()
 
 # CPU 拓扑查询测试（runtime/device/cpu_topology + Linux physical_cores 纯函数）
 mylib_add_simple_test(test_cpu_topology runtime runtime_device debug_test)
+mylib_add_simple_test(test_hwinfo_snapshot runtime runtime_hwinfo debug_test)
 
 # 通用注册表测试
 mylib_add_simple_test(test_registry runtime_registry debug_test)

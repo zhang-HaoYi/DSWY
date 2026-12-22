@@ -1,6 +1,21 @@
 # 设备能力检测 API 字典
 
-设备能力检测子模块（`runtime/device`，编译目标 `mylib_runtime_device`）用于跨平台获取 CPU / GPU 能力画像与性能监视参数。CPU 检测依赖 CPUID 与系统运行时特征，GPU 采用可插拔探测抽象（默认注册 nvidia-smi 后端，不依赖 RHI/图形 API；无 GPU 时优雅降级为空列表），性能监视基于 `std::chrono` 全平台可用；另有 CPU 拓扑查询（`cpu_topology.hpp`，Windows 实现、非 Windows 返回 invalid），是线程池逻辑线程数与亲和性绑定的单一取数口，以及系统内存可用量查询（`memory_info.hpp`，Windows 经 `GlobalMemoryStatusEx`）。公共 GPU/显存探测能力（`gpu_discovery.hpp`）把 nvidia-smi 定位、CSV 解析与 CIM 回退收敛到一处，并通过 `gpu_usage::probe_failed` 把「探测失败」与「确认无 GPU」分开上报。
+> 适用范围：runtime/device 公共 API、DXGI/hwinfo 后端取数口径与环境拦截诊断。模块文件路径：include/runtime/device/、src/runtime/device/。职责：说明 query_device 统一入口、通用类型、静态清单、GPU 静态/动态取数与 additive 诊断字段语义。交叉链接：[runtime README](./README.md)、[07_api_periodic_timer.md](./07_api_periodic_timer.md)、[验收测试 tests/runtime/test_device.cpp](../../../tests/runtime/test_device.cpp)、[GPU 探测测试 tests/runtime/test_gpu_discovery.cpp](../../../tests/runtime/test_gpu_discovery.cpp)、[诊断测试 tests/runtime/test_gpu_discovery_diagnostics.cpp](../../../tests/runtime/test_gpu_discovery_diagnostics.cpp)。
+
+## 目录
+
+1. [统一入口](#统一入口)
+2. [通用类型（types.hpp）](#通用类型typeshpp)
+3. [静态清单（磁盘 / 网络 / 主板 / 电池）](#静态清单磁盘--网络--主板--电池)
+4. [CpuProbe（cpu_info.hpp）](#cpuprobecpu_infohpp)
+5. [CPU 拓扑查询（cpu_topology.hpp）](#cpu-拓扑查询cpu_topologyhpp)
+6. [GpuProbe / GpuProbeService（gpu_info.hpp）](#gpuprobe--gpuprobeservicegpu_infohpp)
+7. [公共 GPU/显存探测（gpu_discovery.hpp）](#公共-gpu显存探测gpu_discoveryhpp)
+8. [系统内存可用量查询（memory_info.hpp）](#系统内存可用量查询memory_infohpp)
+9. [PerformanceMonitor（performance_monitor.hpp）](#performancemonitorperformance_monitorhpp)
+10. [DXGI 进程内枚举后端（dxgi_gpu_probe.hpp）](#dxgi-进程内枚举后端dxgi_gpu_probehpp)
+
+设备能力检测子模块（`runtime/device`，编译目标 `mylib_runtime_device`，静态清单封装目标 `mylib_runtime_hwinfo`）用于跨平台获取 CPU / GPU 能力画像、静态清单与性能监视参数。CPU 检测依赖 CPUID 与系统运行时特征，`os_version` 经 `RtlGetVersion` 取真实版本、`base_freq_ghz` 优先 CPUID leaf 0x16 并以注册表 ~MHz 兜底、ARM 分支填 brand；GPU 采用可插拔探测抽象，默认注册 DXGI 进程内枚举后端（64 位显存、滤虚拟适配器、填 vendor/kind/backend），nvidia-smi 后端保留可注册性；hwinfo 仅取已证实可信字段填充主板/磁盘/网络/电池静态清单，电池明确标注数据不准确。性能监视基于 `std::chrono` 全平台可用；CPU 拓扑查询（`cpu_topology.hpp`）是线程池逻辑线程数与亲和性绑定的单一取数口；系统内存可用量查询（`memory_info.hpp`）Windows 经 `GlobalMemoryStatusEx`。公共 GPU/显存探测（`gpu_discovery.hpp`）以 DXGI 为主腿、nvidia-smi 为条件腿，通过 `gpu_usage::probe_failed` 把「探测失败」与「确认无 GPU」分开上报，并以 additive 诊断字段与告警日志暴露疑似环境拦截。
 
 ## 统一入口
 
@@ -19,8 +34,11 @@ namespace runtime::device
 ### 函数
 
 ```cpp
-// 产出一份完整的设备信息（CPU + GPU 列表 + OS 概况）
+// 产出一份完整的设备信息（CPU + GPU 列表 + OS 概况 + 静态清单）
 device_info query_device();
+
+// additive 重载：以注入的 hwinfo 快照填充静态清单，既有签名与语义不变
+device_info query_device(const HwinfoSnapshot& snapshot);
 
 // 获取缓存后的设备信息（首次调用时采集并缓存，线程安全）
 const device_info& cached_device();
@@ -33,6 +51,7 @@ const device_info& cached_device();
 
 auto info = runtime::device::query_device();
 // info.cpu.arch / info.cpu.features / info.gpus / info.os_name ...
+// info.inventory_ 见「静态清单」一节；电池字段数据不准确
 
 const auto& cached = runtime::device::cached_device();  // 惰性缓存，不重复采集
 ```
@@ -82,7 +101,7 @@ struct cpu_info {
     std::string brand;                   // 品牌字符串（CPU 型号描述）
     std::size_t hw_threads = 0;          // 硬件线程数（尽力而为）
     std::size_t physical_cores = 0;      // 物理核心数（尽力而为，未知为 0）
-    double base_freq_ghz = 0.0;          // 基准频率 GHz（尽力而为，未知为 0）
+    double base_freq_ghz = 0.0;          // 基准频率 GHz（Windows x86 取 CPUID leaf 0x16，注册表 ~MHz 兜底；未知为 0）
     std::vector<cpu_feature> features;   // 支持的指令集特性
 
     bool supports(cpu_feature f) const;  // 是否支持指定特性
@@ -93,7 +112,7 @@ struct gpu_info {
     std::string name;                    // 设备名称
     std::string vendor;                  // 厂商
     gpu_kind kind = gpu_kind::unknown;   // 类别
-    gpu_backend backend = gpu_backend::none;  // 探测到的主后端（无探测时为 none）
+    gpu_backend backend = gpu_backend::none;  // 探测到的主后端（DXGI 填 d3d12；无探测时为 none）
     std::size_t vram_bytes = 0;          // 显存字节（未知为 0）
     bool has_compute = false;            // 是否具备通用计算能力
     bool available = false;              // 是否实际探测到（未探到为 false）
@@ -103,7 +122,9 @@ struct device_info {
     cpu_info cpu;                        // CPU 信息
     std::vector<gpu_info> gpus;          // GPU 列表（可能为空）
     std::string os_name;                 // 操作系统名称
-    std::string os_version;              // 操作系统版本（尽力而为）
+    std::string os_version;              // 操作系统版本（Windows 取 RtlGetVersion 真实 major.minor.build）
+
+    StaticInventory inventory_;          // additive：新增字段置于末尾，电池数据不准确
 
     std::string to_string() const;
 };
@@ -117,6 +138,62 @@ if (ci.supports(runtime::device::cpu_feature::avx2)) {
     // 启用 AVX2 优化路径
 }
 ```
+
+---
+
+## 静态清单（磁盘 / 网络 / 主板 / 电池）
+
+### 头文件
+
+```cpp
+#include "runtime/device/types.hpp"           // StaticInventory 及各条目结构
+#include "runtime/device/hwinfo_snapshot.hpp" // 注入缝使用的快照类型
+#include "runtime/device/device.hpp"          // query_device(const HwinfoSnapshot&)
+```
+
+### 数据结构
+
+| 结构 | 字段 | 说明 |
+|------|------|------|
+| DiskInventory | valid_ / vendor_ / model_ / serial_number_ / size_bytes_ / free_bytes_ | 磁盘型号、容量与剩余；字节为单位 |
+| NetworkInventory | valid_ / interface_index_ / description_ / mac_ / ip4_ / ip6_ | 网络接口、MAC 与 IPv4/IPv6 地址 |
+| MainboardInventory | valid_ / vendor_ / model_ | 主板厂商与型号（hwinfo 的 name 字段） |
+| BatteryInventoryInaccurate | valid_ / data_accurate_ / model_ / vendor_ / serial_number_ / technology_ / energy_full_ / charging_ | 电池占位字段，数据不准确；data_accurate_ 恒为 false |
+| StaticInventory | valid_ / mainboard_ / disks_ / networks_ / batteries_ / any_valid() | 静态清单整体；任一分区有效时 valid_ 为 true |
+
+### 字段与取数口径
+
+- 来源：T1 hwinfo 封装层已证实可信字段。显存、CPU 缓存与利用率、GPU 频率与核心数、内存 available/free 等不可信字段一律不取；显存仍走 gpu_info 链路（见 [GpuProbe / GpuProbeService](#gpuprobe--gpuprobeservicegpu_infohpp)）。
+- query_device() 进程内只采集一次 hwinfo 快照：WMI/COM 有开销，且与宿主 COM 生命周期相关；query_device(const HwinfoSnapshot&) 是 additive 注入缝，供单测覆盖有效与无效口径。
+- 非 Windows 或采集失败：StaticInventory::valid_ 为 false，各列表为空，to_string() 输出“静态清单: 未取到”（C7）。
+- additive 边界：新字段置于 device_info 末尾；既有 cpu/gpus/os_name/os_version 的顺序、类型与语义不变，query_device() 原签名与 probe_failed 判定不变（C1）。
+
+### 使用示例
+
+```cpp
+auto info = runtime::device::query_device();
+if (info.inventory_.valid_) {
+    const auto& board = info.inventory_.mainboard_;  // vendor_ / model_
+    for (const auto& d : info.inventory_.disks_) {
+        // d.model_ / d.size_bytes_ / d.free_bytes_
+    }
+    // 电池字段仅供占位，禁止据此判断容量或续航
+}
+std::string text = info.to_string();  // 末尾含静态清单段
+```
+
+### 易错点
+
+- hwinfo 不可信字段清单（一律不取、封装层无暴露口）：显存（WMI AdapterRAM 为 32 位截断且未滤核显/虚拟适配器，8151→4095、合计 4608 为历史事故值，显存真值只走 DXGI）、内存 available/free（available==free 且失败返 -1，与 GlobalMemoryStatusEx 口径不同）、CPU 缓存与利用率（缓存单位 KB 当 Bytes、两利用率接口相差 100 倍）、GPU 频率与核心数（HWINFO_GPU_OPENCL 默认 OFF，恒 0）。
+- 电池数据不准确：Windows 下 hwinfo 电池为桩实现（energy_full_ 恒 1、vendor_/serial_/technology_ 为桩值、charging_ 恒 false）。用户裁定原话「先纳入吧，标注不准确。」BatteryInventoryInaccurate::data_accurate_ 恒为 false，映射层无条件写入 false，禁止据此做容量、续航或充电状态判断。
+- IPv6 缺失已知限制：本机 hwinfo 网络 ip6_ 为空，而 CIM Win32_NetworkAdapterConfiguration 有 IPv6 地址；按可信字段口径只透传 hwinfo ip6_、不新增 CIM 取数口，故 NetworkInventory::ip6_ 可能持续为空，不影响接口/MAC/IPv4。
+- 磁盘容量与剩余是 hwinfo WMI 口径（字节），to_string() 以 MB 展示；与系统内存可用量（memory_info.hpp 的 GlobalMemoryStatusEx）口径不同，不得混用。
+- 网络 valid_ 仅表示接口字段可读，不代表接口处于连接状态；虚拟网卡也会出现在列表中，MAC/IP 为空属正常。
+- 显存绝不从静态清单读取；GPU 总容量仍由 GpuProbe / DXGI 后端供给（见公共 GPU/显存探测一节）。
+
+### 验收测试
+
+[tests/runtime/test_device.cpp](../../../tests/runtime/test_device.cpp) 的 static_inventory_* 用例覆盖 additive 布局、注入映射、to_string 透出、无效缝与非 Windows valid=false、电池不准确标志及真机旁证。
 
 ---
 
@@ -298,7 +375,7 @@ const std::uint32_t threads = runtime::device::logical_thread_count();  // 恒 >
 
 ### 说明
 
-runtime 层不引入重型 RHI/图形 API 依赖，因此 GPU 探测采用**可插拔**抽象。默认注册 nvidia-smi 探测后端（`NvidiaSmiProbe`，`nvidia_smi_probe.hpp`），通过 `comm::ProcessPipe` 子进程调用系统 `nvidia-smi`，解析 CSV 输出填充 `gpu_info.vram_bytes`（显存 MiB × 1024 × 1024 换算为字节）；不链接 CUDA/NVML 开发库或任何图形 API。当测试机无 NVIDIA GPU、无驱动或 `nvidia-smi` 不在 PATH 时，该后端返回空列表（优雅降级，`available=false`），上层不应视作失败。上层（如 RHI 模块）也可实现并注册自己的 `GpuProbe`，复用统一数据结构与查询入口，避免 runtime 与具体图形后端耦合。
+runtime 层不引入重型 RHI/图形 API 依赖，因此 GPU 探测采用**可插拔**抽象。默认注册 DXGI 进程内枚举后端（`DxgiGpuProbe`，`dxgi_gpu_probe.hpp`）与 nvidia-smi 兼容后端（`NvidiaSmiProbe`，`nvidia_smi_probe.hpp`）；`query_all()` 采用 DXGI 优先短路：DXGI 枚举到设备即以其静态清单为准，仅当 DXGI 无结果（非 Windows / 无驱动）才回退其余已注册后端，避免同一物理卡被重复上报。DXGI 显存取 64 位 `DedicatedVideoMemory`，不链接 CUDA/NVML 开发库；无 GPU 时优雅降级为空列表（`available=false`），上层不应视作失败。上层（如 RHI 模块）也可实现并注册自己的 `GpuProbe`，复用统一数据结构与查询入口。
 
 **与 rhi 显存监视器的职责边界（两者共存，不是替换）**：本模块的 `GpuProbe` 面向灵枢资源闸门/非图形场景，提供静态容量（`gpu_info.vram_bytes`）+ 设备清单 + 系统 RAM 可用量（`memory_info.hpp`），**没有 `used_bytes`/`usage_pct` 字段**；rhi 的 `dx12_vram_monitor` / `gl_vram_monitor` / `vk_vram_monitor` 保留上下文绑定（LUID 对齐）的实时水位监控，供 buffer pool 溢出控制使用。`nvidia-smi` 输出不含 LUID，用其替换 rhi 监视器会复现 2026-11-01 绑错适配器事故，故两条链路各守其职。
 
@@ -329,8 +406,8 @@ public:
 |------|------|
 | `register_probe(name, probe)` | 注册后端探测器；重复注册同名后端返回 `already_exists`（错误 `mylib::result<void>`） |
 | `unregister_probe(name)` | 注销指定后端探测器，返回是否注销成功 |
-| `query_all()` | 查询所有已注册后端探测到的 GPU 列表；默认含 `nvidia_smi`，无 GPU 时返回空列表属正常降级 |
-| `registered_backends()` | 查询当前已注册的探测后端名称（默认含 `nvidia_smi`） |
+| `query_all()` | DXGI 优先短路：DXGI 有结果即返回其静态清单，仅当 DXGI 空结果时回退其余已注册后端；无 GPU 时返回空列表属正常降级 |
+| `registered_backends()` | 查询当前已注册的探测后端名称（默认含 `dxgi` 与 `nvidia_smi`） |
 
 ### 使用示例
 
@@ -351,13 +428,15 @@ public:
 static MyDx12Probe probe;
 runtime::device::GpuProbeService::register_probe("d3d12", &probe);
 
-// 统一查询（默认后端已含 nvidia_smi，无需手动注册）
+// 统一查询（默认已含 dxgi 优先后端与 nvidia_smi 兼容后端，无需手动注册）
 auto gpus = runtime::device::GpuProbeService::query_all();
 ```
 
-### 默认 nvidia-smi 后端
+### 默认后端：DXGI 优先与 nvidia-smi 兼容
 
-默认注册的 `NvidiaSmiProbe`（`nvidia_smi_probe.hpp`）以子进程方式执行：
+`DxgiGpuProbe`（`dxgi_gpu_probe.hpp`）为默认主后端，进程内枚举适配器、滤除软件/远程/虚拟适配器并按 LUID 去重，逐卡填 `vendor`、`kind`、`backend=d3d12` 与 64 位 `vram_bytes`（细节见 [DXGI 进程内枚举后端](#dxgi-进程内枚举后端dxgi_gpu_probehpp)）。
+
+`NvidiaSmiProbe`（`nvidia_smi_probe.hpp`）保留类与可注册性以兼容既有调用方，以子进程方式执行：
 
 ```
 nvidia-smi --query-gpu=name,vendor,memory.total,memory.used,memory.free --format=csv,noheader,nounits
@@ -377,9 +456,9 @@ nvidia-smi --query-gpu=name,vendor,memory.total,memory.used,memory.free --format
 
 ### 说明
 
-面向资源闸门等非图形场景的 GPU/显存统一取数口：默认链路先定位 nvidia-smi（显式候选目录 → DriverStore 递归搜索 → PATH 兜底）执行 CSV 查询，解析不到设备时回退 CIM Win32_VideoController；定位、nvidia-smi 执行、CIM 执行三段均可通过 `gpu_discovery_io` 注入桩。入口不抛异常，命令腿的失败改由结果结构上报，不再静默归零。
+面向资源闸门等非图形场景的 GPU/显存统一取数口：主腿为 DXGI 进程内枚举（静态显存总量、卡数、是否检出 NVIDIA 驱动），条件腿仅在识别到 NVIDIA 卡时执行 nvidia-smi（只取利用率与已用显存）；旧 CIM Win32_VideoController 回退与主路径 DriverStore 递归已从主链路移除。DXGI 枚举、nvidia-smi 定位与执行均可通过 `gpu_discovery_io` 注入桩。入口不抛异常，失败经结果结构上报，不再静默归零。
 
-与 `gpu_info.hpp` 的 `GpuProbe` 分工：`GpuProbe` 是可插拔后端注册表（能力画像、设备清单），本节的 `query_gpu_usage` 是「容量 + 利用率 + 失败信号」的单一取数口，供资源闸门判定用；两者共存，不是替换。
+与 `gpu_info.hpp` 的 `GpuProbe` 分工：`GpuProbe` 是可插拔后端注册表（能力画像、静态设备清单），本节的 `query_gpu_usage` 是「容量 + 利用率 + 失败信号 + additive 诊断」的单一取数口，供资源闸门判定用；两者共存，不是替换，也不接入 rhi 的 LUID 水位监视链。
 
 ### 数据结构
 
@@ -387,32 +466,50 @@ nvidia-smi --query-gpu=name,vendor,memory.total,memory.used,memory.free --format
 struct gpu_usage {
     float utilization_pct = 0.0f;  // 多卡平均利用率
     float vram_used_mib = 0.0f;    // 已用显存合计
-    float vram_total_mib = 0.0f;   // 总显存合计
-    int device_count = 0;          // 探测到的 GPU 数量
+    float vram_total_mib = 0.0f;   // 总显存合计（DXGI 64 位真值）
+    int device_count = 0;          // 探测到的 GPU 数量（DXGI 主腿供给）
     bool probe_failed = false;     // 探测失败（腿报错），与「确认无 GPU」区分
     std::string probe_error;       // 失败原因，多腿用中文分号连接
+
+    // additive 诊断字段：不参与 probe_failed 判定
+    bool dxgi_available_ = false;           // DXGI 进程内枚举是否成功完成
+    bool nvidia_driver_detected_ = false;   // 本机是否检出 NVIDIA 驱动（DXGI 识别）
+    bool env_intercept_suspected_ = false;  // 疑似环境拦截信号
+    std::string diagnostic_detail_;         // 诊断上下文，含本机 NVIDIA 驱动检出=是/否
 };
 ```
 
-### probe_failed 语义（判定分流的单一依据）
+### probe_failed 语义（判定分流的单一依据，严格不变）
 
 | 情形 | probe_failed | device_count | 上层动作 |
 |---|---|---|---|
-| nvidia-smi 腿给出设备行 | false | 大于 0 | 按显存判定 |
-| 命令非零退出 / 执行器抛异常 / 空输出 / 有输出解析不出设备 | true | 0 | 视作探测失败（fail-closed），不得当作无 GPU |
-| 未定位到 nvidia-smi（无 NVIDIA 驱动）且 CIM 正常返回 0 个适配器 | false | 0 | 确认无 GPU，可走 CPU 回退 |
+| DXGI 主腿枚举到设备（nvidia-smi 条件腿成功/失败/未定位） | false | 大于 0 | 按显存判定；条件腿异常时看 additive 诊断 |
+| 命令非零退出 / 执行器抛异常 / 空输出 / 有输出解析不出设备 / DXGI 枚举抛异常，且 DXGI 0 卡 | true | 0 | 视作探测失败（fail-closed），不得当作无 GPU |
+| DXGI 枚举成功返回 0 卡且无腿报错（含无 NVIDIA 驱动、未定位 nvidia-smi） | false | 0 | 确认无 GPU，可走 CPU 回退 |
 
-判定规则：`probe_failed = (device_count == 0) 且至少一条腿报错`。`probe_error` 在 `probe_failed` 为 true 时必非空；已探到设备时也可能带部分腿的失败说明，判定一律以 `probe_failed` 为准。
+判定规则恒为 `probe_failed = (device_count == 0) && !failures.empty()`（即 `!probe_error.empty()`），与 additive 诊断字段完全解耦。`probe_error` 在 `probe_failed` 为 true 时必非空；已探到设备时也可能带部分腿的失败说明，判定一律以 `probe_failed` 为准。
 
-### 命令执行接缝与退出码口径
+### additive 环境拦截诊断（不参与判定）
+
+| 字段 | 触发条件 | 含义 |
+|---|---|---|
+| `dxgi_available_` | DXGI 枚举未抛异常 | 进程内枚举是否成功完成 |
+| `nvidia_driver_detected_` | DXGI 识别到 NVIDIA 设备 | 本机是否检出 NVIDIA 驱动，作为诊断上下文 |
+| `env_intercept_suspected_` | 子进程被拒/空输出（输出被拦）/解析不出设备/DXGI 枚举异常或上报拦截标记 | 疑似环境拦截信号；未定位 nvidia-smi 不置此标志 |
+| `diagnostic_detail_` | 任意诊断信号或 nvidia-smi 未定位 | 原因与输出预览；非空时必含「本机 NVIDIA 驱动检出=是/否」 |
+
+当 `env_intercept_suspected_` 为 true 时额外打印 `MES::_war` 告警并附 `probe_failed` 状态，即使 DXGI 已给出静态清单（此时 `probe_failed=false`）也能在受限上下文留痕。「未定位 nvidia-smi」兼容未安装、PATH 缺失与 32 位 WOW64 重定向：写 `diagnostic_detail_` 上下文但不置拦截标志、不改 `probe_failed`，用于消除 12-10 记录的静默旁路。
+
+### 注入接缝与退出码口径
 
 | 接缝 | 默认实现 | 失败口径 |
 |---|---|---|
-| `default_gpu_command_runner` | `comm::shell(command, true)` | 非零退出码或空输出上抛 `std::runtime_error`（nvidia-smi 只要有设备必有 CSV 行，空输出即异常） |
-| CIM 腿默认执行器（实现在 src/runtime/device/gpu_discovery.cpp 内部） | `comm::shell(command)` | 只把非零退出码判失败；CIM 查询带适配器过滤器，0 行输出是合法的无 GPU 答案 |
-| `locate_smi` | `default_smi_locator()` | 未定位返回空串，属正常状态，不记失败 |
+| `probe_dxgi_` | `default_dxgi_inventory_probe()` → `probe_dxgi_inventory()` | 非 Windows 枚举接缝为空、返回无效清单；异常时置 `environment_intercepted_` 并记失败 |
+| `locate_smi` | `make_lightweight_smi_locator(default_gpu_search_paths())`（候选 + PATH，无 DriverStore 递归） | 未定位返回空串，属正常状态，只写诊断上下文、不记失败 |
+| `run_smi` | `default_gpu_command_runner` → `comm::shell(command, true)` | 非零退出码或空输出上抛 `std::runtime_error`，由编排逐腿捕获记失败 |
+| `run_cim` / `cim_query` | `default_cim_vram_query()` 恒返回空串 | 仅保留字段与签名兼容，新编排不再调用 |
 
-`comm::shell` 的退出码口径（本轮加固，见 include/communication/shell.hpp）：非零退出码一律上抛，不再把失败命令记成「执行成功」；日志改在取到退出码之后打印，并带退出码与输出预览。可选参数 `fail_on_empty_output` 打开时，退出码为 0 但标准输出为空也按失败处理。
+`comm::shell` 的退出码口径（见 include/communication/shell.hpp）：非零退出码一律上抛，不再把失败命令记成「执行成功」；日志改在取到退出码之后打印，并带退出码与输出预览。可选参数 `fail_on_empty_output` 打开时，退出码为 0 但标准输出为空也按失败处理。
 
 ### 使用示例
 
@@ -428,11 +525,21 @@ if (gpu.probe_failed) {
 } else {
     // 确认无 GPU：可走 CPU 回退
 }
+if (gpu.env_intercept_suspected_) {
+    // additive 诊断：仅用于告警/取证，不改变上层分流
+    std::cerr << "疑似环境拦截：" << gpu.diagnostic_detail_ << std::endl;
+}
 ```
+
+### 易错点
+
+- 诊断信号与 `probe_failed` 解耦：`env_intercept_suspected_` 与 `diagnostic_detail_` 不参与判定；DXGI 已给出静态清单时，nvidia-smi 子进程被拒会使 `probe_failed=false` 但 `env_intercept_suspected_=true`，告警与资源闸门分流须分别消费。
+- 显存总量一律不取 WMI AdapterRAM（32 位截断历史故障），也不把 GPU 频率/核心数从 hwinfo 静态清单带入。
+- 主路径不做 DriverStore 递归定位；兼容定位器 `make_smi_locator` 仅供 `NvidiaSmiProbe` 既有可注册路径使用。
 
 ### 验收测试
 
-tests/runtime/test_gpu_discovery.cpp：定位与解析（DriverStore 假 nvidia-smi、CIM 回退、真机 CSV）、失败信号（执行器抛异常、空输出、解析不出、CIM 异常、干净空探测不算失败）、`comm::shell` 非零退出码上抛与空输出开关。
+[tests/runtime/test_gpu_discovery.cpp](../../../tests/runtime/test_gpu_discovery.cpp)（16 例：DXGI 主腿与 nvidia-smi 条件腿、四类 probe_failed 判定、干净空探测、真机 CSV 与 `comm::shell` 退出码口径）、[tests/runtime/test_gpu_discovery_diagnostics.cpp](../../../tests/runtime/test_gpu_discovery_diagnostics.cpp)（11 例：子进程被拒/输出被拦/解析失败/DXGI 异常/未定位的 additive 诊断与 probe_failed 不变量）、[tests/runtime/test_dxgi_gpu_probe.cpp](../../../tests/runtime/test_dxgi_gpu_probe.cpp)（17 例：过滤、字段填充与真机枚举）。
 
 ---
 
@@ -533,3 +640,32 @@ while (running) {
     double avg = mon.average_ms();
 }
 ```
+
+---
+
+## DXGI 进程内枚举后端（dxgi_gpu_probe.hpp）
+
+### 头文件
+
+```cpp
+#include "runtime/device/dxgi_gpu_probe.hpp"
+```
+
+### 说明
+
+Windows 下经 `CreateDXGIFactory1` / `EnumAdapters1` / `GetDesc1` 进程内枚举适配器，取 64 位 `DedicatedVideoMemory` 作显存真值，根治 WMI `AdapterRAM` 的 32 位截断与核显相加历史故障。纯函数缝覆盖过滤、字段填充与清单汇总，便于无 DXGI 环境单测；非 Windows 不链接 dxgi、默认枚举接缝为空（无效降级，C7）。
+
+### 过滤与字段规则
+
+| 项目 | 口径 |
+|---|---|
+| 滤除 | `DXGI_ADAPTER_FLAG_SOFTWARE`(2)、`DXGI_ADAPTER_FLAG_REMOTE`(1)、`remote_`、Microsoft Basic Render Driver、D3DKMT 识别的间接显示/软件虚拟适配器（Windows 动态取 `gdi32.dll` 导出，无新增链接依赖） |
+| 去重 | 按 64 位打包 `AdapterLuid`（高 32 位 HighPart、低 32 位 LowPart）去重，LUID 为 0 的注入桩不参与；真实同型号多卡 LUID 不同，不误折叠 |
+| vendor | VendorId 0x10DE → NVIDIA、0x1002 → AMD、0x8086 → Intel |
+| kind | 按描述与厂商判 integrated / discrete（含 AMD Radeon(TM) 610M 移动核显） |
+| backend | 统一填 `gpu_backend::d3d12`（DXGI 是 D3D12 的枚举骨架） |
+| 诊断 | `DxgiStaticInventory::environment_intercepted_` 与 `detail_` 承载枚举异常/拦截上下文，由 `query_gpu_usage` 透出为 additive 诊断 |
+
+### 验收测试
+
+[tests/runtime/test_dxgi_gpu_probe.cpp](../../../tests/runtime/test_dxgi_gpu_probe.cpp) 的 17 例覆盖三厂商字段、8 GiB 显存不截断、软件/远程/虚拟适配器滤除、LUID 去重与真机逐卡冒烟；真机对照见检查点 `T2-gpu-probe-measurements.md`（本机 2 卡、NVIDIA 7898 MiB 未回退 4095/4608）。

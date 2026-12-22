@@ -119,6 +119,32 @@ mylib_find_common_deps()
 mylib_log_config("vcpkg模式" "${MYLIB_VCPKG_EFFECTIVE_MODE}")
 
 # ==============================================================================
+# hwinfo 可信静态清单封装（仅 Windows 接入 lfreist-hwinfo；非 Windows 不引入依赖）
+# ==============================================================================
+add_library(mylib_runtime_hwinfo STATIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/device/hwinfo_snapshot.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/runtime/device/hwinfo_snapshot.hpp
+)
+target_include_directories(mylib_runtime_hwinfo PUBLIC
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+if(WIN32)
+    find_package(lfreist-hwinfo CONFIG REQUIRED)
+    # 安装树导出不引用外部 imported 目标，构建树照常获得 lfreist-hwinfo 符号面
+    target_link_libraries(mylib_runtime_hwinfo PUBLIC
+        $<BUILD_INTERFACE:lfreist-hwinfo::hwinfo>)
+    mylib_log_config("lfreist-hwinfo" "已找到（Windows 可信字段封装）")
+endif()
+if(MSVC)
+    # WMI/COM 异常捕获需要完整 C++ 栈展开语义
+    target_compile_options(mylib_runtime_hwinfo PUBLIC /EHsc)
+endif()
+mylib_set_platform_definitions(mylib_runtime_hwinfo)
+mylib_set_platform_compile_options(mylib_runtime_hwinfo)
+mylib_link_platform_libs(mylib_runtime_hwinfo)
+
+# ==============================================================================
 # RHI 后端存在性宏（全局，必须在 add_subdirectory(src) 前定义）
 # ==============================================================================
 # 语义：本次构建中哪些 RHI 后端"被编译进了工程"（≠ 是否链接到某个目标）。

@@ -45,7 +45,7 @@ public:
     // 注销指定后端探测器，返回是否注销成功
     static bool unregister_probe(const std::string& backend_name);
 
-    // 查询所有已注册后端探测到的 GPU 列表
+    // 查询 GPU 列表：DXGI 优先短路，仅当 DXGI 无结果时回退其余已注册后端
     static std::vector<gpu_info> query_all();
 
     // 查询当前已注册的探测后端名称

@@ -149,6 +149,10 @@
       "name": "quickjs-ng",
       "default-features": false,
       "features": ["libc"]
+    },
+    {
+      "name": "lfreist-hwinfo",
+      "platform": "windows"
     }
   ],
   "overrides": [

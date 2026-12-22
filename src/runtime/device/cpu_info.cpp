@@ -141,6 +141,81 @@ cpu_arch detect_arch() {
 #endif
 }
 
+#if defined(_WIN32)
+// 打开处理器 0 的注册表键；失败返回 false，成功时调用方负责关闭。
+bool open_cpu_registry_key(HKEY& key_out) {
+    return ::RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                           L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                           0, KEY_READ, &key_out) == ERROR_SUCCESS;
+}
+
+// 注册表 ~MHz：与 hwinfo CPU 可信时钟（WMI MaxClockSpeed）同源的 OS 口径，
+// 用作 CPUID leaf 0x16 不可用时的兜底。advapi32 已由平台库链接，不新增依赖。
+std::int64_t query_trusted_clock_mhz_windows() {
+    HKEY key = nullptr;
+    if (!open_cpu_registry_key(key)) return 0;
+    DWORD mhz = 0;
+    DWORD type = 0;
+    DWORD size = sizeof(mhz);
+    const LSTATUS st = ::RegQueryValueExW(key, L"~MHz", nullptr, &type,
+                                          reinterpret_cast<LPBYTE>(&mhz), &size);
+    ::RegCloseKey(key);
+    if (st != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(mhz)) return 0;
+    return static_cast<std::int64_t>(mhz);
+}
+
+// 注册表 ProcessorNameString：ARM brand 的可信来源。
+std::string query_cpu_brand_windows() {
+    HKEY key = nullptr;
+    if (!open_cpu_registry_key(key)) return std::string();
+    WCHAR buf[256] = {0};
+    DWORD type = 0;
+    DWORD size = sizeof(buf);
+    const LSTATUS st = ::RegQueryValueExW(key, L"ProcessorNameString", nullptr, &type,
+                                          reinterpret_cast<LPBYTE>(buf), &size);
+    ::RegCloseKey(key);
+    if (st != ERROR_SUCCESS || type != REG_SZ || size < sizeof(WCHAR)) return std::string();
+    DWORD chars = size / sizeof(WCHAR);
+    if (chars > 0 && buf[chars - 1] == L'\0') --chars;
+    if (chars == 0) return std::string();
+    const int bytes = ::WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(chars),
+                                            nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return std::string();
+    std::string out(static_cast<std::size_t>(bytes), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, buf, static_cast<int>(chars),
+                          &out[0], bytes, nullptr, nullptr);
+    return out;
+}
+#endif
+
+#if defined(__linux__) || defined(__gnu_linux__)
+// Linux /proc/cpuinfo 首个型号串：优先 model name，退 Hardware / Processor。
+std::string query_cpu_brand_linux() {
+    std::FILE* f = std::fopen("/proc/cpuinfo", "r");
+    if (f == nullptr) return std::string();
+    static const char* const keys[] = {"model name", "Hardware", "Processor"};
+    char line[512] = {0};
+    std::string result;
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+        const std::string text(line);
+        for (const char* key : keys) {
+            const std::size_t pos = text.find(key);
+            if (pos == std::string::npos) continue;
+            const std::size_t colon = text.find(':', pos);
+            if (colon == std::string::npos) continue;
+            const std::string value = text.substr(colon + 1);
+            const std::size_t end = value.find_last_not_of(" \t\r\n");
+            if (end == std::string::npos) continue;
+            result = value.substr(0, end + 1);
+            break;
+        }
+        if (!result.empty()) break;
+    }
+    std::fclose(f);
+    return result;
+}
+#endif
+
 }  // namespace
 
 // ==============================================================================
@@ -326,6 +401,22 @@ void CpuProbe::detect_x86(cpu_info& info) {
         if (e != std::string::npos) tmp = tmp.substr(0, e + 1);
         info.brand = tmp;
     }
+
+    // 基准频率：优先 CPUID leaf 0x16 的 EAX（标称基频 MHz）。
+    // 不支持该 leaf 时寄存器内容非频率，trusted_clock_to_ghz 的区间校验会拒绝。
+    std::int64_t base_clock_mhz = 0;
+    if (max_base >= 0x16) {
+        int freq[4] = {0};
+        cpuid(0x16, 0, freq);
+        base_clock_mhz = static_cast<std::int64_t>(freq[0]);
+    }
+    info.base_freq_ghz = detail::trusted_clock_to_ghz(base_clock_mhz);
+    if (info.base_freq_ghz <= 0.0) {
+#if defined(_WIN32)
+        // 兜底取同源可信时钟；直接链接 hwinfo 封装层需改 CMake，超出 T3 范围（C8）。
+        info.base_freq_ghz = detail::trusted_clock_to_ghz(query_trusted_clock_mhz_windows());
+#endif
+    }
 }
 #endif  // MYLIB_DEVICE_X86
 
@@ -385,6 +476,17 @@ void CpuProbe::detect_arm(cpu_info& info) {
 #ifdef __APPLE__
     info.vendor = "Apple";
 #endif
+
+    // brand：从可信来源补齐，纯函数缝 fill_arm_brand 可注入型号串单测，
+    // 仅在 ARM 架构生效，x86 既有 brand 行为不变。
+    std::string model;
+#if defined(_WIN32)
+    model = query_cpu_brand_windows();
+#elif defined(__linux__) || defined(__gnu_linux__)
+    model = query_cpu_brand_linux();
+#endif
+    detail::fill_arm_brand(info, model);
+
     info.features = std::move(feats);
 }
 #endif  // MYLIB_DEVICE_ARM
