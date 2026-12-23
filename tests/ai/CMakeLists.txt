@@ -27,7 +27,7 @@ add_subdirectory(demo)
 add_subdirectory(tool)
 
 # ------------------------------------------------------------------------------
-# 智能体框架测试（AI::agent：上下文装配 / 输出解析 / 自流转轮转引擎）
+# 配置驱动 agent 基础测试
 # ------------------------------------------------------------------------------
 add_subdirectory(agent)
 
@@ -585,6 +585,7 @@ add_test(NAME test_dag_adaptive_slicing COMMAND test_dag_adaptive_slicing)
 # test_ai 聚合目标：一键编译本目录全部测试
 # ------------------------------------------------------------------------------
 add_custom_target(test_ai DEPENDS
+    test_ai_agent
     test_ai_network
     test_network_minimal
     test_train_debug

@@ -125,15 +125,15 @@ namespace modules {
 }
 }
 
-// AI agent 模块 - 自流转长跑智能体预设框架，依赖 message, config, AI
+// AI Agent 模块 - 配置驱动、后端无关的 agent 组装，依赖 message, config, file
 namespace mylib {
 namespace modules {
     inline void register_ai_agent_module() {
         module_meta meta;
-        meta.name = "ai_agent";
+        meta.name = "AI.agent";
         meta.version = "1.0.0";
-        meta.priority = 650;
-        meta.deps = {"message", "config", "AI"};
+        meta.priority = 700;
+        meta.deps = {"message", "config", "file"};
         module_loader::instance().register_module(meta);
     }
 }

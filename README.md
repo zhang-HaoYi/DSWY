@@ -178,8 +178,8 @@ cmake --preset x64-debug-manifest
 | `mylib_docker` | Docker IPC（无 nlohmann_json 时退化 INTERFACE） | STATIC |
 | `mylib_python` / `mylib_aria2` / `mylib_ffmpeg` / `mylib_whisper` | 外部工具集成（依赖缺失时退化 INTERFACE；whisper 需 `res/bin/whisper-runtime/whisper_worker.exe`） | STATIC |
 | `mylib_ai_client` | LLM 客户端 | STATIC |
-| `mylib_ai_agent` | 智能体轮转引擎（agent_loop） | STATIC |
 | `mylib_ai_tool` | 工具定义与执行 | STATIC |
+| `mylib_ai_agent` | 配置驱动的 agent 基础（后端无关，JSON 组装与数据流转） | STATIC |
 | `mylib_ai_neural_network` | 现行神经网络（配置驱动、DAG、GPU 常驻前反向） | STATIC |
 | `mylib_ai_neural_network_v3` + `_frontend` / `_executor` / `_processors` / `_train` / `_data` | v3 新栈拆分目标 | STATIC |
 | `mylib_ai_network` / `mylib_ai_network_gpu` | 旧分支神经网络（已停止维护，代码保留继续构建） | STATIC |
@@ -244,8 +244,8 @@ cmake --preset x64-debug-manifest
 | [AI/neural_network](include/AI/neural_network/README.md) | 神经网络现行中心（模块化，配置驱动）：**布局抽象**（`LayoutKind` image/sequence，注册时声明布局，DAG 构建时校验兼容性）；13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）+ **融合算子 `conv_bn_silu`**（推理态 conv→bn→silu 单 pass 融合，GPU 已生效）；**DAG 自动推导**（`fuse_conv_bn_silu` pass）+ **路由一致性**（`DAGBuildResult.connections` 保存融合后生效连接）；**注册根治**（`ensure_built_in_registered()` 幂等入口，消除 45+ 处 force_register 冗余）；**CMake 拆分**（`mylib_ai_neural_network` 独立目标，v3 新栈另拆 6 个子目标）；YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器、DAGTrainer（按 connections 拓扑执行前向/反向，检测损失走整批 [B,C,H,W] 一次前向 + 逐样本损失/梯度切片 + 整批一次反向；val/test 评估走 Dataset 基类统一 `indices_by_split` 接口）、TaskAlignedAssigner 目标分配、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset、InferenceEngine DAG 模式+DFL decode+NMS、**AsyncInferenceEngine 异步流水线**（单 worker 串行 predict + 有界输入队列深度 2 DropOldest + 结果单槽最新覆盖 + AsyncResult frame_id，demo 最新框表模式消费；submit_frame 裸帧提交 worker 内 letterbox + motion_compensator 运动补偿取结果侧速度×延迟外推框，默认开）、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler；**GPU 权重驻留**（Parameter 版本号置脏、conv2d/dense 权重 GPU 驻留零重传、BN 训练态统计驻留 GPU、SPPF 整链 GPU 驻留前向）；**全算子 GPU 常驻反向**（Activation/Dense/ChannelSlice/Concat/ElementwiseAdd/LayoutAdaptor/DetectHead/Attention 均有 backward_gpu 链路，trainer bwd_gpu_multi 多输出接线；fp16 packed 变体全链 + fp16/32 混合态审计）；**GPU 大图切分保护**（RHI `device_info` 设备限制 + `max_tile_elements()` 16M 兜底）；**显存监控 + GL 错误链路**（`query_vram()`、大缓冲分配落盘、dispatch 错误经 `take_last_error()` 传播）；**v3 新栈**（IR→compile→executor→train，生产化见 CHANGELOG 2026-12-17 条目） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
 | [AI/network](include/AI/network/README.md) | 旧分支神经网络框架（**已停止维护**，代码保留并继续构建 `mylib_ai_network` / `mylib_ai_network_gpu`；功能由 AI/neural_network 承接，本 README 不再展开） | STATIC | [docs](docs/开发手册/ai/network/) |
 | [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考、SSE 解析器（4 格式自动识别）、LRU+TTL+磁盘持久化缓存、多后端并发池 | STATIC | [docs](docs/开发手册/ai/client/) |
-| [AI/agent](include/AI/agent/) | 智能体轮转引擎 agent_loop：预设 + 上下文装配 → LLM → 输出解析 → 工具执行 → 回灌下一轮 | STATIC | [docs](docs/开发手册/ai/agent/) |
 | [AI/tool](include/AI/tool/) | 工具定义与执行：工具列表、Python venv、内嵌工具、ToolExecutor | STATIC | [docs](docs/开发手册/ai/tool/) |
+| [AI/agent](include/AI/agent/) | 配置驱动、后端无关的 agent 基础：JSON 定义解析/校验/序列化、能力策略与受限写入预算门控、runtime 注册表过滤、上下文装配与渲染、意图解析与校验、MES::_log 时间窗节流（无常驻线程与模型调用） | STATIC | [docs](docs/开发手册/ai/agent/) |
 | [AI/inference](include/AI/inference/README.md) | AI 黑盒推理框架（`AI::inference`，`from()` 链式 API，文件→适配器黑盒路由；实现并入 `mylib_ai_network`） | （含于 mylib_ai_network） | — |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
 | [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
@@ -397,14 +397,13 @@ My_lib/
 │   ├── 大庚剑阵/                   # WindowUI(SDL2) 飞剑粒子动画复刻
 │   ├── 手机管理/                   # 手机管理 phone（adb 设备列表 / 屏幕流实时显示）
 │   ├── 数据集标注/                 # 数据集标注软件（COCO-Pose / DSWY）
-│   ├── 智能体陪伴/                 # AI/agent 智能体陪伴 demo
 │   ├── 灵枢/                       # 单 exe 多角色本地 AI 工具（前端启动器/后端常驻/业务命令）
 │   ├── 网关/                       # 单 exe 网关示例
 │   ├── 脚本管理器/                 # 脚本管理示例
 │   └── CMakeLists.txt
 ├── include/                        # 头文件
 │   ├── AI/
-│   │   ├── agent/                  # 智能体轮转引擎 agent_loop
+│   │   ├── agent/                  # 配置驱动、后端无关的 agent 基础（AI::agent）
 │   │   ├── client/                 # LLM 统一客户端
 │   │   ├── inference/              # AI 黑盒推理框架（AI::inference，from() 链式 API）
 │   │   ├── network/                # 神经网络框架（旧分支，已停止维护）
@@ -483,7 +482,6 @@ My_lib/
 | 大庚剑阵 | WindowUI(SDL2) 飞剑粒子动画复刻（含手势识别） | [README](examples/大庚剑阵/README.md) |
 | 手机管理 | 手机管理 phone（adb 设备列表 / 屏幕流实时显示） | [README](examples/手机管理/README.md) |
 | 数据集标注 | 数据集标注软件（COCO-Pose/DSWY、打开即修改原地保存、增量补扫） | [README](examples/数据集标注/README.md) |
-| 智能体陪伴 | AI/agent 智能体预设陪伴 demo | 目录内源码 |
 | 灵枢 | 单 exe 多角色本地 AI 工具（前端/后端/业务命令、模型管理） | [README](examples/灵枢/README.md) |
 | 网关 | 单 exe 网关（网页托管 + token 鉴权 + 插件注册） | [README](examples/网关/README.md) |
 | 脚本管理器 | 脚本管理示例 | 目录内源码 |
@@ -576,7 +574,8 @@ ctest -C Debug --test-dir build --output-on-failure
 |------|------|----------|
 | `tests/ai/` | 旧分支网络框架与 GPU/CNN 测试 | `test_yolov8`、`test_gpu_backward`、`test_model_save`、`test_inference_framework` |
 | `tests/ai/neural_network/`（含 `v3/`、`probe/`） | 现行神经网络：算子/GPU/训练/推理/fp16/v3 新栈 | `test_trainer`、`test_yolov8_e2e`、`test_v3_*`、`bench_train_perf` |
-| `tests/ai/agent/`、`tests/ai/tool/` | 智能体与工具 | `test_ai_agent`、`test_ai_tool` |
+| `tests/ai/tool/` | 工具 | `test_ai_tool` |
+| `tests/ai/agent/` | 配置驱动 agent 基础（配置/能力/注册表/上下文/意图/日志） | `test_ai_agent`（6 个子目标） |
 | `tests/cv/`（含 `capture/`） | CV 各子模块与截图 | `test_cv_scaling`、`test_cv_orb`、`test_cv_screenshot` |
 | `tests/rhi/`（含 `hook/`） | RHI 核心、三后端、WebUI、钩子 | `test_rhi_dx12`、`test_rhi_vk_*`、`test_rhi_register_fallback`、`test_rhi_hook` |
 | `tests/ui/` | 终端 UI、窗口 UI、声明式布局、Dock | `test_terminal_ui`、`test_window_ui`、`test_declarative_*`、`test_dock_system` |

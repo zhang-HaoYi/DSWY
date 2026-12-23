@@ -39,9 +39,6 @@ add_subdirectory(model)
 add_subdirectory(脚本管理器)
 add_subdirectory(云杼)
 
-# 智能体陪伴 —— AI::agent 自流转轮转引擎控制台 demo（llm_config + config 预设 → agent_loop → stdin 插话）
-add_subdirectory(智能体陪伴)
-
 # 数据集标注 —— WindowUI(SDL2) 图像目标检测标注软件
 add_subdirectory(数据集标注)
 

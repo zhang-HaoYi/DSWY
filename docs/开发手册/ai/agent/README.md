@@ -1,97 +1,128 @@
-# AI Agent 模块 — 开发者手册
+# AI::agent 分支开发手册
 
-> 最后更新：2026-10-31
+> 适用范围：My_lib/include/AI/agent/ + src/AI/agent/（静态库目标 mylib_ai_agent）与内置样张 res/AI/agent/default_agent.json。
+> 职责：配置驱动、后端无关的 agent 基础——把人设、工具、权限、能力、默认模型、子代理简介与调用时机从 JSON 装配为规范化数据结构，提供能力/执行策略校验、写入预算门控、runtime 注册表过滤、上下文装配与渲染、意图解析与校验、MES::_log 时间窗节流日志。
+> 交叉链接：[schema.md](schema.md)、验收测试 [tests/ai/agent/](../../../../tests/ai/agent/)。
+> 边界：不接入任何 LLM 后端、不发 HTTP/SSE 请求、不执行命令或写入文件、无常驻线程与 agent_loop；数据流转的驱动权归宿主。
 
-## 文档导航
+## 目录
 
-| # | 文档 | 内容概要 | 适用读者 |
-|---|------|----------|----------|
-| 1 | [轮转引擎 agent](./agent.md) | `agent_loop` 生命周期、回调契约、状态机与单轮时序、配置项与错误分级 | 库/宿主开发者 |
-| 2 | [预设装载器 preset](./preset.md) | `<exe目录>/config` 三段文本的装载、缺失容忍与热重载 | 所有开发者 |
-| 3 | [上下文装配器 context_builder](./context_builder.md) | 段落顺序、八个输入字段与确定性渲染 | 所有开发者 |
-| 4 | [输出解析器 output_parser](./output_parser.md) | 标记协议与整体 JSON 封底的形式规格、判定顺序、脏输出行为 | 所有开发者 |
-| 5 | [感知接口 perception](./perception.md) | 截图与焦点窗口两个纯抽象、默认适配器与替换指引 | 宿主 / 感知增强者 |
-| 6 | [内嵌工具集 embedded_tools](./embedded_tools.md) | 五个内置工具的参数、返回样张、失败语义与调用示例 | 宿主 / 工具调用方 |
-| 7 | [工具模块 · 内嵌通道](../tool/03_embedded_tools.md) | C++ 回调注册通道、执行器双通道分发与并发策略 | 库开发者 |
-| 8 | [模块架构 01_architecture](./01_architecture.md) | 分层架构、依赖方向、构建与运行期注册点、部署与接入 | 库/宿主开发者 |
+- [1 这个分支是什么](#1-这个分支是什么)
+- [2 文件清单与分册索引](#2-文件清单与分册索引)
+- [3 公共约定](#3-公共约定)
+- [4 最小开始](#4-最小开始)
+- [5 构建与依赖](#5-构建与依赖)
+- [6 验收测试清单](#6-验收测试清单)
+- [7 易错点](#7-易错点)
 
-## 快速开始
+## 1 这个分支是什么
+
+本分支把 agent 描述为一份可校验的 JSON 配置，并在纯数据层完成流转：
+
+| 关注点 | 实现模块 | 说明 |
+|---|---|---|
+| 配置解析与序列化 | [agent_config.md](agent_config.md) | json_value 解析、字段校验、to_json 往返、default_agent_json 内置文本 |
+| 能力与执行策略 | [agent_capability.md](agent_capability.md) | parent_inline / child_delegated / data_only、写策略、写入预算计数 |
+| 已注册事实 | [agent_registry.md](agent_registry.md) | runtime::registry 命名前缀隔离的定义/工具/子代理登记 |
+| 上下文装配 | [agent_context.md](agent_context.md) | 按 def + history + reg 装配规范化上下文并确定性渲染 |
+| 意图解析与校验 | [agent_intent.md](agent_intent.md) | [回答] / [工具] / [分发] / [摘要] 标记协议与注册表/权限/策略校验 |
+| 日志防洪峰 | [agent_log.md](agent_log.md) | MES::_log 时间窗节流、默认静默与抑制计数 |
+
+公共约定：
+
+| 约定 | 说明 |
+|---|---|
+| 命名空间 | 一律 AI::agent（STANDARDS §1.3） |
+| 错误处理 | 统一 mylib::result<T, mylib::error_code>（include/mylib/result.hpp） |
+| 配置权威 | JSON 字段口径见 [schema.md](schema.md) 与 res/AI/agent/default_agent.json |
+| 注册事实 | 工具与子代理是否可用以 runtime::registry::registry("ai.agent") 中的键为准 |
+| 纯数据层 | 能力门控只做判定与预算计数，不执行任何真实写入或线程调度 |
+## 2 文件清单与分册索引
+
+### 2.1 对外头文件与分册
+
+| 头文件 | 手册 | 职责 |
+|---|---|---|
+| include/AI/agent/agent_config.h | [agent_config.md](agent_config.md) | 配置结构、解析/校验/序列化、内置默认 JSON 入口 |
+| include/AI/agent/agent_capability.h | [agent_capability.md](agent_capability.md) | capability_gate 纯校验与预算计数 |
+| include/AI/agent/agent_registry.h | [agent_registry.md](agent_registry.md) | 定义/工具/子代理登记与已注册过滤 |
+| include/AI/agent/agent_context.h | [agent_context.md](agent_context.md) | build_context 与 render_agent_context |
+| include/AI/agent/agent_intent.h | [agent_intent.md](agent_intent.md) | parse_intent 与 validate_intent |
+| include/AI/agent/agent_log.h | [agent_log.md](agent_log.md) | agent_trace_gate 与 agent_trace |
+| include/AI/agent/agent.h | 本页 | 聚合头，一行引入全部公开 API |
+| res/AI/agent/default_agent.json | [schema.md](schema.md) | 内置默认配置落盘样张，与 builtin_config.cpp 文本一致 |
+
+### 2.2 实现与构建
+
+| 相对路径 | 性质 | 说明 |
+|---|---|---|
+| src/AI/agent/agent_config.cpp | 实现 | 配置解析、字段校验、to_json 与 load_agent_definition |
+| src/AI/agent/builtin_config.cpp | 纯实现 TU | 持有内置默认 JSON 文本，实现 default_agent_json |
+| src/AI/agent/agent_capability.cpp | 实现 | 判定顺序与受限写入预算计数 |
+| src/AI/agent/agent_registry.cpp | 实现 | 三类前缀键的 JSON 字符串存取与列表 |
+| src/AI/agent/agent_context.cpp | 实现 | 系统提示词、历史、工具、子代理与省略名单装配 |
+| src/AI/agent/agent_intent.cpp | 实现 | 标记协议解析与已注册/权限/策略校验 |
+| src/AI/agent/agent_log.cpp | 实现 | steady_clock 时间窗、抑制计数、MES::_log 输出 |
+| src/AI/agent/CMakeLists.txt | 构建脚本 | mylib_add_library(NAME ai_agent TYPE STATIC DEPENDS parser runtime message file) |
+| tests/ai/agent/CMakeLists.txt | 测试脚本 | 6 个单目标 CTest 与聚合目标 test_ai_agent |
+
+## 3 公共约定
+
+| 约定 | 说明 |
+|---|---|
+| 枚举取值 | execution_mode：parent_inline / child_delegated / data_only；write_policy：none / restricted / full |
+| 意图标记 | [回答] / [工具] / [分发] / [摘要]，与具体模型后端无关 |
+| 前缀隔离 | agent.def. / agent.tool. / agent.subagent. 三类键前缀互不覆盖 |
+| 渲染确定性 | 工具与子代理按 def 中声明顺序渲染，不依赖 unordered_map 键序 |
+| 日志默认 | agent_trace_enabled() 默认 false，agent_trace 静默；显式开启后仍受时间窗节流 |
+## 4 最小开始
 
 ```cpp
-#include "AI/client/factory.h"
-#include "AI/agent/agent.hpp"
+#include "AI/agent/agent.h"
+#include <iostream>
 
-// 主客户端必填（配置来自 res/llm_config.json），外援客户端可空；
-// 工具清单在构造期只扫描一次
-auto main_client = AI::llm::create_llm_client_from_config();
-AI::agent::agent_loop loop(main_client, nullptr, AI::agent::load_preset());
+int main() {
+    auto def = AI::agent::load_agent_definition("res/AI/agent/default_agent.json");
+    if (!def.ok()) return 1;
 
-loop.set_on_turn([](const AI::agent::agent_turn& turn) {
-    // 每轮的回答、摘要、工具调用与状态；回调在工作线程发出
-});
-loop.set_on_error([](const AI::agent::agent_error& error) {
-    // 只有模型侧硬错会到这里：LLM 退避耗尽 / 摘要重试耗尽
-});
+    runtime::registry::KeyValueRegistry store;
+    AI::agent::agent_registry reg(store);
+    for (const auto& tool : def.value().tools) reg.register_tool(tool);
+    for (const auto& sub : def.value().subagents) reg.register_subagent(sub);
 
-loop.start();          // 启动后自行轮转，用户静默时 [用户输入] 留空
-loop.submit("你好");   // 入队即返，工作线程在下一轮消费
-loop.stop();           // 轮次边界生效；start() 可重启，轮次与记忆保留
+    AI::agent::history_view history;
+    history.messages.push_back({"user", "你好"});
+    auto ctx = AI::agent::build_context(def.value(), history, reg);
+    if (ctx.ok()) std::cout << AI::agent::render_agent_context(ctx.value());
+
+    AI::agent::capability_gate gate(def.value());
+    auto intent = AI::agent::parse_intent("[回答] 已完成上下文装配");
+    if (intent.ok()) AI::agent::validate_intent(intent.value(), def.value(), reg, gate);
+    return 0;
+}
 ```
 
-## 模块结构
+预期输出：包含 [system]、[history]（user: 你好）、[tools]（read_file 与 write_file）、[subagents]（restricted_writer 与 data_only_summarizer）四段的确定性文本；默认配置的工具与子代理均已注册，无 [omitted] 段。
+## 5 构建与依赖
 
-```text
-AI/agent/
-├── include/AI/agent/
-│   ├── agent.hpp             # 轮转引擎 agent_loop 与回调类型
-│   ├── preset.hpp            # 预设三段文本与装载/重载
-│   ├── context_builder.hpp   # AgentInput、ToolDoc 与上下文渲染
-│   ├── output_parser.hpp     # AgentOutput 与双协议解析
-│   ├── perception.hpp        # screen_grabber / foreground_prober 抽象
-│   └── embedded_tools.hpp    # 五个内置内嵌工具与内存态宿主
-├── src/AI/agent/
-│   ├── agent.cpp             # 轮转主循环、工具块配额、故障停
-│   ├── tool_bridge.cpp       # 工具清单文档化与执行（两套 JSON 类型的唯一互转点）
-│   ├── preset.cpp            # 预设读取（exe 目录基准）
-│   ├── context_builder.cpp   # 确定性渲染（工具与参数按名升序）
-│   ├── output_parser.cpp     # 标记协议 + 整体 JSON 封底
-│   ├── perception_cv.cpp     # 默认感知适配器（目录内唯一引用 CV 的文件）
-│   └── embedded_tools.cpp    # user_profile / task_list / focus_window /
-│                             # screen_capture / sleep
-├── tests/ai/agent/           # 单元测试（详见下文「单元测试」）
-│   ├── test_ai_agent_main.cpp     # test_ai_agent 统一入口
-│   ├── test_ai_agent_context.cpp  # 上下文渲染确定性（6 例）
-│   ├── test_ai_agent_parser.cpp   # 双协议脏输出矩阵（10 例）
-│   ├── test_ai_agent_loop.cpp     # 轮转引擎（15 例，FakeClient 注入）
-│   ├── test_ai_agent_bridge.cpp   # json_value 桥接点唯一性（独立 exe，1 例）
-│   └── agent_test_common.hpp      # FakeClient / Fake 感知适配器 / TurnRecorder
-└── docs/开发手册/ai/agent/   # 本目录手册
-```
+CMake 目标 mylib_ai_agent（STATIC），DEPENDS 仅 parser、runtime、message、file。已登记到根 CMakeLists.txt 伞状目标、cmake/InstallRules.cmake、src/AI/CMakeLists.txt、tests/ai/CMakeLists.txt 与 include/mylib_modules.h（register_ai_agent_module）。
 
-各文档与源码一一对应；接入方式、线程与回调约定以 [轮转引擎 agent](./agent.md) 为准。
+构建与测试步骤见根 README.md：配置、构建 mylib_ai_agent 与 test_ai_agent，再用 CTest 过滤 ^test_ai_agent_ 运行六个用例；test_ai_agent_config 的 POST_BUILD 规则把 res/AI/agent/default_agent.json 复制到测试工作目录 res/AI/agent/ 下。
+## 6 验收测试清单
 
-## 单元测试
+| 测试文件 | 覆盖接口 |
+|---|---|
+| [test_ai_agent_config.cpp](../../../../tests/ai/agent/test_ai_agent_config.cpp) | parse_agent_definition / load_agent_definition / to_json / default_agent_json、内置样张 |
+| [test_ai_agent_capability.cpp](../../../../tests/ai/agent/test_ai_agent_capability.cpp) | evaluate / consume / reset_budget 与 C9 五类决策 |
+| [test_ai_agent_registry.cpp](../../../../tests/ai/agent/test_ai_agent_registry.cpp) | 定义/工具/子代理 CRUD、前缀隔离、冲突与幂等 |
+| [test_ai_agent_context.cpp](../../../../tests/ai/agent/test_ai_agent_context.cpp) | build_context / render_agent_context、已注册过滤 |
+| [test_ai_agent_intent.cpp](../../../../tests/ai/agent/test_ai_agent_intent.cpp) | parse_intent / validate_intent、脏输出与权限拒绝 |
+| [test_ai_agent_log.cpp](../../../../tests/ai/agent/test_ai_agent_log.cpp) | agent_trace_gate / agent_trace、默认静默与时间窗放行 |
 
-`tests/ai/agent/` 用 `debug::test` 框架覆盖本模块全部行为约定；LLM 侧一律注入 FakeClient（子类化 `AI::llm::llm_client` 覆盖 `chat()`，按脚本序列返回响应并记录调用次数与入参 messages），**不依赖网络、不依赖本地 LLM、不做 LM Studio 联调**；感知适配器同样注入 fake，构造期不触碰 CV / 桌面捕获。
+## 7 易错点
 
-```bash
-# 构建（需先重配置打开测试开关：cmake -S . -B build -DMYLIB_BUILD_TESTS=ON）
-cmake --build build --config Release --target test_ai_agent test_ai_agent_bridge
-
-# 运行（工作目录无关：fixture 由 CMake 复制到 exe 旁，路径基准是 exe 目录）
-build/tests/Release/ai/agent/test_ai_agent.exe
-build/tests/Release/ai/agent/test_ai_agent_bridge.exe <源码根目录>
-```
-
-| 套件 | 覆盖点 | 用例数 |
-|---|---|---|
-| `ai_agent_ctx` | 渲染逐字节确定性、六段落顺序、缺失字段空占位、【记忆】严格等值、【可用工具】名字典序、三通道共存 | 6 |
-| `ai_agent_parser` | 标记乱序/空段/重复标记/多工具调用、文本兜底、JSON 封底接受与收紧拒绝、BOM+CRLF、脏矩阵 noexcept | 10 |
-| `ai_agent_loop` | stop 边界零新调用、重启保留轮次与记忆、摘要重试（渲染逐字节相同）、摘要/LLM 硬错故障停、工具块配额与强制收束、记忆滚动、双通道同渲染、外援一次性 _war、min_interval、sleep 上限夹取（注入 cap）、恒不自停、bat 脚本工具端到端、图像 part 通道 | 15 |
-| `ai_agent_bridge` | `json_value ↔ nlohmann` 转换只出现在 `src/AI/agent/tool_bridge.cpp`（源码根目录经参数传入，不依赖 CWD） | 1 |
-
-注意事项：
-
-- **fixture 只复制 bat 格式脚本工具**（`test_tool_bat`）：agent 构造期每次调一次 `init_tool_list` 扫描 exe 旁 `res/tools`，bat 非 py——不建 venv、不装依赖；py 格式工具的 venv/pip 链路由 `test_ai_tool` / `test_ai_tool_init` 回归覆盖。
-- `agent_loop` 恒不自停，所有用例都以「回调内 stop() 或故障停 + 超时兜底」收束，任何断言失败路径都不会挂死测试进程。
-- 用 `debug::test` 断言宏时注意：`DEBUG_ASSERT_EQ` 会把实参绑定成引用，**不要**直接写 `DEBUG_ASSERT_EQ(recorder.turn(0).tools[0].name, …)` 这类对「返回临时对象」的容器元素子对象取引用的表达式（临时对象在语句末销毁即悬空）；先落成命名局部变量再断言。
+- parser::json::json_value 与 json_parser.h 不可同 TU 包含；json_value::parse 失败抛异常，解析入口已在边界转 mylib::result。
+- json_value::object_type 是 unordered_map，序列化后键序不稳定，断言不要依赖键序。
+- const operator[] 缺键返回静态 null；非 const operator[] 会插入 null 并破坏原值。
+- runtime::registry 无类型指纹，必须严格使用 agent. 三类前缀隔离；未注册工具/子代理会被 build_context 省略、被 validate_intent 拒绝。
+- MES::_log 在 set_log_enable(false) 时仍异步落盘，热路径必须由 agent_trace 门控，不要改用 LOG_INFO/LOG_WARN/LOG_ERROR。
