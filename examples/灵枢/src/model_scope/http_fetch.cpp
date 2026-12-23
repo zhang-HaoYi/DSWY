@@ -307,7 +307,7 @@ bool fetch_body(const std::string& url, const std::string& http_method,
 
 bool download_to_file(const std::string& url, const std::filesystem::path& save_path,
                       const std::string& expected_sha256_hex, FetchStats& stats,
-                      std::string& error) {
+                      std::string& error, const DownloadBytesFn& on_progress) {
     error.clear();
     namespace fs = std::filesystem;
 
@@ -327,13 +327,26 @@ bool download_to_file(const std::string& url, const std::filesystem::path& save_
     client_config.follow_redirects = false;  // 库 download 不跟随重定向：本层自追
 
     // ---- 第 1/2 层：库 download 流式落盘；3xx 应用侧追重定向 ----
+    // 进度折算：已完成跳的字节累加进 prior_hops_bytes，单跳内取回调最大值，
+    // total 透传库回调（最后一跳的值胜出；chunked / 无 Content-Length 为 -1）。
+    long long prior_hops_bytes = 0;
+    long long hop_bytes = 0;
     network::http::response last_resp;
     bool got_ok = false;
     for (int hops = 0; hops <= k_max_redirects; ++hops) {
         network::api::http_client client(client_config);
         network::api::download_result result;
+        hop_bytes = 0;
+        network::api::download_progress_fn on_bytes;
+        if (on_progress) {
+            on_bytes = [&](size_t received, int64_t total) {
+                hop_bytes = std::max(hop_bytes, static_cast<long long>(received));
+                on_progress(prior_hops_bytes + hop_bytes, static_cast<long long>(total),
+                            stats.redirects);
+            };
+        }
         try {
-            result = client.download(current, to_utf8(raw_tmp), 0, nullptr);
+            result = client.download(current, to_utf8(raw_tmp), 0, on_bytes);
         } catch (const std::exception& e) {
             error = std::string("下载异常: ") + e.what() + "（" + current + "）";
             cleanup();
@@ -356,6 +369,7 @@ bool download_to_file(const std::string& url, const std::filesystem::path& save_
                 cleanup();
                 return false;
             }
+            prior_hops_bytes += hop_bytes;
             current = next;
             ++stats.redirects;
             continue;
@@ -385,6 +399,11 @@ bool download_to_file(const std::string& url, const std::filesystem::path& save_
             return false;
         }
         stats.written_bytes = decoded;  // 第 3 层断言之一：解码累计自洽且 >0（dechunk_file 内保证）
+        if (on_progress) {
+            // 前置回调报的是原始分帧字节且 total=-1；解码后就位净荷再报一次，
+            // 使最终 bytes_received 与 stats.written_bytes 同口径。
+            on_progress(stats.written_bytes, -1, stats.redirects);
+        }
         std::error_code ec;
         fs::remove(raw_tmp, ec);
         fs::rename(dec_tmp, save_path, ec);

@@ -20,7 +20,8 @@
 | 方法 | 路径 | 鉴权 | 请求体 | 响应 |
 |------|------|------|--------|------|
 | GET（HEAD 同） | `/health` | 无 | - | 200 `{"status":"ok","service":"lingshu"}` |
-| POST | `/api/command` | `Authorization: Bearer <ctl token>` | `{"cmd":"list|set|llama|search|install|show","args":[…]}` | 200 `{"code":0,"data":…}` 或 `{"code":N,"error":"msg"}` |
+| POST | `/api/command` | `Authorization: Bearer <ctl token>` | `{"cmd":"list|set|llama|search|install|show","args":[…]}` | 200 `{"code":0,"data":…}` 或 `{"code":N,"error":"msg"}`；install 立即回 `{"code":0,"data":{"task_id":…}}`（T2） |
+| GET（HEAD 同） | `/api/task` | `Authorization: Bearer <ctl token>` | - | 200 `{"code":0,"data":{generated_at,running_models,tasks}}`（只读快照、读不删、实时，[task.md](./task.md)） |
 | POST | `/admin/shutdown` | `Bearer <ctl token>` | - | 先回 200，延迟 200ms 置退出位（不打断在途响应） |
 | POST | `/api/resource/query` | `Bearer <ctl token>`（+ 可选 `run_token` 只做格式校验） | `{"model":…, 可选 params / run_token}` | 200 `{"code":0,"data":{allowed,reason,detail,vram_bytes,ram_bytes,degraded,status,gate_exit_code}}`（`invalid_input` → 400，其它闸门异常态 → 503） |
 | POST | `/api/resource/release` | `Bearer <ctl token>` | `{"run_token" 或 "pid"}`（或头 `X-Run-Token`） | 200 终止**注册表命中条目**的进程并清册；404 未找到；500 终止失败 |
@@ -33,8 +34,8 @@
 | POST | `/lingshu/v1/embeddings` | 同上 | OpenAI 兼容 body | JSON 透传（`cache_ttl` 缓存），中继到 `/v1/embeddings` |
 
 - 协议版本：/health 的 `service` 字段固定 `"lingshu"` 作为握手契约；后续扩展只增字段不改语义。
-- 鉴权分两层：`/health` 匿名；`/api/command`、`/admin/shutdown`、`/api/resource/*` 恒需 ctl token（401）；`/lingshu/v1/*` 仅在 `v1_auth = 1` 时需要（默认 0 匿名，[v1_api.md](./v1_api.md) §2）。
-- 路由坑：库 `method::get` 是任意方法通配、prefix 路由会吞段；`/api/resource/*` 与 `/api/resource/external/register`、`/lingshu/v1/models` 均用 exact 路由注册 + handler 内自判方法与精确路径（拒绝 GET 与 `/api/resource/queryevil` 这类前缀命中）。
+- 鉴权分两层：`/health` 匿名；`/api/command`、`/api/task`、`/admin/shutdown`、`/api/resource/*` 恒需 ctl token（401）；`/lingshu/v1/*` 仅在 `v1_auth = 1` 时需要（默认 0 匿名，[v1_api.md](./v1_api.md) §2）。
+- 路由坑：库 `method::get` 是任意方法通配、prefix 路由会吞段；`/api/task` 与 `/api/resource/*`、`/api/resource/external/register`、`/lingshu/v1/models` 均用 exact 路由注册 + handler 内自判方法（GET/HEAD 才放行，其余 405）与精确路径（拒绝 `/api/task/extra` 这类前缀命中）；守卫为 task_registry 模块的可单测纯函数（[task.md](./task.md) §4）。
 
 ## 2 lingshu.ctl 控制文件与 ctl token 分发
 
@@ -53,7 +54,7 @@ exe 旁 `lingshu.ctl`（网关 gateway.ctl 同构），行式 `key=value`：
 
 | 消费方 | 用法 |
 |--------|------|
-| `/api/command`、`/admin/shutdown` | `authorized(req)` 的 Bearer 比对基准 |
+| `/api/command`、`/api/task`、`/admin/shutdown` | `authorized(req)` 的 Bearer 比对基准（`/api/task` 另用 task_registry 的 `task_api_authorized` 纯函数，语义一致） |
 | `/api/resource/*`、`/api/resource/external/register` | 注册时传入的 `ctl_token`，失败 401 |
 | `/lingshu/v1/*` | `v1_auth = 1` 时的 Bearer 比对基准（`v1_auth = 0` 不校验） |
 | `--run` / `--stop` 前端 | 从文件读 `CtlInfo.token` 作会话令牌：`--run` 附到 v1 请求的 `Authorization`，`--stop` 附到 `/admin/shutdown`（C11：与注册表里的任务 token 严格分离，`task_token_is_not_ctl_token` 钉住） |
@@ -76,10 +77,11 @@ exe 旁 `lingshu.ctl`（网关 gateway.ctl 同构），行式 `key=value`：
 - **线程池（C9 底座）**：`thread::get_pool().init(4, false, 8)`——4 个初始 worker、8 上限，普通路由 handler 跑在池 worker 上（非流式 `ensure_model` 的同步 jit `wait_ready` 最长 60s 会占用 worker，已知限制见 [v1_api.md](./v1_api.md) §3）。
 - **流式专用线程（C9）**：`/lingshu/v1/chat/completions` 与 `/lingshu/v1/completions` 经 `server.stream_route(...)` 注册，handler 跑在 http_server 为流式任务拉起的**专用 std::thread** 上，不占线程池 worker；结束自动 `finish()`，失败 `shutdown_socket()`，`stop()` 交换任务表等待（详见 [v1_api.md](./v1_api.md) §5）。
 - **扫描线程**：周期常量 30s（`k_model_scan_interval`）；每轮对 models_dir 取快照比对（[commands.md](./commands.md) §3），无变动不重扫；每周期同时调 `v1_runtime->sweep_idle()` 做 model_ttl 空闲卸载；线程每 100ms 检查退出位，避免 30s 粒度拖慢停机。
-- **优雅停机**：唯一退出链 = `/admin/shutdown` 或 Ctrl+C 信号置位 → 打印退出提示并静默标准流 → `http_server.stop()`（等待在途请求）→ `uninstall_external_gate_hooks()` → `external_clear_registration()` → 扫描线程 join → `model_cache.shutdown()` → `remove_ctl` → 退出 0。**退出路径只用 std::cout/cerr 不走 MES**（0xC0000409 规避）。
+- **任务线程（T2）**：`TaskRegistry::submit` 为每个 install 任务拉起独立 std::thread，不占线程池 worker（避免同步 clone/build 饿死 /health 与 /api/task）；同指令去重命中时不新建线程；`shutdown()` 置取消位并 join 全部在途任务线程，先于 model_cache 析构（[task.md](./task.md) §3）。
+- **优雅停机**：唯一退出链 = `/admin/shutdown` 或 Ctrl+C 信号置位 → 打印退出提示并静默标准流 → `http_server.stop()`（等待在途请求）→ `task_registry.shutdown()`（T2：置取消位并 join 在途任务线程）→ `uninstall_external_gate_hooks()` → `external_clear_registration()` → 扫描线程 join → `model_cache.shutdown()` → `remove_ctl` → 退出 0。**退出路径只用 std::cout/cerr 不走 MES**（0xC0000409 规避）。
 
 ## 5 测试与易错点
 
 - ctl 与端口覆盖钉在 `tests/ling_shu/test_lingshu_frontend.cpp`（读取侧校验口径）与 `tests/ling_shu/test_lingshu_config.cpp`（三档）。
-- 端点面按模块分册各有测试：[v1_api.md](./v1_api.md) §9（`test_lingshu_v1_api`）、[external_memory.md](./external_memory.md) §8（`test_lingshu_external_memory`、`test_lingshu_external_unload`）、`test_lingshu_resource_api`（query/release 端点、401/405/前缀守卫、`run_token` 与 `pid`/`X-Run-Token` 双通道）、`test_lingshu_memory_budget`（预算键与闸门）。
+- 端点面按模块分册各有测试：[v1_api.md](./v1_api.md) §9（`test_lingshu_v1_api`）、[external_memory.md](./external_memory.md) §8（`test_lingshu_external_memory`、`test_lingshu_external_unload`）、`test_lingshu_resource_api`（query/release 端点、401/405/前缀守卫、`run_token` 与 `pid`/`X-Run-Token` 双通道）、`test_lingshu_memory_budget`（预算键与闸门）、`test_lingshu_task_api`（T2：task JSON 形状、读后不删、去重、滚动保留、running_models 现算、build 进度、401/405/前缀守卫，[task.md](./task.md) §7）。
 - 易错点：`--set port=N` 只写 config，运行中的 `--server` 不迁移监听端口，**port 变更需重启后端**；ctl 已存在且记录进程存活时不强写、不强杀；`--help` 帮助里「三端点」的措辞指**核心三端点**（`/health`、`/api/command`、`/admin/shutdown`），实际端点面以本册 §1 为准。

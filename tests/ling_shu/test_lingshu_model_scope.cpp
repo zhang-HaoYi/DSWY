@@ -10,6 +10,7 @@
 /// - install 路径解析（config models 相对路径已由 load_config 按 exe 目录解析，
 ///   本处覆盖在其下拼仓库目录名与非法名拒绝）
 /// - 安装清单过滤（质量轮挂账项）：.gguf 全要 + 根级 1MB 内元数据，其余跳过
+/// - 下载进度回调（T4）：重定向多跳累加 / chunked 后置净荷 / 缺 total 容错 / 多文件汇总
 ///
 /// C10：本 TU 不包含任何 JSON 头（JSON 细节封装在 model_scope_client.cpp 内）。
 
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "network/network.hpp"
@@ -33,6 +35,7 @@
 #include "model_scope/http_fetch.h"
 #include "model_scope/model_scope_client.h"
 #include "model_scope/sha256.h"
+#include "task/task_registry.h"
 
 namespace fs = std::filesystem;
 
@@ -205,6 +208,90 @@ const char* k_detail_fixture =
     "\"Downloads\":15418679,\"StorageSize\":999604128,"
     "\"Description\":\"Qwen 2.5系列开源模型基于更大的训练数据集训练而成，"
     "在编程能力、数学能力以及指令遵循能力等方面都有显著提升。\"}}";
+
+// 多连接顺序录播服务端：按连接次序逐条吐出响应字节流（如 302 + 200 两跳），
+// 全程只监听 127.0.0.1，不访问外网。
+class MultiResponseReplayServer {
+public:
+    explicit MultiResponseReplayServer(std::vector<std::string> wires)
+        : listener_(network::protocol_type::tcp), wires_(std::move(wires)), stop_(false) {}
+
+    ~MultiResponseReplayServer() {
+        stop_.store(true);
+        if (listener_.get_handle() != 0 && listener_.is_open()) {
+            listener_.close();
+        }
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    bool start() {
+        if (!network::init()) {
+            return false;
+        }
+        auto result = listener_.open();
+        if (!result.ok()) {
+            return false;
+        }
+        result = listener_.bind(network::ipv4_address::loopback(0));
+        if (!result.ok()) {
+            return false;
+        }
+        listen_handle_ = listener_.get_handle();
+        result = network::platform::detail::listen_socket(listen_handle_, 4);
+        if (!result.ok()) {
+            return false;
+        }
+        struct sockaddr_in addr;
+        socklen_t addr_len = sizeof(addr);
+        if (getsockname(listen_handle_, reinterpret_cast<struct sockaddr*>(&addr), &addr_len) != 0) {
+            return false;
+        }
+        port_ = ntohs(addr.sin_port);
+        thread_ = std::thread([this]() { serve_loop(); });
+        return true;
+    }
+
+    uint16_t port() const { return port_; }
+
+private:
+    void serve_loop() {
+        for (const std::string& wire : wires_) {
+            if (stop_.load()) {
+                break;
+            }
+            struct sockaddr_in peer;
+            std::memset(&peer, 0, sizeof(peer));
+            size_t peer_len = sizeof(peer);
+            auto accepted = network::platform::detail::accept_socket(
+                listen_handle_, &peer, &peer_len);
+            if (!accepted.ok()) {
+                break;
+            }
+            const auto client = accepted.value();
+            char buf[1024];
+            network::platform::detail::receive_socket(client, buf, sizeof(buf));
+            std::size_t sent = 0;
+            while (sent < wire.size() && !stop_.load()) {
+                const int n = network::platform::detail::send_socket(
+                    client, wire.data() + sent, wire.size() - sent);
+                if (n <= 0) {
+                    break;
+                }
+                sent += static_cast<std::size_t>(n);
+            }
+            network::platform::detail::close_socket(client);
+        }
+    }
+
+    network::socket listener_;
+    std::vector<std::string> wires_;
+    uint16_t port_ = 0;
+    network::handle_type listen_handle_ = 0;
+    std::atomic<bool> stop_;
+    std::thread thread_;
+};
 
 } // namespace
 
@@ -587,6 +674,184 @@ DEBUG_TEST(lingshu_model_scope, download_url_and_encoding) {
                     std::string("a%20b/c%2Bd"));
     DEBUG_EXPECT_FALSE(lingshu::ModelScopeClient::is_full_repo_id("Qwen"));
     DEBUG_EXPECT_TRUE(lingshu::ModelScopeClient::is_full_repo_id("Qwen/Qwen2.5"));
+}
+
+// ==================== 下载进度回调（T4：与 llama 同构的 download 字段） ====================
+
+// 重定向多跳：bytes_received 跨跳累加，bytes_total 取最后一跳，redirects 透传
+// 本地回环录播 302 -> 200，全程不访问外网
+DEBUG_TEST(lingshu_model_scope, download_progress_redirect_accumulates_bytes) {
+    const fs::path dir = make_test_dir("lingshu_progress_redirect_test");
+    MultiResponseReplayServer server({
+        "HTTP/1.1 302 Found\r\nLocation: /cdn/model.gguf\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789"});
+    DEBUG_ASSERT_TRUE(server.start());
+
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) +
+                            "/resolve/master/model.gguf";
+    std::vector<std::pair<long long, long long>> snapshots;
+    int last_redirects = -1;
+    lingshu::FetchStats stats;
+    std::string error;
+    const bool ok = lingshu::ModelScopeClient::download_to_file(
+        url, dir / "model.gguf", "", stats, error,
+        [&](long long received, long long total, int redirects) {
+            snapshots.emplace_back(received, total);
+            last_redirects = redirects;
+        });
+    DEBUG_ASSERT_TRUE(ok);  // 前置失败即终止，避免断言空回调数组
+    DEBUG_EXPECT_TRUE(error.empty());
+    DEBUG_EXPECT_EQ(stats.redirects, 1);
+    DEBUG_EXPECT_EQ(stats.written_bytes, 10LL);
+    DEBUG_EXPECT_EQ(stats.content_length, 10LL);
+    DEBUG_EXPECT_FALSE(snapshots.empty());
+    DEBUG_EXPECT_EQ(last_redirects, 1);
+    for (const auto& item : snapshots) {
+        DEBUG_EXPECT_EQ(item.second, 10LL);  // total 取最后一跳
+    }
+    DEBUG_EXPECT_EQ(snapshots.back().first, 10LL);
+    bool read_ok = false;
+    DEBUG_EXPECT_EQ(read_all(dir / "model.gguf", read_ok), std::string("0123456789"));
+    DEBUG_EXPECT_TRUE(read_ok);
+}
+
+// chunked：前置回调 total=-1 且报原始分帧字节；dechunk 后置回调报净荷字节
+DEBUG_TEST(lingshu_model_scope, download_progress_chunked_unknown_total_and_dechunk_post) {
+    const fs::path dir = make_test_dir("lingshu_progress_chunked_test");
+    MultiResponseReplayServer server({make_chunked_wire("abcdefghij", false)});
+    DEBUG_ASSERT_TRUE(server.start());
+
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) +
+                            "/resolve/master/chunk.bin";
+    std::vector<long long> received;
+    std::vector<long long> totals;
+    int last_redirects = -1;
+    lingshu::FetchStats stats;
+    std::string error;
+    const bool ok = lingshu::download_to_file(
+        url, dir / "chunk.bin", "", stats, error,
+        [&](long long bytes, long long total, int redirects) {
+            received.push_back(bytes);
+            totals.push_back(total);
+            last_redirects = redirects;
+        });
+    DEBUG_ASSERT_TRUE(ok);
+    DEBUG_EXPECT_TRUE(stats.chunked);
+    DEBUG_EXPECT_EQ(stats.written_bytes, 10LL);
+    DEBUG_EXPECT_FALSE(received.empty());
+    DEBUG_EXPECT_EQ(last_redirects, 0);
+    for (long long total : totals) {
+        DEBUG_EXPECT_EQ(total, -1LL);  // chunked 总量未知
+    }
+    DEBUG_EXPECT_EQ(received.back(), 10LL);  // dechunk 后置与落盘净荷一致
+    DEBUG_EXPECT_TRUE(*std::max_element(received.begin(), received.end()) > 10LL);
+    bool read_ok = false;
+    DEBUG_EXPECT_EQ(read_all(dir / "chunk.bin", read_ok), std::string("abcdefghij"));
+    DEBUG_EXPECT_TRUE(read_ok);
+}
+
+// 无 Content-Length 非 chunked：读到 EOF，total=-1 且末次回调等于落盘字节
+DEBUG_TEST(lingshu_model_scope, download_progress_missing_content_length) {
+    const fs::path dir = make_test_dir("lingshu_progress_eof_test");
+    MultiResponseReplayServer server({
+        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello-world"});
+    DEBUG_ASSERT_TRUE(server.start());
+
+    const std::string url = "http://127.0.0.1:" + std::to_string(server.port()) +
+                            "/resolve/master/eof.bin";
+    std::vector<long long> received;
+    std::vector<long long> totals;
+    lingshu::FetchStats stats;
+    std::string error;
+    const bool ok = lingshu::download_to_file(
+        url, dir / "eof.bin", "", stats, error,
+        [&](long long bytes, long long total, int) {
+            received.push_back(bytes);
+            totals.push_back(total);
+        });
+    DEBUG_ASSERT_TRUE(ok);
+    DEBUG_EXPECT_FALSE(stats.has_content_length);
+    DEBUG_EXPECT_EQ(stats.written_bytes, 11LL);
+    DEBUG_EXPECT_FALSE(received.empty());
+    for (long long total : totals) {
+        DEBUG_EXPECT_EQ(total, -1LL);
+    }
+    DEBUG_EXPECT_EQ(received.back(), 11LL);
+    bool read_ok = false;
+    DEBUG_EXPECT_EQ(read_all(dir / "eof.bin", read_ok), std::string("hello-world"));
+    DEBUG_EXPECT_TRUE(read_ok);
+}
+
+// 多文件汇总与容错：按 RepoFile.size 汇总 bytes_total、files_done/files_total、
+// current_file、percent 钳制、缺 size 与 resolve 阶段全部 -1
+DEBUG_TEST(lingshu_model_scope, model_download_progress_aggregate) {
+    std::vector<lingshu::RepoFile> files;
+    lingshu::RepoFile config;
+    config.path = "config.json";
+    config.size = 100;
+    files.push_back(config);
+    lingshu::RepoFile gguf;
+    gguf.path = "model.gguf";
+    gguf.size = 900;
+    files.push_back(gguf);
+    lingshu::RepoFile unknown;
+    unknown.path = "README.md";
+    unknown.size = 0;
+    files.push_back(unknown);
+
+    const auto resolving = lingshu::make_model_download_progress(
+        "Org/Model", "resolve", {}, -1, 0, "", -1, 0, false);
+    DEBUG_EXPECT_EQ(resolving.phase, std::string("resolve"));
+    DEBUG_EXPECT_EQ(resolving.source, std::string("Org/Model"));
+    DEBUG_EXPECT_EQ(resolving.files_total, -1LL);
+    DEBUG_EXPECT_EQ(resolving.files_done, -1LL);
+    DEBUG_EXPECT_EQ(resolving.bytes_received, -1LL);
+    DEBUG_EXPECT_EQ(resolving.bytes_total, -1LL);
+    DEBUG_EXPECT_EQ(resolving.percent, -1LL);
+    DEBUG_EXPECT_EQ(resolving.redirects, 0LL);
+    DEBUG_EXPECT_FALSE(resolving.hash_verified);
+
+    const auto first = lingshu::make_model_download_progress(
+        "Org/Model", "fetch", files, 0, 0, "config.json", 50, 1, false);
+    DEBUG_EXPECT_EQ(first.files_total, 3LL);
+    DEBUG_EXPECT_EQ(first.files_done, 0LL);
+    DEBUG_EXPECT_EQ(first.bytes_total, 1000LL);
+    DEBUG_EXPECT_EQ(first.bytes_received, 50LL);
+    DEBUG_EXPECT_EQ(first.percent, 5LL);
+    DEBUG_EXPECT_EQ(first.current_file, std::string("config.json"));
+    DEBUG_EXPECT_EQ(first.redirects, 1LL);
+    DEBUG_EXPECT_FALSE(first.hash_verified);
+
+    const auto second = lingshu::make_model_download_progress(
+        "Org/Model", "fetch", files, 1, 100, "model.gguf", 900, 2, false);
+    DEBUG_EXPECT_EQ(second.files_done, 1LL);
+    DEBUG_EXPECT_EQ(second.bytes_received, 1000LL);
+    DEBUG_EXPECT_EQ(second.percent, 100LL);
+    DEBUG_EXPECT_EQ(second.current_file, std::string("model.gguf"));
+
+    // 越界容错：字节数超出清单不溢出，百分比钳在 100
+    const auto overshoot = lingshu::make_model_download_progress(
+        "Org/Model", "fetch", files, 1, 100, "model.gguf", 5000000000LL, 2, false);
+    DEBUG_EXPECT_EQ(overshoot.bytes_received, 5000000100LL);
+    DEBUG_EXPECT_EQ(overshoot.percent, 100LL);
+
+    const auto verified = lingshu::make_model_download_progress(
+        "Org/Model", "verify", files, 3, 1000, "", 0, 2, true);
+    DEBUG_EXPECT_EQ(verified.phase, std::string("verify"));
+    DEBUG_EXPECT_EQ(verified.files_done, 3LL);
+    DEBUG_EXPECT_EQ(verified.bytes_received, 1000LL);
+    DEBUG_EXPECT_EQ(verified.percent, 100LL);
+    DEBUG_EXPECT_EQ(verified.redirects, 2LL);
+    DEBUG_EXPECT_TRUE(verified.hash_verified);
+
+    // 清单缺 size：总量未知 -1、百分比 -1，已收字节照常上报
+    std::vector<lingshu::RepoFile> unknown_files;
+    unknown_files.push_back(unknown);
+    const auto partial = lingshu::make_model_download_progress(
+        "Org/Model", "fetch", unknown_files, 0, 0, "README.md", 42, 0, false);
+    DEBUG_EXPECT_EQ(partial.bytes_total, -1LL);
+    DEBUG_EXPECT_EQ(partial.percent, -1LL);
+    DEBUG_EXPECT_EQ(partial.bytes_received, 42LL);
 }
 
 int main(int argc, char** argv) {

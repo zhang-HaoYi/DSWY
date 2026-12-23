@@ -15,26 +15,29 @@
 
 ## 1 command_router
 
-`route_command(cmd, args, exe_dir, cache = nullptr)` → `CommandResult{code, data, error}`（code==0 时 data 为 JSON 文本，code>=1 业务失败透传退出码）：
+`route_command(cmd, args, exe_dir, cache = nullptr, progress = {})` → `CommandResult{code, data, error}`（code==0 时 data 为 JSON 文本，code>=1 业务失败透传退出码；T2 起 progress 为可选 TaskProgressFn，任务线程写 TaskJob，默认空时既有调用方不变，见 [task.md](./task.md)）：
 
 | cmd | 行为 | data 关键字段 |
 |-----|------|--------------|
 | `list` | 列已安装模型；常驻后端（cache 非空）读缓存，直连场景现扫现答；目录不存在 = 空列表不算错 | models[] / kinds[]（one_level/two_level）/ models_dir / from_cache（仅缓存路径为 true） |
-| `set` | k=v 对写 config（键白名单见 [config.md](./config.md)；models 别名在展示层同样归一） | written[] / config |
-| `llama` | llama.cpp 安装信息（版本/路径/构建状态，[llama_repo.md](./llama_repo.md)） | installed / version / built / … |
+| `set` | k=v 对写配置（T1 分流）：全局键写 exe 旁 `config.json`，9 个运行参数键与 2 个预算键（共 11 个模型参数键）必须带 `model=` 写 `config/model/<模型>/params.json`；模型参数键缺 `model=` 报错退 1。键归属与白名单见 [config.md](./config.md) §1/§6；models 别名在展示层同样归一 | written[] / config / params_file（仅写了模型参数键时出现） |
+| `llama` | llama.cpp 安装信息（版本/路径/构建状态，按 config 的 llama_backend 定位活动后端，[llama_repo.md](./llama_repo.md)） | installed / backend / version / built / … |
 | `search` | 模型名走魔搭；字面量 llama 走 GitHub releases（[model_scope.md](./model_scope.md) / [llama_repo.md](./llama_repo.md)）。结果按关键字缓存到 `%TEMP%/lingshu/search/<关键字>/result.json`，命中直接返回不联网；带 `--force` 绕过缓存强刷（T3） | 分支各自字段；魔搭 `models[].size`、`releases[].assets[].size`（人读排版另见大小列） |
-| `install` | 模型下载（0.4 三层策略 + 两层落盘，失败回滚）；llama 按判定表 clone/构建 | copied / path / … |
-| `show` | 本地详情 + llama_run_config + 全局/外部/预算/v1 配置现值 + 模型固定内参 + 魔搭远端详情；定位口径：先按安装落盘口径拼两层或裸名单层路径，裸名再回退扫两层找模型段命中；本地未装且远端不可达 → 业务失败退 1 | exists / path / files / llama_run_config / global_runtime_params / external_memory_config / memory_budget_config / v1_api_config / model_fixed_params / repo_id / remote（或 remote_error） |
+| `install` | 模型下载（0.4 三层策略 + 两层落盘，失败回滚）；llama 按判定表 clone/构建，do_install 从 args 末尾循环剥离 `--update` 与后端 token（重复/冲突/未知尾部 token 退 2），显式后端写回 config 的 `llama_backend` 白名单键；T2 起经 /api/command 投递时异步执行并立即回 task_id（同指令去重续接），llama 编译进度经 progress 上报 build 字段、T1 git clone/pull 进度经 progress 上报 download 字段（clone|pull，未知总量 -1） | copied / path / …；llama 增 backend；异步路径 data.task_id（[task.md](./task.md) §5） |
+| `show` | 本地详情 + llama_run_config（含按活动后端定位的 exe 与 backend 字段）+ 该模型运行参数与预算现值 + 外部/v1 配置现值 + 模型固定内参 + 魔搭远端详情；定位口径：先按安装落盘口径拼两层或裸名单层路径，裸名再回退扫两层找模型段命中；本地未装且远端不可达 → 业务失败退 1 | exists / path / files / llama_run_config / model_runtime_params / model_params_file / model_params_source / model_runtime_warnings（有告警才出现） / external_memory_config / memory_budget_config / v1_api_config / model_fixed_params / repo_id / remote（或 remote_error） |
 
 ### 1.1 --show 输出段（配置现值展示）
 
-`--show <模型名>` 的 data 里三段配置为**纯追加**（不改动既有段），全部读自 `load_config` 快照，只读不写（写入只走 `--set`，见 [config.md](./config.md)）：
+`--show <模型名>` 的 data 里三段配置为**纯追加**（不改动既有段），只读不写（写入只走 `--set`，见 [config.md](./config.md)）。T1 起运行参数段与预算段按模型读 `config/model/<模型>/params.json`，外部/v1 两段仍读自 `load_config` 快照：
 
 | data 段 | 来源 | 内容 |
 |---------|------|------|
-| `global_runtime_params` | `runtime_param_defaults()` | 9 个运行参数键的全局现值 |
+| `model_runtime_params` | `load_runtime_params(exe_dir, 模型名, …)` → `config/model/<模型>/params.json` | 11 个模型参数键（9 运行参数 + 2 预算）的该模型现值；目录或文件缺失时为内置默认 |
+| `model_params_file` | `model_params_file(exe_dir, 模型名)` | 该模型 params.json 的绝对路径（模型名畸形时为空串） |
+| `model_params_source` | 同上文件是否存在的判定 | `file`（读到文件）或 `defaults`（无 model 上下文 / 缺目录缺文件，值为内置默认） |
+| `model_runtime_warnings` | 读取期告警 | 仅在解析失败或单键类型/值非法时出现的字符串数组 |
 | `external_memory_config` | `LingshuConfig` 外部四键 | `external_memory_control` / `external_memory_base_url` / `external_memory_timeout_ms` / `external_callback_token`（T3，语义见 [external_memory.md](./external_memory.md)） |
-| `memory_budget_config` | `LingshuConfig` 预算两键 | `kv_cache_budget_bytes` / `context_budget_tokens`（T4，语义见 [config.md](./config.md) §1） |
+| `memory_budget_config` | 同一模型 `params.json` 的预算两键（T1；缺目录缺文件为 0 = 不限） | `kv_cache_budget_bytes` / `context_budget_tokens`（T4，语义见 [config.md](./config.md) §1/§6） |
 | `v1_api_config` | `LingshuConfig` v1 四键 | `jit` / `model_ttl` / `cache_ttl` / `v1_auth`（T5，语义见 [v1_api.md](./v1_api.md)） |
 | `model_fixed_params` | `inspect_model_fixed_params_in_dir` | model / gguf / source / max_context_length / total_layers / note |
 | `remote` / `remote_error` | 魔搭详情（裸名先搜索解析） | remote = id / chinese_name / license / downloads / storage_size / description；失败不拖垮本地详情，只补 `remote_error` |

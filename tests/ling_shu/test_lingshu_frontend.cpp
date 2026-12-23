@@ -172,6 +172,193 @@ DEBUG_TEST(lingshu_frontend, force_search_parse_and_mutex) {
     DEBUG_EXPECT_TRUE(with_help.options.mode == lingshu::RunMode::help);
 }
 
+// --cuda/--rocm/--vk/--cpu 四开关：仅随 --install llama 合法、彼此互斥、可与 --update 并存。
+// token 顺序固定：operands = [llama, --update, 后端 token]（无 --update 则 [llama, 后端 token]）。
+DEBUG_TEST(lingshu_frontend, backend_switches_parse_and_token_order) {
+    const char* const switches[] = {"--cuda", "--rocm", "--vk", "--cpu"};
+    for (const char* sw : switches) {
+        const lingshu::CliParseResult result = lingshu::parse_cli({"--install", "llama", sw});
+        DEBUG_EXPECT_TRUE(result.ok);
+        DEBUG_EXPECT_EQ(result.exit_code, 0);
+        DEBUG_EXPECT_TRUE(result.options.mode == lingshu::RunMode::cmd_install);
+        DEBUG_EXPECT_EQ(result.options.operands.size(), std::size_t(2));
+        DEBUG_EXPECT_STREQ(result.options.operands[0].c_str(), "llama");
+        DEBUG_EXPECT_STREQ(result.options.operands[1].c_str(), sw);
+    }
+    // 与 --update 并存：--update 在前，后端 token 在后
+    const lingshu::CliParseResult with_update =
+        lingshu::parse_cli({"--install", "llama", "--update", "--vk"});
+    DEBUG_EXPECT_TRUE(with_update.ok);
+    DEBUG_EXPECT_TRUE(with_update.options.update);
+    DEBUG_EXPECT_EQ(with_update.options.operands.size(), std::size_t(3));
+    DEBUG_EXPECT_STREQ(with_update.options.operands[1].c_str(), "--update");
+    DEBUG_EXPECT_STREQ(with_update.options.operands[2].c_str(), "--vk");
+}
+
+DEBUG_TEST(lingshu_frontend, backend_switches_mutex_and_scope) {
+    // 两个及以上后端开关：退 2
+    DEBUG_EXPECT_EQ(lingshu::parse_cli({"--install", "llama", "--vk", "--cpu"}).exit_code, 2);
+    DEBUG_EXPECT_EQ(lingshu::parse_cli({"--install", "llama", "--cuda", "--rocm"}).exit_code, 2);
+    // 单独出现 / 与非 llama 操作数 / 与其他模式并存：退 2
+    DEBUG_EXPECT_EQ(lingshu::parse_cli({"--vk"}).exit_code, 2);
+    DEBUG_EXPECT_EQ(lingshu::parse_cli({"--install", "Qwen", "--vk"}).exit_code, 2);
+    DEBUG_EXPECT_EQ(lingshu::parse_cli({"--search", "Qwen", "--vk"}).exit_code, 2);
+    DEBUG_EXPECT_EQ(lingshu::parse_cli({"--server", "--vk"}).exit_code, 2);
+    // --help 优先级最高：与后端开关并存只输出帮助退 0
+    const lingshu::CliParseResult with_help = lingshu::parse_cli({"--vk", "--help"});
+    DEBUG_EXPECT_TRUE(with_help.ok);
+    DEBUG_EXPECT_TRUE(with_help.options.mode == lingshu::RunMode::help);
+}
+
+// ===== T5：GET /api/task 协议纯函数与契约（running/done/failed/协议错/超时/非法 JSON） =====
+
+DEBUG_TEST(lingshu_frontend, task_url_and_bearer_contract) {
+    DEBUG_EXPECT_STREQ(lingshu::build_task_url(8765).c_str(),
+                       "http://127.0.0.1:8765/api/task");
+    DEBUG_EXPECT_STREQ(lingshu::build_task_url(9123).c_str(),
+                       "http://127.0.0.1:9123/api/task");
+
+    const std::string token = "sk-abc+/= 中文!@#$%^&*()";
+    network::http::request req;
+    req.set_method(network::http::method::get);
+    req.set_url(lingshu::build_task_url(9123));
+    req.headers["Authorization"] = "Bearer " + token;
+    DEBUG_EXPECT_STREQ(req.get_header("Authorization").c_str(),
+                       ("Bearer " + token).c_str());
+    const std::string head = req.serialize_head();
+    DEBUG_EXPECT_TRUE(head.find("GET /api/task") != std::string::npos);
+    DEBUG_EXPECT_TRUE(head.find(token) != std::string::npos);
+}
+
+DEBUG_TEST(lingshu_frontend, parse_task_reply_running_and_progress) {
+    const std::string body =
+        R"({"code":0,"data":{"generated_at":"2026-12-22T12:00:00Z","running_models":[],)"
+        R"("tasks":[{"task_id":"task-1","kind":"install","target":"llama","state":"running",)"
+        R"("created_at":"c","updated_at":"u","error":"",)"
+        R"("download":{"phase":"clone","source":"github","files_total":10,"files_done":3,)"
+        R"("bytes_received":512,"bytes_total":1024,"percent":-1,"current_file":"a.gguf",)"
+        R"("redirects":0,"hash_verified":false},)"
+        R"("build":{"phase":"build","step":12,"step_total":100,"percent":12,)"
+        R"("last_line":"[12/100] Building","gpu_stack":"cuda","idle_ms":0},)"
+        R"("result":""}]}})";
+    const lingshu::task_reply reply = lingshu::parse_task_reply(body);
+    DEBUG_EXPECT_TRUE(reply.valid);
+    DEBUG_EXPECT_EQ(reply.code, 0);
+    DEBUG_EXPECT_STREQ(reply.generated_at.c_str(), "2026-12-22T12:00:00Z");
+    DEBUG_EXPECT_EQ(reply.tasks.size(), static_cast<std::size_t>(1));
+
+    const lingshu::task_view* view = lingshu::find_task(reply, "task-1");
+    DEBUG_EXPECT_TRUE(view != nullptr);
+    if (view == nullptr) {
+        return;
+    }
+    DEBUG_EXPECT_STREQ(view->state.c_str(), "running");
+    DEBUG_EXPECT_STREQ(view->target.c_str(), "llama");
+    DEBUG_EXPECT_STREQ(view->error.c_str(), "");
+    DEBUG_EXPECT_TRUE(view->download.present);
+    DEBUG_EXPECT_STREQ(view->download.phase.c_str(), "clone");
+    DEBUG_EXPECT_EQ(view->download.files_total, static_cast<long long>(10));
+    DEBUG_EXPECT_EQ(view->download.files_done, static_cast<long long>(3));
+    DEBUG_EXPECT_EQ(view->download.bytes_received, static_cast<long long>(512));
+    DEBUG_EXPECT_EQ(view->download.bytes_total, static_cast<long long>(1024));
+    DEBUG_EXPECT_EQ(view->download.percent, static_cast<long long>(-1));
+    DEBUG_EXPECT_TRUE(view->build.present);
+    DEBUG_EXPECT_EQ(view->build.step, static_cast<long long>(12));
+    DEBUG_EXPECT_EQ(view->build.step_total, static_cast<long long>(100));
+    DEBUG_EXPECT_EQ(view->build.percent, static_cast<long long>(12));
+    // percent 未给时按字节折算（512/1024 = 50%）
+    DEBUG_EXPECT_EQ(lingshu::download_percent(view->download), static_cast<long long>(50));
+    DEBUG_EXPECT_TRUE(view->raw_json.find("task-1") != std::string::npos);
+    DEBUG_EXPECT_TRUE(lingshu::find_task(reply, "missing") == nullptr);
+}
+
+DEBUG_TEST(lingshu_frontend, parse_task_reply_terminal_states) {
+    const std::string done =
+        R"({"code":0,"data":{"tasks":[{"task_id":"t-done","state":"succeeded",)"
+        R"("result":"{\"name\":\"Qwen\"}"}]}})";
+    const lingshu::task_reply done_reply = lingshu::parse_task_reply(done);
+    DEBUG_EXPECT_TRUE(done_reply.valid);
+    const lingshu::task_view* done_view = lingshu::find_task(done_reply, "t-done");
+    DEBUG_EXPECT_TRUE(done_view != nullptr);
+    if (done_view != nullptr) {
+        DEBUG_EXPECT_STREQ(done_view->state.c_str(), "succeeded");
+        DEBUG_EXPECT_TRUE(done_view->result.find("Qwen") != std::string::npos);
+        DEBUG_EXPECT_TRUE(lingshu::task_poll_decision(done_view->state, false) == lingshu::task_poll_action::succeeded);
+    }
+
+    const std::string failed =
+        R"({"code":0,"data":{"tasks":[{"task_id":"t-fail","state":"failed",)"
+        R"("error":"下载失败"}]}})";
+    const lingshu::task_reply fail_reply = lingshu::parse_task_reply(failed);
+    DEBUG_EXPECT_TRUE(fail_reply.valid);
+    const lingshu::task_view* fail_view = lingshu::find_task(fail_reply, "t-fail");
+    DEBUG_EXPECT_TRUE(fail_view != nullptr);
+    if (fail_view != nullptr) {
+        DEBUG_EXPECT_STREQ(fail_view->error.c_str(), "下载失败");
+        DEBUG_EXPECT_TRUE(lingshu::task_poll_decision(fail_view->state, false) == lingshu::task_poll_action::failed);
+    }
+}
+
+DEBUG_TEST(lingshu_frontend, task_poll_decision_and_exit_code) {
+    DEBUG_EXPECT_TRUE(lingshu::task_poll_decision("queued", false) == lingshu::task_poll_action::keep_polling);
+    DEBUG_EXPECT_TRUE(lingshu::task_poll_decision("running", false) == lingshu::task_poll_action::keep_polling);
+    DEBUG_EXPECT_TRUE(lingshu::task_poll_decision("succeeded", false) == lingshu::task_poll_action::succeeded);
+    DEBUG_EXPECT_TRUE(lingshu::task_poll_decision("failed", false) == lingshu::task_poll_action::failed);
+    DEBUG_EXPECT_TRUE(lingshu::task_poll_decision("canceled", false) == lingshu::task_poll_action::failed);
+    DEBUG_EXPECT_TRUE(lingshu::task_poll_decision("unknown", false) == lingshu::task_poll_action::aborted);
+    // 40 分钟预算耗尽：即便任务仍在 running 也停止轮询
+    DEBUG_EXPECT_TRUE(lingshu::task_poll_decision("running", true) == lingshu::task_poll_action::aborted);
+
+    lingshu::task_reply reply;
+    reply.valid = true;
+    reply.code = 0;
+    DEBUG_EXPECT_EQ(lingshu::task_reply_exit_code(200, reply), 0);
+    reply.code = 7;
+    DEBUG_EXPECT_EQ(lingshu::task_reply_exit_code(200, reply), 7);
+    reply.code = -1;
+    DEBUG_EXPECT_EQ(lingshu::task_reply_exit_code(200, reply), 3);
+    lingshu::task_reply invalid;
+    DEBUG_EXPECT_EQ(lingshu::task_reply_exit_code(200, invalid), 3);
+    DEBUG_EXPECT_EQ(lingshu::task_reply_exit_code(401, reply), 3);
+}
+
+DEBUG_TEST(lingshu_frontend, task_reply_protocol_and_json_fault_tolerance) {
+    DEBUG_EXPECT_FALSE(lingshu::parse_task_reply("not json").valid);
+    DEBUG_EXPECT_FALSE(lingshu::parse_task_reply("[]").valid);
+    DEBUG_EXPECT_FALSE(lingshu::parse_task_reply(R"({"data":1})").valid);
+    DEBUG_EXPECT_FALSE(lingshu::parse_task_reply(R"({"code":"0"})").valid);
+
+    // code!=0 走人读原因；data 缺对象不崩
+    const lingshu::task_reply denied = lingshu::parse_task_reply(
+        R"({"code":401,"error":"unauthorized"})");
+    DEBUG_EXPECT_TRUE(denied.valid);
+    DEBUG_EXPECT_EQ(denied.code, 401);
+    DEBUG_EXPECT_STREQ(denied.error.c_str(), "unauthorized");
+    const lingshu::task_reply no_data = lingshu::parse_task_reply(R"({"code":0})");
+    DEBUG_EXPECT_TRUE(no_data.valid);
+    DEBUG_EXPECT_TRUE(no_data.tasks.empty());
+
+    // tasks 元素非对象跳过；字段非数字/非字符串按默认回退，不崩
+    const lingshu::task_reply sparse = lingshu::parse_task_reply(
+        R"({"code":0,"data":{"tasks":[1,"x",{"task_id":7,"state":123,"download":5}]}})");
+    DEBUG_EXPECT_TRUE(sparse.valid);
+    DEBUG_EXPECT_EQ(sparse.tasks.size(), static_cast<std::size_t>(1));
+    DEBUG_EXPECT_STREQ(sparse.tasks[0].task_id.c_str(), "");
+    DEBUG_EXPECT_STREQ(sparse.tasks[0].state.c_str(), "");
+    DEBUG_EXPECT_FALSE(sparse.tasks[0].download.present);
+    DEBUG_EXPECT_EQ(lingshu::download_percent(sparse.tasks[0].download),
+                    static_cast<long long>(-1));
+
+    const parser::json::json_value non_object(42.0);
+    const lingshu::task_download_progress bad = lingshu::parse_download_progress(non_object);
+    DEBUG_EXPECT_FALSE(bad.present);
+    DEBUG_EXPECT_EQ(bad.bytes_total, static_cast<long long>(-1));
+
+    DEBUG_EXPECT_STREQ(lingshu::install_task_id(R"({"task_id":"task-9"})").c_str(), "task-9");
+    DEBUG_EXPECT_STREQ(lingshu::install_task_id("not json").c_str(), "");
+    DEBUG_EXPECT_STREQ(lingshu::install_task_id(R"({"name":"Qwen"})").c_str(), "");
+}
+
 int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
     return debug::test::run_all_tests(config);

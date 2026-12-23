@@ -7,6 +7,37 @@
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
 
+## [Unreleased] - 2026-12-22（灵枢 task 接口与 llama 多后端安装增强：T1–T6 实现与逐轮质量门）
+
+> 方案 `docs/compose/plans/2026-12-22-2026-12-22-灵枢task接口与llama多后端安装-md.md`（C1–C12；T1 路线 2，T2→T5 路线 1，T6 A 段收尾；T1–T5 各质量轮全部通过，T6 完成聚合回归与根文档同步）。版本未升号（仍 1.14.35，权威值 `cmake/Variables.cmake` 的 MYLIB_VERSION）。用户裁定原话：「后端程序新增提供api接口，task，使用json结构化获取后端现有的进行任务（如那个模型正在运行，是否有下载任务等等，task信息不因外部读取删除，实时反应后端任务），本期task内部打包llama的下载进度与编译安装进度」；「install的前端发送install后，每隔10s轮询task获取信息」；「40分钟对于llama可能时间不够，后端在获取相同的指令时不用重复执行」；「这是反哺路径，扩充comm：：git的能力」；「留后期接口，但注意，取消不能时简单的子进程终止，需要用户显示操作」；「同一时间仅允许一个后端，多后端并存意思为bin下可以有llama_vk可以有llama_cpu这些子目录」。本条目为本次变更唯一详载源；并行 TUI 任务文件与开工时 71 条基线改动未触碰。
+
+### 🐞 Fixed
+- **fix(examples/灵枢) · install 10s 误报后端不可达**：原前端 forward_command 固定读超时 10000ms、后端同步 clone/build，触发「转发异常：HTTP: Failed to receive response」；改为后端 `/api/command` 收到 install 后投递 TaskJob 立即回 task_id，独立线程异步执行，前端仅在响应带 task_id 时进入 GET /api/task 轮询（10s 间隔、40min 总预算、单次 GET 读超时钳制 2–10s），超时文案提示同指令重发续接同一任务，不重复 clone/build。
+
+### ✨ Added
+- **feat(examples/灵枢) · T2 后端 task 基础设施与 GET /api/task**：`src/task/task_registry.h/.cpp` 以 shared_ptr + mutex 登记任务，去重键 = cmd + 归一化 args，GET 只读快照不删（C3）、running_models 从 V1Runtime::loaded_ 现算、完成态滚动保留 30min/64 条、shutdown 取消位与在途收口；Bearer 鉴权 + 精确路径/方法守卫（401/404/405）返回 generated_at/running_models/tasks。
+- **feat(examples/灵枢) · T2/T4 download 与 build 进度**：download 字段同构承载 llama clone/pull（T3 经 T1 回调）与模型下载（T4 挂 http_fetch 进度回调，按 RepoFile.size 汇总 bytes_total、重定向累加、chunked 后置净荷回调，未知总量 -1），build 字段单独承载 llama cmake/ninja `[n/m]` 编译进度；T5 前端 format_task_progress 统一展示、缺字段占位不崩。
+- **feat(examples/灵枢) · T3 四强制后端开关与 llama_backend 键**：`--cuda/--rocm/--vk/--cpu` 互斥附加限定（仅随 --install llama、可与 --update 并存，退 2 口径）；config 键 llama_backend（auto/cuda/rocm/vk/cpu，默认 auto，11 键白名单）；单活动后端 + 独立 build_<backend> 与 bin/llama_<backend>/ 并存，强制时显式给其它后端 OFF 抑制陈旧 CMakeCache，--run/--show 按活动后端定位；帮助文本同步。
+- **feat(comm::git) · T1 进度回调反哺**：CloneOptions/PullOptions 仅新增 GitProgressFn on_progress，clone/pull 公开签名零变更；detail 层经 ProcessPipe 输出块触发回调，局部 mutex 串行、异常隔离，不受 max_output_bytes 截断；手册 git_types.md/git_client.md/detail/transport.md 同轮同步。
+- **feat(examples/灵枢) · 前端 --task 一次性任务列表查询（用户裁定原话：「前端加一个指令 ling_shu --task 程序从后端获取一次任务列表，解析后显示。然后，先修再收尾」）**：RunMode::cmd_task 与 --task 开关纳入 business 互斥组，不接受操作数/--port/附加限定、与 --server/--stop/#3-#8/--run/--TUI 互斥退 2、--help 优先；run_task_query 复用 resolve_ctl_endpoint 单次 GET /api/task（不轮询、不重试、不拉起后端），按 task_reply_exit_code 映射退出码；frontend_protocol 增 live_model_view/parse_live_model_view 与 running_models 容错解析，reply_format 增 format_task_snapshot（快照头、运行中模型段、任务列表段逐条复用 format_task_progress、空任务显示「当前无任务」）；新增 test_lingshu_task_cmd（debug::test + CTest + test_ling_shu 聚合）；三处非阻断文档口径同步修复（端点面补 /api/task、--set 分文件口径）。
+
+### 📊 验证
+- T1 质量轮：`cmake --build build --target test_git --config Release` exit 0，`ctest -R test_git -C Release` 1/1 Passed（直跑 20/20 用例，含 4 个新增 git_progress）；历史 clone_then_pull_roundtrip 失败裁定为既有 MSYS sh.exe 环境问题，本轮全绿。
+- T2 质量轮：`ctest -C Release --test-dir build -R '^test_lingshu_' --output-on-failure` 25/25 Passed、0 Failed；test_lingshu_task_api 12/12 Passed（JSON 形状/读后不删/同指令去重/滚动保留/running_models 现算/build 进度解析/401/405/前缀守卫）。
+- T3 质量轮：`ctest -C Release --test-dir build -R '^test_lingshu_' --output-on-failure` 25/25 Passed（15.28s）；--help 退 0，四开关互斥与 help 优先实跑核对。
+- T4 质量轮：`ctest -R '^test_lingshu_'` 25/25；test_lingshu_model_scope.exe 22/22（重定向/chunked/缺 total 容错）。
+- T5 质量轮：定向 ctest 2/2 Passed（0.28s）；test_lingshu_frontend.exe 14/14、test_lingshu_reply_format.exe 10/10。
+- T6 聚合回归（本轮）：构建前检测活跃 cmake/MSBuild/link 进程为 0 后串行执行 `cmake --build build --config Release --target test_ling_shu examples` exit 0（仅既有 LNK4075 /LTCG 提示）；`ctest -C Release --test-dir build -R '^test_lingshu_' --output-on-failure` 26/26 Passed、0 Failed（19.53s，含 test_lingshu_task_api 与并行 TUI 两目标）；实跑 `ling_shu.exe --help` 退 0，#7 命令矩阵含四强制后端开关、互斥规则 11 与 llama_backend 键，--vk --cpu / --vk / --install llama --vk --cpu 均退 2、--vk --help 退 0；三处版本指针 1.14.35、更新日期 2026-12-22，根目录与本任务手册 254 条内部链接核验零死链（CONTEXT 两条既存死链已改链到后继手册）；STANDARDS §7 提交前自查逐项通过。
+- 前端 --task 实现轮：构建前活跃 cmake/MSBuild/link/cl/ninja/devenv 进程为 0，`cmake --build build --config Release --target test_ling_shu examples -- /m:1` exit 0、零 LNK1104（仅既有 LNK4075 /LTCG 提示）；`ctest --test-dir build -C Release -R '^test_lingshu_' --output-on-failure` 27/27 Passed（含新增 #379 test_lingshu_task_cmd）、`ctest -R '^test_git$'` 1/1 Passed；实跑 ling_shu.exe --help 退 0 含 --task 与规则 12、--task --help 退 0、--task --list/--task --port 9000/--task Qwen/--vk --cpu/--vk/--install llama --vk --cpu 均退 2、--task 在后端未运行时明确报「灵枢后端不可达」退 3 且未拉起后端；根文档与灵枢手册 356 条内部链接与锚点零死链，三处版本指针 1.14.35 / 2026-12-22 不变，本条目 28 行 ≤120。
+
+### 📌 挂账 / 注意
+- C11：未跑真实 llama.cpp 从头构建（首次 CUDA 约 47 分钟）；GGML_VULKAN 选项名以离线核实为准，缺依赖由 cmake 报错不自动回退；未做进程级端到端 install→task 轮询实测（需真实后端与 ctl）。
+- C10：POST /api/task 取消接口本期只预留不实现（取消需显式用户操作与子进程/注册表/闸门完整回滚，非简单 kill）。
+- T3 观察项：auto 模式带 --update 且 bin/llama_<backend>/ 已有子目录时，build_dir 从既有子目录推断而 cmake_args_for_backend 仍按本机 detected 只加一个 ON 不加 OFF，可能因陈旧 CMakeCache 产生混合后端产物（受 auto 不加 OFF 回归不变约束，本轮不判 FAIL，建议后续单列决策）；do_install 在 install_llama 成功前写回 llama_backend，构建失败时 config 仍保留该指向。
+- T5 观察项：瞬时网络不可达即时退 3 无重试；40min 预算在 GET 前取值，超时最多多一次 GET（约 5s 级 overshoot）。
+
+---
+
 ## [Unreleased] - 2026-12-22（runtime/device 显存与静态清单增强：T0–T5 实现与逐轮质量门）
 
 > 方案 `docs/compose/plans/2026-12-21-runtime-device-hwinfo-enhance.md`（C1–C9，路线 A 段串行 T0→T5；T0–T5 各轮质量轮全部通过，T2 经质量轮 P1 修复审查闭环，A 段最终质量轮通过）。用户裁定原话：「混合，但注意，显存总量与现有的显卡探测存在测试正常但实际使用存在问题的现状，作为bug多次修复未果，需要注意」；路径2 项目侧规避；「新增诊断不改 probe_failed 语义」；「先纳入吧，标注不准确。」版本未升号（仍 1.14.35）。本条目为 device 增强唯一详载源，12-10 资源闸门 bugfix 见下方独立条目，不重复叙述。

@@ -27,6 +27,8 @@
 #include <string>
 #include <vector>
 
+#include "task/task_registry.h"
+
 namespace lingshu {
 
 /// GitHub release 资产（列出版本/tag/资产用）
@@ -52,8 +54,9 @@ struct LlamaInstallInfo {
     std::string version;             ///< 推断版本（git describe 或 CMakeLists 版本；失败为空）
     std::string version_source;      ///< 版本来源（git_describe / cmakelists / unknown）
     std::string source_dir;          ///< clone 源目录（UTF-8）
-    std::string bin_dir;             ///< exe 旁 bin/ 目录（UTF-8）
-    bool built = false;              ///< bin/ 下存在 llama-server 产物
+    std::string bin_dir;             ///< 活动后端产物目录（UTF-8，exe/bin/llama_<backend>）
+    std::string backend;             ///< 活动后端目录名（cuda|rocm|vk|cpu；legacy 为旧 bin 平铺）
+    bool built = false;              ///< bin_dir 下存在 llama-server 产物
     std::string build_note;          ///< 构建状态说明（人读）
 };
 
@@ -63,6 +66,63 @@ enum class GpuStack {
     cuda,                            ///< 探测到 CUDA 工具链
     rocm                             ///< 探测到 ROCm 工具链
 };
+
+/// llama.cpp 构建后端（C9：同一时间仅一个活动后端；多后端产物按子目录并存）
+enum class LlamaBuildBackend {
+    auto_detect,                     ///< 不指定：按本机加速栈自动探测
+    cuda,                            ///< 强制 CUDA（GGML_CUDA=ON）
+    rocm,                            ///< 强制 ROCm（GGML_HIP=ON）
+    vulkan,                          ///< 强制 Vulkan（GGML_VULKAN=ON）
+    cpu,                             ///< 强制 CPU（三个后端开关全 OFF）
+};
+
+/// 纯函数：把 config 值或约定 token 解析为构建后端；未知值一律回 auto_detect
+LlamaBuildBackend resolve_llama_build_backend(const std::string& value);
+
+/// 纯函数：后端对应的 config 值（auto|cuda|rocm|vk|cpu）
+const char* llama_backend_config_value(LlamaBuildBackend backend);
+
+/// 纯函数：后端对应的命令行 token（--cuda|--rocm|--vk|--cpu；auto 返回空串）
+const char* llama_backend_token(LlamaBuildBackend backend);
+
+/// 纯函数：后端对应的 bin 子目录名（cuda|rocm|vk|cpu；auto_detect 回退 cpu）
+const char* llama_backend_dir_name(LlamaBuildBackend backend);
+
+/// 纯函数：后端对应的独立 build 目录名（build_cuda|build_rocm|build_vk|build_cpu）
+std::string llama_build_dir_name(LlamaBuildBackend backend);
+
+/**
+ * @brief 纯函数：cmake 后端开关（强制后端显式关闭其它后端，抑制 CMakeCache 旧值）
+ * @details auto_detect 按 detected 保持原有口径：cuda 仅 -DGGML_CUDA=ON、rocm 仅
+ *          -DGGML_HIP=ON、none 无开关；强制 cuda/rocm/vk/cpu 时显式给三个开关的 ON/OFF，
+ *          缺依赖时由 cmake 自己报错，不自动回退。
+ */
+std::vector<std::string> cmake_args_for_backend(LlamaBuildBackend backend, GpuStack detected);
+
+/// 纯函数：强制后端时有效 exe_exists 折算为 false（避免 bin 已有 CUDA 版时 --vk 误 skip）
+bool effective_llama_exe_exists(bool exe_exists, LlamaBuildBackend backend);
+
+/// --install llama 从 args 末尾剥离出的附加 token
+struct LlamaInstallTokens {
+    bool allow_update = false;                       ///< 命中 --update
+    bool backend_explicit = false;                   ///< 命中四个后端开关之一
+    LlamaBuildBackend backend = LlamaBuildBackend::auto_detect;  ///< 本次后端（未指定为 auto）
+};
+
+/**
+ * @brief 纯函数：从 args 末尾循环剥离 --update 与后端 token
+ * @details 重复、冲突、未知尾部 token 一律失败并给 error；剥离后 args 只剩位置操作数。
+ *          非 llama 操作数带后端 token 由调用方 do_install 拒绝（退 2）。
+ */
+bool parse_llama_install_tokens(std::vector<std::string>& args,
+                                LlamaInstallTokens& out, std::string& error);
+
+/**
+ * @brief 纯函数：解析 git 输出行（Receiving objects / Resolving deltas）为下载进度
+ * @details 命中时填 bytes_received / files_total / files_done / percent，未知总量保持 -1；
+ *          phase 由调用方按 clone|pull 赋值，source 由调用方填仓库 URL。
+ */
+bool parse_git_download_progress_line(const std::string& line, task::DownloadProgress& out);
 
 /// --install llama 的结果
 struct LlamaInstallResult {
@@ -135,16 +195,28 @@ LlamaInstallAction decide_llama_install(bool exe_exists, bool allow_update,
  * @param allow_update 是否显式给了 --update；为 true 时仓库存在则 pull 更新后构建
  * @param out 安装结果（已装态回填 already_installed 与版本信息）
  * @param error 失败时写入人读原因（含沙箱拒绝的提权提示）；成功清空
+ * @param on_build 可选编译进度回调（T2：解析 cmake/ninja 的 [n/m] 后上报）；默认空
+ * @param backend 本次构建后端（默认 auto_detect 自动探测；强制时显式关其它后端）
+ * @param on_download 可选下载进度回调（T1 git 输出经 CloneOptions/PullOptions 上报后解析）；默认空
  * @return true 全部步骤成功
  */
 bool install_llama(const std::filesystem::path& exe_dir, bool allow_update,
-                   LlamaInstallResult& out, std::string& error);
+                   LlamaInstallResult& out, std::string& error,
+                   const task::BuildProgressFn& on_build = {},
+                   LlamaBuildBackend backend = LlamaBuildBackend::auto_detect,
+                   const task::DownloadProgressFn& on_download = {});
 
 /**
  * @brief --llama：推断当前 llama.cpp 安装信息（不访问网络、不改文件系统）
  * @param exe_dir exe 目录（bin/ 落其下）
  * @param out 安装信息；未安装时 installed=false 且 version 为空
+ * @param backend_value config 的 llama_backend 值（auto|cuda|rocm|vk|cpu）；auto 时按
+ *        旧平铺 bin/ 优先、再按 cuda/rocm/vk/cpu 子目录顺序定位活动后端
  */
+void inspect_llama(const std::filesystem::path& exe_dir, LlamaInstallInfo& out,
+                   const std::string& backend_value);
+
+/// 两参重载：等价于 backend_value="auto"（既有调用方与测试不变）
 void inspect_llama(const std::filesystem::path& exe_dir, LlamaInstallInfo& out);
 
 /**

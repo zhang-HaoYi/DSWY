@@ -16,6 +16,9 @@
  *
  * C10：本 TU 只包含 parser/json/json_value.h，不与 json_parser.h 混包含。
  * 运行期日志走 MES（常驻后端请求线程），错误一律经 error 出参返回，不抛异常。
+ *
+ * C9 多后端：同一时间仅一个活动后端；强制后端用独立 build_<backend> 目录与
+ * bin/llama_<backend>/ 产物目录并存，强制时显式给 cmake 三个后端开关 ON/OFF 抑制旧缓存。
  */
 
 #include "llama_repo/llama_repo_client.h"
@@ -24,6 +27,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstdlib>
+#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -263,8 +267,45 @@ struct ProcessOutcome {
     std::string err;
 };
 
+/// 按行喂给编译进度解析器：chunk 可能跨行，尾段留到下一块或收尾
+void feed_build_progress(const std::string& chunk, std::string& pending_line,
+                         const task::BuildProgressFn& on_build) {
+    pending_line += chunk;
+    if (pending_line.size() > 4096) {
+        pending_line = pending_line.substr(pending_line.size() - 4096);
+    }
+    std::size_t newline = std::string::npos;
+    while ((newline = pending_line.find('\n')) != std::string::npos) {
+        std::string line = pending_line.substr(0, newline);
+        pending_line.erase(0, newline + 1);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        task::BuildProgress progress;
+        if (task::parse_build_progress_line(line, progress)) {
+            on_build(progress);
+        }
+    }
+}
+
+/// 按行喂给 git 下载进度解析器：git 进度用回车刷新同一行，故 \r 与 \n 都作行界
+void feed_git_progress(const std::string& chunk, std::string& pending_line,
+                       const std::function<void(const std::string&)>& on_line) {
+    pending_line += chunk;
+    if (pending_line.size() > 8192) {
+        pending_line = pending_line.substr(pending_line.size() - 8192);
+    }
+    std::size_t cut = std::string::npos;
+    while ((cut = pending_line.find_first_of("\r\n")) != std::string::npos) {
+        const std::string line = pending_line.substr(0, cut);
+        pending_line.erase(0, cut + 1);
+        on_line(line);
+    }
+}
+
 ProcessOutcome run_process(const std::string& executable, const std::vector<std::string>& args,
-                           const std::string& working_dir) {
+                           const std::string& working_dir,
+                           const task::BuildProgressFn& on_build = {}) {
     ProcessOutcome result;
     comm::ProcessPipe pipe(executable, args, working_dir);
     pipe.set_max_buffer_size(4 * 1024 * 1024);
@@ -275,11 +316,15 @@ ProcessOutcome run_process(const std::string& executable, const std::vector<std:
     }
     // 空闲续期：只要有输出就重置计时（cmake/ninja 每编译一个 TU 都会打印一行）。
     auto last_output_at = std::chrono::steady_clock::now();
+    std::string pending_line;
     while (true) {
         std::string chunk = pipe.read_output(200);
         if (!chunk.empty()) {
             result.out += chunk;
             last_output_at = std::chrono::steady_clock::now();
+            if (on_build) {
+                feed_build_progress(chunk, pending_line, on_build);
+            }
         }
         if (!pipe.is_running() && chunk.empty()) {
             break;
@@ -293,6 +338,12 @@ ProcessOutcome run_process(const std::string& executable, const std::vector<std:
                          " 分钟无任何输出，已终止）";
             pipe.stop();
             return result;
+        }
+    }
+    if (on_build && !pending_line.empty()) {
+        task::BuildProgress progress;
+        if (task::parse_build_progress_line(pending_line, progress)) {
+            on_build(progress);
         }
     }
     result.err += pipe.read_error(0);
@@ -536,6 +587,230 @@ GpuStack detect_gpu_stack() {
                                   executable_on_path("hipcc"));
 }
 
+// ==================== 后端解析、cmake 开关与 token 剥离（纯函数） ====================
+
+LlamaBuildBackend resolve_llama_build_backend(const std::string& value) {
+    if (value == "cuda") return LlamaBuildBackend::cuda;
+    if (value == "rocm") return LlamaBuildBackend::rocm;
+    if (value == "vk") return LlamaBuildBackend::vulkan;
+    if (value == "cpu") return LlamaBuildBackend::cpu;
+    return LlamaBuildBackend::auto_detect;
+}
+
+const char* llama_backend_config_value(LlamaBuildBackend backend) {
+    switch (backend) {
+        case LlamaBuildBackend::cuda:   return "cuda";
+        case LlamaBuildBackend::rocm:   return "rocm";
+        case LlamaBuildBackend::vulkan: return "vk";
+        case LlamaBuildBackend::cpu:    return "cpu";
+        default:                        return "auto";
+    }
+}
+
+const char* llama_backend_token(LlamaBuildBackend backend) {
+    switch (backend) {
+        case LlamaBuildBackend::cuda:   return "--cuda";
+        case LlamaBuildBackend::rocm:   return "--rocm";
+        case LlamaBuildBackend::vulkan: return "--vk";
+        case LlamaBuildBackend::cpu:    return "--cpu";
+        default:                        return "";
+    }
+}
+
+const char* llama_backend_dir_name(LlamaBuildBackend backend) {
+    switch (backend) {
+        case LlamaBuildBackend::cuda:   return "cuda";
+        case LlamaBuildBackend::rocm:   return "rocm";
+        case LlamaBuildBackend::vulkan: return "vk";
+        case LlamaBuildBackend::cpu:    return "cpu";
+        default:                        return "cpu";
+    }
+}
+
+std::string llama_build_dir_name(LlamaBuildBackend backend) {
+    return std::string("build_") + llama_backend_dir_name(backend);
+}
+
+std::vector<std::string> cmake_args_for_backend(LlamaBuildBackend backend, GpuStack detected) {
+    std::vector<std::string> args;
+    switch (backend) {
+        case LlamaBuildBackend::auto_detect:
+            // 回归口径：仅命中加速栈时加一个 ON，不加 OFF、不碰其它开关
+            if (detected == GpuStack::cuda) {
+                args.push_back("-DGGML_CUDA=ON");
+            } else if (detected == GpuStack::rocm) {
+                args.push_back("-DGGML_HIP=ON");
+            }
+            break;
+        case LlamaBuildBackend::cuda:
+            args = {"-DGGML_CUDA=ON", "-DGGML_HIP=OFF", "-DGGML_VULKAN=OFF"};
+            break;
+        case LlamaBuildBackend::rocm:
+            args = {"-DGGML_HIP=ON", "-DGGML_CUDA=OFF", "-DGGML_VULKAN=OFF"};
+            break;
+        case LlamaBuildBackend::vulkan:
+            args = {"-DGGML_VULKAN=ON", "-DGGML_CUDA=OFF", "-DGGML_HIP=OFF"};
+            break;
+        case LlamaBuildBackend::cpu:
+            args = {"-DGGML_CUDA=OFF", "-DGGML_HIP=OFF", "-DGGML_VULKAN=OFF"};
+            break;
+    }
+    return args;
+}
+
+bool effective_llama_exe_exists(bool exe_exists, LlamaBuildBackend backend) {
+    return backend == LlamaBuildBackend::auto_detect && exe_exists;
+}
+
+bool parse_llama_install_tokens(std::vector<std::string>& args, LlamaInstallTokens& out,
+                                std::string& error) {
+    out = LlamaInstallTokens();
+    error.clear();
+    while (!args.empty()) {
+        const std::string tail = args.back();
+        if (tail == "--update") {
+            if (out.allow_update) {
+                error = "重复的 --update token";
+                return false;
+            }
+            out.allow_update = true;
+            args.pop_back();
+            continue;
+        }
+        LlamaBuildBackend backend = LlamaBuildBackend::auto_detect;
+        bool is_backend = true;
+        if (tail == "--cuda") {
+            backend = LlamaBuildBackend::cuda;
+        } else if (tail == "--rocm") {
+            backend = LlamaBuildBackend::rocm;
+        } else if (tail == "--vk") {
+            backend = LlamaBuildBackend::vulkan;
+        } else if (tail == "--cpu") {
+            backend = LlamaBuildBackend::cpu;
+        } else {
+            is_backend = false;
+        }
+        if (!is_backend) {
+            if (!tail.empty() && tail[0] == '-') {
+                error = "未知尾部 token " + tail;
+                return false;
+            }
+            break;
+        }
+        if (out.backend_explicit) {
+            error = "后端开关重复或冲突：--cuda/--rocm/--vk/--cpu 单次只能给一个";
+            return false;
+        }
+        out.backend_explicit = true;
+        out.backend = backend;
+        args.pop_back();
+    }
+    return true;
+}
+
+namespace {
+
+/// ASCII 大小写不敏感查找子串（git 进度行大小写随版本可能变化）
+std::size_t find_ci(const std::string& text, const char* needle) {
+    const std::string want(needle);
+    if (want.empty()) return 0;
+    for (std::size_t i = 0; i + want.size() <= text.size(); ++i) {
+        bool hit = true;
+        for (std::size_t j = 0; j < want.size(); ++j) {
+            if (std::tolower(static_cast<unsigned char>(text[i + j])) !=
+                std::tolower(static_cast<unsigned char>(want[j]))) {
+                hit = false;
+                break;
+            }
+        }
+        if (hit) return i;
+    }
+    return std::string::npos;
+}
+
+/// 解析形如 12.34 MiB / 5 KiB / 900 bytes 的字节数；失败返回 false
+bool parse_git_size_bytes(const std::string& text, long long& out) {
+    std::size_t unit_pos = std::string::npos;
+    double scale = 1.0;
+    const char* const units[] = {"GiB", "MiB", "KiB", "bytes"};
+    const double scales[] = {1024.0 * 1024.0 * 1024.0, 1024.0 * 1024.0, 1024.0, 1.0};
+    for (std::size_t i = 0; i < 4; ++i) {
+        const std::size_t found = find_ci(text, units[i]);
+        if (found != std::string::npos && (unit_pos == std::string::npos || found < unit_pos)) {
+            unit_pos = found;
+            scale = scales[i];
+        }
+    }
+    if (unit_pos == std::string::npos || unit_pos == 0) return false;
+    std::size_t end = unit_pos;
+    while (end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\t')) --end;
+    std::size_t begin = end;
+    while (begin > 0 && (std::isdigit(static_cast<unsigned char>(text[begin - 1])) ||
+                         text[begin - 1] == '.')) --begin;
+    if (begin == end) return false;
+    try {
+        std::size_t consumed = 0;
+        const double number = std::stod(text.substr(begin, end - begin), &consumed);
+        if (consumed != end - begin || number < 0.0) return false;
+        out = static_cast<long long>(number * scale);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace
+
+bool parse_git_download_progress_line(const std::string& line, task::DownloadProgress& out) {
+    const char* const phases[] = {"Receiving objects:", "Resolving deltas:",
+                                  "Counting objects:", "Compressing objects:"};
+    std::size_t prefix = std::string::npos;
+    for (const char* phase : phases) {
+        const std::size_t found = find_ci(line, phase);
+        if (found != std::string::npos && (prefix == std::string::npos || found < prefix)) {
+            prefix = found;
+        }
+    }
+    if (prefix == std::string::npos) return false;
+    bool parsed = false;
+    const std::size_t open = line.find('(', prefix);
+    if (open != std::string::npos) {
+        const std::size_t slash = line.find('/', open);
+        const std::size_t close = slash == std::string::npos ? std::string::npos
+                                                             : line.find(')', slash);
+        if (slash != std::string::npos && close != std::string::npos) {
+            try {
+                out.files_done = std::stoll(line.substr(open + 1, slash - open - 1));
+                out.files_total = std::stoll(line.substr(slash + 1, close - slash - 1));
+                parsed = true;
+            } catch (...) {
+            }
+        }
+    }
+    const std::size_t percent = line.find('%', prefix);
+    if (percent != std::string::npos && percent > prefix) {
+        std::size_t begin = percent;
+        while (begin > prefix && std::isdigit(static_cast<unsigned char>(line[begin - 1]))) --begin;
+        if (begin < percent) {
+            try {
+                out.percent = std::stoll(line.substr(begin, percent - begin));
+                parsed = true;
+            } catch (...) {
+            }
+        }
+    }
+    // 只取速率分隔符之前的体积（"5.67 MiB | 1.23 MiB/s" 取前者）
+    const std::size_t bar = line.find('|', prefix);
+    const std::string size_part = bar == std::string::npos ? line.substr(prefix)
+                                                           : line.substr(prefix, bar - prefix);
+    long long bytes = -1;
+    if (parse_git_size_bytes(size_part, bytes)) {
+        out.bytes_received = bytes;
+        parsed = true;
+    }
+    return parsed;
+}
+
 std::string parse_git_describe_version(const std::string& describe_output) {
     std::string v = describe_output;
     // 去首尾空白与换行
@@ -560,10 +835,39 @@ std::string parse_git_describe_version(const std::string& describe_output) {
     return v;
 }
 
-void inspect_llama(const std::filesystem::path& exe_dir, LlamaInstallInfo& out) {
+void inspect_llama(const std::filesystem::path& exe_dir, LlamaInstallInfo& out,
+                   const std::string& backend_value) {
     out = LlamaInstallInfo();
     out.source_dir = llama_source_dir_utf8();
-    out.bin_dir = to_utf8(exe_dir / "bin");
+    const fs::path bin_root = exe_dir / "bin";
+    const LlamaBuildBackend configured = resolve_llama_build_backend(backend_value);
+    if (configured != LlamaBuildBackend::auto_detect) {
+        const std::string dir_name = llama_backend_dir_name(configured);
+        out.bin_dir = to_utf8(bin_root / ("llama_" + dir_name));
+        out.backend = dir_name;
+    } else {
+        if (!find_llama_server(bin_root).empty()) {
+            out.bin_dir = to_utf8(bin_root);
+            out.backend = "legacy";
+        } else {
+            const LlamaBuildBackend candidates[] = {LlamaBuildBackend::cuda,
+                                                    LlamaBuildBackend::rocm,
+                                                    LlamaBuildBackend::vulkan,
+                                                    LlamaBuildBackend::cpu};
+            for (LlamaBuildBackend candidate : candidates) {
+                const std::string dir_name = llama_backend_dir_name(candidate);
+                const fs::path dir = bin_root / ("llama_" + dir_name);
+                if (!find_llama_server(dir).empty()) {
+                    out.bin_dir = to_utf8(dir);
+                    out.backend = dir_name;
+                    break;
+                }
+            }
+            if (out.bin_dir.empty()) {
+                out.bin_dir = to_utf8(bin_root);
+            }
+        }
+    }
 
     const fs::path source_dir = path_from_utf8(out.source_dir);
     std::error_code ec;
@@ -606,7 +910,8 @@ void inspect_llama(const std::filesystem::path& exe_dir, LlamaInstallInfo& out) 
     const fs::path server = find_llama_server(path_from_utf8(out.bin_dir));
     out.built = !server.empty();
     if (out.built) {
-        out.build_note = "已构建：产物 " + to_utf8(server);
+        out.build_note = "已构建（后端 " + (out.backend.empty() ? std::string("auto") : out.backend) +
+                         "）：产物 " + to_utf8(server);
         // bin/ 缺运行时 DLL 时 llama-server 一启动即 0xC0000135（STATUS_DLL_NOT_FOUND）。
         // missing_required_runtime_dlls 在 bin/ 无 exe 时返回全集，故必须先确认 exe 存在
         // （此处 out.built 已为真），否则会把未安装误报成"缺 DLL"。
@@ -623,8 +928,13 @@ void inspect_llama(const std::filesystem::path& exe_dir, LlamaInstallInfo& out) 
             out.build_note += "（注意：bin/ 缺少运行库 " + list + "，重跑 --install llama 补齐）";
         }
     } else {
-        out.build_note = "源已就位但 bin/ 下未发现 llama-server 产物，请先执行 --install llama";
+        out.build_note = "源已就位但活动后端目录 " + out.bin_dir +
+                         " 下未发现 llama-server 产物，请先执行 --install llama";
     }
+}
+
+void inspect_llama(const std::filesystem::path& exe_dir, LlamaInstallInfo& out) {
+    inspect_llama(exe_dir, out, "auto");
 }
 
 // ==================== 构建产物清单（纯文件系统，不执行进程） ====================
@@ -1078,27 +1388,59 @@ LlamaInstallAction decide_llama_install(bool exe_exists, bool allow_update,
 }
 
 bool install_llama(const std::filesystem::path& exe_dir, bool allow_update,
-                   LlamaInstallResult& out, std::string& error) {
+                   LlamaInstallResult& out, std::string& error,
+                   const task::BuildProgressFn& on_build,
+                   LlamaBuildBackend backend,
+                   const task::DownloadProgressFn& on_download) {
     out = LlamaInstallResult();
     error.clear();
     out.source_dir = llama_source_dir_utf8();
-    out.bin_dir = to_utf8(exe_dir / "bin");
 
     const fs::path source_dir = path_from_utf8(out.source_dir);
-    const fs::path bin_dir = path_from_utf8(out.bin_dir);
+    const fs::path bin_root = exe_dir / "bin";
+    const GpuStack detected = detect_gpu_stack();
+    out.gpu_stack = detected;
+
+    LlamaBuildBackend effective = backend;
+    if (backend == LlamaBuildBackend::auto_detect) {
+        const LlamaBuildBackend candidates[] = {LlamaBuildBackend::cuda,
+                                                LlamaBuildBackend::rocm,
+                                                LlamaBuildBackend::vulkan,
+                                                LlamaBuildBackend::cpu};
+        for (LlamaBuildBackend candidate : candidates) {
+            const fs::path dir = bin_root / ("llama_" + std::string(llama_backend_dir_name(candidate)));
+            if (!find_llama_server(dir).empty()) {
+                effective = candidate;
+                break;
+            }
+        }
+        if (effective == LlamaBuildBackend::auto_detect) {
+            effective = detected == GpuStack::cuda ? LlamaBuildBackend::cuda :
+                        detected == GpuStack::rocm ? LlamaBuildBackend::rocm
+                                                   : LlamaBuildBackend::cpu;
+        }
+    }
+    const std::string dir_name = llama_backend_dir_name(effective);
+    const fs::path backend_bin = bin_root / ("llama_" + dir_name);
+    out.bin_dir = to_utf8(backend_bin);
+
     std::error_code ec;
     const bool source_exists = fs::exists(source_dir / ".git", ec) && !ec;
     const bool complete = has_complete_checkout(source_dir);
-    const bool exe_exists = !find_llama_server(bin_dir).empty();
+    bool exe_exists = !find_llama_server(backend_bin).empty();
+    if (backend == LlamaBuildBackend::auto_detect && !exe_exists) {
+        exe_exists = !find_llama_server(bin_root).empty();
+    }
+    const bool effective_exe_exists = effective_llama_exe_exists(exe_exists, backend);
     const LlamaInstallAction action =
-        decide_llama_install(exe_exists, allow_update, complete, source_exists);
+        decide_llama_install(effective_exe_exists, allow_update, complete, source_exists);
 
     // 无 --update 且 bin/ 已有产物：直接回填已装状态，零 clone/pull/cmake。
     // inspect_llama 的 git describe 只是只读版本推断（不联网、不 clone/pull），
     // 用户口径允许复用它给出 installed/built/version。
     if (action == LlamaInstallAction::skip) {
         LlamaInstallInfo info;
-        inspect_llama(exe_dir, info);
+        inspect_llama(exe_dir, info, llama_backend_config_value(backend));
         out.already_installed = true;
         out.built = true;
         out.version = info.version;
@@ -1129,8 +1471,30 @@ bool install_llama(const std::filesystem::path& exe_dir, bool allow_update,
     comm::git::GitConfig git_config;
     git_config.exec_timeout_ms = 30 * 60 * 1000;
     comm::git::GitClient client(git_config);
+
+    comm::git::CloneOptions clone_options;
+    comm::git::PullOptions pull_options;
+    std::string pending_git_line;
+    auto make_git_progress = [&](const char* phase) -> comm::git::GitProgressFn {
+        if (!on_download) {
+            return {};
+        }
+        return [on_download, phase, &pending_git_line](const std::string& chunk) {
+            feed_git_progress(chunk, pending_git_line, [&](const std::string& line) {
+                task::DownloadProgress parsed;
+                if (parse_git_download_progress_line(line, parsed)) {
+                    parsed.phase = phase;
+                    parsed.source = k_llama_repo_url;
+                    on_download(parsed);
+                }
+            });
+        };
+    };
+    clone_options.on_progress = make_git_progress("clone");
+    pull_options.on_progress = make_git_progress("pull");
+
     if (action == LlamaInstallAction::pull_build) {
-        auto pulled = client.pull(out.source_dir);
+        auto pulled = client.pull(out.source_dir, pull_options);
         if (!pulled.ok()) {
             error = "pull 更新 llama.cpp 失败：" + pulled.error_string();
             return false;
@@ -1150,7 +1514,7 @@ bool install_llama(const std::filesystem::path& exe_dir, bool allow_update,
                 return false;
             }
         }
-        auto cloned = client.clone(k_llama_repo_url, out.source_dir);
+        auto cloned = client.clone(k_llama_repo_url, out.source_dir, clone_options);
         if (!cloned.ok()) {
             error = "clone llama.cpp 失败：" + cloned.error_string();
             return false;
@@ -1164,23 +1528,17 @@ bool install_llama(const std::filesystem::path& exe_dir, bool allow_update,
         return false;
     }
 
-    // cmake -S <source> -B <source>/build -DCMAKE_BUILD_TYPE=Release
-    const std::string build_dir = to_utf8(source_dir / "build");
+    // 每个后端一个独立 build 目录，避免 CMakeCache 里旧后端的 ON 值串味。
+    const std::string build_dir = to_utf8(source_dir / llama_build_dir_name(effective));
 
-    // 探测本机加速栈：CUDA 传 GGML_CUDA=ON，ROCm 传 GGML_HIP=ON；均无保持默认 CPU 构建。
-    // 选项名依据：%TEMP%/lingshu/llama.cpp/ggml/CMakeLists.txt 的 option(GGML_CUDA ...) 与
-    // option(GGML_HIP ...) 声明（本工作区 HEAD 59b716523，无 GGML_HIPBLAS）。
-    const GpuStack gpu_stack = detect_gpu_stack();
-    out.gpu_stack = gpu_stack;
+    // 后端开关纯函数：auto 保持原回归口径；强制后端显式给三个开关 ON/OFF 抑制旧缓存。
+    // GGML_VULKAN 选项名依据 llama.cpp docs/build.md 的 -DGGML_VULKAN=ON 用法。
     std::vector<std::string> config_args = {"-S", out.source_dir, "-B", build_dir,
                                             "-DCMAKE_BUILD_TYPE=Release"};
-    if (gpu_stack == GpuStack::cuda) {
-        config_args.push_back("-DGGML_CUDA=ON");
-    } else if (gpu_stack == GpuStack::rocm) {
-        config_args.push_back("-DGGML_HIP=ON");
-    }
+    const std::vector<std::string> backend_args = cmake_args_for_backend(backend, detected);
+    config_args.insert(config_args.end(), backend_args.begin(), backend_args.end());
 
-    // cmake -S <source> -B <source>/build -DCMAKE_BUILD_TYPE=Release [加速栈开关]
+    // cmake -S <source> -B <source>/build_<backend> -DCMAKE_BUILD_TYPE=Release [后端开关]
     ProcessOutcome config = run_process(cmake_executable(), config_args, std::string());
     if (!config.ok) {
         error = "cmake 配置失败：" + config.err + tail_lines(config.out, 1024);
@@ -1188,25 +1546,41 @@ bool install_llama(const std::filesystem::path& exe_dir, bool allow_update,
     }
 
     // cmake --build <build> --config Release --target llama-server
+    // T2：把 cmake/ninja 的 [n/m] 步骤包装进 build 进度字段上报；不改变既有判定与 cmake 开关。
+    task::BuildProgressFn build_cb;
+    if (on_build) {
+        const std::string gpu_name = dir_name;
+        build_cb = [on_build, gpu_name](const task::BuildProgress& progress) {
+            task::BuildProgress enriched = progress;
+            enriched.gpu_stack = gpu_name;
+            on_build(enriched);
+        };
+    }
     ProcessOutcome build = run_process(cmake_executable(),
                                        {"--build", build_dir, "--config", "Release",
                                         "--target", "llama-server"},
-                                       std::string());
+                                       std::string(), build_cb);
     if (!build.ok) {
         error = "cmake 构建 llama-server 失败：" + build.err + tail_lines(build.out, 1024);
         return false;
     }
+    if (on_build) {
+        task::BuildProgress done;
+        done.phase = "done";
+        done.percent = 100;
+        done.last_line = "cmake 构建 llama-server 成功";
+        done.gpu_stack = dir_name;
+        on_build(done);
+    }
     out.built = true;
-    out.build_log = std::string("cmake 配置+构建 Release 成功（加速栈：") +
-                    (gpu_stack == GpuStack::cuda ? "CUDA/GGML_CUDA=ON" :
-                     gpu_stack == GpuStack::rocm ? "ROCm/GGML_HIP=ON" : "默认 CPU") + "）";
+    out.build_log = std::string("cmake 配置+构建 Release 成功（后端：") +
+                    (backend == LlamaBuildBackend::auto_detect ? "自动探测 " : "强制 ") +
+                    dir_name + "；探测加速栈：" +
+                    (detected == GpuStack::cuda ? "CUDA" :
+                     detected == GpuStack::rocm ? "ROCm" : "无/CPU") + "）";
 
-    // 拷贝产物到 exe 旁 bin/。旧实现只拷 llama-server.exe，导致 bin/llama-server.exe
-    // 因缺 ggml/llama/mtmd DLL 一启动即 0xC0000135（STATUS_DLL_NOT_FOUND）。
-    // 现按 collect_bin_artifacts 的回退顺序（build/bin/Release → build/Release → build/bin
-    // → build 根）取命中目录，拷 exe + 同目录全部运行时 DLL，再补一份可选 VC 运行库。
-    // argv 化 cmake -E copy_if_different。
-    LlamaBinArtifacts artifacts = collect_bin_artifacts(source_dir / "build");
+    // 拷贝产物到 exe/bin/llama_<backend>/（C9 多后端并存）。
+    LlamaBinArtifacts artifacts = collect_bin_artifacts(source_dir / llama_build_dir_name(effective));
     if (artifacts.executables.empty()) {
         error = "构建成功但 bin/ 产物未找到（已尝试 build/bin/Release、build/Release、build/bin "
                 "与 build 根目录）";
@@ -1242,7 +1616,7 @@ bool install_llama(const std::filesystem::path& exe_dir, bool allow_update,
     append_unique(artifacts.runtime_dlls);
     append_unique(vc_runtime_dlls);
 
-    const fs::path dest_bin = path_from_utf8(out.bin_dir);
+    const fs::path dest_bin = backend_bin;
     for (const fs::path& p : to_copy) {
         ProcessOutcome copied = run_process(
             cmake_executable(),
@@ -1297,8 +1671,10 @@ std::string make_llama_run_config(const std::string& model_dir_utf8,
     }
     const fs::path server = find_llama_server(path_from_utf8(info.bin_dir));
     cfg["status"] = parser::json::json_value(info.built ? "built" : "source_only");
+    cfg["backend"] = parser::json::json_value(info.backend.empty() ? std::string("auto")
+                                                                      : info.backend);
     cfg["version"] = parser::json::json_value(info.version.empty() ? std::string("unknown")
-                                                                    : info.version);
+                                                                     : info.version);
     cfg["exe"] = parser::json::json_value(server.empty() ? std::string() : to_utf8(server));
     cfg["model"] = parser::json::json_value(model_dir_utf8);
     // 用户裁定：当前阶段不支持模型运行，不输出启动参数建议（suggested_args 已删），
@@ -1311,3 +1687,4 @@ std::string make_llama_run_config(const std::string& model_dir_utf8,
 }
 
 } // namespace lingshu
+

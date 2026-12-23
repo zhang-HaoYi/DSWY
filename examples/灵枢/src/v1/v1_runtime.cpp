@@ -9,7 +9,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
+#include <iomanip>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -19,6 +22,8 @@
 #include "commands/runtime_params.h"
 #include "communication/llama/llama_api.hpp"
 #include "communication/llama/llama_server.hpp"
+#include "config/lingshu_config.h"
+#include "config/model_config.h"
 #include "config/path_text.h"
 #include "registry/run_registry.h"
 #include "resource/external_memory_client.h"
@@ -45,6 +50,43 @@ namespace {
 
 constexpr int kReadyTimeoutMs = 60000;
 constexpr int kReadyIntervalMs = 200;
+
+/// 按活动后端解析 llama-server 路径（C9）：显式后端读 bin/llama_<backend>/；
+/// auto 时旧平铺 bin/ 优先，其次按 cuda/rocm/vk/cpu 顺序找已构建的子目录。
+fs::path resolve_llama_server_exe(const fs::path& exe_dir) {
+    const LingshuConfig cfg = load_config(exe_dir);
+    const fs::path bin = exe_dir / "bin";
+    if (cfg.llama_backend != "auto") {
+        return bin / ("llama_" + cfg.llama_backend) / "llama-server.exe";
+    }
+    std::error_code ec;
+    const fs::path legacy = bin / "llama-server.exe";
+    if (fs::is_regular_file(legacy, ec) && !ec) {
+        return legacy;
+    }
+    const char* const names[] = {"cuda", "rocm", "vk", "cpu"};
+    for (const char* name : names) {
+        const fs::path candidate = bin / ("llama_" + std::string(name)) / "llama-server.exe";
+        if (fs::is_regular_file(candidate, ec) && !ec) {
+            return candidate;
+        }
+    }
+    return legacy;  // 一个都没构建：保留旧口径，错误提示指向常规位置
+}
+
+/// 时间点格式化为 ISO 8601 UTC（T2 running_models 的 last_access_at）
+std::string format_utc_iso8601(std::chrono::system_clock::time_point tp) {
+    const std::time_t raw = std::chrono::system_clock::to_time_t(tp);
+    std::tm tm_value{};
+#ifdef _WIN32
+    gmtime_s(&tm_value, &raw);
+#else
+    gmtime_r(&raw, &tm_value);
+#endif
+    std::ostringstream oss;
+    oss << std::put_time(&tm_value, "%Y-%m-%dT%H:%M:%SZ");
+    return oss.str();
+}
 
 /// 确认进程身份（C6）：只认本进程持有过的 PID，且进程仍存活。
 bool process_matches_and_alive(std::uint64_t pid) {
@@ -110,9 +152,46 @@ int V1Runtime::ensure_model(const std::string& model, std::string& error, int& h
     // 而闸门估算侧又按 gguf 广告上限算 KV，两侧口径分叉（C2 同源要求）。
     const std::map<std::string, std::string> params = {
         {"context_length", std::to_string(kDefaultContextTokens)}};
+
+    // T1 预算分目录：该模型 params.json 存在时优先模型侧预算（含 0 = 不设限），
+    // 缺目录缺文件回落 V1Config 的全局兜底（config.json 快照，后端启动时无模型上下文）
+    std::uint64_t kv_budget_bytes = config_.kv_cache_budget_bytes;
+    int context_budget_tokens = config_.context_budget_tokens;
+    {
+        const fs::path params_path = model_params_file(exe_dir_, model);
+        std::error_code params_ec;
+        if (!params_path.empty() && fs::is_regular_file(params_path, params_ec) &&
+            !params_ec) {
+            std::vector<std::string> param_warnings;
+            const std::map<std::string, std::string> model_params =
+                load_model_params(exe_dir_, model, param_warnings);
+            try {
+                const std::string& kv_text = model_params.at("kv_cache_budget_bytes");
+                std::size_t pos = 0;
+                const long long kv_value = std::stoll(kv_text, &pos, 10);
+                if (pos == kv_text.size() && kv_value >= 0) {
+                    kv_budget_bytes = static_cast<std::uint64_t>(kv_value);
+                }
+            } catch (...) {
+                // 键缺失或形态异常：保持全局兜底值
+            }
+            try {
+                const std::string& ctx_text = model_params.at("context_budget_tokens");
+                std::size_t pos = 0;
+                const long long ctx_value = std::stoll(ctx_text, &pos, 10);
+                if (pos == ctx_text.size() && ctx_value >= 0 &&
+                    ctx_value <= 1048576LL) {
+                    context_budget_tokens = static_cast<int>(ctx_value);
+                }
+            } catch (...) {
+                // 键缺失或形态异常：保持全局兜底值
+            }
+        }
+    }
+
     const RunLaunchPlan plan = build_run_launch_plan(model, config_.models_dir_utf8, params,
                                                      0, plan_exit, plan_error,
-                                                     config_.context_budget_tokens);
+                                                     context_budget_tokens);
     if (plan_exit != 0) {
         error = plan_error.empty() ? "模型定位失败" : plan_error;
         http_status = 404;
@@ -122,8 +201,8 @@ int V1Runtime::ensure_model(const std::string& model, std::string& error, int& h
     // 闸门四参口径（T4 预算）：predict -> try_acquire，失败一律拒绝不拉起
     std::string predict_error;
     MemoryBudget budget;
-    budget.kv_cache_budget_bytes = config_.kv_cache_budget_bytes;
-    budget.context_budget_tokens = config_.context_budget_tokens;
+    budget.kv_cache_budget_bytes = kv_budget_bytes;
+    budget.context_budget_tokens = context_budget_tokens;
     const ResourceRequirement requirement =
         predict_requirement(plan.model_dir, params, budget, predict_error);
     if (!requirement.input_valid) {
@@ -141,7 +220,7 @@ int V1Runtime::ensure_model(const std::string& model, std::string& error, int& h
     // 拉起 llama-server（失败路径统一回滚闸门记账）
     auto server = std::make_shared<comm::llama::LlamaServer>();
     comm::llama::ServerConfig sc;
-    sc.executable_path = to_utf8(exe_dir_ / "bin" / "llama-server.exe");
+    sc.executable_path = to_utf8(resolve_llama_server_exe(exe_dir_));
     sc.model_path = plan.gguf_path;
     sc.host = "127.0.0.1";
     sc.port = static_cast<std::uint16_t>(plan.llama_port);
@@ -351,6 +430,30 @@ std::vector<std::string> V1Runtime::list_loaded_models() const {
         }
     }
     return names;
+}
+
+std::vector<LiveModel> V1Runtime::list_live_models() const {
+    std::vector<LiveModel> out;
+    const auto now_steady = std::chrono::steady_clock::now();
+    const auto now_sys = std::chrono::system_clock::now();
+    std::lock_guard<std::mutex> lock(mutex_);
+    out.reserve(loaded_.size());
+    for (const auto& entry : loaded_) {
+        const LoadedModel& item = entry.second;
+        LiveModel view;
+        view.model_name = item.model_name.empty() ? entry.first : item.model_name;
+        view.state = "running";
+        view.port = item.port;
+        view.pid = item.server ? static_cast<int>(item.server->process_id()) : 0;
+        view.run_token = item.run_token;
+        const auto idle = now_steady - item.last_access;
+        view.idle_seconds = std::chrono::duration<double>(idle).count();
+        const auto last_sys =
+            now_sys - std::chrono::duration_cast<std::chrono::system_clock::duration>(idle);
+        view.last_access_at = format_utc_iso8601(last_sys);
+        out.push_back(std::move(view));
+    }
+    return out;
 }
 
 void V1Runtime::inject_loaded_for_test(const std::string& model, int port) {

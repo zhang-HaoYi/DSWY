@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "task/task_registry.h"
+
 namespace lingshu {
 
 class ModelCache;  // 常驻侧模型清单缓存（model_cache.h）；route_command 可空指针接入
@@ -33,9 +35,11 @@ struct CommandResult {
  * @param exe_dir exe 目录（config 与模型目录按它解析）
  * @param cache 常驻后端传入的模型清单缓存（T9：list 读缓存结果）；可为空，
  *              为空时（前端直连场景）退化为现扫现答
+ * @param progress 可选进度回调（T2：任务线程写 TaskJob；默认空时既有调用方不变）
  */
 CommandResult route_command(const std::string& cmd, const std::vector<std::string>& args,
                             const std::filesystem::path& exe_dir,
-                            class ModelCache* cache = nullptr);
+                            class ModelCache* cache = nullptr,
+                            const task::TaskProgressFn& progress = {});
 
 } // namespace lingshu

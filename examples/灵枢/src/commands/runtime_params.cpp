@@ -2,7 +2,7 @@
  * @file runtime_params.cpp
  * @brief 运行参数键面、全局配置读取、每模型固定内参与 --set 合理性校验
  *
- * 复用 lingshu_config 的键白名单与 JSON 解析，复用 model_inventory 的
+ * 复用 lingshu_config 的键白名单与形态校验，复用 model_inventory 的
  * .gguf 文件判定；元数据读取按 gguf_parser.h 的键名与类型规则等值实现
  * （该文件传递包含的核心头存在既有编译错误，见下方说明）。
  * 固定内参只在读到 gguf 元数据时才给出上限，缺键或文件缺失时给出缺省
@@ -25,6 +25,7 @@
 // 键名/类型/字节序/存储字段全部与 gguf_parser.h 保持一致。
 #include "commands/model_inventory.h"
 #include "config/lingshu_config.h"
+#include "config/model_config.h"
 #include "config/path_text.h"
 #include "parser/json/json_value.h"  // C10：仅此 JSON 头
 
@@ -218,15 +219,6 @@ const std::map<std::string, std::string>& defaults_map() {
     return defaults;
 }
 
-/// JSON 文本解析（失败返回 null 值，不抛出；与 config 侧同一 C10 口径）
-parser::json::json_value parse_json_or_null(const std::string& text) {
-    try {
-        return parser::json::json_value::parse(text);
-    } catch (...) {
-        return parser::json::json_value();
-    }
-}
-
 /// GGUF 元数据转整数：优先 int64，再 uint64，最后 float64（限 int 范围，正数才收）
 bool metadata_int(const GgufMetadataReader& parser,
                   const std::string& key, int& out) {
@@ -339,50 +331,11 @@ bool is_runtime_param_key(const std::string& key) {
 }
 
 std::map<std::string, std::string> load_runtime_params(
-    const fs::path& exe_dir, std::vector<std::string>& warnings) {
-    std::map<std::string, std::string> result = defaults_map();
-    const fs::path path = config_file_path(exe_dir);
-    std::error_code ec;
-    if (!fs::is_regular_file(path, ec) || ec) {
-        return result;
-    }
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        warnings.emplace_back("运行参数读取：config.json 打开失败，使用内置缺省");
-        return result;
-    }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    const parser::json::json_value root = parse_json_or_null(ss.str());
-    if (!root.is_object()) {
-        warnings.emplace_back("运行参数读取：config.json 解析失败，使用内置缺省");
-        return result;
-    }
-    for (const auto& entry : defaults_map()) {
-        const auto& value = root[entry.first];
-        if (value.is_null()) {
-            continue;
-        }
-        if (entry.first == "kv_cache_type") {
-            if (value.is_string()) {
-                result[entry.first] = value.as_string();
-            } else {
-                warnings.emplace_back("运行参数字段 " + entry.first + " 类型错误，使用内置缺省");
-            }
-        } else if (value.is_number() || value.is_string()) {
-            const std::string text = value.is_string() ? value.as_string()
-                                                       : std::to_string(value.as_int());
-            int dummy = 0;
-            if (parse_int_value(text, dummy)) {
-                result[entry.first] = text;
-            } else {
-                warnings.emplace_back("运行参数字段 " + entry.first + " 数值非法，使用内置缺省");
-            }
-        } else {
-            warnings.emplace_back("运行参数字段 " + entry.first + " 类型错误，使用内置缺省");
-        }
-    }
-    return result;
+    const fs::path& exe_dir, const std::string& model_name,
+    std::vector<std::string>& warnings) {
+    // T1：读侧唯一实现在 config/model_config.cpp（路径拼装 + params.json 解析），
+    // 这里保留 --show / --run 的入口名，委托过去
+    return load_model_params(exe_dir, model_name, warnings);
 }
 
 ModelFixedParams inspect_model_fixed_params_in_dir(const std::string& model_name,

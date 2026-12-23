@@ -2,10 +2,12 @@
  * @file runtime_params.h
  * @brief 运行参数键面、全局配置读取、每模型固定内参与 --set 合理性校验
  *
- * 全局运行参数键沿用 lm studio 命名口径（context_length / gpu_layers /
+ * 运行参数键沿用 lm studio 命名口径（context_length / gpu_layers /
  * thread_count / n_batch / mlock / offload_kv_to_gpu / flash_attn / kv_cache_type），
  * 另有 cil 前端键 cil_max_history（T10b，前端最大对话轮数）；
  * 数值一律存为 JSON number（mlock 等布尔量用 0/1 表达）。
+ * T1 分目录迁移：这些键按模型存放于 exe 旁 config/model/<模型>/params.json，
+ * 读写实现见 config/model_config.h，config.json 不再是它们的来源。
  * 每模型固定内参由 gguf_parser 读元数据得到：ctx 训练上限与模型总层数；
  * 读不到（文件缺失/非 gguf/缺键）时给出缺省并标记来源，校验对缺键项跳过，
  * 不阻塞 --set。固定内参作为只读基准存在，不写入 config.json。
@@ -32,15 +34,29 @@ inline constexpr int kHistoryBytesPerTokenDenominator = 2;
 /// cil 前端最大对话轮数缺省（每个对话窗口各自维护）
 inline constexpr std::size_t kDefaultMaxHistoryTurns = 8;
 
-/// 全局运行参数键 -> 内置缺省值（数值字符串，0/1 表达开关）
+/// 运行参数键 -> 内置缺省值（数值字符串，0/1 表达开关；T1 起属模型参数键面）
 const std::map<std::string, std::string>& runtime_param_defaults();
 
-/// 键是否在全局运行参数键面内
+/// 键是否在运行参数键面内（模型参数 11 键中的 9 个）
 bool is_runtime_param_key(const std::string& key);
 
-/// 读取 config.json 中全部运行参数现值（缺键给内置缺省；含 warnings 字段）
+/**
+ * @brief 读取某模型的运行参数现值（T1 起读 config/model/<模型>/params.json）
+ *
+ * 目录或 params.json 缺失一律回内置缺省且不写盘；文件存在时按键合并，
+ * 单键类型或值非法回缺省并记告警。模型名为空或畸形时回内置缺省
+ * （无模型上下文，调用方按 model_params_file 为空判断来源）。
+ *
+ * 实现委托 config/model_config.cpp 的 load_model_params（路径拼装与读侧
+ * 唯一实现），本函数是 --show / --run 的读侧入口。
+ *
+ * @param exe_dir exe 所在目录（参数目录的根）
+ * @param model_name 目标模型名（裸名 / 发布者/模型 复合名）
+ * @param warnings 读取期告警，只追加不清理
+ */
 std::map<std::string, std::string> load_runtime_params(
-    const std::filesystem::path& exe_dir, std::vector<std::string>& warnings);
+    const std::filesystem::path& exe_dir, const std::string& model_name,
+    std::vector<std::string>& warnings);
 
 /// 每模型固定内参（由 gguf 元数据推导，兼作 --set 校验基准）
 struct ModelFixedParams {

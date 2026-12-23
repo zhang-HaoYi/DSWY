@@ -10,6 +10,8 @@
 - [1 入口 main.cpp](#1-入口-maincpp)
 - [2 无参启动器](#2-无参启动器)
 - [3 业务命令转发与 --stop](#3-业务命令转发与---stop)
+- [3.1 install 异步任务轮询（T5）](#31-install-异步任务轮询t5)
+- [3.2 --task 一次性任务快照查询](#32---task-一次性任务快照查询)
 - [4 --run 本地运行会话（T6：后端 v1 客户端）](#4---run-本地运行会话t6后端-v1-客户端)
 - [5 UI 分支（C4）](#5-ui-分支c4)
 - [6 C1 边界与易错点](#6-c1-边界与易错点)
@@ -19,7 +21,7 @@
 - Windows argv 经 `CommandLineToArgvW` 转全 UTF-8 再解析（窄 argv 走系统 ANSI，中文路径/操作数会失真）；argv[0]（exe 路径）剔除后才交给 `parse_cli`。
 - 控制台先 `SetConsoleCP`/`SetConsoleOutputCP(CP_UTF8)`（/utf-8 编译 + 退出路径只用 std::cout/cerr，不切页中文乱码）。
 - 顶层 catch：任何未捕获异常只打印并返回 3，绝不让异常逃出 main（逃逸触发 std::terminate → 0xC0000409）。
-- 分发表：`none` → run_launcher；`server` → run_server；`cmd_stop` → run_stop；`cmd_run` → run_session（T6：只作后端 v1 客户端，绝不落到 `run_business_command`——那会 POST `/api/command`「run」，违 C1）；其余 → run_business_command。
+- 分发表：`none` → run_launcher；`server` → run_server；`cmd_stop` → run_stop；`cmd_run` → run_session（T6：只作后端 v1 客户端，绝不落到 `run_business_command`——那会 POST `/api/command`「run」，违 C1）；`cmd_task` → run_task_query（单次 GET /api/task）；其余 → run_business_command。
 
 ## 2 无参启动器
 
@@ -34,6 +36,33 @@
 
 - `run_business_command`（#3-#8）：读 ctl 取 port/token → `forward_command`（POST /api/command，Bearer 原始令牌）→ `format_command_data` 人读排版打印 → `command_reply_exit_code` 映射退出（非 200/非法 → 3；code==0 → 0；code>0 透传；code<0 → 3）。
 - `run_stop`（--stop，用户裁定追加、推翻原方案 §3「不加 --stop」）：读 ctl → 探活命中 → POST /admin/shutdown → 退 0；探活失败（无 ctl / 后端未起）打印明确提示退 3，不拉起后端。
+
+### 3.1 install 异步任务轮询（T5）
+
+install 的 POST /api/command 响应 data 带 task_id 时进入轮询；不带 task_id 时按旧同步后端直接走 `format_command_data` 展示，保持兼容。
+
+| 项 | 口径 |
+|----|------|
+| 触发 | cmd=install 且 reply.data.task_id 非空且 code=0；其它命令不轮询 |
+| 轮询请求 | GET /api/task，Bearer ctl 令牌原样进 headers（不做 URL 编码），复用 send(req) |
+| 节奏 | 10s 一次，单次 GET 读超时 5s（2-10s 区间），避免慢请求吃掉总预算 |
+| 总预算 | 40 分钟（steady_clock）；耗尽停止、退 3，并提示后端同指令去重、重发相同 install 可续接同一任务 |
+| 进度展示 | format_task_progress 输出任务、目标、状态、阶段、进度、文件、字节、编译阶段；文本无变化不重复打印；std::cout + flush |
+| 完成态 | state=succeeded：task.result 走 format_command_data(cmd, result) 汇入既有结果展示，退 0 |
+| 失败态 | state=failed/canceled：stderr 打印 task.error，退 3 |
+| 异常 | HTTP 非 200 / 协议错 / 任务不在快照 / 状态未知 / 后端不可达：退 3；GET 响应 code>0 业务码透传 |
+| C1 | 只读协议字段做搬运与展示映射，不按模型名分流业务、不写 config、不访问魔搭/GitHub |
+
+### 3.2 --task 一次性任务快照查询
+
+`run_task_query`（`roles/role_forward.cpp`）与 `run_business_command` 共用文件内静态辅助 `resolve_ctl_endpoint` 解析 port/token（保持既有 `ensure_default_config` / `ctl_usable` / `launcher_resolve_port` / `probe_health` 口径），随后只发一次 GET /api/task：
+
+| 项 | 口径 |
+|----|------|
+| 请求 | `forward_task`（GET /api/task，Bearer 原始令牌，短读超时 5000ms），单次、不轮询、不重试、不拉起后端 |
+| 退出码 | `task_reply_exit_code`：HTTP 非 200 或非法协议退 3；code==0 退 0；code>0 透传；code<0 退 3；ctl/后端不可达退 3 |
+| 展示 | `format_task_snapshot(reply)`：快照头（generated_at、运行中模型数、任务数）、运行中模型段（model/state/port/pid/last_access_at/idle_seconds，不显示 run_token）、任务列表段逐条复用 `format_task_progress(view.raw_json)`；空任务列表显示「当前无任务」，缺字段占位 `-` 不抛出 |
+| C1/C2 | 仅协议搬运与展示映射；退出路径只用 std::cout/std::cerr，不走 MES |
 
 ## 4 --run 本地运行会话（T6：后端 v1 客户端）
 

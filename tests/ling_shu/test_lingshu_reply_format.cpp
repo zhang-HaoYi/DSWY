@@ -90,16 +90,16 @@ DEBUG_TEST(lingshu_reply_format, show_template_and_missing_fields) {
     DEBUG_EXPECT_TRUE(out.find("千问2.5") != std::string::npos);
     DEBUG_EXPECT_TRUE(out.find("15418679") != std::string::npos);
 
-    // T4 两段默认参数：全局现值 + 模型固定内参（两段标题与字段齐备）
+    // T1/T4 两段参数：该模型 params.json 现值 + 模型固定内参（两段标题与字段齐备）
     const std::string full = lingshu::format_command_data(
         "show",
-        "{\"global_runtime_params\":{\"context_length\":4096,\"gpu_layers\":-1,"
+        "{\"model_runtime_params\":{\"context_length\":4096,\"gpu_layers\":-1,"
         "\"thread_count\":4,\"n_batch\":512,\"mlock\":0,\"offload_kv_to_gpu\":1,"
         "\"flash_attn\":0,\"kv_cache_type\":\"f16\",\"cil_max_history\":8},"
         "\"model_fixed_params\":{\"model\":\"Qwen/Qwen2.5-0.5B-Instruct\","
         "\"gguf\":\"Q8_0.gguf\",\"source\":\"gguf\",\"max_context_length\":32768,"
         "\"total_layers\":24,\"note\":\"\"}}");
-    DEBUG_EXPECT_TRUE(out_contains(full, "全局运行参数："));
+    DEBUG_EXPECT_TRUE(out_contains(full, "模型运行参数："));
     DEBUG_EXPECT_TRUE(out_contains(full, "模型固定内参："));
     DEBUG_EXPECT_TRUE(out_contains(full, "context_length"));
     DEBUG_EXPECT_TRUE(out_contains(full, "32768"));
@@ -111,7 +111,7 @@ DEBUG_TEST(lingshu_reply_format, show_template_and_missing_fields) {
     const std::string sparse = lingshu::format_command_data("show", "{}");
     DEBUG_EXPECT_TRUE(sparse.find("-") != std::string::npos);
     DEBUG_EXPECT_TRUE(sparse.find("模型详情") != std::string::npos);
-    DEBUG_EXPECT_TRUE(out_contains(sparse, "全局运行参数："));
+    DEBUG_EXPECT_TRUE(out_contains(sparse, "模型运行参数："));
     DEBUG_EXPECT_TRUE(out_contains(sparse, "模型固定内参："));
     DEBUG_EXPECT_TRUE(out_contains(sparse, "（无）"));
 }
@@ -168,6 +168,61 @@ DEBUG_TEST(lingshu_reply_format, fault_tolerance) {
     // 未知命令回退通用键值块
     const std::string unknown = lingshu::format_command_data("future_cmd", "{\"a\":1}");
     DEBUG_EXPECT_TRUE(out_contains(unknown, "a"));
+}
+
+// T5：任务进度展示（llama 编译与下载、模型下载共用 download 字段；缺字段占位）
+DEBUG_TEST(lingshu_reply_format, task_progress_llama_download_and_build) {
+    const std::string task =
+        R"({"task_id":"task-1","kind":"install","target":"llama","state":"running",)"
+        R"("download":{"phase":"clone","files_total":10,"files_done":3,)"
+        R"("bytes_received":512000,"bytes_total":1024000,"percent":-1,)"
+        R"("current_file":"ggml.c"},)"
+        R"("build":{"phase":"build","step":12,"step_total":100,"percent":12,)"
+        R"("last_line":"[12/100] Building","gpu_stack":"cuda"}})";
+    const std::string out = lingshu::format_task_progress(task);
+    DEBUG_EXPECT_TRUE(out_contains(out, "任务进度"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "task-1"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "llama"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "进行中"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "克隆仓库"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "50%"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "3/10"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "500.00 KB"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "ggml.c"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "编译"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "12/100"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "[12/100] Building"));
+}
+
+DEBUG_TEST(lingshu_reply_format, task_progress_model_download_shared_shape) {
+    // 同一 download 字段结构，只是 target 与 phase 不同：模型下载无 build 字段
+    const std::string task =
+        R"({"task_id":"task-2","kind":"install","target":"Qwen/Qwen2.5","state":"running",)"
+        R"("download":{"phase":"fetch","files_total":4,"files_done":2,)"
+        R"("bytes_received":512000,"bytes_total":1048576,"percent":42,)"
+        R"("current_file":"Q8_0.gguf"}})";
+    const std::string out = lingshu::format_task_progress(task);
+    DEBUG_EXPECT_TRUE(out_contains(out, "下载模型文件"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "42%"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "2/4"));
+    DEBUG_EXPECT_TRUE(out_contains(out, "Q8_0.gguf"));
+    DEBUG_EXPECT_FALSE(out_contains(out, "编译步数"));
+}
+
+DEBUG_TEST(lingshu_reply_format, task_progress_missing_fields_and_bad_json) {
+    const std::string sparse = lingshu::format_task_progress("{}");
+    DEBUG_EXPECT_TRUE(out_contains(sparse, "任务进度"));
+    DEBUG_EXPECT_TRUE(out_contains(sparse, "-"));
+    DEBUG_EXPECT_FALSE(out_contains(sparse, "编译步数"));
+
+    const std::string bad = lingshu::format_task_progress("{truncated");
+    DEBUG_EXPECT_TRUE(out_contains(bad, "任务进度"));
+    DEBUG_EXPECT_TRUE(out_contains(bad, "-"));
+
+    const std::string partial =
+        lingshu::format_task_progress(R"({"task_id":"t","state":"failed","error":"下载失败"})");
+    DEBUG_EXPECT_TRUE(out_contains(partial, "失败"));
+    DEBUG_EXPECT_TRUE(out_contains(partial, "-"));
 }
 
 int main(int argc, char** argv) {

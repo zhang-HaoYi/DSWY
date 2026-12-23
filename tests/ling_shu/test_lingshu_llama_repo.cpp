@@ -704,6 +704,149 @@ DEBUG_TEST(lingshu_llama_repo, collect_vc_runtime_dlls_excludes_system_dirs) {
     DEBUG_EXPECT_TRUE(lingshu::collect_vc_runtime_dlls(seed).empty());
 }
 
+// ==================== T3 后端解析、cmake 开关与 token 剥离（纯函数） ====================
+
+DEBUG_TEST(lingshu_llama_repo, resolve_backend_from_config_values) {
+    using lingshu::LlamaBuildBackend;
+    DEBUG_EXPECT_TRUE(lingshu::resolve_llama_build_backend("auto") == LlamaBuildBackend::auto_detect);
+    DEBUG_EXPECT_TRUE(lingshu::resolve_llama_build_backend("cuda") == LlamaBuildBackend::cuda);
+    DEBUG_EXPECT_TRUE(lingshu::resolve_llama_build_backend("rocm") == LlamaBuildBackend::rocm);
+    DEBUG_EXPECT_TRUE(lingshu::resolve_llama_build_backend("vk") == LlamaBuildBackend::vulkan);
+    DEBUG_EXPECT_TRUE(lingshu::resolve_llama_build_backend("cpu") == LlamaBuildBackend::cpu);
+    DEBUG_EXPECT_TRUE(lingshu::resolve_llama_build_backend("metal") == LlamaBuildBackend::auto_detect);
+}
+
+DEBUG_TEST(lingshu_llama_repo, backend_name_mappings) {
+    using lingshu::LlamaBuildBackend;
+    DEBUG_EXPECT_STREQ(lingshu::llama_backend_config_value(LlamaBuildBackend::auto_detect), "auto");
+    DEBUG_EXPECT_STREQ(lingshu::llama_backend_config_value(LlamaBuildBackend::vulkan), "vk");
+    DEBUG_EXPECT_STREQ(lingshu::llama_backend_token(LlamaBuildBackend::vulkan), "--vk");
+    DEBUG_EXPECT_STREQ(lingshu::llama_backend_token(LlamaBuildBackend::auto_detect), "");
+    DEBUG_EXPECT_STREQ(lingshu::llama_backend_dir_name(LlamaBuildBackend::cuda), "cuda");
+    DEBUG_EXPECT_STREQ(lingshu::llama_backend_dir_name(LlamaBuildBackend::rocm), "rocm");
+    DEBUG_EXPECT_STREQ(lingshu::llama_backend_dir_name(LlamaBuildBackend::vulkan), "vk");
+    DEBUG_EXPECT_STREQ(lingshu::llama_backend_dir_name(LlamaBuildBackend::cpu), "cpu");
+    DEBUG_EXPECT_EQ(lingshu::llama_build_dir_name(LlamaBuildBackend::vulkan), std::string("build_vk"));
+    DEBUG_EXPECT_EQ(lingshu::llama_build_dir_name(LlamaBuildBackend::cpu), std::string("build_cpu"));
+}
+
+DEBUG_TEST(lingshu_llama_repo, cmake_args_auto_keeps_legacy_regression) {
+    using lingshu::LlamaBuildBackend;
+    const std::vector<std::string> cuda_args =
+        lingshu::cmake_args_for_backend(LlamaBuildBackend::auto_detect, lingshu::GpuStack::cuda);
+    const std::vector<std::string> rocm_args =
+        lingshu::cmake_args_for_backend(LlamaBuildBackend::auto_detect, lingshu::GpuStack::rocm);
+    DEBUG_EXPECT_EQ(cuda_args.size(), std::size_t(1));
+    DEBUG_EXPECT_STREQ(cuda_args.empty() ? "" : cuda_args[0].c_str(), "-DGGML_CUDA=ON");
+    DEBUG_EXPECT_EQ(rocm_args.size(), std::size_t(1));
+    DEBUG_EXPECT_STREQ(rocm_args.empty() ? "" : rocm_args[0].c_str(), "-DGGML_HIP=ON");
+    DEBUG_EXPECT_TRUE(lingshu::cmake_args_for_backend(LlamaBuildBackend::auto_detect,
+                                                      lingshu::GpuStack::none).empty());
+}
+
+DEBUG_TEST(lingshu_llama_repo, cmake_args_forced_switch_off_others) {
+    using lingshu::LlamaBuildBackend;
+    const std::vector<std::string> cuda_args =
+        lingshu::cmake_args_for_backend(LlamaBuildBackend::cuda, lingshu::GpuStack::none);
+    const std::vector<std::string> rocm_args =
+        lingshu::cmake_args_for_backend(LlamaBuildBackend::rocm, lingshu::GpuStack::cuda);
+    const std::vector<std::string> vk_args =
+        lingshu::cmake_args_for_backend(LlamaBuildBackend::vulkan, lingshu::GpuStack::cuda);
+    const std::vector<std::string> cpu_args =
+        lingshu::cmake_args_for_backend(LlamaBuildBackend::cpu, lingshu::GpuStack::rocm);
+    auto expect_args = [](const std::vector<std::string>& got,
+                          const char* a, const char* b, const char* c) {
+        DEBUG_EXPECT_EQ(got.size(), std::size_t(3));
+        if (got.size() == 3) {
+            DEBUG_EXPECT_STREQ(got[0].c_str(), a);
+            DEBUG_EXPECT_STREQ(got[1].c_str(), b);
+            DEBUG_EXPECT_STREQ(got[2].c_str(), c);
+        }
+    };
+    expect_args(cuda_args, "-DGGML_CUDA=ON", "-DGGML_HIP=OFF", "-DGGML_VULKAN=OFF");
+    expect_args(rocm_args, "-DGGML_HIP=ON", "-DGGML_CUDA=OFF", "-DGGML_VULKAN=OFF");
+    expect_args(vk_args, "-DGGML_VULKAN=ON", "-DGGML_CUDA=OFF", "-DGGML_HIP=OFF");
+    expect_args(cpu_args, "-DGGML_CUDA=OFF", "-DGGML_HIP=OFF", "-DGGML_VULKAN=OFF");
+}
+
+DEBUG_TEST(lingshu_llama_repo, effective_exe_exists_forced_backend_never_skips) {
+    using lingshu::LlamaBuildBackend;
+    DEBUG_EXPECT_TRUE(lingshu::effective_llama_exe_exists(true, LlamaBuildBackend::auto_detect));
+    DEBUG_EXPECT_FALSE(lingshu::effective_llama_exe_exists(true, LlamaBuildBackend::cuda));
+    DEBUG_EXPECT_FALSE(lingshu::effective_llama_exe_exists(true, LlamaBuildBackend::vulkan));
+    DEBUG_EXPECT_FALSE(lingshu::effective_llama_exe_exists(true, LlamaBuildBackend::cpu));
+    DEBUG_EXPECT_FALSE(lingshu::effective_llama_exe_exists(false, LlamaBuildBackend::auto_detect));
+}
+
+DEBUG_TEST(lingshu_llama_repo, parse_install_tokens_order_and_backend) {
+    using lingshu::LlamaBuildBackend;
+    std::vector<std::string> args = {"llama", "--update", "--vk"};
+    lingshu::LlamaInstallTokens tokens;
+    std::string error;
+    DEBUG_EXPECT_TRUE(lingshu::parse_llama_install_tokens(args, tokens, error));
+    DEBUG_EXPECT_TRUE(error.empty());
+    DEBUG_EXPECT_TRUE(tokens.allow_update);
+    DEBUG_EXPECT_TRUE(tokens.backend_explicit);
+    DEBUG_EXPECT_TRUE(tokens.backend == LlamaBuildBackend::vulkan);
+    DEBUG_EXPECT_EQ(args.size(), std::size_t(1));
+    DEBUG_EXPECT_STREQ(args[0].c_str(), "llama");
+
+    args = {"llama", "--cpu"};
+    DEBUG_EXPECT_TRUE(lingshu::parse_llama_install_tokens(args, tokens, error));
+    DEBUG_EXPECT_FALSE(tokens.allow_update);
+    DEBUG_EXPECT_TRUE(tokens.backend == LlamaBuildBackend::cpu);
+    args = {"llama", "--update"};
+    DEBUG_EXPECT_TRUE(lingshu::parse_llama_install_tokens(args, tokens, error));
+    DEBUG_EXPECT_TRUE(tokens.allow_update);
+    DEBUG_EXPECT_FALSE(tokens.backend_explicit);
+}
+
+DEBUG_TEST(lingshu_llama_repo, parse_install_tokens_rejects_invalid_tails) {
+    lingshu::LlamaInstallTokens tokens;
+    std::string error;
+    std::vector<std::string> conflict = {"llama", "--vk", "--cpu"};
+    DEBUG_EXPECT_FALSE(lingshu::parse_llama_install_tokens(conflict, tokens, error));
+    DEBUG_EXPECT_FALSE(error.empty());
+    std::vector<std::string> duplicated = {"llama", "--cuda", "--cuda"};
+    DEBUG_EXPECT_FALSE(lingshu::parse_llama_install_tokens(duplicated, tokens, error));
+    std::vector<std::string> twice = {"llama", "--update", "--update"};
+    DEBUG_EXPECT_FALSE(lingshu::parse_llama_install_tokens(twice, tokens, error));
+    std::vector<std::string> unknown = {"llama", "--force"};
+    DEBUG_EXPECT_FALSE(lingshu::parse_llama_install_tokens(unknown, tokens, error));
+    DEBUG_EXPECT_TRUE(error.find("--force") != std::string::npos);
+}
+
+DEBUG_TEST(lingshu_llama_repo, parse_git_download_progress_lines) {
+    lingshu::task::DownloadProgress progress;
+    DEBUG_EXPECT_TRUE(lingshu::parse_git_download_progress_line(
+        "Receiving objects: 100% (2156/2156), 12.50 MiB | 2.00 MiB/s, done.", progress));
+    DEBUG_EXPECT_EQ(progress.percent, 100);
+    DEBUG_EXPECT_EQ(progress.files_done, 2156);
+    DEBUG_EXPECT_EQ(progress.files_total, 2156);
+    DEBUG_EXPECT_EQ(progress.bytes_received, 12LL * 1024 * 1024 + 512 * 1024);
+    DEBUG_EXPECT_EQ(progress.bytes_total, -1);
+    lingshu::task::DownloadProgress deltas;
+    DEBUG_EXPECT_TRUE(lingshu::parse_git_download_progress_line(
+        "Resolving deltas: 100% (800/800), completed with 120 local objects.", deltas));
+    DEBUG_EXPECT_EQ(deltas.files_done, 800);
+    DEBUG_EXPECT_EQ(deltas.percent, 100);
+    DEBUG_EXPECT_EQ(deltas.bytes_received, -1);
+    DEBUG_EXPECT_FALSE(lingshu::parse_git_download_progress_line("hint: using git", deltas));
+}
+
+// ggml-vulkan.dll 属 ggml* 变体，须与 ggml-cpu / ggml-cuda 一样被运行时 DLL 清单收录
+DEBUG_TEST(lingshu_llama_repo, collect_bin_artifacts_includes_ggml_vulkan) {
+    const fs::path root = make_test_dir("lingshu_bin_artifacts_test_vulkan");
+    const fs::path out_dir = root / "build_vk" / "bin" / "Release";
+    touch_file(out_dir / "llama-server.exe");
+    touch_file(out_dir / "ggml-vulkan.dll");
+    touch_file(out_dir / "ggml-base.dll");
+    const lingshu::LlamaBinArtifacts artifacts = lingshu::collect_bin_artifacts(root / "build_vk");
+    DEBUG_EXPECT_EQ(artifacts.executables.size(), std::size_t(1));
+    DEBUG_EXPECT_TRUE(has_name(artifacts.runtime_dlls, "ggml-vulkan.dll"));
+    DEBUG_EXPECT_TRUE(has_name(artifacts.runtime_dlls, "ggml-base.dll"));
+}
+
 int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
     return debug::test::run_all_tests(config);

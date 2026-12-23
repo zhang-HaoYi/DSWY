@@ -1,7 +1,7 @@
 # examples / 灵枢 · roles —— 角色接缝与人读排版分册
 
-> **定位**：五个角色（launcher / server / forward / stop / run）的接缝层，加上前端协议辅助与业务命令的人读排版展示层。main.cpp 只做分发，全部角色行为落在本目录。
-> 模块文件：`examples/灵枢/src/roles/role_launcher.h/.cpp`、`role_server.h/.cpp`、`role_forward.h/.cpp`、`role_stop.h/.cpp`、`role_run.h/.cpp`、`run_chat.h/.cpp`、`interruptible_line_reader.h`、`cleanup_guard.h`、`job_object_guard.h/.cpp`、`frontend_protocol.h/.cpp`、`reply_format.h/.cpp`、`stage_placeholder.h/.cpp`
+> **定位**：六个角色（launcher / server / forward / stop / run / tui）的接缝层，加上前端协议辅助与业务命令的人读排版展示层。main.cpp 只做分发，全部角色行为落在本目录。
+> 模块文件：`examples/灵枢/src/roles/role_launcher.h/.cpp`、`role_server.h/.cpp`、`role_forward.h/.cpp`、`role_stop.h/.cpp`、`role_run.h/.cpp`、`role_tui.h/.cpp`、`run_chat.h/.cpp`、`interruptible_line_reader.h`、`cleanup_guard.h`、`job_object_guard.h/.cpp`、`frontend_protocol.h/.cpp`、`reply_format.h/.cpp`、`stage_placeholder.h/.cpp`
 > 职责：角色入口接缝；探活/拉起/转发/停机的协议搬运；`--run` 后端 v1 客户端会话与可中断读；成功结果的人读排版。
 > 交叉：协议细节 [server.md](./server.md)、[frontend.md](./frontend.md)；解析 [cli.md](./cli.md)。
 
@@ -12,6 +12,7 @@
 - [3 reply_format（T9 人读排版）](#3-reply_formatt9-人读排版)
 - [4 测试与易错点](#4-测试与易错点)
 - [5 run_session：--run 交互循环与 Ctrl+C](#5-run_session--run-交互循环与-ctrlc)
+- [6 role_tui：--TUI 终端界面角色（T3）](#6-role_tui--tui-终端界面角色t3)
 
 ## 1 角色接缝表
 
@@ -20,8 +21,10 @@
 | `run_launcher(opts)` | 无参 | 读 ctl/config 端口探活 → 未就绪重入自身 `--server`（ProcessPipe + detach + 就绪轮询）→ 就绪后 UI=ON 进占位接口 / OFF 打印后端地址退出 0；重复启动探活命中不重复拉起 |
 | `run_server(opts)` | `--server` | 后端常驻：核心三端点 + `/api/resource/*` 旁路 + `/lingshu/v1/*` 五端点 + 外部钩子安装 + ctl + config + 业务路由 + 30s 增量扫描（详见 [server.md](./server.md)） |
 | `run_business_command(opts)` | `#3-#8` | 读 ctl 取 port/token → POST /api/command → reply_format 人读排版打印 → 按退出码退出 |
+| `run_task_query(opts)` | `--task` | 与 business 共用 `resolve_ctl_endpoint` 解析 port/token → 单次 GET /api/task → `format_task_snapshot` 展示运行中模型与任务列表即退；不轮询、不拉起后端 |
 | `run_stop(opts)` | `--stop` | 读 ctl → 探活 → POST /admin/shutdown → 退 0；探活失败打印提示退 3，不拉起后端 |
 | `run_session(opts)` | `--run` | 前端只作后端 v1 API 客户端：模型前置校验 → 探活/复用（缺失则重入 `--server` 拉起）灵枢后端 → 取 ctl 会话令牌 → `POST /lingshu/v1/chat/completions` 真流式交互 → 收尾只停本会话自启的后端（Ctrl+C 自动退出，详见 [§5](#5-run_session--run-交互循环与-ctrlc)） |
+| `run_tui(opts)` | `--TUI` / `--tui` | 端口三档（与启动器同口径）→ 探活 → 未就绪重入自身 `--server`（拉起/就绪失败打印原因退 3）→ 就绪后进入全屏终端 TUI 主循环（`ui/lingshu_tui.h`，Esc/Ctrl+C 退出并恢复终端）；后端已运行则直接进入 |
 | `stage_placeholder` | UI 占位 | LINGSHU_BUILD_UI=ON 的占位接口（下阶段声明式 UI 接入点） |
 
 ## 2 frontend_protocol
@@ -38,6 +41,14 @@
 | `parse_command_reply(body)` | inline 纯函数 | 解析 `{"code":0,"data":…}` / `{"code":N,"error":"msg"}`；非法一律 valid=false |
 | `command_reply_exit_code(http_status, reply)` | inline 纯函数 | 非 200 或非法 → 3；code==0 → 0；code>0 透传；code<0 → 3 |
 | `forward_command(port, token, cmd, args, …)` | I/O | POST /api/command（Bearer 原始令牌，不做 URL 编码） |
+| `build_task_url(port)` | inline 纯函数 | GET /api/task 的 URL，I/O 侧与单测共用同一口径 |
+| `parse_task_reply(body)` | inline 纯函数 | 解析 {"code":0,"data":{generated_at,running_models,tasks}}；非法/缺 code 一律 valid=false；`live_model_view` 与 `parse_live_model_view` 容错解析运行中模型（model/state/port/pid/run_token/last_access_at/idle_seconds） |
+| `parse_download_progress(node)` / `parse_build_progress(node)` | inline 纯函数 | download 与 build 子对象容错读取，未知总量 -1，非对象 present=false |
+| `download_percent(progress)` | inline 纯函数 | 优先协议 percent，否则按字节/文件折算并钳制 0-100，未知返回 -1 |
+| `task_poll_decision(state, budget_exhausted)` | inline 纯函数 | queued/running 继续、succeeded 收口、failed/canceled 失败、预算耗尽或未知状态停止 |
+| `task_reply_exit_code(http, reply)` / `install_task_id(data)` | inline 纯函数 | 退出码 3/业务码透传；install 响应 data 中取 task_id |
+| `find_task(reply, task_id)` | inline 纯函数 | 快照中按 task_id 定位任务，未命中返回空指针 |
+| `forward_task(port, token, reply, …)` | I/O | GET /api/task（Bearer 原始令牌，短读超时默认 5000ms，落在 2-10s） |
 | `request_shutdown(port, token, …)` | I/O | POST /admin/shutdown（--stop 本地停机与 `--run` 收尾停自启后端共用，不经业务路由） |
 
 ## 3 reply_format（T9 人读排版）
@@ -53,11 +64,15 @@
 
 辅助纯函数：`format_key_value_lines`（键左对齐补空格定宽）、`json_value_display`（字符串原样 / 数字整数化 / 布尔 true/false / null 缺省占位 `-` / 数组逗号分隔 / 对象紧凑 JSON）。data 缺字段或非法 JSON 一律显示占位，绝不抛出。
 
+T5 新增 `format_task_progress(task_json)`：入参为 GET /api/task 的 data.tasks 单条任务对象 JSON 文本。llama 编译/下载与模型下载共用 download 字段，按协议 phase 字段做阶段文案映射（clone 克隆仓库、fetch 下载模型文件、build 编译等），字节换算复用 display_size，进度优先取协议 percent、否则按字节/文件折算；build 字段存在时追加编译阶段/进度/步数/末行。缺字段、非对象、非法 JSON 一律占位 `-`，绝不抛出。
+
+`--task` 新增 `format_task_snapshot(const task_reply&)`：输出快照头（generated_at、运行中模型数、任务数）、运行中模型段（model/state/port/pid/last_access_at/idle_seconds，不显示 run_token）与任务列表段（逐条复用 `format_task_progress(view.raw_json)`）；空任务列表显示「当前无任务」，缺字段占位 `-`，绝不抛出。
+
 **边界**：本模块只产出字符串，输出（std::cout）由调用方完成；失败路径（stderr）保持现有明确文案，不经本模块（约束 C1：只做展示映射，data 结构由后端定）。
 
 ## 4 测试与易错点
 
-- 人读排版钉在 `tests/ling_shu/test_lingshu_reply_format.cpp`；前端协议钉在 `tests/ling_shu/test_lingshu_frontend.cpp`。
+- 人读排版钉在 `tests/ling_shu/test_lingshu_reply_format.cpp`；前端协议钉在 `tests/ling_shu/test_lingshu_frontend.cpp`；`--task` 解析/互斥/帮助与快照展示钉在 `tests/ling_shu/test_lingshu_task_cmd.cpp`。
 - 易错点：Bearer 令牌经 headers 原样设置（等价 TryAddWithoutValidation），含特殊字符的 token 不做 URL 编码；`--stop` 失败退 3（不是 2）——它是「停机目标不可达」而非参数矛盾。
 
 ## 5 run_session：--run 交互循环与 Ctrl+C
@@ -70,8 +85,8 @@
 |----|------|---------|
 | 0 | 操作数与 socket 层：恰好 1 个模型名操作数（cli_parser 已保证，此处防御性兜底）+ `ensure_socket_layer()` | 缺操作数退 2 |
 | 1 | config 就绪：`ensure_default_config`（失败不阻断，沿用既有范式）+ `load_config` | — |
-| 2 | 运行参数：`load_runtime_params`（警告收集进 `param_warnings`） | — |
-| 3 | 启动计划（**只读前置校验**）：`build_run_launch_plan(model_name, cfg.models_dir, params, 0, …, cfg.context_budget_tokens)`——定位模型目录、挑权重 gguf、固定内参。**llama 端口固定传 0**（端口归后端分配），闸门判定也已在后端 v1 侧（四参 `predict_requirement` + config 预算） | 按 `plan_exit`（1 = 模型/gguf 未找到） |
+| 2 | 运行参数：`load_runtime_params(exe_dir, model_name, …)`（T1 读 `config/model/<模型>/params.json`，未命中回内置默认；警告收集进 `param_warnings`） | — |
+| 3 | 启动计划（**只读前置校验**）：`build_run_launch_plan(model_name, cfg.models_dir, params, 0, …, context_budget_tokens)`——定位模型目录、挑权重 gguf、固定内参；末参 `context_budget_tokens` 取自该模型 `params.json`（缺文件 0 = 不限，由 `role_run.cpp` 从 `params` 解析，不再读 `cfg`）。**llama 端口固定传 0**（端口归后端分配），闸门判定也已在后端 v1 侧（四参 `predict_requirement` + 模型侧预算，缺参数文件回落 config.json 兜底） | 按 `plan_exit`（1 = 模型/gguf 未找到） |
 | 4 | 后端复用或拉起：`ctl_usable(exe_dir, 0, …)` 命中且 `/health` 健康 → 复用（`--port` 与 ctl 端口不同则打印「复用该实例（--port N 被忽略）」）；ctl 不可用 → 显式 `--port` 或 `launcher_resolve_port` 上 `probe_health` 健康即复用且不接管；否则 `spawn_self_server` + `wait_until_ready`（100 × 100ms）并置 `spawned_backend = true` | 拉起/就绪失败退 3（自启未就绪也收掉，不留残进程） |
 | 5 | ctl 会话令牌：`ctl_usable(exe_dir, backend_port, …)` 取 `CtlInfo.token` | `v1_auth = true` 且取不到 → 明确报错退 3（**鉴权不绕过**）；`v1_auth = false` → 提示按匿名访问 |
 | 6 | 交互循环接线：`SetConsoleCtrlHandler`（handler 只置位 `g_run_interrupted`）+ `InterruptibleLineReader` + `ChatIo`（`process_alive` = 后端 `/health` 探活；`stream_transport` = `make_stream_socket_transport()`；history 字符预算 = `history_char_budget(effective_context_tokens(params, gguf 上限))`）→ `run_chat_loop(model_name, backend_port, params, chat_io, history_budget_chars, ctl_token)` | — |
@@ -135,3 +150,26 @@ T6 起 `--run` 分两层钉住（均在 `tests/ling_shu/`）：
 | `test_lingshu_run_api.cpp`（T6 新增） | `run_chat_loop` 生产代码 → **真实后端 v1 路由**（`stream_route` + 中继）→ 进程内 llama 桩：`stream_multi_turn_through_backend`（多轮流式、前端 history 逐轮携带、桩收到 llama 端点路径）、`v1_auth_true_requires_bearer`（匿名被拒且不打到 llama）、`backend_reject_surfaces_to_client`（jit=0 拒绝经 SSE 透出） |
 
 进程级端到端（独立端口，非 8765 保护区）由 T9 终查复跑，见检查点。过滤器为等号形式 `--debug_filter=lingshu_run_e2e.interrupt_during_read_line_notifies_and_exits`（空格形式会被当未知参数而跑全部用例）。
+
+## 6 role_tui：--TUI 终端界面角色（T3）
+
+`roles/role_tui.h/.cpp` 的 `run_tui(opts)` 是本目录第 6 条接缝（§1 表倒数第二行）。它是 T3 新增的**终端 TUI 角色**，就绪链与 `run_launcher` 完全同口径，差别只在就绪后的去向：进全屏终端 TUI，而不是打印后端地址退出 0。
+
+| 步 | 内容 | 失败出口 |
+|----|------|---------|
+| 1 | 取 exe 目录（`file::get_executable_path().parent_path()`，UTF-8 经 `path_text` 的 `to_utf8`） | — |
+| 2 | 端口三档：`ctl_usable(exe_dir, 0, …)` → `load_config` → `launcher_resolve_port`（ctl 端口 > config 端口 > 默认 8765，与 launcher/stop/forward/run 共用同一 inline 纯函数） | — |
+| 3 | 探活 `probe_health(port, 800)`（GET /health，契约 200 + status=ok + service=lingshu） | 健康 → 走第 5 步（后端已运行，直接进入） |
+| 4 | 不健康 → `spawn_self_server(port, …)` 重入自身 `--server --port N`（detach）→ `wait_until_ready(port, 50, 100, …)` | 拉起失败或就绪超时：打印人读原因**退 3** |
+| 5 | `lingshu_tui_run(exe_dir, port)` 进入 TUI 主循环（[tui.md](./tui.md)） | 正常退出 0 |
+
+**边界与约束**：
+
+- **不受 LINGSHU_BUILD_UI 管辖（方案 C1）**：本角色与 `ui/lingshu_tui.*` 不被该宏包裹、无 TUI 专属 CMake 选项；该宏仍只管无参启动器的 `ui_placeholder` 占位接口，无参启动器行为不变。
+- **只依赖控制台 VT 输出与原始输入（方案 C10）**：不 include 任何窗口/声明式 UI 头，无 GUI、显示服务器依赖；链接 `mylib_UI` + `mylib_ui_terminal`（经 `mylib_UI` 传递 `mylib_message/mylib_config/mylib_rhi`）。
+- **不接受 `--port`**：端口一律走 config 三档（解析期 4a 现有规则即拦下，退 2）。
+- **退出路径只用 std::cout/std::cerr（约束 C2）**，不经 MES；TUI 主循环退出时由 RAII 恢复终端（原始模式、颜色、光标）。
+- 与 `--server`/`--stop`/`#3-#8`/`--run` 全部互斥（解析期退 2，见 [cli.md](./cli.md) §3）。
+
+**测试**：解析与互斥钉在 `tests/ling_shu/test_lingshu_tui.cpp`（已注册 CTest）；拉起失败退 3 与「后端已运行直接进入」两条角色链由人工/进程级验证记录在 T3 检查点，TUI 主循环本身不做自动化 UI 测试。
+

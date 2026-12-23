@@ -200,11 +200,30 @@ public:
                                         int timeout_ms,
                                         std::size_t max_output_bytes) override {
         calls.push_back(call_record{executable, argv, timeout_ms, max_output_bytes});
+        if (use_scripted_result) {
+            return scripted_result;
+        }
         return GitResult<detail::ExecResult>::success(next_result);
     }
 
+    GitResult<detail::ExecResult> run_with_progress(const std::string& executable,
+                                                    const std::vector<std::string>& argv,
+                                                    int timeout_ms,
+                                                    std::size_t max_output_bytes,
+                                                    const GitProgressFn& on_progress) override {
+        if (on_progress) {
+            for (const auto& chunk : progress_chunks) {
+                on_progress(chunk);
+            }
+        }
+        return run(executable, argv, timeout_ms, max_output_bytes);
+    }
+
     std::vector<call_record> calls;
-    detail::ExecResult next_result;  ///< 脚本化返回（默认 exit_code = 0）
+    detail::ExecResult next_result;          ///< 脚本化返回（默认 exit_code = 0）
+    bool use_scripted_result = false;        ///< 是否直接返回脚本化 GitResult（用于失败路径）
+    GitResult<detail::ExecResult> scripted_result;
+    std::vector<std::string> progress_chunks;  ///< 脚本化进度块（按序回调）
 };
 
 /// 用注入执行器构造客户端（git_path 指向本测试程序自身，仅为通过路径校验）
@@ -642,6 +661,149 @@ DEBUG_TEST(git_client_mock, version_success_and_failure) {
     auto broken = client.version();
     DEBUG_EXPECT_FALSE(broken.ok());
     DEBUG_EXPECT_EQ(static_cast<int>(broken.error()), static_cast<int>(GitError::nonzero_exit));
+}
+
+// ============================================================================
+// 进度回调（mock 注入 + 真实进程输出流）
+// ============================================================================
+
+DEBUG_TEST(git_progress, clone_mock_receives_chunks) {
+    const std::string self = self_executable_path();
+    if (self.empty()) {
+        print_skip("git_progress.clone_mock_receives_chunks: 取不到测试程序自身路径");
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    auto runner = std::make_shared<fake_runner>();
+    runner->progress_chunks = {"Cloning into ...\n", "Receiving objects: 10%\n",
+                               "Receiving objects: 100%\n"};
+    GitClient client = make_mock_client(runner);
+
+    const fs::path dest = unique_root("mock_progress_clone");
+    temp_dir_guard guard(dest);
+
+    std::vector<std::string> chunks;
+    CloneOptions options;
+    options.on_progress = [&](const std::string& chunk) { chunks.push_back(chunk); };
+    auto cloned = client.clone("https://example.com/repo.git",
+                               detail::path_text::to_utf8(dest), options);
+    DEBUG_EXPECT_TRUE(cloned.ok());
+    DEBUG_EXPECT_EQ(runner->calls.size(), static_cast<std::size_t>(1));
+    DEBUG_EXPECT_EQ(chunks.size(), runner->progress_chunks.size());
+    std::string received;
+    std::string expected;
+    for (const auto& chunk : chunks) {
+        received += chunk;
+    }
+    for (const auto& chunk : runner->progress_chunks) {
+        expected += chunk;
+    }
+    DEBUG_EXPECT_EQ(received, expected);
+}
+
+DEBUG_TEST(git_progress, pull_mock_receives_chunks) {
+    const std::string self = self_executable_path();
+    if (self.empty()) {
+        print_skip("git_progress.pull_mock_receives_chunks: 取不到测试程序自身路径");
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    auto runner = std::make_shared<fake_runner>();
+    runner->progress_chunks = {"Updating files:  50%\n", "Updating files: 100%\n"};
+    GitClient client = make_mock_client(runner);
+
+    const fs::path work_dir = unique_root("mock_progress_pull");
+    temp_dir_guard guard(work_dir);
+    std::error_code ec;
+    fs::create_directories(work_dir, ec);
+    DEBUG_ASSERT_TRUE(!ec);
+    DEBUG_ASSERT_TRUE(write_text_file(work_dir / ".git", "gitdir: fake\n"));
+
+    std::vector<std::string> chunks;
+    PullOptions options;
+    options.on_progress = [&](const std::string& chunk) { chunks.push_back(chunk); };
+    auto pulled = client.pull(detail::path_text::to_utf8(work_dir), options);
+    DEBUG_EXPECT_TRUE(pulled.ok());
+    DEBUG_EXPECT_EQ(runner->calls.size(), static_cast<std::size_t>(1));
+    DEBUG_EXPECT_EQ(chunks.size(), runner->progress_chunks.size());
+    if (!chunks.empty()) {
+        DEBUG_EXPECT_EQ(chunks.front(), std::string("Updating files:  50%\n"));
+    }
+}
+
+DEBUG_TEST(git_progress, no_callback_and_small_output_limit) {
+    const std::string self = self_executable_path();
+    if (self.empty()) {
+        print_skip("git_progress.no_callback_and_small_output_limit: 取不到测试程序自身路径");
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+    auto runner = std::make_shared<fake_runner>();
+    runner->progress_chunks = {"chunk-one\n", "chunk-two\n"};
+    GitClient client = make_mock_client(runner);
+
+    const fs::path dest = unique_root("mock_progress_limit");
+    temp_dir_guard guard(dest);
+    const std::string dest_str = detail::path_text::to_utf8(dest);
+
+    // 未设置回调：行为与旧版一致，不产生任何额外副作用
+    auto plain = client.clone("https://example.com/repo.git", dest_str);
+    DEBUG_EXPECT_TRUE(plain.ok());
+    DEBUG_EXPECT_EQ(runner->calls.size(), static_cast<std::size_t>(1));
+
+    // 输出上限很小且执行器报 output_limit_exceeded：已发出的回调不受影响
+    GitConfig config;
+    config.git_path = self;
+    config.max_output_bytes = 8;
+    GitClient small_client(config, runner);
+    runner->use_scripted_result = true;
+    runner->scripted_result =
+        GitResult<detail::ExecResult>::failure(GitError::output_limit_exceeded, "输出超限");
+    std::vector<std::string> chunks;
+    CloneOptions options;
+    options.on_progress = [&](const std::string& chunk) { chunks.push_back(chunk); };
+    auto limited = small_client.clone("https://example.com/repo.git", dest_str, options);
+    DEBUG_EXPECT_FALSE(limited.ok());
+    DEBUG_EXPECT_EQ(static_cast<int>(limited.error()),
+                    static_cast<int>(GitError::output_limit_exceeded));
+    DEBUG_EXPECT_EQ(chunks.size(), static_cast<std::size_t>(2));
+    DEBUG_EXPECT_EQ(runner->calls.size(), static_cast<std::size_t>(2));
+    if (runner->calls.size() == 2) {
+        DEBUG_EXPECT_EQ(runner->calls.back().max_output_bytes, static_cast<std::size_t>(8));
+    }
+}
+
+DEBUG_TEST(git_progress, process_runner_streams_stdout_and_stderr) {
+    if (!git_available()) {
+        print_skip("git_progress.process_runner_streams_stdout_and_stderr: 本机无 git");
+        DEBUG_EXPECT_TRUE(true);
+        return;
+    }
+
+    // stdout 逐块回调：max_output_bytes 设为 4 触发截断，已发出的回调仍保留
+    std::string stdout_stream;
+    detail::ProcessRunner runner;
+    auto version = runner.run_with_progress(
+        g_git_exe, {"--version"}, 30000, 4,
+        [&](const std::string& chunk) { stdout_stream += chunk; });
+    DEBUG_EXPECT_TRUE(version.ok() ||
+                      static_cast<int>(version.error()) ==
+                          static_cast<int>(GitError::output_limit_exceeded));
+    DEBUG_EXPECT_TRUE(stdout_stream.find("git version") != std::string::npos);
+
+    // stderr 逐块回调：git 的致命错误输出走 stderr，不依赖 sh.exe 或远端仓库
+    const fs::path missing_dir = unique_root("stderr_probe");
+    std::string stderr_stream;
+    auto bad = runner.run_with_progress(
+        g_git_exe, {"-C", detail::path_text::to_utf8(missing_dir), "status"}, 30000,
+        64 * 1024, [&](const std::string& chunk) { stderr_stream += chunk; });
+    DEBUG_EXPECT_TRUE(stderr_stream.find("fatal:") != std::string::npos);
+    if (bad.ok()) {
+        DEBUG_EXPECT_TRUE(bad.value().err.find("fatal:") != std::string::npos);
+    } else {
+        DEBUG_EXPECT_EQ(static_cast<int>(bad.error()),
+                        static_cast<int>(GitError::nonzero_exit));
+    }
 }
 
 // ============================================================================

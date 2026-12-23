@@ -9,8 +9,9 @@
 
 - [1 实测端点与样例](#1-实测端点与样例)
 - [2 下载完整性三层策略（方案 0.4）](#2-下载完整性三层策略方案-04)
-- [3 安装落盘口径](#3-安装落盘口径)
-- [4 测试与易错点](#4-测试与易错点)
+- [3 下载进度上报（T4）](#3-下载进度上报t4)
+- [4 安装落盘口径](#4-安装落盘口径)
+- [5 测试与易错点](#5-测试与易错点)
 
 ## 1 实测端点与样例
 
@@ -35,6 +36,7 @@
 | `model_dir_name(repo_id)`（static） | 仓库 id → 安装目录相对路径（T9 两层口径：`org/name` 保持一层发布者一层模型，与 LM Studio 落盘同构；推翻旧单层下划线口径） |
 | `resolve_install_dir(models_dir_utf8, repo_id, …)`（static） | 在 models_dir 下拼两层 发布者/模型 目录并校验合法性 |
 | `is_full_repo_id(repo_id)`（static） | 不含斜杠视为裸名，需搜索取首条补全命名空间 |
+| `download_to_file(url, save_path, expected_sha256_hex, stats, error, on_progress)`（static） | 透传 `http_fetch.h` 的三层策略下载与字节进度回调；`on_progress` 默认空，既有调用不变 |
 
 ## 2 下载完整性三层策略（方案 0.4）
 
@@ -44,15 +46,34 @@
 2. **chunked 应用侧解码**：响应头含 `Transfer-Encoding: chunked`（或无 Content-Length）时，按 `chunked_decode.h` 增量状态机解码后落盘——不改库、不改网关。
 3. **完整性断言**：带 Content-Length 时落盘字节数须精确相等；chunked 路径断言解码累计自洽且 >0；魔搭给 Sha256 字段时用 `sha256.cpp` 逐文件哈希复核。任一步失败删残文件并报错，绝不静默交付截断文件。
 
-## 3 安装落盘口径
+## 3 下载进度上报（T4）
+
+`--install <model>` 的进度经 `http_fetch.h` 的 `DownloadBytesFn` 透传，在 `command_router.cpp` 模型安装循环中由 `make_model_download_progress` 汇总为 `task::DownloadProgress`，经 `TaskProgressFn` 写入 `GET /api/task` 的 `download` 字段；与 `--install llama` 的 clone/pull 同构（C6）。
+
+| 阶段 | 触发点 | 字段口径 |
+|------|--------|----------|
+| resolve | 裸名解析为完整 repo_id 后 | `phase=resolve`，`source=repo_id`；清单未知时 `files_total`/`files_done`/`bytes_received`/`bytes_total`/`percent` 均为 -1 |
+| fetch | 每文件起下载与库字节回调 | `files_total`=清单文件数，`files_done`=已完成文件数，`current_file`=仓库相对路径，`bytes_total`=RepoFile.size 汇总（全为 0 记 -1），`bytes_received`=已完成字节+当前已收字节，`percent`=按 0..100 钳制（总量未知 -1），`redirects`=累计重定向次数 |
+| verify | 单文件落盘/哈希复核与安装收尾 | `files_done` 递增；所有带期望哈希的文件均复核通过时 `hash_verified=true` |
+
+底层 `DownloadBytesFn(received, total, redirects)` 口径：
+
+| 响应情形 | bytes_received | bytes_total |
+|----------|----------------|-------------|
+| 重定向多跳 | 跨跳累加（单跳内取库回调最大值，3xx 跳通常为 0） | 取最后一跳的 Content-Length，缺则 -1 |
+| chunked / 无 Content-Length | 前置回调报原始分帧字节；chunked 解码后就位净荷再回调一次，使最终值与 `stats.written_bytes` 一致 | -1；汇总层仍可用 `RepoFile.size` 推导总量 |
+
+未知总量一律写 -1（不写 0）；前端据此显示占位。
+
+## 4 安装落盘口径
 
 - 落盘：`models_dir/<发布者>/<模型名>/<仓库相对路径>`（两层，与 LM Studio 同构）。
 - 安装清单过滤（`filter_install_files`，质量轮挂账修复）：仅装 `.gguf` 文件（大小写不敏感，全部量化变体）与仓库根级 1MB 内元数据小文件（config.json/README.md/LICENSE/tokenizer 配置等）；其余（深层重复 LICENSE、无关 md、杂项、超阈值根级文件）跳过，result 的 skipped/skipped_count 回传清单，人读排版显示「已跳过 N 个非模型文件」。
 - 回滚：install 失败时回滚本轮已写文件与空目录。
 - `--install` 裸名先搜索取首条补全命名空间再落盘。
 
-## 4 测试与易错点
+## 5 测试与易错点
 
-- 覆盖钉在 `tests/ling_shu/test_lingshu_model_scope.cpp`：chunked 解码正确性与截断断言删残（0.4）/ SHA-256 已知向量 / 搜索清单详情响应解析（录制样例 fixture）/ install 路径解析。
+- 覆盖钉在 `tests/ling_shu/test_lingshu_model_scope.cpp`：chunked 解码正确性与截断断言删残（0.4）/ SHA-256 已知向量 / 搜索清单详情响应解析（录制样例 fixture）/ install 路径解析 / 下载进度回调（本地回环录播重定向累加、chunked 后置净荷、缺 Content-Length、多文件汇总与越界容错）。
 - 易错点：GitHub 通道与魔搭通道的取回策略不同——GitHub 专用取回**不发 Connection: close**（发则 GitHub 改 chunked 且 schannel 报 missing close_notify 截断）；魔搭链路 fetch_body 不动该口径。
 - 网络库依赖：本模块链 `mylib_network`（http_client）；`mylib_network` 目标未定义时 `test_lingshu_model_scope` 整体跳过构建（告警不判失败）。

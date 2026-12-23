@@ -192,10 +192,29 @@ int run_session(const CliOptions& opts) {
 
     const LingshuConfig cfg = load_config(exe_dir);
 
-    // ---- 2) 运行参数 ----
+    // ---- 2) 运行参数（T1：读 config/model/<模型>/params.json，未命中回内置默认）----
     std::vector<std::string> param_warnings;
     const std::map<std::string, std::string> params =
-        load_runtime_params(exe_dir, param_warnings);
+        load_runtime_params(exe_dir, model_name, param_warnings);
+
+    // T1：上下文预算取该模型 params.json 的值（缺目录缺文件回内置默认 0），
+    // 不再取 config.json 快照；键缺省由 load_model_params 保证存在
+    int context_budget_tokens = 0;
+    {
+        const auto budget_it = params.find("context_budget_tokens");
+        if (budget_it != params.end()) {
+            try {
+                std::size_t pos = 0;
+                const long long value = std::stoll(budget_it->second, &pos, 10);
+                if (pos == budget_it->second.size() && value >= 0 &&
+                    value <= 1048576LL) {
+                    context_budget_tokens = static_cast<int>(value);
+                }
+            } catch (...) {
+                // 非法值按 0（不设限）处理，读侧本已告警
+            }
+        }
+    }
 
     // ---- 3) 启动计划（只读前置校验：模型目录 + 权重 gguf + 固定内参）----
     // T6：llama 端口归后端分配，这里固定传 0，不在前端占用/选择任何 llama 端口；
@@ -204,7 +223,7 @@ int run_session(const CliOptions& opts) {
     std::string plan_error;
     const RunLaunchPlan plan = build_run_launch_plan(model_name, cfg.models_dir, params,
                                                      0, plan_exit, plan_error,
-                                                     cfg.context_budget_tokens);
+                                                     context_budget_tokens);
     if (plan_exit != 0) {
         std::cerr << plan_error << std::endl;
         return plan_exit;

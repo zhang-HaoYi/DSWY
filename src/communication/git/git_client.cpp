@@ -161,9 +161,10 @@ GitResult<void> GitClient::clone(const std::string& url, const std::string& dest
         return GitResult<void>::failure(resolved.error(), resolved.message());
     }
     print(MES::_log, "<git> clone: " + url + " -> " + destination);
-    auto ran = impl_->runner->run(resolved.value(), argv.value(),
-                                  impl_->config.exec_timeout_ms,
-                                  impl_->config.max_output_bytes);
+    auto ran = impl_->runner->run_with_progress(resolved.value(), argv.value(),
+                                                impl_->config.exec_timeout_ms,
+                                                impl_->config.max_output_bytes,
+                                                options.on_progress);
     if (!ran.ok()) {
         return GitResult<void>::failure(ran.error(), ran.message());
     }
@@ -191,9 +192,10 @@ GitResult<void> GitClient::pull(const std::string& repo_dir, const PullOptions& 
         return GitResult<void>::failure(resolved.error(), resolved.message());
     }
     print(MES::_log, "<git> pull: " + repo_dir);
-    auto ran = impl_->runner->run(resolved.value(), argv.value(),
-                                  impl_->config.exec_timeout_ms,
-                                  impl_->config.max_output_bytes);
+    auto ran = impl_->runner->run_with_progress(resolved.value(), argv.value(),
+                                                impl_->config.exec_timeout_ms,
+                                                impl_->config.max_output_bytes,
+                                                options.on_progress);
     if (!ran.ok()) {
         return GitResult<void>::failure(ran.error(), ran.message());
     }

@@ -399,6 +399,15 @@ bool ModelScopeClient::is_full_repo_id(const std::string& repo_id) {
     return repo_id.find('/') != std::string::npos;
 }
 
+bool ModelScopeClient::download_to_file(const std::string& url,
+                                        const std::filesystem::path& save_path,
+                                        const std::string& expected_sha256_hex,
+                                        FetchStats& stats, std::string& error,
+                                        const DownloadBytesFn& on_progress) {
+    return lingshu::download_to_file(url, save_path, expected_sha256_hex, stats, error,
+                                     on_progress);
+}
+
 bool ends_with_ci(const std::string& name, const char* suffix) {
     const std::string k(suffix);
     if (name.size() < k.size()) {
@@ -431,6 +440,50 @@ std::vector<RepoFile> filter_install_files(const std::vector<RepoFile>& files,
         }
     }
     return keep;
+}
+
+task::DownloadProgress make_model_download_progress(
+    const std::string& repo_id, const std::string& phase,
+    const std::vector<RepoFile>& files, long long files_done,
+    long long completed_bytes, const std::string& current_file,
+    long long current_bytes_received, int redirects, bool hash_verified) {
+    task::DownloadProgress out;
+    out.phase = phase;
+    out.source = repo_id;
+    out.files_total = files.empty() ? -1 : static_cast<long long>(files.size());
+    out.files_done = files_done;
+    if (out.files_total >= 0) {
+        out.files_done = std::max(0LL, std::min(out.files_done, out.files_total));
+    } else {
+        out.files_done = std::max(-1LL, out.files_done);
+    }
+
+    long long manifest_total = 0;
+    for (const RepoFile& file : files) {
+        if (file.size > 0) {
+            manifest_total += file.size;
+        }
+    }
+    out.bytes_total = manifest_total > 0 ? manifest_total : -1;
+
+    if (current_bytes_received < 0) {
+        out.bytes_received = -1;
+    } else {
+        out.bytes_received = std::max(0LL, completed_bytes) + current_bytes_received;
+        if (out.bytes_received < 0) {
+            out.bytes_received = -1;
+        }
+    }
+    out.percent = -1;
+    if (out.bytes_total > 0 && out.bytes_received >= 0) {
+        const long double ratio = static_cast<long double>(out.bytes_received) * 100.0L /
+                                  static_cast<long double>(out.bytes_total);
+        out.percent = static_cast<long long>(std::min(100.0L, std::max(0.0L, ratio)));
+    }
+    out.current_file = current_file;
+    out.redirects = std::max(0, redirects);
+    out.hash_verified = hash_verified;
+    return out;
 }
 
 } // namespace lingshu

@@ -6,12 +6,14 @@
 #   --server      后端常驻（T4 填充：127.0.0.1 三端点 + lingshu.ctl + config）
 #   #3-#8         业务命令（T7 填充：读 ctl -> POST /api/command 转发后端）
 #   --help        前端本地静态帮助（argv 表驱动，无业务逻辑）
+#   --TUI/--tui   终端 TUI 角色（T3：探活/拉起后端 -> 全屏终端 TUI，Esc/Ctrl+C 退出）
 #
 # 构建：cmake --build build --target ling_shu --config Release
 # 运行：build/bin/<配置>/灵枢/ling_shu.exe
 #
 # LINGSHU_BUILD_UI（默认 OFF，约束 C4）：ON 时给目标加 LINGSHU_BUILD_UI 编译定义
 # 并把 src/ui/ui_placeholder.cpp 收进源列表；OFF 时不编译该分支。两配置都必须编译绿。
+# 该宏不辖 --TUI：src/ui/lingshu_tui.* 与 role_tui.* 无条件编译（约束 C1）。
 
 option(LINGSHU_BUILD_UI "灵枢：编译下阶段声明式窗口 UI 的占位接口（默认 OFF）" OFF)
 
@@ -39,6 +41,8 @@ set(LINGSHU_SOURCES
     src/config/path_text.h
     src/config/lingshu_config.h
     src/config/lingshu_config.cpp
+    src/config/model_config.h
+    src/config/model_config.cpp
     src/model_scope/chunked_decode.h
     src/model_scope/sha256.h
     src/model_scope/sha256.cpp
@@ -66,6 +70,8 @@ set(LINGSHU_SOURCES
     src/commands/search_cache.cpp
     src/registry/run_registry.h
     src/registry/run_registry.cpp
+    src/task/task_registry.h
+    src/task/task_registry.cpp
     src/resource/resource_gate.h
     src/resource/resource_gate.cpp
     src/resource/external_memory_client.h
@@ -89,6 +95,12 @@ set(LINGSHU_SOURCES
     src/roles/job_object_guard.cpp
     src/roles/frontend_protocol.h
     src/roles/frontend_protocol.cpp
+    src/roles/role_tui.h
+    src/roles/role_tui.cpp
+    src/ui/lingshu_tui.h
+    src/ui/lingshu_tui.cpp
+    src/ui/lingshu_tui_pages.h
+    src/ui/lingshu_tui_pages.cpp
     src/roles/reply_format.h
     src/roles/reply_format.cpp
     src/roles/stage_placeholder.h
@@ -100,7 +112,9 @@ set(LINGSHU_SOURCES
     src/v1/v1_api.cpp
 )
 
-# LINGSHU_BUILD_UI=ON 才编译 UI 占位接口 TU（OFF 不参与编译，约束 C4）
+# LINGSHU_BUILD_UI=ON 才编译 UI 占位接口 TU（OFF 不参与编译，约束 C4）。
+# 注意：上面的 src/ui/lingshu_tui.cpp 是 --TUI 终端 TUI 骨架（T3），无条件参与编译，
+# 不受 LINGSHU_BUILD_UI 管辖（约束 C1）；该宏仍只管 ui_placeholder 占位接口。
 if(LINGSHU_BUILD_UI)
     list(APPEND LINGSHU_SOURCES
         src/ui/ui_placeholder.h
@@ -126,6 +140,10 @@ target_include_directories(ling_shu PRIVATE
 # message=MES 运行期日志；file=exe 路径；id=ctl 一次性令牌；runtime=线程池；
 # communication_git=T6 llama clone/pull（PUBLIC 传递 communication=ProcessPipe 与 message）。
 # T7 追加 communication_llama：--run 的 LlamaServer 生命周期 + T1 流式 SSE transport。
+# T3 追加 mylib_UI + mylib_ui_terminal：--TUI 终端 TUI 骨架（lingshu_tui.cpp 用
+# terminal_ui_manager / canvas / primitives，控制台 VT 输出与原始输入，无 GUI 依赖）。
+# mylib_UI（INTERFACE）传递 mylib_message/mylib_config/mylib_rhi；mylib_ui_terminal
+# （STATIC）提供 console_writer/ansi_optimizer 的非头实现，链接时按真实传递依赖补齐。
 # 不链 mylib_ui_core / mylib_ai_client（旧实现的依赖，已随旧码删除）
 target_link_libraries(ling_shu PRIVATE
     mylib_parser
@@ -137,6 +155,8 @@ target_link_libraries(ling_shu PRIVATE
     mylib_runtime_device
     mylib_communication_git
     mylib_communication_llama
+    mylib_UI
+    mylib_ui_terminal
 )
 
 # T7：--run 的端口 bind 探测与流式 socket 都直接用 Winsock API（run_plan.cpp），

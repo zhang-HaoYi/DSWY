@@ -11,8 +11,9 @@
 2. [引入方式与依赖](#2-引入方式与依赖)
 3. [类型定义](#3-类型定义)
 4. [API 参考](#4-api-参考)
-5. [完整示例](#5-完整示例)
-6. [常见问题](#6-常见问题)
+5. [进度上报](#5-进度上报)
+6. [完整示例](#6-完整示例)
+7. [常见问题](#7-常见问题)
 
 ## 1. 模块定位
 
@@ -50,15 +51,27 @@ GitResult<void> set_git_path(const std::string& path);
 | API | 处理流程（与 `src/communication/git/git_client.cpp` 一致） |
 |---|---|
 | 构造 | `config`：执行层配置；`runner`：执行器注入（空=默认 `ProcessRunner`；单测传 mock）。未初始化（移动后）调用返回 `internal_error` |
-| `clone(url, destination, options)` | ① make_clone_argv 校验参数（空/控制字符 → invalid_argument）；② 目标目录前置校验：已存在且非空→`destination_exists`（存在但不是目录同码），不存在或存在但为空放行；③ 路径解析；④ 执行器跑 `git clone -- [url] [dest]`（分支/裸仓库按 options 拼开关）；⑤ normalize 归一（非零 → nonzero_exit，message 含 stderr 摘要；失败另记 MES 警告） |
-| `pull(repo_dir, options)` | ① make_pull_argv；② 前置校验：目录必须存在且含 `.git`（文件或目录均可，兼容子模块/工作树），否则 `not_a_repository`；③ 路径解析 + 执行 `git -C <dir> pull [--ff-only]`；④ normalize 同上 |
+| `clone(url, destination, options)` | ① make_clone_argv 校验参数（空/控制字符 → invalid_argument）；② 目标目录前置校验：已存在且非空→`destination_exists`（存在但不是目录同码），不存在或存在但为空放行；③ 路径解析；④ 执行器跑 `git clone -- [url] [dest]`（分支/裸仓库按 options 拼开关；`options.on_progress` 逐块上报输出）；⑤ normalize 归一（非零 → nonzero_exit，message 含 stderr 摘要；失败另记 MES 警告） |
+| `pull(repo_dir, options)` | ① make_pull_argv；② 前置校验：目录必须存在且含 `.git`（文件或目录均可，兼容子模块/工作树），否则 `not_a_repository`；③ 路径解析 + 执行 `git -C <dir> pull [--ff-only]`（`options.on_progress` 逐块上报输出）；④ normalize 同上 |
 | `version()` | `git --version` 的 stdout 去首尾空白，形如 `git version 2.51.0.windows.2` |
 | `git_path()` | 已解析路径（未配置且解析失败为空串） |
 | `set_git_path(path)` | 绑定 git 可执行（经 validate_git_executable：非空且普通文件，否则 git_path_invalid） |
 
 > ⚠️ **路径约定**：克隆目标目录由调用方传入（上层灵枢按 `%TEMP%/lingshu/<git名称>` 约定拼路径），模块本身**不硬编码任何目标目录**。
 
-## 5. 完整示例
+## 5. 进度上报
+
+`clone` / `pull` 的公开签名未变；上层通过 options 的 `on_progress` 字段（`GitProgressFn`）接收进度，不设置时与旧版行为完全一致。
+
+| 项 | 口径 |
+|---|---|
+| 回调来源 | git 子进程的 stdout 与 stderr 均挂到进程管道读线程，按输出到达块逐块触发 |
+| 回调参数 | 单块原始输出文本（含换行，未做行切分）；git clone 的 `Cloning into` / `Receiving objects` 等进度文本主要走 stderr |
+| 输出上限 | `GitConfig::max_output_bytes` 仅影响 `ExecResult` 缓冲与超限中止，已发出的回调不丢失 |
+| 异常隔离 | 回调抛出的异常被捕获，不影响读线程排空管道 |
+| 单测注入 | mock 执行器覆盖 `detail::CommandRunner::run_with_progress` 即可按块投递进度，无须真实 git |
+
+## 6. 完整示例
 
 ```cpp
 #include <communication/git/git_client.hpp>
@@ -66,17 +79,24 @@ GitResult<void> set_git_path(const std::string& path);
 
 int main() {
     comm::git::GitClient client;
+    comm::git::CloneOptions options;
+    options.on_progress = [](const std::string& chunk) {
+        std::cout << chunk << std::flush;
+    };
     auto cloned = client.clone("https://github.com/ggml-org/llama.cpp",
-                               "C:/Users/me/AppData/Local/Temp/lingshu/llama.cpp");
+                               "C:/Users/me/AppData/Local/Temp/lingshu/llama.cpp", options);
     if (!cloned.ok()) { std::cerr << cloned.error_string() << "\n"; return 1; }
     client.pull("C:/Users/me/AppData/Local/Temp/lingshu/llama.cpp");
     return 0;
 }
 ```
 
-## 6. 常见问题
+预期输出：clone 过程中逐块打印 git 输出（如 `Cloning into ...`、`Receiving objects: ...`），完成后 `pull` 正常执行；移除 `options.on_progress` 即回到静默模式。
+
+## 7. 常见问题
 
 - **非 ASCII 路径报 `invalid_argument`**：路径文本经 `detail::path_text::from_utf8` 解码失败（见 [detail/path_text.md](./detail/path_text.md)）。
 - **clone 报 `destination_exists`**：git 不允许克隆进非空目录；半截残目录由调用方先清理（灵枢 `--install llama` 判定表即此口径）。
-- **超时/输出上限**：`GitConfig::exec_timeout_ms` 默认 120s、`max_output_bytes` 默认 8 MiB；clone 大仓库按需调大。
+- **超时/输出上限**：`GitConfig::exec_timeout_ms` 默认 120s、`max_output_bytes` 默认 8 MiB；clone 大仓库按需调大；进度回调不受输出上限截断影响。
+- **进度回调不触发**：确认回调挂在 `CloneOptions::on_progress` / `PullOptions::on_progress` 上，且执行器为默认 `ProcessRunner` 或已覆盖 `run_with_progress` 的 mock；命令未实际启动（前置校验失败）时不会触发回调。
 - **日志**：库内走 `MES::_log` / `MES::_war`（`<git>` 前缀），默认控制台不输出。

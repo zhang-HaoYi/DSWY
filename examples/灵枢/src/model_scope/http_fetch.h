@@ -24,9 +24,15 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 
 namespace lingshu {
+
+/// 单文件下载字节进度回调：已收字节（重定向多跳累加）、总字节（未知 -1）、已跟随重定向次数
+using DownloadBytesFn = std::function<void(long long bytes_received,
+                                            long long bytes_total,
+                                            int redirects)>;
 
 /// 一次取回的统计（进入检查点与命令响应）
 struct FetchStats {
@@ -61,10 +67,14 @@ bool fetch_body(const std::string& url, const std::string& http_method,
  * @param save_path 最终落盘路径（下载过程先写 .part / .dec 临时文件，成功后就位）
  * @param expected_sha256_hex 期望哈希（空 = 不验；大小写不敏感）
  * @param error 失败时写入人读原因；失败时任何残文件均已删除
+ * @param on_progress 可选字节进度回调；重定向多跳间累加 bytes_received、total 取最后一跳；
+ *                    chunked / 无 Content-Length 的 total 为 -1，chunked 解码后就位再回调
+ *                    一次净荷字节数，使最终 bytes_received 与 stats.written_bytes 一致
  * @return true 下载完整且（若有期望值）哈希复核通过
  */
 bool download_to_file(const std::string& url, const std::filesystem::path& save_path,
                       const std::string& expected_sha256_hex, FetchStats& stats,
-                      std::string& error);
+                      std::string& error,
+                      const DownloadBytesFn& on_progress = {});
 
 } // namespace lingshu

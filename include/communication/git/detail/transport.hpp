@@ -63,6 +63,17 @@ public:
                                         const std::vector<std::string>& argv,
                                         int timeout_ms,
                                         std::size_t max_output_bytes) = 0;
+
+    /**
+     * @brief 执行一次 argv 化子进程并逐块上报输出
+     * @details 默认实现忽略回调并转调 run；需要进度上报的执行器覆盖此方法。
+     *          回调按 stdout/stderr 到达顺序逐块触发，不受 max_output_bytes 截断影响。
+     */
+    virtual GitResult<ExecResult> run_with_progress(const std::string& executable,
+                                                      const std::vector<std::string>& argv,
+                                                      int timeout_ms,
+                                                      std::size_t max_output_bytes,
+                                                      const GitProgressFn& on_progress = {});
 };
 
 /**
@@ -76,6 +87,12 @@ public:
                                 const std::vector<std::string>& argv,
                                 int timeout_ms,
                                 std::size_t max_output_bytes) override;
+
+    GitResult<ExecResult> run_with_progress(const std::string& executable,
+                                              const std::vector<std::string>& argv,
+                                              int timeout_ms,
+                                              std::size_t max_output_bytes,
+                                              const GitProgressFn& on_progress = {}) override;
 };
 
 /// 构造 git clone 参数（校验 url/destination 非空且无控制字符；位置参数前插 --）

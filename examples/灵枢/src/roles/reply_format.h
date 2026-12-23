@@ -19,6 +19,8 @@
 
 #include "parser/json/json_value.h"
 
+#include "roles/frontend_protocol.h"
+
 namespace lingshu {
 
 /**
@@ -33,6 +35,28 @@ namespace lingshu {
  * @return 人读多行文本（不含结尾换行；调用方负责换行输出）
  */
 std::string format_command_data(const std::string& cmd, const std::string& data_text);
+
+/**
+ * @brief 任务进度人读排版（T5，纯函数）
+ *
+ * 入参为 GET /api/task 的 data.tasks 中单条任务对象的 JSON 文本。llama 的编译与
+ * clone/pull、模型下载共用 download 字段，阶段文案按协议 phase 字段做展示映射；
+ * 字节换算复用 display_size；缺字段、非对象、非数字一律占位 -，绝不抛出。
+ * @param task_json 单条任务对象的 JSON 文本
+ * @return 人读多行文本（不含结尾换行，末尾带一个换行由调用方输出）
+ */
+std::string format_task_progress(const std::string& task_json);
+
+/**
+ * @brief 单次 GET /api/task 快照的人读排版（--task 用，纯函数）
+ *
+ * 输出快照头（generated_at、运行中模型数、任务数）、运行中模型段与任务列表段；
+ * 任务列表逐条复用 format_task_progress(view.raw_json)，空列表显示「当前无任务」，
+ * 缺字段占位 -，绝不抛出。
+ * @param reply 已解析的 task_reply
+ * @return 人读多行文本（不含结尾换行，由调用方输出）
+ */
+std::string format_task_snapshot(const task_reply& reply);
 
 /**
  * @brief 字段对齐键值块（纯函数，单测覆盖）：键左对齐补空格到定宽，接冒号与值

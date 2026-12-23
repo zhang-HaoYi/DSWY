@@ -100,6 +100,8 @@ if(TARGET mylib_network AND TARGET mylib_communication_git)
         SOURCES test_lingshu_llama_repo.cpp
             ${LINGSHU_MODEL_SCOPE_SRC}
             ${LINGSHU_LLAMA_REPO_SRC}
+            # T2：llama_repo_client 的 [n/m] 构建进度解析落在 task_registry
+            ${LINGSHU_DIR}/src/task/task_registry.cpp
         DEPENDS parser network communication_git debug_test
     )
     target_include_directories(test_lingshu_llama_repo PRIVATE ${LINGSHU_INCLUDE_DIRS})
@@ -382,6 +384,33 @@ else()
 endif()
 
 # ------------------------------------------------------------------------------
+# T2 后端 task 基础设施与 /api/task 测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   task JSON 形状 / 读后不删 / 同指令去重 / 滚动保留 / running_models 现算 /
+#   build 进度解析与字段映射 / 401/405/前缀守卫纯函数
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_debug_test AND TARGET mylib_communication_llama)
+    mylib_add_executable(
+        NAME test_lingshu_task_api
+        SOURCES test_lingshu_task_api.cpp
+            ${LINGSHU_DIR}/src/task/task_registry.cpp
+            ${LINGSHU_RUNTIME_PARAMS_SRC}
+            ${LINGSHU_REGISTRY_SRC}
+            ${LINGSHU_RESOURCE_GATE_SRC}
+            ${LINGSHU_RUN_PLAN_SRC}
+            ${LINGSHU_DIR}/src/resource/external_memory_client.cpp
+            ${LINGSHU_DIR}/src/v1/v1_runtime.cpp
+        DEPENDS parser file id network debug_test communication_llama runtime_device
+    )
+    target_include_directories(test_lingshu_task_api PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    if(WIN32)
+        target_link_libraries(test_lingshu_task_api PRIVATE ws2_32)
+    endif()
+    add_test(NAME test_lingshu_task_api COMMAND test_lingshu_task_api)
+else()
+    message(WARNING "T2 task API 测试依赖目标未齐备，跳过 test_lingshu_task_api 构建")
+endif()
+
+# ------------------------------------------------------------------------------
 # 灵枢测试聚合目标：一键编译本目录全部测试（沿用 test_ai 先例）
 # ------------------------------------------------------------------------------
 add_custom_target(test_ling_shu DEPENDS
@@ -412,6 +441,9 @@ if(TARGET test_lingshu_memory_budget)
 endif()
 if(TARGET test_lingshu_v1_api)
     add_dependencies(test_ling_shu test_lingshu_v1_api)
+endif()
+if(TARGET test_lingshu_task_api)
+    add_dependencies(test_ling_shu test_lingshu_task_api)
 endif()
 
 # ------------------------------------------------------------------------------
@@ -507,4 +539,88 @@ if(TARGET test_lingshu_noui_gate_on)
 endif()
 if(TARGET test_lingshu_fake_llama_fixture)
     add_dependencies(test_ling_shu test_lingshu_fake_llama_fixture)
+endif()
+
+# ------------------------------------------------------------------------------
+# T3 --TUI 终端界面解析测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   test_lingshu_tui  两别名解析进 tui 模式 / 与 --server 及全部业务命令互斥退 2 /
+#                     --port 不随 --TUI / 操作数与未知变体退 2 / 帮助文本列两别名 /
+#                     端口口径复用 launcher_resolve_port
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_debug_test)
+    mylib_add_executable(
+        NAME test_lingshu_tui
+        SOURCES test_lingshu_tui.cpp
+            ${LINGSHU_DIR}/src/cli/cli_parser.cpp
+            ${LINGSHU_DIR}/src/cli/help_text.cpp
+        DEPENDS parser debug_test
+    )
+    target_include_directories(test_lingshu_tui PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_tui COMMAND test_lingshu_tui)
+endif()
+
+# ------------------------------------------------------------------------------
+# T1 每模型运行参数分目录测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   test_lingshu_model_config 两级/一级路径拼装与 README 路径 / 缺目录读默认不写盘 /
+#   写侧建目录 + 默认打底合并 / 键面与非法值拒绝 / 旧 config.json 运行参数键不生效 /
+#   全局键不受影响 / 损坏 params.json 回默认（C10）
+# ------------------------------------------------------------------------------
+mylib_add_executable(
+    NAME test_lingshu_model_config
+    SOURCES test_lingshu_model_config.cpp
+        ${LINGSHU_RUNTIME_PARAMS_SRC}
+    DEPENDS parser debug_test
+)
+target_include_directories(test_lingshu_model_config PRIVATE ${LINGSHU_INCLUDE_DIRS})
+add_test(NAME test_lingshu_model_config COMMAND test_lingshu_model_config)
+
+# 聚合目标补齐（STANDARDS 4.6）：追加依赖，不改上方既有列表行
+if(TARGET test_lingshu_model_config)
+    add_dependencies(test_ling_shu test_lingshu_model_config)
+endif()
+
+# T3 聚合目标补齐（STANDARDS 4.6）：追加依赖，不改上方既有列表行
+if(TARGET test_lingshu_tui)
+    add_dependencies(test_ling_shu test_lingshu_tui)
+endif()
+
+# ------------------------------------------------------------------------------
+# --task 一次性任务列表查询测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   test_lingshu_task_cmd  解析/互斥/帮助优先/规则 12 / running_models 解析容错 /
+#                          format_task_snapshot 多任务/空任务/非法 JSON 展示
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_debug_test AND TARGET mylib_network)
+    mylib_add_executable(
+        NAME test_lingshu_task_cmd
+        SOURCES test_lingshu_task_cmd.cpp
+            ${LINGSHU_FRONTEND_SRC}
+            ${LINGSHU_DIR}/src/cli/help_text.cpp
+            ${LINGSHU_REPLY_FORMAT_SRC}
+        DEPENDS parser network debug_test
+    )
+    target_include_directories(test_lingshu_task_cmd PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_task_cmd COMMAND test_lingshu_task_cmd)
+    add_dependencies(test_ling_shu test_lingshu_task_cmd)
+endif()
+
+# ------------------------------------------------------------------------------
+# T4 五页框架测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   test_lingshu_tui_pages  路由分发表（Ctrl+C/Esc/Tab/数字/Ctrl 语义键/导航键）/
+#                           导航与页枚举映射 / 分栏比例钳制与 bounds / 状态条文本 /
+#                           注册表占位与覆盖还原 / 页面切换状态机 / 整屏绘制烟雾
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_debug_test AND TARGET mylib_ui_terminal)
+    mylib_add_executable(
+        NAME test_lingshu_tui_pages
+        SOURCES test_lingshu_tui_pages.cpp
+            ${LINGSHU_DIR}/src/ui/lingshu_tui_pages.cpp
+        DEPENDS parser ui_terminal debug_test
+    )
+    target_include_directories(test_lingshu_tui_pages PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_tui_pages COMMAND test_lingshu_tui_pages)
+endif()
+
+# T4 聚合目标补齐（STANDARDS 4.6）：追加依赖，不改上方既有列表行
+if(TARGET test_lingshu_tui_pages)
+    add_dependencies(test_ling_shu test_lingshu_tui_pages)
 endif()

@@ -27,6 +27,8 @@ enum class RunMode {
     cmd_install,  ///< #7 --install <名称|llama>
     cmd_show,     ///< #8 --show <名称>
     cmd_run,      ///< --run <名称>：加载已安装模型进交互会话（T7，非后端业务命令）
+    tui,          ///< --TUI / --tui：终端 TUI 角色（T3，探活/拉起后端后进入全屏终端界面）
+    cmd_task,     ///< --task：从后端 GET /api/task 获取一次任务快照并展示即退
 };
 
 /// 启动模式 → 对应的命令行开关（无参返回空串，help 返回 --help）
@@ -43,12 +45,15 @@ inline const char* mode_switch_name(RunMode mode) {
         case RunMode::cmd_install:  return "--install";
         case RunMode::cmd_show:     return "--show";
         case RunMode::cmd_run:      return "--run";
+        case RunMode::tui:          return "--TUI";
+        case RunMode::cmd_task:     return "--task";
     }
     return "";
 }
 
 /// 启动模式 → 后端 /api/command 的 cmd 字段名（仅 #3-#8 有值，其余返回空串）
 /// --run 走前端进程内直连 llama 端口（方案 §4），不经后端业务路由，故返回空串。
+/// --task 直接 GET /api/task 取一次任务快照，不经 POST /api/command，故返回空串。
 inline const char* mode_command_name(RunMode mode) {
     switch (mode) {
         case RunMode::cmd_list:     return "list";
@@ -61,7 +66,8 @@ inline const char* mode_command_name(RunMode mode) {
     }
 }
 
-/// 解析结果：模式 + --port + --update/--force/--noui + 位置操作数
+/// 解析结果：模式 + --port + --update/--force/--noui + 四个后端开关 + 位置操作数
+/// 后端开关是 --install llama 的附加限定：解析期校验互斥，约定 token 透传到后端 do_install。
 struct CliOptions {
     RunMode mode = RunMode::none;   ///< 命令矩阵模式
     int port = 0;                     ///< --port 原值；0 = 未给；只允许随 --server（后端端口）
@@ -71,7 +77,15 @@ struct CliOptions {
     bool no_ui = false;               ///< --noui/--no_ui/--no-ui 三别名的统一映射：仅修饰
                                       ///< 前端启动器的 UI 门（默认 false 保持原有行为）；
                                       ///< 不是启动模式，不参与既有模式互斥矩阵
-    std::vector<std::string> operands;///< 位置操作数：--set 的 k=v 对 / --search 等的名称
+    bool tui = false;                 ///< --TUI/--tui 两别名的统一标志：任一命中即置 true，
+                                      ///< 模式落 RunMode::tui；与 --server/--stop/#3-#8/--run
+                                      ///< 任一并存按参数矛盾退出 2，--port 不随本开关
+    bool backend_cuda = false;        ///< --cuda：强制 CUDA 后端，仅随 --install llama 合法；四者互斥
+    bool backend_rocm = false;        ///< --rocm：强制 ROCm 后端，仅随 --install llama 合法；四者互斥
+    bool backend_vk = false;          ///< --vk：强制 Vulkan 后端，仅随 --install llama 合法；四者互斥
+    bool backend_cpu = false;         ///< --cpu：强制 CPU 后端，仅随 --install llama 合法；四者互斥
+    std::vector<std::string> operands;///< 位置操作数：--set 的 k=v 对 / --search 等的名称；
+                                      ///< --install llama 的 --update 与后端开关以约定 token 追加末尾
 };
 
 /// 解析包装：ok=false 时 message 为错误说明、exit_code 为 2（参数类错误）

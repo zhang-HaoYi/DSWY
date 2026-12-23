@@ -21,6 +21,7 @@
 
 #include "commands/runtime_params.h"
 #include "config/lingshu_config.h"
+#include "config/model_config.h"
 #include "config/path_text.h"
 
 namespace fs = std::filesystem;
@@ -114,7 +115,7 @@ DEBUG_TEST(lingshu_runtime_params, unknown_runtime_key_rejected) {
     DEBUG_EXPECT_TRUE(error.find("n_gpu_layers") != std::string::npos);
 }
 
-// 九个运行参数键可写可读回（--set 落盘口径 + load_runtime_params 展示源）
+// 九个运行参数键可写可读回（T1：--set model= 落盘 params.json + 展示源）
 DEBUG_TEST(lingshu_runtime_params, runtime_keys_roundtrip) {
     const fs::path dir = make_param_test_dir();
     const std::vector<std::pair<std::string, std::string>> kvs = {
@@ -125,14 +126,15 @@ DEBUG_TEST(lingshu_runtime_params, runtime_keys_roundtrip) {
         {"cil_max_history", "3"},
     };
     std::string error;
-    DEBUG_EXPECT_TRUE(lingshu::write_config_pairs(dir, kvs, error));
+    DEBUG_EXPECT_TRUE(
+        lingshu::write_model_params(dir, "Qwen/Qwen2.5-7B-Instruct", kvs, error));
 
-    const lingshu::LingshuConfig cfg = lingshu::load_config(dir);
-    DEBUG_EXPECT_EQ(cfg.port, 8765);
-    DEBUG_EXPECT_TRUE(cfg.warnings.empty());
+    // config.json 未被触碰（运行参数键已改道 params.json）
+    DEBUG_EXPECT_TRUE(!fs::exists(lingshu::config_file_path(dir)));
 
     std::vector<std::string> warnings;
-    const auto params = lingshu::load_runtime_params(dir, warnings);
+    const auto params =
+        lingshu::load_runtime_params(dir, "Qwen/Qwen2.5-7B-Instruct", warnings);
     DEBUG_EXPECT_TRUE(warnings.empty());
     DEBUG_EXPECT_EQ(params.at("context_length"), std::string("8192"));
     DEBUG_EXPECT_EQ(params.at("gpu_layers"), std::string("12"));
@@ -145,33 +147,55 @@ DEBUG_TEST(lingshu_runtime_params, runtime_keys_roundtrip) {
     DEBUG_EXPECT_EQ(params.at("cil_max_history"), std::string("3"));
 }
 
-// 损坏 JSON 的 parse 异常路径：load_runtime_params 走缺省且记 warning，不崩
+// 损坏 JSON 的 parse 异常路径：params.json 损坏时走缺省且记 warning，不崩（C10）
 DEBUG_TEST(lingshu_runtime_params, corrupted_json_falls_back_to_defaults) {
     const fs::path dir = make_param_test_dir();
-    write_text(lingshu::config_file_path(dir), "{not valid json");
+    std::error_code ec;
+    fs::create_directories(lingshu::model_params_dir(dir, "my-local-model"), ec);
+    write_text(lingshu::model_params_file(dir, "my-local-model"), "{not valid json");
 
     std::vector<std::string> warnings;
-    const auto params = lingshu::load_runtime_params(dir, warnings);
+    const auto params = lingshu::load_runtime_params(dir, "my-local-model", warnings);
     DEBUG_EXPECT_FALSE(warnings.empty());
     DEBUG_EXPECT_EQ(params.at("context_length"), std::string("4096"));
     DEBUG_EXPECT_EQ(params.at("gpu_layers"), std::string("-1"));
     DEBUG_EXPECT_EQ(params.at("kv_cache_type"), std::string("f16"));
 }
 
-// 非法形态在 config 层被拒（数值键非整数、开关键越界、字符串键空）
+// 非法形态在写入层被拒（T1：params.json 写入复用 config 层校验口径）
 DEBUG_TEST(lingshu_runtime_params, invalid_value_rejected) {
     const fs::path dir = make_param_test_dir();
     std::string error;
-    DEBUG_EXPECT_FALSE(lingshu::write_config_pairs(dir, {{"context_length", "-1"}}, error));
-    DEBUG_EXPECT_FALSE(lingshu::write_config_pairs(dir, {{"gpu_layers", "-2"}}, error));
-    DEBUG_EXPECT_FALSE(lingshu::write_config_pairs(dir, {{"mlock", "2"}}, error));
-    DEBUG_EXPECT_FALSE(lingshu::write_config_pairs(dir, {{"n_batch", "abc"}}, error));
-    DEBUG_EXPECT_FALSE(lingshu::write_config_pairs(dir, {{"kv_cache_type", ""}}, error));
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"context_length", "-1"}}, error));
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"gpu_layers", "-2"}}, error));
+    DEBUG_EXPECT_FALSE(
+        lingshu::write_model_params(dir, "my-local-model", {{"mlock", "2"}}, error));
+    DEBUG_EXPECT_FALSE(
+        lingshu::write_model_params(dir, "my-local-model", {{"n_batch", "abc"}}, error));
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"kv_cache_type", ""}}, error));
     // T10b：cil_max_history 0/负/非数字被拒，正数被接受
-    DEBUG_EXPECT_FALSE(lingshu::write_config_pairs(dir, {{"cil_max_history", "0"}}, error));
-    DEBUG_EXPECT_FALSE(lingshu::write_config_pairs(dir, {{"cil_max_history", "-1"}}, error));
-    DEBUG_EXPECT_FALSE(lingshu::write_config_pairs(dir, {{"cil_max_history", "abc"}}, error));
-    DEBUG_EXPECT_TRUE(lingshu::write_config_pairs(dir, {{"cil_max_history", "2"}}, error));
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"cil_max_history", "0"}}, error));
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"cil_max_history", "-1"}}, error));
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"cil_max_history", "abc"}}, error));
+    DEBUG_EXPECT_TRUE(lingshu::write_model_params(
+        dir, "my-local-model", {{"cil_max_history", "2"}}, error));
+    // 键面外键（port 属全局键）被拒且不写进已存在的 params.json
+    DEBUG_EXPECT_FALSE(lingshu::write_model_params(
+        dir, "my-local-model", {{"port", "9000"}}, error));
+    DEBUG_EXPECT_TRUE(error.find("params.json") != std::string::npos);
+    {
+        std::ifstream in(lingshu::model_params_file(dir, "my-local-model"),
+                         std::ios::binary);
+        const std::string content((std::istreambuf_iterator<char>(in)),
+                                  std::istreambuf_iterator<char>());
+        DEBUG_EXPECT_TRUE(content.find("\"port\"") == std::string::npos);
+    }
 }
 
 // T10b：有效上下文 token 推导三条路径 + 字符预算/轮数上限纯函数

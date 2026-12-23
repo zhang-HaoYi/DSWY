@@ -17,8 +17,13 @@
  */
 #pragma once
 
+#include <cstddef>
+#include <filesystem>
 #include <string>
 #include <vector>
+
+#include "model_scope/http_fetch.h"
+#include "task/task_registry.h"
 
 namespace lingshu {
 
@@ -115,6 +120,22 @@ public:
     /// 路径段百分号编码（保留斜杠；下载 URL 与查询参数拼接用）
     static std::string encode_path_segment(const std::string& segment);
 
+    /**
+     * @brief 单文件下载并透传字节进度回调（http_fetch 三层策略入口）
+     * @param url 文件下载 URL
+     * @param save_path 最终落盘路径
+     * @param expected_sha256_hex 期望哈希（空 = 不验）
+     * @param stats 取回统计（重定向次数、分帧标志、落盘字节、哈希复核标志）
+     * @param error 失败时写入人读原因
+     * @param on_progress 可选字节进度回调（默认空，既有调用不变）
+     * @return true 下载完整且哈希复核通过
+     */
+    static bool download_to_file(const std::string& url,
+                                 const std::filesystem::path& save_path,
+                                 const std::string& expected_sha256_hex,
+                                 FetchStats& stats, std::string& error,
+                                 const DownloadBytesFn& on_progress = {});
+
 private:
     int read_timeout_ms_;  ///< 请求读取超时（毫秒）
 
@@ -145,5 +166,18 @@ std::vector<RepoFile> filter_install_files(const std::vector<RepoFile>& files,
 
 /// 解析详情响应（Data 下的核心字段）；非 200 或结构非法返回 false
 bool parse_detail_response(const std::string& text, RemoteDetail& out);
+
+/**
+ * @brief 按安装清单与当前文件进度汇总一条 task.download 快照（resolve|fetch|verify）
+ *
+ * bytes_total 取 RepoFile.size 汇总（全为 0 或空清单记 -1）；
+ * bytes_received 为 completed_bytes 与当前文件已收字节之和（当前未知传 -1）；
+ * 总量未知或已收未知时 percent=-1，否则按 0..100 钳制；files_done 在 0..files_total 内钳制。
+ */
+task::DownloadProgress make_model_download_progress(
+    const std::string& repo_id, const std::string& phase,
+    const std::vector<RepoFile>& files, long long files_done,
+    long long completed_bytes, const std::string& current_file,
+    long long current_bytes_received, int redirects, bool hash_verified);
 
 } // namespace lingshu

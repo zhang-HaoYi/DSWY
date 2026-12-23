@@ -139,6 +139,50 @@ bool wait_until_ready(uint16_t port, int attempts, int interval_ms, std::string&
     return false;
 }
 
+bool forward_task(uint16_t port, const std::string& token, task_reply& reply,
+                  int& http_status, std::string& error, int read_timeout_ms) {
+    http_status = 0;
+    reply = task_reply();
+    try {
+        if (!network::init()) {
+            error = "网络子系统初始化失败";
+            return false;
+        }
+        network::api::http_client_config config;
+        config.base_url = "http://127.0.0.1:" + std::to_string(port);
+        config.connect_timeout_ms = 2000;
+        const int safe_timeout = (read_timeout_ms >= 2000 && read_timeout_ms <= 10000)
+                                     ? read_timeout_ms : 5000;
+        config.read_timeout_ms = static_cast<uint32_t>(safe_timeout);
+        config.follow_redirects = false;
+        network::api::http_client client(config);
+
+        network::http::request req;
+        req.set_method(network::http::method::get);
+        req.set_url(build_task_url(port));
+        // 令牌原样设置（与 forward_command 同口径：不编码、不加校验）
+        req.headers["Authorization"] = "Bearer " + token;
+
+        const network::http::response resp = client.send(req);
+        http_status = static_cast<int>(resp.status_code);
+        if (resp.status_code == 0) {
+            error = "任务查询后端不可达（无响应）";
+            return false;
+        }
+        reply = parse_task_reply(response_payload(resp));
+        if (!reply.valid) {
+            error = "任务查询响应不是约定的 JSON 协议体";
+        }
+        return true;
+    } catch (const std::exception& e) {
+        error = std::string("任务查询异常：") + e.what();
+        return false;
+    } catch (...) {
+        error = "任务查询异常（未知）";
+        return false;
+    }
+}
+
 bool forward_command(uint16_t port, const std::string& token, const std::string& cmd,
                      const std::vector<std::string>& args, command_reply& reply,
                      int& http_status, std::string& error) {

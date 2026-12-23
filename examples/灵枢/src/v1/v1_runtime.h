@@ -59,6 +59,17 @@ struct LoadedModel {
     std::chrono::steady_clock::time_point last_access{};
 };
 
+/// 运行模型现算视图（T2：GET /api/task 的 running_models；只来自 loaded_，不缓存、不合并 ModelCache）
+struct LiveModel {
+    std::string model_name;      ///< 模型名
+    std::string state = "running";  ///< 已加载即为运行中
+    int port = 0;                ///< llama 端口
+    int pid = 0;                 ///< 进程 PID（测试桩为 0）
+    std::string run_token;       ///< 会话任务 token
+    std::string last_access_at;  ///< 最近访问时刻（ISO 8601 UTC）
+    double idle_seconds = -1;    ///< 距最近访问秒数（现算）
+};
+
 /**
  * @brief v1 运行时（单实例，线程安全）
  */
@@ -103,6 +114,9 @@ public:
 
     /// 已加载模型名列表（GET /v1/models 复用；含 ModelCache 清单）
     std::vector<std::string> list_loaded_models() const;
+
+    /// 运行模型现算视图（GET /api/task 用；只含 loaded_，每次调用现算 idle，不缓存）
+    std::vector<LiveModel> list_live_models() const;
 
     /**
      * @brief 测试桩：注入一个已加载模型到指定端口（不拉起真实 llama-server）

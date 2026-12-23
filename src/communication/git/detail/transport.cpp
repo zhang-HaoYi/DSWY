@@ -7,6 +7,7 @@
 #include "communication/process_pipe.hpp"
 
 #include <chrono>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -133,13 +134,29 @@ GitResult<void> normalize(const std::string& operation, const ExecResult& value)
 }
 
 // ============================================================================
-// ProcessRunner
+// CommandRunner / ProcessRunner
 // ============================================================================
 
+GitResult<ExecResult> CommandRunner::run_with_progress(const std::string& executable,
+                                                       const std::vector<std::string>& argv,
+                                                       int timeout_ms,
+                                                       std::size_t max_output_bytes,
+                                                       const GitProgressFn&) {
+    return run(executable, argv, timeout_ms, max_output_bytes);
+}
+
 GitResult<ExecResult> ProcessRunner::run(const std::string& executable,
-                                            const std::vector<std::string>& argv,
-                                            int timeout_ms,
-                                            std::size_t max_output_bytes) {
+                                             const std::vector<std::string>& argv,
+                                             int timeout_ms,
+                                             std::size_t max_output_bytes) {
+    return run_with_progress(executable, argv, timeout_ms, max_output_bytes, {});
+}
+
+GitResult<ExecResult> ProcessRunner::run_with_progress(const std::string& executable,
+                                                       const std::vector<std::string>& argv,
+                                                       int timeout_ms,
+                                                       std::size_t max_output_bytes,
+                                                       const GitProgressFn& on_progress) {
     if (executable.empty()) {
         return GitResult<ExecResult>::failure(GitError::invalid_argument,
                                                 "可执行文件路径为空");
@@ -153,6 +170,26 @@ GitResult<ExecResult> ProcessRunner::run(const std::string& executable,
 
     comm::ProcessPipe pipe(executable, argv);
     pipe.set_max_buffer_size(max_output);
+
+    // 进度回调挂到管道读线程：stdout/stderr 均按到达块直接上报，
+    // 不受输出缓冲上限截断与清理的影响；回调异常不得穿透读线程。
+    std::mutex progress_mutex;
+    auto emit_progress = [&](const std::string& chunk) {
+        if (!on_progress || chunk.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(progress_mutex);
+        try {
+            on_progress(chunk);
+        } catch (...) {
+            // 忽略回调异常，保证进程管道读线程继续排空输出
+        }
+    };
+    if (on_progress) {
+        pipe.set_output_callback(emit_progress);
+        pipe.set_error_callback(emit_progress);
+    }
+
     auto started = pipe.start();
     if (!started.ok()) {
         return GitResult<ExecResult>::failure(GitError::process_start_failed,

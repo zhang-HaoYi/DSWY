@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <utility>
 
+#include "roles/frontend_protocol.h"
+
 namespace lingshu {
 namespace {
 
@@ -101,6 +103,53 @@ void append_kv(std::vector<std::pair<std::string, std::string>>& lines,
     lines.emplace_back(label, value);
 }
 
+/// 阶段文案映射（只按协议 phase 字段展示，不含业务判断）
+std::string phase_display(const std::string& phase) {
+    if (phase.empty()) {
+        return k_placeholder;
+    }
+    if (phase == "clone") return "克隆仓库";
+    if (phase == "pull") return "拉取源码";
+    if (phase == "resolve") return "解析模型";
+    if (phase == "fetch") return "下载模型文件";
+    if (phase == "verify") return "校验文件";
+    if (phase == "configure") return "配置编译";
+    if (phase == "build") return "编译";
+    if (phase == "done") return "完成";
+    return phase;
+}
+
+/// 任务状态文案映射（展示映射）
+std::string state_display(const std::string& state) {
+    if (state.empty()) {
+        return k_placeholder;
+    }
+    if (state == "queued") return "排队中";
+    if (state == "running") return "进行中";
+    if (state == "succeeded") return "完成";
+    if (state == "failed") return "失败";
+    if (state == "canceled") return "已取消";
+    return state;
+}
+
+/// 数字比值展示（done/total）；未知或非数字占位
+std::string ratio_display(const json_value& done, const json_value& total) {
+    if (!done.is_number() || !total.is_number()) {
+        return k_placeholder;
+    }
+    const long long done_value = static_cast<long long>(done.as_number());
+    const long long total_value = static_cast<long long>(total.as_number());
+    if (done_value < 0 || total_value < 0) {
+        return k_placeholder;
+    }
+    return std::to_string(done_value) + "/" + std::to_string(total_value);
+}
+
+/// 百分比展示（-1 表示未知，占位）
+std::string percent_display(long long percent) {
+    return percent < 0 ? std::string(k_placeholder) : std::to_string(percent) + "%";
+}
+
 /// --list：表头 + 逐行（模型名、类型/来源列）
 std::string format_list(const json_value& data) {
     std::string out;
@@ -169,17 +218,24 @@ std::string format_show(const json_value& data) {
     }
     out += format_key_value_lines(lines);
 
-    // T4 默认参数两段：全局运行参数现值 + 该模型固定内参（缺字段占位）
-    out += "\n全局运行参数：\n";
-    const json_value& globals = field_of(data, "global_runtime_params");
+    // T1 模型运行参数两段：该模型 params.json 现值 + 该模型固定内参（缺字段占位）
+    out += "\n模型运行参数：\n";
+    const json_value& model_params = field_of(data, "model_runtime_params");
     std::vector<std::pair<std::string, std::string>> param_lines;
-    if (globals.is_object()) {
+    if (model_params.is_object()) {
         const char* const keys[] = {"context_length", "gpu_layers", "thread_count", "n_batch",
                                     "mlock", "offload_kv_to_gpu", "flash_attn", "kv_cache_type",
                                     "cil_max_history"};
         for (const char* key : keys) {
-            append_kv(param_lines, key, display_value(field_of(globals, key)));
+            append_kv(param_lines, key, display_value(field_of(model_params, key)));
         }
+    }
+    // 参数来源：file = 该模型 params.json；defaults = 目录或文件缺失（内置默认）
+    const json_value& params_source = field_of(data, "model_params_source");
+    if (params_source.is_string()) {
+        append_kv(param_lines, "来源",
+                  params_source.as_string() == "file" ? "params.json"
+                                                      : "内置默认（未写入）");
     }
     out += param_lines.empty() ? std::string("  （无）\n") : format_key_value_lines(param_lines);
 
@@ -206,6 +262,11 @@ std::string format_set(const json_value& data) {
     std::vector<std::pair<std::string, std::string>> lines;
     append_kv(lines, "写入项", display_value(field_of(data, "written")));
     append_kv(lines, "配置文件", display_value(field_of(data, "config")));
+    // T1：带 model= 的运行参数键另有 params.json 落盘路径（纯全局键写不显示）
+    const json_value& params_file = field_of(data, "params_file");
+    if (params_file.is_string() && !params_file.as_string().empty()) {
+        append_kv(lines, "参数文件", display_value(params_file));
+    }
     out += format_key_value_lines(lines);
     return out;
 }
@@ -323,6 +384,112 @@ std::string format_key_value_lines(
 
 std::string json_value_display(const json_value& value) {
     return display_value(value);
+}
+
+std::string format_task_progress(const std::string& task_json) {
+    json_value task;
+    try {
+        task = json_value::parse(task_json);
+    } catch (...) {
+        task = json_value();
+    }
+    std::vector<std::pair<std::string, std::string>> lines;
+    if (!task.is_object()) {
+        append_kv(lines, "任务", k_placeholder);
+        append_kv(lines, "状态", k_placeholder);
+        append_kv(lines, "阶段", k_placeholder);
+        append_kv(lines, "进度", k_placeholder);
+        return "任务进度：\n" + format_key_value_lines(lines);
+    }
+
+    append_kv(lines, "任务", display_value(field_of(task, "task_id")));
+    append_kv(lines, "目标", display_value(field_of(task, "target")));
+    append_kv(lines, "状态", state_display(detail::task_str(task, "state")));
+
+    const json_value& download = field_of(task, "download");
+    const task_download_progress progress = parse_download_progress(download);
+    append_kv(lines, "阶段", phase_display(progress.phase));
+    append_kv(lines, "进度", percent_display(download_percent(progress)));
+    if (progress.present) {
+        append_kv(lines, "文件", ratio_display(field_of(download, "files_done"),
+                                               field_of(download, "files_total")));
+        append_kv(lines, "字节", display_size(field_of(download, "bytes_received")) +
+                                 " / " + display_size(field_of(download, "bytes_total")));
+        if (!progress.current_file.empty()) {
+            append_kv(lines, "当前文件", progress.current_file);
+        }
+    }
+
+    const json_value& build = field_of(task, "build");
+    const task_build_progress build_progress = parse_build_progress(build);
+    if (build_progress.present) {
+        append_kv(lines, "编译阶段", phase_display(build_progress.phase));
+        append_kv(lines, "编译进度", percent_display(build_progress.percent));
+        append_kv(lines, "编译步数", ratio_display(field_of(build, "step"),
+                                                   field_of(build, "step_total")));
+        if (!build_progress.last_line.empty()) {
+            append_kv(lines, "编译末行", build_progress.last_line);
+        }
+    }
+    return "任务进度：\n" + format_key_value_lines(lines);
+}
+
+/// 正数展示（端口/PID/非负计数），缺失或非法显示占位
+std::string positive_display(long long value) {
+    return value > 0 ? std::to_string(value) : std::string(k_placeholder);
+}
+
+/// 空闲秒数展示（保留 1 位小数），负值为未知
+std::string idle_display(double seconds) {
+    if (seconds < 0) {
+        return k_placeholder;
+    }
+    char buf[32] = {0};
+    std::snprintf(buf, sizeof(buf), "%.1f", seconds);
+    return buf;
+}
+
+/// 运行中模型段（纯展示映射，不显示 run_token）
+std::string format_running_models(const std::vector<live_model_view>& models) {
+    std::string out = "运行中模型：\n";
+    if (models.empty()) {
+        out += "  （无）\n";
+        return out;
+    }
+    for (std::size_t i = 0; i < models.size(); ++i) {
+        const live_model_view& view = models[i];
+        out += "  模型 " + std::to_string(i + 1) + "：\n";
+        std::vector<std::pair<std::string, std::string>> lines;
+        append_kv(lines, "模型", view.model.empty() ? k_placeholder : view.model);
+        append_kv(lines, "状态", view.state.empty() ? k_placeholder : view.state);
+        append_kv(lines, "端口", positive_display(view.port));
+        append_kv(lines, "PID", positive_display(view.pid));
+        append_kv(lines, "最近访问",
+                  view.last_access_at.empty() ? k_placeholder : view.last_access_at);
+        append_kv(lines, "空闲秒数", idle_display(view.idle_seconds));
+        out += format_key_value_lines(lines);
+    }
+    return out;
+}
+
+std::string format_task_snapshot(const task_reply& reply) {
+    std::vector<std::pair<std::string, std::string>> head;
+    append_kv(head, "快照时间", reply.generated_at.empty() ? k_placeholder : reply.generated_at);
+    append_kv(head, "运行中模型数", std::to_string(reply.running_models.size()));
+    append_kv(head, "任务数", std::to_string(reply.tasks.size()));
+
+    std::string out = "任务快照：\n" + format_key_value_lines(head);
+    out += "\n" + format_running_models(reply.running_models);
+    out += "\n任务列表：\n";
+    if (reply.tasks.empty()) {
+        out += "  当前无任务\n";
+        return out;
+    }
+    for (std::size_t i = 0; i < reply.tasks.size(); ++i) {
+        out += format_task_progress(reply.tasks[i].raw_json);
+        out += "\n";
+    }
+    return out;
 }
 
 std::string format_command_data(const std::string& cmd, const std::string& data_text) {

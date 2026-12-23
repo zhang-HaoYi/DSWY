@@ -7,6 +7,8 @@
  *   --server   -> run_server（后端常驻，T4 填充 HTTP 与 ctl）
  *   #3-#8      -> run_business_command（业务命令转发，T7 填充）
  *   --run      -> run_session（本地运行会话：复用/拉起后端 + v1 流式交互）
+ *   --TUI/--tui -> run_tui（终端 TUI：探活/拉起后端 + 全屏终端界面，T3）
+ *   --task     -> run_task_query（单次 GET /api/task 任务快照，不轮询/不拉起后端）
  *   --help     -> print_help（静态帮助，前端本地输出）
  * 互斥规则与退出码在 cli_parser 判定，本文件只做分发，不含业务逻辑（约束 C1）。
  *
@@ -42,6 +44,7 @@
 #include "roles/role_run.h"
 #include "roles/role_server.h"
 #include "roles/role_stop.h"
+#include "roles/role_tui.h"
 
 namespace {
 
@@ -103,9 +106,13 @@ int lingshu_main(int argc, char* argv[]) {
     // 角色分发（方案 0.1）。UI 分支只可能落在「无参」这一条路上：
     // 带命令（#3-#8）与 --server 启动一律不进 UI；LINGSHU_BUILD_UI=OFF 时
     // run_launcher 内部的 UI 编译分支不存在。
+    // TUI 分支（--TUI/--tui）走独立的 RunMode::tui，不受 LINGSHU_BUILD_UI 管辖：
+    // 探活/拉起后端后进全屏终端 TUI，与上面的无参 UI 分支互不相干。
     switch (opts.mode) {
         case RunMode::none:
             return lingshu::run_launcher(opts);
+        case RunMode::tui:
+            return lingshu::run_tui(opts);
         case RunMode::server:
             return lingshu::run_server(opts);
         case RunMode::cmd_stop:
@@ -115,6 +122,9 @@ int lingshu_main(int argc, char* argv[]) {
             // /lingshu/v1/chat/completions 读流），绝不落到 run_business_command
             // （那会 POST /api/command「run」，违 C1）
             return lingshu::run_session(opts);
+        case RunMode::cmd_task:
+            // 单次 GET /api/task 取任务快照，不轮询、不拉起后端
+            return lingshu::run_task_query(opts);
         default:
             return lingshu::run_business_command(opts);
     }

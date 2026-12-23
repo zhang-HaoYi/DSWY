@@ -14,4 +14,8 @@ namespace lingshu {
 /// opts.mode 为解析好的命令模式，opts.operands 为该命令的操作数
 int run_business_command(const CliOptions& opts);
 
+/// 执行 --task 任务查询：单次 GET /api/task，解析后展示运行中模型与任务列表即退。
+/// 不轮询、不拉起后端；后端不可达或协议错退 3，业务码透传（约束 C1/C2）。
+int run_task_query(const CliOptions& opts);
+
 } // namespace lingshu

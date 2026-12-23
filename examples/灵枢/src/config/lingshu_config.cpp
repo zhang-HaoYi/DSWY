@@ -27,10 +27,13 @@ namespace {
 /// T3 外部内存调控键：external_memory_control / external_memory_base_url /
 /// external_memory_timeout_ms / external_callback_token 写入走通用校验（见 validate_external_value）
 const char* const k_config_keys[] = {
-    "port", "models_dir",
+    "port", "models_dir", "llama_backend",
     "external_memory_control", "external_memory_base_url",
     "external_memory_timeout_ms", "external_callback_token",
 };
+
+/// T3 llama 后端键的合法取值（活动后端；auto 表示自动探测本机加速栈）
+const char* const k_llama_backend_values[] = {"auto", "cuda", "rocm", "vk", "cpu"};
 
 /// T5 v1 API 键的静态键表（--show / 校验共用，与运行参数键面分离）
 const char* const k_v1_config_keys[] = {
@@ -48,16 +51,6 @@ const char* const k_external_config_keys[] = {
 const char* const k_budget_config_keys[] = {
     "kv_cache_budget_bytes", "context_budget_tokens",
 };
-
-/// T4 资源预算键判定（与外部键同构，避免多处硬编码）
-bool is_budget_config_key(const std::string& key) {
-    for (const char* allowed : k_budget_config_keys) {
-        if (key == allowed) {
-            return true;
-        }
-    }
-    return false;
-}
 
 /// T4 资源预算键形态校验：正整数（0 不写入，代表「不设限」由缺省表达）
 /// 大值口径：kv_cache_budget_bytes 允许 > 2GiB，必须用 long long 而非 int 判界
@@ -81,6 +74,22 @@ bool validate_budget_value(const std::string& key, const std::string& text,
     return true;
 }
 
+/// T3 llama_backend 键判定（与 validate_config_value / 写入形态校验共用）
+bool is_llama_backend_key(const std::string& key) {
+    return key == "llama_backend";
+}
+
+/// T3 llama_backend 形态校验：仅接受 auto|cuda|rocm|vk|cpu 五个字面量
+bool validate_llama_backend_value(const std::string& text, std::string& error) {
+    for (const char* allowed : k_llama_backend_values) {
+        if (text == allowed) {
+            return true;
+        }
+    }
+    error = "llama_backend 值须为 auto|cuda|rocm|vk|cpu 之一（收到 " + text + "）";
+    return false;
+}
+
 /// 归一化 k=v 的键名：models 别名改写为 models_dir，其余原样（T9 裁定）
 std::string normalize_config_key(const std::string& key) {
     if (key == "models") {
@@ -99,32 +108,35 @@ bool is_v1_config_key(const std::string& key) {
     return false;
 }
 
-/// 键是否在写入白名单内（归一化后判定；运行参数键与预算键走独立键面）
+/// 键是否在写入白名单内（归一化后判定）
+/// T1：运行参数键与资源预算键不再进 config.json 白名单，它们按模型落 params.json
 bool is_writable_key(const std::string& key) {
     for (const char* allowed : k_config_keys) {
         if (key == allowed) {
             return true;
         }
     }
-    return is_runtime_param_key(key) || is_budget_config_key(key) ||
-           is_v1_config_key(key);
+    return is_v1_config_key(key);
 }
 
-/// 合法键列表（错误文案用，含全部运行参数键与预算键）
+/// 模型参数键的改道提示（T1 分目录迁移，报错文案共用）
+std::string model_key_redirect_text(const std::string& key) {
+    return "运行参数/预算键 " + key +
+           " 已按模型存放：请带 model=<模型名> 写入 config/model/<模型>/params.json"
+           "（全局键可直接写 config.json）";
+}
+
+/// 合法键列表（错误文案用，只列 config.json 的 10 个可写键；
+/// 模型参数 11 键不在本列表，改由后缀的 model= 改道提示表达）
 std::string allowed_keys_text() {
-    std::string text = "port、models_dir";
-    for (const auto& entry : runtime_param_defaults()) {
-        text += "、" + entry.first;
-    }
+    std::string text = "port、models_dir、llama_backend";
     for (const char* key : k_external_config_keys) {
-        text += "、" + std::string(key);
-    }
-    for (const char* key : k_budget_config_keys) {
         text += "、" + std::string(key);
     }
     for (const char* key : k_v1_config_keys) {
         text += "、" + std::string(key);
     }
+    text += "；运行参数/预算键（context_length 等 11 键）须带 model= 写入 config/model/<模型>/params.json";
     return text;
 }
 
@@ -199,6 +211,10 @@ bool validate_v1_value(const std::string& key, const std::string& text,
 /// 运行参数键的形态校验：数值键受范围约束，布尔键限 0/1，字符串键非空
 bool validate_runtime_value(const std::string& key, const std::string& text,
                             std::string& error) {
+    // T3 llama 后端键走独立校验（五值枚举）
+    if (is_llama_backend_key(key)) {
+        return validate_llama_backend_value(text, error);
+    }
     // T3 外部内存调控键走独立校验（布尔/超时/字符串）
     if (is_external_config_key(key)) {
         return validate_external_value(key, text, error);
@@ -255,7 +271,30 @@ fs::path resolve_under(const fs::path& dir, const std::string& value) {
     return p.is_absolute() ? p : dir / p;
 }
 
-/// 一次性读入文本文件（失败返回 false，error 给原因）
+/// 解析 JSON 文本（失败返回 null 值，不抛出；C10 兜底口径）
+parser::json::json_value parse_json_or_null(const std::string& text) {
+    try {
+        return parser::json::json_value::parse(text);
+    } catch (...) {
+        return parser::json::json_value();
+    }
+}
+
+} // namespace
+
+fs::path config_file_path(const fs::path& exe_dir) {
+    return exe_dir / "config.json";
+}
+
+bool is_budget_config_key(const std::string& key) {
+    for (const char* allowed : k_budget_config_keys) {
+        if (key == allowed) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool read_text_file(const fs::path& path, std::string& out, std::string& error) {
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) {
@@ -272,18 +311,14 @@ bool read_text_file(const fs::path& path, std::string& out, std::string& error) 
     return true;
 }
 
-/// 解析 JSON 文本（失败返回 null 值，不抛出；C10 兜底口径）
-parser::json::json_value parse_json_or_null(const std::string& text) {
-    try {
-        return parser::json::json_value::parse(text);
-    } catch (...) {
-        return parser::json::json_value();
-    }
+bool validate_config_value(const std::string& key, const std::string& text,
+                           std::string& error) {
+    // 统一走运行参数校验口径（其内部按外部键 / 预算键 / v1 键分流）
+    return validate_runtime_value(key, text, error);
 }
 
-/// 原子写：临时文件 + rename 覆盖（读者不见半截文件；共用生成与写入两条路径）
-bool atomic_write_config(const fs::path& path, const std::string& serialized,
-                         std::string& error) {
+bool atomic_write_text_file(const fs::path& path, const std::string& serialized,
+                            std::string& error) {
     const fs::path tmp = path.string() + ".tmp";
     std::error_code ec;
     {
@@ -316,12 +351,6 @@ bool atomic_write_config(const fs::path& path, const std::string& serialized,
         }
     }
     return true;
-}
-
-} // namespace
-
-fs::path config_file_path(const fs::path& exe_dir) {
-    return exe_dir / "config.json";
 }
 
 std::vector<std::string> external_config_keys() {
@@ -422,6 +451,24 @@ LingshuConfig load_config(const fs::path& exe_dir) {
         }
     }
 
+    // ---- T3 llama_backend：auto|cuda|rocm|vk|cpu，非法值回 auto 并告警 ----
+    {
+        const auto& backend_v = root["llama_backend"];
+        if (!backend_v.is_null()) {
+            if (backend_v.is_string()) {
+                std::string value_error;
+                if (validate_llama_backend_value(backend_v.as_string(), value_error)) {
+                    cfg.llama_backend = backend_v.as_string();
+                } else {
+                    cfg.warnings.emplace_back("config.json 字段 llama_backend 值非法（" +
+                                              backend_v.as_string() + "），使用默认 auto");
+                }
+            } else {
+                cfg.warnings.emplace_back("config.json 字段 llama_backend 类型错误（应为 string），使用默认 auto");
+            }
+        }
+    }
+
     // ---- T3 外部内存调控键：类型错误回默认并告警（校验口径与写入侧一致）----
     {
         const auto& control_v = root["external_memory_control"];
@@ -474,10 +521,16 @@ LingshuConfig load_config(const fs::path& exe_dir) {
         }
     }
 
-    // ---- T4 资源预算键：正整数字面量，大值须走 long long（int 会在 > 2GiB 截断）----
+    // ---- T4 资源预算键（T1 起 config.json 侧只作 server 端全局兜底，写入已改道 params.json）：
+    // 正整数字面量，大值须走 long long（int 会在 > 2GiB 截断）----
     {
         const auto& kv_budget_v = root["kv_cache_budget_bytes"];
         if (!kv_budget_v.is_null()) {
+            // T1 裁定：存量预算键降级为全局兜底，仍读入本结构（v1 拉起缺
+            // 模型参数文件时用），但已不是按模型取值的主来源，故记告警指路
+            cfg.warnings.emplace_back(
+                "config.json 预算键 kv_cache_budget_bytes 已降级为全局兜底，"
+                "按模型写入 config/model/<模型>/params.json");
             if (kv_budget_v.is_number()) {
                 const double raw = kv_budget_v.as_number();
                 if (raw >= 0.0) {
@@ -491,6 +544,9 @@ LingshuConfig load_config(const fs::path& exe_dir) {
         }
         const auto& ctx_budget_v = root["context_budget_tokens"];
         if (!ctx_budget_v.is_null()) {
+            cfg.warnings.emplace_back(
+                "config.json 预算键 context_budget_tokens 已降级为全局兜底，"
+                "按模型写入 config/model/<模型>/params.json");
             if (ctx_budget_v.is_number()) {
                 const double raw = ctx_budget_v.as_number();
                 if (raw >= 0.0 && raw <= 1048576.0) {
@@ -578,8 +634,16 @@ LingshuConfig load_config(const fs::path& exe_dir) {
 
     // ---- 未知键：忽略并告警（扩展位，读取侧不报错；models/models_dir、外部键、预算键、v1 键已消费）----
     for (const auto& entry : root.as_object()) {
+        if (is_runtime_param_key(entry.first)) {
+            // T1 分目录迁移（C4 裁定）：历史运行参数键不迁移、不读取，
+            // 一律不作为参数来源，只记告警提示新位置
+            cfg.warnings.emplace_back(
+                "config.json 运行参数键 " + entry.first +
+                " 已迁至 config/model/<模型>/params.json，本键不再生效");
+            continue;
+        }
         if (entry.first != "port" && entry.first != "models" &&
-            entry.first != "models_dir" && !is_runtime_param_key(entry.first) &&
+            entry.first != "models_dir" && !is_llama_backend_key(entry.first) &&
             !is_external_config_key(entry.first) && !is_budget_config_key(entry.first) &&
             !is_v1_config_key(entry.first)) {
             cfg.warnings.emplace_back("config.json 未知字段忽略: " + entry.first);
@@ -602,8 +666,9 @@ bool ensure_default_config(const fs::path& exe_dir, std::string& error) {
     obj["port"] = parser::json::json_value(8765);
     obj["models_dir"] =
         parser::json::json_value(to_utf8(exe_dir / path_from_utf8("models")));
+    obj["llama_backend"] = parser::json::json_value("auto");
     const std::string serialized = parser::json::json_value(std::move(obj)).serialize();
-    if (!atomic_write_config(path, serialized, error)) {
+    if (!atomic_write_text_file(path, serialized, error)) {
         error = "默认 config.json 生成失败：" + error;
         return false;
     }
@@ -631,6 +696,11 @@ bool write_config_pairs(const fs::path& exe_dir,
             return false;
         }
         const std::string key = normalize_config_key(kv.first);
+        if (is_runtime_param_key(key) || is_budget_config_key(key)) {
+            // T1：运行参数键与预算键改道 params.json，这里直接报错而不是静默写废键
+            error = model_key_redirect_text(key);
+            return false;
+        }
         if (!is_writable_key(key)) {
             error = "未知键 " + kv.first + "（合法键：" + allowed_keys_text() +
                     "；models 为 models_dir 别名）";
@@ -661,10 +731,11 @@ bool write_config_pairs(const fs::path& exe_dir,
         }
     }
 
-    // ---- 运行参数 / 外部键 / 预算键 / v1 键形态校验（非法值拒绝写坏文件）----
+    // ---- 运行参数 / llama_backend / 外部键 / 预算键 / v1 键形态校验（非法值拒绝写坏文件）----
     for (const auto& kv : normalized) {
-        if (!is_runtime_param_key(kv.first) && !is_external_config_key(kv.first) &&
-            !is_budget_config_key(kv.first) && !is_v1_config_key(kv.first)) {
+        if (!is_runtime_param_key(kv.first) && !is_llama_backend_key(kv.first) &&
+            !is_external_config_key(kv.first) && !is_budget_config_key(kv.first) &&
+            !is_v1_config_key(kv.first)) {
             continue;
         }
         std::string value_error;
@@ -722,7 +793,7 @@ bool write_config_pairs(const fs::path& exe_dir,
     }
 
     const std::string serialized = parser::json::json_value(std::move(obj)).serialize();
-    return atomic_write_config(path, serialized, error);
+    return atomic_write_text_file(path, serialized, error);
 }
 
 } // namespace lingshu

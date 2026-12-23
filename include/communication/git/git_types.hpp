@@ -1,17 +1,25 @@
 /**
  * @file git_types.hpp
  * @brief git 子模块公共基础类型
- * @details 仅包含配置与操作选项的 POD 结构，不引入进程、路径或执行细节。
+ * @details 仅包含配置、操作选项与进度回调类型，不引入进程、路径或执行细节。
  *          扩展点约定：后续新增 fetch/checkout/tag 等操作时只增字段与新方法，
- *          不改动既有 clone/pull 方法签名，调用方无需修改。
+ *          不改动既有 clone/pull 方法签名，调用方无需修改；选项结构字段只增不删不改语义。
  */
 
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <string>
 
 namespace comm::git {
+
+/**
+ * @brief 命令输出进度回调类型
+ * @details 参数为 git 子进程单块输出文本（stdout/stderr 均会逐块上报），
+ *          空回调表示不上报；回调不得阻塞过久，且不受 max_output_bytes 截断影响。
+ */
+using GitProgressFn = std::function<void(const std::string&)>;
 
 /**
  * @brief git 执行层配置
@@ -30,6 +38,7 @@ struct GitConfig {
 struct CloneOptions {
     std::string branch;                   ///< 指定分支；空表示使用远端默认分支
     bool bare = false;                    ///< 是否克隆为裸仓库
+    GitProgressFn on_progress;            ///< 输出进度回调；空表示不上报（供上层展示下载进度）
 };
 
 /**
@@ -38,6 +47,7 @@ struct CloneOptions {
  */
 struct PullOptions {
     bool ff_only = false;                 ///< 仅允许快进合并（git pull --ff-only）
+    GitProgressFn on_progress;            ///< 输出进度回调；空表示不上报（供上层展示下载进度）
 };
 
 } // namespace comm::git

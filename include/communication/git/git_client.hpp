@@ -9,7 +9,8 @@
  *   version（诊断用 git --version）；
  * - 明确不做：fetch/checkout/tag/branch 管理、远端网络重试、凭据管理；
  * - 扩展点：新操作以「同客户端新增方法 + 同名 options 结构增字段」方式落地，
- *   既有 clone/pull 签名不变，调用方无需修改；选项结构的字段只增不删不改语义。
+ *   既有 clone/pull 签名不变，调用方无需修改；选项结构的字段只增不删不改语义；
+ *   进度上报经 CloneOptions::on_progress / PullOptions::on_progress 逐块回调输出。
  *
  * 路径约定：克隆目标目录由调用方传入（上层按 %TEMP%/lingshu/<git名称> 约定拼路径），
  * 模块本身不硬编码任何目标目录。
@@ -72,7 +73,7 @@ public:
      * @brief 克隆仓库到目标目录
      * @param url 仓库地址（本地路径或远端 URL；不以 - 开头误判为选项，位置参数前有 --）
      * @param destination 目标目录（由调用方给定；已存在且非空直接报 destination_exists）
-     * @param options 分支/裸仓库选项（默认全空，使用 git 默认行为）
+     * @param options 分支/裸仓库选项及可选 on_progress 进度回调（默认全空，使用 git 默认行为）
      * @return 成功返回 success；参数非法/路径无法解码/git 未找到/非零退出/超时返回对应错误
      */
     GitResult<void> clone(const std::string& url, const std::string& destination,
@@ -81,7 +82,7 @@ public:
     /**
      * @brief 更新已克隆的工作区（git -C <dir> pull）
      * @param repo_dir 工作区目录（必须存在且含 .git，否则返回 not_a_repository）
-     * @param options 合并策略选项（默认 git pull 行为）
+     * @param options 合并策略选项及可选 on_progress 进度回调（默认 git pull 行为）
      * @return 成功返回 success；目录非工作区/git 未找到/非零退出/超时返回对应错误
      */
     GitResult<void> pull(const std::string& repo_dir, const PullOptions& options = {});

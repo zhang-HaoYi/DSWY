@@ -61,6 +61,7 @@
 #include "resource/resource_api.h"  // T6：/api/resource/* 旁路端点
 #include "resource/external_memory_client.h"  // T3：外部内存调控注册/acquire/release
 #include "server/ctl_file.h"
+#include "task/task_registry.h"  // T2：任务登记表 + GET /api/task
 #include "thread/pool.hpp"
 #include "v1/v1_api.h"       // T5：/lingshu/v1/* OpenAI 兼容端点
 #include "v1/v1_runtime.h"   // T5：jit/ttl/缓存运行时
@@ -272,7 +273,7 @@ void silence_stdout_for_exit() {
 /// 注册端点（0.2 端点表逐字实现 + T6 /api/resource/* 旁路端点 + T5 /lingshu/v1/*）
 void register_routes(network::api::http_server& server, const fs::path& exe_dir,
                      ModelCache* model_cache, v1::V1Runtime* v1_runtime,
-                     const LingshuConfig& cfg) {
+                     task::TaskRegistry* task_registry, const LingshuConfig& cfg) {
     // ---- GET /health：无鉴权，service 字段是握手契约 ----
     // 库的 method::get 为任意方法通配，handler 内自行判方法（非 GET/HEAD 回 405）
     server.get("/health",
@@ -289,7 +290,7 @@ void register_routes(network::api::http_server& server, const fs::path& exe_dir,
 
     // ---- POST /api/command：Bearer 鉴权 + 业务路由（0.2 数据边界）----
     server.post("/api/command",
-                [exe_dir, model_cache](const network::http::request& req) -> network::http::response {
+                [exe_dir, model_cache, task_registry](const network::http::request& req) -> network::http::response {
                     if (!authorized(req)) {
                         return unauthorized_response();
                     }
@@ -332,6 +333,39 @@ void register_routes(network::api::http_server& server, const fs::path& exe_dir,
                         }
                     }
 
+                    // T2：install 以任务方式投递，立即回 task_id；其它命令保持同步
+                    if (cmd_v.as_string() == "install") {
+                        task::TaskRunner runner =
+                            [exe_dir, model_cache, args](const task::TaskJobPtr& job,
+                                                         const std::atomic<bool>& cancel) {
+                                if (cancel.load()) {
+                                    job->mark_canceled();
+                                    return;
+                                }
+                                task::TaskProgressFn progress = [job](const task::TaskProgress& update) {
+                                    if (update.has_build) {
+                                        job->set_build(update.build);
+                                    }
+                                    if (update.has_download) {
+                                        job->set_download(update.download);
+                                    }
+                                };
+                                const CommandResult result = route_command(
+                                    "install", args, exe_dir, model_cache, progress);
+                                if (result.code == 0) {
+                                    job->mark_succeeded(result.data);
+                                } else {
+                                    job->mark_failed(result.error);
+                                }
+                            };
+                        const task::SubmitResult submitted =
+                            task_registry->submit(cmd_v.as_string(), args, runner);
+                        return json_response(200, "{\"code\":0,\"data\":{\"task_id\":" +
+                                                      parser::json::json_value(submitted.task_id)
+                                                          .serialize() +
+                                                      "}}");
+                    }
+
                     const CommandResult result =
                         route_command(cmd_v.as_string(), args, exe_dir, model_cache);
                     if (result.code == 0) {
@@ -369,6 +403,42 @@ void register_routes(network::api::http_server& server, const fs::path& exe_dir,
     // ---- T5 /lingshu/v1/*：OpenAI 兼容端点（v1_auth 可选 ctl token 鉴权）----
     // 只读追加路由，既有 /health /api/command /admin/shutdown /api/resource/* 零修改（C13）
     v1::register_v1_routes(server, exe_dir, v1_runtime, cfg, g_ctl_token);
+
+    // ---- T2 GET /api/task：Bearer 鉴权 + 只读任务快照（读不删、实时）----
+    // 库的 method::get 为任意方法通配，handler 内用纯函数自判 GET/HEAD 与精确路径；
+    // 401/405/前缀守卫的纯函数在 task_registry 模块，单测直接覆盖。
+    server.get("/api/task",
+               [v1_runtime, task_registry](const network::http::request& req) -> network::http::response {
+                   if (!task::task_api_method_allowed(
+                           network::http::method_to_string(req.method_))) {
+                       network::http::response resp = json_response(
+                           405, "{\"code\":405,\"error\":\"method_not_allowed\"}");
+                       resp.headers["Allow"] = "GET, HEAD";
+                       return resp;
+                   }
+                   if (!task::task_api_path_allowed(req.url_)) {
+                       return json_response(404, "{\"code\":404,\"error\":\"not_found\"}");
+                   }
+                   if (!authorized(req)) {
+                       return unauthorized_response();
+                   }
+                   task::TaskSnapshot snapshot;
+                   snapshot.generated_at =
+                       task::format_epoch_iso8601(std::chrono::system_clock::now());
+                   for (const v1::LiveModel& live : v1_runtime->list_live_models()) {
+                       task::LiveModelView view;
+                       view.model = live.model_name;
+                       view.state = live.state;
+                       view.port = live.port;
+                       view.pid = live.pid;
+                       view.run_token = live.run_token;
+                       view.last_access_at = live.last_access_at;
+                       view.idle_seconds = live.idle_seconds;
+                       snapshot.running_models.push_back(std::move(view));
+                   }
+                   snapshot.tasks = task_registry->task_views();
+                   return json_response(200, task::serialize_task_snapshot(snapshot));
+               });
 }
 
 } // namespace
@@ -473,12 +543,17 @@ int run_server(const CliOptions& opts) {
     v1_cfg.model_ttl = cfg.model_ttl;
     v1_cfg.cache_ttl = cfg.cache_ttl;
     v1_cfg.models_dir_utf8 = cfg.models_dir;
+    // T1 预算分目录：后端启动时无模型上下文，这里只是全局兜底（config.json 读入）；
+    // v1 jit 拉起命中 config/model/<模型>/params.json 时优先模型侧预算
     v1_cfg.kv_cache_budget_bytes = cfg.kv_cache_budget_bytes;
     v1_cfg.context_budget_tokens = cfg.context_budget_tokens;
     v1::V1Runtime v1_runtime(exe_dir, &model_cache, v1_cfg);
 
+    // T2：任务登记表（常驻实例；install 异步任务线程在这里登记与收口）
+    task::TaskRegistry task_registry;
+
     network::api::http_server server(srv_config);
-    register_routes(server, exe_dir, &model_cache, &v1_runtime, cfg);
+    register_routes(server, exe_dir, &model_cache, &v1_runtime, &task_registry, cfg);
 
     {
         std::string write_error;
@@ -526,6 +601,7 @@ int run_server(const CliOptions& opts) {
     std::cout << "灵枢后端: 收到退出信号，正在优雅关闭（等待在途请求）..." << std::endl;
     silence_stdout_for_exit();  // 此后库内 |INF|（stop/静态清理）不再落地
     server.stop();
+    task_registry.shutdown();  // T2：置取消位并 join 在途任务线程（先于 model_cache 析构）
     uninstall_external_gate_hooks();  // T3：卸载外部钩子 + 清注册信息（重启失效）
     external_clear_registration();
     scan_thread.join();      // 扫描线程干净收线（分片等待，不拦住退出）

@@ -38,17 +38,23 @@ public:
                                       const std::vector<std::string>& argv,
                                       int timeout_ms,
                                       std::size_t max_output_bytes) = 0;
+
+    virtual GitResult<ExecResult> run_with_progress(const std::string& executable,
+                                                    const std::vector<std::string>& argv,
+                                                    int timeout_ms,
+                                                    std::size_t max_output_bytes,
+                                                    const GitProgressFn& on_progress = {});
 };
 ```
 
-纯虚 `run` 为依赖注入点：生产用 `ProcessRunner`；单测注入 mock 记录 argv 并返回脚本化结果，从而在无 git 环境下覆盖参数构造与错误归一化。executable 为空或 argv 为空返回 `invalid_argument`。
+纯虚 `run` 为依赖注入点：生产用 `ProcessRunner`；单测注入 mock 记录 argv 并返回脚本化结果，从而在无 git 环境下覆盖参数构造与错误归一化。executable 为空或 argv 为空返回 `invalid_argument`。`run_with_progress` 默认转调 `run` 并忽略回调；需要进度上报的执行器覆盖此方法，`GitClient::clone` / `pull` 在 `options.on_progress` 非空时经此路径逐块回调输出。
 
 ## 4. ProcessRunner（默认执行器）
 
 `ProcessRunner::run`（transport.cpp，与实现一致）：
 
-1. timeout_ms ≤ 0 取默认 120000ms；max_output_bytes 为 0 取默认 8 MiB。
-2. `comm::ProcessPipe pipe(executable, argv)` + `set_max_buffer_size(max_output)` + `start()`（失败 → process_start_failed）。
+1. timeout_ms ≤ 0 取默认 120000ms；max_output_bytes 为 0 取默认 8 MiB。`run` 转调 `run_with_progress` 并传空回调。
+2. `comm::ProcessPipe pipe(executable, argv)` + `set_max_buffer_size(max_output)`；回调非空时挂 `set_output_callback` / `set_error_callback` 到读线程，stdout/stderr 均按到达块逐块上报且不受最大缓冲截断影响（回调异常被捕获）；`start()` 失败 → process_start_failed。
 3. 循环 `read_output(20)` 收 stdout：超上限即置 over_limit 中止；`!pipe.is_running() && chunk.empty()` 收尾；到 deadline 置 timed_out。
 4. 收尾排空（`read_output(0)`）+ `read_error(0)`（截断到 2048）+ `get_exit_code()` + `pipe.stop()`。
 5. over_limit → `output_limit_exceeded`（message 含上限字节数）；否则返回 ExecResult。

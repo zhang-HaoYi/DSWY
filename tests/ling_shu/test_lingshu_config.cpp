@@ -289,6 +289,50 @@ DEBUG_TEST(lingshu_config, utf8_chinese_models_path) {
     fs::remove_all(dir, ec);
 }
 
+// T3 llama_backend：五值白名单往返、未知值拒绝、默认 auto、ensure_default_config 生成。
+DEBUG_TEST(lingshu_config, llama_backend_write_roundtrip_and_validate) {
+    const fs::path dir = make_test_dir();
+    std::string error;
+    const char* const values[] = {"auto", "cuda", "rocm", "vk", "cpu"};
+    for (const char* value : values) {
+        std::string validate_error;
+        DEBUG_EXPECT_TRUE(lingshu::validate_config_value("llama_backend", value, validate_error));
+        DEBUG_EXPECT_TRUE(lingshu::write_config_pairs(dir, {{"llama_backend", value}}, error));
+        const lingshu::LingshuConfig cfg = lingshu::load_config(dir);
+        DEBUG_EXPECT_TRUE(cfg.from_file);
+        DEBUG_EXPECT_EQ(cfg.llama_backend, std::string(value));
+    }
+    // 未知值：校验拒绝、写入侧也拒绝（不落盘）
+    std::string bad_error;
+    DEBUG_EXPECT_FALSE(lingshu::validate_config_value("llama_backend", "metal", bad_error));
+    DEBUG_EXPECT_FALSE(bad_error.empty());
+    DEBUG_EXPECT_FALSE(lingshu::write_config_pairs(dir, {{"llama_backend", "metal"}}, error));
+    const lingshu::LingshuConfig kept = lingshu::load_config(dir);
+    DEBUG_EXPECT_EQ(kept.llama_backend, std::string("cpu"));
+}
+
+DEBUG_TEST(lingshu_config, llama_backend_default_and_generated) {
+    const fs::path dir = make_test_dir();
+    const lingshu::LingshuConfig defaults;
+    DEBUG_EXPECT_EQ(defaults.llama_backend, std::string("auto"));
+
+    std::string error;
+    DEBUG_EXPECT_TRUE(lingshu::ensure_default_config(dir, error));
+    const lingshu::LingshuConfig generated = lingshu::load_config(dir);
+    DEBUG_EXPECT_EQ(generated.llama_backend, std::string("auto"));
+    // 文件里确有该键，且损坏值回默认 auto 并告警
+    write_text(lingshu::config_file_path(dir), "{\"llama_backend\": \"metal\"}");
+    const lingshu::LingshuConfig invalid = lingshu::load_config(dir);
+    DEBUG_EXPECT_EQ(invalid.llama_backend, std::string("auto"));
+    bool warned = false;
+    for (const std::string& warning : invalid.warnings) {
+        if (warning.find("llama_backend") != std::string::npos) {
+            warned = true;
+        }
+    }
+    DEBUG_EXPECT_TRUE(warned);
+}
+
 int main(int argc, char** argv) {
     auto config = debug::test::init(&argc, argv);
     return debug::test::run_all_tests(config);
