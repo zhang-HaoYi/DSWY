@@ -81,6 +81,7 @@
 | `include/rhi/hook/dx12_present_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：DX12 present 前抓帧声明（平台 `#if` 门控）。 |
 | `include/rhi/hook/gl_present_hook.h` | [rhi_hook](hook/rhi_hook.md) | T2 新增：GL glReadPixels 抓帧声明（平台 `#if` 门控）。 |
 | `include/rhi/fp16_env.h` | [fp16_env](fp16_env.md) | 定义 shader_name_hint_guard 等接口。 |
+| `include/rhi/sm610_env.h` | [sm610_env](sm610_env.md) | T16：SM 6.10 LinAlg 能力轴开关/可用性缓存/_sm610 标记。 |
 | `include/rhi/glfw/event.h` | [event](glfw/event.md) | 定义 event_dispatcher 等接口。 |
 | `include/rhi/glfw/glfw_context_manager.h` | [glfw_context_manager](glfw/glfw_context_manager.md) | 定义 rhi_internal_event、glfw_context_manager 等接口。 |
 | `include/rhi/glfw/init.h` | [init](glfw/init.md) | 定义 glfw_init 等接口。 |
@@ -233,12 +234,14 @@
 | [directx12/dx12_shader_variant.md](directx12/dx12_shader_variant.md) | 定义 dx12_shader_variant_compiler、dx12_shader_variant_cache、VSInput、VSOutput 等接口。 |
 | [directx12/dx12_staging_buffer.md](directx12/dx12_staging_buffer.md) | 定义 staging_buffer_desc、dx12_staging_buffer、dx12_staging_buffer_pool、dx12_buffer_pool、pending_entry 等接口。 |
 | [directx12/dx12_texture_staging.md](directx12/dx12_texture_staging.md) | 定义 texture_staging_desc、dx12_texture_view、dx12_texture_staging、dx12_texture_staging_pool 等接口。 |
+| [directx12/dx12_toolchain.md](directx12/dx12_toolchain.md) | T16：Agility SDK 1.621 + DXC 1.10.2611.19 工具链、运行时分发、SM 6.10 静态准备与能力查询。 |
 | [directx12/dx12_utils.md](directx12/dx12_utils.md) | 定义 dx12_utils 等接口。 |
 | [directx12/dx12_vram_monitor.md](directx12/dx12_vram_monitor.md) | 定义 dx12_vram_monitor 等接口。 |
 | [error_recovery.md](error_recovery.md) | 定义 error_context、recovery_result、error_recovery_manager、error_statistics 等接口。 |
 | [event_test.md](event_test.md) | 提供 run_event_test_sdl2、window、run_event_test_glfw、run_event_test、print 等函数。 |
 | [force_register_all.md](force_register_all.md) | 提供 force_register_all 等函数。 |
 | [fp16_env.md](fp16_env.md) | 定义 shader_name_hint_guard 等接口。 |
+| [sm610_env.md](sm610_env.md) | T16：SM 6.10 LinAlg 能力轴开关/可用性缓存。 |
 | [hook/rhi_hook.md](hook/rhi_hook.md) | T2 新增：rhi::hook present 抓帧原子槽、DX12/GL/VK 路径、runtime 缓冲所有权与门控。 |
 | [glfw/event.md](glfw/event.md) | 定义 event_dispatcher 等接口。 |
 | [glfw/glfw_context_manager.md](glfw/glfw_context_manager.md) | 定义 rhi_internal_event、glfw_context_manager 等接口。 |

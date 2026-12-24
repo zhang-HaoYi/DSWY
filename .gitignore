@@ -22,6 +22,8 @@ old/
 *.obj
 *.exe
 *.dll
+# Vendored third-party binaries（third_party 下的 DLL 随包入库）
+!third_party/**/*.dll
 *.lib
 *.so
 *.dylib

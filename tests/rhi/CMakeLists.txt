@@ -44,6 +44,11 @@ list(APPEND _RHI_ALL_TEST_TARGETS
 if(WIN32)
     mylib_add_simple_test(test_rhi_dx12 rhi_dx12 debug_test)
     list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_dx12)
+
+    # T16：Agility SDK 1.621 / DXC 1.10 / SM 6.10 静态准备（导出 + 运行时版本 +
+    # profile 参数化 + cs_6_10 dx/linalg 静态编译 + 选择层独立能力轴；无驱动门）
+    mylib_add_simple_test(test_rhi_dx12_toolchain rhi_dx12 debug_test)
+    list(APPEND _RHI_ALL_TEST_TARGETS test_rhi_dx12_toolchain)
 endif()
 
 # 显式注册防剥离回退测试（兜底口径）：

@@ -331,3 +331,13 @@ disp->dispatch_global(total_out, 1, 1);
 **Q：内核输出经过 NMS 或 DFL 解码吗？**
 
 没有。输出就是与 CPU `forward_multi` 同布局的 raw logits，解码在后处理链路做。loss 训练时同样直接吃这个布局。
+
+## T14：阶段 C 融合加的 packed half 变体
+
+`k_detect_bwd_add_fused_fp16_hlsl` 与 fp32 版同一映射/push_constants（u0..u7 = cls0,reg0,...,cls3,reg3，
+输出就地写回 cls 槽），只把缓冲改为 packed half 的半字原子读写。cls += reg 在 float 域求和后
+舍入 half：两个 half 操作数之和可精确表示于 float，再舍入 half 与路线 A「float 相加写 half」
+逐位一致。name 不含 `_fp16_native`。**本变体是 fp16 存储 + fp32 加法**，不是 native half 计算
+（文档不再称其为 native half；命名与实现一致）。`detect_head_operator` 在 `DX12 && fp16` 时选本变体，
+仍受 `MYLIB_DH_BWD_ADD_FUSED` 门控（T9 结论未变：缺省 **0**，需显式 `=1` 才启用；fp16 变体
+不改变缺省）。回退：开关关 ⇒ 逐尺度 `add_gpu` 新分配路径（元素加走 fp16 路线 A 变体）。

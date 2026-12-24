@@ -293,3 +293,14 @@ GPU 新分配的缓冲内容未定义，训练里反复重分配还会拿到脏�
 **Q：fp16 变体的清零值是什么？**
 
 打包后的 +0 half，数值上是 0。区间判定与索引逻辑与 fp32 版逐 token 相同。
+
+## T14：融合拆分的 packed half 变体
+
+`k_channel_split_fused_fp16_hlsl` 与 `k_channel_split_fused_hlsl` 同一映射、同一 push_constants：
+只把 src/dst0..dst7 从 float 换成 packed half（半字原子写回）。half→float→half 往返精确，
+故与 fp32/路线 A 的逐段拆分逐位一致（纯搬运，无算术）。name 不含 `_fp16_native`（无 float16_t，
+无需 DXC）。由 `c2f_operator` 在 `DX12 && dtype==fp16` 时直接选源；门控需同时满足
+`MYLIB_V3_C2F_BWD_SLICE_FIXED != "0"`、`MYLIB_V3_FP16_C2F_SLICE_FUSED != "0"`（T14 修复轮新增的
+fp16 独立开关，缺省开（3 次 13-epoch 同窗配对中位 −1.7%、2/3 on 更快）；见 train.md §13.24.1）；GL fp16 仍走回退逐段路径；
+任一校验/调度失败回退逐段 `copy_into_gpu`。**本变体是纯搬运，不是 native half 计算**；命名与
+文档口径一致。

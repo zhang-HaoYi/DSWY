@@ -22,9 +22,13 @@
 
 #include "debug/test.hpp"
 
+#include "AI/neural_network/compute/compute_context.h"
+#include "AI/neural_network/compute/gpu_path_telemetry.h"
 #include "AI/neural_network/core/config.h"
 #include "AI/neural_network/core/operator.h"
 #include "AI/neural_network/core/tensor.h"
+#include "AI/neural_network/gpu/gpu_tensor.h"
+#include "rhi/force_register_all.h"
 #include "AI/neural_network/data/dataset.h"
 #include "AI/neural_network/operators/batch_norm_operator.h"
 #include "AI/neural_network/operators/concat_operator.h"
@@ -935,6 +939,236 @@ DEBUG_TEST_F(a1_batch_fixture, batch_size_3_and_8) {
         DEBUG_EXPECT_EQ(pc.diff, static_cast<std::size_t>(0));
         DEBUG_EXPECT_GT(on.fallback_nodes, static_cast<std::size_t>(0));
     }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ⑧ T10 纯拷贝/定向清零开关：默认开与逐个关、全关的参数/逐批 loss 位级相同
+//    （只改拷贝与清零路径，不碰任何数值语义；CPU 批路径上 clear_grads 的定向清零
+//    真实命中 vgrad_size_>0 的脏槽，是本用例的主要覆盖面）
+// ══════════════════════════════════════════════════════════════════════════════
+DEBUG_TEST_F(a1_batch_fixture, t10_copy_switches_bitwise_equal) {
+    const char* names[3] = {"MYLIB_V3_TRAIN_STACK_DIRECT", "MYLIB_V3_TRAIN_CLEAR_DIRTY",
+                            "MYLIB_V3_TRAIN_LAST_VALUE_GRADS"};
+    auto set_all = [&](const char* v) {
+        for (const char* n : names) _putenv_s(n, v);
+    };
+    set_all("");
+    const train_arm base = run_train(8, 4);
+    DEBUG_EXPECT_TRUE(base.ok);
+    if (!base.ok) std::cout << "[t10-copy-ab] base: " << base.note << std::endl;
+    for (const char* name : names) {
+        set_all("");
+        _putenv_s(name, "0");
+        const train_arm arm = run_train(8, 4);
+        set_all("");
+        DEBUG_EXPECT_TRUE(arm.ok);
+        if (!base.ok || !arm.ok) {
+            std::cout << "[t10-copy-ab] off=" << name << " arm: " << arm.note << std::endl;
+            continue;
+        }
+        const bit_cmp pc = compare_bits(base.params, arm.params);
+        const bit_cmp lc = compare_bits(base.batch_losses, arm.batch_losses);
+        std::cout << "[t10-copy-ab] off=" << name << " params_bitdiff=" << pc.diff
+                  << " batch_loss_bitdiff=" << lc.diff << " loss=" << arm.train_loss
+                  << std::endl;
+        DEBUG_EXPECT_EQ(pc.diff, static_cast<std::size_t>(0));
+        DEBUG_EXPECT_EQ(lc.diff, static_cast<std::size_t>(0));
+    }
+    set_all("0");
+    const train_arm alloff = run_train(8, 4);
+    set_all("");
+    DEBUG_EXPECT_TRUE(alloff.ok);
+    if (base.ok && alloff.ok) {
+        const bit_cmp pc = compare_bits(base.params, alloff.params);
+        const bit_cmp lc = compare_bits(base.batch_losses, alloff.batch_losses);
+        std::cout << "[t10-copy-ab] off=ALL params_bitdiff=" << pc.diff
+                  << " batch_loss_bitdiff=" << lc.diff << std::endl;
+        DEBUG_EXPECT_EQ(pc.diff, static_cast<std::size_t>(0));
+        DEBUG_EXPECT_EQ(lc.diff, static_cast<std::size_t>(0));
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ⑨ T10 materialize 直写下载：compute_context::download_from_gpu_into 与旧路径
+//    （download_from_gpu + Tensor(shape, host)）逐位一致；字节记账/批内 flush 门禁一致；
+//    直写不填充 GpuTensor::host_data_；容量校验拒绝且不记账（批内拒绝不 flush、不记 batch_io、批状态保持）。DX12 与 GL 各一条
+//    （后端不可用按既有跳过口径打印 skip 行）。fp32 与 fp16（含奇数长度按 word 取整）都测。
+// ══════════════════════════════════════════════════════════════════════════════
+namespace {
+
+struct t10_ctx_restore {
+    compute::compute_context& ctx;
+    bool own;
+    t10_ctx_restore(compute::compute_context& c, bool o) : ctx(c), own(o) {}
+    ~t10_ctx_restore() {
+        if (own) ctx.shutdown();
+    }
+};
+
+bool t10_direct_download_parity(rhi::backend_type backend, const char* label) {
+    rhi::force_register_all();
+    auto& ctx = compute::compute_context::instance();
+    const bool had_ctx = ctx.available();
+    if (!had_ctx) (void)ctx.initialize(backend);
+    t10_ctx_restore restore(ctx, !had_ctx);
+    if (!ctx.available() || ctx.backend() != backend) {
+        std::cout << "[t10-materialize] skip " << label << ": "
+                  << (ctx.available() ? std::string("实际后端=") +
+                                            compute::backend_label(ctx.backend())
+                                      : ctx.last_error())
+                  << std::endl;
+        return false;
+    }
+    const char* dtype_name[2] = {"fp32", "fp16"};
+    const gpu::GpuDType dtypes[2] = {gpu::GpuDType::fp32, gpu::GpuDType::fp16};
+    for (int di = 0; di < 2; ++di) {
+        const gpu::GpuDType dtype = dtypes[di];
+        for (std::size_t n : {std::size_t(8), std::size_t(7)}) {
+            std::vector<float> src(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                src[i] = 0.25f * std::sin(static_cast<float>(i) * 0.37f +
+                                          static_cast<float>(di) * 0.11f);
+            }
+            const std::vector<std::size_t> shape = {n};
+            gpu::GpuTensor g_old;
+            gpu::GpuTensor g_new;
+            DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(g_old, n, LayoutKind::image, dtype));
+            DEBUG_EXPECT_TRUE(ctx.allocate_gpu_tensor(g_new, n, LayoutKind::image, dtype));
+            if (!g_old.has_gpu_buffer() || !g_new.has_gpu_buffer()) continue;
+            g_old.set_shape(shape);
+            g_new.set_shape(shape);
+            g_old.set_host(src, LayoutKind::image);
+            g_new.set_host(src, LayoutKind::image);
+            DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(g_old));
+            DEBUG_EXPECT_TRUE(ctx.upload_to_gpu(g_new));
+            if (!g_old.has_gpu_buffer() || !g_new.has_gpu_buffer()) continue;
+
+            // 旧路径：download_from_gpu 填 host_data_，再 Tensor(shape, host) 二次拷贝
+            const std::uint64_t down0 = diagnostics::gpu_bytes_down();
+            const bool ok_old = ctx.download_from_gpu(g_old);
+            const std::uint64_t down_old = diagnostics::gpu_bytes_down() - down0;
+            DEBUG_EXPECT_TRUE(ok_old);
+            const Tensor t_old(shape, g_old.host_data());
+
+            // 直写路径：先清 host 证明不需要中间镜像；直写不得填充 host_data_
+            g_new.host_data().clear();
+            DEBUG_EXPECT_TRUE(!g_new.has_host());
+            Tensor t_new(shape);
+            const std::uint64_t down1 = diagnostics::gpu_bytes_down();
+            const bool ok_new =
+                ctx.download_from_gpu_into(g_new, t_new.data(), t_new.size());
+            const std::uint64_t down_new = diagnostics::gpu_bytes_down() - down1;
+            DEBUG_EXPECT_TRUE(ok_new);
+            DEBUG_EXPECT_TRUE(!g_new.has_host());
+            DEBUG_EXPECT_EQ(t_old.size(), n);
+            DEBUG_EXPECT_EQ(t_new.size(), n);
+            const bool bits_equal = ok_old && ok_new && t_old.size() == n && t_new.size() == n &&
+                                    std::memcmp(t_old.data(), t_new.data(),
+                                                n * sizeof(float)) == 0;
+            DEBUG_EXPECT_TRUE(bits_equal);
+            DEBUG_EXPECT_EQ(down_old, g_old.size_bytes());
+            DEBUG_EXPECT_EQ(down_new, g_new.size_bytes());
+            DEBUG_EXPECT_EQ(down_old, down_new);
+            if (dtype == gpu::GpuDType::fp32) {
+                // fp32 直写结果就是上传源（逐位恒等），给逐位一致再加一份独立锚点
+                DEBUG_EXPECT_TRUE(std::memcmp(t_new.data(), src.data(),
+                                              n * sizeof(float)) == 0);
+            }
+            std::cout << "[t10-materialize] backend=" << label
+                      << " dtype=" << dtype_name[di] << " n=" << n
+                      << " bitdiff=" << (bits_equal ? 0 : 1) << " down_old=" << down_old
+                      << " down_new=" << down_new << " size_bytes=" << g_new.size_bytes()
+                      << " host_empty=" << (!g_new.has_host() ? 1 : 0) << std::endl;
+
+            // 容量/空指针校验：失败设 last_error_，且不触发下载记账
+            std::vector<float> small(std::min<std::size_t>(n, 3), -1.0f);
+            const std::uint64_t down_bad0 = diagnostics::gpu_bytes_down();
+            DEBUG_EXPECT_TRUE(
+                !ctx.download_from_gpu_into(g_new, small.data(), small.size()));
+            DEBUG_EXPECT_TRUE(!ctx.last_error().empty());
+            DEBUG_EXPECT_TRUE(!ctx.download_from_gpu_into(g_new, nullptr, n));
+            DEBUG_EXPECT_EQ(diagnostics::gpu_bytes_down(), down_bad0);
+            gpu::GpuTensor no_buf;
+            DEBUG_EXPECT_TRUE(!ctx.download_from_gpu_into(no_buf, small.data(), small.size()));
+
+            // 批内 flush 门禁：两条路径都在批内先 flush，记 flush + batch_io("download")
+            auto* disp = ctx.dispatcher();
+            DEBUG_EXPECT_TRUE(disp != nullptr);
+            if (disp != nullptr) {
+                // 旧路径批内读回
+                const std::uint64_t f0 = diagnostics::gpu_flush_count();
+                const std::uint64_t b0 = diagnostics::gpu_batch_io_count("download");
+                const std::uint64_t d0 = diagnostics::gpu_bytes_down();
+                disp->begin_batch();
+                DEBUG_EXPECT_TRUE(disp->is_batching());
+                const bool ok_old_b = ctx.download_from_gpu(g_old);
+                DEBUG_EXPECT_TRUE(ok_old_b);
+                DEBUG_EXPECT_TRUE(disp->is_batching());
+                const auto end_old = disp->end_batch_submit();
+                DEBUG_EXPECT_TRUE(end_old.success);
+                const Tensor t_old_b(shape, g_old.host_data());
+                const std::uint64_t flush_old = diagnostics::gpu_flush_count() - f0;
+                const std::uint64_t bio_old = diagnostics::gpu_batch_io_count("download") - b0;
+                const std::uint64_t dl_old_b = diagnostics::gpu_bytes_down() - d0;
+
+                // 直写路径批内读回
+                const std::uint64_t f1 = diagnostics::gpu_flush_count();
+                const std::uint64_t b1 = diagnostics::gpu_batch_io_count("download");
+                const std::uint64_t d1 = diagnostics::gpu_bytes_down();
+                Tensor t_new_b(shape);
+                disp->begin_batch();
+                DEBUG_EXPECT_TRUE(disp->is_batching());
+                const bool ok_new_b =
+                    ctx.download_from_gpu_into(g_new, t_new_b.data(), t_new_b.size());
+                DEBUG_EXPECT_TRUE(ok_new_b);
+                DEBUG_EXPECT_TRUE(disp->is_batching());
+                const auto end_new = disp->end_batch_submit();
+                DEBUG_EXPECT_TRUE(end_new.success);
+                const std::uint64_t flush_new = diagnostics::gpu_flush_count() - f1;
+                const std::uint64_t bio_new = diagnostics::gpu_batch_io_count("download") - b1;
+                const std::uint64_t dl_new_b = diagnostics::gpu_bytes_down() - d1;
+
+                DEBUG_EXPECT_EQ(flush_old, std::uint64_t(1));
+                DEBUG_EXPECT_EQ(flush_new, std::uint64_t(1));
+                DEBUG_EXPECT_EQ(bio_old, std::uint64_t(1));
+                DEBUG_EXPECT_EQ(bio_new, std::uint64_t(1));
+                DEBUG_EXPECT_EQ(dl_old_b, g_old.size_bytes());
+                DEBUG_EXPECT_EQ(dl_new_b, g_new.size_bytes());
+                DEBUG_EXPECT_TRUE(std::memcmp(t_old_b.data(), t_new_b.data(),
+                                              n * sizeof(float)) == 0);
+
+                // 容量校验失败发生在批门禁之前：批内拒绝不 flush、不记 batch_io、
+                // 不改字节计数，且批状态保持（批仍可正常结束）
+                const std::uint64_t f2 = diagnostics::gpu_flush_count();
+                const std::uint64_t b2 = diagnostics::gpu_batch_io_count("download");
+                const std::uint64_t d2 = diagnostics::gpu_bytes_down();
+                disp->begin_batch();
+                DEBUG_EXPECT_TRUE(disp->is_batching());
+                DEBUG_EXPECT_TRUE(
+                    !ctx.download_from_gpu_into(g_new, small.data(), small.size()));
+                DEBUG_EXPECT_TRUE(!ctx.download_from_gpu_into(g_new, nullptr, n));
+                DEBUG_EXPECT_EQ(diagnostics::gpu_flush_count(), f2);
+                DEBUG_EXPECT_EQ(diagnostics::gpu_batch_io_count("download"), b2);
+                DEBUG_EXPECT_EQ(diagnostics::gpu_bytes_down(), d2);
+                DEBUG_EXPECT_TRUE(disp->is_batching());
+                const auto end_cap = disp->end_batch_submit();
+                DEBUG_EXPECT_TRUE(end_cap.success);
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+DEBUG_TEST(t10_materialize, direct_download_gl) {
+    const bool ran = t10_direct_download_parity(rhi::backend_type::opengl, "gl");
+    std::cout << "[t10-materialize] gl ran=" << (ran ? 1 : 0) << std::endl;
+}
+
+DEBUG_TEST(t10_materialize, direct_download_dx12) {
+    const bool ran = t10_direct_download_parity(rhi::backend_type::directx12, "dx12");
+    std::cout << "[t10-materialize] dx12 ran=" << (ran ? 1 : 0) << std::endl;
 }
 
 int main(int argc, char** argv) {

@@ -107,10 +107,17 @@ struct bench_args {
 
 // T13：臂名后缀 `_fp16` 表示 TrainOptions.autocast=true（显式 fp16 存储开关；
 // 缺省臂名不带后缀 = fp32）。base 名校验/切换环境变量用去掉后缀的名字。
+// T14：后缀 `_fp16a` 表示 autocast=true 且路线 A（MYLIB_V3_FP16_NATIVE=0 钉住，
+// 存储 fp16 + 计算 fp32），用于同进程 route B（`_fp16`）vs route A（`_fp16a`）A/B。
+bool arm_has_fp16a(const std::string& arm) {
+    return arm.size() > 6 && arm.compare(arm.size() - 6, 6, "_fp16a") == 0;
+}
 bool arm_has_fp16(const std::string& arm) {
+    if (arm_has_fp16a(arm)) return true;
     return arm.size() > 5 && arm.compare(arm.size() - 5, 5, "_fp16") == 0;
 }
 std::string arm_base_name(const std::string& arm) {
+    if (arm_has_fp16a(arm)) return arm.substr(0, arm.size() - 6);
     return arm_has_fp16(arm) ? arm.substr(0, arm.size() - 5) : arm;
 }
 
@@ -422,7 +429,11 @@ int main(int argc, char** argv) {
         opts.shuffle = false;
         opts.max_train_samples = train_idx.size();
 
+        // T14：`_fp16a` 臂在 Trainer 创建前钉路线 A（Trainer init 读该 env 并钉 legacy）；
+        // 其余臂清除，避免污染同进程后续臂。创建后即清除，路线由 Trainer 的 RAII 持有。
+        _putenv_s("MYLIB_V3_FP16_NATIVE", arm_has_fp16a(arm) ? "0" : "");
         auto tr = v3train::Trainer::create(net, ds, opts.train, opts);
+        _putenv_s("MYLIB_V3_FP16_NATIVE", "");
         if (!tr.ok() || !tr.value()->valid()) {
             std::cerr << "[bench] Trainer 创建失败: "
                       << (tr.ok() ? tr.value()->error() : tr.message()) << std::endl;

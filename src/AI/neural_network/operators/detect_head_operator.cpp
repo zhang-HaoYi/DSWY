@@ -1155,9 +1155,12 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
     // 缓冲（省 ns 次分配与 ns-1 次 dispatch）；否则按既有逐尺度 add_gpu 新分配路径。
     std::vector<gpu::GpuTensor> result;
     result.reserve(n_inputs);
+    // T14：fp16 存储也走同一融合（packed half 变体；cls += reg 与路线 A 逐位一致）
+    const bool fused_add_f16 = (dt == gpu::GpuDType::fp16);
     bool fused_add = dh_bwd_add_fused_enabled() &&
                      (ctx.backend() == rhi::backend_type::directx12) &&
-                     (dt == gpu::GpuDType::fp32) && n_inputs >= 1 && n_inputs <= 4;
+                     (dt == gpu::GpuDType::fp32 || fused_add_f16) &&
+                     n_inputs >= 1 && n_inputs <= 4;
     size_t dx_total = 0;
     if (fused_add) {
         for (size_t s = 0; s < n_inputs; ++s) {
@@ -1183,8 +1186,9 @@ DetectHeadOperator::backward_gpu_multi_tensor(const gpu::GpuTensor& grad_output)
             running += cls_g[s].element_count();
         }
         rhi::compute_shader_config cfg;
-        cfg.shader_source = gpu::shaders::k_detect_bwd_add_fused_hlsl;
-        cfg.name = "detect_bwd_add_fused";
+        cfg.shader_source = fused_add_f16 ? gpu::shaders::k_detect_bwd_add_fused_fp16_hlsl
+                                          : gpu::shaders::k_detect_bwd_add_fused_hlsl;
+        cfg.name = fused_add_f16 ? "detect_bwd_add_fused_fp16" : "detect_bwd_add_fused";
         cfg.entry_point = "main";
         cfg.local_size_x = 256;
         cfg.push_constants = {

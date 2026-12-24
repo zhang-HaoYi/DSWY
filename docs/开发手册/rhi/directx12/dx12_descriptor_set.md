@@ -313,3 +313,38 @@
 原先若干调用点用 `static bool s_xxx_logged` 做「只打印一次」限流。这类守卫在**级别检查之前**置位，
 verbose 下也无法复现消息，且 `static` 状态跨实例共享，故 R3 一并移除：改由 `verbose` 级别本身承担限流。
 `print` 仍受 `MES::set_log_enable` 与 `debug_level` 双重约束。
+
+## 7. T15 增补（2026-12-23）：描述符堆 slab 池与录制成本打点
+
+### 7.1 打点结论（MYLIB_T15_PROF=1，zhizhiworkroom batch8 5 epoch 同窗）
+
+| 项（5 epoch 合计） | 改动前（旧默认：每 set 独立堆 + 缓存上限 256） | 改动后（slab 池 + 容量 4096 + 旧纪元清理） |
+|---|---|---|
+| dispatch 数 | 4860（972/epoch） | 4860（972/epoch） |
+| 描述符缓存 hit / miss | 245 / 4615 | 248 / 4612 |
+| ensure_descriptor_set 合计 | 1919.7 ms（约 384 ms/epoch，约 48 ms/图） | 67.6 ms（约 13.5 ms/epoch，约 1.7 ms/图） |
+| 其中未命中分配（allocate） | 1311.3 ms（含每 set 一次 CreateDescriptorHeap） | 18.0 ms（slab_new=1，未命中不再 CreateDescriptorHeap） |
+| 其中未命中写视图 + 排序 + 插键 | 46.2 + 7.8 + 5.5 ms | 28.9 + 3.7 + 3.6 ms |
+| 每 set 建/删堆 | 4615 次新建（约 0.28 ms/次）、缓存清空时逐 set 释放 | 0 次新建 / 0 次逐 set 释放（slab 1 块；集合归还 O(1)） |
+
+- 旧路径的 `dx12_descriptor_set` 构造走 `create_descriptor_heaps_from_generic`（compute_shader 使用通用 layout），每 set `CreateDescriptorHeap` 一次；缓存上限 256 时训练每 epoch 约 860 个不重复 (shader, 绑定内容) 组合，且池纪元 gen 每 epoch 值 +2（5 epoch 观测为 2/4/6/8/10；每个导致命中失效的纪元只触发一次旧纪元清理事件），缓存反复清空/重建，成为 T8/T9 归因的每 dispatch 约 0.3 ms 级 CPU 录制成本。
+- 清理后 cache_cur 实测自 1 增至峰值 925、末值 348（大容量 4096 不再于容量上限一次性清空）；另 cmd 录制 5 epoch 合计 bindp 4.7 + binds 2.2 + const 0.6 + dispatch 7.7 + barrier 0.7 = 15.9 ms（约 0.4 ms/图，40 图），与 ensure 合计 1.7 ms/图相加约 2.1 ms/图。
+- 打点口径：`MYLIB_T15_PROF=1`（仅精确 "1" 开启，默认关）时向 stderr 输出 `[t15-prof][dx12_rec]`（每次 submit 前的增量：sets/heaps/heap_ns/slab_alloc/slab_new/writes/write_ns/upd/rebuild/skip/sort_ns/views_ns/upd_ns/views(cbv/srv/uav/samp/skip)/bindcl/cmd(...)）、`[t15-prof][dx12_desc_total]`（退出累计）与 `[t15-prof][cs_batch]`（每批尾：hits/misses/ensure_ns/probe_ns/miss(alloc_ns/write_ns/insert_ns)/record/rec_ns/disp/cache_cur/cache_peak/gen）。关闭态仅多一次 static bool 判断，行为与计时不受影响。
+
+### 7.2 共享描述符堆（slab）池
+
+| 类型 | 职责 |
+|---|---|
+| `dx12_descriptor_heap_slab` | 一块 4096 个 CBV/SRV/UAV 描述符的 shader-visible 堆（约 128 KB）；bump 分配 + 空闲区间首次适配；release 仅 O(1) 追加（合并推迟到 allocate 确实放不下时做一次，避免缓存清空时 O(n² log n)）；mutex 保护 |
+| `dx12_descriptor_heap_pool` | 隶属于 `dx12_descriptor_pool`；按需申请 slab（首个 slab 用满或单 set 需求超 4096 时新建），返回 slab shared_ptr + 槽偏移 |
+| `dx12_descriptor_set` | 构造时优先从池申请连续槽位并保存 slab shared_ptr；析构归还槽位；GPU 句柄 = slab 堆首 + 槽偏移 * increment，CPU 句柄同理（`cbv_cpu_handle`）；sampler 堆保持每 set 独立（compute 路径无 sampler） |
+
+- 回退开关：`MYLIB_RHI_DESC_HEAP_POOL`，缺省开；精确 "0"（每次 set 构造时读 env）回退旧的每 set 独立堆路径。池化不可用/失败（布局需求超限或 CreateDescriptorHeap 失败）也回退独立堆。
+- 生命周期与安全：set 以 shared_ptr 持有 slab，可晚于 pool 析构；槽位仅在 set 析构时归还。同步批路径与单算子路径在 `submit_and_wait`/队列同步完成后才释放 set 引用；**deferred 路径在 pending 期间由调度器 `s.ctx`（各 entry.set 的 shared_ptr）保活批内描述符集，直到 `wait_deferred_locked` 确认 GPU 完成后才释放**。因此 pending 期间描述符缓存按旧纪元清理或按容量清空只丢缓存引用，不会释放或复用仍在 GPU 命令列表引用的 set/slab 槽位；wait 成功后槽位回到空闲表可再分配。非批单算子 dispatch 在 pending 期间仍允许（其 `submit_and_wait` 等待整个队列，见 compute_shader.h P2-3 契约）。旧每 set 独立堆回退路径的堆由命令列表 AddRef 保活，不存在槽位复用覆盖问题。旧纪元缓存条目由 compute_shader 在池纪元变化时清理（见 compute_shader.md §9）。
+- 单元测试：`tests/rhi/test_rhi_dx12.cpp` 的 `descriptor_heap_pool_sharing_and_fallback`（同 pool set 共享堆且槽句柄互异、归还后复用同堆、`MYLIB_RHI_DESC_HEAP_POOL=0` 回退独立堆且句柄在堆首）；T18 新增 `deferred_batch_descriptor_sets_pinned_until_wait`（deferred pending 中推进池纪元 + 单算子 set 分配，断言批内 set 槽位不被复用；wait 后槽位回收）与 `deferred_batch_survives_capacity_clear`（填满 256 容量后在 pending 中触发容量清空，断言 pending 期间槽位不复用、wait 后可回收，校验 deferred 批 GPU 输出）。
+
+### 7.3 同窗 A/B 读数与回归（2026-12-23）
+
+- 同窗配对（Turbo 6fecc5ae，后台有 Starward/MyDouyin/WPS 等占用，load 6–27%、CPU perf 161–172%，非清洁窗；`%TEMP%\t15_impl_20261223\ab_final_paired.log`）：默认（池开 + 大缓存）5 次 = 102.831 / 68.705 / 68.724 / 108.643 / 95.148 ms/图（中位 95.148）；回退（两开关=0）5 次 = 122.825 / 121.872 / 162.109 / 163.448 / 133.766 ms/图（中位 133.766）；配对 5/5 默认更快（−16.3% / −43.6% / −57.6% / −33.5% / −28.9%）。两臂 5-epoch loss 轨迹逐位一致（47.2747 / 42.3025 / 41.3352 / 38.4803 / 34.9219），dispatch_total 均 4860。
+- 最终构建（20:23）配对 3 周期（`%TEMP%\t15_impl_20261223\final_ab.log`，Turbo，load 12–23%、CPU perf 166–170%）：默认 104.972 / 102.333 / 103.382（中位 103.382），回退 157.981 / 158.294 / 156.850（中位 157.981），配对 −33.6% / −35.4% / −34.1%；单次默认运行 78.501 ms/图（epoch1–4：71.440 / 66.089 / 85.563 / 99.898）。
+- 回归：`test_rhi_dx12` 新增用例通过（其余 10 项通过；2 项 GLSL→HLSL 编译 X3000 既有红，旧 Debug exe 复现同签名）；`test_rhi_deferred_submit_{gl,dx12}`、`test_dx12_buffer_pool`、`test_rhi_buffer_pool`、`test_ui_rhi_batch`、`test_ui_rhi_batch_gl`、`test_gl_bind_state`、`test_gl_submit_executor`、`test_gl_device_lds`、`test_gl_buffer_pool_overflow`、`test_rhi_fallback_matrix`、`test_rhi_register_fallback`、`test_rhi_int_format`、`test_rhi_fp16_ext_probe`、`test_rhi_debug_layer` 通过。

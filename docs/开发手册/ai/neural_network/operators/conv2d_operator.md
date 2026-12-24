@@ -496,6 +496,41 @@ DX12 主战场的判定仍留 T5。
 - 4 个开关全部 `=0` 时 dispatch 计数与 T8 基线一致（1055/epoch），可整体或逐项回退。
 - 1x1 dX 绑定 `W[OC][IC]` 原生布局，若未来权重布局改变需同步复核；当前由 `ensure_params_on_gpu` 固定为 image 布局 `[OC][IC][K][K]`。
 
+### 5.9 T14：fp16 native half 快路（路线 B，2026-12-20）
+
+**开关**（每调用读 `getenv`；只认精确 `"0"` 关，未设/其他 = 缺省开；缺省极性由同窗 A/B 证明）：
+
+| 开关 | 缺省 | 语义 | 回退面 |
+|---|---|---|---|
+| `MYLIB_V3_FP16_CONV_GEMM32` | 1（开） | fp16 前向 GEMM 用 native half 32×32 寄存器分块（每线程 4×4 输出）；仅 `fp16 + DX12 + 路线 B + native 可用` 进入，并改 dispatch 为 `ceil(OC/32)/ceil(tile_count/32)` | `=0` 回退 T13 的 fp16 8×8（原生/路线 A 按 dtype 选择）；路线 A/GL 恒走 8×8 或 `_fp16` |
+| `MYLIB_V3_FP16_CONV_BWD_GEMM` | 1（开） | fp16 反向走 GEMM 快路（T2/T9 的同一门槛与路径：col 打包 + dX 32×32、1×1 dX 直达、dW 32×32 split-K、db 融合），改用 native half 变体；仅 `fp16 + DX12 + 路线 B + native 可用` 进入；参数梯度 dW/db 仍 fp32；**dX / 1×1 dX / dW 三个 GEMM 的乘积是 half×half（half2 源码，DXC IR `fmul fast half`）+ fp32 累加**，K-tile 级溢出保护：载入 tile 后 wave 内求 `max|A|/max|B|`，`maxA*maxB ≤ 60000` 走 half2 快路、否则该 tile 整块回退 fp32 乘积（loss-scaled 梯度下不再产生 inf/NaN/丢步）；col 核是纯搬运（name `conv2d_backward_input_col_fp16`，不含 `_fp16_native`） | `=0` 或路线 A/LEGACY/native 不可用 ⇒ 回退 T13 旧逐元素/组归约 fp16 反向内核（行为同改前） |
+
+**路线选择与回退**：`Trainer` 整 run 默认路线 B（`rhi::fp16_legacy_fp32=false`，让经审计的 `_fp16_native`
+快路可达），析构恢复；回退 T13 路线 A（存储 fp16 + 计算 fp32）用进程 env
+`RHI_FP16_LEGACY_FP32=1` 或 `MYLIB_V3_FP16_NATIVE=0`（Trainer init 读，钉 `legacy=true`）。
+`conv2d_operator` 的新快路统一经 `gpu::shaders::fp16_native_route(true)`（非 LEGACY ∧ DXC native 可用）
+门控；未通过审计/不可用时自动走回退内核，语义不变。
+
+**与 fp32 快路的差异**：native half 变体的操作数为 packed half（读端 `f16tof32`），共享内存
+`float16_t`，K 维累加器恒 float；前向 GEMM 沿用既有 native 8×8 的 half×half→widen→float 口径；
+反向 dX/1×1 dX/dW GEMM 的乘积在 half 域（`half2` 源码 → DXC DXIL `fmul fast half` → `fpext float`），
+每 K-tile 用 `WaveActiveMax` 求 `max|A|*max|B|` 做溢出界：≤60000 走 half2 快路，否则整 tile 回退
+fp32 乘积（保证任意有限 half 输入不溢出、GradScaler S=65536 下 skipped=0/0 NaN；NaN/Inf 仍按原
+语义传播）。主权重/优化器状态/BN 统计/loss 恒 fp32。新内核只在 `fp16 && DX12 && 路线 B` 生效，
+fp32 路径零改动。**不使用** T2 已回滚的 fp32 64×64/64×32 分块或跨节点整段合批（D3）。
+**T14 修复轮诊断（未改实现，登记后续）**：packed half 逐元素 32-bit 读 + 每 half 两次
+`InterlockedAnd/Or` 写回是明确内存访问开销（forward/dX/dW 共用）；col 缓冲每调用重新分配（1×1 dX
+已免 col）；每 K-tile 2 次 barrier（溢出保护复用第 1 次）；shared 1.0–2.1KB / 64 线程 / 16 fp32
+累加器，shared 不限制占用率，驱动侧寄存器/占用率不可观测（无 SASS 工具）。
+
+**对拍与读数**：`test_v3_train_gpu::t14_fp16_native_env_parity`（yolov8n、160×160、四臂：
+fp32 / 路线B 新快路开 / 路线B 新快路关 / 路线A；比较全参数梯度与 det 前向）2026-12-22 修复轮
+重建复跑 exit=0（6/6）：B 新快路 vs B 旧核 `max_abs=0.0104309`（ref_scale=0.92981、0 NaN）；
+B vs fp32 `max_abs=0.0053086`；A vs fp32 `max_abs=0.0195916`；det 前向 B vs fp32
+`max_abs=0.0011631`、A vs fp32 `0.00111929`；`bwd_gpu=37 failed=0`。
+`test_v3_train_fp16` 4/4 exit=0（路线 B/A 对拍、CPU no-op、GradScaler 增/丢步）。
+同窗 A/B 与 5-epoch 读数见 `docs/开发手册/ai/neural_network/v3/train.md` §13.24。
+
 ## 6. 完整示例
 
 示例未在本环境编译，属源码推导。

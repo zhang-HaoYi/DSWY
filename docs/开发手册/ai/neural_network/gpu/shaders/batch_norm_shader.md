@@ -323,6 +323,26 @@ uniform 必须是 int 类型，把 float 的位模式塞进 int 槽位可以逐�
 
 不能。统计与参数缓冲按 P3 约定保持 plain fp32，只有激活系缓冲 pack。eps=1e-5 在 half 域是 denormal，var+eps 与 sqrt 必须留在 fp32 域，见 [§5.3](#53-p3-存储分工)。
 
+## T14：空间并行快路的 packed half 变体
+
+新增 4 个 DX12 HLSL（name 不含 `_fp16_native`，纯 packed half 读写 + float 计算，fxc cs_5_1 即可）：
+`k_bn_stats_partial_fp16_hlsl`、`k_bn_normalize_fp16_hlsl`、`k_bn_bwd_partial_fp16_hlsl`、
+`k_bn_bwd_dx_fp16_hlsl`。它们与对应 fp32 快路逐项同构：仅把激活系缓冲（X/xhat/dy/dx）换成
+packed half 读写；组内树形归约、mean/var/inv_std、dgamma/dbeta 与 eps 口径保持 fp32（C4）。
+`k_bn_stats_finalize`/`k_bn_bwd_finalize` 不随激活精度变化，复用 fp32 版。
+
+**T14 修复轮核对**：这 4 个变体是 **fp16 存储 + fp32 计算/归约**（激活读写 packed half，
+组内归约、mean/var/inv_std、dgamma/dbeta 与 eps 全在 float 域），与「native half 计算」不是一回事；
+name 不含 `_fp16_native` 与其实现一致，文档不将其称作 native half。没有 half 乘/加数值快路
+（BN 统计/参数必须保持 fp32，C4/E4）。命名/门控无须改动。
+
+门控：`batch_norm_operator` 仅在 `dtype==fp16 && DX12 && fp16_native_route(true)` 且
+`MYLIB_V3_BN_FAST != "0"` 且每通道元素数 `T=EC/C >= 4096` 时走空间并行 fp16 变体；
+fp32 行为不变。**路线 A（LEGACY）保持 T5 前的旧单通道两遍方差路径**（`k_bn_stats_forward_fp16_hlsl`
+与 `k_bn_backward_fp16_hlsl`），因此 T13 路线 A 数值轨迹不变；空间并行版的
+`var = E[x²] − E[x]²` 与旧版两遍方差只在 fp32 浮点结合序上有差异（fp32 快路自 T5 起即如此）。
+回退：`MYLIB_V3_BN_FAST=0`，或 `RHI_FP16_LEGACY_FP32=1` / `MYLIB_V3_FP16_NATIVE=0`。
+
 **Q：stats 内核为什么一个线程扫三遍数据？**
 
 一个通道的 mean、var、normalized 有数据依赖，归约顺序固定后由单线程串行完成，避免跨线程同步。代价是每通道三次线性扫描，dispatch 长度是 C。

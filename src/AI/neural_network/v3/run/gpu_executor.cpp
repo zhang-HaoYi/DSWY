@@ -70,6 +70,14 @@ namespace {
 using compute::compute_device;
 namespace gpu_ns = AI::neural_network::gpu;
 
+// T10：CPU 镜像直写开关（与 train_session.cpp 的 env_switch_on 同名同口径：
+// 缺省开；仅精确 "0" 回退 download_from_gpu + Tensor(shape, host) 的旧两拷路径）。
+bool materialize_direct_enabled() noexcept {
+    const char* e = std::getenv("MYLIB_V3_TRAIN_MATERIALIZE_DIRECT");
+    if (e == nullptr) return true;
+    return std::string(e) != "0";
+}
+
 // ── 数值度量（与 tests/ai/neural_network/v3/test_op_parity_common.h 同口径） ──
 // 朴素 ULP：fp32 位型到单调整型的映射（跨 0/负数正确）。
 std::uint32_t ulp_diff(float a, float b) {
@@ -1078,17 +1086,33 @@ private:
             return false;
         }
         auto& ctx = compute::compute_context::instance();
-        if (!ctx.download_from_gpu(g)) {
-            err = ctx.last_error();
-            return false;
+        if (materialize_direct_enabled()) {
+            // T10：直写 Tensor::data()，不再经 g.host_data() 中间镜像二次拷贝
+            const std::size_t n = g.element_count();
+            std::vector<size_t> shape;
+            if (g.has_shape()) shape = g.shape();
+            std::size_t expected = 1;
+            for (size_t d : shape) expected *= d;
+            if (shape.empty() || expected != n) shape = {n};
+            Tensor t(shape);
+            if (!ctx.download_from_gpu_into(g, t.data(), t.size())) {
+                err = ctx.last_error();
+                return false;
+            }
+            fs.cpu[s] = std::move(t);
+        } else {
+            if (!ctx.download_from_gpu(g)) {
+                err = ctx.last_error();
+                return false;
+            }
+            const std::vector<float>& host = g.host_data();
+            std::vector<size_t> shape;
+            if (g.has_shape()) shape = g.shape();
+            std::size_t expected = 1;
+            for (size_t d : shape) expected *= d;
+            if (shape.empty() || expected != host.size()) shape = {host.size()};
+            fs.cpu[s] = Tensor(shape, host);
         }
-        const std::vector<float>& host = g.host_data();
-        std::vector<size_t> shape;
-        if (g.has_shape()) shape = g.shape();
-        std::size_t expected = 1;
-        for (size_t d : shape) expected *= d;
-        if (shape.empty() || expected != host.size()) shape = {host.size()};
-        fs.cpu[s] = Tensor(shape, host);
         fs.cpu_ready[s] = 1;
         fs.mirror_done.insert(value);
         ++stats.downloads;

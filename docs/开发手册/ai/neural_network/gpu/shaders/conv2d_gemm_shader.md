@@ -346,3 +346,26 @@ while (remaining > 0) {
 **Q：tile_count 可以任意大吗？**
 
 受三重限制：col 单块元素预算（budget/R）、总列数 S_total、设备工作组数上限的 8 倍。R 或 OC 超出设备调度组上限时宿主直接报错不跑 GPU，见 [§5.2](#52-守护分支)。
+
+## T14：native half 32×32 分块 GEMM
+
+`k_conv2d_gemm_tiled32_fp16_native_hlsl`（name 含 `_fp16_native` ⇒ DXC cs_6_2）把 fp32 已验证的
+32×32 寄存器分块（每线程 4×4 输出、W/col 共享内存复用 4 倍、K 累加序不变）搬到 fp16：
+packed half 的 W/col 半字读取、`groupshared float16_t sW[32][8]/sCol[8][32]`、
+内层 half×half 乘 → widen float → float 累加（与既有 native 8×8 前向同一乘积口径），
+输出仍半字原子写回、按 NCHW 写回。T13 的 fp16 前向 GEMM 每线程 1 输出、每 K=8 仅 8 次 FMA
+2 次 barrier，是 fp16 慢于 fp32 的主因之一；本变体把算术/同步比提高 16×。
+
+门控：`conv2d_operator` 仅在 `input.dtype()==fp16 && DX12 && fp16_native_route(true)` 且
+`MYLIB_V3_FP16_CONV_GEMM32 != "0"` 时选中并改用 `ceil(OC/32)/ceil(tile_count/32)` 的 dispatch；
+否则保持 8×8 fp16（路线 A / LEGACY / native 不可用 / 开关关）。回退：
+`MYLIB_V3_FP16_CONV_GEMM32=0`，或 `RHI_FP16_LEGACY_FP32=1` / `MYLIB_V3_FP16_NATIVE=0`。
+该 32×32 是对 fp16 8×8 的评估，不是 T2 已回滚的 fp32 64×64/64×32 尝试（D3 禁区未重试）。
+
+**T14 修复轮诊断（前向，未改实现）**：内层 `acc += (float)(wv * sCol[...])` 中 `wv/sCol` 为
+`float16_t`，DXC cs_6_2 `-enable-16bit-types` 的 DXIL IR 为 `fmul fast half` + `fpext float`（真实
+half 乘 + fp32 累加）；前向激活/权重不参与 GradScaler 缩放，未加反向 GEMM 的 tile 溢出保护。
+每线程 16 个 fp32 累加器、64 线程/组、shared 1KB（不构成占用率限制）；载入为逐元素 32-bit uint
+半字读（未向量化），Ybuf 写回为每 half 两次 `InterlockedAnd/Or`（packed half 输出既有方式，明确
+的内存访问开销，后续可评估相邻偶奇列 32-bit 直写）；每 K-tile 2 次组 barrier，无原子归约。
+驱动侧物理寄存器/SASS 占用率不可观测（仅 DXC DXIL IR 静态证据）。

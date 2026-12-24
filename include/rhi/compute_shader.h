@@ -27,6 +27,8 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
+#include <chrono>
 #include <mutex>
 #include <glm/glm.hpp>
 #include <unordered_map>
@@ -44,6 +46,109 @@ namespace rhi {
         mylib::debug::env_on("RHI_DESC_CACHE_FORCE_HASH_COLLISION");
     inline bool desc_cache_skip_bucket_compare =
         mylib::debug::env_on("RHI_DESC_CACHE_NO_BUCKET_COMPARE");
+
+    // ==================== T15 CPU 侧录制成本打点（env MYLIB_T15_PROF=1；默认关） ====================
+    // 拆解 ensure_descriptor_set（排序/指纹/桶比对/未命中分配+写入+插键）、record_batch_dispatch
+    // （逐 dispatch 录制）与描述符缓存命中率；仅精确 "1" 开启，关闭态只多一次 static bool 判断。
+    // 每批开批尾（end_batch_submit_internal）向 stderr 打印一行增量 [t15-prof][cs_batch]。
+    namespace t15_cs_prof {
+        // T15 退出累计：std::atexit 显式登记（不再用带析构的 inline reporter——未被 ODR-use
+        // 时析构不登记，且依赖静态析构次序有 UB 风险）。计数/打印互斥对象用 new 分配后
+        // 不释放（故意泄漏），退出期不依赖任何静态对象的析构次序；只读 POD 原子量。
+        inline void flush_at_exit();
+        inline bool enabled() {
+            static const bool e = []() {
+                const char* v = std::getenv("MYLIB_T15_PROF");
+                const bool on = v && v[0] == '1' && v[1] == '\0';
+                if (on) std::atexit(flush_at_exit);
+                return on;
+            }();
+            return e;
+        }
+        inline uint64_t now_ns() {
+            return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
+        struct counters {
+            std::atomic<uint64_t> ensure_calls{0}, hits{0}, misses{0}, ensure_ns{0};
+            std::atomic<uint64_t> probe_ns{0}, miss_alloc_ns{0}, miss_write_ns{0}, miss_insert_ns{0};
+            std::atomic<uint64_t> record_calls{0}, record_ns{0}, dispatch_calls{0};
+            std::atomic<uint64_t> cache_cur{0}, cache_peak{0}, gen{0};
+            uint64_t p_hits=0, p_misses=0, p_ensure=0, p_probe=0, p_alloc=0, p_write=0,
+                     p_insert=0, p_rec_calls=0, p_rec_ns=0, p_disp=0;
+        };
+        inline counters& c() { static counters* inst = new counters; return *inst; }
+        inline std::mutex& print_mutex() {
+            static std::mutex* m = new std::mutex;
+            return *m;
+        }
+        inline void add(std::atomic<uint64_t>& a, uint64_t v) {
+            a.fetch_add(v, std::memory_order_relaxed);
+        }
+        struct scope_timer {
+            uint64_t t0 = 0;
+            std::atomic<uint64_t>* dst;
+            explicit scope_timer(std::atomic<uint64_t>* d) : dst(d) {
+                if (enabled()) t0 = now_ns(); else dst = nullptr;
+            }
+            ~scope_timer() {
+                if (dst) dst->fetch_add(now_ns() - t0, std::memory_order_relaxed);
+            }
+        };
+        inline uint64_t take(std::atomic<uint64_t>& a, uint64_t& p) {
+            const uint64_t v = a.load(std::memory_order_relaxed);
+            const uint64_t r = v - p;
+            p = v;
+            return r;
+        }
+        inline void print_delta(const char* tag) {
+            if (!enabled()) return;
+            std::lock_guard<std::mutex> lk(print_mutex());
+            auto& s = c();
+            const unsigned long long hits=take(s.hits,s.p_hits), misses=take(s.misses,s.p_misses),
+                ens=take(s.ensure_ns,s.p_ensure), prb=take(s.probe_ns,s.p_probe),
+                alc=take(s.miss_alloc_ns,s.p_alloc), wri=take(s.miss_write_ns,s.p_write),
+                ins=take(s.miss_insert_ns,s.p_insert), recs=take(s.record_calls,s.p_rec_calls),
+                recn=take(s.record_ns,s.p_rec_ns), disp=take(s.dispatch_calls,s.p_disp);
+            std::fprintf(stderr,
+                "[t15-prof][%s] hits=%llu misses=%llu ensure_ns=%llu probe_ns=%llu "
+                "miss(alloc_ns=%llu write_ns=%llu insert_ns=%llu) record=%llu rec_ns=%llu "
+                "disp=%llu cache_cur=%llu cache_peak=%llu gen=%llu\n",
+                tag, hits, misses, ens, prb, alc, wri, ins, recs, recn, disp,
+                s.cache_cur.load(std::memory_order_relaxed),
+                s.cache_peak.load(std::memory_order_relaxed),
+                s.gen.load(std::memory_order_relaxed));
+            std::fflush(stderr);
+        }
+        // 退出累计：直接读原子总量（不减 p_，与每批增量口径区分），格式与 print_delta 一致
+        inline void print_total(const char* tag) {
+            std::lock_guard<std::mutex> lk(print_mutex());
+            auto& s = c();
+            const unsigned long long hits=s.hits.load(std::memory_order_relaxed),
+                misses=s.misses.load(std::memory_order_relaxed),
+                ens=s.ensure_ns.load(std::memory_order_relaxed),
+                prb=s.probe_ns.load(std::memory_order_relaxed),
+                alc=s.miss_alloc_ns.load(std::memory_order_relaxed),
+                wri=s.miss_write_ns.load(std::memory_order_relaxed),
+                ins=s.miss_insert_ns.load(std::memory_order_relaxed),
+                recs=s.record_calls.load(std::memory_order_relaxed),
+                recn=s.record_ns.load(std::memory_order_relaxed),
+                disp=s.dispatch_calls.load(std::memory_order_relaxed);
+            std::fprintf(stderr,
+                "[t15-prof][%s] hits=%llu misses=%llu ensure_ns=%llu probe_ns=%llu "
+                "miss(alloc_ns=%llu write_ns=%llu insert_ns=%llu) record=%llu rec_ns=%llu "
+                "disp=%llu cache_cur=%llu cache_peak=%llu gen=%llu\n",
+                tag, hits, misses, ens, prb, alc, wri, ins, recs, recn, disp,
+                s.cache_cur.load(std::memory_order_relaxed),
+                s.cache_peak.load(std::memory_order_relaxed),
+                s.gen.load(std::memory_order_relaxed));
+            std::fflush(stderr);
+        }
+        inline void flush_at_exit() {
+            if (!enabled()) return;
+            print_total("cs_total");
+        }
+    }
 
     // 计算着色器调度维度
     struct compute_dispatch_dims {
@@ -189,6 +294,8 @@ namespace rhi {
                 std::lock_guard<std::mutex> cklk(cache_mutex_);
                 shader_cache_.clear();
                 descriptor_set_cache_.clear();
+                descriptor_cache_entries_ = 0;
+                if (t15_cs_prof::enabled()) t15_cs_prof::c().cache_cur.store(0, std::memory_order_relaxed);
             }
             // 本线程的绑定态（描述符集/管线裸指针）随之释放；其它线程的绑定态由
             // 跨线程 registry 清除（T5 退出安全：必须在描述符池/设备仍存活的此刻
@@ -314,6 +421,9 @@ namespace rhi {
         //   对象、DX12 fence 值重复等待天然有效）。
         // 安全约束：延迟提交未 wait 前 begin_batch 被拒绝（见 begin_batch 内注释）；
         //   提交后未 wait 前不得读回本批输出（与旧批「end 返回即已同步」不同，调用方责任）。
+        //   T15 修复：pending 期间 s.ctx 保活批内各 entry.set（shared_ptr）直至 wait 成功，
+        //   描述符缓存按旧纪元/容量清空不会释放或复用这些 set 的共享 slab 槽位；非批单算子
+        //   dispatch 仍允许（其 submit_and_wait 等待整个队列，P2-3），缓存清理只丢缓存引用。
         // 失败路径：end 返回失败时 token=k_deferred_invalid_token，内部已自动补齐等待
         //   （不留悬挂待等项），调用方拿到失败结果即可丢弃、无须 wait。
         deferred_submit_result end_batch_submit_deferred() {
@@ -737,6 +847,7 @@ namespace rhi {
                 // ========== 批次录制模式（Task 10）：仅录制，不执行/不同步 ==========
                 // T5：批状态按帧多槽（active_slot()=本线程槽，默认 0 号即旧单槽语义）
                 frame_slot& slot = *active_slot();
+                if (t15_cs_prof::enabled()) t15_cs_prof::add(t15_cs_prof::c().dispatch_calls, 1);
                 if (slot.batch_active.load(std::memory_order_acquire)) {
                     if (record_batch_dispatch(slot, pipeline_to_use, layout_to_use, dims)) {
                         result.success = true;
@@ -906,6 +1017,8 @@ namespace rhi {
                 {
                     std::lock_guard<std::mutex> cklk(cache_mutex_);
                     descriptor_set_cache_.clear();
+                descriptor_cache_entries_ = 0;
+                if (t15_cs_prof::enabled()) t15_cs_prof::c().cache_cur.store(0, std::memory_order_relaxed);
                 }
                 // T5：本线程绑定态的缓冲**强引用**在「已提交+已等待」后即无须保活——
                 // 立即清空，保证绑定态不把缓冲/缓冲池生存期拖到 thread_local 析构点。
@@ -973,6 +1086,8 @@ namespace rhi {
             shader_cache_.clear();
             // 着色器重建后旧描述符集可能指向旧管线资源，一并失效
             descriptor_set_cache_.clear();
+                descriptor_cache_entries_ = 0;
+                if (t15_cs_prof::enabled()) t15_cs_prof::c().cache_cur.store(0, std::memory_order_relaxed);
             bs().descriptor_set_.reset();
         }
 
@@ -1048,7 +1163,17 @@ namespace rhi {
             std::shared_ptr<descriptor_set_layout> layout;  // 布局对象需与 set 同生命周期（DX12 依赖布局计数）
             std::shared_ptr<descriptor_set> set;
         };
-        static constexpr size_t k_descriptor_cache_max = 256;
+        // T15：描述符缓存容量——MYLIB_RHI_DESC_CACHE_LARGE 缺省开（4096）；精确 "0" 回退旧 256。
+        // 打点结论：训练每 epoch 有 ~900 个不重复 (shader, 绑定内容) 组合，旧容量 256 导致
+        // 每 epoch 多次整表清空 + 重建（清空销毁 256 个 set/堆约 34ms，重建约 0.28ms/个）。
+        size_t descriptor_cache_capacity() const {
+            const char* v = std::getenv("MYLIB_RHI_DESC_CACHE_LARGE");
+            const bool large = !(v && v[0] == '0' && v[1] == '\0');
+            // 仅 DX12 启用大容量（GL 描述符集持有缓冲 shared_ptr，扩大保留会延长 GL 缓冲
+            // 生命周期；GL 保持旧 256 容量不变）。
+            if (large && device_ && device_->get_backend_type() == backend_type::directx12) return 4096u;
+            return 256u;
+        }
         // 指纹全序的栈上索引上限（典型 binding 数 ≤16；超限退堆，仅罕见路径分配）
         static constexpr size_t k_key_stack_items = 64;
         // 反证注入下的强制指纹值（FORCE=1 时所有键收敛到此桶）
@@ -1101,6 +1226,8 @@ namespace rhi {
                                    compute_pipeline* pipeline_to_use,
                                    pipeline_layout* layout_to_use,
                                    const compute_dispatch_dims& dims) {
+            t15_cs_prof::scope_timer __t15_rec(t15_cs_prof::enabled() ? &t15_cs_prof::c().record_ns : nullptr);
+            if (t15_cs_prof::enabled()) t15_cs_prof::add(t15_cs_prof::c().record_calls, 1);
             std::lock_guard<std::mutex> lk(s.m);
             if (!s.batch_active.load(std::memory_order_acquire)) return false;
             auto& B = bs();
@@ -1214,6 +1341,7 @@ namespace rhi {
             frame_slot& s = *active_slot();
             std::lock_guard<std::mutex> lk(s.m);
             if (!s.batch_active.load(std::memory_order_acquire)) return result;
+            if (t15_cs_prof::enabled()) t15_cs_prof::print_delta("cs_batch");
 
             s.recorder.end();
             if (s.recorder.get_command_count() == 0) {
@@ -1303,6 +1431,8 @@ namespace rhi {
                     device_->get_backend_type() == backend_type::directx12;
                 if (!on_pool_retire_batch_ || (retired_this_batch > 0 && !keep_on_retire)) {
                     descriptor_set_cache_.clear();
+                descriptor_cache_entries_ = 0;
+                if (t15_cs_prof::enabled()) t15_cs_prof::c().cache_cur.store(0, std::memory_order_relaxed);
                     desc_cache_clear_count_.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     desc_cache_keep_count_.fetch_add(1, std::memory_order_relaxed);
@@ -1317,8 +1447,14 @@ namespace rhi {
             // 读取，而延迟未 wait 前 begin_batch 被拒 ⇒ 无读者可误判
             s.dirty.clear();
             // V4：本段命令已全部消费并销毁（lambda 持 ctx 引用已释放），释放共享快照
-            // 上下文——下一段录制从空 entries 重建，索引从 0 重新开始
-            s.ctx.reset();
+            // 上下文——下一段录制从空 entries 重建，索引从 0 重新开始。
+            // T15 deferred 修复：延迟提交（pending）期间**不释放** s.ctx——ctx 的 entries
+            // 持有批内 set 的 shared_ptr，钉住描述符集及其共享 slab 槽位直到 GPU 完成；
+            // 否则 pending 期间缓存按旧纪元/容量清空会释放 set，新 set 复用同一 slab 槽位，
+            // 覆盖仍在命令列表执行中的描述符。释放统一推迟到 wait_deferred_locked 成功处。
+            if (!(deferred_mode && s.deferred_pending.load(std::memory_order_acquire))) {
+                s.ctx.reset();
+            }
             if (!keep_recording) {
                 s.batch_active.store(false, std::memory_order_release);
                 s.recorder.reset();
@@ -1382,11 +1518,17 @@ namespace rhi {
                     device_->get_backend_type() == backend_type::directx12;
                 if (!on_pool_retire_batch_ || (retired_this_batch > 0 && !keep_on_retire)) {
                     descriptor_set_cache_.clear();
+                descriptor_cache_entries_ = 0;
+                if (t15_cs_prof::enabled()) t15_cs_prof::c().cache_cur.store(0, std::memory_order_relaxed);
                     desc_cache_clear_count_.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     desc_cache_keep_count_.fetch_add(1, std::memory_order_relaxed);
                 }
             }
+            // T15 deferred 修复：GPU 已确认完成且批尾账本已补齐（与同步路径同位：ctx 在
+            // 退役/缓存账本之后释放），释放 pending 期间保活的批快照上下文，归还批内
+            // 描述符集引用（共享 slab 槽位随 set 析构回到空闲表，可被后续 set 复用）。
+            s.ctx.reset();
 #if RHI_DEBUG_ENABLE
             print(MES::_log, "<ComputeDispatcher> 延迟提交等待完成, token={}", token);
 #endif
@@ -1486,6 +1628,10 @@ namespace rhi {
         void ensure_descriptor_set() {
             auto& B = bs();
             if (!B.descriptor_set_pending_) return;
+            const bool __t15_on = t15_cs_prof::enabled();
+            const uint64_t __t15_e0 = __t15_on ? t15_cs_prof::now_ns() : 0;
+            t15_cs_prof::scope_timer __t15_ens(__t15_on ? &t15_cs_prof::c().ensure_ns : nullptr);
+            if (__t15_on) t15_cs_prof::add(t15_cs_prof::c().ensure_calls, 1);
             if (enable_debug_log) {
                 print(MES::_log, "<ComputeDispatcher> [DIAG] entering ensure_descriptor_set");
             }
@@ -1514,6 +1660,31 @@ namespace rhi {
 
             // ---- 池纪元（P1-1）：本 dispatch 时刻的池纪元，入指纹与完整键 ----
             const uint64_t pool_gen = pool_generation_now();
+            if (__t15_on) t15_cs_prof::c().gen.store(pool_gen, std::memory_order_relaxed);
+
+            // T15：池纪元变化 ⇒ 旧纪元条目的完整键已不可能命中（key_matches 要求相等），
+            // 主动清理避免死条目累积到容量上限后一次性清空（实测一次 ~53ms 的尖峰）。
+            if (pool_gen != last_purged_generation_) {
+                last_purged_generation_ = pool_gen;
+                size_t removed = 0;
+                for (auto it = descriptor_set_cache_.begin(); it != descriptor_set_cache_.end();) {
+                    auto& bucket = it->second;
+                    const size_t before = bucket.size();
+                    bucket.erase(std::remove_if(bucket.begin(), bucket.end(),
+                        [&](const auto& e) { return e.key.pool_generation != pool_gen; }),
+                        bucket.end());
+                    removed += before - bucket.size();
+                    if (bucket.empty()) it = descriptor_set_cache_.erase(it);
+                    else ++it;
+                }
+                if (removed > 0) {
+                    descriptor_cache_entries_ = (descriptor_cache_entries_ > removed)
+                        ? (descriptor_cache_entries_ - removed) : 0;
+                    if (__t15_on) {
+                        t15_cs_prof::c().cache_cur.store(descriptor_cache_entries_, std::memory_order_relaxed);
+                    }
+                }
+            }
 
             // ---- 1) 64 位指纹定位桶（FORCE 注入时全部收敛同桶，模拟地址复用恒同指纹） ----
             uint64_t fp = compute_fingerprint(B.shader_cache_key_, B.current_bindings_, bi, nb,
@@ -1546,13 +1717,22 @@ namespace rhi {
             if (hit) {
                 // 缓存命中：复用已创建的 set，跳过逐 buffer write
                 B.descriptor_set_ = hit->set;
+                if (__t15_on) t15_cs_prof::add(t15_cs_prof::c().hits, 1);
                 return;
+            }
+            if (__t15_on) {
+                t15_cs_prof::add(t15_cs_prof::c().misses, 1);
+                t15_cs_prof::add(t15_cs_prof::c().probe_ns, t15_cs_prof::now_ns() - __t15_e0);
             }
 
             // 缓存未命中：创建布局 + 分配 set + 写入全部 pending 绑定
-            if (descriptor_cache_entry_count() >= k_descriptor_cache_max) {
+            if (descriptor_cache_entry_count() >= descriptor_cache_capacity()) {
                 descriptor_set_cache_.clear();
+                descriptor_cache_entries_ = 0;
+                if (t15_cs_prof::enabled()) t15_cs_prof::c().cache_cur.store(0, std::memory_order_relaxed);
+                if (__t15_on) t15_cs_prof::c().cache_cur.store(0, std::memory_order_relaxed);
             }
+            const uint64_t __t15_a0 = __t15_on ? t15_cs_prof::now_ns() : 0;
             descriptor_set_layout_create_info layout_info;
             layout_info.set_index = 0;
             layout_info.bindings = B.current_bindings_;
@@ -1565,9 +1745,13 @@ namespace rhi {
             if (enable_debug_log) {
                 print(MES::_log, "<ComputeDispatcher> [DIAG] descriptor_pool::allocate OK");
             }
+            const uint64_t __t15_a1 = __t15_on ? t15_cs_prof::now_ns() : 0;
+            if (__t15_on) t15_cs_prof::add(t15_cs_prof::c().miss_alloc_ns, __t15_a1 - __t15_a0);
             if (!B.pending_writes_.empty()) {
                 set->write(B.pending_writes_);
             }
+            const uint64_t __t15_a2 = __t15_on ? t15_cs_prof::now_ns() : 0;
+            if (__t15_on) t15_cs_prof::add(t15_cs_prof::c().miss_write_ns, __t15_a2 - __t15_a1);
             if (enable_debug_log) {
                 print(MES::_log, "<ComputeDispatcher> [DIAG] descriptor set written");
             }
@@ -1588,10 +1772,18 @@ namespace rhi {
             entry.set = std::shared_ptr<descriptor_set>(set.release());
             auto& bucket = descriptor_set_cache_[fp];
             bucket.push_back(std::move(entry));
+            ++descriptor_cache_entries_;
             B.descriptor_set_ = bucket.back().set;
 
             // 登记到管线布局（与原 create_and_bind 行为一致，保持布局注册表同步）
             bind_descriptor_set(B.descriptor_set_.get(), 0);
+            if (__t15_on) {
+                const uint64_t __t15_a3 = t15_cs_prof::now_ns();
+                t15_cs_prof::add(t15_cs_prof::c().miss_insert_ns, __t15_a3 - __t15_a2);
+                const uint64_t cur = t15_cs_prof::c().cache_cur.fetch_add(1, std::memory_order_relaxed) + 1;
+                uint64_t peak = t15_cs_prof::c().cache_peak.load(std::memory_order_relaxed);
+                while (cur > peak && !t15_cs_prof::c().cache_peak.compare_exchange_weak(peak, cur)) {}
+            }
         }
 
         // ==================== V5 指纹 / 完整键工具（查找热路径零分配） ====================
@@ -1744,11 +1936,9 @@ namespace rhi {
             return true;
         }
 
-        // 缓存总条目数（桶求和；插入冷路径调用，≤32 条）
+        // 缓存总条目数（T15：O(1) 计数，调用方已持 cache_mutex_）
         size_t descriptor_cache_entry_count() const {
-            size_t n = 0;
-            for (const auto& kv : descriptor_set_cache_) n += kv.second.size();
-            return n;
+            return descriptor_cache_entries_;
         }
 
         // 提取 descriptor_write 中资源的实际对象指针（用于指纹；无资源返回 0）
@@ -1862,6 +2052,11 @@ namespace rhi {
         // 描述符集缓存：key = 64 位 FNV-1a 指纹（V5），桶内 vector 存完整键快照
         // 做二次比对（消除哈希碰撞 / 地址复用致指纹恒同的错命中），复用已创建的 set
         std::unordered_map<uint64_t, std::vector<descriptor_set_cache_entry>> descriptor_set_cache_;
+        // T15：缓存条目计数（O(1) 判满）。旧 descriptor_cache_entry_count() 每次 miss 遍历全表，
+        // 大容量缓存下每 epoch 约 900 miss × 数千条 ⇒ 每 epoch 约 18ms CPU（打点实测未计入分项）。
+        size_t descriptor_cache_entries_ = 0;
+        // T15：最近一次按池纪元清理旧条目时看到的纪元（初值 0 与未接线池纪元一致，不误清）
+        uint64_t last_purged_generation_ = 0;
         // T5：共享缓存（shader_cache_ / descriptor_set_cache_ / 描述符池分配 / 布局登记）
         // 的互斥。锁序（全局唯一，不许反向）：frame_slot::m → cache_mutex_；
         // 单独持 cache_mutex_ 不得再取任何 frame_slot::m。
@@ -1891,7 +2086,9 @@ namespace rhi {
             // 兜底时清空，shutdown 未 wait 时兜底强等一次）=====
             //
             // 【P2-3 契约】pending 期间**允许**单算子 dispatch（非批路径 dispatch() 不检查
-            // deferred_pending，仅 begin_batch 被拒）——该路径成功后会调 on_pool_retire_all_
+            // deferred_pending，仅 begin_batch 被拒）。T15 起 pending 期间 s.ctx 保活批内
+            // set：单算子路径的缓存清空/旧纪元清理只丢缓存引用，不会释放/复用这些 set 的
+            // slab 槽位（GPU 命令列表仍引用）。该路径成功后会调 on_pool_retire_all_
             // 「全量退役」，可能确认到待等批 stamp 的缓冲（同步路径账本与同步同位，无此窗口）。
             // 为何可接受：单算子路径的 submit_and_wait 是全队列同步（GL=glFinish 等全上下文
             // 全部命令 / DX12=wait_for_gpu 信号并等待队列 fence，队列按序 ⇒ 待等批早于它完成），

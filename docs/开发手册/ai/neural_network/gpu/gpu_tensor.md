@@ -33,6 +33,7 @@ GpuTensor 是神经网络分支里算子之间传递 GPU 数据的载体。它�
 2. 全程 RAII，无裸 new 持有；缓冲生命周期由 shared_ptr 管理。
 3. `host_data_` 恒为 float 容器。fp16 张量的边界转换收口在 compute_context 的 upload/download，本类不参与。
 4. 存储精度 `dtype` 描述 GPU 缓冲侧的元素存储方式，缺省 fp32 与既有调用点位级一致。
+5. `host_data_` 不是读回的必经之路：`compute_context::download_from_gpu_into`（T10）把 GPU 结果直接写入调用方缓冲（如 `Tensor::data()`），此时 `host_data_` 保持原样（通常为空），不会自动填充。依赖 `host_data_` 的消费者须走 `download_from_gpu`，见 [../compute/compute_context.md](../compute/compute_context.md) §4.8。
 
 ## 2. 引入方式与依赖
 
@@ -225,6 +226,7 @@ fp16 例：`element_count = 5` 时 `size_bytes() = (5+1)/2 × 4 = 12` 字节，�
 | 常规 CPU 初始化 | 未分配 | float 数据 | fp32 | 无 |
 | fp16 autocast | packed half | float 数据 | fp16 | compute_context upload/download（P2 落地） |
 | GPU 常驻缓存 | 已分配 | 空 | fp32 或 fp16 | 仅在需要读回时填充 host_data_ |
+| 直写下载（T10） | 已分配 | 保持原样（通常空） | fp32 或 fp16 | `download_from_gpu_into` 直接写调用方缓冲，不填 host_data_ |
 
 ## 6. 完整示例
 

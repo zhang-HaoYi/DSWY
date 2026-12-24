@@ -370,3 +370,10 @@
 原先若干调用点用 `static bool s_xxx_logged` 做「只打印一次」限流。这类守卫在**级别检查之前**置位，
 verbose 下也无法复现消息，且 `static` 状态跨实例共享，故 R3 一并移除：改由 `verbose` 级别本身承担限流。
 `print` 仍受 `MES::set_log_enable` 与 `debug_level` 双重约束。
+
+## T15 增补（2026-12-23）：逐 dispatch 录制成本打点
+
+- `MYLIB_T15_PROF=1`（精确 "1"，默认关）时对以下录制调用计次/计时并累加到 `rhi::directx12::t15_prof`（定义在 dx12_descriptor_set.h）：`bind_compute_pipeline`（cmd_bindp_calls/ns）、`bind_compute_descriptor_set`（cmd_binds_calls/ns，含 dx12_set 直调与基类 override）、`set_compute_root_constants`（cmd_const_calls/ns）、`dispatch`（cmd_disp_calls/ns）、`uav_barrier`（cmd_bar_calls/ns）。
+- 每次 `submit_and_wait_with_timeout` 开始前向 stderr 打印一行增量 `[t15-prof][dx12_rec]`（含描述符侧的 sets/heaps/slab_alloc/views/write_ns/upd_ns 与上述 cmd 调用计数/耗时），进程退出打印 `[t15-prof][dx12_desc_total]`（**累计总量**；经 `std::atexit` 显式登记，计数/打印互斥对象堆分配不析构，不依赖静态析构次序）。
+- 实测（zhizhiworkroom batch8 5 epoch，4860 dispatch、40 图）：cmd 录制合计 bindp 4.7 ms、binds 2.2 ms、const 0.6 ms、dispatch 7.7 ms、barrier 0.7 ms（合计 15.9 ms，约 0.4 ms/图），加描述符侧 ensure 67.6 ms/5 epoch（1.7 ms/图）后 RHI 录制/描述符 CPU 约 2.1 ms/图。关闭态仅一次 static bool 判断。
+- 同文件内既有 RHI_TRACE 热路径日志纪律不变；打点只增计数，不改变录制命令顺序与语义。

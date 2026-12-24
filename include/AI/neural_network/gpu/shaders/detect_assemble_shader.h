@@ -925,4 +925,84 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// T14：阶段 C 头 dx 就地融合加的 packed half 变体（与 fp32 版同一映射/push_constants；
+// cls += reg 在 half 域逐元素做，两 half 操作数的和经 float 精确求和再舍入 half 与
+// 路线 A 的 float 相加写 half 逐位一致）。name 不含 `_fp16_native`（无需 DXC）。
+inline const char* k_detect_bwd_add_fused_fp16_hlsl = R"(
+RWStructuredBuffer<uint> C0 : register(u0);
+RWStructuredBuffer<uint> R0 : register(u1);
+RWStructuredBuffer<uint> C1 : register(u2);
+RWStructuredBuffer<uint> R1 : register(u3);
+RWStructuredBuffer<uint> C2 : register(u4);
+RWStructuredBuffer<uint> R2 : register(u5);
+RWStructuredBuffer<uint> C3 : register(u6);
+RWStructuredBuffer<uint> R3 : register(u7);
+
+cbuffer DetectBwdAddFusedFp16Params : register(b0) {
+    int push_constant_1_0;   // total
+    int push_constant_1_1;   // ns
+    int push_constant_1_2;   // off0
+    int push_constant_1_3;   // off1
+    int push_constant_1_4;   // off2
+    int push_constant_1_5;   // off3
+    int push_constant_1_6;   // cnt0
+    int push_constant_1_7;   // cnt1
+    int push_constant_1_8;   // cnt2
+    int push_constant_1_9;   // cnt3
+    int push_constant_1_10;  // placeholder
+    int push_constant_1_11;  // placeholder
+    int push_constant_1_12;  // placeholder
+    int push_constant_1_13;  // placeholder
+    int push_constant_1_14;  // placeholder
+    int push_constant_1_15;  // placeholder
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int idx = int(DTid.x);
+    int total = push_constant_1_0;
+    if (idx >= total) return;
+    int ns = push_constant_1_1;
+    int o0 = push_constant_1_2, o1 = push_constant_1_3;
+    int o2 = push_constant_1_4, o3 = push_constant_1_5;
+    int c0 = push_constant_1_6, c1 = push_constant_1_7;
+    int c2 = push_constant_1_8, c3 = push_constant_1_9;
+    int l = -1;
+    uint wc = 0u, wr = 0u;
+    if (idx >= o0 && idx < o0 + c0) {
+        l = idx - o0;
+        wc = C0[l >> 1]; wr = R0[l >> 1];
+        uint hc = f32tof16(((l & 1) == 0 ? f16tof32(wc & 0xFFFFu) : f16tof32(wc >> 16))
+                           + ((l & 1) == 0 ? f16tof32(wr & 0xFFFFu) : f16tof32(wr >> 16))) & 0xFFFFu;
+        uint mask = ((l & 1) == 0) ? 0xFFFF0000u : 0x0000FFFFu;
+        uint ins = ((l & 1) == 0) ? hc : (hc << 16);
+        InterlockedAnd(C0[l >> 1], mask); InterlockedOr(C0[l >> 1], ins);
+    } else if (ns > 1 && idx >= o1 && idx < o1 + c1) {
+        l = idx - o1;
+        wc = C1[l >> 1]; wr = R1[l >> 1];
+        uint hc = f32tof16(((l & 1) == 0 ? f16tof32(wc & 0xFFFFu) : f16tof32(wc >> 16))
+                           + ((l & 1) == 0 ? f16tof32(wr & 0xFFFFu) : f16tof32(wr >> 16))) & 0xFFFFu;
+        uint mask = ((l & 1) == 0) ? 0xFFFF0000u : 0x0000FFFFu;
+        uint ins = ((l & 1) == 0) ? hc : (hc << 16);
+        InterlockedAnd(C1[l >> 1], mask); InterlockedOr(C1[l >> 1], ins);
+    } else if (ns > 2 && idx >= o2 && idx < o2 + c2) {
+        l = idx - o2;
+        wc = C2[l >> 1]; wr = R2[l >> 1];
+        uint hc = f32tof16(((l & 1) == 0 ? f16tof32(wc & 0xFFFFu) : f16tof32(wc >> 16))
+                           + ((l & 1) == 0 ? f16tof32(wr & 0xFFFFu) : f16tof32(wr >> 16))) & 0xFFFFu;
+        uint mask = ((l & 1) == 0) ? 0xFFFF0000u : 0x0000FFFFu;
+        uint ins = ((l & 1) == 0) ? hc : (hc << 16);
+        InterlockedAnd(C2[l >> 1], mask); InterlockedOr(C2[l >> 1], ins);
+    } else if (ns > 3 && idx >= o3 && idx < o3 + c3) {
+        l = idx - o3;
+        wc = C3[l >> 1]; wr = R3[l >> 1];
+        uint hc = f32tof16(((l & 1) == 0 ? f16tof32(wc & 0xFFFFu) : f16tof32(wc >> 16))
+                           + ((l & 1) == 0 ? f16tof32(wr & 0xFFFFu) : f16tof32(wr >> 16))) & 0xFFFFu;
+        uint mask = ((l & 1) == 0) ? 0xFFFF0000u : 0x0000FFFFu;
+        uint ins = ((l & 1) == 0) ? hc : (hc << 16);
+        InterlockedAnd(C3[l >> 1], mask); InterlockedOr(C3[l >> 1], ins);
+    }
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

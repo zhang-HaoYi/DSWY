@@ -509,9 +509,15 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
         const char* fast_env = std::getenv("MYLIB_V3_BN_FAST");
         // T >= 4096 才值得走 3 次 dispatch 的空间并行路径；小空间层旧单通道路径更快
         // （旧版每通道 1 线程，T 小则无瓶颈，而多出的 dispatch 反而贵）。
-        const bool bn_fast = (input.dtype() == gpu::GpuDType::fp32) && (EC / C) >= 4096 &&
-                             !(fast_env != nullptr && std::string(fast_env) == "0");
         const bool d12 = (ctx.backend() == rhi::backend_type::directx12);
+        // T14：DX12 下 fp16 也走空间并行（packed half 读写变体；统计/归约/eps 恒 fp32）。
+        // 仅路线 B（非 LEGACY 且 native 可用）生效：路线 A 保留 T13 旧单通道路径与
+        // 其两遍方差口径（路线 A 行为/轨迹不变）。
+        const bool bn_fp16_fast = (input.dtype() == gpu::GpuDType::fp16) && d12 &&
+                                  gpu::shaders::fp16_native_route(true);
+        const bool bn_fast = ((input.dtype() == gpu::GpuDType::fp32) || bn_fp16_fast) &&
+                             (EC / C) >= 4096 &&
+                             !(fast_env != nullptr && std::string(fast_env) == "0");
         if (bn_fast) {
             static constexpr std::size_t kLocal = 256;
             const std::size_t T = EC / C;   // 每通道元素数 = B*H*W
@@ -527,9 +533,12 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
             // A：部分和（每通道 G 段，每段 256 线程组）
             {
                 rhi::compute_shader_config cfg;
-                cfg.shader_source = d12 ? gpu::shaders::k_bn_stats_partial_hlsl
-                                        : gpu::shaders::k_bn_stats_partial_glsl;
-                cfg.name = d12 ? "bn_stats_partial_hlsl" : "bn_stats_partial_gl";
+                cfg.shader_source = bn_fp16_fast
+                                        ? gpu::shaders::k_bn_stats_partial_fp16_hlsl
+                                        : (d12 ? gpu::shaders::k_bn_stats_partial_hlsl
+                                               : gpu::shaders::k_bn_stats_partial_glsl);
+                cfg.name = bn_fp16_fast ? "bn_stats_partial_fp16_hlsl"
+                                        : (d12 ? "bn_stats_partial_hlsl" : "bn_stats_partial_gl");
                 cfg.entry_point = "main";
                 cfg.local_size_x = static_cast<uint32_t>(kLocal);
                 cfg.push_constants = {static_cast<uint32_t>(C), static_cast<uint32_t>(EC),
@@ -586,9 +595,12 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::forward_gpu_impl(
             // C：元素并行归一化（写入驻留 xhat 缓冲）
             {
                 rhi::compute_shader_config cfg;
-                cfg.shader_source = d12 ? gpu::shaders::k_bn_normalize_hlsl
-                                        : gpu::shaders::k_bn_normalize_glsl;
-                cfg.name = d12 ? "bn_normalize_hlsl" : "bn_normalize_gl";
+                cfg.shader_source = bn_fp16_fast
+                                        ? gpu::shaders::k_bn_normalize_fp16_hlsl
+                                        : (d12 ? gpu::shaders::k_bn_normalize_hlsl
+                                               : gpu::shaders::k_bn_normalize_glsl);
+                cfg.name = bn_fp16_fast ? "bn_normalize_fp16_hlsl"
+                                        : (d12 ? "bn_normalize_hlsl" : "bn_normalize_gl");
                 cfg.entry_point = "main";
                 cfg.local_size_x = static_cast<uint32_t>(kLocal);
                 cfg.push_constants = {static_cast<uint32_t>(C), static_cast<uint32_t>(EC),
@@ -1080,10 +1092,14 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
     std::memcpy(&eps_bits, &eps_, sizeof(float));
 
     // T5：fp32 反向走空间并行（部分和 + 归约 + 元素并行 dx）；fp16 与关闭开关保持旧核。
+    // T14：DX12 下 fp16 也走空间并行（packed half 读写变体；dgamma/dbeta 恒 fp32）。
     const char* bwd_fast_env = std::getenv("MYLIB_V3_BN_FAST");
-    const bool bwd_fast = (bdt == gpu::GpuDType::fp32) && (EC / C) >= 4096 &&
-                          !(bwd_fast_env != nullptr && std::string(bwd_fast_env) == "0");
     const bool bwd_d12 = (ctx.backend() == rhi::backend_type::directx12);
+    const bool bwd_fp16_fast = (bdt == gpu::GpuDType::fp16) && bwd_d12 &&
+                               gpu::shaders::fp16_native_route(true);
+    const bool bwd_fast = ((bdt == gpu::GpuDType::fp32) || bwd_fp16_fast) &&
+                          (EC / C) >= 4096 &&
+                          !(bwd_fast_env != nullptr && std::string(bwd_fast_env) == "0");
     if (bwd_fast) {
         static constexpr std::size_t kLocal = 256;
         const std::size_t T = EC / C;
@@ -1099,9 +1115,12 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
         // 部分和：u0=xhat, u1=dy, u2=part
         {
             rhi::compute_shader_config cfg;
-            cfg.shader_source = bwd_d12 ? gpu::shaders::k_bn_bwd_partial_hlsl
-                                        : gpu::shaders::k_bn_bwd_partial_glsl;
-            cfg.name = bwd_d12 ? "bn_bwd_partial_hlsl" : "bn_bwd_partial_gl";
+            cfg.shader_source = bwd_fp16_fast
+                                    ? gpu::shaders::k_bn_bwd_partial_fp16_hlsl
+                                    : (bwd_d12 ? gpu::shaders::k_bn_bwd_partial_hlsl
+                                               : gpu::shaders::k_bn_bwd_partial_glsl);
+            cfg.name = bwd_fp16_fast ? "bn_bwd_partial_fp16_hlsl"
+                                     : (bwd_d12 ? "bn_bwd_partial_hlsl" : "bn_bwd_partial_gl");
             cfg.entry_point = "main";
             cfg.local_size_x = static_cast<uint32_t>(kLocal);
             cfg.push_constants = {static_cast<uint32_t>(C), static_cast<uint32_t>(EC),
@@ -1154,9 +1173,12 @@ mylib::result<gpu::GpuTensor> BatchNormOperator::backward_gpu_tensor(
         // dx：u0=xhat, u1=dy, u2=gamma, u3=var, u4=dx, u5=dgamma, u6=dbeta
         {
             rhi::compute_shader_config cfg;
-            cfg.shader_source = bwd_d12 ? gpu::shaders::k_bn_bwd_dx_hlsl
-                                        : gpu::shaders::k_bn_bwd_dx_glsl;
-            cfg.name = bwd_d12 ? "bn_bwd_dx_hlsl" : "bn_bwd_dx_gl";
+            cfg.shader_source = bwd_fp16_fast
+                                    ? gpu::shaders::k_bn_bwd_dx_fp16_hlsl
+                                    : (bwd_d12 ? gpu::shaders::k_bn_bwd_dx_hlsl
+                                               : gpu::shaders::k_bn_bwd_dx_glsl);
+            cfg.name = bwd_fp16_fast ? "bn_bwd_dx_fp16_hlsl"
+                                     : (bwd_d12 ? "bn_bwd_dx_hlsl" : "bn_bwd_dx_gl");
             cfg.entry_point = "main";
             cfg.local_size_x = static_cast<uint32_t>(kLocal);
             cfg.push_constants = {static_cast<uint32_t>(C), static_cast<uint32_t>(EC), eps_bits,

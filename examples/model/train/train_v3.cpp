@@ -273,7 +273,8 @@ void run_training_v3(TrainAppConfig& app_cfg) {
         if (device == compute::compute_device::CPU) {
             LOG_WARN("[v3] 混合精度 autocast=开启，但设备为 CPU：库侧 no-op（保持 fp32）");
         } else {
-            LOG_INFO("[v3] 混合精度 autocast=开启：路线 A（存储 fp16 + 计算 fp32）；"
+            LOG_INFO("[v3] 混合精度 autocast=开启：路线 B（native half 计算，缺省；"
+                     "env MYLIB_V3_FP16_NATIVE=0 或 RHI_FP16_LEGACY_FP32=1 回退路线 A）；"
                      "loss_scale_init={}, growth_interval={}",
                      train_cfg.loss_scale_init, train_cfg.loss_scale_growth_interval);
         }

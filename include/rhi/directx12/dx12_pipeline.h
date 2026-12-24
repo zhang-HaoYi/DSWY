@@ -38,7 +38,8 @@ namespace directx12 {
                 m_descriptor_sets.resize(set_index + 1, nullptr);
             }
             m_descriptor_sets[set_index] = set;
-            print(MES::_log, "<DX12_Pipeline_Layout> 绑定描述符集: index=" + std::to_string(set_index));
+            // T15：每次描述符缓存 miss 都走这里；原无条件 print 每次 miss 拼串+日志（热路径日志）。
+            RHI_TRACE(verbose, "<DX12_Pipeline_Layout> 绑定描述符集: index=" + std::to_string(set_index));
         }
 
         descriptor_set* get_descriptor_set(uint32_t set_index = 0) const override {
@@ -507,6 +508,8 @@ namespace directx12 {
         // D3DReflect 路径同构的布局字段（UAV 上界 / cbuffer register+size）。
         // 成功填充并返回 true；任何一步失败返回 false（调用方按原错误上抛）。
         // 仅 MYLIB_RHI_FP16_HAS_DXC 构建可用；fxc 字节码路径不触达（行为零变化）。
+        // T16：DXC 1.10 的 cs_6_10 / dx/linalg 产物同为 DXIL 容器，沿本路径反射；
+        // 是否选择 cs_6_10 由 dx12_shader 的 _sm610 标记决定，本函数不感知 profile。
         bool try_dxc_reflect_compute(const D3D12_SHADER_BYTECODE& bytecode,
                                      bool& has_cbv, uint32_t& cbv_register,
                                      uint32_t& cbv_size, uint32_t& max_uav_binding,

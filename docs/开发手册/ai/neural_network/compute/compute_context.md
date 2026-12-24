@@ -30,6 +30,7 @@ GPU 算子不直接碰 RHI 细节，全部经本单例分发。初始化失败�
 2. fp16/fp32 混合精度以 `gt.dtype()` 为转换判定的唯一权威，host 侧永远是 fp32。
 3. 批内下载前强制 `flush_batch_if_active()`，杜绝批内读回陈旧数据；上传不需 flush。
 4. 缓冲分配优先走后端缓冲池，池 acquire 失败回退直接创建一次。
+5. T10 起提供直写下载 `download_from_gpu_into`（GPU 结果直接进调用方缓冲，不经 `host_data_` 中间镜像）；语义与 `download_from_gpu` 对齐，直写不填充主机镜像。
 
 ## 2. 引入方式与依赖
 
@@ -199,9 +200,12 @@ DX12 上窗口内 `upload_to_gpu` 只入队，`end_upload_batch` 一次三段提
 
 ```cpp
 bool download_from_gpu(gpu::GpuTensor& gt, gpu::GpuDType dtype = gpu::GpuDType::fp32);
+bool download_from_gpu_into(gpu::GpuTensor& gt, float* dst, size_t dst_elements);
 bool download_from_gpu_multi(std::vector<gpu::GpuTensor>& gts);
 bool download_from_gpu_multi_ptrs(const std::vector<gpu::GpuTensor*>& gts);
 ```
+
+本节全部下载能力都只做通用编排（dtype 判定、fp16 打包/解包、容量校验、批内门禁、字节记账、错误处理），底层经 `rhi::device` 抽象接口（`include/rhi/device.h`）：单条下载（`download_from_gpu`、`download_from_gpu_into`）走 `download_buffer_from_gpu`，批量接口（`download_from_gpu_multi`、`download_from_gpu_multi_ptrs`）多于一张时走 `download_buffers_from_gpu`（该接口基类默认实现逐条回落到 `download_buffer_from_gpu`，单张时直接走单条接口）。下载路径/本节新 API 内不出现任何后端专用类型或分支：OpenGL（map/memcpy/unmap）、DX12（READBACK 暂存 + 三段提交）、Vulkan（`vk_device.h` 实现，按 word 读回；AI compute 的候选链在 `initialize` 中显式排除 vulkan，故经 compute_context 不会选中）与 debug 包装层（`debug_device.h` 透传）都经同一组 `rhi::device` 虚接口。
 
 #### `download_from_gpu`
 
@@ -210,6 +214,35 @@ bool download_from_gpu_multi_ptrs(const std::vector<gpu::GpuTensor*>& gts);
 3. 无 host 镜像时先 `host_data().resize(n, 0.0f)`。
 4. fp16：下载 packed 到局部缓冲后 `unpack_half2x16` 展开成 fp32 进 host；fp32 直接下载。失败记 `last_error_ = "从 GPU 下载数据失败"`。
 5. 成功记 `note_bytes_down(gt.size_bytes())`。
+
+#### `download_from_gpu_into`（T10 直写下载）
+
+```cpp
+bool download_from_gpu_into(gpu::GpuTensor& gt, float* dst, size_t dst_elements);
+```
+
+通用读回入口：把 GPU 结果直接写进调用方缓冲，跳过 `GpuTensor::host_data_` 中间镜像，供需要把结果装进 `Tensor` 等自有容器的调用方消除二次拷贝。语义与 `download_from_gpu` 逐条对齐：
+
+1. `!device_ || !gt.buffer_ptr()` 返回 `false`。
+2. 容量校验先于批门禁：`dst == nullptr || dst_elements < gt.element_count()` 返回 `false`，只设 `last_error_ = "目标缓冲为空或容量不足（需 N 个 float）"`，不 flush、不记账。
+3. 批录制中先 `flush_batch_if_active()`，并记 `note_batch_flush` 与 `note_batch_io("download", gt.size_bytes())`（与 `download_from_gpu` 同门禁）。
+4. 转换判定以 `gt.dtype()` 为唯一权威：fp32 直接 `download_buffer_from_gpu` 写 `dst`；fp16 先读 packed 到局部缓冲再 `unpack_half2x16` 展开成 fp32 写 `dst`。失败记 `last_error_ = "从 GPU 下载数据失败"`。
+5. 成功记 `note_bytes_down(gt.size_bytes())`（fp16 自动减半）。
+6. 不读写 `gt.host_data_`：直写后主机镜像**不会**自动填充（保持原有内容或为空），需要镜像的调用方仍走 `download_from_gpu`。
+
+调用方典型用法（先按 shape 构造 `Tensor`，再直写其 `data()`）：
+
+```cpp
+Tensor t(shape);
+if (!ctx.download_from_gpu_into(g, t.data(), t.size())) { /* 用 ctx.last_error() 报错 */ }
+```
+
+| 后端 | 经 `rhi::device::download_buffer_from_gpu` 的直写路径 | 证据 |
+|---|---|---|
+| OpenGL | 支持（`gl_device.h` map/memcpy/unmap） | `test_v3_train_batch` 的 `t10_materialize.direct_download_gl`（fp32/fp16 逐位一致、字节与批门禁） |
+| DX12 | 支持（`dx12_device.h` 三段提交） | `test_v3_train_batch` 的 `t10_materialize.direct_download_dx12`；`test_v3_train_gpu` 的 `t10_materialize_direct_parity`（训练 materialize 直写/旧路径逐位一致） |
+| Vulkan | 实现存在（`vk_device.h`），但 `compute_context::initialize` 候选链排除 vk，AI compute 不选中 | 代码审计，无运行时用例 |
+| debug 包装层 | 支持（`debug_device.h` 透传 `download_buffer_from_gpu`） | 代码审计，无独立用例 |
 
 #### `download_from_gpu_multi`（引用版）
 
@@ -250,6 +283,7 @@ std::uint64_t advance_generation_for_test();
 | 缓冲分配失败 | `GPU 缓冲分配失败（显存不足）` |
 | 上传失败 | `上传数据到 GPU 失败` |
 | 单张/批量下载失败 | `从 GPU 下载数据失败` / `从 GPU 批量下载数据失败` |
+| 直写下载容量校验失败 | `目标缓冲为空或容量不足（需 N 个 float）` |
 
 ### 5.2 fp16 边界语义
 
@@ -257,7 +291,7 @@ std::uint64_t advance_generation_for_test();
 |---|---|
 | 分配 | fp16 按 `(n+1)/2` 个 word 计字节 |
 | 上传 | host 恒 fp32，经 [../core/fp16.md](../core/fp16.md) 打包后上传 |
-| 下载 | packed 读回后解包成 fp32，loss 与 CPU 下游永远拿 fp32 |
+| 下载 | packed 读回后解包成 fp32，loss 与 CPU 下游永远拿 fp32；直写接口同样展开后写调用方 dst |
 | 记账 | 字节口径 `gt.size_bytes()`，fp16 自动减半 |
 | 判定权威 | `gt.dtype()`，函数的 `dtype` 形参不参与运算 |
 

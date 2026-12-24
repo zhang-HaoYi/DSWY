@@ -239,6 +239,13 @@ struct TrainGpuStats {
     std::uint64_t fwd_batch_cpu_nodes = 0;
     std::uint64_t bwd_batch_cpu_nodes = 0;
     std::uint64_t lazy_mirror_downloads = 0; // 惰性物化实际下载次数（vs eager 逐节点下载）
+    // T10 materialize 接管：CPU 镜像/梯度读回的直写与旧两拷路径计数（累计，不受 COPY_STATS
+    // 开关门控）。直写档 materialize_copy_bytes 恒 0；旧路径（MYLIB_V3_TRAIN_MATERIALIZE_DIRECT=0）
+    // 每次物化记一份 host_data -> Tensor 的二次拷贝字节。
+    std::uint64_t materialize_direct_calls = 0;
+    std::uint64_t materialize_direct_bytes = 0;
+    std::uint64_t materialize_legacy_calls = 0;
+    std::uint64_t materialize_copy_bytes = 0;
     // T8-3 GPU 常驻反向：GPU 侧梯度累加次数、梯度下载/上传次数、参数梯度读回节点数
     std::uint64_t gpu_grad_add_gpu_calls = 0;
     std::uint64_t gpu_grad_downloads = 0;

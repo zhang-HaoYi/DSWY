@@ -456,8 +456,9 @@ private:
     // 由成员析构恢复进入前状态；因此 set_device 预热、前向、反向、sync_params_to_gpu
     // 与验证前向全部落在同一 precision_scope 内。fp32 缺省时不构造（零状态变化）。
     std::unique_ptr<compute::precision_scope> precision_scope_;
-    // 路线 A 钉住（rhi::fp16_legacy_fp32=true，语义同 GpuExecSession 的 track="A"）：
-    // 保证 v3 训练在 fp16 存储下不被 DXC native `_fp16_native`/路线 B 抢走；
+    // run 级路线钉住（T14 起默认路线 B：rhi::fp16_legacy_fp32=false，经审计的
+    // `_fp16_native` 快路才被选中；env RHI_FP16_LEGACY_FP32=1 或
+    // MYLIB_V3_FP16_NATIVE=0 ⇒ 回退 T13 路线 A，钉 legacy=true）。
     // 析构恢复进入前值，不改变 v1 与 v3 推理既有行为。
     bool saved_fp16_legacy_ = false;
     bool route_a_pinned_ = false;

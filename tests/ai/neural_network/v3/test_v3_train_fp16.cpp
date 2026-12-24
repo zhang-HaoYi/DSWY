@@ -1,13 +1,14 @@
-// test_v3_train_fp16.cpp - T13：v3 训练 fp16 路线 A（存储 fp16 + 计算 fp32）验收
+// test_v3_train_fp16.cpp - T13/T14：v3 训练 fp16（路线 B native half 缺省 + 路线 A 回退）验收
 //
-// 覆盖（与方案 §11 T13 质量门对应）：
+// 覆盖（与方案 §11 T13/T14 质量门对应）：
 //   ① precision_scope 嵌套语义：外层 true 不被内层 true/false 的析构打回 false；
 //   ② CPU autocast no-op：Trainer(autocast=true, device=CPU) 与 autocast=false 的
-//      loss 轨迹与参数快照逐位一致，precision 状态/scaler 未启用、路线 A 未钉住；
-//   ③ DX12 fp16 路线 A：Trainer 整 run 内 precision_scope 活跃且 rhi::fp16_legacy_fp32
-//      被钉为 true（不被 native 路线 B 抢走）；析构后恢复；
-//   ④ 单步/单 epoch 对拍：fp16 存储 vs fp32 默认，loss 与参数在既有跨设备相对容差内，
-//      GradScaler 启用、缩放/解除后步数正常推进；
+//      loss 轨迹与参数快照逐位一致，precision 状态/scaler 未启用、路线未钉住；
+//   ③ DX12 fp16 缺省路线 B：Trainer 整 run 内 precision_scope 活跃且
+//      rhi::fp16_legacy_fp32 保持 false（经审计的 `_fp16_native` 快路可达）；析构后恢复；
+//      并以 env MYLIB_V3_FP16_NATIVE=0 跑路线 A 回退臂：legacy 被钉 true、析构恢复；
+//   ④ 单步/单 epoch 对拍：fp16 路线 B 与路线 A 各自 vs fp32 缺省，loss 与参数在既有
+//      跨设备相对容差内，GradScaler 启用、缩放/解除后步数正常推进；
 //   ⑤ scaler 语义接线：健康步按 growth_interval 增长；超大初值触发非有限梯度丢步
 //      （参数不变、loss_scale 减半、steps 不推进）——与 v1 GradScaler 语义一致。
 //
@@ -27,6 +28,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -379,7 +381,8 @@ DEBUG_TEST(v3_fp16, dx12_route_a_epoch_parity) {
     }
     DEBUG_EXPECT_TRUE(!rhi::fp16_legacy_fp32);
 
-    // fp16 路线 A 臂：S=2（缩放被真实应用）；healthy 步不丢步、scale 不增长。
+    // fp16 缺省臂（T14 起 = 路线 B native half 白名单）：S=2（缩放被真实应用）；
+    // healthy 步不丢步、scale 不增长。
     std::vector<float> got_losses;
     std::vector<std::pair<std::string, std::vector<float>>> got_params;
     {
@@ -392,8 +395,8 @@ DEBUG_TEST(v3_fp16, dx12_route_a_epoch_parity) {
         DEBUG_EXPECT_TRUE(tr->autocast_active());
         DEBUG_EXPECT_TRUE(tr->loss_scale_enabled());
         DEBUG_EXPECT_TRUE(tr->loss_scale() == 2.0f);
-        // 路线 A 钉住与精度状态在整 run 内生效（采样点：创建后、训练前）。
-        DEBUG_EXPECT_TRUE(rhi::fp16_legacy_fp32);
+        // T14：缺省路线 B（不钉 legacy）；路线 A 由 env MYLIB_V3_FP16_NATIVE=0 回退。
+        DEBUG_EXPECT_TRUE(!rhi::fp16_legacy_fp32);
         DEBUG_EXPECT_TRUE(compute::compute_context::instance().fp16_storage());
         auto er = tr->train_epoch(0);
         DEBUG_EXPECT_TRUE(er.ok());
@@ -412,27 +415,61 @@ DEBUG_TEST(v3_fp16, dx12_route_a_epoch_parity) {
     DEBUG_EXPECT_TRUE(!rhi::fp16_legacy_fp32);
     DEBUG_EXPECT_TRUE(!compute::compute_context::instance().fp16_storage());
 
-    // 对拍：batch loss 与最终参数在既有 GPU 跨设备相对容差（5e-2，下限保护）内。
-    DEBUG_EXPECT_TRUE(got_losses.size() == ref_losses.size());
-    diff_stats ld;
-    for (std::size_t i = 0; i < std::min(got_losses.size(), ref_losses.size()); ++i) {
-        const double a = static_cast<double>(got_losses[i]);
-        const double b = static_cast<double>(ref_losses[i]);
-        if (!std::isfinite(a)) ++ld.nan;
-        ld.max_abs = std::max(ld.max_abs, std::fabs(a - b));
-        ld.ref_scale = std::max(ld.ref_scale, std::fabs(b));
-        ld.max_rel = std::max(ld.max_rel, std::fabs(a - b) / std::max(std::fabs(b), 1e-6));
+    // T14：路线 A 回退臂（env MYLIB_V3_FP16_NATIVE=0 ⇒ Trainer 钉 legacy=true）仍可达，
+    // 且与 fp32 参考在既有容差内（保留 T13 的路线 A 行为与回退能力）。
+    std::vector<float> got_a_losses;
+    std::vector<std::pair<std::string, std::vector<float>>> got_a_params;
+    {
+        _putenv_s("MYLIB_V3_FP16_NATIVE", "0");
+        v3train::TrainerOptions opts =
+            make_opts(4, 2, 1, /*autocast=*/true, /*loss_scale_init=*/2.0f,
+                      /*growth_interval=*/100, compute::compute_device::RHI);
+        auto tr = make_trainer(net, ds, opts);
+        _putenv_s("MYLIB_V3_FP16_NATIVE", "");
+        DEBUG_EXPECT_TRUE(tr != nullptr);
+        if (!tr) return;
+        DEBUG_EXPECT_TRUE(tr->autocast_active());
+        DEBUG_EXPECT_TRUE(rhi::fp16_legacy_fp32);
+        auto er = tr->train_epoch(0);
+        DEBUG_EXPECT_TRUE(er.ok());
+        if (!er.ok()) {
+            std::cout << "[t13-fp16] fp16 路线 A train_epoch 失败: " << er.message()
+                      << std::endl;
+            return;
+        }
+        got_a_losses = er.value().batch_losses;
+        got_a_params = tr->parameter_snapshot();
+        DEBUG_EXPECT_TRUE(tr->skipped_steps() == 0);
     }
-    const diff_stats pd = compare_params(got_params, ref_params);
-    std::cout << "[t13-fp16] 对拍 batch_loss: n=" << got_losses.size()
-              << " max_abs=" << ld.max_abs << " max_rel=" << ld.max_rel
-              << " ref_scale=" << ld.ref_scale << " nan=" << ld.nan << std::endl;
-    std::cout << "[t13-fp16] 对拍 params: tensors=" << got_params.size()
-              << " max_abs=" << pd.max_abs << " max_rel=" << pd.max_rel
-              << " ref_scale=" << pd.ref_scale << " nan=" << pd.nan << std::endl;
-    DEBUG_EXPECT_TRUE(ld.max_abs <= 5e-2 * (1.0 + ld.ref_scale));
-    DEBUG_EXPECT_TRUE(pd.max_abs <= 5e-2 * (1.0 + pd.ref_scale));
-    DEBUG_EXPECT_TRUE(ld.nan == 0 && pd.nan == 0);
+    DEBUG_EXPECT_TRUE(!rhi::fp16_legacy_fp32);
+    DEBUG_EXPECT_TRUE(!compute::compute_context::instance().fp16_storage());
+
+    // 对拍：batch loss 与最终参数在既有 GPU 跨设备相对容差（5e-2，下限保护）内。
+    auto report_parity = [&](const char* tag, const std::vector<float>& losses,
+                             const std::vector<std::pair<std::string, std::vector<float>>>& params) {
+        DEBUG_EXPECT_TRUE(losses.size() == ref_losses.size());
+        diff_stats ld;
+        for (std::size_t i = 0; i < std::min(losses.size(), ref_losses.size()); ++i) {
+            const double a = static_cast<double>(losses[i]);
+            const double b = static_cast<double>(ref_losses[i]);
+            if (!std::isfinite(a)) ++ld.nan;
+            ld.max_abs = std::max(ld.max_abs, std::fabs(a - b));
+            ld.ref_scale = std::max(ld.ref_scale, std::fabs(b));
+            ld.max_rel = std::max(ld.max_rel, std::fabs(a - b) / std::max(std::fabs(b), 1e-6));
+        }
+        const diff_stats pd = compare_params(params, ref_params);
+        std::cout << "[t13-fp16] 对拍(" << tag << ") batch_loss: n=" << losses.size()
+                  << " max_abs=" << ld.max_abs << " max_rel=" << ld.max_rel
+                  << " ref_scale=" << ld.ref_scale << " nan=" << ld.nan << std::endl;
+        std::cout << "[t13-fp16] 对拍(" << tag << ") params: tensors=" << params.size()
+                  << " max_abs=" << pd.max_abs << " max_rel=" << pd.max_rel
+                  << " ref_scale=" << pd.ref_scale << " nan=" << pd.nan << std::endl;
+        DEBUG_EXPECT_TRUE(ld.max_abs <= 5e-2 * (1.0 + ld.ref_scale));
+        DEBUG_EXPECT_TRUE(pd.max_abs <= 5e-2 * (1.0 + pd.ref_scale));
+        DEBUG_EXPECT_TRUE(ld.nan == 0 && pd.nan == 0);
+    };
+    report_parity("routeB", got_losses, got_params);
+    report_parity("routeA", got_a_losses, got_a_params);
 }
 
 // ── ⑤ scaler 接线：健康增长 + 超大初值丢步（参数不变/S 减半/steps 不推进）──

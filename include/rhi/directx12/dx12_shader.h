@@ -3,6 +3,7 @@
 #include "../resources.h"
 #include "../types.h"
 #include "../fp16_env.h"  // P6-B R1：_fp16_native 标记 / name 提示 / 可用性缓存
+#include "../sm610_env.h"  // T16：SM 6.10 LinAlg 轴开关 / 可用性缓存 / _sm610 标记
 #include "../debug/rhi_debug_config.h"  // RHI_DEBUG_ENABLE：谓词内调试日志的编译期门
 #include "dx12_utils.h"
 #include "dx12_shader_reflection.h"
@@ -98,13 +99,29 @@ inline runtime& load() {
     return r;
 }
 
-// 编译一条 compute HLSL（UTF-8 源，entry 固定 main，profile 固定 cs_6_2——与
-// fxc 路径的 entry 硬编码口径一致）到 DXIL 字节码。
+// T16：dx/linalg.h 包含目录 = <exe_dir>/DXC/include（POST_BUILD 部署）。
+// 目录存在才附加 -I；旧路径（无该目录）行为不变。
+inline std::wstring include_dir() {
+    wchar_t exe_path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    const std::filesystem::path dir =
+        std::filesystem::path(exe_path).parent_path() / L"DXC" / L"include";
+    std::error_code ec;
+    if (std::filesystem::exists(dir, ec)) {
+        return dir.wstring();
+    }
+    return {};
+}
+
+// 编译一条 compute HLSL（UTF-8 源，entry 固定 main）到 DXIL 字节码。
+// T16 profile 参数化：既有调用走 compile(...) 缺省 cs_6_2；新路径经
+// compile_with_profile(..., L"cs_6_10", ...)（默认关闭，RHI_SM610_LINALG 门控）。
 // 调用方负责按需附加 -enable-16bit-types。失败返回 false 并写 error（含 DXC 错误输出）。
-inline bool compile(const std::string& source_utf8,
-                    const std::vector<LPCWSTR>& extra_args,
-                    std::vector<uint8_t>& out_bytecode,
-                    std::string& error) {
+inline bool compile_with_profile(const std::string& source_utf8,
+                                 const wchar_t* profile,
+                                 const std::vector<LPCWSTR>& extra_args,
+                                 std::vector<uint8_t>& out_bytecode,
+                                 std::string& error) {
     out_bytecode.clear();
     error.clear();
     runtime& rt = load();
@@ -126,7 +143,12 @@ inline bool compile(const std::string& source_utf8,
     buffer.Size = source_utf8.size();
     buffer.Encoding = DXC_CP_UTF8;
 
-    std::vector<LPCWSTR> args = {L"-T", L"cs_6_2", L"-E", L"main"};
+    std::vector<LPCWSTR> args = {L"-T", profile ? profile : L"cs_6_2", L"-E", L"main"};
+    const std::wstring inc_dir = include_dir();
+    if (!inc_dir.empty()) {
+        args.push_back(L"-I");
+        args.push_back(inc_dir.c_str());
+    }
     args.insert(args.end(), extra_args.begin(), extra_args.end());
 
     IDxcResult* result = nullptr;
@@ -175,6 +197,14 @@ inline bool compile(const std::string& source_utf8,
     return true;
 }
 
+// 既有缺省入口：profile 固定 cs_6_2（行为与 T16 前逐位一致）。
+inline bool compile(const std::string& source_utf8,
+                    const std::vector<LPCWSTR>& extra_args,
+                    std::vector<uint8_t>& out_bytecode,
+                    std::string& error) {
+    return compile_with_profile(source_utf8, L"cs_6_2", extra_args, out_bytecode, error);
+}
+
 } // namespace dxc
 
 // 【P6-B R1】DX12 native fp16 可用性一次性探测：dxcompiler 可加载 且 可编译一条
@@ -208,10 +238,54 @@ inline bool probe_dx12_native_fp16() {
     });
     return ok;
 }
+
+#ifdef MYLIB_RHI_DXC_1_10
+// 【T16】SM 6.10 + dx/linalg 静态编译预检（仅编译，不触碰设备/驱动；动态 LinAlg
+// 仍需 NVIDIA 驱动 635.05）。成功写缓存 1；失败/异常写 0（此后不再重试）。
+inline bool probe_dx12_sm610_linalg() {
+    const int ov = g_dx12_sm610_linalg_avail_override.load(std::memory_order_relaxed);
+    if (ov >= 0) {
+        return ov == 1;
+    }
+    static std::once_flag once;
+    static bool ok = false;
+    std::call_once(once, []() {
+        try {
+            std::vector<uint8_t> bc;
+            std::string err;
+            static const char* k_probe_src =
+                "#include <dx/linalg.h>\n"
+                "using namespace dx::linalg;\n"
+                "[numthreads(32, 1, 1)]\n"
+                "void main() {\n"
+                "    using MatA = Matrix<ComponentType::F16, 3, 4, MatrixUse::A, MatrixScope::Wave>;\n"
+                "    using MatB = Matrix<ComponentType::F16, 4, 5, MatrixUse::B, MatrixScope::Wave>;\n"
+                "    using MatC = Matrix<ComponentType::F32, 3, 5, MatrixUse::Accumulator, MatrixScope::Wave>;\n"
+                "    MatA a = MatA::Splat(1.0f);\n"
+                "    MatB b = MatB::Splat(2.0f);\n"
+                "    MatC c = Multiply<ComponentType::F32>(a, b);\n"
+                "    (void)c;\n"
+                "}\n";
+            ok = rhi::dxc::compile_with_profile(k_probe_src, L"cs_6_10",
+                                                {L"-enable-16bit-types"}, bc, err) &&
+                 !bc.empty();
+        } catch (...) {
+            ok = false;
+        }
+        g_dx12_sm610_linalg_avail_cache.store(ok ? 1 : 0, std::memory_order_relaxed);
+    });
+    return ok;
+}
+#endif // MYLIB_RHI_DXC_1_10
+
 #else
 // 无 dxcapi.h（MinGW/非 SDK 工具链）：探测直接写 0，available 恒 false
 inline bool probe_dx12_native_fp16() {
     g_dx12_native_fp16_avail_cache.store(0, std::memory_order_relaxed);
+    return false;
+}
+inline bool probe_dx12_sm610_linalg() {
+    g_dx12_sm610_linalg_avail_cache.store(0, std::memory_order_relaxed);
     return false;
 }
 #endif // MYLIB_RHI_FP16_HAS_DXC
@@ -230,10 +304,17 @@ namespace directx12 {
             // （create_shader 公有虚接口不含 name，不动接口的前提下最小传递）；
             // 含 `_fp16_native` ⇒ compute 阶段走 DXC（cs_6_2 -enable-16bit-types），
             // 其余一切照旧 D3DCompile/fxc（分支隔离 C1）。提示读后即清（本实例一次性消费）。
-            m_native_fp16 = rhi::name_is_fp16_native(rhi::pending_shader_name_hint());
+            const std::string shader_name = rhi::pending_shader_name_hint();
+            m_native_fp16 = rhi::name_is_fp16_native(shader_name);
+            // T16：_sm610 标记且 RHI_SM610_LINALG 开 ⇒ 新 cs_6_10 路径；
+            // 开关关闭时 m_sm610=false，保持既有 cs_5_1 / cs_6_2 行为（回退）。
+            m_sm610 = rhi::name_is_sm610(shader_name) && rhi::sm610_linalg_enabled;
             rhi::pending_shader_name_hint().clear();
             if (m_native_fp16) {
                 print(MES::_log, "<DX12_Shader> 检测到 _fp16_native 标记，compute 阶段将走 DXC cs_6_2");
+            }
+            if (m_sm610) {
+                print(MES::_log, "<DX12_Shader> 检测到 _sm610 标记且 RHI_SM610_LINALG 开启，compute 阶段将走 DXC cs_6_10");
             }
 
             std::vector<std::pair<shader_stage, std::string>> shader_sources = parse_shader_code(shader_code);
@@ -826,9 +907,9 @@ namespace directx12 {
             // 明确抛错，**不静默回 fxc 半吊子**（是否尝试 native 由 AI 层
             // dx12_native_fp16_available 预检决定，RHI 只忠实执行）。
             // 非 native（含全部既有 name）照旧 D3DCompile/fxc cs_5_1——零变化。
-            if (m_native_fp16) {
+            if (m_native_fp16 || m_sm610) {
                 if (stage != shader_stage::compute) {
-                    throw rhi_error("_fp16_native 标记着色器仅支持 compute 阶段");
+                    throw rhi_error("_fp16_native / _sm610 标记着色器仅支持 compute 阶段");
                 }
                 compile_shader_dxc_native(source);
                 return;
@@ -917,12 +998,17 @@ namespace directx12 {
             (void)source;
             throw rhi_error("着色器 DXC 编译失败（native fp16）: 本构建无 dxcapi.h（MinGW/无 SDK），DXC 不可用");
 #else
-            print(MES::_log, "<DX12_Shader> HLSL 源码（DXC native fp16）:\n" + source);
+            const wchar_t* profile = m_sm610 ? L"cs_6_10" : L"cs_6_2";
+            print(MES::_log, std::string("<DX12_Shader> HLSL 源码（DXC ") +
+                  (m_sm610 ? "cs_6_10 SM 6.10" : "cs_6_2 native fp16") + "）:\n" + source);
 
             std::vector<uint8_t> bytecode;
             std::string error;
-            if (!rhi::dxc::compile(source, {L"-enable-16bit-types"}, bytecode, error)) {
-                throw rhi_error("着色器 DXC 编译失败（native fp16, cs_6_2）: " + error);
+            if (!rhi::dxc::compile_with_profile(source, profile, {L"-enable-16bit-types"},
+                                                bytecode, error)) {
+                throw rhi_error(std::string("着色器 DXC 编译失败（") +
+                                (m_sm610 ? "SM 6.10 cs_6_10" : "native fp16, cs_6_2") +
+                                "）: " + error);
             }
 
             ComPtr<ID3DBlob> blob;
@@ -933,8 +1019,9 @@ namespace directx12 {
             }
             std::memcpy(blob->GetBufferPointer(), bytecode.data(), bytecode.size());
             blob.CopyTo(&m_compute_shader);
-            print(MES::_log, "<DX12_Shader> 计算着色器 DXC 编译成功（cs_6_2 native fp16, " +
-                      std::to_string(bytecode.size()) + " 字节）");
+            print(MES::_log, std::string("<DX12_Shader> 计算着色器 DXC 编译成功（") +
+                  (m_sm610 ? "cs_6_10 SM 6.10" : "cs_6_2 native fp16") + ", " +
+                  std::to_string(bytecode.size()) + " 字节）");
 #endif
         }
 
@@ -945,6 +1032,8 @@ namespace directx12 {
         bool m_is_valid;
         // 【P6-B R1】name 含 `_fp16_native` ⇒ compute 走 DXC；由构造时 name 提示置位
         bool m_native_fp16 = false;
+        // 【T16】name 含 _sm610 且 RHI_SM610_LINALG 开 ⇒ compute 走 DXC cs_6_10
+        bool m_sm610 = false;
     };
 
 }

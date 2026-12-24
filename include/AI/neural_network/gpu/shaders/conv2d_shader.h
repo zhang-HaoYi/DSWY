@@ -2024,4 +2024,579 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// T14：conv2d 反向 GEMM 快路的 native half 变体（DX12 HLSL，cs_6_2）
+//
+// 与紧邻的 fp32 版逐项同构（同一 push_constants / dispatch / 累加序），差异只有：
+//   - 激活系操作数（dy/x/col/dx）为 packed half 存储（2×half/uint32），读端
+//     f16tof32→float16_t，写端半字原子写回；
+//   - 共享内存分块为 float16_t；GEMM 内层是 half2 乘积（half×half，半精度乘指令）
+//     → widen float → float 累加；每个 K-tile 先做 wave 级最大值归约，若
+//     max|A|·max|B| 可保证不溢出 half（≤60000）走 half2 乘积，否则该 tile 回退
+//     fp32 乘积（溢出保护，等价于 GradScaler 缩放下的安全回退；累加与 dW/db 输出
+//     仍恒 fp32）。
+// 仅路线 B（非 LEGACY 且 DXC native 可用）由 conv2d_operator 门控进入；
+// 路线 A / LEGACY / native 不可用 ⇒ 保持 T13 旧内核。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// dX 的 col_dy 构造（packed half 纯搬运/重排，无算术；命名不带 _fp16_native，
+// 走既有 HLSL 编译路径；输出与 fp32 版逐位同源映射）
+inline const char* k_conv2d_backward_input_col_fp16_hlsl = R"(
+RWStructuredBuffer<uint> Gbuf : register(u0);
+RWStructuredBuffer<uint> Colbuf : register(u1);
+
+cbuffer Conv2dBackwardInputColFp16Params : register(b0) {
+    int push_constant_1_0;   // OC
+    int push_constant_1_1;   // K
+    int push_constant_1_2;   // OH
+    int push_constant_1_3;   // OW
+    int push_constant_1_4;   // IH
+    int push_constant_1_5;   // IW
+    int push_constant_1_6;   // S
+    int push_constant_1_7;   // P
+    int push_constant_1_8;   // IH*IW
+    int push_constant_1_9;   // S_total
+    int push_constant_1_10;  // tile_offset
+    int push_constant_1_11;  // tile_count
+    int push_constant_1_12;  // col_rows = OC*K*K
+    int push_constant_1_13;  // unused
+    int push_constant_1_14;  // unused
+    int push_constant_1_15;  // unused
+}
+
+float load_g(int idx) {
+    uint w = Gbuf[idx >> 1];
+    return f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_col(int idx, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)idx >> 1;
+    if ((idx & 1) == 0) { InterlockedAnd(Colbuf[wi], 0xFFFF0000u); InterlockedOr(Colbuf[wi], h); }
+    else                { InterlockedAnd(Colbuf[wi], 0x0000FFFFu); InterlockedOr(Colbuf[wi], h << 16); }
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int OC = push_constant_1_0;
+    int K  = push_constant_1_1;
+    int OH = push_constant_1_2;
+    int OW = push_constant_1_3;
+    int IH = push_constant_1_4;
+    int IW = push_constant_1_5;
+    int S  = push_constant_1_6;
+    int P  = push_constant_1_7;
+    int IHIW = push_constant_1_8;
+    int offset = push_constant_1_10;
+    int count = push_constant_1_11;
+    int col_rows = push_constant_1_12;
+
+    int c = int(DTid.x) + offset;
+    int row = int(DTid.y);
+    if (c >= offset + count || row >= col_rows) return;
+
+    int b = c / IHIW;
+    int hw = c - b * IHIW;
+    int ih = hw / IW;
+    int iw = hw - ih * IW;
+
+    int k2 = K * K;
+    int oc = row / k2;
+    int rem = row - oc * k2;
+    int ky = rem / K;
+    int kx = rem - ky * K;
+
+    int t = ih + P - ky;
+    int u = iw + P - kx;
+    float v = 0.0;
+    if (t >= 0 && u >= 0 && t % S == 0 && u % S == 0) {
+        int oh = t / S;
+        int ow = u / S;
+        if (oh < OH && ow < OW) {
+            v = load_g((b * OC + oc) * OH * OW + oh * OW + ow);
+        }
+    }
+    store_col(row * count + (c - offset), v);
+}
+)";
+
+// dX 32×32 分块 GEMM（packed half 操作数，float 累加，packed half 输出）
+inline const char* k_conv2d_backward_input_gemm_fp16_native_hlsl = R"(
+RWStructuredBuffer<uint> Wbuf : register(u0);
+RWStructuredBuffer<uint> col_buf : register(u1);
+RWStructuredBuffer<uint> dummy_buf : register(u2);
+RWStructuredBuffer<uint> Cbuf : register(u3);
+
+cbuffer Conv2dBackwardInputGemmFp16Params : register(b0) {
+    int push_constant_1_0;   // M = IC
+    int push_constant_1_1;   // N (only semantic)
+    int push_constant_1_2;   // Kdim = OC*K*K
+    int push_constant_1_3;   // n_offset
+    int push_constant_1_4;   // n_count
+    int push_constant_1_5;   // OH_OW = IH*IW
+    int push_constant_1_6;   // K2 = K*K
+    int push_constant_1_7;   // unused
+}
+
+groupshared float16_t sW[32][8];
+groupshared float16_t sCol[8][32];
+// T14 修复轮：K-tile 级乘积溢出保护。64 线程 = 2 个 wave，各写一个最大值。
+groupshared float sTileMaxA[2];
+groupshared float sTileMaxB[2];
+
+float16_t load_w(int idx) {
+    uint w = Wbuf[idx >> 1];
+    return (float16_t)f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float16_t load_col(int idx) {
+    uint w = col_buf[idx >> 1];
+    return (float16_t)f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_c(int idx, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)idx >> 1;
+    if ((idx & 1) == 0) { InterlockedAnd(Cbuf[wi], 0xFFFF0000u); InterlockedOr(Cbuf[wi], h); }
+    else                { InterlockedAnd(Cbuf[wi], 0x0000FFFFu); InterlockedOr(Cbuf[wi], h << 16); }
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int M    = push_constant_1_0;
+    int Kdim = push_constant_1_2;
+    int offset = push_constant_1_3;
+    int count  = push_constant_1_4;
+    int OH_OW = push_constant_1_5;
+    int K2    = push_constant_1_6;
+    int Nlimit = offset + count;
+
+    int lx = int(DTid.x) & 7;
+    int ly = int(DTid.y) & 7;
+    int row_base = int(GroupID.x) * 32;
+    int col_base = int(GroupID.y) * 32 + offset;
+
+    float acc[4][4];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
+    }
+
+    for (int kk = 0; kk < Kdim; kk += 8) {
+        float local_max_a = 0.0;
+        float local_max_b = 0.0;
+        for (int t = 0; t < 4; ++t) {
+            int r = t * 8 + ly;
+            int m = row_base + r;
+            int ki = kk + lx;
+            float16_t v = float16_t(0.0);
+            if (m < M && ki < Kdim) {
+                int oc = ki / K2;
+                int rem = ki - oc * K2;
+                v = load_w((oc * M + m) * K2 + rem);
+            }
+            sW[r][lx] = v;
+            local_max_a = max(local_max_a, abs((float)v));
+        }
+        for (int t = 0; t < 4; ++t) {
+            int e = t * 64 + ly * 8 + lx;
+            int r = e >> 5;
+            int c = e & 31;
+            int gcol = col_base + c;
+            float16_t v = (gcol < Nlimit && kk + r < Kdim)
+                              ? load_col((kk + r) * count + int(GroupID.y) * 32 + c)
+                              : float16_t(0.0);
+            sCol[r][c] = v;
+            local_max_b = max(local_max_b, abs((float)v));
+        }
+        {
+            float wa = WaveActiveMax(local_max_a);
+            float wb = WaveActiveMax(local_max_b);
+            uint tid = uint(ly) * 8u + uint(lx);  // 组内线性线程号（不能用全局 DTid）
+            if ((tid & 31u) == 0u) {
+                sTileMaxA[tid >> 5] = wa;
+                sTileMaxB[tid >> 5] = wb;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        const bool half_ok =
+            (max(sTileMaxA[0], sTileMaxA[1]) * max(sTileMaxB[0], sTileMaxB[1]) <= 60000.0);
+
+        if (half_ok) {
+            // native half：half×half 乘积（half2 两条一乘）→ widen float → fp32 累加
+            for (int k = 0; k < 8; ++k) {
+                for (int i = 0; i < 4; ++i) {
+                    float16_t wv = sW[lx * 4 + i][k];
+                    half2 w2 = half2(wv, wv);
+                    half2 c01 = half2(sCol[k][ly * 4 + 0], sCol[k][ly * 4 + 1]);
+                    half2 c23 = half2(sCol[k][ly * 4 + 2], sCol[k][ly * 4 + 3]);
+                    float2 p01 = (float2)(w2 * c01);
+                    float2 p23 = (float2)(w2 * c23);
+                    acc[i][0] += p01.x;
+                    acc[i][1] += p01.y;
+                    acc[i][2] += p23.x;
+                    acc[i][3] += p23.y;
+                }
+            }
+        } else {
+            // 该 tile 的乘积可能超出 half 范围（loss-scaled 梯度）：整 tile 回退 fp32 乘积
+            for (int k = 0; k < 8; ++k) {
+                for (int i = 0; i < 4; ++i) {
+                    float wv = (float)sW[lx * 4 + i][k];
+                    for (int j = 0; j < 4; ++j) {
+                        acc[i][j] += wv * (float)sCol[k][ly * 4 + j];
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        int row = row_base + lx * 4 + i;
+        if (row >= M) continue;
+        for (int j = 0; j < 4; ++j) {
+            int col_idx = col_base + ly * 4 + j;
+            if (col_idx >= Nlimit) continue;
+            int b = col_idx / OH_OW;
+            int hw = col_idx - b * OH_OW;
+            store_c((b * M + row) * OH_OW + hw, acc[i][j]);
+        }
+    }
+}
+)";
+
+// dX 1x1 直达 GEMM（packed half W/dy 输入，packed half dX 输出；k=1,S=1,P=0）
+inline const char* k_conv2d_backward_input_gemm_1x1_fp16_native_hlsl = R"(
+RWStructuredBuffer<uint> Wbuf : register(u0);
+RWStructuredBuffer<uint> Gbuf : register(u1);
+RWStructuredBuffer<uint> Cbuf : register(u2);
+
+cbuffer Conv2dBackwardInputGemm1x1Fp16Params : register(b0) {
+    int push_constant_1_0;   // M = IC
+    int push_constant_1_1;   // Kdim = OC
+    int push_constant_1_2;   // HW
+    int push_constant_1_3;   // Nlimit = B*HW
+    int push_constant_1_4;   // unused
+    int push_constant_1_5;   // unused
+    int push_constant_1_6;   // unused
+    int push_constant_1_7;   // unused
+}
+
+groupshared float16_t sW[32][8];
+groupshared float16_t sG[8][32];
+// T14 修复轮：K-tile 级乘积溢出保护（2 wave 各写一个最大值）。
+groupshared float sTileMaxA[2];
+groupshared float sTileMaxB[2];
+
+float16_t load_w(int idx) {
+    uint w = Wbuf[idx >> 1];
+    return (float16_t)f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float16_t load_g(int idx) {
+    uint w = Gbuf[idx >> 1];
+    return (float16_t)f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_c(int idx, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)idx >> 1;
+    if ((idx & 1) == 0) { InterlockedAnd(Cbuf[wi], 0xFFFF0000u); InterlockedOr(Cbuf[wi], h); }
+    else                { InterlockedAnd(Cbuf[wi], 0x0000FFFFu); InterlockedOr(Cbuf[wi], h << 16); }
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int M = push_constant_1_0;
+    int Kdim = push_constant_1_1;
+    int HW = push_constant_1_2;
+    int Nlimit = push_constant_1_3;
+
+    int lx = int(DTid.x) & 7;
+    int ly = int(DTid.y) & 7;
+    int row_base = int(GroupID.x) * 32;
+    int col_base = int(GroupID.y) * 32;
+
+    float acc[4][4];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
+    }
+
+    for (int kk = 0; kk < Kdim; kk += 8) {
+        float local_max_a = 0.0;
+        float local_max_b = 0.0;
+        for (int t = 0; t < 4; ++t) {
+            int r = t * 8 + ly;
+            int m = row_base + r;
+            int ki = kk + lx;
+            float16_t v = float16_t(0.0);
+            if (m < M && ki < Kdim) v = load_w(ki * M + m);
+            sW[r][lx] = v;
+            local_max_a = max(local_max_a, abs((float)v));
+        }
+        for (int t = 0; t < 4; ++t) {
+            int e = t * 64 + ly * 8 + lx;
+            int r = e >> 5;
+            int c = e & 31;
+            int gcol = col_base + c;
+            int ki = kk + r;
+            float16_t v = float16_t(0.0);
+            if (gcol < Nlimit && ki < Kdim) {
+                int b = gcol / HW;
+                int hw = gcol - b * HW;
+                v = load_g((b * Kdim + ki) * HW + hw);
+            }
+            sG[r][c] = v;
+            local_max_b = max(local_max_b, abs((float)v));
+        }
+        {
+            float wa = WaveActiveMax(local_max_a);
+            float wb = WaveActiveMax(local_max_b);
+            uint tid = uint(ly) * 8u + uint(lx);  // 组内线性线程号（不能用全局 DTid）
+            if ((tid & 31u) == 0u) {
+                sTileMaxA[tid >> 5] = wa;
+                sTileMaxB[tid >> 5] = wb;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        const bool half_ok =
+            (max(sTileMaxA[0], sTileMaxA[1]) * max(sTileMaxB[0], sTileMaxB[1]) <= 60000.0);
+
+        if (half_ok) {
+            for (int k = 0; k < 8; ++k) {
+                for (int i = 0; i < 4; ++i) {
+                    float16_t wv = sW[lx * 4 + i][k];
+                    half2 w2 = half2(wv, wv);
+                    half2 c01 = half2(sG[k][ly * 4 + 0], sG[k][ly * 4 + 1]);
+                    half2 c23 = half2(sG[k][ly * 4 + 2], sG[k][ly * 4 + 3]);
+                    float2 p01 = (float2)(w2 * c01);
+                    float2 p23 = (float2)(w2 * c23);
+                    acc[i][0] += p01.x;
+                    acc[i][1] += p01.y;
+                    acc[i][2] += p23.x;
+                    acc[i][3] += p23.y;
+                }
+            }
+        } else {
+            for (int k = 0; k < 8; ++k) {
+                for (int i = 0; i < 4; ++i) {
+                    float wv = (float)sW[lx * 4 + i][k];
+                    for (int j = 0; j < 4; ++j) {
+                        acc[i][j] += wv * (float)sG[k][ly * 4 + j];
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        int row = row_base + lx * 4 + i;
+        if (row >= M) continue;
+        for (int j = 0; j < 4; ++j) {
+            int n = col_base + ly * 4 + j;
+            if (n >= Nlimit) continue;
+            int b = n / HW;
+            int hw = n - b * HW;
+            store_c((b * M + row) * HW + hw, acc[i][j]);
+        }
+    }
+}
+)";
+
+// dW（+ 融合 db）32×32 split-K GEMM（packed half dy/x 输入，fp32 dW/db 输出）
+inline const char* k_conv2d_backward_weight_gemm_fp16_native_hlsl = R"(
+RWStructuredBuffer<uint> Gbuf : register(u0);
+RWStructuredBuffer<uint> Xbuf : register(u1);
+RWStructuredBuffer<float> dWbuf : register(u2);
+RWStructuredBuffer<float> DBbuf : register(u3);
+
+cbuffer Conv2dBackwardWeightGemmFp16Params : register(b0) {
+    int push_constant_1_0;   // OC
+    int push_constant_1_1;   // IC
+    int push_constant_1_2;   // K
+    int push_constant_1_3;   // OH
+    int push_constant_1_4;   // OW
+    int push_constant_1_5;   // KK = IC*K*K
+    int push_constant_1_6;   // S
+    int push_constant_1_7;   // P
+    int push_constant_1_8;   // IH
+    int push_constant_1_9;   // IW
+    int push_constant_1_10;  // B
+    int push_constant_1_11;  // split_count
+    int push_constant_1_12;  // chunk
+    int push_constant_1_13;  // T9 db_mode：0=不写 db，1=直写 db，2=写 split db partial
+    int push_constant_1_14;  // unused
+    int push_constant_1_15;  // unused
+}
+
+groupshared float16_t sA[32][8];
+groupshared float16_t sB[8][32];
+// db 行和暂存保持 float（避免 half 累加/大行和溢出；参数梯度恒 fp32）
+groupshared float sDb[32][8];
+// T14 修复轮：K-tile 级乘积溢出保护（2 wave 各写一个最大值）。
+groupshared float sTileMaxA[2];
+groupshared float sTileMaxB[2];
+
+float load_g(int idx) {
+    uint w = Gbuf[idx >> 1];
+    return f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_x(int idx) {
+    uint w = Xbuf[idx >> 1];
+    return f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int OC = push_constant_1_0;
+    int IC = push_constant_1_1;
+    int K  = push_constant_1_2;
+    int OH = push_constant_1_3;
+    int OW = push_constant_1_4;
+    int KK = push_constant_1_5;
+    int S  = push_constant_1_6;
+    int P  = push_constant_1_7;
+    int IH = push_constant_1_8;
+    int IW = push_constant_1_9;
+    int B  = push_constant_1_10;
+    int chunk = push_constant_1_12;
+
+    int Ktot = B * OH * OW;
+    int ohw = OH * OW;
+    int k2 = K * K;
+    int lx = int(DTid.x) & 7;
+    int ly = int(DTid.y) & 7;
+    int row_base = int(GroupID.x) * 32;
+    int col_base = int(GroupID.y) * 32;
+    int split = int(GroupID.z);
+    int db_mode = push_constant_1_13;
+    bool do_db = (db_mode != 0) && (int(GroupID.y) == 0);
+    int kbeg = split * chunk;
+    int kend = kbeg + chunk;
+    if (kend > Ktot) kend = Ktot;
+
+    float acc[4][4];
+    float db_acc[4];
+    for (int i = 0; i < 4; ++i) {
+        db_acc[i] = 0.0;
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
+    }
+
+    for (int kk = kbeg; kk < kend; kk += 8) {
+        float local_max_a = 0.0;
+        float local_max_b = 0.0;
+        // A 块：A[m=oc, k] = dy[b, oc, hw]（packed half）
+        for (int t = 0; t < 4; ++t) {
+            int r = t * 8 + ly;
+            int m = row_base + r;
+            int ki = kk + lx;
+            float v = 0.0;
+            if (m < OC && ki < kend) {
+                int b = ki / ohw;
+                int hw = ki - b * ohw;
+                v = load_g((b * OC + m) * ohw + hw);
+            }
+            float16_t hv = float16_t(v);
+            sA[r][lx] = hv;
+            local_max_a = max(local_max_a, abs((float)hv));
+            if (do_db) db_acc[t] += v;
+        }
+        // B 块：B[k, n] = x[b, ic, oh*S+ky-P, ow*S+kx-P]（packed half）
+        for (int t = 0; t < 4; ++t) {
+            int e = t * 64 + ly * 8 + lx;
+            int r = e >> 5;
+            int c = e & 31;
+            int n = col_base + c;
+            int ki = kk + r;
+            float v = 0.0;
+            if (n < KK && ki < kend) {
+                int b = ki / ohw;
+                int rem = ki - b * ohw;
+                int oh = rem / OW;
+                int ow = rem - oh * OW;
+                int ic = n / k2;
+                int nr = n - ic * k2;
+                int ky = nr / K;
+                int kx = nr - ky * K;
+                int ih = oh * S + ky - P;
+                int iw = ow * S + kx - P;
+                if (ih >= 0 && ih < IH && iw >= 0 && iw < IW) {
+                    v = load_x((b * IC + ic) * IH * IW + ih * IW + iw);
+                }
+            }
+            float16_t hv = float16_t(v);
+            sB[r][c] = hv;
+            local_max_b = max(local_max_b, abs((float)hv));
+        }
+        {
+            float wa = WaveActiveMax(local_max_a);
+            float wb = WaveActiveMax(local_max_b);
+            uint tid = uint(ly) * 8u + uint(lx);  // 组内线性线程号（不能用全局 DTid）
+            if ((tid & 31u) == 0u) {
+                sTileMaxA[tid >> 5] = wa;
+                sTileMaxB[tid >> 5] = wb;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        const bool half_ok =
+            (max(sTileMaxA[0], sTileMaxA[1]) * max(sTileMaxB[0], sTileMaxB[1]) <= 60000.0);
+
+        if (half_ok) {
+            // native half：half×half 乘积（half2 两条一乘）→ widen float → fp32 累加
+            for (int k = 0; k < 8; ++k) {
+                for (int i = 0; i < 4; ++i) {
+                    float16_t av = sA[lx * 4 + i][k];
+                    half2 a2 = half2(av, av);
+                    half2 b01 = half2(sB[k][ly * 4 + 0], sB[k][ly * 4 + 1]);
+                    half2 b23 = half2(sB[k][ly * 4 + 2], sB[k][ly * 4 + 3]);
+                    float2 p01 = (float2)(a2 * b01);
+                    float2 p23 = (float2)(a2 * b23);
+                    acc[i][0] += p01.x;
+                    acc[i][1] += p01.y;
+                    acc[i][2] += p23.x;
+                    acc[i][3] += p23.y;
+                }
+            }
+        } else {
+            // 该 tile 的乘积可能超出 half 范围（loss-scaled 梯度）：整 tile 回退 fp32 乘积
+            for (int k = 0; k < 8; ++k) {
+                for (int i = 0; i < 4; ++i) {
+                    float av = (float)sA[lx * 4 + i][k];
+                    for (int j = 0; j < 4; ++j) {
+                        acc[i][j] += av * (float)sB[k][ly * 4 + j];
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    // db 行和收口：float shared 暂存（[row][lx]），lx==0 线程对 8 个部分和求和
+    if (do_db) {
+        for (int t = 0; t < 4; ++t) {
+            sDb[t * 8 + ly][lx] = db_acc[t];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lx == 0) {
+            for (int t = 0; t < 4; ++t) {
+                int r = t * 8 + ly;
+                int m = row_base + r;
+                if (m < OC) {
+                    float s = 0.0;
+                    for (int q = 0; q < 8; ++q) s += sDb[r][q];
+                    if (db_mode == 1) DBbuf[m] = s;
+                    else DBbuf[split * OC + m] = s;
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        int row = row_base + lx * 4 + i;
+        if (row >= OC) continue;
+        for (int j = 0; j < 4; ++j) {
+            int col = col_base + ly * 4 + j;
+            if (col >= KK) continue;
+            dWbuf[(split * OC + row) * KK + col] = acc[i][j];
+        }
+    }
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

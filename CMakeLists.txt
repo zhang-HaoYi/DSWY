@@ -33,6 +33,36 @@ project(${MYLIB_PROJECT_NAME}
 )
 
 # ==============================================================================
+# T16：Agility SDK 1.621 / DXC 1.10 工具链目录与运行时分发
+# ==============================================================================
+# - third_party/agility-1.621：D3D12 1.621 头 + D3D12Core.dll / d3d12SDKLayers.dll
+# - third_party/dxc-1.10.2611.19：DXC 1.10.2611.19 头（dxcapi.h / dx/linalg.h）+ 运行时
+# 可执行文件构建后统一复制运行时分发文件（见 mylib_deploy_dx12_runtime）：
+#   exe 目录/D3D12/D3D12Core.dll 与 d3d12SDKLayers.dll（D3D12SDKPath 相对口径）
+#   exe 目录/dxcompiler.dll 与 dxil.dll（DXC 运行时）
+#   exe 目录/DXC/include/dx/linalg.h（SM 6.10 着色器包含路径）
+# 只链接 mylib_rhi 的可执行文件才导出 D3D12SDKVersion / D3D12SDKPath；其他可执行
+# 文件仅多出复制动作，不产生 SDK 符号引用。
+set(MYLIB_AGILITY_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/agility-1.621")
+set(MYLIB_DXC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dxc-1.10.2611.19")
+
+# 可执行目标的运行时部署：覆盖内建 target_link_libraries，在链接调用点按目标
+# 类型追加幂等 POST_BUILD（见 cmake/Platform.cmake 的 mylib_deploy_dx12_runtime）。
+# 不覆盖内建 add_executable：本工程经 vcpkg toolchain 已覆盖该命令，二次覆盖会
+# 触发覆盖链递归；target_link_libraries 未被 vcpkg 覆盖。平台辅助函数同时兜底。
+if(WIN32)
+    function(target_link_libraries _mylib_tll_target)
+        _target_link_libraries(${ARGV})
+        if(TARGET ${_mylib_tll_target})
+            get_target_property(_mylib_tll_type ${_mylib_tll_target} TYPE)
+            if(_mylib_tll_type STREQUAL "EXECUTABLE")
+                mylib_deploy_dx12_runtime(${_mylib_tll_target})
+            endif()
+        endif()
+    endfunction()
+endif()
+
+# ==============================================================================
 # 输出项目配置信息
 # ==============================================================================
 mylib_log_header("项目初始化")

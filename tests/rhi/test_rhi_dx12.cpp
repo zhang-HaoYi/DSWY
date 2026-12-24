@@ -11,12 +11,14 @@
 #include "rhi/directx12/dx12_backend.h"   // dx12_features 特性表（一致性断言基准）
 // T2b：多贴图绑定验收所需的具体类型（共享 SRV 表堆 / 根签名反射槽位数 / 命令录制）
 #include "rhi/directx12/dx12_command.h"
+#include "rhi/directx12/dx12_descriptor_set.h"
 #include "rhi/directx12/dx12_device.h"
 #include "rhi/directx12/dx12_pipeline.h"
 #include "rhi/directx12/dx12_resources.h"
 #include "message/print.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -1171,6 +1173,346 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     // t0 是本批不涉及的低位槽，按契约填第一个有效 SRV 占位（tex_g，红 0）
     DEBUG_EXPECT_TRUE(px[0] < 40);
     staging.unmap_readback_buffer();
+}
+
+// ==============================================================================
+// T15 测试：描述符堆 slab 池（共享堆/槽位互异/槽位归还复用/回退开关）
+// ==============================================================================
+DEBUG_TEST_F(dx12_compute_fixture, descriptor_heap_pool_sharing_and_fallback) {
+    auto* dx12_dev = dynamic_cast<rhi::directx12::dx12_device*>(device_.get());
+    DEBUG_ASSERT_TRUE(dx12_dev != nullptr);
+    ID3D12Device* raw = dx12_dev->get_d3d12_device();
+    DEBUG_ASSERT_TRUE(raw != nullptr);
+
+    rhi::descriptor_pool_create_info pool_info;
+    pool_info.max_sets = 16;
+    auto pool = device_->create_descriptor_pool(pool_info);
+    DEBUG_ASSERT_TRUE(pool != nullptr);
+
+    rhi::descriptor_set_layout_create_info layout_info;
+    layout_info.set_index = 0;
+    layout_info.bindings = {
+        {0, rhi::descriptor_type::storage_buffer, 1, 0},
+        {1, rhi::descriptor_type::storage_buffer, 1, 0},
+        {2, rhi::descriptor_type::storage_buffer, 1, 0},
+    };
+    rhi::directx12::dx12_descriptor_set_layout layout(raw, layout_info);
+
+    // 默认（MYLIB_RHI_DESC_HEAP_POOL 未设/开）：同 pool 内 set 共享一个 shader-visible 堆，
+    // 槽位偏移不同（GPU 句柄不同）。
+    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
+    auto s1 = pool->allocate(&layout);
+    auto s2 = pool->allocate(&layout);
+    auto s3 = pool->allocate(&layout);
+    DEBUG_ASSERT_TRUE(s1 && s2 && s3);
+    auto* d1 = dynamic_cast<rhi::directx12::dx12_descriptor_set*>(s1.get());
+    auto* d2 = dynamic_cast<rhi::directx12::dx12_descriptor_set*>(s2.get());
+    auto* d3 = dynamic_cast<rhi::directx12::dx12_descriptor_set*>(s3.get());
+    DEBUG_ASSERT_TRUE(d1 && d2 && d3);
+    DEBUG_EXPECT_TRUE(d1->get_cbv_srv_uav_heap() != nullptr);
+    DEBUG_EXPECT_TRUE(d1->get_cbv_srv_uav_heap() == d2->get_cbv_srv_uav_heap());
+    DEBUG_EXPECT_TRUE(d2->get_cbv_srv_uav_heap() == d3->get_cbv_srv_uav_heap());
+    const auto h1 = d1->get_cbv_srv_uav_gpu_handle().ptr;
+    const auto h2 = d2->get_cbv_srv_uav_gpu_handle().ptr;
+    const auto h3 = d3->get_cbv_srv_uav_gpu_handle().ptr;
+    DEBUG_EXPECT_TRUE(h1 != h2 && h2 != h3 && h1 != h3);
+
+    // 归还中间 set 后再次分配：复用同一共享堆（槽位来自空闲区，不新增堆）。
+    const auto shared_heap = d1->get_cbv_srv_uav_heap();
+    s2.reset();
+    auto s4 = pool->allocate(&layout);
+    DEBUG_ASSERT_TRUE(s4 != nullptr);
+    auto* d4 = dynamic_cast<rhi::directx12::dx12_descriptor_set*>(s4.get());
+    DEBUG_ASSERT_TRUE(d4 != nullptr);
+    DEBUG_EXPECT_TRUE(d4->get_cbv_srv_uav_heap() == shared_heap);
+
+    // 回退开关精确 "0"：每 set 独立堆（堆指针与共享堆不同，句柄位于堆首）。
+    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "0");
+    auto s5 = pool->allocate(&layout);
+    DEBUG_ASSERT_TRUE(s5 != nullptr);
+    auto* d5 = dynamic_cast<rhi::directx12::dx12_descriptor_set*>(s5.get());
+    DEBUG_ASSERT_TRUE(d5 != nullptr);
+    DEBUG_EXPECT_TRUE(d5->get_cbv_srv_uav_heap() != nullptr);
+    DEBUG_EXPECT_TRUE(d5->get_cbv_srv_uav_heap() != shared_heap);
+    DEBUG_EXPECT_TRUE(d5->get_cbv_srv_uav_gpu_handle().ptr ==
+                      d5->get_cbv_srv_uav_heap()->GetGPUDescriptorHandleForHeapStart().ptr);
+    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
+
+    // 作用域逆序析构：先释放各 set，再销毁 layout 与 pool。
+    s1.reset();
+    s3.reset();
+    s4.reset();
+    s5.reset();
+}
+
+// ==============================================================================
+// T18 残留修复测试：deferred 提交后、wait 之前的批内描述符集保活
+// 覆盖：deferred + 池纪元清理 + 新建 set 分配（槽位不得被复用）+ wait 后槽位回收。
+// 判据（确定性）：set 的 GPU 句柄 ptr 编码了 slab 槽偏移；同一 slab 内槽偏移不同则句柄不同。
+//   1) deferred 批命中缓存 set S_A 后 pending；推进池纪元并做非批单算子 dispatch（清理旧纪元）；
+//      再做一次新 set 分配：若 S_A 未被 ctx 钉住，其槽位会被复用 ⇒ 句柄相同，测试失败。
+//   2) wait 成功后 S_A 引用释放；后续分配应依次回收 S_D 与 S_A 的槽位。
+// ==============================================================================
+DEBUG_TEST_F(dx12_compute_fixture, deferred_batch_descriptor_sets_pinned_until_wait) {
+    auto* dx12_dev = dynamic_cast<rhi::directx12::dx12_device*>(device_.get());
+    DEBUG_ASSERT_TRUE(dx12_dev != nullptr);
+    if (!dx12_dev) return;
+
+    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
+    _putenv_s("MYLIB_RHI_DESC_CACHE_LARGE", "");  // 缺省 4096，只需少量条目
+    auto gen = std::make_shared<uint64_t>(1);
+    dispatcher_->set_pool_linkage(
+        []() {},
+        []() {},
+        []() -> size_t { return 0; },  // 有池联动且无退役 ⇒ 批尾保留描述符缓存
+        [gen]() -> uint64_t { return *gen; });
+
+    rhi::compute_shader_config config;
+    config.shader_source = R"(
+cbuffer Constants {
+    uint count;
+    uint value;
+    uint pad0;
+    uint pad1;
+}
+
+RWStructuredBuffer<float> Output : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x < count) Output[tid.x] = (float)value;
+}
+)";
+    config.name = "t15_deferred_pin";
+    DEBUG_ASSERT_TRUE(dispatcher_->set_shader(config));
+
+    constexpr uint32_t kCount = 64;
+    const rhi::compute_dispatch_dims dims{1, 1, 1};
+    std::vector<std::unique_ptr<rhi::buffer>> buffers;
+    buffers.reserve(8);
+    auto add_buffer = [&]() -> int {
+        buffers.push_back(device_->create_staging_buffer(
+            kCount * sizeof(float), rhi::buffer_type::storage,
+            rhi::staging_direction::bidirectional));
+        DEBUG_ASSERT_TRUE(buffers.back() != nullptr);
+        return static_cast<int>(buffers.size() - 1);
+    };
+    auto handle_of = [&]() -> uint64_t {
+        auto* set = dynamic_cast<rhi::directx12::dx12_descriptor_set*>(
+            dispatcher_->get_descriptor_set());
+        DEBUG_ASSERT_TRUE(set != nullptr);
+        if (!set) return 0;
+        return set->get_cbv_srv_uav_gpu_handle().ptr;
+    };
+    auto record_one = [&](int idx, uint32_t value) -> bool {
+        if (!dispatcher_->create_and_bind_descriptor_set({
+                {0, rhi::descriptor_type::storage_buffer, 1, 0}})) {
+            return false;
+        }
+        dispatcher_->bind_buffer(0, &buffers[idx]);
+        dispatcher_->set_push_constants({kCount, value, 0u, 0u});
+        return dispatcher_->dispatch(dims).is_valid();
+    };
+    auto single_dispatch = [&](int idx, uint32_t value) -> uint64_t {
+        DEBUG_ASSERT_TRUE(record_one(idx, value));
+        return handle_of();
+    };
+
+    // ---- 1) 同步批种入缓存条目 S_A：批尾无退役（DX12 + 池联动）⇒ 缓存保留 ----
+    const int a = add_buffer();
+    dispatcher_->begin_batch();
+    DEBUG_ASSERT_TRUE(dispatcher_->is_batching());
+    DEBUG_ASSERT_TRUE(record_one(a, 11u));
+    auto seed = dispatcher_->end_batch_submit();
+    DEBUG_ASSERT_TRUE(seed.is_valid());
+    const uint64_t h_pin = handle_of();
+    DEBUG_ASSERT_TRUE(h_pin != 0);
+
+    // ---- 2) deferred 批命中同一缓存 set S_A，提交后 pending ----
+    dispatcher_->begin_batch();
+    DEBUG_ASSERT_TRUE(dispatcher_->is_batching());
+    DEBUG_ASSERT_TRUE(record_one(a, 11u));
+    auto def = dispatcher_->end_batch_submit_deferred();
+    DEBUG_ASSERT_TRUE(def.result.is_valid());
+    DEBUG_ASSERT_TRUE(def.token != rhi::k_deferred_invalid_token);
+    DEBUG_ASSERT_TRUE(def.token != rhi::k_deferred_completed_token);
+    DEBUG_ASSERT_TRUE(dispatcher_->is_deferred_pending());
+    DEBUG_EXPECT_EQ(handle_of(), h_pin);
+
+    // ---- 3) pending 中推进池纪元 + 两个新 set 分配 ----
+    // 第一次单算子 dispatch：ensure 发现纪元变化，清掉旧纪元缓存条目（S_A 的缓存引用），
+    // 分配 S_D；B.descriptor_set_ 改指 S_D 后，S_A 只剩 deferred ctx 的 entry.set 引用。
+    *gen = 2;
+    const int d = add_buffer();
+    const uint64_t h_d = single_dispatch(d, 21u);
+    DEBUG_ASSERT_TRUE(h_d != h_pin);
+    DEBUG_ASSERT_TRUE(dispatcher_->is_deferred_pending());
+    // 第二次分配：若 S_A 未被 ctx 钉住，其槽位已空闲并被复用 ⇒ h_e == h_pin（失败）。
+    const int e = add_buffer();
+    const uint64_t h_e = single_dispatch(e, 22u);
+    DEBUG_EXPECT_TRUE(h_e != h_pin);
+    DEBUG_ASSERT_TRUE(dispatcher_->is_deferred_pending());
+
+    // ---- 4) wait 成功：ctx 释放，S_A 槽位可回收 ----
+    auto wr = dispatcher_->wait_deferred(def.token);
+    DEBUG_ASSERT_TRUE(wr.is_valid());
+    DEBUG_ASSERT_TRUE(!dispatcher_->is_deferred_pending());
+
+    // 当前空闲表顺序：S_D 槽在前（第二次单算子 ensure 改指 S_E 时归还），S_A 槽在后（wait 时归还）。
+    const int f = add_buffer();
+    const uint64_t h_f = single_dispatch(f, 23u);
+    DEBUG_EXPECT_EQ(h_f, h_d);   // S_D 槽位被优先回收
+    const int g = add_buffer();
+    const uint64_t h_g = single_dispatch(g, 24u);
+    DEBUG_EXPECT_EQ(h_g, h_pin); // wait 后 S_A 槽位可回收
+
+    // GPU 输出校验：deferred 批已正确写入其目标缓冲（未被槽位复用覆盖）。
+    std::vector<float> out(kCount, -1.0f);
+    DEBUG_ASSERT_TRUE(device_->download_buffer_from_gpu(
+        buffers[a].get(), out.data(), out.size() * sizeof(float)));
+    for (uint32_t i = 0; i < kCount; ++i) {
+        DEBUG_EXPECT_FLOAT_EQ(out[i], 11.0f, 1e-5f);
+    }
+
+    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
+    _putenv_s("MYLIB_RHI_DESC_CACHE_LARGE", "");
+}
+
+// ==============================================================================
+// T18 残留修复测试：pending 期间描述符缓存“容量清空”不得复用批内 set 槽位
+// 容量开关 MYLIB_RHI_DESC_CACHE_LARGE=0 ⇒ 256。先以同步批填满 256 个缓存条目，
+// 再让 deferred 批命中其中一个 set S_pin。pending 期间用新 key 的单算子 dispatch
+// 触发 capacity 清空（ensure 内 count>=256 ⇒ clear）。随后在 pending 期间多次分配新
+// set：S_pin 的槽位不得出现；wait 之后继续分配，S_pin 槽位应可被回收。
+// ==============================================================================
+DEBUG_TEST_F(dx12_compute_fixture, deferred_batch_survives_capacity_clear) {
+    auto* dx12_dev = dynamic_cast<rhi::directx12::dx12_device*>(device_.get());
+    DEBUG_ASSERT_TRUE(dx12_dev != nullptr);
+    if (!dx12_dev) return;
+
+    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
+    _putenv_s("MYLIB_RHI_DESC_CACHE_LARGE", "0");  // DX12 容量回退 256
+    auto gen = std::make_shared<uint64_t>(7);
+    dispatcher_->set_pool_linkage(
+        []() {},
+        []() {},
+        []() -> size_t { return 0; },
+        [gen]() -> uint64_t { return *gen; });
+
+    rhi::compute_shader_config config;
+    config.shader_source = R"(
+cbuffer Constants {
+    uint count;
+    uint value;
+    uint pad0;
+    uint pad1;
+}
+
+RWStructuredBuffer<float> Output : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x < count) Output[tid.x] = (float)value;
+}
+)";
+    config.name = "t15_deferred_capacity";
+    DEBUG_ASSERT_TRUE(dispatcher_->set_shader(config));
+
+    constexpr uint32_t kCount = 64;
+    constexpr int kCapacity = 256;
+    const rhi::compute_dispatch_dims dims{1, 1, 1};
+    std::vector<std::unique_ptr<rhi::buffer>> buffers;
+    buffers.reserve(1200);
+    auto add_buffer = [&]() -> int {
+        buffers.push_back(device_->create_staging_buffer(
+            kCount * sizeof(float), rhi::buffer_type::storage,
+            rhi::staging_direction::bidirectional));
+        DEBUG_ASSERT_TRUE(buffers.back() != nullptr);
+        return static_cast<int>(buffers.size() - 1);
+    };
+    auto handle_of = [&]() -> uint64_t {
+        auto* set = dynamic_cast<rhi::directx12::dx12_descriptor_set*>(
+            dispatcher_->get_descriptor_set());
+        DEBUG_ASSERT_TRUE(set != nullptr);
+        if (!set) return 0;
+        return set->get_cbv_srv_uav_gpu_handle().ptr;
+    };
+    auto record_one = [&](int idx, uint32_t value) -> bool {
+        if (!dispatcher_->create_and_bind_descriptor_set({
+                {0, rhi::descriptor_type::storage_buffer, 1, 0}})) {
+            return false;
+        }
+        dispatcher_->bind_buffer(0, &buffers[idx]);
+        dispatcher_->set_push_constants({kCount, value, 0u, 0u});
+        return dispatcher_->dispatch(dims).is_valid();
+    };
+    auto single_dispatch = [&](int idx, uint32_t value) -> uint64_t {
+        DEBUG_ASSERT_TRUE(record_one(idx, value));
+        return handle_of();
+    };
+
+    // ---- 1) 一个同步批填满 256 个描述符缓存条目（每个 buffer 地址唯一 ⇒ key 唯一）----
+    std::vector<int> fill_indices;
+    fill_indices.reserve(kCapacity);
+    for (int i = 0; i < kCapacity; ++i) fill_indices.push_back(add_buffer());
+    dispatcher_->begin_batch();
+    DEBUG_ASSERT_TRUE(dispatcher_->is_batching());
+    for (int i = 0; i < kCapacity; ++i) {
+        DEBUG_ASSERT_TRUE(record_one(fill_indices[i], static_cast<uint32_t>(i)));
+    }
+    auto fill_res = dispatcher_->end_batch_submit();
+    DEBUG_ASSERT_TRUE(fill_res.is_valid());
+
+    // ---- 2) deferred 批命中其中一个缓存 set（S_pin），提交后 pending ----
+    const int pin_idx = fill_indices[7];
+    dispatcher_->begin_batch();
+    DEBUG_ASSERT_TRUE(dispatcher_->is_batching());
+    DEBUG_ASSERT_TRUE(record_one(pin_idx, 55u));
+    auto def = dispatcher_->end_batch_submit_deferred();
+    DEBUG_ASSERT_TRUE(def.result.is_valid());
+    DEBUG_ASSERT_TRUE(def.token != rhi::k_deferred_invalid_token);
+    DEBUG_ASSERT_TRUE(dispatcher_->is_deferred_pending());
+    const uint64_t h_pin = handle_of();
+    DEBUG_ASSERT_TRUE(h_pin != 0);
+
+    // ---- 3) 新 key 的单算子 dispatch 触发容量清空（同时丢掉 S_pin 的缓存引用）----
+    const int trig = add_buffer();
+    const uint64_t h_trig = single_dispatch(trig, 66u);
+    DEBUG_EXPECT_TRUE(h_trig != h_pin);
+    DEBUG_ASSERT_TRUE(dispatcher_->is_deferred_pending());
+
+    // ---- 4) pending 期间持续分配：若 S_pin 未钉住则其槽位会在 ≤256 次内被复用 ----
+    bool reused_while_pending = false;
+    for (int i = 0; i < 320; ++i) {
+        const int idx = add_buffer();
+        const uint64_t h = single_dispatch(idx, static_cast<uint32_t>(100 + i));
+        if (h == h_pin) reused_while_pending = true;
+        DEBUG_ASSERT_TRUE(dispatcher_->is_deferred_pending());
+    }
+    DEBUG_EXPECT_FALSE(reused_while_pending);
+
+    // ---- 5) wait 成功后 S_pin 槽位应重新出现在可分配集合中 ----
+    auto wr = dispatcher_->wait_deferred(def.token);
+    DEBUG_ASSERT_TRUE(wr.is_valid());
+    DEBUG_ASSERT_TRUE(!dispatcher_->is_deferred_pending());
+    bool reused_after_wait = false;
+    for (int i = 0; i < 420 && !reused_after_wait; ++i) {
+        const int idx = add_buffer();
+        const uint64_t h = single_dispatch(idx, static_cast<uint32_t>(500 + i));
+        if (h == h_pin) reused_after_wait = true;
+    }
+    DEBUG_EXPECT_TRUE(reused_after_wait);
+
+    // deferred 批输出校验。
+    std::vector<float> out(kCount, -1.0f);
+    DEBUG_ASSERT_TRUE(device_->download_buffer_from_gpu(
+        buffers[pin_idx].get(), out.data(), out.size() * sizeof(float)));
+    for (uint32_t i = 0; i < kCount; ++i) {
+        DEBUG_EXPECT_FLOAT_EQ(out[i], 55.0f, 1e-5f);
+    }
+
+    _putenv_s("MYLIB_RHI_DESC_HEAP_POOL", "");
+    _putenv_s("MYLIB_RHI_DESC_CACHE_LARGE", "");
 }
 
 // ==============================================================================

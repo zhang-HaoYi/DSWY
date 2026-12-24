@@ -7,6 +7,44 @@
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
 
+## [Unreleased] - 2026-12-24（v3 训练器专项三阶段三：混合精度与 DX12 工具链，T13–T20；E1 ≤100 必达达成）
+
+> 方案 `docs/compose/plans/2026-12-19-v3训练器专项三-性能线10图1s.md`（§11 阶段三 E1–E8；§7 偏差台账、§8 检查点索引载全量轮次）。路线 1 串行 T13→T14→T15→T16→T10→T17（条件）→T18（最终质量轮）。E1 口径：zhizhiworkroom、Release、MYLIB_DEBUG_LAYER=OFF、take=8/batch=8/img=640/epochs=5/DX12/yolov8n、无 val/预览、预热丢弃取中位。
+
+### ✨ Added
+- **v3 训练 fp16 路线 A 接线（T13）**：`TrainOptions` 增 `autocast`/`loss_scale`（库侧缺省 false 保持 fp32）、Trainer/TrainSession 整 run `precision_scope`、GradScaler 缩放/解除/丢步语义对齐 v1、examples/model `app_config.autocast`/loss_scale 真实映射到 v3（示例缺省 autocast 保持 true）；路线 A 负结果（fp32 165.033 vs 路线 A 410.426 ms/图）已登记，路线 B 成为缺省。
+- **热点 native half 计算（T14）**：conv2d 反向 GEMM、1×1 dW/dX、BN、c2f、detect_head、add 等 fp16 原生变体（`_fp16_native`、cs_6_2 + `-enable-16bit-types`）；`MYLIB_V3_FP16_NATIVE` 等 env 开关；C2F fp16 独立开关 `MYLIB_V3_FP16_C2F_SLICE_FUSED` 缺省开；逐开关 A/B：GEMM32 −3.5%、BWD_GEMM −51.0%、BN_FAST −47.6%、C2F fused −1.7%；主权重/优化器状态/BN 统计/eps/loss 保持 fp32。
+- **RHI 描述符集共享 slab 池 + 大容量缓存（T15）**：`MYLIB_RHI_DESC_HEAP_POOL`（缺省开）+ `MYLIB_RHI_DESC_CACHE_LARGE`（缺省开，GL 恒 256）+ 旧纪元清理 + O(1) 计数 + 热路径日志收敛；打点 `MYLIB_T15_PROF=1`（退出累计行）；新用例 `descriptor_heap_pool_sharing_and_fallback`；ensure 1919.7→67.6 ms/5epoch、alloc 1311.3→18.0 ms；同窗配对中位 95.148 vs 回退 133.766 ms/图（5/5 默认快）。
+- **工具链升级（T16）**：vendored `third_party/agility-1.621`（D3D12 头 + D3D12Core.dll 1.621/d3d12SDKLayers、D3D12SDKVersion=621/D3D12SDKPath 导出）与 `third_party/dxc-1.10.2611.19`（dxcompiler/dxil 1.10.2611.19、dxcapi.h、dx/linalg.h）；`cs_6_10` + `-enable-16bit-types`、`_sm610` 名称、`RHI_SM610_LINALG` 缺省关；`dx12_device.h` 增 SHADER_MODEL/LINEAR_ALGEBRA_SUPPORT/MATRIX_OPERATION_SUPPORT 查询与 EMULATED；`test_rhi_dx12_toolchain` 6/6、独立 DXC 编译 dx/linalg 最小 cs_6_10 exit=0；部署钩子覆盖各 exe（每 exe 复制运行时）。
+- **入口与会话层纯拷贝消除（T10，含 materialize 接管）**：T10 三项（`MYLIB_V3_TRAIN_STACK_DIRECT` 栈化一趟直拷省 39,321,600 B/批、`MYLIB_V3_TRAIN_CLEAR_DIRTY` 定向清零跳过 56,793,600 B/批、`MYLIB_V3_TRAIN_LAST_VALUE_GRADS` 缺省 1）+ 新用例 `t10_copy_switches_bitwise_equal`（§13.26）。**materialize 接管**：`compute_context::download_from_gpu_into(gt, float* dst, size_t)` 通用直写 API（容量校验、批内 flush 门禁、fp16 unpack、字节记账在 `compute_context`；唯一传输调用 `rhi::device::download_buffer_from_gpu` 抽象接口，DX12/GL/Vulkan/debug 各有实现），`materialize_cpu_mirror`/`fetch_cpu_value_grad`/`gpu_executor::ensure_cpu_mirror` 改直写 Tensor（`MYLIB_V3_TRAIN_MATERIALIZE_DIRECT` 缺省 1，仅精确 "0" 回退），每步消 17,472,000 B 二次拷贝；`direct_copy_bytes=0`、`materialize_direct_bytes` 每步 +17,472,000、loss 逐位一致（§13.27、`compute_context.md` §4.8）。
+- **开源许可与入库（T19）**：根 `LICENSE` 采用 MIT + NO CLAUDE License（MITNC-1.0，`github.com/the-shop/mitnc`，版权行 `Copyright (c) 2026 zhang-HaoYi`）；README §许可证 更新；`third_party/` 入库（Agility 1.621 + DXC 1.10.2611.19，含 Microsoft/LLVM/MIT/Apache-2.0 WITH LLVM-exception 许可全文与 `third_party/README.md` 来源/版本/哈希/许可边界）；`.gitignore` 加 `!third_party/**/*.dll`。
+
+### 🔧 Changed
+- 根 README 目录树移除 `publish.bat`（T20：陈旧打包脚本删除，待日后补 GitHub Actions 打包 workflow）；README 许可证段改 MITNC-1.0。
+- 手册同步：`train.md` §13.19/§13.25/§13.26/§13.27、`compute_context.md` §4.8、`gpu_tensor.md`、rhi 手册（compute_shader/dx12_command/dx12_descriptor_set/dx12_device/dx12_pipeline/dx12_shader/dx12_toolchain/sm610_env/README）与 shader/operator 手册。
+
+### ✅ Fixed
+- **T15 deferred 提交后槽位复用潜在缺陷（T18-residual-fix）**：`end_batch_submit_internal` 在 deferred pending 期间保留 `s.ctx`（`entry.set` shared_ptr 钉住批内描述符集与 slab 槽位），直到 `wait_deferred_locked` 确认完成后释放；新增测试 `deferred_batch_descriptor_sets_pinned_until_wait`、`deferred_batch_survives_capacity_clear`；`dx12_descriptor_set.md` §7.2 表述修订。
+- **T15 prof 退出累计**：`atexit` 显式登记输出 `[t15-prof][cs_total]`/`[dx12_desc_total]`（原子计数，无静态析构次序依赖）。
+- **T16 低风险项**：`MYLIB_RHI_AGILITY_SDK`/`MYLIB_RHI_DXC_1_10` 的 PUBLIC 定义包 `$<BUILD_INTERFACE:...>`；rhi README 索引补 `dx12_toolchain.md`；Platform.cmake 注释、dx12_toolchain.md 的 dxc.exe/低驱动表述修正。
+- **T19 许可复核**：修正 `third_party/README.md` 许可标注（DXC `LICENSE-MS.txt` 为微软条款、`LICENCE-MIT.txt` 为 MIT、`LICENSE-LLVM.txt` 为 UIUC-NCSA），补 `LICENCE-APACHE-LLVM.txt`（222 行）。
+- **T10/T15 文档口径**：§13.26 改为位级+字节计数支撑、同窗 A/B 噪声内仅记方向；§13.19 开关极性改「仅精确 "0" 关闭」；`compute_context.md` §4.8 分层表述限定为下载路径/新 API。
+
+### 📊 验证
+- **E1 清洁窗（T18-e1-clean 质量轮，exe 2026-12-23 22:07:54）**：QA 独立 3 次 64.3486/64.3408/64.0092 → 中位 **64.3408 ms/图**；≤100 必达达成（余量约 36%），≤115/≤125 成立；Turbo 6fecc5ae、无活跃构建、总 CPU 5–20%。
+- **E1 新 exe（2026-12-24 21:00:12）QA 独立 3 次**：94.1749/94.696/96.0931 → 中位 **94.696 ms/图**；≤100 必达成立（余量约 5.3 ms）、≤115/≤125 成立；窗口为非严格清洁窗（Turbo、无活跃构建、后台 DSH 占用、CPU load 9–25%、GPU 时钟不可得），同 exe 相邻读数 63.56–96.96 漂移约 30 ms 未归因（非 loss/dispatch/代码差异）；loss 轨迹 47.2747/42.3025/41.3352/38.4803/34.9219、dispatch 4860 逐位一致。
+- 回归：`test_v3_train_batch` 10/10、`test_v3_train_gpu` 7/7、`test_v3_train_fp16` 4/4、`test_v3_trainer` 18/18、`test_train_session` 5/5、`test_v3_batch_parity` 3/3、`test_rhi_dx12_toolchain` 6/6、`test_rhi_deferred_submit` 3/3（DX12/GL）、`test_op_parity_operators` 93 用例 failed=0、`test_gpu_parity_ops/fp16` 全过、`test_device_caps` 4/4；既有红登记不改：`test_rhi_dx12` 2 例 X3000（vector_add/grayscale_conversion）、`test_gl_layer_consistency` 3 例、`test_dag_trainer` 10/11。
+- **T17 blocked**：NVIDIA 驱动 32.0.16.2140 = 621.40 < 635.05，SM 6.10 LinAlg 硬件矩阵核未进入（无内核/未改 SM 6.9 CoopVector）；T16 已完成工具链与静态能力查询准备。
+
+### 📌 挂账 / 注意
+- 驱动门：NVIDIA 635.05 到位后进入 T17（SM 6.10 LinAlg 内核、pick_shader_sm610/探测接线）；当前未引入；用户备注微软称纯 DX12 在 AI 负载仅能发挥硬件实例的 5–10%，故引入硬件矩阵路径列为后续里程碑。
+- E1 读数窗口漂移约 30 ms 未归因（非数据/代码差异）；需更稳的清洁窗/GPU 时钟观测。
+- materialize 直写：Vulkan 被 compute_context 候选链排除、debug 仅透传，两者仅代码审计证据；GL 4.6 与 DX12 真机逐位一致。
+- T16 低风险仍挂：`supports_capability` 新键未缓存、tier `>=0x10`、部署钩子覆盖 454 exe 广度；`third_party` 约 37 MiB 入库已裁定并暂存。
+- 库将来改名（不再叫 My_lib；新名待定）与 My_lib 前缀迁移待做；`publish.bat` 已删除，打包脚本待以 GitHub Actions 重建（注意：库命名/CMake 目标/版本取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`、根 LICENSE、third_party 随包、vcpkg 依赖许可生成 THIRD_PARTY_NOTICES）。
+
+---
+
 ## [Unreleased] - 2026-12-24（灵枢专项 TUI 构造与模型参数分目录：T1–T9 + T8 最终质量轮 + T10 人工验收七项修复）
 
 > 方案 `docs/compose/plans/2026-12-22-2026-12-22-灵枢专项TUI构造与模型参数分目录.md`（C1–C10；路线 1 串行 T1→T8，T9 人工验收增补，T10 七项修复与最终质量轮全部通过）。权威检查点：[T8 最终质量轮](docs/compose/checkpoints/s-a1cb615e76/s-ef1f6816eb__T8-final-quality-round-质量轮.md)、[T10 人工验收](docs/compose/checkpoints/s-a1cb615e76/s-ef1f6816eb__T10-manual-acceptance-质量轮.md)、T10 最终质量轮 `C:\Users\QQ302\AppData\Local\Temp\dsh-checkpoints\s-31085c01b8\T10-t10-final-quality-round-质量轮.md` 与 T10A/B/C 修复审查轮；完整流水见载体 `docs/compose/checkpoints/s-a1cb615e76/`（32 项）。版本未升号（仍 1.14.35）。用户裁定原话：「完整的，但注意，本期不引入window ui构型。」；「不要全量构建，只构建你更改过的测试内容」；「如果分栏界面为项目自行编写，走反哺路径反哺进库。」人工验收七项原话（2026-12-23 22:58）：1「鼠标反哺的不够，库内其他空间鼠标能响应悬浮等状态，当前不够。」；2「焦点导航做的不太好且多分栏构型的子界面无法响应鼠标，输入框（这是由搜索测得）无法响应删除键，详情页无法响应鼠标滚轮滑动（emm，需要很麻烦的切换焦点到那里，响应上下键），但我记得库内有现成的输入框控件等等，反哺路径，优化库内的控件，使其能够组合进多分栏构型中（我怀疑这些是你手写的）」；3「ctrl+d键显示正常但背景为空白，建议显示的时候填充一下背景」；4「当前能响应鼠标点击的只有导航栏，其他的无法响应」；5「对话界面，有些问题，后续在说」；6「设置界面，在现有的基础上，扩充一下吧，靠齐lmstudio的格式（ui参考里有截图）」；7「模型下载处，应该提供一下 这个发布者发布的模型的其他量化变体，比如，一个仓库里含有q4，全量等」。本条目为本次变更唯一详载源；用户并行改动路径（根 CMakeLists.txt、cmake/Platform.cmake、src/rhi、include/AI 等）未触碰。

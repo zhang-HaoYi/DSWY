@@ -240,6 +240,8 @@ namespace directx12 {
         }
 
         void dispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z) override {
+            t15_prof::scope_timer __t15_di(t15_prof::enabled() ? &t15_prof::c().cmd_disp_ns : nullptr);
+            if (t15_prof::enabled()) t15_prof::add(t15_prof::c().cmd_disp_calls, 1);
             flush_uav_barriers();  // V6：本 dispatch 读写前发射聚合屏障（夹在上一写者与本读者之间）
             RHI_TRACE(verbose, "<DX12_Command_Buffer> [DEBUG] 执行 Dispatch: (" + 
                   std::to_string(group_count_x) + "," + 
@@ -492,6 +494,8 @@ namespace directx12 {
 
         void uav_barrier(ID3D12Resource* resource) {
             if (!resource) return;
+            t15_prof::scope_timer __t15_ba(t15_prof::enabled() ? &t15_prof::c().cmd_bar_ns : nullptr);
+            if (t15_prof::enabled()) t15_prof::add(t15_prof::c().cmd_bar_calls, 1);
 
             if (!dx12_batch_uav_barriers) {
                 // 旧行为（RHI_DX12_LEGACY_PER_BARRIERS=1 / A-B 对照）：逐条立即发射
@@ -527,6 +531,8 @@ namespace directx12 {
         }
 
         void bind_compute_pipeline(dx12_compute_pipeline* pipeline, dx12_pipeline_layout* layout) {
+            t15_prof::scope_timer __t15_bp(t15_prof::enabled() ? &t15_prof::c().cmd_bindp_ns : nullptr);
+            if (t15_prof::enabled()) t15_prof::add(t15_prof::c().cmd_bindp_calls, 1);
             if (pipeline) {
                 m_command_list->SetPipelineState(pipeline->get_pipeline_state());
                 if (layout && layout->get_root_signature()) {
@@ -536,6 +542,8 @@ namespace directx12 {
         }
 
         void bind_compute_descriptor_set(dx12_descriptor_set* desc_set) {
+            t15_prof::scope_timer __t15_bs(t15_prof::enabled() ? &t15_prof::c().cmd_binds_ns : nullptr);
+            if (t15_prof::enabled()) t15_prof::add(t15_prof::c().cmd_binds_calls, 1);
             if (desc_set) {
                 ID3D12DescriptorHeap* heaps[] = { desc_set->get_cbv_srv_uav_heap() };
                 if (heaps[0]) {
@@ -557,6 +565,10 @@ namespace directx12 {
             if (m_is_recording || !m_context) {
                 RHI_TRACE(info, "<DX12_Command_Buffer> 提交失败: 命令正在记录或上下文无效");
                 return false;
+            }
+            if (t15_prof::enabled()) {
+                t15_prof::add(t15_prof::c().cmd_submit_calls, 1);
+                t15_prof::print_delta("dx12_rec");
             }
 
             ID3D12CommandList* cmd_lists[] = { m_command_list.Get() };
@@ -589,6 +601,8 @@ namespace directx12 {
             descriptor_set* set,
             uint32_t set_index = 0
         ) override {
+            t15_prof::scope_timer __t15_bs(t15_prof::enabled() ? &t15_prof::c().cmd_binds_ns : nullptr);
+            if (t15_prof::enabled()) t15_prof::add(t15_prof::c().cmd_binds_calls, 1);
             auto* dx12_set = dynamic_cast<dx12_descriptor_set*>(set);
             if (dx12_set) {
                 ID3D12DescriptorHeap* heaps[] = { dx12_set->get_cbv_srv_uav_heap() };
@@ -616,6 +630,8 @@ namespace directx12 {
             uint32_t count,
             const void* data
         ) override {
+            t15_prof::scope_timer __t15_co(t15_prof::enabled() ? &t15_prof::c().cmd_const_ns : nullptr);
+            if (t15_prof::enabled()) t15_prof::add(t15_prof::c().cmd_const_calls, 1);
             RHI_TRACE(verbose, "<DX12_Command_Buffer> [DEBUG] 设置根常量: binding_index=" + 
                   std::to_string(binding_index) + " count=" + std::to_string(count));
             if (data && count > 0) {

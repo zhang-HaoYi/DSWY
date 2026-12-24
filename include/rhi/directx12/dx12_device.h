@@ -261,6 +261,120 @@ namespace directx12 {
             return out;
         }
 
+    // ===== T16：SM 6.10 / LinAlg 能力查询（Agility SDK 1.621 头）=====
+    // 记录口径：查询失败 / 无 Agility 头 / 驱动不支持 ⇒ false 或 0，不虚报。
+    // 动态能力实际可用需 NVIDIA 开发者驱动 635.05；驱动未到位时本组查询返回
+    // unsupported，属于 driver-gated 预期结果，不代表代码缺失。
+    struct linear_algebra_matrix_support {
+        bool queried = false;
+        uint32_t support_flags = 0;
+        bool supported = false;
+        bool emulated_inputs = false;
+        bool emulated_outputs = false;
+    };
+
+    // 纯函数分类（供单测与查询共用）：位值对齐 Agility 1.621 的
+    // D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAGS：
+    // SUPPORTED=1 / EMULATED_INPUTS=2 / EMULATED_OUTPUTS=4 / TRANSPOSE=8。
+    inline linear_algebra_matrix_support classify_linear_algebra_matrix_support(
+        uint32_t support_flags) {
+        linear_algebra_matrix_support out;
+        out.support_flags = support_flags;
+        out.supported = (support_flags & 0x1u) != 0;
+        out.emulated_inputs = (support_flags & 0x2u) != 0;
+        out.emulated_outputs = (support_flags & 0x4u) != 0;
+        return out;
+    }
+
+    struct shader_capability_report {
+        bool queried = false;
+        // D3D_SHADER_MODEL 数值（如 0x6a = 6_10）；0 = 未查询
+        uint32_t highest_shader_model = 0;
+        bool shader_model_6_10_supported = false;
+        // D3D12_LINEAR_ALGEBRA_TIER 数值（1_0 = 0x10）；0 = 不支持/未查询
+        uint32_t linear_algebra_tier = 0;
+        bool linear_algebra_supported = false;
+        linear_algebra_matrix_support wave_f16_f16_f32;
+        linear_algebra_matrix_support wave_f32_f32_f32;
+        bool matrix_op_queried = false;
+    };
+
+#ifdef MYLIB_RHI_AGILITY_SDK
+    inline shader_capability_report query_shader_capability_report(ID3D12Device* device) {
+        shader_capability_report report;
+        if (!device) {
+            return report;
+        }
+        // shader model：从 6_10 起逐级向下请求（不支持的请求 CheckFeatureSupport 失败）
+        const D3D_SHADER_MODEL candidates[] = {
+            D3D_SHADER_MODEL_6_10, D3D_SHADER_MODEL_6_9, D3D_SHADER_MODEL_6_8,
+            D3D_SHADER_MODEL_6_7, D3D_SHADER_MODEL_6_6, D3D_SHADER_MODEL_6_5,
+            D3D_SHADER_MODEL_6_4, D3D_SHADER_MODEL_6_3, D3D_SHADER_MODEL_6_2,
+            D3D_SHADER_MODEL_6_1, D3D_SHADER_MODEL_6_0
+        };
+        for (const D3D_SHADER_MODEL candidate : candidates) {
+            D3D12_FEATURE_DATA_SHADER_MODEL sdm = {};
+            sdm.HighestShaderModel = candidate;
+            if (SUCCEEDED(device->CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL, &sdm, sizeof(sdm)))) {
+                report.highest_shader_model = static_cast<uint32_t>(sdm.HighestShaderModel);
+                report.shader_model_6_10_supported =
+                    report.highest_shader_model >= static_cast<uint32_t>(D3D_SHADER_MODEL_6_10);
+                report.queried = true;
+                break;
+            }
+        }
+        // linear algebra 支持层级
+        D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT las = {};
+        if (SUCCEEDED(device->CheckFeatureSupport(
+                D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &las, sizeof(las)))) {
+            report.linear_algebra_tier = static_cast<uint32_t>(las.LinearAlgebraTier);
+            report.linear_algebra_supported =
+                las.LinearAlgebraTier != D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED;
+            report.queried = true;
+        }
+        // 矩阵操作支持：Wave 作用域 F16xF16->F32 与 F32xF32->F32
+        // （16x16x16, wave32）。查询失败保持缺省（不虚报）；EMULATED 标志入结果。
+        auto query_wave = [device](D3D12_LINEAR_ALGEBRA_DATATYPE a,
+                                   D3D12_LINEAR_ALGEBRA_DATATYPE b,
+                                   D3D12_LINEAR_ALGEBRA_DATATYPE acc) {
+            linear_algebra_matrix_support out;
+            D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT query = {};
+            query.OperationType =
+                D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_WAVE_MATRIX_MULTIPLY;
+            query.WaveMatrixMultiply.Inputs.WaveSize = 32;
+            query.WaveMatrixMultiply.Inputs.MatrixAComponentType = a;
+            query.WaveMatrixMultiply.Inputs.MatrixBComponentType = b;
+            query.WaveMatrixMultiply.Inputs.AccumulatorComponentType = acc;
+            query.WaveMatrixMultiply.Shape.M = 16;
+            query.WaveMatrixMultiply.Shape.K = 16;
+            query.WaveMatrixMultiply.Shape.N = 16;
+            if (SUCCEEDED(device->CheckFeatureSupport(
+                    D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT,
+                    &query, sizeof(query)))) {
+                out = classify_linear_algebra_matrix_support(
+                    static_cast<uint32_t>(query.WaveMatrixMultiply.SupportFlags));
+                out.queried = true;
+            }
+            return out;
+        };
+        report.wave_f16_f16_f32 = query_wave(D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+                                             D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+                                             D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32);
+        report.wave_f32_f32_f32 = query_wave(D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32,
+                                             D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32,
+                                             D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32);
+        report.matrix_op_queried =
+            report.wave_f16_f16_f32.queried || report.wave_f32_f32_f32.queried;
+        return report;
+    }
+#else
+    inline shader_capability_report query_shader_capability_report(ID3D12Device* device) {
+        (void)device;
+        return shader_capability_report{};
+    }
+#endif
+
     } // namespace dx12_device_detail
 
     class dx12_device : public device {
@@ -425,6 +539,54 @@ namespace directx12 {
                 return true;   // dx12_features::root_signature_version_1_1 = true（原漏报）
             }
             return false;      // 表外 feature 一律 false，不虚报
+        }
+
+
+        // ===== T16：SM 6.10 / LinAlg 能力查询 =====
+        // 独立能力轴：不修改 supports_feature 固定特性表，也不改 device_info 结构；
+        // 需要结构化结果的调用方直接用本方法（含 EMULATED_INPUTS/OUTPUTS 标志）。
+        dx12_device_detail::shader_capability_report query_shader_capabilities() const {
+            ID3D12Device* dev = m_context ? m_context->get_dx12_device() : nullptr;
+            return dx12_device_detail::query_shader_capability_report(dev);
+        }
+
+        // supports_capability 扩展键（大小写敏感；未知键沿父类默认实现）：
+        //   shader_model_6_10 / linear_algebra / linear_algebra_tier_1_0 /
+        //   linear_algebra_matrix_wave_f16_f16_f32 /
+        //   linear_algebra_matrix_wave_f32_f32_f32 /
+        //   linear_algebra_matrix_emulated_inputs /
+        //   linear_algebra_matrix_emulated_outputs
+        bool supports_capability(const std::string& capability) const override {
+            if (capability == "shader_model_6_10" || capability == "linear_algebra" ||
+                capability == "linear_algebra_tier_1_0" ||
+                capability == "linear_algebra_matrix_wave_f16_f16_f32" ||
+                capability == "linear_algebra_matrix_wave_f32_f32_f32" ||
+                capability == "linear_algebra_matrix_emulated_inputs" ||
+                capability == "linear_algebra_matrix_emulated_outputs") {
+                const auto caps = query_shader_capabilities();
+                if (capability == "shader_model_6_10") {
+                    return caps.shader_model_6_10_supported;
+                }
+                if (capability == "linear_algebra") {
+                    return caps.linear_algebra_supported;
+                }
+                if (capability == "linear_algebra_tier_1_0") {
+                    return caps.linear_algebra_tier >= 0x10u;
+                }
+                if (capability == "linear_algebra_matrix_wave_f16_f16_f32") {
+                    return caps.wave_f16_f16_f32.supported;
+                }
+                if (capability == "linear_algebra_matrix_wave_f32_f32_f32") {
+                    return caps.wave_f32_f32_f32.supported;
+                }
+                if (capability == "linear_algebra_matrix_emulated_inputs") {
+                    return caps.wave_f16_f16_f32.emulated_inputs ||
+                           caps.wave_f32_f32_f32.emulated_inputs;
+                }
+                return caps.wave_f16_f16_f32.emulated_outputs ||
+                       caps.wave_f32_f32_f32.emulated_outputs;
+            }
+            return device::supports_capability(capability);
         }
 
         // ===== 新增：设备信息查询 =====

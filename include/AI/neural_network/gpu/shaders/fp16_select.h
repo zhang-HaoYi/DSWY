@@ -34,6 +34,7 @@
 #include "AI/neural_network/gpu/shaders/detect_assemble_shader.h"
 #include "AI/neural_network/gpu/shaders/dense_shader.h"
 #include "rhi/fp16_env.h"  // RHI_FP16_LEGACY_FP32 / native 可用性预检
+#include "rhi/sm610_env.h"  // T16：SM 6.10 LinAlg 独立能力轴开关/可用性缓存
 
 namespace AI::neural_network::gpu::shaders {
 
@@ -75,6 +76,47 @@ inline ShaderPick pick_shader(const char* glsl, const char* fp16_glsl,
     // 路线 A 回退（缺省路径）：fp32 计算 + fp16 存储变体
     p.source = dx12 ? fp16_hlsl : fp16_glsl;
     p.name = base_name + "_fp16";
+    return p;
+}
+
+// 【T14】路线 B（native half 计算）可用性查询：
+//   非 LEGACY 回退 ∧ 后端 native 可用（DX12 = DXC cs_6_2 预检，GL = 原生 half 扩展）。
+//   T14 新增的 native-only 快路（无路线 A 等价变体）在调用点用本函数门控：
+//   仅当 pick_shader 会选中 `_fp16_native` 时才进入快路，否则走既有回退内核
+//   （路线 A / LEGACY / native 不可用 ⇒ 保持 T13 及更早行为）。
+inline bool fp16_native_route(bool dx12) {
+    if (rhi::fp16_legacy_fp32) return false;
+    return dx12 ? rhi::dx12_native_fp16_available_lazily()
+                : rhi::gl_native_fp16_available_lazily();
+}
+
+// 【T16】SM 6.10 LinAlg 独立能力轴（与 fp16/native 轴正交，缺省关闭）：
+//   命中条件 = dx12 ∧ RHI_SM610_LINALG 开 ∧ sm610 源非空 ∧ 后端能力可用
+//   命中结果：source = sm610_hlsl；name = 既有 pick 结果 name + "_sm610"
+//   （cfg.name 唯一：fp32/_fp16/_fp16_native 任一组合追加 _sm610 都不与既有共名）
+//   未命中：逐位返回既有 pick_shader 结果（旧语义零变化）。
+//   sm610_hlsl 缺省 nullptr ⇒ 行为与既有二/三轴完全一致。
+inline ShaderPick pick_shader_sm610(const char* glsl, const char* fp16_glsl,
+                                    const char* hlsl, const char* fp16_hlsl,
+                                    const char* sm610_hlsl,
+                                    const std::string& base_name,
+                                    bool dx12, bool fp16,
+                                    const char* native_glsl = nullptr,
+                                    const char* native_hlsl = nullptr) {
+    ShaderPick legacy = pick_shader(glsl, fp16_glsl, hlsl, fp16_hlsl, base_name,
+                                    dx12, fp16, native_glsl, native_hlsl);
+    if (!dx12 || !rhi::sm610_linalg_enabled) {
+        return legacy;
+    }
+    if (!sm610_hlsl || sm610_hlsl[0] == '\0') {
+        return legacy;
+    }
+    if (!rhi::dx12_sm610_linalg_available_lazily()) {
+        return legacy;
+    }
+    ShaderPick p;
+    p.source = sm610_hlsl;
+    p.name = legacy.name + "_sm610";
     return p;
 }
 

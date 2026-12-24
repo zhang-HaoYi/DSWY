@@ -319,3 +319,11 @@ MYLIB_RHI_FP16_HAS_DXC
 
 当前模块未发现必须跨模块确认的事项。若后端实现与本手册的通用约定不一致，以对应后端实现为准。
 
+## T16：DXC 1.10 与 SM 6.10 静态准备
+
+- 工具链升级、运行时分发与驱动门见 [dx12_toolchain](dx12_toolchain.md)。
+- `rhi::dxc::compile(source, extra_args, out, error)` 保持 cs_6_2；新增 `rhi::dxc::compile_with_profile(source, profile, extra_args, out, error)` 参数化 profile，并在存在 `<exe_dir>/DXC/include` 时附加 `-I` 供 `dx/linalg.h` 解析。
+- cfg.name 含 `_sm610` 且环境开关 `RHI_SM610_LINALG` 开启（缺省关）时，`dx12_shader` 的 compute 阶段走 DXC `cs_6_10` + `-enable-16bit-types`；含 `_fp16_native` 仍走 `cs_6_2`；其余保持 D3DCompile/fxc `cs_5_1`。
+- 新增 `probe_dx12_sm610_linalg()`：DXC 1.10 静态编译最小 `dx/linalg` 着色器，成功写可用性缓存；动态 LinAlg 运行仍需 NVIDIA 驱动 635.05。
+- 测试：`tests/rhi/test_rhi_dx12_toolchain.cpp`（profile、cs_6_10+dx/linalg、探针、回退开关）。
+

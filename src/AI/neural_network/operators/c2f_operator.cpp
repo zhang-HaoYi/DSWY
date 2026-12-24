@@ -137,6 +137,13 @@ inline bool c2f_bwd_slice_fixed_enabled() {
     return !(e != nullptr && e[0] == '0' && e[1] == '\0');
 }
 
+// T14 修复轮：fp16 融合拆分的独立开关（缺省由 13-epoch 同窗 3 次配对的证据定）。
+// 仅精确 "0" 关闭；只影响 fp16 packed 存储，fp32 语义/路径不变。
+inline bool c2f_fp16_slice_fused_enabled() {
+    const char* e = std::getenv("MYLIB_V3_FP16_C2F_SLICE_FUSED");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
+
 // T8-④：全零缓冲首建改批内清零核（不关批、不上传）。仅精确 "1" 开启；缺省关 = 原 T-P2
 // 关批上传路径（见上方极性说明）。
 inline bool c2f_bwd_sanitize_enabled() {
@@ -1226,9 +1233,12 @@ mylib::result<void> C2fOperator::split_grad_cat_fused(
             mylib::error_code::invalid_argument,
             "C2f 融合拆分: 参数越界（count 需在 [2,8]，B/h/HW 非 0）");
     }
-    if (src.dtype() != gpu::GpuDType::fp32) {
+    if (src.dtype() != gpu::GpuDType::fp32 &&
+        !(src.dtype() == gpu::GpuDType::fp16 &&
+          ctx.backend() == rhi::backend_type::directx12)) {
         return mylib::result<void>::failure(
-            mylib::error_code::invalid_argument, "C2f 融合拆分: 仅支持 fp32 存储");
+            mylib::error_code::invalid_argument,
+            "C2f 融合拆分: 仅支持 fp32 或 DX12 下的 packed fp16 存储");
     }
     if (!src.has_gpu_buffer() || src.element_count() != B * count * h * HW) {
         return mylib::result<void>::failure(
@@ -1255,7 +1265,11 @@ mylib::result<void> C2fOperator::split_grad_cat_fused(
             mylib::error_code::unavailable, "C2f 融合拆分: 无可用调度器");
     }
     rhi::compute_shader_config cfg;
-    {
+    if (src.dtype() == gpu::GpuDType::fp16) {
+        // T14：packed half 变体（DX12，纯搬运；与 fp32 版同一映射/同一 push_constants）
+        cfg.shader_source = gpu::shaders::k_channel_split_fused_fp16_hlsl;
+        cfg.name = "channel_split_fused_fp16";
+    } else {
         const auto pick = gpu::shaders::pick_shader(
             gpu::shaders::k_channel_split_fused_glsl,
             gpu::shaders::k_channel_split_fused_glsl,
@@ -1500,11 +1514,16 @@ mylib::result<gpu::GpuTensor> C2fOperator::backward_gpu_tensor(
     }
 
     // T8-③：融合拆分（1 次 dispatch 写全部段，seg0 直落 grad_cv1 前半）。
-    // 门控：开 + count=(n+2)≤8 + fp32（fp16 无融合变体 ⇒ 走回退，行为同改前）。
+    // 门控：开 + count=(n+2)≤8 + fp32，或 T14 起 DX12 下的 packed fp16（同一纯搬运
+    // 融合 shader 的 fp16 变体）。GL fp16 无变体 ⇒ 走回退路径，行为同改前。
     // 任一校验/调度失败 ⇒ 打回退台账并**回退逐段原路径**（该路径会重写全部段，
     // 覆盖融合尝试可能已写出的部分，结果与「从没试过融合」一致）。
     bool fused_done = false;
-    if (t8_fused && (n_ + 2) <= 8 && g.dtype() == gpu::GpuDType::fp32) {
+    if (t8_fused && (n_ + 2) <= 8 &&
+        (g.dtype() == gpu::GpuDType::fp32 ||
+         (g.dtype() == gpu::GpuDType::fp16 &&
+          ctx.backend() == rhi::backend_type::directx12 &&
+          c2f_fp16_slice_fused_enabled()))) {
         auto fr = split_grad_cat_fused(g, grad_cv1, grad_f, B, h, HW, n_ + 2);
         if (fr.ok()) {
             fused_done = true;

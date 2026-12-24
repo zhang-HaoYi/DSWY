@@ -315,7 +315,7 @@ disassemble 逆向：同一 `gid→(n,scale,is_reg,head_local)` 映射，改为 
 
 #### T9 阶段 C 融合加（`MYLIB_DH_BWD_ADD_FUSED`，2026-12-20）
 
-- 开关：每调用读 `getenv("MYLIB_DH_BWD_ADD_FUSED")`；**缺省关、仅精确 `"1"` 开**（T9 实现轮 batch8 同窗 A/B：off 124.304 / on 124.471 ms/图，+0.13% 噪声；另一噪声窗 off 205.364 / on 204.161，−0.6%——两窗方向不一致、未能证明缺省开不劣，按 T8 `MYLIB_V3_C2F_BWD_SANITIZE` 先例缺省关）。仅当 `ctx.backend()==directx12`、`dt==fp32`、`n_inputs` 在 1..4、各尺度 cls/reg 两路 dx 均持 GPU 缓冲且元素数相等时才融合；否则回退既有逐尺度 `add_gpu(cls, reg)` 新分配路径（fp16、GL、异常形状均走回退）。
+- 开关：每调用读 `getenv("MYLIB_DH_BWD_ADD_FUSED")`；**缺省关、仅精确 `"1"` 开**（T9 实现轮 batch8 同窗 A/B：off 124.304 / on 124.471 ms/图，+0.13% 噪声；另一噪声窗 off 205.364 / on 204.161，−0.6%——两窗方向不一致、未能证明缺省开不劣，按 T8 `MYLIB_V3_C2F_BWD_SANITIZE` 先例缺省关）。仅当 `ctx.backend()==directx12`、`dt==fp32` 或（T14 起）`dt==fp16`、`n_inputs` 在 1..4、各尺度 cls/reg 两路 dx 均持 GPU 缓冲且元素数相等时才融合；否则回退既有逐尺度 `add_gpu(cls, reg)` 新分配路径（GL、异常形状走回退）。T14 的 fp16 变体 `k_detect_bwd_add_fused_fp16_hlsl` 与 fp32 版同映射，cls += reg 的 half 结果与路线 A 逐位一致；缺省仍为 **0**（T14 不改 T9 极性）。**T14 修复轮口径核对**：该 fp16 变体是 fp16 存储 + fp32 加法（float 求和后 `f32tof16` 写回），不是 native half 计算；name 不含 `_fp16_native`、文档未称其为 native half，命名与实现一致。
 - 语义：一次 `k_detect_bwd_add_fused_hlsl` dispatch 覆盖虚拟拼接的 `Σ N*in_ch[s]*H*W` 元素，每个元素就地执行 `cls_dx[i] = cls_dx[i] + reg_dx[i]`，`result[s]` 复用 cls 头 dx 缓冲并 `set_shape(cached_input_shapes_[s])`。单次 fp32 加法与 `add_gpu` 逐位等价，只省 `ns` 次分配与 `ns-1` 次 dispatch（yolov8n ns=3 时省 2 次 dispatch/反向）。
 - 绑定：u0..u7 = cls0,reg0,...,cls3,reg3（未用尺度槽绑 cls0，shader 按 cnt 判断不触碰）；push_constants 10 槽：`total, ns, off0..off3, cnt0..cnt3`。`off/cnt` 超 32 位或总长非法时回退。
 - 归因：`MYLIB_DH_PROFILE=1` 新增一行 `[dh-prof] bwd_gpu disasm=<ms> branch=<ms> sum=<ms> fused_add=<0|1> disp=<A>/<B>/<C>`（阶段 A/B/C 的 CPU 录制墙钟与 dispatch 增量；缺省不读时钟/不打印）。

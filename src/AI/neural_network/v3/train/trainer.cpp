@@ -630,7 +630,7 @@ void Trainer::init(const NetworkConfig& net) {
         return;
     }
 
-    // ── 7.5) 混合精度（T13 路线 A）+ 动态 loss scale 配置 ───────────────────────
+    // ── 7.5) 混合精度（T13/T14）+ 动态 loss scale 配置 ───────────────────────
     // 库侧缺省 autocast=false ⇒ 不构造 scope、不钉路线、scaler enabled=false ⇒
     // 与改动前 fp32 路径逐位一致。CPU 下 autocast 仅告警 no-op（与 v1 同口径）。
     const bool autocast_gpu = cfg_.autocast && cfg_.device != compute::compute_device::CPU;
@@ -640,12 +640,27 @@ void Trainer::init(const NetworkConfig& net) {
     if (autocast_gpu) {
         // 整 run 精度 scope：这里建立，覆盖后续 session set_device 的权重预热、
         // 每步前向/反向、sync_params_to_gpu 与验证前向；Trainer 析构由成员析构恢复。
-        // 路线 A 钉住（与 v3 推理 GpuExecSession track="A" 同语义）：训练只做
-        // 存储 fp16 + 计算 fp32，不被 DXC native `_fp16_native`/路线 B 抢走。
+        // T14 路线选择（T13 路线 A 仍可回退）：
+        //   缺省 = 路线 B（native half 计算，rhi::fp16_legacy_fp32=false）；只有经
+        //   fp16_select 审计并接了 `_fp16_native` 源的算子才进入 native 快路，其余
+        //   自动回退路线 A 变体（语义不变）。
+        //   回退到 T13 路线 A（存储 fp16 + 计算 fp32）：进程 env
+        //   `RHI_FP16_LEGACY_FP32=1`（既有全局回退）或 `MYLIB_V3_FP16_NATIVE=0`
+        //   （T14 训练专用开关，只认 0/1）。二者任一成立即钉住 legacy=true。
+        //   析构 RAII 恢复进入前全局值，不改变 v1 与 v3 推理既有行为。
+        const char* native_env = std::getenv("MYLIB_V3_FP16_NATIVE");
+        const bool native_forced_off =
+            native_env != nullptr && native_env[0] == '0' && native_env[1] == '\0';
+        const bool want_route_a = mylib::debug::env_on("RHI_FP16_LEGACY_FP32") || native_forced_off;
         saved_fp16_legacy_ = rhi::fp16_legacy_fp32;
-        rhi::fp16_legacy_fp32 = true;
+        rhi::fp16_legacy_fp32 = want_route_a;
         route_a_pinned_ = true;
         precision_scope_ = std::make_unique<compute::precision_scope>(true);
+        print(MES::_inf, "[trainer] fp16 路线：{}（RHI_FP16_LEGACY_FP32={} MYLIB_V3_FP16_NATIVE={}）",
+              want_route_a ? "A（存储 fp16 + 计算 fp32，回退）"
+                           : "B（native half 计算，审计白名单算子）",
+              mylib::debug::env_on("RHI_FP16_LEGACY_FP32") ? 1 : 0,
+              native_forced_off ? 0 : 1);
     }
     fp16_active_ = autocast_gpu;
     // scaler 与 precision scope 同门：仅 autocast 且非 CPU 启用；OFF 轨 S≡1、缩放/解除

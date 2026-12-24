@@ -536,6 +536,53 @@ public:
         return true;
     }
 
+    // T10：GPU 结果直写调用方缓冲（通用读回入口，消除 host 中间镜像的二次拷贝）。
+    // 与 download_from_gpu 的语义逐条对齐：
+    // - 批内读回先 flush_batch_if_active()，并记 note_batch_flush 与
+    //   note_batch_io("download", gt.size_bytes())；
+    // - fp32 直接写 dst；fp16 先读 packed 到局部缓冲，再 unpack_half2x16 展开成 fp32 写 dst；
+    // - 成功记 note_bytes_down(gt.size_bytes())（fp16 自动减半）；
+    // - 失败设 last_error_ 并返回 false。
+    // 差异只有两点：
+    // 1) 不读写 gt.host_data_，下载后主机镜像不会自动填充（需要镜像仍走 download_from_gpu）；
+    // 2) 先做容量校验：dst 必须非空且 dst_elements >= gt.element_count()，校验失败在
+    //    批门禁之前返回 false（不 flush、不记账），只设 last_error_。
+    // 调用方按 shape 先构造目标（如 Tensor(shape)），把 data()/size() 传入即可零二次拷贝。
+    bool download_from_gpu_into(gpu::GpuTensor& gt, float* dst, size_t dst_elements) {
+        if (!device_ || !gt.buffer_ptr()) return false;
+        const size_t n = gt.element_count();
+        if (dst == nullptr || dst_elements < n) {
+            last_error_ = "目标缓冲为空或容量不足（需 " + std::to_string(n) + " 个 float）";
+            return false;
+        }
+        // 批内读回：与 download_from_gpu 同门禁，先提交并执行已录制命令再下载
+        const bool was_batching = (dispatcher_ && dispatcher_->is_batching());
+        if (was_batching) {
+            dispatcher_->flush_batch_if_active();
+            diagnostics::note_batch_flush();
+            diagnostics::note_batch_io("download", gt.size_bytes());
+        }
+        if (gt.dtype() == gpu::GpuDType::fp16) {
+            // packed 临时缓冲：device 下载在返回前完成 readback memcpy（同步语义，
+            // 同 download_from_gpu），局部缓冲生命周期安全
+            std::vector<uint32_t> packed_fp16((n + 1) / 2, 0u);
+            if (!device_->download_buffer_from_gpu(
+                    gt.buffer_ptr(), packed_fp16.data(), gt.size_bytes())) {
+                last_error_ = "从 GPU 下载数据失败";
+                return false;
+            }
+            core::unpack_half2x16(packed_fp16.data(), n, dst);
+        } else {
+            if (!device_->download_buffer_from_gpu(
+                    gt.buffer_ptr(), dst, gt.size_bytes())) {
+                last_error_ = "从 GPU 下载数据失败";
+                return false;
+            }
+        }
+        diagnostics::note_bytes_down(gt.size_bytes());
+        return true;
+    }
+
     // DX2：多缓冲合并读回（Detect 三图等）。调用方须已关批（不在 Compute 段）。
     // 语义 = 对每个 gt 依次 download_from_gpu（含 host 分配与 bytes 记账），
     // 但底层走 device::download_buffers_from_gpu 一次三段提交（DX12 fence 3N→3）。

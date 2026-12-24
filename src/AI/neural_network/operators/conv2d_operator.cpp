@@ -87,6 +87,21 @@ inline bool conv_bwd_dwdb_fuse_enabled() {
     const char* e = std::getenv("MYLIB_V3_CONV_BWD_DWDB_FUSE");
     return !(e != nullptr && e[0] == '0' && e[1] == '\0');
 }
+// T14（路线 B native half）开关（每调用读 env；只认 "0" = 关，未设/其他 = 缺省开；
+// 缺省极性由同窗 A/B 证明，见 train.md 开关表）：
+//   MYLIB_V3_FP16_CONV_GEMM32：fp16 前向 GEMM 改用 32×32 分块（native `_fp16_native`
+//       变体；路线 A 的 fp16 变体保持 8×8 不改）。0 = 回退 T13 的 8×8 fp16 路径。
+//   MYLIB_V3_FP16_CONV_BWD_GEMM：fp16 反向走 GEMM 快路（col + dX + 1×1 直达 + dW/db
+//       融合的 native 变体；仅路线 B/非 LEGACY/native 可用时生效）。0 = 回退 T13 的
+//       旧逐元素/组归约 fp16 反向。
+inline bool conv_fp16_gemm32_enabled() {
+    const char* e = std::getenv("MYLIB_V3_FP16_CONV_GEMM32");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
+inline bool conv_fp16_bwd_gemm_enabled() {
+    const char* e = std::getenv("MYLIB_V3_FP16_CONV_BWD_GEMM");
+    return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+}
 
 // 从配置读取整数结构参数（支持 int / double），缺失返回默认值
 size_t get_uint_param(const OperatorConfig& config, const std::string& key, size_t default_val) {
@@ -1341,7 +1356,16 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
         {
             rhi::compute_shader_config cfg;
             const bool gemm8 = (input.dtype() == gpu::GpuDType::fp32) && conv_gemm8_enabled();
-            if (gemm8) {
+            // T14：fp16 + DX12 + 路线 B（非 LEGACY 且 DXC native 可用）+ 开关开
+            // ⇒ native half 32×32 分块 GEMM（每线程 4×4 输出、操作数 half、累加 float）。
+            const bool f16_n32 = (input.dtype() == gpu::GpuDType::fp16) &&
+                                 (ctx.backend() == rhi::backend_type::directx12) &&
+                                 gpu::shaders::fp16_native_route(true) &&
+                                 conv_fp16_gemm32_enabled();
+            if (f16_n32) {
+                cfg.shader_source = gpu::shaders::k_conv2d_gemm_tiled32_fp16_native_hlsl;
+                cfg.name = "conv2d_gemm_tiled32_fp16_native";
+            } else if (gemm8) {
                 // T5 A/B 对照：改动前的 8×8 分块（每线程 1 输出）
                 const auto pick = gpu::shaders::pick_shader(
                     gpu::shaders::k_conv2d_gemm_tiled8_glsl, nullptr,
@@ -1396,7 +1420,8 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::forward_gpu_gemm_impl(
             // T5：fp32 分块 GEMM 为 32×32 一组（每线程 4×4 输出，算术/同步比 16×）；
             // 组数按 ceil(M/32) / ceil(count/32) 取，再乘 local_size(8) 换算成 global 线程数。
             // fp16 变体与 GEMM8 A/B 对照仍是 8×8 一组（每线程 1 输出）。
-            const bool tiled32 = (input.dtype() == gpu::GpuDType::fp32) && !gemm8;
+            const bool tiled32 =
+                ((input.dtype() == gpu::GpuDType::fp32) && !gemm8) || f16_n32;
             const uint32_t gemm_gx = tiled32
                 ? static_cast<uint32_t>(((OC + 31) / 32) * 8)
                 : static_cast<uint32_t>(OC);
@@ -1669,10 +1694,16 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
     auto* disp = ctx.dispatcher();
     size_t grad_input_elements = B * IC * H * W;
     // T2：fp32 + DX12 走新的分块 GEMM 反向（col_dy + tiled GEMM；dW 走 split-K 分块）；
-    // 其他组合（fp16 / GL）保持旧内核不变。环境变量可回退（缺省开）。
-    const bool use_gemm_bwd = (grad_output.dtype() == gpu::GpuDType::fp32) &&
-                              (ctx.backend() == rhi::backend_type::directx12) &&
-                              conv_bwd_gemm_enabled();
+    // T14：fp16 + DX12 + 路线 B（非 LEGACY 且 DXC native 可用）+ 开关开 ⇒ 走同一套
+    // 快路径的 native half 变体（col/dX/dW 操作数 half，参数梯度 dW/db 恒 fp32）。
+    // 其他组合（fp16 路线 A / GL）保持旧内核不变。环境变量可回退（缺省开）。
+    const bool bwd_f16_native =
+        (grad_output.dtype() == gpu::GpuDType::fp16) &&
+        (ctx.backend() == rhi::backend_type::directx12) &&
+        gpu::shaders::fp16_native_route(true) && conv_fp16_bwd_gemm_enabled();
+    const bool use_gemm_bwd =
+        ((grad_output.dtype() == gpu::GpuDType::fp32) || bwd_f16_native) &&
+        (ctx.backend() == rhi::backend_type::directx12) && conv_bwd_gemm_enabled();
     // 探针同窗 A/B 结论：dX 的 col 物化成本随 IC 变小而相对变贵，IC<32 时旧逐元素内核更快
     // （如 3→16@640 旧 5.7 ms vs 新 37.8 ms；16→32@320 旧 14.3 vs 新 18.7）；
     // dW 的 32x32 分块对极小输出（OC*KK<1024）有 tile 浪费，旧组归约更快（3→16@640 旧 4.9 vs 新 5.9）。
@@ -1708,8 +1739,11 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
         // dX[M=IC, N=B*H*W] = W^T[IC, OC] x dy[OC, B*H*W]；A 按权重原生 [OC][IC] 转置读，
         // B 按 (b,oc,hw) 直接读 dy，单 dispatch 覆盖全部 N（无 col 缓冲、无 tile 循环）。
         rhi::compute_shader_config cfg;
-        cfg.shader_source = gpu::shaders::k_conv2d_backward_input_gemm_1x1_hlsl;
-        cfg.name = "conv2d_backward_input_gemm_1x1";
+        cfg.shader_source = bwd_f16_native
+                                ? gpu::shaders::k_conv2d_backward_input_gemm_1x1_fp16_native_hlsl
+                                : gpu::shaders::k_conv2d_backward_input_gemm_1x1_hlsl;
+        cfg.name = bwd_f16_native ? "conv2d_backward_input_gemm_1x1_fp16_native"
+                                  : "conv2d_backward_input_gemm_1x1";
         cfg.entry_point = "main";
         cfg.local_size_x = 8;
         cfg.local_size_y = 8;
@@ -1763,7 +1797,8 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
 
         gpu::GpuTensor gpu_col;
         if (!ctx.allocate_gpu_tensor(gpu_col, kdim * tile_max, LayoutKind::image,
-                                     gpu::GpuDType::fp32)) {
+                                     bwd_f16_native ? gpu::GpuDType::fp16
+                                                    : gpu::GpuDType::fp32)) {
             return mylib::result<gpu::GpuTensor>::failure(
                 mylib::error_code::internal_error, "backward grad_input col 分配失败: " +
                                                        ctx.last_error());
@@ -1775,8 +1810,12 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             const std::size_t tile_count = std::min(remaining, tile_max);
             {
                 rhi::compute_shader_config cfg;
-                cfg.shader_source = gpu::shaders::k_conv2d_backward_input_col_hlsl;
-                cfg.name = "conv2d_backward_input_col";
+                cfg.shader_source =
+                    bwd_f16_native
+                        ? gpu::shaders::k_conv2d_backward_input_col_fp16_hlsl
+                        : gpu::shaders::k_conv2d_backward_input_col_hlsl;
+                cfg.name = bwd_f16_native ? "conv2d_backward_input_col_fp16"
+                                          : "conv2d_backward_input_col";
                 cfg.entry_point = "main";
                 cfg.local_size_x = 8;
                 cfg.local_size_y = 8;
@@ -1812,8 +1851,12 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
             }
             {
                 rhi::compute_shader_config cfg;
-                cfg.shader_source = gpu::shaders::k_conv2d_backward_input_gemm_hlsl;
-                cfg.name = "conv2d_backward_input_gemm";
+                cfg.shader_source =
+                    bwd_f16_native
+                        ? gpu::shaders::k_conv2d_backward_input_gemm_fp16_native_hlsl
+                        : gpu::shaders::k_conv2d_backward_input_gemm_hlsl;
+                cfg.name = bwd_f16_native ? "conv2d_backward_input_gemm_fp16_native"
+                                          : "conv2d_backward_input_gemm";
                 cfg.entry_point = "main";
                 cfg.local_size_x = 8;
                 cfg.local_size_y = 8;
@@ -1968,8 +2011,12 @@ mylib::result<gpu::GpuTensor> Conv2dOperator::backward_gpu_tensor(
         }
         {
             rhi::compute_shader_config cfg;
-            cfg.shader_source = gpu::shaders::k_conv2d_backward_weight_gemm_hlsl;
-            cfg.name = "conv2d_backward_weight_gemm";
+            cfg.shader_source =
+                bwd_f16_native
+                    ? gpu::shaders::k_conv2d_backward_weight_gemm_fp16_native_hlsl
+                    : gpu::shaders::k_conv2d_backward_weight_gemm_hlsl;
+            cfg.name = bwd_f16_native ? "conv2d_backward_weight_gemm_fp16_native"
+                                      : "conv2d_backward_weight_gemm";
             cfg.entry_point = "main";
             cfg.local_size_x = 8;
             cfg.local_size_y = 8;

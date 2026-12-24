@@ -132,6 +132,52 @@ bool gpu_grad_epilogue_enabled() noexcept {
     return env_switch_on("MYLIB_V3_TRAIN_GRAD_EPILOGUE", true);
 }
 
+// ── T10（纯拷贝/定向清零）归因开关（同一二进制内 A/B；只认 "0"/"1"；每次调用读 env）──
+//   MYLIB_V3_TRAIN_STACK_DIRECT   批输入栈化从 samples 一趟直拷（缺省 1；=0 回到
+//                                 parts 中转的旧两拷路径，逐位同值）
+//   MYLIB_V3_TRAIN_CLEAR_DIRTY    clear_grads 只清上一步 vgrad_size_>0 的脏槽（缺省 1；
+//                                 =0 回到全 arena 清零；只省清零，不改任何读数）
+//   MYLIB_V3_TRAIN_LAST_VALUE_GRADS  last_value_grads_ 值梯度快照（缺省 1 = 开，测试
+//                                 依赖 value_grads()；=0 跳过快照拷贝，仅归因用）
+//   MYLIB_V3_TRAIN_COPY_STATS     =1 时在 clear_grads 末尾打印拷贝/清零累计字节（只读诊断）
+bool stack_direct_enabled() noexcept {
+    return env_switch_on("MYLIB_V3_TRAIN_STACK_DIRECT", true);
+}
+bool clear_dirty_enabled() noexcept {
+    return env_switch_on("MYLIB_V3_TRAIN_CLEAR_DIRTY", true);
+}
+bool last_value_grads_enabled() noexcept {
+    return env_switch_on("MYLIB_V3_TRAIN_LAST_VALUE_GRADS", true);
+}
+bool copy_stats_enabled() noexcept {
+    const char* e = std::getenv("MYLIB_V3_TRAIN_COPY_STATS");
+    return e != nullptr && std::string(e) == "1";
+}
+// MYLIB_V3_TRAIN_MATERIALIZE_DIRECT  GPU 结果直写 CPU 镜像 Tensor（缺省 1 = 开：
+//   download_from_gpu_into 直接写入 Tensor::data()，消除 host_data_ 中间镜像的二次拷贝；
+//   仅精确 "0" 回退到 download_from_gpu + Tensor(shape, host) 的旧两拷路径，逐位同值）
+bool materialize_direct_enabled() noexcept {
+    return env_switch_on("MYLIB_V3_TRAIN_MATERIALIZE_DIRECT", true);
+}
+
+// T10 诊断计数（只在 copy_stats_enabled() 时打印；累加本身无锁、单线程执行体）。
+struct T10CopyStats {
+    std::uint64_t stack_direct_calls = 0;
+    std::uint64_t stack_legacy_calls = 0;
+    std::uint64_t stack_stack_bytes = 0;     // 栈化目标张量的那一次 memcpy
+    std::uint64_t stack_parts_bytes = 0;     // 旧路径 parts 中转的 Tensor 拷贝（直拷档恒 0）
+    std::uint64_t snapshot_bytes = 0;        // last_value_grads_ 快照拷贝字节
+    std::uint64_t snapshot_skipped_bytes = 0; // 开关关时跳过的快照字节
+    std::uint64_t clear_calls = 0;
+    std::uint64_t clear_full_bytes = 0;      // 旧路径每次全量清零的 arena+动态槽字节
+    std::uint64_t clear_dirty_bytes = 0;     // 定向清零实际写的字节
+    std::uint64_t clear_skipped_bytes = 0;   // 定向清零跳过的未写槽字节
+};
+T10CopyStats& t10_copy_stats() noexcept {
+    static T10CopyStats s;
+    return s;
+}
+
 }  // namespace
 const char* grad_policy_name(GradPolicy p) noexcept {
     switch (p) {
@@ -518,22 +564,48 @@ void TrainSession::note_gpu_transfers() {
 
 // GPU 结果的 CPU 镜像物化（训练侧的 CPU 边界：值槽恒持一份新鲜 CPU 张量，
 // 反向、损失与 CPU 消费者都读它）。下载失败是硬失败（没有下一档，不静默错值）。
+// T10：缺省走 compute_context::download_from_gpu_into 直接写入按 shape 构造的 Tensor，
+// 不再经 GpuTensor::host_data_ 中间镜像二次拷贝；MYLIB_V3_TRAIN_MATERIALIZE_DIRECT=0
+// 回退旧两拷路径（逐位同值，计数面见 gpu_stats().materialize_*）。
 mylib::result<void> TrainSession::materialize_cpu_mirror(std::size_t value_index,
                                                          gpu::GpuTensor& g) {
     auto& ctx = compute::compute_context::instance();
-    if (!ctx.download_from_gpu(g)) {
-        return mylib::result<void>::failure(
-            mylib::error_code::internal_error,
-            err(kErrGpuOutput, "值 " + plan_.plan.values[value_index].name +
-                                  " 的 GPU 结果下载失败: " + ctx.last_error()));
+    if (materialize_direct_enabled()) {
+        const std::size_t n = g.element_count();
+        std::vector<std::size_t> shape;
+        if (g.has_shape()) shape = g.shape();
+        std::size_t expected = 1;
+        for (std::size_t d : shape) expected *= d;
+        if (shape.empty() || expected != n) shape = {n};
+        Tensor t(shape);
+        if (!ctx.download_from_gpu_into(g, t.data(), t.size())) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrGpuOutput, "值 " + plan_.plan.values[value_index].name +
+                                      " 的 GPU 结果下载失败: " + ctx.last_error()));
+        }
+        ++gpu_stats_.materialize_direct_calls;
+        gpu_stats_.materialize_direct_bytes +=
+            static_cast<std::uint64_t>(n) * sizeof(float);
+        slots_[value_index] = std::move(t);
+    } else {
+        if (!ctx.download_from_gpu(g)) {
+            return mylib::result<void>::failure(
+                mylib::error_code::internal_error,
+                err(kErrGpuOutput, "值 " + plan_.plan.values[value_index].name +
+                                      " 的 GPU 结果下载失败: " + ctx.last_error()));
+        }
+        const std::vector<float>& host = g.host_data();
+        std::vector<std::size_t> shape;
+        if (g.has_shape()) shape = g.shape();
+        std::size_t expected = 1;
+        for (std::size_t d : shape) expected *= d;
+        if (shape.empty() || expected != host.size()) shape = {host.size()};
+        ++gpu_stats_.materialize_legacy_calls;
+        gpu_stats_.materialize_copy_bytes +=
+            static_cast<std::uint64_t>(host.size()) * sizeof(float);
+        slots_[value_index] = Tensor(shape, host);
     }
-    const std::vector<float>& host = g.host_data();
-    std::vector<std::size_t> shape;
-    if (g.has_shape()) shape = g.shape();
-    std::size_t expected = 1;
-    for (std::size_t d : shape) expected *= d;
-    if (shape.empty() || expected != host.size()) shape = {host.size()};
-    slots_[value_index] = Tensor(shape, host);
     cpu_ready_[value_index] = 1;
     ++gpu_mirror_downloads_;
     gpu_stats_.lazy_mirror_downloads = gpu_mirror_downloads_;
@@ -1158,8 +1230,62 @@ bool TrainSession::add_value_grad(std::size_t value_index, const float* data, st
 }
 
 void TrainSession::clear_grads() {
-    std::fill(grad_arena_.begin(), grad_arena_.end(), 0.0f);
-    for (auto& d : dyn_grads_) std::fill(d.begin(), d.end(), 0.0f);
+    // T10 定向清零（MYLIB_V3_TRAIN_CLEAR_DIRTY，缺省 1）：只把上一步真正写过的槽
+    // （vgrad_size_ > 0）清零，不再每步扫整个 arena（值梯度槽清零口径不变：清零后
+    // vgrad_size_ 归 0，后续写入路径本就按「旧长度→新长度」先零后加/覆盖写）。
+    // 未写槽的上一步残留只可能来自已被权威位失效的旧数据，任何写路径（add_value_grad
+    // 的旧长度后 memset、set_value_grad_copy 的整段 memcpy）都会先覆盖再读，故跳过安全。
+    // =0 回到旧的全 arena + 动态槽清零。
+    const bool dirty = clear_dirty_enabled();
+    std::uint64_t full_bytes = grad_arena_.size() * sizeof(float);
+    for (const auto& d : dyn_grads_) full_bytes += d.size() * sizeof(float);
+    std::uint64_t dirty_bytes = 0;
+    if (dirty) {
+        for (std::size_t i = 0; i < vgrad_size_.size(); ++i) {
+            const std::size_t cnt = vgrad_size_[i];
+            if (cnt == 0) continue;
+            const std::size_t view = (i < grad_slot_of_value_.size()) ? grad_slot_of_value_[i]
+                                                                      : kNoGradSlot;
+            if (view == kNoGradSlot) continue;
+            const std::size_t cap = grad_slot_capacity(view);
+            const std::size_t nclear = std::min(cnt, cap);
+            float* dst = grad_slot_buffer(view);
+            if (dst != nullptr && nclear > 0) {
+                std::memset(dst, 0, nclear * sizeof(float));
+                dirty_bytes += nclear * sizeof(float);
+            }
+        }
+    } else {
+        std::fill(grad_arena_.begin(), grad_arena_.end(), 0.0f);
+        for (auto& d : dyn_grads_) std::fill(d.begin(), d.end(), 0.0f);
+    }
+    if (copy_stats_enabled()) {
+        T10CopyStats& cs = t10_copy_stats();
+        ++cs.clear_calls;
+        cs.clear_full_bytes = full_bytes;
+        cs.clear_dirty_bytes = dirty_bytes;
+        cs.clear_skipped_bytes = dirty ? (full_bytes > dirty_bytes ? full_bytes - dirty_bytes : 0)
+                                       : 0;
+        std::fprintf(stderr,
+                     "[t10-copy] clear=%s full_bytes=%llu cleared_bytes=%llu skipped_bytes=%llu "
+                     "stack_direct=%llu stack_legacy=%llu stack_stack_bytes=%llu "
+                     "stack_parts_bytes=%llu snapshot_bytes=%llu snapshot_skipped_bytes=%llu "
+                     "materialize_direct=%llu materialize_direct_bytes=%llu "
+                     "materialize_legacy=%llu materialize_copy_bytes=%llu\n",
+                     dirty ? "dirty" : "full", static_cast<unsigned long long>(full_bytes),
+                     static_cast<unsigned long long>(dirty_bytes),
+                     static_cast<unsigned long long>(cs.clear_skipped_bytes),
+                     static_cast<unsigned long long>(cs.stack_direct_calls),
+                     static_cast<unsigned long long>(cs.stack_legacy_calls),
+                     static_cast<unsigned long long>(cs.stack_stack_bytes),
+                     static_cast<unsigned long long>(cs.stack_parts_bytes),
+                     static_cast<unsigned long long>(cs.snapshot_bytes),
+                     static_cast<unsigned long long>(cs.snapshot_skipped_bytes),
+                     static_cast<unsigned long long>(gpu_stats_.materialize_direct_calls),
+                     static_cast<unsigned long long>(gpu_stats_.materialize_direct_bytes),
+                     static_cast<unsigned long long>(gpu_stats_.materialize_legacy_calls),
+                     static_cast<unsigned long long>(gpu_stats_.materialize_copy_bytes));
+    }
     // 值梯度「已写长度」口径：批化时容量按 n 放大，但清零后未写长度回到 0
     vgrad_size_.assign(slots_.size(), 0);
     if (gpu_active_) {
@@ -1281,7 +1407,13 @@ mylib::result<void> TrainSession::inject_dpred(const std::string& value,
     if (gpu_active_ && vit->second < cpu_grad_ready_.size()) {
         cpu_grad_ready_[vit->second] = 1;
     }
-    last_value_grads_[value] = grad;
+    // T10：last_value_grads_ 快照缺省保持开（测试依赖 value_grads()）；仅 opt-out 可关。
+    if (last_value_grads_enabled()) {
+        if (copy_stats_enabled()) t10_copy_stats().snapshot_bytes += grad.size() * sizeof(float);
+        last_value_grads_[value] = grad;
+    } else if (copy_stats_enabled()) {
+        t10_copy_stats().snapshot_skipped_bytes += grad.size() * sizeof(float);
+    }
     return mylib::result<void>::success();
 }
 
@@ -1457,6 +1589,36 @@ void TrainSession::restore_bns(std::size_t ni) {
     }
 }
 
+// T10：从 samples 一趟直拷栈化（消除 parts 中转的逐样本 Tensor 拷贝）。
+// 形状规则与 stack_dim0 完全一致（1D ⇒ [n*per]；dim0==1 ⇒ [n,...]；否则前置 dim0），
+// 调用方已校验样本同形；仍保留尺寸不一致的失败返回（行为与 stack_dim0 相同）。
+namespace {
+Tensor stack_dim0_from_samples(const std::vector<std::vector<Tensor>>& samples, std::size_t k) {
+    const std::size_t n = samples.size();
+    if (n == 0 || k >= samples[0].size()) return Tensor();
+    const Tensor& first = samples[0][k];
+    const std::size_t per = first.size();
+    for (std::size_t s = 1; s < n; ++s) {
+        if (k >= samples[s].size() || samples[s][k].size() != per) return Tensor();
+    }
+    std::vector<std::size_t> shape;
+    if (first.ndim() == 1) {
+        shape = {n * per};
+    } else if (first.dim(0) == 1) {
+        shape = first.shape();
+        shape[0] = n;
+    } else {
+        shape = first.shape();
+        shape.insert(shape.begin(), n);
+    }
+    Tensor out(shape);
+    for (std::size_t s = 0; s < n; ++s) {
+        std::memcpy(out.data() + s * per, samples[s][k].data(), per * sizeof(float));
+    }
+    return out;
+}
+}  // namespace
+
 // ── 批前向：N 个样本沿 dim0 栈成 [N,...] 注入，跑一遍驱动 ─────────────────────
 mylib::result<std::vector<std::vector<Tensor>>> TrainSession::forward_batch(
     const std::vector<std::vector<Tensor>>& samples) {
@@ -1589,11 +1751,33 @@ mylib::result<std::vector<std::vector<Tensor>>> TrainSession::forward_batch(
     for (std::size_t k = 0; k < p.input_values.size(); ++k) {
         auto it = value_idx_.find(p.input_values[k]);
         if (it == value_idx_.end()) continue;
-        std::vector<Tensor> parts;
-        parts.reserve(n);
-        for (std::size_t s = 0; s < n; ++s) parts.push_back(samples[s][k]);
         const std::size_t vi = it->second;
-        slots_[vi] = stack_dim0(parts);
+        if (stack_direct_enabled()) {
+            // T10：一趟直拷（旧路径的 parts 中转 Tensor 拷贝被消除）
+            std::uint64_t bytes = 0;
+            for (std::size_t s = 0; s < n; ++s) bytes += samples[s][k].size() * sizeof(float);
+            if (copy_stats_enabled()) {
+                T10CopyStats& cs = t10_copy_stats();
+                ++cs.stack_direct_calls;
+                cs.stack_stack_bytes += bytes;
+            }
+            slots_[vi] = stack_dim0_from_samples(samples, k);
+        } else {
+            std::vector<Tensor> parts;
+            parts.reserve(n);
+            std::uint64_t bytes = 0;
+            for (std::size_t s = 0; s < n; ++s) {
+                parts.push_back(samples[s][k]);
+                bytes += samples[s][k].size() * sizeof(float);
+            }
+            if (copy_stats_enabled()) {
+                T10CopyStats& cs = t10_copy_stats();
+                ++cs.stack_legacy_calls;
+                cs.stack_stack_bytes += bytes;
+                cs.stack_parts_bytes += bytes;
+            }
+            slots_[vi] = stack_dim0(parts);
+        }
         if (gpu_active_ && vi < gpu_slots_.size()) {
             gpu_slots_[vi] = gpu::GpuTensor();
             // 栈化输入本身就是新鲜 CPU 镜像：无论 GPU 批开关如何都要置位（否则
@@ -2337,6 +2521,16 @@ mylib::result<void> TrainSession::backward_batched() {
                                ? (dyn_grads_[view].empty() ? nullptr : dyn_grads_[view].data())
                                : (grad_arena_.empty() ? nullptr : grad_arena_.data() + gv.offset);
         if (buf == nullptr) continue;
+        // T10：快照缺省保持开（value_grads() 测试依赖）；MYLIB_V3_TRAIN_LAST_VALUE_GRADS=0 跳过拷贝
+        if (!last_value_grads_enabled()) {
+            if (copy_stats_enabled()) {
+                t10_copy_stats().snapshot_skipped_bytes += vgrad_size_[i] * sizeof(float);
+            }
+            continue;
+        }
+        if (copy_stats_enabled()) {
+            t10_copy_stats().snapshot_bytes += vgrad_size_[i] * sizeof(float);
+        }
         last_value_grads_["grad/" + p.values[i].name] =
             std::vector<float>(buf, buf + vgrad_size_[i]);
     }
@@ -2551,6 +2745,26 @@ mylib::result<Tensor> TrainSession::fetch_cpu_value_grad(std::size_t value_index
         gpu_grads_[value_index].has_gpu_buffer()) {
         auto& ctx = compute::compute_context::instance();
         gpu::GpuTensor copy = gpu_grads_[value_index].share_buffer();
+        if (materialize_direct_enabled()) {
+            // T10：直写目标 Tensor，不再经 copy.host_data() 中间镜像二次拷贝
+            const std::size_t n = copy.element_count();
+            std::vector<std::size_t> shape = value_grad_shape(value_index);
+            std::size_t expected = 1;
+            for (std::size_t d : shape) expected *= d;
+            if (shape.empty() || expected != n) shape = {n};
+            Tensor t(shape);
+            if (!ctx.download_from_gpu_into(copy, t.data(), t.size())) {
+                return mylib::result<Tensor>::failure(
+                    mylib::error_code::internal_error,
+                    "GPU 梯度下载失败: " + ctx.last_error());
+            }
+            ++gpu_stats_.materialize_direct_calls;
+            gpu_stats_.materialize_direct_bytes +=
+                static_cast<std::uint64_t>(n) * sizeof(float);
+            ++gpu_stats_.gpu_grad_downloads;
+            note_gpu_transfers();
+            return mylib::result<Tensor>::success(std::move(t));
+        }
         if (!ctx.download_from_gpu(copy)) {
             return mylib::result<Tensor>::failure(
                 mylib::error_code::internal_error, "GPU 梯度下载失败: " + ctx.last_error());
@@ -2562,6 +2776,9 @@ mylib::result<Tensor> TrainSession::fetch_cpu_value_grad(std::size_t value_index
         std::size_t expected = 1;
         for (std::size_t d : shape) expected *= d;
         if (shape.empty() || expected != host.size()) shape = {host.size()};
+        ++gpu_stats_.materialize_legacy_calls;
+        gpu_stats_.materialize_copy_bytes +=
+            static_cast<std::uint64_t>(host.size()) * sizeof(float);
         return mylib::result<Tensor>::success(Tensor(shape, host));
     }
     return mylib::result<Tensor>::failure(
@@ -2963,6 +3180,16 @@ mylib::result<void> TrainSession::backward_gpu_resident() {
                                ? (dyn_grads_[view].empty() ? nullptr : dyn_grads_[view].data())
                                : (grad_arena_.empty() ? nullptr : grad_arena_.data() + gv.offset);
         if (buf == nullptr) continue;
+        // T10：快照缺省保持开（value_grads() 测试依赖）；MYLIB_V3_TRAIN_LAST_VALUE_GRADS=0 跳过拷贝
+        if (!last_value_grads_enabled()) {
+            if (copy_stats_enabled()) {
+                t10_copy_stats().snapshot_skipped_bytes += vgrad_size_[i] * sizeof(float);
+            }
+            continue;
+        }
+        if (copy_stats_enabled()) {
+            t10_copy_stats().snapshot_bytes += vgrad_size_[i] * sizeof(float);
+        }
         last_value_grads_["grad/" + p.values[i].name] =
             std::vector<float>(buf, buf + vgrad_size_[i]);
     }
@@ -3196,6 +3423,16 @@ mylib::result<void> TrainSession::backward() {
                                : (grad_arena_.empty() ? nullptr
                                                       : grad_arena_.data() + gv.offset);
         if (buf == nullptr) continue;
+        // T10：快照缺省保持开（value_grads() 测试依赖）；MYLIB_V3_TRAIN_LAST_VALUE_GRADS=0 跳过拷贝
+        if (!last_value_grads_enabled()) {
+            if (copy_stats_enabled()) {
+                t10_copy_stats().snapshot_skipped_bytes += vgrad_size_[i] * sizeof(float);
+            }
+            continue;
+        }
+        if (copy_stats_enabled()) {
+            t10_copy_stats().snapshot_bytes += vgrad_size_[i] * sizeof(float);
+        }
         last_value_grads_["grad/" + p.values[i].name] =
             std::vector<float>(buf, buf + vgrad_size_[i]);
     }

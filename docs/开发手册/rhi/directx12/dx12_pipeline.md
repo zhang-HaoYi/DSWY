@@ -319,7 +319,16 @@
 **头文件中的默认参数是否可以省略？**  
 签名中带有默认值的参数可以省略，省略后的行为等同于在调用处显式传入该默认值。
 
+## T15 增补（2026-12-23）：描述符集注册热路径日志收敛
+
+- `dx12_pipeline_layout::bind_descriptor_set` 原先每次调用都无条件 `print(MES::_log, ...)`（拼串 + 日志输出）。该调用由 `compute_shader_dispatcher::ensure_descriptor_set` 在每次描述符缓存 miss 时执行（训练每 epoch 约 860 次），属热路径日志；T15 改为 `RHI_TRACE(verbose, ...)`（关闭态零执行，verbose 下可复现同义信息）。行为不变：仍写入 `m_descriptor_sets[set_index]`。
+
 ## 待确认清单
 
 当前模块未发现必须跨模块确认的事项。若后端实现与本手册的通用约定不一致，以对应后端实现为准。
+
+## T16：SM 6.10 / dx/linalg 反射说明
+
+- `try_dxc_reflect_compute` 对 DXC 1.10 的 `cs_6_10` / `dx/linalg` 产物（DXIL 容器）沿用同一容器反射路径；是否选择 `cs_6_10` 由 `dx12_shader` 的 `_sm610` 标记决定，本函数不感知 profile。
+- 工具链与开关见 [dx12_toolchain](dx12_toolchain.md)。
 

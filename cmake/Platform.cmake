@@ -37,6 +37,11 @@ function(mylib_set_platform_definitions target)
     # 检查是否为INTERFACE库
     get_target_property(target_type ${target} TYPE)
 
+    # T16：可执行目标挂 DX12 运行时部署（幂等，目标属性去重）
+    if(target_type STREQUAL "EXECUTABLE")
+        mylib_deploy_dx12_runtime(${target})
+    endif()
+
     if(MYLIB_PLATFORM_WINDOWS)
         if(target_type STREQUAL "INTERFACE_LIBRARY")
             target_compile_definitions(${target} INTERFACE
@@ -110,6 +115,11 @@ function(mylib_set_platform_compile_options target)
     # 检查是否为INTERFACE库
     get_target_property(target_type ${target} TYPE)
 
+    # T16：可执行目标挂 DX12 运行时部署（幂等，目标属性去重）
+    if(target_type STREQUAL "EXECUTABLE")
+        mylib_deploy_dx12_runtime(${target})
+    endif()
+
     if(target_type STREQUAL "INTERFACE_LIBRARY")
         # INTERFACE库不设置编译选项
         return()
@@ -169,6 +179,70 @@ function(mylib_set_platform_compile_options target)
 endfunction()
 
 # ==============================================================================
+# T16：DirectX12 工具链运行时分发（Agility SDK 1.621 + DXC 1.10）
+# ==============================================================================
+
+# mylib_deploy_dx12_runtime(target)：把运行时分发文件复制到可执行文件旁。
+# 调用方为根 CMakeLists.txt 包装的 target_link_libraries（仅 WIN32 可执行目标，
+# 链接调用点幂等追加 POST_BUILD）；不覆盖内建 add_executable（vcpkg toolchain
+# 已覆盖该命令，二次覆盖会触发覆盖链递归）。平台辅助函数同时兜底调用。
+# 复制布局：
+#   <exe_dir>/D3D12/D3D12Core.dll、d3d12SDKLayers.dll  <- D3D12SDKPath 指向
+#   <exe_dir>/dxcompiler.dll、dxil.dll                 <- rhi::dxc::load() 首查
+#   <exe_dir>/DXC/include/dx/linalg.h                  <- 静态编译包含路径
+function(mylib_deploy_dx12_runtime target)
+    if(NOT WIN32)
+        return()
+    endif()
+    set(_ag_dir "${MYLIB_AGILITY_SDK_DIR}")
+    set(_dxc_dir "${MYLIB_DXC_DIR}")
+    if("${target}" STREQUAL "" OR NOT TARGET ${target})
+        return()
+    endif()
+    get_target_property(_deploy_imported ${target} IMPORTED)
+    if(_deploy_imported)
+        return()
+    endif()
+    get_target_property(_deploy_aliased ${target} ALIASED_TARGET)
+    if(_deploy_aliased)
+        return()
+    endif()
+    get_target_property(_deploy_type ${target} TYPE)
+    if(NOT _deploy_type STREQUAL "EXECUTABLE")
+        return()
+    endif()
+    get_target_property(_deploy_done ${target} MYLIB_DX12_RUNTIME_DEPLOYED)
+    if(_deploy_done)
+        return()
+    endif()
+    set_target_properties(${target} PROPERTIES MYLIB_DX12_RUNTIME_DEPLOYED TRUE)
+    if(NOT EXISTS "${_ag_dir}/bin/x64/D3D12Core.dll" OR
+       NOT EXISTS "${_dxc_dir}/bin/x64/dxcompiler.dll")
+        return()
+    endif()
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/D3D12"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${_ag_dir}/bin/x64/D3D12Core.dll"
+            "$<TARGET_FILE_DIR:${target}>/D3D12/D3D12Core.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${_ag_dir}/bin/x64/d3d12SDKLayers.dll"
+            "$<TARGET_FILE_DIR:${target}>/D3D12/d3d12SDKLayers.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${_dxc_dir}/bin/x64/dxcompiler.dll"
+            "$<TARGET_FILE_DIR:${target}>/dxcompiler.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${_dxc_dir}/bin/x64/dxil.dll"
+            "$<TARGET_FILE_DIR:${target}>/dxil.dll"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${target}>/DXC/include/dx"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${_dxc_dir}/include/dx/linalg.h"
+            "$<TARGET_FILE_DIR:${target}>/DXC/include/dx/linalg.h"
+        COMMENT "部署 DX12 运行时（Agility 1.621 + DXC 1.10）到 ${target}"
+        VERBATIM)
+endfunction()
+
+# ==============================================================================
 # DirectX 平台检测（Windows专用）
 # ==============================================================================
 
@@ -195,7 +269,15 @@ function(mylib_link_directx target)
         # dxcompiler.dll；此处链接 import lib 仅为可选静态解析 DxcCreateInstance 的
         # 工具链可达性声明——运行时不依赖：fp16_env.h 经 LoadLibrary 搜索
         # exe 目录 → System32 → Windows Kits bin，缺席即 unavailable 不破构建）。
-        find_library(MYLIB_DXCOMPILER_LIB NAMES dxcompiler)
+        # T16：优先使用仓库内 DXC 1.10.2611.19（third_party/dxc-1.10.2611.19），
+        # 缺省路径回退 Windows SDK（旧 DXC 8.x）以保持旧构型可配置。
+        set(_MYLIB_VENDOR_DXC_LIB "${MYLIB_DXC_DIR}/lib/x64/dxcompiler.lib")
+        if(EXISTS "${_MYLIB_VENDOR_DXC_LIB}")
+            set(MYLIB_DXCOMPILER_LIB "${_MYLIB_VENDOR_DXC_LIB}")
+        else()
+            find_library(MYLIB_DXCOMPILER_LIB NAMES dxcompiler)
+        endif()
+        unset(_MYLIB_VENDOR_DXC_LIB)
         if(NOT MYLIB_DXCOMPILER_LIB)
             # SDK lib 目录不在工具链搜索路径时：GLOB Windows Kits lib/*/um/x64 选最新
             file(GLOB _MYLIB_DXC_LIB_CANDIDATES

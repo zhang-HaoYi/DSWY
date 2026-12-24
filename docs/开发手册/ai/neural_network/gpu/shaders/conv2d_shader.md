@@ -320,3 +320,48 @@ auto dr = disp->dispatch_global(OW, OH, B * OC);
 **Q：前向 push 常量里 [9][10][11] 填什么？**
 
 填 0。内核只读 [0..8] 与 [12]，中间三个槽位是布局占位，宿主固定传 0，见 [§3.2](#32-push_constants-槽位)。
+
+## T14：反向 GEMM 快路的 native half 变体（2026-12-22 修复轮）
+
+新增 3 个 DX12 HLSL（name 含 `_fp16_native` ⇒ DXC cs_6_2 `-enable-16bit-types`）与 1 个打包核：
+- `k_conv2d_backward_input_gemm_fp16_native_hlsl`（dX 32×32）、
+  `k_conv2d_backward_input_gemm_1x1_fp16_native_hlsl`（1×1 dX 直达）、
+  `k_conv2d_backward_weight_gemm_fp16_native_hlsl`（dW split-K + db 融合）；
+- `k_conv2d_backward_input_col_fp16_hlsl`（col_dy 打包/重排，纯搬运无算术；**name 不含**
+  `_fp16_native`，走既有 HLSL 编译路径，不是 native half 计算）。
+
+**数值语义（真实 half 乘）**：三个 GEMM 内核的乘积在 half 域完成——源码用 `half2` 对两个输出列
+一组做 `w2 * c01` / `w2 * c23`（DXC `-enable-16bit-types` 下为 half 乘法），再 widen 到
+float 累加；K 维累加器恒 float。dW/db 输出仍是 fp32 scratch（C4）。DXC 1.8.2502.11 的 DXIL IR 会把
+`half2` 拆成逐 lane 的 `fmul fast half` → `fpext float`（见 %TEMP%/t14_fix_20261222/*.asm.txt），
+最终是否合并成 `HMUL2/HFMA2` 由驱动后端决定，本机无 SASS 反汇编工具无法静态确认；但乘积指令确实
+是 16-bit half 乘，不再是 fp32 乘。
+
+**溢出保护（GradScaler 安全回退）**：每个 K-tile（8 列）载入共享内存时，线程先求自己 4 个元素的
+`max|v|`，用 `WaveActiveMax` 在 wave 内归约、写入 `groupshared float sTileMaxA[2]/sTileMaxB[2]`
+（64 线程 = 2 waves，用**组内**线程号 `ly*8+lx` 索引），复用载入后的既有 barrier；随后每个线程
+读两 wave 最大值得到 `maxA/maxB`。若 `maxA*maxB <= 60000` 走 half2 乘积快路，否则**该 tile**
+整块回退 fp32 乘积（`(float)a * (float)b`）。这是对任意有限 half 输入的保守界：`65504*65504/65504`
+内不会溢出 half，故 loss-scaled 梯度（S=65536）下不再产生 inf/NaN/丢步；NaN/Inf 输入仍按原语义
+传播。注意保护是 tile 级（不改变累加序/不丢精度项），不是全局关闭 half。
+
+**门控**：`conv2d_operator` 仅在 `grad_output.dtype()==fp16 && DX12 && fp16_native_route(true)`（非 LEGACY
+且 DXC native 可用）且 `MYLIB_V3_FP16_CONV_BWD_GEMM != "0"` 时选中；路线 A、LEGACY、native 不可用或
+开关关 ⇒ 保持 T13 的旧 fp16 反向内核。回退：`MYLIB_V3_FP16_CONV_BWD_GEMM=0`，或进程 env
+`RHI_FP16_LEGACY_FP32=1` / `MYLIB_V3_FP16_NATIVE=0`。
+
+**内存访问 / 同步诊断（T14 修复轮，只登记不改）**：
+- 载入：packed half 逐元素用一次 32-bit `uint` 读再 `f16tof32` 取半字（相邻两个 half 共享一个字但
+  未做 half2/half4 向量化载入）；共享内存 tile 为 `sW[32][8]/sCol[8][32]`（各 512B）、dW 另加
+  `sDb[32][8]`（1KB float），总 shared 约 1.1–2.1KB；64 线程/组、每线程 `acc[4][4]`（16 个 fp32）
+  + dW `db_acc[4]`，shared 不构成占用率限制，寄存器压力由 16 个 fp32 累加器主导；驱动侧物理
+  寄存器/SASS 占用率不可观测（DXC 1.8 只到 DXIL IR）。
+- 写回：半字用 `InterlockedAnd + InterlockedOr` 两次原子写一个 half；这是 packed half 输出的
+  既有方式（forward/backward 一致），每元素 2 次原子操作是明确的内存访问开销，后续可评估同一线程
+  相邻偶奇列合并成 32-bit 直写（需处理 batch 边界/对齐，本轮不动）。
+- 同步/归约：每个 K-tile 2 次 `GroupMemoryBarrierWithGroupSync`（溢出保护复用第 1 次，不新增
+  barrier）；`WaveActiveMax` 是 wave 内建，不占 barrier；dW 的 db 行和用 float shared `sDb` +
+  `lx==0` 串行 8 项合并（无原子）；split-K 写 fp32 partial 后由 reduce 合并（无原子）。
+- 中间张量：col 缓冲每调用重新分配（forward 与 dX 反向各一处），dX 输出、dW partial 同理；1×1 dX
+  直达已避免 col 物化；权重/偏置为 `gpu_weight_cache_/gpu_bias_cache_` GPU 常驻。跨调用复用 col
+  缓冲属于更广的分配/会话层优化，本轮未做（登记为后续方向）。

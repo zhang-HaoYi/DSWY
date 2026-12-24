@@ -267,7 +267,8 @@ ADD_INPLACE / SLICE_FIXED 缺省开、只认精确 `"0"` 关；SANITIZE 缺省�
 |---|---|---|---|
 | `MYLIB_V3_C2F_BWD_RESIDENT` | 1（开） | `grad_f[0..n+1]` 与 `grad_cv1` 的目标缓冲**跨调用驻留复用**（`bwd_grad_f_slots_` / `bwd_grad_cv1_slot_`；元素数/存储精度/布局匹配才复用，不匹配照旧新分配） | 每次反向新分配 |
 | `MYLIB_V3_C2F_BWD_ADD_INPLACE` | 1（开） | 两处 add 累加 `grad_f[i+1] += g_res` / `+= g_out` 结果**写回 grad_f 槽本身**（`ElementwiseAddOperator::add_gpu(a,b,dst)`，dst 可与 a/b 同缓冲） | 结果缓冲新分配（原路径） |
-| `MYLIB_V3_C2F_BWD_SLICE_FIXED` | 1（开） | **融合拆分**：grad_cat 的 (n+2) 段一次 dispatch 写入（seg0 直落 grad_cv1 前半 `[0,h)`、seg i≥1 落 `grad_f[i]`），merge 随之缩为 1 段回填；门控 fp32 且 count=(n+2)≤8，任一校验/调度失败打 `note_gpu_fallback` 并**回退逐段原路径**（该路径重写全部段，结果与未试融合一致） | 恒走 (n+2) 次 `copy_into_gpu` + 2 次回填 |
+| `MYLIB_V3_C2F_BWD_SLICE_FIXED` | 1（开） | **融合拆分**：grad_cat 的 (n+2) 段一次 dispatch 写入（seg0 直落 grad_cv1 前半 `[0,h)`、seg i≥1 落 `grad_f[i]`），merge 随之缩为 1 段回填；门控 fp32 或（T14 起）DX12 packed fp16 且 count=(n+2)≤8，任一校验/调度失败打 `note_gpu_fallback` 并**回退逐段原路径**（该路径重写全部段，结果与未试融合一致）。T14 的 fp16 变体 `k_channel_split_fused_fp16_hlsl` 是同一纯搬运映射（half→float→half 精确），与 fp32 逐位一致；GL fp16 仍走回退 | 恒走 (n+2) 次 `copy_into_gpu` + 2 次回填 |
+| `MYLIB_V3_FP16_C2F_SLICE_FUSED` | 1（开；T14 修复轮新增；3 次 13-epoch 配对中位 −1.7%、2/3 on 更快，保留开） | **仅 fp16 的融合拆分独立开关**（fp32 仍只受 `MYLIB_V3_C2F_BWD_SLICE_FIXED`）：二者都开且 `DX12 && dtype==fp16` 才走 packed half 融合拆分，否则回退逐段；不改 fp32/路线 A 语义 | fp16 恒走逐段 `copy_into_gpu` |
 | `MYLIB_V3_C2F_BWD_SANITIZE` | 0（关，2026-12-20 修复轮改） | **=1 时**：sanitize 全零加数首建/尺寸变化时用批内清零核 `k_fill_zero_*`（`c2f_fill_zero_gpu`，计算段 dispatch，不关批、不上传）；失败回退原 T-P2「关批→上传→开批」 | T-P2 关批上传（缺省，与 T8 前一致） |
 
 - **缺省极性（batch8 端到端同窗配对 A/B）**：`bench_train_perf --arms batch --epochs 13

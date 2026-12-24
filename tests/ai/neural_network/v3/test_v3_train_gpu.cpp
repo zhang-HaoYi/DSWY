@@ -38,6 +38,7 @@
 #include "AI/neural_network/v3/train/train_plan.h"
 #include "AI/neural_network/v3/train/trainer.h"
 #include "rhi/force_register_all.h"
+#include "rhi/fp16_env.h"
 
 #include <algorithm>
 #include <cmath>
@@ -703,6 +704,315 @@ DEBUG_TEST(train_gpu, t9_conv_bwd_env_parity) {
     DEBUG_EXPECT_TRUE(nan_on == 0 && nan_off == 0);
     // C4：既有 GPU 跨设备容差（相对 5e-2，下限 1e-3 保护近零元素），全局按参考尺度再放一层
     DEBUG_EXPECT_TRUE(max_abs <= 5e-2 * (1.0 + ref_scale));
+}
+
+// ── ⑥ T14：fp16 native half 快路（路线 B）env A/B 与对拍 ─────────────────────
+// 同一 yolov8n 计划/权重/输入/dPred，在 160×160 画布（首层 BN 的 T=80*80≥4096，覆盖
+// BN 空间并行 fp16 快路）下跑四臂：
+//   fp32（无 fp16）/ fp16-路线B-新快路全开 / fp16-路线B-新快路全关 / fp16-路线A；
+// 比较全参数梯度与 det 前向输出（既有 GPU 跨设备相对容差 5e-2，下限保护），要求无 NaN、
+// 无形状不符。A/B 只改本 T14 新增开关；路线选择用 precision_scope + rhi::fp16_legacy_fp32
+// （等价 Trainer 的 run 级钉住）。无 DX12 时跳过。
+DEBUG_TEST(train_gpu, t14_fp16_native_env_parity) {
+    std::string why;
+    if (!dx12_ready(why)) {
+        std::cout << "[t8-gpu] skip: DX12 不可用（" << why << "）" << std::endl;
+        return;
+    }
+    struct T14EnvGuard {
+        int saved_img;
+        ~T14EnvGuard() {
+            kImg = saved_img;
+            _putenv_s("MYLIB_V3_FP16_CONV_GEMM32", "");
+            _putenv_s("MYLIB_V3_FP16_CONV_BWD_GEMM", "");
+            _putenv_s("MYLIB_DH_BWD_ADD_FUSED", "");
+            _putenv_s("MYLIB_V3_C2F_BWD_SLICE_FIXED", "");
+            _putenv_s("MYLIB_V3_BN_FAST", "");
+        }
+    } guard{kImg};
+    kImg = 160;   // 覆盖 BN 空间并行 fp16 快路（T=80*80=6400≥4096）与 conv GEMM 路径
+
+    struct ArmResult {
+        std::vector<std::vector<float>> grads;
+        std::vector<float> det;
+        std::uint64_t bwd_gpu_failed = 0;
+        std::uint64_t bwd_gpu_nodes = 0;
+        bool ok = false;
+    };
+    auto run_arm = [](bool fp16, bool legacy, const char* sw, ArmResult& r) -> bool {
+        _putenv_s("MYLIB_V3_FP16_CONV_GEMM32", sw);
+        _putenv_s("MYLIB_V3_FP16_CONV_BWD_GEMM", sw);
+        _putenv_s("MYLIB_DH_BWD_ADD_FUSED", sw);
+        _putenv_s("MYLIB_V3_C2F_BWD_SLICE_FIXED", sw);
+        _putenv_s("MYLIB_V3_BN_FAST", sw);
+        const bool saved_legacy = rhi::fp16_legacy_fp32;
+        rhi::fp16_legacy_fp32 = legacy;
+        {
+            compute::precision_scope scope(fp16);
+            plan_bundle b;
+            std::string err;
+            if (build_plan(b, err) && b.plan) {
+                init_weights(*b.plan);
+                v3run::TrainSession s(*b.plan);
+                if (s.valid()) {
+                    auto dev = s.set_device(compute::compute_device::RHI);
+                    if (dev.ok()) {
+                        auto f = s.forward({make_input()});
+                        if (f.ok() && !f.value().empty()) {
+                            const Tensor& det = f.value().front();
+                            r.det.assign(det.data(), det.data() + det.size());
+                            std::vector<float> dpred(r.det.size());
+                            for (std::size_t i = 0; i < dpred.size(); ++i) {
+                                dpred[i] = 0.01f * std::sin(static_cast<float>(i) * 0.013f);
+                            }
+                            auto inj = s.inject_dpred(b.det_value, dpred);
+                            auto bwd = s.backward();
+                            if (inj.ok() && bwd.ok()) {
+                                const auto& st = s.gpu_stats();
+                                r.bwd_gpu_failed = st.bwd_gpu_failed_nodes;
+                                r.bwd_gpu_nodes = st.bwd_gpu_nodes + st.bwd_gpu_multi_nodes;
+                                r.grads.clear();
+                                for (std::size_t ni = 0; ni < b.plan->plan.operators.size(); ++ni) {
+                                    auto& op = b.plan->plan.operators[ni];
+                                    if (!op) continue;
+                                    auto& params = op->parameters();
+                                    for (std::size_t pi = 0; pi < params.size(); ++pi) {
+                                        Parameter* p = params[pi];
+                                        std::vector<float> g;
+                                        if (p != nullptr && p->has_grad()) {
+                                            const auto& src = p->grad();
+                                            g.assign(src.begin(), src.end());
+                                        } else if (p != nullptr) {
+                                            g.assign(p->value().size(), 0.0f);
+                                        }
+                                        r.grads.push_back(std::move(g));
+                                    }
+                                }
+                                r.ok = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rhi::fp16_legacy_fp32 = saved_legacy;
+        return r.ok;
+    };
+
+    ArmResult f32, b_on, b_off, a_on;
+    DEBUG_EXPECT_TRUE(run_arm(false, false, "1", f32));
+    DEBUG_EXPECT_TRUE(run_arm(true, false, "1", b_on));
+    DEBUG_EXPECT_TRUE(run_arm(true, false, "0", b_off));
+    DEBUG_EXPECT_TRUE(run_arm(true, true, "1", a_on));
+    if (!f32.ok || !b_on.ok || !b_off.ok || !a_on.ok) return;
+
+    auto cmp_grad = [&](const char* tag, const ArmResult& got, const ArmResult& ref) {
+        std::size_t bad = 0, nan_got = 0, nan_ref = 0;
+        double max_abs = 0.0, max_rel = 0.0, ref_scale = 0.0;
+        for (std::size_t i = 0; i < std::min(got.grads.size(), ref.grads.size()); ++i) {
+            if (got.grads[i].size() != ref.grads[i].size()) {
+                ++bad;
+                continue;
+            }
+            for (std::size_t k = 0; k < got.grads[i].size(); ++k) {
+                const double a = static_cast<double>(got.grads[i][k]);
+                const double b = static_cast<double>(ref.grads[i][k]);
+                if (!std::isfinite(a)) ++nan_got;
+                if (!std::isfinite(b)) ++nan_ref;
+                const double d = std::fabs(a - b);
+                max_abs = std::max(max_abs, d);
+                ref_scale = std::max(ref_scale, std::fabs(b));
+                if (std::fabs(b) > 1e-6) max_rel = std::max(max_rel, d / std::fabs(b));
+            }
+        }
+        std::cout << "[t8-gpu] T14 梯度(" << tag << ") tensors=" << got.grads.size()
+                  << " bad=" << bad << " max_abs=" << max_abs << " max_rel=" << max_rel
+                  << " ref_scale=" << ref_scale << " nan=" << nan_got << "/" << nan_ref
+                  << " bwd_gpu=" << got.bwd_gpu_nodes << " failed=" << got.bwd_gpu_failed
+                  << std::endl;
+        DEBUG_EXPECT_TRUE(got.grads.size() == ref.grads.size());
+        DEBUG_EXPECT_TRUE(bad == 0);
+        DEBUG_EXPECT_TRUE(nan_got == 0 && nan_ref == 0);
+        DEBUG_EXPECT_TRUE(got.bwd_gpu_failed == 0);
+        DEBUG_EXPECT_TRUE(max_abs <= 5e-2 * (1.0 + ref_scale));
+    };
+    cmp_grad("B新快路 vs B旧核", b_on, b_off);
+    cmp_grad("B vs fp32", b_on, f32);
+    cmp_grad("A vs fp32", a_on, f32);
+
+    auto cmp_det = [&](const char* tag, const std::vector<float>& got,
+                       const std::vector<float>& ref) {
+        std::size_t nan = 0;
+        double max_abs = 0.0, ref_scale = 0.0;
+        for (std::size_t i = 0; i < std::min(got.size(), ref.size()); ++i) {
+            const double a = static_cast<double>(got[i]);
+            const double b = static_cast<double>(ref[i]);
+            if (!std::isfinite(a)) ++nan;
+            max_abs = std::max(max_abs, std::fabs(a - b));
+            ref_scale = std::max(ref_scale, std::fabs(b));
+        }
+        std::cout << "[t8-gpu] T14 det前向(" << tag << ") n=" << got.size()
+                  << " max_abs=" << max_abs << " ref_scale=" << ref_scale
+                  << " nan=" << nan << std::endl;
+        DEBUG_EXPECT_TRUE(got.size() == ref.size());
+        DEBUG_EXPECT_TRUE(nan == 0);
+        DEBUG_EXPECT_TRUE(max_abs <= 5e-2 * (1.0 + ref_scale));
+    };
+    cmp_det("B vs fp32", b_on.det, f32.det);
+    cmp_det("A vs fp32", a_on.det, f32.det);
+}
+
+// ── ⑥ T10 materialize 直写：默认直写与旧两拷路径（MYLIB_V3_TRAIN_MATERIALIZE_DIRECT=0）
+//    的 det 输出与全参数梯度逐位一致，且 gpu_stats 计数可证（直写 copy_bytes=0；
+//    旧路径 copy_bytes>0）。无 DX12 时跳过。 ──
+DEBUG_TEST(train_gpu, t10_materialize_direct_parity) {
+    std::string why;
+    if (!dx12_ready(why)) {
+        std::cout << "[t8-gpu] skip: DX12 不可用（" << why << "）" << std::endl;
+        return;
+    }
+    struct MatArm {
+        bool ok = false;
+        std::string note;
+        std::vector<float> out;
+        std::vector<std::vector<float>> grads;
+        std::uint64_t direct_calls = 0;
+        std::uint64_t direct_bytes = 0;
+        std::uint64_t legacy_calls = 0;
+        std::uint64_t copy_bytes = 0;
+    };
+    auto run_arm = [&](const char* direct_env, MatArm& r) {
+        struct EnvGuard {
+            std::string old;
+            bool had = false;
+            explicit EnvGuard(const char* v) {
+                const char* s = std::getenv("MYLIB_V3_TRAIN_MATERIALIZE_DIRECT");
+                if (s != nullptr) {
+                    had = true;
+                    old = s;
+                }
+                _putenv_s("MYLIB_V3_TRAIN_MATERIALIZE_DIRECT", v);
+            }
+            ~EnvGuard() {
+                _putenv_s("MYLIB_V3_TRAIN_MATERIALIZE_DIRECT", had ? old.c_str() : "");
+            }
+        } guard(direct_env);
+        plan_bundle b;
+        std::string err;
+        if (!build_plan(b, err)) {
+            r.note = "plan: " + err;
+            return;
+        }
+        init_weights(*b.plan);
+        v3run::TrainSession s(*b.plan);
+        if (!s.valid()) {
+            r.note = "invalid: " + s.error();
+            return;
+        }
+        auto dev = s.set_device(compute::compute_device::RHI);
+        if (!dev.ok()) {
+            r.note = "set_device: " + dev.message();
+            return;
+        }
+        auto f = s.forward({make_input()});
+        if (!f.ok() || f.value().empty()) {
+            r.note = std::string("forward: ") + (f.ok() ? "empty" : f.message());
+            return;
+        }
+        r.out.assign(f.value().front().data(),
+                     f.value().front().data() + f.value().front().size());
+        const std::string det_value =
+            s.plan().losses.empty() ? std::string() : s.plan().losses.front().pred_value;
+        const auto* det_slot =
+            det_value.empty() ? nullptr : s.grad_slot("grad/" + det_value);
+        if (det_slot == nullptr) {
+            r.note = "no det grad slot";
+            return;
+        }
+        const std::size_t det_size =
+            (det_slot->dynamic || det_slot->count == 0) ? f.value().front().size()
+                                                        : det_slot->count;
+        std::vector<float> dpred(det_size);
+        for (std::size_t i = 0; i < dpred.size(); ++i) {
+            dpred[i] = 0.01f * std::sin(static_cast<float>(i) * 0.013f);
+        }
+        auto inj = s.inject_dpred(det_value, dpred);
+        if (!inj.ok()) {
+            r.note = "inject: " + inj.message();
+            return;
+        }
+        auto bw = s.backward();
+        if (!bw.ok()) {
+            r.note = "backward: " + bw.message();
+            return;
+        }
+        for (std::size_t ni = 0; ni < s.plan().plan.operators.size(); ++ni) {
+            auto& op = s.plan().plan.operators[ni];
+            if (!op) continue;
+            for (auto* p : op->parameters()) {
+                std::vector<float> g;
+                if (p != nullptr && p->has_grad()) {
+                    const auto& src = p->grad();
+                    g.assign(src.begin(), src.end());
+                } else if (p != nullptr) {
+                    g.assign(p->value().size(), 0.0f);
+                }
+                r.grads.push_back(std::move(g));
+            }
+        }
+        const auto& st = s.gpu_stats();
+        r.direct_calls = st.materialize_direct_calls;
+        r.direct_bytes = st.materialize_direct_bytes;
+        r.legacy_calls = st.materialize_legacy_calls;
+        r.copy_bytes = st.materialize_copy_bytes;
+        r.ok = true;
+    };
+    MatArm direct;
+    MatArm legacy;
+    run_arm("", direct);
+    run_arm("0", legacy);
+    DEBUG_EXPECT_TRUE(direct.ok);
+    DEBUG_EXPECT_TRUE(legacy.ok);
+    if (!direct.ok || !legacy.ok) {
+        std::cout << "[t10-materialize] direct=" << direct.note
+                  << " legacy=" << legacy.note << std::endl;
+        return;
+    }
+    DEBUG_EXPECT_TRUE(direct.direct_calls > 0);
+    DEBUG_EXPECT_TRUE(direct.direct_bytes > 0);
+    DEBUG_EXPECT_EQ(direct.copy_bytes, std::uint64_t(0));
+    DEBUG_EXPECT_EQ(direct.legacy_calls, std::uint64_t(0));
+    DEBUG_EXPECT_TRUE(legacy.legacy_calls > 0);
+    DEBUG_EXPECT_TRUE(legacy.copy_bytes > 0);
+    DEBUG_EXPECT_EQ(legacy.direct_calls, std::uint64_t(0));
+    DEBUG_EXPECT_EQ(direct.out.size(), legacy.out.size());
+    const std::size_t out_n = std::min(direct.out.size(), legacy.out.size());
+    const bool out_same = out_n > 0 && std::memcmp(direct.out.data(), legacy.out.data(),
+                                                   out_n * sizeof(float)) == 0;
+    DEBUG_EXPECT_TRUE(out_same);
+    DEBUG_EXPECT_EQ(direct.grads.size(), legacy.grads.size());
+    std::size_t grad_diff = 0;
+    std::size_t grad_elems = 0;
+    for (std::size_t i = 0; i < std::min(direct.grads.size(), legacy.grads.size()); ++i) {
+        if (direct.grads[i].size() != legacy.grads[i].size()) {
+            ++grad_diff;
+            continue;
+        }
+        grad_elems += direct.grads[i].size();
+        if (!direct.grads[i].empty() &&
+            std::memcmp(direct.grads[i].data(), legacy.grads[i].data(),
+                        direct.grads[i].size() * sizeof(float)) != 0) {
+            ++grad_diff;
+        }
+    }
+    DEBUG_EXPECT_EQ(grad_diff, std::size_t(0));
+    std::cout << "[t10-materialize] direct_calls=" << direct.direct_calls
+              << " direct_bytes=" << direct.direct_bytes
+              << " direct_copy_bytes=" << direct.copy_bytes
+              << " legacy_calls=" << legacy.legacy_calls
+              << " legacy_copy_bytes=" << legacy.copy_bytes
+              << " det_elems=" << out_n << " det_same=" << (out_same ? 1 : 0)
+              << " grad_elems=" << grad_elems << " grad_diff=" << grad_diff << std::endl;
 }
 
 int main(int argc, char** argv) {

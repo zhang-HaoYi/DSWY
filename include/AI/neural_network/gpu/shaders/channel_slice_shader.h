@@ -533,4 +533,71 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// T14：融合拆分的 packed half 变体（与 fp32 版同一映射/同一 push_constants；纯搬运，
+// half→float→half 往返精确 ⇒ 与路线 A/fp32 逐位一致）。name 不含 `_fp16_native`
+//（无 float16_t 计算，不需要 DXC cs_6_2），由 c2f 按 dtype 直接选源。
+inline const char* k_channel_split_fused_fp16_hlsl = R"(
+RWStructuredBuffer<uint> src_buf : register(u0);
+RWStructuredBuffer<uint> dst0 : register(u1);
+RWStructuredBuffer<uint> dst1 : register(u2);
+RWStructuredBuffer<uint> dst2 : register(u3);
+RWStructuredBuffer<uint> dst3 : register(u4);
+RWStructuredBuffer<uint> dst4 : register(u5);
+RWStructuredBuffer<uint> dst5 : register(u6);
+RWStructuredBuffer<uint> dst6 : register(u7);
+RWStructuredBuffer<uint> dst7 : register(u8);
+
+cbuffer ChannelSplitFusedFp16Params : register(b0) {
+    int push_constant_1_0;  // B
+    int push_constant_1_1;  // C_src = count*h
+    int push_constant_1_2;  // HW
+    int push_constant_1_3;  // count
+    int push_constant_1_4;  // total = count*B*h*HW
+    int push_constant_1_5;  // h（每段通道数）
+    int push_constant_1_6;  // 占位
+    int push_constant_1_7;  // 占位
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    uint gid = DTid.x;
+    int total = push_constant_1_4;
+    if (gid >= uint(total)) return;
+
+    int B = push_constant_1_0;
+    int C_src = push_constant_1_1;
+    int HW = push_constant_1_2;
+    int count = push_constant_1_3;
+    int h = push_constant_1_5;
+
+    int segvol = B * h * HW;
+    int idx = int(gid);
+    int seg = idx / segvol;
+    if (seg >= count) return;
+    int rem = idx - seg * segvol;
+    int s = rem % HW;
+    int c = (rem / HW) % h;
+    int b = rem / (HW * h);
+
+    int src_idx = b * C_src * HW + (seg * h + c) * HW + s;
+    uint sw = src_buf[src_idx >> 1];
+    float v = f16tof32(((src_idx & 1) == 0) ? (sw & 0xFFFFu) : (sw >> 16));
+
+    uint hh = f32tof16(v) & 0xFFFFu;
+    int d = b * h * HW + c * HW + s;
+    if (seg == 0) d = b * (2 * h) * HW + c * HW + s;
+    uint wi = (uint)d >> 1;
+    uint mask = ((d & 1) == 0) ? 0xFFFF0000u : 0x0000FFFFu;
+    uint ins = ((d & 1) == 0) ? hh : (hh << 16);
+    if (seg == 0)      { InterlockedAnd(dst0[wi], mask); InterlockedOr(dst0[wi], ins); }
+    else if (seg == 1) { InterlockedAnd(dst1[wi], mask); InterlockedOr(dst1[wi], ins); }
+    else if (seg == 2) { InterlockedAnd(dst2[wi], mask); InterlockedOr(dst2[wi], ins); }
+    else if (seg == 3) { InterlockedAnd(dst3[wi], mask); InterlockedOr(dst3[wi], ins); }
+    else if (seg == 4) { InterlockedAnd(dst4[wi], mask); InterlockedOr(dst4[wi], ins); }
+    else if (seg == 5) { InterlockedAnd(dst5[wi], mask); InterlockedOr(dst5[wi], ins); }
+    else if (seg == 6) { InterlockedAnd(dst6[wi], mask); InterlockedOr(dst6[wi], ins); }
+    else               { InterlockedAnd(dst7[wi], mask); InterlockedOr(dst7[wi], ins); }
+}
+)";
+
 } // namespace AI::neural_network::gpu::shaders

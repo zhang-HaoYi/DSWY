@@ -1015,6 +1015,121 @@ void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// T14：native half 32×32 寄存器分块 GEMM（DX12 HLSL，cs_6_2）
+//
+// 动机：8×8/每线程 1 输出的 fp16 GEMM（上一段）每个 K=8 tile 只有 8 次 FMA 却要
+// 2 次 barrier，且 W/col 的共享内存读取没有复用；T13 实测 fp16 路线比 fp32 慢
+// 2.5×，其中前向 GEMM 的分块差距是主因之一。本变体沿用已在 fp32 验证过的
+// 32×32 分块（每线程 4×4 输出，累加序保持 K 升序），只把操作数域换成 float16_t、
+// 累加器保持 float（C4 铁律：K 维累加恒 float）。
+// 分块几何与 fp32 的 k_conv2d_gemm_tiled_hlsl 逐项同构（同一套 dispatch 公式）。
+// name 含 `_fp16_native` ⇒ compute 阶段走 DXC cs_6_2 -enable-16bit-types。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_conv2d_gemm_tiled32_fp16_native_hlsl = R"(
+RWStructuredBuffer<uint> Wbuf    : register(u0);
+RWStructuredBuffer<uint> col_buf : register(u1);
+RWStructuredBuffer<uint> bias_buf: register(u2);
+RWStructuredBuffer<uint> Ybuf    : register(u3);
+
+cbuffer GEMMTiled32Fp16Params : register(b0) {
+    int push_constant_1_0;  // M = OC
+    int push_constant_1_1;  // N = S_total（仅语义参考）
+    int push_constant_1_2;  // Kdim = IC*K*K
+    int push_constant_1_3;  // n_offset
+    int push_constant_1_4;  // n_count（兼 col 行 stride）
+    int push_constant_1_5;  // has_bias (0/1)
+    int push_constant_1_6;  // OH*OW
+    int push_constant_1_7;  // placeholder (alignment)
+}
+
+groupshared float16_t sW[32][8];
+groupshared float16_t sCol[8][32];
+
+float16_t load_w(int idx) {
+    uint w = Wbuf[idx >> 1];
+    return (float16_t)f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float16_t load_col(int idx) {
+    uint w = col_buf[idx >> 1];
+    return (float16_t)f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+float load_bias(int idx) {
+    uint w = bias_buf[idx >> 1];
+    return f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+}
+void store_y(int idx, float v) {
+    uint h = f32tof16(v) & 0xFFFFu;
+    uint wi = (uint)idx >> 1;
+    if ((idx & 1) == 0) { InterlockedAnd(Ybuf[wi], 0xFFFF0000u); InterlockedOr(Ybuf[wi], h); }
+    else                { InterlockedAnd(Ybuf[wi], 0x0000FFFFu); InterlockedOr(Ybuf[wi], h << 16); }
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int M    = push_constant_1_0;
+    int Kdim = push_constant_1_2;
+    int offset = push_constant_1_3;
+    int count  = push_constant_1_4;
+    int has_bias = push_constant_1_5;
+    int OH_OW = push_constant_1_6;
+    int Nlimit = offset + count;
+
+    int lx = int(DTid.x) & 7;
+    int ly = int(DTid.y) & 7;
+    int row_base = int(GroupID.x) * 32;
+    int col_base = int(GroupID.y) * 32 + offset;
+
+    float acc[4][4];
+    for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
+    }
+
+    for (int kk = 0; kk < Kdim; kk += 8) {
+        for (int t = 0; t < 4; ++t) {
+            int r = t * 8 + ly;
+            int grow = row_base + r;
+            int gk = kk + lx;
+            sW[r][lx] = (grow < M && gk < Kdim) ? load_w(grow * Kdim + gk)
+                                               : float16_t(0.0);
+        }
+        for (int t = 0; t < 4; ++t) {
+            int e = t * 64 + ly * 8 + lx;
+            int r = e >> 5;
+            int c = e & 31;
+            int gcol = col_base + c;
+            sCol[r][c] = (gcol < Nlimit && kk + r < Kdim)
+                             ? load_col((kk + r) * count + int(GroupID.y) * 32 + c)
+                             : float16_t(0.0);
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        for (int k = 0; k < 8; ++k) {
+            for (int i = 0; i < 4; ++i) {
+                float16_t wv = sW[lx * 4 + i][k];
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] += (float)(wv * sCol[k][ly * 4 + j]);
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        int row = row_base + lx * 4 + i;
+        if (row >= M) continue;
+        float bv = (has_bias != 0) ? load_bias(row) : 0.0;
+        for (int j = 0; j < 4; ++j) {
+            int col_idx = col_base + ly * 4 + j;
+            if (col_idx >= Nlimit) continue;
+            int b = col_idx / OH_OW;
+            int hw = col_idx % OH_OW;
+            store_y((b * M + row) * OH_OW + hw, acc[i][j] + bv);
+        }
+    }
+}
+)";
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // T5 A/B 对照：改动前的 8×8 分块 GEMM（每线程 1 输出）。fp32 专用；由
 // MYLIB_V3_CONV_GEMM8=1 选择（缺省走上面 32×32 版）。保留原实现逐行不变，

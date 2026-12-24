@@ -156,3 +156,33 @@ glsl16
 
 **测试要断言什么？**
 P2-E 层②的断言落点：`name` 含 `_fp16`，且双变体的 name/source 必不相同。选择函数无 GPU 依赖，纯 CPU 单测即可。
+
+## T14：`fp16_native_route(dx12)` 辅助门控
+
+```cpp
+inline bool fp16_native_route(bool dx12) {
+    if (rhi::fp16_legacy_fp32) return false;
+    return dx12 ? rhi::dx12_native_fp16_available_lazily()
+                : rhi::gl_native_fp16_available_lazily();
+}
+```
+
+语义与 `pick_shader` 选 `_fp16_native` 的路线 B 门完全一致（非 LEGACY ∧ 后端 native 可用），
+用于 **native-only 快路**的门控：T14 新增的 native 反向 GEMM、native 32×32 前向 GEMM、BN fp16 空间
+并行等快路没有路线 A 等价变体，调用点必须先问 `fp16_native_route`，只有它会为真（即 `pick_shader`
+本会选 native）时才进入，否则回退既有内核（路线 A / LEGACY / native 不可用）。这样：
+**T14 修复轮口径**：conv2d 前向 32×32 与反向 dX/1×1 dX/dW GEMM 已是真实 half 乘（half2 源码 + fp32
+累加，反向带 tile 级溢出保护）；而 BN / c2f 融合拆分 / detect_head 融合加的 fp16 变体是
+**fp16 存储 + fp32 计算/纯搬运**，没有 half 算术快路，name 都不带 `_fp16_native`，`fp16_native_route`
+只表示「DXC native 可用且非 LEGACY」的后端门，并不把这些变体变成 half 计算。
+这样：
+① 路线 A（`RHI_FP16_LEGACY_FP32=1` 或 `MYLIB_V3_FP16_NATIVE=0` 由 Trainer 钉住）行为不被改变；
+② native 不可用时自动安全回退；③ OFF 轨（fp16=false）不触达（调用点仍按 dtype 分支）。
+惰性探测只在首次 ON 轨询问时触发，OFF 轨零开销。
+
+## T16：SM 6.10 LinAlg 独立能力轴
+
+- 新增 `pick_shader_sm610(glsl, fp16_glsl, hlsl, fp16_hlsl, sm610_hlsl, base_name, dx12, fp16, native_glsl, native_hlsl)`；状态与开关见 [sm610_env](../../../../rhi/sm610_env.md)。
+- 命中条件：`dx12 ∧ RHI_SM610_LINALG 开 ∧ sm610_hlsl 非空 ∧ 后端静态编译能力可用`；命中时 `source = sm610_hlsl`、`name = 既有 pick 结果 name + "_sm610"`。与 fp32 / `_fp16` / `_fp16_native` 组合 name 均唯一（`base_sm610`、`base_fp16_sm610`、`base_fp16_native_sm610`）。
+- 未命中（开关关、非 DX12、sm610 源空、能力不可用）逐位返回既有 `pick_shader` 结果；既有 `pick_shader` 二/三轴语义不变。
+- 测试：`tests/rhi/test_rhi_dx12_toolchain.cpp` 的 `rhi_toolchain.toolchain_selection_capability_axis_unique_names`。

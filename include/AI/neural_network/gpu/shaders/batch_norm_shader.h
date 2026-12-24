@@ -1171,6 +1171,172 @@ void main(uint3 DTid : SV_DispatchThreadID) {
 }
 )";
 
+// ═══════════════════════════════════════════════════════════════════════════
+// T14：BN 空间并行快路的 packed half 变体（DX12 HLSL）
+//
+// BN 的统计/归约/eps 保持 float（C4）：变体只把激活系缓冲（X / xhat / dy / dx）
+// 的读写换成 packed half，组内树形归约、mean/var 与 eps 口径与 fp32 版逐项一致。
+// 与路线 A/fp32 的差异只来自 half 存储舍入（与既有 fp16 变体同轴）。
+// name 不含 `_fp16_native`（无 float16_t 计算，不需要 DXC）。
+// ═══════════════════════════════════════════════════════════════════════════
+inline const char* k_bn_stats_partial_fp16_hlsl = R"(
+RWStructuredBuffer<uint> Xbuf : register(u0);
+RWStructuredBuffer<float> Pabuf : register(u1);
+cbuffer BNStatsPartialFp16Params : register(b0) {
+    int p_c; int p_ec; int p_s; int p_g;
+}
+groupshared float s_sum[256];
+groupshared float s_sq[256];
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int C = p_c; int EC = p_ec; int S = p_s; int G = p_g;
+    int gid = int(GroupID.x);
+    int c = gid / G;
+    int g = gid - c * G;
+    if (c >= C) return;
+    int N = EC / (C * S);
+    int T = N * S;
+    int chunk = (T + G - 1) / G;
+    int t0 = g * chunk;
+    int t1 = t0 + chunk;
+    if (t1 > T) t1 = T;
+    int lane = int(DTid.x) & 255;
+    float sum = 0.0;
+    float sq = 0.0;
+    for (int i = t0 + lane; i < t1; i += 256) {
+        int b = i / S;
+        int s = i - b * S;
+        int idx = b * C * S + c * S + s;
+        uint w = Xbuf[idx >> 1];
+        float v = f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+        sum += v;
+        sq += v * v;
+    }
+    s_sum[lane] = sum;
+    s_sq[lane] = sq;
+    GroupMemoryBarrierWithGroupSync();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (lane < off) {
+            s_sum[lane] += s_sum[lane + off];
+            s_sq[lane] += s_sq[lane + off];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0) {
+        Pabuf[c * G + g] = s_sum[0];
+        Pabuf[C * G + c * G + g] = s_sq[0];
+    }
+}
+)";
+
+inline const char* k_bn_normalize_fp16_hlsl = R"(
+RWStructuredBuffer<uint> Xbuf : register(u0);
+RWStructuredBuffer<float> Mbuf : register(u1);
+RWStructuredBuffer<float> Ibuf : register(u2);
+RWStructuredBuffer<uint> Hbuf : register(u3);
+cbuffer BNNormalizeFp16Params : register(b0) {
+    int p_c; int p_ec; int p_s;
+}
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int idx = int(DTid.x);
+    if (idx >= p_ec) return;
+    int c = (idx / p_s) % p_c;
+    uint w = Xbuf[idx >> 1];
+    float x = f16tof32(((idx & 1) == 0) ? (w & 0xFFFFu) : (w >> 16));
+    float h = (x - Mbuf[c]) * Ibuf[c];
+    uint hh = f32tof16(h) & 0xFFFFu;
+    uint wi = (uint)idx >> 1;
+    if ((idx & 1) == 0) { InterlockedAnd(Hbuf[wi], 0xFFFF0000u); InterlockedOr(Hbuf[wi], hh); }
+    else                { InterlockedAnd(Hbuf[wi], 0x0000FFFFu); InterlockedOr(Hbuf[wi], hh << 16); }
+}
+)";
+
+inline const char* k_bn_bwd_partial_fp16_hlsl = R"(
+RWStructuredBuffer<uint> Hbuf : register(u0);
+RWStructuredBuffer<uint> Dybuf : register(u1);
+RWStructuredBuffer<float> Pabuf : register(u2);
+cbuffer BNBwdPartialFp16Params : register(b0) {
+    int p_c; int p_ec; int p_s; int p_g;
+}
+groupshared float s_a[256];
+groupshared float s_b[256];
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID, uint3 GroupID : SV_GroupID) {
+    int C = p_c; int EC = p_ec; int S = p_s; int G = p_g;
+    int gid = int(GroupID.x);
+    int c = gid / G;
+    int g = gid - c * G;
+    if (c >= C) return;
+    int N = EC / (C * S);
+    int T = N * S;
+    int chunk = (T + G - 1) / G;
+    int t0 = g * chunk;
+    int t1 = t0 + chunk;
+    if (t1 > T) t1 = T;
+    int lane = int(DTid.x) & 255;
+    float sum_dy = 0.0;
+    float sum_dyh = 0.0;
+    for (int i = t0 + lane; i < t1; i += 256) {
+        int b = i / S;
+        int s = i - b * S;
+        int idx = b * C * S + c * S + s;
+        uint wd = Dybuf[idx >> 1];
+        uint wh = Hbuf[idx >> 1];
+        float dy = f16tof32(((idx & 1) == 0) ? (wd & 0xFFFFu) : (wd >> 16));
+        float hh = f16tof32(((idx & 1) == 0) ? (wh & 0xFFFFu) : (wh >> 16));
+        sum_dy += dy;
+        sum_dyh += dy * hh;
+    }
+    s_a[lane] = sum_dy;
+    s_b[lane] = sum_dyh;
+    GroupMemoryBarrierWithGroupSync();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (lane < off) {
+            s_a[lane] += s_a[lane + off];
+            s_b[lane] += s_b[lane + off];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0) {
+        Pabuf[c * G + g] = s_a[0];
+        Pabuf[C * G + c * G + g] = s_b[0];
+    }
+}
+)";
+
+inline const char* k_bn_bwd_dx_fp16_hlsl = R"(
+RWStructuredBuffer<uint> Hbuf : register(u0);
+RWStructuredBuffer<uint> Dybuf : register(u1);
+RWStructuredBuffer<float> Gbuf : register(u2);
+RWStructuredBuffer<float> Vbuf : register(u3);
+RWStructuredBuffer<uint> Xbuf : register(u4);
+RWStructuredBuffer<float> Dgbuf : register(u5);
+RWStructuredBuffer<float> Dbbuf : register(u6);
+cbuffer BNBwdDxFp16Params : register(b0) {
+    int p_c; int p_ec; int p_eps; int p_s;
+}
+[numthreads(256, 1, 1)]
+void main(uint3 DTid : SV_DispatchThreadID) {
+    int idx = int(DTid.x);
+    if (idx >= p_ec) return;
+    int C = p_c;
+    int c = (idx / p_s) % C;
+    int T = p_ec / C;
+    float inv_std = 1.0 / sqrt(Vbuf[c] + asfloat(p_eps));
+    float scale = Gbuf[c] * inv_std / float(T);
+    uint wd = Dybuf[idx >> 1];
+    uint wh = Hbuf[idx >> 1];
+    float dy = f16tof32(((idx & 1) == 0) ? (wd & 0xFFFFu) : (wd >> 16));
+    float hh = f16tof32(((idx & 1) == 0) ? (wh & 0xFFFFu) : (wh >> 16));
+    float dx = scale * (float(T) * dy - Dbbuf[c] - hh * Dgbuf[c]);
+    uint hx = f32tof16(dx) & 0xFFFFu;
+    uint wi = (uint)idx >> 1;
+    if ((idx & 1) == 0) { InterlockedAnd(Xbuf[wi], 0xFFFF0000u); InterlockedOr(Xbuf[wi], hx); }
+    else                { InterlockedAnd(Xbuf[wi], 0x0000FFFFu); InterlockedOr(Xbuf[wi], hx << 16); }
+}
+)";
+
 inline const char* k_bn_stats_partial_glsl = R"(
 #version 430
 layout(local_size_x = 256) in;
