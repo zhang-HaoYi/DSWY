@@ -14,6 +14,19 @@ mylib_add_simple_test(test_terminal_ui ui_terminal debug_test message)
 # 终端输入链 UTF-8 兼容与 Ctrl+V 粘贴测试
 mylib_add_simple_test(test_terminal_input_utf8 ui_terminal debug_test message)
 
+# 终端 Ctrl 组合键码翻译测试（Windows 控制键状态位与 POSIX 控制字节两条通路）
+mylib_add_simple_test(test_terminal_ctrl_keys ui_terminal debug_test message)
+
+# 终端 VT 鼠标跟踪与鼠标报文解码测试（T9：模式开关 / SGR 与基础报文解码 /
+# 按键序列组装 / 鼠标语义码页与文本输入排除）
+mylib_add_simple_test(test_terminal_mouse ui_terminal debug_test message)
+
+# 终端布局分区工具测试（T9 分栏反哺：比例钳制 + 矩形二分）
+mylib_add_simple_test(test_terminal_layout ui_terminal debug_test message)
+
+# 终端控件统一鼠标虚接口、悬浮态与滚轮反哺测试（T10A）
+mylib_add_simple_test(test_terminal_control_mouse ui_terminal debug_test message)
+
 # 跨平台控制台写入器测试
 mylib_add_executable(
     NAME test_console_writer

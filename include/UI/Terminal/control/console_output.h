@@ -307,6 +307,12 @@ public:
     // ===== 键盘事件 =====
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;
+        if (key_code == terminal_ui_manager::kMouseWheelUpKey ||
+            key_code == terminal_ui_manager::kMouseWheelDownKey) {
+            return handle_key(key_code == terminal_ui_manager::kMouseWheelUpKey
+                                  ? terminal_scroll_view::KEY_UP
+                                  : terminal_scroll_view::KEY_DOWN);
+        }
         return scroll_.handle_key(key_code);
     }
 
@@ -316,6 +322,26 @@ public:
         const rect& b = get_bounds();
         if (!b.contains(x, y)) return false;
         return scroll_.handle_mouse(x, y, pressed);
+    }
+
+    /// @brief 统一鼠标入口：滚轮滚动日志、点击滚动条、move 驱动悬浮态
+    bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override {
+        if (!is_enabled() || !is_visible() || !bounds.contains(m.x, m.y)) {
+            set_hovered(false);
+            return false;
+        }
+        if (m.type == terminal_mouse_event::kind::move) {
+            set_hovered(true);
+            return true;
+        }
+        if (m.type == terminal_mouse_event::kind::wheel) {
+            if (m.wheel_delta >= 0) scroll_.scroll_up(3);
+            else scroll_.scroll_down(3);
+            return true;
+        }
+        const bool pressed = (m.type == terminal_mouse_event::kind::press ||
+                              m.type == terminal_mouse_event::kind::double_click);
+        return handle_mouse(m.x, m.y, pressed);
     }
 
 private:

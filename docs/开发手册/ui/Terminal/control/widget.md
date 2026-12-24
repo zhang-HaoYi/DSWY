@@ -27,7 +27,7 @@
 
 设计要点：
 
-1. `render(canvas&)` 是纯虚函数，所有控件必须实现；`update` / `handle_key` 有可复用的默认实现。
+1. `render(canvas&)` 是纯虚函数，所有控件必须实现；`update` / `handle_key` / `handle_mouse` 有可复用的默认实现（T10A 起鼠标为统一虚入口）。
 2. 所有控件共享基类自带的 `children_` 列表，叶节点与容器用同一套树接口。
 3. 主题支持单控件覆盖：`set_theme_override` 存裸指针，控件渲染取 `palette()`。
 
@@ -85,6 +85,9 @@ virtual ~terminal_widget() = default;
 virtual void update(int delta_ms);
 virtual void render(canvas& cvs) = 0;
 virtual bool handle_key(int key);
+virtual bool handle_mouse(const terminal_mouse_event& mouse, const rect& bounds);
+void set_hovered(bool hovered) override;
+bool is_hovered() const;
 virtual bool is_focusable() const;
 ```
 
@@ -95,6 +98,8 @@ virtual bool is_focusable() const;
 | `key` | 键码，见 [../../terminal_ui.md §3.4](../../terminal_ui.md) |
 
 `update` 默认实现即 [mixin/animation_mixin.md](./mixin/animation_mixin.md) 的补间推进；`handle_key` 默认返回 `false`；`is_focusable` 默认 `false`。
+
+`handle_mouse` 默认实现：move 离开 `bounds` 时连带清除子树悬浮态；命中 `bounds` 时置自身悬浮态并先清子树悬浮态，再按每个子控件自身 `get_bounds()`（绝对坐标，与 `render` 同系）逆序分发给可见子控件，任一子控件消费即停，不再分发给其余子控件；move 命中即消费，其余事件由自身或子控件的返回值决定。
 
 ### 4.2 terminal_widget 树操作
 

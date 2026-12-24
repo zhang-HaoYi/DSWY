@@ -1,7 +1,7 @@
 # event_handler 开发手册
 
 > 模块文件：`include/UI/Terminal/control/mixin/event_handler.h`（声明 + 全部实现内联在该头文件中，无对应 `.cpp`）
-> 职责：控件按键事件入口 Mixin，定义 `handle_key` 虚函数，控件重写它处理交互。
+> 职责：控件按键与鼠标事件入口 Mixin，定义 `handle_key` / `handle_mouse` 虚函数与悬浮态，控件重写它们处理交互。
 > 交叉链接：[../../README.md](../../README.md)、[mixin_entry.md](./mixin_entry.md)、[../../terminal_ui.md](../../terminal_ui.md)
 
 目录
@@ -24,7 +24,7 @@
 
 设计要点：
 
-1. 只有键盘入口。鼠标事件走 [../../terminal_ui.md](../../terminal_ui.md) 的 `input_event` 分发，不经本 Mixin（与实现一致）。
+1. 键盘入口为 `handle_key(int)`，鼠标入口为 `handle_mouse(const terminal_mouse_event&, const rect&)`；两者统一由 `terminal_ui_manager::poll_event_nowait` 产生的 `input_event` 分发（T10A 反哺）。
 2. 返回值表达"是否消费"，容器据此决定是否继续冒泡给其他控件。
 3. 基类默认不消费任何按键。
 
@@ -43,11 +43,15 @@
 | 成员 | 类型 | 说明 |
 |---|---|---|
 | `derived()` | `Derived*` / `const Derived*` | CRTP 取派生类指针 |
+| `hovered_` | `bool` | 悬浮态，move 事件驱动 |
 
 ## 4. API 参考
 
 ```cpp
 virtual bool handle_key(int key);
+virtual bool handle_mouse(const terminal_mouse_event& mouse, const rect& bounds);
+virtual void set_hovered(bool hovered);
+bool is_hovered() const;
 ```
 
 | 参数 | 说明 |
@@ -59,13 +63,16 @@ virtual bool handle_key(int key);
 | `true` | 控件消费了该按键，容器不再转发 |
 | `false` | 未处理（基类默认），继续冒泡 |
 
+鼠标入口参数：`mouse` 为屏幕字符格坐标事件，`bounds` 为控件绝对矩形；基类默认返回 `false`。`set_hovered` / `is_hovered` 供 move 事件驱动悬浮高亮。
+
 ## 5. 行为详解
 
 | 场景 | 行为 | 依据 |
 |---|---|---|
 | 基类收到任意键 | 返回 `false` | 默认实现 |
 | 控件覆写后返回 `true` | 容器停止转发 | 约定语义 |
-| 传入鼠标事件 | 不适用 | 本入口只收 `int` 键码 |
+| 传入鼠标事件 | 转发到 `handle_mouse(mouse, bounds)`，默认 `false` | T10A 统一入口 |
+| move 进入控件 | `set_hovered(true)` 由容器驱动 | 悬浮高亮 |
 
 > ⚠️ 重写 `handle_key` 时对不认识的键要返回 `false`，别一律返回 `true`，否则容器里的 Tab 切换、Esc 关闭等全局键会被吞掉。
 
@@ -110,4 +117,4 @@ int main() {
 
 **键码从哪来？** 用 `terminal_ui_manager::poll_event_nowait()` 或 `read_key()` 拿到的 `int`，映射表见 [../../terminal_ui.md §3.4](../../terminal_ui.md)。
 
-**鼠标事件怎么接？** 不经本 Mixin。从 `input_event::mouse` 拿 `terminal_mouse_event`，在控件的鼠标处理路径里消费（如 `text_input::handle_mouse` 一类接口）。
+**鼠标事件怎么接？** 重写 `handle_mouse(const terminal_mouse_event&, const rect&)`（T10A 起为虚函数），或调用独立控件的同名接口；旧版 `handle_mouse(int, int, bool)` 仍保留兼容既有调用。

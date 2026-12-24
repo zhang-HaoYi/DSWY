@@ -2,7 +2,8 @@
  * @file command_router.cpp
  * @brief 后端命令路由实现：set（原子写 config）/ list（扫模型目录两层口径）/
  *        show（本地+魔搭详情）/ search（魔搭搜索 / 字面量 llama 走 GitHub releases）/
- *        install（魔搭三层策略下载 / 字面量 llama 走 clone 构建）/ llama（版本/路径/构建状态推断）。
+ *        install（魔搭三层策略下载 / 字面量 llama 走 clone 构建）/ llama（版本/路径/构建状态推断）/
+ *        variants（魔搭仓库 .gguf 量化变体清单，T10C 人工验收第 7 项）。
  *
  * 分工边界（方案 0.3）：本文件是后端职责 3/4；魔搭链路经 model_scope 客户端与
  * http_fetch 下载层（0.4 三层策略），llama 链路经 llama_repo 客户端（T6）。
@@ -33,6 +34,7 @@
 #include "message/print.hpp"
 #include "model_scope/http_fetch.h"
 #include "model_scope/model_scope_client.h"
+#include "model_scope/model_variants.h"
 #include "parser/json/json_value.h"  // C10：仅此 JSON 头
 
 namespace fs = std::filesystem;
@@ -524,7 +526,66 @@ CommandResult do_search(const std::vector<std::string>& args) {
     }
 }
 
+/// 变体清单缓存路径：%TEMP%/lingshu/variants/<repo 键>.json（与搜索缓存同纪律，命中 0 网络）
+fs::path variants_cache_path(const std::string& repo_id) {
+    return fs::temp_directory_path() / "lingshu" / "variants" /
+           (search_cache_key(repo_id) + ".json");
+}
+
+/// --variants <repo_id>：只读列出同一仓库的 .gguf 量化变体（path/size/quant）
+CommandResult do_variants(const std::vector<std::string>& args) {
+    if (args.size() != 1 || args[0].empty()) {
+        return fail(1, "variants 需要且仅需要一个模型仓库 id");
+    }
+    if (args[0] == "llama") {
+        return fail(1, "llama 分支无魔搭量化变体（版本信息见设置页）");
+    }
+    std::string repo_id;
+    std::string error;
+    if (!resolve_repo_id(args[0], repo_id, error)) {
+        return fail(1, error);
+    }
+    const fs::path cache_path = variants_cache_path(repo_id);
+    std::string cached;
+    if (search_cache_read(cache_path, cached)) {
+        try {
+            const parser::json::json_value parsed =
+                parser::json::json_value::parse(cached);
+            if (parsed.is_object() && parsed["variants"].is_array()) {
+                return ok(parsed);
+            }
+        } catch (const std::exception&) {
+            // 损坏缓存按 miss 处理，重新取数
+        }
+    }
+    ModelScopeClient client;
+    std::vector<RepoFile> files;
+    if (!client.list_repo_files(repo_id, files, error)) {
+        return fail(1, "获取量化变体清单失败：" + error);
+    }
+    const std::vector<ModelVariant> variants = variants_from_files(files);
+    if (variants.empty()) {
+        return fail(1, "魔搭仓库无 .gguf 量化变体: " + repo_id);
+    }
+    parser::json::json_value::object_type data;
+    data["repo_id"] = parser::json::json_value(repo_id);
+    parser::json::json_value::array_type items;
+    for (const ModelVariant& variant : variants) {
+        parser::json::json_value::object_type obj;
+        obj["path"] = parser::json::json_value(variant.path);
+        obj["size"] = json_ll(variant.size);
+        obj["quant"] = parser::json::json_value(variant.quant);
+        items.emplace_back(std::move(obj));
+    }
+    data["variants"] = parser::json::json_value(std::move(items));
+    const CommandResult result = ok(parser::json::json_value(std::move(data)));
+    std::string cache_error;
+    search_cache_write(cache_path, result.data, cache_error);
+    return result;
+}
+
 /// --install：按 0.4 三层策略把魔搭仓库下载到 config models/ 所指路径（0.1 #7 模型部分）
+/// T10C：第二参数可选，指定单个 .gguf 量化变体路径；缺省行为与既有完全一致。
 CommandResult do_install(const std::vector<std::string>& args, const fs::path& exe_dir,
                          const task::TaskProgressFn& progress) {
     // --install llama 的 --update 与四个后端开关由 CLI 以约定 token 经 args 透传，
@@ -537,8 +598,19 @@ CommandResult do_install(const std::vector<std::string>& args, const fs::path& e
     }
     const bool allow_update = tokens.allow_update;
     const LlamaBuildBackend backend = tokens.backend;
-    if (install_args.size() != 1 || install_args[0].empty()) {
-        return fail(1, "install 需要且仅需要一个模型名称");
+    if (install_args.empty() || install_args[0].empty() ||
+        install_args.size() > 2) {
+        return fail(1, "install 需要一个模型名称及可选的 1 个量化变体路径");
+    }
+    const std::string variant_path =
+        install_args.size() == 2 ? install_args[1] : std::string();
+    if (install_args.size() == 2 && variant_path.empty()) {
+        return fail(1, "install 第二参数（量化变体路径）不能为空");
+    }
+    // 先做纯形态校验：非法变体路径不进入进度上报与下载流程
+    if (!variant_path.empty() &&
+        (!is_gguf_path(variant_path) || !is_safe_repo_path(variant_path))) {
+        return fail(1, "非法量化变体路径（须为仓库内 .gguf 文件）：" + variant_path);
     }
     if (allow_update && install_args[0] != "llama") {
         return fail(2, "--update 只允许与 --install llama 同现");
@@ -547,6 +619,9 @@ CommandResult do_install(const std::vector<std::string>& args, const fs::path& e
         return fail(2, "后端开关只允许与 --install llama 同现");
     }
     if (install_args[0] == "llama") {
+        if (!variant_path.empty()) {
+            return fail(2, "量化变体参数只允许用于魔搭模型安装");
+        }
         // 显式后端覆盖本次并写回 config 白名单键（走既有 write_config_pairs）。
         if (tokens.backend_explicit) {
             std::string config_error;
@@ -604,20 +679,6 @@ CommandResult do_install(const std::vector<std::string>& args, const fs::path& e
         return fail(1, error);
     }
 
-    // T4（C6）：模型下载进度经同一 TaskProgressFn 的 download 字段上报，
-    // 与 --install llama 的 clone/pull 同构；阶段 resolve|fetch|verify。
-    task::DownloadProgressFn emit_download;
-    if (progress) {
-        emit_download = [progress](const task::DownloadProgress& p) {
-            task::TaskProgress update;
-            update.has_download = true;
-            update.download = p;
-            progress(update);
-        };
-        emit_download(make_model_download_progress(
-            repo_id, "resolve", {}, -1, 0, "", -1, 0, false));
-    }
-
     const LingshuConfig cfg = load_config_with_auto_generate(exe_dir);
     std::string install_dir_utf8;
     if (!ModelScopeClient::resolve_install_dir(cfg.models_dir, repo_id, install_dir_utf8,
@@ -632,11 +693,23 @@ CommandResult do_install(const std::vector<std::string>& args, const fs::path& e
         return fail(1, "获取文件清单失败：" + error);
     }
     // 质量轮挂账项修复：全仓库落盘体积失控（单模型拉下全部量化变体约 2.7GB），
-    // 按 .gguf + 根级小文件过滤；跳过清单回传 result（人读排版显示跳过计数）。
+    // 按 .gguf + 根级小文件过滤；有变体时再收窄到该 .gguf + 根级元数据小文件。
+    // resolve 进度只在全部校验通过后发出，非法或不存在变体不写进度文件。
     std::vector<std::string> skipped_files;
-    files = filter_install_files(files, skipped_files);
-    if (files.empty()) {
-        return fail(1, "魔搭仓库无 .gguf 模型文件可安装: " + repo_id);
+    if (!prepare_install_files(files, repo_id, variant_path, progress,
+                               skipped_files, error)) {
+        return fail(1, error);
+    }
+    // T4（C6）：模型下载进度经同一 TaskProgressFn 的 download 字段上报，
+    // 与 --install llama 的 clone/pull 同构；阶段 resolve|fetch|verify。
+    task::DownloadProgressFn emit_download;
+    if (progress) {
+        emit_download = [progress](const task::DownloadProgress& p) {
+            task::TaskProgress update;
+            update.has_download = true;
+            update.download = p;
+            progress(update);
+        };
     }
 
     std::error_code ec;
@@ -751,6 +824,9 @@ CommandResult do_install(const std::vector<std::string>& args, const fs::path& e
     }
     data["skipped"] = parser::json::json_value(std::move(skipped_json));
     data["skipped_count"] = json_ll(static_cast<long long>(skipped_files.size()));
+    if (!variant_path.empty()) {
+        data["variant"] = parser::json::json_value(variant_path);
+    }
     return ok(parser::json::json_value(std::move(data)));
 }
 
@@ -773,6 +849,9 @@ CommandResult route_command(const std::string& cmd, const std::vector<std::strin
     }
     if (cmd == "install") {
         return do_install(args, exe_dir, progress);
+    }
+    if (cmd == "variants") {
+        return do_variants(args);
     }
     if (cmd == "llama") {
         const LingshuConfig cfg = load_config(exe_dir);

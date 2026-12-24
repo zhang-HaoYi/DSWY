@@ -1,7 +1,7 @@
 # examples / 灵枢 · model_scope —— 魔搭搜索与下载分册
 
 > **定位**：魔搭（ModelScope）免鉴权公开 API 的纯 C++ 客户端，与下载完整性三层策略（方案 0.4）。
-> 模块文件：`examples/灵枢/src/model_scope/model_scope_client.h/.cpp`、`http_fetch.h/.cpp`、`chunked_decode.h`、`sha256.h/.cpp`
+> 模块文件：`examples/灵枢/src/model_scope/model_scope_client.h/.cpp`、`http_fetch.h/.cpp`、`chunked_decode.h`、`sha256.h/.cpp`、`model_variants.h`（T10C 量化变体纯逻辑）
 > 职责：搜索 / 详情 / 文件清单 / 下载；chunked 应用侧解码；SHA-256 完整性复核。
 > 交叉：命令路由 [commands.md](./commands.md)；人读排版 [roles.md](./roles.md)。
 
@@ -52,7 +52,7 @@
 
 | 阶段 | 触发点 | 字段口径 |
 |------|--------|----------|
-| resolve | 裸名解析为完整 repo_id 后 | `phase=resolve`，`source=repo_id`；清单未知时 `files_total`/`files_done`/`bytes_received`/`bytes_total`/`percent` 均为 -1 |
+| resolve | 仓库清单与变体合法性校验通过后、进入下载循环前 | `phase=resolve`，`source=repo_id`；清单未知时 `files_total`/`files_done`/`bytes_received`/`bytes_total`/`percent` 均为 -1；非法或不存在变体不写进度 |
 | fetch | 每文件起下载与库字节回调 | `files_total`=清单文件数，`files_done`=已完成文件数，`current_file`=仓库相对路径，`bytes_total`=RepoFile.size 汇总（全为 0 记 -1），`bytes_received`=已完成字节+当前已收字节，`percent`=按 0..100 钳制（总量未知 -1），`redirects`=累计重定向次数 |
 | verify | 单文件落盘/哈希复核与安装收尾 | `files_done` 递增；所有带期望哈希的文件均复核通过时 `hash_verified=true` |
 
@@ -69,11 +69,14 @@
 
 - 落盘：`models_dir/<发布者>/<模型名>/<仓库相对路径>`（两层，与 LM Studio 同构）。
 - 安装清单过滤（`filter_install_files`，质量轮挂账修复）：仅装 `.gguf` 文件（大小写不敏感，全部量化变体）与仓库根级 1MB 内元数据小文件（config.json/README.md/LICENSE/tokenizer 配置等）；其余（深层重复 LICENSE、无关 md、杂项、超阈值根级文件）跳过，result 的 skipped/skipped_count 回传清单，人读排版显示「已跳过 N 个非模型文件」。
+- 量化变体口径（T10C，`model_variants.h`）：同一发布者/同一仓库的所有 `.gguf` 视为同一模型的量化变体（Q4_K_M / Q4_0 / Q8_0 / F16 / 全量等），`ModelVariant` 保留魔搭原始 `path`/`size`，`quant_tag_from_path` 长标签优先解析展示标签（未标精度归「全量」，F16/FP16/BF16/F32/FP32 展示为「全量 <精度>」）；`variants_from_files` 仅收 `.gguf` 且按体积升序、未知体积排末尾，拒绝路径穿越。
+- 按变体下载（T10C）：`install <repo_id> <variant_path>` 在 `filter_install_files` 之后经 `narrow_install_variant` 收窄到该 `.gguf` + 根级 1MB 内元数据小文件，其余 `.gguf` 追加进 skipped；非法或仓库中不存在明确报错且不进入下载/进度流程（resolve 进度在校验通过后才发出）；不传第二参数保持下载全部变体。
+- 变体清单缓存（C6）：`variants` 命令按 `%TEMP%/lingshu/variants/<search_cache_key(repo_id)>.json` 复用 `search_cache_read/write` 落盘，命中 0 网络，缓存损坏按 miss 重取；搜索页状态按 repo_id 再缓存一层。
 - 回滚：install 失败时回滚本轮已写文件与空目录。
 - `--install` 裸名先搜索取首条补全命名空间再落盘。
 
 ## 5 测试与易错点
 
-- 覆盖钉在 `tests/ling_shu/test_lingshu_model_scope.cpp`：chunked 解码正确性与截断断言删残（0.4）/ SHA-256 已知向量 / 搜索清单详情响应解析（录制样例 fixture）/ install 路径解析 / 下载进度回调（本地回环录播重定向累加、chunked 后置净荷、缺 Content-Length、多文件汇总与越界容错）。
+- 覆盖钉在 `tests/ling_shu/test_lingshu_model_scope.cpp`：chunked 解码正确性与截断断言删残（0.4）/ SHA-256 已知向量 / 搜索清单详情响应解析（录制样例 fixture）/ install 路径解析 / 下载进度回调（本地回环录播重定向累加、chunked 后置净荷、缺 Content-Length、多文件汇总与越界容错）；量化变体与下载集合收窄另钉在 `tests/ling_shu/test_lingshu_variants.cpp`（CTest `test_lingshu_variants`）。
 - 易错点：GitHub 通道与魔搭通道的取回策略不同——GitHub 专用取回**不发 Connection: close**（发则 GitHub 改 chunked 且 schannel 报 missing close_notify 截断）；魔搭链路 fetch_body 不动该口径。
 - 网络库依赖：本模块链 `mylib_network`（http_client）；`mylib_network` 目标未定义时 `test_lingshu_model_scope` 整体跳过构建（告警不判失败）。

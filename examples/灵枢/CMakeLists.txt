@@ -68,6 +68,8 @@ set(LINGSHU_SOURCES
     src/commands/model_cache.cpp
     src/commands/search_cache.h
     src/commands/search_cache.cpp
+    src/commands/readme_cache.h
+    src/commands/readme_cache.cpp
     src/registry/run_registry.h
     src/registry/run_registry.cpp
     src/task/task_registry.h
@@ -101,6 +103,17 @@ set(LINGSHU_SOURCES
     src/ui/lingshu_tui.cpp
     src/ui/lingshu_tui_pages.h
     src/ui/lingshu_tui_pages.cpp
+    src/ui/search_page_logic.h
+    src/ui/tui_page_model_search.cpp
+    src/ui/tui_page_settings.h
+    src/ui/tui_page_settings.cpp
+    src/ui/tui_page_library.h
+    src/ui/tui_page_library.cpp
+    src/ui/tui_page_common.h
+    src/ui/tui_page_chat.h
+    src/ui/tui_page_chat.cpp
+    src/ui/tui_page_model_server.h
+    src/ui/tui_page_model_server.cpp
     src/roles/reply_format.h
     src/roles/reply_format.cpp
     src/roles/stage_placeholder.h

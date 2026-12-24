@@ -12,8 +12,12 @@
 /// - 注册表：五页占位定义、tui_register_page 覆盖与还原
 /// - 页面切换状态机：切页同步导航高亮、空页焦点归导航、焦点区往返
 /// - 整屏绘制烟雾测试（内存画布，不接真实终端）
+/// - T9 鼠标：命中测试纯逻辑（导航项 / 边框 / 分隔条 / 内容区 / 滚轮 / 滚动偏移）、
+///   双击判定纯逻辑、tui_handle_mouse 状态更新（单击切页 / 双击激活 / 滚轮移高亮）、
+///   分栏薄包装与库件 layout.h 的行为等价
 ///
-/// 交互式控制台画面（五页切换视觉 / 焦点高亮 / resize / Esc 恢复）归人工验收。
+/// 交互式控制台画面（五页切换视觉 / 焦点高亮 / resize / Esc 恢复 / 鼠标点击与滚轮）
+/// 归人工验收。
 
 #include <debug/test.hpp>
 
@@ -378,6 +382,364 @@ DEBUG_TEST(lingshu_tui_pages, draw_frame_smoke) {
     uterm::canvas tiny(10, 3, uterm::colors::opencode::bg);
     lsh::tui_draw_frame(tiny, ctx, 10, 3);  // 过小：只画提示，不崩
     lsh::tui_setup_pages();
+}
+
+// ============================================================
+// T9 鼠标：命中测试纯逻辑（导航面板 / 列表内区 / 内容区）
+// ============================================================
+namespace {
+
+// 80x24 整屏下 tui_draw_frame 的分栏几何：导航 {0,1,8,22}、
+// 列表内区 {1,2,6,20}、内容区 {9,1,71,22}（比例 0.11，80 * 0.11 = 8）
+const uterm::rect kNavBounds{0, 1, 8, 22};
+const uterm::rect kContentBounds{9, 1, 71, 22};
+
+lsh::TuiNavGeometry make_nav(int scroll_offset = 0, int item_height = 1,
+                             int item_count = 5) {
+    lsh::TuiNavGeometry nav;
+    nav.list_bounds_ = uterm::rect{1, 2, 6, 20};
+    nav.scroll_offset_ = scroll_offset;
+    nav.item_height_ = item_height;
+    nav.item_count_ = item_count;
+    return nav;
+}
+
+uterm::terminal_mouse_event make_mouse(
+    uterm::terminal_mouse_event::kind type, int x, int y, int button = 1,
+    int wheel_delta = 0) {
+    uterm::terminal_mouse_event mouse;
+    mouse.type = type;
+    mouse.x = x;
+    mouse.y = y;
+    mouse.button = static_cast<std::uint8_t>(button);
+    mouse.wheel_delta = wheel_delta;
+    return mouse;
+}
+
+}  // namespace
+
+DEBUG_TEST(lingshu_tui_pages, mouse_hit_test) {
+    const lsh::TuiNavGeometry nav = make_nav();
+
+    // 单击导航项：行号换算下标
+    lsh::TuiMouseHit hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 3, 4), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::nav_select);
+    DEBUG_EXPECT_EQ(2, hit.value_);
+
+    // 双击同一项升级为激活
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 3, 4), kNavBounds,
+        nav, kContentBounds, true);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::nav_activate);
+    DEBUG_EXPECT_EQ(2, hit.value_);
+
+    // 平台直接给的双击事件同样激活
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::double_click, 3, 4),
+        kNavBounds, nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::nav_activate);
+
+    // 点在导航边框、分隔条、标题栏、状态条都不命中
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 0, 1), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::none);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 8, 5), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::none);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 10, 0), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::none);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 10, 23), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::none);
+
+    // 内容区单击 = 聚焦页
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 20, 5), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::content_click);
+
+    // 只认左键：右键与中键不参与
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 3, 4, 2), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::none);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 3, 4, 4), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::none);
+
+    // 移动事件：导航列表内区给悬浮项下标（hover 高亮），导航边框与项外为 none
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::move, 3, 4), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::nav_hover);
+    DEBUG_EXPECT_EQ(2, hit.value_);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::move, 0, 1), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::none);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::move, 20, 5), kNavBounds,
+        nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::content_mouse);
+
+    // 滚轮：导航区给方向，内容区交页面（页面未消费再交回外壳）
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::wheel, 3, 4, 0, 120),
+        kNavBounds, nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::nav_wheel);
+    DEBUG_EXPECT_EQ(1, hit.value_);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::wheel, 3, 4, 0, -120),
+        kNavBounds, nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::nav_wheel);
+    DEBUG_EXPECT_EQ(-1, hit.value_);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::wheel, 20, 5, 0, 120),
+        kNavBounds, nav, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::content_mouse);
+
+    // 滚动偏移参与下标换算，项外区域不命中
+    const lsh::TuiNavGeometry scrolled = make_nav(3);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 3, 2), kNavBounds,
+        scrolled, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::nav_select);
+    DEBUG_EXPECT_EQ(3, hit.value_);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 3, 21), kNavBounds,
+        scrolled, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::none);
+
+    // 行高 2：同一项占两格，第二格仍归同一项
+    const lsh::TuiNavGeometry tall = make_nav(0, 2);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 3, 3), kNavBounds,
+        tall, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::nav_select);
+    DEBUG_EXPECT_EQ(0, hit.value_);
+
+    // 空列表不命中
+    const lsh::TuiNavGeometry empty = make_nav(0, 1, 0);
+    hit = lsh::tui_hit_test(
+        make_mouse(uterm::terminal_mouse_event::kind::press, 3, 4), kNavBounds,
+        empty, kContentBounds, false);
+    DEBUG_EXPECT_TRUE(hit.action_ == lsh::TuiMouseAction::none);
+}
+
+// 双击判定纯逻辑：时间戳注入，窗口 400ms、位置容差 1 格。
+DEBUG_TEST(lingshu_tui_pages, double_click_guard) {
+    lsh::TuiDoubleClickGuard guard;
+    DEBUG_EXPECT_FALSE(guard.observe(3, 4, 1000));
+    DEBUG_EXPECT_TRUE(guard.observe(3, 4, 1300));    // 300ms 内同格
+    DEBUG_EXPECT_FALSE(guard.observe(3, 4, 1800));   // 间隔 500ms 超窗
+    DEBUG_EXPECT_FALSE(guard.observe(10, 4, 1900));  // 位置相隔 7 格
+    DEBUG_EXPECT_TRUE(guard.observe(11, 5, 1950));   // 相邻 1 格容差内
+    DEBUG_EXPECT_FALSE(guard.observe(11, 5, 900));   // 时间回退不算双击
+    guard.reset();
+    DEBUG_EXPECT_FALSE(guard.observe(11, 5, 10000));
+}
+
+// tui_handle_mouse 状态更新：单击切页、双击激活、滚轮移高亮、内容区聚焦。
+DEBUG_TEST(lingshu_tui_pages, mouse_handle_state) {
+    lsh::tui_setup_pages();
+    lsh::TuiContext ctx;
+    ctx.exe_dir_ = "C:/somewhere";
+    ctx.port_ = 8765;
+    uterm::canvas cvs(80, 24, uterm::colors::opencode::bg);
+    lsh::tui_draw_frame(cvs, ctx, 80, 24);
+
+    // 单击导航第 3 项：切到模型库并同步高亮，焦点落导航
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::press, 3, 4)) ==
+                      lsh::TuiKeyResult::consumed);
+    DEBUG_EXPECT_TRUE(lsh::tui_current_page() == TuiPageId::library);
+    DEBUG_EXPECT_EQ(2, lsh::tui_nav_highlight());
+    DEBUG_EXPECT_TRUE(lsh::tui_focus_area() == TuiFocusArea::nav);
+
+    // 紧接着再点同格：双击守卫判为激活；页不可聚焦时焦点仍留导航
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::press, 3, 4)) ==
+                      lsh::TuiKeyResult::consumed);
+    DEBUG_EXPECT_TRUE(lsh::tui_current_page() == TuiPageId::library);
+    DEBUG_EXPECT_TRUE(lsh::tui_focus_area() == TuiFocusArea::nav);
+
+    // 空骨架页点内容区：不改状态
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::press, 20, 5)) ==
+                      lsh::TuiKeyResult::ignored);
+    DEBUG_EXPECT_TRUE(lsh::tui_focus_area() == TuiFocusArea::nav);
+    DEBUG_EXPECT_TRUE(lsh::tui_current_page() == TuiPageId::library);
+
+    // 滚轮下移高亮并同步切页，滚轮上移回来
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::wheel, 3, 4, 0, -120)) ==
+                      lsh::TuiKeyResult::consumed);
+    DEBUG_EXPECT_EQ(3, lsh::tui_nav_highlight());
+    DEBUG_EXPECT_TRUE(lsh::tui_current_page() == TuiPageId::model_search);
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::wheel, 3, 4, 0, 120)) ==
+                      lsh::TuiKeyResult::consumed);
+    DEBUG_EXPECT_EQ(2, lsh::tui_nav_highlight());
+
+    // 标题栏滚轮不消费
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::wheel, 10, 0, 0, 120)) ==
+                      lsh::TuiKeyResult::ignored);
+
+    // 注册可聚焦页后，双击激活把焦点送进页内容区
+    lsh::TuiPageDef focusable = lsh::tui_default_page_def(TuiPageId::chat);
+    focusable.focusable_ = true;
+    lsh::tui_register_page(focusable);
+    lsh::tui_draw_frame(cvs, ctx, 80, 24);
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::press, 3, 2)) ==
+                      lsh::TuiKeyResult::consumed);
+    DEBUG_EXPECT_TRUE(lsh::tui_current_page() == TuiPageId::chat);
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::press, 3, 2)) ==
+                      lsh::TuiKeyResult::consumed);
+    DEBUG_EXPECT_TRUE(lsh::tui_focus_area() == TuiFocusArea::page);
+    // 内容区单击同样进页焦点
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::press, 20, 5)) ==
+                      lsh::TuiKeyResult::consumed);
+    DEBUG_EXPECT_TRUE(lsh::tui_focus_area() == TuiFocusArea::page);
+
+    // 还原占位定义并复位，避免污染后续用例
+    lsh::tui_register_page(lsh::tui_default_page_def(TuiPageId::chat));
+    lsh::tui_setup_pages();
+}
+
+// 分栏薄包装与库件 layout.h 的行为等价（T9 反哺验收）。
+DEBUG_TEST(lingshu_tui_pages, split_bounds_delegates_to_library) {
+    // 比例上下限与库件同源
+    DEBUG_EXPECT_TRUE(lsh::kTuiNavRatioMin == uterm::kSplitRatioMin);
+    DEBUG_EXPECT_TRUE(lsh::kTuiNavRatioMax == uterm::kSplitRatioMax);
+    DEBUG_EXPECT_TRUE(lsh::tui_clamp_nav_ratio(-5.0f) ==
+                      uterm::clamp_split_ratio(-5.0f));
+    DEBUG_EXPECT_TRUE(lsh::tui_clamp_nav_ratio(9.0f) ==
+                      uterm::clamp_split_ratio(9.0f));
+
+    const float ratios[] = {-5.0f, 0.05f, 0.11f, 0.33f, 0.5f, 0.9f, 9.0f};
+    const uterm::rect areas[] = {uterm::rect{0, 0, 1, 5}, uterm::rect{0, 0, 2, 5},
+                                 uterm::rect{0, 1, 80, 20},
+                                 uterm::rect{10, 3, 40, 12},
+                                 uterm::rect{0, 0, 0, 0}};
+    for (const uterm::rect& area : areas) {
+        for (float ratio : ratios) {
+            const lsh::TuiSplitBounds mine = lsh::tui_split_bounds(area, ratio);
+            const uterm::SplitBounds lib = uterm::split_bounds(
+                area, ratio, uterm::split_axis::left_right);
+            DEBUG_EXPECT_TRUE(mine.nav_ == lib.first_);
+            DEBUG_EXPECT_TRUE(mine.content_ == lib.second_);
+        }
+    }
+}
+
+// 页面鼠标接缝：内容区 move/press/wheel 带 bounds 交当前页，页消费即同步焦点态
+DEBUG_TEST(lingshu_tui_pages, mouse_page_seam_and_nav_hover) {
+    lsh::tui_setup_pages();
+    lsh::TuiContext ctx;
+    ctx.exe_dir_ = "C:/somewhere";
+    ctx.port_ = 8765;
+    uterm::canvas cvs(80, 24, uterm::colors::opencode::bg);
+    lsh::tui_draw_frame(cvs, ctx, 80, 24);
+
+    // 导航 hover：消费但不切页，不改焦点
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::move, 3, 4)) ==
+                      lsh::TuiKeyResult::consumed);
+    DEBUG_EXPECT_TRUE(lsh::tui_current_page() == TuiPageId::chat);
+    DEBUG_EXPECT_TRUE(lsh::tui_focus_area() == TuiFocusArea::nav);
+
+    lsh::TuiPageDef page = lsh::tui_default_page_def(TuiPageId::chat);
+    page.focusable_ = true;
+    int mouse_calls = 0;
+    uterm::rect seen_bounds{};
+    int seen_wheel = 0;
+    page.on_mouse_ = [&](const uterm::terminal_mouse_event& mouse,
+                         const lsh::TuiContext&, const uterm::rect& bounds,
+                         bool focused) {
+        ++mouse_calls;
+        seen_bounds = bounds;
+        if (focused && mouse.type == uterm::terminal_mouse_event::kind::wheel) {
+            seen_wheel = mouse.wheel_delta;
+            return true;
+        }
+        return mouse.type == uterm::terminal_mouse_event::kind::move;
+    };
+    lsh::tui_register_page(page);
+    lsh::tui_draw_frame(cvs, ctx, 80, 24);
+
+    // 内容区滚轮：页消费，不改导航高亮；焦点同步进入页内容区
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::wheel, 25, 5, 0, -120)) ==
+                      lsh::TuiKeyResult::consumed);
+    DEBUG_EXPECT_EQ(1, mouse_calls);
+    DEBUG_EXPECT_EQ(-120, seen_wheel);
+    DEBUG_EXPECT_TRUE(!seen_bounds.is_empty());
+    DEBUG_EXPECT_TRUE(lsh::tui_focus_area() == TuiFocusArea::page);
+    DEBUG_EXPECT_EQ(0, lsh::tui_nav_highlight());
+
+    // 内容区 move：页消费 hover，焦点同步入页
+    lsh::tui_setup_pages();
+    lsh::tui_register_page(page);
+    lsh::tui_draw_frame(cvs, ctx, 80, 24);
+    DEBUG_EXPECT_TRUE(lsh::tui_handle_mouse(make_mouse(
+                          uterm::terminal_mouse_event::kind::move, 25, 5)) ==
+                      lsh::TuiKeyResult::consumed);
+    DEBUG_EXPECT_TRUE(lsh::tui_focus_area() == TuiFocusArea::page);
+
+    lsh::tui_register_page(lsh::tui_default_page_def(TuiPageId::chat));
+    lsh::tui_setup_pages();
+}
+
+// 下载覆盖层背景填充：面板内空白格与边框格均为面板背景色，面板外为底屏色
+// （人工验收第 3 项：Ctrl+D 显示时背景不再透出底层五页画面）
+DEBUG_TEST(lingshu_tui_pages, overlay_draw_fills_panel_background) {
+    namespace uterm = ui::terminal;
+    namespace oc = uterm::colors::opencode;
+    const auto under_bg = uterm::terminal_color::from_rgb(90, 30, 30);
+
+    lsh::tui_shell_reset();
+    uterm::canvas cvs(80, 24, under_bg);
+    for (int y = 0; y < 24; ++y) {
+        for (int x = 0; x < 80; ++x) {
+            cvs.set_cell(x, y, uterm::cell{U'X', oc::fg, under_bg});
+        }
+    }
+
+    DEBUG_EXPECT_TRUE(lsh::tui_overlay_handle_key(
+                          uterm::terminal_ui_manager::ctrl_key('D')) ==
+                      lsh::TuiKeyResult::consumed);
+    lsh::tui_overlay_draw(cvs, 80, 24);
+
+    const int panel_w = 76;
+    const int panel_h = 20;
+    const int px = (80 - panel_w) / 2;
+    const int py = (24 - panel_h) / 2;
+    // 面板外压暗为底屏色
+    DEBUG_EXPECT_TRUE(cvs.get_cell(0, 0).background == oc::bg);
+    DEBUG_EXPECT_TRUE(cvs.get_cell(79, 23).background == oc::bg);
+    // 面板边框与内部每一格（含空白行与短行右侧）都填为面板背景色
+    for (int y = py; y < py + panel_h; ++y) {
+        for (int x = px; x < px + panel_w; ++x) {
+            DEBUG_EXPECT_TRUE(cvs.get_cell(x, y).background == oc::input_bg);
+        }
+    }
+    DEBUG_EXPECT_TRUE(cvs.get_cell(px + panel_w - 2, py + panel_h - 2).character == U' ');
+    DEBUG_EXPECT_TRUE(cvs.get_cell(px + panel_w - 2, py + panel_h - 2).background ==
+                      oc::input_bg);
+
+    lsh::tui_shell_reset();
 }
 
 int main(int argc, char** argv) {

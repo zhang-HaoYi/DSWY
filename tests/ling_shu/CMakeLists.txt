@@ -624,3 +624,107 @@ endif()
 if(TARGET test_lingshu_tui_pages)
     add_dependencies(test_ling_shu test_lingshu_tui_pages)
 endif()
+
+# ------------------------------------------------------------------------------
+# T5 搜索页与 README 双级缓存测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   test_lingshu_model_search  搜索页纯逻辑（版面切分 / 双分支结果解析 / 键位分发）/
+#                              README 双级缓存（持久 0 fetch / 临时 0 fetch /
+#                              网络回写两级 + 二次 0 fetch / llama 分支判否）/
+#                              README 路径推导（临时键归一 + 持久两级一级）/
+#                              搜索缓存二次命中 0 网络 / 下载覆盖层开合与 10s 轮询
+#                              节流 / tasks+running_models 渲染行 /
+#                              markdown_renderer 中文按码点与 bounds 裁剪回归
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_file AND TARGET mylib_ui_terminal AND TARGET mylib_debug_test)
+    mylib_add_executable(
+        NAME test_lingshu_model_search
+        SOURCES test_lingshu_model_search.cpp
+            ${LINGSHU_DIR}/src/commands/readme_cache.cpp
+            ${LINGSHU_DIR}/src/ui/lingshu_tui_pages.cpp
+            ${LINGSHU_SEARCH_CACHE_SRC}
+            ${LINGSHU_RUNTIME_PARAMS_SRC}
+        DEPENDS parser file ui_terminal debug_test
+    )
+    target_include_directories(test_lingshu_model_search PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_model_search COMMAND test_lingshu_model_search)
+    add_dependencies(test_ling_shu test_lingshu_model_search)
+endif()
+
+# ------------------------------------------------------------------------------
+# T6 设置页与模型库页纯逻辑测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   test_lingshu_tui_settings  参数编辑校验复用路径（键面 / 形态 / gguf 固定内参
+#                              越界，伪造最小 GGUF 走完整 apply 链）/
+#                              取值口径（模型侧优先含 0、config.json 兜底降级告警、
+#                              内置默认）/ 11 键面顺序 / llama releases 解析 /
+#                              模型库两层扫描与详情键值 / 加载 SSE 错误判定与
+#                              running_models 状态查询
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_file AND TARGET mylib_id AND TARGET mylib_network
+        AND TARGET mylib_ui_terminal AND TARGET mylib_debug_test
+        AND TARGET mylib_communication_git AND TARGET mylib_communication_llama)
+    mylib_add_executable(
+        NAME test_lingshu_tui_settings
+        SOURCES test_lingshu_tui_settings.cpp
+            ${LINGSHU_DIR}/src/ui/tui_page_settings.cpp
+            ${LINGSHU_DIR}/src/ui/tui_page_library.cpp
+            ${LINGSHU_DIR}/src/ui/lingshu_tui_pages.cpp
+            ${LINGSHU_RUNTIME_PARAMS_SRC}
+            ${LINGSHU_MODEL_RESOLVE_SRC}
+            ${LINGSHU_MODEL_SCOPE_SRC}
+            ${LINGSHU_FRONTEND_SRC}
+            ${LINGSHU_DIR}/src/server/ctl_file.cpp
+        DEPENDS parser file id network communication_git communication_llama ui_terminal debug_test
+    )
+    target_include_directories(test_lingshu_tui_settings PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_tui_settings COMMAND test_lingshu_tui_settings)
+    add_dependencies(test_ling_shu test_lingshu_tui_settings)
+endif()
+
+# ------------------------------------------------------------------------------
+# T7 模型服务页与对话页测试（独立目标，不并入聚合列表，避免与并发任务改表冲突）：
+#   test_lingshu_tui_server_chat  v1 协议纯函数（请求体组装 / SSE 载荷分类 /
+#                                  正文增量抽取 / 模型清单解析 / 历史裁剪 /
+#                                  max_tokens 推导）/ 端点表数据与表格行数 /
+#                                  页面三段布局（含窄宽与退化高度）/ 键位分派
+#                                  （全局键与 Ctrl+H/I/J/M 一律不消费）/
+#                                  折行与滚动窗口钳制 / 离线绘制与按键烟雾
+#                                  （port = 0，零网络零线程）
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_file AND TARGET mylib_id AND TARGET mylib_network
+        AND TARGET mylib_ui_terminal AND TARGET mylib_debug_test
+        AND TARGET mylib_communication_git AND TARGET mylib_communication_llama)
+    mylib_add_executable(
+        NAME test_lingshu_tui_server_chat
+        SOURCES test_lingshu_tui_server_chat.cpp
+            ${LINGSHU_DIR}/src/ui/tui_page_chat.cpp
+            ${LINGSHU_DIR}/src/ui/tui_page_model_server.cpp
+            ${LINGSHU_DIR}/src/ui/lingshu_tui_pages.cpp
+            ${LINGSHU_RUNTIME_PARAMS_SRC}
+            ${LINGSHU_FRONTEND_SRC}
+            ${LINGSHU_DIR}/src/server/ctl_file.cpp
+        DEPENDS parser file id network communication_git communication_llama ui_terminal debug_test
+    )
+    target_include_directories(test_lingshu_tui_server_chat PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_tui_server_chat COMMAND test_lingshu_tui_server_chat)
+    add_dependencies(test_ling_shu test_lingshu_tui_server_chat)
+endif()
+
+# ------------------------------------------------------------------------------
+# T10C 量化变体清单与下载收窄测试（独立目标，不并入既有列表行，避免与并发任务改表冲突）：
+#   量化标签解析与展示 / 文件清单到变体筛选（仅 .gguf、空与损坏响应）/
+#   variants data JSON 解析与大小格式化 / install 第二参数校验与收窄 /
+#   前端变体键位、键鼠命中几何与下载命令载荷组装
+# ------------------------------------------------------------------------------
+if(TARGET mylib_parser AND TARGET mylib_network AND TARGET mylib_ui_terminal
+        AND TARGET mylib_debug_test)
+    mylib_add_executable(
+        NAME test_lingshu_variants
+        SOURCES test_lingshu_variants.cpp
+            ${LINGSHU_MODEL_SCOPE_SRC}
+        DEPENDS parser network ui_terminal debug_test
+    )
+    target_include_directories(test_lingshu_variants PRIVATE ${LINGSHU_INCLUDE_DIRS})
+    add_test(NAME test_lingshu_variants COMMAND test_lingshu_variants)
+    add_dependencies(test_ling_shu test_lingshu_variants)
+endif()
+

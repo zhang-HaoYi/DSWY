@@ -4,10 +4,15 @@
  *
  * 状态与注册表都是函数内静态（Meyers 单例）：注册表惰性装入五页占位定义，
  * 外壳状态由 tui_setup_pages 复位。绘制走「标题栏 / 分栏主区 / 状态条」三段，
- * 分栏用 tui_split_bounds 纯函数按当帧尺寸重算（不依赖 split_panel：导航是
- * list_view 独立类不是控件树成员，且本模块键盘驱动无拖拽输入，选型理由见
+ * 分栏用 tui_split_bounds 纯函数按当帧尺寸重算（T9 起它是库件
+ * include/UI/Terminal/layout.h 的薄包装；仍不依赖 split_panel：导航是
+ * list_view 独立类不是控件树成员、本框架不做分割条拖拽，选型理由见
  * docs/开发手册/examples/灵枢/tui.md 第 5 章）。键位决策全部经 tui_route_key
  * 纯函数，状态更新集中在 tui_handle_key，便于单测钉住。
+ *
+ * T9 起补鼠标交互：鼠标事件经自写命中测试 tui_hit_test 分派到导航与内容两区
+ * （单击切页、双击激活、滚轮移高亮、内容区聚焦），双击判定走
+ * TuiDoubleClickGuard 纯逻辑，两者都可直接单测。
  *
  * 约束 C1：不被 LINGSHU_BUILD_UI 包裹；约束 C7：只 include UI/Terminal 头
  * 与本例自有头；约束 C10：只依赖控制台 VT 输出与原始输入。
@@ -15,12 +20,16 @@
 
 #include "ui/lingshu_tui_pages.h"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 
 #include "UI/Terminal/control/list_view.h"
+#include "UI/Terminal/layout.h"
 #include "UI/Terminal/primitives.h"
 #include "UI/Terminal/terminal_ui.h"
+#include "UI/Terminal/text_utils.h"
 
 namespace lingshu {
 namespace {
@@ -29,6 +38,7 @@ namespace oc = ui::terminal::colors::opencode;
 namespace ut = ui::terminal::utils;
 
 using TuiRect = ui::terminal::rect;
+using TuiMouseEvent = ui::terminal::terminal_mouse_event;
 
 /// 五页标题表（下标即导航下标，顺序与 TuiPageId 一致）
 constexpr std::array<std::string_view, kTuiPageCount> kPageTitles = {
@@ -59,7 +69,27 @@ struct TuiShellState {
     TuiRect nav_bounds_{};
     TuiRect content_bounds_{};
     TuiContext ctx_{};
+    TuiDoubleClickGuard double_click_;  ///< 鼠标双击判定（T9）
+    bool nav_hover_ = false;            ///< 鼠标悬浮导航区（标题配色反馈）
 };
+
+/// 当前时间戳（毫秒）：双击判定的时间源
+long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+/// 导航列表几何：与 draw_nav_panel 的 render 内区口径一致（面板边框内缩 1 列）
+TuiNavGeometry make_nav_geometry(const TuiShellState& s) {
+    TuiNavGeometry nav;
+    nav.list_bounds_ = TuiRect{s.nav_bounds_.x + 1, s.nav_bounds_.y + 1,
+                              s.nav_bounds_.width - 2, s.nav_bounds_.height - 2};
+    nav.scroll_offset_ = s.nav_.get_scroll_offset();
+    nav.item_height_ = s.nav_.get_config().item_height;
+    nav.item_count_ = static_cast<int>(s.nav_.item_count());
+    return nav;
+}
 
 /// 页面注册表（五页定长数组，惰性装入占位定义）
 struct TuiRegistry {
@@ -141,9 +171,10 @@ void draw_nav_panel(ui::terminal::canvas& cvs, const TuiRect& nav, bool focused)
     if (nav.width < 5 || nav.height < 4) {
         return;
     }
+    const bool nav_highlight = focused || shell().nav_hover_;
     ui::terminal::primitives::draw_titled_border(
         cvs, nav, "导航", ui::terminal::border_style::single, oc::border, oc::bg,
-        focused ? oc::accent : oc::dim, oc::bg);
+        nav_highlight ? oc::accent : oc::dim, oc::bg);
 
     ui::terminal::list_view_config& cfg = shell().nav_.get_config();
     if (focused) {
@@ -153,6 +184,9 @@ void draw_nav_panel(ui::terminal::canvas& cvs, const TuiRect& nav, bool focused)
         cfg.selected_fg = oc::fg;
         cfg.selected_bg = oc::dim;
     }
+    // 悬浮高亮：区别于键盘焦点选中，move 事件即可点亮鼠标所在项
+    cfg.hover_fg = oc::bg;
+    cfg.hover_bg = nav_highlight ? oc::accent : oc::dim;
     shell().nav_.render(
         cvs, TuiRect{nav.x + 1, nav.y + 1, nav.width - 2, nav.height - 2});
 }
@@ -285,33 +319,18 @@ int tui_nav_index_from_page(TuiPageId page) {
 }
 
 float tui_clamp_nav_ratio(float ratio) {
-    if (ratio < kTuiNavRatioMin) {
-        return kTuiNavRatioMin;
-    }
-    if (ratio > kTuiNavRatioMax) {
-        return kTuiNavRatioMax;
-    }
-    return ratio;
+    // T9 反哺：比例钳制已泛化进库件 layout.h，这里只做薄包装维持项目口径
+    return ui::terminal::clamp_split_ratio(ratio, kTuiNavRatioMin, kTuiNavRatioMax);
 }
 
 TuiSplitBounds tui_split_bounds(const TuiRect& main, float ratio) {
+    // T9 反哺：矩形二分已进库件 layout.h，包装保持 nav_ / content_ 的项目命名，
+    // 分栏轴向固定左右，行为与反哺前逐项一致
+    const ui::terminal::SplitBounds split = ui::terminal::split_bounds(
+        main, ratio, ui::terminal::split_axis::left_right);
     TuiSplitBounds bounds;
-    if (main.width < 3 || main.height <= 0) {
-        bounds.nav_ = TuiRect{main.x, main.y, 0, 0};
-        bounds.content_ = TuiRect{main.x, main.y, 0, 0};
-        return bounds;
-    }
-    const float clamped = tui_clamp_nav_ratio(ratio);
-    int split = static_cast<int>(static_cast<float>(main.width) * clamped);
-    if (split < 1) {
-        split = 1;
-    }
-    if (split > main.width - 2) {
-        split = main.width - 2;
-    }
-    bounds.nav_ = TuiRect{main.x, main.y, split, main.height};
-    bounds.content_ = TuiRect{main.x + split + 1, main.y, main.width - split - 1,
-                              main.height};
+    bounds.nav_ = split.first_;
+    bounds.content_ = split.second_;
     return bounds;
 }
 
@@ -439,6 +458,414 @@ TuiKeyResult tui_handle_key(int key) {
     return TuiKeyResult::consumed;
 }
 
+bool TuiDoubleClickGuard::observe(int x, int y, long long timestamp_ms) {
+    bool double_click = false;
+    if (has_last_) {
+        const long long gap = timestamp_ms - last_ms_;
+        double_click = gap >= 0 && gap <= kTuiDoubleClickMs &&
+                       std::abs(x - last_x_) <= kTuiDoubleClickSlop &&
+                       std::abs(y - last_y_) <= kTuiDoubleClickSlop;
+    }
+    has_last_ = true;
+    last_x_ = x;
+    last_y_ = y;
+    last_ms_ = timestamp_ms;
+    return double_click;
+}
+
+void TuiDoubleClickGuard::reset() {
+    has_last_ = false;
+    last_x_ = 0;
+    last_y_ = 0;
+    last_ms_ = 0;
+}
+
+TuiMouseHit tui_hit_test(const TuiMouseEvent& mouse, const TuiRect& nav_bounds,
+                         const TuiNavGeometry& nav, const TuiRect& content_bounds,
+                         bool double_click) {
+    TuiMouseHit hit;
+
+    // 滚轮：导航区上下移高亮；内容区交页面（未消费则外壳忽略）
+    if (mouse.type == TuiMouseEvent::kind::wheel) {
+        if (nav_bounds.contains(mouse.x, mouse.y)) {
+            hit.action_ = TuiMouseAction::nav_wheel;
+            hit.value_ = (mouse.wheel_delta >= 0) ? 1 : -1;
+        } else if (content_bounds.contains(mouse.x, mouse.y)) {
+            hit.action_ = TuiMouseAction::content_mouse;
+        }
+        return hit;
+    }
+
+    // 移动：导航列表内区产生悬浮高亮；内容区交页面（未消费则忽略）
+    if (mouse.type == TuiMouseEvent::kind::move) {
+        if (content_bounds.contains(mouse.x, mouse.y)) {
+            hit.action_ = TuiMouseAction::content_mouse;
+            return hit;
+        }
+        if (nav.item_height_ <= 0 || nav.item_count_ <= 0) {
+            return hit;
+        }
+        const TuiRect& list = nav.list_bounds_;
+        if (mouse.x < list.x || mouse.x >= list.x + list.width ||
+            mouse.y < list.y || mouse.y >= list.y + list.height) {
+            return hit;
+        }
+        const int row = (mouse.y - list.y) / nav.item_height_;
+        const int index = nav.scroll_offset_ + row;
+        if (index >= 0 && index < nav.item_count_) {
+            hit.action_ = TuiMouseAction::nav_hover;
+            hit.value_ = index;
+        }
+        return hit;
+    }
+
+    // 按下（含平台直接给的双击事件）：只认左键，右键与中键不参与
+    const bool press = (mouse.type == TuiMouseEvent::kind::press ||
+                        mouse.type == TuiMouseEvent::kind::double_click);
+    if (!press || mouse.button != 1) {
+        return hit;
+    }
+
+    if (content_bounds.contains(mouse.x, mouse.y)) {
+        hit.action_ = TuiMouseAction::content_click;
+        return hit;
+    }
+    if (!nav_bounds.contains(mouse.x, mouse.y)) {
+        return hit;
+    }
+
+    // 导航列表内区：行号换算项下标（含滚动偏移）；边框与项外区域不命中
+    const TuiRect& list = nav.list_bounds_;
+    if (nav.item_height_ <= 0 || nav.item_count_ <= 0) {
+        return hit;
+    }
+    if (mouse.x < list.x || mouse.x >= list.x + list.width ||
+        mouse.y < list.y || mouse.y >= list.y + list.height) {
+        return hit;
+    }
+    const int row = (mouse.y - list.y) / nav.item_height_;
+    const int index = nav.scroll_offset_ + row;
+    if (index < 0 || index >= nav.item_count_) {
+        return hit;
+    }
+    // 平台直接给的双击事件与调用方传入的双击判定等价
+    const bool activate = double_click ||
+                          mouse.type == TuiMouseEvent::kind::double_click;
+    hit.action_ = activate ? TuiMouseAction::nav_activate
+                           : TuiMouseAction::nav_select;
+    hit.value_ = index;
+    return hit;
+}
+
+TuiKeyResult tui_handle_mouse(const TuiMouseEvent& mouse) {
+    TuiShellState& s = shell();
+
+    // 1. 内容区鼠标优先交当前页：move/hover、press/double_click、wheel 均带内容区 bounds
+    //    页内消费即完成对应动作并同步焦点态，无需先切换焦点或按方向键
+    const TuiPageDef& page = current_page_def();
+    if (page.on_mouse_ && s.content_bounds_.contains(mouse.x, mouse.y)) {
+        const bool consumed = page.on_mouse_(mouse, s.ctx_, s.content_bounds_, true);
+        if (consumed) {
+            s.nav_hover_ = false;
+            s.nav_.set_hovered(false);
+            if (page.focusable_) {
+                s.focus_ = TuiFocusArea::page;
+            }
+            return TuiKeyResult::consumed;
+        }
+    }
+
+    const bool press = (mouse.type == TuiMouseEvent::kind::press ||
+                        mouse.type == TuiMouseEvent::kind::double_click);
+    bool double_click = false;
+    if (press) {
+        // 平台双击事件直接认，否则由双击守卫按时间与位置判定
+        double_click = s.double_click_.observe(mouse.x, mouse.y, now_ms()) ||
+                       mouse.type == TuiMouseEvent::kind::double_click;
+    }
+
+    const TuiNavGeometry nav = make_nav_geometry(s);
+    const TuiMouseHit hit =
+        tui_hit_test(mouse, s.nav_bounds_, nav, s.content_bounds_, double_click);
+    const TuiRect list = s.nav_.get_config().show_scrollbar
+                             ? TuiRect{nav.list_bounds_.x, nav.list_bounds_.y,
+                                       nav.list_bounds_.width - 1,
+                                       nav.list_bounds_.height}
+                             : nav.list_bounds_;
+
+    switch (hit.action_) {
+        case TuiMouseAction::nav_hover: {
+            s.nav_hover_ = true;
+            s.nav_.handle_mouse(mouse, list);
+            return TuiKeyResult::consumed;
+        }
+        case TuiMouseAction::nav_select:
+        case TuiMouseAction::nav_activate: {
+            s.nav_hover_ = true;
+            s.nav_.set_hovered(true);
+            s.page_ = tui_page_from_nav_index(hit.value_);
+            s.nav_.set_highlight(hit.value_);
+            s.focus_ = TuiFocusArea::nav;
+            // 双击激活：页可聚焦才把焦点送进页内容区，空骨架页保持导航焦点
+            if (hit.action_ == TuiMouseAction::nav_activate &&
+                current_page_def().focusable_) {
+                s.focus_ = TuiFocusArea::page;
+            }
+            return TuiKeyResult::consumed;
+        }
+        case TuiMouseAction::nav_wheel: {
+            // 滚轮折成鼠标键码页的语义键定方向，高亮移动与方向键同语义
+            const int wheel_key =
+                ui::terminal::terminal_ui_manager::mouse_key(mouse);
+            const int nav_key =
+                (wheel_key == ui::terminal::terminal_ui_manager::kMouseWheelUpKey)
+                    ? ui::terminal::list_view::KEY_UP
+                    : ui::terminal::list_view::KEY_DOWN;
+            s.nav_.handle_key(nav_key);
+            s.page_ = tui_page_from_nav_index(s.nav_.get_highlight());
+            s.focus_ = TuiFocusArea::nav;
+            return TuiKeyResult::consumed;
+        }
+        case TuiMouseAction::content_click:
+            // 页不可聚焦（空骨架）时点内容区不改任何状态
+            s.nav_hover_ = false;
+            s.nav_.set_hovered(false);
+            if (!current_page_def().focusable_) {
+                return TuiKeyResult::ignored;
+            }
+            s.focus_ = TuiFocusArea::page;
+            return TuiKeyResult::consumed;
+        case TuiMouseAction::content_mouse:
+        case TuiMouseAction::none:
+        default:
+            if (mouse.type == TuiMouseEvent::kind::move) {
+                s.nav_hover_ = false;
+                s.nav_.set_hovered(false);
+            }
+            return TuiKeyResult::ignored;
+    }
+}
+
+// ==================== 下载信息覆盖层（T5） ====================
+
+TuiOverlayState& tui_overlay_state() {
+    static TuiOverlayState state;
+    return state;
+}
+
+TuiOverlayAction tui_overlay_route_key(int key, bool open) {
+    // Ctrl+C 恒退出，永远不进覆盖层（主循环也先判退出再分发）
+    if (key == kCtrlCByte ||
+        key == ui::terminal::terminal_ui_manager::ctrl_key('C')) {
+        return TuiOverlayAction::ignore;
+    }
+    // Ctrl+D 是唯一开合键（覆盖层与页键位互不抢占：打开期间其余键全部消费）
+    if (key == ui::terminal::terminal_ui_manager::ctrl_key('D')) {
+        return open ? TuiOverlayAction::close : TuiOverlayAction::open;
+    }
+    if (!open) {
+        return TuiOverlayAction::ignore;
+    }
+    if (key == kEscapeKey) {
+        return TuiOverlayAction::close;
+    }
+    switch (key) {
+        case kKeyUp:
+            return TuiOverlayAction::scroll_up;
+        case kKeyDown:
+            return TuiOverlayAction::scroll_down;
+        case kKeyPageUp:
+            return TuiOverlayAction::scroll_page_up;
+        case kKeyPageDown:
+            return TuiOverlayAction::scroll_page_down;
+        case kKeyHome:
+            return TuiOverlayAction::to_top;
+        case kKeyEnd:
+            return TuiOverlayAction::to_bottom;
+        default:
+            return TuiOverlayAction::consume;
+    }
+}
+
+bool tui_overlay_should_poll(bool open, long long now, long long last_poll_ms) {
+    if (!open) {
+        return false;
+    }
+    if (last_poll_ms < 0) {
+        return true;
+    }
+    return now - last_poll_ms >= kTuiOverlayPollMs;
+}
+
+std::vector<std::string> tui_overlay_lines(const task_reply& reply, int width,
+                                            const std::string& status) {
+    std::vector<std::string> lines;
+    const int clip = (width > 0) ? width : 0;
+    auto push = [&lines, clip](const std::string& text) {
+        lines.push_back(ui::terminal::text_utils::truncate_utf8(text, clip));
+    };
+
+    // 运行中模型（task.md 第 2 章 LiveModelView）
+    push("运行中模型 " + std::to_string(reply.running_models.size()));
+    for (const live_model_view& model : reply.running_models) {
+        std::string line = "  " + (model.model.empty() ? std::string("?") : model.model);
+        line += "  " + (model.state.empty() ? std::string("-") : model.state);
+        if (model.port > 0) {
+            line += "  port " + std::to_string(model.port);
+        }
+        if (model.idle_seconds >= 0) {
+            line += "  idle " +
+                    std::to_string(static_cast<long long>(model.idle_seconds)) + "s";
+        }
+        push(line);
+    }
+
+    // 任务（state/kind/target + download 与 build 进度）
+    push("任务 " + std::to_string(reply.tasks.size()));
+    for (const task_view& view : reply.tasks) {
+        std::string line = "  [" + (view.state.empty() ? std::string("-") : view.state) +
+                           "] " +
+                           (view.kind.empty() ? std::string("?") : view.kind) + " " +
+                           view.target;
+        if (view.download.present) {
+            line += "  · " +
+                    (view.download.phase.empty() ? std::string("download")
+                                                 : view.download.phase);
+            const long long percent = download_percent(view.download);
+            if (percent >= 0) {
+                line += " " + std::to_string(percent) + "%";
+            }
+            if (view.download.files_total > 0) {
+                line += "  " + std::to_string(view.download.files_done) + "/" +
+                        std::to_string(view.download.files_total) + " files";
+            }
+            if (!view.download.current_file.empty()) {
+                line += "  " + view.download.current_file;
+            }
+        }
+        if (view.build.present) {
+            line += "  · build " +
+                    (view.build.phase.empty() ? std::string("-") : view.build.phase);
+            if (view.build.percent >= 0) {
+                line += " " + std::to_string(view.build.percent) + "%";
+            }
+            if (view.build.step_total > 0) {
+                line += "  " + std::to_string(view.build.step) + "/" +
+                        std::to_string(view.build.step_total);
+            }
+        }
+        push(line);
+        if ((view.state == "failed" || view.state == "canceled") && !view.error.empty()) {
+            push("    错误：" + view.error);
+        }
+    }
+    if (reply.tasks.empty()) {
+        push("  （暂无任务）");
+    }
+    if (!status.empty()) {
+        push("");
+        push("状态：" + status);
+    }
+    return lines;
+}
+
+TuiKeyResult tui_overlay_handle_key(int key) {
+    TuiOverlayState& state = tui_overlay_state();
+    switch (tui_overlay_route_key(key, state.open_)) {
+        case TuiOverlayAction::ignore:
+            return TuiKeyResult::ignored;
+        case TuiOverlayAction::open:
+            state.open_ = true;
+            state.scroll_ = 0;
+            state.line_count_ = 0;
+            // 打开即把上次轮询置为过期：下一帧立即轮询一次，此后按 10s 节流
+            state.last_poll_ms_ = now_ms() - kTuiOverlayPollMs;
+            state.status_.clear();
+            return TuiKeyResult::consumed;
+        case TuiOverlayAction::close:
+            state.open_ = false;  // 关闭即停轮询（should_poll 只在打开时放行）
+            return TuiKeyResult::consumed;
+        case TuiOverlayAction::scroll_up:
+            state.scroll_ -= 1;
+            break;
+        case TuiOverlayAction::scroll_down:
+            state.scroll_ += 1;
+            break;
+        case TuiOverlayAction::scroll_page_up:
+            state.scroll_ -= 10;
+            break;
+        case TuiOverlayAction::scroll_page_down:
+            state.scroll_ += 10;
+            break;
+        case TuiOverlayAction::to_top:
+            state.scroll_ = 0;
+            return TuiKeyResult::consumed;
+        case TuiOverlayAction::to_bottom:
+            state.scroll_ = state.line_count_;
+            return TuiKeyResult::consumed;
+        case TuiOverlayAction::consume:
+        default:
+            return TuiKeyResult::consumed;
+    }
+    // 行数未知（尚未绘制）时先按 0 上界钳，绘制时再按可视行数收紧
+    if (state.scroll_ < 0) {
+        state.scroll_ = 0;
+    }
+    if (state.line_count_ > 0 && state.scroll_ > state.line_count_) {
+        state.scroll_ = state.line_count_;
+    }
+    return TuiKeyResult::consumed;
+}
+
+void tui_overlay_draw(ui::terminal::canvas& cvs, int width, int height) {
+    TuiOverlayState& state = tui_overlay_state();
+    if (!state.open_) {
+        return;
+    }
+    if (width < 20 || height < 8) {
+        return;  // 过小终端不叠画（外壳的「终端过小」提示仍在）
+    }
+    const int panel_w = (std::min)(width - 4, 90);
+    const int panel_h = (std::min)(height - 4, 24);
+    const int x = (width - panel_w) / 2;
+    const int y = (height - panel_h) / 2;
+    const TuiRect panel{x, y, panel_w, panel_h};
+    // 覆盖层先以底屏色压暗整屏，再以面板背景色填实居中面板（含边框内整块）：
+    // 空白行与短行右侧不再透出底层五页画面（人工验收第 3 项）
+    cvs.draw_rect(0, 0, width, height, U' ', oc::fg, oc::bg,
+                  ui::terminal::fill_mode::filled);
+    cvs.draw_rect(panel, U' ', oc::fg, oc::input_bg,
+                  ui::terminal::fill_mode::filled);
+    ui::terminal::primitives::draw_titled_border(
+        cvs, panel, "下载信息（Ctrl+D / Esc 关闭 · 每 10s 轮询）",
+        ui::terminal::border_style::single, oc::border, oc::input_bg, oc::accent,
+        oc::input_bg);
+
+    const std::vector<std::string> lines =
+        tui_overlay_lines(state.reply_, panel_w - 2, state.status_);
+    state.line_count_ = static_cast<int>(lines.size());
+
+    const int visible = panel_h - 2;
+    const int max_scroll = (std::max)(0, state.line_count_ - visible);
+    if (state.scroll_ > max_scroll) {
+        state.scroll_ = max_scroll;
+    }
+    if (state.scroll_ < 0) {
+        state.scroll_ = 0;
+    }
+    const int inner_x = x + 1;
+    const int inner_y = y + 1;
+    const int inner_w = panel_w - 2;
+    for (int row = 0; row < visible; ++row) {
+        const int index = state.scroll_ + row;
+        if (index >= state.line_count_) {
+            break;
+        }
+        cvs.draw_text_bounded(inner_x, inner_y + row, inner_w, lines[index], oc::fg,
+                              oc::input_bg);
+    }
+}
+
 TuiPageId tui_current_page() {
     return shell().page_;
 }
@@ -458,6 +885,15 @@ void tui_shell_reset() {
     s.nav_bounds_ = TuiRect{};
     s.content_bounds_ = TuiRect{};
     s.ctx_ = TuiContext{};
+    s.double_click_.reset();
+    // 下载覆盖层一并复位：关闭即停轮询，快照与滚动清空
+    TuiOverlayState& overlay_state = tui_overlay_state();
+    overlay_state.open_ = false;
+    overlay_state.scroll_ = 0;
+    overlay_state.line_count_ = 0;
+    overlay_state.last_poll_ms_ = -1;
+    overlay_state.reply_ = task_reply{};
+    overlay_state.status_.clear();
     if (s.nav_.item_count() != static_cast<std::size_t>(kTuiPageCount)) {
         rebuild_nav_items();
     }

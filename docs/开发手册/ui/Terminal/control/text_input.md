@@ -124,6 +124,7 @@ text_input& operator=(text_input&&) = default;
 | `void clear()` | 清空文本，光标与滚动归零，触发 `on_change` |
 | `void set_cursor_position(size_t pos)` | 设置光标（码点下标），越界钳到文本长度 |
 | `size_t get_cursor_position() const` | 返回光标码点下标 |
+| `void set_hovered(bool h)` / `bool is_hovered() const` | 悬浮态读写（T10A）；悬浮时边框改用 `cursor_bg` 高亮 |
 
 ### 4.3 渲染与输入
 
@@ -134,7 +135,7 @@ text_input& operator=(text_input&&) = default;
 | `void handle_mouse(const terminal_mouse_event& m, int draw_x = 0, int draw_y = 0)` | 左键按下定位光标；右键按下粘贴剪贴板（仅 Win32） |
 | `text_input_result run(int screen_x = 0, int screen_y = 0)` | 进入输入循环，直到回车或 ESC |
 
-`handle_key` 的插入条件：`key` 在 `[32, 127)` 或 `[0x100, 0x110000)` 时按码点插入；其余值忽略。删除与光标移动按键见 3.3 节。
+`handle_key` 的插入条件：`key` 在 `[32, 127)` 或 `[0x100, 0x110000)` 时按码点插入；非文本键码先被排除，不按字符插入——排除条件为 `terminal_ui_manager::is_non_text_key`，同时覆盖 Ctrl 组合键码页（`kCtrlKeyBase` 起的 `0x20` 区间，即 `0x0200`-`0x021F`，含 `kPasteKey`）与鼠标语义码页（`kMouseKeyBase` 起，即 `0x0300`-`0x03FF`）。`kPasteKey` 已在更早分支消费为粘贴，其余被排除的键码按未知键返回 `false`。删除与光标移动按键见 3.3 节，Ctrl 编码规则见 [terminal_ui.md §3.4.1](../terminal_ui.md)，鼠标码页见 [terminal_ui.md §3.4.2](../terminal_ui.md)。
 
 `handle_mouse` 的 `draw_x`、`draw_y` 是局部画布在屏幕上的绘制原点，`run()` 内部调用时传入实际绘制位置。
 

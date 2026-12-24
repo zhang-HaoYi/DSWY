@@ -48,14 +48,14 @@ struct terminal_config {
 };
 
 /**
- * @brief 鼠标事件（Windows 控制台 MOUSE_EVENT 精简模型，坐标为字符格）
+ * @brief 鼠标事件（Windows 控制台 MOUSE_EVENT 与 VT 鼠标报文的统一模型，坐标为字符格）
  *
  * 注意：命名带 terminal_ 前缀以避免与 Win32 API 全局函数 mouse_event 冲突。
  */
 struct terminal_mouse_event {
     enum class kind : uint8_t { none, press, double_click, wheel, move };
     kind type = kind::none;      ///< 事件类型
-    uint8_t button = 0;          ///< 1=左键 2=右键 3=左右同按
+    uint8_t button = 0;          ///< 1=左键 2=右键 3=左右同按 4=中键（VT 鼠标报文通路）
     int x = 0;                   ///< 字符格列（屏幕坐标，0 起始）
     int y = 0;                   ///< 字符格行（屏幕坐标，0 起始）
     int wheel_delta = 0;         ///< 滚轮滚动量（>0 向上，<0 向下）
@@ -103,6 +103,7 @@ public:
     void shutdown() {
         if (initialized_) {
             disable_raw_mode();
+            disable_mouse_tracking();
             std::cout << ansi::reset;
             std::cout << ansi::cursor_show;
             initialized_ = false;
@@ -257,11 +258,100 @@ public:
 #endif
     }
 
+    // ---- VT 鼠标跟踪（优先 SGR 1006 扩展报文，兼容基础 1000/1002 组合） ----
+    // 进入原始模式 / 进入 TUI 时开启，退出时恢复；Windows 控制台另有原生
+    // MOUSE_EVENT 通路（enable_raw_mode 已开 ENABLE_MOUSE_INPUT），本序列让
+    // ConPTY 与 VT 终端这类宿主也产生鼠标报文。
+
+    /// 开启序列：1000 基本点击 + 1002 按钮事件跟踪 + 1006 SGR 扩展报文
+    static constexpr const char* kVtMouseEnableSeq =
+        "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+    /// 恢复序列：按开启的逆序关闭（1006 -> 1002 -> 1000）
+    static constexpr const char* kVtMouseDisableSeq =
+        "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+
+    /**
+     * @brief 开启 VT 鼠标跟踪（幂等）
+     * 向标准输出写开启序列并置状态；已开启时不再输出。
+     * @return 本次调用是否真正开启
+     */
+    bool enable_mouse_tracking() {
+        if (mouse_tracking_) return false;
+        std::cout << kVtMouseEnableSeq << std::flush;
+        mouse_tracking_ = true;
+        return true;
+    }
+
+    /**
+     * @brief 关闭 VT 鼠标跟踪并恢复终端（幂等）
+     * @return 本次调用是否真正关闭
+     */
+    bool disable_mouse_tracking() {
+        if (!mouse_tracking_) return false;
+        std::cout << kVtMouseDisableSeq << std::flush;
+        mouse_tracking_ = false;
+        return true;
+    }
+
+    /// 鼠标跟踪当前是否开启
+    [[nodiscard]] bool is_mouse_tracking_enabled() const { return mouse_tracking_; }
+
     /// 无按键
     static constexpr int KEY_NONE = -1;
 
-    /// Ctrl+V 粘贴键码（翻译层产出，文本输入框消费；新键码按 k 前缀命名，KEY_* 为历史键码家族）
-    static constexpr int kPasteKey = 0x16;
+    /// Ctrl 组合键码基址：Ctrl+字母键码 = kCtrlKeyBase | 控制字节（Ctrl+A..Z 即 0x0201..0x021A）。
+    /// 选址理由：ASCII 键码占 0-127（退格 8 / Tab 9 / 换行 10 / 回车 13 / ESC 27 / 可打印 32-126），
+    /// 特殊键页占 0x0100-0x0108，POSIX 侧 UTF-8 原始字节落在 0x80-0xBF，故另起 0x0200 页
+    static constexpr int kCtrlKeyBase = 0x0200;
+
+    /// Ctrl+V 粘贴键码（即 kCtrlKeyBase | 0x16，翻译层产出，文本输入框消费；
+    /// 新键码按 k 前缀命名，KEY_* 为历史键码家族）
+    static constexpr int kPasteKey = kCtrlKeyBase | 0x16;
+
+    /// Ctrl+字母键码：letter 传大写或小写均可，返回 kCtrlKeyBase | 控制字节（A..Z 为 1..26）；
+    /// 非字母返回 0
+    static constexpr int ctrl_key(char letter) {
+        const char upper = (letter >= 'a' && letter <= 'z')
+                               ? static_cast<char>(letter - 'a' + 'A')
+                               : letter;
+        return (upper >= 'A' && upper <= 'Z')
+                   ? (kCtrlKeyBase | (upper - 'A' + 1))
+                   : 0;
+    }
+
+    /// 鼠标语义码页基址（0x0300-0x03FF）：鼠标事件折进键码通道时使用。
+    /// 选址理由：Ctrl 键码页占 0x0200-0x021F（含 kPasteKey = 0x0216），特殊键页占
+    /// 0x0100-0x0108，0x0300 起与两者及 ASCII / UTF-8 字节域全部错开；该区间又落在
+    /// 控件的字符插入窗口（0x100 起）之内，因此必须由 is_mouse_key 参与非文本键判定，
+    /// 否则鼠标码会被 text_input / widgets 当字符插进文本
+    static constexpr int kMouseKeyBase = 0x0300;
+
+    /// 鼠标折键码：滚轮上滚 / 下滚（0x0301 / 0x0302），0x0303-0x03FF 保留
+    static constexpr int kMouseWheelUpKey = kMouseKeyBase | 0x01;
+    static constexpr int kMouseWheelDownKey = kMouseKeyBase | 0x02;
+
+    /// Ctrl 键码页判定（0x0200-0x021F，含 kPasteKey = 0x0216）
+    static constexpr bool is_ctrl_key(int key) {
+        return key >= kCtrlKeyBase && key < kCtrlKeyBase + 0x20;
+    }
+
+    /// 鼠标语义码页判定（0x0300-0x03FF）
+    static constexpr bool is_mouse_key(int key) {
+        return key >= kMouseKeyBase && key < kMouseKeyBase + 0x100;
+    }
+
+    /// 非文本键码判定：Ctrl 组合键与鼠标语义码都不是字符，
+    /// 文本输入控件插入字符前一律先用它排除
+    static constexpr bool is_non_text_key(int key) {
+        return is_ctrl_key(key) || is_mouse_key(key);
+    }
+
+    /// 鼠标事件折键：滚轮折成 kMouseWheelUpKey（wheel_delta >= 0 即上滚）或
+    /// kMouseWheelDownKey（wheel_delta < 0 即下滚）；点击与移动不折键，返回 0
+    static int mouse_key(const terminal_mouse_event& mouse) {
+        if (mouse.type != terminal_mouse_event::kind::wheel) return 0;
+        return (mouse.wheel_delta >= 0) ? kMouseWheelUpKey : kMouseWheelDownKey;
+    }
 
     /**
      * @brief 检查是否有按键输入
@@ -290,8 +380,15 @@ public:
         while (read_input_record_nowait(rec)) {
             input_event ev = translate_record(rec);
             // 无意义事件（鼠标移动、按键释放等）：继续读取下一条
-            if (ev.type != input_event::kind::none)
-                return ev;
+            if (ev.type == input_event::kind::none)
+                continue;
+            // ESC 起手：尝试把后续按键组装成 VT 鼠标报文（VT 输入已启用的宿主），
+            // 组装失败则原样返回 ESC 键，队列不动
+            if (ev.type == input_event::kind::key && ev.key == 27) {
+                input_event vt_event;
+                if (peek_vt_mouse(vt_event)) return vt_event;
+            }
+            return ev;
         }
 #endif
         return {};
@@ -330,7 +427,8 @@ public:
 
     /**
      * @brief 读取一个按键（阻塞）
-     * @return 按键对应的码点，特殊键用负值或转义序列
+     * @return 按键对应的码点；特殊键为 0x0100 起键码，Ctrl 组合键为 kCtrlKeyBase 起键码，
+     *         POSIX 侧 EOF 返回 KEY_NONE
      */
     int read_key() {
 #ifdef _WIN32
@@ -348,7 +446,8 @@ public:
             return 0;  // 句柄无效等异常：避免无限空转
         }
 #else
-        return std::cin.get();
+        // POSIX raw 模式下 Ctrl+字母即控制字节，经翻译层转成与 Windows 一致的键码
+        return translate_posix_byte(std::cin.get());
 #endif
     }
 
@@ -365,13 +464,59 @@ private:
         INPUT_RECORD rec;
         while (read_input_record_blocking(rec)) {
             input_event ev = translate_record(rec);
-            if (ev.type != input_event::kind::none)
-                return ev;
+            if (ev.type == input_event::kind::none)
+                continue;
+            // 与 poll_event_nowait 同口径：ESC 起手先尝试组装 VT 鼠标报文
+            if (ev.type == input_event::kind::key && ev.key == 27) {
+                input_event vt_event;
+                if (peek_vt_mouse(vt_event)) return vt_event;
+            }
+            return ev;
         }
 #else
         (void)0;
 #endif
         return {};
+    }
+
+    /**
+     * @brief 从输入队列前瞻组装 VT 鼠标报文（仅 Windows VT 输入已启用的宿主走到）
+     *
+     * 已读出的 ESC 键（键码 27）作首字节，向后前瞻至多 kVtMousePeekLimit 条记录；
+     * 组装成功则消费 ESC 之后的相应记录并把事件写入 out。
+     * @return true 表示 out 已就绪且记录已消费；false 表示不是鼠标报文或不完整，
+     *         队列保持原样（按下的按键记录不丢）
+     */
+    bool peek_vt_mouse(input_event& out) {
+#ifdef _WIN32
+        std::vector<int> codes;
+        codes.push_back(27);
+        INPUT_RECORD peek{};
+        for (int i = 0; i < kVtMousePeekLimit; ++i) {
+            DWORD read = 0;
+            if (!PeekConsoleInputW(h_stdin_, &peek, 1, &read) || read == 0) break;
+            if (peek.EventType != KEY_EVENT) break;  // 鼠标 / 尺寸记录：不越过它
+            if (!peek.Event.KeyEvent.bKeyDown) {     // 按键释放：读出丢弃
+                ReadConsoleInputW(h_stdin_, &peek, 1, &read);
+                continue;
+            }
+            codes.push_back(translate_key(peek.Event.KeyEvent.uChar.UnicodeChar,
+                                          peek.Event.KeyEvent.wVirtualScanCode,
+                                          peek.Event.KeyEvent.dwControlKeyState));
+        }
+        input_event decoded;
+        const int consumed = decode_vt_key_codes(codes, decoded);
+        if (consumed <= 0) return false;
+        for (int i = 1; i < consumed; ++i) {  // 吃掉 ESC 之后的 consumed-1 条记录
+            INPUT_RECORD drop{};
+            if (!read_input_record_nowait(drop)) break;
+        }
+        out = decoded;
+        return true;
+#else
+        (void)out;
+        return false;
+#endif
     }
 
     /**
@@ -469,8 +614,9 @@ private:
      * @param unicode_char 按键字符（uChar.UnicodeChar；uChar 为联合体，AsciiChar 即其
      *                      低字节，历史 ascii==0/0xE0 特殊键判定等价于本参数为 0）
      * @param scan_code 虚拟扫描码（无字符键按扫描码映射方向键等）
-     * @param control_state 控制键状态位（识别 Ctrl+V 粘贴键）
-     * @return 可打印字符返回其码点；特殊键返回 0x0100 起键码；其余返回 0
+     * @param control_state 控制键状态位（识别 Ctrl 组合键）
+     * @return 可打印字符返回其码点；特殊键返回 0x0100 起键码；Ctrl 组合键返回
+     *         kCtrlKeyBase | 控制字节；其余返回 0
      */
 public:
     static int translate_key(WCHAR unicode_char, WORD scan_code, DWORD control_state) {
@@ -489,10 +635,17 @@ public:
                 default: return 0;
             }
         }
-        // Ctrl+V：产出粘贴键码 kPasteKey，由文本输入框消费（剪贴板仅粘贴进输入框，不做复制）
-        if ((control_state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0
-            && unicode_char == 0x16)
-            return kPasteKey;
+        // Ctrl 组合键（Windows 控制台在 Ctrl 状态下给出控制字节 0x01-0x1A 或字母）：
+        // 统一编码为 kCtrlKeyBase | 控制字节，Ctrl+V 即 kPasteKey，由文本输入框消费
+        // （剪贴板仅粘贴进输入框，不做复制）。必须先于回车/退格/Tab 判断，
+        // 否则 Ctrl+M（13）、Ctrl+H（8）会被回车/退格语义吞掉
+        if ((control_state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0) {
+            if (unicode_char >= 1 && unicode_char <= 0x1A)
+                return kCtrlKeyBase | unicode_char;
+            if ((unicode_char >= L'a' && unicode_char <= L'z')
+                || (unicode_char >= L'A' && unicode_char <= L'Z'))
+                return kCtrlKeyBase | (unicode_char & 0x1F);
+        }
         if (unicode_char == L'\r' || unicode_char == L'\b' || unicode_char == L'\t'
             || unicode_char == L'\n')
             return unicode_char;
@@ -505,7 +658,142 @@ public:
         return 0;
     }
 
+    /**
+     * @brief POSIX raw 模式字节翻译为键码（纯函数，平台无关，供单元测试直接验证）
+     *
+     * POSIX 没有控制键状态位，Ctrl+字母在 raw 模式下直接以控制字节 0x01-0x1A 到达；
+     * 其中 0x08/0x09/0x0A/0x0D 已被退格/Tab/换行/回车占用，单字节无法与 Ctrl+H/I/J/M
+     * 区分，保留既有键码（与 Windows 侧的差异见开发手册）。
+     * @param raw_byte 读到的字节；负值表示 EOF 或无输入
+     * @return Ctrl 组合键码、既有 ASCII 键码、KEY_NONE（负值输入）或 0
+     */
+    static int translate_posix_byte(int raw_byte) {
+        if (raw_byte < 0) return KEY_NONE;
+        if (raw_byte >= 1 && raw_byte <= 0x1A) {
+            // 已占用的控制字节保持原语义，不产出 Ctrl 键码
+            if (raw_byte == 8 || raw_byte == 9 || raw_byte == 10 || raw_byte == 13)
+                return raw_byte;
+            return kCtrlKeyBase | raw_byte;
+        }
+        if (raw_byte == 0) return 0;
+        if (raw_byte == 27) return raw_byte;
+        if (raw_byte >= 32) return raw_byte;  // 可打印字符与 UTF-8 原始字节原样放行
+        return 0;                             // 0x1C-0x1F 等未定义控制字符：按未知键返回 0
+    }
+
+    /**
+     * @brief VT 鼠标报文解码为统一输入事件（纯函数）
+     *
+     * 支持两类报文：
+     * - SGR 扩展报文（1006）：ESC [ < b ; x ; y M，M 为按下、m 为释放，坐标 1 基
+     * - 基础报文（1000/1002）：ESC [ M Cb Cx Cy，各字节为码值 + 32，坐标 1 基
+     * 产出坐标已转 0 基字符格；按钮释放等对 UI 无意义的事件 type 保持 none，
+     * 但返回值仍给出消费字节数，调用方据此跳过整条报文。
+     * @param bytes 待解析字节，可只含报文前缀
+     * @param out 产出的统一输入事件（type 为 mouse 或 none）
+     * @return 大于 0 为本次消费的字节数；0 为报文不完整需更多字节；
+     *         -1 为前缀不是鼠标报文
+     */
+    static int decode_vt_event(std::string_view bytes, input_event& out) {
+        out = input_event{};
+        if (bytes.size() < 2 || bytes[0] != '\x1b' || bytes[1] != '[') return -1;
+        if (bytes.size() == 2) return 0;  // 只有 ESC [ 前缀，尚无法判定报文类型
+
+        if (bytes[2] == '<') {
+            int fields[3] = {0, 0, 0};
+            int field_index = 0;
+            bool has_digit = false;
+            for (std::size_t i = 3; i < bytes.size(); ++i) {
+                const char c = bytes[i];
+                if (c >= '0' && c <= '9') {
+                    if (field_index > 2) return -1;
+                    fields[field_index] = fields[field_index] * 10 + (c - '0');
+                    if (fields[field_index] > 99999) return -1;  // 防溢出
+                    has_digit = true;
+                } else if (c == ';') {
+                    if (!has_digit || field_index >= 2) return -1;
+                    has_digit = false;
+                    ++field_index;
+                } else if (c == 'M' || c == 'm') {
+                    if (field_index != 2 || !has_digit) return -1;
+                    fill_vt_mouse(fields[0], fields[1], fields[2], c == 'm', out);
+                    return static_cast<int>(i + 1);
+                } else {
+                    return -1;
+                }
+            }
+            return 0;  // 报文尚未结束
+        }
+
+        if (bytes[2] == 'M') {
+            if (bytes.size() < 6) return 0;
+            const int button = static_cast<unsigned char>(bytes[3]) - 32;
+            const int x = static_cast<unsigned char>(bytes[4]) - 32;
+            const int y = static_cast<unsigned char>(bytes[5]) - 32;
+            if (button < 0 || x < 1 || y < 1) return -1;
+            const bool release = ((button & 0x03) == 0x03);
+            fill_vt_mouse(button, x, y, release, out);
+            return 6;
+        }
+        return -1;  // 其他 CSI（方向键等）不是鼠标报文
+    }
+
+    /**
+     * @brief 按键序列组装 VT 鼠标报文（纯函数）
+     *
+     * VT 输入已启用的宿主把报文按按键送达（ESC、[、<、数字、;、M 各一个键），
+     * 先把键码还原成字节再交给 decode_vt_event；键码必须是单字节（0-255）。
+     * @param codes 依次到达的键码（首个应为 ESC）
+     * @param out 产出的统一输入事件
+     * @return 大于 0 为消费的键数（每键 1 字节，与字节数一致）；
+     *         0 为不完整；-1 为不是鼠标报文
+     */
+    static int decode_vt_key_codes(const std::vector<int>& codes, input_event& out) {
+        out = input_event{};
+        std::string bytes;
+        bytes.reserve(codes.size());
+        for (int code : codes) {
+            if (code < 0 || code > 0xFF) return -1;
+            bytes.push_back(static_cast<char>(code));
+        }
+        return decode_vt_event(bytes, out);
+    }
+
 private:
+    /// 报文字段写入统一输入事件（入参坐标 1 基、产出坐标 0 基）
+    static void fill_vt_mouse(int button_code, int x, int y, bool release,
+                              input_event& out) {
+        terminal_mouse_event& mouse = out.mouse;
+        mouse.x = x - 1;
+        mouse.y = y - 1;
+        if ((button_code & 0x40) != 0) {  // 滚轮：64 上滚、65 下滚
+            if (release) return;
+            mouse.type = terminal_mouse_event::kind::wheel;
+            mouse.button = 0;
+            mouse.wheel_delta = ((button_code & 0x01) != 0) ? -120 : 120;
+            out.type = input_event::kind::mouse;
+            return;
+        }
+        const int code = button_code & 0x03;
+        if (release || code == 0x03) return;  // 按钮释放：对 UI 无意义，保持 none
+        mouse.type = ((button_code & 0x20) != 0)
+                         ? terminal_mouse_event::kind::move
+                         : terminal_mouse_event::kind::press;
+        mouse.button = vt_button_from_code(code);
+        mouse.wheel_delta = 0;
+        out.type = input_event::kind::mouse;
+    }
+
+    /// 报文按钮码转按钮号：0 左 -> 1、1 中 -> 4、2 右 -> 2（3 为释放态，不产出）
+    static uint8_t vt_button_from_code(int code) {
+        switch (code) {
+            case 0: return 1;
+            case 1: return 4;
+            case 2: return 2;
+            default: return 0;
+        }
+    }
+
     terminal_ui_manager() = default;
     ~terminal_ui_manager() { shutdown(); }
     terminal_ui_manager(const terminal_ui_manager&) = delete;
@@ -516,6 +804,10 @@ private:
     int terminal_width_ = 80;
     int terminal_height_ = 24;
     std::optional<terminal_mouse_event> pending_mouse_;  // 最近一次暂存的鼠标事件
+    bool mouse_tracking_ = false;  // VT 鼠标跟踪是否开启（配对 enable/disable）
+
+    /// VT 鼠标报文按键前瞻上限（防单次前瞻吃掉过多记录）
+    static constexpr int kVtMousePeekLimit = 16;
 
 #ifdef _WIN32
     HANDLE h_stdin_ = INVALID_HANDLE_VALUE;

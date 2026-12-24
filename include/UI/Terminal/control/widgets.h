@@ -28,6 +28,7 @@
 #include <vector>
 #include <functional>
 #include <algorithm>
+#include <cmath>
 
 namespace ui {
 namespace terminal {
@@ -118,6 +119,9 @@ public:
 
         terminal_color fg = get_text_color().mode() != color_mode::default_mode ? get_text_color() : pal.fg;
         terminal_color bg = get_background_color().mode() != color_mode::default_mode ? get_background_color() : pal.accent;
+        if (is_hovered() && is_enabled()) {
+            bg = pal.accent;
+        }
         if (!is_enabled()) {
             fg = pal.dim;
             bg = pal.input_bg;
@@ -138,6 +142,22 @@ public:
         if (key_code == key::enter || key_code == key::space) {
             trigger();
             return true;
+        }
+        return false;
+    }
+
+    bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override {
+        if (!is_enabled() || !is_visible() || !bounds.contains(m.x, m.y)) {
+            set_hovered(false);
+            return false;
+        }
+        if (m.type == terminal_mouse_event::kind::move) {
+            set_hovered(true);
+            return true;
+        }
+        if (m.type == terminal_mouse_event::kind::press ||
+            m.type == terminal_mouse_event::kind::double_click) {
+            if (m.button == 1) { trigger(); return true; }
         }
         return false;
     }
@@ -182,7 +202,7 @@ public:
         if (b.is_empty()) return;
 
         terminal_color fg = pal.fg;
-        terminal_color bg = pal.bg;
+        terminal_color bg = is_hovered() && is_enabled() ? pal.input_bg : pal.bg;
         if (!is_enabled()) fg = pal.dim;
 
         // 勾选动画：check_tween_ 0->1，>0.5 视为勾选完成
@@ -190,12 +210,13 @@ public:
         char32_t box = draw_checked ? U'☑' : U'☐';
         int x = b.x;
         int y = b.y + b.height / 2;
-        cvs.set_cell(x, y, cell{box, is_focused() ? pal.accent : fg, bg});
+        const bool accent = is_focused() || is_hovered();
+        cvs.set_cell(x, y, cell{box, accent ? pal.accent : fg, bg});
 
         std::string label = " " + get_text();
         int max_w = b.width - 2;
         cvs.draw_text_bounded(x + 2, y, max_w, label,
-                              is_focused() ? pal.accent : fg, bg);
+                              accent ? pal.accent : fg, bg);
     }
 
     bool is_focusable() const override { return true; }
@@ -203,6 +224,23 @@ public:
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;
         if (key_code == key::enter || key_code == key::space) {
+            toggle();
+            return true;
+        }
+        return false;
+    }
+
+    bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override {
+        if (!is_enabled() || !is_visible() || !bounds.contains(m.x, m.y)) {
+            set_hovered(false);
+            return false;
+        }
+        if (m.type == terminal_mouse_event::kind::move) {
+            set_hovered(true);
+            return true;
+        }
+        if ((m.type == terminal_mouse_event::kind::press ||
+             m.type == terminal_mouse_event::kind::double_click) && m.button == 1) {
             toggle();
             return true;
         }
@@ -315,7 +353,7 @@ public:
 
         // 滑块
         cvs.set_cell(thumb_x, track_y,
-                     cell{is_focused() ? U'█' : U'●', pal.accent, pal.bg});
+                     cell{(is_focused() || is_hovered()) ? U'█' : U'●', pal.accent, pal.bg});
 
         // 数值文本
         std::string text = std::to_string(static_cast<int>(display_value_));
@@ -331,6 +369,41 @@ public:
         if (key_code == key::right) { set_value(value_ + delta); return true; }
         if (key_code == key::home)  { set_value(min_); return true; }
         if (key_code == key::end_)  { set_value(max_); return true; }
+        if (key_code == terminal_ui_manager::kMouseWheelUpKey) {
+            set_value(value_ + step_);
+            return true;
+        }
+        if (key_code == terminal_ui_manager::kMouseWheelDownKey) {
+            set_value(value_ - step_);
+            return true;
+        }
+        return false;
+    }
+
+    bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override {
+        if (!is_enabled() || !is_visible() || !bounds.contains(m.x, m.y)) {
+            set_hovered(false);
+            return false;
+        }
+        if (m.type == terminal_mouse_event::kind::move) {
+            set_hovered(true);
+            return true;
+        }
+        if (m.type == terminal_mouse_event::kind::wheel) {
+            set_value(value_ + ((m.wheel_delta >= 0) ? step_ : -step_));
+            return true;
+        }
+        if ((m.type == terminal_mouse_event::kind::press ||
+             m.type == terminal_mouse_event::kind::double_click) && m.button == 1 &&
+            bounds.width > 0) {
+            const float t = std::clamp(static_cast<float>(m.x - bounds.x) /
+                                           static_cast<float>(bounds.width),
+                                       0.0f, 1.0f);
+            const float raw = min_ + t * (max_ - min_);
+            const float snapped = min_ + std::round((raw - min_) / step_) * step_;
+            set_value(snapped);
+            return true;
+        }
         return false;
     }
 
@@ -386,7 +459,8 @@ public:
         if (b.is_empty()) return;
 
         // 主体：当前选项 + 下拉箭头
-        terminal_color fg = pal.fg, bg = pal.input_bg;
+        terminal_color fg = pal.fg, bg = is_hovered() && is_enabled() ? pal.accent : pal.input_bg;
+        if (is_hovered() && is_enabled()) fg = pal.bg;
         if (!is_enabled()) { fg = pal.dim; }
         for (int y = b.y; y < b.y + b.height; ++y)
             for (int x = b.x; x < b.x + b.width; ++x)
@@ -442,6 +516,30 @@ public:
         }
         if (key_code == key::esc) { set_open(false); return true; }
         return false;
+    }
+
+    bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override {
+        if (!is_enabled() || !is_visible()) {
+            set_hovered(false);
+            return false;
+        }
+        if (m.type == terminal_mouse_event::kind::move) {
+            set_hovered(bounds.contains(m.x, m.y));
+            return is_hovered();
+        }
+        if (m.type != terminal_mouse_event::kind::press || m.button != 1) return false;
+        const int list_y = bounds.y + bounds.height;
+        // 展开态点击选项行（列表宽取 max(bounds.width, 20)，与 render 一致）
+        const int list_w = (std::max)(bounds.width, 20);
+        if (open_ && m.y >= list_y && m.y < list_y + static_cast<int>(options_.size()) &&
+            m.x >= bounds.x && m.x < bounds.x + list_w) {
+            set_selected_index(m.y - list_y);
+            set_open(false);
+            return true;
+        }
+        if (!bounds.contains(m.x, m.y)) return false;
+        set_open(!open_);
+        return true;
     }
 
 private:
@@ -520,11 +618,15 @@ public:
         if (b.is_empty()) return;
 
         terminal_color fg = pal.fg, bg = pal.input_bg;
+        if (is_hovered() && is_enabled()) fg = pal.accent;
         if (!is_enabled()) fg = pal.dim;
 
         for (int y = b.y; y < b.y + b.height; ++y)
             for (int x = b.x; x < b.x + b.width; ++x)
                 cvs.set_cell(x, y, cell{U' ', fg, bg});
+        if (is_hovered() && is_enabled()) {
+            cvs.draw_border(b, border_style::single, pal.accent, bg);
+        }
 
         // 光标同步
         if (cursor_ > value_.size()) cursor_ = value_.size();
@@ -571,14 +673,48 @@ public:
             if (on_submit_) on_submit_(value_);
             return true;
         }
-        // 可打印字符（ASCII 与 Unicode）
-        if ((key_code >= 32 && key_code < 127) || (key_code >= 0x100 && key_code < 0x110000)) {
+        // 可打印字符（ASCII 与 Unicode）；Ctrl 组合键码（0x0200-0x021F）与
+        // 鼠标语义码（0x0300-0x03FF）都不是字符，先排除再判断，
+        // 否则 Ctrl+A 或鼠标折键会被当字符插进文本
+        const bool is_non_text = terminal_ui_manager::is_non_text_key(key_code);
+        if (!is_non_text
+            && ((key_code >= 32 && key_code < 127)
+                || (key_code >= 0x100 && key_code < 0x110000))) {
             value_.insert(cursor_, 1, static_cast<char32_t>(key_code));
             ++cursor_;
             notify_change();
             return true;
         }
         return false;
+    }
+
+    /// @brief 点击定位光标（bounds 为绝对坐标）；move 驱动悬浮态
+    bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override {
+        if (!is_enabled() || !is_visible() || !bounds.contains(m.x, m.y)) {
+            set_hovered(false);
+            return false;
+        }
+        if (m.type == terminal_mouse_event::kind::move) {
+            set_hovered(true);
+            return true;
+        }
+        if ((m.type != terminal_mouse_event::kind::press &&
+             m.type != terminal_mouse_event::kind::double_click) || m.button != 1) {
+            return false;
+        }
+        const int rel_x = m.x - (bounds.x + 1) + scroll_;
+        size_t pos = 0;
+        size_t i = 0;
+        int w = 0;
+        while (i < value_.size()) {
+            const char32_t cp = text_utils::decode_utf8(value_, i);
+            const int cw = text_utils::char_width(cp);
+            if (w + cw > rel_x) break;
+            w += cw;
+            pos = i;
+        }
+        cursor_ = pos;
+        return true;
     }
 
 private:
@@ -624,6 +760,19 @@ public:
     bool handle_key(int key_code) override {
         if (!is_enabled()) return false;
         return inner_.handle_key(key_code);
+    }
+
+    bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override {
+        if (!is_enabled() || !is_visible()) {
+            set_hovered(false);
+            inner_.set_hovered(false);
+            return false;
+        }
+        const rect b = get_bounds();
+        const bool inside = b.contains(m.x, m.y);
+        set_hovered(inside && m.type == terminal_mouse_event::kind::move);
+        (void)bounds;
+        return inner_.handle_mouse(m, b);
     }
 
 private:

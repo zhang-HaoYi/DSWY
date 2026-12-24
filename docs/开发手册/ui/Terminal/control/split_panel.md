@@ -87,7 +87,8 @@ void set_splitter_color(terminal_color c);
 
 void update(int delta_ms) override;     // 基类动画 + 两个子面板 update
 void render(canvas& cvs) override;
-bool handle_mouse(int x, int y, bool pressed);   // 本控件自有接口，非虚
+bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override;  // 统一虚入口
+bool handle_mouse(int x, int y, bool pressed);   // 旧三参数非虚接口，保留兼容
 ```
 
 分区计算（`calculate_rects`，与实现一致）：
@@ -99,7 +100,7 @@ bool handle_mouse(int x, int y, bool pressed);   // 本控件自有接口，非�
 
 其中 `split_x = b.x + (int)(b.width * ratio)`，`split_y` 同理。
 
-`handle_mouse` 返回值（与实现一致）：
+统一虚入口 `handle_mouse(m, bounds)` 先判启用/可见与绝对 `bounds.contains(m.x, m.y)`（`rect::contains` 半开区间）：未命中清悬浮态并返回 `false`；move 命中置 `set_hovered(true)`。随后按传入 `bounds` 二分：命中分割条或处于拖拽中 → 交旧三参数接口；否则按子面板矩形转发给 `first_->handle_mouse(m, first_rect)` 或 `second_->handle_mouse(m, second_rect)`（子面板收到的是自己的分区矩形，不是父矩形）。旧三参数 `handle_mouse(int, int, bool)` 非虚，保留兼容，返回值（与实现一致）：
 
 | 输入 | 行为 | 返回 |
 |---|---|---|

@@ -3,9 +3,40 @@
 本文档记录 My_lib 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
-**更新日期**: 2026-12-22（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
+**更新日期**: 2026-12-24（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+
+## [Unreleased] - 2026-12-24（灵枢专项 TUI 构造与模型参数分目录：T1–T9 + T8 最终质量轮 + T10 人工验收七项修复）
+
+> 方案 `docs/compose/plans/2026-12-22-2026-12-22-灵枢专项TUI构造与模型参数分目录.md`（C1–C10；路线 1 串行 T1→T8，T9 人工验收增补，T10 七项修复与最终质量轮全部通过）。权威检查点：[T8 最终质量轮](docs/compose/checkpoints/s-a1cb615e76/s-ef1f6816eb__T8-final-quality-round-质量轮.md)、[T10 人工验收](docs/compose/checkpoints/s-a1cb615e76/s-ef1f6816eb__T10-manual-acceptance-质量轮.md)、T10 最终质量轮 `C:\Users\QQ302\AppData\Local\Temp\dsh-checkpoints\s-31085c01b8\T10-t10-final-quality-round-质量轮.md` 与 T10A/B/C 修复审查轮；完整流水见载体 `docs/compose/checkpoints/s-a1cb615e76/`（32 项）。版本未升号（仍 1.14.35）。用户裁定原话：「完整的，但注意，本期不引入window ui构型。」；「不要全量构建，只构建你更改过的测试内容」；「如果分栏界面为项目自行编写，走反哺路径反哺进库。」人工验收七项原话（2026-12-23 22:58）：1「鼠标反哺的不够，库内其他空间鼠标能响应悬浮等状态，当前不够。」；2「焦点导航做的不太好且多分栏构型的子界面无法响应鼠标，输入框（这是由搜索测得）无法响应删除键，详情页无法响应鼠标滚轮滑动（emm，需要很麻烦的切换焦点到那里，响应上下键），但我记得库内有现成的输入框控件等等，反哺路径，优化库内的控件，使其能够组合进多分栏构型中（我怀疑这些是你手写的）」；3「ctrl+d键显示正常但背景为空白，建议显示的时候填充一下背景」；4「当前能响应鼠标点击的只有导航栏，其他的无法响应」；5「对话界面，有些问题，后续在说」；6「设置界面，在现有的基础上，扩充一下吧，靠齐lmstudio的格式（ui参考里有截图）」；7「模型下载处，应该提供一下 这个发布者发布的模型的其他量化变体，比如，一个仓库里含有q4，全量等」。本条目为本次变更唯一详载源；用户并行改动路径（根 CMakeLists.txt、cmake/Platform.cmake、src/rhi、include/AI 等）未触碰。
+
+### ✨ Added
+- **feat(examples/灵枢) · T1 模型参数分目录**：运行参数与预算键（11 键）迁至 `config/model/<owner>/<name>/params.json`（两级 <owner>/<name>、裸名单级，同目录持久存 README.md），全局键留 `config.json` 旧值继续生效、旧模型参数不迁移；缺目录读内置默认，`--set model=` 写侧自动建目录写默认再合并；新增 `test_lingshu_model_config`。
+- **feat(ui::terminal) · T2 Ctrl 键码扩展**：`translate_key` 支持 Ctrl 组合键（码页 `0x0200-0x021F`，`is_non_text_key` 排除文本输入误插）；`test_terminal_ctrl_keys` 与 [Terminal 手册](docs/开发手册/ui/Terminal/README.md) 同轮同步。
+- **feat(examples/灵枢) · T3–T7 五页终端 TUI**：`--TUI`/`--tui` 登记并复用探活→拉起→就绪→进 TUI（失败退 3）；五页（对话/模型服务/模型库/模型搜索/设置）真实接后端；搜索页复用 `search_cached`（命中 0 网络）并用 `markdown_renderer` 渲染魔搭 README 双级缓存，llama 分支无 readme；Ctrl+D 下载信息覆盖层（10s 轮询 GET /api/task、关闭即停）；设置页与 Library 页复用 `--set` 校验；`test_lingshu_tui`/`_tui_pages`/`_model_search`/`_tui_settings`/`_tui_server_chat` 齐备。
+- **feat(ui::terminal) · T9 鼠标与分栏反哺**：按用户反哺裁定将 VT 鼠标跟踪（SGR 1006/1000/1002）、分栏比例钳制与矩形二分、统一虚 `handle_mouse(mouse,bounds)`/hover 与滚轮反哺进库（旧三参数非虚接口保留兼容），项目侧薄包装委托库件；`test_terminal_mouse`/`_layout`/`_control_mouse` 与 [Terminal 控制手册](docs/开发手册/ui/Terminal/control/mixin/event_handler.md) 同轮同步。
+- **feat(examples/灵枢) · T10A/B/C 人工验收修复**：五页内容区鼠标直投与 Tab 三面板/分区焦点循环、搜索页退格/Delete 与详情列滚轮隔离、导航 hover；Ctrl+D 覆盖层整屏压暗 + `oc::input_bg` 填实面板；设置页靠齐 LM Studio 11 键三组折叠/只读采样占位；模型详情 Download Options 展示同仓库量化变体（Q4_K_M/Q4/Q8/F16/全量）与 `variants` 命令/安装变体收窄；新增 `test_terminal_control_mouse`、`test_lingshu_tui_settings` 4 例扩展、`test_lingshu_variants` 13/13；[灵枢 TUI 手册](docs/开发手册/examples/灵枢/tui.md) 与 [config.md](docs/开发手册/examples/灵枢/config.md) 同轮同步。
+
+### 🔧 Changed
+- **docs(examples/灵枢) · 交付入口同步**：[examples/灵枢/README.md](examples/灵枢/README.md) 按实际 CMake 目标补齐单测清单与鼠标交付描述；根 README 灵枢章节与本条目同步；`examples/灵枢/ui参考/` 9 PNG 未动。
+
+### ✅ Fixed
+- **fix(ui::terminal) · T10A Q1/Q3**：`widget.h` 按子控件绝对 `get_bounds()` 逆序分发、消费即停、move 前 `clear_children_hover()` 与移出父区递归清 hover；详情列 wheel 仅命中 `detail_readme_rect`；`test_terminal_control_mouse` 8/8（含 3 个 Q1 修复用例）。
+- **fix(examples/灵枢) · T10B Q1 / T10C P1-1/P1-2/P2-1/P2-2**：覆盖层面板背景填充；变体失败原因状态行优先级、不存在变体 0 次 resolve 进度、Tab 页内循环与低高度 README 至少 3 行；`test_lingshu_tui_pages` 24/24、`test_lingshu_tui_settings` 17/17、`test_lingshu_variants` 13/13。
+
+### 📊 验证
+- 构建（用户裁定原话「不要全量构建，只构建你更改过的测试内容」）：定向构建 `ling_shu`、`test_ling_shu` 及本任务 UI/灵枢测试目标 Debug exit 0；`LINGSHU_BUILD_UI=ON` 全量独立树未建，由 `test_lingshu_noui_gate_on`（`LINGSHU_BUILD_UI` 编译定义）与 `test_lingshu_noui_gate_off` 门禁代替。
+- 验收：灵枢定向 ctest 31/31（17.47s，T10 最终质量轮独立复跑）；`test_terminal_control_mouse` 8/8、`test_lingshu_tui_pages` 24/24、`test_lingshu_tui_settings` 17/17、`test_lingshu_model_search` 21/21、`test_lingshu_variants` 13/13、`test_lingshu_task_api` 12/12；T10A 9 项定向 ctest 9/9；C1–C10 逐条通过；STANDARDS §7 十项逐项核对；5 本灵枢手册 202 条相对链接零死链（Terminal 分册 7 条 ../../ 历史错层链接与 2 条代码示例伪链接为 HEAD 既有）。
+- 边界：`examples/灵枢/src/ui` 仅 include `UI/Terminal/**` 与项目自有头，无 Window/declarative/`window::`；未 git add/commit，未触碰用户并行路径。
+
+### 📌 挂账 / 注意
+- **对话界面问题（用户原话第 5 项「对话界面，有些问题，后续在说」）**：待用户补充具体现象后再评估，本任务未改 Chat 业务行为，不得自行发挥。
+- 真机控制台鼠标/视觉与真实魔搭网络人工验收待用户在真机按 `tui.md` §9.2 等四张清单与 `examples/灵枢/ui参考/` 9 PNG 确认；VT 鼠标在 ssh/ConPTY 宿主下未实测。
+- `test_terminal_list_view` 历史 LNK2019（2026-08-22 未链 ui_terminal 的 ansi_optimizer，git blame 核实在册）；10 条额外手册历史死链（Terminal 分册 ../../ 历史错层、代码示例伪链接与既有 widgets.md 等，HEAD 既有、新增 0）；POSIX `enable_raw_mode` 恒 false 输入退化；覆盖层 10s 轮询最坏卡帧约 5s；`test_lingshu_task_api.rolling_retention` 既有 a/b 完成顺序竞态偶发 30/31；量化标签与变体清单缓存无过期/失效入口。
+- 范围偏差：未建 `LINGSHU_BUILD_UI=ON` 全量独立树、未跑全仓全量 ctest（用户裁定「不要全量构建，只构建你更改过的测试内容」）。
+
+---
 
 ## [Unreleased] - 2026-12-22（灵枢 task 接口与 llama 多后端安装增强：T1–T6 实现与逐轮质量门）
 

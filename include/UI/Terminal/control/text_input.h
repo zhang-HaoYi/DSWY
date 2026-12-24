@@ -90,6 +90,9 @@ public:
         if (config_.on_change) config_.on_change(get_text());
     }
 
+    void set_hovered(bool h) { hovered_ = h; }
+    bool is_hovered() const { return hovered_; }
+
     void set_cursor_position(size_t pos) {
         cursor_pos_ = std::min(pos, text_.size());
         adjust_scroll();
@@ -125,8 +128,12 @@ public:
             return false;
         }
 
-        // ASCII 可打印字符和 Unicode 字符
-        if ((key >= 32 && key < 127) || (key >= 0x100 && key < 0x110000))
+        // ASCII 可打印字符和 Unicode 字符；Ctrl 组合键码（0x0200-0x021F，含
+        // kPasteKey）与鼠标语义码（0x0300-0x03FF）都不是字符，先排除再判断，
+        // 否则 Ctrl+A 或鼠标折键会被当字符插进文本
+        const bool is_non_text = terminal_ui_manager::is_non_text_key(key);
+        if (!is_non_text
+            && ((key >= 32 && key < 127) || (key >= 0x100 && key < 0x110000)))
             insert_char(static_cast<char32_t>(key));
         return false;
     }
@@ -284,6 +291,7 @@ private:
     size_t cursor_pos_ = 0;
     int scroll_offset_ = 0;
     bool cursor_visible_ = true;
+    bool hovered_ = false;
 
     text_input_result fallback_run() {
         text_input_result result;
@@ -319,12 +327,13 @@ private:
         int ox = local ? area_.x : 0;
         int oy = local ? area_.y : 0;
 
+        const terminal_color border_fg = hovered_ ? config_.cursor_bg : config_.border_fg;
         if (config_.show_border) {
             if (local)
                 cvs.draw_border(0, 0, area_.width, area_.height,
-                                config_.border, config_.border_fg, config_.background);
+                                config_.border, border_fg, config_.background);
             else
-                cvs.draw_border(area_, config_.border, config_.border_fg, config_.background);
+                cvs.draw_border(area_, config_.border, border_fg, config_.background);
         }
 
         rect content_area = get_content_area();

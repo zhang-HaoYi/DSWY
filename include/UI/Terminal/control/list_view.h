@@ -51,6 +51,8 @@ struct list_view_config {
     terminal_color selected_bg = colors::opencode::accent;
     terminal_color disabled_fg = colors::opencode::dim;
     terminal_color highlight_fg = colors::opencode::accent;
+    terminal_color hover_fg = colors::opencode::bg;
+    terminal_color hover_bg = colors::opencode::input_bg;
     terminal_color scrollbar_fg = colors::opencode::dim;
 };
 
@@ -215,6 +217,65 @@ public:
 
     int get_highlight() const { return highlight_index_; }
 
+    // ---- 悬浮态与鼠标交互 ----
+
+    void set_hovered(bool hovered) {
+        hovered_ = hovered;
+        if (!hovered) hovered_index_ = -1;
+    }
+    bool is_hovered() const { return hovered_; }
+    int hovered_index() const { return hovered_index_; }
+
+    /// @brief 屏幕字符格坐标 -> 项下标（考虑滚动偏移与滚动条；不在列表内返回 -1）
+    int item_index_at(int mx, int my, const rect& area) const {
+        if (area.is_empty() || config_.item_height <= 0 || items_.empty()) return -1;
+        if (mx < area.x || mx >= area.x + area.width ||
+            my < area.y || my >= area.y + area.height) return -1;
+        const int sb = config_.show_scrollbar ? 1 : 0;
+        if (mx >= area.x + area.width - sb) return -1;
+        const int row = (my - area.y) / config_.item_height;
+        const int idx = scroll_offset_ + row;
+        if (idx < 0 || idx >= static_cast<int>(items_.size())) return -1;
+        return idx;
+    }
+
+    /**
+     * @brief 鼠标事件：悬浮高亮、左键选中激活、滚轮滚动
+     * @param m 屏幕字符格鼠标事件
+     * @param area 列表渲染矩形（绝对坐标）
+     * @return true 表示消费了该事件；点击禁用项消费但不改变选中
+     */
+    bool handle_mouse(const terminal_mouse_event& m, const rect& area) {
+        if (area.is_empty() || items_.empty()) return false;
+        switch (m.type) {
+            case terminal_mouse_event::kind::move: {
+                const int idx = item_index_at(m.x, m.y, area);
+                hovered_ = (idx >= 0);
+                hovered_index_ = idx;
+                hovered_x_ = m.x;
+                hovered_y_ = m.y;
+                return hovered_;
+            }
+            case terminal_mouse_event::kind::wheel:
+                if (m.wheel_delta >= 0) scroll_up(3);
+                else scroll_down(3);
+                return true;
+            case terminal_mouse_event::kind::press:
+            case terminal_mouse_event::kind::double_click: {
+                if (m.button != 1) return false;
+                const int idx = item_index_at(m.x, m.y, area);
+                if (idx < 0) return false;
+                set_highlight(idx);
+                if (items_[static_cast<std::size_t>(idx)].enabled) {
+                    toggle_select(items_[static_cast<std::size_t>(idx)].id);
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
     // ---- 滚屏 ----
 
     void scroll_to(int offset) {
@@ -249,6 +310,9 @@ public:
     void render(canvas& cvs, const rect& area) {
         if (area.is_empty()) return;
 
+        // 悬浮索引按当前滚动偏移与区域重算（尺寸或滚动变化后仍准确）
+        hovered_index_ = hovered_ ? item_index_at(hovered_x_, hovered_y_, area) : -1;
+
         int total = static_cast<int>(items_.size());
         if (total == 0) return;
 
@@ -274,11 +338,12 @@ public:
             rect item_area{area.x, y, content_width, config_.item_height};
 
             bool is_highlighted = (item_idx == highlight_index_);
+            bool is_hovered = (item_idx == hovered_index_) && !is_highlighted;
 
             if (custom_renderer_) {
                 custom_renderer_(cvs, item_area, item, is_highlighted);
             } else {
-                render_default_item(cvs, item_area, item, is_highlighted);
+                render_default_item(cvs, item_area, item, is_highlighted, is_hovered);
             }
         }
 
@@ -324,6 +389,14 @@ public:
                 ensure_visible(highlight_index_);
                 return false;
 
+            case terminal_ui_manager::kMouseWheelUpKey:
+                scroll_up(3);
+                return true;
+
+            case terminal_ui_manager::kMouseWheelDownKey:
+                scroll_down(3);
+                return true;
+
             case KEY_ENTER:
             case ' ':
                 if (highlight_index_ >= 0 &&
@@ -358,6 +431,10 @@ private:
     int highlight_index_ = 0;
     int scroll_offset_ = 0;
     int visible_lines_ = 10;
+    bool hovered_ = false;
+    int hovered_index_ = -1;
+    int hovered_x_ = -1;
+    int hovered_y_ = -1;
     item_renderer custom_renderer_;
 
     // ---- 辅助 ----
@@ -393,7 +470,8 @@ private:
     // ---- 渲染辅助 ----
 
     void render_default_item(canvas& cvs, const rect& item_area,
-                             const list_view_item& item, bool is_highlighted) {
+                             const list_view_item& item, bool is_highlighted,
+                             bool is_hovered = false) {
         // 清空行背景
         for (int y = item_area.y; y < item_area.y + item_area.height; ++y)
             for (int x = item_area.x; x < item_area.x + item_area.width; ++x)
@@ -404,6 +482,9 @@ private:
         if (is_highlighted && item.enabled) {
             fg = config_.selected_fg;
             bg = config_.selected_bg;
+        } else if (is_hovered && item.enabled) {
+            fg = config_.hover_fg;
+            bg = config_.hover_bg;
         } else if (!item.enabled) {
             fg = config_.disabled_fg;
             bg = config_.bg;

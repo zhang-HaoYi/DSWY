@@ -102,6 +102,31 @@ public:
         return false;
     }
 
+    /// @brief 统一鼠标入口：分割条拖拽与子面板鼠标分发
+    bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override {
+        if (!is_enabled() || !is_visible() || !bounds.contains(m.x, m.y)) {
+            set_hovered(false);
+            return false;
+        }
+        const bool pressed = (m.type == terminal_mouse_event::kind::press ||
+                              m.type == terminal_mouse_event::kind::double_click);
+        if (m.type == terminal_mouse_event::kind::move) {
+            set_hovered(true);
+        }
+        rect first_rect, second_rect, splitter_rect;
+        calculate_rects(bounds, first_rect, second_rect, splitter_rect);
+        if (splitter_rect.contains(m.x, m.y) || dragging_) {
+            return handle_mouse(m.x, m.y, pressed);
+        }
+        if (first_ && first_rect.contains(m.x, m.y)) {
+            return first_->handle_mouse(m, first_rect);
+        }
+        if (second_ && second_rect.contains(m.x, m.y)) {
+            return second_->handle_mouse(m, second_rect);
+        }
+        return false;
+    }
+
 private:
     split_direction direction_ = split_direction::vertical;
     float split_ratio_ = 0.5f;

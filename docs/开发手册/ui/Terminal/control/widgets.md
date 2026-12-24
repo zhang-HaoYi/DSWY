@@ -32,6 +32,8 @@
 | `terminal_list_view` | 转发 `list_view` | 无 |
 | `terminal_tree_view` | 转发 `tree_view_terminal` | 无 |
 
+T10A 起 `terminal_button` / `terminal_checkbox` / `terminal_slider` / `terminal_dropdown` / `terminal_text_input` / `terminal_list_view` 均覆写统一 `handle_mouse(const terminal_mouse_event&, const rect&)`：点击触发对应动作、move 驱动悬浮高亮、`slider` 额外消费滚轮。
+
 ## 2. 引入方式与依赖
 
 ```cpp
@@ -203,7 +205,7 @@ bool is_focusable() const override;        // true
 bool handle_key(int key_code) override;
 ```
 
-按键（与实现一致）：`left` / `right` 移动光标，`home` / `end_` 到两端，`backspace` 删前一字符，`delete_` 删后一字符，`enter` 调 `on_submit_(value_)`，`32 ≤ key < 127` 或 `0x100 ≤ key < 0x110000` 插入字符并调 `on_change_`。
+按键（与实现一致）：`left` / `right` 移动光标，`home` / `end_` 到两端，`backspace` 删前一字符，`delete_` 删后一字符，`enter` 调 `on_submit_(value_)`，`32 ≤ key < 127` 或 `0x100 ≤ key < 0x110000` 插入字符并调 `on_change_`；非文本键码先被排除，不是字符，按未知键返回 `false`——排除条件为 `terminal_ui_manager::is_non_text_key`，覆盖 Ctrl 组合键码页（`kCtrlKeyBase` 起的 `0x20` 区间，即 `0x0200`-`0x021F`）与鼠标语义码页（`0x0300`-`0x03FF`）（规则见 [terminal_ui.md §3.4.1](../terminal_ui.md)、[§3.4.2](../terminal_ui.md)）。
 
 渲染：整块铺 `pal.input_bg`；密码模式把显示文本替换为等长 `*`；值为空且有占位符时显示占位符；按光标位置维护 `scroll_` 实现水平滚动；聚焦且闪烁点亮起时在光标列画 `_`（光标在字符间）或 `▏`（末尾）。
 
@@ -228,7 +230,7 @@ void clear_nodes();
 
 | 场景 | 行为 | 依据 |
 |---|---|---|
-| `terminal_text_input` 插入 `key >= 0x100` | 经 `insert(pos, 1, (char)key)` 截断为单字节写入 | `std::string::insert` 重载，`char32_t` 隐转 `char`（与实现一致） |
+| `terminal_text_input` 插入 `key >= 0x100` | 经 `insert(pos, 1, (char)key)` 截断为单字节写入；Ctrl 键码页 `0x0200`-`0x021F` 与鼠标语义码页 `0x0300`-`0x03FF` 已在插入前排除，不写入 | `std::string::insert` 重载，`char32_t` 隐转 `char`（与实现一致） |
 | `terminal_text_input` 含中文 | 光标 / 滚动按字节计，显示列按字符宽，二者不对齐 | `cursor_` 是字节下标 |
 | `terminal_dropdown` 空选项时按 ↓ | `highlight_` 被置为 `-1` | `min(size()-1, ...)` 中 `size()` 为 0 |
 | `terminal_slider` 宽度 `< 2` | 不渲染 | `track_w < 2` 直接返回 |

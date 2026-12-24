@@ -93,7 +93,8 @@ int selected_index() const;
 void update(int delta_ms) override;
 void render(canvas& cvs) override;
 bool handle_key(int key_code) override;
-bool handle_mouse(int x, int y, bool pressed);   // 自有接口，非虚
+bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override;  // 统一虚入口
+bool handle_mouse(int x, int y, bool pressed);   // 旧三参数非虚接口，保留兼容
 ```
 
 键盘（与实现一致）：
@@ -104,7 +105,7 @@ bool handle_mouse(int x, int y, bool pressed);   // 自有接口，非虚
 | `key::enter` / `key::space` | 激活当前项（回调后 `hide()`） |
 | `key::esc` | 关闭 |
 
-鼠标（与实现一致）：
+统一虚入口 `handle_mouse(m, bounds)` 以菜单自身矩形 `{pos_x_, pos_y_, calculate_width(), calculate_height()}` 判定命中（忽略形参 `bounds`）：wheel 与 move 均须 `x` 与 `y` 同时在菜单内才消费——菜单外滚轮不切选中、菜单外横移（同 y）不 hover 选中，返回 `false`；菜单内 wheel 按 `wheel_delta >= 0` 选上一项、否则下一项，move 命中可选项行才置悬浮并更新选中；press/double_click 交旧三参数接口。旧三参数 `handle_mouse(int, int, bool)` 非虚，保留兼容，返回值（与实现一致）：
 
 | 点击位置 | 行为 | 返回 |
 |---|---|---|

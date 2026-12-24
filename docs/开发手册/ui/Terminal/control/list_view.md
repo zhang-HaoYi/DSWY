@@ -67,6 +67,7 @@
 | `selected_fg` / `selected_bg` | `terminal_color` | `opencode::bg` / `opencode::accent` | 高亮（聚焦）项颜色 |
 | `disabled_fg` | `terminal_color` | `opencode::dim` | 禁用项前景色 |
 | `highlight_fg` | `terminal_color` | `opencode::accent` | 已选中（非聚焦）项前景色 |
+| `hover_fg` / `hover_bg` | `terminal_color` | `opencode::bg` / `opencode::input_bg` | 悬浮项颜色（T10A） |
 | `scrollbar_fg` | `terminal_color` | `opencode::dim` | 滚动条颜色 |
 
 ### 3.3 自定义渲染回调
@@ -127,6 +128,8 @@ list_view& operator=(list_view&&) = default;
 | 签名 | 说明 |
 |---|---|
 | `void set_highlight(int index)` / `int get_highlight() const` | 聚焦项下标，越界忽略 |
+| `void set_hovered(bool)` / `bool is_hovered() const` / `int hovered_index() const` | 悬浮态与当前悬浮行下标（T10A） |
+| `int item_index_at(int mx, int my, const rect& area) const` | 屏幕字符格坐标转项下标（含滚动偏移与滚动条列），未命中返回 -1 |
 | `void scroll_to(int offset)` | 钳到 `[0, max_scroll]` |
 | `void scroll_up(int lines = 1)` / `void scroll_down(int lines = 1)` | 按行滚动 |
 | `void scroll_page_up()` / `void scroll_page_down()` | 按可见行数翻页 |
@@ -136,8 +139,11 @@ list_view& operator=(list_view&&) = default;
 
 ```cpp
 void render(canvas& cvs, const rect& area);
-bool handle_key(int key);   // 返回是否发生选中操作（Enter / 空格）
+bool handle_key(int key);   // 返回是否发生选中操作（Enter / 空格）或消费滚轮折键
+bool handle_mouse(const terminal_mouse_event& mouse, const rect& area);
 ```
+
+T10A 起 `handle_mouse` 统一处理：move 更新悬浮行、wheel 上下滚 3 行、左键按行选中并高亮（禁用项消费但不改选中）；`handle_key` 同时识别 `kMouseWheelUpKey` / `kMouseWheelDownKey` 并滚动 3 行。
 
 键码常量（类内静态）：
 

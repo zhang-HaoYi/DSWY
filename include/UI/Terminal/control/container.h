@@ -147,7 +147,29 @@ public:
         if (key == 0x0108) { scroll_down(page); return true; } // PAGE_DOWN
         if (key == 0x0105) { scroll_to_top(); return true; }   // HOME
         if (key == 0x0106) { scroll_to_bottom(); return true; } // END
+        if (key == terminal_ui_manager::kMouseWheelUpKey) { scroll_up(3); return true; }
+        if (key == terminal_ui_manager::kMouseWheelDownKey) { scroll_down(3); return true; }
         return false;
+    }
+
+    /// @brief 统一鼠标入口：滚轮滚动、点击滚动、move 驱动悬浮态
+    bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override {
+        if (!is_enabled() || !is_visible() || !bounds.contains(m.x, m.y)) {
+            set_hovered(false);
+            return false;
+        }
+        if (m.type == terminal_mouse_event::kind::move) {
+            set_hovered(true);
+            return true;
+        }
+        if (m.type == terminal_mouse_event::kind::wheel) {
+            if (m.wheel_delta >= 0) scroll_up(3);
+            else scroll_down(3);
+            return true;
+        }
+        const bool pressed = (m.type == terminal_mouse_event::kind::press ||
+                              m.type == terminal_mouse_event::kind::double_click);
+        return handle_mouse(m.x, m.y, pressed);
     }
 
 private:

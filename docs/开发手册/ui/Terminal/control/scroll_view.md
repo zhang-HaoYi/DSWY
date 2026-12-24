@@ -89,7 +89,8 @@ int scrollbar_width() const;
 void update(int delta_ms) override;
 void render(canvas& cvs) override;
 bool handle_key(int key_code) override;
-bool handle_mouse(int x, int y, bool pressed);   // 自有接口，非虚
+bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override;  // 统一虚入口
+bool handle_mouse(int x, int y, bool pressed);   // 旧三参数非虚接口，保留兼容
 ```
 
 | 键 | 行为 |
@@ -98,7 +99,9 @@ bool handle_mouse(int x, int y, bool pressed);   // 自有接口，非虚
 | `KEY_HOME` / `KEY_END` | 到顶 / 到底 |
 | `KEY_UP` / `KEY_DOWN` | 上下滚 3 行 |
 
-| 鼠标 | 行为 | 返回 |
+统一虚入口 `handle_mouse(m, bounds)` 以绝对 `bounds` 命中（`rect::contains` 半开区间）：未启用/不可见/越界时清悬浮态并返回 `false`；move 命中置 `set_hovered(true)` 并返回 `true`；wheel 命中按 `wheel_delta >= 0` 上滚 3 行、否则下滚 3 行并返回 `true`；press/double_click 交旧三参数接口。旧三参数 `handle_mouse(int, int, bool)` 非虚，保留兼容。
+
+| 鼠标（旧三参数接口） | 行为 | 返回 |
 |---|---|---|
 | 点击滚动条列（`x >= b.x + b.width - scrollbar_width_`） | 按 `y` 在控件内的比例定位到 `ratio * content_height_` | `true` |
 | 点击内容区 | 不消费 | `false` |

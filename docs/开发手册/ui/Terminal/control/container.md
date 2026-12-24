@@ -85,13 +85,15 @@ void reset_bg_color();                 // 回退主题 pal.bg
 ```cpp
 void update(int delta_ms) override;    // 基类动画 + 逐个子控件 update
 void render(canvas& cvs) override;
-bool handle_mouse(int x, int y, bool pressed);   // 本控件自有接口，非虚
+bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override;  // 统一虚入口
+bool handle_mouse(int x, int y, bool pressed);   // 旧三参数非虚接口，保留兼容
 bool handle_key(int key) override;
 ```
 
 | 返回值 | 含义 |
 |---|---|
-| `handle_mouse` | 坐标在 `bounds` 内且 `pressed` 时 `scroll_down(3)` 并返回 `true`；其余 `false` |
+| 统一 `handle_mouse(m, bounds)` | 命中绝对 `bounds` 后 move 置悬浮态并返回 `true`；wheel 按 `wheel_delta >= 0` 上滚 3 行、否则下滚 3 行并返回 `true`；press/double_click 交旧三参数接口；未启用/不可见/越界清悬浮态并返回 `false` |
+| 旧 `handle_mouse(int, int, bool)` | 坐标在 `bounds` 内且 `pressed` 时 `scroll_down(3)` 并返回 `true`；其余 `false` |
 | `handle_key` | `0x0107` PageUp 上翻一页、`0x0108` PageDown 下翻一页、`0x0105` Home 到顶、`0x0106` End 到底，命中返回 `true`；未启用或未命中 `false` |
 
 一页 = `max(1, bounds.height - 1)`。

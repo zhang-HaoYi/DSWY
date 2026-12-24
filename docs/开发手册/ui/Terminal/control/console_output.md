@@ -146,9 +146,10 @@ void set_bounds(const rect& r) override;           // 同步内部滚动视图�
 | `void update(int delta_ms) override` | 基类更新 + 同步内容高度 + 滚动视图更新 |
 | `void render(canvas& cvs) override` | 绘制背景、过滤后的行、右缘滚动条 |
 | `bool handle_key(int key_code) override` | 委托内部滚动视图处理按键 |
-| `bool handle_mouse(int x, int y, bool pressed)` | 命中 bounds 内才委托滚动视图处理鼠标 |
+| `bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override` | 统一虚入口：命中 bounds 后 move 置悬浮态、wheel 上下滚 3 行、press/double_click 转旧三参数接口 |
+| `bool handle_mouse(int x, int y, bool pressed)` | 旧三参数非虚接口，命中 bounds 内才委托滚动视图处理鼠标 |
 
-`handle_mouse` 为三参数签名，源码未加 `override` 标注。控件禁用或不可见时返回 `false`，坐标不在 `bounds` 内（`rect::contains` 半开区间）返回 `false`。
+统一虚入口先判启用/可见与 `bounds.contains(m.x, m.y)`（`rect::contains` 半开区间，bounds 为绝对字符格矩形），未命中时清悬浮态并返回 `false`；move 命中置 `set_hovered(true)` 并返回 `true`，wheel 命中按 `wheel_delta >= 0` 上滚 3 行、否则下滚 3 行并返回 `true`，press/double_click 委托旧三参数接口。旧三参数 `handle_mouse` 为非虚兼容接口，控件禁用、不可见或坐标越界时返回 `false`。
 
 ## 5. 行为详解
 
@@ -188,7 +189,7 @@ void set_bounds(const rect& r) override;           // 同步内部滚动视图�
 
 ### 5.4 键盘与鼠标
 
-`handle_key()` 在控件启用时把按键交给 `terminal_scroll_view::handle_key()`，具体键位见 `scroll_view.md`。`handle_mouse()` 先做 bounds 命中检测再委托，滚轮翻页默认步长 3 行（由滚动视图实现）。
+`handle_key()` 在控件启用时把按键交给 `terminal_scroll_view::handle_key()`，具体键位见 `scroll_view.md`。统一虚入口 `handle_mouse(mouse, bounds)` 命中后 move 驱动悬浮态、滚轮翻页默认步长 3 行（`wheel_delta >= 0` 上滚，否则下滚），press/double_click 交旧三参数 `handle_mouse(int, int, bool)` 再委托滚动视图。
 
 ## 6. 旧版兼容接口
 

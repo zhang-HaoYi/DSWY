@@ -1,7 +1,7 @@
 # examples / 灵枢 · commands —— 后端命令路由与模型清单分册
 
-> **定位**：/api/command 的后端六命令路由（#3-#8 本地部分），加模型目录两层扫描与快照增量缓存（T9），以及 v1/会话共用的启动计划纯函数 run_plan。
-> 模块文件：`examples/灵枢/src/commands/command_router.h/.cpp`、`search_cache.h/.cpp`、`model_inventory.h/.cpp`、`model_cache.h/.cpp`、`runtime_params.h/.cpp`、`model_resolve.h/.cpp`、`run_plan.h/.cpp`
+> **定位**：/api/command 的后端七命令路由（#3-#8 本地部分 + T10C variants），加模型目录两层扫描与快照增量缓存（T9），以及 v1/会话共用的启动计划纯函数 run_plan。
+> 模块文件：`examples/灵枢/src/commands/command_router.h/.cpp`、`search_cache.h/.cpp`、`model_inventory.h/.cpp`、`model_cache.h/.cpp`、`runtime_params.h/.cpp`、`model_resolve.h/.cpp`、`run_plan.h/.cpp`、`model_scope/model_variants.h`
 > 职责：命令分发与 data JSON 组装；--search 结果缓存；模型目录扫描；常驻侧缓存与定期增量扫描；运行参数键到 llama-server argv 的映射与启动计划组装。
 > 交叉：魔搭链路 [model_scope.md](./model_scope.md)、llama 链路 [llama_repo.md](./llama_repo.md)、常驻侧 [server.md](./server.md)、配置键 [config.md](./config.md)、v1 按需加载 [v1_api.md](./v1_api.md)。
 
@@ -23,7 +23,8 @@
 | `set` | k=v 对写配置（T1 分流）：全局键写 exe 旁 `config.json`，9 个运行参数键与 2 个预算键（共 11 个模型参数键）必须带 `model=` 写 `config/model/<模型>/params.json`；模型参数键缺 `model=` 报错退 1。键归属与白名单见 [config.md](./config.md) §1/§6；models 别名在展示层同样归一 | written[] / config / params_file（仅写了模型参数键时出现） |
 | `llama` | llama.cpp 安装信息（版本/路径/构建状态，按 config 的 llama_backend 定位活动后端，[llama_repo.md](./llama_repo.md)） | installed / backend / version / built / … |
 | `search` | 模型名走魔搭；字面量 llama 走 GitHub releases（[model_scope.md](./model_scope.md) / [llama_repo.md](./llama_repo.md)）。结果按关键字缓存到 `%TEMP%/lingshu/search/<关键字>/result.json`，命中直接返回不联网；带 `--force` 绕过缓存强刷（T3） | 分支各自字段；魔搭 `models[].size`、`releases[].assets[].size`（人读排版另见大小列） |
-| `install` | 模型下载（0.4 三层策略 + 两层落盘，失败回滚）；llama 按判定表 clone/构建，do_install 从 args 末尾循环剥离 `--update` 与后端 token（重复/冲突/未知尾部 token 退 2），显式后端写回 config 的 `llama_backend` 白名单键；T2 起经 /api/command 投递时异步执行并立即回 task_id（同指令去重续接），llama 编译进度经 progress 上报 build 字段、T1 git clone/pull 进度经 progress 上报 download 字段（clone|pull，未知总量 -1） | copied / path / …；llama 增 backend；异步路径 data.task_id（[task.md](./task.md) §5） |
+| `install` | 模型下载（0.4 三层策略 + 两层落盘，失败回滚）；魔搭分支第二参数可选，传 `<repo_id> <variant_path>` 时先经 `narrow_install_variant` 把下载集合收窄到该 `.gguf` + 根级 1MB 内元数据小文件，非法或仓库中不存在明确报错且不进入下载/进度上报，不传第二参数与既有完全一致（下载全部量化变体）；llama 按判定表 clone/构建且不接受变体参数，do_install 从 args 末尾循环剥离 `--update` 与后端 token（重复/冲突/未知尾部 token 退 2），显式后端写回 config 的 `llama_backend` 白名单键；T2 起经 /api/command 投递时异步执行并立即回 task_id（同指令去重续接），llama 编译进度经 progress 上报 build 字段、T1 git clone/pull 进度经 progress 上报 download 字段（clone|pull，未知总量 -1） | copied / path / …；llama 增 backend；带变体时增 variant 字段（原始 path）；异步路径 data.task_id（[task.md](./task.md) §5） |
+| `variants`（T10C） | 只读列出同一魔搭仓库的 `.gguf` 量化变体；参数 `[repo_id]`，裸名先经 `resolve_repo_id` 补全命名空间；走 `ModelScopeClient::list_repo_files` + `variants_from_files`；按 repo_id 缓存到 `%TEMP%/lingshu/variants/<search_cache_key(repo_id)>.json`（复用 `search_cache_read/write`，命中 0 网络，损坏缓存按 miss 重取）；无网络、无 `.gguf` 或解析失败返回明确 error 而不崩；llama 分支无变体 | repo_id / variants[]（path / size / quant） |
 | `show` | 本地详情 + llama_run_config（含按活动后端定位的 exe 与 backend 字段）+ 该模型运行参数与预算现值 + 外部/v1 配置现值 + 模型固定内参 + 魔搭远端详情；定位口径：先按安装落盘口径拼两层或裸名单层路径，裸名再回退扫两层找模型段命中；本地未装且远端不可达 → 业务失败退 1 | exists / path / files / llama_run_config / model_runtime_params / model_params_file / model_params_source / model_runtime_warnings（有告警才出现） / external_memory_config / memory_budget_config / v1_api_config / model_fixed_params / repo_id / remote（或 remote_error） |
 
 ### 1.1 --show 输出段（配置现值展示）
@@ -103,7 +104,7 @@
 
 ## 5 测试与易错点
 
-- 覆盖钉在 `tests/ling_shu/test_lingshu_inventory.cpp`（一层/两层形态、层数防呆、.gguf 判定、快照比对、增量 refresh、并发最小验证）与 `tests/ling_shu/test_lingshu_model_scope.cpp`（install 路径解析）。
+- 覆盖钉在 `tests/ling_shu/test_lingshu_inventory.cpp`（一层/两层形态、层数防呆、.gguf 判定、快照比对、增量 refresh、并发最小验证）、`tests/ling_shu/test_lingshu_model_scope.cpp`（install 路径解析）与 T10C 新增 `tests/ling_shu/test_lingshu_variants.cpp`（CTest `test_lingshu_variants`：量化标签解析、变体筛选与排序、variants data JSON、install 第二参数校验与下载集合收窄、前端键位/命中几何/下载载荷）。
 - run_plan 纯函数覆盖钉在 `tests/ling_shu/test_lingshu_run.cpp`：`build_server_extra_args` 顺序/布尔开关/极值/非法值跳过、`pick_llama_port` 拒 8765 与 8081 起自动段、`classify_user_line`、`extract_stream_delta`、模型定位与 `find_weight_gguf`、`build_run_launch_plan` 成功与失败退出码；预算钳制钉在 `tests/ling_shu/test_lingshu_memory_budget.cpp` 的 `ctx_size_mapped_to_budget` / `predict_clamps_before_kv`。
 - C10：model_inventory 头不包含 parser/json 头，JSON 组装在 command_router 侧完成。
 - 易错点：`from_cache` 字段只在常驻后端缓存路径的 data 里出现；两层扫描以「目录内是否含 .gguf」定终态，不是看目录深度数字；`--show` 的三段配置（external/memory_budget/v1）是只读展示，改配置只能走 `--set`（白名单见 [config.md](./config.md)）；`--ctx-size` 钳制后仍在 argv 首位，按位置断言的测试不受预算有无影响。

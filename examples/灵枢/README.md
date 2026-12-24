@@ -60,7 +60,7 @@ cmake --build build/t3 --config Release --target test_lingshu_config test_lingsh
 ctest --test-dir build/t3 -C Release -R "^test_lingshu_" --output-on-failure
 ```
 
-单测目标：`test_lingshu_config`（config 三档/首次生成/键归一/白名单/损坏回默认/原子写）、`test_lingshu_inventory`（两层扫描/快照增量比对）、`test_lingshu_reply_format`（人读排版模板）、`test_lingshu_model_scope`（魔搭 chunked/SHA-256/解析）、`test_lingshu_llama_repo`（GitHub releases/版本推断/判定表）、`test_lingshu_frontend`（端口口径/请求组装/退出码映射）。**全量聚合目标 `test_ling_shu`**（`tests/ling_shu/CMakeLists.txt` 的 `add_custom_target`，专项二追加依赖并入）另含：`test_lingshu_runtime_params`、`test_lingshu_search_cache`、`test_lingshu_registry`、`test_lingshu_job_object`、`test_lingshu_resource_gate`、`test_lingshu_resource_api`、`test_lingshu_run`、`test_lingshu_run_e2e`、`test_lingshu_run_api`（T6）、`test_lingshu_external_memory`（T3）、`test_lingshu_external_unload`（T8）、`test_lingshu_memory_budget`（T4）、`test_lingshu_v1_api`（T5）、`test_lingshu_noui` / `_gate_off` / `_gate_on`（T7）、`test_lingshu_tui`（T3，--TUI 解析/互斥/帮助文本/端口口径）、`test_lingshu_task_api`（T2，任务登记/去重/GET /api/task 与进度解析）、`test_lingshu_tui_pages`（T4，五页路由分发表/导航与页枚举映射/分栏钳制/状态机/绘制烟雾）、`test_lingshu_task_cmd`（--task 解析/互斥/帮助优先/规则 12、running_models 解析容错、format_task_snapshot 多任务/空任务/非法 JSON 展示）。反哺库测试：`test_git`（tests/communication/git）、`test_llama`（tests/communication/llama）、`test_http_server_stream`（tests/network，T1 流式反哺）。
+单测目标：`test_lingshu_config`（config 三档/首次生成/键归一/白名单/损坏回默认/原子写）、`test_lingshu_inventory`（两层扫描/快照增量比对）、`test_lingshu_reply_format`（人读排版模板）、`test_lingshu_model_scope`（魔搭 chunked/SHA-256/解析）、`test_lingshu_llama_repo`（GitHub releases/版本推断/判定表）、`test_lingshu_frontend`（端口口径/请求组装/退出码映射）。**全量聚合目标 `test_ling_shu`**（`tests/ling_shu/CMakeLists.txt` 的 `add_custom_target`，专项二追加依赖并入）另含：`test_lingshu_runtime_params`、`test_lingshu_search_cache`、`test_lingshu_registry`、`test_lingshu_job_object`、`test_lingshu_resource_gate`、`test_lingshu_resource_api`、`test_lingshu_run`、`test_lingshu_run_e2e`、`test_lingshu_run_api`（T6）、`test_lingshu_external_memory`（T3）、`test_lingshu_external_unload`（T8）、`test_lingshu_memory_budget`（T4）、`test_lingshu_v1_api`（T5）、`test_lingshu_noui` / `_gate_off` / `_gate_on`（T7）、`test_lingshu_tui`（T3，--TUI 解析/互斥/帮助文本/端口口径）、`test_lingshu_task_api`（T2，任务登记/去重/GET /api/task 与进度解析）、`test_lingshu_tui_pages`（T4，五页路由分发表/导航与页枚举映射/分栏钳制/状态机/绘制烟雾）、`test_lingshu_task_cmd`（--task 解析/互斥/帮助优先/规则 12、running_models 解析容错、format_task_snapshot 多任务/空任务/非法 JSON 展示）、`test_lingshu_model_search`（T5，搜索页版面切分/双分支结果解析/键位分发、README 双级缓存命中 0 网络与路径推导、下载覆盖层开合与 10s 轮询节流、tasks+running_models 渲染行、markdown 中文按码点与裁剪回归）、`test_lingshu_tui_server_chat`（T7，v1 请求体与 SSE 载荷分类、模型清单解析、历史裁剪、模型服务页与对话页布局与键位分派、离线绘制烟雾）、`test_lingshu_model_config`（T1，每模型参数两级/一级路径拼装、读写与旧 config.json 不迁移）、`test_lingshu_tui_settings`（T6 新增、T10B 扩充，11 键面/参数编辑校验与落盘/llama 与全局卡片/分组折叠与只读采样占位，17/17）、`test_lingshu_variants`（T10C 新增，量化变体标签解析/清单筛选/变体键鼠命中与状态行优先级/安装清单与 resolve 进度，13/13）。tests/ling_shu/CMakeLists.txt 共注册 31 个灵枢 CTest 目标（另有夹具目标 test_lingshu_fake_llama_fixture），全部并入聚合目标 `test_ling_shu`。反哺库测试：`test_git`（tests/communication/git）、`test_llama`（tests/communication/llama）、`test_http_server_stream`（tests/network，T1 流式反哺）、Terminal 分支 `test_terminal_ctrl_keys`（T2 Ctrl 组合键码翻译）、`test_terminal_mouse`（T9 VT 鼠标跟踪与报文解码）、`test_terminal_layout`（T9 分栏比例钳制与矩形二分）、`test_terminal_control_mouse`（T10A 统一鼠标虚接口/hover/点击命中/滚轮，8/8），后四项注册在 tests/ui/CMakeLists.txt。
 
 产物：`build/bin/<配置>/灵枢/ling_shu.exe`；运行期在 exe 旁平铺 `config.json`（首次自动生成）、`bin/`（llama 产物）、`ui/`（UI 构型占位）。
 
@@ -78,7 +78,7 @@ ctest --test-dir build/t3 -C Release -R "^test_lingshu_" --output-on-failure
 | 8 | `ling_shu --show <名称>` | 业务命令 | 模型详情 + 对应 llama 运行配置 |
 | 9 | `ling_shu --help`（`-h`） | 帮助 | 静态帮助文本（argv 表驱动，无业务逻辑），优先级最高 |
 | — | `ling_shu --stop` | 本地停机 | 前端本地停机（不经后端业务路由）：探活命中 → POST /admin/shutdown → 退 0；后端未起 → 明确提示退 3；不拉起后端 |
-| — | `ling_shu --TUI`（等价 `--tui`） | 终端 TUI | 端口三档（ctl > config > 8765）探活 → 未就绪自动拉起 `--server` 并等就绪（拉起/就绪失败打印原因退 3）→ 进入全屏终端 TUI（五页：对话/模型服务/模型库/模型搜索/设置，1-5 与 Ctrl 语义键切页）；后端已运行直接进入；Esc / Ctrl+C 退出并恢复终端。不受 LINGSHU_BUILD_UI 管辖，无 GUI 依赖 |
+| — | `ling_shu --TUI`（等价 `--tui`） | 终端 TUI | 端口三档（ctl > config > 8765）探活 → 未就绪自动拉起 `--server` 并等就绪（拉起/就绪失败打印原因退 3）→ 进入全屏终端 TUI（五页：对话/模型服务/模型库/模型搜索/设置，1-5 与 Ctrl 语义键切页；五页均支持鼠标 hover/点击/滚轮、Tab 三面板与分区焦点循环、Esc 回导航，库侧控件按反哺路径补齐统一鼠标虚接口与分栏件；Ctrl+D 开关下载信息覆盖层并填充背景，打开期间 10s 轮询 GET /api/task 解析渲染任务进度与运行中模型，Esc 关闭即停；模型搜索详情列同时展示魔搭 README 与同仓库量化变体 Download Options）；后端已运行直接进入；Esc / Ctrl+C 退出并恢复终端。不受 LINGSHU_BUILD_UI 管辖，无 GUI 依赖 |
 | — | `ling_shu --run <名称> [--port N]` | 本地运行 | 复用或拉起灵枢后端进入交互会话（`POST /lingshu/v1/chat/completions` 逐 token 真流式；llama-server / 注册表 / 闸门全由后端持有，本进程只作 v1 客户端）；`--port` 为灵枢后端端口（8765 保留不可用，显式给不同端口只提示被忽略）；`v1_auth=1` 时从 `lingshu.ctl` 取会话令牌附 Bearer，取不到明确报错退 3；退出只停本会话自启的后端，复用实例保持运行 |
 | — | `ling_shu --task` | 任务查询 | 单次 `GET /api/task` 获取一次任务快照，解析后显示运行中模型与任务列表即退；不轮询、不拉起后端、不接受操作数/--port/附加限定；后端不可达退 3 |
 
@@ -254,9 +254,9 @@ examples/灵枢/
 │   ├── resource/                   # resource_gate（预算与外部钩子）、resource_api（/api/resource/*）、external_memory_client（T3/T8）
 │   ├── v1/                         # /lingshu/v1/* 五端点 + V1Runtime（jit/ttl/缓存/预算）+ 工具调用接缝（T5）
 │   ├── registry/                   # RunRegistry 运行会话注册表（run_token 与外部任务 token；T6 起由后端持有）
-│   ├── model_scope/                # 魔搭客户端 + chunked_decode + sha256 + http_fetch
+│   ├── model_scope/                # 魔搭客户端 + chunked_decode + sha256 + http_fetch + model_variants（量化变体）
 │   ├── llama_repo/                 # llama.cpp 判定表/clone/构建/GPU 探测/版本推断
-│   └── ui/                         # ui_placeholder（LINGSHU_BUILD_UI=ON 才编译）+ lingshu_tui（--TUI 主循环）+ lingshu_tui_pages（T4 五页框架，均无条件编译）
+│   └── ui/                         # ui_placeholder（LINGSHU_BUILD_UI=ON 才编译）+ lingshu_tui（--TUI 主循环）+ lingshu_tui_pages 与 tui_page_*（五页与鼠标/Ctrl+D 覆盖层，均无条件编译）
 └── (tests/ling_shu/ 侧挂单测)
 ```
 
@@ -264,7 +264,7 @@ examples/灵枢/
 
 ## 已知边界
 
-- UI 分支为占位接口（`examples/灵枢/src/ui/ui_placeholder.cpp`），本体待下阶段声明式 UI 接入；LINGSHU_BUILD_UI=ON/OFF 两配置均须编译绿。`--TUI` 终端 TUI 与该宏无关（无条件编译）：T3 交付主循环骨架，T4 交付五页框架（`lingshu_tui_pages`：五页枚举与注册表、左导航右内容分栏、焦点管理、键位路由，业务页留给 T5-T7 注册填充）；键位路由与分栏纯逻辑已有 `test_lingshu_tui_pages` 自动化，五页切换视觉/焦点高亮/resize/退出恢复归人工在真实控制台验收（清单见手册 tui.md §9.2）。
+- UI 分支为占位接口（`examples/灵枢/src/ui/ui_placeholder.cpp`），本体待下阶段声明式 UI 接入；LINGSHU_BUILD_UI=ON/OFF 两配置均须编译绿（本期按用户裁定只构建改动测试，未建 ON 全量独立树，由 gate_on/gate_off 门禁代替）。`--TUI` 终端 TUI 与该宏无关（无条件编译，不引入 Window UI 构型）：T3 交付主循环骨架，T4 交付五页框架（`lingshu_tui_pages`：五页枚举与注册表、左导航右内容分栏、焦点管理、键位路由），T5–T7 交付五页真实后端业务；T9/T10A/B/C 交付鼠标操作与库控件反哺（五页 hover/点击/滚轮、导航 hover、Tab 焦点循环、搜索页退格/Delete 与详情列滚轮隔离、Ctrl+D 覆盖层背景填充、设置页靠齐 LM Studio 分组、搜索页量化变体）。键位/焦点/鼠标命中与分栏纯逻辑已有 `test_lingshu_tui_pages`、`test_lingshu_tui_settings`、`test_lingshu_model_search`、`test_lingshu_variants` 与库侧 `test_terminal_ctrl_keys`/`_mouse`/`_layout`/`_control_mouse` 自动化；真机控制台鼠标/视觉与真实魔搭网络验收归用户按手册 [tui.md](../../docs/开发手册/examples/灵枢/tui.md) §9.2 等清单确认。对话界面问题按用户原话第 5 项「对话界面，有些问题，后续在说」挂账待补充。
 - `port` 变更需重启后端：`--set port=N` 只写 config，运行中的 `--server` 不迁移监听端口。
 - config.json 已有文件损坏时不自动重写；修复走 `--set`。
 - `--list` 的 `from_cache` 仅在常驻后端路径出现；前端直连（后端未起）现扫现答。

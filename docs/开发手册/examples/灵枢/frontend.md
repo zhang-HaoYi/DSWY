@@ -12,6 +12,8 @@
 - [3 业务命令转发与 --stop](#3-业务命令转发与---stop)
 - [3.1 install 异步任务轮询（T5）](#31-install-异步任务轮询t5)
 - [3.2 --task 一次性任务快照查询](#32---task-一次性任务快照查询)
+- [3.3 TUI 页面接缝（T7）](#33-tui-页面接缝t7)
+- [3.4 T10C 量化变体命令协议](#34-t10c-量化变体命令协议)
 - [4 --run 本地运行会话（T6：后端 v1 客户端）](#4---run-本地运行会话t6后端-v1-客户端)
 - [5 UI 分支（C4）](#5-ui-分支c4)
 - [6 C1 边界与易错点](#6-c1-边界与易错点)
@@ -63,6 +65,31 @@ install 的 POST /api/command 响应 data 带 task_id 时进入轮询；不带 t
 | 退出码 | `task_reply_exit_code`：HTTP 非 200 或非法协议退 3；code==0 退 0；code>0 透传；code<0 退 3；ctl/后端不可达退 3 |
 | 展示 | `format_task_snapshot(reply)`：快照头（generated_at、运行中模型数、任务数）、运行中模型段（model/state/port/pid/last_access_at/idle_seconds，不显示 run_token）、任务列表段逐条复用 `format_task_progress(view.raw_json)`；空任务列表显示「当前无任务」，缺字段占位 `-` 不抛出 |
 | C1/C2 | 仅协议搬运与展示映射；退出路径只用 std::cout/std::cerr，不走 MES |
+
+### 3.3 TUI 页面接缝（T7）
+
+TUI 模型服务页与对话页只复用本册既有接缝，不新增协议、不新增端点（页面细节见 [tui.md](./tui.md) 第 12 章）：
+
+| 页面动作 | 接缝 | 口径 |
+|----------|------|------|
+| 状态回读、对话前探活 | `probe_health` | 一次性 GET /health，不轮询；整屏状态条仍显示入口探活口径 |
+| 启动后端 | `spawn_self_server` + `wait_until_ready` | 与第 2 章同口径：重入自身 `--server --port N`，50×100ms 就绪轮询 |
+| 停止后端 | `request_shutdown` | 与 `--stop` 同口径：POST /admin/shutdown，Bearer ctl 令牌，永不拉起后端 |
+| 模型清单与命令通道自检 | `forward_command` | cmd=list 取 data.models；按 `command_reply` 展示业务码与错误 |
+| 对话 | `comm::llama::make_stream_socket_transport()` | 只作后端 v1 客户端（第 4 章与 v1_api.md 同口径），前端内存保存对话 history（C12） |
+| ctl 令牌 | `ctl_usable` | 读取侧校验（PID 存活 + 端口匹配），令牌原样进 Authorization |
+
+- Server Logs 口径：本册端点面（server.md 第 1 章）没有日志读取端点，TUI 模型服务页的 Server Logs 降级为页内只读操作记录，不读 log/ 文件、不轮询；tasks 与 running_models 的轮询展示归 T5 的全局下载覆盖层（tui.md 第 11.3 节），TUI 页面不自建 GET /api/task 轮询。
+- C1：页面侧只做协议搬运与展示映射——不写 config、不扫模型目录（模型清单取自后端 cmd=list 响应）、不访问魔搭/GitHub、不落任何文件系统业务操作。
+
+### 3.4 T10C 量化变体命令协议
+
+搜索页的变体清单与按变体下载继续复用 `forward_command`（POST /api/command，不新增端点、不新增 CLI 命令），遵守 C1 与「搜索页不轮询 /api/task」裁定：
+
+| 动作 | 请求 | 响应与页面处理 |
+|------|------|----------------|
+| 取变体清单 | `cmd=variants, args=[repo_id]`（同步命令，不进任务队列） | `code=0` 时 data 为 `{repo_id, variants:[{path, size, quant}]}`，由 `parse_variants_data` 解析并按 `format_variant_line` 展示；`code!=0` 只把 error 写进状态行，不阻断 README 渲染；页面状态按 repo_id 缓存，后端另有 `%TEMP%/lingshu/variants` 缓存，重复打开 0 网络 |
+| 按变体下载 | `cmd=install, args=[repo_id, variant_path]`（异步任务，回 task_id） | `install_command_args` 组装参数；未选变体仍发 `[repo_id]`，与既有 6 个 CLI 业务命令及开关矩阵等价；页面只按响应回显「下载已开始（…，task …），Ctrl+D 查看进度」，进度归 Ctrl+D 覆盖层轮询 |
 
 ## 4 --run 本地运行会话（T6：后端 v1 客户端）
 

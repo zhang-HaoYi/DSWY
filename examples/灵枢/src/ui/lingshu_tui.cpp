@@ -2,7 +2,9 @@
  * @file lingshu_tui.cpp
  * @brief 灵枢终端 TUI 主循环实现（T3 骨架 + T4 五页框架）
  *
- * 事件循环用 terminal_ui_manager::poll_event_nowait 统一轮询按键与鼠标；
+ * 事件循环用 terminal_ui_manager::poll_event_nowait 统一轮询按键与鼠标，
+ * 鼠标经 tui_handle_mouse 命中测试分派（T9），每帧限量消费避免移动事件积压；
+ * 进入原始模式时同步开 VT 鼠标跟踪、退出时恢复（TuiSessionGuard 配对）。
  * 终端恢复由 TuiSessionGuard 析构兜底（正常返回、异常展开都生效）。
  * 退出键：Ctrl+C 恒退出；Esc 退出语义由 tui_route_key 决定（焦点在导航时
  * 退出、焦点在页时先清焦点回导航），T3 的 Esc 直退口径在初始焦点 = 导航下
@@ -24,6 +26,8 @@
 
 #include "UI/Terminal/primitives.h"
 #include "UI/Terminal/terminal_ui.h"
+#include "roles/frontend_protocol.h"
+#include "server/ctl_file.h"
 
 namespace lingshu {
 namespace {
@@ -35,6 +39,10 @@ TuiPageDraw g_page_draw;
 
 /// 帧间隔（毫秒）：约 30fps，兼顾按键响应与空闲占用
 constexpr int kFrameIntervalMs = 33;
+
+/// 单帧最多消费的输入事件数：鼠标移动事件成串到达，限量消费防止
+/// 积压把点击与按键拖到几帧之后，也避免事件流独占整帧
+constexpr int kMaxEventsPerFrame = 32;
 
 /// Esc 键码（ASCII ESC）
 constexpr int kEscapeKey = 27;
@@ -55,12 +63,17 @@ public:
         ui::terminal::terminal_ui_manager& ui = ui::terminal::terminal_ui_manager::instance();
         ui.initialize({});
         raw_ok_ = ui.enable_raw_mode();
+        if (raw_ok_) {
+            // 进入原始模式即开 VT 鼠标跟踪（SGR 1006 优先，兼容 1000/1002 组合）
+            ui.enable_mouse_tracking();
+        }
     }
 
     ~TuiSessionGuard() {
         ui::terminal::terminal_ui_manager& ui = ui::terminal::terminal_ui_manager::instance();
         if (raw_ok_) {
             ui.clear_screen();
+            ui.disable_mouse_tracking();  // 退出前恢复鼠标跟踪，与开启配对
         }
         ui.disable_raw_mode();
         ui.shutdown();      // 复位颜色、显示光标并清 initialized_
@@ -113,6 +126,47 @@ void draw_skeleton_frame(ui::terminal::canvas& cvs, const TuiContext& ctx,
         oc::fg, oc::bg);
 }
 
+/**
+ * @brief 下载覆盖层轮询（T5：打开期间按 10s 节流 GET /api/task，关闭即停）
+ *
+ * 只在覆盖层打开且距上次轮询超过 kTuiOverlayPollMs 时发一次请求：
+ * 读 exe 旁 lingshu.ctl 取 Bearer 令牌（task.md 第 4 章），成功刷新快照，
+ * 失败只改状态行不崩帧；轮询时间戳无论成败都先落，避免失败风暴。
+ */
+void poll_download_overlay(const TuiContext& ctx) {
+    TuiOverlayState& state = tui_overlay_state();
+    const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    if (!tui_overlay_should_poll(state.open_, now, state.last_poll_ms_)) {
+        return;
+    }
+    state.last_poll_ms_ = now;
+
+    CtlInfo ctl;
+    std::string ctl_error;
+    if (!ctl_usable(ctx.exe_dir_, ctx.port_, ctl, ctl_error)) {
+        state.status_ = "lingshu.ctl 不可用：" + ctl_error;
+        return;
+    }
+    task_reply reply;
+    int http_status = 0;
+    std::string error;
+    if (!forward_task(ctx.port_, ctl.token, reply, http_status, error)) {
+        state.status_ = "后端不可达：" + error;
+        return;
+    }
+    if (!reply.valid || reply.code != 0) {
+        state.status_ = "任务查询失败（HTTP " + std::to_string(http_status) + "）：" +
+                        (reply.error.empty() ? error : reply.error);
+        return;
+    }
+    state.reply_ = reply;
+    state.status_ = reply.generated_at.empty()
+                         ? std::string("已刷新")
+                         : ("已刷新 " + reply.generated_at);
+}
+
 } // namespace
 
 void tui_set_page_draw(TuiPageDraw draw) {
@@ -152,19 +206,41 @@ int lingshu_tui_run(const std::string& exe_dir, std::uint16_t port) {
             g_page_draw(cvs, ctx, term_w, term_h);  // T3 兼容：整帧覆盖器
         } else {
             tui_draw_frame(cvs, ctx, term_w, term_h);  // T4：五页整屏框架
+            // 下载覆盖层：打开期间 10s 节流轮询并叠画居中面板（关闭即停）
+            poll_download_overlay(ctx);
+            tui_overlay_draw(cvs, term_w, term_h);
         }
         cvs.render();
 
-        const ui::terminal::input_event ev = ui.poll_event_nowait();
-        if (ev.type == ui::terminal::input_event::kind::key) {
-            if (g_page_draw) {
-                // 覆盖器模式回到 T3 键位：Esc / Ctrl+C 直接退出
-                if (ev.key == kEscapeKey || ev.key == kCtrlCByte ||
-                    ev.key == ui::terminal::terminal_ui_manager::ctrl_key('C')) {
+        // 每帧限量消费输入事件：按键与鼠标统一走 poll_event_nowait，
+        // 消费到队列空或达到上限为止
+        for (int i = 0; i < kMaxEventsPerFrame && running; ++i) {
+            const ui::terminal::input_event ev = ui.poll_event_nowait();
+            if (ev.type == ui::terminal::input_event::kind::none) {
+                break;
+            }
+            if (ev.type == ui::terminal::input_event::kind::key) {
+                const bool is_ctrl_c =
+                    ev.key == kCtrlCByte ||
+                    ev.key == ui::terminal::terminal_ui_manager::ctrl_key('C');
+                if (g_page_draw) {
+                    // 覆盖器模式回到 T3 键位：Esc / Ctrl+C 直接退出
+                    if (ev.key == kEscapeKey || is_ctrl_c) {
+                        running = false;
+                    }
+                } else if (!is_ctrl_c &&
+                           tui_overlay_handle_key(ev.key) == TuiKeyResult::consumed) {
+                    // 下载覆盖层打开期间独占按键（开合与滚动）；Ctrl+C 恒退出
+                } else if (tui_handle_key(ev.key) == TuiKeyResult::quit) {
                     running = false;
                 }
-            } else if (tui_handle_key(ev.key) == TuiKeyResult::quit) {
-                running = false;
+            } else if (!g_page_draw) {
+                // 鼠标走命中测试分派；整帧覆盖器（T3 逃生舱）只认键，不接鼠标。
+                // 覆盖层打开期间鼠标不透传（关闭前不改页状态）。
+                // 返回值只有 consumed / ignored，退出仍归 Ctrl+C / Esc
+                if (!tui_overlay_state().open_) {
+                    tui_handle_mouse(ev.mouse);
+                }
             }
         }
 

@@ -34,7 +34,8 @@ Terminal 分支实现在字符终端里运行的一整套 UI：字符格画布�
 | `text_utils.h` | [text_utils.md](text_utils.md) | UTF-8 解码、字符宽度、截断 |
 | `canvas.h` | [canvas.md](canvas.md) | `cell`/`screen_state`、双缓冲差异渲染 |
 | `primitives.h` | [primitives.md](primitives.md) | 基础绘制函数（文本、边框、表格、进度条等） |
-| `terminal_ui.h` | [terminal_ui.md](terminal_ui.md) | `terminal_ui_manager`、输入事件、raw 模式、常用对话框 |
+| `terminal_ui.h` | [terminal_ui.md](terminal_ui.md) | `terminal_ui_manager`、输入事件、raw 模式、VT 鼠标跟踪与报文解码、常用对话框 |
+| `layout.h` | [layout.md](layout.md) | 分栏比例钳制与矩形二分纯函数（T9 分栏反哺件） |
 | `theme.h` | [theme.md](theme.md) | `terminal_palette`、5 套主题、`terminal_theme_manager` |
 | `animation.h` | [animation.md](animation.md) | 缓动函数、`tween`、补间管理 |
 | `i18n.h` | [i18n.md](i18n.md) | `tr()`/`tr_format()` 双实现切换 |
@@ -80,7 +81,7 @@ Terminal 分支实现在字符终端里运行的一整套 UI：字符格画布�
 
 ### 2.3 手册文件
 
-共 37 个文件：本 README 加 36 本模块手册，目录树与源码树同构（`Terminal/`、`Terminal/control/`、`Terminal/control/mixin/`、`Terminal/html/`）。
+共 38 个文件：本 README 加 37 本模块手册，目录树与源码树同构（`Terminal/`、`Terminal/control/`、`Terminal/control/mixin/`、`Terminal/html/`）。
 
 ## 3 引入关系
 
@@ -112,7 +113,28 @@ html/terminal_html.h                    装配层（另需 mylib_parser 与 Widg
 | Delete | `0x0104` | Enter | `'\r'`（13） |
 | Esc | `0x1b`（27） | Backspace | `'\b'`（8） |
 
-事件返回值：`handle_key` 一般返回“是否消费该按键”，选中类控件另有“是否发生选中操作”的语义，以各手册为准。
+Ctrl 组合键（`terminal_ui_manager`，编码规则与平台差异见 [terminal_ui.md §3.4.1](terminal_ui.md)）：
+
+| 组合 | 值 | 说明 |
+|---|---|---|
+| Ctrl+A … Ctrl+Z | `0x0201` … `0x021A` | `kCtrlKeyBase(0x0200)` 与控制字节按位或，大小写与 Shift 不区分 |
+| Ctrl+V | `0x0216` | 即 `kPasteKey`，文本输入框消费为粘贴 |
+| Ctrl+H / I / J / M（Windows） | `0x0208` / `0x0209` / `0x020A` / `0x020D` | Windows 可区分；POSIX 单字节不可区分，保留 `8` / `9` / `10` / `13` |
+| Ctrl+方向 / 功能键 | 未单独编码 | Windows 沿用方向键键码 `0x0100`-`0x0103`，POSIX 为转义序列 |
+
+绑定写法：`terminal_ui_manager::ctrl_key('s')` 返回 Ctrl+S 键码（`0x0213`）。键码页选址与不冲突依据见 [terminal_ui.md §3.4.1](terminal_ui.md)，验收测试为 [tests/ui/test_terminal_ctrl_keys.cpp](../../../../tests/ui/test_terminal_ctrl_keys.cpp)。
+
+鼠标折键走独立码页（`terminal_ui_manager`，选址与排除逻辑见 [terminal_ui.md §3.4.2](terminal_ui.md)）：
+
+| 组合 | 值 | 说明 |
+|---|---|---|
+| 鼠标语义码页 | `0x0300` … `0x03FF` | `kMouseKeyBase` 起整页，与 Ctrl 页 `0x0200-0x021F`（含 `kPasteKey = 0x0216`）不重叠 |
+| 滚轮上滚 / 下滚 | `0x0301` / `0x0302` | `kMouseWheelUpKey` / `kMouseWheelDownKey`，由 `mouse_key` 折出 |
+| 文本排除 | — | `is_non_text_key` 同时覆盖 Ctrl 页与鼠标页，`text_input` / `widgets` 插入前先排除 |
+
+事件返回值：`handle_key` 一般返回“是否消费该按键”，选中类控件另有“是否发生选中操作”的语义，以各手册为准；未识别的键（含未被控件消费的 Ctrl 组合键）返回 `false`。
+
+统一鼠标入口（T10A 反哺）：`terminal_widget` / `mixin::event_handler` 提供虚 `handle_mouse(const terminal_mouse_event&, const rect&)` 与 `set_hovered` / `is_hovered` 悬浮态；`list_view`、`widgets.h` 各交互控件、`markdown_renderer`、`text_input` 与滚动容器均支持 move 悬浮高亮、左键点击与滚轮滚动，旧版 `handle_mouse(int, int, bool)` 保持兼容。验收测试：[tests/ui/test_terminal_control_mouse.cpp](../../../../tests/ui/test_terminal_control_mouse.cpp)。
 
 文本：对外接口收发 UTF-8（`std::string`），内部按码点（`std::u32string`）编辑，显示宽度按 `text_utils::char_width`。截断一律走 `text_utils::truncate_utf8`，逐字节处理多字节字符的路径在各手册有显式提醒。
 
@@ -162,11 +184,13 @@ int main() {
 | 画字符格、差异刷新 | `canvas.h` |
 | 画边框、表格、进度条等成形元素 | `primitives.h` |
 | 读键鼠事件、raw 模式、终端尺寸 | `terminal_ui.h` |
+| VT 鼠标跟踪开关、鼠标报文解码 | `terminal_ui.h`（§4.6） |
+| 分栏比例钳制、矩形二分 | `layout.h` |
 | 颜色、主题 | `color.h`、`theme.h` |
 | UTF-8 宽度与截断 | `text_utils.h` |
 | 动画、缓动 | `animation.h` |
 | 文案翻译 | `i18n.h` |
-| 自绘控件、控件树、焦点 | `control/widget.h`、`control/mixin/*` |
+| 自绘控件、控件树、焦点、统一鼠标与悬浮态 | `control/widget.h`、`control/mixin/*` |
 | 常用控件（标签/按钮/输入/下拉…） | `control/widgets.h` |
 | 独立交互组件（输入框、菜单、列表、树） | `control/text_input.h`、`interactive_menu.h`、`list_view.h`、`tree_view_terminal.h` |
 | 日志、代码、Markdown 展示 | `control/console_output.h`、`code_renderer.h`、`markdown_renderer.h` |

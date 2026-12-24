@@ -94,7 +94,8 @@ explicit terminal_markdown_renderer(const rect& r);   // set_bounds(r)
 |---|---|
 | `void update(int delta_ms) override` | 仅转发基类 |
 | `void render(canvas& cvs) override` | 绘制段落与滚动条 |
-| `bool handle_key(int key_code) override` | 键盘滚动，见下表 |
+| `bool handle_key(int key_code) override` | 键盘与鼠标折键滚动，见下表 |
+| `bool handle_mouse(const terminal_mouse_event& m, const rect& bounds) override` | 滚轮滚动 3 行、move 驱动悬浮态（滚动条高亮） |
 | `bool is_focusable() const override` | 恒返回 `true` |
 
 `handle_key` 键位（字面常量，与键码表一致）：
@@ -107,6 +108,7 @@ explicit terminal_markdown_renderer(const rect& r);   // set_bounds(r)
 | `0x0108`（Page Down） | 下滚 10 行 | `true` |
 | `0x0105`（Home） | 到顶 | `true` |
 | `0x0106`（End） | 到底 | `true` |
+| `kMouseWheelUpKey` / `kMouseWheelDownKey` | 上 / 下滚 3 行（T10A） | `true` |
 | 其他 | 无 | `false` |
 
 控件禁用时一律返回 `false`。
@@ -139,20 +141,20 @@ explicit terminal_markdown_renderer(const rect& r);   // set_bounds(r)
 
 `render()` 从 `b.y - scroll_y_` 起自上而下累加段落高度，只画与 bounds 有交叠的段落，最后记录 `total_height_`（所有段落高度之和），超过视口时画滚动条。
 
-> ⚠️ 判定是“有交叠即整段绘制”，段落不做裁剪。滚动到中间时，上半截段落画在 bounds 之外的行上，可能覆盖相邻控件的区域；`canvas` 不裁剪。叠加到控件树时注意给该控件留独立区域。
+> ⚠️ 段落按行裁剪到 bounds 内（T5 修复）：交叠判定后逐行检查上下界，滚出上界的行与溢出下界的行一律跳过，不再画到控件之外；`canvas` 本身仍不裁剪，越界由本控件自行规避。
 
 > ⚠️ 渲染不清 bounds 背景。段落没覆盖到的行保留画布旧内容。
 
 各类段落画法：
 
-- 标题：`pal.title` 色。H1 加粗并在下一行画 `─` 装饰线（`pal.accent`，长度取标题字节数与宽度的较小值）；H2 加粗；H3 普通。
-- 代码块：逐字节画格，前景 `pal.accent`、背景 `pal.input_bg`。行数上限为 `bounds().height`。语言标注不显示。
+- 标题：`pal.title` 色。H1 加粗并在下一行画 `─` 装饰线（`pal.accent`，长度取截断后标题的显示宽度，T5 起按列数而非字节数）；H2 加粗；H3 普通。
+- 代码块：逐行经 `draw_text_bounded` 按 UTF-8 码点绘制（T5 修复，中文不再按字节碎裂），前景 `pal.accent`、背景 `pal.input_bg`；起始行加行数上限为 `bounds().height` 并在 bounds 下界截断。语言标注不显示。
 - 引用块：左侧 3 行 `│`（`pal.accent`），文本画在第 2 行、右移 2 列，颜色 `pal.dim`。每个引用行独立占 3 行，连续引用不合并。
 - 列表项：行首 `•`（`pal.accent`），文本右移 2 列，颜色 `pal.fg`。
 - 分隔线：整行 `─`，颜色 `pal.dim`。
 - 普通文本：走内联渲染。
 
-> ⚠️ 代码块与普通字符都是逐字节转 `char32_t` 画格。UTF-8 多字节文本（如中文）会按字节拆成多个字格显示，不可用。中文内容请放在标题、引用、列表、粗体路径（这些走 `draw_text_bounded`，多字节安全）之外自行验证，或等源码修复。
+> ✅ T5 已修复：普通文本与代码块改为 UTF-8 按码点绘制（经 `text_utils` 解码与截断，按显示宽度推进），中文等多字节文本与标题、引用、列表路径同样多字节安全。回归见 tests/ling_shu/test_lingshu_model_search.cpp 的 markdown 两用例。
 
 ### 5.4 内联格式
 
@@ -163,7 +165,7 @@ explicit terminal_markdown_renderer(const rect& r);   // set_bounds(r)
 
 未配对的 `**` 或反引号按普通字符显示。单星号斜体、`[text](url)` 链接、图片语法都不解析，原样按字符绘制。标题行内也不做内联解析。
 
-段内位置按字节计数（`x_offset` 用片段字节数推进），与 5.3 节的多字节问题是同一类限制。
+段内位置按显示宽度推进（T5 起 `x_offset` 用 `text_utils::string_width` 的列数推进，普通文本段先扫到下一个标记再整段 `draw_text_bounded`），多字节文本不再错位。
 
 ### 5.5 滚动条
 
@@ -222,7 +224,7 @@ int main() {
 
 **Q：中文显示成乱码怎么办？**
 
-代码块与普通文本路径按字节画格，多字节字符被拆开。这是当前实现限制，规避方式是把中文放在标题、引用块、列表项或 `**粗体**` 内（这些路径走 `draw_text_bounded`）。
+T5 起已修复：普通文本与代码块按 UTF-8 码点绘制，中文正常显示。若在更早版本遇到该问题，按版本升级即可。
 
 **Q：`#### 四级标题` 没有标题样式？**
 
@@ -234,7 +236,7 @@ int main() {
 
 **Q：滚动后上方的段落画到了控件外面？**
 
-见 5.3 节。段落整段绘制、不裁剪，交叠判定只决定画不画。给控件周围留出空间或在父容器里做裁剪。
+T5 起已修复：段落逐行裁剪到 bounds 内，滚出上界与溢出下界的行不再绘制。仍受版面宽度截断：超宽行按 bounds 宽度截断不折行（见 5.6）。
 
 **Q：`scroll_to_bottom()` 没生效？**
 

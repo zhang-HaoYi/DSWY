@@ -183,6 +183,44 @@ public:
         return true;
     }
 
+    /// @brief 统一鼠标入口：菜单内悬浮高亮、点击选择、滚轮移动选中
+    bool handle_mouse(const terminal_mouse_event& m, const rect& /*bounds*/) override {
+        if (!visible_ || !is_enabled()) {
+            set_hovered(false);
+            return false;
+        }
+        const rect menu_rect = {pos_x_, pos_y_, calculate_width(), calculate_height()};
+        const bool inside = menu_rect.contains(m.x, m.y);
+        if (m.type == terminal_mouse_event::kind::wheel) {
+            if (!inside) return false;
+            if (m.wheel_delta >= 0) select_prev();
+            else select_next();
+            return true;
+        }
+        if (m.type == terminal_mouse_event::kind::move) {
+            if (!inside) {
+                set_hovered(false);
+                return false;
+            }
+            const int item_y = m.y - pos_y_ - 1;
+            int current_item = 0;
+            for (std::size_t i = 0; i < items_.size(); ++i) {
+                if (item_y == current_item && !items_[i].is_separator &&
+                    items_[i].enabled) {
+                    selected_ = static_cast<int>(i);
+                    set_hovered(true);
+                    return true;
+                }
+                ++current_item;
+            }
+            set_hovered(false);
+            return false;
+        }
+        const bool pressed = (m.type == terminal_mouse_event::kind::press ||
+                              m.type == terminal_mouse_event::kind::double_click);
+        return handle_mouse(m.x, m.y, pressed);
+    }
+
 private:
     std::vector<popup_menu_item> items_;
     int pos_x_ = 0;

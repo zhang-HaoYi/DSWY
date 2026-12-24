@@ -47,6 +47,8 @@
 | `kv_cache_type` | 非空字符串 | f16 | KV 缓存量化类型 |
 | `cil_max_history` | 整数 > 0 | 8 | cil 前端每对话窗最大历史轮数（T10b） |
 
+TUI 设置页中文展示标签（T10B 靠齐 LM Studio 分组，仅影响展示，键名与 --set 口径均不变）：context_length 上下文长度、gpu_layers GPU 卸载层数、offload_kv_to_gpu 将 KV 缓存卸载到 GPU 内存、kv_cache_type KV 缓存类型、thread_count CPU 线程池大小、n_batch 评估批处理大小、mlock 保持模型在内存中、flash_attn Flash Attention、cil_max_history cil 最大历史轮数、kv_cache_budget_bytes KV 缓存字节预算、context_budget_tokens 上下文 token 预算。分组与折叠口径见 [tui.md](./tui.md) §10.2。
+
 资源预算键（T4，不进 `runtime_param_defaults()`，走独立的 `budget_config_keys()` 键表，默认 0 一律表示不设限）。**T1 起主来源是每模型 `config/model/<模型>/params.json`**（与运行参数键同待遇：`--set` 必须带 `model=`，`--show` 展示该模型值，缺目录缺文件回 0 = 不限）；`config.json` 里既有的预算键**降级为后端全局兜底**——`--server` 启动时无模型上下文，`role_server` 把它装进 `V1Config`，v1 jit 拉起命中模型参数文件时优先模型侧预算（含 0），缺该文件才用兜底值：
 
 | 键 | 类型 | 默认 | 说明 |
@@ -134,6 +136,7 @@ v1 API 键（T5，布尔量用 0/1、ttl 为非负整数秒；运行期语义见
 - T1 分目录迁移的覆盖钉在 `tests/ling_shu/test_lingshu_model_config.cpp`：两级与一级路径拼装及 README 路径 / 畸形模型名返回空路径 / 缺目录读内置默认且不写盘 / 写侧自动建目录、默认打底合并与二次写入不丢键 / 键面外键与非法值拒绝 / 预算两键在模型侧的 round-trip 与 3 GiB 不截断 / 旧 config.json 运行参数键不迁移不读取、预算键只作全局兜底仍可读、全局键照常生效 / 损坏 params.json 回默认记告警。
 - T4 资源预算的覆盖钉在 `tests/ling_shu/test_lingshu_memory_budget.cpp`：两预算键经 `write_model_params`/`load_model_params` 的 round-trip（T1 改写到 `config/model/<模型>/params.json`）与非法值拒绝、config.json 侧改道报错 / `kv_cache_budget_bytes = 3221225472`（3 GiB）写入读回不截断 / `runtime_param_defaults()` 仍为 9 键且不含预算键 / 超 KV 预算 rejected 退 1 且 reason 含「KV 缓存预算」/ 拒绝不记账 / `--ctx-size` 被钳制且位置不变 / 先钳制后算 KV。
 - T3 外部键与 T5 v1 键的配置面覆盖钉在 `tests/ling_shu/test_lingshu_external_memory.cpp` 的 `config_keys_roundtrip` 与 `tests/ling_shu/test_lingshu_v1_api.cpp` 的 `config_keys_defaults` / `config_keys_write_readback` / `config_keys_validate_reject`：四键默认值、写入读回、0/1 与 ttl 形态的非法值拒绝。
+- T6 设置页编辑链路的覆盖钉在 `tests/ling_shu/test_lingshu_tui_settings.cpp`：`settings_validate_edit` / `settings_apply_edit` 与 `--set` 同源（键面外键拒绝、形态非法拒绝、缺 `model=` 拒绝且不落盘）、伪造最小 GGUF 走完整 apply 链拦 `context_length` 超训练上限与 `gpu_layers` 超总层数、写入成功默认打底且二次写入不丢键、取值三来源（模型侧含 0 优先 / config.json 兜底降级告警 / 内置默认）与 11 键面顺序；T10B 另补分组/折叠/只读采样占位测试（`lmstudio_param_groups_cover_eleven_keys`、`grouped_display_lines_fold_and_toggle`、`lmstudio_llama_and_global_cards`、`grouped_fold_key_mouse_and_edit`，见 [tui.md](./tui.md) §9.1）。
 - C10：本 TU 只包含 `parser/json/json_value.h`，不与 `json_parser.h` 混包含。
 - 易错点：损坏文件不会被自动重写（首次生成只在文件缺失时触发）；`--set` 未知键与「运行参数键缺 `model=`」都是**业务失败退 1**，不是退 2（参数语法没错，是键不合法或归属文件不对）；`--help` 的键白名单平铺段已改为分流量口径（全局键写 `config.json`、模型参数键写 `config/model/<模型>/params.json` 且须带 `model=`），但仍是静态文本、不随新键自动增长（见 §1 展示口径），排查「能不能写」一律以报错信息与本页键表为准；同一模型用不同写法（`Qwen/x` 与裸名 `x`）会落到两个不同的 params.json，`--set` 与 `--show`/`--run` 必须用同一套模型名写法。
 
@@ -176,3 +179,4 @@ T1 模型参数分目录迁移：运行参数键与资源预算键从 exe 旁 `c
 | `--show` | 读 | 同文件 `do_show` 产出 `model_runtime_params`（11 键），`memory_budget_config` 也改读该模型预算两键；附 `model_params_file` / `model_params_source`（file 或 defaults）/ `model_runtime_warnings`（有告警才出现） |
 | `--run` | 读 | `examples/灵枢/src/roles/role_run.cpp` 第 2 步 `load_runtime_params(exe_dir, model_name, …)`；上下文预算改取该模型 `context_budget_tokens`（缺文件 0），未命中回内置默认 |
 | v1 jit 拉起 | 读 | `examples/灵枢/src/v1/v1_runtime.cpp` 的 `ensure_model` 按模型名读 `params.json`：文件存在则用模型侧预算（含 0），缺文件回落 `V1Config` 全局兜底 |
+| TUI 设置页（T6 / T10B） | 读写 | `examples/灵枢/src/ui/tui_page_settings.cpp` 的 `settings_apply_edit` 按 `--set` 同一口径分流（缺 `model=` 拒绝 → `is_model_param_key` 键面 → `validate_config_value` 形态 → gguf 固定内参越界 → `write_model_params`）；读侧展示按模型侧优先（含 0）、`config.json` 历史值兜底带降级告警、再内置默认；T10B 按 LM Studio 三层分组折展展示并标注中文标签，见 [tui.md](./tui.md) §10.2 |

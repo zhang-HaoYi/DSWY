@@ -9,7 +9,7 @@
  *   - property_mixin：基础属性（文本/名称/位置/尺寸/可见/启用/焦点）
  *   - style_mixin：样式管理（背景色/文本色/边框）
  *   - layout_mixin：布局响应（stretch_mode/anchor/on_parent_resize）
- *   - event_handler：按键处理
+ *   - event_handler：按键与鼠标处理、悬浮态
  *   - hierarchy_mixin：层级结构（子控件管理）
  *   - animation_mixin：帧驱动动画
  *
@@ -62,10 +62,46 @@ public:
     /// @brief 渲染到画布（在 bounds_ 内绘制，字符格后端）
     virtual void render(canvas& cvs) = 0;
 
-    /// @brief 按键处理入口（终端唯一输入源）
+    /// @brief 按键处理入口
     /// @return true 表示消费了该按键
     virtual bool handle_key(int key) {
         return mixin::event_handler<terminal_widget>::handle_key(key);
+    }
+
+    /// @brief 统一鼠标入口：先命中自身，再按子控件自身绝对矩形逆序分发
+    /// @param mouse 屏幕字符格坐标的鼠标事件
+    /// @param bounds 控件绘制矩形（绝对坐标，与 render 的 get_bounds() 同坐标系）
+    /// @return true 表示自身或子控件消费了该事件
+    virtual bool handle_mouse(const terminal_mouse_event& mouse, const rect& bounds) {
+        if (mouse.type == terminal_mouse_event::kind::move && !bounds.contains(mouse.x, mouse.y)) {
+            set_hovered(false);
+            for (const auto& c : children_) {
+                if (c) c->handle_mouse(mouse, c->get_bounds());
+            }
+            return false;
+        }
+        if (!is_enabled() || !is_visible() || !bounds.contains(mouse.x, mouse.y)) {
+            set_hovered(false);
+            return false;
+        }
+        if (mouse.type == terminal_mouse_event::kind::move) {
+            set_hovered(true);
+            clear_children_hover();
+        }
+        if (mixin::event_handler<terminal_widget>::handle_mouse(mouse, bounds)) {
+            return true;
+        }
+        for (auto it = children_.rbegin(); it != children_.rend(); ++it) {
+            if (*it && (*it)->is_visible() &&
+                (*it)->handle_mouse(mouse, (*it)->get_bounds())) {
+                return true;
+            }
+        }
+        return mouse.type == terminal_mouse_event::kind::move;
+    }
+
+    void set_hovered(bool hovered) override {
+        mixin::event_handler<terminal_widget>::set_hovered(hovered);
     }
 
     // ===== 焦点管理（对齐 Window） =====
@@ -125,6 +161,15 @@ public:
     }
 
 private:
+    /// @brief 清除子树悬浮态（move 分发前调用，避免消费即停漏清兄弟）
+    void clear_children_hover() {
+        for (const auto& c : children_) {
+            if (!c) continue;
+            c->set_hovered(false);
+            c->clear_children_hover();
+        }
+    }
+
     const terminal_palette* palette_ = nullptr;
     std::vector<terminal_widget_ptr> children_;   // 真实子控件列表（所有控件共享此基类持有）
 };

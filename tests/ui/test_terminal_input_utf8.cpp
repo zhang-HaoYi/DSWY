@@ -141,10 +141,10 @@ DEBUG_TEST(terminal_input_utf8, chinese_key_in_reaches_text_input) {
 // 4. Ctrl+V 产出粘贴键码 kPasteKey
 // ============================================================
 DEBUG_TEST(terminal_input_utf8, ctrl_v_yields_paste_key) {
-    // 左 Ctrl + V（0x16）
+    // 左 Ctrl + V（控制字节 0x16，键码为 kCtrlKeyBase | 0x16）
     input_event ev = translate(0x16, 0, LEFT_CTRL_PRESSED);
     DEBUG_EXPECT_EQ(terminal_ui_manager::kPasteKey, ev.key);
-    DEBUG_EXPECT_EQ(0x16, ev.key);
+    DEBUG_EXPECT_EQ(terminal_ui_manager::kCtrlKeyBase | 0x16, ev.key);
 
     // 右 Ctrl 同样识别
     ev = translate(0x16, 0, RIGHT_CTRL_PRESSED);
@@ -154,9 +154,9 @@ DEBUG_TEST(terminal_input_utf8, ctrl_v_yields_paste_key) {
     ev = translate(0x16, 0, 0);
     DEBUG_EXPECT_EQ(0, ev.key);
 
-    // Ctrl + 其他控制字符仍归 0（如 Ctrl+C 的 0x03）
+    // Ctrl 状态下的控制字符产出 Ctrl 键码（如 Ctrl+C 的 0x03 -> kCtrlKeyBase | 0x03）
     ev = translate(0x03, 0, LEFT_CTRL_PRESSED);
-    DEBUG_EXPECT_EQ(0, ev.key);
+    DEBUG_EXPECT_EQ(terminal_ui_manager::ctrl_key('c'), ev.key);
 }
 
 // ============================================================
