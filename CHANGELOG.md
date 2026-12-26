@@ -1,11 +1,30 @@
-# My_lib 变更日志
+# DSWY 变更日志
 
-本文档记录 My_lib 项目的重要变更和里程碑。
+本文档记录 DSWY 项目的重要变更和里程碑。
 
 **最新版本**: 1.14.35（已同步构建侧 `cmake/Variables.cmake` 与 `include/version.hpp`）
 **更新日期**: 2026-12-26（最新 Unreleased 条目；版本权威值取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`，仍为 1.14.35，本次未升号）
 **条目口径**：本文件为变更事实的唯一详载源（STANDARDS §9）；CONTEXT 只存进行时状态，README 只存对外摘要。
 
+
+## [Unreleased] - 2026-12-26（My_lib 专项 · 主库篇：DSWY 名称迁移与 README 瘦身）
+
+> 主库层面专项。用户裁定原话：「My_lib专项 主库篇」「名称迁移，根目录涉及的md等文件中的库名称由My_lib切换至DSWY（登山望远，寓意——底座要稳，视野要远）」「主库编译名称由mylib改为dswy并更改根目录对应文件的相应字段」「readme正文保留模块列表压缩其说明，并去除“AI — neural_network 已知限制与未来扩展”」「本次更改仅限主库层面（及cmake总库的编译目标与根目录，不涉及其他模块）」。版本未升号（仍 1.14.35）。
+
+### 🔧 Changed
+- **名称迁移（主库层面）**：根 README.md / STANDARDS.md / CONTEXT.md / CHANGELOG.md 标题与库名由 My_lib/MyLib/Mylib 迁至 DSWY，README 增「登山望远，寓意——底座要稳，视野要远」题记；根 CMakeLists.txt 头注与 README 快速开始/目录树同步。历史条目中的 My_lib 原话与路径引用保持原样。
+- **编译名称与可构建目标**：umbrella target `mylib` → `dswy`（根 CMakeLists.txt），由 INTERFACE 改为 STATIC 实体库（构建侧生成锚点 TU `dswy_anchor.cpp`，PUBLIC 链接全部已构建的 `mylib_*` 子模块，使 `cmake --build build --target dswy` 成为主库编译入口）；`MYLIB_PROJECT_NAME` → `dswy`（cmake/Variables.cmake），`vcpkg.json` name → `dswy`；安装导出集与配置桥接目标同步（`cmake/InstallRules.cmake`、`cmake/mylib-config.cmake.in`）。模块级 `MYLIB_*` 宏/变量与 `mylib_*` 子目标一律不动。
+- **README 瘦身**：「模块列表」保留全部模块行与链接，压缩说明列为摘要级；顶部进展摘要压缩为一段并链 CHANGELOG；删「AI — neural_network 已知限制与未来扩展」节。
+
+### 📊 验证
+- `cmake -S . -B build` 配置成功（项目名称 dswy，伞状目标 dswy 已创建，生成 `build/dswy.vcxproj`）。
+- `cmake --build build --config Release --target dswy` exit 0：`build/Release/dswy.lib` 产出，全部 35 个伞状子模块构建通过。Debug 配置同一目标在 `src/engine/ui_canvas_bridge.cpp` 命中既有 C1128（缺 /bigobj），属其他模块存量问题，本次未触碰。
+- 未升号，README/CHANGELOG/CONTEXT 顶部版本指针仍一致（1.14.35）。
+
+### 📌 挂账 / 注意
+- 本次仅完成主库层面迁移；`MYLIB_*` 前缀、`mylib_*` 模块目标、include/mylib/ 与各模块手册不在此次范围。
+
+---
 
 ## [Unreleased] - 2026-12-26（Robot Control 专项 bug 调优与 UI 反哺 RHI 化，T1–T7）
 

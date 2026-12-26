@@ -6,7 +6,7 @@
 # ==============================================================================
 # 项目元数据
 # ==============================================================================
-set(MYLIB_PROJECT_NAME "mylib")
+set(MYLIB_PROJECT_NAME "dswy")
 set(MYLIB_VERSION_MAJOR 1)
 set(MYLIB_VERSION_MINOR 14)
 set(MYLIB_VERSION_PATCH 35)

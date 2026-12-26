@@ -1,4 +1,4 @@
-# My_lib 开发规范 STANDARDS
+# DSWY 开发规范 STANDARDS
 
 > 适用范围：本仓库 include/、src/、tests/、examples/ 与开发手册的新增、变更内容；历史存量按 §0 渐进整改条款处置。
 > 权威样式：开发手册编写规范（§6）以 docs/开发手册/engine/ 为母本；测试框架说明见 include/debug/test.hpp 与 tests/README.md。

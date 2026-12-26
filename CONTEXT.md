@@ -1,4 +1,4 @@
-# My_lib 项目上下文
+# DSWY 项目上下文
 
 C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容层、UI 六大模块。
 
@@ -17,6 +17,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 
 | 阶段 | 状态 | 要点 |
 |------|------|------|
+| **My_lib 专项 · 主库篇（2026-12-26）** | ✅ 完成（仅主库层面） | 根文档库名 My_lib/MyLib/Mylib → DSWY（登山望远，寓意——底座要稳，视野要远）；umbrella target `mylib` → `dswy`（STATIC 实体库，可 `--target dswy` 编译主库），`MYLIB_PROJECT_NAME`/`vcpkg.json` name 同步；README 保留模块列表并压缩说明、删「AI — neural_network 已知限制与未来扩展」节。模块级 `MYLIB_*` 与 `mylib_*` 未动，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-26 条目。 |
 | **Robot Control 专项 bug 调优与 UI 反哺 RHI 化（2026-12-26）** | ✅ 完成（T1/T2/T2B/T3/T4/T5/T6/T7 全部质量轮与修复审查轮通过） | RealSense 同步枚举阻塞 detach 超时加固、yolov8pose 关键包实测导入与自动补装、双路 RGB 择一与双目 JPEG q90；3D 初始 yaw=0/pitch=-1.26 与左键 pan/滚轮 zoom/Ctrl+左键 orbit/eye.z>=0；UI 侧裸 GL 276→0、RHI 抽象补齐 GL/DX12 双后端；仿 ROS 动态绑定与格式不匹配弹窗、双侧 tooltip 对称；T5 回归 0x1282 与三视图 GL 状态泄漏修复、T1/T2 包子进程独立可见控制台与日志双写恢复；定向 CTest 14/14、t5-smoke 620 帧 0x1282=0。真机挂账见「已知问题」。方案 `docs/compose/plans/2026-12-25-2026-12-25-robot-control专项bug调优与UI反哺RHI化.md`，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-26 条目。 |
 | **v3 训练器专项三阶段三：混合精度与 DX12 工具链（T13–T20，2026-12-24）** | ✅ 完成（T13–T16/T10/T18-residual/materialize/T19/T20 各质量轮通过；T17 blocked：驱动 621.40 < 635.05） | E1 ≤100 必达达成（清洁窗中位 64.3408 ms/图；新 exe 非严格清洁窗 94.696 ms/图）；fp16 路线 A/B、RHI 描述符共享 slab 池 + 大缓存、Agility 1.621 + DXC 1.10 静态准备、纯拷贝消除 + GPU→Tensor 直写接管；SM 6.10 LinAlg 硬件矩阵核未引入（驱动门）；LICENSE=MITNC-1.0；publish.bat 删除待 GitHub Actions 打包；库改名与 My_lib 前缀迁移待做。方案 `docs/compose/plans/2026-12-19-v3训练器专项三-性能线10图1s.md`，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-24 条目。 |
 | **灵枢专项 TUI 构造与模型参数分目录（2026-12-24）** | ✅ 完成（T1–T9 + T8 最终质量轮 + T10 七项修复与修复审查轮通过；P1–P4 根文档补记完成） | 五页终端 TUI 与鼠标反哺（不引入 Window UI 构型）、--TUI 入口、Ctrl 键码与 Ctrl+D 下载覆盖层、每模型参数分目录、设置页靠齐 LM Studio 与搜索页量化变体；灵枢 ctest 31/31、C1–C10 与 STANDARDS §7 十项通过。方案 `docs/compose/plans/2026-12-22-2026-12-22-灵枢专项TUI构造与模型参数分目录.md`，载体 `docs/compose/checkpoints/s-a1cb615e76/`，详载见 [CHANGELOG.md](CHANGELOG.md) 2026-12-24 条目。 |
@@ -168,7 +169,7 @@ C++ 工具库，含 AI 网络、RHI 渲染、Audio 音频、CV 视觉、兼容�
 - ~~**游戏引擎基建 r4（r1 世界坐标层 2026-10-17、r2 上下文宿主层 2026-10-18、r3 ui 画布承接通路 2026-10-19 均已完成）**：仅剩 r4=runtime 接线与文档收尾~~ **✅ 已于 2026-10-20 完成——游戏引擎基建 r1–r4 全阶段收口**（r4 = `engine::core::register_engine_types()` 注册表接线 + `engine::core::engineLoop` 主循环脚手架 + test_engine_runtime 9 用例（ctest 5/5）+ 开发手册收尾；r2 回滚开关 `MYLIB_RHI_CONTEXT_HOST=0`，透明接入外部零改动；r3 桥见 `docs/开发手册/engine/core/ui_canvas_bridge.md`，r4 见 `docs/开发手册/engine/core/engine_registry.md` / `core/engine_loop.md`）
 
 ### 中优先
-- **v3 训练器专项三阶段三后续（2026-12-24）**：① T17 驱动 635.05 到位后接 SM 6.10 LinAlg 内核（pick_shader_sm610/探测接线）；② 库改名与 My_lib 前缀迁移；③ 以 GitHub Actions 打包脚本取代已删除的 publish.bat（版本取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`、根 LICENSE/third_party 随包、vcpkg 依赖许可生成 THIRD_PARTY_NOTICES）；④ E1 漂移归因与清洁窗复测。
+- **v3 训练器专项三阶段三后续（2026-12-24）**：① T17 驱动 635.05 到位后接 SM 6.10 LinAlg 内核（pick_shader_sm610/探测接线）；② 库改名与 My_lib 前缀迁移（主库层面已完成 DSWY 名称与 dswy 编译目标迁移，其余模块前缀待后续）；③ 以 GitHub Actions 打包脚本取代已删除的 publish.bat（版本取 `cmake/Variables.cmake` 的 `MYLIB_VERSION`、根 LICENSE/third_party 随包、vcpkg 依赖许可生成 THIRD_PARTY_NOTICES）；④ E1 漂移归因与清洁窗复测。
 - **多任务学习（P2）**：`NetworkConfig` 多 loss + 多 head + 任务权重，`DAGTrainer` 多梯度回传 + 辅助监督点。依赖 P1
 - **MoE 架构（P3）**：Expert / Gating / Top-K 选择 / Load Balancing Loss。依赖 P2
 - 剩余 GLSL 着色器 uniform 命名迁移（concat/dfl_decode/sort/batchnorm/layernorm forward shaders）（⚠️ 与 1.14.27 已修的 concat 静默错值缺陷是两回事）

@@ -52,7 +52,7 @@ set(MYLIB_ALL_TARGETS
     mylib_ui_rhi
     mylib_ui_core
     mylib_ui_terminal
-    mylib
+    dswy
 )
 
 # 过滤出实际存在的目标

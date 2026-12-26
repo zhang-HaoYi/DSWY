@@ -1,4 +1,6 @@
-# MyLib
+# DSWY
+
+> 登山望远，寓意——底座要稳，视野要远。
 
 一个综合性的 C++ 实用工具库，提供丰富的跨平台功能模块。
 
@@ -7,9 +9,7 @@
 **C++ 标准**: C++20
 **构建系统**: CMake 3.20+
 
-最新变更见 [CHANGELOG.md](CHANGELOG.md)（唯一详载源）；当前活跃方向、里程碑与挂账见 [CONTEXT.md](CONTEXT.md)。v3 训练器专项三（性能线 + 模型侧输出/验证线 T1–T7）已完成：默认 n=8、val_interval/val_loss、检测指标表 P/R/mAP50/mAP50-95；详见 CHANGELOG 2026-12-20 条目。数据集标注工具（examples/数据集标注）新增 train/val/test 划分编辑与 CSV/YOLO/DSWY 导出体现、DSWY 视频逐帧解码与导航、完整目录导出（annotations/instances.json + images/）；库侧加载 DSWY 不再依赖空白 ndjson 且图片按 dataset 路径定位；详见 CHANGELOG 2026-12-20 条目。runtime/device 显存与静态清单增强（2026-12-22，T0–T5）已完成：DXGI 进程内枚举取代 CIM 回退，显存真值不再受 32 位 AdapterRAM 截断，新增 hwinfo 可信字段静态清单（电池数据标注不准确）与 additive 环境拦截诊断，消费者零改动；详见 CHANGELOG 2026-12-22 条目。灵枢 task 接口与 llama 多后端安装增强（2026-12-22，T1–T6）已完成：install 异步 + GET /api/task 轮询修复 10s 误报、download/build 进度、四强制后端开关与 llama_backend 键、comm::git 进度回调反哺；详见 [CHANGELOG.md](CHANGELOG.md) 2026-12-22 条目。灵枢专项 TUI 构造与模型参数分目录（2026-12-24，T1–T9 + T8 最终质量轮 + T10 人工验收七项修复）已完成：五页终端 TUI 与鼠标反哺、--TUI 入口、Ctrl 键码与下载覆盖层、每模型参数分目录、搜索页量化变体；不引入 Window UI 构型；详见 [examples/灵枢/README.md](examples/灵枢/README.md) 与 [CHANGELOG.md](CHANGELOG.md) 2026-12-24 条目。
-v3 训练器专项三阶段三（2026-12-24，T13–T20）已完成：E1 ≤100 必达达成（清洁窗中位 64.3408 ms/图；新 exe 非严格清洁窗中位 94.696 ms/图）；fp16 路线 B、RHI 描述符共享池、Agility 1.621 + DXC 1.10 静态准备、materialize 直写接管；T17 SM 6.10 LinAlg 驱动门 blocked；详见 [CHANGELOG.md](CHANGELOG.md) 2026-12-24 条目。
-Robot Control 专项 bug 调优与 UI 反哺 RHI 化（2026-12-26，T1–T7 全部质量轮通过）已完成：RealSense/yolov8pose 崩溃取证与静态加固、双路 RGB 择一与双目 JPEG、3D 机位与地面限制、UI 侧彻底 RHI 化与抽象补齐、仿 ROS 动态绑定与格式弹窗、双侧 tooltip 对称、包子进程独立可见控制台与日志双写；真机门按挂账保留；详见 [CHANGELOG.md](CHANGELOG.md) 2026-12-26 条目。
+最新变更见 [CHANGELOG.md](CHANGELOG.md)（唯一详载源）；当前活跃方向、里程碑与挂账见 [CONTEXT.md](CONTEXT.md)。近期已完成：v3 训练器专项三（性能线 + 模型侧输出/验证线、混合精度与 DX12 工具链）、数据集标注工具与 DSWY 视频逐帧解码、runtime/device 显存与静态清单增强、灵枢 task 接口与 TUI、Robot Control 专项 bug 调优与 UI 反哺 RHI 化；各专项详见 CHANGELOG 对应条目。
 
 **开发规范（命名 / 文件编排 / 注释 / 测试 / examples 交付 / 开发手册）见 [STANDARDS.md](STANDARDS.md)——新增与变更代码必须遵守，历史存量按其 §0 渐进整改。**
 
@@ -18,7 +18,7 @@ Robot Control 专项 bug 调优与 UI 反哺 RHI 化（2026-12-26，T1–T7 全�
 ```bash
 # 克隆仓库
 git clone <repository-url>
-cd My_lib
+cd DSWY
 
 # 方式一：使用 CMake Preset（推荐）
 cmake --preset x64-debug
@@ -161,11 +161,11 @@ cmake --preset x64-debug-manifest
 
 ### 构建目标
 
-通过 umbrella target `mylib`（INTERFACE）可一次性链接所有模块；按需可单独构建子目标：
+通过 umbrella target `dswy`（STATIC，锚点 TU + PUBLIC 链接所有子模块）可一次性编链所有模块（`cmake --build build --target dswy`）；按需可单独构建子目标：
 
 | 目标 | 说明 | 库类型 |
 |------|------|--------|
-| `mylib` | 总入口，链接所有子模块 | INTERFACE |
+| `dswy` | 主库总入口，链接所有子模块 | STATIC |
 | `mylib_debug` / `mylib_debug_test` | 调试工具集 / debug::test 测试框架 | STATIC |
 | `mylib_message` / `mylib_message_node` | 日志系统 / Node 子系统 | STATIC |
 | `mylib_id` | UID 生成（uid.cpp、window_id.cpp） | STATIC |
@@ -203,18 +203,18 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [message](include/message/README.md) | 日志系统：异步归档、控制台操作、ANSI 颜色、进度条、桌面通知、TensorBoard Logger、{} 格式化输入、scanf 风格类型限定输入、Node 子系统（仿 ROS 订阅式收发：同进程共享路由 + 跨进程 Master 订阅注册/发布扇出、RPC 服务、组播发现带订阅表、命名空间隔离、定向组播 `publish_to`，跨进程传输用自实现网络库、httplib 可选兜底；含 Python 侧载接入） | STATIC | [docs](docs/开发手册/message/) |
+| [message](include/message/README.md) | 日志系统：异步归档、控制台/颜色/进度条/通知、格式化输入，Node 订阅式消息收发（仿 ROS） | STATIC | [docs](docs/开发手册/message/) |
 | [id](include/id/README.md) | 唯一标识符（UID/窗口 ID）生成与管理，线程安全 | STATIC | — |
-| [debug](include/debug/README.md) | 调试工具集：断言、栈回溯、符号解析、崩溃安全 + debug::test 单元测试框架 | STATIC | [docs](docs/开发手册/debug/) |
+| [debug](include/debug/README.md) | 断言、栈回溯、符号解析、崩溃安全 + debug::test 单元测试框架 | STATIC | [docs](docs/开发手册/debug/) |
 
 ### 核心模块
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [config](include/config/README.md) | JSON 配置管理：单例模式、嵌套键查询、线程安全读写锁 | STATIC | — |
-| [parser](include/parser/README.md) | 文本解析统一模块（argparse/core/html/json/onnx/yaml/dswy）：HTML 解析/DOM 树/序列化、JS 桥接（QuickJS-ng 条件编译）、命令行参数、JSON、YAML（通用，自研）、标准 ONNX（protobuf）、DSWY 编解码、通用文本流 | STATIC | [docs](docs/开发手册/parser/) |
-| [file](include/file/README.md) | 跨平台文件/路径操作，多编码读取（GBK/UTF-8/UTF-16）、目录遍历、文件搜索 | STATIC | — |
-| [runtime](include/runtime/) | 运行时基础设施：线程池（动态扩展、任务令牌）+ 内存池（预算控制、BufferPool、Arena、TypedPool）+ 设备能力检测（CPU 指令集/GPU 可插拔探测/性能监视）+ 通用注册表（线程安全键值存储 + 类型/工厂注册）+ 周期定时器 | STATIC | [docs](docs/开发手册/runtime/) |
+| [config](include/config/README.md) | JSON 配置管理：单例、嵌套键查询、线程安全读写锁 | STATIC | — |
+| [parser](include/parser/README.md) | 文本解析统一模块（argparse/core/html/json/onnx/yaml/dswy） | STATIC | [docs](docs/开发手册/parser/) |
+| [file](include/file/README.md) | 跨平台文件/路径操作，多编码读取、目录遍历、文件搜索 | STATIC | — |
+| [runtime](include/runtime/) | 运行时基础设施：线程池、内存池、设备能力检测、通用注册表、周期定时器 | STATIC | [docs](docs/开发手册/runtime/) |
 | [module_loader](include/module_loader/README.md) | 动态模块加载、依赖拓扑排序、循环检测、生命周期管理 | STATIC | — |
 | [version](include/version.hpp) | 版本号定义 | HEADER_ONLY | — |
 | [mylib_modules](include/mylib_modules.h) | 模块列表枚举 | HEADER_ONLY | — |
@@ -225,15 +225,15 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [network](include/network/README.md) | 跨平台 TCP/UDP/HTTP 网络通信，RAII、异步回调、路由匹配、组播发现、HTTP API（客户端/服务器/解析器）、平台错误层 | STATIC | [docs](docs/开发手册/network/) |
-| [communication](include/communication/README.md) | 进程间通信（IPC）核心：ProcessPipe / shell / 模块封装，子模块含 Python（venv/uv）、aria2 下载（RPC）、FFmpeg 视频音频处理、Whisper 语音识别（whisper_worker 运行时）、Git、llama、Docker IPC | STATIC | [docs](docs/开发手册/communication/) |
+| [network](include/network/README.md) | 跨平台 TCP/UDP/HTTP 网络通信，RAII、异步回调、路由匹配、组播发现、平台错误层 | STATIC | [docs](docs/开发手册/network/) |
+| [communication](include/communication/README.md) | 进程间通信（IPC）核心：ProcessPipe / shell 封装，外部工具子模块（Python/aria2/FFmpeg/Whisper/Git/llama/Docker） | STATIC | [docs](docs/开发手册/communication/) |
 
 ### 工具模块
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
 | [argparse](include/parser/argparse/) | 轻量级命令行参数解析器，类 Python argparse API | INTERFACE | [include/parser](include/parser/README.md) |
-| [communication/adb](include/communication/adb/README.md) | ADB Android 设备管理、screenrecord 屏幕流、单指触控、uiautomator UI 树（零 OpenCV） | STATIC | [docs](docs/开发手册/communication/) |
+| [communication/adb](include/communication/adb/README.md) | ADB Android 设备管理、屏幕流、触控与 UI 树（零 OpenCV） | STATIC | [docs](docs/开发手册/communication/) |
 | [communication/docker](include/communication/docker/README.md) | Docker IPC：命令透传与容器/镜像/网络封装 | STATIC | — |
 | [communication/git](include/communication/git/README.md) / [llama](include/communication/llama/README.md) | Git 操作封装 / llama 进程封装 | STATIC | [docs](docs/开发手册/communication/llama/) |
 
@@ -243,40 +243,40 @@ cmake --preset x64-debug-manifest
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [AI/neural_network](include/AI/neural_network/README.md) | 神经网络现行中心（模块化，配置驱动）：**布局抽象**（`LayoutKind` image/sequence，注册时声明布局，DAG 构建时校验兼容性）；13 种注册算子（Conv2d/BN/Dense/ReLU/Sigmoid/SiLU/MaxPool/AvgPool/Upsample/Concat/C2f/SPPF/DetectHead）+ **融合算子 `conv_bn_silu`**（推理态 conv→bn→silu 单 pass 融合，GPU 已生效）；**DAG 自动推导**（`fuse_conv_bn_silu` pass）+ **路由一致性**（`DAGBuildResult.connections` 保存融合后生效连接）；**注册根治**（`ensure_built_in_registered()` 幂等入口，消除 45+ 处 force_register 冗余）；**CMake 拆分**（`mylib_ai_neural_network` 独立目标，v3 新栈另拆 6 个子目标）；YoloV8 联合损失（CIoU+BCE+DFL）、DAG 构建器、DAGTrainer（按 connections 拓扑执行前向/反向，检测损失走整批 [B,C,H,W] 一次前向 + 逐样本损失/梯度切片 + 整批一次反向；val/test 评估走 Dataset 基类统一 `indices_by_split` 接口）、TaskAlignedAssigner 目标分配、Optimizer（SGD/Adam/AdamW）、LRScheduler、DataLoader + DetectDataset、InferenceEngine DAG 模式+DFL decode+NMS、**AsyncInferenceEngine 异步流水线**（单 worker 串行 predict + 有界输入队列深度 2 DropOldest + 结果单槽最新覆盖 + AsyncResult frame_id，demo 最新框表模式消费；submit_frame 裸帧提交 worker 内 letterbox + motion_compensator 运动补偿取结果侧速度×延迟外推框，默认开）、CheckpointIO（JSON/YAML/ONNX）、YOLOv8n/s/m/l/x 预设配置、VersionRouter + V1/V2 Handler；**GPU 权重驻留**（Parameter 版本号置脏、conv2d/dense 权重 GPU 驻留零重传、BN 训练态统计驻留 GPU、SPPF 整链 GPU 驻留前向）；**全算子 GPU 常驻反向**（Activation/Dense/ChannelSlice/Concat/ElementwiseAdd/LayoutAdaptor/DetectHead/Attention 均有 backward_gpu 链路，trainer bwd_gpu_multi 多输出接线；fp16 packed 变体全链 + fp16/32 混合态审计）；**GPU 大图切分保护**（RHI `device_info` 设备限制 + `max_tile_elements()` 16M 兜底）；**显存监控 + GL 错误链路**（`query_vram()`、大缓冲分配落盘、dispatch 错误经 `take_last_error()` 传播）；**v3 新栈**（IR→compile→executor→train，生产化见 CHANGELOG 2026-12-17 条目） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
-| [AI/network](include/AI/network/README.md) | 旧分支神经网络框架（**已停止维护**，代码保留并继续构建 `mylib_ai_network` / `mylib_ai_network_gpu`；功能由 AI/neural_network 承接，本 README 不再展开） | STATIC | [docs](docs/开发手册/ai/network/) |
-| [AI/client](include/AI/client/README.md) | 统一 LLM 客户端：OpenAI / Anthropic / Ollama / MiMo / LM Studio，流式输出、工具调用、深度思考、SSE 解析器（4 格式自动识别）、LRU+TTL+磁盘持久化缓存、多后端并发池 | STATIC | [docs](docs/开发手册/ai/client/) |
+| [AI/neural_network](include/AI/neural_network/README.md) | 配置驱动、DAG 化的神经网络现行中心（算子注册、GPU 常驻前反向、v3 新栈） | STATIC | [docs](docs/开发手册/ai/neural_network/) |
+| [AI/network](include/AI/network/README.md) | 旧分支神经网络框架（已停止维护，代码保留构建；功能由 AI/neural_network 承接） | STATIC | [docs](docs/开发手册/ai/network/) |
+| [AI/client](include/AI/client/README.md) | 统一 LLM 客户端（OpenAI/Anthropic/Ollama/MiMo/LM Studio），流式输出、工具调用、缓存与并发池 | STATIC | [docs](docs/开发手册/ai/client/) |
 | [AI/tool](include/AI/tool/) | 工具定义与执行：工具列表、Python venv、内嵌工具、ToolExecutor | STATIC | [docs](docs/开发手册/ai/tool/) |
-| [AI/agent](include/AI/agent/) | 配置驱动、后端无关的 agent 基础：JSON 定义解析/校验/序列化、能力策略与受限写入预算门控、runtime 注册表过滤、上下文装配与渲染、意图解析与校验、MES::_log 时间窗节流（无常驻线程与模型调用） | STATIC | [docs](docs/开发手册/ai/agent/) |
-| [AI/inference](include/AI/inference/README.md) | AI 黑盒推理框架（`AI::inference`，`from()` 链式 API，文件→适配器黑盒路由；实现并入 `mylib_ai_network`） | （含于 mylib_ai_network） | — |
+| [AI/agent](include/AI/agent/) | 配置驱动、后端无关的 agent 基础：定义解析、能力策略、上下文装配、意图解析与日志节流 | STATIC | [docs](docs/开发手册/ai/agent/) |
+| [AI/inference](include/AI/inference/README.md) | AI 黑盒推理框架（`AI::inference`，`from()` 链式 API；实现并入 `mylib_ai_network`） | （含于 mylib_ai_network） | — |
 | [AI/tts](include/AI/tts/tts_interface.h) | 语音合成接口 | HEADER_ONLY | — |
-| [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端，多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
+| [audio](include/audio/README.md) | 工厂模式音频系统：SDL2 后端、多轨道混音，支持 OGG/MP3/FLAC | STATIC | — |
 
 ### 计算机视觉模块
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [CV](include/CV/) | 计算机视觉模块：图像缩放（Lanczos/CAS锐化）、帧插值（光流法）、图像哈希（aHash/dHash/pHash/颜色直方图）、ORB 特征检测与匹配（OrbDetector 复用实例、均匀网格筛选、可选 CLAHE/LSD、BF/Good/FLANN 匹配）、Felzenszwalb 图像分割、绘图子模块（`CV::plot`：折线图/混淆矩阵/标签分布 + 多图拼版，轴范围/刻度/图例自动推导）、stb_image IO（load_image / save_image：png/jpg/bmp 落盘、自动建父目录）、相机采集（RgbCamera 单目 / StereoCamera 双目：拼接布局自动判定 + 深度图 GPU compute 四段管线（匹配→左右一致性→EMA 时域平滑，7 张常驻纹理复用）回退 SGBM / RealSenseCamera 深度相机（librealsense2，`find_package QUIET` 缺省降级 stub）；打开提速/验收/兜底两处共享同源实现 `camera/camera_backend_utils.h`（`CV::camera_backend`，header-only））、系统截图（GDI / GDI+ / BitBlt 方案，scheme 统一 API 支持全屏/指定窗口抓取，联合构建可切六 scheme）、GPU 加速后端（RHI OpenGL/DX12 双后端 5 算子全支持、大图 tile 切分保护、纹理/staging LRU 缓存、插帧批处理、金字塔光流（低分辨率反向流 + FP16 rg16f 链路）、插帧质量补偿（软空洞标记/空洞填充/边缘感知混合）、CAS 锐化 GPU 入口；着色器按文件拆分于 gpu/shaders/） | STATIC | [开发手册](docs/开发手册/cv/) |
+| [CV](include/CV/) | 图像缩放/插值/哈希/特征匹配/分割/绘图、相机采集与深度、系统截图、GPU 加速后端 | STATIC | [开发手册](docs/开发手册/cv/) |
 
 ### 图形渲染模块
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [rhi](include/rhi/README.md) | 渲染硬件接口抽象层：OpenGL 4.6 / DirectX 12 / Vulkan（`MYLIB_RHI_WITH_VULKAN`）、**后端显式注册**（唯一入口 `force_register_all()` + `backend_registry::instance()` 首用防御兜底 + `MYLIB_RHI_HAS_*` 全局存在性宏，见 [CHANGELOG.md](CHANGELOG.md) 对应条目）、PBR 材质、场景图、后处理、WebUI（HTTP/WebSocket服务器、WebGL 2.0命令翻译、资源管理）、**调试层**（单一开关 `RHI_DEBUG_ENABLE`，关闭态零成本，见 [CHANGELOG.md](CHANGELOG.md) 对应条目）、资产加载、字形图集（glyph_atlas）、SDF 圆角矩形/文本渲染、字体 fallback 链 | STATIC | [docs](docs/开发手册/rhi/) |
+| [rhi](include/rhi/README.md) | 渲染硬件接口抽象层：OpenGL 4.6 / DirectX 12 / Vulkan，PBR、场景图、后处理、WebUI、调试层与 SDF 文本渲染 | STATIC | [docs](docs/开发手册/rhi/) |
 
 ### 游戏引擎模块
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [engine](include/engine/) | 游戏引擎基建（大前期，r1–r5 + 模型层已落地）：**r1 坐标层** `engine::core`（`core/coordinate.h`——右手系、+Y 上、单位米、欧拉角 YXZ、`clip_space{opengl,directx12}` perspective/ortho、`look_at`/`unproject`/`screen_to_ray`）；**r2 上下文宿主层**（`core/context_host.h`——GL share group / DX12 device 归并、引用计数与乱序析构防御、回滚开关 `MYLIB_RHI_CONTEXT_HOST`）；**r3 ui 画布承接**（`core/ui_canvas_bridge.h`——经 ui 自绘画布 `set_paint` 直出，SDL2 门禁）；**r4 runtime 接线**（`core/engine_registry.h` 幂等注册 + `core/engine_loop.h` 主循环，DEPENDS +runtime）；**r5 ECS**（`ecs/`——entity/view/system/storage/world 组件体系）；**模型层**（`asset/model/`——model_dispatcher + gltf/obj/stl/pmx，云杼「模型预览」验证）；测试见 `tests/engine/`（coordinate / context_host / ui_canvas_bridge / engine_runtime / ecs / model_dispatcher / depth_backproject_cv，输出 `build/tests/<配置>/engine/`） | STATIC（`mylib_engine`；coordinate.h 仍 header-only） | [docs](docs/开发手册/engine/) |
+| [engine](include/engine/) | 游戏引擎基建（r1–r5 + 模型层）：坐标层、上下文宿主、UI 画布承接、runtime 接线、ECS、模型分发 | STATIC（`mylib_engine`；coordinate.h 仍 header-only） | [docs](docs/开发手册/engine/) |
 
 ### 用户界面模块
 
 | 模块 | 说明 | 库类型 | 文档 |
 |------|------|--------|------|
-| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、多窗口系统、侧边栏、拉伸布局引擎、动画引擎（easing/tween/animation_manager）、console_output 控件（ANSI 色/环形缓冲）、TreeView 控件、Markdown 渲染器、Dock 停靠系统、**声明式+无阻塞重构**：主题令牌（theme_tokens，S0）＋声明式地基（`ui_node` IR＋代码内联 DSL＋数据绑定骨架＋声明式编译器，S1）＋声明式布局引擎（约束＋两趟求解 box_solver，S2）＋无阻塞异步（后台调度+回投+主循环去忙等，S3）＋HTML 语义声明＋JS 声明式绑定（与 DSL 同 IR，S4）＋无边框外壳（frameless_window 声明式工厂，S4.5）＋验收修补 T1–T3（声明式 view 视图、sdl2 资源析构安全、`window_ui_demo` 交互式验收程序） | STATIC | [docs](docs/开发手册/ui/Window/) |
-| [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 双缓冲差异渲染（逐格 diff + 单次写入 + 无变化零 I/O）+ 屏幕归属协调（多画布叠加处理）、UTF-8/CJK 支持、交互控件（TextInput/Spinner/ListView/TreeView/InteractiveMenu）、OpenCode 主题 | STATIC（`mylib_ui_terminal`） | [docs](docs/开发手册/ui/Terminal/) |
-| [UI/Widget](include/UI/Widget/README.md) | 控件树体系：widget_node 树、HTML 往返（to_html / parse）、终端根解析、`widget_result` 错误返回 | STATIC | — |
+| [UI/Window](include/UI/Window/README.md) | 窗口 UI：23+ 控件、Fluent/Material 主题、SDL2/OpenGL/DX12 后端、布局与动画引擎、声明式与无阻塞重构 | STATIC | [docs](docs/开发手册/ui/Window/) |
+| [UI/Terminal](include/UI/Terminal/README.md) | 终端 UI：Canvas 双缓冲差异渲染、UTF-8/CJK、交互控件、OpenCode 主题 | STATIC（`mylib_ui_terminal`） | [docs](docs/开发手册/ui/Terminal/) |
+| [UI/Widget](include/UI/Widget/README.md) | 控件树体系：widget_node 树、HTML 往返、终端根解析、`widget_result` 错误返回 | STATIC | — |
 
 ## 统一错误处理
 
@@ -369,7 +369,7 @@ if (result.ok()) {
 > 以下目录树基于当前仓库实际结构生成，已排除隐藏文件与构建输出目录（`build/`、`build-linux/`、`build-t4-model/`、`Testing/`）。第三方运行时与资源目录仅展示顶层，具体内容见源码。
 
 ```
-My_lib/
+DSWY/
 ├── cmake/                          # CMake 模块与构建工具函数
 │   ├── DependencyManager.cmake
 │   ├── InstallRules.cmake
@@ -647,19 +647,6 @@ ctest -C Debug --test-dir build --output-on-failure
 | 根文档职责分工（README/CHANGELOG/CONTEXT/STANDARDS） | §9 |
 
 > 旧表述「全中文注释和命名」与 §1 命名规范相左，已删；标识符按 §1 取蛇形/大驼峰，注释可用中英文混写（§3.1）。
-
-## AI — neural_network 已知限制与未来扩展
-
-> 现行神经网络中心：[include/AI/neural_network](include/AI/neural_network/README.md)，手册 [docs/开发手册/ai/neural_network/](docs/开发手册/ai/neural_network/)。下表按现行分支口径整理；旧 `AI/network` 分支已停止维护，不在本表范围。
-
-| 维度 | 当前状态 | 未来扩展方向 |
-|------|----------|-------------|
-| **模型支持** | YOLOv8（CNN）等 DAG 算子网络，**JSON 配置驱动**（`config_parser` + yolov8n/s/m/l/x 五规模预设）；算子经注册表动态注册 | Transformer 等更多结构；更多自定义算子/损失注册 |
-| **数据集格式** | NDJSON（转 COCO 缓存）、COCO JSON 直读、DSWY 直读，`[type]+fallback` 回退链（`dataset_registry`） | VOC、YOLO 标签直接加载 |
-| **验证策略** | val split 分流（`indices_by_split("val")`，空回退 train 索引）+ val/test 推理评估接口 | mAP、OKS、PCK 等检测/关键点指标（v3 指标层未实现） |
-| **GPU 训练** | CPU / RHI（DX12、OpenGL）后端，batch>1 已验证；fp16 混合精度（库层 `autocast` 缺省关、demo 缺省开）；全算子 GPU 常驻反向；**v3 训练仅支持 CPU/DX12（OpenGL 确定性拒绝）** | 多 GPU 数据并行、分布式训练 |
-| **模型格式** | CheckpointIO 三格式 JSON / YAML / ONNX（`_config.json` 为 v1 专属）；v3 训练产物 ONNX-only | PyTorch 权重转换、TensorRT 加速 |
-| **可视化** | PNG 落盘（`CV::plot`：loss/lr/pr/f1/混淆矩阵/summary + 逐 epoch 校验图） | TensorBoard 接入（logger 已在 message 模块，AI 训练侧尚未接入）；交互式可视化 |
 
 ## 许可证
 

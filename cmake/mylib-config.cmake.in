@@ -7,10 +7,10 @@
 include("${CMAKE_CURRENT_LIST_DIR}/mylib-targets.cmake")
 
 # 创建无命名空间桥接目标，兼容 add_subdirectory 模式的使用方式
-# 消费者统一用 target_link_libraries(... mylib) 即可
-if(NOT TARGET mylib)
-    add_library(mylib INTERFACE)
-    target_link_libraries(mylib INTERFACE mylib::mylib)
+# 消费者统一用 target_link_libraries(... dswy) 即可
+if(NOT TARGET dswy)
+    add_library(dswy INTERFACE)
+    target_link_libraries(dswy INTERFACE mylib::dswy)
 endif()
 
 # 已知组件列表（对应 mylib_<name> 目标）

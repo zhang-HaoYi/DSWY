@@ -1,5 +1,5 @@
 # ==============================================================================
-# Mylib 主构建配置
+# DSWY 主构建配置
 # 采用变量解构方式统一管理项目配置
 # ==============================================================================
 
@@ -220,7 +220,7 @@ endif()
 add_subdirectory(src)
 
 # ==============================================================================
-# 伞状目标：统一链接所有已构建的 mylib_ 模块
+# 伞状目标：统一链接所有已构建的 mylib_ 模块（主库编译名 dswy）
 # ==============================================================================
 set(_MYLIB_UMBRELLA_SUBTARGETS
     mylib_debug     mylib_message   mylib_id        mylib_config    mylib_file      mylib_argparse
@@ -245,8 +245,15 @@ foreach(_t ${_MYLIB_UMBRELLA_SUBTARGETS})
         list(APPEND _MYLIB_UMBRELLA_LIBS ${_t})
     endif()
 endforeach()
-add_library(mylib INTERFACE)
-target_link_libraries(mylib INTERFACE ${_MYLIB_UMBRELLA_LIBS})
+# 生成锚点 TU，使 dswy 成为可独立构建的实体静态库目标：
+# cmake --build build --target dswy 即编译主库全部模块（不含测试与示例）。
+set(_DSWY_ANCHOR_CPP "${CMAKE_CURRENT_BINARY_DIR}/dswy_anchor.cpp")
+file(WRITE "${_DSWY_ANCHOR_CPP}"
+    "// DSWY 主库目标锚点（由根 CMakeLists.txt 生成）\n"
+    "namespace dswy { constexpr int umbrella_anchor = 1; }\n"
+)
+add_library(dswy STATIC "${_DSWY_ANCHOR_CPP}")
+target_link_libraries(dswy PUBLIC ${_MYLIB_UMBRELLA_LIBS})
 # T3 Vulkan 后端：伞状目标**仅以 BUILD_INTERFACE 挂入**。
 # 原因：cmake/InstallRules.cmake 的导出集 MYLIB_ALL_TARGETS 尚未收录
 # mylib_rhi_vulkan（该文件不在 T3 允许修改清单内），若直接放进上面的
@@ -256,9 +263,9 @@ target_link_libraries(mylib INTERFACE ${_MYLIB_UMBRELLA_LIBS})
 # MYLIB_RHI_HAS_VULKAN 未定义、无需该符号），构建树消费者照常获得
 # 符号面补链（触达 instance()/force_register_all 的 TU 须链全部已构建后端）。
 if(TARGET mylib_rhi_vulkan)
-    target_link_libraries(mylib INTERFACE $<BUILD_INTERFACE:mylib_rhi_vulkan>)
+    target_link_libraries(dswy PUBLIC $<BUILD_INTERFACE:mylib_rhi_vulkan>)
 endif()
-mylib_log_config("伞状目标 mylib" "已创建，包含 ${_MYLIB_UMBRELLA_LIBS} 个模块")
+mylib_log_config("伞状目标 dswy" "已创建，包含 ${_MYLIB_UMBRELLA_LIBS} 个模块")
 
 # ==============================================================================
 # 测试
