@@ -44,7 +44,7 @@ cmake --build build --config Release --target test_ai
 # 仅编译单个测试（其余测试目标不参与构建）
 cmake --build build --config Release --target test_yolov8
 cmake --build build --config Release --target test_model_save
-cmake --build build --config Release --target test_message
+cmake --build build --config Release --target test_message_basic
 ```
 
 通过 `--target <测试目标名>` 即可实现指定测试名称的单独编译。
@@ -54,8 +54,10 @@ cmake --build build --config Release --target test_message
 其他模块的测试目标同样以目标名编译：
 
 ```bash
-cmake --build build --config Release --target test_message   # message 模块
-cmake --build build --config Release --target test_runtime   # runtime 模块
+cmake --build build --config Release --target test_message   # message 模块总编译目标
+cmake --build build --config Release --target test_runtime   # runtime 模块总编译目标
+cmake --build build --config Release --target test_id        # id 模块总编译目标
+cmake --build build --config Release --target test_file      # file 模块总编译目标
 cmake --build build --config Release --target test_parser    # parser 模块
 ```
 

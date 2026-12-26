@@ -159,6 +159,8 @@ cmake --preset x64-debug-manifest
 | `MYLIB_RHI_WITH_VULKAN` | `ON` | 构建 Vulkan RHI 后端（仍需 find_package(Vulkan) 成功） |
 | `MYLIB_PARSER_ENABLE_JS` | `OFF` | parser 的 JS 桥接（`x64-debug`/`x64-release` preset 置 ON，引擎 quickjs-ng） |
 
+> 基础组件一期起，`cmake/Variables.cmake` 与 `cmake/DSWYDebugConfig.cmake` 派生同名同值 `DSWY_*` 规范变量（`DSWY_BUILD_TESTS`、`DSWY_ENABLE_ASAN`、`DSWY_DEBUG_LAYER`、`DSWY_BUILD_TESTING` 等，`DSWY_BUILD_TESTING` 与 `DEBUG_BUILD_TESTING` 双向同步）；CMake 入口仍兼容 `MYLIB_*`，C++ 侧调试/条件变量统一见 `include/debug/debug_config.hpp`，导出宏规范名为 `DSWY_API`（`MYLIB_API` 兼容别名）。
+
 ### 构建目标
 
 通过 umbrella target `dswy`（STATIC，锚点 TU + PUBLIC 链接所有子模块）可一次性编链所有模块（`cmake --build build --target dswy`）；按需可单独构建子目标：
@@ -166,14 +168,14 @@ cmake --preset x64-debug-manifest
 | 目标 | 说明 | 库类型 |
 |------|------|--------|
 | `dswy` | 主库总入口，链接所有子模块 | STATIC |
-| `mylib_debug` / `mylib_debug_test` | 调试工具集 / debug::test 测试框架 | STATIC |
-| `mylib_message` / `mylib_message_node` | 日志系统 / Node 子系统 | STATIC |
-| `mylib_id` | UID 生成（uid.cpp、window_id.cpp） | STATIC |
+| `dswy_debug`（别名 `mylib_debug`） / `dswy_debug_test`（别名 `mylib_debug_test`） | 调试工具集 / debug::test 测试框架 | STATIC |
+| `dswy_message`（别名 `mylib_message`） / `dswy_message_node`（别名 `mylib_message_node`） | 日志系统 / Node 子系统 | STATIC |
+| `dswy_id`（别名 `mylib_id`） | UID 生成（uid.cpp、window_id.cpp） | STATIC |
 | `mylib_config` | 配置管理 | STATIC |
-| `mylib_file` | 文件操作 | STATIC |
+| `dswy_file`（别名 `mylib_file`） | 文件操作 | STATIC |
 | `mylib_argparse` | 命令行解析 | INTERFACE |
 | `mylib_parser` | 文本解析统一模块 | STATIC |
-| `mylib_runtime` + `mylib_runtime_memory` / `_device` / `_registry` | 运行时基础设施（线程池 + 内存池 + 设备 + 注册表）及子模块 | STATIC |
+| `dswy_runtime` + `dswy_runtime_memory` / `_device` / `_registry`（分别别名 `mylib_runtime` / `mylib_runtime_memory` / `mylib_runtime_device` / `mylib_runtime_registry`） | 运行时基础设施（线程池 + 内存池 + 设备 + 注册表）及子模块 | STATIC |
 | `mylib_network` | 网络通信 | STATIC |
 | `mylib_communication` | 进程间通信核心 | STATIC |
 | `mylib_communication_adb` / `_git` / `_llama` | ADB 设备管理 / Git 操作 / llama 封装 | STATIC |
@@ -565,6 +567,10 @@ ctest -C Debug --test-dir build --output-on-failure
 | `test_ai` | `tests/ai/` 下全部产物（含 agent / demo / neural_network / tool） |
 | `test_rhi` | `tests/rhi/` 下全部产物 |
 | `test_debug` | `tests/debug/` 下全部产物 |
+| `test_runtime` | `tests/runtime/` 下全部产物（不含 `bench_thread_pool`） |
+| `test_id` | `tests/id/` 下全部产物（唯一单测兼聚合目标） |
+| `test_file` | `tests/file/` 下全部产物（唯一单测兼聚合目标） |
+| `test_message` | `tests/message/` 下全部 C++ 测试产物（单测 `test_message_basic` 等） |
 | `test_ling_shu` | `tests/ling_shu/` 下全部产物 |
 
 测试可执行程序输出：Windows `build/tests/<Release|Debug>/<主分支>[/<子分支>]/<目标名>.exe`（STANDARDS §4.5）。
@@ -582,7 +588,7 @@ ctest -C Debug --test-dir build --output-on-failure
 | `tests/ui/` | 终端 UI、窗口 UI、声明式布局、Dock | `test_terminal_ui`、`test_window_ui`、`test_declarative_*`、`test_dock_system` |
 | `tests/engine/` | 坐标层、上下文宿主、画布承接、ECS、模型分发 | `test_coordinate`、`test_context_host`、`test_ecs`、`test_model_dispatcher` |
 | `tests/runtime/` | 线程池、内存池、设备能力、注册表 | `test_thread`、`test_device`、`test_registry`、`bench_thread_pool` |
-| `tests/message/`、`tests/network/`、`tests/communication/`、`tests/parser/`、`tests/core/` | 各基础/通信模块 | `test_message`、`test_network`、`test_communication`、`test_parser`、`test_config` |
+| `tests/message/`、`tests/network/`、`tests/communication/`、`tests/parser/`、`tests/core/`、`tests/id/`、`tests/file/` | 各基础/通信模块 | `test_message`（聚合）、`test_message_basic`（单测）、`test_network`、`test_communication`、`test_parser`、`test_config`、`test_id`、`test_file` |
 | `tests/ling_shu/` | 灵枢专项（含 fake llama server 夹具） | `test_lingshu_*` + 聚合 `test_ling_shu` |
 | `tests/mycloud/`、`tests/dataset_annotator/`、`tests/debug/`、`tests/misc/` | 示例专项与基础工具 | `test_integration`、`test_dataset_annotator_*`、`test_assert` |
 | `tests/manual/` | 手动探针（不注册 CTest） | `realsense_probe` |
