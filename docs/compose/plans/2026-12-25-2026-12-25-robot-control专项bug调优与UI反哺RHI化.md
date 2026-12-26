@@ -179,4 +179,4 @@
 ## 8. 检查点索引
 
 （`longrun {action:"checkpoint"}` 追加：`<任务>-<轮次> → 路径`）
-- [s-437e24dd35] 固化全部任务 → E:\文档\work_space\C++\My_lib\docs\compose\checkpoints\s-437e24dd35（本次 19 个文件，载体共 19 个）
+- [s-437e24dd35] 固化全部任务 → 移交载体已在用户授权收尾时删除；全量变更与验收结论以提交 `4a2dc81e`（及 [CHANGELOG.md](../../../CHANGELOG.md) 2026-12-26 条目）为准，检查点原件仅存 `%TEMP%/dsh-checkpoints/` 随系统回收
